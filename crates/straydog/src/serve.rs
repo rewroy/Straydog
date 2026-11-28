@@ -98,8 +98,14 @@ pub fn main(matches: &ArgMatches, config_file: Option<&Path>, print_config: bool
             drafter_clause(&settings),
         );
         // The port before the worker: a server that cannot listen must not load a model beside the one that does.
-        let address = format!("{}:{}", settings.host, settings.port);
-        let listener = tokio::net::TcpListener::bind(&address).await.map_err(|exc| {
+        // (an IPv6 host as given, `::1` or `[::1]`, binds as itself and shows in brackets: `::1:8080` named no address)
+        let host = settings.host.trim_start_matches('[').trim_end_matches(']');
+        let address = if host.contains(':') { format!("[{host}]:{}", settings.port) } else { format!("{host}:{}", settings.port) };
+        if settings.api_key.is_none() && !loopback(host) {
+            tracing::warn!("Straydog listens on {address} with no API key: any machine that reaches it can use the engine (--api-key or \
+                            --api-key-file sets one)");
+        }
+        let listener = tokio::net::TcpListener::bind((host, settings.port)).await.map_err(|exc| {
             let message = format!("{address}: {exc}");
             tracing::error!("Straydog cannot listen: {message}");
             message
@@ -260,9 +266,39 @@ fn stop_is_asked(input: impl std::io::BufRead) -> bool {
     input.lines().map_while(Result::ok).any(|line| line.trim().eq_ignore_ascii_case("stop"))
 }
 
+/// Whether `host` (its brackets taken off) is this machine alone: `localhost` and the names under it, and a loopback address.
+fn loopback(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    host == "localhost" || host.ends_with(".localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{drafter_phrase, stop_is_asked};
+    use super::{drafter_phrase, loopback, stop_is_asked};
+
+    /// A host that is this machine alone listens with no warning; one that other machines reach (every address, a network's) is warned of
+    /// without a key. IPv6 hosts come without their brackets.
+    #[test]
+    fn a_host_other_machines_reach_is_not_loopback() {
+        for host in ["127.0.0.1", "127.0.0.2", "localhost", "LocalHost", "app.localhost", "::1"] {
+            assert!(loopback(host), "{host}");
+        }
+        for host in ["0.0.0.0", "::", "192.168.0.10", "10.0.0.1", "nas", "example.com"] {
+            assert!(!loopback(host), "{host}");
+        }
+    }
+
+    /// An IPv6 host, with or without brackets, binds as an address: `::1:8080` named none (2026-11-28).
+    #[tokio::test]
+    async fn an_ipv6_host_binds() {
+        for given in ["::1", "[::1]"] {
+            let host = given.trim_start_matches('[').trim_end_matches(']');
+            // (a machine without IPv6 loopback has nothing to bind: the test says nothing there)
+            if let Ok(listener) = tokio::net::TcpListener::bind((host, 0)).await {
+                assert!(listener.local_addr().unwrap().is_ipv6(), "{given}");
+            }
+        }
+    }
 
     /// A line `stop` on the input stops the server, whatever comes before it and after its line end; an input that ends without one does not.
     #[test]
