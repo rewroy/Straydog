@@ -283,7 +283,7 @@ mod tests {
         for host in ["127.0.0.1", "127.0.0.2", "localhost", "LocalHost", "app.localhost", "::1"] {
             assert!(loopback(host), "{host}");
         }
-        for host in ["0.0.0.0", "::", "192.168.0.10", "10.0.0.1", "nas", "example.com"] {
+        for host in ["0.0.0.0", "::", "192.168.1.20", "10.0.0.1", "nas", "example.com"] {
             assert!(!loopback(host), "{host}");
         }
     }
