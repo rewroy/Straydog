@@ -546,6 +546,9 @@ struct Decoded {
     /// Long lookup matches seen ([`WIDE_PROBE`]): how many, the tokens a pass of [`WIDE_PROBE`] drafts would have
     /// emitted for them (its accepted drafts and the token after), and the passes those tokens took.
     wide: (usize, usize, usize),
+    /// Those matches by the tokens such a pass would have emitted: index n - 1 for n tokens (1 to [`WIDE_PROBE`] + 1). What
+    /// a wider pass would take of a copy, match by match, decides its width against what each row costs.
+    wide_runs: [usize; WIDE_PROBE + 1],
 }
 
 /// The drafts a long lookup match is measured against (not verified): what a verify pass of eight rows would take of
@@ -574,6 +577,7 @@ impl Probe {
         followed.after.extend_from_slice(tokens);
         if let Some((tokens, passes)) = followed.settled() {
             (done.wide.0, done.wide.1, done.wide.2) = (done.wide.0 + 1, done.wide.1 + tokens, done.wide.2 + passes);
+            done.wide_runs[tokens.clamp(1, WIDE_PROBE + 1) - 1] += 1;
             *probe = None;
         }
     }
@@ -1061,6 +1065,7 @@ impl<E: Engines> Session<E> {
             "draft_tokens": decoded.drafted, "accepted_drafts": decoded.accepted, "decode_seconds": decode_seconds,
             "engine_draft_tokens": decoded.engine_drafted, "accepted_engine_drafts": decoded.engine_accepted,
             "wide_lookup": [decoded.wide.0, decoded.wide.1, decoded.wide.2],
+            "wide_lookup_runs": decoded.wide_runs,
             "decode_tokens_per_second": if steps > 0 { json!(steps as f64 / decode_seconds) } else { Value::Null },
             "experts_per_token": {"vram": per(hits2 - hits), "host": per(host2 - host), "drive": per(drive2 - drive), "cpu": per(cpu2 - cpu)},
             "decode_profile": decode_profile,
@@ -1860,6 +1865,8 @@ mod tests {
         let (out, done) = run(4, &PROMPT, &[], 80, &Sampling::GREEDY, 1);
         assert_eq!(out, run(1, &PROMPT, &[], 80, &Sampling::GREEDY, 1).0);
         assert!(done.wide.0 > 0 && done.wide.2 == done.wide.0, "{:?}", done.wide);
+        assert_eq!(done.wide_runs.iter().sum::<usize>(), done.wide.0, "every match counted by its run: {:?}", done.wide_runs);
+        assert_eq!(done.wide_runs.iter().enumerate().map(|(at, count)| (at + 1) * count).sum::<usize>(), done.wide.1, "{:?}", done.wide_runs);
         // (one row a pass has no lookup)
         assert_eq!(run(1, &copied, &[], 80, &Sampling::GREEDY, 1).1.wide, (0, 0, 0));
     }
