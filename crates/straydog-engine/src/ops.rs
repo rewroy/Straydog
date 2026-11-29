@@ -236,6 +236,13 @@ impl Backend {
             sinks.pointer.cast(), heads, slots, anchor, anchor_at.map_or(std::ptr::null(), |at| at.cast()), history, out.cast()) })
     }
 
+    /// Tests: `rows` x `cols` of `weights` (format `kind`) expanded to FP16 into `output`, as a GEMM takes them or (`generic`) through the
+    /// generic expansion; waited for.
+    pub fn test_expand(&mut self, weights: &Buffer, kind: u32, rows: u64, cols: u64, output: &Buffer, generic: bool) -> Result<()> {
+        // SAFETY: a live handle; the buffers are this device's, `output` sized by the caller (the expansion is checked by its test).
+        check(unsafe { ffi::sd_test_expand(self.handle(), weights.pointer.cast(), kind as i32, rows, cols, output.pointer, i32::from(generic)) })
+    }
+
     pub fn release_buffer(&mut self, buffer: Buffer) -> Result<()> {
         // SAFETY: a live handle; the library refuses pointers it did not allocate.
         check(unsafe { ffi::sd_release(self.handle(), buffer.pointer) })

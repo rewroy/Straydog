@@ -77,6 +77,8 @@ int sd_host_free(int ordinal, void* pointer);
 /* Development: the next `count` page-locked host allocations a request makes (a K/V growth's, the MTP rows' staging, a read's buffer) are
    refused as a machine short of memory refuses them; 0 ends it. */
 int sd_test_refuse_host(uint64_t count);
+/* Tests: a matrix expanded to FP16 as a GEMM takes it, or (generic) through the generic expansion; waited for. */
+int sd_test_expand(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols, void* output, int generic);
 /* Development (tests/stream_fault_gpu.rs): the `count`-th streamed chunk of a prompt batch's layers from now fails (after its GEMMs are queued, its
    experts' table entries pointing at its buffer), once; 0 ends it. The answer is the count that was left of the one before (0: it fired). */
 int sd_test_fail_streamed(uint64_t count);

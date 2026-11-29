@@ -21,6 +21,61 @@ fn read(gpu: &mut Backend, buffer: &Buffer, count: usize) -> Vec<f32> {
     values
 }
 
+/// Decides: a GEMM's Q8_0 and Q6_K weights expanded to FP16 a block (a scale group) a thread are the generic expansion's values bit for
+/// bit, for every shape a prompt pass gives (one block wide to 16,384 columns, one row to thousands), with scales and codes over their
+/// whole ranges (subnormal and large FP16 scales, int8 -128, every six-bit code); and what each takes on DeepSeek-V4.1's 5,120 x 4,096.
+#[test]
+fn weights_expanded_a_block_a_thread_are_the_generic_expansion() {
+    let mut gpu = Backend::new(0, 1 << 30).unwrap();
+    let mut state = 0x9e3779b97f4a7c15u64;
+    let mut next = move || { state ^= state << 13; state ^= state >> 7; state ^= state << 17; state };
+    // (a finite FP16 of every exponent, a few subnormal, zero now and then)
+    let half = |block: usize, next: &mut dyn FnMut() -> u64| -> u16 {
+        match block % 97 {
+            0 => 0,
+            1 => 0x0001,
+            2 => 0x83ff,
+            _ => ((next() % 31) as u16) << 10 | (next() as u16) & 0x3ff | if next() & 1 == 1 { 0x8000 } else { 0 },
+        }
+    };
+    for (kind, rows, cols) in [(8u32, 1usize, 32usize), (8, 3, 256), (8, 17, 5120), (8, 300, 4096), (8, 2, 16384), (8, 5120, 4096),
+                               (14, 1, 256), (14, 3, 512), (14, 17, 5120), (14, 300, 4096), (14, 2, 16384), (14, 5120, 4096)] {
+        let mut bytes = Vec::new();
+        if kind == 8 {
+            for block in 0..rows * cols / 32 {
+                bytes.extend_from_slice(&half(block, &mut next).to_le_bytes());
+                for i in 0..32 { bytes.push(if (block + i) % 211 == 0 { 0x80 } else { next() as u8 }); }
+            }
+        } else {
+            // Q6_K: 128 low-nibble bytes, 64 high-pair bytes, 16 int8 scales (-128 among them), the FP16 d
+            for block in 0..rows * cols / 256 {
+                for _ in 0..192 { bytes.push(next() as u8); }
+                for i in 0..16 { bytes.push(if (block + i) % 37 == 0 { 0x80 } else { next() as u8 }); }
+                bytes.extend_from_slice(&half(block, &mut next).to_le_bytes());
+            }
+        }
+        let weights = gpu.upload_bytes(&bytes).unwrap();
+        let fast = gpu.buffer((rows * cols * 2) as u64).unwrap();
+        let generic = gpu.buffer((rows * cols * 2) as u64).unwrap();
+        gpu.test_expand(&weights, kind, rows as u64, cols as u64, &fast, false).unwrap();
+        gpu.test_expand(&weights, kind, rows as u64, cols as u64, &generic, true).unwrap();
+        let (mut a, mut b) = (vec![0u16; rows * cols], vec![0u16; rows * cols]);
+        gpu.read_buffer(&fast, 0, &mut a).unwrap();
+        gpu.read_buffer(&generic, 0, &mut b).unwrap();
+        let differ = a.iter().zip(&b).position(|(x, y)| x != y);
+        assert!(differ.is_none(), "kind{kind} {rows} x {cols}: value {differ:?} differs: {:#06x} against {:#06x}", a[differ.unwrap()], b[differ.unwrap()]);
+        if rows * cols >= 1 << 24 {
+            for generic_way in [true, false, true, false] {
+                let started = std::time::Instant::now();
+                for _ in 0..50 { gpu.test_expand(&weights, kind, rows as u64, cols as u64, &fast, generic_way).unwrap(); }
+                eprintln!("{rows} x {cols} kind{kind} expanded {}: {:.1} us a matrix (with a wait each)",
+                          if generic_way { "generic" } else { "a block a thread" }, started.elapsed().as_secs_f64() * 1e6 / 50.0);
+            }
+        }
+        for buffer in [weights, fast, generic] { gpu.release_buffer(buffer).unwrap(); }
+    }
+}
+
 #[test]
 fn explicit_precision_preserves_gemv_strides_and_device_defaults() {
     straydog_engine::gpu::load_iq_tables().unwrap();

@@ -16,7 +16,77 @@ __global__ void expand_matrix(const uint8_t* data, size_t row_bytes, size_t rows
     if (index < rows * cols) output[index] = weight<kind>(data + (index / cols) * row_bytes, index % cols);
 }
 
-void expand(const Matrix& item, float* output, hipStream_t stream, bool half) {
+// Q8_0 rows to FP16 a block of 32 values a thread (34 bytes in, four 16-byte stores out), the row from the grid and no division by the
+// width: expand_matrix<8, __half>'s values bit for bit (the same F32 product of the block's scale and the int8, the same conversion to
+// FP16). expand_matrix's thread a value, its row and column divided out of a 64-bit index, moved a 20-million-value matrix in 192 us on
+// an R9700 (~330 GB/s of its ~640).
+__global__ void expand_q8_half(const uint8_t* data, size_t row_bytes, size_t blocks, __half* output) {
+    const size_t block = size_t(blockIdx.x) * blockDim.x + threadIdx.x, row = blockIdx.y;
+    if (block >= blocks) return;
+    const uint8_t* b = data + row * row_bytes + block * 34;
+    const float scale = half_at(b);
+    const uint16_t* pairs = reinterpret_cast<const uint16_t*>(b + 2);
+    uint32_t packed[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const uint16_t pair = pairs[i];
+        const __half low = scale * int(int8_t(pair & 0xff)), high = scale * int(int8_t(pair >> 8));
+        packed[i] = uint32_t(__half_as_ushort(low)) | uint32_t(__half_as_ushort(high)) << 16;
+    }
+    uint4* out = reinterpret_cast<uint4*>(output + (row * blocks + block) * 32);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) out[i] = make_uint4(packed[4 * i], packed[4 * i + 1], packed[4 * i + 2], packed[4 * i + 3]);
+}
+
+// Q6_K rows to FP16 a scale group of 16 values a thread (its 16 low and 16 high bytes, its scale; two 16-byte stores out), the row from
+// the grid: expand_matrix<14, __half>'s values bit for bit ((d x scale) x (code - 32) in F32, the same conversion to FP16).
+__global__ void expand_q6k_half(const uint8_t* data, size_t row_bytes, size_t groups, __half* output) {
+    const size_t group = size_t(blockIdx.x) * blockDim.x + threadIdx.x, row = blockIdx.y;
+    if (group >= groups) return;
+    const uint8_t* b = data + row * row_bytes + (group / 16) * 210;
+    const unsigned first = unsigned(group % 16) * 16;
+    const float d = half_at(b + 208);
+    const int scale = reinterpret_cast<const int8_t*>(b + 192)[first / 16];
+    const uint8_t* low = b + (first / 128) * 64 + first % 64;
+    const uint8_t* high = b + 128 + (first / 128) * 32 + first % 32;
+    const unsigned low_shift = (first % 128 / 64) * 4, high_shift = (first / 32 % 4) * 2;
+    uint32_t packed[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        uint32_t halves[2];
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const unsigned j = 2 * i + h;
+            const unsigned code = ((low[j] >> low_shift) & 15) | (((high[j] >> high_shift) & 3) << 4);
+            const __half value = d * scale * (int(code) - 32);
+            halves[h] = __half_as_ushort(value);
+        }
+        packed[i] = halves[0] | halves[1] << 16;
+    }
+    uint4* out = reinterpret_cast<uint4*>(output + (row * groups + group) * 16);
+    out[0] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+    out[1] = make_uint4(packed[4], packed[5], packed[6], packed[7]);
+}
+
+// `fast`: a matrix expand_q8_half or expand_q6k_half takes goes through it (FP16 output, Q8_0 or Q6_K, whole blocks, rows within a
+// grid's height, aligned).
+void expand_with(const Matrix& item, float* output, hipStream_t stream, bool half, bool fast) {
+    if (fast && half && item.kind == 8 && item.cols % 32 == 0 && item.rows && item.rows <= 65535 && item.row_bytes % 2 == 0
+        && reinterpret_cast<uintptr_t>(item.data) % 2 == 0 && reinterpret_cast<uintptr_t>(output) % 16 == 0) {
+        const size_t blocks = item.cols / 32;
+        expand_q8_half<<<dim3(unsigned((blocks + 127) / 128), unsigned(item.rows)), 128, 0, stream>>>(item.data, item.row_bytes, blocks,
+                                                                                                    reinterpret_cast<__half*>(output));
+        check(hipGetLastError());
+        return;
+    }
+    if (fast && half && item.kind == 14 && item.cols % 256 == 0 && item.rows && item.rows <= 65535 && item.row_bytes % 2 == 0
+        && reinterpret_cast<uintptr_t>(item.data) % 2 == 0 && reinterpret_cast<uintptr_t>(output) % 16 == 0) {
+        const size_t groups = item.cols / 16;
+        expand_q6k_half<<<dim3(unsigned((groups + 127) / 128), unsigned(item.rows)), 128, 0, stream>>>(item.data, item.row_bytes, groups,
+                                                                                                     reinterpret_cast<__half*>(output));
+        check(hipGetLastError());
+        return;
+    }
     const unsigned blocks = unsigned((item.rows * item.cols + 255) / 256);
     #define SD_EXPAND(format) case format: \
         if (half) expand_matrix<format,__half><<<blocks,256,0,stream>>>(item.data,item.row_bytes,item.rows,item.cols,reinterpret_cast<__half*>(output)); \
@@ -27,6 +97,11 @@ void expand(const Matrix& item, float* output, hipStream_t stream, bool half) {
     }
     #undef SD_EXPAND
     check(hipGetLastError());
+}
+// STRAYDOG_EXPAND_BLOCKS=0: every expansion through the generic expand_matrix (to compare the two).
+void expand(const Matrix& item, float* output, hipStream_t stream, bool half) {
+    static const bool blocks = [] { const char* value = std::getenv("STRAYDOG_EXPAND_BLOCKS"); return !value || std::string(value) != "0"; }();
+    expand_with(item, output, stream, half, blocks);
 }
 
 __global__ void cast_half(const float* input, __half* output, size_t count) {
@@ -2486,6 +2561,18 @@ int sd_host_unregister(void* pointer) {
         check(hipHostUnregister(pointer));
         std::lock_guard<std::mutex> lock(registered_mutex);
         registered.erase(reinterpret_cast<uintptr_t>(pointer));
+        return 0;
+    } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
+// Tests: `rows` x `cols` of `weights` (format `kind`) expanded to FP16 into `output` as a GEMM's weights are, through the generic
+// expand_matrix (`generic`) or the way a GEMM takes them; waited for.
+int sd_test_expand(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols, void* output, int generic) {
+    try {
+        auto& d = device(handle);
+        if (!weights || !output || !rows || !cols) throw std::runtime_error("invalid expansion test");
+        const Matrix matrix{static_cast<const uint8_t*>(weights), matrix_row_bytes(kind, size_t(cols)), size_t(rows), size_t(cols), 0, 0, 0, kind};
+        expand_with(matrix, static_cast<float*>(output), d.stream, true, generic == 0);
+        check(hipStreamSynchronize(d.stream));
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
