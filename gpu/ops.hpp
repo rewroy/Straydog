@@ -678,10 +678,16 @@ __global__ void __launch_bounds__(hc_step_threads) op_hc_step_kernel(const float
         out[row * width + first + threadIdx.x] = v;
         acc[MIX + 1] = v * v;
     }
-    wave_sums(acc);
-    if (lane == 0) {
-        #pragma unroll
-        for (int m = 0; m < SUMS; ++m) reduce[wave][m] = acc[m];
+    // (the waves' sums reduce-scattered where they are at most 32, lane m storing sum m, as op_hc_step_rows_kernel's: the same values)
+    if constexpr (SUMS <= 32) {
+        const float sum = wave_scatter_sums(acc);
+        if (lane < SUMS) reduce[wave][lane] = sum;
+    } else {
+        wave_sums(acc);
+        if (lane == 0) {
+            #pragma unroll
+            for (int m = 0; m < SUMS; ++m) reduce[wave][m] = acc[m];
+        }
     }
     __syncthreads();
     float* row_partial = partial + row * blocks * SUMS;
