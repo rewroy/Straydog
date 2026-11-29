@@ -53,7 +53,7 @@ fn main() {
 
     let runtime = if hip {
         let lib = rocm.join("lib");
-        link(&lib, &["amdhip64", "hipblas"]);
+        link(&lib, &["amdhip64", "hipblas", "hipblaslt"]);
         lib
     } else {
         let root = PathBuf::from(env::var("CUDA_PATH").expect("CUDA_PATH must name the CUDA Toolkit"));
