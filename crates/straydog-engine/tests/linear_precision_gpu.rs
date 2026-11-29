@@ -22,7 +22,7 @@ fn read(gpu: &mut Backend, buffer: &Buffer, count: usize) -> Vec<f32> {
 }
 
 /// Decides: a GEMM's weights expanded to FP16 the fast way (Q8_0 and Q6_K a block, a scale group, a thread; Q4_K, Q5_K, F32, FP16 and
-/// BF16 a value a thread with the row from the grid) are the generic expansion's values bit for bit, for every shape a prompt pass gives
+/// BF16 eight values a thread with the row from the grid) are the generic expansion's values bit for bit, for every shape a prompt pass gives
 /// (one block wide to 16,384 columns, one row to thousands), with scales and codes over their whole ranges (subnormal and large FP16
 /// scales, int8 -128, every code, finite floats of every exponent); and what each takes on DeepSeek-V4.1's 5,120 x 4,096.
 #[test]

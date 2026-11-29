@@ -22,6 +22,21 @@ __global__ void expand_matrix_rows(const uint8_t* data, size_t row_bytes, size_t
     const size_t col = size_t(blockIdx.x) * blockDim.x + threadIdx.x, row = blockIdx.y;
     if (col < cols) output[row * cols + col] = weight<kind>(data + row * row_bytes, col);
 }
+// expand_matrix_rows to FP16 eight values a thread, stored at once (16 bytes): a store of two bytes a thread held the row-wise kernel at
+// 175-200 us for a 5,120 x 4,096 matrix of FP16, BF16, Q4_K or Q5_K on an R9700. The same weight<kind> of each row and column.
+template<int kind>
+__global__ void expand_matrix_eights(const uint8_t* data, size_t row_bytes, size_t eights, __half* output) {
+    const size_t eight = size_t(blockIdx.x) * blockDim.x + threadIdx.x, row = blockIdx.y;
+    if (eight >= eights) return;
+    const uint8_t* source = data + row * row_bytes;
+    uint32_t packed[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const __half low = weight<kind>(source, eight * 8 + 2 * i), high = weight<kind>(source, eight * 8 + 2 * i + 1);
+        packed[i] = uint32_t(__half_as_ushort(low)) | uint32_t(__half_as_ushort(high)) << 16;
+    }
+    reinterpret_cast<uint4*>(output + (row * eights + eight) * 8)[0] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+}
 
 // Q8_0 rows to FP16 a block of 32 values a thread (34 bytes in, four 16-byte stores out), the row from the grid and no division by the
 // width: expand_matrix<8, __half>'s values bit for bit (the same F32 product of the block's scale and the int8, the same conversion to
@@ -94,6 +109,19 @@ void expand_with(const Matrix& item, float* output, hipStream_t stream, bool hal
         check(hipGetLastError());
         return;
     }
+    if (fast && half && item.rows && item.rows <= 65535 && item.cols % 8 == 0 && reinterpret_cast<uintptr_t>(output) % 16 == 0) {
+        const size_t eights = item.cols / 8;
+        const dim3 grid(unsigned((eights + 127) / 128), unsigned(item.rows));
+        #define SD_EXPAND_EIGHTS(format) case format: \
+            expand_matrix_eights<format><<<grid,128,0,stream>>>(item.data,item.row_bytes,eights,reinterpret_cast<__half*>(output)); break;
+        switch (item.kind) {
+            SD_FORMATS(SD_EXPAND_EIGHTS)
+            default: throw std::runtime_error("unsupported Straydog GEMM format");
+        }
+        #undef SD_EXPAND_EIGHTS
+        check(hipGetLastError());
+        return;
+    }
     if (fast && item.rows && item.rows <= 65535) {
         const dim3 grid(unsigned((item.cols + 255) / 256), unsigned(item.rows));
         #define SD_EXPAND_ROWS(format) case format: \
@@ -119,7 +147,7 @@ void expand_with(const Matrix& item, float* output, hipStream_t stream, bool hal
     check(hipGetLastError());
 }
 // STRAYDOG_EXPAND_BLOCKS=0: every expansion through the generic expand_matrix (to compare the two). Otherwise Q8_0 and Q6_K a block a
-// thread, and the other formats a value a thread with the row from the grid.
+// thread, the other formats to FP16 eight values a thread and to F32 a value a thread, with the row from the grid.
 void expand(const Matrix& item, float* output, hipStream_t stream, bool half) {
     static const bool blocks = [] { const char* value = std::getenv("STRAYDOG_EXPAND_BLOCKS"); return !value || std::string(value) != "0"; }();
     expand_with(item, output, stream, half, blocks);
