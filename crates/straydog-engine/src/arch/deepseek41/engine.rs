@@ -1115,12 +1115,13 @@ impl Shard {
             Some(arena) => Some(experts.lend_region(arena)?.0),
             None => None,
         };
-        // The expansions' ring may hold experts between prompt passes (DS41_LEND_EXPANSIONS=1: lent): a decode pass expands
-        // nothing, and the ring is 512 MiB a device, ~110 slots of UD-IQ2_XXS's ~5000. Not by default: with both cards' links at
-        // their full speed (PCIe 5.0 x8) a decode pass took 40.2 ms with it lent and 38.2-38.3 ms without (UD-IQ2_XXS on two
-        // R9700s, DSpark at width 3, 159 tokens the same), though it saved 2.6 host-tier fills a token; it paid only while one
-        // card's link had fallen to PCIe 2.0, where a fill cost three times as much.
-        let expansion_region = match expansions.filter(|_| std::env::var("DS41_LEND_EXPANSIONS").is_ok_and(|value| value == "1")) {
+        // The expansions' ring holds experts between prompt passes (DS41_LEND_EXPANSIONS=0: not lent): a decode pass expands
+        // nothing, and the ring is 512 MiB a device, ~105 slots of UD-IQ2_XXS's ~3,700 in the bench's budget. UD-IQ2_XXS on two
+        // R9700s, the 200-token prompt: with DSpark drafting, 24.54 ms a token lent against 24.95 / 24.90 not lent (the same tokens);
+        // teacher forced, a pass of one row 62.56 against 62.85 / 63.27 ms, of four rows 68.02-68.30 against 68.55-68.99, 1.7% fewer
+        // host-tier fills (2026-11-29). The 2026-11-22 loss that had turned it off (40.2 against 38.2-38.3 ms a pass with DSpark at
+        // width 3) did not come back.
+        let expansion_region = match expansions.filter(|_| std::env::var("DS41_LEND_EXPANSIONS").map_or(true, |value| value != "0")) {
             Some(ring) => Some(experts.lend_region(ring)?.0),
             None => None,
         };
