@@ -1410,6 +1410,8 @@ pub struct Model {
     layer_rows_overlap: bool,
     /// The prompt's MTP prologue and layer in one call, the rows staying on the device (STRAYDOG_MTP_PROLOGUE_SPAN=0: through the host).
     mtp_prologue_span: bool,
+    /// The last pass's read-ahead buffers being freed on threads of their own ([`crate::layer_bank::Prefetch::let_go`]).
+    bank_freeing: Vec<std::thread::JoinHandle<()>>,
     /// New tokens from which a read scans its DeltaNet layers in chunks ([`CHUNKED_SCAN_READ`]; [`Model::chunked_scan_from`] for a test).
     chunked_scan_from: usize,
     /// New tokens from which a read's HyperConnections run their up projection and finish as one kernel ([`CHUNKED_SCAN_READ`], never with
@@ -1749,6 +1751,7 @@ impl Model {
             layer_rows_vram: layer_rows_vram_named(std::env::var("STRAYDOG_LAYER_ROWS_VRAM").ok().as_deref()),
             layer_rows_overlap: layer_rows_overlap_named(std::env::var("STRAYDOG_LAYER_ROWS_OVERLAP").ok().as_deref()),
             mtp_prologue_span: layer_rows_overlap_named(std::env::var("STRAYDOG_MTP_PROLOGUE_SPAN").ok().as_deref()),
+            bank_freeing: Vec::new(),
             chunked_scan_from: chunked_scan_from_named(std::env::var("STRAYDOG_DELTA_SCAN").ok().as_deref()),
             hc_fused_from: hc_fused_from_named(std::env::var("STRAYDOG_HC").ok().as_deref()),
             layer_prefill_restore_failure: None,
@@ -4813,12 +4816,15 @@ impl Model {
         // (an earlier read back stops: this one plans from what memory holds now)
         let generation = self.read_back_generation.clone();
         let mine = generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let freeing = std::mem::take(&mut self.bank_freeing);
         // (the mapping outlives the thread's reads: the weights stay mapped while the model lives, and a read of a range let go only fails)
         let spawned = std::thread::Builder::new().name("bank read back".into()).spawn(move || {
             // (the CPU and the drive at the background's priority, the pages read at the normal memory priority: they wait in memory for the
             // reply's faults)
             let _lowered = crate::host::Lowered::begin_reading(crate::host::Priority::Background);
             let started = Instant::now();
+            // (the pass's read-ahead buffers freed first: the memory available counts them back)
+            for freeing in freeing { let _ = freeing.join(); }
             let sizes: Vec<(usize, u64)> = banks.iter().map(|(layer, bytes, _)| (*layer, *bytes)).collect();
             let mut available = crate::host::prefetch_available_bytes();
             while available.saturating_sub(kept) < sizes[0].1 && started.elapsed() < READ_BACK_WAIT
@@ -4999,6 +5005,8 @@ impl Model {
         let _trace_total = crate::layer_trace::Span::new("total", None, position, tokens.len(), 0);
         // (a read back of the banks after an earlier pass stops: this pass reads them itself)
         self.read_back_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // (an earlier pass's read-ahead buffers freed before this pass counts the memory for its own)
+        for freeing in std::mem::take(&mut self.bank_freeing) { let _ = freeing.join(); }
         // (the K/V grown to the prompt first: its growth asks the commit that the hidden rows would take, more of it at more rows a pass)
         self.ensure_kv(tokens.len())?;
         let mut segment = layer_prefill_rows();
@@ -5095,7 +5103,10 @@ impl Model {
         // (the bank's clearing waited for every copy: the registrations the last loads read from go, and a copy loaded ahead and never
         // pointed at)
         self.bank_held.clear();
-        self.bank_copy_ahead = None;
+        // (a copy is a layer's banks, ~0.9 GB: freed on a thread of their own, as the read ahead's buffers are)
+        if let Some(copy) = self.bank_copy_ahead.take() {
+            self.bank_freeing.extend(std::thread::Builder::new().name("straydog-bank-free".into()).spawn(move || drop(copy)).ok());
+        }
         let head = self.with_operands(Model::head_operands, Group::pin);
         let cache = self.end_long_prefill();
         self.metric_add("prefill_restore_seconds", restoring.elapsed().as_secs_f64());
@@ -5359,6 +5370,8 @@ impl Model {
             progress(stop, tokens.len());
             if cancelled() { return Ok(false); }
         }
+        // (the read ahead's buffers freed behind the pass, the bank read back joining it before it counts the memory)
+        self.bank_freeing.extend(bank_reader.and_then(crate::layer_bank::Prefetch::let_go));
         Ok(true)
     }
 

@@ -144,6 +144,10 @@ pub(crate) struct Prefetch {
     available: u64,
     /// Buffers no read holds, each of [`Plan::bytes`] of the largest layer.
     free: Vec<Buffer>,
+    /// Buffers the memory allowed that are not made yet: each is made, and zeroed, by the first read that takes it, on that read's thread.
+    unmade: usize,
+    /// The bytes of each buffer.
+    bytes: usize,
     /// The reads under way, in layer order.
     pending: std::collections::VecDeque<(usize, JoinHandle<Result<Copy, String>>)>,
     /// The next layer a read ahead may start at.
@@ -189,7 +193,6 @@ impl Prefetch {
         };
         // (the thread holds the verifiers it keeps, not the pass: it may outlive a short pass, which does not wait for it)
         let available = room.saturating_sub(if keeping { leaves } else { 0 });
-        let mut free = Vec::new();
         // (development: STRAYDOG_LAYER_BANK_BUFFERS=N reads ahead into N buffers at most, to see a pass the memory left one or two)
         let most = std::env::var("STRAYDOG_LAYER_BANK_BUFFERS").ok().and_then(|value| value.trim().parse::<usize>().ok())
             .map_or(READS_AHEAD, |most| most.clamp(1, READS_AHEAD));
@@ -197,13 +200,17 @@ impl Prefetch {
         // gone up, and a 90,000-token prompt on an RTX 5070 Ti PC took 39.1 s where it took 36.8 with two; a 95K prompt served after an 8K
         // and a 32K one got one in three of seven requests, 6 GiB free after them)
         let margin = |buffers: usize| if buffers < 2 { FIRST_COPIES_MARGIN } else { 1u64 << 30 };
-        while free.len() < most && (free.len() as u64 + 1) * bytes as u64 + margin(free.len()) <= available {
-            match Buffer::try_new(bytes) { Some(buffer) => free.push(buffer), None => break }
+        let mut buffers = 0;
+        while buffers < most && (buffers as u64 + 1) * bytes as u64 + margin(buffers) <= available {
+            buffers += 1;
         }
-        if free.is_empty() { return None; }
-        let buffers = free.len();
-        Some(Self { plans, reader: Reader::shared(), free, pending: std::collections::VecDeque::new(), next: 0, registered, buffers, direct,
-                    reread: unregistered, available: available_now })
+        if buffers == 0 { return None; }
+        // (the first buffer is made here, the others by the reads that first take them, each zeroed on its read's thread while the first read
+        // runs: all made and zeroed here, four of a layer's banks (867 MiB each, Qwen3.8 UD-IQ2_XS) held the pass's start 0.3-0.36 s on one
+        // R9700 before its first read began; all made by their reads, zeroed at once, the first read began 0.24-0.29 s in)
+        let first = Buffer::try_new(bytes)?;
+        Some(Self { plans, reader: Reader::shared(), free: vec![first], unmade: buffers - 1, bytes, pending: std::collections::VecDeque::new(),
+                    next: 0, registered, buffers, direct, reread: unregistered, available: available_now })
     }
 
     /// Where the reads stand when `layer` found none of its own (for the request's metrics): the layer, the read at the front, the next layer
@@ -224,7 +231,7 @@ impl Prefetch {
         // (a pass's start, `start(0)` with the pass before read through: its reads go from the first layer again)
         if layer < self.next && self.pending.back().is_none_or(|(at, _)| *at < layer) { self.next = layer; }
         self.next = self.next.max(layer);
-        while !self.free.is_empty() && self.next < self.plans.len() {
+        while (!self.free.is_empty() || self.unmade > 0) && self.next < self.plans.len() {
             let at = self.next;
             self.next += 1;
             if self.registered.is_registered(at) || self.plans[at].is_none() { continue; }
@@ -236,20 +243,35 @@ impl Prefetch {
     /// copy, or None where no buffer is free or the layer has no plan (it is loaded as before).
     pub(crate) fn read_now(&mut self, layer: usize) -> Result<Option<Copy>, String> {
         if self.pending.front().is_some_and(|(at, _)| *at == layer) { return self.take(layer); }
-        if self.free.is_empty() || self.plans.get(layer).cloned().flatten().is_none() { return Ok(None); }
+        if self.free.is_empty() && self.unmade == 0 || self.plans.get(layer).cloned().flatten().is_none() { return Ok(None); }
         let Some(plan) = self.plans[layer].clone() else { return Ok(None) };
-        let buffer = self.free.pop().expect("a free buffer");
+        let buffer = match self.free.pop() {
+            Some(buffer) => buffer,
+            None => match Buffer::try_new(self.bytes) {
+                Some(buffer) => { self.unmade -= 1; buffer }
+                None => return Ok(None),
+            },
+        };
         let copy = plan.read(&self.reader, buffer)?;
         Ok(Some(copy))
     }
 
     fn begin(&mut self, layer: usize) {
         let Some(plan) = self.plans.get(layer).cloned().flatten() else { return };
-        let Some(buffer) = self.free.pop() else { return };
-        let reader = self.reader.clone();
+        let buffer = match self.free.pop() {
+            Some(buffer) => Some(buffer),
+            None if self.unmade > 0 => { self.unmade -= 1; None }
+            None => return,
+        };
+        let (reader, bytes) = (self.reader.clone(), self.bytes);
         // A scoped copy owns its destination until the reader has drained every
         // job; Drop below joins the task on cancellation or any model error.
-        match std::thread::Builder::new().name("straydog-layer-bank".into()).spawn(move || plan.read(&reader, buffer)) {
+        let read = move || {
+            // (a buffer not made yet is made here; where the memory is refused, the layer is loaded as before: UNMADE)
+            let buffer = match buffer { Some(buffer) => buffer, None => Buffer::try_new(bytes).ok_or_else(|| UNMADE.to_string())? };
+            plan.read(&reader, buffer)
+        };
+        match std::thread::Builder::new().name("straydog-layer-bank".into()).spawn(read) {
             Ok(task) => self.pending.push_back((layer, task)),
             // (no thread: the buffer went with the closure; the layer is loaded as before)
             Err(_) => {}
@@ -262,7 +284,15 @@ impl Prefetch {
         while let Some((at, _)) = self.pending.front() {
             if *at > layer { return Ok(None); }
             let (at, task) = self.pending.pop_front().expect("a read under way");
-            let copy = task.join().map_err(|_| "a layer bank reader panicked".to_string())??;
+            let copy = match task.join().map_err(|_| "a layer bank reader panicked".to_string())? {
+                Ok(copy) => copy,
+                // (no buffer could be made for it: the layer is loaded as before, and the read ahead has one buffer fewer)
+                Err(error) if error == UNMADE => {
+                    if at == layer { return Ok(None); }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             if at == layer { return Ok(Some(copy)); }
             self.free.push(copy.buffer);
         }
@@ -272,7 +302,17 @@ impl Prefetch {
     pub(crate) fn recycle(&mut self, copy: Option<Copy>) {
         if let Some(copy) = copy { self.free.push(copy.buffer); }
     }
+
+    /// The end of a pass that went through: the reads still under way joined and the buffers freed on a thread of their own, GBs whose
+    /// free held an RTX 5070 Ti PC's first token 200-246 ms; the thread to join before the memory is counted again, or None where it could
+    /// not be made (then all is done here).
+    pub(crate) fn let_go(self) -> Option<JoinHandle<()>> {
+        std::thread::Builder::new().name("straydog-bank-free".into()).spawn(move || drop(self)).ok()
+    }
 }
+
+/// A read ahead whose buffer could not be made (the memory refused): its layer is loaded as before.
+const UNMADE: &str = "no memory for a layer bank's read-ahead buffer";
 
 impl Drop for Prefetch {
     fn drop(&mut self) {
