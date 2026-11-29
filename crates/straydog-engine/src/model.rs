@@ -3880,11 +3880,19 @@ impl Model {
         if positions <= self.kv_capacity {
             return Ok(());
         }
-        // (the K/V's growth asks memory: kept read-ahead buffers go first where the memory available would not hold them and 2 GiB more)
+        // (the K/V's growth asks memory and commit: kept read-ahead buffers go first where the memory available would not hold them and 2 GiB
+        // more, and where the commit left would not hold the growth beside them they go here and now, so that the growth counts the commit they
+        // held: on an RTX 5070 Ti PC a 35,910-token request 10 s after a 2,076-token one found 2.11 GiB of commit left, where its growth asked
+        // 2.15 (its margin among them), with two buffers of 1.1 GB kept, and failed)
         let pooled: u64 = self.bank_pool.iter().map(|buffer| buffer.capacity() as u64).sum();
-        if pooled > 0 && crate::host::prefetch_available_bytes() < pooled + (2 << 30) {
-            let pool = std::mem::take(&mut self.bank_pool);
-            self.bank_freeing.extend(std::thread::Builder::new().name("straydog-bank-free".into()).spawn(move || drop(pool)).ok());
+        if pooled > 0 {
+            let short = self.host_kv && crate::host::commit_left().is_some_and(|(_, left)| self.kv_growth_cost(self.kv_least(positions)) > left);
+            if short {
+                drop(std::mem::take(&mut self.bank_pool));
+            } else if crate::host::prefetch_available_bytes() < pooled + (2 << 30) {
+                let pool = std::mem::take(&mut self.bank_pool);
+                self.bank_freeing.extend(std::thread::Builder::new().name("straydog-bank-free".into()).spawn(move || drop(pool)).ok());
+            }
         }
         let growing = Instant::now();
         let cache_before = crate::gpu::kv_cache_retention_requested()
@@ -3917,6 +3925,11 @@ impl Model {
                 Err(error) => return Err(error),
             };
             let capacity = begun.unwrap_or_else(|| self.kv_least(positions));
+            // (kept read-ahead buffers go before any locked layer: they are a pass's copies of the banks, not the CPU's experts)
+            if !self.bank_pool.is_empty() {
+                drop(std::mem::take(&mut self.bank_pool));
+                continue;
+            }
             if self.give_back(self.kv_growth_cost(capacity), &format!("a K/V growth to {capacity} positions"))?.is_none() {
                 return Err(refused);
             }
