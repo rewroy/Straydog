@@ -2116,6 +2116,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.reserve_state(position)
     }
 
+    /// The expert stores' counters, a device's each.
+    pub fn device_cache_counts(&self) -> Vec<Counts> {
+        self.shards.iter().map(|shard| shard.experts.counts()).collect()
+    }
+
     /// The expert stores' counters, summed over the devices.
     pub fn cache_counts(&self) -> Counts {
         self.shards.iter().map(|shard| shard.experts.counts()).fold(Counts::default(), |sum, counts| sum + counts)
