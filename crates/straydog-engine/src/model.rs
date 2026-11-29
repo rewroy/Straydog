@@ -5191,6 +5191,7 @@ impl Model {
         let checkpoints: Vec<usize> = plan.iter().map(|(at, _)| *at).filter(|at| tail_capture.as_ref().is_none_or(|(taken, _)| taken != at)).collect();
         let layers = 48 + usize::from(self.speculative > 0);
         let mut bank_reader = bank_reader;
+        let cached_before = crate::layer_bank::CACHED_LAYERS.load(std::sync::atomic::Ordering::Relaxed);
         if let Some((buffers, direct, reread, available)) = bank_reader.as_ref().map(crate::layer_bank::Prefetch::shape) {
             self.last_metrics.insert("prefill_bank_buffers".into(), json!(buffers));
             self.last_metrics.insert("prefill_bank_direct".into(), json!(direct));
@@ -5414,6 +5415,9 @@ impl Model {
             if cancelled() { return Ok(false); }
         }
         // (the read ahead's buffers freed behind the pass, the bank read back joining it before it counts the memory)
+        // (layers this pass found in memory and read through the page cache though it reads around it)
+        let cached = crate::layer_bank::CACHED_LAYERS.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(cached_before);
+        if cached > 0 { self.last_metrics.insert("prefill_bank_cached_layers".into(), json!(cached)); }
         self.bank_freeing.extend(bank_reader.and_then(crate::layer_bank::Prefetch::let_go));
         Ok(true)
     }

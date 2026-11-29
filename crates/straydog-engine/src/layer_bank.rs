@@ -10,6 +10,10 @@ use crate::weights::Weights;
 #[derive(Clone)]
 struct Role {
     file: Arc<File>,
+    /// A direct plan's handle through the page cache, for a layer whose pages are in memory when its read begins ([`Plan::read`]).
+    cached: Option<Arc<File>>,
+    /// The tensor's bytes in the weights' mapping (address, length): where its pages are looked up.
+    mapped: (usize, usize),
     file_index: usize,
     offset: u64,
     length: usize,
@@ -23,6 +27,28 @@ struct Plan {
     layer: usize,
     roles: [Role; 3],
     bytes: usize,
+    direct: bool,
+}
+
+/// The share of a layer's bank pages in memory from which a pass that reads around the page cache reads that layer through it instead
+/// (STRAYDOG_LAYER_BANK_RESIDENT=0: never): a layer the bank read back put in memory after the last reply, read again from the drive.
+const RESIDENT_SHARE: f64 = 0.9;
+
+fn resident_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("STRAYDOG_LAYER_BANK_RESIDENT").map_or(true, |value| value.trim() != "0"))
+}
+
+/// Layers a direct pass found in memory and read through the page cache, since the process began (for a request's metrics).
+pub(crate) static CACHED_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The share of a mapped range's pages in memory: the page cache on Linux, the working set on Windows (a lower bound there: pages in the
+/// standby list are not counted, and such a layer is read around the cache as before).
+fn resident_share(address: usize, length: usize) -> f64 {
+    if length == 0 { return 0.0; }
+    // SAFETY: a range of the weights' read-only mapping, which outlives the pass; only its pages' state is asked, not its bytes.
+    let range = unsafe { std::slice::from_raw_parts(address as *const u8, length) };
+    if cfg!(windows) { storage::in_working_set(range) } else { storage::resident(range) }
 }
 
 impl Plan {
@@ -34,10 +60,12 @@ impl Plan {
             // (`direct`: around the page cache, as the experts' own reads are, with their fallback through it where the working-set quota
             // refuses a direct read; else through it: [`BankReads`])
             let opened = files.get(tensor.file)?.1;
-            let file = match direct.then(|| storage::direct(opened)).flatten() {
-                Some(direct) => direct,
-                None => storage::reader(opened).ok()?,
+            let (file, cached) = match direct.then(|| storage::direct(opened)).flatten() {
+                Some(direct) => (direct, storage::reader(opened).ok().map(Arc::new)),
+                None => (storage::reader(opened).ok()?, None),
             };
+            let mapped = weights.raw(&format!("blk.{layer}.ffn_{role}_exps.weight"), 0, None).ok()
+                .map_or((0, 0), |(bytes, _)| (bytes.as_ptr() as usize, bytes.len()));
             let prefix = (tensor.offset % ALIGN as u64) as usize;
             let bytes = usize::try_from(tensor.bytes).ok()?;
             let length = prefix.checked_add(bytes)?.checked_add(ALIGN - 1)? / ALIGN * ALIGN;
@@ -45,24 +73,29 @@ impl Plan {
             // is zero-padded by Reader, then verified like every other block.
             if tensor.offset.checked_add(tensor.bytes)? > files[tensor.file].1.metadata().ok()?.len() { return None; }
             let check: Verifier = Arc::new(move |_, at, data| verifier.verify(at, data));
-            Some(Role { file: Arc::new(file), file_index: tensor.file, offset: tensor.offset - prefix as u64,
+            Some(Role { file: Arc::new(file), cached, mapped, file_index: tensor.file, offset: tensor.offset - prefix as u64,
                         length, prefix, bytes, verifier: check })
         });
         let [Some(gate), Some(up), Some(down)] = roles else { return None };
         let bytes = gate.length.checked_add(up.length)?.checked_add(down.length)?;
-        Some(Plan { layer, roles: [gate, up, down], bytes })
+        Some(Plan { layer, roles: [gate, up, down], bytes, direct })
     }
 
     fn read(self, reader: &Reader, mut buffer: Buffer) -> Result<Copy, String> {
         let _trace = crate::layer_trace::Span::new("bank_read", Some(self.layer), 0, 0,
             self.roles.iter().map(|r| r.bytes as u64).sum());
+        // (a direct plan whose layer is in memory now, as the bank read back after a reply leaves it: through the page cache, at the memory's
+        // speed, not from the drive again; checked as every read is)
+        let cached = self.direct && resident_reads() && self.roles.iter().all(|role| role.cached.is_some())
+            && self.roles.iter().all(|role| resident_share(role.mapped.0, role.mapped.1) >= RESIDENT_SHARE);
+        if cached { CACHED_LAYERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
         let mut tail = &mut buffer.as_mut_slice()[..self.bytes];
         let mut ranges = Vec::new();
         for role in &self.roles {
             let (target, remaining) = tail.split_at_mut(role.length);
             tail = remaining;
-            ranges.push(VerifiedRead { file: role.file.clone(), file_index: role.file_index, offset: role.offset,
-                target, verifier: role.verifier.clone() });
+            let file = if cached { role.cached.clone().unwrap_or_else(|| role.file.clone()) } else { role.file.clone() };
+            ranges.push(VerifiedRead { file, file_index: role.file_index, offset: role.offset, target, verifier: role.verifier.clone() });
         }
         reader.read_verified(&mut ranges)?;
         drop(ranges);
