@@ -2066,6 +2066,15 @@ unsafe extern "C" {
     pub fn sd_rows_overlap_end(handle: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_rows_overlap_end_kept(
+        handle: *mut ::std::os::raw::c_void,
+        host: *mut *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_host_unlock(host: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_rows_overlap_times(
         handle: *mut ::std::os::raw::c_void,
         out: *mut u64,

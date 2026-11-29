@@ -363,6 +363,19 @@ pub struct RowsOverlap {
 }
 
 impl RowsOverlap {
+    /// Wait for every copy and leave the host rows page-locked: the lock to let go of beside what follows ([`HostRows`]), None where no rows were
+    /// moving; and whether the copies went well.
+    pub fn finish_locked(mut self) -> Result<Option<RowsLock>> {
+        self.done = true;
+        let mut host = std::ptr::null_mut();
+        // SAFETY: the live device this was made for, between its calls; ends what `overlap_layer_rows` began, the rows' pages left locked.
+        let status = unsafe { ffi::sd_rows_overlap_end_kept(self.handle, &mut host) };
+        // (the lock is held before the status is: where a copy failed the rows are still given, and the lock's end lets go of them)
+        let lock = (!host.is_null()).then_some(RowsLock { host });
+        check(status)?;
+        Ok(lock)
+    }
+
     /// Wait for every copy and unlock the host rows, and say whether that went well.
     pub fn finish(mut self) -> Result<()> {
         self.done = true;
@@ -377,6 +390,45 @@ impl Drop for RowsOverlap {
             // SAFETY: as `finish`; a failure has nowhere to go from here, and the pass is ending in an error already.
             unsafe { ffi::sd_rows_overlap_end(self.handle) };
         }
+    }
+}
+
+/// Host rows a pass left page-locked ([`RowsOverlap::finish_locked`]), let go of when this goes.
+pub struct RowsLock {
+    host: *mut c_void,
+}
+
+// SAFETY: an address; letting go of its lock asks no device's state and may be done from any thread (sd_host_unlock).
+unsafe impl Send for RowsLock {}
+
+impl Drop for RowsLock {
+    fn drop(&mut self) {
+        // SAFETY: rows the pass page-locked and left so, which are still allocated: [`HostRows`] lets go of them before it frees them.
+        if let Err(error) = check(unsafe { ffi::sd_host_unlock(self.host) }) {
+            eprintln!("WARN Straydog could not let go of a pass's page-locked rows: {error}");
+        }
+    }
+}
+
+/// A pass's host rows and the lock left on them ([`RowsLock`]), let go of and then freed when this goes: dropped on a thread of its own, both
+/// leave the first token's way (on an RTX 5070 Ti PC under Windows, 99K rows (4.06 GB) took 211 ms to let go of and 192 ms to free, 32K 57
+/// and 46).
+pub struct HostRows {
+    lock: Option<RowsLock>,
+    rows: Option<PageAlignedFloats>,
+}
+
+impl HostRows {
+    pub fn new(rows: PageAlignedFloats, lock: Option<RowsLock>) -> HostRows {
+        HostRows { lock, rows: Some(rows) }
+    }
+}
+
+impl Drop for HostRows {
+    fn drop(&mut self) {
+        // (the lock first: freed while page-locked, the rows' pages would stay locked under memory given back)
+        drop(self.lock.take());
+        drop(self.rows.take());
     }
 }
 

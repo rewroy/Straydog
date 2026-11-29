@@ -591,6 +591,8 @@ int sd_rows_overlap_load(void* handle, uint64_t layer, uint64_t chunk, uint64_t 
 int sd_rows_overlap_span(void* handle, uint64_t layer, uint64_t chunk, uint64_t row, uint64_t position, uint64_t steps);
 int sd_rows_overlap_wait(void* handle);
 int sd_rows_overlap_end(void* handle);
+int sd_rows_overlap_end_kept(void* handle, void** host);
+int sd_host_unlock(void* host);
 int sd_rows_overlap_times(void* handle, uint64_t* out);
 /* Qwen3.8's layers split across two linked GPUs (gpu/qwen_parts.hpp, sd_link_sums): this device's parts (1 or 2), before any
    layer or K/V state is registered on it; then each layer's part (0 or 1 of two), registered as sd_decoder_layer registers a

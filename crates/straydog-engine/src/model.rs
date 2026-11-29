@@ -5064,6 +5064,8 @@ impl Model {
         self.make_pass_room(count, bank_bytes)?;
         // (page-aligned: the pass may page-lock the rows to move them beside the compute)
         let Some(mut hidden) = crate::gpu::PageAlignedFloats::zeroed(count * WIDTH) else { return Ok(LayerPrefill::Fallback) };
+        // (the rows' page lock left by the pass, let go of behind it with the rows)
+        let mut rows_lock: Option<crate::gpu::RowsLock> = None;
         let (mut layer_end, staging) = layer_prefill_split(position, tokens.len(), plan, segment);
         // (the pass's bank reads begin now, beside the device's preparation for it (the head lent, the slots let go, the buffers made: 55-78
         // ms of an RTX 5070 Ti PC's first request at 5.5 GiB), not after it)
@@ -5125,8 +5127,12 @@ impl Model {
             let waited = self.group.rows_overlap_times().ok();
             let done = self.layer_prefill_segments(tokens, position, layer_end, segment, staging, plan, rows as usize, &mut hidden, rows_in,
                                                    bank_reader.take(), cancelled, progress);
-            // (however the segments ended, the copies are waited for and the pages let go before the rows are freed)
-            let ended = overlap.map(crate::gpu::RowsOverlap::finish);
+            // (however the segments ended, the copies are waited for; the pages are let go of before the rows are freed, behind the pass)
+            let ended = match overlap.map(crate::gpu::RowsOverlap::finish_locked) {
+                Some(Ok(lock)) => { rows_lock = lock; None }
+                Some(Err(error)) => Some(Err::<(), String>(error)),
+                None => None,
+            };
             if locked > 0 {
                 self.pinned_other = self.pinned_other.saturating_sub(locked);
                 self.hold_memory();
@@ -5152,6 +5158,9 @@ impl Model {
         })();
         // (a pass that ended before its segments: its reads ahead let go behind it, as the segments' end lets go of them)
         self.bank_freeing.extend(bank_reader.take().and_then(crate::layer_bank::Prefetch::let_go));
+        // (the host rows let go of and freed on a thread of their own, as the read ahead's buffers are; where no thread is made, here)
+        let rows = crate::gpu::HostRows::new(hidden, rows_lock.take());
+        self.bank_freeing.extend(std::thread::Builder::new().name("straydog-rows-free".into()).spawn(move || drop(rows)).ok());
         let restoring = Instant::now();
         let trace_restore = crate::layer_trace::Span::new("restore", None, position, tokens.len(), 0);
         // Always attempt every restoration step. The head must be back before the cache takes the remaining VRAM.

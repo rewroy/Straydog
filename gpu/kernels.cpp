@@ -1618,20 +1618,43 @@ int sd_rows_overlap_wait(void* handle) {
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
-// Ends the rows' moving, however the pass ended: waits for the copies, and lets the host rows' pages go. Nothing where none is moving.
+// Ends the rows' moving, however the pass ended: waits for the copies, and lets the host rows' pages go, or (`kept` not null) leaves them
+// page-locked and gives them in `*kept` for sd_host_unlock. Nothing where none is moving.
+static void rows_overlap_finish(Device& d, void** kept) {
+    if (!d.rows_overlap || !d.rows_overlap->active) return;
+    auto& o = *d.rows_overlap;
+    const hipError_t down = hipStreamSynchronize(o.down), up = hipStreamSynchronize(o.up);
+    const hipError_t unlocked = kept ? hipSuccess : hipHostUnregister(o.host);
+    if (kept) *kept = o.host;
+    o.active = false; o.host = nullptr; o.ring = nullptr; o.host_rows = 0;
+    o.state[0] = o.state[1] = RowsOverlap::slot_free;
+    o.slot_used[0] = o.slot_used[1] = false;
+    std::fill(o.valid.begin(), o.valid.end(), 0);
+    rows_overlap_reap(d, o);
+    check(down); check(up); check(unlocked);
+}
 int sd_rows_overlap_end(void* handle) {
     try {
-        auto& d = device(handle);
-        if (!d.rows_overlap || !d.rows_overlap->active) return 0;
-        auto& o = *d.rows_overlap;
-        const hipError_t down = hipStreamSynchronize(o.down), up = hipStreamSynchronize(o.up);
-        const hipError_t unlocked = hipHostUnregister(o.host);
-        o.active = false; o.host = nullptr; o.ring = nullptr; o.host_rows = 0;
-        o.state[0] = o.state[1] = RowsOverlap::slot_free;
-        o.slot_used[0] = o.slot_used[1] = false;
-        std::fill(o.valid.begin(), o.valid.end(), 0);
-        rows_overlap_reap(d, o);
-        check(down); check(up); check(unlocked);
+        rows_overlap_finish(device(handle), nullptr);
+        return 0;
+    } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
+// sd_rows_overlap_end, the host rows left page-locked: `*host` is them (null where none were moving), for the caller to let go of with
+// sd_host_unlock beside what follows and before it frees them. On an RTX 5070 Ti PC under Windows, letting go of a 99K prompt's rows
+// (4.06 GB) took 211 ms, 32K's 57 ms.
+int sd_rows_overlap_end_kept(void* handle, void** host) {
+    try {
+        if (!host) throw std::runtime_error("no place for the rows left locked");
+        *host = nullptr;
+        rows_overlap_finish(device(handle), host);
+        return 0;
+    } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
+// Lets go of host memory page-locked by sd_rows_overlap_begin and left so by sd_rows_overlap_end_kept, from any thread: the registration is
+// portable, so no device's state is asked for.
+int sd_host_unlock(void* host) {
+    try {
+        if (host) check(hipHostUnregister(host));
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
@@ -2415,6 +2438,15 @@ int sd_hybrid_unmap(void* handle,const void* gate,uint64_t* found) {
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
+// Wait until no CPU expert reads a layer's banks (d.bank_readers 0), giving up after 5 s: by the clock, for a sleep of 1 ms is 15.5 on Windows
+// (its timer's tick, where nothing asked for a finer one), and 5000 of them were 78 s there.
+static void bank_readers_gone(Device& d) {
+    const auto began = std::chrono::steady_clock::now();
+    while (d.bank_readers.load() != 0) {
+        if (std::chrono::steady_clock::now() - began > std::chrono::seconds(5)) throw std::runtime_error("the CPU's experts are still reading the layer's banks");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
 // The plan whose host banks begin at `from` (its gate bank's address) reads the same banks from `host` (gate, up and down) from now on: the engine
 // holds page-locked copies of the banks where the GPU cannot page-lock the model's read-only mapping (`copy` 1, with `base`: the start of the allocation
 // each bank lies in, which the assist maps), and points the plan back at the mapping before it frees them (`copy` 0, `base` not read). Nothing may read the old memory when this returns: the swap copies in flight (the device's thread and the copy
@@ -2436,10 +2468,7 @@ int sd_hybrid_repoint(void* handle,const void* from,const uint8_t* const* host,c
         if (d.copy_stream) check(hipStreamSynchronize(d.copy_stream));
         hybrid_drop_graphs(d);   // (it waits for the stream: no kernel is still reading the banks)
         check(hipDeviceSynchronize());
-        for (unsigned waited=0;d.bank_readers.load()!=0;++waited) {
-            if (waited>5000) throw std::runtime_error("the CPU's experts are still reading the layer's banks");
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
+        bank_readers_gone(d);
         for (size_t role=0;role<3;++role) {
             target->mapped[role]=nullptr; target->host[role]=host[role]; target->host_base[role]=copy ? base[role] : nullptr;
         }
@@ -2468,10 +2497,7 @@ int sd_hybrid_tier(void* handle,const void* from,uint64_t experts,const uint8_t*
         if (d.copier) d.copier->wait();
         if (d.copy_stream) check(hipStreamSynchronize(d.copy_stream));
         check(hipDeviceSynchronize());
-        for (unsigned waited=0;d.bank_readers.load()!=0;++waited) {
-            if (waited>5000) throw std::runtime_error("the CPU's experts are still reading the layer's banks");
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
+        bank_readers_gone(d);
         const uint8_t* const* roles[3]={gate,up,down};
         for (size_t role=0;role<3;++role) {
             if (gate) target->tier[role].assign(roles[role],roles[role]+experts);

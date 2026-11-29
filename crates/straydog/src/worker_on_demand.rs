@@ -205,7 +205,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
             let mut paused = std::time::Duration::ZERO;
             loop {
                 let job = if warming.is_some() || rooming {
-                    match queue.recv_timeout(std::time::Duration::from_millis(1)) {
+                    match recv_within(&queue, std::time::Duration::from_millis(1)) {
                         Ok(job) => job,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if rooming {
@@ -778,5 +778,24 @@ mod tests {
         assert!(!super::passed(100, 50, 150), "its last position is the held prefix's last");
         assert!(!super::passed(100, 50, 120), "half of it is new");
         assert!(!super::passed(100, 50, 0), "nothing held");
+    }
+}
+
+/// The next job on `queue` within `wait`, as `recv_timeout` gives it, but waiting `wait` on Windows too: there a channel's wait of 1 ms took
+/// 15.5 (the timer's tick, where nothing asked for a finer one), where a thread's sleep takes its time.
+fn recv_within<T>(queue: &mpsc::Receiver<T>, wait: std::time::Duration) -> Result<T, mpsc::RecvTimeoutError> {
+    if !cfg!(windows) {
+        return queue.recv_timeout(wait);
+    }
+    let gone = |error| match error {
+        mpsc::TryRecvError::Empty => mpsc::RecvTimeoutError::Timeout,
+        mpsc::TryRecvError::Disconnected => mpsc::RecvTimeoutError::Disconnected,
+    };
+    match queue.try_recv() {
+        Err(mpsc::TryRecvError::Empty) => {
+            std::thread::sleep(wait);
+            queue.try_recv().map_err(gone)
+        }
+        got => got.map_err(gone),
     }
 }
