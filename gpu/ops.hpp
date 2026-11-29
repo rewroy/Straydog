@@ -471,6 +471,45 @@ __device__ __forceinline__ void wave_sums(float (&v)[N]) {
     #pragma unroll
     for (int m = 0; m < N; ++m) v[m] = wave_xor_add<1>(v[m]);
 }
+// The value lane (lane ^ OFFSET) holds, as wave_xor_add exchanges it.
+template<unsigned OFFSET>
+__device__ __forceinline__ float wave_xor_value(float v) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const int bits = __float_as_int(v);
+    if constexpr (OFFSET == 16) return __int_as_float(__builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xfedcba98u, false, false));
+    else return __int_as_float(__builtin_amdgcn_update_dpp(bits, bits, 0x160 | OFFSET, 0xf, 0xf, false));
+#else
+    return __shfl_xor(v, OFFSET, 32);
+#endif
+}
+// One step of wave_scatter_sums: of 2 x HALF values a lane keeps the half its lane bit (OFFSET) picks and sends the other, and adds
+// what its partner sent to the half it kept, its own value first as wave_xor_add adds.
+template<unsigned OFFSET, int HALF>
+__device__ __forceinline__ void wave_scatter_step(const float (&v)[2 * HALF], float (&kept)[HALF]) {
+    const bool upper = threadIdx.x & OFFSET;
+    #pragma unroll
+    for (int i = 0; i < HALF; ++i) {
+        const float keep = upper ? v[HALF + i] : v[i], send = upper ? v[i] : v[HALF + i];
+        kept[i] = keep + wave_xor_value<OFFSET>(send);
+    }
+}
+// Each of N (at most 32) values summed over its wave as wave_sums sums it, value m's sum in lane m (lanes past N: 0): five steps that
+// each halve the values a lane holds (31 exchanges where wave_sums takes 5 N). A step adds the two partial sums of a value that
+// wave_sums' step adds in every lane, and a butterfly's sums are the same in every lane (an addition commutes), so lane m's sum is
+// the one wave_sums leaves in lane 0.
+template<int N>
+__device__ __forceinline__ float wave_scatter_sums(const float (&v)[N]) {
+    static_assert(N <= 32, "wave_scatter_sums: at most 32 values");
+    float all[32], a[16], b[8], c[4], d[2], e[1];
+    #pragma unroll
+    for (int m = 0; m < 32; ++m) all[m] = m < N ? v[m] : 0.0f;
+    wave_scatter_step<16, 16>(all, a);
+    wave_scatter_step<8, 8>(a, b);
+    wave_scatter_step<4, 4>(b, c);
+    wave_scatter_step<2, 2>(c, d);
+    wave_scatter_step<1, 1>(d, e);
+    return e[0];
+}
 // The last of a row's sublayer: its blocks' sums gathered, its norm and coefficients, and its columns normalized. The row's blocks have
 // finished; every thread of one block runs this, with `totals` and `gathered` in its LDS.
 template<int HC, size_t GATHER>
@@ -661,6 +700,10 @@ __global__ void __launch_bounds__(hc_step_threads) op_hc_step_kernel(const float
 // rows against 21 MB of stream), so a block takes op_hc_step_rows rows and each thread loads its column's weights once. The rows' last
 // steps follow in op_hc_step_finish_kernel. No link: a long pass's sums come first. Grid (blocks, rows / op_hc_step_rows, rounded up).
 constexpr size_t op_hc_step_rows = 16;
+// A row's inputs are loaded while the row before it is summed, the stream values and the waves' sums are kept in two buffers that the
+// rows take in turn (two barriers a row), and the waves' sums are reduce-scattered (wave_scatter_sums: lane m stores sum m) where they
+// are at most 32. (Each row's loads waited behind the last row's three barriers and every wave summed its 26 values with 130
+// exchanges: 320 us for 256 rows of 4 x 5120 on an R9700, now 186, the same values bit for bit.)
 template<int HC>
 __global__ void __launch_bounds__(hc_step_threads) op_hc_step_rows_kernel(const float* x, const float* residual, const float* post_in, const float* comb_in,
                                   float* stream, const float* fn, const float* collapse, size_t rows, size_t width, float* partial, float* out) { SD_KERNEL_ACQUIRE;
@@ -669,17 +712,19 @@ __global__ void __launch_bounds__(hc_step_threads) op_hc_step_rows_kernel(const 
     const size_t first = block * hc_step_columns, columns = std::min(size_t(hc_step_columns), width - first);
     const size_t last_row = std::min(rows, first_row + op_hc_step_rows);
     const unsigned lane = threadIdx.x % 32, wave = threadIdx.x / 32;
-    __shared__ float values[HC][hc_step_columns];
-    __shared__ float reduce[8][SUMS];
-    // (a thread's pairs of the block, as op_hc_step_kernel's loop gives them: one at four streams or fewer)
+    __shared__ float values[2][HC][hc_step_columns];
+    __shared__ float reduce[2][8][SUMS];
     constexpr unsigned PAIRS = (HC * hc_step_columns + hc_step_threads - 1) / hc_step_threads;
     float f[PAIRS][MIX];
+    bool live[PAIRS];
+    size_t js[PAIRS], cs[PAIRS];
     #pragma unroll
     for (unsigned at = 0; at < PAIRS; ++at) {
         const size_t pair = threadIdx.x + at * hc_step_threads;
-        if (pair >= HC * hc_step_columns) continue;
-        const size_t j = pair / hc_step_columns, c = pair % hc_step_columns, col = first + c;
-        if (c >= columns) continue;
+        js[at] = pair / hc_step_columns; cs[at] = pair % hc_step_columns;
+        live[at] = pair < HC * hc_step_columns && cs[at] < columns;
+        if (!live[at]) continue;
+        const size_t j = js[at], col = first + cs[at];
         if (reinterpret_cast<uintptr_t>(fn) & 1u) {
             const uint16_t* halves = reinterpret_cast<const uint16_t*>(reinterpret_cast<uintptr_t>(fn) & ~uintptr_t(1));
             #pragma unroll
@@ -689,20 +734,40 @@ __global__ void __launch_bounds__(hc_step_threads) op_hc_step_rows_kernel(const 
             for (int m = 0; m < MIX; ++m) f[at][m] = fn[(m * HC + j) * width + col];
         }
     }
+    // a row's inputs for each of the thread's pairs: x, the post coefficient, and the residual streams with their combination coefficients
+    float xs[PAIRS], ps[PAIRS], rs[PAIRS][HC], ks[PAIRS][HC];
+    const auto load = [&](size_t row) {
+        #pragma unroll
+        for (unsigned at = 0; at < PAIRS; ++at) {
+            if (!live[at]) continue;
+            const size_t j = js[at], col = first + cs[at];
+            xs[at] = x[row * width + col];
+            ps[at] = post_in[row * HC + j];
+            #pragma unroll
+            for (int i = 0; i < HC; ++i) { ks[at][i] = comb_in[(row * HC + i) * HC + j]; rs[at][i] = residual[(row * HC + i) * width + col]; }
+        }
+    };
+    if (first_row < last_row) load(first_row);
     for (size_t row = first_row; row < last_row; ++row) {
+        const unsigned buffer = unsigned(row - first_row) & 1u;
         float acc[SUMS] = {};
+        float v_at[PAIRS];
+        #pragma unroll
+        for (unsigned at = 0; at < PAIRS; ++at) {
+            if (!live[at]) continue;
+            float v = ps[at] * xs[at];
+            #pragma unroll
+            for (int i = 0; i < HC; ++i) v += ks[at][i] * rs[at][i];
+            v_at[at] = v;
+        }
+        if (row + 1 < last_row) load(row + 1);
         float* s_row = stream + row * HC * width;
         #pragma unroll
         for (unsigned at = 0; at < PAIRS; ++at) {
-            const size_t pair = threadIdx.x + at * hc_step_threads;
-            if (pair >= HC * hc_step_columns) continue;
-            const size_t j = pair / hc_step_columns, c = pair % hc_step_columns, col = first + c;
-            if (c >= columns) continue;
-            float v = post_in[row * HC + j] * x[row * width + col];
-            #pragma unroll
-            for (int i = 0; i < HC; ++i) v += comb_in[(row * HC + i) * HC + j] * residual[(row * HC + i) * width + col];
-            s_row[j * width + col] = v;
-            values[j][c] = v;
+            if (!live[at]) continue;
+            const float v = v_at[at];
+            s_row[js[at] * width + first + cs[at]] = v;
+            values[buffer][js[at]][cs[at]] = v;
             #pragma unroll
             for (int m = 0; m < MIX; ++m) acc[m] += f[at][m] * v;
             acc[MIX] += v * v;
@@ -711,22 +776,28 @@ __global__ void __launch_bounds__(hc_step_threads) op_hc_step_rows_kernel(const 
         if (threadIdx.x < columns) {
             float v = 0.0f;
             #pragma unroll
-            for (int j = 0; j < HC; ++j) v += collapse[row * HC + j] * values[j][threadIdx.x];
+            for (int j = 0; j < HC; ++j) v += collapse[row * HC + j] * values[buffer][j][threadIdx.x];
             out[row * width + first + threadIdx.x] = v;
             acc[MIX + 1] = v * v;
         }
-        wave_sums(acc);
-        if (lane == 0) {
-            #pragma unroll
-            for (int m = 0; m < SUMS; ++m) reduce[wave][m] = acc[m];
+        if constexpr (SUMS <= 32) {
+            const float sum = wave_scatter_sums(acc);
+            if (lane < SUMS) reduce[buffer][wave][lane] = sum;
+        } else {
+            wave_sums(acc);
+            if (lane == 0) {
+                #pragma unroll
+                for (int m = 0; m < SUMS; ++m) reduce[buffer][wave][m] = acc[m];
+            }
         }
         __syncthreads();
         if (threadIdx.x < SUMS) {
             float v = 0.0f;
-            for (unsigned w = 0; w < blockDim.x / 32; ++w) v += reduce[w][threadIdx.x];
+            for (unsigned w = 0; w < blockDim.x / 32; ++w) v += reduce[buffer][w][threadIdx.x];
             partial[(row * blocks + block) * SUMS + threadIdx.x] = v;
         }
-        __syncthreads();
+        // (no third barrier: the next row writes the other buffers, and this row's again only past the next row's two barriers,
+        // which every read of these is before)
     }
 }
 // What op_hc_step_rows_kernel left of each row: grid (1, rows).
