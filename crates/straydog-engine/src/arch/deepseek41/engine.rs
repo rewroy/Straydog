@@ -245,6 +245,17 @@ impl RowRegion {
     }
 }
 
+/// A grouped pass starts the next wave's fills before it waits for this wave's (DS41_PREFETCH_FIRST=0 turns it off): this wave requested
+/// first, which holds its VRAM hits, then the next wave's guesses, then the wait. Each device's next copies are then queued behind this
+/// wave's, and its link does not wait for the host to wake from the acquire and ask for them (the second device's also for the first's
+/// acquire and prefetch). On two R9700s (UD-IQ2_XXS, a recorded 26-turn agent session replayed, test servers alternated) the first tokens
+/// after the first request took 104.08 / 101.72 s against 109.33 / 106.64 s, the host's wait for waves 12.4 / 12.2 s against 21.4 / 18.8;
+/// with the guesses taken before this wave was held they took 112.06 / 113.63 s against 103.62 / 102.81 (4% of the VRAM hits lost).
+fn prefetch_first() -> bool {
+    static FIRST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FIRST.get_or_init(|| std::env::var("DS41_PREFETCH_FIRST").map_or(true, |value| value.trim() != "0"))
+}
+
 /// DS41_SUM_OVERLAP=0 (development): a long pass's attention sums on the devices' streams, a batch at a time, as before the copies
 /// beside the compute (Engine::sum_parts_start).
 fn sum_overlap() -> bool {
@@ -3611,15 +3622,34 @@ impl<'a, T: Tensors> Engine<'a, T> {
             let mut acquired = Vec::with_capacity(self.shards.len());
             // (under DS41_PROFILE: the host's share of the fills, apart from the devices' wait)
             let (mut acquiring, mut prefetching) = (0f64, 0f64);
+            let ahead_first = prefetch_first();
+            if ahead_first {
+                // (every device's next fills queued before any waits: prefetch_first; this wave requested first, which holds its hits,
+                // so that the next wave's guesses take none of them: taken first, they cost 4% of the VRAM hits and 10% of the first tokens)
+                for shard in &mut self.shards {
+                    let started = std::time::Instant::now();
+                    if index > 0 {
+                        shard.experts.request_bulk(&mut shard.gpu, layer, &experts(wave))?;
+                    }
+                    if let Some(next) = waves.get(index + 1) {
+                        shard.experts.prefetch_bulk(&mut shard.gpu, layer, &experts(next), true)?;
+                    } else if !ahead.is_empty() {
+                        shard.experts.prefetch_bulk(&mut shard.gpu, layer + 1, &ahead, true)?;
+                    }
+                    prefetching += started.elapsed().as_secs_f64();
+                }
+            }
             for shard in &mut self.shards {
                 let started = std::time::Instant::now();
                 acquired.push(shard.experts.acquire(&mut shard.gpu, layer, &experts(wave))?);
                 check_slots(shard, layer, &experts(wave), acquired.last().unwrap(), 2 * gate_bytes + down_bytes, false)?;
                 let issued = std::time::Instant::now();
-                if let Some(next) = waves.get(index + 1) {
-                    shard.experts.prefetch_bulk(&mut shard.gpu, layer, &experts(next), true)?;
-                } else if !ahead.is_empty() {
-                    shard.experts.prefetch_bulk(&mut shard.gpu, layer + 1, &ahead, true)?;
+                if !ahead_first {
+                    if let Some(next) = waves.get(index + 1) {
+                        shard.experts.prefetch_bulk(&mut shard.gpu, layer, &experts(next), true)?;
+                    } else if !ahead.is_empty() {
+                        shard.experts.prefetch_bulk(&mut shard.gpu, layer + 1, &ahead, true)?;
+                    }
                 }
                 acquiring += (issued - started).as_secs_f64();
                 prefetching += issued.elapsed().as_secs_f64();
