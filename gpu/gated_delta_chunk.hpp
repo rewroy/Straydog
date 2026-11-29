@@ -616,34 +616,31 @@ __global__ void __launch_bounds__(32 * gdn_scan_warps) gdn_chunk_scan_f32(float*
     for (unsigned key = 0; key < KEYS; ++key) state[(head * 128 + own + key) * 128 + col] = m[key];
 }
 
-// The scan on the tensor cores (CUDA, sm_80 and later), one form a kernel, the same chunk algebra and the same inputs as gdn_chunk_scan_f32:
-//   gdn_chunk_scan_h<P, 1>: FP16 operands, a product one mma.sync m16n8k16 (F32 sums);
+// The scan on the tensor cores (CUDA, sm_80 and later; the default there, STRAYDOG_GDN_SCAN=fp32 keeps gdn_chunk_scan_f32), the same chunk
+// algebra and the same inputs as gdn_chunk_scan_f32:
+//   gdn_chunk_scan_h<P, 1>: FP16 operands, a product one mma.sync m16n8k16 (F32 sums), the default;
 //   gdn_chunk_scan_h<P, 2>: each operand two FP16 pieces (the value rounded, then what it leaves rounded), a product three mma (hi hi, hi lo,
-//                           lo hi), which carries about F32's bits;
-//   gdn_chunk_scan_t<P>:    TF32 operands (rounded to nearest), a product one mma.sync m16n8k8.
+//                           lo hi), which carries about F32's bits (STRAYDOG_GDN_SCAN=fp16x2: the control that a change of the sums alone
+//                           gives, for the quality yardstick).
 // A block of four warps takes 64 columns of one value head as gdn_chunk_scan_f32 does, a warp 16 columns and all 128 keys, its state transposed
 // (M^T, 16 columns x 128 keys) in sixteen m16n8 accumulator tiles: the A operand of the products against it, and each product's result is the
-// next one's A (an accumulator tile pair is an m16n8k16 A fragment; one tile is an m16n8k8 TF32 one with its k permuted, gdn_ta):
+// next one's A (an accumulator tile pair is an m16n8k16 A fragment):
 //   P^T = M^T K, S^T = M^T Q;  C^T = U^T - P^T W^T;  out^T = g S^T + C^T B^T;  M^T = g_end M^T + (e C)^T K^T,
 // every product from a zero accumulator and the state's decay in F32 fused multiply-adds with g_end as two floats, as the F32 kernel's. A
 // chunk's floats come in by cp.async while the chunk before is multiplied; the block then makes the chunk's B operands once (keys and queries
 // by token, keys by key, W and B), rounded to the form's pieces, in shared memory in the rows ldmatrix reads (8 rows of 16 bytes a matrix,
 // the rows in other banks), so a warp takes four B registers in one instruction and no warp rounds what another has. One layer's launch,
-// P = 1, RTX 5070 Ti, synthetic chunks: 384 tokens 0.170 ms (F32) -> 0.060 (fp16), 0.164 (fp16x2), 0.094 (tf32); 4,096 tokens 1.614 ->
-// 0.491, 1.466, 0.786. This card's mma.sync with F32 sums runs at 51.7 TFLOPS, its F32 fused multiply-adds at 49.8: the forms gain by
-// what each instruction carries (a 16 x 8 x 16 product from registers) where the F32 kernel waits on shared memory for every operand.
-// On a real 32K read a launch's outputs are within 1.2e-5 of its largest output of the F32 kernel's (fp16x2), 1.2e-3 (fp16) and 1.5e-3 (tf32),
-// its values well inside FP16's range (|W| <= 1, |U| <= 10, |state| <= 26). By Qwen's fixed tokens (24 prompts of 17K to 33K tokens, the
-// experts on their F32 kernels) the KL to the F32 kernel is 1.36e-2 (fp16x2), 2.12e-2 (fp16), 1.19e-2 (tf32), where Q8_0 K/V's to FP16
-// K/V is 1.14e-2: even sums to F32's bits part there, so the default stays the F32 kernel.
+// P = 1, RTX 5070 Ti, synthetic chunks: 384 tokens 0.170 ms (F32) -> 0.060 (fp16), 0.164 (fp16x2); 4,096 tokens 1.614 -> 0.491, 1.466.
+// This card's mma.sync with F32 sums runs at 51.7 TFLOPS, its F32 fused multiply-adds at 49.8: the forms gain by what each instruction
+// carries (a 16 x 8 x 16 product from registers) where the F32 kernel waits on shared memory for every operand.
+// On a real 32K read a launch's outputs are within 1.2e-3 of its largest output of the F32 kernel's (fp16; fp16x2 1.2e-5), its values well
+// inside FP16's range (|W| <= 1, |U| <= 10, |state| <= 26). By Qwen's fixed tokens (72 prompts of 16,896 to 30,720 tokens from nine texts,
+// 32 tokens each, the experts on their F32 kernels), against the F32 kernel and paired with the control's: KL 5.81e-3 (the control 5.85e-3,
+// Q8_0 K/V to FP16 K/V 5.40e-3), the difference -4e-5 [-1.5e-3, +1.2e-3] (95%, the prompts resampled); top-1 96.7% (-0.8 [-1.9, +0.1]);
+// perplexity +0.48% (+0.20 [-0.20, +0.60] points). A TF32 form (m16n8k8, 0.094 ms at 384 tokens) had a perplexity worse than the control's
+// (+0.47 [+0.05, +0.92] points) and is not kept.
 __device__ __forceinline__ void gdn_hmma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-
-__device__ __forceinline__ void gdn_tmma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
@@ -652,12 +649,6 @@ __device__ __forceinline__ void gdn_tmma(float (&d)[4], const uint32_t (&a)[4], 
 __device__ __forceinline__ void gdn_ldsm4(uint32_t (&r)[4], const uint32_t* p) {
     const unsigned at = static_cast<unsigned>(__cvta_generic_to_shared(p));
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(at));
-}
-
-__device__ __forceinline__ uint32_t gdn_tf32(float x) {
-    uint32_t r;
-    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
-    return r;
 }
 
 // Two floats as FP16 pieces packed in pairs (the first in the low half): word 0 the values rounded, word 1 (Mode 2) what they leave rounded.
@@ -682,15 +673,6 @@ __device__ __forceinline__ void gdn_ha(const float (&t0)[4], const float (&t1)[4
     gdn_hpack<Mode>(t1[2], t1[3], w); for (int k = 0; k < Mode; ++k) a[k][3] = w[k];
 }
 
-// An m16n8k8 TF32 A operand from one m16n8 accumulator tile, its k permuted: k = tig is the tile's column 2 tig, k = tig + 4 its column
-// 2 tig + 1 (the B operands are stored in the same order: a row's eight k as the four even, then the four odd).
-__device__ __forceinline__ void gdn_ta(const float (&t)[4], uint32_t (&a)[4]) {
-    a[0] = gdn_tf32(t[0]); a[1] = gdn_tf32(t[2]); a[2] = gdn_tf32(t[1]); a[3] = gdn_tf32(t[3]);
-}
-
-// The word at k of a TF32 B row (gdn_ta's order).
-__device__ __forceinline__ unsigned gdn_t_at(unsigned k) { return (k / 8) * 8 + (k % 2) * 4 + (k % 8) / 2; }
-
 // D += A B for piece operands: Mode 1 one mma; Mode 2 the two smaller products into `fine`, the large one into `large` (not `small`: a macro of the Windows headers).
 template<int Mode>
 __device__ __forceinline__ void gdn_hprod(float (&large)[4], float (&fine)[4], const uint32_t (&a)[Mode][4], const uint32_t (&b0)[Mode], const uint32_t (&b1)[Mode]) {
@@ -702,14 +684,12 @@ __device__ __forceinline__ void gdn_hprod(float (&large)[4], float (&fine)[4], c
 }
 
 constexpr unsigned gdn_h_kq = 68, gdn_h_row = 12;   // words a row: a token's 64 key pairs and 4 of padding; 8 pairs and 4 (keys, W, B)
-constexpr unsigned gdn_t_kq = 132, gdn_t_row = 20;  // the same for TF32: a token's 128 keys and 4; 16 and 4
 
 constexpr size_t gdn_tc_floats = 2 * 128 * 16 + 2 * 16 * 16 + 2 * 16;   // a chunk's floats as they come: keys and queries, W, B, g and e
 
 template<int Mode> constexpr size_t gdn_h_shared_bytes() {
     return 4 * (gdn_tc_floats + 2 * 16 + size_t(Mode) * (2 * 16 * gdn_h_kq + 128 * gdn_h_row + 2 * 16 * gdn_h_row));
 }
-constexpr size_t gdn_t_shared_bytes() { return 4 * (gdn_tc_floats + 2 * 16 + 2 * 16 * gdn_t_kq + 128 * gdn_t_row + 2 * 16 * gdn_t_row); }
 
 // The parts the forms share: the chunk's floats issued by cp.async, a thread's U, and where the state's tiles are.
 template<int P>
@@ -754,7 +734,7 @@ struct GdnTcChunk {
 
 template<int P, int Mode>
 __global__ void __launch_bounds__(32 * gdn_scan_warps) gdn_chunk_scan_h(float* state, size_t count, const float* scratch, float* output, float* history) {
-#if __CUDA_ARCH__ >= 800   // (sm_75 has no m16n8k16 or TF32: gdn_chunk_scan_cuda does not launch this kernel there)
+#if __CUDA_ARCH__ >= 800   // (sm_75 has no m16n8k16: gdn_chunk_scan_cuda does not launch this kernel there)
     using H = QwenHeads<P>;
     using C = GdnTcChunk<P>;
     constexpr unsigned CT = C::CT, THREADS = C::THREADS, KQF = C::KQF, KQ = 2 * CT * gdn_h_kq, KT = 128 * gdn_h_row, WB = 2 * CT * gdn_h_row;
@@ -907,130 +887,11 @@ __global__ void __launch_bounds__(32 * gdn_scan_warps) gdn_chunk_scan_h(float* s
 #endif
 }
 
-template<int P>
-__global__ void __launch_bounds__(32 * gdn_scan_warps) gdn_chunk_scan_t(float* state, size_t count, const float* scratch, float* output, float* history) {
-#if __CUDA_ARCH__ >= 800   // (sm_75 has no m16n8k16 or TF32: gdn_chunk_scan_cuda does not launch this kernel there)
-    using H = QwenHeads<P>;
-    using C = GdnTcChunk<P>;
-    constexpr unsigned CT = C::CT, THREADS = C::THREADS, KQF = C::KQF;
-    extern __shared__ SD_ALIGN(16) float smem[];
-    float* in = smem;
-    float* ge = in + gdn_tc_floats;
-    uint32_t* kq = reinterpret_cast<uint32_t*>(ge + 2 * CT);    // [keys 0, queries 1][token][key, gdn_t_at order]
-    uint32_t* kk = kq + 2 * CT * gdn_t_kq;                      // [key][token, gdn_t_at order]
-    uint32_t* wb = kk + 128 * gdn_t_row;                        // [W 0, B 1][token t][s, gdn_t_at order]
-    const C at(count, scratch);
-    const unsigned lane = threadIdx.x % 32;
-    const unsigned lrow = 8 * (lane / 16) + lane % 8, lhalf = 4 * (lane / 8 % 2);   // ldmatrix over two row groups, the even and odd k
-    const unsigned rrow = lane % 8, rquad = 4 * (lane / 8);                         // ldmatrix over one row group, its 16 k
-    const size_t chunks = (count + CT - 1) / CT;
-    const size_t block = size_t(blockIdx.y) * gridDim.x + blockIdx.x, blocks = size_t(gridDim.x) * gridDim.y;
-    for (size_t i = block * THREADS + at.thread; i < 4 * H::channels; i += blocks * THREADS) history[i] = scratch[at.layout.history + i];
-    float m[16][4], next_u[2][4];
-    #pragma unroll
-    for (unsigned kt = 0; kt < 16; ++kt)
-        #pragma unroll
-        for (unsigned i = 0; i < 4; ++i) m[kt][i] = state[at.state_at(kt, i)];
-    at.issue(in, 0);
-    at.fetch(next_u, 0);
-    for (size_t chunk = 0; chunk < chunks; ++chunk) {
-        const size_t first = chunk * CT;
-        float u[2][4];
-        #pragma unroll
-        for (unsigned nt = 0; nt < 2; ++nt) for (unsigned i = 0; i < 4; ++i) u[nt][i] = next_u[nt][i];
-        gdn_copy_wait();
-        __syncthreads();
-        for (unsigned i = at.thread; i < 2 * 128 * CT; i += THREADS) {
-            const unsigned t = i % CT, key = i / CT % 128, which = i / (128 * CT);
-            const uint32_t w = gdn_tf32(in[i]);
-            kq[(which * CT + t) * gdn_t_kq + gdn_t_at(key)] = w;
-            if (which == 0) kk[key * gdn_t_row + gdn_t_at(t)] = w;
-        }
-        for (unsigned i = at.thread; i < 2 * CT * CT; i += THREADS) {
-            const unsigned s = i % CT, t = i / CT % CT, which = i / (CT * CT);
-            wb[(which * CT + t) * gdn_t_row + gdn_t_at(s)] = gdn_tf32(in[KQF + i]);
-        }
-        if (at.thread < 2 * CT) ge[at.thread] = in[KQF + 2 * CT * CT + at.thread];
-        __syncthreads();
-        if (chunk + 1 < chunks) { at.issue(in, chunk + 1); at.fetch(next_u, chunk + 1); }
-        const float* sg = ge, *se = ge + CT;
-        float p[2][4] = {}, s[2][4] = {};
-        #pragma unroll
-        for (unsigned kt = 0; kt < 16; ++kt) {
-            uint32_t a[4], kb[4], qb[4];
-            gdn_ta(m[kt], a);
-            gdn_ldsm4(kb, kq + lrow * gdn_t_kq + 8 * kt + lhalf);
-            gdn_ldsm4(qb, kq + (CT + lrow) * gdn_t_kq + 8 * kt + lhalf);
-            gdn_tmma(p[0], a, kb[0], kb[1]);
-            gdn_tmma(p[1], a, kb[2], kb[3]);
-            gdn_tmma(s[0], a, qb[0], qb[1]);
-            gdn_tmma(s[1], a, qb[2], qb[3]);
-        }
-        float c[2][4];
-        {
-            uint32_t a0[4], a1[4];
-            gdn_ta(p[0], a0); gdn_ta(p[1], a1);
-            #pragma unroll
-            for (unsigned nt = 0; nt < 2; ++nt) {
-                uint32_t b[4];
-                gdn_ldsm4(b, wb + (8 * nt + rrow) * gdn_t_row + rquad);
-                float d[4] = {};
-                gdn_tmma(d, a0, b[0], b[1]);
-                gdn_tmma(d, a1, b[2], b[3]);
-                #pragma unroll
-                for (unsigned i = 0; i < 4; ++i) c[nt][i] = u[nt][i] - d[i];
-            }
-        }
-        {
-            uint32_t a0[4], a1[4];
-            gdn_ta(c[0], a0); gdn_ta(c[1], a1);
-            #pragma unroll
-            for (unsigned nt = 0; nt < 2; ++nt) {
-                uint32_t b[4];
-                gdn_ldsm4(b, wb + (CT + 8 * nt + rrow) * gdn_t_row + rquad);
-                float d[4] = {};
-                gdn_tmma(d, a0, b[0], b[1]);
-                gdn_tmma(d, a1, b[2], b[3]);
-                #pragma unroll
-                for (unsigned i = 0; i < 4; ++i) {
-                    const unsigned tt = 8 * nt + 2 * at.tig + (i & 1), col = at.gid + 8 * (i >> 1);
-                    if (first + tt < count) output[((first + tt) * H::value + at.head) * 128 + at.c0 + col] = fmaf(sg[tt], s[nt][i], d[i]);
-                }
-            }
-        }
-        #pragma unroll
-        for (unsigned nt = 0; nt < 2; ++nt)
-            #pragma unroll
-            for (unsigned i = 0; i < 4; ++i) {
-                const unsigned tt = 8 * nt + 2 * at.tig + (i & 1);
-                c[nt][i] *= tt == CT - 1 ? 1.0f : se[tt];
-            }
-        const float gend = sg[CT - 1], gend_low = se[CT - 1];
-        uint32_t a0[4], a1[4];
-        gdn_ta(c[0], a0); gdn_ta(c[1], a1);
-        #pragma unroll
-        for (unsigned kt = 0; kt < 16; ++kt) {
-            uint32_t b[4];
-            gdn_ldsm4(b, kk + (8 * kt + rrow) * gdn_t_row + rquad);
-            float acc[4] = {};
-            gdn_tmma(acc, a0, b[0], b[1]);
-            gdn_tmma(acc, a1, b[2], b[3]);
-            #pragma unroll
-            for (unsigned i = 0; i < 4; ++i) m[kt][i] = fmaf(m[kt][i], gend, fmaf(m[kt][i], gend_low, acc[i]));
-        }
-    }
-    #pragma unroll
-    for (unsigned kt = 0; kt < 16; ++kt)
-        #pragma unroll
-        for (unsigned i = 0; i < 4; ++i) state[at.state_at(kt, i)] = m[kt][i];
-#endif
-}
-
-// The CUDA scan's form (STRAYDOG_GDN_SCAN, read once per Device): fp16, fp16x2 or tf32 the tensor-core kernels above from sm_80, anything
-// else (or before sm_80) gdn_chunk_scan_f32.
+// The CUDA scan's form (STRAYDOG_GDN_SCAN, read once per Device) from sm_80: fp32 gdn_chunk_scan_f32, fp16x2 the two-piece form, anything else
+// (unset) the FP16 form; before sm_80 gdn_chunk_scan_f32.
 inline int gdn_scan_form_named(const char* name) {
     const std::string form = name ? name : "";
-    return form == "fp16" ? 1 : form == "fp16x2" ? 2 : form == "tf32" ? 3 : 0;
+    return form == "fp32" ? 0 : form == "fp16x2" ? 2 : 1;
 }
 template<int P>
 void gdn_chunk_scan_cuda(Device& d, float* state, size_t count, const float* scratch, float* output, float* history) {
@@ -1044,7 +905,6 @@ void gdn_chunk_scan_cuda(Device& d, float* state, size_t count, const float* scr
             check(cudaFuncSetAttribute(gdn_chunk_scan_h<P, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(gdn_h_shared_bytes<2>())));
             gdn_chunk_scan_h<P, 2><<<grid, threads, gdn_h_shared_bytes<2>(), d.stream>>>(state, count, scratch, output, history);
             return;
-        case 3: gdn_chunk_scan_t<P><<<grid, threads, gdn_t_shared_bytes(), d.stream>>>(state, count, scratch, output, history); return;
         default: gdn_chunk_scan_f32<P><<<grid, threads, 0, d.stream>>>(state, count, scratch, output, history); return;
     }
 }

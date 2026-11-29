@@ -1425,6 +1425,9 @@ for bit. A deliberate numerical change is checked against an F32-GEMM run, then 
   F32 fused multiply-adds with g_end as two floats, and the real kernel's error matches a staged F64 emulation of the same
   algorithm (every stage rounded as the GPU rounds it, run on the same activations). The first logits after a 95K read differ
   from the token scan's by KL 6.7e-4 (242K: 1.6e-5), where the token scan at another batch width differs by 4.4e-2 (1.6e-5).
+  On CUDA from sm_80 the products against the state of the same chunked recurrence run on the tensor cores (`gdn_chunk_scan_h`, FP16 operands,
+  a product one mma.sync m16n8k16, the B operands made once a chunk by the block in the rows ldmatrix reads; one layer's launch of 384 tokens
+  on an RTX 5070 Ti 0.170 -> 0.060 ms); `STRAYDOG_GDN_SCAN=fp32` keeps the F32 kernel below, which also runs before sm_80.
   On CUDA the same chunked recurrence is scanned by `gdn_chunk_scan_f32` (`gpu/gated_delta_chunk.hpp`, `gdn_chunk_prep` shared, writing the
   normalized keys and queries as floats where RDNA4 writes bf16 pieces): the products against the state in F32 fused multiply-adds. A block of two
   warps takes 32 columns of one value head, a warp 16 of them, two lanes a column, each lane holding its column's state for 64 of the 128 keys in

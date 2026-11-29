@@ -179,7 +179,7 @@ void gdn_prefill(Device& d, void* const* pointers, const int* kinds, void* conv,
             continue;
         }
 #else
-        // (CUDA: the same chunks of 16 tokens, the scan in F32 FMAs or on the tensor cores as STRAYDOG_GDN_SCAN says: gdn_chunk_scan_cuda)
+        // (CUDA: the same chunks of 16 tokens, the scan on the tensor cores with FP16 operands from sm_80, else in F32 FMAs: gdn_chunk_scan_cuda)
         if (d.gdn_chunked && count > 1 && GdnChunkLayout<P>(count).total <= d.input_capacity) {
             gdn_chunk_prep<P><<<dim3(unsigned((count + gdn_chunk_tokens - 1) / gdn_chunk_tokens), unsigned(H::key)), 640, 0, d.stream>>>(rows,
                 static_cast<const float*>(conv), static_cast<const float*>(pointers[5]), beta + first * H::value, alpha + first * H::value,
