@@ -319,9 +319,10 @@ fn layer_prefill_room(memory: u64, pinned: u64, now: Option<u64>) -> Option<u64>
 
 /// Layer ordering pays for loading every routed bank once when the ordinary path would reread banks that do not fit in RAM (`room`, from
 /// [`layer_prefill_room`]): under memory pressure, the ordinary path reads them from the drive again every batch (32.6K new on the
-/// RTX 5070 Ti with 4.1 GiB available: 161.8 s, layer order 73.0 s at 256 rows). Large shortages amortize it over two ordinary batches; a
-/// slight shortage needs three full maximum-sized batches, and either [`LAYER_PREFILL_SHORT_ROWS`] (`rows`, from
-/// [`Group::layer_prefill_rows`]). Where the banks fit, layer order is taken from `fit_halves` half ordinary batches (0: never; see
+/// RTX 5070 Ti with 4.1 GiB available: 161.8 s, layer order 73.0 s at 256 rows). Any shortage amortizes it over more than one ordinary
+/// batch, at [`LAYER_PREFILL_SHORT_ROWS`] (`rows`, from [`Group::layer_prefill_rows`]): a slight one too, where the ordinary path,
+/// reading the layers through the cache in turn, finds gone what the layers before it evicted (an RTX 5070 Ti PC at --vram 5.5, a 2,076-token prompt with a room of 33.3 GB for
+/// 42.3 GB of banks: the ordinary path 10.18-10.76 s, layer order 7.97-8.42 with a room of 32.0 GB and two buffers read ahead). Where the banks fit, layer order is taken from `fit_halves` half ordinary batches (0: never; see
 /// [`layer_prefill_fit_halves`]) when it can take [`LAYER_PREFILL_FIT_ROWS`]: every batch of the ordinary path streams most of the absent experts again (IQ2_XS on
 /// an RTX 5070 Ti at 10 GiB, ordinary batches of 4096 rows, layer order at 2048: 8981 new 10.4 to 12.4 s against 8.4 to 8.6, 55 to 61
 /// thousand experts streamed against 25.5; 6357 new 7.9 to 8.5 s against 7.3 to 7.7; 4519 new 6.2 to 6.5 s against 6.4 to 6.7).
@@ -331,11 +332,7 @@ fn layer_prefill_needed(new_tokens: usize, batch: usize, ordinary: usize, banks:
     }
     let Some(room) = room else { return false };
     if banks <= room || rows < LAYER_PREFILL_SHORT_ROWS { return false; }
-    if u128::from(banks) * 10 >= u128::from(room) * 13 {
-        new_tokens > ordinary.max(batch).max(1)
-    } else {
-        new_tokens / batch.max(crate::gpu::LONG_PREFILL_ROWS as usize) >= 3
-    }
+    new_tokens > ordinary.max(batch).max(1)
 }
 
 /// The spans a resident prefill runs: the first layer alone, then each device's decoder layers (`boundaries`, from layer 1) in spans of at most
@@ -7695,11 +7692,13 @@ mod layer_prefill_policy_tests {
         layer_prefill_needed(new,batch,ordinary,banks,layer_prefill_room(memory,pinned,None),512,0)
     }
     #[test]
-    fn a_small_shortage_needs_three_full_maximum_batches() {
+    fn a_small_shortage_takes_layer_order_past_one_ordinary_batch_as_a_large_one_does() {
+        // 32 GiB less 1 pinned and 4 left free: a room of 27 GiB for 31 GiB of banks
         let needed=|n,b|needed(n,b,4096,31*G,32*G,G);
-        assert!(!needed(2548,256));
-        assert!(!needed(3*4096-1,256));assert!(needed(3*4096,256));
-        assert!(!needed(3*8192-1,8192));assert!(needed(3*8192,8192));
+        assert!(!needed(4096,256));assert!(needed(4097,256));
+        assert!(!needed(8192,8192));assert!(needed(8193,8192));
+        // the RTX 5070 Ti PC's 2,076-token prompt at a room of 33.3 GB for 42.3 GB of banks, ordinary batches of 2048 rows
+        assert!(layer_prefill_needed(2076,2048,2048,42283827200,Some(33_300_000_000),256,3));
     }
     #[test]
     fn a_large_shortage_keeps_long_iq2_and_a_follow_up_that_spans_two_actual_batches() {
@@ -7707,9 +7706,9 @@ mod layer_prefill_policy_tests {
         assert!(needed(3232,256,2048,39*G,32*G,G));
         assert!(!needed(2048,256,2048,39*G,32*G,G));
         assert!(!needed(3232,256,4096,39*G,32*G,G));
-        // A 1.3x shortage is the boundary for the two-batch choice: 16-2-4 = 10 GiB usable.
-        assert!(needed(2049,256,2048,13*G,16*G,2*G));
-        assert!(!needed(2049,256,2048,13*G-1,16*G,2*G));
+        // any shortage takes it, and none does not: 16-2-4 = 10 GiB usable
+        assert!(needed(2049,256,2048,10*G+1,16*G,2*G));
+        assert!(!needed(2049,256,2048,10*G,16*G,2*G));
     }
     #[test]
     fn fitting_banks_and_unknown_ram_keep_the_ordinary_path() {
