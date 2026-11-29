@@ -569,7 +569,7 @@ fn stays_in_the_log(line: &str) -> bool {
      "Straydog row proofs:", "Straydog layer split", "Straydog expert slots by device", "Straydog pipelined", "Straydog state digest", "Straydog pass:",
      "Straydog assist profile:", "Straydog expert reuse", "Straydog vision", "Straydog row cache:",
      "Straydog DSpark calibration", "Straydog memory at the start", "PHASES ", "Straydog could not reset after a failed generation",
-     "Straydog failure place: ", "Straydog gather ahead", "Straydog host tier"]
+     "Straydog failure place: ", "Straydog gather ahead", "Straydog host tier", "Straydog trees:"]
         .iter().any(|start| line.starts_with(start))
 }
 
