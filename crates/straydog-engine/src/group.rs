@@ -919,9 +919,9 @@ impl Group {
         self.backends[0].layer_prefill_rows(bytes, staging)
     }
 
-    pub fn begin_layer_prefill(&mut self, bytes: u64, staging: bool) -> Result<Option<u64>> {
+    pub fn begin_layer_prefill(&mut self, bytes: u64, staging: bool, rows: u64, ring: bool, held: bool) -> Result<Option<u64>> {
         if self.backends.len() != 1 || self.parts { return Ok(None); }
-        self.backends[0].begin_layer_prefill(bytes, staging)
+        self.backends[0].begin_layer_prefill(bytes, staging, rows, ring, held)
     }
 
     pub fn load_layer_bank(&mut self, layer: usize, ahead: bool) -> Result<()> { self.backends[0].load_layer_bank(layer, ahead) }

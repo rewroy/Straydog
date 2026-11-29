@@ -208,6 +208,51 @@ fn widened_prefill_rows(current: u64, free: u64) -> u64 {
         .unwrap_or(current)
 }
 
+/// The batches a layer-order pass may take, widest first.
+const LAYER_CAPACITIES: [u64; 9] = [2048, 1024, 512, 256, 128, 64, 32, 16, 8];
+
+/// The narrowest batch a pass takes to leave its rows' ring room ([`Backend::layer_ring_capacity`]): the narrowest it was measured at.
+const RING_LEAST_ROWS: u64 = 256;
+
+/// [`Backend::layer_ring_capacity`] with the slots' `margin`.
+fn ring_capacity(bank_bytes: u64, free: u64, margin: u64, capacity: u64, rows: u64, ring: bool, held: bool) -> u64 {
+    let row = WIDTH as u64 * 4;
+    let beside = |batch: u64, extra: u64| bank_bytes + prefill_workspace_bytes(batch) + extra + margin + 3 * ALLOCATION_TAIL <= free;
+    if !ring || rows == 0 || held && beside(capacity, rows * row + 2 * ALLOCATION_TAIL) {
+        return capacity;
+    }
+    let ring_bytes = |batch: u64| { let (slot, slots) = rows_ring_shape(rows, batch); slot * slots * row + 2 * ALLOCATION_TAIL };
+    LAYER_CAPACITIES.into_iter().filter(|batch| *batch <= capacity && *batch >= RING_LEAST_ROWS)
+        .find(|batch| beside(*batch, ring_bytes(*batch))).unwrap_or(capacity)
+}
+
+#[cfg(test)]
+mod ring_capacity_tests {
+    use super::{prefill_workspace_bytes, ring_capacity, ALLOCATION_TAIL, WIDTH};
+
+    /// Decides: a pass whose rows fit whole beside its batch keeps the batch; one whose rows go to the host and move beside the compute steps
+    /// its batch down until the rows' ring fits beside it, to 256 rows at the least; one whose rows do not move beside the compute, or a batch
+    /// with room for the ring already, is left as it is.
+    #[test]
+    fn a_batch_steps_down_only_to_leave_the_rows_ring_its_room() {
+        const MIB: u64 = 1 << 20;
+        let (bank, margin, row) = (1060 * MIB, 64 * MIB, WIDTH as u64 * 4);
+        // (the 35,910-token pass on the PC: 512-row batches leave the margin and 11 MB beside them)
+        let free = bank + prefill_workspace_bytes(512) + margin + 3 * ALLOCATION_TAIL + 11 * MIB;
+        assert_eq!(ring_capacity(bank, free, margin, 512, 35_910, true, true), 256, "the ring of 2 x 512 rows (40 MiB) does not fit: 256");
+        assert_eq!(ring_capacity(bank, free, margin, 512, 35_910, false, true), 512, "rows that do not move beside the compute: as before");
+        assert_eq!(ring_capacity(bank, free, margin, 512, 200, true, true), 512, "200 rows held whole beside the batch: as before");
+        // (600 rows, 24.6 MB, fit whole in 30 MiB beside 512-row batches; their ring of two 512-row slots does not)
+        let some = bank + prefill_workspace_bytes(512) + margin + 3 * ALLOCATION_TAIL + 30 * MIB;
+        assert_eq!(ring_capacity(bank, some, margin, 512, 600, true, true), 512, "rows held whole: as before");
+        assert_eq!(ring_capacity(bank, some, margin, 512, 600, true, false), 256, "rows not to be held (STRAYDOG_LAYER_ROWS_VRAM=0) take the ring");
+        let roomy = free + 2 * 512 * row + 2 * ALLOCATION_TAIL;
+        assert_eq!(ring_capacity(bank, roomy, margin, 512, 35_910, true, true), 512, "a ring that fits beside 512 rows: 512");
+        let tight = bank + prefill_workspace_bytes(256) + margin + 3 * ALLOCATION_TAIL;
+        assert_eq!(ring_capacity(bank, tight, margin, 256, 35_910, true, true), 256, "no batch of 256 or more leaves the ring room: as it was");
+    }
+}
+
 /// The rows of a layer-order pass's hidden state (40 KB each) that `free` bytes of VRAM hold beside the slots' `margin`.
 pub(crate) fn layer_rows_room(free: u64, margin: u64) -> u64 {
     free.saturating_sub(margin + 2 * ALLOCATION_TAIL) / (WIDTH as u64 * 4)
@@ -1588,8 +1633,17 @@ impl Backend {
 
     /// The widest layer-order batch whose workspaces fit beside a bank pool of `bank_bytes` in `free` bytes.
     fn layer_prefill_capacity(&self, bank_bytes: u64, free: u64) -> Option<u64> {
-        [2048, 1024, 512, 256, 128, 64, 32, 16, 8].into_iter()
-            .find(|rows| bank_bytes + prefill_workspace_bytes(*rows) + self.slot_margin + 3 * ALLOCATION_TAIL <= free)
+        LAYER_CAPACITIES.into_iter().find(|rows| bank_bytes + prefill_workspace_bytes(*rows) + self.slot_margin + 3 * ALLOCATION_TAIL <= free)
+    }
+
+    /// The batch a layer-order pass of `rows` hidden rows takes beside `bank_bytes` of banks in `free` bytes, `capacity` where nothing asks
+    /// otherwise: where its rows do not fit whole beside it (or are not to be held, `held` false) and are to move between the host and VRAM beside the compute (`ring`), the largest
+    /// batch of at least [`RING_LEAST_ROWS`] that leaves the rows' ring its room ([`rows_ring_shape`]), else `capacity`. On an RTX 5070 Ti PC
+    /// at --vram 5.5 a 35,910-token prompt's 512-row batches left 0.07 GiB beside them, the slots' margin and 11 MB: the ring of two 512-row
+    /// slots (40 MiB) was refused and the rows went up and down apart from the compute, 3.9-4.0 s and 4.5-4.8 s of a 31.3-31.9 s prefill; at
+    /// 256 rows the ring fit, the copies ran beside the compute (no wait) and the prefill took 28.6-28.7 s.
+    fn layer_ring_capacity(&self, bank_bytes: u64, free: u64, capacity: u64, rows: u64, ring: bool, held: bool) -> u64 {
+        ring_capacity(bank_bytes, free, self.slot_margin, capacity, rows, ring, held)
     }
 
     /// Predict [`Backend::begin_layer_prefill`]'s rows after [`Backend::lend_prefill_head`], without allocating or changing anything: what it
@@ -1622,7 +1676,7 @@ impl Backend {
     /// A refused allocation returns None without advancing any model state; the same cleanup is still required.
     /// Without `staging` the staging slots' VRAM goes to the rows as well: layer order loads its banks through the host mirror and
     /// streams no expert, so only an ordinary pass in it (a segment under [`crate::model`]'s minimum) needs them.
-    pub fn begin_layer_prefill(&mut self, bank_bytes: u64, staging: bool) -> Result<Option<u64>> {
+    pub fn begin_layer_prefill(&mut self, bank_bytes: u64, staging: bool, rows: u64, ring: bool, held: bool) -> Result<Option<u64>> {
         if self.slot_stage == 0 || !self.slot_mirror || self.parts != 1 || self.long_prefill.is_some() || bank_bytes == 0 {
             return Ok(None);
         }
@@ -1639,9 +1693,13 @@ impl Backend {
         let (used, budget) = self.budget_memory()?;
         let free = budget.saturating_sub(used) + prefill_workspace_bytes(self.prefill_capacity);
         let Some(capacity) = self.layer_prefill_capacity(bank_bytes, free) else { return Ok(None) };
+        // (the rows' ring kept its room where the rows go to the host: layer_ring_capacity)
+        let widest = capacity;
+        let capacity = self.layer_ring_capacity(bank_bytes, free, capacity, rows, ring, held);
+        let ring_bytes = if capacity < widest { let (slot, slots) = rows_ring_shape(rows, capacity); slot * slots * WIDTH as u64 * 4 + 2 * ALLOCATION_TAIL } else { 0 };
         // (a pool of two banks where it leaves the rows as many: the next layer's bank loads while this one computes, where one bank had the
         // host wait for each layer's compute before the next layer's gather and copies, the GPU idle meanwhile: native load_prefill_bank)
-        let pool_bytes = if self.layer_prefill_capacity(2 * bank_bytes, free) == Some(capacity) { 2 * bank_bytes } else { bank_bytes };
+        let pool_bytes = if self.layer_prefill_capacity(2 * bank_bytes + ring_bytes, free).is_some_and(|two| two >= capacity) { 2 * bank_bytes } else { bank_bytes };
         self.prefill_buffers(capacity)?;
         if self.prefill_capacity < 8 { return Ok(None); }
         let mut pool = std::ptr::null_mut();

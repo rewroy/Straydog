@@ -5086,7 +5086,9 @@ impl Model {
         let trace_prepare = crate::layer_trace::Span::new("prepare", None, position, tokens.len(), 0);
         self.group.lend_prefill_head()?;
         let output: Result<Option<bool>> = (|| {
-            let Some(rows) = self.group.begin_layer_prefill(bank_bytes, staging)? else { return Ok(None) };
+            // (rows that may move beside the compute keep their ring's room in the batch's choice where they cannot be held whole)
+            let ring = self.layer_rows_overlap && crate::gpu::rows_lock_refusal(count as u64 * WIDTH as u64 * 4, self.rows_lockable()).is_none();
+            let Some(rows) = self.group.begin_layer_prefill(bank_bytes, staging, count as u64, ring, self.layer_rows_vram)? else { return Ok(None) };
             self.last_metrics.insert("prefill_order".into(), json!("layer"));
             self.last_metrics.insert("prefill_batch_rows".into(), json!(rows));
             self.last_metrics.insert("prefill_layer_rows".into(), json!(segment));
