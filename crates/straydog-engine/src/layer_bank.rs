@@ -42,13 +42,15 @@ fn resident_reads() -> bool {
 /// Layers a direct pass found in memory and read through the page cache, since the process began (for a request's metrics).
 pub(crate) static CACHED_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The share of a mapped range's pages in memory: the page cache on Linux, the working set on Windows (a lower bound there: pages in the
-/// standby list are not counted, and such a layer is read around the cache as before).
+/// The share of a mapped range's pages in the page cache (Linux). Windows reads around the cache whatever it holds: an RTX 5070 Ti PC
+/// read a second 2,137-token request's layers that the read back had put in memory (16, 13.9 GB, marked by it) through the cache at
+/// ~2.6 GB/s a layer against 5.2-5.5 GB/s direct, and part of them had gone already (7.7 GB less from the drive): prefill 8.63-8.79 ->
+/// 9.74-9.82 s.
 fn resident_share(address: usize, length: usize) -> f64 {
-    if length == 0 { return 0.0; }
+    if length == 0 || cfg!(windows) { return 0.0; }
     // SAFETY: a range of the weights' read-only mapping, which outlives the pass; only its pages' state is asked, not its bytes.
     let range = unsafe { std::slice::from_raw_parts(address as *const u8, length) };
-    if cfg!(windows) { storage::in_working_set(range) } else { storage::resident(range) }
+    storage::resident(range)
 }
 
 impl Plan {
