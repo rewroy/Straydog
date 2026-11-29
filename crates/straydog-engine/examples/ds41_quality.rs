@@ -179,7 +179,12 @@ fn generate(engines: &mut [Engine<'_, files::Files>], files: &files::Files, draf
         let (mut passes, mut rounds, mut drafted, mut widths, mut accepted_all, mut drafting) = (0, 0, 0, [0usize; 4], 0, 0.0);
         let mut verified = false;
         let before = counted(engines);
-        engines.iter_mut().for_each(|engine| drop(engine.take_profile()));
+        // (DS41_PROFILE: the prompt's phases, each engine's, before the generation's)
+        for (at, engine) in engines.iter_mut().enumerate() {
+            let mut phases: Vec<(&str, f64)> = engine.take_profile().into_iter().collect();
+            phases.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (phase, spent) in phases { println!("prefill prompt {index} run {} engine {at} phase {phase}: {spent:.3} s", settings.run); }
+        }
         let started = std::time::Instant::now();
         while emitted.len() < count {
             let next = emitted[emitted.len() - 1];
