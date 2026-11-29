@@ -3551,10 +3551,18 @@ impl<'a, T: Tensors> Engine<'a, T> {
             let (f0, fs) = shard.rows.ffn;
             let role = |r: usize, end: u64| shared.buffer.slice(shared.offsets[r], end - shared.offsets[r]);
             let (gate, up) = (role(0, shared.offsets[1]), role(1, shared.offsets[2]));
-            shard.gpu.linear_gemm(&gate, shared.kinds[0], fs as u64, w as u64, 0, work.x.base(), 0, rows as u64, work.gate.at(f0), ff as u64,
-                             &scratch, half_gemm)?;
-            shard.gpu.linear_gemm(&up, shared.kinds[1], fs as u64, w as u64, 0, work.x.base(), 0, rows as u64, work.up.at(f0), ff as u64,
-                             &scratch, half_gemm)?;
+            if half_gemm {
+                // (gate and up from one FP16 cast of the rows, the products each linear_gemm forms on its own cast)
+                let item = |weights, kind, output| Linear { weights, kind, rows: fs as u64, cols: w as u64, first_row: 0, input: work.x.base() as P,
+                                                            output };
+                shard.gpu.linears(&[item(gate, shared.kinds[0], work.gate.at(f0)), item(up, shared.kinds[1], work.up.at(f0))], rows as u64, 0,
+                                  ff as u64, &scratch)?;
+            } else {
+                shard.gpu.linear_gemm(&gate, shared.kinds[0], fs as u64, w as u64, 0, work.x.base(), 0, rows as u64, work.gate.at(f0), ff as u64,
+                                 &scratch, half_gemm)?;
+                shard.gpu.linear_gemm(&up, shared.kinds[1], fs as u64, w as u64, 0, work.x.base(), 0, rows as u64, work.up.at(f0), ff as u64,
+                                 &scratch, half_gemm)?;
+            }
             shard.gpu.swiglu(work.gate.base(), work.up.base(), rows as u64, ff as u64, clamp_shared, None, work.act.base())?;
         }
         if split && half_gemm {
@@ -3889,6 +3897,9 @@ fn attention_ops(shard: &mut Shard, work: &Work, hp: &Hparams, plan: &AttentionP
     // q_rank floats apart (kv's in its buffer of a batch's rows). It was five: q_a, kv, q's norm, then after q_b kv's norm and rope.
     let fused_rows = !fused && n > 1 && n <= VERIFY_ROWS && kv_rows == n && (n - 1) * hp.q_rank + dim <= (work.kv.bytes / 4) as usize;
     let normed_q = if fused { work.qn } else { work.qr };
+    // The indexer's projection of x, where the rows take it as a GEMM (more than one row), runs with q_a's and kv's below.
+    let early_proj = !fused && !fused_rows && kv_rows == n && n > 1
+        && plan.compressed.is_some_and(|c| c.index_source == layer && plan.groups > 0);
     if fused {
         let (q_a_norm, kv_norm) = (shard.dense(&name(layer, "attn_q_a_norm"))?, shard.dense(&name(layer, "attn_kv_a_norm"))?);
         let side = ops::NormRope {
@@ -3912,8 +3923,13 @@ fn attention_ops(shard: &mut Shard, work: &Work, hp: &Hparams, plan: &AttentionP
         shard.linear(&name(layer, "attn_q_b"), work.qr.base(), n, work.q.base())?;
     } else if kv_rows == n {
         if n > 0 {
-            shard.gpu.linears(&[whole(&q_a, q_work.x.base(), work.qr.base()), whole(&kv, q_work.x.base(), work.kv.base())], n as u64, 0,
-                              0, &scratch)?;
+            // (an indexer layer's projection of the same rows with them: one FP16 cast of x for the three GEMMs, where each cast its own)
+            let mut items = vec![whole(&q_a, q_work.x.base(), work.qr.base()), whole(&kv, q_work.x.base(), work.kv.base())];
+            if early_proj {
+                let proj = shard.dense(&name(layer, "indexer.proj"))?;
+                items.push(whole(&proj, q_work.x.base(), work.index_w.base()));
+            }
+            shard.gpu.linears(&items, n as u64, 0, 0, &scratch)?;
         }
     } else {
         shard.gpu.linears(&[whole(&kv, kv_work.x.base(), work.kv.base())], kv_rows as u64, 0, 0, &scratch)?;
@@ -3961,7 +3977,9 @@ fn attention_ops(shard: &mut Shard, work: &Work, hp: &Hparams, plan: &AttentionP
                                             hp.index_dim as u64, scale, rotation, work.scores.base(), hp.index_top_k as u64, chosen.base(),
                                             within)?;
             } else {
-                shard.linear(&name(layer, "indexer.proj"), q_work.x.base(), n, work.index_w.base())?;
+                if !early_proj {
+                    shard.linear(&name(layer, "indexer.proj"), q_work.x.base(), n, work.index_w.base())?;
+                }
                 shard.gpu.index_select(work.index_q.base(), state_tagged(&keys), work.index_w.base(), q_work.visible[c.ratio].base(), n as u64,
                                        plan.groups as u64, hp.index_heads as u64, hp.index_dim as u64, scale, rotation, work.scores.base(),
                                        hp.index_top_k as u64, chosen.base(), within)?;
