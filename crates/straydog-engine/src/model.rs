@@ -791,9 +791,10 @@ fn layer_rows_overlap_named(value: Option<&str>) -> bool {
 }
 
 /// STRAYDOG_LAYER_ROWS_KEEP: anything but 0 (or unset) keeps a layer-order pass's host rows for the next pass, page-locked where they moved
-/// beside the compute, while the memory available leaves 4 GiB beside them: the next pass of as many rows or fewer takes them as they are, not
-/// locked again (on one R9700 a 32,768-token pass's rows, 1.34 GB, took 268-277 ms to page-lock and 61-64 ms to let go of and free). 0 frees
-/// them behind each pass, as before.
+/// beside the compute, while the memory available leaves [`KV_COMMIT_MARGIN`] beside them (a K/V growth lets go of them first when the
+/// commit is short: `ensure_kv`): the next pass of as many rows or fewer takes them as they are, not locked again (on one R9700 a
+/// 32,768-token pass's rows, 1.34 GB, took 268-277 ms to page-lock and 61-64 ms to let go of and free). 0 frees them behind each pass, as
+/// before. (With 4 GiB a 5070 Ti PC's 4.7 GiB available at a 32K pass's end never kept them.)
 fn rows_keep() -> bool {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *KEEP.get_or_init(|| std::env::var("STRAYDOG_LAYER_ROWS_KEEP").map_or(true, |value| value.trim() != "0"))
@@ -5258,7 +5259,7 @@ impl Model {
         let row_bytes = (hidden.len() * 4) as u64;
         let lock = kept_lock.take().or(rows_lock.take());
         let rows = crate::gpu::HostRows::new(hidden, lock);
-        if rows_keep() && crate::host::prefetch_available_bytes() >= row_bytes + (4 << 30) {
+        if rows_keep() && crate::host::prefetch_available_bytes() >= row_bytes + KV_COMMIT_MARGIN {
             self.kept_rows = Some((rows, kept_bytes));
         } else {
             self.let_go_of_rows(rows, kept_bytes);
