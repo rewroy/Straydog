@@ -2947,6 +2947,18 @@ impl Backend {
         Ok(())
     }
 
+    /// A layer-order pass's capture (set by [`Backend::capture_at`] with a row no batch reaches): `layer`'s recurrent states now, its chunk
+    /// having ended at the captured position.
+    pub fn capture_layer_now(&mut self, layer: usize) -> Result<()> {
+        if self.capture.is_none() { return Ok(()); }
+        // (its DeltaNet and convolution states, and the PLE history where the layer has it: every recurrent state a checkpoint takes)
+        let states: Vec<*mut c_void> = RECURRENT.iter().filter_map(|kind| self.states.get(&format!("{kind}blk.{layer}.")))
+            .map(|entry| entry.pointer).collect();
+        if states.is_empty() { return Ok(()); }
+        // SAFETY: a live handle; the states are this device's, taken by the capture where it reserved them.
+        check(unsafe { ffi::sd_capture_states_now(self.handle, states.as_ptr(), states.len() as u64) }).map(drop)
+    }
+
     /// Whether the capture set by [`Backend::capture_at`] has copied every state it was to (a batch read another way copies none).
     pub fn capture_complete(&self) -> bool {
         // SAFETY: a live handle.

@@ -3946,6 +3946,17 @@ int sd_capture_at(void* handle, uint64_t row, void* const* states, uint64_t coun
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
+// A layer-order pass's capture (sd_capture_at with a row no batch reaches): `states` (a layer's recurrent states, after its chunk that
+// ended at the captured position) into the capture's buffer now, behind that chunk on the stream; a state it does not take is passed by.
+int sd_capture_states_now(void* handle, void* const* states, uint64_t count) {
+    try {
+        auto& d = device(handle);
+        if (!d.capture.buffer) return 0;
+        if (count && !states) throw std::runtime_error("invalid Straydog capture states");
+        for (uint64_t i = 0; i < count; ++i) capture_state(d, states[i]);
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
 // The states the capture set by sd_capture_at has copied so far: all of them once a batch's row loops passed its row (a batch read
 // another way, as passes, copies none, and its capture is not to be taken).
 uint64_t sd_capture_done(void* handle) {

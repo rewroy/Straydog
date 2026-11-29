@@ -353,6 +353,13 @@ unsafe extern "C" {
     pub fn sd_capture_done(handle: *mut ::std::os::raw::c_void) -> u64;
 }
 unsafe extern "C" {
+    pub fn sd_capture_states_now(
+        handle: *mut ::std::os::raw::c_void,
+        states: *const *mut ::std::os::raw::c_void,
+        count: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_state_copy(
         handle: *mut ::std::os::raw::c_void,
         state: *mut ::std::os::raw::c_void,

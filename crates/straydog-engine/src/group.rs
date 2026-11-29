@@ -1346,6 +1346,9 @@ impl Group {
         self.backends.iter_mut().try_for_each(|backend| backend.capture_at(row))
     }
 
+    /// A layer-order pass's capture: `layer`'s recurrent states now ([`Backend::capture_layer_now`]; a layer-order pass runs on one device).
+    pub fn capture_layer_now(&mut self, layer: usize) -> Result<()> { self.backends[0].capture_layer_now(layer) }
+
     /// Whether every device's capture copied every state it was to ([`Backend::capture_complete`]).
     pub fn capture_complete(&self) -> bool {
         self.backends.iter().all(Backend::capture_complete)
