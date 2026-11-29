@@ -1504,7 +1504,7 @@ static void rows_overlap_stop(RowsOverlap& o, hipStream_t stream, size_t at) { c
 // has changed; the error says why), -1 on an error.
 // `lock`: page-lock the host rows here (sd_rows_overlap_begin); else they are locked already, left so by a pass before
 // (sd_rows_overlap_end_kept, sd_rows_overlap_begin_locked), and stay so whatever this returns.
-static int rows_overlap_start(void* handle, void* storage, uint64_t slot_rows, float* host, uint64_t host_rows, bool lock) {
+static int rows_overlap_open(void* handle, void* storage, uint64_t slot_rows, float* host, uint64_t host_rows, bool lock) {
     try {
         auto& d = device(handle);
         if (d.rows_overlap && d.rows_overlap->active) throw std::runtime_error("layer rows are already moving beside the compute");
@@ -1538,13 +1538,13 @@ static int rows_overlap_start(void* handle, void* storage, uint64_t slot_rows, f
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
 int sd_rows_overlap_begin(void* handle, void* storage, uint64_t slot_rows, float* host, uint64_t host_rows) {
-    return rows_overlap_start(handle, storage, slot_rows, host, host_rows, true);
+    return rows_overlap_open(handle, storage, slot_rows, host, host_rows, true);
 }
 // sd_rows_overlap_begin over host rows page-locked already, by a pass before that left them so (sd_rows_overlap_end_kept): nothing is
 // locked here, and the caller lets go of them (sd_host_unlock) when it frees them. On one R9700 a 32,768-token pass's rows (1.34 GB) took
 // 268-277 ms to lock.
 int sd_rows_overlap_begin_locked(void* handle, void* storage, uint64_t slot_rows, float* host, uint64_t host_rows) {
-    return rows_overlap_start(handle, storage, slot_rows, host, host_rows, false);
+    return rows_overlap_open(handle, storage, slot_rows, host, host_rows, false);
 }
 // Chunk `chunk`'s `steps` rows from host row `row` up into its slot, queued on the up stream behind the copy out of the slot's last rows and
 // the layer before's copy out of this chunk's rows.
