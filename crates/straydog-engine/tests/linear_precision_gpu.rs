@@ -21,9 +21,10 @@ fn read(gpu: &mut Backend, buffer: &Buffer, count: usize) -> Vec<f32> {
     values
 }
 
-/// Decides: a GEMM's Q8_0 and Q6_K weights expanded to FP16 a block (a scale group) a thread are the generic expansion's values bit for
-/// bit, for every shape a prompt pass gives (one block wide to 16,384 columns, one row to thousands), with scales and codes over their
-/// whole ranges (subnormal and large FP16 scales, int8 -128, every six-bit code); and what each takes on DeepSeek-V4.1's 5,120 x 4,096.
+/// Decides: a GEMM's weights expanded to FP16 the fast way (Q8_0 and Q6_K a block, a scale group, a thread; Q4_K, Q5_K, F32, FP16 and
+/// BF16 a value a thread with the row from the grid) are the generic expansion's values bit for bit, for every shape a prompt pass gives
+/// (one block wide to 16,384 columns, one row to thousands), with scales and codes over their whole ranges (subnormal and large FP16
+/// scales, int8 -128, every code, finite floats of every exponent); and what each takes on DeepSeek-V4.1's 5,120 x 4,096.
 #[test]
 fn weights_expanded_a_block_a_thread_are_the_generic_expansion() {
     let mut gpu = Backend::new(0, 1 << 30).unwrap();
@@ -38,10 +39,29 @@ fn weights_expanded_a_block_a_thread_are_the_generic_expansion() {
             _ => ((next() % 31) as u16) << 10 | (next() as u16) & 0x3ff | if next() & 1 == 1 { 0x8000 } else { 0 },
         }
     };
-    for (kind, rows, cols) in [(8u32, 1usize, 32usize), (8, 3, 256), (8, 17, 5120), (8, 300, 4096), (8, 2, 16384), (8, 5120, 4096),
-                               (14, 1, 256), (14, 3, 512), (14, 17, 5120), (14, 300, 4096), (14, 2, 16384), (14, 5120, 4096)] {
+    let mut shapes = vec![(8u32, 1usize, 32usize), (8, 3, 256), (8, 17, 5120), (8, 300, 4096), (8, 2, 16384), (8, 5120, 4096)];
+    for kind in [14u32, 12, 13, 0, 1, 30] {
+        shapes.extend([(kind, 1, 256), (kind, 3, 512), (kind, 17, 5120), (kind, 300, 4096), (kind, 2, 16384), (kind, 5120, 4096)]);
+    }
+    for (kind, rows, cols) in shapes {
         let mut bytes = Vec::new();
-        if kind == 8 {
+        if kind == 0 || kind == 1 || kind == 30 {
+            // (finite values of every exponent: F32, FP16, BF16)
+            for value in 0..rows * cols {
+                match kind {
+                    0 => bytes.extend_from_slice(&(((next() % 255) as u32) << 23 | (next() as u32) & 0x807f_ffff).to_le_bytes()),
+                    1 => bytes.extend_from_slice(&half(value, &mut next).to_le_bytes()),
+                    _ => bytes.extend_from_slice(&(((next() % 255) as u16) << 7 | (next() as u16) & 0x807f).to_le_bytes()),
+                }
+            }
+        } else if kind == 12 || kind == 13 {
+            // Q4_K / Q5_K: FP16 d and dmin, then 12 scale bytes and the codes (144 / 176 bytes a block of 256)
+            for block in 0..rows * cols / 256 {
+                bytes.extend_from_slice(&half(block, &mut next).to_le_bytes());
+                bytes.extend_from_slice(&half(block + 1, &mut next).to_le_bytes());
+                for _ in 0..if kind == 12 { 140 } else { 172 } { bytes.push(next() as u8); }
+            }
+        } else if kind == 8 {
             for block in 0..rows * cols / 32 {
                 bytes.extend_from_slice(&half(block, &mut next).to_le_bytes());
                 for i in 0..32 { bytes.push(if (block + i) % 211 == 0 { 0x80 } else { next() as u8 }); }
