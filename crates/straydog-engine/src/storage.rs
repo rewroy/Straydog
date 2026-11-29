@@ -169,10 +169,12 @@ pub fn resident(range: &[u8]) -> f64 {
 
 /// Each page ([`ALIGN`]) of a mapped range, from its first: whether it is in memory where a copy from the mapping takes it without the drive.
 /// Linux: in the page cache (`mincore`). Windows: in this process's working set (`QueryWorkingSetEx`), a lower bound there: a page only in the
-/// standby list is not ([`in_working_set`]). Windows asks the first page of each MiB from the range's start first and the others only of a MiB
-/// whose first page is in, so a page whose MiB's first page is out shows out: asked one by one, a 0.67-1.11 GB layer's pages took 15-63 ms on
-/// an RTX 5070 Ti PC, a request's first pass finding next to none of them in. None where the system does not say.
-pub fn resident_pages(range: &[u8]) -> Option<Vec<bool>> {
+/// standby list is not ([`in_working_set`]). Windows asks the first page of each `unit` bytes from the range's start first, and the others of a
+/// unit only where its first page is in, each page once: a unit is in memory only where all its pages are, so one whose first page is out is
+/// out whatever its others are, and asked one by one a 0.67-1.11 GB layer's pages took 15-63 ms on an RTX 5070 Ti PC, a request's first pass
+/// finding next to none of them in. Asked by MiB where the passes decide by 64 KiB, the units of a MiB whose first page was out went unseen.
+/// None where the system does not say.
+pub fn resident_pages(range: &[u8], unit: usize) -> Option<Vec<bool>> {
     if range.is_empty() {
         return Some(Vec::new());
     }
@@ -181,6 +183,7 @@ pub fn resident_pages(range: &[u8]) -> Option<Vec<bool>> {
     let pages = (end - start).div_ceil(ALIGN);
     #[cfg(target_os = "linux")]
     {
+        let _ = unit;
         let mut flags = vec![0u8; pages];
         // SAFETY: the page-aligned span lies within one live mapping; one flag byte per page.
         if unsafe { libc::mincore(start as *mut libc::c_void, end - start, flags.as_mut_ptr()) } != 0 {
@@ -190,12 +193,16 @@ pub fn resident_pages(range: &[u8]) -> Option<Vec<bool>> {
     }
     #[cfg(windows)]
     {
-        const STRIDE: usize = (1 << 20) / ALIGN;
-        let firsts: Vec<usize> = (0..pages).step_by(STRIDE).collect();
+        let stride = (unit / ALIGN).max(1);
+        let firsts: Vec<usize> = (0..pages).step_by(stride).collect();
         let first_in = working_set_pages(start, &firsts)?;
-        let asked: Vec<usize> = firsts.iter().zip(&first_in).filter(|(_, valid)| **valid)
-            .flat_map(|(&first, _)| first..(first + STRIDE).min(pages)).collect();
         let mut valid = vec![false; pages];
+        for (&first, &found) in firsts.iter().zip(&first_in) {
+            valid[first] = found;
+        }
+        // (the rest of each unit whose first page is in, the first page not asked again)
+        let asked: Vec<usize> = firsts.iter().zip(&first_in).filter(|(_, found)| **found)
+            .flat_map(|(&first, _)| first + 1..(first + stride).min(pages)).collect();
         for (page, found) in asked.iter().zip(working_set_pages(start, &asked)?) {
             valid[*page] = found;
         }
@@ -203,7 +210,7 @@ pub fn resident_pages(range: &[u8]) -> Option<Vec<bool>> {
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
-        let _ = pages;
+        let _ = (pages, unit);
         None
     }
 }
@@ -487,6 +494,43 @@ mod tests {
 
     const THREADS: usize = 16;
     const READS: usize = 300;
+
+    /// Decides (Windows): the pages of a range are asked by the unit given: a unit whose first page is out shows out whole, and any other
+    /// shows each of its pages as the working set holds it. (The system brings untouched neighbours of a touched page in as well, so what
+    /// each page is comes from asking every one of them.)
+    #[cfg(windows)]
+    #[test]
+    fn pages_are_asked_by_the_unit_the_passes_decide_by() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        const UNIT: usize = 64 << 10;
+        let pages_of_unit = UNIT / ALIGN;
+        // (pages of their own, none touched until written: a heap's block may be zeroed or reused, its pages in the working set already)
+        // SAFETY: a fresh reservation of the system's; released below.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 8 * UNIT, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!base.is_null());
+        // SAFETY: inside the reservation above.
+        let touch = |page: usize| unsafe { std::ptr::write_volatile(base.add(page * ALIGN), 1u8) };
+        (0..pages_of_unit).for_each(touch);              // unit 0: every page
+        touch(2 * pages_of_unit + pages_of_unit / 2);    // unit 2: a page in its middle alone
+        touch(4 * pages_of_unit);                         // unit 4: its first page alone
+        (6 * pages_of_unit..7 * pages_of_unit).step_by(2).for_each(touch);   // unit 6: every other page
+        // SAFETY: the reservation above, alive until it is released below.
+        let range = unsafe { std::slice::from_raw_parts(base, 8 * UNIT) };
+        let pages = resident_pages(range, UNIT).expect("the working set is asked");
+        let every = working_set_pages(base as usize, &(0..8 * pages_of_unit).collect::<Vec<_>>()).unwrap();
+        for unit in 0..8 {
+            let (asked, held) = (&pages[unit * pages_of_unit..(unit + 1) * pages_of_unit], &every[unit * pages_of_unit..(unit + 1) * pages_of_unit]);
+            if held[0] {
+                assert_eq!(asked, held, "unit {unit}, its first page in: each page as held");
+            } else {
+                assert!(asked.iter().all(|page| !*page), "unit {unit}, its first page out: out whole");
+            }
+        }
+        assert!(pages[..pages_of_unit].iter().all(|page| *page), "a unit touched whole is in");
+        assert!(pages[4 * pages_of_unit], "a unit's first page touched is in");
+        // SAFETY: the reservation made above.
+        unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
+    }
 
     /// Decides: the working-set quota's and the I/O device's codes are refusals for the pages, which the reads make again in smaller pieces or
     /// cached; a missing file, a sharing violation or a code-less error is not.

@@ -139,7 +139,8 @@ fn split_resident<'a>(role: &Role, target: &'a mut [u8], reads: &mut Vec<Verifie
     let base = role.mapped.0.wrapping_sub(role.prefix);
     let mapped = (role.prefix + role.mapped.1).min(total);
     // SAFETY: inside the file's mapping, which outlives the pass; only its pages' state is asked.
-    let pages = (role.mapped.0 != 0).then(|| storage::resident_pages(unsafe { std::slice::from_raw_parts(base as *const u8, mapped) })).flatten();
+    let pages = (role.mapped.0 != 0).then(|| storage::resident_pages(unsafe { std::slice::from_raw_parts(base as *const u8, mapped) },
+                                                                       RESIDENT_UNIT)).flatten();
     let Some(pages) = pages.filter(|pages| pages.iter().any(|page| *page)) else {
         reads.push(VerifiedRead { file: role.file.clone(), file_index: role.file_index, offset: role.offset, target, verifier: role.verifier.clone() });
         return 0;
@@ -230,32 +231,41 @@ impl Plan {
         // read back after it brought in, not from the drive again; checked as every read is)
         let resident = self.direct && resident_reads();
         let mut tail = &mut buffer.as_mut_slice()[..self.bytes];
-        let (mut ranges, mut copies, mut copied) = (Vec::new(), Vec::new(), 0usize);
-        for role in &self.roles {
-            let (target, remaining) = tail.split_at_mut(role.length);
-            tail = remaining;
-            if resident {
-                copied += split_resident(role, target, &mut ranges, &mut copies);
-                continue;
+        if !resident {
+            let mut ranges = Vec::new();
+            for role in &self.roles {
+                let (target, remaining) = tail.split_at_mut(role.length);
+                tail = remaining;
+                ranges.push(VerifiedRead { file: role.file.clone(), file_index: role.file_index, offset: role.offset, target, verifier: role.verifier.clone() });
             }
-            ranges.push(VerifiedRead { file: role.file.clone(), file_index: role.file_index, offset: role.offset, target, verifier: role.verifier.clone() });
-        }
-        if copied > 0 {
-            CACHED_LAYERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            CACHED_BYTES.fetch_add(copied as u64, std::sync::atomic::Ordering::Relaxed);
-        }
-        if copies.is_empty() {
             reader.read_verified(&mut ranges)?;
-        } else {
-            // (the chunks read around the cache are under way while the others are copied)
-            std::thread::scope(|scope| -> Result<(), String> {
-                let reads = scope.spawn(|| reader.read_verified(&mut ranges));
-                let copied = copy_resident(&mut copies);
-                reads.join().unwrap_or_else(|_| Err("a bank read panicked".into()))?;
-                copied
-            })?;
+            drop(ranges);
+            return Ok(Copy { plan: self, buffer });
         }
-        drop(ranges);
+        // (each role's reads around the cache begin as soon as its pages are looked up, not after all three roles' look-ups; the chunks in
+        // memory are copied once every role is looked up, beside the reads)
+        let (mut copies, mut copied) = (Vec::new(), 0usize);
+        std::thread::scope(|scope| -> Result<(), String> {
+            let mut reads = Vec::new();
+            for role in &self.roles {
+                let (target, remaining) = std::mem::take(&mut tail).split_at_mut(role.length);
+                tail = remaining;
+                let mut ranges = Vec::new();
+                copied += split_resident(role, target, &mut ranges, &mut copies);
+                if !ranges.is_empty() {
+                    reads.push(scope.spawn(move || reader.read_verified(&mut ranges)));
+                }
+            }
+            if copied > 0 {
+                CACHED_LAYERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                CACHED_BYTES.fetch_add(copied as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            let copied = copy_resident(&mut copies);
+            for read in reads {
+                read.join().unwrap_or_else(|_| Err("a bank read panicked".into()))?;
+            }
+            copied
+        })?;
         drop(copies);
         Ok(Copy { plan: self, buffer })
     }
