@@ -214,6 +214,9 @@ const LAYER_CAPACITIES: [u64; 9] = [2048, 1024, 512, 256, 128, 64, 32, 16, 8];
 /// The narrowest batch a pass takes to leave its rows' ring room ([`Backend::layer_ring_capacity`]): the narrowest it was measured at.
 const RING_LEAST_ROWS: u64 = 256;
 
+/// The step a batch is narrowed by to leave its rows' ring room: the experts' tile of 64 rows.
+const RING_STEP_ROWS: u64 = 64;
+
 /// [`Backend::layer_ring_capacity`] with the slots' `margin`.
 fn ring_capacity(bank_bytes: u64, free: u64, margin: u64, capacity: u64, rows: u64, ring: bool, held: bool) -> u64 {
     let row = WIDTH as u64 * 4;
@@ -222,8 +225,8 @@ fn ring_capacity(bank_bytes: u64, free: u64, margin: u64, capacity: u64, rows: u
         return capacity;
     }
     let ring_bytes = |batch: u64| { let (slot, slots) = rows_ring_shape(rows, batch); slot * slots * row + 2 * ALLOCATION_TAIL };
-    LAYER_CAPACITIES.into_iter().filter(|batch| *batch <= capacity && *batch >= RING_LEAST_ROWS)
-        .find(|batch| beside(*batch, ring_bytes(*batch))).unwrap_or(capacity)
+    // (in steps of 64 rows, a tile's: the widest batch that leaves the ring room, its experts' products the least narrowed)
+    (RING_LEAST_ROWS..=capacity).rev().step_by(RING_STEP_ROWS as usize).find(|batch| beside(*batch, ring_bytes(*batch))).unwrap_or(capacity)
 }
 
 #[cfg(test)]
@@ -231,7 +234,7 @@ mod ring_capacity_tests {
     use super::{prefill_workspace_bytes, ring_capacity, ALLOCATION_TAIL, WIDTH};
 
     /// Decides: a pass whose rows fit whole beside its batch keeps the batch; one whose rows go to the host and move beside the compute steps
-    /// its batch down until the rows' ring fits beside it, to 256 rows at the least; one whose rows do not move beside the compute, or a batch
+    /// its batch down 64 rows at a time until the rows' ring fits beside it, to 256 rows at the least; one whose rows do not move beside the compute, or a batch
     /// with room for the ring already, is left as it is.
     #[test]
     fn a_batch_steps_down_only_to_leave_the_rows_ring_its_room() {
@@ -239,13 +242,13 @@ mod ring_capacity_tests {
         let (bank, margin, row) = (1060 * MIB, 64 * MIB, WIDTH as u64 * 4);
         // (the 35,910-token pass on the PC: 512-row batches leave the margin and 11 MB beside them)
         let free = bank + prefill_workspace_bytes(512) + margin + 3 * ALLOCATION_TAIL + 11 * MIB;
-        assert_eq!(ring_capacity(bank, free, margin, 512, 35_910, true, true), 256, "the ring of 2 x 512 rows (40 MiB) does not fit: 256");
+        assert_eq!(ring_capacity(bank, free, margin, 512, 35_910, true, true), 384, "the ring of 2 x 512 rows (40 MiB) does not fit, of 2 x 384 does");
         assert_eq!(ring_capacity(bank, free, margin, 512, 35_910, false, true), 512, "rows that do not move beside the compute: as before");
         assert_eq!(ring_capacity(bank, free, margin, 512, 200, true, true), 512, "200 rows held whole beside the batch: as before");
         // (600 rows, 24.6 MB, fit whole in 30 MiB beside 512-row batches; their ring of two 512-row slots does not)
         let some = bank + prefill_workspace_bytes(512) + margin + 3 * ALLOCATION_TAIL + 30 * MIB;
         assert_eq!(ring_capacity(bank, some, margin, 512, 600, true, true), 512, "rows held whole: as before");
-        assert_eq!(ring_capacity(bank, some, margin, 512, 600, true, false), 256, "rows not to be held (STRAYDOG_LAYER_ROWS_VRAM=0) take the ring");
+        assert_eq!(ring_capacity(bank, some, margin, 512, 600, true, false), 448, "rows not to be held (STRAYDOG_LAYER_ROWS_VRAM=0) take the ring");
         let roomy = free + 2 * 512 * row + 2 * ALLOCATION_TAIL;
         assert_eq!(ring_capacity(bank, roomy, margin, 512, 35_910, true, true), 512, "a ring that fits beside 512 rows: 512");
         let tight = bank + prefill_workspace_bytes(256) + margin + 3 * ALLOCATION_TAIL;
