@@ -5192,6 +5192,7 @@ impl Model {
         let layers = 48 + usize::from(self.speculative > 0);
         let mut bank_reader = bank_reader;
         let cached_before = crate::layer_bank::CACHED_LAYERS.load(std::sync::atomic::Ordering::Relaxed);
+        let cached_bytes_before = crate::layer_bank::CACHED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
         if let Some((buffers, direct, reread, available)) = bank_reader.as_ref().map(crate::layer_bank::Prefetch::shape) {
             self.last_metrics.insert("prefill_bank_buffers".into(), json!(buffers));
             self.last_metrics.insert("prefill_bank_direct".into(), json!(direct));
@@ -5415,9 +5416,13 @@ impl Model {
             if cancelled() { return Ok(false); }
         }
         // (the read ahead's buffers freed behind the pass, the bank read back joining it before it counts the memory)
-        // (layers this pass found in memory and read through the page cache though it reads around it)
+        // (layers this pass found chunks of in memory and copied from the mapping though it reads around the cache, and those bytes)
         let cached = crate::layer_bank::CACHED_LAYERS.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(cached_before);
-        if cached > 0 { self.last_metrics.insert("prefill_bank_cached_layers".into(), json!(cached)); }
+        if cached > 0 {
+            self.last_metrics.insert("prefill_bank_cached_layers".into(), json!(cached));
+            let bytes = crate::layer_bank::CACHED_BYTES.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(cached_bytes_before);
+            self.last_metrics.insert("prefill_bank_cached_bytes".into(), json!(bytes));
+        }
         self.bank_freeing.extend(bank_reader.and_then(crate::layer_bank::Prefetch::let_go));
         Ok(true)
     }

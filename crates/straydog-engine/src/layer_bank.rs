@@ -10,8 +10,6 @@ use crate::weights::Weights;
 #[derive(Clone)]
 struct Role {
     file: Arc<File>,
-    /// A direct plan's handle through the page cache, for a layer whose pages are in memory when its read begins ([`Plan::read`]).
-    cached: Option<Arc<File>>,
     /// The tensor's bytes in the weights' mapping (address, length): where its pages are looked up.
     mapped: (usize, usize),
     file_index: usize,
@@ -30,27 +28,101 @@ struct Plan {
     direct: bool,
 }
 
-/// The share of a layer's bank pages in memory from which a pass that reads around the page cache reads that layer through it instead
-/// (STRAYDOG_LAYER_BANK_RESIDENT=0: never): a layer the bank read back put in memory after the last reply, read again from the drive.
-const RESIDENT_SHARE: f64 = 0.9;
-
+/// Whether a pass that reads around the page cache takes the chunks of a layer in memory from the mapping ([`split_resident`];
+/// STRAYDOG_LAYER_BANK_RESIDENT=0: never, every byte from the drive again).
 fn resident_reads() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("STRAYDOG_LAYER_BANK_RESIDENT").map_or(true, |value| value.trim() != "0"))
 }
 
-/// Layers a direct pass found in memory and read through the page cache, since the process began (for a request's metrics).
+/// Layers a direct pass found chunks of in memory and copied them from the mapping ([`split_resident`]), since the process began (for a
+/// request's metrics).
 pub(crate) static CACHED_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The share of a mapped range's pages in the page cache (Linux). Windows reads around the cache whatever it holds: an RTX 5070 Ti PC
-/// read a second 2,137-token request's layers that the read back had put in memory (16, 13.9 GB, marked by it) through the cache at
-/// ~2.6 GB/s a layer against 5.2-5.5 GB/s direct, and part of them had gone already (7.7 GB less from the drive): prefill 8.63-8.79 ->
-/// 9.74-9.82 s.
-fn resident_share(address: usize, length: usize) -> f64 {
-    if length == 0 || cfg!(windows) { return 0.0; }
-    // SAFETY: a range of the weights' read-only mapping, which outlives the pass; only its pages' state is asked, not its bytes.
-    let range = unsafe { std::slice::from_raw_parts(address as *const u8, length) };
-    storage::resident(range)
+/// The bytes direct passes copied from the mapping ([`split_resident`]), since the process began (for a request's metrics).
+pub(crate) static CACHED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A direct pass looks a layer's banks up in memory a MiB at a time ([`split_resident`]): a run of chunks whose pages are all in memory is
+/// copied from the mapping and checked as a read is, and the rest is read around the page cache. On an RTX 5070 Ti PC (--vram 5.5, the working
+/// set held at its limit) a second 2,137-token request found 30-80% of the pages of the 17 layers the read back after the first reply had put
+/// in memory still in the working set, and next to none in the standby list; their missing pages lay all through each layer (no 32 MiB piece of
+/// them whole), and the pages the reply's experts touched lay through the other layers too: 5.4-5.7 GB of the 42.7 a pass reads came from
+/// memory a MiB at a time, where through the page cache whole such a layer came in at 1.6-2.7 GB/s.
+const RESIDENT_CHUNK: usize = 1 << 20;
+
+/// The most a copy or a read of a layer's chunks takes at once ([`split_resident`]): the readers' piece.
+const RESIDENT_PIECE: usize = 32 << 20;
+
+/// The threads copying a layer's chunks from the mapping (pages in the working set copy at 23.8 GB/s from four on that PC).
+const RESIDENT_COPIERS: usize = 4;
+
+/// A run of a layer's chunks copied from the mapping: its first byte there, the copy's bytes, its file offset, the file and how it is checked.
+type MappedPiece<'a> = (usize, &'a mut [u8], u64, usize, Verifier);
+
+/// The runs of a span of `total` bytes in [`RESIDENT_CHUNK`]s, each (start, bytes, whether in memory) and at most [`RESIDENT_PIECE`]: a chunk
+/// is in memory where all its `pages` are (one a page from the span's start), and none past `mapped` bytes (the tensor's end in the mapping).
+fn resident_runs(total: usize, mapped: usize, pages: &[bool]) -> Vec<(usize, usize, bool)> {
+    let chunk_in = |at: usize| {
+        let end = (at + RESIDENT_CHUNK).min(total);
+        end <= mapped && pages.get(at / ALIGN..end.div_ceil(ALIGN)).is_some_and(|chunk| chunk.iter().all(|page| *page))
+    };
+    let (mut runs, mut at) = (Vec::new(), 0usize);
+    while at < total {
+        let resident = chunk_in(at);
+        let mut len = 0usize;
+        while at + len < total && len < RESIDENT_PIECE && chunk_in(at + len) == resident {
+            len += RESIDENT_CHUNK.min(total - at - len);
+        }
+        runs.push((at, len, resident));
+        at += len;
+    }
+    runs
+}
+
+/// A role's span split into runs ([`resident_runs`]): those in memory to `copies`, the others to `reads` (around the cache, as a direct pass
+/// reads). Returns the bytes to be copied.
+fn split_resident<'a>(role: &Role, target: &'a mut [u8], reads: &mut Vec<VerifiedRead<'a>>, copies: &mut Vec<MappedPiece<'a>>) -> usize {
+    let total = target.len();
+    // (the span's first byte in the mapping: the prefix before the tensor is the same file's, which the mapping holds too; the span's
+    // aligned end past the tensor is looked up no further than the tensor's end)
+    let base = role.mapped.0.wrapping_sub(role.prefix);
+    let mapped = (role.prefix + role.mapped.1).min(total);
+    // SAFETY: inside the file's mapping, which outlives the pass; only its pages' state is asked.
+    let pages = (role.mapped.0 != 0).then(|| storage::resident_pages(unsafe { std::slice::from_raw_parts(base as *const u8, mapped) })).flatten();
+    let Some(pages) = pages.filter(|pages| pages.iter().any(|page| *page)) else {
+        reads.push(VerifiedRead { file: role.file.clone(), file_index: role.file_index, offset: role.offset, target, verifier: role.verifier.clone() });
+        return 0;
+    };
+    let (mut rest, mut copied) = (target, 0usize);
+    for (at, len, resident) in resident_runs(total, mapped, &pages) {
+        let (piece, tail) = rest.split_at_mut(len);
+        rest = tail;
+        if resident {
+            copies.push((base + at, piece, role.offset + at as u64, role.file_index, role.verifier.clone()));
+            copied += len;
+        } else {
+            reads.push(VerifiedRead { file: role.file.clone(), file_index: role.file_index, offset: role.offset + at as u64, target: piece,
+                                      verifier: role.verifier.clone() });
+        }
+    }
+    copied
+}
+
+/// Copy `copies` from the mapping on [`RESIDENT_COPIERS`] threads, each run checked as a read's bytes are.
+fn copy_resident(copies: &mut [MappedPiece<'_>]) -> Result<(), String> {
+    if copies.is_empty() { return Ok(()); }
+    let each = copies.len().div_ceil(RESIDENT_COPIERS);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = copies.chunks_mut(each).map(|share| scope.spawn(move || -> Result<(), String> {
+            for (source, piece, offset, file, verifier) in share.iter_mut() {
+                // SAFETY: split_resident took the run inside the file's mapping, which outlives the pass; read only.
+                piece.copy_from_slice(unsafe { std::slice::from_raw_parts(*source as *const u8, piece.len()) });
+                verifier(*file, *offset, piece)?;
+            }
+            Ok(())
+        })).collect();
+        workers.into_iter().try_for_each(|worker| worker.join().unwrap_or_else(|_| Err("a bank copy panicked".into())))
+    })
 }
 
 impl Plan {
@@ -62,9 +134,9 @@ impl Plan {
             // (`direct`: around the page cache, as the experts' own reads are, with their fallback through it where the working-set quota
             // refuses a direct read; else through it: [`BankReads`])
             let opened = files.get(tensor.file)?.1;
-            let (file, cached) = match direct.then(|| storage::direct(opened)).flatten() {
-                Some(direct) => (direct, storage::reader(opened).ok().map(Arc::new)),
-                None => (storage::reader(opened).ok()?, None),
+            let file = match direct.then(|| storage::direct(opened)).flatten() {
+                Some(direct) => direct,
+                None => storage::reader(opened).ok()?,
             };
             let mapped = weights.raw(&format!("blk.{layer}.ffn_{role}_exps.weight"), 0, None).ok()
                 .map_or((0, 0), |(bytes, _)| (bytes.as_ptr() as usize, bytes.len()));
@@ -75,7 +147,7 @@ impl Plan {
             // is zero-padded by Reader, then verified like every other block.
             if tensor.offset.checked_add(tensor.bytes)? > files[tensor.file].1.metadata().ok()?.len() { return None; }
             let check: Verifier = Arc::new(move |_, at, data| verifier.verify(at, data));
-            Some(Role { file: Arc::new(file), cached, mapped, file_index: tensor.file, offset: tensor.offset - prefix as u64,
+            Some(Role { file: Arc::new(file), mapped, file_index: tensor.file, offset: tensor.offset - prefix as u64,
                         length, prefix, bytes, verifier: check })
         });
         let [Some(gate), Some(up), Some(down)] = roles else { return None };
@@ -86,21 +158,37 @@ impl Plan {
     fn read(self, reader: &Reader, mut buffer: Buffer) -> Result<Copy, String> {
         let _trace = crate::layer_trace::Span::new("bank_read", Some(self.layer), 0, 0,
             self.roles.iter().map(|r| r.bytes as u64).sum());
-        // (a direct plan whose layer is in memory now, as the bank read back after a reply leaves it: through the page cache, at the memory's
-        // speed, not from the drive again; checked as every read is)
-        let cached = self.direct && resident_reads() && self.roles.iter().all(|role| role.cached.is_some())
-            && self.roles.iter().all(|role| resident_share(role.mapped.0, role.mapped.1) >= RESIDENT_SHARE);
-        if cached { CACHED_LAYERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+        // (a direct plan takes the chunks of its layer that are in memory from the mapping: the pages a reply's experts touched or the bank
+        // read back after it brought in, not from the drive again; checked as every read is)
+        let resident = self.direct && resident_reads();
         let mut tail = &mut buffer.as_mut_slice()[..self.bytes];
-        let mut ranges = Vec::new();
+        let (mut ranges, mut copies, mut copied) = (Vec::new(), Vec::new(), 0usize);
         for role in &self.roles {
             let (target, remaining) = tail.split_at_mut(role.length);
             tail = remaining;
-            let file = if cached { role.cached.clone().unwrap_or_else(|| role.file.clone()) } else { role.file.clone() };
-            ranges.push(VerifiedRead { file, file_index: role.file_index, offset: role.offset, target, verifier: role.verifier.clone() });
+            if resident {
+                copied += split_resident(role, target, &mut ranges, &mut copies);
+                continue;
+            }
+            ranges.push(VerifiedRead { file: role.file.clone(), file_index: role.file_index, offset: role.offset, target, verifier: role.verifier.clone() });
         }
-        reader.read_verified(&mut ranges)?;
+        if copied > 0 {
+            CACHED_LAYERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            CACHED_BYTES.fetch_add(copied as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        if copies.is_empty() {
+            reader.read_verified(&mut ranges)?;
+        } else {
+            // (the chunks read around the cache are under way while the others are copied)
+            std::thread::scope(|scope| -> Result<(), String> {
+                let reads = scope.spawn(|| reader.read_verified(&mut ranges));
+                let copied = copy_resident(&mut copies);
+                reads.join().unwrap_or_else(|_| Err("a bank read panicked".into()))?;
+                copied
+            })?;
+        }
         drop(ranges);
+        drop(copies);
         Ok(Copy { plan: self, buffer })
     }
 }
@@ -352,6 +440,32 @@ const UNMADE: &str = "no memory for a layer bank's read-ahead buffer";
 impl Drop for Prefetch {
     fn drop(&mut self) {
         while let Some((_, task)) = self.pending.pop_front() { let _ = task.join(); }
+    }
+}
+
+#[cfg(test)]
+mod resident_runs_tests {
+    use super::{resident_runs, RESIDENT_CHUNK, RESIDENT_PIECE};
+    use crate::storage::ALIGN;
+
+    /// Decides: a chunk is copied from the mapping only where all its pages are in memory and it ends inside the tensor; runs of either kind
+    /// are joined up to a piece, and the runs cover the span once, in order.
+    #[test]
+    fn a_chunk_is_copied_only_whole_and_inside_the_tensor() {
+        const MIB: usize = RESIDENT_CHUNK;
+        let pages_of = |mib: usize| mib * MIB / ALIGN;
+        // (3 MiB in, a MiB with one page out, 2 MiB in, then 0.5 MiB more, the tensor ending inside the last MiB)
+        let total = 6 * MIB + MIB / 2;
+        let mut pages = vec![true; total.div_ceil(ALIGN)];
+        pages[pages_of(3) + 7] = false;
+        let runs = resident_runs(total, 6 * MIB + MIB / 4, &pages);
+        assert_eq!(runs, vec![(0, 3 * MIB, true), (3 * MIB, MIB, false), (4 * MIB, 2 * MIB, true), (6 * MIB, MIB / 2, false)]);
+        let all = vec![true; (80 * MIB) / ALIGN];
+        let runs = resident_runs(80 * MIB, 80 * MIB, &all);
+        assert!(runs.iter().all(|run| run.1 <= RESIDENT_PIECE && run.2), "pieces of at most {RESIDENT_PIECE} bytes");
+        assert_eq!(runs.iter().map(|run| run.1).sum::<usize>(), 80 * MIB, "the span covered once");
+        assert!(runs.windows(2).all(|pair| pair[0].0 + pair[0].1 == pair[1].0), "in order, end to end");
+        assert_eq!(resident_runs(2 * MIB, 2 * MIB, &[]), vec![(0, 2 * MIB, false)], "pages unknown: all read");
     }
 }
 

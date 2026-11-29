@@ -167,6 +167,73 @@ pub fn resident(range: &[u8]) -> f64 {
     }
 }
 
+/// Each page ([`ALIGN`]) of a mapped range, from its first: whether it is in memory where a copy from the mapping takes it without the drive.
+/// Linux: in the page cache (`mincore`). Windows: in this process's working set (`QueryWorkingSetEx`), a lower bound there: a page only in the
+/// standby list is not ([`in_working_set`]). Windows asks the first page of each MiB from the range's start first and the others only of a MiB
+/// whose first page is in, so a page whose MiB's first page is out shows out: asked one by one, a 0.67-1.11 GB layer's pages took 15-63 ms on
+/// an RTX 5070 Ti PC, a request's first pass finding next to none of them in. None where the system does not say.
+pub fn resident_pages(range: &[u8]) -> Option<Vec<bool>> {
+    if range.is_empty() {
+        return Some(Vec::new());
+    }
+    let start = range.as_ptr() as usize & !(ALIGN - 1);
+    let end = range.as_ptr() as usize + range.len();
+    let pages = (end - start).div_ceil(ALIGN);
+    #[cfg(target_os = "linux")]
+    {
+        let mut flags = vec![0u8; pages];
+        // SAFETY: the page-aligned span lies within one live mapping; one flag byte per page.
+        if unsafe { libc::mincore(start as *mut libc::c_void, end - start, flags.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        Some(flags.iter().map(|flag| flag & 1 == 1).collect())
+    }
+    #[cfg(windows)]
+    {
+        const STRIDE: usize = (1 << 20) / ALIGN;
+        let firsts: Vec<usize> = (0..pages).step_by(STRIDE).collect();
+        let first_in = working_set_pages(start, &firsts)?;
+        let asked: Vec<usize> = firsts.iter().zip(&first_in).filter(|(_, valid)| **valid)
+            .flat_map(|(&first, _)| first..(first + STRIDE).min(pages)).collect();
+        let mut valid = vec![false; pages];
+        for (page, found) in asked.iter().zip(working_set_pages(start, &asked)?) {
+            valid[*page] = found;
+        }
+        Some(valid)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = pages;
+        None
+    }
+}
+
+/// Whether each of `pages` (indices of pages from `start`) is in this process's working set, by `QueryWorkingSetEx`; None where it refuses.
+#[cfg(windows)]
+fn working_set_pages(start: usize, pages: &[usize]) -> Option<Vec<bool>> {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_BLOCK, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // (pages asked after in batches of 64 MiB's worth)
+    const BATCH: usize = 16384;
+    let blank = PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: std::ptr::null_mut(), VirtualAttributes: PSAPI_WORKING_SET_EX_BLOCK { Flags: 0 } };
+    let mut entries = vec![blank; BATCH.min(pages.len())];
+    let mut valid = Vec::with_capacity(pages.len());
+    for batch in pages.chunks(BATCH) {
+        for (entry, page) in entries.iter_mut().zip(batch) {
+            entry.VirtualAddress = (start + page * ALIGN) as *mut std::ffi::c_void;
+        }
+        // SAFETY: the pseudo handle of this process and `batch.len()` initialized entries, whose size is passed.
+        if unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), entries.as_mut_ptr().cast(),
+                                         (batch.len() * std::mem::size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32) } == 0 {
+            return None;
+        }
+        // (bit 0 of the attributes: the page is valid, in the working set)
+        // SAFETY: the system filled the attributes' word.
+        valid.extend(entries[..batch.len()].iter().map(|entry| unsafe { entry.VirtualAttributes.Flags } & 1 == 1));
+    }
+    Some(valid)
+}
+
 /// The fraction of a mapped range's pages that are in this process's working set: Windows, by `QueryWorkingSetEx`, where [`resident`] does not say. A
 /// page that is in memory only in the standby list (read in by a prefetch, or left by an earlier process) is not in the working set until it is touched,
 /// so this is a lower bound of what is resident; 0 where the system does not say, and on Linux.
