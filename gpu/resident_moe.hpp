@@ -722,7 +722,7 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
         if (gate_kind!=up_kind && gate_only && up_only) { SD_CUDA_PAIRS(12) SD_CUDA_PAIRS(13) SD_CUDA_PAIRS(14) SD_CUDA_PAIRS(23) }
         #undef SD_CUDA_PAIRS
         #undef SD_CUDA_PAIR
-        #define SD_CUDA_MODES(X) X(0) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42)
+        #define SD_CUDA_MODES(X) X(0) X(6) X(8) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42)
         #define SD_CUDA_GATE_MODES(X) SD_CUDA_MODES(X) X(12) X(13) X(14)
         if (!paired) switch (gate_mode) { SD_CUDA_GATE_MODES(SD_CUDA_GATE) }
         phase(d,group==0 ? phase_gate : "shared_gate_up");

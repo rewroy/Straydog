@@ -125,6 +125,14 @@ __device__ __forceinline__ void moe_values16_of(const uint8_t* data, size_t k0, 
             const unsigned byte = code < 8 ? __byte_perm(low0, low1, code) : __byte_perm(high0, high1, code - 8);
             values[i] = step * float(int(int8_t(byte & 0xFFu)));
         }
+    } else if constexpr (Format == 8) {
+        // Q8_0 (a shared expert's matrices): a 34-byte block of 32 values, its FP16 scale read once for the sixteen, each value
+        // half_at(b) * int(byte) as weight<8> forms it.
+        const uint8_t* b = data + (k0 / 32) * 34;
+        const float d = half_at(b);
+        const int8_t* q = reinterpret_cast<const int8_t*>(b + 2) + k0 % 32;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) values[i] = d * int(q[i]);
     } else {
         #pragma unroll
         for (int i = 0; i < 16; ++i) values[i] = weight<Format>(data, k0 + i);
@@ -132,10 +140,12 @@ __device__ __forceinline__ void moe_values16_of(const uint8_t* data, size_t k0, 
 }
 
 // The kernels' decode for a weight format: 42 (Q2_0) its own path, a format with a compiled decode
-// (moe_values16_of) itself, any other 0 (moe_values16's switch).
+// (moe_values16_of) itself, any other 0 (moe_values16's switch). Q8_0 and Q5_0 are compiled too: a shared
+// expert's three matrices are Q8_0 in a UD-IQ2_XS bundle (and one layer's routed down Q5_0), and moe_values16's
+// switch for every sixteen of their weights held a 32,768-token prompt's shared gate/up to 0.90 s on an RTX 5070 Ti.
 __host__ __device__ constexpr int moe_cuda_mode(int kind) {
-    return kind == 42 || kind == 16 || kind == 17 || kind == 18 || kind == 19 || kind == 20 || kind == 21 || kind == 22
-        || kind == 23 || kind == 29 ? kind : 0;
+    return kind == 42 || kind == 6 || kind == 8 || kind == 16 || kind == 17 || kind == 18 || kind == 19 || kind == 20 || kind == 21
+        || kind == 22 || kind == 23 || kind == 29 ? kind : 0;
 }
 
 // The decode a gate or up matrix is compiled for: moe_cuda_mode's, and the K-quants Q4_K, Q5_K and Q6_K that a shared expert's matrices come in
