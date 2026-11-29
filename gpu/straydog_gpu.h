@@ -198,8 +198,8 @@ typedef struct sd_linear {
     float* output;
 } sd_linear;
 int sd_op_linears(void* handle, const sd_linear* items, uint64_t count, uint64_t steps, uint64_t input_stride, uint64_t output_stride, float* scratch, uint64_t scratch_bytes);
-/* DSpark's greedy Markov chain, 1..5 slots. W1/W2 are BF16 [vocabulary,rank], conf is
-   F32 [width+rank]; body [slots,vocabulary], hidden [slots,width]. Outputs are corrected
+/* DSpark's greedy Markov chain, 1..5 slots. W1/W2 are BF16 [vocabulary,rank], or Q8_0 (34-byte
+   blocks of 32 along rank) where the address's bit 0 is set; conf is F32 [width+rank]; body [slots,vocabulary], hidden [slots,width]. Outputs are corrected
    logits, tokens, confidences and their usable prefix count (0 below minimum).
    With body_tail, the body's columns from tail_first on are [slots, vocabulary - tail_first] there
    and body holds the columns below (rows of vocabulary).

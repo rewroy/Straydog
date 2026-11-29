@@ -293,6 +293,13 @@ fn w2_q8() -> bool {
     *Q8.get_or_init(|| std::env::var("DS41_DSPARK_W2_Q8").map_or(true, |value| value.trim() != "0"))
 }
 
+/// DS41_DSPARK_W1_Q8=0 keeps DSpark's Markov W1 in BF16 as the file has it: else it is uploaded as Q8_0 (129,280 x 256: 66 MB in BF16, 35
+/// MB), VRAM given back to the expert store, as the head reads only the previous token's row of it a slot.
+fn w1_q8() -> bool {
+    static Q8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *Q8.get_or_init(|| std::env::var("DS41_DSPARK_W1_Q8").map_or(true, |value| value.trim() != "0"))
+}
+
 /// A BF16 matrix of the file (`dims`, rows of dims[0]) uploaded as Q8_0.
 fn upload_q8(gpu: &mut Backend, tensors: &impl Tensors, name: &str, dims: &[usize]) -> Result<Buffer> {
     let tensor = tensor(tensors, name, 30, dims)?;
@@ -599,7 +606,8 @@ impl Drafter {
         let floats = |gpu: &mut Backend, count: usize| gpu.buffer((count * 4) as u64);
         Ok(Drafter {
             parts,
-            markov: [upload(gpu, draft, "markov_w1.weight", 30, &[MARKOV, vocabulary])?,
+            markov: [if w1_q8() { upload_q8(gpu, draft, "markov_w1.weight", &[MARKOV, vocabulary])? }
+                     else { upload(gpu, draft, "markov_w1.weight", 30, &[MARKOV, vocabulary])? },
                      if w2_q8() { upload_q8(gpu, draft, "markov_w2.weight", &[MARKOV, vocabulary])? }
                      else { upload(gpu, draft, "markov_w2.weight", 30, &[MARKOV, vocabulary])? }],
             confidence: upload(gpu, draft, "conf_proj.weight", 0, &[WIDTH + MARKOV, 1])?,
@@ -859,7 +867,7 @@ impl Drafter {
         gpu.write_buffer(&self.sample, 0, &draw)?;
         let (markov, ran) = (key(10), self.ran(key(10)));
         replay(gpu, markov, ran, |gpu| {
-            gpu.dspark_head(self.logits.base(), tail, self.parts[0].collapsed.base(), &self.markov[0], (&self.markov[1], w2_q8()), &self.confidence, rows,
+            gpu.dspark_head(self.logits.base(), tail, self.parts[0].collapsed.base(), (&self.markov[0], w1_q8()), (&self.markov[1], w2_q8()), &self.confidence, rows,
                             vocabulary as u64, MARKOV as u64, WIDTH as u64, anchor, Some(self.anchor.base().cast_const()),
                             Some(self.sample.base().cast_const()), 0.0, 0,
                             self.corrected.base(), self.results.at(0), self.results.at(MAX_SLOTS), self.results.at(2 * MAX_SLOTS),

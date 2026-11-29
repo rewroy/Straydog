@@ -84,7 +84,7 @@ impl Device {
     /// With the anchor token from a device i32.
     fn run_at(&self, gpu: &mut Backend, case: &Case, slots: u64, threshold: f32, minimum: u64, anchor: Option<&Buffer>)
               -> Result<(), String> {
-        gpu.dspark_head(self.body.base(), None, self.hidden.base(), &self.w1, (&self.w2, false), &self.conf,
+        gpu.dspark_head(self.body.base(), None, self.hidden.base(), (&self.w1, false), (&self.w2, false), &self.conf,
             slots, case.v as u64, case.r as u64, case.w as u64, case.anchor, anchor.map(|at| at.base().cast_const()), None, threshold, minimum,
             self.logits.base(), self.tokens.base(), self.confidences.base(), self.count.base(), None, &self.scratch)
     }
@@ -210,13 +210,13 @@ fn a_body_in_two_parts_is_the_body_whole() {
     }
     let (front, tail) = (upload(&mut gpu, &front), upload(&mut gpu, &tail));
     for slots in 1..=5u64 {
-        gpu.dspark_head(front.base(), Some((tail.base().cast_const(), split as u64)), device.hidden.base(), &device.w1, (&device.w2, false),
+        gpu.dspark_head(front.base(), Some((tail.base().cast_const(), split as u64)), device.hidden.base(), (&device.w1, false), (&device.w2, false),
                         &device.conf, slots, v as u64, r as u64, w as u64, case.anchor, None, None, 0.0, 0, device.logits.base(),
                         device.tokens.base(), device.confidences.base(), device.count.base(), None, &device.scratch).unwrap();
         device.check(&mut gpu, &case, &expected, slots as usize, slots as u32);
     }
     for first in [0, v as u64] {
-        assert!(gpu.dspark_head(front.base(), Some((tail.base().cast_const(), first)), device.hidden.base(), &device.w1, (&device.w2, false),
+        assert!(gpu.dspark_head(front.base(), Some((tail.base().cast_const(), first)), device.hidden.base(), (&device.w1, false), (&device.w2, false),
                                 &device.conf, 1, v as u64, r as u64, w as u64, case.anchor, None, None, 0.0, 0, device.logits.base(),
                                 device.tokens.base(), device.confidences.base(), device.count.base(), None, &device.scratch).is_err());
     }
@@ -251,7 +251,7 @@ fn drawn_tokens_follow_the_softmax_of_the_corrected_logits() {
     let probabilities = gpu.buffer(5 * 4).unwrap();
     let run = |gpu: &mut Backend, inverse: f32, seed: u64| -> Vec<i32> {
         gpu.write_buffer(&sample, 0, &[inverse.to_bits(), seed as u32, (seed >> 32) as u32, 0]).unwrap();
-        gpu.dspark_head(device.body.base(), None, device.hidden.base(), &device.w1, (&device.w2, false), &device.conf, slots, v as u64, r as u64, w as u64,
+        gpu.dspark_head(device.body.base(), None, device.hidden.base(), (&device.w1, false), (&device.w2, false), &device.conf, slots, v as u64, r as u64, w as u64,
                         case.anchor, None, Some(sample.base().cast_const()), 0.0, 0, device.logits.base(), device.tokens.base(),
                         device.confidences.base(), device.count.base(), Some(probabilities.base()), &device.scratch).unwrap();
         read::<i32>(gpu, &device.tokens, slots as usize)
@@ -297,7 +297,7 @@ fn drawn_tokens_follow_the_softmax_of_the_corrected_logits() {
         }
     }
     // (a probability asked for without a draw is refused)
-    assert!(gpu.dspark_head(device.body.base(), None, device.hidden.base(), &device.w1, (&device.w2, false), &device.conf, slots, v as u64, r as u64,
+    assert!(gpu.dspark_head(device.body.base(), None, device.hidden.base(), (&device.w1, false), (&device.w2, false), &device.conf, slots, v as u64, r as u64,
                             w as u64, case.anchor, None, None, 0.0, 0, device.logits.base(), device.tokens.base(), device.confidences.base(),
                             device.count.base(), Some(probabilities.base()), &device.scratch).is_err());
     // the corrected logits the draws were from are those of the drawn chain
