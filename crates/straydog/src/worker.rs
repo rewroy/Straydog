@@ -1428,6 +1428,8 @@ pub fn main(args: WorkerArgs) -> Result<(), String> {
         let marks: std::collections::HashMap<String, String> = args.file_marks.iter()
             .filter_map(|entry| entry.split_once('=')).map(|(name, mark)| (name.to_string(), mark.to_string())).collect();
         weights.open_trees_with_marks(data_dir, &marks)?;
+        // (their leaf levels into the system's cache behind the load, for the first request's checks)
+        weights.warm_trees();
     }
     // (the files this start reads through and checks: the server marks them once they are loaded, for the next start to read them unhashed)
     let read_through = weights.read_through();

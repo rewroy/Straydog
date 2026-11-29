@@ -521,6 +521,25 @@ impl Verifier {
         self.geometry.levels.first().copied().unwrap_or(0) * BLOCK as u64
     }
 
+    /// The leaf level read through the system's cache in pieces and let go (nothing kept here), its bytes; none where it is kept whole. A
+    /// start's checks then find its blocks in memory: cold, a 2,076-token request, the first after a start on an RTX 5070 Ti PC at 5.5 GiB,
+    /// read some 58,000 tree and row pieces beside its banks, which took the disk's requests (with the trees in the cache before the start,
+    /// its first character came 9.11-9.44 -> 8.70-8.77 s).
+    pub fn warm_level0(&self) -> std::io::Result<u64> {
+        let bytes = self.level0_bytes();
+        if bytes == 0 || self.resident.get().is_some() {
+            return Ok(0);
+        }
+        let mut buffer = vec![0u8; usize::try_from(bytes).unwrap_or(usize::MAX).min(8 << 20)];
+        let (start, mut done) = (self.geometry.starts[0], 0u64);
+        while done < bytes {
+            let length = (bytes - done).min(buffer.len() as u64) as usize;
+            read_exact_at(&self.tree, &mut buffer[..length], start + done)?;
+            done += length as u64;
+        }
+        Ok(bytes)
+    }
+
     /// Whether the leaf level is kept whole.
     pub fn level0_kept(&self) -> bool {
         self.resident.get().is_some()
@@ -888,6 +907,28 @@ mod pool_tests {
         if let Ok(broken) = broken {
             assert!(broken.verify(0, &data[..2 * FAN as usize * BLOCK]).unwrap_err().contains("does not verify"));
         }
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(&tree);
+    }
+
+    #[test]
+    fn a_warmed_leaf_level_is_read_whole_and_checks_the_same() {
+        let size = 3 * FAN as usize * BLOCK + 77;
+        let data: Vec<u8> = (0..size).map(|at| (at * 13 % 241) as u8).collect();
+        let file = std::env::temp_dir().join(format!("straydog-tree-warm-{}.data", std::process::id()));
+        let tree = file.with_extension("tree");
+        std::fs::write(&file, &data).unwrap();
+        let digest = build(&File::open(&file).unwrap(), &tree, &|_| {}).unwrap();
+        let verifier = Verifier::open(&tree, size as u64, &digest, 64 * BLOCK).unwrap();
+        assert_eq!(verifier.warm_level0().unwrap(), verifier.level0_bytes());
+        assert_eq!(verifier.level0_bytes(), 4 * BLOCK as u64);
+        // (nothing kept by the warm-up: the checks still take their blocks, and refuse a changed byte)
+        let length = 2 * FAN as usize * BLOCK;
+        verifier.verify(0, &data[..length]).unwrap();
+        assert_eq!(verifier.tree_read_calls.load(Ordering::Relaxed), 1);
+        let mut changed = data[..length].to_vec();
+        changed[123] ^= 1;
+        assert!(verifier.verify(0, &changed).is_err());
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_file(&tree);
     }
