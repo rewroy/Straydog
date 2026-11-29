@@ -608,6 +608,13 @@ fn prompt_refresh_ahead() -> usize {
         .unwrap_or(REFRESH_AHEAD_PROMPT))
 }
 
+/// Whether a layer-order pass touches the head's host bytes from its last layers on ([`Model::touch_head_behind`]);
+/// STRAYDOG_HEAD_TOUCH=0 leaves them to fault back in during the restore's upload (the comparison's other side).
+fn head_touch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("STRAYDOG_HEAD_TOUCH").map_or(true, |value| value.trim() != "0"))
+}
+
 /// STRAYDOG_DRAFTER_RESIDENT=1 (development): a partially resident model's MTP layer holds its whole bank in VRAM.
 fn drafter_pinned() -> bool {
     static PINNED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1478,6 +1485,8 @@ pub struct Model {
     bank_held: Vec<crate::banks::RegisteredRead>,
     /// The copy a bank loaded ahead is gathered from on the device's thread, kept until the layer's turn ([`Model::commit_prefill_bank`]).
     bank_copy_ahead: Option<crate::layer_bank::Copy>,
+    /// The thread touching the head's host bytes before a layer-order pass's restore uploads them ([`Model::touch_head_behind`]).
+    head_touch: Option<std::thread::JoinHandle<()>>,
     /// Rows of the last batch the MTP layer's device kept (0: none, see `mtp_prompt_kept`).
     mtp_kept: u64,
     /// A draft's vocabulary (DRAFT_ROWS) in use; the tokens past DRAFT_ROWS it holds, and those noted but not yet on the device.
@@ -1787,6 +1796,7 @@ impl Model {
             slots_refill_ahead: false,
             bank_held: Vec::new(),
             bank_copy_ahead: None,
+            head_touch: None,
             mtp_kept: 0,
             draft_vocabulary: false,
             draft_extras: HashSet::new(),
@@ -2191,6 +2201,29 @@ impl Model {
 
     fn ple_operands(&self) -> Result<Vec<Operand<'_>>> {
         ple_operands_of(&self.weights)
+    }
+
+    /// The head's host bytes touched a page at a time on a thread of their own. A layer-order pass's memory moves them out of the
+    /// working set, and the restore's upload of the head (its copies to the staging halves) then took a soft fault for every 4 KiB page:
+    /// 127,563 for a 521.5 MB head, 69 of the upload's 76 ms at 7.6 GB/s (an RTX 5070 Ti PC at --vram 5.5). Touched from the pass's last
+    /// layers on, they fault back in beside the compute, and the restore joins the thread before it uploads.
+    fn touch_head_behind(&mut self) {
+        let Ok(operands) = self.head_operands() else { return };
+        let ranges: Vec<(usize, usize)> = operands.iter().filter_map(|operand| match operand.data {
+            Data::Bytes(bytes) | Data::Decode(bytes, _) | Data::Quantize(bytes, _) | Data::Narrow(bytes) => Some((bytes.as_ptr() as usize, bytes.len())),
+            _ => None,
+        }).collect();
+        drop(operands);
+        self.head_touch = std::thread::Builder::new().name("straydog-head-touch".into()).spawn(move || {
+            let mut sum = 0u8;
+            for (at, len) in ranges {
+                for offset in (0..len).step_by(4096) {
+                    // SAFETY: the bytes are the model's weights (its mapping or its host copies), which outlive the pass that joins this thread.
+                    sum = sum.wrapping_add(unsafe { std::ptr::read_volatile((at + offset) as *const u8) });
+                }
+            }
+            std::hint::black_box(sum);
+        }).ok();
     }
 
     fn head_operands(&self) -> Result<Vec<Operand<'_>>> {
@@ -5113,6 +5146,8 @@ impl Model {
         if let Some(copy) = self.bank_copy_ahead.take() {
             self.bank_freeing.extend(std::thread::Builder::new().name("straydog-bank-free".into()).spawn(move || drop(copy)).ok());
         }
+        // (the touches of the head's pages are done, or nearly: the upload's copies read pages that are in the working set)
+        if let Some(touch) = self.head_touch.take() { let _ = touch.join(); }
         let head = self.with_operands(Model::head_operands, Group::pin);
         let cache = self.end_long_prefill();
         self.metric_add("prefill_restore_seconds", restoring.elapsed().as_secs_f64());
@@ -5238,6 +5273,8 @@ impl Model {
                                 self.group.rows_overlap_up(chunk as u64, (first - begin) as u64, (end - first) as u64)?;
                             }
                         }
+                        // (two layers before the end, the head's pages start faulting back in beside the compute)
+                        if layer == 46 && head_touch_on() && self.head_touch.is_none() { self.touch_head_behind(); }
                         let bank_bytes = if cfg!(feature = "prefill-observer") { Self::host_banks(&self.weights, layer)?.iter().map(|b| b.len() as u64).sum() } else { 0 };
                         let trace_bank = crate::layer_trace::Span::new("bank", Some(layer), begin, stop, bank_bytes);
                         if bank_ahead {
