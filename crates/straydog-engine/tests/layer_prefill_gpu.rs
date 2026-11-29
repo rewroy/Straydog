@@ -114,6 +114,31 @@ fn layer_order_rows_moved_beside_the_compute_match_the_host_round_trip() {
     assert!(compare("rows moved beside the compute against the host round trip", &runs[0], &runs[1]));
 }
 
+/// The MTP prologue's rows handed to the MTP layer on the device give the host round trip's logits, token and state (the MTP layer's K/V
+/// among it), bit for bit, for a first prompt and for the next one.
+#[test]
+fn the_mtp_prologue_on_the_device_matches_the_host_round_trip() {
+    let (Some(root), Some(drafter)) = (common::model_env("STRAYDOG_LAYER_MODEL", "the Qwen model bundle directory"),
+                                     common::model_env("STRAYDOG_DRAFTER", "the MTP bundle directory")) else { return };
+    let mut runs = Vec::new();
+    for on in [false, true] {
+        let (mut model, text) = open(Path::new(&root), Path::new(&drafter), true);
+        model.layer_rows_in_vram(false);
+        model.layer_rows_overlapped(true);
+        model.mtp_prologue_on_device(on);
+        for line in ["A printed source lets readers compare the same words, check the evidence, and correct errors in the next edition. ",
+                     "Field notes from the river survey record the depth, the current and the colour of the water at every bend. "] {
+            let mut plain = text.encode(&line.repeat(140)).unwrap();
+            plain.truncate(1025);
+            runs.push(observed(&mut model, &plain, false));
+            assert_eq!(model.last_metrics["prefill_order"], "layer", "the candidate fell back");
+            assert!(model.last_metrics.get("prefill_rows_overlap").is_some(), "{:?}", model.last_metrics.get("prefill_rows_overlap_reason"));
+        }
+    }
+    assert!(compare("MTP prologue on the device, first prompt", &runs[0], &runs[2]));
+    assert!(compare("MTP prologue on the device, second prompt", &runs[1], &runs[3]));
+}
+
 #[test]
 fn layer_order_preserves_logits_checkpoints_and_cancelled_prefixes() {
     let (Some(root), Some(drafter)) = (common::model_env("STRAYDOG_LAYER_MODEL", "the Qwen model bundle directory"),

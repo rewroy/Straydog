@@ -654,6 +654,9 @@ int sd_output_head_split(void* handle, void* const* pointers, const int* kinds, 
 // `vocabulary` logits, in one wait; an error where one is not finite. `logits` has room for vocabulary + 64 floats (the device's verdicts follow them).
 int sd_decode_head(void* handle, void* const* pointers, const int* kinds, uint64_t vocabulary, const float* input, float* logits);
 int sd_mtp_prologue(void* handle, void* const* pointers, const int* kinds, uint64_t steps, const float* embeddings, const float* hidden, float* output);
+/* The MTP layer's prologue over `steps` rows (2 or more), then the layer `layer` on its rows, which stay on the device. */
+int sd_mtp_prologue_span(void* handle, void* const* pointers, const int* kinds, uint64_t steps, const float* embeddings,
+                         const float* hidden, uint64_t layer, uint64_t position);
 int sd_verify_queue(void* handle, uint64_t begin, uint64_t end, uint64_t position, uint64_t steps, const float* input);
 int sd_ple_front(void* handle, void* const* pointers, const int* kinds, void* history, void* snapshot, void* kept, uint64_t layer, uint64_t steps, const float* embeddings, float* first, float* hidden);
 int sd_ple_replay(void* handle, void* const* pointers, const int* kinds, void* history, void* snapshot, void* kept, uint64_t steps, const float* embeddings);

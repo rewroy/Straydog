@@ -1408,6 +1408,8 @@ pub struct Model {
     /// A layer-order pass whose rows stay on the host moves them beside the compute where it can (STRAYDOG_LAYER_ROWS_OVERLAP=0: waiting for each
     /// copy; [`Model::layer_rows_overlapped`] for a test).
     layer_rows_overlap: bool,
+    /// The prompt's MTP prologue and layer in one call, the rows staying on the device (STRAYDOG_MTP_PROLOGUE_SPAN=0: through the host).
+    mtp_prologue_span: bool,
     /// New tokens from which a read scans its DeltaNet layers in chunks ([`CHUNKED_SCAN_READ`]; [`Model::chunked_scan_from`] for a test).
     chunked_scan_from: usize,
     /// New tokens from which a read's HyperConnections run their up projection and finish as one kernel ([`CHUNKED_SCAN_READ`], never with
@@ -1746,6 +1748,7 @@ impl Model {
             layer_prefill_forced: std::env::var("STRAYDOG_LAYER_PREFILL").is_ok_and(|v| v == "force"),
             layer_rows_vram: layer_rows_vram_named(std::env::var("STRAYDOG_LAYER_ROWS_VRAM").ok().as_deref()),
             layer_rows_overlap: layer_rows_overlap_named(std::env::var("STRAYDOG_LAYER_ROWS_OVERLAP").ok().as_deref()),
+            mtp_prologue_span: layer_rows_overlap_named(std::env::var("STRAYDOG_MTP_PROLOGUE_SPAN").ok().as_deref()),
             chunked_scan_from: chunked_scan_from_named(std::env::var("STRAYDOG_DELTA_SCAN").ok().as_deref()),
             hc_fused_from: hc_fused_from_named(std::env::var("STRAYDOG_HC").ok().as_deref()),
             layer_prefill_restore_failure: None,
@@ -4454,8 +4457,14 @@ impl Model {
             }
             let chunk: Vec<f32> = hidden[offset..end].concat();
             let embedded = self.rows_at(first + 1 + offset, &following[offset..end])?;
-            let prologue = self.mtp_prologue(&embedded, &chunk)?;
-            self.mtp_layer(&prologue, (first + offset) as u64)?;
+            let position = (first + offset) as u64;
+            // (the prologue's rows straight into the layer on the device, not to the host and back: 2 x 85 MB of a 2,076-token prompt)
+            let spanned = self.mtp_prologue_span && end - offset >= 2
+                && self.with_operands(Model::mtp_operands, |group, operands| group.mtp_prologue_span(operands, &embedded, &chunk, position))?;
+            if !spanned {
+                let prologue = self.mtp_prologue(&embedded, &chunk)?;
+                self.mtp_layer(&prologue, position)?;
+            }
             offset = end;
         }
         Ok(())
@@ -4722,6 +4731,11 @@ impl Model {
     /// Whether a layer-order pass whose rows stay on the host moves them beside the compute where it can (a test compares the two ways).
     pub fn layer_rows_overlapped(&mut self, overlapped: bool) {
         self.layer_rows_overlap = overlapped;
+    }
+
+    /// Whether the prompt's MTP prologue hands its rows to the MTP layer on the device (a test compares the two ways).
+    pub fn mtp_prologue_on_device(&mut self, on: bool) {
+        self.mtp_prologue_span = on;
     }
 
     /// The read length (new tokens) from which the DeltaNet layers scan in chunks: `usize::MAX` for never, 0 for always (a test compares

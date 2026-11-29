@@ -2330,6 +2330,18 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_mtp_prologue_span(
+        handle: *mut ::std::os::raw::c_void,
+        pointers: *const *mut ::std::os::raw::c_void,
+        kinds: *const ::std::os::raw::c_int,
+        steps: u64,
+        embeddings: *const f32,
+        hidden: *const f32,
+        layer: u64,
+        position: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_verify_queue(
         handle: *mut ::std::os::raw::c_void,
         begin: u64,

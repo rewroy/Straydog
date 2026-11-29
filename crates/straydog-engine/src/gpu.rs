@@ -2720,6 +2720,24 @@ impl Backend {
         Ok(output)
     }
 
+    /// [`Backend::mtp_prologue`] and then the MTP layer `layer` on its rows, which stay on the device: no copy of them to the host and back.
+    /// `steps` of 2 to 512.
+    pub fn mtp_prologue_span(&mut self, operands: &[Operand], embeddings: &[f32], hidden: &[f32], layer: usize, position: u64) -> Result<()> {
+        let steps = hidden.len() / WIDTH;
+        if !hidden.len().is_multiple_of(WIDTH) || !(2..=512).contains(&steps) || steps as u64 > self.prefill_capacity
+            || embeddings.len() != steps * HIDDEN || operands.len() != 4 || layer >= 49 || position > 262144 - steps as u64
+            || !hidden.iter().all(|value| value.is_finite())
+        {
+            return Err("invalid Straydog MTP prologue span".into());
+        }
+        let (pointers, kinds) = self.operands(operands)?;
+        // SAFETY: `steps` rows of each array; the layer and its capacity checked natively.
+        check(unsafe {
+            ffi::sd_mtp_prologue_span(self.handle, pointers.as_ptr(), kinds.as_ptr(), steps as u64, embeddings.as_ptr(), hidden.as_ptr(),
+                                      layer as u64, position)
+        }).map(drop)
+    }
+
     /// One drafting step on this device: the MTP layer's prologue over `embeddings` and the hidden rows, the layer, and
     /// (with the head's four operands after the prologue's four) the vocabulary head on the layer's last row, in one
     /// call with no wait on the host between them. The hidden rows are `hidden`, or (`None`) the last of the

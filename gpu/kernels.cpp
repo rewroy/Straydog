@@ -805,6 +805,25 @@ int sd_mtp_prologue(void* handle,void* const* pointers,const int* kinds,uint64_t
         mtp_prologue(device(handle),pointers,kinds,size_t(steps),embeddings,hidden,output); return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
+// The MTP layer's prologue over `steps` rows (as sd_mtp_prologue), then the layer `layer` on its rows (as sd_prefill_span with no
+// input and no rows out): the prologue's rows go into the layer's workspace on the device, not to the host and back.
+int sd_mtp_prologue_span(void* handle,void* const* pointers,const int* kinds,uint64_t steps,const float* embeddings,
+                         const float* hidden,uint64_t layer,uint64_t position) {
+    try {
+        if (!pointers || !kinds || !embeddings || !hidden) throw std::runtime_error("invalid MTP prologue");
+        Device& d=device(handle);
+        const auto found=d.decoder.find(size_t(layer));
+        if (found==d.decoder.end() || steps<2 || steps>found->second.capacity) throw std::runtime_error("invalid MTP prologue span");
+        mtp_prologue_check(d,pointers,kinds,size_t(steps));
+        upload(d,mtp_prologue_embeddings(d),embeddings,size_t(steps)*2560*4);
+        upload(d,mtp_prologue_hidden(d,size_t(steps)),hidden,size_t(steps)*10240*4);
+        mtp_prologue_device(d,pointers,kinds,size_t(steps));
+        check(hipMemcpyAsync(found->second.workspace,mtp_prologue_hidden(d,size_t(steps)),size_t(steps)*10240*4,
+                             hipMemcpyDeviceToDevice,d.stream));
+        prefill_span(d,size_t(layer),size_t(layer)+1,size_t(position),size_t(steps),nullptr,nullptr,0);
+        return 0;
+    } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
 // Layers [begin, end) queued with nothing waited for: their rows stay in the workspace for sd_ple_front.
 // input null: the rows are in the span's workspace already (the layers before it, or sd_prefill_handoff, left them there).
 int sd_verify_queue(void* handle,uint64_t begin,uint64_t end,uint64_t position,uint64_t steps,const float* input) {

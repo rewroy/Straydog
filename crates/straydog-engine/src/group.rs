@@ -1023,6 +1023,16 @@ impl Group {
         self.backends[last].mtp_prologue(operands, embeddings, hidden)
     }
 
+    /// The MTP layer's prologue and then the layer on its rows in one call, the rows staying on the device, where the layer is whole on the
+    /// prologue's device ([`Backend::mtp_prologue_span`]); elsewhere nothing is done (false) and the caller takes the two steps.
+    pub fn mtp_prologue_span(&mut self, operands: &[Operand], embeddings: &[f32], hidden: &[f32], position: u64) -> Result<bool> {
+        let last = self.backends.len() - 1;
+        if self.in_parts(48, 49) || self.owner_of_span(48, 49)? != last {
+            return Ok(false);
+        }
+        self.backends[last].mtp_prologue_span(operands, embeddings, hidden, 48, position).map(|()| true)
+    }
+
     /// One drafting step on the MTP layer's device, or on both when it is in parts (see [`Backend::draft_step`],
     /// [`Backend::draft_queue`]): the prologue's four operands, then the head's four when a token is wanted. The head's lower
     /// half of the vocabulary runs on the first GPU, as in [`Group::output_head`].
