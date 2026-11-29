@@ -841,9 +841,12 @@ fn layer_prefill_rows_named(value: Option<&str>, memory: u64) -> usize {
 enum LayerPrefill { Fallback, Cancelled, Ready(Vec<f32>), Continue(usize) }
 
 /// How a layer-order prefill of `begin..end` splits: the position up to which it runs in layer order, and whether it keeps the staging
-/// slots. A segment under [`LAYER_PREFILL_MIN`] runs the ordinary way, which needs them; a short last segment (the reply's opening tokens
-/// after a conversation's checkpoint, as most chat requests end) is left to the ordinary path after the layer order ends, so the layer
-/// order's rows may have the staging slots' VRAM. A short segment before a long one keeps them.
+/// slots. A segment under [`LAYER_PREFILL_MIN`] runs the ordinary way, which needs them; short last segments (the reply's opening tokens
+/// after a conversation's checkpoint, as most chat requests end, or after two checkpoints a few tokens apart, the first message's end and
+/// the generation prompt of a conversation without a system prompt), fewer than [`LAYER_PREFILL_MIN`] tokens in all, are left to the
+/// ordinary path after the layer order ends, so the layer order's rows may have the staging slots' VRAM. A short segment before a long one
+/// keeps them. (Two such checkpoints kept them, which narrowed a 34,659-token pass on an RTX 5070 Ti PC to 128 rows from 384: 40.1-40.7 s
+/// where one checkpoint's 35,910 tokens took 23.9-24.2.)
 fn layer_prefill_split(begin: usize, end: usize, plan: &[(usize, Vec<&'static str>)], segment: usize) -> (usize, bool) {
     let checkpoints: Vec<usize> = plan.iter().map(|(at, _)| *at).collect();
     let stops = layer_prefill_stops(begin, end, &checkpoints, segment);
@@ -851,7 +854,7 @@ fn layer_prefill_split(begin: usize, end: usize, plan: &[(usize, Vec<&'static st
     let short: Vec<bool> = stops.iter().zip(&starts).map(|(stop, start)| stop - start < LAYER_PREFILL_MIN).collect();
     match short.iter().position(|short| *short) {
         None => (end, false),
-        Some(at) if at + 1 == stops.len() && at > 0 => (starts[at], false),
+        Some(at) if at > 0 && end - starts[at] < LAYER_PREFILL_MIN => (starts[at], false),
         Some(_) => (end, true),
     }
 }
@@ -8307,6 +8310,10 @@ mod layer_prefill_tests {
         assert_eq!(layer_prefill_split_default(0, 5000, &at(&[4600])), (4600, false));
         assert_eq!(layer_prefill_split_default(0, 5000, &at(&[4488, 9000])), (5000, false));
         assert_eq!(layer_prefill_split_default(0, 5000, &at(&[300, 4990])), (5000, true));
+        // (short last segments, fewer than LAYER_PREFILL_MIN tokens in all, are left to the ordinary path as one is; more keep the slots)
+        assert_eq!(layer_prefill_split_default(0, 34_659, &at(&[34_648, 34_652])), (34_648, false));
+        assert_eq!(layer_prefill_split_default(0, 35_910, &at(&[35_900])), (35_900, false));
+        assert_eq!(layer_prefill_split_default(0, 5000, &at(&[4000, 4300, 4600])), (5000, true));
         assert!(layer_prefill_stops_default(7, 7, &[7]).is_empty());
         assert_eq!(layer_prefill_stops_default(100, 2 * N + 100, &[N + 100]), [N + 100, 2 * N + 100]);
         assert_eq!(layer_prefill_stops_default(0, 20000, &[1000, 1000]), [1000, 17384, 20000]);
