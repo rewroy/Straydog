@@ -319,6 +319,20 @@ fn reads_direct(reads: BankReads, unregistered: u64, available: u64) -> bool {
 /// its room where the room holds two (`second`: the pass may read ahead into more than one): none to keep, nothing to fit. The second copy comes
 /// first: on an RTX 5070 Ti PC with the commit left at 3.6-4.2 GiB when a request came, the leaf levels (565 MiB) taken before it left a 2,076-token
 /// pass one copy in 6 of 16 requests, its reads no longer beside its compute (bank waits 2.0 -> 7.7 s, prefill 7.97-8.42 -> 11.53-11.89 s).
+/// Whether a pass keeps the trees' leaf levels at all where they fit ([`leaves_fit`]): not on Windows, where an RTX 5070 Ti PC at --vram 5.5
+/// read a 2,076-token prompt's banks as fast without them (two buffers each way, A then B ten seconds after: 8.11-8.62 / 7.71-8.09 s with
+/// them, 8.03-8.15 / 7.85-8.01 without; with the slight-shortage rule 8.13-8.74 against 7.77-8.71 s), the checks' tree blocks read a span at
+/// once, and their 565 MiB of commit had left a pass one buffer; on Linux, where memory is not that short, they are kept as before.
+/// STRAYDOG_TREE_LEAVES=1 or 0 sets it for a measurement.
+fn tree_leaves_kept() -> bool {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| match std::env::var("STRAYDOG_TREE_LEAVES").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => !cfg!(windows),
+    })
+}
+
 fn leaves_fit(leaves: u64, copy: u64, room: u64, second: bool) -> bool {
     let two = copy.saturating_mul(2).saturating_add(FIRST_COPIES_MARGIN);
     leaves > 0 && leaves.saturating_add(copy).saturating_add(FIRST_COPIES_MARGIN) <= room
@@ -389,7 +403,7 @@ impl Prefetch {
         // (buffers kept from the pass before are room this pass already holds; those too small for its largest layer go)
         let kept: Vec<Buffer> = kept.into_iter().filter(|buffer| buffer.len() >= bytes).collect();
         let kept_bytes: u64 = kept.iter().map(|buffer| buffer.capacity() as u64).sum();
-        let keeping = leaves_fit(leaves, bytes as u64, room + kept_bytes, most > 1) && {
+        let keeping = tree_leaves_kept() && leaves_fit(leaves, bytes as u64, room + kept_bytes, most > 1) && {
             let verifiers = weights.tree_verifiers_to_keep(&files);
             std::thread::Builder::new().name("tree-leaves".into()).spawn(move || {
                 let mut kept = 0u64;
