@@ -42,39 +42,90 @@ pub(crate) static CACHED_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomi
 /// The bytes direct passes copied from the mapping ([`split_resident`]), since the process began (for a request's metrics).
 pub(crate) static CACHED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// A direct pass looks a layer's banks up in memory a MiB at a time ([`split_resident`]): a run of chunks whose pages are all in memory is
-/// copied from the mapping and checked as a read is, and the rest is read around the page cache. On an RTX 5070 Ti PC (--vram 5.5, the working
-/// set held at its limit) a second 2,137-token request found 30-80% of the pages of the 17 layers the read back after the first reply had put
-/// in memory still in the working set, and next to none in the standby list; their missing pages lay all through each layer (no 32 MiB piece of
-/// them whole), and the pages the reply's experts touched lay through the other layers too: 5.4-5.7 GB of the 42.7 a pass reads came from
-/// memory a MiB at a time, where through the page cache whole such a layer came in at 1.6-2.7 GB/s.
-const RESIDENT_CHUNK: usize = 1 << 20;
-
 /// The most a copy or a read of a layer's chunks takes at once ([`split_resident`]): the readers' piece.
 const RESIDENT_PIECE: usize = 32 << 20;
 
-/// The threads copying a layer's chunks from the mapping (pages in the working set copy at 23.8 GB/s from four on that PC).
-const RESIDENT_COPIERS: usize = 4;
+/// The threads one read ahead copies its layer's chunks from the mapping and checks them on (STRAYDOG_RESIDENT_COPIERS=N for a
+/// measurement): pages in the working set copy at 23.8 GB/s from four on an RTX 5070 Ti PC, and a copy with its check runs at ~1 GB/s a
+/// thread on one R9700's host (12 threads), where the host's gather of the banks into staging runs beside them. With every layer of Qwen3.8
+/// UD-IQ2_XS in memory a 2,076-token pass took 6.30-6.32 s with four a read ahead in pieces of 32 MiB (up to 16 with four reads), 7.14-7.20
+/// with eight in pieces of 4 MiB (the gather 4.09-4.15 s became 4.97-5.07), and 8.35-9.24 with four in all (the banks 3.5-4.0 s late).
+fn resident_copiers() -> usize {
+    static COPIERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *COPIERS.get_or_init(|| std::env::var("STRAYDOG_RESIDENT_COPIERS").ok().and_then(|value| value.trim().parse::<usize>().ok())
+        .map_or(4, |count| count.clamp(1, 64)))
+}
+
+/// The unit a direct pass looks a layer's pages up in: a unit is in memory where all its pages are. On an RTX 5070 Ti PC a second request
+/// found 18.9 GB of the 42.3 GB of banks whole in units of 64 KiB, 6.05 in units of 1 MiB, none in pieces of 32 MiB (the pages the reply's
+/// experts touched lie all through the layers).
+const RESIDENT_UNIT: usize = 64 << 10;
+
+/// What a read of the drive costs beside its bytes, and its bytes' rate: the PC's drive serves ~6,500 requests a second whatever their
+/// size (5.1 GB/s for pieces of 32 MiB, 4.3 for pieces of 4), Linux's NVMe is bound by its bandwidth. And the rate of a copy from the mapping
+/// with its check, on its threads.
+const READ_SECONDS: f64 = if cfg!(windows) { 1.0 / 6500.0 } else { 1.0 / 50_000.0 };
+const DRIVE_RATE: f64 = if cfg!(windows) { 5.1e9 } else { 6.0e9 };
+const COPY_RATE: f64 = 20e9;
+
+/// Whether a piece of `piece` bytes with `holes` runs of units not in memory (`hole_bytes` of them) is better read hole by hole, the rest
+/// copied from the mapping, than read whole from the drive (`read_seconds` a read beside its bytes at `rate`): a piece nine tenths in memory
+/// reads its few holes, one half in memory in many small holes one read of the whole (the PC's drive gives a read of 256 KiB at ~1.7 GB/s).
+fn split_pays(holes: usize, hole_bytes: usize, piece: usize, read_seconds: f64, rate: f64) -> bool {
+    let resident = piece.saturating_sub(hole_bytes);
+    resident > 0 && holes as f64 * read_seconds + hole_bytes as f64 / rate + resident as f64 / COPY_RATE < read_seconds + piece as f64 / rate
+}
+
+/// A copy or a check takes at most this much of a run at once (STRAYDOG_COPY_PIECE_MIB=N for a measurement): [`resident_copiers`].
+fn copy_piece() -> usize {
+    static PIECE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PIECE.get_or_init(|| std::env::var("STRAYDOG_COPY_PIECE_MIB").ok().and_then(|value| value.trim().parse::<usize>().ok())
+        .map_or(RESIDENT_PIECE, |mib| mib.clamp(1, 64) << 20))
+}
+
+/// The thread each of pieces of `lengths` bytes goes to of `threads`: the longest first, each to the thread with the fewest bytes so far,
+/// so that a run of 32 MiB beside runs of 1 MiB does not leave one thread a whole share more than the others.
+fn deal_by_bytes(lengths: &[usize], threads: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..lengths.len()).collect();
+    order.sort_by_key(|&index| std::cmp::Reverse(lengths[index]));
+    let (mut loads, mut dealt) = (vec![0usize; threads.max(1)], vec![0usize; lengths.len()]);
+    for index in order {
+        let thread = (0..loads.len()).min_by_key(|&thread| loads[thread]).unwrap_or(0);
+        loads[thread] += lengths[index];
+        dealt[index] = thread;
+    }
+    dealt
+}
 
 /// A run of a layer's chunks copied from the mapping: its first byte there, the copy's bytes, its file offset, the file and how it is checked.
 type MappedPiece<'a> = (usize, &'a mut [u8], u64, usize, Verifier);
 
-/// The runs of a span of `total` bytes in [`RESIDENT_CHUNK`]s, each (start, bytes, whether in memory) and at most [`RESIDENT_PIECE`]: a chunk
+/// The runs of a span of `total` bytes in [`RESIDENT_UNIT`]s, each (start, bytes, whether in memory) and at most [`RESIDENT_PIECE`]: a unit
 /// is in memory where all its `pages` are (one a page from the span's start), and none past `mapped` bytes (the tensor's end in the mapping).
 fn resident_runs(total: usize, mapped: usize, pages: &[bool]) -> Vec<(usize, usize, bool)> {
-    let chunk_in = |at: usize| {
-        let end = (at + RESIDENT_CHUNK).min(total);
-        end <= mapped && pages.get(at / ALIGN..end.div_ceil(ALIGN)).is_some_and(|chunk| chunk.iter().all(|page| *page))
+    let unit_in = |at: usize| {
+        let end = (at + RESIDENT_UNIT).min(total);
+        end <= mapped && pages.get(at / ALIGN..end.div_ceil(ALIGN)).is_some_and(|unit| unit.iter().all(|page| *page))
     };
-    let (mut runs, mut at) = (Vec::new(), 0usize);
-    while at < total {
-        let resident = chunk_in(at);
-        let mut len = 0usize;
-        while at + len < total && len < RESIDENT_PIECE && chunk_in(at + len) == resident {
-            len += RESIDENT_CHUNK.min(total - at - len);
+    let mut runs = Vec::new();
+    let mut piece_at = 0usize;
+    while piece_at < total {
+        let piece_end = (piece_at + RESIDENT_PIECE).min(total);
+        // (the piece's runs of units in memory and not, then whether reading only its holes pays: split_pays)
+        let mut units = Vec::new();
+        let mut at = piece_at;
+        while at < piece_end {
+            let kind = unit_in(at);
+            let mut len = 0usize;
+            while at + len < piece_end && unit_in(at + len) == kind {
+                len += RESIDENT_UNIT.min(piece_end - at - len);
+            }
+            units.push((at, len, kind));
+            at += len;
         }
-        runs.push((at, len, resident));
-        at += len;
+        let (holes, hole_bytes) = units.iter().filter(|unit| !unit.2).fold((0, 0), |(count, bytes), unit| (count + 1, bytes + unit.1));
+        if split_pays(holes, hole_bytes, piece_end - piece_at, READ_SECONDS, DRIVE_RATE) { runs.extend(units); } else { runs.push((piece_at, piece_end - piece_at, false)); }
+        piece_at = piece_end;
     }
     runs
 }
@@ -108,16 +159,31 @@ fn split_resident<'a>(role: &Role, target: &'a mut [u8], reads: &mut Vec<Verifie
     copied
 }
 
-/// Copy `copies` from the mapping on [`RESIDENT_COPIERS`] threads, each run checked as a read's bytes are.
+/// Copy `copies` from the mapping on [`resident_copiers`] threads, each run checked as a read's bytes are: in pieces of at most
+/// [`copy_piece`], dealt by their bytes ([`deal_by_bytes`]).
 fn copy_resident(copies: &mut [MappedPiece<'_>]) -> Result<(), String> {
     if copies.is_empty() { return Ok(()); }
-    let each = copies.len().div_ceil(RESIDENT_COPIERS);
+    let mut pieces: Vec<MappedPiece<'_>> = Vec::new();
+    for (source, piece, offset, file, verifier) in copies.iter_mut() {
+        let (mut rest, mut at) = (&mut piece[..], 0usize);
+        while !rest.is_empty() {
+            let len = copy_piece().min(rest.len());
+            let (head, tail) = std::mem::take(&mut rest).split_at_mut(len);
+            pieces.push((*source + at, head, *offset + at as u64, *file, verifier.clone()));
+            rest = tail;
+            at += len;
+        }
+    }
+    let threads = resident_copiers().min(pieces.len());
+    let dealt = deal_by_bytes(&pieces.iter().map(|piece| piece.1.len()).collect::<Vec<_>>(), threads);
+    let mut shares: Vec<Vec<MappedPiece<'_>>> = (0..threads).map(|_| Vec::new()).collect();
+    for (piece, thread) in pieces.into_iter().zip(dealt) { shares[thread].push(piece); }
     std::thread::scope(|scope| {
-        let workers: Vec<_> = copies.chunks_mut(each).map(|share| scope.spawn(move || -> Result<(), String> {
-            for (source, piece, offset, file, verifier) in share.iter_mut() {
+        let workers: Vec<_> = shares.into_iter().map(|share| scope.spawn(move || -> Result<(), String> {
+            for (source, piece, offset, file, verifier) in share {
                 // SAFETY: split_resident took the run inside the file's mapping, which outlives the pass; read only.
-                piece.copy_from_slice(unsafe { std::slice::from_raw_parts(*source as *const u8, piece.len()) });
-                verifier(*file, *offset, piece)?;
+                piece.copy_from_slice(unsafe { std::slice::from_raw_parts(source as *const u8, piece.len()) });
+                verifier(file, offset, piece)?;
             }
             Ok(())
         })).collect();
@@ -128,6 +194,8 @@ fn copy_resident(copies: &mut [MappedPiece<'_>]) -> Result<(), String> {
 impl Plan {
     fn new(weights: &Weights, layer: usize, direct: bool) -> Option<Self> {
         let files = weights.files_to_read();
+        // (a role whose file has no direct handle is read through the cache: the plan is then no direct one, and its pages go unasked)
+        let around = std::cell::Cell::new(direct);
         let roles = ["gate", "up", "down"].map(|role| -> Option<Role> {
             let tensor = weights.tensor(&format!("blk.{layer}.ffn_{role}_exps.weight")).ok()?;
             let verifier = weights.verifier_of(tensor.file)?.clone();
@@ -136,7 +204,7 @@ impl Plan {
             let opened = files.get(tensor.file)?.1;
             let file = match direct.then(|| storage::direct(opened)).flatten() {
                 Some(direct) => direct,
-                None => storage::reader(opened).ok()?,
+                None => { around.set(false); storage::reader(opened).ok()? }
             };
             let mapped = weights.raw(&format!("blk.{layer}.ffn_{role}_exps.weight"), 0, None).ok()
                 .map_or((0, 0), |(bytes, _)| (bytes.as_ptr() as usize, bytes.len()));
@@ -152,7 +220,7 @@ impl Plan {
         });
         let [Some(gate), Some(up), Some(down)] = roles else { return None };
         let bytes = gate.length.checked_add(up.length)?.checked_add(down.length)?;
-        Some(Plan { layer, roles: [gate, up, down], bytes, direct })
+        Some(Plan { layer, roles: [gate, up, down], bytes, direct: around.get() })
     }
 
     fn read(self, reader: &Reader, mut buffer: Buffer) -> Result<Copy, String> {
@@ -201,6 +269,11 @@ pub(crate) struct Copy {
 }
 
 impl Copy {
+    /// Its buffer, for a pass to read into again (the copy's bytes no longer read).
+    pub(crate) fn into_buffer(self) -> Buffer {
+        self.buffer
+    }
+
     pub(crate) fn sources(&self) -> [&[u8]; 3] {
         let mut base = 0;
         self.plan.roles.each_ref().map(|role| {
@@ -283,7 +356,9 @@ impl Prefetch {
     /// Up to [`READS_AHEAD`] layers' anonymous copies, each only while the memory available (and on Windows the commit left: `read_ahead_room`)
     /// keeps a GiB beside them all (the first two, a quarter of one). Under pressure,
     /// or without a pinned tree, retain the existing authenticated mapping path instead.
-    pub(crate) fn new(weights: &Weights, layers: usize, registered: Arc<crate::banks::Registered>) -> Option<Self> {
+    /// `kept`: buffers an earlier pass left ([`Prefetch::into_buffers`]), taken first (no allocation, no zeroing, no first-touch faults)
+    /// and counted as room this pass already holds; those too small for this pass's largest layer, or past the buffers it takes, go.
+    pub(crate) fn new(weights: &Weights, layers: usize, registered: Arc<crate::banks::Registered>, kept: Vec<Buffer>) -> Option<Self> {
         // (the bytes of the layers not registered now, which this pass reads from the file: whether to read them around the page cache)
         let unregistered: u64 = (0..layers).filter(|layer| !registered.is_registered(*layer))
             .filter_map(|layer| Plan::new(weights, layer, false)).map(|plan| plan.bytes as u64).sum();
@@ -315,7 +390,9 @@ impl Prefetch {
             }).is_ok()
         };
         // (the thread holds the verifiers it keeps, not the pass: it may outlive a short pass, which does not wait for it)
-        let available = room.saturating_sub(if keeping { leaves } else { 0 });
+        let kept: Vec<Buffer> = kept.into_iter().filter(|buffer| buffer.len() >= bytes).collect();
+        let kept_bytes: u64 = kept.iter().map(|buffer| buffer.capacity() as u64).sum();
+        let available = (room + kept_bytes).saturating_sub(if keeping { leaves } else { 0 });
         // (development: STRAYDOG_LAYER_BANK_BUFFERS=N reads ahead into N buffers at most, to see a pass the memory left one or two)
         let most = std::env::var("STRAYDOG_LAYER_BANK_BUFFERS").ok().and_then(|value| value.trim().parse::<usize>().ok())
             .map_or(READS_AHEAD, |most| most.clamp(1, READS_AHEAD));
@@ -331,8 +408,10 @@ impl Prefetch {
         // (the first buffer is made here, the others by the reads that first take them, each zeroed on its read's thread while the first read
         // runs: all made and zeroed here, four of a layer's banks (867 MiB each, Qwen3.8 UD-IQ2_XS) held the pass's start 0.3-0.36 s on one
         // R9700 before its first read began; all made by their reads, zeroed at once, the first read began 0.24-0.29 s in)
-        let first = Buffer::try_new(bytes)?;
-        Some(Self { plans, reader: Reader::shared(), free: vec![first], unmade: buffers - 1, bytes, pending: std::collections::VecDeque::new(),
+        let mut free: Vec<Buffer> = kept.into_iter().take(buffers).collect();
+        if free.is_empty() { free.push(Buffer::try_new(bytes)?); }
+        let unmade = buffers - free.len();
+        Some(Self { plans, reader: Reader::shared(), free, unmade, bytes, pending: std::collections::VecDeque::new(),
                     next: 0, registered, buffers, direct, reread: unregistered, available: available_now })
     }
 
@@ -426,6 +505,17 @@ impl Prefetch {
         if let Some(copy) = copy { self.free.push(copy.buffer); }
     }
 
+    /// The end of a pass that went through, its buffers kept for the next one: the reads still under way joined and their buffers taken
+    /// with the free ones (an RTX 5070 Ti PC's next pass made its buffers again and faulted ~400,000 pages in for each, its first two
+    /// layers' reads 0.77-0.85 s against 0.23-0.43).
+    pub(crate) fn into_buffers(mut self) -> Vec<Buffer> {
+        let mut buffers = std::mem::take(&mut self.free);
+        while let Some((_, task)) = self.pending.pop_front() {
+            if let Ok(Ok(copy)) = task.join() { buffers.push(copy.buffer); }
+        }
+        buffers
+    }
+
     /// The end of a pass that went through: the reads still under way joined and the buffers freed on a thread of their own, GBs whose
     /// free held an RTX 5070 Ti PC's first token 200-246 ms; the thread to join before the memory is counted again, or None where it could
     /// not be made (then all is done here).
@@ -445,27 +535,60 @@ impl Drop for Prefetch {
 
 #[cfg(test)]
 mod resident_runs_tests {
-    use super::{resident_runs, RESIDENT_CHUNK, RESIDENT_PIECE};
+    use super::{resident_runs, split_pays, RESIDENT_PIECE, RESIDENT_UNIT};
     use crate::storage::ALIGN;
 
-    /// Decides: a chunk is copied from the mapping only where all its pages are in memory and it ends inside the tensor; runs of either kind
-    /// are joined up to a piece, and the runs cover the span once, in order.
+    /// Decides: a unit is copied from the mapping only where all its pages are in memory and it ends inside the tensor; a piece's runs cover
+    /// it once, in order; a piece in memory whole is copied, one with no pages known read whole.
     #[test]
-    fn a_chunk_is_copied_only_whole_and_inside_the_tensor() {
-        const MIB: usize = RESIDENT_CHUNK;
-        let pages_of = |mib: usize| mib * MIB / ALIGN;
-        // (3 MiB in, a MiB with one page out, 2 MiB in, then 0.5 MiB more, the tensor ending inside the last MiB)
+    fn a_unit_is_copied_only_whole_and_inside_the_tensor() {
+        const MIB: usize = 1 << 20;
+        const UNIT: usize = RESIDENT_UNIT;
+        // (3 MiB in, a unit with one page out, the rest in to 6.25 MiB where the tensor ends, the span 6.5 MiB)
         let total = 6 * MIB + MIB / 2;
         let mut pages = vec![true; total.div_ceil(ALIGN)];
-        pages[pages_of(3) + 7] = false;
+        pages[3 * MIB / ALIGN + 7] = false;
         let runs = resident_runs(total, 6 * MIB + MIB / 4, &pages);
-        assert_eq!(runs, vec![(0, 3 * MIB, true), (3 * MIB, MIB, false), (4 * MIB, 2 * MIB, true), (6 * MIB, MIB / 2, false)]);
+        assert_eq!(runs, vec![(0, 3 * MIB, true), (3 * MIB, UNIT, false), (3 * MIB + UNIT, 3 * MIB + MIB / 4 - UNIT, true),
+                              (6 * MIB + MIB / 4, MIB / 4, false)]);
         let all = vec![true; (80 * MIB) / ALIGN];
         let runs = resident_runs(80 * MIB, 80 * MIB, &all);
         assert!(runs.iter().all(|run| run.1 <= RESIDENT_PIECE && run.2), "pieces of at most {RESIDENT_PIECE} bytes");
         assert_eq!(runs.iter().map(|run| run.1).sum::<usize>(), 80 * MIB, "the span covered once");
         assert!(runs.windows(2).all(|pair| pair[0].0 + pair[0].1 == pair[1].0), "in order, end to end");
         assert_eq!(resident_runs(2 * MIB, 2 * MIB, &[]), vec![(0, 2 * MIB, false)], "pages unknown: all read");
+    }
+
+    /// Decides: pieces are dealt by their bytes, the longest first to the least loaded thread: one of 32 MiB beside 33 of 1 MiB on four
+    /// threads gives the 32 MiB one a thread of its own and the others 11 MiB each (dealt in turn, one would take 32 MiB and eight more),
+    /// and every piece is dealt once.
+    #[test]
+    fn copies_are_dealt_by_their_bytes() {
+        use super::deal_by_bytes;
+        const MIB: usize = 1 << 20;
+        let mut lengths = vec![MIB; 33];
+        lengths.insert(4, 32 * MIB);
+        let dealt = deal_by_bytes(&lengths, 4);
+        assert_eq!(dealt.len(), lengths.len());
+        let mut loads = [0usize; 4];
+        for (length, thread) in lengths.iter().zip(&dealt) { loads[*thread] += length; }
+        loads.sort_unstable();
+        assert_eq!(loads, [11 * MIB, 11 * MIB, 11 * MIB, 32 * MIB]);
+        assert_eq!(deal_by_bytes(&[], 4), Vec::<usize>::new());
+        assert!(deal_by_bytes(&[MIB; 3], 8).iter().all(|thread| *thread < 8));
+    }
+
+    /// Decides: at the PC's drive (a read ~1/6,500 s beside its bytes at 5.1 GB/s), a 32 MiB piece nine tenths in memory in four holes
+    /// reads its holes, one half in memory in 64 holes is read whole; at Linux's (bandwidth-bound) the half one reads its holes too; a piece
+    /// with nothing in memory is always read whole.
+    #[test]
+    fn a_piece_reads_its_holes_only_where_that_costs_less_than_reading_it_whole() {
+        const PIECE: usize = 32 << 20;
+        let (pc, linux) = ((1.0 / 6500.0, 5.1e9), (1.0 / 50_000.0, 6.0e9));
+        assert!(split_pays(4, PIECE / 10, PIECE, pc.0, pc.1));
+        assert!(!split_pays(64, PIECE / 2, PIECE, pc.0, pc.1));
+        assert!(split_pays(64, PIECE / 2, PIECE, linux.0, linux.1));
+        assert!(!split_pays(1, PIECE, PIECE, pc.0, pc.1) && !split_pays(1, PIECE, PIECE, linux.0, linux.1));
     }
 }
 

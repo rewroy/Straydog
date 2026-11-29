@@ -793,6 +793,13 @@ fn layer_rows_overlap_named(value: Option<&str>) -> bool {
     value.map_or(true, |value| value.trim() != "0")
 }
 
+/// STRAYDOG_LAYER_BANK_KEEP: anything but 0 (or unset) keeps a layer-order pass's read-ahead buffers for the next pass; 0 frees them
+/// behind each pass, as before.
+fn bank_keep() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| std::env::var("STRAYDOG_LAYER_BANK_KEEP").map_or(true, |value| value.trim() != "0"))
+}
+
 /// Where a layer-order pass keeps its hidden rows: on the host, each chunk's copies up and down waited for; held whole in VRAM; or on the host,
 /// moving to and from a ring of two chunk slots in VRAM beside the compute ([`crate::gpu::RowsOverlap`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1419,6 +1426,8 @@ pub struct Model {
     mtp_prologue_span: bool,
     /// The last pass's read-ahead buffers being freed on threads of their own ([`crate::layer_bank::Prefetch::let_go`]).
     bank_freeing: Vec<std::thread::JoinHandle<()>>,
+    /// The read-ahead buffers the last layer-order pass left for the next one (STRAYDOG_LAYER_BANK_KEEP=0: freed behind each pass).
+    bank_pool: Vec<crate::storage::Buffer>,
     /// New tokens from which a read scans its DeltaNet layers in chunks ([`CHUNKED_SCAN_READ`]; [`Model::chunked_scan_from`] for a test).
     chunked_scan_from: usize,
     /// New tokens from which a read's HyperConnections run their up projection and finish as one kernel ([`CHUNKED_SCAN_READ`], never with
@@ -1761,6 +1770,7 @@ impl Model {
             layer_rows_overlap: layer_rows_overlap_named(std::env::var("STRAYDOG_LAYER_ROWS_OVERLAP").ok().as_deref()),
             mtp_prologue_span: layer_rows_overlap_named(std::env::var("STRAYDOG_MTP_PROLOGUE_SPAN").ok().as_deref()),
             bank_freeing: Vec::new(),
+            bank_pool: Vec::new(),
             chunked_scan_from: chunked_scan_from_named(std::env::var("STRAYDOG_DELTA_SCAN").ok().as_deref()),
             hc_fused_from: hc_fused_from_named(std::env::var("STRAYDOG_HC").ok().as_deref()),
             layer_prefill_restore_failure: None,
@@ -3873,6 +3883,12 @@ impl Model {
         if positions <= self.kv_capacity {
             return Ok(());
         }
+        // (the K/V's growth asks memory: kept read-ahead buffers go first where the memory available would not hold them and 2 GiB more)
+        let pooled: u64 = self.bank_pool.iter().map(|buffer| buffer.capacity() as u64).sum();
+        if pooled > 0 && crate::host::prefetch_available_bytes() < pooled + (2 << 30) {
+            let pool = std::mem::take(&mut self.bank_pool);
+            self.bank_freeing.extend(std::thread::Builder::new().name("straydog-bank-free".into()).spawn(move || drop(pool)).ok());
+        }
         let growing = Instant::now();
         let cache_before = crate::gpu::kv_cache_retention_requested()
             .then(|| self.group.kv_cache_retain_stats()).transpose()?;
@@ -5051,7 +5067,8 @@ impl Model {
         let (mut layer_end, staging) = layer_prefill_split(position, tokens.len(), plan, segment);
         // (the pass's bank reads begin now, beside the device's preparation for it (the head lent, the slots let go, the buffers made: 55-78
         // ms of an RTX 5070 Ti PC's first request at 5.5 GiB), not after it)
-        let mut bank_reader = crate::layer_bank::Prefetch::new(&self.weights, 48 + usize::from(self.speculative > 0), self.registered.clone());
+        let kept = std::mem::take(&mut self.bank_pool);
+        let mut bank_reader = crate::layer_bank::Prefetch::new(&self.weights, 48 + usize::from(self.speculative > 0), self.registered.clone(), kept);
         if let Some(reader) = &mut bank_reader { reader.start(0); }
         let preparing = Instant::now();
         let trace_prepare = crate::layer_trace::Span::new("prepare", None, position, tokens.len(), 0);
@@ -5144,7 +5161,9 @@ impl Model {
         self.bank_held.clear();
         // (a copy is a layer's banks, ~0.9 GB: freed on a thread of their own, as the read ahead's buffers are)
         if let Some(copy) = self.bank_copy_ahead.take() {
-            self.bank_freeing.extend(std::thread::Builder::new().name("straydog-bank-free".into()).spawn(move || drop(copy)).ok());
+            if bank_keep() { self.bank_pool.push(copy.into_buffer()); } else {
+                self.bank_freeing.extend(std::thread::Builder::new().name("straydog-bank-free".into()).spawn(move || drop(copy)).ok());
+            }
         }
         // (the touches of the head's pages are done, or nearly: the upload's copies read pages that are in the working set)
         if let Some(touch) = self.head_touch.take() { let _ = touch.join(); }
@@ -5423,7 +5442,10 @@ impl Model {
             let bytes = crate::layer_bank::CACHED_BYTES.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(cached_bytes_before);
             self.last_metrics.insert("prefill_bank_cached_bytes".into(), json!(bytes));
         }
-        self.bank_freeing.extend(bank_reader.and_then(crate::layer_bank::Prefetch::let_go));
+        match bank_reader {
+            Some(reader) if bank_keep() => self.bank_pool.extend(reader.into_buffers()),
+            reader => self.bank_freeing.extend(reader.and_then(crate::layer_bank::Prefetch::let_go)),
+        }
         Ok(true)
     }
 

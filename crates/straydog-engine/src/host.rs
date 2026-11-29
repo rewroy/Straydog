@@ -733,6 +733,12 @@ pub fn keep_resident(memory: u64, pinned: u64, banks: u64, in_place: u64) {
         let available = windows_available().0;
         // (not so low that the CPU's experts fault on every page: 32 GiB of memory ran at 3 tokens/s when it gave them up)
         let share = working_set_limit(share, memory / 8 * 3, windows_working_set(), available, memory);
+        // (the watcher asks four times a second: a share within 64 MiB of the one set last is not set again, and a refused one not asked again
+        // until it changes, each call taking the process's working-set lock beside its reads and faults)
+        static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+        if ASKED.swap(share >> 26, std::sync::atomic::Ordering::Relaxed) == share >> 26 {
+            return;
+        }
         for (least, hard) in working_set_tries(share) {
             let flags = if hard { QUOTA_LIMITS_HARDWS_MIN_ENABLE } else { QUOTA_LIMITS_HARDWS_MIN_DISABLE } | QUOTA_LIMITS_HARDWS_MAX_ENABLE;
             // SAFETY: the pseudo handle of this process and plain values.
