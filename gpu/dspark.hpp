@@ -54,7 +54,12 @@ int sd_op_dspark_head(void* handle, const float* body, const float* body_tail, u
     if (body_tail) op_span(value, body_tail, checked_floats({slots, vocabulary - tail_first}), "DSpark body logits' tail");
     op_span(value, hidden, checked_floats({slots, width}), "DSpark collapsed hidden");
     op_span(value, w1, checked_product({vocabulary, rank, 2}), "DSpark BF16 W1");
-    op_span(value, w2, checked_product({vocabulary, rank, 2}), "DSpark BF16 W2");
+    // (W2 is Q8_0 where its address's bit 0 is set: 34 bytes a block of 32, rank a multiple of 32; else BF16)
+    const bool w2_q8 = reinterpret_cast<uintptr_t>(w2) & 1u;
+    w2 = reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(w2) & ~uintptr_t(1));
+    if (w2_q8 && rank % 32) throw std::runtime_error("DSpark's Q8_0 W2 needs a rank in blocks of 32");
+    if (w2_q8) op_span(value, w2, checked_product({vocabulary, rank / 32, 34}), "DSpark Q8_0 W2");
+    else op_span(value, w2, checked_product({vocabulary, rank, 2}), "DSpark BF16 W2");
     op_span(value, conf, feature_bytes, "DSpark confidence projection");
     op_span(value, logits, checked_floats({slots, vocabulary}), "DSpark corrected logits");
     op_span(value, tokens, checked_floats({slots}), "DSpark draft tokens");
@@ -70,7 +75,7 @@ int sd_op_dspark_head(void* handle, const float* body, const float* body_tail, u
         float* feature = scratch + slot * features;
         dspark_features<<<feature_blocks, 256, 0, value.stream>>>(hidden, static_cast<const uint16_t*>(w1), tokens,
             slot, size_t(vocabulary), size_t(rank), size_t(width), anchor, anchor_at, feature);
-        op_linear(value, static_cast<const uint8_t*>(w2), 30, size_t(vocabulary), size_t(rank), 0,
+        op_linear(value, static_cast<const uint8_t*>(w2), w2_q8 ? 8 : 30, size_t(vocabulary), size_t(rank), 0,
                   feature + width, 0, 1, logits + slot * vocabulary, 0, nullptr, 0);
         dspark_add_kernel<<<logit_blocks, 256, 0, value.stream>>>(body + slot * vocabulary,
             body_tail ? body_tail + slot * (vocabulary - tail_first) : nullptr, tail_split, size_t(vocabulary), logits + slot * vocabulary);

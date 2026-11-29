@@ -285,6 +285,22 @@ fn upload(gpu: &mut Backend, tensors: &impl Tensors, name: &str, kind: u32, dims
     gpu.upload_bytes(tensor(tensors, name, kind, dims)?.data)
 }
 
+/// DS41_DSPARK_W2_Q8=0 keeps DSpark's Markov W2 in BF16 as the file has it: else it is uploaded as Q8_0, half the bytes the head reads a slot
+/// (129,280 x 256: 66 MB in BF16, read once for each of up to five slots a draft). The drafter's precision moves its drafts only: the
+/// target's tokens stay those the target picks.
+fn w2_q8() -> bool {
+    static Q8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *Q8.get_or_init(|| std::env::var("DS41_DSPARK_W2_Q8").map_or(true, |value| value.trim() != "0"))
+}
+
+/// A BF16 matrix of the file (`dims`, rows of dims[0]) uploaded as Q8_0.
+fn upload_q8(gpu: &mut Backend, tensors: &impl Tensors, name: &str, dims: &[usize]) -> Result<Buffer> {
+    let tensor = tensor(tensors, name, 30, dims)?;
+    let mut values = Vec::with_capacity(dims.iter().product());
+    formats::decode_into(30, tensor.data, &mut values)?;
+    gpu.upload_bytes(&formats::quantize_q8_0(&values))
+}
+
 /// Rows `first..first + count` of a matrix (rows of dims[0] values).
 fn rows<'t>(tensor: &Tensor<'t>, first: usize, count: usize) -> Result<&'t [u8]> {
     let bytes = formats::matrix_bytes(tensor.kind, 1, tensor.dims[0]).ok_or(format!("unsupported tensor type {}", tensor.kind))?;
@@ -584,7 +600,8 @@ impl Drafter {
         Ok(Drafter {
             parts,
             markov: [upload(gpu, draft, "markov_w1.weight", 30, &[MARKOV, vocabulary])?,
-                     upload(gpu, draft, "markov_w2.weight", 30, &[MARKOV, vocabulary])?],
+                     if w2_q8() { upload_q8(gpu, draft, "markov_w2.weight", &[MARKOV, vocabulary])? }
+                     else { upload(gpu, draft, "markov_w2.weight", 30, &[MARKOV, vocabulary])? }],
             confidence: upload(gpu, draft, "conf_proj.weight", 0, &[WIDTH + MARKOV, 1])?,
             logits: floats(gpu, MAX_SLOTS * vocabulary)?,
             tail: floats(gpu, MAX_SLOTS * (vocabulary - head_rows).max(1))?,
@@ -842,7 +859,7 @@ impl Drafter {
         gpu.write_buffer(&self.sample, 0, &draw)?;
         let (markov, ran) = (key(10), self.ran(key(10)));
         replay(gpu, markov, ran, |gpu| {
-            gpu.dspark_head(self.logits.base(), tail, self.parts[0].collapsed.base(), &self.markov[0], &self.markov[1], &self.confidence, rows,
+            gpu.dspark_head(self.logits.base(), tail, self.parts[0].collapsed.base(), &self.markov[0], (&self.markov[1], w2_q8()), &self.confidence, rows,
                             vocabulary as u64, MARKOV as u64, WIDTH as u64, anchor, Some(self.anchor.base().cast_const()),
                             Some(self.sample.base().cast_const()), 0.0, 0,
                             self.corrected.base(), self.results.at(0), self.results.at(MAX_SLOTS), self.results.at(2 * MAX_SLOTS),

@@ -344,7 +344,7 @@ impl Backend {
     /// `probabilities` (a float a slot; needs `sample_at`) each drawn token's probability under the softmax it was drawn from
     /// is stored there (0 where it is not valid).
     #[allow(clippy::too_many_arguments)]
-    pub fn dspark_head(&mut self, body: P, tail: Option<(P, u64)>, hidden: P, w1: &Buffer, w2: &Buffer, conf: &Buffer,
+    pub fn dspark_head(&mut self, body: P, tail: Option<(P, u64)>, hidden: P, w1: &Buffer, (w2, w2_q8): (&Buffer, bool), conf: &Buffer,
                        slots: u64, vocabulary: u64, rank: u64, width: u64, anchor: u32, anchor_at: Option<P>, sample_at: Option<P>,
                        threshold: f32, minimum: u64, logits: M, tokens: M, confidences: M,
                        count: M, probabilities: Option<M>, scratch: &Buffer) -> Result<()> {
@@ -352,7 +352,8 @@ impl Backend {
         // SAFETY: a live handle; the native op checks shapes and all device allocation ranges.
         check(unsafe {
             ffi::sd_op_dspark_head(self.handle(), body.cast(), tail.cast(), first, hidden.cast(), w1.pointer.cast_const(),
-                w2.pointer.cast_const(), conf.pointer.cast(), slots, vocabulary, rank, width, anchor, anchor_at.map_or(std::ptr::null(), |at| at.cast()),
+                // (W2's address with bit 0 set where it is Q8_0, as the hyper-connection weights mark BF16)
+                (w2.pointer as usize | usize::from(w2_q8)) as *const c_void, conf.pointer.cast(), slots, vocabulary, rank, width, anchor, anchor_at.map_or(std::ptr::null(), |at| at.cast()),
                 sample_at.map_or(std::ptr::null(), |at| at.cast()), threshold, minimum, logits.cast(), tokens.cast(), confidences.cast(), count.cast(),
                 probabilities.map_or(std::ptr::null_mut(), |at| at.cast()), scratch.pointer.cast(), scratch.bytes)
         })
