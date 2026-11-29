@@ -5016,6 +5016,10 @@ impl Model {
         // (page-aligned: the pass may page-lock the rows to move them beside the compute)
         let Some(mut hidden) = crate::gpu::PageAlignedFloats::zeroed(count * WIDTH) else { return Ok(LayerPrefill::Fallback) };
         let (mut layer_end, staging) = layer_prefill_split(position, tokens.len(), plan, segment);
+        // (the pass's bank reads begin now, beside the device's preparation for it (the head lent, the slots let go, the buffers made: 55-78
+        // ms of an RTX 5070 Ti PC's first request at 5.5 GiB), not after it)
+        let mut bank_reader = crate::layer_bank::Prefetch::new(&self.weights, 48 + usize::from(self.speculative > 0), self.registered.clone());
+        if let Some(reader) = &mut bank_reader { reader.start(0); }
         let preparing = Instant::now();
         let trace_prepare = crate::layer_trace::Span::new("prepare", None, position, tokens.len(), 0);
         self.group.lend_prefill_head()?;
@@ -5070,7 +5074,7 @@ impl Model {
             let moved = self.group.prefill_row_transfers().ok();
             let waited = self.group.rows_overlap_times().ok();
             let done = self.layer_prefill_segments(tokens, position, layer_end, segment, staging, plan, rows as usize, &mut hidden, rows_in,
-                                                   cancelled, progress);
+                                                   bank_reader.take(), cancelled, progress);
             // (however the segments ended, the copies are waited for and the pages let go before the rows are freed)
             let ended = overlap.map(crate::gpu::RowsOverlap::finish);
             if locked > 0 {
@@ -5096,6 +5100,8 @@ impl Model {
             };
             done.map(Some)
         })();
+        // (a pass that ended before its segments: its reads ahead let go behind it, as the segments' end lets go of them)
+        self.bank_freeing.extend(bank_reader.take().and_then(crate::layer_bank::Prefetch::let_go));
         let restoring = Instant::now();
         let trace_restore = crate::layer_trace::Span::new("restore", None, position, tokens.len(), 0);
         // Always attempt every restoration step. The head must be back before the cache takes the remaining VRAM.
@@ -5140,8 +5146,8 @@ impl Model {
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn layer_prefill_segments(&mut self, tokens: &[u32], position: usize, end: usize, segment: usize, staging: bool, plan: &[(usize, Vec<&'static str>)],
-                              batch: usize, hidden: &mut [f32], rows_in: PassRows, cancelled: &dyn Fn() -> bool,
-                              progress: &mut dyn FnMut(usize, usize)) -> Result<bool> {
+                              batch: usize, hidden: &mut [f32], rows_in: PassRows, bank_reader: Option<crate::layer_bank::Prefetch>,
+                              cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(usize, usize)) -> Result<bool> {
         // (the plan's last checkpoint a few rows before the end (a turn's, before the generation prompt), taken inside the pass that reads on
         // to the end, its layers' recurrent states copied as each layer's chunk ends there: as a segment of its own after the banks went,
         // those rows read their experts again, 0.45-0.51 s of a 2,076-token request's 8.8-9.0 s to its first character on an RTX 5070 Ti PC)
@@ -5149,7 +5155,7 @@ impl Model {
             .map(|(at, kinds)| (*at, kinds.clone()));
         let checkpoints: Vec<usize> = plan.iter().map(|(at, _)| *at).filter(|at| tail_capture.as_ref().is_none_or(|(taken, _)| taken != at)).collect();
         let layers = 48 + usize::from(self.speculative > 0);
-        let mut bank_reader = crate::layer_bank::Prefetch::new(&self.weights, layers, self.registered.clone());
+        let mut bank_reader = bank_reader;
         if let Some((buffers, direct, reread, available)) = bank_reader.as_ref().map(crate::layer_bank::Prefetch::shape) {
             self.last_metrics.insert("prefill_bank_buffers".into(), json!(buffers));
             self.last_metrics.insert("prefill_bank_direct".into(), json!(direct));
