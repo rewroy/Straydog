@@ -703,6 +703,8 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
             return;
         }
         const int gate_mode=gate_kind==up_kind ? moe_cuda_gate_mode(gate_kind) : 0, down_mode=moe_cuda_mode(down_kind);
+        if (d.moe_pipe<0) { const char* mode=std::getenv("STRAYDOG_MOE_PIPE"); d.moe_pipe=d.mma_f16 && !(mode && std::string(mode)=="0") ? 1 : 0; }
+        const bool pipe=d.moe_pipe==1;
         const int gate_only=moe_cuda_gate_mode(gate_kind), up_only=moe_cuda_gate_mode(up_kind);
         const dim3 gate_generic(10,unsigned(finish-start)), down_generic(20,unsigned(finish-start));
         // (the staging kernel only for the formats that have it, and only where a group can be native: any other launch is the one kernel)
@@ -710,14 +712,18 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
         #define SD_CUDA_GATE(mode) case mode: \
             if (native && SD_CUDA_STAGED(mode)) moe_gate_up_mma<mode,mode,true,SD_CUDA_STAGED(mode)><<<mode==42 ? gate_grid : gate_generic,256,0,d.stream>>>( \
                 groups,list+start,positions,steps,half_input,product,built); \
+            else if (pipe && mode!=42) moe_gate_up_pipe<mode,mode,true><<<gate_generic,256,0,d.stream>>>( \
+                groups,list+start,positions,steps,half_input,product,built); \
             else moe_gate_up_mma<mode,mode,true,false><<<mode==42 ? gate_grid : gate_generic,256,0,d.stream>>>( \
                 groups,list+start,positions,steps,half_input,product,built); break;
-        #define SD_CUDA_DOWN(mode) case mode: moe_down_mma<mode><<<mode==42 ? down_grid : down_generic,256,0,d.stream>>>( \
-            groups,list+start,positions,product,outputs,built); break;
+        #define SD_CUDA_DOWN(mode) case mode: \
+            if (pipe && mode!=42) moe_down_pipe<mode><<<down_generic,256,0,d.stream>>>(groups,list+start,positions,product,outputs,built); \
+            else moe_down_mma<mode><<<mode==42 ? down_grid : down_generic,256,0,d.stream>>>(groups,list+start,positions,product,outputs,built); break;
         // (a shared expert's gate and up of two formats, each one with a compiled decode: the pair's kernel; any other pair the generic)
         bool paired=false;
         #define SD_CUDA_PAIR(g,u) if (!paired && gate_only==g && up_only==u) { paired=true; \
-            moe_gate_up_mma<g,u,true><<<gate_generic,256,0,d.stream>>>(groups,list+start,positions,steps,half_input,product,built); }
+            if (pipe) moe_gate_up_pipe<g,u,true><<<gate_generic,256,0,d.stream>>>(groups,list+start,positions,steps,half_input,product,built); \
+            else moe_gate_up_mma<g,u,true><<<gate_generic,256,0,d.stream>>>(groups,list+start,positions,steps,half_input,product,built); }
         #define SD_CUDA_PAIRS(g) SD_CUDA_PAIR(g,12) SD_CUDA_PAIR(g,13) SD_CUDA_PAIR(g,14) SD_CUDA_PAIR(g,23)
         if (gate_kind!=up_kind && gate_only && up_only) { SD_CUDA_PAIRS(12) SD_CUDA_PAIRS(13) SD_CUDA_PAIRS(14) SD_CUDA_PAIRS(23) }
         #undef SD_CUDA_PAIRS

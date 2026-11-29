@@ -650,3 +650,173 @@ __global__ void __launch_bounds__(256) moe_down_mma(const MoeGroup* groups, cons
         if (row < count) outputs[size_t(positions[first + row]) * 2560 + n0 + index % 128] = lds.out[(index / 128) * 132 + index % 128];
     }
 }
+
+// The gate/up and down GEMMs of moe_gate_up_mma and moe_down_mma (not Q2's 32-row blocks, nor the gate/up that stages the native layout's
+// super-blocks) in two stages: a K step's activations come in by cp.async and its weights are decoded into the other half of shared memory
+// while the step before is multiplied, one barrier a step where there were two and the decode beside the products where it waited for them.
+// The products by mma.sync m16n8k16 on fragments ldmatrix reads, FP16 operands and F32 sums: the panels of 16 in the same ascending order as
+// the wmma kernels' (whose 16 x 16 x 16 step is two of these), so the same sums. From sm_80 (cp.async; the resident launch takes these where
+// the device has mma_f16, STRAYDOG_MOE_PIPE=0 keeps the wmma kernels).
+__device__ __forceinline__ void moe_ldsm4(uint32_t (&r)[4], const __half* p) {
+#if __CUDA_ARCH__ >= 800
+    const unsigned at = unsigned(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(at));
+#endif
+}
+__device__ __forceinline__ void moe_hmma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
+}
+
+// One block: 64 routed rows x 64 gate/up product columns, as moe_gate_up_mma's generic geometry (K steps of 32). A warp takes 16 rows and
+// 32 columns of gate and of up: four m16n8 tiles of each.
+template<int Mode, int UpMode = Mode, bool allow_soa = false>
+__global__ void __launch_bounds__(256) moe_gate_up_pipe(const MoeGroup* groups, const MoeTile* tiles, const int32_t* positions, size_t steps,
+                                                        const __half* input, __half* product, const unsigned* tile_count = nullptr) {
+#if __CUDA_ARCH__ >= 800
+    if (tile_count && blockIdx.y >= *tile_count) return;
+    constexpr int M = moe_block_m, K = 32, L = K + 8;
+    const MoeTile tile = tiles[blockIdx.y];
+    const MoeGroup& group = groups[tile.group];
+    const size_t first = group.first, count = group.count;
+    if (tile.first >= count) return;
+    const int t = threadIdx.x, warp = t / 32, lane = t % 32, wm = warp / 2, wn = warp % 2, gid = lane / 4, tig = lane % 4;
+    const size_t j0 = size_t(blockIdx.x) * 64;
+    __shared__ SD_ALIGN(32) union {
+        struct { __half x[2][M * L]; __half w[2][128 * L];
+                 uint16_t grid[moe_grid_rows<Mode> > 0 ? moe_grid_rows<Mode> : 1];
+                 uint32_t pairs[moe_grid_rows<Mode> > 0 ? 256 : 1]; } in;
+        float out[M * 68];
+    } lds;
+    __shared__ int odd;
+    const bool staged = moe_stage_grid16<Mode>(lds.in.grid, lds.in.pairs, &odd);
+    const int arow = t / 4, acol = (t % 4) * 8, brow = t / 2, bunit = t % 2;
+    const __half* source = nullptr;
+    if (tile.first + arow < count) {
+        const size_t route = size_t(positions[first + tile.first + arow]);
+        const size_t token = route < steps * 10 ? route / 10 : route - steps * 10;
+        source = input + token * 2560 + acol;
+    }
+    auto copy = [&](size_t k, int b) { moe_copy8(&lds.in.x[b][arow * L + acol], source ? source + k : nullptr, input); };
+    auto decode = [&](size_t k, int b) {
+        // (a warp's rows are all gate's or all up's: 64 rows a half of the block's 128)
+        __half* out = &lds.in.w[b][brow * L + bunit * 16];
+        if (UpMode == Mode || brow < 64)
+            moe_store16<Mode, allow_soa>(group.weights[brow / 64], j0 + brow % 64, k + bunit * 16, out, staged ? lds.in.grid : nullptr, lds.in.pairs);
+        else
+            moe_store16<UpMode, allow_soa>(group.weights[1], j0 + brow - 64, k + bunit * 16, out);
+    };
+    float gate[4][4] = {}, up[4][4] = {};
+    // (as in moe_gate_up_mma: a warp of rows past the group's routes forms no product)
+    const bool rows = tile.first + size_t(wm) * 16 < count;
+    copy(0, 0);
+    decode(0, 0);
+    moe_copy_wait();
+    __syncthreads();
+    for (size_t k = 0; k < 2560; k += K) {
+        const int b = int(k / K) & 1;
+        const bool next = k + K < 2560;
+        if (next) copy(k + K, b ^ 1);
+        if (rows) {
+            #pragma unroll
+            for (int panel = 0; panel < K; panel += 16) {
+                uint32_t a[4];
+                moe_ldsm4(a, &lds.in.x[b][(wm * 16 + lane % 16) * L + panel + (lane / 16) * 8]);
+                #pragma unroll
+                for (int pair = 0; pair < 2; ++pair) {
+                    const int n = wn * 32 + pair * 16 + (lane / 16) * 8 + lane % 8, kk = panel + ((lane / 8) % 2) * 8;
+                    uint32_t g[4], u[4];
+                    moe_ldsm4(g, &lds.in.w[b][n * L + kk]);
+                    moe_ldsm4(u, &lds.in.w[b][(64 + n) * L + kk]);
+                    moe_hmma(gate[2 * pair], a, g[0], g[1]);
+                    moe_hmma(gate[2 * pair + 1], a, g[2], g[3]);
+                    moe_hmma(up[2 * pair], a, u[0], u[1]);
+                    moe_hmma(up[2 * pair + 1], a, u[2], u[3]);
+                }
+            }
+        }
+        if (next) decode(k + K, b ^ 1);
+        moe_copy_wait();
+        __syncthreads();   // (the next step's half is whole; this step's half is no longer read, and the step after decodes into it)
+    }
+    #pragma unroll
+    for (int nt = 0; nt < 4; ++nt)
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float g = gate[nt][i];
+            lds.out[(wm * 16 + gid + 8 * (i >> 1)) * 68 + wn * 32 + nt * 8 + 2 * tig + (i & 1)] = g * hc_sigmoid(g) * up[nt][i];
+        }
+    __syncthreads();
+    for (int index = t; index < M * 64; index += 256) {
+        const size_t row = tile.first + index / 64;
+        if (row < count) product[(first + row) * 640 + j0 + index % 64] = __float2half(lds.out[(index / 64) * 68 + index % 64]);
+    }
+#endif
+}
+
+// One block: 64 product rows x 128 down columns, scattered to the routes, as moe_down_mma's generic geometry. A warp takes 16 rows and 64
+// columns: eight m16n8 tiles.
+template<int Mode>
+__global__ void __launch_bounds__(256) moe_down_pipe(const MoeGroup* groups, const MoeTile* tiles, const int32_t* positions, const __half* product,
+                                                     float* outputs, const unsigned* tile_count = nullptr) {
+#if __CUDA_ARCH__ >= 800
+    if (tile_count && blockIdx.y >= *tile_count) return;
+    constexpr int M = moe_block_m, K = 32, L = K + 8;
+    const MoeTile tile = tiles[blockIdx.y];
+    const MoeGroup& group = groups[tile.group];
+    const size_t first = group.first, count = group.count;
+    if (tile.first >= count) return;
+    const Matrix down = group.weights[2];
+    const int t = threadIdx.x, warp = t / 32, lane = t % 32, wm = warp / 2, wn = warp % 2, gid = lane / 4, tig = lane % 4;
+    const size_t n0 = size_t(blockIdx.x) * 128;
+    __shared__ SD_ALIGN(32) union {
+        struct { __half x[2][M * L]; __half w[2][128 * L]; } in;
+        float out[M * 132];
+    } lds;
+    const int arow = t / 4, acol = (t % 4) * 8, brow = t / 2, bunit = t % 2;
+    const __half* source = tile.first + arow < count ? product + (first + tile.first + arow) * 640 + acol : nullptr;
+    auto copy = [&](size_t k, int b) { moe_copy8(&lds.in.x[b][arow * L + acol], source ? source + k : nullptr, product); };
+    auto decode = [&](size_t k, int b) { moe_store16<Mode>(down, n0 + brow, k + bunit * 16, &lds.in.w[b][brow * L + bunit * 16]); };
+    float sum[8][4] = {};
+    const bool rows = tile.first + size_t(wm) * 16 < count;
+    copy(0, 0);
+    decode(0, 0);
+    moe_copy_wait();
+    __syncthreads();
+    for (size_t k = 0; k < 640; k += K) {
+        const int b = int(k / K) & 1;
+        const bool next = k + K < 640;
+        if (next) copy(k + K, b ^ 1);
+        if (rows) {
+            #pragma unroll
+            for (int panel = 0; panel < K; panel += 16) {
+                uint32_t a[4];
+                moe_ldsm4(a, &lds.in.x[b][(wm * 16 + lane % 16) * L + panel + (lane / 16) * 8]);
+                #pragma unroll
+                for (int pair = 0; pair < 4; ++pair) {
+                    const int n = wn * 64 + pair * 16 + (lane / 16) * 8 + lane % 8, kk = panel + ((lane / 8) % 2) * 8;
+                    uint32_t w[4];
+                    moe_ldsm4(w, &lds.in.w[b][n * L + kk]);
+                    moe_hmma(sum[2 * pair], a, w[0], w[1]);
+                    moe_hmma(sum[2 * pair + 1], a, w[2], w[3]);
+                }
+            }
+        }
+        if (next) decode(k + K, b ^ 1);
+        moe_copy_wait();
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int nt = 0; nt < 8; ++nt)
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            lds.out[(wm * 16 + gid + 8 * (i >> 1)) * 132 + wn * 64 + nt * 8 + 2 * tig + (i & 1)] = sum[nt][i];
+    __syncthreads();
+    for (int index = t; index < M * 128; index += 256) {
+        const size_t row = tile.first + index / 128;
+        if (row < count) outputs[size_t(positions[first + row]) * 2560 + n0 + index % 128] = lds.out[(index / 128) * 132 + index % 128];
+    }
+#endif
+}
