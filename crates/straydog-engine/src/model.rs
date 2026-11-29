@@ -3910,9 +3910,17 @@ impl Model {
                 self.bank_freeing.extend(std::thread::Builder::new().name("straydog-bank-free".into()).spawn(move || drop(pool)).ok());
             }
         }
-        // (and the rows a pass kept, where the K/V's growth would want their memory)
-        if self.kept_rows.as_ref().is_some_and(|(rows, _)| crate::host::prefetch_available_bytes() < rows.bytes() + (2 << 30)) {
-            if let Some((rows, bytes)) = self.kept_rows.take() { self.let_go_of_rows(rows, bytes); }
+        // (and the rows a pass kept, as the buffers: here and now where the commit left would not hold the growth beside them, so that it
+        // counts the commit they held; on a thread where the memory available would not hold them and 2 GiB more)
+        if let Some((rows, bytes)) = self.kept_rows.take() {
+            let short = self.host_kv && crate::host::commit_left().is_some_and(|(_, left)| self.kv_growth_cost(self.kv_least(positions)) > left);
+            if short {
+                self.let_go_of_rows_now(rows, bytes);
+            } else if crate::host::prefetch_available_bytes() < rows.bytes() + (2 << 30) {
+                self.let_go_of_rows(rows, bytes);
+            } else {
+                self.kept_rows = Some((rows, bytes));
+            }
         }
         let growing = Instant::now();
         let cache_before = crate::gpu::kv_cache_retention_requested()
@@ -3948,6 +3956,11 @@ impl Model {
             // (kept read-ahead buffers go before any locked layer: they are a pass's copies of the banks, not the CPU's experts)
             if !self.bank_pool.is_empty() {
                 drop(std::mem::take(&mut self.bank_pool));
+                continue;
+            }
+            // (and the rows a pass kept, before any locked layer)
+            if let Some((rows, bytes)) = self.kept_rows.take() {
+                self.let_go_of_rows_now(rows, bytes);
                 continue;
             }
             if self.give_back(self.kv_growth_cost(capacity), &format!("a K/V growth to {capacity} positions"))?.is_none() {
@@ -5041,6 +5054,15 @@ impl Model {
     /// metrics (`prefill_rows_lock_commit_bytes`, on Windows): whether it charges rows that were charged when they were allocated is what it says.
     /// Let go of host rows a pass had (their lock, then their memory) on a thread of its own, the next pass joining it, and take the bytes of
     /// their lock off `pinned_other`.
+    /// [`Self::let_go_of_rows`] here and now, for a request whose sizing must count the commit they held.
+    fn let_go_of_rows_now(&mut self, rows: crate::gpu::HostRows, locked: u64) {
+        drop(rows);
+        if locked > 0 {
+            self.pinned_other = self.pinned_other.saturating_sub(locked);
+            self.hold_memory();
+        }
+    }
+
     fn let_go_of_rows(&mut self, rows: crate::gpu::HostRows, locked: u64) {
         if locked > 0 {
             self.pinned_other = self.pinned_other.saturating_sub(locked);
