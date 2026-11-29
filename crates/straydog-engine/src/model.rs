@@ -790,6 +790,15 @@ fn layer_rows_overlap_named(value: Option<&str>) -> bool {
     value.map_or(true, |value| value.trim() != "0")
 }
 
+/// STRAYDOG_LAYER_ROWS_KEEP: anything but 0 (or unset) keeps a layer-order pass's host rows for the next pass, page-locked where they moved
+/// beside the compute, while the memory available leaves 4 GiB beside them: the next pass of as many rows or fewer takes them as they are, not
+/// locked again (on one R9700 a 32,768-token pass's rows, 1.34 GB, took 268-277 ms to page-lock and 61-64 ms to let go of and free). 0 frees
+/// them behind each pass, as before.
+fn rows_keep() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| std::env::var("STRAYDOG_LAYER_ROWS_KEEP").map_or(true, |value| value.trim() != "0"))
+}
+
 /// STRAYDOG_LAYER_BANK_KEEP: anything but 0 (or unset) keeps a layer-order pass's read-ahead buffers for the next pass; 0 frees them
 /// behind each pass, as before.
 fn bank_keep() -> bool {
@@ -1384,6 +1393,9 @@ pub struct WarmFill {
 pub struct Model {
     // Field order is drop order: the devices go before the CPU engine they use, and both
     // before the mappings their native plans point into.
+    /// A layer-order pass's host rows kept for the next pass, page-locked where they moved beside the compute, and the bytes of their lock
+    /// counted in `pinned_other` ([`rows_keep`]). Before `group`: they are let go of before the devices.
+    kept_rows: Option<(crate::gpu::HostRows, u64)>,
     group: Group,
     cpu: Option<CpuExperts>,
     /// Pipelined verification (STRAYDOG_PIPELINE=1): the second device's CPU engine, the first device's being `cpu` (each host thread has its own).
@@ -1771,6 +1783,7 @@ impl Model {
             mtp_prologue_span: layer_rows_overlap_named(std::env::var("STRAYDOG_MTP_PROLOGUE_SPAN").ok().as_deref()),
             bank_freeing: Vec::new(),
             bank_pool: Vec::new(),
+            kept_rows: None,
             chunked_scan_from: chunked_scan_from_named(std::env::var("STRAYDOG_DELTA_SCAN").ok().as_deref()),
             hc_fused_from: hc_fused_from_named(std::env::var("STRAYDOG_HC").ok().as_deref()),
             layer_prefill_restore_failure: None,
@@ -3897,6 +3910,10 @@ impl Model {
                 self.bank_freeing.extend(std::thread::Builder::new().name("straydog-bank-free".into()).spawn(move || drop(pool)).ok());
             }
         }
+        // (and the rows a pass kept, where the K/V's growth would want their memory)
+        if self.kept_rows.as_ref().is_some_and(|(rows, _)| crate::host::prefetch_available_bytes() < rows.bytes() + (2 << 30)) {
+            if let Some((rows, bytes)) = self.kept_rows.take() { self.let_go_of_rows(rows, bytes); }
+        }
         let growing = Instant::now();
         let cache_before = crate::gpu::kv_cache_retention_requested()
             .then(|| self.group.kv_cache_retain_stats()).transpose()?;
@@ -5022,10 +5039,27 @@ impl Model {
     /// stay as before, with `prefill_rows_overlap_reason` in the metrics) and the bytes page-locked, which count in `pinned_other` (for the K/V's
     /// growth and the working set's limit) until the caller gives them back with the guard's end. What the lock took of the commit is in the
     /// metrics (`prefill_rows_lock_commit_bytes`, on Windows): whether it charges rows that were charged when they were allocated is what it says.
-    fn begin_rows_overlap(&mut self, hidden: &mut [f32], batch: u64) -> Result<(Option<crate::gpu::RowsOverlap>, u64)> {
+    /// Let go of host rows a pass had (their lock, then their memory) on a thread of its own, the next pass joining it, and take the bytes of
+    /// their lock off `pinned_other`.
+    fn let_go_of_rows(&mut self, rows: crate::gpu::HostRows, locked: u64) {
+        if locked > 0 {
+            self.pinned_other = self.pinned_other.saturating_sub(locked);
+            self.hold_memory();
+        }
+        let row_bytes = rows.bytes();
+        self.bank_freeing.extend(std::thread::Builder::new().name("straydog-rows-free".into()).spawn(move || {
+            let _trace = crate::layer_trace::Span::new("rows_free", None, 0, 0, row_bytes);
+            drop(rows)
+        }).ok());
+    }
+
+    fn begin_rows_overlap(&mut self, hidden: &mut [f32], batch: u64, locked: bool) -> Result<(Option<crate::gpu::RowsOverlap>, u64)> {
         let bytes = hidden.len() as u64 * 4;
+        // (`locked`: rows a pass before kept page-locked, counted already, locked again by nothing: rows_keep)
         let refusal = if !self.layer_rows_overlap {
             Some("STRAYDOG_LAYER_ROWS_OVERLAP=0".to_string())
+        } else if locked {
+            None
         } else {
             crate::gpu::rows_lock_refusal(bytes, self.rows_lockable())
         };
@@ -5036,12 +5070,13 @@ impl Model {
                 // (the rows count in the working set's limit before they are locked, not at the watcher's next look: locked pages stay in the
                 // working set, and under a limit that left them out the pass's own expert reads were refused by the quota, Windows' error 1453, on
                 // an RTX 5070 Ti at 5.5 GiB with 21.6 GiB of banks locked)
-                self.pinned_other += bytes;
+                let counted = if locked { 0 } else { bytes };
+                self.pinned_other += counted;
                 self.hold_memory();
                 self.keep_working_set();
-                let begun = self.group.overlap_layer_rows(hidden, batch);
+                let begun = self.group.overlap_layer_rows(hidden, batch, locked);
                 if !matches!(begun, Ok(crate::gpu::RowsOverlapBegin::Begun(_))) {
-                    self.pinned_other = self.pinned_other.saturating_sub(bytes);
+                    self.pinned_other = self.pinned_other.saturating_sub(counted);
                     self.hold_memory();
                     self.keep_working_set();
                 }
@@ -5051,7 +5086,7 @@ impl Model {
                             self.last_metrics.insert("prefill_rows_lock_commit_bytes".into(), json!(before.saturating_sub(after)));
                         }
                         self.last_metrics.insert("prefill_rows_overlap".into(), json!(true));
-                        return Ok((Some(guard), bytes));
+                        return Ok((Some(guard), counted));
                     }
                     crate::gpu::RowsOverlapBegin::Refused(reason) => reason,
                 }
@@ -5076,8 +5111,25 @@ impl Model {
         let bank_bytes = self.layer_bank_bytes()?;
         self.make_pass_room(count, bank_bytes)?;
         // (page-aligned: the pass may page-lock the rows to move them beside the compute)
-        let Some(mut hidden) = crate::gpu::PageAlignedFloats::zeroed(count * WIDTH) else { return Ok(LayerPrefill::Fallback) };
-        // (the rows' page lock left by the pass, let go of behind it with the rows)
+        // (the rows a pass before kept, page-locked where they moved beside the compute, where they hold this pass's: rows_keep)
+        let (mut kept_lock, mut kept_bytes) = (None::<crate::gpu::RowsLock>, 0u64);
+        let reused = match self.kept_rows.take() {
+            Some((rows, bytes)) => match rows.take(count * WIDTH) {
+                Ok((hidden, lock)) => {
+                    kept_bytes = if lock.is_some() { bytes } else { 0 };
+                    kept_lock = lock;
+                    self.metric_count("prefill_rows_kept", 1);
+                    Some(hidden)
+                }
+                Err(rows) => {
+                    self.let_go_of_rows(rows, bytes);
+                    None
+                }
+            },
+            None => None,
+        };
+        let Some(mut hidden) = reused.or_else(|| crate::gpu::PageAlignedFloats::zeroed(count * WIDTH)) else { return Ok(LayerPrefill::Fallback) };
+        // (the rows' page lock left by the pass, let go of behind it with the rows, or kept with them for the next)
         let mut rows_lock: Option<crate::gpu::RowsLock> = None;
         let (mut layer_end, staging) = layer_prefill_split(position, tokens.len(), plan, segment);
         // (the pass's bank reads begin now, beside the device's preparation for it (the head lent, the slots let go, the buffers made: 55-78
@@ -5110,7 +5162,8 @@ impl Model {
             // with 64 GB after an 8K and a 32K prompt, and went to the GPU and back at each layer apart from the compute, 9.4-10.7 s each way:
             // 66.0 s where two passes beside the compute take some 42. A layer's compute at such rows is far longer than its bank's load, which a
             // second pass reads again beside it)
-            if host.is_some() && self.layer_rows_overlap {
+            // (rows kept locked need no lock of their own: they are not narrowed)
+            if host.is_some() && self.layer_rows_overlap && kept_lock.is_none() {
                 let narrowed = layer_prefill_rows_lockable(count, self.rows_lockable());
                 if narrowed < count {
                     let (end, needs_staging) = layer_prefill_split(position, tokens.len(), plan, narrowed);
@@ -5136,22 +5189,28 @@ impl Model {
                 }
             }
             // (not held whole: on the host, moving beside the compute where it can, the rows page-locked until the segments end)
-            let (overlap, locked) = if host.is_none() { (None, 0) } else { self.begin_rows_overlap(&mut hidden, rows)? };
+            let trace_lock = crate::layer_trace::Span::new("rows_lock", None, position, tokens.len(), (hidden.len() * 4) as u64);
+            let (overlap, locked) = if host.is_none() { (None, 0) } else { self.begin_rows_overlap(&mut hidden, rows, kept_lock.is_some())? };
+            drop(trace_lock);
             let rows_in = if host.is_none() { PassRows::Held } else if overlap.is_some() { PassRows::Overlapped } else { PassRows::Host };
             let moved = self.group.prefill_row_transfers().ok();
             let waited = self.group.rows_overlap_times().ok();
             let done = self.layer_prefill_segments(tokens, position, layer_end, segment, staging, plan, rows as usize, &mut hidden, rows_in,
                                                    bank_reader.take(), cancelled, progress);
             // (however the segments ended, the copies are waited for; the pages are let go of before the rows are freed, behind the pass)
+            let trace_finish = crate::layer_trace::Span::new("rows_finish", None, position, tokens.len(), 0);
             let ended = match overlap.map(crate::gpu::RowsOverlap::finish_locked) {
                 Some(Ok(lock)) => { rows_lock = lock; None }
                 Some(Err(error)) => Some(Err::<(), String>(error)),
                 None => None,
             };
-            if locked > 0 {
-                self.pinned_other = self.pinned_other.saturating_sub(locked);
-                self.hold_memory();
+            drop(trace_finish);
+            // (rows taken locked come back with the lock they were taken with: the one kept is it)
+            if let (Some(kept), Some(again)) = (&kept_lock, &rows_lock) {
+                if kept.same(again) { std::mem::forget(rows_lock.take()); }
             }
+            // (the lock's bytes stay counted while the rows are kept: let_go_of_rows takes them off)
+            kept_bytes += locked;
             // (the hidden rows to the GPU and back, every layer of every pass: what holding them in VRAM would save; moving beside the compute,
             // the copies' own times on their streams)
             if let (Some(before), Ok(after)) = (moved, self.group.prefill_row_transfers()) {
@@ -5174,8 +5233,14 @@ impl Model {
         // (a pass that ended before its segments: its reads ahead let go behind it, as the segments' end lets go of them)
         self.bank_freeing.extend(bank_reader.take().and_then(crate::layer_bank::Prefetch::let_go));
         // (the host rows let go of and freed on a thread of their own, as the read ahead's buffers are; where no thread is made, here)
-        let rows = crate::gpu::HostRows::new(hidden, rows_lock.take());
-        self.bank_freeing.extend(std::thread::Builder::new().name("straydog-rows-free".into()).spawn(move || drop(rows)).ok());
+        let row_bytes = (hidden.len() * 4) as u64;
+        let lock = kept_lock.take().or(rows_lock.take());
+        let rows = crate::gpu::HostRows::new(hidden, lock);
+        if rows_keep() && crate::host::prefetch_available_bytes() >= row_bytes + (4 << 30) {
+            self.kept_rows = Some((rows, kept_bytes));
+        } else {
+            self.let_go_of_rows(rows, kept_bytes);
+        }
         let restoring = Instant::now();
         let trace_restore = crate::layer_trace::Span::new("restore", None, position, tokens.len(), 0);
         // Always attempt every restoration step. The head must be back before the cache takes the remaining VRAM.

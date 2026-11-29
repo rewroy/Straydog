@@ -408,6 +408,8 @@ impl Drop for PageLock {
 pub struct RowsOverlap {
     handle: *mut c_void,
     done: bool,
+    /// The host rows came locked (a pass before kept them so): an end in an error leaves them locked, for whoever holds their lock.
+    kept: bool,
 }
 
 impl RowsOverlap {
@@ -435,8 +437,14 @@ impl RowsOverlap {
 impl Drop for RowsOverlap {
     fn drop(&mut self) {
         if !self.done {
-            // SAFETY: as `finish`; a failure has nowhere to go from here, and the pass is ending in an error already.
-            unsafe { ffi::sd_rows_overlap_end(self.handle) };
+            // SAFETY: as `finish`; a failure has nowhere to go from here, and the pass is ending in an error already. Rows that came locked
+            // stay locked: their lock is held apart from this (RowsLock).
+            if self.kept {
+                let mut host = std::ptr::null_mut();
+                unsafe { ffi::sd_rows_overlap_end_kept(self.handle, &mut host) };
+            } else {
+                unsafe { ffi::sd_rows_overlap_end(self.handle) };
+            }
         }
     }
 }
@@ -469,6 +477,33 @@ pub struct HostRows {
 impl HostRows {
     pub fn new(rows: PageAlignedFloats, lock: Option<RowsLock>) -> HostRows {
         HostRows { lock, rows: Some(rows) }
+    }
+
+    /// The bytes of the rows' allocation.
+    pub fn bytes(&self) -> u64 {
+        self.rows.as_ref().map_or(0, |rows| (rows.room() * 4) as u64)
+    }
+
+    /// The rows and their lock for a pass of `floats` that takes them again where they hold that many (the lock kept: the pass need not
+    /// page-lock them); else these rows back, to let go of as they would be.
+    pub fn take(mut self, floats: usize) -> std::result::Result<(PageAlignedFloats, Option<RowsLock>), HostRows> {
+        match self.rows.take() {
+            Some(mut rows) if rows.room() >= floats => {
+                rows.set_len(floats);
+                Ok((rows, self.lock.take()))
+            }
+            rows => {
+                self.rows = rows;
+                Err(self)
+            }
+        }
+    }
+}
+
+impl RowsLock {
+    /// Whether `other` is this lock (the same rows): a pass over rows it took locked gets their lock back at its end.
+    pub fn same(&self, other: &RowsLock) -> bool {
+        self.host == other.host
     }
 }
 
@@ -1775,7 +1810,7 @@ impl Backend {
     /// compute, where they were not held in VRAM whole (after begin_layer_prefill; see [`Backend::hold_layer_rows`]): the ring takes the budget
     /// the held rows would, `batch` rows a slot, and the host rows are page-locked until the guard ends. Refused (the reason) where the ring does
     /// not fit beside what layer order holds, or the rows cannot be page-locked; the pass then runs as it did.
-    pub fn overlap_layer_rows(&mut self, host: &mut [f32], batch: u64) -> Result<RowsOverlapBegin> {
+    pub fn overlap_layer_rows(&mut self, host: &mut [f32], batch: u64, locked: bool) -> Result<RowsOverlapBegin> {
         if self.layer_rows.is_some() {
             return Ok(RowsOverlapBegin::Refused("rows already held".into()));
         }
@@ -1796,7 +1831,11 @@ impl Backend {
         pointer(storage)?;
         // SAFETY: the ring (checked natively) and host rows that the caller keeps alive, and leaves alone while rows are in flight (between the
         // calls that bring them up and the wait for them to go down): the copies are the device's own, ordered by events.
-        let status = unsafe { ffi::sd_rows_overlap_begin(self.handle, storage, slot_rows, host.as_mut_ptr(), (host.len() / WIDTH) as u64) };
+        // (`locked`: page-locked already, by a pass before that left them so: [`HostRows::take`])
+        let status = unsafe {
+            if locked { ffi::sd_rows_overlap_begin_locked(self.handle, storage, slot_rows, host.as_mut_ptr(), (host.len() / WIDTH) as u64) }
+            else { ffi::sd_rows_overlap_begin(self.handle, storage, slot_rows, host.as_mut_ptr(), (host.len() / WIDTH) as u64) }
+        };
         match check(status) {
             Ok(1) => {
                 let reason = last_error();
@@ -1806,7 +1845,7 @@ impl Backend {
                 released?;
                 Ok(RowsOverlapBegin::Refused(reason))
             }
-            Ok(_) => Ok(RowsOverlapBegin::Begun(RowsOverlap { handle: self.handle, done: false })),
+            Ok(_) => Ok(RowsOverlapBegin::Begun(RowsOverlap { handle: self.handle, done: false, kept: locked })),
             Err(error) => Err(error),
         }
     }
@@ -3927,6 +3966,18 @@ impl PageAlignedFloats {
         let backing = zeroed_floats(count.checked_add(slack)?)?;
         let offset = (backing.as_ptr() as usize).wrapping_neg() % PAGE_BYTES / 4;
         Some(PageAlignedFloats { backing, offset, len: count })
+    }
+}
+
+impl PageAlignedFloats {
+    /// The floats the allocation holds from the page-aligned start.
+    fn room(&self) -> usize {
+        self.backing.len() - self.offset
+    }
+
+    /// Use the first `floats` of the allocation (at most [`Self::room`]); what was there stays.
+    fn set_len(&mut self, floats: usize) {
+        self.len = floats.min(self.room());
     }
 }
 

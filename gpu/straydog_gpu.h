@@ -586,6 +586,8 @@ int sd_prefill_span(void* handle, uint64_t begin, uint64_t end, uint64_t positio
    unlocks the host rows (nothing where none moves). times: nanoseconds the device stream waited for rows to come up, nanoseconds the host
    waited in wait (the copies' own times and bytes are in sd_prefill_row_transfers). */
 int sd_rows_overlap_begin(void* handle, void* storage, uint64_t slot_rows, float* host, uint64_t host_rows);
+// sd_rows_overlap_begin over host rows a pass before left page-locked (sd_rows_overlap_end_kept): nothing is locked.
+int sd_rows_overlap_begin_locked(void* handle, void* storage, uint64_t slot_rows, float* host, uint64_t host_rows);
 int sd_rows_overlap_up(void* handle, uint64_t chunk, uint64_t row, uint64_t steps);
 int sd_rows_overlap_load(void* handle, uint64_t layer, uint64_t chunk, uint64_t steps);
 int sd_rows_overlap_span(void* handle, uint64_t layer, uint64_t chunk, uint64_t row, uint64_t position, uint64_t steps);

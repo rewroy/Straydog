@@ -1502,7 +1502,9 @@ static void rows_overlap_stop(RowsOverlap& o, hipStream_t stream, size_t at) { c
 // The pass's rows (`host_rows` rows of 10240 floats) are page-locked here, until sd_rows_overlap_end, and `storage` (an allocation of
 // sd_prefill_bank_allocate of `slots` slots of `slot_rows` rows, one or two) is the ring. 1 where the host rows could not be page-locked (nothing
 // has changed; the error says why), -1 on an error.
-int sd_rows_overlap_begin(void* handle, void* storage, uint64_t slot_rows, float* host, uint64_t host_rows) {
+// `lock`: page-lock the host rows here (sd_rows_overlap_begin); else they are locked already, left so by a pass before
+// (sd_rows_overlap_end_kept, sd_rows_overlap_begin_locked), and stay so whatever this returns.
+static int rows_overlap_start(void* handle, void* storage, uint64_t slot_rows, float* host, uint64_t host_rows, bool lock) {
     try {
         auto& d = device(handle);
         if (d.rows_overlap && d.rows_overlap->active) throw std::runtime_error("layer rows are already moving beside the compute");
@@ -1510,7 +1512,7 @@ int sd_rows_overlap_begin(void* handle, void* storage, uint64_t slot_rows, float
         if (!storage || ring == d.allocations.end() || !slot_rows || !host || !host_rows || ring->second < size_t(slot_rows) * 10240 * 4)
             throw std::runtime_error("invalid layer rows ring");
         const size_t slots = std::min<size_t>(2, ring->second / (size_t(slot_rows) * 10240 * 4));
-        const hipError_t locked = hipHostRegister(host, size_t(host_rows) * 10240 * 4, hipHostRegisterPortable);
+        const hipError_t locked = lock ? hipHostRegister(host, size_t(host_rows) * 10240 * 4, hipHostRegisterPortable) : hipSuccess;
         if (locked != hipSuccess) {
             (void)hipGetLastError();
             last_error = std::string("the hidden rows could not be page-locked (") + gpu_error_text(locked) + ")";
@@ -1531,9 +1533,18 @@ int sd_rows_overlap_begin(void* handle, void* storage, uint64_t slot_rows, float
             o.ring = storage; o.slot_rows = size_t(slot_rows); o.slots = slots;
             o.host = host; o.host_rows = size_t(host_rows);
             o.active = true;
-        } catch (...) { cleanup(hipHostUnregister(host)); throw; }
+        } catch (...) { if (lock) cleanup(hipHostUnregister(host)); throw; }
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
+int sd_rows_overlap_begin(void* handle, void* storage, uint64_t slot_rows, float* host, uint64_t host_rows) {
+    return rows_overlap_start(handle, storage, slot_rows, host, host_rows, true);
+}
+// sd_rows_overlap_begin over host rows page-locked already, by a pass before that left them so (sd_rows_overlap_end_kept): nothing is
+// locked here, and the caller lets go of them (sd_host_unlock) when it frees them. On one R9700 a 32,768-token pass's rows (1.34 GB) took
+// 268-277 ms to lock.
+int sd_rows_overlap_begin_locked(void* handle, void* storage, uint64_t slot_rows, float* host, uint64_t host_rows) {
+    return rows_overlap_start(handle, storage, slot_rows, host, host_rows, false);
 }
 // Chunk `chunk`'s `steps` rows from host row `row` up into its slot, queued on the up stream behind the copy out of the slot's last rows and
 // the layer before's copy out of this chunk's rows.
