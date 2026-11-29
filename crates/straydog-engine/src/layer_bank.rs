@@ -315,10 +315,14 @@ fn reads_direct(reads: BankReads, unregistered: u64, available: u64) -> bool {
     }
 }
 
-/// Whether `leaves` bytes of tree leaf levels fit the read-ahead `room` beside a first copy of `copy` bytes and its margin: none to keep, nothing
-/// to fit.
-fn leaves_fit(leaves: u64, copy: u64, room: u64) -> bool {
+/// Whether `leaves` bytes of tree leaf levels fit the read-ahead `room` beside a first copy of `copy` bytes and its margin, and leave a second copy
+/// its room where the room holds two (`second`: the pass may read ahead into more than one): none to keep, nothing to fit. The second copy comes
+/// first: on an RTX 5070 Ti PC with the commit left at 3.6-4.2 GiB when a request came, the leaf levels (565 MiB) taken before it left a 2,076-token
+/// pass one copy in 6 of 16 requests, its reads no longer beside its compute (bank waits 2.0 -> 7.7 s, prefill 7.97-8.42 -> 11.53-11.89 s).
+fn leaves_fit(leaves: u64, copy: u64, room: u64, second: bool) -> bool {
+    let two = copy.saturating_mul(2).saturating_add(FIRST_COPIES_MARGIN);
     leaves > 0 && leaves.saturating_add(copy).saturating_add(FIRST_COPIES_MARGIN) <= room
+        && (!second || room < two || leaves.saturating_add(two) <= room)
 }
 
 /// The layers' reads a pass keeps ahead of the layer it loads at most: each holds one layer's checked copy (some 0.86 GB for UD-IQ2_XS).
@@ -379,7 +383,13 @@ impl Prefetch {
         // kept: kept first, they held the first bank's read for 0.32-0.66 s (565 MiB on Linux, read, zeroed and checked), and a PC's pass
         // began with a 0.85 s wait. Their room is taken now, whether or not they are kept in the end.
         let leaves = weights.tree_leaves_to_keep(&files);
-        let keeping = leaves_fit(leaves, bytes as u64, room) && {
+        // (development: STRAYDOG_LAYER_BANK_BUFFERS=N reads ahead into N buffers at most, to see a pass the memory left one or two)
+        let most = std::env::var("STRAYDOG_LAYER_BANK_BUFFERS").ok().and_then(|value| value.trim().parse::<usize>().ok())
+            .map_or(READS_AHEAD, |most| most.clamp(1, READS_AHEAD));
+        // (buffers kept from the pass before are room this pass already holds; those too small for its largest layer go)
+        let kept: Vec<Buffer> = kept.into_iter().filter(|buffer| buffer.len() >= bytes).collect();
+        let kept_bytes: u64 = kept.iter().map(|buffer| buffer.capacity() as u64).sum();
+        let keeping = leaves_fit(leaves, bytes as u64, room + kept_bytes, most > 1) && {
             let verifiers = weights.tree_verifiers_to_keep(&files);
             std::thread::Builder::new().name("tree-leaves".into()).spawn(move || {
                 let mut kept = 0u64;
@@ -390,12 +400,7 @@ impl Prefetch {
             }).is_ok()
         };
         // (the thread holds the verifiers it keeps, not the pass: it may outlive a short pass, which does not wait for it)
-        let kept: Vec<Buffer> = kept.into_iter().filter(|buffer| buffer.len() >= bytes).collect();
-        let kept_bytes: u64 = kept.iter().map(|buffer| buffer.capacity() as u64).sum();
         let available = (room + kept_bytes).saturating_sub(if keeping { leaves } else { 0 });
-        // (development: STRAYDOG_LAYER_BANK_BUFFERS=N reads ahead into N buffers at most, to see a pass the memory left one or two)
-        let most = std::env::var("STRAYDOG_LAYER_BANK_BUFFERS").ok().and_then(|value| value.trim().parse::<usize>().ok())
-            .map_or(READS_AHEAD, |most| most.clamp(1, READS_AHEAD));
         // (two buffers keep a quarter of a GiB beside them, the rest a GiB: with one, a layer's read begins only once the copy before it has
         // gone up, and a 90,000-token prompt on an RTX 5070 Ti PC took 39.1 s where it took 36.8 with two; a 95K prompt served after an 8K
         // and a 32K one got one in three of seven requests, 6 GiB free after them)
@@ -601,10 +606,25 @@ mod bank_reads_tests {
     #[test]
     fn the_leaf_levels_are_kept_only_beside_a_first_copy() {
         let (mib, copy) = (1u64 << 20, 860u64 << 20);
-        assert!(leaves_fit(565 * mib, copy, 565 * mib + copy + FIRST_COPIES_MARGIN));
-        assert!(!leaves_fit(565 * mib, copy, 565 * mib + copy + FIRST_COPIES_MARGIN - 1));
-        assert!(!leaves_fit(0, copy, u64::MAX));
-        assert!(!leaves_fit(u64::MAX, copy, u64::MAX - 1));
+        for second in [false, true] {
+            assert!(leaves_fit(565 * mib, copy, 565 * mib + copy + FIRST_COPIES_MARGIN, second));
+            assert!(!leaves_fit(565 * mib, copy, 565 * mib + copy + FIRST_COPIES_MARGIN - 1, second));
+            assert!(!leaves_fit(0, copy, u64::MAX, second));
+            assert!(!leaves_fit(u64::MAX, copy, u64::MAX - 1, second));
+        }
+    }
+
+    /// Decides: where the room holds a second copy, the leaf levels are kept only beside it too; where it holds one alone, or the pass reads
+    /// ahead into one (STRAYDOG_LAYER_BANK_BUFFERS=1), beside the first.
+    #[test]
+    fn a_second_copy_takes_its_room_before_the_leaf_levels() {
+        let (leaves, copy) = (565u64 << 20, 1060u64 << 20);
+        let two = 2 * copy + FIRST_COPIES_MARGIN;
+        assert!(!leaves_fit(leaves, copy, two, true), "two copies fit, the leaves beside them do not: the second copy");
+        assert!(!leaves_fit(leaves, copy, two + leaves - 1, true));
+        assert!(leaves_fit(leaves, copy, two + leaves, true), "both fit");
+        assert!(leaves_fit(leaves, copy, two - 1, true), "one copy either way: the leaves beside it");
+        assert!(leaves_fit(leaves, copy, two, false), "one copy wanted: the leaves beside it");
     }
 
     /// Decides: STRAYDOG_LAYER_BANK_DIRECT=1 reads around the page cache, =0 through it, and anything else (unset included) around it
