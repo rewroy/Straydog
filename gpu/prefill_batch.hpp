@@ -179,14 +179,13 @@ void gdn_prefill(Device& d, void* const* pointers, const int* kinds, void* conv,
             continue;
         }
 #else
-        // (CUDA: the same chunks of 16 tokens, the scan in F32 FMAs on a warp a head's 32 columns: gdn_chunk_scan_f32)
+        // (CUDA: the same chunks of 16 tokens, the scan in F32 FMAs or on the tensor cores as STRAYDOG_GDN_SCAN says: gdn_chunk_scan_cuda)
         if (d.gdn_chunked && count > 1 && GdnChunkLayout<P>(count).total <= d.input_capacity) {
             gdn_chunk_prep<P><<<dim3(unsigned((count + gdn_chunk_tokens - 1) / gdn_chunk_tokens), unsigned(H::key)), 640, 0, d.stream>>>(rows,
                 static_cast<const float*>(conv), static_cast<const float*>(pointers[5]), beta + first * H::value, alpha + first * H::value,
                 static_cast<const float*>(pointers[6]), static_cast<const float*>(pointers[7]), count, d.input);
             phase(d, "gdn_prep");
-            gdn_chunk_scan_f32<P><<<dim3(unsigned(H::value), unsigned(128 / (16 * gdn_scan_warps))), 32 * gdn_scan_warps, 0, d.stream>>>(static_cast<float*>(recurrent), count, d.input, rows,
-                static_cast<float*>(conv));
+            gdn_chunk_scan_cuda<P>(d, static_cast<float*>(recurrent), count, d.input, rows, static_cast<float*>(conv));
             phase(d, "gdn_scan");
             gdn_post<<<unsigned(count * H::value), 128, 0, d.stream>>>(rows, gate + first * H::gate, static_cast<const float*>(pointers[8]),
                 post + first * H::gate);

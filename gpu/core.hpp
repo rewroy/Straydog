@@ -803,6 +803,7 @@ struct Device {
     uint64_t direct_tail_object = 0;
     int direct_mode = -1;
     int qsa_mma = -1;   // the prompt's sparse attention on tensor cores over Q8_0 K/V, unless STRAYDOG_QSA_MMA=0 (read at the first prompt batch)
+    int gdn_scan_form = -1;   // CUDA: a long read's DeltaNet chunk scan, F32 or a tensor-core form (gdn_chunk_scan_cuda, STRAYDOG_GDN_SCAN; read at the first chunked batch)
     int hc_fused_mode = -1;   // CUDA: STRAYDOG_HC_FUSED=0 keeps a prompt batch's HyperConnection up projection and finish as two kernels (read at the first batch)
     bool mma_f16 = false;   // sm_80+: mma.sync m16n8k16 with FP16 operands (qsa_flash_mma, hc_up_finish_mma)
     bool prompt_q8 = false;   // sm_80+ and STRAYDOG_PROMPT_Q8 not 0: a prompt batch's routed experts on INT8 operands (moe_gemm_cuda_q8.hpp)
