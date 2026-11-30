@@ -223,9 +223,6 @@ void op_linear_half(Device& d, const Matrix& matrix, const __half* half_input, s
     const size_t rows = matrix.rows, cols = matrix.cols, row_bytes = matrix.row_bytes;
     if (const __half* kept = kept_expansion(d, matrix)) {
         const float alpha = 1, beta = 0;
-#if defined(__HIPCC__)
-        if (tuned_gemm(d.tuned_gemms.get(), d.stream, int(rows), int(steps), int(cols), kept, int(cols), half_input, output, int(output_stride))) return;
-#endif
         blas_check(hipblasGemmEx(d.blas, HIPBLAS_OP_T, HIPBLAS_OP_N, int(rows), int(steps), int(cols), &alpha, kept, HIP_R_16F, int(cols),
                                  half_input, HIP_R_16F, int(cols), &beta, output, HIP_R_32F, int(output_stride), HIPBLAS_COMPUTE_32F,
                                  HIPBLAS_GEMM_DEFAULT));
@@ -241,10 +238,6 @@ void op_linear_half(Device& d, const Matrix& matrix, const __half* half_input, s
         if (d.gemm_checks)
             op_half_weight_checks<<<unsigned((count * cols + 255) / 256), 256, 0, d.stream>>>(
                 reinterpret_cast<const __half*>(scratch), count * cols, d.gemm_checks);
-#if defined(__HIPCC__)
-        if (tuned_gemm(d.tuned_gemms.get(), d.stream, int(count), int(steps), int(cols), scratch, int(cols), half_input, output + done,
-                       int(output_stride))) continue;
-#endif
         blas_check(hipblasGemmEx(d.blas, HIPBLAS_OP_T, HIPBLAS_OP_N, int(count), int(steps), int(cols), &alpha, scratch, HIP_R_16F,
                                  int(cols), half_input, HIP_R_16F, int(cols), &beta, output + done, HIP_R_32F, int(output_stride),
                                  HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));

@@ -3732,7 +3732,6 @@ void* sd_create(int ordinal, uint64_t budget) {
         #if defined(__HIPCC__)
         hipDeviceProp_t prop{}; check(hipGetDeviceProperties(&prop,ordinal));
         value->rdna4=std::strncmp(prop.gcnArchName,"gfx120",6)==0;
-        value->tuned_gemms=make_tuned_gemms(prop.gcnArchName);
         // (in WGP mode, HIP's default on RDNA, multiProcessorCount counts workgroup processors: two CUs each)
         if (value->rdna4) value->compute_units *= 2;
         value->expert_prefill=value->rdna4;

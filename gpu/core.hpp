@@ -18,8 +18,6 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <hipblas/hipblas.h>
-#include <hipblaslt/hipblaslt.h>
-#include <hipblaslt/hipblaslt-ext.hpp>
 #define SD_ALIGN(n) __attribute__((aligned(n)))
 #else
 #include <cuda_runtime.h>
@@ -482,94 +480,6 @@ inline void blas_check(hipblasStatus_t status) {
         throw std::runtime_error("Straydog BLAS failure: " + std::to_string(int(status)));
 }
 
-#if defined(__HIPCC__)
-// A prompt pass's FP16 GEMMs (A^T x B: FP16 operands, F32 sums and output, as op_linear_half calls hipblasGemmEx) of the shapes a
-// tuning run on an R9700 (gfx1201) timed against every hipBLASLt solution that needs no workspace (tools/gemmtune): each takes the
-// fastest by its name, found in the installed hipBLASLt at a device's creation. A shape it does not hold, or a name the library
-// lacks, keeps hipblasGemmEx's pick. STRAYDOG_GEMM_TUNED=0 keeps it for every shape.
-struct TunedGemmShape { int m, n, k, lda, ldc; const char* solution; };
-inline constexpr TunedGemmShape tuned_gemm_shapes[] = {
-    {1024, 256, 4096, 4096, 4096, "Cijk_Alik_Bljk_HSS_BH_Bias_HA_S_SAV_UserArgs_MT64x64x64_MI16x16x1_SN_LDSB0_AFC1_AG0_AGGSUA0_AGNTAB0_AFEM1_AFEM1_ASEM1_BL1_BS1_CD1_1_CLR1_CLS0_CADS0_DTLA0_DTLB0_DTLM0_DTVA0_DTVB1_DTVMXSA0_DTVMXSB0_DTVSM0_DPLB0_EPS1_ELFLR0_EMLLn1_FDSI0_GRPM1_GRVWA8_GRVWB8_GSUn1_GSUAMB_GSUC0_GSUWGMRR0_GLS0_HPLR0_ISA1201_ICIW0_IU1_K1_LDSTI0_LBSPPA256_LBSPPB0_LBSPPMXSA0_LBSPPMXSB0_LBSPPM0_LPA16_LPB0_LPMXSA0_LPMXSB0_LPM0_LRVW8_LWPMn1_MIAV1_MIWT2_2_MXLIBL_MXSFNS_MO40_MGRIPM1_NTn1_NTA0_NTB0_NTC0_NTD0_NTE0_NTMXSA0_NTMXSB0_NTM0_NTWS0_NVn1_NVA0_NVB0_NVC0_NVD0_NVE0_NVMXSA0_NVMXSB0_NVM0_NVWS0_NEPBS0_NLCA1_NLCB4_ONLL0_PAP0_PGL0_PGR1_PLR1_PKA0_SGROB0_SIA3_SS1_SU32_SUM0_SUS256_SPO0_SRVW0_SSO0_SVW2_SK0_SKFTR0_SKFDPO0_SKWS0_SKXCCM0_SNLL0_SIP1_SGRO0_TDMI0_TDMIM0_TDMS0_TIN0_THn1_THA0_THB0_THC0_THD0_THE0_THMXSA0_THMXSB0_THM0_THWS0_TLDS1_TLDSM1_ULSGRO0_USL1_USLMX0_UDFMAC0_UIOFGRO0_UPLRP0_USFGROn1_USI0_VSn1_VWA2_VWB2_WSGRA0_WSGRB0_WS32_WG32_4_1_WGM8_WGMXCC1_WGMXCCGn1"},   // 49.2 -> 32.2 us
-    {5120, 256, 4096, 4096, 5120, "Cijk_Alik_Bljk_HSS_BH_Bias_HA_S_SAV_UserArgs_MT128x128x32_MI16x16x1_SN_LDSB1_AFC1_AG0_AGGSUA0_AGNTAB0_AFEM1_AFEM1_ASEM1_BL1_BS1_CD1_1_CLR1_CLS0_CADS0_DTLA0_DTLB0_DTLM0_DTVA0_DTVB0_DTVMXSA0_DTVMXSB0_DTVSM0_DPLB0_EPS0_ELFLR0_EMLLn1_FDSI0_GRPM1_GRVWA8_GRVWB8_GSUn1_GSUAMB_GSUC0_GSUWGMRR0_GLS0_HPLR0_ISA1201_ICIW0_IU1_K1_LDSTI0_LBSPPA256_LBSPPB256_LBSPPMXSA0_LBSPPMXSB0_LBSPPM0_LPA16_LPB16_LPMXSA0_LPMXSB0_LPM0_LRVW8_LWPMn1_MIAV1_MIWT4_4_MXLIBL_MXSFNS_MO40_MGRIPM1_NTn1_NTA0_NTB0_NTC0_NTD0_NTE0_NTMXSA0_NTMXSB0_NTM0_NTWS0_NVn1_NVA0_NVB0_NVC0_NVD0_NVE0_NVMXSA0_NVMXSB0_NVM0_NVWS0_NEPBS0_NLCA1_NLCB1_ONLL0_PAP0_PGL0_PGR2_PLR1_PKA0_SGROB0_SIA3_SS1_SU32_SUM0_SUS256_SPO0_SRVW0_SSO0_SVW4_SK0_SKFTR0_SKFDPO0_SKWS0_SKXCCM0_SNLL0_SIP1_SGRO0_TDMI0_TDMIM0_TDMS0_TIN0_THn1_THA0_THB0_THC0_THD0_THE0_THMXSA0_THMXSB0_THM0_THWS0_TLDS1_TLDSM1_ULSGRO0_USL1_USLMX0_UDFMAC0_UIOFGRO0_UPLRP0_USFGROn1_USI0_VSn1_VWA4_VWB4_WSGRA0_WSGRB0_WS32_WG32_4_1_WGM8_WGMXCC1_WGMXCCGn1"},   // 120.4 -> 103.7 us
-    {16384, 256, 1280, 1280, 16384, "Cijk_Alik_Bljk_HSS_BH_Bias_HA_S_SAV_UserArgs_MT128x128x32_MI16x16x1_SN_LDSB1_AFC1_AG0_AGGSUA0_AGNTAB0_AFEM1_AFEM1_ASEM1_BL1_BS1_CD1_1_CLR0_CLS0_CADS0_DTLA0_DTLB0_DTLM0_DTVA0_DTVB1_DTVMXSA0_DTVMXSB0_DTVSM0_DPLB0_EPS0_ELFLR0_EMLLn1_FDSI0_GRPM1_GRVWA8_GRVWB8_GSU1_GSUAMB_GSUC0_GSUWGMRR0_GLS0_HPLR0_ISA1201_ICIW0_IU1_K1_LDSTI0_LBSPPA256_LBSPPB0_LBSPPMXSA0_LBSPPMXSB0_LBSPPM0_LPA16_LPB0_LPMXSA0_LPMXSB0_LPM0_LRVW8_LWPMn1_MIAV1_MIWT4_4_MXLIBL_MXSFNS_MO40_MGRIPM1_NTn1_NTA0_NTB0_NTC0_NTD0_NTE0_NTMXSA0_NTMXSB0_NTM0_NTWS0_NVn1_NVA0_NVB0_NVC0_NVD0_NVE0_NVMXSA0_NVMXSB0_NVM0_NVWS0_NEPBS0_NLCA1_NLCB2_ONLL1_PAP0_PGL0_PGR1_PLR1_PKA0_SGROB0_SIA3_SS1_SU32_SUM1_SUS256_SPO0_SRVW0_SSO0_SVW4_SK0_SKFTR0_SKFDPO0_SKWS0_SKXCCM0_SNLL0_SIP1_SGRO0_TDMI0_TDMIM0_TDMS0_TIN0_THn1_THA0_THB0_THC0_THD0_THE0_THMXSA0_THMXSB0_THM0_THWS0_TLDS1_TLDSM1_ULSGRO0_USL1_USLMX0_UDFMAC0_UIOFGRO0_UPLRP0_USFGROn1_USI0_VSn1_VWA4_VWB4_WSGRA0_WSGRB0_WS32_WG32_4_1_WGM8_WGMXCC1_WGMXCCGn1"},   // 104.2 -> 93.2 us
-    {1280, 256, 5120, 5120, 1280, "Cijk_Alik_Bljk_HSS_BH_Bias_HA_S_SAV_UserArgs_MT64x64x32_MI16x16x1_SN_LDSB0_AFC1_AG0_AGGSUA0_AGNTAB0_AFEM1_AFEM1_ASEM1_BL1_BS1_CD1_1_CLR1_CLS0_CADS0_DTLA0_DTLB0_DTLM0_DTVA0_DTVB1_DTVMXSA0_DTVMXSB0_DTVSM0_DPLB0_EPS0_ELFLR0_EMLLn1_FDSI0_GRPM1_GRVWA4_GRVWB8_GSU1_GSUAMB_GSUC0_GSUWGMRR0_GLS0_HPLR0_ISA1201_ICIW0_IU1_K1_LDSTI0_LBSPPA128_LBSPPB0_LBSPPMXSA0_LBSPPMXSB0_LBSPPM0_LPA16_LPB0_LPMXSA0_LPMXSB0_LPM0_LRVW8_LWPMn1_MIAV1_MIWT2_2_MXLIBL_MXSFNS_MO40_MGRIPM1_NTn1_NTA0_NTB0_NTC0_NTD0_NTE0_NTMXSA0_NTMXSB0_NTM0_NTWS0_NVn1_NVA0_NVB0_NVC0_NVD0_NVE0_NVMXSA0_NVMXSB0_NVM0_NVWS0_NEPBS0_NLCA1_NLCB2_ONLL1_PAP0_PGL0_PGR2_PLR1_PKA0_SGROB0_SIA3_SS0_SU32_SUM1_SUS256_SPO0_SRVW0_SSO0_SVW8_SK0_SKFTR0_SKFDPO0_SKWS0_SKXCCM0_SNLL0_SIP1_SGRO0_TDMI0_TDMIM0_TDMS0_TIN0_THn1_THA0_THB0_THC0_THD0_THE0_THMXSA0_THMXSB0_THM0_THWS0_TLDS1_TLDSM1_ULSGRO0_USL1_USLMX0_UDFMAC0_UIOFGRO0_UPLRP0_USFGROn1_USI0_VSn1_VWA1_VWB1_WSGRA0_WSGRB0_WS32_WG32_4_1_WGM8_WGMXCC1_WGMXCCGn1"},   // 52.1 -> 40.3 us
-    {25600, 256, 6144, 6144, 25600, "Cijk_Alik_Bljk_HSS_BH_Bias_HA_S_SAV_UserArgs_MT64x64x64_MI16x16x1_SN_LDSB0_AFC1_AG0_AGGSUA0_AGNTAB0_AFEM1_AFEM1_ASEM1_BL1_BS1_CD1_1_CLR1_CLS0_CADS0_DTLA0_DTLB0_DTLM0_DTVA0_DTVB1_DTVMXSA0_DTVMXSB0_DTVSM0_DPLB0_EPS1_ELFLR0_EMLLn1_FDSI0_GRPM1_GRVWA8_GRVWB8_GSUn1_GSUAMB_GSUC0_GSUWGMRR0_GLS0_HPLR0_ISA1201_ICIW0_IU1_K1_LDSTI0_LBSPPA256_LBSPPB0_LBSPPMXSA0_LBSPPMXSB0_LBSPPM0_LPA16_LPB0_LPMXSA0_LPMXSB0_LPM0_LRVW8_LWPMn1_MIAV1_MIWT2_2_MXLIBL_MXSFNS_MO40_MGRIPM1_NTn1_NTA0_NTB0_NTC0_NTD0_NTE0_NTMXSA0_NTMXSB0_NTM0_NTWS0_NVn1_NVA0_NVB0_NVC0_NVD0_NVE0_NVMXSA0_NVMXSB0_NVM0_NVWS0_NEPBS0_NLCA1_NLCB4_ONLL0_PAP0_PGL0_PGR1_PLR1_PKA0_SGROB0_SIA3_SS1_SU32_SUM0_SUS256_SPO0_SRVW0_SSO0_SVW2_SK0_SKFTR0_SKFDPO0_SKWS0_SKXCCM0_SNLL0_SIP1_SGRO0_TDMI0_TDMIM0_TDMS0_TIN0_THn1_THA0_THB0_THC0_THD0_THE0_THMXSA0_THMXSB0_THM0_THWS0_TLDS1_TLDSM1_ULSGRO0_USL1_USLMX0_UDFMAC0_UIOFGRO0_UPLRP0_USFGROn1_USI0_VSn1_VWA2_VWB2_WSGRA0_WSGRB0_WS32_WG32_4_1_WGM8_WGMXCC1_WGMXCCGn1"},   // 803.4 -> 746.8 us
-    {4096, 256, 1280, 1280, 4096, "Cijk_Alik_Bljk_HSS_BH_Bias_HA_S_SAV_UserArgs_MT64x256x32_MI16x16x1_SN_LDSB0_AFC1_AG0_AGGSUA0_AGNTAB0_AFEM1_AFEM1_ASEM1_BL1_BS1_CD1_1_CLR1_CLS0_CADS0_DTLA0_DTLB0_DTLM0_DTVA0_DTVB1_DTVMXSA0_DTVMXSB0_DTVSM0_DPLB0_EPS1_ELFLR0_EMLLn1_FDSI0_GRPM1_GRVWA8_GRVWB8_GSU1_GSUAMB_GSUC0_GSUWGMRR0_GLS0_HPLR0_ISA1201_ICIW0_IU1_K1_LDSTI0_LBSPPA256_LBSPPB0_LBSPPMXSA0_LBSPPMXSB0_LBSPPM0_LPA16_LPB0_LPMXSA0_LPMXSB0_LPM0_LRVW8_LWPMn1_MIAV1_MIWT4_4_MXLIBL_MXSFNS_MO40_MGRIPM1_NTn1_NTA0_NTB0_NTC0_NTD0_NTE0_NTMXSA0_NTMXSB0_NTM0_NTWS0_NVn1_NVA0_NVB0_NVC0_NVD0_NVE0_NVMXSA0_NVMXSB0_NVM0_NVWS0_NEPBS0_NLCA1_NLCB2_ONLL0_PAP0_PGL0_PGR1_PLR1_PKA0_SGROB0_SIA3_SS1_SU32_SUM1_SUS256_SPO0_SRVW0_SSO0_SVW4_SK0_SKFTR0_SKFDPO0_SKWS0_SKXCCM0_SNLL0_SIP1_SGRO0_TDMI0_TDMIM0_TDMS0_TIN0_THn1_THA0_THB0_THC0_THD0_THE0_THMXSA0_THMXSB0_THM0_THWS0_TLDS1_TLDSM1_ULSGRO0_USL1_USLMX0_UDFMAC0_UIOFGRO0_UPLRP0_USFGRO1_USI0_VSn1_VWA4_VWB4_WSGRA0_WSGRB0_WS32_WG16_8_1_WGM8_WGMXCC1_WGMXCCGn1"},   // 37.1 -> 33.2 us
-};
-struct TunedGemms {
-    struct Entry {
-        int m, n, k, lda, ldc;
-        hipblasLtMatmulDesc_t desc = nullptr;
-        hipblasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
-        hipblasLtMatmulAlgo_t algo{};
-    };
-    hipblasLtHandle_t handle = nullptr;
-    std::vector<Entry> entries;
-    TunedGemms() = default;
-    TunedGemms(const TunedGemms&) = delete;
-    TunedGemms& operator=(const TunedGemms&) = delete;
-    ~TunedGemms() {
-        for (Entry& entry : entries) {
-            if (entry.a) (void)hipblasLtMatrixLayoutDestroy(entry.a);
-            if (entry.b) (void)hipblasLtMatrixLayoutDestroy(entry.b);
-            if (entry.c) (void)hipblasLtMatrixLayoutDestroy(entry.c);
-            if (entry.desc) (void)hipblasLtMatmulDescDestroy(entry.desc);
-        }
-        if (handle) (void)hipblasLtDestroy(handle);
-    }
-};
-// The device's tuned GEMMs (the device current): none off gfx1201, with STRAYDOG_GEMM_TUNED=0, or where none of the names is found.
-inline std::unique_ptr<TunedGemms> make_tuned_gemms(const char* architecture) {
-    const char* off = std::getenv("STRAYDOG_GEMM_TUNED");
-    if ((off && off[0] == '0') || std::strncmp(architecture, "gfx1201", 7) != 0) return nullptr;
-    auto tuned = std::make_unique<TunedGemms>();
-    if (hipblasLtCreate(&tuned->handle) != HIPBLAS_STATUS_SUCCESS) { tuned->handle = nullptr; return nullptr; }
-    std::vector<hipblasLtMatmulHeuristicResult_t> all;
-    if (hipblaslt_ext::getAllAlgos(tuned->handle, hipblaslt_ext::GemmType::HIPBLASLT_GEMM, HIPBLAS_OP_T, HIPBLAS_OP_N, HIP_R_16F, HIP_R_16F,
-                                   HIP_R_32F, HIP_R_32F, HIPBLAS_COMPUTE_32F, all) != HIPBLAS_STATUS_SUCCESS) return nullptr;
-    const float alpha = 1, beta = 0;
-    const hipblasOperation_t op_t = HIPBLAS_OP_T, op_n = HIPBLAS_OP_N;
-    for (const TunedGemmShape& shape : tuned_gemm_shapes) {
-        TunedGemms::Entry entry{shape.m, shape.n, shape.k, shape.lda, shape.ldc};
-        bool made = hipblasLtMatmulDescCreate(&entry.desc, HIPBLAS_COMPUTE_32F, HIP_R_32F) == HIPBLAS_STATUS_SUCCESS;
-        made = made && hipblasLtMatmulDescSetAttribute(entry.desc, HIPBLASLT_MATMUL_DESC_TRANSA, &op_t, sizeof(op_t)) == HIPBLAS_STATUS_SUCCESS
-               && hipblasLtMatmulDescSetAttribute(entry.desc, HIPBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n)) == HIPBLAS_STATUS_SUCCESS
-               && hipblasLtMatrixLayoutCreate(&entry.a, HIP_R_16F, shape.k, shape.m, shape.lda) == HIPBLAS_STATUS_SUCCESS
-               && hipblasLtMatrixLayoutCreate(&entry.b, HIP_R_16F, shape.k, shape.n, shape.k) == HIPBLAS_STATUS_SUCCESS
-               && hipblasLtMatrixLayoutCreate(&entry.c, HIP_R_32F, shape.m, shape.n, shape.ldc) == HIPBLAS_STATUS_SUCCESS;
-        bool found = false;
-        for (size_t i = 0; made && !found && i < all.size(); ++i) {
-            size_t workspace = 0;
-            if (hipblaslt_ext::getSolutionNameFromAlgo(tuned->handle, all[i].algo) != shape.solution) continue;
-            found = hipblaslt_ext::matmulIsAlgoSupported(tuned->handle, entry.desc, &alpha, entry.a, entry.b, &beta, entry.c, entry.c, all[i].algo,
-                                                         workspace) == HIPBLAS_STATUS_SUCCESS && workspace == 0;
-            if (found) entry.algo = all[i].algo;
-        }
-        if (found) { tuned->entries.push_back(entry); continue; }
-        if (entry.a) (void)hipblasLtMatrixLayoutDestroy(entry.a);
-        if (entry.b) (void)hipblasLtMatrixLayoutDestroy(entry.b);
-        if (entry.c) (void)hipblasLtMatrixLayoutDestroy(entry.c);
-        if (entry.desc) (void)hipblasLtMatmulDescDestroy(entry.desc);
-    }
-    std::fprintf(stderr, "Straydog GPU: %zu of %zu prompt-pass GEMM shapes take a tuned hipBLASLt solution\n", tuned->entries.size(),
-                 sizeof(tuned_gemm_shapes) / sizeof(tuned_gemm_shapes[0]));
-    if (tuned->entries.empty()) return nullptr;
-    return tuned;
-}
-// `output` (F32, rows of `ldc`) = A^T x B by the shape's tuned solution: false where the shape has none (the caller's hipblasGemmEx runs).
-inline bool tuned_gemm(TunedGemms* tuned, hipStream_t stream, int m, int n, int k, const void* a, int lda, const void* b, float* output, int ldc) {
-    if (!tuned) return false;
-    for (TunedGemms::Entry& entry : tuned->entries) {
-        if (entry.m != m || entry.n != n || entry.k != k || entry.lda != lda || entry.ldc != ldc) continue;
-        const float alpha = 1, beta = 0;
-        blas_check(hipblasLtMatmul(tuned->handle, entry.desc, &alpha, a, entry.a, b, entry.b, &beta, output, entry.c, output, entry.c, &entry.algo,
-                                   nullptr, 0, stream));
-        return true;
-    }
-    return false;
-}
-#endif
-
 inline void cleanup(hipError_t error) noexcept {
     if (error != hipSuccess) std::fprintf(stderr, "Straydog GPU cleanup: %s\n", gpu_error_text(error));
 }
@@ -834,9 +744,6 @@ struct Device {
     GemvItem* matrices = nullptr;
     hipblasHandle_t blas = nullptr;
     hipblasHandle_t blas_f32 = nullptr;   // F32 products: see create_f32_blas
-#if defined(__HIPCC__)
-    std::unique_ptr<TunedGemms> tuned_gemms;   // a prompt pass's FP16 GEMMs of tuned shapes (make_tuned_gemms)
-#endif
     float* expanded = nullptr;
     size_t expanded_bytes = 0;
     __half* half_input = nullptr;
@@ -1215,9 +1122,6 @@ struct Device {
         if (draft_extra_tokens) cleanup(hipFree(draft_extra_tokens));
         if (copy_stream) cleanup(hipStreamDestroy(copy_stream));
         if (swapped) cleanup(hipEventDestroy(swapped));
-#if defined(__HIPCC__)
-        tuned_gemms.reset();
-#endif
         for (hipblasHandle_t handle : {blas, blas_f32})
             if (handle && hipblasDestroy(handle) != HIPBLAS_STATUS_SUCCESS)
                 std::fprintf(stderr, "Straydog BLAS cleanup failed\n");
