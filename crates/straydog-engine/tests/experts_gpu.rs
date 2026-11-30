@@ -631,6 +631,14 @@ fn a_lent_region_holds_experts_and_goes_back_to_its_lender() {
     let half = slot_bytes * 6;
     store.reclaim(&mut gpu, half).unwrap();
     assert_eq!(store.lent_slots(), (6, 12));
+    // The experts the six slots held went to the host tier: every one of the 24 is in VRAM or there, and at least six only there. (Where
+    // the fills keep the host tier's copy, as a build that page-locks the banks as copies does, nothing is written back: the copy stays.)
+    // (no settle here: the lender's work below must wait for the write-backs by itself)
+    let lost: Vec<usize> = (0..24).filter(|&expert| !store.in_vram(0, expert) && !store.in_host(0, expert)).collect();
+    assert!(lost.is_empty(), "experts in neither VRAM nor the host tier after the reclaim: {lost:?}");
+    let host_only = (0..24).filter(|&expert| store.in_host(0, expert)).count();
+    assert!(host_only >= 6, "{host_only} experts in the host tier alone after six slots went back");
+    let before = store.counts();
     let floats = half / 4;
     let (gate, up) = (gpu.buffer(floats * 4).unwrap(), gpu.buffer(floats * 4).unwrap());
     gpu.write_buffer(&gate, 0, &vec![1.5f32; floats as usize]).unwrap();
@@ -648,6 +656,10 @@ fn a_lent_region_holds_experts_and_goes_back_to_its_lender() {
         }
         store.release(&mut gpu).unwrap();
     }
+    // (those taken back came from VRAM and the host tier, none from the drive)
+    let taken = store.counts();
+    assert_eq!(taken.drive_reads, before.drive_reads, "{taken:?}");
+    assert!(taken.host_hits > before.host_hits, "{taken:?}");
     // Given back after more work on its bytes: fills into it wait for that work.
     for _ in 0..20 {
         gpu.swiglu(gate.base(), up.base(), 1, floats, 0.0, None, region.base()).unwrap();
@@ -661,8 +673,6 @@ fn a_lent_region_holds_experts_and_goes_back_to_its_lender() {
         store.release(&mut gpu).unwrap();
     }
     store.settle(&mut gpu).unwrap();
-    let counts = store.counts();
-    assert!(counts.writebacks > 0 && counts.host_hits > 0, "{counts:?}");
     drop(store);
     std::fs::remove_file(&path).unwrap();
 }
