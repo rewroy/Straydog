@@ -245,24 +245,6 @@ impl RowRegion {
     }
 }
 
-/// A grouped pass starts the next wave's fills before it waits for this wave's (DS41_PREFETCH_FIRST=0 turns it off): this wave requested
-/// first, which holds its VRAM hits, then the next wave's guesses, then the wait. Each device's next copies are then queued behind this
-/// wave's, and its link does not wait for the host to wake from the acquire and ask for them (the second device's also for the first's
-/// acquire and prefetch). On two R9700s (UD-IQ2_XXS, a recorded 26-turn agent session replayed, test servers alternated) the first tokens
-/// after the first request took 104.08 / 101.72 s against 109.33 / 106.64 s, the host's wait for waves 12.4 / 12.2 s against 21.4 / 18.8;
-/// with the guesses taken before this wave was held they took 112.06 / 113.63 s against 103.62 / 102.81 (4% of the VRAM hits lost).
-fn prefetch_first() -> bool {
-    static FIRST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FIRST.get_or_init(|| std::env::var("DS41_PREFETCH_FIRST").map_or(true, |value| value.trim() != "0"))
-}
-
-/// DS41_SUM_OVERLAP=0 (development): a long pass's attention sums on the devices' streams, a batch at a time, as before the copies
-/// beside the compute (Engine::sum_parts_start).
-fn sum_overlap() -> bool {
-    static OVERLAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OVERLAP.get_or_init(|| std::env::var("DS41_SUM_OVERLAP").map_or(true, |value| value != "0"))
-}
-
 /// Tokens past a pass's reach its kv source buffers are taken back for (the next passes'
 /// groups), and past which, the sequence shorter, they go back to the expert store.
 const STATE_AHEAD: usize = 4096;
@@ -790,21 +772,13 @@ pub struct Engine<'a, T: Tensors> {
     prefetches: usize,
     /// Next-layer experts predicted by this pass, prefetched after the layer's own.
     predicted: Vec<usize>,
-    /// Decode runs the experts VRAM holds while the others land (DS41_HITS_FIRST=0: all at once).
-    hits_first: bool,
-    /// Decode's fills start their gate and up once those are in, their downs landing meanwhile
-    /// (DS41_GATE_UP_FIRST=0: once all of them is in).
-    gate_up_first: bool,
     /// An FP16 pass's waves of experts take the grouped WMMA kernels where the device has them
     /// (DS41_SLOT_WMMA=0: an expanded GEMM per expert).
     slot_wmma: bool,
-    /// A pass of a few rows has the first device's router publish its routes to page-locked host
-    /// memory, for the host to take without a readback (DS41_ROUTE_READBACK: read them back).
-    mailbox: bool,
     /// On two devices, a decode pass (one row) sums the parts of the attention's and the experts'
     /// outputs over part links: the kernels forming them send them to the other device, and the
     /// hyper-connection step after them adds the two as it reads them, in place of a sum's launch
-    /// and its waits (DS41_LINK=0: a sum's launch).
+    /// and its waits.
     linked: bool,
     /// The running pass uses the part links.
     link_pass: bool,
@@ -969,7 +943,7 @@ impl Shard {
         let initialized = started.elapsed().as_secs_f64();
         let scratch = gpu.buffer(settings.scratch_bytes)?;
         // (a prompt pass's attention weights expanded once a layer, not a batch: ATTENTION_ROWS)
-        let expansions = if settings.half_gemm && settings.rows >= HALF_ROWS && std::env::var("DS41_EXPANSIONS").map_or(true, |value| value != "0") {
+        let expansions = if settings.half_gemm && settings.rows >= HALF_ROWS {
             let ring = gpu.buffer_unset(EXPANSIONS)?;
             gpu.keep_expansions_in(&ring)?;
             Some(ring)
@@ -1122,44 +1096,33 @@ impl Shard {
             hc, w, k, ff, top_k: hp.index_top_k, chosen: work.chosen.keys().copied().collect(), blocks, split: parts > 1, capacity: r,
         };
         let arena = if r > own { Some(gpu.buffer(shape.bytes(r))?) } else { None };
-        let arena_region = match arena.filter(|_| std::env::var("DS41_LEND").map_or(true, |value| value != "0")) {
+        let arena_region = match arena {
             Some(arena) => Some(experts.lend_region(arena)?.0),
             None => None,
         };
-        // The expansions' ring holds experts between prompt passes (DS41_LEND_EXPANSIONS=0: not lent): a decode pass expands
-        // nothing, and the ring is 512 MiB a device, ~105 slots of UD-IQ2_XXS's ~3,700 in the bench's budget. UD-IQ2_XXS on two
-        // R9700s, the 200-token prompt: with DSpark drafting, 24.54 ms a token lent against 24.95 / 24.90 not lent (the same tokens);
-        // teacher forced, a pass of one row 62.56 against 62.85 / 63.27 ms, of four rows 68.02-68.30 against 68.55-68.99, 1.7% fewer
-        // host-tier fills (2026-11-29). The 2026-11-22 loss that had turned it off (40.2 against 38.2-38.3 ms a pass with DSpark at
-        // width 3) did not come back.
-        let expansion_region = match expansions.filter(|_| std::env::var("DS41_LEND_EXPANSIONS").map_or(true, |value| value != "0")) {
+        // The expansions' ring holds experts between prompt passes.
+        let expansion_region = match expansions {
             Some(ring) => Some(experts.lend_region(ring)?.0),
             None => None,
         };
         // The kv sources' compressed rows and index keys past the sequence's reach hold experts
-        // too (DS41_LEND_STATE=0: not lent): a pass takes back what it reaches, a shorter sequence
-        // gives the rest back. Sized for the whole context, they sit mostly unused (a 75K-token
-        // sequence of 262144 reaches 29%).
+        // too: a pass takes back what it reaches, a shorter sequence gives the rest back.
         let mut state_regions = Vec::new();
-        if std::env::var("DS41_LEND_STATE").map_or(true, |value| value != "0") {
-            for (&layer, rows) in &sources {
-                let ratio = hp.layers[layer].compressed.map_or(1, |c| c.ratio);
-                for (buffer, dim) in [(rows.rows, hp.head_dim), (rows.keys, hp.index_dim)] {
-                    let (region, _) = experts.lend_region(buffer)?;
-                    state_regions.push(StateRegion { region, ratio, row_bytes: (dim * 2) as u64, bytes: buffer.bytes, reclaimed: 0 });
-                }
+        for (&layer, rows) in &sources {
+            let ratio = hp.layers[layer].compressed.map_or(1, |c| c.ratio);
+            for (buffer, dim) in [(rows.rows, hp.head_dim), (rows.keys, hp.index_dim)] {
+                let (region, _) = experts.lend_region(buffer)?;
+                state_regions.push(StateRegion { region, ratio, row_bytes: (dim * 2) as u64, bytes: buffer.bytes, reclaimed: 0 });
             }
         }
         // The batch buffers are sized for ATTENTION_ROWS rows (the index scores for each row's groups of
-        // the whole context), and a pass fills the first rows it has (DS41_LEND_ROWS=0: not lent).
+        // the whole context), and a pass fills the first rows it has.
         let mut row_regions = Vec::new();
-        if std::env::var("DS41_LEND_ROWS").map_or(true, |value| value != "0") {
-            for (buffer, by_groups) in [(work.scores, true), (work.q, false), (work.attended, false), (work.engram_kv, false),
-                                        (work.low, false), (work.index_q, false)] {
-                if buffer.bytes >= ROWS_LEAST {
-                    let (region, _) = experts.lend_region(buffer)?;
-                    row_regions.push(RowRegion { region, unit: if by_groups { 4 } else { buffer.bytes / b as u64 }, by_groups, bytes: buffer.bytes, reclaimed: 0 });
-                }
+        for (buffer, by_groups) in [(work.scores, true), (work.q, false), (work.attended, false), (work.engram_kv, false),
+                                    (work.low, false), (work.index_q, false)] {
+            if buffer.bytes >= ROWS_LEAST {
+                let (region, _) = experts.lend_region(buffer)?;
+                row_regions.push(RowRegion { region, unit: if by_groups { 4 } else { buffer.bytes / b as u64 }, by_groups, bytes: buffer.bytes, reclaimed: 0 });
             }
         }
         let checks = match std::env::var_os("DS41_CHECK_SLOTS") {
@@ -1315,7 +1278,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
         let decoder = hp.layers.iter().enumerate().filter_map(|(layer, plan)| plan.compressed.filter(|c| c.kv_source == layer).map(|_| layer))
             .max().filter(|_| std::env::var_os("DS41_FULL_DECODER").is_none());
-        let linked = shards.len() == 2 && std::env::var("DS41_LINK").map_or(true, |value| value != "0");
+        let linked = shards.len() == 2;
         // A decode row's Q5_K/Q8_0 projections, IQ2 experts' gate/up and down (IQ2_S's down excepted) and
         // Q5_K shared expert take INT8 activations (the Q8 kernels: DS41_Q8=0 keeps them F32); with the FP16
         // prompt pass, a decode or verify pass's index and attention scores take FP16 operands (the GEMM policy
@@ -1353,10 +1316,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             sources,
             prefetches: std::env::var("DS41_PREDICT").ok().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0).min(PREDICTED),
             predicted: Vec::new(),
-            hits_first: std::env::var("DS41_HITS_FIRST").map_or(true, |value| value != "0"),
-            gate_up_first: std::env::var("DS41_GATE_UP_FIRST").map_or(true, |value| value != "0"),
             slot_wmma: std::env::var("DS41_SLOT_WMMA").map_or(true, |value| value != "0"),
-            mailbox: std::env::var_os("DS41_ROUTE_READBACK").is_none(),
             linked,
             link_pass: false,
             link_dirty: false,
@@ -2755,7 +2715,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
     /// Whether a pass of `n` rows has the first device's router publish its routes (see `mailbox`):
     /// a fused router's, of a few rows, with no prediction behind them.
     fn publishes(&self, layer: usize, n: usize, predict: bool) -> bool {
-        self.mailbox && !predict && n <= SLOT_ROWS && self.image_rows.is_empty()
+        !predict && n <= SLOT_ROWS && self.image_rows.is_empty()
             && self.shards[0].dense.get(&name(layer, "ffn_gate_inp")).is_some_and(|router| router.kind == 0 || router.kind == 1 || router.kind == 30)
     }
 
@@ -2874,7 +2834,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         };
         let engram_values = hp.engram_columns() * hp.engram.as_ref().map_or(0, |engram| engram.head_dim);
         // (a pass of one batch has nothing to run its sum beside; DS41_SUM_OVERLAP=0 sums each batch on the devices' streams)
-        let overlapped = !record && !link && self.shards.len() == 2 && n - from > self.settings.batch && sum_overlap();
+        let overlapped = !record && !link && self.shards.len() == 2 && n - from > self.settings.batch;
         // the batch whose sum has started and whose FFN's step and router wait for it
         let mut pending: Option<(usize, usize)> = None;
         for first in (from..n).step_by(self.settings.batch) {
@@ -3256,7 +3216,6 @@ impl<'a, T: Tensors> Engine<'a, T> {
     /// every device before any waits, and the next wave's while this one computes.
     fn experts_split(&mut self, layer: usize, first: usize, rows: usize, read: usize, published: bool) -> Result<()> {
         let hp = self.hp.clone();
-        let gate_up_first = self.gate_up_first;
         let (w, ff, k) = (hp.width as u64, hp.expert_ff as u64, hp.experts_used);
         let routed_rows = rows * k;
         // Decode sums the activations over a part link (one wave of experts: else with a kernel):
@@ -3292,7 +3251,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             stamps.experts[2] += missed.iter().filter(|&&&expert| !store.in_host(layer, expert)).count() as u32;
         }
         let drive = std::env::var_os("DS41_PREDICT_DRIVE").is_some();
-        if waves.len() == 1 && self.hits_first {
+        if waves.len() == 1 {
             let (hits, misses): (Vec<usize>, Vec<usize>) = experts.iter().partition(|&&expert| self.shards[0].experts.in_vram(layer, expert));
             if !hits.is_empty() && !misses.is_empty() {
                 return self.experts_hits_first(layer, first, rows, &routes, &hits, &misses, &predicted, drive);
@@ -3309,7 +3268,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             let mut acquired = Vec::with_capacity(self.shards.len());
             for shard in &mut self.shards {
                 // gate and up start once theirs are in (as in experts_hits_first)
-                acquired.push(if shard.checks.is_some() || !gate_up_first { shard.experts.acquire(&mut shard.gpu, layer, wave)? }
+                acquired.push(if shard.checks.is_some() { shard.experts.acquire(&mut shard.gpu, layer, wave)? }
                               else { shard.experts.acquire_gate_up(&mut shard.gpu, layer, wave)? });
                 check_slots(shard, layer, wave, acquired.last().unwrap(), expert_bytes, false)?;
                 if let Some(next) = waves.get(index + 1) {
@@ -3419,7 +3378,6 @@ impl<'a, T: Tensors> Engine<'a, T> {
     fn experts_hits_first(&mut self, layer: usize, first: usize, rows: usize, routes: &[i32], hits: &[usize], misses: &[usize],
                           predicted: &[usize], drive: bool) -> Result<()> {
         let hp = self.hp.clone();
-        let gate_up_first = self.gate_up_first;
         let (w, ff, k) = (hp.width as u64, hp.expert_ff as u64, hp.experts_used);
         let routed_rows = rows * k;
         let (gate_bytes, down_bytes, kinds) = self.expert_kinds(layer, self.shards[0].rows)?;
@@ -3449,7 +3407,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         for (shard, held) in self.shards.iter_mut().zip(&held) {
             // the misses' gate and up start once theirs are in, their downs landing meanwhile
             // (whole fills under DS41_CHECK_SLOTS, whose checksums read every byte)
-            let slots = if shard.checks.is_some() || !gate_up_first { shard.experts.acquire(&mut shard.gpu, layer, misses)? }
+            let slots = if shard.checks.is_some() { shard.experts.acquire(&mut shard.gpu, layer, misses)? }
                         else { shard.experts.acquire_gate_up(&mut shard.gpu, layer, misses)? };
             check_slots(shard, layer, misses, &slots, expert_bytes, false)?;
             if !predicted.is_empty() {
@@ -3635,37 +3593,25 @@ impl<'a, T: Tensors> Engine<'a, T> {
             let mut acquired = Vec::with_capacity(self.shards.len());
             // (under DS41_PROFILE: the host's share of the fills, apart from the devices' wait)
             let (mut acquiring, mut prefetching) = (0f64, 0f64);
-            let ahead_first = prefetch_first();
-            if ahead_first {
-                // (every device's next fills queued before any waits: prefetch_first; this wave requested first, which holds its hits,
-                // so that the next wave's guesses take none of them: taken first, they cost 4% of the VRAM hits and 10% of the first tokens)
-                for shard in &mut self.shards {
-                    let started = std::time::Instant::now();
-                    if index > 0 {
-                        shard.experts.request_bulk(&mut shard.gpu, layer, &experts(wave))?;
-                    }
-                    if let Some(next) = waves.get(index + 1) {
-                        shard.experts.prefetch_bulk(&mut shard.gpu, layer, &experts(next), true)?;
-                    } else if !ahead.is_empty() {
-                        shard.experts.prefetch_bulk(&mut shard.gpu, layer + 1, &ahead, true)?;
-                    }
-                    prefetching += started.elapsed().as_secs_f64();
+            // (every device's next fills queued before any waits; this wave requested first, which holds its hits,
+            // so that the next wave's guesses take none of them)
+            for shard in &mut self.shards {
+                let started = std::time::Instant::now();
+                if index > 0 {
+                    shard.experts.request_bulk(&mut shard.gpu, layer, &experts(wave))?;
                 }
+                if let Some(next) = waves.get(index + 1) {
+                    shard.experts.prefetch_bulk(&mut shard.gpu, layer, &experts(next), true)?;
+                } else if !ahead.is_empty() {
+                    shard.experts.prefetch_bulk(&mut shard.gpu, layer + 1, &ahead, true)?;
+                }
+                prefetching += started.elapsed().as_secs_f64();
             }
             for shard in &mut self.shards {
                 let started = std::time::Instant::now();
                 acquired.push(shard.experts.acquire(&mut shard.gpu, layer, &experts(wave))?);
                 check_slots(shard, layer, &experts(wave), acquired.last().unwrap(), 2 * gate_bytes + down_bytes, false)?;
-                let issued = std::time::Instant::now();
-                if !ahead_first {
-                    if let Some(next) = waves.get(index + 1) {
-                        shard.experts.prefetch_bulk(&mut shard.gpu, layer, &experts(next), true)?;
-                    } else if !ahead.is_empty() {
-                        shard.experts.prefetch_bulk(&mut shard.gpu, layer + 1, &ahead, true)?;
-                    }
-                }
-                acquiring += (issued - started).as_secs_f64();
-                prefetching += issued.elapsed().as_secs_f64();
+                acquiring += started.elapsed().as_secs_f64();
             }
             if let Some((_, phases)) = self.profile.as_mut() {
                 *phases.entry("fills: acquire on the host").or_default() += acquiring;

@@ -1033,7 +1033,6 @@ pub struct DeviceExperts {
     stream_layer: u32,
     /// The clock when that pass took its first layer (a prompt of several passes takes layer 0 again).
     pass_clock: u64,
-    heads_first: bool,
     /// A host slot needed takes the copy of an expert that stays in VRAM before the oldest copy
     /// ([`spare_copy`](Self::spare_copy)).
     spare_copies: bool,
@@ -1209,7 +1208,6 @@ impl DeviceExperts {
             streaming: false,
             stream_layer: 0,
             pass_clock: 0,
-            heads_first: std::env::var("DS41_HEADS_FIRST").map_or(true, |value| value != "0"),
             spare_copies: true,
             probation: None,
             tails: Vec::new(),
@@ -1989,7 +1987,7 @@ impl DeviceExperts {
         let filled = match self.host_map.get(&key).copied() {
             Some(host) if !matches!(self.host[host].content, Content::Reading(_)) => {
                 self.counts.host_hits += 1;
-                let uploaded = if self.heads_first && self.deferring {
+                let uploaded = if self.deferring {
                     self.upload_head(gpu, slot, host, stream, false).map(|tail| self.tails.push(tail))
                 } else {
                     self.upload(gpu, slot, host, stream)
