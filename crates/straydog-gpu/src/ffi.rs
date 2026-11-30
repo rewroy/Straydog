@@ -1756,74 +1756,6 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
-    pub fn sd_gdn_sequence(
-        handle: *mut ::std::os::raw::c_void,
-        pointers: *const *mut ::std::os::raw::c_void,
-        kinds: *const ::std::os::raw::c_int,
-        conv: *mut ::std::os::raw::c_void,
-        recurrent: *mut ::std::os::raw::c_void,
-        steps: u64,
-        input: *const f32,
-        output: *mut f32,
-    ) -> ::std::os::raw::c_int;
-}
-unsafe extern "C" {
-    pub fn sd_qsa_sequence(
-        handle: *mut ::std::os::raw::c_void,
-        pointers: *const *mut ::std::os::raw::c_void,
-        kinds: *const ::std::os::raw::c_int,
-        kv: *mut ::std::os::raw::c_void,
-        index: *mut ::std::os::raw::c_void,
-        scratch: *mut ::std::os::raw::c_void,
-        context: u64,
-        position: u64,
-        steps: u64,
-        input: *const f32,
-        output: *mut f32,
-    ) -> ::std::os::raw::c_int;
-}
-unsafe extern "C" {
-    pub fn sd_delta_sequence(
-        handle: *mut ::std::os::raw::c_void,
-        state: *mut ::std::os::raw::c_void,
-        heads: u64,
-        dimension: u64,
-        steps: u64,
-        input: *const f32,
-        input_count: u64,
-        output: *mut f32,
-        output_count: u64,
-    ) -> ::std::os::raw::c_int;
-}
-unsafe extern "C" {
-    pub fn sd_attention_sequence(
-        handle: *mut ::std::os::raw::c_void,
-        state: *mut ::std::os::raw::c_void,
-        context: u64,
-        base: u64,
-        steps: u64,
-        selected: u64,
-        input: *const f32,
-        input_count: u64,
-        output: *mut f32,
-        output_count: u64,
-    ) -> ::std::os::raw::c_int;
-}
-unsafe extern "C" {
-    pub fn sd_moe(
-        handle: *mut ::std::os::raw::c_void,
-        pointers: *const *mut ::std::os::raw::c_void,
-        kinds: *const ::std::os::raw::c_int,
-        experts: u64,
-        workspace: *mut ::std::os::raw::c_void,
-        steps: u64,
-        selected: *const i32,
-        probabilities: *const f32,
-        input: *const f32,
-        output: *mut f32,
-    ) -> ::std::os::raw::c_int;
-}
-unsafe extern "C" {
     pub fn sd_ple(
         handle: *mut ::std::os::raw::c_void,
         pointers: *const *mut ::std::os::raw::c_void,
@@ -2540,15 +2472,6 @@ unsafe extern "C" {
     ) -> *mut ::std::os::raw::c_void;
 }
 unsafe extern "C" {
-    pub fn sd_resident_moe(
-        handle: *mut ::std::os::raw::c_void,
-        plan: *mut ::std::os::raw::c_void,
-        steps: u64,
-        input: *const f32,
-        output: *mut f32,
-    ) -> ::std::os::raw::c_int;
-}
-unsafe extern "C" {
     pub fn sd_helper_moe(
         handle: *mut ::std::os::raw::c_void,
         layer: u64,
@@ -2729,9 +2652,6 @@ unsafe extern "C" {
         copy: ::std::os::raw::c_int,
         found: *mut u64,
     ) -> ::std::os::raw::c_int;
-}
-unsafe extern "C" {
-    pub fn sd_hybrid_decay(decay: f64) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
     pub fn sd_hybrid_timing(

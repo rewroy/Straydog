@@ -221,98 +221,6 @@ __global__ void write_attention_kv(unsigned kv_row, kv_t* state, size_t context,
     }
 }
 
-__global__ void attention_scores(unsigned kv_row, const kv_t* state, size_t context, size_t base, size_t steps,
-                                 size_t selected, const float* input, float* scores, const uint32_t* position=nullptr) {
-    if (position) base=*position;
-    const size_t item = blockIdx.x, step = item / 24, head = item % 24;
-    const size_t index_start = steps * (24 * 256 + 1024);
-    const size_t count = size_t(input[index_start + steps * selected + step]);
-    for (size_t slot = threadIdx.x; slot < selected; slot += blockDim.x) {
-        float result = -INFINITY;
-        if (slot < count) {
-            const float raw = input[index_start + step * selected + slot];
-            if (raw >= 0 && raw <= float(base + step) && raw < float(context)) {
-                const size_t token = size_t(raw);
-                result = 0;
-                for (size_t column = 0; column < 256; ++column)
-                    result += kv_load(state + ((head / 12) * context + token) * kv_row, column, kv_row)
-                            * input[item * 256 + column];
-                result *= 0.0625f;
-            }
-        }
-        scores[item * selected + slot] = result;
-    }
-}
-
-__global__ void attention_reduce(unsigned kv_row, const kv_t* state, size_t context, size_t base, size_t steps,
-                                 size_t selected, const float* input, const float* scores, float* output, const uint32_t* position=nullptr) {
-    if (position) base=*position;
-    const size_t item = blockIdx.x, step = item / 24, head = item % 24, column = threadIdx.x;
-    const size_t index_start = steps * (24 * 256 + 1024);
-    const size_t count = size_t(input[index_start + steps * selected + step]);
-    __shared__ float partial[256];
-    __shared__ float probabilities[2052];
-    float maximum = -INFINITY;
-    for (size_t slot = column; slot < selected; slot += 256) maximum = fmaxf(maximum, scores[item * selected + slot]);
-    partial[column] = maximum; __syncthreads();
-    for (unsigned stride = 128; stride; stride /= 2) {
-        if (column < stride) partial[column] = fmaxf(partial[column], partial[column + stride]);
-        __syncthreads();
-    }
-    maximum = partial[0];
-    __syncthreads();
-    float denominator = 0;
-    for (size_t slot = column; slot < selected; slot += 256) {
-        const float probability = expf(scores[item * selected + slot] - maximum);
-        probabilities[slot] = probability;
-        denominator += probability;
-    }
-    partial[column] = denominator; __syncthreads();
-    for (unsigned stride = 128; stride; stride /= 2) {
-        if (column < stride) partial[column] += partial[column + stride];
-        __syncthreads();
-    }
-    denominator = partial[0];
-    __syncthreads();
-    for (size_t slot = column; slot < selected; slot += 256) probabilities[slot] /= denominator;
-    __syncthreads();
-    float result = 0;
-    for (size_t slot = 0; slot < count && slot < selected; ++slot) {
-        const float raw = input[index_start + step * selected + slot];
-        if (raw >= 0 && raw <= float(base + step) && raw < float(context)) {
-            const size_t token = size_t(raw);
-            result += probabilities[slot]
-                    * kv_load(state + (2 * context + (head / 12) * context + token) * kv_row, column, kv_row);
-        }
-    }
-    output[item * 256 + column] = result;
-}
-
-__global__ void delta_sequence(float* state, size_t heads, size_t dimension, size_t steps,
-                               const float* packed, float* output) {
-    const size_t head = blockIdx.x, column = threadIdx.x;
-    if (head >= heads || column >= dimension) return;
-    const size_t width = heads * dimension, elements = steps * width;
-    for (size_t step = 0; step < steps; ++step) {
-        const size_t offset = step * width + head * dimension;
-        const float factor = packed[3 * elements + step * heads + head];
-        const float beta = packed[3 * elements + steps * heads + step * heads + head];
-        float prediction = 0;
-        for (size_t key = 0; key < dimension; ++key)
-            prediction += (state[(head * dimension + key) * dimension + column] * factor)
-                        * packed[elements + offset + key];
-        const float correction = (packed[2 * elements + offset + column] - prediction) * beta;
-        float result = 0;
-        for (size_t key = 0; key < dimension; ++key) {
-            const size_t index = (head * dimension + key) * dimension + column;
-            const float updated = state[index] * factor + packed[elements + offset + key] * correction;
-            state[index] = updated;
-            result += updated * packed[offset + key];
-        }
-        output[offset + column] = result;
-    }
-}
-
 __global__ void delta_register_sequence(float* state, size_t heads, size_t steps,
                                          const float* packed, float* output) {
     const size_t head = blockIdx.x, col = threadIdx.x, elements = steps * heads * 128;
@@ -1848,10 +1756,6 @@ int sd_peer_direct(void* handle) {
     try { const auto& value=device(handle); return value.link.peer ? int(value.link.direct) : -1; }
     catch (const std::exception& e) { last_error=e.what(); return -2; }
 }
-int sd_resident_moe(void* handle,void* plan,uint64_t steps,const float* input,float* output) {
-    try { resident_moe(device(handle),plan,size_t(steps),input,output); return 0; }
-    catch (const std::exception& e) { last_error=e.what(); return -1; }
-}
 void* sd_hybrid_moe_create(void* handle,void* const* pointers,const int* kinds,const int* routed_kinds,uint64_t experts,
                            const uint8_t* const* host,void* workspace,uint64_t capacity) {
     try { return create_hybrid_moe(device(handle),pointers,kinds,routed_kinds,size_t(experts),host,workspace,size_t(capacity)); }
@@ -2533,10 +2437,6 @@ int sd_hybrid_interleave(void* handle,int on) {
         device(handle).hybrid_interleave=on==1;
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
-}
-int sd_hybrid_decay(double decay) {
-    if (!(decay>0 && decay<1)) { last_error="invalid hybrid routing decay"; return -1; }
-    hybrid_token_decay=decay; return 0;
 }
 // Page-lock an already mapped read-only range so expert copies use direct DMA.
 int sd_host_register(void* pointer,uint64_t bytes) {
@@ -3383,31 +3283,6 @@ int sd_execution_counts(void* handle,uint64_t* graphs,uint64_t* replays,uint64_t
         auto& d=device(handle); *graphs=d.graphs.size(); *replays=d.graph_replays; *resident=d.resident.size();
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
-}
-int sd_qsa_sequence(void* handle, void* const* pointers, const int* kinds, void* kv, void* index,
-                    void* scratch, uint64_t context, uint64_t position, uint64_t steps,
-                    const float* input, float* output) {
-    try {
-        sparse_attention(device(handle),pointers,kinds,kv,index,scratch,size_t(context),size_t(position),size_t(steps),input,output);
-        return 0;
-    } catch (const std::exception& e) { last_error=e.what(); return -1; }
-}
-int sd_moe(void* handle, void* const* pointers, const int* kinds, uint64_t experts, void* workspace,
-            uint64_t steps, const int32_t* selected, const float* probabilities,
-            const float* input, float* output) {
-    try {
-        mixture_of_experts(device(handle),pointers,kinds,size_t(experts),workspace,size_t(steps),
-                            selected,probabilities,input,output);
-        return 0;
-    } catch (const std::exception& e) { last_error=e.what(); return -1; }
-}
-
-int sd_gdn_sequence(void* handle, void* const* pointers, const int* kinds, void* conv, void* recurrent,
-                    uint64_t steps, const float* input, float* output) {
-    try {
-        gated_delta(device(handle), pointers, kinds, conv, recurrent, size_t(steps), input, output);
-        return 0;
-    } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
 
 int sd_hyperconnection(void* handle, void* const* pointers, const int* kinds,
@@ -4592,65 +4467,6 @@ int sd_download(void* handle, void* pointer, void* output, uint64_t bytes) {
         if (!output || found == value.allocations.end() || found->second != bytes)
             throw std::runtime_error("Straydog state readback size mismatch");
         download(value, output, pointer, size_t(bytes));
-        return 0;
-    } catch (const std::exception& e) { last_error = e.what(); return -1; }
-}
-
-int sd_attention_sequence(void* handle, void* state, uint64_t context, uint64_t base, uint64_t steps,
-                          uint64_t selected, const float* input, uint64_t input_count, float* output, uint64_t output_count) {
-    try {
-        auto& value = device(handle);
-        if (!input || !output || !value.attention_scores || !context || context > 262144 ||
-            !steps || steps > max_batch || base > context || steps > context - base || !selected || selected > 2052)
-            throw std::runtime_error("invalid Straydog attention dimensions");
-        auto found = value.allocations.find(state);
-        if (found == value.allocations.end() || found->second != context * 4 * value.kv_row)
-            throw std::runtime_error("Straydog attention state size mismatch");
-        if (input_count != steps * (24 * 256 + 1024 + selected + 1) || output_count != steps * 24 * 256 ||
-            input_count > value.input_capacity || output_count > value.output_capacity)
-            throw std::runtime_error("Straydog attention workspace mismatch");
-        // Counts are host-readable metadata; validate before any kernel reads them.
-        const size_t count_offset = size_t(steps * (24 * 256 + 1024 + selected));
-        for (size_t step = 0; step < steps; ++step) {
-            const float count = input[count_offset + step];
-            if (!(count >= 1 && count <= float(selected)) || count != float(size_t(count)))
-                throw std::runtime_error("invalid Straydog attention selection count");
-        }
-        upload(value, value.input, input, size_t(input_count) * 4);
-        kv_invalidate_write(value,state,size_t(base));
-        write_attention_kv<<<unsigned((steps*512+255)/256),256,0,value.stream>>>(value.kv_row, static_cast<kv_t*>(state),
-            size_t(context), size_t(base), size_t(steps), value.input);
-        attention_scores<<<unsigned(steps*24),256,0,value.stream>>>(value.kv_row, static_cast<const kv_t*>(state),
-            size_t(context), size_t(base), size_t(steps), size_t(selected), value.input, value.attention_scores);
-        attention_reduce<<<unsigned(steps*24),256,0,value.stream>>>(value.kv_row, static_cast<const kv_t*>(state),
-            size_t(context), size_t(base), size_t(steps), size_t(selected), value.input, value.attention_scores, value.output);
-        check(hipGetLastError());
-        download(value, output, value.output, size_t(output_count) * 4);
-        return 0;
-    } catch (const std::exception& e) { last_error = e.what(); return -1; }
-}
-
-int sd_delta_sequence(void* handle, void* state, uint64_t heads, uint64_t dimension, uint64_t steps,
-                      const float* input, uint64_t input_count, float* output, uint64_t output_count) {
-    try {
-        auto& value = device(handle);
-        if (!input || !output || !heads || heads > 64 || !dimension || dimension > 128 || !steps || steps > 128)
-            throw std::runtime_error("invalid Straydog DeltaNet dimensions");
-        auto found = value.allocations.find(state);
-        if (found == value.allocations.end() || found->second != heads * dimension * dimension * 4)
-            throw std::runtime_error("Straydog DeltaNet state size mismatch");
-        if (input_count != steps * heads * (3 * dimension + 2) || output_count != steps * heads * dimension ||
-            input_count > value.input_capacity || output_count > value.output_capacity)
-            throw std::runtime_error("Straydog DeltaNet workspace mismatch");
-        upload(value, value.input, input, size_t(input_count) * 4);
-        if (dimension == 128)
-            delta_register_sequence<<<unsigned(heads),128,0,value.stream>>>(static_cast<float*>(state),
-                size_t(heads),size_t(steps),value.input,value.output);
-        else
-            delta_sequence<<<unsigned(heads), unsigned(dimension), 0, value.stream>>>(static_cast<float*>(state),
-                size_t(heads), size_t(dimension), size_t(steps), value.input, value.output);
-        check(hipGetLastError());
-        download(value, output, value.output, size_t(output_count) * 4);
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }

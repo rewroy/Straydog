@@ -526,11 +526,6 @@ int sd_op_scale_rows(void* handle, float* x, const float* scalars, uint64_t rows
 
 /* Layer operations */
 int sd_hyperconnection(void* handle, void* const* pointers, const int* kinds, uint64_t steps, int inject, const float* input, float* output);
-int sd_gdn_sequence(void* handle, void* const* pointers, const int* kinds, void* conv, void* recurrent, uint64_t steps, const float* input, float* output);
-int sd_qsa_sequence(void* handle, void* const* pointers, const int* kinds, void* kv, void* index, void* scratch, uint64_t context, uint64_t position, uint64_t steps, const float* input, float* output);
-int sd_delta_sequence(void* handle, void* state, uint64_t heads, uint64_t dimension, uint64_t steps, const float* input, uint64_t input_count, float* output, uint64_t output_count);
-int sd_attention_sequence(void* handle, void* state, uint64_t context, uint64_t base, uint64_t steps, uint64_t selected, const float* input, uint64_t input_count, float* output, uint64_t output_count);
-int sd_moe(void* handle, void* const* pointers, const int* kinds, uint64_t experts, void* workspace, uint64_t steps, const int32_t* selected, const float* probabilities, const float* input, float* output);
 int sd_ple(void* handle, void* const* pointers, const int* kinds, void* history, uint64_t steps, const float* embeddings, const float* hidden, float* output);
 int sd_ple_rows(void* handle, void* const* pointers, const int* kinds, void* history, uint64_t steps, const float* embeddings, const float* hidden, float* output);
 int sd_prefill_ple(void* handle, void* const* pointers, const int* kinds, void* history, uint64_t steps, const float* embeddings, uint64_t layer);
@@ -699,7 +694,6 @@ int sd_execution_counts(void* handle, uint64_t* graphs, uint64_t* replays, uint6
 int sd_experts_finalize(void* handle);
 void* sd_resident_moe_create(void* handle, void* const* pointers, const int* kinds, uint64_t experts, void* workspace, uint64_t capacity);
 void* sd_resident_moe_part(void* handle, void* const* pointers, const int* kinds, uint64_t experts, uint64_t first, uint64_t count, int shared, void* workspace, uint64_t capacity);
-int sd_resident_moe(void* handle, void* plan, uint64_t steps, const float* input, float* output);
 int sd_helper_moe(void* handle, uint64_t layer, void* plan);
 int sd_peer_attach(void* first, void* second, uint64_t rows);
 /* 1: the linked devices write each other's VRAM; 0: through host memory; -1: not linked; -2: failure. */
@@ -767,7 +761,6 @@ int sd_hybrid_unmap(void* handle, const void* gate, uint64_t* found);
    returns (a CPU read still under way is an error and leaves the plan as it was); the plan's view for the assist is dropped, and sd_hybrid_assist
    maps the new memory. `found` is 1 where this device holds the plan. */
 int sd_hybrid_repoint(void* handle, const void* from, const uint8_t* const* host, const uint8_t* const* base, int copy, uint64_t* found);
-int sd_hybrid_decay(double decay);
 int sd_hybrid_timing(void* handle, uint64_t* wait_ns, uint64_t* cpu_ns, uint64_t* swapped, uint64_t* assisted);
 int sd_hybrid_counts(void* handle, uint64_t* gpu, uint64_t* cpu, uint64_t* streamed, uint64_t* cached);
 /* The routes of prompt batches' experts beyond the slots that the CPU computed instead of the bus streaming the experts. */
