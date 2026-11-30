@@ -605,13 +605,6 @@ fn prompt_refresh_ahead() -> usize {
         .unwrap_or(REFRESH_AHEAD_PROMPT))
 }
 
-/// Whether a layer-order pass touches the head's host bytes from its last layers on ([`Model::touch_head_behind`]);
-/// STRAYDOG_HEAD_TOUCH=0 leaves them to fault back in during the restore's upload (the comparison's other side).
-fn head_touch_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("STRAYDOG_HEAD_TOUCH").map_or(true, |value| value.trim() != "0"))
-}
-
 /// STRAYDOG_DRAFTER_RESIDENT=1 (development): a partially resident model's MTP layer holds its whole bank in VRAM.
 fn drafter_pinned() -> bool {
     static PINNED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -758,50 +751,6 @@ fn bank_source(copied: bool, registered: bool, reader: bool) -> BankSource {
     }
 }
 
-/// Whether a prompt is going through the layers in layer order now: the locking behind "ready" may take its turns meanwhile
-/// (STRAYDOG_LOCK_DURING_PREFILL), as the prompt reads every layer's banks and no CPU expert of a generating request is in the way.
-pub static LAYER_PREFILL_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Sets [`LAYER_PREFILL_ACTIVE`] for its life.
-struct LayerPrefillActive;
-
-impl LayerPrefillActive {
-    fn begin() -> LayerPrefillActive {
-        LAYER_PREFILL_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
-        LayerPrefillActive
-    }
-}
-
-impl Drop for LayerPrefillActive {
-    fn drop(&mut self) {
-        LAYER_PREFILL_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-/// STRAYDOG_LAYER_ROWS_VRAM: anything but 0 (or unset) holds a layer-order pass's rows in VRAM where they fit.
-fn layer_rows_vram_named(value: Option<&str>) -> bool {
-    value.map_or(true, |value| value.trim() != "0")
-}
-
-/// STRAYDOG_LAYER_ROWS_OVERLAP: anything but 0 (or unset) lets a layer-order pass whose rows do not fit in VRAM move them between the host and
-/// a ring of two chunks in VRAM beside the compute, where the ring fits and the rows can be page-locked; 0 keeps the rows' round trip through the
-/// host, one chunk at a time, each copy waited for.
-fn layer_rows_overlap_named(value: Option<&str>) -> bool {
-    value.map_or(true, |value| value.trim() != "0")
-}
-
-/// STRAYDOG_LAYER_ROWS_KEEP: anything but 0 (or unset) keeps a layer-order pass's host rows for the next pass, page-locked where they moved
-/// beside the compute, while the memory available leaves [`KV_COMMIT_MARGIN`] beside them (a K/V growth lets go of them first when the
-/// commit is short: `ensure_kv`): the next pass of as many rows or fewer takes them as they are, not locked again (on one R9700 a
-/// 32,768-token pass's rows, 1.34 GB, took 268-277 ms to page-lock and 61-64 ms to let go of and free). 0 frees them behind each pass, as
-/// before. (With 4 GiB a 5070 Ti PC's 4.7 GiB available at a 32K pass's end never kept them.)
-/// STRAYDOG_BANK_BUFFER_LOCK: anything but 0 (or unset) page-locks a layer-order pass's read-ahead buffers ([`Model::lock_bank_buffer`]), so that
-/// a copied layer's bank goes to the VRAM straight from them.
-fn bank_buffer_lock() -> bool {
-    static LOCK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *LOCK.get_or_init(|| std::env::var("STRAYDOG_BANK_BUFFER_LOCK").map_or(true, |value| value.trim() != "0"))
-}
-
 /// A read-ahead buffer's page lock and its bytes in the model's count of the buffers locked ([`Model::lock_bank_buffer`]): both given back when
 /// the buffer goes, its lock before its pages.
 struct BankBufferLock {
@@ -814,18 +763,6 @@ impl Drop for BankBufferLock {
     fn drop(&mut self) {
         self.counted.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
     }
-}
-
-fn rows_keep() -> bool {
-    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *KEEP.get_or_init(|| std::env::var("STRAYDOG_LAYER_ROWS_KEEP").map_or(true, |value| value.trim() != "0"))
-}
-
-/// STRAYDOG_LAYER_BANK_KEEP: anything but 0 (or unset) keeps a layer-order pass's read-ahead buffers for the next pass; 0 frees them
-/// behind each pass, as before.
-fn bank_keep() -> bool {
-    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *KEEP.get_or_init(|| std::env::var("STRAYDOG_LAYER_BANK_KEEP").map_or(true, |value| value.trim() != "0"))
 }
 
 /// Where a layer-order pass keeps its hidden rows: on the host, each chunk's copies up and down waited for; held whole in VRAM; or on the host,
@@ -1805,10 +1742,10 @@ impl Model {
             // (STRAYDOG_LAYER_PREFILL=force: every eligible prompt takes the layer order whatever the memory, to measure it where the
             // choice would not make it, e.g. a machine whose RAM holds the banks)
             layer_prefill_forced: std::env::var("STRAYDOG_LAYER_PREFILL").is_ok_and(|v| v == "force"),
-            layer_rows_vram: layer_rows_vram_named(std::env::var("STRAYDOG_LAYER_ROWS_VRAM").ok().as_deref()),
-            layer_rows_overlap: layer_rows_overlap_named(std::env::var("STRAYDOG_LAYER_ROWS_OVERLAP").ok().as_deref()),
+            layer_rows_vram: true,
+            layer_rows_overlap: true,
             layer_batch_most: u64::MAX,
-            mtp_prologue_span: layer_rows_overlap_named(std::env::var("STRAYDOG_MTP_PROLOGUE_SPAN").ok().as_deref()),
+            mtp_prologue_span: true,
             bank_freeing: Vec::new(),
             bank_pool: Vec::new(),
             kept_rows: None,
@@ -5100,7 +5037,7 @@ impl Model {
         let buffer = copy.buffer_mut();
         if buffer.held() { return true; }
         let bytes = buffer.capacity() as u64;
-        if !bank_buffer_lock() || crate::host::prefetch_available_bytes() < bytes + KV_COMMIT_MARGIN { return false; }
+        if crate::host::prefetch_available_bytes() < bytes + KV_COMMIT_MARGIN { return false; }
         // (the pages' lock is the whole allocation's: `as_slice` is the buffer's length, which the allocation holds)
         // SAFETY: the buffer's own pages, which the lock it holds gives back before they are freed.
         let range = unsafe { std::slice::from_raw_parts(buffer.as_slice().as_ptr(), buffer.capacity()) };
@@ -5146,7 +5083,7 @@ impl Model {
         let bytes = hidden.len() as u64 * 4;
         // (`locked`: rows a pass before kept page-locked, counted already, locked again by nothing: rows_keep)
         let refusal = if !self.layer_rows_overlap {
-            Some("STRAYDOG_LAYER_ROWS_OVERLAP=0".to_string())
+            Some("rows overlap disabled".to_string())
         } else if locked {
             None
         } else {
@@ -5239,9 +5176,8 @@ impl Model {
             self.last_metrics.insert("prefill_layer_bank_bytes".into(), json!(bank_bytes));
             self.metric_add("prefill_prepare_seconds", preparing.elapsed().as_secs_f64());
             drop(trace_prepare);
-            let _active = LayerPrefillActive::begin();
             // (the pass's hidden rows in VRAM where they fit beside what layer order holds; else on the host, and the line says why)
-            let host = if self.layer_rows_vram { self.group.hold_layer_rows(count as u64)? } else { Some("STRAYDOG_LAYER_ROWS_VRAM=0".to_string()) };
+            let host = if self.layer_rows_vram { self.group.hold_layer_rows(count as u64)? } else { Some("rows in VRAM disabled".to_string()) };
             match &host {
                 Some(reason) => { self.last_metrics.insert("prefill_rows_host_reason".into(), json!(reason)); }
                 None => { self.last_metrics.insert("prefill_rows_vram".into(), json!(true)); }
@@ -5325,7 +5261,7 @@ impl Model {
         let row_bytes = (hidden.len() * 4) as u64;
         let lock = kept_lock.take().or(rows_lock.take());
         let rows = crate::gpu::HostRows::new(hidden, lock);
-        if rows_keep() && crate::host::prefetch_available_bytes() >= row_bytes + KV_COMMIT_MARGIN {
+        if crate::host::prefetch_available_bytes() >= row_bytes + KV_COMMIT_MARGIN {
             self.kept_rows = Some((rows, kept_bytes));
         } else {
             self.let_go_of_rows(rows, kept_bytes);
@@ -5337,11 +5273,9 @@ impl Model {
         // (the bank's clearing waited for every copy: the registrations the last loads read from go, and a copy loaded ahead and never
         // pointed at)
         self.bank_held.clear();
-        // (a copy is a layer's banks, ~0.9 GB: freed on a thread of their own, as the read ahead's buffers are)
+        // Keep the prefetched bank buffer for the next pass.
         if let Some(copy) = self.bank_copy_ahead.take() {
-            if bank_keep() { self.bank_pool.push(copy.into_buffer()); } else {
-                self.bank_freeing.extend(std::thread::Builder::new().name("straydog-bank-free".into()).spawn(move || drop(copy)).ok());
-            }
+            self.bank_pool.push(copy.into_buffer());
         }
         // (the touches of the head's pages are done, or nearly: the upload's copies read pages that are in the working set)
         if let Some(touch) = self.head_touch.take() { let _ = touch.join(); }
@@ -5473,7 +5407,7 @@ impl Model {
                             }
                         }
                         // (two layers before the end, the head's pages start faulting back in beside the compute)
-                        if layer == 46 && head_touch_on() && self.head_touch.is_none() { self.touch_head_behind(); }
+                        if layer == 46 && self.head_touch.is_none() { self.touch_head_behind(); }
                         let bank_bytes = if cfg!(feature = "prefill-observer") { Self::host_banks(&self.weights, layer)?.iter().map(|b| b.len() as u64).sum() } else { 0 };
                         let trace_bank = crate::layer_trace::Span::new("bank", Some(layer), begin, stop, bank_bytes);
                         if bank_ahead {
@@ -5620,9 +5554,8 @@ impl Model {
             let bytes = crate::layer_bank::CACHED_BYTES.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(cached_bytes_before);
             self.last_metrics.insert("prefill_bank_cached_bytes".into(), json!(bytes));
         }
-        match bank_reader {
-            Some(reader) if bank_keep() => self.bank_pool.extend(reader.into_buffers()),
-            reader => self.bank_freeing.extend(reader.and_then(crate::layer_bank::Prefetch::let_go)),
+        if let Some(reader) = bank_reader {
+            self.bank_pool.extend(reader.into_buffers());
         }
         Ok(true)
     }
@@ -8287,23 +8220,6 @@ mod layer_prefill_tests {
         assert!(!assist_tuned(true, 1, None));
         assert!(assist_tuned(true, 1, Some("tune")));
         assert!(!assist_tuned(true, 1, Some("auto")) && !assist_tuned(true, 1, Some("")));
-    }
-
-    /// Decides: STRAYDOG_LAYER_ROWS_VRAM=0 keeps a pass's rows on the host; unset or anything else holds them in VRAM where they fit.
-    #[test]
-    fn the_rows_are_held_in_vram_unless_the_variable_says_0() {
-        use super::layer_rows_vram_named;
-        assert!(layer_rows_vram_named(None) && layer_rows_vram_named(Some("1")) && layer_rows_vram_named(Some("yes")));
-        assert!(!layer_rows_vram_named(Some("0")) && !layer_rows_vram_named(Some(" 0 ")));
-    }
-
-    /// Decides: STRAYDOG_LAYER_ROWS_OVERLAP=0 keeps the round trip through the host that waits for each copy; unset or anything else moves a pass's
-    /// rows that stay on the host beside the compute.
-    #[test]
-    fn the_rows_on_the_host_move_beside_the_compute_unless_the_variable_says_0() {
-        use super::layer_rows_overlap_named;
-        assert!(layer_rows_overlap_named(None) && layer_rows_overlap_named(Some("1")) && layer_rows_overlap_named(Some("yes")));
-        assert!(!layer_rows_overlap_named(Some("0")) && !layer_rows_overlap_named(Some(" 0 ")));
     }
 
     /// Decides: the order in which a pass makes its calls on the ring of two chunk slots keeps the protocol the native side checks and its

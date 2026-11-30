@@ -28,13 +28,6 @@ struct Plan {
     direct: bool,
 }
 
-/// Whether a pass that reads around the page cache takes the chunks of a layer in memory from the mapping ([`split_resident`];
-/// STRAYDOG_LAYER_BANK_RESIDENT=0: never, every byte from the drive again).
-fn resident_reads() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("STRAYDOG_LAYER_BANK_RESIDENT").map_or(true, |value| value.trim() != "0"))
-}
-
 /// Layers a direct pass found chunks of in memory and copied them from the mapping ([`split_resident`]), since the process began (for a
 /// request's metrics).
 pub(crate) static CACHED_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -45,16 +38,8 @@ pub(crate) static CACHED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// The most a copy or a read of a layer's chunks takes at once ([`split_resident`]): the readers' piece.
 const RESIDENT_PIECE: usize = 32 << 20;
 
-/// The threads one read ahead copies its layer's chunks from the mapping and checks them on (STRAYDOG_RESIDENT_COPIERS=N for a
-/// measurement): pages in the working set copy at 23.8 GB/s from four on an RTX 5070 Ti PC, and a copy with its check runs at ~1 GB/s a
-/// thread on one R9700's host (12 threads), where the host's gather of the banks into staging runs beside them. With every layer of Qwen3.8
-/// UD-IQ2_XS in memory a 2,076-token pass took 6.30-6.32 s with four a read ahead in pieces of 32 MiB (up to 16 with four reads), 7.14-7.20
-/// with eight in pieces of 4 MiB (the gather 4.09-4.15 s became 4.97-5.07), and 8.35-9.24 with four in all (the banks 3.5-4.0 s late).
-fn resident_copiers() -> usize {
-    static COPIERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *COPIERS.get_or_init(|| std::env::var("STRAYDOG_RESIDENT_COPIERS").ok().and_then(|value| value.trim().parse::<usize>().ok())
-        .map_or(4, |count| count.clamp(1, 64)))
-}
+/// The threads one read ahead copies its layer's chunks from the mapping and checks them on.
+const RESIDENT_COPIERS: usize = 4;
 
 /// The unit a direct pass looks a layer's pages up in: a unit is in memory where all its pages are. On an RTX 5070 Ti PC a second request
 /// found 18.9 GB of the 42.3 GB of banks whole in units of 64 KiB, 6.05 in units of 1 MiB, none in pieces of 32 MiB (the pages the reply's
@@ -74,13 +59,6 @@ const COPY_RATE: f64 = 20e9;
 fn split_pays(holes: usize, hole_bytes: usize, piece: usize, read_seconds: f64, rate: f64) -> bool {
     let resident = piece.saturating_sub(hole_bytes);
     resident > 0 && holes as f64 * read_seconds + hole_bytes as f64 / rate + resident as f64 / COPY_RATE < read_seconds + piece as f64 / rate
-}
-
-/// A copy or a check takes at most this much of a run at once (STRAYDOG_COPY_PIECE_MIB=N for a measurement): [`resident_copiers`].
-fn copy_piece() -> usize {
-    static PIECE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *PIECE.get_or_init(|| std::env::var("STRAYDOG_COPY_PIECE_MIB").ok().and_then(|value| value.trim().parse::<usize>().ok())
-        .map_or(RESIDENT_PIECE, |mib| mib.clamp(1, 64) << 20))
 }
 
 /// The thread each of pieces of `lengths` bytes goes to of `threads`: the longest first, each to the thread with the fewest bytes so far,
@@ -160,22 +138,22 @@ fn split_resident<'a>(role: &Role, target: &'a mut [u8], reads: &mut Vec<Verifie
     copied
 }
 
-/// Copy `copies` from the mapping on [`resident_copiers`] threads, each run checked as a read's bytes are: in pieces of at most
-/// [`copy_piece`], dealt by their bytes ([`deal_by_bytes`]).
+/// Copy `copies` from the mapping on [`RESIDENT_COPIERS`] threads, each run checked as a read's bytes are: in pieces of at most
+/// [`RESIDENT_PIECE`], dealt by their bytes ([`deal_by_bytes`]).
 fn copy_resident(copies: &mut [MappedPiece<'_>]) -> Result<(), String> {
     if copies.is_empty() { return Ok(()); }
     let mut pieces: Vec<MappedPiece<'_>> = Vec::new();
     for (source, piece, offset, file, verifier) in copies.iter_mut() {
         let (mut rest, mut at) = (&mut piece[..], 0usize);
         while !rest.is_empty() {
-            let len = copy_piece().min(rest.len());
+            let len = RESIDENT_PIECE.min(rest.len());
             let (head, tail) = std::mem::take(&mut rest).split_at_mut(len);
             pieces.push((*source + at, head, *offset + at as u64, *file, verifier.clone()));
             rest = tail;
             at += len;
         }
     }
-    let threads = resident_copiers().min(pieces.len());
+    let threads = RESIDENT_COPIERS.min(pieces.len());
     let dealt = deal_by_bytes(&pieces.iter().map(|piece| piece.1.len()).collect::<Vec<_>>(), threads);
     let mut shares: Vec<Vec<MappedPiece<'_>>> = (0..threads).map(|_| Vec::new()).collect();
     for (piece, thread) in pieces.into_iter().zip(dealt) { shares[thread].push(piece); }
@@ -229,7 +207,7 @@ impl Plan {
             self.roles.iter().map(|r| r.bytes as u64).sum());
         // (a direct plan takes the chunks of its layer that are in memory from the mapping: the pages a reply's experts touched or the bank
         // read back after it brought in, not from the drive again; checked as every read is)
-        let resident = self.direct && resident_reads();
+        let resident = self.direct;
         let mut tail = &mut buffer.as_mut_slice()[..self.bytes];
         if !resident {
             let mut ranges = Vec::new();
@@ -334,19 +312,9 @@ fn reads_direct(reads: BankReads, unregistered: u64, available: u64) -> bool {
 /// its room where the room holds two (`second`: the pass may read ahead into more than one): none to keep, nothing to fit. The second copy comes
 /// first: on an RTX 5070 Ti PC with the commit left at 3.6-4.2 GiB when a request came, the leaf levels (565 MiB) taken before it left a 2,076-token
 /// pass one copy in 6 of 16 requests, its reads no longer beside its compute (bank waits 2.0 -> 7.7 s, prefill 7.97-8.42 -> 11.53-11.89 s).
-/// Whether a pass keeps the trees' leaf levels at all where they fit ([`leaves_fit`]): not on Windows, where an RTX 5070 Ti PC at --vram 5.5
-/// read a 2,076-token prompt's banks as fast without them (two buffers each way, A then B ten seconds after: 8.11-8.62 / 7.71-8.09 s with
-/// them, 8.03-8.15 / 7.85-8.01 without; with the slight-shortage rule 8.13-8.74 against 7.77-8.71 s), the checks' tree blocks read a span at
-/// once, and their 565 MiB of commit had left a pass one buffer; on Linux, where memory is not that short, they are kept as before.
-/// STRAYDOG_TREE_LEAVES=1 or 0 sets it for a measurement.
-fn tree_leaves_kept() -> bool {
-    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *KEPT.get_or_init(|| match std::env::var("STRAYDOG_TREE_LEAVES").ok().as_deref().map(str::trim) {
-        Some("0") => false,
-        Some("1") => true,
-        _ => !cfg!(windows),
-    })
-}
+/// Whether a pass keeps the trees' leaf levels at all where they fit ([`leaves_fit`]): not on Windows, where keeping 565 MiB of commit
+/// can crowd out the second read-ahead buffer; on Linux they are kept.
+const TREE_LEAVES_KEPT: bool = !cfg!(windows);
 
 fn leaves_fit(leaves: u64, copy: u64, room: u64, second: bool) -> bool {
     let two = copy.saturating_mul(2).saturating_add(FIRST_COPIES_MARGIN);
@@ -412,13 +380,11 @@ impl Prefetch {
         // kept: kept first, they held the first bank's read for 0.32-0.66 s (565 MiB on Linux, read, zeroed and checked), and a PC's pass
         // began with a 0.85 s wait. Their room is taken now, whether or not they are kept in the end.
         let leaves = weights.tree_leaves_to_keep(&files);
-        // (development: STRAYDOG_LAYER_BANK_BUFFERS=N reads ahead into N buffers at most, to see a pass the memory left one or two)
-        let most = std::env::var("STRAYDOG_LAYER_BANK_BUFFERS").ok().and_then(|value| value.trim().parse::<usize>().ok())
-            .map_or(READS_AHEAD, |most| most.clamp(1, READS_AHEAD));
+        let most = READS_AHEAD;
         // (buffers kept from the pass before are room this pass already holds; those too small for its largest layer go)
         let kept: Vec<Buffer> = kept.into_iter().filter(|buffer| buffer.len() >= bytes).collect();
         let kept_bytes: u64 = kept.iter().map(|buffer| buffer.capacity() as u64).sum();
-        let keeping = tree_leaves_kept() && leaves_fit(leaves, bytes as u64, room + kept_bytes, most > 1) && {
+        let keeping = TREE_LEAVES_KEPT && leaves_fit(leaves, bytes as u64, room + kept_bytes, most > 1) && {
             let verifiers = weights.tree_verifiers_to_keep(&files);
             std::thread::Builder::new().name("tree-leaves".into()).spawn(move || {
                 let mut kept = 0u64;

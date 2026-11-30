@@ -408,11 +408,8 @@ impl Weights {
     }
 
     /// The trees' leaf levels read into the system's cache on a thread of their own at the background's priority ([`verity::Verifier::warm_level0`]),
-    /// once their trees are open; off with STRAYDOG_TREE_WARM=0.
+    /// once their trees are open.
     pub fn warm_trees(&self) {
-        if std::env::var("STRAYDOG_TREE_WARM").is_ok_and(|value| value.trim() == "0") {
-            return;
-        }
         let verifiers: Vec<Arc<verity::Verifier>> = self.verifiers.iter().flatten().cloned().collect();
         if verifiers.is_empty() {
             return;
