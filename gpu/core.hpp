@@ -186,6 +186,10 @@ constexpr size_t prefill_rows_max = 16384, moe_chunk_rows = 4096, batch_scratch_
 // scratch (11 routes x 640 and 2560 halves a row, 4800 floats) and which has no F32 product rows: 32982.
 constexpr size_t moe_compact_gate_up_row = 4800, moe_compact_row = moe_compact_gate_up_row + 11 * 2560 + 22;
 constexpr size_t moe_row_floats(bool parts) { return parts ? moe_compact_row : 49302; }
+// CUDA's grouped prompt experts (resident_moe.hpp's FP16 and INT8 GEMMs, steps > 1) write no F32 gate and up rows nor products: their FP16 products
+// (11 routes x 640 halves), FP16 inputs (2560 halves), INT8 inputs (2560 bytes) and scales (80 floats) take a front of 5520 floats a row, the route
+// outputs after it: 33702 floats a row, the layer order's prompt buffers' (the engine's MOE_GROUPED_ROW).
+constexpr size_t moe_grouped_front = 3520 + 1280 + 640 + 80, moe_grouped_row = moe_grouped_front + 11 * 2560 + 22;
 // The floats of a resident MoE plan's workspace, which also holds a batch's row scratch, for batches of up to `rows` rows: its experts' chunk and the
 // 65536 of their tables (step_moe), the other stages' row scratch, and what a decode pass of up to eight rows reads (token_moe's layout, 49302 a row, and
 // moe_tokens_experts' scores beyond them; up to sixteen rows keep the size every batch had, whichever the layers).

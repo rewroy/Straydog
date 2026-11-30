@@ -997,8 +997,8 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
         if (d.phase_on) d.phase_host_cpu_ns+=cpu_ns;
         compute_ns=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(done-computing).count());
         d.prompt_cpu_routes+=n;
-        // (the gate/up scratch and the product after it: routes*1920 floats, a staged row and its route each)
-        const size_t room=routes*1920/(2560+1);
+        // (the scratch before the outputs, the GPU's GEMMs done with it: a staged row and its route each)
+        const size_t room=size_t(outputs-scratch)/(2560+1);
         const auto* routes_host=reinterpret_cast<const int32_t*>(cpu_results+n*2560);
         for (size_t at=0;at<n;at+=room) {
             const size_t part=std::min(room,n-at);
@@ -1241,8 +1241,16 @@ StepMoe step_moe(Device& d,void* handle,size_t steps) {
     moe.plan=&plan; moe.groups=static_cast<MoeGroup*>(plan.batch_table ? plan.batch_table : plan.table);
     // (a layer in parts' prompt batch: the grouped FP16 path's halves in a gate and up scratch of 4800 floats a row, and no F32 product rows)
     const bool compact=plan.part && d.qwen_parts==2 && steps>1;
-    moe.gate_up=plan.workspace; float* product=moe.gate_up+(compact ? steps*moe_compact_gate_up_row : routes*1280);
-    moe.outputs=compact ? product : product+routes*640; moe.probabilities=moe.outputs+routes*2560;
+    // (CUDA's grouped prompt experts: their FP16 and INT8 products and inputs in a front of moe_grouped_front floats a row, the route outputs right
+    // after it, where the F32 gate and up rows and products that they never write took routes*1920 floats)
+#if !defined(__HIPCC__)
+    const bool grouped=!compact && steps>1 && d.expert_prefill && d.half_gemm;
+#else
+    const bool grouped=false;
+#endif
+    moe.gate_up=plan.workspace;
+    float* product=moe.gate_up+(compact ? steps*moe_compact_gate_up_row : grouped ? steps*moe_grouped_front : routes*1280);
+    moe.outputs=compact || grouped ? product : product+routes*640; moe.probabilities=moe.outputs+routes*2560;
     moe.positions=reinterpret_cast<int32_t*>(moe.probabilities+steps*11);
     moe.selected=moe.positions+routes;
     moe.cursors=reinterpret_cast<unsigned*>(moe.selected+steps*10);
@@ -1252,6 +1260,10 @@ StepMoe step_moe(Device& d,void* handle,size_t steps) {
     if (steps*10*4+((experts+2)&~size_t(1))*4+8+2*moe.max_tiles*sizeof(MoeTile)>65536*4 ||
         steps*2560>d.input_capacity || steps*2560>d.output_capacity)
         throw std::runtime_error("resident MoE scratch overflow");
+    // (the layout's end within the plan's allocation: a workspace sized for the grouped rows does not hold the F32 layout's)
+    const auto held=d.allocations.find(plan.workspace);
+    if (held!=d.allocations.end() && size_t(reinterpret_cast<float*>(moe.selected)-plan.workspace)+65536>held->second/4)
+        throw std::runtime_error("resident MoE workspace too small for the batch's layout");
     return moe;
 }
 // Route `steps` rows and evaluate every route whose expert this device holds.

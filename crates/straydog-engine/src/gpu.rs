@@ -176,6 +176,10 @@ const PART_SCRATCH_ROW: u64 = 13000;
 /// The floats of a resident MoE workspace a row of the experts' chunk takes in a layer in parts (the native `moe_compact_row`): MOE_ROW less the F32
 /// product rows (7040 floats a row) and the gate and up scratch the grouped FP16 path does not use (9280): its products and inputs are halves, 4800.
 const MOE_PART_ROW: u64 = 4800 + 11 * 2560 + 22;
+/// The floats of a resident MoE workspace a row of a prompt batch takes on CUDA's grouped FP16 and INT8 experts (the native `moe_grouped_row`):
+/// MOE_ROW less the F32 gate and up rows and product rows that only the F32 and HIP paths write (21,120 floats a row), with the front their FP16
+/// products (3,520), FP16 inputs (1,280), INT8 inputs (640) and scales (80) take in their place. A layer-order batch row 258 -> 196 KB.
+const MOE_GROUPED_ROW: u64 = 5520 + 11 * 2560 + 22;
 
 /// The floats of a resident MoE workspace for batches of up to `rows` rows (the native `moe_workspace_floats`): the experts' of a chunk and their
 /// tables, the row scratch of the batch's other stages, and what a decode pass reads (49302 floats a row of up to sixteen, which keeps what every batch
@@ -198,13 +202,24 @@ pub fn decoder_workspace_bytes(capacity: u64) -> u64 {
     (capacity * 15364 + 1024 * 2564 + 8) * 4
 }
 
-fn prefill_workspace_bytes(capacity: u64) -> u64 {
-    (capacity * MOE_ROW + 65536) * 4 + decoder_workspace_bytes(capacity)
+/// The floats of a partially resident prompt batch's MoE workspace at `capacity` rows: MOE_ROW a row, or (`grouped`: CUDA's grouped FP16 and
+/// INT8 experts, [`Backend::configure_gemm`]) MOE_GROUPED_ROW, with a decode pass's sixteen rows of MOE_ROW and the other stages' row scratch
+/// kept beneath it.
+fn prefill_moe_floats(capacity: u64, grouped: bool) -> u64 {
+    if grouped {
+        (capacity * MOE_GROUPED_ROW + 65536).max(capacity.min(16) * MOE_ROW + 65536).max(capacity * BATCH_SCRATCH_ROW)
+    } else {
+        capacity * MOE_ROW + 65536
+    }
 }
 
-fn widened_prefill_rows(current: u64, free: u64) -> u64 {
+fn prefill_workspace_bytes(capacity: u64, grouped: bool) -> u64 {
+    prefill_moe_floats(capacity, grouped) * 4 + decoder_workspace_bytes(capacity)
+}
+
+fn widened_prefill_rows(current: u64, free: u64, grouped: bool) -> u64 {
     [LONG_PREFILL_ROWS, 2048, 1024].into_iter()
-        .find(|&capacity| capacity > current && prefill_workspace_bytes(capacity) + 2 * ALLOCATION_TAIL <= free)
+        .find(|&capacity| capacity > current && prefill_workspace_bytes(capacity, grouped) + 2 * ALLOCATION_TAIL <= free)
         .unwrap_or(current)
 }
 
@@ -218,9 +233,9 @@ const RING_LEAST_ROWS: u64 = 256;
 const RING_STEP_ROWS: u64 = 64;
 
 /// [`Backend::layer_ring_capacity`] with the slots' `margin`.
-fn ring_capacity(bank_bytes: u64, free: u64, margin: u64, capacity: u64, rows: u64, ring: bool, held: bool) -> u64 {
+fn ring_capacity(bank_bytes: u64, free: u64, margin: u64, capacity: u64, rows: u64, ring: bool, held: bool, grouped: bool) -> u64 {
     let row = WIDTH as u64 * 4;
-    let beside = |batch: u64, extra: u64| bank_bytes + prefill_workspace_bytes(batch) + extra + margin + 3 * ALLOCATION_TAIL <= free;
+    let beside = |batch: u64, extra: u64| bank_bytes + prefill_workspace_bytes(batch, grouped) + extra + margin + 3 * ALLOCATION_TAIL <= free;
     if !ring || rows == 0 || held && beside(capacity, rows * row + 2 * ALLOCATION_TAIL) {
         return capacity;
     }
@@ -241,18 +256,18 @@ mod ring_capacity_tests {
         const MIB: u64 = 1 << 20;
         let (bank, margin, row) = (1060 * MIB, 64 * MIB, WIDTH as u64 * 4);
         // (the 35,910-token pass on the PC: 512-row batches leave the margin and 11 MB beside them)
-        let free = bank + prefill_workspace_bytes(512) + margin + 3 * ALLOCATION_TAIL + 11 * MIB;
-        assert_eq!(ring_capacity(bank, free, margin, 512, 35_910, true, true), 384, "the ring of 2 x 512 rows (40 MiB) does not fit, of 2 x 384 does");
-        assert_eq!(ring_capacity(bank, free, margin, 512, 35_910, false, true), 512, "rows that do not move beside the compute: as before");
-        assert_eq!(ring_capacity(bank, free, margin, 512, 200, true, true), 512, "200 rows held whole beside the batch: as before");
+        let free = bank + prefill_workspace_bytes(512, false) + margin + 3 * ALLOCATION_TAIL + 11 * MIB;
+        assert_eq!(ring_capacity(bank, free, margin, 512, 35_910, true, true, false), 384, "the ring of 2 x 512 rows (40 MiB) does not fit, of 2 x 384 does");
+        assert_eq!(ring_capacity(bank, free, margin, 512, 35_910, false, true, false), 512, "rows that do not move beside the compute: as before");
+        assert_eq!(ring_capacity(bank, free, margin, 512, 200, true, true, false), 512, "200 rows held whole beside the batch: as before");
         // (600 rows, 24.6 MB, fit whole in 30 MiB beside 512-row batches; their ring of two 512-row slots does not)
-        let some = bank + prefill_workspace_bytes(512) + margin + 3 * ALLOCATION_TAIL + 30 * MIB;
-        assert_eq!(ring_capacity(bank, some, margin, 512, 600, true, true), 512, "rows held whole: as before");
-        assert_eq!(ring_capacity(bank, some, margin, 512, 600, true, false), 448, "rows not to be held (STRAYDOG_LAYER_ROWS_VRAM=0) take the ring");
+        let some = bank + prefill_workspace_bytes(512, false) + margin + 3 * ALLOCATION_TAIL + 30 * MIB;
+        assert_eq!(ring_capacity(bank, some, margin, 512, 600, true, true, false), 512, "rows held whole: as before");
+        assert_eq!(ring_capacity(bank, some, margin, 512, 600, true, false, false), 448, "rows not to be held (STRAYDOG_LAYER_ROWS_VRAM=0) take the ring");
         let roomy = free + 2 * 512 * row + 2 * ALLOCATION_TAIL;
-        assert_eq!(ring_capacity(bank, roomy, margin, 512, 35_910, true, true), 512, "a ring that fits beside 512 rows: 512");
-        let tight = bank + prefill_workspace_bytes(256) + margin + 3 * ALLOCATION_TAIL;
-        assert_eq!(ring_capacity(bank, tight, margin, 256, 35_910, true, true), 256, "no batch of 256 or more leaves the ring room: as it was");
+        assert_eq!(ring_capacity(bank, roomy, margin, 512, 35_910, true, true, false), 512, "a ring that fits beside 512 rows: 512");
+        let tight = bank + prefill_workspace_bytes(256, false) + margin + 3 * ALLOCATION_TAIL;
+        assert_eq!(ring_capacity(bank, tight, margin, 256, 35_910, true, true, false), 256, "no batch of 256 or more leaves the ring room: as it was");
     }
 }
 
@@ -759,6 +774,8 @@ pub struct Backend {
     /// The pool could not come back after giving up its VRAM.
     slots_absent: bool,
     slot_margin: u64,
+    /// A prompt batch's experts are CUDA's grouped FP16 and INT8 ones (configure_gemm): its workspace rows are MOE_GROUPED_ROW.
+    grouped_prompt: std::sync::atomic::AtomicBool,
     slot_size: u64,
     /// The prefill rows before a long prompt's batches took the slots' VRAM (see [`Backend::begin_long_prefill`]).
     long_prefill: Option<u64>,
@@ -860,6 +877,7 @@ impl Backend {
             slot_mirror: true,
             slots_absent: false,
             slot_margin: 0,
+            grouped_prompt: std::sync::atomic::AtomicBool::new(false),
             long_prefill: None,
             layer_prefill_pool: None,
             layer_rows: None,
@@ -903,6 +921,7 @@ impl Backend {
             slot_mirror: true,
             slots_absent: false,
             slot_margin: 0,
+            grouped_prompt: std::sync::atomic::AtomicBool::new(false),
             long_prefill: None,
             layer_prefill_pool: None,
             layer_rows: None,
@@ -1035,7 +1054,15 @@ impl Backend {
             return Err("invalid Straydog GEMM configuration".into());
         }
         // SAFETY: a live handle.
-        check(unsafe { ffi::sd_gemm_options(self.handle, minimum_batch, c_int::from(half)) }).map(drop)
+        check(unsafe { ffi::sd_gemm_options(self.handle, minimum_batch, c_int::from(half)) })?;
+        // (CUDA's FP16 GEMMs: a prompt batch's experts are the grouped FP16 and INT8 ones, whose workspace rows are MOE_GROUPED_ROW)
+        self.grouped_prompt.store(cfg!(feature = "cuda") && half, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Whether a prompt batch's experts are CUDA's grouped FP16 and INT8 ones ([`Backend::configure_gemm`]), which size its workspaces.
+    fn grouped(&self) -> bool {
+        self.grouped_prompt.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether a decode row's Q5_K and Q8_0 GEMVs and IQ2 experts' gate/up take the Q8 kernels: their
@@ -1594,8 +1621,8 @@ impl Backend {
             after_lending_pool(used, accounting.pool_requested, accounting.pool_reserve, self.slot_stage * self.slot_size, 2 << 20)?
         } else { used.saturating_sub(arena) };
         let free = budget.saturating_sub(lent.saturating_add(self.slot_margin))
-            .saturating_add(prefill_workspace_bytes(self.prefill_capacity));
-        Ok(batch.max(widened_prefill_rows(self.prefill_capacity, free)))
+            .saturating_add(prefill_workspace_bytes(self.prefill_capacity, self.grouped()));
+        Ok(batch.max(widened_prefill_rows(self.prefill_capacity, free, self.grouped())))
     }
 
     /// A long prompt borrows the expert cache's VRAM to widen its batches. On multiple devices it
@@ -1610,8 +1637,8 @@ impl Backend {
         self.long_prefill = Some(self.prefill_capacity);
         self.restore_slots(0)?;
         let (used, budget) = self.budget_memory()?;
-        let free = budget.saturating_sub(used + self.slot_margin) + prefill_workspace_bytes(self.prefill_capacity);
-        let capacity = widened_prefill_rows(self.prefill_capacity, free);
+        let free = budget.saturating_sub(used + self.slot_margin) + prefill_workspace_bytes(self.prefill_capacity, self.grouped());
+        let capacity = widened_prefill_rows(self.prefill_capacity, free, self.grouped());
         if capacity > self.prefill_capacity { self.prefill_buffers(capacity)?; }
         if keep_cache {
             // The stage-only pool made room for the workspaces. Put the remaining expert cache
@@ -1671,7 +1698,7 @@ impl Backend {
 
     /// The widest layer-order batch whose workspaces fit beside a bank pool of `bank_bytes` in `free` bytes.
     fn layer_prefill_capacity(&self, bank_bytes: u64, free: u64) -> Option<u64> {
-        LAYER_CAPACITIES.into_iter().find(|rows| bank_bytes + prefill_workspace_bytes(*rows) + self.slot_margin + 3 * ALLOCATION_TAIL <= free)
+        LAYER_CAPACITIES.into_iter().find(|rows| bank_bytes + prefill_workspace_bytes(*rows, self.grouped()) + self.slot_margin + 3 * ALLOCATION_TAIL <= free)
     }
 
     /// The batch a layer-order pass of `rows` hidden rows takes beside `bank_bytes` of banks in `free` bytes, `capacity` where nothing asks
@@ -1681,7 +1708,7 @@ impl Backend {
     /// slots (40 MiB) was refused and the rows went up and down apart from the compute, 3.9-4.0 s and 4.5-4.8 s of a 31.3-31.9 s prefill; at
     /// 256 rows the ring fit, the copies ran beside the compute (no wait) and the prefill took 28.6-28.7 s.
     fn layer_ring_capacity(&self, bank_bytes: u64, free: u64, capacity: u64, rows: u64, ring: bool, held: bool) -> u64 {
-        ring_capacity(bank_bytes, free, self.slot_margin, capacity, rows, ring, held)
+        ring_capacity(bank_bytes, free, self.slot_margin, capacity, rows, ring, held, self.grouped())
     }
 
     /// Predict [`Backend::begin_layer_prefill`]'s rows after [`Backend::lend_prefill_head`], without allocating or changing anything: what it
@@ -1706,7 +1733,7 @@ impl Backend {
             let (stage_requested, stage_reserve) = if staging { (self.slot_stage * self.slot_size, 2 << 20) } else { (0, 0) };
             after_lending_pool(used, accounting.pool_requested, accounting.pool_reserve, stage_requested, stage_reserve)?.saturating_sub(head)
         } else { used.saturating_sub(arena).saturating_sub(stage).saturating_sub(head) };
-        let free = budget.saturating_sub(lent) + prefill_workspace_bytes(self.prefill_capacity);
+        let free = budget.saturating_sub(lent) + prefill_workspace_bytes(self.prefill_capacity, self.grouped());
         Ok(self.layer_prefill_capacity(bank_bytes, free).unwrap_or(0))
     }
 
@@ -1729,7 +1756,7 @@ impl Backend {
         }
         self.prefill_buffers(2)?;
         let (used, budget) = self.budget_memory()?;
-        let free = budget.saturating_sub(used) + prefill_workspace_bytes(self.prefill_capacity);
+        let free = budget.saturating_sub(used) + prefill_workspace_bytes(self.prefill_capacity, self.grouped());
         let Some(capacity) = self.layer_prefill_capacity(bank_bytes, free) else { return Ok(None) };
         // (the rows' ring kept its room where the rows go to the host: layer_ring_capacity)
         let widest = capacity;
@@ -2063,12 +2090,12 @@ impl Backend {
 
     /// The batches' workspaces at `capacity` rows; if the device refuses them, as they were.
     fn prefill_buffers(&mut self, capacity: u64) -> Result<()> {
-        let (moe_rows, decoder_bytes) = (capacity * MOE_ROW + 65536, decoder_workspace_bytes(capacity));
+        let (moe_rows, decoder_bytes) = (prefill_moe_floats(capacity, self.grouped()), decoder_workspace_bytes(capacity));
         let (mut moe, mut decoder) = (std::ptr::null_mut(), std::ptr::null_mut());
         // SAFETY: a live handle and out-parameters; every plan follows on the native side.
         let refused = check(unsafe { ffi::sd_prefill_buffers(self.handle, capacity, moe_rows * 4, decoder_bytes, &mut moe, &mut decoder) })? == 1;
         let capacity = if refused { self.prefill_capacity } else { capacity };
-        let (moe_rows, decoder_bytes) = (capacity * MOE_ROW + 65536, decoder_workspace_bytes(capacity));
+        let (moe_rows, decoder_bytes) = (prefill_moe_floats(capacity, self.grouped()), decoder_workspace_bytes(capacity));
         for (key, pointer, rows) in [("@moe:workspace", moe, moe_rows), ("@scratch:decoder", decoder, decoder_bytes / 4)] {
             let entry = self.states.get_mut(key).ok_or("no such Straydog state")?;
             (entry.pointer, entry.rows) = (pointer, rows);
@@ -4490,13 +4517,25 @@ mod ordinary_prefill_estimate_tests {
     use super::*;
     #[test]
     fn predicted_borrowed_batches_share_the_actual_workspace_boundaries() {
-        let full=prefill_workspace_bytes(LONG_PREFILL_ROWS)+2*ALLOCATION_TAIL;
-        assert_eq!(widened_prefill_rows(256,full),4096);
-        assert_eq!(widened_prefill_rows(256,full-1),2048);
-        let half=prefill_workspace_bytes(2048)+2*ALLOCATION_TAIL;
-        assert_eq!(widened_prefill_rows(256,half-1),1024);
-        assert_eq!(widened_prefill_rows(256,0),256);
-        assert_eq!(widened_prefill_rows(8192,full),8192);
+        let full=prefill_workspace_bytes(LONG_PREFILL_ROWS, false)+2*ALLOCATION_TAIL;
+        assert_eq!(widened_prefill_rows(256,full,false),4096);
+        assert_eq!(widened_prefill_rows(256,full-1,false),2048);
+        let half=prefill_workspace_bytes(2048, false)+2*ALLOCATION_TAIL;
+        assert_eq!(widened_prefill_rows(256,half-1,false),1024);
+        assert_eq!(widened_prefill_rows(256,0,false),256);
+        assert_eq!(widened_prefill_rows(8192,full,false),8192);
+    }
+
+    /// Decides: CUDA's grouped prompt experts take MOE_GROUPED_ROW floats a workspace row, so the VRAM of a 400-row batch of the F32 layout holds
+    /// 512 of theirs; a decode pass's sixteen rows keep MOE_ROW, and without them (the F32 GEMMs, HIP) the rows are MOE_ROW as before.
+    #[test]
+    fn grouped_prompt_experts_take_a_narrower_workspace_row() {
+        assert_eq!((MOE_ROW, MOE_GROUPED_ROW), (49_302, 33_702));
+        assert_eq!(prefill_moe_floats(384, false), 384 * MOE_ROW + 65536);
+        assert_eq!(prefill_moe_floats(384, true), 384 * MOE_GROUPED_ROW + 65536);
+        assert_eq!(prefill_moe_floats(8, true), prefill_moe_floats(8, false), "a decode pass's rows keep their layout");
+        assert!(prefill_workspace_bytes(512, true) < prefill_workspace_bytes(400, false));
+        assert!(prefill_moe_floats(2048, true) >= 2048 * BATCH_SCRATCH_ROW, "the other stages' row scratch stays beneath it");
     }
 }
 
