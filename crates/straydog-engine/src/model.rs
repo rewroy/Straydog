@@ -1456,6 +1456,8 @@ pub struct Model {
     /// A layer-order pass whose rows stay on the host moves them beside the compute where it can (STRAYDOG_LAYER_ROWS_OVERLAP=0: waiting for each
     /// copy; [`Model::layer_rows_overlapped`] for a test).
     layer_rows_overlap: bool,
+    /// The widest layer-order batch a pass takes ([`Model::layer_batch_at_most`]; u64::MAX: as wide as fits).
+    layer_batch_most: u64,
     /// The prompt's MTP prologue and layer in one call, the rows staying on the device (STRAYDOG_MTP_PROLOGUE_SPAN=0: through the host).
     mtp_prologue_span: bool,
     /// The last pass's read-ahead buffers being freed on threads of their own ([`crate::layer_bank::Prefetch::let_go`]).
@@ -1805,6 +1807,7 @@ impl Model {
             layer_prefill_forced: std::env::var("STRAYDOG_LAYER_PREFILL").is_ok_and(|v| v == "force"),
             layer_rows_vram: layer_rows_vram_named(std::env::var("STRAYDOG_LAYER_ROWS_VRAM").ok().as_deref()),
             layer_rows_overlap: layer_rows_overlap_named(std::env::var("STRAYDOG_LAYER_ROWS_OVERLAP").ok().as_deref()),
+            layer_batch_most: u64::MAX,
             mtp_prologue_span: layer_rows_overlap_named(std::env::var("STRAYDOG_MTP_PROLOGUE_SPAN").ok().as_deref()),
             bank_freeing: Vec::new(),
             bank_pool: Vec::new(),
@@ -4856,6 +4859,13 @@ impl Model {
         self.layer_rows_overlap = overlapped;
     }
 
+    /// Layer-order passes take batches of at most `rows` rows (u64::MAX: as wide as fits): a test's, to compare two ways of a pass at one
+    /// width, where the room they leave beside the batch differs.
+    #[doc(hidden)]
+    pub fn layer_batch_at_most(&mut self, rows: u64) {
+        self.layer_batch_most = rows;
+    }
+
     /// Whether the prompt's MTP prologue hands its rows to the MTP layer on the device (a test compares the two ways).
     pub fn mtp_prologue_on_device(&mut self, on: bool) {
         self.mtp_prologue_span = on;
@@ -5222,7 +5232,7 @@ impl Model {
         let output: Result<Option<bool>> = (|| {
             // (rows that may move beside the compute keep their ring's room in the batch's choice where they cannot be held whole)
             let ring = self.layer_rows_overlap && crate::gpu::rows_lock_refusal(count as u64 * WIDTH as u64 * 4, self.rows_lockable()).is_none();
-            let Some(rows) = self.group.begin_layer_prefill(bank_bytes, staging, count as u64, ring, self.layer_rows_vram)? else { return Ok(None) };
+            let Some(rows) = self.group.begin_layer_prefill(bank_bytes, staging, count as u64, ring, self.layer_rows_vram, self.layer_batch_most)? else { return Ok(None) };
             self.last_metrics.insert("prefill_order".into(), json!("layer"));
             self.last_metrics.insert("prefill_batch_rows".into(), json!(rows));
             self.last_metrics.insert("prefill_layer_rows".into(), json!(segment));

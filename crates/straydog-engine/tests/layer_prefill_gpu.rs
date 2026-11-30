@@ -88,13 +88,16 @@ fn layer_order_rows_held_in_vram_match_the_host_round_trip() {
 /// A pass's hidden rows that stay on the host and move to and from a ring of two chunk slots in VRAM beside the compute give the host round
 /// trip's logits, token and state, bit for bit (the same kernels, chunks and order of the device stream's work; only where the rows wait
 /// between layers differs). Where the layer-order batch is narrower than the prompt, the ring is fed from the host slot by slot, layer by layer.
+/// The ring's room may narrow its pass's batch (a CUDA build's at 5.5 GiB: 704 rows where the round trip's took 1,024), and a pass's sums
+/// depend on its width: the round trip is held to the ring's width.
 #[test]
 fn layer_order_rows_moved_beside_the_compute_match_the_host_round_trip() {
     let (Some(root), Some(drafter)) = (common::model_env("STRAYDOG_LAYER_MODEL", "the Qwen model bundle directory"),
                                      common::model_env("STRAYDOG_DRAFTER", "the MTP bundle directory")) else { return };
-    let mut runs = Vec::new();
-    for overlapped in [false, true] {
+    let mut runs: Vec<Observed> = Vec::new();
+    for overlapped in [true, false] {
         let (mut model, text) = open(Path::new(&root), Path::new(&drafter), true);
+        model.layer_batch_at_most(runs.first().map_or(u64::MAX, |ring| ring.batch));
         // (on the host either way: the comparison is the two ways of moving them)
         model.layer_rows_in_vram(false);
         model.layer_rows_overlapped(overlapped);
@@ -111,7 +114,7 @@ fn layer_order_rows_moved_beside_the_compute_match_the_host_round_trip() {
             assert!(model.last_metrics["prefill_rows_down_bytes"].as_f64().unwrap() > 0.0);
         }
     }
-    assert!(compare("rows moved beside the compute against the host round trip", &runs[0], &runs[1]));
+    assert!(compare("rows moved beside the compute against the host round trip", &runs[1], &runs[0]));
 }
 
 /// The MTP prologue's rows handed to the MTP layer on the device give the host round trip's logits, token and state (the MTP layer's K/V

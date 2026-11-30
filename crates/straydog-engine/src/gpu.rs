@@ -1741,7 +1741,8 @@ impl Backend {
     /// A refused allocation returns None without advancing any model state; the same cleanup is still required.
     /// Without `staging` the staging slots' VRAM goes to the rows as well: layer order loads its banks through the host mirror and
     /// streams no expert, so only an ordinary pass in it (a segment under [`crate::model`]'s minimum) needs them.
-    pub fn begin_layer_prefill(&mut self, bank_bytes: u64, staging: bool, rows: u64, ring: bool, held: bool) -> Result<Option<u64>> {
+    /// `most`: the widest batch to take (u64::MAX: as wide as fits).
+    pub fn begin_layer_prefill(&mut self, bank_bytes: u64, staging: bool, rows: u64, ring: bool, held: bool, most: u64) -> Result<Option<u64>> {
         if self.slot_stage == 0 || !self.slot_mirror || self.parts != 1 || self.long_prefill.is_some() || bank_bytes == 0 {
             return Ok(None);
         }
@@ -1758,6 +1759,7 @@ impl Backend {
         let (used, budget) = self.budget_memory()?;
         let free = budget.saturating_sub(used) + prefill_workspace_bytes(self.prefill_capacity, self.grouped());
         let Some(capacity) = self.layer_prefill_capacity(bank_bytes, free) else { return Ok(None) };
+        let capacity = capacity.min(most);
         // (the rows' ring kept its room where the rows go to the host: layer_ring_capacity)
         let widest = capacity;
         let capacity = self.layer_ring_capacity(bank_bytes, free, capacity, rows, ring, held);
