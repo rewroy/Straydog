@@ -636,7 +636,7 @@ fn a_lent_region_holds_experts_and_goes_back_to_its_lender() {
     // (no settle here: the lender's work below must wait for the write-backs by itself)
     let lost: Vec<usize> = (0..24).filter(|&expert| !store.in_vram(0, expert) && !store.in_host(0, expert)).collect();
     assert!(lost.is_empty(), "experts in neither VRAM nor the host tier after the reclaim: {lost:?}");
-    let host_only = (0..24).filter(|&expert| store.in_host(0, expert)).count();
+    let host_only = (0..24).filter(|&expert| store.in_host(0, expert) && !store.in_vram(0, expert)).count();
     assert!(host_only >= 6, "{host_only} experts in the host tier alone after six slots went back");
     let before = store.counts();
     let floats = half / 4;

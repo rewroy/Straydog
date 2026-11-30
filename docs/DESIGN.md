@@ -383,7 +383,7 @@ The expert store (`experts.rs`) has three tiers:
     not used otherwise. The 768 MiB is the least automatic margin (512 MiB), the 204 MiB the
     driver counts used that the runtime's free does not show, and 46 MiB for what a session's
     first use of every feature took after the first passes (a 144K-token prompt, an image, a
-    JSON schema, a required tool call, thinking, sampling). `DS41_LEND_SPARE=0` lends nothing.
+    JSON schema, a required tool call, thinking, sampling).
 - **A page-locked host tier.** By default it gets what Straydog's other host memory leaves of 85%
   of host memory (as the server measures it, cgroup limits included).
   - The other host memory is the row cache, 2 GiB for the rest, and the checkpoints.
