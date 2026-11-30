@@ -1349,9 +1349,23 @@ impl Driver {
             Err(message) => Err((format!("Straydog failed to start ({message}); see the server log and restart the server"),
                                  Vec::new())),
         };
+        // (a start that ran past --startup-timeout is made once more: on 2026-11-30 a start hung 165 s in its GPU warm-up and failed, and the
+        // server stayed down until it was started again by hand, where the next start of the same build was ready in 27 s)
+        let mut timed_out_once = false;
         let holders = loop {
             let mut process = match launched {
                 Ok(process) => process,
+                Err((message, holders)) if message.contains(STARTUP_TIMEOUT) && !timed_out_once && !jobs.is_closed() => {
+                    timed_out_once = true;
+                    tracing::warn!("{message}; Straydog starts its worker once more");
+                    self.set(Phase::Loading(json!({"stage": "restarting"})));
+                    released(&holders).await;
+                    launched = match &command {
+                        Ok(command) => self.launch(command.clone()).await,
+                        Err(_) => unreachable!("a worker was launched, so its command was prepared"),
+                    };
+                    continue;
+                }
                 Err((message, holders)) => {
                     self.fail(message);
                     break holders;
