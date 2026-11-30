@@ -407,7 +407,7 @@ IQ2_XXS with DSpark, 2026-10-28):
   uploading 4-5 times the experts actually missed.
 - Computing misses on the CPU did not pay either.
 - A newly filled expert goes in a tenth of a class's slots from the cold end of the LRU order and
-  is promoted by a later pass's use (`STRAYDOG_EXPERT_PROBATION`, thousandths, 100): on a served
+  is promoted by a later pass's use (probation 100 thousandths): on a served
   trace of UD-IQ1_M (two R9700, `--vram 30`, 3.2 M accesses, 2026-11-15) 13% fewer misses than LRU,
   a decode pass 36.96 to 35.61 ms; Belady's optimum there is 58.8% fewer.
 - The router's ranking below its choices does not foretell the next pass well enough to keep those
@@ -417,8 +417,7 @@ IQ2_XXS with DSpark, 2026-10-28):
   scores, 2026-11-16).
 - So capacity is the lever: 10% more slots cut misses by 16%.
 - Each class orders its slots by an LRFU score: every pass that uses an expert adds one to its
-  score, and scores halve every twice the class's slots of uses (`STRAYDOG_EXPERT_LRFU`, the
-  half-life in those units, 2; `=0` keeps the order of the last use, with the probation above). A
+  score, and scores halve every twice the class's slots of uses (half-life 2 in those units). A
   streaming prefill's uses add nothing: it takes nearly every expert of a layer, which made all
   scores alike. The store logs every 2^20 uses of decode and verify passes what VRAM missed beside
   an LRU of the same slots and uses, ARC, LRU-2, LRFU at several half-lives and the optimum, by
@@ -1120,7 +1119,7 @@ for bit. A deliberate numerical change is checked against an F32-GEMM run, then 
     A streamed expert's cost is learned only on layers whose streamed experts all go by DMA (a gathered layer's time is its gathers'
     too), and one batch moves a learned cost by at most half or double: one prompt whose gathers met a cold drive no longer hands the
     next batch to the CPU.
-  - A batch of 1,536 rows or more (`STRAYDOG_PREGATHER_ROWS`) gathers the next layer's experts ahead: when a layer has queued its
+  - A batch of 1,536 rows or more gathers the next layer's experts ahead: when a layer has queued its
     streamed chunks, a thread of the CPU's workers gathers the experts the next layer's slots and tier do not hold, those the last
     batch through it routed to, into a page-locked mirror of their own, and that layer copies them from it by DMA. On by default on
     Windows (`STRAYDOG_PREGATHER=0` turns it off), off elsewhere (`=1` turns it on): on an RTX 5070 Ti at 5.5 GiB (Qwen3.8 UD-IQ1_S) a
@@ -1154,7 +1153,7 @@ for bit. A deliberate numerical change is checked against an F32-GEMM run, then 
     routes to the CPU, and takes 25 ms instead of 29. The CPU's rows (42 MB at 4096 rows) are copied to the host on a stream of their own
     on CUDA: ahead of the GEMMs on the device's stream they held them 2 ms a layer.
   - A partially resident read on two NVIDIA GPUs takes different batches on the two at once (`Model::prefill_overlapped`; a CUDA build,
-    a text prompt, two or more batches between checkpoints; `STRAYDOG_PREFILL_OVERLAP=0` reads them one after the other). The first device runs
+    a text prompt, two or more batches between checkpoints). The first device runs
     a batch's embeddings, PLE layer and layers up to the split on the main thread and returns the batch's rows to the host; a thread of
     its own gives them to the second device (`Backend::prefill_layers` with the rows as input), which runs the rest of the layers and the
     MTP layer's pairs from the rows it returns (`mtp_prompt_pairs`: the pairs and the batches of 512 of `mtp_prompt_batched`) while the first
@@ -1368,7 +1367,7 @@ for bit. A deliberate numerical change is checked against an F32-GEMM run, then 
   q, k, v, decay and beta in LDS a barrier at a time; its sums are explicit FMAs in the order the
   one-block-a-head scan compiled to, the same bits at 1.9x its speed.
 - A partially resident layer's prompt batch on CUDA queues its resident experts' and its shared expert's GEMMs before the host knows the routing
-  (`grouped_expert_prefill`, `STRAYDOG_MOE_EAGER=0` keeps the old order): the device builds their tile list and the groups' first rows from the counts
+  (`grouped_expert_prefill`): the device builds their tile list and the groups' first rows from the counts
   (`moe_device_tiles_cuda`: the groups that have weights, which are the layer's resident experts, the shared expert's tiles its own), the GEMMs run over
   the most tiles there can be and the blocks past the built count leave, and the host reads the counts (and the routes' tail and a CPU share's choices) on
   a stream that waits for an event after the counts alone, not for the GEMMs, then plans the experts beyond the slots (prestaged, streamed, the CPU's)
@@ -1397,7 +1396,7 @@ for bit. A deliberate numerical change is checked against an F32-GEMM run, then 
   the scan was 4.07). A decode step's one token keeps `delta_register_sequence`. The sums cannot be split over lanes without changing the bits
   on CUDA (the split scan of RDNA4, run there, gave a scan of 2.4 ms a layer and a first-logits KL against the token scan of 2.2e-3 at 8K
   and 1.9e-5 at 32K).
-- A read of 16384 new tokens or more (`CHUNKED_SCAN_READ`; `STRAYDOG_DELTA_SCAN=token` keeps the scan above)
+- A read of 16384 new tokens or more (`CHUNKED_SCAN_READ`)
   runs those layers' recurrence in chunks of 16 tokens (`gpu/gated_delta_chunk.hpp`, RDNA4). With g the chunk's
   decay products, its corrections solve a 16 x 16 unit lower-triangular system, (I + L) C = beta v - diag(beta g) M0^T k,
   its outputs are g M0^T q + B C and its state g M0 + K^T diag(e) C, so only the products against the state wait
@@ -1442,7 +1441,7 @@ for bit. A deliberate numerical change is checked against an F32-GEMM run, then 
   prefetched halves the two lanes' version again, 0.37 -> 0.21 ms (that version with its chunk loads left out measured 0.17); and a fully unrolled version failed
   to run (out of memory for its 8 KB of local memory a thread, with VRAM full). Vectorized shared loads in the exact scan changed its bits
   (another contraction of a*b + c*d), so the exact scan keeps its scalar loads. In a read (2 x RTX 4090, Qwen3.8 IQ3_S, the prefill example,
-  chunked against `STRAYDOG_DELTA_SCAN=token`, two runs each, alternated): a 32K read 5.60 -> 5.26 s, a 95K read 15.39 -> 14.62 s, an 8K read
+  chunked against the token-by-token scan, two runs each, alternated): a 32K read 5.60 -> 5.26 s, a 95K read 15.39 -> 14.62 s, an 8K read
   the same bits and time; served (`p2` set, two runs each, alternated, against the same build without the scan): first token of a new 32K prompt
   5.76, 5.71 -> 5.63, 5.36 s, of a 95K prompt 16.39, 16.08 -> 15.17, 15.28 s. First logits against the token-by-token scan's: KL 4.1e-6 (32K)
   and 3.0e-7 (95K), the same top token, where the token scan against itself at batch widths of 1024, 2048 and 3072 differs by 3.9e-6, 2.9e-6 and
@@ -1457,7 +1456,7 @@ for bit. A deliberate numerical change is checked against an F32-GEMM run, then 
   - One layer of 4096 rows, P = 2: RTX 5070 Ti 1.42-1.47 -> 0.95 ms (0.99 with two warps); RTX 3090 2.28 -> 1.87 ms (1.97 with two).
     The scan phase of an RTX 5070 Ti's 32K read: 883 -> 521 ms.
   - Four, eight or sixteen lanes a column stayed slower, shifted too: 1.6-2.1 ms on the RTX 5070 Ti, 2.2-2.8 on the RTX 3090.
-- A read of 16384 new tokens or more (`STRAYDOG_HC=blas` keeps the pair below) runs each HyperConnection's up projection and
+- A read of 16384 new tokens or more runs each HyperConnection's up projection and
   its finish as one kernel (`hc_up_finish`, `gpu/hc_fused.hpp`, RDNA4 with FP16 projections). The pair was hipblasGemmEx for the
   10240 x 320 projection, which wrote its F32 rows (168 MB for a part's 4096 rows), and `hc_finish_hidden`, which read them again with
   the rows' hidden values (168 MB more) and wrote the mixed rows (42 MB): 0.97 ms for 4096 rows on an R9700 (0.35 and 0.62), bound by
@@ -1470,7 +1469,6 @@ for bit. A deliberate numerical change is checked against an F32-GEMM run, then 
   rest is bit for bit the finish's (`gpu/tests/hc_fused_test.cpp` compares the kernel with `hc_finish_hidden` on a plain kernel's
   projection: no bit of 10.5M differs, the injections included), and the error against an F64 sum is the pair's (README, Numerics).
 - On CUDA from sm_80, every prompt batch with FP16 projections takes the same fusion, `hc_up_finish_mma` (`gpu/hc_fused.hpp`).
-  `STRAYDOG_HC_FUSED=0` keeps the pair there; `STRAYDOG_HC=blas` is RDNA4's switch.
   - Its blocks are hc_up_finish's, on mma.sync m16n8k16: 128 weight rows (32 columns of each stream) by 128 tokens, eight warps,
     and K = 320 in five steps of 64 through shared memory.
   - The block's sigmoid(sums) go through shared memory 64 tokens at a time, so the finish reads and writes 16 bytes at a time.
@@ -1531,7 +1529,7 @@ pass or a prompt batch at once, each its part, a half-size Qwen3.8 layer (`QwenH
   submission at the second layer and wait 0.6-0.8 ms); a batch layer by layer, both devices, with no
   host wait until its last span. The shared expert's gate and up run on the device's stream: on the
   side stream every pass of three or four rows took 7.5 ms longer.
-- **The MTP layer** is in parts as well (`STRAYDOG_MTP_PARTS=0` keeps it whole on the second GPU). A
+- **The MTP layer** is in parts as well. A
   draft step queues the prologue (on both: its rows are both devices') and the layer's part on each
   device from two threads, then the head on the second's rows (`sd_draft_queue`, `sd_draft_head`); a
   prompt's pairs run the prologue on both, from the rows each keeps, in pieces of 512 rows into the
@@ -1573,7 +1571,7 @@ pass or a prompt batch at once, each its part, a half-size Qwen3.8 layer (`QwenH
   of the text before it). A draft step reads 40% of the head's rows: the same drafts and 141.5 to
   146.6 tok/s on English at 20K, 127.9 to 132.0 at 60K; on Japanese 125.9 to 126.8 (fewer drafts
   accepted, 73.5 to 69.5%, outweighed by shorter passes). Verification reads the whole head.
-  `STRAYDOG_DRAFT_VOCABULARY=0` drafts over the whole head. A partially resident model on CUDA uses it too
+  A partially resident model on CUDA uses it too
   (its head is split across the two GPUs the same way, and the 34 MB are taken before the expert slots
   are sized): on two RTX 4090 at IQ3_S, 900 tokens of code, a draft step took 2.26 ms of which the head
   1.90 ms of GPU time, and 1.07 ms with the head's 0.72 (50000 rows: 0.72 ms and 0.37); the draft's share of a
@@ -1587,7 +1585,6 @@ pass or a prompt batch at once, each its part, a half-size Qwen3.8 layer (`QwenH
   5.84 s, 60K 16.3 to 16.7 s. Served at real use, a pass of 1 / 2 / 3 / 4 rows at 20K 14.40 / 17.96 /
   20.25 / 22.48 to 12.95 / 16.07 / 19.26 / 21.45 ms, at 60K 14.87 / 18.06 / 21.57 / 23.60 to 13.91 /
   17.28 / 20.98 / 23.15; the first token at 20K 5.67 to 5.43 s, at 60K 15.6 to 16.7 s.
-  `STRAYDOG_PARTS=0` keeps the layers whole.
 - **What did not pay:** every routed expert's half of its width on each GPU (both run every route, so
   neither waits for the other's share; a pass 0.3 ms shorter, but a prompt's 320-wide grouped tiles ran
   6% longer, and its first logits moved from F32, KL 4.4e-2 at 600 tokens: a fault in the prompt's
@@ -1629,7 +1626,7 @@ pass or a prompt batch at once, each its part, a half-size Qwen3.8 layer (`QwenH
 
 **Decode.** A pass runs a token and its MTP drafts as the rows of one verification through every
 layer (§6.2).
-- **Placement of a pass** with the layers whole (`STRAYDOG_PARTS=0`). The first GPU owns the
+- **Placement of a pass** when layers are whole (non-parted placement). The first GPU owns the
   layers up to the 25th, the second the rest, the head and the MTP layer. A layer's routed experts
   are split in halves between the GPUs, so the one that does not own the layer computes its half of
   the experts and otherwise waits: a third of each GPU's pass is spent in the kernels that wait for
@@ -1709,7 +1706,6 @@ layer (§6.2).
   each 32 values' scale max |x| / 127. A decode pass reads half their bytes (plain decode
   64.5 to 67.3 tok/s; a 1-row pass 16.8 to 16.2 ms at 20K, a 4-row one 27.2 to 26.5 ms), greedy
   tokens part from the F32 run about as early as before, and 0.6 GB of VRAM comes free.
-  `STRAYDOG_HC_Q8=0` keeps them BF16.
 - **The decode head in one wait.** A plain decode step's head was the HyperConnection mix (a launch, a wait and the mixed row
   copied to the host), then the projection (the row copied back, a launch, a wait, and 248320 logits into a vector the host zeroed,
   scanned for non-finite values and copied again): 1.11 ms a token on an RTX 5070 Ti, of which the Q6_K head's GEMV is 0.63 (521 MB
@@ -1732,7 +1728,7 @@ layer (§6.2).
   takes `DERIVED_BATCH` (0) as the batch to derive and narrow, any other as asked, which is tried at
   its rows with the K/V in VRAM, then in host memory at the rows halved to 1024 (as before 4096 was the
   default; the `one-gpu-partial` golden's 4096 on a 24 GiB card stays 4096).
-- **A long read's wider batches.** A read of `WIDE_READ_TOKENS` (8192; `STRAYDOG_PREFILL_WIDE_FROM`) new tokens or more is read in batches of up to
+- **A long read's wider batches.** A read of `WIDE_READ_TOKENS` (8192) new tokens or more is read in batches of up to
   `Model::wide_batch_size` rows when the batch was derived, the layers are in parts (§8 above) and the VRAM left holds the
   workspaces of more (`wide_placement`; the ready line says the rows, or what they lack, and the request line the batches it
   ran in; `STRAYDOG_PREFILL_WIDE=off` or N rows). What a batch pays once, whatever its rows, is the FP16 expansion of every
