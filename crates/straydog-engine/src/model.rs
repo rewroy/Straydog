@@ -572,51 +572,10 @@ fn decode_steps(phases: &BTreeMap<&'static str, f64>, generated: f64) -> BTreeMa
     steps
 }
 
-/// STRAYDOG_FRONT_CHAIN: 0 keeps a partially resident verification's first layer and PLE layer going through the host; `check` chains
-/// them and also runs the PLE layer again as the host path does, counting the floats that differ (reported with the row proofs).
-fn front_chain_mode() -> Option<&'static str> {
-    static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    MODE.get_or_init(|| std::env::var("STRAYDOG_FRONT_CHAIN").ok()).as_deref()
-}
-
 /// The longest prompt batch a partially resident model reads as passes of PROMPT_ROWS rows, as its decoding verifies, rather than as a
-/// batch: [`PARTIAL_PROMPT_PASSES`] where the passes run on two devices at once (`overlapped`), none elsewhere (every batch of two rows or
-/// more is a batch); STRAYDOG_PROMPT_PASSES (development) names it for both. A batch's expert kernels expand each expert its rows touch,
-/// which for a few rows is most of the bank for a handful of routes.
+/// batch: [`PARTIAL_PROMPT_PASSES`] where the passes run on two devices at once (`overlapped`), none elsewhere.
 fn prompt_passes(overlapped: bool) -> usize {
-    static ROWS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    ROWS.get_or_init(|| std::env::var("STRAYDOG_PROMPT_PASSES").ok().and_then(|rows| rows.parse().ok()))
-        .unwrap_or(if overlapped { PARTIAL_PROMPT_PASSES } else { 0 })
-}
-
-/// STRAYDOG_PROMPT_PASSES_OVERLAP=0 (development): a prompt batch's passes run through the two devices one after the other, where the two
-/// would take different passes at once ([`Model::prefill_passes_overlapped`]): the comparison's other side.
-fn prompt_passes_overlapped() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("STRAYDOG_PROMPT_PASSES_OVERLAP").map_or(true, |value| value.trim() != "0"))
-}
-
-/// A prompt of at most this many new tokens re-picks the expert slots from its routes without waiting for the swaps' copies: the experts on
-/// their way are the CPU's or staged until they land. [`REFRESH_AHEAD_PROMPT`]; STRAYDOG_PROMPT_REFRESH_AHEAD (development) names
-/// another length, 0 none.
-fn prompt_refresh_ahead() -> usize {
-    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *ROWS.get_or_init(|| std::env::var("STRAYDOG_PROMPT_REFRESH_AHEAD").ok().and_then(|rows| rows.parse().ok())
-        .unwrap_or(REFRESH_AHEAD_PROMPT))
-}
-
-/// STRAYDOG_DRAFTER_RESIDENT=1 (development): a partially resident model's MTP layer holds its whole bank in VRAM.
-fn drafter_pinned() -> bool {
-    static PINNED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *PINNED.get_or_init(|| std::env::var("STRAYDOG_DRAFTER_RESIDENT").is_ok_and(|value| value == "1"))
-}
-
-fn front_chain_wanted() -> bool {
-    front_chain_mode() != Some("0")
-}
-
-fn front_chain_checked() -> bool {
-    front_chain_mode() == Some("check")
+    if overlapped { PARTIAL_PROMPT_PASSES } else { 0 }
 }
 
 /// [`Model::partial_drawn_cut`] of the draft at position `at` (1 the first) from the running means of a pass's seconds by rows (0: none yet).
@@ -781,17 +740,6 @@ fn rows_overlap_after_span(chunks: usize, computed: usize) -> Option<usize> {
     (computed + 2 < chunks).then_some(computed + 2)
 }
 
-/// STRAYDOG_HC=blas: every read keeps its HyperConnections' up projection (hipblasGemmEx) and finish as two kernels (anything else: one kernel
-/// from [`CHUNKED_SCAN_READ`] new tokens, gpu/hc_fused.hpp).
-fn hc_fused_from_named(value: Option<&str>) -> usize {
-    if value.is_some_and(|value| value.trim() == "blas") { usize::MAX } else { CHUNKED_SCAN_READ }
-}
-
-/// STRAYDOG_DELTA_SCAN=token: every read scans its DeltaNet layers token by token (anything else: in chunks from [`CHUNKED_SCAN_READ`] new tokens).
-fn chunked_scan_from_named(value: Option<&str>) -> usize {
-    if value.is_some_and(|value| value.trim() == "token") { usize::MAX } else { CHUNKED_SCAN_READ }
-}
-
 fn layer_prefill_rows_named(value: Option<&str>, memory: u64) -> usize {
     let default = layer_prefill_rows_for(memory);
     match value.map(|value| value.trim().replace('_', "").parse::<usize>()) {
@@ -856,14 +804,9 @@ fn layer_prefill_chunks(begin: usize, end: usize, batch: usize) -> Vec<(usize, u
     chunks
 }
 
-/// STRAYDOG_PREFILL_OVERLAP: 0 reads a partially resident prompt through the two devices one after the other (the comparison's other side);
-/// anything else, or unset, lets them take different batches at once ([`Model::prefill_overlapped`]; a CUDA build).
-fn prefill_overlap_named(value: Option<&str>) -> bool {
-    value.is_none_or(|value| value.trim() != "0")
-}
-
+/// Whether two CUDA devices overlap partially resident prompt batches ([`Model::prefill_overlapped`]).
 fn prefill_overlap() -> bool {
-    cfg!(feature = "cuda") && prefill_overlap_named(std::env::var("STRAYDOG_PREFILL_OVERLAP").ok().as_deref())
+    cfg!(feature = "cuda")
 }
 
 /// The batches `position..stop` of a read in batches of `batch` rows that two devices can take at once: all of them but a last of one row,
@@ -1749,8 +1692,8 @@ impl Model {
             bank_freeing: Vec::new(),
             bank_pool: Vec::new(),
             kept_rows: None,
-            chunked_scan_from: chunked_scan_from_named(std::env::var("STRAYDOG_DELTA_SCAN").ok().as_deref()),
-            hc_fused_from: hc_fused_from_named(std::env::var("STRAYDOG_HC").ok().as_deref()),
+            chunked_scan_from: CHUNKED_SCAN_READ,
+            hc_fused_from: CHUNKED_SCAN_READ,
             layer_prefill_restore_failure: None,
             recovery_failure: None,
             host_kv: host,
@@ -1767,7 +1710,7 @@ impl Model {
             tiers: Vec::new(),
             tier_chosen: None,
             tier_left: (0, 0),
-            capture: std::env::var("STRAYDOG_CAPTURE").map_or(true, |value| value.trim() != "0"),
+            capture: true,
             checkpoints: IndexMap::new(),
             recoverable: (0, Vec::new()),
             mark_at: usize::MAX,
@@ -1909,9 +1852,7 @@ impl Model {
             crate::host::commit_note("banks planned");
             // A draft's vocabulary (DRAFT_ROWS) on CUDA as well: the head's split across the two GPUs is the same, and it takes its rows' room
             // before the slots take the rest (34 MB: 17 slots of 17855).
-            if drafting && model.weights.drafter && cfg!(feature = "cuda")
-                && std::env::var("STRAYDOG_DRAFT_VOCABULARY").map_or(true, |value| value != "0")
-            {
+            if drafting && model.weights.drafter && cfg!(feature = "cuda") {
                 model.draft_vocabulary = model.group.draft_vocabulary(&head, DRAFT_ROWS, &[], true)?;
             }
             let slots = model.group.create_expert_slots()?;
@@ -1931,9 +1872,7 @@ impl Model {
             two_drafts = cfg!(feature = "hip") && slots as f64 >= TWO_DRAFTS_START * experts as f64;
             crate::host::commit_note("expert slots");
         }
-        if drafting && model.resident && model.weights.drafter
-            && std::env::var("STRAYDOG_DRAFT_VOCABULARY").map_or(true, |value| value != "0")
-        {
+        if drafting && model.resident && model.weights.drafter {
             model.draft_vocabulary = model.group.draft_vocabulary(&head, DRAFT_ROWS, &[], true)?;
         }
         // The K/V stages take the VRAM left after the decoder, any expert slots and a draft's vocabulary.
@@ -2363,15 +2302,7 @@ impl Model {
             self.group.register_hybrid_moe(&prefix, &operands, banks, 512, *kinds)?;
         }
         if self.weights.drafter {
-            // (development: STRAYDOG_DRAFTER_RESIDENT=1 pins the MTP layer's whole bank, as a fully resident model does, where it is a
-            // partially resident layer by default. A drafting step then has no CPU route and no host step in its layer: on two RTX 3090 a
-            // step's GPU work is 0.6 ms of its 1.05 ms. The bank is 0.6 GB of the slots' VRAM at Q2_0.)
-            if drafter_pinned() {
-                self.register_resident_layer(48)?;
-                eprintln!("Straydog MTP layer: its whole bank is pinned (STRAYDOG_DRAFTER_RESIDENT=1)");
-            } else {
-                self.register_hybrid_drafter()?;
-            }
+            self.register_hybrid_drafter()?;
         }
         // The head and its mixing are not decoder-layer operands; keep them resident too.
         let head: Vec<Operand<'static>> = unsafe {
@@ -2411,8 +2342,7 @@ impl Model {
         if prior.total() > 0 {
             for layer in 0..ROUTED_LAYERS {
                 let rates = prior.rates(layer);
-                // (the MTP layer with its whole bank pinned has no slots to rank)
-                if rates.iter().any(|&rate| rate > 0.0) && !(layer == 48 && drafter_pinned()) {
+                if rates.iter().any(|&rate| rate > 0.0) {
                     self.group.seed_scores(layer, &rates)?;
                 }
             }
@@ -5560,15 +5490,10 @@ impl Model {
         Ok(true)
     }
 
-    /// The end of a long prefill: where the reply's re-pick does not wait for its copies ([`prompt_refresh_ahead`] above 0), the slot pool
-    /// comes back empty and that re-pick fills it while the reply begins; with STRAYDOG_PROMPT_REFRESH_AHEAD=0 it is refilled here, waited for.
+    /// The end of a long prefill: the slot pool comes back empty and the reply's re-pick fills it while the reply begins.
     fn end_long_prefill(&mut self) -> Result<()> {
-        if prompt_refresh_ahead() > 0 {
-            self.slots_refill_ahead = true;
-            self.group.end_long_prefill_empty()
-        } else {
-            self.group.end_long_prefill()
-        }
+        self.slots_refill_ahead = true;
+        self.group.end_long_prefill_empty()
     }
 
     /// `ahead`: into the half the computing layer does not use, pointed at by [`Group::commit_layer_bank`] at the layer's turn.
@@ -6037,7 +5962,7 @@ impl Model {
     fn prompt_passes_overlap(&self) -> bool {
         self.partial && self.cpu_second.is_some() && self.group.backends.len() == 2 && !self.group.parts() && self.images.is_empty()
             && self.rope_delta == 0 && !self.rope_table && self.warm_stop.is_none() && !self.deferred
-            && self.group.split().is_some_and(|split| split >= 2) && prompt_passes_overlapped()
+            && self.group.split().is_some_and(|split| split >= 2)
     }
 
     /// [`Model::prefill_verified`] with the two devices on different passes at once: the first device runs a pass's layers up to the split and
@@ -6131,13 +6056,9 @@ impl Model {
         Ok(embeddings)
     }
 
-    /// Whether a verification's first layer and its PLE layer follow each other on the device (see [`Group::front_chained`]): a fully resident
-    /// model's, and a partially resident one's, where the first layer's hybrid handshake ends in a wait and nothing is read back or uploaded
-    /// between the layers. `STRAYDOG_FRONT_CHAIN=0` keeps the rows going through the host there. On HIP too (11-24, an R9700 at --vram 5.5,
-    /// Qwen3.8 UD-IQ1_S, MTP drafts): `check` found 0 floats differing in 100 passes, the PLE layer 0.20 -> 0.04 ms a pass and the first layer
-    /// 0.62 -> 0.59.
+    /// Whether a verification's first layer and its PLE layer follow each other on the device (see [`Group::front_chained`]).
     fn front_chained(&self) -> bool {
-        self.group.front_chained() && (!self.partial || front_chain_wanted())
+        self.group.front_chained()
     }
 
     /// The rows through the first layer, the PLE layer and the spans. With `keep`, a partially resident model's rows may stay on the device
@@ -6161,7 +6082,7 @@ impl Model {
             self.phase("verify: first layer", &mut clock);
             let embeddings = self.ple_embeddings(tokens)?;
             self.phase("verify: PLE rows wait", &mut clock);
-            if self.partial && !front_chain_checked() {
+            if self.partial {
                 self.with_operands(Model::ple_operands, |group, operands| group.ple_front_queue("blk.1.", &embeddings, operands))?;
                 self.phase("verify: PLE layer", &mut clock);
                 (Vec::new(), embeddings, None)
@@ -6169,24 +6090,8 @@ impl Model {
                 let (first, hidden) = self.with_operands(Model::ple_operands, |group, operands| {
                     group.ple_front("blk.1.", &embeddings, operands)
                 })?;
-                if self.partial {
-                    // The check: the PLE state back to its snapshot and the layer again as the rows through the host take it.
-                    self.group.copy_state("@ple:blk.1.", "@ple-snapshot:blk.1.", "blk.1.")?;
-                    let again = self.with_operands(Model::ple_operands, |group, operands| {
-                        group.ple_rows("blk.1.", &first, &embeddings, operands)
-                    })?;
-                    let differing = hidden.iter().zip(&again).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
-                    static PROOF: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
-                    let mut proof = PROOF.lock().unwrap();
-                    proof.0 += differing as u64;
-                    proof.1 += 1;
-                    if proof.1 % 100 == 0 {
-                        eprintln!("Straydog row proofs: first layer chain: {} floats differ in {} passes", proof.0, proof.1);
-                    }
-                }
                 self.phase("verify: PLE layer", &mut clock);
-                // (a partially resident model's first span continues from the workspace either way)
-                (first, embeddings, if self.partial { None } else { Some(hidden) })
+                (first, embeddings, Some(hidden))
             }
         } else {
             let first = self.group.verify_span(0, 1, &hidden, position)?;
@@ -6962,7 +6867,7 @@ impl Model {
                 // (a long prefill gave the pool back empty: its whole refill is asked for and lands while the reply begins)
                 let (slots, _) = self.group.slots()?;
                 self.group.refresh_ahead(slots.max(1))?;
-            } else if tokens.len() - reused <= prompt_refresh_ahead() {
+            } else if tokens.len() - reused <= REFRESH_AHEAD_PROMPT {
                 // (a short prompt's swaps are asked for and land while the reply begins: the first token does not wait for their copies)
                 self.group.refresh_ahead(2048)?;
             } else {
@@ -7334,10 +7239,8 @@ const WIDE_ROWS: [usize; 1] = [8192];
 /// 4096-row batches, whose halves of 2048 rows let no exchange run beside the work; from 8192 (UD-IQ1_M on two R9700, two runs each)
 /// 8,192 tokens 2.66/2.58 -> 2.56/2.52 s, 10,000 1.83/1.84 -> 1.80/1.81, 12,000 2.15/2.16 -> 2.14/2.14, 14,000 2.52/2.54 -> 2.47/2.48.
 pub const WIDE_READ_TOKENS: usize = 8_192;
-/// [`WIDE_READ_TOKENS`], or STRAYDOG_PREFILL_WIDE_FROM (development) in its place.
 pub fn wide_read_tokens() -> usize {
-    static TOKENS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *TOKENS.get_or_init(|| std::env::var("STRAYDOG_PREFILL_WIDE_FROM").ok().and_then(|value| value.parse().ok()).unwrap_or(WIDE_READ_TOKENS))
+    WIDE_READ_TOKENS
 }
 /// [`Settings::prefill_batch_size`] when the batch is not given: derived from the GPU budgets.
 pub const DERIVED_BATCH: usize = 0;
@@ -7695,7 +7598,7 @@ mod placement_candidate_tests {
 
 #[cfg(test)]
 mod overlap_tests {
-    use super::{overlap_batches, overlap_segment, overlap_split_ok, overlap_stopped, prefill_overlap_named};
+    use super::{overlap_batches, overlap_segment, overlap_split_ok, overlap_stopped};
 
     /// Decides: which batches of a segment two devices take at once. All of them in batches of the given rows, but a last of one row, which is
     /// the decode path's, and a segment of one batch is nothing to overlap.
@@ -7756,16 +7659,6 @@ mod overlap_tests {
         assert!(!overlap_split_ok(Some(1)));
         assert!(overlap_split_ok(Some(2)));
         assert!(overlap_split_ok(Some(26)));
-    }
-
-    /// Decides: STRAYDOG_PREFILL_OVERLAP=0 turns the overlap off; unset, empty or any other text leaves it on.
-    #[test]
-    fn the_switch_is_off_only_at_zero() {
-        assert!(prefill_overlap_named(None));
-        assert!(prefill_overlap_named(Some("1")));
-        assert!(prefill_overlap_named(Some("")));
-        assert!(!prefill_overlap_named(Some("0")));
-        assert!(!prefill_overlap_named(Some(" 0 ")));
     }
 }
 
@@ -8173,27 +8066,6 @@ mod layer_prefill_tests {
         let held = registered.read(9);
         assert!(passed_by && held.is_none());
         assert_eq!(bank_source(false, held.is_some(), true), BankSource::ReadNow);
-    }
-
-    /// Decides: reads of 16384 new tokens or more scan their DeltaNet layers in chunks, shorter ones (the pinned tests' prompts) token by token as
-    /// they did, and STRAYDOG_DELTA_SCAN=token keeps every read on the token-by-token scan.
-    #[test]
-    fn long_reads_scan_in_chunks_unless_the_variable_says_token() {
-        use super::{chunked_scan_from_named, CHUNKED_SCAN_READ};
-        assert_eq!(chunked_scan_from_named(None), CHUNKED_SCAN_READ);
-        assert_eq!(chunked_scan_from_named(Some("chunks")), CHUNKED_SCAN_READ);
-        assert_eq!(chunked_scan_from_named(Some(" token ")), usize::MAX);
-        assert!(CHUNKED_SCAN_READ > 8192 && CHUNKED_SCAN_READ <= 16_384);
-    }
-
-    /// Decides: reads of 16384 new tokens or more run the HyperConnections' up projection and finish as one kernel, shorter ones keep the pair
-    /// (the pinned tests' prompts keep their bits), and STRAYDOG_HC=blas keeps every read on the pair.
-    #[test]
-    fn long_reads_fuse_the_hyperconnection_unless_the_variable_says_blas() {
-        use super::{hc_fused_from_named, CHUNKED_SCAN_READ};
-        assert_eq!(hc_fused_from_named(None), CHUNKED_SCAN_READ);
-        assert_eq!(hc_fused_from_named(Some("fused")), CHUNKED_SCAN_READ);
-        assert_eq!(hc_fused_from_named(Some(" blas ")), usize::MAX);
     }
 
     /// Decides: a K/V starts at 32768 positions (the context if that is smaller), at STRAYDOG_KV_START's in whole thousands of them, and at the whole

@@ -945,29 +945,11 @@ struct Class {
 }
 
 /// How deep from the cold end of a class's LRU order a newly filled expert goes in, in thousandths of the class's slots (0: as just
-/// used; see `DeviceExperts::settle_touches`): `STRAYDOG_EXPERT_PROBATION`, 100 where it is not set, or what [`set_probation`] set.
-static PROBATION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+/// used; see `DeviceExperts::settle_touches`): 100 by default, or what [`set_probation`] set.
+static PROBATION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(100);
 
 fn probation() -> usize {
-    use std::sync::atomic::Ordering::Relaxed;
-    match PROBATION.load(Relaxed) {
-        usize::MAX => {
-            let depth = std::env::var("STRAYDOG_EXPERT_PROBATION").ok().and_then(|value| value.parse().ok()).map_or(100, |value: usize| value.min(1000));
-            PROBATION.store(depth, Relaxed);
-            depth
-        }
-        depth => depth,
-    }
-}
-
-/// Development: the probation's depth from here on, for a comparison of depths in one process (ds41_quality --probation).
-/// The LRFU half-life a store orders its VRAM slots by, in times a class's slots of uses: [`LRFU_HALF_LIFE`], or
-/// STRAYDOG_EXPERT_LRFU=H; =0 orders them by the last use (with probation).
-fn lrfu_half_life() -> Option<f64> {
-    match std::env::var("STRAYDOG_EXPERT_LRFU") {
-        Ok(value) => value.parse::<f64>().ok().filter(|&times| times > 0.0),
-        Err(_) => Some(LRFU_HALF_LIFE),
-    }
+    PROBATION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The default LRFU half-life (times a class's slots of uses). Served on 2 x R9700 (UD-IQ2_XXS, Dogmind agent turns to 120K
@@ -1228,7 +1210,7 @@ impl DeviceExperts {
             stream_layer: 0,
             pass_clock: 0,
             heads_first: std::env::var("DS41_HEADS_FIRST").map_or(true, |value| value != "0"),
-            spare_copies: std::env::var("STRAYDOG_EXPERT_COPIES").map_or(true, |value| value != "oldest"),
+            spare_copies: true,
             probation: None,
             tails: Vec::new(),
             unfilled: VecDeque::new(),
@@ -1237,7 +1219,7 @@ impl DeviceExperts {
             done_tx, done_rx, clock: 0, in_use: Vec::new(), touched: Vec::new(), requested: Vec::new(), speculative: HashMap::new(), reading: 0,
             counts: Counts::default(), settled: false, vram_changes: 0, lent: Vec::new(), regions: 0, rest: Vec::new(),
             uses: HashMap::new(), warm_ranks: HashMap::new(), warm_origin: None, reuse: None,
-            lrfu: lrfu_half_life().map(|times| Lrfu { times, scores: HashMap::new(), uses: vec![0; distinct.len()] }),
+            lrfu: Some(Lrfu { times: LRFU_HALF_LIFE, scores: HashMap::new(), uses: vec![0; distinct.len()] }),
         })
     }
 
@@ -1893,8 +1875,8 @@ impl DeviceExperts {
     /// 4.1%; 2Q and ARC with their histories 0.5% to 1.8%; least use count among the coldest more misses; the optimum 58.8% fewer).
     /// Which experts are computed does not change, nor a logit. `STRAYDOG_EXPERT_PROBATION=0` keeps plain LRU order.
     fn settle_touches(&mut self) {
-        // (LRFU keeps a new expert's place by its score: no probation unless asked)
-        let probation = self.probation.unwrap_or_else(|| if self.lrfu.is_some() && std::env::var_os("STRAYDOG_EXPERT_PROBATION").is_none() { 0 } else { probation() });
+        // (LRFU keeps a new expert's place by its score: no probation unless explicitly set)
+        let probation = self.probation.unwrap_or_else(|| if self.lrfu.is_some() { 0 } else { probation() });
         let mut depth: Vec<Option<Option<u64>>> = vec![None; self.classes.len()];
         let mut raised: Vec<usize> = Vec::new();
         for (slot, mut used) in std::mem::take(&mut self.touched) {

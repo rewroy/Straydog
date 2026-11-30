@@ -41,13 +41,6 @@ const CUDA_OTHER_TOKENS: u64 = 48;
 /// The one confirmation wait after the first valid CUDA round loses.
 const CUDA_CONFIRM_TOKENS: u64 = 256;
 
-fn confirmation_tokens_named(value: Option<&str>) -> u64 {
-    match value.and_then(|value| value.trim().parse::<u64>().ok()) {
-        Some(0) => INTERVAL,
-        Some(tokens @ 1..=INTERVAL) => tokens,
-        _ => CUDA_CONFIRM_TOKENS,
-    }
-}
 /// How many standard errors of the difference of two windows' means that saving must exceed.
 pub const CONFIDENCE: f64 = 2.0;
 
@@ -208,8 +201,7 @@ impl Tuner {
     /// standard-error threshold, in two complete rounds. The second round's smallest
     /// qualified level wins, irrespective of the candidates' speed ranking.
     pub fn new_cuda(levels: Vec<u32>, level: u32) -> Tuner {
-        let confirmation_tokens = confirmation_tokens_named(std::env::var("STRAYDOG_ASSIST_CONFIRM_INTERVAL").ok().as_deref());
-        Self::new_cuda_with_confirm_tokens(levels, level, confirmation_tokens)
+        Self::new_cuda_with_confirm_tokens(levels, level, CUDA_CONFIRM_TOKENS)
     }
 
     fn new_cuda_with_confirm_tokens(levels: Vec<u32>, level: u32, confirmation_tokens: u64) -> Tuner {
@@ -1362,19 +1354,9 @@ mod initial_confirmation_tests {
     }
 
     #[test]
-    fn confirmation_setting_defaults_bounds_and_disabled_baseline() {
-        for (value, expected) in [(None, 256), (Some("256"), 256), (Some("512"), 512),
-            (Some("0"), 2048), (Some("2048"), 2048), (Some("1"), 1), (Some(" 512 "), 512),
-            (Some("2049"), 256), (Some("-1"), 256), (Some(""), 256), (Some("junk"), 256),
-            (Some("18446744073709551616"), 256)] {
-            assert_eq!(confirmation_tokens_named(value), expected, "{value:?}");
-        }
-    }
-
-    #[test]
     fn only_the_first_confirmation_wait_uses_256_512_or_disabled_2048() {
-        for (setting, interval) in [("256", 256), ("512", 512), ("0", 2048), ("2048", 2048)] {
-            let mut tuner = tuner(confirmation_tokens_named(Some(setting)));
+        for interval in [256, 512, 2048] {
+            let mut tuner = tuner(interval);
             tuner.request();
             assert_eq!(finish(&mut tuner, true).chosen, 0);
             assert_eq!((tuner.since, tuner.next_interval, tuner.pending), (0, interval, Some(0)));

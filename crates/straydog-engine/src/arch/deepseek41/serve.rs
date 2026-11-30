@@ -84,11 +84,8 @@ const CHECKPOINT_STEP: usize = 8 << 20;
 const HOST_FLOOR: u64 = 3 << 30;
 const HOST_MARGIN: u64 = 4 << 30;
 
-/// [`HOST_FLOOR`], or STRAYDOG_HOST_FLOOR GiB (for a check on the served path: a floor above the machine's memory gives the tier back at
-/// once).
 fn host_floor() -> u64 {
-    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *FLOOR.get_or_init(|| std::env::var("STRAYDOG_HOST_FLOOR").ok().and_then(|value| value.trim().parse::<u64>().ok()).map_or(HOST_FLOOR, |gib| gib << 30))
+    HOST_FLOOR
 }
 
 /// The engines of consecutive layer ranges (one, or one per device).

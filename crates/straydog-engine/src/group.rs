@@ -125,9 +125,8 @@ impl Group {
 
     /// Split every layer across the two devices (gpu/qwen_parts.hpp): both run each layer, each its half of the heads and
     /// routed experts. Under expert parallelism of two RDNA4 GPUs that write each other's VRAM; before anything is placed.
-    /// `STRAYDOG_PARTS=0` keeps the layers whole, `STRAYDOG_MTP_PARTS=0` the MTP layer (on the second device).
     pub fn enable_parts(&mut self) -> Result<bool> {
-        if !self.expert_parallel()? || std::env::var("STRAYDOG_PARTS").is_ok_and(|value| value == "0") {
+        if !self.expert_parallel()? {
             return Ok(false);
         }
         for part in 0..self.backends.len() {
@@ -138,12 +137,12 @@ impl Group {
             }
         }
         self.parts = true;
-        self.mtp_parts = std::env::var("STRAYDOG_MTP_PARTS").map_or(true, |value| value != "0");
+        self.mtp_parts = true;
         for backend in &mut self.backends {
-            backend.mtp_parts = self.mtp_parts;
+            backend.mtp_parts = true;
         }
         // (each device then keeps a deferred prompt's MTP rows: both run its pairs)
-        self.backends[0].keeps_mtp_rows = self.mtp_parts;
+        self.backends[0].keeps_mtp_rows = true;
         Ok(true)
     }
 
