@@ -4126,6 +4126,11 @@ int sd_capture_at(void* handle, uint64_t row, void* const* states, uint64_t coun
         if (found == value.checkpoints.end() || !states || !count || count > 4096)
             throw std::runtime_error("invalid Straydog capture");
         Device::Capture capture{size_t(row), static_cast<uint8_t*>(buffer), {}};
+#if !defined(__HIPCC__)
+        void* view = nullptr;
+        if (hipHostGetDevicePointer(&view, buffer, 0) == hipSuccess) capture.view = static_cast<uint8_t*>(view);
+        else (void)hipGetLastError();   // (clear the failed lookup: the states go by copies)
+#endif
         size_t total = 0;
         for (uint64_t i = 0; i < count; ++i) {
             const auto state = value.allocations.find(states[i]);
