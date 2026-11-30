@@ -1,0 +1,371 @@
+use super::*;
+
+#[cfg(test)]
+mod kv_format_tests {
+    use super::*;
+
+    /// Decides: the rows' sizes. Q8_0's row is 272 bytes, a multiple of 16 (the 16-byte pieces the kernels read and copy), a
+    /// position of a whole layer 1,088 bytes against FP16's 2,048, and Qwen3.8's 262,144-position K/V of thirteen layers 3.45 GiB
+    /// against 6.5. FP16 keeps the rows the K/V had (128 floats); STRAYDOG_KV=f16 selects it and anything else Q8_0.
+    #[test]
+    fn rows_are_sized_for_their_format() {
+        assert_eq!((KvFormat::F16.row_bytes(), KvFormat::F16.row_floats()), (512, KV_ROW_FLOATS_F16));
+        assert_eq!((KvFormat::Q8.row_bytes(), KvFormat::Q8.row_floats()), (272, 68));
+        assert_eq!(KvFormat::Q8.row_bytes() % 16, 0);
+        assert_eq!(4 * KvFormat::Q8.row_bytes(), 1088);
+        assert_eq!(13 * 262_144 * 4 * KvFormat::F16.row_bytes(), 13 << 29);
+        let q8 = 13 * 262_144 * 4 * KvFormat::Q8.row_bytes();
+        assert_eq!(q8, 3_707_764_736);
+        assert_eq!(format!("{:.2}", q8 as f64 / (1u64 << 30) as f64), "3.45");
+        assert_eq!(KvFormat::named(Some("f16")), KvFormat::F16);
+        assert_eq!(KvFormat::named(Some("fp16")), KvFormat::F16);
+        assert_eq!(KvFormat::named(None), KvFormat::Q8);
+        assert_eq!(KvFormat::named(Some("q8")), KvFormat::Q8);
+    }
+
+    fn row(seed: u32, magnitude: f32) -> [f32; 256] {
+        let mut state = seed.wrapping_mul(2_654_435_761).max(1);
+        std::array::from_fn(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state as f32 / u32::MAX as f32 * 2.0 - 1.0) * magnitude
+        })
+    }
+
+    /// Decides: the layout. The int8 of column c is byte c; the eight F16 scales follow at 256 + 2 * block, little-endian; a
+    /// block's largest magnitude is held as ±127 times its scale.
+    #[test]
+    fn a_q8_row_holds_its_values_then_its_scales() {
+        let mut values = [0f32; 256];
+        for (column, value) in values.iter_mut().enumerate() {
+            *value = (column as f32 - 128.0) / 16.0;
+        }
+        let packed = kv_q8_row(&values);
+        for block in 0..8 {
+            let part = &values[block * 32..block * 32 + 32];
+            let top = part.iter().fold(0f32, |top, value| top.max(value.abs()));
+            let scale = u16::from_le_bytes([packed[256 + 2 * block], packed[257 + 2 * block]]);
+            assert_eq!(scale, formats::f32_to_f16(top / 127.0), "block {block}'s scale");
+            let largest = (0..32).map(|at| block * 32 + at).max_by(|a, b| values[*a].abs().total_cmp(&values[*b].abs())).unwrap();
+            assert_eq!((packed[largest] as i8).unsigned_abs(), 127, "block {block}'s largest value");
+            assert_eq!((packed[largest] as i8) < 0, values[largest] < 0.0);
+        }
+        assert_eq!(packed[128] as i8, 0, "the zero at column 128");
+    }
+
+    /// Decides: the round trip. Every value comes back within half its block's scale (and the F16 scale's own rounding), a block
+    /// that is all zero comes back zero with a zero scale, and a large value in one block leaves the others' precision alone.
+    #[test]
+    fn q8_rows_come_back_within_half_a_scale() {
+        for seed in 1..200 {
+            let magnitude = [1e-3f32, 0.1, 1.0, 30.0, 600.0][seed as usize % 5];
+            let values = row(seed, magnitude);
+            let packed = kv_q8_row(&values);
+            let back = kv_q8_values(&packed);
+            for block in 0..8 {
+                let scale = formats::f16_to_f32(u16::from_le_bytes([packed[256 + 2 * block], packed[257 + 2 * block]]));
+                for column in block * 32..block * 32 + 32 {
+                    let error = (back[column] - values[column]).abs();
+                    assert!(error <= scale * 0.5 * 1.001 + values[column].abs() * 1e-3, "seed {seed} column {column}: {} -> {}",
+                            values[column], back[column]);
+                }
+            }
+        }
+        let zero = kv_q8_values(&kv_q8_row(&[0f32; 256]));
+        assert!(zero.iter().all(|value| *value == 0.0));
+        assert!(kv_q8_row(&[0f32; 256]).iter().all(|byte| *byte == 0));
+        let mut values = row(7, 1.0);
+        let before = kv_q8_row(&values);
+        values[3] = 500.0;
+        let after = kv_q8_row(&values);
+        assert_eq!(before[32..256], after[32..256], "the other blocks' values");
+        assert_eq!(before[258..272], after[258..272], "the other blocks' scales");
+        assert_eq!(after[3] as i8, 127);
+    }
+}
+
+#[cfg(test)]
+mod layer_rows_tests {
+    use super::{layer_rows_refusal, layer_rows_room, ALLOCATION_TAIL};
+
+    /// Decides: how many of a pass's hidden rows (40 KB each) the VRAM layer order leaves holds beside the slots' margin, and that a pass of
+    /// more is refused with why: 65,536 rows (2.5 GiB) in 3.5 GiB, not 131,072 (5 GiB); nothing in less than the margin.
+    #[test]
+    fn a_pass_holds_its_rows_in_vram_where_they_fit() {
+        const GIB: u64 = 1 << 30;
+        let margin = 64 << 20;
+        assert_eq!(layer_rows_room(GIB + margin + 2 * ALLOCATION_TAIL, margin), GIB / 40_960);
+        assert_eq!(layer_rows_room(margin, margin), 0);
+        assert!(layer_rows_refusal(65_536, 7 * GIB / 2, margin).is_none());
+        let refused = layer_rows_refusal(131_072, 7 * GIB / 2, margin).unwrap();
+        assert_eq!(refused, "5.00 GiB of rows, 3.50 GiB of VRAM free");
+        assert!(layer_rows_refusal(16_384, 640 << 20, margin).is_some());
+        assert!(layer_rows_refusal(16_384, (640 << 20) + margin + 2 * ALLOCATION_TAIL, margin).is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod rows_overlap_tests {
+    use super::{layer_rows_refusal, rows_lock_refusal, rows_ring_shape, PageAlignedFloats, ALLOCATION_TAIL, WIDTH};
+
+    /// Decides: the ring is two slots of the batch's rows where the pass has more rows than a batch, one slot where the pass is a single chunk
+    /// (never more rows than the pass has), and it takes the VRAM budget by the rule the held rows follow: 2 x 2048 rows (160 MiB) fit in the
+    /// 0.49 GiB that 16,384 rows (0.62 GiB) do not.
+    #[test]
+    fn the_ring_is_two_chunks_and_fits_where_the_whole_rows_do_not() {
+        assert_eq!(rows_ring_shape(16_384, 2048), (2048, 2));
+        assert_eq!(rows_ring_shape(2049, 2048), (2048, 2));
+        assert_eq!(rows_ring_shape(2048, 2048), (2048, 1));
+        assert_eq!(rows_ring_shape(700, 2048), (700, 1));
+        let margin = 64 << 20;
+        let free = (0.49 * (1u64 << 30) as f64) as u64;
+        assert!(layer_rows_refusal(16_384, free, margin).is_some(), "the whole rows do not fit");
+        let (slot, slots) = rows_ring_shape(16_384, 2048);
+        assert!(layer_rows_refusal(slot * slots, free, margin).is_none(), "the ring does");
+        // (and is refused, with why, where even it does not)
+        let tight = (slot * slots * WIDTH as u64 * 4) + margin + 2 * ALLOCATION_TAIL - 1;
+        assert!(layer_rows_refusal(slot * slots, tight, margin).is_some());
+        assert!(layer_rows_refusal(slot * slots, tight + 1, margin).is_none());
+    }
+
+    /// Decides: the page-locked rows are refused, with how much was asked and how much may be locked, where they exceed what may be locked now;
+    /// taken at exactly that.
+    #[test]
+    fn the_host_rows_are_page_locked_only_within_what_may_be_locked() {
+        const GIB: u64 = 1 << 30;
+        let rows = 16_384 * WIDTH as u64 * 4;
+        assert!(rows_lock_refusal(rows, u64::MAX).is_none());
+        assert!(rows_lock_refusal(rows, rows).is_none());
+        assert!(rows_lock_refusal(rows, rows - 1).is_some());
+        let refused = rows_lock_refusal(rows, GIB / 4).unwrap();
+        assert!(refused.starts_with("0.6") && refused.ends_with(" GiB of rows to page-lock, 0.25 GiB lockable"), "{refused}");
+        assert!(rows_lock_refusal(rows, 0).is_some());
+    }
+
+    /// Decides: the pass's rows begin on a page boundary and are all zero, in the number asked for, whatever the allocator's alignment, and
+    /// whole rows end on one too (a row is ten pages), so the pages locked for them are theirs alone.
+    #[test]
+    fn the_rows_a_pass_locks_begin_on_a_page_and_are_zeroed() {
+        let mut firsts = std::collections::HashSet::new();
+        let mut held = Vec::new();
+        for rows in [1usize, 3, 512, 2049] {
+            let mut floats = PageAlignedFloats::zeroed(rows * WIDTH).unwrap();
+            assert_eq!(floats.len(), rows * WIDTH);
+            assert_eq!(floats.as_ptr() as usize % 4096, 0);
+            assert_eq!((floats.as_ptr() as usize + floats.len() * 4) % 4096, 0);
+            assert!(floats.iter().all(|value| *value == 0.0));
+            floats[0] = 1.0;
+            let last = floats.len() - 1;
+            floats[last] = 2.0;
+            assert_eq!((floats[0], floats[last]), (1.0, 2.0));
+            firsts.insert(floats.as_ptr() as usize);
+            held.push(floats);
+        }
+        assert_eq!(firsts.len(), 4, "four distinct allocations");
+        assert!(PageAlignedFloats::zeroed(usize::MAX).is_none());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Decides: zeroed floats come zeroed and in the number asked for, and a size no machine has is refused where `vec![0f32; n]` would end the process.
+    #[test]
+    fn zeroed_floats_are_zero_and_a_size_no_machine_has_is_refused() {
+        let floats = super::zeroed_floats(1 << 20).unwrap();
+        assert_eq!(floats.len(), 1 << 20);
+        assert!(floats.iter().all(|value| *value == 0.0));
+        assert!(super::zeroed_floats(0).unwrap().is_empty());
+        assert!(super::zeroed_floats(usize::MAX / 2).is_none(), "a layout that overflows");
+        // (the result goes through black_box: an allocation that is only checked for null may be assumed to succeed, and never made)
+        assert!(std::hint::black_box(super::zeroed_floats(std::hint::black_box(1 << 46))).is_none(), "a valid layout of 256 TiB, more than a process can address");
+    }
+
+    /// Code 2 halves the staging count down to 2, then the cache down to 0. Only the staging mirror's own refusal at
+    /// stage 2 drops the mirror, and the cache stays. Any other refusal is not retried.
+    #[test]
+    fn an_expert_slot_pool_refused_with_code_2_shrinks_then_drops_its_mirror() {
+        let refused = "out of memory (hybrid_slots.hpp:157, code 2)";
+        let pin = "out of memory (expert slot staging mirror, code 2)";
+        let next = super::next_slot_attempt;
+        assert_eq!(next(32, 1000, true, refused), Some(super::SlotAttempt { stage: 16, cache: 1000, mirror: true, refit: true }));
+        assert_eq!(next(4, 50, true, refused), Some(super::SlotAttempt { stage: 2, cache: 50, mirror: true, refit: true }));
+        assert_eq!(next(2, 40, true, refused), Some(super::SlotAttempt { stage: 2, cache: 20, mirror: true, refit: false }));
+        assert_eq!(next(2, 1, true, refused), Some(super::SlotAttempt { stage: 2, cache: 0, mirror: true, refit: false }));
+        assert_eq!(next(2, 0, true, refused), None);
+        assert_eq!(next(2, 40, true, pin), Some(super::SlotAttempt { stage: 2, cache: 40, mirror: false, refit: false }));
+        assert_eq!(next(2, 40, false, refused), Some(super::SlotAttempt { stage: 2, cache: 20, mirror: false, refit: false }));
+        assert_eq!(next(2, 0, false, pin), None);
+        assert_eq!(next(32, 10, true, "invalid Straydog expert slot pool"), None);
+        assert_eq!(next(1, 10, true, refused), None);
+    }
+}
+
+#[cfg(test)]
+mod ordinary_prefill_estimate_tests {
+    use super::*;
+    #[test]
+    fn predicted_borrowed_batches_share_the_actual_workspace_boundaries() {
+        let full=prefill_workspace_bytes(LONG_PREFILL_ROWS, false)+2*ALLOCATION_TAIL;
+        assert_eq!(widened_prefill_rows(256,full,false),4096);
+        assert_eq!(widened_prefill_rows(256,full-1,false),2048);
+        let half=prefill_workspace_bytes(2048, false)+2*ALLOCATION_TAIL;
+        assert_eq!(widened_prefill_rows(256,half-1,false),1024);
+        assert_eq!(widened_prefill_rows(256,0,false),256);
+        assert_eq!(widened_prefill_rows(8192,full,false),8192);
+    }
+
+    /// Decides: CUDA's grouped prompt experts take MOE_GROUPED_ROW floats a workspace row, so the VRAM of a 400-row batch of the F32 layout holds
+    /// 512 of theirs; a decode pass's sixteen rows keep MOE_ROW, and without them (the F32 GEMMs, HIP) the rows are MOE_ROW as before.
+    #[test]
+    fn grouped_prompt_experts_take_a_narrower_workspace_row() {
+        assert_eq!((MOE_ROW, MOE_GROUPED_ROW), (49_302, 33_702));
+        assert_eq!(prefill_moe_floats(384, false), 384 * MOE_ROW + 65536);
+        assert_eq!(prefill_moe_floats(384, true), 384 * MOE_GROUPED_ROW + 65536);
+        assert_eq!(prefill_moe_floats(8, true), prefill_moe_floats(8, false), "a decode pass's rows keep their layout");
+        assert!(prefill_workspace_bytes(512, true) < prefill_workspace_bytes(400, false));
+        assert!(prefill_moe_floats(2048, true) >= 2048 * BATCH_SCRATCH_ROW, "the other stages' row scratch stays beneath it");
+    }
+}
+
+#[cfg(test)]
+mod wide_batch_workspace_tests {
+    use super::*;
+
+    #[test]
+    fn the_experts_workspace_of_whole_layers_is_what_it_was_up_to_a_chunk() {
+        for rows in [1, 256, 1024, 2048, 4095, 4096] {
+            assert_eq!(moe_workspace_floats(rows, false), rows * MOE_ROW + 65536, "{rows} rows");
+        }
+        // (a chunk, 4096 rows, whatever the batch; the other stages' scratch a row beyond it)
+        assert_eq!(moe_workspace_floats(6144, false), 4096 * MOE_ROW + 65536);
+        assert_eq!(moe_workspace_floats(8192, false), 8192 * BATCH_SCRATCH_ROW);
+    }
+
+    #[test]
+    fn a_layer_in_parts_takes_a_third_less_of_the_experts_workspace_and_none_more_for_a_wide_batch() {
+        assert_eq!(MOE_PART_ROW, 32982);
+        for rows in [24, 256, 1024, 2048, 4095, 4096] {
+            assert_eq!(moe_workspace_floats(rows, true), rows * MOE_PART_ROW + 65536, "{rows} rows");
+        }
+        // (up to sixteen rows keep the size they had)
+        for rows in 1..=16 {
+            assert_eq!(moe_workspace_floats(rows, true), rows * MOE_ROW + 65536, "{rows} rows");
+        }
+        // (4096 rows' 808 MB are 540: the room a wide batch's rows take; 8192 and up to 10300 rows' other scratch is within the chunk's)
+        assert_eq!(moe_workspace_floats(4096, true) * 4 >> 20, 515);
+        for rows in [8192, 10_000, 10_300] {
+            assert_eq!(moe_workspace_floats(rows, true), moe_workspace_floats(4096, true), "{rows} rows");
+        }
+        assert!(moe_workspace_floats(PREFILL_ROWS_MAX, true) > moe_workspace_floats(4096, true));
+        // (a decode pass's eight rows keep token_moe's layout whatever the batch: 49302 floats a row)
+        for rows in 1..=64 {
+            assert!(moe_workspace_floats(rows, true) >= rows.min(8) * MOE_ROW + 65536, "{rows} rows");
+        }
+        // (the native sizes: whole layers 49302 and a layer in parts 32982 floats a row of the chunk, 65536 for the tables)
+        assert_eq!((MOE_ROW, MOE_PART_ROW), (49302, 32982));
+    }
+
+    #[test]
+    fn the_workspace_holds_the_experts_chunk_and_the_other_stages_rows_at_every_width() {
+        for parts in [false, true] {
+            let (row, scratch) = if parts { (MOE_PART_ROW, PART_SCRATCH_ROW) } else { (MOE_ROW, BATCH_SCRATCH_ROW) };
+            for rows in (1..=PREFILL_ROWS_MAX).step_by(7).chain([PREFILL_ROWS_MAX]) {
+                let floats = moe_workspace_floats(rows, parts);
+                assert!(floats >= rows.min(MOE_CHUNK_ROWS) * row + 65536 && floats >= rows * scratch, "{rows} rows, parts {parts}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod reserve_accounting_tests {
+    use super::{after_lending_pool, MemoryAccounting};
+
+    #[test]
+    fn lending_returns_pool_reserve_but_keeps_kv_and_partial_charges() {
+        // Raw fixed state=500, old pool=400; reserves: pool60, KV30 and CPU-partial10.
+        // A100-byte stage with one20-byte reserve replaces the pool.
+        assert_eq!(after_lending_pool(1000, 400, 60, 100, 20).unwrap(), 660);
+        // Without staging, both the pool's raw bytes and its reserve are returned.
+        assert_eq!(after_lending_pool(1000, 400, 60, 0, 0).unwrap(), 540);
+    }
+
+    #[test]
+    fn lending_an_absent_pool_charges_the_new_stage() {
+        assert_eq!(after_lending_pool(540, 0, 0, 100, 20).unwrap(), 660);
+    }
+
+    #[test]
+    fn lending_rejects_unowned_bytes_and_overflow() {
+        assert!(after_lending_pool(10, 11, 0, 0, 0).is_err());
+        assert!(after_lending_pool(10, 5, 6, 0, 0).is_err());
+        assert!(after_lending_pool(u64::MAX, 0, 0, 1, 0).is_err());
+    }
+
+    #[test]
+    fn memory_snapshot_retains_raw_telemetry_and_disjoint_domains() {
+        let snapshot = MemoryAccounting::from_words([900, 2000, 100, 5, 120, 256 << 20,
+            400, 60, 3, 200, 20, 1, 100, 20, 1, 3]);
+        assert_eq!(snapshot.requested_used, 900);
+        assert_eq!(snapshot.effective_used().unwrap(), 1000);
+        assert_eq!(snapshot.pool_reserve + snapshot.kv_reserve + snapshot.partial_reserve, snapshot.reserve);
+        let record = snapshot.record();
+        assert_eq!(record["requested_used_bytes"], 900);
+        assert_eq!(record["cpu_partial_reserve_bytes"], 20);
+        assert_eq!(record["requested"], true);
+        assert_eq!(record["segmented"], true);
+        assert_eq!(record["disabled"], false);
+        let overflow = MemoryAccounting::from_words([u64::MAX, u64::MAX, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert!(overflow.effective_used().is_err());
+    }
+}
+
+#[cfg(test)]
+mod reserve_stage_retry_tests {
+    use super::{next_slot_attempt, slot_plan_estimate, stage_only_minimum, Result, RETAINED_CACHE_OOM};
+
+    fn stage_fixture(max_stage: u64, fatal: Option<&str>) -> Result<Vec<u64>> {
+        let mut stage = 32;
+        let mut attempted = Vec::new();
+        loop {
+            attempted.push(stage);
+            let plan = if let Some(error) = fatal { Err(error.to_owned()) }
+                else if stage <= max_stage { Ok(7) }
+                else { Err(format!("Straydog GPU: {RETAINED_CACHE_OOM}")) };
+            let cache = slot_plan_estimate(plan)?;
+            if stage <= max_stage { return Ok(attempted); }
+            // The native create repeats its exact fit before allocating and emits this refusal.
+            let error = format!("Straydog GPU: {RETAINED_CACHE_OOM}");
+            let Some(next) = next_slot_attempt(stage, cache, true, &error) else { return Err(error) };
+            stage = next.stage;
+        }
+    }
+
+    #[test]
+    fn reserve_stage_refusal_reaches_the_existing_halving_retry() {
+        assert_eq!(stage_fixture(8, None).unwrap(), [32, 16, 8]);
+        assert_eq!(slot_plan_estimate(Err(RETAINED_CACHE_OOM.into())).unwrap(), 0);
+        assert!(stage_fixture(1, None).is_err(), "stage2 must stop instead of retrying forever");
+        assert!(next_slot_attempt(2, 0, true, RETAINED_CACHE_OOM).is_none());
+    }
+
+    #[test]
+    fn reserve_stage_retry_does_not_swallow_non_oom_or_cleanup_errors() {
+        for error in ["invalid expert slot capacity plan", "GPU copy failure", "another failure (code 2)",
+                      "Straydog GPU: not enough VRAM for retained expert cache (code 2); cleanup failed"] {
+            assert_eq!(stage_fixture(8, Some(error)).unwrap_err(), error);
+            assert!(next_slot_attempt(32, 0, true, error).is_none());
+        }
+        assert!(next_slot_attempt(32, 0, true, "out of memory (file.hpp:1, code 2)").is_some());
+    }
+
+    #[test]
+    fn reserve_stage_only_floor_keeps_legacy_allowance_and_fixed_reserve() {
+        let fixed = 5000 + (4 << 20); // Includes live K/V and CPU-partial reserves already.
+        let raw_floor = fixed + 2 * 65536 + 4096;
+        assert_eq!(stage_only_minimum(fixed, 2, 65536, 4096, false), raw_floor);
+        assert_eq!(stage_only_minimum(fixed, 2, 65536, 4096, true), raw_floor + 32768 + (2 << 20));
+    }
+}
