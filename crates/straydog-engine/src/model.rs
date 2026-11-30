@@ -795,6 +795,27 @@ fn layer_rows_overlap_named(value: Option<&str>) -> bool {
 /// commit is short: `ensure_kv`): the next pass of as many rows or fewer takes them as they are, not locked again (on one R9700 a
 /// 32,768-token pass's rows, 1.34 GB, took 268-277 ms to page-lock and 61-64 ms to let go of and free). 0 frees them behind each pass, as
 /// before. (With 4 GiB a 5070 Ti PC's 4.7 GiB available at a 32K pass's end never kept them.)
+/// STRAYDOG_BANK_BUFFER_LOCK: anything but 0 (or unset) page-locks a layer-order pass's read-ahead buffers ([`Model::lock_bank_buffer`]), so that
+/// a copied layer's bank goes to the VRAM straight from them.
+fn bank_buffer_lock() -> bool {
+    static LOCK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LOCK.get_or_init(|| std::env::var("STRAYDOG_BANK_BUFFER_LOCK").map_or(true, |value| value.trim() != "0"))
+}
+
+/// A read-ahead buffer's page lock and its bytes in the model's count of the buffers locked ([`Model::lock_bank_buffer`]): both given back when
+/// the buffer goes, its lock before its pages.
+struct BankBufferLock {
+    _lock: crate::gpu::PageLock,
+    bytes: u64,
+    counted: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Drop for BankBufferLock {
+    fn drop(&mut self) {
+        self.counted.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn rows_keep() -> bool {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *KEEP.get_or_init(|| std::env::var("STRAYDOG_LAYER_ROWS_KEEP").map_or(true, |value| value.trim() != "0"))
@@ -1555,6 +1576,9 @@ pub struct Model {
     memory_watch: std::sync::Arc<crate::host::WorkingSetWatch>,
     /// Page-locked host bytes besides the K/V.
     pinned_other: u64,
+    /// The read-ahead buffers' page-locked bytes ([`Model::lock_bank_buffer`]), kept by their locks as the buffers come and go; with
+    /// `pinned_other` in what the K/V's growth and the working set's limit count.
+    bank_buffers_locked: Arc<std::sync::atomic::AtomicU64>,
     /// The expert banks a partially resident model reads from host memory.
     banks_bytes: u64,
     /// The layers whose banks are page-locked (resident until the process ends): a warm start asks the OS for no others' pages.
@@ -1846,6 +1870,7 @@ impl Model {
             in_place_now: Default::default(),
             memory_watch: Default::default(),
             pinned_other: checkpoint_bytes,
+            bank_buffers_locked: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             banks_bytes: 0,
             locked_layers: Vec::new(),
             assist_mapped: 0,
@@ -3704,7 +3729,8 @@ impl Model {
     /// The working set's limit, which follows what is free ([`crate::host::watch_working_set`]), after what a K/V growth has just locked.
     fn hold_memory(&self) {
         if self.partial {
-            let pinned = self.pinned_other + attention_layers(self.weights.drafter) * self.kv_capacity as u64 * kv_position_bytes();
+            let pinned = self.pinned_other + self.bank_buffers_locked.load(std::sync::atomic::Ordering::Relaxed)
+                + attention_layers(self.weights.drafter) * self.kv_capacity as u64 * kv_position_bytes();
             self.pinned_now.store(pinned, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -3940,7 +3966,8 @@ impl Model {
         let mut begun: Option<usize> = None;
         let capacity = loop {
             let attempt = begun.map_or_else(|| self.kv_capacity_for(positions), Ok).and_then(|capacity| {
-                let pinned = self.pinned_other + attention_layers(self.weights.drafter) * capacity as u64 * kv_position_bytes();
+                let pinned = self.pinned_other + self.bank_buffers_locked.load(std::sync::atomic::Ordering::Relaxed)
+                    + attention_layers(self.weights.drafter) * capacity as u64 * kv_position_bytes();
                 // (the limit waits for the locking behind "ready", whose reads it would cut short)
                 if self.lock_pending.is_empty() {
                     crate::host::keep_resident(self.weights.host_memory_bytes, pinned, self.banks_bytes, self.in_place_now.load(std::sync::atomic::Ordering::Relaxed));
@@ -5053,6 +5080,35 @@ impl Model {
     /// stay as before, with `prefill_rows_overlap_reason` in the metrics) and the bytes page-locked, which count in `pinned_other` (for the K/V's
     /// growth and the working set's limit) until the caller gives them back with the guard's end. What the lock took of the commit is in the
     /// metrics (`prefill_rows_lock_commit_bytes`, on Windows): whether it charges rows that were charged when they were allocated is what it says.
+    /// Whether a copied layer's read-ahead buffer is page-locked, locking it here where it is not and the memory available leaves
+    /// [`KV_COMMIT_MARGIN`] beside it (the kept host rows' rule): its bank then goes to the VRAM straight from it, where the staging's CPU gather
+    /// took it there in two parts. With one bank in the VRAM, as an RTX 5070 Ti PC at --vram 5.5 has, a layer's bank goes over only once the
+    /// layer before has computed, and the gather (53 ms of a layer's 1.04 GiB, some 12 GB/s on a Ryzen 7 9700X) was the GPU's wait at every
+    /// layer's turn, where the page-locked rows of the same pass go over at 50 GB/s. The lock stays with the buffer, from pass to pass, and goes
+    /// first when it does (STRAYDOG_BANK_BUFFER_LOCK=0: the gather as before).
+    fn lock_bank_buffer(&mut self, copy: &mut crate::layer_bank::Copy) -> bool {
+        let buffer = copy.buffer_mut();
+        if buffer.held() { return true; }
+        let bytes = buffer.capacity() as u64;
+        if !bank_buffer_lock() || crate::host::prefetch_available_bytes() < bytes + KV_COMMIT_MARGIN { return false; }
+        // (the pages' lock is the whole allocation's: `as_slice` is the buffer's length, which the allocation holds)
+        // SAFETY: the buffer's own pages, which the lock it holds gives back before they are freed.
+        let range = unsafe { std::slice::from_raw_parts(buffer.as_slice().as_ptr(), buffer.capacity()) };
+        match crate::gpu::PageLock::new(range) {
+            Ok(lock) => {
+                self.bank_buffers_locked.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                buffer.hold(Box::new(BankBufferLock { _lock: lock, bytes, counted: self.bank_buffers_locked.clone() }));
+                self.hold_memory();
+                self.keep_working_set();
+                true
+            }
+            Err(error) => {
+                self.last_metrics.insert("prefill_bank_lock_refused".into(), json!(error.to_string()));
+                false
+            }
+        }
+    }
+
     /// Let go of host rows a pass had (their lock, then their memory) on a thread of its own, the next pass joining it, and take the bytes of
     /// their lock off `pinned_other`.
     /// [`Self::let_go_of_rows`] here and now, for a request whose sizing must count the commit they held.
@@ -5608,7 +5664,8 @@ impl Model {
                 }
                 BankSource::Mapping => self.group.load_layer_bank(layer, ahead)?,
             }
-            if let Some(copy) = &copy {
+            if let Some(copy) = &mut copy {
+                if self.lock_bank_buffer(copy) { self.metric_add("prefill_bank_locked_copies", 1.0); }
                 self.group.load_layer_bank_from(layer, copy.sources(), ahead)?;
                 self.metric_add("prefill_bank_copied_layers", 1.0);
             }

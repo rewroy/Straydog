@@ -284,6 +284,11 @@ impl Copy {
         self.buffer
     }
 
+    /// Its buffer, whole, to be held page-locked ([`crate::storage::Buffer::hold`]) where it is not yet.
+    pub(crate) fn buffer_mut(&mut self) -> &mut Buffer {
+        &mut self.buffer
+    }
+
     pub(crate) fn sources(&self) -> [&[u8]; 3] {
         let mut base = 0;
         self.plan.roles.each_ref().map(|role| {

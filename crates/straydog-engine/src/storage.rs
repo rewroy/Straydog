@@ -29,6 +29,8 @@ pub const CACHED_PIECE: usize = 256 << 10;
 pub struct Buffer {
     pointer: NonNull<u8>,
     len: usize,
+    /// What its owner holds on its pages (a page lock, [`Buffer::hold`]), let go of before they are freed.
+    hold: Option<Box<dyn std::any::Any + Send>>,
 }
 
 // A plain owned allocation.
@@ -53,7 +55,7 @@ impl Buffer {
         crate::alloc::advise(pointer.as_ptr(), layout.size());
         // SAFETY: the allocation is `layout.size()` bytes this buffer owns.
         unsafe { std::ptr::write_bytes(pointer.as_ptr(), 0, layout.size()) };
-        Some(Buffer { pointer, len })
+        Some(Buffer { pointer, len, hold: None })
     }
 
     fn layout(len: usize) -> std::alloc::Layout {
@@ -82,10 +84,22 @@ impl Buffer {
         // SAFETY: as above, borrowed mutably.
         unsafe { std::slice::from_raw_parts_mut(self.pointer.as_ptr(), self.len) }
     }
+
+    /// Keep `guard` (a page lock on this buffer's pages) for as long as the buffer lives: it goes first when the buffer does.
+    pub(crate) fn hold(&mut self, guard: Box<dyn std::any::Any + Send>) {
+        self.hold = Some(guard);
+    }
+
+    /// Whether the buffer holds a guard on its pages ([`Buffer::hold`]).
+    pub(crate) fn held(&self) -> bool {
+        self.hold.is_some()
+    }
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) {
+        // (a page lock on the pages goes before them)
+        drop(self.hold.take());
         // SAFETY: allocated in `new` with this layout.
         unsafe { std::alloc::dealloc(self.pointer.as_ptr(), Self::layout(self.len)) }
     }
@@ -489,6 +503,26 @@ pub fn read_ahead<'a>(ranges: impl Iterator<Item = &'a [u8]>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decides: what a buffer holds on its pages (a read-ahead buffer's page lock) goes when the buffer does, before its pages.
+    #[test]
+    fn a_buffer_lets_go_of_what_it_holds_when_it_goes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        struct Flag(Arc<AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let gone = Arc::new(AtomicBool::new(false));
+        let mut buffer = Buffer::new(4096);
+        assert!(!buffer.held());
+        buffer.hold(Box::new(Flag(gone.clone())));
+        assert!(buffer.held() && !gone.load(Ordering::Relaxed));
+        drop(buffer);
+        assert!(gone.load(Ordering::Relaxed));
+    }
     use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

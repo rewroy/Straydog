@@ -776,6 +776,7 @@ struct Device {
     // A layer-order pass's bank loads, counted where they run (the loader's thread too): loads, and in ns their time, their waits for the
     // staging's copies before a gather, and their gathers (sd_prefill_bank_times).
     std::atomic<uint64_t> bank_loads{0}, bank_load_ns{0}, bank_staging_wait_ns{0}, bank_gather_ns{0};
+    std::atomic<uint64_t> bank_locked_copies{0};   // prefill bank loads copied straight from a page-locked read-ahead buffer
     ResidentMoe* layer_bank_ahead_plan = nullptr;
     size_t layer_bank_ahead_layer = 0;
     int layer_bank_ahead_half = -1;
