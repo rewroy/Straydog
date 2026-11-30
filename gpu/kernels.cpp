@@ -15,8 +15,126 @@ __global__ void expand_matrix(const uint8_t* data, size_t row_bytes, size_t rows
     const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index < rows * cols) output[index] = weight<kind>(data + (index / cols) * row_bytes, index % cols);
 }
+// expand_matrix's values with the row from the grid (rows within its height), so no 64-bit index is divided by the row's width for each
+// value: the same weight<kind> of the same row and column, bit for bit.
+template<int kind, typename Output>
+__global__ void expand_matrix_rows(const uint8_t* data, size_t row_bytes, size_t cols, Output* output) {
+    const size_t col = size_t(blockIdx.x) * blockDim.x + threadIdx.x, row = blockIdx.y;
+    if (col < cols) output[row * cols + col] = weight<kind>(data + row * row_bytes, col);
+}
+// expand_matrix_rows to FP16 eight values a thread, stored at once (16 bytes): a store of two bytes a thread held the row-wise kernel at
+// 175-200 us for a 5,120 x 4,096 matrix of FP16, BF16, Q4_K or Q5_K on an R9700. The same weight<kind> of each row and column.
+template<int kind>
+__global__ void expand_matrix_eights(const uint8_t* data, size_t row_bytes, size_t eights, __half* output) {
+    const size_t eight = size_t(blockIdx.x) * blockDim.x + threadIdx.x, row = blockIdx.y;
+    if (eight >= eights) return;
+    const uint8_t* source = data + row * row_bytes;
+    uint32_t packed[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const __half low = weight<kind>(source, eight * 8 + 2 * i), high = weight<kind>(source, eight * 8 + 2 * i + 1);
+        packed[i] = uint32_t(__half_as_ushort(low)) | uint32_t(__half_as_ushort(high)) << 16;
+    }
+    reinterpret_cast<uint4*>(output + (row * eights + eight) * 8)[0] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+}
 
-void expand(const Matrix& item, float* output, hipStream_t stream, bool half) {
+// Q8_0 rows to FP16 a block of 32 values a thread (34 bytes in, four 16-byte stores out), the row from the grid and no division by the
+// width: expand_matrix<8, __half>'s values bit for bit (the same F32 product of the block's scale and the int8, the same conversion to
+// FP16). expand_matrix's thread a value, its row and column divided out of a 64-bit index, moved a 20-million-value matrix in 192 us on
+// an R9700 (~330 GB/s of its ~640).
+__global__ void expand_q8_half(const uint8_t* data, size_t row_bytes, size_t blocks, __half* output) {
+    const size_t block = size_t(blockIdx.x) * blockDim.x + threadIdx.x, row = blockIdx.y;
+    if (block >= blocks) return;
+    const uint8_t* b = data + row * row_bytes + block * 34;
+    const float scale = half_at(b);
+    const uint16_t* pairs = reinterpret_cast<const uint16_t*>(b + 2);
+    uint32_t packed[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const uint16_t pair = pairs[i];
+        const __half low = scale * int(int8_t(pair & 0xff)), high = scale * int(int8_t(pair >> 8));
+        packed[i] = uint32_t(__half_as_ushort(low)) | uint32_t(__half_as_ushort(high)) << 16;
+    }
+    uint4* out = reinterpret_cast<uint4*>(output + (row * blocks + block) * 32);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) out[i] = make_uint4(packed[4 * i], packed[4 * i + 1], packed[4 * i + 2], packed[4 * i + 3]);
+}
+
+// Q6_K rows to FP16 a scale group of 16 values a thread (its 16 low and 16 high bytes, its scale; two 16-byte stores out), the row from
+// the grid: expand_matrix<14, __half>'s values bit for bit ((d x scale) x (code - 32) in F32, the same conversion to FP16).
+__global__ void expand_q6k_half(const uint8_t* data, size_t row_bytes, size_t groups, __half* output) {
+    const size_t group = size_t(blockIdx.x) * blockDim.x + threadIdx.x, row = blockIdx.y;
+    if (group >= groups) return;
+    const uint8_t* b = data + row * row_bytes + (group / 16) * 210;
+    const unsigned first = unsigned(group % 16) * 16;
+    const float d = half_at(b + 208);
+    const int scale = reinterpret_cast<const int8_t*>(b + 192)[first / 16];
+    const uint8_t* low = b + (first / 128) * 64 + first % 64;
+    const uint8_t* high = b + 128 + (first / 128) * 32 + first % 32;
+    const unsigned low_shift = (first % 128 / 64) * 4, high_shift = (first / 32 % 4) * 2;
+    uint32_t packed[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        uint32_t halves[2];
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const unsigned j = 2 * i + h;
+            const unsigned code = ((low[j] >> low_shift) & 15) | (((high[j] >> high_shift) & 3) << 4);
+            const __half value = d * scale * (int(code) - 32);
+            halves[h] = __half_as_ushort(value);
+        }
+        packed[i] = halves[0] | halves[1] << 16;
+    }
+    uint4* out = reinterpret_cast<uint4*>(output + (row * groups + group) * 16);
+    out[0] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+    out[1] = make_uint4(packed[4], packed[5], packed[6], packed[7]);
+}
+
+// `fast`: a matrix expand_q8_half or expand_q6k_half takes goes through it (FP16 output, Q8_0 or Q6_K, whole blocks, rows within a
+// grid's height, aligned).
+void expand_with(const Matrix& item, float* output, hipStream_t stream, bool half, bool fast) {
+    if (fast && half && item.kind == 8 && item.cols % 32 == 0 && item.rows && item.rows <= 65535 && item.row_bytes % 2 == 0
+        && reinterpret_cast<uintptr_t>(item.data) % 2 == 0 && reinterpret_cast<uintptr_t>(output) % 16 == 0) {
+        const size_t blocks = item.cols / 32;
+        expand_q8_half<<<dim3(unsigned((blocks + 127) / 128), unsigned(item.rows)), 128, 0, stream>>>(item.data, item.row_bytes, blocks,
+                                                                                                    reinterpret_cast<__half*>(output));
+        check(hipGetLastError());
+        return;
+    }
+    if (fast && half && item.kind == 14 && item.cols % 256 == 0 && item.rows && item.rows <= 65535 && item.row_bytes % 2 == 0
+        && reinterpret_cast<uintptr_t>(item.data) % 2 == 0 && reinterpret_cast<uintptr_t>(output) % 16 == 0) {
+        const size_t groups = item.cols / 16;
+        expand_q6k_half<<<dim3(unsigned((groups + 127) / 128), unsigned(item.rows)), 128, 0, stream>>>(item.data, item.row_bytes, groups,
+                                                                                                     reinterpret_cast<__half*>(output));
+        check(hipGetLastError());
+        return;
+    }
+    if (fast && half && item.rows && item.rows <= 65535 && item.cols % 8 == 0 && reinterpret_cast<uintptr_t>(output) % 16 == 0) {
+        const size_t eights = item.cols / 8;
+        const dim3 grid(unsigned((eights + 127) / 128), unsigned(item.rows));
+        #define SD_EXPAND_EIGHTS(format) case format: \
+            expand_matrix_eights<format><<<grid,128,0,stream>>>(item.data,item.row_bytes,eights,reinterpret_cast<__half*>(output)); break;
+        switch (item.kind) {
+            SD_FORMATS(SD_EXPAND_EIGHTS)
+            default: throw std::runtime_error("unsupported Straydog GEMM format");
+        }
+        #undef SD_EXPAND_EIGHTS
+        check(hipGetLastError());
+        return;
+    }
+    if (fast && item.rows && item.rows <= 65535) {
+        const dim3 grid(unsigned((item.cols + 255) / 256), unsigned(item.rows));
+        #define SD_EXPAND_ROWS(format) case format: \
+            if (half) expand_matrix_rows<format,__half><<<grid,256,0,stream>>>(item.data,item.row_bytes,item.cols,reinterpret_cast<__half*>(output)); \
+            else expand_matrix_rows<format,float><<<grid,256,0,stream>>>(item.data,item.row_bytes,item.cols,output); break;
+        switch (item.kind) {
+            SD_FORMATS(SD_EXPAND_ROWS)
+            default: throw std::runtime_error("unsupported Straydog GEMM format");
+        }
+        #undef SD_EXPAND_ROWS
+        check(hipGetLastError());
+        return;
+    }
     const unsigned blocks = unsigned((item.rows * item.cols + 255) / 256);
     #define SD_EXPAND(format) case format: \
         if (half) expand_matrix<format,__half><<<blocks,256,0,stream>>>(item.data,item.row_bytes,item.rows,item.cols,reinterpret_cast<__half*>(output)); \
@@ -27,6 +145,12 @@ void expand(const Matrix& item, float* output, hipStream_t stream, bool half) {
     }
     #undef SD_EXPAND
     check(hipGetLastError());
+}
+// STRAYDOG_EXPAND_BLOCKS=0: every expansion through the generic expand_matrix (to compare the two). Otherwise Q8_0 and Q6_K a block a
+// thread, the other formats to FP16 eight values a thread and to F32 a value a thread, with the row from the grid.
+void expand(const Matrix& item, float* output, hipStream_t stream, bool half) {
+    static const bool blocks = [] { const char* value = std::getenv("STRAYDOG_EXPAND_BLOCKS"); return !value || std::string(value) != "0"; }();
+    expand_with(item, output, stream, half, blocks);
 }
 
 __global__ void cast_half(const float* input, __half* output, size_t count) {
@@ -805,6 +929,25 @@ int sd_mtp_prologue(void* handle,void* const* pointers,const int* kinds,uint64_t
         mtp_prologue(device(handle),pointers,kinds,size_t(steps),embeddings,hidden,output); return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
+// The MTP layer's prologue over `steps` rows (as sd_mtp_prologue), then the layer `layer` on its rows (as sd_prefill_span with no
+// input and no rows out): the prologue's rows go into the layer's workspace on the device, not to the host and back.
+int sd_mtp_prologue_span(void* handle,void* const* pointers,const int* kinds,uint64_t steps,const float* embeddings,
+                         const float* hidden,uint64_t layer,uint64_t position) {
+    try {
+        if (!pointers || !kinds || !embeddings || !hidden) throw std::runtime_error("invalid MTP prologue");
+        Device& d=device(handle);
+        const auto found=d.decoder.find(size_t(layer));
+        if (found==d.decoder.end() || steps<2 || steps>found->second.capacity) throw std::runtime_error("invalid MTP prologue span");
+        mtp_prologue_check(d,pointers,kinds,size_t(steps));
+        upload(d,mtp_prologue_embeddings(d),embeddings,size_t(steps)*2560*4);
+        upload(d,mtp_prologue_hidden(d,size_t(steps)),hidden,size_t(steps)*10240*4);
+        mtp_prologue_device(d,pointers,kinds,size_t(steps));
+        check(hipMemcpyAsync(found->second.workspace,mtp_prologue_hidden(d,size_t(steps)),size_t(steps)*10240*4,
+                             hipMemcpyDeviceToDevice,d.stream));
+        prefill_span(d,size_t(layer),size_t(layer)+1,size_t(position),size_t(steps),nullptr,nullptr,0);
+        return 0;
+    } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
 // Layers [begin, end) queued with nothing waited for: their rows stay in the workspace for sd_ple_front.
 // input null: the rows are in the span's workspace already (the layers before it, or sd_prefill_handoff, left them there).
 int sd_verify_queue(void* handle,uint64_t begin,uint64_t end,uint64_t position,uint64_t steps,const float* input) {
@@ -1359,7 +1502,9 @@ static void rows_overlap_stop(RowsOverlap& o, hipStream_t stream, size_t at) { c
 // The pass's rows (`host_rows` rows of 10240 floats) are page-locked here, until sd_rows_overlap_end, and `storage` (an allocation of
 // sd_prefill_bank_allocate of `slots` slots of `slot_rows` rows, one or two) is the ring. 1 where the host rows could not be page-locked (nothing
 // has changed; the error says why), -1 on an error.
-int sd_rows_overlap_begin(void* handle, void* storage, uint64_t slot_rows, float* host, uint64_t host_rows) {
+// `lock`: page-lock the host rows here (sd_rows_overlap_begin); else they are locked already, left so by a pass before
+// (sd_rows_overlap_end_kept, sd_rows_overlap_begin_locked), and stay so whatever this returns.
+static int rows_overlap_open(void* handle, void* storage, uint64_t slot_rows, float* host, uint64_t host_rows, bool lock) {
     try {
         auto& d = device(handle);
         if (d.rows_overlap && d.rows_overlap->active) throw std::runtime_error("layer rows are already moving beside the compute");
@@ -1367,7 +1512,7 @@ int sd_rows_overlap_begin(void* handle, void* storage, uint64_t slot_rows, float
         if (!storage || ring == d.allocations.end() || !slot_rows || !host || !host_rows || ring->second < size_t(slot_rows) * 10240 * 4)
             throw std::runtime_error("invalid layer rows ring");
         const size_t slots = std::min<size_t>(2, ring->second / (size_t(slot_rows) * 10240 * 4));
-        const hipError_t locked = hipHostRegister(host, size_t(host_rows) * 10240 * 4, hipHostRegisterPortable);
+        const hipError_t locked = lock ? hipHostRegister(host, size_t(host_rows) * 10240 * 4, hipHostRegisterPortable) : hipSuccess;
         if (locked != hipSuccess) {
             (void)hipGetLastError();
             last_error = std::string("the hidden rows could not be page-locked (") + gpu_error_text(locked) + ")";
@@ -1388,9 +1533,18 @@ int sd_rows_overlap_begin(void* handle, void* storage, uint64_t slot_rows, float
             o.ring = storage; o.slot_rows = size_t(slot_rows); o.slots = slots;
             o.host = host; o.host_rows = size_t(host_rows);
             o.active = true;
-        } catch (...) { cleanup(hipHostUnregister(host)); throw; }
+        } catch (...) { if (lock) cleanup(hipHostUnregister(host)); throw; }
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
+int sd_rows_overlap_begin(void* handle, void* storage, uint64_t slot_rows, float* host, uint64_t host_rows) {
+    return rows_overlap_open(handle, storage, slot_rows, host, host_rows, true);
+}
+// sd_rows_overlap_begin over host rows page-locked already, by a pass before that left them so (sd_rows_overlap_end_kept): nothing is
+// locked here, and the caller lets go of them (sd_host_unlock) when it frees them. On one R9700 a 32,768-token pass's rows (1.34 GB) took
+// 268-277 ms to lock.
+int sd_rows_overlap_begin_locked(void* handle, void* storage, uint64_t slot_rows, float* host, uint64_t host_rows) {
+    return rows_overlap_open(handle, storage, slot_rows, host, host_rows, false);
 }
 // Chunk `chunk`'s `steps` rows from host row `row` up into its slot, queued on the up stream behind the copy out of the slot's last rows and
 // the layer before's copy out of this chunk's rows.
@@ -1475,20 +1629,43 @@ int sd_rows_overlap_wait(void* handle) {
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
-// Ends the rows' moving, however the pass ended: waits for the copies, and lets the host rows' pages go. Nothing where none is moving.
+// Ends the rows' moving, however the pass ended: waits for the copies, and lets the host rows' pages go, or (`kept` not null) leaves them
+// page-locked and gives them in `*kept` for sd_host_unlock. Nothing where none is moving.
+static void rows_overlap_finish(Device& d, void** kept) {
+    if (!d.rows_overlap || !d.rows_overlap->active) return;
+    auto& o = *d.rows_overlap;
+    const hipError_t down = hipStreamSynchronize(o.down), up = hipStreamSynchronize(o.up);
+    const hipError_t unlocked = kept ? hipSuccess : hipHostUnregister(o.host);
+    if (kept) *kept = o.host;
+    o.active = false; o.host = nullptr; o.ring = nullptr; o.host_rows = 0;
+    o.state[0] = o.state[1] = RowsOverlap::slot_free;
+    o.slot_used[0] = o.slot_used[1] = false;
+    std::fill(o.valid.begin(), o.valid.end(), 0);
+    rows_overlap_reap(d, o);
+    check(down); check(up); check(unlocked);
+}
 int sd_rows_overlap_end(void* handle) {
     try {
-        auto& d = device(handle);
-        if (!d.rows_overlap || !d.rows_overlap->active) return 0;
-        auto& o = *d.rows_overlap;
-        const hipError_t down = hipStreamSynchronize(o.down), up = hipStreamSynchronize(o.up);
-        const hipError_t unlocked = hipHostUnregister(o.host);
-        o.active = false; o.host = nullptr; o.ring = nullptr; o.host_rows = 0;
-        o.state[0] = o.state[1] = RowsOverlap::slot_free;
-        o.slot_used[0] = o.slot_used[1] = false;
-        std::fill(o.valid.begin(), o.valid.end(), 0);
-        rows_overlap_reap(d, o);
-        check(down); check(up); check(unlocked);
+        rows_overlap_finish(device(handle), nullptr);
+        return 0;
+    } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
+// sd_rows_overlap_end, the host rows left page-locked: `*host` is them (null where none were moving), for the caller to let go of with
+// sd_host_unlock beside what follows and before it frees them. On an RTX 5070 Ti PC under Windows, letting go of a 99K prompt's rows
+// (4.06 GB) took 211 ms, 32K's 57 ms.
+int sd_rows_overlap_end_kept(void* handle, void** host) {
+    try {
+        if (!host) throw std::runtime_error("no place for the rows left locked");
+        *host = nullptr;
+        rows_overlap_finish(device(handle), host);
+        return 0;
+    } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
+// Lets go of host memory page-locked by sd_rows_overlap_begin and left so by sd_rows_overlap_end_kept, from any thread: the registration is
+// portable, so no device's state is asked for.
+int sd_host_unlock(void* host) {
+    try {
+        if (host) check(hipHostUnregister(host));
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
@@ -2272,6 +2449,15 @@ int sd_hybrid_unmap(void* handle,const void* gate,uint64_t* found) {
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
+// Wait until no CPU expert reads a layer's banks (d.bank_readers 0), giving up after 5 s: by the clock, for a sleep of 1 ms is 15.5 on Windows
+// (its timer's tick, where nothing asked for a finer one), and 5000 of them were 78 s there.
+static void bank_readers_gone(Device& d) {
+    const auto began = std::chrono::steady_clock::now();
+    while (d.bank_readers.load() != 0) {
+        if (std::chrono::steady_clock::now() - began > std::chrono::seconds(5)) throw std::runtime_error("the CPU's experts are still reading the layer's banks");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
 // The plan whose host banks begin at `from` (its gate bank's address) reads the same banks from `host` (gate, up and down) from now on: the engine
 // holds page-locked copies of the banks where the GPU cannot page-lock the model's read-only mapping (`copy` 1, with `base`: the start of the allocation
 // each bank lies in, which the assist maps), and points the plan back at the mapping before it frees them (`copy` 0, `base` not read). Nothing may read the old memory when this returns: the swap copies in flight (the device's thread and the copy
@@ -2293,10 +2479,7 @@ int sd_hybrid_repoint(void* handle,const void* from,const uint8_t* const* host,c
         if (d.copy_stream) check(hipStreamSynchronize(d.copy_stream));
         hybrid_drop_graphs(d);   // (it waits for the stream: no kernel is still reading the banks)
         check(hipDeviceSynchronize());
-        for (unsigned waited=0;d.bank_readers.load()!=0;++waited) {
-            if (waited>5000) throw std::runtime_error("the CPU's experts are still reading the layer's banks");
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
+        bank_readers_gone(d);
         for (size_t role=0;role<3;++role) {
             target->mapped[role]=nullptr; target->host[role]=host[role]; target->host_base[role]=copy ? base[role] : nullptr;
         }
@@ -2325,10 +2508,7 @@ int sd_hybrid_tier(void* handle,const void* from,uint64_t experts,const uint8_t*
         if (d.copier) d.copier->wait();
         if (d.copy_stream) check(hipStreamSynchronize(d.copy_stream));
         check(hipDeviceSynchronize());
-        for (unsigned waited=0;d.bank_readers.load()!=0;++waited) {
-            if (waited>5000) throw std::runtime_error("the CPU's experts are still reading the layer's banks");
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
+        bank_readers_gone(d);
         const uint8_t* const* roles[3]={gate,up,down};
         for (size_t role=0;role<3;++role) {
             if (gate) target->tier[role].assign(roles[role],roles[role]+experts);
@@ -2467,6 +2647,18 @@ int sd_host_unregister(void* pointer) {
         check(hipHostUnregister(pointer));
         std::lock_guard<std::mutex> lock(registered_mutex);
         registered.erase(reinterpret_cast<uintptr_t>(pointer));
+        return 0;
+    } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
+// Tests: `rows` x `cols` of `weights` (format `kind`) expanded to FP16 into `output` as a GEMM's weights are, through the generic
+// expand_matrix (`generic`) or the way a GEMM takes them; waited for.
+int sd_test_expand(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols, void* output, int generic) {
+    try {
+        auto& d = device(handle);
+        if (!weights || !output || !rows || !cols) throw std::runtime_error("invalid expansion test");
+        const Matrix matrix{static_cast<const uint8_t*>(weights), matrix_row_bytes(kind, size_t(cols)), size_t(rows), size_t(cols), 0, 0, 0, kind};
+        expand_with(matrix, static_cast<float*>(output), d.stream, true, generic == 0);
+        check(hipStreamSynchronize(d.stream));
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
@@ -3934,6 +4126,11 @@ int sd_capture_at(void* handle, uint64_t row, void* const* states, uint64_t coun
         if (found == value.checkpoints.end() || !states || !count || count > 4096)
             throw std::runtime_error("invalid Straydog capture");
         Device::Capture capture{size_t(row), static_cast<uint8_t*>(buffer), {}};
+#if !defined(__HIPCC__)
+        void* view = nullptr;
+        if (hipHostGetDevicePointer(&view, buffer, 0) == hipSuccess) capture.view = static_cast<uint8_t*>(view);
+        else (void)hipGetLastError();   // (clear the failed lookup: the states go by copies)
+#endif
         size_t total = 0;
         for (uint64_t i = 0; i < count; ++i) {
             const auto state = value.allocations.find(states[i]);
@@ -3943,6 +4140,17 @@ int sd_capture_at(void* handle, uint64_t row, void* const* states, uint64_t coun
             total += state->second;
         }
         value.capture = std::move(capture);
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+// A layer-order pass's capture (sd_capture_at with a row no batch reaches): `states` (a layer's recurrent states, after its chunk that
+// ended at the captured position) into the capture's buffer now, behind that chunk on the stream; a state it does not take is passed by.
+int sd_capture_states_now(void* handle, void* const* states, uint64_t count) {
+    try {
+        auto& d = device(handle);
+        if (!d.capture.buffer) return 0;
+        if (count && !states) throw std::runtime_error("invalid Straydog capture states");
+        for (uint64_t i = 0; i < count; ++i) capture_state(d, states[i]);
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }

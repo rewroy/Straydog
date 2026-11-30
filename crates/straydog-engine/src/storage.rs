@@ -29,6 +29,8 @@ pub const CACHED_PIECE: usize = 256 << 10;
 pub struct Buffer {
     pointer: NonNull<u8>,
     len: usize,
+    /// What its owner holds on its pages (a page lock, [`Buffer::hold`]), let go of before they are freed.
+    hold: Option<Box<dyn std::any::Any + Send>>,
 }
 
 // A plain owned allocation.
@@ -53,7 +55,7 @@ impl Buffer {
         crate::alloc::advise(pointer.as_ptr(), layout.size());
         // SAFETY: the allocation is `layout.size()` bytes this buffer owns.
         unsafe { std::ptr::write_bytes(pointer.as_ptr(), 0, layout.size()) };
-        Some(Buffer { pointer, len })
+        Some(Buffer { pointer, len, hold: None })
     }
 
     fn layout(len: usize) -> std::alloc::Layout {
@@ -82,10 +84,22 @@ impl Buffer {
         // SAFETY: as above, borrowed mutably.
         unsafe { std::slice::from_raw_parts_mut(self.pointer.as_ptr(), self.len) }
     }
+
+    /// Keep `guard` (a page lock on this buffer's pages) for as long as the buffer lives: it goes first when the buffer does.
+    pub(crate) fn hold(&mut self, guard: Box<dyn std::any::Any + Send>) {
+        self.hold = Some(guard);
+    }
+
+    /// Whether the buffer holds a guard on its pages ([`Buffer::hold`]).
+    pub(crate) fn held(&self) -> bool {
+        self.hold.is_some()
+    }
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) {
+        // (a page lock on the pages goes before them)
+        drop(self.hold.take());
         // SAFETY: allocated in `new` with this layout.
         unsafe { std::alloc::dealloc(self.pointer.as_ptr(), Self::layout(self.len)) }
     }
@@ -165,6 +179,80 @@ pub fn resident(range: &[u8]) -> f64 {
         let _ = range;
         0.0
     }
+}
+
+/// Each page ([`ALIGN`]) of a mapped range, from its first: whether it is in memory where a copy from the mapping takes it without the drive.
+/// Linux: in the page cache (`mincore`). Windows: in this process's working set (`QueryWorkingSetEx`), a lower bound there: a page only in the
+/// standby list is not ([`in_working_set`]). Windows asks the first page of each `unit` bytes from the range's start first, and the others of a
+/// unit only where its first page is in, each page once: a unit is in memory only where all its pages are, so one whose first page is out is
+/// out whatever its others are, and asked one by one a 0.67-1.11 GB layer's pages took 15-63 ms on an RTX 5070 Ti PC, a request's first pass
+/// finding next to none of them in. Asked by MiB where the passes decide by 64 KiB, the units of a MiB whose first page was out went unseen.
+/// None where the system does not say.
+pub fn resident_pages(range: &[u8], unit: usize) -> Option<Vec<bool>> {
+    if range.is_empty() {
+        return Some(Vec::new());
+    }
+    let start = range.as_ptr() as usize & !(ALIGN - 1);
+    let end = range.as_ptr() as usize + range.len();
+    let pages = (end - start).div_ceil(ALIGN);
+    #[cfg(target_os = "linux")]
+    {
+        let _ = unit;
+        let mut flags = vec![0u8; pages];
+        // SAFETY: the page-aligned span lies within one live mapping; one flag byte per page.
+        if unsafe { libc::mincore(start as *mut libc::c_void, end - start, flags.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        Some(flags.iter().map(|flag| flag & 1 == 1).collect())
+    }
+    #[cfg(windows)]
+    {
+        let stride = (unit / ALIGN).max(1);
+        let firsts: Vec<usize> = (0..pages).step_by(stride).collect();
+        let first_in = working_set_pages(start, &firsts)?;
+        let mut valid = vec![false; pages];
+        for (&first, &found) in firsts.iter().zip(&first_in) {
+            valid[first] = found;
+        }
+        // (the rest of each unit whose first page is in, the first page not asked again)
+        let asked: Vec<usize> = firsts.iter().zip(&first_in).filter(|(_, found)| **found)
+            .flat_map(|(&first, _)| first + 1..(first + stride).min(pages)).collect();
+        for (page, found) in asked.iter().zip(working_set_pages(start, &asked)?) {
+            valid[*page] = found;
+        }
+        Some(valid)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = (pages, unit);
+        None
+    }
+}
+
+/// Whether each of `pages` (indices of pages from `start`) is in this process's working set, by `QueryWorkingSetEx`; None where it refuses.
+#[cfg(windows)]
+fn working_set_pages(start: usize, pages: &[usize]) -> Option<Vec<bool>> {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_BLOCK, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // (pages asked after in batches of 64 MiB's worth)
+    const BATCH: usize = 16384;
+    let blank = PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: std::ptr::null_mut(), VirtualAttributes: PSAPI_WORKING_SET_EX_BLOCK { Flags: 0 } };
+    let mut entries = vec![blank; BATCH.min(pages.len())];
+    let mut valid = Vec::with_capacity(pages.len());
+    for batch in pages.chunks(BATCH) {
+        for (entry, page) in entries.iter_mut().zip(batch) {
+            entry.VirtualAddress = (start + page * ALIGN) as *mut std::ffi::c_void;
+        }
+        // SAFETY: the pseudo handle of this process and `batch.len()` initialized entries, whose size is passed.
+        if unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), entries.as_mut_ptr().cast(),
+                                         (batch.len() * std::mem::size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32) } == 0 {
+            return None;
+        }
+        // (bit 0 of the attributes: the page is valid, in the working set)
+        // SAFETY: the system filled the attributes' word.
+        valid.extend(entries[..batch.len()].iter().map(|entry| unsafe { entry.VirtualAttributes.Flags } & 1 == 1));
+    }
+    Some(valid)
 }
 
 /// The fraction of a mapped range's pages that are in this process's working set: Windows, by `QueryWorkingSetEx`, where [`resident`] does not say. A
@@ -415,11 +503,68 @@ pub fn read_ahead<'a>(ranges: impl Iterator<Item = &'a [u8]>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decides: what a buffer holds on its pages (a read-ahead buffer's page lock) goes when the buffer does, before its pages.
+    #[test]
+    fn a_buffer_lets_go_of_what_it_holds_when_it_goes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        struct Flag(Arc<AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let gone = Arc::new(AtomicBool::new(false));
+        let mut buffer = Buffer::new(4096);
+        assert!(!buffer.held());
+        buffer.hold(Box::new(Flag(gone.clone())));
+        assert!(buffer.held() && !gone.load(Ordering::Relaxed));
+        drop(buffer);
+        assert!(gone.load(Ordering::Relaxed));
+    }
     use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const THREADS: usize = 16;
     const READS: usize = 300;
+
+    /// Decides (Windows): the pages of a range are asked by the unit given: a unit whose first page is out shows out whole, and any other
+    /// shows each of its pages as the working set holds it. (The system brings untouched neighbours of a touched page in as well, so what
+    /// each page is comes from asking every one of them.)
+    #[cfg(windows)]
+    #[test]
+    fn pages_are_asked_by_the_unit_the_passes_decide_by() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        const UNIT: usize = 64 << 10;
+        let pages_of_unit = UNIT / ALIGN;
+        // (pages of their own, none touched until written: a heap's block may be zeroed or reused, its pages in the working set already)
+        // SAFETY: a fresh reservation of the system's; released below.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 8 * UNIT, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!base.is_null());
+        // SAFETY: inside the reservation above.
+        let touch = |page: usize| unsafe { std::ptr::write_volatile(base.add(page * ALIGN), 1u8) };
+        (0..pages_of_unit).for_each(touch);              // unit 0: every page
+        touch(2 * pages_of_unit + pages_of_unit / 2);    // unit 2: a page in its middle alone
+        touch(4 * pages_of_unit);                         // unit 4: its first page alone
+        (6 * pages_of_unit..7 * pages_of_unit).step_by(2).for_each(touch);   // unit 6: every other page
+        // SAFETY: the reservation above, alive until it is released below.
+        let range = unsafe { std::slice::from_raw_parts(base, 8 * UNIT) };
+        let pages = resident_pages(range, UNIT).expect("the working set is asked");
+        let every = working_set_pages(base as usize, &(0..8 * pages_of_unit).collect::<Vec<_>>()).unwrap();
+        for unit in 0..8 {
+            let (asked, held) = (&pages[unit * pages_of_unit..(unit + 1) * pages_of_unit], &every[unit * pages_of_unit..(unit + 1) * pages_of_unit]);
+            if held[0] {
+                assert_eq!(asked, held, "unit {unit}, its first page in: each page as held");
+            } else {
+                assert!(asked.iter().all(|page| !*page), "unit {unit}, its first page out: out whole");
+            }
+        }
+        assert!(pages[..pages_of_unit].iter().all(|page| *page), "a unit touched whole is in");
+        assert!(pages[4 * pages_of_unit], "a unit's first page touched is in");
+        // SAFETY: the reservation made above.
+        unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
+    }
 
     /// Decides: the working-set quota's and the I/O device's codes are refusals for the pages, which the reads make again in smaller pieces or
     /// cached; a missing file, a sharing violation or a code-less error is not.

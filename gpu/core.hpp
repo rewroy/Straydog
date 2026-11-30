@@ -186,6 +186,10 @@ constexpr size_t prefill_rows_max = 16384, moe_chunk_rows = 4096, batch_scratch_
 // scratch (11 routes x 640 and 2560 halves a row, 4800 floats) and which has no F32 product rows: 32982.
 constexpr size_t moe_compact_gate_up_row = 4800, moe_compact_row = moe_compact_gate_up_row + 11 * 2560 + 22;
 constexpr size_t moe_row_floats(bool parts) { return parts ? moe_compact_row : 49302; }
+// CUDA's grouped prompt experts (resident_moe.hpp's FP16 and INT8 GEMMs, steps > 1) write no F32 gate and up rows nor products: their FP16 products
+// (11 routes x 640 halves), FP16 inputs (2560 halves), INT8 inputs (2560 bytes) and scales (80 floats) take a front of 5520 floats a row, the route
+// outputs after it: 33702 floats a row, the layer order's prompt buffers' (the engine's MOE_GROUPED_ROW).
+constexpr size_t moe_grouped_front = 3520 + 1280 + 640 + 80, moe_grouped_row = moe_grouped_front + 11 * 2560 + 22;
 // The floats of a resident MoE plan's workspace, which also holds a batch's row scratch, for batches of up to `rows` rows: its experts' chunk and the
 // 65536 of their tables (step_moe), the other stages' row scratch, and what a decode pass of up to eight rows reads (token_moe's layout, 49302 a row, and
 // moe_tokens_experts' scores beyond them; up to sixteen rows keep the size every batch had, whichever the layers).
@@ -713,8 +717,10 @@ struct Device {
     uint64_t direct_tail_object = 0;
     int direct_mode = -1;
     int qsa_mma = -1;   // the prompt's sparse attention on tensor cores over Q8_0 K/V, unless STRAYDOG_QSA_MMA=0 (read at the first prompt batch)
+    int gdn_scan_form = -1;   // CUDA: a long read's DeltaNet chunk scan, FP16 tensor cores from sm_80 or F32 (gdn_chunk_scan_cuda, STRAYDOG_GDN_SCAN; read at the first chunked batch)
     int hc_fused_mode = -1;   // CUDA: STRAYDOG_HC_FUSED=0 keeps a prompt batch's HyperConnection up projection and finish as two kernels (read at the first batch)
     bool mma_f16 = false;   // sm_80+: mma.sync m16n8k16 with FP16 operands (qsa_flash_mma, hc_up_finish_mma)
+    int moe_pipe = -1;   // sm_80+: a prompt batch's FP16 expert GEMMs in two stages on mma.sync (moe_gate_up_pipe, moe_down_pipe) unless STRAYDOG_MOE_PIPE=0 (read at the first)
     bool prompt_q8 = false;   // sm_80+ and STRAYDOG_PROMPT_Q8 not 0: a prompt batch's routed experts on INT8 operands (moe_gemm_cuda_q8.hpp)
     std::unordered_map<uint64_t,bool> direct_fenced;
     // Partially resident decode launches each layer's graph before the previous layer's
@@ -770,6 +776,7 @@ struct Device {
     // A layer-order pass's bank loads, counted where they run (the loader's thread too): loads, and in ns their time, their waits for the
     // staging's copies before a gather, and their gathers (sd_prefill_bank_times).
     std::atomic<uint64_t> bank_loads{0}, bank_load_ns{0}, bank_staging_wait_ns{0}, bank_gather_ns{0};
+    std::atomic<uint64_t> bank_locked_copies{0};   // prefill bank loads copied straight from a page-locked read-ahead buffer
     ResidentMoe* layer_bank_ahead_plan = nullptr;
     size_t layer_bank_ahead_layer = 0;
     int layer_bank_ahead_half = -1;
@@ -867,7 +874,10 @@ struct Device {
     // A checkpoint taken inside the next prompt batch (sd_capture_at): after the batch's row `row`, each recurrent state the checkpoint
     // holds is copied to its place in `buffer` (one of `checkpoints`, laid out as sd_checkpoint_copy lays it out) by the row loop that
     // carries it, a loop that ends a piece at that row: the states are those of a batch that ended there. No buffer: none.
-    struct Capture { size_t row = 0; uint8_t* buffer = nullptr; std::unordered_map<const void*, size_t> offsets; size_t done = 0; } capture;
+    // (view: the buffer's device address, where the runtime gives one: CUDA builds write the states there with a kernel, capture_state)
+    struct Capture {
+        size_t row = 0; uint8_t* buffer = nullptr; std::unordered_map<const void*, size_t> offsets; size_t done = 0; uint8_t* view = nullptr;
+    } capture;
     // VRAM rows that multi-token prefill uses for host-resident K/V (sd_kv_stage): the copy holds
     // rows [0, kv_stage_valid) of kv_stage_owner's K/V in a kv_stage_rows-row layout.
     float* kv_stage = nullptr;

@@ -919,9 +919,9 @@ impl Group {
         self.backends[0].layer_prefill_rows(bytes, staging)
     }
 
-    pub fn begin_layer_prefill(&mut self, bytes: u64, staging: bool) -> Result<Option<u64>> {
+    pub fn begin_layer_prefill(&mut self, bytes: u64, staging: bool, rows: u64, ring: bool, held: bool, most: u64) -> Result<Option<u64>> {
         if self.backends.len() != 1 || self.parts { return Ok(None); }
-        self.backends[0].begin_layer_prefill(bytes, staging)
+        self.backends[0].begin_layer_prefill(bytes, staging, rows, ring, held, most)
     }
 
     pub fn load_layer_bank(&mut self, layer: usize, ahead: bool) -> Result<()> { self.backends[0].load_layer_bank(layer, ahead) }
@@ -945,8 +945,8 @@ impl Group {
         self.backends[0].prefill_span_held(layer, first, position, steps)
     }
     /// A pass's hidden rows on the host, moving to and from a ring in VRAM beside the compute ([`Backend::overlap_layer_rows`]).
-    pub fn overlap_layer_rows(&mut self, host: &mut [f32], batch: u64) -> Result<crate::gpu::RowsOverlapBegin> {
-        self.backends[0].overlap_layer_rows(host, batch)
+    pub fn overlap_layer_rows(&mut self, host: &mut [f32], batch: u64, locked: bool) -> Result<crate::gpu::RowsOverlapBegin> {
+        self.backends[0].overlap_layer_rows(host, batch, locked)
     }
     pub fn rows_overlap_up(&mut self, chunk: u64, row: u64, steps: u64) -> Result<()> { self.backends[0].rows_overlap_up(chunk, row, steps) }
     pub fn rows_overlap_load(&mut self, layer: usize, chunk: u64, steps: u64) -> Result<()> { self.backends[0].rows_overlap_load(layer, chunk, steps) }
@@ -1021,6 +1021,16 @@ impl Group {
     pub fn mtp_prologue(&mut self, operands: &[Operand], embeddings: &[f32], hidden: &[f32]) -> Result<Vec<f32>> {
         let last = self.backends.len() - 1;
         self.backends[last].mtp_prologue(operands, embeddings, hidden)
+    }
+
+    /// The MTP layer's prologue and then the layer on its rows in one call, the rows staying on the device, where the layer is whole on the
+    /// prologue's device ([`Backend::mtp_prologue_span`]); elsewhere nothing is done (false) and the caller takes the two steps.
+    pub fn mtp_prologue_span(&mut self, operands: &[Operand], embeddings: &[f32], hidden: &[f32], position: u64) -> Result<bool> {
+        let last = self.backends.len() - 1;
+        if self.in_parts(48, 49) || self.owner_of_span(48, 49)? != last {
+            return Ok(false);
+        }
+        self.backends[last].mtp_prologue_span(operands, embeddings, hidden, 48, position).map(|()| true)
     }
 
     /// One drafting step on the MTP layer's device, or on both when it is in parts (see [`Backend::draft_step`],
@@ -1345,6 +1355,9 @@ impl Group {
     pub fn capture_at(&mut self, row: u64) -> Result<()> {
         self.backends.iter_mut().try_for_each(|backend| backend.capture_at(row))
     }
+
+    /// A layer-order pass's capture: `layer`'s recurrent states now ([`Backend::capture_layer_now`]; a layer-order pass runs on one device).
+    pub fn capture_layer_now(&mut self, layer: usize) -> Result<()> { self.backends[0].capture_layer_now(layer) }
 
     /// Whether every device's capture copied every state it was to ([`Backend::capture_complete`]).
     pub fn capture_complete(&self) -> bool {

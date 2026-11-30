@@ -176,6 +176,10 @@ const PART_SCRATCH_ROW: u64 = 13000;
 /// The floats of a resident MoE workspace a row of the experts' chunk takes in a layer in parts (the native `moe_compact_row`): MOE_ROW less the F32
 /// product rows (7040 floats a row) and the gate and up scratch the grouped FP16 path does not use (9280): its products and inputs are halves, 4800.
 const MOE_PART_ROW: u64 = 4800 + 11 * 2560 + 22;
+/// The floats of a resident MoE workspace a row of a prompt batch takes on CUDA's grouped FP16 and INT8 experts (the native `moe_grouped_row`):
+/// MOE_ROW less the F32 gate and up rows and product rows that only the F32 and HIP paths write (21,120 floats a row), with the front their FP16
+/// products (3,520), FP16 inputs (1,280), INT8 inputs (640) and scales (80) take in their place. A layer-order batch row 258 -> 196 KB.
+const MOE_GROUPED_ROW: u64 = 5520 + 11 * 2560 + 22;
 
 /// The floats of a resident MoE workspace for batches of up to `rows` rows (the native `moe_workspace_floats`): the experts' of a chunk and their
 /// tables, the row scratch of the batch's other stages, and what a decode pass reads (49302 floats a row of up to sixteen, which keeps what every batch
@@ -198,14 +202,73 @@ pub fn decoder_workspace_bytes(capacity: u64) -> u64 {
     (capacity * 15364 + 1024 * 2564 + 8) * 4
 }
 
-fn prefill_workspace_bytes(capacity: u64) -> u64 {
-    (capacity * MOE_ROW + 65536) * 4 + decoder_workspace_bytes(capacity)
+/// The floats of a partially resident prompt batch's MoE workspace at `capacity` rows: MOE_ROW a row, or (`grouped`: CUDA's grouped FP16 and
+/// INT8 experts, [`Backend::configure_gemm`]) MOE_GROUPED_ROW, with a decode pass's sixteen rows of MOE_ROW and the other stages' row scratch
+/// kept beneath it.
+fn prefill_moe_floats(capacity: u64, grouped: bool) -> u64 {
+    if grouped {
+        (capacity * MOE_GROUPED_ROW + 65536).max(capacity.min(16) * MOE_ROW + 65536).max(capacity * BATCH_SCRATCH_ROW)
+    } else {
+        capacity * MOE_ROW + 65536
+    }
 }
 
-fn widened_prefill_rows(current: u64, free: u64) -> u64 {
+fn prefill_workspace_bytes(capacity: u64, grouped: bool) -> u64 {
+    prefill_moe_floats(capacity, grouped) * 4 + decoder_workspace_bytes(capacity)
+}
+
+fn widened_prefill_rows(current: u64, free: u64, grouped: bool) -> u64 {
     [LONG_PREFILL_ROWS, 2048, 1024].into_iter()
-        .find(|&capacity| capacity > current && prefill_workspace_bytes(capacity) + 2 * ALLOCATION_TAIL <= free)
+        .find(|&capacity| capacity > current && prefill_workspace_bytes(capacity, grouped) + 2 * ALLOCATION_TAIL <= free)
         .unwrap_or(current)
+}
+
+/// The batches a layer-order pass may take, widest first.
+const LAYER_CAPACITIES: [u64; 9] = [2048, 1024, 512, 256, 128, 64, 32, 16, 8];
+
+/// The narrowest batch a pass takes to leave its rows' ring room ([`Backend::layer_ring_capacity`]): the narrowest it was measured at.
+const RING_LEAST_ROWS: u64 = 256;
+
+/// The step a batch is narrowed by to leave its rows' ring room: the experts' tile of 64 rows.
+const RING_STEP_ROWS: u64 = 64;
+
+/// [`Backend::layer_ring_capacity`] with the slots' `margin`.
+fn ring_capacity(bank_bytes: u64, free: u64, margin: u64, capacity: u64, rows: u64, ring: bool, held: bool, grouped: bool) -> u64 {
+    let row = WIDTH as u64 * 4;
+    let beside = |batch: u64, extra: u64| bank_bytes + prefill_workspace_bytes(batch, grouped) + extra + margin + 3 * ALLOCATION_TAIL <= free;
+    if !ring || rows == 0 || held && beside(capacity, rows * row + 2 * ALLOCATION_TAIL) {
+        return capacity;
+    }
+    let ring_bytes = |batch: u64| { let (slot, slots) = rows_ring_shape(rows, batch); slot * slots * row + 2 * ALLOCATION_TAIL };
+    // (in steps of 64 rows, a tile's: the widest batch that leaves the ring room, its experts' products the least narrowed)
+    (RING_LEAST_ROWS..=capacity).rev().step_by(RING_STEP_ROWS as usize).find(|batch| beside(*batch, ring_bytes(*batch))).unwrap_or(capacity)
+}
+
+#[cfg(test)]
+mod ring_capacity_tests {
+    use super::{prefill_workspace_bytes, ring_capacity, ALLOCATION_TAIL, WIDTH};
+
+    /// Decides: a pass whose rows fit whole beside its batch keeps the batch; one whose rows go to the host and move beside the compute steps
+    /// its batch down 64 rows at a time until the rows' ring fits beside it, to 256 rows at the least; one whose rows do not move beside the compute, or a batch
+    /// with room for the ring already, is left as it is.
+    #[test]
+    fn a_batch_steps_down_only_to_leave_the_rows_ring_its_room() {
+        const MIB: u64 = 1 << 20;
+        let (bank, margin, row) = (1060 * MIB, 64 * MIB, WIDTH as u64 * 4);
+        // (the 35,910-token pass on the PC: 512-row batches leave the margin and 11 MB beside them)
+        let free = bank + prefill_workspace_bytes(512, false) + margin + 3 * ALLOCATION_TAIL + 11 * MIB;
+        assert_eq!(ring_capacity(bank, free, margin, 512, 35_910, true, true, false), 384, "the ring of 2 x 512 rows (40 MiB) does not fit, of 2 x 384 does");
+        assert_eq!(ring_capacity(bank, free, margin, 512, 35_910, false, true, false), 512, "rows that do not move beside the compute: as before");
+        assert_eq!(ring_capacity(bank, free, margin, 512, 200, true, true, false), 512, "200 rows held whole beside the batch: as before");
+        // (600 rows, 24.6 MB, fit whole in 30 MiB beside 512-row batches; their ring of two 512-row slots does not)
+        let some = bank + prefill_workspace_bytes(512, false) + margin + 3 * ALLOCATION_TAIL + 30 * MIB;
+        assert_eq!(ring_capacity(bank, some, margin, 512, 600, true, true, false), 512, "rows held whole: as before");
+        assert_eq!(ring_capacity(bank, some, margin, 512, 600, true, false, false), 448, "rows not to be held (STRAYDOG_LAYER_ROWS_VRAM=0) take the ring");
+        let roomy = free + 2 * 512 * row + 2 * ALLOCATION_TAIL;
+        assert_eq!(ring_capacity(bank, roomy, margin, 512, 35_910, true, true, false), 512, "a ring that fits beside 512 rows: 512");
+        let tight = bank + prefill_workspace_bytes(256, false) + margin + 3 * ALLOCATION_TAIL;
+        assert_eq!(ring_capacity(bank, tight, margin, 256, 35_910, true, true, false), 256, "no batch of 256 or more leaves the ring room: as it was");
+    }
 }
 
 /// The rows of a layer-order pass's hidden state (40 KB each) that `free` bytes of VRAM hold beside the slots' `margin`.
@@ -360,9 +423,24 @@ impl Drop for PageLock {
 pub struct RowsOverlap {
     handle: *mut c_void,
     done: bool,
+    /// The host rows came locked (a pass before kept them so): an end in an error leaves them locked, for whoever holds their lock.
+    kept: bool,
 }
 
 impl RowsOverlap {
+    /// Wait for every copy and leave the host rows page-locked: the lock to let go of beside what follows ([`HostRows`]), None where no rows were
+    /// moving; and whether the copies went well.
+    pub fn finish_locked(mut self) -> Result<Option<RowsLock>> {
+        self.done = true;
+        let mut host = std::ptr::null_mut();
+        // SAFETY: the live device this was made for, between its calls; ends what `overlap_layer_rows` began, the rows' pages left locked.
+        let status = unsafe { ffi::sd_rows_overlap_end_kept(self.handle, &mut host) };
+        // (the lock is held before the status is: where a copy failed the rows are still given, and the lock's end lets go of them)
+        let lock = (!host.is_null()).then_some(RowsLock { host });
+        check(status)?;
+        Ok(lock)
+    }
+
     /// Wait for every copy and unlock the host rows, and say whether that went well.
     pub fn finish(mut self) -> Result<()> {
         self.done = true;
@@ -374,9 +452,81 @@ impl RowsOverlap {
 impl Drop for RowsOverlap {
     fn drop(&mut self) {
         if !self.done {
-            // SAFETY: as `finish`; a failure has nowhere to go from here, and the pass is ending in an error already.
-            unsafe { ffi::sd_rows_overlap_end(self.handle) };
+            // SAFETY: as `finish`; a failure has nowhere to go from here, and the pass is ending in an error already. Rows that came locked
+            // stay locked: their lock is held apart from this (RowsLock).
+            if self.kept {
+                let mut host = std::ptr::null_mut();
+                unsafe { ffi::sd_rows_overlap_end_kept(self.handle, &mut host) };
+            } else {
+                unsafe { ffi::sd_rows_overlap_end(self.handle) };
+            }
         }
+    }
+}
+
+/// Host rows a pass left page-locked ([`RowsOverlap::finish_locked`]), let go of when this goes.
+pub struct RowsLock {
+    host: *mut c_void,
+}
+
+// SAFETY: an address; letting go of its lock asks no device's state and may be done from any thread (sd_host_unlock).
+unsafe impl Send for RowsLock {}
+
+impl Drop for RowsLock {
+    fn drop(&mut self) {
+        // SAFETY: rows the pass page-locked and left so, which are still allocated: [`HostRows`] lets go of them before it frees them.
+        if let Err(error) = check(unsafe { ffi::sd_host_unlock(self.host) }) {
+            eprintln!("WARN Straydog could not let go of a pass's page-locked rows: {error}");
+        }
+    }
+}
+
+/// A pass's host rows and the lock left on them ([`RowsLock`]), let go of and then freed when this goes: dropped on a thread of its own, both
+/// leave the first token's way (on an RTX 5070 Ti PC under Windows, 99K rows (4.06 GB) took 211 ms to let go of and 192 ms to free, 32K 57
+/// and 46).
+pub struct HostRows {
+    lock: Option<RowsLock>,
+    rows: Option<PageAlignedFloats>,
+}
+
+impl HostRows {
+    pub fn new(rows: PageAlignedFloats, lock: Option<RowsLock>) -> HostRows {
+        HostRows { lock, rows: Some(rows) }
+    }
+
+    /// The bytes of the rows' allocation.
+    pub fn bytes(&self) -> u64 {
+        self.rows.as_ref().map_or(0, |rows| (rows.room() * 4) as u64)
+    }
+
+    /// The rows and their lock for a pass of `floats` that takes them again where they hold that many (the lock kept: the pass need not
+    /// page-lock them); else these rows back, to let go of as they would be.
+    pub fn take(mut self, floats: usize) -> std::result::Result<(PageAlignedFloats, Option<RowsLock>), HostRows> {
+        match self.rows.take() {
+            Some(mut rows) if rows.room() >= floats => {
+                rows.set_len(floats);
+                Ok((rows, self.lock.take()))
+            }
+            rows => {
+                self.rows = rows;
+                Err(self)
+            }
+        }
+    }
+}
+
+impl RowsLock {
+    /// Whether `other` is this lock (the same rows): a pass over rows it took locked gets their lock back at its end.
+    pub fn same(&self, other: &RowsLock) -> bool {
+        self.host == other.host
+    }
+}
+
+impl Drop for HostRows {
+    fn drop(&mut self) {
+        // (the lock first: freed while page-locked, the rows' pages would stay locked under memory given back)
+        drop(self.lock.take());
+        drop(self.rows.take());
     }
 }
 
@@ -624,6 +774,8 @@ pub struct Backend {
     /// The pool could not come back after giving up its VRAM.
     slots_absent: bool,
     slot_margin: u64,
+    /// A prompt batch's experts are CUDA's grouped FP16 and INT8 ones (configure_gemm): its workspace rows are MOE_GROUPED_ROW.
+    grouped_prompt: std::sync::atomic::AtomicBool,
     slot_size: u64,
     /// The prefill rows before a long prompt's batches took the slots' VRAM (see [`Backend::begin_long_prefill`]).
     long_prefill: Option<u64>,
@@ -725,6 +877,7 @@ impl Backend {
             slot_mirror: true,
             slots_absent: false,
             slot_margin: 0,
+            grouped_prompt: std::sync::atomic::AtomicBool::new(false),
             long_prefill: None,
             layer_prefill_pool: None,
             layer_rows: None,
@@ -768,6 +921,7 @@ impl Backend {
             slot_mirror: true,
             slots_absent: false,
             slot_margin: 0,
+            grouped_prompt: std::sync::atomic::AtomicBool::new(false),
             long_prefill: None,
             layer_prefill_pool: None,
             layer_rows: None,
@@ -900,7 +1054,15 @@ impl Backend {
             return Err("invalid Straydog GEMM configuration".into());
         }
         // SAFETY: a live handle.
-        check(unsafe { ffi::sd_gemm_options(self.handle, minimum_batch, c_int::from(half)) }).map(drop)
+        check(unsafe { ffi::sd_gemm_options(self.handle, minimum_batch, c_int::from(half)) })?;
+        // (CUDA's FP16 GEMMs: a prompt batch's experts are the grouped FP16 and INT8 ones, whose workspace rows are MOE_GROUPED_ROW)
+        self.grouped_prompt.store(cfg!(feature = "cuda") && half, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Whether a prompt batch's experts are CUDA's grouped FP16 and INT8 ones ([`Backend::configure_gemm`]), which size its workspaces.
+    fn grouped(&self) -> bool {
+        self.grouped_prompt.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether a decode row's Q5_K and Q8_0 GEMVs and IQ2 experts' gate/up take the Q8 kernels: their
@@ -1459,8 +1621,8 @@ impl Backend {
             after_lending_pool(used, accounting.pool_requested, accounting.pool_reserve, self.slot_stage * self.slot_size, 2 << 20)?
         } else { used.saturating_sub(arena) };
         let free = budget.saturating_sub(lent.saturating_add(self.slot_margin))
-            .saturating_add(prefill_workspace_bytes(self.prefill_capacity));
-        Ok(batch.max(widened_prefill_rows(self.prefill_capacity, free)))
+            .saturating_add(prefill_workspace_bytes(self.prefill_capacity, self.grouped()));
+        Ok(batch.max(widened_prefill_rows(self.prefill_capacity, free, self.grouped())))
     }
 
     /// A long prompt borrows the expert cache's VRAM to widen its batches. On multiple devices it
@@ -1475,8 +1637,8 @@ impl Backend {
         self.long_prefill = Some(self.prefill_capacity);
         self.restore_slots(0)?;
         let (used, budget) = self.budget_memory()?;
-        let free = budget.saturating_sub(used + self.slot_margin) + prefill_workspace_bytes(self.prefill_capacity);
-        let capacity = widened_prefill_rows(self.prefill_capacity, free);
+        let free = budget.saturating_sub(used + self.slot_margin) + prefill_workspace_bytes(self.prefill_capacity, self.grouped());
+        let capacity = widened_prefill_rows(self.prefill_capacity, free, self.grouped());
         if capacity > self.prefill_capacity { self.prefill_buffers(capacity)?; }
         if keep_cache {
             // The stage-only pool made room for the workspaces. Put the remaining expert cache
@@ -1536,8 +1698,17 @@ impl Backend {
 
     /// The widest layer-order batch whose workspaces fit beside a bank pool of `bank_bytes` in `free` bytes.
     fn layer_prefill_capacity(&self, bank_bytes: u64, free: u64) -> Option<u64> {
-        [2048, 1024, 512, 256, 128, 64, 32, 16, 8].into_iter()
-            .find(|rows| bank_bytes + prefill_workspace_bytes(*rows) + self.slot_margin + 3 * ALLOCATION_TAIL <= free)
+        LAYER_CAPACITIES.into_iter().find(|rows| bank_bytes + prefill_workspace_bytes(*rows, self.grouped()) + self.slot_margin + 3 * ALLOCATION_TAIL <= free)
+    }
+
+    /// The batch a layer-order pass of `rows` hidden rows takes beside `bank_bytes` of banks in `free` bytes, `capacity` where nothing asks
+    /// otherwise: where its rows do not fit whole beside it (or are not to be held, `held` false) and are to move between the host and VRAM beside the compute (`ring`), the largest
+    /// batch of at least [`RING_LEAST_ROWS`] that leaves the rows' ring its room ([`rows_ring_shape`]), else `capacity`. On an RTX 5070 Ti PC
+    /// at --vram 5.5 a 35,910-token prompt's 512-row batches left 0.07 GiB beside them, the slots' margin and 11 MB: the ring of two 512-row
+    /// slots (40 MiB) was refused and the rows went up and down apart from the compute, 3.9-4.0 s and 4.5-4.8 s of a 31.3-31.9 s prefill; at
+    /// 256 rows the ring fit, the copies ran beside the compute (no wait) and the prefill took 28.6-28.7 s.
+    fn layer_ring_capacity(&self, bank_bytes: u64, free: u64, capacity: u64, rows: u64, ring: bool, held: bool) -> u64 {
+        ring_capacity(bank_bytes, free, self.slot_margin, capacity, rows, ring, held, self.grouped())
     }
 
     /// Predict [`Backend::begin_layer_prefill`]'s rows after [`Backend::lend_prefill_head`], without allocating or changing anything: what it
@@ -1562,7 +1733,7 @@ impl Backend {
             let (stage_requested, stage_reserve) = if staging { (self.slot_stage * self.slot_size, 2 << 20) } else { (0, 0) };
             after_lending_pool(used, accounting.pool_requested, accounting.pool_reserve, stage_requested, stage_reserve)?.saturating_sub(head)
         } else { used.saturating_sub(arena).saturating_sub(stage).saturating_sub(head) };
-        let free = budget.saturating_sub(lent) + prefill_workspace_bytes(self.prefill_capacity);
+        let free = budget.saturating_sub(lent) + prefill_workspace_bytes(self.prefill_capacity, self.grouped());
         Ok(self.layer_prefill_capacity(bank_bytes, free).unwrap_or(0))
     }
 
@@ -1570,7 +1741,8 @@ impl Backend {
     /// A refused allocation returns None without advancing any model state; the same cleanup is still required.
     /// Without `staging` the staging slots' VRAM goes to the rows as well: layer order loads its banks through the host mirror and
     /// streams no expert, so only an ordinary pass in it (a segment under [`crate::model`]'s minimum) needs them.
-    pub fn begin_layer_prefill(&mut self, bank_bytes: u64, staging: bool) -> Result<Option<u64>> {
+    /// `most`: the widest batch to take (u64::MAX: as wide as fits).
+    pub fn begin_layer_prefill(&mut self, bank_bytes: u64, staging: bool, rows: u64, ring: bool, held: bool, most: u64) -> Result<Option<u64>> {
         if self.slot_stage == 0 || !self.slot_mirror || self.parts != 1 || self.long_prefill.is_some() || bank_bytes == 0 {
             return Ok(None);
         }
@@ -1585,11 +1757,16 @@ impl Backend {
         }
         self.prefill_buffers(2)?;
         let (used, budget) = self.budget_memory()?;
-        let free = budget.saturating_sub(used) + prefill_workspace_bytes(self.prefill_capacity);
+        let free = budget.saturating_sub(used) + prefill_workspace_bytes(self.prefill_capacity, self.grouped());
         let Some(capacity) = self.layer_prefill_capacity(bank_bytes, free) else { return Ok(None) };
+        let capacity = capacity.min(most);
+        // (the rows' ring kept its room where the rows go to the host: layer_ring_capacity)
+        let widest = capacity;
+        let capacity = self.layer_ring_capacity(bank_bytes, free, capacity, rows, ring, held);
+        let ring_bytes = if capacity < widest { let (slot, slots) = rows_ring_shape(rows, capacity); slot * slots * WIDTH as u64 * 4 + 2 * ALLOCATION_TAIL } else { 0 };
         // (a pool of two banks where it leaves the rows as many: the next layer's bank loads while this one computes, where one bank had the
         // host wait for each layer's compute before the next layer's gather and copies, the GPU idle meanwhile: native load_prefill_bank)
-        let pool_bytes = if self.layer_prefill_capacity(2 * bank_bytes, free) == Some(capacity) { 2 * bank_bytes } else { bank_bytes };
+        let pool_bytes = if self.layer_prefill_capacity(2 * bank_bytes + ring_bytes, free).is_some_and(|two| two >= capacity) { 2 * bank_bytes } else { bank_bytes };
         self.prefill_buffers(capacity)?;
         if self.prefill_capacity < 8 { return Ok(None); }
         let mut pool = std::ptr::null_mut();
@@ -1662,7 +1839,7 @@ impl Backend {
     /// compute, where they were not held in VRAM whole (after begin_layer_prefill; see [`Backend::hold_layer_rows`]): the ring takes the budget
     /// the held rows would, `batch` rows a slot, and the host rows are page-locked until the guard ends. Refused (the reason) where the ring does
     /// not fit beside what layer order holds, or the rows cannot be page-locked; the pass then runs as it did.
-    pub fn overlap_layer_rows(&mut self, host: &mut [f32], batch: u64) -> Result<RowsOverlapBegin> {
+    pub fn overlap_layer_rows(&mut self, host: &mut [f32], batch: u64, locked: bool) -> Result<RowsOverlapBegin> {
         if self.layer_rows.is_some() {
             return Ok(RowsOverlapBegin::Refused("rows already held".into()));
         }
@@ -1683,7 +1860,11 @@ impl Backend {
         pointer(storage)?;
         // SAFETY: the ring (checked natively) and host rows that the caller keeps alive, and leaves alone while rows are in flight (between the
         // calls that bring them up and the wait for them to go down): the copies are the device's own, ordered by events.
-        let status = unsafe { ffi::sd_rows_overlap_begin(self.handle, storage, slot_rows, host.as_mut_ptr(), (host.len() / WIDTH) as u64) };
+        // (`locked`: page-locked already, by a pass before that left them so: [`HostRows::take`])
+        let status = unsafe {
+            if locked { ffi::sd_rows_overlap_begin_locked(self.handle, storage, slot_rows, host.as_mut_ptr(), (host.len() / WIDTH) as u64) }
+            else { ffi::sd_rows_overlap_begin(self.handle, storage, slot_rows, host.as_mut_ptr(), (host.len() / WIDTH) as u64) }
+        };
         match check(status) {
             Ok(1) => {
                 let reason = last_error();
@@ -1693,7 +1874,7 @@ impl Backend {
                 released?;
                 Ok(RowsOverlapBegin::Refused(reason))
             }
-            Ok(_) => Ok(RowsOverlapBegin::Begun(RowsOverlap { handle: self.handle, done: false })),
+            Ok(_) => Ok(RowsOverlapBegin::Begun(RowsOverlap { handle: self.handle, done: false, kept: locked })),
             Err(error) => Err(error),
         }
     }
@@ -1911,12 +2092,12 @@ impl Backend {
 
     /// The batches' workspaces at `capacity` rows; if the device refuses them, as they were.
     fn prefill_buffers(&mut self, capacity: u64) -> Result<()> {
-        let (moe_rows, decoder_bytes) = (capacity * MOE_ROW + 65536, decoder_workspace_bytes(capacity));
+        let (moe_rows, decoder_bytes) = (prefill_moe_floats(capacity, self.grouped()), decoder_workspace_bytes(capacity));
         let (mut moe, mut decoder) = (std::ptr::null_mut(), std::ptr::null_mut());
         // SAFETY: a live handle and out-parameters; every plan follows on the native side.
         let refused = check(unsafe { ffi::sd_prefill_buffers(self.handle, capacity, moe_rows * 4, decoder_bytes, &mut moe, &mut decoder) })? == 1;
         let capacity = if refused { self.prefill_capacity } else { capacity };
-        let (moe_rows, decoder_bytes) = (capacity * MOE_ROW + 65536, decoder_workspace_bytes(capacity));
+        let (moe_rows, decoder_bytes) = (prefill_moe_floats(capacity, self.grouped()), decoder_workspace_bytes(capacity));
         for (key, pointer, rows) in [("@moe:workspace", moe, moe_rows), ("@scratch:decoder", decoder, decoder_bytes / 4)] {
             let entry = self.states.get_mut(key).ok_or("no such Straydog state")?;
             (entry.pointer, entry.rows) = (pointer, rows);
@@ -2720,6 +2901,24 @@ impl Backend {
         Ok(output)
     }
 
+    /// [`Backend::mtp_prologue`] and then the MTP layer `layer` on its rows, which stay on the device: no copy of them to the host and back.
+    /// `steps` of 2 to 512.
+    pub fn mtp_prologue_span(&mut self, operands: &[Operand], embeddings: &[f32], hidden: &[f32], layer: usize, position: u64) -> Result<()> {
+        let steps = hidden.len() / WIDTH;
+        if !hidden.len().is_multiple_of(WIDTH) || !(2..=512).contains(&steps) || steps as u64 > self.prefill_capacity
+            || embeddings.len() != steps * HIDDEN || operands.len() != 4 || layer >= 49 || position > 262144 - steps as u64
+            || !hidden.iter().all(|value| value.is_finite())
+        {
+            return Err("invalid Straydog MTP prologue span".into());
+        }
+        let (pointers, kinds) = self.operands(operands)?;
+        // SAFETY: `steps` rows of each array; the layer and its capacity checked natively.
+        check(unsafe {
+            ffi::sd_mtp_prologue_span(self.handle, pointers.as_ptr(), kinds.as_ptr(), steps as u64, embeddings.as_ptr(), hidden.as_ptr(),
+                                      layer as u64, position)
+        }).map(drop)
+    }
+
     /// One drafting step on this device: the MTP layer's prologue over `embeddings` and the hidden rows, the layer, and
     /// (with the head's four operands after the prologue's four) the vocabulary head on the layer's last row, in one
     /// call with no wait on the host between them. The hidden rows are `hidden`, or (`None`) the last of the
@@ -2945,6 +3144,18 @@ impl Backend {
         // SAFETY: the states and the buffer were reserved together on this device (or none, to take it back).
         check(unsafe { ffi::sd_capture_at(self.handle, row, states, count, buffer) })?;
         Ok(())
+    }
+
+    /// A layer-order pass's capture (set by [`Backend::capture_at`] with a row no batch reaches): `layer`'s recurrent states now, its chunk
+    /// having ended at the captured position.
+    pub fn capture_layer_now(&mut self, layer: usize) -> Result<()> {
+        if self.capture.is_none() { return Ok(()); }
+        // (its DeltaNet and convolution states, and the PLE history where the layer has it: every recurrent state a checkpoint takes)
+        let states: Vec<*mut c_void> = RECURRENT.iter().filter_map(|kind| self.states.get(&format!("{kind}blk.{layer}.")))
+            .map(|entry| entry.pointer).collect();
+        if states.is_empty() { return Ok(()); }
+        // SAFETY: a live handle; the states are this device's, taken by the capture where it reserved them.
+        check(unsafe { ffi::sd_capture_states_now(self.handle, states.as_ptr(), states.len() as u64) }).map(drop)
     }
 
     /// Whether the capture set by [`Backend::capture_at`] has copied every state it was to (a batch read another way copies none).
@@ -3787,6 +3998,18 @@ impl PageAlignedFloats {
     }
 }
 
+impl PageAlignedFloats {
+    /// The floats the allocation holds from the page-aligned start.
+    fn room(&self) -> usize {
+        self.backing.len() - self.offset
+    }
+
+    /// Use the first `floats` of the allocation (at most [`Self::room`]); what was there stays.
+    fn set_len(&mut self, floats: usize) {
+        self.len = floats.min(self.room());
+    }
+}
+
 impl std::ops::Deref for PageAlignedFloats {
     type Target = [f32];
     fn deref(&self) -> &[f32] {
@@ -4296,13 +4519,25 @@ mod ordinary_prefill_estimate_tests {
     use super::*;
     #[test]
     fn predicted_borrowed_batches_share_the_actual_workspace_boundaries() {
-        let full=prefill_workspace_bytes(LONG_PREFILL_ROWS)+2*ALLOCATION_TAIL;
-        assert_eq!(widened_prefill_rows(256,full),4096);
-        assert_eq!(widened_prefill_rows(256,full-1),2048);
-        let half=prefill_workspace_bytes(2048)+2*ALLOCATION_TAIL;
-        assert_eq!(widened_prefill_rows(256,half-1),1024);
-        assert_eq!(widened_prefill_rows(256,0),256);
-        assert_eq!(widened_prefill_rows(8192,full),8192);
+        let full=prefill_workspace_bytes(LONG_PREFILL_ROWS, false)+2*ALLOCATION_TAIL;
+        assert_eq!(widened_prefill_rows(256,full,false),4096);
+        assert_eq!(widened_prefill_rows(256,full-1,false),2048);
+        let half=prefill_workspace_bytes(2048, false)+2*ALLOCATION_TAIL;
+        assert_eq!(widened_prefill_rows(256,half-1,false),1024);
+        assert_eq!(widened_prefill_rows(256,0,false),256);
+        assert_eq!(widened_prefill_rows(8192,full,false),8192);
+    }
+
+    /// Decides: CUDA's grouped prompt experts take MOE_GROUPED_ROW floats a workspace row, so the VRAM of a 400-row batch of the F32 layout holds
+    /// 512 of theirs; a decode pass's sixteen rows keep MOE_ROW, and without them (the F32 GEMMs, HIP) the rows are MOE_ROW as before.
+    #[test]
+    fn grouped_prompt_experts_take_a_narrower_workspace_row() {
+        assert_eq!((MOE_ROW, MOE_GROUPED_ROW), (49_302, 33_702));
+        assert_eq!(prefill_moe_floats(384, false), 384 * MOE_ROW + 65536);
+        assert_eq!(prefill_moe_floats(384, true), 384 * MOE_GROUPED_ROW + 65536);
+        assert_eq!(prefill_moe_floats(8, true), prefill_moe_floats(8, false), "a decode pass's rows keep their layout");
+        assert!(prefill_workspace_bytes(512, true) < prefill_workspace_bytes(400, false));
+        assert!(prefill_moe_floats(2048, true) >= 2048 * BATCH_SCRATCH_ROW, "the other stages' row scratch stays beneath it");
     }
 }
 

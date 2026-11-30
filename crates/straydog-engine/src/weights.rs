@@ -407,6 +407,25 @@ impl Weights {
         Ok(())
     }
 
+    /// The trees' leaf levels read into the system's cache on a thread of their own at the background's priority ([`verity::Verifier::warm_level0`]),
+    /// once their trees are open; off with STRAYDOG_TREE_WARM=0.
+    pub fn warm_trees(&self) {
+        if std::env::var("STRAYDOG_TREE_WARM").is_ok_and(|value| value.trim() == "0") {
+            return;
+        }
+        let verifiers: Vec<Arc<verity::Verifier>> = self.verifiers.iter().flatten().cloned().collect();
+        if verifiers.is_empty() {
+            return;
+        }
+        let _ = std::thread::Builder::new().name("tree warm".into()).spawn(move || {
+            let _lowered = crate::host::Lowered::begin_reading(crate::host::Priority::Background);
+            let started = std::time::Instant::now();
+            let bytes: u64 = verifiers.iter().map(|verifier| verifier.warm_level0().unwrap_or(0)).sum();
+            eprintln!("Straydog trees: {:.2} GiB of leaf levels read into the system's cache in {:.2} s", bytes as f64 / (1u64 << 30) as f64,
+                      started.elapsed().as_secs_f64());
+        });
+    }
+
     /// The files a start reads through and checks against their pins, as their marks were when their trees were opened ([`verity::file_stamp`]): for
     /// the server to keep beside their trees once the load has checked them, so that the next start reads them unhashed. Only the files the load
     /// reads ([`Weights::files_to_read`]): a file it does not read whole, as the drafter's while the drafter is not in use, was not checked.

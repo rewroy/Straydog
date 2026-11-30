@@ -160,6 +160,9 @@ fn generate(engines: &mut [Engine<'_, files::Files>], files: &files::Files, draf
     // after a full history (seconds, count: they replay graphs)
     let (mut by_rows, mut after_verify, mut injecting, mut full) = ([(0.0, 0usize); 4], (0.0, 0usize), 0.0, (0.0, 0usize));
     let mut decode = straydog_engine::experts::Counts::default();
+    // the decode's counters a device's each (the devices of every engine in order)
+    let devices = |engines: &[Engine<'_, files::Files>]| engines.iter().flat_map(Engine::device_cache_counts).collect::<Vec<_>>();
+    let mut by_device: Vec<(u64, u64, u64, u64)> = Vec::new();
     for (index, prompt) in prompts.iter().enumerate() {
         engines.iter_mut().for_each(|engine| engine.reset());
         if let Some(drafter) = drafter.as_mut() {
@@ -179,7 +182,13 @@ fn generate(engines: &mut [Engine<'_, files::Files>], files: &files::Files, draf
         let (mut passes, mut rounds, mut drafted, mut widths, mut accepted_all, mut drafting) = (0, 0, 0, [0usize; 4], 0, 0.0);
         let mut verified = false;
         let before = counted(engines);
-        engines.iter_mut().for_each(|engine| drop(engine.take_profile()));
+        let device_before = devices(engines);
+        // (DS41_PROFILE: the prompt's phases, each engine's, before the generation's)
+        for (at, engine) in engines.iter_mut().enumerate() {
+            let mut phases: Vec<(&str, f64)> = engine.take_profile().into_iter().collect();
+            phases.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (phase, spent) in phases { println!("prefill prompt {index} run {} engine {at} phase {phase}: {spent:.3} s", settings.run); }
+        }
         let started = std::time::Instant::now();
         while emitted.len() < count {
             let next = emitted[emitted.len() - 1];
@@ -241,6 +250,14 @@ fn generate(engines: &mut [Engine<'_, files::Files>], files: &files::Files, draf
         }
         let seconds = started.elapsed().as_secs_f64();
         let after = counted(engines);
+        let device_after = devices(engines);
+        by_device.resize(device_after.len(), (0, 0, 0, 0));
+        for ((sum, a), b) in by_device.iter_mut().zip(&device_after).zip(&device_before) {
+            sum.0 += a.hits - b.hits;
+            sum.1 += a.host_hits - b.host_hits;
+            sum.2 += a.drive_reads - b.drive_reads;
+            sum.3 += a.writebacks - b.writebacks;
+        }
         decode.hits += after.hits - before.hits;
         decode.host_hits += after.host_hits - before.host_hits;
         decode.drive_reads += after.drive_reads - before.drive_reads;
@@ -281,6 +298,10 @@ fn generate(engines: &mut [Engine<'_, files::Files>], files: &files::Files, draf
              1e3 * all_seconds / all_tokens.max(1) as f64, 1e3 * all_seconds / all_passes.max(1) as f64);
     println!("  a decoded token: {:.1} VRAM hits, {:.1} host-tier fills, {:.1} drive reads", per_token(decode.hits), per_token(decode.host_hits),
              per_token(decode.drive_reads));
+    for (device, (hits, fills, reads, writebacks)) in by_device.iter().enumerate() {
+        println!("    device {device}: {:.1} VRAM hits, {:.1} host-tier fills, {:.1} drive reads, {:.1} write-backs a token", per_token(*hits),
+                 per_token(*fills), per_token(*reads), per_token(*writebacks));
+    }
     let mean = |(seconds, passes): (f64, usize)| 1e3 * seconds / passes.max(1) as f64;
     let rows: Vec<String> = by_rows.iter().enumerate().filter(|(_, sums)| sums.1 > 0)
         .map(|(at, &sums)| format!("{} rows {} at {:.2} ms", at + 1, sums.1, mean(sums))).collect();

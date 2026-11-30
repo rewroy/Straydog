@@ -4,7 +4,7 @@
 //! hc_step, and the router's route. Prints the wall time a launch as a bound.
 //!
 //! cargo run --release --features hip -p straydog-engine --example ds41_kernels [ITERATIONS], under the GPU lock
-//! (DS41_KERNELS_ONLY=TEXT: only the rows whose label holds TEXT, "hc_step" and "route" among them; DS41_KERNELS_ROWS=N: a pass of N
+//! (DS41_KERNELS_ONLY=TEXT: only the rows whose label holds TEXT, "hc_step", "hc_rows" and "route" among them; DS41_KERNELS_ROWS=N: a pass of N
 //! rows, each its own routes, DS41_KERNELS_SHARE=P percent (27) of them after the first row's an earlier row's expert, as a pass's are;
 //! DS41_KERNELS_DUMP=PATH: each expert row's last product and output to PATH.LABEL as F32, to compare two
 //! builds bit for bit).
@@ -149,6 +149,62 @@ fn main() -> Result<(), String> {
             std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
         }
         gpu.release_buffer(bank)?;
+    }
+    // hc_step over a prompt pass's rows (op_hc_step_rows_kernel, then its finish), the weights BF16 as a load makes them (tagged):
+    // DS41_KERNELS_ONLY=hc_rows; DS41_KERNELS_DUMP=PATH the streams, outputs and coefficients (to compare two builds bit for bit)
+    if wanted("hc_rows") {
+        let (hc, mix) = (4usize, 24usize);
+        let halves: Vec<u8> = random.floats(mix * hc * WIDTH, 0.01).iter().flat_map(|value| ((value.to_bits() >> 16) as u16).to_le_bytes()).collect();
+        let fn_rows = gpu.upload_bytes(&halves)?;
+        let tagged = (fn_rows.base() as usize | 1) as *const std::ffi::c_void;
+        let base = upload(&mut gpu, &random.floats(mix, 0.1));
+        let scale = upload(&mut gpu, &[0.5f32, 0.5, 0.5]);
+        let norm = upload(&mut gpu, &random.floats(WIDTH, 1.0));
+        for pass in [256usize, 4096] {
+            let x = upload(&mut gpu, &random.floats(pass * WIDTH, 1.0));
+            let residual = upload(&mut gpu, &random.floats(pass * hc * WIDTH, 1.0));
+            let (post_in, comb_in) = (upload(&mut gpu, &random.floats(pass * hc, 1.0)), upload(&mut gpu, &random.floats(pass * hc * hc, 0.3)));
+            let collapse = upload(&mut gpu, &random.floats(pass * hc, 1.0));
+            let stream = gpu.buffer((pass * hc * WIDTH * 4) as u64)?;
+            let (pre, post, comb) = (gpu.buffer((pass * hc * 4) as u64)?, gpu.buffer((pass * hc * 4) as u64)?, gpu.buffer((pass * hc * hc * 4) as u64)?);
+            let normed = gpu.buffer((pass * WIDTH * 4) as u64)?;
+            let row_values = 1 + WIDTH.div_ceil(64) * (mix + 2);
+            let workspace = gpu.buffer((pass * row_values * 4) as u64)?;
+            gpu.write_buffer(&workspace, 0, &vec![0u32; pass * row_values])?;
+            let launch = |gpu: &mut Backend| gpu.hc_step(Some((x.base(), residual.base(), post_in.base(), comb_in.base())), stream.base(),
+                Some((tagged, base.base(), scale.base(), pre.base(), post.base(), comb.base())), 20, 1e-6, 1e-20, collapse.base(), norm.base(),
+                pass as u64, hc as u64, WIDTH as u64, &workspace, normed.base(), None);
+            launch(&mut gpu)?;
+            let count = (iterations / 10).max(10);
+            let mut sink = [0f32; 1];
+            gpu.read_buffer(&normed, 0, &mut sink)?;
+            let started = std::time::Instant::now();
+            for _ in 0..count {
+                launch(&mut gpu)?;
+            }
+            gpu.read_buffer(&normed, 0, &mut sink)?;
+            let each = started.elapsed().as_secs_f64() / count as f64 * 1e6;
+            println!("hc_rows {pass} rows (4 x 5120, BF16 coefficients): {each:.1} us a launch (wall), {:.1} us a row", each / pass as f64);
+            if let Some(path) = &dump {
+                let mut values = vec![0f32; pass * hc * WIDTH + pass * WIDTH + pass * (2 * hc + hc * hc)];
+                let (streams, rest) = values.split_at_mut(pass * hc * WIDTH);
+                let (outputs, rest) = rest.split_at_mut(pass * WIDTH);
+                let (pres, rest) = rest.split_at_mut(pass * hc);
+                let (posts, combs) = rest.split_at_mut(pass * hc);
+                gpu.read_buffer(&stream, 0, streams)?;
+                gpu.read_buffer(&normed, 0, outputs)?;
+                gpu.read_buffer(&pre, 0, pres)?;
+                gpu.read_buffer(&post, 0, posts)?;
+                gpu.read_buffer(&comb, 0, combs)?;
+                let bytes: Vec<u8> = values.iter().flat_map(|value| value.to_le_bytes()).collect();
+                let mut path = std::path::PathBuf::from(path);
+                path.as_mut_os_string().push(format!(".hc_rows_{pass}"));
+                std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
+            }
+            for buffer in [x, residual, post_in, comb_in, collapse, stream, pre, post, comb, normed, workspace] {
+                gpu.release_buffer(buffer)?;
+            }
+        }
     }
     if !wanted("hc_step") && !wanted("route") {
         return Ok(());

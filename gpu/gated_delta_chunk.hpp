@@ -615,4 +615,297 @@ __global__ void __launch_bounds__(32 * gdn_scan_warps) gdn_chunk_scan_f32(float*
     #pragma unroll
     for (unsigned key = 0; key < KEYS; ++key) state[(head * 128 + own + key) * 128 + col] = m[key];
 }
+
+// The scan on the tensor cores (CUDA, sm_80 and later; the default there, STRAYDOG_GDN_SCAN=fp32 keeps gdn_chunk_scan_f32), the same chunk
+// algebra and the same inputs as gdn_chunk_scan_f32:
+//   gdn_chunk_scan_h<P, 1>: FP16 operands, a product one mma.sync m16n8k16 (F32 sums), the default;
+//   gdn_chunk_scan_h<P, 2>: each operand two FP16 pieces (the value rounded, then what it leaves rounded), a product three mma (hi hi, hi lo,
+//                           lo hi), which carries about F32's bits (STRAYDOG_GDN_SCAN=fp16x2: the control that a change of the sums alone
+//                           gives, for the quality yardstick).
+// A block of four warps takes 64 columns of one value head as gdn_chunk_scan_f32 does, a warp 16 columns and all 128 keys, its state transposed
+// (M^T, 16 columns x 128 keys) in sixteen m16n8 accumulator tiles: the A operand of the products against it, and each product's result is the
+// next one's A (an accumulator tile pair is an m16n8k16 A fragment):
+//   P^T = M^T K, S^T = M^T Q;  C^T = U^T - P^T W^T;  out^T = g S^T + C^T B^T;  M^T = g_end M^T + (e C)^T K^T,
+// every product from a zero accumulator and the state's decay in F32 fused multiply-adds with g_end as two floats, as the F32 kernel's. A
+// chunk's floats come in by cp.async while the chunk before is multiplied; the block then makes the chunk's B operands once (keys and queries
+// by token, keys by key, W and B), rounded to the form's pieces, in shared memory in the rows ldmatrix reads (8 rows of 16 bytes a matrix,
+// the rows in other banks), so a warp takes four B registers in one instruction and no warp rounds what another has. One layer's launch,
+// P = 1, RTX 5070 Ti, synthetic chunks: 384 tokens 0.170 ms (F32) -> 0.060 (fp16), 0.164 (fp16x2); 4,096 tokens 1.614 -> 0.491, 1.466.
+// This card's mma.sync with F32 sums runs at 51.7 TFLOPS, its F32 fused multiply-adds at 49.8: the forms gain by what each instruction
+// carries (a 16 x 8 x 16 product from registers) where the F32 kernel waits on shared memory for every operand.
+// On a real 32K read a launch's outputs are within 1.2e-3 of its largest output of the F32 kernel's (fp16; fp16x2 1.2e-5), its values well
+// inside FP16's range (|W| <= 1, |U| <= 10, |state| <= 26). By Qwen's fixed tokens (72 prompts of 16,896 to 30,720 tokens from nine texts,
+// 32 tokens each, the experts on their F32 kernels), against the F32 kernel and paired with the control's: KL 5.81e-3 (the control 5.85e-3,
+// Q8_0 K/V to FP16 K/V 5.40e-3), the difference -4e-5 [-1.5e-3, +1.2e-3] (95%, the prompts resampled); top-1 96.7% (-0.8 [-1.9, +0.1]);
+// perplexity +0.48% (+0.20 [-0.20, +0.60] points). A TF32 form (m16n8k8, 0.094 ms at 384 tokens) had a perplexity worse than the control's
+// (+0.47 [+0.05, +0.92] points) and is not kept.
+__device__ __forceinline__ void gdn_hmma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// Four 8 x 8 matrices of 16-bit pairs (or of 32-bit words), lanes 8 j .. 8 j + 7 giving matrix j's rows: r[j] is row lane / 4, pair lane % 4.
+__device__ __forceinline__ void gdn_ldsm4(uint32_t (&r)[4], const uint32_t* p) {
+    const unsigned at = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(at));
+}
+
+// Two floats as FP16 pieces packed in pairs (the first in the low half): word 0 the values rounded, word 1 (Mode 2) what they leave rounded.
+template<int Mode>
+__device__ __forceinline__ void gdn_hpack(float lo, float hi, uint32_t (&w)[Mode]) {
+    const __half2 h = __floats2half2_rn(lo, hi);
+    w[0] = *reinterpret_cast<const uint32_t*>(&h);
+    if constexpr (Mode == 2) {
+        const float2 back = __half22float2(h);
+        const __half2 l = __floats2half2_rn(lo - back.x, hi - back.y);
+        w[1] = *reinterpret_cast<const uint32_t*>(&l);
+    }
+}
+
+// An m16n8k16 A operand (16 x 16) from two m16n8 accumulator tiles, as Mode piece operands.
+template<int Mode>
+__device__ __forceinline__ void gdn_ha(const float (&t0)[4], const float (&t1)[4], uint32_t (&a)[Mode][4]) {
+    uint32_t w[Mode];
+    gdn_hpack<Mode>(t0[0], t0[1], w); for (int k = 0; k < Mode; ++k) a[k][0] = w[k];
+    gdn_hpack<Mode>(t0[2], t0[3], w); for (int k = 0; k < Mode; ++k) a[k][1] = w[k];
+    gdn_hpack<Mode>(t1[0], t1[1], w); for (int k = 0; k < Mode; ++k) a[k][2] = w[k];
+    gdn_hpack<Mode>(t1[2], t1[3], w); for (int k = 0; k < Mode; ++k) a[k][3] = w[k];
+}
+
+// D += A B for piece operands: Mode 1 one mma; Mode 2 the two smaller products into `fine`, the large one into `large` (not `small`: a macro of the Windows headers).
+template<int Mode>
+__device__ __forceinline__ void gdn_hprod(float (&large)[4], float (&fine)[4], const uint32_t (&a)[Mode][4], const uint32_t (&b0)[Mode], const uint32_t (&b1)[Mode]) {
+    if constexpr (Mode == 2) {
+        gdn_hmma(fine, a[1], b0[0], b1[0]);
+        gdn_hmma(fine, a[0], b0[1], b1[1]);
+    }
+    gdn_hmma(large, a[0], b0[0], b1[0]);
+}
+
+constexpr unsigned gdn_h_kq = 68, gdn_h_row = 12;   // words a row: a token's 64 key pairs and 4 of padding; 8 pairs and 4 (keys, W, B)
+
+constexpr size_t gdn_tc_floats = 2 * 128 * 16 + 2 * 16 * 16 + 2 * 16;   // a chunk's floats as they come: keys and queries, W, B, g and e
+
+template<int Mode> constexpr size_t gdn_h_shared_bytes() {
+    return 4 * (gdn_tc_floats + 2 * 16 + size_t(Mode) * (2 * 16 * gdn_h_kq + 128 * gdn_h_row + 2 * 16 * gdn_h_row));
+}
+
+// The parts the forms share: the chunk's floats issued by cp.async, a thread's U, and where the state's tiles are.
+template<int P>
+struct GdnTcChunk {
+    using H = QwenHeads<P>;
+    static constexpr unsigned CT = gdn_chunk_tokens, THREADS = 32 * gdn_scan_warps, KQF = 2 * 128 * CT;
+    const GdnChunkLayout<P> layout;
+    const float* scratch;
+    size_t head, kh, c0;
+    unsigned thread, gid, tig;
+    __device__ GdnTcChunk(size_t count, const float* scratch_) : layout(count), scratch(scratch_) {
+        thread = threadIdx.x;
+        const unsigned warp = thread / 32, lane = thread % 32;
+        gid = lane / 4; tig = lane % 4;
+        head = blockIdx.x; kh = head % H::key;
+        c0 = (size_t(blockIdx.y) * gdn_scan_warps + warp) * 16;
+    }
+    __device__ void issue(float* in, size_t chunk) const {
+        const float* keys = scratch + layout.pieces + (chunk * H::key + kh) * gdn_piece_floats;
+        const size_t at = (chunk * H::value + head) * 256;
+        for (unsigned i = thread; i < KQF / 4; i += THREADS) gdn_copy16(in + 4 * i, keys + 4 * i);
+        if (thread < CT * CT / 4) {
+            gdn_copy16(in + KQF + 4 * thread, scratch + layout.w + at + 4 * thread);
+            gdn_copy16(in + KQF + CT * CT + 4 * thread, scratch + layout.b + at + 4 * thread);
+        }
+        if (thread < CT / 2) gdn_copy16(in + KQF + 2 * CT * CT + 4 * thread, scratch + layout.v + (chunk * H::value + head) * 2 * CT + 4 * thread);
+        gdn_copy_commit();
+    }
+    // This thread's U for a chunk: (column c0 + gid (+8), token 8 nt + 2 tig (+1)), as its accumulators hold C^T.
+    __device__ void fetch(float (&u)[2][4], size_t chunk) const {
+        #pragma unroll
+        for (unsigned nt = 0; nt < 2; ++nt)
+            #pragma unroll
+            for (unsigned i = 0; i < 4; ++i) {
+                const unsigned t = 8 * nt + 2 * tig + (i & 1), c = gid + 8 * (i >> 1);
+                u[nt][i] = scratch[layout.u + ((chunk * CT + t) * H::value + head) * 128 + c0 + c];
+            }
+    }
+    // The state, transposed: tile kt holds keys 8 kt .. 8 kt + 7; element i is (column gid + 8 (i >> 1), key 8 kt + 2 tig + (i & 1)).
+    __device__ size_t state_at(unsigned kt, unsigned i) const { return (head * 128 + 8 * kt + 2 * tig + (i & 1)) * 128 + c0 + gid + 8 * (i >> 1); }
+};
+
+template<int P, int Mode>
+__global__ void __launch_bounds__(32 * gdn_scan_warps) gdn_chunk_scan_h(float* state, size_t count, const float* scratch, float* output, float* history) {
+#if __CUDA_ARCH__ >= 800   // (sm_75 has no m16n8k16: gdn_chunk_scan_cuda does not launch this kernel there)
+    using H = QwenHeads<P>;
+    using C = GdnTcChunk<P>;
+    constexpr unsigned CT = C::CT, THREADS = C::THREADS, KQF = C::KQF, KQ = 2 * CT * gdn_h_kq, KT = 128 * gdn_h_row, WB = 2 * CT * gdn_h_row;
+    extern __shared__ SD_ALIGN(16) float smem[];
+    float* in = smem;
+    float* ge = in + gdn_tc_floats;                              // g and e of the chunk being multiplied
+    uint32_t* kq = reinterpret_cast<uint32_t*>(ge + 2 * CT);    // [piece][keys 0, queries 1][token][key pair]
+    uint32_t* kk = kq + Mode * KQ;                              // [piece][key][token pair]
+    uint32_t* wb = kk + Mode * KT;                              // [piece][W 0, B 1][token t][pair of s]
+    const C at(count, scratch);
+    const unsigned lane = threadIdx.x % 32, lrow = 8 * (lane / 16) + lane % 8, lhalf = 4 * (lane / 8 % 2);   // what this lane gives ldmatrix
+    const size_t chunks = (count + CT - 1) / CT;
+    const size_t block = size_t(blockIdx.y) * gridDim.x + blockIdx.x, blocks = size_t(gridDim.x) * gridDim.y;
+    for (size_t i = block * THREADS + at.thread; i < 4 * H::channels; i += blocks * THREADS) history[i] = scratch[at.layout.history + i];
+    float m[16][4], next_u[2][4];
+    #pragma unroll
+    for (unsigned kt = 0; kt < 16; ++kt)
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) m[kt][i] = state[at.state_at(kt, i)];
+    at.issue(in, 0);
+    at.fetch(next_u, 0);
+    for (size_t chunk = 0; chunk < chunks; ++chunk) {
+        const size_t first = chunk * CT;
+        float u[2][4];
+        #pragma unroll
+        for (unsigned nt = 0; nt < 2; ++nt) for (unsigned i = 0; i < 4; ++i) u[nt][i] = next_u[nt][i];
+        gdn_copy_wait();
+        __syncthreads();   // (this chunk's floats are in; the chunk before's operands are no longer read)
+        for (unsigned i = at.thread; i < 2 * 64 * CT; i += THREADS) {
+            const unsigned t = i % CT, pair = i / CT % 64, which = i / (64 * CT);
+            const float* src = in + which * 128 * CT;
+            uint32_t w[Mode];
+            gdn_hpack<Mode>(src[2 * pair * CT + t], src[(2 * pair + 1) * CT + t], w);
+            #pragma unroll
+            for (int k = 0; k < Mode; ++k) kq[k * KQ + (which * CT + t) * gdn_h_kq + pair] = w[k];
+        }
+        for (unsigned i = at.thread; i < 128 * (CT / 2); i += THREADS) {
+            const unsigned pair = i % (CT / 2), key = i / (CT / 2);
+            const float2 v = *reinterpret_cast<const float2*>(in + key * CT + 2 * pair);
+            uint32_t w[Mode];
+            gdn_hpack<Mode>(v.x, v.y, w);
+            #pragma unroll
+            for (int k = 0; k < Mode; ++k) kk[k * KT + key * gdn_h_row + pair] = w[k];
+        }
+        for (unsigned i = at.thread; i < 2 * CT * (CT / 2); i += THREADS) {
+            const unsigned pair = i % (CT / 2), t = i / (CT / 2) % CT, which = i / (CT * CT / 2);
+            const float2 v = *reinterpret_cast<const float2*>(in + KQF + which * CT * CT + t * CT + 2 * pair);
+            uint32_t w[Mode];
+            gdn_hpack<Mode>(v.x, v.y, w);
+            #pragma unroll
+            for (int k = 0; k < Mode; ++k) wb[k * WB + (which * CT + t) * gdn_h_row + pair] = w[k];
+        }
+        if (at.thread < 2 * CT) ge[at.thread] = in[KQF + 2 * CT * CT + at.thread];
+        __syncthreads();   // (the operands are made; the floats are free for the next chunk's)
+        if (chunk + 1 < chunks) { at.issue(in, chunk + 1); at.fetch(next_u, chunk + 1); }
+        const float* sg = ge, *se = ge + CT;
+        // P^T = M^T K and S^T = M^T Q over the 128 keys, sixteen at a time.
+        float pl[2][4] = {}, ps[2][4] = {}, ql[2][4] = {}, qs[2][4] = {};
+        #pragma unroll
+        for (unsigned ks = 0; ks < 8; ++ks) {
+            uint32_t a[Mode][4], kb[Mode][4], qb[Mode][4];
+            gdn_ha<Mode>(m[2 * ks], m[2 * ks + 1], a);
+            #pragma unroll
+            for (int k = 0; k < Mode; ++k) {
+                gdn_ldsm4(kb[k], kq + k * KQ + lrow * gdn_h_kq + 8 * ks + lhalf);
+                gdn_ldsm4(qb[k], kq + k * KQ + (CT + lrow) * gdn_h_kq + 8 * ks + lhalf);
+            }
+            #pragma unroll
+            for (unsigned nt = 0; nt < 2; ++nt) {
+                uint32_t k0[Mode], k1[Mode], q0[Mode], q1[Mode];
+                #pragma unroll
+                for (int k = 0; k < Mode; ++k) { k0[k] = kb[k][2 * nt]; k1[k] = kb[k][2 * nt + 1]; q0[k] = qb[k][2 * nt]; q1[k] = qb[k][2 * nt + 1]; }
+                gdn_hprod<Mode>(pl[nt], ps[nt], a, k0, k1);
+                gdn_hprod<Mode>(ql[nt], qs[nt], a, q0, q1);
+            }
+        }
+        float p[2][4], s[2][4];
+        #pragma unroll
+        for (unsigned nt = 0; nt < 2; ++nt) for (unsigned i = 0; i < 4; ++i) { p[nt][i] = pl[nt][i] + ps[nt][i]; s[nt][i] = ql[nt][i] + qs[nt][i]; }
+        // C^T = U^T - P^T W^T and out^T = g S^T + C^T B^T.
+        float c[2][4];
+        {
+            uint32_t a[Mode][4], b[Mode][4];
+            gdn_ha<Mode>(p[0], p[1], a);
+            #pragma unroll
+            for (int k = 0; k < Mode; ++k) gdn_ldsm4(b[k], wb + k * WB + lrow * gdn_h_row + lhalf);
+            #pragma unroll
+            for (unsigned nt = 0; nt < 2; ++nt) {
+                uint32_t b0[Mode], b1[Mode];
+                #pragma unroll
+                for (int k = 0; k < Mode; ++k) { b0[k] = b[k][2 * nt]; b1[k] = b[k][2 * nt + 1]; }
+                float dl[4] = {}, ds[4] = {};
+                gdn_hprod<Mode>(dl, ds, a, b0, b1);
+                #pragma unroll
+                for (unsigned i = 0; i < 4; ++i) c[nt][i] = u[nt][i] - (dl[i] + ds[i]);
+            }
+        }
+        {
+            uint32_t a[Mode][4], b[Mode][4];
+            gdn_ha<Mode>(c[0], c[1], a);
+            #pragma unroll
+            for (int k = 0; k < Mode; ++k) gdn_ldsm4(b[k], wb + k * WB + (CT + lrow) * gdn_h_row + lhalf);
+            #pragma unroll
+            for (unsigned nt = 0; nt < 2; ++nt) {
+                uint32_t b0[Mode], b1[Mode];
+                #pragma unroll
+                for (int k = 0; k < Mode; ++k) { b0[k] = b[k][2 * nt]; b1[k] = b[k][2 * nt + 1]; }
+                float dl[4] = {}, ds[4] = {};
+                gdn_hprod<Mode>(dl, ds, a, b0, b1);
+                #pragma unroll
+                for (unsigned i = 0; i < 4; ++i) {
+                    const unsigned tt = 8 * nt + 2 * at.tig + (i & 1), col = at.gid + 8 * (i >> 1);
+                    if (first + tt < count) output[((first + tt) * H::value + at.head) * 128 + at.c0 + col] = fmaf(sg[tt], s[nt][i], dl[i] + ds[i]);
+                }
+            }
+        }
+        // M^T = g_end M^T + (e C)^T K^T (e_end is 1: its slot carries g_end's low part).
+        #pragma unroll
+        for (unsigned nt = 0; nt < 2; ++nt)
+            #pragma unroll
+            for (unsigned i = 0; i < 4; ++i) {
+                const unsigned tt = 8 * nt + 2 * at.tig + (i & 1);
+                c[nt][i] *= tt == CT - 1 ? 1.0f : se[tt];
+            }
+        const float gend = sg[CT - 1], gend_low = se[CT - 1];
+        uint32_t a[Mode][4];
+        gdn_ha<Mode>(c[0], c[1], a);
+        #pragma unroll
+        for (unsigned kt = 0; kt < 16; kt += 2) {
+            uint32_t b[Mode][4];
+            #pragma unroll
+            for (int k = 0; k < Mode; ++k) gdn_ldsm4(b[k], kk + k * KT + (8 * kt + lrow) * gdn_h_row + lhalf);
+            #pragma unroll
+            for (unsigned h = 0; h < 2; ++h) {
+                float acc[4] = {};
+                if constexpr (Mode == 2) {
+                    gdn_hmma(acc, a[1], b[0][2 * h], b[0][2 * h + 1]);
+                    gdn_hmma(acc, a[0], b[1][2 * h], b[1][2 * h + 1]);
+                }
+                gdn_hmma(acc, a[0], b[0][2 * h], b[0][2 * h + 1]);
+                #pragma unroll
+                for (unsigned i = 0; i < 4; ++i) m[kt + h][i] = fmaf(m[kt + h][i], gend, fmaf(m[kt + h][i], gend_low, acc[i]));
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned kt = 0; kt < 16; ++kt)
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) state[at.state_at(kt, i)] = m[kt][i];
+#endif
+}
+
+// The CUDA scan's form (STRAYDOG_GDN_SCAN, read once per Device) from sm_80: fp32 gdn_chunk_scan_f32, fp16x2 the two-piece form, anything else
+// (unset) the FP16 form; before sm_80 gdn_chunk_scan_f32.
+inline int gdn_scan_form_named(const char* name) {
+    const std::string form = name ? name : "";
+    return form == "fp32" ? 0 : form == "fp16x2" ? 2 : 1;
+}
+template<int P>
+void gdn_chunk_scan_cuda(Device& d, float* state, size_t count, const float* scratch, float* output, float* history) {
+    using H = QwenHeads<P>;
+    if (d.gdn_scan_form < 0) d.gdn_scan_form = d.mma_f16 ? gdn_scan_form_named(std::getenv("STRAYDOG_GDN_SCAN")) : 0;
+    const dim3 grid(unsigned(H::value), unsigned(128 / (16 * gdn_scan_warps)));
+    const unsigned threads = 32 * gdn_scan_warps;
+    switch (d.gdn_scan_form) {
+        case 1: gdn_chunk_scan_h<P, 1><<<grid, threads, gdn_h_shared_bytes<1>(), d.stream>>>(state, count, scratch, output, history); return;
+        case 2:
+            check(cudaFuncSetAttribute(gdn_chunk_scan_h<P, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(gdn_h_shared_bytes<2>())));
+            gdn_chunk_scan_h<P, 2><<<grid, threads, gdn_h_shared_bytes<2>(), d.stream>>>(state, count, scratch, output, history);
+            return;
+        default: gdn_chunk_scan_f32<P><<<grid, threads, 0, d.stream>>>(state, count, scratch, output, history); return;
+    }
+}
 #endif

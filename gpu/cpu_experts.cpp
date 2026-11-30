@@ -714,7 +714,9 @@ bool read_mapped(const Engine& engine, uint8_t* target, const uint8_t* source, u
         overlapped.hEvent = event.handle;
         DWORD done = 0;
         if (!event.handle || bytes > MAXDWORD) return false;
-        if (!ReadFile(mapped.file, target, DWORD(bytes), nullptr, &overlapped) && GetLastError() != ERROR_IO_PENDING) return false;
+        // (a read the cache finished at once gives its count here; only a pending one is waited for)
+        if (ReadFile(mapped.file, target, DWORD(bytes), &done, &overlapped)) return done == bytes;
+        if (GetLastError() != ERROR_IO_PENDING) return false;
         return GetOverlappedResult(mapped.file, &overlapped, &done, TRUE) && done == bytes;
     }
     return false;
@@ -1296,7 +1298,10 @@ int sd_cpu_gather_file(void* handle, const uint8_t* base, uint64_t bytes, void* 
         auto* engine = static_cast<Engine*>(handle);
         if (!engine || !base || !bytes || !file) throw std::runtime_error("invalid Straydog CPU gather file");
 #if defined(_WIN32)
-        HANDLE reads = ReOpenFile(static_cast<HANDLE>(file), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_OVERLAPPED);
+        // (random access: the cache reads what a gather asks for and no further, where its read-ahead would bring in the next experts' bytes, which
+        // the gather's ranges of absent experts skip)
+        HANDLE reads = ReOpenFile(static_cast<HANDLE>(file), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS);
         // (no handle: the gather copies from the mapping)
         if (reads != INVALID_HANDLE_VALUE) engine->files.push_back({base, bytes, reads});
 #endif

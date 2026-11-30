@@ -210,6 +210,17 @@ unsafe extern "C" {
     pub fn sd_test_refuse_host(count: u64) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_test_expand(
+        handle: *mut ::std::os::raw::c_void,
+        weights: *const ::std::os::raw::c_void,
+        kind: ::std::os::raw::c_int,
+        rows: u64,
+        cols: u64,
+        output: *mut ::std::os::raw::c_void,
+        generic: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_test_fail_streamed(count: u64) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
@@ -351,6 +362,13 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn sd_capture_done(handle: *mut ::std::os::raw::c_void) -> u64;
+}
+unsafe extern "C" {
+    pub fn sd_capture_states_now(
+        handle: *mut ::std::os::raw::c_void,
+        states: *const *mut ::std::os::raw::c_void,
+        count: u64,
+    ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
     pub fn sd_state_copy(
@@ -2016,6 +2034,15 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_rows_overlap_begin_locked(
+        handle: *mut ::std::os::raw::c_void,
+        storage: *mut ::std::os::raw::c_void,
+        slot_rows: u64,
+        host: *mut f32,
+        host_rows: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_rows_overlap_up(
         handle: *mut ::std::os::raw::c_void,
         chunk: u64,
@@ -2046,6 +2073,15 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn sd_rows_overlap_end(handle: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_rows_overlap_end_kept(
+        handle: *mut ::std::os::raw::c_void,
+        host: *mut *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_host_unlock(host: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
     pub fn sd_rows_overlap_times(
@@ -2320,6 +2356,18 @@ unsafe extern "C" {
         embeddings: *const f32,
         hidden: *const f32,
         output: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_mtp_prologue_span(
+        handle: *mut ::std::os::raw::c_void,
+        pointers: *const *mut ::std::os::raw::c_void,
+        kinds: *const ::std::os::raw::c_int,
+        steps: u64,
+        embeddings: *const f32,
+        hidden: *const f32,
+        layer: u64,
+        position: u64,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {

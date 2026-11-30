@@ -373,7 +373,10 @@ void prefill_span(Device& d,size_t begin,size_t end,size_t position,size_t steps
         // Between attention and MoE the expert workspace is idle; it holds batch rows.
         const auto& experts=*d.resident.find(plan.moe)->second;
         float* scratch=experts.workspace;
-        if (steps*std::max({hc_batch_floats,gdn_batch_floats,qsa_batch_floats})>experts.capacity*49302+65536)
+        // (the workspace's own size: the layer order's prompt buffers on CUDA take moe_grouped_row floats a row, not 49302)
+        const auto held=d.allocations.find(experts.workspace);
+        const size_t workspace_floats=held!=d.allocations.end() ? held->second/4 : experts.capacity*49302+65536;
+        if (steps*std::max({hc_batch_floats,gdn_batch_floats,qsa_batch_floats})>workspace_floats)
             throw std::runtime_error("prefill batch exceeds the resident expert workspace");
         const bool linear=decoder_linear(layer);
         SD_PREFILL_OBSERVE(d,layer,0,position,steps,10240,hidden);

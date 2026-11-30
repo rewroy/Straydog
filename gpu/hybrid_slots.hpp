@@ -1487,6 +1487,8 @@ static void point_prefill_bank(Device& d, ResidentMoe& plan, void* storage, uint
 }
 // `ahead`: the bank goes into the half the computing layer does not use (two halves only), while that layer's compute is still being
 // queued, and the layer's turn points the table at it (commit_prefill_bank): the copies have the rest of that layer's compute to land in.
+// Whether `bytes` at `host` lie in a range sd_host_register or sd_host_pin page-locked (transfer.hpp).
+bool host_range_registered(const void* host, size_t bytes);
 void load_prefill_bank(Device& d, size_t layer, void* storage, size_t bytes,
                        const uint8_t* const* sources = nullptr, const uint64_t* source_bytes = nullptr, bool ahead = false) {
     const auto decoder = d.decoder.find(layer);
@@ -1524,6 +1526,12 @@ void load_prefill_bank(Device& d, size_t layer, void* storage, size_t bytes,
             if (!source_bytes || !sources[role] || source_bytes[role] != plan.host_bytes[role] * plan.experts)
                 throw std::runtime_error("invalid copied layer bank source");
     }
+    // (a copied layer whose read-ahead buffer is page-locked (the engine's lock_bank_buffer): its roles go to the VRAM straight from it, as the
+    // mapping's registered banks do, with no gather through the staging; the copies are waited for before the load returns, the buffer being
+    // read into again once it has)
+    bool locked_sources = sources != nullptr;
+    for (size_t role = 0; role < 3 && locked_sources; ++role)
+        locked_sources = host_range_registered(sources[role], size_t(source_bytes[role]));
     if (d.copier) d.copier->wait();
     // (the copies: the hint, the gather of a copied layer and its copies, behind the half's last compute on the copy stream, then the event
     // after them. Loaded ahead, they run on a thread of their own (bank_loader) while this thread queues the layer's compute: a copied layer's
@@ -1533,7 +1541,7 @@ void load_prefill_bank(Device& d, size_t layer, void* storage, size_t bytes,
     const bool from_copies = sources != nullptr;
     auto* bank = static_cast<uint8_t*>(storage) + (halves ? size_t(use) * half : 0);
     const bool after_free = halves && d.layer_bank_used[use];
-    auto copies = [&d, &plan, layer, required, entry, bank, use, after_free, from_copies, c0 = copied[0], c1 = copied[1], c2 = copied[2]]() {
+    auto copies = [&d, &plan, layer, required, entry, bank, use, after_free, from_copies, locked_sources, c0 = copied[0], c1 = copied[1], c2 = copied[2]]() {
     const uint8_t* const own[3] = {c0, c1, c2};
     const uint8_t* const* sources = from_copies ? own : nullptr;
     (void)layer; (void)required; (void)use;
@@ -1552,19 +1560,23 @@ void load_prefill_bank(Device& d, size_t layer, void* storage, size_t bytes,
     trace.hint_ns += layer_trace_tick() - hint_started;
 #endif
     if (after_free) check(hipStreamWaitEvent(d.copy_stream, d.layer_bank_free[use], 0));
-    if (!sources && plan.mapped[0]) {
+    if ((!sources && plan.mapped[0]) || locked_sources) {
         size_t offset = 0;
 #if defined(STRAYDOG_PREFILL_OBSERVER)
         trace.before_copy(0);
 #endif
         for (size_t role = 0; role < 3; ++role) {
-            check(hipMemcpy2DAsync(bank + offset, entry, plan.host[role], plan.host_bytes[role], plan.host_bytes[role], plan.experts,
-                                   hipMemcpyHostToDevice, d.copy_stream));
+            check(hipMemcpy2DAsync(bank + offset, entry, locked_sources ? sources[role] : plan.host[role], plan.host_bytes[role], plan.host_bytes[role],
+                                   plan.experts, hipMemcpyHostToDevice, d.copy_stream));
             offset += plan.host_bytes[role];
         }
 #if defined(STRAYDOG_PREFILL_OBSERVER)
         trace.after_copy(0);
 #endif
+        if (locked_sources) {
+            check(hipStreamSynchronize(d.copy_stream));
+            d.bank_locked_copies += 1;
+        }
     } else {
         // The same authenticated mapping/file gather as ordinary streaming, overlapped with the previous half's DMA.
         const size_t half = d.slots.chunk / 2;

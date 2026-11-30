@@ -236,6 +236,13 @@ impl Backend {
             sinks.pointer.cast(), heads, slots, anchor, anchor_at.map_or(std::ptr::null(), |at| at.cast()), history, out.cast()) })
     }
 
+    /// Tests: `rows` x `cols` of `weights` (format `kind`) expanded to FP16 into `output`, as a GEMM takes them or (`generic`) through the
+    /// generic expansion; waited for.
+    pub fn test_expand(&mut self, weights: &Buffer, kind: u32, rows: u64, cols: u64, output: &Buffer, generic: bool) -> Result<()> {
+        // SAFETY: a live handle; the buffers are this device's, `output` sized by the caller (the expansion is checked by its test).
+        check(unsafe { ffi::sd_test_expand(self.handle(), weights.pointer.cast(), kind as i32, rows, cols, output.pointer, i32::from(generic)) })
+    }
+
     pub fn release_buffer(&mut self, buffer: Buffer) -> Result<()> {
         // SAFETY: a live handle; the library refuses pointers it did not allocate.
         check(unsafe { ffi::sd_release(self.handle(), buffer.pointer) })
@@ -337,15 +344,17 @@ impl Backend {
     /// `probabilities` (a float a slot; needs `sample_at`) each drawn token's probability under the softmax it was drawn from
     /// is stored there (0 where it is not valid).
     #[allow(clippy::too_many_arguments)]
-    pub fn dspark_head(&mut self, body: P, tail: Option<(P, u64)>, hidden: P, w1: &Buffer, w2: &Buffer, conf: &Buffer,
+    pub fn dspark_head(&mut self, body: P, tail: Option<(P, u64)>, hidden: P, (w1, w1_q8): (&Buffer, bool), (w2, w2_q8): (&Buffer, bool), conf: &Buffer,
                        slots: u64, vocabulary: u64, rank: u64, width: u64, anchor: u32, anchor_at: Option<P>, sample_at: Option<P>,
                        threshold: f32, minimum: u64, logits: M, tokens: M, confidences: M,
                        count: M, probabilities: Option<M>, scratch: &Buffer) -> Result<()> {
         let (tail, first) = tail.map_or((std::ptr::null(), 0), |(tail, first)| (tail, first));
         // SAFETY: a live handle; the native op checks shapes and all device allocation ranges.
         check(unsafe {
-            ffi::sd_op_dspark_head(self.handle(), body.cast(), tail.cast(), first, hidden.cast(), w1.pointer.cast_const(),
-                w2.pointer.cast_const(), conf.pointer.cast(), slots, vocabulary, rank, width, anchor, anchor_at.map_or(std::ptr::null(), |at| at.cast()),
+            ffi::sd_op_dspark_head(self.handle(), body.cast(), tail.cast(), first, hidden.cast(),
+                // (W1's and W2's addresses with bit 0 set where they are Q8_0, as the hyper-connection weights mark BF16)
+                (w1.pointer as usize | usize::from(w1_q8)) as *const c_void,
+                (w2.pointer as usize | usize::from(w2_q8)) as *const c_void, conf.pointer.cast(), slots, vocabulary, rank, width, anchor, anchor_at.map_or(std::ptr::null(), |at| at.cast()),
                 sample_at.map_or(std::ptr::null(), |at| at.cast()), threshold, minimum, logits.cast(), tokens.cast(), confidences.cast(), count.cast(),
                 probabilities.map_or(std::ptr::null_mut(), |at| at.cast()), scratch.pointer.cast(), scratch.bytes)
         })

@@ -9,11 +9,28 @@
 inline size_t capture_row(const Device& d, size_t steps) {
     return d.capture.buffer && d.capture.row < steps ? d.capture.row : 0;
 }
+// (CUDA builds: the state's words are written into the buffer through its device address by a kernel on the device's stream, not copied
+// there. A copy on the device's stream waits on a copy engine for the compute queued before it, and a layer-order pass's bank copies,
+// issued on the copy stream while that compute ran, waited behind it: a 35,910-token prompt with its turn's checkpoint in the pass, served
+// at --vram 12 on an RTX 5070 Ti PC, left the GPU without its next layer's bank 17-84 ms at the start of every layer after a DeltaNet
+// layer, 1.8 s, where a prompt whose checkpoint ended its pass waited 1 ms a layer. Written by the kernel, that prompt took 13.9-14.2 s
+// where it took 16.2-16.8 s, its bank loads waiting 0.10-0.11 s for the staging where they waited 4.0-4.6 s)
+__global__ void capture_words_kernel(const uint32_t* from, uint32_t* to, size_t words) {
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < words; i += size_t(gridDim.x) * blockDim.x) to[i] = from[i];
+}
 inline void capture_state(Device& d, const void* state) {
     const auto found = d.capture.offsets.find(state);
     if (!d.capture.buffer || found == d.capture.offsets.end()) return;
-    check(hipMemcpyAsync(d.capture.buffer + found->second, state, d.allocations.find(const_cast<void*>(state))->second,
-                         hipMemcpyDeviceToHost, d.stream));
+    const size_t bytes = d.allocations.find(const_cast<void*>(state))->second;
+    if (d.capture.view && bytes > 0 && bytes % 4 == 0 && found->second % 4 == 0) {
+        const size_t words = bytes / 4;
+        const unsigned blocks = unsigned(std::min<size_t>((words + 255) / 256, 1024));
+        capture_words_kernel<<<blocks, 256, 0, d.stream>>>(static_cast<const uint32_t*>(state),
+                                                         reinterpret_cast<uint32_t*>(d.capture.view + found->second), words);
+        check(hipGetLastError());
+    } else {
+        check(hipMemcpyAsync(d.capture.buffer + found->second, state, bytes, hipMemcpyDeviceToHost, d.stream));
+    }
     ++d.capture.done;
 }
 
@@ -179,14 +196,13 @@ void gdn_prefill(Device& d, void* const* pointers, const int* kinds, void* conv,
             continue;
         }
 #else
-        // (CUDA: the same chunks of 16 tokens, the scan in F32 FMAs on a warp a head's 32 columns: gdn_chunk_scan_f32)
+        // (CUDA: the same chunks of 16 tokens, the scan on the tensor cores with FP16 operands from sm_80, else in F32 FMAs: gdn_chunk_scan_cuda)
         if (d.gdn_chunked && count > 1 && GdnChunkLayout<P>(count).total <= d.input_capacity) {
             gdn_chunk_prep<P><<<dim3(unsigned((count + gdn_chunk_tokens - 1) / gdn_chunk_tokens), unsigned(H::key)), 640, 0, d.stream>>>(rows,
                 static_cast<const float*>(conv), static_cast<const float*>(pointers[5]), beta + first * H::value, alpha + first * H::value,
                 static_cast<const float*>(pointers[6]), static_cast<const float*>(pointers[7]), count, d.input);
             phase(d, "gdn_prep");
-            gdn_chunk_scan_f32<P><<<dim3(unsigned(H::value), unsigned(128 / (16 * gdn_scan_warps))), 32 * gdn_scan_warps, 0, d.stream>>>(static_cast<float*>(recurrent), count, d.input, rows,
-                static_cast<float*>(conv));
+            gdn_chunk_scan_cuda<P>(d, static_cast<float*>(recurrent), count, d.input, rows, static_cast<float*>(conv));
             phase(d, "gdn_scan");
             gdn_post<<<unsigned(count * H::value), 128, 0, d.stream>>>(rows, gate + first * H::gate, static_cast<const float*>(pointers[8]),
                 post + first * H::gate);

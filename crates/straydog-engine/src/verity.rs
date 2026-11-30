@@ -441,6 +441,8 @@ pub struct Verifier {
     /// Checked level-0 blocks, bounded, CLOCK-evicted.
     cache: Mutex<Level0>,
     pub tree_reads: AtomicU64,
+    /// The reads of the tree file those blocks took (one for a run of blocks a check missed).
+    pub tree_read_calls: AtomicU64,
 }
 
 struct Level0 {
@@ -498,6 +500,7 @@ impl Verifier {
             geometry, tree, digest: *digest, level0, resident: std::sync::OnceLock::new(),
             cache: Mutex::new(Level0 { blocks: HashMap::new(), order: Vec::new(), hand: 0, capacity }),
             tree_reads: AtomicU64::new(0),
+            tree_read_calls: AtomicU64::new(0),
         })
     }
 
@@ -516,6 +519,25 @@ impl Verifier {
     /// The bytes of the leaf level: what [`Verifier::keep_level0`] keeps.
     pub fn level0_bytes(&self) -> u64 {
         self.geometry.levels.first().copied().unwrap_or(0) * BLOCK as u64
+    }
+
+    /// The leaf level read through the system's cache in pieces and let go (nothing kept here), its bytes; none where it is kept whole. A
+    /// start's checks then find its blocks in memory: cold, a 2,076-token request, the first after a start on an RTX 5070 Ti PC at 5.5 GiB,
+    /// read some 58,000 tree and row pieces beside its banks, which took the disk's requests (with the trees in the cache before the start,
+    /// its first character came 9.11-9.44 -> 8.70-8.77 s).
+    pub fn warm_level0(&self) -> std::io::Result<u64> {
+        let bytes = self.level0_bytes();
+        if bytes == 0 || self.resident.get().is_some() {
+            return Ok(0);
+        }
+        let mut buffer = vec![0u8; usize::try_from(bytes).unwrap_or(usize::MAX).min(8 << 20)];
+        let (start, mut done) = (self.geometry.starts[0], 0u64);
+        while done < bytes {
+            let length = (bytes - done).min(buffer.len() as u64) as usize;
+            read_exact_at(&self.tree, &mut buffer[..length], start + done)?;
+            done += length as u64;
+        }
+        Ok(bytes)
     }
 
     /// Whether the leaf level is kept whole.
@@ -584,6 +606,11 @@ impl Verifier {
             return Err("a verified read must be whole blocks".into());
         }
         let size = self.geometry.size;
+        // (the span's level-0 blocks the cache lacks, in one read)
+        if !self.geometry.levels.is_empty() && self.resident.get().is_none() && !data.is_empty() && offset < size {
+            let end = (offset + data.len() as u64).min(size) - 1;
+            self.level0_span(offset / BLOCK as u64 / FAN, end / BLOCK as u64 / FAN)?;
+        }
         // The level-0 tree block of the blocks being checked: taken once per FAN data blocks.
         let mut current: Option<(u64, Box<[u8; BLOCK]>)> = None;
         for (index, block) in data.chunks(BLOCK).enumerate() {
@@ -632,14 +659,55 @@ impl Verifier {
         read_exact_at(&self.tree, &mut block[..], self.geometry.starts[0] + tree_block * BLOCK as u64)
             .map_err(|exc| format!("tree read: {exc}"))?;
         self.tree_reads.fetch_add(1, Ordering::Relaxed);
+        self.tree_read_calls.fetch_add(1, Ordering::Relaxed);
         if !self.level0_matches(tree_block, &block[..]) {
             return Err(format!("tree block (0, {tree_block}) does not verify"));
         }
         let mut cache = self.cache.lock().unwrap();
-        // Readers verify in parallel: another may have cached this block since the check above.
+        Self::cache_insert(&mut cache, tree_block, &block);
+        Ok(block)
+    }
+
+    /// The level-0 blocks `first..=last` that the bounded cache lacks, read in one read of the tree (from the first missing to the last),
+    /// checked and kept: a check of a span then takes no block a read of its own. One at a time, a 2,076-token layer-order pass on an RTX
+    /// 5070 Ti PC that could not keep the leaf levels read ~58,000 tree pieces beside its banks, the disk's requests going to them: its
+    /// banks came in 0.8 MB requests at 4.9-5.0 GB/s, and with the tree in the system's cache in 8-9 MB at 5.3-5.4 (the first character
+    /// 0.3-0.7 s sooner).
+    fn level0_span(&self, first: u64, last: u64) -> Result<(), String> {
+        let (low, high) = {
+            let cache = self.cache.lock().unwrap();
+            let mut missing = (first..=last).filter(|block| !cache.blocks.contains_key(block));
+            let Some(low) = missing.next() else { return Ok(()) };
+            (low, missing.next_back().unwrap_or(low))
+        };
+        // (a span wider than the cache is read a block at a time by the check: what it reads would push out what it still needs)
+        let count = high - low + 1;
+        if count < 2 || count as usize > self.cache.lock().unwrap().capacity / 2 { return Ok(()); }
+        let mut blocks = vec![0u8; count as usize * BLOCK];
+        read_exact_at(&self.tree, &mut blocks, self.geometry.starts[0] + low * BLOCK as u64).map_err(|exc| format!("tree read: {exc}"))?;
+        self.tree_reads.fetch_add(count, Ordering::Relaxed);
+        self.tree_read_calls.fetch_add(1, Ordering::Relaxed);
+        let mut checked = Vec::with_capacity(count as usize);
+        for (index, bytes) in blocks.chunks_exact(BLOCK).enumerate() {
+            let number = low + index as u64;
+            if !self.level0_matches(number, bytes) {
+                return Err(format!("tree block (0, {number}) does not verify"));
+            }
+            checked.push((number, Box::new(<[u8; BLOCK]>::try_from(bytes).unwrap())));
+        }
+        let mut cache = self.cache.lock().unwrap();
+        for (number, block) in checked {
+            Self::cache_insert(&mut cache, number, &block);
+        }
+        Ok(())
+    }
+
+    /// A checked level-0 block kept in the bounded cache (CLOCK): marked used where another reader kept it first.
+    fn cache_insert(cache: &mut Level0, tree_block: u64, block: &[u8; BLOCK]) {
+        // Readers verify in parallel: another may have cached this block since it was checked.
         if let Some(entry) = cache.blocks.get_mut(&tree_block) {
             entry.1 = true;
-            return Ok(block);
+            return;
         }
         if cache.blocks.len() >= cache.capacity {
             // CLOCK: pass over used blocks, clearing their bit; evict the first clear one.
@@ -659,8 +727,7 @@ impl Verifier {
         } else {
             cache.order.push(tree_block);
         }
-        cache.blocks.insert(tree_block, (block.clone(), true));
-        Ok(block)
+        cache.blocks.insert(tree_block, (Box::new(*block), true));
     }
 }
 
@@ -800,6 +867,71 @@ mod mark_tests {
 #[cfg(test)]
 mod pool_tests {
     use super::*;
+
+    #[test]
+    fn a_span_takes_its_missing_tree_blocks_in_one_read() {
+        // (five level-0 blocks' worth of data and a bit, a cache of 64 blocks)
+        let size = 5 * FAN as usize * BLOCK + 4321;
+        let data: Vec<u8> = (0..size).map(|at| (at * 31 % 253) as u8).collect();
+        let file = std::env::temp_dir().join(format!("straydog-tree-span-{}.data", std::process::id()));
+        let tree = file.with_extension("tree");
+        std::fs::write(&file, &data).unwrap();
+        let digest = build(&File::open(&file).unwrap(), &tree, &|_| {}).unwrap();
+        let verifier = Verifier::open(&tree, size as u64, &digest, 64 * BLOCK).unwrap();
+        let start = BLOCK * 3;
+        let length = (3 * FAN as usize * BLOCK) & !(BLOCK - 1);
+        verifier.verify(start as u64, &data[start..start + length]).unwrap();
+        // (blocks 0-3: one read)
+        assert_eq!(verifier.tree_read_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(verifier.tree_reads.load(Ordering::Relaxed), 4);
+        // (all cached now: no read)
+        verifier.verify(0, &data[..FAN as usize * BLOCK]).unwrap();
+        assert_eq!(verifier.tree_read_calls.load(Ordering::Relaxed), 1);
+        // (the rest, to the file's end with its zero padding)
+        let tail_start = 4 * FAN as usize * BLOCK;
+        let mut tail = data[tail_start..].to_vec();
+        tail.resize(tail.len().div_ceil(BLOCK) * BLOCK, 0);
+        verifier.verify(tail_start as u64, &tail).unwrap();
+        assert_eq!(verifier.tree_read_calls.load(Ordering::Relaxed), 2);
+        // A changed byte is still refused, through blocks taken a span at a time.
+        let fresh = Verifier::open(&tree, size as u64, &digest, 64 * BLOCK).unwrap();
+        let mut changed = data[..2 * FAN as usize * BLOCK].to_vec();
+        changed[FAN as usize * BLOCK + 9] ^= 1;
+        assert!(fresh.verify(0, &changed).is_err());
+        // A changed tree block is refused when its span is read.
+        let mut bytes = std::fs::read(&tree).unwrap();
+        let level0 = fresh.geometry.starts[0] as usize;
+        bytes[level0 + BLOCK + 5] ^= 1;
+        std::fs::write(&tree, &bytes).unwrap();
+        let broken = Verifier::open(&tree, size as u64, &digest, 64 * BLOCK);
+        if let Ok(broken) = broken {
+            assert!(broken.verify(0, &data[..2 * FAN as usize * BLOCK]).unwrap_err().contains("does not verify"));
+        }
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(&tree);
+    }
+
+    #[test]
+    fn a_warmed_leaf_level_is_read_whole_and_checks_the_same() {
+        let size = 3 * FAN as usize * BLOCK + 77;
+        let data: Vec<u8> = (0..size).map(|at| (at * 13 % 241) as u8).collect();
+        let file = std::env::temp_dir().join(format!("straydog-tree-warm-{}.data", std::process::id()));
+        let tree = file.with_extension("tree");
+        std::fs::write(&file, &data).unwrap();
+        let digest = build(&File::open(&file).unwrap(), &tree, &|_| {}).unwrap();
+        let verifier = Verifier::open(&tree, size as u64, &digest, 64 * BLOCK).unwrap();
+        assert_eq!(verifier.warm_level0().unwrap(), verifier.level0_bytes());
+        assert_eq!(verifier.level0_bytes(), 4 * BLOCK as u64);
+        // (nothing kept by the warm-up: the checks still take their blocks, and refuse a changed byte)
+        let length = 2 * FAN as usize * BLOCK;
+        verifier.verify(0, &data[..length]).unwrap();
+        assert_eq!(verifier.tree_read_calls.load(Ordering::Relaxed), 1);
+        let mut changed = data[..length].to_vec();
+        changed[123] ^= 1;
+        assert!(verifier.verify(0, &changed).is_err());
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(&tree);
+    }
 
     #[test]
     fn pooled_mapped_ranges_match_serial_checks_and_join_on_early_exit() {

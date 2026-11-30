@@ -380,10 +380,15 @@ fn refusal_of(settings: &Settings) -> Refusal {
     }
 }
 
+/// The start of the server's message for a worker that was still loading when its startup timeout ran out.
+const STARTUP_TIMEOUT: &str = "Straydog did not load within its startup timeout";
+
 /// The reason a worker failed to start, cut to its last 500 characters: the panic it ended in (its
 /// `panicked at` line and the message after it, without Rust's backtrace note), else the last line
 /// it wrote to standard error that is not a warning of its launcher's; or `message` when it wrote
-/// none.
+/// none. A worker the startup timeout stopped was still loading: its last line is where it was, not
+/// why it failed, so the timeout leads and the line follows (a test server pinning a 112 GiB host tier
+/// beside a full page cache was reported as "Straydog dense authentication: 881 tensors, ...").
 fn start_reason(tail: &str, message: String) -> String {
     let lines: Vec<&str> = tail.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
     let panic = lines.iter().rposition(|line| line.starts_with("thread '") && line.contains(" panicked at "));
@@ -393,6 +398,7 @@ fn start_reason(tail: &str, message: String) -> String {
             std::iter::once(&lines[at]).chain(message).copied().collect::<Vec<_>>().join(" ")
         }
         None => match lines.iter().rev().find(|line| !line.starts_with(straydog_isolation::LAUNCHER_WARNING)) {
+            Some(line) if message.starts_with(STARTUP_TIMEOUT) => format!("{message}; the worker's last line: {line}"),
             Some(line) => line.to_string(),
             None => return message,
         },
@@ -569,7 +575,7 @@ fn stays_in_the_log(line: &str) -> bool {
      "Straydog row proofs:", "Straydog layer split", "Straydog expert slots by device", "Straydog pipelined", "Straydog state digest", "Straydog pass:",
      "Straydog assist profile:", "Straydog expert reuse", "Straydog vision", "Straydog row cache:",
      "Straydog DSpark calibration", "Straydog memory at the start", "PHASES ", "Straydog could not reset after a failed generation",
-     "Straydog failure place: ", "Straydog gather ahead", "Straydog host tier"]
+     "Straydog failure place: ", "Straydog gather ahead", "Straydog host tier", "Straydog trees:"]
         .iter().any(|start| line.starts_with(start))
 }
 
@@ -802,7 +808,10 @@ pub fn request_summary(event: &Value, id: Option<&str>) -> String {
             _ => String::new(),
         } + &match timings["wide_lookup"].as_array().map(|wide| wide.iter().map(|value| value.as_u64().unwrap_or(0)).collect::<Vec<_>>()).as_deref() {
             // (long lookup matches, followed: the tokens a verify pass of eight rows would have emitted for them, against the passes they took)
-            Some(&[matches, tokens, passes]) if matches > 0 => format!("; long lookup matches {matches}: {tokens} tokens in {passes} passes, a pass of 8 each"),
+            Some(&[matches, tokens, passes]) if matches > 0 => format!("; long lookup matches {matches}: {tokens} tokens in {passes} passes, a pass of 8 each{}",
+                timings["wide_lookup_runs"].as_array().map_or_else(String::new, |runs| {
+                    format!(" (by tokens 1-8: {})", runs.iter().map(|count| count.as_u64().unwrap_or(0).to_string()).collect::<Vec<_>>().join("/"))
+                })),
             _ => String::new(),
         } + &match (timings["penalty_top_passes"].as_u64(), timings["penalty_top_fallback_passes"].as_u64()) {
             (Some(passes), Some(retries)) => format!("; penalized top: {passes} passes, {retries} full-logit retries"),
@@ -813,6 +822,12 @@ pub fn request_summary(event: &Value, id: Option<&str>) -> String {
             experts if experts.is_object() => format!("; prefill expert reads: VRAM {}, host {}, drive {} ({:.0} MB)",
                                                       count(&experts["vram"]), count(&experts["host"]), count(&experts["drive"]),
                                                       timings["prefill_drive_bytes"].as_f64().unwrap_or(0.0) / 1e6),
+            _ => String::new(),
+        } + &match &timings["prefill_tail"] {
+            // (the last tokens after a checkpoint taken on the way, a pass of their own: part of the reads above)
+            tail if tail.is_object() => format!(", of them its last {} tokens after the checkpoint, a pass of their own: {:.0} ms, VRAM {}, host {}, drive {}",
+                                                count(&tail["tokens"]), 1e3 * tail["seconds"].as_f64().unwrap_or(0.0),
+                                                count(&tail["vram"]), count(&tail["host"]), count(&tail["drive"])),
             _ => String::new(),
         },
         // (the experts' other costs in the prefill)
@@ -1884,7 +1899,7 @@ impl Driver {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let frame = tokio::time::timeout(remaining, process.read())
                     .await
-                    .map_err(|_| "Straydog did not load within its startup timeout".to_string())??;
+                    .map_err(|_| format!("{STARTUP_TIMEOUT} of {:.0} s (--startup-timeout)", self.timeout.as_secs_f64()))??;
                 // The worker (in its sandbox) is running: its processes are the ones to see gone.
                 if process.holders.is_empty() {
                     process.note_holders();
@@ -2257,6 +2272,11 @@ mod tests {
         // a worker that wrote nothing after the warning: the warning is not its reason
         assert_eq!(start_reason(&format!("{warning}\n"), "Straydog worker ended".into()), "Straydog worker ended");
         assert_eq!(start_reason("", "Straydog worker ended".into()), "Straydog worker ended");
+        // (a worker the startup timeout stopped: the timeout first, then where it was)
+        let timeout = format!("{STARTUP_TIMEOUT} of 180 s (--startup-timeout)");
+        assert_eq!(start_reason("Straydog dense authentication: 881 tensors, 8 workers\n", timeout.clone()),
+                   format!("{timeout}; the worker's last line: Straydog dense authentication: 881 tensors, 8 workers"));
+        assert_eq!(start_reason("", timeout.clone()), timeout);
         // cut to the last 500 characters
         let long = format!("{}end (os error 5)", "あ".repeat(600));
         let reason = start_reason(&long, String::new());

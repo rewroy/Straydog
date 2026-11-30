@@ -10,6 +10,16 @@
 std::mutex registered_mutex;
 std::map<uintptr_t, std::pair<size_t, bool>> registered;   // start -> bytes, writable
 
+bool host_range_registered(const void* host, size_t bytes) {
+    const auto at = reinterpret_cast<uintptr_t>(host);
+    std::lock_guard<std::mutex> lock(registered_mutex);
+    auto found = registered.upper_bound(at);
+    if (found == registered.begin()) return false;
+    --found;
+    const size_t length = found->second.first;
+    return bytes <= length && at - found->first <= length - bytes;
+}
+
 void check_registered(const void* host, size_t bytes, bool write) {
     const auto at = reinterpret_cast<uintptr_t>(host);
     std::lock_guard<std::mutex> lock(registered_mutex);

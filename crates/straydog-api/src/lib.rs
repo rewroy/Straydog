@@ -138,6 +138,9 @@ impl SamplingDefaults {
 
 /// The largest request body.
 pub const BODY_LIMIT: usize = 64 * 1024 * 1024;
+/// How long a request body may go without a byte: a client that stopped halfway (or never meant to finish) is answered 408 and its
+/// connection let go, not held with its buffered part for as long as it keeps the socket open.
+pub const BODY_STALL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The error `type` of a request that names by digest (`sha256:`) images the worker no longer keeps: the client sends it again with their bytes.
 pub const IMAGE_NOT_HELD: &str = "image_not_held";
@@ -461,7 +464,8 @@ async fn read_payload(headers: &HeaderMap, body: Body) -> Result<pyjson::Value, 
     }
     let mut data = Vec::new();
     let mut chunks = body.into_data_stream();
-    while let Some(chunk) = chunks.next().await {
+    let stalled = || ApiError::new(StatusCode::REQUEST_TIMEOUT, "invalid_request_error", "the request body stopped coming");
+    while let Some(chunk) = tokio::time::timeout(BODY_STALL, chunks.next()).await.map_err(|_| stalled())? {
         let chunk = chunk.map_err(|_| ApiError::invalid("the request body could not be read"))?;
         if data.len() + chunk.len() > BODY_LIMIT {
             return Err(too_large());
@@ -479,6 +483,15 @@ async fn read_payload(headers: &HeaderMap, body: Body) -> Result<pyjson::Value, 
 
 #[cfg(test)]
 mod tests {
+    /// A request body that stops coming is answered 408 after [`BODY_STALL`] without a byte, not held open with its part (2026-11-28).
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_stops_coming_is_answered_408() {
+        let stalled = futures::stream::once(async { Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{\"messages\": ")) })
+            .chain(futures::stream::pending());
+        let error = super::read_payload(&super::HeaderMap::new(), super::Body::from_stream(stalled)).await.unwrap_err();
+        assert_eq!(error.status, super::StatusCode::REQUEST_TIMEOUT);
+    }
+
     use super::*;
 
     /// Decides: without a key, a browser's request from a site on the internet, a null origin and a public host name (a rebound one) are refused; a

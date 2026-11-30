@@ -319,9 +319,10 @@ fn layer_prefill_room(memory: u64, pinned: u64, now: Option<u64>) -> Option<u64>
 
 /// Layer ordering pays for loading every routed bank once when the ordinary path would reread banks that do not fit in RAM (`room`, from
 /// [`layer_prefill_room`]): under memory pressure, the ordinary path reads them from the drive again every batch (32.6K new on the
-/// RTX 5070 Ti with 4.1 GiB available: 161.8 s, layer order 73.0 s at 256 rows). Large shortages amortize it over two ordinary batches; a
-/// slight shortage needs three full maximum-sized batches, and either [`LAYER_PREFILL_SHORT_ROWS`] (`rows`, from
-/// [`Group::layer_prefill_rows`]). Where the banks fit, layer order is taken from `fit_halves` half ordinary batches (0: never; see
+/// RTX 5070 Ti with 4.1 GiB available: 161.8 s, layer order 73.0 s at 256 rows). Any shortage amortizes it over more than one ordinary
+/// batch, at [`LAYER_PREFILL_SHORT_ROWS`] (`rows`, from [`Group::layer_prefill_rows`]): a slight one too, where the ordinary path,
+/// reading the layers through the cache in turn, finds gone what the layers before it evicted (an RTX 5070 Ti PC at --vram 5.5, a 2,076-token prompt with a room of 33.3 GB for
+/// 42.3 GB of banks: the ordinary path 10.18-10.76 s, layer order 7.97-8.42 with a room of 32.0 GB and two buffers read ahead). Where the banks fit, layer order is taken from `fit_halves` half ordinary batches (0: never; see
 /// [`layer_prefill_fit_halves`]) when it can take [`LAYER_PREFILL_FIT_ROWS`]: every batch of the ordinary path streams most of the absent experts again (IQ2_XS on
 /// an RTX 5070 Ti at 10 GiB, ordinary batches of 4096 rows, layer order at 2048: 8981 new 10.4 to 12.4 s against 8.4 to 8.6, 55 to 61
 /// thousand experts streamed against 25.5; 6357 new 7.9 to 8.5 s against 7.3 to 7.7; 4519 new 6.2 to 6.5 s against 6.4 to 6.7).
@@ -331,11 +332,7 @@ fn layer_prefill_needed(new_tokens: usize, batch: usize, ordinary: usize, banks:
     }
     let Some(room) = room else { return false };
     if banks <= room || rows < LAYER_PREFILL_SHORT_ROWS { return false; }
-    if u128::from(banks) * 10 >= u128::from(room) * 13 {
-        new_tokens > ordinary.max(batch).max(1)
-    } else {
-        new_tokens / batch.max(crate::gpu::LONG_PREFILL_ROWS as usize) >= 3
-    }
+    new_tokens > ordinary.max(batch).max(1)
 }
 
 /// The spans a resident prefill runs: the first layer alone, then each device's decoder layers (`boundaries`, from layer 1) in spans of at most
@@ -608,6 +605,13 @@ fn prompt_refresh_ahead() -> usize {
         .unwrap_or(REFRESH_AHEAD_PROMPT))
 }
 
+/// Whether a layer-order pass touches the head's host bytes from its last layers on ([`Model::touch_head_behind`]);
+/// STRAYDOG_HEAD_TOUCH=0 leaves them to fault back in during the restore's upload (the comparison's other side).
+fn head_touch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("STRAYDOG_HEAD_TOUCH").map_or(true, |value| value.trim() != "0"))
+}
+
 /// STRAYDOG_DRAFTER_RESIDENT=1 (development): a partially resident model's MTP layer holds its whole bank in VRAM.
 fn drafter_pinned() -> bool {
     static PINNED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -786,6 +790,44 @@ fn layer_rows_overlap_named(value: Option<&str>) -> bool {
     value.map_or(true, |value| value.trim() != "0")
 }
 
+/// STRAYDOG_LAYER_ROWS_KEEP: anything but 0 (or unset) keeps a layer-order pass's host rows for the next pass, page-locked where they moved
+/// beside the compute, while the memory available leaves [`KV_COMMIT_MARGIN`] beside them (a K/V growth lets go of them first when the
+/// commit is short: `ensure_kv`): the next pass of as many rows or fewer takes them as they are, not locked again (on one R9700 a
+/// 32,768-token pass's rows, 1.34 GB, took 268-277 ms to page-lock and 61-64 ms to let go of and free). 0 frees them behind each pass, as
+/// before. (With 4 GiB a 5070 Ti PC's 4.7 GiB available at a 32K pass's end never kept them.)
+/// STRAYDOG_BANK_BUFFER_LOCK: anything but 0 (or unset) page-locks a layer-order pass's read-ahead buffers ([`Model::lock_bank_buffer`]), so that
+/// a copied layer's bank goes to the VRAM straight from them.
+fn bank_buffer_lock() -> bool {
+    static LOCK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LOCK.get_or_init(|| std::env::var("STRAYDOG_BANK_BUFFER_LOCK").map_or(true, |value| value.trim() != "0"))
+}
+
+/// A read-ahead buffer's page lock and its bytes in the model's count of the buffers locked ([`Model::lock_bank_buffer`]): both given back when
+/// the buffer goes, its lock before its pages.
+struct BankBufferLock {
+    _lock: crate::gpu::PageLock,
+    bytes: u64,
+    counted: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Drop for BankBufferLock {
+    fn drop(&mut self) {
+        self.counted.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn rows_keep() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| std::env::var("STRAYDOG_LAYER_ROWS_KEEP").map_or(true, |value| value.trim() != "0"))
+}
+
+/// STRAYDOG_LAYER_BANK_KEEP: anything but 0 (or unset) keeps a layer-order pass's read-ahead buffers for the next pass; 0 frees them
+/// behind each pass, as before.
+fn bank_keep() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| std::env::var("STRAYDOG_LAYER_BANK_KEEP").map_or(true, |value| value.trim() != "0"))
+}
+
 /// Where a layer-order pass keeps its hidden rows: on the host, each chunk's copies up and down waited for; held whole in VRAM; or on the host,
 /// moving to and from a ring of two chunk slots in VRAM beside the compute ([`crate::gpu::RowsOverlap`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -830,9 +872,12 @@ fn layer_prefill_rows_named(value: Option<&str>, memory: u64) -> usize {
 enum LayerPrefill { Fallback, Cancelled, Ready(Vec<f32>), Continue(usize) }
 
 /// How a layer-order prefill of `begin..end` splits: the position up to which it runs in layer order, and whether it keeps the staging
-/// slots. A segment under [`LAYER_PREFILL_MIN`] runs the ordinary way, which needs them; a short last segment (the reply's opening tokens
-/// after a conversation's checkpoint, as most chat requests end) is left to the ordinary path after the layer order ends, so the layer
-/// order's rows may have the staging slots' VRAM. A short segment before a long one keeps them.
+/// slots. A segment under [`LAYER_PREFILL_MIN`] runs the ordinary way, which needs them; short last segments (the reply's opening tokens
+/// after a conversation's checkpoint, as most chat requests end, or after two checkpoints a few tokens apart, the first message's end and
+/// the generation prompt of a conversation without a system prompt), fewer than [`LAYER_PREFILL_MIN`] tokens in all, are left to the
+/// ordinary path after the layer order ends, so the layer order's rows may have the staging slots' VRAM. A short segment before a long one
+/// keeps them. (Two such checkpoints kept them, which narrowed a 34,659-token pass on an RTX 5070 Ti PC to 128 rows from 384: 40.1-40.7 s
+/// where one checkpoint's 35,910 tokens took 23.9-24.2.)
 fn layer_prefill_split(begin: usize, end: usize, plan: &[(usize, Vec<&'static str>)], segment: usize) -> (usize, bool) {
     let checkpoints: Vec<usize> = plan.iter().map(|(at, _)| *at).collect();
     let stops = layer_prefill_stops(begin, end, &checkpoints, segment);
@@ -840,7 +885,7 @@ fn layer_prefill_split(begin: usize, end: usize, plan: &[(usize, Vec<&'static st
     let short: Vec<bool> = stops.iter().zip(&starts).map(|(stop, start)| stop - start < LAYER_PREFILL_MIN).collect();
     match short.iter().position(|short| *short) {
         None => (end, false),
-        Some(at) if at + 1 == stops.len() && at > 0 => (starts[at], false),
+        Some(at) if at > 0 && end - starts[at] < LAYER_PREFILL_MIN => (starts[at], false),
         Some(_) => (end, true),
     }
 }
@@ -1370,6 +1415,9 @@ pub struct WarmFill {
 pub struct Model {
     // Field order is drop order: the devices go before the CPU engine they use, and both
     // before the mappings their native plans point into.
+    /// A layer-order pass's host rows kept for the next pass, page-locked where they moved beside the compute, and the bytes of their lock
+    /// counted in `pinned_other` ([`rows_keep`]). Before `group`: they are let go of before the devices.
+    kept_rows: Option<(crate::gpu::HostRows, u64)>,
     group: Group,
     cpu: Option<CpuExperts>,
     /// Pipelined verification (STRAYDOG_PIPELINE=1): the second device's CPU engine, the first device's being `cpu` (each host thread has its own).
@@ -1408,6 +1456,14 @@ pub struct Model {
     /// A layer-order pass whose rows stay on the host moves them beside the compute where it can (STRAYDOG_LAYER_ROWS_OVERLAP=0: waiting for each
     /// copy; [`Model::layer_rows_overlapped`] for a test).
     layer_rows_overlap: bool,
+    /// The widest layer-order batch a pass takes ([`Model::layer_batch_at_most`]; u64::MAX: as wide as fits).
+    layer_batch_most: u64,
+    /// The prompt's MTP prologue and layer in one call, the rows staying on the device (STRAYDOG_MTP_PROLOGUE_SPAN=0: through the host).
+    mtp_prologue_span: bool,
+    /// The last pass's read-ahead buffers being freed on threads of their own ([`crate::layer_bank::Prefetch::let_go`]).
+    bank_freeing: Vec<std::thread::JoinHandle<()>>,
+    /// The read-ahead buffers the last layer-order pass left for the next one (STRAYDOG_LAYER_BANK_KEEP=0: freed behind each pass).
+    bank_pool: Vec<crate::storage::Buffer>,
     /// New tokens from which a read scans its DeltaNet layers in chunks ([`CHUNKED_SCAN_READ`]; [`Model::chunked_scan_from`] for a test).
     chunked_scan_from: usize,
     /// New tokens from which a read's HyperConnections run their up projection and finish as one kernel ([`CHUNKED_SCAN_READ`], never with
@@ -1474,6 +1530,8 @@ pub struct Model {
     bank_held: Vec<crate::banks::RegisteredRead>,
     /// The copy a bank loaded ahead is gathered from on the device's thread, kept until the layer's turn ([`Model::commit_prefill_bank`]).
     bank_copy_ahead: Option<crate::layer_bank::Copy>,
+    /// The thread touching the head's host bytes before a layer-order pass's restore uploads them ([`Model::touch_head_behind`]).
+    head_touch: Option<std::thread::JoinHandle<()>>,
     /// Rows of the last batch the MTP layer's device kept (0: none, see `mtp_prompt_kept`).
     mtp_kept: u64,
     /// A draft's vocabulary (DRAFT_ROWS) in use; the tokens past DRAFT_ROWS it holds, and those noted but not yet on the device.
@@ -1520,6 +1578,9 @@ pub struct Model {
     memory_watch: std::sync::Arc<crate::host::WorkingSetWatch>,
     /// Page-locked host bytes besides the K/V.
     pinned_other: u64,
+    /// The read-ahead buffers' page-locked bytes ([`Model::lock_bank_buffer`]), kept by their locks as the buffers come and go; with
+    /// `pinned_other` in what the K/V's growth and the working set's limit count.
+    bank_buffers_locked: Arc<std::sync::atomic::AtomicU64>,
     /// The expert banks a partially resident model reads from host memory.
     banks_bytes: u64,
     /// The layers whose banks are page-locked (resident until the process ends): a warm start asks the OS for no others' pages.
@@ -1746,6 +1807,11 @@ impl Model {
             layer_prefill_forced: std::env::var("STRAYDOG_LAYER_PREFILL").is_ok_and(|v| v == "force"),
             layer_rows_vram: layer_rows_vram_named(std::env::var("STRAYDOG_LAYER_ROWS_VRAM").ok().as_deref()),
             layer_rows_overlap: layer_rows_overlap_named(std::env::var("STRAYDOG_LAYER_ROWS_OVERLAP").ok().as_deref()),
+            layer_batch_most: u64::MAX,
+            mtp_prologue_span: layer_rows_overlap_named(std::env::var("STRAYDOG_MTP_PROLOGUE_SPAN").ok().as_deref()),
+            bank_freeing: Vec::new(),
+            bank_pool: Vec::new(),
+            kept_rows: None,
             chunked_scan_from: chunked_scan_from_named(std::env::var("STRAYDOG_DELTA_SCAN").ok().as_deref()),
             hc_fused_from: hc_fused_from_named(std::env::var("STRAYDOG_HC").ok().as_deref()),
             layer_prefill_restore_failure: None,
@@ -1781,6 +1847,7 @@ impl Model {
             slots_refill_ahead: false,
             bank_held: Vec::new(),
             bank_copy_ahead: None,
+            head_touch: None,
             mtp_kept: 0,
             draft_vocabulary: false,
             draft_extras: HashSet::new(),
@@ -1806,6 +1873,7 @@ impl Model {
             in_place_now: Default::default(),
             memory_watch: Default::default(),
             pinned_other: checkpoint_bytes,
+            bank_buffers_locked: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             banks_bytes: 0,
             locked_layers: Vec::new(),
             assist_mapped: 0,
@@ -2185,6 +2253,29 @@ impl Model {
 
     fn ple_operands(&self) -> Result<Vec<Operand<'_>>> {
         ple_operands_of(&self.weights)
+    }
+
+    /// The head's host bytes touched a page at a time on a thread of their own. A layer-order pass's memory moves them out of the
+    /// working set, and the restore's upload of the head (its copies to the staging halves) then took a soft fault for every 4 KiB page:
+    /// 127,563 for a 521.5 MB head, 69 of the upload's 76 ms at 7.6 GB/s (an RTX 5070 Ti PC at --vram 5.5). Touched from the pass's last
+    /// layers on, they fault back in beside the compute, and the restore joins the thread before it uploads.
+    fn touch_head_behind(&mut self) {
+        let Ok(operands) = self.head_operands() else { return };
+        let ranges: Vec<(usize, usize)> = operands.iter().filter_map(|operand| match operand.data {
+            Data::Bytes(bytes) | Data::Decode(bytes, _) | Data::Quantize(bytes, _) | Data::Narrow(bytes) => Some((bytes.as_ptr() as usize, bytes.len())),
+            _ => None,
+        }).collect();
+        drop(operands);
+        self.head_touch = std::thread::Builder::new().name("straydog-head-touch".into()).spawn(move || {
+            let mut sum = 0u8;
+            for (at, len) in ranges {
+                for offset in (0..len).step_by(4096) {
+                    // SAFETY: the bytes are the model's weights (its mapping or its host copies), which outlive the pass that joins this thread.
+                    sum = sum.wrapping_add(unsafe { std::ptr::read_volatile((at + offset) as *const u8) });
+                }
+            }
+            std::hint::black_box(sum);
+        }).ok();
     }
 
     fn head_operands(&self) -> Result<Vec<Operand<'_>>> {
@@ -3641,7 +3732,8 @@ impl Model {
     /// The working set's limit, which follows what is free ([`crate::host::watch_working_set`]), after what a K/V growth has just locked.
     fn hold_memory(&self) {
         if self.partial {
-            let pinned = self.pinned_other + attention_layers(self.weights.drafter) * self.kv_capacity as u64 * kv_position_bytes();
+            let pinned = self.pinned_other + self.bank_buffers_locked.load(std::sync::atomic::Ordering::Relaxed)
+                + attention_layers(self.weights.drafter) * self.kv_capacity as u64 * kv_position_bytes();
             self.pinned_now.store(pinned, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -3834,6 +3926,32 @@ impl Model {
         if positions <= self.kv_capacity {
             return Ok(());
         }
+        // (the K/V's growth asks memory and commit: kept read-ahead buffers go first where the memory available would not hold them and 2 GiB
+        // more, and where the commit left would not hold the growth beside them they go here and now, so that the growth counts the commit they
+        // held: on an RTX 5070 Ti PC a 35,910-token request 10 s after a 2,076-token one found 2.11 GiB of commit left, where its growth asked
+        // 2.15 (its margin among them), with two buffers of 1.1 GB kept, and failed)
+        let pooled: u64 = self.bank_pool.iter().map(|buffer| buffer.capacity() as u64).sum();
+        if pooled > 0 {
+            let short = self.host_kv && crate::host::commit_left().is_some_and(|(_, left)| self.kv_growth_cost(self.kv_least(positions)) > left);
+            if short {
+                drop(std::mem::take(&mut self.bank_pool));
+            } else if crate::host::prefetch_available_bytes() < pooled + (2 << 30) {
+                let pool = std::mem::take(&mut self.bank_pool);
+                self.bank_freeing.extend(std::thread::Builder::new().name("straydog-bank-free".into()).spawn(move || drop(pool)).ok());
+            }
+        }
+        // (and the rows a pass kept, as the buffers: here and now where the commit left would not hold the growth beside them, so that it
+        // counts the commit they held; on a thread where the memory available would not hold them and 2 GiB more)
+        if let Some((rows, bytes)) = self.kept_rows.take() {
+            let short = self.host_kv && crate::host::commit_left().is_some_and(|(_, left)| self.kv_growth_cost(self.kv_least(positions)) > left);
+            if short {
+                self.let_go_of_rows_now(rows, bytes);
+            } else if crate::host::prefetch_available_bytes() < rows.bytes() + (2 << 30) {
+                self.let_go_of_rows(rows, bytes);
+            } else {
+                self.kept_rows = Some((rows, bytes));
+            }
+        }
         let growing = Instant::now();
         let cache_before = crate::gpu::kv_cache_retention_requested()
             .then(|| self.group.kv_cache_retain_stats()).transpose()?;
@@ -3851,7 +3969,8 @@ impl Model {
         let mut begun: Option<usize> = None;
         let capacity = loop {
             let attempt = begun.map_or_else(|| self.kv_capacity_for(positions), Ok).and_then(|capacity| {
-                let pinned = self.pinned_other + attention_layers(self.weights.drafter) * capacity as u64 * kv_position_bytes();
+                let pinned = self.pinned_other + self.bank_buffers_locked.load(std::sync::atomic::Ordering::Relaxed)
+                    + attention_layers(self.weights.drafter) * capacity as u64 * kv_position_bytes();
                 // (the limit waits for the locking behind "ready", whose reads it would cut short)
                 if self.lock_pending.is_empty() {
                     crate::host::keep_resident(self.weights.host_memory_bytes, pinned, self.banks_bytes, self.in_place_now.load(std::sync::atomic::Ordering::Relaxed));
@@ -3865,6 +3984,16 @@ impl Model {
                 Err(error) => return Err(error),
             };
             let capacity = begun.unwrap_or_else(|| self.kv_least(positions));
+            // (kept read-ahead buffers go before any locked layer: they are a pass's copies of the banks, not the CPU's experts)
+            if !self.bank_pool.is_empty() {
+                drop(std::mem::take(&mut self.bank_pool));
+                continue;
+            }
+            // (and the rows a pass kept, before any locked layer)
+            if let Some((rows, bytes)) = self.kept_rows.take() {
+                self.let_go_of_rows_now(rows, bytes);
+                continue;
+            }
             if self.give_back(self.kv_growth_cost(capacity), &format!("a K/V growth to {capacity} positions"))?.is_none() {
                 return Err(refused);
             }
@@ -4454,8 +4583,14 @@ impl Model {
             }
             let chunk: Vec<f32> = hidden[offset..end].concat();
             let embedded = self.rows_at(first + 1 + offset, &following[offset..end])?;
-            let prologue = self.mtp_prologue(&embedded, &chunk)?;
-            self.mtp_layer(&prologue, (first + offset) as u64)?;
+            let position = (first + offset) as u64;
+            // (the prologue's rows straight into the layer on the device, not to the host and back: 2 x 85 MB of a 2,076-token prompt)
+            let spanned = self.mtp_prologue_span && end - offset >= 2
+                && self.with_operands(Model::mtp_operands, |group, operands| group.mtp_prologue_span(operands, &embedded, &chunk, position))?;
+            if !spanned {
+                let prologue = self.mtp_prologue(&embedded, &chunk)?;
+                self.mtp_layer(&prologue, position)?;
+            }
             offset = end;
         }
         Ok(())
@@ -4724,6 +4859,18 @@ impl Model {
         self.layer_rows_overlap = overlapped;
     }
 
+    /// Layer-order passes take batches of at most `rows` rows (u64::MAX: as wide as fits): a test's, to compare two ways of a pass at one
+    /// width, where the room they leave beside the batch differs.
+    #[doc(hidden)]
+    pub fn layer_batch_at_most(&mut self, rows: u64) {
+        self.layer_batch_most = rows;
+    }
+
+    /// Whether the prompt's MTP prologue hands its rows to the MTP layer on the device (a test compares the two ways).
+    pub fn mtp_prologue_on_device(&mut self, on: bool) {
+        self.mtp_prologue_span = on;
+    }
+
     /// The read length (new tokens) from which the DeltaNet layers scan in chunks: `usize::MAX` for never, 0 for always (a test compares
     /// the two scans on a prompt shorter than the rule's).
     #[doc(hidden)]
@@ -4799,12 +4946,15 @@ impl Model {
         // (an earlier read back stops: this one plans from what memory holds now)
         let generation = self.read_back_generation.clone();
         let mine = generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let freeing = std::mem::take(&mut self.bank_freeing);
         // (the mapping outlives the thread's reads: the weights stay mapped while the model lives, and a read of a range let go only fails)
         let spawned = std::thread::Builder::new().name("bank read back".into()).spawn(move || {
             // (the CPU and the drive at the background's priority, the pages read at the normal memory priority: they wait in memory for the
             // reply's faults)
             let _lowered = crate::host::Lowered::begin_reading(crate::host::Priority::Background);
             let started = Instant::now();
+            // (the pass's read-ahead buffers freed first: the memory available counts them back)
+            for freeing in freeing { let _ = freeing.join(); }
             let sizes: Vec<(usize, u64)> = banks.iter().map(|(layer, bytes, _)| (*layer, *bytes)).collect();
             let mut available = crate::host::prefetch_available_bytes();
             while available.saturating_sub(kept) < sizes[0].1 && started.elapsed() < READ_BACK_WAIT
@@ -4940,10 +5090,65 @@ impl Model {
     /// stay as before, with `prefill_rows_overlap_reason` in the metrics) and the bytes page-locked, which count in `pinned_other` (for the K/V's
     /// growth and the working set's limit) until the caller gives them back with the guard's end. What the lock took of the commit is in the
     /// metrics (`prefill_rows_lock_commit_bytes`, on Windows): whether it charges rows that were charged when they were allocated is what it says.
-    fn begin_rows_overlap(&mut self, hidden: &mut [f32], batch: u64) -> Result<(Option<crate::gpu::RowsOverlap>, u64)> {
+    /// Whether a copied layer's read-ahead buffer is page-locked, locking it here where it is not and the memory available leaves
+    /// [`KV_COMMIT_MARGIN`] beside it (the kept host rows' rule): its bank then goes to the VRAM straight from it, where the staging's CPU gather
+    /// took it there in two parts. With one bank in the VRAM, as an RTX 5070 Ti PC at --vram 5.5 has, a layer's bank goes over only once the
+    /// layer before has computed, and the gather (53 ms of a layer's 1.04 GiB, some 12 GB/s on a Ryzen 7 9700X) was the GPU's wait at every
+    /// layer's turn, where the page-locked rows of the same pass go over at 50 GB/s. The lock stays with the buffer, from pass to pass, and goes
+    /// first when it does (STRAYDOG_BANK_BUFFER_LOCK=0: the gather as before).
+    fn lock_bank_buffer(&mut self, copy: &mut crate::layer_bank::Copy) -> bool {
+        let buffer = copy.buffer_mut();
+        if buffer.held() { return true; }
+        let bytes = buffer.capacity() as u64;
+        if !bank_buffer_lock() || crate::host::prefetch_available_bytes() < bytes + KV_COMMIT_MARGIN { return false; }
+        // (the pages' lock is the whole allocation's: `as_slice` is the buffer's length, which the allocation holds)
+        // SAFETY: the buffer's own pages, which the lock it holds gives back before they are freed.
+        let range = unsafe { std::slice::from_raw_parts(buffer.as_slice().as_ptr(), buffer.capacity()) };
+        match crate::gpu::PageLock::new(range) {
+            Ok(lock) => {
+                self.bank_buffers_locked.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                buffer.hold(Box::new(BankBufferLock { _lock: lock, bytes, counted: self.bank_buffers_locked.clone() }));
+                self.hold_memory();
+                self.keep_working_set();
+                true
+            }
+            Err(error) => {
+                self.last_metrics.insert("prefill_bank_lock_refused".into(), json!(error.to_string()));
+                false
+            }
+        }
+    }
+
+    /// Let go of host rows a pass had (their lock, then their memory) on a thread of its own, the next pass joining it, and take the bytes of
+    /// their lock off `pinned_other`.
+    /// [`Self::let_go_of_rows`] here and now, for a request whose sizing must count the commit they held.
+    fn let_go_of_rows_now(&mut self, rows: crate::gpu::HostRows, locked: u64) {
+        drop(rows);
+        if locked > 0 {
+            self.pinned_other = self.pinned_other.saturating_sub(locked);
+            self.hold_memory();
+        }
+    }
+
+    fn let_go_of_rows(&mut self, rows: crate::gpu::HostRows, locked: u64) {
+        if locked > 0 {
+            self.pinned_other = self.pinned_other.saturating_sub(locked);
+            self.hold_memory();
+        }
+        let row_bytes = rows.bytes();
+        self.bank_freeing.extend(std::thread::Builder::new().name("straydog-rows-free".into()).spawn(move || {
+            let _trace = crate::layer_trace::Span::new("rows_free", None, 0, 0, row_bytes);
+            drop(rows)
+        }).ok());
+    }
+
+    fn begin_rows_overlap(&mut self, hidden: &mut [f32], batch: u64, locked: bool) -> Result<(Option<crate::gpu::RowsOverlap>, u64)> {
         let bytes = hidden.len() as u64 * 4;
+        // (`locked`: rows a pass before kept page-locked, counted already, locked again by nothing: rows_keep)
         let refusal = if !self.layer_rows_overlap {
             Some("STRAYDOG_LAYER_ROWS_OVERLAP=0".to_string())
+        } else if locked {
+            None
         } else {
             crate::gpu::rows_lock_refusal(bytes, self.rows_lockable())
         };
@@ -4954,12 +5159,13 @@ impl Model {
                 // (the rows count in the working set's limit before they are locked, not at the watcher's next look: locked pages stay in the
                 // working set, and under a limit that left them out the pass's own expert reads were refused by the quota, Windows' error 1453, on
                 // an RTX 5070 Ti at 5.5 GiB with 21.6 GiB of banks locked)
-                self.pinned_other += bytes;
+                let counted = if locked { 0 } else { bytes };
+                self.pinned_other += counted;
                 self.hold_memory();
                 self.keep_working_set();
-                let begun = self.group.overlap_layer_rows(hidden, batch);
+                let begun = self.group.overlap_layer_rows(hidden, batch, locked);
                 if !matches!(begun, Ok(crate::gpu::RowsOverlapBegin::Begun(_))) {
-                    self.pinned_other = self.pinned_other.saturating_sub(bytes);
+                    self.pinned_other = self.pinned_other.saturating_sub(counted);
                     self.hold_memory();
                     self.keep_working_set();
                 }
@@ -4969,7 +5175,7 @@ impl Model {
                             self.last_metrics.insert("prefill_rows_lock_commit_bytes".into(), json!(before.saturating_sub(after)));
                         }
                         self.last_metrics.insert("prefill_rows_overlap".into(), json!(true));
-                        return Ok((Some(guard), bytes));
+                        return Ok((Some(guard), counted));
                     }
                     crate::gpu::RowsOverlapBegin::Refused(reason) => reason,
                 }
@@ -4985,6 +5191,8 @@ impl Model {
         let _trace_total = crate::layer_trace::Span::new("total", None, position, tokens.len(), 0);
         // (a read back of the banks after an earlier pass stops: this pass reads them itself)
         self.read_back_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // (an earlier pass's read-ahead buffers freed before this pass counts the memory for its own)
+        for freeing in std::mem::take(&mut self.bank_freeing) { let _ = freeing.join(); }
         // (the K/V grown to the prompt first: its growth asks the commit that the hidden rows would take, more of it at more rows a pass)
         self.ensure_kv(tokens.len())?;
         let mut segment = layer_prefill_rows();
@@ -4992,13 +5200,39 @@ impl Model {
         let bank_bytes = self.layer_bank_bytes()?;
         self.make_pass_room(count, bank_bytes)?;
         // (page-aligned: the pass may page-lock the rows to move them beside the compute)
-        let Some(mut hidden) = crate::gpu::PageAlignedFloats::zeroed(count * WIDTH) else { return Ok(LayerPrefill::Fallback) };
+        // (the rows a pass before kept, page-locked where they moved beside the compute, where they hold this pass's: rows_keep)
+        let (mut kept_lock, mut kept_bytes) = (None::<crate::gpu::RowsLock>, 0u64);
+        let reused = match self.kept_rows.take() {
+            Some((rows, bytes)) => match rows.take(count * WIDTH) {
+                Ok((hidden, lock)) => {
+                    kept_bytes = if lock.is_some() { bytes } else { 0 };
+                    kept_lock = lock;
+                    self.metric_count("prefill_rows_kept", 1);
+                    Some(hidden)
+                }
+                Err(rows) => {
+                    self.let_go_of_rows(rows, bytes);
+                    None
+                }
+            },
+            None => None,
+        };
+        let Some(mut hidden) = reused.or_else(|| crate::gpu::PageAlignedFloats::zeroed(count * WIDTH)) else { return Ok(LayerPrefill::Fallback) };
+        // (the rows' page lock left by the pass, let go of behind it with the rows, or kept with them for the next)
+        let mut rows_lock: Option<crate::gpu::RowsLock> = None;
         let (mut layer_end, staging) = layer_prefill_split(position, tokens.len(), plan, segment);
+        // (the pass's bank reads begin now, beside the device's preparation for it (the head lent, the slots let go, the buffers made: 55-78
+        // ms of an RTX 5070 Ti PC's first request at 5.5 GiB), not after it)
+        let kept = std::mem::take(&mut self.bank_pool);
+        let mut bank_reader = crate::layer_bank::Prefetch::new(&self.weights, 48 + usize::from(self.speculative > 0), self.registered.clone(), kept);
+        if let Some(reader) = &mut bank_reader { reader.start(0); }
         let preparing = Instant::now();
         let trace_prepare = crate::layer_trace::Span::new("prepare", None, position, tokens.len(), 0);
         self.group.lend_prefill_head()?;
         let output: Result<Option<bool>> = (|| {
-            let Some(rows) = self.group.begin_layer_prefill(bank_bytes, staging)? else { return Ok(None) };
+            // (rows that may move beside the compute keep their ring's room in the batch's choice where they cannot be held whole)
+            let ring = self.layer_rows_overlap && crate::gpu::rows_lock_refusal(count as u64 * WIDTH as u64 * 4, self.rows_lockable()).is_none();
+            let Some(rows) = self.group.begin_layer_prefill(bank_bytes, staging, count as u64, ring, self.layer_rows_vram, self.layer_batch_most)? else { return Ok(None) };
             self.last_metrics.insert("prefill_order".into(), json!("layer"));
             self.last_metrics.insert("prefill_batch_rows".into(), json!(rows));
             self.last_metrics.insert("prefill_layer_rows".into(), json!(segment));
@@ -5017,7 +5251,8 @@ impl Model {
             // with 64 GB after an 8K and a 32K prompt, and went to the GPU and back at each layer apart from the compute, 9.4-10.7 s each way:
             // 66.0 s where two passes beside the compute take some 42. A layer's compute at such rows is far longer than its bank's load, which a
             // second pass reads again beside it)
-            if host.is_some() && self.layer_rows_overlap {
+            // (rows kept locked need no lock of their own: they are not narrowed)
+            if host.is_some() && self.layer_rows_overlap && kept_lock.is_none() {
                 let narrowed = layer_prefill_rows_lockable(count, self.rows_lockable());
                 if narrowed < count {
                     let (end, needs_staging) = layer_prefill_split(position, tokens.len(), plan, narrowed);
@@ -5032,19 +5267,39 @@ impl Model {
                     }
                 }
             }
+            // (the short tail after the plan's last checkpoint, which the split leaves to the ordinary path, read in this pass with the banks
+            // still loaded, the checkpoint taken inside it where it can be: Model::layer_capture_possible)
+            if layer_end < tokens.len() {
+                if let Some((at, _)) = plan.last().filter(|(at, _)| *at == layer_end) {
+                    if self.layer_capture_possible(*at, position, tokens.len(), &plan[..plan.len() - 1], segment) {
+                        layer_end = tokens.len();
+                        self.metric_count("prefill_layer_tail_in_pass", 1);
+                    }
+                }
+            }
             // (not held whole: on the host, moving beside the compute where it can, the rows page-locked until the segments end)
-            let (overlap, locked) = if host.is_none() { (None, 0) } else { self.begin_rows_overlap(&mut hidden, rows)? };
+            let trace_lock = crate::layer_trace::Span::new("rows_lock", None, position, tokens.len(), (hidden.len() * 4) as u64);
+            let (overlap, locked) = if host.is_none() { (None, 0) } else { self.begin_rows_overlap(&mut hidden, rows, kept_lock.is_some())? };
+            drop(trace_lock);
             let rows_in = if host.is_none() { PassRows::Held } else if overlap.is_some() { PassRows::Overlapped } else { PassRows::Host };
             let moved = self.group.prefill_row_transfers().ok();
             let waited = self.group.rows_overlap_times().ok();
             let done = self.layer_prefill_segments(tokens, position, layer_end, segment, staging, plan, rows as usize, &mut hidden, rows_in,
-                                                   cancelled, progress);
-            // (however the segments ended, the copies are waited for and the pages let go before the rows are freed)
-            let ended = overlap.map(crate::gpu::RowsOverlap::finish);
-            if locked > 0 {
-                self.pinned_other = self.pinned_other.saturating_sub(locked);
-                self.hold_memory();
+                                                   bank_reader.take(), cancelled, progress);
+            // (however the segments ended, the copies are waited for; the pages are let go of before the rows are freed, behind the pass)
+            let trace_finish = crate::layer_trace::Span::new("rows_finish", None, position, tokens.len(), 0);
+            let ended = match overlap.map(crate::gpu::RowsOverlap::finish_locked) {
+                Some(Ok(lock)) => { rows_lock = lock; None }
+                Some(Err(error)) => Some(Err::<(), String>(error)),
+                None => None,
+            };
+            drop(trace_finish);
+            // (rows taken locked come back with the lock they were taken with: the one kept is it)
+            if let (Some(kept), Some(again)) = (&kept_lock, &rows_lock) {
+                if kept.same(again) { std::mem::forget(rows_lock.take()); }
             }
+            // (the lock's bytes stay counted while the rows are kept: let_go_of_rows takes them off)
+            kept_bytes += locked;
             // (the hidden rows to the GPU and back, every layer of every pass: what holding them in VRAM would save; moving beside the compute,
             // the copies' own times on their streams)
             if let (Some(before), Ok(after)) = (moved, self.group.prefill_row_transfers()) {
@@ -5064,6 +5319,17 @@ impl Model {
             };
             done.map(Some)
         })();
+        // (a pass that ended before its segments: its reads ahead let go behind it, as the segments' end lets go of them)
+        self.bank_freeing.extend(bank_reader.take().and_then(crate::layer_bank::Prefetch::let_go));
+        // (the host rows let go of and freed on a thread of their own, as the read ahead's buffers are; where no thread is made, here)
+        let row_bytes = (hidden.len() * 4) as u64;
+        let lock = kept_lock.take().or(rows_lock.take());
+        let rows = crate::gpu::HostRows::new(hidden, lock);
+        if rows_keep() && crate::host::prefetch_available_bytes() >= row_bytes + KV_COMMIT_MARGIN {
+            self.kept_rows = Some((rows, kept_bytes));
+        } else {
+            self.let_go_of_rows(rows, kept_bytes);
+        }
         let restoring = Instant::now();
         let trace_restore = crate::layer_trace::Span::new("restore", None, position, tokens.len(), 0);
         // Always attempt every restoration step. The head must be back before the cache takes the remaining VRAM.
@@ -5071,7 +5337,14 @@ impl Model {
         // (the bank's clearing waited for every copy: the registrations the last loads read from go, and a copy loaded ahead and never
         // pointed at)
         self.bank_held.clear();
-        self.bank_copy_ahead = None;
+        // (a copy is a layer's banks, ~0.9 GB: freed on a thread of their own, as the read ahead's buffers are)
+        if let Some(copy) = self.bank_copy_ahead.take() {
+            if bank_keep() { self.bank_pool.push(copy.into_buffer()); } else {
+                self.bank_freeing.extend(std::thread::Builder::new().name("straydog-bank-free".into()).spawn(move || drop(copy)).ok());
+            }
+        }
+        // (the touches of the head's pages are done, or nearly: the upload's copies read pages that are in the working set)
+        if let Some(touch) = self.head_touch.take() { let _ = touch.join(); }
         let head = self.with_operands(Model::head_operands, Group::pin);
         let cache = self.end_long_prefill();
         self.metric_add("prefill_restore_seconds", restoring.elapsed().as_secs_f64());
@@ -5105,11 +5378,18 @@ impl Model {
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn layer_prefill_segments(&mut self, tokens: &[u32], position: usize, end: usize, segment: usize, staging: bool, plan: &[(usize, Vec<&'static str>)],
-                              batch: usize, hidden: &mut [f32], rows_in: PassRows, cancelled: &dyn Fn() -> bool,
-                              progress: &mut dyn FnMut(usize, usize)) -> Result<bool> {
-        let checkpoints: Vec<usize> = plan.iter().map(|(at, _)| *at).collect();
+                              batch: usize, hidden: &mut [f32], rows_in: PassRows, bank_reader: Option<crate::layer_bank::Prefetch>,
+                              cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(usize, usize)) -> Result<bool> {
+        // (the plan's last checkpoint a few rows before the end (a turn's, before the generation prompt), taken inside the pass that reads on
+        // to the end, its layers' recurrent states copied as each layer's chunk ends there: as a segment of its own after the banks went,
+        // those rows read their experts again, 0.45-0.51 s of a 2,076-token request's 8.8-9.0 s to its first character on an RTX 5070 Ti PC)
+        let tail_capture = plan.last().filter(|(at, _)| self.layer_capture_possible(*at, position, end, &plan[..plan.len() - 1], segment))
+            .map(|(at, kinds)| (*at, kinds.clone()));
+        let checkpoints: Vec<usize> = plan.iter().map(|(at, _)| *at).filter(|at| tail_capture.as_ref().is_none_or(|(taken, _)| taken != at)).collect();
         let layers = 48 + usize::from(self.speculative > 0);
-        let mut bank_reader = crate::layer_bank::Prefetch::new(&self.weights, layers, self.registered.clone());
+        let mut bank_reader = bank_reader;
+        let cached_before = crate::layer_bank::CACHED_LAYERS.load(std::sync::atomic::Ordering::Relaxed);
+        let cached_bytes_before = crate::layer_bank::CACHED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
         if let Some((buffers, direct, reread, available)) = bank_reader.as_ref().map(crate::layer_bank::Prefetch::shape) {
             self.last_metrics.insert("prefill_bank_buffers".into(), json!(buffers));
             self.last_metrics.insert("prefill_bank_direct".into(), json!(direct));
@@ -5151,7 +5431,14 @@ impl Model {
                     self.group.put_layer_rows(0, rows)?;
                 }
                 // Avoid a final prefill call of one row; the existing one-row path is a different API.
-                let chunks = layer_prefill_chunks(begin, stop, batch);
+                // (a captured checkpoint ends a chunk: the chunks before it are those of a segment that ended there)
+                let captured = tail_capture.as_ref().map(|(at, _)| *at).filter(|at| begin < *at && *at < stop);
+                let chunks = match captured {
+                    Some(at) => layer_prefill_chunks(begin, at, batch).into_iter().chain(layer_prefill_chunks(at, stop, batch)).collect(),
+                    None => layer_prefill_chunks(begin, stop, batch),
+                };
+                // (a row no batch reaches: the states are copied by layer, at the chunk's end, not inside a batch)
+                if captured.is_some() { self.group.capture_at(1 << 40)?; }
                 let previous = self.final_hidden.clone();
                 // (the spans' check of their rows is deferred to the pass's end, where it is waited for once: checked at each span, it kept the host
                 // behind the GPU, so the next layer's bank began loading only once the layer's last chunk had computed. An 8000-token prompt on an
@@ -5185,6 +5472,8 @@ impl Model {
                                 self.group.rows_overlap_up(chunk as u64, (first - begin) as u64, (end - first) as u64)?;
                             }
                         }
+                        // (two layers before the end, the head's pages start faulting back in beside the compute)
+                        if layer == 46 && head_touch_on() && self.head_touch.is_none() { self.touch_head_behind(); }
                         let bank_bytes = if cfg!(feature = "prefill-observer") { Self::host_banks(&self.weights, layer)?.iter().map(|b| b.len() as u64).sum() } else { 0 };
                         let trace_bank = crate::layer_trace::Span::new("bank", Some(layer), begin, stop, bank_bytes);
                         if bank_ahead {
@@ -5235,6 +5524,7 @@ impl Model {
                                     }
                                 }
                             }
+                            if captured == Some(end) { self.group.capture_layer_now(layer)?; }
                             // (from the layer's fourth chunk on, once the half the next bank takes is free, the layer before it having computed,
                             // and after its last chunk at the latest: loaded while that layer still computed, its copies waited for it, and its
                             // gather, through a staging of two parts, for them, 540 ms of each copied layer of a 90,000-token prompt on an RTX
@@ -5297,6 +5587,22 @@ impl Model {
                 self.final_hidden = Some(last_row(rows).to_vec());
                 self.history.extend_from_slice(&tokens[begin..stop]);
                 self.draft_note(&tokens[begin..stop]);
+                if let (Some(at), Some((_, kinds))) = (captured, tail_capture.as_ref()) {
+                    let complete = self.group.capture_complete();
+                    self.group.capture_at(0)?;
+                    if complete {
+                        let _trace_checkpoint = crate::layer_trace::Span::new("checkpoint", None, begin, at, 0);
+                        let hidden = Some(rows[(at - 1 - begin) * WIDTH..(at - begin) * WIDTH].to_vec());
+                        let mut first = None;
+                        for kind in kinds.clone() {
+                            let saved = first.map_or(Saved::Capture, Saved::Slot);
+                            first = Some(self.save_checkpoint_from(kind, at, saved, hidden.clone())?);
+                        }
+                        self.metric_count("prefill_captured_checkpoints", 1);
+                    } else {
+                        self.metric_count("prefill_capture_missed", 1);
+                    }
+                }
             }
             self.group.clear_layer_bank()?;
             if let Some((_, kinds)) = plan.iter().find(|(at, _)| *at == stop) {
@@ -5305,6 +5611,18 @@ impl Model {
             }
             progress(stop, tokens.len());
             if cancelled() { return Ok(false); }
+        }
+        // (the read ahead's buffers freed behind the pass, the bank read back joining it before it counts the memory)
+        // (layers this pass found chunks of in memory and copied from the mapping though it reads around the cache, and those bytes)
+        let cached = crate::layer_bank::CACHED_LAYERS.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(cached_before);
+        if cached > 0 {
+            self.last_metrics.insert("prefill_bank_cached_layers".into(), json!(cached));
+            let bytes = crate::layer_bank::CACHED_BYTES.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(cached_bytes_before);
+            self.last_metrics.insert("prefill_bank_cached_bytes".into(), json!(bytes));
+        }
+        match bank_reader {
+            Some(reader) if bank_keep() => self.bank_pool.extend(reader.into_buffers()),
+            reader => self.bank_freeing.extend(reader.and_then(crate::layer_bank::Prefetch::let_go)),
         }
         Ok(true)
     }
@@ -5356,7 +5674,8 @@ impl Model {
                 }
                 BankSource::Mapping => self.group.load_layer_bank(layer, ahead)?,
             }
-            if let Some(copy) = &copy {
+            if let Some(copy) = &mut copy {
+                if self.lock_bank_buffer(copy) { self.metric_add("prefill_bank_locked_copies", 1.0); }
                 self.group.load_layer_bank_from(layer, copy.sources(), ahead)?;
                 self.metric_add("prefill_bank_copied_layers", 1.0);
             }
@@ -5502,6 +5821,21 @@ impl Model {
             }
         }
         Ok(Some(output))
+    }
+
+    /// Whether a layer-order read from `position` to `end` takes its last checkpoint `at` inside its pass ([`Model::layer_prefill_segments`]):
+    /// fewer than [`LAYER_PREFILL_MIN`] rows (and two at least) after it, the segment before it a layer-order pass of its own (no earlier
+    /// checkpoint or segment end within [`LAYER_PREFILL_MIN`] of it, the read reaching the end in that segment), a text prompt, a spare
+    /// checkpoint buffer on the one device. STRAYDOG_CAPTURE=0 (development) ends a segment there as before.
+    fn layer_capture_possible(&self, at: usize, position: usize, end: usize, earlier: &[(usize, Vec<&'static str>)], segment: usize) -> bool {
+        if !(self.capture && self.partial && !self.deferred && self.images.is_empty() && self.group.backends.len() == 1 && self.group.can_capture()
+             && !self.group.mtp_parts() && at > position && at < end && end - at >= 2 && end - at < LAYER_PREFILL_MIN) {
+            return false;
+        }
+        let checkpoints: Vec<usize> = earlier.iter().map(|(at, _)| *at).collect();
+        let stops = layer_prefill_stops(position, end, &checkpoints, segment);
+        let begin = stops.iter().rev().nth(1).copied().unwrap_or(position);
+        stops.last() == Some(&end) && at > begin && at - begin >= LAYER_PREFILL_MIN
     }
 
     /// Whether a read from `position` to `end` takes its checkpoint at `at` inside a batch ([`Model::prefill_batches`]): a partially resident
@@ -7531,11 +7865,13 @@ mod layer_prefill_policy_tests {
         layer_prefill_needed(new,batch,ordinary,banks,layer_prefill_room(memory,pinned,None),512,0)
     }
     #[test]
-    fn a_small_shortage_needs_three_full_maximum_batches() {
+    fn a_small_shortage_takes_layer_order_past_one_ordinary_batch_as_a_large_one_does() {
+        // 32 GiB less 1 pinned and 4 left free: a room of 27 GiB for 31 GiB of banks
         let needed=|n,b|needed(n,b,4096,31*G,32*G,G);
-        assert!(!needed(2548,256));
-        assert!(!needed(3*4096-1,256));assert!(needed(3*4096,256));
-        assert!(!needed(3*8192-1,8192));assert!(needed(3*8192,8192));
+        assert!(!needed(4096,256));assert!(needed(4097,256));
+        assert!(!needed(8192,8192));assert!(needed(8193,8192));
+        // the RTX 5070 Ti PC's 2,076-token prompt at a room of 33.3 GB for 42.3 GB of banks, ordinary batches of 2048 rows
+        assert!(layer_prefill_needed(2076,2048,2048,42283827200,Some(33_300_000_000),256,3));
     }
     #[test]
     fn a_large_shortage_keeps_long_iq2_and_a_follow_up_that_spans_two_actual_batches() {
@@ -7543,9 +7879,9 @@ mod layer_prefill_policy_tests {
         assert!(needed(3232,256,2048,39*G,32*G,G));
         assert!(!needed(2048,256,2048,39*G,32*G,G));
         assert!(!needed(3232,256,4096,39*G,32*G,G));
-        // A 1.3x shortage is the boundary for the two-batch choice: 16-2-4 = 10 GiB usable.
-        assert!(needed(2049,256,2048,13*G,16*G,2*G));
-        assert!(!needed(2049,256,2048,13*G-1,16*G,2*G));
+        // any shortage takes it, and none does not: 16-2-4 = 10 GiB usable
+        assert!(needed(2049,256,2048,10*G+1,16*G,2*G));
+        assert!(!needed(2049,256,2048,10*G,16*G,2*G));
     }
     #[test]
     fn fitting_banks_and_unknown_ram_keep_the_ordinary_path() {
@@ -8129,6 +8465,10 @@ mod layer_prefill_tests {
         assert_eq!(layer_prefill_split_default(0, 5000, &at(&[4600])), (4600, false));
         assert_eq!(layer_prefill_split_default(0, 5000, &at(&[4488, 9000])), (5000, false));
         assert_eq!(layer_prefill_split_default(0, 5000, &at(&[300, 4990])), (5000, true));
+        // (short last segments, fewer than LAYER_PREFILL_MIN tokens in all, are left to the ordinary path as one is; more keep the slots)
+        assert_eq!(layer_prefill_split_default(0, 34_659, &at(&[34_648, 34_652])), (34_648, false));
+        assert_eq!(layer_prefill_split_default(0, 35_910, &at(&[35_900])), (35_900, false));
+        assert_eq!(layer_prefill_split_default(0, 5000, &at(&[4000, 4300, 4600])), (5000, true));
         assert!(layer_prefill_stops_default(7, 7, &[7]).is_empty());
         assert_eq!(layer_prefill_stops_default(100, 2 * N + 100, &[N + 100]), [N + 100, 2 * N + 100]);
         assert_eq!(layer_prefill_stops_default(0, 20000, &[1000, 1000]), [1000, 17384, 20000]);

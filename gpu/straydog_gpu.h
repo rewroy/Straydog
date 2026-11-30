@@ -77,6 +77,8 @@ int sd_host_free(int ordinal, void* pointer);
 /* Development: the next `count` page-locked host allocations a request makes (a K/V growth's, the MTP rows' staging, a read's buffer) are
    refused as a machine short of memory refuses them; 0 ends it. */
 int sd_test_refuse_host(uint64_t count);
+/* Tests: a matrix expanded to FP16 as a GEMM takes it, or (generic) through the generic expansion; waited for. */
+int sd_test_expand(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols, void* output, int generic);
 /* Development (tests/stream_fault_gpu.rs): the `count`-th streamed chunk of a prompt batch's layers from now fails (after its GEMMs are queued, its
    experts' table entries pointing at its buffer), once; 0 ends it. The answer is the count that was left of the one before (0: it fired). */
 int sd_test_fail_streamed(uint64_t count);
@@ -117,6 +119,8 @@ int sd_checkpoint_copy(void* handle, int save, void* const* states, uint64_t cou
 int sd_capture_at(void* handle, uint64_t row, void* const* states, uint64_t count, void* buffer);
 int sd_checkpoint_clone(void* handle, void* from, void* to);
 uint64_t sd_capture_done(void* handle);
+/* A layer-order pass's capture: `states` (a layer's recurrent states, its chunk ended at the captured position) into the capture's buffer now. */
+int sd_capture_states_now(void* handle, void* const* states, uint64_t count);
 int sd_state_copy(void* handle, void* state, uint64_t offset, uint64_t pitch, uint64_t width, uint64_t height,
                   float* host, uint64_t first, int save);
 /* Asynchronous copies: page-locked host memory (sd_host_register, or sd_host_pin where devices
@@ -194,8 +198,8 @@ typedef struct sd_linear {
     float* output;
 } sd_linear;
 int sd_op_linears(void* handle, const sd_linear* items, uint64_t count, uint64_t steps, uint64_t input_stride, uint64_t output_stride, float* scratch, uint64_t scratch_bytes);
-/* DSpark's greedy Markov chain, 1..5 slots. W1/W2 are BF16 [vocabulary,rank], conf is
-   F32 [width+rank]; body [slots,vocabulary], hidden [slots,width]. Outputs are corrected
+/* DSpark's greedy Markov chain, 1..5 slots. W1/W2 are BF16 [vocabulary,rank], or Q8_0 (34-byte
+   blocks of 32 along rank) where the address's bit 0 is set; conf is F32 [width+rank]; body [slots,vocabulary], hidden [slots,width]. Outputs are corrected
    logits, tokens, confidences and their usable prefix count (0 below minimum).
    With body_tail, the body's columns from tail_first on are [slots, vocabulary - tail_first] there
    and body holds the columns below (rows of vocabulary).
@@ -582,11 +586,15 @@ int sd_prefill_span(void* handle, uint64_t begin, uint64_t end, uint64_t positio
    unlocks the host rows (nothing where none moves). times: nanoseconds the device stream waited for rows to come up, nanoseconds the host
    waited in wait (the copies' own times and bytes are in sd_prefill_row_transfers). */
 int sd_rows_overlap_begin(void* handle, void* storage, uint64_t slot_rows, float* host, uint64_t host_rows);
+// sd_rows_overlap_begin over host rows a pass before left page-locked (sd_rows_overlap_end_kept): nothing is locked.
+int sd_rows_overlap_begin_locked(void* handle, void* storage, uint64_t slot_rows, float* host, uint64_t host_rows);
 int sd_rows_overlap_up(void* handle, uint64_t chunk, uint64_t row, uint64_t steps);
 int sd_rows_overlap_load(void* handle, uint64_t layer, uint64_t chunk, uint64_t steps);
 int sd_rows_overlap_span(void* handle, uint64_t layer, uint64_t chunk, uint64_t row, uint64_t position, uint64_t steps);
 int sd_rows_overlap_wait(void* handle);
 int sd_rows_overlap_end(void* handle);
+int sd_rows_overlap_end_kept(void* handle, void** host);
+int sd_host_unlock(void* host);
 int sd_rows_overlap_times(void* handle, uint64_t* out);
 /* Qwen3.8's layers split across two linked GPUs (gpu/qwen_parts.hpp, sd_link_sums): this device's parts (1 or 2), before any
    layer or K/V state is registered on it; then each layer's part (0 or 1 of two), registered as sd_decoder_layer registers a
@@ -652,6 +660,9 @@ int sd_output_head_split(void* handle, void* const* pointers, const int* kinds, 
 // `vocabulary` logits, in one wait; an error where one is not finite. `logits` has room for vocabulary + 64 floats (the device's verdicts follow them).
 int sd_decode_head(void* handle, void* const* pointers, const int* kinds, uint64_t vocabulary, const float* input, float* logits);
 int sd_mtp_prologue(void* handle, void* const* pointers, const int* kinds, uint64_t steps, const float* embeddings, const float* hidden, float* output);
+/* The MTP layer's prologue over `steps` rows (2 or more), then the layer `layer` on its rows, which stay on the device. */
+int sd_mtp_prologue_span(void* handle, void* const* pointers, const int* kinds, uint64_t steps, const float* embeddings,
+                         const float* hidden, uint64_t layer, uint64_t position);
 int sd_verify_queue(void* handle, uint64_t begin, uint64_t end, uint64_t position, uint64_t steps, const float* input);
 int sd_ple_front(void* handle, void* const* pointers, const int* kinds, void* history, void* snapshot, void* kept, uint64_t layer, uint64_t steps, const float* embeddings, float* first, float* hidden);
 int sd_ple_replay(void* handle, void* const* pointers, const int* kinds, void* history, void* snapshot, void* kept, uint64_t steps, const float* embeddings);

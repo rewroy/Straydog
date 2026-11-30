@@ -1,6 +1,6 @@
 // DSpark head orchestration over the existing BF16 GEMV, add and row argmax.
 namespace sdgpu {
-__global__ void dspark_features(const float* hidden, const uint16_t* w1, const int32_t* tokens,
+__global__ void dspark_features(const float* hidden, const void* w1, bool w1_q8, const int32_t* tokens,
                                 size_t slot, size_t vocabulary, size_t rank, size_t width,
                                 uint32_t anchor, const int32_t* anchor_at, float* features) { SD_KERNEL_ACQUIRE;
     const size_t col = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -8,8 +8,12 @@ __global__ void dspark_features(const float* hidden, const uint16_t* w1, const i
     else if (col < width + rank) {
         const int32_t previous = slot ? tokens[slot - 1] : anchor_at ? anchor_at[0] : int32_t(anchor);
         // Non-finite logits can give argmax -1. Never use it as a table index.
-        features[col] = previous >= 0 && size_t(previous) < vocabulary
-            ? __uint_as_float(uint32_t(w1[size_t(previous) * rank + col - width]) << 16) : 0.0f;
+        const size_t at = col - width;
+        if (previous < 0 || size_t(previous) >= vocabulary) features[col] = 0.0f;
+        else if (w1_q8) {   // the row's 34-byte blocks of 32: an FP16 scale and 32 signed bytes
+            const uint8_t* block = static_cast<const uint8_t*>(w1) + size_t(previous) * (rank / 32 * 34) + at / 32 * 34;
+            features[col] = __half2float(*reinterpret_cast<const __half*>(block)) * float(int8_t(block[2 + at % 32]));
+        } else features[col] = __uint_as_float(uint32_t(static_cast<const uint16_t*>(w1)[size_t(previous) * rank + at]) << 16);
     }
 }
 // out += the body's logits, which lie in two parts: the columns below `split` in `body`, the others in `tail`
@@ -53,8 +57,17 @@ int sd_op_dspark_head(void* handle, const float* body, const float* body_tail, u
     op_span(value, body, checked_floats({slots, vocabulary}), "DSpark body logits");
     if (body_tail) op_span(value, body_tail, checked_floats({slots, vocabulary - tail_first}), "DSpark body logits' tail");
     op_span(value, hidden, checked_floats({slots, width}), "DSpark collapsed hidden");
-    op_span(value, w1, checked_product({vocabulary, rank, 2}), "DSpark BF16 W1");
-    op_span(value, w2, checked_product({vocabulary, rank, 2}), "DSpark BF16 W2");
+    // (W1 and W2 are Q8_0 where their address's bit 0 is set: 34 bytes a block of 32, rank a multiple of 32; else BF16)
+    const bool w1_q8 = reinterpret_cast<uintptr_t>(w1) & 1u;
+    w1 = reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(w1) & ~uintptr_t(1));
+    if (w1_q8 && rank % 32) throw std::runtime_error("DSpark's Q8_0 W1 needs a rank in blocks of 32");
+    if (w1_q8) op_span(value, w1, checked_product({vocabulary, rank / 32, 34}), "DSpark Q8_0 W1");
+    else op_span(value, w1, checked_product({vocabulary, rank, 2}), "DSpark BF16 W1");
+    const bool w2_q8 = reinterpret_cast<uintptr_t>(w2) & 1u;
+    w2 = reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(w2) & ~uintptr_t(1));
+    if (w2_q8 && rank % 32) throw std::runtime_error("DSpark's Q8_0 W2 needs a rank in blocks of 32");
+    if (w2_q8) op_span(value, w2, checked_product({vocabulary, rank / 32, 34}), "DSpark Q8_0 W2");
+    else op_span(value, w2, checked_product({vocabulary, rank, 2}), "DSpark BF16 W2");
     op_span(value, conf, feature_bytes, "DSpark confidence projection");
     op_span(value, logits, checked_floats({slots, vocabulary}), "DSpark corrected logits");
     op_span(value, tokens, checked_floats({slots}), "DSpark draft tokens");
@@ -68,9 +81,9 @@ int sd_op_dspark_head(void* handle, const float* body, const float* body_tail, u
     const size_t tail_split = body_tail ? size_t(tail_first) : size_t(vocabulary);
     for (size_t slot = 0; slot < slots; ++slot) {
         float* feature = scratch + slot * features;
-        dspark_features<<<feature_blocks, 256, 0, value.stream>>>(hidden, static_cast<const uint16_t*>(w1), tokens,
+        dspark_features<<<feature_blocks, 256, 0, value.stream>>>(hidden, w1, w1_q8, tokens,
             slot, size_t(vocabulary), size_t(rank), size_t(width), anchor, anchor_at, feature);
-        op_linear(value, static_cast<const uint8_t*>(w2), 30, size_t(vocabulary), size_t(rank), 0,
+        op_linear(value, static_cast<const uint8_t*>(w2), w2_q8 ? 8 : 30, size_t(vocabulary), size_t(rank), 0,
                   feature + width, 0, 1, logits + slot * vocabulary, 0, nullptr, 0);
         dspark_add_kernel<<<logit_blocks, 256, 0, value.stream>>>(body + slot * vocabulary,
             body_tail ? body_tail + slot * (vocabulary - tail_first) : nullptr, tail_split, size_t(vocabulary), logits + slot * vocabulary);
