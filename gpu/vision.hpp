@@ -300,10 +300,9 @@ __global__ void vision_bf16_to_half(uint16_t* values, size_t count) {
 
 // output[steps][rows] (F32 or FP16) = input[steps][cols] . weights[rows][cols]^T (+ beta * output)
 #if defined(__HIPCC__)
-// Whether the attention takes vision_flash: RDNA4 and heads of 64, unless STRAYDOG_VISION_FLASH=0 (the scores in memory, as before).
+// Whether the attention takes vision_flash: RDNA4 and heads of 64.
 static bool vision_flash_on(const Device& d, size_t dim) {
-    static const bool off = [] { const char* value = std::getenv("STRAYDOG_VISION_FLASH"); return value && value[0] == '0' && !value[1]; }();
-    return d.rdna4 && dim == 64 && !off;
+    return d.rdna4 && dim == 64;
 }
 #endif
 

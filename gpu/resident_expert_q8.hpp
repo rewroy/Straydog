@@ -373,12 +373,8 @@ inline void resident_gate_up_q8_launch(Device& d, const ResidentMoe& plan, const
     const Matrix &gate = plan.weights[0];
     const int kind = gate.kind;
     const int level = expert_q8_level();
-    const auto choice = [](const char* name, int otherwise) { const char* p = std::getenv(name); return p && *p ? std::atoi(p) : otherwise; };
-    // Two lanes a matrix row: a wave's load of a field is then two runs of 16 rows side by side, whole cache lines still; with more lanes a
-    // load spans as many separate pieces (RTX 3090, 40 routes: 71 us with 1 lane, 68 with 2, 89 with 4, 128 with 8, 143 with 16; RTX 5070
-    // Ti, 4 rows at 71% resident: 53 with 1, 46 with 2, 56 with 4).
-    int lanes = choice("STRAYDOG_EXPERT_Q8_LANES", 2);
-    if (lanes != 1 && lanes != 2 && lanes != 4 && lanes != 8 && lanes != 16) lanes = 2;
+    // Two lanes a matrix row: a wave's load of a field is two runs of 16 rows side by side, whole cache lines still.
+    constexpr int lanes = 2;
     static bool told[64] = {};
     if (!told[kind & 63]) {
         told[kind & 63] = true;
@@ -387,11 +383,8 @@ inline void resident_gate_up_q8_launch(Device& d, const ResidentMoe& plan, const
     }
     uint8_t* scratch = d.expert_q8_scratch;
     const uint32_t waves = uint32_t((gate.rows * lanes + 31) / 32);
-    const int part = choice("STRAYDOG_EXPERT_Q8_PART", 0);   // (development: 1 the first launch alone, 2 the second alone, on the scratch as it is)
-    if (part != 2)
-        resident_gate_up_q8_plan<<<dim3(1, unsigned(tokens)), 256, 0, d.stream>>>(groups, selected, geometry, input, input_stride, scratch, uint32_t(tokens),
-                                                                                 level == 1 ? 1u : 0u, uint32_t(gate.cols));
-    if (part == 1) { check(hipGetLastError()); return; }
+    resident_gate_up_q8_plan<<<dim3(1, unsigned(tokens)), 256, 0, d.stream>>>(groups, selected, geometry, input, input_stride, scratch, uint32_t(tokens),
+                                                                             level == 1 ? 1u : 0u, uint32_t(gate.cols));
     // (Blocks of 256 threads: one copies some 14 to 22 KB of tables before its rows, and an SM loads about 10 GB/s whatever the source, so
     // larger blocks copy less, but each takes longer to end and they came out slower: RTX 3090, 40 routes, 71 us at 256 threads, 87 at 512.)
     const int block = 256;

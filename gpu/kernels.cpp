@@ -146,11 +146,9 @@ void expand_with(const Matrix& item, float* output, hipStream_t stream, bool hal
     #undef SD_EXPAND
     check(hipGetLastError());
 }
-// STRAYDOG_EXPAND_BLOCKS=0: every expansion through the generic expand_matrix (to compare the two). Otherwise Q8_0 and Q6_K a block a
-// thread, the other formats to FP16 eight values a thread and to F32 a value a thread, with the row from the grid.
+// Q8_0 and Q6_K expand a block a thread; other formats to FP16 eight values a thread and F32 a value a thread.
 void expand(const Matrix& item, float* output, hipStream_t stream, bool half) {
-    static const bool blocks = [] { const char* value = std::getenv("STRAYDOG_EXPAND_BLOCKS"); return !value || std::string(value) != "0"; }();
-    expand_with(item, output, stream, half, blocks);
+    expand_with(item, output, stream, half, true);
 }
 
 __global__ void cast_half(const float* input, __half* output, size_t count) {

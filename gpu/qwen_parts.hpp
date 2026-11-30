@@ -634,9 +634,7 @@ int sd_qwen_parts(void* handle, uint64_t parts) {
         if (parts == 2) throw std::runtime_error("Straydog splits Qwen3.8's layers on RDNA4 only");
 #endif
         d.qwen_parts = size_t(parts);
-        // STRAYDOG_PARTS_OVERLAP=off: a prompt batch's sends stay in the device stream's order.
-        const char* overlap = std::getenv("STRAYDOG_PARTS_OVERLAP");
-        d.parts_overlap = !(overlap && std::string(overlap) == "off");
+        d.parts_overlap = true;
         check(hipMemset(d.flags + 3, 0, 4));   // (prefill_span_parts' accumulated check)
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }

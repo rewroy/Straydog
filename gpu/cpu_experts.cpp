@@ -1082,9 +1082,6 @@ int run_rows(void* handle, const int* kinds, uint32_t rows, const uint32_t* coun
         // The integer path where its formats allow: gate and up against x in 256-value blocks, down against each expert's products
         // in 64-value blocks.
         GateKernel gate_int[2] = {};
-        // (two routes of one expert, as the rows of a verification or a prompt often route, take one decoding of its rows between them:
-        // STRAYDOG_CPU_PAIR=0 keeps one route after another, for a comparison)
-        static const bool pairs = [] { const char* value = std::getenv("STRAYDOG_CPU_PAIR"); return !(value && value[0] == '0' && !value[1]); }();
         GatePairKernel gate_pair[2] = {};
         DownKernel down_int = nullptr;
         DownPairKernel down_pair = nullptr;
@@ -1092,11 +1089,11 @@ int run_rows(void* handle, const int* kinds, uint32_t rows, const uint32_t* coun
             if (hidden % 256 == 0)
                 for (int role = 0; role < 2; ++role) {
                     gate_int[role] = gate_int_kernel(kinds[role], engine->int_level);
-                    if (pairs) gate_pair[role] = gate_pair_kernel(kinds[role], engine->int_level);
+                    gate_pair[role] = gate_pair_kernel(kinds[role], engine->int_level);
                 }
             if (inter % 64 == 0) {
                 down_int = down_int_kernel(kinds[2], engine->int_level);
-                if (pairs) down_pair = down_pair_kernel(kinds[2], engine->int_level);
+                down_pair = down_pair_kernel(kinds[2], engine->int_level);
             }
         }
         if (gate_int[0] || gate_int[1]) {

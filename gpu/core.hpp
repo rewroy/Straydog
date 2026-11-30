@@ -718,7 +718,6 @@ struct Device {
     int direct_mode = -1;
     int qsa_mma = -1;   // the prompt's sparse attention on tensor cores over Q8_0 K/V, unless STRAYDOG_QSA_MMA=0 (read at the first prompt batch)
     int gdn_scan_form = -1;   // CUDA: a long read's DeltaNet chunk scan, FP16 tensor cores from sm_80 or F32 (gdn_chunk_scan_cuda, STRAYDOG_GDN_SCAN; read at the first chunked batch)
-    int hc_fused_mode = -1;   // CUDA: STRAYDOG_HC_FUSED=0 keeps a prompt batch's HyperConnection up projection and finish as two kernels (read at the first batch)
     bool mma_f16 = false;   // sm_80+: mma.sync m16n8k16 with FP16 operands (qsa_flash_mma, hc_up_finish_mma)
     int moe_pipe = -1;   // sm_80+: a prompt batch's FP16 expert GEMMs in two stages on mma.sync (moe_gate_up_pipe, moe_down_pipe) unless STRAYDOG_MOE_PIPE=0 (read at the first)
     bool prompt_q8 = false;   // sm_80+ and STRAYDOG_PROMPT_Q8 not 0: a prompt batch's routed experts on INT8 operands (moe_gemm_cuda_q8.hpp)
@@ -995,10 +994,9 @@ struct Device {
 #else
         bool disabled = !(std::getenv("STRAYDOG_PREGATHER") && std::getenv("STRAYDOG_PREGATHER")[0] == '1');
 #endif
-        // Only a batch of this many rows or more (STRAYDOG_PREGATHER_ROWS): the gather ahead goes over beside the GPU's layer only where that
-        // layer takes as long as the gather. An RTX 5070 Ti at --vram 5.5 (UD-IQ1_S), served continuations: 765 tokens 2,560 -> 3,069 ms with
-        // it, 2,127 tokens 2,297 -> 2,098 ms.
-        size_t min_rows = std::getenv("STRAYDOG_PREGATHER_ROWS") ? size_t(std::strtoull(std::getenv("STRAYDOG_PREGATHER_ROWS"), nullptr, 10)) : 1536;
+        // Only a batch of this many rows or more: the gather ahead goes over beside the GPU's layer only where that
+        // layer takes as long as the gather.
+        size_t min_rows = 1536;
         uint64_t gathered = 0, used = 0;        // experts gathered ahead, and of them those a layer then took
     } pregather;
     hipStream_t copy_stream=nullptr;
@@ -1053,7 +1051,7 @@ struct Device {
 #endif
     // STRAYDOG_PREFILL_PHASES (development): events between a prompt batch's phases, summed by name (phase_profile.hpp), printed when the device goes
     bool phase_on = std::getenv("STRAYDOG_PREFILL_PHASES") != nullptr;
-    bool moe_eager = !std::getenv("STRAYDOG_MOE_EAGER") || std::getenv("STRAYDOG_MOE_EAGER")[0] != '0';
+    bool moe_eager = true;
     bool phase_mtp = false;               // the layer in hand is the MTP layer's (its phases are listed apart, mtp_ before their names)
     std::set<std::string> phase_names;
     hipEvent_t counts_event = nullptr;   // after a prompt batch's expert counts: the host's reads of them wait for it, not for the work queued after (eager_moe)

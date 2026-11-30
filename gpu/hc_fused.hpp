@@ -302,13 +302,11 @@ void hc_up_finish_launch(Device& d, const __half* weights, const __half* rows, c
     check(hipGetLastError());
 }
 #endif
-// Whether hc_prefill takes the fused kernel: RDNA4 on a long read; CUDA (sm_80+) always unless STRAYDOG_HC_FUSED=0 (development; read at the first
-// batch of a Device, so a process that loads a model again after changing it gets the new value).
+// Whether hc_prefill takes the fused kernel: RDNA4 on a long read; CUDA from sm_80 always.
 inline bool hc_fused_enabled(Device& d) {
 #if defined(__HIPCC__)
     return d.hc_fused && d.rdna4;
 #else
-    if (d.hc_fused_mode < 0) { const char* mode = std::getenv("STRAYDOG_HC_FUSED"); d.hc_fused_mode = mode && std::string(mode) == "0" ? 0 : 1; }
-    return d.hc_fused_mode && d.mma_f16;
+    return d.mma_f16;
 #endif
 }
