@@ -672,6 +672,7 @@ impl Model {
             self.passes_with_draft = if rows.len() == 1 { 0 } else { self.passes_with_draft + 1 };
             // What the pass cost and kept goes to the windows the drafts are chosen by; the end of a probe may change them.
             if !measuring && !copied && open && self.forced_rows.is_none() {
+                self.dflash2_record(drafts.len(), accepted, seconds);
                 let outcome = self.width.as_mut().and_then(|chooser| chooser.record(plan, limit, rows.len(), accepted, seconds));
                 if let Some(outcome) = outcome {
                     if outcome.worth_saying() {

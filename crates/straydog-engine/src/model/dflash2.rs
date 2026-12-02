@@ -4,9 +4,6 @@ use crate::dflash2::{
 };
 use crate::gpu::DFLASH2_GPU_OPERANDS;
 
-/// Full-residency DFlash2 cumulative probability cutoff (up to 7 drafts / 8 verify rows).
-const DFLASH2_FULL_CUT: f32 = 0.55;
-
 /// Extra VRAM bytes beyond the 79 DFlash2 GPU weights: 40 MiB FP16 KV ring + 6.4 MiB scratch
 /// + 0.4 MiB verify tap + up to 50 MiB FP16 prefill tap (~97 MiB).
 pub(super) const DFLASH2_STATE_OVERHEAD: u64 = 104 << 20;
@@ -100,14 +97,11 @@ impl Model {
         let noise = self.token_embeddings(&block_ids)?;
         self.ensure_kv(self.history.len() + block_size)?;
         self.protect(self.history.len(), self.history.len() + block_size)?;
-        let h_proj = self.group.dflash2_draft(position, block_size, &noise)?;
-        self.phase("draft: dflash2", &mut clock);
-
-        // Shared target lm_head projection directly on the trailing `gamma` 2560-dim rows.
-        // SAFETY: `head` borrows `self.weights` which is untouched by `self.group.dflash2_head`.
+        // Run the 5-layer denoiser + shared target lm_head back-to-back with a single GPU-to-host sync.
+        // SAFETY: `head` borrows `self.weights` which is untouched by `self.group.dflash2_draft_and_head`.
         let head: Operand<'static> = unsafe { std::mem::transmute(self.projection("output.weight")?) };
-        let top_k = self.group.dflash2_head(&head, gamma, SELECTOR_TOP_K)?;
-        self.phase("draft: head", &mut clock);
+        let (h_proj, top_k) = self.group.dflash2_draft_and_head(position, block_size, &noise, &head, SELECTOR_TOP_K)?;
+        self.phase("draft: dflash2", &mut clock);
 
         let (pred_bytes, _) = self.weights.raw("dflash.selector.predecessor_codebook", 0, None)?;
         let (succ_bytes, _) = self.weights.raw("dflash.selector.successor_codebook", 0, None)?;
@@ -118,9 +112,10 @@ impl Model {
         let keyed = sampling.needs_logits() && !drawn;
         let mut seen = keyed.then(|| generated.clone());
         let mut pred = anchor;
-        let mut chain = 1.0f32;
         let mut drafts = Vec::with_capacity(gamma);
+        let mut step_probs = Vec::with_capacity(gamma);
         let mut proposed = if drawn { Vec::with_capacity(gamma) } else { Vec::new() };
+        let mut chain = 1.0f32;
 
         for (pos, candidates) in top_k.iter().enumerate() {
             let h_row = &h_proj[pos * dflash2::SELECTOR_RANK..(pos + 1) * dflash2::SELECTOR_RANK];
@@ -152,19 +147,33 @@ impl Model {
                 }
                 sup.advance(chosen);
             }
-            chain *= prob;
-            let cut = if self.partial { self.draft_cut(drawn, pos + 1) } else { DFLASH2_FULL_CUT };
-            if chain < cut
-                || (pos == 0 && self.partial && self.passes_with_draft >= PASSES_BETWEEN_LONE_ROWS && !self.pipeline.no_copy())
-            {
-                break;
+            if self.partial {
+                chain *= prob;
+                let cut = self.draft_cut(drawn, pos + 1);
+                if chain < cut
+                    || (pos == 0 && self.passes_with_draft >= PASSES_BETWEEN_LONE_ROWS && !self.pipeline.no_copy())
+                {
+                    break;
+                }
             }
             pred = chosen;
             drafts.push(chosen);
+            step_probs.push(prob);
+        }
+        if !self.partial && !drafts.is_empty() {
+            let keep = self.dflash2_policy.choose_drafts(&step_probs);
+            drafts.truncate(keep);
         }
         proposed.truncate(drafts.len());
         self.phase("draft: selector", &mut clock);
         Ok((drafts, proposed))
+    }
+
+    /// Record a completed DFlash2 verify pass for the online full-residency width policy.
+    pub(super) fn dflash2_record(&mut self, drafts: usize, accepted: usize, pass_seconds: f64) {
+        if self.dflash2_active() && !self.partial {
+            self.dflash2_policy.record(drafts, accepted, pass_seconds);
+        }
     }
 
     /// Arm DFlash2 prefill tapping for positions `[start .. end)` (clamped to the trailing

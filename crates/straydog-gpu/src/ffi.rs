@@ -3147,5 +3147,6 @@ unsafe extern "C" {
         rows: u64,
         top_count: ::std::os::raw::c_uint,
         best_out: *mut f32,
+        hidden_proj_out: *mut f32,
     ) -> ::std::os::raw::c_int;
 }

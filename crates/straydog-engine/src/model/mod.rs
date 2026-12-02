@@ -1430,6 +1430,8 @@ pub struct Model {
     /// A partially resident model with a drafter chooses how many drafts a pass offers by what its passes cost ([`width`]); `speculative` is
     /// the most.
     width: Option<width::Chooser>,
+    /// Full-residency DFlash2 online expectation-optimal draft width policy (`T(k) / E(k)`).
+    dflash2_policy: crate::dflash2::Policy,
     /// The drafts were held by [`Model::pin_drafts`] (a test, or STRAYDOG_PIPELINE_DRAFTS): no width an earlier run chose is taken then.
     drafts_held: bool,
     /// Tests only: the seconds a pass is taken to have taken by its rows, in place of the clock ([`Model::script_pass_seconds`]).
@@ -1747,6 +1749,7 @@ impl Model {
             passes_with_draft: 0,
             drafts: 0,
             width: None,
+            dflash2_policy: crate::dflash2::Policy::new(),
             drafts_held: false,
             pass_clock: None,
             assist: None,

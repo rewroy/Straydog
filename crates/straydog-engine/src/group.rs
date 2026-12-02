@@ -1185,6 +1185,23 @@ impl Group {
         self.backends[last].dflash2_ingest_prefill(base_pos, rows)
     }
 
+    /// Run DFlash2 draft + shared target `lm_head` back-to-back with a single GPU-to-host sync,
+    /// returning `(h_proj [(block_size - 1) * 256], top_k [block_size - 1][top])`.
+    pub fn dflash2_draft_and_head(
+        &mut self,
+        start_pos: u64,
+        block_size: usize,
+        noise_embeddings: &[f32],
+        head: &Operand,
+        top: usize,
+    ) -> Result<(Vec<f32>, Vec<Vec<(f32, u32)>>)> {
+        let last = self.backends.len() - 1;
+        let split = self.pin_head(head)?;
+        self.backends[last].dflash2_draft_async(start_pos, block_size, noise_embeddings)?;
+        let (top_k, h_proj) = self.backends[last].dflash2_head_with_proj(head, block_size - 1, top, split)?;
+        Ok((h_proj, top_k))
+    }
+
     /// Run one DFlash2 draft pass on the head device, returning `hidden_proj` (`(block_size - 1) * 256`).
     pub fn dflash2_draft(&self, start_pos: u64, block_size: usize, noise_embeddings: &[f32]) -> Result<Vec<f32>> {
         let last = self.backends.len() - 1;

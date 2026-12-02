@@ -961,7 +961,7 @@ int sd_dflash2_ingest(void* handle, int source_kind, const void* host_tap, uint6
 int sd_dflash2_draft(void* handle, uint64_t start_pos, uint64_t block_size, const float* noise_embeddings,
                      float* hidden_proj_out, float* hidden_out);
 int sd_dflash2_head(void* handle, const void* head_weight, int head_kind, uint64_t vocabulary, uint64_t split,
-                    void* peer_head, uint64_t rows, unsigned int top_count, float* best_out);
+                    void* peer_head, uint64_t rows, unsigned int top_count, float* best_out, float* hidden_proj_out);
 
 #ifdef __cplusplus
 }

@@ -220,6 +220,32 @@ impl Backend {
         Ok((h_proj, hidden))
     }
 
+    /// Queue one DFlash2 block-diffusion draft pass without synchronizing or downloading `h_proj`.
+    /// Call [`Backend::dflash2_head_with_proj`] immediately after to retrieve both `top_k` and `h_proj`
+    /// in a single GPU-to-host synchronization.
+    pub fn dflash2_draft_async(
+        &self,
+        start_pos: u64,
+        block_size: usize,
+        noise_embeddings: &[f32],
+    ) -> Result<()> {
+        if !(2..=VERIFY_MAX).contains(&block_size) || noise_embeddings.len() != block_size * HIDDEN {
+            return Err("invalid Straydog DFlash2 draft inputs".into());
+        }
+        // SAFETY: live device handle; null outputs skip host download and retain h_proj on device.
+        check(unsafe {
+            ffi::sd_dflash2_draft(
+                self.handle,
+                start_pos,
+                block_size as u64,
+                noise_embeddings.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        })?;
+        Ok(())
+    }
+
     /// Project the trailing `rows` (`1..=7`) normalized hidden vectors left on device by
     /// [`Backend::dflash2_draft`] through the shared target `lm_head` (`head_operand`), returning
     /// each row's `top` greatest `(logit, token_id)` pairs.
@@ -230,6 +256,31 @@ impl Backend {
         top: usize,
         split: Option<(u64, *mut c_void)>,
     ) -> Result<Vec<Vec<(f32, u32)>>> {
+        let (top_k, _) = self.dflash2_head_inner(head_operand, rows, top, split, false)?;
+        Ok(top_k)
+    }
+
+    /// Project the trailing `rows` normalized hidden vectors through `lm_head` and download both
+    /// `top_k` and `h_proj` (`rows * 256` F32) in a single host synchronization.
+    pub fn dflash2_head_with_proj(
+        &mut self,
+        head_operand: &Operand,
+        rows: usize,
+        top: usize,
+        split: Option<(u64, *mut c_void)>,
+    ) -> Result<(Vec<Vec<(f32, u32)>>, Vec<f32>)> {
+        let (top_k, h_proj) = self.dflash2_head_inner(head_operand, rows, top, split, true)?;
+        Ok((top_k, h_proj.unwrap_or_default()))
+    }
+
+    fn dflash2_head_inner(
+        &mut self,
+        head_operand: &Operand,
+        rows: usize,
+        top: usize,
+        split: Option<(u64, *mut c_void)>,
+        fetch_h_proj: bool,
+    ) -> Result<(Vec<Vec<(f32, u32)>>, Option<Vec<f32>>)> {
         if !(1..VERIFY_MAX).contains(&rows) || !(1..=64).contains(&top) || head_operand.cols != HIDDEN as u64 {
             return Err("invalid Straydog DFlash2 head request".into());
         }
@@ -241,8 +292,10 @@ impl Backend {
         }
         let (ptrs, kinds) = self.operands(std::slice::from_ref(head_operand))?;
         let mut best = vec![0.0f32; rows * 2 * top];
+        let mut h_proj = fetch_h_proj.then(|| vec![0.0f32; rows * SELECTOR_RANK]);
+        let h_proj_ptr = h_proj.as_mut().map_or(std::ptr::null_mut(), Vec::as_mut_ptr);
         let (split_at, peer) = split.unwrap_or((0, std::ptr::null_mut()));
-        // SAFETY: pinned head weight, sized `best` buffer, and valid peer head when split > 0.
+        // SAFETY: pinned head weight, sized buffers, and valid peer head when split > 0.
         check(unsafe {
             ffi::sd_dflash2_head(
                 self.handle,
@@ -254,8 +307,10 @@ impl Backend {
                 rows as u64,
                 top as u32,
                 best.as_mut_ptr(),
+                h_proj_ptr,
             )
         })?;
-        Ok(best.chunks_exact(2 * top).map(|row| top_pairs(row, top)).collect())
+        let top_k = best.chunks_exact(2 * top).map(|row| top_pairs(row, top)).collect();
+        Ok((top_k, h_proj))
     }
 }

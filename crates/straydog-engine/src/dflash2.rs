@@ -222,6 +222,179 @@ pub fn top1_prob(scored: &[(f32, u32)]) -> f32 {
     if sum > 0.0 { (1.0 / sum) as f32 } else { 0.0 }
 }
 
+/// Online expectation-optimal speculative width policy for full-residency DFlash2.
+///
+/// Tracks per-width EMA pass latency `T(k)` (`k` drafts = `k + 1` verify rows) while
+/// ignoring each width's first cold CUDA/HIP graph-capture pass and enforcing monotonicity
+/// `T(k) < T(k + 1)` so a single outlier can never lock width selection. Calibrates the
+/// CandidateSelector top-16 probabilities via power scaling `q_j = p_j^gamma` updated online
+/// with Wald's stopping-time identity (`E[accepted] == E[sum_{j < tested} p_j^gamma]`).
+#[derive(Debug, Clone)]
+pub struct Policy {
+    ema_ms: [f64; BLOCK_SIZE],
+    counts: [u32; BLOCK_SIZE],
+    warmed: [bool; BLOCK_SIZE],
+    gamma: f64,
+    last_probs: [f32; MAX_DRAFTS],
+    last_len: usize,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Policy {
+    pub fn new() -> Self {
+        Self {
+            ema_ms: [0.0; BLOCK_SIZE],
+            counts: [0; BLOCK_SIZE],
+            warmed: [false; BLOCK_SIZE],
+            // Mild initial power calibration: p=0.98 -> 0.968, p=0.85 -> 0.771, p=0.60 -> 0.442.
+            gamma: 1.6,
+            last_probs: [0.0; MAX_DRAFTS],
+            last_len: 0,
+        }
+    }
+
+    /// Current power-scaling exponent `gamma in [1.0, 4.0]`.
+    #[inline]
+    pub fn gamma(&self) -> f64 {
+        self.gamma
+    }
+
+    /// Build a strictly monotone predicted latency curve `T(0..=MAX_DRAFTS)` in milliseconds.
+    fn latency_curve(&self) -> [f64; BLOCK_SIZE] {
+        // Fit a weighted linear baseline `a + b * x` across all warmed widths.
+        let mut sw = 0.0f64;
+        let (mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0);
+        let mut distinct = 0usize;
+        let mut only = None;
+        for (i, &c) in self.counts.iter().enumerate() {
+            if c > 0 {
+                let w = c.min(16) as f64;
+                let x = i as f64;
+                let y = self.ema_ms[i];
+                sw += w;
+                sx += w * x;
+                sy += w * y;
+                sxx += w * x * x;
+                sxy += w * x * y;
+                distinct += 1;
+                only = Some((x, y));
+            }
+        }
+        let (a, b) = if distinct >= 2 {
+            let denom = sw * sxx - sx * sx;
+            if denom > 1e-9 {
+                let b = ((sw * sxy - sx * sy) / denom).clamp(0.5, 10.0);
+                let a = ((sy - b * sx) / sw).max(2.0);
+                (a, b)
+            } else {
+                (11.0, 2.0)
+            }
+        } else if let Some((x0, y0)) = only {
+            let a = (y0 / (1.0 + 0.18 * x0)).max(2.0);
+            let b = (0.18 * a).max(0.5);
+            (a, b)
+        } else {
+            (11.0, 2.0)
+        };
+
+        let mut curve = [0.0f64; BLOCK_SIZE];
+        for (i, slot) in curve.iter_mut().enumerate() {
+            let lin = a + b * i as f64;
+            *slot = if self.counts[i] >= 2 {
+                // Allow real non-linear steps (e.g. HC 4->5 row split) while guarding against outliers.
+                self.ema_ms[i].clamp((lin - 2.0).max(2.0), lin + 3.0)
+            } else {
+                lin
+            };
+        }
+        let min_step = (0.45 * b).max(0.5);
+        for i in 1..BLOCK_SIZE {
+            if curve[i] < curve[i - 1] + min_step {
+                curve[i] = curve[i - 1] + min_step;
+            }
+        }
+        curve
+    }
+
+    /// Predicted pass time in milliseconds for verifying `k` drafts (`k + 1` rows).
+    pub fn predict_ms(&self, k: usize) -> f64 {
+        self.latency_curve()[k.min(MAX_DRAFTS)]
+    }
+
+    /// Choose the draft count `k in 0..=step_probs.len()` minimizing expected `ms / token`,
+    /// using power-calibrated per-step probabilities `q_j = p_j^gamma`.
+    pub fn choose_drafts(&mut self, step_probs: &[f32]) -> usize {
+        let max_k = step_probs.len().min(MAX_DRAFTS);
+        let curve = self.latency_curve();
+        let gamma = self.gamma;
+        let mut best_k = 0usize;
+        let mut best_ms_per_tok = curve[0];
+        let mut chain = 1.0f64;
+        let mut expected_acc = 0.0f64;
+        for k in 1..=max_k {
+            let p = f64::from(step_probs[k - 1]).clamp(0.0, 1.0);
+            let q = if p > 0.0 { p.powf(gamma) } else { 0.0 };
+            chain *= q;
+            expected_acc += chain;
+            let ms_per_tok = curve[k] / (1.0 + expected_acc);
+            if ms_per_tok < best_ms_per_tok {
+                best_ms_per_tok = ms_per_tok;
+                best_k = k;
+            }
+        }
+        self.last_len = best_k;
+        for (dst, &src) in self.last_probs[..best_k].iter_mut().zip(&step_probs[..best_k]) {
+            *dst = src;
+        }
+        best_k
+    }
+
+    /// Record the actual duration and accepted draft count of a completed verify pass.
+    pub fn record(&mut self, drafts: usize, accepted: usize, pass_seconds: f64) {
+        let k = drafts.min(MAX_DRAFTS);
+        let ms = pass_seconds * 1e3;
+        if ms.is_finite() && ms > 0.5 && ms < 500.0 {
+            if !self.warmed[k] {
+                // Skip each width's first pass because it includes cold CUDA/HIP graph capture.
+                self.warmed[k] = true;
+            } else {
+                let c = self.counts[k];
+                if c == 0 {
+                    self.ema_ms[k] = ms;
+                } else {
+                    let capped = ms.min(1.6 * self.ema_ms[k]);
+                    let alpha = if c < 4 { 1.0 / (c + 1) as f64 } else { 0.15 };
+                    self.ema_ms[k] += alpha * (capped - self.ema_ms[k]);
+                }
+                self.counts[k] = c.saturating_add(1);
+            }
+        }
+        if drafts > 0 && drafts == self.last_len {
+            // Wald-unbiased online Newton update on gamma:
+            // f(gamma) = sum_{j < tested} p_j^gamma - accepted, f'(gamma) = sum_{j < tested} p_j^gamma * ln(p_j) <= 0.
+            let tested = (accepted + 1).min(drafts);
+            let mut pred_sum = 0.0f64;
+            let mut neg_deriv = 0.0f64;
+            for &raw in &self.last_probs[..tested] {
+                let p = f64::from(raw).clamp(1e-4, 1.0);
+                let q = p.powf(self.gamma);
+                pred_sum += q;
+                neg_deriv += q * (-p.ln());
+            }
+            if neg_deriv > 1e-3 {
+                let step = (0.08 * (pred_sum - accepted as f64) / neg_deriv.max(0.25)).clamp(-0.25, 0.25);
+                self.gamma = (self.gamma + step).clamp(1.0, 4.0);
+            }
+        }
+        self.last_len = 0;
+    }
+}
+
 /// Host-side rank-256 bilinear candidate selector over the BF16 predecessor/successor
 /// codebooks (`[VOCABULARY, SELECTOR_RANK]`, little-endian BF16).
 pub struct CandidateSelector<'a> {
@@ -433,5 +606,28 @@ mod tests {
             assert!(row.windows(2).all(|w| w[0].0 >= w[1].0));
             assert!(row.iter().any(|&(_, t)| t == sampled[pos]));
         }
+    }
+
+    #[test]
+    fn expectation_policy_picks_width_by_marginal_cost_and_confidence() {
+        let mut policy = Policy::new();
+        // First pass of width 5 has a huge cold graph-capture spike (45 ms): must be ignored!
+        policy.record(5, 3, 45.0 / 1e3);
+        // Feed steady-state R9700-like pass durations (ms): ~12 + 2.2 * k (warm + 2 steady samples).
+        for _ in 0..3 {
+            for (k, ms) in [(0, 12.0), (1, 14.0), (3, 18.2), (5, 23.0), (7, 27.8)] {
+                policy.record(k, k.min(3), ms / 1e3);
+            }
+        }
+        // Latency curve must remain strictly monotone despite the cold graph-capture spike.
+        for k in 1..BLOCK_SIZE {
+            assert!(policy.predict_ms(k) > policy.predict_ms(k - 1), "non-monotone at k={k}");
+        }
+        // Very low first-token confidence -> skip drafting (0 drafts).
+        assert_eq!(policy.choose_drafts(&[0.10, 0.90, 0.90, 0.90, 0.90, 0.90, 0.90]), 0);
+        // Moderate first-token confidence (0.45) -> still drafts 1 token (beats fixed 0.55 cutoff!).
+        assert_eq!(policy.choose_drafts(&[0.45, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15]), 1);
+        // High confidence across all 7 positions (code/boilerplate) -> drafts all 7 tokens.
+        assert_eq!(policy.choose_drafts(&[0.98, 0.97, 0.96, 0.96, 0.95, 0.95, 0.95]), 7);
     }
 }

@@ -718,8 +718,10 @@ struct DFlash2State {
     __half* v_ring = nullptr;
     float* scratch = nullptr;
     float* draft_hidden = nullptr;   // scratch + 2560 (trailing gamma rows of norm(hidden))
+    float* draft_h_proj = nullptr;   // scratch offset holding trailing gamma rows of hidden_proj
     size_t ring_begin = 0;
     size_t ring_end = 0;
+    bool weights_repacked = false;
 };
 struct Device {
     int ordinal;

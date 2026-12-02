@@ -122,6 +122,382 @@ __global__ void __launch_bounds__(256) dflash2_conv_kernel(
     out[t * dflash2_hidden + c] = val;
 }
 
+// Fused post-branch dynamic causal conv (stage=1) + residual add into `hidden`.
+__global__ void __launch_bounds__(256) dflash2_conv_add_kernel(
+    const float* x, const float* dyn, const float* base_kernel, float* hidden) { SD_KERNEL_ACQUIRE;
+    const size_t c = size_t(blockIdx.x) * 256 + threadIdx.x;
+    const size_t t = blockIdx.y;
+    const size_t g = c / 16;
+    constexpr size_t base_stage = 2 * dflash2_hidden;
+    const size_t dyn_stage = (t * 2 + 1) * 2 * 160;
+    const float w0 = base_kernel[base_stage + c] + dyn[dyn_stage + g];
+    float val = w0 * x[t * dflash2_hidden + c];
+    if (t > 0) {
+        const float w1 = base_kernel[base_stage + dflash2_hidden + c] + dyn[dyn_stage + 160 + g];
+        val = fmaf(w1, x[(t - 1) * dflash2_hidden + c], val);
+    }
+    hidden[t * dflash2_hidden + c] += val;
+}
+
+// Pre-quantize V input vectors (each `cols` floats, cols % 512 == 0) into compact global Q8_0 staging:
+// xq_lo / xq_hi laid out as uint4[(gs * V + v) * 16 + sub] and xd as float[(gs * V + v) * 16 + sub],
+// where g = gs * 16 + sub. Every 16-lane half-warp loads contiguous 256-byte uint4 lines with zero stride waste.
+__global__ void __launch_bounds__(256) dflash2_quantize_q8_kernel(
+    const float* input, uint32_t* xq, float* xd, size_t vectors, size_t cols) { SD_KERNEL_ACQUIRE;
+    const size_t groups = cols / 32;
+    const size_t total = vectors * groups;
+    const size_t idx = size_t(blockIdx.x) * 256 + threadIdx.x;
+    if (idx >= total) return;
+    const size_t v = idx / groups;
+    const size_t g = idx % groups;
+    const size_t gs = g / 16;
+    const size_t sub = g % 16;
+    uint32_t words[8];
+    float scale = 0.0f;
+    gemv_q8_group(input + v * cols + g * 32, words, &scale, nullptr);
+    const size_t slot = (gs * vectors + v) * 16 + sub;
+    uint4* xq_lo = reinterpret_cast<uint4*>(xq);
+    uint4* xq_hi = xq_lo + vectors * groups;
+    xq_lo[slot] = make_uint4(words[0], words[1], words[2], words[3]);
+    xq_hi[slot] = make_uint4(words[4], words[5], words[6], words[7]);
+    xd[slot] = scale;
+}
+
+// Zero-LDS, zero-barrier Q8_0 GEMV for DFlash2 (V = 1..=8 vectors).
+// 16 lanes/row (exact divisor of every DFlash2 group count: 80, 128, 240, 400 -> zero tail waste),
+// 2 rows per 16-lane half-warp (4 rows per 32-thread warp), 128 threads/block (16 rows/block).
+struct DFlash2Q8List {
+    const uint8_t* data[3];
+    size_t rows[3];
+    size_t output_offset[3];
+    size_t row_bytes;
+    unsigned count;
+};
+
+__device__ __forceinline__ void dflash2_load_q8_block(const uint8_t* block, float& scale, uint32_t q[8]) {
+    scale = gemv_half(*reinterpret_cast<const uint16_t*>(block));
+#if defined(__HIPCC__)
+    const gemv_word4 q0 = *reinterpret_cast<const gemv_word4_u*>(block + 2);
+    const gemv_word4 q1 = *reinterpret_cast<const gemv_word4_u*>(block + 18);
+    q[0] = q0[0]; q[1] = q0[1]; q[2] = q0[2]; q[3] = q0[3];
+    q[4] = q1[0]; q[5] = q1[1]; q[6] = q1[2]; q[7] = q1[3];
+#else
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(block);
+    if ((addr & 2u) != 0) {
+        const uint32_t* p = reinterpret_cast<const uint32_t*>(block + 2);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) q[i] = p[i];
+    } else {
+        const uint32_t* p = reinterpret_cast<const uint32_t*>(block);
+        uint32_t w[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) w[i] = p[i];
+        const uint32_t tail = uint32_t(*reinterpret_cast<const uint16_t*>(block + 32));
+        #pragma unroll
+        for (int i = 0; i < 7; ++i) q[i] = gemv_realign(w[i], w[i + 1], 2);
+        q[7] = gemv_realign(w[7], tail, 2);
+    }
+#endif
+}
+
+// Repack native Q8_0 rows (multiple of 4 rows, cols % 512 == 0) into 1088-byte warp-tiled SoA tiles
+// (same exact byte count -> zero extra VRAM). Each 1088-byte tile holds 32 lanes' q_lo[32] (uint4),
+// q_hi[32] (uint4), and d[32] (uint16_t) for 100% coalesced 128-bit loads with zero shifts.
+__global__ void __launch_bounds__(32) dflash2_repack_q8_tile_kernel(
+    const uint8_t* src, uint8_t* dst, size_t groups) { SD_KERNEL_ACQUIRE;
+    const size_t g_steps = groups / 16;
+    const size_t tile_idx = blockIdx.x;
+    const unsigned lane = threadIdx.x;
+    const size_t rq = tile_idx / (g_steps * 2);
+    const size_t rem = tile_idx % (g_steps * 2);
+    const size_t gs = rem / 2;
+    const size_t k = rem & 1;
+    const unsigned hw = lane / 16;
+    const unsigned sub = lane % 16;
+    const size_t local_row = rq * 4 + hw * 2 + k;
+    const size_t g = gs * 16 + sub;
+    const uint8_t* blk = src + local_row * (groups * 34) + g * 34;
+    const uint16_t d_bits = *reinterpret_cast<const uint16_t*>(blk);
+    float dummy = 0.0f;
+    uint32_t q[8];
+    dflash2_load_q8_block(blk, dummy, q);
+    uint8_t* out = dst + tile_idx * 1088;
+    reinterpret_cast<uint4*>(out)[lane] = make_uint4(q[0], q[1], q[2], q[3]);
+    reinterpret_cast<uint4*>(out + 512)[lane] = make_uint4(q[4], q[5], q[6], q[7]);
+    reinterpret_cast<uint16_t*>(out + 1024)[lane] = d_bits;
+}
+
+template<int V>
+__global__ void __launch_bounds__(128) dflash2_q8_soa_gemv_kernel(
+    DFlash2Q8List list, const uint32_t* __restrict__ xq, const float* __restrict__ xd,
+    float* __restrict__ output, size_t cols, size_t output_stride) {
+    SD_KERNEL_ACQUIRE;
+    const size_t groups = cols / 32;
+    const size_t g_steps = groups / 16;
+    const unsigned warp = threadIdx.x / 32;
+    const unsigned lane = threadIdx.x % 32;
+    const unsigned hw = lane / 16;
+    const unsigned sub = lane % 16;
+    size_t rq = size_t(blockIdx.x) * 4 + warp;
+    const uint8_t* tile_base = nullptr;
+    size_t out_row0 = 0;
+    for (unsigned i = 0; i < list.count; ++i) {
+        const size_t m_rqs = list.rows[i] / 4;
+        if (rq < m_rqs) {
+            tile_base = list.data[i] + rq * (g_steps * 2 * 1088);
+            out_row0 = list.output_offset[i] + rq * 4 + hw * 2;
+            break;
+        }
+        rq -= m_rqs;
+    }
+    if (!tile_base) return;
+    const size_t out_row1 = out_row0 + 1;
+
+    float sum0[V], sum1[V];
+    #pragma unroll
+    for (int v = 0; v < V; ++v) { sum0[v] = 0.0f; sum1[v] = 0.0f; }
+
+    const uint4* xq_lo = reinterpret_cast<const uint4*>(xq);
+    const uint4* xq_hi = xq_lo + size_t(V) * groups;
+
+    for (size_t gs = 0; gs < g_steps; ++gs) {
+        const uint8_t* tile0 = tile_base + (gs * 2) * 1088;
+        const uint8_t* tile1 = tile0 + 1088;
+        const uint4 q0a = reinterpret_cast<const uint4*>(tile0)[lane];
+        const uint4 q0b = reinterpret_cast<const uint4*>(tile0 + 512)[lane];
+        const float d0 = gemv_half(reinterpret_cast<const uint16_t*>(tile0 + 1024)[lane]);
+        const uint4 q1a = reinterpret_cast<const uint4*>(tile1)[lane];
+        const uint4 q1b = reinterpret_cast<const uint4*>(tile1 + 512)[lane];
+        const float d1 = gemv_half(reinterpret_cast<const uint16_t*>(tile1 + 1024)[lane]);
+
+        const size_t gs_base = gs * size_t(V) * 16 + sub;
+        #pragma unroll
+        for (int v = 0; v < V; ++v) {
+            const size_t slot = gs_base + size_t(v) * 16;
+            const uint4 xa = xq_lo[slot];
+            const uint4 xb = xq_hi[slot];
+            const float xvd = xd[slot];
+            int s0 = 0, s1 = 0;
+            s0 = gemv_dot_s8s8(q0a.x, xa.x, s0); s1 = gemv_dot_s8s8(q1a.x, xa.x, s1);
+            s0 = gemv_dot_s8s8(q0a.y, xa.y, s0); s1 = gemv_dot_s8s8(q1a.y, xa.y, s1);
+            s0 = gemv_dot_s8s8(q0a.z, xa.z, s0); s1 = gemv_dot_s8s8(q1a.z, xa.z, s1);
+            s0 = gemv_dot_s8s8(q0a.w, xa.w, s0); s1 = gemv_dot_s8s8(q1a.w, xa.w, s1);
+            s0 = gemv_dot_s8s8(q0b.x, xb.x, s0); s1 = gemv_dot_s8s8(q1b.x, xb.x, s1);
+            s0 = gemv_dot_s8s8(q0b.y, xb.y, s0); s1 = gemv_dot_s8s8(q1b.y, xb.y, s1);
+            s0 = gemv_dot_s8s8(q0b.z, xb.z, s0); s1 = gemv_dot_s8s8(q1b.z, xb.z, s1);
+            s0 = gemv_dot_s8s8(q0b.w, xb.w, s0); s1 = gemv_dot_s8s8(q1b.w, xb.w, s1);
+            sum0[v] = fmaf(d0 * xvd, float(s0), sum0[v]);
+            sum1[v] = fmaf(d1 * xvd, float(s1), sum1[v]);
+        }
+    }
+
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        float t0 = sum0[v];
+        t0 += __shfl_xor(t0, 8, 32);
+        t0 += __shfl_xor(t0, 4, 32);
+        t0 += __shfl_xor(t0, 2, 32);
+        t0 += __shfl_xor(t0, 1, 32);
+        if (sub == 0) output[size_t(v) * output_stride + out_row0] = t0;
+        float t1 = sum1[v];
+        t1 += __shfl_xor(t1, 8, 32);
+        t1 += __shfl_xor(t1, 4, 32);
+        t1 += __shfl_xor(t1, 2, 32);
+        t1 += __shfl_xor(t1, 1, 32);
+        if (sub == 0) output[size_t(v) * output_stride + out_row1] = t1;
+    }
+}
+
+template<int V>
+__global__ void __launch_bounds__(128) dflash2_q8_gemv_kernel(
+    DFlash2Q8List list, const uint32_t* __restrict__ xq, const float* __restrict__ xd,
+    float* __restrict__ output, size_t cols, size_t output_stride) {
+    SD_KERNEL_ACQUIRE;
+    const size_t groups = cols / 32;
+    const unsigned half_warp = threadIdx.x / 16;
+    const unsigned lane = threadIdx.x % 16;
+    const size_t base_r = (size_t(blockIdx.x) * 8 + half_warp) * 2;
+
+    const uint8_t* row_ptr[2] = {nullptr, nullptr};
+    size_t out_row[2] = {0, 0};
+    #pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        size_t r_idx = base_r + size_t(k);
+        for (unsigned i = 0; i < list.count; ++i) {
+            if (r_idx < list.rows[i]) {
+                row_ptr[k] = list.data[i] + r_idx * list.row_bytes;
+                out_row[k] = list.output_offset[i] + r_idx;
+                break;
+            }
+            r_idx -= list.rows[i];
+        }
+    }
+    if (!row_ptr[0]) return;
+    const bool has1 = row_ptr[1] != nullptr;
+
+    float sum0[V], sum1[V];
+    #pragma unroll
+    for (int v = 0; v < V; ++v) { sum0[v] = 0.0f; sum1[v] = 0.0f; }
+
+    const uint4* xq_lo = reinterpret_cast<const uint4*>(xq);
+    const uint4* xq_hi = xq_lo + size_t(V) * groups;
+    const size_t g_steps = groups / 16;
+    for (size_t gs = 0; gs < g_steps; ++gs) {
+        const size_t g = gs * 16 + lane;
+        float d0 = 0.0f, d1 = 0.0f;
+        uint32_t q0[8], q1[8];
+        dflash2_load_q8_block(row_ptr[0] + g * 34, d0, q0);
+        if (has1) dflash2_load_q8_block(row_ptr[1] + g * 34, d1, q1);
+
+        const size_t gs_base = gs * size_t(V) * 16 + lane;
+        #pragma unroll
+        for (int v = 0; v < V; ++v) {
+            const size_t slot = gs_base + size_t(v) * 16;
+            const uint4 xa = xq_lo[slot];
+            const uint4 xb = xq_hi[slot];
+            const float xv_d = xd[slot];
+            int s0 = 0, s1 = 0;
+            s0 = gemv_dot_s8s8(q0[0], xa.x, s0);
+            s0 = gemv_dot_s8s8(q0[1], xa.y, s0);
+            s0 = gemv_dot_s8s8(q0[2], xa.z, s0);
+            s0 = gemv_dot_s8s8(q0[3], xa.w, s0);
+            s0 = gemv_dot_s8s8(q0[4], xb.x, s0);
+            s0 = gemv_dot_s8s8(q0[5], xb.y, s0);
+            s0 = gemv_dot_s8s8(q0[6], xb.z, s0);
+            s0 = gemv_dot_s8s8(q0[7], xb.w, s0);
+            sum0[v] = fmaf(d0 * xv_d, float(s0), sum0[v]);
+            if (has1) {
+                s1 = gemv_dot_s8s8(q1[0], xa.x, s1);
+                s1 = gemv_dot_s8s8(q1[1], xa.y, s1);
+                s1 = gemv_dot_s8s8(q1[2], xa.z, s1);
+                s1 = gemv_dot_s8s8(q1[3], xa.w, s1);
+                s1 = gemv_dot_s8s8(q1[4], xb.x, s1);
+                s1 = gemv_dot_s8s8(q1[5], xb.y, s1);
+                s1 = gemv_dot_s8s8(q1[6], xb.z, s1);
+                s1 = gemv_dot_s8s8(q1[7], xb.w, s1);
+                sum1[v] = fmaf(d1 * xv_d, float(s1), sum1[v]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        float t0 = sum0[v];
+        t0 += __shfl_xor(t0, 8, 32);
+        t0 += __shfl_xor(t0, 4, 32);
+        t0 += __shfl_xor(t0, 2, 32);
+        t0 += __shfl_xor(t0, 1, 32);
+        if (lane == 0) output[size_t(v) * output_stride + out_row[0]] = t0;
+        if (has1) {
+            float t1 = sum1[v];
+            t1 += __shfl_xor(t1, 8, 32);
+            t1 += __shfl_xor(t1, 4, 32);
+            t1 += __shfl_xor(t1, 2, 32);
+            t1 += __shfl_xor(t1, 1, 32);
+            if (lane == 0) output[size_t(v) * output_stride + out_row[1]] = t1;
+        }
+    }
+}
+
+void dflash2_repack_matrix_inplace(Device& d, Matrix& m, void* scratch, size_t scratch_bytes) {
+    if (m.kind != 8 || m.layout != 0 || (m.rows % 4) != 0 || (m.cols % 512) != 0) return;
+    const size_t groups = m.cols / 32;
+    const size_t g_steps = groups / 16;
+    const size_t quad_bytes = g_steps * 2 * 1088; // == 4 * groups * 34
+    const size_t total_quads = m.rows / 4;
+    const size_t chunk_quads = std::max<size_t>(1, scratch_bytes / quad_bytes);
+    uint8_t* dst_tmp = static_cast<uint8_t*>(scratch);
+    uint8_t* data = const_cast<uint8_t*>(m.data);
+    for (size_t done = 0; done < total_quads; done += chunk_quads) {
+        const size_t nq = std::min(chunk_quads, total_quads - done);
+        const size_t off = done * quad_bytes;
+        const size_t bytes = nq * quad_bytes;
+        dflash2_repack_q8_tile_kernel<<<unsigned(nq * g_steps * 2), 32, 0, d.stream>>>(data + off, dst_tmp, groups);
+        check(hipMemcpyAsync(data + off, dst_tmp, bytes, hipMemcpyDeviceToDevice, d.stream));
+    }
+    check(hipGetLastError());
+    m.layout = 1;
+}
+
+void dflash2_maybe_repack(Device& d, DFlash2State& s) {
+    if (!d.q8_wide || s.weights_repacked) return;
+    const auto alloc = d.allocations.find(s.scratch);
+    if (alloc == d.allocations.end() || alloc->second < 256 * 1024) return;
+    const size_t scratch_bytes = alloc->second;
+    for (size_t l = 0; l < dflash2_layers; ++l) {
+        auto& ly = s.layers[l];
+        dflash2_repack_matrix_inplace(d, ly.attn_kproj, s.scratch, scratch_bytes);
+        dflash2_repack_matrix_inplace(d, ly.q_proj, s.scratch, scratch_bytes);
+        dflash2_repack_matrix_inplace(d, ly.o_proj, s.scratch, scratch_bytes);
+        dflash2_repack_matrix_inplace(d, ly.ffn_kproj, s.scratch, scratch_bytes);
+        dflash2_repack_matrix_inplace(d, ly.gate_proj, s.scratch, scratch_bytes);
+        dflash2_repack_matrix_inplace(d, ly.up_proj, s.scratch, scratch_bytes);
+        dflash2_repack_matrix_inplace(d, ly.down_proj, s.scratch, scratch_bytes);
+    }
+    dflash2_repack_matrix_inplace(d, s.hidden_proj, s.scratch, scratch_bytes);
+    s.weights_repacked = true;
+}
+
+void dflash2_project(Device& d, const Matrix* matrices, size_t count, const float* input, float* output,
+                     size_t vectors, size_t cols, size_t output_stride, uint32_t* q8_xq, float* q8_xd,
+                     bool skip_quantize = false) {
+    bool all_q8 = d.q8_wide && q8_xq && q8_xd && count >= 1 && count <= 3 && vectors >= 1 && vectors <= dflash2_block_max &&
+                  (cols % 512 == 0) && (reinterpret_cast<uintptr_t>(input) % 16 == 0);
+    DFlash2Q8List list{};
+    size_t total_rows = 0;
+    bool all_soa = true;
+    if (all_q8) {
+        list.count = unsigned(count);
+        list.row_bytes = matrices[0].row_bytes;
+        for (size_t i = 0; i < count; ++i) {
+            if (matrices[i].kind != 8 || matrices[i].cols != cols || matrices[i].input_offset != 0) {
+                all_q8 = false;
+                break;
+            }
+            all_soa &= (matrices[i].layout == 1) && ((matrices[i].rows % 4) == 0);
+            list.data[i] = matrices[i].data;
+            list.rows[i] = matrices[i].rows;
+            list.output_offset[i] = matrices[i].output_offset;
+            total_rows += matrices[i].rows;
+        }
+    }
+    if (!all_q8) {
+        gemv(d, matrices, count, input, output, vectors, cols, output_stride);
+        return;
+    }
+    if (!skip_quantize) {
+        const size_t total_groups = vectors * (cols / 32);
+        dflash2_quantize_q8_kernel<<<unsigned((total_groups + 255) / 256), 256, 0, d.stream>>>(input, q8_xq, q8_xd, vectors, cols);
+    }
+    const unsigned blocks = unsigned((total_rows + 15) / 16);
+    if (all_soa) {
+        switch (vectors) {
+            case 1: dflash2_q8_soa_gemv_kernel<1><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
+            case 2: dflash2_q8_soa_gemv_kernel<2><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
+            case 3: dflash2_q8_soa_gemv_kernel<3><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
+            case 4: dflash2_q8_soa_gemv_kernel<4><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
+            case 5: dflash2_q8_soa_gemv_kernel<5><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
+            case 6: dflash2_q8_soa_gemv_kernel<6><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
+            case 7: dflash2_q8_soa_gemv_kernel<7><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
+            case 8: dflash2_q8_soa_gemv_kernel<8><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
+            default: gemv(d, matrices, count, input, output, vectors, cols, output_stride); return;
+        }
+    } else {
+        switch (vectors) {
+            case 1: dflash2_q8_gemv_kernel<1><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
+            case 2: dflash2_q8_gemv_kernel<2><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
+            case 3: dflash2_q8_gemv_kernel<3><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
+            case 4: dflash2_q8_gemv_kernel<4><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
+            case 5: dflash2_q8_gemv_kernel<5><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
+            case 6: dflash2_q8_gemv_kernel<6><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
+            case 7: dflash2_q8_gemv_kernel<7><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
+            case 8: dflash2_q8_gemv_kernel<8><<<blocks, 128, 0, d.stream>>>(list, q8_xq, q8_xd, output, cols, output_stride); break;
+            default: gemv(d, matrices, count, input, output, vectors, cols, output_stride); return;
+        }
+    }
+    check(hipGetLastError());
+}
+
 __device__ __forceinline__ void dflash2_rope_sincos(size_t pos, unsigned j, float& c, float& s) {
     const double inv_freq = pow(10000.0, -double(2 * j) / 128.0);
     const double angle = double(pos) * inv_freq;
@@ -328,7 +704,7 @@ const float* dflash2_check_f32(Device& d, const void* ptr, size_t floats, const 
 
 constexpr size_t dflash2_draft_scratch_floats =
     dflash2_block_max * (dflash2_hidden * 4 + dflash2_conv_proj + dflash2_q_dim * 2 + dflash2_kv_dim * 2 +
-                         dflash2_inter * 3 + dflash2_selector_rank) + 16;
+                         dflash2_inter * 3 + dflash2_selector_rank + (dflash2_inter / 32) * 9) + 16;
 constexpr size_t dflash2_ingest_scratch_floats =
     dflash2_block_max * dflash2_hidden + // preserve draft_hidden region at start
     dflash2_ingest_chunk * (dflash2_feat_dim + dflash2_feat_dim / 2 + dflash2_hidden + dflash2_hidden / 2 + dflash2_kv_dim * 2);
@@ -371,6 +747,7 @@ void dflash2_create(Device& d, const sd_dflash2_weights& w) {
         state->scratch = static_cast<float*>(allocate(d, scratch_floats * sizeof(float)));
     }
     state->draft_hidden = state->scratch + dflash2_hidden;
+    state->draft_h_proj = state->scratch + dflash2_block_max * (dflash2_hidden * 4 + dflash2_conv_proj + dflash2_q_dim * 2 + dflash2_kv_dim * 2 + dflash2_inter * 3);
     state->ring_begin = 0;
     state->ring_end = 0;
     d.dflash2 = std::move(state);
@@ -470,9 +847,10 @@ void dflash2_ingest(Device& d, int source_kind, const void* host_tap, size_t bas
 void dflash2_draft(Device& d, size_t start_pos, size_t block_size, const float* noise_embeddings,
                    float* hidden_proj_out, float* hidden_out) {
     if (!d.dflash2) throw std::runtime_error("DFlash2 is not initialized on this device");
-    if (block_size < 2 || block_size > dflash2_block_max || !noise_embeddings || !hidden_proj_out)
+    if (block_size < 2 || block_size > dflash2_block_max || !noise_embeddings)
         throw std::runtime_error("invalid DFlash2 draft parameters");
     DFlash2State& s = *d.dflash2;
+    dflash2_maybe_repack(d, s);
     const size_t gamma = block_size - 1;
     // Scratch layout for draft pass:
     float* hidden = s.scratch;                              // [block_size, 2560]
@@ -484,8 +862,10 @@ void dflash2_draft(Device& d, size_t start_pos, size_t block_size, const float* 
     float* attn_out = qkv + dflash2_block_max * (dflash2_q_dim + 2 * dflash2_kv_dim);
     float* gate_up = attn_out + dflash2_block_max * dflash2_q_dim;
     float* mlp_prod = gate_up + dflash2_block_max * (2 * dflash2_inter);
-    float* h_proj = mlp_prod + dflash2_block_max * dflash2_inter;
+    float* h_proj = s.draft_h_proj;
     uint64_t* params = reinterpret_cast<uint64_t*>(h_proj + dflash2_block_max * dflash2_selector_rank);
+    uint32_t* q8_xq = reinterpret_cast<uint32_t*>(params + 8);
+    float* q8_xd = reinterpret_cast<float*>(q8_xq + dflash2_block_max * (dflash2_inter / 4));
 
     // Clamp effective ring_end to start_pos in case ring holds future positions after a reset/rollback.
     const uint64_t eff_end = std::min(s.ring_end, start_pos);
@@ -505,13 +885,21 @@ void dflash2_draft(Device& d, size_t start_pos, size_t block_size, const float* 
             const auto& ly = s.layers[l];
             // ---- Attention block ----
             dflash2_rmsnorm_kernel<<<unsigned(block_size), 256, 0, d.stream>>>(hidden, ly.attn_norm, dflash2_hidden, normed);
-            gemv(d, &ly.attn_kproj, 1, normed, dyn, block_size, dflash2_hidden, dflash2_conv_proj);
+            dflash2_project(d, &ly.attn_kproj, 1, normed, dyn, block_size, dflash2_hidden, dflash2_conv_proj, q8_xq, q8_xd);
             dflash2_conv_kernel<<<dim3(10, unsigned(block_size)), 256, 0, d.stream>>>(normed, dyn, ly.attn_base, 0, conv_buf);
 
-            Matrix qkv_m[3] = {ly.q_proj, ly.k_proj, ly.v_proj};
-            qkv_m[1].output_offset = dflash2_q_dim;
-            qkv_m[2].output_offset = dflash2_q_dim + dflash2_kv_dim;
-            gemv(d, qkv_m, 3, conv_buf, qkv, block_size, dflash2_hidden, qkv_stride);
+            if (ly.q_proj.layout == 1) {
+                dflash2_project(d, &ly.q_proj, 1, conv_buf, qkv, block_size, dflash2_hidden, qkv_stride, q8_xq, q8_xd, false);
+                Matrix kv_m[2] = {ly.k_proj, ly.v_proj};
+                kv_m[0].output_offset = dflash2_q_dim;
+                kv_m[1].output_offset = dflash2_q_dim + dflash2_kv_dim;
+                dflash2_project(d, kv_m, 2, conv_buf, qkv, block_size, dflash2_hidden, qkv_stride, q8_xq, q8_xd, true);
+            } else {
+                Matrix qkv_m[3] = {ly.q_proj, ly.k_proj, ly.v_proj};
+                qkv_m[1].output_offset = dflash2_q_dim;
+                qkv_m[2].output_offset = dflash2_q_dim + dflash2_kv_dim;
+                dflash2_project(d, qkv_m, 3, conv_buf, qkv, block_size, dflash2_hidden, qkv_stride, q8_xq, q8_xd, false);
+            }
 
             dflash2_qk_norm_rope_kernel<<<dim3(dflash2_q_heads + dflash2_kv_heads, unsigned(block_size)), 128, 0, d.stream>>>(
                 qkv, qkv_stride, ly.q_norm, ly.k_norm, params);
@@ -521,44 +909,43 @@ void dflash2_draft(Device& d, size_t start_pos, size_t block_size, const float* 
                 qkv, qkv_stride, s.k_ring + layer_off, s.v_ring + layer_off,
                 params, block_size, attn_out);
 
-            gemv(d, &ly.o_proj, 1, attn_out, branch_out, block_size, dflash2_q_dim, dflash2_hidden);
-            dflash2_conv_kernel<<<dim3(10, unsigned(block_size)), 256, 0, d.stream>>>(branch_out, dyn, ly.attn_base, 1, conv_buf);
-            dflash2_add_kernel<<<unsigned((block_size * dflash2_hidden + 255) / 256), 256, 0, d.stream>>>(
-                hidden, conv_buf, block_size * dflash2_hidden);
+            dflash2_project(d, &ly.o_proj, 1, attn_out, branch_out, block_size, dflash2_q_dim, dflash2_hidden, q8_xq, q8_xd);
+            dflash2_conv_add_kernel<<<dim3(10, unsigned(block_size)), 256, 0, d.stream>>>(branch_out, dyn, ly.attn_base, hidden);
 
             // ---- MLP block ----
             dflash2_rmsnorm_kernel<<<unsigned(block_size), 256, 0, d.stream>>>(hidden, ly.ffn_norm, dflash2_hidden, normed);
-            gemv(d, &ly.ffn_kproj, 1, normed, dyn, block_size, dflash2_hidden, dflash2_conv_proj);
+            dflash2_project(d, &ly.ffn_kproj, 1, normed, dyn, block_size, dflash2_hidden, dflash2_conv_proj, q8_xq, q8_xd);
             dflash2_conv_kernel<<<dim3(10, unsigned(block_size)), 256, 0, d.stream>>>(normed, dyn, ly.ffn_base, 0, conv_buf);
 
             Matrix gu_m[2] = {ly.gate_proj, ly.up_proj};
             gu_m[1].output_offset = dflash2_inter;
-            gemv(d, gu_m, 2, conv_buf, gate_up, block_size, dflash2_hidden, 2 * dflash2_inter);
+            dflash2_project(d, gu_m, 2, conv_buf, gate_up, block_size, dflash2_hidden, 2 * dflash2_inter, q8_xq, q8_xd);
             dflash2_swiglu_kernel<<<dim3(unsigned((dflash2_inter + 255) / 256), unsigned(block_size)), 256, 0, d.stream>>>(
                 gate_up, block_size, mlp_prod);
-            gemv(d, &ly.down_proj, 1, mlp_prod, branch_out, block_size, dflash2_inter, dflash2_hidden);
-            dflash2_conv_kernel<<<dim3(10, unsigned(block_size)), 256, 0, d.stream>>>(branch_out, dyn, ly.ffn_base, 1, conv_buf);
-            dflash2_add_kernel<<<unsigned((block_size * dflash2_hidden + 255) / 256), 256, 0, d.stream>>>(
-                hidden, conv_buf, block_size * dflash2_hidden);
+            dflash2_project(d, &ly.down_proj, 1, mlp_prod, branch_out, block_size, dflash2_inter, dflash2_hidden, q8_xq, q8_xd);
+            dflash2_conv_add_kernel<<<dim3(10, unsigned(block_size)), 256, 0, d.stream>>>(branch_out, dyn, ly.ffn_base, hidden);
         }
 
         // Final RMSNorm; trailing gamma rows sit at hidden + 2560 == s.draft_hidden.
         dflash2_rmsnorm_kernel<<<unsigned(block_size), 256, 0, d.stream>>>(hidden, s.norm, dflash2_hidden, hidden);
-        gemv(d, &s.hidden_proj, 1, s.draft_hidden, h_proj, gamma, dflash2_hidden, dflash2_selector_rank);
+        dflash2_project(d, &s.hidden_proj, 1, s.draft_hidden, h_proj, gamma, dflash2_hidden, dflash2_selector_rank, q8_xq, q8_xd);
         check(hipGetLastError());
     });
 
-    Piece pieces[2];
-    size_t count = 0;
-    pieces[count++] = {hidden_proj_out, h_proj, gamma * dflash2_selector_rank * sizeof(float)};
-    if (hidden_out) pieces[count++] = {hidden_out, s.draft_hidden, gamma * dflash2_hidden * sizeof(float)};
-    download_pieces(d, pieces, count);
+    if (hidden_proj_out || hidden_out) {
+        Piece pieces[2];
+        size_t count = 0;
+        if (hidden_proj_out) pieces[count++] = {hidden_proj_out, h_proj, gamma * dflash2_selector_rank * sizeof(float)};
+        if (hidden_out) pieces[count++] = {hidden_out, s.draft_hidden, gamma * dflash2_hidden * sizeof(float)};
+        download_pieces(d, pieces, count);
+    }
 }
 
 // Shared target lm_head on the trailing `rows` (1..=7) normalized hidden vectors in s.draft_hidden
 // (2560-dim, skipping target HyperConnection), returning top `top_count` (logit, token_id) pairs per row.
+// When `hidden_proj_out != nullptr`, also downloads `s.draft_h_proj` in the same host sync.
 void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t vocabulary,
-                  size_t split, void* peer_head, size_t rows, unsigned top_count, float* best_out) {
+                  size_t split, void* peer_head, size_t rows, unsigned top_count, float* best_out, float* hidden_proj_out) {
     if (!d.dflash2 || !head_weight || !vocabulary || !rows || rows >= verify_max ||
         !top_count || top_count > head_top_max || !best_out)
         throw std::runtime_error("invalid DFlash2 output head");
@@ -588,7 +975,15 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
                 d.input, uint32_t(rows), uint32_t(read_vocab), extra_tokens, uint32_t(extra_count), top_count);
         }
         check(hipGetLastError());
-        download(d, best_out, d.input, rows * 2 * top_count * sizeof(float));
+        if (hidden_proj_out) {
+            Piece pieces[2] = {
+                {best_out, d.input, rows * 2 * top_count * sizeof(float)},
+                {hidden_proj_out, d.dflash2->draft_h_proj, rows * dflash2_selector_rank * sizeof(float)},
+            };
+            download_pieces(d, pieces, 2);
+        } else {
+            download(d, best_out, d.input, rows * 2 * top_count * sizeof(float));
+        }
         return;
     }
 
@@ -655,11 +1050,12 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
         peer_counters = io_slot(*peer, 32);
         check(hipMemcpyAsync(peer_counters, peer->link.counters, 32, hipMemcpyDeviceToHost, peer->stream));
     });
-    Piece pieces[2] = {
+    Piece pieces[3] = {
         {counters[0], d.link.counters, 32},
         {best_out, merged, rows * 2 * top_count * sizeof(float)},
+        {hidden_proj_out, d.dflash2->draft_h_proj, rows * dflash2_selector_rank * sizeof(float)},
     };
-    download_pieces(d, pieces, 2);
+    download_pieces(d, pieces, hidden_proj_out ? 3 : 2);
     check(hipStreamSynchronize(d.helper_stream));
     head_on_device(peer->ordinal, [&]() {
         check(hipStreamSynchronize(peer->stream));
@@ -811,10 +1207,10 @@ int sd_dflash2_draft(void* handle, uint64_t start_pos, uint64_t block_size, cons
 }
 
 int sd_dflash2_head(void* handle, const void* head_weight, int head_kind, uint64_t vocabulary, uint64_t split,
-                    void* peer_head, uint64_t rows, unsigned int top_count, float* best_out) {
+                    void* peer_head, uint64_t rows, unsigned int top_count, float* best_out, float* hidden_proj_out) {
     try {
         sdgpu::dflash2_head(sdgpu::device(handle), head_weight, head_kind, size_t(vocabulary),
-                            size_t(split), peer_head, size_t(rows), top_count, best_out);
+                            size_t(split), peer_head, size_t(rows), top_count, best_out, hidden_proj_out);
         return 0;
     } catch (const std::exception& e) { sdgpu::last_error = e.what(); return -1; }
 }
