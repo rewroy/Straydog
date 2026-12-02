@@ -91,10 +91,11 @@ By hand, and for scripts that name their model:
 straydog fetch -m ~/models/ds41 --model-name DeepSeek-V4.1-Flash-1017 --provider ISTA-DASLab --quant IQ2_XXS
 straydog -m ~/models/ds41 -gpu 0,1 --api-key-file ~/.straydog-key
 
-# Qwen3.8-Flash-Next with its MTP drafter
+# Qwen3.8-Flash-Next with its MTP or DFlash2 drafter
 straydog fetch -m ~/models/IQ3_S --model-name Qwen3.8-Flash-Next --provider ISTA-DASLab --quant IQ3_S
 straydog fetch-mtp --model-draft ~/models/mtp       # build the MTP drafter (once, optional)
-straydog -m ~/models/IQ3_S -md ~/models/mtp -gpu 0,1 --api-key-file ~/.straydog-key
+straydog fetch-dflash --model-draft ~/models/dflash2 # build the DFlash2 drafter (once, optional; up to 7 drafts/pass)
+straydog -m ~/models/IQ3_S -md ~/models/dflash2 -gpu 0,1 --api-key-file ~/.straydog-key
 ```
 
 For DeepSeek-V4.1, `fetch` also downloads the DSpark drafter (into `dspark/` in the bundle's
@@ -147,7 +148,7 @@ A served DeepSeek keeps four conversations in 2 GiB of host memory. For a client
 at 4 GiB of the host tier.
 
 Like llama-server, `straydog` with no subcommand is the server (http://127.0.0.1:8080).
-`-m` takes the bundle's directory or its first shard; `-md` the MTP drafter's directory
+`-m` takes the bundle's directory or its first shard; `-md` the MTP or DFlash2 drafter's directory
 or its GGUF.
 Every setting is an option; each also reads a `STRAYDOG_*` variable (`STRAYDOG_CTX_SIZE`),
 and `--config FILE` reads them from a TOML file (with no `--config` and no model given, the one
@@ -296,6 +297,7 @@ Where it rounds, and how to turn it off:
 | DeepSeek's compressed K/V rows and index keys | BF16, rounded to nearest; the window rows stay F32 | none |
 | DeepSeek's hyper-connection weights | BF16 on the device (F32 in the GGUF) | none |
 | MTP drafter (Qwen3.8) | its experts quantized to Q2_0 when it is built: this changes only how many drafts are accepted, never the output | run without `-md` |
+| DFlash2 drafter (Qwen3.8) | five dense Qwen3 layers quantized to Q8_0 (`straydog fetch-dflash`, ~506 MB VRAM + ~104 MB sliding KV ring/tap scratch, 254 MB BF16 selector codebooks kept in host RAM) proposing up to 7 drafts per pass: this changes only how many drafts are accepted, never the output | run without `-md` |
 | DSpark drafter (DeepSeek) | each stage routes among its 87, 50 and 29 most used experts where the GPUs it sits beside have 40 GiB of VRAM or more together, 48, 28 and 16 below, which leaves the target more expert slots: this changes only how many drafts are accepted | `DS41_DSPARK_RESIDENT=all` (`DS41_DSPARK=0`: no drafter) |
 | Qwen3.8's experts beyond VRAM (partial residency) | the CPU computes them (with activations rounded to 8-bit integers on a CPU with AVX-512 and VBMI or with AVX2, in F32 elsewhere) and prompt batches use the FP16 expert GEMM; which experts run where depends on timing, so decode is not bit-reproducible from run to run | full residency |
 

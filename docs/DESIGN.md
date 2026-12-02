@@ -517,8 +517,9 @@ target, and each row's logits equal what token-by-token decode would compute, bi
       has them).
 - **Greedy decoding:** the text with drafts is the text without.
 
-Three drafters:
+Four drafters:
 
+- **Qwen3.8's DFlash2 drafter** (`-md`, `--draft-max`, default 7, up to 7 in full residency and up to 3 in partial residency where `width.rs` chooses the width). Built by `straydog fetch-dflash` from the official `incoai/Qwen3.8-Flash-Next-DFlash2` checkpoint (`Q8_0` for its five dense Qwen3 layers, `F32` for RMSNorm and dynamic-conv base kernels, `BF16` for the two rank-256 selector codebooks kept in host RAM so they consume 0 MB of VRAM). Target-layer taps capture the 4-stream hidden average after target layers `[5, 15, 25, 35, 45]` with zero kernel launch when disabled; committed target features enter a 2048-position FP16 sliding KV ring (`sliding_window = 2048`), while one block-diffusion pass (`[anchor, MASK * gamma]`) denoises all `gamma` drafts in parallel, projects the trailing `gamma` normalized 2560-dim rows directly through the shared target `lm_head` (top-16, skipping the target HyperConnection), and runs the bilinear `CandidateSelector` on the host (~0.024 ms/pass once kept in host RAM) to feed greedy or lossless top-K rejection sampling (`sampling::accept_top_drawn`).
 - **Qwen3.8's MTP drafter** (`-md`, `--draft-max`, default 3). It drafts while the product of
   the drafts' probabilities under the drafter stays at 0.6 or more. Partially resident, how many
   drafts a pass takes (0 to `--draft-max`, at most three) is the engine's to choose, by what its
@@ -1853,9 +1854,9 @@ named as llama-server names it where it has the same setting.
 | --- | --- | --- |
 | `-m, --model DIR` | model bundle directory, or its first shard | the settings `setup` wrote |
 | `--model-name NAME`, `--provider NAME`, `--quant NAME` | the bundle's three labels, where the directory alone does not say | detected from the pinned files |
-| `-md, --model-draft DIR` | Qwen3.8's MTP drafter | none |
+| `-md, --model-draft DIR` | Qwen3.8's MTP or DFlash2 drafter (directory or GGUF) | none |
 | `--mmproj FILE` | Qwen3.8's vision encoder and projector (§8.1) | a `mmproj-*.gguf` in the model's directory or the one above it |
-| `--draft-max N` | most MTP drafts per pass (0 turns MTP off) | 3 with a drafter |
+| `--draft-max N` | most drafts per pass (0 turns speculation off; up to 7 with DFlash2, 3 with MTP) | 7 with DFlash2, 3 with MTP |
 | `-c, --ctx-size N` | context in tokens, at most the model's own: Qwen3.8 262144, DeepSeek-V4.1 1048576 | 262144 |
 | `-b, --batch-size N` | prefill batch, 1-4096; DeepSeek-V4.1: up to 32768 | 1024; 4096 with 48 GiB or more of GPU budget; DeepSeek-V4.1: from its GPUs' budgets (§7.2) |
 | `-gpu, --gpu LIST` | GPU ordinals (`-dev`, `--device` also accepted) | `0` |
@@ -1895,6 +1896,7 @@ computing them.
   bundle, with its extras; the labels that name one bundle will do.
 - `straydog verify`: authenticate a bundle and build its verity trees.
 - `straydog fetch-mtp`: build Qwen3.8's MTP drafter.
+- `straydog fetch-dflash`: download and convert Qwen3.8's DFlash2 block-diffusion drafter (`Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf`).
 
 `fetch` and `verify` build each shard's verity tree into the data directory and keep it only when
 its digest is the pinned one. The server builds the trees it lacks the same way before the worker
