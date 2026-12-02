@@ -2198,6 +2198,10 @@ impl Model {
             operands.extend(self.mtp_head_operands()?);
         }
         let mut names = vec!["token_embd.weight".to_string()];
+        if self.weights.dflash2 {
+            names.push("dflash.selector.predecessor_codebook".to_string());
+            names.push("dflash.selector.successor_codebook".to_string());
+        }
         for operand in &operands {
             if let Data::Bytes(bytes) | Data::Decode(bytes, _) | Data::Quantize(bytes, _) | Data::Narrow(bytes) = operand.data {
                 let (file, offset) =
