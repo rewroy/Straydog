@@ -462,6 +462,7 @@ void verify_layer_part(Device& d, DecoderLayer& plan, size_t steps, const Verify
     const TokenMoe moe = token_moe(d, plan.moe, steps);
     moe_tokens_experts(d, moe, steps, v.mixed, 2564);
     qwen_sum_rows(d, nullptr, steps, v.hidden, v.mixed, 2564, &moe);
+    dflash2_tap_verify(d, plan.index, v.hidden, 0, steps);
 }
 
 // A prefill batch through a layer's part: prefill_span's steps, the HyperConnections and residual updates of this device's rows
@@ -557,6 +558,7 @@ void prefill_layer_part(Device& d, size_t layer, size_t position, size_t steps, 
     } else {
         qwen_scatter_prefill(d, branch, steps, own, other, hidden, mixed);
     }
+    dflash2_tap_prefill(d, layer, hidden, position, own.first, own.count);
 }
 
 // Layers [begin, end) of a prompt's batch on both devices, layer by layer (each device queues a layer before the other device's

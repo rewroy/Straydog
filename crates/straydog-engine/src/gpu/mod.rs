@@ -15,6 +15,7 @@ use crate::formats;
 
 mod budget;
 mod cpu_experts;
+mod dflash2;
 mod exec;
 mod host_rows;
 mod hybrid;
@@ -37,6 +38,7 @@ use budget::*;
 pub use cpu_experts::{
     cpu_error, expert_bytes, load_iq_tables, CpuExperts, SpanAbort, SPAN_ABORTED,
 };
+pub use dflash2::{dflash2_copy_tap, DFLASH2_GPU_OPERANDS};
 #[allow(unused_imports)]
 use cpu_experts::*;
 

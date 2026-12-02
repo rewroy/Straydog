@@ -3042,3 +3042,110 @@ unsafe extern "C" {
         out: *mut f32,
     ) -> ::std::os::raw::c_int;
 }
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sd_dflash2_layer {
+    pub attn_norm: *const ::std::os::raw::c_void,
+    pub attn_base: *const ::std::os::raw::c_void,
+    pub attn_kproj: *const ::std::os::raw::c_void,
+    pub attn_kproj_kind: ::std::os::raw::c_int,
+    pub q_proj: *const ::std::os::raw::c_void,
+    pub q_proj_kind: ::std::os::raw::c_int,
+    pub k_proj: *const ::std::os::raw::c_void,
+    pub k_proj_kind: ::std::os::raw::c_int,
+    pub v_proj: *const ::std::os::raw::c_void,
+    pub v_proj_kind: ::std::os::raw::c_int,
+    pub o_proj: *const ::std::os::raw::c_void,
+    pub o_proj_kind: ::std::os::raw::c_int,
+    pub q_norm: *const ::std::os::raw::c_void,
+    pub k_norm: *const ::std::os::raw::c_void,
+    pub ffn_norm: *const ::std::os::raw::c_void,
+    pub ffn_base: *const ::std::os::raw::c_void,
+    pub ffn_kproj: *const ::std::os::raw::c_void,
+    pub ffn_kproj_kind: ::std::os::raw::c_int,
+    pub gate_proj: *const ::std::os::raw::c_void,
+    pub gate_proj_kind: ::std::os::raw::c_int,
+    pub up_proj: *const ::std::os::raw::c_void,
+    pub up_proj_kind: ::std::os::raw::c_int,
+    pub down_proj: *const ::std::os::raw::c_void,
+    pub down_proj_kind: ::std::os::raw::c_int,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sd_dflash2_weights {
+    pub fc: *const ::std::os::raw::c_void,
+    pub fc_kind: ::std::os::raw::c_int,
+    pub hidden_norm: *const ::std::os::raw::c_void,
+    pub norm: *const ::std::os::raw::c_void,
+    pub hidden_proj: *const ::std::os::raw::c_void,
+    pub hidden_proj_kind: ::std::os::raw::c_int,
+    pub layers: [sd_dflash2_layer; 5usize],
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_enable_tap(
+        handle: *mut ::std::os::raw::c_void,
+        prefill_rows: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_arm_prefill(
+        handle: *mut ::std::os::raw::c_void,
+        tap_begin: u64,
+        tap_count: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_copy_tap(
+        dst_handle: *mut ::std::os::raw::c_void,
+        src_handle: *mut ::std::os::raw::c_void,
+        prefill: ::std::os::raw::c_int,
+        dst_row: u64,
+        src_row: u64,
+        rows: u64,
+        slot_mask: u32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_create(
+        handle: *mut ::std::os::raw::c_void,
+        weights: *const sd_dflash2_weights,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_reset(
+        handle: *mut ::std::os::raw::c_void,
+        floor_pos: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_ingest(
+        handle: *mut ::std::os::raw::c_void,
+        source_kind: ::std::os::raw::c_int,
+        host_tap: *const ::std::os::raw::c_void,
+        base_pos: u64,
+        rows: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_draft(
+        handle: *mut ::std::os::raw::c_void,
+        start_pos: u64,
+        block_size: u64,
+        noise_embeddings: *const f32,
+        hidden_proj_out: *mut f32,
+        hidden_out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_head(
+        handle: *mut ::std::os::raw::c_void,
+        head_weight: *const ::std::os::raw::c_void,
+        head_kind: ::std::os::raw::c_int,
+        vocabulary: u64,
+        split: u64,
+        peer_head: *mut ::std::os::raw::c_void,
+        rows: u64,
+        top_count: ::std::os::raw::c_uint,
+        best_out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}

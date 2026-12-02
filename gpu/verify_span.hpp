@@ -147,6 +147,7 @@ void verify_layer_front(Device& d, DecoderLayer& plan, size_t steps, const Verif
 void verify_layer(Device& d, DecoderLayer& plan, size_t steps, const VerifyLayout& v) {
     verify_layer_front(d, plan, steps, v);
     moe_tokens(d, plan.moe, steps, v.mixed, 2564, v.hidden);
+    dflash2_tap_verify(d, plan.index, v.hidden, 0, steps);
 }
 
 // A verification through partially resident layers runs its rows as two interleaved groups (hybrid_verify_span) where the engine asks
@@ -220,6 +221,7 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
 #endif
         hybrid_finish<<<dim3(40,unsigned(steps)),256,0,d.stream>>>(v.hidden, v.mixed, 2564, v.branch, stage ? d.cpu_partial : d.exchange_device + hybrid_result_at(0, slot),
                                                                    stage ? 2560 : hybrid_row_floats, hybrid_clock(d));
+        dflash2_tap_verify(d, previous, v.hidden, 0, steps);
     };
     auto launch = [&](size_t layer) {
         DecoderLayer& plan = d.decoder.find(layer)->second;
@@ -292,6 +294,7 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
             hybrid_finish<<<dim3(40,unsigned(group_rows[g])),256,0,d.stream>>>(r.hidden, r.mixed, 2564, r.branch,
                                                                               stage ? d.cpu_partial : d.exchange_device + hybrid_result_at(0, unit_slot(u)),
                                                                               stage ? 2560 : hybrid_row_floats, hybrid_clock(d));
+            dflash2_tap_verify(d, begin + u / 2, r.hidden, first_rows[g], group_rows[g]);
         };
         auto launch_unit = [&](size_t u) {
             const size_t layer = begin + u / 2, g = u % 2;

@@ -913,6 +913,56 @@ int sd_qwen_vision_block(void* handle, const sd_qwen_vision_layer* layer, float*
 int sd_qwen_vision_merge(void* handle, const float* x, const sd_qwen_vision_merger* merger, uint64_t patches, void* scratch,
                          uint64_t scratch_bytes, float* out);
 
+/* Qwen3.8-Flash-Next DFlash2 block-diffusion drafter (gpu/dflash2.hpp). */
+typedef struct sd_dflash2_layer {
+    const void* attn_norm;
+    const void* attn_base;
+    const void* attn_kproj;
+    int attn_kproj_kind;
+    const void* q_proj;
+    int q_proj_kind;
+    const void* k_proj;
+    int k_proj_kind;
+    const void* v_proj;
+    int v_proj_kind;
+    const void* o_proj;
+    int o_proj_kind;
+    const void* q_norm;
+    const void* k_norm;
+    const void* ffn_norm;
+    const void* ffn_base;
+    const void* ffn_kproj;
+    int ffn_kproj_kind;
+    const void* gate_proj;
+    int gate_proj_kind;
+    const void* up_proj;
+    int up_proj_kind;
+    const void* down_proj;
+    int down_proj_kind;
+} sd_dflash2_layer;
+
+typedef struct sd_dflash2_weights {
+    const void* fc;
+    int fc_kind;
+    const void* hidden_norm;
+    const void* norm;
+    const void* hidden_proj;
+    int hidden_proj_kind;
+    sd_dflash2_layer layers[5];
+} sd_dflash2_weights;
+
+int sd_dflash2_enable_tap(void* handle, uint64_t prefill_rows);
+int sd_dflash2_arm_prefill(void* handle, uint64_t tap_begin, uint64_t tap_count);
+int sd_dflash2_copy_tap(void* dst_handle, void* src_handle, int prefill, uint64_t dst_row, uint64_t src_row,
+                        uint64_t rows, uint32_t slot_mask);
+int sd_dflash2_create(void* handle, const sd_dflash2_weights* weights);
+int sd_dflash2_reset(void* handle, uint64_t floor_pos);
+int sd_dflash2_ingest(void* handle, int source_kind, const void* host_tap, uint64_t base_pos, uint64_t rows);
+int sd_dflash2_draft(void* handle, uint64_t start_pos, uint64_t block_size, const float* noise_embeddings,
+                     float* hidden_proj_out, float* hidden_out);
+int sd_dflash2_head(void* handle, const void* head_weight, int head_kind, uint64_t vocabulary, uint64_t split,
+                    void* peer_head, uint64_t rows, unsigned int top_count, float* best_out);
+
 #ifdef __cplusplus
 }
 #endif

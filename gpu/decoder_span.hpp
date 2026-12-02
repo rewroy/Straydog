@@ -297,6 +297,7 @@ void decode_span(Device& d,size_t begin,size_t end,size_t position,const float* 
                     plan.context,gpu_position,mixed,nullptr,residual);
             hyperconnection(d,pointers+4+attention,kinds+4+attention,1,true,hidden,mixed,true);
             moe_tokens(d,plan.moe,1,mixed,2564,hidden);
+            dflash2_tap_verify(d,layer,hidden,0,1);
         }
         check(hipGetLastError());
     };
@@ -433,6 +434,7 @@ void prefill_span(Device& d,size_t begin,size_t end,size_t position,size_t steps
                 hc_scratch_half(d.resident.find(next.moe)->second->workspace,steps),d.resident.find(next.moe)->second->workspace);
             normalized_ahead=true;
         } else decoder_batch_residual<<<unsigned((steps*10240+255)/256),256,0,d.stream>>>(hidden,mixed,branch,steps);
+        dflash2_tap_prefill(d,layer,hidden,position,0,steps);
         SD_PREFILL_OBSERVE(d,layer,6,position,steps,10240,hidden);
         phase(d,"residual");
     }

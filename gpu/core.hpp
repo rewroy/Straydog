@@ -691,6 +691,36 @@ inline void abort_flag_release(AbortFlag* flag) {
 }
 // Device::flags[5]: deferred prefill spans' non-finite check (sd_prefill_defer, sd_prefill_settle).
 constexpr size_t prefill_deferred_flag = 5;
+struct DFlash2LayerState {
+    const float* attn_norm = nullptr;
+    const float* attn_base = nullptr;
+    Matrix attn_kproj{};
+    Matrix q_proj{};
+    Matrix k_proj{};
+    Matrix v_proj{};
+    Matrix o_proj{};
+    const float* q_norm = nullptr;
+    const float* k_norm = nullptr;
+    const float* ffn_norm = nullptr;
+    const float* ffn_base = nullptr;
+    Matrix ffn_kproj{};
+    Matrix gate_proj{};
+    Matrix up_proj{};
+    Matrix down_proj{};
+};
+struct DFlash2State {
+    Matrix fc{};
+    const float* hidden_norm = nullptr;
+    const float* norm = nullptr;
+    Matrix hidden_proj{};
+    DFlash2LayerState layers[5]{};
+    __half* k_ring = nullptr;
+    __half* v_ring = nullptr;
+    float* scratch = nullptr;
+    float* draft_hidden = nullptr;   // scratch + 2560 (trailing gamma rows of norm(hidden))
+    size_t ring_begin = 0;
+    size_t ring_end = 0;
+};
 struct Device {
     int ordinal;
     size_t budget = 0, used = 0;
@@ -932,6 +962,13 @@ struct Device {
     // A span's DeltaNet replay list (verify_span.hpp's GdnReplay entries) by (begin, end): its host bytes and its device copy.
     std::map<std::pair<size_t,size_t>,std::pair<std::vector<uint8_t>,void*>> gdn_replays;
     std::map<std::pair<size_t,size_t>,std::pair<std::vector<uint8_t>,void*>> gdn_replays_alt;   // the other window's (sd_set_window)
+    // Qwen3.8 DFlash2 block-diffusion drafter state and target-layer taps (gpu/dflash2.hpp).
+    std::unique_ptr<DFlash2State> dflash2;
+    float* dflash_tap = nullptr;          // verify_max * 5 * 2560 F32
+    __half* dflash_prefill_tap = nullptr; // dflash_prefill_cap * 5 * 2560 FP16
+    size_t dflash_prefill_cap = 0;
+    size_t dflash_tap_begin = 0;
+    size_t dflash_tap_count = 0;
     // Pipelined verification (sd_pipeline_setup; CUDA's partially resident layers on two devices): the window of the pass in
     // flight (0 or 1: snapshots, projections, verified marks and replay lists, which sd_set_window swaps), whether a second window
     // is allocated, whether the expert slots stay as they are (no swaps at the end of a span), and the flag a span being abandoned
@@ -1549,6 +1586,18 @@ inline unsigned checked_dim(uint64_t count, uint64_t limit = 65535) {
     if (!count || count > limit) throw std::runtime_error("a Straydog op's launch is out of range");
     return unsigned(count);
 }
+inline int dflash2_tap_slot(size_t layer) {
+    switch (layer) {
+        case 5: return 0;
+        case 15: return 1;
+        case 25: return 2;
+        case 35: return 3;
+        case 45: return 4;
+        default: return -1;
+    }
+}
+void dflash2_tap_verify(Device& d, size_t layer, const float* hidden, size_t first_row, size_t rows);
+void dflash2_tap_prefill(Device& d, size_t layer, const float* hidden, size_t position, size_t first_row, size_t rows);
 #if defined(__HIPCC__)
 // RDNA4 vector types of the expert GEMM (moe_gemm.hpp, compiled in moe.cu) that the attention kernels (sparse_attention_compute.hpp,
 // qsa_prompt_attention.hpp, compiled in kernels.cpp) use as well.
