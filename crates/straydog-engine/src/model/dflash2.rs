@@ -4,6 +4,9 @@ use crate::dflash2::{
 };
 use crate::gpu::DFLASH2_GPU_OPERANDS;
 
+/// Full-residency DFlash2 cumulative probability cutoff (up to 7 drafts / 8 verify rows).
+const DFLASH2_FULL_CUT: f32 = 0.55;
+
 /// Extra VRAM bytes beyond the 79 DFlash2 GPU weights: 40 MiB FP16 KV ring + 6.4 MiB scratch
 /// + 0.4 MiB verify tap + up to 50 MiB FP16 prefill tap (~97 MiB).
 pub(super) const DFLASH2_STATE_OVERHEAD: u64 = 104 << 20;
@@ -103,43 +106,65 @@ impl Model {
         // Shared target lm_head projection directly on the trailing `gamma` 2560-dim rows.
         // SAFETY: `head` borrows `self.weights` which is untouched by `self.group.dflash2_head`.
         let head: Operand<'static> = unsafe { std::mem::transmute(self.projection("output.weight")?) };
-        let mut top_k = self.group.dflash2_head(&head, gamma, SELECTOR_TOP_K)?;
+        let top_k = self.group.dflash2_head(&head, gamma, SELECTOR_TOP_K)?;
         self.phase("draft: head", &mut clock);
-
-        if let Some(suppression) = suppression.as_ref() {
-            for row in &mut top_k {
-                for entry in row.iter_mut() {
-                    if !suppression.allows(entry.1) {
-                        entry.0 = f32::NEG_INFINITY;
-                    }
-                }
-                row.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            }
-        }
 
         let (pred_bytes, _) = self.weights.raw("dflash.selector.predecessor_codebook", 0, None)?;
         let (succ_bytes, _) = self.weights.raw("dflash.selector.successor_codebook", 0, None)?;
         let selector = CandidateSelector::new(pred_bytes, succ_bytes)?;
 
-        let result = if !sampling.needs_logits() {
-            let drafts = selector.select_greedy(anchor, &h_proj, &top_k)?;
-            (drafts, Vec::new())
-        } else if sampling.presence_penalty == 0.0 && !self.frozen_now() {
-            selector.select_sampling(anchor, &h_proj, &top_k, sampling, rng)?
-        } else {
-            let drafts = selector.select_keyed(
-                anchor,
-                &h_proj,
-                &top_k,
-                sampling,
-                generated,
-                self.sample_seed,
-                position,
-            )?;
-            (drafts, Vec::new())
-        };
+        let mut suppression = suppression;
+        let drawn = sampling.needs_logits() && sampling.presence_penalty == 0.0 && !self.frozen_now();
+        let keyed = sampling.needs_logits() && !drawn;
+        let mut seen = keyed.then(|| generated.clone());
+        let mut pred = anchor;
+        let mut chain = 1.0f32;
+        let mut drafts = Vec::with_capacity(gamma);
+        let mut proposed = if drawn { Vec::with_capacity(gamma) } else { Vec::new() };
+
+        for (pos, candidates) in top_k.iter().enumerate() {
+            let h_row = &h_proj[pos * dflash2::SELECTOR_RANK..(pos + 1) * dflash2::SELECTOR_RANK];
+            let mut scored = selector.score_candidates(pred, h_row, candidates);
+            if let Some(sup) = &suppression {
+                scored.retain(|&(_, token)| sup.allows(token));
+            }
+            if scored.is_empty() {
+                break;
+            }
+            let (chosen, prob) = if !sampling.needs_logits() {
+                (scored[0].1, dflash2::top1_prob(&scored))
+            } else if drawn {
+                let (token, p) = sampling::draw_top(&scored, sampling, rng);
+                proposed.push(scored);
+                (token, p)
+            } else {
+                let seen_ref = seen.as_mut().unwrap();
+                let mut key_rng = Rng::keyed(self.sample_seed, position + pos as u64);
+                let Some((token, p)) = sampling::guess_keyed(&scored, sampling, seen_ref, &mut key_rng) else {
+                    break;
+                };
+                seen_ref.insert(token);
+                (token, p)
+            };
+            if let Some(sup) = &mut suppression {
+                if !sup.allows(chosen) {
+                    break;
+                }
+                sup.advance(chosen);
+            }
+            chain *= prob;
+            let cut = if self.partial { self.draft_cut(drawn, pos + 1) } else { DFLASH2_FULL_CUT };
+            if chain < cut
+                || (pos == 0 && self.partial && self.passes_with_draft >= PASSES_BETWEEN_LONE_ROWS && !self.pipeline.no_copy())
+            {
+                break;
+            }
+            pred = chosen;
+            drafts.push(chosen);
+        }
+        proposed.truncate(drafts.len());
         self.phase("draft: selector", &mut clock);
-        Ok(result)
+        Ok((drafts, proposed))
     }
 
     /// Arm DFlash2 prefill tapping for positions `[start .. end)` (clamped to the trailing

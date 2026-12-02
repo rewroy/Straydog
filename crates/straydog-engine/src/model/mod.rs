@@ -549,12 +549,13 @@ pub fn lock_budget(memory: u64, banks: u64, pinned_state: u64) -> u64 {
 /// with the PLE, the acceptance and the commit, and the layers.
 fn decode_part(phase: &str) -> Option<&'static str> {
     Some(match phase {
-        "draft: embeddings" | "draft: catch-up and first draft" | "draft: next draft" | "draft: forced steps" => "draft",
+        "draft: embeddings" | "draft: catch-up and first draft" | "draft: next draft" | "draft: forced steps"
+            | "draft: dflash2" | "draft: head" | "draft: selector" => "draft",
         "step: head" | "verify: head" => "head",
         "step: first layer" | "step: PLE rows wait" | "step: PLE layer"
             | "verify: protect, PLE prefetch, embeddings" | "verify: first layer" | "verify: PLE rows wait" | "verify: PLE layer"
             | "PLE prefetch" => "first/PLE",
-        "accept" | "commit: DeltaNet replay" | "commit: PLE replay" => "accept",
+        "accept" | "commit: DeltaNet replay" | "commit: PLE replay" | "commit: dflash2 ingest" => "accept",
         "step: layers (first device)" | "step: layers (second device)"
             | "verify: layers (queued)" | "verify: layers (first device)" | "verify: layers (second device)" => "layers",
         _ => return None,

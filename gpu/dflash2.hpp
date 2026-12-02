@@ -130,9 +130,10 @@ __device__ __forceinline__ void dflash2_rope_sincos(size_t pos, unsigned j, floa
 }
 
 // QK-Norm (RMSNorm over 128 dims, no +1) + full head_dim=128 RoPE (theta=10000, rotate_half split at 64).
-// Operates in-place on strided rows (e.g. packed QKV stride 6144).
+// Operates in-place on strided rows (e.g. packed QKV stride 6144). Reads base_pos from params[0] for graph capture.
 __global__ void __launch_bounds__(128) dflash2_qk_norm_rope_kernel(
-    float* qkv, size_t row_stride, const float* q_norm, const float* k_norm, size_t base_pos) { SD_KERNEL_ACQUIRE;
+    float* qkv, size_t row_stride, const float* q_norm, const float* k_norm, const uint64_t* params) { SD_KERNEL_ACQUIRE;
+    const size_t base_pos = size_t(params[0]);
     const size_t head = blockIdx.x; // 0..31: Q heads, 32..39: K heads
     const size_t row = blockIdx.y;
     const unsigned t = threadIdx.x;
@@ -193,10 +194,14 @@ __global__ void __launch_bounds__(128) dflash2_kv_ring_write_kernel(
 
 // Non-causal sliding-window GQA attention (32 Q / 8 KV, head_dim=128, sliding_window=2048).
 // Reads committed K/V from FP16 ring [ring_begin, ring_end) and ephemeral noise K/V from qkv [start_pos, start_pos + steps).
+// Reads {start_pos, ring_begin, ring_end} from params[0..3] so the full 5-layer denoiser can be graph-captured.
 // Grid: dim3(32, steps), Block: 256 (8 warps of 32 lanes; each lane holds 4 head dims).
 __global__ void __launch_bounds__(256) dflash2_sliding_attention_kernel(
     const float* qkv, size_t qkv_stride, const __half* k_ring, const __half* v_ring,
-    size_t ring_begin, size_t ring_end, size_t start_pos, size_t steps, float* out) { SD_KERNEL_ACQUIRE;
+    const uint64_t* params, size_t steps, float* out) { SD_KERNEL_ACQUIRE;
+    const size_t start_pos = size_t(params[0]);
+    const size_t ring_begin = size_t(params[1]);
+    const size_t ring_end = size_t(params[2]);
     const size_t q_head = blockIdx.x;
     const size_t q_row = blockIdx.y;
     const size_t kv_head = q_head / 4;
@@ -323,7 +328,7 @@ const float* dflash2_check_f32(Device& d, const void* ptr, size_t floats, const 
 
 constexpr size_t dflash2_draft_scratch_floats =
     dflash2_block_max * (dflash2_hidden * 4 + dflash2_conv_proj + dflash2_q_dim * 2 + dflash2_kv_dim * 2 +
-                         dflash2_inter * 3 + dflash2_selector_rank);
+                         dflash2_inter * 3 + dflash2_selector_rank) + 16;
 constexpr size_t dflash2_ingest_scratch_floats =
     dflash2_block_max * dflash2_hidden + // preserve draft_hidden region at start
     dflash2_ingest_chunk * (dflash2_feat_dim + dflash2_feat_dim / 2 + dflash2_hidden + dflash2_hidden / 2 + dflash2_kv_dim * 2);
@@ -480,58 +485,68 @@ void dflash2_draft(Device& d, size_t start_pos, size_t block_size, const float* 
     float* gate_up = attn_out + dflash2_block_max * dflash2_q_dim;
     float* mlp_prod = gate_up + dflash2_block_max * (2 * dflash2_inter);
     float* h_proj = mlp_prod + dflash2_block_max * dflash2_inter;
+    uint64_t* params = reinterpret_cast<uint64_t*>(h_proj + dflash2_block_max * dflash2_selector_rank);
 
+    // Clamp effective ring_end to start_pos in case ring holds future positions after a reset/rollback.
+    const uint64_t eff_end = std::min(s.ring_end, start_pos);
+    const uint64_t eff_begin = std::min(s.ring_begin, eff_end);
+    const uint64_t host_params[3] = {uint64_t(start_pos), eff_begin, eff_end};
     upload(d, hidden, noise_embeddings, block_size * dflash2_hidden * sizeof(float));
+    upload(d, params, host_params, sizeof(host_params));
 
     constexpr size_t qkv_stride = dflash2_q_dim + 2 * dflash2_kv_dim; // 6144
-    for (size_t l = 0; l < dflash2_layers; ++l) {
-        const auto& ly = s.layers[l];
-        // ---- Attention block ----
-        dflash2_rmsnorm_kernel<<<unsigned(block_size), 256, 0, d.stream>>>(hidden, ly.attn_norm, dflash2_hidden, normed);
-        gemv(d, &ly.attn_kproj, 1, normed, dyn, block_size, dflash2_hidden, dflash2_conv_proj);
-        dflash2_conv_kernel<<<dim3(10, unsigned(block_size)), 256, 0, d.stream>>>(normed, dyn, ly.attn_base, 0, conv_buf);
+    void* const deps[6] = {
+        s.k_ring, s.v_ring, s.scratch, const_cast<float*>(s.norm),
+        const_cast<uint8_t*>(s.hidden_proj.data), const_cast<uint8_t*>(s.layers[0].q_proj.data),
+    };
+    const size_t variant = (block_size << 1) | size_t(d.q8_wide);
+    run_graph(d, "dflash2_draft", deps, 6, variant, [&]() {
+        for (size_t l = 0; l < dflash2_layers; ++l) {
+            const auto& ly = s.layers[l];
+            // ---- Attention block ----
+            dflash2_rmsnorm_kernel<<<unsigned(block_size), 256, 0, d.stream>>>(hidden, ly.attn_norm, dflash2_hidden, normed);
+            gemv(d, &ly.attn_kproj, 1, normed, dyn, block_size, dflash2_hidden, dflash2_conv_proj);
+            dflash2_conv_kernel<<<dim3(10, unsigned(block_size)), 256, 0, d.stream>>>(normed, dyn, ly.attn_base, 0, conv_buf);
 
-        Matrix qkv_m[3] = {ly.q_proj, ly.k_proj, ly.v_proj};
-        qkv_m[1].output_offset = dflash2_q_dim;
-        qkv_m[2].output_offset = dflash2_q_dim + dflash2_kv_dim;
-        gemv(d, qkv_m, 3, conv_buf, qkv, block_size, dflash2_hidden, qkv_stride);
+            Matrix qkv_m[3] = {ly.q_proj, ly.k_proj, ly.v_proj};
+            qkv_m[1].output_offset = dflash2_q_dim;
+            qkv_m[2].output_offset = dflash2_q_dim + dflash2_kv_dim;
+            gemv(d, qkv_m, 3, conv_buf, qkv, block_size, dflash2_hidden, qkv_stride);
 
-        dflash2_qk_norm_rope_kernel<<<dim3(dflash2_q_heads + dflash2_kv_heads, unsigned(block_size)), 128, 0, d.stream>>>(
-            qkv, qkv_stride, ly.q_norm, ly.k_norm, start_pos);
+            dflash2_qk_norm_rope_kernel<<<dim3(dflash2_q_heads + dflash2_kv_heads, unsigned(block_size)), 128, 0, d.stream>>>(
+                qkv, qkv_stride, ly.q_norm, ly.k_norm, params);
 
-        const size_t layer_off = l * dflash2_window * dflash2_kv_dim;
-        // Clamp effective ring_end to start_pos in case ring holds future positions after a reset/rollback.
-        const size_t eff_end = std::min(s.ring_end, start_pos);
-        const size_t eff_begin = std::min(s.ring_begin, eff_end);
-        dflash2_sliding_attention_kernel<<<dim3(dflash2_q_heads, unsigned(block_size)), 256, 0, d.stream>>>(
-            qkv, qkv_stride, s.k_ring + layer_off, s.v_ring + layer_off,
-            eff_begin, eff_end, start_pos, block_size, attn_out);
+            const size_t layer_off = l * dflash2_window * dflash2_kv_dim;
+            dflash2_sliding_attention_kernel<<<dim3(dflash2_q_heads, unsigned(block_size)), 256, 0, d.stream>>>(
+                qkv, qkv_stride, s.k_ring + layer_off, s.v_ring + layer_off,
+                params, block_size, attn_out);
 
-        gemv(d, &ly.o_proj, 1, attn_out, branch_out, block_size, dflash2_q_dim, dflash2_hidden);
-        dflash2_conv_kernel<<<dim3(10, unsigned(block_size)), 256, 0, d.stream>>>(branch_out, dyn, ly.attn_base, 1, conv_buf);
-        dflash2_add_kernel<<<unsigned((block_size * dflash2_hidden + 255) / 256), 256, 0, d.stream>>>(
-            hidden, conv_buf, block_size * dflash2_hidden);
+            gemv(d, &ly.o_proj, 1, attn_out, branch_out, block_size, dflash2_q_dim, dflash2_hidden);
+            dflash2_conv_kernel<<<dim3(10, unsigned(block_size)), 256, 0, d.stream>>>(branch_out, dyn, ly.attn_base, 1, conv_buf);
+            dflash2_add_kernel<<<unsigned((block_size * dflash2_hidden + 255) / 256), 256, 0, d.stream>>>(
+                hidden, conv_buf, block_size * dflash2_hidden);
 
-        // ---- MLP block ----
-        dflash2_rmsnorm_kernel<<<unsigned(block_size), 256, 0, d.stream>>>(hidden, ly.ffn_norm, dflash2_hidden, normed);
-        gemv(d, &ly.ffn_kproj, 1, normed, dyn, block_size, dflash2_hidden, dflash2_conv_proj);
-        dflash2_conv_kernel<<<dim3(10, unsigned(block_size)), 256, 0, d.stream>>>(normed, dyn, ly.ffn_base, 0, conv_buf);
+            // ---- MLP block ----
+            dflash2_rmsnorm_kernel<<<unsigned(block_size), 256, 0, d.stream>>>(hidden, ly.ffn_norm, dflash2_hidden, normed);
+            gemv(d, &ly.ffn_kproj, 1, normed, dyn, block_size, dflash2_hidden, dflash2_conv_proj);
+            dflash2_conv_kernel<<<dim3(10, unsigned(block_size)), 256, 0, d.stream>>>(normed, dyn, ly.ffn_base, 0, conv_buf);
 
-        Matrix gu_m[2] = {ly.gate_proj, ly.up_proj};
-        gu_m[1].output_offset = dflash2_inter;
-        gemv(d, gu_m, 2, conv_buf, gate_up, block_size, dflash2_hidden, 2 * dflash2_inter);
-        dflash2_swiglu_kernel<<<dim3(unsigned((dflash2_inter + 255) / 256), unsigned(block_size)), 256, 0, d.stream>>>(
-            gate_up, block_size, mlp_prod);
-        gemv(d, &ly.down_proj, 1, mlp_prod, branch_out, block_size, dflash2_inter, dflash2_hidden);
-        dflash2_conv_kernel<<<dim3(10, unsigned(block_size)), 256, 0, d.stream>>>(branch_out, dyn, ly.ffn_base, 1, conv_buf);
-        dflash2_add_kernel<<<unsigned((block_size * dflash2_hidden + 255) / 256), 256, 0, d.stream>>>(
-            hidden, conv_buf, block_size * dflash2_hidden);
-    }
+            Matrix gu_m[2] = {ly.gate_proj, ly.up_proj};
+            gu_m[1].output_offset = dflash2_inter;
+            gemv(d, gu_m, 2, conv_buf, gate_up, block_size, dflash2_hidden, 2 * dflash2_inter);
+            dflash2_swiglu_kernel<<<dim3(unsigned((dflash2_inter + 255) / 256), unsigned(block_size)), 256, 0, d.stream>>>(
+                gate_up, block_size, mlp_prod);
+            gemv(d, &ly.down_proj, 1, mlp_prod, branch_out, block_size, dflash2_inter, dflash2_hidden);
+            dflash2_conv_kernel<<<dim3(10, unsigned(block_size)), 256, 0, d.stream>>>(branch_out, dyn, ly.ffn_base, 1, conv_buf);
+            dflash2_add_kernel<<<unsigned((block_size * dflash2_hidden + 255) / 256), 256, 0, d.stream>>>(
+                hidden, conv_buf, block_size * dflash2_hidden);
+        }
 
-    // Final RMSNorm; trailing gamma rows sit at hidden + 2560 == s.draft_hidden.
-    dflash2_rmsnorm_kernel<<<unsigned(block_size), 256, 0, d.stream>>>(hidden, s.norm, dflash2_hidden, hidden);
-    gemv(d, &s.hidden_proj, 1, s.draft_hidden, h_proj, gamma, dflash2_hidden, dflash2_selector_rank);
-    check(hipGetLastError());
+        // Final RMSNorm; trailing gamma rows sit at hidden + 2560 == s.draft_hidden.
+        dflash2_rmsnorm_kernel<<<unsigned(block_size), 256, 0, d.stream>>>(hidden, s.norm, dflash2_hidden, hidden);
+        gemv(d, &s.hidden_proj, 1, s.draft_hidden, h_proj, gamma, dflash2_hidden, dflash2_selector_rank);
+        check(hipGetLastError());
+    });
 
     Piece pieces[2];
     size_t count = 0;

@@ -207,6 +207,21 @@ pub fn file_in(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// Softmax probability of the top-1 candidate over the scored top-K list.
+#[inline]
+pub fn top1_prob(scored: &[(f32, u32)]) -> f32 {
+    let Some(&(max, _)) = scored.first() else { return 0.0 };
+    if !max.is_finite() {
+        return 0.0;
+    }
+    let sum: f64 = scored
+        .iter()
+        .filter(|&&(s, _)| s.is_finite())
+        .map(|&(s, _)| ((s - max) as f64).exp())
+        .sum();
+    if sum > 0.0 { (1.0 / sum) as f32 } else { 0.0 }
+}
+
 /// Host-side rank-256 bilinear candidate selector over the BF16 predecessor/successor
 /// codebooks (`[VOCABULARY, SELECTOR_RANK]`, little-endian BF16).
 pub struct CandidateSelector<'a> {
