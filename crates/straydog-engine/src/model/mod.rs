@@ -1642,7 +1642,15 @@ impl Model {
         if !resident && !host && host_capable {
             let kinds = (0..48).map(|layer| weights.expert_kinds(layer)).collect::<Result<Vec<_>>>()?;
             let requirements = partial_requirements(weights.dense_requirements(), &kinds, group.prestage_slots());
-            let requirements = if drafting { partial_drafter_requirements(requirements, weights.drafter_requirements()) } else { requirements };
+            let requirements = if drafting || (settings.speculative > 0 && weights.dflash2) {
+                let mut drafter_reqs = weights.drafter_requirements();
+                if weights.dflash2 {
+                    drafter_reqs.push(("@dflash2:state".into(), dflash2::DFLASH2_STATE_OVERHEAD));
+                }
+                partial_drafter_requirements(requirements, drafter_reqs)
+            } else {
+                requirements
+            };
             let planned = group.planned_state_bytes(context64, batch as u64, drafting, false)?;
             // Before any state is allocated: keep the host path if VRAM K/V crowds out dense weights
             // or a requested drafter. Its indexers start small before the partial placement's gates.
@@ -1820,6 +1828,10 @@ impl Model {
         // SAFETY of the borrow: the operand points into the weights, which outlive the group.
         let head: Operand<'static> = unsafe { std::mem::transmute(model.projection("output.weight")?) };
         model.group.pin_head(&head)?;
+        let dflash2_requested = settings.speculative > 0 && model.weights.dflash2;
+        if dflash2_requested {
+            model.pin_dflash2()?;
+        }
         let keep = model.first_use_tensors()?;
         load_seconds.push(("read and place", lap(&mut clock)));
         crate::host::commit_note("placed");
@@ -1840,7 +1852,10 @@ impl Model {
             // (before the verification buffers: the first device keeps a second window of them)
             model.group.pipeline_setup(model.pipeline.windows(model.group.backends.len()), true)?;
         }
-        if model.partial && model.weights.drafter {
+        if dflash2_requested && model.weights.dflash2 {
+            model.init_dflash2()?;
+        }
+        if model.partial && model.weights.has_drafter() {
             model.group.verify_reserve()?;
         }
         let mut two_drafts = false;
@@ -1854,6 +1869,8 @@ impl Model {
             // before the slots take the rest (34 MB: 17 slots of 17855).
             if drafting && model.weights.drafter && cfg!(feature = "cuda") {
                 model.draft_vocabulary = model.group.draft_vocabulary(&head, DRAFT_ROWS, &[], true)?;
+            } else if dflash2_requested && model.weights.dflash2 {
+                model.draft_vocabulary = model.group.draft_vocabulary_dflash2(&head, DRAFT_ROWS, &[], true)?;
             }
             let slots = model.group.create_expert_slots()?;
             if model.group.backends.len() == 2 {
@@ -1874,6 +1891,8 @@ impl Model {
         }
         if drafting && model.resident && model.weights.drafter {
             model.draft_vocabulary = model.group.draft_vocabulary(&head, DRAFT_ROWS, &[], true)?;
+        } else if dflash2_requested && model.resident && model.weights.dflash2 {
+            model.draft_vocabulary = model.group.draft_vocabulary_dflash2(&head, DRAFT_ROWS, &[], true)?;
         }
         // The K/V stages take the VRAM left after the decoder, any expert slots and a draft's vocabulary.
         model.group.grow_kv_stages(context64)?;
@@ -1902,7 +1921,11 @@ impl Model {
         // 64 with two and 65 with three. The widest pass costs far more than the rest there (16 ms for one row, 24 for two, 53 for four),
         // and far less on a machine whose GPU is the limit of a layer: how many drafts pay is for the passes to say ([`width::Chooser`]).
         // It starts with two once the slots hold enough on HIP ([`TWO_DRAFTS_START`]).
-        let most = if drafting && model.weights.drafter { settings.speculative } else { 0 };
+        let most = if (drafting && model.weights.drafter) || (dflash2_requested && model.weights.dflash2) {
+            settings.speculative
+        } else {
+            0
+        };
         let (most, start) = if model.partial { (most.min(PARTIAL_ROWS - 1), most.min(if two_drafts { 2 } else { 1 })) } else { (most, most) };
         model.speculative = most;
         model.drafts = start;
@@ -2186,7 +2209,11 @@ impl Model {
     }
 
     fn resident_requirements(&self, drafter: bool) -> Vec<(String, u64)> {
-        self.weights.resident_requirements(drafter && self.weights.drafter)
+        let mut reqs = self.weights.resident_requirements(drafter && self.weights.has_drafter());
+        if drafter && self.weights.dflash2 {
+            reqs.push(("@dflash2:state".into(), dflash2::DFLASH2_STATE_OVERHEAD));
+        }
+        reqs
     }
 
     // ---- placement ----
@@ -2197,7 +2224,7 @@ impl Model {
         if !self.group.can_pin_model(&self.resident_requirements(false), None)? {
             return Ok(false);
         }
-        if self.weights.drafter && !self.group.can_pin_model(&self.resident_requirements(true), None)? {
+        if self.weights.has_drafter() && !self.group.can_pin_model(&self.resident_requirements(true), None)? {
             self.weights_mut().drop_drafter();
         }
         for layer in self.weights.layers() {
@@ -2257,8 +2284,12 @@ impl Model {
         let kinds = (0..48).map(|layer| self.weights.expert_kinds(layer)).collect::<Result<Vec<_>>>()?;
         let requirements = partial_requirements(self.weights.dense_requirements(), &kinds, self.group.prestage_slots());
         // The drafter when its layer and a verification's buffers leave the expert slots their share.
-        let with_drafter = partial_drafter_requirements(requirements.clone(), self.weights.drafter_requirements());
-        if !self.weights.drafter || !self.group.can_pin_model(&with_drafter, None)? {
+        let mut drafter_reqs = self.weights.drafter_requirements();
+        if self.weights.dflash2 {
+            drafter_reqs.push(("@dflash2:state".into(), dflash2::DFLASH2_STATE_OVERHEAD));
+        }
+        let with_drafter = partial_drafter_requirements(requirements.clone(), drafter_reqs);
+        if !self.weights.has_drafter() || !self.group.can_pin_model(&with_drafter, None)? {
             self.weights_mut().drop_drafter();
             self.group.drop_mtp_layer_state()?;
         }
@@ -2512,6 +2543,7 @@ fn validate_geometry(weights: &Weights) -> Result<()> {
 
 mod banks;
 mod checkpoint;
+mod dflash2;
 mod generate;
 mod prefill;
 

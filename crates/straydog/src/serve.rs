@@ -44,10 +44,15 @@ fn drafter_phrase(mtp_drafts: Option<u8>, dspark: bool) -> String {
 
 fn drafter_clause(settings: &config::Settings) -> String {
     let off = |name| std::env::var_os(name).is_some_and(|value| value == "0");
-    let mtp = settings.model_draft.is_some().then_some(settings.draft_max).filter(|&drafts| drafts > 0);
+    let drafts = settings.model_draft.is_some().then_some(settings.draft_max).filter(|&drafts| drafts > 0);
+    if let (Some(drafts), Some(dir)) = (drafts, &settings.model_draft) {
+        if straydog_engine::dflash2::file_in(dir).is_some() {
+            return format!(", DFlash2 drafter with {drafts} drafts");
+        }
+    }
     let dspark = !off("DS41_DSPARK") && !off("DS41_DRAFTS")
         && matches!(straydog_engine::bundle::dspark_in(&settings.model, settings.bundle), Ok(Some(_)));
-    drafter_phrase(mtp, dspark)
+    drafter_phrase(drafts, dspark)
 }
 
 pub fn main(matches: &ArgMatches, config_file: Option<&Path>, print_config: bool, check_model: bool) -> Result<(), String> {

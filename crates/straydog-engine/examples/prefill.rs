@@ -90,8 +90,9 @@ fn main() -> Result<(), String> {
         weights.open_trees(&trees)?;
     }
     let open_seconds = started.elapsed().as_secs_f64();
+    let default_drafts = if weights.dflash2 { straydog_engine::dflash2::MAX_DRAFTS } else { 3 };
     let settings = Settings { context: context.parse().unwrap(), state_budget_bytes: 14 << 30, prefill_batch_size: batch.unwrap_or(straydog_engine::model::DERIVED_BATCH),
-                              speculative: if drafter.is_some() { drafts.unwrap_or(3).clamp(1, straydog_engine::model::MAX_DRAFTS) } else { 0 }, cpu_threads: 0,
+                              speculative: if drafter.is_some() { drafts.unwrap_or(default_drafts).clamp(1, straydog_engine::model::MAX_DRAFTS) } else { 0 }, cpu_threads: 0,
                               row_cache_bytes: row_cache };
     let mut model = Model::new(weights, group, &settings, &|_, _, _| {})?;
     // (the worker locks the banks behind "ready"; this run is served from them locked, as the worker's is once it has)

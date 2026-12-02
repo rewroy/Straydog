@@ -71,7 +71,7 @@ impl Model {
     /// Whether a prompt batch's passes can run on both devices at once ([`Model::prefill_passes_overlapped`]): the layers split between two
     /// devices that each have a CPU engine of their own (the pipeline's configuration), a text batch.
     pub(super) fn prompt_passes_overlap(&self) -> bool {
-        self.partial && self.cpu_second.is_some() && self.group.backends.len() == 2 && !self.group.parts() && self.images.is_empty()
+        self.partial && !self.dflash2_active() && self.cpu_second.is_some() && self.group.backends.len() == 2 && !self.group.parts() && self.images.is_empty()
             && self.rope_delta == 0 && !self.rope_table && self.warm_stop.is_none() && !self.deferred
             && self.group.split().is_some_and(|split| split >= 2)
     }
@@ -265,6 +265,11 @@ impl Model {
                 })?;
             }
             self.phase("commit: PLE replay", &mut clock);
+        }
+        if self.dflash2_active() {
+            let position = self.history.len() as u64;
+            self.group.dflash2_ingest_verify(position, kept)?;
+            self.phase("commit: dflash2 ingest", &mut clock);
         }
         self.history.extend_from_slice(&tokens[..kept]);
         self.draft_note(&tokens[..kept]);
@@ -557,10 +562,15 @@ impl Model {
                 self.ensure_kv(self.history.len() + most + 1)?;
                 (drafts, Vec::new())
             } else if copied {
-                self.draft(&mtp_hidden, &mtp_tokens, mtp_position, 0, sampling, rng, suppression)?;
+                if !self.dflash2_active() {
+                    self.draft(&mtp_hidden, &mtp_tokens, mtp_position, 0, sampling, rng, suppression)?;
+                }
                 self.ensure_kv(self.history.len() + 1 + width)?;
                 self.protect(self.history.len(), self.history.len() + 1 + width)?;
                 (copy[..width].to_vec(), Vec::new())
+            } else if self.dflash2_active() {
+                let pos = self.history.len() as u64;
+                self.draft_dflash2(token, limit, sampling, rng, &generated, pos, suppression)?
             } else {
                 self.draft(&mtp_hidden, &mtp_tokens, mtp_position, limit, sampling, rng, suppression)?
             };
@@ -717,7 +727,7 @@ impl Model {
         // The pairs no pass caught up on, now: else the MTP layer's rows from the last pass up
         // to the sequence's last would keep what was there before (another sequence's, or a
         // draft's), which every later draft attends to. (The draft does nothing more at 0.)
-        if !mtp_tokens.is_empty() && self.forced_rows.is_none() {
+        if !self.dflash2_active() && !mtp_tokens.is_empty() && self.forced_rows.is_none() {
             self.draft(&mtp_hidden, &mtp_tokens, mtp_position, 0, sampling, rng, None)?;
         }
         Ok(None)
@@ -931,7 +941,7 @@ impl Model {
         // The parked sequence's positions this request may write, copied out before anything
         // runs: from where it resumes (the MTP layer's pair before that) to its last possible
         // output (the rows of a verification later rejected among them).
-        self.protect(reused.saturating_sub(usize::from(self.speculative > 0)), tokens.len() + max_new - 1)?;
+        self.protect(reused.saturating_sub(usize::from(self.mtp_active())), tokens.len() + max_new - 1)?;
         if let Some(parked) = &self.parked {
             let borrowed = parked.covered.map_or(0, |(_, high)| parked.tokens.len() - high);
             self.last_metrics.insert("park_borrowed_positions".into(), json!(borrowed));
@@ -992,7 +1002,7 @@ impl Model {
         self.sample_seed = seed;
         let Some(mut logits) = output else { return Ok(()) };
         self.assist_request();
-        let applies = self.speculative > 0 && self.pipeline_applies(sampling, constraint.as_deref());
+        let applies = self.mtp_active() && self.pipeline_applies(sampling, constraint.as_deref());
         // The reply is marked as it grows, where a later request may continue it. (Not a pipelined one: its passes overlap, and
         // the state between two of them is not the sequence's.)
         self.mark_at = if checkpoint && self.reply_marks && !applies { self.history.len() + MARK_EVERY } else { usize::MAX };

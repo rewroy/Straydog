@@ -74,7 +74,7 @@ impl Model {
         };
         // (the MTP layer's alone: the target's layers resume at a block boundary and read none; after a capture its ring still holds the
         // inputs a resume at `length` reads, CAPTURE_TAIL)
-        let history = if self.speculative > 0 { Some(self.group.save_history(length as u64, Some("blk.48."))?) } else { None };
+        let history = if self.mtp_active() { Some(self.group.save_history(length as u64, Some("blk.48."))?) } else { None };
         if let Some(replaced) = self.checkpoints.insert(kind, Checkpoint { slot, tokens, final_hidden, history }) {
             self.release_checkpoint(replaced)?;
         }
@@ -112,7 +112,7 @@ impl Model {
     /// Inside a pipelined prompt with the MTP layer: its last batch's last row, which only the
     /// MTP layer's device kept (None outside one or before its first batch).
     pub(super) fn kept_hidden(&mut self) -> Result<Option<Vec<f32>>> {
-        if self.speculative == 0 || !self.deferred || self.mtp_kept == 0 {
+        if !self.mtp_active() || !self.deferred || self.mtp_kept == 0 {
             return Ok(None);
         }
         self.group.mtp_kept_row(self.mtp_kept).map(Some)
@@ -305,6 +305,7 @@ impl Model {
                 self.draft_note(&tokens);
                 self.history = tokens;
                 self.final_hidden = final_hidden;
+                self.reset_dflash2(self.history.len())?;
                 self.parked = swapped;
                 self.discard(parked)?;
                 if root {
@@ -388,6 +389,7 @@ impl Model {
         self.final_hidden = hidden;
         self.draft_note(&saved);
         self.history = saved;
+        self.reset_dflash2(self.history.len())?;
         root_resumed(&mut self.checkpoints, kind);
         Ok(self.history.len())
     }

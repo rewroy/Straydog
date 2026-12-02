@@ -113,14 +113,14 @@ pub struct Options {
     /// Speed first for a partially resident model: a router weight from 0 to 1 below which a route the CPU would run is left out of its token (Qwen3.8 UD-IQ2_XS: 0.04 keeps the replies close, KL 0.002 against every route; 0.06 does not) [default: 0, every route]
     #[arg(long, env = "STRAYDOG_EXPERT_FLOOR", value_name = "WEIGHT")]
     pub expert_floor: Option<f32>,
-    /// Qwen3.8-Flash-Next's MTP drafter: its directory or its GGUF file (also -md). DeepSeek-V4.1's DSpark drafter takes no option: it drafts when its files sit beside the bundle (`straydog setup` puts them there; DS41_DSPARK=0 leaves it out)
+    /// Qwen3.8-Flash-Next's MTP or DFlash2 drafter: its directory or its GGUF file (also -md). DeepSeek-V4.1's DSpark drafter takes no option: it drafts when its files sit beside the bundle (`straydog setup` puts them there; DS41_DSPARK=0 leaves it out)
     #[arg(long = "model-draft", env = "STRAYDOG_MODEL_DRAFT", value_name = "PATH")]
     pub model_draft: Option<PathBuf>,
     /// Qwen3.8-Flash-Next's vision encoder and projector, mmproj-Qwen3.8-Flash-Next-BF16.gguf: it reads images with it [default: a mmproj-*.gguf in the model's directory or the one above it]. DeepSeek-V4.1 keeps its own beside its shards
     #[arg(long = "mmproj", env = "STRAYDOG_MODEL_VISION", value_name = "FILE")]
     pub model_vision: Option<PathBuf>,
-    /// MTP drafts per pass, 0 turns MTP speculation off [default: 3 with a drafter]
-    #[arg(long, env = "STRAYDOG_DRAFT_MAX", value_name = "N", value_parser = clap::value_parser!(u8).range(0..=3))]
+    /// Speculative drafts per pass, 0 turns speculation off [default: 7 with DFlash2, 3 with MTP]
+    #[arg(long, env = "STRAYDOG_DRAFT_MAX", value_name = "N", value_parser = clap::value_parser!(u8).range(0..=7))]
     pub draft_max: Option<u8>,
     /// Context in tokens, at most the model's own: Qwen3.8-Flash-Next's 262144, DeepSeek-V4.1-Flash-1017's 1048576 [default: 262144]
     #[arg(short = 'c', long, env = "STRAYDOG_CTX_SIZE", value_name = "N")]
@@ -443,11 +443,17 @@ fn bundle_of_shard(shard: &Path) -> Result<(PathBuf, Option<bundle::Id>), String
     Ok((shard.parent().unwrap().to_path_buf(), Some(id)))
 }
 
-/// The directory of the pinned drafter given as a file.
+/// The directory of the pinned drafter (MTP or DFlash2) given as a file.
 fn drafter_directory(file: &Path) -> Result<PathBuf, String> {
     let pin = bundle::bundle(bundle::BUNDLES[0])?.drafter;
-    if file.file_name().and_then(|name| name.to_str()) != Some(pin.name.as_str()) {
-        return Err(format!("{} is not the pinned drafter ({})", file.display(), pin.name));
+    let name = file.file_name().and_then(|name| name.to_str());
+    if name != Some(pin.name.as_str()) && name != Some(straydog_engine::dflash2::FILE_NAME) {
+        return Err(format!(
+            "{} is not a pinned drafter ({} or {})",
+            file.display(),
+            pin.name,
+            straydog_engine::dflash2::FILE_NAME
+        ));
     }
     Ok(file.parent().unwrap().to_path_buf())
 }
@@ -502,7 +508,17 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
         }
         None => None,
     };
-    let draft_max = options.draft_max.unwrap_or(if model_draft.is_some() { 3 } else { 0 });
+    let is_dflash2 = model_draft
+        .as_deref()
+        .is_some_and(|dir| straydog_engine::dflash2::file_in(dir).is_some());
+    let max_drafts = if is_dflash2 { straydog_engine::dflash2::MAX_DRAFTS as u8 } else { 3 };
+    let draft_max = options.draft_max.unwrap_or(if model_draft.is_some() { max_drafts } else { 0 });
+    if draft_max > max_drafts {
+        return Err(format!(
+            "--draft-max must be at most {max_drafts}{}",
+            if is_dflash2 { "" } else { " (up to 7 with a DFlash2 drafter)" }
+        ));
+    }
     if on_demand && options.model_vision.is_some() {
         return Err(format!("the {id} bundle keeps its own vision encoder beside its shards: it takes no --mmproj"));
     }
@@ -1203,5 +1219,35 @@ stop_on_stdin = true
         let expanded = expand_short_options(["-md", "/d", "-gpu=0,1", "-dev", "1", "-sm", "layer", "-m", "x"].map(Into::into));
         assert_eq!(expanded, ["--model-draft", "/d", "--gpu=0,1", "--gpu", "1", "--split-mode", "layer", "-m", "x"]
                    .map(std::ffi::OsString::from));
+    }
+
+    #[test]
+    fn dflash2_drafter_defaults_to_seven_drafts_and_is_exposed() {
+        let model = bundle_directory(qwen("IQ3_XXS"));
+        let dflash_dir = Scratch::new("dflash2");
+        let dflash_file = dflash_dir.join(straydog_engine::dflash2::FILE_NAME);
+        std::fs::write(&dflash_file, b"").unwrap();
+        let parse = |args: &[&str]| {
+            let mut all = vec!["-m", model.to_str().unwrap()];
+            all.extend_from_slice(args);
+            let matches = command().try_get_matches_from(all).map_err(|exc| exc.to_string())?;
+            resolve(Options::from_arg_matches(&matches).map_err(|exc| exc.to_string())?)
+        };
+        // Passing either the directory or the GGUF file works and defaults draft_max to 7.
+        let by_dir = parse(&["--model-draft", dflash_dir.to_str().unwrap()]).unwrap();
+        let by_file = parse(&["--model-draft", dflash_file.to_str().unwrap()]).unwrap();
+        assert_eq!(by_dir.draft_max, 7);
+        assert_eq!(by_file.draft_max, 7);
+        assert_eq!(by_dir.model_draft, by_file.model_draft);
+        assert_eq!(parse(&["--model-draft", dflash_dir.to_str().unwrap(), "--draft-max", "5"]).unwrap().draft_max, 5);
+        assert!(parse(&["--model-draft", dflash_dir.to_str().unwrap(), "--draft-max", "8"]).is_err());
+        // With verity trees in place, exposure lists the DFlash2 GGUF file.
+        for (asset, _) in bundle::verity_pins(qwen("IQ3_XXS")).unwrap() {
+            let tree = bundle::tree_path(&by_dir.data_dir, &asset);
+            std::fs::create_dir_all(tree.parent().unwrap()).unwrap();
+            std::fs::write(tree, b"").unwrap();
+        }
+        let exposure = crate::runtime::exposure(&by_dir).unwrap();
+        assert!(exposure.files.contains(&dflash_file.canonicalize().unwrap()));
     }
 }

@@ -1065,6 +1065,142 @@ impl Group {
         Ok(true)
     }
 
+    /// Enable or update a draft's reduced vocabulary on the head device (works on both single-GPU
+    /// and 2-GPU split-head placements; used by DFlash2's shared `lm_head`).
+    pub fn draft_vocabulary_dflash2(&mut self, head: &Operand, rows: u64, tokens: &[u32], reset: bool) -> Result<bool> {
+        let last = self.backends.len() - 1;
+        self.backends[last].draft_vocabulary(head, rows, tokens, reset)?;
+        Ok(true)
+    }
+
+    /// Bitmask over the 5 DFlash2 target tap layers `[5, 15, 25, 35, 45]` owned by device `index`.
+    fn dflash2_slot_mask(&self, index: usize) -> u32 {
+        if self.parts || self.backends.len() == 1 {
+            return 0x1f;
+        }
+        let mut mask = 0u32;
+        for (slot, &layer) in crate::dflash2::TARGET_LAYERS.iter().enumerate() {
+            if self.owner(layer) == index {
+                mask |= 1u32 << slot;
+            }
+        }
+        mask
+    }
+
+    /// Allocate DFlash2 target-layer tap buffers on every device that executes a tap layer.
+    pub fn dflash2_enable_taps(&self, prefill_rows: usize) -> Result<()> {
+        let last = self.backends.len() - 1;
+        for (index, backend) in self.backends.iter().enumerate() {
+            if index == last || self.dflash2_slot_mask(index) != 0 {
+                backend.dflash2_enable_tap(prefill_rows)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Arm (or disarm with `tap_count == 0`) DFlash2 prefill tapping on every tap device.
+    pub fn dflash2_arm_prefill(&self, tap_begin: u64, tap_count: u64) -> Result<()> {
+        let last = self.backends.len() - 1;
+        for (index, backend) in self.backends.iter().enumerate() {
+            if index == last || self.dflash2_slot_mask(index) != 0 {
+                backend.dflash2_arm_prefill(tap_begin, tap_count)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Pin all 79 GPU-resident DFlash2 operands on the head device (`last`).
+    pub fn dflash2_pin(&mut self, operands: &[Operand]) -> Result<()> {
+        let last = self.backends.len() - 1;
+        self.backends[last].pin(operands)
+    }
+
+    /// Initialize DFlash2 GPU state (KV ring + scratch + validated weight pointers) on the head device.
+    pub fn dflash2_create(&mut self, operands: &[Operand]) -> Result<()> {
+        let last = self.backends.len() - 1;
+        self.backends[last].dflash2_create(operands)
+    }
+
+    /// Reset the DFlash2 sliding KV ring to empty starting at `floor_pos`.
+    pub fn dflash2_reset(&self, floor_pos: u64) -> Result<()> {
+        let last = self.backends.len() - 1;
+        self.backends[last].dflash2_reset(floor_pos)
+    }
+
+    /// Ingest `rows` (`1..=8`) committed verify-pass target features into DFlash2's sliding KV ring.
+    pub fn dflash2_ingest_verify(&self, base_pos: u64, rows: usize) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let last = self.backends.len() - 1;
+        if !self.parts && self.backends.len() > 1 {
+            for index in 0..last {
+                let mask = self.dflash2_slot_mask(index);
+                if mask != 0 {
+                    crate::gpu::dflash2_copy_tap(&self.backends[last], &self.backends[index], false, 0, 0, rows, mask)?;
+                }
+            }
+        }
+        self.backends[last].dflash2_ingest_verify(base_pos, rows)
+    }
+
+    /// For 2-GPU RDNA4 layer-parts prefill: copy device 0's half of rows `[0..(steps+1)/2)` that
+    /// overlapped `[tap_begin, tap_begin + tap_count)` into the head device's prefill tap buffer.
+    pub fn dflash2_gather_prefill_parts(
+        &self,
+        tap_begin: usize,
+        tap_count: usize,
+        batch_position: usize,
+        batch_steps: usize,
+    ) -> Result<()> {
+        if !self.parts || self.backends.len() != 2 || tap_count == 0 || batch_steps == 0 {
+            return Ok(());
+        }
+        let own0_count = batch_steps.div_ceil(2);
+        let row_lo = batch_position;
+        let row_hi = batch_position + own0_count;
+        let lo = row_lo.max(tap_begin);
+        let hi = row_hi.min(tap_begin + tap_count);
+        if lo < hi {
+            let dst_row = lo - tap_begin;
+            crate::gpu::dflash2_copy_tap(&self.backends[1], &self.backends[0], true, dst_row, dst_row, hi - lo, 0x1f)?;
+        }
+        Ok(())
+    }
+
+    /// Ingest `rows` (`1..=2048`) prefill target features into DFlash2's sliding KV ring.
+    pub fn dflash2_ingest_prefill(&self, base_pos: u64, rows: usize) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let last = self.backends.len() - 1;
+        if !self.parts && self.backends.len() > 1 {
+            for index in 0..last {
+                let mask = self.dflash2_slot_mask(index);
+                if mask != 0 {
+                    crate::gpu::dflash2_copy_tap(&self.backends[last], &self.backends[index], true, 0, 0, rows, mask)?;
+                }
+            }
+        }
+        self.backends[last].dflash2_ingest_prefill(base_pos, rows)
+    }
+
+    /// Run one DFlash2 draft pass on the head device, returning `hidden_proj` (`(block_size - 1) * 256`).
+    pub fn dflash2_draft(&self, start_pos: u64, block_size: usize, noise_embeddings: &[f32]) -> Result<Vec<f32>> {
+        let last = self.backends.len() - 1;
+        let (h_proj, _) = self.backends[last].dflash2_draft(start_pos, block_size, noise_embeddings, false)?;
+        Ok(h_proj)
+    }
+
+    /// Project the trailing `rows` normalized hidden vectors left on the head device by
+    /// [`Group::dflash2_draft`] through the shared target `lm_head` (single-GPU or split-head),
+    /// returning each row's `top` greatest `(logit, token_id)` pairs.
+    pub fn dflash2_head(&mut self, head: &Operand, rows: usize, top: usize) -> Result<Vec<Vec<(f32, u32)>>> {
+        let last = self.backends.len() - 1;
+        let split = self.pin_head(head)?;
+        self.backends[last].dflash2_head(head, rows, top, split)
+    }
+
     /// Pin dense operands, each on the device owning its layer.
     pub fn pin(&mut self, operands: &[Operand]) -> Result<()> {
         for device in 0..self.backends.len() {

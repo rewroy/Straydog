@@ -684,6 +684,7 @@ impl Model {
         if let Some(failure) = &self.layer_prefill_restore_failure { return Err(failure.clone()); }
         self.history.clear();
         self.final_hidden = None;
+        self.reset_dflash2(0)?;
         self.group.reset_state()
     }
 

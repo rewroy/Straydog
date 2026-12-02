@@ -39,7 +39,7 @@ impl Model {
         let start = self.history.len();
         let touches_image = self.set_rope(start, tokens.len())?;
         self.ensure_kv(start + tokens.len())?;
-        self.protect(start.saturating_sub(usize::from(self.speculative > 0)), start + tokens.len())?;
+        self.protect(start.saturating_sub(usize::from(self.mtp_active())), start + tokens.len())?;
         self.prefetch_ple(&self.history, tokens)?;
         let embeddings = self.rows_at(start, tokens)?;
         let previous = self.final_hidden.clone();
@@ -64,15 +64,27 @@ impl Model {
             let rows = if self.prompt_passes_overlap() { self.prefill_passes_overlapped(tokens)? } else { self.prefill_verified(tokens)? };
             // forward records the tokens below, after the MTP layer has read the prompt.
             self.history.truncate(start);
-            if self.speculative > 0 {
+            if self.mtp_active() {
                 self.mtp_prompt(tokens, &rows, previous)?;
             }
             rows
         } else if tokens.len() > 1 {
             // With another device to keep them on, the prompt's rows never leave the GPUs.
-            let stash = self.speculative > 0 && !self.deferred && self.group.mtp_stash();
-            let rows = self.resident_prefill(&embeddings, tokens, stash, logits || !self.deferred)?;
-            if self.speculative > 0 {
+            let stash = self.mtp_active() && !self.deferred && self.group.mtp_stash();
+            let (tap_begin, tap_count) = self.arm_dflash2_prefill(start, start + tokens.len())?;
+            let rows = self.resident_prefill(&embeddings, tokens, stash, logits || !self.deferred);
+            if tap_count > 0 {
+                if rows.is_ok() {
+                    if self.group.parts() {
+                        self.group.dflash2_gather_prefill_parts(tap_begin, tap_count, start, tokens.len())?;
+                    }
+                    self.finish_dflash2_prefill(tap_begin, tap_count)?;
+                } else {
+                    let _ = self.group.dflash2_arm_prefill(0, 0);
+                }
+            }
+            let rows = rows?;
+            if self.mtp_active() {
                 if self.deferred || self.group.mtp_parts() {
                     // (the MTP layer in parts reads the rows both devices kept, deferred or not)
                     self.mtp_prompt_kept(tokens, previous)?;
@@ -108,7 +120,10 @@ impl Model {
                 // Only a decode caller consumes this sample; prefill callers discard it.
                 assist_layers = Some(seconds);
             }
-            if self.speculative > 0 {
+            if self.dflash2_active() {
+                self.group.dflash2_ingest_verify(position, 1)?;
+            }
+            if self.mtp_active() {
                 // The MTP layer's pair of the row before, its token now known (the longer
                 // prompts' paths write theirs from there too).
                 self.mtp_prompt(tokens, &hidden, previous)?;
@@ -197,7 +212,7 @@ impl Model {
     /// What a state of `tokens` tokens and a `hidden`-float hidden state is made of, section by section ([`crate::prefix`]).
     pub(super) fn prefix_sections(&self, tokens: usize, hidden: usize) -> Vec<(u64, u64)> {
         let mut plan = vec![(crate::gpu::section_tag("tokens"), 4 * tokens as u64), (crate::gpu::section_tag("hidden"), 4 * hidden as u64)];
-        plan.extend(self.group.prefix_sections(tokens as u64, self.speculative > 0));
+        plan.extend(self.group.prefix_sections(tokens as u64, self.mtp_active()));
         plan
     }
 
@@ -220,7 +235,7 @@ impl Model {
     pub fn export_checkpoint(&mut self, kind: &str) -> Result<Option<Prefix>> {
         let Some(root) = self.checkpoints.get(kind) else { return Ok(None) };
         let tokens = root.tokens.len();
-        if tokens == 0 || tokens % 4 != 0 || shared(&self.history, &root.tokens) < tokens || (self.speculative > 0) != root.history.is_some() {
+        if tokens == 0 || tokens % 4 != 0 || shared(&self.history, &root.tokens) < tokens || self.mtp_active() != root.history.is_some() {
             return Ok(None);
         }
         let hidden = root.final_hidden.as_deref().unwrap_or(&[]);
@@ -410,7 +425,7 @@ impl Model {
             let rows = match last {
                 48 if !keep_rows => 0,
                 // (a batch that takes a checkpoint inside itself also keeps its row before the checkpoint: the last capture_back + 1)
-                48 => if self.speculative > 0 && !stash && !self.deferred && !self.group.mtp_parts() { steps } else { (self.capture_back as u64 + 1).min(steps) },
+                48 => if self.mtp_active() && !stash && !self.deferred && !self.group.mtp_parts() { steps } else { (self.capture_back as u64 + 1).min(steps) },
                 _ => 0,
             };
             let output = self.group.prefill_layers(first, last, None, position, steps, rows)?;
@@ -564,8 +579,13 @@ impl Model {
     /// The noted tokens' rows into the draft's vocabulary; when it is full, the history's tokens alone (the latest first).
     pub(super) fn draft_vocabulary_update(&mut self) -> Result<()> {
         let Some((pending, reset)) = self.draft_vocabulary_pending() else { return Ok(()) };
+        let dflash2 = self.weights.dflash2;
         self.with_operands(|model| Ok(vec![model.projection("output.weight")?]), |group, operands| {
-            group.draft_vocabulary(&operands[0], DRAFT_ROWS, &pending, reset)
+            if dflash2 {
+                group.draft_vocabulary_dflash2(&operands[0], DRAFT_ROWS, &pending, reset)
+            } else {
+                group.draft_vocabulary(&operands[0], DRAFT_ROWS, &pending, reset)
+            }
         })?;
         Ok(())
     }
@@ -851,7 +871,7 @@ impl Model {
     /// The layer-order bank pool: the largest layer's three routed banks (the drafter's included).
     pub(super) fn layer_bank_bytes(&self) -> Result<u64> {
         let mut bank_bytes = 0;
-        for layer in 0..48 + usize::from(self.speculative > 0) {
+        for layer in 0..48 + usize::from(self.mtp_active()) {
             let bytes = Self::host_banks(&self.weights, layer)?.iter().map(|bank| bank.len() as u64).sum::<u64>();
             bank_bytes = bank_bytes.max(bytes);
         }
@@ -1178,7 +1198,7 @@ impl Model {
         // (the pass's bank reads begin now, beside the device's preparation for it (the head lent, the slots let go, the buffers made: 55-78
         // ms of an RTX 5070 Ti PC's first request at 5.5 GiB), not after it)
         let kept = std::mem::take(&mut self.bank_pool);
-        let mut bank_reader = crate::layer_bank::Prefetch::new(&self.weights, 48 + usize::from(self.speculative > 0), self.registered.clone(), kept);
+        let mut bank_reader = crate::layer_bank::Prefetch::new(&self.weights, 48 + usize::from(self.mtp_active()), self.registered.clone(), kept);
         if let Some(reader) = &mut bank_reader { reader.start(0); }
         let preparing = Instant::now();
         let trace_prepare = crate::layer_trace::Span::new("prepare", None, position, tokens.len(), 0);
@@ -1337,7 +1357,7 @@ impl Model {
         let tail_capture = plan.last().filter(|(at, _)| self.layer_capture_possible(*at, position, end, &plan[..plan.len() - 1], segment))
             .map(|(at, kinds)| (*at, kinds.clone()));
         let checkpoints: Vec<usize> = plan.iter().map(|(at, _)| *at).filter(|at| tail_capture.as_ref().is_none_or(|(taken, _)| taken != at)).collect();
-        let layers = 48 + usize::from(self.speculative > 0);
+        let layers = 48 + usize::from(self.mtp_active());
         let mut bank_reader = bank_reader;
         let cached_before = crate::layer_bank::CACHED_LAYERS.load(std::sync::atomic::Ordering::Relaxed);
         let cached_bytes_before = crate::layer_bank::CACHED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
@@ -1381,6 +1401,7 @@ impl Model {
                 if rows_in == PassRows::Held {
                     self.group.put_layer_rows(0, rows)?;
                 }
+                let (dflash_tap_begin, dflash_tap_count) = self.arm_dflash2_prefill(begin, stop)?;
                 // Avoid a final prefill call of one row; the existing one-row path is a different API.
                 // (a captured checkpoint ends a chunk: the chunks before it are those of a segment that ended there)
                 let captured = tail_capture.as_ref().map(|(at, _)| *at).filter(|at| begin < *at && *at < stop);
@@ -1509,6 +1530,13 @@ impl Model {
                     self.metric_add("prefill_bank_staging_wait_seconds", after[2].saturating_sub(before[2]) as f64 / 1e9);
                     self.metric_add("prefill_bank_gather_seconds", after[3].saturating_sub(before[3]) as f64 / 1e9);
                 }
+                if dflash_tap_count > 0 {
+                    if layers_run.is_ok() && settled.is_ok() {
+                        self.finish_dflash2_prefill(dflash_tap_begin, dflash_tap_count)?;
+                    } else {
+                        let _ = self.group.dflash2_arm_prefill(0, 0);
+                    }
+                }
                 layers_run?;
                 settled?;
                 match rows_in {
@@ -1517,7 +1545,7 @@ impl Model {
                     PassRows::Overlapped => self.group.rows_overlap_wait()?,
                     PassRows::Host => {}
                 }
-                if self.speculative > 0 {
+                if self.mtp_active() {
                     let bank_bytes = if cfg!(feature = "prefill-observer") { Self::host_banks(&self.weights, 48)?.iter().map(|b| b.len() as u64).sum() } else { 0 };
                     let trace_bank = crate::layer_trace::Span::new("bank", Some(48), begin, stop, bank_bytes);
                     if bank_ahead {
@@ -1794,7 +1822,8 @@ impl Model {
     /// Whether a partially resident read may take both devices' layers at once (see [`Model::prefill_overlapped`]): two NVIDIA GPUs, a text prompt,
     /// no warm-up that a request may stop, no deferred pass, and STRAYDOG_PREFILL_OVERLAP not 0.
     pub(super) fn overlap_possible(&self) -> bool {
-        prefill_overlap() && self.partial && !self.group.parts() && self.group.backends.len() == 2 && self.images.is_empty()
+        prefill_overlap() && self.partial && !self.group.parts() && !self.dflash2_active()
+            && self.group.backends.len() == 2 && self.images.is_empty()
             && self.warm_stop.is_none() && !self.deferred && overlap_split_ok(self.group.split())
     }
 
@@ -1973,7 +2002,8 @@ impl Model {
     /// layers while the second finishes batch n on its own, nothing waiting on the host between
     /// (with experts split, each also helps the other's batch on its helper stream).
     pub(super) fn pipelined_prefill(&self, tokens: usize) -> Result<bool> {
-        Ok(self.images.is_empty() && self.resident && (self.speculative == 0 || self.group.keeps_mtp_rows()) && self.group.backends.len() == 2
+        Ok(self.images.is_empty() && self.resident && !self.dflash2_active()
+           && (self.speculative == 0 || self.group.keeps_mtp_rows()) && self.group.backends.len() == 2
            && tokens > self.prefill_batch_size)
     }
 }

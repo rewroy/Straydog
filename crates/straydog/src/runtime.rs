@@ -283,7 +283,14 @@ pub fn check_model(settings: &Settings) -> Result<String, String> {
         (bundle::on_demand(settings.bundle)?.resources, None)
     } else {
         let pins = bundle::bundle(settings.bundle)?;
-        (pins.resources, settings.model_draft.as_ref().map(|directory| (directory.join(&pins.drafter.name), pins.drafter)))
+        let drafter = settings.model_draft.as_ref().map(|directory| {
+            if let Some(df) = straydog_engine::dflash2::file_in(directory) {
+                (df, straydog_engine::dflash2::asset())
+            } else {
+                (directory.join(&pins.drafter.name), pins.drafter)
+            }
+        });
+        (pins.resources, drafter)
     };
     for asset in &resources {
         sized(&settings.model.join(&asset.name), asset)?;
@@ -340,7 +347,8 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
         files.push(path);
     }
     if let (Some(drafter), true) = (&settings.model_draft, settings.draft_max > 0) {
-        files.push(drafter.join(&pins.drafter.name));
+        let path = straydog_engine::dflash2::file_in(drafter).unwrap_or_else(|| drafter.join(&pins.drafter.name));
+        files.push(path);
         directories.push(drafter.clone());
     }
     if let Some(vision) = &settings.model_vision {
@@ -482,11 +490,22 @@ pub fn ready_summary(ready: &Value) -> String {
         (Some(rows), Some(from)) if rows > 0 => format!(", up to {rows} rows from a read of {from} new tokens"),
         _ => placement["prefill_wide_note"].as_str().map_or_else(String::new, |note| format!(" ({note})")),
     };
+    let spec_label = if drafts > 0 {
+        let kind = ready["speculation"]
+            .as_array()
+            .and_then(|list| list.first())
+            .and_then(|item| item["kind"].as_str())
+            .unwrap_or("mtp");
+        let name = if kind == "dflash2" { "DFlash2" } else { "MTP" };
+        format!("{name} {drafts}")
+    } else {
+        "no speculation".into()
+    };
     format!(
         "Straydog ready: {}{engram}, context {}, {residency}, {}, K/V in {}, prefill batch {}{wide}{note}; {devices} using {:.1} of {:.1} GiB",
         ready["quantization"].as_str().unwrap_or("-"),
         ready["context"],
-        if drafts > 0 { format!("MTP {drafts}") } else { "no speculation".into() },
+        spec_label,
         if placement["host_kv"] == true { "host memory" } else { "VRAM" },
         placement["prefill_batch_size"],
         gib(&gpu["allocated_bytes"]),

@@ -192,6 +192,21 @@ pub const PINNED_GGUF_BYTES: Option<u64> = Some(760_351_456);
 pub const PINNED_GGUF_SHA256: Option<&str> =
     Some("4b1e8b371b47703ee9b6a92ef4c308b17b3ff1d1106573bff3ce1c6c07b73b22");
 
+/// Pinned [`crate::bundle::Asset`] metadata for the converted Q8_0 DFlash2 GGUF.
+pub fn asset() -> crate::bundle::Asset {
+    crate::bundle::Asset {
+        name: FILE_NAME.to_string(),
+        bytes: PINNED_GGUF_BYTES.unwrap_or(0),
+        sha256: PINNED_GGUF_SHA256.unwrap_or("").to_string(),
+    }
+}
+
+/// Returns the DFlash2 GGUF path inside `dir` when present.
+pub fn file_in(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let path = dir.join(FILE_NAME);
+    path.is_file().then_some(path)
+}
+
 /// Host-side rank-256 bilinear candidate selector over the BF16 predecessor/successor
 /// codebooks (`[VOCABULARY, SELECTOR_RANK]`, little-endian BF16).
 pub struct CandidateSelector<'a> {

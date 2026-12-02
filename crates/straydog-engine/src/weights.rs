@@ -112,6 +112,8 @@ pub struct Weights {
     pub resources: HashMap<String, Vec<u8>>,
     /// Whether the pinned MTP drafter is authenticated and in use.
     pub drafter: bool,
+    /// Whether the Qwen3.8 DFlash2 block-diffusion drafter is authenticated and in use.
+    pub dflash2: bool,
     drafter_names: HashSet<String>,
     /// Per file: its asset name, handle, mapping, pinned chunk digests and signature.
     assets: Vec<String>,
@@ -283,6 +285,7 @@ impl Weights {
             integer_arrays: BTreeMap::new(),
             resources: HashMap::new(),
             drafter: false,
+            dflash2: false,
             drafter_names: HashSet::new(),
             assets: Vec::new(),
             files: Vec::new(),
@@ -323,13 +326,43 @@ impl Weights {
             Some((_, path)) if index == shards - 1 => path.clone(),
             _ => root.join(&asset.name),
         }).collect();
-        if let Some(directory) = drafter {
-            let directory = absolute_directory(directory)?;
-            opened.extend(open_pinned(&directory, std::slice::from_ref(&pins.drafter), "drafter", progress)?);
-            paths.push(directory.join(&pins.drafter.name));
+        let mut drafter_asset: Option<(Asset, bool)> = None;
+        if let Some(target) = drafter {
+            let target = absolute_directory(target)?;
+            let dflash_file = if target.is_file()
+                && target.file_name().and_then(|n| n.to_str()) == Some(crate::dflash2::FILE_NAME)
+            {
+                Some(target.clone())
+            } else {
+                let candidate = target.join(crate::dflash2::FILE_NAME);
+                candidate.is_file().then_some(candidate)
+            };
+            if let Some(dflash_path) = dflash_file {
+                let bytes = crate::dflash2::PINNED_GGUF_BYTES
+                    .ok_or_else(|| error("Straydog DFlash2 GGUF size is not pinned"))?;
+                let sha256 = crate::dflash2::PINNED_GGUF_SHA256
+                    .ok_or_else(|| error("Straydog DFlash2 GGUF digest is not pinned"))?;
+                let asset = Asset { name: crate::dflash2::FILE_NAME.into(), bytes, sha256: sha256.into() };
+                let dir = dflash_path.parent().ok_or_else(|| error("Straydog DFlash2 path has no parent"))?;
+                opened.extend(open_pinned(dir, std::slice::from_ref(&asset), "drafter", progress)?);
+                paths.push(dflash_path);
+                drafter_asset = Some((asset, true));
+            } else {
+                let dir = if target.is_file() {
+                    target.parent().ok_or_else(|| error("Straydog drafter path has no parent"))?.to_path_buf()
+                } else {
+                    target
+                };
+                opened.extend(open_pinned(&dir, std::slice::from_ref(&pins.drafter), "drafter", progress)?);
+                paths.push(dir.join(&pins.drafter.name));
+                drafter_asset = Some((pins.drafter.clone(), false));
+            }
         }
         // Each header's chunk is read and hashed on a thread of its own.
-        let assets: Vec<&Asset> = files.iter().chain([&pins.drafter]).collect();
+        let mut assets: Vec<&Asset> = files.iter().collect();
+        if let Some((asset, _)) = &drafter_asset {
+            assets.push(asset);
+        }
         let headers: Vec<Result<straydog_gguf::ModelHeader, String>> = std::thread::scope(|scope| {
             let threads: Vec<_> = opened.iter().zip(&assets)
                 .map(|(((file, _), pieces), asset)| scope.spawn(move || header(file, &asset.name, &pieces[0])))
@@ -339,7 +372,8 @@ impl Weights {
         for (index, (((file, pieces), header), asset)) in opened.into_iter().zip(headers).zip(assets).enumerate() {
             let header = header?;
             if index == shards {
-                weights.add_drafter(asset, &paths[index], file, pieces, header)?;
+                let is_dflash2 = drafter_asset.as_ref().is_some_and(|&(_, flag)| flag);
+                weights.add_drafter(asset, &paths[index], file, pieces, header, is_dflash2)?;
                 continue;
             }
             // (an engram file is a file of one: its table alone, where the last shard's was)
@@ -509,11 +543,15 @@ impl Weights {
     }
 
     fn add_drafter(&mut self, pin: &Asset, path: &Path, file: (File, Signature), pieces: Vec<String>,
-                   header: straydog_gguf::ModelHeader) -> Result<(), String> {
+                   header: straydog_gguf::ModelHeader, is_dflash2: bool) -> Result<(), String> {
         let names: HashSet<String> = header.tensors.iter().map(|tensor| tensor.name.clone()).collect();
-        let expected: HashSet<String> = DRAFTER_TENSORS.iter().map(|name| name.to_string()).collect();
-        if header.shard_count != 1 || header.architecture != "qwen4exp" || names != expected {
-            return Err(error("Straydog drafter layout mismatch"));
+        if is_dflash2 {
+            crate::dflash2::validate_header(&header)?;
+        } else {
+            let expected: HashSet<String> = DRAFTER_TENSORS.iter().map(|name| name.to_string()).collect();
+            if header.shard_count != 1 || header.architecture != "qwen4exp" || names != expected {
+                return Err(error("Straydog drafter layout mismatch"));
+            }
         }
         if names.iter().any(|name| self.tensors.contains_key(name)) {
             return Err(error("duplicate tensor across Straydog drafter and model"));
@@ -521,13 +559,23 @@ impl Weights {
         self.add_tensors(self.files.len(), &header.tensors)?;
         self.map(&pin.name, path, file, pieces)?;
         self.drafter_names = names;
-        self.drafter = true;
+        if is_dflash2 {
+            self.dflash2 = true;
+        } else {
+            self.drafter = true;
+        }
         Ok(())
+    }
+
+    /// Whether any drafter (MTP or DFlash2) is authenticated and in use.
+    pub fn has_drafter(&self) -> bool {
+        self.drafter || self.dflash2
     }
 
     /// Stop using the drafter (it does not fit this placement); it stays mapped.
     pub fn drop_drafter(&mut self) {
         self.drafter = false;
+        self.dflash2 = false;
     }
 
     /// Decoder layers to place: the 48 model layers, and the MTP layer when drafting.
@@ -578,7 +626,7 @@ impl Weights {
 
     /// The files to read, in order: the shards, and the drafter's while it is in use.
     pub(crate) fn files_to_read(&self) -> Vec<(&str, &File, &[u8], &[String])> {
-        let count = if self.drafter || self.drafter_names.is_empty() { self.files.len() } else { self.files.len() - 1 };
+        let count = if self.has_drafter() || self.drafter_names.is_empty() { self.files.len() } else { self.files.len() - 1 };
         (0..count)
             .map(|index| (self.assets[index].as_str(), &self.files[index], &self.maps[index][..],
                           self.chunk_digests[index].as_slice()))
@@ -895,7 +943,15 @@ impl Weights {
     fn device_tensors(&self) -> impl Iterator<Item = (&String, &Tensor)> {
         self.order
             .iter()
-            .filter(|name| !matches!(name.as_str(), "token_embd.weight" | "per_layer_token_embd.weight"))
+            .filter(|name| {
+                !matches!(
+                    name.as_str(),
+                    "token_embd.weight"
+                        | "per_layer_token_embd.weight"
+                        | "dflash.selector.predecessor_codebook"
+                        | "dflash.selector.successor_codebook"
+                )
+            })
             .map(|name| (name, &self.tensors[name]))
     }
 
