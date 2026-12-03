@@ -127,57 +127,39 @@ __global__ void __launch_bounds__(hc_partial_rows * 32) hc_decode_partial(Matrix
     }
 }
 
-// Three or four tokens: sixteen rows of one stream a block of 256 threads, two a wave, the stream's x * norm of the V tokens
-// staged in LDS once and its mean squares taken once (as the first 256 threads of hc_decode_partial take them); each unit's
-// staged values are read once for both of a wave's rows. 8-row blocks had read x and the norm from global memory for every row
-// (a 4-row pass 0.35 ms longer at 20K and 60K). Each row's products and sums are hc_decode_partial's.
+// Three to eight tokens (single launch): 16 rows per block (2 rows per wave, 80/84 blocks total),
+// tiling K=2560 into 3 chunks of 1024, 1024, 512 floats (128, 128, 64 units).
+// LDS is exactly V*1024*4 bytes (12-16 KiB at V=3..4 -> 4 blocks/WGP; <=32 KiB at V=5..8 -> 2 blocks/WGP on RDNA4);
+// reduce reuses scaled after the chunks. RMSnorm squares accumulate in the exact same stride-1024 order as
+// hc_decode_partial while staging x * norm (single read of x instead of two), and Q8_0 down weights issue
+// both rows' loads in flight before decoding.
 template<int down_kind, int inject_kind, int V>
-__global__ void __launch_bounds__(256) hc_decode_partial_pairs(Matrix down, Matrix inject, bool has_inject, const float* x,
-                                                               const float* norm, float* partial, float* inverse) { SD_KERNEL_ACQUIRE;
+__global__ void __launch_bounds__(256) hc_decode_partial_wide(Matrix down, Matrix inject, bool has_inject, const float* x,
+                                                              const float* norm, float* partial, float* inverse) { SD_KERNEL_ACQUIRE;
     const size_t stream = blockIdx.y, wave = threadIdx.x / 32, lane = threadIdx.x % 32;
-    __shared__ float reduce[V][8];
-    __shared__ __align__(16) float scaled[V][2560];
+    __shared__ __align__(16) float scaled[V][1024];
     const float* ns = norm + stream * 2560;
-    #pragma unroll
-    for (int v = 0; v < V; ++v) {
-        const float* xs = x + v * 10240 + stream * 2560;
-        float squares = 0;
-        for (size_t c = threadIdx.x * 4; c < 2560; c += 1024) {
-            const float4 a = gemv_load4(xs + c), p = gemv_load4(ns + c);
-            *reinterpret_cast<float4*>(&scaled[v][c]) = make_float4(a.x * p.x, a.y * p.y, a.z * p.z, a.w * p.w);
-            squares += (a.x * a.x + a.y * a.y) + (a.z * a.z + a.w * a.w);
-        }
-        for (unsigned offset = 16; offset; offset /= 2) squares += __shfl_xor(squares, offset, 32);
-        if (lane == 0) reduce[v][wave] = squares;
-    }
-    __syncthreads();
-    float scale[V];
-    #pragma unroll
-    for (int v = 0; v < V; ++v) {
-        float total = 0;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) total += reduce[v][i];
-        scale[v] = 1.0f / sqrtf(total / 2560.0f + 1e-6f);
-        if (blockIdx.x == 0 && threadIdx.x == 0) inverse[v * hc_decode_scratch + stream] = scale[v];
-    }
     const size_t first = size_t(blockIdx.x) * 16 + wave * 2, rows = 320 + (has_inject ? 4 : 0);
-    if (first >= rows) return;
+    const bool active = first < rows;
     const bool two = first + 1 < rows;
-    const uint8_t* data[2];
-    bool injection[2];
-    #pragma unroll
-    for (int r = 0; r < 2; ++r) {
-        const size_t row = std::min(first + r, rows - 1);
-        injection[r] = row >= 320;
-        const Matrix& m = injection[r] ? inject : down;
-        data[r] = m.data + (injection[r] ? row - 320 : row) * m.row_bytes;
+    const uint8_t* data[2] = {nullptr, nullptr};
+    bool injection[2] = {false, false};
+    if (active) {
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const size_t row = std::min(first + r, rows - 1);
+            injection[r] = row >= 320;
+            const Matrix& m = injection[r] ? inject : down;
+            data[r] = m.data + (injection[r] ? row - 320 : row) * m.row_bytes;
+        }
     }
+    float sq[V] = {};
     float sum[2][V] = {};
-    auto accumulate = [&](size_t unit, const float (&w)[2][8]) {
+    auto accumulate = [&](size_t u_local, const float (&w)[2][8]) {
         #pragma unroll
         for (int v = 0; v < V; ++v) {
-            const float4 a = *reinterpret_cast<const float4*>(&scaled[v][unit * 8]);
-            const float4 b = *reinterpret_cast<const float4*>(&scaled[v][unit * 8 + 4]);
+            const float4 a = *reinterpret_cast<const float4*>(&scaled[v][u_local * 8]);
+            const float4 b = *reinterpret_cast<const float4*>(&scaled[v][u_local * 8 + 4]);
             #pragma unroll
             for (int r = 0; r < 2; ++r) {
                 float total = sum[r][v];
@@ -189,64 +171,60 @@ __global__ void __launch_bounds__(256) hc_decode_partial_pairs(Matrix down, Matr
             }
         }
     };
-    // (a wave's rows are both the injection's or both down's)
-    if (down_kind == 8 && !injection[0]) {
-        // (the wave's twenty weight reads in flight at once, their bytes held until used: a unit at a time, a 4-row pass
-        // was 0.15 ms longer; hc_decode_partial's ten so lost 0.3 ms at two rows)
-        HcRaw8 raw[2][10];
-        #pragma unroll
-        for (int k = 0; k < 10; ++k)
-            #pragma unroll
-            for (int r = 0; r < 2; ++r) raw[r][k] = hc_raw8(data[r], stream * 320 + lane + 32 * k);
-        #pragma unroll
-        for (int k = 0; k < 10; ++k) {
-            float w[2][8];
-            #pragma unroll
-            for (int r = 0; r < 2; ++r) hc_q8_unit(raw[r][k].scale, raw[r][k].quants, w[r]);
-            accumulate(lane + 32 * k, w);
-        }
-    } else {
-        for (size_t unit = lane; unit < 320; unit += 32) {
-            float w[2][8];
-            #pragma unroll
-            for (int r = 0; r < 2; ++r) {
-                if (injection[r]) hc_load8<inject_kind>(data[r], stream * 320 + unit, w[r]);
-                else hc_load8<down_kind>(data[r], stream * 320 + unit, w[r]);
-            }
-            accumulate(unit, w);
-        }
-    }
-    #pragma unroll
-    for (int r = 0; r < 2; ++r)
-        #pragma unroll
-        for (int v = 0; v < V; ++v) {
-            float total = sum[r][v];
-            for (unsigned offset = 16; offset; offset /= 2) total += __shfl_xor(total, offset, 32);
-            if (lane == 0 && (r == 0 || two)) partial[v * hc_decode_scratch + stream * 324 + first + r] = total * scale[v];
-        }
-}
-
-// Five to eight tokens (single launch, no 4-row split): tile K=2560 into 5 chunks of 512 floats (64 units = 2*32).
-// LDS is V*512*4 bytes (<=16 KiB at V=8, vs 41 KiB at V=4), 8 rows per block (1 row per wave) keeps VGPRs low (0 spill),
-// and each unit is visited in exact ascending order (lane + 32*k) for bitwise-identical F32 accumulation while reading
-// down weights once across all V tokens instead of twice.
-template<int down_kind, int inject_kind, int V>
-__global__ void __launch_bounds__(256) hc_decode_partial_wide(Matrix down, Matrix inject, bool has_inject, const float* x,
-                                                              const float* norm, float* partial, float* inverse) { SD_KERNEL_ACQUIRE;
-    const size_t stream = blockIdx.y, wave = threadIdx.x / 32, lane = threadIdx.x % 32;
-    __shared__ float reduce[V][8];
-    __shared__ __align__(16) float scaled[V][512];
-    const float* ns = norm + stream * 2560;
     #pragma unroll 1
-    for (int v = 0; v < V; ++v) {
-        const float* xs = x + v * 10240 + stream * 2560;
-        float squares = 0;
-        for (size_t c = threadIdx.x * 4; c < 2560; c += 1024) {
-            const float4 a = gemv_load4(xs + c);
-            squares += (a.x * a.x + a.y * a.y) + (a.z * a.z + a.w * a.w);
+    for (size_t ch = 0; ch < 3; ++ch) {
+        const size_t base = ch * 1024;
+        const size_t c = size_t(threadIdx.x) * 4;
+        if (ch < 2 || threadIdx.x < 128) {
+            const float4 p = gemv_load4(ns + base + c);
+            #pragma unroll
+            for (int v = 0; v < V; ++v) {
+                const float4 a = gemv_load4(x + v * 10240 + stream * 2560 + base + c);
+                *reinterpret_cast<float4*>(&scaled[v][c]) = make_float4(a.x * p.x, a.y * p.y, a.z * p.z, a.w * p.w);
+                sq[v] += (a.x * a.x + a.y * a.y) + (a.z * a.z + a.w * a.w);
+            }
         }
+        __syncthreads();
+        if (active) {
+            const size_t unit_base = ch * 128;
+            const size_t steps = ch < 2 ? 4 : 2;
+            if (down_kind == 8 && !injection[0]) {
+                #pragma unroll 1
+                for (size_t step = 0; step < steps; ++step) {
+                    const size_t u_local = lane + step * 32;
+                    const size_t unit = unit_base + u_local;
+                    HcRaw8 raw[2];
+                    #pragma unroll
+                    for (int r = 0; r < 2; ++r) raw[r] = hc_raw8(data[r], stream * 320 + unit);
+                    float w[2][8];
+                    #pragma unroll
+                    for (int r = 0; r < 2; ++r) hc_q8_unit(raw[r].scale, raw[r].quants, w[r]);
+                    accumulate(u_local, w);
+                }
+            } else {
+                #pragma unroll 1
+                for (size_t step = 0; step < steps; ++step) {
+                    const size_t u_local = lane + step * 32;
+                    const size_t unit = unit_base + u_local;
+                    float w[2][8];
+                    #pragma unroll
+                    for (int r = 0; r < 2; ++r) {
+                        if (injection[r]) hc_load8<inject_kind>(data[r], stream * 320 + unit, w[r]);
+                        else hc_load8<down_kind>(data[r], stream * 320 + unit, w[r]);
+                    }
+                    accumulate(u_local, w);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    // Reuse scaled[0] (now dead) for the 8-wave RMS reduction so LDS stays <= 32 KiB at V=8.
+    float* reduce = &scaled[0][0];
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        float squares = sq[v];
         for (unsigned offset = 16; offset; offset /= 2) squares += __shfl_xor(squares, offset, 32);
-        if (lane == 0) reduce[v][wave] = squares;
+        if (lane == 0) reduce[v * 8 + wave] = squares;
     }
     __syncthreads();
     float scale[V];
@@ -254,58 +232,19 @@ __global__ void __launch_bounds__(256) hc_decode_partial_wide(Matrix down, Matri
     for (int v = 0; v < V; ++v) {
         float total = 0;
         #pragma unroll
-        for (int i = 0; i < 8; ++i) total += reduce[v][i];
+        for (int i = 0; i < 8; ++i) total += reduce[v * 8 + i];
         scale[v] = 1.0f / sqrtf(total / 2560.0f + 1e-6f);
         if (blockIdx.x == 0 && threadIdx.x == 0) inverse[v * hc_decode_scratch + stream] = scale[v];
     }
-    const size_t row = size_t(blockIdx.x) * 8 + wave, rows = 320 + (has_inject ? 4 : 0);
-    const bool active = row < rows;
-    const bool injection = row >= 320;
-    const Matrix& m = injection ? inject : down;
-    const uint8_t* data = active ? m.data + (injection ? row - 320 : row) * m.row_bytes : nullptr;
-    float sum[V] = {};
-    #pragma unroll 1
-    for (size_t ch = 0; ch < 5; ++ch) {
-        const size_t base = ch * 512;
-        if (threadIdx.x < 128) {
-            const size_t c = threadIdx.x * 4;
-            const float4 p = gemv_load4(ns + base + c);
-            #pragma unroll
-            for (int v = 0; v < V; ++v) {
-                const float4 a = gemv_load4(x + v * 10240 + stream * 2560 + base + c);
-                *reinterpret_cast<float4*>(&scaled[v][c]) = make_float4(a.x * p.x, a.y * p.y, a.z * p.z, a.w * p.w);
-            }
-        }
-        __syncthreads();
-        if (active) {
-            #pragma unroll
-            for (size_t step = 0; step < 2; ++step) {
-                const size_t u_local = lane + step * 32;
-                const size_t unit = ch * 64 + u_local;
-                float w[8];
-                if (injection) hc_load8<inject_kind>(data, stream * 320 + unit, w);
-                else hc_load8<down_kind>(data, stream * 320 + unit, w);
-                #pragma unroll
-                for (int v = 0; v < V; ++v) {
-                    const float4 a = *reinterpret_cast<const float4*>(&scaled[v][u_local * 8]);
-                    const float4 b = *reinterpret_cast<const float4*>(&scaled[v][u_local * 8 + 4]);
-                    float total = sum[v];
-                    total = fmaf(w[0], a.x, total); total = fmaf(w[1], a.y, total);
-                    total = fmaf(w[2], a.z, total); total = fmaf(w[3], a.w, total);
-                    total = fmaf(w[4], b.x, total); total = fmaf(w[5], b.y, total);
-                    total = fmaf(w[6], b.z, total); total = fmaf(w[7], b.w, total);
-                    sum[v] = total;
-                }
-            }
-        }
-        __syncthreads();
-    }
     if (!active) return;
     #pragma unroll
-    for (int v = 0; v < V; ++v) {
-        float total = sum[v];
-        for (unsigned offset = 16; offset; offset /= 2) total += __shfl_xor(total, offset, 32);
-        if (lane == 0) partial[v * hc_decode_scratch + stream * 324 + row] = total * scale[v];
+    for (int r = 0; r < 2; ++r) {
+        #pragma unroll
+        for (int v = 0; v < V; ++v) {
+            float total = sum[r][v];
+            for (unsigned offset = 16; offset; offset /= 2) total += __shfl_xor(total, offset, 32);
+            if (lane == 0 && (r == 0 || two)) partial[v * hc_decode_scratch + stream * 324 + first + r] = total * scale[v];
+        }
     }
 }
 
@@ -318,74 +257,13 @@ __device__ __forceinline__ bool hc_copy_block(const HcCopy& copy) {
         copy.to[i] = copy.from[i];
     return true;
 }
-// Three or four tokens: hc_decode_finish with four columns a wave (32 a block, 80 blocks), so the activated low-rank vector is
-// rebuilt by a quarter as many blocks (at four tokens its partial sums, read by every block, are more bytes than the up rows).
+// Three to eight tokens: hc_decode_finish with two columns a wave (16 a block, 160 blocks), balancing low-rank rebuild
+// overhead against 64-CU wave quantization tail. Non-unrolled column and unit loops keep VGPRs low (59-109, 0 spill).
 // Each column's products and sums are hc_decode_finish's.
 template<int up_kind, int V>
 __global__ void __launch_bounds__(256) hc_decode_finish_columns(Matrix up, bool has_inject, const float* partial, const float* inverse,
                                                                 const float* x, const float* norm, float* output, size_t output_stride,
                                                                 HcCopy copy) { SD_KERNEL_ACQUIRE;
-    if (copy.count && hc_copy_block(copy)) return;
-    __shared__ float low[V][320];
-    #pragma unroll
-    for (int v = 0; v < V; ++v) {
-        const float* own = partial + v * hc_decode_scratch;
-        for (size_t i = threadIdx.x; i < 320; i += 256) {
-            const float value = ((own[i] + own[324 + i]) + (own[648 + i] + own[972 + i])) / 4.0f;
-            low[v][i] = value * hc_sigmoid(value);
-        }
-    }
-    __syncthreads();
-    const size_t wave = threadIdx.x / 32, lane = threadIdx.x % 32, stream = lane / 8, sub = lane % 8;
-    if (has_inject && blockIdx.x == 0 && threadIdx.x < 4) {
-        const size_t k = 320 + threadIdx.x;
-        #pragma unroll
-        for (int v = 0; v < V; ++v) {
-            const float* own = partial + v * hc_decode_scratch;
-            const float value = (own[k] + own[324 + k]) + (own[648 + k] + own[972 + k]);
-            output[v * output_stride + 2560 + threadIdx.x] = 2.0f * hc_sigmoid(value / 4.0f);
-        }
-    }
-    float inverses[V];
-    #pragma unroll
-    for (int v = 0; v < V; ++v) inverses[v] = inverse[v * hc_decode_scratch + stream];
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const size_t column = size_t(blockIdx.x) * 32 + wave * 4 + j, row = stream * 2560 + column;
-        const uint8_t* data = up.data + row * up.row_bytes;
-        float dot[V] = {};
-        #pragma unroll
-        for (size_t i = 0; i < 5; ++i) {
-            const size_t unit = sub + 8 * i;
-            float w[8];
-            hc_load8<up_kind>(data, unit, w);
-            #pragma unroll
-            for (int v = 0; v < V; ++v) {
-                const float4 a = *reinterpret_cast<const float4*>(low[v] + unit * 8), b = *reinterpret_cast<const float4*>(low[v] + unit * 8 + 4);
-                float total = dot[v];
-                total = fmaf(w[0], a.x, total); total = fmaf(w[1], a.y, total); total = fmaf(w[2], a.z, total); total = fmaf(w[3], a.w, total);
-                total = fmaf(w[4], b.x, total); total = fmaf(w[5], b.y, total); total = fmaf(w[6], b.z, total); total = fmaf(w[7], b.w, total);
-                dot[v] = total;
-            }
-        }
-        #pragma unroll
-        for (int v = 0; v < V; ++v) {
-            float total = dot[v];
-            for (unsigned offset = 4; offset; offset /= 2) total += __shfl_xor(total, offset, 32);
-            float value = hc_sigmoid(total) * (x[v * 10240 + row] * inverses[v] * norm[row]);
-            value += __shfl_xor(value, 8, 32);
-            value += __shfl_xor(value, 16, 32);
-            if (lane == 0) output[v * output_stride + column] = value / 4.0f;
-        }
-    }
-}
-
-// Five to eight tokens (single launch): 2 columns per wave (160 blocks x 256 threads), non-unrolled outer loop keeps
-// VGPRs low (~64-80, 0 spill) while reading `up` weights once across all V tokens instead of twice.
-template<int up_kind, int V>
-__global__ void __launch_bounds__(256) hc_decode_finish_wide(Matrix up, bool has_inject, const float* partial, const float* inverse,
-                                                             const float* x, const float* norm, float* output, size_t output_stride,
-                                                             HcCopy copy) { SD_KERNEL_ACQUIRE;
     if (copy.count && hc_copy_block(copy)) return;
     __shared__ float low[V][320];
     #pragma unroll 1
@@ -442,7 +320,6 @@ __global__ void __launch_bounds__(256) hc_decode_finish_wide(Matrix up, bool has
     }
 }
 
-
 template<int up_kind, int V>
 __global__ void hc_decode_finish(Matrix up, bool has_inject, const float* partial, const float* inverse,
                                  const float* x, const float* norm, float* output, size_t output_stride, HcCopy copy = {}) { SD_KERNEL_ACQUIRE;
@@ -472,25 +349,46 @@ __global__ void hc_decode_finish(Matrix up, bool has_inject, const float* partia
     const size_t row = stream * 2560 + column;
     const uint8_t* data = up.data + row * up.row_bytes;
     float dot[V] = {};
-    #pragma unroll
-    for (size_t i = 0; i < 5; ++i) {
-        const size_t unit = sub + 8 * i;
-        float w[8];
-        hc_load8<up_kind>(data, unit, w);
+    if constexpr (up_kind == 8) {
+        HcRaw8 raw[5];
         #pragma unroll
-        for (int v = 0; v < V; ++v) {
-            const float4 a = *reinterpret_cast<const float4*>(low[v] + unit * 8), b = *reinterpret_cast<const float4*>(low[v] + unit * 8 + 4);
-            float total = dot[v];
-            total = fmaf(w[0], a.x, total); total = fmaf(w[1], a.y, total); total = fmaf(w[2], a.z, total); total = fmaf(w[3], a.w, total);
-            total = fmaf(w[4], b.x, total); total = fmaf(w[5], b.y, total); total = fmaf(w[6], b.z, total); total = fmaf(w[7], b.w, total);
-            dot[v] = total;
+        for (size_t i = 0; i < 5; ++i) raw[i] = hc_raw8(data, sub + 8 * i);
+        #pragma unroll
+        for (size_t i = 0; i < 5; ++i) {
+            const size_t unit = sub + 8 * i;
+            float w[8];
+            hc_q8_unit(raw[i].scale, raw[i].quants, w);
+            #pragma unroll
+            for (int v = 0; v < V; ++v) {
+                const float4 a = *reinterpret_cast<const float4*>(low[v] + unit * 8), b = *reinterpret_cast<const float4*>(low[v] + unit * 8 + 4);
+                float total = dot[v];
+                total = fmaf(w[0], a.x, total); total = fmaf(w[1], a.y, total); total = fmaf(w[2], a.z, total); total = fmaf(w[3], a.w, total);
+                total = fmaf(w[4], b.x, total); total = fmaf(w[5], b.y, total); total = fmaf(w[6], b.z, total); total = fmaf(w[7], b.w, total);
+                dot[v] = total;
+            }
+        }
+    } else {
+        #pragma unroll
+        for (size_t i = 0; i < 5; ++i) {
+            const size_t unit = sub + 8 * i;
+            float w[8];
+            hc_load8<up_kind>(data, unit, w);
+            #pragma unroll
+            for (int v = 0; v < V; ++v) {
+                const float4 a = *reinterpret_cast<const float4*>(low[v] + unit * 8), b = *reinterpret_cast<const float4*>(low[v] + unit * 8 + 4);
+                float total = dot[v];
+                total = fmaf(w[0], a.x, total); total = fmaf(w[1], a.y, total); total = fmaf(w[2], a.z, total); total = fmaf(w[3], a.w, total);
+                total = fmaf(w[4], b.x, total); total = fmaf(w[5], b.y, total); total = fmaf(w[6], b.z, total); total = fmaf(w[7], b.w, total);
+                dot[v] = total;
+            }
         }
     }
+    const float nr = norm[row];
     #pragma unroll
     for (int v = 0; v < V; ++v) {
         float total = dot[v];
         for (unsigned offset = 4; offset; offset /= 2) total += __shfl_xor(total, offset, 32);
-        float value = hc_sigmoid(total) * (x[v * 10240 + row] * inverse[v * hc_decode_scratch + stream] * norm[row]);
+        float value = hc_sigmoid(total) * (x[v * 10240 + row] * inverse[v * hc_decode_scratch + stream] * nr);
         value += __shfl_xor(value, 8, 32);
         value += __shfl_xor(value, 16, 32);
         if (lane == 0) output[v * output_stride + column] = value / 4.0f;
@@ -501,20 +399,12 @@ __global__ void hc_decode_finish(Matrix up, bool has_inject, const float* partia
 template<int down_kind, int V>
 void hc_decode_stage_one(Device& d, const Matrix& down, const Matrix& inject, bool has_inject,
                          const float* x, const float* norm, float* partial, float* inverse) {
-    if constexpr (V >= 5) {
-        const dim3 grid(has_inject ? 41 : 40, 4);
+    if constexpr (V >= 3) {
+        const dim3 grid(has_inject ? 21 : 20, 4);
         switch (has_inject ? inject.kind : down_kind) {
             case 0: hc_decode_partial_wide<down_kind, 0, V><<<grid, 256, 0, d.stream>>>(down, inject, has_inject, x, norm, partial, inverse); break;
             case 1: hc_decode_partial_wide<down_kind, 1, V><<<grid, 256, 0, d.stream>>>(down, inject, has_inject, x, norm, partial, inverse); break;
             default: hc_decode_partial_wide<down_kind, 30, V><<<grid, 256, 0, d.stream>>>(down, inject, has_inject, x, norm, partial, inverse); break;
-        }
-        return;
-    } else if constexpr (V >= 3) {
-        const dim3 grid(has_inject ? 21 : 20, 4);
-        switch (has_inject ? inject.kind : down_kind) {
-            case 0: hc_decode_partial_pairs<down_kind, 0, V><<<grid, 256, 0, d.stream>>>(down, inject, has_inject, x, norm, partial, inverse); break;
-            case 1: hc_decode_partial_pairs<down_kind, 1, V><<<grid, 256, 0, d.stream>>>(down, inject, has_inject, x, norm, partial, inverse); break;
-            default: hc_decode_partial_pairs<down_kind, 30, V><<<grid, 256, 0, d.stream>>>(down, inject, has_inject, x, norm, partial, inverse); break;
         }
         return;
     } else {
@@ -531,8 +421,8 @@ template<int V>
 void hc_decode_vectors(Device& d, const Matrix* matrices, bool has_inject, const float* x, float* scratch, float* output,
                        size_t output_stride, const HcCopy& copy) {
     const unsigned copy_blocks = copy.count ? 4 : 0;
-    HcCopy own = copy, own_mid = copy, own_wide = copy;
-    own.first_block = 80; own_mid.first_block = 160; own_wide.first_block = 320;
+    HcCopy own = copy, own_wide = copy;
+    own.first_block = 160; own_wide.first_block = 320;
     const Matrix& down = matrices[1];
     const Matrix& up = matrices[2];
     const Matrix inject = has_inject ? matrices[3] : matrices[1];
@@ -545,21 +435,12 @@ void hc_decode_vectors(Device& d, const Matrix* matrices, bool has_inject, const
         case 8: hc_decode_stage_one<8, V>(d, down, inject, has_inject, x, norm, partial, inverse); break;
         default: hc_decode_stage_one<30, V>(d, down, inject, has_inject, x, norm, partial, inverse); break;
     }
-    if constexpr (V >= 5) {
+    if constexpr (V >= 3) {
         switch (up.kind) {
-            case 0: hc_decode_finish_wide<0, V><<<160 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own_mid); break;
-            case 1: hc_decode_finish_wide<1, V><<<160 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own_mid); break;
-            case 8: hc_decode_finish_wide<8, V><<<160 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own_mid); break;
-            default: hc_decode_finish_wide<30, V><<<160 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own_mid); break;
-        }
-        check(hipGetLastError());
-        return;
-    } else if constexpr (V >= 3) {
-        switch (up.kind) {
-            case 0: hc_decode_finish_columns<0, V><<<80 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own); break;
-            case 1: hc_decode_finish_columns<1, V><<<80 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own); break;
-            case 8: hc_decode_finish_columns<8, V><<<80 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own); break;
-            default: hc_decode_finish_columns<30, V><<<80 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own); break;
+            case 0: hc_decode_finish_columns<0, V><<<160 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own); break;
+            case 1: hc_decode_finish_columns<1, V><<<160 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own); break;
+            case 8: hc_decode_finish_columns<8, V><<<160 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own); break;
+            default: hc_decode_finish_columns<30, V><<<160 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own); break;
         }
         check(hipGetLastError());
         return;
