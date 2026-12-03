@@ -16,11 +16,15 @@ const LONGEST: usize = 32;
 /// A match of this many tokens (the policy's widest) is verified without asking a drafter.
 pub const LONG_MATCH: usize = 8;
 
-/// The sequence's tokens and, for every three in a row, where they last ended and where before.
+/// How many recent positions each 3-gram keeps so common delimiters do not evict earlier long matches.
+const HISTORY_SLOTS: usize = 8;
+
+/// The sequence's tokens and, for every three in a row, the latest [`HISTORY_SLOTS`] positions
+/// where they ended (newest first; 0 means empty since a 3-gram ends at index >= 2).
 #[derive(Default)]
 pub struct Ngrams {
     tokens: Vec<u32>,
-    ends: HashMap<u64, (u32, Option<u32>)>,
+    ends: HashMap<u64, [u32; HISTORY_SLOTS]>,
 }
 
 fn key(three: &[u32]) -> u64 {
@@ -46,8 +50,17 @@ impl Ngrams {
         let end = self.tokens.len();
         if end >= SHORTEST {
             let at = (end - 1) as u32;
-            self.ends.entry(key(&self.tokens[end - SHORTEST..])).and_modify(|(last, before)| *before = Some(std::mem::replace(last, at)))
-                .or_insert((at, None));
+            self.ends
+                .entry(key(&self.tokens[end - SHORTEST..]))
+                .and_modify(|slots| {
+                    slots.copy_within(0..HISTORY_SLOTS - 1, 1);
+                    slots[0] = at;
+                })
+                .or_insert_with(|| {
+                    let mut slots = [0u32; HISTORY_SLOTS];
+                    slots[0] = at;
+                    slots
+                });
         }
     }
 
@@ -67,24 +80,50 @@ impl Ngrams {
         self.extend(&tokens[..keep]);
     }
 
-    /// The tokens that followed the latest earlier occurrence of the sequence's last tokens (at
-    /// most `most`), and how many tokens that occurrence matched; none below three.
+    /// The tokens that followed the longest earlier occurrence (breaking ties in favor of the
+    /// latest) of the sequence's last tokens (at most `most`), and how many tokens that occurrence
+    /// matched; none below three.
     pub fn propose(&self, most: usize) -> (Vec<u32>, usize) {
         let end = self.tokens.len();
         if most == 0 || end < SHORTEST + 1 {
             return (Vec::new(), 0);
         }
-        let Some(&(last, before)) = self.ends.get(&key(&self.tokens[end - SHORTEST..])) else { return (Vec::new(), 0) };
-        // (the latest end is the sequence's own unless a later push moved it)
-        let earlier = if last as usize == end - 1 { before } else { Some(last) };
-        let Some(earlier) = earlier.map(|at| at as usize) else { return (Vec::new(), 0) };
-        let matched = (0..LONGEST.min(earlier + 1)).take_while(|&back| self.tokens[earlier - back] == self.tokens[end - 1 - back]).count();
-        if matched < SHORTEST {
+        let Some(slots) = self.ends.get(&key(&self.tokens[end - SHORTEST..])) else {
             return (Vec::new(), 0);
+        };
+        let current = end - 1;
+        let mut best_earlier: Option<usize> = None;
+        let mut best_matched = 0usize;
+        for &at in slots {
+            if at == 0 {
+                break;
+            }
+            let earlier = at as usize;
+            if earlier >= current {
+                continue;
+            }
+            let matched = (0..LONGEST.min(earlier + 1))
+                .take_while(|&back| self.tokens[earlier - back] == self.tokens[current - back])
+                .count();
+            if matched > best_matched {
+                best_matched = matched;
+                best_earlier = Some(earlier);
+                if matched == LONGEST {
+                    break;
+                }
+            }
         }
+        let Some(earlier) = best_earlier.filter(|_| best_matched >= SHORTEST) else {
+            return (Vec::new(), 0);
+        };
         // (an image's positions hold ids past the vocabulary, which only that position's rows give meaning: a copy stops before one)
-        let drafts = self.tokens[earlier + 1..].iter().take(most).take_while(|&&token| token < IMAGE_TOKEN).copied().collect();
-        (drafts, matched)
+        let drafts = self.tokens[earlier + 1..]
+            .iter()
+            .take(most)
+            .take_while(|&&token| token < IMAGE_TOKEN)
+            .copied()
+            .collect();
+        (drafts, best_matched)
     }
 }
 
@@ -161,6 +200,18 @@ mod tests {
         // the latest earlier occurrence wins
         ngrams.extend(&[7, 2, 3, 4]);
         assert_eq!(ngrams.propose(1), (vec![7], 3));
+    }
+
+    #[test]
+    fn longest_earlier_match_beats_recent_short_collisions() {
+        let mut ngrams = Ngrams::new();
+        // Long context ending in [10, 11, 12] followed by [99, 98, 97]
+        ngrams.extend(&[1, 2, 3, 4, 5, 10, 11, 12, 99, 98, 97]);
+        // Three later short collisions of [10, 11, 12] with different prefixes
+        ngrams.extend(&[20, 10, 11, 12, 30, 21, 10, 11, 12, 31, 22, 10, 11, 12, 32]);
+        // Now repeat the long prefix ending in [10, 11, 12]: must pick the 8-token match!
+        ngrams.extend(&[1, 2, 3, 4, 5, 10, 11, 12]);
+        assert_eq!(ngrams.propose(3), (vec![99, 98, 97], 8));
     }
 
     #[test]
