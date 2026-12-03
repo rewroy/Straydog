@@ -22,60 +22,94 @@ namespace sdgpu {
 struct QwenExpertPart {
     const float* outputs; const float* probabilities; const int32_t* selected; const MoeGroup* groups; bool shared;
 };
-template<bool experts, int ROWS = 4>
-__global__ void __launch_bounds__(1024) qwen_part_sum(const float* part, QwenExpertPart moe, uint32_t steps, float* hidden,
-                                                       const float* mixed, size_t mixed_stride, uint32_t* state, uint32_t* peer_flag,
-                                                       float* peer_inbox, const float* inbox, size_t capacity, uint64_t timeout) { SD_KERNEL_ACQUIRE;
-    const uint32_t count = steps * 2560, next = state[0] + 1;
-    const size_t slot = size_t(next & 1) * capacity;
-    constexpr uint32_t values = ROWS * 2560 / 1024;
-    __shared__ bool held[ROWS][10];
+// Vectorized 2-rank all-reduce + residual stream update for 1..8 decode/verify rows (2560 = 640 float4s per row).
+// Single row (multi == false): 1 block x 640 threads (1 float4/thread, zero grid-barrier atomic).
+// Multiple rows (multi == true): 2*steps blocks x 320 threads (1 float4/thread, up to 16 CUs in parallel).
+// Uses 64-bit system-scope PCIe transfers (link_send64 / link_load64) and relaxed spin polling (peer_flag_load).
+template<bool experts, bool multi>
+__global__ void __launch_bounds__(multi ? 320 : 640) qwen_part_sum(const float* part, QwenExpertPart moe, uint32_t steps, float* hidden,
+                                                                   const float* mixed, size_t mixed_stride, uint32_t* state, uint32_t* peer_flag,
+                                                                   float* peer_inbox, const float* inbox, size_t capacity, uint64_t timeout) { SD_KERNEL_ACQUIRE;
+    __shared__ uint32_t sent;
+    __shared__ bool held[10];
+    __shared__ float prob[11];
+    const uint32_t token = multi ? (blockIdx.x >> 1) : 0u;
+    const uint32_t col4 = multi ? ((blockIdx.x & 1u) * 320u + threadIdx.x) : threadIdx.x;
+    const uint32_t col = col4 * 4u;
+    if (!threadIdx.x) sent = state[0] + 1;
     if constexpr (experts) {
-        if (threadIdx.x < steps * 10) held[threadIdx.x / 10][threadIdx.x % 10] = moe.groups[moe.selected[threadIdx.x]].weights[2].data != nullptr;
-        __syncthreads();
-    }
-    // (ten values a thread a pass of four rows)
-    float own[values];
-    #pragma unroll
-    for (uint32_t k = 0; k < values; ++k) {
-        const uint32_t i = threadIdx.x + k * 1024;
-        if (i >= count) break;
-        if constexpr (experts) {
-            // moe_own_partial's sum in route order, then the shared expert's (moe_part_partial's)
-            const uint32_t token = i / 2560, column = i % 2560;
-            float sum = 0;
-            for (size_t route = 0; route < 10; ++route)
-                if (held[token][route])
-                    sum += moe.probabilities[token * 11 + route] * moe_route_output(moe.outputs, steps, false, token, route)[column];
-            if (moe.shared) sum += moe.probabilities[token * 11 + 10] * moe.outputs[(token * 11 + 10) * 2560 + column];
-            own[k] = sum;
-        } else {
-            own[k] = part[i];
+        if (threadIdx.x < 10) {
+            held[threadIdx.x] = moe.groups[moe.selected[token * 10 + threadIdx.x]].weights[2].data != nullptr;
+            prob[threadIdx.x] = moe.probabilities[token * 11 + threadIdx.x];
+        } else if (threadIdx.x == 10) {
+            prob[10] = moe.probabilities[token * 11 + 10];
         }
-        link_send(peer_inbox + slot + i, own[k]);
     }
+    __syncthreads();
+    const uint32_t next = sent;
+    const size_t slot = size_t(next & 1) * capacity;
+    const uint32_t idx = token * 2560u + col;
+    float4 own;
+    if constexpr (experts) {
+        own = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        #pragma unroll
+        for (size_t route = 0; route < 10; ++route) {
+            if (held[route]) {
+                const float p = prob[route];
+                const float4 v = *reinterpret_cast<const float4*>(moe_route_output(moe.outputs, steps, false, token, route) + col);
+                own.x += p * v.x; own.y += p * v.y; own.z += p * v.z; own.w += p * v.w;
+            }
+        }
+        if (moe.shared) {
+            const float p = prob[10];
+            const float4 v = *reinterpret_cast<const float4*>(moe.outputs + (token * 11 + 10) * 2560 + col);
+            own.x += p * v.x; own.y += p * v.y; own.z += p * v.z; own.w += p * v.w;
+        }
+    } else {
+        own = *reinterpret_cast<const float4*>(part + idx);
+    }
+    uint64_t lo, hi;
+    memcpy(&lo, &own.x, 8);
+    memcpy(&hi, &own.z, 8);
+    link_send64(peer_inbox + slot + idx, lo);
+    link_send64(peer_inbox + slot + idx + 2, hi);
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     if (!threadIdx.x) {
-        state[0] = next;
-        __threadfence_system();
-        peer_store(peer_flag, next);
+        if constexpr (multi) {
+            if (atomicAdd(state + 3, 1u) == gridDim.x - 1) {
+                state[3] = 0;
+                state[0] = next;
+                __threadfence_system();
+                peer_store(peer_flag, next);
+            }
+        } else {
+            state[0] = next;
+            __threadfence_system();
+            peer_store(peer_flag, next);
+        }
         const uint64_t start = peer_clock();
-        while (int32_t(peer_load(state + 1) - next) < 0) {
+        while (int32_t(peer_flag_load(state + 1) - next) < 0) {
             if (peer_clock() - start > timeout) { state[2] = next; break; }
             __builtin_amdgcn_s_sleep(1);
         }
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     }
     __syncthreads();
+    const uint64_t rlo = link_load64(inbox + slot + idx);
+    const uint64_t rhi = link_load64(inbox + slot + idx + 2);
+    float4 theirs;
+    memcpy(&theirs.x, &rlo, 8);
+    memcpy(&theirs.z, &rhi, 8);
+    const float4 total = make_float4(own.x + theirs.x, own.y + theirs.y, own.z + theirs.z, own.w + theirs.w);
+    const float* mix = mixed + token * mixed_stride + 2560;
     #pragma unroll
-    for (uint32_t k = 0; k < values; ++k) {
-        const uint32_t i = threadIdx.x + k * 1024;
-        if (i >= count) break;
-        const uint32_t token = i / 2560, column = i % 2560;
-        const float total = own[k] + link_load(inbox + slot + i);
-        const float* mix = mixed + token * mixed_stride + 2560;
-        #pragma unroll
-        for (uint32_t stream = 0; stream < 4; ++stream) hidden[token * 10240 + stream * 2560 + column] += mix[stream] * total;
+    for (uint32_t stream = 0; stream < 4; ++stream) {
+        float4* dst = reinterpret_cast<float4*>(hidden + token * 10240 + stream * 2560 + col);
+        float4 h = *dst;
+        const float m = mix[stream];
+        h.x += m * total.x; h.y += m * total.y; h.z += m * total.z; h.w += m * total.w;
+        *dst = h;
     }
 }
 #endif
@@ -240,10 +274,10 @@ void qwen_sum_rows(Device& d, const float* part, size_t steps, float* hidden, co
         throw std::runtime_error("invalid Straydog part sum");
 #if defined(__HIPCC__)
     const QwenExpertPart experts = part ? QwenExpertPart{} : QwenExpertPart{moe->outputs, moe->probabilities, moe->selected, moe->groups, moe->plan->shared};
-    #define SD_PART_SUM(HOLDS, ROWS) qwen_part_sum<HOLDS, ROWS><<<1, 1024, 0, d.stream>>>(part, experts, uint32_t(steps), hidden, mixed, mixed_stride, link.state, \
+    #define SD_PART_SUM(HOLDS, MULTI, GRID, BLOCK) qwen_part_sum<HOLDS, MULTI><<<GRID, BLOCK, 0, d.stream>>>(part, experts, uint32_t(steps), hidden, mixed, mixed_stride, link.state, \
         link.peer_flag, link.peer_inbox, link.inbox, link.capacity, d.await_timeout)
-    if (steps <= 4) { if (part) SD_PART_SUM(false, 4); else SD_PART_SUM(true, 4); }
-    else { if (part) SD_PART_SUM(false, 8); else SD_PART_SUM(true, 8); }
+    if (steps == 1) { if (part) SD_PART_SUM(false, false, 1, 640); else SD_PART_SUM(true, false, 1, 640); }
+    else { if (part) SD_PART_SUM(false, true, unsigned(steps * 2), 320); else SD_PART_SUM(true, true, unsigned(steps * 2), 320); }
     #undef SD_PART_SUM
     check(hipGetLastError());
 #else

@@ -116,7 +116,7 @@ __global__ void resident_expert_gemv(const MoeGroup* groups,const int32_t* selec
 // rows are compiled, and the shared expert's down rows of a light format, so the kernel keeps few registers (the kernel of
 // every format took 186 VGPRs, eight waves a SIMD) and a gate or up row takes more lanes (its 80 units walked by 8 lanes at
 // 10 each, not 4 at 20). The shared expert's gate and up go beside it (resident_expert_launch); their Q8 units here took 204.
-#define SD_EXPERT_ROUTED_FORMATS(X) X(12) X(13) X(14) X(18) X(20) X(21) X(22) X(23) X(42)
+#define SD_EXPERT_ROUTED_FORMATS(X) X(12) X(13) X(14) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(42)
 #define SD_EXPERT_SHARED_DOWN(X) X(8) X(20)
 #define SD_EXPERT_LISTED(format) format,
 template<int routed>
@@ -224,7 +224,7 @@ void resident_expert_launch(Device& d,const ResidentMoe& plan,const MoeGroup* gr
     // format; the shared gate and up (on the Q8 GEMV: Device::q8_wide) on a stream of their own beside it, joined after.
     const int routed=weights[down ? 2 : 0].kind;
     const auto in=[](int kind,std::initializer_list<int> kinds) { return std::find(kinds.begin(),kinds.end(),kind)!=kinds.end(); };
-    bool kind=in(routed,{12,13,14,18,20,21,22,23,42}) && (down || weights[1].kind==routed) && (!down || !with_shared ||
+    bool kind=in(routed,{12,13,14,16,17,18,20,21,22,23,42}) && (down || weights[1].kind==routed) && (!down || !with_shared ||
               in(weights[shared+2].kind,{8,20})) && (down || (d.q8_wide && d.rdna4));
     size_t waves=0;
     for (size_t r=0;r<roles;++r) {

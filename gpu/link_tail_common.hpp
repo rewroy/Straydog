@@ -29,6 +29,15 @@ __device__ __forceinline__ void link_send(float* at, float value) {
 #endif
 }
 
+// Eight bytes of a part into the other device's inbox (two floats per PCIe write).
+__device__ __forceinline__ void link_send64(void* at, uint64_t value) {
+#if defined(__HIPCC__)
+    __hip_atomic_store(static_cast<uint64_t*>(at), value, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    *static_cast<volatile uint64_t*>(at) = value;
+#endif
+}
+
 // Without out, the tail only sends: the last block raises the other's flag (a part link's sum,
 // below, whose consumer adds the parts).
 struct LinkTail {

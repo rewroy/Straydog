@@ -226,6 +226,89 @@ __global__ void __launch_bounds__(256) hc_decode_partial_pairs(Matrix down, Matr
         }
 }
 
+// Five to eight tokens (single launch, no 4-row split): tile K=2560 into 5 chunks of 512 floats (64 units = 2*32).
+// LDS is V*512*4 bytes (<=16 KiB at V=8, vs 41 KiB at V=4), 8 rows per block (1 row per wave) keeps VGPRs low (0 spill),
+// and each unit is visited in exact ascending order (lane + 32*k) for bitwise-identical F32 accumulation while reading
+// down weights once across all V tokens instead of twice.
+template<int down_kind, int inject_kind, int V>
+__global__ void __launch_bounds__(256) hc_decode_partial_wide(Matrix down, Matrix inject, bool has_inject, const float* x,
+                                                              const float* norm, float* partial, float* inverse) { SD_KERNEL_ACQUIRE;
+    const size_t stream = blockIdx.y, wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+    __shared__ float reduce[V][8];
+    __shared__ __align__(16) float scaled[V][512];
+    const float* ns = norm + stream * 2560;
+    #pragma unroll 1
+    for (int v = 0; v < V; ++v) {
+        const float* xs = x + v * 10240 + stream * 2560;
+        float squares = 0;
+        for (size_t c = threadIdx.x * 4; c < 2560; c += 1024) {
+            const float4 a = gemv_load4(xs + c);
+            squares += (a.x * a.x + a.y * a.y) + (a.z * a.z + a.w * a.w);
+        }
+        for (unsigned offset = 16; offset; offset /= 2) squares += __shfl_xor(squares, offset, 32);
+        if (lane == 0) reduce[v][wave] = squares;
+    }
+    __syncthreads();
+    float scale[V];
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        float total = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) total += reduce[v][i];
+        scale[v] = 1.0f / sqrtf(total / 2560.0f + 1e-6f);
+        if (blockIdx.x == 0 && threadIdx.x == 0) inverse[v * hc_decode_scratch + stream] = scale[v];
+    }
+    const size_t row = size_t(blockIdx.x) * 8 + wave, rows = 320 + (has_inject ? 4 : 0);
+    const bool active = row < rows;
+    const bool injection = row >= 320;
+    const Matrix& m = injection ? inject : down;
+    const uint8_t* data = active ? m.data + (injection ? row - 320 : row) * m.row_bytes : nullptr;
+    float sum[V] = {};
+    #pragma unroll 1
+    for (size_t ch = 0; ch < 5; ++ch) {
+        const size_t base = ch * 512;
+        if (threadIdx.x < 128) {
+            const size_t c = threadIdx.x * 4;
+            const float4 p = gemv_load4(ns + base + c);
+            #pragma unroll
+            for (int v = 0; v < V; ++v) {
+                const float4 a = gemv_load4(x + v * 10240 + stream * 2560 + base + c);
+                *reinterpret_cast<float4*>(&scaled[v][c]) = make_float4(a.x * p.x, a.y * p.y, a.z * p.z, a.w * p.w);
+            }
+        }
+        __syncthreads();
+        if (active) {
+            #pragma unroll
+            for (size_t step = 0; step < 2; ++step) {
+                const size_t u_local = lane + step * 32;
+                const size_t unit = ch * 64 + u_local;
+                float w[8];
+                if (injection) hc_load8<inject_kind>(data, stream * 320 + unit, w);
+                else hc_load8<down_kind>(data, stream * 320 + unit, w);
+                #pragma unroll
+                for (int v = 0; v < V; ++v) {
+                    const float4 a = *reinterpret_cast<const float4*>(&scaled[v][u_local * 8]);
+                    const float4 b = *reinterpret_cast<const float4*>(&scaled[v][u_local * 8 + 4]);
+                    float total = sum[v];
+                    total = fmaf(w[0], a.x, total); total = fmaf(w[1], a.y, total);
+                    total = fmaf(w[2], a.z, total); total = fmaf(w[3], a.w, total);
+                    total = fmaf(w[4], b.x, total); total = fmaf(w[5], b.y, total);
+                    total = fmaf(w[6], b.z, total); total = fmaf(w[7], b.w, total);
+                    sum[v] = total;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (!active) return;
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        float total = sum[v];
+        for (unsigned offset = 16; offset; offset /= 2) total += __shfl_xor(total, offset, 32);
+        if (lane == 0) partial[v * hc_decode_scratch + stream * 324 + row] = total * scale[v];
+    }
+}
+
 // A copy that rides in a HyperConnection's second launch (blocks from `first_block` on): a DeltaNet layer's convolution history
 // into the scratch its tokens read (gdn_history_snapshot's copy, a launch a layer less). count 0: none.
 struct HcCopy { const float4* from = nullptr; float4* to = nullptr; uint32_t count = 0, first_block = 0; };
@@ -297,6 +380,68 @@ __global__ void __launch_bounds__(256) hc_decode_finish_columns(Matrix up, bool 
     }
 }
 
+// Five to eight tokens (single launch): 2 columns per wave (160 blocks x 256 threads), non-unrolled outer loop keeps
+// VGPRs low (~64-80, 0 spill) while reading `up` weights once across all V tokens instead of twice.
+template<int up_kind, int V>
+__global__ void __launch_bounds__(256) hc_decode_finish_wide(Matrix up, bool has_inject, const float* partial, const float* inverse,
+                                                             const float* x, const float* norm, float* output, size_t output_stride,
+                                                             HcCopy copy) { SD_KERNEL_ACQUIRE;
+    if (copy.count && hc_copy_block(copy)) return;
+    __shared__ float low[V][320];
+    #pragma unroll 1
+    for (int v = 0; v < V; ++v) {
+        const float* own = partial + v * hc_decode_scratch;
+        for (size_t i = threadIdx.x; i < 320; i += 256) {
+            const float value = ((own[i] + own[324 + i]) + (own[648 + i] + own[972 + i])) / 4.0f;
+            low[v][i] = value * hc_sigmoid(value);
+        }
+    }
+    __syncthreads();
+    const size_t wave = threadIdx.x / 32, lane = threadIdx.x % 32, stream = lane / 8, sub = lane % 8;
+    if (has_inject && blockIdx.x == 0 && threadIdx.x < 4) {
+        const size_t k = 320 + threadIdx.x;
+        #pragma unroll 1
+        for (int v = 0; v < V; ++v) {
+            const float* own = partial + v * hc_decode_scratch;
+            const float value = (own[k] + own[324 + k]) + (own[648 + k] + own[972 + k]);
+            output[v * output_stride + 2560 + threadIdx.x] = 2.0f * hc_sigmoid(value / 4.0f);
+        }
+    }
+    float inverses[V];
+    #pragma unroll
+    for (int v = 0; v < V; ++v) inverses[v] = inverse[v * hc_decode_scratch + stream];
+    #pragma unroll 1
+    for (int j = 0; j < 2; ++j) {
+        const size_t column = size_t(blockIdx.x) * 16 + wave * 2 + j, row = stream * 2560 + column;
+        const uint8_t* data = up.data + row * up.row_bytes;
+        float dot[V] = {};
+        #pragma unroll 1
+        for (size_t i = 0; i < 5; ++i) {
+            const size_t unit = sub + 8 * i;
+            float w[8];
+            hc_load8<up_kind>(data, unit, w);
+            #pragma unroll
+            for (int v = 0; v < V; ++v) {
+                const float4 a = *reinterpret_cast<const float4*>(low[v] + unit * 8), b = *reinterpret_cast<const float4*>(low[v] + unit * 8 + 4);
+                float total = dot[v];
+                total = fmaf(w[0], a.x, total); total = fmaf(w[1], a.y, total); total = fmaf(w[2], a.z, total); total = fmaf(w[3], a.w, total);
+                total = fmaf(w[4], b.x, total); total = fmaf(w[5], b.y, total); total = fmaf(w[6], b.z, total); total = fmaf(w[7], b.w, total);
+                dot[v] = total;
+            }
+        }
+        const float nr = norm[row];
+        #pragma unroll 1
+        for (int v = 0; v < V; ++v) {
+            float total = dot[v];
+            for (unsigned offset = 4; offset; offset /= 2) total += __shfl_xor(total, offset, 32);
+            float value = hc_sigmoid(total) * (x[v * 10240 + row] * inverses[v] * nr);
+            value += __shfl_xor(value, 8, 32);
+            value += __shfl_xor(value, 16, 32);
+            if (lane == 0) output[v * output_stride + column] = value / 4.0f;
+        }
+    }
+}
+
 
 template<int up_kind, int V>
 __global__ void hc_decode_finish(Matrix up, bool has_inject, const float* partial, const float* inverse,
@@ -356,7 +501,15 @@ __global__ void hc_decode_finish(Matrix up, bool has_inject, const float* partia
 template<int down_kind, int V>
 void hc_decode_stage_one(Device& d, const Matrix& down, const Matrix& inject, bool has_inject,
                          const float* x, const float* norm, float* partial, float* inverse) {
-    if (V >= 3) {
+    if constexpr (V >= 5) {
+        const dim3 grid(has_inject ? 41 : 40, 4);
+        switch (has_inject ? inject.kind : down_kind) {
+            case 0: hc_decode_partial_wide<down_kind, 0, V><<<grid, 256, 0, d.stream>>>(down, inject, has_inject, x, norm, partial, inverse); break;
+            case 1: hc_decode_partial_wide<down_kind, 1, V><<<grid, 256, 0, d.stream>>>(down, inject, has_inject, x, norm, partial, inverse); break;
+            default: hc_decode_partial_wide<down_kind, 30, V><<<grid, 256, 0, d.stream>>>(down, inject, has_inject, x, norm, partial, inverse); break;
+        }
+        return;
+    } else if constexpr (V >= 3) {
         const dim3 grid(has_inject ? 21 : 20, 4);
         switch (has_inject ? inject.kind : down_kind) {
             case 0: hc_decode_partial_pairs<down_kind, 0, V><<<grid, 256, 0, d.stream>>>(down, inject, has_inject, x, norm, partial, inverse); break;
@@ -364,21 +517,22 @@ void hc_decode_stage_one(Device& d, const Matrix& down, const Matrix& inject, bo
             default: hc_decode_partial_pairs<down_kind, 30, V><<<grid, 256, 0, d.stream>>>(down, inject, has_inject, x, norm, partial, inverse); break;
         }
         return;
-    }
-    const dim3 grid((320 + (has_inject ? 4 : 0) + hc_partial_rows - 1) / hc_partial_rows, 4);
-    constexpr unsigned threads = hc_partial_rows * 32;
-    switch (has_inject ? inject.kind : down_kind) {
-        case 0: hc_decode_partial<down_kind, 0, V><<<grid, threads, 0, d.stream>>>(down, inject, has_inject, x, norm, partial, inverse); break;
-        case 1: hc_decode_partial<down_kind, 1, V><<<grid, threads, 0, d.stream>>>(down, inject, has_inject, x, norm, partial, inverse); break;
-        default: hc_decode_partial<down_kind, 30, V><<<grid, threads, 0, d.stream>>>(down, inject, has_inject, x, norm, partial, inverse); break;
+    } else {
+        const dim3 grid((320 + (has_inject ? 4 : 0) + hc_partial_rows - 1) / hc_partial_rows, 4);
+        constexpr unsigned threads = hc_partial_rows * 32;
+        switch (has_inject ? inject.kind : down_kind) {
+            case 0: hc_decode_partial<down_kind, 0, V><<<grid, threads, 0, d.stream>>>(down, inject, has_inject, x, norm, partial, inverse); break;
+            case 1: hc_decode_partial<down_kind, 1, V><<<grid, threads, 0, d.stream>>>(down, inject, has_inject, x, norm, partial, inverse); break;
+            default: hc_decode_partial<down_kind, 30, V><<<grid, threads, 0, d.stream>>>(down, inject, has_inject, x, norm, partial, inverse); break;
+        }
     }
 }
 template<int V>
 void hc_decode_vectors(Device& d, const Matrix* matrices, bool has_inject, const float* x, float* scratch, float* output,
                        size_t output_stride, const HcCopy& copy) {
     const unsigned copy_blocks = copy.count ? 4 : 0;
-    HcCopy own = copy, own_wide = copy;
-    own.first_block = 80; own_wide.first_block = 320;
+    HcCopy own = copy, own_mid = copy, own_wide = copy;
+    own.first_block = 80; own_mid.first_block = 160; own_wide.first_block = 320;
     const Matrix& down = matrices[1];
     const Matrix& up = matrices[2];
     const Matrix inject = has_inject ? matrices[3] : matrices[1];
@@ -391,7 +545,16 @@ void hc_decode_vectors(Device& d, const Matrix* matrices, bool has_inject, const
         case 8: hc_decode_stage_one<8, V>(d, down, inject, has_inject, x, norm, partial, inverse); break;
         default: hc_decode_stage_one<30, V>(d, down, inject, has_inject, x, norm, partial, inverse); break;
     }
-    if (V >= 3) {
+    if constexpr (V >= 5) {
+        switch (up.kind) {
+            case 0: hc_decode_finish_wide<0, V><<<160 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own_mid); break;
+            case 1: hc_decode_finish_wide<1, V><<<160 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own_mid); break;
+            case 8: hc_decode_finish_wide<8, V><<<160 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own_mid); break;
+            default: hc_decode_finish_wide<30, V><<<160 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own_mid); break;
+        }
+        check(hipGetLastError());
+        return;
+    } else if constexpr (V >= 3) {
         switch (up.kind) {
             case 0: hc_decode_finish_columns<0, V><<<80 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own); break;
             case 1: hc_decode_finish_columns<1, V><<<80 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own); break;
@@ -400,14 +563,15 @@ void hc_decode_vectors(Device& d, const Matrix* matrices, bool has_inject, const
         }
         check(hipGetLastError());
         return;
+    } else {
+        switch (up.kind) {
+            case 0: hc_decode_finish<0, V><<<320 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own_wide); break;
+            case 1: hc_decode_finish<1, V><<<320 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own_wide); break;
+            case 8: hc_decode_finish<8, V><<<320 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own_wide); break;
+            default: hc_decode_finish<30, V><<<320 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own_wide); break;
+        }
+        check(hipGetLastError());
     }
-    switch (up.kind) {
-        case 0: hc_decode_finish<0, V><<<320 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own_wide); break;
-        case 1: hc_decode_finish<1, V><<<320 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own_wide); break;
-        case 8: hc_decode_finish<8, V><<<320 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own_wide); break;
-        default: hc_decode_finish<30, V><<<320 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own_wide); break;
-    }
-    check(hipGetLastError());
 }
 // x holds `vectors` rows of 10240; output rows are output_stride apart (2560 mixed + 4 injection).
 void hc_decode(Device& d, const Matrix* matrices, bool has_inject, const float* x, float* scratch, float* output,
@@ -417,13 +581,10 @@ void hc_decode(Device& d, const Matrix* matrices, bool has_inject, const float* 
         case 2: hc_decode_vectors<2>(d, matrices, has_inject, x, scratch, output, output_stride, copy); break;
         case 3: hc_decode_vectors<3>(d, matrices, has_inject, x, scratch, output, output_stride, copy); break;
         case 4: hc_decode_vectors<4>(d, matrices, has_inject, x, scratch, output, output_stride, copy); break;
-        case 5: case 6: case 7: case 8:
-            // Two launches, each row's sums as ever. One launch of stage two took 6 ms more a pass at eight rows (two launches of
-            // stage one, whose stream's staged rows of seven are past a block's 64 KiB of LDS, the same: 27.3 ms to 33.4), and stage
-            // one of five or six in one launch saved nothing.
-            hc_decode_vectors<4>(d, matrices, has_inject, x, scratch, output, output_stride, copy);
-            hc_decode(d, matrices, has_inject, x + 4 * 10240, scratch + 4 * hc_decode_scratch, output + 4 * output_stride, vectors - 4, output_stride);
-            break;
+        case 5: hc_decode_vectors<5>(d, matrices, has_inject, x, scratch, output, output_stride, copy); break;
+        case 6: hc_decode_vectors<6>(d, matrices, has_inject, x, scratch, output, output_stride, copy); break;
+        case 7: hc_decode_vectors<7>(d, matrices, has_inject, x, scratch, output, output_stride, copy); break;
+        case 8: hc_decode_vectors<8>(d, matrices, has_inject, x, scratch, output, output_stride, copy); break;
         default: throw std::runtime_error("invalid Straydog HyperConnection vector count");
     }
 }
