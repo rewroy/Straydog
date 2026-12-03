@@ -1,0 +1,907 @@
+//! Layer registration, decode/prefill execution, verification windows, and draft/output heads.
+
+use std::ffi::{c_int, c_void};
+use straydog_gpu::ffi;
+use super::*;
+
+impl Backend {
+    pub(super) fn moe_workspace(&mut self, helper: bool) -> Result<(Entry, u64)> {
+        if helper && self.expert_parallel {
+            let workspace = self.state_entry("@moe:helper")?;
+            return Ok((workspace, (workspace.rows - 65536) / MOE_ROW));
+        }
+        let workspace = match self.states.get("@moe:workspace") {
+            Some(entry) => *entry,
+            None => self.state("@moe:workspace", 1024 * MOE_ROW + 65536, 1, false)?,
+        };
+        // (the experts' chunk of a batch wider than that: its workspace holds the other stages' rows too)
+        Ok((workspace, self.prefill_capacity.min(MOE_CHUNK_ROWS)))
+    }
+
+    /// Pin three packed expert banks (or, under expert parallelism, experts [first, first +
+    /// count) of them) with the router and shared expert, and create the layer's native plan.
+    /// `helper` registers the part this device evaluates for a layer its peer owns: without
+    /// the shared expert, whose three matrices are only described.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_resident_moe(&mut self, prefix: &str, operands: &[Operand], experts: u64, first: u64, count: u64,
+                                 shared: bool, helper: bool) -> Result<()> {
+        let shapes = [(count * 640, 2560), (count * 640, 2560), (count * 2560, 640), (640, 2560), (640, 2560),
+                      (2560, 640), (experts, 2560), (1, 2560)];
+        let plans = if helper { &self.helper_plans } else { &self.plans };
+        // (a layer part's experts have no helper: every other one holds the shared expert)
+        if !(10..=512).contains(&experts) || operands.len() != 8 || plans.contains_key(prefix)
+            || count == 0 || first + count > experts || (helper == shared && (helper || self.parts == 1))
+            || operands.iter().zip(shapes).any(|(operand, shape)| (operand.rows, operand.cols) != shape)
+        {
+            return Err("invalid Straydog resident MoE geometry".into());
+        }
+        let (workspace, capacity) = self.moe_workspace(helper)?;
+        let mut pointers = Vec::with_capacity(8);
+        let mut kinds = Vec::with_capacity(8);
+        for (index, operand) in operands.iter().enumerate() {
+            if !shared && (3..6).contains(&index) {
+                pointers.push(std::ptr::null_mut());
+                kinds.push(operand.kind as c_int);
+            } else {
+                let entry = self.prepare(operand)?;
+                self.resident.insert(operand.key.clone());
+                pointers.push(entry.pointer);
+                kinds.push(entry.kind);
+            }
+        }
+        // SAFETY: eight operand pointers and kinds on this device; the workspace is this device's.
+        let plan = pointer(unsafe {
+            if first == 0 && count == experts && shared {
+                ffi::sd_resident_moe_create(self.handle, pointers.as_ptr(), kinds.as_ptr(), experts,
+                                            workspace.pointer, capacity)
+            } else {
+                ffi::sd_resident_moe_part(self.handle, pointers.as_ptr(), kinds.as_ptr(), experts, first, count,
+                                          c_int::from(shared), workspace.pointer, capacity)
+            }
+        })?;
+        if helper {
+            let layer: u64 = prefix.split('.').nth(1).and_then(|layer| layer.parse().ok()).ok_or("invalid prefix")?;
+            // SAFETY: the plan was created on this device.
+            check(unsafe { ffi::sd_helper_moe(self.handle, layer, plan) })?;
+            self.helper_plans.insert(prefix.to_string(), plan);
+        } else {
+            self.plans.insert(prefix.to_string(), plan);
+        }
+        Ok(())
+    }
+
+    /// A layer part's half of its shared expert's width (gate, up, down: Group::shared_half) beside its routed experts' plan.
+    pub fn attach_shared_half(&mut self, prefix: &str, operands: &[Operand]) -> Result<()> {
+        let plan = *self.plans.get(prefix).ok_or("Straydog shared expert half without its MoE plan")?;
+        let (pointers, kinds) = self.operands(operands)?;
+        // SAFETY: a plan and three operands of this device.
+        check(unsafe { ffi::sd_moe_shared_half(self.handle, plan, pointers.as_ptr(), kinds.as_ptr()) }).map(drop)
+    }
+
+    /// Link this device and `peer` for expert parallelism; whether they write each other's VRAM.
+    pub fn link_peer(&mut self, peer: &mut Backend, rows: u64) -> Result<bool> {
+        // SAFETY: two live handles of distinct devices.
+        check(unsafe { ffi::sd_peer_attach(self.handle, peer.handle, rows) })?;
+        // SAFETY: a live handle.
+        Ok(check(unsafe { ffi::sd_peer_direct(self.handle) })? == 1)
+    }
+
+    /// Pin the fixed operands of a decoder layer for GPU-only decode and prefill spans.
+    pub fn register_decoder_layer(&mut self, layer: usize, operands: &[Operand], context: u64) -> Result<()> {
+        let linear = layer % 4 != 3 && layer < 48;   // layer 48: the MTP draft layer (full attention)
+        if layer > 48 || self.decoder_layers.contains(&layer) || operands.len() != if linear { 17 } else { 18 } {
+            return Err("invalid Straydog decoder layer".into());
+        }
+        let prefix = format!("blk.{layer}.");
+        let plan = *self.plans.get(&prefix).ok_or("Straydog decoder layer without its MoE plan")?;
+        let workspace = self.state("@scratch:decoder", decoder_workspace_bytes(self.prefill_capacity) / 4, 1, false)?;
+        let states = if linear {
+            [self.state_entry(&format!("@conv:{prefix}"))?.pointer, self.state_entry(&format!("@delta:{prefix}"))?.pointer,
+             std::ptr::null_mut()]
+        } else {
+            [self.state_entry(&format!("@qsa:{prefix}"))?.pointer, self.state_entry(&format!("@indexer:{prefix}"))?.pointer,
+             self.state_entry("@scratch:qsa")?.pointer]
+        };
+        let (pointers, kinds) = self.operands(operands)?;
+        // SAFETY: operands, states and workspace all belong to this device.
+        check(unsafe {
+            if self.parts == 2 && (layer < 48 || self.mtp_parts) {
+                ffi::sd_decoder_part(self.handle, layer as u64, context, pointers.as_ptr(), kinds.as_ptr(), pointers.len() as u64,
+                                     states.as_ptr(), workspace.pointer, plan, self.part)
+            } else {
+                ffi::sd_decoder_layer(self.handle, layer as u64, context, pointers.as_ptr(), kinds.as_ptr(),
+                                      pointers.len() as u64, states.as_ptr(), workspace.pointer, plan)
+            }
+        })?;
+        self.decoder_layers.insert(layer);
+        Ok(())
+    }
+
+    pub(super) fn finite(values: &[f32], what: &str) -> Result<()> {
+        if values.iter().all(|value| value.is_finite()) {
+            Ok(())
+        } else {
+            Err(format!("Straydog GPU produced non-finite {what}"))
+        }
+    }
+
+    /// One token through resident layers [begin, end).
+    pub fn decode_span(&mut self, begin: usize, end: usize, values: &[f32], position: u64) -> Result<Vec<f32>> {
+        if values.len() != WIDTH || begin >= end || end > 49 || position >= 262144 {
+            return Err("invalid Straydog decoder span".into());
+        }
+        let mut output = vec![0f32; WIDTH];
+        // SAFETY: one row in and out.
+        check(unsafe {
+            ffi::sd_decode_span(self.handle, begin as u64, end as u64, position, values.as_ptr(), output.as_mut_ptr())
+        })?;
+        Self::finite(&output, "decoder state")?;
+        Ok(output)
+    }
+
+    /// Advance resident prefill rows through [begin, end) (at most four layers). `values`
+    /// uploads new rows; `None` continues from this GPU's previous span. The last
+    /// `output_rows` rows come back.
+    /// Start a prompt in `layer`'s workspace from its embeddings (2560 per row), tiled on the GPU.
+    pub fn prefill_embed(&mut self, layer: usize, embeddings: &[f32]) -> Result<()> {
+        let steps = embeddings.len() / HIDDEN;
+        if embeddings.len() != steps * HIDDEN || !(2..=self.prefill_capacity as usize).contains(&steps)
+            || !embeddings.iter().all(|value| value.is_finite())
+        {
+            return Err("invalid Straydog prefill embeddings".into());
+        }
+        // SAFETY: steps rows of 2560 floats; the native side checks the workspace.
+        check(unsafe { ffi::sd_prefill_embed(self.handle, layer as u64, embeddings.as_ptr(), steps as u64) })?;
+        Ok(())
+    }
+
+    /// Keep a deferred batch's last-layer rows for the MTP layer after the row before them:
+    /// row `previous` of the last batch kept, or `host` (0 and None: no row before).
+    pub fn mtp_keep(&mut self, steps: u64, previous: u64, host: Option<&[f32]>) -> Result<()> {
+        let rows = self.state_entry("@mtp:rows")?;
+        if host.is_some_and(|row| row.len() != WIDTH) || steps + 1 > rows.rows || previous > rows.rows {
+            return Err("invalid Straydog MTP rows".into());
+        }
+        let host = host.map_or(std::ptr::null(), <[f32]>::as_ptr);
+        // SAFETY: the kept-rows state of this device; one host row or none.
+        check(unsafe { ffi::sd_mtp_keep(self.handle, 47, steps, rows.pointer, previous, host) }).map(drop)
+    }
+
+    /// Kept row `index` (the last batch's last is `steps`), read back to the host.
+    pub fn mtp_kept_row(&mut self, index: u64) -> Result<Vec<f32>> {
+        let rows = self.state_entry("@mtp:rows")?;
+        if index >= rows.rows {
+            return Err("invalid Straydog MTP row".into());
+        }
+        let width = WIDTH as u64;
+        let mut part = StatePart { key: "@mtp:rows".into(), offset: index * width, pitch: width, width, height: 1, first: 0,
+                                   data: vec![0f32; WIDTH], device: None };
+        self.state_copy(&mut part, true)?;
+        Ok(part.data)
+    }
+
+    /// The embeddings the kept rows pair with, staged without waiting for the device.
+    pub fn mtp_embed(&mut self, embeddings: &[f32]) -> Result<()> {
+        let target = self.state_entry("@mtp:embeddings")?;
+        let count = embeddings.len() / HIDDEN;
+        if count == 0 || embeddings.len() != count * HIDDEN || count as u64 > target.rows {
+            return Err("invalid Straydog MTP embeddings".into());
+        }
+        // SAFETY: count rows of 2560 floats; the embeddings state holds them.
+        check(unsafe { ffi::sd_mtp_embed(self.handle, embeddings.as_ptr(), count as u64, target.pointer) }).map(drop)
+    }
+
+    /// `count` MTP pairs from kept row `row` and embedding row `offset`, at `position`.
+    pub fn mtp_prompt_kept(&mut self, operands: &[Operand], row: u64, offset: u64, count: u64, position: u64)
+                           -> Result<()> {
+        let (rows, embeddings) = (self.state_entry("@mtp:rows")?, self.state_entry("@mtp:embeddings")?);
+        if count == 0 || row + count > rows.rows || offset + count > embeddings.rows {
+            return Err("invalid Straydog MTP prompt rows".into());
+        }
+        let (pointers, kinds) = self.operands(operands)?;
+        // SAFETY: four operands; the kept states hold the rows (checked above and natively).
+        check(unsafe {
+            ffi::sd_mtp_prompt_kept(self.handle, pointers.as_ptr(), kinds.as_ptr(), rows.pointer, row, embeddings.pointer,
+                                    offset, count, position, 48)
+        })
+        .map(drop)
+    }
+
+    /// A sequence with images: what a decode or verification row's position less its rope position is (0 otherwise).
+    pub fn rope_delta(&mut self, delta: u32) -> Result<()> {
+        // SAFETY: a live handle.
+        check(unsafe { ffi::sd_rope_delta(self.handle, delta) }).map(drop)
+    }
+
+    /// A sequence with images: the rope positions (t, h, w each) of the next prefill spans from position `first`;
+    /// none: their rows' own positions.
+    pub fn rope_rows(&mut self, first: u64, axes: &[u32]) -> Result<()> {
+        // SAFETY: a live handle, and axes.len() / 3 rows of three, copied before the call returns.
+        check(unsafe { ffi::sd_rope_rows(self.handle, first, axes.len() as u64 / 3, axes.as_ptr()) }).map(drop)
+    }
+
+    /// While on, prefill spans that return no rows end without waiting for the device.
+    pub fn prefill_defer(&mut self, on: bool) -> Result<()> {
+        // SAFETY: a live handle.
+        check(unsafe { ffi::sd_prefill_defer(self.handle, c_int::from(on)) }).map(drop)
+    }
+
+    /// Wait for deferred spans, end deferral, and fail if one produced non-finite rows.
+    pub fn prefill_settle(&mut self) -> Result<()> {
+        // SAFETY: a live handle.
+        check(unsafe { ffi::sd_prefill_settle(self.handle) }).map(drop)
+    }
+
+    pub fn prefill_layers(&mut self, begin: usize, end: usize, values: Option<&[f32]>, position: u64, steps: u64,
+                          output_rows: u64) -> Result<Vec<f32>> {
+        if begin >= end || end > 49 || end - begin > 4 || !(2..=self.prefill_capacity).contains(&steps)
+            || position > 262144 - steps || output_rows > steps
+        {
+            return Err("invalid Straydog resident prefill span".into());
+        }
+        if let Some(values) = values {
+            if values.len() as u64 != steps * WIDTH as u64 || !values.iter().all(|value| value.is_finite()) {
+                return Err("invalid Straydog resident prefill input".into());
+            }
+        }
+        let mut output = vec![0f32; output_rows as usize * WIDTH];
+        self.prefill_span_into(begin, end, values, position, steps, output_rows, &mut output)?;
+        Ok(output)
+    }
+
+    /// [`Backend::prefill_layers`] with all `steps` rows written into `output` (`steps` rows of [`WIDTH`]) instead of a new vector: the
+    /// layer-ordered prefill writes each layer's rows back where they were read from, and a fresh vector a chunk is every row's pages
+    /// zeroed and faulted in again for each layer (32K rows: 1.2 GiB a layer, 16 million faults a prefill on Windows).
+    pub fn prefill_layers_into(&mut self, begin: usize, end: usize, values: Option<&[f32]>, position: u64, steps: u64,
+                               output: &mut [f32]) -> Result<()> {
+        if begin >= end || end > 49 || end - begin > 4 || !(2..=self.prefill_capacity).contains(&steps)
+            || position > 262144 - steps || output.len() as u64 != steps * WIDTH as u64
+        {
+            return Err("invalid Straydog resident prefill span".into());
+        }
+        if let Some(values) = values {
+            if values.len() as u64 != steps * WIDTH as u64 || !values.iter().all(|value| value.is_finite()) {
+                return Err("invalid Straydog resident prefill input".into());
+            }
+        }
+        self.prefill_span_into(begin, end, values, position, steps, steps, output)
+    }
+
+    /// The span's work, its `output_rows` rows written into `output` (sized by the callers).
+    pub(super) fn prefill_span_into(&mut self, begin: usize, end: usize, values: Option<&[f32]>, position: u64, steps: u64, output_rows: u64,
+                         output: &mut [f32]) -> Result<()> {
+        let target = if output_rows > 0 { output.as_mut_ptr() } else { std::ptr::null_mut() };
+        let mut phase_seconds = [0.0f64; 4];
+        let observed = cfg!(feature = "prefill-observer");
+        // SAFETY: input rows (or none) checked by the callers; `output` holds `output_rows` rows (prefill_layers sizes it,
+        // prefill_layers_into checks it).
+        check(unsafe {
+            ffi::sd_prefill_span(self.handle, begin as u64, end as u64, position, steps,
+                                 values.map_or(std::ptr::null(), <[f32]>::as_ptr), target, output_rows,
+                                 if observed { phase_seconds.as_mut_ptr() } else { std::ptr::null_mut() })
+        })?;
+        if observed {
+            eprintln!("Straydog layer trace: {}", serde_json::json!({"source":"gpu", "phase":"compute",
+                "layer":begin,"layer_end":end,"position":position,"steps":steps,
+                "hc_seconds":phase_seconds[0],"gdn_seconds":phase_seconds[1],
+                "qsa_seconds":phase_seconds[2],"moe_seconds":phase_seconds[3]}));
+        }
+        Ok(())
+    }
+
+    pub(super) fn ple_operands(&mut self, prefix: &str, operands: &[Operand]) -> Result<(Vec<*mut c_void>, Vec<c_int>, Entry)> {
+        if operands.len() != 6 || (operands[0].rows, operands[0].cols) != (10240, 2560)
+            || (operands[1].rows, operands[1].cols) != (2560, 2560)
+        {
+            return Err("invalid Straydog PLE geometry".into());
+        }
+        let state = self.state(&format!("@ple:{prefix}"), 10, WIDTH as u64, false)?;
+        let (pointers, kinds) = self.operands(operands)?;
+        Ok((pointers, kinds, state))
+    }
+
+    /// PLE in place on the rows resident in `layer`'s decoder workspace.
+    pub fn prefill_ple(&mut self, prefix: &str, embeddings: &[f32], operands: &[Operand], layer: u64) -> Result<()> {
+        let steps = embeddings.len() / HIDDEN;
+        if !embeddings.len().is_multiple_of(HIDDEN) || !(2..=PREFILL_ROWS_MAX as usize).contains(&steps) {
+            return Err("invalid Straydog PLE geometry".into());
+        }
+        let (pointers, kinds, state) = self.ple_operands(prefix, operands)?;
+        // SAFETY: operands and state on this device; embeddings sized above.
+        check(unsafe {
+            ffi::sd_prefill_ple(self.handle, pointers.as_ptr(), kinds.as_ptr(), state.pointer, steps as u64,
+                                embeddings.as_ptr(), layer)
+        })
+        .map(drop)
+    }
+
+    /// PLE of `values` (rows of 10240) with their n-gram `embeddings`, on this layer's GPU.
+    pub fn ple(&mut self, prefix: &str, values: &[f32], embeddings: &[f32], operands: &[Operand]) -> Result<Vec<f32>> {
+        let steps = values.len() / WIDTH;
+        if !values.len().is_multiple_of(WIDTH) || !(1..=4096).contains(&steps) || embeddings.len() != steps * HIDDEN {
+            return Err("invalid Straydog PLE geometry".into());
+        }
+        let (pointers, kinds, state) = self.ple_operands(prefix, operands)?;
+        let mut output = vec![0f32; values.len()];
+        for first in (0..steps).step_by(256) {
+            let count = (steps - first).min(256);
+            // SAFETY: rows [first, first + count) of the three arrays.
+            check(unsafe {
+                ffi::sd_ple(self.handle, pointers.as_ptr(), kinds.as_ptr(), state.pointer, count as u64,
+                            embeddings[first * HIDDEN..].as_ptr(), values[first * WIDTH..].as_ptr(),
+                            output[first * WIDTH..].as_mut_ptr())
+            })?;
+        }
+        Self::finite(&output, "PLE state")?;
+        Ok(output)
+    }
+
+    /// Normalization, the mixing projections and residual weights of a HyperConnection
+    /// (the head's: no injection) for rows of 10240; returns the mixed rows of 2560.
+    pub fn hyperconnection(&mut self, prefix: &str, values: &[f32], norm: Operand, matrices: &[Operand])
+                           -> Result<Vec<f32>> {
+        let steps = values.len() / WIDTH;
+        if !values.len().is_multiple_of(WIDTH) || !(1..=4096).contains(&steps) || matrices.len() != 2
+            || (norm.rows, norm.cols) != (1, WIDTH as u64) || !values.iter().all(|value| value.is_finite())
+        {
+            return Err("invalid Straydog HyperConnection geometry".into());
+        }
+        let physical = if self.logical_capacity == 4096 { 1024 } else { 256 };
+        let norm = Operand { key: format!("@norm:{prefix}"), ..norm };
+        let (mut pointers, mut kinds) = self.operands(&[&[norm], matrices].concat())?;
+        pointers.push(std::ptr::null_mut());
+        kinds.push(0);
+        let mut output = Vec::with_capacity(steps * HIDDEN);
+        for first in (0..steps).step_by(physical) {
+            let count = (steps - first).min(physical);
+            let mut part = vec![0f32; count * HIDDEN];
+            // SAFETY: four operand slots (the injection null), rows [first, first + count).
+            check(unsafe {
+                ffi::sd_hyperconnection(self.handle, pointers.as_ptr(), kinds.as_ptr(), count as u64, 0,
+                                        values[first * WIDTH..].as_ptr(), part.as_mut_ptr())
+            })?;
+            output.extend(part);
+        }
+        Self::finite(&output, "HyperConnection values")?;
+        Ok(output)
+    }
+
+    /// A decode step's head in one wait: the HyperConnection mix of the row `values` (the head's norm, down and up, then the
+    /// vocabulary matrix) and the projection of the mixed row, as [`Backend::hyperconnection`] and [`Backend::project_many`]
+    /// give them, with no host round trip for the mixed row, the logits checked on the device. The logits replace `logits`'
+    /// contents (its allocation is kept).
+    pub fn decode_head(&mut self, operands: &[Operand], values: &[f32], logits: &mut Vec<f32>) -> Result<()> {
+        let vocabulary = operands.get(3).map_or(0, |operand| operand.rows);
+        if operands.len() != 4 || values.len() != WIDTH || (operands[0].rows, operands[0].cols) != (1, WIDTH as u64)
+            || operands[3].cols != HIDDEN as u64 || !(1..=VOCABULARY).contains(&vocabulary)
+            || vocabulary + DECODE_HEAD_FLAGS > self.output_capacity || !values.iter().all(|value| value.is_finite())
+        {
+            return Err("invalid Straydog decode head".into());
+        }
+        let norm = Operand { key: "@norm:output_hc".into(), ..operands[0].clone() };
+        let (pointers, kinds) = self.operands(&[norm, operands[1].clone(), operands[2].clone(), operands[3].clone()])?;
+        logits.clear();
+        logits.reserve((vocabulary + DECODE_HEAD_FLAGS) as usize);
+        // SAFETY: four operands on this device, a row of WIDTH in, room for the logits and the device's flags out (the logits
+        // are the vocabulary's first values, which are set once written).
+        check(unsafe {
+            ffi::sd_decode_head(self.handle, pointers.as_ptr(), kinds.as_ptr(), vocabulary, values.as_ptr(), logits.as_mut_ptr())
+        })?;
+        // SAFETY: the call wrote `vocabulary` values, and found them finite.
+        unsafe { logits.set_len(vocabulary as usize) };
+        Ok(())
+    }
+
+    /// Matrix-vector products in one launch: each operand times its input vector.
+    pub fn project_many(&mut self, requests: &[(Operand, &[f32])]) -> Result<Vec<Vec<f32>>> {
+        let rows_total: u64 = requests.iter().map(|(operand, _)| operand.rows).sum();
+        if requests.is_empty() || requests.len() > self.batch_capacity || rows_total > self.output_capacity {
+            return Err("Straydog matrix batch exceeds workspace limits".into());
+        }
+        let mut inputs = Vec::new();
+        for (operand, vector) in requests {
+            if operand.rows == 0 || operand.rows > 262144 || operand.cols == 0 || operand.cols > 16384
+                || vector.len() as u64 != operand.cols || !vector.iter().all(|value| value.is_finite())
+            {
+                return Err("invalid Straydog input vector".into());
+            }
+            inputs.extend_from_slice(vector);
+        }
+        let mut entries = Vec::with_capacity(requests.len());
+        for (operand, _) in requests {
+            entries.push(self.prepare(operand)?);
+        }
+        let pointers: Vec<*mut c_void> = entries.iter().map(|entry| entry.pointer).collect();
+        let kinds: Vec<c_int> = entries.iter().map(|entry| entry.kind).collect();
+        let rows: Vec<u64> = entries.iter().map(|entry| entry.rows).collect();
+        let cols: Vec<u64> = entries.iter().map(|entry| entry.cols).collect();
+        let mut output = vec![0f32; rows_total as usize];
+        // SAFETY: descriptors of `count` entries; inputs and outputs sized from them.
+        check(unsafe {
+            ffi::sd_matvec_batch(self.handle, pointers.as_ptr().cast(), kinds.as_ptr(), rows.as_ptr(), cols.as_ptr(),
+                                 entries.len() as u64, inputs.as_ptr(), inputs.len() as u64, output.as_mut_ptr(),
+                                 output.len() as u64)
+        })?;
+        Self::finite(&output, "values")?;
+        let mut results = Vec::with_capacity(entries.len());
+        let mut offset = 0;
+        for rows in rows {
+            results.push(output[offset..offset + rows as usize].to_vec());
+            offset += rows as usize;
+        }
+        Ok(results)
+    }
+
+    pub(super) fn rows(values: &[f32], width: usize) -> Result<usize> {
+        let count = values.len() / width;
+        if !values.len().is_multiple_of(width) || !(1..=VERIFY_MAX).contains(&count) || !values.iter().all(|value| value.is_finite()) {
+            return Err("invalid Straydog speculative rows".into());
+        }
+        Ok(count)
+    }
+
+    /// Up to [`VERIFY_MAX`] consecutive tokens through resident layers [begin, end).
+    pub fn verify_span(&mut self, begin: usize, end: usize, values: &[f32], position: u64) -> Result<Vec<f32>> {
+        let steps = Self::rows(values, WIDTH)?;
+        if begin >= end || end > 49 || position > 262144 - steps as u64 {
+            return Err("invalid Straydog verification span".into());
+        }
+        let mut output = vec![0f32; values.len()];
+        // SAFETY: `steps` rows in and out.
+        check(unsafe {
+            ffi::sd_verify_span(self.handle, begin as u64, end as u64, position, steps as u64, values.as_ptr(),
+                                output.as_mut_ptr())
+        })?;
+        Self::finite(&output, "decoder state")?;
+        Ok(output)
+    }
+
+    /// [`Backend::verify_span`] with its rows left in the workspace, nothing read back (the head reads them there, [`Rows::Layer`]).
+    pub fn verify_span_kept(&mut self, begin: usize, end: usize, values: &[f32], position: u64) -> Result<()> {
+        let steps = Self::rows(values, WIDTH)?;
+        if begin >= end || end > 49 || position > 262144 - steps as u64 {
+            return Err("invalid Straydog verification span".into());
+        }
+        // SAFETY: `steps` rows in; no rows out.
+        check(unsafe { ffi::sd_verify_span(self.handle, begin as u64, end as u64, position, steps as u64, values.as_ptr(), std::ptr::null_mut()) }).map(drop)
+    }
+
+    /// [`Backend::verify_span`] over the rows the layers before it left in its workspace (a first layer and a PLE layer queued on this
+    /// device: nothing uploaded), its rows read back.
+    pub fn verify_span_in_place(&mut self, begin: usize, end: usize, steps: usize, position: u64) -> Result<Vec<f32>> {
+        if begin >= end || end > 49 || !(1..=VERIFY_MAX).contains(&steps) || position > 262144 - steps as u64 {
+            return Err("invalid Straydog verification span".into());
+        }
+        let mut output = vec![0f32; steps * WIDTH];
+        // SAFETY: `steps` rows out; no rows in (the span's workspace holds them).
+        check(unsafe {
+            ffi::sd_verify_span(self.handle, begin as u64, end as u64, position, steps as u64, std::ptr::null(), output.as_mut_ptr())
+        })?;
+        Self::finite(&output, "decoder state")?;
+        Ok(output)
+    }
+
+    /// The verification buffers, ahead of what the expert slots and the K/V stage take of the VRAM left.
+    pub fn verify_reserve(&mut self) -> Result<()> {
+        // SAFETY: a live handle.
+        check(unsafe { ffi::sd_verify_reserve(self.handle) }).map(drop)
+    }
+
+    /// Up to [`VERIFY_MAX`] tokens through resident layers [begin, end) with nothing waited for or read back: their rows stay in the
+    /// workspace for [`Backend::ple_front`] to continue from.
+    pub fn verify_queue(&mut self, begin: usize, end: usize, values: &[f32], position: u64) -> Result<()> {
+        let steps = Self::rows(values, WIDTH)?;
+        self.verify_queue_rows(begin, end, Some(values), steps, position)
+    }
+
+    /// [`Backend::verify_queue`] of `steps` rows, from `values` or (None) from the span's workspace, where the layers
+    /// before it or a handoff ([`prefill_handoff`]) left them.
+    pub fn verify_queue_rows(&mut self, begin: usize, end: usize, values: Option<&[f32]>, steps: usize, position: u64) -> Result<()> {
+        if begin >= end || end > 49 || !(1..=VERIFY_MAX).contains(&steps) || position > 262144 - steps as u64
+            || values.is_some_and(|values| values.len() != steps * WIDTH)
+        {
+            return Err("invalid Straydog verification span".into());
+        }
+        let input = values.map_or(std::ptr::null(), <[f32]>::as_ptr);
+        // SAFETY: `steps` rows in, or none.
+        check(unsafe { ffi::sd_verify_queue(self.handle, begin as u64, end as u64, position, steps as u64, input) }).map(drop)
+    }
+
+    /// The PLE layer over the rows [`Backend::verify_queue`] left in `layer`'s workspace, in one wait: the PLE state is
+    /// snapshotted first (for [`Backend::ple_replay`]); returns the first layer's rows (kept on the device too) and the
+    /// PLE layer's.
+    pub fn ple_front(&mut self, prefix: &str, layer: usize, embeddings: &[f32], operands: &[Operand])
+                     -> Result<(Vec<f32>, Vec<f32>)> {
+        let steps = Self::rows(embeddings, HIDDEN)?;
+        let state = self.state(&format!("@ple:{prefix}"), 10, WIDTH as u64, false)?;
+        let snapshot = self.state(&format!("@ple-snapshot:{prefix}"), 10, WIDTH as u64, false)?;
+        let kept = self.state(&format!("@ple-rows:{prefix}"), VERIFY_MAX as u64, WIDTH as u64, false)?;
+        let (pointers, kinds) = self.operands(operands)?;
+        let (mut first, mut hidden) = (vec![0f32; steps * WIDTH], vec![0f32; steps * WIDTH]);
+        // SAFETY: `steps` rows of each array; the states are this device's.
+        check(unsafe {
+            ffi::sd_ple_front(self.handle, pointers.as_ptr(), kinds.as_ptr(), state.pointer, snapshot.pointer, kept.pointer,
+                              layer as u64, steps as u64, embeddings.as_ptr(), first.as_mut_ptr(), hidden.as_mut_ptr())
+        })?;
+        Self::finite(&hidden, "decoder state")?;
+        Ok((first, hidden))
+    }
+
+    /// [`Backend::ple_front`] with nothing read back or waited for: the layers after it continue from the workspace.
+    pub fn ple_front_queue(&mut self, prefix: &str, layer: usize, embeddings: &[f32], operands: &[Operand]) -> Result<()> {
+        let steps = Self::rows(embeddings, HIDDEN)?;
+        let state = self.state(&format!("@ple:{prefix}"), 10, WIDTH as u64, false)?;
+        let snapshot = self.state(&format!("@ple-snapshot:{prefix}"), 10, WIDTH as u64, false)?;
+        let kept = self.state(&format!("@ple-rows:{prefix}"), VERIFY_MAX as u64, WIDTH as u64, false)?;
+        let (pointers, kinds) = self.operands(operands)?;
+        // SAFETY: `steps` rows of embeddings; the states are this device's; no rows out.
+        check(unsafe {
+            ffi::sd_ple_front(self.handle, pointers.as_ptr(), kinds.as_ptr(), state.pointer, snapshot.pointer, kept.pointer,
+                              layer as u64, steps as u64, embeddings.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut())
+        })
+        .map(drop)
+    }
+
+    /// After a partial acceptance: the PLE state back as [`Backend::ple_front`] snapshotted it, then the layer over the
+    /// first rows' first `kept` rows (queued, not waited for).
+    pub fn ple_replay(&mut self, prefix: &str, embeddings: &[f32], operands: &[Operand]) -> Result<()> {
+        let steps = Self::rows(embeddings, HIDDEN)?;
+        let state = self.state_entry(&format!("@ple:{prefix}"))?;
+        let snapshot = self.state_entry(&format!("@ple-snapshot:{prefix}"))?;
+        let kept = self.state_entry(&format!("@ple-rows:{prefix}"))?;
+        let (pointers, kinds) = self.operands(operands)?;
+        // SAFETY: `steps` rows of the embeddings; the states are this device's.
+        check(unsafe {
+            ffi::sd_ple_replay(self.handle, pointers.as_ptr(), kinds.as_ptr(), state.pointer, snapshot.pointer, kept.pointer,
+                               steps as u64, embeddings.as_ptr())
+        })
+        .map(drop)
+    }
+
+    /// Keep the first `kept` tokens of the last verification of this span.
+    pub fn verify_commit(&mut self, begin: usize, end: usize, kept: u64) -> Result<()> {
+        // SAFETY: a live handle.
+        check(unsafe { ffi::sd_verify_commit(self.handle, begin as u64, end as u64, kept) }).map(drop)
+    }
+
+    /// [`Backend::verify_commit`] that puts the states back to the first `kept` tokens even where every one was kept: a pass
+    /// behind this one ran on them and is given up (pipelined verification, [`Backend::set_window`] first).
+    pub fn verify_commit_forced(&mut self, begin: usize, end: usize, kept: u64) -> Result<()> {
+        // SAFETY: a live handle.
+        check(unsafe { ffi::sd_verify_commit_forced(self.handle, begin as u64, end as u64, kept) }).map(drop)
+    }
+
+    /// Pipelined verification on this device (CUDA's partially resident layers; before [`Backend::verify_reserve`]): `windows` a
+    /// second window of DeltaNet snapshots for the pass behind one in flight, `freeze` the expert slots kept as they are.
+    pub fn pipeline_setup(&mut self, windows: bool, freeze: bool, chain_vocabulary: bool) -> Result<()> {
+        // SAFETY: a live handle.
+        check(unsafe { ffi::sd_pipeline_setup(self.handle, u64::from(windows) | u64::from(freeze) << 1 | u64::from(chain_vocabulary) << 2) }).map(drop)
+    }
+
+    /// The expert slots held as they are, or let swap again (see [`Group::hold_slots`]).
+    pub fn hold_slots(&mut self, held: bool) -> Result<()> {
+        // SAFETY: a live handle.
+        check(unsafe { ffi::sd_freeze_slots(self.handle, u64::from(held)) }).map(drop)
+    }
+
+    /// The window (0 or 1) of the pass this device runs or commits next (see [`Backend::pipeline_setup`]).
+    pub fn set_window(&mut self, window: usize) -> Result<()> {
+        // SAFETY: a live handle.
+        check(unsafe { ffi::sd_set_window(self.handle, window as u64) }).map(drop)
+    }
+
+    /// Begin a front with fresh snapshot provenance for this window and sequence position.
+    pub(crate) fn begin_verify_window(&mut self, window: usize, position: usize, rows: usize) -> Result<u64> {
+        let mut epoch = 0;
+        // SAFETY: a live handle and an output integer, owned by the front worker.
+        check(unsafe { ffi::sd_verify_window_begin(self.handle, window as u64, position as u64, rows as u64, &mut epoch) })?;
+        Ok(epoch)
+    }
+
+    /// End front tracking after the worker has joined, before ordinary model work resumes.
+    pub(crate) fn end_verify_window(&mut self) -> Result<()> {
+        let mut epoch = 0;
+        // SAFETY: a live handle, with no worker accessing it. Zero rows closes the tracking session.
+        check(unsafe { ffi::sd_verify_window_begin(self.handle, 0, 0, 0, &mut epoch) }).map(drop)
+    }
+
+    /// Recover the layers reached by this front once it has drained. None selects the replay fallback.
+    pub(crate) fn restore_verify_window(&mut self, end: usize, epoch: u64, position: usize, rows: usize) -> Result<Option<u64>> {
+        let mut touched = 0;
+        // SAFETY: a live handle and output integer. The native side validates provenance before changing state.
+        let result = check(unsafe { ffi::sd_verify_window_restore(self.handle, 0, end as u64, epoch, position as u64, rows as u64, &mut touched) })?;
+        Ok((result == 0).then_some(touched))
+    }
+
+    /// Note what this device's layers' routes have observed (their scores and counts, before a speculative pass); [`Backend::usage_restore`]
+    /// puts it back when the pass is given up.
+    pub fn usage_mark(&mut self) -> Result<()> {
+        // SAFETY: a live handle.
+        check(unsafe { ffi::sd_hybrid_usage(self.handle, 0) }).map(drop)
+    }
+
+    /// What [`Backend::usage_mark`] noted, put back.
+    pub fn usage_restore(&mut self) -> Result<()> {
+        // SAFETY: a live handle.
+        check(unsafe { ffi::sd_hybrid_usage(self.handle, 1) }).map(drop)
+    }
+
+    /// What tells a span running on this device to stop, from another thread ([`SpanAbort::raise`]): honoured by [`Backend::verify_span`] alone (a
+    /// span run by any other call ignores it).
+    pub fn span_abort(&self) -> SpanAbort {
+        // SAFETY: a live handle; the flag comes back with a reference of its own, which the handle gives back when it is dropped.
+        SpanAbort(std::ptr::NonNull::new(unsafe { ffi::sd_abort_flag(self.handle) }).expect("a device has a stop flag"))
+    }
+
+    /// The head's mixing and vocabulary rows: each row's first maximum, and when asked its
+    /// logits (`top` 0) or its `top` greatest (at most 64), and its probability.
+    #[allow(clippy::too_many_arguments)]
+    pub fn output_head(&mut self, operands: &[Operand], values: &[f32], logits: bool, top: usize, confidence: bool,
+                       split: Option<(u64, *mut c_void)>) -> Result<Head> {
+        let steps = Self::rows(values, WIDTH)?;
+        self.output_head_rows(operands, Rows::Host(values), steps, logits, top, confidence, split).map(|(head, _)| head)
+    }
+
+    /// [`Backend::output_head`] of `steps` rows from the host or from a layer's workspace ([`Rows::Layer`]: the last span of a
+    /// chained verification), those rows handed back with the head's, in its one wait.
+    #[allow(clippy::too_many_arguments)]
+    pub fn output_head_rows(&mut self, operands: &[Operand], rows: Rows, steps: usize, logits: bool, top: usize, confidence: bool,
+                            split: Option<(u64, *mut c_void)>) -> Result<(Head, Vec<f32>)> {
+        if !(1..=VERIFY_MAX).contains(&steps) || matches!(rows, Rows::Host(values) if values.len() != steps * WIDTH) {
+            return Err("invalid Straydog output head rows".into());
+        }
+        let vocabulary = operands.get(3).map_or(0, |operand| operand.rows);
+        if operands.len() != 4 || operands[3].cols != HIDDEN as u64 || !(1..=VOCABULARY).contains(&vocabulary)
+            || split.is_some_and(|(split, _)| split == 0 || split >= vocabulary)
+        {
+            return Err("invalid Straydog output head operands".into());
+        }
+        let (pointers, kinds) = self.operands(operands)?;
+        if top > 64 {
+            return Err("invalid Straydog output head operands".into());
+        }
+        let mut tokens = vec![0i32; steps];
+        let top = if logits { top } else { 0 };
+        let mut scores = (logits && top == 0).then(|| vec![0f32; steps * vocabulary as usize]);
+        let target = scores.as_mut().map_or(std::ptr::null_mut(), |scores| scores.as_mut_ptr());
+        let mut best = vec![0f32; steps * 2 * top];
+        let mut chosen = confidence.then(|| vec![0f32; steps]);
+        let probabilities = chosen.as_mut().map_or(std::ptr::null_mut(), |chosen| chosen.as_mut_ptr());
+        let (input, layer) = match rows {
+            Rows::Host(values) => (values.as_ptr(), 0),
+            Rows::Layer(layer) => (std::ptr::null(), layer as u64),
+        };
+        let mut hidden = if matches!(rows, Rows::Layer(_)) { vec![0f32; steps * WIDTH] } else { Vec::new() };
+        // SAFETY: four operands; `steps` rows in; tokens and optional logits and probabilities sized above.
+        check(unsafe {
+            match split {
+                None => ffi::sd_output_head(self.handle, pointers.as_ptr(), kinds.as_ptr(), steps as u64, vocabulary,
+                                            input, tokens.as_mut_ptr(), target, probabilities, top as u64,
+                                            best.as_mut_ptr(), layer, hidden.as_mut_ptr()),
+                Some((split, peer)) => ffi::sd_output_head_split(self.handle, pointers.as_ptr(), kinds.as_ptr(),
+                                                                 steps as u64, vocabulary, split, peer,
+                                                                 input, tokens.as_mut_ptr(), target,
+                                                                 probabilities, top as u64, best.as_mut_ptr(), layer,
+                                                                 hidden.as_mut_ptr()),
+            }
+        })?;
+        let scores = if top > 0 {
+            Some(Scores::Top(best.chunks_exact(2 * top).map(|row| top_pairs(row, top)).collect()))
+        } else {
+            scores.map(Scores::Logits)
+        };
+        if !hidden.is_empty() {
+            Self::finite(&hidden, "decoder state")?;
+        }
+        Ok(((tokens, scores, chosen), hidden))
+    }
+
+    /// MTP layer inputs from token embeddings (rows of 2560) and backbone hidden rows.
+    pub fn mtp_prologue(&mut self, operands: &[Operand], embeddings: &[f32], hidden: &[f32]) -> Result<Vec<f32>> {
+        let steps = hidden.len() / WIDTH;
+        if !hidden.len().is_multiple_of(WIDTH) || !(1..=512).contains(&steps) || embeddings.len() != steps * HIDDEN
+            || operands.len() != 4
+        {
+            return Err("invalid Straydog MTP prologue".into());
+        }
+        let (pointers, kinds) = self.operands(operands)?;
+        let mut output = vec![0f32; hidden.len()];
+        // SAFETY: `steps` rows of each array.
+        check(unsafe {
+            ffi::sd_mtp_prologue(self.handle, pointers.as_ptr(), kinds.as_ptr(), steps as u64, embeddings.as_ptr(),
+                                 hidden.as_ptr(), output.as_mut_ptr())
+        })?;
+        Ok(output)
+    }
+
+    /// [`Backend::mtp_prologue`] and then the MTP layer `layer` on its rows, which stay on the device: no copy of them to the host and back.
+    /// `steps` of 2 to 512.
+    pub fn mtp_prologue_span(&mut self, operands: &[Operand], embeddings: &[f32], hidden: &[f32], layer: usize, position: u64) -> Result<()> {
+        let steps = hidden.len() / WIDTH;
+        if !hidden.len().is_multiple_of(WIDTH) || !(2..=512).contains(&steps) || steps as u64 > self.prefill_capacity
+            || embeddings.len() != steps * HIDDEN || operands.len() != 4 || layer >= 49 || position > 262144 - steps as u64
+            || !hidden.iter().all(|value| value.is_finite())
+        {
+            return Err("invalid Straydog MTP prologue span".into());
+        }
+        let (pointers, kinds) = self.operands(operands)?;
+        // SAFETY: `steps` rows of each array; the layer and its capacity checked natively.
+        check(unsafe {
+            ffi::sd_mtp_prologue_span(self.handle, pointers.as_ptr(), kinds.as_ptr(), steps as u64, embeddings.as_ptr(), hidden.as_ptr(),
+                                      layer as u64, position)
+        }).map(drop)
+    }
+
+    /// One drafting step on this device: the MTP layer's prologue over `embeddings` and the hidden rows, the layer, and
+    /// (with the head's four operands after the prologue's four) the vocabulary head on the layer's last row, in one
+    /// call with no wait on the host between them. The hidden rows are `hidden`, or (`None`) the last of the
+    /// `previous` rows the layer's last step left in its workspace. The head's token and its probability come back.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_step(&mut self, operands: &[Operand], layer: usize, position: u64, embeddings: &[f32], hidden: Option<&[f32]>,
+                      previous: u64, split: Option<(u64, *mut c_void)>, top: usize) -> Result<Option<Draft>> {
+        let steps = hidden.map_or(1, |hidden| hidden.len() / WIDTH);
+        let head = operands.len() == 8;
+        let vocabulary = operands.get(7).map_or(0, |operand| operand.rows);
+        if (operands.len() != 4 && !head) || hidden.is_some_and(|hidden| !hidden.len().is_multiple_of(WIDTH))
+            || !(1..=VERIFY_MAX).contains(&steps) || embeddings.len() != steps * HIDDEN
+            || position > 262144 - steps as u64 || hidden.is_none() && !(1..=VERIFY_MAX as u64).contains(&previous)
+            || hidden.is_some_and(|hidden| !hidden.iter().all(|value| value.is_finite()))
+            || head && (operands[7].cols != HIDDEN as u64 || !(1..=VOCABULARY).contains(&vocabulary)
+                        || split.is_some_and(|(split, _)| split == 0 || split >= vocabulary))
+        {
+            return Err("invalid Straydog drafting step".into());
+        }
+        let (pointers, kinds) = self.operands(operands)?;
+        let (mut token, mut confidence) = (0i32, 0f32);
+        let (split, peer) = split.map_or((0, std::ptr::null_mut()), |(split, peer)| (split, peer));
+        let top = if head { top } else { 0 };
+        let mut best = vec![0f32; 2 * top];
+        // SAFETY: four operands of the prologue and, with a head, four of the head; `steps` rows of each array; `top` pairs.
+        check(unsafe {
+            ffi::sd_draft_step(self.handle, pointers.as_ptr(), kinds.as_ptr(), layer as u64, position, steps as u64,
+                               embeddings.as_ptr(), hidden.map_or(std::ptr::null(), <[f32]>::as_ptr), previous,
+                               if head { pointers[4..].as_ptr() } else { std::ptr::null() },
+                               if head { kinds[4..].as_ptr() } else { std::ptr::null() }, vocabulary, split, peer,
+                               &mut token, &mut confidence, top as u64, best.as_mut_ptr())
+        })?;
+        if !head {
+            return Ok(None);
+        }
+        Self::finite(&[confidence], "draft probability")?;
+        Ok(Some(Draft { token, confidence, top: top_pairs(&best, top) }))
+    }
+
+    /// Rows `first..first + count` of the rows `layer`'s last drafting step left in its workspace: the drafter's own hidden states.
+    pub fn draft_rows(&mut self, layer: usize, first: usize, count: usize) -> Result<Vec<f32>> {
+        if count == 0 || first.checked_add(count).is_none_or(|end| end > VERIFY_MAX) {
+            return Err("invalid Straydog drafting rows".into());
+        }
+        let mut rows = vec![0f32; count * WIDTH];
+        // SAFETY: a live handle; `count` rows of WIDTH floats are written.
+        check(unsafe { ffi::sd_draft_rows(self.handle, layer as u64, first as u64, count as u64, rows.as_mut_ptr()) })?;
+        Self::finite(&rows, "draft rows")?;
+        Ok(rows)
+    }
+
+    /// [`Backend::draft_step`]'s prologue and MTP layer (`operands`: the prologue's four) queued with nothing waited for, on a
+    /// layer in parts: the group queues both devices' before [`Backend::draft_head`].
+    pub fn draft_queue(&mut self, operands: &[Operand], layer: usize, position: u64, embeddings: &[f32], hidden: Option<&[f32]>,
+                       previous: u64) -> Result<()> {
+        let steps = hidden.map_or(1, |hidden| hidden.len() / WIDTH);
+        if operands.len() != 4 || hidden.is_some_and(|hidden| !hidden.len().is_multiple_of(WIDTH))
+            || !(1..=VERIFY_MAX).contains(&steps) || embeddings.len() != steps * HIDDEN
+            || position > 262144 - steps as u64 || hidden.is_none() && !(1..=VERIFY_MAX as u64).contains(&previous)
+            || hidden.is_some_and(|hidden| !hidden.iter().all(|value| value.is_finite()))
+        {
+            return Err("invalid Straydog drafting step".into());
+        }
+        let (pointers, kinds) = self.operands(operands)?;
+        // SAFETY: the prologue's four operands; `steps` rows of each array.
+        check(unsafe {
+            ffi::sd_draft_queue(self.handle, pointers.as_ptr(), kinds.as_ptr(), layer as u64, position, steps as u64,
+                                embeddings.as_ptr(), hidden.map_or(std::ptr::null(), <[f32]>::as_ptr), previous)
+        })
+        .map(drop)
+    }
+
+    /// The head (`operands`: its four) on row `row` of the rows [`Backend::draft_queue`] left in `layer`'s workspace: the
+    /// draft's token and its probability. A split call requires exclusive ownership of the actual peer Backend too;
+    /// the native operation mutates its scratch, staging and link state.
+    pub fn draft_head(&mut self, operands: &[Operand], layer: usize, row: u64, split: Option<(u64, *mut c_void)>, top: usize)
+                      -> Result<Draft> {
+        let vocabulary = operands.get(3).map_or(0, |operand| operand.rows);
+        if operands.len() != 4 || operands[3].cols != HIDDEN as u64 || !(1..=VOCABULARY).contains(&vocabulary)
+            || row >= VERIFY_MAX as u64 || split.is_some_and(|(split, _)| split == 0 || split >= vocabulary)
+        {
+            return Err("invalid Straydog drafting head".into());
+        }
+        let (pointers, kinds) = self.operands(operands)?;
+        let (mut token, mut confidence) = (0i32, 0f32);
+        let (split, peer) = split.map_or((0, std::ptr::null_mut()), |(split, peer)| (split, peer));
+        let mut best = vec![0f32; 2 * top];
+        // SAFETY: the head's four operands; one token and probability out, `top` pairs.
+        check(unsafe {
+            ffi::sd_draft_head(self.handle, pointers.as_ptr(), kinds.as_ptr(), layer as u64, row, vocabulary, split, peer,
+                               &mut token, &mut confidence, top as u64, best.as_mut_ptr())
+        })?;
+        Self::finite(&[confidence], "draft probability")?;
+        Ok(Draft { token, confidence, top: top_pairs(&best, top) })
+    }
+
+    /// Drain queued drafting work when the request fails before its head runs.
+    pub(crate) fn draft_drain(&mut self) -> Result<()> {
+        // SAFETY: this Backend exclusively owns its live device and every stream being drained.
+        check(unsafe { ffi::sd_draft_drain(self.handle) }).map(drop)
+    }
+
+    pub(crate) fn draft_vocabulary_info(&self, vocabulary: u64, top: u64) -> Result<(u64, u64, u64)> {
+        let (mut rows, mut extras, mut read_rows) = (0, 0, 0);
+        // SAFETY: a live device and three output counters; the query reads native metadata only.
+        check(unsafe { ffi::sd_draft_vocabulary_info(self.handle, vocabulary, top, &mut rows, &mut extras, &mut read_rows) })?;
+        Ok((rows, extras, read_rows))
+    }
+
+    pub(crate) fn head_timing_enable(&mut self, enabled: bool) -> Result<()> {
+        // SAFETY: this Backend exclusively owns its device; native timing requires explicit profiling outside capture.
+        check(unsafe { ffi::sd_head_timing_enable(self.handle, c_int::from(enabled)) }).map(drop)
+    }
+
+    pub(crate) fn head_timing(&self) -> Result<([u64; 2], [f64; 6])> {
+        let (mut calls, mut milliseconds) = ([0; 2], [0.0; 6]);
+        // SAFETY: two call counters and the six timing accumulators defined in the native header.
+        check(unsafe { ffi::sd_head_timing_read(self.handle, calls.as_mut_ptr(), milliseconds.as_mut_ptr()) })?;
+        Ok((calls, milliseconds))
+    }
+
+    /// A draft's vocabulary when the head is split (see `sd_draft_vocabulary`): `head`'s rows [0, rows) and the rows of `tokens`
+    /// (each at least `rows`), after the ones given before unless `reset`.
+    pub fn draft_vocabulary(&mut self, head: &Operand, rows: u64, tokens: &[u32], reset: bool) -> Result<()> {
+        let entry = self.prepare(head)?;
+        let tokens: Vec<i32> = tokens.iter().map(|token| *token as i32).collect();
+        // SAFETY: `tokens` holds `count` ids; the native side checks the head allocation and every id.
+        check(unsafe {
+            ffi::sd_draft_vocabulary(self.handle, entry.pointer, entry.kind, head.rows, rows, tokens.as_ptr(), tokens.len() as u64,
+                                     c_int::from(reset))
+        })
+        .map(drop)
+    }
+
+    /// Feed the MTP layer one batch of prompt pairs, the hidden rows coming from `stash`'s
+    /// decoder workspace (see `sd_mtp_prompt_rows`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mtp_prompt_rows(&mut self, stash: &Backend, operands: &[Operand], stash_layer: usize, first: usize,
+                           count: usize, previous: Option<&[f32]>, embeddings: &[f32], position: u64, layer: usize)
+                           -> Result<()> {
+        if count == 0 || count > 512 || embeddings.len() != count * HIDDEN || operands.len() != 4
+            || previous.is_some_and(|row| row.len() != WIDTH)
+        {
+            return Err("invalid Straydog MTP prompt rows".into());
+        }
+        let (pointers, kinds) = self.operands(operands)?;
+        // SAFETY: `count` embedding rows, one previous row or none; the native side checks both
+        // workspaces and the operands.
+        check(unsafe {
+            ffi::sd_mtp_prompt_rows(self.handle, pointers.as_ptr(), kinds.as_ptr(), stash.handle, stash_layer as u64,
+                                    first as u64, count as u64, previous.map_or(std::ptr::null(), <[f32]>::as_ptr),
+                                    embeddings.as_ptr(), position, layer as u64)
+        })?;
+        Ok(())
+    }
+
+    /// PLE for up to four rows with the one-row arithmetic (speculative verification).
+    pub fn ple_rows(&mut self, prefix: &str, values: &[f32], embeddings: &[f32], operands: &[Operand]) -> Result<Vec<f32>> {
+        let steps = Self::rows(values, WIDTH)?;
+        if Self::rows(embeddings, HIDDEN)? != steps {
+            return Err("invalid Straydog speculative rows".into());
+        }
+        let state = self.state_entry(&format!("@ple:{prefix}"))?;
+        let (pointers, kinds) = self.operands(operands)?;
+        let mut output = vec![0f32; values.len()];
+        // SAFETY: `steps` rows of each array; the state is this device's.
+        check(unsafe {
+            ffi::sd_ple_rows(self.handle, pointers.as_ptr(), kinds.as_ptr(), state.pointer, steps as u64,
+                             embeddings.as_ptr(), values.as_ptr(), output.as_mut_ptr())
+        })?;
+        Ok(output)
+    }
+}

@@ -1,0 +1,200 @@
+use super::*;
+use crate::dflash2::{
+    self, CandidateSelector, TensorRole, MASK_TOKEN_ID, SELECTOR_TOP_K, SLIDING_WINDOW,
+};
+use crate::gpu::DFLASH2_GPU_OPERANDS;
+
+/// Extra VRAM bytes beyond the 79 DFlash2 GPU weights: 40 MiB FP16 KV ring + 6.4 MiB scratch
+/// + 0.4 MiB verify tap + up to 50 MiB FP16 prefill tap (~97 MiB).
+pub(super) const DFLASH2_STATE_OVERHEAD: u64 = 104 << 20;
+
+impl Model {
+    /// Whether the pinned MTP layer-48 drafter is active for this model.
+    #[inline]
+    pub(super) fn mtp_active(&self) -> bool {
+        self.speculative > 0 && self.weights.drafter
+    }
+
+    /// Whether the Qwen3.8 DFlash2 block-diffusion drafter is active for this model.
+    #[inline]
+    pub(super) fn dflash2_active(&self) -> bool {
+        self.speculative > 0 && self.weights.dflash2
+    }
+
+    /// Build the 79 GPU-resident DFlash2 operands in `Backend::dflash2_create` order.
+    pub(super) fn dflash2_operands(&self) -> Result<Vec<Operand<'_>>> {
+        let specs = dflash2::tensor_specs();
+        let mut operands = Vec::with_capacity(DFLASH2_GPU_OPERANDS);
+        for spec in &specs {
+            if spec.role == TensorRole::CodebookBf16 {
+                continue;
+            }
+            let tensor = self.weights.tensor(&spec.gguf_name)?;
+            let (raw, kind) = self.weights.raw(&spec.gguf_name, 0, None)?;
+            let (rows, cols) = match tensor.dims.as_slice() {
+                [c] => (1, *c),
+                [c, r] => (*r, *c),
+                [c, k, s] => (1, c * k * s),
+                other => return Err(format!("unexpected DFlash2 tensor dims for {}: {other:?}", spec.gguf_name)),
+            };
+            operands.push(Operand::bytes(spec.gguf_name.clone(), raw, kind, rows, cols));
+        }
+        if operands.len() != DFLASH2_GPU_OPERANDS {
+            return Err("DFlash2 GPU operand count mismatch".into());
+        }
+        Ok(operands)
+    }
+
+    /// Pin all 79 DFlash2 GPU operands on the head device (called during deferred upload placement).
+    pub(super) fn pin_dflash2(&mut self) -> Result<()> {
+        // SAFETY: operands point into `self.weights` which outlives the call and is not mutated here.
+        let operands: Vec<Operand<'static>> = unsafe { std::mem::transmute(self.dflash2_operands()?) };
+        self.group.dflash2_pin(&operands)
+    }
+
+    /// Allocate DFlash2 target-layer taps and initialize the GPU KV ring + scratch on the head device.
+    pub(super) fn init_dflash2(&mut self) -> Result<()> {
+        let prefill_rows = self.context.min(SLIDING_WINDOW);
+        self.group.dflash2_enable_taps(prefill_rows)?;
+        // SAFETY: operands point into `self.weights` which outlives the call and is not mutated here.
+        let operands: Vec<Operand<'static>> = unsafe { std::mem::transmute(self.dflash2_operands()?) };
+        self.group.dflash2_create(&operands)?;
+        Ok(())
+    }
+
+    /// Reset DFlash2's sliding KV ring when the live sequence is cleared or restored to `floor_pos`.
+    pub(super) fn reset_dflash2(&self, floor_pos: usize) -> Result<()> {
+        if self.weights.dflash2 {
+            self.group.dflash2_reset(floor_pos as u64)?;
+        }
+        Ok(())
+    }
+
+    /// Propose up to `limit` (`<= 7`) draft tokens in one block-diffusion pass from `anchor` at
+    /// `position`, using the GPU 5-layer denoiser, shared target `lm_head` (top-16), and host
+    /// CPU `CandidateSelector` (zero VRAM for the 254 MB BF16 codebooks).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draft_dflash2(
+        &mut self,
+        anchor: u32,
+        limit: usize,
+        sampling: &Sampling,
+        rng: &mut Rng,
+        generated: &Generated,
+        position: u64,
+        suppression: Option<Suppression>,
+    ) -> Result<(Vec<u32>, Vec<Vec<(f32, u32)>>)> {
+        if limit == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut clock = Instant::now();
+        self.draft_vocabulary_update()?;
+        let block_size = (limit + 1).min(dflash2::BLOCK_SIZE);
+        let gamma = block_size - 1;
+        let mut block_ids = Vec::with_capacity(block_size);
+        block_ids.push(anchor);
+        block_ids.resize(block_size, MASK_TOKEN_ID);
+        let noise = self.token_embeddings(&block_ids)?;
+        self.ensure_kv(self.history.len() + block_size)?;
+        self.protect(self.history.len(), self.history.len() + block_size)?;
+        // Run the 5-layer denoiser + shared target lm_head back-to-back with a single GPU-to-host sync.
+        // SAFETY: `head` borrows `self.weights` which is untouched by `self.group.dflash2_draft_and_head`.
+        let head: Operand<'static> = unsafe { std::mem::transmute(self.projection("output.weight")?) };
+        let (h_proj, top_k) = self.group.dflash2_draft_and_head(position, block_size, &noise, &head, SELECTOR_TOP_K)?;
+        self.phase("draft: dflash2", &mut clock);
+
+        let (pred_bytes, _) = self.weights.raw("dflash.selector.predecessor_codebook", 0, None)?;
+        let (succ_bytes, _) = self.weights.raw("dflash.selector.successor_codebook", 0, None)?;
+        let selector = CandidateSelector::new(pred_bytes, succ_bytes)?;
+
+        let mut suppression = suppression;
+        let drawn = sampling.needs_logits() && sampling.presence_penalty == 0.0 && !self.frozen_now();
+        let keyed = sampling.needs_logits() && !drawn;
+        let mut seen = keyed.then(|| generated.clone());
+        let mut pred = anchor;
+        let mut drafts = Vec::with_capacity(gamma);
+        let mut step_probs = Vec::with_capacity(gamma);
+        let mut proposed = if drawn { Vec::with_capacity(gamma) } else { Vec::new() };
+        let mut chain = 1.0f32;
+
+        for (pos, candidates) in top_k.iter().enumerate() {
+            let h_row = &h_proj[pos * dflash2::SELECTOR_RANK..(pos + 1) * dflash2::SELECTOR_RANK];
+            let mut scored = selector.score_candidates(pred, h_row, candidates);
+            if let Some(sup) = &suppression {
+                scored.retain(|&(_, token)| sup.allows(token));
+            }
+            if scored.is_empty() {
+                break;
+            }
+            let (chosen, prob) = if !sampling.needs_logits() {
+                (scored[0].1, dflash2::top1_prob(&scored))
+            } else if drawn {
+                let (token, p) = sampling::draw_top(&scored, sampling, rng);
+                proposed.push(scored);
+                (token, p)
+            } else {
+                let seen_ref = seen.as_mut().unwrap();
+                let mut key_rng = Rng::keyed(self.sample_seed, position + pos as u64);
+                let Some((token, p)) = sampling::guess_keyed(&scored, sampling, seen_ref, &mut key_rng) else {
+                    break;
+                };
+                seen_ref.insert(token);
+                (token, p)
+            };
+            if let Some(sup) = &mut suppression {
+                if !sup.allows(chosen) {
+                    break;
+                }
+                sup.advance(chosen);
+            }
+            if self.partial {
+                chain *= prob;
+                let cut = self.draft_cut(drawn, pos + 1);
+                if chain < cut
+                    || (pos == 0 && self.passes_with_draft >= PASSES_BETWEEN_LONE_ROWS && !self.pipeline.no_copy())
+                {
+                    break;
+                }
+            }
+            pred = chosen;
+            drafts.push(chosen);
+            step_probs.push(prob);
+        }
+        if !self.partial && !drafts.is_empty() {
+            let keep = self.dflash2_policy.choose_drafts(&step_probs);
+            drafts.truncate(keep);
+        }
+        proposed.truncate(drafts.len());
+        self.phase("draft: selector", &mut clock);
+        Ok((drafts, proposed))
+    }
+
+    /// Record a completed DFlash2 verify pass for the online full-residency width policy.
+    pub(super) fn dflash2_record(&mut self, drafts: usize, accepted: usize, pass_seconds: f64) {
+        if self.dflash2_active() && !self.partial {
+            self.dflash2_policy.record(drafts, accepted, pass_seconds);
+        }
+    }
+
+    /// Arm DFlash2 prefill tapping for positions `[start .. end)` (clamped to the trailing
+    /// `SLIDING_WINDOW` positions), returning `(tap_begin, tap_count)`.
+    pub(super) fn arm_dflash2_prefill(&self, start: usize, end: usize) -> Result<(usize, usize)> {
+        if !self.dflash2_active() || end <= start {
+            return Ok((start, 0));
+        }
+        let tap_begin = end.saturating_sub(SLIDING_WINDOW).max(start);
+        let tap_count = end - tap_begin;
+        self.group.dflash2_arm_prefill(tap_begin as u64, tap_count as u64)?;
+        Ok((tap_begin, tap_count))
+    }
+
+    /// Disarm DFlash2 prefill tapping and ingest the captured FP16 target features into the KV ring.
+    pub(super) fn finish_dflash2_prefill(&self, tap_begin: usize, tap_count: usize) -> Result<()> {
+        if !self.dflash2_active() || tap_count == 0 {
+            return Ok(());
+        }
+        self.group.dflash2_arm_prefill(0, 0)?;
+        self.group.dflash2_ingest_prefill(tap_begin as u64, tap_count)?;
+        Ok(())
+    }
+}

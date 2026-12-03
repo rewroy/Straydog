@@ -254,6 +254,21 @@ fn main() {
         Some("stand-in") => return stand_in(Path::new(&args[2])),
         Some("in-a-pass") => return in_a_pass(),
         Some("hung") => return hung(args.get(2).map(Path::new)),
+        // As a worker whose first start hangs (its GPU warm-up, 11-30) and whose next starts are ready: MARKER says which this is.
+        Some("hangs-once") => {
+            let marker = Path::new(&args[2]);
+            if marker.exists() {
+                return hung(None);
+            }
+            std::fs::write(marker, "hung").unwrap();
+            std::thread::sleep(Duration::from_secs(60));
+            return;
+        }
+        // As a worker whose every start hangs.
+        Some("hangs") => {
+            std::thread::sleep(Duration::from_secs(60));
+            return;
+        }
         Some("fatal") => return fatal(args.get(2).map(Path::new)),
         Some("faulting") => return faulting(Path::new(&args[2])),
         Some("ends-at-chat") => return ends_at_chat(Path::new(&args[2])),
@@ -556,6 +571,27 @@ fn main() {
         let searched = failure(Runtime::start(&settings, (program, vec!["denied".into()]))).await;
         assert_eq!(searched, plain);
         println!("runtime_controls: a worker the OS refused is told why after its own reason, and no other");
+
+        // A start that runs past its timeout is made once more, and the second start serves; one that does so twice fails.
+        {
+            let mut quick = settings.clone();
+            quick.startup_timeout = 2.0;
+            let marker = scratch.join("hangs-once");
+            let engine = Runtime::start(&quick, (std::env::current_exe().unwrap(), vec!["hangs-once".into(), PathBuf::from(&marker).into_os_string()]));
+            let started = Instant::now();
+            while !matches!(engine.state(), EngineState::Ready { .. }) {
+                assert!(started.elapsed() < Duration::from_secs(20), "the second start did not serve: {:?}", engine.state());
+                assert!(!matches!(engine.state(), EngineState::Failed(_)), "a start past its timeout failed the runtime: {:?}", engine.state());
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(marker.exists());
+            let took = started.elapsed().as_secs_f64();
+            engine.close().await;
+            let engine = Runtime::start(&quick, (std::env::current_exe().unwrap(), vec!["hangs".into()]));
+            let told = failure(engine).await;
+            assert!(told.contains("startup timeout"), "{told}");
+            println!("runtime_controls: a start past its timeout was made once more and served after {took:.1} s; twice past it, the runtime failed");
+        }
 
         // Closing waits for the worker's processes, the one outside its process group too.
         // Windows has no process-group escape of this shape; Job Object cleanup is tested elsewhere.

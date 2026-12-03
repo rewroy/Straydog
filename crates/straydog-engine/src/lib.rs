@@ -7,6 +7,7 @@ pub mod banks;
 pub mod bundle;
 pub mod chat;
 pub mod constraint;
+pub mod dflash2;
 pub mod digest;
 pub mod drafts;
 pub mod exchange;

@@ -691,6 +691,38 @@ inline void abort_flag_release(AbortFlag* flag) {
 }
 // Device::flags[5]: deferred prefill spans' non-finite check (sd_prefill_defer, sd_prefill_settle).
 constexpr size_t prefill_deferred_flag = 5;
+struct DFlash2LayerState {
+    const float* attn_norm = nullptr;
+    const float* attn_base = nullptr;
+    Matrix attn_kproj{};
+    Matrix q_proj{};
+    Matrix k_proj{};
+    Matrix v_proj{};
+    Matrix o_proj{};
+    const float* q_norm = nullptr;
+    const float* k_norm = nullptr;
+    const float* ffn_norm = nullptr;
+    const float* ffn_base = nullptr;
+    Matrix ffn_kproj{};
+    Matrix gate_proj{};
+    Matrix up_proj{};
+    Matrix down_proj{};
+};
+struct DFlash2State {
+    Matrix fc{};
+    const float* hidden_norm = nullptr;
+    const float* norm = nullptr;
+    Matrix hidden_proj{};
+    DFlash2LayerState layers[5]{};
+    __half* k_ring = nullptr;
+    __half* v_ring = nullptr;
+    float* scratch = nullptr;
+    float* draft_hidden = nullptr;   // scratch + 2560 (trailing gamma rows of norm(hidden))
+    float* draft_h_proj = nullptr;   // scratch offset holding trailing gamma rows of hidden_proj
+    size_t ring_begin = 0;
+    size_t ring_end = 0;
+    bool weights_repacked = false;
+};
 struct Device {
     int ordinal;
     size_t budget = 0, used = 0;
@@ -718,7 +750,6 @@ struct Device {
     int direct_mode = -1;
     int qsa_mma = -1;   // the prompt's sparse attention on tensor cores over Q8_0 K/V, unless STRAYDOG_QSA_MMA=0 (read at the first prompt batch)
     int gdn_scan_form = -1;   // CUDA: a long read's DeltaNet chunk scan, FP16 tensor cores from sm_80 or F32 (gdn_chunk_scan_cuda, STRAYDOG_GDN_SCAN; read at the first chunked batch)
-    int hc_fused_mode = -1;   // CUDA: STRAYDOG_HC_FUSED=0 keeps a prompt batch's HyperConnection up projection and finish as two kernels (read at the first batch)
     bool mma_f16 = false;   // sm_80+: mma.sync m16n8k16 with FP16 operands (qsa_flash_mma, hc_up_finish_mma)
     int moe_pipe = -1;   // sm_80+: a prompt batch's FP16 expert GEMMs in two stages on mma.sync (moe_gate_up_pipe, moe_down_pipe) unless STRAYDOG_MOE_PIPE=0 (read at the first)
     bool prompt_q8 = false;   // sm_80+ and STRAYDOG_PROMPT_Q8 not 0: a prompt batch's routed experts on INT8 operands (moe_gemm_cuda_q8.hpp)
@@ -933,6 +964,13 @@ struct Device {
     // A span's DeltaNet replay list (verify_span.hpp's GdnReplay entries) by (begin, end): its host bytes and its device copy.
     std::map<std::pair<size_t,size_t>,std::pair<std::vector<uint8_t>,void*>> gdn_replays;
     std::map<std::pair<size_t,size_t>,std::pair<std::vector<uint8_t>,void*>> gdn_replays_alt;   // the other window's (sd_set_window)
+    // Qwen3.8 DFlash2 block-diffusion drafter state and target-layer taps (gpu/dflash2.hpp).
+    std::unique_ptr<DFlash2State> dflash2;
+    float* dflash_tap = nullptr;          // verify_max * 5 * 2560 F32
+    __half* dflash_prefill_tap = nullptr; // dflash_prefill_cap * 5 * 2560 FP16
+    size_t dflash_prefill_cap = 0;
+    size_t dflash_tap_begin = 0;
+    size_t dflash_tap_count = 0;
     // Pipelined verification (sd_pipeline_setup; CUDA's partially resident layers on two devices): the window of the pass in
     // flight (0 or 1: snapshots, projections, verified marks and replay lists, which sd_set_window swaps), whether a second window
     // is allocated, whether the expert slots stay as they are (no swaps at the end of a span), and the flag a span being abandoned
@@ -995,10 +1033,9 @@ struct Device {
 #else
         bool disabled = !(std::getenv("STRAYDOG_PREGATHER") && std::getenv("STRAYDOG_PREGATHER")[0] == '1');
 #endif
-        // Only a batch of this many rows or more (STRAYDOG_PREGATHER_ROWS): the gather ahead goes over beside the GPU's layer only where that
-        // layer takes as long as the gather. An RTX 5070 Ti at --vram 5.5 (UD-IQ1_S), served continuations: 765 tokens 2,560 -> 3,069 ms with
-        // it, 2,127 tokens 2,297 -> 2,098 ms.
-        size_t min_rows = std::getenv("STRAYDOG_PREGATHER_ROWS") ? size_t(std::strtoull(std::getenv("STRAYDOG_PREGATHER_ROWS"), nullptr, 10)) : 1536;
+        // Only a batch of this many rows or more: the gather ahead goes over beside the GPU's layer only where that
+        // layer takes as long as the gather.
+        size_t min_rows = 1536;
         uint64_t gathered = 0, used = 0;        // experts gathered ahead, and of them those a layer then took
     } pregather;
     hipStream_t copy_stream=nullptr;
@@ -1053,7 +1090,7 @@ struct Device {
 #endif
     // STRAYDOG_PREFILL_PHASES (development): events between a prompt batch's phases, summed by name (phase_profile.hpp), printed when the device goes
     bool phase_on = std::getenv("STRAYDOG_PREFILL_PHASES") != nullptr;
-    bool moe_eager = !std::getenv("STRAYDOG_MOE_EAGER") || std::getenv("STRAYDOG_MOE_EAGER")[0] != '0';
+    bool moe_eager = true;
     bool phase_mtp = false;               // the layer in hand is the MTP layer's (its phases are listed apart, mtp_ before their names)
     std::set<std::string> phase_names;
     hipEvent_t counts_event = nullptr;   // after a prompt batch's expert counts: the host's reads of them wait for it, not for the work queued after (eager_moe)
@@ -1551,6 +1588,18 @@ inline unsigned checked_dim(uint64_t count, uint64_t limit = 65535) {
     if (!count || count > limit) throw std::runtime_error("a Straydog op's launch is out of range");
     return unsigned(count);
 }
+inline int dflash2_tap_slot(size_t layer) {
+    switch (layer) {
+        case 5: return 0;
+        case 15: return 1;
+        case 25: return 2;
+        case 35: return 3;
+        case 45: return 4;
+        default: return -1;
+    }
+}
+void dflash2_tap_verify(Device& d, size_t layer, const float* hidden, size_t first_row, size_t rows);
+void dflash2_tap_prefill(Device& d, size_t layer, const float* hidden, size_t position, size_t first_row, size_t rows);
 #if defined(__HIPCC__)
 // RDNA4 vector types of the expert GEMM (moe_gemm.hpp, compiled in moe.cu) that the attention kernels (sparse_attention_compute.hpp,
 // qsa_prompt_attention.hpp, compiled in kernels.cpp) use as well.

@@ -1,0 +1,316 @@
+use std::ffi::{c_int, c_void};
+
+use straydog_gpu::ffi;
+
+use crate::dflash2::{HIDDEN, LAYERS, SELECTOR_RANK, SLIDING_WINDOW, TARGET_FEATURE_DIM};
+
+use super::{check, top_pairs, Backend, Operand, Result, VERIFY_MAX, VOCABULARY};
+
+/// All 79 GPU-resident operands of a Qwen3.8 DFlash2 drafter (4 global + 5 * 15 per layer).
+/// Ordered to match `dflash2_create`:
+/// `[0..4]`: `fc`, `hidden_norm`, `norm`, `hidden_proj`
+/// For each layer `l in 0..5`, at `4 + l * 15`:
+///   `0: attn_norm, 1: attn_base, 2: attn_kproj, 3: q_proj, 4: k_proj, 5: v_proj, 6: o_proj,`
+///   `7: q_norm, 8: k_norm, 9: ffn_norm, 10: ffn_base, 11: ffn_kproj, 12: gate_proj, 13: up_proj, 14: down_proj`
+pub const DFLASH2_GPU_OPERANDS: usize = 4 + LAYERS * 15;
+
+/// Copy tapped target-layer features between two GPUs (`prefill = false`: F32 verify tap;
+/// `prefill = true`: FP16 prefill tap). `slot_mask` is a 5-bit mask over target layers `[5, 15, 25, 35, 45]`.
+pub fn dflash2_copy_tap(
+    dst: &Backend,
+    src: &Backend,
+    prefill: bool,
+    dst_row: usize,
+    src_row: usize,
+    rows: usize,
+    slot_mask: u32,
+) -> Result<()> {
+    // SAFETY: two live device handles; bounds checked in native code.
+    check(unsafe {
+        ffi::sd_dflash2_copy_tap(
+            dst.handle,
+            src.handle,
+            c_int::from(prefill),
+            dst_row as u64,
+            src_row as u64,
+            rows as u64,
+            slot_mask,
+        )
+    })?;
+    Ok(())
+}
+
+impl Backend {
+    /// Allocate target-layer 4-stream mean tap buffers on this GPU.
+    /// `prefill_rows` is `0..=2048` (0 skips the prefill tap allocation).
+    pub fn dflash2_enable_tap(&self, prefill_rows: usize) -> Result<()> {
+        if prefill_rows > SLIDING_WINDOW {
+            return Err("invalid Straydog DFlash2 prefill tap rows".into());
+        }
+        // SAFETY: live device handle.
+        check(unsafe { ffi::sd_dflash2_enable_tap(self.handle, prefill_rows as u64) })?;
+        Ok(())
+    }
+
+    /// Arm (or disarm with `tap_count == 0`) prefill target-layer tapping for token positions
+    /// `[tap_begin, tap_begin + tap_count)`.
+    pub fn dflash2_arm_prefill(&self, tap_begin: u64, tap_count: u64) -> Result<()> {
+        // SAFETY: live device handle.
+        check(unsafe { ffi::sd_dflash2_arm_prefill(self.handle, tap_begin, tap_count) })?;
+        Ok(())
+    }
+
+    /// Register all 79 GPU operands of the DFlash2 drafter and allocate its 2048-position FP16
+    /// sliding KV ring + scratch on this GPU.
+    pub fn dflash2_create(&mut self, operands: &[Operand]) -> Result<()> {
+        if operands.len() != DFLASH2_GPU_OPERANDS {
+            return Err(format!(
+                "invalid Straydog DFlash2 operand count: got {}, expected {DFLASH2_GPU_OPERANDS}",
+                operands.len()
+            ));
+        }
+        let (ptrs, kinds) = self.operands(operands)?;
+        let mut layers = [ffi::sd_dflash2_layer {
+            attn_norm: std::ptr::null(),
+            attn_base: std::ptr::null(),
+            attn_kproj: std::ptr::null(),
+            attn_kproj_kind: 0,
+            q_proj: std::ptr::null(),
+            q_proj_kind: 0,
+            k_proj: std::ptr::null(),
+            k_proj_kind: 0,
+            v_proj: std::ptr::null(),
+            v_proj_kind: 0,
+            o_proj: std::ptr::null(),
+            o_proj_kind: 0,
+            q_norm: std::ptr::null(),
+            k_norm: std::ptr::null(),
+            ffn_norm: std::ptr::null(),
+            ffn_base: std::ptr::null(),
+            ffn_kproj: std::ptr::null(),
+            ffn_kproj_kind: 0,
+            gate_proj: std::ptr::null(),
+            gate_proj_kind: 0,
+            up_proj: std::ptr::null(),
+            up_proj_kind: 0,
+            down_proj: std::ptr::null(),
+            down_proj_kind: 0,
+        }; LAYERS];
+        for (l, slot) in layers.iter_mut().enumerate() {
+            let b = 4 + l * 15;
+            *slot = ffi::sd_dflash2_layer {
+                attn_norm: ptrs[b],
+                attn_base: ptrs[b + 1],
+                attn_kproj: ptrs[b + 2],
+                attn_kproj_kind: kinds[b + 2],
+                q_proj: ptrs[b + 3],
+                q_proj_kind: kinds[b + 3],
+                k_proj: ptrs[b + 4],
+                k_proj_kind: kinds[b + 4],
+                v_proj: ptrs[b + 5],
+                v_proj_kind: kinds[b + 5],
+                o_proj: ptrs[b + 6],
+                o_proj_kind: kinds[b + 6],
+                q_norm: ptrs[b + 7],
+                k_norm: ptrs[b + 8],
+                ffn_norm: ptrs[b + 9],
+                ffn_base: ptrs[b + 10],
+                ffn_kproj: ptrs[b + 11],
+                ffn_kproj_kind: kinds[b + 11],
+                gate_proj: ptrs[b + 12],
+                gate_proj_kind: kinds[b + 12],
+                up_proj: ptrs[b + 13],
+                up_proj_kind: kinds[b + 13],
+                down_proj: ptrs[b + 14],
+                down_proj_kind: kinds[b + 14],
+            };
+        }
+        let weights = ffi::sd_dflash2_weights {
+            fc: ptrs[0],
+            fc_kind: kinds[0],
+            hidden_norm: ptrs[1],
+            norm: ptrs[2],
+            hidden_proj: ptrs[3],
+            hidden_proj_kind: kinds[3],
+            layers,
+        };
+        // SAFETY: all pointers are pinned on `self` and validated by native code.
+        check(unsafe { ffi::sd_dflash2_create(self.handle, &weights) })?;
+        Ok(())
+    }
+
+    /// Reset the DFlash2 sliding KV ring to empty starting at `floor_pos`.
+    pub fn dflash2_reset(&self, floor_pos: u64) -> Result<()> {
+        // SAFETY: live device handle.
+        check(unsafe { ffi::sd_dflash2_reset(self.handle, floor_pos) })?;
+        Ok(())
+    }
+
+    /// Ingest `rows` (`1..=8`) committed verify-pass target features directly from this GPU's
+    /// verify tap into the DFlash2 sliding KV ring at `[base_pos, base_pos + rows)`.
+    pub fn dflash2_ingest_verify(&self, base_pos: u64, rows: usize) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows > VERIFY_MAX {
+            return Err("invalid Straydog DFlash2 verify ingest rows".into());
+        }
+        // SAFETY: live device handle; `source_kind = 0` reads device-resident verify tap.
+        check(unsafe { ffi::sd_dflash2_ingest(self.handle, 0, std::ptr::null(), base_pos, rows as u64) })?;
+        Ok(())
+    }
+
+    /// Ingest `rows` (`1..=2048`) prefill target features directly from this GPU's FP16 prefill
+    /// tap into the DFlash2 sliding KV ring at `[base_pos, base_pos + rows)`.
+    pub fn dflash2_ingest_prefill(&self, base_pos: u64, rows: usize) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows > SLIDING_WINDOW {
+            return Err("invalid Straydog DFlash2 prefill ingest rows".into());
+        }
+        // SAFETY: live device handle; `source_kind = 1` reads device-resident FP16 prefill tap.
+        check(unsafe { ffi::sd_dflash2_ingest(self.handle, 1, std::ptr::null(), base_pos, rows as u64) })?;
+        Ok(())
+    }
+
+    /// Ingest `rows` (`1..=2048`) target features from host F32 memory (`rows * 12800` floats).
+    pub fn dflash2_ingest_host(&self, tap: &[f32], base_pos: u64, rows: usize) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows > SLIDING_WINDOW || tap.len() != rows * TARGET_FEATURE_DIM {
+            return Err("invalid Straydog DFlash2 host tap ingest".into());
+        }
+        // SAFETY: live device handle; `tap` holds `rows * 12800` finite f32 values.
+        check(unsafe {
+            ffi::sd_dflash2_ingest(self.handle, 2, tap.as_ptr().cast(), base_pos, rows as u64)
+        })?;
+        Ok(())
+    }
+
+    /// Run one DFlash2 block-diffusion draft pass over `noise_embeddings` (`block_size * 2560` F32)
+    /// at `start_pos`. Returns `(hidden_proj [(block_size - 1) * 256], optional_normed_hidden [(block_size - 1) * 2560])`
+    /// and retains the trailing `block_size - 1` normalized hidden vectors on device for [`Backend::dflash2_head`].
+    pub fn dflash2_draft(
+        &self,
+        start_pos: u64,
+        block_size: usize,
+        noise_embeddings: &[f32],
+        return_hidden: bool,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
+        if !(2..=VERIFY_MAX).contains(&block_size) || noise_embeddings.len() != block_size * HIDDEN {
+            return Err("invalid Straydog DFlash2 draft inputs".into());
+        }
+        let gamma = block_size - 1;
+        let mut h_proj = vec![0.0f32; gamma * SELECTOR_RANK];
+        let mut hidden = return_hidden.then(|| vec![0.0f32; gamma * HIDDEN]);
+        let hidden_ptr = hidden.as_mut().map_or(std::ptr::null_mut(), Vec::as_mut_ptr);
+        // SAFETY: sized output buffers and live device handle.
+        check(unsafe {
+            ffi::sd_dflash2_draft(
+                self.handle,
+                start_pos,
+                block_size as u64,
+                noise_embeddings.as_ptr(),
+                h_proj.as_mut_ptr(),
+                hidden_ptr,
+            )
+        })?;
+        Ok((h_proj, hidden))
+    }
+
+    /// Queue one DFlash2 block-diffusion draft pass without synchronizing or downloading `h_proj`.
+    /// Call [`Backend::dflash2_head_with_proj`] immediately after to retrieve both `top_k` and `h_proj`
+    /// in a single GPU-to-host synchronization.
+    pub fn dflash2_draft_async(
+        &self,
+        start_pos: u64,
+        block_size: usize,
+        noise_embeddings: &[f32],
+    ) -> Result<()> {
+        if !(2..=VERIFY_MAX).contains(&block_size) || noise_embeddings.len() != block_size * HIDDEN {
+            return Err("invalid Straydog DFlash2 draft inputs".into());
+        }
+        // SAFETY: live device handle; null outputs skip host download and retain h_proj on device.
+        check(unsafe {
+            ffi::sd_dflash2_draft(
+                self.handle,
+                start_pos,
+                block_size as u64,
+                noise_embeddings.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Project the trailing `rows` (`1..=7`) normalized hidden vectors left on device by
+    /// [`Backend::dflash2_draft`] through the shared target `lm_head` (`head_operand`), returning
+    /// each row's `top` greatest `(logit, token_id)` pairs.
+    pub fn dflash2_head(
+        &mut self,
+        head_operand: &Operand,
+        rows: usize,
+        top: usize,
+        split: Option<(u64, *mut c_void)>,
+    ) -> Result<Vec<Vec<(f32, u32)>>> {
+        let (top_k, _) = self.dflash2_head_inner(head_operand, rows, top, split, false)?;
+        Ok(top_k)
+    }
+
+    /// Project the trailing `rows` normalized hidden vectors through `lm_head` and download both
+    /// `top_k` and `h_proj` (`rows * 256` F32) in a single host synchronization.
+    pub fn dflash2_head_with_proj(
+        &mut self,
+        head_operand: &Operand,
+        rows: usize,
+        top: usize,
+        split: Option<(u64, *mut c_void)>,
+    ) -> Result<(Vec<Vec<(f32, u32)>>, Vec<f32>)> {
+        let (top_k, h_proj) = self.dflash2_head_inner(head_operand, rows, top, split, true)?;
+        Ok((top_k, h_proj.unwrap_or_default()))
+    }
+
+    fn dflash2_head_inner(
+        &mut self,
+        head_operand: &Operand,
+        rows: usize,
+        top: usize,
+        split: Option<(u64, *mut c_void)>,
+        fetch_h_proj: bool,
+    ) -> Result<(Vec<Vec<(f32, u32)>>, Option<Vec<f32>>)> {
+        if !(1..VERIFY_MAX).contains(&rows) || !(1..=64).contains(&top) || head_operand.cols != HIDDEN as u64 {
+            return Err("invalid Straydog DFlash2 head request".into());
+        }
+        let vocabulary = head_operand.rows;
+        if !(1..=VOCABULARY).contains(&vocabulary)
+            || split.is_some_and(|(s, _)| s == 0 || s >= vocabulary)
+        {
+            return Err("invalid Straydog DFlash2 head vocabulary".into());
+        }
+        let (ptrs, kinds) = self.operands(std::slice::from_ref(head_operand))?;
+        let mut best = vec![0.0f32; rows * 2 * top];
+        let mut h_proj = fetch_h_proj.then(|| vec![0.0f32; rows * SELECTOR_RANK]);
+        let h_proj_ptr = h_proj.as_mut().map_or(std::ptr::null_mut(), Vec::as_mut_ptr);
+        let (split_at, peer) = split.unwrap_or((0, std::ptr::null_mut()));
+        // SAFETY: pinned head weight, sized buffers, and valid peer head when split > 0.
+        check(unsafe {
+            ffi::sd_dflash2_head(
+                self.handle,
+                ptrs[0],
+                kinds[0],
+                vocabulary,
+                split_at,
+                peer,
+                rows as u64,
+                top as u32,
+                best.as_mut_ptr(),
+                h_proj_ptr,
+            )
+        })?;
+        let top_k = best.chunks_exact(2 * top).map(|row| top_pairs(row, top)).collect();
+        Ok((top_k, h_proj))
+    }
+}

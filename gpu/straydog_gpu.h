@@ -526,11 +526,6 @@ int sd_op_scale_rows(void* handle, float* x, const float* scalars, uint64_t rows
 
 /* Layer operations */
 int sd_hyperconnection(void* handle, void* const* pointers, const int* kinds, uint64_t steps, int inject, const float* input, float* output);
-int sd_gdn_sequence(void* handle, void* const* pointers, const int* kinds, void* conv, void* recurrent, uint64_t steps, const float* input, float* output);
-int sd_qsa_sequence(void* handle, void* const* pointers, const int* kinds, void* kv, void* index, void* scratch, uint64_t context, uint64_t position, uint64_t steps, const float* input, float* output);
-int sd_delta_sequence(void* handle, void* state, uint64_t heads, uint64_t dimension, uint64_t steps, const float* input, uint64_t input_count, float* output, uint64_t output_count);
-int sd_attention_sequence(void* handle, void* state, uint64_t context, uint64_t base, uint64_t steps, uint64_t selected, const float* input, uint64_t input_count, float* output, uint64_t output_count);
-int sd_moe(void* handle, void* const* pointers, const int* kinds, uint64_t experts, void* workspace, uint64_t steps, const int32_t* selected, const float* probabilities, const float* input, float* output);
 int sd_ple(void* handle, void* const* pointers, const int* kinds, void* history, uint64_t steps, const float* embeddings, const float* hidden, float* output);
 int sd_ple_rows(void* handle, void* const* pointers, const int* kinds, void* history, uint64_t steps, const float* embeddings, const float* hidden, float* output);
 int sd_prefill_ple(void* handle, void* const* pointers, const int* kinds, void* history, uint64_t steps, const float* embeddings, uint64_t layer);
@@ -699,7 +694,6 @@ int sd_execution_counts(void* handle, uint64_t* graphs, uint64_t* replays, uint6
 int sd_experts_finalize(void* handle);
 void* sd_resident_moe_create(void* handle, void* const* pointers, const int* kinds, uint64_t experts, void* workspace, uint64_t capacity);
 void* sd_resident_moe_part(void* handle, void* const* pointers, const int* kinds, uint64_t experts, uint64_t first, uint64_t count, int shared, void* workspace, uint64_t capacity);
-int sd_resident_moe(void* handle, void* plan, uint64_t steps, const float* input, float* output);
 int sd_helper_moe(void* handle, uint64_t layer, void* plan);
 int sd_peer_attach(void* first, void* second, uint64_t rows);
 /* 1: the linked devices write each other's VRAM; 0: through host memory; -1: not linked; -2: failure. */
@@ -767,7 +761,6 @@ int sd_hybrid_unmap(void* handle, const void* gate, uint64_t* found);
    returns (a CPU read still under way is an error and leaves the plan as it was); the plan's view for the assist is dropped, and sd_hybrid_assist
    maps the new memory. `found` is 1 where this device holds the plan. */
 int sd_hybrid_repoint(void* handle, const void* from, const uint8_t* const* host, const uint8_t* const* base, int copy, uint64_t* found);
-int sd_hybrid_decay(double decay);
 int sd_hybrid_timing(void* handle, uint64_t* wait_ns, uint64_t* cpu_ns, uint64_t* swapped, uint64_t* assisted);
 int sd_hybrid_counts(void* handle, uint64_t* gpu, uint64_t* cpu, uint64_t* streamed, uint64_t* cached);
 /* The routes of prompt batches' experts beyond the slots that the CPU computed instead of the bus streaming the experts. */
@@ -919,6 +912,56 @@ int sd_qwen_vision_block(void* handle, const sd_qwen_vision_layer* layer, float*
 /* The merger over `x` after the last block: `out` is [patches / 4][2560], F32. */
 int sd_qwen_vision_merge(void* handle, const float* x, const sd_qwen_vision_merger* merger, uint64_t patches, void* scratch,
                          uint64_t scratch_bytes, float* out);
+
+/* Qwen3.8-Flash-Next DFlash2 block-diffusion drafter (gpu/dflash2.hpp). */
+typedef struct sd_dflash2_layer {
+    const void* attn_norm;
+    const void* attn_base;
+    const void* attn_kproj;
+    int attn_kproj_kind;
+    const void* q_proj;
+    int q_proj_kind;
+    const void* k_proj;
+    int k_proj_kind;
+    const void* v_proj;
+    int v_proj_kind;
+    const void* o_proj;
+    int o_proj_kind;
+    const void* q_norm;
+    const void* k_norm;
+    const void* ffn_norm;
+    const void* ffn_base;
+    const void* ffn_kproj;
+    int ffn_kproj_kind;
+    const void* gate_proj;
+    int gate_proj_kind;
+    const void* up_proj;
+    int up_proj_kind;
+    const void* down_proj;
+    int down_proj_kind;
+} sd_dflash2_layer;
+
+typedef struct sd_dflash2_weights {
+    const void* fc;
+    int fc_kind;
+    const void* hidden_norm;
+    const void* norm;
+    const void* hidden_proj;
+    int hidden_proj_kind;
+    sd_dflash2_layer layers[5];
+} sd_dflash2_weights;
+
+int sd_dflash2_enable_tap(void* handle, uint64_t prefill_rows);
+int sd_dflash2_arm_prefill(void* handle, uint64_t tap_begin, uint64_t tap_count);
+int sd_dflash2_copy_tap(void* dst_handle, void* src_handle, int prefill, uint64_t dst_row, uint64_t src_row,
+                        uint64_t rows, uint32_t slot_mask);
+int sd_dflash2_create(void* handle, const sd_dflash2_weights* weights);
+int sd_dflash2_reset(void* handle, uint64_t floor_pos);
+int sd_dflash2_ingest(void* handle, int source_kind, const void* host_tap, uint64_t base_pos, uint64_t rows);
+int sd_dflash2_draft(void* handle, uint64_t start_pos, uint64_t block_size, const float* noise_embeddings,
+                     float* hidden_proj_out, float* hidden_out);
+int sd_dflash2_head(void* handle, const void* head_weight, int head_kind, uint64_t vocabulary, uint64_t split,
+                    void* peer_head, uint64_t rows, unsigned int top_count, float* best_out, float* hidden_proj_out);
 
 #ifdef __cplusplus
 }

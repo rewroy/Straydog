@@ -8,6 +8,7 @@
 //! <file>" or "reused <path> as <file>".
 
 mod assets;
+pub mod dflash2;
 mod http;
 mod mtp;
 mod vision;
@@ -235,6 +236,12 @@ pub fn fetch_assets(root: &Path, id: bundle::Id, offline: bool, authenticate_exi
 /// `keep_source` keeps them for the next build.
 pub fn fetch_drafter(root: &Path, keep_source: bool, progress: Progress) -> Result<PathBuf, String> {
     build_drafter(root, keep_source, progress).map_err(|error| error.to_string())
+}
+
+/// Download (or reuse) `incoai/Qwen3.8-Flash-Next-DFlash2` into `root` and build the
+/// deterministic Q8_0 DFlash2 drafter GGUF (`Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf`).
+pub fn fetch_dflash(root: &Path, keep_source: bool, progress: Progress) -> Result<PathBuf, String> {
+    dflash2::fetch(root, keep_source, progress).map_err(|error| error.to_string())
 }
 
 fn build_drafter(root: &Path, keep_source: bool, progress: Progress) -> io::Result<PathBuf> {

@@ -19,34 +19,80 @@ use std::path::{Component, Path, PathBuf};
 mod tree;
 pub use tree::{prepare, ProcessTree};
 
-/// The engine's own switches, passed to the worker on both systems when the server's environment sets them: DS41_PROFILE (the engines'
-/// phase timing, which a request's log line reports), DeepSeek-V4.1's drafts (DS41_DRAFTS, DS41_DSPARK, DS41_DSPARK_RESIDENT, DS41_DSPARK_WIDTH),
-/// STRAYDOG_DIRECT (the GPU queues written directly), STRAYDOG_EXPAND_BLOCKS (=0: GEMM weights expanded to FP16 a value a thread), STRAYDOG_ENGRAM (the engram table Qwen3.8 reads), STRAYDOG_EXPERT_FLOOR (speed
-/// first's router weight floor), STRAYDOG_VISION_GPU (=0: Qwen3.8's vision encoder on the CPU, not the first GPU), STRAYDOG_VISION_FLASH (=0: the vision encoder's attention with its scores in memory on RDNA4, not fused), STRAYDOG_CPU_INT8 (=0: the CPU experts' F32 path), STRAYDOG_CPU_AVX512 (=0: their kernels of a
-/// CPU without AVX-512, to measure those on one with it), STRAYDOG_PROMPT_CPU (=0: a prompt batch streams every expert beyond the
-/// slots, none to the CPU), STRAYDOG_PEER_DIRECT (=0: two GPUs linked through host memory, as on Windows) and STRAYDOG_HOST_REGISTER_READ_ONLY
-/// (=0: the GPUs are taken as unable to register host memory read-only, so the expert banks are page-locked as copies, to try that on a GPU that
-/// can); a prompt's layer order (STRAYDOG_LAYER_PREFILL, the rows of its passes STRAYDOG_LAYER_PREFILL_ROWS, where they are held
-/// STRAYDOG_LAYER_ROWS_VRAM, how the ones that stay on the host move STRAYDOG_LAYER_ROWS_OVERLAP whether the prompt's MTP prologue hands its rows to the layer on the device STRAYDOG_MTP_PROLOGUE_SPAN, how a layer-order pass reads its banks STRAYDOG_LAYER_BANK_DIRECT (=1 around the page cache, =0 through it; unset, around it only where memory could not keep them) and whether it reads a layer found in memory through the cache STRAYDOG_LAYER_BANK_RESIDENT, whether it keeps its read-ahead buffers for the next pass STRAYDOG_LAYER_BANK_KEEP and its host rows STRAYDOG_LAYER_ROWS_KEEP, on how many threads a read ahead copies its banks from memory STRAYDOG_RESIDENT_COPIERS and in what pieces STRAYDOG_COPY_PIECE_MIB, whether it keeps the trees' leaf levels STRAYDOG_TREE_LEAVES, and STRAYDOG_LOCK_DURING_PREFILL, the
-/// locking behind "ready" going on meanwhile, which the worker's own code reads); STRAYDOG_KV (=f16: Qwen3.8's K/V held as
-/// FP16, not Q8_0); STRAYDOG_KV_START (=N: the positions a partially resident Qwen3.8's K/V starts with, 32768 where it is not set; 0 or the
-/// context: the whole context from the start); STRAYDOG_KV_CACHE_RETAIN (the expert slots kept across a K/V growth: =0 turns it off); STRAYDOG_EXPERT_COPIES (=oldest: a host slot is taken from the oldest copy of an expert VRAM holds too); STRAYDOG_EXPERT_PROBATION (=N: a newly filled expert goes in N thousandths of its class's slots from the cold end of the order, 100 where it is not set with STRAYDOG_EXPERT_LRFU=0, 0 with LRFU; 0: as just used); STRAYDOG_EXPERT_LRFU (=H: each class's VRAM order by LRFU score, scores halving every H times its slots of uses, 2 where it is not set; =0: by the last use, with the probation); STRAYDOG_PREFILL_WIDE (=off: a long read's batches are not widened; N: the rows to try); STRAYDOG_DELTA_SCAN (=token: a long read scans its DeltaNet layers token by token); STRAYDOG_HC (=blas: a long read's HyperConnections keep their two kernels, hipblasGemmEx and the finish); STRAYDOG_PARTS_OVERLAP (=off: a long read's sends between the two GPUs of Qwen3.8's layers in parts stay in the compute's order, none beside it); STRAYDOG_PREFILL_OVERLAP (=0: a partially resident read on two NVIDIA GPUs takes their layers one after the other, not different batches at once); STRAYDOG_PRESTAGE (the staging slots a wide read on two NVIDIA GPUs asks its layer's experts ahead into, 0: none); STRAYDOG_SPLIT (=N: the second GPU's first layer of a partially resident Qwen3.8 on two GPUs, in place of the balance of weight bytes); STRAYDOG_PIPELINE (=1: greedy verification passes of a partially resident Qwen3.8 on two NVIDIA GPUs overlap, the first GPU starting the next pass on a guess of its tokens; STRAYDOG_PIPELINE_FORCE_MISS=N, a test's: the guess made wrong every Nth pass); STRAYDOG_FRONT_CHAIN (=0: a partially resident Qwen3.8's first layer and PLE layer of a verification go through the host on NVIDIA GPUs, as before they were chained on the device; =check: chained, and the PLE layer's rows again through the host, the floats that differ counted); STRAYDOG_ASSIST (=N, the missed experts the GPU takes over the bus: on a CUDA build a layer's pass whose rows miss at most N distinct experts has the GPU take them all, and one that misses more leaves them all to the CPU; on a HIP build N is the most of a row's misses the GPU takes, a share of them, the CPU taking the rest; 0: the CPU takes every miss; a CUDA build's MTP draft layer leaves its misses to the CPU whatever N is; where it is not set a CUDA build takes 0 and a HIP build lets its tuner choose); and the engines' development switches, each the one place
-/// the engine reads it: Qwen3.8's STRAYDOG_HOST_TIER (=1 or 0: whether, where whole layers do not fit the lock budget, the most routed experts of every layer are copied in their place; on by default on a CUDA build on Windows), STRAYDOG_CAPTURE (=0: a prompt's last checkpoint ends a batch, not taken inside it), STRAYDOG_INTERLEAVE (=1 or 0: whether a partially resident 2-row verification interleaves its rows, which the engine otherwise chooses), STRAYDOG_Q8, STRAYDOG_EXPERT_Q8 (its _LANES and _GRID), STRAYDOG_PROMPT_Q8 (=0: a prompt batch's routed experts on FP16, not INT8, on CUDA), STRAYDOG_HC_Q8, STRAYDOG_PARTS, STRAYDOG_MTP_PARTS and STRAYDOG_DRAFT_VOCABULARY, and
-/// DeepSeek-V4.1's DS41_ ones. One list for both: a switch named on one system's list alone never reached the other's worker (speed first
-/// and the engram table did nothing in a Linux worker), and one on neither never reached a worker at all (the layer order's rows and the K/V's
-/// format measured nothing on 2026-11-11): every name the engine reads is here or a test's (the test below).
-pub const ENGINE_VARIABLES: [&str; 124] = ["STRAYDOG_MOE_PIPE", "DS41_DSPARK_W1_Q8", "STRAYDOG_LAYER_ROWS_KEEP", "STRAYDOG_BANK_BUFFER_LOCK", "DS41_DSPARK_W2_Q8", "DS41_PREFETCH_FIRST", "STRAYDOG_TREE_LEAVES", "STRAYDOG_COPY_PIECE_MIB", "STRAYDOG_RESIDENT_COPIERS", "STRAYDOG_LAYER_BANK_KEEP", "STRAYDOG_LAYER_BANK_RESIDENT", "STRAYDOG_HEAD_TOUCH", "STRAYDOG_TREE_WARM", "STRAYDOG_EXPAND_BLOCKS", "STRAYDOG_MTP_PROLOGUE_SPAN", "STRAYDOG_CPU_PAIR", "STRAYDOG_CHECKPOINTS", "STRAYDOG_CHECKPOINT_GIB", "STRAYDOG_PREGATHER", "STRAYDOG_PREGATHER_ROWS", "STRAYDOG_HOST_TIER", "STRAYDOG_HOST_FLOOR", "STRAYDOG_COPY_BATCH", "STRAYDOG_KEEP_FREE", "STRAYDOG_CAPTURE", "STRAYDOG_INTERLEAVE", "STRAYDOG_LAYER_ROWS_OVERLAP", "STRAYDOG_PROMPT_Q8", "STRAYDOG_LAYER_BANK_DIRECT", "STRAYDOG_LAYER_BANK_BUFFERS", "STRAYDOG_QSA_MMA", "STRAYDOG_GDN_SCAN", "STRAYDOG_HC_FUSED", "STRAYDOG_PIPELINE_DRAWS", "STRAYDOG_PROMPT_PASSES_OVERLAP", "STRAYDOG_PROMPT_REFRESH_AHEAD", "STRAYDOG_PROMPT_PASSES", "STRAYDOG_PIPELINE_DRAWN_GUESSES", "STRAYDOG_DRAFTER_RESIDENT", "STRAYDOG_PIPELINE_HEAD_SHARE", "STRAYDOG_LOCK_BUDGET", "STRAYDOG_EXPERT_Q8", "STRAYDOG_EXPERT_Q8_LANES", "STRAYDOG_EXPERT_Q8_GRID", "DS41_PROFILE", "DS41_DRAFTS", "DS41_DSPARK", "DS41_DSPARK_RESIDENT", "DS41_DSPARK_WIDTH", "STRAYDOG_DIRECT",
-                                         "STRAYDOG_ENGRAM", "STRAYDOG_EXPERT_FLOOR", "STRAYDOG_CPU_INT8", "STRAYDOG_CPU_AVX512", "STRAYDOG_VISION_GPU", "STRAYDOG_VISION_FLASH",
-                                         "STRAYDOG_PROMPT_CPU", "STRAYDOG_LAYER_PREFILL", "STRAYDOG_PEER_DIRECT",
-                                         "STRAYDOG_HOST_REGISTER_READ_ONLY", "STRAYDOG_LAYER_PREFILL_ROWS", "STRAYDOG_LOCK_DURING_PREFILL", "STRAYDOG_KV",
-                                         "STRAYDOG_Q8", "STRAYDOG_HC_Q8", "STRAYDOG_PARTS", "STRAYDOG_MTP_PARTS", "STRAYDOG_DRAFT_VOCABULARY",
-                                         "DS41_CHECK_SLOTS", "DS41_COUNT_VIEWS", "DS41_EXPANSIONS", "DS41_FP16_CHECKS", "DS41_FULL_DECODER",
-                                         "DS41_GATE_UP_FIRST", "DS41_HEADS_FIRST", "DS41_HITS_FIRST", "DS41_LEND", "DS41_LEND_ROWS",
-                                         "DS41_LEND_STATE", "DS41_LEND_EXPANSIONS", "DS41_SUM_OVERLAP", "DS41_PREPARED_QUERIES", "DS41_ATTENTION_BUFFERS", "DS41_LINK", "DS41_NO_GRAPHS", "DS41_PREDICT", "DS41_PREDICT_DRIVE", "DS41_Q8",
-                                         "DS41_ROUTE_READBACK", "DS41_SLOT_WMMA", "STRAYDOG_LAYER_ROWS_VRAM", "STRAYDOG_PREFILL_WIDE", "STRAYDOG_DELTA_SCAN",
-                                         "STRAYDOG_HC", "STRAYDOG_PARTS_OVERLAP", "STRAYDOG_PREFILL_WIDE_FROM", "STRAYDOG_PRESTAGE", "STRAYDOG_SPLIT", "STRAYDOG_PIPELINE",
-                                         "STRAYDOG_PIPELINE_FORCE_MISS", "STRAYDOG_PREFILL_OVERLAP", "STRAYDOG_FRONT_CHAIN", "STRAYDOG_ASSIST", "STRAYDOG_ASSIST_CONFIRM_INTERVAL",
-                                         "STRAYDOG_PREFILL_PHASES", "STRAYDOG_MOE_EAGER", "STRAYDOG_PIPELINE_DRAFTS", "STRAYDOG_PIPELINE_CPU_THREADS", "STRAYDOG_PIPELINE_GATE", "STRAYDOG_PIPELINE_ASSIST", "STRAYDOG_PIPELINE_LONE", "STRAYDOG_PIPELINE_SWAPS", "STRAYDOG_PIPELINE_RECOVER", "STRAYDOG_PIPELINE_MTP_BATCH", "STRAYDOG_STATE_DIGEST", "STRAYDOG_PIPELINE_HANDOVER", "STRAYDOG_PIPELINE_NO_COPY", "STRAYDOG_PIPELINE_PASS_LOG", "STRAYDOG_KV_START", "STRAYDOG_KV_CACHE_RETAIN", "STRAYDOG_EXPERT_COPIES", "STRAYDOG_EXPERT_PROBATION", "STRAYDOG_EXPERT_LRFU", "STRAYDOG_VRAM_DIAGNOSTIC"];
+/// The engine's allowlisted environment variables passed to the isolated worker on both Linux
+/// (bubblewrap) and Windows (AppContainer). Every variable read by the engine (`crates/straydog-engine/src`
+/// and `gpu/`) or the worker must be listed here (enforced by `every_variable_the_engine_reads_reaches_the_worker`).
+pub const ENGINE_VARIABLES: [&str; 64] = [
+    // Configuration, numerics & CLI-linked controls
+    "STRAYDOG_ENGRAM",
+    "STRAYDOG_EXPERT_FLOOR",
+    "STRAYDOG_KV",
+    "STRAYDOG_Q8",
+    "DS41_Q8",
+    "DS41_DRAFTS",
+    "DS41_DSPARK",
+    "DS41_DSPARK_RESIDENT",
+    "DS41_DSPARK_WIDTH",
+    // Runtime fallback & memory / placement controls
+    "STRAYDOG_LOCK_BUDGET",
+    "STRAYDOG_PREGATHER",
+    "STRAYDOG_HOST_TIER",
+    "STRAYDOG_CHECKPOINTS",
+    "STRAYDOG_CHECKPOINT_GIB",
+    "STRAYDOG_KV_START",
+    "STRAYDOG_KV_CACHE_RETAIN",
+    "STRAYDOG_LAYER_PREFILL",
+    "STRAYDOG_LAYER_PREFILL_ROWS",
+    "STRAYDOG_LAYER_BANK_DIRECT",
+    "STRAYDOG_PREFILL_WIDE",
+    "STRAYDOG_PRESTAGE",
+    "STRAYDOG_SPLIT",
+    // Execution, kernel & hardware fallback controls
+    "STRAYDOG_DIRECT",
+    "STRAYDOG_MOE_PIPE",
+    "STRAYDOG_GDN_SCAN",
+    "STRAYDOG_QSA_MMA",
+    "STRAYDOG_PROMPT_Q8",
+    "STRAYDOG_EXPERT_Q8",
+    "STRAYDOG_PROMPT_CPU",
+    "STRAYDOG_VISION_GPU",
+    "STRAYDOG_ASSIST",
+    "STRAYDOG_INTERLEAVE",
+    "DS41_NO_GRAPHS",
+    "DS41_SLOT_WMMA",
+    "DS41_PREDICT",
+    "DS41_PREDICT_DRIVE",
+    // Diagnostics, profiling & hardware-compatibility tests
+    "DS41_PROFILE",
+    "DS41_CHECK_SLOTS",
+    "DS41_COUNT_VIEWS",
+    "DS41_FP16_CHECKS",
+    "DS41_FULL_DECODER",
+    "STRAYDOG_CPU_INT8",
+    "STRAYDOG_CPU_AVX512",
+    "STRAYDOG_PEER_DIRECT",
+    "STRAYDOG_HOST_REGISTER_READ_ONLY",
+    "STRAYDOG_PREFILL_PHASES",
+    "STRAYDOG_VRAM_DIAGNOSTIC",
+    // Two-NVIDIA-GPU pipelined verification controls (model_pipeline.rs)
+    "STRAYDOG_PIPELINE",
+    "STRAYDOG_PIPELINE_FORCE_MISS",
+    "STRAYDOG_PIPELINE_DRAWS",
+    "STRAYDOG_PIPELINE_DRAWN_GUESSES",
+    "STRAYDOG_PIPELINE_HEAD_SHARE",
+    "STRAYDOG_PIPELINE_DRAFTS",
+    "STRAYDOG_PIPELINE_CPU_THREADS",
+    "STRAYDOG_PIPELINE_GATE",
+    "STRAYDOG_PIPELINE_ASSIST",
+    "STRAYDOG_PIPELINE_LONE",
+    "STRAYDOG_PIPELINE_SWAPS",
+    "STRAYDOG_PIPELINE_RECOVER",
+    "STRAYDOG_PIPELINE_MTP_BATCH",
+    "STRAYDOG_PIPELINE_HANDOVER",
+    "STRAYDOG_PIPELINE_NO_COPY",
+    "STRAYDOG_PIPELINE_PASS_LOG",
+    "STRAYDOG_STATE_DIGEST",
+];
 
 #[cfg(any(windows, test))]
 mod appcontainer;
@@ -432,8 +478,8 @@ mod engine_variables_tests {
         ("STRAYDOG_LAYER_DIAGNOSTIC_OUT", "the layer-order diagnostic test's output directory (layer_prefill_diagnostics.rs)"),
     ];
 
-    /// What the worker's own code reads beside the engine's (behind.rs: the locking behind "ready").
-    const WORKER_READS: [&str; 2] = ["STRAYDOG_LOCK_DURING_PREFILL", "STRAYDOG_VRAM_DIAGNOSTIC"];
+    /// What the worker's own code reads beside the engine's.
+    const WORKER_READS: [&str; 1] = ["STRAYDOG_VRAM_DIAGNOSTIC"];
 
     /// The names given as string literals to `calls` in the files under `root` with one of `extensions`, with the file each is read in.
     fn names_read(root: &Path, extensions: &[&str], calls: &[&str]) -> Vec<(String, PathBuf)> {

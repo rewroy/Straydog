@@ -1,0 +1,1164 @@
+//! One GPU: its pinned weights, sequence state and native execution plans.
+//!
+//! Every weight the engine uses is pinned for the life of the placement (full or partial
+//! residency), so nothing is ever evicted; an upload that does not fit the budget is an
+//! error. Operands carry their bytes, which are copied only on first use of their key.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::{c_int, c_void};
+
+use indexmap::IndexMap;
+use straydog_gpu::ffi;
+
+use crate::formats;
+
+
+mod budget;
+mod cpu_experts;
+mod dflash2;
+mod exec;
+mod host_rows;
+mod hybrid;
+mod prefill;
+mod state;
+#[cfg(test)]
+mod tests;
+
+pub use budget::{
+    kv_cache_retention_requested, kv_q8_row, kv_q8_values, kv_row_floats, partial_state_bytes,
+    decoder_workspace_bytes, KvFormat, MemoryAccounting, ALLOCATION_TAIL, KV_CACHE_RETAIN_COUNTERS,
+    KV_ROW_FLOATS_F16, MOE_CHUNK_ROWS, PREFILL_ROWS_MAX, VERIFY_MAX, VOCABULARY, WIDTH, HIDDEN,
+};
+pub(crate) use budget::{
+    layer_rows_refusal, next_slot_attempt, rows_lock_refusal, rows_ring_shape, LONG_PREFILL_ROWS,
+};
+#[allow(unused_imports)]
+use budget::*;
+
+pub use cpu_experts::{
+    cpu_error, expert_bytes, load_iq_tables, CpuExperts, SpanAbort, SPAN_ABORTED,
+};
+pub use dflash2::{dflash2_copy_tap, DFLASH2_GPU_OPERANDS};
+#[allow(unused_imports)]
+use cpu_experts::*;
+
+pub use host_rows::{
+    fail_streamed_chunk, gather_ahead_on, host_alloc, host_free, host_registers_read_only,
+    host_visible, lock_host_range, refuse_host_allocations, refuse_host_copies, unlock_host_range,
+    zeroed_floats, Filler, HostRows, PageAlignedFloats, PageLock, RowsLock, RowsOverlap,
+    RowsOverlapBegin, HOST_NO_MEMORY,
+};
+#[allow(unused_imports)]
+use host_rows::*;
+
+/// What a drafter's head says of its row: its most likely token and that token's probability, or, asked for its `top`, those
+/// logits and tokens, most likely first (the probability then 1: the host draws the draft from them).
+pub struct Draft {
+    pub token: i32,
+    pub confidence: f32,
+    pub top: Vec<(f32, u32)>,
+}
+
+/// A row's `top` pairs as a head returns them: its `top` values, then their tokens as the bits of the same words.
+fn top_pairs(row: &[f32], top: usize) -> Vec<(f32, u32)> {
+    row[..top].iter().zip(&row[top..]).map(|(&logit, &token)| (logit, token.to_bits())).collect()
+}
+
+pub type Result<T> = std::result::Result<T, String>;
+
+
+/// A software wait timeout whose native queues were drained and export counters aligned.
+pub const HYBRID_WAIT_RECOVERED: &str = "the GPU wait timed out; the interrupted pass was discarded";
+
+/// A head's rows: each row's first maximum, its logits and its probability when asked.
+/// A verification head's rows for drawing the next tokens: every logit, or (`Top`) each row's greatest logits with their
+/// tokens, most likely first and the lower token first on a tie. Penalized draws must prove these raw candidates are
+/// complete after the penalty, or re-read full logits from retained hidden rows (Sampling::target_read_top).
+pub enum Scores {
+    Logits(Vec<f32>),
+    Top(Vec<Vec<(f32, u32)>>),
+}
+pub type Head = (Vec<i32>, Option<Scores>, Option<Vec<f32>>);
+/// The floats a row of the host exchange holds before its CPU result (gpu/hybrid_slots.hpp hybrid_row_floats).
+pub const ROUTE_ROW_FLOATS: usize = 2608 + 2560;
+/// A layer's router run two ways ([`Backend::route_check`]): each result holds the separate kernels' copy and then the one kernel's.
+pub struct RouteCheck {
+    /// Whether the one kernel took these shapes (else the second copies are zeros).
+    pub fused: bool,
+    pub scores: Vec<f32>,
+    pub selected: Vec<i32>,
+    pub probabilities: Vec<f32>,
+    pub exported: Vec<f32>,
+}
+
+/// Where a head's rows are: on the host, or in a decoder layer's workspace on the head's device.
+#[derive(Clone, Copy)]
+pub enum Rows<'a> {
+    Host(&'a [f32]),
+    Layer(usize),
+}
+
+
+fn last_error() -> String {
+    straydog_gpu::last_error().to_string()
+}
+
+fn check(status: c_int) -> Result<c_int> {
+    straydog_gpu::check(status).map_err(|error| error.to_string())
+}
+
+fn pointer(result: *mut c_void) -> Result<*mut c_void> {
+    if result.is_null() { Err(last_error()) } else { Ok(result) }
+}
+
+/// An operand's bytes: weights, weights of a GGML kind uploaded decoded to F32 (vectors), or
+/// (helper parts of expert parallelism) only its description.
+#[derive(Clone)]
+pub enum Data<'a> {
+    Bytes(&'a [u8]),
+    Decode(&'a [u8], u32),
+    /// Weights of a GGML kind uploaded quantized to Q8_0 (the operand's kind 8).
+    Quantize(&'a [u8], u32),
+    /// F32 values that are all BF16 values, uploaded as BF16 (the operand's kind 30): the same values in half the bytes
+    /// ([`bf16_exact`]).
+    Narrow(&'a [u8]),
+    /// A part of a matrix (a layer split across GPUs): pieces of the matrix's mapped bytes, each placed in the part's bytes.
+    Gather(Vec<Piece<'a>>),
+    /// Gather's part of a matrix of a GGML kind, uploaded quantized to Q8_0 (the operand's kind 8; the drafter's projections).
+    QuantizeGather(Vec<Piece<'a>>, u32),
+    Described,
+}
+
+/// Bytes of a weight placed in an upload at `at`: whole, or with `columns` row by row.
+#[derive(Debug, Clone, Copy)]
+pub struct Piece<'a> {
+    pub source: &'a [u8],
+    pub at: u64,
+    pub columns: Option<Columns>,
+}
+
+/// A run of every row's bytes: [first, first + width) of each source row of `pitch` bytes, rows
+/// `to_pitch` apart where they go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Columns {
+    pub pitch: u64,
+    pub first: u64,
+    pub width: u64,
+    pub to_pitch: u64,
+}
+
+impl Columns {
+    /// The bytes the run takes out of `source` (whole rows of it), packed.
+    pub(crate) fn gather(&self, source: &[u8], into: &mut [u8]) {
+        for (row, chunk) in source.chunks_exact(self.pitch as usize).enumerate() {
+            let to = row * self.to_pitch as usize;
+            into[to..to + self.width as usize].copy_from_slice(&chunk[self.first as usize..(self.first + self.width) as usize]);
+        }
+    }
+}
+
+/// An upload placed before its weights were read: the allocation and the mapped bytes that
+/// fill it once their chunk is authenticated (see `crate::load`), decoded to F32 for a kind.
+#[derive(Debug, Clone, Copy)]
+pub struct Pending {
+    pub pointer: *mut c_void,
+    pub source: *const u8,
+    pub bytes: usize,
+    pub decode: Option<u32>,
+    /// With `decode`: the decoded values quantized to Q8_0 rather than uploaded as F32.
+    pub quantize: bool,
+    /// With `decode` (F32): the values uploaded as BF16, each exactly (Data::Narrow).
+    pub narrow: bool,
+    /// Where the source's bytes go in the allocation (a piece of a part, Data::Gather): from `offset`, or with `columns`
+    /// a run of each row.
+    pub offset: u64,
+    pub columns: Option<Columns>,
+}
+
+// The source is only an address into the weights' mappings, never read through.
+unsafe impl Send for Pending {}
+
+
+#[derive(Clone)]
+pub struct Operand<'a> {
+    pub key: String,
+    pub data: Data<'a>,
+    pub kind: u32,
+    pub rows: u64,
+    pub cols: u64,
+}
+
+impl<'a> Operand<'a> {
+    pub fn bytes(key: impl Into<String>, data: &'a [u8], kind: u32, rows: u64, cols: u64) -> Operand<'a> {
+        Operand { key: key.into(), data: Data::Bytes(data), kind, rows, cols }
+    }
+}
+
+/// A vector's bytes decoded to `count` finite F32 values.
+/// Whether F32 bytes hold only BF16 values (each value's low 16 bits zero): an F32 tensor of a bundle converted from BF16 weights, as
+/// Unsloth's Qwen3.8 routers and shared-expert mixes are.
+pub fn bf16_exact(bytes: &[u8]) -> bool {
+    bytes.len().is_multiple_of(4) && bytes.chunks_exact(4).all(|value| value[0] == 0 && value[1] == 0)
+}
+
+/// F32 bytes as BF16, each value kept exactly; an error if one is not a BF16 value.
+pub fn narrow_bf16(bytes: &[u8], key: &str) -> Result<Vec<u8>> {
+    if !bf16_exact(bytes) {
+        return Err(format!("{key}: not BF16 values"));
+    }
+    Ok(bytes.chunks_exact(4).flat_map(|value| [value[2], value[3]]).collect())
+}
+
+pub fn decode_vector(bytes: &[u8], kind: u32, count: usize, key: &str) -> Result<Vec<f32>> {
+    let mut values = Vec::with_capacity(count);
+    formats::decode_into(kind, bytes, &mut values).map_err(|exc| format!("{key}: {exc}"))?;
+    if values.len() != count || !values.iter().all(|value| value.is_finite()) {
+        return Err("non-finite Straydog model parameters".into());
+    }
+    Ok(values)
+}
+
+fn float_bytes(values: &[f32]) -> &[u8] {
+    // SAFETY: f32 has no padding or invalid bit patterns as bytes.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Entry {
+    pub pointer: *mut c_void,
+    pub kind: c_int,
+    pub rows: u64,
+    pub cols: u64,
+}
+
+
+/// Floats of a sequence state copied out: `height` runs of `width` floats, `pitch` floats apart
+/// in the state, from float `offset`; `first` the first position they hold. They lie in `device`
+/// when it is given (a VRAM copy, freed by [`Backend::release_positions`]), else in `data`.
+pub struct StatePart {
+    key: String,
+    offset: u64,
+    pitch: u64,
+    width: u64,
+    height: u64,
+    first: u64,
+    data: Vec<f32>,
+    device: Option<crate::ops::Buffer>,
+}
+
+/// An indexer's rolling history: its last inputs, a ring by position (gpu/sparse_attention.hpp, qsa_history), so that a rewind's
+/// rows never overwrite the inputs a block completed after it still pools. A pass of eight rows that keeps one needs ten.
+const INDEX_HISTORY_ROWS: u64 = 16;
+/// Its floats, after the pooled blocks.
+const INDEX_HISTORY: u64 = INDEX_HISTORY_ROWS * 128;
+
+/// Copies of states this small always go to host memory (see `copy_out`).
+const HOST_COPY_BYTES: u64 = 256 << 10;
+
+/// VRAM a device keeps free when parked positions go to VRAM instead of host memory.
+const PARK_MARGIN: u64 = 512 << 20;
+
+/// The floats of a row the MTP layer's, the first layer's and the PLE layer's embeddings are staged in (`stage_rows`): the embedding width.
+const STAGED_ROW_FLOATS: u64 = 2560;
+
+/// One device, its stream and an explicit VRAM budget.
+pub struct Backend {
+    handle: *mut c_void,
+    pub ordinal: usize,
+    cache: HashMap<String, Entry>,
+    resident: HashSet<String>,
+    plans: HashMap<String, *mut c_void>,
+    helper_plans: HashMap<String, *mut c_void>,
+    decoder_layers: HashSet<usize>,
+    states: IndexMap<String, Entry>,
+    checkpoints: Vec<*mut c_void>,
+    /// A spare checkpoint buffer a prompt batch's capture fills ([`Backend::capture_at`]); the checkpoint it becomes trades buffers with it.
+    capture: Option<*mut c_void>,
+    checkpoint_states: Vec<*mut c_void>,
+    /// Bytes of one checkpoint buffer (the recurrent states packed).
+    checkpoint_bytes: u64,
+    prefill_capacity: u64,
+    slot_bytes: u64,
+    /// `create_expert_slots`' arguments, for a K/V growth to make the pool again (0: no pool).
+    slot_stage: u64,
+    /// The staging slots have a page-locked host mirror. Layer order gathers through it.
+    slot_mirror: bool,
+    /// The pool could not come back after giving up its VRAM.
+    slots_absent: bool,
+    slot_margin: u64,
+    /// A prompt batch's experts are CUDA's grouped FP16 and INT8 ones (configure_gemm): its workspace rows are MOE_GROUPED_ROW.
+    grouped_prompt: std::sync::atomic::AtomicBool,
+    slot_size: u64,
+    /// The prefill rows before a long prompt's batches took the slots' VRAM (see [`Backend::begin_long_prefill`]).
+    long_prefill: Option<u64>,
+    /// Temporary routed-bank allocation for a layer-ordered prompt.
+    layer_prefill_pool: Option<(*mut c_void, u64)>,
+    /// A layer-order pass's hidden rows held in VRAM ([`Backend::hold_layer_rows`]), or the ring of chunk slots that stands for them while they move
+    /// between the host and VRAM beside the compute ([`Backend::overlap_layer_rows`]), and their count: until finish_layer_prefill.
+    layer_rows: Option<(*mut c_void, u64)>,
+    registered: Vec<*mut c_void>,
+    pub batch_capacity: usize,
+    pub logical_capacity: usize,
+    pub output_capacity: u64,
+    /// The last of two devices that split the layers: it keeps a deferred prompt's MTP pairs
+    /// (see [`Backend::mtp_keep`]) when it holds the MTP layer.
+    pub keeps_mtp_rows: bool,
+    /// One of two devices that split every layer's experts: its help for the peer's batches
+    /// runs in a workspace of its own (`@moe:helper`), beside its own batch.
+    pub expert_parallel: bool,
+    /// Qwen3.8's layers split across this many devices (1, or 2: gpu/qwen_parts.hpp), this one running part `part` of each.
+    pub parts: u64,
+    pub part: u64,
+    /// With parts: the MTP layer (48) in parts too.
+    pub mtp_parts: bool,
+    /// Host states page-locking beside the weight upload, created by `finish_model_state`.
+    pending_host: Vec<(String, u64, u64)>,
+    /// While placing before the weights are read: uploads allocated but not yet filled.
+    deferred: Option<Vec<Pending>>,
+}
+
+/// Move prompt rows a span left on `from` (layer `from_layer`'s workspace) to `to`'s
+/// (`to_layer`'s), device to device.
+pub fn prefill_handoff(from: &Backend, to: &Backend, from_layer: usize, to_layer: usize, steps: u64) -> Result<()> {
+    // SAFETY: two live devices; the native side checks both workspaces against `steps`.
+    check(unsafe { ffi::sd_prefill_handoff(from.handle, to.handle, from_layer as u64, to_layer as u64, steps) })?;
+    Ok(())
+}
+
+/// A prompt batch through layers [begin, end) of two devices' parts (see [`Backend::set_parts`]); the last `output_rows` rows
+/// from the second.
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_parts(first: &Backend, second: &Backend, begin: usize, end: usize, position: u64, steps: u64,
+                     input: Option<&[f32]>, output_rows: u64) -> Result<Vec<f32>> {
+    if input.is_some_and(|rows| rows.len() as u64 != steps * WIDTH as u64) {
+        return Err("invalid Straydog prefill span of parts".into());
+    }
+    let mut output = vec![0f32; output_rows as usize * WIDTH];
+    let target = if output_rows > 0 { output.as_mut_ptr() } else { std::ptr::null_mut() };
+    // SAFETY: two live devices; `steps` rows in or none, the output holds `output_rows` rows.
+    check(unsafe {
+        ffi::sd_prefill_parts(first.handle, second.handle, begin as u64, end as u64, position, steps,
+                              input.map_or(std::ptr::null(), <[f32]>::as_ptr), target, output_rows)
+    })?;
+    Ok(output)
+}
+
+/// Wait for a pass queued on both devices' parts; an error if a part's wait for the other gave up.
+pub fn parts_settle(first: &Backend, second: &Backend) -> Result<()> {
+    // SAFETY: two live devices.
+    check(unsafe { ffi::sd_parts_settle(first.handle, second.handle) }).map(drop)
+}
+
+/// The sequence state carried from token to token (DeltaNet, its convolution, PLE history),
+/// as opposed to K/V and the indexer, which are indexed by position.
+const RECURRENT: [&str; 3] = ["@delta:", "@conv:", "@ple:"];
+
+// The native library orders each device's work on its own stream; the backend moves
+// between threads but is never used by two at once.
+unsafe impl Send for Backend {}
+
+
+impl Backend {
+    pub fn new(ordinal: usize, budget: u64) -> Result<Backend> {
+        if budget < 2 << 20 {
+            return Err("Straydog VRAM budget must be at least 2 MiB".into());
+        }
+        load_iq_tables()?;
+        // SAFETY: plain values; null on failure.
+        let handle = pointer(unsafe { ffi::sd_create(ordinal as c_int, budget) })?;
+        let batch_capacity = if budget >= 256 << 20 { 256 } else { 32 };
+        let mut output_capacity = 262144 * if batch_capacity == 256 { 32 } else { 1 };
+        if budget >= 2 << 30 {
+            output_capacity *= 2;
+        }
+        let backend = Backend {
+            handle,
+            ordinal,
+            cache: HashMap::new(),
+            resident: HashSet::new(),
+            plans: HashMap::new(),
+            helper_plans: HashMap::new(),
+            decoder_layers: HashSet::new(),
+            states: IndexMap::new(),
+            checkpoints: Vec::new(),
+            capture: None,
+            checkpoint_states: Vec::new(),
+            checkpoint_bytes: 0,
+            prefill_capacity: 1024,
+            slot_bytes: 0,
+            slot_stage: 0,
+            slot_mirror: true,
+            slots_absent: false,
+            slot_margin: 0,
+            grouped_prompt: std::sync::atomic::AtomicBool::new(false),
+            long_prefill: None,
+            layer_prefill_pool: None,
+            layer_rows: None,
+            slot_size: 0,
+            registered: Vec::new(),
+            batch_capacity,
+            logical_capacity: if budget >= 2 << 30 { 4096 } else { 1024 },
+            output_capacity,
+            keeps_mtp_rows: false,
+            expert_parallel: false,
+            parts: 1,
+            part: 0,
+            mtp_parts: false,
+            pending_host: Vec::new(),
+            deferred: None,
+        };
+        // SAFETY: a live handle, before any state or layer.
+        check(unsafe { ffi::sd_kv_format(backend.handle, KvFormat::selected().row_bytes() as u32) })?;
+        Ok(backend)
+    }
+
+    /// A backend with no device behind it (a null handle), to stand where the device has been lent to another thread by value: every call on it
+    /// that reaches the native side is refused there ("null Straydog device"), so that none can touch the real device from this one.
+    pub fn vacant(ordinal: usize) -> Backend {
+        Backend {
+            handle: std::ptr::null_mut(),
+            ordinal,
+            cache: HashMap::new(),
+            resident: HashSet::new(),
+            plans: HashMap::new(),
+            helper_plans: HashMap::new(),
+            decoder_layers: HashSet::new(),
+            states: IndexMap::new(),
+            checkpoints: Vec::new(),
+            capture: None,
+            checkpoint_states: Vec::new(),
+            checkpoint_bytes: 0,
+            prefill_capacity: 1024,
+            slot_bytes: 0,
+            slot_stage: 0,
+            slot_mirror: true,
+            slots_absent: false,
+            slot_margin: 0,
+            grouped_prompt: std::sync::atomic::AtomicBool::new(false),
+            long_prefill: None,
+            layer_prefill_pool: None,
+            layer_rows: None,
+            slot_size: 0,
+            registered: Vec::new(),
+            batch_capacity: 32,
+            logical_capacity: 1024,
+            output_capacity: 262144,
+            keeps_mtp_rows: false,
+            expert_parallel: false,
+            parts: 1,
+            part: 0,
+            mtp_parts: false,
+            pending_host: Vec::new(),
+            deferred: None,
+        }
+    }
+
+    pub fn handle(&self) -> *mut c_void {
+        self.handle
+    }
+
+    /// Allocated bytes and the enforced budget, workspace included.
+    pub fn memory(&self) -> Result<(u64, u64)> {
+        let (mut used, mut budget) = (0, 0);
+        // SAFETY: a live handle and two out-parameters.
+        check(unsafe { ffi::sd_memory(self.handle, &mut used, &mut budget) })?;
+        Ok((used, budget))
+    }
+
+    /// Requested bytes plus live allocator reserve for admission; raw memory telemetry is unchanged.
+    pub(super) fn budget_memory(&self) -> Result<(u64, u64)> {
+        if !kv_cache_retention_requested() { return self.memory(); }
+        let (mut used, mut budget) = (0, 0);
+        // SAFETY: a live handle and two out-parameters; this reads native accounting only.
+        check(unsafe { ffi::sd_memory_effective(self.handle, &mut used, &mut budget) })?;
+        Ok((used, budget))
+    }
+
+    /// Requested and charged bytes in their native ownership domains; this does not synchronize the GPU.
+    #[doc(hidden)]
+    pub fn memory_accounting(&self) -> Result<MemoryAccounting> {
+        let mut words = [0; 16];
+        // SAFETY: a live handle and storage for the sixteen documented accounting words.
+        check(unsafe { ffi::sd_expert_slots_accounting(self.handle, words.as_mut_ptr(), words.len() as u64) })?;
+        let value = MemoryAccounting::from_words(words);
+        value.effective_used()?;
+        Ok(value)
+    }
+
+    /// Raise the budget to `budget` and place the expert slots again at what fits then, with the experts that use them most (as after a K/V
+    /// growth, [`Backend::grow_kv`]): GPU memory that other programs freed since the start, under `auto`. The slots before and after; a device
+    /// with no slots placed, or in a long prompt's prefill, only takes the budget.
+    pub fn raise_budget(&mut self, budget: u64) -> Result<(u64, u64)> {
+        let (before, (_, was)) = (self.hybrid_counts()?[3], self.memory()?);
+        // SAFETY: a live handle and plain values (both here and below).
+        check(unsafe { ffi::sd_set_budget(self.handle, budget) })?;
+        if self.slot_stage > 0 && self.long_prefill.is_none() {
+            // SAFETY: a live handle, between requests.
+            check(unsafe { ffi::sd_expert_slots_release(self.handle) })?;
+            if let Err(error) = self.slots_back() {
+                // (the memory was taken again before the slots were: the pool goes back to the budget it had)
+                check(unsafe { ffi::sd_set_budget(self.handle, was) })?;
+                check(unsafe { ffi::sd_expert_slots_release(self.handle) })?;
+                self.slots_back()?;
+                return Err(error);
+            }
+        }
+        Ok((before, self.hybrid_counts()?[3]))
+    }
+
+    /// Resize the expert pool between requests. A reduction releases its old arena before
+    /// changing the budget, retaining the fixed state and the staging space a pass needs.
+    /// A refused allocation leaves the smaller budget in force and the pool retryable.
+    pub fn resize_budget(&mut self, budget: u64) -> Result<(u64, u64)> {
+        let (used, previous) = self.budget_memory()?;
+        if budget >= previous {
+            return self.raise_budget(budget);
+        }
+        if self.long_prefill.is_some() {
+            return Err("cannot lower the GPU budget during a prompt pass".into());
+        }
+        let before = self.hybrid_counts()?[3];
+        if self.slot_stage == 0 {
+            // SAFETY: a live handle; fixed allocations remain within the enforced budget.
+            check(unsafe { ffi::sd_set_budget(self.handle, budget.max(used)) })?;
+            return Ok((before, before));
+        }
+        // SAFETY: the caller holds the model between requests. Native release settles the
+        // copies and clears every slot's table entry before freeing its arena.
+        check(unsafe { ffi::sd_expert_slots_release(self.handle) })?;
+        self.slots_absent = true;
+        let fixed = self.budget_memory()?.0;
+        let minimum = stage_only_minimum(fixed, self.slot_stage, self.slot_size, self.slot_margin,
+                                         kv_cache_retention_requested());
+        let smaller = budget.max(minimum).min(previous);
+        // SAFETY: fixed allocations fit; the old arena has already been released.
+        check(unsafe { ffi::sd_set_budget(self.handle, smaller) })?;
+        self.slots_back()?;
+        Ok((before, self.hybrid_counts()?[3]))
+    }
+
+    /// The device's free memory as the runtime reports it (the card's, other programs' included).
+    pub fn free_bytes(&self) -> Result<u64> {
+        straydog_gpu::device_info(self.ordinal).map(|(_, free, _)| free).map_err(|error| error.to_string())
+    }
+
+    /// Free memory, including a negative process-budget overrun where Windows reports one.
+    pub fn headroom(&self) -> Result<(i64, bool)> {
+        straydog_gpu::device_headroom(self.ordinal).map_err(|error| error.to_string())
+    }
+
+    /// Enable quality-only observers of FP16 casts once, before graphs are recorded.
+    pub fn enable_gemm_checks(&self) -> Result<()> {
+        // SAFETY: a live device; native allocation is tracked until this backend drops.
+        check(unsafe { ffi::sd_gemm_check_start(self.handle) }).map(drop)
+    }
+
+    /// Read cast diagnostics: nonfinite F32/half inputs, overflow, underflow, nonfinite half
+    /// weights, input/weight element counts, and maximum finite input magnitude as F32 bits.
+    pub fn gemm_checks(&self) -> Result<[u64; 8]> {
+        let mut counts = [0u64; 8];
+        // SAFETY: a live enabled device and exactly eight output counters.
+        check(unsafe { ffi::sd_gemm_check_read(self.handle, counts.as_mut_ptr(), counts.len() as u64) })?;
+        Ok(counts)
+    }
+
+    pub fn configure_gemm(&self, minimum_batch: u64, half: bool) -> Result<()> {
+        if !(2..=257).contains(&minimum_batch) {
+            return Err("invalid Straydog GEMM configuration".into());
+        }
+        // SAFETY: a live handle.
+        check(unsafe { ffi::sd_gemm_options(self.handle, minimum_batch, c_int::from(half)) })?;
+        // (CUDA's FP16 GEMMs: a prompt batch's experts are the grouped FP16 and INT8 ones, whose workspace rows are MOE_GROUPED_ROW)
+        self.grouped_prompt.store(cfg!(feature = "cuda") && half, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Whether a prompt batch's experts are CUDA's grouped FP16 and INT8 ones ([`Backend::configure_gemm`]), which size its workspaces.
+    pub(super) fn grouped(&self) -> bool {
+        self.grouped_prompt.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether a decode row's Q5_K and Q8_0 GEMVs and IQ2 experts' gate/up take the Q8 kernels: their
+    /// input quantized per 32 values to INT8 with an F32 scale, the sums exact in INT32 (RDNA4 only;
+    /// elsewhere a no-op).
+    /// Keep the FP16 expansions of uploaded weights a prompt pass's GEMMs take, in `bytes` of VRAM
+    /// (within the budget), for its next batches (see the C header). Once only.
+    pub fn keep_expansions(&self, bytes: u64) -> Result<()> {
+        // SAFETY: a live handle.
+        check(unsafe { ffi::sd_expansions(self.handle, bytes) }).map(drop)
+    }
+
+    /// Keep the FP16 expansions of a prompt pass's weights in `ring` (a buffer of this device's), which its owner may lend out
+    /// between the passes that expand once it has [`forget_expansions`](Self::forget_expansions)ed them.
+    pub fn keep_expansions_in(&self, ring: &crate::ops::Buffer) -> Result<()> {
+        // SAFETY: a live handle; the native side checks the range against this device's allocations.
+        check(unsafe { ffi::sd_expansions_at(self.handle, ring.base(), ring.bytes) }).map(drop)
+    }
+
+    /// Forget every kept expansion (the ring's bytes are another's until a prompt pass expands into it again).
+    pub fn forget_expansions(&self) -> Result<()> {
+        // SAFETY: a live handle.
+        check(unsafe { ffi::sd_expansions_forget(self.handle) }).map(drop)
+    }
+
+    pub fn configure_decode(&self, q8: bool) -> Result<()> {
+        self.decode_options(q8, false)
+    }
+
+    /// [`configure_decode`](Self::configure_decode)'s Q8 kernels, and with `half` a decode or verify
+    /// pass's index and attention scores through WMMA (FP16 operands, F32 sums; RDNA4 only).
+    pub fn decode_options(&self, q8: bool, half: bool) -> Result<()> {
+        // SAFETY: a live handle.
+        check(unsafe { ffi::sd_decode_options(self.handle, c_int::from(q8) | c_int::from(half) << 1) }).map(drop)
+    }
+
+    /// With `chunked`, a prompt pass's DeltaNet layers scan in chunks of 16 tokens (the same recurrence, summed in another order, its
+    /// products against the state in bf16 pieces; RDNA4 only, elsewhere a no-op), and with `hc_fused` its HyperConnections' up projection and
+    /// finish run as one kernel (the projection's sums on the matrix cores in their own order, the rest the finish's arithmetic; RDNA4
+    /// only). A read sets them before its batches and clears them after.
+    pub fn prompt_scan(&self, chunked: bool, hc_fused: bool) -> Result<()> {
+        // SAFETY: a live handle.
+        check(unsafe { ffi::sd_prompt_options(self.handle, c_int::from(chunked) | c_int::from(hc_fused) << 1) }).map(drop)
+    }
+
+    /// A decode row's Q4_K, Q5_K, Q6_K, IQ4_XS and Q8_0 GEMVs on the Q8 kernels (INT8 activations, a scale per 32 values),
+    /// a list mixing them with BF16 rows in one launch (RDNA4; Qwen3.8's projections). Replaces the other decode options.
+    pub fn wide_q8_decode(&self) -> Result<()> {
+        // SAFETY: a live handle.
+        check(unsafe { ffi::sd_decode_options(self.handle, 4) }).map(drop)
+    }
+
+    /// Upload an operand once; later uses of its key reuse the device copy. While uploads are
+    /// deferred, mapped bytes are only allocated for (see [`Backend::defer_uploads`]).
+    pub fn prepare(&mut self, operand: &Operand) -> Result<Entry> {
+        if let Some(entry) = self.cache.get(&operand.key) {
+            if (entry.rows, entry.cols) != (operand.rows, operand.cols) {
+                return Err("cached Straydog matrix shape mismatch".into());
+            }
+            return Ok(*entry);
+        }
+        let size = formats::matrix_bytes(operand.kind, operand.rows as usize, operand.cols as usize)
+            .ok_or("unsupported Straydog GPU weight format")?;
+        if let Data::Gather(pieces) = &operand.data {
+            return self.prepare_gather(operand, pieces, size);
+        }
+        if let Data::QuantizeGather(pieces, kind) = &operand.data {
+            if self.deferred.is_some() {
+                // (one piece, quantized from its verified bytes as Data::Quantize's are: crate::load)
+                let [piece] = &pieces[..] else { return Err(format!("Straydog part pieces do not fill {}", operand.key)) };
+                if piece.at != 0 {
+                    return Err(format!("Straydog part pieces do not fill {}", operand.key));
+                }
+                let (used, budget) = self.budget_memory()?;
+                if used + size as u64 > budget {
+                    return Err(format!("{} cannot fit in the Straydog VRAM budget", operand.key));
+                }
+                // SAFETY: a plain size; the bytes arrive through `write`.
+                let device = pointer(unsafe { ffi::sd_allocate(self.handle, size as u64) })?;
+                let pending = Pending { pointer: device, source: piece.source.as_ptr(), bytes: piece.source.len(), decode: Some(*kind),
+                                        quantize: true, narrow: false, offset: 0, columns: piece.columns };
+                self.deferred.as_mut().ok_or("Straydog uploads are not deferred")?.push(pending);
+                let entry = Entry { pointer: device, kind: operand.kind as c_int, rows: operand.rows, cols: operand.cols };
+                self.cache.insert(operand.key.clone(), entry);
+                return Ok(entry);
+            }
+            // (gathered in the source kind and quantized on the host as Data::Quantize is, then uploaded at once)
+            let source = formats::matrix_bytes(*kind, operand.rows as usize, operand.cols as usize)
+                .ok_or("unsupported Straydog GPU weight format")?;
+            let mut bytes = vec![0u8; source];
+            for piece in pieces {
+                match piece.columns {
+                    None => bytes[piece.at as usize..piece.at as usize + piece.source.len()].copy_from_slice(piece.source),
+                    Some(columns) => columns.gather(piece.source, &mut bytes[piece.at as usize..]),
+                }
+            }
+            let quantized = formats::quantize_q8_0(&decode_vector(&bytes, *kind, (operand.rows * operand.cols) as usize, &operand.key)?);
+            if quantized.len() != size {
+                return Err(format!("Straydog GPU weight size mismatch: {}", operand.key));
+            }
+            let (used, budget) = self.budget_memory()?;
+            if used + size as u64 > budget {
+                return Err(format!("{} cannot fit in the Straydog VRAM budget", operand.key));
+            }
+            // SAFETY: the bytes are valid for their length; the library copies them.
+            let device = pointer(unsafe { ffi::sd_upload(self.handle, quantized.as_ptr().cast(), quantized.len() as u64) })?;
+            let entry = Entry { pointer: device, kind: operand.kind as c_int, rows: operand.rows, cols: operand.cols };
+            self.cache.insert(operand.key.clone(), entry);
+            return Ok(entry);
+        }
+        let (decoded, quantized, narrowed);
+        let (data, decode): (&[u8], Option<u32>) = match &operand.data {
+            Data::Bytes(bytes) => (bytes, None),
+            Data::Gather(_) | Data::QuantizeGather(..) => unreachable!(),
+            Data::Decode(bytes, kind) | Data::Quantize(bytes, kind) if self.deferred.is_some() => (bytes, Some(*kind)),
+            Data::Narrow(bytes) if self.deferred.is_some() => (bytes, Some(0)),
+            Data::Narrow(bytes) => {
+                narrowed = narrow_bf16(bytes, &operand.key)?;
+                (&narrowed[..], None)
+            }
+            Data::Decode(bytes, kind) => {
+                decoded = decode_vector(bytes, *kind, size / 4, &operand.key)?;
+                (float_bytes(&decoded), None)
+            }
+            Data::Quantize(bytes, kind) => {
+                quantized = formats::quantize_q8_0(&decode_vector(bytes, *kind, (operand.rows * operand.cols) as usize, &operand.key)?);
+                (&quantized[..], None)
+            }
+            Data::Described => return Err("Straydog operand has no data".into()),
+        };
+        if decode.is_none() && data.len() != size {
+            return Err(format!("Straydog GPU weight size mismatch: {}", operand.key));
+        }
+        let (used, budget) = self.budget_memory()?;
+        if used + size as u64 > budget {
+            return Err(format!("{} cannot fit in the Straydog VRAM budget", operand.key));
+        }
+        let device = match (&mut self.deferred, &operand.data) {
+            (Some(pending), Data::Bytes(_) | Data::Decode(..) | Data::Quantize(..) | Data::Narrow(_)) => {
+                // SAFETY: a plain size; the bytes arrive through `fill` or `write`.
+                let device = pointer(unsafe { ffi::sd_allocate(self.handle, size as u64) })?;
+                let (quantize, narrow) = (matches!(operand.data, Data::Quantize(..)), matches!(operand.data, Data::Narrow(_)));
+                pending.push(Pending { pointer: device, source: data.as_ptr(), bytes: data.len(), decode, quantize, narrow, offset: 0,
+                                       columns: None });
+                device
+            }
+            // SAFETY: the bytes are valid for their length; the library copies them.
+            _ => pointer(unsafe { ffi::sd_upload(self.handle, data.as_ptr().cast(), data.len() as u64) })?,
+        };
+        let entry = Entry { pointer: device, kind: operand.kind as c_int, rows: operand.rows, cols: operand.cols };
+        self.cache.insert(operand.key.clone(), entry);
+        Ok(entry)
+    }
+
+    /// A part's upload (Data::Gather): its pieces pending, or gathered and uploaded at once.
+    pub(super) fn prepare_gather(&mut self, operand: &Operand, pieces: &[Piece], size: usize) -> Result<Entry> {
+        let placed: u64 = pieces.iter().map(|piece| match piece.columns {
+            None => piece.source.len() as u64,
+            Some(columns) => piece.source.len() as u64 / columns.pitch * columns.width,
+        }).sum();
+        let fits = pieces.iter().all(|piece| match piece.columns {
+            None => piece.at + piece.source.len() as u64 <= size as u64,
+            Some(c) => c.first + c.width <= c.pitch && (piece.source.len() as u64).is_multiple_of(c.pitch) && c.width <= c.to_pitch
+                       && piece.at + (piece.source.len() as u64 / c.pitch - 1) * c.to_pitch + c.width <= size as u64,
+        });
+        if placed != size as u64 || !fits {
+            return Err(format!("Straydog part pieces do not fill {}", operand.key));
+        }
+        let (used, budget) = self.budget_memory()?;
+        if used + size as u64 > budget {
+            return Err(format!("{} cannot fit in the Straydog VRAM budget", operand.key));
+        }
+        let device = if let Some(pending) = &mut self.deferred {
+            // SAFETY: a plain size; the pieces arrive through `fill`.
+            let device = pointer(unsafe { ffi::sd_allocate(self.handle, size as u64) })?;
+            for piece in pieces {
+                pending.push(Pending { pointer: device, source: piece.source.as_ptr(), bytes: piece.source.len(), decode: None,
+                                       quantize: false, narrow: false, offset: piece.at, columns: piece.columns });
+            }
+            device
+        } else {
+            let mut bytes = vec![0u8; size];
+            for piece in pieces {
+                match piece.columns {
+                    None => bytes[piece.at as usize..piece.at as usize + piece.source.len()].copy_from_slice(piece.source),
+                    Some(columns) => columns.gather(piece.source, &mut bytes[piece.at as usize..]),
+                }
+            }
+            // SAFETY: the bytes are valid for their length; the library copies them.
+            pointer(unsafe { ffi::sd_upload(self.handle, bytes.as_ptr().cast(), bytes.len() as u64) })?
+        };
+        let entry = Entry { pointer: device, kind: operand.kind as c_int, rows: operand.rows, cols: operand.cols };
+        self.cache.insert(operand.key.clone(), entry);
+        Ok(entry)
+    }
+
+    /// Allocate mapped weights instead of uploading them, until [`Backend::take_pending`]:
+    /// placement then runs before the weights are read, and reading fills the allocations.
+    pub fn defer_uploads(&mut self) {
+        self.deferred.get_or_insert_with(Vec::new);
+    }
+
+    /// The uploads allocated since [`Backend::defer_uploads`]; later uploads copy at once.
+    pub fn take_pending(&mut self) -> Vec<Pending> {
+        self.deferred.take().unwrap_or_default()
+    }
+
+    /// Finalize resident expert layouts after the verified load filled every weight allocation.
+    pub fn experts_finalize(&mut self) -> Result<()> {
+        // SAFETY: the caller owns this backend between placement and its first inference;
+        // deferred fillers have returned, and the native boundary checks stream completion.
+        check(unsafe { ffi::sd_experts_finalize(self.handle) }).map(drop)
+    }
+
+    /// A filler for one thread's copies into pending uploads.
+    pub fn filler(&self) -> Result<Filler<'_>> {
+        // SAFETY: a live handle.
+        let handle = pointer(unsafe { ffi::sd_filler_create(self.handle) })?;
+        Ok(Filler { handle, device: std::marker::PhantomData })
+    }
+
+    /// Fill a whole pending upload from caller memory, waiting for it.
+    pub fn write(&mut self, upload: &Pending, data: &[u8]) -> Result<()> {
+        // SAFETY: the library checks the allocation and its size; the bytes are valid.
+        check(unsafe { ffi::sd_write(self.handle, upload.pointer, data.as_ptr().cast(), data.len() as u64) }).map(drop)
+    }
+
+    /// Prepare operands and pin them for the life of the placement.
+    pub(super) fn operands(&mut self, operands: &[Operand]) -> Result<(Vec<*mut c_void>, Vec<c_int>)> {
+        let mut pointers = Vec::with_capacity(operands.len());
+        let mut kinds = Vec::with_capacity(operands.len());
+        for operand in operands {
+            let entry = self.prepare(operand)?;
+            self.resident.insert(operand.key.clone());
+            pointers.push(entry.pointer);
+            kinds.push(entry.kind);
+        }
+        Ok((pointers, kinds))
+    }
+
+    pub fn pin(&mut self, operands: &[Operand]) -> Result<()> {
+        self.operands(operands).map(drop)
+    }
+
+    /// A sequence-state allocation, zeroed; in mapped page-locked host memory when `host`.
+    pub(super) fn state(&mut self, key: &str, rows: u64, cols: u64, host: bool) -> Result<Entry> {
+        if let Some(entry) = self.states.get(key) {
+            if (entry.rows, entry.cols) != (rows, cols) {
+                return Err("Straydog state geometry changed".into());
+            }
+            return Ok(*entry);
+        }
+        let entry = if host {
+            // SAFETY: a live handle; outside the VRAM budget.
+            let device = pointer(unsafe { ffi::sd_host_state(self.handle, rows * cols * 4) })?;
+            Entry { pointer: device, kind: 0, rows, cols }
+        } else {
+            let (used, budget) = self.budget_memory()?;
+            if used + rows * cols * 4 > budget {
+                return Err(format!("{key} cannot fit in the Straydog VRAM budget"));
+            }
+            // SAFETY: a plain size; the allocation is zeroed on the device, not uploaded.
+            let device = pointer(unsafe { ffi::sd_allocate(self.handle, rows * cols * 4) })?;
+            // SAFETY: an allocation of this device.
+            check(unsafe { ffi::sd_zero(self.handle, device) })?;
+            let entry = Entry { pointer: device, kind: 0, rows, cols };
+            self.cache.insert(key.to_string(), entry);
+            entry
+        };
+        self.states.insert(key.to_string(), entry);
+        Ok(entry)
+    }
+
+    pub(super) fn state_entry(&self, key: &str) -> Result<Entry> {
+        self.states.get(key).copied().ok_or_else(|| format!("Straydog state missing: {key}"))
+    }
+
+    pub fn host_state_supported(&self) -> Result<bool> {
+        // SAFETY: a live handle.
+        check(unsafe { ffi::sd_host_state_supported(self.handle) }).map(|value| value != 0)
+    }
+
+    pub fn hybrid_supported(&self) -> Result<bool> {
+        // SAFETY: a live handle.
+        check(unsafe { ffi::sd_hybrid_supported(self.handle) }).map(|value| value != 0)
+    }
+
+    /// (key, rows, cols, in host memory) for every sequence state of a placement.
+    pub(super) fn state_plan(&self, context: u64, layers: &[usize], prefill: u64, host_attention: bool)
+                  -> Result<Vec<(String, u64, u64, bool)>> {
+        let mut plan = Vec::new();
+        if self.batch_capacity == 256 {
+            plan.push(("@moe:workspace".into(), moe_workspace_floats(context.min(prefill), self.parts == 2), 1, false));
+            if self.expert_parallel && self.parts == 1 {
+                // Help for batches up to 2048 rows at once, longer ones in pieces (layers in parts have no helper).
+                plan.push(("@moe:helper".into(), context.min(prefill).min(HELP_ROWS) * MOE_ROW + 65536, 1, false));
+            }
+            plan.push(("@scratch:qsa".into(), 256 * (context / 4 + 1), 1, false));
+        }
+        for &layer in layers {
+            if layer == 1 && self.output_capacity >= 256 * 33280 {
+                plan.push(("@ple:blk.1.".into(), 10, WIDTH as u64, false));
+            }
+            // (a part's: its heads' recurrence and convolution, its K/V head's planes)
+            let parts = if layer < 48 || self.mtp_parts { self.parts } else { 1 };
+            if layer % 4 != 3 && layer < 48 {
+                plan.push((format!("@delta:blk.{layer}."), 48 * 128 / parts, 128, false));
+                if self.batch_capacity == 256 {
+                    plan.push((format!("@conv:blk.{layer}."), 4, WIDTH as u64 / parts, false));
+                }
+            } else {
+                plan.push((format!("@qsa:blk.{layer}."), context * 4 / parts, kv_row_floats(), host_attention));
+                plan.push((format!("@indexer:blk.{layer}."), (context / 4 + 1) * 128 + INDEX_HISTORY, 1, false));
+            }
+        }
+        // (the MTP layer's device: with the layers in parts it runs the first layer too)
+        if self.keeps_mtp_rows && self.batch_capacity == 256 && layers.contains(&48) && (self.parts == 2 || !layers.contains(&0)) {
+            // A batch's rows after the row before it, and the embeddings of the tokens they pair with.
+            plan.push(("@mtp:rows".into(), context.min(prefill) + 1, WIDTH as u64, false));
+            plan.push(("@mtp:embeddings".into(), context.min(prefill), HIDDEN as u64, false));
+        }
+        if host_attention && self.batch_capacity == 256 {
+            // A 64th of the budget: one layer's rows in prefill, per-layer prefix mirrors in decode (grown into the VRAM the placement
+            // leaves: Backend::grow_kv_stage). The slots earn more: IQ2_XS on an R9700, a 16th against a 64th, palindromes: --vram 5 52.2 ->
+            // 54.6 tok/s, 8 68.9 -> 69.8; a 20K prompt's first token unchanged, its decode unchanged at 5 and 2% slower at 8.
+            let rows = context.min(self.memory()?.1 / 64 / 4096);
+            if rows >= 256 {
+                plan.push(("@kv:stage".into(), rows * 4, 256, false));
+            }
+        }
+        Ok(plan)
+    }
+
+    /// Allocate and zero all sequence state of the given layers before advertising capacity.
+    /// Host states (K/V in page-locked memory) are only planned: [`Backend::prefetch_host_states`]
+    /// starts them on a thread of their own and [`Backend::finish_model_state`] takes them, so
+    /// page-locking them overlaps reading the weights.
+    pub fn reserve_model_state(&mut self, context: u64, layers: &[usize], prefill: u64, host_attention: bool)
+                               -> Result<()> {
+        self.prefill_capacity = context.min(prefill);
+        for (key, rows, cols, host) in self.state_plan(context, layers, prefill, host_attention)? {
+            if host && !self.states.contains_key(&key) {
+                self.pending_host.push((key, rows, cols));
+            } else {
+                self.state(&key, rows, cols, host)?;
+            }
+        }
+        if self.pending_host.is_empty() {
+            self.register_kv_stage()?;
+        }
+        Ok(())
+    }
+
+    /// Start page-locking the planned host states. Their thread slows this device's other
+    /// calls (some 5 s for 13 GB of K/V), so it starts once placement is done.
+    pub fn prefetch_host_states(&self) -> Result<()> {
+        let sizes: Vec<u64> = self.pending_host.iter().map(|(_, rows, cols)| rows * cols * 4).collect();
+        if !sizes.is_empty() {
+            // SAFETY: a live handle; `sizes` outlives the call (the thread copies it).
+            check(unsafe { ffi::sd_host_states_prefetch(self.handle, sizes.as_ptr(), sizes.len() as u64) })?;
+        }
+        Ok(())
+    }
+
+    /// Start page-locking the row stagings of batches of `rows` rows (the MTP layer's, the first layer's and the PLE layer's, two buffers each of `rows`
+    /// rows of [`STAGED_ROW_FLOATS`] floats) on a thread of their own, for the first batch that stages rows to take: the first read of batches that wide
+    /// would otherwise pin them as its batches ask for them.
+    pub fn prefetch_row_staging(&self, rows: u64) -> Result<()> {
+        // SAFETY: a live handle; the thread keeps only the size.
+        check(unsafe { ffi::sd_row_staging_prefetch(self.handle, rows * STAGED_ROW_FLOATS) }).map(drop)
+    }
+
+    /// The MTP layer's K/V and indexer, planned before the placement dropped the drafter: no plan
+    /// reads them, and the sequence's copies and a growing K/V would go on carrying them.
+    pub fn drop_mtp_layer_state(&mut self) -> Result<()> {
+        self.pending_host.retain(|(key, ..)| key != "@qsa:blk.48.");
+        for key in ["@qsa:blk.48.", "@indexer:blk.48."] {
+            if let Some(entry) = self.states.shift_remove(key) {
+                self.cache.remove(key);
+                // SAFETY: an allocation of this device that nothing has been given yet.
+                check(unsafe { ffi::sd_release(self.handle, entry.pointer) })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Plan the K/V for `capacity` positions of the context reserved (its indexers keep their whole allocation): the host K/V of a layer that is
+    /// not placed yet, and the VRAM K/V of a layer that was, which is allocated again at that size ([`Backend::grow_kv`] adds the rest as a
+    /// sequence reaches it, and the expert slots, made after this, take the VRAM the context's rest would have held).
+    pub fn start_kv(&mut self, capacity: u64) -> Result<()> {
+        for (_, rows, _) in &mut self.pending_host {
+            *rows = capacity * 4;
+        }
+        // The indexers start at that size too: on a small budget what they would hold for the whole context is a third of the slots.
+        let resized: Vec<(String, *mut std::ffi::c_void)> = self.states.iter()
+            // (a K/V state is in VRAM if the cache has it: a host state is planned in `pending_host` and never cached)
+            .filter(|(key, _)| key.starts_with("@indexer:") || (key.starts_with("@qsa:") && self.cache.contains_key(key.as_str())) || *key == "@scratch:qsa")
+            .map(|(key, entry)| (key.clone(), entry.pointer))
+            .collect();
+        for (key, pointer) in resized {
+            // (in its place: a sequence's parts are read and restored in this order)
+            let at = self.states.get_index_of(&key).ok_or("no such Straydog state")?;
+            self.states.shift_remove(&key);
+            self.cache.remove(&key);
+            // SAFETY: an allocation of this device; no plan holds it yet.
+            check(unsafe { ffi::sd_release(self.handle, pointer) })?;
+            let (rows, cols) = if key == "@scratch:qsa" {
+                (256 * (capacity / 4 + 1), 1)
+            } else if key.starts_with("@qsa:") {
+                // (a layer in VRAM: whole layers only, four planes; a part's two are for fully resident layers, which never start small)
+                (capacity * 4, kv_row_floats())
+            } else {
+                ((capacity / 4 + 1) * 128 + INDEX_HISTORY, 1)
+            };
+            self.state(&key, rows, cols, false)?;
+            self.states.move_index(self.states.len() - 1, at);
+        }
+        Ok(())
+    }
+
+    /// Every layer's K/V to `capacity` positions, a sequence's `valid` kept (see `sd_kv_grow`), where the K/V is: in host memory or in VRAM. The
+    /// slots give up the VRAM and take what is left after, so a K/V in VRAM takes its bytes from them for good, a host K/V's longer indexers only.
+    pub fn grow_kv(&mut self, capacity: u64, valid: u64) -> Result<()> {
+        if kv_cache_retention_requested() && self.slot_stage > 0 && self.long_prefill.is_none() {
+            let layers: Vec<u64> = self.states.keys()
+                .filter_map(|key| key.strip_prefix("@qsa:blk.")?.strip_suffix('.')?.parse().ok())
+                .collect();
+            let mut retained = 0;
+            // SAFETY: the live device is exclusive; layer IDs have the same order as grow_kv_layers, and all pointers outlive the call.
+            check(unsafe {
+                ffi::sd_expert_slots_retain_prepare(self.handle, layers.as_ptr(), layers.len() as u64,
+                    capacity, self.slot_margin, &mut retained)
+            })?;
+            if retained != 0 {
+                crate::host::commit_note("K/V retained growth");
+                match self.grow_kv_layers(capacity, valid) {
+                    Ok(()) => {
+                        // SAFETY: prepare left an active transaction and every requested layer has now grown.
+                        check(unsafe { ffi::sd_expert_slots_retain_finish(self.handle, &mut retained) })?;
+                        if retained != 0 { return Ok(()); }
+                        // An allocation-only refusal: K/V is already grown, so rebuild only the expert pool.
+                        // SAFETY: the live device is exclusive; release owns the remaining transaction allocations.
+                        check(unsafe { ffi::sd_expert_slots_release(self.handle) })?;
+                        return self.restore_after_kv_growth();
+                    }
+                    Err(error) => {
+                        // Save the original error before another FFI call changes the thread's error text. Only the native allocator's
+                        // explicit budget/OOM classification permits another device allocation attempt.
+                        // SAFETY: the transaction is still active on this live device.
+                        let no_vram = check(unsafe { ffi::sd_expert_slots_retain_oom(self.handle) })? != 0;
+                        // SAFETY: between passes, after prepare quiesced the device; releases the whole remaining pool and transaction.
+                        check(unsafe { ffi::sd_expert_slots_release(self.handle) })?;
+                        self.slots_absent = true;
+                        if no_vram {
+                            let grown = self.grow_kv_layers(capacity, valid);
+                            if let Err(error) = &grown {
+                                // SAFETY: the live device retains the last growth's explicit OOM classification after pool release too.
+                                let refused = check(unsafe { ffi::sd_expert_slots_retain_oom(self.handle) })? != 0;
+                                if !refused && !error.ends_with(crate::model::KV_NO_MEMORY) { return grown; }
+                            }
+                            self.restore_after_kv_growth()?;
+                            return grown;
+                        }
+                        if error.ends_with(crate::model::KV_NO_MEMORY) {
+                            // Host-memory refusal retains the existing give-back/retry contract.
+                            self.restore_after_kv_growth()?;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        // The slots give up their VRAM for the longer indexers and take what is left, whether every layer grew or memory ran out.
+        crate::host::commit_note("K/V growth");
+        // SAFETY: a live handle, between requests.
+        check(unsafe { ffi::sd_expert_slots_release(self.handle) })?;
+        crate::host::commit_note("slots released");
+        let grown = self.grow_kv_layers(capacity, valid);
+        crate::host::commit_note("K/V grown");
+        if kv_cache_retention_requested() {
+            if let Err(error) = &grown {
+                // A declined retain plan still uses strict allocation errors throughout the legacy fallback.
+                // SAFETY: a live handle, whose most recent growth owns the classification flag.
+                let refused = check(unsafe { ffi::sd_expert_slots_retain_oom(self.handle) })? != 0;
+                if !refused && !error.ends_with(crate::model::KV_NO_MEMORY) {
+                    self.slots_absent = self.slot_stage > 0;
+                    return grown;
+                }
+            }
+        }
+        self.restore_after_kv_growth()?;
+        grown
+    }
+
+    pub(super) fn restore_after_kv_growth(&mut self) -> Result<()> {
+        if self.slot_stage > 0 {
+            let cache = if self.long_prefill.is_some() { 0 } else { self.slots_that_fit(self.slot_stage, self.slot_margin, self.slot_size)? };
+            self.restore_slots(cache)?;
+            self.rebalance(0)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn grow_kv_layers(&mut self, capacity: u64, valid: u64) -> Result<()> {
+        let layers: Vec<(String, u64)> = self.states.keys()
+            .filter_map(|key| Some((key.clone(), key.strip_prefix("@qsa:blk.")?.strip_suffix('.')?.parse().ok()?)))
+            .collect();
+        for (key, layer) in layers {
+            // (a layer an earlier attempt grew before another's memory ran out)
+            if self.states.get(&key).is_some_and(|entry| entry.rows >= capacity * 4) {
+                continue;
+            }
+            let (mut state, mut index_state) = (std::ptr::null_mut(), std::ptr::null_mut());
+            // SAFETY: a live handle and out-parameters; the layer's states are the native side's.
+            check(unsafe { ffi::sd_kv_grow(self.handle, layer, capacity, valid, &mut state, &mut index_state) })?;
+            let entry = self.states.get_mut(&key).ok_or("no such Straydog state")?;
+            (entry.pointer, entry.rows) = (state, capacity * 4);
+            // (a K/V in VRAM is cached like the indexer: a host K/V is not)
+            if let Some(cached) = self.cache.get_mut(&key) {
+                (cached.pointer, cached.rows) = (state, capacity * 4);
+            }
+            let index = key.replace("@qsa:", "@indexer:");
+            let rows = (capacity / 4 + 1) * 128 + INDEX_HISTORY;
+            let entry = self.states.get_mut(&index).ok_or("no such Straydog state")?;
+            (entry.pointer, entry.rows) = (index_state, rows);
+            if let Some(cached) = self.cache.get_mut(&index) {
+                (cached.pointer, cached.rows) = (index_state, rows);
+            }
+        }
+        let mut scratch = std::ptr::null_mut();
+        // SAFETY: a live handle and an out-parameter.
+        check(unsafe { ffi::sd_kv_scratch(self.handle, &mut scratch) })?;
+        if !scratch.is_null() {
+            let rows = 256 * (capacity / 4 + 1);
+            let entry = self.states.get_mut("@scratch:qsa").ok_or("no such Straydog state")?;
+            (entry.pointer, entry.rows) = (scratch, rows);
+            if let Some(cached) = self.cache.get_mut("@scratch:qsa") {
+                (cached.pointer, cached.rows) = (scratch, rows);
+            }
+        }
+        Ok(())
+    }
+
+}
+
+pub const HYBRID_COUNTERS: [&str; 11] = ["gpu_experts", "cpu_experts", "streamed_experts", "cached_experts", "wait_ns",
+                                         "cpu_ns", "swapped_experts", "assisted_experts", "prompt_cpu_routes", "layer_ns", "gpu_experts_ns"];
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        // (a vacant backend has no device to drain or destroy)
+        if self.handle.is_null() {
+            return;
+        }
+        // Finish background slot copies before the host banks they read go away.
+        // SAFETY: a live handle, destroyed once; page locks are released after the drain.
+        unsafe {
+            ffi::sd_hybrid_drain(self.handle);
+            for range in self.registered.drain(..) {
+                ffi::sd_host_unregister(range);
+            }
+            ffi::sd_destroy(self.handle);
+        }
+    }
+}
+
+/// The bytes of F32 values as they lie in memory (little-endian on every supported host).
+/// A tag for what a section of a prefix state is of (FNV-1a over its description): the state's layout, which a reader checks before it
+/// takes any byte of it.
+pub fn section_tag(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+/// `bytes` as floats (their own bytes, in the order of the machine: the state never leaves it).
+fn floats_of(bytes: &[u8]) -> Vec<f32> {
+    let mut floats = vec![0f32; bytes.len() / 4];
+    // SAFETY: `floats` has room for `bytes.len() / 4 * 4` bytes, and `bytes` is a multiple of four (the caller takes sections of whole floats).
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), floats.as_mut_ptr().cast::<u8>(), floats.len() * 4) };
+    floats
+}
+
+fn bytemuck_bytes(values: &[f32]) -> &[u8] {
+    // SAFETY: an f32 slice reinterpreted as its bytes, same length in bytes and alignment 1.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) }
+}
+

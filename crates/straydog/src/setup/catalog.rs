@@ -47,15 +47,18 @@ pub enum Extra {
     Vision,
     /// Qwen3.8's MTP drafter, built from the official checkpoint's tensors.
     Mtp,
+    /// Qwen3.8's DFlash2 block-diffusion drafter, built from the official Apache-2.0 checkpoint.
+    Dflash,
 }
 
 impl Extra {
-    /// As in `--no-dspark`, `--no-vision` and `--no-mtp`.
+    /// As in `--no-dspark`, `--no-vision`, `--no-mtp` and `--dflash`.
     pub fn name(self) -> &'static str {
         match self {
             Extra::Dspark => "dspark",
             Extra::Vision => "vision",
             Extra::Mtp => "mtp",
+            Extra::Dflash => "dflash",
         }
     }
 }
@@ -138,6 +141,10 @@ impl Entry {
             let tensors = source.tensors.iter().map(|tensor| tensor.bytes).sum();
             sidecars.push(Sidecar { kind: Extra::Mtp, label: "MTP drafter", purpose: "faster replies", file: source.asset.name,
                                     download: tensors, kept: source.asset.bytes, tree: 0, scratch: tensors });
+            let dflash = straydog_engine::dflash2::asset();
+            sidecars.push(Sidecar { kind: Extra::Dflash, label: "DFlash2 drafter", purpose: "faster replies", file: dflash.name,
+                                    download: straydog_engine::dflash2::SOURCE_WEIGHTS_BYTES, kept: dflash.bytes, tree: 0,
+                                    scratch: straydog_engine::dflash2::SOURCE_WEIGHTS_BYTES });
             let vision = bundle::qwen_vision_source()?.asset;
             sidecars.push(Sidecar { kind: Extra::Vision, label: "vision encoder", purpose: "image input", file: vision.name,
                                     download: vision.bytes, kept: vision.bytes, tree: 0, scratch: 0 });
@@ -167,9 +174,10 @@ impl Entry {
         self.sidecars.iter().filter(|sidecar| chosen.contains(&sidecar.kind))
     }
 
-    /// The sidecars worth adding unless the person says no: all of them.
+    /// The sidecars worth adding unless the person says no: all of them except `Extra::Dflash`,
+    /// which is an alternative Qwen3.8 drafter chosen with `--dflash` instead of `Extra::Mtp`.
     pub fn default_extras(&self) -> Vec<Extra> {
-        self.sidecars.iter().map(|sidecar| sidecar.kind).collect()
+        self.sidecars.iter().map(|sidecar| sidecar.kind).filter(|&kind| kind != Extra::Dflash).collect()
     }
 
     pub fn name(&self) -> String {
@@ -203,7 +211,7 @@ pub struct Place {
     pub bundle: PathBuf,
     /// Where its verity trees go.
     pub data: PathBuf,
-    /// The MTP drafter's directory (Qwen3.8).
+    /// The drafter's directory (Qwen3.8: `mtp` or `dflash2`).
     pub drafter: PathBuf,
 }
 
@@ -229,7 +237,7 @@ impl Entry {
                 Extra::Dspark => bundle::dspark_directories(&place.bundle),
                 // (Qwen3.8's serves every quantization, from the folder above theirs)
                 Extra::Vision => [Some(place.bundle.clone()), place.bundle.parent().map(Path::to_path_buf)].into_iter().flatten().collect(),
-                Extra::Mtp => vec![place.drafter.clone()],
+                Extra::Mtp | Extra::Dflash => vec![place.drafter.clone()],
             };
             present += places.iter().map(|directory| on_disk(&directory.join(&sidecar.file), sidecar.kept)).max().unwrap_or(0);
             if sidecar.tree > 0 {
@@ -619,9 +627,14 @@ pub(crate) mod tests {
         let with_dspark = xxs.disk_bytes(&[Extra::Dspark]);
         assert_eq!(with_dspark, xxs.disk_bytes(&[]) + dspark.kept + dspark.tree);
         assert_eq!(xxs.disk_bytes(&[Extra::Vision]), xxs.disk_bytes(&[]) + vision.kept + vision.tree + vision.scratch);
-        // Qwen3.8 has the MTP drafter and the vision encoder, and no DSpark
-        assert_eq!(entry("Q2_0").default_extras(), [Extra::Mtp, Extra::Vision]);
-        assert_eq!((entry("Q2_0").sidecar(Extra::Vision).unwrap().download, entry("Q2_0").sidecar(Extra::Vision).unwrap().tree), (907_543_008, 0));
+        // Qwen3.8 has the MTP drafter (default), the DFlash2 drafter (opt-in via --dflash), and the vision encoder, and no DSpark
+        let q2 = entry("Q2_0");
+        assert_eq!(q2.default_extras(), [Extra::Mtp, Extra::Vision]);
+        let dflash = q2.sidecar(Extra::Dflash).unwrap();
+        assert_eq!((dflash.file.as_str(), dflash.download, dflash.kept, dflash.scratch, dflash.tree),
+                   (straydog_engine::dflash2::FILE_NAME, straydog_engine::dflash2::SOURCE_WEIGHTS_BYTES,
+                    straydog_engine::dflash2::PINNED_GGUF_BYTES.unwrap(), straydog_engine::dflash2::SOURCE_WEIGHTS_BYTES, 0));
+        assert_eq!((q2.sidecar(Extra::Vision).unwrap().download, q2.sidecar(Extra::Vision).unwrap().tree), (907_543_008, 0));
         // every DeepSeek-V4.1 bundle has the model's DSpark drafter (Unsloth's UD-IQ2_XXS as the others)
         assert_eq!(entry("UD-IQ2_XXS").default_extras(), [Extra::Dspark, Extra::Vision]);
         // Unsloth's Qwen3.8 UD-IQ1_M: its three shards (68.0 GB) beside the official resources, and Qwen3.8's extras

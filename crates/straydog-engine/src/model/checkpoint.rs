@@ -1,0 +1,866 @@
+use super::*;
+
+impl Model {
+    /// Let the warm-up behind "ready" be stopped in the middle of a pass: while `stop` is set and true, a prompt batch ends between two layers
+    /// with [`WARM_STOPPED`] (and runs in spans of one layer for it to be seen, not four), instead of at its end. A request's own prefill
+    /// never does (it is read between batches, [`Model::prefill_batches`]: a stopped batch would take the held sequence's state with it), so
+    /// the warm-up sets this for its passes alone and clears it (`None`) before its [`Model::reset`], which takes back what a pass stopped
+    /// half way leaves: the recurrent state (zeroed), `history` (not yet extended by the batch) and the K/V rows past it (read only at positions
+    /// a sequence has written, as after any reset). Experts that reached the slots stay.
+    pub fn set_warm_stop(&mut self, stop: Option<&'static std::sync::atomic::AtomicBool>) {
+        self.warm_stop = stop;
+    }
+
+    /// Whether a prompt's last checkpoint may be taken inside a batch (for tests: the two ways side by side in one process).
+    pub fn set_capture(&mut self, on: bool) {
+        self.capture = on;
+    }
+
+    pub(super) fn save_checkpoint(&mut self, kind: &'static str) -> Result<()> {
+        self.save_checkpoint_from(kind, self.history.len(), Saved::Device, None).map(|_| ())
+    }
+
+    /// [`Model::save_checkpoint`] of the sequence's first `length` tokens, its recurrent states from `saved` ([`Saved`]; `hidden`: a capture's
+    /// last row before `length`, the row a prompt resuming there pairs its first token with). The slot it took.
+    pub(super) fn save_checkpoint_from(&mut self, kind: &'static str, length: usize, saved: Saved, hidden: Option<Vec<f32>>) -> Result<usize> {
+        let tokens = self.history[..length].to_vec();
+        if kind == "root" {
+            if let Some(given_up) = keep_root_before(&mut self.checkpoints, |checkpoint| &checkpoint.tokens, &tokens) {
+                self.release_checkpoint(given_up)?;
+            }
+        }
+        if kind == "turn" {
+            if let Some(turn) = self.checkpoints.shift_remove("turn") {
+                if let Some(prior) = self.checkpoints.shift_remove("prior") {
+                    self.release_checkpoint(prior)?;
+                }
+                self.checkpoints.insert("prior", turn);
+            }
+        }
+        if kind == "mark" {
+            // (the last mark becomes the one before it where the sequence still goes on from it; one the sequence has left is given up)
+            if let Some(mark) = self.checkpoints.shift_remove("mark") {
+                let before = self.checkpoints.shift_remove(MARK_BEFORE);
+                let (kept, given_up) = if tokens.starts_with(&mark.tokens) { (Some(mark), before) } else { (before, Some(mark)) };
+                if let Some(given_up) = given_up {
+                    self.release_checkpoint(given_up)?;
+                }
+                if let Some(kept) = kept {
+                    self.checkpoints.insert(MARK_BEFORE, kept);
+                }
+            }
+        }
+        let used: Vec<usize> =
+            self.checkpoints.iter().filter(|(name, _)| **name != kind).map(|(_, checkpoint)| checkpoint.slot).collect();
+        let slot = (0..CHECKPOINTS.len()).find(|slot| !used.contains(slot)).unwrap();
+        let final_hidden = match saved {
+            Saved::Device => {
+                self.group.checkpoint(slot, true)?;
+                // (inside a pipelined prompt, the row its last batch kept: a prompt resuming here pairs
+                // its first token with it)
+                match self.final_hidden.clone() {
+                    None => self.kept_hidden()?,
+                    hidden => hidden,
+                }
+            }
+            Saved::Capture => {
+                self.group.adopt_capture(slot)?;
+                hidden
+            }
+            Saved::Slot(from) => {
+                self.group.clone_checkpoint(from, slot)?;
+                hidden
+            }
+        };
+        // (the MTP layer's alone: the target's layers resume at a block boundary and read none; after a capture its ring still holds the
+        // inputs a resume at `length` reads, CAPTURE_TAIL)
+        let history = if self.mtp_active() { Some(self.group.save_history(length as u64, Some("blk.48."))?) } else { None };
+        if let Some(replaced) = self.checkpoints.insert(kind, Checkpoint { slot, tokens, final_hidden, history }) {
+            self.release_checkpoint(replaced)?;
+        }
+        Ok(slot)
+    }
+
+    /// Between two passes of a reply: a mark of the sequence where it has grown [`MARK_EVERY`] tokens past the last (or past the prompt),
+    /// at the next position that is a multiple of four.
+    pub(super) fn mark_reply(&mut self) -> Result<()> {
+        if self.history.len() < self.mark_at || self.history.len() % 4 != 0 {
+            return Ok(());
+        }
+        let started = Instant::now();
+        self.mark_at = self.history.len() + MARK_EVERY;
+        self.save_checkpoint("mark")?;
+        self.metric_count("marks", 1);
+        self.metric_add("mark_seconds", started.elapsed().as_secs_f64());
+        let mut marked = self.last_metrics.get("marked_tokens").and_then(Value::as_array).cloned().unwrap_or_default();
+        marked.push(json!(self.history.len()));
+        self.last_metrics.insert("marked_tokens".into(), marked.into());
+        Ok(())
+    }
+
+    /// Tests only: whether replies are marked as they grow.
+    #[doc(hidden)]
+    pub fn set_reply_marks(&mut self, on: bool) {
+        self.reply_marks = on;
+    }
+
+    /// Free what a checkpoint holds besides its slot.
+    pub(super) fn release_checkpoint(&mut self, checkpoint: Checkpoint) -> Result<()> {
+        checkpoint.history.map_or(Ok(()), |history| self.group.release_positions(history))
+    }
+
+    /// Inside a pipelined prompt with the MTP layer: its last batch's last row, which only the
+    /// MTP layer's device kept (None outside one or before its first batch).
+    pub(super) fn kept_hidden(&mut self) -> Result<Option<Vec<f32>>> {
+        if !self.mtp_active() || !self.deferred || self.mtp_kept == 0 {
+            return Ok(None);
+        }
+        self.group.mtp_kept_row(self.mtp_kept).map(Some)
+    }
+
+    /// Park the live sequence whole: its positions from `from` (with the indexers' history) and
+    /// its recurrent state (in `slot`). For the live sequence a restored one replaces, whose
+    /// positions the restore overwrites at once.
+    pub(super) fn park(&mut self, from: usize, slot: usize) -> Result<Parked> {
+        let positions = self.save_positions(from, self.history.len(), true)?;
+        if let Err(error) = self.group.checkpoint(slot, true) {
+            let _ = self.group.release_positions(positions);
+            return Err(error);
+        }
+        Ok(Parked { tokens: self.history.clone(), final_hidden: self.final_hidden.clone(), slot, history: None,
+                    saved: vec![positions], covered: Some((from, self.history.len())), root: false, kept: false })
+    }
+
+    /// `group.save_positions` of `from..to`, with the room for the copy asked first: host memory (pageable, charged to the commit) for hundreds of MB to
+    /// some GB. Where the system charges the commit (Windows) and what it has left is less than the copy and [`COPY_COMMIT_MARGIN`], or where it refuses the
+    /// copy's memory ([`HOST_NO_MEMORY`]), locked layers are given back for it, newest first ([`Model::give_back`]), as for a K/V growth; with none left the
+    /// error is [`HOST_NO_MEMORY`], which the caller survives by going without the copy.
+    pub(super) fn save_positions(&mut self, from: usize, to: usize, history: bool) -> Result<Positions> {
+        let wanted = to.saturating_sub(from) as u64 * self.group.position_bytes() + COPY_COMMIT_MARGIN;
+        loop {
+            let short = crate::host::commit_left().is_some_and(|(_, left)| left < wanted);
+            let refused = if short {
+                HOST_NO_MEMORY.to_string()
+            } else {
+                match self.group.save_positions(from as u64, to as u64, history) {
+                    Err(error) if error.ends_with(HOST_NO_MEMORY) => error,
+                    other => return other,
+                }
+            };
+            if self.give_back(wanted, "a copy of the earlier conversation")?.is_none() {
+                return Err(refused);
+            }
+        }
+    }
+
+    /// Park the live sequence as a prompt departs from it: its recurrent state (in `slot`) and its
+    /// indexers' history now, while they are still its own; its positions only as the prompt
+    /// (and later ones) would overwrite them ([`Model::protect`]).
+    pub(super) fn depart(&mut self, slot: usize) -> Result<Parked> {
+        let history = self.group.save_history(self.history.len() as u64, None)?;
+        if let Err(error) = self.group.checkpoint(slot, true) {
+            let _ = self.group.release_positions(history);
+            return Err(error);
+        }
+        Ok(Parked { tokens: self.history.clone(), final_hidden: self.final_hidden.clone(), slot, history: Some(history),
+                    saved: Vec::new(), covered: None, root: false, kept: false })
+    }
+
+    /// Free what a parked sequence holds (once nothing restores it).
+    pub(super) fn discard(&mut self, parked: Parked) -> Result<()> {
+        let mut result = Ok(());
+        for positions in parked.saved.into_iter().chain(parked.history) {
+            let released = self.group.release_positions(positions);
+            if result.is_ok() {
+                result = released;
+            }
+        }
+        result
+    }
+
+    /// Put `parked` back as the live sequence's state: its copies lowest first (a pooled block two
+    /// of them hold ends as the higher one has it; above the copies its positions are where it
+    /// left them), then its indexers' history, its recurrent state.
+    pub(super) fn restore(&mut self, parked: &mut Parked) -> Result<()> {
+        parked.saved.sort_by_key(|positions| positions.from);
+        for positions in parked.saved.iter_mut().chain(parked.history.as_mut()) {
+            self.group.restore_positions(positions)?;
+        }
+        self.group.checkpoint(parked.slot, false)
+    }
+
+    /// Before positions `from..to` are written: the parked sequence's state there copied out,
+    /// what of it its coverage lacks (extended to multiples of four, but at its end), so the
+    /// coverage stays one run. Every writer of positional state asks first: a prompt's whole
+    /// range when it starts (from where it resumes, the MTP layer's pair before that, to its
+    /// last possible output), then each prefill, decode, verification and draft its own.
+    pub(super) fn protect(&mut self, from: usize, to: usize) -> Result<()> {
+        let Some(parked) = &self.parked else { return Ok(()) };
+        let end = parked.tokens.len();
+        let (from, to) = (from / 4 * 4, to.min(end));
+        if from >= to {
+            return Ok(());
+        }
+        let to = to.next_multiple_of(4).min(end);
+        let pieces = match parked.covered {
+            None => vec![(from, to)],
+            Some((low, high)) => [(from, low), (high, to)].into_iter().filter(|(a, b)| a < b).collect(),
+        };
+        if pieces.is_empty() {
+            return Ok(());
+        }
+        let grown = parked.covered.map_or((from, to), |(low, high)| (low.min(from), high.max(to)));
+        if (grown.1 - grown.0) as u64 * self.group.position_bytes() > self.park_budget {
+            // Its copies would outgrow the budget: the parked sequence is dropped, overwritten.
+            let parked = self.parked.take().unwrap();
+            return self.discard(parked);
+        }
+        let started = Instant::now();
+        let mut saved = Vec::new();
+        for (low, high) in &pieces {
+            match self.save_positions(*low, *high, false) {
+                Ok(positions) => saved.push(positions),
+                Err(error) => {
+                    // (the coverage stays as it was: nothing writes past it)
+                    for positions in saved {
+                        let _ = self.group.release_positions(positions);
+                    }
+                    if error.ends_with(HOST_NO_MEMORY) {
+                        // No memory to keep the parked sequence's positions that the prompt overwrites: it is dropped, as when its copies would outgrow the budget.
+                        eprintln!("Straydog: the earlier conversation is dropped, there is no host memory to keep the part of it that this request overwrites");
+                        let parked = self.parked.take().unwrap();
+                        return self.discard(parked);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        let parked = self.parked.as_mut().unwrap();
+        parked.covered = Some(grown);
+        parked.saved.extend(saved);
+        let copied: usize = pieces.iter().map(|(low, high)| high - low).sum();
+        self.metric_count("park_copied_positions", copied as u64);
+        self.metric_add("park_seconds", started.elapsed().as_secs_f64());
+        Ok(())
+    }
+
+    /// Whether parking the live sequence from `from` fits the host budget.
+    pub(super) fn parkable(&self, from: usize) -> bool {
+        let count = self.history.len().saturating_sub(from);
+        count >= PARK_MINIMUM && count as u64 * self.group.position_bytes() <= self.park_budget
+    }
+
+    /// Before `tokens` overwrite the live sequence. A parked sequence the prompt resumes further
+    /// than the live one (it continues the parked sequence, or one of its checkpoints, past what
+    /// it shares with the live one) becomes the live sequence again, the live one parked in its
+    /// place when long. Otherwise a long live sequence the prompt departs from is parked; or the
+    /// parked one takes the positions the prompt will overwrite below its own.
+    pub(super) fn park_or_restore(&mut self, tokens: &[u32]) -> Result<Option<&'static str>> {
+        let limit = tokens.len() - 1;
+        let live = shared(&self.history, &tokens[..limit]);
+        if let Some(parked) = &self.parked {
+            let back = shared(&parked.tokens, &tokens[..limit]);
+            let resumable = back == parked.tokens.len()
+                || self.checkpoints.values().any(|checkpoint| {
+                    let position = checkpoint.tokens.len();
+                    position > live && position <= back && checkpoint.tokens[..] == tokens[..position]
+                });
+            // Below its lowest saved position the live sequence must hold the parked tokens.
+            let common = shared(&self.history, &parked.tokens);
+            if back > live && resumable && common >= parked.from() {
+                let mut parked = self.parked.take().unwrap();
+                let (root, kept) = (parked.root, parked.kept);
+                let slot = if parked.slot == PARK_SLOTS[0] { PARK_SLOTS[1] } else { PARK_SLOTS[0] };
+                // The live sequence whole over what the restore overwrites: from the lowest copy too
+                // (the same tokens below `common`, but perhaps not the same bits once rewritten), or
+                // not at all when that does not fit the budget.
+                let from = common.min(parked.from());
+                let swapped = if self.parkable(common) && self.parkable(from) {
+                    match self.park(from, slot) {
+                        Ok(swapped) => Some(swapped),
+                        Err(error) if error.ends_with(HOST_NO_MEMORY) => {
+                            // (no memory to keep the live sequence beside the parked one it gives way to: it is overwritten, as when it does not fit the budget)
+                            eprintln!("Straydog: the live conversation is not kept, there is no host memory for a copy of it");
+                            None
+                        }
+                        Err(error) => {
+                            // (nothing overwritten yet: the parked sequence stays parked)
+                            self.parked = Some(parked);
+                            return Err(error);
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Err(error) = self.restore(&mut parked) {
+                    // Neither sequence whole any more: both copies freed, the live one reset.
+                    let _ = self.discard(parked);
+                    if let Some(swapped) = swapped {
+                        let _ = self.discard(swapped);
+                    }
+                    let _ = self.reset();
+                    return Err(error);
+                }
+                let (tokens, final_hidden) = (std::mem::take(&mut parked.tokens), parked.final_hidden.take());
+                self.draft_note(&tokens);
+                self.history = tokens;
+                self.final_hidden = final_hidden;
+                self.reset_dflash2(self.history.len())?;
+                self.parked = swapped;
+                self.discard(parked)?;
+                if root {
+                    // (the sequence is a system block at its root again: its checkpoint, which the prompt that made the state would have left)
+                    self.save_checkpoint("root")?;
+                } else if kept {
+                    // (and a conversation at the place its reply began: the checkpoint the request that made the state would have left)
+                    self.save_checkpoint("turn")?;
+                }
+                return Ok(Some(if root { "prefix" } else if kept { "kept" } else { "restored" }));
+            }
+        }
+        // A system block's imported state that this prompt does not begin with is of no use to it, and holds its host memory until something
+        // takes its place.
+        if self.parked.as_ref().is_some_and(|parked| (parked.root || parked.kept) && shared(&parked.tokens, &tokens[..limit]) < parked.tokens.len()) {
+            let parked = self.parked.take().unwrap();
+            self.discard(parked)?;
+        }
+        if live < self.history.len() && self.parkable(live) {
+            let slot = match self.parked.take() {
+                Some(parked) => {
+                    let slot = parked.slot;
+                    self.discard(parked)?;
+                    slot
+                }
+                None => PARK_SLOTS[0],
+            };
+            let parked = if self.park_whole { self.park(0, slot) } else { self.depart(slot) };
+            match parked {
+                Ok(parked) => self.parked = Some(parked),
+                Err(error) if error.ends_with(HOST_NO_MEMORY) => {
+                    // (no memory to keep what the prompt leaves of the live sequence: the prompt overwrites it, and no copy of it is kept)
+                    eprintln!("Straydog: the live conversation is not kept, there is no host memory for a copy of it");
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
+            return Ok(Some("saved"));
+        }
+        // (a parked sequence keeps the positions this prompt overwrites below its copies: the
+        // request protects its range once it knows where it resumes)
+        Ok(None)
+    }
+
+    /// Prompt tokens already held, after restoring the state they need; at least one token is
+    /// left to run. K/V below the restored position comes from the live sequence, which
+    /// matches the prompt there; the checkpoint restores the recurrent state.
+    pub(super) fn resume(&mut self, tokens: &[u32]) -> Result<(usize, &'static str)> {
+        let limit = tokens.len() - 1;
+        let held = &self.history;
+        if held.len() <= limit && held[..] == tokens[..held.len()] {
+            return Ok((held.len(), "live"));
+        }
+        let span = held.len().min(limit);
+        let common = (0..span).find(|index| held[*index] != tokens[*index]).unwrap_or(span);
+        let mut best: Option<&'static str> = None;
+        for (kind, checkpoint) in &self.checkpoints {
+            let position = checkpoint.tokens.len();
+            if position <= common
+                && best.is_none_or(|best| position > self.checkpoints[best].tokens.len())
+                && checkpoint.tokens[..] == tokens[..position]
+            {
+                best = Some(kind);
+            }
+        }
+        let Some(kind) = best else {
+            self.reset()?;
+            return Ok((0, "none"));
+        };
+        Ok((self.resume_checkpoint(kind)?, kind))
+    }
+
+    /// Make the checkpoint `kind` the live sequence: its recurrent state, its indexers' history, its tokens. The length it resumes at.
+    pub(super) fn resume_checkpoint(&mut self, kind: &'static str) -> Result<usize> {
+        let checkpoint = self.checkpoints.get_mut(kind).ok_or_else(|| format!("no {kind} checkpoint to resume"))?;
+        let (slot, saved, hidden) = (checkpoint.slot, checkpoint.tokens.clone(), checkpoint.final_hidden.clone());
+        self.group.checkpoint(slot, false)?;
+        if let Some(history) = checkpoint.history.as_mut() {
+            self.group.restore_positions(history)?;
+        }
+        self.final_hidden = hidden;
+        self.draft_note(&saved);
+        self.history = saved;
+        self.reset_dflash2(self.history.len())?;
+        root_resumed(&mut self.checkpoints, kind);
+        Ok(self.history.len())
+    }
+
+    /// Positions (multiples of four) this prefill checkpoints at, with their kinds. A request
+    /// no later one continues (`keep` false) saves only the system-prompt root.
+    pub(super) fn checkpoint_plan(&self, tokens: &[u32], reused: usize, agreed: usize, turn: bool, keep: bool) -> Vec<(usize, Vec<&'static str>)> {
+        let mut plan: Vec<(usize, Vec<&'static str>)> = Vec::new();
+        let mut add = |position: usize, kind: &'static str| match plan.iter_mut().find(|(at, _)| *at == position) {
+            Some((_, kinds)) => kinds.push(kind),
+            None => plan.push((position, vec![kind])),
+        };
+        // (the place this prompt's system prompt ends, and whether a root is held there: a stem, which is a root that ends before it, is
+        // not this system prompt's root)
+        let root_at = tokens.iter().position(|token| *token == IM_END).map(|end| (end + 1) / 4 * 4);
+        let root_held = root_at.is_some_and(|root| ["root", ROOT_BEFORE].iter().filter_map(|kind| self.checkpoints.get(*kind)).any(|held| {
+            held.tokens.len() == root && held.tokens[..] == tokens[..root]
+        }));
+        if !root_held {
+            if let Some(root) = root_at {
+                if root >= ROOT_MINIMUM && reused < root && root < tokens.len() {
+                    // Its stem first, where this system prompt shares its beginning with one read before and ends otherwise (a client
+                    // that writes the folder or the date into it): a root of its own, which the next conversation starts from. The system
+                    // prompt's own root after it makes the stem the root before, and a conversation that starts from the root before
+                    // makes it the root again ([`root_resumed`]), so the stem stays while the conversations' own roots come and go.
+                    if let Some(stem) = stem_of(agreed, reused, root) {
+                        add(stem, "root");
+                    }
+                    add(root, "root");
+                }
+            }
+        }
+        if keep {
+            // The reply starts at the prompt's last <|im_start|> (the generation prompt).
+            let lowest = tokens.len().saturating_sub(63);
+            if let Some(index) = (lowest..tokens.len()).rev().find(|index| tokens[*index] == IM_START) {
+                let start = index / 4 * 4;
+                if reused < start {
+                    add(start, if turn { "turn" } else { "step" });
+                }
+            }
+        }
+        plan.sort_by_key(|(position, _)| *position);
+        plan
+    }
+
+    // ---- forward ----
+
+    /// The PLE table rows of `tokens`, which follow `before` (its last two tokens count). An image's positions hash as
+    /// `<|image_pad|>`, as the reference's PLE reads the ids before their rows are put in.
+    pub(super) fn ple_indices(&self, before: &[u32], tokens: &[u32]) -> Result<Vec<i64>> {
+        ple_indices_of(&self.weights, before, tokens)
+    }
+
+    pub(super) fn ple_embeddings(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let started = Instant::now();
+        let rows = self.weights.rows(PLE_TABLE, &self.ple_indices(&self.history, tokens)?);
+        self.ple_wait += started.elapsed().as_secs_f64();
+        rows
+    }
+
+    /// Add the time since `clock` to the profile's `name` and restart the clock (with DS41_PROFILE; a partially resident model's
+    /// profile without it keeps the [`decode_part`]s alone, but the clock restarts at every phase all the same).
+    pub(super) fn phase(&mut self, name: &'static str, clock: &mut Instant) {
+        if let Some(profile) = self.profile.as_mut() {
+            profile.add(name, lap(clock));
+        }
+    }
+
+    /// Start reading the PLE rows of `tokens` (after `before`) as soon as they are known: the
+    /// pass that decodes them then waits only for rows still on their way.
+    pub(super) fn prefetch_ple(&self, before: &[u32], tokens: &[u32]) -> Result<()> {
+        // The PLE rows are read 4096 tokens at a time: a wider batch's go in pieces.
+        for start in (0..tokens.len()).step_by(4096) {
+            let before = if start == 0 { before } else { &tokens[..start] };
+            let part = &tokens[start..(start + 4096).min(tokens.len())];
+            self.weights.prefetch_rows(PLE_TABLE, &self.ple_indices(before, part)?)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn token_embeddings(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let ids: Vec<i64> = tokens.iter().map(|token| *token as i64).collect();
+        self.weights.rows("token_embd.weight", &ids)
+    }
+
+    /// The rows the first layer reads for `tokens` from `position`: the token table's, an image's own where its span is.
+    pub(super) fn rows_at(&self, position: usize, tokens: &[u32]) -> Result<Vec<f32>> {
+        if !tokens.iter().any(|token| *token >= IMAGE_TOKEN) {
+            return self.token_embeddings(tokens);
+        }
+        let ids: Vec<u32> = tokens.iter().map(|token| if *token >= IMAGE_TOKEN { IMAGE_PAD } else { *token }).collect();
+        let mut rows = self.token_embeddings(&ids)?;
+        for span in &self.images {
+            let (from, to) = (span.start.max(position), (span.start + span.grid.0 * span.grid.1).min(position + tokens.len()));
+            if from < to {
+                let source = span.rows.get((from - span.start) * HIDDEN..(to - span.start) * HIDDEN)
+                    .ok_or_else(|| format!("Straydog image rows are short {IMAGE_REFUSED}"))?;
+                rows[(from - position) * HIDDEN..(to - position) * HIDDEN].copy_from_slice(source);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The next request's images (none for a prompt without any).
+    pub fn set_images(&mut self, images: Vec<ImageSpan>) {
+        self.images = images;
+    }
+
+    /// The devices' rope positions for a pass over `tokens` from `start`: as the sequence's images say, or, as ever, the rows' own.
+    /// Whether the rows or the block the first of them is in touch an image: only a batch's table has their positions then.
+    pub(super) fn set_rope(&mut self, start: usize, tokens: usize) -> Result<bool> {
+        let end = start + tokens;
+        if self.images.first().is_none_or(|first| first.start >= end) {
+            if self.rope_delta != 0 {
+                self.rope_delta = 0;
+                self.group.rope_delta(0)?;
+            }
+            if std::mem::take(&mut self.rope_table) {
+                self.group.rope_rows(0, &[])?;
+            }
+            return Ok(false);
+        }
+        // (the table reaches back to the block of the MTP layer's pair before these rows, which is at the row before them)
+        let block = start.saturating_sub(1) / 4 * 4;
+        let touched = self.images.iter().any(|span| span.start < end && span.start + span.grid.0 * span.grid.1 > block);
+        if touched && tokens < 2 {
+            return Err(format!("an image in a pass of one row {IMAGE_REFUSED}"));
+        }
+        self.set_rope_delta(start)?;
+        if tokens > 1 {
+            let axes: Vec<u32> = (block..end).flat_map(|position| qwen_vision::rope_of(&self.images, position)).collect();
+            self.group.rope_rows(block as u64, &axes).map_err(|error| format!("{error} {IMAGE_REFUSED}"))?;
+            self.rope_table = true;
+        }
+        Ok(touched)
+    }
+
+    /// The devices' delta of the decode and verification rows at `position`, as the images before it say.
+    pub(super) fn set_rope_delta(&mut self, position: usize) -> Result<()> {
+        let delta = qwen_vision::rope_delta(&self.images, position);
+        if delta != self.rope_delta {
+            self.rope_delta = delta;
+            self.group.rope_delta(delta)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn with_operands<T>(&mut self, build: impl FnOnce(&Model) -> Result<Vec<Operand<'_>>>,
+                        run: impl FnOnce(&mut Group, &[Operand]) -> Result<T>) -> Result<T> {
+        let operands = build(self)?;
+        // SAFETY of the borrow: operands point into the weights, which the group never frees.
+        let operands: Vec<Operand<'static>> = unsafe { std::mem::transmute(operands) };
+        run(&mut self.group, &operands)
+    }
+
+    /// The working set's limit, which follows what is free ([`crate::host::watch_working_set`]), after what a K/V growth has just locked.
+    pub(super) fn hold_memory(&self) {
+        if self.partial {
+            let pinned = self.pinned_other + self.bank_buffers_locked.load(std::sync::atomic::Ordering::Relaxed)
+                + attention_layers(self.weights.drafter) * self.kv_capacity as u64 * kv_position_bytes();
+            self.pinned_now.store(pinned, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// What the locking behind "ready" leaves room for: the host K/V of the context's first 64K tokens ([`crate::banks::KV_ROOM_POSITIONS`], all of the context
+    /// if it is smaller) that is not yet grown, in bytes. Kept up for the locking's thread as the K/V grows; none where the K/V is in the VRAM.
+    pub(super) fn refresh_kv_ahead(&self) {
+        let ahead = if self.host_kv {
+            let reach = self.context.min(crate::banks::KV_ROOM_POSITIONS);
+            attention_layers(self.weights.drafter) * reach.saturating_sub(self.kv_capacity) as u64 * kv_position_bytes()
+        } else {
+            0
+        };
+        self.kv_ahead.store(ahead, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The least the K/V grows to for `positions`: what the sequence needs and a little more, whole thousands of positions.
+    pub(super) fn kv_least(&self, positions: usize) -> usize {
+        (positions + 4096).div_ceil(4096).saturating_mul(4096).min(self.context)
+    }
+
+    /// The bytes a growth of the K/V to `capacity` positions asks of the memory: the layers' new positions, a layer's old K/V and new one both held while
+    /// it is copied, and the margin the commit keeps.
+    pub(super) fn kv_growth_cost(&self, capacity: usize) -> u64 {
+        let position = attention_layers(self.weights.drafter) * kv_position_bytes();
+        (capacity - self.kv_capacity) as u64 * position + capacity as u64 * kv_position_bytes() + KV_COMMIT_MARGIN
+    }
+
+    /// A request found no memory for `wanted` bytes of what it asks (`asked_by` says what): the page locks of the expert banks give way. The locking
+    /// behind "ready" ends first if it is under way (it must not lock again what is given back, and a layer its thread has locked meanwhile is let go by
+    /// [`Model::banks_locked`]); then locked layers are taken back, newest first, as many as their bytes cover what the memory available now lacks
+    /// ([`crate::banks::give_back_count`]) and at least one. Each is taken out of the GPU's assist (its plan reads the bank in place no more, and the layers'
+    /// graphs that held the view are captured again), its banks unregistered, and it is counted no more in [`Model::locked_layers`]: the CPU's experts and
+    /// the slots read it as they read any layer that is not locked. One line in the log says what was given. None when there is nothing left to give back
+    /// (no layer is locked and the locking was ended already): the request is refused as before.
+    pub(super) fn give_back(&mut self, wanted: u64, asked_by: &str) -> Result<Option<GaveBack>> {
+        if self.locked_layers.is_empty() && self.lock_pending.is_empty() && self.tiers.is_empty() {
+            return Ok(None);
+        }
+        self.lock_halt.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.lock_pending.clear();
+        let available = crate::host::room_now();
+        let gib = |bytes: u64| format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64);
+        let mut gave = GaveBack { layers: Vec::new(), bytes: 0, left: 0, left_bytes: 0, asked_by: asked_by.into(), wanted, available };
+        if self.locked_layers.is_empty() && !self.tiers.is_empty() {
+            // A host tier's layers, the last made first, until what the memory available lacks is given (all of them where that is not known),
+            // and at least one, as give_back_count gives whole layers (the allocation was refused whatever the system says is available, and a
+            // caller that is given nothing would ask again): every device's plan reads the mapping again for those experts (set_tier waits for
+            // its readers), and only then is the copy freed.
+            let shortfall = available.map_or(u64::MAX, |available| wanted.saturating_sub(available));
+            while gave.layers.is_empty() || gave.bytes < shortfall {
+                // (the tier stays held until every device has let it go: one whose clearing failed may still read it, so it is not freed then)
+                let Some((layer, bytes)) = self.tiers.last().map(|tier| (tier.layer(), tier.bytes())) else { break };
+                let gate = Self::host_banks(&self.weights, layer)?[0].as_ptr();
+                for backend in &mut self.group.backends {
+                    backend.set_tier(gate, None)?;
+                }
+                drop(self.tiers.pop());
+                gave.layers.push(layer);
+                gave.bytes += bytes;
+            }
+            gave.left = self.tiers.len();
+            gave.left_bytes = self.tiers.iter().map(crate::banks::ExpertTier::bytes).sum();
+            eprintln!("Straydog host tier: {} of its layers given back, {}, for {asked_by} (it asked for {}, {} available); {} left, {}",
+                      gave.layers.len(), gib(gave.bytes), gib(wanted), available.map_or("not known".to_string(), gib), gave.left, gib(gave.left_bytes));
+            return Ok(Some(gave));
+        }
+        if self.locked_layers.is_empty() {
+            // (the locking was under way and the model had taken no layer of it: ending it is all there is to give, once)
+            eprintln!("Straydog host banks: the locking behind ready ended with no layer taken, for {asked_by} (it asked for {}, {} available)",
+                      gib(wanted), available.map_or("not known".to_string(), gib));
+            return Ok(Some(gave));
+        }
+        let mut sizes = Vec::with_capacity(self.locked_layers.len());
+        for &layer in &self.locked_layers {
+            sizes.push((layer, Self::host_banks(&self.weights, layer)?.iter().map(|bank| bank.len() as u64).sum::<u64>()));
+        }
+        // (what the memory available lacks of what is asked; where it is not known, all of it)
+        let shortfall = available.map_or(wanted, |available| wanted.saturating_sub(available));
+        let count = crate::banks::give_back_count(&sizes, shortfall);
+        for &(layer, bytes) in sizes.iter().rev().take(count) {
+            let banks = Self::host_banks(&self.weights, layer)?;
+            // (a layer held as copies: its plans read the mapping again first, which waits for everything that reads the copies, and only then are they let
+            // go: nothing reads them, by the engine's lock that this runs under and the device's waits)
+            // (the mark first, and a read under way waited for: then the locks; a layer held as copies has none)
+            self.registered.release(layer);
+            if !self.copies.give_back(&mut self.group, layer, banks)? {
+                self.group.release_host(banks)?;
+            }
+            self.locked_layers.retain(|locked| *locked != layer);
+            gave.layers.push(layer);
+            gave.bytes += bytes;
+        }
+        // (each layer given back took its mapped plan with it, if it had one: a count kept too high would make the next copy's turn look unmapped)
+        self.assist_mapped = if self.locked_layers.is_empty() { 0 } else { self.assist_mapped.saturating_sub(gave.layers.len() as u64) };
+        self.count_in_place();
+        gave.left = self.locked_layers.len();
+        gave.left_bytes = sizes.iter().filter(|(layer, _)| self.locked_layers.contains(layer)).map(|(_, bytes)| bytes).sum();
+        if self.locked_layers.is_empty() {
+            // (no bank is mapped: nothing is assisted or tuned, as before the first layer was locked)
+            self.assist = None;
+        } else if self.assist_tuning() {
+            // (what a round measured was of the layers locked then)
+            self.assist_restart("give_back", None)?;
+        }
+        eprintln!("{}", crate::banks::give_back_line(&gave));
+        self.gave_back.push(gave.clone());
+        Ok(Some(gave))
+    }
+
+    /// Tests only: room in the K/V for `positions`, as a request asks for it.
+    #[doc(hidden)]
+    pub fn ensure_kv_for_test(&mut self, positions: usize) -> Result<()> {
+        self.ensure_kv(positions)
+    }
+
+    /// Tests only: the positions the K/V holds now.
+    #[doc(hidden)]
+    pub fn kv_positions(&self) -> usize {
+        self.kv_capacity
+    }
+
+    /// Tests and measurements: the expert slots the devices have, and the experts they hold (0, 0 where there are none).
+    #[doc(hidden)]
+    pub fn slot_counts(&self) -> (u64, u64) {
+        self.group.slots().unwrap_or((0, 0))
+    }
+
+    /// Tests only: each device's settled expert-cache images, including their stored-byte hashes.
+    #[doc(hidden)]
+    pub fn expert_cache_residency_for_test(&mut self) -> Result<Vec<(usize, Vec<[u64; 8]>)>> {
+        self.group.backends.iter_mut().enumerate()
+            .map(|(device, backend)| backend.expert_cache_residency().map(|rows| (device, rows))).collect()
+    }
+
+    /// Tests only: each device's cumulative retained-growth counters.
+    #[doc(hidden)]
+    pub fn kv_cache_retain_stats_for_test(&self) -> Result<Vec<(usize, [u64; 16])>> {
+        self.group.backends.iter().enumerate()
+            .map(|(device, backend)| backend.kv_cache_retain_stats().map(|stats| (device, stats))).collect()
+    }
+
+    /// Tests only: each GPU's requested bytes and independently charged allocation reserve.
+    #[doc(hidden)]
+    pub fn memory_accounting_for_test(&self) -> Result<Vec<(usize, crate::gpu::MemoryAccounting)>> {
+        self.group.backends.iter().map(|backend| backend.memory_accounting().map(|value| (backend.ordinal, value))).collect()
+    }
+
+    /// The K/V's next size for `positions`: twice over where the commit and the memory have room for that, else a quarter more, else what the
+    /// sequence needs, which only the commit can refuse: a sequence at 66K locked 6 GiB for 131072 positions. The commit is read
+    /// with the slots' VRAM still charged to it: they give it up for the growth and take it back after, so what the growth takes of it
+    /// beyond this they would not find (IQ3_XXS at auto: an hour's conversation past 65536 ended the worker).
+    pub(super) fn kv_capacity_for(&self, positions: usize) -> Result<usize> {
+        let doubled = (positions + 4096).next_power_of_two().min(self.context);
+        let Some((free, left)) = crate::host::commit_left() else { return Ok(doubled) };
+        let position = attention_layers(self.weights.drafter) * kv_position_bytes();
+        let cost = |capacity: usize| self.kv_growth_cost(capacity);
+        let least = self.kv_least(positions);
+        let quarter = least.max((self.kv_capacity + self.kv_capacity / 4).div_ceil(4096) * 4096).min(self.context);
+        let spare = free.saturating_sub(crate::host::left_free(self.weights.host_memory_bytes));
+        for capacity in [doubled, quarter] {
+            let locked = (capacity - self.kv_capacity) as u64 * position;
+            if cost(capacity) <= left && locked <= spare {
+                return Ok(capacity);
+            }
+        }
+        if cost(least) <= left {
+            return Ok(least);
+        }
+        Err(KV_NO_MEMORY.into())
+    }
+
+    /// `tokens`, with the tokens of the sequence it goes on from wherever both spell the same text. A reply read back is tokenized anew, and a
+    /// model does not always write the tokens the tokenizer would: one such place in a long reply cost all of it, read again from the last
+    /// checkpoint (25000 tokens, 139 s, for a reply with two files in it).
+    pub fn agree_with_held(&self, tokens: &[u32], text: &crate::constraint::TokenBytes) -> Vec<u32> {
+        let parked = self.parked.as_ref().map_or(&[][..], |parked| &parked.tokens[..]);
+        let held = if shared(parked, tokens) > shared(&self.history, tokens) { parked } else { &self.history[..] };
+        same_text(tokens, held, &|token| text.text_of(token))
+    }
+
+    /// Room in the K/V for `positions`. A parked sequence's copies have the old pitches and go; the
+    /// live sequence and the checkpoints below it stay.
+    ///
+    /// A growth that finds no memory gives locked layers back and asks again ([`Model::give_back`]): the page locks are an optimisation of the CPU's
+    /// experts and the K/V of a conversation is not. Only with no layer left to give back does the request fail, with [`KV_NO_MEMORY`].
+    ///
+    /// A K/V in VRAM grows the same way and takes its bytes from the expert slots for good ([`Model::grow_vram_kv`]).
+    pub(super) fn ensure_kv(&mut self, positions: usize) -> Result<()> {
+        if positions <= self.kv_capacity {
+            return Ok(());
+        }
+        // (the K/V's growth asks memory and commit: kept read-ahead buffers go first where the memory available would not hold them and 2 GiB
+        // more, and where the commit left would not hold the growth beside them they go here and now, so that the growth counts the commit they
+        // held: on an RTX 5070 Ti PC a 35,910-token request 10 s after a 2,076-token one found 2.11 GiB of commit left, where its growth asked
+        // 2.15 (its margin among them), with two buffers of 1.1 GB kept, and failed)
+        let pooled: u64 = self.bank_pool.iter().map(|buffer| buffer.capacity() as u64).sum();
+        if pooled > 0 {
+            let short = self.host_kv && crate::host::commit_left().is_some_and(|(_, left)| self.kv_growth_cost(self.kv_least(positions)) > left);
+            if short {
+                drop(std::mem::take(&mut self.bank_pool));
+            } else if crate::host::prefetch_available_bytes() < pooled + (2 << 30) {
+                let pool = std::mem::take(&mut self.bank_pool);
+                self.bank_freeing.extend(std::thread::Builder::new().name("straydog-bank-free".into()).spawn(move || drop(pool)).ok());
+            }
+        }
+        // (and the rows a pass kept, as the buffers: here and now where the commit left would not hold the growth beside them, so that it
+        // counts the commit they held; on a thread where the memory available would not hold them and 2 GiB more)
+        if let Some((rows, bytes)) = self.kept_rows.take() {
+            let short = self.host_kv && crate::host::commit_left().is_some_and(|(_, left)| self.kv_growth_cost(self.kv_least(positions)) > left);
+            if short {
+                self.let_go_of_rows_now(rows, bytes);
+            } else if crate::host::prefetch_available_bytes() < rows.bytes() + (2 << 30) {
+                self.let_go_of_rows(rows, bytes);
+            } else {
+                self.kept_rows = Some((rows, bytes));
+            }
+        }
+        let growing = Instant::now();
+        let cache_before = crate::gpu::kv_cache_retention_requested()
+            .then(|| self.group.kv_cache_retain_stats()).transpose()?;
+        if let Some(parked) = self.parked.take() {
+            self.discard(parked)?;
+        }
+        if !self.host_kv {
+            self.grow_vram_kv(positions, growing)?;
+            self.record_kv_cache_growth(cache_before)?;
+            self.after_kv_growth();
+            return Ok(());
+        }
+        // The size a growth that has begun is for: a layer is grown or it is not, and asking again finishes what was begun (a layer grown is skipped,
+        // and layers of two sizes would be left if the size were chosen anew).
+        let mut begun: Option<usize> = None;
+        let capacity = loop {
+            let attempt = begun.map_or_else(|| self.kv_capacity_for(positions), Ok).and_then(|capacity| {
+                let pinned = self.pinned_other + self.bank_buffers_locked.load(std::sync::atomic::Ordering::Relaxed)
+                    + attention_layers(self.weights.drafter) * capacity as u64 * kv_position_bytes();
+                // (the limit waits for the locking behind "ready", whose reads it would cut short)
+                if self.lock_pending.is_empty() {
+                    crate::host::keep_resident(self.weights.host_memory_bytes, pinned, self.banks_bytes, self.in_place_now.load(std::sync::atomic::Ordering::Relaxed));
+                }
+                begun = Some(capacity);
+                self.group.grow_kv(capacity as u64, self.history.len() as u64).map(|()| capacity)
+            });
+            let refused = match attempt {
+                Ok(capacity) => break capacity,
+                Err(error) if error.ends_with(KV_NO_MEMORY) => error,
+                Err(error) => return Err(error),
+            };
+            let capacity = begun.unwrap_or_else(|| self.kv_least(positions));
+            // (kept read-ahead buffers go before any locked layer: they are a pass's copies of the banks, not the CPU's experts)
+            if !self.bank_pool.is_empty() {
+                drop(std::mem::take(&mut self.bank_pool));
+                continue;
+            }
+            // (and the rows a pass kept, before any locked layer)
+            if let Some((rows, bytes)) = self.kept_rows.take() {
+                self.let_go_of_rows_now(rows, bytes);
+                continue;
+            }
+            if self.give_back(self.kv_growth_cost(capacity), &format!("a K/V growth to {capacity} positions"))?.is_none() {
+                return Err(refused);
+            }
+        };
+        self.kv_capacity = capacity;
+        self.hold_memory();
+        self.refresh_kv_ahead();
+        // (what a growth costs a request: the case for growing by less than doubling)
+        self.metric_add("kv_growth_seconds", growing.elapsed().as_secs_f64());
+        self.record_kv_cache_growth(cache_before)?;
+        self.after_kv_growth();
+        Ok(())
+    }
+
+    pub(super) fn record_kv_cache_growth(&mut self, before: Option<[u64; 16]>) -> Result<()> {
+        if let Some(before) = before {
+            let after = self.group.kv_cache_retain_stats()?;
+            for ((key, after), before) in crate::gpu::KV_CACHE_RETAIN_COUNTERS.iter().zip(after).zip(before) {
+                self.metric_count(key, after.saturating_sub(before));
+            }
+        }
+        Ok(())
+    }
+
+    /// What follows a growth of the K/V to [`Model::kv_capacity`], in host memory or in VRAM: the capacity as a request's metric, and the checkpoints'
+    /// histories of the MTP layer's indexer, which keeps it after its blocks, moved to where the blocks end now.
+    pub(super) fn after_kv_growth(&mut self) {
+        self.last_metrics.insert("kv_capacity".into(), json!(self.kv_capacity));
+        for checkpoint in self.checkpoints.values_mut() {
+            if let Some(history) = checkpoint.history.as_mut() {
+                history.move_history(self.kv_capacity as u64);
+            }
+        }
+    }
+
+    /// The K/V in VRAM grown for `positions`: twice over (to the context at most), as the host K/V is where the memory allows. Every device's
+    /// expert slots give up their VRAM for the layers' longer K/V and take what is left after ([`crate::gpu::Backend::grow_kv`]), so the K/V takes
+    /// its bytes from the slots for good, a slot for each 1.95 MiB of IQ3_S experts, and the pool is filled again from the experts' scores
+    /// (a read of the slots' experts from host memory, whose time is the growth's, the line below says it). A device with no VRAM for the longer
+    /// K/V refuses the request ([`KV_NO_VRAM`]) with every state as it was: what had grown stays at its size, and a later request asks again.
+    pub(super) fn grow_vram_kv(&mut self, positions: usize, began: Instant) -> Result<()> {
+        let capacity = (positions + 4096).next_power_of_two().min(self.context);
+        let slots_before = self.group.slots().map_or(0, |(slots, _)| slots);
+        self.group.grow_kv(capacity as u64, self.history.len() as u64)?;
+        let (from, seconds) = (self.kv_capacity, began.elapsed().as_secs_f64());
+        self.kv_capacity = capacity;
+        self.metric_add("kv_growth_seconds", seconds);
+        let slots_after = self.group.slots().map_or(0, |(slots, _)| slots);
+        self.last_metrics.insert("kv_growth_slots".into(), json!([slots_before, slots_after]));
+        eprintln!("Straydog K/V growth: {from} -> {capacity} positions in {seconds:.2} s, {slots_before} -> {slots_after} expert slots");
+        Ok(())
+    }
+}

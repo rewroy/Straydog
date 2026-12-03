@@ -1,0 +1,1012 @@
+//! Forward/verify passes, layer execution, multi-GPU reduction, Engram prefetch, and rewind.
+
+use crate::ops;
+use super::super::Tensors;
+use super::*;
+
+impl<'a, T: Tensors> Engine<'a, T> {
+    /// With several devices: every device's `out` = the sum of the devices' parts `part`, of `rows`
+    /// rows from row `first`. (The experts' part is each device's columns, the others zero: only the
+    /// others' columns cross the bus.)
+    pub(super) fn sum_parts(&mut self, part: usize, first: usize, rows: usize) -> Result<()> {
+        if self.shards.len() == 1 || rows == 0 {
+            return Ok(());
+        }
+        let w = self.hp.width;
+        let devices: Vec<&Backend> = self.shards.iter().map(|shard| &shard.gpu).collect();
+        let outs: Vec<M> = self.shards.iter().map(|shard| shard.work.out.at(first * w)).collect();
+        let parts: Vec<P> = self.shards.iter().map(|shard| shard.work.parts[part].at(first * w) as P).collect();
+        if part == 1 {
+            let firsts: Vec<u64> = self.shards.iter().map(|shard| shard.rows.hidden.0 as u64).collect();
+            return ops::gather_owned(&devices, &outs, &parts, &firsts, rows as u64, self.shards[0].rows.hidden.1 as u64, w as u64);
+        }
+        ops::sum_devices(&devices, &outs, &parts, (rows * w) as u64)
+    }
+
+    /// [`Engine::sum_parts`] of the attention's part of the rows `first..first + rows` (a batch's), in two halves
+    /// ([`ops::sum_devices_start`]): the copies run while the devices go on.
+    pub(super) fn sum_parts_start(&mut self, first: usize, rows: usize) -> Result<()> {
+        let w = self.hp.width;
+        let devices: Vec<&Backend> = self.shards.iter().map(|shard| &shard.gpu).collect();
+        let parts: Vec<P> = self.shards.iter().map(|shard| shard.work.parts[0].at(first * w) as P).collect();
+        let inboxes: Vec<M> = self.shards.iter().map(|shard| shard.work.inbox.base()).collect();
+        ops::sum_devices_start(&devices, &parts, &inboxes, (rows * w) as u64)
+    }
+
+    pub(super) fn sum_parts_finish(&mut self, first: usize, rows: usize) -> Result<()> {
+        let w = self.hp.width;
+        let devices: Vec<&Backend> = self.shards.iter().map(|shard| &shard.gpu).collect();
+        let outs: Vec<M> = self.shards.iter().map(|shard| shard.work.out.at(first * w)).collect();
+        let parts: Vec<P> = self.shards.iter().map(|shard| shard.work.parts[0].at(first * w) as P).collect();
+        let inboxes: Vec<M> = self.shards.iter().map(|shard| shard.work.inbox.base()).collect();
+        ops::sum_devices_finish(&devices, &outs, &parts, &inboxes, (rows * w) as u64)
+    }
+
+    /// An overlapped batch's (rows `attending..end`) way into the FFN once its attention's sum started: the sum's finish, the FFN's
+    /// hyper-connection step and the router, as a batch of a pass without graphs takes them.
+    pub(super) fn ffn_entry(&mut self, layer: usize, n: usize, attending: usize, end: usize, predict: bool) -> Result<()> {
+        let hp = self.hp.clone();
+        let attended = end - attending;
+        self.sum_parts_finish(attending, attended)?;
+        let publish = self.publishes(layer, n, predict);
+        if publish {
+            self.shards[0].gpu.route_mailbox_clear()?;
+        }
+        for shard in &mut self.shards {
+            let work = shard.work.view(attending);
+            hc_ffn(shard, &work, &hp, layer, attended, false)?;
+        }
+        self.mark("hyper-connections")?;
+        for (index, shard) in self.shards.iter_mut().enumerate() {
+            let work = shard.work.view(attending);
+            router_ops(shard, &work, &hp, layer, attended, predict && index == 0, publish && index == 0)?;
+        }
+        self.route_images(layer, attending, end)?;
+        self.mark("router")
+    }
+
+    pub(super) fn flush_peers(&self) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if self.shards.len() > 1 {
+            let devices: Vec<&Backend> = self.shards.iter().map(|shard| &shard.gpu).collect();
+            ops::flush_devices(&devices)?;
+        }
+        Ok(())
+    }
+
+    /// Where a device's share of a sublayer's output for a view's rows goes: `out` itself on one
+    /// device, else its part.
+    pub(super) fn target(&self, work: &Work, part: usize) -> M {
+        if self.shards.len() == 1 { work.out.base() } else { work.parts[part].base() }
+    }
+
+    /// Advance the sequence over `tokens` (at most the rows of a pass); the logits after the last
+    /// one. The engine runs every layer.
+    pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.pass(tokens)?.ok_or_else(|| "this DeepSeek-V4.1 engine runs only some of the layers".into())
+    }
+
+    /// Run this engine's layers over `tokens`: the first engine embeds them, a later one continues
+    /// the stream handed over to it ([`Engine::hand_over`]); the last returns the logits after the
+    /// last token.
+    pub fn pass(&mut self, tokens: &[u32]) -> Result<Option<Vec<f32>>> {
+        self.run(tokens, 1)
+    }
+
+    /// Verify `tokens` (at most [`Engine::verify_rows`], continuing the sequence): one pass
+    /// computing every row in every layer, the logits after each token, one row after another, each
+    /// bit for bit those of a pass of that token alone. [`Engine::rewind`] takes back the tokens not
+    /// accepted. The engine runs every layer.
+    pub fn verify(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.verify_pass(tokens)?.ok_or_else(|| "this DeepSeek-V4.1 engine runs only some of the layers".into())
+    }
+
+    /// [`Engine::verify`]'s pass of this engine's layers ([`Engine::pass`] otherwise).
+    pub fn verify_pass(&mut self, tokens: &[u32]) -> Result<Option<Vec<f32>>> {
+        let n = tokens.len();
+        // (a pass of more than a sequence's first token has compressed rows, and the first token's
+        // attention would run over a selection of none of them, its sums split otherwise than with
+        // none: not bit for bit)
+        if n == 0 || n > self.verify_rows() || (self.position == 0 && n > 1) {
+            return Err(format!("a DeepSeek-V4.1 verify pass takes 1-{} tokens continuing a sequence", self.verify_rows()));
+        }
+        self.run(tokens, n)
+    }
+
+    /// Keep DSpark's target features on every device from now on (the hyper-connections are alike
+    /// on all): each pass's last [`TAP_ROWS`] rows of [`TAP_LAYERS`]' inputs, read through
+    /// [`Engine::beside`]. Call before the first pass (a recorded decode graph holds whether it taps).
+    pub fn enable_tap(&mut self) -> Result<()> {
+        let bytes = (TAP_ROWS * TAP_LAYERS.len() * self.hp.width * 4) as u64;
+        for shard in &mut self.shards {
+            if shard.tap.is_none() {
+                shard.tap = Some(shard.gpu.buffer(bytes)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// What a drafter beside this engine uses on each device, in device order (after
+    /// [`Engine::enable_tap`]): the device, its tap and its rows of the head.
+    pub fn beside(&mut self) -> Result<Vec<Beside<'_>>> {
+        let mut devices = Vec::with_capacity(self.shards.len());
+        for (part, shard) in self.shards.iter_mut().enumerate() {
+            let tap = shard.tap.ok_or("no DeepSeek-V4.1 feature tap (Engine::enable_tap)")?;
+            let head = shard.dense("output.weight")?;
+            let rows = head.dims[1];
+            devices.push(Beside { gpu: &mut shard.gpu, tap, head: head.buffer, head_kind: head.kind, head_first: part * rows, head_rows: rows });
+        }
+        Ok(devices)
+    }
+
+    /// Most tokens a verify pass takes: at most [`VERIFY_ROWS`], in a batch, and as many as the
+    /// stores hold every route's expert for at once. Several devices acquire a pass's experts in
+    /// waves (experts_split), each wave's down summed apart: a verify pass's routes must fit one
+    /// wave, or a row's down would be summed otherwise than decode sums it. One device acquires
+    /// them all together (routed).
+    pub fn verify_rows(&self) -> usize {
+        let split = self.shards.len() > 1;
+        let experts = self.shards.iter()
+            .map(|shard| if split { shard.experts.wave_limit().min(WAVE) } else { shard.experts.pass_limit() }).min().unwrap_or(0);
+        VERIFY_ROWS.min(self.settings.batch).min(experts / self.hp.experts_used).max(1)
+    }
+
+    /// Each device's kv source buffers taken back from its expert store as far as a sequence of
+    /// `tokens` reaches and [`STATE_AHEAD`] more, before a pass writes or reads them (between
+    /// passes: no slot held); past [`STATE_KEEP`] more, a shorter sequence's, given back (their
+    /// fills waiting for the work queued so far, the last to touch those bytes).
+    pub(super) fn reserve_state(&mut self, tokens: usize) -> Result<()> {
+        // (rows a pending checkpoint copy still reads are not given back)
+        let kept = tokens.max(self.held);
+        for shard in &mut self.shards {
+            for state in &mut shard.state_regions {
+                let reach = |tokens: usize| ((tokens / state.ratio + 1) as u64 * state.row_bytes).min(state.bytes);
+                let need = reach(tokens + STATE_AHEAD);
+                if need > state.reclaimed {
+                    shard.experts.reclaim_region(&mut shard.gpu, state.region, need)?;
+                    state.reclaimed = need;
+                } else if reach(kept + STATE_KEEP) < state.reclaimed {
+                    let keep = reach(kept + STATE_KEEP);
+                    let after = shard.gpu.mark(Stream::Compute)?;
+                    shard.experts.restore_region(state.region, after, keep);
+                    state.reclaimed = keep;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Each device's batch buffers taken back from its expert store as far as a pass of `n` tokens fills
+    /// them: the first rows of the queries, attended rows and the like, a row of the index scores for each
+    /// of the groups the sequence reaches (and [`STATE_AHEAD`] tokens more); the rest stays with the store.
+    /// Given back as far as a later pass needs less (between passes: no slot held; their fills wait for the work queued so far).
+    pub(super) fn reserve_rows(&mut self, n: usize) -> Result<()> {
+        let batch = self.settings.batch;
+        let rows = n.min(batch).max(VERIFY_ROWS.min(batch)) as u64;
+        let groups = ((self.position + n + STATE_AHEAD).min(self.settings.context) / self.index_ratio + 1) as u64;
+        for shard in &mut self.shards {
+            for region in &mut shard.row_regions {
+                let need = region.need(rows, groups);
+                if need > region.reclaimed {
+                    shard.experts.reclaim_region(&mut shard.gpu, region.region, need)?;
+                } else if need < region.reclaimed {
+                    let after = shard.gpu.mark(Stream::Compute)?;
+                    shard.experts.restore_region(region.region, after, need);
+                } else {
+                    continue;
+                }
+                region.reclaimed = need;
+            }
+        }
+        Ok(())
+    }
+
+    /// Each device's buffers for a pass of `n`: its own for at most [`OWN_ROWS`] (the arena given
+    /// back to its expert store, whose fills into it wait for the passes before), else the arena's,
+    /// laid out for `n`, the store giving back the lent slots as far as they reach.
+    pub(super) fn select_work(&mut self, n: usize) -> Result<()> {
+        let split = self.shards.len() > 1;
+        for shard in &mut self.shards {
+            match shard.arena {
+                Some(arena) if n > OWN_ROWS => {
+                    let work = shard.own.in_arena(arena, n, &shard.shape)?;
+                    let reach = shard.shape.bytes(n);
+                    if let Some(region) = shard.arena_region.filter(|_| reach > shard.reclaimed) {
+                        shard.experts.reclaim_region(&mut shard.gpu, region, reach)?;
+                        shard.reclaimed = reach;
+                    }
+                    // With several devices, each writes only its columns of an expert's gate, up and
+                    // output and of the experts' part, the others zero: the arena held other passes'
+                    // buffers and lent slots' experts.
+                    if split {
+                        for buffer in [work.gate, work.up, work.y, work.parts[1]] {
+                            shard.gpu.zero(&buffer)?;
+                        }
+                    }
+                    shard.work = work;
+                }
+                _ => {
+                    if let Some(region) = shard.arena_region.filter(|_| shard.reclaimed > 0) {
+                        let after = shard.gpu.mark(Stream::Compute)?;
+                        shard.experts.restore_region(region, after, 0);
+                        shard.reclaimed = 0;
+                    }
+                    shard.work = shard.own.clone();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A pass over `tokens` whose last `outputs` rows leave it: on the last engine, the logits
+    /// after each of those tokens, one row after another.
+    pub(super) fn run(&mut self, tokens: &[u32], outputs: usize) -> Result<Option<Vec<f32>>> {
+        let n = tokens.len();
+        if n == 0 || n > self.settings.rows.max(self.settings.batch) || self.position + n > self.settings.context {
+            return Err("DeepSeek-V4.1 forward exceeds the rows of a pass or the context".into());
+        }
+        // (DS41_PROFILE: a long pass's seconds and phases are logged when it ends)
+        let pass_began = (n >= 256).then(|| (std::time::Instant::now(), self.profile.as_ref().map(|(_, phases)| phases.clone())));
+        // A short prompt is a single pass, so there was no earlier next-pass prefetch.
+        // Start its rows before allocating and uploading the stream, keeping the embedding
+        // hints ahead of the deep Engram read queue as prefetch_ahead does for longer prompts.
+        if n > 1 && self.hp.layers[self.settings.layers.clone()].iter().any(|plan| plan.engram.is_some()) {
+            self.prefetch_ahead(tokens, tokens.len())?;
+        }
+        self.reserve_state(self.position + n)?;
+        self.reserve_rows(n)?;
+        self.select_work(n)?;
+        self.stamp_pass(n, 0)?;
+        // A prompt pass's projections take FP16 operands as its FFN's do: in F32, its attention's
+        // alone held each device ~6 of a 10.7K-token prompt's 36 s (F32 GEMMs and their weights
+        // expanded to F32, every 256 rows).
+        let half = self.settings.half_gemm && n >= HALF_ROWS;
+        // A prompt pass takes the expansions' ring back from the store (its experts go to the host tier) and forgets what was
+        // expanded in it before; the first pass of a few rows after lends it again, once the prompt pass's products are done.
+        for shard in &mut self.shards {
+            let (Some(region), Some(ring)) = (shard.expansion_region, shard.expansions) else { continue };
+            if half && !shard.expansions_back {
+                shard.experts.reclaim_region(&mut shard.gpu, region, ring.bytes)?;
+                shard.gpu.forget_expansions()?;
+                shard.expansions_back = true;
+            } else if !half && shard.expansions_back {
+                let after = shard.gpu.mark(Stream::Compute)?;
+                shard.experts.restore_region(region, after, 0);
+                shard.expansions_back = false;
+            }
+        }
+        if self.half_policy != Some(half) {
+            for shard in &self.shards {
+                shard.gpu.configure_gemm(GEMM_MIN_BATCH, half)?;
+            }
+            self.half_policy = Some(half);
+        }
+        let hp = self.hp.clone();
+        let (hc, w) = (hp.hc, hp.width);
+        let range = self.settings.layers.clone();
+        self.outputs = outputs;
+        self.views.reset_token();
+        // (a pass of several rows sums with a kernel: its parts' values, stored one by one into the
+        // other's inbox as they form, cost more than the sum's launch saves)
+        self.link_pass = self.linked && n == 1;
+        if self.link_pass && std::mem::replace(&mut self.link_dirty, true) {
+            self.shards[0].gpu.part_reset()?;
+        }
+        if self.linked && std::mem::replace(&mut self.sums_dirty, true) {
+            self.shards[0].gpu.link_reset()?;
+        }
+        if let Some((since, _)) = self.profile.as_mut() {
+            // another engine's pass ran since this one's last mark
+            *since = std::time::Instant::now();
+        }
+        let start = self.position;
+        // A pass of a few tokens can be taken back (Engine::rewind): the state from before it.
+        let rewind = self.rewindable(n).then(|| Rewind {
+            start,
+            rows: n,
+            sources: self.sources.iter().map(|(&layer, source)| (layer, (source.groups, source.tail))).collect(),
+        });
+        self.rewind = None;
+        self.captured = None;
+        // (a pass over the captured position keeps the state there: its first `keep` tokens' as a pass of those would leave it)
+        self.pass_keep = self.capture.filter(|&at| at > start && at < start + n).map(|at| at - start);
+        let before = self.pass_keep.map(|keep| (Rewind {
+            start,
+            rows: n,
+            sources: self.sources.iter().map(|(&layer, source)| (layer, (source.groups, source.tail))).collect(),
+        }, keep));
+        let (positions, ring_rows, visible1, visible2) = pass_schedule(start, n, self.ring);
+        // The previous pass queued this one-token schedule behind its logit copy.
+        let skip = n == 1 && self.primed.take() == Some(start);
+        for shard in &mut self.shards {
+            if !(skip && schedule_is_packed(&shard.work, positions.len())) {
+                upload_rows(shard, &positions, &ring_rows, &visible1, &visible2)?;
+            }
+        }
+        // The embeddings repeated into the hc copies, a slab of tokens at a time (in the buffer kept
+        // between passes): a pass of 8192 tokens would take 540 MB of the host's memory at once, and
+        // on a machine with its memory full of pinned experts that pushed out what other passes held.
+        let mut stream = std::mem::take(&mut self.stream_rows);
+        if range.start == 0 {
+            const SLAB: usize = 1024;
+            let began = std::time::Instant::now();
+            let mut decoding = 0.0f64;
+            let embed = self.tensors.tensor("token_embd.weight")?;
+            let bytes = row_bytes(embed.kind, embed.dims[0])?;
+            let (kind, data) = (embed.kind, embed.data);
+            let mut row = Vec::with_capacity(w);
+            // A long pass sends one copy of each row and repeats them on the devices: the copies are a quarter of the bytes
+            // (7.5 GB over the two GPUs' buses for a 45K prompt's three batches, 3.6 s with the GPUs idle).
+            let repeated = tokens.len() >= REPEATED_ROWS;
+            for (slab, piece) in tokens.chunks(SLAB).enumerate().filter(|_| repeated) {
+                let (first_token, decode_began) = (slab * SLAB, std::time::Instant::now());
+                stream.resize(piece.len() * w, 0.0);
+                stream.par_chunks_mut(w).zip(piece.par_iter()).try_for_each(|(row, &token)| {
+                    if token >= vision::IMAGE_TOKEN {
+                        return Ok(());
+                    }
+                    formats::decode_slice(kind, &data[token as usize * bytes..(token as usize + 1) * bytes], row)
+                        .map_err(|error| format!("token {token}'s embedding: {error}"))
+                })?;
+                for (i, _) in piece.iter().enumerate().filter(|(_, &token)| token >= vision::IMAGE_TOKEN) {
+                    let row = self.image_row(self.position + first_token + i)?;
+                    stream[i * w..(i + 1) * w].copy_from_slice(row);
+                }
+                decoding += decode_began.elapsed().as_secs_f64();
+                for shard in &mut self.shards {
+                    shard.gpu.write_buffer(&shard.work.x, (first_token * w * 4) as u64, &stream)?;
+                }
+            }
+            if repeated {
+                for shard in &mut self.shards {
+                    let work = &shard.work;
+                    let (one, whole) = (work.x.base() as P, work.stream.base());
+                    shard.gpu.repeat_rows(one, tokens.len() as u64, hc as u64, w as u64, whole)?;
+                }
+            }
+            for (slab, piece) in tokens.chunks(SLAB).enumerate().filter(|_| !repeated) {
+                let (first_token, decode_began) = (slab * SLAB, std::time::Instant::now());
+                // (every value is written below: the slab's tokens' embeddings, or an image's rows)
+                stream.resize(piece.len() * hc * w, 0.0);
+                // each token's embedding repeated into its hc copies
+                for (i, &token) in piece.iter().enumerate() {
+                    if token >= vision::IMAGE_TOKEN {
+                        continue;
+                    }
+                    row.clear();
+                    formats::decode_into(kind, &data[token as usize * bytes..(token as usize + 1) * bytes], &mut row)?;
+                    if row.len() != w {
+                        return Err(format!("token {token}'s embedding has {} values, not {w}", row.len()));
+                    }
+                    stream[i * hc * w..(i + 1) * hc * w].chunks_exact_mut(w).for_each(|copy| copy.copy_from_slice(&row));
+                }
+                // (an image position's rows come from the encoder)
+                for (i, _) in piece.iter().enumerate().filter(|(_, &token)| token >= vision::IMAGE_TOKEN) {
+                    let row = self.image_row(self.position + first_token + i)?;
+                    stream[i * hc * w..(i + 1) * hc * w].chunks_exact_mut(w).for_each(|copy| copy.copy_from_slice(row));
+                }
+                decoding += decode_began.elapsed().as_secs_f64();
+                for shard in &mut self.shards {
+                    shard.gpu.write_buffer(&shard.work.stream, (first_token * hc * w * 4) as u64, &stream)?;
+                }
+            }
+            let total = began.elapsed().as_secs_f64();
+            self.lap(&[("embedding: decode", decoding), ("embedding: upload", total - decoding)]);
+        }
+        self.stream_rows = stream;
+        if n == 1 && hp.layers[range.clone()].iter().any(|plan| plan.engram.is_some()) {
+            self.prefetch_engram(tokens, tokens.len())?;
+        }
+        self.mark("embedding: Engram reads")?;
+        self.image_rows = vision::runs(tokens);
+        if !self.image_rows.is_empty() {
+            self.upload_image_bias()?;
+        }
+        self.mark("embedding")?;
+        // A handed-over stream comes expanded, with the collapse coefficients of the layer before.
+        let mut pre_previous = range.start.checked_sub(1).map(|layer| layer % 2);
+        for layer in range.clone() {
+            self.stamp(layer, n, Stamp::LayerStart)?;
+            self.layer(layer, tokens, n, pre_previous, layer > range.start)?;
+            self.stamp(layer, n, Stamp::LayerEnd)?;
+            pre_previous = Some(layer % 2);
+        }
+        let last_layer = range.end - 1;
+        let logits = if range.end < hp.layers.len() {
+            // the rows the next engine's layers read
+            let first = self.rows_of(last_layer, n).2;
+            for shard in &mut self.shards {
+                let work = shard.work.view(first);
+                if self.link_pass {
+                    shard.gpu.part_receive(EXPERTS, work.parts[1].base() as P, ((n - first) * w) as u64, work.out.base())?;
+                }
+                shard.gpu.hc_expand(work.out.base(), work.stream2.base(), work.post_f.base(), work.comb_f.base(), (n - first) as u64,
+                                    hc as u64, w as u64, work.stream.base())?;
+            }
+            if self.link_pass {
+                self.flush_peers()?;
+                for shard in &mut self.shards {
+                    if shard.gpu.part_failed()? {
+                        return Err(VOID_PASS.into());
+                    }
+                }
+            }
+            None
+        } else {
+            // The output rows' expansions of the last FFN output, collapsed and normed for the head;
+            // each device has its rows of the head.
+            let (first, part_rows) = (n - outputs, hp.vocabulary / self.shards.len());
+            let mut logits = vec![0f32; outputs * hp.vocabulary];
+            let link = self.link_pass;
+            for shard in &mut self.shards {
+                let work = shard.work.clone();
+                let pre = work.pre_f[last_layer % 2];
+                let norm = shard.dense("output_norm.weight")?;
+                let x = if link { work.parts[1] } else { work.out };
+                let expand = (x.at(first * w) as P, work.stream2.at(first * hc * w) as P, work.post_f.at(first * hc) as P,
+                              work.comb_f.at(first * hc * hc) as P);
+                shard.gpu.hc_step(Some(expand), work.stream.at(first * hc * w), None, 0, 0.0, hp.norm_eps, pre.at(first * hc),
+                                  norm.buffer.base(), outputs as u64, hc as u64, w as u64, &work.hc_workspace, work.x.base(),
+                                  link.then_some(EXPERTS))?;
+                shard.linear("output.weight", work.x.base(), outputs, work.head.base())?;
+                if link {
+                    // read with the logits, after them
+                    shard.gpu.part_status(work.head.at(outputs * part_rows))?;
+                } else if self.linked {
+                    shard.gpu.link_status(work.head.at(outputs * part_rows))?;
+                }
+            }
+            if link { self.flush_peers()?; }
+            self.stamp_pass(n, 1)?;
+            let mut failed = false;
+            // One read outstanding per device (at most 1 MiB). Queue every device's copy
+            // before waiting for any, so the second device's logits move while the first
+            // wait runs. A longer read keeps the stream-synchronizing path.
+            let read = outputs * part_rows + usize::from(link || self.linked);
+            let bytes = (read * std::mem::size_of::<f32>()) as u64;
+            let parallel = bytes > 0 && bytes <= 1 << 20;
+            if parallel {
+                for shard in &mut self.shards {
+                    let head = shard.work.head;
+                    shard.gpu.read_start(&head, 0, bytes)?;
+                }
+                // The next one-token schedule depends only on the position. Queue it on this stream
+                // before the copy is waited for. The embedding still waits for the token.
+                self.prime_next_row(start + n)?;
+            }
+            let mut rows = vec![0f32; read];
+            for (part, shard) in self.shards.iter_mut().enumerate() {
+                let head = shard.work.head;
+                if parallel {
+                    shard.gpu.read_finish(&mut rows)?;
+                } else {
+                    shard.gpu.read_buffer(&head, 0, &mut rows)?;
+                }
+                for row in 0..outputs {
+                    let at = row * hp.vocabulary + part * part_rows;
+                    logits[at..at + part_rows].copy_from_slice(&rows[row * part_rows..(row + 1) * part_rows]);
+                }
+                failed |= (link || self.linked) && rows[outputs * part_rows].to_bits() != 0;
+            }
+            if let Some(left) = self.void_in.as_mut() {
+                failed |= *left == 0;
+                *left = left.saturating_sub(1);
+                if failed {
+                    self.void_in = None;
+                }
+            }
+            if failed {
+                return Err(VOID_PASS.into());
+            }
+            self.mark("head")?;
+            Some(logits)
+        };
+        self.verify_slot_checks()?;
+        self.read_stamps(range.clone(), n)?;
+        if let (Some((began, Some(before))), Some((_, phases))) = (pass_began, self.profile.as_ref()) {
+            let mut spent: Vec<(&str, f64)> = phases.iter().map(|(phase, seconds)| (*phase, seconds - before.get(phase).copied().unwrap_or(0.0)))
+                .filter(|(phase, seconds)| *seconds >= 0.02 && !phase.ends_with("(count)")).collect();
+            spent.sort_by(|a, b| b.1.total_cmp(&a.1));
+            eprintln!("Straydog pass: {n} rows from position {}, {:.3} s: {}", self.position, began.elapsed().as_secs_f64(),
+                      spent.iter().map(|(phase, seconds)| format!("{phase} {seconds:.2}")).collect::<Vec<_>>().join(", "));
+        }
+        if self.link_pass {
+            self.link_dirty = false;
+        }
+        self.sums_dirty = false;
+        if n <= VERIFY_ROWS {
+            self.width_passes[n] = self.width_passes[n].saturating_add(1);
+        }
+        self.history.extend_from_slice(tokens);
+        self.position += n;
+        self.rewind = rewind;
+        self.pass_keep = None;
+        self.captured = before;
+        Ok(logits)
+    }
+
+    /// Compare the pass's slot checksums (DS41_CHECK_SLOTS), reporting each mismatch.
+    pub(super) fn verify_slot_checks(&mut self) -> Result<()> {
+        let position = self.position;
+        for (device, shard) in self.shards.iter_mut().enumerate() {
+            let Some(checks) = shard.checks.as_mut() else { continue };
+            if checks.queued.is_empty() {
+                continue;
+            }
+            let mut partials = vec![0u64; checks.queued.len() * 64];
+            shard.gpu.read_buffer(&checks.partials, 0, &mut partials)?;
+            let mut before = HashMap::new();
+            for (index, &(layer, expert, slot, after)) in checks.queued.iter().enumerate() {
+                let sum = partials[index * 64..(index + 1) * 64].iter().fold(0u64, |total, &part| total.wrapping_add(part));
+                let what = if after {
+                    before.get(&(layer, expert, slot)).filter(|&&was| was != sum).map(|_| "changed while in use")
+                } else {
+                    before.insert((layer, expert, slot), sum);
+                    match checks.first.get(&(layer, expert)) {
+                        Some(&first) if first != sum => Some("differs from its first copy"),
+                        Some(_) => None,
+                        None => {
+                            checks.first.insert((layer, expert), sum);
+                            None
+                        }
+                    }
+                };
+                if let Some(what) = what {
+                    checks.mismatches += 1;
+                    eprintln!("DS41_CHECK_SLOTS: device {device}, the pass from position {position}: layer {layer} expert {expert} \
+                               (slot {slot:#x}) {what}");
+                }
+            }
+            checks.queued.clear();
+        }
+        Ok(())
+    }
+
+    /// Slot checksums that disagreed so far (DS41_CHECK_SLOTS).
+    pub fn slot_mismatches(&self) -> u64 {
+        self.shards.iter().filter_map(|shard| shard.checks.as_ref()).map(|checks| checks.mismatches).sum()
+    }
+
+    /// Queue the next one-token schedule behind the logit copy, when those buffers are the packed
+    /// own-row schedule and another token fits. A longer pass uploads its own rows later.
+    pub(super) fn prime_next_row(&mut self, next: usize) -> Result<()> {
+        if next >= self.settings.context || self.shards.iter().any(|shard| !schedule_is_packed(&shard.work, 1)) {
+            return Ok(());
+        }
+        let (positions, ring_rows, visible1, visible2) = pass_schedule(next, 1, self.ring);
+        for shard in &mut self.shards {
+            upload_rows(shard, &positions, &ring_rows, &visible1, &visible2)?;
+        }
+        self.primed = Some(next);
+        Ok(())
+    }
+
+    /// [`Work::view`] calls the last pass did not make because a recorded graph replayed
+    /// (DS41_COUNT_VIEWS). A decode token's graph of the attention skips two and its graph of the
+    /// router skips one, per device; the count stays 0 when it is off.
+    pub fn views_avoided(&self) -> u64 {
+        self.views.skipped()
+    }
+
+    /// Whether a pass of `n` rows has the first device's router publish its routes (see `mailbox`):
+    /// a fused router's, of a few rows, with no prediction behind them.
+    pub(super) fn publishes(&self, layer: usize, n: usize, predict: bool) -> bool {
+        !predict && n <= SLOT_ROWS && self.image_rows.is_empty()
+            && self.shards[0].dense.get(&name(layer, "ffn_gate_inp")).is_some_and(|router| router.kind == 0 || router.kind == 1 || router.kind == 30)
+    }
+
+    /// The routes of the layer's router on the first device: published, or read back (read_start).
+    pub(super) fn take_routes(&mut self, published: bool, routes: &mut [i32]) -> Result<()> {
+        if published { self.shards[0].gpu.route_mailbox_wait(routes) } else { self.shards[0].gpu.read_finish(routes) }
+    }
+
+    /// Whether a pass of `n` tokens can be taken back: at most [`VERIFY_ROWS`], in one batch.
+    pub(super) fn rewindable(&self, n: usize) -> bool {
+        n <= VERIFY_ROWS && n <= self.settings.batch
+    }
+
+    /// Take back the last pass but its first `keep` tokens: the sequence state as if only those had
+    /// been fed. Only a pass of at most [`VERIFY_ROWS`] tokens can be, and only until the next pass
+    /// or a reset. The window rings need nothing: a row of a token taken back sits where no later
+    /// token's window reaches before it is written again; nor do the compressed rows and index
+    /// keys beyond the groups kept, written before any pass reads them.
+    pub fn rewind(&mut self, keep: usize) -> Result<()> {
+        let rows = self.rewind.as_ref().ok_or("no pass of a few tokens to take back")?.rows;
+        if keep > rows {
+            return Err(format!("cannot keep {keep} tokens of a pass of {rows}"));
+        }
+        let point = self.rewind.take().ok_or("no pass of a few tokens to take back")?;
+        let dim = self.hp.head_dim;
+        self.position = point.start + keep;
+        self.primed = None;
+        self.history.truncate(self.history.len() - (point.rows - keep));
+        for (layer, (groups, tail)) in point.sources {
+            let source = self.sources.get_mut(&layer).ok_or("a kv source went missing")?;
+            source.groups = groups + (tail + keep) / source.ratio;
+            source.tail = (tail + keep) % source.ratio;
+            // The row now waiting is the pass's compressor row `keep` (0: the one waiting before it,
+            // where a pass of one token leaves it).
+            if source.tail > 0 && keep < point.rows && point.rows > 1 {
+                for shard in &mut self.shards {
+                    let rows = &shard.sources[&layer];
+                    let (pass_kv, pass_gate, tail_kv, tail_gate) = (rows.pass_kv, rows.pass_gate, rows.tail_kv, rows.tail_gate);
+                    shard.gpu.copy(pass_kv.at(keep * dim) as P, tail_kv.base(), (dim * 4) as u64)?;
+                    shard.gpu.copy(pass_gate.at(keep * dim) as P, tail_gate.base(), (dim * 4) as u64)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Hand the stream of the pass that just ran over `rows` tokens to the engine of the next layers.
+    pub fn hand_over(&mut self, next: &mut Engine<'a, T>, rows: usize) -> Result<()> {
+        let (hc, w) = (self.hp.hc, self.hp.width);
+        let pre = (self.settings.layers.end - 1) % 2;
+        if next.settings.layers.start != self.settings.layers.end {
+            return Err("DeepSeek-V4.1 engines hand over between adjacent layers only".into());
+        }
+        next.select_work(rows)?;
+        let from = &mut self.shards[0];
+        let (stream, coefficients) = (from.work.stream, from.work.pre_f[pre]);
+        for to in &mut next.shards {
+            from.gpu.copy_to(stream.base(), &mut to.gpu, to.work.stream.base(), (rows * hc * w * 4) as u64)?;
+            from.gpu.copy_to(coefficients.base(), &mut to.gpu, to.work.pre_f[pre].base(), (rows * hc * 4) as u64)?;
+        }
+        Ok(())
+    }
+
+    /// The rows of a pass of `n` that `layer` runs, as the first of those it compresses (a kv
+    /// source), of those whose K/V it appends to its window ring, and of those it computes: every
+    /// row before the decoder; from the decoder on, the rows the outputs (the last row's, every
+    /// row's of a verify pass) need and the window before them (see the module documentation).
+    pub(super) fn rows_of(&self, layer: usize, n: usize) -> (usize, usize, usize) {
+        match self.decoder {
+            Some(decoder) if layer >= decoder => {
+                let reach = self.hp.window - 1;
+                // (a pass over the captured position computes the window rows behind it as well: the state there holds them)
+                let last = self.pass_keep.map_or(n - self.outputs, |keep| (n - self.outputs).min(keep - 1));
+                let full = last.saturating_sub((self.hp.layers.len() - 1 - layer) * reach);
+                let kv = full.saturating_sub(reach);
+                (if layer == decoder { 0 } else { kv }, kv, full)
+            }
+            _ => (0, 0, 0),
+        }
+    }
+
+    /// One layer over its rows of a pass of `n` ([`Engine::rows_of`]): the attention a batch at a
+    /// time, then the experts over all the rows. With `expand`, the previous layer's FFN output (in
+    /// `out`) is expanded into `stream` on the way in.
+    pub(super) fn layer(&mut self, layer: usize, tokens: &[u32], n: usize, pre_previous: Option<usize>, expand: bool) -> Result<()> {
+        let hp = self.hp.clone();
+        let (hc, w) = (hp.hc as u64, hp.width as u64);
+        let plan = &hp.layers[layer];
+        let (from, kv_from, full_from) = self.rows_of(layer, n);
+        // Decode repeats a layer's launches every token: a device queues each run of them that
+        // takes no host data at once, from a graph recorded the first time (not while profiling).
+        // (a pass of a few rows only once that width is common, and a layer a pass: a capture costs that pass more than a graph saves it)
+        let settled = n > 1 && n <= VERIFY_ROWS && self.width_passes[n] as usize > GRAPHS_AFTER + layer;
+        let record = (n == 1 || settled) && (self.profile.is_none() || !self.profile_sync) && std::env::var_os("DS41_NO_GRAPHS").is_none();
+        // a layer that compresses or indexes changes its launches from token to token
+        let fixed = plan.compressed.is_none_or(|c| c.kv_source != layer && c.index_source != layer);
+        let predict = n == 1 && self.settings.layers.contains(&(layer + 1)) && self.prefetches > 0;
+        // A pass that can be taken back keeps its compressor rows (its one batch); of one token it
+        // needs none (Engine::rewind).
+        let saves = n > 1 && self.rewindable(n);
+        // (its rows all in one batch, from the first: rows_of)
+        let link = self.link_pass;
+        // The Engram rows of every token, before the layer; each batch decodes its own into the
+        // buffer kept between passes (a whole long prompt's decoded at once: 800 MB of page faults, 3 s).
+        let mut gathered = std::mem::take(&mut self.engram_values);
+        let mut raw_rows: Option<(Vec<u8>, u32, usize)> = None;
+        let engram = match plan.engram {
+            Some(module) => {
+                let began = std::time::Instant::now();
+                let (bytes, waited) = self.engram_rows(module, tokens, &mut gathered)?;
+                self.lap(&[("engram: row bytes", waited), ("engram: ids and decode", began.elapsed().as_secs_f64() - waited)]);
+                raw_rows = bytes;
+                true
+            }
+            None => false,
+        };
+        let engram_values = hp.engram_columns() * hp.engram.as_ref().map_or(0, |engram| engram.head_dim);
+        // (a pass of one batch has nothing to run its sum beside; DS41_SUM_OVERLAP=0 sums each batch on the devices' streams)
+        let overlapped = !record && !link && self.shards.len() == 2 && n - from > self.settings.batch;
+        // the batch whose sum has started and whose FFN's step and router wait for it
+        let mut pending: Option<(usize, usize)> = None;
+        for first in (from..n).step_by(self.settings.batch) {
+            let end = (first + self.settings.batch).min(n);
+            let rows = (end - first) as u64;
+            let mut expand = expand;
+            if engram {
+                let expanding = std::mem::take(&mut expand);
+                let window = if let Some((bytes, kind, width)) = &raw_rows {
+                    gathered.clear();
+                    let columns = hp.engram_columns();
+                    formats::decode_into(*kind, &bytes[first * columns * width..end * columns * width], &mut gathered)?;
+                    (0, rows as usize * engram_values)
+                } else {
+                    (first * engram_values, end * engram_values)
+                };
+                for shard in &mut self.shards {
+                    let work = shard.work.view(first);
+                    if expanding {
+                        if link {
+                            shard.gpu.part_receive(EXPERTS, work.parts[1].base() as P, rows * w, work.out.base())?;
+                        }
+                        shard.gpu.hc_expand(work.out.base(), work.stream2.base(), work.post_f.base(), work.comb_f.base(), rows, hc, w,
+                                            work.stream.base())?;
+                    }
+                    shard.gpu.write_buffer(&work.engram_rows, 0, &gathered[window.0..window.1])?;
+                    shard.linear(&name(layer, "engram_kv"), work.engram_rows.base(), rows as usize, work.engram_kv.base())?;
+                    let gate = shard.dense(&name(layer, "engram_gate"))?;
+                    shard.gpu.engram_gate(work.stream.base(), work.engram_kv.base(), gate.buffer.base(), rows, hc, w, hp.norm_eps)?;
+                }
+                if link && expanding { self.flush_peers()?; }
+                self.mark("engram")?;
+            }
+            let attention = self.attention_plan(layer, first, end, kv_from, full_from, saves);
+            let key = |segment: u64| {
+                (layer as u64) << 8 | u64::from(link) << 5 | segment << 4 | u64::from(expand) << 1 | u64::from(attention.groups > 0)
+                    | (n as u64) << 20 | (attention.kv_from as u64) << 24 | (attention.full_from as u64) << 28 | u64::from(saves) << 32
+            };
+            // the rows of the batch that attend, from this row
+            let attending = first + attention.full_from;
+            // A cached graph replays before any view is built (two per device: the batch and the
+            // rows that attend). A miss builds them inside the recording. The other path is unchanged.
+            let mut avoided = 0u64;
+            let devices = self.shards.len();
+            // A pass of a few rows: the attention, the sum over the link, the FFN's step and the router in one graph, so the
+            // queue takes them whole (HIP's kernels around a graph, and its launches between two, cost more than graphs save).
+            let merged = record && fixed && !link && self.linked && attending < end;
+            let publish_merged = merged && self.publishes(layer, n, predict);
+            if publish_merged {
+                self.shards[0].gpu.route_mailbox_clear()?;
+            }
+            self.stamp(layer, n, Stamp::AttentionStart)?;
+            // (device 0's stamp between the two, recorded with them)
+            let hc_stamp = self.stamps.as_ref().filter(|_| n <= VERIFY_ROWS)
+                .map(|stamps| (stamps.buffer.base(), (layer * Stamp::COUNT + Stamp::HcDone as usize) as u64));
+            for index in 0..devices {
+                if record && fixed {
+                    let whole = key(0) | u64::from(merged) << 36 | u64::from(publish_merged) << 37;
+                    if recorded(&mut self.shards[index], whole, |shard| {
+                        let work = shard.work.view(first);
+                        let attend = shard.work.view(attending);
+                        let target = if devices == 1 { attend.out.base() } else { attend.parts[0].base() };
+                        hc_attention(shard, &work, &hp, layer, rows as usize, expand, pre_previous, link)?;
+                        if let Some((at, slot)) = hc_stamp.filter(|_| index == 0) {
+                            shard.gpu.debug_stamp(at, slot)?;
+                        }
+                        tap_features(shard, &work, &hp, layer, first, rows as usize, n)?;
+                        attention_ops(shard, &work, &hp, &attention, target, link)?;
+                        if merged {
+                            let attended = end - attending;
+                            shard.gpu.link_sum(attend.parts[0].base() as P, (attended * hp.width) as u64, attend.out.base(), false)?;
+                            hc_ffn(shard, &attend, &hp, layer, attended, false)?;
+                            router_ops(shard, &attend, &hp, layer, attended, false, publish_merged && index == 0)?;
+                        }
+                        Ok(())
+                    })? {
+                        avoided += if merged { 3 } else { 2 };
+                    }
+                } else {
+                    let work = self.shards[index].work.view(first);
+                    hc_attention(&mut self.shards[index], &work, &hp, layer, rows as usize, expand, pre_previous, link)?;
+                    tap_features(&mut self.shards[index], &work, &hp, layer, first, rows as usize, n)?;
+                }
+            }
+            if link || merged { self.flush_peers()?; }
+            self.views.replay(avoided);
+            if !(record && fixed) {
+                self.mark("hyper-connections")?;
+                self.stamp(layer, n, Stamp::HcDone)?;
+                for index in 0..self.shards.len() {
+                    let (work, target) = (self.shards[index].work.view(first), self.target(&self.shards[index].work.view(attending), 0));
+                    attention_ops(&mut self.shards[index], &work, &hp, &attention, target, link)?;
+                }
+            }
+            if let Some((ratio, tail, _)) = attention.appended {
+                let source = self.sources.get_mut(&layer).unwrap();
+                source.groups += (tail + attention.rows) / ratio;
+                source.tail = (tail + attention.rows) % ratio;
+            }
+            if attending == end {
+                continue;
+            }
+            let attended = end - attending;
+            // A pass of several batches on two devices: this batch's sum starts on the copy engines, and the previous batch's
+            // finishes now, its FFN's step and router after it, while the copies run beside this batch's attention.
+            if overlapped {
+                if let Some((from, to)) = pending.take() {
+                    self.ffn_entry(layer, n, from, to, predict)?;
+                }
+                self.sum_parts_start(attending, attended)?;
+                pending = Some((attending, end));
+                self.stamp(layer, n, Stamp::AttentionDone)?;
+                self.mark("attention")?;
+                continue;
+            }
+            if !link && !merged {
+                self.sum_parts(0, attending, attended)?;
+            }
+            self.stamp(layer, n, Stamp::AttentionDone)?;
+            self.mark("attention")?;
+            if merged {
+                self.route_images(layer, attending, end)?;
+                self.mark("router")?;
+                continue;
+            }
+            // (the flag is lowered before the router is queued: it may run at once)
+            let publish = self.publishes(layer, n, predict);
+            if publish {
+                self.shards[0].gpu.route_mailbox_clear()?;
+            }
+            // One view per device, built only when this graph is not already stored.
+            let mut avoided = 0u64;
+            for (index, shard) in self.shards.iter_mut().enumerate() {
+                // the next layer's experts are predicted on the first device alone, which publishes the routes
+                let (predict, publish) = (predict && index == 0, publish && index == 0);
+                if record {
+                    if recorded(shard, key(1) | u64::from(predict) << 2 | u64::from(publish) << 3, |shard| {
+                        let work = shard.work.view(attending);
+                        hc_ffn(shard, &work, &hp, layer, attended, link)?;
+                        router_ops(shard, &work, &hp, layer, attended, predict, publish)
+                    })? {
+                        avoided += 1;
+                    }
+                } else {
+                    let work = shard.work.view(attending);
+                    hc_ffn(shard, &work, &hp, layer, attended, link)?;
+                }
+            }
+            if link { self.flush_peers()?; }
+            self.views.replay(avoided);
+            if !record {
+                self.mark("hyper-connections")?;
+                for (index, shard) in self.shards.iter_mut().enumerate() {
+                    let work = shard.work.view(attending);
+                    router_ops(shard, &work, &hp, layer, attended, predict && index == 0, publish && index == 0)?;
+                }
+            }
+            self.route_images(layer, attending, end)?;
+            self.mark("router")?;
+        }
+        if let Some((from, to)) = pending.take() {
+            self.ffn_entry(layer, n, from, to, predict)?;
+        }
+        self.engram_values = gathered;
+        if full_from < n {
+            self.moe(layer, full_from, n, predict)?;
+            if !link {
+                self.sum_parts(1, full_from, n - full_from)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What every device's attention of `layer` needs to know of a batch of a pass (its rows
+    /// `first..end`, those the layer runs from `kv_from` and `full_from` on; with `saves`, the
+    /// pass's one) and of the sequence.
+    pub(super) fn attention_plan(&self, layer: usize, first: usize, end: usize, kv_from: usize, full_from: usize, saves: bool) -> AttentionPlan {
+        let compressed = self.hp.layers[layer].compressed;
+        AttentionPlan {
+            layer,
+            rows: end - first,
+            kv_from: kv_from.clamp(first, end) - first,
+            full_from: full_from.clamp(first, end) - first,
+            parts: self.shards.len(),
+            compressed,
+            appended: compressed.filter(|c| c.kv_source == layer).map(|_| {
+                let source = &self.sources[&layer];
+                (source.ratio, source.tail, source.groups)
+            }),
+            // the kv source has compressed (at least) through the batch's last row
+            groups: compressed.map_or(0, |c| (self.position + end) / c.ratio),
+            ring_rows: self.ring as u64,
+            saves,
+            // (the batch holding the captured position's token: its compressor row there, `compress` numbering a batch's tokens from 1)
+            capture: compressed.filter(|c| c.kv_source == layer).and(self.pass_keep).filter(|&keep| first < keep && keep <= end)
+                .map(|keep| keep - first),
+        }
+    }
+
+    /// Start reading the Engram rows passes over `tokens` (continuing the held sequence) will
+    /// gather, when this engine's layers hold a module ([`Engine::prefetch_engram`]): the session
+    /// asks, before each pass, for that pass's (its first `now` tokens) and the next one's, so the
+    /// next pass's reads land while this one runs.
+    pub fn prefetch_ahead(&self, tokens: &[u32], now: usize) -> Result<()> {
+        // (the embeddings first: the Engram reads queue the drive 128 deep, and a page fault of the
+        // embedding table behind them took seconds of a cold prompt's first pass)
+        if self.settings.layers.start == 0 {
+            self.prefetch_embeddings(tokens)?;
+        }
+        if self.hp.layers[self.settings.layers.clone()].iter().any(|plan| plan.engram.is_some()) {
+            self.prefetch_engram(tokens, now)?;
+        }
+        Ok(())
+    }
+
+    /// Start reading the embedding rows of these tokens (each once) from the file.
+    pub(super) fn prefetch_embeddings(&self, tokens: &[u32]) -> Result<()> {
+        let embed = self.tensors.tensor("token_embd.weight")?;
+        let bytes = row_bytes(embed.kind, embed.dims[0])?;
+        let mut ids: Vec<u32> = tokens.iter().copied().filter(|&token| token < vision::IMAGE_TOKEN).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let rows: Vec<&[u8]> = ids.iter().filter_map(|&token| embed.data.get(token as usize * bytes..(token as usize + 1) * bytes)).collect();
+        self.tensors.prefetch(&rows);
+        Ok(())
+    }
+
+    /// Start reading every Engram row these tokens will gather, while the layers before
+    /// the modules run.
+    pub(super) fn prefetch_engram(&self, tokens: &[u32], now: usize) -> Result<()> {
+        let Some(engram) = self.hp.engram.as_ref() else { return Ok(()) };
+        let mut history = self.history[self.history.len().saturating_sub(engram.ngram - 1)..].to_vec();
+        // The rows of the first `now` tokens (the pass about to run), then the rest's (the next pass's), each module's
+        // in layer order: a read of a module's rows waits for every row its prefetch asked for, and the drive serves the
+        // queue in order. One prefetch of both passes' rows held a cold 48K-token prompt's first Engram layer until the
+        // next pass's rows had arrived too (3.0 s of its first token).
+        let mut rows = vec![[Vec::new(), Vec::new()]; engram.tables.len()];
+        for (i, &token) in tokens.iter().enumerate() {
+            let before = history[history.len().saturating_sub(engram.ngram - 1)..].to_vec();
+            // (an image position gathers nothing: Engram passes it by)
+            if token < IMAGE_TOKEN {
+                for (module, rows) in rows.iter_mut().enumerate() {
+                    engram.rows(module, token, &before, self.position + i, &mut rows[usize::from(i >= now)]);
+                }
+            }
+            history.push(token);
+        }
+        for part in 0..2 {
+            for (table, rows) in engram.tables.iter().zip(&rows) {
+                if !rows[part].is_empty() {
+                    self.tensors.prefetch_rows(table, &rows[part])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The rows Engram module `module` gathers for `tokens`, decoded (a token's after another's)
+    /// into `gathered`. The seconds the rows' bytes took to arrive.
+    pub(super) fn engram_rows(&self, module: usize, tokens: &[u32], gathered: &mut Vec<f32>) -> Result<(Option<(Vec<u8>, u32, usize)>, f64)> {
+        let engram = self.hp.engram.as_ref().ok_or("no Engram metadata")?;
+        let name = &engram.tables[module];
+        let table = self.tensors.tensor(name)?;
+        let (kind, width) = (table.kind, row_bytes(table.kind, table.dims[0])?);
+        let mut history = self.history[self.history.len().saturating_sub(engram.ngram - 1)..].to_vec();
+        let mut rows = Vec::new();
+        for (i, &token) in tokens.iter().enumerate() {
+            let before = &history[history.len().saturating_sub(engram.ngram - 1)..];
+            if token < IMAGE_TOKEN {
+                engram.rows(module, token, before, self.position + i, &mut rows);
+            }
+            history.push(token);
+        }
+        let reading = std::time::Instant::now();
+        let bytes = self.tensors.rows(name, &rows)?;
+        let waited = reading.elapsed().as_secs_f64();
+        let values = self.hp.engram_columns() * engram.head_dim;
+        // (every position has its rows: a batch decodes its own)
+        if tokens.iter().all(|&token| token < IMAGE_TOKEN) {
+            return Ok((Some((bytes, kind, width)), waited));
+        }
+        gathered.clear();
+        gathered.reserve(tokens.len() * values);
+        // An image position's values are zeros: its gate's key and value are then zero, and the
+        // stream passes it unchanged (the reference shuts its gate).
+        let mut decoded = bytes.chunks_exact(width);
+        for &token in tokens {
+            if token >= IMAGE_TOKEN {
+                gathered.resize(gathered.len() + values, 0.0);
+                continue;
+            }
+            for row in decoded.by_ref().take(self.hp.engram_columns()) {
+                formats::decode_into(kind, row, gathered)?;
+            }
+        }
+        Ok((None, waited))
+    }
+
+}

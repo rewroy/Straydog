@@ -702,7 +702,7 @@ const prefillText = (entry) => {
 };
 // Speculative acceptance: the drafts kept of the drafts verified, whichever drafters made them.
 const acceptance = (entry) => (entry.drafted_tokens > 0 ? percent(entry.accepted_tokens, entry.drafted_tokens) : null);
-const drafterName = (kind) => ({ dspark: t("dspark"), lookup: t("lookup"), mtp: t("mtpName") })[kind] || kind;
+const drafterName = (kind) => ({ dspark: t("dspark"), lookup: t("lookup"), mtp: t("mtpName"), dflash2: "DFlash2" })[kind] || kind;
 // "DSpark 78% · lookup 97%": each drafter's share of its own drafts kept in a request.
 const drafterShares = (entry) => (entry.drafters || [])
   .map((drafter) => `${drafterName(drafter.kind)} ${number(percent(drafter.accepted, drafter.drafted))}%`).join(" · ");
@@ -714,7 +714,7 @@ function speculationLabel(ready, detail = false) {
     : ready.speculative_drafts ? [{ kind: "mtp", drafts: ready.speculative_drafts }] : [];
   if (!kinds.length) return t("off");
   return kinds.map((kind) => {
-    if (kind.kind === "mtp") return `${drafterName(kind.kind)} ${t("drafts", kind.drafts)}`;
+    if (kind.kind === "mtp" || kind.kind === "dflash2") return `${drafterName(kind.kind)} ${t("drafts", kind.drafts)}`;
     return detail && kind.resident ? `${drafterName(kind.kind)} ${kind.resident.join("/")}` : drafterName(kind.kind);
   }).join(" · ");
 }

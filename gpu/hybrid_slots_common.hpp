@@ -102,8 +102,7 @@ struct CopyBatch {
     void issue(hipStream_t stream) {
         if (targets.empty()) return;
 #if !defined(__HIPCC__) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-        static const bool batch = [] { const char* value = std::getenv("STRAYDOG_COPY_BATCH"); return !(value && value[0] == '0' && !value[1]); }();
-        if (batch && targets.size() > 1) {
+        if (targets.size() > 1) {
             // (every source is page-locked host memory, read in the stream's order; the hints are for managed memory and left empty)
             cudaMemcpyAttributes attributes{};
             attributes.srcAccessOrder = cudaMemcpySrcAccessOrderStream;

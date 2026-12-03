@@ -1505,7 +1505,9 @@ pub fn main(args: WorkerArgs) -> Result<(), String> {
         "event": "ready", "protocol": 1, "engine": "Straydog", "model": id.model, "provider": id.provider,
         "quantization": id.quant, "context": model.context, "state_bytes": model.state_bytes,
         "speculative_drafts": model.speculative,
-        "speculation": if model.speculative > 0 { json!([{"kind": "mtp", "drafts": model.speculative}]) } else { json!([]) },
+        "speculation": if model.speculative > 0 {
+            json!([{"kind": if model.weights.dflash2 { "dflash2" } else { "mtp" }, "drafts": model.speculative}])
+        } else { json!([]) },
         // (what a system block's state a start may be handed must match: its layout, to the byte)
         "prefix": {"version": straydog_engine::prefix::VERSION, "layout": model.prefix_layout()},
         "vision": vision.is_ok(),
@@ -1529,7 +1531,7 @@ pub fn main(args: WorkerArgs) -> Result<(), String> {
     let gpus: Vec<(usize, String)> = args.devices.iter()
         .map(|&ordinal| (ordinal, straydog_gpu::device_info(ordinal).map_or_else(|_| "unknown GPU".into(), |(name, _, _)| name)))
         .collect();
-    let placement = placement_key(&gpus, &args.vram_bytes, model.context, model.weights.drafter);
+    let placement = placement_key(&gpus, &args.vram_bytes, model.context, model.weights.has_drafter());
     let engine = Arc::new_cyclic(|me| Mutex::new(Engine { model, template, vision, encoded: Vec::new(), earlier: None, earlier_drafts: BTreeMap::new(), placement,
                                                        requests: 0, me: me.clone(),
                                                        #[cfg(not(windows))] vram_auto: args.vram_bytes == "auto",
