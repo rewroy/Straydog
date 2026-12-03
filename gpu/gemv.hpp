@@ -11,7 +11,7 @@ size_t gemv_unit(int kind, size_t& alignment) {
         case 12: case 13: alignment = 16; return 64;
         case 23: alignment = 8; return 64;
         case 11: case 14: alignment = 2; return 128;
-        case 8: case 20: case 16: case 17: case 18: case 19: case 21: case 22: case 29: alignment = 2; return 32;
+        case 6: case 8: case 20: case 16: case 17: case 18: case 19: case 21: case 22: case 29: alignment = 2; return 32;
     }
     alignment = 0; return 0;
 }
