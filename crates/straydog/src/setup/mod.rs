@@ -54,6 +54,9 @@ pub struct SetupArgs {
     /// Get the MTP drafter (Qwen3.8) even where this machine's VRAM would leave it out by default
     #[arg(long, conflicts_with = "no_mtp")]
     pub mtp: bool,
+    /// Get the DFlash2 block-diffusion drafter (Qwen3.8, ~1.2 GB, Apache-2.0) instead of MTP
+    #[arg(long, conflicts_with = "mtp")]
+    pub dflash: bool,
     /// Unsloth's Qwen3.8 bundles: the engram table to read, BF16 (102.4 GB, lossless), Q8_0 (54.4 GB), Q5_1 (38.4 GB) or IQ4_NL
     /// (28.8 GB, the bundle's own), fetched into the model's engram folder, which its bundles share [default: the bundle's own]
     #[arg(long, value_name = "PRECISION")]
@@ -113,6 +116,10 @@ impl Provision for Pinned {
         // (the drafter is built from tensors fetched for it: offline, only one already built is authenticated)
         if entry.sidecar(Extra::Mtp).is_some_and(|mtp| extras.contains(&Extra::Mtp) && (!offline || place.drafter.join(&mtp.file).is_file())) {
             let path = straydog_provision::fetch_drafter(&place.drafter, false, progress)?;
+            println!("verified {}", path.display());
+        }
+        if entry.sidecar(Extra::Dflash).is_some_and(|df| extras.contains(&Extra::Dflash) && (!offline || place.drafter.join(&df.file).is_file())) {
+            let path = straydog_provision::fetch_dflash(&place.drafter, false, progress)?;
             println!("verified {}", path.display());
         }
         if extras.contains(&Extra::Vision) {
@@ -336,19 +343,21 @@ pub fn run(args: &SetupArgs, machine: &Machine, entries: &[Entry], defaults: &De
     }
 
     // the extras: all of them unless the options or the answers leave one out
+    // (Qwen3.8 has two mutually exclusive drafters: MTP by default, or DFlash2 when `--dflash` is asked for)
     let mut extras = Vec::new();
     for sidecar in &entry.sidecars {
         let left_out = match sidecar.kind {
             Extra::Dspark => args.no_dspark,
             Extra::Vision => args.no_vision,
-            Extra::Mtp => args.no_mtp,
+            Extra::Mtp => args.no_mtp || args.dflash,
+            Extra::Dflash => !args.dflash,
         };
         // (a drafter only costs VRAM's slots where the budget is small: it is not offered as the default there)
-        let pays = sidecar.kind != Extra::Mtp || catalog::drafter_pays(machine);
+        let pays = !matches!(sidecar.kind, Extra::Mtp | Extra::Dflash) || catalog::drafter_pays(machine);
         let purpose = if pays { sidecar.purpose } else { "no faster at this VRAM" };
         let wanted = if left_out {
             false
-        } else if sidecar.kind == Extra::Mtp && args.mtp {
+        } else if (sidecar.kind == Extra::Mtp && args.mtp) || (sidecar.kind == Extra::Dflash && args.dflash) {
             true
         } else if ask && !args.offline {
             talk.confirm(&format!("Also get the {} ({}, {})?", sidecar.label, purpose, gb(sidecar.download)), pays)?
@@ -372,7 +381,8 @@ pub fn run(args: &SetupArgs, machine: &Machine, entries: &[Entry], defaults: &De
     let place = loop {
         let bundle = bundle_directory(&folder, entry);
         let data = args.data_dir.clone().unwrap_or_else(|| straydog_engine::bundle::default_data_dir(&bundle));
-        let drafter = bundle.parent().map_or_else(|| bundle.join("mtp"), |parent| parent.join("mtp"));
+        let drafter_dir = if extras.contains(&Extra::Dflash) { "dflash2" } else { "mtp" };
+        let drafter = bundle.parent().map_or_else(|| bundle.join(drafter_dir), |parent| parent.join(drafter_dir));
         let place = Place { bundle, data, drafter };
         let missing = if args.offline { 0 } else { entry.disk_bytes(&extras).saturating_sub(entry.present_bytes(&place, &extras)) };
         match (defaults.free_space)(&place.bundle) {
@@ -413,7 +423,11 @@ pub fn run(args: &SetupArgs, machine: &Machine, entries: &[Entry], defaults: &De
         provision.fetch(&place, entry, &extras, args.offline, progress)?;
     }
 
-    let model_draft = extras.contains(&Extra::Mtp).then(|| place.drafter.clone()).filter(|directory| entry.sidecar(Extra::Mtp).is_some_and(|mtp| directory.join(&mtp.file).is_file()));
+    let drafter_extra = [Extra::Dflash, Extra::Mtp].into_iter().find(|extra| extras.contains(extra));
+    let model_draft = drafter_extra
+        .and_then(|extra| entry.sidecar(extra))
+        .filter(|sidecar| place.drafter.join(&sidecar.file).is_file())
+        .map(|_| place.drafter.clone());
     let gpus: Vec<usize> = machine.gpus.iter().map(|gpu| gpu.ordinal).collect();
     let target = args.config.clone().or_else(|| defaults.config.clone()).ok_or("no default folder for settings on this machine: give --config")?;
     let written = write_settings(&target, &Settings {
@@ -794,6 +808,8 @@ mod tests {
         assert_eq!(recommended[0]["fit"], "ram");
         let q38 = bundles.iter().find(|bundle| bundle["quant"] == "IQ3_S").unwrap();
         assert_eq!(q38["extras"][0]["name"], "mtp");
+        let df_extra = q38["extras"].as_array().unwrap().iter().find(|extra| extra["name"] == "dflash").expect("dflash extra in listing");
+        assert_eq!(df_extra["download_bytes"].as_u64(), Some(straydog_engine::dflash2::SOURCE_WEIGHTS_BYTES));
         assert!(q38["disk_bytes"].as_u64().unwrap() > q38["download_bytes"].as_u64().unwrap() / 2);
         // each bundle's three labels, and who made the model and its license
         let unsloth = bundles.iter().find(|bundle| bundle["model"] == "Qwen3.8-Flash-Next" && bundle["quant"] == "UD-IQ1_M").unwrap();
@@ -811,5 +827,70 @@ mod tests {
         for bundle in none["bundles"].as_array().unwrap() {
             assert_eq!((bundle["fit"].as_str(), bundle["runs"].as_bool(), bundle["recommended"].as_bool()), (Some("no_gpu"), Some(false), Some(false)));
         }
+    }
+
+    /// `--dflash` selects DFlash2 instead of MTP (including on low-VRAM cards and with `--vision-only`),
+    /// places it in `dflash2` beside the bundles, writes `model_draft` when its GGUF is present,
+    /// leaves DeepSeek-V4.1 alone, and conflicts with `--mtp` while allowing `--no-mtp`.
+    #[test]
+    fn dflash_setup_selects_dflash2_skips_mtp_and_writes_model_draft() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            setup: SetupArgs,
+        }
+        assert!(Wrap::try_parse_from(["setup", "--dflash", "--mtp"]).is_err());
+        let parsed = Wrap::try_parse_from(["setup", "--dflash", "--no-mtp"]).unwrap();
+        assert!(parsed.setup.dflash && parsed.setup.no_mtp && !parsed.setup.mtp);
+
+        let scratch = Scratch::new("setup-dflash");
+        let root = scratch.path().to_path_buf();
+        let entries = catalog::pinned().unwrap();
+        let recorder = Recorder::default();
+        let tight = machine_of(1, (5 << 30) + (256 << 20), 32 << 30);
+        let dflash_dir = root.join("models").join("Qwen3.8-Flash-Next").join("dflash2");
+        std::fs::create_dir_all(&dflash_dir).unwrap();
+        std::fs::write(dflash_dir.join(straydog_engine::dflash2::FILE_NAME), b"stub").unwrap();
+
+        // Qwen3.8 with --dflash on a low-VRAM card: selects DFlash2 (not MTP) and records model_draft
+        let args = SetupArgs {
+            model_name: Some("Qwen3.8-Flash-Next".into()),
+            dir: Some(root.join("models")),
+            dflash: true,
+            yes: true,
+            ..SetupArgs::default()
+        };
+        let (result, _) = run_with(&args, &tight, &entries, &defaults(&root), &recorder, "", false);
+        let outcome = result.unwrap();
+        assert_eq!(outcome.extras, [Extra::Dflash, Extra::Vision]);
+        assert_eq!(outcome.place.drafter, dflash_dir);
+        let read: Options = toml::from_str(&std::fs::read_to_string(&outcome.written.path).unwrap()).unwrap();
+        assert_eq!(read.model_draft.as_deref(), Some(dflash_dir.as_path()));
+
+        // --vision-only --dflash fetches only vision and preserves DFlash2 model_draft in config.toml
+        let vision_args = SetupArgs { vision_only: true, ..args.clone() };
+        let (result, _) = run_with(&vision_args, &tight, &entries, &defaults(&root), &recorder, "", false);
+        let vision_outcome = result.unwrap();
+        assert_eq!(vision_outcome.extras, [Extra::Dflash, Extra::Vision]);
+        let calls = recorder.0.lock().unwrap();
+        assert_eq!(calls.last().unwrap().1, [Extra::Vision]);
+        drop(calls);
+        let read: Options = toml::from_str(&std::fs::read_to_string(&vision_outcome.written.path).unwrap()).unwrap();
+        assert_eq!(read.model_draft.as_deref(), Some(dflash_dir.as_path()));
+
+        // DeepSeek-V4.1 ignores --dflash cleanly
+        let ds_args = SetupArgs {
+            model_name: Some("DeepSeek-V4.1-Flash-1017".into()),
+            dir: Some(root.join("models")),
+            dflash: true,
+            yes: true,
+            ..SetupArgs::default()
+        };
+        let (result, _) = run_with(&ds_args, &two_r9700s(), &entries, &defaults(&root), &recorder, "", false);
+        let ds_outcome = result.unwrap();
+        assert!(!ds_outcome.extras.contains(&Extra::Dflash));
+        let read: Options = toml::from_str(&std::fs::read_to_string(&ds_outcome.written.path).unwrap()).unwrap();
+        assert_eq!(read.model_draft, None);
     }
 }

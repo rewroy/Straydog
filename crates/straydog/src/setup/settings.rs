@@ -16,7 +16,7 @@ pub struct Settings {
     pub quant: String,
     /// The engram table it was set up with instead of its own (Unsloth's Qwen3.8), named for the server to read.
     pub engram: Option<String>,
-    /// The MTP drafter's directory, when the model has one.
+    /// The MTP or DFlash2 drafter's directory, when the model has one.
     pub model_draft: Option<PathBuf>,
     /// GPU ordinals, when not just the first.
     pub gpu: Option<Vec<usize>>,
