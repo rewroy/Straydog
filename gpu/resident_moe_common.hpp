@@ -24,7 +24,7 @@ struct ExpertGemv {
     // the CPU). One slot to a distinct missed expert of the pass, whatever rows route to it. A kernel moves it to its row (expert_row_stage).
     const int32_t* assign;
     // CUDA: which of the GPU's routes a launch evaluates: 0 all, 1 the resident ones alone, 2 the staged ones alone (3: all but the experts whose
-    // gate and up are in SoA slots, which the INT8 kernels took). A layer whose staging copy runs beside its
+    // gate and up the INT8 kernels took, expert_q8_taken). A layer whose staging copy runs beside its
     // resident experts (hybrid_resident_experts) launches the resident ones first and the staged ones after the copy; each route's tiles are the same tiles
     // in either launch, so the sums are those of one launch for all.
     uint32_t only;
@@ -33,6 +33,15 @@ struct ExpertGemv {
 // (`assign`), each null where the plan has none (expert_row_stage). A value the helpers are passed: the plan itself, a kernel's by-value
 // argument, is never written.
 struct ExpertRow { const uint8_t* stage; const int32_t* assign; };
+// The K-quants (Q4_K, Q5_K, Q6_K: Qwen4-35B-A3B's experts), whose gate and up the INT8 kernels read in their GGUF layout (resident_expert_q8.hpp).
+__host__ __device__ constexpr bool expert_kq8_kind(int kind) { return kind == 12 || kind == 13 || kind == 14; }
+// Whether the INT8 kernels take an expert of these gate and up matrices, held in VRAM: in SoA slots (the lattice kinds), or a K-quant's rows
+// at 16-byte boundaries (GemvQ8<kind> loads a block's header and codes 16 bytes at a time).
+__host__ __device__ inline bool expert_q8_taken(const Matrix& gate, const Matrix& up) {
+    if (gate.layout && up.layout) return true;
+    return expert_kq8_kind(gate.kind) && up.kind == gate.kind && gate.data && up.data && reinterpret_cast<uintptr_t>(gate.data) % 16 == 0 &&
+           reinterpret_cast<uintptr_t>(up.data) % 16 == 0 && gate.row_bytes % 16 == 0 && up.row_bytes % 16 == 0;
+}
 // Whether the GPU evaluates `route` (of a row's M::top_k): resident, or among the first assisted absent routes.
 // (No array of the plan is read at an index the thread computes, here or in expert_wave, and the plan is not written: with either nvcc keeps
 // the whole plan, a kernel's argument, in every thread's stack and writes it there at the kernel's entry -- 17 stores of local memory before
@@ -46,8 +55,8 @@ __device__ __forceinline__ const uint8_t* expert_source(const MoeGroup* groups,c
     const uint64_t bytes=role==0 ? plan.bytes[0] : role==1 ? plan.bytes[1] : plan.bytes[2];
     if (data) {
         if (plan.only==2) return nullptr;
-        // (3: the INT8 kernels took the experts whose gate and up are in SoA slots, resident_expert_q8.hpp)
-        if (plan.only==3 && groups[expert].weights[0].layout && groups[expert].weights[1].layout) return nullptr;
+        // (3: the INT8 kernels took the experts whose gate and up are in SoA slots or are K-quant rows, resident_expert_q8.hpp)
+        if (plan.only==3 && expert_q8_taken(groups[expert].weights[0],groups[expert].weights[1])) return nullptr;
         return data;
     }
     if (plan.only==1 || !plan.assist || !mapped) return nullptr;
