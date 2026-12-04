@@ -927,8 +927,9 @@ impl Group {
         if let Some(queuer) = &self.queuer {
             queuer.wake();
         }
-        if self.parts {
-            // (the head waited for both devices: a wait for a part that gave up voids the pass)
+        if self.parts && lower.is_none() {
+            // (the head waited for both devices: a wait for a part that gave up voids the pass; a head split between them has read
+            // that with its own counters)
             crate::gpu::parts_settle(&self.backends[0], &self.backends[1])?;
         }
         Ok(head)

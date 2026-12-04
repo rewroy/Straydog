@@ -87,7 +87,7 @@ void on_device(int ordinal, Function&& work) {
 
 // The peer link's transfers (peer.hpp): each queues a copy or a wait on the device's stream.
 void peer_send_rows(Device& d, const float* rows, size_t count, size_t width, size_t stride);
-void peer_signal_peer(Device& d);
+void peer_signal_peer(Device& d, bool sums = false);
 void peer_receive_rows(Device& d);
-void peer_receive(Device& d);
+void peer_receive(Device& d, bool sums = false);
 void peer_settle(Device& d);

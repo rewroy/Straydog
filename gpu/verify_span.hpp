@@ -1213,6 +1213,8 @@ __global__ void head_choose(const float* logits, size_t width, size_t split, con
     const int32_t token = size_t(chosen[row]) < own_rows ? int32_t(split) + chosen[row] : extra_tokens[size_t(chosen[row]) - own_rows];
     tokens[row] = peer[2 * row] >= own ? __float_as_int(peer[2 * row + 1]) : token;
 }
+// (qwen_parts.hpp's: the sums' counts started over and an error, after a part's wait gave up)
+void qwen_sums_settle(Device& d);
 // `rows_of` (a draft's vocabulary): the peer's rows [0, low) and this device's [first, end) and `extra_count` rows of the tokens of
 // `extra_tokens` at `extras` (rows_of.end 0: the whole head).
 struct HeadRows { size_t low = 0, first = 0, end = 0, extra_count = 0; const uint8_t* extras = nullptr; const int32_t* extra_tokens = nullptr; };
@@ -1264,6 +1266,10 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
     }
     const bool timed = draft_timing && d.head_timing_enabled;
     HeadEventTimer total_time(d, timed), local_time(d, timed), peer_time(*peer, timed);
+    // Layers in parts: whether a part's sum gave up its wait for the other's part (each device's SumLink state, word 2) comes back in
+    // the spare counter of the link's second channel, written by each device's signal or wait of this head, which follows every sum of
+    // the pass on its stream. Read by itself after the head, with a blocking copy a device, it was the last thing a pass waited for.
+    const bool sums = d.sums.peer == peer && peer->sums.peer == &d;
     float* rows = d.input; float* mixed = rows + steps * S;
     float* partial = mixed + steps * (H + 4);
     auto* chosen = reinterpret_cast<int32_t*>(partial + 2 * verify_max * argmax_chunks);
@@ -1317,7 +1323,7 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
             row_top(h, h.output, steps, low_rows, low_rows, top_count, ranked + verify_max * 2 * head_top_max, ranked);
             peer_copy<<<1, 256, 0, h.stream>>>(peer_remote_partials(h.link) + 64, ranked, 1, steps * 2 * top_count, 0);
         }
-        peer_signal_peer(h);
+        peer_signal_peer(h, sums);
         // (the lower half's logits, over a link through host memory: this device reads them back itself, into its own page-locked staging, beside
         // the owner's read-back of its half. Through the owner's inbox they took a kernel of 409 us writing over the bus and then, on the owner's
         // stream, a host-to-host copy of 392 us a row, where a read-back of a row's half is 30 us)
@@ -1335,7 +1341,7 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
     gemv(d, own, rows_of.extra_count ? 2 : 1, mixed, d.output, steps, H + 4, own_rows);
     local_time.end();
     row_argmax(d, d.output, steps, own_rows, own_rows, partial, chosen);
-    peer_receive(d);
+    peer_receive(d, sums);
     head_choose<<<1, 32, 0, d.stream>>>(d.output, own_rows, rows_of.first, chosen, received, steps, final_tokens, high_rows,
                                         rows_of.extra_tokens);
     float* top = reinterpret_cast<float*>(final_tokens + verify_max);
@@ -1384,7 +1390,11 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
         StagingCopier::instance().copy_items(items, steps);
     }
     peer->io_used = 0;   // (its stream is idle: download's, and its read-backs are copied out)
+    if (sums && (counters[0][peer_partial_counters + 3] || counters[1][peer_partial_counters + 3])) qwen_sums_settle(d);
     peer_counters_check(d, counters);
+    // (sd_parts_settle's blocking copies had also waited for every stream of both devices, and a pass still does: without that wait a
+    // process's first request ran about 15 ms longer on two R9700 -- on which stream, or for what release, was not found)
+    if (sums) for (Device* side : {&d, peer}) head_on_device(side->ordinal, [&]() { check(hipDeviceSynchronize()); });
     if (timed) {
         const double local = local_time.milliseconds(), remote = peer_time.milliseconds(), total = total_time.milliseconds();
         local_time.close(); peer_time.close(); total_time.close();
