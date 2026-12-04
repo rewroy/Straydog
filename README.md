@@ -8,7 +8,8 @@
 # Straydog
 
 A local inference engine with an OpenAI-compatible server, packaged as one executable per GPU
-backend. It serves pinned GGUF bundles of **Qwen3.8-Flash-Next** and **DeepSeek-V4.1-Flash-1017**.
+backend. It serves pinned GGUF bundles of **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash-1017** and
+**Qwen4-35B-A3B**.
 
 Supported platforms:
 - **Linux + AMD GPUs (ROCm)** — primary ROCm/HIP target (RDNA4 by default).
@@ -77,6 +78,10 @@ straydog fetch -m ~/models/IQ3_S --model-name Qwen3.8-Flash-Next --provider ISTA
 straydog fetch-dflash --model-draft ~/models/dflash2   # DFlash2 drafter (~1.2 GB download, up to 7 drafts/pass)
 straydog fetch-mtp --model-draft ~/models/mtp          # or MTP drafter (~5.2 GB download, up to 3 drafts/pass)
 straydog -m ~/models/IQ3_S -md ~/models/dflash2 -gpu 0,1 --api-key-file ~/.straydog-key
+
+# Qwen4-35B-A3B (its GGUF holds its MTP layer: it drafts with it, nothing more to fetch)
+straydog fetch -m ~/models/qwen4 --model-name Qwen4-35B-A3B --quant UD-Q4_K_XL
+straydog -m ~/models/qwen4 -gpu 0,1 --api-key-file ~/.straydog-key
 ```
 
 Like `llama-server`, running `straydog` with no subcommand starts the HTTP server on
@@ -109,6 +114,7 @@ recommended ahead of ISTA-DASLab bundles by `straydog setup`.
 | | ISTA-DASLab | `IQ3_XXS` | 75.8 GB | |
 | | ISTA-DASLab | `IQ2_XS` | 68.0 GB | |
 | | ISTA-DASLab | `Q2_0` | 66.4 GB | fastest |
+| Qwen4-35B-A3B | Unsloth | `UD-Q4_K_XL` | 37.2 GB | Apache-2.0; MTP layer in the model's GGUF |
 
 Settings written by `0.1.3` and earlier (`GSQ-RCO-IQ2_XXS`, `GSQ-RCO-IQ2_XS`, `DeepSeek-V4.1-Flash`)
 continue to map to the corresponding ISTA-DASLab bundles automatically.
@@ -122,11 +128,13 @@ continue to map to the corresponding ISTA-DASLab bundles automatically.
 - **Qwen3.8 MTP (`--mtp` / `straydog fetch-mtp`)**: Official MTP drafter (~5.2 GB source download,
   quantized to Q2_0 GGUF). Default drafter in `straydog setup`; proposes up to 3 drafts per pass
   (`--draft-max`, default `3`).
+- **Qwen4 MTP**: The model's own GGUF holds its MTP layer, so it drafts without `-md` or a
+  download (up to 3 drafts per pass; `--draft-max 0` turns drafting off).
 - **DeepSeek-V4.1 DSpark**: 8.0 GB three-stage block drafter downloaded into `dspark/` by `setup`
   and `fetch` and picked up automatically (`DS41_DSPARK=0` disables it).
 - **Vision**: `fetch` / `setup` builds DeepSeek-V4.1's vision encoder from the official checkpoint
-  tensors and downloads Qwen3.8's `mmproj-Qwen3.8-Flash-Next-BF16.gguf` into the shared model
-  directory (also selectable via `--mmproj`).
+  tensors and downloads Qwen3.8's `mmproj-Qwen3.8-Flash-Next-BF16.gguf` and Qwen4's
+  `mmproj-BF16.gguf` into the shared model directory (also selectable via `--mmproj`).
 
 ### Engram / PLE Tables
 
@@ -134,6 +142,8 @@ continue to map to the corresponding ISTA-DASLab bundles automatically.
   28.8 GB). Higher-precision shared tables (`BF16` 102.4 GB, `Q8_0` 54.4 GB, `Q5_1` 38.4 GB) can
   be selected via `straydog setup --engram Q8_0` or `--engram` (`STRAYDOG_ENGRAM`) and are stored
   in a shared `engram/` folder beside the bundles.
+- **Unsloth Qwen4**: The bundle's second shard is its PLE table (`IQ4_NL`, 11.5 GB), included in
+  the size above.
 - **DeepSeek-V4.1**: Bundle sizes above include the 110.6 GB Engram tables, which remain on SSD
   and are read a few rows per token.
 
