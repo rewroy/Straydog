@@ -53,7 +53,8 @@ __global__ void resident_route(const float* scores,const float* mix,size_t exper
             const size_t g=size_t(threadIdx.x-32);
             uint32_t* row_xq=q8_rows+token*row_words;
             float* row_xd=reinterpret_cast<float*>(row_xq+M::hidden/4);
-            gemv_q8_group(q8_in+token*q8_stride+g*32,row_xq+g*8,row_xd+g,nullptr);
+            float* row_xs=reinterpret_cast<float*>(q8_rows+expert_q8_sums_words())+token*groups;
+            gemv_q8_group(q8_in+token*q8_stride+g*32,row_xq+g*8,row_xd+g,row_xs+g);
         }
         return;
     }
@@ -415,6 +416,108 @@ __global__ void __launch_bounds__(256) resident_expert_down_q8(const MoeGroup* g
         }
     }
 
+    sum += __shfl_xor(sum, 1, 32);
+    if (sub == 0) outputs[token * (K + 1) * H + route * H + row] = sum;
+}
+
+// RDNA4 INT8-activation gate+up+SiLU of K-quant routed experts (Q4_K 12, Q5_K 13: Qwen4-35B-A3B's UD-Q4_K_XL), their rows as the GGUF
+// lays them out: resident_expert_pairs_q8's block (8 waves, two lanes a row, eight gate and eight up rows a wave, 64 rows a block), each
+// lane's 64-value units on the GEMV's INT8 dots (GemvQ8<kind>: a group's minimum against the input's F32 sum of it), the inputs being
+// resident_route's (INT8 values, a scale to every 32, and the sums after the rows: expert_q8_sums_words).
+template<class M, int routed>
+__global__ void __launch_bounds__(256) resident_expert_pairs_kq8(const MoeGroup* groups, const int32_t* selected,
+                                                                 const uint32_t* q8_rows, const float* gate_up,
+                                                                 float* product, size_t shared_cols) { SD_KERNEL_ACQUIRE;
+    static_assert(routed == 12 || routed == 13);
+    constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
+    constexpr uint32_t lanes = 2, half = 8;
+    static_assert(F % 64 == 0 && H % 256 == 0, "whole blocks of a route's rows; whole K-quant blocks of a row");
+    constexpr uint32_t blocks_per_route = uint32_t(F / 64), routed_blocks = uint32_t(K) * blocks_per_route;
+    const size_t token = blockIdx.y;
+    const float* own = gate_up + token * (K + 1) * 2 * F;
+    float* products = product + token * (K + 1) * F;
+    if (blockIdx.x >= routed_blocks) {
+        const size_t i = size_t(blockIdx.x - routed_blocks) * 256 + threadIdx.x;
+        if (i < shared_cols) {
+            const float gate = own[K * 2 * F + i];
+            products[K * F + i] = gate * hc_sigmoid(gate) * own[K * 2 * F + F + i];
+        }
+        return;
+    }
+    const size_t route = blockIdx.x / blocks_per_route, block_in_route = blockIdx.x % blocks_per_route;
+    const int32_t expert = selected[token * K + route];
+    const Matrix& m_gate = groups[expert].weights[0];
+    if (!m_gate.data) return;
+    const Matrix& m_up = groups[expert].weights[1];
+    const uint32_t* xq = q8_rows + token * expert_q8_row_words(H);
+    const GemvQ8Input in{xq, reinterpret_cast<const float*>(xq + H / 4),
+                         reinterpret_cast<const float*>(q8_rows + expert_q8_sums_words()) + token * (H / 32), 0};
+    const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32, group = lane / lanes, sub = lane % lanes;
+    const uint32_t row = uint32_t((block_in_route * 8 + wave) * half + group % half);
+    const Matrix& m = group < half ? m_gate : m_up;
+    const uint8_t* data = m.data + size_t(row) * m.row_bytes;
+    float sum = 0.0f;
+    #pragma unroll 1
+    for (uint32_t unit = sub; unit < uint32_t(H / 64); unit += lanes) {
+        float r[1];
+        GemvQ8<routed>::template dots<1>(data, unit, in, r);
+        sum += r[0];
+    }
+    sum += __shfl_xor(sum, 1, 32);
+    const float up = __shfl(sum, int((lane + half * lanes) % 32), 32);
+    if (group < half && sub == 0) products[route * F + row] = sum * hc_sigmoid(sum) * up;
+}
+
+// RDNA4 INT8-activation MoE down of K-quant routed experts (Q5_K 13, Q6_K 14) and the Q8_0 shared expert: resident_expert_down_q8's block
+// (8 waves, two lanes a row, 128 rows a block, hidden / 128 blocks a route), the route's product staged in LDS as INT8 groups of 32 with
+// their scales and F32 sums, each lane's units on the GEMV's INT8 dots (GemvQ8<kind>).
+template<class M, int routed>
+__global__ void __launch_bounds__(256) resident_expert_down_kq8(const MoeGroup* groups, const int32_t* selected,
+                                                                size_t experts, const float* product, float* outputs) { SD_KERNEL_ACQUIRE;
+    static_assert(routed == 13 || routed == 14);
+    constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
+    constexpr uint32_t blocks_per_route = uint32_t(H / 128), units = uint32_t(F / GemvQ8<routed>::elements);
+    static_assert(H % 128 == 0 && F % 256 == 0, "whole blocks of a route's output rows; whole K-quant blocks of a row");
+    const size_t token = blockIdx.y, route = blockIdx.x / blocks_per_route, block_in_route = blockIdx.x % blocks_per_route;
+    const size_t expert = route < K ? size_t(selected[token * K + route]) : experts;
+    const Matrix& m = groups[expert].weights[2];
+    if (!m.data) return;
+    const uint32_t n_groups = uint32_t(m.cols / 32u);
+    __shared__ __align__(16) uint32_t xq[F / 4];
+    __shared__ __align__(16) float xd[F / 32];
+    __shared__ __align__(16) float xs[F / 32];
+    if (threadIdx.x < n_groups)
+        gemv_q8_group(product + token * (K + 1) * F + route * F + size_t(threadIdx.x) * 32, xq + threadIdx.x * 8, xd + threadIdx.x,
+                      xs + threadIdx.x);
+    __syncthreads();
+    const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32, sub = lane & 1u;
+    const size_t row = (block_in_route * 8u + wave) * 16u + (lane >> 1);
+    const uint8_t* row_ptr = m.data + row * m.row_bytes;
+    float sum = 0.0f;
+    if (route < K) {
+        const GemvQ8Input in{xq, xd, xs, 0};
+        #pragma unroll 1
+        for (uint32_t u = sub; u < units; u += 2u) {
+            float r[1];
+            GemvQ8<routed>::template dots<1>(row_ptr, u, in, r);
+            sum += r[0];
+        }
+    } else {
+        // The shared expert's down (Q8_0, cols = ffn or its half in a layer part)
+        #pragma unroll 1
+        for (uint32_t u = sub; u < n_groups; u += 2u) {
+            const uint8_t* blk = row_ptr + u * 34u;
+            const float d = gemv_half(*reinterpret_cast<const uint16_t*>(blk));
+            const gemv_word4 q0 = *reinterpret_cast<const gemv_word4_u*>(blk + 2);
+            const gemv_word4 q1 = *reinterpret_cast<const gemv_word4_u*>(blk + 18);
+            const uint4* x4 = reinterpret_cast<const uint4*>(xq + u * 8u);
+            const uint4 xa = x4[0], xb = x4[1];
+            int t = 0;
+            t = gemv_dot_s8s8(q0[0], xa.x, t); t = gemv_dot_s8s8(q0[1], xa.y, t); t = gemv_dot_s8s8(q0[2], xa.z, t); t = gemv_dot_s8s8(q0[3], xa.w, t);
+            t = gemv_dot_s8s8(q1[0], xb.x, t); t = gemv_dot_s8s8(q1[1], xb.y, t); t = gemv_dot_s8s8(q1[2], xb.z, t); t = gemv_dot_s8s8(q1[3], xb.w, t);
+            sum = fmaf(d * xd[u], float(t), sum);
+        }
+    }
     sum += __shfl_xor(sum, 1, 32);
     if (sub == 0) outputs[token * (K + 1) * H + route * H + row] = sum;
 }
@@ -1381,15 +1484,17 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
     for (const int kind : {SD_EXPERT_ROUTED_FORMATS(SD_EXPERT_LISTED)}) listed|=kind==routed;
     const bool paired=listed && lanes>=2 && lanes<=16 && lanes==resident_lanes(plan.weights,1,input,4);
 #if defined(__HIPCC__)
+    // (the K-quants, 12 and 13, in their GGUF layout: resident_expert_pairs_kq8; the IQ kinds in the SoA layout: resident_expert_pairs_q8)
+    const bool k_quant = routed==12 || routed==13;
     bool pairs_q8 = paired && expert_pairs_q8_enabled() && d.expert_q8_scratch && tokens <= expert_q8_rows_most &&
-        (routed==16 || routed==18 || routed==21 || routed==22) &&
+        (routed==16 || routed==18 || routed==21 || routed==22 || k_quant) &&
         plan.weights[0].rows==F && plan.weights[0].cols==H;
     if (pairs_q8) {
         bool found_held = false;
         for (size_t e = 0; e < experts; ++e) {
             const Matrix &g = plan.weights[e*3], &u = plan.weights[e*3+1];
             if (g.data) {
-                found_held = g.layout && u.data && u.layout &&
+                found_held = (k_quant || (g.layout && u.layout)) && u.data && g.row_bytes%16==0 && u.row_bytes%16==0 &&
                     reinterpret_cast<uintptr_t>(g.data)%16==0 && reinterpret_cast<uintptr_t>(u.data)%16==0;
                 break;
             }
@@ -1427,6 +1532,8 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
                 case 18: resident_expert_pairs_q8<M,18><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
                 case 21: resident_expert_pairs_q8<M,21><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
                 case 22: resident_expert_pairs_q8<M,22><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
+                case 12: resident_expert_pairs_kq8<M,12><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
+                case 13: resident_expert_pairs_kq8<M,13><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
             }
             check(hipGetLastError());
         } else
@@ -1450,16 +1557,23 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
 #if defined(__HIPCC__)
     const int down_kind = plan.weights[2].kind;
     const bool down_q8 = together && d.rdna4 && d.q8_wide && expert_down_q8_enabled() &&
-        !plan.mapped[2] && (down_kind == 20 || down_kind == 42) &&
+        !plan.mapped[2] && (down_kind == 20 || down_kind == 42 || ((down_kind == 13 || down_kind == 14) && F % 256 == 0)) &&
         plan.weights[2].rows == H && plan.weights[2].cols == F &&
         plan.weights[experts * 3 + 2].kind == 8 && plan.weights[experts * 3 + 2].rows == H &&
         (plan.weights[experts * 3 + 2].cols == F / 2 || plan.weights[experts * 3 + 2].cols == F);
     if (down_q8) {
         const dim3 grid(unsigned((K + 1) * (H / 128)), unsigned(tokens));
-        if (down_kind == 20)
-            resident_expert_down_q8<M,20><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs);
-        else
-            resident_expert_down_q8<M,42><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs);
+        switch (down_kind) {
+            case 20: resident_expert_down_q8<M,20><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs); break;
+            case 42: resident_expert_down_q8<M,42><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs); break;
+            default:
+                // (a K-quant's rows are whole blocks of 256: not Qwen3.8's experts, whose 640 columns no K-quant down has)
+                if constexpr (F % 256 == 0) {
+                    if (down_kind == 13) resident_expert_down_kq8<M,13><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs);
+                    else resident_expert_down_kq8<M,14><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs);
+                }
+                break;
+        }
         check(hipGetLastError());
     } else
 #endif
