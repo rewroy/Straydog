@@ -125,7 +125,9 @@ __device__ void hybrid_plan_block(const int32_t* selected, const MoeGroup* group
     if (threadIdx.x) return;
     histogram[used < 5 ? used : 5] += 1;
     if (staged) *stage_count = stage ? int32_t(used) : 0;
-    *need = (used && !stage) ? 1 : 0;   // (the CPU has a route in this layer: the next layer's await waits for its result)
+    // (the CPU's distinct experts in this layer, 0 where it has none: the next layer's await waits for its result where it has any, and
+    // the next layer's operands are read into L2 where it has two or more, hybrid_l2_ahead)
+    *need = (used && !stage) ? int32_t(used) : 0;
     if (check) {
         int32_t list[40];
         uint32_t listed = 0;
@@ -151,7 +153,7 @@ __device__ void hybrid_plan_block(const int32_t* selected, const MoeGroup* group
             for (uint32_t j = 0; whole && j < listed; ++j) differing += *reinterpret_cast<volatile int32_t*>(stage_list + j) != list[j];
             differing += *reinterpret_cast<volatile int32_t*>(stage_count) != int32_t(whole ? listed : 0);
         }
-        differing += *need != int32_t((listed && !whole) ? 1 : 0);
+        differing += *need != int32_t((listed && !whole) ? listed : 0);
         if (activation && host_routes)
             for (uint32_t i = 0; i < rows * H; ++i)
                 differing += target[size_t(i / H) * hybrid_row_floats + 32 + i % H] != activation[size_t(i / H) * activation_stride + i % H];

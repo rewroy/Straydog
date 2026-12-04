@@ -30,26 +30,34 @@ inline bool decoder_linear(const Device& d, size_t layer) {
 
 #if !defined(__HIPCC__)
 // A partially resident layer's dense operands read into L2 ahead of it (CUDA). Once a layer's graph has exported its routes and run its
-// resident experts, the GPU waits for the host's CPU experts; the next layer's operands, prefetched into L2 then (evict-last) in the
-// order its kernels read them, up to three quarters of the L2, are read from there where they would come from device memory. A
-// prefetch waits for nothing and changes no value.
+// resident experts, the GPU waits for the host's CPU experts; the next layer's operands, read into L2 then in the order its kernels
+// read them, up to three quarters of the L2, are read from there where they would come from device memory. Only where the CPU has two
+// experts or more in the layer (the tick's count, `need`): reading Qwen4's ~36 MB takes the GPU ~45 us on an RTX 5070 Ti, beside its
+// ~60 us of resident experts, and a CPU expert ~60 us, so with fewer the next layer would wait for the reads. Loads, not prefetch
+// hints, which the memory system drops when busy: on Qwen4 UD-Q4_K_XL at 9.5 GiB the hints made the layers' GPU time 4.6% shorter,
+// these loads 12%. Nothing here changes a value.
 struct L2Ahead { const uint8_t* start[16]; uint32_t lines[16]; uint32_t count; };
-__global__ void __launch_bounds__(256) hybrid_l2_ahead(L2Ahead ahead) {
+// Device::flags[hybrid_l2_sink]: where hybrid_l2_ahead may store (nothing reads it).
+constexpr size_t hybrid_l2_sink = 60;
+// (a line's 128 bytes by eight threads. A thread's values are xored and stored to the sink where they equal `key`: ptxas drops a load
+// whose value nothing uses, as it did here, and a store that may depend on every load keeps them; the host's key is one no sum is
+// expected to equal)
+__global__ void __launch_bounds__(256) hybrid_l2_ahead(L2Ahead ahead, const volatile int32_t* need, uint32_t* sink, uint32_t key) {
+    if (*need < 2) return;
     const size_t threads = size_t(gridDim.x) * 256, own = size_t(blockIdx.x) * 256 + threadIdx.x;
+    uint32_t mixed = 0;
     for (uint32_t r = 0; r < ahead.count; ++r)
-        for (size_t line = own; line < ahead.lines[r]; line += threads)
-#if __CUDA_ARCH__ >= 800
-            asm volatile("prefetch.global.L2::evict_last [%0];" :: "l"(ahead.start[r] + line * 128));
-#else
-            // (an eviction priority needs sm_80)
-            asm volatile("prefetch.global.L2 [%0];" :: "l"(ahead.start[r] + line * 128));
-#endif
+        for (size_t piece = own; piece < size_t(ahead.lines[r]) * 8; piece += threads) {
+            const uint4 v = __ldcg(reinterpret_cast<const uint4*>(ahead.start[r] + piece * 16));
+            mixed ^= v.x ^ v.y ^ v.z ^ v.w;
+        }
+    if (mixed == key) *sink = mixed;
 }
 #endif
 // (layer's operands: its HyperConnection's, its attention's or DeltaNet's projections, its second HyperConnection's and its router;
-// nothing on HIP)
+// `need`, the tick's word of the layer before it; nothing on HIP)
 template<class M>
-void hybrid_l2_ahead_launch(Device& d, size_t layer) {
+void hybrid_l2_ahead_launch(Device& d, size_t layer, const int32_t* need) {
 #if !defined(__HIPCC__)
     const auto found = d.decoder.find(layer);
     if (!d.l2_bytes || layer >= M::layers || found == d.decoder.end()) return;
@@ -87,10 +95,10 @@ void hybrid_l2_ahead_launch(Device& d, size_t layer) {
         add(router.data, router.rows * router.row_bytes);
     }
     if (!ahead.count) return;
-    hybrid_l2_ahead<<<d.compute_units * 4, 256, 0, d.stream>>>(ahead);
+    hybrid_l2_ahead<<<d.compute_units * 4, 256, 0, d.stream>>>(ahead, need, d.flags + hybrid_l2_sink, 0x9e3779b9u);
     check(hipGetLastError());
 #else
-    (void)d; (void)layer;
+    (void)d; (void)layer; (void)need;
 #endif
 }
 
@@ -284,7 +292,7 @@ void hybrid_decode_span(Device& d,size_t begin,size_t end,size_t position,const 
             const bool deferred=hybrid_route_export<M>(d,experts,mixed,1,H+4,hybrid_slot_of(layer));
             hybrid_publish<M>(d,experts,1,finish,hybrid_slot_of(layer),deferred ? mixed : nullptr,H+4);
             hybrid_resident_experts<M>(d,experts,mixed,branch);
-            if (layer+1<end) hybrid_l2_ahead_launch<M>(d,layer+1);
+            if (layer+1<end) hybrid_l2_ahead_launch<M>(d,layer+1,hybrid_need(d));
             check(hipGetLastError());
         };
         // Counted before launching: publishing a result nobody awaits is harmless.
