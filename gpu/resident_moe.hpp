@@ -176,6 +176,104 @@ unsigned resident_lanes(const std::vector<Matrix>& weights,size_t role,const flo
 }
 #include "resident_expert_q8.hpp"
 #include "moe_gemm_cuda_q8.hpp"
+
+#if defined(__HIPCC__)
+inline bool expert_pairs_q8_enabled() {
+    const char* p = std::getenv("STRAYDOG_EXPERT_Q8");
+    return !p || p[0] != '0' || p[1] != '\0';
+}
+
+template<int kind>
+__device__ __forceinline__ void expert_pairs_q8_words(const ExpertQ8Unit& u, const uint8_t* table, uint32_t (&words)[8]) {
+    #pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        uint2 g;
+        unsigned s;
+        if constexpr (kind == 22) {
+            g = reinterpret_cast<const uint2*>(table)[((u.q0 >> (8 * l)) & 255) | ((u.high << (8 - 2 * l)) & 0x300)];
+            s = (u.signs >> (8 * l)) & 255;
+        } else if constexpr (kind == 16) {
+            g = reinterpret_cast<const uint2*>(table)[(u.q0 >> (8 * l)) & 255];
+            s = iq_signs((u.signs >> (7 * l)) & 127);
+        } else if constexpr (kind == 18) {
+            const uint32_t pair = (l < 2 ? u.q0 : u.q1) >> (16 * (l & 1));
+            const uint32_t* grid = reinterpret_cast<const uint32_t*>(table);
+            g = uint2{grid[pair & 255], grid[(pair >> 8) & 255]};
+            s = iq_signs((u.signs >> (7 * l)) & 127);
+        } else {
+            const uint32_t pair = (l < 2 ? u.q0 : u.q1) >> (16 * (l & 1));
+            const uint32_t* grid = reinterpret_cast<const uint32_t*>(table);
+            g = uint2{grid[(pair & 255) | ((u.high << (8 - 2 * l)) & 256)],
+                      grid[((pair >> 8) & 255) | ((u.high << (7 - 2 * l)) & 256)]};
+            s = (u.signs >> (8 * l)) & 255;
+        }
+        const uint32_t mx = expert_q8_spread4(s & 15), my = expert_q8_spread4(s >> 4);
+        words[2 * l] = (g.x ^ mx) + (mx & 0x01010101u);
+        words[2 * l + 1] = (g.y ^ my) + (my & 0x01010101u);
+    }
+}
+
+// RDNA4 fused INT8-activation SoA gate+up+SiLU kernel for resident TP=2 MoE (640x2560 experts, kinds 16/18/21/22).
+// Block = 256 threads (8 waves), lanes = 2 (8 gate + 8 up rows/wave = 64 rows/block -> 10 blocks/route, 100 routed + shared blocks).
+// Remote routes exit on instruction #1 before touching LDS; active blocks quantize x (2560->2.88 KiB) into LDS (0 B spill,
+// max occupancy) and read iq_grid (1-8 KiB) directly from RDNA4's 32 KiB L1 cache while running 128-B coalesced uint4 SoA + sdot4.
+template<int routed>
+__global__ void __launch_bounds__(256) resident_expert_pairs_q8(const MoeGroup* groups, const int32_t* selected,
+                                                                const float* input, size_t input_stride, const float* gate_up,
+                                                                float* product, size_t shared_cols) { SD_KERNEL_ACQUIRE;
+    static_assert(routed == 16 || routed == 18 || routed == 21 || routed == 22);
+    constexpr uint32_t lanes = 2, half = 32 / lanes / 2;   // half = 8 rows/wave -> 64 rows/block -> 10 blocks/route
+    constexpr uint32_t blocks_per_route = 640 / (8 * half);
+    constexpr uint32_t routed_blocks = 10 * blocks_per_route;
+    const size_t token = blockIdx.y;
+    const float* own = gate_up + token * 11 * 1280;
+    float* products = product + token * 11 * 640;
+    if (blockIdx.x >= routed_blocks) {
+        const size_t i = size_t(blockIdx.x - routed_blocks) * 256 + threadIdx.x;
+        if (i < shared_cols) {
+            const float gate = own[10 * 1280 + i];
+            products[10 * 640 + i] = gate * hc_sigmoid(gate) * own[10 * 1280 + 640 + i];
+        }
+        return;
+    }
+    const size_t route = blockIdx.x / blocks_per_route;
+    const size_t block_in_route = blockIdx.x % blocks_per_route;
+    const int32_t expert = selected[token * 10 + route];
+    const Matrix& m_gate = groups[expert].weights[0];
+    if (!m_gate.data) return;
+    const Matrix& m_up = groups[expert].weights[1];
+
+    __shared__ __align__(16) uint32_t xq[640];
+    __shared__ __align__(16) float xd[80];
+    if (threadIdx.x < 80) {
+        gemv_q8_group(input + token * input_stride + size_t(threadIdx.x) * 32, xq + threadIdx.x * 8, xd + threadIdx.x, nullptr);
+    }
+    __syncthreads();
+
+    const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const unsigned group = lane / lanes, sub = lane % lanes;
+    const uint32_t row = uint32_t((block_in_route * 8 + wave) * half + group % half);
+    const uint8_t* data = group < half ? m_gate.data : m_up.data;
+    const uint8_t* table = expert_q8_grid(routed);
+    float sum = 0.0f;
+    #pragma unroll 1
+    for (uint32_t quad = sub; quad < 20; quad += lanes) {
+        ExpertQ8Unit u[4];
+        expert_q8_quad<routed>(data, 640, 640 * 80, row * 16, quad, u);
+        const float fd = expert_q8_factor<routed>(u[0]);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint32_t w[8];
+            expert_pairs_q8_words<routed>(u[j], table, w);
+            const uint32_t unit = quad * 4 + j;
+            sum = fmaf(float(expert_q8_sum<routed>(u[j], w, xq + unit * 8)), fd * xd[unit], sum);
+        }
+    }
+    sum += __shfl_xor(sum, 1, 32);
+    const float up = __shfl(sum, int((lane + half * lanes) % 32), 32);
+    if (group < half && sub == 0) products[route * 640 + row] = sum * hc_sigmoid(sum) * up;
+}
+#endif
 // shared_done: the shared expert's gate and up are in `output` already (moe_tokens_experts' router launch).
 void resident_expert_launch(Device& d,const ResidentMoe& plan,const MoeGroup* groups,const int32_t* selected,
                             bool down,const float* input,float* output,
@@ -1111,16 +1209,46 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
     for (const int kind : {SD_EXPERT_ROUTED_FORMATS(SD_EXPERT_LISTED)}) listed|=kind==routed;
     const bool paired=listed && lanes>=2 && lanes<=16 && lanes==resident_lanes(plan.weights,1,input,4);
     if (paired) {
-        const unsigned per_route=unsigned((640+16/lanes-1)/(16/lanes)), shared_cols=unsigned(plan.weights[experts*3].rows);
-        const dim3 grid(unsigned((10*size_t(per_route)+(shared_cols+31)/32+7)/8),unsigned(tokens));
-        #define SD_EXPERT_PAIRS(format) case format: if (format==14) break; resident_expert_pairs<format><<<grid,256,0,d.stream>>>( \
-            moe.groups,moe.selected,per_route,lanes,input,input_stride,gate_up,product,shared_cols); break;
-        switch (routed) {
-            SD_EXPERT_ROUTED_FORMATS(SD_EXPERT_PAIRS)
-            default: throw std::runtime_error("invalid Straydog expert pairs");
+        const unsigned shared_cols=unsigned(plan.weights[experts*3].rows);
+#if defined(__HIPCC__)
+        bool pairs_q8 = expert_pairs_q8_enabled() && (routed==16 || routed==18 || routed==21 || routed==22) &&
+            plan.weights[0].rows==640 && plan.weights[0].cols==2560;
+        if (pairs_q8) {
+            bool found_held = false;
+            for (size_t e = 0; e < experts; ++e) {
+                const Matrix &g = plan.weights[e*3], &u = plan.weights[e*3+1];
+                if (g.data) {
+                    found_held = g.layout && u.data && u.layout &&
+                        reinterpret_cast<uintptr_t>(g.data)%16==0 && reinterpret_cast<uintptr_t>(u.data)%16==0;
+                    break;
+                }
+            }
+            pairs_q8 = found_held;
         }
-        #undef SD_EXPERT_PAIRS
-        check(hipGetLastError());
+        if (pairs_q8) {
+            const unsigned shared_blocks = (shared_cols + 255) / 256;
+            const dim3 grid(100u + shared_blocks, unsigned(tokens));
+            switch (routed) {
+                case 16: resident_expert_pairs_q8<16><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,input,input_stride,gate_up,product,shared_cols); break;
+                case 18: resident_expert_pairs_q8<18><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,input,input_stride,gate_up,product,shared_cols); break;
+                case 21: resident_expert_pairs_q8<21><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,input,input_stride,gate_up,product,shared_cols); break;
+                case 22: resident_expert_pairs_q8<22><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,input,input_stride,gate_up,product,shared_cols); break;
+            }
+            check(hipGetLastError());
+        } else
+#endif
+        {
+            const unsigned per_route=unsigned((640+16/lanes-1)/(16/lanes));
+            const dim3 grid(unsigned((10*size_t(per_route)+(shared_cols+31)/32+7)/8),unsigned(tokens));
+            #define SD_EXPERT_PAIRS(format) case format: if (format==14) break; resident_expert_pairs<format><<<grid,256,0,d.stream>>>( \
+                moe.groups,moe.selected,per_route,lanes,input,input_stride,gate_up,product,shared_cols); break;
+            switch (routed) {
+                SD_EXPERT_ROUTED_FORMATS(SD_EXPERT_PAIRS)
+                default: throw std::runtime_error("invalid Straydog expert pairs");
+            }
+            #undef SD_EXPERT_PAIRS
+            check(hipGetLastError());
+        }
     } else {
         resident_expert_launch(d,plan,moe.groups,moe.selected,false,input,gate_up,tokens,input_stride,11*1280,together);
         moe_product<<<unsigned((routes*640+255)/256),256,0,d.stream>>>(gate_up,routes,product);

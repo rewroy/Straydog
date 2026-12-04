@@ -84,11 +84,22 @@ template<> struct GemvFormat<30> {
         for (int v = 0; v < V; ++v) gemv_dots8<30>(w, x + v * stride, 0, unit, &r[v], 1);
     }
 };
+#if defined(__HIPCC__)
+typedef uint32_t gemv_word4 __attribute__((ext_vector_type(4)));
+typedef gemv_word4 gemv_word4_u __attribute__((aligned(2)));
+#endif
+
 // Q2_0: one 18-byte block of 64 values; blocks are only two-byte aligned.
 template<> struct GemvFormat<42> {
     static constexpr size_t elements = 64, alignment = 2;
     template<int V>
     __device__ static void dots(const uint8_t* row, size_t unit, const float* x, uint32_t stride, float (&r)[V]) {
+#if defined(__HIPCC__)
+        const uint8_t* blk = row + unit * 18;
+        const float scale = gemv_half(*reinterpret_cast<const uint16_t*>(blk));
+        const gemv_word4 qv = *reinterpret_cast<const gemv_word4_u*>(blk + 2);
+        const uint32_t qwords[4] = {qv[0], qv[1], qv[2], qv[3]};
+#else
         const uintptr_t address = reinterpret_cast<uintptr_t>(row + unit * 18);
         const uint32_t* base = reinterpret_cast<const uint32_t*>(address & ~uintptr_t(3));
         const bool odd = (address & 2) != 0;
@@ -96,12 +107,17 @@ template<> struct GemvFormat<42> {
         #pragma unroll
         for (int i = 0; i < 5; ++i) words[i] = base[i];
         const float scale = gemv_half(odd ? words[0] >> 16 : words[0]);
+#endif
         float sum[V], total[V];
         #pragma unroll
         for (int v = 0; v < V; ++v) { sum[v] = 0; total[v] = 0; }
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
+#if defined(__HIPCC__)
+            const uint32_t codes = qwords[i];
+#else
             const uint32_t codes = odd ? words[i + 1] : gemv_realign(words[i], words[i + 1], 2);
+#endif
             const uint32_t t0 = codes & 0x03030303u, t1 = (codes >> 2) & 0x03030303u;
             const uint32_t t2 = (codes >> 4) & 0x03030303u, t3 = (codes >> 6) & 0x03030303u;
             #pragma unroll
@@ -384,6 +400,12 @@ template<> struct GemvFormat<20> {
     static constexpr size_t elements = 32, alignment = 2;
     template<int V>
     __device__ static void dots(const uint8_t* row, size_t unit, const float* x, uint32_t stride, float (&r)[V]) {
+#if defined(__HIPCC__)
+        const uint8_t* blk = row + unit * 18;
+        const float d = gemv_half(*reinterpret_cast<const uint16_t*>(blk));
+        const gemv_word4 qv = *reinterpret_cast<const gemv_word4_u*>(blk + 2);
+        const uint32_t qwords[4] = {qv[0], qv[1], qv[2], qv[3]};
+#else
         const uintptr_t address = reinterpret_cast<uintptr_t>(row + unit * 18);
         const uint32_t* base = reinterpret_cast<const uint32_t*>(address & ~uintptr_t(3));
         const bool odd = (address & 2) != 0;
@@ -391,12 +413,17 @@ template<> struct GemvFormat<20> {
         #pragma unroll
         for (int i = 0; i < 5; ++i) words[i] = base[i];
         const float d = gemv_half(odd ? words[0] >> 16 : words[0]);
+#endif
         float a[V], s[V];
         #pragma unroll
         for (int v = 0; v < V; ++v) { a[v] = 0; s[v] = 0; }
         #pragma unroll
         for (int m = 0; m < 4; ++m) {
+#if defined(__HIPCC__)
+            const uint32_t codes = qwords[m];
+#else
             const uint32_t codes = odd ? words[m + 1] : gemv_realign(words[m], words[m + 1], 2);
+#endif
             const uint32_t low = gemv_iq4(codes & 0x0F0F0F0Fu), high = gemv_iq4((codes >> 4) & 0x0F0F0F0Fu);
             #pragma unroll
             for (int v = 0; v < V; ++v) {
@@ -1017,9 +1044,7 @@ template<> struct GemvQ8<13> {   // Q5_K: a unit is two 32-value groups of a 176
     }
 };
 #if defined(__HIPCC__)
-// (blocks of 34 bytes start at any even address; RDNA4 loads them unaligned)
-typedef uint32_t gemv_word4 __attribute__((ext_vector_type(4)));
-typedef gemv_word4 gemv_word4_u __attribute__((aligned(2)));
+// (blocks of 34 bytes start at any even address; RDNA4 loads them unaligned via gemv_word4_u)
 template<> struct GemvQ8<8> {   // Q8_0: a unit is one 34-byte block of 32 values
     static constexpr size_t elements = 32;
     template<int V, uint32_t PAD = 0>
