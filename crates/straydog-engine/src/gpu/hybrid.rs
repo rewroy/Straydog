@@ -50,7 +50,7 @@ impl Backend {
     pub fn experts_beyond_slots(&self, layers: u64, stage: u64, margin: u64) -> Result<u64> {
         let slot = (if self.slot_bytes > 0 { self.slot_bytes } else { expert_bytes([42, 42, 42], self.shape) }).div_ceil(256) * 256;
         let cache = self.slots_that_fit(stage, margin, slot)?;
-        Ok((layers * 512).saturating_sub(cache) / layers.max(1))
+        Ok((layers * self.shape.experts as u64).saturating_sub(cache) / layers.max(1))
     }
 
     /// Give the remaining budget to expert cache slots; the cache slot count.

@@ -1668,7 +1668,7 @@ impl Model {
                 let (layer_bytes, tail) = weights.placement_bytes(false);
                 group.balance_layers(&layer_bytes, tail)?;
             }
-            eprintln!("Straydog layer split: device 0 has layers 0..{0}, device 1 {0}..48", group.split().unwrap_or(0));
+            eprintln!("Straydog layer split: device 0 has layers 0..{0}, device 1 {0}..{1}", group.split().unwrap_or(0), weights.shape.layers);
         }
         // (on 48 GiB of budgets and more, where the derived batch is the widest, a partial placement keeps what it had at 2048: its room goes to
         // its expert slots. A batch given is taken as it is, and a smaller budget's derived one is not wider than that.)
@@ -2315,7 +2315,7 @@ impl Model {
         operands.push(self.mix_row(&format!("{prefix}ffn_gate_inp_shexp.weight"))?);
         // SAFETY of the borrow: operands point into the weights, which outlive the group.
         let operands: Vec<Operand<'static>> = unsafe { std::mem::transmute(operands) };
-        self.group.register_resident_moe(&prefix, &operands, 512)
+        self.group.register_resident_moe(&prefix, &operands, self.weights.shape.experts as u64)
     }
 
     /// The MTP layer as one more partially resident layer: its most used experts in the slots, by the same scores as every layer's,
@@ -2336,7 +2336,7 @@ impl Model {
             (std::mem::transmute::<Vec<Operand<'_>>, Vec<Operand<'static>>>(operands),
              std::mem::transmute::<[&[u8]; 3], [&'static [u8]; 3]>(banks))
         };
-        self.group.register_hybrid_moe(prefix, &operands, banks, 512, kinds)
+        self.group.register_hybrid_moe(prefix, &operands, banks, self.weights.shape.experts as u64, kinds)
     }
 
     /// Partial residency: pin every dense operand and bind the host expert banks for the CPU
@@ -2394,7 +2394,7 @@ impl Model {
                 (std::mem::transmute::<Vec<Operand<'_>>, Vec<Operand<'static>>>(operands),
                  std::mem::transmute::<[&[u8]; 3], [&'static [u8]; 3]>(banks))
             };
-            self.group.register_hybrid_moe(&prefix, &operands, banks, 512, *kinds)?;
+            self.group.register_hybrid_moe(&prefix, &operands, banks, self.weights.shape.experts as u64, *kinds)?;
         }
         if self.weights.drafter {
             self.register_hybrid_drafter()?;

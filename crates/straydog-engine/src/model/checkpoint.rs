@@ -74,7 +74,8 @@ impl Model {
         };
         // (the MTP layer's alone: the target's layers resume at a block boundary and read none; after a capture its ring still holds the
         // inputs a resume at `length` reads, CAPTURE_TAIL)
-        let history = if self.mtp_active() { Some(self.group.save_history(length as u64, Some("blk.48."))?) } else { None };
+        let mtp = format!("blk.{}.", self.weights.shape.mtp_layer());
+        let history = if self.mtp_active() { Some(self.group.save_history(length as u64, Some(&mtp))?) } else { None };
         if let Some(replaced) = self.checkpoints.insert(kind, Checkpoint { slot, tokens, final_hidden, history }) {
             self.release_checkpoint(replaced)?;
         }

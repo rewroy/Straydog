@@ -398,6 +398,8 @@ impl Model {
         let stop = self.warm_stop;
         let stopped = || stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::SeqCst));
         let spans = prefill_spans(&self.group.decoder_spans(1), if stop.is_some() { 1 } else { 4 });
+        // (the decoder's last layer, whose span returns the rows kept)
+        let layers = self.weights.shape.layers;
         if stopped() {
             return Err(self.warm_stopped());
         }
@@ -423,10 +425,10 @@ impl Model {
             }
             // Speculation keeps every final row: the MTP layer reads the prompt's hidden states.
             let rows = match last {
-                48 if !keep_rows => 0,
+                last if last != layers => 0,
+                _ if !keep_rows => 0,
                 // (a batch that takes a checkpoint inside itself also keeps its row before the checkpoint: the last capture_back + 1)
-                48 => if self.mtp_active() && !stash && !self.deferred && !self.group.mtp_parts() { steps } else { (self.capture_back as u64 + 1).min(steps) },
-                _ => 0,
+                _ => if self.mtp_active() && !stash && !self.deferred && !self.group.mtp_parts() { steps } else { (self.capture_back as u64 + 1).min(steps) },
             };
             let output = self.group.prefill_layers(first, last, None, position, steps, rows)?;
             if rows > 0 {
@@ -900,11 +902,12 @@ impl Model {
         let mut banks = Vec::with_capacity(layers.len());
         // (a layer with a host tier: its experts the tier does not hold, whose pages a prompt's experts and the CPU's routes still read; the
         // tier's pages in the mapping are read by nothing)
-        let held: std::collections::HashMap<usize, Vec<bool>> = self.tiers.iter().map(|tier| (tier.layer(), tier.held(512))).collect();
+        let experts = self.weights.shape.experts;
+        let held: std::collections::HashMap<usize, Vec<bool>> = self.tiers.iter().map(|tier| (tier.layer(), tier.held(experts))).collect();
         for layer in layers {
             let Ok(three) = Self::host_banks(&self.weights, layer) else { continue };
             let ranges: Vec<(usize, usize)> = match held.get(&layer) {
-                Some(held) => crate::banks::untiered_ranges(&three, 512, held),
+                Some(held) => crate::banks::untiered_ranges(&three, experts, held),
                 None => three.iter().filter(|bank| !bank.is_empty()).map(|bank| (bank.as_ptr() as usize, bank.len())).collect(),
             };
             if ranges.is_empty() {
@@ -1036,7 +1039,7 @@ impl Model {
         // (a host tier's layers are made again from the experts they had)
         let job = match &self.tier_chosen {
             Some(chosen) => self.lock_job_reading(&layers, true).map(|job| {
-                job.tiering(std::sync::Arc::new(PinnedMemory { ordinal: self.group.host_ordinal() }), chosen.clone(), 512)
+                job.tiering(std::sync::Arc::new(PinnedMemory { ordinal: self.group.host_ordinal() }), chosen.clone(), self.weights.shape.experts)
             }),
             None => self.lock_job(&layers),
         };
