@@ -636,6 +636,15 @@ inline void add_weighted512(float* out, const float* values, float weight, size_
 }
 
 // AVX2: the same sixteen values as two halves of eight.
+// Eight Q6_K codes minus 32 from eight low-nibble bytes and eight high-bit bytes at their shifts (Block<14>'s values8x2). A function of its
+// own: GCC gives a lambda in values8x2 none of its target's instructions.
+SD_TARGET("avx2")
+inline __m256i q6_codes8(__m128i low, __m128i high, __m256i low_shift, __m256i high_shift) {
+    const __m256i fifteen = _mm256_set1_epi32(15), three = _mm256_set1_epi32(3), bias = _mm256_set1_epi32(32);
+    return _mm256_sub_epi32(_mm256_or_si256(_mm256_and_si256(_mm256_srlv_epi32(_mm256_cvtepu8_epi32(low), low_shift), fifteen),
+                                            _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(_mm256_cvtepu8_epi32(high), high_shift), three), 4)),
+                            bias);
+}
 struct Halves { __m256 low, high; };
 // Eight sign bits as a vector to xor: a table's load against a broadcast, a shift and a mask.
 struct Flips {
@@ -714,15 +723,9 @@ inline Halves values8x2(const Block<kind>& block, unsigned c, const float* table
         const __m128i low = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block.low(c)));
         const __m128i high = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block.high(c)));
         const __m256i low_shift = _mm256_set1_epi32(block.low_shift(c)), high_shift = _mm256_set1_epi32(block.high_shift(c));
-        const __m256i fifteen = _mm256_set1_epi32(15), three = _mm256_set1_epi32(3), bias = _mm256_set1_epi32(32);
-        const auto codes = [&](__m128i l, __m128i h) {
-            return _mm256_sub_epi32(_mm256_or_si256(_mm256_and_si256(_mm256_srlv_epi32(_mm256_cvtepu8_epi32(l), low_shift), fifteen),
-                                                    _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(_mm256_cvtepu8_epi32(h), high_shift), three), 4)),
-                                    bias);
-        };
         const __m256 scale = _mm256_set1_ps(block.scale(c));
-        return {_mm256_mul_ps(scale, _mm256_cvtepi32_ps(codes(low, high))),
-                _mm256_mul_ps(scale, _mm256_cvtepi32_ps(codes(_mm_srli_si128(low, 8), _mm_srli_si128(high, 8))))};
+        return {_mm256_mul_ps(scale, _mm256_cvtepi32_ps(q6_codes8(low, high, low_shift, high_shift))),
+                _mm256_mul_ps(scale, _mm256_cvtepi32_ps(q6_codes8(_mm_srli_si128(low, 8), _mm_srli_si128(high, 8), low_shift, high_shift)))};
     } else if constexpr (B::grid == -4) {
         const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block.b + 6));
         const __m256i shift = _mm256_set1_epi32(4 * int(c)), fifteen = _mm256_set1_epi32(15), one = _mm256_set1_epi32(1);
