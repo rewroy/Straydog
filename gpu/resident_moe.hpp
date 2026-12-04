@@ -1557,8 +1557,18 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
     }
 #if defined(__HIPCC__)
     const int down_kind = plan.weights[2].kind;
+    // (Q5_K's units load as 16-byte words (GemvQ8<13>): a held expert's down rows must start 16-byte aligned, as resident_expert_pairs_kq8's)
+    bool down_aligned = down_kind != 13;
+    if (!down_aligned)
+        for (size_t e = 0; e < experts; ++e) {
+            const Matrix& m = plan.weights[e * 3 + 2];
+            if (m.data) {
+                down_aligned = reinterpret_cast<uintptr_t>(m.data) % 16 == 0 && m.row_bytes % 16 == 0;
+                break;
+            }
+        }
     const bool down_q8 = together && d.rdna4 && d.q8_wide && expert_down_q8_enabled() &&
-        !plan.mapped[2] && (down_kind == 20 || down_kind == 42 || ((down_kind == 13 || down_kind == 14) && F % 256 == 0)) &&
+        !plan.mapped[2] && (down_kind == 20 || down_kind == 42 || ((down_kind == 13 || down_kind == 14) && F % 256 == 0)) && down_aligned &&
         plan.weights[2].rows == H && plan.weights[2].cols == F &&
         plan.weights[experts * 3 + 2].kind == 8 && plan.weights[experts * 3 + 2].rows == H &&
         (plan.weights[experts * 3 + 2].cols == F / 2 || plan.weights[experts * 3 + 2].cols == F);
