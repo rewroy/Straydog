@@ -504,6 +504,107 @@ template<> struct MoeUnit<-1> {
     }
 };
 
+// The K-quants a launch's matrices all share (a Q4_K, Q5_K or Q6_K gate and up, or down): MoeUnit<-1>'s values, the same arithmetic,
+// from the half's code bytes loaded with the unit (a unit ahead of its WMMA, as the other formats are) instead of 8 bytes for each eight
+// values inside the WMMA loop. Qwen4-35B-A3B UD-Q4_K_XL's experts are these: 24% of an R9700's 16K prefill was MoeUnit<-1>'s GEMMs.
+template<> struct MoeUnit<12> {   // Q4_K: a half is 64 code bytes, with d, dmin and the half's four scales and minimums
+    static constexpr int span = 256, table_words = 0;
+    uint32_t qs[16], d, scales, minimums;
+    __device__ static void stage(uint32_t*) {}
+    __device__ void load(const uint8_t* row, int, size_t unit, unsigned h) {
+        const uint8_t* b = row + unit * 144;
+        const moe_word4 head = moe_u128(b);
+        d = head[0];
+        scales = h ? (head[3] & 0x0f0f0f0fu) | ((head[1] >> 2) & 0x30303030u) : head[1] & 0x3f3f3f3fu;
+        minimums = h ? ((head[3] >> 4) & 0x0f0f0f0fu) | ((head[2] >> 2) & 0x30303030u) : head[2] & 0x3f3f3f3fu;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const moe_word4 q = moe_u128(b + 16 + 64 * h + 16 * i);
+            for (int j = 0; j < 4; ++j) qs[4 * i + j] = q[j];
+        }
+    }
+    __device__ void decode(int p, const uint32_t*, uint32_t (&out)[4]) const {
+        const int w = 8 * (p / 8) + 2 * (p % 4);
+        const float ds = gemv_half(d) * float((scales >> (8 * (p / 4))) & 255);
+        const float dm = gemv_half(d >> 16) * float((minimums >> (8 * (p / 4))) & 255);
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned code = (qs[w + j / 4] >> (8 * (j % 4) + 4 * ((p / 4) % 2))) & 15;
+            v[j] = ds * float(code) - dm;
+        }
+        moe_store8(v, out);
+    }
+};
+template<> struct MoeUnit<13> {   // Q5_K: Q4_K's half and its fifth bits, the half's four of each of the 32 high bytes
+    static constexpr int span = 256, table_words = 0;
+    uint32_t qs[16], high[4], d, scales, minimums;   // high[k]: bytes 8k..8k+3's bits as low nibbles, 8k+4..8k+7's as high
+    __device__ static void stage(uint32_t*) {}
+    __device__ void load(const uint8_t* row, int, size_t unit, unsigned h) {
+        const uint8_t* b = row + unit * 176;
+        const moe_word4 head = moe_u128(b);
+        d = head[0];
+        scales = h ? (head[3] & 0x0f0f0f0fu) | ((head[1] >> 2) & 0x30303030u) : head[1] & 0x3f3f3f3fu;
+        minimums = h ? ((head[3] >> 4) & 0x0f0f0f0fu) | ((head[2] >> 2) & 0x30303030u) : head[2] & 0x3f3f3f3fu;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const moe_word4 q = moe_u128(b + 48 + 64 * h + 16 * i);
+            for (int j = 0; j < 4; ++j) qs[4 * i + j] = q[j];
+        }
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const moe_word4 q = moe_u128(b + 16 + 16 * i);
+            high[2 * i] = ((q[0] >> (4 * h)) & 0x0f0f0f0fu) | (((q[1] >> (4 * h)) & 0x0f0f0f0fu) << 4);
+            high[2 * i + 1] = ((q[2] >> (4 * h)) & 0x0f0f0f0fu) | (((q[3] >> (4 * h)) & 0x0f0f0f0fu) << 4);
+        }
+    }
+    __device__ void decode(int p, const uint32_t*, uint32_t (&out)[4]) const {
+        const int w = 8 * (p / 8) + 2 * (p % 4);
+        const float ds = gemv_half(d) * float((scales >> (8 * (p / 4))) & 255);
+        const float dm = gemv_half(d >> 16) * float((minimums >> (8 * (p / 4))) & 255);
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            unsigned code = (qs[w + j / 4] >> (8 * (j % 4) + 4 * ((p / 4) % 2))) & 15;
+            code |= ((high[p % 4] >> (8 * (j % 4) + 4 * (j / 4) + p / 4)) & 1) << 4;
+            v[j] = ds * float(code) - dm;
+        }
+        moe_store8(v, out);
+    }
+};
+template<> struct MoeUnit<14> {   // Q6_K: a half is 64 low and 32 high code bytes and eight signed scales
+    static constexpr int span = 256, table_words = 0;
+    uint32_t low[16], high[8], scales[2], d;
+    __device__ static void stage(uint32_t*) {}
+    __device__ void load(const uint8_t* row, int, size_t unit, unsigned h) {
+        const uint8_t* b = row + unit * 210;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const moe_word4 q = moe_u128(b + 64 * h + 16 * i);
+            for (int j = 0; j < 4; ++j) low[4 * i + j] = q[j];
+        }
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const moe_word4 q = moe_u128(b + 128 + 32 * h + 16 * i);
+            for (int j = 0; j < 4; ++j) high[4 * i + j] = q[j];
+        }
+        const uint2 s = moe_u64(b + 192 + 8 * h);
+        scales[0] = s.x; scales[1] = s.y; d = moe_u16(b + 208);
+    }
+    __device__ void decode(int p, const uint32_t*, uint32_t (&out)[4]) const {
+        const int scale = int8_t((scales[p < 8 ? 0 : 1] >> (8 * ((p / 2) % 4))) & 255);
+        const float dd = gemv_half(d);
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned l = (low[2 * (p % 8) + j / 4] >> (8 * (j % 4) + 4 * (p / 8))) & 15;
+            const unsigned hb = (high[2 * (p % 4) + j / 4] >> (8 * (j % 4) + 2 * (p / 4 % 4))) & 3;
+            v[j] = dd * float(scale * (int(l | (hb << 4)) - 32)) + 0.0f;   // exact; zero is +0 as weight<14> compiles
+        }
+        moe_store8(v, out);
+    }
+};
+
 // The block's tile: from the device list (`count`), the routed tiles skip the last `shared` (the
 // shared expert's) and the shared launch takes them; without `count` the grid is the host's list.
 __device__ __forceinline__ bool moe_tile(const MoeTile* tiles, const unsigned* count, unsigned shared, bool tail, MoeTile& tile) {
@@ -780,7 +881,8 @@ __global__ void moe_input_half(size_t values, const float* input, _Float16* outp
 __host__ __device__ constexpr int moe_unit_span(int kind) { return kind == 20 || kind == 8 || kind == 39 ? 64 : kind == 42 ? 128 : 256; }
 __host__ __device__ constexpr int moe_unit_kind(int kind, size_t k) {
     return (kind == 21 || kind == 18 || kind == 22 || kind == 16 || kind == 17 || kind == 29 || kind == 23 || kind == 20 ||
-            kind == 8 || kind == 42 || kind == 19 || kind == 10 || kind == 39) && k % moe_unit_span(kind) == 0 ? kind : 0;
+            kind == 8 || kind == 42 || kind == 19 || kind == 10 || kind == 39 || kind == 12 || kind == 13 || kind == 14) &&
+           k % moe_unit_span(kind) == 0 ? kind : 0;
 }
 struct MoeKinds { int gate, up, down; };
 // Gate/up then down over a tile list of `listed` tiles (`count` on the device, which the grids'
@@ -801,7 +903,7 @@ inline int moe_down_unit(int down, MoeShape shape) {
     const bool k_quant = down == 12 || down == 13 || down == 14 || down == 23;
     return moe_unit_kind(down, shape.ffn) ? down : k_quant && shape.ffn % 256 == 0 ? -1 : 0;
 }
-#define SD_MOE_UNITS(X) X(21) X(18) X(22) X(16) X(17) X(29) X(19) X(10) X(23) X(20) X(8) X(39) X(42) X(-1) X(0)
+#define SD_MOE_UNITS(X) X(21) X(18) X(22) X(16) X(17) X(29) X(19) X(10) X(23) X(20) X(8) X(39) X(42) X(12) X(13) X(14) X(-1) X(0)
 // H, F, K: as moe_gate_up_wmma's (a caller with one fixed shape passes it).
 template<int H = 0, int F = 0, int K = 0, bool allow_soa = false>
 inline void moe_expert_launch(hipStream_t stream, MoeKinds routed, MoeKinds common, const MoeGroup* groups, const MoeTile* tiles,
