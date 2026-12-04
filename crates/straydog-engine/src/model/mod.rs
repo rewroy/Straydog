@@ -89,7 +89,6 @@ const DRAWN_DRAFT_CUT: f32 = 0.3;
 /// characters: every token of the served cases' replies) and the rows of the tokens past them that the sequence has held (a
 /// Japanese text's words: 97-99.6% of its tokens with the text before it, 82% without). A draft step's head reads 40% of the
 /// rows: a pass 0.6 ms shorter, the same drafts on the served cases. Verification reads the whole head.
-/// `STRAYDOG_DRAFT_VOCABULARY=0` drafts over the whole head.
 const DRAFT_ROWS: u64 = 100_000;
 /// Tokens past DRAFT_ROWS a draft's vocabulary holds at most (sd_draft_vocabulary's space).
 const DRAFT_EXTRAS: usize = 16384;
