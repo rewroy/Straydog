@@ -214,6 +214,97 @@ gdn_tokens_head(size_t head, const float* state_in, const float* history_in, flo
         #pragma unroll
         for (unsigned key = 0; key < 64; ++key) snapshot[4 * C + (head * 128 + first + key) * 128 + t] = memory[key];
     }
+#if defined(__HIPCC__)
+    // A sum of 128 threads' values is the tree's of the loop below (t += t + 64, then + 32, ... + 1) with two barriers for its seven: the
+    // first level across the block's shared memory, the second into wave 0 from wave 1's, and the last five within wave 0, lane to lane.
+    // The query's and the key's sums go side by side, and the high half's result into the second row of sums, which nothing reads by
+    // then: ten barriers a token for thirty-three, the same values.
+    __shared__ float query[128], keys[128], sums[2][128], high[128], scalars[5];
+    const bool head_wave = threadIdx.x < 32;
+    for (size_t token = 0; token < tokens; ++token) {
+        const float* p = projections + token * stride;
+        float values[3] = {};
+        if (low) {
+            #pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                const size_t column = columns[c];
+                const float a = window[c][1], b = window[c][2], e = window[c][3], f = p[column];
+                window[c][0] = a; window[c][1] = b; window[c][2] = e; window[c][3] = f;
+                float value = a * coefficients[column * 4] + b * coefficients[column * 4 + 1];
+                value += e * coefficients[column * 4 + 2]; value += f * coefficients[column * 4 + 3];
+                value *= hc_sigmoid(value);
+                values[c] = value;
+            }
+            sums[0][t] = values[0] * values[0];
+            sums[1][t] = values[1] * values[1];
+        }
+        __syncthreads();
+        float folded[2] = {};
+        if (low && t < 64) {
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                sums[c][t] += sums[c][t + 64];
+                folded[c] = sums[c][t];
+            }
+        }
+        __syncthreads();
+        if (head_wave) {
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                float total = folded[c] + sums[c][t + 32];
+                #pragma unroll
+                for (unsigned width = 16; width; width /= 2) total += __shfl_down(total, width, 32);
+                if (threadIdx.x == 0) scalars[2 + c] = total;
+            }
+            if (threadIdx.x == 0) {
+                const float raw = p[H::alpha + head] + bias[head];
+                const float softplus = fmaxf(raw, 0.0f) + log1pf(expf(-fabsf(raw)));
+                scalars[0] = expf(decay[head] * softplus);
+                scalars[1] = hc_sigmoid(p[H::beta + head]);
+            }
+        }
+        __syncthreads();
+        if (low) {
+            query[t] = values[0] / sqrtf(scalars[2] + 1e-6f) / sqrtf(128.0f);
+            keys[t] = values[1] / sqrtf(scalars[3] + 1e-6f);
+        }
+        __syncthreads();
+        const float factor = scalars[0], beta = scalars[1];
+        float prediction = 0;
+        #pragma unroll
+        for (unsigned key = 0; key < 64; ++key) prediction += (memory[key] * factor) * keys[first + key];
+        if (!low) high[t] = prediction;
+        __syncthreads();
+        if (low) high[t] = (values[2] - (prediction + high[t])) * beta;
+        __syncthreads();
+        const float correction = high[t];
+        float result = 0;
+        #pragma unroll
+        for (unsigned key = 0; key < 64; ++key) {
+            memory[key] = memory[key] * factor + keys[first + key] * correction;
+            result += memory[key] * query[first + key];
+        }
+        if (!low) sums[1][t] = result;
+        __syncthreads();
+        if (low) { result += sums[1][t]; sums[0][t] = result * result; }
+        __syncthreads();
+        float fold = 0;
+        if (low && t < 64) {
+            sums[0][t] += sums[0][t + 64];
+            fold = sums[0][t];
+        }
+        __syncthreads();
+        if (head_wave) {
+            float total = fold + sums[0][t + 32];
+            #pragma unroll
+            for (unsigned width = 16; width; width /= 2) total += __shfl_down(total, width, 32);
+            if (threadIdx.x == 0) scalars[4] = total;
+        }
+        __syncthreads();
+        const size_t index = head * 128 + t;
+        if (low && output) output[token * H::gate + index] = result / sqrtf(scalars[4] / 128.0f + 1e-6f) * norm[t] * hc_sigmoid(p[C + index]);
+    }
+#else
     __shared__ float query[128], keys[128], sums[128], high[128], scalars[2];
     for (size_t token = 0; token < tokens; ++token) {
         const float* p = projections + token * stride;
@@ -276,6 +367,7 @@ gdn_tokens_head(size_t head, const float* state_in, const float* history_in, flo
         if (low && output) output[token * H::gate + index] = result / sqrtf(sums[0] / 128.0f + 1e-6f) * norm[t] * hc_sigmoid(p[C + index]);
         __syncthreads();
     }
+#endif
     #pragma unroll
     for (unsigned key = 0; key < 64; ++key) state[(head * 128 + first + key) * 128 + t] = memory[key];
     if (low)
