@@ -1438,7 +1438,8 @@ void mtp_prologue_device(Device& d, void* const* pointers, const int* kinds, siz
         float* projected = d.output;   // steps x 4 x hidden streams, then steps x hidden embeddings
         if (rows_exact) {
             gemv(d, &fe, 1, ne, projected + steps * S, steps, H, H);
-            for (size_t b = 0; b < steps; ++b) gemv(d, &fh, 1, nh + b * S, projected + b * S, 4, H, H);
+            // (the four streams of two rows a launch, the matrix read once for them: a vector's dots are the same in a launch of eight)
+            for (size_t b = 0; b < steps; b += 2) gemv(d, &fh, 1, nh + b * S, projected + b * S, 4 * std::min<size_t>(2, steps - b), H, H);
         } else {   // prompt rows: drafter numerics never change verified tokens
             Matrix descriptors[max_batch]{};
             hc_project(d, fe, steps, ne, projected + steps * S, descriptors);
