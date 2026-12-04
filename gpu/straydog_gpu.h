@@ -79,6 +79,8 @@ int sd_host_free(int ordinal, void* pointer);
 int sd_test_refuse_host(uint64_t count);
 /* Tests: a matrix expanded to FP16 as a GEMM takes it, or (generic) through the generic expansion; waited for. */
 int sd_test_expand(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols, void* output, int generic);
+/* Tests: a matrix (Q8_0, Q4_K, Q5_K or Q6_K) expanded to FP16 as a prompt batch's expert GEMMs decode it (CUDA); waited for. */
+int sd_test_expert_expand(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols, void* output);
 /* Development (tests/stream_fault_gpu.rs): the `count`-th streamed chunk of a prompt batch's layers from now fails (after its GEMMs are queued, its
    experts' table entries pointing at its buffer), once; 0 ends it. The answer is the count that was left of the one before (0: it fired). */
 int sd_test_fail_streamed(uint64_t count);

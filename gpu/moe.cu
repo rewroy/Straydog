@@ -210,4 +210,29 @@ int sd_op_half_values(void* handle, const float* input, uint64_t values, void* o
 #endif
     SD_OP_END
 }
+
+// Tests: `rows` x `cols` of `weights` (Q8_0, Q4_K, Q5_K or Q6_K) to FP16 into `output` as a prompt batch's expert GEMMs decode them,
+// sixteen values a thread (moe_store16; CUDA); waited for.
+int sd_test_expert_expand(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols, void* output) {
+    SD_OP_BEGIN
+#if defined(__HIPCC__)
+    (void)value; (void)weights; (void)kind; (void)rows; (void)cols; (void)output;
+    throw std::runtime_error("the expert GEMMs' sixteen-value decode is CUDA's");
+#else
+    if (!weights || !output || !rows || !cols || cols % 16 || (kind != 8 && kind != 12 && kind != 13 && kind != 14))
+        throw std::runtime_error("invalid expert expansion test");
+    const Matrix matrix{static_cast<const uint8_t*>(weights), matrix_row_bytes(kind, size_t(cols)), size_t(rows), size_t(cols), 0, 0, 0, kind};
+    const unsigned blocks = unsigned(std::min<uint64_t>((rows * cols / 16 + 255) / 256, 4096));
+    __half* out = static_cast<__half*>(output);
+    switch (kind) {
+        case 8: moe_test_expand<8><<<blocks, 256, 0, value.stream>>>(matrix, out); break;
+        case 12: moe_test_expand<12><<<blocks, 256, 0, value.stream>>>(matrix, out); break;
+        case 13: moe_test_expand<13><<<blocks, 256, 0, value.stream>>>(matrix, out); break;
+        default: moe_test_expand<14><<<blocks, 256, 0, value.stream>>>(matrix, out); break;
+    }
+    check(hipGetLastError());
+    check(hipStreamSynchronize(value.stream));
+#endif
+    SD_OP_END
+}
 } // extern C

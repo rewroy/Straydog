@@ -243,6 +243,13 @@ impl Backend {
         check(unsafe { ffi::sd_test_expand(self.handle(), weights.pointer.cast(), kind as i32, rows, cols, output.pointer, i32::from(generic)) })
     }
 
+    /// Tests: `rows` x `cols` of `weights` (Q8_0, Q4_K, Q5_K or Q6_K) expanded to FP16 into `output` as a prompt batch's expert GEMMs decode
+    /// them (CUDA); waited for.
+    pub fn test_expert_expand(&mut self, weights: &Buffer, kind: u32, rows: u64, cols: u64, output: &Buffer) -> Result<()> {
+        // SAFETY: a live handle; the buffers are this device's, `output` sized by the caller (the expansion is checked by its test).
+        check(unsafe { ffi::sd_test_expert_expand(self.handle(), weights.pointer.cast(), kind as i32, rows, cols, output.pointer) })
+    }
+
     pub fn release_buffer(&mut self, buffer: Buffer) -> Result<()> {
         // SAFETY: a live handle; the library refuses pointers it did not allocate.
         check(unsafe { ffi::sd_release(self.handle(), buffer.pointer) })

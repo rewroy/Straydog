@@ -81,11 +81,24 @@ __device__ __forceinline__ void moe_values16(const Matrix& m, size_t row, size_t
     #undef SD_DECODE
 }
 
-// moe_values16 for a format known when compiling (one of moe_cuda_mode's): the IQ formats decode
+// Sixteen bytes at `p` as four little-endian words: one 16-byte load where `p` is 16-byte aligned (a Q4_K or Q5_K block's codes: its rows
+// and blocks are multiples of 16 bytes), byte loads elsewhere (Q6_K's 210-byte blocks start at any even address).
+__device__ __forceinline__ void moe_bytes16(const uint8_t* p, uint32_t (&words)[4]) {
+    if ((reinterpret_cast<uintptr_t>(p) & 15) == 0) {
+        const uint4 v = *reinterpret_cast<const uint4*>(p);
+        words[0] = v.x; words[1] = v.y; words[2] = v.z; words[3] = v.w;
+        return;
+    }
+    #pragma unroll
+    for (int w = 0; w < 4; ++w)
+        words[w] = uint32_t(p[4 * w]) | (uint32_t(p[4 * w + 1]) << 8) | (uint32_t(p[4 * w + 2]) << 16) | (uint32_t(p[4 * w + 3]) << 24);
+}
+
+// moe_values16 for a format known when compiling (one of moe_cuda_gate_mode's): the IQ formats decode
 // their two eight-value groups as iq_decode8 does, IQ4_NL reads its block's scale once and takes the
-// sixteen nibbles of one half of the block (k0 is a multiple of 16), and the rest go through
-// weight<Format>. The values are the ones moe_values16 forms, without its switch on the kind for
-// every sixteen.
+// sixteen nibbles of one half of the block (k0 is a multiple of 16), the K-quants read their group's
+// header once and their code bytes sixteen at a time, and the rest go through weight<Format>. The values
+// are the ones moe_values16 forms, without its switch on the kind for every sixteen.
 template<int Format>
 __device__ __forceinline__ void moe_values16_of(const uint8_t* data, size_t k0, float (&values)[16]) {
     if constexpr (Format == 16 || Format == 17 || Format == 18 || Format == 19 || Format == 21 || Format == 22 || Format == 29) {
@@ -133,6 +146,41 @@ __device__ __forceinline__ void moe_values16_of(const uint8_t* data, size_t k0, 
         const int8_t* q = reinterpret_cast<const int8_t*>(b + 2) + k0 % 32;
         #pragma unroll
         for (int i = 0; i < 16; ++i) values[i] = d * int(q[i]);
+    } else if constexpr (Format == 12 || Format == 13) {
+        // Q4_K, Q5_K (Qwen4-35B-A3B's routed experts): the sixteen values lie in one 32-value group, whose scale and minimum are formed
+        // once, and their code bytes (Q5_K's fifth bits too) come in one 16-byte load, where weight<Format> read the block's header and
+        // a code byte for every value; each value is weight<Format>'s expression, d * scale * code - dmin * minimum.
+        const uint8_t* b = data + (k0 / 256) * (Format == 13 ? 176 : 144);
+        const unsigned i = unsigned(k0 % 256), group = i / 32, shift = (group % 2) * 4;
+        const uint8_t* scales = b + 4;
+        const unsigned scale = group < 4 ? scales[group] & 63 : (scales[8 + group - 4] & 15) | ((scales[group - 4] >> 2) & 48);
+        const unsigned minimum = group < 4 ? scales[4 + group] & 63 : (scales[8 + group - 4] >> 4) | ((scales[group] >> 2) & 48);
+        const float d = half_at(b), dmin = half_at(b + 2);
+        uint32_t codes[4], fifth[4] = {};
+        moe_bytes16(b + (Format == 13 ? 48 : 16) + (group / 2) * 32 + i % 32, codes);
+        if constexpr (Format == 13) moe_bytes16(b + 16 + i % 32, fifth);
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            unsigned code = (codes[j / 4] >> (8 * (j % 4) + shift)) & 15;
+            if constexpr (Format == 13) code |= ((fifth[j / 4] >> (8 * (j % 4) + group)) & 1) << 4;
+            values[j] = d * scale * code - dmin * minimum;
+        }
+    } else if constexpr (Format == 14) {
+        // Q6_K: the sixteen values share their low and high code bytes' shifts and one scale; the bytes come sixteen at a time and the
+        // scale and d once, each value weight<14>'s expression, d * scale * (code - 32).
+        const uint8_t* b = data + (k0 / 256) * 210;
+        const unsigned i = unsigned(k0 % 256), low_shift = (i % 128 / 64) * 4, high_shift = (i / 32 % 4) * 2;
+        uint32_t low[4], high[4];
+        moe_bytes16(b + (i / 128) * 64 + i % 64, low);
+        moe_bytes16(b + 128 + (i / 128) * 32 + i % 32, high);
+        const int scale = reinterpret_cast<const int8_t*>(b + 192)[i / 16];
+        const float d = half_at(b + 208);
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const unsigned l = (low[j / 4] >> (8 * (j % 4) + low_shift)) & 15;
+            const unsigned h = (high[j / 4] >> (8 * (j % 4) + high_shift)) & 3;
+            values[j] = d * scale * (int(l | (h << 4)) - 32);
+        }
     } else {
         #pragma unroll
         for (int i = 0; i < 16; ++i) values[i] = weight<Format>(data, k0 + i);
@@ -448,6 +496,16 @@ __device__ __forceinline__ void moe_store16(const Matrix& m, size_t row, size_t 
     // decoding a row otherwise contend for the same banks across rows.
     reinterpret_cast<uint4*>(out)[0] = make_uint4(words[0], words[1], words[2], words[3]);
     reinterpret_cast<uint4*>(out)[1] = make_uint4(words[4], words[5], words[6], words[7]);
+}
+
+// Tests (sd_test_expert_expand): a matrix to FP16 as the prompt batches' expert GEMMs decode it, sixteen values a thread.
+template<int Mode>
+__global__ void moe_test_expand(Matrix m, __half* out) {
+    const size_t units = m.rows * (m.cols / 16);
+    for (size_t unit = size_t(blockIdx.x) * blockDim.x + threadIdx.x; unit < units; unit += size_t(gridDim.x) * blockDim.x) {
+        const size_t row = unit / (m.cols / 16), k0 = unit % (m.cols / 16) * 16;
+        moe_store16<Mode>(m, row, k0, out + row * m.cols + k0);
+    }
 }
 
 // One block: 32 (Q2) or 64 (generic) routed rows x 64 gate/up product columns. Mode: moe_cuda_gate_mode of
