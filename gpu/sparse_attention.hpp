@@ -400,6 +400,126 @@ __global__ void __launch_bounds__(threads) qsa_select_rows(const float* scores, 
     for (size_t i = t; complete * 4 + i <= position; i += threads) indices[head + i] = float(complete * 4 + i);
     if (t == 0) packed[index_start + steps * selected + token] = float(head + position + 1 - complete * 4);
 }
+#if defined(__HIPCC__)
+// qsa_select_rows' selection of a decode or verification pass's rows (at most qsa_split_rows) over qsa_split_slices workgroups a row:
+// one workgroup a row took 37 us of an R9700 at a 30K-token context (7,500 blocks), on one CU while the rest of the GPU waited. A row
+// past qsa_split_from blocks is cut into slices of consecutive blocks; each radix pass's counts are summed over the slices in device
+// memory, every slice waits for the others on the device (qsa_split_wait) and then reads the same sums, so each finds the threshold and
+// the count of its equals that qsa_select_rows finds; the slices' counts of greater and equal blocks, summed over the slices before
+// each, place its selected blocks where qsa_select_rows places them (block order, the earliest equals taken). A shorter row is one
+// slice. The work (qsa_split_row_words a row: the four passes' counts, the waits, the slices' counts, the slices done) is zeroed at the
+// device's creation and by the last slice of each row.
+constexpr unsigned qsa_split_slices = 16, qsa_split_values = 16;
+constexpr size_t qsa_split_rows = 8, qsa_split_from = 2048;
+constexpr size_t qsa_split_row_words = 4 * 256 + 8 + 2 * qsa_split_slices;
+constexpr size_t qsa_split_bytes = qsa_split_rows * qsa_split_row_words * 4;
+static_assert(size_t(qsa_split_slices) * qsa_split_values * 256 >= 262144 / 4, "a slice's blocks fit its threads' registers at the longest context");
+__device__ inline void qsa_split_wait(uint32_t* count, uint32_t slices) {
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        atomicAdd(count, 1u);
+        while (__hip_atomic_load(count, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < slices) __builtin_amdgcn_s_sleep(1);
+    }
+    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+}
+template<class H>
+__global__ void __launch_bounds__(256) qsa_select_split(const float* scores, size_t pool, size_t steps, size_t selected, float* packed,
+                                                        const uint32_t* dynamic_position, uint32_t* work) { SD_KERNEL_ACQUIRE;
+    const size_t token = blockIdx.y, position = size_t(*dynamic_position) + token, complete = (position + 1) / 4;
+    const unsigned t = threadIdx.x, slice = blockIdx.x;
+    const size_t index_start = steps * H::packed;
+    float* indices = packed + index_start + token * selected;
+    if (complete <= 512) {
+        if (slice == 0) {
+            for (size_t i = t; i <= position; i += 256) indices[i] = float(i);
+            if (t == 0) packed[index_start + steps * selected + token] = float(position + 1);
+        }
+        return;
+    }
+    const unsigned slices = complete > qsa_split_from ? qsa_split_slices : 1;
+    if (slice >= slices) return;
+    uint32_t* row_work = work + token * qsa_split_row_words;
+    uint32_t* sums = row_work;                 // the four passes' 256 counts
+    uint32_t* waits = row_work + 4 * 256;      // the five waits, then the slices done
+    uint32_t* counts = waits + 8;              // a slice's greater and equal blocks
+    const size_t first = complete * slice / slices, last = complete * (slice + 1) / slices;
+    const float* row = scores + token * pool;
+    uint32_t values[qsa_split_values];
+    #pragma unroll
+    for (unsigned i = 0; i < qsa_split_values; ++i) {
+        const size_t block = first + size_t(i) * 256 + t;
+        values[i] = block < last ? __float_as_uint(row[block]) : 0u;
+    }
+    const unsigned runs = unsigned((last - first + 255) / 256);
+    __shared__ uint32_t local[256];
+    __shared__ unsigned partial[8], threshold, remaining;
+    __shared__ bool final_slice;
+    if (t == 0) { threshold = 0; remaining = 512; }
+    unsigned mask = 0;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - 8 * pass;
+        local[t] = 0;
+        __syncthreads();
+        const unsigned prefix = threshold, wanted = remaining;
+        #pragma unroll
+        for (unsigned i = 0; i < qsa_split_values; ++i)
+            if (i < runs && first + size_t(i) * 256 + t < last && (values[i] & mask) == prefix) atomicAdd(&local[(values[i] >> shift) & 255], 1u);
+        __syncthreads();
+        if (local[t]) atomicAdd(&sums[pass * 256 + t], local[t]);
+        qsa_split_wait(waits + pass, slices);
+        const unsigned bucket = 255 - t, total = sums[pass * 256 + bucket];
+        unsigned sum = 0;
+        const unsigned at_least = qsa_rows_scan<8>(total, partial, sum) + total;   // blocks in buckets >= bucket, every slice's
+        if (at_least >= wanted && at_least - total < wanted) {
+            threshold = prefix | (bucket << shift); remaining = wanted - (at_least - total);
+        }
+        mask |= 255u << shift;
+        __syncthreads();
+    }
+    const unsigned prefix = threshold, wanted = remaining;
+    unsigned greater = 0, equal = 0;
+    #pragma unroll
+    for (unsigned i = 0; i < qsa_split_values; ++i) {
+        const bool valid = i < runs && first + size_t(i) * 256 + t < last;
+        greater += valid && values[i] > prefix; equal += valid && values[i] == prefix;
+    }
+    unsigned greater_slice = 0, equal_slice = 0;
+    qsa_rows_scan<8>(greater, partial, greater_slice);
+    qsa_rows_scan<8>(equal, partial, equal_slice);
+    if (t == 0) { counts[2 * slice] = greater_slice; counts[2 * slice + 1] = equal_slice; }
+    qsa_split_wait(waits + 4, slices);
+    unsigned greater_run = 0, equal_run = 0;
+    for (unsigned s = 0; s < slice; ++s) { greater_run += counts[2 * s]; equal_run += counts[2 * s + 1]; }
+    // (this slice's blocks in block order: run i, then thread)
+    #pragma unroll
+    for (unsigned i = 0; i < qsa_split_values; ++i) {
+        if (i >= runs) break;
+        const size_t block = first + size_t(i) * 256 + t;
+        const bool valid = block < last, above = valid && values[i] > prefix, same = valid && values[i] == prefix;
+        unsigned above_run = 0, same_run = 0;
+        const unsigned above_before = qsa_rows_scan<8>(above, partial, above_run), same_before = qsa_rows_scan<8>(same, partial, same_run);
+        const unsigned equal_seen = equal_run + same_before;
+        if (above || (same && equal_seen < wanted)) {
+            const size_t out = size_t(greater_run + above_before + std::min(equal_seen, wanted)) * 4;
+            #pragma unroll
+            for (size_t tap = 0; tap < 4; ++tap) indices[out + tap] = float(block * 4 + tap);
+        }
+        greater_run += above_run; equal_run += same_run;
+    }
+    if (slice == 0) {
+        const size_t head = 512 * 4;
+        for (size_t i = t; complete * 4 + i <= position; i += 256) indices[head + i] = float(complete * 4 + i);
+        if (t == 0) packed[index_start + steps * selected + token] = float(head + position + 1 - complete * 4);
+    }
+    __syncthreads();
+    if (t == 0) final_slice = atomicAdd(waits + 5, 1u) == slices - 1;
+    __syncthreads();
+    if (final_slice)
+        for (size_t i = t; i < qsa_split_row_words; i += 256) row_work[i] = 0;
+}
+#endif
 // The exact scores and selection of a prefill chunk (of the rows `only` flags, when it is given; its flag of row 256 says whether
 // any is). Rows of up to 6144 blocks select fastest with qsa_select's rereads; longer ones in registers, 256 threads while a row fits them.
 template<class H>
