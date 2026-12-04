@@ -989,8 +989,10 @@ pub(crate) mod tests {
         let (_, verdict) = fit_at_best_context(&entry("Q2_0"), &tiny);
         let Fit::TooLittleVram { needs, has } = verdict else { panic!("{verdict:?}") };
         assert!(needs > has && has == 4 << 30);
+        // (4 GiB still holds Qwen4-35B-A3B's dense weights on Linux, where the margin is smaller: nothing runs on 2 GiB)
+        let tinier = machine(1, 2 << 30, 64 << 30);
         let entries = pinned_entries();
-        let fits: Vec<Fit> = entries.iter().map(|entry| fit_at_best_context(entry, &tiny).1).collect();
+        let fits: Vec<Fit> = entries.iter().map(|entry| fit_at_best_context(entry, &tinier).1).collect();
         assert_eq!(recommend(&entries, &fits), None);
     }
 
