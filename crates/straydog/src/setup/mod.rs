@@ -487,6 +487,8 @@ fn listing(entries: &[Entry], machine: &Machine) -> serde_json::Value {
                 "purpose": sidecar.purpose,
                 "download_bytes": sidecar.download,
             })).collect::<Vec<_>>(),
+            // (an MTP layer in the model's own GGUF: it drafts with no download, model_draft naming the model's folder)
+            "mtp_in_model": entry.mtp_in_model(),
             "context": context,
             // (the most --ctx-size takes for the model; "context" is what this machine is recommended)
             "context_max": straydog_engine::bundle::context_limit(entry.id).ok(),
