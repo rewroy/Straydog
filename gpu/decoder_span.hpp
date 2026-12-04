@@ -28,6 +28,72 @@ inline bool decoder_linear(const Device& d, size_t layer) {
     return with_qwen_model(d.qwen_model, [&](auto m) { return decoder_linear<decltype(m)>(layer); });
 }
 
+#if !defined(__HIPCC__)
+// A partially resident layer's dense operands read into L2 ahead of it (CUDA). Once a layer's graph has exported its routes and run its
+// resident experts, the GPU waits for the host's CPU experts; the next layer's operands, prefetched into L2 then (evict-last) in the
+// order its kernels read them, up to three quarters of the L2, are read from there where they would come from device memory. A
+// prefetch waits for nothing and changes no value.
+struct L2Ahead { const uint8_t* start[16]; uint32_t lines[16]; uint32_t count; };
+__global__ void __launch_bounds__(256) hybrid_l2_ahead(L2Ahead ahead) {
+    const size_t threads = size_t(gridDim.x) * 256, own = size_t(blockIdx.x) * 256 + threadIdx.x;
+    for (uint32_t r = 0; r < ahead.count; ++r)
+        for (size_t line = own; line < ahead.lines[r]; line += threads)
+#if __CUDA_ARCH__ >= 800
+            asm volatile("prefetch.global.L2::evict_last [%0];" :: "l"(ahead.start[r] + line * 128));
+#else
+            // (an eviction priority needs sm_80)
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(ahead.start[r] + line * 128));
+#endif
+}
+#endif
+// (layer's operands: its HyperConnection's, its attention's or DeltaNet's projections, its second HyperConnection's and its router;
+// nothing on HIP)
+template<class M>
+void hybrid_l2_ahead_launch(Device& d, size_t layer) {
+#if !defined(__HIPCC__)
+    const auto found = d.decoder.find(layer);
+    if (!d.l2_bytes || layer >= M::layers || found == d.decoder.end()) return;
+    const DecoderLayer& plan = found->second;
+    const auto experts = d.resident.find(plan.moe);
+    if (experts == d.resident.end()) return;
+    using L = QwenLayer<M>;
+    constexpr size_t H = M::hidden, S = 4 * M::hidden, R = M::hc_rank;
+    void* const* pointers = plan.pointers.data(); const int* kinds = plan.kinds.data();
+    L2Ahead ahead{};
+    size_t room = d.l2_bytes / 4 * 3;
+    auto add = [&](const void* data, size_t bytes) {
+        if (!data || !bytes || !room || ahead.count == 16) return;
+        bytes = std::min(bytes, room); room -= bytes;
+        const uintptr_t at = reinterpret_cast<uintptr_t>(data), first = at & ~uintptr_t(127);
+        ahead.start[ahead.count] = reinterpret_cast<const uint8_t*>(first);
+        ahead.lines[ahead.count++] = uint32_t((at + bytes - first + 127) / 128);
+    };
+    auto matrix = [&](size_t i, size_t rows, size_t cols) { add(pointers[i], rows * matrix_row_bytes(kinds[i], cols)); };
+    // (a HyperConnection's norm, down and injection rows, then its up rows: hc_decode's order)
+    auto hyperconnection = [&](size_t i) { matrix(i, 1, S); matrix(i + 1, R, S); matrix(i + 3, 4, S); matrix(i + 2, S, R); };
+    const bool linear = decoder_linear<M>(layer);
+    hyperconnection(0);
+    if (linear) {
+        const size_t rows[5] = {L::channels, L::gate, L::value, L::value, H}, cols[5] = {H, H, H, H, L::gate};
+        for (size_t i = 0; i < 5; ++i) matrix(4 + i, rows[i], cols[i]);
+    } else {
+        const size_t rows[6] = {L::query * 512, L::kv * 256, L::kv * 256, 512, 128, H}, cols[6] = {H, H, H, H, H, L::query * 256};
+        for (size_t i = 0; i < 6; ++i) matrix(4 + i, rows[i], cols[i]);
+    }
+    hyperconnection(4 + (linear ? 9 : 10));
+    const ResidentMoe& moe = *experts->second;
+    for (size_t i = 0; i < 2; ++i) {
+        const Matrix& router = moe.weights[(moe.experts + 1) * 3 + i];
+        add(router.data, router.rows * router.row_bytes);
+    }
+    if (!ahead.count) return;
+    hybrid_l2_ahead<<<d.compute_units * 4, 256, 0, d.stream>>>(ahead);
+    check(hipGetLastError());
+#else
+    (void)d; (void)layer;
+#endif
+}
+
 // parts: 2 registers this device's part `part` of a layer split across two GPUs (QwenHeads<M, 2>: its rows of the projections,
 // its columns of the output projection, its heads' states), which needs Device::qwen_parts set (sd_qwen_parts).
 template<class M>
@@ -218,6 +284,7 @@ void hybrid_decode_span(Device& d,size_t begin,size_t end,size_t position,const 
             const bool deferred=hybrid_route_export<M>(d,experts,mixed,1,H+4,hybrid_slot_of(layer));
             hybrid_publish<M>(d,experts,1,finish,hybrid_slot_of(layer),deferred ? mixed : nullptr,H+4);
             hybrid_resident_experts<M>(d,experts,mixed,branch);
+            if (layer+1<end) hybrid_l2_ahead_launch<M>(d,layer+1);
             check(hipGetLastError());
         };
         // Counted before launching: publishing a result nobody awaits is harmless.

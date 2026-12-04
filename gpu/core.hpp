@@ -770,6 +770,7 @@ struct Device {
     uint64_t* gemm_checks = nullptr;   // optional quality-only cast counters, enabled before graphs
     bool rdna4 = false;
     unsigned compute_units = 0;   // the device's CUs (SMs on CUDA)
+    size_t l2_bytes = 0;   // the device's L2 cache (CUDA: a partially resident layer's operands are read into it ahead, hybrid_l2_ahead)
     // A grouped FP16 expert GEMM for prefill exists: RDNA4 WMMA (HIP) or tensor cores (CUDA sm_70+).
     bool expert_prefill = false;
     // Decode work is captured and replayed as graphs: RDNA4 (HIP) and every CUDA device.

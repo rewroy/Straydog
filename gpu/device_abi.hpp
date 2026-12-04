@@ -425,6 +425,7 @@ void* sd_create(int ordinal, uint64_t budget) {
         {
             hipDeviceProp_t units{}; check(hipGetDeviceProperties(&units, ordinal));
             value->compute_units = unsigned(units.multiProcessorCount);
+            value->l2_bytes = size_t(units.l2CacheSize);
         }
         #if defined(__HIPCC__)
         hipDeviceProp_t prop{}; check(hipGetDeviceProperties(&prop,ordinal));
