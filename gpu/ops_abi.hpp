@@ -1644,3 +1644,37 @@ int sd_expert_rows(void* handle, void* const* banks, const int* kinds, uint64_t 
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
+
+// Tests (qsa_select_gpu.rs): `steps` rows of `pool` block scores (row t at position base + t) selected by qsa_select_rows and by the
+// two launches; each one's indices and counts (steps x 2052 floats, then steps) into `reference` and `two_pass`, every float first NaN.
+// HIP only: the two launches are RDNA's.
+int sd_test_qsa_select(void* handle, const float* scores, uint64_t pool, uint64_t steps, uint64_t base, float* reference, float* two_pass) {
+    try {
+#if !defined(__HIPCC__)
+        (void)handle; (void)scores; (void)pool; (void)steps; (void)base; (void)reference; (void)two_pass;
+        throw std::runtime_error("the two-launch selection is HIP's");
+#else
+        auto& d = device(handle);
+        using H = QwenHeads<Qwen4, 2>;
+        constexpr size_t selected = 2052;
+        if (!scores || !reference || !two_pass || !steps || steps > qsa_two_rows || !pool || !d.qsa_hist || (base + steps + 3) / 4 > pool)
+            throw std::runtime_error("invalid selection test");
+        const size_t packed = steps * H::packed + steps * selected + steps;
+        float *rows = nullptr, *out = nullptr; uint32_t* position = nullptr;
+        check(hipMalloc(&rows, steps * pool * 4)); check(hipMalloc(&out, 2 * packed * 4)); check(hipMalloc(&position, 4));
+        check(hipMemcpy(rows, scores, steps * pool * 4, hipMemcpyHostToDevice));
+        const uint32_t at = uint32_t(base);
+        check(hipMemcpy(position, &at, 4, hipMemcpyHostToDevice));
+        check(hipMemset(out, 0xff, 2 * packed * 4));
+        qsa_select_rows<1024, H><<<unsigned(steps), 1024, 0, d.stream>>>(rows, pool, 0, steps, selected, out, position);
+        qsa_select_decode<H>(d, rows, pool, steps, selected, out + packed, position);
+        check(hipGetLastError());
+        check(hipStreamSynchronize(d.stream));
+        const size_t start = steps * H::packed, count = steps * selected + steps;
+        check(hipMemcpy(reference, out + start, count * 4, hipMemcpyDeviceToHost));
+        check(hipMemcpy(two_pass, out + packed + start, count * 4, hipMemcpyDeviceToHost));
+        check(hipFree(rows)); check(hipFree(out)); check(hipFree(position));
+        return 0;
+#endif
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}

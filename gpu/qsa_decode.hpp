@@ -37,7 +37,11 @@ void qsa_decode_attend(Device& d,void* const* pointers,void* kv,void* index,void
     qsa_pool_one<<<1,128,0,d.stream>>>(ik,static_cast<const float*>(pointers[9]),pool,position,rope,blocks,blocks+pool*128);
     qsa_block_scores<<<dim3(unsigned((pool+255)/256),1),256,0,d.stream>>>(iq,blocks,pool,0,1,static_cast<float*>(scratch),position);
     constexpr size_t selected=2052;
+#if defined(__HIPCC__)
+    qsa_select_decode<H>(d,static_cast<float*>(scratch),pool,1,selected,d.input,position);
+#else
     qsa_select_rows<1024,H><<<1,1024,0,d.stream>>>(static_cast<float*>(scratch),pool,0,1,selected,d.input,position);
+#endif
     const KvView view=kv_decode_view(d,kv,context);
     // (a K/V head's 256 values to a block of 256 threads)
     write_attention_kv<H><<<unsigned(H::kv),256,0,d.stream>>>(d.kv_row,static_cast<kv_t*>(kv),context,0,1,d.input,position,value,
@@ -125,7 +129,11 @@ void qsa_decode_attend_rows(Device& d,void* const* pointers,void* kv,void* index
         blocks,blocks+pool*128);
     qsa_block_scores<<<dim3(unsigned((pool+255)/256),unsigned(steps)),256,0,d.stream>>>(projections+queries,blocks,pool,0,steps,
         static_cast<float*>(scratch),positions,stride);
+#if defined(__HIPCC__)
+    qsa_select_decode<H>(d,static_cast<float*>(scratch),pool,steps,selected,d.input,positions);
+#else
     qsa_select_rows<1024,H><<<unsigned(steps),1024,0,d.stream>>>(static_cast<float*>(scratch),pool,0,steps,selected,d.input,positions);
+#endif
     qsa_attention_rows<H>(d,kv,context,steps,selected,d.input,attended,positions,view.mirror,view.mirror_rows,projections,stride);
 }
 // A whole layer's attention operands (M): the query | gate, key, value, index query and index key projections, then the output projection.
@@ -155,3 +163,4 @@ void qsa_decode_device(Device& d,void* const* pointers,const int* kinds,void* kv
     Matrix descriptors[max_batch]{};
     hc_project(d,matrices[5],1,attended,output,descriptors);
 }
+

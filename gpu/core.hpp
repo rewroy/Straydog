@@ -814,6 +814,8 @@ struct Device {
     float* attention_scores = nullptr;
     void* blas_workspace = nullptr;
     unsigned* flags = nullptr;
+    // A decode selection's slice counts (qsa_select_hist, sparse_attention.hpp): null where not made.
+    uint32_t* qsa_hist = nullptr;
     // Deferred prefill (sd_prefill_defer): spans end without a host wait; their non-finite
     // check accumulates in flags[prefill_deferred_flag] until sd_prefill_settle (its own slot:
     // flags[1] is a partially resident model's export count, hybrid_tick, which a layer-order
@@ -1228,6 +1230,7 @@ struct Device {
             if (link.flag) cleanup(hipFree(link.flag));
         } else if (link.host) cleanup(hipHostFree(link.host));
         if (link.counters) cleanup(hipFree(link.counters));
+        if (qsa_hist) cleanup(hipFree(qsa_hist));
         if (link.peer) link.peer->link.peer=nullptr;
         for (auto event : io_halves) if (event) cleanup(hipEventDestroy(event));
         if (stream) cleanup(hipStreamDestroy(stream));

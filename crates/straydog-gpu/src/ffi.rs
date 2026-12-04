@@ -231,6 +231,17 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_test_qsa_select(
+        handle: *mut ::std::os::raw::c_void,
+        scores: *const f32,
+        pool: u64,
+        steps: u64,
+        base: u64,
+        reference: *mut f32,
+        two_pass: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_test_fail_streamed(count: u64) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {

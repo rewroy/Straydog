@@ -81,6 +81,9 @@ int sd_test_refuse_host(uint64_t count);
 int sd_test_expand(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols, void* output, int generic);
 /* Tests: a matrix (Q8_0, Q4_K, Q5_K or Q6_K) expanded to FP16 as a prompt batch's expert GEMMs decode it (CUDA); waited for. */
 int sd_test_expert_expand(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols, void* output);
+/* Tests: `steps` rows of `pool` block scores (positions base..) selected by the one-workgroup decode selection and by the two launches
+   (HIP); each one's indices and counts (steps x 2052 floats, then steps). */
+int sd_test_qsa_select(void* handle, const float* scores, uint64_t pool, uint64_t steps, uint64_t base, float* reference, float* two_pass);
 /* Development (tests/stream_fault_gpu.rs): the `count`-th streamed chunk of a prompt batch's layers from now fails (after its GEMMs are queued, its
    experts' table entries pointing at its buffer), once; 0 ends it. The answer is the count that was left of the one before (0: it fired). */
 int sd_test_fail_streamed(uint64_t count);
