@@ -39,9 +39,8 @@ constexpr size_t expert_q8_scratch_cols = 2560;
 inline void expert_q8_scratch_make(Device& d, bool always = false) {
     expert_q8_read_environment();
 #if defined(__HIPCC__)
-    // (a HIP build takes these kernels only when asked, or for the benchmark: otherwise nothing is allocated and the device is as it was
-    // without them)
-    if (!always && !expert_q8_asked) return;
+    // On RDNA4, resident_route pre-quantizes decode inputs into d.expert_q8_scratch (29 KiB) for zero-LDS pairs_q8.
+    if (!always && !expert_q8_asked && !d.rdna4) return;
 #else
     (void)always;
 #endif

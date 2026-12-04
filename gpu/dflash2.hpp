@@ -791,7 +791,8 @@ __device__ __forceinline__ void dflash2_attn_accum(
 // Non-causal sliding-window GQA attention (32 Q / 8 KV, head_dim=128, sliding_window=2048).
 // Reads committed K/V from FP16 ring [ring_begin, ring_end) and ephemeral noise K/V from qkv [start_pos, start_pos + steps).
 // Reads {start_pos, ring_begin, ring_end} from params[0..3] so the full 5-layer denoiser can be graph-captured.
-// Grid: dim3(8, steps), Block: 512 (16 warps of 32 lanes; each block shares K/V loads across all 4 Q heads of one KV head).
+// Grid: dim3(kv_heads * 2, steps), Block: 512 (16 warps of 32 lanes; each block handles 2 Q heads of one KV head,
+// filling all 64 CUs on RDNA4 in TP=2 mode while halving register pressure and serial reduction barriers).
 // Optionally quantizes output directly into Q8_0 staging (q8_xq/q8_xd) for o_proj and skips F32 global output when out == nullptr.
 __global__ void __launch_bounds__(512) dflash2_sliding_attention_kernel(
     const float* qkv, size_t qkv_stride, const __half* k_ring, const __half* v_ring,
@@ -803,16 +804,17 @@ __global__ void __launch_bounds__(512) dflash2_sliding_attention_kernel(
     const size_t start_pos = size_t(params[0]);
     const size_t ring_begin = size_t(params[1]);
     const size_t ring_end = size_t(params[2]);
-    const size_t kv_head = blockIdx.x;
+    const size_t kv_head = blockIdx.x >> 1;
+    const size_t q_half = blockIdx.x & 1u;
     const size_t q_row = blockIdx.y;
     const size_t q_pos = start_pos + q_row;
     const unsigned warp = threadIdx.x / 32;
     const unsigned lane = threadIdx.x % 32;
     const unsigned d0 = lane * 4;
-    const float* q_base = qkv + q_row * qkv_stride + (kv_head * 4) * dflash2_head_dim + d0;
-    float4 qv[4];
+    const float* q_base = qkv + q_row * qkv_stride + (kv_head * 4 + q_half * 2) * dflash2_head_dim + d0;
+    float4 qv[2];
     #pragma unroll
-    for (int g = 0; g < 4; ++g) {
+    for (int g = 0; g < 2; ++g) {
         qv[g] = *reinterpret_cast<const float4*>(q_base + size_t(g) * dflash2_head_dim);
     }
     const float scale = 0.08838834764831845f; // 1 / sqrt(128)
@@ -823,14 +825,14 @@ __global__ void __launch_bounds__(512) dflash2_sliding_attention_kernel(
     const size_t valid_end = ring_end < max_k ? ring_end : max_k;
     const size_t ctx_count = valid_end > valid_begin ? valid_end - valid_begin : 0;
 
-    float m[4], l[4], o0[4], o1[4], o2[4], o3[4];
+    float m[2], l[2], o0[2], o1[2], o2[2], o3[2];
     #pragma unroll
-    for (int g = 0; g < 4; ++g) {
+    for (int g = 0; g < 2; ++g) {
         m[g] = -INFINITY; l[g] = 0.0f;
         o0[g] = 0.0f; o1[g] = 0.0f; o2[g] = 0.0f; o3[g] = 0.0f;
     }
 
-    // 1) Committed FP16 sliding KV ring (branchless window, bitmask wrap, 4x GQA KV sharing, 16 warps/block).
+    // 1) Committed FP16 sliding KV ring (branchless window, bitmask wrap, 2x GQA KV sharing, 16 warps/block).
     const size_t head_off = kv_head * dflash2_head_dim + d0;
     for (size_t idx = warp; idx < ctx_count; idx += 16) {
         const size_t slot = (valid_begin + idx) & (dflash2_window - 1);
@@ -842,18 +844,18 @@ __global__ void __launch_bounds__(512) dflash2_sliding_attention_kernel(
         memcpy(&vh0, &vh.x, 4); memcpy(&vh1, &vh.y, 4);
         const float k0 = __low2float(kh0), k1 = __high2float(kh0), k2 = __low2float(kh1), k3 = __high2float(kh1);
         const float v0 = __low2float(vh0), v1 = __high2float(vh0), v2 = __low2float(vh1), v3 = __high2float(vh1);
-        float d_acc[4];
+        float d_acc[2];
         #pragma unroll
-        for (int g = 0; g < 4; ++g) {
+        for (int g = 0; g < 2; ++g) {
             d_acc[g] = fmaf(qv[g].x, k0, fmaf(qv[g].y, k1, fmaf(qv[g].z, k2, qv[g].w * k3)));
         }
         #pragma unroll
         for (unsigned offset = 16; offset; offset /= 2) {
             #pragma unroll
-            for (int g = 0; g < 4; ++g) d_acc[g] += __shfl_xor(d_acc[g], offset, 32);
+            for (int g = 0; g < 2; ++g) d_acc[g] += __shfl_xor(d_acc[g], offset, 32);
         }
         #pragma unroll
-        for (int g = 0; g < 4; ++g) {
+        for (int g = 0; g < 2; ++g) {
             dflash2_attn_accum(d_acc[g] * scale, v0, v1, v2, v3, m[g], l[g], o0[g], o1[g], o2[g], o3[g]);
         }
     }
@@ -863,18 +865,18 @@ __global__ void __launch_bounds__(512) dflash2_sliding_attention_kernel(
         const float* base = qkv + n_row * qkv_stride + q_dim + head_off;
         const float4 kv = *reinterpret_cast<const float4*>(base);
         const float4 vv = *reinterpret_cast<const float4*>(base + kv_dim);
-        float d_acc[4];
+        float d_acc[2];
         #pragma unroll
-        for (int g = 0; g < 4; ++g) {
+        for (int g = 0; g < 2; ++g) {
             d_acc[g] = fmaf(qv[g].x, kv.x, fmaf(qv[g].y, kv.y, fmaf(qv[g].z, kv.z, qv[g].w * kv.w)));
         }
         #pragma unroll
         for (unsigned offset = 16; offset; offset /= 2) {
             #pragma unroll
-            for (int g = 0; g < 4; ++g) d_acc[g] += __shfl_xor(d_acc[g], offset, 32);
+            for (int g = 0; g < 2; ++g) d_acc[g] += __shfl_xor(d_acc[g], offset, 32);
         }
         #pragma unroll
-        for (int g = 0; g < 4; ++g) {
+        for (int g = 0; g < 2; ++g) {
             dflash2_attn_accum(d_acc[g] * scale, vv.x, vv.y, vv.z, vv.w, m[g], l[g], o0[g], o1[g], o2[g], o3[g]);
         }
     }
@@ -883,7 +885,7 @@ __global__ void __launch_bounds__(512) dflash2_sliding_attention_kernel(
     __shared__ float sl[16];
     __shared__ float so[16][128];
     #pragma unroll
-    for (int g = 0; g < 4; ++g) {
+    for (int g = 0; g < 2; ++g) {
         if (lane == 0) { sm[warp] = m[g]; sl[warp] = l[g]; }
         so[warp][d0 + 0] = o0[g];
         so[warp][d0 + 1] = o1[g];
@@ -905,14 +907,14 @@ __global__ void __launch_bounds__(512) dflash2_sliding_attention_kernel(
                 }
             }
             const float out_val = l_all > 0.0f ? acc / l_all : 0.0f;
-            const size_t q_head = kv_head * 4 + size_t(g);
+            const size_t q_head = kv_head * 4 + q_half * 2 + size_t(g);
             if (out) out[(q_row * q_heads + q_head) * dflash2_head_dim + dim] = out_val;
             if (q8_xq) {
                 dflash2_warp_store_q8(out_val, dim & 31u, q_row, q_head * 4 + (dim >> 5),
                                       steps, q_dim / 32, q8_xq, q8_xd);
             }
         }
-        if (g < 3) __syncthreads();
+        if (g == 0) __syncthreads();
     }
 }
 
@@ -1239,7 +1241,7 @@ void dflash2_draft(Device& d, size_t start_pos, size_t block_size, const float* 
 
             const bool q8_o = d.q8_wide && ly.o_proj.kind == 8;
             const size_t layer_off = l * dflash2_window * kv_dim;
-            dflash2_sliding_attention_kernel<<<dim3(unsigned(kv_heads), unsigned(block_size)), 512, 0, d.stream>>>(
+            dflash2_sliding_attention_kernel<<<dim3(unsigned(kv_heads * 2), unsigned(block_size)), 512, 0, d.stream>>>(
                 qkv, qkv_stride, s.k_ring + layer_off, s.v_ring + layer_off,
                 params, block_size, q8_o ? nullptr : attn_out,
                 q8_o ? q8_xq : nullptr, q8_o ? q8_xd : nullptr, q_heads, kv_heads);
