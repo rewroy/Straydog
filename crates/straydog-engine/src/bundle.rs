@@ -890,11 +890,12 @@ mod tests {
         assert!(on_demand(Id { model: DEEPSEEK, provider: ISTA, quant: "UD-IQ1_M" }).is_err());
     }
 
-    /// A model's context limit is its architecture's: every DeepSeek-V4.1 bundle's 1048576, every Qwen3.8 bundle's 262144.
+    /// A model's context limit is its own: every DeepSeek-V4.1 bundle's 1048576, every Qwen3.8 bundle's 262144, Qwen4's 1048576 (what
+    /// its GGUF declares).
     #[test]
     fn a_bundles_context_limit_is_its_models() {
         for id in bundles() {
-            let expected = if id.model == DEEPSEEK { 1_048_576 } else { 262_144 };
+            let expected = if id.model == MODEL { 262_144 } else { 1_048_576 };
             assert_eq!(context_limit(id).unwrap(), expected, "{id}");
         }
         assert_eq!((context_limit(ds("IQ2_XS")).unwrap(), context_limit(qw("IQ3_S")).unwrap()), (1 << 20, 1 << 18));
@@ -938,7 +939,7 @@ mod tests {
         // 0.1.3's names: the GSQ-RCO files' quantizations, the model without its release
         assert_eq!(Id::find(None, None, "GSQ-RCO-IQ2_XXS"), Ok(Id { model: DEEPSEEK, provider: ISTA, quant: "IQ2_XXS" }));
         assert_eq!(Id::find(Some("DeepSeek-V4.1-Flash"), None, "UD-IQ1_M"), Id::find(Some(DEEPSEEK), None, "UD-IQ1_M"));
-        assert_eq!(models(), [MODEL, DEEPSEEK]);
+        assert_eq!(models(), [MODEL, DEEPSEEK, QWEN4]);
         assert!(models().iter().all(|name| model(name).is_some()));
         assert_eq!(unsloth_qwen.to_string(), "Qwen3.8-Flash-Next / Unsloth / UD-IQ1_M");
         // a bundle's three labels name it alone
@@ -1003,8 +1004,10 @@ mod tests {
         assert_eq!(crate::model::state_per_token(true, crate::shape::QWEN38), 28_288);
         assert_eq!(crate::model::state_per_token(false, crate::shape::QWEN38), 26_112);
         assert_eq!(format!("{:.2}", (28_288u64 * 262_144) as f64 / (1u64 << 30) as f64), "6.91");
-        assert!(bundles().into_iter().filter(|id| architecture_of(*id).as_deref() == Ok("qwen4exp"))
-            .all(|id| footprint(id).unwrap().state_per_token == 28_288));
+        // (Qwen4's: eleven such layers, its ten and its MTP layer's)
+        assert!(bundles().into_iter().filter(|id| id.model == MODEL).all(|id| footprint(id).unwrap().state_per_token == 28_288));
+        assert_eq!(footprint(Id { model: QWEN4, provider: UNSLOTH, quant: "UD-Q4_K_XL" }).unwrap().state_per_token, 23_936);
+        assert_eq!(crate::model::state_per_token(true, crate::shape::QWEN4), 23_936);
         assert!((3000..3500).contains(&footprint(ds("IQ2_XXS")).unwrap().state_per_token));
         assert_eq!(footprint(ds("IQ2_XXS")).unwrap().state_per_token, footprint(ds("UD-IQ2_XXS")).unwrap().state_per_token);
         // the tables read from the drive: Engram (DeepSeek-V4.1's own file), the PLE table (Qwen3.8's)

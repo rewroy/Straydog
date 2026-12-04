@@ -227,8 +227,10 @@ mod tests {
     fn each_models_header_is_its_shape() {
         assert_eq!(Shape::of(&header(QWEN38, false)).unwrap(), QWEN38);
         assert_eq!(Shape::of(&header(QWEN4, true)).unwrap(), QWEN4);
-        // Qwen4's layers without the MTP layer named are 41 decoder layers: no shape has them.
-        assert!(Shape::of(&header(QWEN4, false)).is_err());
+        // Qwen4's 41 blocks without the MTP layer named are 41 decoder layers: no shape has them.
+        let mut unnamed = header(QWEN4, true);
+        unnamed.metadata.remove("qwen4exp.nextn_predict_layers");
+        assert!(Shape::of(&unnamed).is_err());
     }
 
     /// A size neither model has is refused by what it declares.
