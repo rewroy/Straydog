@@ -196,18 +196,18 @@ __device__ __forceinline__ void kv_put(kv_t* row, size_t column, const KvValue& 
 }
 
 // values (optional) holds the rows' values instead of the packed input. A layer's K/V is
-// 2 * QwenHeads<P>::kv planes of `context` rows: each K/V head's keys, then each one's values.
+// 2 * H::kv planes of `context` rows (H: the layer's or its part's heads, QwenHeads<M, P>): each K/V head's keys, then each one's values.
 // (a warp's 32 threads are one block of a row: whole warps return, `steps * width` being a multiple of 256)
-template<int P=1>
+template<class H>
 __global__ void write_attention_kv(unsigned kv_row, kv_t* state, size_t context, size_t base, size_t steps, const float* input,
                                    const uint32_t* position=nullptr, const float* values=nullptr,
                                    kv_t* mirror=nullptr, size_t mirror_rows=0) { SD_KERNEL_ACQUIRE;
-    constexpr size_t K = QwenHeads<P>::kv, width = K * 256;
+    constexpr size_t K = H::kv, width = K * 256;
     if (position) base=*position;
     const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index >= steps * width) return;
     const size_t step = index / width, head = (index % width) / 256, column = index % 256;
-    const size_t keys_start = steps * QwenHeads<P>::query * 256;
+    const size_t keys_start = steps * H::query * 256;
     const KvValue key = kv_encode(input[keys_start + index], kv_row);
     const KvValue value = kv_encode(values ? values[index] : input[keys_start + steps * width + index], kv_row);
     kv_put(state + (head * context + base + step) * kv_row, column, key, kv_row);
@@ -302,12 +302,12 @@ __global__ void delta_register_sequence_ahead(float* state, size_t heads, size_t
 #endif
 
 // The delta rule's scan over a chunk's tokens, each column of a head's state split across eight lanes (16 of its 128 keys each).
-// The columns are independent, so a block takes 32 of them and a head spreads over four blocks (24 or 48 heads: 96 or 192 blocks,
+// The columns are independent, so a block takes 32 of them and a head spreads over four blocks (Qwen3.8's 24 or 48 heads: 96 or 192 blocks,
 // where one block a head kept 24 or 48 CUs busy); each block stages 16 tokens' q, k, v, decay and beta in LDS while it loads the
 // next 16 (one barrier per 16 tokens, not two per token). The sums are explicit FMAs in the order the one-block-a-head scan
 // compiled to: its outputs and state bit for bit, 1.9x faster on an R9700 (24 heads, 512 tokens: 0.446 -> 0.236 ms).
 constexpr unsigned delta_columns = 32, delta_staged = 16;
-template<int P, unsigned COLS, unsigned T, unsigned QK, unsigned V>
+template<class H, unsigned COLS, unsigned T, unsigned QK, unsigned V>
 __device__ __forceinline__ void delta_stage_load(const float* packed, size_t steps, size_t elements, size_t heads, size_t head,
                                                  size_t first_col, size_t base, float (&q)[QK], float (&k)[QK], float (&v)[V],
                                                  float& decay, float& beta) {
@@ -330,9 +330,10 @@ __device__ __forceinline__ void delta_stage_load(const float* packed, size_t ste
         beta = packed[3 * elements + steps * heads + (base + threadIdx.x) * heads + head];
     }
 }
-template<int P = 1>
+// H: the layer's or its part's DeltaNet heads (QwenHeads<M, P>): a block group for each value head.
+template<class H>
 __global__ void __launch_bounds__(delta_columns * 8) delta_split_sequence(float* state, size_t steps, const float* packed, float* output) {
-    constexpr size_t heads = 48 / P, groups = 128 / delta_columns;
+    constexpr size_t heads = H::value, groups = 128 / delta_columns;
     constexpr unsigned COLS = delta_columns, T = delta_staged, threads = COLS * 8;
     constexpr unsigned QK = (T * 128 + threads - 1) / threads, V = (T * COLS + threads - 1) / threads;
     const size_t head = blockIdx.x / groups, first_col = (blockIdx.x % groups) * COLS, col = first_col + threadIdx.x / 8;
@@ -355,12 +356,12 @@ __global__ void __launch_bounds__(delta_columns * 8) delta_split_sequence(float*
         }
         if (threadIdx.x < T) { sd[b][threadIdx.x] = decay; sb[b][threadIdx.x] = beta; }
     };
-    delta_stage_load<P, COLS, T>(packed, steps, elements, heads, head, first_col, 0, q, k, v, decay, beta);
+    delta_stage_load<H, COLS, T>(packed, steps, elements, heads, head, first_col, 0, q, k, v, decay, beta);
     stage(0);
     __syncthreads();
     for (size_t base = 0, round = 0; base < steps; base += T, ++round) {
         const unsigned b = round & 1;
-        if (base + T < steps) delta_stage_load<P, COLS, T>(packed, steps, elements, heads, head, first_col, base + T, q, k, v, decay, beta);
+        if (base + T < steps) delta_stage_load<H, COLS, T>(packed, steps, elements, heads, head, first_col, base + T, q, k, v, decay, beta);
         const size_t count = steps - base < T ? steps - base : T;
         for (size_t t = 0; t < count; ++t) {
             const float factor = sd[b][t], scale = sb[b][t];
@@ -385,8 +386,8 @@ __global__ void __launch_bounds__(delta_columns * 8) delta_split_sequence(float*
     for (size_t i = 0; i < 16; ++i) state[(head * 128 + split + i * 8) * 128 + col] = memory[i];
 }
 // delta_split_sequence's grid: four blocks a head.
-template<int P = 1>
-inline unsigned delta_split_blocks() { return unsigned((48 / P) * (128 / delta_columns)); }
+template<class H>
+inline unsigned delta_split_blocks() { return unsigned(H::value * (128 / delta_columns)); }
 
 
 #include "phase_profile.hpp"
@@ -647,23 +648,44 @@ void attention_turns_mark_ready(Device& value, size_t rows, size_t pairs) {
 } // namespace sdgpu
 using namespace sdgpu;
 
+// input null: the rows of layer `layer`'s workspace (the last span's), handed back in `rows`.
+template<class M>
+const float* head_source(Device& d,const float* input,uint64_t layer) {
+    if (input) return nullptr;
+    auto found=d.decoder.find(size_t(layer));
+    if (found==d.decoder.end()) throw std::runtime_error("invalid Straydog output head rows");
+    return verify_layout<M>(found->second.workspace).hidden;
+}
+
 // A function that throws keeps C++ linkage: outside this block, or in extern "C++" within it.
 // MSVC (/EHsc) takes a C function for one that never throws, and drops the catch around its call.
+// The Qwen entries below run the device's model's code (Device::qwen_model, sd_qwen_model): with_qwen_model hands them its sizes as M.
 extern "C" {
 int sd_ple(void* handle,void* const* pointers,const int* kinds,void* history,uint64_t steps,
             const float* embeddings,const float* hidden,float* output) {
-    try { ple(device(handle),pointers,kinds,history,size_t(steps),embeddings,hidden,output); return 0; }
+    try {
+        Device& d=device(handle);
+        with_qwen_model(d.qwen_model,[&](auto m) { ple<decltype(m)>(d,pointers,kinds,history,size_t(steps),embeddings,hidden,output); });
+        return 0;
+    }
     catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
 int sd_decoder_layer(void* handle,uint64_t layer,uint64_t context,void* const* pointers,const int* kinds,
                       uint64_t count,void* const* states,void* workspace,void* moe) {
     try {
-        register_decoder_layer(device(handle),size_t(layer),size_t(context),pointers,kinds,size_t(count),states,workspace,moe);
+        Device& d=device(handle);
+        with_qwen_model(d.qwen_model,[&](auto m) {
+            register_decoder_layer<decltype(m)>(d,size_t(layer),size_t(context),pointers,kinds,size_t(count),states,workspace,moe);
+        });
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
 int sd_decode_span(void* handle,uint64_t begin,uint64_t end,uint64_t position,const float* input,float* output) {
-    try { decode_span(device(handle),size_t(begin),size_t(end),size_t(position),input,output); return 0; }
+    try {
+        Device& d=device(handle);
+        with_qwen_model(d.qwen_model,[&](auto m) { decode_span<decltype(m)>(d,size_t(begin),size_t(end),size_t(position),input,output); });
+        return 0;
+    }
     catch (const HybridWaitTimeout&) { return recover_hybrid_wait(handle); }
     catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
@@ -678,7 +700,10 @@ int sd_verify_span(void* handle,uint64_t begin,uint64_t end,uint64_t position,ui
     try {
         Device& d=device(handle); d.span_drain_error=hipSuccess;
         AbortScope scope(d);
-        verify_span(d,size_t(begin),size_t(end),size_t(position),size_t(steps),input,output); return 0;
+        with_qwen_model(d.qwen_model,[&](auto m) {
+            verify_span<decltype(m)>(d,size_t(begin),size_t(end),size_t(position),size_t(steps),input,output);
+        });
+        return 0;
     }
     catch (const SpanAborted& e) {
         // The graphs launched ahead have ticked their exports by now (the unwinding drained the stream): the host's count follows them.
@@ -693,16 +718,24 @@ int sd_verify_span(void* handle,uint64_t begin,uint64_t end,uint64_t position,ui
     catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
 int sd_verify_reserve(void* handle) {
-    try { verify_reserve(device(handle)); return 0; }
+    try { Device& d=device(handle); with_qwen_model(d.qwen_model,[&](auto m) { verify_reserve(d); }); return 0; }
     catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
 int sd_verify_commit(void* handle,uint64_t begin,uint64_t end,uint64_t kept) {
-    try { verify_commit(device(handle),size_t(begin),size_t(end),size_t(kept)); return 0; }
+    try {
+        Device& d=device(handle);
+        with_qwen_model(d.qwen_model,[&](auto m) { verify_commit(d,size_t(begin),size_t(end),size_t(kept)); });
+        return 0;
+    }
     catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
 // sd_verify_commit that replays the kept rows even where every row was kept (a pipelined pass given up behind the one committed).
 int sd_verify_commit_forced(void* handle,uint64_t begin,uint64_t end,uint64_t kept) {
-    try { verify_commit(device(handle),size_t(begin),size_t(end),size_t(kept),true); return 0; }
+    try {
+        Device& d=device(handle);
+        with_qwen_model(d.qwen_model,[&](auto m) { verify_commit(d,size_t(begin),size_t(end),size_t(kept),true); });
+        return 0;
+    }
     catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
 // Pipelined verification, CUDA's partially resident layers (flags: bit 0 a second window of snapshots, made when the verification
@@ -752,7 +785,12 @@ int sd_verify_window_begin(void* handle,uint64_t window,uint64_t position,uint64
 }
 // 0: recovered and the touched mask returned; 1: proof absent and the states untouched.
 int sd_verify_window_restore(void* handle,uint64_t begin,uint64_t end,uint64_t epoch,uint64_t position,uint64_t rows,uint64_t* touched) {
-    try { return verify_window_restore(device(handle),size_t(begin),size_t(end),epoch,size_t(position),size_t(rows),touched); }
+    try {
+        Device& d=device(handle);
+        return with_qwen_model(d.qwen_model,[&](auto m) {
+            return verify_window_restore<decltype(m)>(d,size_t(begin),size_t(end),epoch,size_t(position),size_t(rows),touched);
+        });
+    }
     catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
 // restore 0: note what the layers' routes have observed so far (before a speculative pass); 1: put it back (the pass was given up).
@@ -790,21 +828,17 @@ void* sd_abort_flag(void* handle) {
 void sd_abort_flag_retain(void* flag) { if (flag) abort_flag_retain(static_cast<AbortFlag*>(flag)); }
 void sd_abort_flag_release(void* flag) { abort_flag_release(static_cast<AbortFlag*>(flag)); }
 void sd_abort_flag_set(void* flag,uint64_t raised) { if (flag) static_cast<AbortFlag*>(flag)->raised.store(raised!=0,std::memory_order_release); }
-// input null: the rows of layer `layer`'s workspace (the last span's), handed back in `rows`.
-const float* head_source(Device& d,const float* input,uint64_t layer) {
-    if (input) return nullptr;
-    auto found=d.decoder.find(size_t(layer));
-    if (found==d.decoder.end()) throw std::runtime_error("invalid Straydog output head rows");
-    return verify_layout(found->second.workspace).hidden;
-}
 int sd_output_head(void* handle,void* const* pointers,const int* kinds,uint64_t steps,uint64_t vocabulary,
                    const float* input,int32_t* tokens,float* logits,float* confidence,uint64_t top,float* best,uint64_t layer,
                    float* rows) {
     try {
         if (!pointers || !kinds || top > head_top_max || (!input && !rows)) throw std::runtime_error("invalid Straydog output head");
         Device& d=device(handle);
-        output_head(d,pointers,kinds,size_t(steps),size_t(vocabulary),input,tokens,logits,confidence,head_source(d,input,layer),
-                    unsigned(top),best,input ? nullptr : rows);
+        with_qwen_model(d.qwen_model,[&](auto m) {
+            using M=decltype(m);
+            output_head<M>(d,pointers,kinds,size_t(steps),size_t(vocabulary),input,tokens,logits,confidence,head_source<M>(d,input,layer),
+                           unsigned(top),best,input ? nullptr : rows);
+        });
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
@@ -815,16 +849,20 @@ int sd_output_head_split(void* handle,void* const* pointers,const int* kinds,uin
     try {
         if (!pointers || !kinds || top > head_top_max || (!input && !rows)) throw std::runtime_error("invalid Straydog output head");
         Device& d=device(handle);
-        output_head_split(d,pointers,kinds,size_t(steps),size_t(vocabulary),size_t(split),peer_head,input,
-                          tokens,logits,confidence,head_source(d,input,layer),unsigned(top),best,input ? nullptr : rows);
+        with_qwen_model(d.qwen_model,[&](auto m) {
+            using M=decltype(m);
+            output_head_split<M>(d,pointers,kinds,size_t(steps),size_t(vocabulary),size_t(split),peer_head,input,
+                                 tokens,logits,confidence,head_source<M>(d,input,layer),unsigned(top),best,input ? nullptr : rows);
+        });
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
-// One decode row's head (verify_span.hpp: decode_head): the four head operands, the row of 10240, the vocabulary's logits.
+// One decode row's head (verify_span.hpp: decode_head): the four head operands, the row of 4 x hidden, the vocabulary's logits.
 int sd_decode_head(void* handle,void* const* pointers,const int* kinds,uint64_t vocabulary,const float* input,float* logits) {
     try {
         if (!pointers || !kinds) throw std::runtime_error("invalid Straydog decode head");
-        decode_head(device(handle),pointers,kinds,size_t(vocabulary),input,logits);
+        Device& d=device(handle);
+        with_qwen_model(d.qwen_model,[&](auto m) { decode_head<decltype(m)>(d,pointers,kinds,size_t(vocabulary),input,logits); });
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
@@ -832,7 +870,9 @@ int sd_mtp_prologue(void* handle,void* const* pointers,const int* kinds,uint64_t
                     const float* embeddings,const float* hidden,float* output) {
     try {
         if (!pointers || !kinds) throw std::runtime_error("invalid MTP prologue");
-        mtp_prologue(device(handle),pointers,kinds,size_t(steps),embeddings,hidden,output); return 0;
+        Device& d=device(handle);
+        with_qwen_model(d.qwen_model,[&](auto m) { mtp_prologue(d,pointers,kinds,size_t(steps),embeddings,hidden,output); });
+        return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
 // The MTP layer's prologue over `steps` rows (as sd_mtp_prologue), then the layer `layer` on its rows (as sd_prefill_span with no
@@ -844,13 +884,17 @@ int sd_mtp_prologue_span(void* handle,void* const* pointers,const int* kinds,uin
         Device& d=device(handle);
         const auto found=d.decoder.find(size_t(layer));
         if (found==d.decoder.end() || steps<2 || steps>found->second.capacity) throw std::runtime_error("invalid MTP prologue span");
-        mtp_prologue_check(d,pointers,kinds,size_t(steps));
-        upload(d,mtp_prologue_embeddings(d),embeddings,size_t(steps)*2560*4);
-        upload(d,mtp_prologue_hidden(d,size_t(steps)),hidden,size_t(steps)*10240*4);
-        mtp_prologue_device(d,pointers,kinds,size_t(steps));
-        check(hipMemcpyAsync(found->second.workspace,mtp_prologue_hidden(d,size_t(steps)),size_t(steps)*10240*4,
-                             hipMemcpyDeviceToDevice,d.stream));
-        prefill_span(d,size_t(layer),size_t(layer)+1,size_t(position),size_t(steps),nullptr,nullptr,0);
+        with_qwen_model(d.qwen_model,[&](auto m) {
+            using M=decltype(m);
+            constexpr size_t H=M::hidden, S=4*M::hidden;
+            mtp_prologue_check<M>(d,pointers,kinds,size_t(steps));
+            upload(d,mtp_prologue_embeddings(d),embeddings,size_t(steps)*H*4);
+            upload(d,mtp_prologue_hidden<M>(d,size_t(steps)),hidden,size_t(steps)*S*4);
+            mtp_prologue_device<M>(d,pointers,kinds,size_t(steps));
+            check(hipMemcpyAsync(found->second.workspace,mtp_prologue_hidden<M>(d,size_t(steps)),size_t(steps)*S*4,
+                                 hipMemcpyDeviceToDevice,d.stream));
+            prefill_span<M>(d,size_t(layer),size_t(layer)+1,size_t(position),size_t(steps),nullptr,nullptr,0);
+        });
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
@@ -858,18 +902,19 @@ int sd_mtp_prologue_span(void* handle,void* const* pointers,const int* kinds,uin
 // input null: the rows are in the span's workspace already (the layers before it, or sd_prefill_handoff, left them there).
 int sd_verify_queue(void* handle,uint64_t begin,uint64_t end,uint64_t position,uint64_t steps,const float* input) {
     try {
-        {
+        Device& d=device(handle);
+        with_qwen_model(d.qwen_model,[&](auto m) {
+            using M=decltype(m);
             // A partially resident first layer: its hybrid handshake runs here and ends in a wait; the rows stay in the workspace.
-            Device& d=device(handle);
             auto first=d.decoder.find(size_t(begin));
             if (begin<end && first!=d.decoder.end() && d.resident.find(first->second.moe)->second->hybrid) {
-                hybrid_verify_span(d,size_t(begin),size_t(end),size_t(position),size_t(steps),input,nullptr,
-                                   input ? nullptr : verify_layout(first->second.workspace).hidden);
-                return 0;
+                hybrid_verify_span<M>(d,size_t(begin),size_t(end),size_t(position),size_t(steps),input,nullptr,
+                                      input ? nullptr : verify_layout<M>(first->second.workspace).hidden);
+                return;
             }
-        }
-        bool parts=false;
-        verify_span_queue(device(handle),size_t(begin),size_t(end),size_t(position),size_t(steps),input,nullptr,parts);
+            bool parts=false;
+            verify_span_queue<M>(d,size_t(begin),size_t(end),size_t(position),size_t(steps),input,nullptr,parts);
+        });
         return 0;
     } catch (const HybridWaitTimeout&) { return recover_hybrid_wait(handle); }
     catch (const std::exception& e) { last_error=e.what(); return -1; }
@@ -878,7 +923,10 @@ int sd_ple_front(void* handle,void* const* pointers,const int* kinds,void* histo
                  uint64_t steps,const float* embeddings,float* first,float* hidden) {
     try {
         if (!pointers || !kinds || !embeddings) throw std::runtime_error("invalid PLE rows");
-        ple_front(device(handle),pointers,kinds,history,snapshot,kept,size_t(layer),size_t(steps),embeddings,first,hidden);
+        Device& d=device(handle);
+        with_qwen_model(d.qwen_model,[&](auto m) {
+            ple_front(d,pointers,kinds,history,snapshot,kept,size_t(layer),size_t(steps),embeddings,first,hidden);
+        });
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
@@ -886,7 +934,8 @@ int sd_ple_replay(void* handle,void* const* pointers,const int* kinds,void* hist
                   const float* embeddings) {
     try {
         if (!pointers || !kinds || !embeddings || !steps || steps > verify_max) throw std::runtime_error("invalid PLE replay");
-        ple_replay(device(handle),pointers,kinds,history,snapshot,kept,size_t(steps),embeddings);
+        Device& d=device(handle);
+        with_qwen_model(d.qwen_model,[&](auto m) { ple_replay(d,pointers,kinds,history,snapshot,kept,size_t(steps),embeddings); });
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
@@ -895,15 +944,15 @@ __global__ void draft_gather_rows(const uint8_t* head, size_t row_bytes, const i
     uint8_t* to = rows + size_t(blockIdx.x) * row_bytes;
     for (size_t i = threadIdx.x; i < row_bytes; i += blockDim.x) to[i] = from[i];
 }
-// A draft's vocabulary (draft_step with the head split, docs/DESIGN.md §8): the head's rows [0, rows) and those of `count` more
-// tokens (each at least `rows`), after the ones before unless `reset`. Its space (draft_vocabulary_capacity rows) is taken by the
-// first call. rows 0: drafts read the whole head.
+// A draft's vocabulary (draft_step with the head split, docs/DESIGN.md §8): the head's rows [0, rows) (of the model's hidden width) and
+// those of `count` more tokens (each at least `rows`), after the ones before unless `reset`. Its space (draft_vocabulary_capacity rows) is
+// taken by the first call. rows 0: drafts read the whole head.
 constexpr size_t draft_vocabulary_capacity = 16384;
 int sd_draft_vocabulary(void* handle, void* head, int kind, uint64_t vocabulary, uint64_t rows, const int32_t* tokens,
                         uint64_t count, int reset) {
     try {
         Device& d = device(handle);
-        const size_t row_bytes = matrix_row_bytes(kind, 2560);
+        const size_t row_bytes = matrix_row_bytes(kind, with_qwen_model(d.qwen_model, [](auto m) { return decltype(m)::hidden; }));
         auto found = d.allocations.find(head);
         if (found == d.allocations.end() || found->second != vocabulary * row_bytes || rows > vocabulary || (count && !tokens) ||
             (d.draft_extras && d.draft_extra_row_bytes != row_bytes))
@@ -939,14 +988,16 @@ int sd_draft_step(void* handle,void* const* mtp,const int* mtp_kinds,uint64_t la
     try {
         Device& d = device(handle); active = &d;
         if (!mtp || !mtp_kinds) throw std::runtime_error("invalid drafting step");
-        draft_step(d,mtp,mtp_kinds,size_t(layer),size_t(position),size_t(steps),embeddings,hidden,
-                   size_t(previous),head,head_kinds,size_t(vocabulary),size_t(split),peer_head,token,confidence,unsigned(top),best);
+        with_qwen_model(d.qwen_model,[&](auto m) {
+            draft_step(d,mtp,mtp_kinds,size_t(layer),size_t(position),size_t(steps),embeddings,hidden,
+                                    size_t(previous),head,head_kinds,size_t(vocabulary),size_t(split),peer_head,token,confidence,unsigned(top),best);
+        });
         return 0;
     } catch (const HybridWaitTimeout&) { return recover_hybrid_wait(handle); }
     catch (const std::exception& e) { return drafting_failure(active, split != 0, e); }
 }
-// Rows [first, first + count) of the rows `layer`'s last drafting step left in its workspace, to the host (the drafter's own hidden states, 10240 floats a row);
-// the range must lie within the rows that step wrote (the layer's `verified` count).
+// Rows [first, first + count) of the rows `layer`'s last drafting step left in its workspace, to the host (the drafter's own hidden states, 4 x hidden
+// floats a row); the range must lie within the rows that step wrote (the layer's `verified` count).
 int sd_draft_rows(void* handle,uint64_t layer,uint64_t first,uint64_t count,float* out) {
     try {
         Device& d=device(handle);
@@ -954,7 +1005,11 @@ int sd_draft_rows(void* handle,uint64_t layer,uint64_t first,uint64_t count,floa
         // (only rows the layer's last step wrote: `verified` is that step's row count)
         if (!out || found==d.decoder.end() || !count || first>verify_max || count>verify_max-first || first+count>found->second.verified)
             throw std::runtime_error("invalid drafting rows");
-        download(d,out,verify_layout(found->second.workspace).hidden+size_t(first)*10240,size_t(count)*10240*4);
+        with_qwen_model(d.qwen_model,[&](auto m) {
+            using M=decltype(m);
+            constexpr size_t S=4*M::hidden;
+            download(d,out,verify_layout<M>(found->second.workspace).hidden+size_t(first)*S,size_t(count)*S*4);
+        });
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
@@ -965,7 +1020,9 @@ int sd_draft_queue(void* handle,void* const* mtp,const int* mtp_kinds,uint64_t l
         Device& d = device(handle); active = &d;
         if (!mtp || !mtp_kinds) throw std::runtime_error("invalid drafting step");
         bool parts=false;
-        draft_queue(d,mtp,mtp_kinds,size_t(layer),size_t(position),size_t(steps),embeddings,hidden,size_t(previous),parts);
+        with_qwen_model(d.qwen_model,[&](auto m) {
+            draft_queue<decltype(m)>(d,mtp,mtp_kinds,size_t(layer),size_t(position),size_t(steps),embeddings,hidden,size_t(previous),parts);
+        });
         if (parts) throw std::runtime_error("a queued drafting step needs a layer in parts");
         return 0;
     } catch (const HybridWaitTimeout&) { return recover_hybrid_wait(handle); }
@@ -986,8 +1043,11 @@ int sd_draft_head(void* handle,void* const* head,const int* head_kinds,uint64_t 
         auto found=d.decoder.find(size_t(layer));
         if (found==d.decoder.end() || row>=verify_max || found->second.verified<=row)
             throw std::runtime_error("invalid drafting head row");
-        draft_head(d,head,head_kinds,size_t(vocabulary),size_t(split),peer_head,
-                   verify_layout(found->second.workspace).hidden+size_t(row)*10240,false,token,confidence,unsigned(top),best);
+        with_qwen_model(d.qwen_model,[&](auto m) {
+            using M=decltype(m);
+            draft_head(d,head,head_kinds,size_t(vocabulary),size_t(split),peer_head,
+                          verify_layout<M>(found->second.workspace).hidden+size_t(row)*4*M::hidden,false,token,confidence,unsigned(top),best);
+        });
         return 0;
     } catch (const std::exception& e) { return drafting_failure(active, split != 0, e); }
 }
@@ -1006,11 +1066,13 @@ int sd_mtp_keep(void* handle,uint64_t layer,uint64_t steps,void* rows,uint64_t p
         Device& d=device(handle);
         auto found=d.decoder.find(size_t(layer));
         if (found==d.decoder.end() || !steps || steps>found->second.capacity) throw std::runtime_error("invalid MTP rows");
-        float* kept=mtp_allocation(d,rows,(std::max(size_t(steps),size_t(previous))+1)*10240);
-        if (host) upload(d,kept,host,10240*4);
+        // (a row: the four streams of the model's hidden values)
+        const size_t S=with_qwen_model(d.qwen_model,[](auto m) { return 4*decltype(m)::hidden; });
+        float* kept=mtp_allocation(d,rows,(std::max(size_t(steps),size_t(previous))+1)*S);
+        if (host) upload(d,kept,host,S*4);
         else if (previous)
-            check(hipMemcpyAsync(kept,kept+size_t(previous)*10240,10240*4,hipMemcpyDeviceToDevice,d.stream));
-        check(hipMemcpyAsync(kept+10240,found->second.workspace,size_t(steps)*10240*4,hipMemcpyDeviceToDevice,d.stream));
+            check(hipMemcpyAsync(kept,kept+size_t(previous)*S,S*4,hipMemcpyDeviceToDevice,d.stream));
+        check(hipMemcpyAsync(kept+S,found->second.workspace,size_t(steps)*S*4,hipMemcpyDeviceToDevice,d.stream));
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
@@ -1071,8 +1133,9 @@ int sd_mtp_embed(void* handle,const float* embeddings,uint64_t count,void* targe
     try {
         Device& d=device(handle);
         if (!embeddings || !count) throw std::runtime_error("invalid MTP embeddings");
-        float* device_rows=mtp_allocation(d,target,size_t(count)*2560);
-        stage_rows(d,d.mtp_rows,device_rows,embeddings,size_t(count)*2560);
+        const size_t H=with_qwen_model(d.qwen_model,[](auto m) { return decltype(m)::hidden; });
+        float* device_rows=mtp_allocation(d,target,size_t(count)*H);
+        stage_rows(d,d.mtp_rows,device_rows,embeddings,size_t(count)*H);
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
@@ -1082,12 +1145,15 @@ int sd_mtp_prompt_kept(void* handle,void* const* pointers,const int* kinds,void*
     try {
         if (!pointers || !kinds || !count) throw std::runtime_error("invalid MTP prompt rows");
         Device& d=device(handle);
-        const float* kept=mtp_allocation(d,rows,size_t(row+count)*10240)+size_t(row)*10240;
-        const float* embedded=mtp_allocation(d,embeddings,size_t(offset+count)*2560)+size_t(offset)*2560;
+        return with_qwen_model(d.qwen_model,[&](auto m) -> int {
+        using M=decltype(m);
+        constexpr size_t H=M::hidden, S=4*M::hidden;   // an embedding row; a kept row (the four streams)
+        const float* kept=mtp_allocation(d,rows,size_t(row+count)*S)+size_t(row)*S;
+        const float* embedded=mtp_allocation(d,embeddings,size_t(offset+count)*H)+size_t(offset)*H;
         {
-            // A pass of more rows than the prologue's scratch holds (512 of its 25,600 floats a row in the input area): the prologue runs over pieces,
-            // each piece's rows into the layer's workspace at their place, and the layer takes the pass's rows at once, one pass's fixed costs (the
-            // CPU's routes, the streamed experts, the host's reads) for all of them.
+            // A pass of more rows than the prologue's scratch holds (512 of its rows in the input area, Qwen3.8's of 25,600 floats): the prologue
+            // runs over pieces, each piece's rows into the layer's workspace at their place, and the layer takes the pass's rows at once, one pass's
+            // fixed costs (the CPU's routes, the streamed experts, the host's reads) for all of them.
             constexpr size_t piece=512;
             auto wide=d.decoder.find(size_t(layer));
             if (count>piece && !(wide!=d.decoder.end() && wide->second.parts!=2 && count<=wide->second.capacity)) {
@@ -1099,44 +1165,45 @@ int sd_mtp_prompt_kept(void* handle,void* const* pointers,const int* kinds,void*
             if (count>piece) {
                 for (size_t at=0;at<size_t(count);at+=piece) {
                     const size_t n=std::min(piece,size_t(count)-at);
-                    mtp_prologue_check(d,pointers,kinds,n);
-                    float* part=mtp_prologue_hidden(d,n);
-                    check(hipMemcpyAsync(part,kept+at*10240,n*10240*4,hipMemcpyDeviceToDevice,d.stream));
-                    check(hipMemcpyAsync(mtp_prologue_embeddings(d),embedded+at*2560,n*2560*4,hipMemcpyDeviceToDevice,d.stream));
-                    mtp_prologue_device(d,pointers,kinds,n);
-                    check(hipMemcpyAsync(wide->second.workspace+at*10240,part,n*10240*4,hipMemcpyDeviceToDevice,d.stream));
+                    mtp_prologue_check<M>(d,pointers,kinds,n);
+                    float* part=mtp_prologue_hidden<M>(d,n);
+                    check(hipMemcpyAsync(part,kept+at*S,n*S*4,hipMemcpyDeviceToDevice,d.stream));
+                    check(hipMemcpyAsync(mtp_prologue_embeddings(d),embedded+at*H,n*H*4,hipMemcpyDeviceToDevice,d.stream));
+                    mtp_prologue_device<M>(d,pointers,kinds,n);
+                    check(hipMemcpyAsync(wide->second.workspace+at*S,part,n*S*4,hipMemcpyDeviceToDevice,d.stream));
                 }
-                prefill_span(d,size_t(layer),size_t(layer)+1,size_t(position),size_t(count),nullptr,nullptr,0);
+                prefill_span<M>(d,size_t(layer),size_t(layer)+1,size_t(position),size_t(count),nullptr,nullptr,0);
                 return 0;
             }
         }
-        mtp_prologue_check(d,pointers,kinds,size_t(count));
-        float* hidden=mtp_prologue_hidden(d,size_t(count));
+        mtp_prologue_check<M>(d,pointers,kinds,size_t(count));
+        float* hidden=mtp_prologue_hidden<M>(d,size_t(count));
         phase(d,"pro_begin");
-        check(hipMemcpyAsync(hidden,kept,size_t(count)*10240*4,hipMemcpyDeviceToDevice,d.stream));
-        check(hipMemcpyAsync(mtp_prologue_embeddings(d),embedded,size_t(count)*2560*4,hipMemcpyDeviceToDevice,d.stream));
+        check(hipMemcpyAsync(hidden,kept,size_t(count)*S*4,hipMemcpyDeviceToDevice,d.stream));
+        check(hipMemcpyAsync(mtp_prologue_embeddings(d),embedded,size_t(count)*H*4,hipMemcpyDeviceToDevice,d.stream));
         phase(d,"pro_copy");
-        mtp_prologue_device(d,pointers,kinds,size_t(count));
+        mtp_prologue_device<M>(d,pointers,kinds,size_t(count));
         auto target=d.decoder.find(size_t(layer));
         // (a layer in parts: its rows into the workspace at the pairs' offset, the host running the layer on both devices once
         // over the batch's pairs)
         if (target!=d.decoder.end() && target->second.parts==2) {
             if (offset+count>target->second.capacity) throw std::runtime_error("MTP prompt rows have no compatible MTP layer");
-            check(hipMemcpyAsync(target->second.workspace+size_t(offset)*10240,hidden,size_t(count)*10240*4,hipMemcpyDeviceToDevice,
+            check(hipMemcpyAsync(target->second.workspace+size_t(offset)*S,hidden,size_t(count)*S*4,hipMemcpyDeviceToDevice,
                                  d.stream));
             return 0;
         }
         if (count==1) {
-            std::vector<float> one(10240),output(10240);
-            download(d,one.data(),hidden,10240*4);
-            verify_span(d,size_t(layer),size_t(layer)+1,size_t(position),1,one.data(),output.data());
+            std::vector<float> one(S),output(S);
+            download(d,one.data(),hidden,S*4);
+            verify_span<M>(d,size_t(layer),size_t(layer)+1,size_t(position),1,one.data(),output.data());
             return 0;
         }
         if (target==d.decoder.end() || count>target->second.capacity)
             throw std::runtime_error("MTP prompt rows have no compatible MTP layer");
-        check(hipMemcpyAsync(target->second.workspace,hidden,size_t(count)*10240*4,hipMemcpyDeviceToDevice,d.stream));
-        prefill_span(d,size_t(layer),size_t(layer)+1,size_t(position),size_t(count),nullptr,nullptr,0);
+        check(hipMemcpyAsync(target->second.workspace,hidden,size_t(count)*S*4,hipMemcpyDeviceToDevice,d.stream));
+        prefill_span<M>(d,size_t(layer),size_t(layer)+1,size_t(position),size_t(count),nullptr,nullptr,0);
         return 0;
+        });
     } catch (const HybridWaitTimeout&) { return recover_hybrid_wait(handle); }
     catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
@@ -1155,32 +1222,40 @@ int sd_mtp_prompt_rows(void* handle,void* const* pointers,const int* kinds,void*
         // The rows reached the stash on its own stream (sd_prefill_handoff): wait for them there.
         check(hipStreamSynchronize(s.stream));
         Device& d=device(handle);
-        mtp_prologue_check(d,pointers,kinds,size_t(count));
-        float* hidden=mtp_prologue_hidden(d,size_t(count));
-        if (previous) upload(d,hidden,previous,10240*4);
-        if (stashed) check(hipMemcpyPeerAsync(hidden+(size_t(count)-stashed)*10240,d.ordinal,rows+size_t(first)*10240,
-                                              s.ordinal,stashed*10240*4,d.stream));
-        upload(d,mtp_prologue_embeddings(d),embeddings,size_t(count)*2560*4);
-        mtp_prologue_device(d,pointers,kinds,size_t(count));
-        if (count==1) {
-            // One pair goes through the MTP layer as a verification row, as a host row would.
-            std::vector<float> row(10240),output(10240);
-            download(d,row.data(),hidden,10240*4);
-            verify_span(d,size_t(layer),size_t(layer)+1,size_t(position),1,row.data(),output.data());
-            return 0;
-        }
-        auto target=d.decoder.find(size_t(layer));
-        if (target==d.decoder.end() || count>target->second.capacity)
-            throw std::runtime_error("MTP prompt rows have no compatible MTP layer");
-        check(hipMemcpyAsync(target->second.workspace,hidden,size_t(count)*10240*4,hipMemcpyDeviceToDevice,d.stream));
-        prefill_span(d,size_t(layer),size_t(layer)+1,size_t(position),size_t(count),nullptr,nullptr,0);
+        with_qwen_model(d.qwen_model,[&](auto m) {
+            using M=decltype(m);
+            constexpr size_t H=M::hidden, S=4*M::hidden;   // an embedding row; a hidden row (the four streams)
+            mtp_prologue_check<M>(d,pointers,kinds,size_t(count));
+            float* hidden=mtp_prologue_hidden<M>(d,size_t(count));
+            if (previous) upload(d,hidden,previous,S*4);
+            if (stashed) check(hipMemcpyPeerAsync(hidden+(size_t(count)-stashed)*S,d.ordinal,rows+size_t(first)*S,
+                                                  s.ordinal,stashed*S*4,d.stream));
+            upload(d,mtp_prologue_embeddings(d),embeddings,size_t(count)*H*4);
+            mtp_prologue_device<M>(d,pointers,kinds,size_t(count));
+            if (count==1) {
+                // One pair goes through the MTP layer as a verification row, as a host row would.
+                std::vector<float> row(S),output(S);
+                download(d,row.data(),hidden,S*4);
+                verify_span<M>(d,size_t(layer),size_t(layer)+1,size_t(position),1,row.data(),output.data());
+                return;
+            }
+            auto target=d.decoder.find(size_t(layer));
+            if (target==d.decoder.end() || count>target->second.capacity)
+                throw std::runtime_error("MTP prompt rows have no compatible MTP layer");
+            check(hipMemcpyAsync(target->second.workspace,hidden,size_t(count)*S*4,hipMemcpyDeviceToDevice,d.stream));
+            prefill_span<M>(d,size_t(layer),size_t(layer)+1,size_t(position),size_t(count),nullptr,nullptr,0);
+        });
         return 0;
     } catch (const HybridWaitTimeout&) { return recover_hybrid_wait(handle); }
     catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
 int sd_ple_rows(void* handle,void* const* pointers,const int* kinds,void* history,uint64_t steps,
                 const float* embeddings,const float* hidden,float* output) {
-    try { ple(device(handle),pointers,kinds,history,size_t(steps),embeddings,hidden,output,nullptr,true); return 0; }
+    try {
+        Device& d=device(handle);
+        with_qwen_model(d.qwen_model,[&](auto m) { ple<decltype(m)>(d,pointers,kinds,history,size_t(steps),embeddings,hidden,output,nullptr,true); });
+        return 0;
+    }
     catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
 // Copy one owned allocation onto another of the same size (state snapshots).

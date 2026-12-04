@@ -22,7 +22,9 @@ int sd_helper_moe(void* handle,uint64_t layer,void* plan) {
     try {
         auto& value=device(handle);
         auto found=value.resident.find(plan);
-        if (layer>48 || found==value.resident.end() || !found->second->part || found->second->shared ||
+        // (the model's layers and its MTP layer after them)
+        const size_t layers=with_qwen_model(value.qwen_model,[](auto m) { return size_t(decltype(m)::layers); });
+        if (layer>layers || found==value.resident.end() || !found->second->part || found->second->shared ||
             value.helper_moe.count(size_t(layer)))
             throw std::runtime_error("invalid resident MoE helper");
         value.helper_moe.emplace(size_t(layer),plan);
@@ -93,7 +95,9 @@ int sd_expert_slots_retain_prepare(void* handle,const uint64_t* layers,uint64_t 
                                    uint64_t capacity,uint64_t margin,int* retained) {
     try {
         auto& d=device(handle);
-        if (!retained || (count && !layers) || count>49 || capacity>262144)
+        // (at most a layer each of the model's layers and its MTP layer)
+        const size_t most=with_qwen_model(d.qwen_model,[](auto m) { return size_t(decltype(m)::layers)+1; });
+        if (!retained || (count && !layers) || count>most || capacity>262144)
             throw std::runtime_error("invalid retained expert cache growth");
         *retained=0; d.slots.retained_oom=false;
         if (d.slots.growth) throw std::runtime_error("retained expert growth already active");
@@ -113,7 +117,7 @@ int sd_expert_slots_retain_prepare(void* handle,const uint64_t* layers,uint64_t 
         for (size_t i=0;i<size_t(count);++i) {
             if (!visited.insert(layers[i]).second) throw std::runtime_error("duplicate retained K/V layer");
             auto found=d.decoder.find(size_t(layers[i]));
-            if (found==d.decoder.end() || decoder_linear(size_t(layers[i])) || found->second.parts!=1)
+            if (found==d.decoder.end() || decoder_linear(d,size_t(layers[i])) || found->second.parts!=1)
                 throw std::runtime_error("invalid retained K/V layer");
             const auto& plan=found->second;
             if (capacity<=plan.context) continue;
@@ -879,18 +883,23 @@ int sd_hybrid_wait_check(void* handle) {
         auto* counters = reinterpret_cast<volatile uint32_t*>(d.exchange + hybrid_sequence_slot);
         auto* gpu_counters = reinterpret_cast<volatile uint32_t*>(d.exchange_device + hybrid_sequence_slot);
         const int32_t needs_result = 1, no_result = 0;
+        // (the CPU's result a layer is a row of the device's model's hidden values)
+        const size_t hidden = with_qwen_model(d.qwen_model, [](auto m) { return size_t(decltype(m)::hidden); });
         auto launch_wait = [&](uint64_t timeout, bool cpu_result = true) {
             check(hipMemcpyAsync(hybrid_need(d), cpu_result ? &needs_result : &no_result, sizeof(needs_result), hipMemcpyHostToDevice, d.stream));
-            hybrid_await<<<1, 256, 0, d.stream>>>(gpu_counters, d.exchange_device, d.cpu_partial, timeout, hybrid_need(d), HYBRID_AWAITED(d),
-                                               d.flags + hybrid_await_device_failed);
+            with_qwen_model(d.qwen_model, [&](auto m) {
+                using M = decltype(m);
+                hybrid_await<M><<<1, 256, 0, d.stream>>>(gpu_counters, d.exchange_device, d.cpu_partial, timeout, hybrid_need(d), HYBRID_AWAITED(d),
+                                                       d.flags + hybrid_await_device_failed);
 #if defined(__HIPCC__)
-            hybrid_tick<<<1, 1, 0, d.stream>>>(d.flags + 1, gpu_counters, hybrid_clock(d), false, hybrid_need(d), nullptr, nullptr, 0,
-                                             hybrid_plan_room(d) + hybrid_plan_histogram);
+                hybrid_tick<<<1, 1, 0, d.stream>>>(d.flags + 1, gpu_counters, hybrid_clock(d), false, hybrid_need(d), nullptr, nullptr, 0,
+                                                 hybrid_plan_room(d) + hybrid_plan_histogram);
 #else
-            // No routes are needed for this handshake; the existing tick still advances the export counter.
-            hybrid_tick<<<1, 256, 0, d.stream>>>(d.flags + 1, gpu_counters, hybrid_clock(d), false, hybrid_need(d), nullptr, nullptr, 0,
-                                               hybrid_plan_room(d) + hybrid_plan_histogram, false, nullptr, nullptr, nullptr, 0);
+                // No routes are needed for this handshake; the existing tick still advances the export counter.
+                hybrid_tick<M><<<1, 256, 0, d.stream>>>(d.flags + 1, gpu_counters, hybrid_clock(d), false, hybrid_need(d), nullptr, nullptr, 0,
+                                                      hybrid_plan_room(d) + hybrid_plan_histogram, false, nullptr, nullptr, nullptr, 0);
 #endif
+            });
             check(hipGetLastError());
         };
         auto awaited_count = [&]() -> uint32_t {
@@ -946,7 +955,7 @@ int sd_hybrid_wait_check(void* handle) {
             throw std::runtime_error("the expired hybrid wait was not recovered");
         {
             HybridAwait await(d);
-            for (size_t i = 0; i < 2560; ++i) d.exchange[i] = 42.0f;
+            for (size_t i = 0; i < hidden; ++i) d.exchange[i] = 42.0f;
             await.launched = 1;
             await.publish();
             launch_wait(d.await_timeout);
@@ -954,7 +963,7 @@ int sd_hybrid_wait_check(void* handle) {
             check(hipStreamSynchronize(d.stream));
             await.check_failed();
         }
-        std::vector<float> result(2560);
+        std::vector<float> result(hidden);
         check(hipMemcpy(result.data(), d.cpu_partial, result.size() * sizeof(float), hipMemcpyDeviceToHost));
         if (d.hybrid_sequence != 4 || counters[0] != 4 ||
             counters[hybrid_published_slot] != completed_awaits || awaited_count() != completed_awaits || counters[hybrid_await_failed_slot] || device_failed() ||
@@ -965,77 +974,92 @@ int sd_hybrid_wait_check(void* handle) {
 }
 // Development (tests/router_gpu.rs): a partially resident layer's router on the given weights, once as the separate kernels run it and then as
 // the one kernel (hybrid_router) runs it, `repeats` launches of a captured graph with the buffers cleared between them. `router` is `experts` rows of
-// 2560 values and `gate` one row, of kind 30 (BF16) or 0 (F32); `input` is `rows` rows of 2560 floats. Every result holds two copies, the separate
-// kernels' and then the one kernel's: scores (rows x (experts + 1)), selected (rows x 10), probabilities (rows x 11) and exported (rows x
-// hybrid_row_floats, as the host reads it). With `assist` more than 0 the layer's GPU assists that many absent routes (as sd_hybrid_assist_level does), where
-// the export marks them. *fused is 0, and the second copy left alone, where the one kernel does not take these (HIP, other shapes).
+// the device's model's hidden values and `gate` one row, of kind 30 (BF16) or 0 (F32); `input` is `rows` rows of hidden floats. Every result holds two
+// copies, the separate kernels' and then the one kernel's: scores (rows x (experts + 1)), selected (rows x top_k), probabilities (rows x (top_k + 1))
+// and exported (rows x hybrid_row_floats, as the host reads it). With `assist` more than 0 the layer's GPU assists that many absent routes (as
+// sd_hybrid_assist_level does), where the export marks them. *fused is 0, and the second copy left alone, where the one kernel does not take these
+// (HIP, other shapes).
+extern "C++" {
+template<class M>
+static void hybrid_route_check(Device& d, const void* router, int router_kind, const void* gate, int gate_kind, uint64_t experts, uint64_t rows,
+                               const float* input, uint32_t repeats, uint32_t assist, int* fused, float* scores, int32_t* selected,
+                               float* probabilities, float* exported) {
+    constexpr size_t W = M::hidden, K = M::top_k, routes = M::top_k + 1;
+    // (4500 floats a route hold hybrid_scratch's layout a route: gate and up, product, output and probability)
+    static_assert(3 * M::ffn + W + 2 <= 4500, "a route's router scratch outgrew its bound");
+    if (!router || !gate || !input || !fused || !scores || !selected || !probabilities || !exported || experts < K || experts > M::experts ||
+        !rows || rows > hybrid_rows || !repeats || (router_kind != 0 && router_kind != 30) || (gate_kind != 0 && gate_kind != 30))
+        throw std::runtime_error("invalid hybrid router check");
+    const size_t E = size_t(experts), R = size_t(rows), stride = W + 4;
+    std::vector<void*> buffers;
+    struct Release {
+        std::vector<void*>& all; Device& device; float* exchange; uint32_t assist;
+        ~Release() { device.exchange_device = exchange; device.assist = assist; for (void* pointer : all) cleanup(hipFree(pointer)); }
+    } release{buffers, d, d.exchange_device, d.assist};
+    const auto allocate = [&](size_t bytes) { void* pointer = nullptr; check(hipMalloc(&pointer, bytes)); buffers.push_back(pointer); return pointer; };
+    const size_t router_row = W * (router_kind == 30 ? 2 : 4), gate_row = W * (gate_kind == 30 ? 2 : 4);
+    void* device_router = allocate(E * router_row); upload(d, device_router, router, E * router_row);
+    void* device_gate = allocate(gate_row); upload(d, device_gate, gate, gate_row);
+    std::vector<float> rows_in(R * stride, 0.0f);
+    for (size_t r = 0; r < R; ++r) std::copy(input + r * W, input + (r + 1) * W, rows_in.begin() + r * stride);
+    auto* device_input = static_cast<float*>(allocate(rows_in.size() * 4)); upload(d, device_input, rows_in.data(), rows_in.size() * 4);
+    ResidentMoe plan;
+    plan.experts = E; plan.hybrid = true;
+    if (assist) {   // (the banks the GPU reads in place: any address, a byte each)
+        for (size_t role = 0; role < 3; ++role) { plan.mapped[role] = static_cast<const uint8_t*>(device_router); plan.host_bytes[role] = 1; }
+        d.assist = assist;
+    }
+    plan.weights.assign((E + 1) * 3 + 2, Matrix{});
+    plan.weights[(E + 1) * 3] = {static_cast<const uint8_t*>(device_router), router_row, E, W, 0, 0, 0, router_kind};
+    plan.weights[(E + 1) * 3 + 1] = {static_cast<const uint8_t*>(device_gate), gate_row, 1, W, 0, 0, 0, gate_kind};
+    // (every third expert is resident: any address stands for its data)
+    std::vector<MoeGroup> groups(E + 1, MoeGroup{});
+    for (size_t e = 0; e < E; e += 3) groups[e].weights[0].data = static_cast<const uint8_t*>(device_router);
+    plan.table = allocate(groups.size() * sizeof(MoeGroup)); upload(d, plan.table, groups.data(), groups.size() * sizeof(MoeGroup));
+    const size_t workspace_bytes = R * routes * 4500 * 4, exported_bytes = R * hybrid_row_floats * 4, output_bytes = R * (E + 1) * 4;
+    plan.workspace = static_cast<float*>(allocate(workspace_bytes));
+    auto* exchange = static_cast<float*>(allocate(exported_bytes));
+    d.exchange_device = exchange;
+    const HybridScratch s = hybrid_scratch<M>(plan, R);
+    const auto clear = [&]() {
+        check(hipMemsetAsync(plan.workspace, 0, workspace_bytes, d.stream));
+        check(hipMemsetAsync(exchange, 0, exported_bytes, d.stream));
+        check(hipMemsetAsync(d.output, 0, output_bytes, d.stream));
+    };
+    const auto collect = [&](size_t copy) {
+        download(d, scores + copy * R * (E + 1), d.output, output_bytes);
+        download(d, selected + copy * R * K, s.selected, R * K * 4);
+        download(d, probabilities + copy * R * routes, s.probabilities, R * routes * 4);
+        download(d, exported + copy * R * hybrid_row_floats, exchange, exported_bytes);
+    };
+    clear();
+    hybrid_route_export_separate<M>(d, plan, device_input, R, stride);
+    collect(0);
+    *fused = 0;
+#if !defined(__HIPCC__)
+    clear();
+    if (hybrid_router_launch<M>(d, plan, s, device_input, R, stride)) {   // (the shapes it takes: once as ever, then as the graph's replays)
+        static std::atomic<size_t> variants{0};
+        const size_t variant = ++variants;
+        for (uint32_t launch = 0; launch < repeats; ++launch) {
+            clear();
+            run_graph(d, "hybrid-router-check", nullptr, 0, variant, [&]() { hybrid_router_launch<M>(d, plan, s, device_input, R, stride); });
+        }
+        collect(1);
+        *fused = 1;
+    }
+#endif
+}
+} // extern "C++"
 int sd_hybrid_route_check(void* handle, const void* router, int router_kind, const void* gate, int gate_kind, uint64_t experts, uint64_t rows,
                           const float* input, uint32_t repeats, uint32_t assist, int* fused, float* scores, int32_t* selected,
                           float* probabilities, float* exported) {
     try {
         auto& d = device(handle);
-        if (!router || !gate || !input || !fused || !scores || !selected || !probabilities || !exported || experts < 10 || experts > 512 ||
-            !rows || rows > hybrid_rows || !repeats || (router_kind != 0 && router_kind != 30) || (gate_kind != 0 && gate_kind != 30))
-            throw std::runtime_error("invalid hybrid router check");
-        const size_t E = size_t(experts), R = size_t(rows), stride = 2564;
-        std::vector<void*> buffers;
-        struct Release {
-            std::vector<void*>& all; Device& device; float* exchange; uint32_t assist;
-            ~Release() { device.exchange_device = exchange; device.assist = assist; for (void* pointer : all) cleanup(hipFree(pointer)); }
-        } release{buffers, d, d.exchange_device, d.assist};
-        const auto allocate = [&](size_t bytes) { void* pointer = nullptr; check(hipMalloc(&pointer, bytes)); buffers.push_back(pointer); return pointer; };
-        const size_t router_row = 2560 * (router_kind == 30 ? 2 : 4), gate_row = 2560 * (gate_kind == 30 ? 2 : 4);
-        void* device_router = allocate(E * router_row); upload(d, device_router, router, E * router_row);
-        void* device_gate = allocate(gate_row); upload(d, device_gate, gate, gate_row);
-        std::vector<float> rows_in(R * stride, 0.0f);
-        for (size_t r = 0; r < R; ++r) std::copy(input + r * 2560, input + (r + 1) * 2560, rows_in.begin() + r * stride);
-        auto* device_input = static_cast<float*>(allocate(rows_in.size() * 4)); upload(d, device_input, rows_in.data(), rows_in.size() * 4);
-        ResidentMoe plan;
-        plan.experts = E; plan.hybrid = true;
-        if (assist) {   // (the banks the GPU reads in place: any address, a byte each)
-            for (size_t role = 0; role < 3; ++role) { plan.mapped[role] = static_cast<const uint8_t*>(device_router); plan.host_bytes[role] = 1; }
-            d.assist = assist;
-        }
-        plan.weights.assign((E + 1) * 3 + 2, Matrix{});
-        plan.weights[(E + 1) * 3] = {static_cast<const uint8_t*>(device_router), router_row, E, 2560, 0, 0, 0, router_kind};
-        plan.weights[(E + 1) * 3 + 1] = {static_cast<const uint8_t*>(device_gate), gate_row, 1, 2560, 0, 0, 0, gate_kind};
-        // (every third expert is resident: any address stands for its data)
-        std::vector<MoeGroup> groups(E + 1, MoeGroup{});
-        for (size_t e = 0; e < E; e += 3) groups[e].weights[0].data = static_cast<const uint8_t*>(device_router);
-        plan.table = allocate(groups.size() * sizeof(MoeGroup)); upload(d, plan.table, groups.data(), groups.size() * sizeof(MoeGroup));
-        const size_t workspace_bytes = R * 11 * 4500 * 4, exported_bytes = R * hybrid_row_floats * 4, output_bytes = R * (E + 1) * 4;
-        plan.workspace = static_cast<float*>(allocate(workspace_bytes));
-        auto* exchange = static_cast<float*>(allocate(exported_bytes));
-        d.exchange_device = exchange;
-        const HybridScratch s = hybrid_scratch(plan, R);
-        const auto clear = [&]() {
-            check(hipMemsetAsync(plan.workspace, 0, workspace_bytes, d.stream));
-            check(hipMemsetAsync(exchange, 0, exported_bytes, d.stream));
-            check(hipMemsetAsync(d.output, 0, output_bytes, d.stream));
-        };
-        const auto collect = [&](size_t copy) {
-            download(d, scores + copy * R * (E + 1), d.output, output_bytes);
-            download(d, selected + copy * R * 10, s.selected, R * 10 * 4);
-            download(d, probabilities + copy * R * 11, s.probabilities, R * 11 * 4);
-            download(d, exported + copy * R * hybrid_row_floats, exchange, exported_bytes);
-        };
-        clear();
-        hybrid_route_export_separate(d, plan, device_input, R, stride);
-        collect(0);
-        *fused = 0;
-#if !defined(__HIPCC__)
-        clear();
-        if (hybrid_router_launch(d, plan, s, device_input, R, stride)) {   // (the shapes it takes: once as ever, then as the graph's replays)
-            static std::atomic<size_t> variants{0};
-            const size_t variant = ++variants;
-            for (uint32_t launch = 0; launch < repeats; ++launch) {
-                clear();
-                run_graph(d, "hybrid-router-check", nullptr, 0, variant, [&]() { hybrid_router_launch(d, plan, s, device_input, R, stride); });
-            }
-            collect(1);
-            *fused = 1;
-        }
-#endif
+        with_qwen_model(d.qwen_model, [&](auto m) {
+            hybrid_route_check<decltype(m)>(d, router, router_kind, gate, gate_kind, experts, rows, input, repeats, assist, fused, scores, selected,
+                                            probabilities, exported);
+        });
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }

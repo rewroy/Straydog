@@ -403,9 +403,9 @@ void linears_norm(Device& value, const sd_linear* items, uint64_t count, const f
     size_t waves = 0;
     bool uniform = gemv_prologue_plan(value, matrices, size_t(count), input, op_lanes, list, waves);
     for (size_t i = 0; uniform && i < count; ++i) uniform = matrices[i].kind == matrices[0].kind;
-    // (gemv() takes other kernels for BF16 rows and a lone 2560 x 6144 matrix)
+    // (gemv() takes other kernels for BF16 rows and a lone Qwen output projection)
     const int kind = matrices[0].kind;
-    if (uniform && kind != 30 && !(count == 1 && matrices[0].rows == 2560 && matrices[0].cols == 6144)) {
+    if (uniform && kind != 30 && !(count == 1 && gemv_output_projection(matrices[0]))) {
         const NormTail tail{x, weight, uint32_t(width), eps, normed, side};
         const unsigned blocks = unsigned((waves + 7) / 8);
         // (256 threads, whatever gemv() would take: the same waves, rows, lanes and dots)

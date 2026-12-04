@@ -1,6 +1,6 @@
-// Qwen3.8's layers split across two GPUs (docs/DESIGN.md §8). Both devices run every layer of a pass at once, each its part
-// (QwenHeads<2>): half of a DeltaNet's heads (8 key heads and the 24 value heads that read them) or of an attention layer's
-// (12 query heads and their K/V head), with their rows of the projections and their columns of the output projection; half of the
+// A Qwen model's layers split across two GPUs (docs/DESIGN.md §8). Both devices run every layer of a pass at once, each its part
+// (QwenHeads<M, 2>): half of a DeltaNet's heads (half its key heads and the value heads that read them) or of an attention layer's
+// (half its query heads and their K/V head), with their rows of the projections and their columns of the output projection; half of the
 // routed experts; and half of the shared expert's width (rows of gate and up, columns of down). Both keep the whole residual
 // streams and compute the HyperConnections and the router alike, so they select the same experts; the attention's indexer alike
 // for a pass's few rows, and for a prompt's chunks shared out in turn (qsa_prefill's), the selected blocks exchanged: both hold the
@@ -13,56 +13,71 @@
 
 namespace sdgpu {
 
-// A part's sum for a pass's rows (at most ROWS, 4 or 8): this device's part of `steps` rows of 2560 goes into the other's inbox slot,
-// the other's flag is raised, and once this device's is, each row's two parts are added and go into the four residual streams
-// as a whole layer's residual update does (hidden[s] += mix[s] * sum, mix after the row's 2560 inputs, `mixed_stride` apart):
+// The rows of the link's inbox slots keep Qwen3.8's width for every model: qwen_inbox_row values a row (floats in a sum's slot, halves in a
+// scatter's or a gather's), a narrower model's row using its front; the slots' capacities are sized by them.
+constexpr size_t qwen_inbox_row = 2560;
+// Where value g * width of a model's rows laid end to end (`width` values a unit, a row of whole units) is in rows of qwen_inbox_row.
+template<class M, size_t width>
+__device__ __forceinline__ size_t qwen_inbox_at(size_t g) {
+    constexpr size_t units = M::hidden / width;
+    static_assert(M::hidden % width == 0 && M::hidden <= qwen_inbox_row, "a row of whole units within an inbox row");
+    if constexpr (M::hidden == qwen_inbox_row) return g * width;
+    else return (g / units) * qwen_inbox_row + (g % units) * width;
+}
+
+// A part's sum for a pass's rows (at most ROWS, 4 or 8): this device's part of `steps` rows of hidden values goes into the other's inbox
+// slot, the other's flag is raised, and once this device's is, each row's two parts are added and go into the four residual streams
+// as a whole layer's residual update does (hidden[s] += mix[s] * sum, mix after the row's hidden inputs, `mixed_stride` apart):
 // link_sum_kernel's steps.
 #if defined(__HIPCC__)
 // A layer's expert outputs as a part (moe_part_partial's sum, formed by the sum's own block: one launch less a layer).
 struct QwenExpertPart {
     const float* outputs; const float* probabilities; const int32_t* selected; const MoeGroup* groups; bool shared;
 };
-// Vectorized 2-rank all-reduce + residual stream update for 1..8 decode/verify rows (2560 = 640 float4s per row).
-// Single row (multi == false): 1 block x 640 threads (1 float4/thread, zero grid-barrier atomic).
-// Multiple rows (multi == true): 2*steps blocks x 320 threads (1 float4/thread, up to 16 CUs in parallel).
+// Vectorized 2-rank all-reduce + residual stream update for 1..8 decode/verify rows (hidden / 4 float4s per row: Qwen3.8 640).
+// Single row (multi == false): 1 block x hidden / 4 threads (1 float4/thread, zero grid-barrier atomic).
+// Multiple rows (multi == true): 2*steps blocks x hidden / 8 threads (1 float4/thread, up to 16 CUs in parallel).
 // Uses 64-bit system-scope PCIe transfers (link_send64 / link_load64) and relaxed spin polling (peer_flag_load).
-template<bool experts, bool multi>
-__global__ void __launch_bounds__(multi ? 320 : 640) qwen_part_sum(const float* part, QwenExpertPart moe, uint32_t steps, float* hidden,
+template<class M, bool experts, bool multi>
+__global__ void __launch_bounds__(multi ? M::hidden / 8 : M::hidden / 4) qwen_part_sum(const float* part, QwenExpertPart moe, uint32_t steps, float* hidden,
                                                                    const float* mixed, size_t mixed_stride, uint32_t* state, uint32_t* peer_flag,
                                                                    float* peer_inbox, const float* inbox, size_t capacity, uint64_t timeout) { SD_KERNEL_ACQUIRE;
+    constexpr uint32_t H = uint32_t(M::hidden), K = uint32_t(M::top_k);
+    static_assert(M::hidden % 8 == 0 && M::hidden / 8 > M::top_k, "a thread a float4, and the routes' flags within the block");
     __shared__ uint32_t sent;
-    __shared__ bool held[10];
-    __shared__ float prob[11];
+    __shared__ bool held[K];
+    __shared__ float prob[K + 1];
     const uint32_t token = multi ? (blockIdx.x >> 1) : 0u;
-    const uint32_t col4 = multi ? ((blockIdx.x & 1u) * 320u + threadIdx.x) : threadIdx.x;
+    const uint32_t col4 = multi ? ((blockIdx.x & 1u) * (H / 8) + threadIdx.x) : threadIdx.x;
     const uint32_t col = col4 * 4u;
     if (!threadIdx.x) sent = state[0] + 1;
     if constexpr (experts) {
-        if (threadIdx.x < 10) {
-            held[threadIdx.x] = moe.groups[moe.selected[token * 10 + threadIdx.x]].weights[2].data != nullptr;
-            prob[threadIdx.x] = moe.probabilities[token * 11 + threadIdx.x];
-        } else if (threadIdx.x == 10) {
-            prob[10] = moe.probabilities[token * 11 + 10];
+        if (threadIdx.x < K) {
+            held[threadIdx.x] = moe.groups[moe.selected[token * K + threadIdx.x]].weights[2].data != nullptr;
+            prob[threadIdx.x] = moe.probabilities[token * (K + 1) + threadIdx.x];
+        } else if (threadIdx.x == K) {
+            prob[K] = moe.probabilities[token * (K + 1) + K];
         }
     }
     __syncthreads();
     const uint32_t next = sent;
     const size_t slot = size_t(next & 1) * capacity;
-    const uint32_t idx = token * 2560u + col;
+    // (the part's rows are the model's width; the inbox's rows are qwen_inbox_row floats apart)
+    const uint32_t idx = token * H + col, at = token * uint32_t(qwen_inbox_row) + col;
     float4 own;
     if constexpr (experts) {
         own = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         #pragma unroll
-        for (size_t route = 0; route < 10; ++route) {
+        for (size_t route = 0; route < K; ++route) {
             if (held[route]) {
                 const float p = prob[route];
-                const float4 v = *reinterpret_cast<const float4*>(moe_route_output(moe.outputs, steps, false, token, route) + col);
+                const float4 v = *reinterpret_cast<const float4*>(moe_route_output<M>(moe.outputs, steps, false, token, route) + col);
                 own.x += p * v.x; own.y += p * v.y; own.z += p * v.z; own.w += p * v.w;
             }
         }
         if (moe.shared) {
-            const float p = prob[10];
-            const float4 v = *reinterpret_cast<const float4*>(moe.outputs + (token * 11 + 10) * 2560 + col);
+            const float p = prob[K];
+            const float4 v = *reinterpret_cast<const float4*>(moe.outputs + (token * (K + 1) + K) * H + col);
             own.x += p * v.x; own.y += p * v.y; own.z += p * v.z; own.w += p * v.w;
         }
     } else {
@@ -71,8 +86,8 @@ __global__ void __launch_bounds__(multi ? 320 : 640) qwen_part_sum(const float* 
     uint64_t lo, hi;
     memcpy(&lo, &own.x, 8);
     memcpy(&hi, &own.z, 8);
-    link_send64(peer_inbox + slot + idx, lo);
-    link_send64(peer_inbox + slot + idx + 2, hi);
+    link_send64(peer_inbox + slot + at, lo);
+    link_send64(peer_inbox + slot + at + 2, hi);
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     if (!threadIdx.x) {
@@ -96,16 +111,16 @@ __global__ void __launch_bounds__(multi ? 320 : 640) qwen_part_sum(const float* 
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     }
     __syncthreads();
-    const uint64_t rlo = link_load64(inbox + slot + idx);
-    const uint64_t rhi = link_load64(inbox + slot + idx + 2);
+    const uint64_t rlo = link_load64(inbox + slot + at);
+    const uint64_t rhi = link_load64(inbox + slot + at + 2);
     float4 theirs;
     memcpy(&theirs.x, &rlo, 8);
     memcpy(&theirs.z, &rhi, 8);
     const float4 total = make_float4(own.x + theirs.x, own.y + theirs.y, own.z + theirs.z, own.w + theirs.w);
-    const float* mix = mixed + token * mixed_stride + 2560;
+    const float* mix = mixed + token * mixed_stride + H;
     #pragma unroll
     for (uint32_t stream = 0; stream < 4; ++stream) {
-        float4* dst = reinterpret_cast<float4*>(hidden + token * 10240 + stream * 2560 + col);
+        float4* dst = reinterpret_cast<float4*>(hidden + token * 4 * H + stream * H + col);
         float4 h = *dst;
         const float m = mix[stream];
         h.x += m * total.x; h.y += m * total.y; h.z += m * total.z; h.w += m * total.w;
@@ -155,27 +170,30 @@ __device__ inline uint4 qwen_round8(const float* from, float* back) {
     return make_uint4(qwen_half2_bits(h0), qwen_half2_bits(h1), qwen_half2_bits(h2), qwen_half2_bits(h3));
 }
 // The other's rows [first, first + count) of this device's part, in FP16, into the other's inbox slot.
+template<class M>
 __global__ void qwen_scatter_send(const float* part, size_t first, size_t count, __half* peer_inbox, const uint32_t* state,
                                   size_t capacity) {
-    uint4* slot = reinterpret_cast<uint4*>(peer_inbox + size_t((state[0] + 1) & 1) * capacity);
-    const float* rows = part + first * 2560;
-    for (size_t g = size_t(blockIdx.x) * blockDim.x + threadIdx.x; g < count * 320; g += size_t(gridDim.x) * blockDim.x)
-        slot[g] = qwen_round8(rows + 8 * g, nullptr);
+    __half* slot = peer_inbox + size_t((state[0] + 1) & 1) * capacity;
+    const float* rows = part + first * M::hidden;
+    for (size_t g = size_t(blockIdx.x) * blockDim.x + threadIdx.x; g < count * (M::hidden / 8); g += size_t(gridDim.x) * blockDim.x)
+        *reinterpret_cast<uint4*>(slot + qwen_inbox_at<M, 8>(g)) = qwen_round8(rows + 8 * g, nullptr);
 }
 // This device's rows of the sum into their streams: its part rounded as the other's was, plus the other's (the mixes after all
-// of the batch's 2560-value rows, decoder_batch_residual's update). A thread adds four columns into the four streams.
+// of the batch's rows of hidden values, decoder_batch_residual's update). A thread adds four columns into the four streams.
+template<class M>
 __global__ void qwen_scatter_residual(const float* part, size_t steps, size_t first, size_t count, const uint32_t* state,
                                       const __half* inbox, size_t capacity, const float* mixed, float* hidden) {
-    const size_t g = size_t(blockIdx.x) * 256 + threadIdx.x, local = g / 640, row = first + local;
+    constexpr size_t H = M::hidden;
+    const size_t g = size_t(blockIdx.x) * 256 + threadIdx.x, local = g / (H / 4), row = first + local;
     if (local >= count) return;
-    const size_t column = (g % 640) * 4;
-    const float4 mine = *reinterpret_cast<const float4*>(part + row * 2560 + column);
-    const float4 theirs = qwen_inbox_half4(inbox + size_t(state[0] & 1) * capacity + local * 2560 + column);
+    const size_t column = (g % (H / 4)) * 4;
+    const float4 mine = *reinterpret_cast<const float4*>(part + row * H + column);
+    const float4 theirs = qwen_inbox_half4(inbox + size_t(state[0] & 1) * capacity + local * qwen_inbox_row + column);
     const float4 total = make_float4(__half2float(__float2half_rn(mine.x)) + theirs.x, __half2float(__float2half_rn(mine.y)) + theirs.y,
                                      __half2float(__float2half_rn(mine.z)) + theirs.z, __half2float(__float2half_rn(mine.w)) + theirs.w);
-    const float* mixes = mixed + steps * 2560 + row * 4;
+    const float* mixes = mixed + steps * H + row * 4;
     for (size_t stream = 0; stream < 4; ++stream) {
-        float4* at = reinterpret_cast<float4*>(hidden + row * 10240 + stream * 2560 + column);
+        float4* at = reinterpret_cast<float4*>(hidden + row * 4 * H + stream * H + column);
         float4 value = *at;
         const float mix = mixes[stream];
         value.x += mix * total.x; value.y += mix * total.y; value.z += mix * total.z; value.w += mix * total.w;
@@ -185,7 +203,8 @@ __global__ void qwen_scatter_residual(const float* part, size_t steps, size_t fi
 // The next HyperConnection's normalize folded into a scatter's residual update (hc_prefill's FP16 path, `normalized`): where
 // hc_normalize_half's halves and denominators of this device's rows go, and the norm it reads.
 struct HcNext { const float* norm; __half* half; float* denominators; };
-inline HcNext hc_next(const float* norm, float* scratch, size_t steps) { return {norm, hc_scratch_half(scratch, steps), scratch}; }
+template<class M>
+inline HcNext hc_next(const float* norm, float* scratch, size_t steps) { return {norm, hc_scratch_half<M>(scratch, steps), scratch}; }
 // A half of this device's inbox.
 __device__ inline float qwen_inbox_half(const __half* at) {
 #if defined(__HIPCC__)
@@ -197,22 +216,25 @@ __device__ inline float qwen_inbox_half(const __half* at) {
 }
 // qwen_scatter_residual with hc_normalize_half after it, on the updated rows still in registers: a block a row, its threads the
 // columns t + 256k of the four streams, each stream's sum of squares in hc_normalize_half's order (the same bits as the two).
+template<class M>
 __global__ void __launch_bounds__(256) qwen_scatter_residual_normalize(const float* part, size_t steps, size_t first, size_t count,
                                                                        const uint32_t* state, const __half* inbox, size_t capacity,
                                                                        const float* mixed, float* hidden, HcNext next) {
+    constexpr size_t H = M::hidden, per_thread = M::hidden / 256;
+    static_assert(M::hidden % 256 == 0, "a stream's columns are whole rounds of the block");
     const size_t local = blockIdx.x, row = first + local, t = threadIdx.x;
-    const __half* theirs = inbox + size_t(state[0] & 1) * capacity + local * 2560;
-    const float* mixes = mixed + steps * 2560 + row * 4;
+    const __half* theirs = inbox + size_t(state[0] & 1) * capacity + local * qwen_inbox_row;
+    const float* mixes = mixed + steps * H + row * 4;
     const float mix[4] = {mixes[0], mixes[1], mixes[2], mixes[3]};
-    float* streams = hidden + row * 10240;
-    float values[4][10], totals[4] = {0, 0, 0, 0};
-    for (size_t k = 0; k < 10; ++k) {
+    float* streams = hidden + row * 4 * H;
+    float values[4][per_thread], totals[4] = {0, 0, 0, 0};
+    for (size_t k = 0; k < per_thread; ++k) {
         const size_t column = t + 256 * k;
-        const float total = __half2float(__float2half_rn(part[row * 2560 + column])) + qwen_inbox_half(theirs + column);
+        const float total = __half2float(__float2half_rn(part[row * H + column])) + qwen_inbox_half(theirs + column);
         for (size_t stream = 0; stream < 4; ++stream) {
             // (explicit FMAs: the residual's as qwen_scatter_residual's compile to, the squares' as hc_normalize_half's)
-            const float value = fmaf(mix[stream], total, streams[stream * 2560 + column]);
-            streams[stream * 2560 + column] = value;
+            const float value = fmaf(mix[stream], total, streams[stream * H + column]);
+            streams[stream * H + column] = value;
             values[stream][k] = value;
             totals[stream] = fmaf(value, value, totals[stream]);
         }
@@ -226,94 +248,105 @@ __global__ void __launch_bounds__(256) qwen_scatter_residual_normalize(const flo
         __syncthreads();
     }
     for (size_t stream = 0; stream < 4; ++stream) {
-        const float denominator = sqrtf(sum[stream][0] / 2560.0f + 1e-6f);
+        const float denominator = sqrtf(sum[stream][0] / float(H) + 1e-6f);
         if (t == 0) next.denominators[local * 4 + stream] = denominator;
-        for (size_t k = 0; k < 10; ++k) {
+        for (size_t k = 0; k < per_thread; ++k) {
             const size_t column = t + 256 * k;
-            next.half[local * 10240 + stream * 2560 + column] =
-                __float2half(hc_f32(values[stream][k] / denominator * next.norm[stream * 2560 + column]));
+            next.half[local * 4 * H + stream * H + column] =
+                __float2half(hc_f32(values[stream][k] / denominator * next.norm[stream * H + column]));
         }
     }
 }
-// A HyperConnection's mixed rows of this device's rows (`local`: their 2560-value rows, then their four mixes each) into the
-// batch's layout, rounded to FP16 as they go to the other's inbox slot (the rows' halves, then the mixes as floats).
+// A HyperConnection's mixed rows of this device's rows (`local`: their rows of hidden values, then their four mixes each) into the
+// batch's layout, rounded to FP16 as they go to the other's inbox slot (the rows' halves, qwen_inbox_row a row, then the mixes as floats).
+template<class M>
 __global__ void qwen_gather_send(const float* local, size_t steps, size_t first, size_t count, float* mixed, __half* peer_inbox,
                                  const uint32_t* state, size_t capacity) {
+    constexpr size_t H = M::hidden, units = M::hidden / 8;
     __half* slot = peer_inbox + size_t((state[0] + 1) & 1) * capacity;
-    for (size_t g = size_t(blockIdx.x) * blockDim.x + threadIdx.x; g < count * 321; g += size_t(gridDim.x) * blockDim.x) {
-        if (g < count * 320) {
-            reinterpret_cast<uint4*>(slot)[g] = qwen_round8(local + 8 * g, mixed + first * 2560 + 8 * g);
+    for (size_t g = size_t(blockIdx.x) * blockDim.x + threadIdx.x; g < count * (units + 1); g += size_t(gridDim.x) * blockDim.x) {
+        if (g < count * units) {
+            *reinterpret_cast<uint4*>(slot + qwen_inbox_at<M, 8>(g)) = qwen_round8(local + 8 * g, mixed + first * H + 8 * g);
         } else {
-            const size_t j = g - count * 320;
-            const float4 mixes = reinterpret_cast<const float4*>(local + count * 2560)[j];
-            reinterpret_cast<float4*>(mixed + steps * 2560 + first * 4)[j] = mixes;
-            reinterpret_cast<float4*>(slot + count * 2560)[j] = mixes;
+            const size_t j = g - count * units;
+            const float4 mixes = reinterpret_cast<const float4*>(local + count * H)[j];
+            reinterpret_cast<float4*>(mixed + steps * H + first * 4)[j] = mixes;
+            reinterpret_cast<float4*>(slot + count * qwen_inbox_row)[j] = mixes;
         }
     }
 }
 // The other's rows [first, first + count) of mixed from this device's inbox slot (`fixed`: from `inbox` as given, one of the slots past
 // the two the sums alternate between).
-template<bool fixed = false>
+template<class M, bool fixed = false>
 __global__ void qwen_gather_receive(size_t steps, size_t first, size_t count, const uint32_t* state, const __half* inbox, size_t capacity,
                                     float* mixed) {
+    constexpr size_t H = M::hidden, units = M::hidden / 4;
     const __half* slot = fixed ? inbox : inbox + size_t(state[0] & 1) * capacity;
-    for (size_t g = size_t(blockIdx.x) * blockDim.x + threadIdx.x; g < count * 641; g += size_t(gridDim.x) * blockDim.x) {
-        if (g < count * 640) reinterpret_cast<float4*>(mixed + first * 2560)[g] = qwen_inbox_half4(slot + 4 * g);
+    for (size_t g = size_t(blockIdx.x) * blockDim.x + threadIdx.x; g < count * (units + 1); g += size_t(gridDim.x) * blockDim.x) {
+        if (g < count * units) reinterpret_cast<float4*>(mixed + first * H)[g] = qwen_inbox_half4(slot + qwen_inbox_at<M, 4>(g));
         else {
-            const size_t j = g - count * 640;
-            reinterpret_cast<float4*>(mixed + steps * 2560 + first * 4)[j] =
-                qwen_inbox_float4(reinterpret_cast<const float*>(slot + count * 2560) + 4 * j);
+            const size_t j = g - count * units;
+            reinterpret_cast<float4*>(mixed + steps * H + first * 4)[j] =
+                qwen_inbox_float4(reinterpret_cast<const float*>(slot + count * qwen_inbox_row) + 4 * j);
         }
     }
 }
 // `part` null: the part is the experts' of `moe` (verify_layer_part's).
+template<class M>
 void qwen_sum_rows(Device& d, const float* part, size_t steps, float* hidden, const float* mixed, size_t mixed_stride,
                    const TokenMoe* moe = nullptr) {
     SumLink& link = d.sums;
-    if (!link.peer || !steps || steps > size_t(gemv_wide_vectors) || steps * 2560 > link.capacity || (!part && !moe))
+    if (!link.peer || !steps || steps > size_t(gemv_wide_vectors) || steps * qwen_inbox_row > link.capacity || (!part && !moe))
         throw std::runtime_error("invalid Straydog part sum");
 #if defined(__HIPCC__)
+    constexpr unsigned one = unsigned(M::hidden / 4), half = unsigned(M::hidden / 8);   // (Qwen3.8: 640 and 320 threads)
     const QwenExpertPart experts = part ? QwenExpertPart{} : QwenExpertPart{moe->outputs, moe->probabilities, moe->selected, moe->groups, moe->plan->shared};
-    #define SD_PART_SUM(HOLDS, MULTI, GRID, BLOCK) qwen_part_sum<HOLDS, MULTI><<<GRID, BLOCK, 0, d.stream>>>(part, experts, uint32_t(steps), hidden, mixed, mixed_stride, link.state, \
+    #define SD_PART_SUM(HOLDS, MULTI, GRID, BLOCK) qwen_part_sum<M, HOLDS, MULTI><<<GRID, BLOCK, 0, d.stream>>>(part, experts, uint32_t(steps), hidden, mixed, mixed_stride, link.state, \
         link.peer_flag, link.peer_inbox, link.inbox, link.capacity, d.await_timeout)
-    if (steps == 1) { if (part) SD_PART_SUM(false, false, 1, 640); else SD_PART_SUM(true, false, 1, 640); }
-    else { if (part) SD_PART_SUM(false, true, unsigned(steps * 2), 320); else SD_PART_SUM(true, true, unsigned(steps * 2), 320); }
+    if (steps == 1) { if (part) SD_PART_SUM(false, false, 1, one); else SD_PART_SUM(true, false, 1, one); }
+    else { if (part) SD_PART_SUM(false, true, unsigned(steps * 2), half); else SD_PART_SUM(true, true, unsigned(steps * 2), half); }
     #undef SD_PART_SUM
     check(hipGetLastError());
 #else
     (void)hidden; (void)mixed; (void)mixed_stride;
-    throw std::runtime_error("Straydog splits Qwen3.8's layers on RDNA4 only");
+    throw std::runtime_error("Straydog splits a Qwen model's layers on RDNA4 only");
 #endif
 }
 // This device's rows of a batch's sum into their streams (reduce-scatter).
 // `next`: the residual update also normalizes the rows for the next HyperConnection (qwen_scatter_residual_normalize).
+template<class M>
 void qwen_scatter_prefill(Device& d, const float* part, size_t steps, BatchRows own, BatchRows other, float* hidden, const float* mixed,
                           const HcNext* next = nullptr) {
+    constexpr size_t units = M::hidden / 8, quads = M::hidden / 4;   // (Qwen3.8: 320 and 640 a row)
     SumLink& link = d.sums;
     // (an inbox slot of `capacity` floats holds twice as many halves; whole 32 bytes, for the 16-byte stores and loads)
-    if (!link.peer || !steps || std::max(own.count, other.count) * 2560 > link.capacity * 2 || link.capacity % 8)
+    if (!link.peer || !steps || std::max(own.count, other.count) * qwen_inbox_row > link.capacity * 2 || link.capacity % 8)
         throw std::runtime_error("invalid Straydog part sum");
-    qwen_scatter_send<<<unsigned(std::min<size_t>((other.count * 320 + 255) / 256, 1024)), 256, 0, d.stream>>>(
+    qwen_scatter_send<M><<<unsigned(std::min<size_t>((other.count * units + 255) / 256, 1024)), 256, 0, d.stream>>>(
         part, other.first, other.count, reinterpret_cast<__half*>(link.peer_inbox), link.state, link.capacity * 2);
     link_signal_kernel<<<1, 1, 0, d.stream>>>(link.state, link.peer_flag, d.await_timeout);
     if (next)
-        qwen_scatter_residual_normalize<<<unsigned(own.count), 256, 0, d.stream>>>(
+        qwen_scatter_residual_normalize<M><<<unsigned(own.count), 256, 0, d.stream>>>(
             part, steps, own.first, own.count, link.state, reinterpret_cast<const __half*>(link.inbox), link.capacity * 2, mixed, hidden,
             *next);
     else
-        qwen_scatter_residual<<<unsigned((own.count * 640 + 255) / 256), 256, 0, d.stream>>>(
+        qwen_scatter_residual<M><<<unsigned((own.count * quads + 255) / 256), 256, 0, d.stream>>>(
             part, steps, own.first, own.count, link.state, reinterpret_cast<const __half*>(link.inbox), link.capacity * 2, mixed, hidden);
     check(hipGetLastError());
 }
+// A gather's slot: each row's halves (qwen_inbox_row a row), then each row's four mixes as floats (eight halves): Qwen3.8's 2568 halves a row.
+constexpr size_t qwen_gather_row = qwen_inbox_row + 8;
 // A HyperConnection's mixed rows of every row of the batch, from this device's rows' (`local`, hc_prefill's layout) and the other's.
+template<class M>
 void qwen_gather_mixed(Device& d, const float* local, size_t steps, BatchRows own, BatchRows other, float* mixed) {
+    constexpr size_t units = M::hidden / 8, quads = M::hidden / 4;   // (Qwen3.8: 320 and 640 a row)
     SumLink& link = d.sums;
-    if (!link.peer || std::max(own.count, other.count) * 2568 > link.capacity * 2 || link.capacity % 8)
+    if (!link.peer || std::max(own.count, other.count) * qwen_gather_row > link.capacity * 2 || link.capacity % 8)
         throw std::runtime_error("invalid Straydog row gather");
-    qwen_gather_send<<<unsigned(std::min<size_t>((own.count * 321 + 255) / 256, 1024)), 256, 0, d.stream>>>(
+    qwen_gather_send<M><<<unsigned(std::min<size_t>((own.count * (units + 1) + 255) / 256, 1024)), 256, 0, d.stream>>>(
         local, steps, own.first, own.count, mixed, reinterpret_cast<__half*>(link.peer_inbox), link.state, link.capacity * 2);
     link_signal_kernel<<<1, 1, 0, d.stream>>>(link.state, link.peer_flag, d.await_timeout);
-    qwen_gather_receive<false><<<unsigned(std::min<size_t>((other.count * 641 + 255) / 256, 1024)), 256, 0, d.stream>>>(
+    qwen_gather_receive<M, false><<<unsigned(std::min<size_t>((other.count * (quads + 1) + 255) / 256, 1024)), 256, 0, d.stream>>>(
         steps, other.first, other.count, link.state, reinterpret_cast<const __half*>(link.inbox), link.capacity * 2, mixed);
     check(hipGetLastError());
 }
@@ -324,15 +357,17 @@ void qwen_gather_mixed(Device& d, const float* local, size_t steps, BatchRows ow
 // `mixed`, which nothing reads until qwen_gather_receive; into a slot of its own in the other's inbox (past the two the sums alternate
 // between: the copy's address is the host's, the alternating slot's the device's count). The slot is free to write once this device's
 // last signal has returned: the other raised its flag for it after it had read the slot's last use (the gather before), as with every slot.
+template<class M>
 __global__ void qwen_gather_stage(const float* local, size_t steps, size_t first, size_t count, float* mixed, __half* stage) {
-    for (size_t g = size_t(blockIdx.x) * blockDim.x + threadIdx.x; g < count * 321; g += size_t(gridDim.x) * blockDim.x) {
-        if (g < count * 320) {
-            reinterpret_cast<uint4*>(stage)[g] = qwen_round8(local + 8 * g, mixed + first * 2560 + 8 * g);
+    constexpr size_t H = M::hidden, units = M::hidden / 8;
+    for (size_t g = size_t(blockIdx.x) * blockDim.x + threadIdx.x; g < count * (units + 1); g += size_t(gridDim.x) * blockDim.x) {
+        if (g < count * units) {
+            *reinterpret_cast<uint4*>(stage + qwen_inbox_at<M, 8>(g)) = qwen_round8(local + 8 * g, mixed + first * H + 8 * g);
         } else {
-            const size_t j = g - count * 320;
-            const float4 mixes = reinterpret_cast<const float4*>(local + count * 2560)[j];
-            reinterpret_cast<float4*>(mixed + steps * 2560 + first * 4)[j] = mixes;
-            reinterpret_cast<float4*>(stage + count * 2560)[j] = mixes;
+            const size_t j = g - count * units;
+            const float4 mixes = reinterpret_cast<const float4*>(local + count * H)[j];
+            reinterpret_cast<float4*>(mixed + steps * H + first * 4)[j] = mixes;
+            reinterpret_cast<float4*>(stage + count * qwen_inbox_row)[j] = mixes;
         }
     }
 }
@@ -348,30 +383,37 @@ void qwen_send_streams(Device& d) {
     check(hipEventCreateWithFlags(&d.send_fork, hipEventDisableTiming));
     check(hipEventCreateWithFlags(&d.send_done, hipEventDisableTiming));
 }
+// (the stage sits in the other's rows of `mixed`, own.count * qwen_gather_row halves within other.count rows of hidden floats)
+template<class M>
 void qwen_gather_fork(Device& d, const float* local, size_t steps, BatchRows own, BatchRows other, float* mixed) {
+    constexpr size_t H = M::hidden, units = M::hidden / 8;
     SumLink& link = d.sums;
-    if (!link.peer || d.send_pending || own.count * 2568 > link.capacity * 2 || link.capacity % 8 || own.count * 2568 * 2 > other.count * 2560 * 4)
+    if (!link.peer || d.send_pending || own.count * qwen_gather_row > link.capacity * 2 || link.capacity % 8 ||
+        own.count * qwen_gather_row * 2 > other.count * H * 4)
         throw std::runtime_error("invalid Straydog row gather");
     qwen_send_streams(d);
-    auto* stage = reinterpret_cast<__half*>(mixed + other.first * 2560);
-    qwen_gather_stage<<<unsigned(std::min<size_t>((own.count * 321 + 255) / 256, 1024)), 256, 0, d.stream>>>(local, steps, own.first, own.count,
-                                                                                                             mixed, stage);
+    auto* stage = reinterpret_cast<__half*>(mixed + other.first * H);
+    qwen_gather_stage<M><<<unsigned(std::min<size_t>((own.count * (units + 1) + 255) / 256, 1024)), 256, 0, d.stream>>>(
+        local, steps, own.first, own.count, mixed, stage);
     check(hipGetLastError());
     // (after the stream's last signal and the stage: the slot is free, and the copy reads what the stage wrote)
     check(hipEventRecord(d.send_fork, d.stream));
     check(hipStreamWaitEvent(d.send_stream, d.send_fork, 0));
-    check(hipMemcpyAsync(link.peer_inbox + qwen_gather_slot * link.capacity, stage, own.count * 2568 * 2, hipMemcpyDefault, d.send_stream));
+    check(hipMemcpyAsync(link.peer_inbox + qwen_gather_slot * link.capacity, stage, own.count * qwen_gather_row * 2, hipMemcpyDefault,
+                         d.send_stream));
     check(hipEventRecord(d.send_done, d.send_stream));
     d.send_pending = true;
 }
 // The signal waits for the copy (an event after it on the send stream); then the other's rows.
+template<class M>
 void qwen_gather_complete(Device& d, size_t steps, BatchRows other, float* mixed) {
+    constexpr size_t quads = M::hidden / 4;
     SumLink& link = d.sums;
-    if (!link.peer || !d.send_pending || other.count * 2568 > link.capacity * 2) throw std::runtime_error("invalid Straydog row gather");
+    if (!link.peer || !d.send_pending || other.count * qwen_gather_row > link.capacity * 2) throw std::runtime_error("invalid Straydog row gather");
     check(hipStreamWaitEvent(d.stream, d.send_done, 0));
     d.send_pending = false;
     link_signal_kernel<<<1, 1, 0, d.stream>>>(link.state, link.peer_flag, d.await_timeout);
-    qwen_gather_receive<true><<<unsigned(std::min<size_t>((other.count * 641 + 255) / 256, 1024)), 256, 0, d.stream>>>(
+    qwen_gather_receive<M, true><<<unsigned(std::min<size_t>((other.count * (quads + 1) + 255) / 256, 1024)), 256, 0, d.stream>>>(
         steps, other.first, other.count, link.state, reinterpret_cast<const __half*>(link.inbox + qwen_gather_slot * link.capacity),
         link.capacity * 2, mixed);
     check(hipGetLastError());
@@ -382,8 +424,10 @@ void qsa_share_signal(Device& d) {
 }
 // This device's rows of the residual streams into the other's (`peer_hidden`, its workspace), then the other's flag raised and this
 // device's waited for: every row on both, as F32.
+template<class M>
 void qwen_gather_hidden(Device& d, const float* hidden, float* peer_hidden, BatchRows own) {
-    check(hipMemcpyAsync(peer_hidden + own.first * 10240, hidden + own.first * 10240, own.count * 10240 * 4, hipMemcpyDefault, d.stream));
+    constexpr size_t S = 4 * M::hidden;
+    check(hipMemcpyAsync(peer_hidden + own.first * S, hidden + own.first * S, own.count * S * 4, hipMemcpyDefault, d.stream));
     link_signal_kernel<<<1, 1, 0, d.stream>>>(d.sums.state, d.sums.peer_flag, d.await_timeout);
     check(hipGetLastError());
 }
@@ -405,24 +449,27 @@ void qwen_sums_settle(Device& d) {
 }
 
 // A device's part of a layer's experts: its routed experts' weighted outputs, in route order, then the shared expert's when it
-// holds it (decode: eleven output slots a row; prefill: the routed rows, then the shared rows).
+// holds it (decode: top_k + 1 output slots a row; prefill: the routed rows, then the shared rows).
+template<class M>
 __global__ void moe_part_partial(const float* outputs, const float* probabilities, const int32_t* selected, const MoeGroup* groups,
                                  size_t steps, bool prefill, bool shared, float* partial) {
+    constexpr size_t H = M::hidden, K = M::top_k;
     const size_t column = size_t(blockIdx.x) * 256 + threadIdx.x, token = blockIdx.y;
-    if (column >= 2560) return;
-    float sum = moe_own_partial(outputs, probabilities, selected, groups, steps, prefill, token, column);
+    if (column >= H) return;
+    float sum = moe_own_partial<M>(outputs, probabilities, selected, groups, steps, prefill, token, column);
     if (shared) {
-        const float* row = prefill ? outputs + (steps * 10 + token) * 2560 : outputs + (token * 11 + 10) * 2560;
-        sum += probabilities[token * 11 + 10] * row[column];
+        const float* row = prefill ? outputs + (steps * K + token) * H : outputs + (token * (K + 1) + K) * H;
+        sum += probabilities[token * (K + 1) + K] * row[column];
     }
-    partial[token * 2560 + column] = sum;
+    partial[token * H + column] = sum;
 }
 
-// The shared expert's half (ResidentMoe::half): silu(gate) * up of its 320 columns, rows of gate and up `stride` apart into rows
-// `product_stride` apart.
+// The shared expert's half (ResidentMoe::half): silu(gate) * up of its ffn / 2 columns (Qwen3.8 320), rows of gate and up `stride` apart
+// into rows `product_stride` apart.
+template<class M>
 __global__ void moe_half_product(const float* gate, const float* up, size_t stride, float* product, size_t product_stride) {
     const size_t row = blockIdx.x;
-    for (size_t column = threadIdx.x; column < 320; column += blockDim.x) {
+    for (size_t column = threadIdx.x; column < M::ffn / 2; column += blockDim.x) {
         const float g = gate[row * stride + column];
         product[row * product_stride + column] = g * hc_sigmoid(g) * up[row * stride + column];
     }
@@ -430,26 +477,30 @@ __global__ void moe_half_product(const float* gate, const float* up, size_t stri
 // A prompt batch's rows through the part's half of the shared expert (beside the grouped experts, which run without it): FP16
 // GEMMs as the batch's other projections, its rows into the shared rows of the outputs. (Its scratch: the gate/up area, whose
 // routed rows the kernels queued before it have read.)
+template<class M>
 void moe_half_batch(Device& d, const StepMoe& moe, size_t steps, const float* input) {
+    constexpr size_t hidden = M::hidden, width = M::ffn / 2;   // (Qwen3.8: 2560 and the half's 320 columns)
     const ResidentMoe& plan = *moe.plan;
-    float* gate = moe.gate_up; float* up = gate + steps * 320; float* product = up + steps * 320;
-    auto* half = reinterpret_cast<__half*>(product + steps * 320);
+    float* gate = moe.gate_up; float* up = gate + steps * width; float* product = up + steps * width;
+    auto* half = reinterpret_cast<__half*>(product + steps * width);
     const bool cast = batch_half(d, steps);
-    if (cast) batch_cast(d, input, half, steps * 2560);
+    if (cast) batch_cast(d, input, half, steps * hidden);
     batch_project(d, plan.half[0], steps, input, half, gate);
     batch_project(d, plan.half[1], steps, input, half, up);
-    moe_half_product<<<unsigned(steps), 320, 0, d.stream>>>(gate, up, 320, product, 320);
-    if (cast) batch_cast(d, product, half, steps * 320);
-    batch_project(d, plan.half[2], steps, product, half, moe.outputs + steps * 10 * 2560);
+    moe_half_product<M><<<unsigned(steps), unsigned(width), 0, d.stream>>>(gate, up, width, product, width);
+    if (cast) batch_cast(d, product, half, steps * width);
+    batch_project(d, plan.half[2], steps, product, half, moe.outputs + steps * M::top_k * hidden);
     check(hipGetLastError());
 }
 
 // The part's matrices of a layer, from its registered operands (register_decoder_layer's rows and columns for two parts).
+template<class M>
 void qwen_part_matrices(const DecoderLayer& plan, bool linear, Matrix (&m)[6]) {
-    using H = QwenHeads<2>;
-    const size_t gd_rows[5] = {H::channels, H::gate, H::value, H::value, 2560}, gd_cols[5] = {2560, 2560, 2560, 2560, H::gate};
-    const size_t qs_rows[6] = {H::query * 512, H::kv * 256, H::kv * 256, 512, 128, 2560};
-    const size_t qs_cols[6] = {2560, 2560, 2560, 2560, 2560, H::query * 256};
+    using H = QwenHeads<M, 2>;
+    constexpr size_t W = M::hidden;
+    const size_t gd_rows[5] = {H::channels, H::gate, H::value, H::value, W}, gd_cols[5] = {W, W, W, W, H::gate};
+    const size_t qs_rows[6] = {H::query * 512, H::kv * 256, H::kv * 256, 512, 128, W};
+    const size_t qs_cols[6] = {W, W, W, W, W, H::query * 256};
     const size_t count = linear ? 5 : 6;
     for (size_t i = 0; i < count; ++i) {
         const size_t rows = linear ? gd_rows[i] : qs_rows[i], cols = linear ? gd_cols[i] : qs_cols[i];
@@ -460,51 +511,56 @@ void qwen_part_matrices(const DecoderLayer& plan, bool linear, Matrix (&m)[6]) {
 
 // verify_layer's steps for a part: the attention or DeltaNet heads of the part into its part of the output projection, summed
 // into the streams; then the experts it holds, summed alike.
+template<class M>
 void verify_layer_part(Device& d, DecoderLayer& plan, size_t steps, const VerifyLayout& v) {
-    using H = QwenHeads<2>;
+    using H = QwenHeads<M, 2>;
+    constexpr size_t W = M::hidden;
     void* const* pointers = plan.pointers.data(); const int* kinds = plan.kinds.data();
-    const bool linear = decoder_linear(plan.index);
+    const bool linear = decoder_linear<M>(plan.index);
     const size_t attention = linear ? 9 : 10;
     Matrix hc[4];
-    hc_operands(pointers, kinds, hc);
+    hc_operands<M>(pointers, kinds, hc);
     // (a DeltaNet layer's history copy for its tokens rides in the HyperConnection's second launch)
-    const HcCopy copy = linear ? gdn_history_copy(d, static_cast<float*>(plan.states[0]), 2) : HcCopy{};
-    hc_decode(d, hc, true, v.hidden, d.output, v.mixed, steps, 2564, copy);
+    const HcCopy copy = linear ? gdn_history_copy<M>(d, static_cast<float*>(plan.states[0]), 2) : HcCopy{};
+    hc_decode<M>(d, hc, true, v.hidden, d.output, v.mixed, steps, W + 4, copy);
     Matrix m[6];
-    qwen_part_matrices(plan, linear, m);
+    qwen_part_matrices<M>(plan, linear, m);
     if (linear) {
         size_t offset = 0;
         for (size_t i = 0; i < 4; ++i) { m[i].output_offset = offset; offset += m[i].rows; }
-        gemv(d, m, 4, v.mixed, plan.projections, steps, 2564, H::projection);
+        gemv(d, m, 4, v.mixed, plan.projections, steps, W + 4, H::projection);
         void* const* p = pointers + 4;
         auto* conv = static_cast<float*>(plan.states[0]); auto* recurrent = static_cast<float*>(plan.states[1]);
-        gdn_tokens<2><<<unsigned(H::value), gdn_threads, 0, d.stream>>>(recurrent, gdn_history_snapshot(d, conv, 2, false), recurrent, conv,
+        gdn_tokens<H><<<unsigned(H::value), gdn_threads, 0, d.stream>>>(recurrent, gdn_history_snapshot<M>(d, conv, 2, false), recurrent, conv,
             static_cast<const float*>(p[5]), static_cast<const float*>(p[6]), static_cast<const float*>(p[7]),
             static_cast<const float*>(p[8]), plan.projections, H::projection, steps, plan.snapshot, v.post);
-        gemv(d, &m[4], 1, v.post, v.branch, steps, H::gate, 2560);
+        gemv(d, &m[4], 1, v.post, v.branch, steps, H::gate, W);
     } else {
         size_t offset = 0;
         for (size_t i = 0; i < 5; ++i) { m[i].output_offset = offset; offset += m[i].rows; }
-        gemv(d, m, 5, v.mixed, v.qsa, steps, 2564, verify_qsa);
-        qsa_decode_attend_rows<2>(d, pointers + 4, plan.states[0], plan.states[1], plan.states[2], plan.context, v.positions,
-                                  v.positions + verify_ropes, v.qsa, verify_qsa, v.attended, steps);
-        gemv(d, &m[5], 1, v.attended, v.branch, steps, H::query * 256, 2560);
+        gemv(d, m, 5, v.mixed, v.qsa, steps, W + 4, verify_qsa<M>);
+        qsa_decode_attend_rows<H>(d, pointers + 4, plan.states[0], plan.states[1], plan.states[2], plan.context, v.positions,
+                                  v.positions + verify_ropes, v.qsa, verify_qsa<M>, v.attended, steps);
+        gemv(d, &m[5], 1, v.attended, v.branch, steps, H::query * 256, W);
     }
-    qwen_sum_rows(d, v.branch, steps, v.hidden, v.mixed, 2564);
-    hc_operands(pointers + 4 + attention, kinds + 4 + attention, hc);
-    hc_decode(d, hc, true, v.hidden, d.output, v.mixed, steps, 2564);
-    const TokenMoe moe = token_moe(d, plan.moe, steps);
-    moe_tokens_experts(d, moe, steps, v.mixed, 2564);
-    qwen_sum_rows(d, nullptr, steps, v.hidden, v.mixed, 2564, &moe);
-    dflash2_tap_verify(d, plan.index, v.hidden, 0, steps);
+    qwen_sum_rows<M>(d, v.branch, steps, v.hidden, v.mixed, W + 4);
+    hc_operands<M>(pointers + 4 + attention, kinds + 4 + attention, hc);
+    hc_decode<M>(d, hc, true, v.hidden, d.output, v.mixed, steps, W + 4);
+    const TokenMoe moe = token_moe<M>(d, plan.moe, steps);
+    moe_tokens_experts<M>(d, moe, steps, v.mixed, W + 4);
+    qwen_sum_rows<M>(d, nullptr, steps, v.hidden, v.mixed, W + 4, &moe);
+    dflash2_tap_verify<M>(d, plan.index, v.hidden, 0, steps);
 }
 
 // A prefill batch through a layer's part: prefill_span's steps, the HyperConnections and residual updates of this device's rows
 // (BatchRows), each output a part of a sum.
 // `normalized`: the layer before's last scatter normalized the rows for this layer's first HyperConnection; `next`: this layer's
 // last scatter does so for the next layer's.
+template<class M>
 void prefill_layer_part(Device& d, size_t layer, size_t position, size_t steps, float* hidden, float* mixed, float* branch,
                         bool normalized = false, bool next = false) {
+    using H = QwenHeads<M, 2>;
+    constexpr size_t W = M::hidden;
     const auto& plan = d.decoder.find(layer)->second;
     auto* pointers = plan.pointers.data(); const int* kinds = plan.kinds.data();
     const auto& experts = *d.resident.find(plan.moe)->second;
@@ -513,13 +569,17 @@ void prefill_layer_part(Device& d, size_t layer, size_t position, size_t steps, 
     // HyperConnections' over this device's half of the rows)
     const auto workspace = d.allocations.find(scratch);
     if (workspace == d.allocations.end() || steps > prefill_rows_max ||
-        std::max({(steps + 1) / 2 * hc_batch_floats, steps * gdn_batch_floats_of<2>(), steps * qsa_batch_floats_of<2>()}) > workspace->second / 4)
+        std::max({(steps + 1) / 2 * hc_batch_floats_of<M>(), steps * gdn_batch_floats_of<H>(), steps * qsa_batch_floats_of<H>()}) >
+            workspace->second / 4)
         throw std::runtime_error("prefill batch exceeds the resident expert workspace");
-    const bool linear = decoder_linear(layer);
+    const bool linear = decoder_linear<M>(layer);
     // (STRAYDOG_PREFILL_PHASES: a batch begins at this device's first layer, as prefill_span counts them; each layer is its own call here)
     if (d.phase_on) {
-        d.phase_mtp = layer == 48;
-        if (d.phase_first == size_t(-1)) { d.phase_first = 48; for (const auto& entry : d.decoder) d.phase_first = std::min(d.phase_first, entry.first); }
+        d.phase_mtp = layer == M::layers;
+        if (d.phase_first == size_t(-1)) {
+            d.phase_first = M::layers;
+            for (const auto& entry : d.decoder) d.phase_first = std::min(d.phase_first, entry.first);
+        }
         const bool start = layer == d.phase_first;
         if (start) ++d.phase_batches;
         ++d.phase_layers;
@@ -529,27 +589,27 @@ void prefill_layer_part(Device& d, size_t layer, size_t position, size_t steps, 
     // (with FP16 projections, each scatter's residual update normalizes the rows for the HyperConnection after it)
     const bool fold = batch_half(d, own.count);
     // (the HyperConnections' rows in `branch` before they are gathered: the last sum has read the branch there)
-    hc_prefill(d, pointers, kinds, own.count, hidden + own.first * 10240, branch, scratch, fold && normalized);
+    hc_prefill<M>(d, pointers, kinds, own.count, hidden + own.first * 4 * W, branch, scratch, fold && normalized);
     // A DeltaNet layer's big projections (qkv, gate) of this device's rows run while its rows go to the other (qwen_gather_fork), the other's after
     // they have come: for the halves of a batch of 8192 rows, whose GEMMs over 4096 rows give each row the bits they do over 8192 (the beta and
     // alpha products of a few rows each, whose GEMMs do not, stay over the whole batch). A batch of 4096 rows was slower so (2048-row GEMMs).
     const bool project_first = linear && d.parts_overlap && batch_half(d, steps) && fold && own.count == other.count && own.count == 4096;
-    if (project_first) qwen_gather_fork(d, branch, steps, own, other, mixed);
-    else qwen_gather_mixed(d, branch, steps, own, other, mixed);
+    if (project_first) qwen_gather_fork<M>(d, branch, steps, own, other, mixed);
+    else qwen_gather_mixed<M>(d, branch, steps, own, other, mixed);
     if (linear) {
         const size_t chunk = d.input_capacity >= 16 * 1024 * 1024 ? 512 : 128;
-        GdnSplit split{{own.first, other.first}, {own.count, other.count}, [&]() { qwen_gather_complete(d, steps, other, mixed); }};
-        gdn_prefill<2>(d, pointers + 4, kinds + 4, plan.states[0], plan.states[1], steps, chunk, mixed, branch, scratch,
+        GdnSplit split{{own.first, other.first}, {own.count, other.count}, [&]() { qwen_gather_complete<M>(d, steps, other, mixed); }};
+        gdn_prefill<H>(d, pointers + 4, kinds + 4, plan.states[0], plan.states[1], steps, chunk, mixed, branch, scratch,
                        project_first ? &split : nullptr);
     } else {
-        qsa_prefill<2>(d, pointers + 4, kinds + 4, plan.states[0], plan.states[1], plan.states[2], plan.context, position, steps, mixed,
+        qsa_prefill<H>(d, pointers + 4, kinds + 4, plan.states[0], plan.states[1], plan.states[2], plan.context, position, steps, mixed,
                        branch, scratch, int(plan.part));
         if (steps > 1) kv_prefetch_from(d, layer + 1, position);
     }
     void* const* second = pointers + 4 + (linear ? 9 : 10);
-    const HcNext second_next = hc_next(static_cast<const float*>(second[0]), scratch, own.count);
-    qwen_scatter_prefill(d, branch, steps, own, other, hidden, mixed, fold ? &second_next : nullptr);
-    hc_prefill(d, second, kinds + 4 + (linear ? 9 : 10), own.count, hidden + own.first * 10240, branch, scratch, fold);
+    const HcNext second_next = hc_next<M>(static_cast<const float*>(second[0]), scratch, own.count);
+    qwen_scatter_prefill<M>(d, branch, steps, own, other, hidden, mixed, fold ? &second_next : nullptr);
+    hc_prefill<M>(d, second, kinds + 4 + (linear ? 9 : 10), own.count, hidden + own.first * 4 * W, branch, scratch, fold);
     // The experts of at most `experts.capacity` rows at a time (a batch of no more is one chunk, as ever): each row's routes and outputs are its own,
     // so the chunks give a row the sum a batch of its own would; a wider batch's chunks read the experts again, as the batches of that width do. The
     // chunks are as even as can be, none of a lone row (a row alone takes the decode layout of the experts' outputs).
@@ -568,31 +628,32 @@ void prefill_layer_part(Device& d, size_t layer, size_t position, size_t steps, 
             if (order[at].first == batch_rows(steps, 0).count) own_chunks = plan.part ? chunks - at : at;
     if (own_chunks) {
         if (plan.part) std::rotate(order.begin(), order.begin() + (chunks - own_chunks), order.end());
-        qwen_gather_fork(d, branch, steps, own, other, mixed);
+        qwen_gather_fork<M>(d, branch, steps, own, other, mixed);
     } else {
-        qwen_gather_mixed(d, branch, steps, own, other, mixed);
+        qwen_gather_mixed<M>(d, branch, steps, own, other, mixed);
     }
     for (size_t at = 0; at < chunks; ++at) {
-        if (own_chunks && at == own_chunks) qwen_gather_complete(d, steps, other, mixed);
+        if (own_chunks && at == own_chunks) qwen_gather_complete<M>(d, steps, other, mixed);
         const size_t first = order[at].first, count = order[at].count;
-        const float* rows = mixed + first * 2560;
-        const StepMoe moe = step_moe(d, plan.moe, count);
-        moe_steps_route(d, moe, count, rows);
-        moe_steps_compute(d, moe, count, rows);
+        const float* rows = mixed + first * W;
+        const StepMoe moe = step_moe<M>(d, plan.moe, count);
+        moe_steps_route<M>(d, moe, count, rows);
+        moe_steps_compute<M>(d, moe, count, rows);
         const bool half = moe.plan->half[0].data != nullptr;
-        if (half) moe_half_batch(d, moe, count, rows);
-        moe_part_partial<<<dim3(10, unsigned(count)), 256, 0, d.stream>>>(moe.outputs, moe.probabilities, moe.selected, moe.groups, count,
-                                                                         true, moe.plan->shared || half, branch + first * 2560);
+        if (half) moe_half_batch<M>(d, moe, count, rows);
+        moe_part_partial<M><<<dim3(unsigned(W / 256), unsigned(count)), 256, 0, d.stream>>>(moe.outputs, moe.probabilities, moe.selected,
+                                                                                            moe.groups, count, true, moe.plan->shared || half,
+                                                                                            branch + first * W);
     }
     if (fold && next) {
         const auto& following = d.decoder.find(layer + 1)->second;
-        const HcNext first_next = hc_next(static_cast<const float*>(following.pointers[0]),
-                                          d.resident.find(following.moe)->second->workspace, own.count);
-        qwen_scatter_prefill(d, branch, steps, own, other, hidden, mixed, &first_next);
+        const HcNext first_next = hc_next<M>(static_cast<const float*>(following.pointers[0]),
+                                             d.resident.find(following.moe)->second->workspace, own.count);
+        qwen_scatter_prefill<M>(d, branch, steps, own, other, hidden, mixed, &first_next);
     } else {
-        qwen_scatter_prefill(d, branch, steps, own, other, hidden, mixed);
+        qwen_scatter_prefill<M>(d, branch, steps, own, other, hidden, mixed);
     }
-    dflash2_tap_prefill(d, layer, hidden, position, own.first, own.count);
+    dflash2_tap_prefill<M>(d, layer, hidden, position, own.first, own.count);
 }
 
 // Layers [begin, end) of a prompt's batch on both devices, layer by layer (each device queues a layer before the other device's
@@ -601,10 +662,12 @@ void prefill_layer_part(Device& d, size_t layer, size_t position, size_t steps, 
 // each device holds its rows (BatchRows); after the first layer (the PLE layer reads every row on both) and the last, both hold
 // every row. A span without output rows is only queued: its check for non-finite rows accumulates (flags[3]) until a span with
 // them waits for both devices (a batch's spans then run with no host round trip between them).
+template<class M>
 void prefill_span_parts(Device& a, Device& b, size_t begin, size_t end, size_t position, size_t steps, const float* input,
                         float* output, size_t output_rows) {
-    if (begin >= end || end > 49 || !steps || steps > prefill_rows_max || end - begin > 4 || output_rows > steps || (output_rows && !output) ||
-        a.sums.peer != &b || b.sums.peer != &a)
+    constexpr size_t W = M::hidden, S = 4 * M::hidden;
+    if (begin >= end || end > M::layers + 1 || !steps || steps > prefill_rows_max || end - begin > 4 || output_rows > steps ||
+        (output_rows && !output) || a.sums.peer != &b || b.sums.peer != &a || a.qwen_model != b.qwen_model)
         throw std::runtime_error("invalid prefill span of parts");
     Device* sides[2] = {&a, &b};
     float* workspaces[2] = {};
@@ -624,23 +687,25 @@ void prefill_span_parts(Device& a, Device& b, size_t begin, size_t end, size_t p
         on_device(d.ordinal, [&]() {
             // (a send left queued by a span that failed half way: finished, and forgotten)
             if (d.send_pending) { check(hipStreamSynchronize(d.send_stream)); d.send_pending = false; }
-            if (input) upload(d, workspaces[side], input, steps * 10240 * 4);
+            if (input) upload(d, workspaces[side], input, steps * S * 4);
             if (steps > 1) kv_prefetch_from(d, begin, position);
         });
     }
     for (size_t layer = begin; layer < end; ++layer)
         for (size_t side = 0; side < 2; ++side) {
             Device& d = *sides[side];
-            float* hidden = workspaces[side]; float* mixed = hidden + steps * 10240; float* branch = mixed + steps * 2564;
-            on_device(d.ordinal, [&]() { prefill_layer_part(d, layer, position, steps, hidden, mixed, branch, layer > begin, layer + 1 < end); });
+            float* hidden = workspaces[side]; float* mixed = hidden + steps * S; float* branch = mixed + steps * (W + 4);
+            on_device(d.ordinal, [&]() {
+                prefill_layer_part<M>(d, layer, position, steps, hidden, mixed, branch, layer > begin, layer + 1 < end);
+            });
         }
-    const bool whole = end == 1 || end == 48 || output_rows;
+    const bool whole = end == 1 || end == M::layers || output_rows;
     for (size_t side = 0; side < 2; ++side) {
         Device& d = *sides[side];
         const BatchRows own = batch_rows(steps, side);
         on_device(d.ordinal, [&]() {
-            if (whole) qwen_gather_hidden(d, workspaces[side], workspaces[1 - side], own);
-            decoder_nonfinite<<<256, 256, 0, d.stream>>>(workspaces[side] + own.first * 10240, own.count * 10240, d.flags + 3);
+            if (whole) qwen_gather_hidden<M>(d, workspaces[side], workspaces[1 - side], own);
+            decoder_nonfinite<<<256, 256, 0, d.stream>>>(workspaces[side] + own.first * S, own.count * S, d.flags + 3);
             check(hipGetLastError());
         });
     }
@@ -651,23 +716,47 @@ void prefill_span_parts(Device& a, Device& b, size_t begin, size_t end, size_t p
         on_device(d.ordinal, [&]() {
             download(d, &flags[side], d.flags + 3, 4);
             check(hipMemsetAsync(d.flags + 3, 0, 4, d.stream));
-            if (side == 1) download(d, output, workspaces[side] + (steps - output_rows) * 10240, output_rows * 10240 * 4);
+            if (side == 1) download(d, output, workspaces[side] + (steps - output_rows) * S, output_rows * S * 4);
         });
     }
     qwen_sums_settle(a);
     if (flags[0] || flags[1]) throw std::runtime_error("Straydog GPU produced non-finite decoder state");
 }
+void prefill_span_parts(Device& a, Device& b, size_t begin, size_t end, size_t position, size_t steps, const float* input,
+                        float* output, size_t output_rows) {
+    with_qwen_model(a.qwen_model, [&](auto m) {
+        prefill_span_parts<decltype(m)>(a, b, begin, end, position, steps, input, output, output_rows);
+    });
+}
 
 } // namespace sdgpu
 
-// Split Qwen3.8's layers across this many GPUs (1 or 2): before any of its layers or K/V states are registered.
+// The Qwen model whose layers this device runs, by its sizes (sd_qwen_model's order): before any of its layers or K/V states are registered.
+int sd_qwen_model(void* handle, const uint64_t* sizes, uint64_t count) {
+    try {
+        Device& d = device(handle);
+        if (!sizes || count != 10 || !d.decoder.empty() || !d.host_states.empty() || d.kv_stage)
+            throw std::runtime_error("invalid Straydog Qwen model");
+        auto matches = [&](auto m) {
+            using M = decltype(m);
+            const uint64_t own[10] = {M::hidden, M::layers, M::experts, M::top_k, M::ffn, M::hc_rank, M::delta_keys, M::delta_values,
+                                      M::queries, M::kvs};
+            return std::equal(own, own + 10, sizes);
+        };
+        if (matches(Qwen38{})) d.qwen_model = Qwen38::id;
+        else if (matches(Qwen4{})) d.qwen_model = Qwen4::id;
+        else throw std::runtime_error("Straydog has no GPU code for this Qwen model's sizes");
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+// Split a Qwen model's layers across this many GPUs (1 or 2): before any of its layers or K/V states are registered.
 int sd_qwen_parts(void* handle, uint64_t parts) {
     try {
         Device& d = device(handle);
         if ((parts != 1 && parts != 2) || !d.decoder.empty() || !d.host_states.empty() || d.kv_stage)
             throw std::runtime_error("invalid Straydog layer parts");
 #if !defined(__HIPCC__)
-        if (parts == 2) throw std::runtime_error("Straydog splits Qwen3.8's layers on RDNA4 only");
+        if (parts == 2) throw std::runtime_error("Straydog splits a Qwen model's layers on RDNA4 only");
 #endif
         d.qwen_parts = size_t(parts);
         d.parts_overlap = true;
@@ -694,8 +783,8 @@ int sd_parts_settle(void* first, void* second) {
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
-// A layer part's resident MoE plan (sd_resident_moe_part, without the shared expert): its half of the shared expert's width,
-// rows [320p, +320) of gate and up (320 x 2560) and those columns of down (2560 x 320).
+// A layer part's resident MoE plan (sd_resident_moe_part, without the shared expert): its half of the shared expert's width, the
+// model's ffn / 2 rows (Qwen3.8: rows [320p, +320) of gate and up, 320 x 2560, and those columns of down, 2560 x 320).
 int sd_moe_shared_half(void* handle, void* plan, void* const* pointers, const int* kinds) {
     try {
         Device& d = device(handle);
@@ -703,7 +792,8 @@ int sd_moe_shared_half(void* handle, void* plan, void* const* pointers, const in
         if (found == d.resident.end() || !pointers || !kinds || found->second->shared || found->second->half[0].data ||
             found->second->hybrid)
             throw std::runtime_error("invalid Straydog shared expert half");
-        const size_t rows[3] = {320, 320, 2560}, cols[3] = {2560, 2560, 320};
+        const size_t width = with_qwen_model(d.qwen_model, [](auto m) { return decltype(m)::ffn / 2; }), hidden = qwen_hidden(d);
+        const size_t rows[3] = {width, width, hidden}, cols[3] = {hidden, hidden, width};
         ResidentMoe& moe = *found->second;
         for (size_t i = 0; i < 3; ++i) {
             const size_t row_bytes = matrix_row_bytes(kinds[i], cols[i]);

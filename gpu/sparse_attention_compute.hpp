@@ -32,17 +32,20 @@ __device__ __forceinline__ void kv_load32(const kv_t* row, size_t first, unsigne
     }
 }
 // Single-token flash decoding over the explicit causal selection. Each block
-// owns 32 selected keys of one KV head and all twelve query heads sharing it;
-// partial softmax statistics are merged exactly in F32 afterwards.
+// owns 32 selected keys of one KV head and all the query heads sharing it (G: Qwen3.8 twelve,
+// Qwen4 eight); partial softmax statistics are merged exactly in F32 afterwards.
 // Several consecutive tokens (a verification's rows, blockIdx.z) are the same blocks side by side:
 // row r is a token at position[r] with its query, selection and partials in the layout of `steps`
 // rows (steps = 1: the layout of one token).
 constexpr size_t qsa_decode_chunk=32;
-template<bool mirrored=false,int P=1>
+// The query heads that share a K/V head (a whole layer's or a part's: the same).
+template<class H> constexpr size_t qsa_group_heads=H::query/H::kv;
+template<bool mirrored,class H>
 __global__ void qsa_decode_parts(unsigned kv_row,const kv_t* state,size_t context,size_t base,size_t selected,size_t chunks,
                                  const float* input,float* partial,const uint32_t* position=nullptr,
                                  const kv_t* mirror=nullptr,size_t mirror_rows=0,size_t steps=1) { SD_KERNEL_ACQUIRE;
-    using H=QwenHeads<P>;
+    constexpr size_t G=qsa_group_heads<H>;
+    static_assert(G<=16,"eight waves take the heads' statistics in at most two rounds");
     const size_t chunk=blockIdx.x,kv=blockIdx.y,row=blockIdx.z,t=threadIdx.x,lane=t%32,wave=t/32;
     const size_t index_start=steps*H::packed;
     const size_t count=size_t(input[index_start+steps*selected+row]);
@@ -50,10 +53,10 @@ __global__ void qsa_decode_parts(unsigned kv_row,const kv_t* state,size_t contex
     if (first>=count) return;
     const size_t limit=position ? size_t(position[row]) : base;
     partial+=row*H::query*chunks*258;
-    __shared__ float query[12*256],sums[8*12*32],probabilities[12*32];
+    __shared__ float query[G*256],sums[8*G*32],probabilities[G*32];
     __shared__ int tokens[qsa_decode_chunk],slots[qsa_decode_chunk];   // (a key's row in the mirror, or -1)
     #pragma unroll
-    for (size_t i=t;i<12*256;i+=256) query[i]=input[(row*H::query+kv*12)*256+i];
+    for (size_t i=t;i<G*256;i+=256) query[i]=input[(row*H::query+kv*G)*256+i];
     if (t<qsa_decode_chunk) {
         const size_t slot=first+t;
         int token=-1;
@@ -71,7 +74,7 @@ __global__ void qsa_decode_parts(unsigned kv_row,const kv_t* state,size_t contex
     // Scores: lane owns one key, the wave owns 32 of its 256 dimensions.
     {
         const int token=tokens[lane];
-        float accumulator[12]={};
+        float accumulator[G]={};
         if (token>=0) {
             int slot=-1;
             if constexpr (mirrored) slot=slots[lane];
@@ -83,20 +86,20 @@ __global__ void qsa_decode_parts(unsigned kv_row,const kv_t* state,size_t contex
             #pragma unroll
             for (size_t d=0;d<32;++d) {
                 #pragma unroll
-                for (size_t h=0;h<12;++h) accumulator[h]=fmaf(k[d],query[h*256+wave*32+d],accumulator[h]);
+                for (size_t h=0;h<G;++h) accumulator[h]=fmaf(k[d],query[h*256+wave*32+d],accumulator[h]);
             }
         }
         #pragma unroll
-        for (size_t h=0;h<12;++h) sums[(wave*12+h)*32+lane]=accumulator[h];
+        for (size_t h=0;h<G;++h) sums[(wave*G+h)*32+lane]=accumulator[h];
     }
     __syncthreads();
     // Softmax statistics per query head over this chunk.
-    for (size_t h=wave;h<12;h+=8) {
+    for (size_t h=wave;h<G;h+=8) {
         float score=-INFINITY;
         if (tokens[lane]>=0) {
             score=0;
             #pragma unroll
-            for (size_t part=0;part<8;++part) score+=sums[(part*12+h)*32+lane];
+            for (size_t part=0;part<8;++part) score+=sums[(part*G+h)*32+lane];
             score*=0.0625f;
         }
         float maximum=score;
@@ -106,13 +109,13 @@ __global__ void qsa_decode_parts(unsigned kv_row,const kv_t* state,size_t contex
         for (unsigned offset=16;offset;offset/=2) total+=__shfl_xor(total,offset,32);
         probabilities[h*32+lane]=probability;
         if (lane==0) {
-            float* target=partial+((kv*12+h)*chunks+chunk)*258;
+            float* target=partial+((kv*G+h)*chunks+chunk)*258;
             target[256]=maximum; target[257]=total;
         }
     }
     __syncthreads();
-    // Values: each thread owns one dimension for all twelve heads.
-    float accumulator[12]={};
+    // Values: each thread owns one dimension for all the group's heads.
+    float accumulator[G]={};
     const kv_t* values=state+(H::kv+kv)*context*kv_row;
     float v[qsa_decode_chunk];
     #pragma unroll
@@ -128,18 +131,17 @@ __global__ void qsa_decode_parts(unsigned kv_row,const kv_t* state,size_t contex
     #pragma unroll
     for (size_t key=0;key<qsa_decode_chunk;++key) {
         #pragma unroll
-        for (size_t h=0;h<12;++h) accumulator[h]=fmaf(probabilities[h*32+key],v[key],accumulator[h]);
+        for (size_t h=0;h<G;++h) accumulator[h]=fmaf(probabilities[h*32+key],v[key],accumulator[h]);
     }
     #pragma unroll
-    for (size_t h=0;h<12;++h) partial[((kv*12+h)*chunks+chunk)*258+t]=accumulator[h];
+    for (size_t h=0;h<G;++h) partial[((kv*G+h)*chunks+chunk)*258+t]=accumulator[h];
 }
 // One block per query head; thread c owns chunk c's softmax statistics (at most
 // 256 chunks, checked on the host) and then column c of the weighted sum.
 // (gates: each value times the sigmoid of its query head's gate, qgate rows `gate_stride` apart, as qsa_gate did after it)
-template<int P=1>
+template<class H>
 __global__ void qsa_decode_merge(const float* partial,size_t chunks,size_t selected,const float* input,float* output,
                                  size_t steps=1,const float* gates=nullptr,size_t gate_stride=0) { SD_KERNEL_ACQUIRE;
-    using H=QwenHeads<P>;
     const size_t head=blockIdx.x,row=blockIdx.y,column=threadIdx.x;
     const size_t count=size_t(input[steps*H::packed+steps*selected+row]);
     const size_t used=(count+qsa_decode_chunk-1)/qsa_decode_chunk;
@@ -172,24 +174,25 @@ __global__ void qsa_decode_merge(const float* partial,size_t chunks,size_t selec
 
 // Multi-token causal attention over each token's explicit selection: one block per
 // (token, KV head) streams its selected keys 64 at a time with an exact F32 online
-// softmax, reusing every key and value for the twelve query heads.
+// softmax, reusing every key and value for the query heads that share it.
 constexpr size_t qsa_flash_chunk=64;
-template<int P=1>
+template<class H>
 __global__ void __launch_bounds__(256) qsa_flash(unsigned kv_row,const kv_t* state,size_t context,size_t base,size_t steps,
                                                  size_t selected,const float* input,float* output,size_t first_token=0) {
-    using H=QwenHeads<P>;
+    constexpr size_t G=qsa_group_heads<H>;
+    static_assert(G<=16,"eight waves take the heads' statistics in at most two rounds");
     const size_t token=first_token+blockIdx.x,kv=blockIdx.y,t=threadIdx.x,lane=t%32,wave=t/32;
     const size_t index_start=steps*H::packed;
     const size_t count=size_t(input[index_start+steps*selected+token]);
     const size_t limit=base+token;
-    __shared__ SD_ALIGN(16) float query[12*256];
-    __shared__ SD_ALIGN(16) float sums[8*12*qsa_flash_chunk];
-    __shared__ SD_ALIGN(16) float probabilities[12*qsa_flash_chunk];
-    __shared__ float rescale[12],running[2*12];
+    __shared__ SD_ALIGN(16) float query[G*256];
+    __shared__ SD_ALIGN(16) float sums[8*G*qsa_flash_chunk];
+    __shared__ SD_ALIGN(16) float probabilities[G*qsa_flash_chunk];
+    __shared__ float rescale[G],running[2*G];
     __shared__ int tokens[qsa_flash_chunk];
-    for (size_t i=t;i<12*256;i+=256) query[i]=input[(token*H::query+kv*12)*256+i];
-    if (t<12) { running[t]=-INFINITY; running[12+t]=0; }
-    float accumulator[12]={};
+    for (size_t i=t;i<G*256;i+=256) query[i]=input[(token*H::query+kv*G)*256+i];
+    if (t<G) { running[t]=-INFINITY; running[G+t]=0; }
+    float accumulator[G]={};
     const kv_t* keys_base=state+kv*context*kv_row;
     const kv_t* values_base=state+(H::kv+kv)*context*kv_row;
     for (size_t first=0;first<count;first+=qsa_flash_chunk) {
@@ -206,7 +209,7 @@ __global__ void __launch_bounds__(256) qsa_flash(unsigned kv_row,const kv_t* sta
         // Scores: each lane owns two keys, each wave 32 of the 256 dimensions.
         {
             const int key0=tokens[lane],key1=tokens[32+lane];
-            float p0[12]={},p1[12]={};
+            float p0[G]={},p1[G]={};
             const kv_t* k0=keys_base+size_t(key0<0 ? 0 : key0)*kv_row;
             const kv_t* k1=keys_base+size_t(key1<0 ? 0 : key1)*kv_row;
             #pragma unroll 2
@@ -215,31 +218,31 @@ __global__ void __launch_bounds__(256) qsa_flash(unsigned kv_row,const kv_t* sta
                 const float a[4]={kv_load(k0,c,kv_row),kv_load(k0,c+1,kv_row),kv_load(k0,c+2,kv_row),kv_load(k0,c+3,kv_row)};
                 const float b[4]={kv_load(k1,c,kv_row),kv_load(k1,c+1,kv_row),kv_load(k1,c+2,kv_row),kv_load(k1,c+3,kv_row)};
                 #pragma unroll
-                for (size_t h=0;h<12;++h) {
+                for (size_t h=0;h<G;++h) {
                     const float4 q=*reinterpret_cast<const float4*>(&query[h*256+wave*32+d]);
                     p0[h]=fmaf(a[0],q.x,fmaf(a[1],q.y,fmaf(a[2],q.z,fmaf(a[3],q.w,p0[h]))));
                     p1[h]=fmaf(b[0],q.x,fmaf(b[1],q.y,fmaf(b[2],q.z,fmaf(b[3],q.w,p1[h]))));
                 }
             }
             #pragma unroll
-            for (size_t h=0;h<12;++h) {
-                sums[(wave*12+h)*qsa_flash_chunk+lane]=p0[h];
-                sums[(wave*12+h)*qsa_flash_chunk+32+lane]=p1[h];
+            for (size_t h=0;h<G;++h) {
+                sums[(wave*G+h)*qsa_flash_chunk+lane]=p0[h];
+                sums[(wave*G+h)*qsa_flash_chunk+32+lane]=p1[h];
             }
         }
         __syncthreads();
-        for (size_t h=wave;h<12;h+=8) {
+        for (size_t h=wave;h<G;h+=8) {
             float s0=-INFINITY,s1=-INFINITY;
             if (tokens[lane]>=0) {
                 s0=0;
                 #pragma unroll
-                for (size_t part=0;part<8;++part) s0+=sums[(part*12+h)*qsa_flash_chunk+lane];
+                for (size_t part=0;part<8;++part) s0+=sums[(part*G+h)*qsa_flash_chunk+lane];
                 s0*=0.0625f;
             }
             if (tokens[32+lane]>=0) {
                 s1=0;
                 #pragma unroll
-                for (size_t part=0;part<8;++part) s1+=sums[(part*12+h)*qsa_flash_chunk+32+lane];
+                for (size_t part=0;part<8;++part) s1+=sums[(part*G+h)*qsa_flash_chunk+32+lane];
                 s1*=0.0625f;
             }
             float maximum=fmaxf(s0,s1);
@@ -251,12 +254,12 @@ __global__ void __launch_bounds__(256) qsa_flash(unsigned kv_row,const kv_t* sta
             probabilities[h*qsa_flash_chunk+lane]=e0; probabilities[h*qsa_flash_chunk+32+lane]=e1;
             if (lane==0) {
                 const float scale=previous==-INFINITY ? 0.0f : expf(previous-updated);
-                rescale[h]=scale; running[h]=updated; running[12+h]=running[12+h]*scale+total;
+                rescale[h]=scale; running[h]=updated; running[G+h]=running[G+h]*scale+total;
             }
         }
         __syncthreads();
         #pragma unroll
-        for (size_t h=0;h<12;++h) accumulator[h]*=rescale[h];
+        for (size_t h=0;h<G;++h) accumulator[h]*=rescale[h];
         // A prvalue: std::min binds references, and CUDA device code cannot ODR-use the host constant.
         const size_t valid=std::min(size_t(qsa_flash_chunk),count-first);
         for (size_t key=0;key<valid;key+=4) {
@@ -267,7 +270,7 @@ __global__ void __launch_bounds__(256) qsa_flash(unsigned kv_row,const kv_t* sta
                 v[j]=index<0 ? 0.0f : kv_load(values_base+size_t(index)*kv_row,t,kv_row);
             }
             #pragma unroll
-            for (size_t h=0;h<12;++h) {
+            for (size_t h=0;h<G;++h) {
                 const float4 p=*reinterpret_cast<const float4*>(&probabilities[h*qsa_flash_chunk+key]);
                 accumulator[h]=fmaf(p.x,v[0],fmaf(p.y,v[1],fmaf(p.z,v[2],fmaf(p.w,v[3],accumulator[h]))));
             }
@@ -275,7 +278,7 @@ __global__ void __launch_bounds__(256) qsa_flash(unsigned kv_row,const kv_t* sta
         __syncthreads();
     }
     #pragma unroll
-    for (size_t h=0;h<12;++h) output[(token*H::query+kv*12+h)*256+t]=accumulator[h]/running[12+h];
+    for (size_t h=0;h<G;++h) output[(token*H::query+kv*G+h)*256+t]=accumulator[h]/running[G+h];
 }
 #if !defined(__HIPCC__)
 // qsa_flash with the K/V format known when compiling and each lane's 32 key values read as 16-byte pieces (kv_load32) where the scores took
@@ -308,22 +311,23 @@ __device__ __forceinline__ float kv_loadc(const kv_t* row, size_t column) {
     if constexpr (Q8) return float(reinterpret_cast<const int8_t*>(row)[column]) * kv_scale(row, column);
     else return __half2float(reinterpret_cast<const __half*>(row)[column]);
 }
-template<int P=1,bool Q8=true>
+template<class H,bool Q8=true>
 __global__ void __launch_bounds__(256) qsa_flash_wide(unsigned kv_row,const kv_t* state,size_t context,size_t base,size_t steps,
                                                  size_t selected,const float* input,float* output,size_t first_token=0) {
-    using H=QwenHeads<P>;
+    constexpr size_t G=qsa_group_heads<H>;
+    static_assert(G<=16,"eight waves take the heads' statistics in at most two rounds");
     const size_t token=first_token+blockIdx.x,kv=blockIdx.y,t=threadIdx.x,lane=t%32,wave=t/32;
     const size_t index_start=steps*H::packed;
     const size_t count=size_t(input[index_start+steps*selected+token]);
     const size_t limit=base+token;
-    __shared__ SD_ALIGN(16) float query[12*256];
-    __shared__ SD_ALIGN(16) float sums[8*12*qsa_flash_chunk];
-    __shared__ SD_ALIGN(16) float probabilities[12*qsa_flash_chunk];
-    __shared__ float rescale[12],running[2*12];
+    __shared__ SD_ALIGN(16) float query[G*256];
+    __shared__ SD_ALIGN(16) float sums[8*G*qsa_flash_chunk];
+    __shared__ SD_ALIGN(16) float probabilities[G*qsa_flash_chunk];
+    __shared__ float rescale[G],running[2*G];
     __shared__ int tokens[qsa_flash_chunk];
-    for (size_t i=t;i<12*256;i+=256) query[i]=input[(token*H::query+kv*12)*256+i];
-    if (t<12) { running[t]=-INFINITY; running[12+t]=0; }
-    float accumulator[12]={};
+    for (size_t i=t;i<G*256;i+=256) query[i]=input[(token*H::query+kv*G)*256+i];
+    if (t<G) { running[t]=-INFINITY; running[G+t]=0; }
+    float accumulator[G]={};
     const kv_t* keys_base=state+kv*context*kv_row;
     const kv_t* values_base=state+(H::kv+kv)*context*kv_row;
     for (size_t first=0;first<count;first+=qsa_flash_chunk) {
@@ -340,7 +344,7 @@ __global__ void __launch_bounds__(256) qsa_flash_wide(unsigned kv_row,const kv_t
         // Scores: each lane owns two keys, each wave 32 of the 256 dimensions.
         {
             const int key0=tokens[lane],key1=tokens[32+lane];
-            float p0[12]={},p1[12]={};
+            float p0[G]={},p1[G]={};
             const kv_t* k0=keys_base+size_t(key0<0 ? 0 : key0)*kv_row;
             const kv_t* k1=keys_base+size_t(key1<0 ? 0 : key1)*kv_row;
             float ka[32],kb[32];
@@ -351,31 +355,31 @@ __global__ void __launch_bounds__(256) qsa_flash_wide(unsigned kv_row,const kv_t
                 const float a[4]={ka[d],ka[d+1],ka[d+2],ka[d+3]};
                 const float b[4]={kb[d],kb[d+1],kb[d+2],kb[d+3]};
                 #pragma unroll
-                for (size_t h=0;h<12;++h) {
+                for (size_t h=0;h<G;++h) {
                     const float4 q=*reinterpret_cast<const float4*>(&query[h*256+wave*32+d]);
                     p0[h]=fmaf(a[0],q.x,fmaf(a[1],q.y,fmaf(a[2],q.z,fmaf(a[3],q.w,p0[h]))));
                     p1[h]=fmaf(b[0],q.x,fmaf(b[1],q.y,fmaf(b[2],q.z,fmaf(b[3],q.w,p1[h]))));
                 }
             }
             #pragma unroll
-            for (size_t h=0;h<12;++h) {
-                sums[(wave*12+h)*qsa_flash_chunk+lane]=p0[h];
-                sums[(wave*12+h)*qsa_flash_chunk+32+lane]=p1[h];
+            for (size_t h=0;h<G;++h) {
+                sums[(wave*G+h)*qsa_flash_chunk+lane]=p0[h];
+                sums[(wave*G+h)*qsa_flash_chunk+32+lane]=p1[h];
             }
         }
         __syncthreads();
-        for (size_t h=wave;h<12;h+=8) {
+        for (size_t h=wave;h<G;h+=8) {
             float s0=-INFINITY,s1=-INFINITY;
             if (tokens[lane]>=0) {
                 s0=0;
                 #pragma unroll
-                for (size_t part=0;part<8;++part) s0+=sums[(part*12+h)*qsa_flash_chunk+lane];
+                for (size_t part=0;part<8;++part) s0+=sums[(part*G+h)*qsa_flash_chunk+lane];
                 s0*=0.0625f;
             }
             if (tokens[32+lane]>=0) {
                 s1=0;
                 #pragma unroll
-                for (size_t part=0;part<8;++part) s1+=sums[(part*12+h)*qsa_flash_chunk+32+lane];
+                for (size_t part=0;part<8;++part) s1+=sums[(part*G+h)*qsa_flash_chunk+32+lane];
                 s1*=0.0625f;
             }
             float maximum=fmaxf(s0,s1);
@@ -387,12 +391,12 @@ __global__ void __launch_bounds__(256) qsa_flash_wide(unsigned kv_row,const kv_t
             probabilities[h*qsa_flash_chunk+lane]=e0; probabilities[h*qsa_flash_chunk+32+lane]=e1;
             if (lane==0) {
                 const float scale=previous==-INFINITY ? 0.0f : expf(previous-updated);
-                rescale[h]=scale; running[h]=updated; running[12+h]=running[12+h]*scale+total;
+                rescale[h]=scale; running[h]=updated; running[G+h]=running[G+h]*scale+total;
             }
         }
         __syncthreads();
         #pragma unroll
-        for (size_t h=0;h<12;++h) accumulator[h]*=rescale[h];
+        for (size_t h=0;h<G;++h) accumulator[h]*=rescale[h];
         // A prvalue: std::min binds references, and CUDA device code cannot ODR-use the host constant.
         const size_t valid=std::min(size_t(qsa_flash_chunk),count-first);
         for (size_t key=0;key<valid;key+=4) {
@@ -403,7 +407,7 @@ __global__ void __launch_bounds__(256) qsa_flash_wide(unsigned kv_row,const kv_t
                 v[j]=index<0 ? 0.0f : kv_loadc<Q8>(values_base+size_t(index)*kv_row,t);
             }
             #pragma unroll
-            for (size_t h=0;h<12;++h) {
+            for (size_t h=0;h<G;++h) {
                 const float4 p=*reinterpret_cast<const float4*>(&probabilities[h*qsa_flash_chunk+key]);
                 accumulator[h]=fmaf(p.x,v[0],fmaf(p.y,v[1],fmaf(p.z,v[2],fmaf(p.w,v[3],accumulator[h]))));
             }
@@ -411,13 +415,13 @@ __global__ void __launch_bounds__(256) qsa_flash_wide(unsigned kv_row,const kv_t
         __syncthreads();
     }
     #pragma unroll
-    for (size_t h=0;h<12;++h) output[(token*H::query+kv*12+h)*256+t]=accumulator[h]/running[12+h];
+    for (size_t h=0;h<G;++h) output[(token*H::query+kv*G+h)*256+t]=accumulator[h]/running[G+h];
 }
 // The prompt's QSA attention on tensor cores (qsa_flash_mma, Q8_0 K/V, from sm_80; STRAYDOG_QSA_MMA=0 keeps qsa_flash_wide): its attention with FP16 operands in
 // mma.sync m16n8k16 and F32 accumulation, softmax and merge, the numeric form of the RDNA4 kernel (qsa_prompt_attention), not qsa_flash_wide's
 // bits. A block is a token and a K/V head; each of its 4 warps takes every 4th tile of 16 selected keys, all 256 dimensions, with its own
-// online softmax, and the warps merge at the end in warp order (the result does not depend on timing). The twelve query heads are the M = 16
-// rows (four of zeros). S = Q K^T: a lane reads 64 consecutive bytes of a key row, its B operand for all 16 k-steps (the dimensions of a
+// online softmax, and the warps merge at the end in warp order (the result does not depend on timing). The query heads sharing the K/V head
+// (Qwen3.8 twelve, Qwen4 eight) are the M = 16 rows (the rest zeros). S = Q K^T: a lane reads 64 consecutive bytes of a key row, its B operand for all 16 k-steps (the dimensions of a
 // k-step are 64 q + 4 s + 0..3 for the lane quad's q, the queries permuted the same way). O += P V: S's C fragments are P's A fragment; a
 // lane reads 32 consecutive bytes of each of its four key rows, so n-tile j of the output holds the dimensions 32 n + j. Q8_0 to FP16 as the
 // RDNA4 kernel does it: the int8 + 128 behind 0x64 is the half 1024 + b + 128, minus 1152 exactly, times the scale.
@@ -441,10 +445,11 @@ __device__ __forceinline__ void qp_mma(float (&c)[4], const uint32_t (&a)[4], ui
 }
 __device__ __forceinline__ uint32_t qp_word(const uint4& v, int i) { return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w; }
 constexpr unsigned qp_head = 4 * 72 + 1;   // merged: a head's 256 values as [quad q][64 + 8 pad]; + 1 so the 8 rows of a k-step miss each other's banks
-template<int P>
+template<class H>
 __global__ void __launch_bounds__(128) qsa_flash_mma(unsigned kv_row, const kv_t* state, size_t context, size_t base, size_t steps,
                                                     size_t selected, const float* input, float* output, size_t first_token = 0) {
-    using H = QwenHeads<P>;
+    constexpr unsigned G = unsigned(qsa_group_heads<H>);
+    static_assert(G <= 16, "the heads are the 16 rows of the m-fragments");
     const unsigned t = threadIdx.x, lane = t & 31, wave = t >> 5, gid = lane >> 2, tig = lane & 3;
     const size_t token = first_token + blockIdx.x, kv = blockIdx.y;
     const size_t index_start = steps * H::packed;
@@ -452,17 +457,17 @@ __global__ void __launch_bounds__(128) qsa_flash_mma(unsigned kv_row, const kv_t
     const float limit = float(base + token), bound = float(context);
     const float* list = input + index_start + token * selected;
     __shared__ uint4 qfrag[16 * 32];
-    __shared__ float merged[12 * qp_head];
+    __shared__ float merged[G * qp_head];
     __shared__ float stats[4][16][2];
     {
-        const float* queries = input + (token * H::query + kv * 12) * 256;
+        const float* queries = input + (token * H::query + kv * G) * 256;
         for (unsigned i = t; i < 16 * 32; i += 128) {
             const unsigned s = i / 32, L = i % 32, g = L >> 2, q = L & 3, d = 64 * q + 4 * s;
-            const float4 a = *reinterpret_cast<const float4*>(queries + g * 256 + d);
-            const float4 b = g + 8 < 12 ? *reinterpret_cast<const float4*>(queries + (g + 8) * 256 + d) : make_float4(0, 0, 0, 0);
+            const float4 a = g < G ? *reinterpret_cast<const float4*>(queries + g * 256 + d) : make_float4(0, 0, 0, 0);
+            const float4 b = g + 8 < G ? *reinterpret_cast<const float4*>(queries + (g + 8) * 256 + d) : make_float4(0, 0, 0, 0);
             qfrag[i] = make_uint4(qp_half2(a.x, a.y), qp_half2(b.x, b.y), qp_half2(a.z, a.w), qp_half2(b.z, b.w));
         }
-        for (unsigned i = t; i < 12 * qp_head; i += 128) merged[i] = 0.0f;
+        for (unsigned i = t; i < G * qp_head; i += 128) merged[i] = 0.0f;
     }
     __syncthreads();
     const kv_t* keys = state + kv * context * kv_row;
@@ -561,10 +566,12 @@ __global__ void __launch_bounds__(128) qsa_flash_mma(unsigned kv_row, const kv_t
     const float f0 = m0 == -INFINITY ? 0.0f : expf(m0 - M0), f1 = m1 == -INFINITY ? 0.0f : expf(m1 - M1);
     for (unsigned w = 0; w < 4; ++w) {
         if (wave == w) {
-            float* row0 = merged + gid * qp_head + tig * 72;
-            #pragma unroll
-            for (int j = 0; j < 32; ++j) { row0[j] += o[j][0] * f0; row0[32 + j] += o[j][1] * f0; }
-            if (gid + 8 < 12) {
+            if (gid < G) {
+                float* row0 = merged + gid * qp_head + tig * 72;
+                #pragma unroll
+                for (int j = 0; j < 32; ++j) { row0[j] += o[j][0] * f0; row0[32 + j] += o[j][1] * f0; }
+            }
+            if (gid + 8 < G) {
                 float* row1 = merged + (gid + 8) * qp_head + tig * 72;
                 #pragma unroll
                 for (int j = 0; j < 32; ++j) { row1[j] += o[j][2] * f1; row1[32 + j] += o[j][3] * f1; }
@@ -572,77 +579,75 @@ __global__ void __launch_bounds__(128) qsa_flash_mma(unsigned kv_row, const kv_t
         }
         __syncthreads();
     }
-    for (unsigned i = t; i < 12 * 256; i += 128) {
+    for (unsigned i = t; i < G * 256; i += 128) {
         const unsigned h = i / 256, d = i % 256;
         float M = -INFINITY, L = 0.0f;
         #pragma unroll
         for (int w = 0; w < 4; ++w) M = fmaxf(M, stats[w][h][0]);
         #pragma unroll
         for (int w = 0; w < 4; ++w) if (stats[w][h][0] != -INFINITY) L += stats[w][h][1] * expf(stats[w][h][0] - M);
-        output[(token * H::query + kv * 12 + h) * 256 + d] = merged[h * qp_head + (d / 64) * 72 + d % 64] / L;
+        output[(token * H::query + kv * G + h) * 256 + d] = merged[h * qp_head + (d / 64) * 72 + d % 64] / L;
     }
 }
 #endif
 // qsa_flash over `grid` (a block a token and K/V head): qsa_flash_wide on CUDA for the two K/V formats, qsa_flash where it is not compiled;
 // over Q8_0 rows qsa_flash_mma from sm_80 unless STRAYDOG_QSA_MMA=0 (read once per Device). Only a prompt's batches come here: decode and
 // verification passes attend through qsa_decode_parts (qsa_attention_rows).
-template<int P=1>
+template<class H>
 void qsa_flash_launch(Device& d,dim3 grid,const kv_t* state,size_t context,size_t base,size_t steps,size_t selected,const float* input,
                       float* output,size_t first_token=0) {
 #if !defined(__HIPCC__)
     if (d.kv_row==kv_row_q8) {
         if (d.qsa_mma<0) { const char* mode=std::getenv("STRAYDOG_QSA_MMA"); d.qsa_mma=mode && std::string(mode)=="0" ? 0 : 1; }
         if (d.qsa_mma && d.mma_f16) {
-            qsa_flash_mma<P><<<grid,128,0,d.stream>>>(d.kv_row,state,context,base,steps,selected,input,output,first_token);
+            qsa_flash_mma<H><<<grid,128,0,d.stream>>>(d.kv_row,state,context,base,steps,selected,input,output,first_token);
             return;
         }
-        qsa_flash_wide<P,true><<<grid,256,0,d.stream>>>(d.kv_row,state,context,base,steps,selected,input,output,first_token);
+        qsa_flash_wide<H,true><<<grid,256,0,d.stream>>>(d.kv_row,state,context,base,steps,selected,input,output,first_token);
         return;
     }
     if (d.kv_row==kv_row_f16) {
-        qsa_flash_wide<P,false><<<grid,256,0,d.stream>>>(d.kv_row,state,context,base,steps,selected,input,output,first_token);
+        qsa_flash_wide<H,false><<<grid,256,0,d.stream>>>(d.kv_row,state,context,base,steps,selected,input,output,first_token);
         return;
     }
 #endif
-    qsa_flash<P><<<grid,256,0,d.stream>>>(d.kv_row,state,context,base,steps,selected,input,output,first_token);
+    qsa_flash<H><<<grid,256,0,d.stream>>>(d.kv_row,state,context,base,steps,selected,input,output,first_token);
 }
-template<int P=1>
+template<class H>
 void qsa_attention(Device& d,void* kv,size_t context,size_t base,size_t steps,size_t selected,
                     const float* input,float* output,const uint32_t* position=nullptr,
                     const kv_t* mirror=nullptr,size_t mirror_rows=0) {
-    using H=QwenHeads<P>;
     if (steps>1) {
-        qsa_flash_launch<P>(d,dim3(unsigned(steps),unsigned(H::kv)),static_cast<const kv_t*>(kv),context,base,steps,selected,input,output);
+        qsa_flash_launch<H>(d,dim3(unsigned(steps),unsigned(H::kv)),static_cast<const kv_t*>(kv),context,base,steps,selected,input,output);
         return;
     }
     const size_t chunks=(selected+qsa_decode_chunk-1)/qsa_decode_chunk;
     if (chunks>256) throw std::runtime_error("QSA decode selection exceeds the merge capacity");
     if (mirror)
-        qsa_decode_parts<true,P><<<dim3(unsigned(chunks),unsigned(H::kv)),256,0,d.stream>>>(
+        qsa_decode_parts<true,H><<<dim3(unsigned(chunks),unsigned(H::kv)),256,0,d.stream>>>(
             d.kv_row,static_cast<const kv_t*>(kv),context,base,selected,chunks,input,d.attention_scores,position,mirror,mirror_rows);
     else
-        qsa_decode_parts<false,P><<<dim3(unsigned(chunks),unsigned(H::kv)),256,0,d.stream>>>(
+        qsa_decode_parts<false,H><<<dim3(unsigned(chunks),unsigned(H::kv)),256,0,d.stream>>>(
             d.kv_row,static_cast<const kv_t*>(kv),context,base,selected,chunks,input,d.attention_scores,position);
-    qsa_decode_merge<P><<<unsigned(H::query),256,0,d.stream>>>(d.attention_scores,chunks,selected,input,output);
+    qsa_decode_merge<H><<<unsigned(H::query),256,0,d.stream>>>(d.attention_scores,chunks,selected,input,output);
 }
 // qsa_attention's single-token arithmetic for `steps` consecutive tokens in one launch of each kernel
 // (their positions position[0..steps)): the layout of `steps` rows in `input`, row r's attended
-// values at output + r * 6144.
-template<int P=1>
+// values at output + r * H::query * 256.
+template<class H>
 void qsa_attention_rows(Device& d,void* kv,size_t context,size_t steps,size_t selected,
                         const float* input,float* output,const uint32_t* position,
                         const kv_t* mirror=nullptr,size_t mirror_rows=0,const float* gates=nullptr,size_t gate_stride=0) {
-    using H=QwenHeads<P>;
     const size_t chunks=(selected+qsa_decode_chunk-1)/qsa_decode_chunk;
     if (chunks>256 || steps*H::query*chunks*258*4>attention_score_bytes)
         throw std::runtime_error("QSA decode selection exceeds the merge capacity");
     if (mirror)
-        qsa_decode_parts<true,P><<<dim3(unsigned(chunks),unsigned(H::kv),unsigned(steps)),256,0,d.stream>>>(
+        qsa_decode_parts<true,H><<<dim3(unsigned(chunks),unsigned(H::kv),unsigned(steps)),256,0,d.stream>>>(
             d.kv_row,static_cast<const kv_t*>(kv),context,0,selected,chunks,input,d.attention_scores,position,mirror,mirror_rows,steps);
     else
-        qsa_decode_parts<false,P><<<dim3(unsigned(chunks),unsigned(H::kv),unsigned(steps)),256,0,d.stream>>>(
+        qsa_decode_parts<false,H><<<dim3(unsigned(chunks),unsigned(H::kv),unsigned(steps)),256,0,d.stream>>>(
             d.kv_row,static_cast<const kv_t*>(kv),context,0,selected,chunks,input,d.attention_scores,position,nullptr,0,steps);
-    qsa_decode_merge<P><<<dim3(unsigned(H::query),unsigned(steps)),256,0,d.stream>>>(d.attention_scores,chunks,selected,input,output,steps,
+    qsa_decode_merge<H><<<dim3(unsigned(H::query),unsigned(steps)),256,0,d.stream>>>(d.attention_scores,chunks,selected,input,output,steps,
                                                                                    gates,gate_stride);
 }
 
@@ -677,9 +682,9 @@ __device__ unsigned qsa_rows_scan(unsigned value, unsigned* partial, unsigned& t
 // Instead the union of a batch's selected blocks is copied into the stage once, in block order, and each
 // selection renumbered to it: a token reads the same keys and values in the same order, so the same bits.
 // marks[block] = 1 for every block a selection of tokens [first, first + gridDim.x) touches.
-template<int P = 1>
+template<class H>
 __global__ void qsa_mark_selection(const float* packed, size_t steps, size_t selected, size_t first, uint32_t* marks) {
-    const size_t token = first + blockIdx.x, index_start = steps * QwenHeads<P>::packed;
+    const size_t token = first + blockIdx.x, index_start = steps * H::packed;
     const float* indices = packed + index_start + token * selected;
     const size_t count = std::min(selected, size_t(packed[index_start + steps * selected + token]));
     for (size_t i = threadIdx.x; i < count; i += 256) marks[size_t(indices[i]) / 4] = 1u;
@@ -722,9 +727,9 @@ __global__ void __launch_bounds__(256) qsa_gather_union(unsigned kv_row, const k
     }
 }
 // Tokens [first, first + gridDim.x)'s selections renumbered to the union's places.
-template<int P = 1>
+template<class H>
 __global__ void qsa_renumber_selection(float* packed, size_t steps, size_t selected, size_t first, const uint32_t* places) {
-    const size_t token = first + blockIdx.x, index_start = steps * QwenHeads<P>::packed;
+    const size_t token = first + blockIdx.x, index_start = steps * H::packed;
     float* indices = packed + index_start + token * selected;
     const size_t count = std::min(selected, size_t(packed[index_start + steps * selected + token]));
     for (size_t i = threadIdx.x; i < count; i += 256) {
@@ -741,10 +746,10 @@ __global__ void qsa_renumber_selection(float* packed, size_t steps, size_t selec
 constexpr size_t qsa_group = 16, qsa_group_capacity = qsa_group * 513;   // a token selects at most 513 blocks
 // Bit (token % qsa_group) of marks[group * stride + block] for every block a token's selection
 // touches (the lists are in block order, so a block's first entry marks it).
-template<int P = 1>
+template<class H>
 __global__ void qsa_mark_blocks(const float* packed, size_t steps, size_t selected, size_t first, size_t stride,
                                 uint32_t* marks) {
-    const size_t token = blockIdx.x, index_start = steps * QwenHeads<P>::packed;
+    const size_t token = blockIdx.x, index_start = steps * H::packed;
     const float* indices = packed + index_start + token * selected;
     const size_t count = size_t(packed[index_start + steps * selected + token]), row = first + token;
     uint32_t* group = marks + row / qsa_group * stride;
@@ -753,7 +758,7 @@ __global__ void qsa_mark_blocks(const float* packed, size_t steps, size_t select
         if (i == 0 || size_t(indices[i - 1]) / 4 != block) atomicOr(group + block, 1u << (row % qsa_group));
     }
 }
-// A part's share of a span's indexer (qsa_prefill<2>): the chunks of 256 rows go to the two devices in turn, each scores and selects
+// A part's share of a span's indexer (qsa_prefill of a part, QwenHeads<M, 2>): the chunks of 256 rows go to the two devices in turn, each scores and selects
 // its own, and the other's rows reach it as their selected blocks alone: the 512 block numbers of a row past 512 complete blocks, as
 // 16 bits each (a context of 262144 tokens has 65536), where the whole selection was 2052 floats. A row of 512 blocks or fewer selects
 // every causal block, and the tail block (the incomplete one, past the last complete) is where the row's position puts it: neither
@@ -761,11 +766,11 @@ __global__ void qsa_mark_blocks(const float* packed, size_t steps, size_t select
 constexpr size_t qsa_share_blocks = 512, qsa_share_ids = 4;   // selected blocks a row; a thread's run of them, one 8-byte store
 // qsa_mark_blocks for a chunk whose rows' selection this device made, and the blocks of each row it sends: a row's 512 into slot
 // `slot` halves of the other's inbox, at row `first + token` of the span. `base`: the chunk's first position.
-template<int P = 1>
+template<class H>
 __global__ void __launch_bounds__(128) qsa_mark_send(const float* packed, size_t steps, size_t selected, size_t base, size_t first,
                                                      size_t stride, uint32_t* marks, uint16_t* peer_inbox, const uint32_t* state,
                                                      size_t slot) {
-    const size_t token = blockIdx.x, index_start = steps * QwenHeads<P>::packed;
+    const size_t token = blockIdx.x, index_start = steps * H::packed;
     const float* indices = packed + index_start + token * selected;
     const size_t row = first + token, position = base + token, complete = (position + 1) / 4;
     uint32_t* group = marks + row / qsa_group * stride;
@@ -793,10 +798,10 @@ __global__ void __launch_bounds__(128) qsa_mark_send(const float* packed, size_t
 }
 // qsa_mark_send without the marks, for a chunk whose rows attend their own selection (qsa_prompt_attention): only the blocks go to the
 // other device, which attends them from its inbox (qsa_prompt_received). Every row selects 512 blocks (a chunk past 2048 positions).
-template<int P = 1>
+template<class H>
 __global__ void __launch_bounds__(128) qsa_send_blocks(const float* packed, size_t steps, size_t selected, size_t first,
                                                        uint16_t* peer_inbox, const uint32_t* state, size_t slot) {
-    const size_t token = blockIdx.x, index_start = steps * QwenHeads<P>::packed;
+    const size_t token = blockIdx.x, index_start = steps * H::packed;
     const float* indices = packed + index_start + token * selected;
     const unsigned t = threadIdx.x;
     uint16_t blocks[qsa_share_ids];
@@ -827,20 +832,32 @@ __global__ void __launch_bounds__(128) qsa_mark_received(size_t base, size_t fir
 // The union's order: a pair of waves skips 16 keys none of its tokens selected, so blocks are
 // sorted by the pairs that need them (block order within), which gathers a pair's blocks into
 // fewer of those steps (a pair computes 0.3 of them at 131072 tokens, against 0.6 in block order).
+// A group's rows are its tokens' query heads that share a K/V head (G a token: Qwen3.8 12, Qwen4 8), sixteen to a pair of waves.
+template<class H> constexpr unsigned qsa_union_pairs = unsigned(qsa_group * qsa_group_heads<H> / 16);
+// The tokens of pair `pair`'s sixteen rows, as bits of a group's mask.
+template<class H>
+__device__ __forceinline__ uint32_t qsa_pair_tokens(unsigned pair) {
+    constexpr unsigned G = unsigned(qsa_group_heads<H>);
+    return ((2u << ((pair * 16 + 15) / G)) - 1) & ~((1u << (pair * 16 / G)) - 1);
+}
+template<class H>
 __device__ inline uint32_t qsa_union_key(uint32_t mask) {
+    static_assert(qsa_group * qsa_group_heads<H> % 16 == 0, "whole pairs of waves");
     uint32_t key = 0;
     #pragma unroll
-    for (unsigned pair = 0; pair < qsa_group * 12 / 16; ++pair) {
-        const uint32_t tokens = ((2u << ((pair * 16 + 15) / 12)) - 1) & ~((1u << (pair * 16 / 12)) - 1);
+    for (unsigned pair = 0; pair < qsa_union_pairs<H>; ++pair) {
+        const uint32_t tokens = qsa_pair_tokens<H>(pair);
         key |= uint32_t((mask & tokens) != 0) << pair;
     }
     return key;
 }
 // Each group's marked blocks with their token masks, in qsa_union_key order: a counting sort in
 // two passes over the group's marks, each pass's chunk of 1024 blocks placed in block order.
+template<class H>
 __global__ void __launch_bounds__(256) qsa_union_blocks(const uint32_t* marks, size_t stride, size_t base, size_t steps,
                                                         uint32_t* blocks, uint32_t* masks, uint32_t* counts) {
-    constexpr unsigned keys = 1u << (qsa_group * 12 / 16);
+    constexpr unsigned keys = 1u << qsa_union_pairs<H>;
+    static_assert(keys >= 256 && keys % 256 == 0, "each thread owns whole keys");
     const size_t group = blockIdx.x, last = std::min(steps, (group + 1) * qsa_group) - 1, end = (base + last) / 4 + 1;
     const uint32_t* row = marks + group * stride;
     const unsigned t = threadIdx.x;
@@ -849,7 +866,7 @@ __global__ void __launch_bounds__(256) qsa_union_blocks(const uint32_t* marks, s
     __syncthreads();
     for (size_t first = t * 4; first < end; first += 1024)
         for (unsigned j = 0; j < 4; ++j)
-            if (first + j < end && row[first + j]) atomicAdd(&starts[qsa_union_key(row[first + j])], 1u);
+            if (first + j < end && row[first + j]) atomicAdd(&starts[qsa_union_key<H>(row[first + j])], 1u);
     __syncthreads();
     // Exclusive starts: thread t owns keys 16t .. 16t + 15.
     unsigned own = 0;
@@ -869,7 +886,7 @@ __global__ void __launch_bounds__(256) qsa_union_blocks(const uint32_t* marks, s
         for (unsigned j = 0; j < 4; ++j) {
             const size_t block = first + t * 4 + j;
             mark[j] = block < end ? row[block] : 0u;
-            key[j] = mark[j] ? qsa_union_key(mark[j]) : 0u;
+            key[j] = mark[j] ? qsa_union_key<H>(mark[j]) : 0u;
             marked += mark[j] != 0;
         }
         unsigned total = 0;
@@ -895,33 +912,35 @@ __global__ void __launch_bounds__(256) qsa_union_blocks(const uint32_t* marks, s
     if (t == 0) counts[group] = found;
 }
 #if defined(__HIPCC__)
-// One block per (group, KV head): 24 waves, a pair for each 16 of the group's 192 query rows
-// (token-major, twelve heads per token), each wave of a pair half the 256 dimensions. Keys and
+// One block per (group, KV head): a pair of waves for each 16 of the group's query rows (token-major, the G heads a token that share
+// the K/V head: Qwen3.8 192 rows of twelve heads, 24 waves), each wave of a pair half the 256 dimensions. Keys and
 // values come eight union blocks (32 keys) at a time into LDS as FP16, the next tile's loads in
 // flight while this one computes. Per 16 keys, S^T = K Q^T and O^T += V^T P^T are FP16 WMMA with
 // F32 accumulation (keys as rows, so a lane's scores and output belong to one query row and P^T
 // is already the B operand): the pair adds its two halves of S^T through LDS and both run the
 // same F32 online softmax. A pair skips keys none of its tokens selected.
 constexpr unsigned qsa_flash_blocks = 8;
-template<int P = 1>
-__global__ void __launch_bounds__(qsa_group * 48) qsa_flash_wmma(unsigned kv_row, const kv_t* state, size_t capacity, size_t base,
+// qsa_flash_wmma's block: two waves a pair (Qwen3.8 768 threads).
+template<class H> constexpr unsigned qsa_flash_wmma_threads = qsa_union_pairs<H> * 64;
+template<class H>
+__global__ void __launch_bounds__(qsa_flash_wmma_threads<H>) qsa_flash_wmma(unsigned kv_row, const kv_t* state, size_t capacity, size_t base,
                                                                  size_t steps, const __half* half_queries,
                                                                  const uint32_t* union_blocks, const uint32_t* union_masks,
                                                                  const uint32_t* union_counts, float* output,
                                                                  const uint32_t* places = nullptr, unsigned first_group = 0) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
-    constexpr unsigned threads = qsa_group * 48, keys_per_tile = qsa_flash_blocks * 4;
+    constexpr unsigned G = unsigned(qsa_group_heads<H>);
+    constexpr unsigned threads = qsa_flash_wmma_threads<H>, keys_per_tile = qsa_flash_blocks * 4;
     constexpr unsigned loads = keys_per_tile * 64, staged_per_thread = (loads + threads - 1) / threads;
     const unsigned group = first_group + blockIdx.x, kv = blockIdx.y, t = threadIdx.x, lane = t % 32, half = lane / 16;
     const unsigned wave = __builtin_amdgcn_readfirstlane(t / 32), pair = wave / 2, side = wave % 2;
-    const unsigned row = pair * 16 + lane % 16, local = row / 12, head = row % 12;
+    const unsigned row = pair * 16 + lane % 16, local = row / G, head = row % G;
     const size_t token = size_t(group) * qsa_group + local, position = base + token;
     const bool live = token < steps;
     // The tokens of this pair's rows: keys none of them selected are skipped.
-    const uint32_t pair_tokens = ((2u << ((pair * 16 + 15) / 12)) - 1) & ~((1u << (pair * 16 / 12)) - 1);
+    const uint32_t pair_tokens = qsa_pair_tokens<H>(pair);
     moe_half8 query[8];
-    using H = QwenHeads<P>;
-    const _Float16* source = reinterpret_cast<const _Float16*>(half_queries) + (token * H::query + kv * 12 + head) * 256 + side * 128 + 8 * half;
+    const _Float16* source = reinterpret_cast<const _Float16*>(half_queries) + (token * H::query + kv * G + head) * 256 + side * 128 + 8 * half;
     #pragma unroll
     for (unsigned k = 0; k < 8; ++k)
         query[k] = live ? *reinterpret_cast<const moe_half8*>(source + 16 * k) : moe_half8{};
@@ -932,7 +951,7 @@ __global__ void __launch_bounds__(qsa_group * 48) qsa_flash_wmma(unsigned kv_row
     typedef _Float16 half4 __attribute__((ext_vector_type(4)));
     __shared__ SD_ALIGN(16) _Float16 keys[keys_per_tile][264];       // [key][dimension], padded
     __shared__ SD_ALIGN(16) _Float16 values[256][keys_per_tile + 8];   // [dimension][key], padded
-    __shared__ SD_ALIGN(16) moe_float8 halves[qsa_group * 48];         // each wave's half of S^T
+    __shared__ SD_ALIGN(16) moe_float8 halves[threads];                // each wave's half of S^T
     __shared__ uint32_t tile_blocks[qsa_flash_blocks], tile_marks[qsa_flash_blocks];
     const size_t count = union_counts[group];
     const uint32_t* blocks = union_blocks + size_t(group) * qsa_group_capacity;
@@ -1030,7 +1049,7 @@ __global__ void __launch_bounds__(qsa_group * 48) qsa_flash_wmma(unsigned kv_row
         __syncthreads();
     }
     if (!live) return;
-    float* target = output + (token * H::query + kv * 12 + head) * 256 + side * 128 + 8 * half;
+    float* target = output + (token * H::query + kv * G + head) * 256 + side * 128 + 8 * half;
     #pragma unroll
     for (unsigned n = 0; n < 8; ++n) {
         const moe_float8 value = sums[n] / total;

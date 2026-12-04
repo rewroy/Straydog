@@ -69,12 +69,12 @@ __global__ void resident_bench_read(const uint4* words, size_t count, unsigned* 
 } // extern "C++"
 // Development, one-off (crates/straydog-gpu/tests/resident_cost.rs): what the decode gate and up launch of a partially resident Qwen3.8 layer costs
 // on CUDA, resident_expert_launch as hybrid_resident_experts calls it (generic resident_expert_gemv, the shared expert's waves in the launch), on
-// a plan formed by hand as create_hybrid_moe forms it: `experts` routed groups of 640 x 2560 gate and up and a 2560 x 640 down, in the engine's slots
+// a plan formed by hand as create_hybrid_moe forms it: `experts` routed groups of the device's model's ffn x hidden gate and up and a hidden x ffn down (Qwen3.8: 640 x 2560 and 2560 x 640), in the engine's slots
 // (a slot holds an expert's gate, up and down one after another, rounded to 256 bytes; `slot_of[e]` is expert e's slot, or -1: absent, null data)
-// and the shared expert's 640 x 2560 gate and up, on synthetic pseudo-random bytes. Routed gate and up of kind 18, 21 or 22 in a slot are in the
+// and the shared expert's ffn x hidden gate and up, on synthetic pseudo-random bytes. Routed gate and up of kind 18, 21 or 22 in a slot are in the
 // capacity-preserving SoA layout (layout 1), as the engine's cache slots have it; any other kind stays native. Nothing here changes the engine's
 // behaviour and nothing else calls it. `kinds` is gate, up and down of the routed experts, then the shared expert's gate, up and down (GGML kinds).
-// `selected` holds `warmup + reps` reps of `rows` rows of 10 routes: the expert of each. The shared expert's bytes rotate through enough copies that
+// `selected` holds `warmup + reps` reps of `rows` rows of top_k routes (Qwen3.8 10): the expert of each. The shared expert's bytes rotate through enough copies that
 // no rep finds the last one's in the L2 (a table entry pointed at the rep's copy before its events).
 //   mode 0: the launch as the engine makes it: the routed routes' waves and the shared expert's gate and up waves;
 //   mode 1: routed only (the plan has no shared expert: its waves are not in the grid);
@@ -85,7 +85,7 @@ __global__ void resident_bench_read(const uint4* words, size_t count, unsigned* 
 //           largest block, blocks an SM holds at 256 threads, constant bytes;
 //   mode 5: a plain 512 MiB read kernel, for a reference: out[0] median and out[1] least microseconds, out[17] its bytes.
 //   mode 6 and 7: the routed DOWN launch (resident_expert_launch with down = true, as hybrid_resident_experts makes it: the ten routes' down, the
-//           shared expert's down, `rows` rows of 11 x 640 products as its input and of 11 x 2560 sums as its output): 6 on the F32 kernels
+//           shared expert's down, `rows` rows of (top_k + 1) x ffn products as its input and of (top_k + 1) x hidden sums as its output): 6 on the F32 kernels
 //           (resident_expert_gemv_kind of the routed down's kind, 20 or 42: STRAYDOG_EXPERT_Q8 unset, the engine's default), 7 with the routed down on
 //           INT8 products (resident_down_q8; the shared down stays on resident_expert_gemv_kind). The level is set for the call whatever the
 //           environment says. The shared expert's down (kind kinds[5], 20 for the Qwen bundles) rotates through copies as its gate and up do. In
@@ -147,8 +147,8 @@ int sd_bench_resident(void* handle, const int* kinds, uint32_t experts, const in
                 out[at] = attributes.numRegs; out[at + 1] = double(attributes.sharedSizeBytes); out[at + 2] = double(attributes.localSizeBytes);
                 out[at + 3] = attributes.maxThreadsPerBlock; out[at + 4] = blocks; out[at + 5] = double(attributes.constSizeBytes);
             };
-            describe(resident_expert_gemv_function(), 8);
-            describe(resident_expert_gemv_kind_22_function(), 16);
+            describe(resident_expert_gemv_function(d.qwen_model), 8);
+            describe(resident_expert_gemv_kind_22_function(d.qwen_model), 16);
             return 0;
         }
         if (mode == 5) {
@@ -174,10 +174,13 @@ int sd_bench_resident(void* handle, const int* kinds, uint32_t experts, const in
             return 0;
         }
 
-        // Modes 0 to 3, 6 and 7.
+        // Modes 0 to 3, 6 and 7: the device's Qwen model's experts (M; Qwen3.8's sizes in the figures above).
+        return with_qwen_model(d.qwen_model, [&](auto model) -> int {
+        using M = decltype(model);
+        constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
         const bool down_mode = mode >= 6;
         const ResidentBenchLevel forced_level(mode == 6 ? 0 : mode == 7 ? 1 : expert_q8_forced);
-        if (!kinds || !slot_of || !selected || experts < 10 || experts > 512 || rows < 1 || rows > 4 || only > 1)
+        if (!kinds || !slot_of || !selected || experts < K || experts > M::experts || rows < 1 || rows > 4 || only > 1)
             throw std::runtime_error("invalid resident expert benchmark");
         size_t resident = 0;
         for (size_t e = 0; e < experts; ++e) resident += slot_of[e] >= 0;
@@ -190,11 +193,11 @@ int sd_bench_resident(void* handle, const int* kinds, uint32_t experts, const in
             }
         }
         // (a route that names no expert would read beyond the table; mode 3 is the launch of routes that are all absent)
-        for (size_t i = 0; i < total * rows * 10; ++i) {
+        for (size_t i = 0; i < total * rows * K; ++i) {
             if (selected[i] < 0 || size_t(selected[i]) >= experts) throw std::runtime_error("the resident expert benchmark's route names no expert");
             if (mode == 3 && slot_of[selected[i]] >= 0) throw std::runtime_error("the resident expert benchmark's empty launch has a resident route");
         }
-        const size_t shape_rows[6] = {640, 640, 2560, 640, 640, 2560}, shape_cols[6] = {2560, 2560, 640, 2560, 2560, 640};
+        const size_t shape_rows[6] = {F, F, H, F, F, H}, shape_cols[6] = {H, H, F, H, H, F};
         size_t row_bytes[6], bytes[6];
         for (size_t m = 0; m < 6; ++m) {
             row_bytes[m] = matrix_row_bytes(kinds[m], shape_cols[m]);
@@ -202,7 +205,7 @@ int sd_bench_resident(void* handle, const int* kinds, uint32_t experts, const in
         }
         const size_t slot_bytes = (bytes[0] + bytes[1] + bytes[2] + 255) / 256 * 256;
         // (the engine's rule, slot_soa_plan: gate and up of one SoA-eligible kind)
-        const bool soa = kinds[0] == kinds[1] && expert_soa_eligible(kinds[0], 640, 2560) && expert_soa_eligible(kinds[1], 640, 2560);
+        const bool soa = kinds[0] == kinds[1] && expert_soa_eligible(kinds[0], F, H) && expert_soa_eligible(kinds[1], F, H);
         // (the slots as the engine's arena: `resident` of them one after another, and a tail for the aligned word loads of a last block)
         const size_t arena_bytes = std::max<size_t>(resident, 1) * slot_bytes + 256;
         auto* arena = static_cast<uint8_t*>(allocate(arena_bytes));
@@ -256,27 +259,27 @@ int sd_bench_resident(void* handle, const int* kinds, uint32_t experts, const in
         auto* table = static_cast<MoeGroup*>(allocate(groups.size() * sizeof(MoeGroup)));
         check(hipMemcpy(table, groups.data(), groups.size() * sizeof(MoeGroup), hipMemcpyHostToDevice));
         plan.table = table;
-        auto* input = static_cast<float*>(allocate(size_t(rows) * 2564 * 4));
+        auto* input = static_cast<float*>(allocate(size_t(rows) * (H + 4) * 4));
         {
-            std::vector<float> values(size_t(rows) * 2564);
+            std::vector<float> values(size_t(rows) * (H + 4));
             for (size_t i = 0; i < values.size(); ++i) values[i] = float(int(i * 7 % 13) - 6) / 16.0f;
             check(hipMemcpy(input, values.data(), values.size() * 4, hipMemcpyHostToDevice));
         }
-        auto* gate_up = static_cast<float*>(allocate(size_t(rows) * 11 * 1280 * 4));
-        // (the down modes: the products it takes in, a row of 11 x 640 floats each, and its sums out, 11 x 2560 a row)
+        auto* gate_up = static_cast<float*>(allocate(size_t(rows) * (K + 1) * 2 * F * 4));
+        // (the down modes: the products it takes in, a row of (top_k + 1) x ffn floats each, and its sums out, (top_k + 1) x hidden a row)
         float* product = nullptr;
         float* down_out = nullptr;
         if (down_mode) {
-            product = static_cast<float*>(allocate(size_t(rows) * 11 * 640 * 4));
-            down_out = static_cast<float*>(allocate(size_t(rows) * 11 * 2560 * 4));
-            std::vector<float> values(size_t(rows) * 11 * 640);
+            product = static_cast<float*>(allocate(size_t(rows) * (K + 1) * F * 4));
+            down_out = static_cast<float*>(allocate(size_t(rows) * (K + 1) * H * 4));
+            std::vector<float> values(size_t(rows) * (K + 1) * F);
             for (size_t i = 0; i < values.size(); ++i) values[i] = float(int(i * 5 % 17) - 8) / 16.0f;
             check(hipMemcpy(product, values.data(), values.size() * 4, hipMemcpyHostToDevice));
         }
         float* result = down_mode ? down_out : gate_up;
-        const size_t result_floats = size_t(rows) * 11 * (down_mode ? 2560 : 1280);
-        auto* routes = static_cast<int32_t*>(allocate(total * rows * 10 * 4));
-        check(hipMemcpy(routes, selected, total * rows * 10 * 4, hipMemcpyHostToDevice));
+        const size_t result_floats = size_t(rows) * (K + 1) * (down_mode ? H : 2 * F);
+        auto* routes = static_cast<int32_t*>(allocate(total * rows * K * 4));
+        check(hipMemcpy(routes, selected, total * rows * K * 4, hipMemcpyHostToDevice));
         check(hipStreamSynchronize(d.stream));
 
         // The launch's geometry, by the arithmetic resident_expert_launch does it with on CUDA (the generic kernel: 20 concurrent matrices).
@@ -285,16 +288,16 @@ int sd_bench_resident(void* handle, const int* kinds, uint32_t experts, const in
         unsigned lanes[2] = {0, 0}, shared_lanes[2] = {0, 0};
         size_t routed_waves[2] = {0, 0}, shared_waves = 0;
         for (size_t r = 0; r < (down_mode ? 1u : 2u); ++r) {
-            const size_t role = down_mode ? 2 : r, concurrent = down_mode ? 10 : 20;
+            const size_t role = down_mode ? 2 : r, concurrent = down_mode ? K : 2 * K;
             const float* from = down_mode ? product : input;
             lanes[r] = resident_lanes(plan.weights, role, from, concurrent);
             routed_waves[r] = gemv_waves(plan.weights[role], lanes[r]);
             Matrix pair = plan.weights[size_t(experts) * 3 + role];
-            if (down_mode) pair.input_offset = 10 * 640;
+            if (down_mode) pair.input_offset = K * F;
             shared_lanes[r] = gemv_lanes(pair, from, concurrent);
             const size_t own = plan.shared ? gemv_waves(pair, shared_lanes[r]) : 0;
             shared_waves += own;
-            waves += 10 * routed_waves[r] + own;
+            waves += K * routed_waves[r] + own;
         }
         const double grid_x = double((waves + 7) / 8);
 
@@ -313,9 +316,11 @@ int sd_bench_resident(void* handle, const int* kinds, uint32_t experts, const in
         };
         const auto launch = [&](size_t rep, float* output) {
             if (down_mode)
-                resident_expert_launch(d, plan, table, routes + rep * rows * 10, true, product, output, rows, 11 * 640, 11 * 2560, false, nullptr, 0, nullptr, only);
+                resident_expert_launch<M>(d, plan, table, routes + rep * rows * K, true, product, output, rows, (K + 1) * F, (K + 1) * H, false, nullptr, 0,
+                                          nullptr, only);
             else
-                resident_expert_launch(d, plan, table, routes + rep * rows * 10, false, input, output, rows, 2564, 11 * 1280, false, nullptr, 0, nullptr, only);
+                resident_expert_launch<M>(d, plan, table, routes + rep * rows * K, false, input, output, rows, H + 4, (K + 1) * 2 * F, false, nullptr, 0,
+                                          nullptr, only);
         };
         check(hipStreamSynchronize(d.stream));
         const auto hold_end = make_events(1)[0];
@@ -345,8 +350,8 @@ int sd_bench_resident(void* handle, const int* kinds, uint32_t experts, const in
         for (size_t rep = warmup; rep < total; ++rep) {
             std::set<int32_t> distinct;
             for (size_t row = 0; row < rows; ++row)
-                for (size_t route = 0; route < 10; ++route) {
-                    const int32_t expert = selected[(rep * rows + row) * 10 + route];
+                for (size_t route = 0; route < K; ++route) {
+                    const int32_t expert = selected[(rep * rows + row) * K + route];
                     if (slot_of[expert] < 0) { absent_routes += 1; continue; }
                     resident_routes += 1; route_bytes += routed_bytes; distinct.insert(expert);
                 }
@@ -372,13 +377,13 @@ int sd_bench_resident(void* handle, const int* kinds, uint32_t experts, const in
         // sharing, and on the F32 kernel; out[31] takes the floats of resident routed routes that differ between the first two, bit for bit
         // (it must be 0), and a line says how far the INT8 sums are from the F32 ones.
         if (expert_q8_level() && mode <= 1) {
-            const size_t floats = size_t(rows) * 11 * 1280;
+            const size_t floats = size_t(rows) * (K + 1) * 2 * F;
             std::vector<float> alone(floats), together(floats), exact(floats);
-            const int32_t* last = routes + (total - 1) * rows * 10;
+            const int32_t* last = routes + (total - 1) * rows * K;
             const auto run = [&](int level, std::vector<float>& to) {
                 expert_q8_forced = level;
                 check(hipMemset(gate_up, 0, floats * 4));
-                resident_expert_launch(d, plan, table, last, false, input, gate_up, rows, 2564, 11 * 1280, false, nullptr, 0, nullptr, only);
+                resident_expert_launch<M>(d, plan, table, last, false, input, gate_up, rows, H + 4, (K + 1) * 2 * F, false, nullptr, 0, nullptr, only);
                 check(hipStreamSynchronize(d.stream));
                 check(hipMemcpy(to.data(), gate_up, floats * 4, hipMemcpyDeviceToHost));
             };
@@ -390,10 +395,10 @@ int sd_bench_resident(void* handle, const int* kinds, uint32_t experts, const in
             double differing = 0, compared = 0, unfinite = 0;
             std::vector<double> errors;
             for (size_t row = 0; row < rows; ++row)
-                for (size_t route = 0; route < 10; ++route) {
-                    if (slot_of[selected[((total - 1) * rows + row) * 10 + route]] < 0) continue;
-                    for (size_t i = 0; i < 1280; ++i) {
-                        const size_t at = (row * 11 + route) * 1280 + i;
+                for (size_t route = 0; route < K; ++route) {
+                    if (slot_of[selected[((total - 1) * rows + row) * K + route]] < 0) continue;
+                    for (size_t i = 0; i < 2 * F; ++i) {
+                        const size_t at = (row * (K + 1) + route) * 2 * F + i;
                         differing += std::memcmp(&alone[at], &together[at], 4) != 0;
                         compared += 1;
                         if (!std::isfinite(together[at]) || !std::isfinite(exact[at]) || exact[at] == 0.0f) { unfinite += 1; continue; }
@@ -420,6 +425,7 @@ int sd_bench_resident(void* handle, const int* kinds, uint32_t experts, const in
         out[32] = double(digest & 0xffffffffull); out[33] = double(digest >> 32); out[34] = double(total) * double(result_floats);
         out[35] = hold_held ? 1 : 0; out[36] = queue_ms;
         return 0;
+        });
 #endif
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }

@@ -976,6 +976,7 @@ constexpr size_t dflash2_ingest_scratch_floats =
     dflash2_ingest_chunk * (dflash2_feat_dim + dflash2_feat_dim / 2 + dflash2_hidden + dflash2_hidden / 2 + dflash2_kv_dim * 2);
 
 void dflash2_create(Device& d, const sd_dflash2_weights& w, size_t parts = 1, size_t part = 0) {
+    if (d.qwen_model != Qwen38::id) throw std::runtime_error("the DFlash2 drafter is Qwen3.8-Flash-Next's");
     if ((parts != 1 && parts != 2) || part >= parts)
         throw std::runtime_error("invalid DFlash2 tensor-parallel part");
 #if !defined(__HIPCC__)
@@ -1522,6 +1523,7 @@ extern "C" {
 int sd_dflash2_enable_tap(void* handle, uint64_t prefill_rows) {
     try {
         sdgpu::Device& d = sdgpu::device(handle);
+        if (d.qwen_model != sdgpu::Qwen38::id) throw std::runtime_error("the DFlash2 drafter is Qwen3.8-Flash-Next's");
         if (prefill_rows > sdgpu::dflash2_window) throw std::runtime_error("invalid DFlash2 prefill tap rows");
         if (!d.dflash_tap) {
             d.dflash_tap = static_cast<float*>(sdgpu::allocate(d, sdgpu::verify_max * sdgpu::dflash2_feat_dim * sizeof(float)));

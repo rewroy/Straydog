@@ -62,13 +62,13 @@ __global__ void gemv_mixed_shared(FixedGemv list, const float* input, float* out
     #undef SD_MIXED
 }
 
-// Wide single-token output projections reuse the same F32 input for every row.
-// Cache it once per block without changing lane assignment or sum order.
+// Wide single-token output projections reuse the same F32 input for every row (gemv_output_projection: a Qwen model's
+// DeltaNet and attention output projections, up to gemv_shared_cols columns). Cache it once per block without changing lane assignment or sum order.
 template<int kind>
 __global__ void gemv_decode_shared(Matrix matrix, unsigned lanes, const float* input, float* output,
                                     GemvResidual residual) {
-    __shared__ __align__(16) float cached[6144];
-    for (unsigned i = threadIdx.x; i < 6144; i += blockDim.x) cached[i] = input[matrix.input_offset + i];
+    __shared__ __align__(16) float cached[gemv_shared_cols];
+    for (unsigned i = threadIdx.x; i < matrix.cols; i += blockDim.x) cached[i] = input[matrix.input_offset + i];
     __syncthreads();
     matrix.input_offset = 0;
     const size_t wave = size_t(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
@@ -82,9 +82,9 @@ __global__ void gemv_decode_shared(Matrix matrix, unsigned lanes, const float* i
 template<int kind>
 __global__ void gemv_decode_shared_rdna4(Matrix matrix, unsigned lanes, const float* input, float* output,
                                         GemvResidual residual) {
-    constexpr size_t elements=GemvFormat<kind>::elements, units=6144/elements;
+    constexpr size_t elements=GemvFormat<kind>::elements, units=gemv_shared_cols/elements;
     __shared__ __align__(16) float cached[units*(elements+4)];
-    for (unsigned i=threadIdx.x;i<6144;i+=blockDim.x)
+    for (unsigned i=threadIdx.x;i<matrix.cols;i+=blockDim.x)
         cached[(i/elements)*(elements+4)+i%elements]=input[matrix.input_offset+i];
     __syncthreads();
     matrix.input_offset=0;

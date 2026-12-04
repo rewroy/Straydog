@@ -13,7 +13,7 @@ __device__ __forceinline__ void route_best(float& value, int& index) {
         if (route_better(other, other_index, value, index)) { value = other; index = other_index; }
     }
 }
-// Decode expert GEMV: ten routed experts plus the shared expert, one dispatch per stage.
+// Decode expert GEMV: the model's routed experts (top_k: Qwen3.8 ten) plus the shared expert, one dispatch per stage.
 // Routed slices of a bank share kind and shape; every role keeps its own lanes.
 struct ExpertGemv {
     uint32_t routed_waves[2], routed_lanes[2], shared_waves[2], shared_lanes[2];
@@ -33,10 +33,11 @@ struct ExpertGemv {
 // (`assign`), each null where the plan has none (expert_row_stage). A value the helpers are passed: the plan itself, a kernel's by-value
 // argument, is never written.
 struct ExpertRow { const uint8_t* stage; const int32_t* assign; };
-// Whether the GPU evaluates `route`: resident, or among the first assisted absent routes.
+// Whether the GPU evaluates `route` (of a row's M::top_k): resident, or among the first assisted absent routes.
 // (No array of the plan is read at an index the thread computes, here or in expert_wave, and the plan is not written: with either nvcc keeps
 // the whole plan, a kernel's argument, in every thread's stack and writes it there at the kernel's entry -- 17 stores of local memory before
 // the first branch of resident_expert_gemv_kind, 136 bytes a thread, some 30 MB a launch of a four-row down, as much as the weights it reads.)
+template<class M>
 __device__ __forceinline__ const uint8_t* expert_source(const MoeGroup* groups,const int32_t* selected,size_t route,
                                                         size_t role,const ExpertGemv& plan,const ExpertRow& row) {
     const size_t expert=size_t(selected[route]);
@@ -58,7 +59,7 @@ __device__ __forceinline__ const uint8_t* expert_source(const MoeGroup* groups,c
     }
     // Balance the PCIe-bound GPU share against the CPU: about 5 of every 12 absent routes.
     uint32_t earlier=0,absent=0;
-    for (size_t r=0;r<10;++r) {
+    for (size_t r=0;r<M::top_k;++r) {
         const bool missing=groups[selected[r]].weights[0].data==nullptr;
         absent+=missing; earlier+=missing && r<route;
     }
@@ -68,9 +69,10 @@ __device__ __forceinline__ const uint8_t* expert_source(const MoeGroup* groups,c
     return mapped+expert*bytes;
 }
 // The plan's own staging, for a caller whose rows are not offset.
+template<class M>
 __device__ __forceinline__ const uint8_t* expert_source(const MoeGroup* groups,const int32_t* selected,size_t route,
                                                         size_t role,const ExpertGemv& plan) {
-    return expert_source(groups,selected,route,role,plan,ExpertRow{plan.stage,plan.assign});
+    return expert_source<M>(groups,selected,route,role,plan,ExpertRow{plan.stage,plan.assign});
 }
 // The assist level a layer's routes run at (the experts a pass may take over the bus, ExpertGemv::assist). On CUDA the MTP draft layer's missed experts go
 // to the CPU whatever the level: they cost the step nothing there (the layer has few CPU routes and the hand-off overlaps the GPU's own experts), where a
@@ -89,21 +91,24 @@ inline size_t hybrid_level(const Device& d,const ResidentMoe& plan) {
 struct TokenMoe {
     ResidentMoe* plan; MoeGroup* groups; float* outputs; float* probabilities; int32_t* selected;
 };
-// Expert parallelism. Route outputs are laid out per token as eleven
-// slots (decode: ten routed, then shared) or as all routed rows then all shared rows
+// Expert parallelism. Route outputs (rows of M::hidden) are laid out per token as M::top_k + 1
+// slots (decode: the routed ones, then shared) or as all routed rows then all shared rows
 // (prefill; the same for one token). A device's partial sum adds, in slot order, the
 // routed outputs of the experts it holds. The owner then adds the two partials in
-// device order and the shared expert after them.
+// device order and the shared expert after them. A token's top_k routes are M::top_k apart in
+// `selected`, its probabilities M::top_k + 1 (the shared expert's gate last).
+template<class M>
 __device__ __forceinline__ const float* moe_route_output(const float* outputs,size_t steps,bool prefill,
                                                          size_t token,size_t route) {
-    return outputs+((prefill ? token*10 : token*11)+route)*2560;
+    return outputs+((prefill ? token*M::top_k : token*(M::top_k+1))+route)*M::hidden;
 }
+template<class M>
 __device__ __forceinline__ float moe_own_partial(const float* outputs,const float* probabilities,const int32_t* selected,
                                                  const MoeGroup* groups,size_t steps,bool prefill,size_t token,size_t col) {
     float sum=0;
-    for (size_t route=0;route<10;++route)
-        if (groups[selected[token*10+route]].weights[2].data)
-            sum+=probabilities[token*11+route]*moe_route_output(outputs,steps,prefill,token,route)[col];
+    for (size_t route=0;route<M::top_k;++route)
+        if (groups[selected[token*M::top_k+route]].weights[2].data)
+            sum+=probabilities[token*(M::top_k+1)+route]*moe_route_output<M>(outputs,steps,prefill,token,route)[col];
     return sum;
 }
 // Prefill workspace: routes in the prefill layout (moe_route_output), the probabilities,
@@ -114,6 +119,7 @@ struct StepMoe {
 };
 
 // ---- moe.cu's, called from kernels.cpp ----
+// (Each takes the device's Qwen model, Device::qwen_model, and runs moe.cu's code compiled for it: set it before a plan is made.)
 void* create_resident_moe(Device& d,void* const* pointers,const int* kinds,size_t experts,
                           void* workspace,size_t capacity,size_t first=0,size_t count=SIZE_MAX,bool shared=true);
 void finalize_resident_experts(Device& d);
@@ -133,11 +139,26 @@ void moe_steps_route(Device& d,const StepMoe& moe,size_t steps,const float* sour
 void moe_steps_compute(Device& d,const StepMoe& moe,size_t steps,const float* source);
 void resident_moe(Device& d,void* handle,size_t steps,const float* input,float* output,bool device_io=false);
 void resident_moe_parts(Device& d,void* handle,size_t layer,size_t steps,const float* input,float* output);
-// (a layer's kernels are in moe.cu: their launches, and the addresses a benchmark asks the occupancy of)
-void launch_resident_route(unsigned blocks, hipStream_t stream, const float* scores, const float* mix, size_t experts, int32_t* selected,
+// The same entries for a Qwen model (M: Qwen38, Qwen4) that a caller knows at compile time: defined in moe.cu, which compiles them for
+// both (each of the plain entries above runs the one of the device's model).
+template<class M>
+void resident_expert_launch(Device& d,const ResidentMoe& plan,const MoeGroup* groups,const int32_t* selected,
+                            bool down,const float* input,float* output,
+                            size_t tokens=1,size_t input_stride=0,size_t output_stride=0,bool shared_done=false,
+                            const uint8_t* assist_stage=nullptr,uint64_t assist_slot_bytes=0,const int32_t* assist_assign=nullptr,unsigned only=0);
+template<class M> TokenMoe token_moe(Device& d,void* handle,size_t tokens);
+template<class M> void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float* input,size_t input_stride);
+template<class M> void moe_tokens(Device& d,void* handle,size_t tokens,const float* input,size_t input_stride,float* hidden);
+template<class M> StepMoe step_moe(Device& d,void* handle,size_t steps);
+template<class M> void moe_steps_route(Device& d,const StepMoe& moe,size_t steps,const float* source);
+template<class M> void moe_steps_compute(Device& d,const StepMoe& moe,size_t steps,const float* source);
+template<class M> void resident_moe(Device& d,void* handle,size_t steps,const float* input,float* output,bool device_io=false);
+template<class M> void resident_moe_parts(Device& d,void* handle,size_t layer,size_t steps,const float* input,float* output);
+// (a layer's kernels are in moe.cu: their launches, for a Qwen model (Device::qwen_model), and the addresses a benchmark asks the occupancy of)
+void launch_resident_route(int model, unsigned blocks, hipStream_t stream, const float* scores, const float* mix, size_t experts, int32_t* selected,
                            float* probabilities, size_t row_stride, size_t mix_stride);
-const void* resident_expert_gemv_function();
-const void* resident_expert_gemv_kind_22_function();
+const void* resident_expert_gemv_function(int model);
+const void* resident_expert_gemv_kind_22_function(int model);
 
 // The owner runs its graph while the peer runs the helper's; both streams finish here.
 template <class Owner>

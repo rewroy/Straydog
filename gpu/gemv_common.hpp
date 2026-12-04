@@ -818,10 +818,12 @@ constexpr size_t gemv_fixed_items = 24;
 // input + v*input_stride and writes output + v*output_stride. Each vector's sum is
 // formed exactly as in the one-vector kernel, so results are bitwise identical.
 constexpr int gemv_max_vectors = 4;
+// The widest input a Qwen output projection's cached-input kernels hold in LDS (gemv_decode_shared: Qwen3.8's 6144 columns).
+constexpr size_t gemv_shared_cols = 6144;
 // A verification's rows past four (gemv()): the rows' sums do not depend on what shares their launch.
 constexpr int gemv_wide_vectors = 8;
-// Optional epilogue of a 2560-row projection: instead of storing row r's result y,
-// add mix[2560 + s] * y to hidden[s * 2560 + r] for the four streams s -- the
+// Optional epilogue of a projection to a Qwen model's hidden width (its rows, m.rows): instead of storing row r's result y,
+// add mix[rows + s] * y to hidden[s * rows + r] for the four streams s -- the
 // decoder residual update, with vector v at hidden + v*hidden_stride, mix + v*mix_stride.
 // Or (gate, without hidden) store vector v's y times sigmoid(gate[v]), as tm_scale_rows_kernel
 // scales a row.
@@ -838,7 +840,7 @@ __device__ __forceinline__ void gemv_store(const Matrix& m, size_t row, int v, f
     }
     #pragma unroll
     for (int s = 0; s < 4; ++s)
-        residual.hidden[v * residual.hidden_stride + s * 2560 + row] += residual.mix[v * residual.mix_stride + 2560 + s] * total;
+        residual.hidden[v * residual.hidden_stride + s * m.rows + row] += residual.mix[v * residual.mix_stride + m.rows + s] * total;
 }
 
 // Each group of `lanes` lanes owns one row; a vector's units, their order and the

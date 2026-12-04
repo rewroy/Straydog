@@ -33,9 +33,8 @@ constexpr size_t gdn_piece_floats = (2 * 3 * 16 * 136 + 3 * 128 * 24) / 2;
 // (CUDA: the normalized keys, then the queries, as floats, a key's 16 tokens a row: what gdn_chunk_scan_f32 reads in place of the pieces)
 constexpr size_t gdn_piece_floats = 2 * 128 * 16;
 #endif
-template<int P>
+template<class H>
 struct GdnChunkLayout {
-    using H = QwenHeads<P>;
     size_t u, w, b, v, pieces, history, total;
     __host__ __device__ explicit GdnChunkLayout(size_t count) {
         const size_t chunks = (count + gdn_chunk_tokens - 1) / gdn_chunk_tokens;
@@ -58,30 +57,32 @@ __device__ __forceinline__ void gdn_split(float x, unsigned& p1, unsigned& p2, u
     p3 = __float_as_uint(r1 - __uint_as_float(p2)) & 0xFFFF0000u;
 }
 
-// Grid (chunks, key heads), 640 threads: the 128 queries' channels, the 128 keys' and the 3 * 128 values' of a key head's three value
-// heads (heads key + j * H::key), a thread a channel. `rows`: the qkv rows as the projection left them (not convolved); `history`:
+// Grid (chunks, key heads), gdn_chunk_prep_threads: the 128 queries' channels, the 128 keys' and the J * 128 values' of a key head's J
+// value heads (heads key + j * H::key; J = H::value / H::key, Qwen3.8 three: 640 threads, Qwen4 two: 512), a thread a channel. `rows`:
+// the qkv rows as the projection left them (not convolved); `history`:
 // the convolution's last four inputs (the scan moves it on, from the last chunk's copy); beta, alpha, bias and decay as
 // gdn_pack_values takes them. The convolution is gdn_conv_runs' arithmetic, the normalization gdn_normalize_qk's, and the decays and
 // strengths gdn_pack_values'.
-template<int P>
-__global__ void __launch_bounds__(640) gdn_chunk_prep(const float* rows, const float* history, const float* coefficients, const float* beta,
-                                                      const float* alpha, const float* bias, const float* decay, size_t count, float* scratch) {
-    using H = QwenHeads<P>;
-    constexpr unsigned CT = gdn_chunk_tokens, KS = 129, J = H::value / H::key;
-    static_assert(J == 3 && CT == 16, "one block takes a key head's three value heads");
-    const GdnChunkLayout<P> layout(count);
+template<class H> constexpr unsigned gdn_chunk_prep_threads = 256 + 128 * unsigned(H::value / H::key);
+template<class H>
+__global__ void __launch_bounds__(gdn_chunk_prep_threads<H>) gdn_chunk_prep(const float* rows, const float* history, const float* coefficients,
+                                                      const float* beta, const float* alpha, const float* bias, const float* decay, size_t count,
+                                                      float* scratch) {
+    constexpr unsigned CT = gdn_chunk_tokens, KS = 129, J = H::value / H::key, THREADS = gdn_chunk_prep_threads<H>, WAVES = THREADS / 32;
+    static_assert(H::value % H::key == 0 && J >= 1 && J <= 3 && CT == 16, "one block takes a key head's value heads (three at most)");
+    const GdnChunkLayout<H> layout(count);
     const size_t chunk = blockIdx.x, kh = blockIdx.y, first = chunk * CT, chunks = (count + CT - 1) / CT;
     const unsigned valid = unsigned(count - first < CT ? count - first : CT), tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
     // k and q rows, then (after the Grams) the L factors in their place; the Grams; each head's decay, strength and running g
-    __shared__ SD_ALIGN(16) float arena[2 * CT * KS + 2 * CT * (CT + 1) + 3 * CT * 3];
+    __shared__ SD_ALIGN(16) float arena[2 * CT * KS + 2 * CT * (CT + 1) + 3 * CT * J];
     float* sk = arena;
     float* sq = sk + CT * KS;
     float* sg = sq + CT * KS;            // G[t][s], s < t
     float* sgq = sg + CT * (CT + 1);     // k_s . q_t, s <= t
-    float* sf = sgq + CT * (CT + 1);     // [3][CT] decay
-    float* sb = sf + 3 * CT;             // [3][CT] strength
-    float* sgt = sb + 3 * CT;            // [3][CT] g
-    float* sl = arena;                   // [3][CT][CT], over sk
+    float* sf = sgq + CT * (CT + 1);     // [J][CT] decay
+    float* sb = sf + J * CT;             // [J][CT] strength
+    float* sgt = sb + J * CT;            // [J][CT] g
+    float* sl = arena;                   // [J][CT][CT], over sk
     // The convolution of this thread's channel over the chunk's tokens: queries and keys to LDS, values kept in registers.
     const unsigned value_head = tid >= 256 ? (tid - 256) / 128 : 0, c = tid >= 256 ? (tid - 256) % 128 : tid % 128;
     const size_t channel = tid < 128 ? kh * 128 + tid : tid < 256 ? H::key * 128 + kh * 128 + (tid - 128)
@@ -119,7 +120,7 @@ __global__ void __launch_bounds__(640) gdn_chunk_prep(const float* rows, const f
         for (unsigned t = 0; t < CT; ++t) target[t * KS] = y[t];
     }
     // Each head's decays and strengths as gdn_pack_values forms them (inert past the end).
-    if (tid < 3 * CT) {
+    if (tid < J * CT) {
         const unsigned j = tid / CT, t = tid % CT, head = unsigned(kh) + j * H::key;
         float f = 1.0f, b = 0.0f;
         if (t < valid) {
@@ -133,7 +134,7 @@ __global__ void __launch_bounds__(640) gdn_chunk_prep(const float* rows, const f
     }
     __syncthreads();
     // Normalized as gdn_normalize_qk does (the same sums in the same order, the same divisions): a wave a row.
-    for (unsigned v = wave; v < 2 * CT; v += 20) {
+    for (unsigned v = wave; v < 2 * CT; v += WAVES) {
         const bool query = v >= CT;
         const unsigned t = query ? v - CT : v;
         float* row = (query ? sq : sk) + t * KS;
@@ -150,7 +151,7 @@ __global__ void __launch_bounds__(640) gdn_chunk_prep(const float* rows, const f
     // The keys and queries as pieces for the scan: a wave a row of four keys a lane, then a thread a key's column of tokens.
     {
         uint16_t* pieces = reinterpret_cast<uint16_t*>(scratch + layout.pieces + (chunk * H::key + kh) * gdn_piece_floats);
-        for (unsigned v = wave; v < 2 * CT; v += 20) {
+        for (unsigned v = wave; v < 2 * CT; v += WAVES) {
             const bool query = v >= CT;
             const unsigned t = query ? v - CT : v;
             const float* row = (query ? sq : sk) + t * KS + 4 * lane;
@@ -179,7 +180,7 @@ __global__ void __launch_bounds__(640) gdn_chunk_prep(const float* rows, const f
     // The normalized keys and queries as floats for the scan, a key's 16 tokens a row (keys, then queries).
     {
         float* kq = scratch + layout.pieces + (chunk * H::key + kh) * gdn_piece_floats;
-        for (unsigned index = tid; index < 128 * CT; index += 640) {
+        for (unsigned index = tid; index < 128 * CT; index += THREADS) {
             const unsigned key = index / CT, t = index % CT;
             kq[index] = sk[t * KS + key];
             kq[128 * CT + index] = sq[t * KS + key];
@@ -189,7 +190,7 @@ __global__ void __launch_bounds__(640) gdn_chunk_prep(const float* rows, const f
     // The decay products in F64, rounded once (g, R and e: the state forgets by g a chunk, and a head that forgets little keeps what F32 products
     // get wrong by a coherent 1e-7 of each chunk's decay: the F32 products put the outputs of such heads 10x further from an F64 scan than the
     // token-by-token scan's, F64 products back at its error).
-    if (tid < 3) {
+    if (tid < J) {
         double g = 1.0;
         float* vec = scratch + layout.v;
         for (unsigned t = 0; t < CT; ++t) {
@@ -198,9 +199,10 @@ __global__ void __launch_bounds__(640) gdn_chunk_prep(const float* rows, const f
             vec[((chunk * H::value + kh + tid * H::key) * 2) * CT + t] = float(g);
         }
     }
-    // Gram products: a pair (t, s <= t) to four lanes, each over a quarter of the keys (four apart), their sums added in a fixed order.
-    if (tid < 4 * (CT * (CT + 1) / 2)) {
-        const unsigned pair = tid / 4, quarter = tid % 4;
+    // Gram products: a pair (t, s <= t) to four lanes, each over a quarter of the keys (four apart), their sums added in a fixed order
+    // (Qwen3.8's 640 threads cover the 544 lanes at once; a block of fewer takes the rest in whole waves after).
+    for (unsigned lanes = tid; lanes < 4 * (CT * (CT + 1) / 2); lanes += THREADS) {
+        const unsigned pair = lanes / 4, quarter = lanes % 4;
         unsigned t = unsigned((sqrtf(8.0f * float(pair) + 1.0f) - 1.0f) * 0.5f);
         while (t * (t + 1) / 2 > pair) --t;
         while ((t + 1) * (t + 2) / 2 <= pair) ++t;
@@ -220,7 +222,7 @@ __global__ void __launch_bounds__(640) gdn_chunk_prep(const float* rows, const f
     // L and B by column s: the running product R[t][s].
     float* bout = scratch + layout.b;
     float* vec = scratch + layout.v;
-    if (tid < 3 * CT) {
+    if (tid < J * CT) {
         const unsigned j = tid / CT, s = tid % CT, head = unsigned(kh) + j * H::key;
         double r = 1.0;
         for (unsigned t = 0; t < CT; ++t) {
@@ -239,7 +241,7 @@ __global__ void __launch_bounds__(640) gdn_chunk_prep(const float* rows, const f
     }
     __syncthreads();
     // (I + L) X = rhs by forward substitution, a column to a thread: U's columns (beta v) from the value threads' convolved
-    // values, W's (diag(beta g)) from the first 3 * CT threads.
+    // values, W's (diag(beta g)) from the first J * CT threads.
     if (tid >= 256) {
         const unsigned j = value_head, head = unsigned(kh) + j * H::key;
         float x[CT];
@@ -253,7 +255,7 @@ __global__ void __launch_bounds__(640) gdn_chunk_prep(const float* rows, const f
         float* u = scratch + layout.u;
         #pragma unroll
         for (unsigned t = 0; t < CT; ++t) u[((first + t) * H::value + head) * 128 + c] = x[t];   // (zeros past the end)
-    } else if (tid < 3 * CT) {
+    } else if (tid < J * CT) {
         const unsigned j = tid / CT, column = tid % CT, head = unsigned(kh) + j * H::key;
         float x[CT];
         #pragma unroll
@@ -300,7 +302,8 @@ __device__ __forceinline__ gdn_f8 gdn_product(const gdn_bf8 (&a)[3], const gdn_b
 
 // A chunk's inputs of the scan on their way from the scratch to LDS: this thread's share of the pieces (14 words of 16 bytes and a
 // 15th for the first 96 threads), of W and B, of g and e, and the U values this lane's accumulators take. Macros over named variables:
-// the same in a struct or an array the compiler kept in scratch memory (a store and a load a word a chunk).
+// the same in a struct or an array the compiler kept in scratch memory (a store and a load a word a chunk). (full: every wave has a
+// value head; otherwise the idle waves' W, B, g, e and U are none.)
 #define GDN_FETCH(chunk_) { \
         const uint4* source = reinterpret_cast<const uint4*>(scratch + layout.pieces + ((chunk_) * H::key + kh) * gdn_piece_floats); \
         w0 = source[tid + 0 * THREADS]; w1 = source[tid + 1 * THREADS]; w2 = source[tid + 2 * THREADS]; w3 = source[tid + 3 * THREADS]; \
@@ -309,11 +312,14 @@ __device__ __forceinline__ gdn_f8 gdn_product(const gdn_bf8 (&a)[3], const gdn_b
         w12 = source[tid + 12 * THREADS]; w13 = source[tid + 13 * THREADS]; \
         if (tid < REST) wl = source[tid + FULL * THREADS]; \
         const unsigned jj = tid / 64, e = tid % 64; \
-        const size_t at = ((chunk_) * H::value + kh + jj * H::key) * 256 + 4 * e; \
-        ww = *reinterpret_cast<const uint4*>(scratch + layout.w + at); \
-        wb = *reinterpret_cast<const uint4*>(scratch + layout.b + at); \
-        wv = scratch[layout.v + ((chunk_) * H::value + kh + (tid % 96 / 32) * H::key) * 2 * CT + tid % 32]; \
-        for (unsigned i = 0; i < 8; ++i) un[i] = scratch[layout.u + (((chunk_) * CT + 8 * lh + i) * H::value + head) * 128 + c0 + lc]; }
+        if (full || jj < J) { \
+            const size_t at = ((chunk_) * H::value + kh + jj * H::key) * 256 + 4 * e; \
+            ww = *reinterpret_cast<const uint4*>(scratch + layout.w + at); \
+            wb = *reinterpret_cast<const uint4*>(scratch + layout.b + at); \
+        } \
+        if (full || tid % 96 < 32 * J) wv = scratch[layout.v + ((chunk_) * H::value + kh + (tid % 96 / 32) * H::key) * 2 * CT + tid % 32]; \
+        if (full || active) \
+            for (unsigned i = 0; i < 8; ++i) un[i] = scratch[layout.u + (((chunk_) * CT + 8 * lh + i) * H::value + head) * 128 + c0 + lc]; }
 #define GDN_STAGE() { \
         uint4* out_ = reinterpret_cast<uint4*>(sp); \
         out_[tid + 0 * THREADS] = w0; out_[tid + 1 * THREADS] = w1; out_[tid + 2 * THREADS] = w2; out_[tid + 3 * THREADS] = w3; \
@@ -321,22 +327,26 @@ __device__ __forceinline__ gdn_f8 gdn_product(const gdn_bf8 (&a)[3], const gdn_b
         out_[tid + 8 * THREADS] = w8; out_[tid + 9 * THREADS] = w9; out_[tid + 10 * THREADS] = w10; out_[tid + 11 * THREADS] = w11; \
         out_[tid + 12 * THREADS] = w12; out_[tid + 13 * THREADS] = w13; \
         if (tid < REST) out_[tid + FULL * THREADS] = wl; \
-        reinterpret_cast<uint4*>(&sw[0][0][0])[tid] = ww; reinterpret_cast<uint4*>(&sb[0][0][0])[tid] = wb; \
-        if (tid < 96) (&sv[0][0][0])[tid] = wv; \
+        if (full || tid < 64 * J) { reinterpret_cast<uint4*>(&sw[0][0][0])[tid] = ww; reinterpret_cast<uint4*>(&sb[0][0][0])[tid] = wb; } \
+        if (tid < 32 * J) (&sv[0][0][0])[tid] = wv; \
         for (unsigned i = 0; i < 8; ++i) u[i] = un[i]; }
 
-// The scan over a launch's chunks of 16 tokens on the matrix cores. A block takes a key head's three value heads and 16 of their 128
-// columns (grid: key heads * 8, 6 waves: a wave a head and half of its keys). The state lives in the waves' accumulators (16 keys x 16
-// columns a tile, the layout the products read it in); the chunk's pieces are staged in LDS once for the three heads, the next chunk's
+// The scan over a launch's chunks of 16 tokens on the matrix cores. A block takes a key head's value heads (three at most) and 16 of their
+// 128 columns (grid: key heads * 8, gdn_chunk_scan_threads, 6 waves: a wave a head and half of its keys; a model with fewer value heads a
+// key head, Qwen4's two, leaves two waves idle but for the pieces they fetch and stage). The state lives in the waves' accumulators (16 keys x 16
+// columns a tile, the layout the products read it in); the chunk's pieces are staged in LDS once for the heads, the next chunk's
 // loaded into registers while this one's products run. Every 16 x 16 product here (M0^T k, M0^T q, W P, B C, the update) is a sum
 // of bf16 pieces' products whose operand fragments are the layout the previous result was left in.
-template<int P>
-__global__ void __launch_bounds__(192) gdn_chunk_scan(float* state, size_t count, const float* scratch, float* output, float* history) {
+constexpr unsigned gdn_chunk_scan_threads = 192;
+template<class H>
+__global__ void __launch_bounds__(gdn_chunk_scan_threads) gdn_chunk_scan(float* state, size_t count, const float* scratch, float* output, float* history) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
-    using H = QwenHeads<P>;
-    constexpr unsigned CT = gdn_chunk_tokens, THREADS = 192, PIECE_WORDS = gdn_piece_floats / 4;
-    const GdnChunkLayout<P> layout(count);
+    constexpr unsigned CT = gdn_chunk_tokens, THREADS = gdn_chunk_scan_threads, PIECE_WORDS = gdn_piece_floats / 4, J = H::value / H::key;
+    static_assert(H::value % H::key == 0 && J >= 1 && J <= 3, "a block's six waves take a key head's value heads, two waves a head");
+    constexpr bool full = 2 * J == THREADS / 32;   // (every wave has a value head: no guards)
+    const GdnChunkLayout<H> layout(count);
     const unsigned tid = threadIdx.x, wave = tid / 32, lane = tid % 32, lh = lane / 16, lc = lane % 16, j = wave / 2, hk = wave % 2;
+    const bool active = j < J;
     const size_t kh = blockIdx.x / 8, c0 = (blockIdx.x % 8) * 16, head = kh + j * H::key, chunks = (count + CT - 1) / CT;
     __shared__ SD_ALIGN(16) uint16_t sp[PIECE_WORDS * 8];
     __shared__ SD_ALIGN(16) float sw[3][CT][CT], sb[3][CT][CT], sv[3][2][CT], sex[6][2][8][32];
@@ -345,15 +355,16 @@ __global__ void __launch_bounds__(192) gdn_chunk_scan(float* state, size_t count
     const uint16_t* skt = sp + 2 * 3 * 16 * 136;
     // The convolution's history for the next launch (every chunk's prep has read the old).
     for (size_t i = size_t(blockIdx.x) * THREADS + tid; i < 4 * H::channels; i += size_t(gridDim.x) * THREADS) history[i] = scratch[layout.history + i];
-    gdn_f8 m[4];
-    #pragma unroll
-    for (unsigned kt = 0; kt < 4; ++kt)
+    gdn_f8 m[4] = {};
+    if (full || active)
         #pragma unroll
-        for (unsigned i = 0; i < 8; ++i) m[kt][i] = state[(head * 128 + 64 * hk + 16 * kt + 8 * lh + i) * 128 + c0 + lc];
+        for (unsigned kt = 0; kt < 4; ++kt)
+            #pragma unroll
+            for (unsigned i = 0; i < 8; ++i) m[kt][i] = state[(head * 128 + 64 * hk + 16 * kt + 8 * lh + i) * 128 + c0 + lc];
     constexpr unsigned FULL = PIECE_WORDS / THREADS, REST = PIECE_WORDS - FULL * THREADS;
     static_assert(FULL == 14, "fourteen named words a thread");
-    uint4 w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, wl, ww, wb;
-    float wv = 0, u[8], un[8];
+    uint4 w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, wl, ww = {}, wb = {};
+    float wv = 0, u[8] = {}, un[8] = {};
     GDN_FETCH(0)
     GDN_STAGE()
     __syncthreads();
@@ -399,7 +410,7 @@ __global__ void __launch_bounds__(192) gdn_chunk_scan(float* state, size_t count
         }
         gdn_bf8 cp[3];
         gdn_pieces(cr, cp);
-        if (hk == 0) {
+        if (hk == 0 && (full || active)) {
             gdn_bf8 ba[3];
             gdn_f8 bf;
             #pragma unroll
@@ -437,10 +448,11 @@ __global__ void __launch_bounds__(192) gdn_chunk_scan(float* state, size_t count
         if (chunk + 1 < chunks) GDN_STAGE()
         __syncthreads();
     }
-    #pragma unroll
-    for (unsigned kt = 0; kt < 4; ++kt)
+    if (full || active)
         #pragma unroll
-        for (unsigned i = 0; i < 8; ++i) state[(head * 128 + 64 * hk + 16 * kt + 8 * lh + i) * 128 + c0 + lc] = m[kt][i];
+        for (unsigned kt = 0; kt < 4; ++kt)
+            #pragma unroll
+            for (unsigned i = 0; i < 8; ++i) state[(head * 128 + 64 * hk + 16 * kt + 8 * lh + i) * 128 + c0 + lc] = m[kt][i];
 #endif
 }
 #undef GDN_FETCH
@@ -503,11 +515,10 @@ __device__ __forceinline__ void gdn_copy_wait() {
 // rows 4 floats (16 bytes) further read apart. With four warps a block instead of two (the grid's y halves), one layer of 4096 rows, P = 2, RTX 5070 Ti:
 // 1.42 ms -> 0.95 ms (the shifted layout with two warps 0.99); outputs and states the bits of the unshifted kernel's (the same sums in the same order).
 constexpr unsigned gdn_scan_warps = 4;
-template<int P>
+template<class H>
 __global__ void __launch_bounds__(32 * gdn_scan_warps) gdn_chunk_scan_f32(float* state, size_t count, const float* scratch, float* output, float* history) {
-    using H = QwenHeads<P>;
     constexpr unsigned CT = gdn_chunk_tokens, KEYS = 64, COLS = 16, REGION = 128 * CT + 8, KQ = 2 * REGION, TILE = KQ + 2 * CT * CT + 2 * CT, THREADS = 32 * gdn_scan_warps;
-    const GdnChunkLayout<P> layout(count);
+    const GdnChunkLayout<H> layout(count);
     const unsigned thread = threadIdx.x, warp = thread / 32, lane = thread % 32, half = lane & 1, own = half * KEYS, own_col = lane >> 1;
     const size_t head = blockIdx.x, kh = head % H::key, chunks = (count + CT - 1) / CT;
     const size_t first_col = (size_t(blockIdx.y) * gdn_scan_warps + warp) * COLS, col = first_col + own_col;
@@ -618,8 +629,8 @@ __global__ void __launch_bounds__(32 * gdn_scan_warps) gdn_chunk_scan_f32(float*
 
 // The scan on the tensor cores (CUDA, sm_80 and later; the default there, STRAYDOG_GDN_SCAN=fp32 keeps gdn_chunk_scan_f32), the same chunk
 // algebra and the same inputs as gdn_chunk_scan_f32:
-//   gdn_chunk_scan_h<P, 1>: FP16 operands, a product one mma.sync m16n8k16 (F32 sums), the default;
-//   gdn_chunk_scan_h<P, 2>: each operand two FP16 pieces (the value rounded, then what it leaves rounded), a product three mma (hi hi, hi lo,
+//   gdn_chunk_scan_h<H, 1>: FP16 operands, a product one mma.sync m16n8k16 (F32 sums), the default;
+//   gdn_chunk_scan_h<H, 2>: each operand two FP16 pieces (the value rounded, then what it leaves rounded), a product three mma (hi hi, hi lo,
 //                           lo hi), which carries about F32's bits (STRAYDOG_GDN_SCAN=fp16x2: the control that a change of the sums alone
 //                           gives, for the quality yardstick).
 // A block of four warps takes 64 columns of one value head as gdn_chunk_scan_f32 does, a warp 16 columns and all 128 keys, its state transposed
@@ -692,11 +703,10 @@ template<int Mode> constexpr size_t gdn_h_shared_bytes() {
 }
 
 // The parts the forms share: the chunk's floats issued by cp.async, a thread's U, and where the state's tiles are.
-template<int P>
+template<class H>
 struct GdnTcChunk {
-    using H = QwenHeads<P>;
     static constexpr unsigned CT = gdn_chunk_tokens, THREADS = 32 * gdn_scan_warps, KQF = 2 * 128 * CT;
-    const GdnChunkLayout<P> layout;
+    const GdnChunkLayout<H> layout;
     const float* scratch;
     size_t head, kh, c0;
     unsigned thread, gid, tig;
@@ -732,11 +742,10 @@ struct GdnTcChunk {
     __device__ size_t state_at(unsigned kt, unsigned i) const { return (head * 128 + 8 * kt + 2 * tig + (i & 1)) * 128 + c0 + gid + 8 * (i >> 1); }
 };
 
-template<int P, int Mode>
+template<class H, int Mode>
 __global__ void __launch_bounds__(32 * gdn_scan_warps) gdn_chunk_scan_h(float* state, size_t count, const float* scratch, float* output, float* history) {
 #if __CUDA_ARCH__ >= 800   // (sm_75 has no m16n8k16: gdn_chunk_scan_cuda does not launch this kernel there)
-    using H = QwenHeads<P>;
-    using C = GdnTcChunk<P>;
+    using C = GdnTcChunk<H>;
     constexpr unsigned CT = C::CT, THREADS = C::THREADS, KQF = C::KQF, KQ = 2 * CT * gdn_h_kq, KT = 128 * gdn_h_row, WB = 2 * CT * gdn_h_row;
     extern __shared__ SD_ALIGN(16) float smem[];
     float* in = smem;
@@ -893,19 +902,18 @@ inline int gdn_scan_form_named(const char* name) {
     const std::string form = name ? name : "";
     return form == "fp32" ? 0 : form == "fp16x2" ? 2 : 1;
 }
-template<int P>
+template<class H>
 void gdn_chunk_scan_cuda(Device& d, float* state, size_t count, const float* scratch, float* output, float* history) {
-    using H = QwenHeads<P>;
     if (d.gdn_scan_form < 0) d.gdn_scan_form = d.mma_f16 ? gdn_scan_form_named(std::getenv("STRAYDOG_GDN_SCAN")) : 0;
     const dim3 grid(unsigned(H::value), unsigned(128 / (16 * gdn_scan_warps)));
     const unsigned threads = 32 * gdn_scan_warps;
     switch (d.gdn_scan_form) {
-        case 1: gdn_chunk_scan_h<P, 1><<<grid, threads, gdn_h_shared_bytes<1>(), d.stream>>>(state, count, scratch, output, history); return;
+        case 1: gdn_chunk_scan_h<H, 1><<<grid, threads, gdn_h_shared_bytes<1>(), d.stream>>>(state, count, scratch, output, history); return;
         case 2:
-            check(cudaFuncSetAttribute(gdn_chunk_scan_h<P, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(gdn_h_shared_bytes<2>())));
-            gdn_chunk_scan_h<P, 2><<<grid, threads, gdn_h_shared_bytes<2>(), d.stream>>>(state, count, scratch, output, history);
+            check(cudaFuncSetAttribute(gdn_chunk_scan_h<H, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(gdn_h_shared_bytes<2>())));
+            gdn_chunk_scan_h<H, 2><<<grid, threads, gdn_h_shared_bytes<2>(), d.stream>>>(state, count, scratch, output, history);
             return;
-        default: gdn_chunk_scan_f32<P><<<grid, threads, 0, d.stream>>>(state, count, scratch, output, history); return;
+        default: gdn_chunk_scan_f32<H><<<grid, threads, 0, d.stream>>>(state, count, scratch, output, history); return;
     }
 }
 #endif
