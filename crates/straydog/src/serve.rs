@@ -154,7 +154,7 @@ pub fn main(matches: &ArgMatches, config_file: Option<&Path>, print_config: bool
             created: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs()),
             markup: straydog_engine::bundle::architecture_of(settings.bundle)
                 .ok()
-                .and_then(|architecture| straydog_api::Markup::of_architecture(&architecture))
+                .and_then(|architecture| straydog_api::Markup::of_model(&architecture, settings.bundle.model))
                 .ok_or("no reply markup for this model")?,
         };
         let monitor = Arc::new(Dashboard::new(engine.clone(), logs, &settings));

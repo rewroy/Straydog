@@ -2387,11 +2387,17 @@ fn run(engine: &mut Engine, text: &Text, output: &Output, id: &str, body: &pyjso
     }))
 }
 
-/// `prompt` with the reasoning its generation prompt opens closed empty, as the template writes back a reply with none (`<think>\n` reasoning
-/// `\n</think>\n\n`); none for a prompt that does not end by opening it.
+/// `prompt` with the reasoning its generation prompt opens closed empty, as the template writes back a reply with none: Qwen3.8's
+/// `<think>\n` reasoning `\n</think>\n\n`, Qwen4's `<think>` reasoning `</think>` with no line ends; none for a prompt that does not end by
+/// opening it.
 fn reasoning_closed(prompt: &str) -> Option<String> {
-    const OPENS: &str = "<think>\n";
-    prompt.ends_with(OPENS).then(|| format!("{prompt}\n{THINK_CLOSE}\n\n"))
+    if prompt.ends_with("<think>\n") {
+        Some(format!("{prompt}\n{THINK_CLOSE}\n\n"))
+    } else if prompt.ends_with("<think>") {
+        Some(format!("{prompt}{THINK_CLOSE}"))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

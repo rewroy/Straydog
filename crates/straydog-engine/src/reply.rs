@@ -40,22 +40,34 @@ const DSML_PARAMETER_END: &str = "</｜DSML｜ parameter>";
 /// How a family's template marks the end of reasoning and writes tool calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Markup {
-    /// Qwen: `</think>` and `<tool_call>` count only at a line start, and the answer's leading
+    /// Qwen3.8: `</think>` and `<tool_call>` count only at a line start, and the answer's leading
     /// blank lines are the template's.
     Qwen,
+    /// Qwen4: Qwen's `<tool_call>` blocks, but the template writes its tags with no line ends around
+    /// them (`<think>` reasoning `</think>` answer, then the calls): the reasoning ends at the
+    /// template's own `</think>` token, the answer is verbatim, and a call's `<tool_call>` follows the
+    /// answer wherever it ends.
+    Qwen4,
     /// DeepSeek-V4.1: the first `</think>` ends the reasoning, the answer is verbatim, and a
     /// `<｜DSML｜ calls>` block after a blank line holds the tool calls.
     Dsml,
 }
 
 impl Markup {
-    /// The markup of a GGUF architecture's chat template.
-    pub fn of_architecture(architecture: &str) -> Option<Markup> {
+    /// The markup of a model's chat template, by its GGUF architecture and its name ([`crate::bundle::MODELS`]): the two
+    /// `qwen4exp` models' templates differ.
+    pub fn of_model(architecture: &str, model: &str) -> Option<Markup> {
         match architecture {
+            "qwen4exp" if model == crate::bundle::QWEN4 => Some(Markup::Qwen4),
             "qwen4exp" => Some(Markup::Qwen),
             "deepseek41" => Some(Markup::Dsml),
             _ => None,
         }
+    }
+
+    /// Whether tool calls are Qwen's `<tool_call>` blocks (Qwen3.8's and Qwen4's).
+    pub fn qwen_calls(self) -> bool {
+        matches!(self, Markup::Qwen | Markup::Qwen4)
     }
 }
 // Python's \s: Unicode whitespace and the separators U+001C-U+001F.
@@ -144,7 +156,7 @@ impl ReasoningSplitter {
         let mut buffer = std::mem::take(&mut self.carry) + text;
         let close = match self.markup {
             Markup::Qwen => line_tag(&buffer, THINK_CLOSE, self.line_start),
-            Markup::Dsml => buffer.find(THINK_CLOSE),
+            Markup::Qwen4 | Markup::Dsml => buffer.find(THINK_CLOSE),
         };
         if let Some(end) = close {
             self.reasoning = false;
@@ -295,6 +307,7 @@ impl ToolCallSplitter {
         let mut buffer = std::mem::take(&mut self.carry) + text;
         let (open, start) = match self.format {
             Markup::Qwen => (TOOL_CALL_OPEN, line_tag(&buffer, TOOL_CALL_OPEN, self.line_start)),
+            Markup::Qwen4 => (TOOL_CALL_OPEN, buffer.find(TOOL_CALL_OPEN)),
             Markup::Dsml => (DSML_CALLS_OPEN, buffer.find(DSML_CALLS_OPEN)),
         };
         if let Some(start) = start {
@@ -320,7 +333,7 @@ impl ToolCallSplitter {
         let carry = std::mem::take(&mut self.carry);
         let Some(markup) = self.markup.take() else { return (carry, Vec::new()) };
         let parsed = match self.format {
-            Markup::Qwen => match self.parse(&markup) {
+            Markup::Qwen | Markup::Qwen4 => match self.parse(&markup) {
                 Some(calls) => Some((calls, 0, String::new())),
                 None => {
                     let repaired = self.repair(&markup);
@@ -553,7 +566,7 @@ impl CallWriter {
     fn new(format: Markup) -> CallWriter {
         CallWriter {
             format,
-            part: if format == Markup::Qwen { Part::Between } else { Part::Calls },
+            part: if format.qwen_calls() { Part::Between } else { Part::Calls },
             pending: String::new(),
             line_start: true,
             started: 0,
@@ -567,7 +580,7 @@ impl CallWriter {
     }
 
     fn qwen(&self) -> bool {
-        self.format == Markup::Qwen
+        self.format.qwen_calls()
     }
 
     fn feed(&mut self, text: &str, tools: &[(String, Vec<String>)]) {
@@ -627,9 +640,10 @@ impl CallWriter {
         self.pending.drain(..drop);
     }
 
-    /// Qwen: to the next `<tool_call>` that opens a line.
+    /// Qwen: to the next `<tool_call>` that opens a line (Qwen4's, wherever it is).
     fn between(&mut self) -> bool {
-        if let Some(at) = line_tag(&self.pending, TOOL_CALL_OPEN, self.line_start) {
+        let found = if self.format == Markup::Qwen4 { self.pending.find(TOOL_CALL_OPEN) } else { line_tag(&self.pending, TOOL_CALL_OPEN, self.line_start) };
+        if let Some(at) = found {
             self.pending.drain(..at + TOOL_CALL_OPEN.len());
             self.part = Part::Block;
             return true;

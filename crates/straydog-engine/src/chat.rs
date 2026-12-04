@@ -36,6 +36,21 @@ pub struct ChatTemplate {
     raised: Arc<Mutex<Option<String>>>,
 }
 
+/// The reasoning levels the templates take (Qwen3.8's low, medium and xhigh, Qwen4's low, high, xhigh and off): a template
+/// refuses one it does not have.
+const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "off"];
+
+/// `source` with Hugging Face's `{% generation %}` blocks (Qwen4's marks the assistant's turns so) as plain blocks: a block
+/// that writes what it holds, which is all the tag does when the template is rendered. Its whitespace control stays.
+fn generation_blocks(source: &str) -> std::borrow::Cow<'_, str> {
+    static TAGS: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\{%(-?)\s*(end)?generation\s*(-?)%\}").unwrap());
+    TAGS.replace_all(source, |found: &regex::Captures<'_>| {
+        let tag = if found.get(2).is_some() { "endif" } else { "if true" };
+        format!("{{%{} {tag} {}%}}", &found[1], &found[3])
+    })
+}
+
 /// `messages` with each message's own text through `defuse` (the worker's
 /// [`crate::text::Text::defuse`]): its content, a string or text parts, and its reasoning, which
 /// templates write as they are. Roles, names and tool calls stay as they were (a template writes
@@ -81,7 +96,7 @@ impl ChatTemplate {
             Err(minijinja::Error::new(ErrorKind::InvalidOperation, message))
         });
         environment
-            .add_template_owned("chat", source.to_string())
+            .add_template_owned("chat", generation_blocks(source).into_owned())
             .map_err(|exc| error(format!("invalid chat template: {exc}")))?;
         Ok(ChatTemplate { environment, raised })
     }
@@ -96,10 +111,10 @@ impl ChatTemplate {
     }
 
     /// The prompt for `messages` and `tools`, ending with the assistant's generation prompt
-    /// (templates that take `enable_thinking` and a `reasoning_effort` of low, medium or xhigh).
+    /// (templates that take `enable_thinking` and a `reasoning_effort` of their own levels, [`EFFORTS`]).
     pub fn render(&self, messages: &Value, tools: &Value, thinking: bool, effort: &str) -> Result<String, ChatError> {
         let decoded = Self::messages(messages, false)?;
-        if !matches!(effort, "low" | "medium" | "xhigh") {
+        if !EFFORTS.contains(&effort) {
             return Err(error("invalid Straydog reasoning effort"));
         }
         self.render_decoded(&decoded, tools, &[("enable_thinking", Value::Bool(thinking)), ("reasoning_effort", Value::Str(effort.into()))])
@@ -109,7 +124,7 @@ impl ChatTemplate {
     /// part a text part by then (see the worker's images).
     pub fn render_parts(&self, messages: &Value, tools: &Value, thinking: bool, effort: &str) -> Result<String, ChatError> {
         let decoded = Self::messages(messages, true)?;
-        if !matches!(effort, "low" | "medium" | "xhigh") {
+        if !EFFORTS.contains(&effort) {
             return Err(error("invalid Straydog reasoning effort"));
         }
         self.render_decoded(&decoded, tools, &[("enable_thinking", Value::Bool(thinking)), ("reasoning_effort", Value::Str(effort.into()))])

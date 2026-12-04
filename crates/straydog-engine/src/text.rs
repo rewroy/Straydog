@@ -188,21 +188,33 @@ impl Text {
     }
 
     /// The ids of a rendered prompt; special-token text in it becomes those tokens, but for a
-    /// [`DEFUSED`] one's, ordinary text (a mark before anything else is dropped).
+    /// [`DEFUSED`] one's, ordinary text (a mark before anything else is dropped). The text between
+    /// two of the template's own tags that holds a defused one (a message's own) is encoded whole as
+    /// ordinary text, as the models' own encoders encode a message (Qwen4's with `allow_special=False`):
+    /// its tag's characters join the text beside them (` <` `think` `>`, not ` ` `<th` ...).
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, TextError> {
         if !text.contains(DEFUSED) {
             return self.encode_kept(text);
         }
-        let (mut ids, mut rest) = (Vec::new(), text);
-        while let Some(at) = rest.find(DEFUSED) {
-            ids.extend(self.encode_kept(&rest[..at])?);
-            let after = &rest[at + DEFUSED.len_utf8()..];
-            let length = self.added.as_ref().and_then(|(_, at_start)| at_start.find(after)).map_or(0, |found| found.end());
-            ids.extend(Self::encode_with(&self.plain, &after[..length])?);
-            rest = &after[length..];
+        let Some((anywhere, _)) = &self.added else { return Self::encode_with(&self.plain, &text.replace(DEFUSED, "")) };
+        let (mut ids, mut last) = (Vec::new(), 0);
+        for found in anywhere.find_iter(text).filter(|found| !text[..found.start()].ends_with(DEFUSED)) {
+            self.encode_message_text(&text[last..found.start()], &mut ids)?;
+            ids.extend(Self::encode_with(&self.tokenizer, found.as_str())?);
+            last = found.end();
         }
-        ids.extend(self.encode_kept(rest)?);
+        self.encode_message_text(&text[last..], &mut ids)?;
         Ok(ids)
+    }
+
+    /// Text between two of the template's tags: as ordinary text when it holds a defused tag, else as [`Text::encode_kept`]'s.
+    fn encode_message_text(&self, text: &str, ids: &mut Vec<u32>) -> Result<(), TextError> {
+        if text.contains(DEFUSED) {
+            ids.extend(Self::encode_with(&self.plain, &text.replace(DEFUSED, ""))?);
+        } else {
+            self.encode_segment(text, ids)?;
+        }
+        Ok(())
     }
 
     /// [`Text::encode_with`] the full tokenizer, its long segments from the [`Memo`]. The tokenizer splits a text at its added tokens before

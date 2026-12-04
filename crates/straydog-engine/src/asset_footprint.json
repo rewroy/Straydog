@@ -84,6 +84,16 @@
           "state_per_token": 3200
         }
       }
+    },
+    "Qwen4-35B-A3B": {
+      "Unsloth": {
+        "UD-Q4_K_XL": {
+          "dense": 2763501056,
+          "experts": 21944598528,
+          "tables": 11520258048,
+          "state_per_token": 23936
+        }
+      }
     }
   }
 }
