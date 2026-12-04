@@ -81,17 +81,27 @@ __device__ __forceinline__ void moe_values16(const Matrix& m, size_t row, size_t
     #undef SD_DECODE
 }
 
-// Sixteen bytes at `p` as four little-endian words: one 16-byte load where `p` is 16-byte aligned (a Q4_K or Q5_K block's codes: its rows
-// and blocks are multiples of 16 bytes), byte loads elsewhere (Q6_K's 210-byte blocks start at any even address).
+// Sixteen bytes at `p` as four little-endian words, in the widest loads its alignment allows: one 16-byte load (a Q4_K or Q5_K block's
+// codes: its rows and blocks are multiples of 16 bytes), four 4-byte or eight 2-byte ones (Q6_K's 210-byte blocks start at every even
+// address, every other one at a multiple of 4), bytes at an odd address.
 __device__ __forceinline__ void moe_bytes16(const uint8_t* p, uint32_t (&words)[4]) {
-    if ((reinterpret_cast<uintptr_t>(p) & 15) == 0) {
+    const uintptr_t at = reinterpret_cast<uintptr_t>(p);
+    if ((at & 15) == 0) {
         const uint4 v = *reinterpret_cast<const uint4*>(p);
         words[0] = v.x; words[1] = v.y; words[2] = v.z; words[3] = v.w;
-        return;
+    } else if ((at & 3) == 0) {
+        const uint32_t* w = reinterpret_cast<const uint32_t*>(p);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) words[i] = w[i];
+    } else if ((at & 1) == 0) {
+        const uint16_t* h = reinterpret_cast<const uint16_t*>(p);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) words[i] = uint32_t(h[2 * i]) | (uint32_t(h[2 * i + 1]) << 16);
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            words[i] = uint32_t(p[4 * i]) | (uint32_t(p[4 * i + 1]) << 8) | (uint32_t(p[4 * i + 2]) << 16) | (uint32_t(p[4 * i + 3]) << 24);
     }
-    #pragma unroll
-    for (int w = 0; w < 4; ++w)
-        words[w] = uint32_t(p[4 * w]) | (uint32_t(p[4 * w + 1]) << 8) | (uint32_t(p[4 * w + 2]) << 16) | (uint32_t(p[4 * w + 3]) << 24);
 }
 
 // moe_values16 for a format known when compiling (one of moe_cuda_gate_mode's): the IQ formats decode
