@@ -187,16 +187,30 @@ __global__ void hybrid_tick_plan(uint32_t* counter, volatile uint32_t* published
     hybrid_publish_count(counter, published, clock, timed);
 }
 #endif
-// A row's four streams (4 x hidden) plus the mix (after its hidden mixed values) times the GPU's and the CPU's sums; grid 4 x hidden / 256.
+// A row's four streams (4 x hidden) plus the mix (after its hidden mixed values) times the GPU's and the CPU's sums. A thread takes four columns
+// of all four streams, so each of the CPU's sums is read once, four in one load: unstaged, they are read across the bus from the pinned
+// exchange, where a thread a value of each stream had read every value four times and taken a Windows layer ~13 us. Grid hidden / 256
+// (hybrid_finish_threads a block) by the rows; every row 16-byte aligned.
+constexpr unsigned hybrid_finish_threads = 64;
 template<class M>
-__global__ void hybrid_finish(float* hidden, const float* mixed, size_t mixed_stride, const float* gpu, const float* cpu, size_t cpu_stride,
-                              uint64_t* clock) { SD_KERNEL_ACQUIRE;
+__global__ void __launch_bounds__(hybrid_finish_threads) hybrid_finish(float* hidden, const float* mixed, size_t mixed_stride, const float* gpu,
+                                                                   const float* cpu, size_t cpu_stride, uint64_t* clock) { SD_KERNEL_ACQUIRE;
     constexpr size_t H = M::hidden;
-    const size_t i = size_t(blockIdx.x) * 256 + threadIdx.x;
-    if (i == 0 && blockIdx.y == 0) clock[0] = await_clock();
+    static_assert(H % (4 * hybrid_finish_threads) == 0, "whole blocks of four columns");
+    const size_t column = (size_t(blockIdx.x) * hybrid_finish_threads + threadIdx.x) * 4;
+    if (column == 0 && blockIdx.y == 0) clock[0] = await_clock();
     hidden += size_t(blockIdx.y) * 4 * H; mixed += size_t(blockIdx.y) * mixed_stride; gpu += size_t(blockIdx.y) * H;
     cpu += size_t(blockIdx.y) * cpu_stride;
-    if (i < 4 * H) hidden[i] += mixed[H + i / H] * (gpu[i % H] + cpu[i % H]);
+    const float4 own = *reinterpret_cast<const float4*>(gpu + column), host = *reinterpret_cast<const float4*>(cpu + column);
+    const float4 sum = make_float4(own.x + host.x, own.y + host.y, own.z + host.z, own.w + host.w);
+    #pragma unroll
+    for (size_t stream = 0; stream < 4; ++stream) {
+        const float mix = mixed[H + stream];
+        float4* at = reinterpret_cast<float4*>(hidden + stream * H + column);
+        float4 value = *at;
+        value.x += mix * sum.x; value.y += mix * sum.y; value.z += mix * sum.z; value.w += mix * sum.w;
+        *at = value;
+    }
 }
 // Graph-safe wait for the host's CPU result of the previous layer (one block): each
 // replay advances the awaited count and spins until the host has

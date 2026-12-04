@@ -244,7 +244,7 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
         if (stage && steps > 1)
             hybrid_stage<M><<<dim3(1,unsigned(steps - 1)),256,0,d.stream>>>(d.exchange_device + hybrid_result_at(1, slot), d.cpu_partial + H, hybrid_need(d));
 #endif
-        hybrid_finish<M><<<dim3(unsigned(S / 256),unsigned(steps)),256,0,d.stream>>>(v.hidden, v.mixed, H + 4, v.branch,
+        hybrid_finish<M><<<dim3(unsigned(H / 256),unsigned(steps)),hybrid_finish_threads,0,d.stream>>>(v.hidden, v.mixed, H + 4, v.branch,
                                                                    stage ? d.cpu_partial : d.exchange_device + hybrid_result_at(0, slot),
                                                                    stage ? H : hybrid_row_floats, hybrid_clock(d));
         dflash2_tap_verify<M>(d, previous, v.hidden, 0, steps);
@@ -317,7 +317,7 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
                 hybrid_stage<M><<<dim3(1,unsigned(group_rows[g] - 1)),256,0,d.stream>>>(d.exchange_device + hybrid_result_at(1, unit_slot(u)), d.cpu_partial + H,
                                                                                     hybrid_need(d, g));
 #endif
-            hybrid_finish<M><<<dim3(unsigned(S / 256),unsigned(group_rows[g])),256,0,d.stream>>>(r.hidden, r.mixed, H + 4, r.branch,
+            hybrid_finish<M><<<dim3(unsigned(H / 256),unsigned(group_rows[g])),hybrid_finish_threads,0,d.stream>>>(r.hidden, r.mixed, H + 4, r.branch,
                                                                               stage ? d.cpu_partial : d.exchange_device + hybrid_result_at(0, unit_slot(u)),
                                                                               stage ? H : hybrid_row_floats, hybrid_clock(d));
             dflash2_tap_verify<M>(d, begin + u / 2, r.hidden, first_rows[g], group_rows[g]);

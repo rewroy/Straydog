@@ -194,7 +194,7 @@ void hybrid_decode_span(Device& d,size_t begin,size_t end,size_t position,const 
         const size_t slot=hybrid_slot_of(previous);
         if (ahead) hybrid_await<M><<<1,256,0,d.stream>>>(counters,d.exchange_device+hybrid_result_at(0,slot),stage_cpu_result ? d.cpu_partial : nullptr,d.await_timeout,hybrid_need(d),
                                                       HYBRID_AWAITED(d),d.flags+hybrid_await_device_failed);
-        hybrid_finish<M><<<unsigned(S/256),256,0,d.stream>>>(hidden,mixed,0,branch,stage_cpu_result ? d.cpu_partial : d.exchange_device+hybrid_result_at(0,slot),0,hybrid_clock(d));
+        hybrid_finish<M><<<unsigned(H/256),hybrid_finish_threads,0,d.stream>>>(hidden,mixed,0,branch,stage_cpu_result ? d.cpu_partial : d.exchange_device+hybrid_result_at(0,slot),0,hybrid_clock(d));
     };
     // One captured graph per layer: the previous layer's residual (adding the CPU
     // result), this layer up to routing, the export to pinned memory and its
