@@ -1494,7 +1494,8 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
         for (size_t e = 0; e < experts; ++e) {
             const Matrix &g = plan.weights[e*3], &u = plan.weights[e*3+1];
             if (g.data) {
-                found_held = (k_quant || (g.layout && u.layout)) && u.data && g.row_bytes%16==0 && u.row_bytes%16==0 &&
+                // (a K-quant row in its GGUF layout must start 16-byte aligned; an IQ kind's SoA layout is aligned whatever its rows' size)
+                found_held = (k_quant ? g.row_bytes%16==0 && u.row_bytes%16==0 : g.layout && u.layout) && u.data &&
                     reinterpret_cast<uintptr_t>(g.data)%16==0 && reinterpret_cast<uintptr_t>(u.data)%16==0;
                 break;
             }
