@@ -122,7 +122,7 @@ pub struct Options {
     /// Speculative drafts per pass, 0 turns speculation off [default: 7 with DFlash2, 3 with MTP]
     #[arg(long, env = "STRAYDOG_DRAFT_MAX", value_name = "N", value_parser = clap::value_parser!(u8).range(0..=7))]
     pub draft_max: Option<u8>,
-    /// Context in tokens, at most the model's own: Qwen3.8-Flash-Next's 262144, DeepSeek-V4.1-Flash-1017's and Qwen4-35B-A3B's 1048576 [default: 262144]
+    /// Context in tokens, at most the model's own: Qwen3.8-Flash-Next's and Qwen4-35B-A3B's 262144, DeepSeek-V4.1-Flash-1017's 1048576 [default: 262144]
     #[arg(short = 'c', long, env = "STRAYDOG_CTX_SIZE", value_name = "N")]
     pub ctx_size: Option<u32>,
     /// Prefill batch [default: 1024, 4096 with 48 GiB or more of GPU budget; DeepSeek-V4.1: the largest whose pass buffers take at most an eighth of a GPU's budget, 8192 down to 256, or on a card of 24 GiB or more a third of it, 32768 or 16384]

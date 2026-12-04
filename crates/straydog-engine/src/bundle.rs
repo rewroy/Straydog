@@ -798,7 +798,8 @@ pub fn architecture_of(id: Id) -> Result<String, String> {
 }
 
 /// The most tokens of context a pinned bundle's model is served with: the context its GGUFs
-/// declare, which the model's loader holds it to (Qwen3.8's 262144, DeepSeek-V4.1's and Qwen4's 1048576).
+/// declare, which the model's loader holds it to (Qwen3.8's 262144, DeepSeek-V4.1's 1048576), held to what the
+/// GPU library addresses ([`crate::shape::CONTEXT_LIMIT`]: Qwen4 declares 1048576 and is served 262144).
 pub fn context_limit(id: Id) -> Result<usize, String> {
     match architecture_of(id)?.as_str() {
         "deepseek41" => Ok(crate::arch::deepseek41::CONTEXT_LIMIT),
@@ -890,12 +891,12 @@ mod tests {
         assert!(on_demand(Id { model: DEEPSEEK, provider: ISTA, quant: "UD-IQ1_M" }).is_err());
     }
 
-    /// A model's context limit is its own: every DeepSeek-V4.1 bundle's 1048576, every Qwen3.8 bundle's 262144, Qwen4's 1048576 (what
-    /// its GGUF declares).
+    /// A model's context limit is its own: every DeepSeek-V4.1 bundle's 1048576, every Qwen3.8 bundle's 262144, Qwen4's 262144 (its
+    /// GGUF declares 1048576, past what the GPU library addresses).
     #[test]
     fn a_bundles_context_limit_is_its_models() {
         for id in bundles() {
-            let expected = if id.model == MODEL { 262_144 } else { 1_048_576 };
+            let expected = if id.model == DEEPSEEK { 1_048_576 } else { 262_144 };
             assert_eq!(context_limit(id).unwrap(), expected, "{id}");
         }
         assert_eq!((context_limit(ds("IQ2_XS")).unwrap(), context_limit(qw("IQ3_S")).unwrap()), (1 << 20, 1 << 18));

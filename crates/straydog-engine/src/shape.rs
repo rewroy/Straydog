@@ -19,6 +19,9 @@ pub const KV_HEADS: usize = 2;
 pub const STREAMS: usize = 4;
 /// Every this many layers, the last is an attention layer (and the rest DeltaNet layers).
 pub const ATTENTION_EVERY: usize = 4;
+/// The most context the GPU library addresses: its sparse attention numbers a sequence's blocks of four tokens in 16 bits
+/// (65,536 blocks), and its decoder, prefill and K/V checks stop there. A model that declares more is served this far.
+pub const CONTEXT_LIMIT: usize = 262_144;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shape {
@@ -40,7 +43,9 @@ pub struct Shape {
     pub hc_rank: usize,
     /// A PLE table row's values.
     pub ple_width: usize,
-    /// The context the GGUF declares: the most the model is served with.
+    /// The context the GGUF declares.
+    pub declared: usize,
+    /// The most the model is served with: what it declares, held to [`CONTEXT_LIMIT`].
     pub context: usize,
 }
 
@@ -55,6 +60,7 @@ pub const QWEN38: Shape = Shape {
     expert_width: 640,
     hc_rank: 320,
     ple_width: 160,
+    declared: 262_144,
     context: 262_144,
 };
 
@@ -69,7 +75,8 @@ pub const QWEN4: Shape = Shape {
     expert_width: 512,
     hc_rank: 256,
     ple_width: 128,
-    context: 1_048_576,
+    declared: 1_048_576,
+    context: CONTEXT_LIMIT,
 };
 
 /// Every shape the engine runs.
@@ -109,7 +116,8 @@ impl Shape {
             expert_width: number(header, "expert_feed_forward_length")?,
             hc_rank: number(header, "hyper_connection.low_rank")?,
             ple_width: number(header, "embedding_length_per_layer_input")?,
-            context: number(header, "context_length")?,
+            declared: number(header, "context_length")?,
+            context: number(header, "context_length")?.min(CONTEXT_LIMIT),
         };
         // (what both shapes share: a header that differs there is not one of them either)
         let shared = [
@@ -197,7 +205,7 @@ mod tests {
         set("expert_shared_feed_forward_length", shape.expert_width);
         set("hyper_connection.low_rank", shape.hc_rank);
         set("embedding_length_per_layer_input", shape.ple_width);
-        set("context_length", shape.context);
+        set("context_length", shape.declared);
         set("attention.head_count_kv", KV_HEADS);
         set("attention.key_length", ATTENTION_HEAD);
         set("ssm.state_size", DELTA_HEAD);
@@ -210,7 +218,7 @@ mod tests {
         }
         ModelHeader {
             architecture: "qwen4exp".into(),
-            declared_context: Some(shape.context as u64),
+            declared_context: Some(shape.declared as u64),
             alignment: 32,
             data_offset: 0,
             file_bytes: 0,
@@ -222,11 +230,13 @@ mod tests {
         }
     }
 
-    /// Qwen3.8's GGUFs hold no MTP layer, Qwen4's hold one in `block_count`: each comes out as its shape.
+    /// Qwen3.8's GGUFs hold no MTP layer, Qwen4's hold one in `block_count`: each comes out as its shape. Qwen4 declares 1048576
+    /// tokens and is served the GPU library's 262144.
     #[test]
     fn each_models_header_is_its_shape() {
         assert_eq!(Shape::of(&header(QWEN38, false)).unwrap(), QWEN38);
         assert_eq!(Shape::of(&header(QWEN4, true)).unwrap(), QWEN4);
+        assert_eq!((QWEN4.declared, QWEN4.context, QWEN38.context), (1_048_576, 262_144, 262_144));
         // Qwen4's 41 blocks without the MTP layer named are 41 decoder layers: no shape has them.
         let mut unnamed = header(QWEN4, true);
         unnamed.metadata.remove("qwen4exp.nextn_predict_layers");

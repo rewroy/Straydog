@@ -471,7 +471,7 @@ impl Weights {
             if !architecture_ok {
                 return Err(error("Straydog architecture mismatch"));
             }
-            if index == 0 && header.declared_context != Some(shape.context as u64) {
+            if index == 0 && header.declared_context != Some(shape.declared as u64) {
                 return Err(error("Straydog model context declaration mismatch"));
             }
             weights.add_tensors(index, &header.tensors)?;
