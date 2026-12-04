@@ -1413,7 +1413,7 @@ pub fn main(args: WorkerArgs) -> Result<(), String> {
     let (group, weights, vision) = std::thread::scope(|scope| {
         let weights = scope.spawn(|| Weights::open(&args.model, id, drafter, args.host_memory_bytes, &report));
         let vision = scope.spawn(|| match &args.mmproj {
-            Some(path) => bundle_vision().and_then(|pin| Encoder::open(path, &pin)),
+            Some(path) => bundle_vision(id.model).and_then(|pin| Encoder::open(path, &pin)),
             None => Err(NO_VISION_FILE.to_string()),
         });
         let group = straydog_engine::shape::of_model(id.model).ok_or_else(|| format!("{id} is not a qwen4exp model"))
@@ -1711,8 +1711,8 @@ fn auto_too_small(error: String, given: &str, budgets: &[u64]) -> String {
     }
 }
 
-fn bundle_vision() -> Result<straydog_engine::bundle::Asset, String> {
-    straydog_engine::bundle::qwen_vision_source().map(|source| source.asset)
+fn bundle_vision(model: &str) -> Result<straydog_engine::bundle::Asset, String> {
+    straydog_engine::bundle::qwen_vision_source(model).map(|source| source.asset)
 }
 
 impl Engine {

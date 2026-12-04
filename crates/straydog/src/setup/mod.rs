@@ -135,7 +135,7 @@ impl Provision for Pinned {
         }
         // (one file for every quantization, beside their directories: a server finds it there)
         let beside = place.bundle.parent().unwrap_or(&place.bundle);
-        if let Some(path) = straydog_provision::fetch_qwen_vision(beside, offline, progress)? {
+        if let Some(path) = straydog_provision::fetch_qwen_vision(beside, entry.id.model, offline, progress)? {
             println!("verified {}", path.display());
         }
         Ok(())

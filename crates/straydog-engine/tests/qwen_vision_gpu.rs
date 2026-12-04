@@ -13,7 +13,10 @@ use std::sync::Arc;
 
 use straydog_engine::group::{Group, SplitMode};
 use straydog_engine::model::{Model, Settings};
-use straydog_engine::qwen_vision::{ImageSpan, ROW, VISION_END, VISION_START};
+use straydog_engine::qwen_vision::{ImageSpan, VISION_END, VISION_START};
+
+/// Qwen3.8's width, the model this test runs: a merged image token's row.
+const ROW: usize = straydog_engine::shape::QWEN38.hidden;
 use straydog_engine::sampling::Sampling;
 use straydog_engine::text::Text;
 use straydog_engine::vision::IMAGE_TOKEN;

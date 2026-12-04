@@ -23,6 +23,15 @@
       ]
     }
   },
+  "vision": {
+    "kind": "mmproj",
+    "repository": "unsloth/Qwen4-35B-A3B-GGUF",
+    "revision": "742bc191ff171a5678cc369d5d82436612426e23",
+    "source_path": "mmproj-BF16.gguf",
+    "name": "mmproj-BF16.gguf",
+    "bytes": 902822144,
+    "sha256": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
+  },
   "resource_repository": "Qwen/Qwen4-35B-A3B",
   "tokenizer_revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
   "resources": [

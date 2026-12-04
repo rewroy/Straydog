@@ -276,11 +276,11 @@ fn build_drafter(root: &Path, keep_source: bool, progress: Progress) -> io::Resu
     Ok(target)
 }
 
-/// Download Qwen3.8's vision encoder and projector into `root` (a model's directory or the one above it: it serves every
+/// Download a `qwen4exp` model's vision encoder and projector into `root` (a model's directory or the one above it: it serves every
 /// quantization), authenticated before it is published; one there already is authenticated. With `offline`, only that;
 /// none there is left missing (the model then reads no images). Its path when there.
-pub fn fetch_qwen_vision(root: &Path, offline: bool, progress: Progress) -> Result<Option<PathBuf>, String> {
-    let source = bundle::qwen_vision_source()?;
+pub fn fetch_qwen_vision(root: &Path, model: &str, offline: bool, progress: Progress) -> Result<Option<PathBuf>, String> {
+    let source = bundle::qwen_vision_source(model)?;
     let target = root.join(&source.asset.name);
     if offline && !target.is_file() {
         return Ok(None);

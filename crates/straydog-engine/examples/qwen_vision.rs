@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use straydog_engine::bundle;
-use straydog_engine::qwen_vision::{self, Encoder, ROW};
+use straydog_engine::qwen_vision::{self, Encoder};
 use straydog_engine::vision;
 
 fn main() -> Result<(), String> {
@@ -16,7 +16,7 @@ fn main() -> Result<(), String> {
         return Err("usage: qwen_vision MMPROJ IMAGE OUT".into());
     };
     let started = Instant::now();
-    let mut encoder = Encoder::open(Path::new(mmproj), &bundle::qwen_vision_source()?.asset)?;
+    let mut encoder = Encoder::open(Path::new(mmproj), &bundle::qwen_vision_source(straydog_engine::bundle::MODEL)?.asset)?;
     if let Some(threads) = std::env::var("THREADS").ok().and_then(|threads| threads.parse().ok()) {
         encoder.threads = threads;
     }
@@ -29,7 +29,7 @@ fn main() -> Result<(), String> {
     println!("encoded in {:.2} s", started.elapsed().as_secs_f64());
     println!("first row's first values: {:?}", &rows[..8.min(rows.len())]);
     let mean = rows.iter().map(|value| f64::from(*value)).sum::<f64>() / rows.len() as f64;
-    println!("{} rows of {ROW}, mean {mean:.6}", rows.len() / ROW);
+    println!("{} rows of {}, mean {mean:.6}", rows.len() / encoder.row(), encoder.row());
     let raw: Vec<u8> = rows.iter().flat_map(|value| value.to_le_bytes()).collect();
     std::fs::write(out, raw).map_err(|exc| format!("{out}: {exc}"))
 }

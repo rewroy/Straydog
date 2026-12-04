@@ -13,7 +13,7 @@ fn main() -> Result<(), String> {
     let [file, budget, images @ ..] = arguments.as_slice() else {
         return Err("qwen_vision_gpu MMPROJ_FILE BUDGET_GIB IMAGE...".into());
     };
-    let pin = straydog_engine::bundle::qwen_vision_source()?.asset;
+    let pin = straydog_engine::bundle::qwen_vision_source(straydog_engine::bundle::MODEL)?.asset;
     let encoder = Encoder::open(std::path::Path::new(file), &pin)?;
     let budget = (budget.parse::<f64>().map_err(|error| error.to_string())? * (1u64 << 30) as f64) as u64;
     let mut gpu = Backend::new(0, budget)?;
@@ -34,7 +34,7 @@ fn main() -> Result<(), String> {
             rows = encoder.encode_on(&mut gpu, &image, &never)?.ok_or("cancelled")?;
             gpu_seconds.push(started.elapsed().as_secs_f64());
         }
-        let width = qwen_vision::ROW;
+        let width = encoder.row();
         let (mut worst, mut worst_relative, mut at) = (0f32, 0f32, 0);
         let mut sum_relative = 0f64;
         for (index, (a, b)) in cpu.chunks_exact(width).zip(rows.chunks_exact(width)).enumerate() {

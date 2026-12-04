@@ -148,7 +148,10 @@ impl Entry {
             sidecars.push(Sidecar { kind: Extra::Dflash, label: "DFlash2 drafter", purpose: "faster replies", file: dflash.name,
                                     download: straydog_engine::dflash2::SOURCE_WEIGHTS_BYTES, kept: dflash.bytes, tree: 0,
                                     scratch: straydog_engine::dflash2::SOURCE_WEIGHTS_BYTES });
-            let vision = bundle::qwen_vision_source()?.asset;
+        }
+        // (a qwen4exp model's projector, one file for every quantization)
+        if !id.is_on_demand() {
+            let vision = bundle::qwen_vision_source(id.model)?.asset;
             sidecars.push(Sidecar { kind: Extra::Vision, label: "vision encoder", purpose: "image input", file: vision.name,
                                     download: vision.bytes, kept: vision.bytes, tree: 0, scratch: 0 });
         }

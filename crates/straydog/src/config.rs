@@ -525,7 +525,7 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     let model_vision = match options.model_vision {
         Some(path) => Some(path.canonicalize().map_err(|exc| format!("vision encoder {}: {exc}", path.display()))?),
         None if on_demand => None,
-        None => bundle::qwen_vision_in(&model),
+        None => bundle::qwen_vision_in(&model, id.model),
     };
     let gpu = options.gpu.unwrap_or_else(|| vec![0]);
     let mut distinct = gpu.clone();
