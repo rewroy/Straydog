@@ -180,6 +180,8 @@ constexpr size_t max_batch = 256;
 // qwen_parts.hpp), so a wider batch costs the experts' workspace no more than a batch of that many does: the other stages' row scratch (a row of whole
 // layers takes batch_scratch_row floats, the largest of hc_batch_floats, gdn_batch_floats and qsa_batch_floats; a row of a layer in parts part_scratch_row,
 // checked where they are declared) is what grows with it.
+// (These row sizes are Qwen3.8's, the widest model: every Qwen model's workspaces are laid out at these strides, a narrower model using
+// the front of each row; the engine sizes its buffers with them too.)
 constexpr size_t prefill_rows_max = 16384, moe_chunk_rows = 4096, batch_scratch_row = 25924, part_scratch_row = 13000;
 // The floats of a resident MoE plan's workspace a row of its experts' chunk takes: the gate and up rows' scratch, the route outputs and the rest of
 // step_moe's layout, 49302; a layer in parts runs its prompt batches on the grouped FP16 path, whose products and inputs are halves within the gate and up
@@ -423,19 +425,41 @@ struct DecoderLayer {
     uint64_t touched_epoch=0,touched_epoch_alt=0;   // successful graph issues in the window whose snapshot is active
 };
 
-// A layer's share of Qwen3.8's heads: P = 1 the whole layer, 2 one GPU's half of it (docs/DESIGN.md §8). A half is the
-// same layer with half the heads: 8 DeltaNet key heads (value head h reads key head h % 8, as the whole layer's reads h % 16)
-// and 24 value heads; 12 attention query heads with one K/V head.
-template<int P> struct QwenHeads {
-    static_assert(P == 1 || P == 2, "Qwen3.8 layers split in two at most");
-    static constexpr size_t key = 16 / P, value = 48 / P;                  // DeltaNet heads
-    static constexpr size_t channels = 10240 / P, gate = 6144 / P;        // convolved columns (q | k | v); gate values
+// The Qwen models Straydog runs share one layer design (docs/DESIGN.md §8) and differ in their widths: Qwen3.8-Flash-Next and
+// Qwen4-35B-A3B. The GPU code is compiled for each; a device runs the model its engine sets (sd_qwen_model, Device::qwen_model).
+// Both have DeltaNet heads of 128 keys and values, attention heads of 256, four HyperConnection streams and the same indexer.
+struct Qwen38 {
+    static constexpr int id = 0;
+    static constexpr size_t hidden = 2560, layers = 48, experts = 512, top_k = 10, ffn = 640, hc_rank = 320;
+    static constexpr size_t delta_keys = 16, delta_values = 48, queries = 24, kvs = 2;
+};
+struct Qwen4 {
+    static constexpr int id = 1;
+    static constexpr size_t hidden = 2048, layers = 40, experts = 256, top_k = 8, ffn = 512, hc_rank = 256;
+    static constexpr size_t delta_keys = 16, delta_values = 32, queries = 16, kvs = 2;
+};
+// A layer's share of a Qwen model's heads: P = 1 the whole layer, 2 one GPU's half of it (docs/DESIGN.md §8). A half is the
+// same layer with half the heads: half the DeltaNet key heads (value head h reads key head h % (key heads / 2), as the whole
+// layer's reads h % key heads) and half the value heads; half the attention query heads with one K/V head.
+template<class M, int P> struct QwenHeads {
+    static_assert(P == 1 || P == 2, "Qwen layers split in two at most");
+    using Model = M;
+    static constexpr int parts = P;
+    static constexpr size_t hidden = M::hidden, streams = 4 * M::hidden;   // a token's hidden row; its four HyperConnection streams
+    static constexpr size_t ffn = M::ffn, top_k = M::top_k, routes = M::top_k + 1, experts = M::experts;   // routes: and the shared expert
+    static constexpr size_t hc_rank = M::hc_rank;
+    static constexpr size_t key = M::delta_keys / P, value = M::delta_values / P;            // DeltaNet heads
+    static constexpr size_t keys = key * 128, values = value * 128;                          // their q (and k) columns; v columns
+    static constexpr size_t channels = 2 * keys + values, gate = values;                     // convolved columns (q | k | v); gate values
     static constexpr size_t beta = channels + gate, alpha = beta + value;  // a token's projections: qkv | gate | beta | alpha
     static constexpr size_t projection = alpha + value;
-    static constexpr size_t query = 24 / P, kv = 2 / P;                    // attention: query heads, K/V heads
+    static constexpr size_t query = M::queries / P, kv = M::kvs / P;                         // attention: query heads, K/V heads
     static constexpr size_t qsa_projection = query * 512 + kv * 512 + 640; // qgate | key | value | index query | index key
     static constexpr size_t packed = query * 256 + kv * 512;               // a row's normalized queries, keys, values
 };
+template<class M> using QwenLayer = QwenHeads<M, 1>;   // a whole layer's widths
+static_assert(QwenHeads<Qwen38, 1>::channels == 10240 && QwenHeads<Qwen38, 1>::gate == 6144 && QwenHeads<Qwen38, 2>::channels == 5120,
+              "Qwen3.8's DeltaNet widths");
 constexpr size_t gemm_elements = 32 * 1024 * 1024, blas_workspace_bytes = 16 * 1024 * 1024;
 // A pass reads from a mirror the rows at least this many newer than the ring's oldest: a verification's last rows taken back (up to
 // verify_max) leave what it reads in place, with nothing to copy again.
@@ -929,7 +953,8 @@ struct Device {
     // these are the time the device stream waited for rows to come up, and the time the host waited for the last rows to go down.
     uint64_t rows_overlap_stream_wait_ns = 0, rows_overlap_host_wait_ns = 0;
     std::unique_ptr<RowsOverlap> rows_overlap;
-    size_t qwen_parts = 1;    // Qwen3.8's layers split across this many GPUs (DecoderLayer::parts)
+    size_t qwen_parts = 1;    // a Qwen model's layers split across this many GPUs (DecoderLayer::parts)
+    int qwen_model = Qwen38::id;   // the Qwen model whose layers this device runs (sd_qwen_model)
     // A draft's vocabulary on the device holding the head (sd_draft_vocabulary): the head's first `draft_rows` rows, and
     // `draft_extra_count` rows of tokens past them, copied into `draft_extras` (their tokens in `draft_extra_tokens`).
     // draft_rows 0: drafts read the whole head.
@@ -1492,6 +1517,17 @@ inline size_t matrix_row_bytes(int kind, uint64_t cols) {
     throw std::runtime_error("unsupported Straydog GPU matrix format");
 }
 
+// Run f with the widths of a Qwen model (Device::qwen_model), a whole layer (parts 1) or one GPU's part of it (2): f(QwenHeads<M, P>{}).
+template<class F> decltype(auto) with_qwen(int model, size_t parts, F&& f) {
+    if (model == Qwen4::id) return parts == 2 ? f(QwenHeads<Qwen4, 2>{}) : f(QwenHeads<Qwen4, 1>{});
+    return parts == 2 ? f(QwenHeads<Qwen38, 2>{}) : f(QwenHeads<Qwen38, 1>{});
+}
+// Run f with a Qwen model's sizes: f(Qwen38{}) or f(Qwen4{}).
+template<class F> decltype(auto) with_qwen_model(int model, F&& f) {
+    return model == Qwen4::id ? f(Qwen4{}) : f(Qwen38{});
+}
+// The hidden width of the Qwen model a device runs.
+inline size_t qwen_hidden(const Device& d) { return with_qwen_model(d.qwen_model, [](auto m) { return decltype(m)::hidden; }); }
 inline Device& device(void* handle) {
     if (!handle) throw std::runtime_error("null Straydog device");
     auto& value = *static_cast<Device*>(handle);
@@ -1605,6 +1641,13 @@ inline int dflash2_tap_slot(size_t layer) {
 }
 void dflash2_tap_verify(Device& d, size_t layer, const float* hidden, size_t first_row, size_t rows);
 void dflash2_tap_prefill(Device& d, size_t layer, const float* hidden, size_t position, size_t first_row, size_t rows);
+// The DFlash2 drafter (dflash2.hpp) is Qwen3.8-Flash-Next's: another model's layers tap nothing.
+template<class M> void dflash2_tap_verify(Device& d, size_t layer, const float* hidden, size_t first_row, size_t rows) {
+    if constexpr (std::is_same_v<M, Qwen38>) dflash2_tap_verify(d, layer, hidden, first_row, rows);
+}
+template<class M> void dflash2_tap_prefill(Device& d, size_t layer, const float* hidden, size_t position, size_t first_row, size_t rows) {
+    if constexpr (std::is_same_v<M, Qwen38>) dflash2_tap_prefill(d, layer, hidden, position, first_row, rows);
+}
 #if defined(__HIPCC__)
 // RDNA4 vector types of the expert GEMM (moe_gemm.hpp, compiled in moe.cu) that the attention kernels (sparse_attention_compute.hpp,
 // qsa_prompt_attention.hpp, compiled in kernels.cpp) use as well.

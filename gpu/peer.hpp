@@ -8,10 +8,11 @@
 // for n. The flag and inbox live in the receiving device's VRAM when the devices
 // have peer access, else in page-locked host memory both devices map.
 #include "peer_common.hpp"
-// rows x width floats into the peer's inbox (from rows `stride` floats apart).
-__global__ void peer_copy(float* to, const float* from, size_t rows, size_t width, size_t stride) {
+// rows x width floats into the peer's inbox (from rows `stride` floats apart, to rows `pitch` apart; 0: `width`, the rows one after another).
+__global__ void peer_copy(float* to, const float* from, size_t rows, size_t width, size_t stride, size_t pitch = 0) {
+    if (!pitch) pitch = width;
     for (size_t i = size_t(blockIdx.x) * 256 + threadIdx.x; i < rows * width; i += size_t(gridDim.x) * 256)
-        to[i] = from[(i / width) * stride + i % width];
+        to[(i / width) * pitch + i % width] = from[(i / width) * stride + i % width];
 }
 // Raises the peer's flag once everything this device wrote before it is visible to the peer:
 // the system-scope release here publishes the writes of the earlier kernels in the stream,
@@ -47,13 +48,14 @@ __global__ void peer_wait(uint32_t* counters, uint32_t* flag, uint64_t timeout) 
 // peer_copy and peer_signal in one block, for a decode pass's few rows: each value stored at system scope, the stores
 // waited for (an agent-scope release, as link_tail.hpp's sums wait for theirs) before one thread raises the flag.
 __global__ void __launch_bounds__(1024) peer_copy_signal(float* to, const float* from, size_t rows, size_t width, size_t stride,
-                                                         uint32_t* counters, uint32_t* peer_flag) {
+                                                         size_t pitch, uint32_t* counters, uint32_t* peer_flag) {
     for (size_t i = threadIdx.x; i < rows * width; i += blockDim.x) {
         const float value = from[(i / width) * stride + i % width];
+        float* at = to + (i / width) * pitch + i % width;
 #if defined(__HIPCC__)
-        __hip_atomic_store(to + i, value, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store(at, value, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 #else
-        *static_cast<volatile float*>(to + i) = value;
+        *static_cast<volatile float*>(at) = value;
 #endif
     }
 #if defined(__HIPCC__)
@@ -68,21 +70,26 @@ __global__ void __launch_bounds__(1024) peer_copy_signal(float* to, const float*
     counters[0] = sent;
     peer_store(peer_flag, sent);
 }
-// `count` rows of `width` floats (`stride` apart) into the peer's input area at `offset` floats.
-void peer_send(Device& d, const float* rows, size_t count, size_t width, size_t stride, size_t offset) {
-    if (!d.link.peer || offset + count * width > d.link.rows * 2560) throw std::runtime_error("invalid Straydog peer transfer");
-    if (count * width <= 4 * 2560) {
-        peer_copy_signal<<<1, 1024, 0, d.stream>>>(d.link.peer_inbox + offset, rows, count, width, stride, d.link.counters,
+// `count` rows of `width` floats (`stride` apart) into the peer's input area at `offset` floats, `pitch` apart there (0: `width`).
+void peer_send(Device& d, const float* rows, size_t count, size_t width, size_t stride, size_t offset, size_t pitch = 0) {
+    if (!pitch) pitch = width;
+    if (!d.link.peer || width > pitch || offset + count * pitch > d.link.rows * peer_row_floats)
+        throw std::runtime_error("invalid Straydog peer transfer");
+    if (count * width <= 4 * peer_row_floats) {
+        peer_copy_signal<<<1, 1024, 0, d.stream>>>(d.link.peer_inbox + offset, rows, count, width, stride, pitch, d.link.counters,
                                                    d.link.peer_flag);
         return;
     }
     peer_copy<<<unsigned(std::min<size_t>((count * width + 255) / 256, 1024)), 256, 0, d.stream>>>(
-        d.link.peer_inbox + offset, rows, count, width, stride);
+        d.link.peer_inbox + offset, rows, count, width, stride, pitch);
     peer_signal<<<1, 32, 0, d.stream>>>(d.link.counters, d.link.peer_flag);
 }
 // Channel offsets: counters (sent, received, gave up) and flag words of the second channel.
 constexpr size_t peer_partial_counters = 4, peer_partial_flag = 16;
-void peer_send_rows(Device& d, const float* rows, size_t count, size_t stride) { peer_send(d, rows, count, 2560, stride, 0); }
+// The owner's rows of `width` hidden values (the model's) into the helper's input area, a row of the inbox each (peer_row_floats).
+void peer_send_rows(Device& d, const float* rows, size_t count, size_t width, size_t stride) {
+    peer_send(d, rows, count, width, stride, 0, peer_row_floats);
+}
 // The helper's partial sums are in the owner's inbox (second channel).
 void peer_signal_peer(Device& d) {
     peer_signal<<<1, 32, 0, d.stream>>>(d.link.counters + peer_partial_counters, d.link.peer_flag + peer_partial_flag);
@@ -131,8 +138,8 @@ void attach_peer(Device& a, Device& b, size_t rows) {
     // GPUs get on Windows (WDDM), measured on a pair that has the direct one.
     const char* peer_direct = std::getenv("STRAYDOG_PEER_DIRECT");
     const bool direct = ab && ba && !(peer_direct && std::string(peer_direct) == "0");
-    // Inputs, partial sums, then the owner's routes (rows x 21 words).
-    const size_t inbox_bytes = rows * (2560 * 2 + 21) * 4;
+    // Inputs, partial sums (each a row of peer_row_floats a row), then the owner's routes (rows x 21 words).
+    const size_t inbox_bytes = rows * (peer_row_floats * 2 + 21) * 4;
     auto enable = [](int from, int to) {
         on_device(from, [&]() {
             const hipError_t state = hipDeviceEnablePeerAccess(to, 0);
@@ -166,6 +173,6 @@ void attach_peer(Device& a, Device& b, size_t rows) {
     a.link.index = 0; b.link.index = 1;
     a.link.peer_inbox = b.link.inbox; b.link.peer_inbox = a.link.inbox;
     a.link.peer_flag = b.link.flag; b.link.peer_flag = a.link.flag;
-    for (Device* side : {&a, &b}) side->link.routes = reinterpret_cast<int32_t*>(side->link.inbox + rows * 2560 * 2);
+    for (Device* side : {&a, &b}) side->link.routes = reinterpret_cast<int32_t*>(side->link.inbox + rows * peer_row_floats * 2);
     a.link.peer_routes = b.link.routes; b.link.peer_routes = a.link.routes;
 }

@@ -1,7 +1,9 @@
 #pragma once
 // What the kernels that read an SoA expert take from expert_soa.hpp: the layout's fields and decoders (device code), and which experts it holds.
+// (a Qwen model's routed gate or up, ffn x hidden, or a layer part's half of them: the shapes the SoA readers are compiled and measured for)
+template<class M> constexpr bool expert_soa_shape(size_t rows, size_t cols) { return (rows == M::ffn / 2 || rows == M::ffn) && cols == M::hidden; }
 inline bool expert_soa_eligible(int kind, size_t rows, size_t cols) {
-    return (kind == 16 || kind == 18 || kind == 21 || kind == 22) && (rows == 320 || rows == 640) && cols == 2560;
+    return (kind == 16 || kind == 18 || kind == 21 || kind == 22) && (expert_soa_shape<Qwen38>(rows, cols) || expert_soa_shape<Qwen4>(rows, cols));
 }
 
 struct ExpertSoaFields {

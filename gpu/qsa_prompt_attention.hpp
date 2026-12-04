@@ -41,16 +41,18 @@ __device__ __forceinline__ unsigned qsa_prompt_at(unsigned row, unsigned key) { 
 // `Received`: grid (256, H::kv, the span's turns of the other device): token `blockIdx.x` of chunk `first_chunk + 2 * blockIdx.z` of a
 // span of `steps` rows from position `base`, its selection the block numbers in `inbox` (row `token` of the slot `link[0] & 1`, 512
 // each, as qsa_mark_send puts them) and its queries the F32 rows at `packed` (only the queries, `steps` rows of them), the attended
-// values going over them: a workgroup reads its token's twelve heads before it writes them, and none touches another's.
+// values going over them: a workgroup reads its token's heads before it writes them, and none touches another's.
 // (a span from qsa_prompt_from: every row selects 512 blocks, past 2048 positions and the incomplete block's)
 constexpr size_t qsa_share_head = qsa_share_blocks * 4;   // positions of the selected blocks, where a row's incomplete block's begin
-template<int P = 1, unsigned W = 4, bool Q8 = true, bool Received = false>
+// H: the layer's (or part's) heads; the G query heads sharing a K/V head (Qwen3.8 twelve, Qwen4 eight) are the B operand's 16 columns.
+template<class H, unsigned W = 4, bool Q8 = true, bool Received = false>
 __global__ void __launch_bounds__(W * 32) qsa_prompt_attention(unsigned kv_row, const kv_t* state, size_t capacity, size_t base, size_t steps,
                                                                size_t selected, const float* packed, float* output,
                                                                const uint16_t* inbox = nullptr, const uint32_t* link = nullptr,
                                                                size_t slot_halves = 0, size_t first_chunk = 0) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
-    using H = QwenHeads<P>;
+    constexpr unsigned G = unsigned(H::query / H::kv);
+    static_assert(G <= 16, "the heads are the 16 columns of the products");
     constexpr unsigned threads = W * 32, query_stride = 264;
     size_t token = blockIdx.x;
     if constexpr (Received) {
@@ -66,16 +68,16 @@ __global__ void __launch_bounds__(W * 32) qsa_prompt_attention(unsigned kv_row, 
     const float* list = Received ? nullptr : packed + index_start + token * selected;
     const uint16_t* blocks = Received ? inbox + size_t(link[0] & 1) * slot_halves + token * qsa_share_blocks : nullptr;
     const float limit = float(base + token), bound = float(capacity);
-    // The token's twelve query heads (and four rows of zeros: the B operand's 16 columns), then the merge's piece (the queries are done with).
-    __shared__ SD_ALIGN(16) char shared[threads * 48 > 16 * query_stride * 2 ? threads * 48 : 16 * query_stride * 2];
+    // The token's G query heads (and rows of zeros to the B operand's 16 columns), then the merge's piece (the queries are done with).
+    __shared__ SD_ALIGN(16) char shared[threads * G * 4 > 16 * query_stride * 2 ? threads * G * 4 : 16 * query_stride * 2];
     __shared__ SD_ALIGN(16) _Float16 staging[W][32 * qsa_prompt_stride + 32];
     __shared__ float statistics[W][2][16], denominators[16];
     _Float16* queries = reinterpret_cast<_Float16*>(shared);
     {
         typedef _Float16 half4 __attribute__((ext_vector_type(4)));
-        const float4* source = reinterpret_cast<const float4*>(packed + (size_t(token) * H::query + kv * 12) * 256);
+        const float4* source = reinterpret_cast<const float4*>(packed + (size_t(token) * H::query + kv * G) * 256);
         for (unsigned i = t; i < 16 * 64; i += threads) {
-            const float4 x = i < 12 * 64 ? source[i] : float4{0, 0, 0, 0};
+            const float4 x = i < G * 64 ? source[i] : float4{0, 0, 0, 0};
             *reinterpret_cast<half4*>(queries + (i / 64) * query_stride + i % 64 * 4) = half4{_Float16(x.x), _Float16(x.y), _Float16(x.z), _Float16(x.w)};
         }
     }
@@ -188,23 +190,23 @@ __global__ void __launch_bounds__(W * 32) qsa_prompt_attention(unsigned kv_row, 
     const float mine = weights[wave];
     if (wave == 0 && half == 0) denominators[n] = denominator;
     float* merge = reinterpret_cast<float*>(shared);
-    float* target = output + (size_t(token) * H::query + kv * 12) * 256;
+    float* target = output + (size_t(token) * H::query + kv * G) * 256;
     #pragma unroll
     for (unsigned part = 0; part < 8; ++part) {
-        if (n < 12) {
+        if (n < G) {
             #pragma unroll
             for (unsigned i = 0; i < 2; ++i) {
-                float* at = merge + (wave * 12 + n) * 32 + i * 16 + 8 * half;
+                float* at = merge + (wave * G + n) * 32 + i * 16 + 8 * half;
                 const moe_float8 value = sums[2 * part + i] * mine;
                 *reinterpret_cast<float4*>(at) = float4{value[0], value[1], value[2], value[3]};
                 *reinterpret_cast<float4*>(at + 4) = float4{value[4], value[5], value[6], value[7]};
             }
         }
         __syncthreads();
-        for (unsigned i = t; i < 12 * 32; i += threads) {
+        for (unsigned i = t; i < G * 32; i += threads) {
             float acc = 0;
             #pragma unroll
-            for (unsigned w = 0; w < W; ++w) acc += merge[(w * 12 + i / 32) * 32 + i % 32];
+            for (unsigned w = 0; w < W; ++w) acc += merge[(w * G + i / 32) * 32 + i % 32];
             target[(i / 32) * 256 + part * 32 + i % 32] = acc / denominators[i / 32];
         }
         __syncthreads();
@@ -217,16 +219,16 @@ __global__ void __launch_bounds__(W * 32) qsa_prompt_attention(unsigned kv_row, 
 // (qsa_flash_wmma). The pinned generations' prompts end before 5.3K, so a span from here on keeps their bits.
 constexpr size_t qsa_prompt_from = 8192;
 // A chunk's tokens attending their own selections: `base` is the first token's position, `selected` the selections' stride in `packed`.
-template<int P = 1>
+template<class H>
 void qsa_prompt_chunk(Device& d, const kv_t* state, size_t capacity, size_t base, size_t steps, size_t selected, const float* packed,
                       float* output) {
 #if defined(__HIPCC__)
-    constexpr unsigned heads = QwenHeads<P>::kv;
+    constexpr unsigned heads = H::kv;
     const dim3 grid(unsigned(steps), heads);
     if (d.kv_row == kv_row_q8)
-        qsa_prompt_attention<P, 4, true><<<grid, 128, 0, d.stream>>>(d.kv_row, state, capacity, base, steps, selected, packed, output);
+        qsa_prompt_attention<H, 4, true><<<grid, 128, 0, d.stream>>>(d.kv_row, state, capacity, base, steps, selected, packed, output);
     else
-        qsa_prompt_attention<P, 4, false><<<grid, 128, 0, d.stream>>>(d.kv_row, state, capacity, base, steps, selected, packed, output);
+        qsa_prompt_attention<H, 4, false><<<grid, 128, 0, d.stream>>>(d.kv_row, state, capacity, base, steps, selected, packed, output);
     check(hipGetLastError());
 #else
     throw std::runtime_error("QSA prompt attention needs RDNA4");
@@ -235,17 +237,17 @@ void qsa_prompt_chunk(Device& d, const kv_t* state, size_t capacity, size_t base
 // The rows of a span's chunks `first_chunk`, `first_chunk` + 2, ... that the other device selected, attending the block numbers it sent
 // (qsa_mark_send's inbox, after its flag): `queries` the span's first row of normalized F32 queries, which the attended values replace.
 // `base` is the span's first position, `rows` its rows, `turns` the chunks.
-template<int P = 1>
+template<class H>
 void qsa_prompt_received(Device& d, const kv_t* state, size_t capacity, size_t base, size_t rows, size_t first_chunk, size_t turns,
                          float* queries, const uint16_t* inbox, const uint32_t* link, size_t slot_halves) {
 #if defined(__HIPCC__)
-    constexpr unsigned heads = QwenHeads<P>::kv;
+    constexpr unsigned heads = H::kv;
     const dim3 grid(256, heads, unsigned(turns));
     if (d.kv_row == kv_row_q8)
-        qsa_prompt_attention<P, 4, true, true><<<grid, 128, 0, d.stream>>>(d.kv_row, state, capacity, base, rows, 0, queries, queries, inbox,
+        qsa_prompt_attention<H, 4, true, true><<<grid, 128, 0, d.stream>>>(d.kv_row, state, capacity, base, rows, 0, queries, queries, inbox,
                                                                            link, slot_halves, first_chunk);
     else
-        qsa_prompt_attention<P, 4, false, true><<<grid, 128, 0, d.stream>>>(d.kv_row, state, capacity, base, rows, 0, queries, queries, inbox,
+        qsa_prompt_attention<H, 4, false, true><<<grid, 128, 0, d.stream>>>(d.kv_row, state, capacity, base, rows, 0, queries, queries, inbox,
                                                                             link, slot_halves, first_chunk);
     check(hipGetLastError());
 #else

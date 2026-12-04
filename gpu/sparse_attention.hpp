@@ -49,9 +49,8 @@ __global__ void qsa_normalize_axes(const float* source, const float* norm, size_
     target[head*width+column]=qsa_rope_axes(own,partner,column,axes+token*3);
 }
 
-// The three single-token normalizations of QSA decode in one launch: blocks 0-23
-// query heads (width 256, stride 512), 24-25 key heads, 26-29 index-query heads
-// (width 128, in place); each block is exactly qsa_normalize's.
+// The three single-token normalizations of QSA decode in one launch: a block for each query head (width 256, stride 512), then each
+// key head, then the four index-query heads (width 128, in place) of a Qwen model's whole layer (M); each block is exactly qsa_normalize's.
 __device__ void qsa_normalize_block(const float* source, const float* norm, size_t head, size_t width, size_t stride,
                                     size_t position, float* target, size_t threads) {
     const size_t column=threadIdx.x;
@@ -69,12 +68,14 @@ __device__ void qsa_normalize_block(const float* source, const float* norm, size
     const float partner=column<64 ? values[(column+32)%64]/denominator : 0;
     target[head*width+column]=qsa_rope(own,partner,column,position);
 }
+template<class M>
 __global__ void qsa_normalize_decode(const float* qgate, const float* key, float* iq, const float* qnorm, const float* knorm,
                                      const float* iqnorm, float* target, const uint32_t* position) { SD_KERNEL_ACQUIRE;
+    constexpr size_t Q=M::queries, K=M::kvs;
     const size_t block=blockIdx.x, pos=*position;
-    if (block<24) qsa_normalize_block(qgate,qnorm,block,256,512,pos,target,256);
-    else if (block<26) qsa_normalize_block(key,knorm,block-24,256,256,pos,target+6144,256);
-    else qsa_normalize_block(iq,iqnorm,block-26,128,128,pos,iq,128);
+    if (block<Q) qsa_normalize_block(qgate,qnorm,block,256,512,pos,target,256);
+    else if (block<Q+K) qsa_normalize_block(key,knorm,block-Q,256,256,pos,target+Q*256,256);
+    else qsa_normalize_block(iq,iqnorm,block-Q-K,128,128,pos,iq,128);
 }
 
 // The indexer's rolling history: its last sixteen inputs, a ring by position. A block pools the
@@ -169,13 +170,14 @@ __device__ unsigned qsa_block_scan(unsigned value, unsigned* waves) {
     return value+before;
 }
 
-template<int P=1>
+// H: the layer's (or part's) heads (QwenHeads), whose packed rows come before the selections.
+template<class H>
 __global__ void qsa_select(const float* scores, size_t pool, size_t base, size_t steps,
                            size_t selected, float* packed, const uint32_t* dynamic_position=nullptr, const unsigned* only=nullptr) {
     if (only && !(only[256] && only[blockIdx.x])) return;   // (the intervals' fallback: the rows they flagged)
     if (dynamic_position) base=*dynamic_position;
     const size_t token=blockIdx.x, position=base+token, complete=(position+1)/4, lane=threadIdx.x;
-    const size_t index_start=steps*QwenHeads<P>::packed;
+    const size_t index_start=steps*H::packed;
     float* indices=packed+index_start+token*selected;
     const float* row=scores+token*pool;
     if (complete<=512) {
@@ -311,7 +313,7 @@ __device__ inline unsigned qsa_ballot(bool predicate) {
 // equal blocks are taken, in block order, as qsa_select takes them. (A decode or verification pass's few rows, a block each: 1024
 // threads; qsa_select's 256 reread a 20K row four times in 41 us.)
 constexpr unsigned qsa_select_run = 64;
-template <unsigned threads, int P = 1>
+template <unsigned threads, class H>
 __global__ void __launch_bounds__(threads) qsa_select_rows(const float* scores, size_t pool, size_t base, size_t steps,
                                                           size_t selected, float* packed, const uint32_t* dynamic_position = nullptr,
                                                           const unsigned* only = nullptr) { SD_KERNEL_ACQUIRE;
@@ -320,7 +322,7 @@ __global__ void __launch_bounds__(threads) qsa_select_rows(const float* scores, 
     constexpr unsigned waves = threads / 32;
     const size_t token = blockIdx.x, position = base + token, complete = (position + 1) / 4;
     const unsigned t = threadIdx.x, lane = t % 32, wave = t / 32;
-    const size_t index_start = steps * QwenHeads<P>::packed;
+    const size_t index_start = steps * H::packed;
     float* indices = packed + index_start + token * selected;
     if (complete <= 512) {
         for (size_t i = t; i <= position; i += threads) indices[i] = float(i);
@@ -400,17 +402,17 @@ __global__ void __launch_bounds__(threads) qsa_select_rows(const float* scores, 
 }
 // The exact scores and selection of a prefill chunk (of the rows `only` flags, when it is given; its flag of row 256 says whether
 // any is). Rows of up to 6144 blocks select fastest with qsa_select's rereads; longer ones in registers, 256 threads while a row fits them.
-template<int P = 1>
+template<class H>
 void qsa_index_exact(Device& d, const float* queries, const float* blocks, size_t pool, size_t base, size_t steps, size_t selected,
                      float* scores, float* packed, const unsigned* only = nullptr) {
     const size_t complete = (base + steps) / 4;
     if (complete > 512)
         qsa_block_scores_tiled<<<dim3(unsigned((complete + 127) / 128), unsigned((steps + 31) / 32)), 256, 0, d.stream>>>(
             queries, blocks, pool, base, steps, scores, only);
-    if (complete <= 6144) qsa_select<P><<<unsigned(steps), 256, 0, d.stream>>>(scores, pool, base, steps, selected, packed, nullptr, only);
+    if (complete <= 6144) qsa_select<H><<<unsigned(steps), 256, 0, d.stream>>>(scores, pool, base, steps, selected, packed, nullptr, only);
     else if (complete <= 256 * qsa_select_run)
-        qsa_select_rows<256, P><<<unsigned(steps), 256, 0, d.stream>>>(scores, pool, base, steps, selected, packed, nullptr, only);
-    else qsa_select_rows<1024, P><<<unsigned(steps), 1024, 0, d.stream>>>(scores, pool, base, steps, selected, packed, nullptr, only);
+        qsa_select_rows<256, H><<<unsigned(steps), 256, 0, d.stream>>>(scores, pool, base, steps, selected, packed, nullptr, only);
+    else qsa_select_rows<1024, H><<<unsigned(steps), 1024, 0, d.stream>>>(scores, pool, base, steps, selected, packed, nullptr, only);
 }
 #include "qsa_interval.hpp"
 // The block scores and selection of a prefill chunk. From qsa_iv_from complete blocks on RDNA4 the selection is made from FP16 matrix
@@ -418,22 +420,22 @@ void qsa_index_exact(Device& d, const float* queries, const float* blocks, size_
 // kernels' either way. The attention scratch is theirs while the caller says it holds nothing (a prompt's chunks attended each by its own selection);
 // `iv_valid` carries the blocks of the keys it still holds from one call to the next of a span's chunks.
 constexpr size_t qsa_iv_from = 6144;
-template<int P = 1>
+template<class H>
 void qsa_index_chunk(Device& d, const float* queries, const float* blocks, size_t pool, size_t base, size_t steps,
                      size_t selected, float* scores, float* packed, bool attention_scratch_free = false, size_t* iv_valid = nullptr) {
 #if defined(__HIPCC__)
     if (attention_scratch_free && d.rdna4 && d.attention_scores && qsa_iv_floats(pool) * 4 <= attention_score_bytes &&
         (base + steps) / 4 > qsa_iv_from) {
         size_t none = 0;
-        qsa_iv_chunk<P>(d, queries, blocks, pool, base, steps, selected, scores, packed, iv_valid ? *iv_valid : none);
-        qsa_index_exact<P>(d, queries, blocks, pool, base, steps, selected, scores, packed,
+        qsa_iv_chunk<H>(d, queries, blocks, pool, base, steps, selected, scores, packed, iv_valid ? *iv_valid : none);
+        qsa_index_exact<H>(d, queries, blocks, pool, base, steps, selected, scores, packed,
                            reinterpret_cast<const unsigned*>(d.attention_scores + qsa_iv_flags_at(pool)));
         return;
     }
 #else
     (void)attention_scratch_free; (void)iv_valid;
 #endif
-    qsa_index_exact<P>(d, queries, blocks, pool, base, steps, selected, scores, packed);
+    qsa_index_exact<H>(d, queries, blocks, pool, base, steps, selected, scores, packed);
 }
 
 __global__ void qsa_gate(float* output, const float* query_gate, size_t count) { SD_KERNEL_ACQUIRE;

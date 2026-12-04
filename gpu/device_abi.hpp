@@ -108,7 +108,10 @@ int sd_hyperconnection(void* handle, void* const* pointers, const int* kinds,
                         uint64_t steps, int inject, const float* input, float* output) {
     try {
         if (inject != 0 && inject != 1) throw std::runtime_error("invalid HyperConnection injection flag");
-        hyperconnection(device(handle), pointers, kinds, size_t(steps), inject != 0, input, output);
+        Device& d = device(handle);
+        with_qwen_model(d.qwen_model, [&](auto m) {
+            hyperconnection<decltype(m)>(d, pointers, kinds, size_t(steps), inject != 0, input, output);
+        });
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
@@ -956,7 +959,7 @@ int sd_kv_grow(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, 
         auto& d = device(handle);
         d.slots.retained_oom=false;
         auto found = d.decoder.find(size_t(layer));
-        if (found == d.decoder.end() || decoder_linear(size_t(layer)) || !state || !index_state) throw std::runtime_error("invalid Straydog K/V growth");
+        if (found == d.decoder.end() || decoder_linear(d, size_t(layer)) || !state || !index_state) throw std::runtime_error("invalid Straydog K/V growth");
         DecoderLayer& plan = found->second;
         const size_t from = plan.context, to = size_t(capacity);
         auto host = d.host_states.find(plan.states[0]);
@@ -1098,7 +1101,7 @@ int sd_kv_grow(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, 
             if (sd_release(handle, old_scratch)) throw std::runtime_error(last_error);
         }
         // (a DeltaNet layer holds no positions: its context is only what spans are checked against)
-        for (auto& entry : d.decoder) if (decoder_linear(entry.first)) entry.second.context = std::max(entry.second.context, to);
+        for (auto& entry : d.decoder) if (decoder_linear(d, entry.first)) entry.second.context = std::max(entry.second.context, to);
         kv_layout(d);
         *state = pointer;
         *index_state = plan.states[1];

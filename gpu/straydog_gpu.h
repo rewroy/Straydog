@@ -89,7 +89,7 @@ int sd_test_hybrid_timeout(uint64_t count);
 int sd_test_gpu_error_text(int code, int runtime_null, char* out, size_t capacity);
 /* Development: on a fresh device, exercise an expired hybrid wait, recovery and a subsequent successful handshake. */
 int sd_hybrid_wait_check(void* handle);
-/* Development (tests/router_gpu.rs): a partially resident layer's router (`experts` rows of 2560 values of kind 30 or 0, and a one-row gate) run
+/* Development (tests/router_gpu.rs): a partially resident layer's router (`experts` rows of the model's hidden width, of kind 30 or 0, and a one-row gate) run
    by the separate kernels and by the one kernel, for `rows` input rows; the results hold both, the separate kernels' first. See kernels.cpp. */
 int sd_hybrid_route_check(void* handle, const void* router, int router_kind, const void* gate, int gate_kind, uint64_t experts, uint64_t rows,
                           const float* input, uint32_t repeats, uint32_t assist, int* fused, float* scores, int32_t* selected,
@@ -591,13 +591,17 @@ int sd_rows_overlap_end(void* handle);
 int sd_rows_overlap_end_kept(void* handle, void** host);
 int sd_host_unlock(void* host);
 int sd_rows_overlap_times(void* handle, uint64_t* out);
-/* Qwen3.8's layers split across two linked GPUs (gpu/qwen_parts.hpp, sd_link_sums): this device's parts (1 or 2), before any
+/* The Qwen model this device runs (gpu/core.hpp's Qwen38, Qwen4), by its ten sizes: hidden, layers (the MTP layer not counted),
+   experts, experts a token, an expert's FFN width, the HyperConnections' rank, DeltaNet key heads, DeltaNet value heads, attention
+   query heads, K/V heads; before sd_qwen_parts and any layer or K/V state is registered. Sizes no compiled model has fail. */
+int sd_qwen_model(void* handle, const uint64_t* sizes, uint64_t count);
+/* A Qwen model's layers split across two linked GPUs (gpu/qwen_parts.hpp, sd_link_sums): this device's parts (1 or 2), before any
    layer or K/V state is registered on it; then each layer's part (0 or 1 of two), registered as sd_decoder_layer registers a
    whole layer, with the part's operands and states. */
 int sd_qwen_parts(void* handle, uint64_t parts);
 int sd_decoder_part(void* handle, uint64_t layer, uint64_t context, void* const* pointers, const int* kinds, uint64_t count, void* const* states, void* workspace, void* moe, uint64_t part);
 /* A layer part's resident MoE plan (sd_resident_moe_part, without the shared expert): its half of the shared expert's width,
-   rows [320p, +320) of gate and up (320 x 2560) and those columns of down (2560 x 320). */
+   rows [hp, +h) of gate and up (h x hidden, h half the shared expert's width: Qwen3.8 320) and those columns of down. */
 int sd_moe_shared_half(void* handle, void* plan, void* const* pointers, const int* kinds);
 /* A prompt batch through layers [begin, end) of parts on both devices (sd_prefill_span's arguments; the output rows from the second). */
 int sd_prefill_parts(void* first, void* second, uint64_t begin, uint64_t end, uint64_t position, uint64_t steps, const float* input, float* output, uint64_t output_rows);
@@ -615,12 +619,12 @@ int sd_rope_delta(void* handle, uint32_t delta);
 int sd_rope_rows(void* handle, uint64_t first, uint64_t count, const uint32_t* axes);
 int sd_prefill_defer(void* handle, int on);
 int sd_prefill_settle(void* handle);
-/* Start a prompt in layer's decoder workspace from its embeddings (steps rows of 2560), each
+/* Start a prompt in layer's decoder workspace from its embeddings (steps rows of the model's hidden width), each
    row repeated into the four hyper-connection streams on the device. */
 int sd_prefill_embed(void* handle, uint64_t layer, const float* embeddings, uint64_t steps);
 /* Feed the MTP layer (`layer`, on this device) one batch of prompt pairs at `position`: the
    hidden rows are `previous` (one row, or none) then rows first .. of the prompt rows left in
-   `stash`'s decoder workspace (of stash_layer), the embeddings (count x 2560) come from the host,
+   `stash`'s decoder workspace (of stash_layer), the embeddings (count x hidden) come from the host,
    and nothing returns to the host. */
 int sd_mtp_prompt_rows(void* handle, void* const* pointers, const int* kinds, void* stash, uint64_t stash_layer,
                        uint64_t first, uint64_t count, const float* previous, const float* embeddings,
@@ -651,7 +655,7 @@ int sd_hybrid_usage(void* handle, uint64_t restore);
 // input null: the rows of layer `layer`'s decoder workspace, handed back in `rows`.
 int sd_output_head(void* handle, void* const* pointers, const int* kinds, uint64_t steps, uint64_t vocabulary, const float* input, int32_t* tokens, float* logits, float* confidence, uint64_t top, float* best, uint64_t layer, float* rows);
 int sd_output_head_split(void* handle, void* const* pointers, const int* kinds, uint64_t steps, uint64_t vocabulary, uint64_t split, void* peer_head, const float* input, int32_t* tokens, float* logits, float* confidence, uint64_t top, float* best, uint64_t layer, float* rows);
-// A decode row's head: the four head operands (the HyperConnection's norm, down and up, and the vocabulary matrix), the row of 10240 and the
+// A decode row's head: the four head operands (the HyperConnection's norm, down and up, and the vocabulary matrix), the row of 4 x hidden and the
 // `vocabulary` logits, in one wait; an error where one is not finite. `logits` has room for vocabulary + 64 floats (the device's verdicts follow them).
 int sd_decode_head(void* handle, void* const* pointers, const int* kinds, uint64_t vocabulary, const float* input, float* logits);
 int sd_mtp_prologue(void* handle, void* const* pointers, const int* kinds, uint64_t steps, const float* embeddings, const float* hidden, float* output);
@@ -667,7 +671,7 @@ int sd_draft_step(void* handle, void* const* mtp, const int* mtp_kinds, uint64_t
 int sd_draft_queue(void* handle, void* const* mtp, const int* mtp_kinds, uint64_t layer, uint64_t position, uint64_t steps, const float* embeddings, const float* hidden, uint64_t previous);
 // Checked drain after a queued drafting step is abandoned before its head. The caller exclusively owns this device.
 int sd_draft_drain(void* handle);
-// Rows [first, first + count) of the rows a drafting step left in `layer`'s workspace, to the host (10240 floats a row).
+// Rows [first, first + count) of the rows a drafting step left in `layer`'s workspace, to the host (4 x hidden floats a row).
 int sd_draft_rows(void* handle, uint64_t layer, uint64_t first, uint64_t count, float* out);
 // sd_draft_step's head on row `row` of the rows sd_draft_queue left in `layer`'s workspace.
 // A split head also mutates the peer's scratch, staging and link state: the caller exclusively owns both devices.
@@ -893,7 +897,7 @@ typedef struct sd_qwen_vision_layer {
     const void* down_bias;
 } sd_qwen_vision_layer;
 
-/* Qwen3.8's merger: the post norm, mm.0 (4608 to 4608) and mm.2 (4608 to 2560). */
+/* A Qwen model's merger: the post norm, mm.0 (4608 to 4608) and mm.2 (4608 to the model's hidden width). */
 typedef struct sd_qwen_vision_merger {
     const void* norm;
     const void* norm_bias;
@@ -909,7 +913,7 @@ int sd_qwen_vision_scratch_bytes(uint64_t patches, uint64_t* bytes);
  * patch's 36 angles (18 by its row, then 18 by its column). */
 int sd_qwen_vision_block(void* handle, const sd_qwen_vision_layer* layer, float* x, const float* cosines, const float* sines,
                          uint64_t patches, void* scratch, uint64_t scratch_bytes);
-/* The merger over `x` after the last block: `out` is [patches / 4][2560], F32. */
+/* The merger over `x` after the last block: `out` is [patches / 4][hidden], F32. */
 int sd_qwen_vision_merge(void* handle, const float* x, const sd_qwen_vision_merger* merger, uint64_t patches, void* scratch,
                          uint64_t scratch_bytes, float* out);
 

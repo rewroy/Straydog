@@ -1,10 +1,17 @@
 #include "resident_moe_common.hpp"
+#include "resident_expert_q8_common.hpp"
+// (peer.hpp's, in kernels.cpp: `count` rows of `width` floats, `stride` apart, into the peer's input area at `offset`, `pitch` apart there)
+void peer_send(Device& d, const float* rows, size_t count, size_t width, size_t stride, size_t offset, size_t pitch);
 // Fully resident execution is an optional budget-checked path. Expert banks stay
-// packed; routing, grouping, every top-10 expert and shared expert remain on GPU.
+// packed; routing, grouping, every top-k expert and shared expert remain on GPU.
+// The kernels and host code below are compiled for a Qwen model (M, core.hpp): a token's M::top_k routed experts and the shared
+// expert after them (M::top_k + 1 routes), a route's gate and up rows of M::ffn values each (side by side: 2 x ffn a route), its
+// product of M::ffn and its output row of M::hidden. moe.cu's entries (resident_moe_common.hpp) run the device's model (Device::qwen_model).
+template<class M>
 __global__ void resident_mix(Matrix matrix, const float* input, float* output) {
     const size_t token=blockIdx.x,lane=threadIdx.x;
     float sum=0;
-    for (size_t col=lane;col<2560;col+=256) sum+=grouped_weight(matrix,0,col)*input[token*2560+col];
+    for (size_t col=lane;col<M::hidden;col+=256) sum+=grouped_weight(matrix,0,col)*input[token*M::hidden+col];
     __shared__ float partial[256]; partial[lane]=sum; __syncthreads();
     for (unsigned offset=128;offset;offset/=2) {
         if (lane<offset) partial[lane]+=partial[lane+offset];
@@ -13,35 +20,39 @@ __global__ void resident_mix(Matrix matrix, const float* input, float* output) {
     if (lane==0) output[token]=partial[0];
 }
 
-// Exact top-10 of up to 512 router scores per token, ordered by value then lower
-// index: each wave extracts its 64-value top-10 with shuffles, then wave 0 merges
-// the 80 candidates. Softmax over the selected scores matches the prior sort.
-// Optionally (RDNA4 Q8 MoE), idle waves 1..3 (threads 32..111) concurrently quantize
-// `q8_in + token * q8_stride` (2560 floats -> 80 groups) into `q8_rows` at zero extra cost.
+// Exact top-k (M::top_k) of up to 512 router scores per token, ordered by value then lower
+// index: each wave extracts its 64-value top-k with shuffles, then wave 0 merges
+// the 8 x top_k candidates. Softmax over the selected scores matches the prior sort.
+// Optionally (RDNA4 Q8 MoE), idle waves 1..3 (threads 32 on, one a group) concurrently quantize
+// `q8_in + token * q8_stride` (M::hidden floats -> hidden / 32 groups) into `q8_rows` at zero extra cost.
+template<class M>
 __global__ void resident_route(const float* scores,const float* mix,size_t experts,
                                int32_t* selected,float* probabilities,size_t row_stride=0,size_t mix_stride=1,
                                const float* q8_in=nullptr,size_t q8_stride=0,uint32_t* q8_rows=nullptr) { SD_KERNEL_ACQUIRE;
+    constexpr int K = int(M::top_k);
+    constexpr size_t groups = M::hidden / 32, row_words = expert_q8_row_words(M::hidden);
+    static_assert(8 * K <= 96 && groups <= 224, "wave 0's lanes hold the candidates in three runs; the quantizing threads are of waves 1..7");
     const size_t token=blockIdx.x,lane=threadIdx.x%32,wave=threadIdx.x/32;
     if (!row_stride) row_stride=experts;
-    __shared__ RouteCandidate candidates[8*10];
+    __shared__ RouteCandidate candidates[8*K];
     float v[2]; int ix[2];
     for (int j=0;j<2;++j) {
         const size_t i=wave*64+lane+32*j;
         ix[j]=int(i); v[j]=i<experts ? scores[token*row_stride+i] : -INFINITY;
     }
-    for (int round=0;round<10;++round) {
+    for (int round=0;round<K;++round) {
         const bool first=route_better(v[0],ix[0],v[1],ix[1]);
         float value=first ? v[0] : v[1]; int index=first ? ix[0] : ix[1];
         route_best(value,index);
-        if (lane==0) candidates[wave*10+round]={value,index};
+        if (lane==0) candidates[wave*K+round]={value,index};
         for (int j=0;j<2;++j) if (ix[j]==index) { v[j]=-INFINITY; ix[j]=0x7fffffff; }
     }
     __syncthreads();
     if (wave) {
-        if (q8_rows && threadIdx.x>=32 && threadIdx.x<112) {
+        if (q8_rows && threadIdx.x>=32 && threadIdx.x<32+groups) {
             const size_t g=size_t(threadIdx.x-32);
-            uint32_t* row_xq=q8_rows+token*720;
-            float* row_xd=reinterpret_cast<float*>(row_xq+640);
+            uint32_t* row_xq=q8_rows+token*row_words;
+            float* row_xd=reinterpret_cast<float*>(row_xq+M::hidden/4);
             gemv_q8_group(q8_in+token*q8_stride+g*32,row_xq+g*8,row_xd+g,nullptr);
         }
         return;
@@ -49,10 +60,10 @@ __global__ void resident_route(const float* scores,const float* mix,size_t exper
     float c[3]; int ci[3];
     for (int j=0;j<3;++j) {
         const size_t i=lane+32*j;
-        c[j]=i<80 ? candidates[i].value : -INFINITY; ci[j]=i<80 ? candidates[i].index : 0x7fffffff;
+        c[j]=i<8*K ? candidates[i].value : -INFINITY; ci[j]=i<8*K ? candidates[i].index : 0x7fffffff;
     }
-    float top[10]; int top_index[10];
-    for (int round=0;round<10;++round) {
+    float top[K]; int top_index[K];
+    for (int round=0;round<K;++round) {
         int best=0;
         for (int j=1;j<3;++j) if (route_better(c[j],ci[j],c[best],ci[best])) best=j;
         float value=c[best]; int index=ci[best];
@@ -61,87 +72,93 @@ __global__ void resident_route(const float* scores,const float* mix,size_t exper
         for (int j=0;j<3;++j) if (ci[j]==index) { c[j]=-INFINITY; ci[j]=0x7fffffff; }
     }
     if (lane==0) {
-        float sum=0,weights[10];
-        for (size_t i=0;i<10;++i) { weights[i]=expf(top[i]-top[0]); sum+=weights[i]; }
-        for (size_t i=0;i<10;++i) {
-            selected[token*10+i]=top_index[i]<int(experts) ? top_index[i] : int(i);
-            probabilities[token*11+i]=weights[i]/sum;
+        float sum=0,weights[K];
+        for (size_t i=0;i<K;++i) { weights[i]=expf(top[i]-top[0]); sum+=weights[i]; }
+        for (size_t i=0;i<K;++i) {
+            selected[token*K+i]=top_index[i]<int(experts) ? top_index[i] : int(i);
+            probabilities[token*(K+1)+i]=weights[i]/sum;
         }
-        probabilities[token*11+10]=hc_sigmoid(mix[token*mix_stride]);
+        probabilities[token*(K+1)+K]=hc_sigmoid(mix[token*mix_stride]);
     }
 }
 
 // A row's assisted experts stage after the earlier rows' (hybrid_stage_assist): the row's staging, the plan's moved to blockIdx.y.
+template<class M>
 __device__ __forceinline__ ExpertRow expert_row_stage(const ExpertGemv& plan) {
-    if (plan.assign) return ExpertRow{plan.stage,plan.assign+size_t(blockIdx.y)*10};
+    if (plan.assign) return ExpertRow{plan.stage,plan.assign+size_t(blockIdx.y)*M::top_k};
     if (plan.stage) return ExpertRow{plan.stage+size_t(blockIdx.y)*plan.assist*plan.slot_bytes,plan.assign};
     return ExpertRow{plan.stage,plan.assign};
 }
-// A stage's wave: its route (10: the shared expert), role, wave within the matrix and lanes; false past the stage's waves.
+// A stage's wave: its route (M::top_k: the shared expert), role, wave within the matrix and lanes; false past the stage's waves.
 // (The roles one after another, written out: a loop over them would read the plan's arrays at its counter, see expert_source.)
+template<class M>
 __device__ __forceinline__ bool expert_wave(size_t wave,bool down,const ExpertGemv& plan,size_t& route,size_t& role,size_t& local,
                                             unsigned& lanes) {
+    constexpr size_t K = M::top_k;
     const size_t first=plan.routed_waves[0], second=down ? 0 : plan.routed_waves[1];
-    if (wave<10*first) { route=wave/first; local=wave%first; role=down ? 2 : 0; lanes=plan.routed_lanes[0]; return true; }
-    wave-=10*first;
+    if (wave<K*first) { route=wave/first; local=wave%first; role=down ? 2 : 0; lanes=plan.routed_lanes[0]; return true; }
+    wave-=K*first;
     if (!down) {
-        if (wave<10*second) { route=wave/second; local=wave%second; role=1; lanes=plan.routed_lanes[1]; return true; }
-        wave-=10*second;
+        if (wave<K*second) { route=wave/second; local=wave%second; role=1; lanes=plan.routed_lanes[1]; return true; }
+        wave-=K*second;
     }
-    if (wave<plan.shared_waves[0]) { route=10; local=wave; role=down ? 2 : 0; lanes=plan.shared_lanes[0]; return true; }
+    if (wave<plan.shared_waves[0]) { route=K; local=wave; role=down ? 2 : 0; lanes=plan.shared_lanes[0]; return true; }
     wave-=plan.shared_waves[0];
     if (!down) {
-        if (wave<plan.shared_waves[1]) { route=10; local=wave; role=1; lanes=plan.shared_lanes[1]; return true; }
+        if (wave<plan.shared_waves[1]) { route=K; local=wave; role=1; lanes=plan.shared_lanes[1]; return true; }
     }
     return false;
 }
 // The wave's matrix (null data: a partially resident expert the host evaluates) at its input and output places.
+template<class M>
 __device__ __forceinline__ Matrix expert_matrix(const MoeGroup* groups,const int32_t* selected,size_t experts,bool down,
                                                 const ExpertGemv& plan,const ExpertRow& row,size_t route,size_t role) {
-    const size_t expert=route<10 ? size_t(selected[route]) : experts;
+    constexpr size_t K = M::top_k, F = M::ffn;
+    const size_t expert=route<K ? size_t(selected[route]) : experts;
     Matrix matrix=groups[expert].weights[role];
-    if (route<10) {
-        matrix.data=expert_source(groups,selected,route,role,plan,row);
+    if (route<K) {
+        matrix.data=expert_source<M>(groups,selected,route,role,plan,row);
         // An absent route's mapped or staging image is still the host's native layout.
         if (!groups[expert].weights[role].data) matrix.layout=0;
     }
-    matrix.input_offset=down ? route*640 : 0;
-    matrix.output_offset=down ? route*2560 : route*1280+role*640;
+    matrix.input_offset=down ? route*F : 0;
+    matrix.output_offset=down ? route*M::hidden : route*2*F+role*F;
     return matrix;
 }
 // blockIdx.y selects a token: its routes, its input row and its output block.
+template<class M>
 __global__ void resident_expert_gemv(const MoeGroup* groups,const int32_t* selected,size_t experts,bool down,
                                      ExpertGemv plan,const float* input,float* output,
                                      size_t input_stride=0,size_t output_stride=0) { SD_KERNEL_ACQUIRE;
     const size_t wave=size_t(blockIdx.x)*(blockDim.x/32)+threadIdx.x/32;
-    selected+=size_t(blockIdx.y)*10; input+=size_t(blockIdx.y)*input_stride; output+=size_t(blockIdx.y)*output_stride;
-    const ExpertRow row=expert_row_stage(plan);
+    selected+=size_t(blockIdx.y)*M::top_k; input+=size_t(blockIdx.y)*input_stride; output+=size_t(blockIdx.y)*output_stride;
+    const ExpertRow row=expert_row_stage<M>(plan);
     size_t route=0,role=0,local=0; unsigned lanes=0;
-    if (!expert_wave(wave,down,plan,route,role,local,lanes)) return;
-    const Matrix matrix=expert_matrix(groups,selected,experts,down,plan,row,route,role);
+    if (!expert_wave<M>(wave,down,plan,route,role,local,lanes)) return;
+    const Matrix matrix=expert_matrix<M>(groups,selected,experts,down,plan,row,route,role);
     if (!matrix.data) return;
     resident_wave<1>(matrix,local,lanes,input,0,output,0);
 }
 // resident_expert_gemv of a stage whose routed slices take one format, `routed` (gate and up alike): only that format's F32
 // rows are compiled, and the shared expert's down rows of a light format, so the kernel keeps few registers (the kernel of
 // every format took 186 VGPRs, eight waves a SIMD) and a gate or up row takes more lanes (its 80 units walked by 8 lanes at
-// 10 each, not 4 at 20). The shared expert's gate and up go beside it (resident_expert_launch); their Q8 units here took 204.
+// 10 each, not 4 at 20: Qwen3.8's). The shared expert's gate and up go beside it (resident_expert_launch); their Q8 units here took 204.
 #define SD_EXPERT_ROUTED_FORMATS(X) X(6) X(12) X(13) X(14) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(42)
 #define SD_EXPERT_SHARED_DOWN(X) X(8) X(20)
 #define SD_EXPERT_LISTED(format) format,
-template<int routed>
+template<class M,int routed>
 __global__ void __launch_bounds__(256) resident_expert_gemv_kind(const MoeGroup* groups,const int32_t* selected,size_t experts,bool down,
                                                                  ExpertGemv plan,const float* input,float* output,
                                                                  size_t input_stride,size_t output_stride) { SD_KERNEL_ACQUIRE;
     const size_t wave=size_t(blockIdx.x)*(blockDim.x/32)+threadIdx.x/32;
-    selected+=size_t(blockIdx.y)*10; input+=size_t(blockIdx.y)*input_stride; output+=size_t(blockIdx.y)*output_stride;
-    const ExpertRow row=expert_row_stage(plan);
+    selected+=size_t(blockIdx.y)*M::top_k; input+=size_t(blockIdx.y)*input_stride; output+=size_t(blockIdx.y)*output_stride;
+    const ExpertRow row=expert_row_stage<M>(plan);
     size_t route=0,role=0,local=0; unsigned lanes=0;
-    if (!expert_wave(wave,down,plan,route,role,local,lanes)) return;
-    const Matrix matrix=expert_matrix(groups,selected,experts,down,plan,row,route,role);
+    if (!expert_wave<M>(wave,down,plan,route,role,local,lanes)) return;
+    const Matrix matrix=expert_matrix<M>(groups,selected,experts,down,plan,row,route,role);
     if (!matrix.data) return;
     const size_t first=local*(32/lanes);
-    if (route<10) { resident_rows<routed,1>(matrix,first,lanes,input,0,output,0,{}); return; }
+    if (route<M::top_k) { resident_rows<routed,1>(matrix,first,lanes,input,0,output,0,{}); return; }
     #define SD_EXPERT_DOWN(format) case format: gemv_rows<format,1>(matrix,first,lanes,input,0,output,0,{}); break;
     switch (matrix.kind) { SD_EXPERT_SHARED_DOWN(SD_EXPERT_DOWN) }
     #undef SD_EXPERT_DOWN
@@ -150,19 +167,20 @@ __global__ void __launch_bounds__(256) resident_expert_gemv_kind(const MoeGroup*
 // rows j.. of a route's gate and the same rows of its up, each row summed as gemv_rows sums it, and the gate's lanes form
 // silu(gate) * up, a launch a layer less; then waves form the shared expert's product from the gate and up its router's launch
 // formed (moe_tokens_experts). The same sums and products as resident_expert_gemv_kind's and moe_product's.
-template<int routed>
+template<class M,int routed>
 __global__ void __launch_bounds__(256) resident_expert_pairs(const MoeGroup* groups,const int32_t* selected,unsigned waves_per_route,
                                                              unsigned lanes,const float* input,size_t input_stride,const float* gate_up,
                                                              float* product,size_t shared_cols) { SD_KERNEL_ACQUIRE;
+    constexpr size_t K = M::top_k, F = M::ffn;
     const size_t wave=size_t(blockIdx.x)*(blockDim.x/32)+threadIdx.x/32, token=blockIdx.y;
-    selected+=token*10; input+=token*input_stride;
-    const float* own=gate_up+token*11*1280; float* products=product+token*11*640;
+    selected+=token*K; input+=token*input_stride;
+    const float* own=gate_up+token*(K+1)*2*F; float* products=product+token*(K+1)*F;
     const unsigned lane=threadIdx.x%32, group=lane/lanes, sub=lane%lanes, half=32/lanes/2;
-    if (wave>=10*size_t(waves_per_route)) {
-        const size_t i=(wave-10*size_t(waves_per_route))*32+lane;
+    if (wave>=K*size_t(waves_per_route)) {
+        const size_t i=(wave-K*size_t(waves_per_route))*32+lane;
         if (i<shared_cols) {
-            const float gate=own[10*1280+i];
-            products[10*640+i]=gate*hc_sigmoid(gate)*own[10*1280+640+i];
+            const float gate=own[K*2*F+i];
+            products[K*F+i]=gate*hc_sigmoid(gate)*own[K*2*F+F+i];
         }
         return;
     }
@@ -176,10 +194,10 @@ __global__ void __launch_bounds__(256) resident_expert_pairs(const MoeGroup* gro
     } else sum=resident_pair_sum<routed,false>(matrix,row,sub,lanes,input);
     for (unsigned offset=lanes/2;offset;offset/=2) sum+=__shfl_xor(sum,offset,32);
     const float up=__shfl(sum,int((lane+half*lanes)%32),32);
-    if (group<half && sub==0 && row<matrix.rows) products[route*640+row]=sum*hc_sigmoid(sum)*up;
+    if (group<half && sub==0 && row<matrix.rows) products[route*F+row]=sum*hc_sigmoid(sum)*up;
 }
 // Lanes for every routed expert of a bank: all slices share kind, shape and stride.
-// A stage runs ten routed experts per role (and the shared expert) side by side.
+// A stage runs the top_k routed experts per role (and the shared expert) side by side.
 unsigned resident_lanes(const std::vector<Matrix>& weights,size_t role,const float* input,size_t concurrent) {
     const unsigned first=gemv_lanes(weights[role],input,concurrent), second=gemv_lanes(weights[3+role],input,concurrent);
     return first==second ? first : 0;
@@ -234,37 +252,39 @@ __device__ __forceinline__ uint32_t moe_q2_byte_to_s8x4(uint32_t b) {
     return ((w | 0x80808080u) - 0x01010101u) ^ 0x80808080u;
 }
 
-// RDNA4 zero-spill fused INT8-activation SoA gate+up+SiLU kernel for resident TP=2 MoE (640x2560 experts, kinds 16/18/21/22).
-// Block = 256 threads (8 waves), lanes = 2 (8 gate + 8 up rows/wave = 64 rows/block -> 10 blocks/route, 100 routed + shared blocks).
-// Reads pre-quantized x (2.88 KiB/token, L1-resident) written concurrently by resident_route -> 0 B LDS, 0 __syncthreads().
-template<int routed>
+// RDNA4 zero-spill fused INT8-activation SoA gate+up+SiLU kernel for resident TP=2 MoE (ffn x hidden experts, kinds 16/18/21/22).
+// Block = 256 threads (8 waves), lanes = 2 (8 gate + 8 up rows/wave = 64 rows/block -> ffn / 64 blocks/route; Qwen3.8 10, 100 routed + shared blocks).
+// Reads pre-quantized x (Qwen3.8 2.88 KiB/token, L1-resident) written concurrently by resident_route -> 0 B LDS, 0 __syncthreads().
+template<class M, int routed>
 __global__ void __launch_bounds__(256) resident_expert_pairs_q8(const MoeGroup* groups, const int32_t* selected,
                                                                 const uint32_t* q8_rows, const float* gate_up,
                                                                 float* product, size_t shared_cols) { SD_KERNEL_ACQUIRE;
     static_assert(routed == 16 || routed == 18 || routed == 21 || routed == 22);
-    constexpr uint32_t lanes = 2, half = 32 / lanes / 2;   // half = 8 rows/wave -> 64 rows/block -> 10 blocks/route
-    constexpr uint32_t blocks_per_route = 640 / (8 * half);
-    constexpr uint32_t routed_blocks = 10 * blocks_per_route;
+    constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
+    constexpr uint32_t lanes = 2, half = 32 / lanes / 2;   // half = 8 rows/wave -> 64 rows/block
+    static_assert(F % (8 * half) == 0 && H % 128 == 0, "whole blocks of a route's rows; whole quads of a row");
+    constexpr uint32_t blocks_per_route = uint32_t(F / (8 * half));
+    constexpr uint32_t routed_blocks = uint32_t(K) * blocks_per_route;
     const size_t token = blockIdx.y;
-    const float* own = gate_up + token * 11 * 1280;
-    float* products = product + token * 11 * 640;
+    const float* own = gate_up + token * (K + 1) * 2 * F;
+    float* products = product + token * (K + 1) * F;
     if (blockIdx.x >= routed_blocks) {
         const size_t i = size_t(blockIdx.x - routed_blocks) * 256 + threadIdx.x;
         if (i < shared_cols) {
-            const float gate = own[10 * 1280 + i];
-            products[10 * 640 + i] = gate * hc_sigmoid(gate) * own[10 * 1280 + 640 + i];
+            const float gate = own[K * 2 * F + i];
+            products[K * F + i] = gate * hc_sigmoid(gate) * own[K * 2 * F + F + i];
         }
         return;
     }
     const size_t route = blockIdx.x / blocks_per_route;
     const size_t block_in_route = blockIdx.x % blocks_per_route;
-    const int32_t expert = selected[token * 10 + route];
+    const int32_t expert = selected[token * K + route];
     const Matrix& m_gate = groups[expert].weights[0];
     if (!m_gate.data) return;
     const Matrix& m_up = groups[expert].weights[1];
 
-    const uint32_t* __restrict__ xq = q8_rows + token * 720;
-    const float* __restrict__ xd = reinterpret_cast<const float*>(xq + 640);
+    const uint32_t* __restrict__ xq = q8_rows + token * expert_q8_row_words(H);
+    const float* __restrict__ xd = reinterpret_cast<const float*>(xq + H / 4);
 
     const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32;
     const unsigned group = lane / lanes, sub = lane % lanes;
@@ -273,9 +293,9 @@ __global__ void __launch_bounds__(256) resident_expert_pairs_q8(const MoeGroup* 
     const uint8_t* table = expert_q8_grid(routed);
     float sum = 0.0f;
     #pragma unroll 1
-    for (uint32_t quad = sub; quad < 20; quad += lanes) {
+    for (uint32_t quad = sub; quad < uint32_t(H / 128); quad += lanes) {
         ExpertQ8Unit u[4];
-        expert_q8_quad<routed>(data, 640, 640 * 80, row * 16, quad, u);
+        expert_q8_quad<routed>(data, uint32_t(F), uint32_t(F * (H / 32)), row * 16, quad, u);
         const float fd = expert_q8_factor<routed>(u[0]);
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -287,28 +307,31 @@ __global__ void __launch_bounds__(256) resident_expert_pairs_q8(const MoeGroup* 
     }
     sum += __shfl_xor(sum, 1, 32);
     const float up = __shfl(sum, int((lane + half * lanes) % 32), 32);
-    if (group < half && sub == 0) products[route * 640 + row] = sum * hc_sigmoid(sum) * up;
+    if (group < half && sub == 0) products[route * F + row] = sum * hc_sigmoid(sum) * up;
 }
 
 // RDNA4 zero-spill INT8-activation MoE Down kernel for IQ4_NL (20) and Q2_0 (42) routed experts + Q8_0 shared expert.
-// Block = 256 threads (8 waves), lanes = 2 (16 rows/wave = 128 rows/block -> 20 blocks/route, 220 blocks/token).
-// Remote routes exit on instruction #1 before touching LDS; active blocks stage 720 B of per-32-group Q8 product in LDS.
-template<int routed>
+// Block = 256 threads (8 waves), lanes = 2 (16 rows/wave = 128 rows/block -> hidden / 128 blocks/route; Qwen3.8 20, 220 blocks/token).
+// Remote routes exit on instruction #1 before touching LDS; active blocks stage (Qwen3.8) 720 B of per-32-group Q8 product in LDS.
+template<class M, int routed>
 __global__ void __launch_bounds__(256) resident_expert_down_q8(const MoeGroup* groups, const int32_t* selected,
                                                                size_t experts, const float* product, float* outputs) { SD_KERNEL_ACQUIRE;
     static_assert(routed == 20 || routed == 42);
+    constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
+    constexpr uint32_t blocks_per_route = uint32_t(H / 128);
+    static_assert(H % 128 == 0 && F % 64 == 0, "whole blocks of a route's output rows; whole Q2_0 blocks of a row");
     const size_t token = blockIdx.y;
-    const size_t route = blockIdx.x / 20u;
-    const size_t block_in_route = blockIdx.x % 20u;
-    const size_t expert = route < 10u ? size_t(selected[token * 10 + route]) : experts;
+    const size_t route = blockIdx.x / blocks_per_route;
+    const size_t block_in_route = blockIdx.x % blocks_per_route;
+    const size_t expert = route < K ? size_t(selected[token * K + route]) : experts;
     const Matrix& m = groups[expert].weights[2];
     if (!m.data) return;
 
     const uint32_t n_groups = uint32_t(m.cols / 32u);
-    __shared__ __align__(16) uint32_t xq[160];
-    __shared__ __align__(16) float xd[20];
+    __shared__ __align__(16) uint32_t xq[F / 4];
+    __shared__ __align__(16) float xd[F / 32];
     if (threadIdx.x < n_groups) {
-        gemv_q8_group(product + token * 11 * 640 + route * 640 + size_t(threadIdx.x) * 32,
+        gemv_q8_group(product + token * (K + 1) * F + route * F + size_t(threadIdx.x) * 32,
                       xq + threadIdx.x * 8, xd + threadIdx.x, nullptr);
     }
     __syncthreads();
@@ -319,11 +342,11 @@ __global__ void __launch_bounds__(256) resident_expert_down_q8(const MoeGroup* g
     const uint8_t* row_ptr = m.data + row * m.row_bytes;
     float sum = 0.0f;
 
-    if (route < 10u) {
+    if (route < K) {
         if constexpr (routed == 20) {
-            // IQ4_NL: 20 blocks of 32 values (18 bytes/block), exact 10 blocks/lane.
+            // IQ4_NL: ffn / 32 blocks of 32 values (18 bytes/block; Qwen3.8 20, exact 10 blocks/lane).
             #pragma unroll 1
-            for (uint32_t u = sub; u < 20u; u += 2u) {
+            for (uint32_t u = sub; u < uint32_t(F / 32); u += 2u) {
                 const uint8_t* blk = row_ptr + u * 18u;
                 const float d = gemv_half(*reinterpret_cast<const uint16_t*>(blk));
                 const gemv_word4 qv = *reinterpret_cast<const gemv_word4_u*>(blk + 2);
@@ -341,9 +364,9 @@ __global__ void __launch_bounds__(256) resident_expert_down_q8(const MoeGroup* g
                 sum = fmaf(d * xd[u], float(s), sum);
             }
         } else {
-            // Q2_0: 10 blocks of 64 values (18 bytes/block), exact 5 blocks/lane.
+            // Q2_0: ffn / 64 blocks of 64 values (18 bytes/block; Qwen3.8 10, exact 5 blocks/lane).
             #pragma unroll 1
-            for (uint32_t u = sub; u < 10u; u += 2u) {
+            for (uint32_t u = sub; u < uint32_t(F / 64); u += 2u) {
                 const uint8_t* blk = row_ptr + u * 18u;
                 const float scale = gemv_half(*reinterpret_cast<const uint16_t*>(blk));
                 const gemv_word4 qv = *reinterpret_cast<const gemv_word4_u*>(blk + 2);
@@ -370,7 +393,7 @@ __global__ void __launch_bounds__(256) resident_expert_down_q8(const MoeGroup* g
             }
         }
     } else {
-        // Shared expert down (Q8_0, cols=320 or 640 -> 10 or 20 blocks of 32).
+        // Shared expert down (Q8_0, cols = ffn or its half in a layer part -> ffn / 32 or ffn / 64 blocks of 32).
         #pragma unroll 1
         for (uint32_t u = sub; u < n_groups; u += 2u) {
             const uint8_t* blk = row_ptr + u * 34u;
@@ -393,14 +416,16 @@ __global__ void __launch_bounds__(256) resident_expert_down_q8(const MoeGroup* g
     }
 
     sum += __shfl_xor(sum, 1, 32);
-    if (sub == 0) outputs[token * 11 * 2560 + route * 2560 + row] = sum;
+    if (sub == 0) outputs[token * (K + 1) * H + route * H + row] = sum;
 }
 #endif
 // shared_done: the shared expert's gate and up are in `output` already (moe_tokens_experts' router launch).
+template<class M>
 void resident_expert_launch(Device& d,const ResidentMoe& plan,const MoeGroup* groups,const int32_t* selected,
                             bool down,const float* input,float* output,
                             size_t tokens,size_t input_stride,size_t output_stride,bool shared_done,
                             const uint8_t* assist_stage,uint64_t assist_slot_bytes,const int32_t* assist_assign,unsigned only) {
+    constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
     const auto& weights=plan.weights;
     const size_t shared=plan.experts*3, roles=down ? 1 : 2;
     const bool with_shared=plan.shared && !(shared_done && !down);
@@ -414,7 +439,7 @@ void resident_expert_launch(Device& d,const ResidentMoe& plan,const MoeGroup* gr
     // whose image is the host's native layout -- stays with the kernels below, which then take those routes alone (ExpertGemv::only 3) and no
     // shared expert.
     bool q8=false;
-    if (!down && only!=2 && resident_gate_up_q8_takes(d,plan,input,tokens,input_stride)) {
+    if (!down && only!=2 && resident_gate_up_q8_takes<M>(d,plan,input,tokens,input_stride)) {
         if (with_shared) {
             // (a HIP build's development switch: the stream made at its first use, as the layers in parts make it)
             if (!d.side_stream) {
@@ -427,12 +452,12 @@ void resident_expert_launch(Device& d,const ResidentMoe& plan,const MoeGroup* gr
             {
                 StreamScope side(d,d.side_stream);
                 Matrix pair[2]={weights[shared],weights[shared+1]};
-                pair[1].output_offset=640;
-                gemv(d,pair,2,input,output+10*1280,tokens,input_stride ? input_stride : 2560,output_stride ? output_stride : 11*1280);
+                pair[1].output_offset=F;
+                gemv(d,pair,2,input,output+K*2*F,tokens,input_stride ? input_stride : H,output_stride ? output_stride : (K+1)*2*F);
             }
             check(hipEventRecord(d.side_join,d.side_stream));
         }
-        resident_gate_up_q8_launch(d,plan,groups,selected,geometry,input,output,tokens,input_stride,output_stride);
+        resident_gate_up_q8_launch<M>(d,plan,groups,selected,geometry,input,output,tokens,input_stride,output_stride);
         if (with_shared) check(hipStreamWaitEvent(d.stream,d.side_join,0));
         // (a partially resident plan's resident experts are all in slots: a launch of them alone has nothing left, nor has any launch while
         // the GPU takes no expert over the bus -- the F32 kernel launched for nothing took 28 to 41 us of an RTX 3090's four-row pass)
@@ -449,20 +474,20 @@ void resident_expert_launch(Device& d,const ResidentMoe& plan,const MoeGroup* gr
     size_t waves=0;
     for (size_t r=0;r<roles;++r) {
         const size_t role=down ? 2 : r;
-        geometry.routed_lanes[r]=resident_lanes(weights,role,input,kind && !down ? 4 : 10*roles);
+        geometry.routed_lanes[r]=resident_lanes(weights,role,input,kind && !down ? 4 : K*roles);
         geometry.routed_waves[r]=uint32_t(gemv_waves(weights[role],geometry.routed_lanes[r]));
         Matrix matrix=weights[shared+role];
-        if (down) matrix.input_offset=10*640;
-        geometry.shared_lanes[r]=gemv_lanes(matrix,input,10*roles);
+        if (down) matrix.input_offset=K*F;
+        geometry.shared_lanes[r]=gemv_lanes(matrix,input,K*roles);
         // (a part without the shared expert has none of its waves; nor a gate and up stage that runs it beside)
         geometry.shared_waves[r]=with_shared && !(kind && !down) ? uint32_t(gemv_waves(matrix,geometry.shared_lanes[r])) : 0;
-        waves+=10*size_t(geometry.routed_waves[r])+geometry.shared_waves[r];
+        waves+=K*size_t(geometry.routed_waves[r])+geometry.shared_waves[r];
         kind&=geometry.routed_lanes[r]!=0;
     }
     // (the staged routes alone: no shared expert in the launch, and the routed tiles as they are in the launch for all)
     if (only==2 || q8) {
         waves=0;
-        for (size_t r=0;r<roles;++r) { geometry.shared_waves[r]=0; waves+=10*size_t(geometry.routed_waves[r]); }
+        for (size_t r=0;r<roles;++r) { geometry.shared_waves[r]=0; waves+=K*size_t(geometry.routed_waves[r]); }
     }
     const bool beside=kind && !down && with_shared && only!=2 && !q8;
     // (Layers in parts, qwen_parts.hpp, run it first on the device's stream: on the side stream, every pass of three or
@@ -471,8 +496,8 @@ void resident_expert_launch(Device& d,const ResidentMoe& plan,const MoeGroup* gr
     const bool aside=beside && d.qwen_parts==1 && tokens<=4;
     if (beside && !aside) {
         Matrix pair[2]={weights[shared],weights[shared+1]};
-        pair[1].output_offset=640;
-        gemv(d,pair,2,input,output+10*1280,tokens,input_stride ? input_stride : 2560,output_stride ? output_stride : 11*1280);
+        pair[1].output_offset=F;
+        gemv(d,pair,2,input,output+K*2*F,tokens,input_stride ? input_stride : H,output_stride ? output_stride : (K+1)*2*F);
     } else if (aside) {
         if (!d.side_stream) {
             check(hipStreamCreate(&d.side_stream));
@@ -484,34 +509,45 @@ void resident_expert_launch(Device& d,const ResidentMoe& plan,const MoeGroup* gr
         {
             StreamScope side(d,d.side_stream);
             Matrix pair[2]={weights[shared],weights[shared+1]};
-            pair[1].output_offset=640;
-            gemv(d,pair,2,input,output+10*1280,tokens,input_stride ? input_stride : 2560,output_stride ? output_stride : 11*1280);
+            pair[1].output_offset=F;
+            gemv(d,pair,2,input,output+K*2*F,tokens,input_stride ? input_stride : H,output_stride ? output_stride : (K+1)*2*F);
         }
         check(hipEventRecord(d.side_join,d.side_stream));
     }
     const dim3 grid(unsigned((waves+7)/8),unsigned(tokens));
     #define SD_EXPERT_ROUTED(format) \
-        case format: resident_expert_gemv_kind<format><<<grid,256,0,d.stream>>>(groups,selected,plan.experts,down,geometry,input,output, \
+        case format: resident_expert_gemv_kind<M,format><<<grid,256,0,d.stream>>>(groups,selected,plan.experts,down,geometry,input,output, \
                                                                                   input_stride,output_stride); break;
     switch (kind ? routed : -1) {
         SD_EXPERT_ROUTED_FORMATS(SD_EXPERT_ROUTED)
         default:
-            resident_expert_gemv<<<grid,256,0,d.stream>>>(groups,selected,plan.experts,down,geometry,input,output,input_stride,
-                                                          output_stride);
+            resident_expert_gemv<M><<<grid,256,0,d.stream>>>(groups,selected,plan.experts,down,geometry,input,output,input_stride,
+                                                             output_stride);
     }
     #undef SD_EXPERT_ROUTED
     check(hipGetLastError());
     if (aside) check(hipStreamWaitEvent(d.stream,d.side_join,0));
+}
+void resident_expert_launch(Device& d,const ResidentMoe& plan,const MoeGroup* groups,const int32_t* selected,
+                            bool down,const float* input,float* output,
+                            size_t tokens,size_t input_stride,size_t output_stride,bool shared_done,
+                            const uint8_t* assist_stage,uint64_t assist_slot_bytes,const int32_t* assist_assign,unsigned only) {
+    with_qwen_model(d.qwen_model,[&](auto m) {
+        resident_expert_launch<decltype(m)>(d,plan,groups,selected,down,input,output,tokens,input_stride,output_stride,shared_done,
+                                            assist_stage,assist_slot_bytes,assist_assign,only);
+    });
 }
 
 __global__ void resident_clear(MoeGroup* groups,unsigned* cursors,size_t count) {
     const size_t index=size_t(blockIdx.x)*256+threadIdx.x;
     if (index<count) { groups[index].count=0; cursors[index]=0; }
 }
+// (a batch's routes: each row's M::top_k routed ones, then every row's shared expert)
+template<class M>
 __global__ void resident_histogram(MoeGroup* groups,const int32_t* selected,size_t steps,size_t experts) {
     const size_t route=size_t(blockIdx.x)*256+threadIdx.x;
-    if (route>=steps*11) return;
-    const size_t expert=route<steps*10 ? size_t(selected[route]) : experts;
+    if (route>=steps*(M::top_k+1)) return;
+    const size_t expert=route<steps*M::top_k ? size_t(selected[route]) : experts;
     atomicAdd(reinterpret_cast<unsigned long long*>(&groups[expert].count),1ull);
 }
 __global__ void resident_prefix(MoeGroup* groups,size_t count,bool half,size_t minimum,
@@ -527,11 +563,12 @@ __global__ void resident_prefix(MoeGroup* groups,size_t count,bool half,size_t m
     }
     total[0]=unsigned(half_tile); total[1]=unsigned(scalar_tile);
 }
+template<class M>
 __global__ void resident_scatter(const MoeGroup* groups,unsigned* cursors,const int32_t* selected,
                                  size_t steps,size_t experts,int32_t* positions) {
     const size_t route=size_t(blockIdx.x)*256+threadIdx.x;
-    if (route>=steps*11) return;
-    const size_t expert=route<steps*10 ? size_t(selected[route]) : experts;
+    if (route>=steps*(M::top_k+1)) return;
+    const size_t expert=route<steps*M::top_k ? size_t(selected[route]) : experts;
     const unsigned offset=atomicAdd(cursors+expert,1u);
     positions[groups[expert].first+offset]=int32_t(route);
 }
@@ -539,10 +576,12 @@ __global__ void resident_scatter(const MoeGroup* groups,unsigned* cursors,const 
 // Banks hold routed experts [first, first + count); a part plan (expert parallelism)
 // leaves the others with null data, and without `shared` the shared
 // expert too (null pointers 3-5), so this device evaluates only its own routes.
+template<class M>
 void* create_resident_moe(Device& d,void* const* pointers,const int* kinds,size_t experts,
                           void* workspace,size_t capacity,size_t first,size_t count,bool shared) {
+    constexpr size_t F = M::ffn, H = M::hidden;
     if (count==SIZE_MAX) count=experts;
-    if (!pointers || !kinds || experts<10 || experts>512 || !capacity || capacity>4096 || !count ||
+    if (!pointers || !kinds || experts<M::top_k || experts>M::experts || !capacity || capacity>4096 || !count ||
         first>experts || count>experts-first)
         throw std::runtime_error("invalid resident MoE plan");
     auto storage=d.allocations.find(workspace);
@@ -551,8 +590,8 @@ void* create_resident_moe(Device& d,void* const* pointers,const int* kinds,size_
     auto plan=std::make_unique<ResidentMoe>(); plan->experts=experts; plan->capacity=capacity;
     plan->part=count<experts || !shared; plan->shared=shared;
     plan->workspace=static_cast<float*>(workspace);
-    const size_t rows[8]={640,640,2560,640,640,2560,experts,1};
-    const size_t cols[8]={2560,2560,640,2560,2560,640,2560,2560};
+    const size_t rows[8]={F,F,H,F,F,H,experts,1};
+    const size_t cols[8]={H,H,F,H,H,F,H,H};
     Matrix matrices[8]{};
     for (size_t i=0;i<8;++i) {
         const size_t row_bytes=matrix_row_bytes(kinds[i],cols[i]);
@@ -597,6 +636,12 @@ void* create_resident_moe(Device& d,void* const* pointers,const int* kinds,size_
     d.allocations.emplace(table,bytes); d.used+=bytes; plan->table=table;
     void* handle=plan.get(); d.resident.emplace(handle,std::move(plan));
     return handle;
+}
+void* create_resident_moe(Device& d,void* const* pointers,const int* kinds,size_t experts,
+                          void* workspace,size_t capacity,size_t first,size_t count,bool shared) {
+    return with_qwen_model(d.qwen_model,[&](auto m) {
+        return create_resident_moe<decltype(m)>(d,pointers,kinds,experts,workspace,capacity,first,count,shared);
+    });
 }
 
 // All deferred writes/fills must have completed before this explicit load boundary.
@@ -662,9 +707,9 @@ void finalize_resident_experts(Device& d) {
 // then exactly sized gate/up and down tile launches. Gate/up stores FP16
 // SiLU(gate)*up per grouped row in the gate/up scratch; down scatters per route.
 #if defined(__HIPCC__)
-// The resident plans' layer: hidden 2560, experts 640 wide, ten routes per token (fixed at compile time
-// in their expert launches).
-constexpr MoeShape resident_shape{2560,640,10};
+// The resident plans' layer: the model's hidden width, expert width and routes per token (Qwen3.8: 2560, 640, ten; fixed at
+// compile time in their expert launches).
+template<class M> constexpr MoeShape resident_shape{uint32_t(M::hidden),uint32_t(M::ffn),uint32_t(M::top_k)};
 // Formats of a group's gate, up and down banks (routed experts share theirs).
 inline MoeKinds moe_kinds(const ResidentMoe& plan,size_t group) {
     return {plan.weights[group*3].kind,plan.weights[group*3+1].kind,plan.weights[group*3+2].kind};
@@ -762,11 +807,12 @@ inline std::vector<size_t> prompt_cpu_share(const Device& d,const ResidentMoe& p
     missing.erase(std::remove_if(missing.begin(),missing.end(),[&](size_t expert) { return bool(gone[expert]); }),missing.end());
     return taken;
 }
-// One CPU route's output row (blockIdx.x of `rows`) to its route's row of the outputs.
+// One CPU route's output row (blockIdx.x of `rows`, M::hidden values) to its route's row of the outputs.
+template<class M>
 __global__ void prompt_cpu_scatter(const float* rows,const int32_t* routes,float* outputs) {
-    const float* from=rows+size_t(blockIdx.x)*2560;
-    float* to=outputs+size_t(routes[blockIdx.x])*2560;
-    for (unsigned i=threadIdx.x;i<2560;i+=256) to[i]=from[i];
+    const float* from=rows+size_t(blockIdx.x)*M::hidden;
+    float* to=outputs+size_t(routes[blockIdx.x])*M::hidden;
+    for (unsigned i=threadIdx.x;i<M::hidden;i+=256) to[i]=from[i];
 }
 // (a sample moves the average by at most half or double: one prompt that waited on a contended drive does not set what the next batches take)
 inline void prompt_cost(double& average,double sample) {
@@ -838,17 +884,19 @@ inline void download_side(Device& d,hipStream_t stream,void* host,const void* de
     std::memcpy(host,slot,bytes);
 }
 #endif
+template<class M>
 void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t experts,size_t steps,const int32_t* selected,
                             int32_t* positions,unsigned* cursors,const float* input,float* scratch,float* outputs) {
-    const size_t routes=steps*11, groups_count=experts+1;
+    constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
+    const size_t routes=steps*(K+1), groups_count=experts+1;
     unsigned* counts=cursors+((experts+2)&~size_t(1));
     uint32_t* firsts=counts+groups_count;
     auto* tiles=reinterpret_cast<MoeTile*>(firsts+((groups_count+1)&~size_t(1)));
     const size_t max_tiles=(routes+moe_block_m-1)/moe_block_m+groups_count;
-    if (steps*10*4+(((experts+2)&~size_t(1))+2*groups_count+2)*4+(max_tiles+1)*sizeof(MoeTile)>65536*4)
+    if (steps*K*4+(((experts+2)&~size_t(1))+2*groups_count+2)*4+(max_tiles+1)*sizeof(MoeTile)>65536*4)
         throw std::runtime_error("resident MoE grouping scratch overflow");
     resident_clear<<<unsigned((experts+256)/256),256,0,d.stream>>>(groups,cursors,groups_count);
-    resident_histogram<<<unsigned((routes+255)/256),256,0,d.stream>>>(groups,selected,steps,experts);
+    resident_histogram<M><<<unsigned((routes+255)/256),256,0,d.stream>>>(groups,selected,steps,experts);
     moe_counts<<<unsigned((groups_count+255)/256),256,0,d.stream>>>(groups,groups_count,counts);
 #if !defined(__HIPCC__)
     // A hybrid layer's resident experts (and its shared expert) are queued before the host knows the counts: the device builds their tile list, and the
@@ -867,25 +915,27 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
 #endif
     phase(d,"moe_group");
 #if !defined(__HIPCC__)
-    // FP16 product uses routes*1280 bytes, then the converted token inputs use steps*5120. Both fit before outputs (routes*7680 bytes from scratch).
+    // FP16 product uses routes * ffn halves (Qwen3.8 routes*1280 bytes), then the converted token inputs steps * hidden halves (steps*5120 bytes):
+    // within moe_grouped_front floats a row (or, F32 layout, before the outputs).
     auto* product=reinterpret_cast<__half*>(scratch);
-    auto* half_input=product+routes*640;
-    // (the routed experts on INT8 operands, moe_gemm_cuda_q8.hpp: the token rows' INT8 values and scales after the FP16 inputs, steps*2880 bytes
-    // more; the products' INT8 rows in the FP16 product rows' bytes)
-    auto* q8_input=reinterpret_cast<int8_t*>(half_input+steps*2560);
-    auto* q8_scales=reinterpret_cast<float*>(q8_input+steps*2560);
+    auto* half_input=product+routes*F;
+    // (the routed experts on INT8 operands, moe_gemm_cuda_q8.hpp: the token rows' INT8 values and scales after the FP16 inputs, steps * (hidden +
+    // hidden / 8) bytes more (Qwen3.8 2880); the products' INT8 rows in the FP16 product rows' bytes)
+    auto* q8_input=reinterpret_cast<int8_t*>(half_input+steps*H);
+    auto* q8_scales=reinterpret_cast<float*>(q8_input+steps*H);
+    static_assert(((K+1)*F/2+H/2+H/4+H/32)<=moe_grouped_front, "the FP16 and INT8 products and inputs fit a grouped row's front");
     bool q8_ready=false;
     auto q8_inputs=[&]() {
         if (!d.prompt_q8 || q8_ready) return;
-        moe_input_q8<<<unsigned((steps*80+7)/8),256,0,d.stream>>>(steps,input,q8_input,q8_scales);
+        moe_input_q8<M><<<unsigned((steps*(H/32)+7)/8),256,0,d.stream>>>(steps,input,q8_input,q8_scales);
         q8_ready=true;
     };
     // (the tile lists: the device's from 0, the shared expert's first and the routed experts' after it, the host's from host_base)
-    const size_t routed_most=(steps*10+moe_block_m-1)/moe_block_m+experts;
+    const size_t routed_most=(steps*K+moe_block_m-1)/moe_block_m+experts;
     const size_t shared_tiles=eager ? (steps+moe_block_m-1)/moe_block_m : 0;
     const size_t host_base=eager ? (shared_tiles+routed_most+63)/64*64 : 0;
     auto* built_count=reinterpret_cast<unsigned*>(tiles+host_base+routed_most);   // (the host's list, as long as the routed one at most, then the count)
-    if (eager && (host_base+routed_most+2)*sizeof(MoeTile)+steps*10*4+(((experts+2)&~size_t(1))+2*groups_count+2)*4>65536*4)
+    if (eager && (host_base+routed_most+2)*sizeof(MoeTile)+steps*K*4+(((experts+2)&~size_t(1))+2*groups_count+2)*4>65536*4)
         throw std::runtime_error("resident MoE grouping scratch overflow");
     const char* phase_gate="res_gate_up",*phase_down="res_down";
     // Banks have one format per role. Separate the final shared-expert
@@ -901,8 +951,9 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
             if (plan.weights[e*3+role].data && !plan.weights[e*3+role].layout) resident_native=true;
     auto cuda_launch=[&](const MoeTile* list,size_t start,size_t finish,size_t group,bool native,const unsigned* built=nullptr) {
         if (finish<=start) return;
-        const dim3 gate_grid(10,unsigned(finish-start),moe_block_m/moe_cuda_m);
-        const dim3 down_grid(20,unsigned(finish-start),moe_block_m/moe_cuda_m);
+        // (a tile's 64 product columns, its 128 output columns: Qwen3.8 10 and 20 of them)
+        const dim3 gate_grid(unsigned(F/64),unsigned(finish-start),moe_block_m/moe_cuda_m);
+        const dim3 down_grid(unsigned(H/128),unsigned(finish-start),moe_block_m/moe_cuda_m);
         // Each format with a compiled decode has its own kernel (moe_cuda_mode): a switch on the kind for every
         // sixteen weights made the generic kernel's prefill about ten times the RDNA4 kernels' a routed row.
         const int gate_kind=plan.weights[group*3].kind, up_kind=plan.weights[group*3+1].kind;
@@ -910,9 +961,9 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
         if (d.prompt_q8 && group==0 && gate_kind==up_kind && moe_q8_gate_kind(gate_kind) && moe_q8_down_kind(down_kind)) {
             q8_inputs();
             auto* rows=reinterpret_cast<uint8_t*>(product);
-            const dim3 gate_tiles(10,unsigned(finish-start)), down_tiles(20,unsigned(finish-start));
-            #define SD_Q8_GATE(kind) case kind: moe_gate_up_q8<kind><<<gate_tiles,256,0,d.stream>>>(groups,list+start,positions,steps,q8_input,q8_scales,rows,built); break;
-            #define SD_Q8_DOWN(kind) case kind: moe_down_q8<kind><<<down_tiles,256,0,d.stream>>>(groups,list+start,positions,rows,outputs,built); break;
+            const dim3 gate_tiles(unsigned(F/64),unsigned(finish-start)), down_tiles(unsigned(H/128),unsigned(finish-start));
+            #define SD_Q8_GATE(kind) case kind: moe_gate_up_q8<M,kind><<<gate_tiles,256,0,d.stream>>>(groups,list+start,positions,steps,q8_input,q8_scales,rows,built); break;
+            #define SD_Q8_DOWN(kind) case kind: moe_down_q8<M,kind><<<down_tiles,256,0,d.stream>>>(groups,list+start,positions,rows,outputs,built); break;
             switch (gate_kind) { SD_Q8_GATE(16) SD_Q8_GATE(17) SD_Q8_GATE(18) SD_Q8_GATE(21) SD_Q8_GATE(22) }
             phase(d,phase_gate);
             switch (down_kind) { SD_Q8_DOWN(16) SD_Q8_DOWN(17) SD_Q8_DOWN(18) SD_Q8_DOWN(20) SD_Q8_DOWN(21) SD_Q8_DOWN(22) SD_Q8_DOWN(23) SD_Q8_DOWN(42) }
@@ -922,28 +973,29 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
             check(hipGetLastError());
             return;
         }
-        const int gate_mode=gate_kind==up_kind ? moe_cuda_gate_mode(gate_kind) : 0, down_mode=moe_cuda_mode(down_kind);
+        // (the K-quants have a compiled decode for down as for gate and up: a routed down of Q5_K or Q6_K, Qwen4's UD-Q4_K_XL)
+        const int gate_mode=gate_kind==up_kind ? moe_cuda_gate_mode(gate_kind) : 0, down_mode=moe_cuda_gate_mode(down_kind);
         if (d.moe_pipe<0) { const char* mode=std::getenv("STRAYDOG_MOE_PIPE"); d.moe_pipe=d.mma_f16 && !(mode && std::string(mode)=="0") ? 1 : 0; }
         const bool pipe=d.moe_pipe==1;
         const int gate_only=moe_cuda_gate_mode(gate_kind), up_only=moe_cuda_gate_mode(up_kind);
-        const dim3 gate_generic(10,unsigned(finish-start)), down_generic(20,unsigned(finish-start));
+        const dim3 gate_generic(unsigned(F/64),unsigned(finish-start)), down_generic(unsigned(H/128),unsigned(finish-start));
         // (the staging kernel only for the formats that have it, and only where a group can be native: any other launch is the one kernel)
         #define SD_CUDA_STAGED(mode) (mode==18 || mode==21 || mode==22)
         #define SD_CUDA_GATE(mode) case mode: \
-            if (native && SD_CUDA_STAGED(mode)) moe_gate_up_mma<mode,mode,true,SD_CUDA_STAGED(mode)><<<mode==42 ? gate_grid : gate_generic,256,0,d.stream>>>( \
+            if (native && SD_CUDA_STAGED(mode)) moe_gate_up_mma<M,mode,mode,true,SD_CUDA_STAGED(mode)><<<mode==42 ? gate_grid : gate_generic,256,0,d.stream>>>( \
                 groups,list+start,positions,steps,half_input,product,built); \
-            else if (pipe && mode!=42) moe_gate_up_pipe<mode,mode,true><<<gate_generic,256,0,d.stream>>>( \
+            else if (pipe && mode!=42) moe_gate_up_pipe<M,mode,mode,true><<<gate_generic,256,0,d.stream>>>( \
                 groups,list+start,positions,steps,half_input,product,built); \
-            else moe_gate_up_mma<mode,mode,true,false><<<mode==42 ? gate_grid : gate_generic,256,0,d.stream>>>( \
+            else moe_gate_up_mma<M,mode,mode,true,false><<<mode==42 ? gate_grid : gate_generic,256,0,d.stream>>>( \
                 groups,list+start,positions,steps,half_input,product,built); break;
         #define SD_CUDA_DOWN(mode) case mode: \
-            if (pipe && mode!=42) moe_down_pipe<mode><<<down_generic,256,0,d.stream>>>(groups,list+start,positions,product,outputs,built); \
-            else moe_down_mma<mode><<<mode==42 ? down_grid : down_generic,256,0,d.stream>>>(groups,list+start,positions,product,outputs,built); break;
+            if (pipe && mode!=42) moe_down_pipe<M,mode><<<down_generic,256,0,d.stream>>>(groups,list+start,positions,product,outputs,built); \
+            else moe_down_mma<M,mode><<<mode==42 ? down_grid : down_generic,256,0,d.stream>>>(groups,list+start,positions,product,outputs,built); break;
         // (a shared expert's gate and up of two formats, each one with a compiled decode: the pair's kernel; any other pair the generic)
         bool paired=false;
         #define SD_CUDA_PAIR(g,u) if (!paired && gate_only==g && up_only==u) { paired=true; \
-            if (pipe) moe_gate_up_pipe<g,u,true><<<gate_generic,256,0,d.stream>>>(groups,list+start,positions,steps,half_input,product,built); \
-            else moe_gate_up_mma<g,u,true><<<gate_generic,256,0,d.stream>>>(groups,list+start,positions,steps,half_input,product,built); }
+            if (pipe) moe_gate_up_pipe<M,g,u,true><<<gate_generic,256,0,d.stream>>>(groups,list+start,positions,steps,half_input,product,built); \
+            else moe_gate_up_mma<M,g,u,true><<<gate_generic,256,0,d.stream>>>(groups,list+start,positions,steps,half_input,product,built); }
         #define SD_CUDA_PAIRS(g) SD_CUDA_PAIR(g,12) SD_CUDA_PAIR(g,13) SD_CUDA_PAIR(g,14) SD_CUDA_PAIR(g,23)
         if (gate_kind!=up_kind && gate_only && up_only) { SD_CUDA_PAIRS(12) SD_CUDA_PAIRS(13) SD_CUDA_PAIRS(14) SD_CUDA_PAIRS(23) }
         #undef SD_CUDA_PAIRS
@@ -952,7 +1004,7 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
         #define SD_CUDA_GATE_MODES(X) SD_CUDA_MODES(X) X(12) X(13) X(14)
         if (!paired) switch (gate_mode) { SD_CUDA_GATE_MODES(SD_CUDA_GATE) }
         phase(d,group==0 ? phase_gate : "shared_gate_up");
-        switch (down_mode) { SD_CUDA_MODES(SD_CUDA_DOWN) }
+        switch (down_mode) { SD_CUDA_GATE_MODES(SD_CUDA_DOWN) }
         phase(d,group==0 ? phase_down : "shared_down");
         #undef SD_CUDA_GATE_MODES
         #undef SD_CUDA_MODES
@@ -966,8 +1018,8 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
         moe_device_tiles_cuda<<<1,moe_tile_threads_cuda,0,d.stream>>>(groups,groups_count,counts,firsts,tiles+shared_tiles,built_count,experts);
         moe_shared_tiles<<<unsigned((shared_tiles+255)/256),256,0,d.stream>>>(tiles,experts,steps);
         moe_set_groups<<<unsigned((groups_count+255)/256),256,0,d.stream>>>(groups,groups_count,firsts);
-        resident_scatter<<<unsigned((routes+255)/256),256,0,d.stream>>>(groups,cursors,selected,steps,experts,positions);
-        moe_input_half<<<unsigned((steps*2560+1023)/1024),256,0,d.stream>>>(steps*2560,input,half_input);
+        resident_scatter<M><<<unsigned((routes+255)/256),256,0,d.stream>>>(groups,cursors,selected,steps,experts,positions);
+        moe_input_half<<<unsigned((steps*H+1023)/1024),256,0,d.stream>>>(steps*H,input,half_input);
         cuda_launch(tiles+shared_tiles,0,routed_most,0,resident_native,built_count);
         cuda_launch(tiles,0,shared_tiles,experts,true);
     }
@@ -993,14 +1045,14 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
         auto* tile_count=reinterpret_cast<unsigned*>(tiles+max_tiles);
         moe_device_tiles<<<1,moe_tile_threads,0,d.stream>>>(groups,groups_count,counts,firsts,tiles,tile_count);
         moe_set_groups<<<unsigned((groups_count+255)/256),256,0,d.stream>>>(groups,groups_count,firsts);
-        resident_scatter<<<unsigned((routes+255)/256),256,0,d.stream>>>(groups,cursors,selected,steps,experts,positions);
+        resident_scatter<M><<<unsigned((routes+255)/256),256,0,d.stream>>>(groups,cursors,selected,steps,experts,positions);
         // (a layer part's half of the shared expert runs beside the grouped experts: qwen_parts.hpp)
         const unsigned shared=plan.weights[experts*3].data && !plan.batch_table ? unsigned((steps+moe_block_m-1)/moe_block_m) : 0;
-        // FP16 products (routes*1280 bytes), then the FP16 token inputs (steps*5120), within the gate/up scratch.
+        // FP16 products (routes * ffn halves), then the FP16 token inputs (steps * hidden), within the gate/up scratch.
         auto* product=reinterpret_cast<_Float16*>(scratch);
-        auto* half_input=product+routes*640;
-        moe_input_half<<<unsigned((steps*2560+1023)/1024),256,0,d.stream>>>(steps*2560,input,half_input);
-        moe_expert_launch<2560,640,10,true>(d.stream,moe_kinds(plan,0),moe_kinds(plan,experts),groups,tiles,positions,steps,resident_shape,half_input,
+        auto* half_input=product+routes*F;
+        moe_input_half<<<unsigned((steps*H+1023)/1024),256,0,d.stream>>>(steps*H,input,half_input);
+        moe_expert_launch<H,F,K,true>(d.stream,moe_kinds(plan,0),moe_kinds(plan,experts),groups,tiles,positions,steps,resident_shape<M>,half_input,
                           product,outputs,tile_count,unsigned(max_tiles),shared);
         check(hipGetLastError());
         if (banked) {
@@ -1032,8 +1084,8 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
         ++d.phase_host_layers;
     }
     const size_t tail=plan.hybrid ? std::min(steps,hybrid_prompt_tail) : 0;
-    std::vector<int32_t> host_tail(tail*10);
-    if (tail) read_back(host_tail.data(),selected+(steps-tail)*10,tail*10*4);
+    std::vector<int32_t> host_tail(tail*K);
+    if (tail) read_back(host_tail.data(),selected+(steps-tail)*K,tail*K*4);
     std::vector<uint32_t> host_firsts(groups_count);
     std::vector<size_t> missing, prestaged;
     std::vector<bool> absent(groups_count,false);
@@ -1042,7 +1094,7 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
     if (plan.batch_table) absent[experts]=true;
     std::vector<size_t> on_cpu;
     if (plan.hybrid) {
-        hybrid_observe_batch(plan,host_counts.data(),steps,host_tail.data(),tail);
+        hybrid_observe_batch(plan,host_counts.data(),steps,host_tail.data(),tail,K);
         plan.last_routed.resize(experts);
         for (size_t expert=0;expert<experts;++expert) plan.last_routed[expert]=host_counts[expert]>0;
         for (size_t expert=0;expert<experts;++expert)
@@ -1065,30 +1117,30 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
     float* cpu_rows=nullptr;
     float* cpu_results=nullptr;
     if (!on_cpu.empty()) {
-        std::vector<int32_t> chosen(steps*10);
-        read_back(chosen.data(),selected,steps*10*4);
+        std::vector<int32_t> chosen(steps*K);
+        read_back(chosen.data(),selected,steps*K*4);
         std::vector<std::vector<int32_t>> by_expert(experts);
         std::vector<bool> taken(experts,false);
         for (size_t expert : on_cpu) taken[expert]=true;
-        for (size_t route=0;route<steps*10;++route)
+        for (size_t route=0;route<steps*K;++route)
             if (taken[size_t(chosen[route])]) by_expert[size_t(chosen[route])].push_back(int32_t(route));
         for (size_t expert : on_cpu) {
             cpu_routes.insert(cpu_routes.end(),by_expert[expert].begin(),by_expert[expert].end());
             cpu_experts.insert(cpu_experts.end(),by_expert[expert].size(),uint32_t(expert));
         }
         const size_t n=cpu_routes.size();
-        cpu_rows=prompt_host(d,steps*2560+n*2561);
+        cpu_rows=prompt_host(d,steps*H+n*(H+1));
         if (cpu_rows) {
-            cpu_results=cpu_rows+steps*2560;
-            std::memcpy(cpu_results+n*2560,cpu_routes.data(),n*4);
+            cpu_results=cpu_rows+steps*H;
+            std::memcpy(cpu_results+n*H,cpu_routes.data(),n*4);
 #if defined(__HIPCC__)
-            check(hipMemcpyAsync(cpu_rows,input,steps*2560*4,hipMemcpyDeviceToHost,d.stream));
+            check(hipMemcpyAsync(cpu_rows,input,steps*H*4,hipMemcpyDeviceToHost,d.stream));
             check(hipEventRecord(d.prompt_rows,d.stream));
 #else
             // (the rows are final: the counts' download above waited for the work that made them. Their copy on a stream of its own leaves the
             // GEMMs, which are queued on the device's stream next, to start at once: a wide batch's rows are 42 MB, 2 ms of the bus)
             if (!d.rows_stream) check(hipStreamCreate(&d.rows_stream));
-            check(hipMemcpyAsync(cpu_rows,input,steps*2560*4,hipMemcpyDeviceToHost,d.rows_stream));
+            check(hipMemcpyAsync(cpu_rows,input,steps*H*4,hipMemcpyDeviceToHost,d.rows_stream));
             check(hipEventRecord(d.prompt_rows,d.rows_stream));
 #endif
         } else {
@@ -1129,20 +1181,20 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
     upload(d,firsts,host_firsts.data(),groups_count*4);
     if (!host_tiles.empty()) upload(d,tiles,host_tiles.data(),host_tiles.size()*sizeof(MoeTile));
     moe_set_groups<<<unsigned((groups_count+255)/256),256,0,d.stream>>>(groups,groups_count,firsts);
-    resident_scatter<<<unsigned((routes+255)/256),256,0,d.stream>>>(groups,cursors,selected,steps,experts,positions);
+    resident_scatter<M><<<unsigned((routes+255)/256),256,0,d.stream>>>(groups,cursors,selected,steps,experts,positions);
     auto* product=reinterpret_cast<_Float16*>(scratch);
-    // FP16 product uses routes*1280 bytes, then the converted token inputs use
-    // steps*5120. Both fit before outputs (routes*7680 bytes from scratch).
-    auto* half_input=product+routes*640;
-    moe_input_half<<<unsigned((steps*2560+1023)/1024),256,0,d.stream>>>(steps*2560,input,half_input);
+    // FP16 product uses routes * ffn halves, then the converted token inputs steps * hidden halves: both fit before the outputs
+    // (Qwen3.8: routes*1280 and steps*5120 bytes, of routes*7680 from scratch).
+    auto* half_input=product+routes*F;
+    moe_input_half<<<unsigned((steps*H+1023)/1024),256,0,d.stream>>>(steps*H,input,half_input);
 #else
     if (host_tiles.size()>(eager ? routed_most : max_tiles)) throw std::runtime_error("inconsistent Straydog expert grouping");
     if (!host_tiles.empty()) upload(d,tiles+host_base,host_tiles.data(),host_tiles.size()*sizeof(MoeTile));
     if (!eager) {
         upload(d,firsts,host_firsts.data(),groups_count*4);
         moe_set_groups<<<unsigned((groups_count+255)/256),256,0,d.stream>>>(groups,groups_count,firsts);
-        resident_scatter<<<unsigned((routes+255)/256),256,0,d.stream>>>(groups,cursors,selected,steps,experts,positions);
-        moe_input_half<<<unsigned((steps*2560+1023)/1024),256,0,d.stream>>>(steps*2560,input,half_input);
+        resident_scatter<M><<<unsigned((routes+255)/256),256,0,d.stream>>>(groups,cursors,selected,steps,experts,positions);
+        moe_input_half<<<unsigned((steps*H+1023)/1024),256,0,d.stream>>>(steps*H,input,half_input);
     }
 #endif
     phase(d,"moe_hostgap");
@@ -1161,7 +1213,7 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
         // The resident list ends with the shared expert's tiles.
         const unsigned shared=begin==0 && end==resident_tiles && !absent[experts] ?
             unsigned((host_counts[experts]+moe_block_m-1)/moe_block_m) : 0;
-        moe_expert_launch<2560,640,10,true>(d.stream,moe_kinds(plan,0),moe_kinds(plan,experts),groups,tiles+begin,positions,steps,resident_shape,half_input,
+        moe_expert_launch<H,F,K,true>(d.stream,moe_kinds(plan,0),moe_kinds(plan,experts),groups,tiles+begin,positions,steps,resident_shape<M>,half_input,
                           product,outputs,nullptr,unsigned(end-begin),shared);
 #else
         if (begin==0 && end==resident_tiles) {
@@ -1205,11 +1257,11 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
             gate[i]=expert_host(plan,0,expert);
             up[i]=expert_host(plan,1,expert);
             down[i]=expert_host(plan,2,expert);
-            xs[i]=cpu_rows+size_t(cpu_routes[i])/10*2560;
-            outs[i]=cpu_results+i*2560;
+            xs[i]=cpu_rows+size_t(cpu_routes[i])/K*H;
+            outs[i]=cpu_results+i*H;
         }
         const int kinds[3]={plan.weights[0].kind,plan.weights[1].kind,plan.weights[2].kind};
-        if (sd_cpu_experts_run_prompt(d.cpu,kinds,uint32_t(n),counts.data(),gate.data(),up.data(),down.data(),weights.data(),2560,640,
+        if (sd_cpu_experts_run_prompt(d.cpu,kinds,uint32_t(n),counts.data(),gate.data(),up.data(),down.data(),weights.data(),H,F,
                                     xs.data(),outs.data()))
             throw std::runtime_error(std::string("Straydog CPU experts: ")+sd_cpu_error());
         const auto done=std::chrono::steady_clock::now();
@@ -1218,14 +1270,14 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
         compute_ns=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(done-computing).count());
         d.prompt_cpu_routes+=n;
         // (the scratch before the outputs, the GPU's GEMMs done with it: a staged row and its route each)
-        const size_t room=size_t(outputs-scratch)/(2560+1);
-        const auto* routes_host=reinterpret_cast<const int32_t*>(cpu_results+n*2560);
+        const size_t room=size_t(outputs-scratch)/(H+1);
+        const auto* routes_host=reinterpret_cast<const int32_t*>(cpu_results+n*H);
         for (size_t at=0;at<n;at+=room) {
             const size_t part=std::min(room,n-at);
-            auto* staged_routes=reinterpret_cast<int32_t*>(scratch+part*2560);
-            check(hipMemcpyAsync(scratch,cpu_results+at*2560,part*2560*4,hipMemcpyHostToDevice,d.stream));
+            auto* staged_routes=reinterpret_cast<int32_t*>(scratch+part*H);
+            check(hipMemcpyAsync(scratch,cpu_results+at*H,part*H*4,hipMemcpyHostToDevice,d.stream));
             check(hipMemcpyAsync(staged_routes,routes_host+at,part*4,hipMemcpyHostToDevice,d.stream));
-            prompt_cpu_scatter<<<unsigned(part),256,0,d.stream>>>(scratch,staged_routes,outputs);
+            prompt_cpu_scatter<M><<<unsigned(part),256,0,d.stream>>>(scratch,staged_routes,outputs);
             check(hipGetLastError());
         }
         phase(d,"moe_cpu_scatter");
@@ -1271,45 +1323,56 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
 #endif
 }
 
-// moe_combine for per-token blocks of 11 expert outputs (10 routed, then shared).
+// moe_combine for per-token blocks of M::top_k + 1 expert outputs (the routed ones, then shared).
 // moe_combine_blocks followed by the decoder residual update: token t adds
-// mixed[t*stride + 2560 + s] times its combined row to stream s of hidden row t.
+// mixed[t*stride + hidden + s] times its combined row to stream s of hidden row t (4 x hidden).
+template<class M>
 __global__ void moe_combine_residual(const float* outputs,const float* probabilities,const float* mixed,size_t stride,
                                      float* hidden) {
+    constexpr size_t K = M::top_k, H = M::hidden;
     const size_t index=size_t(blockIdx.x)*256+threadIdx.x,token=blockIdx.y;
-    if (index>=10240) return;
-    const size_t col=index%2560;
+    if (index>=4*H) return;
+    const size_t col=index%H;
     float sum=0;
-    for (size_t expert=0;expert<10;++expert)
-        sum+=probabilities[token*11+expert]*outputs[(token*11+expert)*2560+col];
-    const float combined=sum+probabilities[token*11+10]*outputs[(token*11+10)*2560+col];
-    hidden[token*10240+index]+=mixed[token*stride+2560+index/2560]*combined;
+    for (size_t expert=0;expert<K;++expert)
+        sum+=probabilities[token*(K+1)+expert]*outputs[(token*(K+1)+expert)*H+col];
+    const float combined=sum+probabilities[token*(K+1)+K]*outputs[(token*(K+1)+K)*H+col];
+    hidden[token*4*H+index]+=mixed[token*stride+H+index/H]*combined;
 }
-// Up to eight decode tokens (HyperConnection rows input_stride apart: 2560 inputs
+// Up to eight decode tokens (HyperConnection rows input_stride apart: hidden inputs
 // then the four stream mixes) with the one-token arithmetic: every kernel takes
 // all tokens, the expert GEMVs per token, and the result is added to hidden rows.
+// The tokens' workspace: the gate and up rows (2 x ffn a route), the products (ffn a route), the outputs (hidden a route),
+// the probabilities (top_k + 1 a token), the routes' places and the top_k a token.
+template<class M>
 TokenMoe token_moe(Device& d,void* handle,size_t tokens) {
+    constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
     auto found=d.resident.find(handle);
     if (found==d.resident.end() || !tokens || tokens>size_t(gemv_wide_vectors) || tokens>found->second->capacity || found->second->hybrid)
         throw std::runtime_error("invalid resident MoE token batch");
     ResidentMoe& plan=*found->second;
-    const size_t routes=tokens*11;
-    float* outputs=plan.workspace+routes*1280+routes*640; float* probabilities=outputs+routes*2560;
+    const size_t routes=tokens*(K+1);
+    float* outputs=plan.workspace+routes*2*F+routes*F; float* probabilities=outputs+routes*H;
     return {&plan,static_cast<MoeGroup*>(plan.table),outputs,probabilities,
-            reinterpret_cast<int32_t*>(probabilities+tokens*11)+routes};
+            reinterpret_cast<int32_t*>(probabilities+tokens*(K+1))+routes};
+}
+TokenMoe token_moe(Device& d,void* handle,size_t tokens) {
+    return with_qwen_model(d.qwen_model,[&](auto m) { return token_moe<decltype(m)>(d,handle,tokens); });
 }
 // Route the tokens and evaluate every route whose expert this device holds.
+template<class M>
 void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float* input,size_t input_stride) {
+    constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
     const ResidentMoe& plan=*moe.plan;
-    const size_t experts=plan.experts,routes=tokens*11;
+    const size_t experts=plan.experts,routes=tokens*(K+1);
     Matrix projections[2]={plan.weights[(experts+1)*3],plan.weights[(experts+1)*3+1]};
     projections[1].output_offset=experts;   // each token: router scores then mix
-    float* gate_up=plan.workspace; float* product=gate_up+routes*1280;
+    float* gate_up=plan.workspace; float* product=gate_up+routes*2*F;
     // Layers in parts (qwen_parts.hpp): the shared expert's half, gate and up, runs in the router's launch (the same row read;
     // one launch a layer less), the scores after the decode workspace with the gate and up rows' stride.
-    const size_t room=tokens<=4 ? 4 : size_t(gemv_wide_vectors), scores=room*11*4480+512;
+    const size_t room=tokens<=4 ? 4 : size_t(gemv_wide_vectors), scores=room*(K+1)*(2*F+F+H)+512;
     const auto scratch=d.allocations.find(plan.workspace);
-    const bool together=d.qwen_parts==2 && plan.shared && plan.half[0].data && scratch!=d.allocations.end() && scratch->second/4>=scores+room*11*1280;
+    const bool together=d.qwen_parts==2 && plan.shared && plan.half[0].data && scratch!=d.allocations.end() && scratch->second/4>=scores+room*(K+1)*2*F;
     const int routed=plan.weights[0].kind;
     const unsigned lanes=together && plan.weights[1].kind==routed && routed!=14 && !plan.mapped[0] && d.q8_wide && d.rdna4 ?
         resident_lanes(plan.weights,0,input,4) : 0;
@@ -1320,7 +1383,7 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
 #if defined(__HIPCC__)
     bool pairs_q8 = paired && expert_pairs_q8_enabled() && d.expert_q8_scratch && tokens <= expert_q8_rows_most &&
         (routed==16 || routed==18 || routed==21 || routed==22) &&
-        plan.weights[0].rows==640 && plan.weights[0].cols==2560;
+        plan.weights[0].rows==F && plan.weights[0].cols==H;
     if (pairs_q8) {
         bool found_held = false;
         for (size_t e = 0; e < experts; ++e) {
@@ -1338,40 +1401,40 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
     if (together) {
         Matrix list[4]={projections[0],projections[1],plan.weights[experts*3],plan.weights[experts*3+1]};
         list[0].output_offset=scores; list[1].output_offset=scores+experts;
-        list[2].output_offset=10*1280; list[3].output_offset=10*1280+640;
-        gemv(d,list,4,input,gate_up,tokens,input_stride,11*1280);
+        list[2].output_offset=K*2*F; list[3].output_offset=K*2*F+F;
+        gemv(d,list,4,input,gate_up,tokens,input_stride,(K+1)*2*F);
 #if defined(__HIPCC__)
-        resident_route<<<unsigned(tokens),256,0,d.stream>>>(gate_up+scores,gate_up+scores+experts,experts,moe.selected,
-                                                            moe.probabilities,11*1280,11*1280,
-                                                            q8_rows ? input : nullptr, input_stride, q8_rows);
+        resident_route<M><<<unsigned(tokens),256,0,d.stream>>>(gate_up+scores,gate_up+scores+experts,experts,moe.selected,
+                                                               moe.probabilities,(K+1)*2*F,(K+1)*2*F,
+                                                               q8_rows ? input : nullptr, input_stride, q8_rows);
 #else
-        resident_route<<<unsigned(tokens),256,0,d.stream>>>(gate_up+scores,gate_up+scores+experts,experts,moe.selected,
-                                                            moe.probabilities,11*1280,11*1280);
+        resident_route<M><<<unsigned(tokens),256,0,d.stream>>>(gate_up+scores,gate_up+scores+experts,experts,moe.selected,
+                                                               moe.probabilities,(K+1)*2*F,(K+1)*2*F);
 #endif
     } else {
         gemv(d,projections,2,input,d.output,tokens,input_stride,experts+1);
-        resident_route<<<unsigned(tokens),256,0,d.stream>>>(d.output,d.output+experts,experts,moe.selected,moe.probabilities,
-                                                            experts+1,experts+1);
+        resident_route<M><<<unsigned(tokens),256,0,d.stream>>>(d.output,d.output+experts,experts,moe.selected,moe.probabilities,
+                                                               experts+1,experts+1);
     }
     if (paired) {
         const unsigned shared_cols=unsigned(plan.weights[experts*3].rows);
 #if defined(__HIPCC__)
         if (pairs_q8) {
             const unsigned shared_blocks = (shared_cols + 255) / 256;
-            const dim3 grid(100u + shared_blocks, unsigned(tokens));
+            const dim3 grid(unsigned(K * F / 64) + shared_blocks, unsigned(tokens));
             switch (routed) {
-                case 16: resident_expert_pairs_q8<16><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
-                case 18: resident_expert_pairs_q8<18><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
-                case 21: resident_expert_pairs_q8<21><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
-                case 22: resident_expert_pairs_q8<22><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
+                case 16: resident_expert_pairs_q8<M,16><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
+                case 18: resident_expert_pairs_q8<M,18><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
+                case 21: resident_expert_pairs_q8<M,21><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
+                case 22: resident_expert_pairs_q8<M,22><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
             }
             check(hipGetLastError());
         } else
 #endif
         {
-            const unsigned per_route=unsigned((640+16/lanes-1)/(16/lanes));
-            const dim3 grid(unsigned((10*size_t(per_route)+(shared_cols+31)/32+7)/8),unsigned(tokens));
-            #define SD_EXPERT_PAIRS(format) case format: if (format==14) break; resident_expert_pairs<format><<<grid,256,0,d.stream>>>( \
+            const unsigned per_route=unsigned((F+16/lanes-1)/(16/lanes));
+            const dim3 grid(unsigned((K*size_t(per_route)+(shared_cols+31)/32+7)/8),unsigned(tokens));
+            #define SD_EXPERT_PAIRS(format) case format: if (format==14) break; resident_expert_pairs<M,format><<<grid,256,0,d.stream>>>( \
                 moe.groups,moe.selected,per_route,lanes,input,input_stride,gate_up,product,shared_cols); break;
             switch (routed) {
                 SD_EXPERT_ROUTED_FORMATS(SD_EXPERT_PAIRS)
@@ -1381,83 +1444,101 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
             check(hipGetLastError());
         }
     } else {
-        resident_expert_launch(d,plan,moe.groups,moe.selected,false,input,gate_up,tokens,input_stride,11*1280,together);
-        moe_product<<<unsigned((routes*640+255)/256),256,0,d.stream>>>(gate_up,routes,product);
+        resident_expert_launch<M>(d,plan,moe.groups,moe.selected,false,input,gate_up,tokens,input_stride,(K+1)*2*F,together);
+        moe_product<M><<<unsigned((routes*F+255)/256),256,0,d.stream>>>(gate_up,routes,product);
     }
 #if defined(__HIPCC__)
     const int down_kind = plan.weights[2].kind;
     const bool down_q8 = together && d.rdna4 && d.q8_wide && expert_down_q8_enabled() &&
         !plan.mapped[2] && (down_kind == 20 || down_kind == 42) &&
-        plan.weights[2].rows == 2560 && plan.weights[2].cols == 640 &&
-        plan.weights[experts * 3 + 2].kind == 8 && plan.weights[experts * 3 + 2].rows == 2560 &&
-        (plan.weights[experts * 3 + 2].cols == 320 || plan.weights[experts * 3 + 2].cols == 640);
+        plan.weights[2].rows == H && plan.weights[2].cols == F &&
+        plan.weights[experts * 3 + 2].kind == 8 && plan.weights[experts * 3 + 2].rows == H &&
+        (plan.weights[experts * 3 + 2].cols == F / 2 || plan.weights[experts * 3 + 2].cols == F);
     if (down_q8) {
-        const dim3 grid(220u, unsigned(tokens));
+        const dim3 grid(unsigned((K + 1) * (H / 128)), unsigned(tokens));
         if (down_kind == 20)
-            resident_expert_down_q8<20><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs);
+            resident_expert_down_q8<M,20><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs);
         else
-            resident_expert_down_q8<42><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs);
+            resident_expert_down_q8<M,42><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,experts,product,moe.outputs);
         check(hipGetLastError());
     } else
 #endif
-    resident_expert_launch(d,plan,moe.groups,moe.selected,true,product,moe.outputs,tokens,11*640,11*2560);
+    resident_expert_launch<M>(d,plan,moe.groups,moe.selected,true,product,moe.outputs,tokens,(K+1)*F,(K+1)*H);
 }
+void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float* input,size_t input_stride) {
+    with_qwen_model(d.qwen_model,[&](auto m) { moe_tokens_experts<decltype(m)>(d,moe,tokens,input,input_stride); });
+}
+template<class M>
 void resident_moe_tokens(Device& d,void* handle,size_t tokens,const float* input,size_t input_stride,float* hidden) {
-    const TokenMoe moe=token_moe(d,handle,tokens);
+    const TokenMoe moe=token_moe<M>(d,handle,tokens);
     if (moe.plan->part) throw std::runtime_error("a resident MoE part needs its peer");
-    moe_tokens_experts(d,moe,tokens,input,input_stride);
-    moe_combine_residual<<<dim3(40,unsigned(tokens)),256,0,d.stream>>>(moe.outputs,moe.probabilities,input,input_stride,hidden);
+    moe_tokens_experts<M>(d,moe,tokens,input,input_stride);
+    moe_combine_residual<M><<<dim3(unsigned(4*M::hidden/256),unsigned(tokens)),256,0,d.stream>>>(moe.outputs,moe.probabilities,input,
+                                                                                                   input_stride,hidden);
     check(hipGetLastError());
 }
 
+// A device's partial sums, a token's row of M::hidden at a row of the peer link's inbox (peer_row_floats apart).
+template<class M>
 __global__ void moe_partial(const float* outputs,const float* probabilities,const int32_t* selected,
                             const MoeGroup* groups,size_t steps,bool prefill,float* partial) {
+    constexpr size_t H = M::hidden;
     const size_t index=size_t(blockIdx.x)*256+threadIdx.x;
-    if (index>=steps*2560) return;
-    partial[index]=moe_own_partial(outputs,probabilities,selected,groups,steps,prefill,index/2560,index%2560);
+    if (index>=steps*H) return;
+    partial[(index/H)*peer_row_floats+index%H]=moe_own_partial<M>(outputs,probabilities,selected,groups,steps,prefill,index/H,index%H);
 }
 // combined = (partial of device 0 + partial of device 1) + shared; decode adds it to the
-// hidden streams (hidden != null), prefill writes it to `result`.
+// hidden streams (hidden != null, 4 x hidden a token), prefill writes it to `result` (hidden a token). The peer's partial rows are the
+// link's inbox rows (peer_row_floats apart).
+template<class M>
 __global__ void moe_combine_parts(const float* outputs,const float* probabilities,const int32_t* selected,
                                   const MoeGroup* groups,size_t steps,bool prefill,const float* peer,unsigned index,
                                   const float* mixed,size_t stride,float* hidden,float* result) {
+    constexpr size_t K = M::top_k, H = M::hidden;
     const size_t i=size_t(blockIdx.x)*256+threadIdx.x,token=blockIdx.y;
-    if (i>=(hidden ? 10240 : 2560) || token>=steps) return;
-    const size_t col=i%2560;
-    const float own=moe_own_partial(outputs,probabilities,selected,groups,steps,prefill,token,col);
-    const float other=peer[token*2560+col];
-    const float* shared=prefill ? outputs+(steps*10+token)*2560 : outputs+(token*11+10)*2560;
-    const float combined=(index==0 ? own+other : other+own)+probabilities[token*11+10]*shared[col];
-    if (hidden) hidden[token*10240+i]+=mixed[token*stride+2560+i/2560]*combined;
-    else result[token*2560+col]=combined;
+    if (i>=(hidden ? 4*H : H) || token>=steps) return;
+    const size_t col=i%H;
+    const float own=moe_own_partial<M>(outputs,probabilities,selected,groups,steps,prefill,token,col);
+    const float other=peer[token*peer_row_floats+col];
+    const float* shared=prefill ? outputs+(steps*K+token)*H : outputs+(token*(K+1)+K)*H;
+    const float combined=(index==0 ? own+other : other+own)+probabilities[token*(K+1)+K]*shared[col];
+    if (hidden) hidden[token*4*H+i]+=mixed[token*stride+H+i/H]*combined;
+    else result[token*H+col]=combined;
 }
 // The owner's MoE for up to eight decode tokens: its peer evaluates the other experts
 // (helper_moe_tokens, in the peer's graph) at the same time.
+template<class M>
 void resident_moe_tokens_parts(Device& d,void* handle,size_t tokens,const float* input,size_t input_stride,float* hidden) {
-    const TokenMoe moe=token_moe(d,handle,tokens);
+    const TokenMoe moe=token_moe<M>(d,handle,tokens);
     if (!moe.plan->part || !moe.plan->shared || !d.link.peer) throw std::runtime_error("invalid resident MoE part");
-    peer_send_rows(d,input,tokens,input_stride);
-    moe_tokens_experts(d,moe,tokens,input,input_stride);
+    peer_send_rows(d,input,tokens,M::hidden,input_stride);
+    moe_tokens_experts<M>(d,moe,tokens,input,input_stride);
     peer_receive(d);
-    moe_combine_parts<<<dim3(40,unsigned(tokens)),256,0,d.stream>>>(moe.outputs,moe.probabilities,moe.selected,moe.groups,
+    moe_combine_parts<M><<<dim3(unsigned(4*M::hidden/256),unsigned(tokens)),256,0,d.stream>>>(moe.outputs,moe.probabilities,moe.selected,moe.groups,
         tokens,false,peer_partials(d.link),d.link.index,input,input_stride,hidden,nullptr);
     check(hipGetLastError());
 }
 // A decode layer's MoE: the whole plan here, or this device's part with its peer's.
+template<class M>
 void moe_tokens(Device& d,void* handle,size_t tokens,const float* input,size_t input_stride,float* hidden) {
     auto found=d.resident.find(handle);
-    if (found!=d.resident.end() && found->second->part) resident_moe_tokens_parts(d,handle,tokens,input,input_stride,hidden);
-    else resident_moe_tokens(d,handle,tokens,input,input_stride,hidden);
+    if (found!=d.resident.end() && found->second->part) resident_moe_tokens_parts<M>(d,handle,tokens,input,input_stride,hidden);
+    else resident_moe_tokens<M>(d,handle,tokens,input,input_stride,hidden);
+}
+void moe_tokens(Device& d,void* handle,size_t tokens,const float* input,size_t input_stride,float* hidden) {
+    with_qwen_model(d.qwen_model,[&](auto m) { moe_tokens<decltype(m)>(d,handle,tokens,input,input_stride,hidden); });
 }
 // The helper's side for one layer: the owner's rows arrive in this device's inbox and its
 // partial sums go straight into the owner's.
+template<class M>
 void helper_moe_tokens(Device& h,size_t layer,size_t tokens) {
+    constexpr size_t H = M::hidden;
     auto found=h.helper_moe.find(layer);
     if (found==h.helper_moe.end() || !h.link.peer) throw std::runtime_error("no resident MoE part helps this layer");
-    const TokenMoe moe=token_moe(h,found->second,tokens);
+    const TokenMoe moe=token_moe<M>(h,found->second,tokens);
     peer_receive_rows(h);
-    moe_tokens_experts(h,moe,tokens,peer_inputs(h.link),2560);
-    moe_partial<<<unsigned((tokens*2560+255)/256),256,0,h.stream>>>(moe.outputs,moe.probabilities,moe.selected,
+    moe_tokens_experts<M>(h,moe,tokens,peer_inputs(h.link),peer_row_floats);
+    moe_partial<M><<<unsigned((tokens*H+255)/256),256,0,h.stream>>>(moe.outputs,moe.probabilities,moe.selected,
         moe.groups,tokens,false,peer_remote_partials(h.link));
     peer_signal_peer(h);
     check(hipGetLastError());
@@ -1477,8 +1558,10 @@ std::vector<void*> helper_dependencies(Device& h,size_t begin,size_t end) {
 void helper_span(Device& h,size_t begin,size_t end,size_t tokens) {
     const auto dependencies=helper_dependencies(h,begin,end);
     run_graph(h,"helper-span",dependencies.data(),dependencies.size(),(begin*64+end)*8+tokens,[&]() {
-        for (size_t layer=begin;layer<end;++layer)
-            if (h.helper_moe.count(layer)) helper_moe_tokens(h,layer,tokens);
+        with_qwen_model(h.qwen_model,[&](auto m) {
+            for (size_t layer=begin;layer<end;++layer)
+                if (h.helper_moe.count(layer)) helper_moe_tokens<decltype(m)>(h,layer,tokens);
+        });
     });
 }
 // Whether the owner runs [begin, end) with its peer helping: every layer's MoE is a part. (A layer split
@@ -1502,7 +1585,12 @@ void finish_with_helper(Device& d) {
     check(hipStreamSynchronize(d.stream)); check(hipStreamSynchronize(d.helper_stream));
     peer_settle(d);
 }
+// A batch's workspace: the gate and up rows (2 x ffn a route; a layer in parts' prompt batch and CUDA's grouped prompt experts: a front
+// of moe_compact_gate_up_row or moe_grouped_front floats a row, core.hpp's fixed strides), the products (ffn a route), the outputs (hidden
+// a route), the probabilities (top_k + 1 a row), the routes' places, the top_k a row and the grouping scratch.
+template<class M>
 StepMoe step_moe(Device& d,void* handle,size_t steps) {
+    constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
     auto found=d.resident.find(handle);
     if (found==d.resident.end() || !steps || steps>found->second->capacity)
         throw std::runtime_error("invalid resident MoE execution");
@@ -1511,7 +1599,7 @@ StepMoe step_moe(Device& d,void* handle,size_t steps) {
         throw std::runtime_error("partially resident experts need the hybrid decoder or the grouped FP16 prefill path");
     if (plan.part && steps>1 && !(d.expert_prefill && d.half_gemm))
         throw std::runtime_error("a resident MoE part needs the grouped FP16 prefill path");
-    const size_t experts=plan.experts,routes=steps*11;
+    const size_t experts=plan.experts,routes=steps*(K+1);
     StepMoe moe{};
     moe.plan=&plan; moe.groups=static_cast<MoeGroup*>(plan.batch_table ? plan.batch_table : plan.table);
     // (a layer in parts' prompt batch: the grouped FP16 path's halves in a gate and up scratch of 4800 floats a row, and no F32 product rows)
@@ -1523,17 +1611,18 @@ StepMoe step_moe(Device& d,void* handle,size_t steps) {
 #else
     const bool grouped=false;
 #endif
+    static_assert(((K+1)*F+H)/2<=moe_compact_gate_up_row, "a layer part's FP16 products and inputs fit its row of the gate and up scratch");
     moe.gate_up=plan.workspace;
-    float* product=moe.gate_up+(compact ? steps*moe_compact_gate_up_row : grouped ? steps*moe_grouped_front : routes*1280);
-    moe.outputs=compact || grouped ? product : product+routes*640; moe.probabilities=moe.outputs+routes*2560;
-    moe.positions=reinterpret_cast<int32_t*>(moe.probabilities+steps*11);
+    float* product=moe.gate_up+(compact ? steps*moe_compact_gate_up_row : grouped ? steps*moe_grouped_front : routes*2*F);
+    moe.outputs=compact || grouped ? product : product+routes*F; moe.probabilities=moe.outputs+routes*H;
+    moe.positions=reinterpret_cast<int32_t*>(moe.probabilities+steps*(K+1));
     moe.selected=moe.positions+routes;
-    moe.cursors=reinterpret_cast<unsigned*>(moe.selected+steps*10);
+    moe.cursors=reinterpret_cast<unsigned*>(moe.selected+steps*K);
     moe.total=moe.cursors+((experts+2)&~size_t(1));
     moe.tiles=reinterpret_cast<MoeTile*>(moe.total+2);
     moe.max_tiles=(routes+15)/16+experts+1;
-    if (steps*10*4+((experts+2)&~size_t(1))*4+8+2*moe.max_tiles*sizeof(MoeTile)>65536*4 ||
-        steps*2560>d.input_capacity || steps*2560>d.output_capacity)
+    if (steps*K*4+((experts+2)&~size_t(1))*4+8+2*moe.max_tiles*sizeof(MoeTile)>65536*4 ||
+        steps*H>d.input_capacity || steps*H>d.output_capacity)
         throw std::runtime_error("resident MoE scratch overflow");
     // (the layout's end within the plan's allocation: a workspace sized for the grouped rows does not hold the F32 layout's)
     const auto held=d.allocations.find(plan.workspace);
@@ -1541,8 +1630,12 @@ StepMoe step_moe(Device& d,void* handle,size_t steps) {
         throw std::runtime_error("resident MoE workspace too small for the batch's layout");
     return moe;
 }
+StepMoe step_moe(Device& d,void* handle,size_t steps) {
+    return with_qwen_model(d.qwen_model,[&](auto m) { return step_moe<decltype(m)>(d,handle,steps); });
+}
 // Route `steps` rows and evaluate every route whose expert this device holds.
-// The routing of `steps` rows: router, mix and the top ten into moe.selected and moe.probabilities.
+// The routing of `steps` rows: router, mix and the top_k into moe.selected and moe.probabilities.
+template<class M>
 void moe_steps_route(Device& d,const StepMoe& moe,size_t steps,const float* source) {
     const ResidentMoe& plan=*moe.plan;
     const size_t experts=plan.experts;
@@ -1554,57 +1647,70 @@ void moe_steps_route(Device& d,const StepMoe& moe,size_t steps,const float* sour
         gemv(d,projections,2,source,d.output);
     } else {
         hc_project(d,router,steps,source,d.output,descriptors);
-        resident_mix<<<unsigned(steps),256,0,d.stream>>>(mix,source,d.output+steps*experts);
+        resident_mix<M><<<unsigned(steps),256,0,d.stream>>>(mix,source,d.output+steps*experts);
     }
-    resident_route<<<unsigned(steps),256,0,d.stream>>>(d.output,d.output+steps*experts,experts,moe.selected,moe.probabilities);
+    resident_route<M><<<unsigned(steps),256,0,d.stream>>>(d.output,d.output+steps*experts,experts,moe.selected,moe.probabilities);
     phase(d,"moe_router");
+}
+void moe_steps_route(Device& d,const StepMoe& moe,size_t steps,const float* source) {
+    with_qwen_model(d.qwen_model,[&](auto m) { moe_steps_route<decltype(m)>(d,moe,steps,source); });
 }
 // Every routed row whose expert this device holds, from moe.selected. Only the plan's own
 // workspace and table: a helper stream can run it beside the device's other work.
+template<class M>
 void moe_steps_compute(Device& d,const StepMoe& moe,size_t steps,const float* source) {
+    constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
     const ResidentMoe& plan=*moe.plan;
-    const size_t experts=plan.experts,routes=steps*11,max_tiles=moe.max_tiles;
-    float* gate_up=moe.gate_up; float* product=gate_up+routes*1280; float* outputs=moe.outputs;
+    const size_t experts=plan.experts,routes=steps*(K+1),max_tiles=moe.max_tiles;
+    float* gate_up=moe.gate_up; float* product=gate_up+routes*2*F; float* outputs=moe.outputs;
     MoeGroup* groups=moe.groups; MoeTile* tiles=moe.tiles; unsigned* total=moe.total;
+    // (the grouped GEMMs' tiles: 64 columns of a gate or up row, of a down row)
+    const unsigned gate_columns=unsigned(F/64), down_columns=unsigned(H/64);
     if (steps==1) {
-        resident_expert_launch(d,plan,groups,moe.selected,false,source,gate_up);
-        moe_product<<<unsigned((routes*640+255)/256),256,0,d.stream>>>(gate_up,routes,product);
-        resident_expert_launch(d,plan,groups,moe.selected,true,product,outputs);
+        resident_expert_launch<M>(d,plan,groups,moe.selected,false,source,gate_up);
+        moe_product<M><<<unsigned((routes*F+255)/256),256,0,d.stream>>>(gate_up,routes,product);
+        resident_expert_launch<M>(d,plan,groups,moe.selected,true,product,outputs);
     } else if (d.expert_prefill && d.half_gemm) {
-        grouped_expert_prefill(d,*moe.plan,groups,experts,steps,moe.selected,moe.positions,moe.cursors,source,gate_up,outputs);
+        grouped_expert_prefill<M>(d,*moe.plan,groups,experts,steps,moe.selected,moe.positions,moe.cursors,source,gate_up,outputs);
     } else {
         resident_clear<<<unsigned((experts+256)/256),256,0,d.stream>>>(groups,moe.cursors,experts+1);
-        resident_histogram<<<unsigned((routes+255)/256),256,0,d.stream>>>(groups,moe.selected,steps,experts);
+        resident_histogram<M><<<unsigned((routes+255)/256),256,0,d.stream>>>(groups,moe.selected,steps,experts);
         resident_prefix<<<1,1,0,d.stream>>>(groups,experts+1,d.half_gemm,d.gemm_min_batch,tiles,max_tiles,d.rdna4,total);
-        resident_scatter<<<unsigned((routes+255)/256),256,0,d.stream>>>(groups,moe.cursors,moe.selected,steps,experts,moe.positions);
+        resident_scatter<M><<<unsigned((routes+255)/256),256,0,d.stream>>>(groups,moe.cursors,moe.selected,steps,experts,moe.positions);
         if (d.rdna4 && d.half_gemm) {
-            grouped_moe_wmma<16,true><<<dim3(10,unsigned(max_tiles),2),128,0,d.stream>>>(groups,tiles,moe.positions,steps,false,source,gate_up,total,2);
-            grouped_moe_wmma<32,true><<<dim3(10,unsigned(max_tiles),2),256,0,d.stream>>>(groups,tiles,moe.positions,steps,false,source,gate_up,total);
+            grouped_moe_wmma<M,16,true><<<dim3(gate_columns,unsigned(max_tiles),2),128,0,d.stream>>>(groups,tiles,moe.positions,steps,false,source,gate_up,total,2);
+            grouped_moe_wmma<M,32,true><<<dim3(gate_columns,unsigned(max_tiles),2),256,0,d.stream>>>(groups,tiles,moe.positions,steps,false,source,gate_up,total);
         }
-        grouped_moe<true><<<dim3(10,unsigned(max_tiles),2),256,0,d.stream>>>(groups,tiles+max_tiles,moe.positions,steps,false,source,gate_up,total+1);
-        moe_product<<<unsigned((routes*640+255)/256),256,0,d.stream>>>(gate_up,routes,product);
+        grouped_moe<M,true><<<dim3(gate_columns,unsigned(max_tiles),2),256,0,d.stream>>>(groups,tiles+max_tiles,moe.positions,steps,false,source,gate_up,total+1);
+        moe_product<M><<<unsigned((routes*F+255)/256),256,0,d.stream>>>(gate_up,routes,product);
         if (d.rdna4 && d.half_gemm) {
-            grouped_moe_wmma<16><<<dim3(40,unsigned(max_tiles),1),128,0,d.stream>>>(groups,tiles,moe.positions,steps,true,product,outputs,total,2);
-            grouped_moe_wmma<32><<<dim3(40,unsigned(max_tiles),1),256,0,d.stream>>>(groups,tiles,moe.positions,steps,true,product,outputs,total);
+            grouped_moe_wmma<M,16><<<dim3(down_columns,unsigned(max_tiles),1),128,0,d.stream>>>(groups,tiles,moe.positions,steps,true,product,outputs,total,2);
+            grouped_moe_wmma<M,32><<<dim3(down_columns,unsigned(max_tiles),1),256,0,d.stream>>>(groups,tiles,moe.positions,steps,true,product,outputs,total);
         }
-        grouped_moe<<<dim3(40,unsigned(max_tiles),1),256,0,d.stream>>>(groups,tiles+max_tiles,moe.positions,steps,true,product,outputs,total+1);
+        grouped_moe<M><<<dim3(down_columns,unsigned(max_tiles),1),256,0,d.stream>>>(groups,tiles+max_tiles,moe.positions,steps,true,product,outputs,total+1);
     }
 }
-void moe_steps_experts(Device& d,const StepMoe& moe,size_t steps,const float* source) {
-    moe_steps_route(d,moe,steps,source);
-    moe_steps_compute(d,moe,steps,source);
+void moe_steps_compute(Device& d,const StepMoe& moe,size_t steps,const float* source) {
+    with_qwen_model(d.qwen_model,[&](auto m) { moe_steps_compute<decltype(m)>(d,moe,steps,source); });
 }
+template<class M>
+void moe_steps_experts(Device& d,const StepMoe& moe,size_t steps,const float* source) {
+    moe_steps_route<M>(d,moe,steps,source);
+    moe_steps_compute<M>(d,moe,steps,source);
+}
+template<class M>
 void resident_moe(Device& d,void* handle,size_t steps,const float* input,float* output,bool device_io) {
+    constexpr size_t H = M::hidden;
     if (!input || !output) throw std::runtime_error("invalid resident MoE execution");
-    const StepMoe moe=step_moe(d,handle,steps);
+    const StepMoe moe=step_moe<M>(d,handle,steps);
     if (moe.plan->part) throw std::runtime_error("a resident MoE part needs its peer");
     // Device-resident inputs are read in place and results written straight to the caller.
     const float* source=input;
-    if (!device_io) { upload(d,d.input,input,steps*2560*4); source=d.input; }
+    if (!device_io) { upload(d,d.input,input,steps*H*4); source=d.input; }
     float* result=device_io ? output : d.output;
     auto submit=[&]() {
-        moe_steps_experts(d,moe,steps,source);
-        moe_combine<<<unsigned((steps*2560+255)/256),256,0,d.stream>>>(moe.outputs,moe.probabilities,steps,result);
+        moe_steps_experts<M>(d,moe,steps,source);
+        moe_combine<M><<<unsigned((steps*H+255)/256),256,0,d.stream>>>(moe.outputs,moe.probabilities,steps,result);
         check(hipGetLastError());
     };
     std::vector<void*> dependencies=moe.plan->dependencies;
@@ -1613,14 +1719,19 @@ void resident_moe(Device& d,void* handle,size_t steps,const float* input,float* 
     if (!device_io && steps==1)
         run_graph(d,"resident-moe",dependencies.data(),dependencies.size(),steps,submit);
     else submit();
-    if (!device_io) download(d,output,d.output,steps*2560*4);
+    if (!device_io) download(d,output,d.output,steps*H*4);
+}
+void resident_moe(Device& d,void* handle,size_t steps,const float* input,float* output,bool device_io) {
+    with_qwen_model(d.qwen_model,[&](auto m) { resident_moe<decltype(m)>(d,handle,steps,input,output,device_io); });
 }
 // Prefill MoE with the peer evaluating the other experts (device rows in and out). Each
 // device's grouping reads its expert counts on the host and then queues its experts without
 // waiting for them, so the owner's experts (with the shared expert, the larger half) are
 // queued first and run while the helper routes and evaluates its own.
+template<class M>
 void resident_moe_parts(Device& d,void* handle,size_t layer,size_t steps,const float* input,float* output) {
-    const StepMoe moe=step_moe(d,handle,steps);
+    constexpr size_t K = M::top_k, H = M::hidden;
+    const StepMoe moe=step_moe<M>(d,handle,steps);
     if (!moe.plan->part || !moe.plan->shared || !d.link.peer || steps>d.link.rows)
         throw std::runtime_error("invalid resident MoE part");
     Device& h=*d.link.peer;
@@ -1628,11 +1739,12 @@ void resident_moe_parts(Device& d,void* handle,size_t layer,size_t steps,const f
     if (helper==h.helper_moe.end()) throw std::runtime_error("no resident MoE part helps this layer");
     // The owner routes; its top ten go with the rows, so the helper needs no router (and none of
     // the device scratch a router uses) and runs on its helper stream beside its own batch.
-    moe_steps_route(d,moe,steps,input);
-    check(hipMemcpyAsync(d.link.peer_routes,moe.selected,steps*10*4,hipMemcpyDefault,d.stream));
-    check(hipMemcpyAsync(d.link.peer_routes+steps*10,moe.probabilities,steps*11*4,hipMemcpyDefault,d.stream));
-    peer_send_rows(d,input,steps,2560);
-    moe_steps_compute(d,moe,steps,input);
+    moe_steps_route<M>(d,moe,steps,input);
+    check(hipMemcpyAsync(d.link.peer_routes,moe.selected,steps*K*4,hipMemcpyDefault,d.stream));
+    check(hipMemcpyAsync(d.link.peer_routes+steps*K,moe.probabilities,steps*(K+1)*4,hipMemcpyDefault,d.stream));
+    // (the batch's rows one after another in the helper's input area: its experts read them as the owner's are read, hidden values apart)
+    peer_send(d,input,steps,H,H,0,H);
+    moe_steps_compute<M>(d,moe,steps,input);
     on_device(h.ordinal,[&]() {
         StreamScope helping(h,h.helper_stream);
         peer_receive_rows(h);
@@ -1640,22 +1752,22 @@ void resident_moe_parts(Device& d,void* handle,size_t layer,size_t steps,const f
         // its own, so the partial sums are those of one pass.
         const ResidentMoe& plan=*h.resident.find(helper->second)->second;
         const int32_t* selected=h.link.routes;
-        const float* probabilities=reinterpret_cast<const float*>(h.link.routes+steps*10);
+        const float* probabilities=reinterpret_cast<const float*>(h.link.routes+steps*K);
         for (size_t first=0;first<steps;first+=plan.capacity) {
             const size_t count=std::min(plan.capacity,steps-first);
-            StepMoe part=step_moe(h,helper->second,count);
-            // The piece's routes in the piece's layout: its top ten, then its probabilities.
-            check(hipMemcpyAsync(part.selected,selected+first*10,count*10*4,hipMemcpyDeviceToDevice,h.stream));
-            check(hipMemcpyAsync(part.probabilities,probabilities+first*11,count*11*4,hipMemcpyDeviceToDevice,h.stream));
-            moe_steps_compute(h,part,count,peer_inputs(h.link)+first*2560);
-            moe_partial<<<unsigned((count*2560+255)/256),256,0,h.stream>>>(part.outputs,part.probabilities,part.selected,
-                part.groups,count,true,peer_remote_partials(h.link)+first*2560);
+            StepMoe part=step_moe<M>(h,helper->second,count);
+            // The piece's routes in the piece's layout: its top_k, then its probabilities.
+            check(hipMemcpyAsync(part.selected,selected+first*K,count*K*4,hipMemcpyDeviceToDevice,h.stream));
+            check(hipMemcpyAsync(part.probabilities,probabilities+first*(K+1),count*(K+1)*4,hipMemcpyDeviceToDevice,h.stream));
+            moe_steps_compute<M>(h,part,count,peer_inputs(h.link)+first*H);
+            moe_partial<M><<<unsigned((count*H+255)/256),256,0,h.stream>>>(part.outputs,part.probabilities,part.selected,
+                part.groups,count,true,peer_remote_partials(h.link)+first*peer_row_floats);
         }
         peer_signal_peer(h);
         check(hipGetLastError());
     });
     peer_receive(d);
-    moe_combine_parts<<<dim3(10,unsigned(steps)),256,0,d.stream>>>(moe.outputs,moe.probabilities,moe.selected,moe.groups,
+    moe_combine_parts<M><<<dim3(unsigned(H/256),unsigned(steps)),256,0,d.stream>>>(moe.outputs,moe.probabilities,moe.selected,moe.groups,
         steps,true,peer_partials(d.link),d.link.index,nullptr,0,nullptr,output);
     check(hipGetLastError());
     // The owner's rows and the helper's partials each have a peer wait behind them. Both
@@ -1667,4 +1779,7 @@ void resident_moe_parts(Device& d,void* handle,size_t layer,size_t steps,const f
         flush_launches(h);
     });
 #endif
+}
+void resident_moe_parts(Device& d,void* handle,size_t layer,size_t steps,const float* input,float* output) {
+    with_qwen_model(d.qwen_model,[&](auto m) { resident_moe_parts<decltype(m)>(d,handle,layer,steps,input,output); });
 }

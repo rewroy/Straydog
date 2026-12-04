@@ -28,15 +28,36 @@ void op_span(Device& d, const void* pointer, size_t bytes, const char* what);
 #include "experts.hpp"
 
 SD_IQ_GRIDS_UPLOAD(iq_grids_upload_moe)
-void launch_moe_product(unsigned blocks, hipStream_t stream, const float* gate_up, size_t routes, float* product) {
-    moe_product<<<blocks, 256, 0, stream>>>(gate_up, routes, product);
+void launch_moe_product(int model, unsigned blocks, hipStream_t stream, const float* gate_up, size_t routes, float* product) {
+    with_qwen_model(model, [&](auto m) { moe_product<decltype(m)><<<blocks, 256, 0, stream>>>(gate_up, routes, product); });
 }
-void launch_resident_route(unsigned blocks, hipStream_t stream, const float* scores, const float* mix, size_t experts, int32_t* selected,
+void launch_resident_route(int model, unsigned blocks, hipStream_t stream, const float* scores, const float* mix, size_t experts, int32_t* selected,
                            float* probabilities, size_t row_stride, size_t mix_stride) {
-    resident_route<<<blocks, 256, 0, stream>>>(scores, mix, experts, selected, probabilities, row_stride, mix_stride);
+    with_qwen_model(model, [&](auto m) {
+        resident_route<decltype(m)><<<blocks, 256, 0, stream>>>(scores, mix, experts, selected, probabilities, row_stride, mix_stride);
+    });
 }
-const void* resident_expert_gemv_function() { return reinterpret_cast<const void*>(&resident_expert_gemv); }
-const void* resident_expert_gemv_kind_22_function() { return reinterpret_cast<const void*>(&resident_expert_gemv_kind<22>); }
+const void* resident_expert_gemv_function(int model) {
+    return with_qwen_model(model, [](auto m) { return reinterpret_cast<const void*>(&resident_expert_gemv<decltype(m)>); });
+}
+const void* resident_expert_gemv_kind_22_function(int model) {
+    return with_qwen_model(model, [](auto m) { return reinterpret_cast<const void*>(&resident_expert_gemv_kind<decltype(m), 22>); });
+}
+// The entries resident_moe_common.hpp declares for a model, compiled for each Qwen model.
+#define SD_MOE_ENTRIES(M) \
+    template void resident_expert_launch<M>(Device&, const ResidentMoe&, const MoeGroup*, const int32_t*, bool, const float*, float*, size_t, size_t, \
+                                            size_t, bool, const uint8_t*, uint64_t, const int32_t*, unsigned); \
+    template TokenMoe token_moe<M>(Device&, void*, size_t); \
+    template void moe_tokens_experts<M>(Device&, const TokenMoe&, size_t, const float*, size_t); \
+    template void moe_tokens<M>(Device&, void*, size_t, const float*, size_t, float*); \
+    template StepMoe step_moe<M>(Device&, void*, size_t); \
+    template void moe_steps_route<M>(Device&, const StepMoe&, size_t, const float*); \
+    template void moe_steps_compute<M>(Device&, const StepMoe&, size_t, const float*); \
+    template void resident_moe<M>(Device&, void*, size_t, const float*, float*, bool); \
+    template void resident_moe_parts<M>(Device&, void*, size_t, size_t, const float*, float*);
+SD_MOE_ENTRIES(Qwen38)
+SD_MOE_ENTRIES(Qwen4)
+#undef SD_MOE_ENTRIES
 } // namespace sdgpu
 using namespace sdgpu;
 #include "moe_prefill.hpp"
