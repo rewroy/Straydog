@@ -643,7 +643,7 @@ fn prepare(weights: &Weights, request: &FrontRequest) -> Result<FrontJob> {
     let indices = ngram_rows(&history, &tokens, &weights.integer_arrays)?;
     weights.prefetch_rows(PLE_TABLE, &indices)?;
     let ids: Vec<i64> = request.rows.iter().map(|token| *token as i64).collect();
-    let hidden = tile(&weights.rows("token_embd.weight", &ids)?);
+    let hidden = tile(&weights.rows("token_embd.weight", &ids)?, weights.shape);
     let embeddings = weights.rows(PLE_TABLE, &indices)?;
     Ok(FrontJob { hidden, embeddings, prepared: started.elapsed().as_secs_f64(), position: request.position, parity: request.parity,
                   speculative: request.speculative, profile: request.profile, sent: request.sent, idle: request.idle })
@@ -681,7 +681,7 @@ fn run_front(device: &mut Backend, ple: &[Operand], split: usize, job: FrontJob,
     let handoff = job.idle.then(|| (started.duration_since(job.sent).as_secs_f64() - job.prepared).max(0.0));
     let before = job.profile.then(|| timers(device));
     *trace = FrontTrace::default();
-    let rows = job.hidden.len() / WIDTH;
+    let rows = job.hidden.len() / device.width();
     trace.epoch = device.begin_verify_window(job.parity, job.position, rows)?;
     trace.front = Some(Recovery { parity: job.parity, position: job.position, rows });
     trace.speculative = job.speculative;
@@ -728,9 +728,9 @@ fn run_restore(device: &mut Backend, ple: &[Operand], split: usize, job: &Restor
     if job.force {
         device.usage_restore()?;
     }
-    if job.force || job.kept * WIDTH < job.first.len() {
+    if job.force || job.kept * device.width() < job.first.len() {
         device.copy_state("@ple:blk.1.", &snapshot_name(job.parity))?;
-        device.ple_rows("blk.1.", &job.first[..job.kept * WIDTH], &job.embeddings[..job.kept * HIDDEN], ple)?;
+        device.ple_rows("blk.1.", &job.first[..job.kept * device.width()], &job.embeddings[..job.kept * device.hidden()], ple)?;
     }
     *trace = FrontTrace::default();
     Ok(None)
@@ -1094,7 +1094,7 @@ impl Model {
         let last = self.group.backends.len() - 1;
         let started = Instant::now();
         let step = if self.pipeline.head_share && head {
-            let queued = self.group.backends[last].draft_queue(&tools.draft_without_head, 48, position, embeddings, hidden, previous);
+            let queued = self.group.backends[last].draft_queue(&tools.draft_without_head, self.weights.shape.layers, position, embeddings, hidden, previous);
             let result = queued.and_then(|()| {
                 let polling = Instant::now();
                 let idle = link.idle()?;
@@ -1108,14 +1108,14 @@ impl Model {
                 self.metric_count("pipeline_head_share_busy", u64::from(!idle));
                 self.metric_count("pipeline_head_share_vocab_fallback", u64::from(extras != 0 || read_rows < 2 || tools.lower_head.is_none()));
                 let split = if eligible { tools.lower_head } else { None };
-                let rows = hidden.map_or(1, |hidden| hidden.len() / WIDTH) as u64;
+                let rows = hidden.map_or(1, |hidden| hidden.len() / self.weights.shape.hc_width()) as u64;
                 let head_started = Instant::now();
                 let result = if split.is_some() {
                     // The native split head mutates the peer's scratch and transfer counters:
                     // its actual Backend is back in the model until this synchronous call ends.
-                    self.on_first_device(link, |model| model.group.backends[last].draft_head(&operands[4..], 48, rows - 1, split, 0))
+                    self.on_first_device(link, |model| model.group.backends[last].draft_head(&operands[4..], model.weights.shape.mtp_layer(), rows - 1, split, 0))
                 } else {
-                    self.group.backends[last].draft_head(&operands[4..], 48, rows - 1, None, 0)
+                    self.group.backends[last].draft_head(&operands[4..], self.weights.shape.layers, rows - 1, None, 0)
                 };
                 self.metric_count("pipeline_head_share_used", u64::from(split.is_some() && result.is_ok()));
                 self.metric_add(if split.is_some() { "pipeline_head_split_seconds" } else { "pipeline_head_single_seconds" },
@@ -1132,7 +1132,7 @@ impl Model {
             // Default-off requests retain the original step, without a queue, idle poll or split-head pin.
             // (the drafter's greatest logits with the step, where the prediction is drawn from them)
             let top = if head && tools.drawing.borrow().is_some() { sampling::GUESS_TOP } else { 0 };
-            self.group.backends[last].draft_step(operands, 48, position, embeddings, hidden, previous, None, top)
+            self.group.backends[last].draft_step(operands, self.weights.shape.layers, position, embeddings, hidden, previous, None, top)
         };
         let mut stats = tools.stats.borrow_mut();
         let slot = &mut stats[usize::from(tools.started.get())][kind];
@@ -1225,7 +1225,7 @@ impl Model {
             let end = (at + PARTIAL_ROWS).min(all.len());
             let last = end == all.len();
             let embedded = self.token_embeddings(&all[at..end])?;
-            let step = self.chain_step(link, tools, &embedded, Some(&rows[at * WIDTH..end * WIDTH]), 0, position + at as u64, last, 0)?;
+            let step = self.chain_step(link, tools, &embedded, Some(&rows[at * self.weights.shape.hc_width()..end * self.weights.shape.hc_width()]), 0, position + at as u64, last, 0)?;
             chain.last = all[end - 1];
             (chain.previous, chain.position) = ((end - at) as u64, position + end as u64);
             if last {
@@ -1273,7 +1273,7 @@ impl Model {
             if stashing && stepped {
                 let last = self.group.backends.len() - 1;
                 let started = Instant::now();
-                stash.extend(self.group.backends[last].draft_rows(48, 0, 1)?);
+                stash.extend(self.group.backends[last].draft_rows(self.weights.shape.layers, 0, 1)?);
                 let mut stats = tools.stats.borrow_mut();
                 let slot = &mut stats[usize::from(tools.started.get())][3];
                 slot[0] += 1.0;
@@ -1311,7 +1311,7 @@ impl Model {
                 let digest = |wanted: bool| {
                     let mut hash = sha2::Sha256::new();
                     let mut parts = 0;
-                    for line in lines.iter().filter(|line| line.contains(":blk.48.") == wanted) {
+                    for line in lines.iter().filter(|line| line.contains(&format!(":blk.{}.", self.weights.shape.mtp_layer())) == wanted) {
                         hash.update(line.as_bytes());
                         hash.update(b"\n");
                         parts += 1;
@@ -1323,7 +1323,7 @@ impl Model {
                 eprintln!("Straydog state digest after the request: history {}, drafter layer 48 {} ({drafter_parts} parts), the rest {} ({rest_parts} parts)",
                           self.history.len(), &drafter[..16], &rest[..16]);
                 if mode == "lines" || mode == "all" {
-                    for line in lines.iter().filter(|line| mode == "all" || line.contains(":blk.48.")) {
+                    for line in lines.iter().filter(|line| mode == "all" || line.contains(&format!(":blk.{}.", self.weights.shape.mtp_layer()))) {
                         eprintln!("Straydog state digest line: {line}");
                     }
                 }
@@ -1564,7 +1564,7 @@ impl Model {
             let last = self.group.backends.len() - 1;
             let before = profiling.then(|| timers(&self.group.backends[last]));
             // (the rows stay in the second device's workspace: the head reads them there and hands them back with its answer, one wait)
-            self.group.backends[last].verify_span_kept(split, 48, &front.hidden, pass.position as u64)?;
+            self.group.backends[last].verify_span_kept(split, self.weights.shape.layers, &front.hidden, pass.position as u64)?;
             let span_wall = clock.elapsed().as_secs_f64();
             let span_timers = before.map(|before| {
                 let after = timers(&self.group.backends[last]);
@@ -1574,7 +1574,7 @@ impl Model {
             // (a draw that reads a row's greatest logits alone has them from the device, penalized or not: a temperature with a small top_k
             // and no penalty read the whole rows here, 1 MB a row to the host and a softmax over the vocabulary)
             let top = if sampling.presence_penalty != 0.0 || sampling.top_candidates().is_some() { sampling.target_read_top().unwrap_or(0) } else { 0 };
-            let ((targets, mut scores, _), hidden) = self.group.backends[last].output_head_rows(&tools.head, crate::gpu::Rows::Layer(47), rows, sampling.needs_logits(),
+            let ((targets, mut scores, _), hidden) = self.group.backends[last].output_head_rows(&tools.head, crate::gpu::Rows::Layer(self.weights.shape.layers - 1), rows, sampling.needs_logits(),
                                                                                                top, false, None)?;
             let mut head_wall = clock.elapsed().as_secs_f64();
             self.phase("verify: head", &mut clock);
@@ -1587,7 +1587,7 @@ impl Model {
                 self.phase("accept", &mut clock);
                 // Layer 47's retained rows are still live: do not queue a draft or replay a model layer before this head-only read.
                 let rereading = Instant::now();
-                let ((_, full, _), _) = self.group.backends[last].output_head_rows(&tools.head, crate::gpu::Rows::Layer(47), rows,
+                let ((_, full, _), _) = self.group.backends[last].output_head_rows(&tools.head, crate::gpu::Rows::Layer(self.weights.shape.layers - 1), rows,
                                                                                 true, 0, false, None)?;
                 scores = match full {
                     Some(full @ Scores::Logits(_)) => Some(full),
@@ -1648,7 +1648,7 @@ impl Model {
                 self.update_rate();
                 emit(*value);
             }
-            self.final_hidden = Some(hidden[(kept - 1) * WIDTH..kept * WIDTH].to_vec());
+            self.final_hidden = Some(hidden[(kept - 1) * self.weights.shape.hc_width()..kept * self.weights.shape.hc_width()].to_vec());
             let mut clock = Instant::now();
             let mut following_pass = None;
             let commit_wall;
@@ -1663,11 +1663,11 @@ impl Model {
                 chain_time += chaining.elapsed().as_secs_f64();
                 following_pass = Some(Current { pass: spec, spec: next, guess: None, lone: false });
                 let committing = Instant::now();
-                self.group.verify_commit(split, 48, rows as u64)?;
+                self.group.verify_commit(split, self.weights.shape.layers, rows as u64)?;
                 commit_wall = committing.elapsed().as_secs_f64();
             } else {
                 let committing = Instant::now();
-                self.group.verify_commit(split, 48, kept as u64)?;
+                self.group.verify_commit(split, self.weights.shape.layers, kept as u64)?;
                 commit_wall = committing.elapsed().as_secs_f64();
                 // (the first device, if a pass was given to it behind this one, or this one's rows were not all kept)
                 let given_up = spec.is_some();
@@ -1751,7 +1751,7 @@ impl Model {
                 profile.end_pass(rows, seconds);
             }
             *token = following;
-            mtp_hidden = hidden[..emitted.len().min(kept) * WIDTH].to_vec();
+            mtp_hidden = hidden[..emitted.len().min(kept) * self.weights.shape.hc_width()].to_vec();
             mtp_tokens = emitted;
             mtp_position = pass.position as u64;
             if ended {
@@ -1891,13 +1891,13 @@ impl Model {
             // catch-up after `spec`'s verdict takes `spec`'s pairs alone, and the drafter's K/V at `pass`'s positions would keep the
             // rows it predicted them with)
             let embedded = self.token_embeddings(emitted)?;
-            self.chain_step(link, tools, &embedded, Some(&hidden[..emitted.len() * WIDTH]), 0, pass.position as u64, false, 0)?;
+            self.chain_step(link, tools, &embedded, Some(&hidden[..emitted.len() * self.weights.shape.hc_width()]), 0, pass.position as u64, false, 0)?;
             return Ok(None);
         }
         let (width, plan) = self.pipelined_width(true);
         let limit = width.min(max_new.saturating_sub(after + 1)).min(room);
-        let (real, forced) = (&hidden[..emitted.len() * WIDTH], &spec.rows[1..]);
-        let mut chain = if self.pipeline.batch && !forced.is_empty() && spec.stash.len() == forced.len() * WIDTH {
+        let (real, forced) = (&hidden[..emitted.len() * self.weights.shape.hc_width()], &spec.rows[1..]);
+        let mut chain = if self.pipeline.batch && !forced.is_empty() && spec.stash.len() == forced.len() * self.weights.shape.hc_width() {
             self.chain_open_stashed(link, tools, real, emitted, pass.position as u64, forced, &spec.stash)?
         } else {
             self.chain_open(link, tools, real, emitted, pass.position as u64, forced)?

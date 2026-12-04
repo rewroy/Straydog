@@ -22,13 +22,14 @@ use crate::assist;
 use crate::banks::{BankLocks, Copies, GaveBack, LockMode, Locked, PinnedMemory, Refusal};
 use crate::constraint::{self, Constraint, Suppression};
 use crate::drafts::{Ngrams, Policy, LONG_MATCH};
-use crate::gpu::{expert_bytes, Columns, CpuExperts, Data, Operand, Piece, Result, Scores, HIDDEN, HOST_NO_MEMORY, WIDTH};
-use crate::group::{row_count, Group, Positions};
+use crate::gpu::{expert_bytes, Columns, CpuExperts, Data, Operand, Piece, Result, Scores, HOST_NO_MEMORY};
+use crate::group::{Group, Positions};
 use crate::qwen_vision::{self, ImageSpan, IMAGE_PAD};
 use crate::routes::{self, Banks, Hints, Routes};
 use crate::sampling::{self, Generated, Sampling};
 use crate::vision::IMAGE_TOKEN;
-use crate::weights::{ngram_rows, Progress, Weights, CONTEXT_LIMIT};
+use crate::shape::Shape;
+use crate::weights::{ngram_rows, Progress, Weights};
 use crate::width;
 
 /// The most drafts a pass can verify. MTP drafts stay at three (--draft-max): at 20K, 2048 tokens greedy 154.8 tok/s at three, 153.9
@@ -188,17 +189,24 @@ const VOCABULARY: usize = 248320;
 /// Host bytes of one sequence's state before the GPU takes its attention and recurrence: each
 /// attention layer's (the MTP layer's too, `drafting`) QSA K/V, pooled indexer keys and the
 /// indexer's rolling history (eight inputs), DeltaNet state and convolution, PLE history.
-pub fn context_state_bytes(context: u64, drafting: bool) -> u64 {
-    let state = attention_layers(drafting) * (context * 4 * crate::gpu::KV_ROW_FLOATS_F16 + (context / 4 + 1) * 128 + 8 * 128) * 4;
-    state + 36 * (48 * 128 * 128 + 4 * 10240) * 4 + 10 * 10240 * 4
+pub fn context_state_bytes(context: u64, drafting: bool, shape: Shape) -> u64 {
+    let state = attention_layers(drafting, shape) * (context * 4 * crate::gpu::KV_ROW_FLOATS_F16 + (context / 4 + 1) * 128 + 8 * 128) * 4;
+    state + recurrent_bytes(shape)
+}
+
+/// Bytes of the state a sequence keeps whatever its length: each DeltaNet layer's states (a head's 128 x 128) and convolution
+/// history (four inputs of its convolved columns), and the PLE layer's history (ten rows of HyperConnection's width).
+fn recurrent_bytes(shape: Shape) -> u64 {
+    let delta = shape.delta_value_heads * crate::shape::DELTA_HEAD * crate::shape::DELTA_HEAD + 4 * shape.delta_channels();
+    ((shape.delta_layers() * delta + 10 * shape.hc_width()) * 4) as u64
 }
 
 /// The bytes one more token of context adds to [`context_state_bytes`]: every attention layer's K/V position and its share of
 /// the pooled indexer keys (28,288 with the MTP layer: thirteen layers of 2,048 and 128). What a bundle's footprint counts of the
 /// context ([`crate::bundle::footprint`]): the formula's own, so that it follows the K/V as it is held.
-pub fn state_per_token(drafting: bool) -> u64 {
+pub fn state_per_token(drafting: bool, shape: Shape) -> u64 {
     const CONTEXT: u64 = 262_144;
-    (context_state_bytes(2 * CONTEXT, drafting) - context_state_bytes(CONTEXT, drafting)) / CONTEXT
+    (context_state_bytes(2 * CONTEXT, drafting, shape) - context_state_bytes(CONTEXT, drafting, shape)) / CONTEXT
 }
 
 /// A whole attention layer's K/V bytes a position in FP16: the conservative estimate in
@@ -210,15 +218,15 @@ fn kv_position_bytes() -> u64 {
     4 * crate::gpu::KvFormat::selected().row_bytes()
 }
 
-/// The layers with QSA attention: twelve, and the MTP layer when drafting.
-fn attention_layers(drafting: bool) -> u64 {
-    12 + u64::from(drafting)
+/// The layers with QSA attention: the decoder's (Qwen3.8's twelve), and the MTP layer when drafting.
+fn attention_layers(drafting: bool, shape: Shape) -> u64 {
+    (shape.attention_layers() + usize::from(drafting)) as u64
 }
 
 /// Whether the whole context's K/V, in its held format, takes at most a quarter of the
 /// GPUs' total budget. Weights, workspaces and each GPU's share are checked by placement.
-fn kv_fits_budget(context: u64, drafting: bool, format: crate::gpu::KvFormat, budget: u64) -> bool {
-    u128::from(attention_layers(drafting)) * u128::from(context) * 4 * u128::from(format.row_bytes()) <= u128::from(budget / 4)
+fn kv_fits_budget(context: u64, drafting: bool, format: crate::gpu::KvFormat, budget: u64, shape: Shape) -> bool {
+    u128::from(attention_layers(drafting, shape)) * u128::from(context) * 4 * u128::from(format.row_bytes()) <= u128::from(budget / 4)
 }
 
 /// The end of a K/V growth's error when page-locking found no memory (`sd_kv_grow`): every state
@@ -486,21 +494,21 @@ fn partial_drafter_requirements(mut target: Vec<(String, u64)>, drafter: Vec<(St
 /// weights ([`crate::weights::Weights::dense_requirements`]), experts of up to `expert` bytes and a context of `context` tokens that its
 /// K/V may grow to; None if the placement would refuse it ([`Model::prepare_hybrid_moe`]'s gate at the K/V a model starts with), or a
 /// growth to the whole context find no room for the longer indexers. What `straydog setup` tells of a machine rests on this.
-pub fn partial_slot_bytes(dense: u64, expert: u64, context: u64, prefill: u64, budget: u64) -> Option<u64> {
+pub fn partial_slot_bytes(dense: u64, expert: u64, context: u64, prefill: u64, budget: u64, shape: Shape) -> Option<u64> {
     let decoder = crate::gpu::decoder_workspace_bytes(context.min(prefill));
     let kv = context.min(STARTING_KV as u64);
-    let starting = crate::gpu::partial_state_bytes(kv, context, prefill, budget);
+    let starting = crate::gpu::partial_state_bytes(kv, context, prefill, budget, shape);
     let stage = STAGING_SLOTS * expert;
     let gate = starting + dense + stage + STAGING_GATE + decoder + crate::gpu::Backend::slack(budget);
     if gate > budget {
         return None;
     }
-    budget.checked_sub(crate::gpu::partial_state_bytes(context, context, prefill, budget) + dense + decoder + stage + SLOTS_MARGIN)
+    budget.checked_sub(crate::gpu::partial_state_bytes(context, context, prefill, budget, shape) + dense + decoder + stage + SLOTS_MARGIN)
 }
 
 /// Page-locked host bytes of the recurrent state's copies: [`CHECKPOINTS`] and [`PARK_SLOTS`].
-pub fn checkpoint_bytes() -> u64 {
-    (CHECKPOINTS.len() + PARK_SLOTS.len()) as u64 * (36 * (48 * 128 * 128 + 4 * 10240) * 4 + 10 * 10240 * 4)
+pub fn checkpoint_bytes(shape: Shape) -> u64 {
+    (CHECKPOINTS.len() + PARK_SLOTS.len()) as u64 * recurrent_bytes(shape)
 }
 /// New tokens from which a partially resident model's batches take the slots' VRAM: past one batch, the second batch's streaming costs more
 /// than putting the slots back, a fraction of a second.
@@ -664,9 +672,9 @@ const LAYER_PREFILL_MEMORY_SHARE: u64 = 16;
 
 /// The rows a layer-order pass takes: [`layer_prefill_rows_for`] this host's memory, or STRAYDOG_LAYER_PREFILL_ROWS when the process
 /// starts (from [`LAYER_PREFILL_MIN`] to the context's limit; a value outside them, or not a number, keeps the default).
-fn layer_prefill_rows() -> usize {
+fn layer_prefill_rows(shape: Shape) -> usize {
     static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *ROWS.get_or_init(|| layer_prefill_rows_named(std::env::var("STRAYDOG_LAYER_PREFILL_ROWS").ok().as_deref(), crate::host::host_memory_bytes()))
+    *ROWS.get_or_init(|| layer_prefill_rows_named(std::env::var("STRAYDOG_LAYER_PREFILL_ROWS").ok().as_deref(), crate::host::host_memory_bytes(), shape))
 }
 
 /// The rows a pass takes on a host of `memory` bytes: those whose hidden rows fill a [`LAYER_PREFILL_MEMORY_SHARE`]th of it, in whole
@@ -676,15 +684,15 @@ fn layer_prefill_rows() -> usize {
 /// The rows of a pass of `count` whose hidden rows fit in `lockable` page-lockable bytes, in whole [`LAYER_PREFILL_ROWS`] (the pass's
 /// chunks the same, so the logits too): `count` where they all fit, or where not even one such fits (fewer rows a pass would then only
 /// read the banks more often).
-fn layer_prefill_rows_lockable(count: usize, lockable: u64) -> usize {
-    let rows = (lockable / (WIDTH as u64 * 4)) as usize;
+fn layer_prefill_rows_lockable(count: usize, lockable: u64, shape: Shape) -> usize {
+    let rows = (lockable / (shape.hc_width() as u64 * 4)) as usize;
     let fit = rows / LAYER_PREFILL_ROWS * LAYER_PREFILL_ROWS;
     if rows >= count || fit < LAYER_PREFILL_ROWS { count } else { fit }
 }
 
-fn layer_prefill_rows_for(memory: u64) -> usize {
-    let rows = (memory / LAYER_PREFILL_MEMORY_SHARE / (WIDTH as u64 * 4)) as usize / LAYER_PREFILL_ROWS * LAYER_PREFILL_ROWS;
-    rows.clamp(LAYER_PREFILL_ROWS, CONTEXT_LIMIT)
+fn layer_prefill_rows_for(memory: u64, shape: Shape) -> usize {
+    let rows = (memory / LAYER_PREFILL_MEMORY_SHARE / (shape.hc_width() as u64 * 4)) as usize / LAYER_PREFILL_ROWS * LAYER_PREFILL_ROWS;
+    rows.clamp(LAYER_PREFILL_ROWS, shape.context)
 }
 
 /// Where a layer-order pass loads a layer's banks from.
@@ -741,13 +749,13 @@ fn rows_overlap_after_span(chunks: usize, computed: usize) -> Option<usize> {
     (computed + 2 < chunks).then_some(computed + 2)
 }
 
-fn layer_prefill_rows_named(value: Option<&str>, memory: u64) -> usize {
-    let default = layer_prefill_rows_for(memory);
+fn layer_prefill_rows_named(value: Option<&str>, memory: u64, shape: Shape) -> usize {
+    let default = layer_prefill_rows_for(memory, shape);
     match value.map(|value| value.trim().replace('_', "").parse::<usize>()) {
         None => default,
-        Some(Ok(rows)) if (LAYER_PREFILL_MIN..=CONTEXT_LIMIT).contains(&rows) => rows,
+        Some(Ok(rows)) if (LAYER_PREFILL_MIN..=shape.context).contains(&rows) => rows,
         Some(_) => {
-            eprintln!("WARN STRAYDOG_LAYER_PREFILL_ROWS must be a count from {LAYER_PREFILL_MIN} to {CONTEXT_LIMIT}; {default} rows a pass");
+            eprintln!("WARN STRAYDOG_LAYER_PREFILL_ROWS must be a count from {LAYER_PREFILL_MIN} to {}; {default} rows a pass", shape.context);
             default
         }
     }
@@ -888,6 +896,20 @@ fn overlap_split_ok(split: Option<usize>) -> bool {
 /// the weights alone: the read holds the weights shared beside the two devices (each a `&mut` for its own thread), and an operand borrows from the
 /// weights and from nothing else, which the compiler checks.
 fn projection_of<'a>(weights: &'a Weights, name: &str) -> Result<Operand<'a>> {
+    if let Some(part) = weights.column_part(name) {
+        // (columns of another matrix, Qwen4's MTP input projection's halves: every row's run of them, as the upload gathers them)
+        let tensor = weights.tensor(&part.source)?;
+        let [cols, rows] = tensor.dims[..] else { return Err(format!("Straydog matrix rank mismatch: {}", part.source)) };
+        let (bytes, kind) = weights.raw(&part.source, 0, None)?;
+        let span = |count: u64| crate::formats::matrix_bytes(kind, 1, count as usize).map(|bytes| bytes as u64)
+            .ok_or_else(|| format!("Straydog columns of {} do not fill blocks", part.source));
+        let (pitch, first, width) = (span(cols)?, span(part.first)?, span(part.count)?);
+        if bytes.len() as u64 != rows * pitch || part.first + part.count > cols {
+            return Err(format!("Straydog columns do not fit {}", part.source));
+        }
+        let pieces = vec![Piece { source: bytes, at: 0, columns: Some(Columns { pitch, first, width, to_pitch: width }) }];
+        return Ok(Operand { key: format!("{name}:None"), data: Data::Gather(pieces), kind, rows, cols: part.count });
+    }
     let tensor = weights.tensor(name)?;
     let [cols, rows] = tensor.dims[..] else { return Err(format!("Straydog matrix rank mismatch: {name}")) };
     if crate::formats::block(tensor.kind).is_none() {
@@ -901,7 +923,7 @@ fn projection_of<'a>(weights: &'a Weights, name: &str) -> Result<Operand<'a>> {
 fn q8_projection_of<'a>(weights: &'a Weights, name: &str) -> Result<Operand<'a>> {
     let operand = projection_of(weights, name)?;
     let float = matches!(operand.kind, 0 | 1 | 30);
-    if !(crate::weights::hc_quantized(name) || crate::weights::drafter_quantized(name) && float) || !operand.cols.is_multiple_of(32) {
+    if !(crate::weights::hc_quantized(name) || crate::weights::drafter_quantized(weights.shape, name) && float) || !operand.cols.is_multiple_of(32) {
         return Ok(operand);
     }
     let Data::Bytes(bytes) = operand.data else { return Ok(operand) };
@@ -974,10 +996,11 @@ fn mtp_prompt_pairs(backend: &mut crate::gpu::Backend, operands: &[Operand], tok
     if following.is_empty() {
         return Ok(());
     }
-    if token_rows.len() != tokens.len() * HIDDEN {
+    let hidden = backend.hidden();
+    if token_rows.len() != tokens.len() * hidden {
         return Err("Straydog MTP pairs: the batch's token rows are not its tokens'".into());
     }
-    backend.mtp_embed(if before { token_rows } else { &token_rows[HIDDEN..] })?;
+    backend.mtp_embed(if before { token_rows } else { &token_rows[hidden..] })?;
     for offset in (0..following.len()).step_by(MTP_PASS_ROWS) {
         let count = (following.len() - offset).min(MTP_PASS_ROWS) as u64;
         backend.mtp_prompt_kept(operands, (row + offset) as u64, offset as u64, count, (first + offset) as u64)?;
@@ -1244,11 +1267,11 @@ pub fn argmax(logits: &[f32]) -> u32 {
     best as u32
 }
 
-/// Each embedding row repeated over the four residual streams.
-fn tile(embeddings: &[f32]) -> Vec<f32> {
-    let mut hidden = Vec::with_capacity(embeddings.len() * 4);
-    for row in embeddings.chunks_exact(HIDDEN) {
-        for _ in 0..4 {
+/// Each embedding row (of `shape`'s hidden width) repeated over the four residual streams.
+fn tile(embeddings: &[f32], shape: Shape) -> Vec<f32> {
+    let mut hidden = Vec::with_capacity(embeddings.len() * crate::shape::STREAMS);
+    for row in embeddings.chunks_exact(shape.hidden) {
+        for _ in 0..crate::shape::STREAMS {
             hidden.extend_from_slice(row);
         }
     }
@@ -1266,13 +1289,15 @@ fn lap(clock: &mut Instant) -> f64 {
     seconds
 }
 
-fn last_row(values: &[f32]) -> &[f32] {
-    &values[values.len() - WIDTH..]
+/// The last of hidden rows of `shape`'s width.
+fn last_row(values: &[f32], shape: Shape) -> &[f32] {
+    &values[values.len() - shape.hc_width()..]
 }
 
-/// The layers a partially resident model's route counts cover (its decoder's 48 and the drafter's one) and the experts of each.
-pub const ROUTED_LAYERS: usize = 49;
-pub const ROUTED_EXPERTS: usize = 512;
+/// The layers a partially resident model's route counts cover (its decoder's and the drafter's one) and the experts of each.
+pub fn routed(shape: Shape) -> (usize, usize) {
+    (shape.layers + 1, shape.experts)
+}
 
 /// What a warm start planned ([`Model::warm_start`]): the expert slots there are, what they held and how many experts had been swapped into them
 /// at that moment, and what to ask the OS for.
@@ -1551,6 +1576,16 @@ pub struct ForcedRows {
 }
 
 impl Model {
+    /// The model's sizes.
+    pub fn shape(&self) -> Shape {
+        self.weights.shape
+    }
+
+    /// Hidden rows (HyperConnection's width of values each) in `values`.
+    fn row_count(&self, values: &[f32]) -> usize {
+        values.len() / self.weights.shape.hc_width()
+    }
+
     /// The first device's backend, for work beside the model's between requests (Qwen3.8's vision encoder).
     pub fn first_device(&mut self) -> Option<&mut crate::gpu::Backend> {
         self.group.backends.first_mut()
@@ -1561,7 +1596,7 @@ impl Model {
     pub fn new(weights: Weights, mut group: Group, settings: &Settings, progress: Progress) -> Result<Model> {
         let mut clock = Instant::now();
         let context = settings.context;
-        if !(1..=CONTEXT_LIMIT).contains(&context) {
+        if !(1..=weights.shape.context).contains(&context) {
             return Err("Straydog context must be within the native model limit".into());
         }
         if settings.prefill_batch_size != DERIVED_BATCH && !(1..=4096).contains(&settings.prefill_batch_size) {
@@ -1569,6 +1604,9 @@ impl Model {
         }
         if settings.speculative > MAX_DRAFTS {
             return Err(format!("Straydog speculative drafts must be between 0 and {MAX_DRAFTS}"));
+        }
+        if group.shape() != weights.shape {
+            return Err(format!("Straydog GPUs were made for {}, not the {} weights", group.shape().model, weights.shape.model));
         }
         crate::host::commit_note("start");
         let (layer_bytes, tail) = weights.placement_bytes(group.expert_parallel()?);
@@ -1581,12 +1619,12 @@ impl Model {
             return Err("Straydog prefill exceeds this GPU workspace capacity".into());
         }
         let context64 = context as u64;
-        let mut state_bytes = context_state_bytes(context64, drafting);
+        let mut state_bytes = context_state_bytes(context64, drafting, weights.shape);
         let attention_capable = group.batch_capacity() == 256;
-        let kv_bytes = attention_layers(drafting) * context64 * KV_POSITION_BYTES;
-        let fits = attention_capable && kv_fits_budget(context64, drafting, crate::gpu::KvFormat::selected(), group.memory()?.1);
+        let kv_bytes = attention_layers(drafting, weights.shape) * context64 * KV_POSITION_BYTES;
+        let fits = attention_capable && kv_fits_budget(context64, drafting, crate::gpu::KvFormat::selected(), group.memory()?.1, weights.shape);
         let host_capable = attention_capable && group.host_state_supported()?;
-        let recurrent_bytes = 36 * 48 * 128 * 128 * 4;
+        let recurrent_bytes = (weights.shape.delta_layers() * weights.shape.delta_value_heads * crate::shape::DELTA_HEAD * crate::shape::DELTA_HEAD * 4) as u64;
         // K/V beyond a quarter of the VRAM budget stays in mapped host memory, which the
         // GPU kernels read over the bus.
         let (mut host, mut batch) = (attention_capable && !fits && host_capable, asked);
@@ -1643,7 +1681,7 @@ impl Model {
             group.set_prestage(prestage_slots());
         }
         if !resident && !host && host_capable {
-            let kinds = (0..48).map(|layer| weights.expert_kinds(layer)).collect::<Result<Vec<_>>>()?;
+            let kinds = (0..weights.shape.layers).map(|layer| weights.expert_kinds(layer)).collect::<Result<Vec<_>>>()?;
             let requirements = partial_requirements(weights.dense_requirements(), &kinds, group.prestage_slots());
             let requirements = if drafting || (settings.speculative > 0 && weights.dflash2) {
                 let mut drafter_reqs = weights.drafter_requirements();
@@ -1864,7 +1902,7 @@ impl Model {
         }
         let mut two_drafts = false;
         if model.partial {
-            let pinned = checkpoint_bytes + if host { attention_layers(model.weights.drafter) * model.kv_capacity as u64 * kv_position_bytes() } else { 0 };
+            let pinned = checkpoint_bytes + if host { attention_layers(model.weights.drafter, model.shape()) * model.kv_capacity as u64 * kv_position_bytes() } else { 0 };
             // (the banks are locked behind "ready", by the worker: [`Model::bank_locks`]; the slots below are sized as they were with
             // the locks taken, and the plan has left the commit the locks need out of what the VRAM takes)
             model.plan_host_banks(pinned)?;
@@ -1889,7 +1927,7 @@ impl Model {
                 model.layer_prefill = false;
                 model.layer_prefill_forced = false;
             }
-            let experts = 48 * model.weights.tensor("blk.0.ffn_gate_exps.weight")?.dims.last().copied().unwrap_or(0) as u64;
+            let experts = model.shape().layers as u64 * model.weights.tensor("blk.0.ffn_gate_exps.weight")?.dims.last().copied().unwrap_or(0);
             two_drafts = cfg!(feature = "hip") && slots as f64 >= TWO_DRAFTS_START * experts as f64;
             crate::host::commit_note("expert slots");
         }
@@ -1909,7 +1947,7 @@ impl Model {
                 // Partially resident with less memory than the banks want: a token's rows are few, and what
                 // the cache would hold serves the banks the CPU reads hundreds of experts from a token.
                 let scarce = model.partial && {
-                    let banks = (0..48).try_fold(0, |sum, layer| Self::host_banks(&model.weights, layer).map(|banks| sum + banks.iter().map(|bank| bank.len() as u64).sum::<u64>()))?;
+                    let banks = (0..model.shape().layers).try_fold(0, |sum, layer| Self::host_banks(&model.weights, layer).map(|banks| sum + banks.iter().map(|bank| bank.len() as u64).sum::<u64>()))?;
                     model.weights.host_memory_bytes < 2 * banks
                 };
                 if scarce { budget.min(SCARCE_ROW_CACHE) } else { budget }
@@ -2051,7 +2089,14 @@ impl Model {
         for suffix in ["_down.weight", "_up.weight"] {
             operands.push(self.q8_projection(&format!("{prefix}{suffix}"))?);
         }
-        operands.push(self.projection(&format!("{prefix}_inject.weight"))?);
+        // (the GPU takes the inject matrix as floats: Qwen4's quantized one goes up decoded to F32)
+        let inject = format!("{prefix}_inject.weight");
+        let operand = self.projection(&inject)?;
+        operands.push(match operand.data {
+            Data::Bytes(bytes) if !matches!(operand.kind, 0 | 1 | 30) =>
+                Operand { key: format!("{inject}:f32"), data: Data::Decode(bytes, operand.kind), kind: 0, rows: operand.rows, cols: operand.cols },
+            _ => operand,
+        });
         Ok(operands)
     }
 
@@ -2108,44 +2153,55 @@ impl Model {
     }
 
     /// A layer's operands as decoder registration takes them for device `part`'s half of the heads (gpu/qwen_parts.hpp): a
-    /// DeltaNet's key heads 8p..8p+7 with the value heads that read them (16c + 8p.., c = 0, 1, 2), an attention layer's query
-    /// heads 12p..12p+11 with K/V head p; their rows of the projections and columns of the output projection.
+    /// DeltaNet's key heads 8p..8p+7 with the value heads that read them (16c + 8p.., c below the value heads a key head has:
+    /// Qwen3.8's three, Qwen4's two), an attention layer's half of the query heads (Qwen3.8's 12p..12p+11) with K/V head p; their
+    /// rows of the projections and columns of the output projection.
     fn part_operands(&self, layer: usize, part: usize) -> Result<Vec<Operand<'_>>> {
+        let shape = self.weights.shape;
         let prefix = format!("blk.{layer}.");
         let name = |suffix: &str| format!("{prefix}{suffix}");
         let p = part as u64;
+        let hidden = shape.hidden as u64;
         let mut operands = self.hc_operands(&name("hc_attn"))?;
         // (the MTP layer's float projections go up as Q8_0, as whole: crate::weights::drafter_quantized)
-        fn q8(operand: Operand<'_>) -> Operand<'_> {
+        fn q8(operand: Operand<'_>, shape: Shape) -> Operand<'_> {
             let float = matches!(operand.kind, 0 | 1 | 30);
             match operand.data {
-                Data::Gather(pieces) if float && crate::weights::drafter_quantized(operand.key.split(':').next().unwrap_or(""))
+                Data::Gather(pieces) if float && crate::weights::drafter_quantized(shape, operand.key.split(':').next().unwrap_or(""))
                     && operand.cols.is_multiple_of(32) =>
                     Operand { key: format!("{}:q8", operand.key), data: Data::QuantizeGather(pieces, operand.kind), kind: 8,
                               rows: operand.rows, cols: operand.cols },
                 data => Operand { data, ..operand },
             }
         }
-        if layer % 4 != 3 && layer < 48 {
-            let values = |width: u64| -> Vec<(u64, u64)> { (0..3).map(|c| ((16 * c + 8 * p) * width, 8 * width)).collect() };
-            let mut qkv = vec![(1024 * p, 1024), (2048 + 1024 * p, 1024)];
-            qkv.extend(values(128).into_iter().map(|(first, count)| (4096 + first, count)));
-            operands.push(self.part_rows(&name("attn_qkv.weight"), part, &qkv, 5120, 2560)?);
-            operands.push(self.part_rows(&name("attn_gate.weight"), part, &values(128), 3072, 2560)?);
-            operands.push(self.part_rows(&name("ssm_beta.weight"), part, &values(1), 24, 2560)?);
-            operands.push(self.part_rows(&name("ssm_alpha.weight"), part, &values(1), 24, 2560)?);
-            operands.push(self.part_columns(&name("ssm_out.weight"), part, &values(128), 2560, 6144)?);
-            operands.push(self.part_rows(&name("ssm_conv1d.weight"), part, &qkv, 5120, 4)?);
+        if !shape.is_attention(layer) {
+            let (keys, head) = (crate::shape::DELTA_KEY_HEADS as u64, crate::shape::DELTA_HEAD as u64);
+            let ratio = shape.delta_value_heads as u64 / keys;
+            let half = keys / 2;
+            let values = |width: u64| -> Vec<(u64, u64)> { (0..ratio).map(|c| ((keys * c + half * p) * width, half * width)).collect() };
+            // (queries, keys, then values: a part's half of the key heads of each, and its value heads)
+            let keys_width = keys * head;
+            let mut qkv = vec![(half * head * p, half * head), (keys_width + half * head * p, half * head)];
+            qkv.extend(values(head).into_iter().map(|(first, count)| (2 * keys_width + first, count)));
+            let qkv_rows = 2 * half * head + ratio * half * head;
+            operands.push(self.part_rows(&name("attn_qkv.weight"), part, &qkv, qkv_rows, hidden)?);
+            operands.push(self.part_rows(&name("attn_gate.weight"), part, &values(head), ratio * half * head, hidden)?);
+            operands.push(self.part_rows(&name("ssm_beta.weight"), part, &values(1), ratio * half, hidden)?);
+            operands.push(self.part_rows(&name("ssm_alpha.weight"), part, &values(1), ratio * half, hidden)?);
+            operands.push(self.part_columns(&name("ssm_out.weight"), part, &values(head), hidden, shape.delta_values() as u64)?);
+            operands.push(self.part_rows(&name("ssm_conv1d.weight"), part, &qkv, qkv_rows, 4)?);
             operands.push(self.part_values(&name("ssm_dt.bias"), part, &values(1))?);
             operands.push(self.part_values(&name("ssm_a"), part, &values(1))?);
             operands.push(self.vector(&name("ssm_norm.weight"), None)?);
         } else {
-            operands.push(q8(self.part_rows(&name("attn_q.weight"), part, &[(6144 * p, 6144)], 6144, 2560)?));
-            operands.push(q8(self.part_rows(&name("attn_k.weight"), part, &[(256 * p, 256)], 256, 2560)?));
-            operands.push(q8(self.part_rows(&name("attn_v.weight"), part, &[(256 * p, 256)], 256, 2560)?));
+            // (attn_q holds each query head's queries and output gate: a part's half of the heads is half of its rows)
+            let (queries, kv) = (shape.attention_width() as u64, crate::shape::ATTENTION_HEAD as u64);
+            operands.push(q8(self.part_rows(&name("attn_q.weight"), part, &[(queries * p, queries)], queries, hidden)?, shape));
+            operands.push(q8(self.part_rows(&name("attn_k.weight"), part, &[(kv * p, kv)], kv, hidden)?, shape));
+            operands.push(q8(self.part_rows(&name("attn_v.weight"), part, &[(kv * p, kv)], kv, hidden)?, shape));
             operands.push(self.q8_projection(&name("indexer.q_proj.weight"))?);
             operands.push(self.q8_projection(&name("indexer.k_proj.weight"))?);
-            operands.push(q8(self.part_columns(&name("attn_output.weight"), part, &[(3072 * p, 3072)], 2560, 6144)?));
+            operands.push(q8(self.part_columns(&name("attn_output.weight"), part, &[(queries / 2 * p, queries / 2)], hidden, queries)?, shape));
             for norm in ["attn_q_norm.weight", "attn_k_norm.weight", "indexer.q_norm.weight", "indexer.k_norm.weight"] {
                 operands.push(self.vector(&name(norm), None)?);
             }
@@ -2266,15 +2322,15 @@ impl Model {
     /// the rest on the CPU. Which ones a draft routes to follows the text (the 256 most used of one set of prompts cover 78% of
     /// another's routes), so no fixed list would do, and the whole bank cost the other layers 16% more CPU routes.
     fn register_hybrid_drafter(&mut self) -> Result<()> {
-        let prefix = "blk.48.";
+        let prefix = &format!("blk.{}.", self.weights.shape.mtp_layer());
         let mut operands = Vec::new();
         for role in ["gate", "up", "down"] {
             operands.push(self.q8_projection(&format!("{prefix}ffn_{role}_shexp.weight"))?);
         }
         operands.push(self.router(&format!("{prefix}ffn_gate_inp.weight"))?);
         operands.push(self.mix_row(&format!("{prefix}ffn_gate_inp_shexp.weight"))?);
-        let banks = Self::host_banks(&self.weights, 48)?;
-        let kinds = self.weights.expert_kinds(48)?;
+        let banks = Self::host_banks(&self.weights, self.weights.shape.layers)?;
+        let kinds = self.weights.expert_kinds(self.weights.shape.layers)?;
         // SAFETY of the borrows: banks and operands point into the weights, which outlive the group.
         let (operands, banks): (Vec<Operand<'static>>, [&'static [u8]; 3]) = unsafe {
             (std::mem::transmute::<Vec<Operand<'_>>, Vec<Operand<'static>>>(operands),
@@ -2289,7 +2345,7 @@ impl Model {
         if !self.group.hybrid_supported()? {
             return Ok(false);
         }
-        let kinds = (0..48).map(|layer| self.weights.expert_kinds(layer)).collect::<Result<Vec<_>>>()?;
+        let kinds = (0..self.weights.shape.layers).map(|layer| self.weights.expert_kinds(layer)).collect::<Result<Vec<_>>>()?;
         let requirements = partial_requirements(self.weights.dense_requirements(), &kinds, self.group.prestage_slots());
         // The drafter when its layer and a verification's buffers leave the expert slots their share.
         let mut drafter_reqs = self.weights.drafter_requirements();
@@ -2505,41 +2561,53 @@ fn wide_placement(weights: &Weights, group: &Group, context: u64, batch: usize, 
     Ok((0, note))
 }
 
-fn validate_geometry(weights: &Weights) -> Result<()> {
+/// Whether the weights hold every tensor the engine reads at its shape's sizes.
+pub fn validate_geometry(weights: &Weights) -> Result<()> {
+    let shape = weights.shape;
+    let (hidden, hc, rank, experts, width) = (shape.hidden as u64, shape.hc_width() as u64, shape.hc_rank as u64, shape.experts as u64,
+                                              shape.expert_width as u64);
+    let (channels, values, queries) = (shape.delta_channels() as u64, shape.delta_values() as u64, shape.attention_width() as u64);
+    let kv = (crate::shape::KV_HEADS * crate::shape::ATTENTION_HEAD) as u64;
+    let table = weights.tensor("per_layer_token_embd.weight")?.dims.last().copied().unwrap_or(0);
     let mut expected: Vec<(String, Vec<u64>)> = vec![
-        ("token_embd.weight".into(), vec![2560, 248320]),
-        ("output.weight".into(), vec![2560, 248320]),
-        ("per_layer_token_embd.weight".into(), vec![160, 320001536]),
-        ("output_hc_norm.weight".into(), vec![10240]),
-        ("output_hc_down.weight".into(), vec![10240, 320]),
-        ("output_hc_up.weight".into(), vec![320, 10240]),
+        ("token_embd.weight".into(), vec![hidden, VOCABULARY as u64]),
+        ("output.weight".into(), vec![hidden, VOCABULARY as u64]),
+        ("per_layer_token_embd.weight".into(), vec![shape.ple_width as u64, table]),
+        ("output_hc_norm.weight".into(), vec![hc]),
+        ("output_hc_down.weight".into(), vec![hc, rank]),
+        ("output_hc_up.weight".into(), vec![rank, hc]),
     ];
-    for layer in 0..48 {
+    // (the table's rows: sixteen heads' vocabularies, as the hashes index them)
+    let heads: i64 = weights.integer_arrays.get("qwen4exp.ple.head_vocab_sizes").map_or(0, |sizes| sizes.iter().sum());
+    if table == 0 || heads as u64 > table {
+        return Err("Straydog model geometry mismatch: per_layer_token_embd.weight".into());
+    }
+    for layer in 0..shape.layers {
         let prefix = format!("blk.{layer}.");
         for operation in ["hc_attn", "hc_ffn"] {
-            expected.push((format!("{prefix}{operation}_norm.weight"), vec![10240]));
-            expected.push((format!("{prefix}{operation}_down.weight"), vec![10240, 320]));
-            expected.push((format!("{prefix}{operation}_up.weight"), vec![320, 10240]));
-            expected.push((format!("{prefix}{operation}_inject.weight"), vec![10240, 4]));
+            expected.push((format!("{prefix}{operation}_norm.weight"), vec![hc]));
+            expected.push((format!("{prefix}{operation}_down.weight"), vec![hc, rank]));
+            expected.push((format!("{prefix}{operation}_up.weight"), vec![rank, hc]));
+            expected.push((format!("{prefix}{operation}_inject.weight"), vec![hc, crate::shape::STREAMS as u64]));
         }
-        expected.push((format!("{prefix}ffn_gate_inp.weight"), vec![2560, 512]));
-        expected.push((format!("{prefix}ffn_gate_inp_shexp.weight"), vec![2560]));
-        expected.push((format!("{prefix}ffn_gate_exps.weight"), vec![2560, 640, 512]));
-        expected.push((format!("{prefix}ffn_up_exps.weight"), vec![2560, 640, 512]));
-        expected.push((format!("{prefix}ffn_down_exps.weight"), vec![640, 2560, 512]));
-        let shapes: &[(&str, [u64; 2])] = if layer % 4 != 3 {
-            &[("attn_qkv.weight", [2560, 10240]), ("attn_gate.weight", [2560, 6144]), ("ssm_conv1d.weight", [4, 10240]),
-              ("ssm_out.weight", [6144, 2560])]
+        expected.push((format!("{prefix}ffn_gate_inp.weight"), vec![hidden, experts]));
+        expected.push((format!("{prefix}ffn_gate_inp_shexp.weight"), vec![hidden]));
+        expected.push((format!("{prefix}ffn_gate_exps.weight"), vec![hidden, width, experts]));
+        expected.push((format!("{prefix}ffn_up_exps.weight"), vec![hidden, width, experts]));
+        expected.push((format!("{prefix}ffn_down_exps.weight"), vec![width, hidden, experts]));
+        let shapes: [(&str, [u64; 2]); 4] = if !shape.is_attention(layer) {
+            [("attn_qkv.weight", [hidden, channels]), ("attn_gate.weight", [hidden, values]), ("ssm_conv1d.weight", [4, channels]),
+             ("ssm_out.weight", [values, hidden])]
         } else {
-            &[("attn_q.weight", [2560, 12288]), ("attn_k.weight", [2560, 512]), ("attn_v.weight", [2560, 512]),
-              ("attn_output.weight", [6144, 2560])]
+            [("attn_q.weight", [hidden, 2 * queries]), ("attn_k.weight", [hidden, kv]), ("attn_v.weight", [hidden, kv]),
+             ("attn_output.weight", [queries, hidden])]
         };
-        for (name, shape) in shapes {
-            expected.push((format!("{prefix}{name}"), shape.to_vec()));
+        for (name, dims) in shapes {
+            expected.push((format!("{prefix}{name}"), dims.to_vec()));
         }
     }
-    for (name, shape) in expected {
-        if weights.shape(&name)? != shape.as_slice() {
+    for (name, dims) in expected {
+        if weights.shape(&name)? != dims.as_slice() {
             return Err(format!("Straydog model geometry mismatch: {name}"));
         }
     }

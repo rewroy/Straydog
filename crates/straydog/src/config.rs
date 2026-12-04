@@ -445,7 +445,7 @@ fn bundle_of_shard(shard: &Path) -> Result<(PathBuf, Option<bundle::Id>), String
 
 /// The directory of the pinned drafter (MTP or DFlash2) given as a file.
 fn drafter_directory(file: &Path) -> Result<PathBuf, String> {
-    let pin = bundle::bundle(bundle::BUNDLES[0])?.drafter;
+    let pin = bundle::bundle(bundle::BUNDLES[0])?.drafter.ok_or("Qwen3.8's MTP drafter is not pinned")?;
     let name = file.file_name().and_then(|name| name.to_str());
     if name != Some(pin.name.as_str()) && name != Some(straydog_engine::dflash2::FILE_NAME) {
         return Err(format!(
@@ -506,6 +506,8 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
             let path = path.canonicalize().map_err(|exc| format!("drafter {}: {exc}", path.display()))?;
             Some(if path.is_file() { drafter_directory(&path)? } else { path })
         }
+        // (a model whose GGUF holds its MTP layer drafts with it, as one with a pinned drafter file does once it is given)
+        None if !on_demand && bundle::bundle(id)?.drafter.is_none() => Some(model.clone()),
         None => None,
     };
     let is_dflash2 = model_draft
@@ -570,7 +572,9 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     });
     // Enough for the context's state (K/V stays on the host when it exceeds a quarter of the
     // GPU budget), rounded up to half a GiB.
-    let needed = (context_state_bytes(u64::from(ctx_size), draft_max > 0) as f64 / (1u64 << 30) as f64 * 2.0).ceil() / 2.0;
+    // (DeepSeek-V4.1's state is its engine's own: Qwen3.8's estimate stands for it here, as it always did)
+    let shape = straydog_engine::shape::of_model(id.model).unwrap_or(straydog_engine::shape::QWEN38);
+    let needed = (context_state_bytes(u64::from(ctx_size), draft_max > 0, shape) as f64 / (1u64 << 30) as f64 * 2.0).ceil() / 2.0;
     let state_ram = options.state_ram.unwrap_or(needed.max(1.0));
     if !(0.01..=256.0).contains(&state_ram) {
         return Err("--state-ram must be between 0.01 and 256 GiB".into());

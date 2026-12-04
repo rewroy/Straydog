@@ -6,7 +6,8 @@
 //! With their layers in parts (Group::enable_parts, gpu/qwen_parts.hpp), both run every layer but
 //! the MTP layer, each its half of the heads and experts.
 
-use crate::gpu::{Backend, Head, Operand, Result, StatePart, WIDTH};
+use crate::gpu::{Backend, Head, Operand, Result, StatePart};
+use crate::shape::Shape;
 use crate::weights::layer_of;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +43,8 @@ pub struct Group {
     /// Staging slots beyond the chunks' two buffers, on each device, for the experts of a wide read's layer asked for ahead (see
     /// `crate::model::PRESTAGE_SLOTS`).
     prestage: u64,
+    /// The model's sizes: its layers (the MTP layer after them), its experts and their width.
+    shape: Shape,
 }
 
 /// Where a layer tensor goes when the layers are in parts: halves (rows or columns of its heads, of the shared expert's width), or
@@ -70,8 +73,8 @@ impl Share {
 }
 
 impl Group {
-    /// One backend per device, each with its own VRAM budget (`budgets`, in `devices` order).
-    pub fn new(devices: &[usize], budgets: &[u64], split_mode: SplitMode) -> Result<Group> {
+    /// One backend per device, each with its own VRAM budget (`budgets`, in `devices` order), for a model of `shape`.
+    pub fn new(devices: &[usize], budgets: &[u64], split_mode: SplitMode, shape: Shape) -> Result<Group> {
         let mut distinct = devices.to_vec();
         distinct.sort_unstable();
         distinct.dedup();
@@ -81,7 +84,11 @@ impl Group {
         if budgets.len() != devices.len() {
             return Err("Straydog needs one VRAM budget per GPU".into());
         }
-        let backends = devices.iter().zip(budgets).map(|(&device, &budget)| Backend::new(device, budget)).collect::<Result<Vec<_>>>()?;
+        let mut backends = devices.iter().zip(budgets).map(|(&device, &budget)| Backend::new(device, budget)).collect::<Result<Vec<_>>>()?;
+        // (each device learns the model's sizes before anything of it is made: its parts, its layers)
+        for backend in &mut backends {
+            backend.set_shape(shape)?;
+        }
         // A decode row's projections take INT8 activations (STRAYDOG_Q8=0 keeps them F32)
         if std::env::var("STRAYDOG_Q8").map_or(true, |value| value != "0") {
             for backend in &backends {
@@ -90,8 +97,8 @@ impl Group {
         }
         let baseline = backends.iter().map(|backend| backend.memory().map(|(used, _)| used)).collect::<Result<_>>()?;
         // An even split until the weights are balanced.
-        let starts = (0..devices.len()).map(|index| (index * 48).div_ceil(devices.len())).collect();
-        let mut group = Group { backends, starts, baseline, split_mode, linked: false, parts: false, mtp_parts: false, prestage: 0 };
+        let starts = (0..devices.len()).map(|index| (index * shape.layers).div_ceil(devices.len())).collect();
+        let mut group = Group { backends, starts, baseline, split_mode, linked: false, parts: false, mtp_parts: false, prestage: 0, shape };
         group.assign_roles()?;
         Ok(group)
     }
@@ -168,9 +175,15 @@ impl Group {
         self.mtp_parts
     }
 
+    /// The model's sizes.
+    pub fn shape(&self) -> Shape {
+        self.shape
+    }
+
     /// Whether `key`'s tensor belongs to a layer in parts.
     fn parted(&self, key: &str) -> bool {
-        self.parts && (layer_of(key) < 48 || (self.mtp_parts && key.starts_with("blk.48.")))
+        let mtp = self.shape.mtp_layer();
+        self.parts && (layer_of(key) < mtp || (self.mtp_parts && layer_of(key) == mtp))
     }
 
     /// Routed experts [first, first + count) device `index` holds under expert parallelism.
@@ -179,11 +192,12 @@ impl Group {
         if index == 0 { (0, half) } else { (half, experts - half) }
     }
 
-    /// Split the 48 layers into contiguous ranges with the smallest largest weight share; the
+    /// Split the model's layers into contiguous ranges with the smallest largest weight share; the
     /// last device also holds `tail` (head, MTP layer). Decided before anything is placed.
     pub fn balance_layers(&mut self, layer_bytes: &[u64], tail: u64) -> Result<()> {
         let count = self.backends.len();
-        if layer_bytes.len() != 48 {
+        let layers = self.shape.layers;
+        if layer_bytes.len() != layers {
             return Err("invalid Straydog layer sizes".into());
         }
         for (backend, baseline) in self.backends.iter().zip(&self.baseline) {
@@ -203,8 +217,9 @@ impl Group {
         #[allow(clippy::too_many_arguments)]
         fn search(first: usize, chosen: &mut Vec<usize>, count: usize, prefix: &[u64], tail: u64, budgets: &[u64],
                   best: &mut Option<u128>, starts: &mut Vec<usize>) {
+            let layers = prefix.len() - 1;
             if chosen.len() == count - 1 {
-                let bounds: Vec<usize> = std::iter::once(0).chain(chosen.iter().copied()).chain([48]).collect();
+                let bounds: Vec<usize> = std::iter::once(0).chain(chosen.iter().copied()).chain([layers]).collect();
                 let mut loads: Vec<u64> = (0..count).map(|i| prefix[bounds[i + 1]] - prefix[bounds[i]]).collect();
                 *loads.last_mut().unwrap() += tail;
                 let fullest = loads.iter().zip(budgets).map(|(&load, &budget)| ((load as u128) << 64) / budget as u128).max().unwrap();
@@ -214,7 +229,7 @@ impl Group {
                 }
                 return;
             }
-            for split in first..48 - (count - 2 - chosen.len()) {
+            for split in first..layers - (count - 2 - chosen.len()) {
                 chosen.push(split);
                 search(split + 1, chosen, count, prefix, tail, budgets, best, starts);
                 chosen.pop();
@@ -232,7 +247,7 @@ impl Group {
 
     /// Move the boundary between two devices' layers; only before anything is placed.
     pub fn set_split(&mut self, first: usize) -> Result<()> {
-        if self.backends.len() != 2 || !(1..48).contains(&first) {
+        if self.backends.len() != 2 || !(1..self.shape.layers).contains(&first) {
             return Err("invalid Straydog layer split".into());
         }
         for (backend, baseline) in self.backends.iter().zip(&self.baseline) {
@@ -276,7 +291,7 @@ impl Group {
     /// the MTP layer go with the last.
     pub fn index(&self, name: &str) -> usize {
         let layer = layer_of(name);
-        if layer >= 48 {
+        if layer >= self.shape.layers {
             return self.backends.len() - 1;
         }
         self.starts.iter().rposition(|start| layer >= *start).unwrap()
@@ -306,9 +321,10 @@ impl Group {
         let parallel = self.expert_parallel()?;
         for (key, size) in requirements {
             let layer = layer_of(key);
-            if parallel && (layer < 48 || self.parted(key)) && key.ends_with("_exps.weight") {
+            if parallel && (layer < self.shape.layers || self.parted(key)) && key.ends_with("_exps.weight") {
+                let experts = self.shape.experts as u64;
                 for (index, group) in groups.iter_mut().enumerate() {
-                    *group += size * Self::expert_half(index, 512).1 / 512;
+                    *group += size * Self::expert_half(index, experts).1 / experts;
                 }
                 continue;
             }
@@ -335,7 +351,7 @@ impl Group {
     /// layer keeps its experts whole unless it is in parts.
     pub fn register_resident_moe(&mut self, prefix: &str, operands: &[Operand], experts: u64) -> Result<()> {
         let owner = self.index(prefix);
-        if !self.expert_parallel()? || (layer_of(prefix) >= 48 && !self.parted(prefix)) {
+        if !self.expert_parallel()? || (layer_of(prefix) >= self.shape.layers && !self.parted(prefix)) {
             return self.backends[owner].register_resident_moe(prefix, operands, experts, 0, experts, true, false);
         }
         if !self.linked {
@@ -364,7 +380,7 @@ impl Group {
             parts.extend(operands[3..].iter().cloned());
             self.backends[index].register_resident_moe(prefix, &parts, experts, first, count, shared, helper)?;
             if self.parts {
-                self.backends[index].attach_shared_half(prefix, &Self::shared_half(&operands[3..6], index as u64)?)?;
+                self.backends[index].attach_shared_half(prefix, &Self::shared_half(&operands[3..6], index as u64, self.shape.expert_width as u64)?)?;
             }
         }
         Ok(())
@@ -372,7 +388,8 @@ impl Group {
 
     /// Part `part`'s half of a shared expert's width (gate, up, down): rows [320 part, +320) of gate and up, those columns of
     /// down.
-    fn shared_half<'a>(operands: &[Operand<'a>], part: u64) -> Result<Vec<Operand<'a>>> {
+    fn shared_half<'a>(operands: &[Operand<'a>], part: u64, width: u64) -> Result<Vec<Operand<'a>>> {
+        let half_width = width / 2;
         let mut half = Vec::with_capacity(3);
         for (role, operand) in operands.iter().enumerate() {
             // (the MTP layer's float matrices quantized as they upload, Model::q8_projection: halves of their own bytes)
@@ -385,24 +402,24 @@ impl Group {
             let pitch = bytes.len() as u64 / operand.rows;
             let key = format!("{}:half{part}", operand.key);
             if role < 2 {
-                if operand.rows != 640 {
+                if operand.rows != width {
                     return Err("invalid Straydog shared expert".into());
                 }
-                let rows = &bytes[(320 * part * pitch) as usize..(320 * (part + 1) * pitch) as usize];
+                let rows = &bytes[(half_width * part * pitch) as usize..(half_width * (part + 1) * pitch) as usize];
                 let data = source.map_or(crate::gpu::Data::Bytes(rows), |kind| crate::gpu::Data::Quantize(rows, kind));
-                half.push(Operand { key, data, kind: operand.kind, rows: 320, cols: operand.cols });
+                half.push(Operand { key, data, kind: operand.kind, rows: half_width, cols: operand.cols });
             } else {
-                let width = crate::formats::matrix_bytes(kind, 1, 320).ok_or("Straydog shared expert columns do not fill blocks")? as u64;
-                if operand.cols != 640 || pitch != 2 * width {
+                let width_bytes = crate::formats::matrix_bytes(kind, 1, half_width as usize).ok_or("Straydog shared expert columns do not fill blocks")? as u64;
+                if operand.cols != width || pitch != 2 * width_bytes {
                     return Err("invalid Straydog shared expert".into());
                 }
-                let columns = crate::gpu::Columns { pitch, first: part * width, width, to_pitch: width };
+                let columns = crate::gpu::Columns { pitch, first: part * width_bytes, width: width_bytes, to_pitch: width_bytes };
                 let pieces = vec![crate::gpu::Piece { source: bytes, at: 0, columns: Some(columns) }];
                 let data = match source {
                     None => crate::gpu::Data::Gather(pieces),
                     Some(kind) => crate::gpu::Data::QuantizeGather(pieces, kind),
                 };
-                half.push(Operand { key, data, kind: operand.kind, rows: operand.rows, cols: 320 });
+                half.push(Operand { key, data, kind: operand.kind, rows: operand.rows, cols: half_width });
             }
         }
         Ok(half)
@@ -431,24 +448,26 @@ impl Group {
 
     /// The remaining layers partitioned at the device boundaries.
     pub fn decoder_spans(&self, start: usize) -> Vec<(usize, usize)> {
+        let layers = self.shape.layers;
         if self.parts {
-            return vec![(start, 48)];
+            return vec![(start, layers)];
         }
         let mut spans = Vec::new();
         let mut begin = start;
-        for layer in start + 1..48 {
+        for layer in start + 1..layers {
             if self.owner(layer) != self.owner(begin) {
                 spans.push((begin, layer));
                 begin = layer;
             }
         }
-        spans.push((begin, 48));
+        spans.push((begin, layers));
         spans
     }
 
     /// Whether [begin, end) are layers in parts, run on both devices.
     fn in_parts(&self, begin: usize, end: usize) -> bool {
-        self.parts && begin < end && (end <= 48 || (self.mtp_parts && (begin, end) == (48, 49)))
+        let mtp = self.shape.mtp_layer();
+        self.parts && begin < end && (end <= mtp || (self.mtp_parts && (begin, end) == (mtp, mtp + 1)))
     }
 
     /// The two devices of a pair, each as a `&mut` of its own (the Vec split once, so that two threads take one each, with nothing but the
@@ -564,7 +583,7 @@ impl Group {
     /// layer's) while the MTP layer reads them: two devices, the MTP prologue's and the MTP
     /// layer's being the last.
     pub fn mtp_stash(&self) -> bool {
-        let mtp = self.owner(48);
+        let mtp = self.owner(self.shape.mtp_layer());
         !self.mtp_parts && mtp == self.backends.len() - 1 && self.owner(0) != mtp
     }
 
@@ -572,12 +591,12 @@ impl Group {
     /// workspace (see [`Group::mtp_stash`]).
     pub fn mtp_prompt_rows(&mut self, operands: &[Operand], first: usize, count: usize, previous: Option<&[f32]>,
                            embeddings: &[f32], position: u64) -> Result<()> {
-        let (mtp, stash) = (self.owner(48), self.owner(0));
+        let (mtp, stash) = (self.owner(self.shape.mtp_layer()), self.owner(0));
         if !self.mtp_stash() {
             return Err("Straydog has no device to keep MTP prompt rows on".into());
         }
         let (low, high) = self.backends.split_at_mut(mtp);
-        high[0].mtp_prompt_rows(&low[stash], operands, 0, first, count, previous, embeddings, position, 48)
+        high[0].mtp_prompt_rows(&low[stash], operands, 0, first, count, previous, embeddings, position, self.shape.mtp_layer())
     }
 
     /// Move prompt rows from the device of layer `from` to the device of layer `to`, GPU to GPU;
@@ -585,8 +604,9 @@ impl Group {
     pub fn prefill_handoff(&mut self, from: usize, to: usize, steps: u64) -> Result<bool> {
         // (layers in parts leave their rows on both devices: those of the last layer are already where the first's are,
         // the MTP layer's stash)
-        if self.parts && from < 48 && to < 48 {
-            return Ok(from == 47 && to == 0);
+        let layers = self.shape.layers;
+        if self.parts && from < layers && to < layers {
+            return Ok(from == layers - 1 && to == 0);
         }
         let (source, target) = (self.owner(from), self.owner(to));
         if source == target {
@@ -598,21 +618,21 @@ impl Group {
 
     /// Whether a deferred prompt's MTP pairs stay on the MTP layer's device (see [`Backend::mtp_keep`]).
     pub fn keeps_mtp_rows(&self) -> bool {
-        let mtp = self.owner(48);
-        self.backends[mtp].keeps_mtp_rows && self.owner(47) == mtp && self.owner(0) != mtp
+        let mtp = self.owner(self.shape.mtp_layer());
+        self.backends[mtp].keeps_mtp_rows && self.owner(self.shape.layers - 1) == mtp && self.owner(0) != mtp
     }
 
     pub fn mtp_keep(&mut self, steps: u64, previous: u64, host: Option<&[f32]>) -> Result<()> {
         if self.mtp_parts {
             return self.backends.iter_mut().try_for_each(|backend| backend.mtp_keep(steps, previous, host));
         }
-        let mtp = self.owner(48);
+        let mtp = self.owner(self.shape.mtp_layer());
         self.backends[mtp].mtp_keep(steps, previous, host)
     }
 
     /// Row `index` of the rows the MTP layer's device keeps (see [`Backend::mtp_keep`]).
     pub fn mtp_kept_row(&mut self, index: u64) -> Result<Vec<f32>> {
-        let mtp = self.owner(48);
+        let mtp = self.owner(self.shape.mtp_layer());
         self.backends[mtp].mtp_kept_row(index)
     }
 
@@ -620,7 +640,7 @@ impl Group {
         if self.mtp_parts {
             return self.backends.iter_mut().try_for_each(|backend| backend.mtp_embed(embeddings));
         }
-        let mtp = self.owner(48);
+        let mtp = self.owner(self.shape.mtp_layer());
         self.backends[mtp].mtp_embed(embeddings)
     }
 
@@ -634,18 +654,19 @@ impl Group {
             }
             return Ok(());
         }
-        let mtp = self.owner(48);
+        let mtp = self.owner(self.shape.mtp_layer());
         self.backends[mtp].mtp_prompt_kept(operands, row, offset, count, position)
     }
 
     /// The MTP layer in parts over a batch's `count` pairs from `position`, which [`Group::mtp_prompt_kept`]'s prologues left in
     /// the workspaces: the layer reads the prompt in its batches, not in the prologue's pieces of 512 rows.
     pub fn mtp_prompt_layer(&mut self, position: u64, count: u64) -> Result<()> {
+        let mtp = self.shape.mtp_layer();
         if count > 1 {
-            return self.prefill_layers(48, 49, None, position, count, 0).map(drop);
+            return self.prefill_layers(mtp, mtp + 1, None, position, count, 0).map(drop);
         }
-        self.on_both(|backend| backend.verify_queue_rows(48, 49, None, 1, position),
-                     |backend| backend.verify_queue_rows(48, 49, None, 1, position))?;
+        self.on_both(|backend| backend.verify_queue_rows(mtp, mtp + 1, None, 1, position),
+                     |backend| backend.verify_queue_rows(mtp, mtp + 1, None, 1, position))?;
         crate::gpu::parts_settle(&self.backends[0], &self.backends[1])
     }
 
@@ -731,7 +752,7 @@ impl Group {
     /// Whether a verification's spans and head can follow each other on the devices with no wait on the host: the
     /// first layer and the PLE layer on one device, the last layer on the head's.
     pub fn chains_verification(&self) -> bool {
-        self.front_chained() && (self.parts || self.owner(47) == self.backends.len() - 1)
+        self.front_chained() && (self.parts || self.owner(self.shape.layers - 1) == self.backends.len() - 1)
     }
 
     /// Span [begin, end) of a chained verification, queued over the rows the span before it (ending at `after`) left: moved
@@ -1025,11 +1046,11 @@ impl Group {
     /// The MTP layer's prologue and then the layer on its rows in one call, the rows staying on the device, where the layer is whole on the
     /// prologue's device ([`Backend::mtp_prologue_span`]); elsewhere nothing is done (false) and the caller takes the two steps.
     pub fn mtp_prologue_span(&mut self, operands: &[Operand], embeddings: &[f32], hidden: &[f32], position: u64) -> Result<bool> {
-        let last = self.backends.len() - 1;
-        if self.in_parts(48, 49) || self.owner_of_span(48, 49)? != last {
+        let (last, mtp) = (self.backends.len() - 1, self.shape.mtp_layer());
+        if self.in_parts(mtp, mtp + 1) || self.owner_of_span(mtp, mtp + 1)? != last {
             return Ok(false);
         }
-        self.backends[last].mtp_prologue_span(operands, embeddings, hidden, 48, position).map(|()| true)
+        self.backends[last].mtp_prologue_span(operands, embeddings, hidden, mtp, position).map(|()| true)
     }
 
     /// One drafting step on the MTP layer's device, or on both when it is in parts (see [`Backend::draft_step`],
@@ -1037,21 +1058,21 @@ impl Group {
     /// half of the vocabulary runs on the first GPU, as in [`Group::output_head`].
     pub fn draft_step(&mut self, operands: &[Operand], position: u64, embeddings: &[f32], hidden: Option<&[f32]>, previous: u64, top: usize)
                       -> Result<Option<crate::gpu::Draft>> {
-        let last = self.backends.len() - 1;
+        let (last, mtp, width) = (self.backends.len() - 1, self.shape.mtp_layer(), self.shape.hc_width());
         let lower = if operands.len() == 8 { self.pin_head(&operands[7])? } else { None };
         if self.mtp_parts {
             // The layer's parts queued on both, then the head on the second's rows.
             let prologue = &operands[..4];
-            self.on_both(|backend| backend.draft_queue(prologue, 48, position, embeddings, hidden, previous),
-                         |backend| backend.draft_queue(prologue, 48, position, embeddings, hidden, previous))?;
+            self.on_both(|backend| backend.draft_queue(prologue, mtp, position, embeddings, hidden, previous),
+                         |backend| backend.draft_queue(prologue, mtp, position, embeddings, hidden, previous))?;
             if operands.len() == 8 {
-                let steps = hidden.map_or(1, |hidden| hidden.len() / crate::gpu::WIDTH) as u64;
-                return self.backends[last].draft_head(&operands[4..], 48, steps - 1, lower, top).map(Some);
+                let steps = hidden.map_or(1, |hidden| hidden.len() / width) as u64;
+                return self.backends[last].draft_head(&operands[4..], mtp, steps - 1, lower, top).map(Some);
             }
             crate::gpu::parts_settle(&self.backends[0], &self.backends[1])?;
             return Ok(None);
         }
-        self.backends[last].draft_step(operands, 48, position, embeddings, hidden, previous, lower, top)
+        self.backends[last].draft_step(operands, mtp, position, embeddings, hidden, previous, lower, top)
     }
 
     /// A draft's vocabulary on the MTP layer's device when the head is split across the GPUs (see
@@ -1305,7 +1326,7 @@ impl Group {
         if self.prestage == 0 {
             return Ok(0);
         }
-        let end = self.starts.get(index + 1).copied().unwrap_or(48);
+        let end = self.starts.get(index + 1).copied().unwrap_or(self.shape.layers);
         let layers = (end - self.starts[index]) as u64;
         let beyond = self.backends[index].experts_beyond_slots(layers, crate::model::STAGING_SLOTS, crate::model::SLOTS_MARGIN)?;
         Ok(if beyond == 0 { 0 } else { ((beyond * 5 / 4).max(32).min(self.prestage) + 1) & !1 })
@@ -1475,7 +1496,7 @@ impl Group {
     }
 
     fn owned_layers(&self, index: usize, drafter: bool) -> Vec<usize> {
-        (0..if drafter { 49 } else { 48 }).filter(|layer| self.owner(*layer) == index || self.parted(&format!("blk.{layer}."))).collect()
+        (0..self.shape.layers + usize::from(drafter)).filter(|layer| self.owner(*layer) == index || self.parted(&format!("blk.{layer}."))).collect()
     }
 
     /// Reserve each layer's state on its owner (and the MTP layer's) before accepting
@@ -1769,11 +1790,6 @@ const SHARED_BLOCKS_FLOATS: u64 = 2048 * 512 / 2;
 fn sums_capacity(context: u64, prefill: u64) -> u64 {
     let rows = context.min(prefill);
     ((rows.div_ceil(2) * 2568).div_ceil(2)).max(SHARED_BLOCKS_FLOATS).next_multiple_of(8)
-}
-
-/// Rows of 10240 in `values`.
-pub fn row_count(values: &[f32]) -> usize {
-    values.len() / WIDTH
 }
 
 impl crate::banks::HostPointers for Group {

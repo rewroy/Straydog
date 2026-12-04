@@ -31,6 +31,7 @@ pub mod reuse;
 pub mod routes;
 pub mod rows;
 pub mod sampling;
+pub mod shape;
 pub mod storage;
 pub mod text;
 pub mod transfer;

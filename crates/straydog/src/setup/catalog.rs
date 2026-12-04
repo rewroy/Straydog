@@ -10,6 +10,7 @@ use straydog_engine::arch::served::{HOST_OTHER, HOST_SHARE, RESERVE};
 use straydog_engine::bundle::{self, Asset, Footprint, Id, DEEPSEEK, ISTA, MODEL, UNSLOTH};
 use straydog_engine::model::{checkpoint_bytes, partial_slot_bytes, SCARCE_ROW_CACHE, STARTING_KV};
 use straydog_engine::rows::{auto_budget as row_cache_budget, DEFAULT_CACHE_BYTES};
+use straydog_engine::shape::Shape;
 use straydog_engine::verity::Geometry;
 
 use super::machine::{Gpu, Machine};
@@ -400,17 +401,19 @@ fn pinned_dense(entry: &Entry) -> u64 {
     entry.footprint.dense.saturating_sub(626_442_240 + embeddings)
 }
 
-/// The largest expert of a bundle, which sizes the staging slots: a third over the average (IQ3_XXS: 2329600 bytes, 1746133 on average).
-fn largest_expert(entry: &Entry) -> u64 {
-    entry.footprint.experts / (48 * 512) / 3 * 4
+/// The largest expert of a bundle of a `shape`d model, which sizes the staging slots: a third over the average (Qwen3.8's IQ3_XXS: 2329600
+/// bytes, 1746133 on average).
+fn largest_expert(entry: &Entry, shape: Shape) -> u64 {
+    entry.footprint.experts / (shape.layers * shape.experts) as u64 / 3 * 4
 }
 
 /// The VRAM `budgets` leave a partially resident Qwen3.8's expert slots with `context` tokens, by the
 /// placement's own arithmetic (`straydog_engine::model::partial_slot_bytes`), the pinned weights shared out
 /// over the GPUs; None if it would not start, or could not grow its K/V to the context.
 fn partial_room(entry: &Entry, budgets: &[u64], context: u64) -> Option<u64> {
+    let shape = straydog_engine::shape::of_model(entry.id.model)?;
     let dense = pinned_dense(entry) / budgets.len() as u64;
-    budgets.iter().map(|&budget| partial_slot_bytes(dense, largest_expert(entry), context, PARTIAL_BATCH, budget)).sum()
+    budgets.iter().map(|&budget| partial_slot_bytes(dense, largest_expert(entry, shape), context, PARTIAL_BATCH, budget, shape)).sum()
 }
 
 /// The VRAM a bundle needs at the least to start with `context` tokens, as `--vram` gives it (the margin of
@@ -486,7 +489,8 @@ fn fit_on(windows: bool, entry: &Entry, machine: &Machine, context: u64) -> Fit 
     }
     let beyond = entry.footprint.experts - room;
     let rows = row_cache(entry, machine.ram, state);
-    let keep = share.saturating_sub(HOST_OTHER + checkpoint_bytes() + rows);
+    let checkpoints = straydog_engine::shape::of_model(entry.id.model).map_or(0, checkpoint_bytes);
+    let keep = share.saturating_sub(HOST_OTHER + checkpoints + rows);
     if beyond <= keep.saturating_sub(state) {
         return Fit::Ram(beyond);
     }
@@ -781,7 +785,7 @@ pub(crate) mod tests {
         let starts = |gib: f64| {
             let budget = (gib * GIB_F) as u64;
             let ours = entry("IQ3_XXS");
-            partial_slot_bytes(pinned_dense(&ours), 2_329_600, 32_768, PARTIAL_BATCH, budget).is_some()
+            partial_slot_bytes(pinned_dense(&ours), 2_329_600, 32_768, PARTIAL_BATCH, budget, straydog_engine::shape::QWEN38).is_some()
         };
         assert!(starts(4.15) && !starts(4.1));
         assert_eq!(pinned_dense(&entry("IQ3_XXS")), 3_216_268_800);

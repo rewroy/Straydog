@@ -20,7 +20,7 @@ use straydog_engine::chat::{self, ChatTemplate};
 use straydog_engine::constraint::Constraint;
 use straydog_engine::reply::THINK_CLOSE;
 use straydog_engine::group::{Group, SplitMode};
-use straydog_engine::model::{Model, Settings, WarmStart, END_TOKENS, ROUTED_EXPERTS, ROUTED_LAYERS};
+use straydog_engine::model::{routed, Model, Settings, WarmStart, END_TOKENS};
 use straydog_engine::pyjson;
 use straydog_engine::qwen_vision::{Encoder, ImageSpan};
 use straydog_engine::routes::{self, Routes};
@@ -282,7 +282,8 @@ impl Served for Engine {
             return Ok(Value::Null);
         }
         let run = self.model.route_counts()?;
-        let earlier = self.earlier.clone().unwrap_or_else(|| Routes::new(ROUTED_LAYERS, ROUTED_EXPERTS));
+        let (layers, experts) = routed(self.model.shape());
+        let earlier = self.earlier.clone().unwrap_or_else(|| Routes::new(layers, experts));
         let kept = earlier.aged_with(&run);
         if kept.total() == 0 {
             return Ok(Value::Null);
@@ -451,7 +452,8 @@ impl Engine {
         if !self.model.partial {
             return Ok(None);
         }
-        let prior = Routes::from_state(state, ROUTED_LAYERS, ROUTED_EXPERTS)?;
+        let (layers, experts) = routed(self.model.shape());
+        let prior = Routes::from_state(state, layers, experts)?;
         let start = self.model.warm_start(&prior)?;
         self.earlier = Some(prior);
         self.earlier_drafts = routes::drafts_in(state);
@@ -724,7 +726,7 @@ impl KeepsConversation for straydog_engine::model::Model {
         straydog_engine::model::Model::held_prefix(self, prompt)
     }
     fn state_size(&self, tokens: usize) -> u64 {
-        straydog_engine::model::Model::state_size(self, tokens, straydog_engine::gpu::WIDTH)
+        straydog_engine::model::Model::state_size(self, tokens, self.shape().hc_width())
     }
     fn import_conversation(&mut self, bytes: &[u8], positions: usize) -> Result<usize, String> {
         straydog_engine::model::Model::import_conversation(self, bytes, positions).map_err(|error| error.to_string())
@@ -1414,7 +1416,8 @@ pub fn main(args: WorkerArgs) -> Result<(), String> {
             Some(path) => bundle_vision().and_then(|pin| Encoder::open(path, &pin)),
             None => Err(NO_VISION_FILE.to_string()),
         });
-        let group = Group::new(&args.devices, &plan.budgets, split)
+        let group = straydog_engine::shape::of_model(id.model).ok_or_else(|| format!("{id} is not a qwen4exp model"))
+            .and_then(|shape| Group::new(&args.devices, &plan.budgets, split, shape))
             .and_then(|mut group| group.configure_gemm(args.gemm_min_batch, args.gemm == "fp16").map(|()| group));
         (group, weights.join().unwrap(), vision.join().unwrap())
     });

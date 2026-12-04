@@ -138,8 +138,6 @@ pub(super) fn moe_workspace_floats(rows: u64, parts: bool) -> u64 {
 pub(super) const HELP_ROWS: u64 = 2048;
 pub const VERIFY_MAX: usize = 8;
 pub const VOCABULARY: u64 = 248320;
-pub const WIDTH: usize = 10240;
-pub const HIDDEN: usize = 2560;
 /// The floats after a decode head's logits that the device fills with its non-finite checks' verdicts.
 pub(super) const DECODE_HEAD_FLAGS: u64 = 64;
 
@@ -179,8 +177,8 @@ pub(super) const RING_LEAST_ROWS: u64 = 256;
 pub(super) const RING_STEP_ROWS: u64 = 64;
 
 /// [`Backend::layer_ring_capacity`] with the slots' `margin`.
-pub(super) fn ring_capacity(bank_bytes: u64, free: u64, margin: u64, capacity: u64, rows: u64, ring: bool, held: bool, grouped: bool) -> u64 {
-    let row = WIDTH as u64 * 4;
+pub(super) fn ring_capacity(bank_bytes: u64, free: u64, margin: u64, capacity: u64, rows: u64, ring: bool, held: bool, grouped: bool, width: usize) -> u64 {
+    let row = width as u64 * 4;
     let beside = |batch: u64, extra: u64| bank_bytes + prefill_workspace_bytes(batch, grouped) + extra + margin + 3 * ALLOCATION_TAIL <= free;
     if !ring || rows == 0 || held && beside(capacity, rows * row + 2 * ALLOCATION_TAIL) {
         return capacity;
@@ -192,7 +190,8 @@ pub(super) fn ring_capacity(bank_bytes: u64, free: u64, margin: u64, capacity: u
 
 #[cfg(test)]
 mod ring_capacity_tests {
-    use super::{prefill_workspace_bytes, ring_capacity, ALLOCATION_TAIL, WIDTH};
+    use super::{prefill_workspace_bytes, ring_capacity, ALLOCATION_TAIL};
+    const WIDTH: usize = crate::shape::QWEN38.hc_width();
 
     /// Decides: a pass whose rows fit whole beside its batch keeps the batch; one whose rows go to the host and move beside the compute steps
     /// its batch down 64 rows at a time until the rows' ring fits beside it, to 256 rows at the least; one whose rows do not move beside the compute, or a batch
@@ -203,30 +202,30 @@ mod ring_capacity_tests {
         let (bank, margin, row) = (1060 * MIB, 64 * MIB, WIDTH as u64 * 4);
         // (the 35,910-token pass on the PC: 512-row batches leave the margin and 11 MB beside them)
         let free = bank + prefill_workspace_bytes(512, false) + margin + 3 * ALLOCATION_TAIL + 11 * MIB;
-        assert_eq!(ring_capacity(bank, free, margin, 512, 35_910, true, true, false), 384, "the ring of 2 x 512 rows (40 MiB) does not fit, of 2 x 384 does");
-        assert_eq!(ring_capacity(bank, free, margin, 512, 35_910, false, true, false), 512, "rows that do not move beside the compute: as before");
-        assert_eq!(ring_capacity(bank, free, margin, 512, 200, true, true, false), 512, "200 rows held whole beside the batch: as before");
+        assert_eq!(ring_capacity(bank, free, margin, 512, 35_910, true, true, false, WIDTH), 384, "the ring of 2 x 512 rows (40 MiB) does not fit, of 2 x 384 does");
+        assert_eq!(ring_capacity(bank, free, margin, 512, 35_910, false, true, false, WIDTH), 512, "rows that do not move beside the compute: as before");
+        assert_eq!(ring_capacity(bank, free, margin, 512, 200, true, true, false, WIDTH), 512, "200 rows held whole beside the batch: as before");
         // (600 rows, 24.6 MB, fit whole in 30 MiB beside 512-row batches; their ring of two 512-row slots does not)
         let some = bank + prefill_workspace_bytes(512, false) + margin + 3 * ALLOCATION_TAIL + 30 * MIB;
-        assert_eq!(ring_capacity(bank, some, margin, 512, 600, true, true, false), 512, "rows held whole: as before");
-        assert_eq!(ring_capacity(bank, some, margin, 512, 600, true, false, false), 448, "rows not to be held (STRAYDOG_LAYER_ROWS_VRAM=0) take the ring");
+        assert_eq!(ring_capacity(bank, some, margin, 512, 600, true, true, false, WIDTH), 512, "rows held whole: as before");
+        assert_eq!(ring_capacity(bank, some, margin, 512, 600, true, false, false, WIDTH), 448, "rows not to be held (STRAYDOG_LAYER_ROWS_VRAM=0) take the ring");
         let roomy = free + 2 * 512 * row + 2 * ALLOCATION_TAIL;
-        assert_eq!(ring_capacity(bank, roomy, margin, 512, 35_910, true, true, false), 512, "a ring that fits beside 512 rows: 512");
+        assert_eq!(ring_capacity(bank, roomy, margin, 512, 35_910, true, true, false, WIDTH), 512, "a ring that fits beside 512 rows: 512");
         let tight = bank + prefill_workspace_bytes(256, false) + margin + 3 * ALLOCATION_TAIL;
-        assert_eq!(ring_capacity(bank, tight, margin, 256, 35_910, true, true, false), 256, "no batch of 256 or more leaves the ring room: as it was");
+        assert_eq!(ring_capacity(bank, tight, margin, 256, 35_910, true, true, false, WIDTH), 256, "no batch of 256 or more leaves the ring room: as it was");
     }
 }
 
-/// The rows of a layer-order pass's hidden state (40 KB each) that `free` bytes of VRAM hold beside the slots' `margin`.
-pub(crate) fn layer_rows_room(free: u64, margin: u64) -> u64 {
-    free.saturating_sub(margin + 2 * ALLOCATION_TAIL) / (WIDTH as u64 * 4)
+/// The rows of a layer-order pass's hidden state (`width` values each: Qwen3.8's 40 KB) that `free` bytes of VRAM hold beside the slots' `margin`.
+pub(crate) fn layer_rows_room(free: u64, margin: u64, width: usize) -> u64 {
+    free.saturating_sub(margin + 2 * ALLOCATION_TAIL) / (width as u64 * 4)
 }
 
-/// Why `rows` rows do not fit in `free` bytes beside `margin` ([`layer_rows_room`]); None where they do.
-pub(crate) fn layer_rows_refusal(rows: u64, free: u64, margin: u64) -> Option<String> {
+/// Why `rows` rows of `width` values do not fit in `free` bytes beside `margin` ([`layer_rows_room`]); None where they do.
+pub(crate) fn layer_rows_refusal(rows: u64, free: u64, margin: u64, width: usize) -> Option<String> {
     let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    (rows > layer_rows_room(free, margin))
-        .then(|| format!("{:.2} GiB of rows, {:.2} GiB of VRAM free", gib(rows * WIDTH as u64 * 4), gib(free)))
+    (rows > layer_rows_room(free, margin, width))
+        .then(|| format!("{:.2} GiB of rows, {:.2} GiB of VRAM free", gib(rows * width as u64 * 4), gib(free)))
 }
 
 /// The ring that stands for a pass's `rows` hidden rows while they move between the host and VRAM beside the compute (chunks of at most `batch`
@@ -250,11 +249,12 @@ pub(super) const DEVICE_WORKSPACES: u64 = (64 + 64 + 128 + 32 + 16 << 20) + 256 
 
 /// The VRAM [`Backend::state_plan`] and `sd_create` count of a budget of one GPU for a partially resident Qwen3.8 without a drafter, K/V
 /// in host memory: its workspaces, the indexers and scratch of a K/V of `kv` positions, the recurrent state and the K/V stage.
-pub fn partial_state_bytes(kv: u64, context: u64, prefill: u64, budget: u64) -> u64 {
-    let (delta, conv) = (36 * 48 * 128 * 128 * 4, 36 * 4 * WIDTH as u64 * 4);
-    let (indexers, scratch) = (12 * ((kv / 4 + 1) * 128 + INDEX_HISTORY) * 4, 256 * (kv / 4 + 1) * 4);
+pub fn partial_state_bytes(kv: u64, context: u64, prefill: u64, budget: u64, shape: crate::shape::Shape) -> u64 {
+    let delta_layers = shape.delta_layers() as u64;
+    let (delta, conv) = (delta_layers * shape.delta_value_heads as u64 * 128 * 128 * 4, delta_layers * 4 * shape.delta_channels() as u64 * 4);
+    let (indexers, scratch) = (shape.attention_layers() as u64 * ((kv / 4 + 1) * 128 + INDEX_HISTORY) * 4, 256 * (kv / 4 + 1) * 4);
     let stage = context.min(budget / 64 / 4096);
-    DEVICE_WORKSPACES + (context.min(prefill) * MOE_ROW + 65536) * 4 + delta + conv + 10 * WIDTH as u64 * 4 + indexers + scratch
+    DEVICE_WORKSPACES + (context.min(prefill) * MOE_ROW + 65536) * 4 + delta + conv + 10 * shape.hc_width() as u64 * 4 + indexers + scratch
         + if stage >= 256 { stage * 4096 } else { 0 }
 }
 

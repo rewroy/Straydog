@@ -5,7 +5,11 @@
 //! cargo test --release -p straydog-engine --features hip --test decode_head_gpu (or --features cuda), under the GPU lock.
 #![cfg(any(feature = "hip", feature = "cuda"))]
 
-use straydog_engine::gpu::{Backend, Operand, HIDDEN, VOCABULARY, WIDTH};
+use straydog_engine::gpu::{Backend, Operand, VOCABULARY};
+
+/// Qwen3.8's widths, the head this test runs: HyperConnection's and the hidden.
+const WIDTH: usize = straydog_engine::shape::QWEN38.hc_width();
+const HIDDEN: usize = straydog_engine::shape::QWEN38.hidden;
 
 struct Random(u64);
 impl Random {

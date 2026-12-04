@@ -2025,6 +2025,13 @@ unsafe extern "C" {
     pub fn sd_qwen_parts(handle: *mut ::std::os::raw::c_void, parts: u64) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_qwen_model(
+        handle: *mut ::std::os::raw::c_void,
+        sizes: *const u64,
+        count: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_decoder_part(
         handle: *mut ::std::os::raw::c_void,
         layer: u64,

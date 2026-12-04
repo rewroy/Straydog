@@ -4,7 +4,8 @@ impl Model {
     /// What a later start warms up with: the decode and verification rows routed to each expert of each layer, on the GPU and on the host, since the model
     /// started or its counts were last cleared ([`routes`](crate::routes)). Empty of counts for a model that holds all its experts.
     pub fn route_counts(&self) -> Result<Routes> {
-        let mut routes = Routes::new(ROUTED_LAYERS, ROUTED_EXPERTS);
+        let (layers, experts) = routed(self.weights.shape);
+        let mut routes = Routes::new(layers, experts);
         for (layer, gpu, host) in self.group.route_counts(false)? {
             routes.set_layer(layer, &gpu, &host);
         }
@@ -26,8 +27,9 @@ impl Model {
         if !self.partial {
             return Err("a model that holds all its experts has no slots to warm up".into());
         }
+        let (layers, experts) = routed(self.weights.shape);
         if prior.total() > 0 {
-            for layer in 0..ROUTED_LAYERS {
+            for layer in 0..layers {
                 let rates = prior.rates(layer);
                 if rates.iter().any(|&rate| rate > 0.0) {
                     self.group.seed_scores(layer, &rates)?;
@@ -37,14 +39,14 @@ impl Model {
         let (slots, held) = self.group.slots()?;
         let banks = |layer: usize| -> Option<Banks> {
             // (a layer to be locked has its pages read by the locking, which a hint would only compete with)
-            if self.locked_layers.contains(&layer) || self.lock_pending.contains(&layer) || (layer >= 48 && !self.weights.drafter) {
+            if self.locked_layers.contains(&layer) || self.lock_pending.contains(&layer) || (layer >= self.weights.shape.layers && !self.weights.drafter) {
                 return None;
             }
             let banks = Self::host_banks(&self.weights, layer).ok()?;
-            if banks.iter().any(|bank| bank.is_empty() || bank.len() % ROUTED_EXPERTS != 0) {
+            if banks.iter().any(|bank| bank.is_empty() || bank.len() % experts != 0) {
                 return None;
             }
-            Some(Banks { start: banks.map(|bank| bank.as_ptr() as usize), bytes: banks.map(|bank| bank.len() / ROUTED_EXPERTS) })
+            Some(Banks { start: banks.map(|bank| bank.as_ptr() as usize), bytes: banks.map(|bank| bank.len() / experts) })
         };
         let memory = self.weights.host_memory_bytes;
         let budget = crate::host::within_free(u64::MAX, 0, crate::host::prefetch_available_bytes(), memory);
@@ -125,19 +127,19 @@ impl Model {
         if let Some(prior) = prior.filter(|prior| prior.total() > 0) {
             crate::banks::order_by_host_routes(&mut self.lock_pending, |layer| prior.host_routes(layer));
             // The host tier: where the budget holds fewer than every layer, the most routed experts of every layer in its place ([`host_tier_on`]).
-            if host_tier_on() && self.tier_sizes.len() == 48 && self.tier_expert.len() == 48 {
+            if host_tier_on() && self.tier_sizes.len() == self.weights.shape.layers && self.tier_expert.len() == self.weights.shape.layers {
                 // (each expert at what its tier copy takes, the blocks around it with it: the tier stays within the budget it was given)
                 let expert_bytes = self.tier_expert.clone();
                 // (ranked by the routes that went to the host, not all of them: an expert VRAM's slots hold is neither the CPU's to read in a
                 // decode nor a prompt's to move, and a tier of the most routed overall held copies of those; the two tiers apart, as the
                 // expert store keeps them, experts.rs)
-                if let Some(chosen) = crate::banks::tier_within(&self.tier_sizes, &expert_bytes, 512, self.tier_budget,
+                if let Some(chosen) = crate::banks::tier_within(&self.tier_sizes, &expert_bytes, self.weights.shape.experts, self.tier_budget,
                                                                 &|layer, expert| prior.host_used(layer, expert)) {
-                    let mut layers: Vec<usize> = (0..48).filter(|layer| !chosen[*layer].is_empty()).collect();
+                    let mut layers: Vec<usize> = (0..self.weights.shape.layers).filter(|layer| !chosen[*layer].is_empty()).collect();
                     crate::banks::order_by_host_routes(&mut layers, |layer| prior.host_routes(layer));
                     let experts: usize = chosen.iter().map(Vec::len).sum();
-                    eprintln!("Straydog host tier: {experts} experts of 48 layers to copy behind ready, {:.1} GiB, in place of {} whole layers",
-                              chosen.iter().zip(&expert_bytes).map(|(list, bytes)| list.len() as u64 * bytes).sum::<u64>() as f64 / (1u64 << 30) as f64,
+                    eprintln!("Straydog host tier: {experts} experts of {} layers to copy behind ready, {:.1} GiB, in place of {} whole layers",
+                              self.weights.shape.layers, chosen.iter().zip(&expert_bytes).map(|(list, bytes)| list.len() as u64 * bytes).sum::<u64>() as f64 / (1u64 << 30) as f64,
                               self.lock_pending.len());
                     let memory: std::sync::Arc<dyn crate::banks::HostMemory> = std::sync::Arc::new(PinnedMemory { ordinal: self.group.host_ordinal() });
                     match self.lock_job_reading(&layers, true) {
@@ -145,7 +147,7 @@ impl Model {
                             self.lock_pending = layers;
                             self.locking = true;
                             self.tier_chosen = Some(chosen.clone());
-                            return Some(job.tiering(memory, chosen, 512));
+                            return Some(job.tiering(memory, chosen, self.weights.shape.experts));
                         }
                         Err(error) => eprintln!("WARN Straydog host tier: none made ({error}); whole layers instead"),
                     }
@@ -198,7 +200,7 @@ impl Model {
     /// the host ran most routes of (`prior`, asked only when a layer fits) come first. None while a plan is out, before the start's was, and while
     /// not one more layer fits; a line in the log says what was planned and why.
     pub fn more_bank_locks(&mut self, prior: impl FnOnce(&Model) -> Option<Routes>) -> Option<BankLocks> {
-        if !self.partial || !self.locks_planned || self.locking || self.bank_failure.is_some() || self.locked_layers.len() >= 48 {
+        if !self.partial || !self.locks_planned || self.locking || self.bank_failure.is_some() || self.locked_layers.len() >= self.weights.shape.layers {
             return None;
         }
         // (the runtime refused the first layer of a plan with nothing locked: it would refuse the first of this one, and again after every request)
@@ -221,7 +223,7 @@ impl Model {
         if self.tier_chosen.is_some() {
             return self.tier_more(prior);
         }
-        let sizes = (0..48)
+        let sizes = (0..self.weights.shape.layers)
             .map(|layer| Self::host_banks(&self.weights, layer).map(|banks| banks.iter().map(|bank| bank.len() as u64).sum::<u64>()))
             .collect::<Result<Vec<_>>>().ok()?;
         let memory = self.weights.host_memory_bytes;
@@ -230,7 +232,7 @@ impl Model {
         let by_memory = lock_budget(memory, sizes.iter().sum(), pinned).saturating_sub(locked);
         // (and within the GPUs' view of host memory the start planned for: banks::visible_lock_cap)
         let mut budget = by_memory.min(crate::host::lockable(memory, 0)).min(self.visible_cap.saturating_sub(locked));
-        let mut left: Vec<usize> = (0..48).rev().filter(|layer| sizes[*layer] > 0 && !self.locked_layers.contains(layer)).collect();
+        let mut left: Vec<usize> = (0..self.weights.shape.layers).rev().filter(|layer| sizes[*layer] > 0 && !self.locked_layers.contains(layer)).collect();
         self.refresh_kv_ahead();
         let (margin, kv_ahead) = (crate::host::lock_kept_free(memory), self.kv_ahead.load(std::sync::atomic::Ordering::Relaxed));
         let available = crate::host::available_bytes();
@@ -256,8 +258,8 @@ impl Model {
             return None;
         }
         let gib = |bytes: u64| format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64);
-        eprintln!("Straydog host banks: {} more of 48 layers planned to be page-locked behind the requests, {}, with {} available ({} kept free, K/V to \
-                   grow {}); {} locked already", layers.len(), gib(available - room), gib(available), gib(margin), gib(kv_ahead), self.locked_layers.len());
+        eprintln!("Straydog host banks: {} more of {} layers planned to be page-locked behind the requests, {}, with {} available ({} kept free, K/V to \
+                   grow {}); {} locked already", layers.len(), self.weights.shape.layers, gib(available - room), gib(available), gib(margin), gib(kv_ahead), self.locked_layers.len());
         // (a give-back's halt was for the plan it stopped)
         self.lock_halt = Default::default();
         let job = match self.lock_job(&layers) {
@@ -310,7 +312,7 @@ impl Model {
         // (a give-back's halt was for the plan it stopped)
         self.lock_halt = Default::default();
         let job = match self.lock_job_reading(&layers, true) {
-            Ok(job) => job.tiering(std::sync::Arc::new(PinnedMemory { ordinal: self.group.host_ordinal() }), chosen, 512),
+            Ok(job) => job.tiering(std::sync::Arc::new(PinnedMemory { ordinal: self.group.host_ordinal() }), chosen, self.weights.shape.experts),
             Err(error) => {
                 eprintln!("WARN Straydog host tier: its layers not made yet are not made ({error})");
                 return None;
@@ -335,7 +337,7 @@ impl Model {
         if let Some(tier) = locked.take_tier() {
             // A layer's tier (the host tier): its most routed experts' checked copies, which every device's plan of the layer reads in place of
             // the mapping for those experts. The layer is not locked: the assist, the give-back and the early launches take it as unlocked.
-            let (pointers, held) = (tier.pointers(512), tier.held(512));
+            let (pointers, held) = (tier.pointers(self.weights.shape.experts), tier.held(self.weights.shape.experts));
             let gate = locked.gate_address();
             // (held before any device reads it: a device that took it before another refused keeps reading it, so it is never freed here)
             self.tiers.push(tier);
@@ -348,7 +350,7 @@ impl Model {
             // held those experts a second time and kept the memory the tier's next layers need from being available. An RTX 4060 PC with 63.5 GiB
             // (0.1.14, the tier made behind three requests): the CPU's routes took every bank's pages into a working set of 24.2, then 38.0 GiB,
             // and the locking stopped at 9 of the 29 layers planned, 4.4 of 19.7 GiB, with 7.5 GiB available (7.9 kept free).
-            let ranges = crate::banks::tiered_ranges(&Self::host_banks(&self.weights, layer)?, 512, &held);
+            let ranges = crate::banks::tiered_ranges(&Self::host_banks(&self.weights, layer)?, self.weights.shape.experts, &held);
             let asked = ranges.iter().map(|(_, bytes)| *bytes as u64).sum::<u64>();
             let fell = crate::host::leave_working_set(&ranges);
             self.tier_left = (self.tier_left.0 + asked, self.tier_left.1 + fell);
@@ -536,11 +538,11 @@ impl Model {
     /// the worker does it behind "ready" ([`Model::bank_locks`]). The plan is made at the point it always was, before the expert slots are placed,
     /// so that what it leaves of the commit for the locks is out of what the slots' VRAM will take.
     pub(super) fn plan_host_banks(&mut self, pinned_state: u64) -> Result<()> {
-        let sizes = (0..48)
+        let sizes = (0..self.weights.shape.layers)
             .map(|layer| Self::host_banks(&self.weights, layer).map(|banks| banks.iter().map(|bank| bank.len() as u64).sum::<u64>()))
             .collect::<Result<Vec<_>>>()?;
-        let tier_expert = (0..48)
-            .map(|layer| Self::host_banks(&self.weights, layer).map(|banks| crate::banks::tier_expert_bytes(banks.map(|bank| bank.len() as u64 / 512))))
+        let tier_expert = (0..self.weights.shape.layers)
+            .map(|layer| Self::host_banks(&self.weights, layer).map(|banks| crate::banks::tier_expert_bytes(banks.map(|bank| bank.len() as u64 / self.weights.shape.experts as u64))))
             .collect::<Result<Vec<_>>>()?;
         let banks_total = sizes.iter().sum();
         let (vram_used, vram_budget) = self.group.memory()?;
@@ -554,7 +556,7 @@ impl Model {
             None
         };
         // (and beside what the devices page-lock after the start: the staging slots' mirror and the gather ahead's, at their largest)
-        let besides = if reservable.is_some() { crate::banks::visible_besides(self.group.slot_bytes(), 512, crate::gpu::gather_ahead_on()) } else { 0 };
+        let besides = if reservable.is_some() { crate::banks::visible_besides(self.group.slot_bytes(), self.weights.shape.experts as u64, crate::gpu::gather_ahead_on()) } else { 0 };
         let by_visible = crate::banks::visible_lock_cap(reservable, pinned_state.saturating_add(besides));
         self.visible_cap = by_visible;
         let budget = by_memory.min(by_free).min(by_visible);
@@ -567,7 +569,7 @@ impl Model {
         let free = crate::host::lock_kept_free(self.weights.host_memory_bytes);
         // (on Windows the commit, which locked memory and VRAM are charged to 1 to 1, can bind before the physical memory does)
         let commit = crate::host::commit_left();
-        let why = if layers.len() == 48 {
+        let why = if layers.len() == self.weights.shape.layers {
             "none left".to_string()
         } else if by_visible < by_memory.min(by_free) {
             format!("the GPUs' view of host memory allows {} (banks::visible_lock_cap: {} reservable less {} of sequence state, {} of the slots' \
@@ -592,8 +594,8 @@ impl Model {
         if let Some(copy_why) = copy_why {
             eprintln!("Straydog host banks: {copy_why}, so each layer's banks are page-locked as one verified copy in portable host memory, not in the model's mapping");
         }
-        eprintln!("Straydog host banks: {} of 48 layers planned to be page-locked behind ready, {} of {}; no more planned because {why}; lock_budget {}, \
-                   lockable {}, visible {}, host memory {}, available {available}{commit}, VRAM slots to come {}", layers.len(), gib(planned), gib(banks_total),
+        eprintln!("Straydog host banks: {} of {} layers planned to be page-locked behind ready, {} of {}; no more planned because {why}; lock_budget {}, \
+                   lockable {}, visible {}, host memory {}, available {available}{commit}, VRAM slots to come {}", layers.len(), self.weights.shape.layers, gib(planned), gib(banks_total),
                   gib(by_memory), gib(by_free), gib(by_visible), gib(self.weights.host_memory_bytes), gib(vram_room));
         self.banks_bytes = banks_total;
         self.tier_budget = budget;
@@ -637,7 +639,7 @@ impl Model {
     /// `register`, once the sequence state exists, also create the layers' native plans.
     pub(super) fn prepare_decoder(&mut self, context: u64, register: bool) -> Result<()> {
         for layer in self.weights.layers() {
-            if self.group.parts() && (layer < 48 || self.group.mtp_parts()) {
+            if self.group.parts() && (layer < self.weights.shape.layers || self.group.mtp_parts()) {
                 for part in 0..2 {
                     // SAFETY of the borrow: operands point into the weights, which outlive the group.
                     let operands: Vec<Operand<'static>> = unsafe { std::mem::transmute(self.part_operands(layer, part)?) };
@@ -651,7 +653,7 @@ impl Model {
             }
             let prefix = format!("blk.{layer}.");
             let mut operands = self.hc_operands(&format!("{prefix}hc_attn"))?;
-            let (names, norms): (&[&str], &[&str]) = if layer % 4 != 3 && layer < 48 {
+            let (names, norms): (&[&str], &[&str]) = if layer % 4 != 3 && layer < self.weights.shape.layers {
                 (&["attn_qkv.weight", "attn_gate.weight", "ssm_beta.weight", "ssm_alpha.weight", "ssm_out.weight"],
                  &["ssm_conv1d.weight", "ssm_dt.bias", "ssm_a", "ssm_norm.weight"])
             } else {

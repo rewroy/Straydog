@@ -79,7 +79,7 @@ fn main() -> Result<(), String> {
     let devices: Vec<usize> = devices.split(',').map(|device| device.parse().unwrap()).collect();
     let budget = (vram.parse::<f64>().unwrap() * (1u64 << 30) as f64) as u64;
     let started = Instant::now();
-    let mut group = Group::new(&devices, &vec![budget; devices.len()], split)?;
+    let mut group = Group::new(&devices, &vec![budget; devices.len()], split, straydog_engine::shape::QWEN38)?;
     group.configure_gemm(gemm_min_batch, half_gemm)?;
     let root = PathBuf::from(model);
     let mut weights = Weights::open(&root, straydog_engine::bundle::Id::find(Some(straydog_engine::bundle::MODEL), None, quant)?, drafter.as_deref(), straydog_engine::host::host_memory_bytes(), &|_, _, _| {})?;

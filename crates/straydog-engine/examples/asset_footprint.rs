@@ -30,8 +30,8 @@ fn state_per_token(architecture: &str, header: &ModelHeader) -> Result<u64, Stri
                 .map(|compressed| 2 * (hp.head_dim + hp.index_dim) as u64 / compressed.ratio as u64)
                 .sum())
         }
-        // (the footprint reads Qwen3.8's from the engine, not from the table: bundle::footprint)
-        _ => Ok(qwen_state_per_token(true)),
+        // (the footprint reads a qwen4exp model's from the engine, not from the table: bundle::footprint)
+        _ => Ok(qwen_state_per_token(true, straydog_engine::shape::Shape::of(header)?)),
     }
 }
 

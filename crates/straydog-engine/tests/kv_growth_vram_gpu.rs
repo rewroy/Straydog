@@ -71,7 +71,7 @@ fn quantization() -> String {
 fn open(root: &std::ffi::OsStr, drafter: Option<&std::ffi::OsStr>) -> Model {
     let gib: f64 = std::env::var("STRAYDOG_VRAM_GIB").ok().and_then(|gib| gib.parse().ok()).unwrap_or(if drafter.is_some() { 26.0 } else { 24.0 });
     let budget = (gib * (1u64 << 30) as f64) as u64;
-    let mut group = Group::new(&[0], &[budget], SplitMode::Experts).unwrap();
+    let mut group = Group::new(&[0], &[budget], SplitMode::Experts, straydog_engine::shape::QWEN38).unwrap();
     group.configure_gemm(2, true).unwrap();
     let id = straydog_engine::bundle::Id::find(Some(straydog_engine::bundle::MODEL), None, &quantization()).unwrap();
     let weights = Weights::open(&PathBuf::from(root), id, drafter.map(PathBuf::from).as_deref(), straydog_engine::host::host_memory_bytes(), &|_, _, _| {}).unwrap();

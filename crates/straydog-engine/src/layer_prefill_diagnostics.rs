@@ -43,7 +43,7 @@ fn open() -> (Model, Vec<u32>) {
     let root = PathBuf::from(std::env::var_os("STRAYDOG_LAYER_MODEL").expect("STRAYDOG_LAYER_MODEL required"));
     let draft = PathBuf::from(std::env::var_os("STRAYDOG_DRAFTER").expect("STRAYDOG_DRAFTER required"));
     let budget = (5.5 * (1u64 << 30) as f64) as u64;
-    let mut group = Group::new(&[0], &[budget], crate::group::SplitMode::Experts).unwrap();
+    let mut group = Group::new(&[0], &[budget], crate::group::SplitMode::Experts, crate::shape::QWEN38).unwrap();
     group.configure_gemm(2, true).unwrap();
     let id = crate::bundle::Id::find(Some(crate::bundle::MODEL), None, "UD-IQ2_XS").unwrap();
     let mut weights = Weights::open(&root, id, Some(&draft), crate::host::host_memory_bytes(), &|_, _, _| {}).unwrap();

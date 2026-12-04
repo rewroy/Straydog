@@ -127,10 +127,10 @@ impl Backend {
 
     /// One token through resident layers [begin, end).
     pub fn decode_span(&mut self, begin: usize, end: usize, values: &[f32], position: u64) -> Result<Vec<f32>> {
-        if values.len() != WIDTH || begin >= end || end > 49 || position >= 262144 {
+        if values.len() != self.width() || begin >= end || end > 49 || position >= 262144 {
             return Err("invalid Straydog decoder span".into());
         }
-        let mut output = vec![0f32; WIDTH];
+        let mut output = vec![0f32; self.width()];
         // SAFETY: one row in and out.
         check(unsafe {
             ffi::sd_decode_span(self.handle, begin as u64, end as u64, position, values.as_ptr(), output.as_mut_ptr())
@@ -144,8 +144,8 @@ impl Backend {
     /// `output_rows` rows come back.
     /// Start a prompt in `layer`'s workspace from its embeddings (2560 per row), tiled on the GPU.
     pub fn prefill_embed(&mut self, layer: usize, embeddings: &[f32]) -> Result<()> {
-        let steps = embeddings.len() / HIDDEN;
-        if embeddings.len() != steps * HIDDEN || !(2..=self.prefill_capacity as usize).contains(&steps)
+        let steps = embeddings.len() / self.hidden();
+        if embeddings.len() != steps * self.hidden() || !(2..=self.prefill_capacity as usize).contains(&steps)
             || !embeddings.iter().all(|value| value.is_finite())
         {
             return Err("invalid Straydog prefill embeddings".into());
@@ -159,7 +159,7 @@ impl Backend {
     /// row `previous` of the last batch kept, or `host` (0 and None: no row before).
     pub fn mtp_keep(&mut self, steps: u64, previous: u64, host: Option<&[f32]>) -> Result<()> {
         let rows = self.state_entry("@mtp:rows")?;
-        if host.is_some_and(|row| row.len() != WIDTH) || steps + 1 > rows.rows || previous > rows.rows {
+        if host.is_some_and(|row| row.len() != self.width()) || steps + 1 > rows.rows || previous > rows.rows {
             return Err("invalid Straydog MTP rows".into());
         }
         let host = host.map_or(std::ptr::null(), <[f32]>::as_ptr);
@@ -173,9 +173,9 @@ impl Backend {
         if index >= rows.rows {
             return Err("invalid Straydog MTP row".into());
         }
-        let width = WIDTH as u64;
+        let width = self.width() as u64;
         let mut part = StatePart { key: "@mtp:rows".into(), offset: index * width, pitch: width, width, height: 1, first: 0,
-                                   data: vec![0f32; WIDTH], device: None };
+                                   data: vec![0f32; self.width()], device: None };
         self.state_copy(&mut part, true)?;
         Ok(part.data)
     }
@@ -183,8 +183,8 @@ impl Backend {
     /// The embeddings the kept rows pair with, staged without waiting for the device.
     pub fn mtp_embed(&mut self, embeddings: &[f32]) -> Result<()> {
         let target = self.state_entry("@mtp:embeddings")?;
-        let count = embeddings.len() / HIDDEN;
-        if count == 0 || embeddings.len() != count * HIDDEN || count as u64 > target.rows {
+        let count = embeddings.len() / self.hidden();
+        if count == 0 || embeddings.len() != count * self.hidden() || count as u64 > target.rows {
             return Err("invalid Straydog MTP embeddings".into());
         }
         // SAFETY: count rows of 2560 floats; the embeddings state holds them.
@@ -240,11 +240,11 @@ impl Backend {
             return Err("invalid Straydog resident prefill span".into());
         }
         if let Some(values) = values {
-            if values.len() as u64 != steps * WIDTH as u64 || !values.iter().all(|value| value.is_finite()) {
+            if values.len() as u64 != steps * self.width() as u64 || !values.iter().all(|value| value.is_finite()) {
                 return Err("invalid Straydog resident prefill input".into());
             }
         }
-        let mut output = vec![0f32; output_rows as usize * WIDTH];
+        let mut output = vec![0f32; output_rows as usize * self.width()];
         self.prefill_span_into(begin, end, values, position, steps, output_rows, &mut output)?;
         Ok(output)
     }
@@ -255,12 +255,12 @@ impl Backend {
     pub fn prefill_layers_into(&mut self, begin: usize, end: usize, values: Option<&[f32]>, position: u64, steps: u64,
                                output: &mut [f32]) -> Result<()> {
         if begin >= end || end > 49 || end - begin > 4 || !(2..=self.prefill_capacity).contains(&steps)
-            || position > 262144 - steps || output.len() as u64 != steps * WIDTH as u64
+            || position > 262144 - steps || output.len() as u64 != steps * self.width() as u64
         {
             return Err("invalid Straydog resident prefill span".into());
         }
         if let Some(values) = values {
-            if values.len() as u64 != steps * WIDTH as u64 || !values.iter().all(|value| value.is_finite()) {
+            if values.len() as u64 != steps * self.width() as u64 || !values.iter().all(|value| value.is_finite()) {
                 return Err("invalid Straydog resident prefill input".into());
             }
         }
@@ -295,15 +295,15 @@ impl Backend {
         {
             return Err("invalid Straydog PLE geometry".into());
         }
-        let state = self.state(&format!("@ple:{prefix}"), 10, WIDTH as u64, false)?;
+        let state = self.state(&format!("@ple:{prefix}"), 10, self.width() as u64, false)?;
         let (pointers, kinds) = self.operands(operands)?;
         Ok((pointers, kinds, state))
     }
 
     /// PLE in place on the rows resident in `layer`'s decoder workspace.
     pub fn prefill_ple(&mut self, prefix: &str, embeddings: &[f32], operands: &[Operand], layer: u64) -> Result<()> {
-        let steps = embeddings.len() / HIDDEN;
-        if !embeddings.len().is_multiple_of(HIDDEN) || !(2..=PREFILL_ROWS_MAX as usize).contains(&steps) {
+        let steps = embeddings.len() / self.hidden();
+        if !embeddings.len().is_multiple_of(self.hidden()) || !(2..=PREFILL_ROWS_MAX as usize).contains(&steps) {
             return Err("invalid Straydog PLE geometry".into());
         }
         let (pointers, kinds, state) = self.ple_operands(prefix, operands)?;
@@ -317,8 +317,8 @@ impl Backend {
 
     /// PLE of `values` (rows of 10240) with their n-gram `embeddings`, on this layer's GPU.
     pub fn ple(&mut self, prefix: &str, values: &[f32], embeddings: &[f32], operands: &[Operand]) -> Result<Vec<f32>> {
-        let steps = values.len() / WIDTH;
-        if !values.len().is_multiple_of(WIDTH) || !(1..=4096).contains(&steps) || embeddings.len() != steps * HIDDEN {
+        let steps = values.len() / self.width();
+        if !values.len().is_multiple_of(self.width()) || !(1..=4096).contains(&steps) || embeddings.len() != steps * self.hidden() {
             return Err("invalid Straydog PLE geometry".into());
         }
         let (pointers, kinds, state) = self.ple_operands(prefix, operands)?;
@@ -328,8 +328,8 @@ impl Backend {
             // SAFETY: rows [first, first + count) of the three arrays.
             check(unsafe {
                 ffi::sd_ple(self.handle, pointers.as_ptr(), kinds.as_ptr(), state.pointer, count as u64,
-                            embeddings[first * HIDDEN..].as_ptr(), values[first * WIDTH..].as_ptr(),
-                            output[first * WIDTH..].as_mut_ptr())
+                            embeddings[first * self.hidden()..].as_ptr(), values[first * self.width()..].as_ptr(),
+                            output[first * self.width()..].as_mut_ptr())
             })?;
         }
         Self::finite(&output, "PLE state")?;
@@ -340,9 +340,9 @@ impl Backend {
     /// (the head's: no injection) for rows of 10240; returns the mixed rows of 2560.
     pub fn hyperconnection(&mut self, prefix: &str, values: &[f32], norm: Operand, matrices: &[Operand])
                            -> Result<Vec<f32>> {
-        let steps = values.len() / WIDTH;
-        if !values.len().is_multiple_of(WIDTH) || !(1..=4096).contains(&steps) || matrices.len() != 2
-            || (norm.rows, norm.cols) != (1, WIDTH as u64) || !values.iter().all(|value| value.is_finite())
+        let steps = values.len() / self.width();
+        if !values.len().is_multiple_of(self.width()) || !(1..=4096).contains(&steps) || matrices.len() != 2
+            || (norm.rows, norm.cols) != (1, self.width() as u64) || !values.iter().all(|value| value.is_finite())
         {
             return Err("invalid Straydog HyperConnection geometry".into());
         }
@@ -351,14 +351,14 @@ impl Backend {
         let (mut pointers, mut kinds) = self.operands(&[&[norm], matrices].concat())?;
         pointers.push(std::ptr::null_mut());
         kinds.push(0);
-        let mut output = Vec::with_capacity(steps * HIDDEN);
+        let mut output = Vec::with_capacity(steps * self.hidden());
         for first in (0..steps).step_by(physical) {
             let count = (steps - first).min(physical);
-            let mut part = vec![0f32; count * HIDDEN];
+            let mut part = vec![0f32; count * self.hidden()];
             // SAFETY: four operand slots (the injection null), rows [first, first + count).
             check(unsafe {
                 ffi::sd_hyperconnection(self.handle, pointers.as_ptr(), kinds.as_ptr(), count as u64, 0,
-                                        values[first * WIDTH..].as_ptr(), part.as_mut_ptr())
+                                        values[first * self.width()..].as_ptr(), part.as_mut_ptr())
             })?;
             output.extend(part);
         }
@@ -372,8 +372,8 @@ impl Backend {
     /// contents (its allocation is kept).
     pub fn decode_head(&mut self, operands: &[Operand], values: &[f32], logits: &mut Vec<f32>) -> Result<()> {
         let vocabulary = operands.get(3).map_or(0, |operand| operand.rows);
-        if operands.len() != 4 || values.len() != WIDTH || (operands[0].rows, operands[0].cols) != (1, WIDTH as u64)
-            || operands[3].cols != HIDDEN as u64 || !(1..=VOCABULARY).contains(&vocabulary)
+        if operands.len() != 4 || values.len() != self.width() || (operands[0].rows, operands[0].cols) != (1, self.width() as u64)
+            || operands[3].cols != self.hidden() as u64 || !(1..=VOCABULARY).contains(&vocabulary)
             || vocabulary + DECODE_HEAD_FLAGS > self.output_capacity || !values.iter().all(|value| value.is_finite())
         {
             return Err("invalid Straydog decode head".into());
@@ -442,7 +442,7 @@ impl Backend {
 
     /// Up to [`VERIFY_MAX`] consecutive tokens through resident layers [begin, end).
     pub fn verify_span(&mut self, begin: usize, end: usize, values: &[f32], position: u64) -> Result<Vec<f32>> {
-        let steps = Self::rows(values, WIDTH)?;
+        let steps = Self::rows(values, self.width())?;
         if begin >= end || end > 49 || position > 262144 - steps as u64 {
             return Err("invalid Straydog verification span".into());
         }
@@ -458,7 +458,7 @@ impl Backend {
 
     /// [`Backend::verify_span`] with its rows left in the workspace, nothing read back (the head reads them there, [`Rows::Layer`]).
     pub fn verify_span_kept(&mut self, begin: usize, end: usize, values: &[f32], position: u64) -> Result<()> {
-        let steps = Self::rows(values, WIDTH)?;
+        let steps = Self::rows(values, self.width())?;
         if begin >= end || end > 49 || position > 262144 - steps as u64 {
             return Err("invalid Straydog verification span".into());
         }
@@ -472,7 +472,7 @@ impl Backend {
         if begin >= end || end > 49 || !(1..=VERIFY_MAX).contains(&steps) || position > 262144 - steps as u64 {
             return Err("invalid Straydog verification span".into());
         }
-        let mut output = vec![0f32; steps * WIDTH];
+        let mut output = vec![0f32; steps * self.width()];
         // SAFETY: `steps` rows out; no rows in (the span's workspace holds them).
         check(unsafe {
             ffi::sd_verify_span(self.handle, begin as u64, end as u64, position, steps as u64, std::ptr::null(), output.as_mut_ptr())
@@ -490,7 +490,7 @@ impl Backend {
     /// Up to [`VERIFY_MAX`] tokens through resident layers [begin, end) with nothing waited for or read back: their rows stay in the
     /// workspace for [`Backend::ple_front`] to continue from.
     pub fn verify_queue(&mut self, begin: usize, end: usize, values: &[f32], position: u64) -> Result<()> {
-        let steps = Self::rows(values, WIDTH)?;
+        let steps = Self::rows(values, self.width())?;
         self.verify_queue_rows(begin, end, Some(values), steps, position)
     }
 
@@ -498,7 +498,7 @@ impl Backend {
     /// before it or a handoff ([`prefill_handoff`]) left them.
     pub fn verify_queue_rows(&mut self, begin: usize, end: usize, values: Option<&[f32]>, steps: usize, position: u64) -> Result<()> {
         if begin >= end || end > 49 || !(1..=VERIFY_MAX).contains(&steps) || position > 262144 - steps as u64
-            || values.is_some_and(|values| values.len() != steps * WIDTH)
+            || values.is_some_and(|values| values.len() != steps * self.width())
         {
             return Err("invalid Straydog verification span".into());
         }
@@ -512,12 +512,12 @@ impl Backend {
     /// PLE layer's.
     pub fn ple_front(&mut self, prefix: &str, layer: usize, embeddings: &[f32], operands: &[Operand])
                      -> Result<(Vec<f32>, Vec<f32>)> {
-        let steps = Self::rows(embeddings, HIDDEN)?;
-        let state = self.state(&format!("@ple:{prefix}"), 10, WIDTH as u64, false)?;
-        let snapshot = self.state(&format!("@ple-snapshot:{prefix}"), 10, WIDTH as u64, false)?;
-        let kept = self.state(&format!("@ple-rows:{prefix}"), VERIFY_MAX as u64, WIDTH as u64, false)?;
+        let steps = Self::rows(embeddings, self.hidden())?;
+        let state = self.state(&format!("@ple:{prefix}"), 10, self.width() as u64, false)?;
+        let snapshot = self.state(&format!("@ple-snapshot:{prefix}"), 10, self.width() as u64, false)?;
+        let kept = self.state(&format!("@ple-rows:{prefix}"), VERIFY_MAX as u64, self.width() as u64, false)?;
         let (pointers, kinds) = self.operands(operands)?;
-        let (mut first, mut hidden) = (vec![0f32; steps * WIDTH], vec![0f32; steps * WIDTH]);
+        let (mut first, mut hidden) = (vec![0f32; steps * self.width()], vec![0f32; steps * self.width()]);
         // SAFETY: `steps` rows of each array; the states are this device's.
         check(unsafe {
             ffi::sd_ple_front(self.handle, pointers.as_ptr(), kinds.as_ptr(), state.pointer, snapshot.pointer, kept.pointer,
@@ -529,10 +529,10 @@ impl Backend {
 
     /// [`Backend::ple_front`] with nothing read back or waited for: the layers after it continue from the workspace.
     pub fn ple_front_queue(&mut self, prefix: &str, layer: usize, embeddings: &[f32], operands: &[Operand]) -> Result<()> {
-        let steps = Self::rows(embeddings, HIDDEN)?;
-        let state = self.state(&format!("@ple:{prefix}"), 10, WIDTH as u64, false)?;
-        let snapshot = self.state(&format!("@ple-snapshot:{prefix}"), 10, WIDTH as u64, false)?;
-        let kept = self.state(&format!("@ple-rows:{prefix}"), VERIFY_MAX as u64, WIDTH as u64, false)?;
+        let steps = Self::rows(embeddings, self.hidden())?;
+        let state = self.state(&format!("@ple:{prefix}"), 10, self.width() as u64, false)?;
+        let snapshot = self.state(&format!("@ple-snapshot:{prefix}"), 10, self.width() as u64, false)?;
+        let kept = self.state(&format!("@ple-rows:{prefix}"), VERIFY_MAX as u64, self.width() as u64, false)?;
         let (pointers, kinds) = self.operands(operands)?;
         // SAFETY: `steps` rows of embeddings; the states are this device's; no rows out.
         check(unsafe {
@@ -545,7 +545,7 @@ impl Backend {
     /// After a partial acceptance: the PLE state back as [`Backend::ple_front`] snapshotted it, then the layer over the
     /// first rows' first `kept` rows (queued, not waited for).
     pub fn ple_replay(&mut self, prefix: &str, embeddings: &[f32], operands: &[Operand]) -> Result<()> {
-        let steps = Self::rows(embeddings, HIDDEN)?;
+        let steps = Self::rows(embeddings, self.hidden())?;
         let state = self.state_entry(&format!("@ple:{prefix}"))?;
         let snapshot = self.state_entry(&format!("@ple-snapshot:{prefix}"))?;
         let kept = self.state_entry(&format!("@ple-rows:{prefix}"))?;
@@ -638,7 +638,7 @@ impl Backend {
     #[allow(clippy::too_many_arguments)]
     pub fn output_head(&mut self, operands: &[Operand], values: &[f32], logits: bool, top: usize, confidence: bool,
                        split: Option<(u64, *mut c_void)>) -> Result<Head> {
-        let steps = Self::rows(values, WIDTH)?;
+        let steps = Self::rows(values, self.width())?;
         self.output_head_rows(operands, Rows::Host(values), steps, logits, top, confidence, split).map(|(head, _)| head)
     }
 
@@ -647,11 +647,11 @@ impl Backend {
     #[allow(clippy::too_many_arguments)]
     pub fn output_head_rows(&mut self, operands: &[Operand], rows: Rows, steps: usize, logits: bool, top: usize, confidence: bool,
                             split: Option<(u64, *mut c_void)>) -> Result<(Head, Vec<f32>)> {
-        if !(1..=VERIFY_MAX).contains(&steps) || matches!(rows, Rows::Host(values) if values.len() != steps * WIDTH) {
+        if !(1..=VERIFY_MAX).contains(&steps) || matches!(rows, Rows::Host(values) if values.len() != steps * self.width()) {
             return Err("invalid Straydog output head rows".into());
         }
         let vocabulary = operands.get(3).map_or(0, |operand| operand.rows);
-        if operands.len() != 4 || operands[3].cols != HIDDEN as u64 || !(1..=VOCABULARY).contains(&vocabulary)
+        if operands.len() != 4 || operands[3].cols != self.hidden() as u64 || !(1..=VOCABULARY).contains(&vocabulary)
             || split.is_some_and(|(split, _)| split == 0 || split >= vocabulary)
         {
             return Err("invalid Straydog output head operands".into());
@@ -671,7 +671,7 @@ impl Backend {
             Rows::Host(values) => (values.as_ptr(), 0),
             Rows::Layer(layer) => (std::ptr::null(), layer as u64),
         };
-        let mut hidden = if matches!(rows, Rows::Layer(_)) { vec![0f32; steps * WIDTH] } else { Vec::new() };
+        let mut hidden = if matches!(rows, Rows::Layer(_)) { vec![0f32; steps * self.width()] } else { Vec::new() };
         // SAFETY: four operands; `steps` rows in; tokens and optional logits and probabilities sized above.
         check(unsafe {
             match split {
@@ -698,8 +698,8 @@ impl Backend {
 
     /// MTP layer inputs from token embeddings (rows of 2560) and backbone hidden rows.
     pub fn mtp_prologue(&mut self, operands: &[Operand], embeddings: &[f32], hidden: &[f32]) -> Result<Vec<f32>> {
-        let steps = hidden.len() / WIDTH;
-        if !hidden.len().is_multiple_of(WIDTH) || !(1..=512).contains(&steps) || embeddings.len() != steps * HIDDEN
+        let steps = hidden.len() / self.width();
+        if !hidden.len().is_multiple_of(self.width()) || !(1..=512).contains(&steps) || embeddings.len() != steps * self.hidden()
             || operands.len() != 4
         {
             return Err("invalid Straydog MTP prologue".into());
@@ -717,9 +717,9 @@ impl Backend {
     /// [`Backend::mtp_prologue`] and then the MTP layer `layer` on its rows, which stay on the device: no copy of them to the host and back.
     /// `steps` of 2 to 512.
     pub fn mtp_prologue_span(&mut self, operands: &[Operand], embeddings: &[f32], hidden: &[f32], layer: usize, position: u64) -> Result<()> {
-        let steps = hidden.len() / WIDTH;
-        if !hidden.len().is_multiple_of(WIDTH) || !(2..=512).contains(&steps) || steps as u64 > self.prefill_capacity
-            || embeddings.len() != steps * HIDDEN || operands.len() != 4 || layer >= 49 || position > 262144 - steps as u64
+        let steps = hidden.len() / self.width();
+        if !hidden.len().is_multiple_of(self.width()) || !(2..=512).contains(&steps) || steps as u64 > self.prefill_capacity
+            || embeddings.len() != steps * self.hidden() || operands.len() != 4 || layer >= 49 || position > 262144 - steps as u64
             || !hidden.iter().all(|value| value.is_finite())
         {
             return Err("invalid Straydog MTP prologue span".into());
@@ -739,14 +739,14 @@ impl Backend {
     #[allow(clippy::too_many_arguments)]
     pub fn draft_step(&mut self, operands: &[Operand], layer: usize, position: u64, embeddings: &[f32], hidden: Option<&[f32]>,
                       previous: u64, split: Option<(u64, *mut c_void)>, top: usize) -> Result<Option<Draft>> {
-        let steps = hidden.map_or(1, |hidden| hidden.len() / WIDTH);
+        let steps = hidden.map_or(1, |hidden| hidden.len() / self.width());
         let head = operands.len() == 8;
         let vocabulary = operands.get(7).map_or(0, |operand| operand.rows);
-        if (operands.len() != 4 && !head) || hidden.is_some_and(|hidden| !hidden.len().is_multiple_of(WIDTH))
-            || !(1..=VERIFY_MAX).contains(&steps) || embeddings.len() != steps * HIDDEN
+        if (operands.len() != 4 && !head) || hidden.is_some_and(|hidden| !hidden.len().is_multiple_of(self.width()))
+            || !(1..=VERIFY_MAX).contains(&steps) || embeddings.len() != steps * self.hidden()
             || position > 262144 - steps as u64 || hidden.is_none() && !(1..=VERIFY_MAX as u64).contains(&previous)
             || hidden.is_some_and(|hidden| !hidden.iter().all(|value| value.is_finite()))
-            || head && (operands[7].cols != HIDDEN as u64 || !(1..=VOCABULARY).contains(&vocabulary)
+            || head && (operands[7].cols != self.hidden() as u64 || !(1..=VOCABULARY).contains(&vocabulary)
                         || split.is_some_and(|(split, _)| split == 0 || split >= vocabulary))
         {
             return Err("invalid Straydog drafting step".into());
@@ -776,7 +776,7 @@ impl Backend {
         if count == 0 || first.checked_add(count).is_none_or(|end| end > VERIFY_MAX) {
             return Err("invalid Straydog drafting rows".into());
         }
-        let mut rows = vec![0f32; count * WIDTH];
+        let mut rows = vec![0f32; count * self.width()];
         // SAFETY: a live handle; `count` rows of WIDTH floats are written.
         check(unsafe { ffi::sd_draft_rows(self.handle, layer as u64, first as u64, count as u64, rows.as_mut_ptr()) })?;
         Self::finite(&rows, "draft rows")?;
@@ -787,9 +787,9 @@ impl Backend {
     /// layer in parts: the group queues both devices' before [`Backend::draft_head`].
     pub fn draft_queue(&mut self, operands: &[Operand], layer: usize, position: u64, embeddings: &[f32], hidden: Option<&[f32]>,
                        previous: u64) -> Result<()> {
-        let steps = hidden.map_or(1, |hidden| hidden.len() / WIDTH);
-        if operands.len() != 4 || hidden.is_some_and(|hidden| !hidden.len().is_multiple_of(WIDTH))
-            || !(1..=VERIFY_MAX).contains(&steps) || embeddings.len() != steps * HIDDEN
+        let steps = hidden.map_or(1, |hidden| hidden.len() / self.width());
+        if operands.len() != 4 || hidden.is_some_and(|hidden| !hidden.len().is_multiple_of(self.width()))
+            || !(1..=VERIFY_MAX).contains(&steps) || embeddings.len() != steps * self.hidden()
             || position > 262144 - steps as u64 || hidden.is_none() && !(1..=VERIFY_MAX as u64).contains(&previous)
             || hidden.is_some_and(|hidden| !hidden.iter().all(|value| value.is_finite()))
         {
@@ -810,7 +810,7 @@ impl Backend {
     pub fn draft_head(&mut self, operands: &[Operand], layer: usize, row: u64, split: Option<(u64, *mut c_void)>, top: usize)
                       -> Result<Draft> {
         let vocabulary = operands.get(3).map_or(0, |operand| operand.rows);
-        if operands.len() != 4 || operands[3].cols != HIDDEN as u64 || !(1..=VOCABULARY).contains(&vocabulary)
+        if operands.len() != 4 || operands[3].cols != self.hidden() as u64 || !(1..=VOCABULARY).contains(&vocabulary)
             || row >= VERIFY_MAX as u64 || split.is_some_and(|(split, _)| split == 0 || split >= vocabulary)
         {
             return Err("invalid Straydog drafting head".into());
@@ -872,8 +872,8 @@ impl Backend {
     pub fn mtp_prompt_rows(&mut self, stash: &Backend, operands: &[Operand], stash_layer: usize, first: usize,
                            count: usize, previous: Option<&[f32]>, embeddings: &[f32], position: u64, layer: usize)
                            -> Result<()> {
-        if count == 0 || count > 512 || embeddings.len() != count * HIDDEN || operands.len() != 4
-            || previous.is_some_and(|row| row.len() != WIDTH)
+        if count == 0 || count > 512 || embeddings.len() != count * self.hidden() || operands.len() != 4
+            || previous.is_some_and(|row| row.len() != self.width())
         {
             return Err("invalid Straydog MTP prompt rows".into());
         }
@@ -890,8 +890,8 @@ impl Backend {
 
     /// PLE for up to four rows with the one-row arithmetic (speculative verification).
     pub fn ple_rows(&mut self, prefix: &str, values: &[f32], embeddings: &[f32], operands: &[Operand]) -> Result<Vec<f32>> {
-        let steps = Self::rows(values, WIDTH)?;
-        if Self::rows(embeddings, HIDDEN)? != steps {
+        let steps = Self::rows(values, self.width())?;
+        if Self::rows(embeddings, self.hidden())? != steps {
             return Err("invalid Straydog speculative rows".into());
         }
         let state = self.state_entry(&format!("@ple:{prefix}"))?;

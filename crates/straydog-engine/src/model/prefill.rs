@@ -100,7 +100,7 @@ impl Model {
             rows
         } else {
             let mut clock = Instant::now();
-            let mut hidden = self.group.decode_span(0, 1, &tile(&embeddings), position)?;
+            let mut hidden = self.group.decode_span(0, 1, &tile(&embeddings, self.weights.shape), position)?;
             self.phase("step: first layer", &mut clock);
             let embeddings = self.ple_embeddings(tokens)?;
             self.phase("step: PLE rows wait", &mut clock);
@@ -132,16 +132,16 @@ impl Model {
         };
         self.history.extend_from_slice(tokens);
         self.draft_note(tokens);
-        self.final_hidden = (!hidden.is_empty()).then(|| last_row(&hidden).to_vec());
+        self.final_hidden = (!hidden.is_empty()).then(|| last_row(&hidden, self.weights.shape).to_vec());
         if self.capture_back > 0 {
             // (the row before a checkpoint this batch took inside itself, capture_back rows before its last)
-            let rows = row_count(&hidden);
-            self.captured_hidden = (rows > self.capture_back).then(|| hidden[(rows - 1 - self.capture_back) * WIDTH..(rows - self.capture_back) * WIDTH].to_vec());
+            let rows = self.row_count(&hidden);
+            self.captured_hidden = (rows > self.capture_back).then(|| hidden[(rows - 1 - self.capture_back) * self.weights.shape.hc_width()..(rows - self.capture_back) * self.weights.shape.hc_width()].to_vec());
         }
         if !logits {
             return Ok((None, assist_layers));
         }
-        self.head_logits(last_row(&hidden), tokens.len() == 1).map(|logits| (Some(logits), assist_layers))
+        self.head_logits(last_row(&hidden, self.weights.shape), tokens.len() == 1).map(|logits| (Some(logits), assist_layers))
     }
 
     pub(super) fn head_logits(&mut self, row: &[f32], step: bool) -> Result<Vec<f32>> {
@@ -300,7 +300,7 @@ impl Model {
         if tokens == 0 || tokens % 4 != 0 || tokens > self.kv_capacity || tokens + 1 >= self.context {
             return refused(&format!("{tokens} tokens do not fit this model's K/V and context"));
         }
-        if hidden != 0 && hidden != WIDTH {
+        if hidden != 0 && hidden != self.weights.shape.hc_width() {
             return refused(&format!("a hidden state of {hidden} floats"));
         }
         let (saved, kept) = self.group.prefix_templates(tokens as u64, self.speculative > 0);
@@ -359,7 +359,7 @@ impl Model {
             return self.prefix_plan(tokens, hidden);
         }
         // (a check of what the K/V's size does not decide, before it is grown for the state)
-        if hidden != 0 && hidden != WIDTH {
+        if hidden != 0 && hidden != self.weights.shape.hc_width() {
             return Err(format!("Straydog prefix state refused: a hidden state of {hidden} floats"));
         }
         self.ensure_kv(tokens.max(positions))?;
@@ -433,7 +433,7 @@ impl Model {
                 rows_out = output;
             }
         }
-        if stash && !self.group.prefill_handoff(47, 0, steps)? {
+        if stash && !self.group.prefill_handoff(self.weights.shape.layers - 1, 0, steps)? {
             return Err("Straydog could not keep the prompt rows for the MTP layer".into());
         }
         Ok(rows_out)
@@ -441,11 +441,11 @@ impl Model {
 
     /// Advance the MTP layer's K/V over prologue rows starting at `position`.
     pub(super) fn mtp_layer(&mut self, rows: &[f32], position: u64) -> Result<()> {
-        let steps = row_count(rows) as u64;
+        let steps = self.row_count(rows) as u64;
         if steps == 1 {
-            self.group.verify_span(48, 49, rows, position)?;
+            self.group.verify_span(self.weights.shape.layers, self.weights.shape.layers + 1, rows, position)?;
         } else {
-            self.group.prefill_layers(48, 49, Some(rows), position, steps, 0)?;
+            self.group.prefill_layers(self.weights.shape.layers, self.weights.shape.layers + 1, Some(rows), position, steps, 0)?;
         }
         Ok(())
     }
@@ -533,7 +533,7 @@ impl Model {
     }
 
     pub(super) fn mtp_prompt_batched(&mut self, tokens: &[u32], rows: &[f32], previous: Option<Vec<f32>>, batch: usize, start: usize) -> Result<()> {
-        let mut hidden: Vec<&[f32]> = rows.chunks_exact(WIDTH).take(row_count(rows) - 1).collect();
+        let mut hidden: Vec<&[f32]> = rows.chunks_exact(self.weights.shape.hc_width()).take(self.row_count(rows) - 1).collect();
         let mut following: Vec<u32> = tokens[1..].to_vec();
         let mut first = start;
         if start > 0 {
@@ -750,12 +750,12 @@ impl Model {
         let layer_order = eligible && {
             self.ensure_kv(tokens.len())?;
             let ordinary = self.group.backends[0].ordinary_prefill_rows(batch as u64)? as usize;
-            let (_, staging) = layer_prefill_split(position, tokens.len(), plan, layer_prefill_rows());
+            let (_, staging) = layer_prefill_split(position, tokens.len(), plan, layer_prefill_rows(self.weights.shape));
             let rows = self.group.layer_prefill_rows(self.layer_bank_bytes()?, staging)?;
             let pinned = self.pinned_now.load(std::sync::atomic::Ordering::Relaxed);
             let memory = self.weights.host_memory_bytes;
             // (the banks share the memory with the hidden rows a pass holds)
-            let hidden = ((tokens.len() - position).min(layer_prefill_rows()) * WIDTH * 4) as u64;
+            let hidden = ((tokens.len() - position).min(layer_prefill_rows(self.weights.shape)) * self.weights.shape.hc_width() * 4) as u64;
             let room = layer_prefill_room(memory, pinned, crate::host::bank_room_now(pinned, self.locked_bank_bytes()?))
                 .map(|room| room.saturating_sub(hidden));
             let selected = self.layer_prefill_forced
@@ -871,7 +871,7 @@ impl Model {
     /// The layer-order bank pool: the largest layer's three routed banks (the drafter's included).
     pub(super) fn layer_bank_bytes(&self) -> Result<u64> {
         let mut bank_bytes = 0;
-        for layer in 0..48 + usize::from(self.mtp_active()) {
+        for layer in 0..self.weights.shape.layers + usize::from(self.mtp_active()) {
             let bytes = Self::host_banks(&self.weights, layer)?.iter().map(|bank| bank.len() as u64).sum::<u64>();
             bank_bytes = bank_bytes.max(bytes);
         }
@@ -893,7 +893,7 @@ impl Model {
             return;
         }
         let counts = self.route_counts().ok().filter(|routes| routes.total() > 0);
-        let mut layers: Vec<usize> = (0..48).filter(|layer| !self.locked_layers.contains(layer)).collect();
+        let mut layers: Vec<usize> = (0..self.weights.shape.layers).filter(|layer| !self.locked_layers.contains(layer)).collect();
         if let Some(counts) = &counts {
             crate::banks::order_by_host_routes(&mut layers, |layer| counts.host_routes(layer));
         }
@@ -985,7 +985,7 @@ impl Model {
 
     pub(super) fn make_pass_room(&mut self, rows: usize, bank_bytes: u64) -> Result<()> {
         let copies = 2 * bank_bytes + crate::layer_bank::FIRST_COPIES_MARGIN;
-        let Some((wanted, left)) = crate::host::pass_commit(rows as u64 * WIDTH as u64 * 4, copies) else { return Ok(()) };
+        let Some((wanted, left)) = crate::host::pass_commit(rows as u64 * self.weights.shape.hc_width() as u64 * 4, copies) else { return Ok(()) };
         // (what the commit would be with every layer the passes gave back locked again: what they go back within after this pass; measured
         // anew at each pass, so that what other programs took meanwhile is theirs)
         if !self.pass_given.is_empty() || left < wanted {
@@ -1169,7 +1169,7 @@ impl Model {
         for freeing in std::mem::take(&mut self.bank_freeing) { let _ = freeing.join(); }
         // (the K/V grown to the prompt first: its growth asks the commit that the hidden rows would take, more of it at more rows a pass)
         self.ensure_kv(tokens.len())?;
-        let mut segment = layer_prefill_rows();
+        let mut segment = layer_prefill_rows(self.weights.shape);
         let count = (tokens.len() - position).min(segment);
         let bank_bytes = self.layer_bank_bytes()?;
         self.make_pass_room(count, bank_bytes)?;
@@ -1177,7 +1177,7 @@ impl Model {
         // (the rows a pass before kept, page-locked where they moved beside the compute, where they hold this pass's: rows_keep)
         let (mut kept_lock, mut kept_bytes) = (None::<crate::gpu::RowsLock>, 0u64);
         let reused = match self.kept_rows.take() {
-            Some((rows, bytes)) => match rows.take(count * WIDTH) {
+            Some((rows, bytes)) => match rows.take(count * self.weights.shape.hc_width()) {
                 Ok((hidden, lock)) => {
                     kept_bytes = if lock.is_some() { bytes } else { 0 };
                     kept_lock = lock;
@@ -1191,21 +1191,21 @@ impl Model {
             },
             None => None,
         };
-        let Some(mut hidden) = reused.or_else(|| crate::gpu::PageAlignedFloats::zeroed(count * WIDTH)) else { return Ok(LayerPrefill::Fallback) };
+        let Some(mut hidden) = reused.or_else(|| crate::gpu::PageAlignedFloats::zeroed(count * self.weights.shape.hc_width())) else { return Ok(LayerPrefill::Fallback) };
         // (the rows' page lock left by the pass, let go of behind it with the rows, or kept with them for the next)
         let mut rows_lock: Option<crate::gpu::RowsLock> = None;
         let (mut layer_end, staging) = layer_prefill_split(position, tokens.len(), plan, segment);
         // (the pass's bank reads begin now, beside the device's preparation for it (the head lent, the slots let go, the buffers made: 55-78
         // ms of an RTX 5070 Ti PC's first request at 5.5 GiB), not after it)
         let kept = std::mem::take(&mut self.bank_pool);
-        let mut bank_reader = crate::layer_bank::Prefetch::new(&self.weights, 48 + usize::from(self.mtp_active()), self.registered.clone(), kept);
+        let mut bank_reader = crate::layer_bank::Prefetch::new(&self.weights, self.weights.shape.layers + usize::from(self.mtp_active()), self.registered.clone(), kept);
         if let Some(reader) = &mut bank_reader { reader.start(0); }
         let preparing = Instant::now();
         let trace_prepare = crate::layer_trace::Span::new("prepare", None, position, tokens.len(), 0);
         self.group.lend_prefill_head()?;
         let output: Result<Option<bool>> = (|| {
             // (rows that may move beside the compute keep their ring's room in the batch's choice where they cannot be held whole)
-            let ring = self.layer_rows_overlap && crate::gpu::rows_lock_refusal(count as u64 * WIDTH as u64 * 4, self.rows_lockable()).is_none();
+            let ring = self.layer_rows_overlap && crate::gpu::rows_lock_refusal(count as u64 * self.weights.shape.hc_width() as u64 * 4, self.rows_lockable()).is_none();
             let Some(rows) = self.group.begin_layer_prefill(bank_bytes, staging, count as u64, ring, self.layer_rows_vram, self.layer_batch_most)? else { return Ok(None) };
             self.last_metrics.insert("prefill_order".into(), json!("layer"));
             self.last_metrics.insert("prefill_batch_rows".into(), json!(rows));
@@ -1226,11 +1226,11 @@ impl Model {
             // second pass reads again beside it)
             // (rows kept locked need no lock of their own: they are not narrowed)
             if host.is_some() && self.layer_rows_overlap && kept_lock.is_none() {
-                let narrowed = layer_prefill_rows_lockable(count, self.rows_lockable());
+                let narrowed = layer_prefill_rows_lockable(count, self.rows_lockable(), self.weights.shape);
                 if narrowed < count {
                     let (end, needs_staging) = layer_prefill_split(position, tokens.len(), plan, narrowed);
                     if !needs_staging || staging {
-                        if let Some(fewer) = crate::gpu::PageAlignedFloats::zeroed(narrowed * WIDTH) {
+                        if let Some(fewer) = crate::gpu::PageAlignedFloats::zeroed(narrowed * self.weights.shape.hc_width()) {
                             hidden = fewer;
                             self.last_metrics.insert("prefill_layer_rows_narrowed_from".into(), json!(segment));
                             segment = narrowed;
@@ -1357,7 +1357,7 @@ impl Model {
         let tail_capture = plan.last().filter(|(at, _)| self.layer_capture_possible(*at, position, end, &plan[..plan.len() - 1], segment))
             .map(|(at, kinds)| (*at, kinds.clone()));
         let checkpoints: Vec<usize> = plan.iter().map(|(at, _)| *at).filter(|at| tail_capture.as_ref().is_none_or(|(taken, _)| taken != at)).collect();
-        let layers = 48 + usize::from(self.mtp_active());
+        let layers = self.weights.shape.layers + usize::from(self.mtp_active());
         let mut bank_reader = bank_reader;
         let cached_before = crate::layer_bank::CACHED_LAYERS.load(std::sync::atomic::Ordering::Relaxed);
         let cached_bytes_before = crate::layer_bank::CACHED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
@@ -1385,15 +1385,15 @@ impl Model {
                 // (a pass through every layer, reading each one's banks)
                 self.metric_count("prefill_layer_passes", 1);
                 self.set_rope(begin, count)?;
-                let rows = &mut hidden[..count * WIDTH];
+                let rows = &mut hidden[..count * self.weights.shape.hc_width()];
                 if let Some(reader) = &mut bank_reader { reader.start(0); }
                 let trace_embedding = crate::layer_trace::Span::new("embedding", None, begin, stop, 0);
                 for first in (begin..stop).step_by(batch) {
                     let end = (first + batch).min(stop);
                     let embedded = self.rows_at(first, &tokens[first..end])?;
-                    for (row, embedded) in rows[(first - begin) * WIDTH..(end - begin) * WIDTH].chunks_exact_mut(WIDTH)
-                        .zip(embedded.chunks_exact(HIDDEN)) {
-                        for stream in row.chunks_exact_mut(HIDDEN) { stream.copy_from_slice(embedded); }
+                    for (row, embedded) in rows[(first - begin) * self.weights.shape.hc_width()..(end - begin) * self.weights.shape.hc_width()].chunks_exact_mut(self.weights.shape.hc_width())
+                        .zip(embedded.chunks_exact(self.weights.shape.hidden)) {
+                        for stream in row.chunks_exact_mut(self.weights.shape.hidden) { stream.copy_from_slice(embedded); }
                     }
                 }
                 drop(trace_embedding);
@@ -1436,7 +1436,7 @@ impl Model {
                 let loads_before = self.group.bank_load_times().ok();
                 let layers_run = (|| -> Result<()> {
                     if bank_ahead { self.load_prefill_bank_copy(0, layers, &mut bank_reader, true)?; }
-                    for layer in 0..48 {
+                    for layer in 0..self.weights.shape.layers {
                         // (moving beside the compute: the layer's first chunks' rows come up while its banks load, the ring's two slots being free)
                         if rows_in == PassRows::Overlapped {
                             for chunk in rows_overlap_prime(chunks.len()) {
@@ -1457,8 +1457,8 @@ impl Model {
                         let _trace_compute = crate::layer_trace::Span::new("compute", Some(layer), begin, stop, 0);
                         let mut loaded_ahead = false;
                         for (chunk, &(first, end)) in chunks.iter().enumerate() {
-                            let low = (first - begin) * WIDTH;
-                            let high = (end - begin) * WIDTH;
+                            let low = (first - begin) * self.weights.shape.hc_width();
+                            let high = (end - begin) * self.weights.shape.hc_width();
                             match rows_in {
                                 PassRows::Held => self.group.prefill_rows_held(layer, (first - begin) as u64, (end - first) as u64)?,
                                 PassRows::Host => self.group.prefill_rows(layer, &rows[low..high])?,
@@ -1546,24 +1546,24 @@ impl Model {
                     PassRows::Host => {}
                 }
                 if self.mtp_active() {
-                    let bank_bytes = if cfg!(feature = "prefill-observer") { Self::host_banks(&self.weights, 48)?.iter().map(|b| b.len() as u64).sum() } else { 0 };
-                    let trace_bank = crate::layer_trace::Span::new("bank", Some(48), begin, stop, bank_bytes);
+                    let bank_bytes = if cfg!(feature = "prefill-observer") { Self::host_banks(&self.weights, self.weights.shape.layers)?.iter().map(|b| b.len() as u64).sum() } else { 0 };
+                    let trace_bank = crate::layer_trace::Span::new("bank", Some(self.weights.shape.layers), begin, stop, bank_bytes);
                     if bank_ahead {
-                        self.commit_prefill_bank(48, &mut bank_reader)?;
+                        self.commit_prefill_bank(self.weights.shape.layers, &mut bank_reader)?;
                     } else {
-                        self.load_prefill_bank_copy(48, layers, &mut bank_reader, false)?;
+                        self.load_prefill_bank_copy(self.weights.shape.layers, layers, &mut bank_reader, false)?;
                     }
                     drop(trace_bank);
-                    let _trace_compute = crate::layer_trace::Span::new("compute", Some(48), begin, stop, 0);
+                    let _trace_compute = crate::layer_trace::Span::new("compute", Some(self.weights.shape.layers), begin, stop, 0);
                     // Preserve the ordinary chunk order's pair positions and prologue batch shapes. The bank stays loaded once.
                     let mut previous = previous;
                     for &(first, end) in &chunks {
-                        let chunk = &rows[(first - begin) * WIDTH..(end - begin) * WIDTH];
+                        let chunk = &rows[(first - begin) * self.weights.shape.hc_width()..(end - begin) * self.weights.shape.hc_width()];
                         self.mtp_prompt_batched(&tokens[first..end], chunk, previous, batch.min(512), first)?;
-                        previous = Some(last_row(chunk).to_vec());
+                        previous = Some(last_row(chunk, self.weights.shape).to_vec());
                     }
                 }
-                self.final_hidden = Some(last_row(rows).to_vec());
+                self.final_hidden = Some(last_row(rows, self.weights.shape).to_vec());
                 self.history.extend_from_slice(&tokens[begin..stop]);
                 self.draft_note(&tokens[begin..stop]);
                 if let (Some(at), Some((_, kinds))) = (captured, tail_capture.as_ref()) {
@@ -1571,7 +1571,7 @@ impl Model {
                     self.group.capture_at(0)?;
                     if complete {
                         let _trace_checkpoint = crate::layer_trace::Span::new("checkpoint", None, begin, at, 0);
-                        let hidden = Some(rows[(at - 1 - begin) * WIDTH..(at - begin) * WIDTH].to_vec());
+                        let hidden = Some(rows[(at - 1 - begin) * self.weights.shape.hc_width()..(at - begin) * self.weights.shape.hc_width()].to_vec());
                         let mut first = None;
                         for kind in kinds.clone() {
                             let saved = first.map_or(Saved::Capture, Saved::Slot);
@@ -1842,7 +1842,8 @@ impl Model {
         }
         let speculative = self.speculative > 0;
         let widest = batches.iter().map(|(first, end)| end - first).max().unwrap_or(0);
-        let (Some(first_buffer), Some(second_buffer)) = (crate::gpu::zeroed_floats(widest * WIDTH), crate::gpu::zeroed_floats(widest * WIDTH)) else {
+        let (width, layers) = (self.weights.shape.hc_width(), self.weights.shape.layers);
+        let (Some(first_buffer), Some(second_buffer)) = (crate::gpu::zeroed_floats(widest * width), crate::gpu::zeroed_floats(widest * width)) else {
             return Ok(Overlapped::Declined);
         };
         let began = Instant::now();
@@ -1891,12 +1892,12 @@ impl Model {
                     let batch_tokens = &tokens[start..end];
                     let steps = batch_tokens.len();
                     // The rows go up and their buffer goes back to the first device's thread at once: the upload has copied them out.
-                    backend.prefill_rows(spans_b[0].1 .0, &rows[..steps * WIDTH])?;
+                    backend.prefill_rows(spans_b[0].1 .0, &rows[..steps * width])?;
                     let _ = give.send(rows);
                     let mut final_row = Vec::new();
                     for (_, (first, last)) in spans_b.iter() {
                         // (the last row of the last span back: the MTP layer reads the rows from the device)
-                        let wanted = u64::from(*last == 48);
+                        let wanted = u64::from(*last == layers);
                         let output = backend.prefill_layers(*first, *last, None, start as u64, steps as u64, wanted)?;
                         if wanted > 0 {
                             final_row = output;
@@ -1943,7 +1944,7 @@ impl Model {
                 let staged = read
                     .and_then(|read| {
                         token_rows = Some(read.0.clone());
-                        overlap_first_half(first_device, ple_operands, tokens, start, end, spans_a, &mut rows[..(end - start) * WIDTH], read, &mut first_half)
+                        overlap_first_half(first_device, ple_operands, tokens, start, end, spans_a, &mut rows[..(end - start) * width], read, &mut first_half)
                     });
                 first_half.first += busy.elapsed().as_secs_f64();
                 match staged {
