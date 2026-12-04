@@ -675,7 +675,7 @@ __device__ void argmax_reduce(float& best, uint32_t& index, float* values, uint3
     }
     best = values[0]; index = indices[0];
 }
-__global__ void row_argmax_chunks(const float* values, size_t count, size_t stride, float* best_values, uint32_t* best_indices) {
+__global__ void row_argmax_chunks(const float* values, size_t count, size_t stride, float* best_values, uint32_t* best_indices) { SD_KERNEL_ACQUIRE;
     const float* row = values + size_t(blockIdx.y) * stride;
     const size_t per = (count + argmax_chunks - 1) / argmax_chunks, first = blockIdx.x * per, last = std::min(count, first + per);
     float best = -INFINITY; uint32_t index = UINT32_MAX;
@@ -773,7 +773,7 @@ void row_draw_probability(Device& d, const float* values, size_t count, const in
 
 // Per row, the chosen logit and the sum of exp(logit - chosen) over the row, as two floats
 // at result[2 * row]: a softmax's top probability, also across the halves of a split head.
-__global__ void row_exp_sum_chunks(const float* values, size_t count, size_t stride, const int32_t* chosen, float* sums) {
+__global__ void row_exp_sum_chunks(const float* values, size_t count, size_t stride, const int32_t* chosen, float* sums) { SD_KERNEL_ACQUIRE;
     const float* row = values + size_t(blockIdx.y) * stride;
     const float best = row[chosen[blockIdx.y]];
     const size_t per = (count + argmax_chunks - 1) / argmax_chunks, first = blockIdx.x * per, last = std::min(count, first + per);
@@ -788,7 +788,7 @@ __global__ void row_exp_sum_chunks(const float* values, size_t count, size_t str
     }
     if (threadIdx.x == 0) sums[blockIdx.y * argmax_chunks + blockIdx.x] = shared[0];
 }
-__global__ void row_exp_sum_finish(const float* values, size_t stride, const int32_t* chosen, const float* sums, float* result) {
+__global__ void row_exp_sum_finish(const float* values, size_t stride, const int32_t* chosen, const float* sums, float* result) { SD_KERNEL_ACQUIRE;
     if (threadIdx.x) return;
     float sum = 0.0f;
     for (unsigned i = 0; i < argmax_chunks; ++i) sum += sums[blockIdx.x * argmax_chunks + i];
@@ -1195,7 +1195,7 @@ void decode_head(Device& d, void* const* pointers, const int* kinds, size_t voca
 // rows [0, split) from the mixed rows this device sends it, this device rows [split, vocabulary).
 // Every logit is formed as on one GPU, and the first maximum of the whole row is the lower
 // half's on a tie, so tokens (and logits) equal the one-GPU head's.
-__global__ void head_part(const float* logits, size_t width, const int32_t* chosen, size_t steps, float* result) {
+__global__ void head_part(const float* logits, size_t width, const int32_t* chosen, size_t steps, float* result) { SD_KERNEL_ACQUIRE;
     const size_t row = threadIdx.x;
     if (row >= steps) return;
     result[2 * row] = logits[row * width + chosen[row]];
@@ -1379,7 +1379,7 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
     });
 }
 
-__global__ void mtp_norm(const float* input, size_t width, const float* weight, float* output) {
+__global__ void mtp_norm(const float* input, size_t width, const float* weight, float* output) { SD_KERNEL_ACQUIRE;
     const float* row = input + size_t(blockIdx.x) * width;
     float squares = 0;
     for (size_t i = threadIdx.x; i < width; i += 256) squares += row[i] * row[i];
@@ -1393,7 +1393,7 @@ __global__ void mtp_norm(const float* input, size_t width, const float* weight, 
     for (size_t i = threadIdx.x; i < width; i += 256) output[size_t(blockIdx.x) * width + i] = row[i] * scale * weight[i];
 }
 template<class M>
-__global__ void mtp_combine(const float* streams, const float* embedding, float* output) {
+__global__ void mtp_combine(const float* streams, const float* embedding, float* output) { SD_KERNEL_ACQUIRE;
     constexpr size_t H = M::hidden, S = 4 * M::hidden;
     const size_t row = blockIdx.y, i = size_t(blockIdx.x) * 256 + threadIdx.x;
     if (i < S) output[row * S + i] = streams[row * S + i] + embedding[row * H + i % H];
