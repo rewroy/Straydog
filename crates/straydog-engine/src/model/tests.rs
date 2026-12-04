@@ -102,7 +102,7 @@ mod wait_recovery_gpu {
         let drafter = std::env::var_os("STRAYDOG_DRAFTER").map(std::path::PathBuf::from);
         let bundle = crate::bundle::Id::find(Some(crate::bundle::MODEL), None, &quant).expect("a known Qwen bundle");
         let budget = 6 << 30;
-        let mut group = Group::new(&[0], &[budget], crate::group::SplitMode::Experts).unwrap();
+        let mut group = Group::new(&[0], &[budget], crate::group::SplitMode::Experts, crate::shape::QWEN38).unwrap();
         group.configure_gemm(2, true).unwrap();
         let weights = Weights::open(&std::path::PathBuf::from(root), bundle, drafter.as_deref(),
                                     crate::host::host_memory_bytes(), &|_, _, _| {}).unwrap();
@@ -181,7 +181,7 @@ mod wait_recovery_gpu {
         let quant = std::env::var("STRAYDOG_MODEL_QUANT").unwrap_or_else(|_| "UD-IQ1_S".into());
         let drafter = std::env::var_os("STRAYDOG_DRAFTER").map(std::path::PathBuf::from);
         let bundle = crate::bundle::Id::find(Some(crate::bundle::MODEL), None, &quant).expect("a known Qwen bundle");
-        let mut group = Group::new(&[0], &[6 << 30], crate::group::SplitMode::Experts).unwrap();
+        let mut group = Group::new(&[0], &[6 << 30], crate::group::SplitMode::Experts, crate::shape::QWEN38).unwrap();
         group.configure_gemm(2, true).unwrap();
         let weights = Weights::open(&std::path::PathBuf::from(root), bundle, drafter.as_deref(),
                                     crate::host::host_memory_bytes(), &|_, _, _| {}).unwrap();
@@ -337,7 +337,7 @@ mod placement_candidate_tests {
 
         assert_eq!(KvFormat::selected(), KvFormat::Q8, "this regression exercises Q8 placement");
         let budget = 4u64 << 30;
-        let group = Group::new(&[0], &[budget], SplitMode::Layer).unwrap();
+        let group = Group::new(&[0], &[budget], SplitMode::Layer, crate::shape::QWEN38).unwrap();
         let (used, _) = group.memory().unwrap();
         let kinds = [[22, 22, 20]; 48];
         let staging = partial_requirements(Vec::new(), &kinds, 0, crate::shape::QWEN38)[0].1;
@@ -392,7 +392,7 @@ mod placement_candidate_tests {
         let id = crate::bundle::Id::find(Some(crate::bundle::MODEL), None, &quant).unwrap();
         let weights = Weights::open(&root, id, drafter.as_deref(), crate::host::host_memory_bytes(), &|_, _, _| {}).unwrap();
         let text = Text::new(weights.resources.get("tokenizer.json").unwrap()).unwrap();
-        let mut group = Group::new(&[0], &[budget], SplitMode::Experts).unwrap();
+        let mut group = Group::new(&[0], &[budget], SplitMode::Experts, crate::shape::QWEN38).unwrap();
         group.configure_gemm(2, true).unwrap();
         let settings = Settings { context: context as usize, state_budget_bytes: 8 << 30, prefill_batch_size: 256,
                                   speculative: if drafting { 3 } else { 0 }, cpu_threads: 0, row_cache_bytes: None };
