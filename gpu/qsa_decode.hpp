@@ -37,10 +37,6 @@ void qsa_decode_attend(Device& d,void* const* pointers,void* kv,void* index,void
     qsa_pool_one<<<1,128,0,d.stream>>>(ik,static_cast<const float*>(pointers[9]),pool,position,rope,blocks,blocks+pool*128);
     qsa_block_scores<<<dim3(unsigned((pool+255)/256),1),256,0,d.stream>>>(iq,blocks,pool,0,1,static_cast<float*>(scratch),position);
     constexpr size_t selected=2052;
-#if defined(__HIPCC__)
-    if (d.qsa_split) qsa_select_split<H><<<dim3(qsa_split_slices,1),256,0,d.stream>>>(static_cast<float*>(scratch),pool,1,selected,d.input,position,d.qsa_split);
-    else
-#endif
     qsa_select_rows<1024,H><<<1,1024,0,d.stream>>>(static_cast<float*>(scratch),pool,0,1,selected,d.input,position);
     const KvView view=kv_decode_view(d,kv,context);
     // (a K/V head's 256 values to a block of 256 threads)
@@ -129,11 +125,6 @@ void qsa_decode_attend_rows(Device& d,void* const* pointers,void* kv,void* index
         blocks,blocks+pool*128);
     qsa_block_scores<<<dim3(unsigned((pool+255)/256),unsigned(steps)),256,0,d.stream>>>(projections+queries,blocks,pool,0,steps,
         static_cast<float*>(scratch),positions,stride);
-#if defined(__HIPCC__)
-    if (d.qsa_split && steps <= qsa_split_rows)
-        qsa_select_split<H><<<dim3(qsa_split_slices,unsigned(steps)),256,0,d.stream>>>(static_cast<float*>(scratch),pool,steps,selected,d.input,positions,d.qsa_split);
-    else
-#endif
     qsa_select_rows<1024,H><<<unsigned(steps),1024,0,d.stream>>>(static_cast<float*>(scratch),pool,0,steps,selected,d.input,positions);
     qsa_attention_rows<H>(d,kv,context,steps,selected,d.input,attended,positions,view.mirror,view.mirror_rows,projections,stride);
 }

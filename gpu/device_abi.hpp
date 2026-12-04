@@ -486,13 +486,6 @@ void* sd_create(int ordinal, uint64_t budget) {
         check(hipMalloc(reinterpret_cast<void**>(&value->flags), 256));
         check(hipMemset(value->flags, 0, 256));   // (hybrid_clock sums and the hybrid wait failure latch start at zero)
         value->used = workspace_bytes + 256;
-#if defined(__HIPCC__)
-        if (budget >= 256 * 1024 * 1024) {
-            check(hipMalloc(reinterpret_cast<void**>(&value->qsa_split), qsa_split_bytes));
-            check(hipMemset(value->qsa_split, 0, qsa_split_bytes));
-            value->used += qsa_split_bytes;
-        }
-#endif
         if (budget >= 256 * 1024 * 1024) {
             check(hipMalloc(reinterpret_cast<void**>(&value->expanded), gemm_elements * 4));
             value->expanded_bytes = gemm_elements * 4;
