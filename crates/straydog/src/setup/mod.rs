@@ -718,7 +718,7 @@ mod tests {
         assert!(said.contains("2 x GPU (31.9 GiB each)") || said.contains("GPUs (ROCm/HIP)"), "{said}");
         let first = said.lines().find(|line| line.contains("1) ")).unwrap_or_default();
         assert!(first.contains("DeepSeek-V4.1-Flash-1017") && first.contains("Unsloth") && first.contains("UD-IQ1_M") && first.contains("recommended"), "{said}");
-        assert!(said.contains("Please give a number from 1 to 12."), "{said}");
+        assert!(said.contains("Please give a number from 1 to 13."), "{said}");
         assert_eq!(outcome.bundle, straydog_engine::bundle::Id { model: straydog_engine::bundle::DEEPSEEK, provider: straydog_engine::bundle::UNSLOTH, quant: "UD-IQ1_M" });
         assert_eq!(outcome.extras, [Extra::Vision]);
         assert_eq!(outcome.place.bundle, root.join("models").join("DeepSeek-V4.1-Flash-1017").join("Unsloth-UD-IQ1_M"));

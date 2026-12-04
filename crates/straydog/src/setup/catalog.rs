@@ -23,13 +23,13 @@ pub const DEFAULT_CONTEXT: u64 = 262_144;
 
 /// The bundles in the order they are offered and recommended from, Unsloth's first (the owner's choice, 2026-11-05):
 /// DeepSeek-V4.1-Flash-1017's UD-IQ1_M (the size of ISTA-DASLab's IQ2_XXS) and UD-IQ2_XXS, then ISTA-DASLab's two; then
-/// Qwen4-35B-A3B's; then Qwen3.8-Flash-Next's, Unsloth's and then ISTA-DASLab's, each from the most exact quantization to the smallest.
+/// Qwen3.8-Flash-Next's, Unsloth's and then ISTA-DASLab's, each from the most exact quantization to the smallest; then Qwen4-35B-A3B's
+/// ([`RECOMMENDED_LAST`]).
 pub const ORDER: [Id; 13] = [
     Id { model: DEEPSEEK, provider: UNSLOTH, quant: "UD-IQ1_M" },
     Id { model: DEEPSEEK, provider: UNSLOTH, quant: "UD-IQ2_XXS" },
     Id { model: DEEPSEEK, provider: ISTA, quant: "IQ2_XXS" },
     Id { model: DEEPSEEK, provider: ISTA, quant: "IQ2_XS" },
-    Id { model: QWEN4, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
     Id { model: MODEL, provider: UNSLOTH, quant: "UD-IQ3_XXS" },
     Id { model: MODEL, provider: UNSLOTH, quant: "UD-IQ2_XS" },
     Id { model: MODEL, provider: UNSLOTH, quant: "UD-IQ1_M" },
@@ -38,6 +38,7 @@ pub const ORDER: [Id; 13] = [
     Id { model: MODEL, provider: ISTA, quant: "IQ3_XXS" },
     Id { model: MODEL, provider: ISTA, quant: "IQ2_XS" },
     Id { model: MODEL, provider: ISTA, quant: "Q2_0" },
+    Id { model: QWEN4, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
 ];
 
 /// A file a model can do without, which `setup` offers to add.
@@ -568,8 +569,18 @@ pub fn models(entries: &[Entry]) -> Vec<&str> {
 /// no model does, of the model of the bundle reading the least from the drive, the first bundle
 /// (the most exact) reading at most a twentieth of its experts more than that one. A twentieth is what
 /// separates Qwen3.8's IQ2_XS from Q2_0, 4% smaller and the least exact.
+/// The models of [`RECOMMENDED_LAST`] are recommended only where no other runs: they are offered, and set up when chosen.
 pub fn recommend(entries: &[Entry], fits: &[Fit]) -> Option<usize> {
-    let rank = |index: usize| fits[index].rank();
+    recommend_among(entries, fits, &|model| !RECOMMENDED_LAST.contains(&model)).or_else(|| recommend_among(entries, fits, &|_| true))
+}
+
+/// Models offered but recommended only where no other runs: Qwen4-35B-A3B, not yet weighed against Qwen3.8 on the machines the
+/// recommendations were chosen for (on 6 GB of VRAM and 32 GB of RAM it runs from RAM where Qwen3.8 reads from the drive).
+const RECOMMENDED_LAST: [&str; 1] = [bundle::QWEN4];
+
+/// [`recommend`]'s rule over the bundles of the models `taken` says.
+fn recommend_among(entries: &[Entry], fits: &[Fit], taken: &dyn Fn(&str) -> bool) -> Option<usize> {
+    let rank = |index: usize| if taken(entries[index].id.model) { fits[index].rank() } else { None };
     for model in models(entries) {
         let of_model: Vec<usize> = (0..entries.len()).filter(|&index| entries[index].id.model == model).collect();
         let best = of_model.iter().filter_map(|&index| rank(index)).min();
@@ -619,7 +630,7 @@ pub(crate) mod tests {
         assert_eq!(ORDER.len(), bundle::BUNDLES.len());
         assert!(bundle::BUNDLES.iter().all(|pinned| ORDER.iter().filter(|offered| *offered == pinned).count() == 1));
         let entries = pinned_entries();
-        assert_eq!(models(&entries), ["DeepSeek-V4.1-Flash-1017", "Qwen3.8-Flash-Next"]);
+        assert_eq!(models(&entries), ["DeepSeek-V4.1-Flash-1017", "Qwen3.8-Flash-Next", "Qwen4-35B-A3B"]);
     }
 
     fn pinned_entries() -> Vec<Entry> {
@@ -988,8 +999,9 @@ pub(crate) mod tests {
         let entries = pinned_entries();
         // all DeepSeek on the drive, Qwen3.8 in RAM for one bundle and in VRAM for another: Qwen3.8's in VRAM
         // (Qwen3.8's: Unsloth's UD-IQ3_XXS, UD-IQ2_XS, UD-IQ1_M and UD-IQ1_S, ISTA-DASLab's IQ3_S, IQ3_XXS, IQ2_XS and Q2_0)
+        // (Qwen4's UD-Q4_K_XL last, on the drive)
         let mut fits: Vec<Fit> = vec![Fit::Drive(5), Fit::Drive(5), Fit::Drive(4), Fit::Drive(3), Fit::Ram(9), Fit::Ram(8), Fit::Vram, Fit::Vram,
-                                      Fit::Ram(9), Fit::Ram(8), Fit::Vram, Fit::Vram];
+                                      Fit::Ram(9), Fit::Ram(8), Fit::Vram, Fit::Vram, Fit::Drive(5)];
         assert_eq!(recommend(&entries, &fits), Some(6));
         // DeepSeek in RAM wins over Qwen3.8 in VRAM: the first model that runs well, its first bundle of the best class
         fits[2] = Fit::Ram(1);
@@ -1002,15 +1014,21 @@ pub(crate) mod tests {
         // nothing runs well: of the model reading least from the drive, the first bundle within a twentieth of its experts of that
         let bytes = |gib: u64| gib * GIB;
         let slow: Vec<Fit> = vec![Fit::Drive(bytes(20)), Fit::Drive(bytes(20)), Fit::Drive(bytes(19)), Fit::NoGpu, Fit::Drive(bytes(30)), Fit::Drive(bytes(18)), Fit::Drive(bytes(11)), Fit::Drive(bytes(11)),
-                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(18)), Fit::Drive(bytes(11)), Fit::Drive(bytes(10))];
+                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(18)), Fit::Drive(bytes(11)), Fit::Drive(bytes(10)), Fit::Drive(0)];
         assert_eq!(recommend(&entries, &slow), Some(6));
         // ... or the one reading least, past that
         let wide: Vec<Fit> = vec![Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(16)), Fit::Drive(bytes(16)),
-                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(16)), Fit::Drive(bytes(10))];
+                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(16)), Fit::Drive(bytes(10)), Fit::Ram(bytes(20))];
         assert_eq!(recommend(&entries, &wide), Some(11));
         // a model that reads least is chosen over the bundles of another, however near
         let other: Vec<Fit> = vec![Fit::Drive(bytes(11)), Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(11)), Fit::Drive(bytes(11)),
-                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(11)), Fit::Drive(bytes(10))];
+                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(11)), Fit::Drive(bytes(10)), Fit::NoGpu];
         assert_eq!(recommend(&entries, &other), Some(6));
+        // Qwen4 (RECOMMENDED_LAST), in RAM or reading nothing from the drive, only where no other model runs
+        let mut alone: Vec<Fit> = vec![Fit::NoGpu; 12];
+        alone.push(Fit::Drive(0));
+        assert_eq!(recommend(&entries, &alone), Some(12));
+        alone[11] = Fit::Drive(bytes(40));
+        assert_eq!(recommend(&entries, &alone), Some(11));
     }
 }
