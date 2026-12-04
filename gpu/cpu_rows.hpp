@@ -912,24 +912,33 @@ template<int kind>
 SD_TARGET("avx2,fma,f16c")
 inline void k45_pair256(const uint8_t* block, const float* field, unsigned p, const float* xs, __m256& low, __m256& high) {
     const uint8_t* codes = block + (kind == 13 ? 48 : 16) + 32 * p;
+    // (separate locals, not arrays: cl.exe keeps an array of vectors in memory)
     const __m256i a0 = bytes8(codes), a1 = bytes8(codes + 8), b0 = bytes8(codes + 16), b1 = bytes8(codes + 24), fifteen = _mm256_set1_epi32(15);
-    __m256i c[8] = {_mm256_and_si256(a0, fifteen), _mm256_and_si256(a1, fifteen), _mm256_and_si256(b0, fifteen), _mm256_and_si256(b1, fifteen),
-                    _mm256_srli_epi32(a0, 4), _mm256_srli_epi32(a1, 4), _mm256_srli_epi32(b0, 4), _mm256_srli_epi32(b1, 4)};
+    __m256i c0 = _mm256_and_si256(a0, fifteen), c1 = _mm256_and_si256(a1, fifteen), c2 = _mm256_and_si256(b0, fifteen), c3 = _mm256_and_si256(b1, fifteen);
+    __m256i c4 = _mm256_srli_epi32(a0, 4), c5 = _mm256_srli_epi32(a1, 4), c6 = _mm256_srli_epi32(b0, 4), c7 = _mm256_srli_epi32(b1, 4);
     if constexpr (kind == 13) {
-        const __m256i h[4] = {bytes8(block + 16), bytes8(block + 24), bytes8(block + 32), bytes8(block + 40)}, sixteen = _mm256_set1_epi32(16);
-        for (int k = 0; k < 8; ++k)
-            c[k] = _mm256_or_si256(c[k], _mm256_and_si256(bit_to_4(h[k % 4], 2 * p + unsigned(k / 4)), sixteen));
+        // (chunk 4p + k's halves read the high bytes at 16 + 8 (k % 4) for group 2p + k / 4)
+        const __m256i h0 = bytes8(block + 16), h1 = bytes8(block + 24), h2 = bytes8(block + 32), h3 = bytes8(block + 40), sixteen = _mm256_set1_epi32(16);
+        const unsigned g = 2 * p;
+        c0 = _mm256_or_si256(c0, _mm256_and_si256(bit_to_4(h0, g), sixteen));
+        c1 = _mm256_or_si256(c1, _mm256_and_si256(bit_to_4(h1, g), sixteen));
+        c2 = _mm256_or_si256(c2, _mm256_and_si256(bit_to_4(h2, g), sixteen));
+        c3 = _mm256_or_si256(c3, _mm256_and_si256(bit_to_4(h3, g), sixteen));
+        c4 = _mm256_or_si256(c4, _mm256_and_si256(bit_to_4(h0, g + 1), sixteen));
+        c5 = _mm256_or_si256(c5, _mm256_and_si256(bit_to_4(h1, g + 1), sixteen));
+        c6 = _mm256_or_si256(c6, _mm256_and_si256(bit_to_4(h2, g + 1), sixteen));
+        c7 = _mm256_or_si256(c7, _mm256_and_si256(bit_to_4(h3, g + 1), sixteen));
     }
     const __m256 s0 = _mm256_set1_ps(field[2 * p]), m0 = _mm256_set1_ps(field[8 + 2 * p]);
     const __m256 s1 = _mm256_set1_ps(field[2 * p + 1]), m1 = _mm256_set1_ps(field[9 + 2 * p]);
-    low = _mm256_fmadd_ps(k45_values8(c[0], s0, m0), _mm256_loadu_ps(xs), low);
-    high = _mm256_fmadd_ps(k45_values8(c[1], s0, m0), _mm256_loadu_ps(xs + 8), high);
-    low = _mm256_fmadd_ps(k45_values8(c[2], s0, m0), _mm256_loadu_ps(xs + 16), low);
-    high = _mm256_fmadd_ps(k45_values8(c[3], s0, m0), _mm256_loadu_ps(xs + 24), high);
-    low = _mm256_fmadd_ps(k45_values8(c[4], s1, m1), _mm256_loadu_ps(xs + 32), low);
-    high = _mm256_fmadd_ps(k45_values8(c[5], s1, m1), _mm256_loadu_ps(xs + 40), high);
-    low = _mm256_fmadd_ps(k45_values8(c[6], s1, m1), _mm256_loadu_ps(xs + 48), low);
-    high = _mm256_fmadd_ps(k45_values8(c[7], s1, m1), _mm256_loadu_ps(xs + 56), high);
+    low = _mm256_fmadd_ps(k45_values8(c0, s0, m0), _mm256_loadu_ps(xs), low);
+    high = _mm256_fmadd_ps(k45_values8(c1, s0, m0), _mm256_loadu_ps(xs + 8), high);
+    low = _mm256_fmadd_ps(k45_values8(c2, s0, m0), _mm256_loadu_ps(xs + 16), low);
+    high = _mm256_fmadd_ps(k45_values8(c3, s0, m0), _mm256_loadu_ps(xs + 24), high);
+    low = _mm256_fmadd_ps(k45_values8(c4, s1, m1), _mm256_loadu_ps(xs + 32), low);
+    high = _mm256_fmadd_ps(k45_values8(c5, s1, m1), _mm256_loadu_ps(xs + 40), high);
+    low = _mm256_fmadd_ps(k45_values8(c6, s1, m1), _mm256_loadu_ps(xs + 48), low);
+    high = _mm256_fmadd_ps(k45_values8(c7, s1, m1), _mm256_loadu_ps(xs + 56), high);
 }
 SD_TARGET("avx2,fma,f16c")
 inline __m256 q6_values8(__m256i low, __m256i high, float scale) {
