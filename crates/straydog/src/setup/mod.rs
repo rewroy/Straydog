@@ -424,10 +424,15 @@ pub fn run(args: &SetupArgs, machine: &Machine, entries: &[Entry], defaults: &De
     }
 
     let drafter_extra = [Extra::Dflash, Extra::Mtp].into_iter().find(|extra| extras.contains(extra));
-    let model_draft = drafter_extra
-        .and_then(|extra| entry.sidecar(extra))
-        .filter(|sidecar| place.drafter.join(&sidecar.file).is_file())
-        .map(|_| place.drafter.clone());
+    // (a model whose GGUF holds its MTP layer drafts with it unless told not to: the drafter is the model's own folder)
+    let model_draft = if entry.mtp_in_model() {
+        (!args.no_mtp).then(|| place.bundle.clone())
+    } else {
+        drafter_extra
+            .and_then(|extra| entry.sidecar(extra))
+            .filter(|sidecar| place.drafter.join(&sidecar.file).is_file())
+            .map(|_| place.drafter.clone())
+    };
     let gpus: Vec<usize> = machine.gpus.iter().map(|gpu| gpu.ordinal).collect();
     let target = args.config.clone().or_else(|| defaults.config.clone()).ok_or("no default folder for settings on this machine: give --config")?;
     let written = write_settings(&target, &Settings {

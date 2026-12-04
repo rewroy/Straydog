@@ -506,8 +506,6 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
             let path = path.canonicalize().map_err(|exc| format!("drafter {}: {exc}", path.display()))?;
             Some(if path.is_file() { drafter_directory(&path)? } else { path })
         }
-        // (a model whose GGUF holds its MTP layer drafts with it, as one with a pinned drafter file does once it is given)
-        None if !on_demand && bundle::bundle(id)?.drafter.is_none() => Some(model.clone()),
         None => None,
     };
     let is_dflash2 = model_draft

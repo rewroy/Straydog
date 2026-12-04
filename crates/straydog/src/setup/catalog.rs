@@ -155,6 +155,11 @@ impl Entry {
         Ok(Entry { id, table: None, architecture: bundle::architecture_of(id)?, files, footprint: bundle::footprint(id)?, sidecars })
     }
 
+    /// Whether the model's own GGUF holds its MTP layer (Qwen4's): its drafter needs no file, and `model_draft` names the model's own folder.
+    pub fn mtp_in_model(&self) -> bool {
+        !self.id.is_on_demand() && bundle::bundle(self.id).is_ok_and(|pins| pins.drafter.is_none())
+    }
+
     pub fn sidecar(&self, kind: Extra) -> Option<&Sidecar> {
         self.sidecars.iter().find(|sidecar| sidecar.kind == kind)
     }

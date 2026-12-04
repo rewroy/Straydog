@@ -177,6 +177,45 @@ template<> struct Block<6> {    // Q5_0: value i of 32 is d * ((its nibble | bit
     const uint8_t* b; float d; uint32_t high;
     void load(const uint8_t* block) { b = block; d = half_at(block); std::memcpy(&high, block + 2, 4); }
 };
+// Q4_K and Q5_K: chunk c of sixteen values is half c % 2 of group c / 2, as decode_k45 reads it (a group's scale and minimum, taken once
+// a block, times the same F32 values); Q5_K's fifth bits are bit c / 2 of sixteen of its 32 high bytes.
+template<int kind> struct BlockK45 {
+    static constexpr size_t values = 256, bytes = kind == 13 ? 176 : 144;
+    static constexpr int grid = -5;
+    const uint8_t* b; float scales[8], minimums[8];
+    void load(const uint8_t* block) {
+        b = block;
+        const float d = half_at(block), minimum = half_at(block + 2);
+        const uint8_t* packed = block + 4;
+        for (int g = 0; g < 8; ++g) {
+            const unsigned scale = g < 4 ? packed[g] & 63 : (packed[g + 4] & 15) | ((packed[g - 4] >> 6) << 4);
+            const unsigned low = g < 4 ? packed[g + 4] & 63 : (packed[g + 4] >> 4) | ((packed[g] >> 6) << 4);
+            scales[g] = d * float(scale); minimums[g] = minimum * float(low);
+        }
+    }
+    const uint8_t* codes(unsigned c) const { return b + (kind == 13 ? 48 : 16) + 32 * (c / 4) + 16 * (c % 2); }
+    int shift(unsigned c) const { return 4 * int((c / 2) % 2); }
+    const uint8_t* fifth(unsigned c) const { return b + 16 + 16 * (c % 2); }
+    float scale(unsigned c) const { return scales[c / 2]; }
+    float offset(unsigned c) const { return minimums[c / 2]; }
+};
+template<> struct Block<12> : BlockK45<12> {};   // Q4_K
+template<> struct Block<13> : BlockK45<13> {};   // Q5_K
+template<> struct Block<14> {   // Q6_K: chunk c is group c, as decode_q6_k reads it; its scale d * (signed byte c), taken once a block
+    static constexpr size_t values = 256, bytes = 210;
+    static constexpr int grid = -6;
+    const uint8_t* b; float scales[16];
+    void load(const uint8_t* block) {
+        b = block;
+        const float d = half_at(block + 208);
+        for (int g = 0; g < 16; ++g) scales[g] = d * float(int8_t(block[192 + g]));
+    }
+    const uint8_t* low(unsigned c) const { return b + 64 * (c / 8) + 32 * ((c / 2) % 2) + 16 * (c % 2); }
+    int low_shift(unsigned c) const { return 4 * int(((c / 2) % 4) / 2); }
+    const uint8_t* high(unsigned c) const { return b + 128 + 32 * (c / 8) + 16 * (c % 2); }
+    int high_shift(unsigned c) const { return 2 * int((c / 2) % 4); }
+    float scale(unsigned c) const { return scales[c]; }
+};
 template<> struct Block<39> {   // MXFP4: doubled E2M1 values times 2^(e - 128)
     static constexpr size_t values = 32, bytes = 17;
     static constexpr int grid = -3;
@@ -226,6 +265,21 @@ inline __m512 values16(const Block<kind>& block, unsigned c, const float* table)
         const __m512i bytes = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block.codes(c))));
         const __m512i codes = _mm512_and_si512(_mm512_srli_epi32(bytes, unsigned(block.shift(c))), _mm512_set1_epi32(15));
         return _mm512_mul_ps(_mm512_permutexvar_ps(codes, fp4), _mm512_set1_ps(block.d));
+    } else if constexpr (B::grid == -5) {
+        const __m512i bytes = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block.codes(c))));
+        __m512i codes = _mm512_and_si512(_mm512_srli_epi32(bytes, unsigned(block.shift(c))), _mm512_set1_epi32(15));
+        if constexpr (kind == 13) {
+            const __m512i fifth = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block.fifth(c))));
+            codes = _mm512_or_si512(codes, _mm512_slli_epi32(_mm512_and_si512(_mm512_srli_epi32(fifth, c / 2), _mm512_set1_epi32(1)), 4));
+        }
+        return _mm512_sub_ps(_mm512_mul_ps(_mm512_set1_ps(block.scale(c)), _mm512_cvtepi32_ps(codes)), _mm512_set1_ps(block.offset(c)));
+    } else if constexpr (B::grid == -6) {
+        const __m512i low = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block.low(c))));
+        const __m512i high = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block.high(c))));
+        const __m512i codes = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi32(low, unsigned(block.low_shift(c))), _mm512_set1_epi32(15)),
+                                              _mm512_slli_epi32(_mm512_and_si512(_mm512_srli_epi32(high, unsigned(block.high_shift(c))),
+                                                                                 _mm512_set1_epi32(3)), 4));
+        return _mm512_mul_ps(_mm512_set1_ps(block.scale(c)), _mm512_cvtepi32_ps(_mm512_sub_epi32(codes, _mm512_set1_epi32(32))));
     } else if constexpr (B::grid == -4) {
         // (chunk c: the low nibbles of the sixteen code bytes, or their high ones, and bits 16c .. 16c + 15 of the high word)
         const __m512i bytes = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block.b + 6)));
@@ -641,6 +695,34 @@ inline Halves values8x2(const Block<kind>& block, unsigned c, const float* table
     } else if constexpr (B::grid == -3) {
         const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block.codes(c)));
         return {nonlinear8(bytes, block.shift(c), block.d, true), nonlinear8(_mm_srli_si128(bytes, 8), block.shift(c), block.d, true)};
+    } else if constexpr (B::grid == -5) {
+        const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block.codes(c)));
+        const __m256 scale = _mm256_set1_ps(block.scale(c)), offset = _mm256_set1_ps(block.offset(c));
+        const __m256i shift = _mm256_set1_epi32(block.shift(c)), fifteen = _mm256_set1_epi32(15);
+        __m256i low = _mm256_and_si256(_mm256_srlv_epi32(_mm256_cvtepu8_epi32(bytes), shift), fifteen);
+        __m256i high = _mm256_and_si256(_mm256_srlv_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(bytes, 8)), shift), fifteen);
+        if constexpr (kind == 13) {
+            const __m128i fifth = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block.fifth(c)));
+            const __m256i group = _mm256_set1_epi32(int(c / 2)), one = _mm256_set1_epi32(1);
+            low = _mm256_or_si256(low, _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(_mm256_cvtepu8_epi32(fifth), group), one), 4));
+            high = _mm256_or_si256(high, _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(fifth, 8)), group),
+                                                                            one), 4));
+        }
+        return {_mm256_sub_ps(_mm256_mul_ps(scale, _mm256_cvtepi32_ps(low)), offset),
+                _mm256_sub_ps(_mm256_mul_ps(scale, _mm256_cvtepi32_ps(high)), offset)};
+    } else if constexpr (B::grid == -6) {
+        const __m128i low = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block.low(c)));
+        const __m128i high = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block.high(c)));
+        const __m256i low_shift = _mm256_set1_epi32(block.low_shift(c)), high_shift = _mm256_set1_epi32(block.high_shift(c));
+        const __m256i fifteen = _mm256_set1_epi32(15), three = _mm256_set1_epi32(3), bias = _mm256_set1_epi32(32);
+        const auto codes = [&](__m128i l, __m128i h) {
+            return _mm256_sub_epi32(_mm256_or_si256(_mm256_and_si256(_mm256_srlv_epi32(_mm256_cvtepu8_epi32(l), low_shift), fifteen),
+                                                    _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(_mm256_cvtepu8_epi32(h), high_shift), three), 4)),
+                                    bias);
+        };
+        const __m256 scale = _mm256_set1_ps(block.scale(c));
+        return {_mm256_mul_ps(scale, _mm256_cvtepi32_ps(codes(low, high))),
+                _mm256_mul_ps(scale, _mm256_cvtepi32_ps(codes(_mm_srli_si128(low, 8), _mm_srli_si128(high, 8))))};
     } else if constexpr (B::grid == -4) {
         const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block.b + 6));
         const __m256i shift = _mm256_set1_epi32(4 * int(c)), fifteen = _mm256_set1_epi32(15), one = _mm256_set1_epi32(1);
