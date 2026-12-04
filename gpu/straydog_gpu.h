@@ -659,7 +659,9 @@ int sd_hybrid_usage(void* handle, uint64_t restore);
 // top: each row's `top` (at most 64) greatest logits into best (top values, then top token indices as int32 bits), most likely first.
 // input null: the rows of layer `layer`'s decoder workspace, handed back in `rows`.
 int sd_output_head(void* handle, void* const* pointers, const int* kinds, uint64_t steps, uint64_t vocabulary, const float* input, int32_t* tokens, float* logits, float* confidence, uint64_t top, float* best, uint64_t layer, float* rows);
-int sd_output_head_split(void* handle, void* const* pointers, const int* kinds, uint64_t steps, uint64_t vocabulary, uint64_t split, void* peer_head, const float* input, int32_t* tokens, float* logits, float* confidence, uint64_t top, float* best, uint64_t layer, float* rows);
+// peer_hc (or null): the head's three HyperConnection operands on the peer, the rows those of a layer in parts (input null): the peer mixes the
+// rows it holds itself for its half of the head instead of waiting for this device's.
+int sd_output_head_split(void* handle, void* const* pointers, const int* kinds, uint64_t steps, uint64_t vocabulary, uint64_t split, void* peer_head, const float* input, int32_t* tokens, float* logits, float* confidence, uint64_t top, float* best, uint64_t layer, float* rows, void* const* peer_hc);
 // A decode row's head: the four head operands (the HyperConnection's norm, down and up, and the vocabulary matrix), the row of 4 x hidden and the
 // `vocabulary` logits, in one wait; an error where one is not finite. `logits` has room for vocabulary + 64 floats (the device's verdicts follow them).
 int sd_decode_head(void* handle, void* const* pointers, const int* kinds, uint64_t vocabulary, const float* input, float* logits);

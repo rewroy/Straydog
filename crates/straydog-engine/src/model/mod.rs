@@ -1876,6 +1876,11 @@ impl Model {
         // SAFETY of the borrow: the operand points into the weights, which outlive the group.
         let head: Operand<'static> = unsafe { std::mem::transmute(model.projection("output.weight")?) };
         model.group.pin_head(&head)?;
+        if model.group.parts() {
+            // (the head's mixer on every GPU, each half of a verification's head mixing the rows its GPU holds: placed now, not by the
+            // first pass)
+            model.with_operands(|model| Ok(model.head_operands()?[..3].to_vec()), Group::pin_everywhere)?;
+        }
         if model.weights.drafter && model.group.mtp_parts() {
             // (the drafter head's mixer on every GPU, each half of the head mixing the rows its GPU holds: placed now, not by the
             // first draft, whose host would quantize it while the request waits)

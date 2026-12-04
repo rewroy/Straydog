@@ -845,14 +845,24 @@ int sd_output_head(void* handle,void* const* pointers,const int* kinds,uint64_t 
 // The head with rows [0, split) evaluated by the linked peer from its copy `peer_head`.
 int sd_output_head_split(void* handle,void* const* pointers,const int* kinds,uint64_t steps,uint64_t vocabulary,
                          uint64_t split,void* peer_head,const float* input,int32_t* tokens,float* logits,
-                         float* confidence,uint64_t top,float* best,uint64_t layer,float* rows) {
+                         float* confidence,uint64_t top,float* best,uint64_t layer,float* rows,void* const* peer_hc) {
     try {
         if (!pointers || !kinds || top > head_top_max || (!input && !rows)) throw std::runtime_error("invalid Straydog output head");
         Device& d=device(handle);
         with_qwen_model(d.qwen_model,[&](auto m) {
             using M=decltype(m);
+            // (a layer in parts: the other device's part of the layer holds the same rows, which its own HyperConnection mixes)
+            const float* peer_rows=nullptr;
+            if (peer_hc && !input && d.link.peer) {
+                auto own=d.decoder.find(size_t(layer));
+                auto other=d.link.peer->decoder.find(size_t(layer));
+                if (own!=d.decoder.end() && other!=d.link.peer->decoder.end() && own->second.parts==2 && other->second.parts==2 &&
+                    own->second.verified==steps && other->second.verified==steps)
+                    peer_rows=verify_layout<M>(other->second.workspace).hidden;
+            }
             output_head_split<M>(d,pointers,kinds,size_t(steps),size_t(vocabulary),size_t(split),peer_head,input,
-                                 tokens,logits,confidence,head_source<M>(d,input,layer),unsigned(top),best,input ? nullptr : rows);
+                                 tokens,logits,confidence,head_source<M>(d,input,layer),unsigned(top),best,input ? nullptr : rows,
+                                 HeadRows{},false,peer_rows ? peer_hc : nullptr,peer_rows);
         });
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }

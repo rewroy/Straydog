@@ -906,7 +906,23 @@ impl Group {
             return Err("Straydog chained head is not on the last layer's device".into());
         }
         let lower = self.pin_head(&operands[3])?;
-        let head = self.backends[last].output_head_rows(operands, crate::gpu::Rows::Layer(layer), steps, logits, top, confidence, lower)?;
+        // (the layers in parts, the head split: the head's HyperConnection on the first GPU as well, whose half of the head then mixes the
+        // rows it holds itself instead of waiting for the second's to come over the link -- the same weights on the same rows)
+        let peer_hc = match lower {
+            Some(_) if self.parts => {
+                let mut pointers = [std::ptr::null_mut(); 3];
+                let mut same = true;
+                for (i, operand) in operands[..3].iter().enumerate() {
+                    self.backends[0].pin(std::slice::from_ref(operand))?;
+                    let (first, second) = (self.backends[0].prepare(operand)?, self.backends[last].prepare(operand)?);
+                    pointers[i] = first.pointer;
+                    same &= first.kind == second.kind;
+                }
+                same.then_some(pointers)
+            }
+            _ => None,
+        };
+        let head = self.backends[last].output_head_rows(operands, crate::gpu::Rows::Layer(layer), steps, logits, top, confidence, lower, peer_hc)?;
         // (the next pass's drafting step is queued on both shortly)
         if let Some(queuer) = &self.queuer {
             queuer.wake();
@@ -927,7 +943,7 @@ impl Group {
             return Err("Straydog chained head is not on the last layer's device".into());
         }
         self.backends[last].pin(std::slice::from_ref(&operands[3]))?;
-        self.backends[last].output_head_rows(operands, crate::gpu::Rows::Layer(layer), steps, logits, top, confidence, None)
+        self.backends[last].output_head_rows(operands, crate::gpu::Rows::Layer(layer), steps, logits, top, confidence, None, None)
     }
 
     /// The PLE layer replayed over the first rows [`Group::ple_front`] kept, after a partial acceptance (queued).
