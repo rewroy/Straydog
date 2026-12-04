@@ -142,7 +142,7 @@ pub struct Options {
     /// Host memory for sequence state in GiB [default: what the context needs]
     #[arg(long, env = "STRAYDOG_STATE_RAM", value_name = "GIB")]
     pub state_ram: Option<f64>,
-    /// Host memory caching rows of the PLE and Engram tables, read from the SSD as needed, in MiB; 0 reads them through the page cache [default: 256; Qwen3.8's PLE table, 28.8 GB, all of it while half of the host memory left beside the sequence state holds it, else that half]
+    /// Host memory caching rows of the PLE and Engram tables, read from the SSD as needed, in MiB; 0 reads them through the page cache [default: 256; a Qwen model's PLE table (Qwen3.8's 28.8 GB, Qwen4's 11.5 GB), all of it while half of the host memory left beside the sequence state holds it, else that half; a model whole in VRAM then reads the table in at its start]
     #[arg(long, env = "STRAYDOG_ROW_CACHE", value_name = "MIB")]
     pub row_cache: Option<u32>,
     /// Input precision of large matrix products [default: fp16]

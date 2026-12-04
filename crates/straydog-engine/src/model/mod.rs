@@ -1961,6 +1961,14 @@ impl Model {
         };
         if row_cache > 0 {
             model.weights_mut().cache_rows(PLE_TABLE, row_cache)?;
+            // A fully resident model keeps no expert banks in host memory: where the cache holds the whole table, it is read in at once
+            // in the background (crate::rows::RowTable::preload), and a pass never waits for a row it meets for the first time. A
+            // partially resident one leaves that memory to its banks and reads rows as they come.
+            if model.resident && !model.partial {
+                if let Some(table) = model.weights.row_table(PLE_TABLE) {
+                    table.preload(8);
+                }
+            }
         }
         load_seconds.push(("plans", lap(&mut clock)));
         crate::host::commit_note("plans");

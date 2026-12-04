@@ -56,6 +56,42 @@ fn rows_equal_the_file_through_a_small_cache() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// Decides: a cache holding the whole table (row r in slot r) returns the file's rows while a preload fills it, after it has, and
+/// when the table is dropped with the preload still reading.
+#[test]
+fn a_whole_table_preloaded_returns_the_files_rows() {
+    let (rows, width) = (40_000u64, 90usize);
+    let (path, bytes) = table_file(rows, width);
+    let file = std::fs::File::open(&path).unwrap();
+    let pool = Arc::new(ReadPool::new(4));
+    let table = RowTable::new(&file, 123, width, rows, rows::full_budget(rows, width as u64), pool.clone(), None).unwrap();
+    assert_eq!(table.capacity(), rows as usize);
+    table.preload(4);
+    let mut seed = 11u64;
+    for step in 0..60 {
+        let wanted: Vec<u32> = (0..1 + step * 7).map(|_| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) % rows) as u32
+        }).collect();
+        let got = table.read(&wanted).unwrap();
+        for (index, &row) in wanted.iter().enumerate() {
+            let start = 123 + row as usize * width;
+            assert_eq!(&got[index * width..(index + 1) * width], &bytes[start..start + width], "row {row}");
+        }
+        if step == 30 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    let every: Vec<u32> = (0..rows as u32).collect();
+    let got = table.read(&every).unwrap();
+    assert_eq!(&got[..], &bytes[123..123 + rows as usize * width]);
+    // dropped while a preload of its own is still under way
+    let other = RowTable::new(&file, 123, width, rows, rows::full_budget(rows, width as u64), pool, None).unwrap();
+    other.preload(4);
+    drop(other);
+    std::fs::remove_file(&path).unwrap();
+}
+
 #[test]
 fn verified_rows_and_a_tampered_block_refused() {
     // Rows wider than a pool read, ending inside the file's last block.
