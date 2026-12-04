@@ -810,8 +810,10 @@ impl Backend {
     /// The head (`operands`: its four) on row `row` of the rows [`Backend::draft_queue`] left in `layer`'s workspace: the
     /// draft's token and its probability. A split call requires exclusive ownership of the actual peer Backend too;
     /// the native operation mutates its scratch, staging and link state.
-    pub fn draft_head(&mut self, operands: &[Operand], layer: usize, row: u64, split: Option<(u64, *mut c_void)>, top: usize)
-                      -> Result<Draft> {
+    /// `peer_hc`: the head's three HyperConnection operands on the other device, a layer in parts (both hold the rows the head reads):
+    /// the other mixes them itself instead of waiting for this device's (see [`Group::draft_step`](crate::group::Group::draft_step)).
+    pub fn draft_head(&mut self, operands: &[Operand], layer: usize, row: u64, split: Option<(u64, *mut c_void)>, top: usize,
+                      peer_hc: Option<[*mut c_void; 3]>) -> Result<Draft> {
         let vocabulary = operands.get(3).map_or(0, |operand| operand.rows);
         if operands.len() != 4 || operands[3].cols != self.hidden() as u64 || !(1..=VOCABULARY).contains(&vocabulary)
             || row >= VERIFY_MAX as u64 || split.is_some_and(|(split, _)| split == 0 || split >= vocabulary)
@@ -821,11 +823,13 @@ impl Backend {
         let (pointers, kinds) = self.operands(operands)?;
         let (mut token, mut confidence) = (0i32, 0f32);
         let (split, peer) = split.map_or((0, std::ptr::null_mut()), |(split, peer)| (split, peer));
+        let peer_hc = peer_hc.filter(|_| split != 0);
         let mut best = vec![0f32; 2 * top];
         // SAFETY: the head's four operands; one token and probability out, `top` pairs.
         check(unsafe {
             ffi::sd_draft_head(self.handle, pointers.as_ptr(), kinds.as_ptr(), layer as u64, row, vocabulary, split, peer,
-                               &mut token, &mut confidence, top as u64, best.as_mut_ptr())
+                               &mut token, &mut confidence, top as u64, best.as_mut_ptr(),
+                               peer_hc.as_ref().map_or(std::ptr::null(), |hc| hc.as_ptr()))
         })?;
         Self::finite(&[confidence], "draft probability")?;
         Ok(Draft { token, confidence, top: top_pairs(&best, top) })

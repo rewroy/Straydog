@@ -1067,7 +1067,22 @@ impl Group {
                          |backend| backend.draft_queue(prologue, mtp, position, embeddings, hidden, previous))?;
             if operands.len() == 8 {
                 let steps = hidden.map_or(1, |hidden| hidden.len() / width) as u64;
-                return self.backends[last].draft_head(&operands[4..], mtp, steps - 1, lower, top).map(Some);
+                // (the head's HyperConnection on the first GPU as well: its half of the head mixes the rows it holds itself)
+                let peer_hc = match lower {
+                    Some(_) => {
+                        let mut pointers = [std::ptr::null_mut(); 3];
+                        let mut same = true;
+                        for (i, operand) in operands[4..7].iter().enumerate() {
+                            self.backends[0].pin(std::slice::from_ref(operand))?;
+                            let (first, second) = (self.backends[0].prepare(operand)?, self.backends[last].prepare(operand)?);
+                            pointers[i] = first.pointer;
+                            same &= first.kind == second.kind;
+                        }
+                        same.then_some(pointers)
+                    }
+                    None => None,
+                };
+                return self.backends[last].draft_head(&operands[4..], mtp, steps - 1, lower, top, peer_hc).map(Some);
             }
             crate::gpu::parts_settle(&self.backends[0], &self.backends[1])?;
             return Ok(None);
@@ -1291,6 +1306,11 @@ impl Group {
         let last = self.backends.len() - 1;
         let split = self.pin_head(head)?;
         self.backends[last].dflash2_head(head, rows, top, split)
+    }
+
+    /// `operands` on every device (each reads them, a layer in parts).
+    pub fn pin_everywhere(&mut self, operands: &[Operand]) -> Result<()> {
+        self.backends.iter_mut().try_for_each(|backend| backend.pin(operands))
     }
 
     /// Pin dense operands, each on the device owning its layer.

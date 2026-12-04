@@ -1113,9 +1113,9 @@ impl Model {
                 let result = if split.is_some() {
                     // The native split head mutates the peer's scratch and transfer counters:
                     // its actual Backend is back in the model until this synchronous call ends.
-                    self.on_first_device(link, |model| model.group.backends[last].draft_head(&operands[4..], model.weights.shape.mtp_layer(), rows - 1, split, 0))
+                    self.on_first_device(link, |model| model.group.backends[last].draft_head(&operands[4..], model.weights.shape.mtp_layer(), rows - 1, split, 0, None))
                 } else {
-                    self.group.backends[last].draft_head(&operands[4..], self.weights.shape.layers, rows - 1, None, 0)
+                    self.group.backends[last].draft_head(&operands[4..], self.weights.shape.layers, rows - 1, None, 0, None)
                 };
                 self.metric_count("pipeline_head_share_used", u64::from(split.is_some() && result.is_ok()));
                 self.metric_add(if split.is_some() { "pipeline_head_split_seconds" } else { "pipeline_head_single_seconds" },

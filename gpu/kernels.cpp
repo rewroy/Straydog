@@ -1036,7 +1036,7 @@ int sd_draft_drain(void* handle) {
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
 int sd_draft_head(void* handle,void* const* head,const int* head_kinds,uint64_t layer,uint64_t row,uint64_t vocabulary,
-                  uint64_t split,void* peer_head,int32_t* token,float* confidence,uint64_t top,float* best) {
+                  uint64_t split,void* peer_head,int32_t* token,float* confidence,uint64_t top,float* best,void* const* peer_hc) {
     Device* active = nullptr;
     try {
         Device& d=device(handle); active = &d;
@@ -1045,8 +1045,16 @@ int sd_draft_head(void* handle,void* const* head,const int* head_kinds,uint64_t 
             throw std::runtime_error("invalid drafting head row");
         with_qwen_model(d.qwen_model,[&](auto m) {
             using M=decltype(m);
+            // (a layer in parts: the other device's part of the layer holds the same rows, which its own HyperConnection mixes)
+            const float* peer_last=nullptr;
+            if (peer_hc && split && d.link.peer) {
+                auto other=d.link.peer->decoder.find(size_t(layer));
+                if (other!=d.link.peer->decoder.end() && other->second.parts==2 && found->second.parts==2 && other->second.verified==found->second.verified)
+                    peer_last=verify_layout<M>(other->second.workspace).hidden+size_t(row)*4*M::hidden;
+            }
             draft_head(d,head,head_kinds,size_t(vocabulary),size_t(split),peer_head,
-                          verify_layout<M>(found->second.workspace).hidden+size_t(row)*4*M::hidden,false,token,confidence,unsigned(top),best);
+                          verify_layout<M>(found->second.workspace).hidden+size_t(row)*4*M::hidden,false,token,confidence,unsigned(top),best,
+                          peer_hc,peer_last);
         });
         return 0;
     } catch (const std::exception& e) { return drafting_failure(active, split != 0, e); }

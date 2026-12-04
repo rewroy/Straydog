@@ -1217,7 +1217,7 @@ template<class M>
 void output_head_split(Device& d, void* const* pointers, const int* kinds, size_t steps, size_t vocabulary, size_t split,
                        void* peer_head, const float* input, int32_t* tokens, float* logits, float* confidence,
                        const float* source = nullptr, unsigned top_count = 0, float* best_out = nullptr, float* rows_out = nullptr,
-                       HeadRows rows_of = {}, bool draft_timing = false) {
+                       HeadRows rows_of = {}, bool draft_timing = false, void* const* peer_hc = nullptr, const float* peer_source = nullptr) {
     constexpr size_t H = M::hidden, S = 4 * M::hidden;
     Device* peer = d.link.peer;
     if (!rows_of.end) rows_of = {split, split, vocabulary};
@@ -1232,6 +1232,7 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
         64 + steps * split > d.link.rows * 2560 || H * steps > peer->link.rows * 2560 ||
         steps * (S + H + 4) + 2 * verify_max * argmax_chunks + 5 * verify_max + 2 * head_top_floats > d.input_capacity ||
         2 * verify_max * argmax_chunks + verify_max + head_top_floats + (peer->link.direct ? 0 : steps * H) > peer->input_capacity ||
+        (peer_hc && (!peer_source || 2 * verify_max * argmax_chunks + verify_max + head_top_floats + steps * (H + 4) > peer->input_capacity)) ||
         top_count > head_top_max || (top_count && (!best_out || logits)))
         throw std::runtime_error("invalid Straydog split output head");
     Matrix hc[4];
@@ -1246,6 +1247,18 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
     if (found == d.allocations.end() || found->second != vocabulary * row_bytes ||
         lower == peer->allocations.end() || lower->second != split * row_bytes)
         throw std::runtime_error("invalid head operand");
+    // (both devices hold the rows the head reads, a layer in parts, and the other its own HyperConnection: each mixes the rows itself,
+    // and the other's half of the head starts without waiting for this one's rows -- the same weights on the same rows, the same values)
+    Matrix peer_matrices[4];
+    if (peer_hc) {
+        void* const own[4] = {peer_hc[0], peer_hc[1], peer_hc[2], nullptr};
+        hc_operands<M>(own, kinds, peer_matrices);
+        for (size_t i = 0; i < 3; ++i) {
+            auto held = peer->allocations.find(peer_hc[i]);
+            if (held == peer->allocations.end() || held->second != peer_matrices[i].rows * peer_matrices[i].row_bytes)
+                throw std::runtime_error("invalid head operand on the other device");
+        }
+    }
     const bool timed = draft_timing && d.head_timing_enabled;
     HeadEventTimer total_time(d, timed), local_time(d, timed), peer_time(*peer, timed);
     float* rows = d.input; float* mixed = rows + steps * S;
@@ -1256,7 +1269,7 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
     else check(hipMemcpyAsync(rows, source, steps * S * 4, hipMemcpyDeviceToDevice, d.stream));
     hc_decode<M>(d, hc, false, rows, d.output, mixed, steps, H + 4);
     total_time.begin();
-    peer_send(d, mixed, steps, H, H + 4, 0);
+    if (!peer_hc) peer_send(d, mixed, steps, H, H + 4, 0);
     // (WDDM holds what is queued until the stream is asked about: the peer's half waits for these rows, and this device's
     // kernels below wait for the peer's half, so each stream is asked as soon as its part is queued)
     flush_launches(d);
@@ -1269,18 +1282,26 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
         const Matrix low{static_cast<const uint8_t*>(peer_head), row_bytes, low_rows, H, 0, 0, 0, kinds[3]};
         float* scratch = h.input;
         auto* best = reinterpret_cast<int32_t*>(scratch + 2 * verify_max * argmax_chunks);
-        peer_receive_rows(h);
-        // (linked through page-locked host memory, as two GPUs without peer access are: every block of the product stages the rows into
-        // its shared memory, and 3,900 blocks reading them over the bus took 2.5 ms of the half's 0.3. They are copied into this device's
-        // memory first, behind the head's other scratch, and the product reads them there: the same values, the same sums.)
-        const float* mixed_rows = peer_inputs(h.link);
-        if (!h.link.direct) {
+        const float* mixed_rows = nullptr;
+        size_t mixed_stride = H;
+        if (peer_hc) {
             float* local = scratch + 2 * verify_max * argmax_chunks + verify_max + head_top_floats;
-            peer_copy<<<unsigned((steps * H + 255) / 256), 256, 0, h.stream>>>(local, mixed_rows, steps, H, H);
-            mixed_rows = local;
+            hc_decode<M>(h, peer_matrices, false, peer_source, h.output, local, steps, H + 4);
+            mixed_rows = local; mixed_stride = H + 4;
+        } else {
+            peer_receive_rows(h);
+            // (linked through page-locked host memory, as two GPUs without peer access are: every block of the product stages the rows
+            // into its shared memory, and 3,900 blocks reading them over the bus took 2.5 ms of the half's 0.3. They are copied into this
+            // device's memory first, behind the head's other scratch, and the product reads them there: the same values, the same sums.)
+            mixed_rows = peer_inputs(h.link);
+            if (!h.link.direct) {
+                float* local = scratch + 2 * verify_max * argmax_chunks + verify_max + head_top_floats;
+                peer_copy<<<unsigned((steps * H + 255) / 256), 256, 0, h.stream>>>(local, mixed_rows, steps, H, H);
+                mixed_rows = local;
+            }
         }
         peer_time.begin();
-        gemv(h, &low, 1, mixed_rows, h.output, steps, H, low_rows);
+        gemv(h, &low, 1, mixed_rows, h.output, steps, mixed_stride, low_rows);
         peer_time.end();
         row_argmax(h, h.output, steps, low_rows, low_rows, scratch, best);
         head_part<<<1, 32, 0, h.stream>>>(h.output, low_rows, best, steps, peer_remote_partials(h.link));
@@ -1372,10 +1393,10 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
 void output_head_split(Device& d, void* const* pointers, const int* kinds, size_t steps, size_t vocabulary, size_t split,
                        void* peer_head, const float* input, int32_t* tokens, float* logits, float* confidence,
                        const float* source = nullptr, unsigned top_count = 0, float* best_out = nullptr, float* rows_out = nullptr,
-                       HeadRows rows_of = {}, bool draft_timing = false) {
+                       HeadRows rows_of = {}, bool draft_timing = false, void* const* peer_hc = nullptr, const float* peer_source = nullptr) {
     with_qwen_model(d.qwen_model, [&](auto m) {
         output_head_split<decltype(m)>(d, pointers, kinds, steps, vocabulary, split, peer_head, input, tokens, logits, confidence, source,
-                                       top_count, best_out, rows_out, rows_of, draft_timing);
+                                       top_count, best_out, rows_out, rows_of, draft_timing, peer_hc, peer_source);
     });
 }
 
@@ -1513,7 +1534,8 @@ size_t draft_read_rows(const Device& d, size_t vocabulary, unsigned top) {
 // The vocabulary head on a draft's row `last` (on this device), its token and probability back; with `top`, instead of the
 // probability, the row's `top` greatest logits and their tokens for the host to draw the draft from (sampling::accept_top_drawn).
 void draft_head(Device& d, void* const* head, const int* head_kinds, size_t vocabulary, size_t split, void* peer_head,
-                const float* last, bool parts, int32_t* token, float* confidence, unsigned top = 0, float* best = nullptr) {
+                const float* last, bool parts, int32_t* token, float* confidence, unsigned top = 0, float* best = nullptr,
+                void* const* peer_hc = nullptr, const float* peer_last = nullptr) {
     if (!head || !head_kinds || !token || !confidence || (top && !best)) throw std::runtime_error("invalid drafting step");
     int32_t token_row[verify_max];
     float confidence_row[verify_max];
@@ -1527,7 +1549,7 @@ void draft_head(Device& d, void* const* head, const int* head_kinds, size_t voca
     float* probability = top ? nullptr : confidence_row;
     confidence_row[0] = 1;
     if (split) output_head_split(d, head, head_kinds, 1, vocabulary, split, peer_head, nullptr, token_row, nullptr, probability, last,
-                                 top, best, nullptr, rows_of, true);
+                                 top, best, nullptr, rows_of, true, peer_last ? peer_hc : nullptr, peer_last);
     else {
         // (pipelined verification: the other device is busy, so the draft's vocabulary is read on this one alone: its first rows and the rows
         // of the tokens noted past them, as the split head reads them between the two devices -- with the greatest logits for a drawn

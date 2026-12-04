@@ -681,7 +681,8 @@ int sd_draft_rows(void* handle, uint64_t layer, uint64_t first, uint64_t count, 
 // sd_draft_step's head on row `row` of the rows sd_draft_queue left in `layer`'s workspace.
 // A split head also mutates the peer's scratch, staging and link state: the caller exclusively owns both devices.
 // Split confidence uses separately reduced sums and can round differently from a single-device head; argmax ties keep the same token.
-int sd_draft_head(void* handle, void* const* head, const int* head_kinds, uint64_t layer, uint64_t row, uint64_t vocabulary, uint64_t split, void* peer_head, int32_t* token, float* confidence, uint64_t top, float* best);
+// peer_hc (or null): the head's three HyperConnection operands on the peer, a layer in parts: the peer mixes the rows it holds itself.
+int sd_draft_head(void* handle, void* const* head, const int* head_kinds, uint64_t layer, uint64_t row, uint64_t vocabulary, uint64_t split, void* peer_head, int32_t* token, float* confidence, uint64_t top, float* best, void* const* peer_hc);
 // A draft's vocabulary when the head is split (sd_draft_step): rows [0, rows) of `head` (vocabulary rows of `kind`) and the rows of
 // `count` more tokens (each at least `rows`), appended to the ones before unless `reset`. rows 0: drafts read the whole head.
 int sd_draft_vocabulary(void* handle, void* head, int kind, uint64_t vocabulary, uint64_t rows, const int32_t* tokens, uint64_t count, int reset);

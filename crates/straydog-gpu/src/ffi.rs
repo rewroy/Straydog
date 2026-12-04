@@ -2428,6 +2428,7 @@ unsafe extern "C" {
         confidence: *mut f32,
         top: u64,
         best: *mut f32,
+        peer_hc: *const *mut ::std::os::raw::c_void,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
