@@ -273,11 +273,17 @@ __global__ void __launch_bounds__(256) hc_decode_finish_columns(Matrix up, bool 
     static_assert(R % 64 == 0, "a column's eight lanes read whole units");
     if (copy.count && hc_copy_block(copy)) return;
     __shared__ float low[V][R];
-    #pragma unroll 1
-    for (int v = 0; v < V; ++v) {
-        const float* own = partial + v * hc_decode_scratch<M>;
-        for (size_t i = threadIdx.x; i < R; i += 256) {
-            const float value = ((own[i] + own[S + i]) + (own[2 * S + i] + own[3 * S + i])) / 4.0f;
+    // (every token's four partial sums read first, then added in the same order: one wait for memory, not one a token)
+    for (size_t i = threadIdx.x; i < R; i += 256) {
+        float sums[V][4];
+        #pragma unroll
+        for (int v = 0; v < V; ++v) {
+            const float* own = partial + v * hc_decode_scratch<M>;
+            sums[v][0] = own[i]; sums[v][1] = own[S + i]; sums[v][2] = own[2 * S + i]; sums[v][3] = own[3 * S + i];
+        }
+        #pragma unroll
+        for (int v = 0; v < V; ++v) {
+            const float value = ((sums[v][0] + sums[v][1]) + (sums[v][2] + sums[v][3])) / 4.0f;
             low[v][i] = value * hc_sigmoid(value);
         }
     }
@@ -295,6 +301,15 @@ __global__ void __launch_bounds__(256) hc_decode_finish_columns(Matrix up, bool 
     float inverses[V];
     #pragma unroll
     for (int v = 0; v < V; ++v) inverses[v] = inverse[v * hc_decode_scratch<M> + stream];
+    // (the inputs and norms of both columns read before their sums, not one token at a time after each)
+    float inputs[2][V], norms[2];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const size_t row = stream * H + size_t(blockIdx.x) * 16 + wave * 2 + j;
+        norms[j] = norm[row];
+        #pragma unroll
+        for (int v = 0; v < V; ++v) inputs[j][v] = x[v * 4 * H + row];
+    }
     #pragma unroll 1
     for (int j = 0; j < 2; ++j) {
         const size_t column = size_t(blockIdx.x) * 16 + wave * 2 + j, row = stream * H + column;
@@ -314,12 +329,12 @@ __global__ void __launch_bounds__(256) hc_decode_finish_columns(Matrix up, bool 
                 dot[v] = total;
             }
         }
-        const float nr = norm[row];
-        #pragma unroll 1
+        const float nr = j ? norms[1] : norms[0];
+        #pragma unroll
         for (int v = 0; v < V; ++v) {
             float total = dot[v];
             for (unsigned offset = 4; offset; offset /= 2) total += __shfl_xor(total, offset, 32);
-            float value = hc_sigmoid(total) * (x[v * 4 * H + row] * inverses[v] * nr);
+            float value = hc_sigmoid(total) * ((j ? inputs[1][v] : inputs[0][v]) * inverses[v] * nr);
             value += __shfl_xor(value, 8, 32);
             value += __shfl_xor(value, 16, 32);
             if (lane == 0) output[v * output_stride + column] = value / 4.0f;
