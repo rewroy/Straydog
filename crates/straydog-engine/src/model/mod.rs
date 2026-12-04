@@ -73,6 +73,11 @@ const IM_END: u32 = 248046;
 /// more tokens per second than an acceptance-rate estimate. A draft row costs about 3.5 ms of
 /// verification and 1.35 ms of drafting against a 15 ms pass.
 const DRAFT_CUT: f32 = 0.6;
+/// [`DRAFT_CUT`] of Qwen4-35B-A3B, whose passes are about half as long (two R9700 in parts, MTP: 8.5 ms): a draft pays at a lower
+/// product. Greedy, four prompts of 512 to 4096 tokens then 256 (the prefill example, --chat), alternating: 218.6 tok/s at 0.6, 230.6 at
+/// 0.35 (each prompt faster, +3.3% to +8.0%). Drawn drafts keep [`DRAWN_DRAFT_CUT`]: the model card's sampling took 210.9 tok/s at 0.3
+/// against 207.1 at 0.15.
+const QWEN4_DRAFT_CUT: f32 = 0.35;
 /// [`DRAFT_CUT`] of a partially resident model: its pass costs 17 ms with a second row at 23, nearly all of it the row's CPU experts,
 /// so a draft pays from about 0.35. At 0.3 (IQ2_XS, 12 GiB) a token took 13.9 ms, against 14.3 at 0.6.
 const PARTIAL_DRAFT_CUT: f32 = 0.3;

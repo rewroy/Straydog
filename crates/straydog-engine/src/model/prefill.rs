@@ -630,7 +630,7 @@ impl Model {
             (true, true) => self.partial_drawn_cut(at),
             (true, false) => DRAWN_DRAFT_CUT,
             (false, true) => PARTIAL_DRAFT_CUT,
-            (false, false) => DRAFT_CUT,
+            (false, false) => if self.weights.shape.model == crate::shape::QWEN4.model { QWEN4_DRAFT_CUT } else { DRAFT_CUT },
         }
     }
 
