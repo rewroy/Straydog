@@ -306,8 +306,10 @@ const LAYER_PREFILL_FIT_ROWS: u64 = 512;
 const LAYER_PREFILL_SHORT_ROWS: u64 = 128;
 
 /// The half ordinary batches of new tokens from which layer order wins where the banks fit (at [`LAYER_PREFILL_FIT_ROWS`] or more): every
-/// batch of the ordinary path transfers the routed experts again. Windows three (IQ2_XS on an RTX 5070 Ti at 5.5 GiB, banks in RAM: 8.2K new
-/// 17.5 s at 512 rows against 25.4 s; 32.6K at 256 rows 73.7 s both; 3.8K at 128 rows 16.1 s against 10.0 s). Linux reads them faster and
+/// batch of the ordinary path transfers the routed experts again. Windows two: a prompt past one ordinary batch (IQ2_XS on an RTX 5070 Ti at
+/// 5.5 GiB, banks in RAM: 8.2K new 17.5 s at 512 rows against 25.4 s; 32.6K at 256 rows 73.7 s both; 3.8K at 128 rows 16.1 s against 10.0 s;
+/// Qwen4-35B-A3B UD-Q4_K_XL at 9.5 GiB, ordinary batches of 4096 rows, layer order at 2048: 4608 new 1,851 against 1,490 tok/s, 5364
+/// 2,118 against 1,530, and 3584, one batch, 1,334 against 1,571; the same at 5.2 GiB). Linux reads them faster and
 /// takes five, with a pass's host rows moved beside the compute (UD-IQ1_S on a Radeon AI PRO R9700 at 5.5 GiB, ordinary batches of 4096 rows,
 /// layer order at 2048: 8045 new 5.86 s against 5.53, 11980 new 7.50 against 8.12, 15897 new 9.42 against 10.88, 31859 new 17.41 against
 /// 20.41, 95204 new 53.63 against 61.97: even near 9.4K); with the round trip that
@@ -315,7 +317,7 @@ const LAYER_PREFILL_SHORT_ROWS: u64 = 128;
 /// and budget, IQ2_XS: 14.9K new 22.4 s at 512 rows against 23.6 s, 3.7K 10.5 s against 6.4 s).
 fn layer_prefill_fit_halves(rows_overlap: bool) -> usize {
     match (cfg!(windows), rows_overlap) {
-        (true, _) => 3,
+        (true, _) => 2,
         (false, true) => 5,
         (false, false) => 0,
     }

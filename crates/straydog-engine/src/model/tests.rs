@@ -589,25 +589,31 @@ mod layer_prefill_policy_tests {
         assert_eq!(layer_prefill_room(0,G,Some(100*G)),None);
     }
     #[test]
-    fn fitting_banks_take_layer_order_from_one_and_a_half_ordinary_batches_at_the_fit_rows_on_windows() {
+    fn fitting_banks_take_layer_order_from_one_ordinary_batch_at_the_fit_rows_on_windows() {
         // Windows, banks in RAM, ordinary batch 2048: 8.2K new at 512 rows layer order, 3.8K follow-up at 128 rows and 32.6K at 256 rows
         // ordinary.
         let room=Some(60*G);
-        assert!(layer_prefill_needed(8210,2048,2048,50*G,room,512,3));
-        assert!(!layer_prefill_needed(3832,2048,2048,50*G,room,128,3));
-        assert!(!layer_prefill_needed(32646,2048,2048,50*G,room,256,3));
-        assert!(layer_prefill_needed(32646,2048,2048,50*G,room,1024,3));
-        assert!(!layer_prefill_needed(3*1024-1,2048,2048,50*G,room,512,3));
-        assert!(layer_prefill_needed(3*1024,2048,2048,50*G,room,512,3));
+        assert!(layer_prefill_needed(8210,2048,2048,50*G,room,512,2));
+        assert!(!layer_prefill_needed(3832,2048,2048,50*G,room,128,2));
+        assert!(!layer_prefill_needed(32646,2048,2048,50*G,room,256,2));
+        assert!(layer_prefill_needed(32646,2048,2048,50*G,room,1024,2));
+        assert!(!layer_prefill_needed(2048-1,2048,2048,50*G,room,512,2));
+        assert!(layer_prefill_needed(2048,2048,2048,50*G,room,512,2));
         // the RTX 5070 Ti at 10 GiB, ordinary batches of 4096 rows, layer order at 2048, banks 33.0 GiB in a room of 38 to 42 GiB: 8981 and
-        // 6357 new take layer order (8.4 against 10.4 to 12.4 s, 7.3 to 7.7 against 7.9 to 8.5); 4519 new is even and stays ordinary
+        // 6357 new take layer order (8.4 against 10.4 to 12.4 s, 7.3 to 7.7 against 7.9 to 8.5)
         let banks=33*G;
-        assert!(layer_prefill_needed(8981,4096,4096,banks,Some(38*G),2048,3));
-        assert!(layer_prefill_needed(6357,4096,4096,banks,Some(40*G),2048,3));
-        assert!(!layer_prefill_needed(4519,4096,4096,banks,Some(41*G),2048,3));
+        assert!(layer_prefill_needed(8981,4096,4096,banks,Some(38*G),2048,2));
+        assert!(layer_prefill_needed(6357,4096,4096,banks,Some(40*G),2048,2));
+        // Qwen4-35B-A3B UD-Q4_K_XL on the RTX 5070 Ti at 9.5 and 5.2 GiB, ordinary batches of 4096 rows, layer order at 2048, banks 19.9 GiB
+        // in a room of 42 GiB: a second ordinary batch streams the experts again, so 4608 and 5364 new take layer order (1,851 against 1,490
+        // tok/s, 2,118 against 1,530; at 5.2 GiB 1,860 against 1,436); 3584 new fits one and stays ordinary (1,571 against 1,334)
+        let banks=21_390_950_400;
+        assert!(layer_prefill_needed(4608,4096,4096,banks,Some(42*G),2048,2));
+        assert!(layer_prefill_needed(5364,4096,4096,banks,Some(42*G),2048,2));
+        assert!(!layer_prefill_needed(3584,4096,4096,banks,Some(42*G),2048,2));
         // Linux with the round trip keeps the ordinary path for banks that fit (14.9K new at 512 rows: 22.4 s against 23.6 s, 3.7K 10.5 against 6.4).
         assert!(!layer_prefill_needed(14937,2048,2048,50*G,Some(98*G),512,0));
-        assert!(!layer_prefill_needed(30000,0,0,0,None,0,3));
+        assert!(!layer_prefill_needed(30000,0,0,0,None,0,2));
     }
     #[test]
     fn fitting_banks_take_layer_order_from_two_and_a_half_ordinary_batches_on_linux_with_the_rows_beside_the_compute() {
@@ -625,9 +631,9 @@ mod layer_prefill_policy_tests {
         assert!(layer_prefill_needed(95204,4096,4096,banks,room,2048,linux));
         // narrower than the fit rows the ordinary path stays
         assert!(!layer_prefill_needed(95204,4096,4096,banks,room,256,linux));
-        // the platform's halves: Windows three whatever the copies; Linux five with the rows beside the compute, none with the round trip
+        // the platform's halves: Windows two whatever the copies; Linux five with the rows beside the compute, none with the round trip
         if cfg!(windows) {
-            assert_eq!((layer_prefill_fit_halves(true),layer_prefill_fit_halves(false)),(3,3));
+            assert_eq!((layer_prefill_fit_halves(true),layer_prefill_fit_halves(false)),(2,2));
         } else {
             assert_eq!((layer_prefill_fit_halves(true),layer_prefill_fit_halves(false)),(5,0));
         }
