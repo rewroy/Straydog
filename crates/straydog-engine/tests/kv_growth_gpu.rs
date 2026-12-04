@@ -58,7 +58,7 @@ fn kept(before: &[String], after: &[String]) -> usize {
 #[test]
 fn growth_keeps_the_sequence() {
     let Some(root) = common::model_env("STRAYDOG_MODEL", "the model bundle directory") else { return };
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/model.json");
+    let path = common::golden_model_path();
     let golden: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let quantization = golden["quantization"].as_str().unwrap();
     let requests = golden["placements"]["two-gpu-experts-mtp"]["requests"].as_array().unwrap();
@@ -107,7 +107,7 @@ fn growth_keeps_the_sequence() {
 fn growth_with_a_drafter() {
     let Some(root) = common::model_env("STRAYDOG_MODEL", "the model bundle directory") else { return };
     let Some(drafter) = common::model_env("STRAYDOG_DRAFTER", "the drafter directory") else { return };
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/model.json");
+    let path = common::golden_model_path();
     let golden: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let requests = golden["placements"]["two-gpu-experts-mtp"]["requests"].as_array().unwrap();
     let mut text: Vec<u32> = Vec::new();

@@ -62,7 +62,7 @@ fn save_memory_records(records: &[Json]) {
 
 fn quantization() -> String {
     std::env::var("STRAYDOG_QUANT").unwrap_or_else(|_| {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/model.json");
+        let path = common::golden_model_path();
         let golden: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         golden["quantization"].as_str().unwrap().to_string()
     })
@@ -215,7 +215,7 @@ fn kept_prefix(before: &[String], after: &[String], cached: u64, held: u64) -> u
 }
 
 fn text(length: usize) -> Vec<u32> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/model.json");
+    let path = common::golden_model_path();
     let golden: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let requests = golden["placements"]["two-gpu-experts-mtp"]["requests"].as_array().unwrap();
     let mut text: Vec<u32> = Vec::new();

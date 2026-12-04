@@ -79,7 +79,7 @@ fn a_parked_conversation_comes_back() {
     else {
         return;
     };
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/model.json");
+    let path = common::golden_model_path();
     let golden: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let quantization = golden["quantization"].as_str().unwrap();
     let _gpus = GPUS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -119,7 +119,7 @@ fn a_pipelined_prompt_stopped_between_batches_goes_on_as_if_never_stopped() {
     else {
         return;
     };
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/model.json");
+    let path = common::golden_model_path();
     let golden: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let quantization = std::env::var("STRAYDOG_QUANT").unwrap_or_else(|_| golden["quantization"].as_str().unwrap().to_string());
     let _gpus = GPUS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -171,7 +171,7 @@ fn speculation_leaves_the_target_as_decoding() {
     else {
         return;
     };
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/model.json");
+    let path = common::golden_model_path();
     let golden: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let quantization = golden["quantization"].as_str().unwrap();
     let _gpus = GPUS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -228,7 +228,7 @@ fn wide_passes_leave_the_target_as_decoding() {
     else {
         return;
     };
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/model.json");
+    let path = common::golden_model_path();
     let golden: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let quantization = golden["quantization"].as_str().unwrap();
     let _gpus = GPUS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -286,7 +286,7 @@ fn generations_equal_the_reference() {
     else {
         return;
     };
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/model.json");
+    let path = common::golden_model_path();
     let mut golden: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let update = std::env::var_os("STRAYDOG_GOLDEN_UPDATE").is_some();
     let _gpus = GPUS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

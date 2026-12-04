@@ -4,6 +4,16 @@
 /// says so. With STRAYDOG_REQUIRE_MODEL set (a job that must check the models) a missing one
 /// fails the test instead of passing it unchecked.
 #[allow(dead_code)]
+/// The pinned Qwen3.8 generations the GPU tests compare against: those of the engine's default numerics (tests/golden/model.json), or
+/// with STRAYDOG_EXPERT_Q8=0 and STRAYDOG_MOE_DOWN_Q8=0 the F32 experts' (tests/golden/model_f32.json, pinned before the INT8 expert
+/// kernels became the default): the INT8 activations change the logits, and the F32 reference stays checkable on its own.
+#[allow(dead_code)]
+pub fn golden_model_path() -> std::path::PathBuf {
+    let off = |name: &str| std::env::var(name).is_ok_and(|value| value == "0");
+    let file = if off("STRAYDOG_EXPERT_Q8") && off("STRAYDOG_MOE_DOWN_Q8") { "model_f32.json" } else { "model.json" };
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden").join(file)
+}
+
 pub fn model_env(name: &str, what: &str) -> Option<std::ffi::OsString> {
     let value = std::env::var_os(name);
     if value.is_none() {
