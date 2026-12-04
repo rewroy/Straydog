@@ -29,6 +29,131 @@ impl Positions {
     }
 }
 
+/// The thread that queues the first device's share of a pass beside the caller's queueing of the second's ([`Group::on_both`]), kept from
+/// one call to the next: a thread made for each call started its queueing some tens of microseconds after the caller's, and the second
+/// device's first sum of the pass waited that long for the first's part. After a job, or a call of [`Queuer::wake`], it looks for the next
+/// one for [`Queuer::SPIN`] without sleeping (a pass's calls follow each other within that), then parks.
+struct Queuer {
+    shared: std::sync::Arc<QueuerShared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// A job as the queueing thread takes it: a call on the caller's stack, which the caller keeps until `done`.
+struct QueuerJob {
+    run: *mut (dyn FnMut() + Send),
+}
+
+struct QueuerShared {
+    job: std::sync::atomic::AtomicPtr<QueuerJob>,
+    done: std::sync::atomic::AtomicBool,
+    panicked: std::sync::atomic::AtomicBool,
+    parked: std::sync::atomic::AtomicBool,
+    closing: std::sync::atomic::AtomicBool,
+}
+
+impl Queuer {
+    const SPIN: std::time::Duration = std::time::Duration::from_millis(1);
+
+    fn new() -> Result<Queuer> {
+        use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+        let shared = std::sync::Arc::new(QueuerShared {
+            job: AtomicPtr::new(std::ptr::null_mut()),
+            done: AtomicBool::new(false),
+            panicked: AtomicBool::new(false),
+            parked: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+        });
+        let theirs = shared.clone();
+        let thread = std::thread::Builder::new()
+            .name("straydog-queue".into())
+            .spawn(move || {
+                let mut idle = std::time::Instant::now();
+                loop {
+                    let job = theirs.job.swap(std::ptr::null_mut(), Ordering::AcqRel);
+                    if !job.is_null() {
+                        // SAFETY: the caller keeps the job and what it borrows until `done` (Queuer::both).
+                        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*(*job).run)() }));
+                        if ran.is_err() {
+                            theirs.panicked.store(true, Ordering::Release);
+                        }
+                        theirs.done.store(true, Ordering::Release);
+                        idle = std::time::Instant::now();
+                        continue;
+                    }
+                    if theirs.closing.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if idle.elapsed() < Queuer::SPIN {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    theirs.parked.store(true, Ordering::SeqCst);
+                    if theirs.job.load(Ordering::SeqCst).is_null() && !theirs.closing.load(Ordering::SeqCst) {
+                        std::thread::park();
+                    }
+                    theirs.parked.store(false, Ordering::SeqCst);
+                    idle = std::time::Instant::now();
+                }
+            })
+            .map_err(|error| format!("Straydog could not start its queueing thread: {error}"))?;
+        Ok(Queuer { shared, thread: Some(thread) })
+    }
+
+    /// The parked thread awake and looking for a job (a pass's first call follows shortly).
+    fn wake(&self) {
+        if self.shared.parked.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(thread) = &self.thread {
+                thread.thread().unpark();
+            }
+        }
+    }
+
+    /// `first` on the queueing thread while the caller runs `second`; returns once both are done.
+    fn both<T>(&self, first: impl FnOnce() -> Result<()> + Send, second: impl FnOnce() -> Result<T>) -> Result<T> {
+        use std::sync::atomic::Ordering;
+        /// Waits for the job even when the caller's own work unwinds: the job borrows the caller's stack.
+        struct Finished<'a>(&'a QueuerShared);
+        impl Drop for Finished<'_> {
+            fn drop(&mut self) {
+                let mut spins = 0u32;
+                while !self.0.done.load(Ordering::Acquire) {
+                    spins = spins.saturating_add(1);
+                    if spins < 20_000 { std::hint::spin_loop() } else { std::thread::yield_now() }
+                }
+            }
+        }
+        let mut outcome: Option<Result<()>> = None;
+        let mut first = Some(first);
+        let mut call = || outcome = first.take().map(|first| first());
+        let run: &mut (dyn FnMut() + Send) = &mut call;
+        // SAFETY: the lifetime is erased for the pointer's type only; `Finished` keeps this frame until the thread is done with it.
+        let mut job = QueuerJob { run: unsafe { std::mem::transmute::<&mut (dyn FnMut() + Send), *mut (dyn FnMut() + Send)>(run) } };
+        self.shared.done.store(false, Ordering::Release);
+        self.shared.panicked.store(false, Ordering::Release);
+        self.shared.job.store(&mut job, Ordering::SeqCst);
+        self.wake();
+        let result = {
+            let _finished = Finished(&self.shared);
+            second()
+        };
+        if self.shared.panicked.load(Ordering::Acquire) {
+            return Err("a Straydog queueing thread panicked".into());
+        }
+        outcome.ok_or("a Straydog queueing thread ran no job")??;
+        result
+    }
+}
+
+impl Drop for Queuer {
+    fn drop(&mut self) {
+        self.shared.closing.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
+
 pub struct Group {
     pub backends: Vec<Backend>,
     /// First layer owned by each device.
@@ -45,6 +170,8 @@ pub struct Group {
     prestage: u64,
     /// The model's sizes: its layers (the MTP layer after them), its experts and their width.
     shape: Shape,
+    /// The thread beside the caller's in [`Group::on_both`], made at its first call.
+    queuer: Option<Queuer>,
 }
 
 /// Where a layer tensor goes when the layers are in parts: halves (rows or columns of its heads, of the shared expert's width), or
@@ -98,7 +225,7 @@ impl Group {
         let baseline = backends.iter().map(|backend| backend.memory().map(|(used, _)| used)).collect::<Result<_>>()?;
         // An even split until the weights are balanced.
         let starts = (0..devices.len()).map(|index| (index * shape.layers).div_ceil(devices.len())).collect();
-        let mut group = Group { backends, starts, baseline, split_mode, linked: false, parts: false, mtp_parts: false, prestage: 0, shape };
+        let mut group = Group { backends, starts, baseline, split_mode, linked: false, parts: false, mtp_parts: false, prestage: 0, shape, queuer: None };
         group.assign_roles()?;
         Ok(group)
     }
@@ -482,16 +609,18 @@ impl Group {
 
     /// `first` on the first device and `second` on the second at once, from two threads: queueing a pass's span takes the host
     /// up to a millisecond a device (graph launch, K/V mirror copies), which the other device's first sum would otherwise
-    /// wait (a pass at 20K took ~1 ms longer queued one device after the other).
+    /// wait (a pass at 20K took ~1 ms longer queued one device after the other). The first's thread is the group's own ([`Queuer`]).
     fn on_both<T: Send>(&mut self, first: impl FnOnce(&mut Backend) -> Result<()> + Send,
                         second: impl FnOnce(&mut Backend) -> Result<T> + Send) -> Result<T> {
+        if self.queuer.is_none() {
+            self.queuer = Some(Queuer::new()?);
+        }
         let (low, high) = self.backends.split_at_mut(1);
-        std::thread::scope(|scope| {
-            let queued = scope.spawn(|| first(&mut low[0]));
-            let result = second(&mut high[0]);
-            queued.join().map_err(|_| "a Straydog queueing thread panicked".to_string())??;
-            result
-        })
+        let (low, high) = (&mut low[0], &mut high[0]);
+        match &self.queuer {
+            Some(queuer) => queuer.both(move || first(low), move || second(high)),
+            None => Err("Straydog has no queueing thread".into()),
+        }
     }
 
     pub fn decode_span(&mut self, begin: usize, end: usize, values: &[f32], position: u64) -> Result<Vec<f32>> {
@@ -778,6 +907,10 @@ impl Group {
         }
         let lower = self.pin_head(&operands[3])?;
         let head = self.backends[last].output_head_rows(operands, crate::gpu::Rows::Layer(layer), steps, logits, top, confidence, lower)?;
+        // (the next pass's drafting step is queued on both shortly)
+        if let Some(queuer) = &self.queuer {
+            queuer.wake();
+        }
         if self.parts {
             // (the head waited for both devices: a wait for a part that gave up voids the pass)
             crate::gpu::parts_settle(&self.backends[0], &self.backends[1])?;
