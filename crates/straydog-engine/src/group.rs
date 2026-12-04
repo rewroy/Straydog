@@ -1109,10 +1109,21 @@ impl Group {
         Ok(())
     }
 
+    /// Whether DFlash2 runs tensor-parallel across both GPUs (RDNA4 layer-parts mode,
+    /// enabled by default unless `STRAYDOG_DFLASH2_TP=0`).
+    pub fn dflash2_parts(&self) -> bool {
+        self.parts && self.backends.len() == 2 && std::env::var("STRAYDOG_DFLASH2_TP").map_or(true, |v| v != "0")
+    }
+
     /// Pin all 79 GPU-resident DFlash2 operands on the head device (`last`).
     pub fn dflash2_pin(&mut self, operands: &[Operand]) -> Result<()> {
         let last = self.backends.len() - 1;
         self.backends[last].pin(operands)
+    }
+
+    /// Pin one TP=2 part (`part` in `0..2`) of the DFlash2 operands on device `part`.
+    pub fn dflash2_pin_part(&mut self, part: usize, operands: &[Operand]) -> Result<()> {
+        self.backends[part].pin(operands)
     }
 
     /// Initialize DFlash2 GPU state (KV ring + scratch + validated weight pointers) on the head device.
@@ -1121,8 +1132,19 @@ impl Group {
         self.backends[last].dflash2_create(operands)
     }
 
+    /// Initialize one TP=2 part (`part` in `0..2`) of DFlash2 GPU state on device `part`.
+    pub fn dflash2_create_part(&mut self, part: usize, operands: &[Operand]) -> Result<()> {
+        self.backends[part].dflash2_create_part(operands, 2, part)
+    }
+
     /// Reset the DFlash2 sliding KV ring to empty starting at `floor_pos`.
     pub fn dflash2_reset(&self, floor_pos: u64) -> Result<()> {
+        if self.dflash2_parts() {
+            for backend in &self.backends {
+                backend.dflash2_reset(floor_pos)?;
+            }
+            return Ok(());
+        }
         let last = self.backends.len() - 1;
         self.backends[last].dflash2_reset(floor_pos)
     }
@@ -1130,6 +1152,12 @@ impl Group {
     /// Ingest `rows` (`1..=8`) committed verify-pass target features into DFlash2's sliding KV ring.
     pub fn dflash2_ingest_verify(&self, base_pos: u64, rows: usize) -> Result<()> {
         if rows == 0 {
+            return Ok(());
+        }
+        if self.dflash2_parts() {
+            for backend in &self.backends {
+                backend.dflash2_ingest_verify(base_pos, rows)?;
+            }
             return Ok(());
         }
         let last = self.backends.len() - 1;
@@ -1144,8 +1172,8 @@ impl Group {
         self.backends[last].dflash2_ingest_verify(base_pos, rows)
     }
 
-    /// For 2-GPU RDNA4 layer-parts prefill: copy device 0's half of rows `[0..(steps+1)/2)` that
-    /// overlapped `[tap_begin, tap_begin + tap_count)` into the head device's prefill tap buffer.
+    /// For 2-GPU RDNA4 layer-parts prefill: gather each device's half of rows that overlapped
+    /// `[tap_begin, tap_begin + tap_count)` so the head device (and device 0 in TP=2 mode) has all rows.
     pub fn dflash2_gather_prefill_parts(
         &self,
         tap_begin: usize,
@@ -1157,13 +1185,23 @@ impl Group {
             return Ok(());
         }
         let own0_count = batch_steps.div_ceil(2);
-        let row_lo = batch_position;
-        let row_hi = batch_position + own0_count;
-        let lo = row_lo.max(tap_begin);
-        let hi = row_hi.min(tap_begin + tap_count);
-        if lo < hi {
-            let dst_row = lo - tap_begin;
-            crate::gpu::dflash2_copy_tap(&self.backends[1], &self.backends[0], true, dst_row, dst_row, hi - lo, 0x1f)?;
+        let row0_lo = batch_position;
+        let row0_hi = batch_position + own0_count;
+        let lo0 = row0_lo.max(tap_begin);
+        let hi0 = row0_hi.min(tap_begin + tap_count);
+        if lo0 < hi0 {
+            let dst_row = lo0 - tap_begin;
+            crate::gpu::dflash2_copy_tap(&self.backends[1], &self.backends[0], true, dst_row, dst_row, hi0 - lo0, 0x1f)?;
+        }
+        if self.dflash2_parts() {
+            let row1_lo = batch_position + own0_count;
+            let row1_hi = batch_position + batch_steps;
+            let lo1 = row1_lo.max(tap_begin);
+            let hi1 = row1_hi.min(tap_begin + tap_count);
+            if lo1 < hi1 {
+                let dst_row = lo1 - tap_begin;
+                crate::gpu::dflash2_copy_tap(&self.backends[0], &self.backends[1], true, dst_row, dst_row, hi1 - lo1, 0x1f)?;
+            }
         }
         Ok(())
     }
@@ -1171,6 +1209,12 @@ impl Group {
     /// Ingest `rows` (`1..=2048`) prefill target features into DFlash2's sliding KV ring.
     pub fn dflash2_ingest_prefill(&self, base_pos: u64, rows: usize) -> Result<()> {
         if rows == 0 {
+            return Ok(());
+        }
+        if self.dflash2_parts() {
+            for backend in &self.backends {
+                backend.dflash2_ingest_prefill(base_pos, rows)?;
+            }
             return Ok(());
         }
         let last = self.backends.len() - 1;
@@ -1197,14 +1241,24 @@ impl Group {
     ) -> Result<(Vec<f32>, Vec<Vec<(f32, u32)>>)> {
         let last = self.backends.len() - 1;
         let split = self.pin_head(head)?;
+        if self.dflash2_parts() {
+            self.backends[0].dflash2_draft_async(start_pos, block_size, noise_embeddings)?;
+        }
         self.backends[last].dflash2_draft_async(start_pos, block_size, noise_embeddings)?;
         let (top_k, h_proj) = self.backends[last].dflash2_head_with_proj(head, block_size - 1, top, split)?;
         Ok((h_proj, top_k))
     }
 
-    /// Run one DFlash2 draft pass on the head device, returning `hidden_proj` (`(block_size - 1) * 256`).
+    /// Run one DFlash2 draft pass on the head device (or across both GPUs in TP=2 mode),
+    /// returning `hidden_proj` (`(block_size - 1) * 256`).
     pub fn dflash2_draft(&self, start_pos: u64, block_size: usize, noise_embeddings: &[f32]) -> Result<Vec<f32>> {
         let last = self.backends.len() - 1;
+        if self.dflash2_parts() {
+            self.backends[0].dflash2_draft_async(start_pos, block_size, noise_embeddings)?;
+            let (h_proj, _) = self.backends[last].dflash2_draft(start_pos, block_size, noise_embeddings, false)?;
+            crate::gpu::parts_settle(&self.backends[0], &self.backends[1])?;
+            return Ok(h_proj);
+        }
         let (h_proj, _) = self.backends[last].dflash2_draft(start_pos, block_size, noise_embeddings, false)?;
         Ok(h_proj)
     }

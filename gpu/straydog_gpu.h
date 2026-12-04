@@ -956,6 +956,7 @@ int sd_dflash2_arm_prefill(void* handle, uint64_t tap_begin, uint64_t tap_count)
 int sd_dflash2_copy_tap(void* dst_handle, void* src_handle, int prefill, uint64_t dst_row, uint64_t src_row,
                         uint64_t rows, uint32_t slot_mask);
 int sd_dflash2_create(void* handle, const sd_dflash2_weights* weights);
+int sd_dflash2_create_part(void* handle, const sd_dflash2_weights* weights, uint64_t parts, uint64_t part);
 int sd_dflash2_reset(void* handle, uint64_t floor_pos);
 int sd_dflash2_ingest(void* handle, int source_kind, const void* host_tap, uint64_t base_pos, uint64_t rows);
 int sd_dflash2_draft(void* handle, uint64_t start_pos, uint64_t block_size, const float* noise_embeddings,

@@ -63,6 +63,12 @@ impl Backend {
     /// Register all 79 GPU operands of the DFlash2 drafter and allocate its 2048-position FP16
     /// sliding KV ring + scratch on this GPU.
     pub fn dflash2_create(&mut self, operands: &[Operand]) -> Result<()> {
+        self.dflash2_create_part(operands, 1, 0)
+    }
+
+    /// Register all 79 GPU operands of one tensor-parallel part (`part` of `parts`, 1 or 2) of
+    /// the DFlash2 drafter and allocate its sliding KV ring + scratch on this GPU.
+    pub fn dflash2_create_part(&mut self, operands: &[Operand], parts: usize, part: usize) -> Result<()> {
         if operands.len() != DFLASH2_GPU_OPERANDS {
             return Err(format!(
                 "invalid Straydog DFlash2 operand count: got {}, expected {DFLASH2_GPU_OPERANDS}",
@@ -135,7 +141,11 @@ impl Backend {
             layers,
         };
         // SAFETY: all pointers are pinned on `self` and validated by native code.
-        check(unsafe { ffi::sd_dflash2_create(self.handle, &weights) })?;
+        if parts == 1 {
+            check(unsafe { ffi::sd_dflash2_create(self.handle, &weights) })?;
+        } else {
+            check(unsafe { ffi::sd_dflash2_create_part(self.handle, &weights, parts as u64, part as u64) })?;
+        }
         Ok(())
     }
 

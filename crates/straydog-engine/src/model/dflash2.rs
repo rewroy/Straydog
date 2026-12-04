@@ -45,17 +45,75 @@ impl Model {
         Ok(operands)
     }
 
-    /// Pin all 79 DFlash2 GPU operands on the head device (called during deferred upload placement).
+    /// Build the 79 GPU-resident DFlash2 operands for one TP=2 part (`part` in `0..2`):
+    /// attention heads split 16/4 per GPU, MLP intermediate split 4096 (part 0) / 3584 (part 1)
+    /// so every split dimension is a multiple of 512 for 1088B warp-tiled SoA Q8_0.
+    pub(super) fn dflash2_part_operands(&self, part: usize) -> Result<Vec<Operand<'_>>> {
+        let p = part as u64;
+        let (mlp_first, mlp_width) = if part == 0 { (0u64, 4096u64) } else { (4096u64, 3584u64) };
+        let specs = dflash2::tensor_specs();
+        let mut operands = Vec::with_capacity(DFLASH2_GPU_OPERANDS);
+        for spec in &specs {
+            if spec.role == TensorRole::CodebookBf16 {
+                continue;
+            }
+            let name = &spec.gguf_name;
+            let op = if name.ends_with(".attn_q.weight") {
+                self.part_rows(name, part, &[(2048 * p, 2048)], 2048, dflash2::HIDDEN as u64)?
+            } else if name.ends_with(".attn_k.weight") || name.ends_with(".attn_v.weight") {
+                self.part_rows(name, part, &[(512 * p, 512)], 512, dflash2::HIDDEN as u64)?
+            } else if name.ends_with(".attn_output.weight") {
+                self.part_columns(name, part, &[(2048 * p, 2048)], dflash2::HIDDEN as u64, dflash2::Q_DIM as u64)?
+            } else if name.ends_with(".ffn_gate.weight") || name.ends_with(".ffn_up.weight") {
+                self.part_rows(name, part, &[(mlp_first, mlp_width)], mlp_width, dflash2::HIDDEN as u64)?
+            } else if name.ends_with(".ffn_down.weight") {
+                self.part_columns(name, part, &[(mlp_first, mlp_width)], dflash2::HIDDEN as u64, dflash2::INTERMEDIATE as u64)?
+            } else {
+                let tensor = self.weights.tensor(name)?;
+                let (raw, kind) = self.weights.raw(name, 0, None)?;
+                let (rows, cols) = match tensor.dims.as_slice() {
+                    [c] => (1, *c),
+                    [c, r] => (*r, *c),
+                    [c, k, s] => (1, c * k * s),
+                    other => return Err(format!("unexpected DFlash2 tensor dims for {name}: {other:?}")),
+                };
+                Operand::bytes(name.clone(), raw, kind, rows, cols)
+            };
+            operands.push(op);
+        }
+        if operands.len() != DFLASH2_GPU_OPERANDS {
+            return Err("DFlash2 GPU part operand count mismatch".into());
+        }
+        Ok(operands)
+    }
+
+    /// Pin all 79 DFlash2 GPU operands on the head device (or split TP=2 across both GPUs).
     pub(super) fn pin_dflash2(&mut self) -> Result<()> {
+        if self.group.dflash2_parts() {
+            for part in 0..2 {
+                // SAFETY: operands point into `self.weights` which outlives the call and is not mutated here.
+                let operands: Vec<Operand<'static>> = unsafe { std::mem::transmute(self.dflash2_part_operands(part)?) };
+                self.group.dflash2_pin_part(part, &operands)?;
+            }
+            return Ok(());
+        }
         // SAFETY: operands point into `self.weights` which outlives the call and is not mutated here.
         let operands: Vec<Operand<'static>> = unsafe { std::mem::transmute(self.dflash2_operands()?) };
         self.group.dflash2_pin(&operands)
     }
 
-    /// Allocate DFlash2 target-layer taps and initialize the GPU KV ring + scratch on the head device.
+    /// Allocate DFlash2 target-layer taps and initialize the GPU KV ring + scratch (TP=1 or TP=2).
     pub(super) fn init_dflash2(&mut self) -> Result<()> {
         let prefill_rows = self.context.min(SLIDING_WINDOW);
         self.group.dflash2_enable_taps(prefill_rows)?;
+        if self.group.dflash2_parts() {
+            for part in 0..2 {
+                // SAFETY: operands point into `self.weights` which outlives the call and is not mutated here.
+                let operands: Vec<Operand<'static>> = unsafe { std::mem::transmute(self.dflash2_part_operands(part)?) };
+                self.group.dflash2_create_part(part, &operands)?;
+            }
+            return Ok(());
+        }
         // SAFETY: operands point into `self.weights` which outlives the call and is not mutated here.
         let operands: Vec<Operand<'static>> = unsafe { std::mem::transmute(self.dflash2_operands()?) };
         self.group.dflash2_create(&operands)?;

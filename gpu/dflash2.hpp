@@ -80,7 +80,7 @@ void dflash2_tap_prefill(Device& d, size_t layer, const float* hidden, size_t po
 
 // ---- Core DFlash2 compute kernels ----
 
-__global__ void __launch_bounds__(256) dflash2_fp16_to_f32_kernel(const __half* src, float* dst, size_t count) {
+__global__ void __launch_bounds__(256) dflash2_fp16_to_f32_kernel(const __half* src, float* dst, size_t count) { SD_KERNEL_ACQUIRE;
     for (size_t i = size_t(blockIdx.x) * 256 + threadIdx.x; i < count; i += size_t(gridDim.x) * 256)
         dst[i] = __half2float(src[i]);
 }
@@ -188,6 +188,81 @@ __global__ void __launch_bounds__(256) dflash2_conv_add_kernel(
     }
     hidden[t * dflash2_hidden + c] += val;
 }
+
+#if defined(__HIPCC__)
+// Fused TP=2 All-Reduce (SumLink) + 2-tap dynamic causal conv (stage=1) + residual add into `hidden`.
+// Single block of 640 threads (1 float4/thread across 2560 dims, looping t = 0..block_size-1, block_size <= 8).
+// Deterministic addition order (part 0: own+theirs, part 1: theirs+own) keeps `hidden` bit-identical on both GPUs.
+__global__ void __launch_bounds__(640) dflash2_sum_conv_add_kernel(
+    const float* branch_out, const float* dyn, const float* base_kernel, float* hidden,
+    uint32_t block_size, uint32_t part,
+    uint32_t* state, uint32_t* peer_flag, float* peer_inbox, const float* inbox,
+    size_t capacity, uint64_t timeout) { SD_KERNEL_ACQUIRE;
+    __shared__ uint32_t sent;
+    const uint32_t col4 = threadIdx.x;
+    const uint32_t col = col4 * 4u;
+    const uint32_t g = col / 16u;
+    if (!threadIdx.x) sent = state[0] + 1;
+    __syncthreads();
+    const uint32_t next = sent;
+    const size_t slot = size_t(next & 1u) * capacity;
+    float4 own[dflash2_block_max];
+    for (uint32_t t = 0; t < block_size; ++t) {
+        const size_t idx = size_t(t) * dflash2_hidden + col;
+        own[t] = *reinterpret_cast<const float4*>(branch_out + idx);
+        uint64_t lo, hi;
+        memcpy(&lo, &own[t].x, 8);
+        memcpy(&hi, &own[t].z, 8);
+        link_send64(peer_inbox + slot + idx, lo);
+        link_send64(peer_inbox + slot + idx + 2, hi);
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    if (!threadIdx.x) {
+        state[0] = next;
+        __threadfence_system();
+        peer_store(peer_flag, next);
+        const uint64_t start = peer_clock();
+        while (int32_t(peer_flag_load(state + 1) - next) < 0) {
+            if (peer_clock() - start > timeout) { state[2] = next; break; }
+            __builtin_amdgcn_s_sleep(1);
+        }
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    }
+    __syncthreads();
+    constexpr size_t base_stage = 2 * dflash2_hidden;
+    const float4 bw0 = *reinterpret_cast<const float4*>(base_kernel + base_stage + col);
+    const float4 bw1 = *reinterpret_cast<const float4*>(base_kernel + base_stage + dflash2_hidden + col);
+    float4 prev = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint32_t t = 0; t < block_size; ++t) {
+        const size_t idx = size_t(t) * dflash2_hidden + col;
+        const uint64_t rlo = link_load64(inbox + slot + idx);
+        const uint64_t rhi = link_load64(inbox + slot + idx + 2);
+        float4 theirs;
+        memcpy(&theirs.x, &rlo, 8);
+        memcpy(&theirs.z, &rhi, 8);
+        const float4 cur = part == 0
+            ? make_float4(own[t].x + theirs.x, own[t].y + theirs.y, own[t].z + theirs.z, own[t].w + theirs.w)
+            : make_float4(theirs.x + own[t].x, theirs.y + own[t].y, theirs.z + own[t].z, theirs.w + own[t].w);
+        const size_t dyn_stage = (size_t(t) * 2 + 1) * 2 * 160;
+        const float d0 = dyn[dyn_stage + g];
+        float4 val = make_float4(
+            (bw0.x + d0) * cur.x, (bw0.y + d0) * cur.y, (bw0.z + d0) * cur.z, (bw0.w + d0) * cur.w);
+        if (t > 0) {
+            const float d1 = dyn[dyn_stage + 160 + g];
+            val.x = fmaf(bw1.x + d1, prev.x, val.x);
+            val.y = fmaf(bw1.y + d1, prev.y, val.y);
+            val.z = fmaf(bw1.z + d1, prev.z, val.z);
+            val.w = fmaf(bw1.w + d1, prev.w, val.w);
+        }
+        float4* dst = reinterpret_cast<float4*>(hidden + idx);
+        float4 h = *dst;
+        h.x += val.x; h.y += val.y; h.z += val.z; h.w += val.w;
+        *dst = h;
+        prev = cur;
+    }
+}
+#endif
 
 // Pre-quantize V input vectors (each `cols` floats, cols % 512 == 0) into compact global Q8_0 staging:
 // xq_lo / xq_hi laid out as uint4[(gs * V + v) * 16 + sub] and xd as float[(gs * V + v) * 16 + sub],
@@ -627,16 +702,18 @@ __device__ __forceinline__ void dflash2_rope_sincos(size_t pos, unsigned j, floa
 }
 
 // QK-Norm (RMSNorm over 128 dims, no +1) + full head_dim=128 RoPE (theta=10000, rotate_half split at 64).
-// Operates in-place on strided rows (e.g. packed QKV stride 6144). Reads base_pos from params[0] for graph capture.
+// Operates in-place on strided rows (e.g. packed QKV stride q_dim + 2*kv_dim). Reads base_pos from params[0] for graph capture.
 __global__ void __launch_bounds__(128) dflash2_qk_norm_rope_kernel(
-    float* qkv, size_t row_stride, const float* q_norm, const float* k_norm, const uint64_t* params) { SD_KERNEL_ACQUIRE;
+    float* qkv, size_t row_stride, const float* q_norm, const float* k_norm, const uint64_t* params,
+    size_t q_heads = dflash2_q_heads) { SD_KERNEL_ACQUIRE;
     const size_t base_pos = size_t(params[0]);
-    const size_t head = blockIdx.x; // 0..31: Q heads, 32..39: K heads
+    const size_t head = blockIdx.x; // 0..q_heads-1: Q heads, q_heads..q_heads+kv_heads-1: K heads
     const size_t row = blockIdx.y;
     const unsigned t = threadIdx.x;
-    const bool is_k = head >= dflash2_q_heads;
-    const size_t local_head = is_k ? head - dflash2_q_heads : head;
-    const size_t offset = is_k ? dflash2_q_dim + local_head * dflash2_head_dim : local_head * dflash2_head_dim;
+    const size_t q_dim = q_heads * dflash2_head_dim;
+    const bool is_k = head >= q_heads;
+    const size_t local_head = is_k ? head - q_heads : head;
+    const size_t offset = is_k ? q_dim + local_head * dflash2_head_dim : local_head * dflash2_head_dim;
     float* vec = qkv + row * row_stride + offset;
     const float* norm = is_k ? k_norm : q_norm;
     const float v = vec[t];
@@ -658,10 +735,11 @@ __global__ void __launch_bounds__(128) dflash2_qk_norm_rope_kernel(
 }
 
 // Ingest K/V into the 2048-position FP16 sliding ring: K gets RMSNorm(128) + RoPE, V is written as FP16.
-// Grid: dim3(dflash2_kv_heads, rows), Block: 128.
+// Grid: dim3(kv_heads, rows), Block: 128.
 __global__ void __launch_bounds__(128) dflash2_kv_ring_write_kernel(
     const float* k_src, size_t k_stride, const float* v_src, size_t v_stride,
-    const float* k_norm, size_t base_pos, __half* k_ring, __half* v_ring) { SD_KERNEL_ACQUIRE;
+    const float* k_norm, size_t base_pos, __half* k_ring, __half* v_ring,
+    size_t kv_dim = dflash2_kv_dim) { SD_KERNEL_ACQUIRE;
     const size_t head = blockIdx.x;
     const size_t row = blockIdx.y;
     const unsigned t = threadIdx.x;
@@ -685,8 +763,8 @@ __global__ void __launch_bounds__(128) dflash2_kv_ring_write_kernel(
     dflash2_rope_sincos(pos, j, cs, sn);
     const float k_rot = t < 64u ? fmaf(normed[j], cs, -normed[j + 64u] * sn)
                                 : fmaf(normed[j + 64u], cs, normed[j] * sn);
-    k_ring[slot * dflash2_kv_dim + head * dflash2_head_dim + t] = __float2half_rn(k_rot);
-    v_ring[slot * dflash2_kv_dim + head * dflash2_head_dim + t] = __float2half_rn(kv_v[t]);
+    k_ring[slot * kv_dim + head * dflash2_head_dim + t] = __float2half_rn(k_rot);
+    v_ring[slot * kv_dim + head * dflash2_head_dim + t] = __float2half_rn(kv_v[t]);
 }
 
 __device__ __forceinline__ void dflash2_attn_accum(
@@ -718,7 +796,10 @@ __device__ __forceinline__ void dflash2_attn_accum(
 __global__ void __launch_bounds__(512) dflash2_sliding_attention_kernel(
     const float* qkv, size_t qkv_stride, const __half* k_ring, const __half* v_ring,
     const uint64_t* params, size_t steps, float* out,
-    uint32_t* q8_xq = nullptr, float* q8_xd = nullptr) { SD_KERNEL_ACQUIRE;
+    uint32_t* q8_xq = nullptr, float* q8_xd = nullptr,
+    size_t q_heads = dflash2_q_heads, size_t kv_heads = dflash2_kv_heads) { SD_KERNEL_ACQUIRE;
+    const size_t q_dim = q_heads * dflash2_head_dim;
+    const size_t kv_dim = kv_heads * dflash2_head_dim;
     const size_t start_pos = size_t(params[0]);
     const size_t ring_begin = size_t(params[1]);
     const size_t ring_end = size_t(params[2]);
@@ -753,7 +834,7 @@ __global__ void __launch_bounds__(512) dflash2_sliding_attention_kernel(
     const size_t head_off = kv_head * dflash2_head_dim + d0;
     for (size_t idx = warp; idx < ctx_count; idx += 16) {
         const size_t slot = (valid_begin + idx) & (dflash2_window - 1);
-        const size_t off = slot * dflash2_kv_dim + head_off;
+        const size_t off = slot * kv_dim + head_off;
         const uint2 kh = *reinterpret_cast<const uint2*>(k_ring + off);
         const uint2 vh = *reinterpret_cast<const uint2*>(v_ring + off);
         __half2 kh0, kh1, vh0, vh1;
@@ -779,9 +860,9 @@ __global__ void __launch_bounds__(512) dflash2_sliding_attention_kernel(
 
     // 2) Ephemeral noise-block K/V (steps <= 8 -> at most 1 iteration on warps 0..steps-1).
     for (size_t n_row = warp; n_row < steps; n_row += 16) {
-        const float* base = qkv + n_row * qkv_stride + dflash2_q_dim + head_off;
+        const float* base = qkv + n_row * qkv_stride + q_dim + head_off;
         const float4 kv = *reinterpret_cast<const float4*>(base);
-        const float4 vv = *reinterpret_cast<const float4*>(base + dflash2_kv_dim);
+        const float4 vv = *reinterpret_cast<const float4*>(base + kv_dim);
         float d_acc[4];
         #pragma unroll
         for (int g = 0; g < 4; ++g) {
@@ -825,10 +906,10 @@ __global__ void __launch_bounds__(512) dflash2_sliding_attention_kernel(
             }
             const float out_val = l_all > 0.0f ? acc / l_all : 0.0f;
             const size_t q_head = kv_head * 4 + size_t(g);
-            if (out) out[(q_row * dflash2_q_heads + q_head) * dflash2_head_dim + dim] = out_val;
+            if (out) out[(q_row * q_heads + q_head) * dflash2_head_dim + dim] = out_val;
             if (q8_xq) {
                 dflash2_warp_store_q8(out_val, dim & 31u, q_row, q_head * 4 + (dim >> 5),
-                                      steps, dflash2_q_dim / 32, q8_xq, q8_xd);
+                                      steps, q_dim / 32, q8_xq, q8_xd);
             }
         }
         if (g < 3) __syncthreads();
@@ -837,18 +918,19 @@ __global__ void __launch_bounds__(512) dflash2_sliding_attention_kernel(
 
 __global__ void __launch_bounds__(256) dflash2_swiglu_kernel(
     const float* gate_up, size_t steps, float* out,
-    uint32_t* q8_xq = nullptr, float* q8_xd = nullptr) { SD_KERNEL_ACQUIRE;
+    uint32_t* q8_xq = nullptr, float* q8_xd = nullptr,
+    size_t inter = dflash2_inter) { SD_KERNEL_ACQUIRE;
     const size_t col = size_t(blockIdx.x) * 256 + threadIdx.x;
     const size_t row = blockIdx.y;
-    if (col >= dflash2_inter || row >= steps) return;
-    const float g = gate_up[row * (2 * dflash2_inter) + col];
-    const float u = gate_up[row * (2 * dflash2_inter) + dflash2_inter + col];
+    if (col >= inter || row >= steps) return;
+    const float g = gate_up[row * (2 * inter) + col];
+    const float u = gate_up[row * (2 * inter) + inter + col];
     const float val = (g / (1.0f + expf(-g))) * u;
-    if (out) out[row * dflash2_inter + col] = val;
+    if (out) out[row * inter + col] = val;
     if (q8_xq) {
         const unsigned warp = threadIdx.x >> 5;
         const unsigned lane = threadIdx.x & 31u;
-        dflash2_warp_store_q8(val, lane, row, size_t(blockIdx.x) * 8 + warp, steps, dflash2_inter / 32, q8_xq, q8_xd);
+        dflash2_warp_store_q8(val, lane, row, size_t(blockIdx.x) * 8 + warp, steps, inter / 32, q8_xq, q8_xd);
     }
 }
 
@@ -858,7 +940,7 @@ __global__ void __launch_bounds__(256) dflash2_add_kernel(float* dst, const floa
 }
 
 __global__ void __launch_bounds__(64) dflash2_extra_tokens_kernel(
-    float* ranked, uint32_t steps, uint32_t rows, const int32_t* extra_tokens, uint32_t extra_count, unsigned top) {
+    float* ranked, uint32_t steps, uint32_t rows, const int32_t* extra_tokens, uint32_t extra_count, unsigned top) { SD_KERNEL_ACQUIRE;
     const uint32_t row = blockIdx.x;
     if (row >= steps || threadIdx.x >= top) return;
     uint32_t* at = reinterpret_cast<uint32_t*>(ranked + size_t(row) * 2 * top + top) + threadIdx.x;
@@ -891,8 +973,26 @@ constexpr size_t dflash2_ingest_scratch_floats =
     dflash2_block_max * dflash2_hidden + // preserve draft_hidden region at start
     dflash2_ingest_chunk * (dflash2_feat_dim + dflash2_feat_dim / 2 + dflash2_hidden + dflash2_hidden / 2 + dflash2_kv_dim * 2);
 
-void dflash2_create(Device& d, const sd_dflash2_weights& w) {
+void dflash2_create(Device& d, const sd_dflash2_weights& w, size_t parts = 1, size_t part = 0) {
+    if ((parts != 1 && parts != 2) || part >= parts)
+        throw std::runtime_error("invalid DFlash2 tensor-parallel part");
+#if !defined(__HIPCC__)
+    if (parts == 2) throw std::runtime_error("DFlash2 TP=2 requires HIP/RDNA4");
+#endif
+    if (parts == 2 && !d.sums.peer)
+        throw std::runtime_error("DFlash2 TP=2 requires linked SumLink peer");
+    const size_t q_heads = dflash2_q_heads / parts;
+    const size_t kv_heads = dflash2_kv_heads / parts;
+    const size_t q_dim = q_heads * dflash2_head_dim;
+    const size_t kv_dim = kv_heads * dflash2_head_dim;
+    // Split 7680 MLP intermediate into 4096 (part 0) + 3584 (part 1) so both are multiples of 512 for 1088B SoA Q8_0.
+    const size_t inter = parts == 1 ? dflash2_inter : (part == 0 ? size_t(4096) : size_t(3584));
     auto state = std::make_unique<DFlash2State>();
+    state->parts = parts;
+    state->part = part;
+    state->q_heads = q_heads;
+    state->kv_heads = kv_heads;
+    state->inter = inter;
     state->fc = dflash2_check_matrix(d, w.fc, w.fc_kind, dflash2_hidden, dflash2_feat_dim, "fc");
     state->hidden_norm = dflash2_check_f32(d, w.hidden_norm, dflash2_hidden, "hidden_norm");
     state->norm = dflash2_check_f32(d, w.norm, dflash2_hidden, "norm");
@@ -903,23 +1003,23 @@ void dflash2_create(Device& d, const sd_dflash2_weights& w) {
         dst.attn_norm = dflash2_check_f32(d, src.attn_norm, dflash2_hidden, "attn_norm");
         dst.attn_base = dflash2_check_f32(d, src.attn_base, 2 * 2 * dflash2_hidden, "attn_base");
         dst.attn_kproj = dflash2_check_matrix(d, src.attn_kproj, src.attn_kproj_kind, dflash2_conv_proj, dflash2_hidden, "attn_kproj");
-        dst.q_proj = dflash2_check_matrix(d, src.q_proj, src.q_proj_kind, dflash2_q_dim, dflash2_hidden, "q_proj");
-        dst.k_proj = dflash2_check_matrix(d, src.k_proj, src.k_proj_kind, dflash2_kv_dim, dflash2_hidden, "k_proj");
-        dst.v_proj = dflash2_check_matrix(d, src.v_proj, src.v_proj_kind, dflash2_kv_dim, dflash2_hidden, "v_proj");
-        dst.o_proj = dflash2_check_matrix(d, src.o_proj, src.o_proj_kind, dflash2_hidden, dflash2_q_dim, "o_proj");
+        dst.q_proj = dflash2_check_matrix(d, src.q_proj, src.q_proj_kind, q_dim, dflash2_hidden, "q_proj");
+        dst.k_proj = dflash2_check_matrix(d, src.k_proj, src.k_proj_kind, kv_dim, dflash2_hidden, "k_proj");
+        dst.v_proj = dflash2_check_matrix(d, src.v_proj, src.v_proj_kind, kv_dim, dflash2_hidden, "v_proj");
+        dst.o_proj = dflash2_check_matrix(d, src.o_proj, src.o_proj_kind, dflash2_hidden, q_dim, "o_proj");
         dst.q_norm = dflash2_check_f32(d, src.q_norm, dflash2_head_dim, "q_norm");
         dst.k_norm = dflash2_check_f32(d, src.k_norm, dflash2_head_dim, "k_norm");
         dst.ffn_norm = dflash2_check_f32(d, src.ffn_norm, dflash2_hidden, "ffn_norm");
         dst.ffn_base = dflash2_check_f32(d, src.ffn_base, 2 * 2 * dflash2_hidden, "ffn_base");
         dst.ffn_kproj = dflash2_check_matrix(d, src.ffn_kproj, src.ffn_kproj_kind, dflash2_conv_proj, dflash2_hidden, "ffn_kproj");
-        dst.gate_proj = dflash2_check_matrix(d, src.gate_proj, src.gate_proj_kind, dflash2_inter, dflash2_hidden, "gate_proj");
-        dst.up_proj = dflash2_check_matrix(d, src.up_proj, src.up_proj_kind, dflash2_inter, dflash2_hidden, "up_proj");
-        dst.down_proj = dflash2_check_matrix(d, src.down_proj, src.down_proj_kind, dflash2_hidden, dflash2_inter, "down_proj");
+        dst.gate_proj = dflash2_check_matrix(d, src.gate_proj, src.gate_proj_kind, inter, dflash2_hidden, "gate_proj");
+        dst.up_proj = dflash2_check_matrix(d, src.up_proj, src.up_proj_kind, inter, dflash2_hidden, "up_proj");
+        dst.down_proj = dflash2_check_matrix(d, src.down_proj, src.down_proj_kind, dflash2_hidden, inter, "down_proj");
     }
-    const size_t ring_bytes = dflash2_layers * dflash2_window * dflash2_kv_dim * sizeof(__half);
+    const size_t ring_bytes = dflash2_layers * dflash2_window * kv_dim * sizeof(__half);
     const size_t scratch_floats = std::max(dflash2_draft_scratch_floats, dflash2_ingest_scratch_floats);
-    if (d.dflash2) {
-        // Reuse existing ring & scratch if re-creating on the same device.
+    if (d.dflash2 && d.dflash2->kv_heads == kv_heads) {
+        // Reuse existing ring & scratch if re-creating on the same device with matching KV width.
         state->k_ring = d.dflash2->k_ring;
         state->v_ring = d.dflash2->v_ring;
         state->scratch = d.dflash2->scratch;
@@ -1011,16 +1111,20 @@ void dflash2_ingest(Device& d, int source_kind, const void* host_tap, size_t bas
         dflash2_rmsnorm_kernel<<<unsigned(rows), 256, 0, d.stream>>>(
             target_h, s.hidden_norm, dflash2_hidden, target_h,
             all_kv_q8 ? q8_xq : nullptr, all_kv_q8 ? q8_xd : nullptr, 0, rows);
+        const size_t kv_heads = s.kv_heads;
+        const size_t kv_dim = kv_heads * dflash2_head_dim;
         for (size_t l = 0; l < dflash2_layers; ++l) {
             Matrix kv[2] = {s.layers[l].k_proj, s.layers[l].v_proj};
-            kv[1].output_offset = dflash2_kv_dim;
-            dflash2_project(d, kv, 2, target_h, kv_tmp, rows, dflash2_hidden, 2 * dflash2_kv_dim, q8_xq, q8_xd, all_kv_q8);
-            const size_t layer_off = l * dflash2_window * dflash2_kv_dim;
-            dflash2_kv_ring_write_kernel<<<dim3(dflash2_kv_heads, unsigned(rows)), 128, 0, d.stream>>>(
-                kv_tmp, 2 * dflash2_kv_dim, kv_tmp + dflash2_kv_dim, 2 * dflash2_kv_dim,
-                s.layers[l].k_norm, base_pos, s.k_ring + layer_off, s.v_ring + layer_off);
+            kv[1].output_offset = kv_dim;
+            dflash2_project(d, kv, 2, target_h, kv_tmp, rows, dflash2_hidden, 2 * kv_dim, q8_xq, q8_xd, all_kv_q8);
+            const size_t layer_off = l * dflash2_window * kv_dim;
+            dflash2_kv_ring_write_kernel<<<dim3(unsigned(kv_heads), unsigned(rows)), 128, 0, d.stream>>>(
+                kv_tmp, 2 * kv_dim, kv_tmp + kv_dim, 2 * kv_dim,
+                s.layers[l].k_norm, base_pos, s.k_ring + layer_off, s.v_ring + layer_off, kv_dim);
         }
     } else {
+        const size_t kv_heads = s.kv_heads;
+        const size_t kv_dim = kv_heads * dflash2_head_dim;
         uint32_t* q8_xq = reinterpret_cast<uint32_t*>(tap_half);
         float* q8_xd = reinterpret_cast<float*>(q8_xq + dflash2_block_max * (dflash2_feat_dim / 4));
         for (size_t done = 0; done < rows; done += dflash2_ingest_chunk) {
@@ -1045,14 +1149,14 @@ void dflash2_ingest(Device& d, int source_kind, const void* host_tap, size_t bas
             dflash2_rmsnorm_kernel<<<unsigned(chunk), 256, 0, d.stream>>>(target_h, s.hidden_norm, dflash2_hidden, target_h);
             if (use_half) batch_cast(d, target_h, target_half, chunk * dflash2_hidden);
             float* k_tmp = kv_tmp;
-            float* v_tmp = kv_tmp + chunk * dflash2_kv_dim;
+            float* v_tmp = kv_tmp + chunk * kv_dim;
             for (size_t l = 0; l < dflash2_layers; ++l) {
                 dflash2_ingest_batch_project(d, s.layers[l].k_proj, chunk, target_h, target_half, k_tmp, q8_xq, q8_xd);
                 dflash2_ingest_batch_project(d, s.layers[l].v_proj, chunk, target_h, target_half, v_tmp, q8_xq, q8_xd);
-                const size_t layer_off = l * dflash2_window * dflash2_kv_dim;
-                dflash2_kv_ring_write_kernel<<<dim3(dflash2_kv_heads, unsigned(chunk)), 128, 0, d.stream>>>(
-                    k_tmp, dflash2_kv_dim, v_tmp, dflash2_kv_dim,
-                    s.layers[l].k_norm, base_pos + done, s.k_ring + layer_off, s.v_ring + layer_off);
+                const size_t layer_off = l * dflash2_window * kv_dim;
+                dflash2_kv_ring_write_kernel<<<dim3(unsigned(kv_heads), unsigned(chunk)), 128, 0, d.stream>>>(
+                    k_tmp, kv_dim, v_tmp, kv_dim,
+                    s.layers[l].k_norm, base_pos + done, s.k_ring + layer_off, s.v_ring + layer_off, kv_dim);
             }
         }
     }
@@ -1099,12 +1203,17 @@ void dflash2_draft(Device& d, size_t start_pos, size_t block_size, const float* 
     upload(d, hidden, noise_embeddings, block_size * dflash2_hidden * sizeof(float));
     upload(d, params, host_params, sizeof(host_params));
 
-    constexpr size_t qkv_stride = dflash2_q_dim + 2 * dflash2_kv_dim; // 6144
+    const size_t q_heads = s.q_heads;
+    const size_t kv_heads = s.kv_heads;
+    const size_t q_dim = q_heads * dflash2_head_dim;
+    const size_t kv_dim = kv_heads * dflash2_head_dim;
+    const size_t inter = s.inter;
+    const size_t qkv_stride = q_dim + 2 * kv_dim;
     void* const deps[6] = {
         s.k_ring, s.v_ring, s.scratch, const_cast<float*>(s.norm),
         const_cast<uint8_t*>(s.hidden_proj.data), const_cast<uint8_t*>(s.layers[0].q_proj.data),
     };
-    const size_t variant = (block_size << 1) | size_t(d.q8_wide);
+    const size_t variant = (block_size << 2) | (size_t(d.q8_wide) << 1) | size_t(s.parts == 2);
     run_graph(d, "dflash2_draft", deps, 6, variant, [&]() {
         for (size_t l = 0; l < dflash2_layers; ++l) {
             const auto& ly = s.layers[l];
@@ -1121,22 +1230,31 @@ void dflash2_draft(Device& d, size_t start_pos, size_t block_size, const float* 
                 q8_qkv ? q8_xq : nullptr, q8_qkv ? q8_xd : nullptr, block_size);
 
             Matrix qkv_m[3] = {ly.q_proj, ly.k_proj, ly.v_proj};
-            qkv_m[1].output_offset = dflash2_q_dim;
-            qkv_m[2].output_offset = dflash2_q_dim + dflash2_kv_dim;
+            qkv_m[1].output_offset = q_dim;
+            qkv_m[2].output_offset = q_dim + kv_dim;
             dflash2_project(d, qkv_m, 3, conv_buf, qkv, block_size, dflash2_hidden, qkv_stride, q8_xq, q8_xd, q8_qkv);
 
-            dflash2_qk_norm_rope_kernel<<<dim3(dflash2_q_heads + dflash2_kv_heads, unsigned(block_size)), 128, 0, d.stream>>>(
-                qkv, qkv_stride, ly.q_norm, ly.k_norm, params);
+            dflash2_qk_norm_rope_kernel<<<dim3(unsigned(q_heads + kv_heads), unsigned(block_size)), 128, 0, d.stream>>>(
+                qkv, qkv_stride, ly.q_norm, ly.k_norm, params, q_heads);
 
             const bool q8_o = d.q8_wide && ly.o_proj.kind == 8;
-            const size_t layer_off = l * dflash2_window * dflash2_kv_dim;
-            dflash2_sliding_attention_kernel<<<dim3(dflash2_kv_heads, unsigned(block_size)), 512, 0, d.stream>>>(
+            const size_t layer_off = l * dflash2_window * kv_dim;
+            dflash2_sliding_attention_kernel<<<dim3(unsigned(kv_heads), unsigned(block_size)), 512, 0, d.stream>>>(
                 qkv, qkv_stride, s.k_ring + layer_off, s.v_ring + layer_off,
                 params, block_size, q8_o ? nullptr : attn_out,
-                q8_o ? q8_xq : nullptr, q8_o ? q8_xd : nullptr);
+                q8_o ? q8_xq : nullptr, q8_o ? q8_xd : nullptr, q_heads, kv_heads);
 
-            dflash2_project(d, &ly.o_proj, 1, attn_out, branch_out, block_size, dflash2_q_dim, dflash2_hidden, q8_xq, q8_xd, q8_o);
-            dflash2_conv_add_kernel<<<dim3(10, unsigned(block_size)), 256, 0, d.stream>>>(branch_out, dyn, ly.attn_base, hidden);
+            dflash2_project(d, &ly.o_proj, 1, attn_out, branch_out, block_size, q_dim, dflash2_hidden, q8_xq, q8_xd, q8_o);
+#if defined(__HIPCC__)
+            if (s.parts == 2) {
+                dflash2_sum_conv_add_kernel<<<1, 640, 0, d.stream>>>(
+                    branch_out, dyn, ly.attn_base, hidden, uint32_t(block_size), uint32_t(s.part),
+                    d.sums.state, d.sums.peer_flag, d.sums.peer_inbox, d.sums.inbox, d.sums.capacity, d.await_timeout);
+            } else
+#endif
+            {
+                dflash2_conv_add_kernel<<<dim3(10, unsigned(block_size)), 256, 0, d.stream>>>(branch_out, dyn, ly.attn_base, hidden);
+            }
 
             // ---- MLP block ----
             const bool q8_fk = d.q8_wide && ly.ffn_kproj.kind == 8;
@@ -1151,23 +1269,35 @@ void dflash2_draft(Device& d, size_t start_pos, size_t block_size, const float* 
                 q8_gu ? q8_xq : nullptr, q8_gu ? q8_xd : nullptr, block_size);
 
             Matrix gu_m[2] = {ly.gate_proj, ly.up_proj};
-            gu_m[1].output_offset = dflash2_inter;
-            dflash2_project(d, gu_m, 2, conv_buf, gate_up, block_size, dflash2_hidden, 2 * dflash2_inter, q8_xq, q8_xd, q8_gu);
+            gu_m[1].output_offset = inter;
+            dflash2_project(d, gu_m, 2, conv_buf, gate_up, block_size, dflash2_hidden, 2 * inter, q8_xq, q8_xd, q8_gu);
 
             const bool q8_down = d.q8_wide && ly.down_proj.kind == 8;
-            dflash2_swiglu_kernel<<<dim3(unsigned((dflash2_inter + 255) / 256), unsigned(block_size)), 256, 0, d.stream>>>(
+            dflash2_swiglu_kernel<<<dim3(unsigned((inter + 255) / 256), unsigned(block_size)), 256, 0, d.stream>>>(
                 gate_up, block_size, q8_down ? nullptr : mlp_prod,
-                q8_down ? q8_xq : nullptr, q8_down ? q8_xd : nullptr);
-            dflash2_project(d, &ly.down_proj, 1, mlp_prod, branch_out, block_size, dflash2_inter, dflash2_hidden, q8_xq, q8_xd, q8_down);
-            dflash2_conv_add_kernel<<<dim3(10, unsigned(block_size)), 256, 0, d.stream>>>(branch_out, dyn, ly.ffn_base, hidden);
+                q8_down ? q8_xq : nullptr, q8_down ? q8_xd : nullptr, inter);
+            dflash2_project(d, &ly.down_proj, 1, mlp_prod, branch_out, block_size, inter, dflash2_hidden, q8_xq, q8_xd, q8_down);
+#if defined(__HIPCC__)
+            if (s.parts == 2) {
+                dflash2_sum_conv_add_kernel<<<1, 640, 0, d.stream>>>(
+                    branch_out, dyn, ly.ffn_base, hidden, uint32_t(block_size), uint32_t(s.part),
+                    d.sums.state, d.sums.peer_flag, d.sums.peer_inbox, d.sums.inbox, d.sums.capacity, d.await_timeout);
+            } else
+#endif
+            {
+                dflash2_conv_add_kernel<<<dim3(10, unsigned(block_size)), 256, 0, d.stream>>>(branch_out, dyn, ly.ffn_base, hidden);
+            }
         }
 
         // Final RMSNorm; trailing gamma rows sit at hidden + 2560 == s.draft_hidden.
-        const bool q8_hp = d.q8_wide && s.hidden_proj.kind == 8;
+        const bool run_hp = !(s.parts == 2 && s.part == 0);
+        const bool q8_hp = run_hp && d.q8_wide && s.hidden_proj.kind == 8;
         dflash2_rmsnorm_kernel<<<unsigned(block_size), 256, 0, d.stream>>>(
             hidden, s.norm, dflash2_hidden, hidden,
             q8_hp ? q8_xq : nullptr, q8_hp ? q8_xd : nullptr, 1, gamma);
-        dflash2_project(d, &s.hidden_proj, 1, s.draft_hidden, h_proj, gamma, dflash2_hidden, dflash2_selector_rank, q8_xq, q8_xd, q8_hp);
+        if (run_hp) {
+            dflash2_project(d, &s.hidden_proj, 1, s.draft_hidden, h_proj, gamma, dflash2_hidden, dflash2_selector_rank, q8_xq, q8_xd, q8_hp);
+        }
         check(hipGetLastError());
     });
 
@@ -1223,6 +1353,10 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
         } else {
             download(d, best_out, d.input, rows * 2 * top_count * sizeof(float));
         }
+        if (d.dflash2->parts == 2 && d.sums.peer) {
+            head_on_device(d.sums.peer->ordinal, [&]() { check(hipStreamSynchronize(d.sums.peer->stream)); });
+            qwen_sums_settle(d);
+        }
         return;
     }
 
@@ -1249,19 +1383,25 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
         rows * dflash2_hidden > peer->link.rows * dflash2_hidden)
         throw std::runtime_error("DFlash2 split head exceeds scratch capacity");
 
-    peer_send(d, hidden, rows, dflash2_hidden, dflash2_hidden, 0);
+    const bool tp2_local = d.dflash2->parts == 2 && peer->dflash2 && peer->dflash2->parts == 2;
+    if (!tp2_local) peer_send(d, hidden, rows, dflash2_hidden, dflash2_hidden, 0);
     flush_launches(d);
     float* received = peer_partials(d.link);
     head_on_device(peer->ordinal, [&]() {
         Device& h = *peer;
         const Matrix low{static_cast<const uint8_t*>(peer_head), row_bytes, low_rows, dflash2_hidden, 0, 0, 0, head_kind};
         float* ranked = h.input;
-        peer_receive_rows(h);
-        const float* mixed_rows = peer_inputs(h.link);
-        if (!h.link.direct) {
-            float* local = ranked + head_top_floats;
-            peer_copy<<<unsigned((rows * dflash2_hidden + 255) / 256), 256, 0, h.stream>>>(local, mixed_rows, rows, dflash2_hidden, dflash2_hidden);
-            mixed_rows = local;
+        const float* mixed_rows = nullptr;
+        if (tp2_local) {
+            mixed_rows = h.dflash2->draft_hidden;
+        } else {
+            peer_receive_rows(h);
+            mixed_rows = peer_inputs(h.link);
+            if (!h.link.direct) {
+                float* local = ranked + head_top_floats;
+                peer_copy<<<unsigned((rows * dflash2_hidden + 255) / 256), 256, 0, h.stream>>>(local, mixed_rows, rows, dflash2_hidden, dflash2_hidden);
+                mixed_rows = local;
+            }
         }
         gemv(h, &low, 1, mixed_rows, h.output, rows, dflash2_hidden, low_rows);
         row_top(h, h.output, rows, low_rows, low_rows, top_count, ranked + verify_max * 2 * head_top_max, ranked);
@@ -1303,6 +1443,7 @@ void dflash2_head(Device& d, const void* head_weight, int head_kind, size_t voca
     });
     peer->io_used = 0;
     peer_counters_check(d, counters);
+    if (tp2_local) qwen_sums_settle(d);
 }
 
 void dflash2_copy_tap(Device& dst, Device& src, int prefill, size_t dst_row, size_t src_row, size_t rows, uint32_t slot_mask) {
@@ -1415,6 +1556,14 @@ int sd_dflash2_create(void* handle, const sd_dflash2_weights* weights) {
     try {
         if (!weights) throw std::runtime_error("null DFlash2 weights");
         sdgpu::dflash2_create(sdgpu::device(handle), *weights);
+        return 0;
+    } catch (const std::exception& e) { sdgpu::last_error = e.what(); return -1; }
+}
+
+int sd_dflash2_create_part(void* handle, const sd_dflash2_weights* weights, uint64_t parts, uint64_t part) {
+    try {
+        if (!weights) throw std::runtime_error("null DFlash2 weights");
+        sdgpu::dflash2_create(sdgpu::device(handle), *weights, size_t(parts), size_t(part));
         return 0;
     } catch (const std::exception& e) { sdgpu::last_error = e.what(); return -1; }
 }

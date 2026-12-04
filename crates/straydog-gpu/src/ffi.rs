@@ -3112,6 +3112,14 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_dflash2_create_part(
+        handle: *mut ::std::os::raw::c_void,
+        weights: *const sd_dflash2_weights,
+        parts: u64,
+        part: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_dflash2_reset(
         handle: *mut ::std::os::raw::c_void,
         floor_pos: u64,

@@ -722,6 +722,11 @@ struct DFlash2State {
     size_t ring_begin = 0;
     size_t ring_end = 0;
     bool weights_repacked = false;
+    size_t parts = 1;
+    size_t part = 0;
+    size_t q_heads = 32;
+    size_t kv_heads = 8;
+    size_t inter = 7680;
 };
 struct Device {
     int ordinal;

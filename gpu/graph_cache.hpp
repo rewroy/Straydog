@@ -113,7 +113,9 @@ inline bool direct_replay(Device& d, const std::vector<DirectPacket>& packets) {
     bool held = true;
     for (uint64_t i = api.load_write(q); i > queued && held; --i) held = q->base[(i - 1) & (q->size - 1)].object != d.direct_tail_object;
     if (held) return false;
-    const uint64_t n = packets.size(), first = api.add_write(q, n);
+    const uint64_t n = packets.size();
+    if (n * 2 >= q->size) return false;
+    const uint64_t first = api.add_write(q, n);
     while (first + n - api.load_read(q) >= q->size) {}
     for (uint64_t k = 0; k < n; ++k)
         std::memcpy(reinterpret_cast<char*>(&q->base[(first + k) & (q->size - 1)]) + 4, reinterpret_cast<const char*>(&packets[k]) + 4, 60);
