@@ -475,8 +475,8 @@ pub(crate) const SLOTS_MARGIN: u64 = 64 << 20;
 const STAGING_GATE: u64 = 128 << 20;
 
 /// Target dense weights and the staging room a partially resident placement must keep.
-fn partial_requirements(mut dense: Vec<(String, u64)>, kinds: &[[u32; 3]], prestage: u64) -> Vec<(String, u64)> {
-    let staging = (STAGING_SLOTS + prestage) * kinds.iter().map(|kinds| expert_bytes(*kinds)).max().unwrap() + STAGING_GATE;
+fn partial_requirements(mut dense: Vec<(String, u64)>, kinds: &[[u32; 3]], prestage: u64, shape: Shape) -> Vec<(String, u64)> {
+    let staging = (STAGING_SLOTS + prestage) * kinds.iter().map(|kinds| expert_bytes(*kinds, shape)).max().unwrap() + STAGING_GATE;
     dense.push(("@hybrid:staging".into(), staging));
     dense
 }
@@ -1682,7 +1682,7 @@ impl Model {
         }
         if !resident && !host && host_capable {
             let kinds = (0..weights.shape.layers).map(|layer| weights.expert_kinds(layer)).collect::<Result<Vec<_>>>()?;
-            let requirements = partial_requirements(weights.dense_requirements(), &kinds, group.prestage_slots());
+            let requirements = partial_requirements(weights.dense_requirements(), &kinds, group.prestage_slots(), weights.shape);
             let requirements = if drafting || (settings.speculative > 0 && weights.dflash2) {
                 let mut drafter_reqs = weights.drafter_requirements();
                 if weights.dflash2 {
@@ -2346,7 +2346,7 @@ impl Model {
             return Ok(false);
         }
         let kinds = (0..self.weights.shape.layers).map(|layer| self.weights.expert_kinds(layer)).collect::<Result<Vec<_>>>()?;
-        let requirements = partial_requirements(self.weights.dense_requirements(), &kinds, self.group.prestage_slots());
+        let requirements = partial_requirements(self.weights.dense_requirements(), &kinds, self.group.prestage_slots(), self.weights.shape);
         // The drafter when its layer and a verification's buffers leave the expert slots their share.
         let mut drafter_reqs = self.weights.drafter_requirements();
         if self.weights.dflash2 {

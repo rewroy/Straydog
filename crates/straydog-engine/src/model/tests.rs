@@ -310,10 +310,10 @@ mod placement_candidate_tests {
     fn the_partial_preflight_keeps_the_same_dense_weights_and_largest_staging_requirement() {
         let dense = vec![("blk.0.attn_qkv.weight".into(), 12345), ("output.weight".into(), 67890)];
         // IQ2_S gate/up + IQ4_NL down is 1971200 bytes; IQ4_XS gate/up raises it to 2662400.
-        assert_eq!(partial_requirements(dense.clone(), &[[22, 22, 20], [23, 23, 20]], 0),
+        assert_eq!(partial_requirements(dense.clone(), &[[22, 22, 20], [23, 23, 20]], 0, crate::shape::QWEN38),
                    [dense[0].clone(), dense[1].clone(), ("@hybrid:staging".into(), 219_414_528)]);
         // Wide reads retain their extra staging slots in the new preflight as in the partial gate.
-        assert_eq!(partial_requirements(dense.clone(), &[[22, 22, 20], [23, 23, 20]], 192),
+        assert_eq!(partial_requirements(dense.clone(), &[[22, 22, 20], [23, 23, 20]], 192, crate::shape::QWEN38),
                    [dense[0].clone(), dense[1].clone(), ("@hybrid:staging".into(), 730_595_328)]);
     }
 
@@ -340,7 +340,7 @@ mod placement_candidate_tests {
         let group = Group::new(&[0], &[budget], SplitMode::Layer).unwrap();
         let (used, _) = group.memory().unwrap();
         let kinds = [[22, 22, 20]; 48];
-        let staging = partial_requirements(Vec::new(), &kinds, 0)[0].1;
+        let staging = partial_requirements(Vec::new(), &kinds, 0, crate::shape::QWEN38)[0].1;
         for drafting in [false, true] {
             // The old FP16 estimate rejected VRAM; Q8 makes it a candidate at this budget.
             assert!(!kv_fits_budget(65536, drafting, KvFormat::F16, budget, crate::shape::QWEN38));
@@ -350,7 +350,7 @@ mod placement_candidate_tests {
             let host_full = group.planned_state_bytes(65536, 256, drafting, true).unwrap();
             // Fill the old host path's exact available dense room, not an arbitrary safety margin.
             let dense = budget.checked_sub(used + Backend::slack(budget) + host_start[0] + staging).unwrap();
-            let requirements = partial_requirements(vec![("blk.0.attn_qkv.weight".into(), dense)], &kinds, 0);
+            let requirements = partial_requirements(vec![("blk.0.attn_qkv.weight".into(), dense)], &kinds, 0, crate::shape::QWEN38);
             assert!(group.can_pin_model(&requirements, Some(&host_start)).unwrap());
             assert!(!group.can_pin_model(&requirements, Some(&vram)).unwrap());
             // Checking the fallback at full context would wrongly refuse the old viable start.
@@ -361,7 +361,7 @@ mod placement_candidate_tests {
         let vram = group.planned_state_bytes(65536, 256, true, false).unwrap();
         let host_start = group.planned_state_bytes(32768, 256, true, true).unwrap();
         let dense = budget.checked_sub(used + Backend::slack(budget) + vram[0] + staging).unwrap();
-        let target = partial_requirements(vec![("blk.0.attn_qkv.weight".into(), dense)], &kinds, 0);
+        let target = partial_requirements(vec![("blk.0.attn_qkv.weight".into(), dense)], &kinds, 0, crate::shape::QWEN38);
         let with_drafter = partial_drafter_requirements(target.clone(), vec![("mtp.fc_hidden.weight".into(), 16 << 20)]);
         assert!(group.can_pin_model(&target, Some(&vram)).unwrap());
         assert!(!group.can_pin_model(&with_drafter, Some(&vram)).unwrap());

@@ -227,7 +227,7 @@ impl Backend {
     /// [`Backend::prefill_layers_into`] of one layer, its output copied back into the held rows `first..first + steps`.
     pub fn prefill_span_held(&mut self, layer: usize, first: u64, position: u64, steps: u64) -> Result<()> {
         let storage = self.held_rows()?;
-        if layer >= 49 || !(2..=self.prefill_capacity).contains(&steps) || position > 262144 - steps {
+        if layer > self.shape.mtp_layer() || !(2..=self.prefill_capacity).contains(&steps) || position > self.shape.context as u64 - steps {
             return Err("invalid Straydog resident prefill span".into());
         }
         // SAFETY: the held allocation, its range checked natively; the span's own checks as sd_prefill_span's.
@@ -294,7 +294,7 @@ impl Backend {
 
     /// [`Backend::prefill_span_held`] of a loaded chunk, its rows then queued out to host row `row`.
     pub fn rows_overlap_span(&mut self, layer: usize, chunk: u64, row: u64, position: u64, steps: u64) -> Result<()> {
-        if layer >= 49 || !(2..=self.prefill_capacity).contains(&steps) || position > 262144 - steps {
+        if layer > self.shape.mtp_layer() || !(2..=self.prefill_capacity).contains(&steps) || position > self.shape.context as u64 - steps {
             return Err("invalid Straydog resident prefill span".into());
         }
         // SAFETY: as rows_overlap_up; the span's own checks as sd_prefill_span's.

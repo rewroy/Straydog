@@ -109,7 +109,7 @@ impl Backend {
 
     /// The planes of a layer's K/V (each K/V head's keys, then each one's values): a part's two, a whole layer's four.
     pub(super) fn kv_planes(&self, key: &str) -> u64 {
-        if (key.ends_with(":blk.48.") && !self.mtp_parts) || self.parts == 1 { 4 } else { 4 / self.parts }
+        if (key.ends_with(&format!(":blk.{}.", self.shape.mtp_layer())) && !self.mtp_parts) || self.parts == 1 { 4 } else { 4 / self.parts }
     }
 
     /// This device's part of every Qwen3.8 layer (the MTP layer too with `mtp_parts`), of `parts` (sd_qwen_parts): before any
@@ -255,7 +255,7 @@ impl Backend {
         let mut parts = Vec::new();
         for (key, entry) in &self.states {
             let floats = entry.rows * entry.cols;
-            let to = if key.ends_with(":blk.48.") { to.saturating_sub(1) } else { to };
+            let to = if key.ends_with(&format!(":blk.{}.", self.shape.mtp_layer())) { to.saturating_sub(1) } else { to };
             let part = |offset, pitch, width, height| StatePart { key: key.clone(), offset, pitch, width, height, first: 0,
                                                                data: Vec::new(), device: None };
             if key.starts_with("@qsa:") {
@@ -365,7 +365,7 @@ impl Backend {
     /// indexer's rolling history.
     pub fn prefix_sections(&self, device: usize, tokens: u64, history: bool) -> Vec<(u64, u64)> {
         let mut sections = vec![(self.recurrent_tag(device), self.recurrent_bytes())];
-        let kept = if history { self.history_parts(Some("blk.48.")) } else { Vec::new() };
+        let kept = if history { self.history_parts(Some(&format!("blk.{}.", self.shape.mtp_layer()))) } else { Vec::new() };
         sections.extend(self.position_parts(0, tokens, false).iter().chain(&kept)
             .map(|part| (Self::part_tag(device, part), part.width * part.height * 4)));
         sections
@@ -397,7 +397,7 @@ impl Backend {
     /// This device's parts of a prefix of `tokens` positions with no data yet, to be filled by [`fill_parts`](Self::fill_parts): the K/V's and
     /// the indexer's blocks of positions `0..tokens`, and, with `history`, the MTP layer's indexer history.
     pub fn prefix_templates(&self, tokens: u64, history: bool) -> (Vec<StatePart>, Vec<StatePart>) {
-        (self.position_parts(0, tokens, false), if history { self.history_parts(Some("blk.48.")) } else { Vec::new() })
+        (self.position_parts(0, tokens, false), if history { self.history_parts(Some(&format!("blk.{}.", self.shape.mtp_layer()))) } else { Vec::new() })
     }
 
     /// The bytes of this device's recurrent state in a prefix (none on a device that has none).

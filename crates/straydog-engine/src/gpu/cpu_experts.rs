@@ -5,10 +5,11 @@ use straydog_gpu::ffi;
 use crate::formats;
 use super::*;
 
-/// One routed expert: gate and up (640x2560) plus down (2560x640) of the given kinds.
-pub fn expert_bytes(kinds: [u32; 3]) -> u64 {
-    (formats::matrix_bytes(kinds[0], 640, 2560).unwrap_or(0) + formats::matrix_bytes(kinds[1], 640, 2560).unwrap_or(0)
-        + formats::matrix_bytes(kinds[2], 2560, 640).unwrap_or(0)) as u64
+/// One routed expert of a `shape`d model: gate and up (Qwen3.8's 640x2560) plus down (2560x640) of the given kinds.
+pub fn expert_bytes(kinds: [u32; 3], shape: crate::shape::Shape) -> u64 {
+    let (width, hidden) = (shape.expert_width, shape.hidden);
+    (formats::matrix_bytes(kinds[0], width, hidden).unwrap_or(0) + formats::matrix_bytes(kinds[1], width, hidden).unwrap_or(0)
+        + formats::matrix_bytes(kinds[2], hidden, width).unwrap_or(0)) as u64
 }
 
 /// Give the library the IQ grids once per process, before it opens any GPU or CPU engine.

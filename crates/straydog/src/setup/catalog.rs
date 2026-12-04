@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use straydog_engine::arch::deepseek41::serve::CHECKPOINT_BYTES;
 use straydog_engine::arch::served::{HOST_OTHER, HOST_SHARE, RESERVE};
-use straydog_engine::bundle::{self, Asset, Footprint, Id, DEEPSEEK, ISTA, MODEL, UNSLOTH};
+use straydog_engine::bundle::{self, Asset, Footprint, Id, DEEPSEEK, ISTA, MODEL, QWEN4, UNSLOTH};
 use straydog_engine::model::{checkpoint_bytes, partial_slot_bytes, SCARCE_ROW_CACHE, STARTING_KV};
 use straydog_engine::rows::{auto_budget as row_cache_budget, DEFAULT_CACHE_BYTES};
 use straydog_engine::shape::Shape;
@@ -23,12 +23,13 @@ pub const DEFAULT_CONTEXT: u64 = 262_144;
 
 /// The bundles in the order they are offered and recommended from, Unsloth's first (the owner's choice, 2026-11-05):
 /// DeepSeek-V4.1-Flash-1017's UD-IQ1_M (the size of ISTA-DASLab's IQ2_XXS) and UD-IQ2_XXS, then ISTA-DASLab's two; then
-/// Qwen3.8-Flash-Next's, Unsloth's and then ISTA-DASLab's, each from the most exact quantization to the smallest.
-pub const ORDER: [Id; 12] = [
+/// Qwen4-35B-A3B's; then Qwen3.8-Flash-Next's, Unsloth's and then ISTA-DASLab's, each from the most exact quantization to the smallest.
+pub const ORDER: [Id; 13] = [
     Id { model: DEEPSEEK, provider: UNSLOTH, quant: "UD-IQ1_M" },
     Id { model: DEEPSEEK, provider: UNSLOTH, quant: "UD-IQ2_XXS" },
     Id { model: DEEPSEEK, provider: ISTA, quant: "IQ2_XXS" },
     Id { model: DEEPSEEK, provider: ISTA, quant: "IQ2_XS" },
+    Id { model: QWEN4, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
     Id { model: MODEL, provider: UNSLOTH, quant: "UD-IQ3_XXS" },
     Id { model: MODEL, provider: UNSLOTH, quant: "UD-IQ2_XS" },
     Id { model: MODEL, provider: UNSLOTH, quant: "UD-IQ1_M" },
@@ -137,7 +138,8 @@ impl Entry {
             sidecars.push(Sidecar { kind: Extra::Vision, label: "vision encoder", purpose: "image input", file: source.asset.name.clone(),
                                     download: tensors, kept: source.asset.bytes, tree: tree(source.asset.bytes), scratch: tensors });
         }
-        if !id.is_on_demand() {
+        // (Qwen3.8's drafters and projector; Qwen4's MTP layer is in its own GGUF)
+        if id.model == MODEL {
             let source = bundle::drafter_source()?;
             let tensors = source.tensors.iter().map(|tensor| tensor.bytes).sum();
             sidecars.push(Sidecar { kind: Extra::Mtp, label: "MTP drafter", purpose: "faster replies", file: source.asset.name,
@@ -393,6 +395,11 @@ const PARTIAL_BATCH: u64 = 1024;
 /// bytes of the PLE layer's BF16 matrices: from their headers, and the pinned bytes Weights counted for UD-IQ1_S, UD-IQ1_M and
 /// UD-IQ2_XS (3802437120, 4014773760 and 4368668160).
 fn pinned_dense(entry: &Entry) -> u64 {
+    // (Qwen4's UD-Q4_K_XL: what Weights::dense_requirements counted of its 2763501056 dense bytes, its token embeddings and MTP layer
+    // left out)
+    if entry.id.model == QWEN4 {
+        return 2_375_594_496;
+    }
     if entry.id.model == MODEL && entry.id.provider == UNSLOTH {
         let embeddings = if entry.id.quant == "UD-IQ3_XXS" { 521_475_200 } else { 337_715_200 };
         return entry.footprint.dense.saturating_sub(embeddings + 30_720_000);

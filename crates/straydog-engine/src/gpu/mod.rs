@@ -911,11 +911,12 @@ impl Backend {
                 plan.push(("@ple:blk.1.".into(), 10, self.width() as u64, false));
             }
             // (a part's: its heads' recurrence and convolution, its K/V head's planes)
-            let parts = if layer < 48 || self.mtp_parts { self.parts } else { 1 };
-            if layer % 4 != 3 && layer < 48 {
-                plan.push((format!("@delta:blk.{layer}."), 48 * 128 / parts, 128, false));
+            let parts = if layer < self.shape.mtp_layer() || self.mtp_parts { self.parts } else { 1 };
+            if !self.shape.is_attention(layer) {
+                let head = crate::shape::DELTA_HEAD as u64;
+                plan.push((format!("@delta:blk.{layer}."), self.shape.delta_value_heads as u64 * head / parts, head, false));
                 if self.batch_capacity == 256 {
-                    plan.push((format!("@conv:blk.{layer}."), 4, self.width() as u64 / parts, false));
+                    plan.push((format!("@conv:blk.{layer}."), 4, self.shape.delta_channels() as u64 / parts, false));
                 }
             } else {
                 plan.push((format!("@qsa:blk.{layer}."), context * 4 / parts, kv_row_floats(), host_attention));
@@ -923,7 +924,7 @@ impl Backend {
             }
         }
         // (the MTP layer's device: with the layers in parts it runs the first layer too)
-        if self.keeps_mtp_rows && self.batch_capacity == 256 && layers.contains(&48) && (self.parts == 2 || !layers.contains(&0)) {
+        if self.keeps_mtp_rows && self.batch_capacity == 256 && layers.contains(&self.shape.mtp_layer()) && (self.parts == 2 || !layers.contains(&0)) {
             // A batch's rows after the row before it, and the embeddings of the tokens they pair with.
             plan.push(("@mtp:rows".into(), context.min(prefill) + 1, self.width() as u64, false));
             plan.push(("@mtp:embeddings".into(), context.min(prefill), self.hidden() as u64, false));
@@ -982,8 +983,9 @@ impl Backend {
     /// The MTP layer's K/V and indexer, planned before the placement dropped the drafter: no plan
     /// reads them, and the sequence's copies and a growing K/V would go on carrying them.
     pub fn drop_mtp_layer_state(&mut self) -> Result<()> {
-        self.pending_host.retain(|(key, ..)| key != "@qsa:blk.48.");
-        for key in ["@qsa:blk.48.", "@indexer:blk.48."] {
+        let (qsa, indexer) = (format!("@qsa:blk.{}.", self.shape.mtp_layer()), format!("@indexer:blk.{}.", self.shape.mtp_layer()));
+        self.pending_host.retain(|(key, ..)| *key != qsa);
+        for key in [qsa.as_str(), indexer.as_str()] {
             if let Some(entry) = self.states.shift_remove(key) {
                 self.cache.remove(key);
                 // SAFETY: an allocation of this device that nothing has been given yet.
