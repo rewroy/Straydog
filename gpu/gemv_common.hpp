@@ -1331,13 +1331,13 @@ __device__ __forceinline__ GemvQ8Input gemv_q8_stage_list(const FixedGemv& list,
     const Matrix& first = list.items[0].matrix;
     const size_t cols = first.cols, groups = cols / 32, stride = gemv_q8_vector_words(cols, kind);
     float* xd = reinterpret_cast<float*>(gemv_lds + gemv_q8_value_words(cols, kind));
-    #pragma unroll
-    for (int v = 0; v < V; ++v) {
-        uint32_t* values = gemv_lds + v * stride;
+    // (the vectors' groups shared out over the block's threads together: a vector's 64 groups (2048 columns) left three
+    // quarters of the threads idle and its vectors one after another)
+    for (size_t at = threadIdx.x; at < V * groups; at += blockDim.x) {
+        const size_t v = at / groups, group = at % groups;
         float* scales = xd + v * stride;
-        const float* from = input + first.input_offset + v * list.input_stride;
-        for (size_t group = threadIdx.x; group < groups; group += blockDim.x)
-            gemv_q8_group(from + group * 32, values + gemv_q8_group_word<kind>(group), scales + group, scales + groups + group);
+        gemv_q8_group(input + first.input_offset + v * list.input_stride + group * 32, gemv_lds + v * stride + gemv_q8_group_word<kind>(group),
+                      scales + group, scales + groups + group);
     }
     __syncthreads();
     return {gemv_lds, xd, xd + groups, stride};
