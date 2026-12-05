@@ -2,11 +2,11 @@ use std::ffi::{c_int, c_void};
 
 use straydog_gpu::ffi;
 
-use crate::dflash2::{HIDDEN, LAYERS, SELECTOR_RANK, SLIDING_WINDOW, TARGET_FEATURE_DIM};
+use crate::dflash2::{LAYERS, SELECTOR_RANK, SLIDING_WINDOW};
 
 use super::{check, top_pairs, Backend, Operand, Result, VERIFY_MAX, VOCABULARY};
 
-/// All 79 GPU-resident operands of a Qwen3.8 DFlash2 drafter (4 global + 5 * 15 per layer).
+/// All 79 GPU-resident operands of a DFlash2 drafter (4 global + 5 * 15 per layer).
 /// Ordered to match `dflash2_create`:
 /// `[0..4]`: `fc`, `hidden_norm`, `norm`, `hidden_proj`
 /// For each layer `l in 0..5`, at `4 + l * 15`:
@@ -15,7 +15,7 @@ use super::{check, top_pairs, Backend, Operand, Result, VERIFY_MAX, VOCABULARY};
 pub const DFLASH2_GPU_OPERANDS: usize = 4 + LAYERS * 15;
 
 /// Copy tapped target-layer features between two GPUs (`prefill = false`: F32 verify tap;
-/// `prefill = true`: FP16 prefill tap). `slot_mask` is a 5-bit mask over target layers `[5, 15, 25, 35, 45]`.
+/// `prefill = true`: FP16 prefill tap). `slot_mask` is a 5-bit mask over the drafter's five target layers.
 pub fn dflash2_copy_tap(
     dst: &Backend,
     src: &Backend,
@@ -76,6 +76,8 @@ impl Backend {
             ));
         }
         let (ptrs, kinds) = self.operands(operands)?;
+        // (`fc` maps the target features to the drafter's hidden width: its rows and columns give both)
+        let dims = (operands[0].rows as usize, operands[0].cols as usize);
         let mut layers = [ffi::sd_dflash2_layer {
             attn_norm: std::ptr::null(),
             attn_base: std::ptr::null(),
@@ -146,7 +148,13 @@ impl Backend {
         } else {
             check(unsafe { ffi::sd_dflash2_create_part(self.handle, &weights, parts as u64, part as u64) })?;
         }
+        self.dflash2_dims = Some(dims);
         Ok(())
+    }
+
+    /// The created drafter's hidden width and target feature width.
+    fn dflash2_dims(&self) -> Result<(usize, usize)> {
+        self.dflash2_dims.ok_or_else(|| "Straydog DFlash2 is not created on this GPU".into())
     }
 
     /// Reset the DFlash2 sliding KV ring to empty starting at `floor_pos`.
@@ -184,23 +192,24 @@ impl Backend {
         Ok(())
     }
 
-    /// Ingest `rows` (`1..=2048`) target features from host F32 memory (`rows * 12800` floats).
+    /// Ingest `rows` (`1..=2048`) target features from host F32 memory (`rows` times the feature width).
     pub fn dflash2_ingest_host(&self, tap: &[f32], base_pos: u64, rows: usize) -> Result<()> {
         if rows == 0 {
             return Ok(());
         }
-        if rows > SLIDING_WINDOW || tap.len() != rows * TARGET_FEATURE_DIM {
+        let (_, features) = self.dflash2_dims()?;
+        if rows > SLIDING_WINDOW || tap.len() != rows * features {
             return Err("invalid Straydog DFlash2 host tap ingest".into());
         }
-        // SAFETY: live device handle; `tap` holds `rows * 12800` finite f32 values.
+        // SAFETY: live device handle; `tap` holds `rows * features` finite f32 values.
         check(unsafe {
             ffi::sd_dflash2_ingest(self.handle, 2, tap.as_ptr().cast(), base_pos, rows as u64)
         })?;
         Ok(())
     }
 
-    /// Run one DFlash2 block-diffusion draft pass over `noise_embeddings` (`block_size * 2560` F32)
-    /// at `start_pos`. Returns `(hidden_proj [(block_size - 1) * 256], optional_normed_hidden [(block_size - 1) * 2560])`
+    /// Run one DFlash2 block-diffusion draft pass over `noise_embeddings` (`block_size` times the hidden width, F32)
+    /// at `start_pos`. Returns `(hidden_proj [(block_size - 1) * 256], optional_normed_hidden [(block_size - 1) * hidden])`
     /// and retains the trailing `block_size - 1` normalized hidden vectors on device for [`Backend::dflash2_head`].
     pub fn dflash2_draft(
         &self,
@@ -209,12 +218,13 @@ impl Backend {
         noise_embeddings: &[f32],
         return_hidden: bool,
     ) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
-        if !(2..=VERIFY_MAX).contains(&block_size) || noise_embeddings.len() != block_size * HIDDEN {
+        let (hidden_width, _) = self.dflash2_dims()?;
+        if !(2..=VERIFY_MAX).contains(&block_size) || noise_embeddings.len() != block_size * hidden_width {
             return Err("invalid Straydog DFlash2 draft inputs".into());
         }
         let gamma = block_size - 1;
         let mut h_proj = vec![0.0f32; gamma * SELECTOR_RANK];
-        let mut hidden = return_hidden.then(|| vec![0.0f32; gamma * HIDDEN]);
+        let mut hidden = return_hidden.then(|| vec![0.0f32; gamma * hidden_width]);
         let hidden_ptr = hidden.as_mut().map_or(std::ptr::null_mut(), Vec::as_mut_ptr);
         // SAFETY: sized output buffers and live device handle.
         check(unsafe {
@@ -239,7 +249,8 @@ impl Backend {
         block_size: usize,
         noise_embeddings: &[f32],
     ) -> Result<()> {
-        if !(2..=VERIFY_MAX).contains(&block_size) || noise_embeddings.len() != block_size * HIDDEN {
+        let (hidden_width, _) = self.dflash2_dims()?;
+        if !(2..=VERIFY_MAX).contains(&block_size) || noise_embeddings.len() != block_size * hidden_width {
             return Err("invalid Straydog DFlash2 draft inputs".into());
         }
         // SAFETY: live device handle; null outputs skip host download and retain h_proj on device.
@@ -291,7 +302,8 @@ impl Backend {
         split: Option<(u64, *mut c_void)>,
         fetch_h_proj: bool,
     ) -> Result<(Vec<Vec<(f32, u32)>>, Option<Vec<f32>>)> {
-        if !(1..VERIFY_MAX).contains(&rows) || !(1..=64).contains(&top) || head_operand.cols != HIDDEN as u64 {
+        let (hidden_width, _) = self.dflash2_dims()?;
+        if !(1..VERIFY_MAX).contains(&rows) || !(1..=64).contains(&top) || head_operand.cols != hidden_width as u64 {
             return Err("invalid Straydog DFlash2 head request".into());
         }
         let vocabulary = head_operand.rows;

@@ -715,6 +715,25 @@ inline void abort_flag_release(AbortFlag* flag) {
 }
 // Device::flags[5]: deferred prefill spans' non-finite check (sd_prefill_defer, sd_prefill_settle).
 constexpr size_t prefill_deferred_flag = 5;
+// A DFlash2 drafter's shape (dflash2.hpp), by its target model: Qwen3.8-Flash-Next's (incoai's) and Qwen4-35B-A3B's (RadixArk's).
+// The drafter's hidden width is its target's; its features are the target's completed outputs of five layers, each the mean of
+// the four HyperConnection streams.
+struct DFlash2Shape {
+    size_t hidden, inter, q_heads, kv_heads;
+    size_t tp_inter0;   // the first GPU's share of the MLP rows when two GPUs split the drafter (a multiple of 512)
+    bool causal;        // a block's rows attend only to those before them (Qwen4's) or to the whole block (Qwen3.8's)
+    int rope;           // the RoPE table: 0 theta 1e4 (Qwen3.8's), 1 theta 1e7 (Qwen4's)
+    size_t layers[5];   // the target layers whose completed outputs are the features, in order
+    size_t feat() const { return 5 * hidden; }
+    size_t groups() const { return hidden / 16; }
+    size_t conv_proj() const { return 4 * groups(); }
+};
+inline constexpr DFlash2Shape dflash2_qwen38{2560, 7680, 32, 8, 4096, false, 0, {5, 15, 25, 35, 45}};
+inline constexpr DFlash2Shape dflash2_qwen4{2048, 6144, 16, 2, 3072, true, 1, {19, 23, 27, 31, 35}};
+// The drafter of a Qwen model (Qwen38::id, Qwen4::id), or none.
+inline const DFlash2Shape* dflash2_shape_of(int qwen_model) {
+    return qwen_model == Qwen38::id ? &dflash2_qwen38 : qwen_model == Qwen4::id ? &dflash2_qwen4 : nullptr;
+}
 struct DFlash2LayerState {
     const float* attn_norm = nullptr;
     const float* attn_base = nullptr;
@@ -741,7 +760,7 @@ struct DFlash2State {
     __half* k_ring = nullptr;
     __half* v_ring = nullptr;
     float* scratch = nullptr;
-    float* draft_hidden = nullptr;   // scratch + 2560 (trailing gamma rows of norm(hidden))
+    float* draft_hidden = nullptr;   // scratch + hidden (trailing gamma rows of norm(hidden))
     float* draft_h_proj = nullptr;   // scratch offset holding trailing gamma rows of hidden_proj
     size_t ring_begin = 0;
     size_t ring_end = 0;
@@ -751,6 +770,7 @@ struct DFlash2State {
     size_t q_heads = 32;
     size_t kv_heads = 8;
     size_t inter = 7680;
+    const DFlash2Shape* shape = &dflash2_qwen38;
 };
 struct Device {
     int ordinal;
@@ -997,10 +1017,13 @@ struct Device {
     // A span's DeltaNet replay list (verify_span.hpp's GdnReplay entries) by (begin, end): its host bytes and its device copy.
     std::map<std::pair<size_t,size_t>,std::pair<std::vector<uint8_t>,void*>> gdn_replays;
     std::map<std::pair<size_t,size_t>,std::pair<std::vector<uint8_t>,void*>> gdn_replays_alt;   // the other window's (sd_set_window)
-    // Qwen3.8 DFlash2 block-diffusion drafter state and target-layer taps (gpu/dflash2.hpp).
+    // The DFlash2 block-diffusion drafter's state and its target-layer taps (gpu/dflash2.hpp): the drafter's shape and the layers
+    // tapped (set by sd_dflash2_enable_tap, from the target model).
     std::unique_ptr<DFlash2State> dflash2;
-    float* dflash_tap = nullptr;          // verify_max * 5 * 2560 F32
-    __half* dflash_prefill_tap = nullptr; // dflash_prefill_cap * 5 * 2560 FP16
+    const DFlash2Shape* dflash_shape = nullptr;
+    size_t dflash_layers[5]{};
+    float* dflash_tap = nullptr;          // verify_max * 5 * hidden F32
+    __half* dflash_prefill_tap = nullptr; // dflash_prefill_cap * 5 * hidden FP16
     size_t dflash_prefill_cap = 0;
     size_t dflash_tap_begin = 0;
     size_t dflash_tap_count = 0;
@@ -1633,24 +1656,21 @@ inline unsigned checked_dim(uint64_t count, uint64_t limit = 65535) {
     if (!count || count > limit) throw std::runtime_error("a Straydog op's launch is out of range");
     return unsigned(count);
 }
-inline int dflash2_tap_slot(size_t layer) {
-    switch (layer) {
-        case 5: return 0;
-        case 15: return 1;
-        case 25: return 2;
-        case 35: return 3;
-        case 45: return 4;
-        default: return -1;
-    }
+// The feature slot of a target layer's tap on this device (its drafter's layers, sd_dflash2_enable_tap), or -1.
+inline int dflash2_tap_slot(const Device& d, size_t layer) {
+    if (!d.dflash_shape) return -1;
+    for (int slot = 0; slot < 5; ++slot)
+        if (d.dflash_layers[slot] == layer) return slot;
+    return -1;
 }
 void dflash2_tap_verify(Device& d, size_t layer, const float* hidden, size_t first_row, size_t rows);
 void dflash2_tap_prefill(Device& d, size_t layer, const float* hidden, size_t position, size_t first_row, size_t rows);
-// The DFlash2 drafter (dflash2.hpp) is Qwen3.8-Flash-Next's: another model's layers tap nothing.
+// The DFlash2 drafters (dflash2.hpp) are Qwen3.8-Flash-Next's and Qwen4-35B-A3B's: another model's layers tap nothing.
 template<class M> void dflash2_tap_verify(Device& d, size_t layer, const float* hidden, size_t first_row, size_t rows) {
-    if constexpr (std::is_same_v<M, Qwen38>) dflash2_tap_verify(d, layer, hidden, first_row, rows);
+    if constexpr (std::is_same_v<M, Qwen38> || std::is_same_v<M, Qwen4>) dflash2_tap_verify(d, layer, hidden, first_row, rows);
 }
 template<class M> void dflash2_tap_prefill(Device& d, size_t layer, const float* hidden, size_t position, size_t first_row, size_t rows) {
-    if constexpr (std::is_same_v<M, Qwen38>) dflash2_tap_prefill(d, layer, hidden, position, first_row, rows);
+    if constexpr (std::is_same_v<M, Qwen38> || std::is_same_v<M, Qwen4>) dflash2_tap_prefill(d, layer, hidden, position, first_row, rows);
 }
 #if defined(__HIPCC__)
 // RDNA4 vector types of the expert GEMM (moe_gemm.hpp, compiled in moe.cu) that the attention kernels (sparse_attention_compute.hpp,

@@ -374,20 +374,22 @@ impl Weights {
         let mut drafter_asset: Option<(Asset, bool)> = None;
         if let Some(target) = drafter {
             let target = absolute_directory(target)?;
-            let dflash_file = if target.is_file()
-                && target.file_name().and_then(|n| n.to_str()) == Some(crate::dflash2::FILE_NAME)
+            // (the DFlash2 drafter of the bundle's model, a file of that name or in that directory)
+            let dflash = crate::dflash2::for_model(id.model);
+            let dflash_file = dflash.and_then(|dflash| if target.is_file()
+                && target.file_name().and_then(|n| n.to_str()) == Some(dflash.file_name)
             {
-                Some(target.clone())
+                Some((target.clone(), dflash))
             } else {
-                let candidate = target.join(crate::dflash2::FILE_NAME);
-                candidate.is_file().then_some(candidate)
-            };
-            if let Some(dflash_path) = dflash_file {
-                let bytes = crate::dflash2::PINNED_GGUF_BYTES
+                let candidate = target.join(dflash.file_name);
+                candidate.is_file().then_some((candidate, dflash))
+            });
+            if let Some((dflash_path, dflash)) = dflash_file {
+                let bytes = dflash.pinned_gguf_bytes
                     .ok_or_else(|| error("Straydog DFlash2 GGUF size is not pinned"))?;
-                let sha256 = crate::dflash2::PINNED_GGUF_SHA256
+                let sha256 = dflash.pinned_gguf_sha256
                     .ok_or_else(|| error("Straydog DFlash2 GGUF digest is not pinned"))?;
-                let asset = Asset { name: crate::dflash2::FILE_NAME.into(), bytes, sha256: sha256.into() };
+                let asset = Asset { name: dflash.file_name.into(), bytes, sha256: sha256.into() };
                 let dir = dflash_path.parent().ok_or_else(|| error("Straydog DFlash2 path has no parent"))?;
                 opened.extend(open_pinned(dir, std::slice::from_ref(&asset), "drafter", progress)?);
                 paths.push(dflash_path);
@@ -646,7 +648,10 @@ impl Weights {
                    header: straydog_gguf::ModelHeader, is_dflash2: bool) -> Result<(), String> {
         let names: HashSet<String> = header.tensors.iter().map(|tensor| tensor.name.clone()).collect();
         if is_dflash2 {
-            crate::dflash2::validate_header(&header)?;
+            let drafter = crate::dflash2::validate_header(&header)?;
+            if drafter.model != self.shape.model {
+                return Err(format!("Straydog DFlash2 drafter {} is {}'s, not {}'s", pin.name, drafter.model, self.shape.model));
+            }
         } else {
             let expected: HashSet<String> = DRAFTER_TENSORS.iter().map(|name| name.to_string()).collect();
             if header.shard_count != 1 || header.architecture != "qwen4exp" || names != expected {

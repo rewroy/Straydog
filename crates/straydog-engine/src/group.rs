@@ -1259,13 +1259,15 @@ impl Group {
         Ok(true)
     }
 
-    /// Bitmask over the 5 DFlash2 target tap layers `[5, 15, 25, 35, 45]` owned by device `index`.
+    /// Bitmask over the drafter's 5 DFlash2 target tap layers (Qwen3.8's `[5, 15, 25, 35, 45]`, Qwen4's `[19, 23, 27, 31, 35]`)
+    /// owned by device `index`.
     fn dflash2_slot_mask(&self, index: usize) -> u32 {
         if self.parts || self.backends.len() == 1 {
             return 0x1f;
         }
+        let layers = crate::dflash2::for_model(self.shape.model).map_or(crate::dflash2::TARGET_LAYERS, |drafter| drafter.target_layers);
         let mut mask = 0u32;
-        for (slot, &layer) in crate::dflash2::TARGET_LAYERS.iter().enumerate() {
+        for (slot, &layer) in layers.iter().enumerate() {
             if self.owner(layer) == index {
                 mask |= 1u32 << slot;
             }

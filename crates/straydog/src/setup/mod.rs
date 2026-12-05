@@ -119,7 +119,7 @@ impl Provision for Pinned {
             println!("verified {}", path.display());
         }
         if entry.sidecar(Extra::Dflash).is_some_and(|df| extras.contains(&Extra::Dflash) && (!offline || place.drafter.join(&df.file).is_file())) {
-            let path = straydog_provision::fetch_dflash(&place.drafter, false, progress)?;
+            let path = straydog_provision::fetch_dflash(&place.drafter, entry.id.model, false, progress)?;
             println!("verified {}", path.display());
         }
         if extras.contains(&Extra::Vision) {

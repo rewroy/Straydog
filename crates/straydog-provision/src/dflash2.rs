@@ -1,7 +1,7 @@
-//! Qwen3.8-Flash-Next DFlash2 block-diffusion drafter provisioning and deterministic
-//! BF16 safetensors -> Q8_0 GGUF conversion.
+//! DFlash2 block-diffusion drafter provisioning (Qwen3.8-Flash-Next's and Qwen4-35B-A3B's) and
+//! deterministic BF16 safetensors -> Q8_0 GGUF conversion.
 //!
-//! Fetches `incoai/Qwen3.8-Flash-Next-DFlash2` (`Apache-2.0`) pinned by commit revision
+//! Fetches the drafter's source (`straydog_engine::dflash2::Drafter`) pinned by commit revision
 //! and SHA-256, quantizes all linear weights (5 layers + `fc` + `kernel_projection` +
 //! `hidden_projection`) to Q8_0 using `straydog_engine::formats::quantize_q8_0`, widens
 //! Qwen3 RMSNorm weights (no `+1` offset) and `base_kernel` to F32, and preserves the two
@@ -15,11 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use memmap2::Mmap;
 use straydog_engine::bundle::Asset;
-use straydog_engine::dflash2::{
-    self, TensorRole, ARCHITECTURE, DRAFTER_KIND, FILE_NAME, GGML_BF16, GGML_F32, GGML_Q8_0,
-    PINNED_GGUF_BYTES, PINNED_GGUF_SHA256, SOURCE_REPO, SOURCE_REVISION, SOURCE_WEIGHTS_BYTES,
-    SOURCE_WEIGHTS_FILE, SOURCE_WEIGHTS_SHA256,
-};
+use straydog_engine::dflash2::{self, Drafter, TensorRole, DRAFTER_KIND, GGML_BF16, GGML_F32, GGML_Q8_0, SOURCE_WEIGHTS_FILE};
 use straydog_engine::formats;
 
 use crate::mtp::{source_tensors, write_gguf, Entry};
@@ -100,13 +96,13 @@ fn widen_to_f32(data: &[u8], is_f32: bool) -> Vec<u8> {
     out
 }
 
-/// Convert an authenticated DFlash2 BF16 `model.safetensors` into a deterministic Q8_0 GGUF.
-pub fn convert(source: &Path, target: &Path, revision: &str, progress: &(dyn Fn(u64, u64) + Sync)) -> io::Result<()> {
+/// Convert an authenticated DFlash2 BF16 `model.safetensors` of `drafter` into a deterministic Q8_0 GGUF.
+pub fn convert(drafter: &Drafter, source: &Path, target: &Path, progress: &(dyn Fn(u64, u64) + Sync)) -> io::Result<()> {
     let file = File::open(source).map_err(at(source))?;
     // SAFETY: mapped read-only for the duration of conversion.
     let map = unsafe { Mmap::map(&file) }.map_err(at(source))?;
     let tensors = source_tensors(&map, true)?;
-    let specs = dflash2::tensor_specs();
+    let specs = dflash2::tensor_specs(drafter);
     let mut total_quant_elements = 0u64;
     for spec in &specs {
         let tensor = tensors.get(&spec.source_name)
@@ -160,22 +156,23 @@ pub fn convert(source: &Path, target: &Path, revision: &str, progress: &(dyn Fn(
         entries.push(Entry { name: &spec.gguf_name, dims, kind, data });
     }
     let metadata = [
-        ("general.architecture", ARCHITECTURE),
+        ("general.architecture", drafter.architecture),
         ("straydog.drafter", DRAFTER_KIND),
-        ("straydog.drafter.source_revision", revision),
+        ("straydog.drafter.source_revision", drafter.source_revision),
     ];
     write_gguf(target, &metadata, &entries)
 }
 
-/// Download (resuming) and authenticate `incoai/Qwen3.8-Flash-Next-DFlash2` into `root`,
-/// convert to `Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf`, and verify the result.
-pub fn fetch(root: &Path, keep_source: bool, progress: Progress) -> io::Result<PathBuf> {
+/// Download (resuming) and authenticate `drafter`'s source into `root`, convert it to its
+/// `file_name`, and verify the result.
+pub fn fetch(drafter: &Drafter, root: &Path, keep_source: bool, progress: Progress) -> io::Result<PathBuf> {
     fs::create_dir_all(root).map_err(at(root))?;
-    let target = root.join(FILE_NAME);
+    let file_name = drafter.file_name;
+    let target = root.join(file_name);
     if target.is_file() {
-        if let (Some(bytes), Some(sha256)) = (PINNED_GGUF_BYTES, PINNED_GGUF_SHA256) {
-            let asset = Asset { name: FILE_NAME.into(), bytes, sha256: sha256.into() };
-            let label = format!("authenticating {FILE_NAME}");
+        if let (Some(bytes), Some(sha256)) = (drafter.pinned_gguf_bytes, drafter.pinned_gguf_sha256) {
+            let asset = Asset { name: file_name.into(), bytes, sha256: sha256.into() };
+            let label = format!("authenticating {file_name}");
             match assets::verify_file(&target, &asset, &label, progress) {
                 Ok(()) => return Ok(target),
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => {
@@ -188,19 +185,19 @@ pub fn fetch(root: &Path, keep_source: bool, progress: Progress) -> io::Result<P
     let source = root.join(SOURCE_WEIGHTS_FILE);
     let source_asset = Asset {
         name: SOURCE_WEIGHTS_FILE.into(),
-        bytes: SOURCE_WEIGHTS_BYTES,
-        sha256: SOURCE_WEIGHTS_SHA256.into(),
+        bytes: drafter.source_weights_bytes,
+        sha256: drafter.source_weights_sha256.into(),
     };
-    let url = format!("https://huggingface.co/{SOURCE_REPO}/resolve/{SOURCE_REVISION}/{SOURCE_WEIGHTS_FILE}");
+    let url = format!("https://huggingface.co/{}/resolve/{}/{SOURCE_WEIGHTS_FILE}", drafter.source_repo, drafter.source_revision);
     let agent = http::agent(assets::TIMEOUT);
     assets::fetch_with(&agent, root, &[(source_asset, url)], false, true, progress)?;
 
     let stage = "building DFlash2 drafter (Q8_0)";
-    convert(&source, &target, SOURCE_REVISION, &|done, total| progress(stage, done, total))?;
+    convert(drafter, &source, &target, &|done, total| progress(stage, done, total))?;
 
-    if let (Some(bytes), Some(sha256)) = (PINNED_GGUF_BYTES, PINNED_GGUF_SHA256) {
-        let asset = Asset { name: FILE_NAME.into(), bytes, sha256: sha256.into() };
-        let label = format!("authenticating {FILE_NAME}");
+    if let (Some(bytes), Some(sha256)) = (drafter.pinned_gguf_bytes, drafter.pinned_gguf_sha256) {
+        let asset = Asset { name: file_name.into(), bytes, sha256: sha256.into() };
+        let label = format!("authenticating {file_name}");
         assets::verify_file(&target, &asset, &label, progress)?;
     }
     if !keep_source {

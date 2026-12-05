@@ -284,8 +284,8 @@ pub fn check_model(settings: &Settings) -> Result<String, String> {
     } else {
         let pins = bundle::bundle(settings.bundle)?;
         // (a drafter of a file of its own: DFlash2's, or Qwen3.8's MTP layer; a GGUF holding its MTP layer has none)
-        let drafter = settings.model_draft.as_ref().and_then(|directory| match straydog_engine::dflash2::file_in(directory) {
-            Some(df) => Some((df, straydog_engine::dflash2::asset())),
+        let drafter = settings.model_draft.as_ref().and_then(|directory| match straydog_engine::dflash2::find_in(directory) {
+            Some((df, drafter)) => Some((df, drafter.asset())),
             None => pins.drafter.clone().map(|pin| (directory.join(&pin.name), pin)),
         });
         (pins.resources, drafter)

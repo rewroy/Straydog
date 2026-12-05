@@ -287,6 +287,8 @@ pub struct Backend {
     /// The pool could not come back after giving up its VRAM.
     slots_absent: bool,
     slot_margin: u64,
+    /// The DFlash2 drafter's hidden width and target feature width, once it is created here (Qwen3.8's 2560 and 12800, Qwen4's 2048 and 10240).
+    dflash2_dims: Option<(usize, usize)>,
     /// A prompt batch's experts are CUDA's grouped FP16 and INT8 ones (configure_gemm): its workspace rows are MOE_GROUPED_ROW.
     grouped_prompt: std::sync::atomic::AtomicBool,
     slot_size: u64,
@@ -393,6 +395,7 @@ impl Backend {
             slot_mirror: true,
             slots_absent: false,
             slot_margin: 0,
+            dflash2_dims: None,
             grouped_prompt: std::sync::atomic::AtomicBool::new(false),
             long_prefill: None,
             layer_prefill_pool: None,
@@ -438,6 +441,7 @@ impl Backend {
             slot_mirror: true,
             slots_absent: false,
             slot_margin: 0,
+            dflash2_dims: None,
             grouped_prompt: std::sync::atomic::AtomicBool::new(false),
             long_prefill: None,
             layer_prefill_pool: None,
