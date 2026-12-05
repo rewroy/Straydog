@@ -78,6 +78,8 @@ const DRAFT_CUT: f32 = 0.6;
 /// 0.35 (each prompt faster, +3.3% to +8.0%). Drawn drafts keep [`DRAWN_DRAFT_CUT`]: the model card's sampling took 210.9 tok/s at 0.3
 /// against 207.1 at 0.15.
 const QWEN4_DRAFT_CUT: f32 = 0.35;
+/// Qwen4-35B-A3B draft vocabulary rows (first 32768 + up to 16384 in-context extras: 3x less head read per draft).
+const QWEN4_DRAFT_ROWS: u64 = 32_768;
 /// [`DRAFT_CUT`] of a partially resident model: its pass costs 17 ms with a second row at 23, nearly all of it the row's CPU experts,
 /// so a draft pays from about 0.35. At 0.3 (IQ2_XS, 12 GiB) a token took 13.9 ms, against 14.3 at 0.6.
 const PARTIAL_DRAFT_CUT: f32 = 0.3;
@@ -929,7 +931,12 @@ fn projection_of<'a>(weights: &'a Weights, name: &str) -> Result<Operand<'a>> {
 fn q8_projection_of<'a>(weights: &'a Weights, name: &str) -> Result<Operand<'a>> {
     let operand = projection_of(weights, name)?;
     let float = matches!(operand.kind, 0 | 1 | 30);
-    if !(crate::weights::hc_quantized(name) || crate::weights::drafter_quantized(weights.shape, name) && float) || !operand.cols.is_multiple_of(32) {
+    // On Qwen4, quantizing float indexer projections (indexer.q_proj / indexer.k_proj) to Q8_0 keeps all 5 QSA projections
+    // uniform Q8_0 so they run on the fast gemv_q8_kind<8> path instead of falling back to gemv_q8_mixed.
+    let qwen4_indexer = float && weights.shape.model == crate::bundle::QWEN4
+        && (name.ends_with(".indexer.q_proj.weight") || name.ends_with(".indexer.k_proj.weight"))
+        && std::env::var("STRAYDOG_INDEXER_Q8").map_or(true, |v| v != "0");
+    if !(crate::weights::hc_quantized(name) || qwen4_indexer || crate::weights::drafter_quantized(weights.shape, name) && float) || !operand.cols.is_multiple_of(32) {
         return Ok(operand);
     }
     let Data::Bytes(bytes) = operand.data else { return Ok(operand) };
@@ -1925,10 +1932,11 @@ impl Model {
             crate::host::commit_note("banks planned");
             // A draft's vocabulary (DRAFT_ROWS) on CUDA as well: the head's split across the two GPUs is the same, and it takes its rows' room
             // before the slots take the rest (34 MB: 17 slots of 17855).
+            let draft_rows = model.draft_rows();
             if drafting && model.weights.drafter && cfg!(feature = "cuda") {
-                model.draft_vocabulary = model.group.draft_vocabulary(&head, DRAFT_ROWS, &[], true)?;
+                model.draft_vocabulary = model.group.draft_vocabulary(&head, draft_rows, &[], true)?;
             } else if dflash2_requested && model.weights.dflash2 {
-                model.draft_vocabulary = model.group.draft_vocabulary_dflash2(&head, DRAFT_ROWS, &[], true)?;
+                model.draft_vocabulary = model.group.draft_vocabulary_dflash2(&head, draft_rows, &[], true)?;
             }
             let slots = model.group.create_expert_slots()?;
             if model.group.backends.len() == 2 {
@@ -1947,10 +1955,11 @@ impl Model {
             two_drafts = cfg!(feature = "hip") && slots as f64 >= TWO_DRAFTS_START * experts as f64;
             crate::host::commit_note("expert slots");
         }
+        let draft_rows = model.draft_rows();
         if drafting && model.resident && model.weights.drafter {
-            model.draft_vocabulary = model.group.draft_vocabulary(&head, DRAFT_ROWS, &[], true)?;
+            model.draft_vocabulary = model.group.draft_vocabulary(&head, draft_rows, &[], true)?;
         } else if dflash2_requested && model.resident && model.weights.dflash2 {
-            model.draft_vocabulary = model.group.draft_vocabulary_dflash2(&head, DRAFT_ROWS, &[], true)?;
+            model.draft_vocabulary = model.group.draft_vocabulary_dflash2(&head, draft_rows, &[], true)?;
         }
         // The K/V stages take the VRAM left after the decoder, any expert slots and a draft's vocabulary.
         model.group.grow_kv_stages(context64)?;

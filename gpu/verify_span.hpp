@@ -487,12 +487,10 @@ float* verify_span_queue(Device& d, size_t begin, size_t end, size_t position, s
             run_graph(d, "verify-span", dependencies.data(), dependencies.size(), (begin * 64 + end) * 8 + steps, submit);
         });
     } else if (d.decoder.find(begin)->second.parts == 2) {
-        // Layers in parts run as graphs of a few layers: the host submits a graph's ~20 nodes a layer at ~1 us each, and both
-        // devices start the span at once (qwen_parts.hpp), so a 47-layer graph had the device catch up with its submission at
-        // the second layer and wait there 0.6-0.8 ms. The first graph is two layers, the device's start; the host submits the
-        // rest while it runs.
+        // Layers in parts run as graphs of a few layers: the first graph is two layers (the device's start), and the rest
+        // run in 20-layer chunks so direct_replay pays minimal graph-boundary overhead while keeping the host ahead of the GPU.
         for (size_t first = begin; first < end;) {
-            const size_t last = std::min(end, first + (first == begin ? 2 : 6));
+            const size_t last = std::min(end, first + (first == begin ? 2 : 20));
             std::vector<void*> chunk;
             for (size_t layer = first; layer < last; ++layer) {
                 const auto& plan = d.decoder.find(layer)->second;
@@ -906,6 +904,122 @@ void row_top(Device& d, const float* values, size_t rows, size_t count, size_t s
     row_top_chunks<<<dim3(argmax_chunks, unsigned(rows)), 256, 0, d.stream>>>(values, count, stride, top, scratch, indices);
     row_top_finish<<<unsigned(rows), 256, 0, d.stream>>>(scratch, indices, top, result);
 }
+// Single-block fused argmax + exp-sum for reduced draft heads (<= 65536 rows: eliminates 2-pass launch & inter-kernel gap).
+__global__ void __launch_bounds__(1024) draft_argmax_exp_single(const float* row, size_t count, float* out, bool for_peer) { SD_KERNEL_ACQUIRE;
+    const unsigned t = threadIdx.x, lane = t & 31u, wave = t >> 5;
+    float best = -INFINITY; uint32_t index = UINT32_MAX;
+    for (size_t i = t; i < count; i += 1024) {
+        const float v = row[i];
+        if (v > best || (v == best && uint32_t(i) < index)) { best = v; index = uint32_t(i); }
+    }
+    for (unsigned off = 16; off; off >>= 1) {
+        const float ov = __shfl_xor(best, off, 32); const uint32_t oi = __shfl_xor(index, off, 32);
+        if (ov > best || (ov == best && oi < index)) { best = ov; index = oi; }
+    }
+    __shared__ float wv[32]; __shared__ uint32_t wi[32]; __shared__ float ws[32];
+    if (lane == 0) { wv[wave] = best; wi[wave] = index; }
+    __syncthreads();
+    if (wave == 0) {
+        float bv = wv[lane]; uint32_t bi = wi[lane];
+        for (unsigned off = 16; off; off >>= 1) {
+            const float ov = __shfl_xor(bv, off, 32); const uint32_t oi = __shfl_xor(bi, off, 32);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { wv[0] = bv; wi[0] = bi; }
+    }
+    __syncthreads();
+    const float top = wv[0];
+    float esum = 0.0f;
+    for (size_t i = t; i < count; i += 1024) esum += expf(row[i] - top);
+    for (unsigned off = 16; off; off >>= 1) esum += __shfl_xor(esum, off, 32);
+    if (lane == 0) ws[wave] = esum;
+    __syncthreads();
+    if (wave == 0) {
+        float tot = ws[lane];
+        for (unsigned off = 16; off; off >>= 1) tot += __shfl_xor(tot, off, 32);
+        if (lane == 0) {
+            if (for_peer) {
+                out[0] = top; out[1] = __int_as_float(int32_t(wi[0]));
+                out[16] = top; out[17] = tot;
+            } else {
+                out[0] = top; out[1] = tot; out[2] = __int_as_float(int32_t(wi[0]));
+            }
+        }
+    }
+}
+// Single-row fused argmax + exp-sum for draft_head (replaces row_argmax_chunks/finish + head_part + row_exp_sum_chunks/finish).
+__global__ void __launch_bounds__(256) draft_argmax_exp_chunks(const float* row, size_t count, float* best_values,
+                                                               uint32_t* best_indices, float* exp_sums) { SD_KERNEL_ACQUIRE;
+    const size_t per = (count + argmax_chunks - 1) / argmax_chunks;
+    const size_t first = size_t(blockIdx.x) * per, last = std::min(count, first + per);
+    float best = -INFINITY; uint32_t index = UINT32_MAX;
+    for (size_t i = first + threadIdx.x; i < last; i += 256) {
+        const float v = row[i];
+        if (v > best || (v == best && uint32_t(i) < index)) { best = v; index = uint32_t(i); }
+    }
+    __shared__ float sv[256]; __shared__ uint32_t si[256];
+    argmax_reduce(best, index, sv, si);
+    const float blk_max = sv[0];
+    float esum = 0.0f;
+    for (size_t i = first + threadIdx.x; i < last; i += 256) esum += expf(row[i] - blk_max);
+    for (unsigned off = 16; off; off >>= 1) esum += __shfl_xor(esum, off, 32);
+    __shared__ float ws[8];
+    if ((threadIdx.x & 31u) == 0) ws[threadIdx.x >> 5] = esum;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) tot += ws[i];
+        best_values[blockIdx.x] = blk_max;
+        best_indices[blockIdx.x] = si[0];
+        exp_sums[blockIdx.x] = tot;
+    }
+}
+__global__ void __launch_bounds__(64) draft_argmax_exp_finish(const float* best_values, const uint32_t* best_indices,
+                                                              const float* exp_sums, float* out, bool for_peer) { SD_KERNEL_ACQUIRE;
+    const unsigned t = threadIdx.x;
+    __shared__ float sv[64]; __shared__ uint32_t si[64]; __shared__ float se[64];
+    sv[t] = best_values[t]; si[t] = best_indices[t]; se[t] = exp_sums[t];
+    __syncthreads();
+    for (unsigned off = 32; off; off >>= 1) {
+        if (t < off) {
+            const float ov = sv[t + off]; const uint32_t oi = si[t + off];
+            if (ov > sv[t] || (ov == sv[t] && oi < si[t])) { sv[t] = ov; si[t] = oi; }
+        }
+        __syncthreads();
+    }
+    const float top = sv[0];
+    se[t] = se[t] * expf(best_values[t] - top);
+    __syncthreads();
+    for (unsigned off = 32; off; off >>= 1) {
+        if (t < off) se[t] += se[t + off];
+        __syncthreads();
+    }
+    if (t == 0) {
+        if (for_peer) {
+            out[0] = top; out[1] = __int_as_float(int32_t(si[0]));
+            out[16] = top; out[17] = se[0];
+        } else {
+            out[0] = top; out[1] = se[0]; out[2] = __int_as_float(int32_t(si[0]));
+        }
+    }
+}
+__global__ void __launch_bounds__(32) draft_head_merge(const float* own, const float* peer, size_t split, size_t own_rows,
+                                                       const int32_t* extra_tokens, const uint32_t* counters, uint32_t* packed_out) { SD_KERNEL_ACQUIRE;
+    if (threadIdx.x < 8u) packed_out[threadIdx.x] = counters[threadIdx.x];
+    if (threadIdx.x) return;
+    const float own_val = own[0], own_sum = own[1];
+    const int32_t own_pick = __float_as_int(own[2]);
+    const float peer_val = peer[0], peer_sum = peer[17];
+    const int32_t peer_pick = __float_as_int(peer[1]);
+    const int32_t own_tok = size_t(own_pick) < own_rows ? int32_t(split) + own_pick : extra_tokens[size_t(own_pick) - own_rows];
+    const int32_t tok = peer_val >= own_val ? peer_pick : own_tok;
+    const float top = fmaxf(own_val, peer_val);
+    const float denom = own_sum * expf(own_val - top) + peer_sum * expf(peer_val - top);
+    packed_out[8] = uint32_t(tok);
+    packed_out[9] = __float_as_uint(1.0f / denom);
+}
+
 // The top token's probability from the (logit, sum) pairs of the head, or of both halves.
 __global__ void head_confidence(const float* own, const float* other, size_t steps, float* result) {
     const size_t row = threadIdx.x;
@@ -1206,12 +1320,16 @@ __global__ void head_part(const float* logits, size_t width, const int32_t* chos
 }
 // (rows past `own_rows`: the tokens of `extra_tokens`, a draft's vocabulary)
 __global__ void head_choose(const float* logits, size_t width, size_t split, const int32_t* chosen, const float* peer,
-                            size_t steps, int32_t* tokens, size_t own_rows = SIZE_MAX, const int32_t* extra_tokens = nullptr) {
+                            size_t steps, int32_t* tokens, size_t own_rows = SIZE_MAX, const int32_t* extra_tokens = nullptr,
+                            const uint32_t* counters = nullptr, uint32_t* packed_out = nullptr) { SD_KERNEL_ACQUIRE;
     const size_t row = threadIdx.x;
+    if (packed_out && row < 8) packed_out[row] = counters[row];
     if (row >= steps) return;
     const float own = logits[row * width + chosen[row]];
     const int32_t token = size_t(chosen[row]) < own_rows ? int32_t(split) + chosen[row] : extra_tokens[size_t(chosen[row]) - own_rows];
-    tokens[row] = peer[2 * row] >= own ? __float_as_int(peer[2 * row + 1]) : token;
+    const int32_t pick = peer[2 * row] >= own ? __float_as_int(peer[2 * row + 1]) : token;
+    tokens[row] = pick;
+    if (packed_out) packed_out[8 + row] = uint32_t(pick);
 }
 // (qwen_parts.hpp's: the sums' counts started over and an error, after a part's wait gave up)
 void qwen_sums_settle(Device& d);
@@ -1274,9 +1392,9 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
     float* partial = mixed + steps * (H + 4);
     auto* chosen = reinterpret_cast<int32_t*>(partial + 2 * verify_max * argmax_chunks);
     int32_t* final_tokens = chosen + verify_max;
+    const float* hc_in = input ? rows : source;
     if (input) upload(d, rows, input, steps * S * 4);
-    else check(hipMemcpyAsync(rows, source, steps * S * 4, hipMemcpyDeviceToDevice, d.stream));
-    hc_decode<M>(d, hc, false, rows, d.output, mixed, steps, H + 4);
+    hc_decode<M>(d, hc, false, hc_in, d.output, mixed, steps, H + 4);
     total_time.begin();
     if (!peer_hc) peer_send(d, mixed, steps, H, H + 4, 0);
     // (WDDM holds what is queued until the stream is asked about: the peer's half waits for these rows, and this device's
@@ -1286,6 +1404,7 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
     // The logits of the lower half reach the host through this device's inbox only over a direct link (the inbox in its VRAM).
     const bool host_logits = logits && !d.link.direct;
     uint8_t* helper_slots[verify_max] = {};
+    const bool fast_draft = (steps == 1 && confidence != nullptr && top_count == 0 && !logits);
     head_on_device(peer->ordinal, [&]() {
         Device& h = *peer;
         const Matrix low{static_cast<const uint8_t*>(peer_head), row_bytes, low_rows, H, 0, 0, 0, kinds[3]};
@@ -1312,16 +1431,25 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
         peer_time.begin();
         gemv(h, &low, 1, mixed_rows, h.output, steps, mixed_stride, low_rows);
         peer_time.end();
-        row_argmax(h, h.output, steps, low_rows, low_rows, scratch, best);
-        head_part<<<1, 32, 0, h.stream>>>(h.output, low_rows, best, steps, peer_remote_partials(h.link));
-        // The lower half's (logit, sum) pairs follow its choices, before the logits at 64.
-        if (confidence) row_exp_sum(h, h.output, steps, low_rows, low_rows, best, scratch, peer_remote_partials(h.link) + 16);
-        if (logits && !host_logits) peer_copy<<<1024, 256, 0, h.stream>>>(peer_remote_partials(h.link) + 64, h.output, steps, split, split);
-        // (its rows' tops at 64 instead of its logits: a few pairs a row over the link)
-        if (top_count) {
-            float* ranked = scratch + 2 * verify_max * argmax_chunks + verify_max;
-            row_top(h, h.output, steps, low_rows, low_rows, top_count, ranked + verify_max * 2 * head_top_max, ranked);
-            peer_copy<<<1, 256, 0, h.stream>>>(peer_remote_partials(h.link) + 64, ranked, 1, steps * 2 * top_count, 0);
+        if (fast_draft) {
+            if (low_rows <= 65536) {
+                draft_argmax_exp_single<<<1, 1024, 0, h.stream>>>(h.output, low_rows, peer_remote_partials(h.link), true);
+            } else {
+                draft_argmax_exp_chunks<<<argmax_chunks, 256, 0, h.stream>>>(h.output, low_rows, scratch, reinterpret_cast<uint32_t*>(scratch + argmax_chunks), scratch + 2 * argmax_chunks);
+                draft_argmax_exp_finish<<<1, argmax_chunks, 0, h.stream>>>(scratch, reinterpret_cast<uint32_t*>(scratch + argmax_chunks), scratch + 2 * argmax_chunks, peer_remote_partials(h.link), true);
+            }
+        } else {
+            row_argmax(h, h.output, steps, low_rows, low_rows, scratch, best);
+            head_part<<<1, 32, 0, h.stream>>>(h.output, low_rows, best, steps, peer_remote_partials(h.link));
+            // The lower half's (logit, sum) pairs follow its choices, before the logits at 64.
+            if (confidence) row_exp_sum(h, h.output, steps, low_rows, low_rows, best, scratch, peer_remote_partials(h.link) + 16);
+            if (logits && !host_logits) peer_copy<<<1024, 256, 0, h.stream>>>(peer_remote_partials(h.link) + 64, h.output, steps, split, split);
+            // (its rows' tops at 64 instead of its logits: a few pairs a row over the link)
+            if (top_count) {
+                float* ranked = scratch + 2 * verify_max * argmax_chunks + verify_max;
+                row_top(h, h.output, steps, low_rows, low_rows, top_count, ranked + verify_max * 2 * head_top_max, ranked);
+                peer_copy<<<1, 256, 0, h.stream>>>(peer_remote_partials(h.link) + 64, ranked, 1, steps * 2 * top_count, 0);
+            }
         }
         peer_signal_peer(h, sums);
         // (the lower half's logits, over a link through host memory: this device reads them back itself, into its own page-locked staging, beside
@@ -1340,21 +1468,34 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
     local_time.begin();
     gemv(d, own, rows_of.extra_count ? 2 : 1, mixed, d.output, steps, H + 4, own_rows);
     local_time.end();
-    row_argmax(d, d.output, steps, own_rows, own_rows, partial, chosen);
-    peer_receive(d, sums);
-    head_choose<<<1, 32, 0, d.stream>>>(d.output, own_rows, rows_of.first, chosen, received, steps, final_tokens, high_rows,
-                                        rows_of.extra_tokens);
     float* top = reinterpret_cast<float*>(final_tokens + verify_max);
-    if (confidence) {
-        row_exp_sum(d, d.output, steps, own_rows, own_rows, chosen, partial, top);
-        head_confidence<<<1, 32, 0, d.stream>>>(top, received + 16, steps, top + 2 * verify_max);
-    }
     float* ranked = top + 4 * verify_max;
     float* merged = ranked + head_top_floats;
-    if (top_count) {
-        row_top(d, d.output, steps, own_rows, own_rows, top_count, ranked + verify_max * 2 * head_top_max, ranked);
-        head_top_merge<<<unsigned(steps), 32, 0, d.stream>>>(ranked, received + 64, uint32_t(rows_of.first), uint32_t(high_rows), rows_of.extra_tokens,
-                                                             top_count, merged);
+    const bool pack_verify = !fast_draft && !logits && !top_count && !confidence && !rows_out;
+    uint32_t* packed_dev = reinterpret_cast<uint32_t*>(top + 2 * verify_max);
+    if (fast_draft) {
+        if (own_rows <= 65536) {
+            draft_argmax_exp_single<<<1, 1024, 0, d.stream>>>(d.output, own_rows, top, false);
+        } else {
+            draft_argmax_exp_chunks<<<argmax_chunks, 256, 0, d.stream>>>(d.output, own_rows, partial, reinterpret_cast<uint32_t*>(partial + argmax_chunks), partial + 2 * argmax_chunks);
+            draft_argmax_exp_finish<<<1, argmax_chunks, 0, d.stream>>>(partial, reinterpret_cast<uint32_t*>(partial + argmax_chunks), partial + 2 * argmax_chunks, top, false);
+        }
+        peer_receive(d, sums);
+        draft_head_merge<<<1, 32, 0, d.stream>>>(top, received, rows_of.first, high_rows, rows_of.extra_tokens, d.link.counters, packed_dev);
+    } else {
+        row_argmax(d, d.output, steps, own_rows, own_rows, partial, chosen);
+        peer_receive(d, sums);
+        head_choose<<<1, 32, 0, d.stream>>>(d.output, own_rows, rows_of.first, chosen, received, steps, final_tokens, high_rows,
+                                            rows_of.extra_tokens, pack_verify ? d.link.counters : nullptr, pack_verify ? packed_dev : nullptr);
+        if (confidence) {
+            row_exp_sum(d, d.output, steps, own_rows, own_rows, chosen, partial, top);
+            head_confidence<<<1, 32, 0, d.stream>>>(top, received + 16, steps, top + 2 * verify_max);
+        }
+        if (top_count) {
+            row_top(d, d.output, steps, own_rows, own_rows, top_count, ranked + verify_max * 2 * head_top_max, ranked);
+            head_top_merge<<<unsigned(steps), 32, 0, d.stream>>>(ranked, received + 64, uint32_t(rows_of.first), uint32_t(high_rows), rows_of.extra_tokens,
+                                                                 top_count, merged);
+        }
     }
     check(hipGetLastError());
     total_time.end();
@@ -1362,23 +1503,39 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
     // peer_settle read each with a blocking copy after the streams' waits: a draft step's head ended 0.13 ms after its last
     // kernel, now 0.06)
     uint32_t counters[2][8] = {};
+    uint32_t packed_host[8 + verify_max] = {};
     uint8_t* peer_counters = nullptr;
     head_on_device(peer->ordinal, [&]() {
         peer_counters = io_slot(*peer, 32);
         check(hipMemcpyAsync(peer_counters, peer->link.counters, 32, hipMemcpyDeviceToHost, peer->stream));
     });
     Piece pieces[5 + 2 * verify_max]; size_t count = 0;
-    pieces[count++] = {counters[0], d.link.counters, 32};
-    if (rows_out) pieces[count++] = {rows_out, rows, steps * S * 4};
-    pieces[count++] = {tokens, final_tokens, steps * 4};
-    if (confidence) pieces[count++] = {confidence, top + 2 * verify_max, steps * 4};
-    if (top_count) pieces[count++] = {best_out, merged, steps * 2 * top_count * 4};
-    if (logits)
-        for (size_t row = 0; row < steps; ++row) {
-            if (!host_logits) pieces[count++] = {logits + row * vocabulary, received + 64 + row * split, split * 4};
-            pieces[count++] = {logits + row * vocabulary + split, d.output + row * (vocabulary - split), (vocabulary - split) * 4};
-        }
+    if (fast_draft) {
+        pieces[count++] = {packed_host, packed_dev, 10 * 4};
+        if (rows_out) pieces[count++] = {rows_out, hc_in, steps * S * 4};
+    } else if (pack_verify) {
+        pieces[count++] = {packed_host, packed_dev, (8 + steps) * 4};
+    } else {
+        pieces[count++] = {counters[0], d.link.counters, 32};
+        if (rows_out) pieces[count++] = {rows_out, hc_in, steps * S * 4};
+        pieces[count++] = {tokens, final_tokens, steps * 4};
+        if (confidence) pieces[count++] = {confidence, top + 2 * verify_max, steps * 4};
+        if (top_count) pieces[count++] = {best_out, merged, steps * 2 * top_count * 4};
+        if (logits)
+            for (size_t row = 0; row < steps; ++row) {
+                if (!host_logits) pieces[count++] = {logits + row * vocabulary, received + 64 + row * split, split * 4};
+                pieces[count++] = {logits + row * vocabulary + split, d.output + row * (vocabulary - split), (vocabulary - split) * 4};
+            }
+    }
     download_pieces(d, pieces, count);
+    if (fast_draft) {
+        std::memcpy(counters[0], packed_host, 32);
+        tokens[0] = int32_t(packed_host[8]);
+        std::memcpy(confidence, &packed_host[9], 4);
+    } else if (pack_verify) {
+        std::memcpy(counters[0], packed_host, 32);
+        for (size_t r = 0; r < steps; ++r) tokens[r] = int32_t(packed_host[8 + r]);
+    }
     check(hipStreamSynchronize(d.helper_stream));
     head_on_device(peer->ordinal, [&]() {
         check(hipStreamSynchronize(peer->stream)); check(hipStreamSynchronize(peer->helper_stream));
@@ -1413,18 +1570,32 @@ void output_head_split(Device& d, void* const* pointers, const int* kinds, size_
     });
 }
 
-__global__ void mtp_norm(const float* input, size_t width, const float* weight, float* output) { SD_KERNEL_ACQUIRE;
-    const float* row = input + size_t(blockIdx.x) * width;
-    float squares = 0;
-    for (size_t i = threadIdx.x; i < width; i += 256) squares += row[i] * row[i];
-    __shared__ float sums[256]; sums[threadIdx.x] = squares;
-    __syncthreads();
-    for (unsigned offset = 128; offset; offset /= 2) {
-        if (threadIdx.x < offset) sums[threadIdx.x] += sums[threadIdx.x + offset];
-        __syncthreads();
+__global__ void __launch_bounds__(256) mtp_norm_both(const float* e_in, size_t h_dim, const float* w_e, float* ne_out,
+                                                     const float* h_in, size_t s_dim, const float* w_h, float* nh_out) { SD_KERNEL_ACQUIRE;
+    const bool is_h = blockIdx.x != 0;
+    const size_t width = is_h ? s_dim : h_dim;
+    const float* row = (is_h ? h_in : e_in) + size_t(blockIdx.y) * width;
+    const float* weight = is_h ? w_h : w_e;
+    float* dst = (is_h ? nh_out : ne_out) + size_t(blockIdx.y) * width;
+    const size_t n4 = width / 4;
+    float squares = 0.0f;
+    for (size_t i = threadIdx.x; i < n4; i += 256) {
+        const float4 v = reinterpret_cast<const float4*>(row)[i];
+        squares += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
     }
-    const float scale = 1.0f / sqrtf(sums[0] / float(width) + 1e-6f);
-    for (size_t i = threadIdx.x; i < width; i += 256) output[size_t(blockIdx.x) * width + i] = row[i] * scale * weight[i];
+    for (unsigned off = 16; off; off >>= 1) squares += __shfl_xor(squares, off, 32);
+    __shared__ float wsum[8];
+    if ((threadIdx.x & 31u) == 0) wsum[threadIdx.x >> 5] = squares;
+    __syncthreads();
+    float tot = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) tot += wsum[i];
+    const float scale = 1.0f / sqrtf(tot / float(width) + 1e-6f);
+    for (size_t i = threadIdx.x; i < n4; i += 256) {
+        const float4 v = reinterpret_cast<const float4*>(row)[i];
+        const float4 w = reinterpret_cast<const float4*>(weight)[i];
+        reinterpret_cast<float4*>(dst)[i] = make_float4(v.x * scale * w.x, v.y * scale * w.y, v.z * scale * w.z, v.w * scale * w.w);
+    }
 }
 template<class M>
 __global__ void mtp_combine(const float* streams, const float* embedding, float* output) { SD_KERNEL_ACQUIRE;
@@ -1454,36 +1625,40 @@ void mtp_prologue_check(Device& d, void* const* pointers, const int* kinds, size
 void mtp_prologue_check(Device& d, void* const* pointers, const int* kinds, size_t steps) {
     with_qwen_model(d.qwen_model, [&](auto m) { mtp_prologue_check<decltype(m)>(d, pointers, kinds, steps); });
 }
+template<class M>
+void mtp_prologue_launches(Device& d, void* const* pointers, const int* kinds, size_t steps, bool rows_exact,
+                           const float* h_in, float* h_out) {
+    constexpr size_t H = M::hidden, S = 4 * M::hidden;
+    float* e = mtp_prologue_embeddings(d); float* h = mtp_prologue_hidden<M>(d, steps);
+    float* ne = h + steps * S; float* nh = ne + steps * H;
+    mtp_norm_both<<<dim3(2, unsigned(steps)), 256, 0, d.stream>>>(e, H, static_cast<const float*>(pointers[0]), ne,
+                                                                   h_in, S, static_cast<const float*>(pointers[2]), nh);
+    phase(d, "pro_norm");
+    const Matrix fe{static_cast<const uint8_t*>(pointers[1]),matrix_row_bytes(kinds[1],H),H,H,0,0,0,kinds[1]};
+    const Matrix fh{static_cast<const uint8_t*>(pointers[3]),matrix_row_bytes(kinds[3],H),H,H,0,0,0,kinds[3]};
+    float* projected = d.output;   // steps x 4 x hidden streams, then steps x hidden embeddings
+    if (rows_exact) {
+        gemv(d, &fe, 1, ne, projected + steps * S, steps, H, H);
+        // (the four streams of two rows a launch, the matrix read once for them: a vector's dots are the same in a launch of eight)
+        for (size_t b = 0; b < steps; b += 2) gemv(d, &fh, 1, nh + b * S, projected + b * S, 4 * std::min<size_t>(2, steps - b), H, H);
+    } else {   // prompt rows: drafter numerics never change verified tokens
+        Matrix descriptors[max_batch]{};
+        hc_project(d, fe, steps, ne, projected + steps * S, descriptors);
+        hc_project(d, fh, steps * 4, nh, projected, descriptors);
+    }
+    phase(d, "pro_gemm");
+    mtp_combine<M><<<dim3(unsigned(S / 256), unsigned(steps)),256,0,d.stream>>>(projected, projected + steps * S, h_out);
+    phase(d, "pro_combine");
+    check(hipGetLastError());
+}
 // The prologue over the rows already in the input area (see mtp_prologue_hidden). `exact`: every row on the one-row GEMV's
 // arithmetic (a drafting step); otherwise a prompt's rows past four take the batch projection.
 template<class M>
 void mtp_prologue_device(Device& d, void* const* pointers, const int* kinds, size_t steps, bool exact = false) {
-    constexpr size_t H = M::hidden, S = 4 * M::hidden;
     mtp_prologue_check<M>(d, pointers, kinds, steps);
-    float* e = mtp_prologue_embeddings(d); float* h = mtp_prologue_hidden<M>(d, steps);
-    float* ne = h + steps * S; float* nh = ne + steps * H;
+    float* h = mtp_prologue_hidden<M>(d, steps);
     const bool rows_exact = exact || steps <= size_t(gemv_max_vectors);
-    auto launches = [&]() {
-        mtp_norm<<<unsigned(steps),256,0,d.stream>>>(e, H, static_cast<const float*>(pointers[0]), ne);
-        mtp_norm<<<unsigned(steps),256,0,d.stream>>>(h, S, static_cast<const float*>(pointers[2]), nh);
-        phase(d, "pro_norm");
-        const Matrix fe{static_cast<const uint8_t*>(pointers[1]),matrix_row_bytes(kinds[1],H),H,H,0,0,0,kinds[1]};
-        const Matrix fh{static_cast<const uint8_t*>(pointers[3]),matrix_row_bytes(kinds[3],H),H,H,0,0,0,kinds[3]};
-        float* projected = d.output;   // steps x 4 x hidden streams, then steps x hidden embeddings
-        if (rows_exact) {
-            gemv(d, &fe, 1, ne, projected + steps * S, steps, H, H);
-            // (the four streams of two rows a launch, the matrix read once for them: a vector's dots are the same in a launch of eight)
-            for (size_t b = 0; b < steps; b += 2) gemv(d, &fh, 1, nh + b * S, projected + b * S, 4 * std::min<size_t>(2, steps - b), H, H);
-        } else {   // prompt rows: drafter numerics never change verified tokens
-            Matrix descriptors[max_batch]{};
-            hc_project(d, fe, steps, ne, projected + steps * S, descriptors);
-            hc_project(d, fh, steps * 4, nh, projected, descriptors);
-        }
-        phase(d, "pro_gemm");
-        mtp_combine<M><<<dim3(unsigned(S / 256), unsigned(steps)),256,0,d.stream>>>(projected, projected + steps * S, h);
-        phase(d, "pro_combine");
-        check(hipGetLastError());
-    };
+    auto launches = [&]() { mtp_prologue_launches<M>(d, pointers, kinds, steps, rows_exact, h, h); };
     // (a drafting step's rows: one graph. A prompt's rows keep their launches: their count varies and they are not a pass's.)
     if (rows_exact) {
         void* dependencies[6] = {pointers[0], pointers[1], pointers[2], pointers[3], d.input, d.output};
@@ -1518,17 +1693,51 @@ float* draft_queue(Device& d, void* const* mtp, const int* mtp_kinds, size_t lay
     auto found = d.decoder.find(layer);
     if (!embeddings || found == d.decoder.end() || (!hidden && (steps != 1 || !previous || previous > verify_max)))
         throw std::runtime_error("invalid drafting step");
+    if (steps > verify_max) throw std::runtime_error("invalid drafting step");
     mtp_prologue_check<M>(d, mtp, mtp_kinds, steps);
+    DecoderLayer& plan = found->second;
+    const bool hybrid = d.resident.find(plan.moe)->second->hybrid;
+    // Layers in parts (RDNA4 TP=2): fuse MTP prologue + MTP layer into a single cached graph (direct_replay),
+    // writing mtp_combine straight to v.hidden and reading previous rows directly without D2D copies.
+    if (!hybrid && plan.parts == 2 && !span_has_parts(d, layer, layer + 1)) {
+        if (position + steps > plan.context) throw std::runtime_error("verification span has no compatible resident layer");
+        if (decoder_linear<M>(layer)) verify_buffers<M>(d, plan);
+        if (d.allocations.find(plan.workspace)->second / 4 < verify_extent)
+            throw std::runtime_error("speculative verification needs a larger decoder workspace");
+        kv_prepare_span(d, layer, layer + 1, position, steps);
+        const VerifyLayout v = verify_layout<M>(plan.workspace);
+        upload(d, mtp_prologue_embeddings(d), embeddings, steps * H * 4);
+        float* rows = mtp_prologue_hidden<M>(d, steps);
+        const float* h_in = hidden ? rows : (v.hidden + (previous - 1) * S);
+        if (hidden) upload(d, rows, hidden, steps * S * 4);
+        uint32_t positions[verify_max + verify_ropes]{};
+        for (size_t b = 0; b < steps; ++b) {
+            positions[b] = uint32_t(position + b);
+            positions[verify_ropes + b] = positions[b] - d.rope_delta;
+        }
+        upload(d, v.positions, positions, sizeof(positions));
+        std::vector<void*> deps = plan.dependencies;
+        for (size_t i = 0; i < 4; ++i) deps.push_back(mtp[i]);
+        deps.push_back(d.input); deps.push_back(d.output);
+        const size_t variant = ((layer * 16 + (hidden ? 0 : previous)) * 16) + steps;
+        parts = false;
+        run_graph(d, "draft-step", deps.data(), deps.size(), variant, [&]() {
+            mtp_prologue_launches<M>(d, mtp, mtp_kinds, steps, true, h_in, v.hidden);
+            verify_layer_part<M>(d, plan, steps, v);
+            check(hipGetLastError());
+        });
+        plan.verified = steps;
+        return v.hidden;
+    }
     upload(d, mtp_prologue_embeddings(d), embeddings, steps * H * 4);
     float* rows = mtp_prologue_hidden<M>(d, steps);
     if (hidden) upload(d, rows, hidden, steps * S * 4);
-    else check(hipMemcpyAsync(rows, verify_layout<M>(found->second.workspace).hidden + (previous - 1) * S, S * 4,
+    else check(hipMemcpyAsync(rows, verify_layout<M>(plan.workspace).hidden + (previous - 1) * S, S * 4,
                               hipMemcpyDeviceToDevice, d.stream));
-    if (steps > verify_max) throw std::runtime_error("invalid drafting step");
     mtp_prologue_device<M>(d, mtp, mtp_kinds, steps, true);
-    if (d.resident.find(found->second.moe)->second->hybrid) {
+    if (hybrid) {
         hybrid_verify_span<M>(d, layer, layer + 1, position, steps, nullptr, nullptr, rows);
-        return verify_layout<M>(found->second.workspace).hidden;
+        return verify_layout<M>(plan.workspace).hidden;
     }
     return verify_span_queue<M>(d, layer, layer + 1, position, steps, nullptr, rows, parts);
 }

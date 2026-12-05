@@ -607,6 +607,205 @@ void hc_decode_stage_one(Device& d, const Matrix& down, const Matrix& inject, bo
         }
     }
 }
+#if defined(__HIPCC__)
+inline bool hc_q8_enabled() {
+    static const bool on = []() {
+        const char* p = std::getenv("STRAYDOG_HC_Q8");
+        return !p || std::string(p) != "0";
+    }();
+    return on;
+}
+
+__device__ __forceinline__ uint32_t hc_q8_pack4(float4 v, float inv_scale) {
+    const uint32_t b0 = uint32_t(int(rintf(v.x * inv_scale)) & 255);
+    const uint32_t b1 = uint32_t(int(rintf(v.y * inv_scale)) & 255);
+    const uint32_t b2 = uint32_t(int(rintf(v.z * inv_scale)) & 255);
+    const uint32_t b3 = uint32_t(int(rintf(v.w * inv_scale)) & 255);
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+// Qwen4 (H=2048, R=256) two-launch mixed-precision HyperConnection for V=1..8:
+// Launch 1 (hc_decode_q8_partial, 64 blocks x 256t, 2 rows/wave): quantizes x*norm to INT8 in LDS alongside RMS,
+// runs down with v_dot4_i32_i8, and computes 4 inject rows in parallel on blk=0..3.
+// Launch 2 (hc_decode_finish_f16, 128 blocks x 256t, 2 cols/wave): converts silu(low) to FP16 in LDS (10-bit mantissa + 5-bit exp,
+// preserving full MTP acceptance) and runs up with RDNA4 v_dot2_f32_f16 (__builtin_amdgcn_fdot2). Low VGPR, 0 spill.
+using hc_f16x2 = _Float16 __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ hc_f16x2 hc_s8x2_to_f16x2(uint32_t p) {
+    return hc_f16x2{ _Float16(int(int8_t(p & 0xFFu))), _Float16(int(int8_t((p >> 8) & 0xFFu))) };
+}
+template<class M, int inject_kind, int V>
+__global__ void __launch_bounds__(256) hc_decode_q8_partial(Matrix down, Matrix inject, bool has_inject,
+                                                            const float* x, const float* norm, float* partial, float* inverse) { SD_KERNEL_ACQUIRE;
+    constexpr size_t H = M::hidden, R = M::hc_rank, S = hc_decode_stride<M>;
+    static_assert(H == 2048 && R == 256 && V >= 1 && V <= 8, "Qwen4 H=2048 R=256 V=1..8 INT8 partial HC");
+    const uint32_t t = threadIdx.x, wave = t >> 5, lane = t & 31u;
+    const uint32_t stream = blockIdx.x >> 4;
+    const uint32_t blk = blockIdx.x & 15u;
+    __shared__ float reduce[V][8];
+    __shared__ float ireduce[V][8];
+    __shared__ __align__(16) uint32_t xq[V][H / 4];
+    __shared__ __align__(16) float xd[V][H / 32];
+    const float* ns = norm + size_t(stream) * H;
+    const float4 n0 = gemv_load4(ns + t * 8u), n1 = gemv_load4(ns + t * 8u + 4u);
+    const bool do_inject = has_inject && blk < 4u;
+    float iw[8];
+    if (do_inject) hc_load8<inject_kind>(inject.data + size_t(blk) * inject.row_bytes, size_t(stream) * (H / 8) + t, iw);
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        const float* xs = x + size_t(v) * 4u * H + size_t(stream) * H + t * 8u;
+        const float4 a0 = gemv_load4(xs), a1 = gemv_load4(xs + 4u);
+        float sq = ((a0.x * a0.x + a0.y * a0.y) + (a0.z * a0.z + a0.w * a0.w))
+                 + ((a1.x * a1.x + a1.y * a1.y) + (a1.z * a1.z + a1.w * a1.w));
+        for (unsigned off = 16; off; off >>= 1) sq += __shfl_xor(sq, off, 32);
+        if (lane == 0) reduce[v][wave] = sq;
+        const float4 p0 = make_float4(a0.x * n0.x, a0.y * n0.y, a0.z * n0.z, a0.w * n0.w);
+        const float4 p1 = make_float4(a1.x * n1.x, a1.y * n1.y, a1.z * n1.z, a1.w * n1.w);
+        if (do_inject) {
+            float idot = fmaf(iw[0], p0.x, fmaf(iw[1], p0.y, fmaf(iw[2], p0.z, iw[3] * p0.w)))
+                       + fmaf(iw[4], p1.x, fmaf(iw[5], p1.y, fmaf(iw[6], p1.z, iw[7] * p1.w)));
+            for (unsigned off = 16; off; off >>= 1) idot += __shfl_xor(idot, off, 32);
+            if (lane == 0) ireduce[v][wave] = idot;
+        }
+        float top = fmaxf(fmaxf(fmaxf(fabsf(p0.x), fabsf(p0.y)), fmaxf(fabsf(p0.z), fabsf(p0.w))),
+                          fmaxf(fmaxf(fabsf(p1.x), fabsf(p1.y)), fmaxf(fabsf(p1.z), fabsf(p1.w))));
+        top = fmaxf(top, __shfl_xor(top, 1, 32));
+        top = fmaxf(top, __shfl_xor(top, 2, 32));
+        const float inv_q = top > 0.0f ? 127.0f / top : 0.0f;
+        xq[v][2u * t] = hc_q8_pack4(p0, inv_q);
+        xq[v][2u * t + 1u] = hc_q8_pack4(p1, inv_q);
+        if ((t & 3u) == 0u) xd[v][t >> 2] = top * (1.0f / 127.0f);
+    }
+    __syncthreads();
+    float scale[V];
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) total += reduce[v][i];
+        scale[v] = 1.0f / sqrtf(total / float(H) + 1e-6f);
+        if (blk == 0 && t == 0) inverse[size_t(v) * hc_decode_scratch<M> + stream] = scale[v];
+        if (do_inject && t == 0) {
+            float itot = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) itot += ireduce[v][i];
+            partial[size_t(v) * hc_decode_scratch<M> + size_t(stream) * S + R + blk] = itot * scale[v];
+        }
+    }
+    const uint32_t row0 = blk * 16u + wave * 2u, row1 = row0 + 1u;
+    const uint8_t* ptr0 = down.data + size_t(row0) * down.row_bytes + size_t(stream) * 64u * 34u;
+    const uint8_t* ptr1 = down.data + size_t(row1) * down.row_bytes + size_t(stream) * 64u * 34u;
+    float sum0[V] = {}, sum1[V] = {};
+    #pragma unroll 1
+    for (uint32_t u = lane; u < 64u; u += 32u) {
+        const uint8_t* b0 = ptr0 + u * 34u;
+        const uint8_t* b1 = ptr1 + u * 34u;
+        const float d0 = gemv_half(*reinterpret_cast<const uint16_t*>(b0));
+        const gemv_word4 q0a = *reinterpret_cast<const gemv_word4_u*>(b0 + 2);
+        const gemv_word4 q0b = *reinterpret_cast<const gemv_word4_u*>(b0 + 18);
+        const float d1 = gemv_half(*reinterpret_cast<const uint16_t*>(b1));
+        const gemv_word4 q1a = *reinterpret_cast<const gemv_word4_u*>(b1 + 2);
+        const gemv_word4 q1b = *reinterpret_cast<const gemv_word4_u*>(b1 + 18);
+        #pragma unroll
+        for (int v = 0; v < V; ++v) {
+            const uint4* x4 = reinterpret_cast<const uint4*>(&xq[v][u * 8u]);
+            const uint4 xa = x4[0], xb = x4[1];
+            const float xdv = xd[v][u];
+            int acc0 = 0, acc1 = 0;
+            acc0 = gemv_dot_s8s8(q0a[0], xa.x, acc0); acc0 = gemv_dot_s8s8(q0a[1], xa.y, acc0);
+            acc0 = gemv_dot_s8s8(q0a[2], xa.z, acc0); acc0 = gemv_dot_s8s8(q0a[3], xa.w, acc0);
+            acc0 = gemv_dot_s8s8(q0b[0], xb.x, acc0); acc0 = gemv_dot_s8s8(q0b[1], xb.y, acc0);
+            acc0 = gemv_dot_s8s8(q0b[2], xb.z, acc0); acc0 = gemv_dot_s8s8(q0b[3], xb.w, acc0);
+            acc1 = gemv_dot_s8s8(q1a[0], xa.x, acc1); acc1 = gemv_dot_s8s8(q1a[1], xa.y, acc1);
+            acc1 = gemv_dot_s8s8(q1a[2], xa.z, acc1); acc1 = gemv_dot_s8s8(q1a[3], xa.w, acc1);
+            acc1 = gemv_dot_s8s8(q1b[0], xb.x, acc1); acc1 = gemv_dot_s8s8(q1b[1], xb.y, acc1);
+            acc1 = gemv_dot_s8s8(q1b[2], xb.z, acc1); acc1 = gemv_dot_s8s8(q1b[3], xb.w, acc1);
+            sum0[v] = fmaf(d0 * xdv, float(acc0), sum0[v]);
+            sum1[v] = fmaf(d1 * xdv, float(acc1), sum1[v]);
+        }
+    }
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        float t0 = sum0[v], t1 = sum1[v];
+        for (unsigned off = 16; off; off >>= 1) { t0 += __shfl_xor(t0, off, 32); t1 += __shfl_xor(t1, off, 32); }
+        if (lane == 0) {
+            float* dst = partial + size_t(v) * hc_decode_scratch<M> + size_t(stream) * S;
+            dst[row0] = t0 * scale[v];
+            dst[row1] = t1 * scale[v];
+        }
+    }
+}
+
+template<class M, int V>
+__global__ void __launch_bounds__(256) hc_decode_finish_f16(Matrix up, bool has_inject, const float* partial, const float* inverse,
+                                                            const float* x, const float* norm, float* output, size_t output_stride,
+                                                            HcCopy copy) { SD_KERNEL_ACQUIRE;
+    constexpr size_t H = M::hidden, R = M::hc_rank, S = hc_decode_stride<M>;
+    static_assert(H == 2048 && R == 256 && V >= 1 && V <= 8, "Qwen4 H=2048 R=256 V=1..8 FP16-dot finish HC");
+    if (copy.count && hc_copy_block(copy)) return;
+    const uint32_t t = threadIdx.x, wave = t >> 5, lane = t & 31u;
+    __shared__ __align__(16) _Float16 low[V][R];
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        const float* own = partial + size_t(v) * hc_decode_scratch<M>;
+        const float mean = ((own[t] + own[S + t]) + (own[2u * S + t] + own[3u * S + t])) * 0.25f;
+        low[v][t] = _Float16(mean * hc_sigmoid(mean));
+    }
+    if (has_inject && blockIdx.x == 0u && t < 4u) {
+        const size_t k = R + t;
+        #pragma unroll
+        for (int v = 0; v < V; ++v) {
+            const float* own = partial + size_t(v) * hc_decode_scratch<M>;
+            const float val = (own[k] + own[S + k]) + (own[2u * S + k] + own[3u * S + k]);
+            output[size_t(v) * output_stride + H + t] = 2.0f * hc_sigmoid(val * 0.25f);
+        }
+    }
+    __syncthreads();
+    const uint32_t stream = lane >> 3, sub = lane & 7u;
+    float inverses[V];
+    #pragma unroll
+    for (int v = 0; v < V; ++v) inverses[v] = inverse[size_t(v) * hc_decode_scratch<M> + stream];
+    #pragma unroll 1
+    for (uint32_t j = 0; j < 2u; ++j) {
+        const uint32_t col = blockIdx.x * 16u + wave * 2u + j;
+        const size_t row = size_t(stream) * H + col;
+        const uint8_t* blk = up.data + row * up.row_bytes + size_t(sub) * 34u;
+        const float d = gemv_half(*reinterpret_cast<const uint16_t*>(blk));
+        const gemv_word4 q0 = *reinterpret_cast<const gemv_word4_u*>(blk + 2);
+        const gemv_word4 q1 = *reinterpret_cast<const gemv_word4_u*>(blk + 18);
+        const float nr = norm[row];
+        float dot[V] = {};
+        #pragma unroll 1
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t p0 = q0[i], p1 = q1[i];
+            const hc_f16x2 wa = hc_s8x2_to_f16x2(p0), wb = hc_s8x2_to_f16x2(p0 >> 16);
+            const hc_f16x2 wc = hc_s8x2_to_f16x2(p1), wd = hc_s8x2_to_f16x2(p1 >> 16);
+            #pragma unroll
+            for (int v = 0; v < V; ++v) {
+                const hc_f16x2* la = reinterpret_cast<const hc_f16x2*>(&low[v][sub * 32u + i * 4]);
+                const hc_f16x2* lb = reinterpret_cast<const hc_f16x2*>(&low[v][sub * 32u + 16u + i * 4]);
+                float acc = dot[v];
+                acc = __builtin_amdgcn_fdot2(wa, la[0], acc, false);
+                acc = __builtin_amdgcn_fdot2(wb, la[1], acc, false);
+                acc = __builtin_amdgcn_fdot2(wc, lb[0], acc, false);
+                acc = __builtin_amdgcn_fdot2(wd, lb[1], acc, false);
+                dot[v] = acc;
+            }
+        }
+        #pragma unroll
+        for (int v = 0; v < V; ++v) {
+            float total = d * dot[v];
+            total += __shfl_xor(total, 4, 32);
+            total += __shfl_xor(total, 2, 32);
+            total += __shfl_xor(total, 1, 32);
+            float value = hc_sigmoid(total) * (x[size_t(v) * 4u * H + row] * inverses[v] * nr);
+            value += __shfl_xor(value, 8, 32);
+            value += __shfl_xor(value, 16, 32);
+            if (lane == 0) output[size_t(v) * output_stride + col] = value * 0.25f;
+        }
+    }
+}
+#endif
+
 template<class M, int V>
 void hc_decode_vectors(Device& d, const Matrix* matrices, bool has_inject, const float* x, float* scratch, float* output,
                        size_t output_stride, const HcCopy& copy) {
@@ -621,6 +820,17 @@ void hc_decode_vectors(Device& d, const Matrix* matrices, bool has_inject, const
     float* partial = scratch;
     float* inverse = scratch + 4 * hc_decode_stride<M>;
 #if defined(__HIPCC__)
+    if constexpr (M::id == Qwen4::id) {
+        if (d.rdna4 && hc_q8_enabled() && down.kind == 8 && up.kind == 8 && (!has_inject || inject.kind == 0 || inject.kind == 30)) {
+            if (has_inject && inject.kind == 0)
+                hc_decode_q8_partial<M, 0, V><<<64, 256, 0, d.stream>>>(down, inject, true, x, norm, partial, inverse);
+            else
+                hc_decode_q8_partial<M, 30, V><<<64, 256, 0, d.stream>>>(down, inject, has_inject, x, norm, partial, inverse);
+            hc_decode_finish_f16<M, V><<<columns / 16 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own);
+            check(hipGetLastError());
+            return;
+        }
+    }
     // (one launch for one or two tokens of a Q8_0 HyperConnection on the device's own stream: its counters are the device's, one
     // launch at a time)
     if constexpr (V <= 2) {

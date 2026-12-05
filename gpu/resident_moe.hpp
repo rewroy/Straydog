@@ -246,6 +246,14 @@ inline bool expert_down_q8_enabled() {
     const char* p = std::getenv("STRAYDOG_MOE_DOWN_Q8");
     return !p || p[0] != '0' || p[1] != '\0';
 }
+inline bool moe_router_fused_enabled() {
+    static const bool on = [] {
+        const char* p = std::getenv("STRAYDOG_MOE_ROUTER_FUSED");
+        return !p || p[0] != '0' || p[1] != '\0';
+    }();
+    return on;
+}
+constexpr size_t moe_router_barrier_word = 40;
 
 // Unpack one Q2_0 byte (4 LSB-first 2-bit codes c0..c3 in 0..3) into 4 signed int8 bytes (c - 1) in {-1, 0, 1, 2}.
 __device__ __forceinline__ uint32_t moe_q2_byte_to_s8x4(uint32_t b) {
@@ -269,7 +277,7 @@ __global__ void __launch_bounds__(256) resident_expert_pairs_q8(const MoeGroup* 
     const size_t token = blockIdx.y;
     const float* own = gate_up + token * (K + 1) * 2 * F;
     float* products = product + token * (K + 1) * F;
-    if (blockIdx.x >= routed_blocks) {
+    if (shared_cols && blockIdx.x >= routed_blocks) {
         const size_t i = size_t(blockIdx.x - routed_blocks) * 256 + threadIdx.x;
         if (i < shared_cols) {
             const float gate = own[K * 2 * F + i];
@@ -420,23 +428,66 @@ __global__ void __launch_bounds__(256) resident_expert_down_q8(const MoeGroup* g
     if (sub == 0) outputs[token * (K + 1) * H + route * H + row] = sum;
 }
 
+// Whole-block (256-value) Q4_K / Q5_K INT8 dot product: loads the 16-byte header (and 32-byte qh for Q5_K)
+// once per 256-value block instead of 4 times, eliminating 25%-45% redundant weight loads.
+template<int kind>
+__device__ __forceinline__ float moe_kq8_block_dot(const uint8_t* block, uint32_t blk_idx, const GemvQ8Input& in) {
+    static_assert(kind == 12 || kind == 13);
+    const uint4 header = *reinterpret_cast<const uint4*>(block);
+    const float d = gemv_half(header.x), dmin = gemv_half(header.x >> 16);
+    float acc_sum = 0.0f;
+    if constexpr (kind == 12) {
+        #pragma unroll
+        for (uint32_t pair = 0; pair < 4u; ++pair) {
+            const uint4* packed = reinterpret_cast<const uint4*>(block + 16u + 32u * pair);
+            const uint4 q0 = packed[0], q1 = packed[1];
+            uint32_t scales, mins;
+            gemv_pair_scale_min(int(pair), header.y, header.z, header.w, scales, mins);
+            const uint32_t unit = blk_idx * 4u + pair;
+            const uint32_t* x = in.xq + unit * 16u;
+            const uint32_t codes[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+            int s0 = 0, s1 = 0;
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                s0 = gemv_dot_u8s8(codes[m] & 0x0F0F0F0Fu, x[m], s0);
+                s1 = gemv_dot_u8s8((codes[m] >> 4) & 0x0F0F0F0Fu, x[8 + m], s1);
+            }
+            const float* xd = in.xd + 2u * unit;
+            const float* xs = in.xs + 2u * unit;
+            acc_sum += d * (float(scales & 255u) * xd[0] * float(s0) + float(scales >> 8) * xd[1] * float(s1))
+                     - dmin * (float(mins & 255u) * xs[0] + float(mins >> 8) * xs[1]);
+        }
+    } else {
+        const uint4 h0 = reinterpret_cast<const uint4*>(block + 16u)[0];
+        const uint4 h1 = reinterpret_cast<const uint4*>(block + 16u)[1];
+        #pragma unroll
+        for (uint32_t pair = 0; pair < 4u; ++pair) {
+            const uint4* packed = reinterpret_cast<const uint4*>(block + 48u + 32u * pair);
+            const uint32_t unit = blk_idx * 4u + pair;
+            float r[1];
+            GemvQ8<13>::template dots<1>(GemvQ8<13>::Unit{header, packed[0], packed[1], h0, h1}, unit, GemvQ8<13>::Staged<0>{in, unit}, r);
+            acc_sum += r[0];
+        }
+    }
+    return acc_sum;
+}
+
 // RDNA4 INT8-activation gate+up+SiLU of K-quant routed experts (Q4_K 12, Q5_K 13: Qwen4-35B-A3B's UD-Q4_K_XL), their rows as the GGUF
-// lays them out: resident_expert_pairs_q8's block (8 waves, two lanes a row, eight gate and eight up rows a wave, 64 rows a block), each
-// lane's 64-value units on the GEMV's INT8 dots (GemvQ8<kind>: a group's minimum against the input's F32 sum of it), the inputs being
-// resident_route's (INT8 values, a scale to every 32, and the sums after the rows: expert_q8_sums_words).
+// lays them out: 8 waves, 4 lanes/row (4 gate + 4 up rows/wave = 32 rows/block -> 16 blocks/route on Qwen4, saturating all 64 CUs even at V=1),
+// reading whole 256-value K-quant blocks (header and Q5_K high bits loaded once per 256 values, only 2 blocks/lane).
 template<class M, int routed>
 __global__ void __launch_bounds__(256) resident_expert_pairs_kq8(const MoeGroup* groups, const int32_t* selected,
                                                                  const uint32_t* q8_rows, const float* gate_up,
                                                                  float* product, size_t shared_cols) { SD_KERNEL_ACQUIRE;
     static_assert(routed == 12 || routed == 13);
     constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
-    constexpr uint32_t lanes = 2, half = 8;
-    static_assert(F % 64 == 0 && H % 256 == 0, "whole blocks of a route's rows; whole K-quant blocks of a row");
-    constexpr uint32_t blocks_per_route = uint32_t(F / 64), routed_blocks = uint32_t(K) * blocks_per_route;
+    constexpr uint32_t lanes = 4, half = 4, blk_bytes = routed == 12 ? 144u : 176u, n_blocks = uint32_t(H / 256);
+    static_assert(F % 32 == 0 && H % 256 == 0, "whole blocks of a route's rows; whole K-quant blocks of a row");
+    constexpr uint32_t blocks_per_route = uint32_t(F / 32), routed_blocks = uint32_t(K) * blocks_per_route;
     const size_t token = blockIdx.y;
     const float* own = gate_up + token * (K + 1) * 2 * F;
     float* products = product + token * (K + 1) * F;
-    if (blockIdx.x >= routed_blocks) {
+    if (shared_cols && blockIdx.x >= routed_blocks) {
         const size_t i = size_t(blockIdx.x - routed_blocks) * 256 + threadIdx.x;
         if (i < shared_cols) {
             const float gate = own[K * 2 * F + i];
@@ -458,25 +509,23 @@ __global__ void __launch_bounds__(256) resident_expert_pairs_kq8(const MoeGroup*
     const uint8_t* data = m.data + size_t(row) * m.row_bytes;
     float sum = 0.0f;
     #pragma unroll 1
-    for (uint32_t unit = sub; unit < uint32_t(H / 64); unit += lanes) {
-        float r[1];
-        GemvQ8<routed>::template dots<1>(data, unit, in, r);
-        sum += r[0];
-    }
+    for (uint32_t b = sub; b < n_blocks; b += lanes)
+        sum += moe_kq8_block_dot<routed>(data + size_t(b) * blk_bytes, b, in);
+    sum += __shfl_xor(sum, 2, 32);
     sum += __shfl_xor(sum, 1, 32);
     const float up = __shfl(sum, int((lane + half * lanes) % 32), 32);
     if (group < half && sub == 0) products[route * F + row] = sum * hc_sigmoid(sum) * up;
 }
 
-// RDNA4 INT8-activation MoE down of K-quant routed experts (Q5_K 13, Q6_K 14) and the Q8_0 shared expert: resident_expert_down_q8's block
-// (8 waves, two lanes a row, 128 rows a block, hidden / 128 blocks a route), the route's product staged in LDS as INT8 groups of 32 with
-// their scales and F32 sums, each lane's units on the GEMV's INT8 dots (GemvQ8<kind>).
+// RDNA4 INT8-activation MoE down of K-quant routed experts (Q5_K 13, Q6_K 14) and the Q8_0 or Q5_K shared expert:
+// 8 waves, 2 lanes/row (16 rows/wave = 128 rows/block -> hidden / 128 = 16 blocks/route on Qwen4),
+// reading whole 256-value K-quant blocks for Q5_K (1 block/lane).
 template<class M, int routed>
 __global__ void __launch_bounds__(256) resident_expert_down_kq8(const MoeGroup* groups, const int32_t* selected,
                                                                 size_t experts, const float* product, float* outputs) { SD_KERNEL_ACQUIRE;
     static_assert(routed == 13 || routed == 14);
     constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
-    constexpr uint32_t blocks_per_route = uint32_t(H / 128), units = uint32_t(F / GemvQ8<routed>::elements);
+    constexpr uint32_t lanes = 2u, blocks_per_route = uint32_t(H / 128), units = uint32_t(F / GemvQ8<routed>::elements);
     static_assert(H % 128 == 0 && F % 256 == 0, "whole blocks of a route's output rows; whole K-quant blocks of a row");
     const size_t token = blockIdx.y, route = blockIdx.x / blocks_per_route, block_in_route = blockIdx.x % blocks_per_route;
     const size_t expert = route < K ? size_t(selected[token * K + route]) : experts;
@@ -494,18 +543,31 @@ __global__ void __launch_bounds__(256) resident_expert_down_kq8(const MoeGroup* 
     const size_t row = (block_in_route * 8u + wave) * 16u + (lane >> 1);
     const uint8_t* row_ptr = m.data + row * m.row_bytes;
     float sum = 0.0f;
+    const GemvQ8Input in{xq, xd, xs, 0};
     if (route < K) {
-        const GemvQ8Input in{xq, xd, xs, 0};
-        #pragma unroll 1
-        for (uint32_t u = sub; u < units; u += 2u) {
-            float r[1];
-            GemvQ8<routed>::template dots<1>(row_ptr, u, in, r);
-            sum += r[0];
+        if constexpr (routed == 13) {
+            constexpr uint32_t n_blocks = uint32_t(F / 256);
+            #pragma unroll 1
+            for (uint32_t b = sub; b < n_blocks; b += lanes)
+                sum += moe_kq8_block_dot<13>(row_ptr + size_t(b) * 176u, b, in);
+        } else {
+            #pragma unroll 1
+            for (uint32_t u = sub; u < units; u += lanes) {
+                float r[1];
+                GemvQ8<14>::template dots<1>(row_ptr, u, in, r);
+                sum += r[0];
+            }
         }
+    } else if (m.kind == 13) {
+        // Shared expert down in Q5_K (e.g. Qwen4 MTP layer blk.40, cols = ffn or ffn / 2)
+        const uint32_t n_blocks = uint32_t(m.cols / 256u);
+        #pragma unroll 1
+        for (uint32_t b = sub; b < n_blocks; b += lanes)
+            sum += moe_kq8_block_dot<13>(row_ptr + size_t(b) * 176u, b, in);
     } else {
         // The shared expert's down (Q8_0, cols = ffn or its half in a layer part)
         #pragma unroll 1
-        for (uint32_t u = sub; u < n_groups; u += 2u) {
+        for (uint32_t u = sub; u < n_groups; u += lanes) {
             const uint8_t* blk = row_ptr + u * 34u;
             const float d = gemv_half(*reinterpret_cast<const uint16_t*>(blk));
             const gemv_word4 q0 = *reinterpret_cast<const gemv_word4_u*>(blk + 2);
@@ -520,6 +582,208 @@ __global__ void __launch_bounds__(256) resident_expert_down_kq8(const MoeGroup* 
     }
     sum += __shfl_xor(sum, 1, 32);
     if (sub == 0) outputs[token * (K + 1) * H + route * H + row] = sum;
+}
+
+// Fused Qwen4 Router (256x2048 BF16) + Mix (1x2048 BF16) + parallel V-wave Top-8 Softmax + Shared Gate/Up (256x2048 Q8_0 or Q5_K) + SiLU + Q8 input staging.
+// Grid: 64 blocks x 256 threads (0..31: Router 8 rows/blk [1 row/wave, 32 lanes/row] + Mix + last-block parallel V-wave Top-8 with zero LDS/barriers;
+// 32..63: Shared Gate/Up+SiLU + blk32 q8_rows write). 100% 64-CU utilization, zero spin-wait, zero spill.
+template<class M, int V, int sh_kind>
+__global__ void __launch_bounds__(256) moe_qwen4_router_shared(Matrix router, Matrix mix, Matrix sh_gate, Matrix sh_up,
+                                                               const float* input, size_t input_stride,
+                                                               float* scores_buf, int32_t* selected, float* probabilities,
+                                                               float* product, uint32_t* q8_rows, uint32_t* barrier_rt) { SD_KERNEL_ACQUIRE;
+    static_assert(M::id == Qwen4::id && M::hidden == 2048 && M::top_k == 8 && M::ffn == 512 && V >= 1 && V <= 4 && (sh_kind == 8 || sh_kind == 13));
+    constexpr size_t H = 2048, K = 8, F = 512, E = 256;
+    const uint32_t t = threadIdx.x, wave = t >> 5, lane = t & 31u;
+    __shared__ union {
+        struct { float mred[V][8]; uint32_t is_last; } r;
+        struct { __align__(16) uint32_t xq[V][H / 4]; float xd[V][H / 32]; float xs[V][H / 32]; } s;
+    } lds;
+
+    if (blockIdx.x < 32u) {
+        const uint32_t row = blockIdx.x * 8u + wave;
+        const uint8_t* rptr = router.data + size_t(row) * router.row_bytes;
+        float sum[V] = {};
+        #pragma unroll 1
+        for (uint32_t u = lane; u < 256u; u += 32u) {
+            const uint4 w4 = *reinterpret_cast<const uint4*>(rptr + u * 16u);
+            const float w0 = __uint_as_float((w4.x & 0xFFFFu) << 16);
+            const float w1 = __uint_as_float(w4.x & 0xFFFF0000u);
+            const float w2 = __uint_as_float((w4.y & 0xFFFFu) << 16);
+            const float w3 = __uint_as_float(w4.y & 0xFFFF0000u);
+            const float w4f = __uint_as_float((w4.z & 0xFFFFu) << 16);
+            const float w5 = __uint_as_float(w4.z & 0xFFFF0000u);
+            const float w6 = __uint_as_float((w4.w & 0xFFFFu) << 16);
+            const float w7 = __uint_as_float(w4.w & 0xFFFF0000u);
+            #pragma unroll
+            for (int v = 0; v < V; ++v) {
+                const float* xv = input + size_t(v) * input_stride + u * 8u;
+                const float4 a0 = gemv_load4(xv), a1 = gemv_load4(xv + 4u);
+                float acc = sum[v];
+                acc = fmaf(w0, a0.x, acc); acc = fmaf(w1, a0.y, acc); acc = fmaf(w2, a0.z, acc); acc = fmaf(w3, a0.w, acc);
+                acc = fmaf(w4f, a1.x, acc); acc = fmaf(w5, a1.y, acc); acc = fmaf(w6, a1.z, acc); acc = fmaf(w7, a1.w, acc);
+                sum[v] = acc;
+            }
+        }
+        #pragma unroll
+        for (int v = 0; v < V; ++v) {
+            float s = sum[v];
+            s += __shfl_xor(s, 16, 32); s += __shfl_xor(s, 8, 32); s += __shfl_xor(s, 4, 32);
+            s += __shfl_xor(s, 2, 32); s += __shfl_xor(s, 1, 32);
+            if (lane == 0) scores_buf[size_t(v) * 257u + row] = s;
+        }
+        if (blockIdx.x == 0u) {
+            const uint4 w4 = *reinterpret_cast<const uint4*>(mix.data + size_t(t) * 16u);
+            const float w0 = __uint_as_float((w4.x & 0xFFFFu) << 16);
+            const float w1 = __uint_as_float(w4.x & 0xFFFF0000u);
+            const float w2 = __uint_as_float((w4.y & 0xFFFFu) << 16);
+            const float w3 = __uint_as_float(w4.y & 0xFFFF0000u);
+            const float w4f = __uint_as_float((w4.z & 0xFFFFu) << 16);
+            const float w5 = __uint_as_float(w4.z & 0xFFFF0000u);
+            const float w6 = __uint_as_float((w4.w & 0xFFFFu) << 16);
+            const float w7 = __uint_as_float(w4.w & 0xFFFF0000u);
+            #pragma unroll
+            for (int v = 0; v < V; ++v) {
+                const float* xv = input + size_t(v) * input_stride + size_t(t) * 8u;
+                const float4 a0 = gemv_load4(xv), a1 = gemv_load4(xv + 4u);
+                float ms = fmaf(w0, a0.x, fmaf(w1, a0.y, fmaf(w2, a0.z, w3 * a0.w)))
+                         + fmaf(w4f, a1.x, fmaf(w5, a1.y, fmaf(w6, a1.z, w7 * a1.w)));
+                for (unsigned off = 16; off; off >>= 1) ms += __shfl_xor(ms, off, 32);
+                if (lane == 0) lds.r.mred[v][wave] = ms;
+            }
+            __syncthreads();
+            if (t == 0) {
+                #pragma unroll
+                for (int v = 0; v < V; ++v) {
+                    float tot = 0.0f;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) tot += lds.r.mred[v][i];
+                    scores_buf[size_t(v) * 257u + E] = tot;
+                }
+            }
+        }
+        __threadfence();
+        __syncthreads();
+        if (t == 0) lds.r.is_last = (atomicAdd(barrier_rt, 1u) == 31u) ? 1u : 0u;
+        __syncthreads();
+        if (!lds.r.is_last) return;
+        if (t == 0) *barrier_rt = 0u;
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        // Parallel Top-8 across V waves (each wave handles 1 token: 32 lanes x 8 experts = 256, zero LDS, zero barriers).
+        if (wave < uint32_t(V)) {
+            const uint32_t v = wave;
+            const float* sc = scores_buf + size_t(v) * 257u;
+            float vals[8]; int idxs[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t e = lane + 32u * uint32_t(j);
+                vals[j] = sc[e]; idxs[j] = int(e);
+            }
+            float top[K]; int top_idx[K];
+            #pragma unroll 1
+            for (int round = 0; round < int(K); ++round) {
+                float bv = vals[0]; int bi = idxs[0];
+                #pragma unroll
+                for (int j = 1; j < 8; ++j) {
+                    if (route_better(vals[j], idxs[j], bv, bi)) { bv = vals[j]; bi = idxs[j]; }
+                }
+                route_best(bv, bi);
+                top[round] = bv; top_idx[round] = bi;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    if (idxs[j] == bi) { vals[j] = -INFINITY; idxs[j] = 0x7fffffff; }
+                }
+            }
+            if (lane == 0) {
+                float sm = 0.0f, w[K];
+                #pragma unroll
+                for (size_t i = 0; i < K; ++i) { w[i] = expf(top[i] - top[0]); sm += w[i]; }
+                const float inv_sm = 1.0f / sm;
+                #pragma unroll
+                for (size_t i = 0; i < K; ++i) {
+                    selected[size_t(v) * K + i] = top_idx[i] < int(E) ? top_idx[i] : int(i);
+                    probabilities[size_t(v) * (K + 1) + i] = w[i] * inv_sm;
+                }
+                probabilities[size_t(v) * (K + 1) + K] = hc_sigmoid(sc[E]);
+            }
+        }
+        return;
+    }
+
+    const uint32_t sblk = blockIdx.x - 32u;
+    if (t < 64u) {
+        constexpr size_t groups = H / 32, row_words = expert_q8_row_words(H);
+        float* sums_base = reinterpret_cast<float*>(q8_rows + expert_q8_sums_words());
+        #pragma unroll
+        for (int v = 0; v < V; ++v) {
+            uint32_t* dst_xq = &lds.s.xq[v][t * 8u];
+            float* dst_xd = &lds.s.xd[v][t];
+            float* dst_xs = (sh_kind == 13) ? &lds.s.xs[v][t] : (sblk == 0u ? (sums_base + size_t(v) * groups + t) : nullptr);
+            gemv_q8_group(input + size_t(v) * input_stride + size_t(t) * 32u, dst_xq, dst_xd, dst_xs);
+            if (sblk == 0u) {
+                uint32_t* row_xq = q8_rows + size_t(v) * row_words;
+                float* row_xd = reinterpret_cast<float*>(row_xq + H / 4);
+                const uint4* src4 = reinterpret_cast<const uint4*>(dst_xq);
+                uint4* g4 = reinterpret_cast<uint4*>(row_xq + t * 8u);
+                g4[0] = src4[0]; g4[1] = src4[1];
+                row_xd[t] = *dst_xd;
+                if constexpr (sh_kind == 13) sums_base[size_t(v) * groups + t] = lds.s.xs[v][t];
+            }
+        }
+    }
+    __syncthreads();
+
+    const uint32_t row = sblk * 8u + wave;
+    const bool is_up = lane >= 16u;
+    const uint32_t sub = lane & 15u;
+    const uint8_t* ptr = (is_up ? sh_up.data : sh_gate.data) + size_t(row) * (is_up ? sh_up.row_bytes : sh_gate.row_bytes);
+    float sum[V] = {};
+    if constexpr (sh_kind == 8) {
+        #pragma unroll 1
+        for (uint32_t u = sub; u < 64u; u += 16u) {
+            const uint8_t* blk = ptr + u * 34u;
+            const float d = gemv_half(*reinterpret_cast<const uint16_t*>(blk));
+            const gemv_word4 q0 = *reinterpret_cast<const gemv_word4_u*>(blk + 2);
+            const gemv_word4 q1 = *reinterpret_cast<const gemv_word4_u*>(blk + 18);
+            #pragma unroll
+            for (int v = 0; v < V; ++v) {
+                const uint4* x4 = reinterpret_cast<const uint4*>(&lds.s.xq[v][u * 8u]);
+                const uint4 xa = x4[0], xb = x4[1];
+                int acc = 0;
+                acc = gemv_dot_s8s8(q0[0], xa.x, acc); acc = gemv_dot_s8s8(q0[1], xa.y, acc);
+                acc = gemv_dot_s8s8(q0[2], xa.z, acc); acc = gemv_dot_s8s8(q0[3], xa.w, acc);
+                acc = gemv_dot_s8s8(q1[0], xb.x, acc); acc = gemv_dot_s8s8(q1[1], xb.y, acc);
+                acc = gemv_dot_s8s8(q1[2], xb.z, acc); acc = gemv_dot_s8s8(q1[3], xb.w, acc);
+                sum[v] = fmaf(d * lds.s.xd[v][u], float(acc), sum[v]);
+            }
+        }
+    } else {
+        // Q5_K (kind 13, 32 pairs of 64 values across H=2048 -> 2 pairs/lane across 16 lanes).
+        #pragma unroll 1
+        for (uint32_t u = sub; u < 32u; u += 16u) {
+            const uint8_t* blk = ptr + size_t(u >> 2) * 176u;
+            const uint4 header = *reinterpret_cast<const uint4*>(blk);
+            const uint4 h0 = reinterpret_cast<const uint4*>(blk + 16u)[0];
+            const uint4 h1 = reinterpret_cast<const uint4*>(blk + 16u)[1];
+            const uint4* packed = reinterpret_cast<const uint4*>(blk + 48u + 32u * (u & 3u));
+            const GemvQ8<13>::Unit unit{header, packed[0], packed[1], h0, h1};
+            #pragma unroll
+            for (int v = 0; v < V; ++v) {
+                const GemvQ8Input in{lds.s.xq[v], lds.s.xd[v], lds.s.xs[v], 0};
+                float r[1];
+                GemvQ8<13>::template dots<1>(unit, u, GemvQ8<13>::Staged<0>{in, u}, r);
+                sum[v] += r[0];
+            }
+        }
+    }
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        float val = sum[v];
+        val += __shfl_xor(val, 8, 32); val += __shfl_xor(val, 4, 32);
+        val += __shfl_xor(val, 2, 32); val += __shfl_xor(val, 1, 32);
+        const float other = __shfl_xor(val, 16, 32);
+        if (lane == 0) product[size_t(v) * (K + 1) * F + K * F + row] = val * hc_sigmoid(val) * other;
+    }
 }
 #endif
 // shared_done: the shared expert's gate and up are in `output` already (moe_tokens_experts' router launch).
@@ -1504,7 +1768,45 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
     }
     uint32_t* q8_rows = pairs_q8 ? reinterpret_cast<uint32_t*>(d.expert_q8_scratch + expert_q8_rows_at) : nullptr;
 #endif
-    if (together) {
+    bool router_shared_fused = false;
+#if defined(__HIPCC__)
+    if constexpr (M::id == Qwen4::id) {
+        const Matrix& sh_g = plan.weights[experts * 3];
+        const Matrix& sh_u = plan.weights[experts * 3 + 1];
+        const bool sh_q8 = sh_g.kind == 8 && sh_u.kind == 8;
+        const bool sh_q5k = sh_g.kind == 13 && sh_u.kind == 13 &&
+            sh_g.row_bytes % 16 == 0 && sh_u.row_bytes % 16 == 0 &&
+            reinterpret_cast<uintptr_t>(sh_g.data) % 16 == 0 && reinterpret_cast<uintptr_t>(sh_u.data) % 16 == 0;
+        if (together && pairs_q8 && moe_router_fused_enabled() && tokens >= 1 && tokens <= 4 && experts == 256 &&
+            projections[0].kind == 30 && projections[1].kind == 30 && (sh_q8 || sh_q5k) &&
+            sh_g.rows == F / 2 && sh_u.rows == F / 2 &&
+            reinterpret_cast<uintptr_t>(projections[0].data) % 16 == 0 && reinterpret_cast<uintptr_t>(projections[1].data) % 16 == 0 &&
+            projections[0].row_bytes % 16 == 0 && projections[1].row_bytes % 16 == 0 &&
+            d.stream != d.side_stream && d.stream != d.helper_stream) {
+            uint32_t* br = d.flags + moe_router_barrier_word;
+            if (sh_q8) {
+                switch (tokens) {
+                    case 1: moe_qwen4_router_shared<M, 1, 8><<<64, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br); break;
+                    case 2: moe_qwen4_router_shared<M, 2, 8><<<64, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br); break;
+                    case 3: moe_qwen4_router_shared<M, 3, 8><<<64, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br); break;
+                    case 4: moe_qwen4_router_shared<M, 4, 8><<<64, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br); break;
+                }
+            } else {
+                switch (tokens) {
+                    case 1: moe_qwen4_router_shared<M, 1, 13><<<64, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br); break;
+                    case 2: moe_qwen4_router_shared<M, 2, 13><<<64, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br); break;
+                    case 3: moe_qwen4_router_shared<M, 3, 13><<<64, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br); break;
+                    case 4: moe_qwen4_router_shared<M, 4, 13><<<64, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br); break;
+                }
+            }
+            check(hipGetLastError());
+            router_shared_fused = true;
+        }
+    }
+#endif
+    if (router_shared_fused) {
+        // Router, mix, Top-8, q8_rows, and shared gate/up+SiLU already computed in moe_qwen4_router_shared.
+    } else if (together) {
         Matrix list[4]={projections[0],projections[1],plan.weights[experts*3],plan.weights[experts*3+1]};
         list[0].output_offset=scores; list[1].output_offset=scores+experts;
         list[2].output_offset=K*2*F; list[3].output_offset=K*2*F+F;
@@ -1523,18 +1825,19 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
                                                                experts+1,experts+1);
     }
     if (paired) {
-        const unsigned shared_cols=unsigned(plan.weights[experts*3].rows);
+        const unsigned shared_cols=router_shared_fused ? 0u : unsigned(plan.weights[experts*3].rows);
 #if defined(__HIPCC__)
         if (pairs_q8) {
-            const unsigned shared_blocks = (shared_cols + 255) / 256;
+            const unsigned shared_blocks = shared_cols ? (shared_cols + 255) / 256 : 0u;
             const dim3 grid(unsigned(K * F / 64) + shared_blocks, unsigned(tokens));
+            const dim3 kq_grid(unsigned(K * F / 32) + shared_blocks, unsigned(tokens));
             switch (routed) {
                 case 16: resident_expert_pairs_q8<M,16><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
                 case 18: resident_expert_pairs_q8<M,18><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
                 case 21: resident_expert_pairs_q8<M,21><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
                 case 22: resident_expert_pairs_q8<M,22><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
-                case 12: resident_expert_pairs_kq8<M,12><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
-                case 13: resident_expert_pairs_kq8<M,13><<<grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
+                case 12: resident_expert_pairs_kq8<M,12><<<kq_grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
+                case 13: resident_expert_pairs_kq8<M,13><<<kq_grid,256,0,d.stream>>>(moe.groups,moe.selected,q8_rows,gate_up,product,shared_cols); break;
             }
             check(hipGetLastError());
         } else
@@ -1567,11 +1870,14 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
                 break;
             }
         }
+    const Matrix& sh_down = plan.weights[experts * 3 + 2];
+    const bool sh_down_ok = (sh_down.kind == 8 || (sh_down.kind == 13 && (down_kind == 13 || down_kind == 14) &&
+                             sh_down.cols % 256 == 0 && sh_down.row_bytes % 16 == 0 &&
+                             (!sh_down.data || reinterpret_cast<uintptr_t>(sh_down.data) % 16 == 0))) &&
+                            sh_down.rows == H && (sh_down.cols == F / 2 || sh_down.cols == F);
     const bool down_q8 = together && d.rdna4 && d.q8_wide && expert_down_q8_enabled() &&
         !plan.mapped[2] && (down_kind == 20 || down_kind == 42 || ((down_kind == 13 || down_kind == 14) && F % 256 == 0)) && down_aligned &&
-        plan.weights[2].rows == H && plan.weights[2].cols == F &&
-        plan.weights[experts * 3 + 2].kind == 8 && plan.weights[experts * 3 + 2].rows == H &&
-        (plan.weights[experts * 3 + 2].cols == F / 2 || plan.weights[experts * 3 + 2].cols == F);
+        plan.weights[2].rows == H && plan.weights[2].cols == F && sh_down_ok;
     if (down_q8) {
         const dim3 grid(unsigned((K + 1) * (H / 128)), unsigned(tokens));
         switch (down_kind) {

@@ -567,11 +567,16 @@ impl Model {
         Ok(())
     }
 
-    /// Note the tokens past DRAFT_ROWS among `tokens` (entering the history) for the draft's vocabulary.
+    pub(crate) fn draft_rows(&self) -> u64 {
+        if self.weights.shape.model == crate::shape::QWEN4.model { QWEN4_DRAFT_ROWS } else { DRAFT_ROWS }
+    }
+
+    /// Note the tokens past draft_rows() among `tokens` (entering the history) for the draft's vocabulary.
     pub(super) fn draft_note(&mut self, tokens: &[u32]) {
+        let rows = self.draft_rows();
         if self.draft_vocabulary {
             for &token in tokens {
-                if u64::from(token) >= DRAFT_ROWS && (token as usize) < VOCABULARY && self.draft_extras.insert(token) {
+                if u64::from(token) >= rows && (token as usize) < VOCABULARY && self.draft_extras.insert(token) {
                     self.draft_pending.push(token);
                 }
             }
@@ -582,11 +587,12 @@ impl Model {
     pub(super) fn draft_vocabulary_update(&mut self) -> Result<()> {
         let Some((pending, reset)) = self.draft_vocabulary_pending() else { return Ok(()) };
         let dflash2 = self.weights.dflash2;
+        let rows = self.draft_rows();
         self.with_operands(|model| Ok(vec![model.projection("output.weight")?]), |group, operands| {
             if dflash2 {
-                group.draft_vocabulary_dflash2(&operands[0], DRAFT_ROWS, &pending, reset)
+                group.draft_vocabulary_dflash2(&operands[0], rows, &pending, reset)
             } else {
-                group.draft_vocabulary(&operands[0], DRAFT_ROWS, &pending, reset)
+                group.draft_vocabulary(&operands[0], rows, &pending, reset)
             }
         })?;
         Ok(())
@@ -597,12 +603,13 @@ impl Model {
         if self.draft_pending.is_empty() {
             return None;
         }
+        let rows = self.draft_rows();
         let reset = self.draft_extras.len() > DRAFT_EXTRAS;
         if reset {
             self.draft_extras.clear();
             self.draft_pending.clear();
             for &token in self.history.iter().rev() {
-                if u64::from(token) >= DRAFT_ROWS && self.draft_extras.insert(token) {
+                if u64::from(token) >= rows && self.draft_extras.insert(token) {
                     self.draft_pending.push(token);
                     if self.draft_pending.len() == DRAFT_EXTRAS {
                         break;

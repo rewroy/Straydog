@@ -1174,8 +1174,9 @@ impl Model {
     fn chain_vocabulary(&mut self) -> Result<()> {
         let Some((pending, reset)) = self.draft_vocabulary_pending() else { return Ok(()) };
         let last = self.group.backends.len() - 1;
+        let rows = self.draft_rows();
         self.with_operands(|model| Ok(vec![model.projection("output.weight")?]), |group, operands| {
-            group.backends[last].draft_vocabulary(&operands[0], crate::model::DRAFT_ROWS, &pending, reset)
+            group.backends[last].draft_vocabulary(&operands[0], rows, &pending, reset)
         })
     }
 
