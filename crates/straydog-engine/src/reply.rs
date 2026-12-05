@@ -205,7 +205,8 @@ pub struct ToolCall {
 /// The template's tool-call markup held back from the answer and parsed at the end. Only
 /// an opener at a line start counts; markup that does not parse is released as text.
 pub struct ToolCallSplitter {
-    string_parameters: Vec<(String, Vec<String>)>,
+    /// Each tool's parameters by what its schema says they are.
+    parameters: Vec<(String, Kinds)>,
     enabled: bool,
     carry: String,
     markup: Option<String>,
@@ -236,13 +237,64 @@ fn is_string_schema(schema: Option<&Value>) -> bool {
         && kinds.iter().all(|kind| matches!(kind.as_str(), Some("string" | "null")))
 }
 
+/// A schema of a boolean: `"boolean"`, or that and `"null"`.
+fn is_boolean_schema(schema: &Value) -> bool {
+    let kinds: Vec<&Value> = match schema.get("type") {
+        Some(Value::Array(kinds)) => kinds.iter().collect(),
+        Some(kind) => vec![kind],
+        None => return false,
+    };
+    kinds.iter().any(|kind| kind.as_str() == Some("boolean"))
+        && kinds.iter().all(|kind| matches!(kind.as_str(), Some("boolean" | "null")))
+}
+
+/// A tool's parameters by what its schema says they are: how Qwen's values, which its markup writes as text, are read.
+#[derive(Default)]
+struct Kinds {
+    strings: Vec<String>,
+    booleans: Vec<String>,
+}
+
+impl Kinds {
+    fn string(&self, key: &str) -> bool {
+        self.strings.iter().any(|known| known == key)
+    }
+
+    fn boolean(&self, key: &str) -> bool {
+        self.booleans.iter().any(|known| known == key)
+    }
+}
+
+/// A Qwen value of a parameter whose schema says boolean, as Qwen's own tool-call reader takes it: true or false in any case. A model
+/// writes Python's `True` there, which is no JSON: passed on as the string "True", a client read it as false (a command meant to go on
+/// in the background held the agent until its time ran out). None for any other text, which is read as any value is.
+fn qwen_boolean(value: &str) -> Option<bool> {
+    match python_strip(value).to_ascii_lowercase().as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// A Qwen value as the call's arguments hold it: a string parameter's text as it is, true or false for a boolean's ([`qwen_boolean`]),
+/// and otherwise its JSON (the template writes non-strings with tojson), or the text where it is no JSON.
+fn qwen_value(text: &str, kinds: Option<&Kinds>, key: &str) -> Value {
+    if kinds.is_some_and(|kinds| kinds.string(key)) {
+        return Value::Str(text.to_string());
+    }
+    if let Some(boolean) = kinds.filter(|kinds| kinds.boolean(key)).and_then(|_| qwen_boolean(text)) {
+        return Value::Bool(boolean);
+    }
+    pyjson::parse(text).unwrap_or_else(|_| Value::Str(text.to_string()))
+}
+
 impl ToolCallSplitter {
     pub fn new(tools: Option<&Value>) -> ToolCallSplitter {
         ToolCallSplitter::with_markup(tools, Markup::Qwen)
     }
 
     pub fn with_markup(tools: Option<&Value>, format: Markup) -> ToolCallSplitter {
-        let mut string_parameters = Vec::new();
+        let mut parameters = Vec::new();
         let list = match tools {
             Some(Value::Array(list)) => list.as_slice(),
             _ => &[],
@@ -250,18 +302,20 @@ impl ToolCallSplitter {
         for tool in list {
             let Some(function @ Value::Object(_)) = tool.get("function") else { continue };
             let Some(name) = function.get("name").and_then(Value::as_str) else { continue };
-            let mut strings = Vec::new();
+            let mut kinds = Kinds::default();
             if let Some(Value::Object(properties)) = function.get("parameters").and_then(|p| p.get("properties")) {
                 for (key, schema) in properties {
                     if is_string_schema(Some(schema)) {
-                        strings.push(key.clone());
+                        kinds.strings.push(key.clone());
+                    } else if is_boolean_schema(schema) {
+                        kinds.booleans.push(key.clone());
                     }
                 }
             }
-            string_parameters.push((name.to_string(), strings));
+            parameters.push((name.to_string(), kinds));
         }
         ToolCallSplitter {
-            string_parameters,
+            parameters,
             enabled: !list.is_empty(),
             carry: String::new(),
             markup: None,
@@ -300,7 +354,7 @@ impl ToolCallSplitter {
         if let Some(markup) = self.markup.as_mut() {
             markup.push_str(text);
             if let Some(writer) = self.writer.as_mut() {
-                writer.feed(text, &self.string_parameters);
+                writer.feed(text, &self.parameters);
             }
             return String::new();
         }
@@ -313,7 +367,7 @@ impl ToolCallSplitter {
         if let Some(start) = start {
             let markup = buffer.split_off(start);
             if let Some(writer) = self.writer.as_mut() {
-                writer.feed(&markup, &self.string_parameters);
+                writer.feed(&markup, &self.parameters);
             }
             self.markup = Some(markup);
             return buffer;
@@ -400,6 +454,11 @@ impl ToolCallSplitter {
         Some((calls, dropped, prose))
     }
 
+    /// What the schema of the tool so named says of its parameters (the last tool of the name, where the request gave two).
+    fn kinds(&self, name: &str) -> Option<&Kinds> {
+        self.parameters.iter().rev().find(|(tool, _)| tool == name).map(|(_, kinds)| kinds)
+    }
+
     /// A block's call among `calls`; `dropped` counts one it cannot read, or whose key comes twice.
     fn keep(&self, call: Option<BlockCall>, calls: &mut Vec<ToolCall>, dropped: &mut usize) {
         let Some((name, arguments)) = call else {
@@ -410,11 +469,10 @@ impl ToolCallSplitter {
             *dropped += 1;
             return;
         }
-        let strings = self.string_parameters.iter().rev().find(|(tool, _)| *tool == name).map(|(_, keys)| keys.as_slice());
+        let kinds = self.kinds(&name);
         let arguments = arguments.into_iter().map(|(key, value)| {
             let value = match value {
-                Value::Str(text) if !strings.is_some_and(|keys| keys.contains(&key)) =>
-                    pyjson::parse(&text).unwrap_or(Value::Str(text)),
+                Value::Str(text) => qwen_value(&text, kinds, &key),
                 value => value,
             };
             (key, value)
@@ -434,20 +492,14 @@ impl ToolCallSplitter {
             if !python_strip(&TOOL_PARAMETER.replace_all(body, "")).is_empty() {
                 return None;
             }
-            let strings = self.string_parameters.iter().rev().find(|(tool, _)| tool == name).map(|(_, keys)| keys.as_slice());
+            let kinds = self.kinds(name);
             let mut arguments: Vec<(String, Value)> = Vec::new();
             for parameter in TOOL_PARAMETER.captures_iter(body) {
                 let key = parameter[1].to_string();
                 if arguments.iter().any(|(existing, _)| *existing == key) {
                     return None;
                 }
-                let value = template_value(&parameter[2]);
-                let parsed = if strings.is_some_and(|keys| keys.contains(&key)) {
-                    Value::Str(value.to_string())
-                } else {
-                    // The template writes non-strings with tojson; anything else is text.
-                    pyjson::parse(value).unwrap_or_else(|_| Value::Str(value.to_string()))
-                };
+                let parsed = qwen_value(template_value(&parameter[2]), kinds, &key);
                 arguments.push((key, parsed));
             }
             calls.push(ToolCall {
@@ -529,6 +581,8 @@ struct CallWriter {
     key: String,
     /// Qwen: a string value's one leading newline (the template's) is still to be read away.
     lead: bool,
+    /// Qwen: the parameter in hand is a boolean by its tool's schema, whose value is shown as the final arguments read it ([`qwen_boolean`]).
+    boolean: bool,
     /// The bytes of `pending` that hold no close of a value read whole.
     checked: usize,
     pieces: Vec<ToolPiece>,
@@ -574,6 +628,7 @@ impl CallWriter {
             tool: String::new(),
             key: String::new(),
             lead: false,
+            boolean: false,
             checked: 0,
             pieces: Vec::new(),
         }
@@ -583,13 +638,13 @@ impl CallWriter {
         self.format.qwen_calls()
     }
 
-    fn feed(&mut self, text: &str, tools: &[(String, Vec<String>)]) {
+    fn feed(&mut self, text: &str, tools: &[(String, Kinds)]) {
         self.pending.push_str(text);
         while self.step(tools) {}
     }
 
     /// Reads what `pending` holds in the part in hand: whether that moved on, so that there may be more to read.
-    fn step(&mut self, tools: &[(String, Vec<String>)]) -> bool {
+    fn step(&mut self, tools: &[(String, Kinds)]) -> bool {
         match self.part {
             Part::Done => {
                 self.pending.clear();
@@ -747,7 +802,7 @@ impl CallWriter {
     }
 
     /// Qwen: a function's body, DSML: an invoke's: its next parameter, or its close.
-    fn body(&mut self, tools: &[(String, Vec<String>)]) -> bool {
+    fn body(&mut self, tools: &[(String, Kinds)]) -> bool {
         let rest = python_strip_start(&self.pending);
         let skipped = self.pending.len() - rest.len();
         let qwen = self.qwen();
@@ -782,10 +837,11 @@ impl CallWriter {
             return false;
         };
         let head = &after[..stop];
+        let mut boolean = false;
         let parameter = if qwen {
-            let strings = tools.iter().rev().find(|(tool, _)| *tool == self.tool).map(|(_, keys)| keys);
-            (!head.is_empty() && !head.chars().any(python_space))
-                .then(|| (head, strings.is_some_and(|keys| keys.iter().any(|key| key == head))))
+            let kinds = tools.iter().rev().find(|(tool, _)| *tool == self.tool).map(|(_, kinds)| kinds);
+            boolean = kinds.is_some_and(|kinds| kinds.boolean(head));
+            (!head.is_empty() && !head.chars().any(python_space)).then(|| (head, kinds.is_some_and(|kinds| kinds.string(head))))
         } else {
             dsml_parameter(head)
         };
@@ -798,6 +854,7 @@ impl CallWriter {
         self.parameters += 1;
         self.checked = 0;
         self.lead = string && qwen;
+        self.boolean = boolean;
         if string {
             let key = std::mem::take(&mut self.key);
             self.show(&format!("{key}\""));
@@ -874,11 +931,13 @@ impl CallWriter {
             End::Closed { value, after } => {
                 let raw = &self.pending[..value];
                 let value = if self.qwen() { template_value(raw) } else { raw };
-                let shown = match pyjson::parse(value) {
+                let boolean = (self.qwen() && self.boolean).then(|| qwen_boolean(value)).flatten();
+                let shown = match (boolean, pyjson::parse(value)) {
+                    (Some(boolean), _) => pyjson::dumps(&Value::Bool(boolean)),
                     // (a DSML value that is JSON stays as the model wrote it)
-                    Ok(parsed) if self.qwen() => pyjson::dumps(&parsed),
-                    Ok(_) => value.to_string(),
-                    Err(_) => pyjson::dumps(&Value::Str(value.to_string())),
+                    (None, Ok(parsed)) if self.qwen() => pyjson::dumps(&parsed),
+                    (None, Ok(_)) => value.to_string(),
+                    (None, Err(_)) => pyjson::dumps(&Value::Str(value.to_string())),
                 };
                 self.pending.drain(..after);
                 let key = std::mem::take(&mut self.key);
@@ -1601,6 +1660,30 @@ mod tests {
         let markup = "<tool_call>\n<function=unknown>\n<parameter=a>\n5\n</parameter>\n<parameter=b>\nfive\n</parameter>\n</function>\n</tool_call>";
         let calls = assert_written(Markup::Qwen, markup, &tools, &["unknown"], "");
         assert_eq!(calls[0].arguments, r#"{"a": 5, "b": "five"}"#);
+    }
+
+    /// A boolean parameter written as Python writes it (`True`), or in any other case, is true or false: in the final arguments, as they are
+    /// written and in a call read by repairing its markup, as Qwen's own reader takes it. Passed on as the string "True", it held an agent for
+    /// minutes: its command meant to go on in the background ran in the foreground until its time ran out. Other text stays the string it is,
+    /// and so does `True` where the schema says nothing of a boolean.
+    #[test]
+    fn a_boolean_parameter_in_any_case_is_a_boolean() {
+        let tools = create_file();
+        let call = |value: &str| format!("<tool_call>\n<function=create_file>\n<parameter=path>\na\n</parameter>\n<parameter=executable>\n{value}\n</parameter>\n</function>\n</tool_call>");
+        for (written, read) in [("True", "true"), ("FALSE", "false"), ("true", "true"), (" False ", "false")] {
+            let calls = assert_written(Markup::Qwen, &call(written), &tools, &["create_file"], "");
+            assert_eq!(calls[0].arguments, format!(r#"{{"path": "a", "executable": {read}}}"#), "{written:?}");
+            let mut splitter = ToolCallSplitter::new(Some(&tools));
+            assert_eq!(splitter.feed(&format!("{}\nDone.", call(written))), "");
+            let (text, calls) = splitter.finish();
+            assert!(splitter.repaired && text == "Done.", "{text:?}");
+            assert_eq!(calls[0].arguments, format!(r#"{{"path": "a", "executable": {read}}}"#), "{written:?}");
+        }
+        let calls = assert_written(Markup::Qwen, &call("yes"), &tools, &["create_file"], "");
+        assert_eq!(calls[0].arguments, r#"{"path": "a", "executable": "yes"}"#);
+        let markup = "<tool_call>\n<function=create_file>\n<parameter=lines>\nTrue\n</parameter>\n</function>\n</tool_call>";
+        let calls = assert_written(Markup::Qwen, markup, &tools, &["create_file"], "");
+        assert_eq!(calls[0].arguments, r#"{"lines": "True"}"#);
     }
 
     /// A block of JSON is a call only once it is whole: nothing is shown before. A slip shows what it showed and changes nothing.
