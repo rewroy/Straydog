@@ -111,7 +111,7 @@ void gdn_verify(Device& d, const DecoderLayer& plan, size_t steps, bool replay, 
 }
 
 // A layer's part on a device of two (qwen_parts.hpp).
-template<class M> void verify_layer_part(Device& d, DecoderLayer& plan, size_t steps, const VerifyLayout& v);
+template<class M> void verify_layer_part(Device& d, DecoderLayer& plan, size_t steps, const VerifyLayout& v, const DecoderLayer* next = nullptr);
 
 // The layout's rows from `first` on (an interleaved verification's second group): the same buffers, `first` rows in.
 template<class M>
@@ -476,7 +476,8 @@ float* verify_span_queue(Device& d, size_t begin, size_t end, size_t position, s
     auto submit = [&]() {
         for (size_t layer = begin; layer < end; ++layer) {
             DecoderLayer& plan = d.decoder.find(layer)->second;
-            if (plan.parts == 2) verify_layer_part<M>(d, plan, steps, v);
+            const DecoderLayer* next = layer + 1 < end ? &d.decoder.find(layer + 1)->second : nullptr;
+            if (plan.parts == 2) verify_layer_part<M>(d, plan, steps, v, next && next->parts == 2 ? next : nullptr);
             else verify_layer<M>(d, plan, steps, v);
         }
         check(hipGetLastError());
@@ -497,7 +498,10 @@ float* verify_span_queue(Device& d, size_t begin, size_t end, size_t position, s
                 chunk.insert(chunk.end(), plan.dependencies.begin(), plan.dependencies.end());
             }
             run_graph(d, "verify-span", chunk.data(), chunk.size(), (first * 64 + last) * 8 + steps, [&]() {
-                for (size_t layer = first; layer < last; ++layer) verify_layer_part<M>(d, d.decoder.find(layer)->second, steps, v);
+                for (size_t layer = first; layer < last; ++layer) {
+                    const DecoderLayer* next = layer + 1 < last ? &d.decoder.find(layer + 1)->second : nullptr;
+                    verify_layer_part<M>(d, d.decoder.find(layer)->second, steps, v, next && next->parts == 2 ? next : nullptr);
+                }
                 check(hipGetLastError());
             });
             first = last;

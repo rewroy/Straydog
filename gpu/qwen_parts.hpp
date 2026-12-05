@@ -34,6 +34,31 @@ __device__ __forceinline__ size_t qwen_inbox_at(size_t g) {
 struct QwenExpertPart {
     const float* outputs; const float* probabilities; const int32_t* selected; const MoeGroup* groups; bool shared;
 };
+// The HyperConnection that follows a sum: its weights' bytes (down, up, injection), read into the cache by the sum's launch while
+// it waits for the other device's part. The HyperConnection's lanes wait for their weight units one after another (~250 GB/s
+// from VRAM); from L2 they wait less. A range of 64-byte lines: `lines` of them from `data`.
+struct QwenAhead { const uint8_t* data[3]; uint32_t lines[3]; };
+constexpr unsigned qwen_ahead_threads = 12288;   // the read-ahead blocks' threads: 4.5 MB in about six lines a thread
+// One line in each 64 bytes of the ranges, four in flight a thread; the values only feed an empty asm (the loads stay).
+__device__ __forceinline__ void qwen_read_ahead(const QwenAhead& ahead, uint32_t block, uint32_t blocks) {
+    const uint32_t stride = blocks * blockDim.x;
+    uint32_t keep = 0;
+    #pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        const uint8_t* data = ahead.data[r];
+        const uint32_t lines = ahead.lines[r];
+        uint32_t i = block * blockDim.x + threadIdx.x;
+        for (; i + 3 * stride < lines; i += 4 * stride) {
+            const uint32_t a = *reinterpret_cast<const uint32_t*>(data + size_t(i) * 64);
+            const uint32_t b = *reinterpret_cast<const uint32_t*>(data + size_t(i + stride) * 64);
+            const uint32_t c = *reinterpret_cast<const uint32_t*>(data + size_t(i + 2 * stride) * 64);
+            const uint32_t e = *reinterpret_cast<const uint32_t*>(data + size_t(i + 3 * stride) * 64);
+            keep ^= a ^ b ^ c ^ e;
+        }
+        for (; i < lines; i += stride) keep ^= *reinterpret_cast<const uint32_t*>(data + size_t(i) * 64);
+    }
+    asm volatile("" :: "v"(keep));
+}
 // Vectorized 2-rank all-reduce + residual stream update for 1..8 decode/verify rows (hidden / 4 float4s per row: Qwen3.8 640).
 // Single row (multi == false): 1 block x hidden / 4 threads (1 float4/thread, zero grid-barrier atomic).
 // Multiple rows (multi == true): 2*steps blocks x hidden / 8 threads (1 float4/thread, up to 16 CUs in parallel).
@@ -41,7 +66,10 @@ struct QwenExpertPart {
 template<class M, bool experts, bool multi>
 __global__ void __launch_bounds__(multi ? M::hidden / 8 : M::hidden / 4) qwen_part_sum(const float* part, QwenExpertPart moe, uint32_t steps, float* hidden,
                                                                    const float* mixed, size_t mixed_stride, uint32_t* state, uint32_t* peer_flag,
-                                                                   float* peer_inbox, const float* inbox, size_t capacity, uint64_t timeout) { SD_KERNEL_ACQUIRE;
+                                                                   float* peer_inbox, const float* inbox, size_t capacity, uint64_t timeout,
+                                                                   QwenAhead ahead, uint32_t sum_blocks) { SD_KERNEL_ACQUIRE;
+    // (the blocks past the sum's read the next HyperConnection's weights into the cache, on CUs the sum leaves idle while it waits)
+    if (blockIdx.x >= sum_blocks) { qwen_read_ahead(ahead, blockIdx.x - sum_blocks, gridDim.x - sum_blocks); return; }
     constexpr uint32_t H = uint32_t(M::hidden), K = uint32_t(M::top_k);
     static_assert(M::hidden % 8 == 0 && M::hidden / 8 > M::top_k, "a thread a float4, and the routes' flags within the block");
     __shared__ uint32_t sent;
@@ -92,7 +120,7 @@ __global__ void __launch_bounds__(multi ? M::hidden / 8 : M::hidden / 4) qwen_pa
     __syncthreads();
     if (!threadIdx.x) {
         if constexpr (multi) {
-            if (atomicAdd(state + 3, 1u) == gridDim.x - 1) {
+            if (atomicAdd(state + 3, 1u) == sum_blocks - 1) {
                 state[3] = 0;
                 state[0] = next;
                 __threadfence_system();
@@ -291,20 +319,32 @@ __global__ void qwen_gather_receive(size_t steps, size_t first, size_t count, co
         }
     }
 }
-// `part` null: the part is the experts' of `moe` (verify_layer_part's).
+// `part` null: the part is the experts' of `moe` (verify_layer_part's). `next`: the HyperConnection after the sum (hc_operands'
+// matrices), its weights read into the cache while the sum waits.
 template<class M>
 void qwen_sum_rows(Device& d, const float* part, size_t steps, float* hidden, const float* mixed, size_t mixed_stride,
-                   const TokenMoe* moe = nullptr) {
+                   const TokenMoe* moe = nullptr, const Matrix* next = nullptr) {
     SumLink& link = d.sums;
     if (!link.peer || !steps || steps > size_t(gemv_wide_vectors) || steps * qwen_inbox_row > link.capacity || (!part && !moe))
         throw std::runtime_error("invalid Straydog part sum");
 #if defined(__HIPCC__)
     constexpr unsigned one = unsigned(M::hidden / 4), half = unsigned(M::hidden / 8);   // (Qwen3.8: 640 and 320 threads)
     const QwenExpertPart experts = part ? QwenExpertPart{} : QwenExpertPart{moe->outputs, moe->probabilities, moe->selected, moe->groups, moe->plan->shared};
-    #define SD_PART_SUM(HOLDS, MULTI, GRID, BLOCK) qwen_part_sum<M, HOLDS, MULTI><<<GRID, BLOCK, 0, d.stream>>>(part, experts, uint32_t(steps), hidden, mixed, mixed_stride, link.state, \
-        link.peer_flag, link.peer_inbox, link.inbox, link.capacity, d.await_timeout)
-    if (steps == 1) { if (part) SD_PART_SUM(false, false, 1, one); else SD_PART_SUM(true, false, 1, one); }
-    else { if (part) SD_PART_SUM(false, true, unsigned(steps * 2), half); else SD_PART_SUM(true, true, unsigned(steps * 2), half); }
+    // (Qwen4's HyperConnection, 4.5 MB of Q8_0, fits the R9700's L2 with room: its passes 0.13-0.16 ms shorter after 4K-90K-token
+    // prompts. Qwen3.8's, about 7 MB, made its passes 0.25-0.5 ms longer after a 20K-token prompt: it reads nothing ahead.)
+    if constexpr (M::id != Qwen4::id) next = nullptr;
+    QwenAhead ahead{};
+    if (next)
+        for (int r = 0; r < 3; ++r) {
+            ahead.data[r] = next[r + 1].data;
+            ahead.lines[r] = next[r + 1].data ? uint32_t(next[r + 1].rows * next[r + 1].row_bytes / 64) : 0;
+        }
+    const unsigned sum_blocks = steps == 1 ? 1 : unsigned(steps * 2), threads = steps == 1 ? one : half;
+    const unsigned grid = sum_blocks + (next ? qwen_ahead_threads / threads : 0);
+    #define SD_PART_SUM(HOLDS, MULTI) qwen_part_sum<M, HOLDS, MULTI><<<grid, threads, 0, d.stream>>>(part, experts, uint32_t(steps), hidden, mixed, mixed_stride, link.state, \
+        link.peer_flag, link.peer_inbox, link.inbox, link.capacity, d.await_timeout, ahead, sum_blocks)
+    if (steps == 1) { if (part) SD_PART_SUM(false, false); else SD_PART_SUM(true, false); }
+    else { if (part) SD_PART_SUM(false, true); else SD_PART_SUM(true, true); }
     #undef SD_PART_SUM
     check(hipGetLastError());
 #else
@@ -511,8 +551,9 @@ void qwen_part_matrices(const DecoderLayer& plan, bool linear, Matrix (&m)[6]) {
 
 // verify_layer's steps for a part: the attention or DeltaNet heads of the part into its part of the output projection, summed
 // into the streams; then the experts it holds, summed alike.
+// `next`: the layer after it in the same launch sequence (its first HyperConnection's weights read ahead by this layer's last sum).
 template<class M>
-void verify_layer_part(Device& d, DecoderLayer& plan, size_t steps, const VerifyLayout& v) {
+void verify_layer_part(Device& d, DecoderLayer& plan, size_t steps, const VerifyLayout& v, const DecoderLayer* next) {
     using H = QwenHeads<M, 2>;
     constexpr size_t W = M::hidden;
     void* const* pointers = plan.pointers.data(); const int* kinds = plan.kinds.data();
@@ -543,12 +584,14 @@ void verify_layer_part(Device& d, DecoderLayer& plan, size_t steps, const Verify
                                   v.positions + verify_ropes, v.qsa, verify_qsa<M>, v.attended, steps);
         gemv(d, &m[5], 1, v.attended, v.branch, steps, H::query * 256, W);
     }
-    qwen_sum_rows<M>(d, v.branch, steps, v.hidden, v.mixed, W + 4);
     hc_operands<M>(pointers + 4 + attention, kinds + 4 + attention, hc);
+    qwen_sum_rows<M>(d, v.branch, steps, v.hidden, v.mixed, W + 4, nullptr, hc);
     hc_decode<M>(d, hc, true, v.hidden, d.output, v.mixed, steps, W + 4);
     const TokenMoe moe = token_moe<M>(d, plan.moe, steps);
     moe_tokens_experts<M>(d, moe, steps, v.mixed, W + 4);
-    qwen_sum_rows<M>(d, nullptr, steps, v.hidden, v.mixed, W + 4, &moe);
+    Matrix after[4];
+    if (next) hc_operands<M>(next->pointers.data(), next->kinds.data(), after);
+    qwen_sum_rows<M>(d, nullptr, steps, v.hidden, v.mixed, W + 4, &moe, next ? after : nullptr);
     dflash2_tap_verify<M>(d, plan.index, v.hidden, 0, steps);
 }
 
