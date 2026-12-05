@@ -27,7 +27,7 @@ const PROMPTS: [&str; 6] = [
 fn run(model_dir: &PathBuf, id: bundle::Id, devices: &[usize], budget: u64, precision: &str, steps: usize)
        -> Result<Vec<(Vec<u32>, Vec<Vec<f32>>)>, String> {
     std::env::set_var("STRAYDOG_ENGRAM", precision);
-    let mut group = Group::new(devices, &vec![budget; devices.len()], SplitMode::Experts)?;
+    let mut group = Group::new(devices, &vec![budget; devices.len()], SplitMode::Experts, straydog_engine::shape::QWEN38)?;
     group.configure_gemm(2, true)?;
     let weights = Weights::open(model_dir, id, None, straydog_engine::host::host_memory_bytes(), &|_, _, _| {})?;
     let table = weights.table.as_ref().map_or_else(|| "its own".to_string(), |table| table.precision.clone());

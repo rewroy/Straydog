@@ -102,7 +102,7 @@ mod wait_recovery_gpu {
         let drafter = std::env::var_os("STRAYDOG_DRAFTER").map(std::path::PathBuf::from);
         let bundle = crate::bundle::Id::find(Some(crate::bundle::MODEL), None, &quant).expect("a known Qwen bundle");
         let budget = 6 << 30;
-        let mut group = Group::new(&[0], &[budget], crate::group::SplitMode::Experts).unwrap();
+        let mut group = Group::new(&[0], &[budget], crate::group::SplitMode::Experts, crate::shape::QWEN38).unwrap();
         group.configure_gemm(2, true).unwrap();
         let weights = Weights::open(&std::path::PathBuf::from(root), bundle, drafter.as_deref(),
                                     crate::host::host_memory_bytes(), &|_, _, _| {}).unwrap();
@@ -181,7 +181,7 @@ mod wait_recovery_gpu {
         let quant = std::env::var("STRAYDOG_MODEL_QUANT").unwrap_or_else(|_| "UD-IQ1_S".into());
         let drafter = std::env::var_os("STRAYDOG_DRAFTER").map(std::path::PathBuf::from);
         let bundle = crate::bundle::Id::find(Some(crate::bundle::MODEL), None, &quant).expect("a known Qwen bundle");
-        let mut group = Group::new(&[0], &[6 << 30], crate::group::SplitMode::Experts).unwrap();
+        let mut group = Group::new(&[0], &[6 << 30], crate::group::SplitMode::Experts, crate::shape::QWEN38).unwrap();
         group.configure_gemm(2, true).unwrap();
         let weights = Weights::open(&std::path::PathBuf::from(root), bundle, drafter.as_deref(),
                                     crate::host::host_memory_bytes(), &|_, _, _| {}).unwrap();
@@ -246,8 +246,8 @@ mod placement_candidate_tests {
             (48, [true, true], [true, true]),
         ] {
             for (index, drafting) in [false, true].into_iter().enumerate() {
-                assert_eq!(kv_fits_budget(262144, drafting, KvFormat::Q8, budget_gib << 30), q8[index], "Q8, {budget_gib} GiB, MTP={drafting}");
-                assert_eq!(kv_fits_budget(262144, drafting, KvFormat::F16, budget_gib << 30), f16[index], "FP16, {budget_gib} GiB, MTP={drafting}");
+                assert_eq!(kv_fits_budget(262144, drafting, KvFormat::Q8, budget_gib << 30, crate::shape::QWEN38), q8[index], "Q8, {budget_gib} GiB, MTP={drafting}");
+                assert_eq!(kv_fits_budget(262144, drafting, KvFormat::F16, budget_gib << 30, crate::shape::QWEN38), f16[index], "FP16, {budget_gib} GiB, MTP={drafting}");
             }
         }
     }
@@ -261,9 +261,9 @@ mod placement_candidate_tests {
             (KvFormat::F16, false, 24u64 << 30),
             (KvFormat::F16, true, 26u64 << 30),
         ] {
-            assert!(!kv_fits_budget(262144, drafting, format, threshold - 1));
-            assert!(kv_fits_budget(262144, drafting, format, threshold));
-            assert!(kv_fits_budget(262144, drafting, format, threshold + 1));
+            assert!(!kv_fits_budget(262144, drafting, format, threshold - 1, crate::shape::QWEN38));
+            assert!(kv_fits_budget(262144, drafting, format, threshold, crate::shape::QWEN38));
+            assert!(kv_fits_budget(262144, drafting, format, threshold + 1, crate::shape::QWEN38));
         }
     }
 
@@ -273,12 +273,12 @@ mod placement_candidate_tests {
         // Full residency still tries host K/V after it; this does not promise the partial gate fits.
         let budget = 11u64 << 29;
         for drafting in [false, true] {
-            assert!(kv_fits_budget(65536, drafting, KvFormat::Q8, budget));
-            assert_eq!(placement_candidates(256, kv_fits_budget(65536, drafting, KvFormat::Q8, budget)),
+            assert!(kv_fits_budget(65536, drafting, KvFormat::Q8, budget, crate::shape::QWEN38));
+            assert_eq!(placement_candidates(256, kv_fits_budget(65536, drafting, KvFormat::Q8, budget, crate::shape::QWEN38)),
                        [(false, 256), (true, 256)]);
             // 128K retains the host-only candidate on the same card.
-            assert!(!kv_fits_budget(131072, drafting, KvFormat::Q8, budget));
-            assert_eq!(placement_candidates(256, kv_fits_budget(131072, drafting, KvFormat::Q8, budget)), [(true, 256)]);
+            assert!(!kv_fits_budget(131072, drafting, KvFormat::Q8, budget, crate::shape::QWEN38));
+            assert_eq!(placement_candidates(256, kv_fits_budget(131072, drafting, KvFormat::Q8, budget, crate::shape::QWEN38)), [(true, 256)]);
         }
     }
 
@@ -286,34 +286,34 @@ mod placement_candidate_tests {
     fn empty_kv_costs_nothing_and_nonempty_kv_never_fits_a_zero_budget() {
         for format in [KvFormat::Q8, KvFormat::F16] {
             for drafting in [false, true] {
-                assert!(kv_fits_budget(0, drafting, format, 0));
-                assert!(!kv_fits_budget(1, drafting, format, 0));
-                assert!(!kv_fits_budget(u64::MAX, drafting, format, u64::MAX));
+                assert!(kv_fits_budget(0, drafting, format, 0, crate::shape::QWEN38));
+                assert!(!kv_fits_budget(1, drafting, format, 0, crate::shape::QWEN38));
+                assert!(!kv_fits_budget(u64::MAX, drafting, format, u64::MAX, crate::shape::QWEN38));
             }
         }
         // Four planes, one position, twelve layers: quarter-budget rounding is exact.
-        assert!(!kv_fits_budget(1, false, KvFormat::Q8, 52_223));
-        assert!(kv_fits_budget(1, false, KvFormat::Q8, 52_224));
+        assert!(!kv_fits_budget(1, false, KvFormat::Q8, 52_223, crate::shape::QWEN38));
+        assert!(kv_fits_budget(1, false, KvFormat::Q8, 52_224, crate::shape::QWEN38));
     }
 
     #[test]
     fn the_conservative_host_estimate_keeps_its_fp16_kv_subtraction() {
-        assert_eq!(state_per_token(false), 26_112);
-        assert_eq!(state_per_token(true), 28_288);
+        assert_eq!(state_per_token(false, crate::shape::QWEN38), 26_112);
+        assert_eq!(state_per_token(true, crate::shape::QWEN38), 28_288);
         // Indexers, convolution and PLE remain in the host estimate after VRAM KV and recurrence are removed.
         let recurrence = 36 * 48 * 128 * 128 * 4;
-        assert_eq!(context_state_bytes(262144, false) - 12 * 262144 * KV_POSITION_BYTES - recurrence, 409_016_320);
-        assert_eq!(context_state_bytes(262144, true) - 13 * 262144 * KV_POSITION_BYTES - recurrence, 442_575_360);
+        assert_eq!(context_state_bytes(262144, false, crate::shape::QWEN38) - 12 * 262144 * KV_POSITION_BYTES - recurrence, 409_016_320);
+        assert_eq!(context_state_bytes(262144, true, crate::shape::QWEN38) - 13 * 262144 * KV_POSITION_BYTES - recurrence, 442_575_360);
     }
 
     #[test]
     fn the_partial_preflight_keeps_the_same_dense_weights_and_largest_staging_requirement() {
         let dense = vec![("blk.0.attn_qkv.weight".into(), 12345), ("output.weight".into(), 67890)];
         // IQ2_S gate/up + IQ4_NL down is 1971200 bytes; IQ4_XS gate/up raises it to 2662400.
-        assert_eq!(partial_requirements(dense.clone(), &[[22, 22, 20], [23, 23, 20]], 0),
+        assert_eq!(partial_requirements(dense.clone(), &[[22, 22, 20], [23, 23, 20]], 0, crate::shape::QWEN38),
                    [dense[0].clone(), dense[1].clone(), ("@hybrid:staging".into(), 219_414_528)]);
         // Wide reads retain their extra staging slots in the new preflight as in the partial gate.
-        assert_eq!(partial_requirements(dense.clone(), &[[22, 22, 20], [23, 23, 20]], 192),
+        assert_eq!(partial_requirements(dense.clone(), &[[22, 22, 20], [23, 23, 20]], 192, crate::shape::QWEN38),
                    [dense[0].clone(), dense[1].clone(), ("@hybrid:staging".into(), 730_595_328)]);
     }
 
@@ -337,20 +337,20 @@ mod placement_candidate_tests {
 
         assert_eq!(KvFormat::selected(), KvFormat::Q8, "this regression exercises Q8 placement");
         let budget = 4u64 << 30;
-        let group = Group::new(&[0], &[budget], SplitMode::Layer).unwrap();
+        let group = Group::new(&[0], &[budget], SplitMode::Layer, crate::shape::QWEN38).unwrap();
         let (used, _) = group.memory().unwrap();
         let kinds = [[22, 22, 20]; 48];
-        let staging = partial_requirements(Vec::new(), &kinds, 0)[0].1;
+        let staging = partial_requirements(Vec::new(), &kinds, 0, crate::shape::QWEN38)[0].1;
         for drafting in [false, true] {
             // The old FP16 estimate rejected VRAM; Q8 makes it a candidate at this budget.
-            assert!(!kv_fits_budget(65536, drafting, KvFormat::F16, budget));
-            assert!(kv_fits_budget(65536, drafting, KvFormat::Q8, budget));
+            assert!(!kv_fits_budget(65536, drafting, KvFormat::F16, budget, crate::shape::QWEN38));
+            assert!(kv_fits_budget(65536, drafting, KvFormat::Q8, budget, crate::shape::QWEN38));
             let vram = group.planned_state_bytes(65536, 256, drafting, false).unwrap();
             let host_start = group.planned_state_bytes(32768, 256, drafting, true).unwrap();
             let host_full = group.planned_state_bytes(65536, 256, drafting, true).unwrap();
             // Fill the old host path's exact available dense room, not an arbitrary safety margin.
             let dense = budget.checked_sub(used + Backend::slack(budget) + host_start[0] + staging).unwrap();
-            let requirements = partial_requirements(vec![("blk.0.attn_qkv.weight".into(), dense)], &kinds, 0);
+            let requirements = partial_requirements(vec![("blk.0.attn_qkv.weight".into(), dense)], &kinds, 0, crate::shape::QWEN38);
             assert!(group.can_pin_model(&requirements, Some(&host_start)).unwrap());
             assert!(!group.can_pin_model(&requirements, Some(&vram)).unwrap());
             // Checking the fallback at full context would wrongly refuse the old viable start.
@@ -361,7 +361,7 @@ mod placement_candidate_tests {
         let vram = group.planned_state_bytes(65536, 256, true, false).unwrap();
         let host_start = group.planned_state_bytes(32768, 256, true, true).unwrap();
         let dense = budget.checked_sub(used + Backend::slack(budget) + vram[0] + staging).unwrap();
-        let target = partial_requirements(vec![("blk.0.attn_qkv.weight".into(), dense)], &kinds, 0);
+        let target = partial_requirements(vec![("blk.0.attn_qkv.weight".into(), dense)], &kinds, 0, crate::shape::QWEN38);
         let with_drafter = partial_drafter_requirements(target.clone(), vec![("mtp.fc_hidden.weight".into(), 16 << 20)]);
         assert!(group.can_pin_model(&target, Some(&vram)).unwrap());
         assert!(!group.can_pin_model(&with_drafter, Some(&vram)).unwrap());
@@ -387,12 +387,12 @@ mod placement_candidate_tests {
         let drafter = std::env::var_os("STRAYDOG_DRAFTER").map(PathBuf::from);
         let drafting = drafter.is_some();
         let (budget, context) = (8u64 << 30, 131072);
-        assert!(!kv_fits_budget(context, drafting, KvFormat::F16, budget), "the old FP16 estimate excludes this placement");
-        assert!(kv_fits_budget(context, drafting, KvFormat::Q8, budget), "the held Q8 rows fit a quarter of the budget");
+        assert!(!kv_fits_budget(context, drafting, KvFormat::F16, budget, crate::shape::QWEN38), "the old FP16 estimate excludes this placement");
+        assert!(kv_fits_budget(context, drafting, KvFormat::Q8, budget, crate::shape::QWEN38), "the held Q8 rows fit a quarter of the budget");
         let id = crate::bundle::Id::find(Some(crate::bundle::MODEL), None, &quant).unwrap();
         let weights = Weights::open(&root, id, drafter.as_deref(), crate::host::host_memory_bytes(), &|_, _, _| {}).unwrap();
         let text = Text::new(weights.resources.get("tokenizer.json").unwrap()).unwrap();
-        let mut group = Group::new(&[0], &[budget], SplitMode::Experts).unwrap();
+        let mut group = Group::new(&[0], &[budget], SplitMode::Experts, crate::shape::QWEN38).unwrap();
         group.configure_gemm(2, true).unwrap();
         let settings = Settings { context: context as usize, state_budget_bytes: 8 << 30, prefill_batch_size: 256,
                                   speculative: if drafting { 3 } else { 0 }, cpu_threads: 0, row_cache_bytes: None };
@@ -589,25 +589,31 @@ mod layer_prefill_policy_tests {
         assert_eq!(layer_prefill_room(0,G,Some(100*G)),None);
     }
     #[test]
-    fn fitting_banks_take_layer_order_from_one_and_a_half_ordinary_batches_at_the_fit_rows_on_windows() {
+    fn fitting_banks_take_layer_order_from_one_ordinary_batch_at_the_fit_rows_on_windows() {
         // Windows, banks in RAM, ordinary batch 2048: 8.2K new at 512 rows layer order, 3.8K follow-up at 128 rows and 32.6K at 256 rows
         // ordinary.
         let room=Some(60*G);
-        assert!(layer_prefill_needed(8210,2048,2048,50*G,room,512,3));
-        assert!(!layer_prefill_needed(3832,2048,2048,50*G,room,128,3));
-        assert!(!layer_prefill_needed(32646,2048,2048,50*G,room,256,3));
-        assert!(layer_prefill_needed(32646,2048,2048,50*G,room,1024,3));
-        assert!(!layer_prefill_needed(3*1024-1,2048,2048,50*G,room,512,3));
-        assert!(layer_prefill_needed(3*1024,2048,2048,50*G,room,512,3));
+        assert!(layer_prefill_needed(8210,2048,2048,50*G,room,512,2));
+        assert!(!layer_prefill_needed(3832,2048,2048,50*G,room,128,2));
+        assert!(!layer_prefill_needed(32646,2048,2048,50*G,room,256,2));
+        assert!(layer_prefill_needed(32646,2048,2048,50*G,room,1024,2));
+        assert!(!layer_prefill_needed(2048-1,2048,2048,50*G,room,512,2));
+        assert!(layer_prefill_needed(2048,2048,2048,50*G,room,512,2));
         // the RTX 5070 Ti at 10 GiB, ordinary batches of 4096 rows, layer order at 2048, banks 33.0 GiB in a room of 38 to 42 GiB: 8981 and
-        // 6357 new take layer order (8.4 against 10.4 to 12.4 s, 7.3 to 7.7 against 7.9 to 8.5); 4519 new is even and stays ordinary
+        // 6357 new take layer order (8.4 against 10.4 to 12.4 s, 7.3 to 7.7 against 7.9 to 8.5)
         let banks=33*G;
-        assert!(layer_prefill_needed(8981,4096,4096,banks,Some(38*G),2048,3));
-        assert!(layer_prefill_needed(6357,4096,4096,banks,Some(40*G),2048,3));
-        assert!(!layer_prefill_needed(4519,4096,4096,banks,Some(41*G),2048,3));
+        assert!(layer_prefill_needed(8981,4096,4096,banks,Some(38*G),2048,2));
+        assert!(layer_prefill_needed(6357,4096,4096,banks,Some(40*G),2048,2));
+        // Qwen4-35B-A3B UD-Q4_K_XL on the RTX 5070 Ti at 9.5 and 5.2 GiB, ordinary batches of 4096 rows, layer order at 2048, banks 19.9 GiB
+        // in a room of 42 GiB: a second ordinary batch streams the experts again, so 4608 and 5364 new take layer order (1,851 against 1,490
+        // tok/s, 2,118 against 1,530; at 5.2 GiB 1,860 against 1,436); 3584 new fits one and stays ordinary (1,571 against 1,334)
+        let banks=21_390_950_400;
+        assert!(layer_prefill_needed(4608,4096,4096,banks,Some(42*G),2048,2));
+        assert!(layer_prefill_needed(5364,4096,4096,banks,Some(42*G),2048,2));
+        assert!(!layer_prefill_needed(3584,4096,4096,banks,Some(42*G),2048,2));
         // Linux with the round trip keeps the ordinary path for banks that fit (14.9K new at 512 rows: 22.4 s against 23.6 s, 3.7K 10.5 against 6.4).
         assert!(!layer_prefill_needed(14937,2048,2048,50*G,Some(98*G),512,0));
-        assert!(!layer_prefill_needed(30000,0,0,0,None,0,3));
+        assert!(!layer_prefill_needed(30000,0,0,0,None,0,2));
     }
     #[test]
     fn fitting_banks_take_layer_order_from_two_and_a_half_ordinary_batches_on_linux_with_the_rows_beside_the_compute() {
@@ -625,9 +631,9 @@ mod layer_prefill_policy_tests {
         assert!(layer_prefill_needed(95204,4096,4096,banks,room,2048,linux));
         // narrower than the fit rows the ordinary path stays
         assert!(!layer_prefill_needed(95204,4096,4096,banks,room,256,linux));
-        // the platform's halves: Windows three whatever the copies; Linux five with the rows beside the compute, none with the round trip
+        // the platform's halves: Windows two whatever the copies; Linux five with the rows beside the compute, none with the round trip
         if cfg!(windows) {
-            assert_eq!((layer_prefill_fit_halves(true),layer_prefill_fit_halves(false)),(3,3));
+            assert_eq!((layer_prefill_fit_halves(true),layer_prefill_fit_halves(false)),(2,2));
         } else {
             assert_eq!((layer_prefill_fit_halves(true),layer_prefill_fit_halves(false)),(5,0));
         }
@@ -996,14 +1002,14 @@ mod layer_prefill_tests {
     #[test]
     fn the_rows_a_pass_takes_are_the_variables_within_bounds() {
         let memory = 16u64 << 30;
-        assert_eq!(layer_prefill_rows_named(None, memory), N);
-        assert_eq!(layer_prefill_rows_named(Some("65536"), memory), 65_536);
-        assert_eq!(layer_prefill_rows_named(Some("131_072"), memory), 131_072);
-        assert_eq!(layer_prefill_rows_named(Some(" 262144 "), memory), 262_144);
-        assert_eq!(layer_prefill_rows_named(Some(&LAYER_PREFILL_MIN.to_string()), memory), LAYER_PREFILL_MIN);
+        assert_eq!(layer_prefill_rows_named(None, memory, crate::shape::QWEN38), N);
+        assert_eq!(layer_prefill_rows_named(Some("65536"), memory, crate::shape::QWEN38), 65_536);
+        assert_eq!(layer_prefill_rows_named(Some("131_072"), memory, crate::shape::QWEN38), 131_072);
+        assert_eq!(layer_prefill_rows_named(Some(" 262144 "), memory, crate::shape::QWEN38), 262_144);
+        assert_eq!(layer_prefill_rows_named(Some(&LAYER_PREFILL_MIN.to_string()), memory, crate::shape::QWEN38), LAYER_PREFILL_MIN);
         for refused in ["511", "0", "262145", "many", "", "-1"] {
-            assert_eq!(layer_prefill_rows_named(Some(refused), memory), N, "{refused}");
-            assert_eq!(layer_prefill_rows_named(Some(refused), 64 << 30), 98_304, "{refused}");
+            assert_eq!(layer_prefill_rows_named(Some(refused), memory, crate::shape::QWEN38), N, "{refused}");
+            assert_eq!(layer_prefill_rows_named(Some(refused), 64 << 30, crate::shape::QWEN38), 98_304, "{refused}");
         }
     }
 
@@ -1012,14 +1018,14 @@ mod layer_prefill_tests {
     /// and 1 TB the limit.
     #[test]
     fn a_host_with_more_memory_takes_a_prompt_in_fewer_passes() {
-        assert_eq!(layer_prefill_rows_for(8 << 30), N);
-        assert_eq!(layer_prefill_rows_for(16 << 30), N);
-        assert_eq!(layer_prefill_rows_for(32 << 30), 49_152);
-        assert_eq!(layer_prefill_rows_for(62 << 30), 98_304);
-        assert_eq!(layer_prefill_rows_for(64 << 30), 98_304);
-        assert_eq!(layer_prefill_rows_for(128 << 30), 196_608);
-        assert_eq!(layer_prefill_rows_for(1 << 40), crate::weights::CONTEXT_LIMIT);
-        assert_eq!(layer_prefill_rows_named(None, 64 << 30), 98_304);
+        assert_eq!(layer_prefill_rows_for(8 << 30, crate::shape::QWEN38), N);
+        assert_eq!(layer_prefill_rows_for(16 << 30, crate::shape::QWEN38), N);
+        assert_eq!(layer_prefill_rows_for(32 << 30, crate::shape::QWEN38), 49_152);
+        assert_eq!(layer_prefill_rows_for(62 << 30, crate::shape::QWEN38), 98_304);
+        assert_eq!(layer_prefill_rows_for(64 << 30, crate::shape::QWEN38), 98_304);
+        assert_eq!(layer_prefill_rows_for(128 << 30, crate::shape::QWEN38), 196_608);
+        assert_eq!(layer_prefill_rows_for(1 << 40, crate::shape::QWEN38), crate::shape::QWEN38.context);
+        assert_eq!(layer_prefill_rows_named(None, 64 << 30, crate::shape::QWEN38), 98_304);
     }
 
     #[test]
@@ -1034,31 +1040,33 @@ mod layer_prefill_tests {
 
     #[test]
     fn a_pass_narrows_to_the_rows_that_may_be_page_locked() {
-        use super::{layer_prefill_rows_lockable, WIDTH};
+        use super::layer_prefill_rows_lockable;
+        const WIDTH: usize = crate::shape::QWEN38.hc_width();
         let row = WIDTH as u64 * 4;
         // (a 95K prompt's 95,000 rows, 3.46 GiB, with 2.53 GiB lockable: 65,536 rows a pass, two passes)
-        assert_eq!(layer_prefill_rows_lockable(95_000, (2.53 * (1u64 << 30) as f64) as u64), 65_536);
-        assert_eq!(layer_prefill_rows_lockable(95_000, 95_000 * row), 95_000);
-        assert_eq!(layer_prefill_rows_lockable(20_000, 16_384 * row), 16_384);
+        assert_eq!(layer_prefill_rows_lockable(95_000, (2.53 * (1u64 << 30) as f64) as u64, crate::shape::QWEN38), 65_536);
+        assert_eq!(layer_prefill_rows_lockable(95_000, 95_000 * row, crate::shape::QWEN38), 95_000);
+        assert_eq!(layer_prefill_rows_lockable(20_000, 16_384 * row, crate::shape::QWEN38), 16_384);
         // (not even 16,384 rows: as many a pass as before)
-        assert_eq!(layer_prefill_rows_lockable(95_000, 16_383 * row), 95_000);
-        assert_eq!(layer_prefill_rows_lockable(95_000, 0), 95_000);
+        assert_eq!(layer_prefill_rows_lockable(95_000, 16_383 * row, crate::shape::QWEN38), 95_000);
+        assert_eq!(layer_prefill_rows_lockable(95_000, 0, crate::shape::QWEN38), 95_000);
     }
 
     /// Decides: with the banks' lock under the GPUs' view of host memory (Windows), a 99K prompt's pass takes the rows whose page-locks fit
     /// what the lock left them (ROWS_VISIBLE): 49,152 rows (1.9 GiB) a pass where one pass of 98,304 page-locked 3.75 GiB; with no cap, as before.
     #[test]
     fn a_pass_s_page_locked_rows_fit_what_the_banks_left_of_the_gpus_view() {
-        use super::{layer_prefill_rows_lockable, WIDTH};
+        use super::layer_prefill_rows_lockable;
+        const WIDTH: usize = crate::shape::QWEN38.hc_width();
         use crate::banks::{rows_visible_room, visible_lock_cap, ROWS_VISIBLE};
         let row = WIDTH as u64 * 4;
         let cap = visible_lock_cap(Some(22 << 30), 2 << 30);
         assert_eq!(rows_visible_room(cap), ROWS_VISIBLE);
-        let rows = layer_prefill_rows_lockable(98_304, rows_visible_room(cap));
+        let rows = layer_prefill_rows_lockable(98_304, rows_visible_room(cap), crate::shape::QWEN38);
         assert_eq!(rows, 49_152);
         assert!(rows as u64 * row <= ROWS_VISIBLE);
         assert_eq!(rows_visible_room(visible_lock_cap(None, 2 << 30)), u64::MAX);
-        assert_eq!(layer_prefill_rows_lockable(98_304, rows_visible_room(u64::MAX)), 98_304);
+        assert_eq!(layer_prefill_rows_lockable(98_304, rows_visible_room(u64::MAX), crate::shape::QWEN38), 98_304);
     }
 
     /// Decides: a pass of more rows takes a long prompt in fewer passes, each still stopping at a checkpoint: 249,925 tokens in 16 at 16,384,

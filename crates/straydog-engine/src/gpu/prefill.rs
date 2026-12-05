@@ -107,7 +107,7 @@ impl Backend {
     /// slots (40 MiB) was refused and the rows went up and down apart from the compute, 3.9-4.0 s and 4.5-4.8 s of a 31.3-31.9 s prefill; at
     /// 256 rows the ring fit, the copies ran beside the compute (no wait) and the prefill took 28.6-28.7 s.
     pub(super) fn layer_ring_capacity(&self, bank_bytes: u64, free: u64, capacity: u64, rows: u64, ring: bool, held: bool) -> u64 {
-        ring_capacity(bank_bytes, free, self.slot_margin, capacity, rows, ring, held, self.grouped())
+        ring_capacity(bank_bytes, free, self.slot_margin, capacity, rows, ring, held, self.grouped(), self.width())
     }
 
     /// Predict [`Backend::begin_layer_prefill`]'s rows after [`Backend::lend_prefill_head`], without allocating or changing anything: what it
@@ -162,7 +162,7 @@ impl Backend {
         // (the rows' ring kept its room where the rows go to the host: layer_ring_capacity)
         let widest = capacity;
         let capacity = self.layer_ring_capacity(bank_bytes, free, capacity, rows, ring, held);
-        let ring_bytes = if capacity < widest { let (slot, slots) = rows_ring_shape(rows, capacity); slot * slots * WIDTH as u64 * 4 + 2 * ALLOCATION_TAIL } else { 0 };
+        let ring_bytes = if capacity < widest { let (slot, slots) = rows_ring_shape(rows, capacity); slot * slots * self.width() as u64 * 4 + 2 * ALLOCATION_TAIL } else { 0 };
         // (a pool of two banks where it leaves the rows as many: the next layer's bank loads while this one computes, where one bank had the
         // host wait for each layer's compute before the next layer's gather and copies, the GPU idle meanwhile: native load_prefill_bank)
         let pool_bytes = if self.layer_prefill_capacity(2 * bank_bytes + ring_bytes, free).is_some_and(|two| two >= capacity) { 2 * bank_bytes } else { bank_bytes };
@@ -184,12 +184,12 @@ impl Backend {
             return Ok(Some("rows already held".into()));
         }
         let (used, budget) = self.budget_memory()?;
-        if let Some(reason) = layer_rows_refusal(rows, budget.saturating_sub(used), self.slot_margin) {
+        if let Some(reason) = layer_rows_refusal(rows, budget.saturating_sub(used), self.slot_margin, self.width()) {
             return Ok(Some(reason));
         }
         let mut storage = std::ptr::null_mut();
         // SAFETY: a live device and out-parameter; nothing reads the rows before they are put.
-        let status = unsafe { ffi::sd_prefill_bank_allocate(self.handle, rows * WIDTH as u64 * 4, &mut storage) };
+        let status = unsafe { ffi::sd_prefill_bank_allocate(self.handle, rows * self.width() as u64 * 4, &mut storage) };
         if !storage.is_null() { self.layer_rows = Some((storage, rows)); }
         if check(status)? == 1 { return Ok(Some("the device refused the allocation".into())); }
         pointer(storage)?;
@@ -203,17 +203,17 @@ impl Backend {
     /// Rows from `first` of the held rows, from the host.
     pub fn put_layer_rows(&mut self, first: u64, rows: &[f32]) -> Result<()> {
         let storage = self.held_rows()?;
-        if rows.len() % WIDTH != 0 { return Err("invalid layer rows".into()); }
+        if rows.len() % self.width() != 0 { return Err("invalid layer rows".into()); }
         // SAFETY: the held allocation (checked natively against the rows' range) and host rows alive through the call.
-        check(unsafe { ffi::sd_layer_rows_put(self.handle, storage, first, rows.as_ptr(), (rows.len() / WIDTH) as u64) }).map(drop)
+        check(unsafe { ffi::sd_layer_rows_put(self.handle, storage, first, rows.as_ptr(), (rows.len() / self.width()) as u64) }).map(drop)
     }
 
     /// Rows from `first` of the held rows, to the host (after the work queued before).
     pub fn get_layer_rows(&mut self, first: u64, rows: &mut [f32]) -> Result<()> {
         let storage = self.held_rows()?;
-        if rows.len() % WIDTH != 0 { return Err("invalid layer rows".into()); }
+        if rows.len() % self.width() != 0 { return Err("invalid layer rows".into()); }
         // SAFETY: as put_layer_rows, with a host place of the rows' size.
-        check(unsafe { ffi::sd_layer_rows_get(self.handle, storage, first, rows.as_mut_ptr(), (rows.len() / WIDTH) as u64) }).map(drop)
+        check(unsafe { ffi::sd_layer_rows_get(self.handle, storage, first, rows.as_mut_ptr(), (rows.len() / self.width()) as u64) }).map(drop)
     }
 
     /// [`Backend::prefill_rows`] from the held rows `first..first + steps`: a device copy into `layer`'s workspace.
@@ -227,7 +227,7 @@ impl Backend {
     /// [`Backend::prefill_layers_into`] of one layer, its output copied back into the held rows `first..first + steps`.
     pub fn prefill_span_held(&mut self, layer: usize, first: u64, position: u64, steps: u64) -> Result<()> {
         let storage = self.held_rows()?;
-        if layer >= 49 || !(2..=self.prefill_capacity).contains(&steps) || position > 262144 - steps {
+        if layer > self.shape.mtp_layer() || !(2..=self.prefill_capacity).contains(&steps) || position > self.shape.context as u64 - steps {
             return Err("invalid Straydog resident prefill span".into());
         }
         // SAFETY: the held allocation, its range checked natively; the span's own checks as sd_prefill_span's.
@@ -242,18 +242,18 @@ impl Backend {
         if self.layer_rows.is_some() {
             return Ok(RowsOverlapBegin::Refused("rows already held".into()));
         }
-        if host.is_empty() || host.len() % WIDTH != 0 {
+        if host.is_empty() || host.len() % self.width() != 0 {
             return Err("invalid layer rows".into());
         }
-        let (slot_rows, slots) = rows_ring_shape((host.len() / WIDTH) as u64, batch);
+        let (slot_rows, slots) = rows_ring_shape((host.len() / self.width()) as u64, batch);
         let ring_rows = slot_rows * slots;
         let (used, budget) = self.budget_memory()?;
-        if let Some(reason) = layer_rows_refusal(ring_rows, budget.saturating_sub(used), self.slot_margin) {
+        if let Some(reason) = layer_rows_refusal(ring_rows, budget.saturating_sub(used), self.slot_margin, self.width()) {
             return Ok(RowsOverlapBegin::Refused(format!("the ring of {ring_rows} rows: {reason}")));
         }
         let mut storage = std::ptr::null_mut();
         // SAFETY: a live device and out-parameter; nothing reads the ring before the rows come up.
-        let status = unsafe { ffi::sd_prefill_bank_allocate(self.handle, ring_rows * WIDTH as u64 * 4, &mut storage) };
+        let status = unsafe { ffi::sd_prefill_bank_allocate(self.handle, ring_rows * self.width() as u64 * 4, &mut storage) };
         if !storage.is_null() { self.layer_rows = Some((storage, ring_rows)); }
         if check(status)? == 1 { return Ok(RowsOverlapBegin::Refused("the device refused the ring's allocation".into())); }
         pointer(storage)?;
@@ -261,8 +261,8 @@ impl Backend {
         // calls that bring them up and the wait for them to go down): the copies are the device's own, ordered by events.
         // (`locked`: page-locked already, by a pass before that left them so: [`HostRows::take`])
         let status = unsafe {
-            if locked { ffi::sd_rows_overlap_begin_locked(self.handle, storage, slot_rows, host.as_mut_ptr(), (host.len() / WIDTH) as u64) }
-            else { ffi::sd_rows_overlap_begin(self.handle, storage, slot_rows, host.as_mut_ptr(), (host.len() / WIDTH) as u64) }
+            if locked { ffi::sd_rows_overlap_begin_locked(self.handle, storage, slot_rows, host.as_mut_ptr(), (host.len() / self.width()) as u64) }
+            else { ffi::sd_rows_overlap_begin(self.handle, storage, slot_rows, host.as_mut_ptr(), (host.len() / self.width()) as u64) }
         };
         match check(status) {
             Ok(1) => {
@@ -294,7 +294,7 @@ impl Backend {
 
     /// [`Backend::prefill_span_held`] of a loaded chunk, its rows then queued out to host row `row`.
     pub fn rows_overlap_span(&mut self, layer: usize, chunk: u64, row: u64, position: u64, steps: u64) -> Result<()> {
-        if layer >= 49 || !(2..=self.prefill_capacity).contains(&steps) || position > 262144 - steps {
+        if layer > self.shape.mtp_layer() || !(2..=self.prefill_capacity).contains(&steps) || position > self.shape.context as u64 - steps {
             return Err("invalid Straydog resident prefill span".into());
         }
         // SAFETY: as rows_overlap_up; the span's own checks as sd_prefill_span's.
@@ -431,8 +431,8 @@ impl Backend {
     }
 
     pub fn prefill_rows(&mut self, layer: usize, rows: &[f32]) -> Result<()> {
-        let steps = rows.len() / WIDTH;
-        if rows.len() % WIDTH != 0 || !(1..=self.prefill_capacity as usize).contains(&steps) {
+        let steps = rows.len() / self.width();
+        if rows.len() % self.width() != 0 || !(1..=self.prefill_capacity as usize).contains(&steps) {
             return Err("invalid layer prefill hidden rows".into());
         }
         // (the rows are the device's own output of the layer before, or embeddings of checked weights: a scan of every value on one CPU

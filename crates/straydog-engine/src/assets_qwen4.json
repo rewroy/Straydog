@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "model": "Qwen4-35B-A3B",
+  "repository": "unsloth/Qwen4-35B-A3B-GGUF",
+  "revision": "742bc191ff171a5678cc369d5d82436612426e23",
+  "bundles": {
+    "UD-Q4_K_XL": {
+      "provider": "Unsloth",
+      "table": "IQ4_NL",
+      "assets": [
+        {
+          "name": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+          "source_path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+          "bytes": 24719106144,
+          "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
+        },
+        {
+          "name": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+          "source_path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+          "bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+        }
+      ]
+    }
+  },
+  "vision": {
+    "kind": "mmproj",
+    "repository": "unsloth/Qwen4-35B-A3B-GGUF",
+    "revision": "742bc191ff171a5678cc369d5d82436612426e23",
+    "source_path": "mmproj-BF16.gguf",
+    "name": "mmproj-BF16.gguf",
+    "bytes": 902822144,
+    "sha256": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
+  },
+  "resource_repository": "Qwen/Qwen4-35B-A3B",
+  "tokenizer_revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+  "resources": [
+    {
+      "name": "tokenizer.json",
+      "source_path": "tokenizer-compat/tokenizer.json",
+      "bytes": 13305274,
+      "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+    },
+    {
+      "name": "chat_template.jinja",
+      "source_path": "tokenizer-compat/chat_template.jinja",
+      "bytes": 11897,
+      "sha256": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+    },
+    {
+      "name": "config.json",
+      "source_path": "config.json",
+      "bytes": 3831,
+      "sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"
+    }
+  ]
+}

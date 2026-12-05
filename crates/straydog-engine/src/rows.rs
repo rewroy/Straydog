@@ -56,6 +56,9 @@ pub fn auto_budget(rows: u64, width: u64, host_memory: u64, other: u64) -> u64 {
 pub const THREADS: usize = 128;
 /// The most a read covers when rows lie in neighbouring blocks.
 const EXTENT: u64 = 64 << 10;
+/// A preload's read ([`RowTable::preload`]): long enough to stream, short enough that the cache's lock, which inserts its rows,
+/// is held about a tenth of a millisecond.
+const PRELOAD_EXTENT: u64 = 1 << 20;
 /// Index and recency bytes per cached row, counted against the budget.
 const OVERHEAD: u64 = 24;
 /// A slot's `owner` while it holds no row; a row's entry is the row plus one, so that a cache for
@@ -129,9 +132,12 @@ impl Drop for ReadPool {
 }
 
 /// The cached rows: fixed slots, an index, and CLOCK recency (a slot's bit is set by use and
-/// cleared as the hand passes; the hand evicts the first slot found clear).
+/// cleared as the hand passes; the hand evicts the first slot found clear). A cache with room for
+/// every row of its table (`whole`) keeps row r in slot r instead, with a bit a row for the rows
+/// it holds, no index and no eviction: what [`RowTable::preload`] fills.
 struct Cache {
     slots: Vec<u8>,
+    whole: Option<Vec<u64>>,
     owner: Vec<u32>,
     used: Vec<bool>,
     index: HashMap<u32, u32>,
@@ -146,8 +152,27 @@ struct Cache {
 }
 
 impl Cache {
+    /// Rows the cache can hold at once.
+    fn capacity(&self, width: usize) -> usize {
+        if self.whole.is_some() { self.slots.len() / width } else { self.owner.len() }
+    }
+
+    fn holds(&self, row: u32) -> bool {
+        match &self.whole {
+            Some(bits) => bits[row as usize / 64] >> (row % 64) & 1 != 0,
+            None => self.index.contains_key(&row),
+        }
+    }
+
     fn insert(&mut self, row: u32, bytes: &[u8]) {
         let width = bytes.len();
+        if let Some(bits) = &mut self.whole {
+            if bits[row as usize / 64] >> (row % 64) & 1 == 0 {
+                self.slots[row as usize * width..(row as usize + 1) * width].copy_from_slice(bytes);
+                bits[row as usize / 64] |= 1 << (row % 64);
+            }
+            return;
+        }
         if self.owner.is_empty() || self.index.contains_key(&row) {
             return;
         }
@@ -170,6 +195,9 @@ impl Cache {
     }
 
     fn get(&mut self, row: u32, width: usize) -> Option<&[u8]> {
+        if self.whole.is_some() {
+            return self.holds(row).then(|| &self.slots[row as usize * width..(row as usize + 1) * width]);
+        }
         let slot = *self.index.get(&row)? as usize;
         self.used[slot] = true;
         Some(&self.slots[slot * width..(slot + 1) * width])
@@ -329,6 +357,14 @@ impl Table {
 pub struct RowTable {
     table: Arc<Table>,
     pool: Arc<ReadPool>,
+    /// Set when the table is dropped: a preload still reading stops at its next read.
+    closed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for RowTable {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Relaxed);
+    }
 }
 
 impl RowTable {
@@ -342,13 +378,16 @@ impl RowTable {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid row table"));
         }
         let capacity = (budget / (width as u64 + OVERHEAD)).min(rows) as usize;
+        // (room for every row: row r in slot r, a bit a row, and none of the index's and recency's memory)
+        let whole = capacity as u64 == rows;
         let cache = Cache {
             slots: vec![0; capacity * width],
-            owner: vec![EMPTY; capacity],
-            used: vec![false; capacity],
+            whole: whole.then(|| vec![0; (rows as usize).div_ceil(64)]),
+            owner: if whole { Vec::new() } else { vec![EMPTY; capacity] },
+            used: if whole { Vec::new() } else { vec![false; capacity] },
             // (grown as rows are met: a cache for a whole table of hundreds of millions of rows
             // takes memory for the rows a conversation has used)
-            index: HashMap::with_capacity(capacity.min(1 << 20)),
+            index: if whole { HashMap::new() } else { HashMap::with_capacity(capacity.min(1 << 20)) },
             hand: 0,
             pending: HashMap::new(),
             batches: HashMap::new(),
@@ -367,7 +406,7 @@ impl RowTable {
         };
         let table = Table { file: storage::reader(file)?, direct, base, width, rows, size,
                             cache: Mutex::new(cache), arrived: Condvar::new(), counts: Counts::default(), verifier };
-        Ok(RowTable { table: Arc::new(table), pool })
+        Ok(RowTable { table: Arc::new(table), pool, closed: Arc::default() })
     }
 
     /// Start reading the rows not cached or already on their way; returns at once.
@@ -380,18 +419,22 @@ impl RowTable {
         wanted.sort_unstable();
         wanted.dedup();
         let mut cache = table.cache.lock().unwrap();
-        if cache.owner.is_empty() {
+        if cache.capacity(table.width) == 0 {
             // No room to keep what a prefetch reads: `read` reads the rows itself.
             return Ok(());
         }
-        wanted.retain(|row| match cache.index.get(row) {
-            Some(&slot) => {
-                // Kept from eviction until used.
-                cache.used[slot as usize] = true;
-                false
-            }
-            None => !cache.pending.contains_key(row),
-        });
+        if cache.whole.is_some() {
+            wanted.retain(|row| !cache.holds(*row) && !cache.pending.contains_key(row));
+        } else {
+            wanted.retain(|row| match cache.index.get(row) {
+                Some(&slot) => {
+                    // Kept from eviction until used.
+                    cache.used[slot as usize] = true;
+                    false
+                }
+                None => !cache.pending.contains_key(row),
+            });
+        }
         if wanted.is_empty() {
             return Ok(());
         }
@@ -472,7 +515,52 @@ impl RowTable {
 
     /// The rows the cache holds at once (0 where it holds none, and a prefetch reads nothing ahead).
     pub fn capacity(&self) -> usize {
-        self.table.cache.lock().unwrap().owner.len()
+        self.table.cache.lock().unwrap().capacity(self.table.width)
+    }
+
+    /// With room for every row (a whole-table cache), read the whole table into it on `threads` threads of its own, a part each, in
+    /// the background: a decode pass then never waits for a row it meets for the first time (Qwen4-35B-A3B on two R9700, its PLE table
+    /// of 11.5 GB read on demand: 0.31 ms a pass of a ~10 ms pass waited for rows). The reads are the cache's own (aligned direct
+    /// reads, each checked by the verifier); the rows a request asks for meanwhile are read as before, and the preload skips them.
+    /// Returns at once; nothing where the cache cannot hold the table.
+    pub fn preload(&self, threads: usize) {
+        if self.table.cache.lock().unwrap().whole.is_none() {
+            return;
+        }
+        let rows = self.table.rows;
+        let threads = threads.clamp(1, 16) as u64;
+        for part in 0..threads {
+            let (table, closed) = (self.table.clone(), self.closed.clone());
+            let (first, last) = (rows * part / threads, rows * (part + 1) / threads);
+            let spawned = std::thread::Builder::new().name("straydog-rows".into()).spawn(move || {
+                let mut buffer = Buffer::new(PRELOAD_EXTENT as usize);
+                let mut row = first;
+                while row < last && !closed.load(Ordering::Relaxed) {
+                    // The aligned blocks from the row's, at most PRELOAD_EXTENT, and the rows wholly inside them.
+                    let (start, _) = table.blocks(row as u32);
+                    let end = (start + PRELOAD_EXTENT).min(table.size.next_multiple_of(ALIGN as u64));
+                    let rows_end = ((end.min(table.size) - table.base) / table.width as u64).min(last);
+                    if rows_end <= row {
+                        break;
+                    }
+                    if let Err(exc) = table.read(start, end, &mut buffer) {
+                        eprintln!("Straydog row preload stopped: {exc}");
+                        return;
+                    }
+                    let mut cache = table.cache.lock().unwrap();
+                    for r in row..rows_end {
+                        let at = (table.base + r * table.width as u64 - start) as usize;
+                        cache.insert(r as u32, &buffer.as_slice()[at..at + table.width]);
+                    }
+                    drop(cache);
+                    row = rows_end;
+                }
+            });
+            if let Err(exc) = spawned {
+                eprintln!("Straydog row preload not started: {exc}");
+                return;
+            }
+        }
     }
 
     /// (rows asked for, rows read from the file, 4 KiB blocks of them not in the page cache)

@@ -22,7 +22,7 @@ fn main() -> Result<(), String> {
         let pins = bundle::bundle(id)?;
         // (and the engram tables the bundle may read instead of its last shard)
         let tables = bundle::tables(id)?.into_iter().filter(|table| !table.bundled).map(|table| table.asset);
-        for asset in pins.shards.into_iter().chain([pins.drafter]).chain(tables) {
+        for asset in pins.shards.into_iter().chain(pins.drafter).chain(tables) {
             let Some(path) = find(&directories, &asset.name) else {
                 eprintln!("not found: {}", asset.name);
                 continue;

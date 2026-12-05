@@ -22,31 +22,44 @@ __global__ void qsa_pool_one(const float* incoming,const float* norm,size_t pool
     blocks[column*pool+pos/4]=qsa_rope(own,partner,column,size_t(*rope)-3);
 }
 
-// One token's attention from its projections (qgate | key | value | index query |
-// index key, 13952 values): normalization, pooling, block selection, attention and
-// the output gate, leaving the 6144 gated values in `attended`.
+// One token's attention from a whole layer's projections (qgate | key | value | index query |
+// index key: QwenLayer<M>::qsa_projection values, Qwen3.8 13952): normalization, pooling, block selection, attention and
+// the output gate, leaving the query heads' gated values (query heads x 256) in `attended`.
+template<class M>
 void qsa_decode_attend(Device& d,void* const* pointers,void* kv,void* index,void* scratch,size_t context,
                        const uint32_t* position,const uint32_t* rope,float* projections,float* attended) {
-    float* qgate=projections; float* key=qgate+12288; float* value=key+512; float* iq=value+512; float* ik=iq+512;
-    qsa_normalize_decode<<<30,256,0,d.stream>>>(qgate,key,iq,static_cast<const float*>(pointers[6]),
+    using H=QwenLayer<M>;
+    float* qgate=projections; float* key=qgate+H::query*512; float* value=key+H::kv*256; float* iq=value+H::kv*256; float* ik=iq+512;
+    qsa_normalize_decode<M><<<unsigned(H::query+H::kv+4),256,0,d.stream>>>(qgate,key,iq,static_cast<const float*>(pointers[6]),
         static_cast<const float*>(pointers[7]),static_cast<const float*>(pointers[8]),d.input,rope);
     const size_t pool=context/4+1;
     auto* blocks=static_cast<float*>(index);
     qsa_pool_one<<<1,128,0,d.stream>>>(ik,static_cast<const float*>(pointers[9]),pool,position,rope,blocks,blocks+pool*128);
-    qsa_block_scores<<<dim3(unsigned((pool+255)/256),1),256,0,d.stream>>>(iq,blocks,pool,0,1,static_cast<float*>(scratch),position);
     constexpr size_t selected=2052;
-    qsa_select_rows<1024><<<1,1024,0,d.stream>>>(static_cast<float*>(scratch),pool,0,1,selected,d.input,position);
+#if defined(__HIPCC__)
+    if (d.qsa_hist) {
+        qsa_block_scores_hist_v<1><<<qsa_u16_slices,256,0,d.stream>>>(iq,blocks,pool,position,512,static_cast<float*>(scratch),d.qsa_hist);
+        qsa_select_finish_u16<H><<<1,1024,0,d.stream>>>(static_cast<float*>(scratch),pool,1,selected,d.input,position,d.qsa_hist);
+    } else {
+        qsa_block_scores<<<dim3(unsigned((pool+255)/256),1),256,0,d.stream>>>(iq,blocks,pool,0,1,static_cast<float*>(scratch),position);
+        qsa_select_decode<H>(d,static_cast<float*>(scratch),pool,1,selected,d.input,position);
+    }
+#else
+    qsa_block_scores<<<dim3(unsigned((pool+255)/256),1),256,0,d.stream>>>(iq,blocks,pool,0,1,static_cast<float*>(scratch),position);
+    qsa_select_rows<1024,H><<<1,1024,0,d.stream>>>(static_cast<float*>(scratch),pool,0,1,selected,d.input,position);
+#endif
     const KvView view=kv_decode_view(d,kv,context);
-    write_attention_kv<<<2,256,0,d.stream>>>(d.kv_row,static_cast<kv_t*>(kv),context,0,1,d.input,position,value,
+    // (a K/V head's 256 values to a block of 256 threads)
+    write_attention_kv<H><<<unsigned(H::kv),256,0,d.stream>>>(d.kv_row,static_cast<kv_t*>(kv),context,0,1,d.input,position,value,
                                            view.mirror,view.mirror_rows);
-    qsa_attention(d,kv,context,0,1,selected,d.input,attended,position,view.mirror,view.mirror_rows);
-    qsa_gate<<<24,256,0,d.stream>>>(attended,qgate,6144);
+    qsa_attention<H>(d,kv,context,0,1,selected,d.input,attended,position,view.mirror,view.mirror_rows);
+    qsa_gate<<<unsigned(H::query),256,0,d.stream>>>(attended,qgate,H::query*256);
 }
 
 // A verification's rows (up to eight consecutive tokens, positions[0..steps), rope positions ropes[0..steps)): qsa_decode_attend's
 // kernels with a row to each block of a second grid dimension, every row's arithmetic the one
 // token's. Row r's projections are at projections + r * stride (qgate | key | value | index query |
-// index key), its attended values go to attended + r * 6144; the normalized queries, keys and the
+// index key), its attended values go to attended + r * H::query * 256; the normalized queries, keys and the
 // selections are in d.input in the layout of `steps` rows.
 // qsa_pool_one for each row in turn (a row completes a block from the history the rows before it wrote), by a block of 256 threads
 // (columns 0..127 work; every thread passes the barriers).
@@ -83,11 +96,10 @@ __device__ void qsa_pool_rows_block(const float* incoming,size_t stride,const fl
 // A verification's rows' normalization (queries, keys and index queries, a block a head and row), their keys and values written to
 // the K/V (and its mirror) by the keys' blocks as write_attention_kv did, and the index keys pooled (qsa_pool_one for each row in
 // turn) by one more block: three launches in one, the same values.
-template<int P=1>
+template<class H>
 __global__ void qsa_normalize_rows(float* projections,size_t stride,const float* qnorm,const float* knorm,const float* iqnorm,
                                    float* target,size_t steps,const uint32_t* positions,const uint32_t* ropes,unsigned kv_row,kv_t* state,size_t context,
                                    kv_t* mirror,size_t mirror_rows,const float* pool_norm,size_t pool,float* blocks,float* history) { SD_KERNEL_ACQUIRE;
-    using H=QwenHeads<P>;
     constexpr size_t keys=H::query*512, values=keys+H::kv*256, index=keys+H::kv*512;
     const size_t block=blockIdx.x,row=blockIdx.y,pos=positions[row],rope=ropes[row];
     float* own=projections+row*stride;
@@ -109,43 +121,65 @@ __global__ void qsa_normalize_rows(float* projections,size_t stride,const float*
     else if (block<H::query+H::kv+4) qsa_normalize_block(own+index,iqnorm,block-H::query-H::kv,128,128,rope,own+index,128);
     else if (row==0) qsa_pool_rows_block(projections+index+512,stride,pool_norm,pool,positions,ropes,steps,blocks,history);
 }
-// P: the layer's part's heads (QwenHeads), its projections a row (qgate | key | value | index query | index key) and K/V.
-template<int P=1>
+// H: the layer's or its part's heads (QwenHeads<M, P>), its projections a row (qgate | key | value | index query | index key) and K/V.
+template<class H>
 void qsa_decode_attend_rows(Device& d,void* const* pointers,void* kv,void* index,void* scratch,size_t context,
                             const uint32_t* positions,const uint32_t* ropes,float* projections,size_t stride,float* attended,size_t steps) {
-    using H=QwenHeads<P>;
     constexpr size_t selected=2052,queries=H::query*512+H::kv*512;
     const size_t pool=context/4+1;
     auto* blocks=static_cast<float*>(index);
     const KvView view=kv_decode_view(d,kv,context);
-    qsa_normalize_rows<P><<<dim3(unsigned(H::query+H::kv+5),unsigned(steps)),256,0,d.stream>>>(projections,stride,
+    qsa_normalize_rows<H><<<dim3(unsigned(H::query+H::kv+5),unsigned(steps)),256,0,d.stream>>>(projections,stride,
         static_cast<const float*>(pointers[6]),static_cast<const float*>(pointers[7]),static_cast<const float*>(pointers[8]),d.input,
         steps,positions,ropes,d.kv_row,static_cast<kv_t*>(kv),context,view.mirror,view.mirror_rows,static_cast<const float*>(pointers[9]),pool,
         blocks,blocks+pool*128);
+#if defined(__HIPCC__)
+    if (d.qsa_hist && steps<=qsa_two_rows) {
+        switch (steps) {
+            case 1: qsa_block_scores_hist_v<1><<<qsa_u16_slices,256,0,d.stream>>>(projections+queries,blocks,pool,positions,stride,static_cast<float*>(scratch),d.qsa_hist); break;
+            case 2: qsa_block_scores_hist_v<2><<<qsa_u16_slices,256,0,d.stream>>>(projections+queries,blocks,pool,positions,stride,static_cast<float*>(scratch),d.qsa_hist); break;
+            case 3: qsa_block_scores_hist_v<3><<<qsa_u16_slices,256,0,d.stream>>>(projections+queries,blocks,pool,positions,stride,static_cast<float*>(scratch),d.qsa_hist); break;
+            case 4: qsa_block_scores_hist_v<4><<<qsa_u16_slices,256,0,d.stream>>>(projections+queries,blocks,pool,positions,stride,static_cast<float*>(scratch),d.qsa_hist); break;
+            default: qsa_block_scores_hist_u16<<<dim3(qsa_u16_slices,unsigned(steps)),256,0,d.stream>>>(projections+queries,blocks,pool,positions,stride,static_cast<float*>(scratch),d.qsa_hist); break;
+        }
+        qsa_select_finish_u16<H><<<unsigned(steps),1024,0,d.stream>>>(static_cast<float*>(scratch),pool,steps,selected,d.input,positions,d.qsa_hist);
+    } else {
+        qsa_block_scores<<<dim3(unsigned((pool+255)/256),unsigned(steps)),256,0,d.stream>>>(projections+queries,blocks,pool,0,steps,
+            static_cast<float*>(scratch),positions,stride);
+        qsa_select_decode<H>(d,static_cast<float*>(scratch),pool,steps,selected,d.input,positions);
+    }
+#else
     qsa_block_scores<<<dim3(unsigned((pool+255)/256),unsigned(steps)),256,0,d.stream>>>(projections+queries,blocks,pool,0,steps,
         static_cast<float*>(scratch),positions,stride);
-    qsa_select_rows<1024,P><<<unsigned(steps),1024,0,d.stream>>>(static_cast<float*>(scratch),pool,0,steps,selected,d.input,positions);
-    qsa_attention_rows<P>(d,kv,context,steps,selected,d.input,attended,positions,view.mirror,view.mirror_rows,projections,stride);
+    qsa_select_rows<1024,H><<<unsigned(steps),1024,0,d.stream>>>(static_cast<float*>(scratch),pool,0,steps,selected,d.input,positions);
+#endif
+    qsa_attention_rows<H>(d,kv,context,steps,selected,d.input,attended,positions,view.mirror,view.mirror_rows,projections,stride);
 }
+// A whole layer's attention operands (M): the query | gate, key, value, index query and index key projections, then the output projection.
+template<class M>
 void qsa_operands(void* const* pointers,const int* kinds,Matrix (&matrices)[6]) {
-    const size_t rows[6]={12288,512,512,512,128,2560},cols[6]={2560,2560,2560,2560,2560,6144};
+    using H=QwenLayer<M>;
+    constexpr size_t X=M::hidden;
+    const size_t rows[6]={H::query*512,H::kv*256,H::kv*256,512,128,X},cols[6]={X,X,X,X,X,H::query*256};
     for (size_t i=0;i<6;++i)
         matrices[i]={static_cast<const uint8_t*>(pointers[i]),matrix_row_bytes(kinds[i],cols[i]),rows[i],cols[i],0,0,0,kinds[i]};
 }
+template<class M>
 void qsa_decode_device(Device& d,void* const* pointers,const int* kinds,void* kv,void* index,
                        void* scratch,size_t context,const uint32_t* position,const float* input,float* output,
                        const GemvResidual& residual={}) {
     Matrix matrices[6]{};
-    qsa_operands(pointers,kinds,matrices);
+    qsa_operands<M>(pointers,kinds,matrices);
     Matrix projections[5];
     size_t offset=0;
     for (size_t i=0;i<5;++i) {
         projections[i]=matrices[i]; projections[i].output_offset=offset; offset+=matrices[i].rows;
     }
     gemv(d,projections,5,input,d.output);
-    float* attended=d.output+13952;
-    qsa_decode_attend(d,pointers,kv,index,scratch,context,position,position+1,d.output,attended);
+    float* attended=d.output+QwenLayer<M>::qsa_projection;
+    qsa_decode_attend<M>(d,pointers,kv,index,scratch,context,position,position+1,d.output,attended);
     if (residual.hidden) { gemv(d,&matrices[5],1,attended,nullptr,1,0,0,residual); return; }
     Matrix descriptors[max_batch]{};
     hc_project(d,matrices[5],1,attended,output,descriptors);
 }
+

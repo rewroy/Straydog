@@ -79,6 +79,8 @@ fn generated_block(kind: u32, random: &mut Random) -> Vec<u8> {
     };
     match kind {
         10 => { half(&mut block, 80); half(&mut block, 82); }
+        12 | 13 => { half(&mut block, 0); half(&mut block, 2); }
+        14 => half(&mut block, 208),
         39 => block[0] = 118 + (random.next() % 8) as u8,
         29 => {
             let bits = 0x1c00 + (random.next() % 0x1800) as u16;
@@ -92,7 +94,7 @@ fn generated_block(kind: u32, random: &mut Random) -> Vec<u8> {
 }
 
 /// The CPU expert engine's formats.
-const CPU_KINDS: [u32; 13] = [6, 8, 10, 16, 17, 18, 19, 20, 21, 22, 23, 29, 39];
+const CPU_KINDS: [u32; 16] = [6, 8, 10, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 39];
 
 fn load_tables() {
     straydog_engine::gpu::load_iq_tables().unwrap();

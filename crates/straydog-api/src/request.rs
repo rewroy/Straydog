@@ -27,11 +27,15 @@ pub enum ReasoningEffort {
 const EFFORTS: &str = "reasoning_effort must be none, minimal, low, medium, high or xhigh";
 
 impl ReasoningEffort {
-    /// Whether the template thinks, and at which of its own levels. Qwen's has no "none" and calls
-    /// its highest level, its default, xhigh; DeepSeek-V4.1's are budgets named low (50), medium
-    /// (62), high (75, its default) and max (100).
+    /// Whether the template thinks, and at which of its own levels. Qwen3.8's has no "none" and calls
+    /// its highest level, its default, xhigh; Qwen4's are xhigh, high (its default), low and off;
+    /// DeepSeek-V4.1's are budgets named low (50), medium (62), high (75, its default) and max (100).
     fn template(self, markup: Markup) -> (bool, &'static str) {
         match (markup, self) {
+            (Markup::Qwen4, ReasoningEffort::None) => (false, "off"),
+            (Markup::Qwen4, ReasoningEffort::Minimal | ReasoningEffort::Low) => (true, "low"),
+            (Markup::Qwen4, ReasoningEffort::Medium | ReasoningEffort::High) => (true, "high"),
+            (Markup::Qwen4, ReasoningEffort::Xhigh) => (true, "xhigh"),
             (Markup::Qwen, ReasoningEffort::None) => (false, "medium"),
             (Markup::Qwen, ReasoningEffort::Minimal | ReasoningEffort::Low) => (true, "low"),
             (Markup::Qwen, ReasoningEffort::Medium) => (true, "medium"),
@@ -48,6 +52,7 @@ impl ReasoningEffort {
     fn levels(markup: Markup) -> &'static [&'static str] {
         match markup {
             Markup::Qwen => &["low", "medium", "xhigh"],
+            Markup::Qwen4 => &["low", "high", "xhigh", "off"],
             Markup::Dsml => &["low", "medium", "high", "max"],
         }
     }
@@ -244,6 +249,14 @@ pub(crate) fn translate(payload: &Value, config: &ApiConfig, vision: bool, remin
         }
         Some(_) => return Err(kwargs_error()),
     }
+    // (Qwen4's template thinks at a level, or not at all at its "off": either control turns off the other)
+    if markup == Markup::Qwen4 {
+        if !thinking {
+            level = "off";
+        } else if level == "off" {
+            thinking = false;
+        }
+    }
 
     let stops = match given(payload, "stop") {
         None => Vec::new(),
@@ -294,7 +307,7 @@ pub(crate) fn translate(payload: &Value, config: &ApiConfig, vision: bool, remin
     // Qwen's card is the API's; another family's worker reports its own card and fills in what is
     // left null here.
     let (temperature, top_k, top_p, min_p, presence_penalty) = match markup {
-        Markup::Qwen => {
+        Markup::Qwen | Markup::Qwen4 => {
             let defaults = config.sampling.resolve(thinking);
             (Value::Float(temperature.unwrap_or(defaults.temperature)), Value::Int(top_k.unwrap_or(defaults.top_k) as i128),
              Value::Float(top_p.unwrap_or(defaults.top_p)), Value::Float(min_p.unwrap_or(defaults.min_p)),
@@ -349,7 +362,7 @@ fn constraint(markup: Markup, json: Option<Value>, names: &[String], forced: Opt
     let call = |name: &str, once: bool| {
         let (open, whitespace, until, close) = match markup {
             Markup::Dsml => (format!("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"{name}\">\n"), 0, "</｜DSML｜ invoke>", "\n</｜DSML｜ calls>"),
-            Markup::Qwen => (format!("<tool_call>\n<function={name}>\n"), 4, "</function>", "\n</tool_call>"),
+            Markup::Qwen | Markup::Qwen4 => (format!("<tool_call>\n<function={name}>\n"), 4, "</function>", "\n</tool_call>"),
         };
         let mut fields = vec![("prefix".into(), Value::Str(open)), ("whitespace".into(), Value::Int(whitespace))];
         if once {

@@ -13,7 +13,10 @@ use std::sync::Arc;
 
 use straydog_engine::group::{Group, SplitMode};
 use straydog_engine::model::{Model, Settings};
-use straydog_engine::qwen_vision::{ImageSpan, ROW, VISION_END, VISION_START};
+use straydog_engine::qwen_vision::{ImageSpan, VISION_END, VISION_START};
+
+/// Qwen3.8's width, the model this test runs: a merged image token's row.
+const ROW: usize = straydog_engine::shape::QWEN38.hidden;
 use straydog_engine::sampling::Sampling;
 use straydog_engine::text::Text;
 use straydog_engine::vision::IMAGE_TOKEN;
@@ -23,7 +26,7 @@ fn open() -> Option<Model> {
     let root = common::model_env("STRAYDOG_MODEL", "the model bundle directory")?;
     let quant = common::model_env("STRAYDOG_QUANT", "the bundle's quantization")?;
     let gib: f64 = std::env::var("STRAYDOG_VRAM_GIB").ok().and_then(|value| value.parse().ok()).unwrap_or(8.5);
-    let mut group = Group::new(&[0], &[(gib * (1u64 << 30) as f64) as u64], SplitMode::Experts).unwrap();
+    let mut group = Group::new(&[0], &[(gib * (1u64 << 30) as f64) as u64], SplitMode::Experts, straydog_engine::shape::QWEN38).unwrap();
     group.configure_gemm(2, true).unwrap();
     let weights = Weights::open(&PathBuf::from(root), straydog_engine::bundle::Id::find(Some(straydog_engine::bundle::MODEL), None, quant.to_str().unwrap()).unwrap(), None, straydog_engine::host::host_memory_bytes(), &|_, _, _| {}).unwrap();
     let settings = Settings { context: 32768, state_budget_bytes: 14 << 30, prefill_batch_size: 1024, speculative: 0, cpu_threads: 0, row_cache_bytes: None };

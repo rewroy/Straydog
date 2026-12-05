@@ -50,7 +50,7 @@ const GROWN: usize = 40000;
 /// The model with no bank locked, its K/V on the host at its first capacity, and the prompt it continues.
 fn open(root: &std::ffi::OsStr) -> (Model, Vec<u32>) {
     let budget = (5.5 * (1u64 << 30) as f64) as u64;
-    let mut group = Group::new(&[0], &[budget], SplitMode::Experts).unwrap();
+    let mut group = Group::new(&[0], &[budget], SplitMode::Experts, straydog_engine::shape::QWEN38).unwrap();
     group.configure_gemm(2, true).unwrap();
     let bundle = straydog_engine::bundle::Id::find(Some(straydog_engine::bundle::MODEL), None, "UD-IQ1_S").unwrap();
     let weights = Weights::open(&PathBuf::from(root), bundle, None, straydog_engine::host::host_memory_bytes(), &|_, _, _| {}).unwrap();

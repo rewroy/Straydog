@@ -74,7 +74,8 @@ impl Model {
         };
         // (the MTP layer's alone: the target's layers resume at a block boundary and read none; after a capture its ring still holds the
         // inputs a resume at `length` reads, CAPTURE_TAIL)
-        let history = if self.mtp_active() { Some(self.group.save_history(length as u64, Some("blk.48."))?) } else { None };
+        let mtp = format!("blk.{}.", self.weights.shape.mtp_layer());
+        let history = if self.mtp_active() { Some(self.group.save_history(length as u64, Some(&mtp))?) } else { None };
         if let Some(replaced) = self.checkpoints.insert(kind, Checkpoint { slot, tokens, final_hidden, history }) {
             self.release_checkpoint(replaced)?;
         }
@@ -486,9 +487,9 @@ impl Model {
         for span in &self.images {
             let (from, to) = (span.start.max(position), (span.start + span.grid.0 * span.grid.1).min(position + tokens.len()));
             if from < to {
-                let source = span.rows.get((from - span.start) * HIDDEN..(to - span.start) * HIDDEN)
+                let source = span.rows.get((from - span.start) * self.weights.shape.hidden..(to - span.start) * self.weights.shape.hidden)
                     .ok_or_else(|| format!("Straydog image rows are short {IMAGE_REFUSED}"))?;
-                rows[(from - position) * HIDDEN..(to - position) * HIDDEN].copy_from_slice(source);
+                rows[(from - position) * self.weights.shape.hidden..(to - position) * self.weights.shape.hidden].copy_from_slice(source);
             }
         }
         Ok(rows)
@@ -550,7 +551,7 @@ impl Model {
     pub(super) fn hold_memory(&self) {
         if self.partial {
             let pinned = self.pinned_other + self.bank_buffers_locked.load(std::sync::atomic::Ordering::Relaxed)
-                + attention_layers(self.weights.drafter) * self.kv_capacity as u64 * kv_position_bytes();
+                + attention_layers(self.weights.drafter, self.weights.shape) * self.kv_capacity as u64 * kv_position_bytes();
             self.pinned_now.store(pinned, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -560,7 +561,7 @@ impl Model {
     pub(super) fn refresh_kv_ahead(&self) {
         let ahead = if self.host_kv {
             let reach = self.context.min(crate::banks::KV_ROOM_POSITIONS);
-            attention_layers(self.weights.drafter) * reach.saturating_sub(self.kv_capacity) as u64 * kv_position_bytes()
+            attention_layers(self.weights.drafter, self.weights.shape) * reach.saturating_sub(self.kv_capacity) as u64 * kv_position_bytes()
         } else {
             0
         };
@@ -575,7 +576,7 @@ impl Model {
     /// The bytes a growth of the K/V to `capacity` positions asks of the memory: the layers' new positions, a layer's old K/V and new one both held while
     /// it is copied, and the margin the commit keeps.
     pub(super) fn kv_growth_cost(&self, capacity: usize) -> u64 {
-        let position = attention_layers(self.weights.drafter) * kv_position_bytes();
+        let position = attention_layers(self.weights.drafter, self.weights.shape) * kv_position_bytes();
         (capacity - self.kv_capacity) as u64 * position + capacity as u64 * kv_position_bytes() + KV_COMMIT_MARGIN
     }
 
@@ -706,7 +707,7 @@ impl Model {
     pub(super) fn kv_capacity_for(&self, positions: usize) -> Result<usize> {
         let doubled = (positions + 4096).next_power_of_two().min(self.context);
         let Some((free, left)) = crate::host::commit_left() else { return Ok(doubled) };
-        let position = attention_layers(self.weights.drafter) * kv_position_bytes();
+        let position = attention_layers(self.weights.drafter, self.weights.shape) * kv_position_bytes();
         let cost = |capacity: usize| self.kv_growth_cost(capacity);
         let least = self.kv_least(positions);
         let quarter = least.max((self.kv_capacity + self.kv_capacity / 4).div_ceil(4096) * 4096).min(self.context);
@@ -787,7 +788,7 @@ impl Model {
         let capacity = loop {
             let attempt = begun.map_or_else(|| self.kv_capacity_for(positions), Ok).and_then(|capacity| {
                 let pinned = self.pinned_other + self.bank_buffers_locked.load(std::sync::atomic::Ordering::Relaxed)
-                    + attention_layers(self.weights.drafter) * capacity as u64 * kv_position_bytes();
+                    + attention_layers(self.weights.drafter, self.weights.shape) * capacity as u64 * kv_position_bytes();
                 // (the limit waits for the locking behind "ready", whose reads it would cut short)
                 if self.lock_pending.is_empty() {
                     crate::host::keep_resident(self.weights.host_memory_bytes, pinned, self.banks_bytes, self.in_place_now.load(std::sync::atomic::Ordering::Relaxed));

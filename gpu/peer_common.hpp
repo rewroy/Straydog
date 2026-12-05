@@ -67,9 +67,12 @@ inline void flush_if_not_capturing(Device& d) {
 #endif
 }
 
+// A row of a link's inbox areas: the widest Qwen hidden row (Qwen3.8's), the engine's layout for every model; a narrower model's row
+// uses its front.
+constexpr size_t peer_row_floats = Qwen38::hidden;
 inline float* peer_inputs(PeerLink& link) { return link.inbox; }
-inline float* peer_partials(PeerLink& link) { return link.inbox + link.rows * 2560; }
-inline float* peer_remote_partials(PeerLink& link) { return link.peer_inbox + link.rows * 2560; }
+inline float* peer_partials(PeerLink& link) { return link.inbox + link.rows * peer_row_floats; }
+inline float* peer_remote_partials(PeerLink& link) { return link.peer_inbox + link.rows * peer_row_floats; }
 
 // Runs work with `ordinal` as the current device, then restores the caller's.
 template <class Function>
@@ -83,8 +86,8 @@ void on_device(int ordinal, Function&& work) {
 }
 
 // The peer link's transfers (peer.hpp): each queues a copy or a wait on the device's stream.
-void peer_send_rows(Device& d, const float* rows, size_t count, size_t stride);
-void peer_signal_peer(Device& d);
+void peer_send_rows(Device& d, const float* rows, size_t count, size_t width, size_t stride);
+void peer_signal_peer(Device& d, bool sums = false);
 void peer_receive_rows(Device& d);
-void peer_receive(Device& d);
+void peer_receive(Device& d, bool sums = false);
 void peer_settle(Device& d);

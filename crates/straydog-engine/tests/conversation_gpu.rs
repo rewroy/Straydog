@@ -39,7 +39,7 @@ fn open(root: &std::ffi::OsStr, drafter: Option<&std::ffi::OsStr>) -> (Model, Te
 /// [`open`] with the prompt's products in FP16 (`half`, as served) or in F32.
 fn open_with(root: &std::ffi::OsStr, drafter: Option<&std::ffi::OsStr>, half: bool) -> (Model, Text) {
     let budget = (5.5 * (1u64 << 30) as f64) as u64;
-    let mut group = Group::new(&[0], &[budget], SplitMode::Experts).unwrap();
+    let mut group = Group::new(&[0], &[budget], SplitMode::Experts, straydog_engine::shape::QWEN38).unwrap();
     group.configure_gemm(2, half).unwrap();
     let bundle = straydog_engine::bundle::Id::find(Some(straydog_engine::bundle::MODEL), None, "UD-IQ1_S").unwrap();
     let drafter = drafter.map(PathBuf::from);
@@ -58,7 +58,7 @@ fn open_with(root: &std::ffi::OsStr, drafter: Option<&std::ffi::OsStr>, half: bo
 
 /// A bundle whole in the VRAM of the GPUs named (30 GiB each), with the MTP drafter, and its tokenizer.
 fn open_full(root: &std::ffi::OsStr, drafter: &std::ffi::OsStr, half: bool, quantization: &str, devices: &[usize]) -> (Model, Text) {
-    let mut group = Group::new(devices, &vec![30 << 30; devices.len()], SplitMode::Experts).unwrap();
+    let mut group = Group::new(devices, &vec![30 << 30; devices.len()], SplitMode::Experts, straydog_engine::shape::QWEN38).unwrap();
     group.configure_gemm(2, half).unwrap();
     let bundle = straydog_engine::bundle::Id::find(Some(straydog_engine::bundle::MODEL), None, quantization).unwrap();
     let weights = Weights::open(&PathBuf::from(root), bundle, Some(&PathBuf::from(drafter)), straydog_engine::host::host_memory_bytes(), &|_, _, _| {}).unwrap();

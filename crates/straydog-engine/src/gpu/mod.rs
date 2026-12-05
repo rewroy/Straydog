@@ -11,6 +11,7 @@ use indexmap::IndexMap;
 use straydog_gpu::ffi;
 
 use crate::formats;
+use crate::shape::{self, Shape};
 
 
 mod budget;
@@ -27,7 +28,7 @@ mod tests;
 pub use budget::{
     kv_cache_retention_requested, kv_q8_row, kv_q8_values, kv_row_floats, partial_state_bytes,
     decoder_workspace_bytes, KvFormat, MemoryAccounting, ALLOCATION_TAIL, KV_CACHE_RETAIN_COUNTERS,
-    KV_ROW_FLOATS_F16, MOE_CHUNK_ROWS, PREFILL_ROWS_MAX, VERIFY_MAX, VOCABULARY, WIDTH, HIDDEN,
+    KV_ROW_FLOATS_F16, MOE_CHUNK_ROWS, PREFILL_ROWS_MAX, VERIFY_MAX, VOCABULARY,
 };
 pub(crate) use budget::{
     layer_rows_refusal, next_slot_attempt, rows_lock_refusal, rows_ring_shape, LONG_PREFILL_ROWS,
@@ -315,6 +316,8 @@ pub struct Backend {
     pending_host: Vec<(String, u64, u64)>,
     /// While placing before the weights are read: uploads allocated but not yet filled.
     deferred: Option<Vec<Pending>>,
+    /// The sizes of the Qwen model this device runs ([`Backend::set_shape`]).
+    shape: Shape,
 }
 
 /// Move prompt rows a span left on `from` (layer `from_layer`'s workspace) to `to`'s
@@ -330,10 +333,10 @@ pub fn prefill_handoff(from: &Backend, to: &Backend, from_layer: usize, to_layer
 #[allow(clippy::too_many_arguments)]
 pub fn prefill_parts(first: &Backend, second: &Backend, begin: usize, end: usize, position: u64, steps: u64,
                      input: Option<&[f32]>, output_rows: u64) -> Result<Vec<f32>> {
-    if input.is_some_and(|rows| rows.len() as u64 != steps * WIDTH as u64) {
+    if input.is_some_and(|rows| rows.len() as u64 != steps * first.width() as u64) {
         return Err("invalid Straydog prefill span of parts".into());
     }
-    let mut output = vec![0f32; output_rows as usize * WIDTH];
+    let mut output = vec![0f32; output_rows as usize * first.width()];
     let target = if output_rows > 0 { output.as_mut_ptr() } else { std::ptr::null_mut() };
     // SAFETY: two live devices; `steps` rows in or none, the output holds `output_rows` rows.
     check(unsafe {
@@ -406,6 +409,7 @@ impl Backend {
             mtp_parts: false,
             pending_host: Vec::new(),
             deferred: None,
+            shape: shape::QWEN38,
         };
         // SAFETY: a live handle, before any state or layer.
         check(unsafe { ffi::sd_kv_format(backend.handle, KvFormat::selected().row_bytes() as u32) })?;
@@ -450,7 +454,34 @@ impl Backend {
             mtp_parts: false,
             pending_host: Vec::new(),
             deferred: None,
+            shape: shape::QWEN38,
         }
+    }
+
+    /// Tell the native side the sizes of the Qwen model this device runs (Qwen3.8's until told): before its parts
+    /// ([`Backend::set_parts`]) and any layer is registered. A size the GPU library is not built for is refused there.
+    pub fn set_shape(&mut self, model: Shape) -> Result<()> {
+        let sizes = [model.hidden, model.layers, model.experts, model.routes, model.expert_width, model.hc_rank, shape::DELTA_KEY_HEADS,
+                     model.delta_value_heads, model.heads, shape::KV_HEADS].map(|size| size as u64);
+        // SAFETY: a live handle and ten sizes.
+        check(unsafe { ffi::sd_qwen_model(self.handle, sizes.as_ptr(), sizes.len() as u64) })?;
+        self.shape = model;
+        Ok(())
+    }
+
+    /// The sizes of the Qwen model this device runs.
+    pub fn shape(&self) -> Shape {
+        self.shape
+    }
+
+    /// The values of a hidden row through HyperConnection: the model's four streams of its hidden width.
+    pub fn width(&self) -> usize {
+        self.shape.hc_width()
+    }
+
+    /// The model's hidden width: an embedding's values, a stream's.
+    pub fn hidden(&self) -> usize {
+        self.shape.hidden
     }
 
     pub fn handle(&self) -> *mut c_void {
@@ -877,14 +908,15 @@ impl Backend {
         }
         for &layer in layers {
             if layer == 1 && self.output_capacity >= 256 * 33280 {
-                plan.push(("@ple:blk.1.".into(), 10, WIDTH as u64, false));
+                plan.push(("@ple:blk.1.".into(), 10, self.width() as u64, false));
             }
             // (a part's: its heads' recurrence and convolution, its K/V head's planes)
-            let parts = if layer < 48 || self.mtp_parts { self.parts } else { 1 };
-            if layer % 4 != 3 && layer < 48 {
-                plan.push((format!("@delta:blk.{layer}."), 48 * 128 / parts, 128, false));
+            let parts = if layer < self.shape.mtp_layer() || self.mtp_parts { self.parts } else { 1 };
+            if !self.shape.is_attention(layer) {
+                let head = crate::shape::DELTA_HEAD as u64;
+                plan.push((format!("@delta:blk.{layer}."), self.shape.delta_value_heads as u64 * head / parts, head, false));
                 if self.batch_capacity == 256 {
-                    plan.push((format!("@conv:blk.{layer}."), 4, WIDTH as u64 / parts, false));
+                    plan.push((format!("@conv:blk.{layer}."), 4, self.shape.delta_channels() as u64 / parts, false));
                 }
             } else {
                 plan.push((format!("@qsa:blk.{layer}."), context * 4 / parts, kv_row_floats(), host_attention));
@@ -892,10 +924,10 @@ impl Backend {
             }
         }
         // (the MTP layer's device: with the layers in parts it runs the first layer too)
-        if self.keeps_mtp_rows && self.batch_capacity == 256 && layers.contains(&48) && (self.parts == 2 || !layers.contains(&0)) {
+        if self.keeps_mtp_rows && self.batch_capacity == 256 && layers.contains(&self.shape.mtp_layer()) && (self.parts == 2 || !layers.contains(&0)) {
             // A batch's rows after the row before it, and the embeddings of the tokens they pair with.
-            plan.push(("@mtp:rows".into(), context.min(prefill) + 1, WIDTH as u64, false));
-            plan.push(("@mtp:embeddings".into(), context.min(prefill), HIDDEN as u64, false));
+            plan.push(("@mtp:rows".into(), context.min(prefill) + 1, self.width() as u64, false));
+            plan.push(("@mtp:embeddings".into(), context.min(prefill), self.hidden() as u64, false));
         }
         if host_attention && self.batch_capacity == 256 {
             // A 64th of the budget: one layer's rows in prefill, per-layer prefix mirrors in decode (grown into the VRAM the placement
@@ -951,8 +983,9 @@ impl Backend {
     /// The MTP layer's K/V and indexer, planned before the placement dropped the drafter: no plan
     /// reads them, and the sequence's copies and a growing K/V would go on carrying them.
     pub fn drop_mtp_layer_state(&mut self) -> Result<()> {
-        self.pending_host.retain(|(key, ..)| key != "@qsa:blk.48.");
-        for key in ["@qsa:blk.48.", "@indexer:blk.48."] {
+        let (qsa, indexer) = (format!("@qsa:blk.{}.", self.shape.mtp_layer()), format!("@indexer:blk.{}.", self.shape.mtp_layer()));
+        self.pending_host.retain(|(key, ..)| *key != qsa);
+        for key in [qsa.as_str(), indexer.as_str()] {
             if let Some(entry) = self.states.shift_remove(key) {
                 self.cache.remove(key);
                 // SAFETY: an allocation of this device that nothing has been given yet.

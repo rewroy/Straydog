@@ -6,20 +6,25 @@
 // GPU and the rest on the host CPU engine in F32 from the authenticated mapping;
 // prefill streams every missing expert through staging slots, so prompt rows are
 // still computed by the GPU expert GEMM. Every routed expert always contributes.
-// Each row: selected | probabilities | activation, then its CPU result (a kernel steps through the rows by hybrid_row_floats).
-constexpr size_t hybrid_row_export = 2608, hybrid_row_floats = hybrid_row_export + 2560, hybrid_rows = 4;
+// Each row: selected | probabilities | activation, then its CPU result (a kernel steps through the rows by hybrid_row_floats). The layout is
+// one for every model, Qwen3.8's (the widest): a row's ids at [0, 16), its probabilities (the shared expert's gate last) at [16, 32), its
+// activation of M::hidden values from 32, the route flags at hybrid_export_flags (1 the GPU's, 2 assisted, 0 the host's), then its CPU
+// result of M::hidden values at hybrid_row_export.
+constexpr size_t hybrid_row_export = 2608, hybrid_row_floats = hybrid_row_export + Qwen38::hidden, hybrid_rows = 4;
+constexpr size_t hybrid_export_flags = 2592;
+static_assert(32 + Qwen38::hidden <= hybrid_export_flags && hybrid_export_flags + 16 <= hybrid_row_export, "an export row's fields");
 // Two layers' exchanges, by the layer's parity: a layer's router writes its export beside the one the host may still be reading, so the GPU needs
 // the host's publish of the layer before the last (hybrid_await) and not of the one before.
 constexpr size_t hybrid_slot_floats = hybrid_rows * hybrid_row_floats;
 constexpr size_t hybrid_export_at(size_t row, size_t slot = 0) { return slot * hybrid_slot_floats + row * hybrid_row_floats; }
 constexpr size_t hybrid_result_at(size_t row, size_t slot = 0) { return hybrid_export_at(row, slot) + hybrid_row_export; }
-// CUDA: an export slot to each layer of the model (the MTP layer 48 last), so that a layer's export is written where no other layer's was and nothing
-// waits for the host to have read one before the next is written; HIP: the two by parity, as above.
+// CUDA: an export slot to each layer of the model (the MTP layer last: Qwen3.8's 49, room for any model's), so that a layer's export is written
+// where no other layer's was and nothing waits for the host to have read one before the next is written; HIP: the two by parity, as above.
 #if defined(__HIPCC__)
 constexpr size_t hybrid_layer_slots = 2;
 constexpr size_t hybrid_slot_of(size_t layer) { return layer & 1; }
 #else
-constexpr size_t hybrid_layer_slots = 49;
+constexpr size_t hybrid_layer_slots = Qwen38::layers + 1;
 constexpr size_t hybrid_slot_of(size_t layer) { return layer; }
 #endif
 // An interleaved verification (hybrid_verify_span, STRAYDOG_INTERLEAVE) runs its rows as two groups, the second group's exports in the second half.
@@ -29,11 +34,12 @@ constexpr size_t hybrid_exchange_floats = hybrid_sequence_slot + 16;
 // d.cpu_partial (device): the rows' staged CPU results and the plan's room after them, two exports' worth as before.
 constexpr size_t hybrid_partial_floats = 2 * hybrid_slot_floats + 16;
 // DS41_PROFILE=hc (CUDA): after those, a layer's gate and up, products and down once more, in one launch for all its routes (hybrid_resident_experts holds
-// the overlapped layer's outputs against them).
+// the overlapped layer's outputs against them): room for Qwen3.8's, the widest.
 #if !defined(__HIPCC__)
 inline size_t hybrid_check_scratch_floats() {
     const char* profile = std::getenv("DS41_PROFILE");
-    return profile && std::strstr(profile, "hc") ? hybrid_rows * 11 * (1280 + 640 + 2560) : 0;
+    using M = Qwen38;
+    return profile && std::strstr(profile, "hc") ? hybrid_rows * (M::top_k + 1) * (2 * M::ffn + M::ffn + M::hidden) : 0;
 }
 #else
 inline size_t hybrid_check_scratch_floats() { return 0; }
@@ -87,7 +93,9 @@ void prefetch_experts(Device& d, ResidentMoe& plan, const size_t* experts, size_
 // routed: the GGML kinds of the host banks' gate, up and down slices.
 void* create_hybrid_moe(Device& d, void* const* pointers, const int* kinds, const int* routed_kinds, size_t experts,
                         const uint8_t* const* host, void* workspace, size_t capacity) {
-    if (!pointers || !kinds || !routed_kinds || !host || experts < 10 || experts > 512 || !capacity || capacity > 4096)
+    const QwenMoeSizes model = qwen_moe_sizes(d.qwen_model);
+    const size_t F = model.ffn, H = model.hidden;
+    if (!pointers || !kinds || !routed_kinds || !host || experts < model.top_k || experts > model.experts || !capacity || capacity > 4096)
         throw std::runtime_error("invalid hybrid MoE plan");
     // Prefill computes absent experts only with the grouped FP16 expert GEMM: refuse the plan at load,
     // not at first use.
@@ -102,9 +110,9 @@ void* create_hybrid_moe(Device& d, void* const* pointers, const int* kinds, cons
     plan->experts = experts; plan->capacity = capacity; plan->hybrid = true;
     plan->host_read.assign(experts, 0); plan->host_token = 65;   // every expert starts out old
     plan->workspace = static_cast<float*>(workspace); plan->dependencies.assign(pointers, pointers + 5);
-    // Routed experts are slices of 640x2560, 640x2560 and 2560x640.
-    const size_t rows[8] = {640, 640, 2560, 640, 640, 2560, experts, 1};
-    const size_t cols[8] = {2560, 2560, 640, 2560, 2560, 640, 2560, 2560};
+    // Routed experts are slices of ffn x hidden, ffn x hidden and hidden x ffn (Qwen3.8: 640x2560, 640x2560 and 2560x640).
+    const size_t rows[8] = {F, F, H, F, F, H, experts, 1};
+    const size_t cols[8] = {H, H, F, H, H, F, H, H};
     Matrix routed[3]{};
     for (size_t role = 0; role < 3; ++role) {
         const size_t row_bytes = matrix_row_bytes(routed_kinds[role], cols[role]);
@@ -653,7 +661,7 @@ HostView host_view_now(const Device& d) {
 }
 // A layer's streamed experts are asked for: the next layer's experts that neither its slots nor its tier hold are gathered by the CPU's workers into
 // the mirror, on a thread of its own, while this thread settles the layer and queues the next one's dense work; the next layer copies them from
-// the mirror by DMA (hybrid_stream_missing). Only where the guess is the set: a batch whose routes cover nearly every expert (rows x 10 routes at
+// the mirror by DMA (hybrid_stream_missing). Only where the guess is the set: a batch whose routes cover nearly every expert (rows x top_k routes at
 // least four times the experts: e^-4 of them unused) and a layer whose banks the workers gather (not page-locked, not held as copies, not a
 // layer-order pass), and a batch of Pregather::min_rows or more. On Windows unless STRAYDOG_PREGATHER=0 (Device::Pregather).
 void pregather_start(Device& d) {
@@ -662,7 +670,7 @@ void pregather_start(Device& d) {
     if (pg.worker) pg.worker->wait();   // (the last gather ahead may still be landing: the mirror is written again below)
     const ResidentMoe* next = pg.next;
     if (pg.disabled || !next || !next->hybrid || next->layer_prefill || next->host_copy || !d.slots.host || !d.cpu || next->mapped[0] ||
-        pg.rows * 10 < 4 * next->experts || pg.rows < pg.min_rows || !d.slots.bytes)
+        pg.rows * qwen_moe_sizes(d.qwen_model).top_k < 4 * next->experts || pg.rows < pg.min_rows || !d.slots.bytes)
         return;
     std::vector<size_t> experts;
     // (those the last batch through that layer routed to, where there was one: a request's next batch reads the text that followed)
@@ -823,13 +831,13 @@ void hybrid_point_staged(Device& d, ResidentMoe& plan, const size_t* experts, si
 // A prompt batch counts its head as a uniform average and its last tokens one by
 // one, so the end of the prompt (the request itself) weighs most.
 double hybrid_token_decay = 0.95;
-void hybrid_observe_batch(ResidentMoe& plan, const unsigned* counts, size_t tokens, const int32_t* tail, size_t tail_tokens) {
+void hybrid_observe_batch(ResidentMoe& plan, const unsigned* counts, size_t tokens, const int32_t* tail, size_t tail_tokens, size_t top_k) {
     const double decay = hybrid_token_decay;
     std::vector<double> recent(plan.experts, 0.0), tail_counts(plan.experts, 0.0);
     double weight = 1;
     for (size_t t = tail_tokens; t-- > 0; weight *= decay)
-        for (size_t route = 0; route < 10; ++route) {
-            const size_t expert = size_t(tail[t * 10 + route]);
+        for (size_t route = 0; route < top_k; ++route) {
+            const size_t expert = size_t(tail[t * top_k + route]);
             if (expert >= plan.experts) throw std::runtime_error("invalid hybrid prompt route");
             recent[expert] += weight; tail_counts[expert] += 1;
         }
@@ -839,7 +847,7 @@ void hybrid_observe_batch(ResidentMoe& plan, const unsigned* counts, size_t toke
     for (size_t expert = 0; expert < plan.experts; ++expert)
         plan.usage[expert] = plan.usage[expert] * keep + (counts[expert] - tail_counts[expert]) * head_weight + recent[expert];
 }
-// (an entry: the counts, then from deferred_tail_offset the last routes, ten a token; deferred_slots entries, 4 MiB page-locked)
+// (an entry: the counts, then from deferred_tail_offset the last routes, top_k a token; deferred_slots entries, 4 MiB page-locked)
 void observe_deferred(Device& d, bool all) {
     while (!d.deferred.empty()) {
         const Device::DeferredObservation next = d.deferred.front();
@@ -853,7 +861,8 @@ void observe_deferred(Device& d, bool all) {
         }
         const uint8_t* entry = d.deferred_host + next.slot * deferred_entry_bytes;
         const auto* counts = reinterpret_cast<const unsigned*>(entry);
-        hybrid_observe_batch(*next.plan, counts, next.steps, reinterpret_cast<const int32_t*>(entry + deferred_tail_offset), next.tail);
+        hybrid_observe_batch(*next.plan, counts, next.steps, reinterpret_cast<const int32_t*>(entry + deferred_tail_offset), next.tail,
+                             qwen_moe_sizes(d.qwen_model).top_k);
         if (d.phase_on) for (size_t expert = 0; expert < next.plan->experts; ++expert) d.phase_routes[0] += counts[expert];
         d.deferred.pop_front();
     }
@@ -879,14 +888,16 @@ bool defer_observation(Device& d, ResidentMoe& plan, const unsigned* counts, siz
     uint8_t* entry = d.deferred_host + slot * deferred_entry_bytes;
     // (on the device's stream: the next chunk's routing, queued after, writes the same counts and routes)
     check(hipMemcpyAsync(entry, counts, groups_count * 4, hipMemcpyDeviceToHost, d.stream));
-    if (tail) check(hipMemcpyAsync(entry + deferred_tail_offset, selected + (steps - tail) * 10, tail * 40, hipMemcpyDeviceToHost, d.stream));
+    const size_t top_k = qwen_moe_sizes(d.qwen_model).top_k;
+    if (tail) check(hipMemcpyAsync(entry + deferred_tail_offset, selected + (steps - tail) * top_k, tail * top_k * 4, hipMemcpyDeviceToHost, d.stream));
     check(hipEventRecord(d.deferred_events[slot], d.stream));
     d.deferred.push_back({&plan, steps, tail, slot});
     return true;
 }
-void hybrid_observe_token(ResidentMoe& plan, const size_t* selected) {
+// (`selected`: a token's top_k routes)
+void hybrid_observe_token(ResidentMoe& plan, const size_t* selected, size_t top_k) {
     for (double& value : plan.usage) value *= hybrid_token_decay;
-    for (size_t route = 0; route < 10; ++route) plan.usage[selected[route]] += 1;
+    for (size_t route = 0; route < top_k; ++route) plan.usage[selected[route]] += 1;
 }
 
 // Swap in higher-scoring experts. Table switches run in stream order through

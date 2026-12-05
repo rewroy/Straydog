@@ -1,5 +1,7 @@
-// Qwen's routed gate and up of the lattice formats (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S) on INT8 activations, the rows of a pass that route to
-// one expert reading its weights once. Included after resident_moe.hpp's expert_source and before resident_expert_launch.
+// Qwen's routed gate and up of the lattice formats (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S) and of the K-quants (Q4_K, Q5_K, Q6_K: Qwen4's) on
+// INT8 activations, the rows of a pass that route to one expert reading its weights once. Included after resident_moe.hpp's expert_source and
+// before resident_expert_launch. The K-quants' rows are read in their GGUF layout on the GEMV's INT8 units (GemvQ8<kind>, resident_gate_up_kq8),
+// a group's minimum against the activations' F32 sum of it, which the plan writes beside the rows.
 //
 // The F32 kernel (resident_expert_gemv) loads 128 bytes of activations and turns 32 grid bytes into floats for every 10 to 14 bytes of
 // weights it reads, once for every (row, route) of the pass. Here a unit's eight grid words take their signs once, whatever the rows, and
@@ -32,12 +34,14 @@ __device__ __forceinline__ const uint8_t* expert_q8_grid(int kind) {
 }
 // Byte j of the word is 0xff where bit j of the four is set.
 __device__ __forceinline__ uint32_t expert_q8_spread4(uint32_t bits) { return ((bits * 0x00204081u) & 0x01010101u) * 0xffu; }
-// expert_source of route `route` of the pass's row `row`, for the gate (role 0) or the up (1). No copy of the plan, and none of its arrays
+// expert_source of route `route` of the pass's row `row` (M::top_k routes a row), for the gate (role 0) or the up (1). No copy of the plan, and none of its arrays
 // indexed by a number the thread computes: either makes the compiler keep the whole plan in every thread's stack, written at the
 // kernel's entry -- 120 bytes of local memory a thread before a block with nothing to do could return (3200 such blocks took 116 us).
+template<class M>
 __device__ __forceinline__ const uint8_t* expert_q8_source(const MoeGroup* groups, const int32_t* selected, const ExpertGemv& plan, uint32_t row,
                                                            uint32_t route, uint32_t role) {
-    const int32_t* routes = selected + row * 10;
+    constexpr uint32_t K = uint32_t(M::top_k);
+    const int32_t* routes = selected + row * K;
     const uint32_t expert = uint32_t(routes[route]);
     const uint8_t* data = role ? groups[expert].weights[1].data : groups[expert].weights[0].data;
     if (data) return plan.only == 2 ? nullptr : data;
@@ -45,13 +49,13 @@ __device__ __forceinline__ const uint8_t* expert_q8_source(const MoeGroup* group
     if (plan.only == 1 || !plan.assist || !mapped) return nullptr;
     const uint64_t within = role ? plan.bytes[0] : 0, bytes = role ? plan.bytes[1] : plan.bytes[0];
     if (plan.assign) {
-        const int32_t slot = plan.assign[row * 10 + route];
+        const int32_t slot = plan.assign[row * K + route];
         if (slot < 0) return nullptr;
         if (plan.stage) return plan.stage + uint64_t(slot) * plan.slot_bytes + within;
         return mapped + uint64_t(expert) * bytes;
     }
     uint32_t earlier = 0, absent = 0;
-    for (uint32_t r = 0; r < 10; ++r) {
+    for (uint32_t r = 0; r < K; ++r) {
         const bool missing = groups[routes[r]].weights[0].data == nullptr;
         absent += missing; earlier += missing && r < route;
     }
@@ -238,7 +242,8 @@ __device__ __forceinline__ void expert_q8_lane(const uint8_t* data, uint32_t row
         expert_q8_add<kind, V>(expert_q8_unit<kind>(data, rows, cols, row_bytes, layout, row, unit), unit, table, masks, rows_x, words, sums);
 }
 // The pass's scratch: a block a row (grid.y), 256 threads. Its first lanes quantize the row's activations, a lane a group of 32; its first
-// ten write the row's routes' entries; the first row's block writes the masks as well.
+// top_k write the row's routes' entries (a (row, route) is row * top_k + route); the first row's block writes the masks as well.
+template<class M>
 __global__ void __launch_bounds__(256) resident_gate_up_q8_plan(const MoeGroup* groups, const int32_t* selected, ExpertGemv plan, const float* input,
                                                                 size_t input_stride, uint8_t* scratch, uint32_t rows, uint32_t share, uint32_t cols) { SD_KERNEL_ACQUIRE;
     const uint32_t row = blockIdx.y, lane = threadIdx.x, each = uint32_t(expert_q8_row_words(cols));
@@ -249,30 +254,34 @@ __global__ void __launch_bounds__(256) resident_gate_up_q8_plan(const MoeGroup* 
         if (lane < 128) { const unsigned bits = iq_signs(lane); masks7[lane] = uint2{expert_q8_spread4(bits & 15), expert_q8_spread4(bits >> 4)}; }
     }
     if (lane < cols / 32) {
-        uint32_t* to = reinterpret_cast<uint32_t*>(scratch + expert_q8_rows_at) + row * each;
-        gemv_q8_group(input + size_t(row) * input_stride + lane * 32, to + lane * 8, reinterpret_cast<float*>(to + cols / 4) + lane, nullptr);
+        uint32_t* rows_base = reinterpret_cast<uint32_t*>(scratch + expert_q8_rows_at);
+        uint32_t* to = rows_base + row * each;
+        // (and each group's F32 sum after the rows, expert_q8_sums_words: the K-quants' minimums take it)
+        float* sums = reinterpret_cast<float*>(rows_base + expert_q8_sums_words()) + row * (cols / 32);
+        gemv_q8_group(input + size_t(row) * input_stride + lane * 32, to + lane * 8, reinterpret_cast<float*>(to + cols / 4) + lane, sums + lane);
     }
-    if (lane >= 10) return;
-    const uint32_t route = lane, pair = row * 10 + route;
+    constexpr uint32_t K = uint32_t(M::top_k);
+    if (lane >= K) return;
+    const uint32_t route = lane, pair = row * K + route;
     uint32_t* entry = reinterpret_cast<uint32_t*>(scratch + expert_q8_entries_at) + pair * expert_q8_entry_words;
     const int32_t expert = selected[pair];
-    const uint8_t* gate = expert_q8_source(groups, selected, plan, row, route, 0);
+    const uint8_t* gate = expert_q8_source<M>(groups, selected, plan, row, route, 0);
     const Matrix &first = groups[expert].weights[0], &second = groups[expert].weights[1];
-    // (the experts in SoA slots alone: a staged expert's image, the host's native layout, is the F32 kernel's -- a lane a row reads such
-    // rows a cache line a lane, and took three times as long as the SoA rows)
-    if (!gate || !first.data || !first.layout || !second.data || !second.layout) { entry[0] = 0; return; }
+    // (the experts in SoA slots alone, or the K-quants' rows in VRAM: a staged expert's image, the host's native layout, is the F32 kernel's --
+    // a lane a row reads such lattice rows a cache line a lane, and took three times as long as the SoA rows)
+    if (!gate || !first.data || !second.data || !expert_q8_taken(first, second)) { entry[0] = 0; return; }
     // The rows that route to this expert from these weights, in order: every fourth leads, and takes the three after it.
     uint32_t earlier = 0, count = 1;
     entry[1] = pair;
     for (uint32_t other = 0; other < rows; ++other) {
         if (other == row || !share) continue;
-        for (uint32_t r = 0; r < 10; ++r) {
-            if (selected[other * 10 + r] != expert || expert_q8_source(groups, selected, plan, other, r, 0) != gate) continue;
+        for (uint32_t r = 0; r < K; ++r) {
+            if (selected[other * K + r] != expert || expert_q8_source<M>(groups, selected, plan, other, r, 0) != gate) continue;
             if (other < row) ++earlier;
-            else if (count < expert_q8_share) entry[1 + count++] = other * 10 + r;
+            else if (count < expert_q8_share) entry[1 + count++] = other * K + r;
         }
     }
-    const uint8_t* up = expert_q8_source(groups, selected, plan, row, route, 1);
+    const uint8_t* up = expert_q8_source<M>(groups, selected, plan, row, route, 1);
     entry[5] = 3;
     *reinterpret_cast<const uint8_t**>(entry + 6) = gate;
     *reinterpret_cast<const uint8_t**>(entry + 8) = up;
@@ -282,18 +291,21 @@ __global__ void __launch_bounds__(256) resident_gate_up_q8_plan(const MoeGroup* 
 __host__ __device__ constexpr uint32_t expert_q8_grid_bytes(int kind) {
     return kind == 16 ? 256 * 8 : kind == 17 ? 512 * 8 : kind == 22 ? 1024 * 8 : kind == 18 ? 256 * 4 : 512 * 4;
 }
-// Shared memory of a block of the read (bytes): the kind's grid, its masks and the activations of the rows it evaluates, `rows` at the most.
+// Shared memory of a block of the read (bytes): the kind's grid, its masks and the activations of the rows it evaluates, `rows` at the most; a
+// K-quant's, the activations of expert_q8_share rows and their groups' sums, a row's words apart (GemvQ8Input's one stride).
 __host__ __device__ constexpr size_t expert_q8_shared_bytes(int kind, size_t cols, size_t rows) {
-    return expert_q8_grid_bytes(kind) + size_t(expert_q8_masks(kind)) * 8 + (rows < expert_q8_share ? rows : expert_q8_share) * expert_q8_row_words(cols) * 4;
+    return expert_kq8_kind(kind) ? 2 * size_t(expert_q8_share) * expert_q8_row_words(cols) * 4
+        : expert_q8_grid_bytes(kind) + size_t(expert_q8_masks(kind)) * 8 + (rows < expert_q8_share ? rows : expert_q8_share) * expert_q8_row_words(cols) * 4;
 }
 // The weights' read. grid.x: the waves of a route's gate and up (`waves` each, `lanes` lanes a matrix row) in blocks of eight; grid.y: the
-// pass's (row, route), row * 10 + route. `output` takes a route's gate and up as resident_expert_gemv leaves them.
+// pass's (row, route), row * top_k + route. `output` takes a route's gate and up as resident_expert_gemv leaves them (2 x ffn a route).
 // A block that has rows to evaluate first copies the grid, the masks and those rows' activations to its shared memory, 16 bytes a lane at
 // a time (some ten instructions a lane): read from global memory in the loop they were two thirds of the launch (RTX 3090, 40 routes:
 // 86 us, 59 without the grid and the masks' loads, 63 without the activations'; without the weights' own loads, 79).
-template<int kind>
+template<class M, int kind>
 __global__ void __launch_bounds__(256) resident_gate_up_q8(const uint8_t* scratch, float* output, size_t output_stride, uint32_t matrix_rows, uint32_t cols,
                                                            uint32_t row_bytes, uint32_t waves, uint32_t lanes) { SD_KERNEL_ACQUIRE;
+    constexpr uint32_t K = uint32_t(M::top_k), F = uint32_t(M::ffn);
     extern __shared__ __align__(16) uint32_t expert_q8_lds[];
     const uint32_t* entry = reinterpret_cast<const uint32_t*>(scratch + expert_q8_entries_at) + blockIdx.y * expert_q8_entry_words;
     const uint32_t count = entry[0];
@@ -309,7 +321,7 @@ __global__ void __launch_bounds__(256) resident_gate_up_q8(const uint8_t* scratc
         // (a lane's loads first, all of them, and then its stores: a load that misses the first cache takes about a microsecond here, and a
         // lane that stored each chunk before it loaded the next waited for its six loads one after another)
         constexpr uint32_t most = (expert_q8_grid_bytes(kind) / 16 + uint32_t(expert_q8_masks(kind)) / 2 + expert_q8_share * 256 + 255) / 256;
-        const uint32_t user_rows[4] = {entry[1] / 10, entry[2] / 10, entry[3] / 10, entry[4] / 10};
+        const uint32_t user_rows[4] = {entry[1] / K, entry[2] / K, entry[3] / K, entry[4] / K};
         uint4 values[most];
         #pragma unroll
         for (uint32_t k = 0; k < most; ++k) {
@@ -352,22 +364,91 @@ __global__ void __launch_bounds__(256) resident_gate_up_q8(const uint8_t* scratc
         if (v >= count) break;
         float total = sums[v];
         for (uint32_t offset = lanes / 2; offset; offset /= 2) total += __shfl_xor(total, offset, 32);
-        if (sub == 0) output[size_t(users[v] / 10) * output_stride + (users[v] % 10) * 1280 + role * 640 + matrix_row] = total;
+        if (sub == 0) output[size_t(users[v] / K) * output_stride + (users[v] % K) * 2 * F + role * F + matrix_row] = total;
+    }
+}
+// A lane's units of a K-quant matrix row (its bytes at `row`) against V staged rows, every lanes-th unit from `sub`, in the order of its units.
+template<int kind, int V>
+__device__ __forceinline__ void expert_kq8_lane(const uint8_t* row, uint32_t units, uint32_t sub, uint32_t lanes, const GemvQ8Input& in, float (&sums)[4]) {
+    for (uint32_t unit = sub; unit < units; unit += lanes) {
+        float r[V];
+        GemvQ8<kind>::template dots<V>(row, unit, in, r);
+        #pragma unroll
+        for (int v = 0; v < V; ++v) sums[v] += r[v];
+    }
+}
+// The K-quants' read: resident_gate_up_q8's grid, entries and outputs, with no grid or masks to stage -- the rows' activations alone and,
+// expert_q8_share rows on, their groups' sums, each `each` words apart -- and a lane's units of its matrix row on GemvQ8<kind> (64 values a
+// unit; Q6_K's 128). A row's sums are those of the row alone, as resident_gate_up_q8's.
+template<class M, int kind>
+__global__ void __launch_bounds__(256) resident_gate_up_kq8(const uint8_t* scratch, float* output, size_t output_stride, uint32_t matrix_rows, uint32_t cols,
+                                                            uint32_t row_bytes, uint32_t waves, uint32_t lanes) { SD_KERNEL_ACQUIRE;
+    static_assert(expert_kq8_kind(kind));
+    constexpr uint32_t K = uint32_t(M::top_k), F = uint32_t(M::ffn);
+    extern __shared__ __align__(16) uint32_t expert_q8_lds[];
+    const uint32_t* entry = reinterpret_cast<const uint32_t*>(scratch + expert_q8_entries_at) + blockIdx.y * expert_q8_entry_words;
+    const uint32_t count = entry[0];
+    if (!count) return;
+    const uint32_t each = uint32_t(expert_q8_row_words(cols)), groups = cols / 32, row_chunks = each / 4;
+    float* staged_sums = reinterpret_cast<float*>(expert_q8_lds) + expert_q8_share * each;
+    {
+        const uint32_t* rows_base = reinterpret_cast<const uint32_t*>(scratch + expert_q8_rows_at);
+        const uint4* rows = reinterpret_cast<const uint4*>(rows_base);
+        const float* sums = reinterpret_cast<const float*>(rows_base + expert_q8_sums_words());
+        uint4* to = reinterpret_cast<uint4*>(expert_q8_lds);
+        const uint32_t user_rows[4] = {entry[1] / K, entry[2] / K, entry[3] / K, entry[4] / K};
+        for (uint32_t i = threadIdx.x; i < count * row_chunks; i += blockDim.x) {
+            const uint32_t v = i / row_chunks;
+            const uint32_t user = v == 0 ? user_rows[0] : v == 1 ? user_rows[1] : v == 2 ? user_rows[2] : user_rows[3];
+            to[i] = rows[user * row_chunks + i % row_chunks];
+        }
+        for (uint32_t i = threadIdx.x; i < count * groups; i += blockDim.x) {
+            const uint32_t v = i / groups;
+            const uint32_t user = v == 0 ? user_rows[0] : v == 1 ? user_rows[1] : v == 2 ? user_rows[2] : user_rows[3];
+            staged_sums[v * each + i % groups] = sums[user * groups + i % groups];
+        }
+    }
+    __syncthreads();
+    const uint32_t wave = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, role = wave / waves;
+    if (role >= 2) return;
+    const uint32_t lane = threadIdx.x % 32, sub = lane % lanes, matrix_row = (wave % waves) * (32 / lanes) + lane / lanes;
+    if (matrix_row >= matrix_rows) return;
+    const uint8_t* data = role ? *reinterpret_cast<const uint8_t* const*>(entry + 8) : *reinterpret_cast<const uint8_t* const*>(entry + 6);
+    const uint8_t* row = data + size_t(matrix_row) * row_bytes;
+    const GemvQ8Input in{expert_q8_lds, reinterpret_cast<const float*>(expert_q8_lds + cols / 4), staged_sums, each};
+    const uint32_t units = cols / uint32_t(GemvQ8<kind>::elements);
+    float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    switch (count) {
+        case 1: expert_kq8_lane<kind, 1>(row, units, sub, lanes, in, sums); break;
+        case 2: expert_kq8_lane<kind, 2>(row, units, sub, lanes, in, sums); break;
+        case 3: expert_kq8_lane<kind, 3>(row, units, sub, lanes, in, sums); break;
+        default: expert_kq8_lane<kind, 4>(row, units, sub, lanes, in, sums);
+    }
+    const uint32_t users[4] = {entry[1], entry[2], entry[3], entry[4]};
+    #pragma unroll
+    for (uint32_t v = 0; v < expert_q8_share; ++v) {
+        if (v >= count) break;
+        float total = sums[v];
+        for (uint32_t offset = lanes / 2; offset; offset /= 2) total += __shfl_xor(total, offset, 32);
+        if (sub == 0) output[size_t(users[v] / K) * output_stride + (users[v] % K) * 2 * F + role * F + matrix_row] = total;
     }
 }
 // Whether the pass's stage is one the kernels above take (the caller's kernel where it is not).
+template<class M>
 inline bool resident_gate_up_q8_takes(const Device& d, const ResidentMoe& plan, const float* input, size_t tokens, size_t input_stride) {
     const Matrix &gate = plan.weights[0], &up = plan.weights[1];
     const int kind = gate.kind;
-    // (the kinds that have an SoA layout, expert_soa_eligible: the kernels read native rows as well, but a lane a row reads them a cache line
-    // a lane, and they stay with the F32 kernel)
-    return expert_q8_level() && expert_q8_kind(kind) && expert_soa_eligible(kind, gate.rows, gate.cols) && up.kind == kind &&
-           gate.rows == up.rows && gate.cols == up.cols && gate.rows == 640 && gate.cols % 256 == 0 && gate.cols / 32 <= 256 &&
+    // (the lattice kinds that have an SoA layout, expert_soa_eligible: the kernels read native rows as well, but a lane a row reads them a cache
+    // line a lane, and they stay with the F32 kernel; the K-quants in their GGUF layout, whole 256-value blocks a row)
+    const bool lattice = expert_q8_kind(kind) && expert_soa_eligible(kind, gate.rows, gate.cols);
+    return expert_q8_level() && (lattice || expert_kq8_kind(kind)) && up.kind == kind &&
+           gate.rows == up.rows && gate.cols == up.cols && gate.rows == M::ffn && gate.cols % 256 == 0 && gate.cols / 32 <= 256 &&
            gate.cols <= expert_q8_scratch_cols && d.expert_q8_scratch && expert_q8_row_words(gate.cols) <= 4 * 256 &&
            expert_q8_shared_bytes(kind, gate.cols, tokens) <= gemv_q8_lds_limit && tokens && tokens <= expert_q8_rows_most &&
            reinterpret_cast<uintptr_t>(input) % 16 == 0 && (input_stride * 4) % 16 == 0;
 }
 // Launches them for the pass's rows (a stage resident_gate_up_q8_takes).
+template<class M>
 inline void resident_gate_up_q8_launch(Device& d, const ResidentMoe& plan, const MoeGroup* groups, const int32_t* selected, ExpertGemv geometry,
                                        const float* input, float* output, size_t tokens, size_t input_stride, size_t output_stride) {
     const Matrix &gate = plan.weights[0];
@@ -383,17 +464,21 @@ inline void resident_gate_up_q8_launch(Device& d, const ResidentMoe& plan, const
     }
     uint8_t* scratch = d.expert_q8_scratch;
     const uint32_t waves = uint32_t((gate.rows * lanes + 31) / 32);
-    resident_gate_up_q8_plan<<<dim3(1, unsigned(tokens)), 256, 0, d.stream>>>(groups, selected, geometry, input, input_stride, scratch, uint32_t(tokens),
+    resident_gate_up_q8_plan<M><<<dim3(1, unsigned(tokens)), 256, 0, d.stream>>>(groups, selected, geometry, input, input_stride, scratch, uint32_t(tokens),
                                                                              level == 1 ? 1u : 0u, uint32_t(gate.cols));
     // (Blocks of 256 threads: one copies some 14 to 22 KB of tables before its rows, and an SM loads about 10 GB/s whatever the source, so
     // larger blocks copy less, but each takes longer to end and they came out slower: RTX 3090, 40 routes, 71 us at 256 threads, 87 at 512.)
     const int block = 256;
-    const dim3 grid(unsigned((2 * size_t(waves) + 7) / 8), unsigned(tokens * 10));
+    const dim3 grid(unsigned((2 * size_t(waves) + 7) / 8), unsigned(tokens * M::top_k));
     const size_t shared = expert_q8_shared_bytes(kind, gate.cols, tokens);
     #define SD_EXPERT_Q8(format) \
-        case format: resident_gate_up_q8<format><<<grid, block, shared, d.stream>>>(scratch, output, output_stride, uint32_t(gate.rows), uint32_t(gate.cols), \
+        case format: resident_gate_up_q8<M, format><<<grid, block, shared, d.stream>>>(scratch, output, output_stride, uint32_t(gate.rows), uint32_t(gate.cols), \
                                                                              uint32_t(gate.row_bytes), waves, uint32_t(lanes)); break;
-    switch (kind) { SD_EXPERT_Q8(16) SD_EXPERT_Q8(17) SD_EXPERT_Q8(18) SD_EXPERT_Q8(21) SD_EXPERT_Q8(22) }
+    #define SD_EXPERT_KQ8(format) \
+        case format: resident_gate_up_kq8<M, format><<<grid, block, shared, d.stream>>>(scratch, output, output_stride, uint32_t(gate.rows), uint32_t(gate.cols), \
+                                                                              uint32_t(gate.row_bytes), waves, uint32_t(lanes)); break;
+    switch (kind) { SD_EXPERT_Q8(16) SD_EXPERT_Q8(17) SD_EXPERT_Q8(18) SD_EXPERT_Q8(21) SD_EXPERT_Q8(22) SD_EXPERT_KQ8(12) SD_EXPERT_KQ8(13) SD_EXPERT_KQ8(14) }
     #undef SD_EXPERT_Q8
+    #undef SD_EXPERT_KQ8
     check(hipGetLastError());
 }

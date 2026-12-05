@@ -31,7 +31,7 @@ fn open(model_root: &std::ffi::OsStr, drafter: &std::ffi::OsStr, quantization: &
     let budget = (placement["vram_gib"].as_f64().unwrap() * (1u64 << 30) as f64) as u64;
     let split = if placement["split_mode"] == "layer" { SplitMode::Layer } else { SplitMode::Experts };
     let speculative = placement["speculative"].as_u64().unwrap() as usize;
-    let mut group = Group::new(&devices, &vec![budget; devices.len()], split).unwrap();
+    let mut group = Group::new(&devices, &vec![budget; devices.len()], split, straydog_engine::shape::QWEN38).unwrap();
     group.configure_gemm(2, true).unwrap();
     let mut weights = Weights::open(&PathBuf::from(model_root), straydog_engine::bundle::Id::find(Some(straydog_engine::bundle::MODEL), None, quantization).unwrap(),
                                     (speculative > 0).then(|| PathBuf::from(drafter)).as_deref(),
@@ -79,8 +79,7 @@ fn a_parked_conversation_comes_back() {
     else {
         return;
     };
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/model.json");
-    let golden: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let golden: Json = common::golden_model();
     let quantization = golden["quantization"].as_str().unwrap();
     let _gpus = GPUS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     for name in ["two-gpu-experts-mtp", "two-gpu-host-kv-mtp"] {
@@ -119,8 +118,7 @@ fn a_pipelined_prompt_stopped_between_batches_goes_on_as_if_never_stopped() {
     else {
         return;
     };
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/model.json");
-    let golden: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let golden: Json = common::golden_model();
     let quantization = std::env::var("STRAYDOG_QUANT").unwrap_or_else(|_| golden["quantization"].as_str().unwrap().to_string());
     let _gpus = GPUS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let expected = &golden["placements"]["two-gpu-experts-mtp"];
@@ -171,8 +169,7 @@ fn speculation_leaves_the_target_as_decoding() {
     else {
         return;
     };
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/model.json");
-    let golden: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let golden: Json = common::golden_model();
     let quantization = golden["quantization"].as_str().unwrap();
     let _gpus = GPUS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let expected = &golden["placements"]["two-gpu-experts-mtp"];
@@ -228,8 +225,7 @@ fn wide_passes_leave_the_target_as_decoding() {
     else {
         return;
     };
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/model.json");
-    let golden: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let golden: Json = common::golden_model();
     let quantization = golden["quantization"].as_str().unwrap();
     let _gpus = GPUS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let only = std::env::var("STRAYDOG_PLACEMENT").ok();
@@ -286,8 +282,7 @@ fn generations_equal_the_reference() {
     else {
         return;
     };
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/model.json");
-    let mut golden: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let mut golden: Json = common::golden_model();
     let update = std::env::var_os("STRAYDOG_GOLDEN_UPDATE").is_some();
     let _gpus = GPUS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let only = std::env::var("STRAYDOG_PLACEMENT").ok();
@@ -367,14 +362,7 @@ fn generations_equal_the_reference() {
         }
     }
     if update {
-        // The file's layout: one space per level (to_string_pretty indents by two).
-        let text: String = serde_json::to_string_pretty(&golden).unwrap().lines()
-            .map(|line| {
-                let depth = line.len() - line.trim_start_matches(' ').len();
-                format!("{}{}\n", " ".repeat(depth / 2), &line[depth..])
-            })
-            .collect();
-        std::fs::write(&path, text).unwrap();
+        common::golden_model_write(&golden);
     }
 }
 

@@ -19,16 +19,20 @@ typedef float hcf_float8 __attribute__((ext_vector_type(8)));
 typedef float hcf_float4 __attribute__((ext_vector_type(4)));
 typedef unsigned hcf_word4 __attribute__((ext_vector_type(4)));
 
-constexpr int hcf_k = 320, hcf_columns = 2560, hcf_block_columns = 32, hcf_block_tokens = 128, hcf_step = 64;
+// K is the model's HyperConnection rank (Qwen3.8 320, Qwen4 256: steps of 64), the columns its hidden width (blocks of 32).
+constexpr int hcf_block_columns = 32, hcf_block_tokens = 128, hcf_step = 64;
 
 // A block: 256 threads, eight waves of two column halves (wm: 16 of the block's 32 columns, in every stream's fragment) by four token
 // quarters (wn: 32 tokens). In a fragment of the accumulator the row 8h + 4q + j (lane half h, run q, j < 4) is the column 8q + 4h + j
 // of the wave's sixteen, so a lane holds, for a token, its eight columns as two runs of four (one 16-byte access each) in each of the four
-// streams (the fragments). W and X go through LDS, K = 320 in five steps of 64 with one buffer.
+// streams (the fragments). W and X go through LDS, K = rank in steps of 64 (Qwen3.8: 320 in five) with one buffer.
+template<class M>
 __global__ void __launch_bounds__(256) hc_up_finish(const __half* __restrict__ weights, const __half* __restrict__ rows, const float* __restrict__ input,
                                                     const float* __restrict__ norm, const float* __restrict__ denominators,
                                                     const float* __restrict__ injection, int steps, float* __restrict__ output) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr int hcf_k = int(M::hc_rank), hcf_columns = int(M::hidden);
+    static_assert(hcf_k % hcf_step == 0 && hcf_columns % hcf_block_columns == 0, "whole steps and column blocks");
     constexpr int T = 256, BM = 128, BN = hcf_block_tokens, FM = 4, FN = 2, LDK = hcf_step + 8, PPR = hcf_step / 8;
     constexpr int PA = BM * PPR / T, PB = BN * PPR / T, STEPS = hcf_k / hcf_step;
     __shared__ __attribute__((aligned(16))) _Float16 lds[(BM + BN) * LDK];
@@ -147,12 +151,13 @@ __global__ void __launch_bounds__(256) hc_up_finish(const __half* __restrict__ w
 #endif
 }
 
-// The up projection and finish of `steps` rows: `input` the rows' hidden values (10240 floats a row), `denominators` four a row (hc_normalize_half's),
-// `injection` four a row; `output` the mixed rows of 2560 and then each row's four injections.
+// The up projection and finish of `steps` rows: `input` the rows' hidden values (4 x hidden floats a row), `denominators` four a row (hc_normalize_half's),
+// `injection` four a row; `output` the mixed rows of hidden values and then each row's four injections.
+template<class M>
 void hc_up_finish_launch(Device& d, const __half* weights, const __half* rows, const float* input, const float* norm, const float* denominators,
                          const float* injection, size_t steps, float* output) {
-    const unsigned blocks = unsigned((hcf_columns / hcf_block_columns) * ((steps + hcf_block_tokens - 1) / hcf_block_tokens));
-    hc_up_finish<<<blocks, 256, 0, d.stream>>>(weights, rows, input, norm, denominators, injection, int(steps), output);
+    const unsigned blocks = unsigned((M::hidden / hcf_block_columns) * ((steps + hcf_block_tokens - 1) / hcf_block_tokens));
+    hc_up_finish<M><<<blocks, 256, 0, d.stream>>>(weights, rows, input, norm, denominators, injection, int(steps), output);
     check(hipGetLastError());
 }
 #else
@@ -167,7 +172,7 @@ void hc_up_finish_launch(Device& d, const __half* weights, const __half* rows, c
 // finish straight from the accumulators wrote four bytes at a time and took 1.36 ms. One layer, 4096 rows, RTX 5070 Ti: cublasGemmEx 0.338 ms +
 // hc_finish_hidden 0.491 ms, the pair 0.845 ms, this kernel 0.483 ms with the pair's output digest; in a 32K read hc_up 0.31 s and hc_finish 0.45 s
 // of 23.2 s.
-constexpr int hcm_k = 320, hcm_columns = 2560, hcm_block_columns = 32, hcm_block_tokens = 128, hcm_step = 64, hcm_ldk = hcm_step + 8;
+constexpr int hcm_block_columns = 32, hcm_block_tokens = 128, hcm_step = 64, hcm_ldk = hcm_step + 8;
 __device__ __forceinline__ void hcm_ldmatrix4(uint32_t (&r)[4], const void* address) {
     const unsigned a = unsigned(__cvta_generic_to_shared(address));
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
@@ -178,12 +183,15 @@ __device__ __forceinline__ void hcm_mma(float (&c)[4], const uint32_t (&a)[4], u
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #endif
 }
-// Shared row `row` of the A tile (0..127) is the projection row stream * 2560 + c0 + half * 16 + r for row = half * 64 + stream * 16 + r,
+// Shared row `row` of the A tile (0..127) is the projection row stream * hidden + c0 + half * 16 + r for row = half * 64 + stream * 16 + r,
 // so a warp's four m-fragments are the four streams of its sixteen columns, and a lane's accumulators hold, for a column and a token, the
 // four streams' sums: the finish happens in registers.
+template<class M>
 __global__ void __launch_bounds__(256, 2) hc_up_finish_mma(const __half* __restrict__ weights, const __half* __restrict__ rows, const float* __restrict__ input,
                                                         const float* __restrict__ norm, const float* __restrict__ denominators,
                                                         const float* __restrict__ injection, int steps, float* __restrict__ output) {
+    constexpr int hcm_k = int(M::hc_rank), hcm_columns = int(M::hidden);
+    static_assert(hcm_k % hcm_step == 0 && hcm_columns % hcm_block_columns == 0, "whole steps and column blocks");
     constexpr int T = 256, BM = 128, BN = hcm_block_tokens, PPR = hcm_step / 8, PA = BM * PPR / T, PB = BN * PPR / T, STEPS = hcm_k / hcm_step;
     // (after the products the tile's memory holds the block's sigmoid(sums) as [token][stream][32 columns + 4], in two halves of 64 tokens)
     extern __shared__ __align__(16) unsigned char hcm_shared[];
@@ -275,7 +283,7 @@ __global__ void __launch_bounds__(256, 2) hc_up_finish_mma(const __half* __restr
             float sum[4] = {0, 0, 0, 0};
             #pragma unroll
             for (int s = 0; s < 4; ++s) {
-                const float4 in = *reinterpret_cast<const float4*>(input + size_t(token) * 10240 + s * hcm_columns + column);
+                const float4 in = *reinterpret_cast<const float4*>(input + size_t(token) * (4 * hcm_columns) + s * hcm_columns + column);
                 const float4 nw = *reinterpret_cast<const float4*>(norm + s * hcm_columns + column);
                 const float4 up = *reinterpret_cast<const float4*>(sums + local * 132 + s * 32 + 4 * cq);
                 sum[0] += up.x * (in.x / denominator[s] * nw.x); sum[1] += up.y * (in.y / denominator[s] * nw.y);
@@ -291,14 +299,15 @@ __global__ void __launch_bounds__(256, 2) hc_up_finish_mma(const __half* __restr
         }
 }
 // The up projection and finish of `steps` rows, as the RDNA4 kernel's launch: `weights` the FP16 expanded matrix, `rows` the FP16 low-rank rows,
-// `input` the rows' hidden values (10240 floats a row), `denominators` four a row, `injection` four a row; `output` the mixed rows of 2560 and
+// `input` the rows' hidden values (4 x hidden floats a row), `denominators` four a row, `injection` four a row; `output` the mixed rows of hidden and
 // then each row's four injections. The dynamic shared memory is 36864 bytes: under 48 KB, so no attribute is needed.
 constexpr size_t hcm_tile_bytes = (128 + 128) * hcm_ldk * 2, hcm_staged_bytes = 64 * 132 * 4, hcm_shared_bytes = hcm_tile_bytes > hcm_staged_bytes ? hcm_tile_bytes : hcm_staged_bytes;
 static_assert(hcm_shared_bytes == 36864 && hcm_shared_bytes <= 48 * 1024, "the tile and the staged sums share the dynamic memory, under the default limit");
+template<class M>
 void hc_up_finish_launch(Device& d, const __half* weights, const __half* rows, const float* input, const float* norm, const float* denominators,
                          const float* injection, size_t steps, float* output) {
-    const unsigned blocks = unsigned((hcm_columns / hcm_block_columns) * ((steps + hcm_block_tokens - 1) / hcm_block_tokens));
-    hc_up_finish_mma<<<blocks, 256, hcm_shared_bytes, d.stream>>>(weights, rows, input, norm, denominators, injection, int(steps), output);
+    const unsigned blocks = unsigned((M::hidden / hcm_block_columns) * ((steps + hcm_block_tokens - 1) / hcm_block_tokens));
+    hc_up_finish_mma<M><<<blocks, 256, hcm_shared_bytes, d.stream>>>(weights, rows, input, norm, denominators, injection, int(steps), output);
     check(hipGetLastError());
 }
 #endif

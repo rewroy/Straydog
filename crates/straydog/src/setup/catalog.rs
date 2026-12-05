@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 
 use straydog_engine::arch::deepseek41::serve::CHECKPOINT_BYTES;
 use straydog_engine::arch::served::{HOST_OTHER, HOST_SHARE, RESERVE};
-use straydog_engine::bundle::{self, Asset, Footprint, Id, DEEPSEEK, ISTA, MODEL, UNSLOTH};
+use straydog_engine::bundle::{self, Asset, Footprint, Id, DEEPSEEK, ISTA, MODEL, QWEN4, UNSLOTH};
 use straydog_engine::model::{checkpoint_bytes, partial_slot_bytes, SCARCE_ROW_CACHE, STARTING_KV};
 use straydog_engine::rows::{auto_budget as row_cache_budget, DEFAULT_CACHE_BYTES};
+use straydog_engine::shape::Shape;
 use straydog_engine::verity::Geometry;
 
 use super::machine::{Gpu, Machine};
@@ -22,8 +23,9 @@ pub const DEFAULT_CONTEXT: u64 = 262_144;
 
 /// The bundles in the order they are offered and recommended from, Unsloth's first (the owner's choice, 2026-11-05):
 /// DeepSeek-V4.1-Flash-1017's UD-IQ1_M (the size of ISTA-DASLab's IQ2_XXS) and UD-IQ2_XXS, then ISTA-DASLab's two; then
-/// Qwen3.8-Flash-Next's, Unsloth's and then ISTA-DASLab's, each from the most exact quantization to the smallest.
-pub const ORDER: [Id; 12] = [
+/// Qwen3.8-Flash-Next's, Unsloth's and then ISTA-DASLab's, each from the most exact quantization to the smallest; then Qwen4-35B-A3B's
+/// ([`RECOMMENDED_LAST`]).
+pub const ORDER: [Id; 13] = [
     Id { model: DEEPSEEK, provider: UNSLOTH, quant: "UD-IQ1_M" },
     Id { model: DEEPSEEK, provider: UNSLOTH, quant: "UD-IQ2_XXS" },
     Id { model: DEEPSEEK, provider: ISTA, quant: "IQ2_XXS" },
@@ -36,6 +38,7 @@ pub const ORDER: [Id; 12] = [
     Id { model: MODEL, provider: ISTA, quant: "IQ3_XXS" },
     Id { model: MODEL, provider: ISTA, quant: "IQ2_XS" },
     Id { model: MODEL, provider: ISTA, quant: "Q2_0" },
+    Id { model: QWEN4, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
 ];
 
 /// A file a model can do without, which `setup` offers to add.
@@ -136,7 +139,8 @@ impl Entry {
             sidecars.push(Sidecar { kind: Extra::Vision, label: "vision encoder", purpose: "image input", file: source.asset.name.clone(),
                                     download: tensors, kept: source.asset.bytes, tree: tree(source.asset.bytes), scratch: tensors });
         }
-        if !id.is_on_demand() {
+        // (Qwen3.8's drafters and projector; Qwen4's MTP layer is in its own GGUF)
+        if id.model == MODEL {
             let source = bundle::drafter_source()?;
             let tensors = source.tensors.iter().map(|tensor| tensor.bytes).sum();
             sidecars.push(Sidecar { kind: Extra::Mtp, label: "MTP drafter", purpose: "faster replies", file: source.asset.name,
@@ -145,11 +149,19 @@ impl Entry {
             sidecars.push(Sidecar { kind: Extra::Dflash, label: "DFlash2 drafter", purpose: "faster replies", file: dflash.name,
                                     download: straydog_engine::dflash2::SOURCE_WEIGHTS_BYTES, kept: dflash.bytes, tree: 0,
                                     scratch: straydog_engine::dflash2::SOURCE_WEIGHTS_BYTES });
-            let vision = bundle::qwen_vision_source()?.asset;
+        }
+        // (a qwen4exp model's projector, one file for every quantization)
+        if !id.is_on_demand() {
+            let vision = bundle::qwen_vision_source(id.model)?.asset;
             sidecars.push(Sidecar { kind: Extra::Vision, label: "vision encoder", purpose: "image input", file: vision.name,
                                     download: vision.bytes, kept: vision.bytes, tree: 0, scratch: 0 });
         }
         Ok(Entry { id, table: None, architecture: bundle::architecture_of(id)?, files, footprint: bundle::footprint(id)?, sidecars })
+    }
+
+    /// Whether the model's own GGUF holds its MTP layer (Qwen4's): its drafter needs no file, and `model_draft` names the model's own folder.
+    pub fn mtp_in_model(&self) -> bool {
+        !self.id.is_on_demand() && bundle::bundle(self.id).is_ok_and(|pins| pins.drafter.is_none())
     }
 
     pub fn sidecar(&self, kind: Extra) -> Option<&Sidecar> {
@@ -392,6 +404,11 @@ const PARTIAL_BATCH: u64 = 1024;
 /// bytes of the PLE layer's BF16 matrices: from their headers, and the pinned bytes Weights counted for UD-IQ1_S, UD-IQ1_M and
 /// UD-IQ2_XS (3802437120, 4014773760 and 4368668160).
 fn pinned_dense(entry: &Entry) -> u64 {
+    // (Qwen4's UD-Q4_K_XL: what Weights::dense_requirements counted of its 2763501056 dense bytes, its token embeddings and MTP layer
+    // left out)
+    if entry.id.model == QWEN4 {
+        return 2_375_594_496;
+    }
     if entry.id.model == MODEL && entry.id.provider == UNSLOTH {
         let embeddings = if entry.id.quant == "UD-IQ3_XXS" { 521_475_200 } else { 337_715_200 };
         return entry.footprint.dense.saturating_sub(embeddings + 30_720_000);
@@ -400,17 +417,19 @@ fn pinned_dense(entry: &Entry) -> u64 {
     entry.footprint.dense.saturating_sub(626_442_240 + embeddings)
 }
 
-/// The largest expert of a bundle, which sizes the staging slots: a third over the average (IQ3_XXS: 2329600 bytes, 1746133 on average).
-fn largest_expert(entry: &Entry) -> u64 {
-    entry.footprint.experts / (48 * 512) / 3 * 4
+/// The largest expert of a bundle of a `shape`d model, which sizes the staging slots: a third over the average (Qwen3.8's IQ3_XXS: 2329600
+/// bytes, 1746133 on average).
+fn largest_expert(entry: &Entry, shape: Shape) -> u64 {
+    entry.footprint.experts / (shape.layers * shape.experts) as u64 / 3 * 4
 }
 
 /// The VRAM `budgets` leave a partially resident Qwen3.8's expert slots with `context` tokens, by the
 /// placement's own arithmetic (`straydog_engine::model::partial_slot_bytes`), the pinned weights shared out
 /// over the GPUs; None if it would not start, or could not grow its K/V to the context.
 fn partial_room(entry: &Entry, budgets: &[u64], context: u64) -> Option<u64> {
+    let shape = straydog_engine::shape::of_model(entry.id.model)?;
     let dense = pinned_dense(entry) / budgets.len() as u64;
-    budgets.iter().map(|&budget| partial_slot_bytes(dense, largest_expert(entry), context, PARTIAL_BATCH, budget)).sum()
+    budgets.iter().map(|&budget| partial_slot_bytes(dense, largest_expert(entry, shape), context, PARTIAL_BATCH, budget, shape)).sum()
 }
 
 /// The VRAM a bundle needs at the least to start with `context` tokens, as `--vram` gives it (the margin of
@@ -486,7 +505,8 @@ fn fit_on(windows: bool, entry: &Entry, machine: &Machine, context: u64) -> Fit 
     }
     let beyond = entry.footprint.experts - room;
     let rows = row_cache(entry, machine.ram, state);
-    let keep = share.saturating_sub(HOST_OTHER + checkpoint_bytes() + rows);
+    let checkpoints = straydog_engine::shape::of_model(entry.id.model).map_or(0, checkpoint_bytes);
+    let keep = share.saturating_sub(HOST_OTHER + checkpoints + rows);
     if beyond <= keep.saturating_sub(state) {
         return Fit::Ram(beyond);
     }
@@ -549,8 +569,18 @@ pub fn models(entries: &[Entry]) -> Vec<&str> {
 /// no model does, of the model of the bundle reading the least from the drive, the first bundle
 /// (the most exact) reading at most a twentieth of its experts more than that one. A twentieth is what
 /// separates Qwen3.8's IQ2_XS from Q2_0, 4% smaller and the least exact.
+/// The models of [`RECOMMENDED_LAST`] are recommended only where no other runs: they are offered, and set up when chosen.
 pub fn recommend(entries: &[Entry], fits: &[Fit]) -> Option<usize> {
-    let rank = |index: usize| fits[index].rank();
+    recommend_among(entries, fits, &|model| !RECOMMENDED_LAST.contains(&model)).or_else(|| recommend_among(entries, fits, &|_| true))
+}
+
+/// Models offered but recommended only where no other runs: Qwen4-35B-A3B, not yet weighed against Qwen3.8 on the machines the
+/// recommendations were chosen for (on 6 GB of VRAM and 32 GB of RAM it runs from RAM where Qwen3.8 reads from the drive).
+const RECOMMENDED_LAST: [&str; 1] = [bundle::QWEN4];
+
+/// [`recommend`]'s rule over the bundles of the models `taken` says.
+fn recommend_among(entries: &[Entry], fits: &[Fit], taken: &dyn Fn(&str) -> bool) -> Option<usize> {
+    let rank = |index: usize| if taken(entries[index].id.model) { fits[index].rank() } else { None };
     for model in models(entries) {
         let of_model: Vec<usize> = (0..entries.len()).filter(|&index| entries[index].id.model == model).collect();
         let best = of_model.iter().filter_map(|&index| rank(index)).min();
@@ -600,7 +630,7 @@ pub(crate) mod tests {
         assert_eq!(ORDER.len(), bundle::BUNDLES.len());
         assert!(bundle::BUNDLES.iter().all(|pinned| ORDER.iter().filter(|offered| *offered == pinned).count() == 1));
         let entries = pinned_entries();
-        assert_eq!(models(&entries), ["DeepSeek-V4.1-Flash-1017", "Qwen3.8-Flash-Next"]);
+        assert_eq!(models(&entries), ["DeepSeek-V4.1-Flash-1017", "Qwen3.8-Flash-Next", "Qwen4-35B-A3B"]);
     }
 
     fn pinned_entries() -> Vec<Entry> {
@@ -781,7 +811,7 @@ pub(crate) mod tests {
         let starts = |gib: f64| {
             let budget = (gib * GIB_F) as u64;
             let ours = entry("IQ3_XXS");
-            partial_slot_bytes(pinned_dense(&ours), 2_329_600, 32_768, PARTIAL_BATCH, budget).is_some()
+            partial_slot_bytes(pinned_dense(&ours), 2_329_600, 32_768, PARTIAL_BATCH, budget, straydog_engine::shape::QWEN38).is_some()
         };
         assert!(starts(4.15) && !starts(4.1));
         assert_eq!(pinned_dense(&entry("IQ3_XXS")), 3_216_268_800);
@@ -959,8 +989,10 @@ pub(crate) mod tests {
         let (_, verdict) = fit_at_best_context(&entry("Q2_0"), &tiny);
         let Fit::TooLittleVram { needs, has } = verdict else { panic!("{verdict:?}") };
         assert!(needs > has && has == 4 << 30);
+        // (4 GiB still holds Qwen4-35B-A3B's dense weights on Linux, where the margin is smaller: nothing runs on 2 GiB)
+        let tinier = machine(1, 2 << 30, 64 << 30);
         let entries = pinned_entries();
-        let fits: Vec<Fit> = entries.iter().map(|entry| fit_at_best_context(entry, &tiny).1).collect();
+        let fits: Vec<Fit> = entries.iter().map(|entry| fit_at_best_context(entry, &tinier).1).collect();
         assert_eq!(recommend(&entries, &fits), None);
     }
 
@@ -969,8 +1001,9 @@ pub(crate) mod tests {
         let entries = pinned_entries();
         // all DeepSeek on the drive, Qwen3.8 in RAM for one bundle and in VRAM for another: Qwen3.8's in VRAM
         // (Qwen3.8's: Unsloth's UD-IQ3_XXS, UD-IQ2_XS, UD-IQ1_M and UD-IQ1_S, ISTA-DASLab's IQ3_S, IQ3_XXS, IQ2_XS and Q2_0)
+        // (Qwen4's UD-Q4_K_XL last, on the drive)
         let mut fits: Vec<Fit> = vec![Fit::Drive(5), Fit::Drive(5), Fit::Drive(4), Fit::Drive(3), Fit::Ram(9), Fit::Ram(8), Fit::Vram, Fit::Vram,
-                                      Fit::Ram(9), Fit::Ram(8), Fit::Vram, Fit::Vram];
+                                      Fit::Ram(9), Fit::Ram(8), Fit::Vram, Fit::Vram, Fit::Drive(5)];
         assert_eq!(recommend(&entries, &fits), Some(6));
         // DeepSeek in RAM wins over Qwen3.8 in VRAM: the first model that runs well, its first bundle of the best class
         fits[2] = Fit::Ram(1);
@@ -983,15 +1016,21 @@ pub(crate) mod tests {
         // nothing runs well: of the model reading least from the drive, the first bundle within a twentieth of its experts of that
         let bytes = |gib: u64| gib * GIB;
         let slow: Vec<Fit> = vec![Fit::Drive(bytes(20)), Fit::Drive(bytes(20)), Fit::Drive(bytes(19)), Fit::NoGpu, Fit::Drive(bytes(30)), Fit::Drive(bytes(18)), Fit::Drive(bytes(11)), Fit::Drive(bytes(11)),
-                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(18)), Fit::Drive(bytes(11)), Fit::Drive(bytes(10))];
+                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(18)), Fit::Drive(bytes(11)), Fit::Drive(bytes(10)), Fit::Drive(0)];
         assert_eq!(recommend(&entries, &slow), Some(6));
         // ... or the one reading least, past that
         let wide: Vec<Fit> = vec![Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(16)), Fit::Drive(bytes(16)),
-                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(16)), Fit::Drive(bytes(10))];
+                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(16)), Fit::Drive(bytes(10)), Fit::Ram(bytes(20))];
         assert_eq!(recommend(&entries, &wide), Some(11));
         // a model that reads least is chosen over the bundles of another, however near
         let other: Vec<Fit> = vec![Fit::Drive(bytes(11)), Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(11)), Fit::Drive(bytes(11)),
-                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(11)), Fit::Drive(bytes(10))];
+                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(11)), Fit::Drive(bytes(10)), Fit::NoGpu];
         assert_eq!(recommend(&entries, &other), Some(6));
+        // Qwen4 (RECOMMENDED_LAST), in RAM or reading nothing from the drive, only where no other model runs
+        let mut alone: Vec<Fit> = vec![Fit::NoGpu; 12];
+        alone.push(Fit::Drive(0));
+        assert_eq!(recommend(&entries, &alone), Some(12));
+        alone[11] = Fit::Drive(bytes(40));
+        assert_eq!(recommend(&entries, &alone), Some(11));
     }
 }

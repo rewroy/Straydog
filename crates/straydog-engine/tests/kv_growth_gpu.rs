@@ -22,7 +22,7 @@ fn open_with(root: &std::ffi::OsStr, drafter: Option<&std::ffi::OsStr>, quantiza
     // STRAYDOG_KV_GROWTH_GIB another budget)
     let gib = std::env::var("STRAYDOG_KV_GROWTH_GIB").ok().and_then(|value| value.parse::<u64>().ok()).unwrap_or(12);
     let budget = gib << 30;
-    let mut group = Group::new(&[0], &[budget], SplitMode::Experts).unwrap();
+    let mut group = Group::new(&[0], &[budget], SplitMode::Experts, straydog_engine::shape::QWEN38).unwrap();
     group.configure_gemm(2, true).unwrap();
     let weights = Weights::open(&PathBuf::from(root), straydog_engine::bundle::Id::find(Some(straydog_engine::bundle::MODEL), None, quantization).unwrap(), drafter.map(PathBuf::from).as_deref(), straydog_engine::host::host_memory_bytes(), &|_, _, _| {}).unwrap();
     let settings = Settings { context: 262144, state_budget_bytes: 14 << 30, prefill_batch_size: 4096, speculative: if drafter.is_some() { 3 } else { 0 }, cpu_threads: 0, row_cache_bytes: None };
@@ -58,8 +58,7 @@ fn kept(before: &[String], after: &[String]) -> usize {
 #[test]
 fn growth_keeps_the_sequence() {
     let Some(root) = common::model_env("STRAYDOG_MODEL", "the model bundle directory") else { return };
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/model.json");
-    let golden: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let golden: Json = common::golden_model();
     let quantization = golden["quantization"].as_str().unwrap();
     let requests = golden["placements"]["two-gpu-experts-mtp"]["requests"].as_array().unwrap();
     let mut text: Vec<u32> = Vec::new();
@@ -107,8 +106,7 @@ fn growth_keeps_the_sequence() {
 fn growth_with_a_drafter() {
     let Some(root) = common::model_env("STRAYDOG_MODEL", "the model bundle directory") else { return };
     let Some(drafter) = common::model_env("STRAYDOG_DRAFTER", "the drafter directory") else { return };
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/model.json");
-    let golden: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let golden: Json = common::golden_model();
     let requests = golden["placements"]["two-gpu-experts-mtp"]["requests"].as_array().unwrap();
     let mut text: Vec<u32> = Vec::new();
     while text.len() < 70100 {

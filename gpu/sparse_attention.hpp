@@ -49,9 +49,8 @@ __global__ void qsa_normalize_axes(const float* source, const float* norm, size_
     target[head*width+column]=qsa_rope_axes(own,partner,column,axes+token*3);
 }
 
-// The three single-token normalizations of QSA decode in one launch: blocks 0-23
-// query heads (width 256, stride 512), 24-25 key heads, 26-29 index-query heads
-// (width 128, in place); each block is exactly qsa_normalize's.
+// The three single-token normalizations of QSA decode in one launch: a block for each query head (width 256, stride 512), then each
+// key head, then the four index-query heads (width 128, in place) of a Qwen model's whole layer (M); each block is exactly qsa_normalize's.
 __device__ void qsa_normalize_block(const float* source, const float* norm, size_t head, size_t width, size_t stride,
                                     size_t position, float* target, size_t threads) {
     const size_t column=threadIdx.x;
@@ -69,12 +68,14 @@ __device__ void qsa_normalize_block(const float* source, const float* norm, size
     const float partner=column<64 ? values[(column+32)%64]/denominator : 0;
     target[head*width+column]=qsa_rope(own,partner,column,position);
 }
+template<class M>
 __global__ void qsa_normalize_decode(const float* qgate, const float* key, float* iq, const float* qnorm, const float* knorm,
                                      const float* iqnorm, float* target, const uint32_t* position) { SD_KERNEL_ACQUIRE;
+    constexpr size_t Q=M::queries, K=M::kvs;
     const size_t block=blockIdx.x, pos=*position;
-    if (block<24) qsa_normalize_block(qgate,qnorm,block,256,512,pos,target,256);
-    else if (block<26) qsa_normalize_block(key,knorm,block-24,256,256,pos,target+6144,256);
-    else qsa_normalize_block(iq,iqnorm,block-26,128,128,pos,iq,128);
+    if (block<Q) qsa_normalize_block(qgate,qnorm,block,256,512,pos,target,256);
+    else if (block<Q+K) qsa_normalize_block(key,knorm,block-Q,256,256,pos,target+Q*256,256);
+    else qsa_normalize_block(iq,iqnorm,block-Q-K,128,128,pos,iq,128);
 }
 
 // The indexer's rolling history: its last sixteen inputs, a ring by position. A block pools the
@@ -169,13 +170,14 @@ __device__ unsigned qsa_block_scan(unsigned value, unsigned* waves) {
     return value+before;
 }
 
-template<int P=1>
+// H: the layer's (or part's) heads (QwenHeads), whose packed rows come before the selections.
+template<class H>
 __global__ void qsa_select(const float* scores, size_t pool, size_t base, size_t steps,
                            size_t selected, float* packed, const uint32_t* dynamic_position=nullptr, const unsigned* only=nullptr) {
     if (only && !(only[256] && only[blockIdx.x])) return;   // (the intervals' fallback: the rows they flagged)
     if (dynamic_position) base=*dynamic_position;
     const size_t token=blockIdx.x, position=base+token, complete=(position+1)/4, lane=threadIdx.x;
-    const size_t index_start=steps*QwenHeads<P>::packed;
+    const size_t index_start=steps*H::packed;
     float* indices=packed+index_start+token*selected;
     const float* row=scores+token*pool;
     if (complete<=512) {
@@ -311,16 +313,14 @@ __device__ inline unsigned qsa_ballot(bool predicate) {
 // equal blocks are taken, in block order, as qsa_select takes them. (A decode or verification pass's few rows, a block each: 1024
 // threads; qsa_select's 256 reread a 20K row four times in 41 us.)
 constexpr unsigned qsa_select_run = 64;
-template <unsigned threads, int P = 1>
-__global__ void __launch_bounds__(threads) qsa_select_rows(const float* scores, size_t pool, size_t base, size_t steps,
-                                                          size_t selected, float* packed, const uint32_t* dynamic_position = nullptr,
-                                                          const unsigned* only = nullptr) { SD_KERNEL_ACQUIRE;
-    if (only && !(only[256] && only[blockIdx.x])) return;   // (the intervals' fallback: the rows they flagged)
-    if (dynamic_position) base = *dynamic_position;
+// (a row's selection, the kernel's body: also qsa_select_finish's for a row too short to take the histogram pass)
+template <unsigned threads, class H>
+__device__ __forceinline__ void qsa_select_row(const float* scores, size_t pool, size_t base, size_t steps, size_t selected, float* packed,
+                                               size_t token) {
     constexpr unsigned waves = threads / 32;
-    const size_t token = blockIdx.x, position = base + token, complete = (position + 1) / 4;
+    const size_t position = base + token, complete = (position + 1) / 4;
     const unsigned t = threadIdx.x, lane = t % 32, wave = t / 32;
-    const size_t index_start = steps * QwenHeads<P>::packed;
+    const size_t index_start = steps * H::packed;
     float* indices = packed + index_start + token * selected;
     if (complete <= 512) {
         for (size_t i = t; i <= position; i += threads) indices[i] = float(i);
@@ -398,19 +398,398 @@ __global__ void __launch_bounds__(threads) qsa_select_rows(const float* scores, 
     for (size_t i = t; complete * 4 + i <= position; i += threads) indices[head + i] = float(complete * 4 + i);
     if (t == 0) packed[index_start + steps * selected + token] = float(head + position + 1 - complete * 4);
 }
+template <unsigned threads, class H>
+__global__ void __launch_bounds__(threads) qsa_select_rows(const float* scores, size_t pool, size_t base, size_t steps,
+                                                          size_t selected, float* packed, const uint32_t* dynamic_position = nullptr,
+                                                          const unsigned* only = nullptr) { SD_KERNEL_ACQUIRE;
+    if (only && !(only[256] && only[blockIdx.x])) return;   // (the intervals' fallback: the rows they flagged)
+    if (dynamic_position) base = *dynamic_position;
+    qsa_select_row<threads, H>(scores, pool, base, steps, selected, packed, blockIdx.x);
+}
+#if defined(__HIPCC__)
+// A decode or verification pass's selection (at most qsa_two_rows rows) in two launches, no workgroup waiting on another: one
+// workgroup a row (qsa_select_rows) took 37 us of an R9700 at a 30K-token context (7,500 blocks), on one CU while the rest of the
+// GPU waited. Past qsa_two_from blocks, qsa_select_hist counts each slice's blocks by the top 11 bits of their scores (16 slices a
+// row, every bin written), and qsa_select_finish (a workgroup a row) adds the slices' counts, finds the bin of the 512th score, and
+// takes the remaining 21 bits in three passes over the blocks of that bin only (one 256-bin count each, the few blocks of the bin
+// adding into it), then places the blocks as qsa_select_rows does: the same threshold, the same count of its equals, the same
+// order, so the same indices. A shorter row is qsa_select_rows' in the second launch.
+constexpr unsigned qsa_two_slices = 16, qsa_u16_slices = 32;
+constexpr size_t qsa_two_rows = 8, qsa_two_from = 2048, qsa_two_bins = 2048;
+constexpr size_t qsa_two_bytes = qsa_two_rows * qsa_two_slices * qsa_two_bins * 4;
+static_assert(qsa_u16_slices * (qsa_two_bins / 2) == qsa_two_slices * qsa_two_bins, "32 u16 slices fit in qsa_two_bytes");
+// Multi-token (V=1..4) fused block scores + 32-slice u16-packed top-11-bit histogram:
+// reads each block's 128-float key ONCE across all V tokens, stages queries in LDS, and avoids a second pass over scores.
+// Bit-exact with qsa_block_scores + qsa_select_hist.
+template <int V>
+__global__ void __launch_bounds__(256) qsa_block_scores_hist_v(const float* queries, const float* blocks, size_t pool,
+                                                               const uint32_t* dynamic_position, size_t query_stride,
+                                                               float* scores, uint32_t* hist) { SD_KERNEL_ACQUIRE;
+    static_assert(V >= 1 && V <= 4);
+    const size_t base = *dynamic_position;
+    const size_t complete_max = (base + size_t(V)) / 4;
+    if (complete_max <= 512) return;
+    const uint32_t t = threadIdx.x, slice = blockIdx.x;
+    const size_t first = complete_max * slice / qsa_u16_slices;
+    const size_t last = complete_max * (slice + 1) / qsa_u16_slices;
+    const bool any_hist = complete_max > qsa_two_from;
+    __shared__ __align__(16) float sq[V][4][128];
+    __shared__ uint32_t local[V][qsa_two_bins / 2];
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        const float* qv = queries + size_t(v) * query_stride;
+        const uint32_t c0 = t, c1 = t + 256u;
+        sq[v][c0 >> 7][c0 & 127u] = qv[c0];
+        sq[v][c1 >> 7][c1 & 127u] = qv[c1];
+    }
+    if (any_hist) {
+        #pragma unroll
+        for (int v = 0; v < V; ++v)
+            for (unsigned i = t; i < qsa_two_bins / 2; i += 256) local[v][i] = 0u;
+    }
+    __syncthreads();
+    for (size_t block = first + t; block < last; block += 256) {
+        float a[V] = {}, b[V] = {}, c[V] = {}, d[V] = {};
+        #pragma unroll 4
+        for (size_t col = 0; col < 128; ++col) {
+            const float key = blocks[col * pool + block];
+            #pragma unroll
+            for (int v = 0; v < V; ++v) {
+                a[v] += key * sq[v][0][col];
+                b[v] += key * sq[v][1][col];
+                c[v] += key * sq[v][2][col];
+                d[v] += key * sq[v][3][col];
+            }
+        }
+        #pragma unroll
+        for (int v = 0; v < V; ++v) {
+            const size_t comp = (base + size_t(v) + 1) / 4;
+            if (comp > 512 && block < comp) {
+                const float s = fmaxf(a[v], 0.0f) + fmaxf(b[v], 0.0f) + fmaxf(c[v], 0.0f) + fmaxf(d[v], 0.0f);
+                scores[size_t(v) * pool + block] = s;
+                if (comp > qsa_two_from) {
+                    const uint32_t bin = __float_as_uint(s) >> 21;
+                    atomicAdd(&local[v][bin >> 1], (bin & 1u) ? 0x10000u : 1u);
+                }
+            }
+        }
+    }
+    if (any_hist) {
+        __syncthreads();
+        #pragma unroll
+        for (int v = 0; v < V; ++v) {
+            if ((base + size_t(v) + 1) / 4 > qsa_two_from) {
+                uint32_t* out = hist + (size_t(v) * qsa_u16_slices + slice) * (qsa_two_bins / 2);
+                for (unsigned i = t; i < qsa_two_bins / 2; i += 256) out[i] = local[v][i];
+            }
+        }
+    }
+}
+// Single-token-per-blockIdx.y fallback for V=5..8 using the same 32-slice u16-packed layout.
+__global__ void __launch_bounds__(256) qsa_block_scores_hist_u16(const float* queries, const float* blocks, size_t pool,
+                                                                 const uint32_t* dynamic_position, size_t query_stride,
+                                                                 float* scores, uint32_t* hist) { SD_KERNEL_ACQUIRE;
+    const size_t base = *dynamic_position, token = blockIdx.y;
+    const size_t complete = (base + token + 1) / 4;
+    if (complete <= 512) return;
+    const uint32_t t = threadIdx.x, slice = blockIdx.x;
+    const size_t first = complete * slice / qsa_u16_slices;
+    const size_t last = complete * (slice + 1) / qsa_u16_slices;
+    const bool do_hist = complete > qsa_two_from;
+    __shared__ __align__(16) float sq[4][128];
+    __shared__ uint32_t local[qsa_two_bins / 2];
+    const float* qv = queries + token * query_stride;
+    sq[t >> 7][t & 127u] = qv[t];
+    sq[(t + 256u) >> 7][(t + 256u) & 127u] = qv[t + 256u];
+    if (do_hist)
+        for (unsigned i = t; i < qsa_two_bins / 2; i += 256) local[i] = 0u;
+    __syncthreads();
+    float* out_scores = scores + token * pool;
+    for (size_t block = first + t; block < last; block += 256) {
+        float a = 0, b = 0, c = 0, d = 0;
+        #pragma unroll 4
+        for (size_t col = 0; col < 128; ++col) {
+            const float key = blocks[col * pool + block];
+            a += key * sq[0][col]; b += key * sq[1][col]; c += key * sq[2][col]; d += key * sq[3][col];
+        }
+        const float s = fmaxf(a, 0.0f) + fmaxf(b, 0.0f) + fmaxf(c, 0.0f) + fmaxf(d, 0.0f);
+        out_scores[block] = s;
+        if (do_hist) {
+            const uint32_t bin = __float_as_uint(s) >> 21;
+            atomicAdd(&local[bin >> 1], (bin & 1u) ? 0x10000u : 1u);
+        }
+    }
+    if (do_hist) {
+        __syncthreads();
+        uint32_t* out = hist + (token * qsa_u16_slices + slice) * (qsa_two_bins / 2);
+        for (unsigned i = t; i < qsa_two_bins / 2; i += 256) out[i] = local[i];
+    }
+}
+// Low-VGPR 32-slice u16 histogram selection finish: eliminates the 64-VGPR values[] array and 64-iteration unrolled loops,
+// gathering prefix11 candidates into LDS for O(1) radix refinement and streaming scores cleanly from L2. Bit-exact.
+template <class H>
+__global__ void __launch_bounds__(1024) qsa_select_finish_u16(const float* scores, size_t pool, size_t steps, size_t selected, float* packed,
+                                                              const uint32_t* dynamic_position, const uint32_t* hist) { SD_KERNEL_ACQUIRE;
+    constexpr unsigned threads = 1024, waves = threads / 32;
+    const size_t base = *dynamic_position, token = blockIdx.x, position = base + token, complete = (position + 1) / 4;
+    if (complete <= qsa_two_from) {
+        qsa_select_row<threads, H>(scores, pool, base, steps, selected, packed, token);
+        return;
+    }
+    const unsigned t = threadIdx.x, lane = t % 32, wave = t / 32;
+    const size_t index_start = steps * H::packed;
+    float* indices = packed + index_start + token * selected;
+    const float* row = scores + token * pool;
+    const unsigned runs = unsigned((complete + threads - 1) / threads);
+    __shared__ unsigned counts[4 * threads], bins[qsa_two_bins], partial[waves], cand[1024], cand_n, threshold, remaining;
+    {
+        unsigned lo = 0, hi = 0;
+        const uint32_t* hbase = hist + token * (qsa_u16_slices * (qsa_two_bins / 2)) + t;
+        #pragma unroll 4
+        for (unsigned slice = 0; slice < qsa_u16_slices; ++slice) {
+            const uint32_t p = hbase[slice * (qsa_two_bins / 2)];
+            lo += p & 0xFFFFu;
+            hi += p >> 16;
+        }
+        bins[2u * t] = lo;
+        bins[2u * t + 1u] = hi;
+    }
+    if (t == 0) cand_n = 0;
+    __syncthreads();
+    {
+        const unsigned high = bins[qsa_two_bins - 1 - 2 * t], low = bins[qsa_two_bins - 2 - 2 * t];
+        unsigned sum = 0;
+        const unsigned above = qsa_rows_scan<waves>(high + low, partial, sum);
+        if (above < 512 && above + high >= 512) {
+            threshold = unsigned(qsa_two_bins - 1 - 2 * t) << 21; remaining = 512 - above;
+        } else if (above + high < 512 && above + high + low >= 512) {
+            threshold = unsigned(qsa_two_bins - 2 - 2 * t) << 21; remaining = 512 - above - high;
+        }
+        __syncthreads();
+    }
+    const unsigned prefix11 = threshold;
+    #pragma unroll 1
+    for (unsigned i = 0; i < runs; ++i) {
+        const size_t block = size_t(i) * threads + t;
+        if (block < complete) {
+            const unsigned v = __float_as_uint(row[block]);
+            if ((v & 0xFFE00000u) == prefix11) {
+                const unsigned slot = atomicAdd(&cand_n, 1u);
+                if (slot < 1024u) cand[slot] = v;
+            }
+        }
+    }
+    __syncthreads();
+    const unsigned nc = cand_n;
+    unsigned mask = 0xFFE00000u;
+    #pragma unroll 1
+    for (int pass = 0; pass < 3; ++pass) {
+        const int shift = pass == 0 ? 13 : pass == 1 ? 5 : 0;
+        if (t < 256) counts[t] = 0;
+        __syncthreads();
+        const unsigned prefix = threshold, wanted = remaining;
+        if (nc <= 1024u) {
+            if (t < nc && (cand[t] & mask) == prefix) atomicAdd(&counts[(cand[t] >> shift) & 255], 1u);
+        } else {
+            #pragma unroll 1
+            for (unsigned i = 0; i < runs; ++i) {
+                const size_t block = size_t(i) * threads + t;
+                if (block < complete) {
+                    const unsigned v = __float_as_uint(row[block]);
+                    if ((v & mask) == prefix) atomicAdd(&counts[(v >> shift) & 255], 1u);
+                }
+            }
+        }
+        __syncthreads();
+        const unsigned bucket = 255 - (t & 255);
+        const unsigned total = t < 256 ? counts[bucket] : 0;
+        unsigned sum = 0;
+        const unsigned at_least = qsa_rows_scan<waves>(total, partial, sum) + total;
+        if (t < 256 && at_least >= wanted && at_least - total < wanted) {
+            threshold = prefix | (bucket << shift); remaining = wanted - (at_least - total);
+        }
+        mask |= 255u << shift;
+        __syncthreads();
+    }
+    const unsigned prefix = threshold, wanted = remaining;
+    unsigned* greater = counts;
+    unsigned* equal = counts + 2 * threads;
+    for (unsigned i = t; i < 4 * threads; i += threads) counts[i] = 0;
+    __syncthreads();
+    #pragma unroll 1
+    for (unsigned i = 0; i < runs; ++i) {
+        const size_t block = size_t(i) * threads + t;
+        const bool valid = block < complete;
+        const unsigned v = valid ? __float_as_uint(row[block]) : 0u;
+        const unsigned above = qsa_ballot(valid && v > prefix), same = qsa_ballot(valid && v == prefix);
+        if (lane == 0) { greater[i * waves + wave] = __popc(above); equal[i * waves + wave] = __popc(same); }
+    }
+    __syncthreads();
+    const unsigned g0 = greater[2 * t], g1 = greater[2 * t + 1], e0 = equal[2 * t], e1 = equal[2 * t + 1];
+    unsigned total = 0;
+    const unsigned greater_before = qsa_rows_scan<waves>(g0 + g1, partial, total);
+    const unsigned equal_before = qsa_rows_scan<waves>(e0 + e1, partial, total);
+    greater[2 * t] = greater_before; greater[2 * t + 1] = greater_before + g0;
+    equal[2 * t] = equal_before; equal[2 * t + 1] = equal_before + e0;
+    __syncthreads();
+    const unsigned below = (1u << lane) - 1;
+    #pragma unroll 1
+    for (unsigned i = 0; i < runs; ++i) {
+        const size_t block = size_t(i) * threads + t;
+        const bool valid = block < complete;
+        const unsigned v = valid ? __float_as_uint(row[block]) : 0u;
+        const bool above = valid && v > prefix, same = valid && v == prefix;
+        const unsigned above_mask = qsa_ballot(above), same_mask = qsa_ballot(same);
+        if (!above && !same) continue;
+        const unsigned equal_seen = equal[i * waves + wave] + __popc(same_mask & below);
+        if (same && equal_seen >= wanted) continue;
+        const size_t out = size_t(greater[i * waves + wave] + __popc(above_mask & below) + std::min(equal_seen, wanted)) * 4;
+        #pragma unroll
+        for (size_t tap = 0; tap < 4; ++tap) indices[out + tap] = float(block * 4 + tap);
+    }
+    const size_t head = 512 * 4;
+    for (size_t i = t; complete * 4 + i <= position; i += threads) indices[head + i] = float(complete * 4 + i);
+    if (t == 0) packed[index_start + steps * selected + token] = float(head + position + 1 - complete * 4);
+}
+__global__ void __launch_bounds__(256) qsa_select_hist(const float* scores, size_t pool, const uint32_t* dynamic_position, uint32_t* hist) {
+    SD_KERNEL_ACQUIRE;
+    const size_t token = blockIdx.y, position = size_t(*dynamic_position) + token, complete = (position + 1) / 4;
+    if (complete <= qsa_two_from) return;
+    __shared__ uint32_t local[qsa_two_bins];
+    for (unsigned i = threadIdx.x; i < qsa_two_bins; i += 256) local[i] = 0;
+    __syncthreads();
+    const size_t slice = blockIdx.x, first = complete * slice / qsa_two_slices, last = complete * (slice + 1) / qsa_two_slices;
+    const float* row = scores + token * pool;
+    for (size_t block = first + threadIdx.x; block < last; block += 256) atomicAdd(&local[__float_as_uint(row[block]) >> 21], 1u);
+    __syncthreads();
+    uint32_t* out = hist + (token * qsa_two_slices + slice) * qsa_two_bins;
+    for (unsigned i = threadIdx.x; i < qsa_two_bins; i += 256) out[i] = local[i];
+}
+template <class H>
+__global__ void __launch_bounds__(1024) qsa_select_finish(const float* scores, size_t pool, size_t steps, size_t selected, float* packed,
+                                                          const uint32_t* dynamic_position, const uint32_t* hist) { SD_KERNEL_ACQUIRE;
+    constexpr unsigned threads = 1024, waves = threads / 32;
+    const size_t base = *dynamic_position, token = blockIdx.x, position = base + token, complete = (position + 1) / 4;
+    if (complete <= qsa_two_from) {
+        qsa_select_row<threads, H>(scores, pool, base, steps, selected, packed, token);
+        return;
+    }
+    const unsigned t = threadIdx.x, lane = t % 32, wave = t / 32;
+    const size_t index_start = steps * H::packed;
+    float* indices = packed + index_start + token * selected;
+    const float* row = scores + token * pool;
+    const unsigned runs = unsigned((complete + threads - 1) / threads);
+    uint32_t values[qsa_select_run];
+    #pragma unroll
+    for (unsigned i = 0; i < qsa_select_run; ++i) {
+        const size_t block = size_t(i) * threads + t;
+        values[i] = i < runs && block < complete ? __float_as_uint(row[block]) : 0u;
+    }
+    __shared__ unsigned counts[4 * threads], bins[qsa_two_bins], partial[waves], threshold, remaining;
+    for (unsigned b = t; b < qsa_two_bins; b += threads) {
+        unsigned total = 0;
+        for (unsigned slice = 0; slice < qsa_two_slices; ++slice) total += hist[(token * qsa_two_slices + slice) * qsa_two_bins + b];
+        bins[b] = total;
+    }
+    __syncthreads();
+    {
+        // (thread t the bins 2047 - 2t and 2046 - 2t: the blocks above its pair, every slice's)
+        const unsigned high = bins[qsa_two_bins - 1 - 2 * t], low = bins[qsa_two_bins - 2 - 2 * t];
+        unsigned sum = 0;
+        const unsigned above = qsa_rows_scan<waves>(high + low, partial, sum);
+        if (above < 512 && above + high >= 512) {
+            threshold = unsigned(qsa_two_bins - 1 - 2 * t) << 21; remaining = 512 - above;
+        } else if (above + high < 512 && above + high + low >= 512) {
+            threshold = unsigned(qsa_two_bins - 2 - 2 * t) << 21; remaining = 512 - above - high;
+        }
+        __syncthreads();
+    }
+    unsigned mask = 0xFFE00000u;
+    #pragma unroll 1
+    for (int pass = 0; pass < 3; ++pass) {
+        const int shift = pass == 0 ? 13 : pass == 1 ? 5 : 0;
+        if (t < 256) counts[t] = 0;
+        __syncthreads();
+        const unsigned prefix = threshold, wanted = remaining;
+        #pragma unroll
+        for (unsigned i = 0; i < qsa_select_run; ++i)
+            if (i < runs && size_t(i) * threads + t < complete && (values[i] & mask) == prefix)
+                atomicAdd(&counts[(values[i] >> shift) & 255], 1u);
+        __syncthreads();
+        const unsigned bucket = 255 - (t & 255);
+        const unsigned total = t < 256 ? counts[bucket] : 0;
+        unsigned sum = 0;
+        const unsigned at_least = qsa_rows_scan<waves>(total, partial, sum) + total;   // blocks in buckets >= bucket
+        if (t < 256 && at_least >= wanted && at_least - total < wanted) {
+            threshold = prefix | (bucket << shift); remaining = wanted - (at_least - total);
+        }
+        mask |= 255u << shift;
+        __syncthreads();
+    }
+    const unsigned prefix = threshold, wanted = remaining;
+    // (from here qsa_select_row's: greater and equal counts per (value, wave), in block order)
+    unsigned* greater = counts;
+    unsigned* equal = counts + 2 * threads;
+    for (unsigned i = t; i < 4 * threads; i += threads) counts[i] = 0;
+    __syncthreads();
+    #pragma unroll
+    for (unsigned i = 0; i < qsa_select_run; ++i) {
+        if (i >= runs) break;
+        const bool valid = size_t(i) * threads + t < complete;
+        const unsigned above = qsa_ballot(valid && values[i] > prefix), same = qsa_ballot(valid && values[i] == prefix);
+        if (lane == 0) { greater[i * waves + wave] = __popc(above); equal[i * waves + wave] = __popc(same); }
+    }
+    __syncthreads();
+    const unsigned g0 = greater[2 * t], g1 = greater[2 * t + 1], e0 = equal[2 * t], e1 = equal[2 * t + 1];
+    unsigned total = 0;
+    const unsigned greater_before = qsa_rows_scan<waves>(g0 + g1, partial, total);
+    const unsigned equal_before = qsa_rows_scan<waves>(e0 + e1, partial, total);
+    greater[2 * t] = greater_before; greater[2 * t + 1] = greater_before + g0;
+    equal[2 * t] = equal_before; equal[2 * t + 1] = equal_before + e0;
+    __syncthreads();
+    const unsigned below = (1u << lane) - 1;
+    #pragma unroll
+    for (unsigned i = 0; i < qsa_select_run; ++i) {
+        if (i >= runs) break;
+        const size_t block = size_t(i) * threads + t;
+        const bool valid = block < complete, above = valid && values[i] > prefix, same = valid && values[i] == prefix;
+        const unsigned above_mask = qsa_ballot(above), same_mask = qsa_ballot(same);
+        if (!above && !same) continue;
+        const unsigned equal_seen = equal[i * waves + wave] + __popc(same_mask & below);
+        if (same && equal_seen >= wanted) continue;
+        const size_t out = size_t(greater[i * waves + wave] + __popc(above_mask & below) + std::min(equal_seen, wanted)) * 4;
+        #pragma unroll
+        for (size_t tap = 0; tap < 4; ++tap) indices[out + tap] = float(block * 4 + tap);
+    }
+    const size_t head = 512 * 4;
+    for (size_t i = t; complete * 4 + i <= position; i += threads) indices[head + i] = float(complete * 4 + i);
+    if (t == 0) packed[index_start + steps * selected + token] = float(head + position + 1 - complete * 4);
+}
+// A pass's selections: the two launches where the device has the counts' room and the pass has at most qsa_two_rows rows, else one
+// workgroup a row.
+template <class H>
+void qsa_select_decode(Device& d, const float* scores, size_t pool, size_t steps, size_t selected, float* packed, const uint32_t* positions) {
+    if (d.qsa_hist && steps <= qsa_two_rows) {
+        qsa_select_hist<<<dim3(qsa_two_slices, unsigned(steps)), 256, 0, d.stream>>>(scores, pool, positions, d.qsa_hist);
+        qsa_select_finish<H><<<unsigned(steps), 1024, 0, d.stream>>>(scores, pool, steps, selected, packed, positions, d.qsa_hist);
+        return;
+    }
+    qsa_select_rows<1024, H><<<unsigned(steps), 1024, 0, d.stream>>>(scores, pool, 0, steps, selected, packed, positions);
+}
+#endif
 // The exact scores and selection of a prefill chunk (of the rows `only` flags, when it is given; its flag of row 256 says whether
 // any is). Rows of up to 6144 blocks select fastest with qsa_select's rereads; longer ones in registers, 256 threads while a row fits them.
-template<int P = 1>
+template<class H>
 void qsa_index_exact(Device& d, const float* queries, const float* blocks, size_t pool, size_t base, size_t steps, size_t selected,
                      float* scores, float* packed, const unsigned* only = nullptr) {
     const size_t complete = (base + steps) / 4;
     if (complete > 512)
         qsa_block_scores_tiled<<<dim3(unsigned((complete + 127) / 128), unsigned((steps + 31) / 32)), 256, 0, d.stream>>>(
             queries, blocks, pool, base, steps, scores, only);
-    if (complete <= 6144) qsa_select<P><<<unsigned(steps), 256, 0, d.stream>>>(scores, pool, base, steps, selected, packed, nullptr, only);
+    if (complete <= 6144) qsa_select<H><<<unsigned(steps), 256, 0, d.stream>>>(scores, pool, base, steps, selected, packed, nullptr, only);
     else if (complete <= 256 * qsa_select_run)
-        qsa_select_rows<256, P><<<unsigned(steps), 256, 0, d.stream>>>(scores, pool, base, steps, selected, packed, nullptr, only);
-    else qsa_select_rows<1024, P><<<unsigned(steps), 1024, 0, d.stream>>>(scores, pool, base, steps, selected, packed, nullptr, only);
+        qsa_select_rows<256, H><<<unsigned(steps), 256, 0, d.stream>>>(scores, pool, base, steps, selected, packed, nullptr, only);
+    else qsa_select_rows<1024, H><<<unsigned(steps), 1024, 0, d.stream>>>(scores, pool, base, steps, selected, packed, nullptr, only);
 }
 #include "qsa_interval.hpp"
 // The block scores and selection of a prefill chunk. From qsa_iv_from complete blocks on RDNA4 the selection is made from FP16 matrix
@@ -418,22 +797,22 @@ void qsa_index_exact(Device& d, const float* queries, const float* blocks, size_
 // kernels' either way. The attention scratch is theirs while the caller says it holds nothing (a prompt's chunks attended each by its own selection);
 // `iv_valid` carries the blocks of the keys it still holds from one call to the next of a span's chunks.
 constexpr size_t qsa_iv_from = 6144;
-template<int P = 1>
+template<class H>
 void qsa_index_chunk(Device& d, const float* queries, const float* blocks, size_t pool, size_t base, size_t steps,
                      size_t selected, float* scores, float* packed, bool attention_scratch_free = false, size_t* iv_valid = nullptr) {
 #if defined(__HIPCC__)
     if (attention_scratch_free && d.rdna4 && d.attention_scores && qsa_iv_floats(pool) * 4 <= attention_score_bytes &&
         (base + steps) / 4 > qsa_iv_from) {
         size_t none = 0;
-        qsa_iv_chunk<P>(d, queries, blocks, pool, base, steps, selected, scores, packed, iv_valid ? *iv_valid : none);
-        qsa_index_exact<P>(d, queries, blocks, pool, base, steps, selected, scores, packed,
+        qsa_iv_chunk<H>(d, queries, blocks, pool, base, steps, selected, scores, packed, iv_valid ? *iv_valid : none);
+        qsa_index_exact<H>(d, queries, blocks, pool, base, steps, selected, scores, packed,
                            reinterpret_cast<const unsigned*>(d.attention_scores + qsa_iv_flags_at(pool)));
         return;
     }
 #else
     (void)attention_scratch_free; (void)iv_valid;
 #endif
-    qsa_index_exact<P>(d, queries, blocks, pool, base, steps, selected, scores, packed);
+    qsa_index_exact<H>(d, queries, blocks, pool, base, steps, selected, scores, packed);
 }
 
 __global__ void qsa_gate(float* output, const float* query_gate, size_t count) { SD_KERNEL_ACQUIRE;

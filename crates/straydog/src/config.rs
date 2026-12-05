@@ -98,13 +98,13 @@ pub struct Options {
     /// Model bundle: its directory (the pinned GGUF shards and tokenizer files of one quantization) or one of its shards
     #[arg(short = 'm', long, env = "STRAYDOG_MODEL", value_name = "PATH")]
     pub model: Option<PathBuf>,
-    /// The bundle's model: Qwen3.8-Flash-Next or DeepSeek-V4.1-Flash-1017 [default: detected from its files]
+    /// The bundle's model: Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash-1017 or Qwen4-35B-A3B [default: detected from its files]
     #[arg(long = "model-name", env = "STRAYDOG_MODEL_NAME", value_name = "NAME")]
     pub model_name: Option<String>,
     /// The bundle's provider, who quantized the model: ISTA-DASLab or Unsloth [default: detected from its files]
     #[arg(long, env = "STRAYDOG_PROVIDER", value_name = "NAME")]
     pub provider: Option<String>,
-    /// The bundle's quantization: Qwen3.8-Flash-Next's Q2_0, IQ2_XS, IQ3_XXS, IQ3_S (ISTA-DASLab) and UD-IQ1_M (Unsloth), DeepSeek-V4.1-Flash-1017's IQ2_XS, IQ2_XXS (ISTA-DASLab), UD-IQ2_XXS and UD-IQ1_M (Unsloth) [default: detected from its files]
+    /// The bundle's quantization: Qwen3.8-Flash-Next's Q2_0, IQ2_XS, IQ3_XXS, IQ3_S (ISTA-DASLab) and UD-IQ1_M (Unsloth), DeepSeek-V4.1-Flash-1017's IQ2_XS, IQ2_XXS (ISTA-DASLab), UD-IQ2_XXS and UD-IQ1_M (Unsloth), Qwen4-35B-A3B's UD-Q4_K_XL (Unsloth) [default: detected from its files]
     #[arg(long, env = "STRAYDOG_QUANT", value_name = "NAME")]
     pub quant: Option<String>,
     /// Unsloth's Qwen3.8 bundles: the engram table to read, BF16, Q8_0, Q5_1 or IQ4_NL (the bundle's own), from the bundle's folder or an engram folder beside it [default: the bundle's own, else the most exact there]
@@ -113,7 +113,7 @@ pub struct Options {
     /// Speed first for a partially resident model: a router weight from 0 to 1 below which a route the CPU would run is left out of its token (Qwen3.8 UD-IQ2_XS: 0.04 keeps the replies close, KL 0.002 against every route; 0.06 does not) [default: 0, every route]
     #[arg(long, env = "STRAYDOG_EXPERT_FLOOR", value_name = "WEIGHT")]
     pub expert_floor: Option<f32>,
-    /// Qwen3.8-Flash-Next's MTP or DFlash2 drafter: its directory or its GGUF file (also -md). DeepSeek-V4.1's DSpark drafter takes no option: it drafts when its files sit beside the bundle (`straydog setup` puts them there; DS41_DSPARK=0 leaves it out)
+    /// Qwen3.8-Flash-Next's MTP or DFlash2 drafter: its directory or its GGUF file (also -md). Qwen4-35B-A3B drafts with the MTP layer its own GGUF holds, without this option (--draft-max 0 turns it off). DeepSeek-V4.1's DSpark drafter takes no option: it drafts when its files sit beside the bundle (`straydog setup` puts them there; DS41_DSPARK=0 leaves it out)
     #[arg(long = "model-draft", env = "STRAYDOG_MODEL_DRAFT", value_name = "PATH")]
     pub model_draft: Option<PathBuf>,
     /// Qwen3.8-Flash-Next's vision encoder and projector, mmproj-Qwen3.8-Flash-Next-BF16.gguf: it reads images with it [default: a mmproj-*.gguf in the model's directory or the one above it]. DeepSeek-V4.1 keeps its own beside its shards
@@ -122,7 +122,7 @@ pub struct Options {
     /// Speculative drafts per pass, 0 turns speculation off [default: 7 with DFlash2, 3 with MTP]
     #[arg(long, env = "STRAYDOG_DRAFT_MAX", value_name = "N", value_parser = clap::value_parser!(u8).range(0..=7))]
     pub draft_max: Option<u8>,
-    /// Context in tokens, at most the model's own: Qwen3.8-Flash-Next's 262144, DeepSeek-V4.1-Flash-1017's 1048576 [default: 262144]
+    /// Context in tokens, at most the model's own: Qwen3.8-Flash-Next's and Qwen4-35B-A3B's 262144, DeepSeek-V4.1-Flash-1017's 1048576 [default: 262144]
     #[arg(short = 'c', long, env = "STRAYDOG_CTX_SIZE", value_name = "N")]
     pub ctx_size: Option<u32>,
     /// Prefill batch [default: 1024, 4096 with 48 GiB or more of GPU budget; DeepSeek-V4.1: the largest whose pass buffers take at most an eighth of a GPU's budget, 8192 down to 256, or on a card of 24 GiB or more a third of it, 32768 or 16384]
@@ -142,7 +142,7 @@ pub struct Options {
     /// Host memory for sequence state in GiB [default: what the context needs]
     #[arg(long, env = "STRAYDOG_STATE_RAM", value_name = "GIB")]
     pub state_ram: Option<f64>,
-    /// Host memory caching rows of the PLE and Engram tables, read from the SSD as needed, in MiB; 0 reads them through the page cache [default: 256; Qwen3.8's PLE table, 28.8 GB, all of it while half of the host memory left beside the sequence state holds it, else that half]
+    /// Host memory caching rows of the PLE and Engram tables, read from the SSD as needed, in MiB; 0 reads them through the page cache [default: 256; a Qwen model's PLE table (Qwen3.8's 28.8 GB, Qwen4's 11.5 GB), all of it while half of the host memory left beside the sequence state holds it, else that half; a model whole in VRAM then reads the table in at its start]
     #[arg(long, env = "STRAYDOG_ROW_CACHE", value_name = "MIB")]
     pub row_cache: Option<u32>,
     /// Input precision of large matrix products [default: fp16]
@@ -445,7 +445,7 @@ fn bundle_of_shard(shard: &Path) -> Result<(PathBuf, Option<bundle::Id>), String
 
 /// The directory of the pinned drafter (MTP or DFlash2) given as a file.
 fn drafter_directory(file: &Path) -> Result<PathBuf, String> {
-    let pin = bundle::bundle(bundle::BUNDLES[0])?.drafter;
+    let pin = bundle::bundle(bundle::BUNDLES[0])?.drafter.ok_or("Qwen3.8's MTP drafter is not pinned")?;
     let name = file.file_name().and_then(|name| name.to_str());
     if name != Some(pin.name.as_str()) && name != Some(straydog_engine::dflash2::FILE_NAME) {
         return Err(format!(
@@ -506,6 +506,11 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
             let path = path.canonicalize().map_err(|exc| format!("drafter {}: {exc}", path.display()))?;
             Some(if path.is_file() { drafter_directory(&path)? } else { path })
         }
+        // (a model whose own GGUF holds its MTP layer, Qwen4's, drafts with it unless --draft-max 0: the drafter is the model's
+        // folder, as `straydog setup` writes it)
+        None if !on_demand && bundle::bundle(id).is_ok_and(|pins| pins.drafter.is_none()) => {
+            Some(if model.is_file() { model.parent().unwrap().to_path_buf() } else { model.clone() })
+        }
         None => None,
     };
     let is_dflash2 = model_draft
@@ -525,7 +530,7 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     let model_vision = match options.model_vision {
         Some(path) => Some(path.canonicalize().map_err(|exc| format!("vision encoder {}: {exc}", path.display()))?),
         None if on_demand => None,
-        None => bundle::qwen_vision_in(&model),
+        None => bundle::qwen_vision_in(&model, id.model),
     };
     let gpu = options.gpu.unwrap_or_else(|| vec![0]);
     let mut distinct = gpu.clone();
@@ -570,7 +575,9 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     });
     // Enough for the context's state (K/V stays on the host when it exceeds a quarter of the
     // GPU budget), rounded up to half a GiB.
-    let needed = (context_state_bytes(u64::from(ctx_size), draft_max > 0) as f64 / (1u64 << 30) as f64 * 2.0).ceil() / 2.0;
+    // (DeepSeek-V4.1's state is its engine's own: Qwen3.8's estimate stands for it here, as it always did)
+    let shape = straydog_engine::shape::of_model(id.model).unwrap_or(straydog_engine::shape::QWEN38);
+    let needed = (context_state_bytes(u64::from(ctx_size), draft_max > 0, shape) as f64 / (1u64 << 30) as f64 * 2.0).ceil() / 2.0;
     let state_ram = options.state_ram.unwrap_or(needed.max(1.0));
     if !(0.01..=256.0).contains(&state_ram) {
         return Err("--state-ram must be between 0.01 and 256 GiB".into());
@@ -1219,6 +1226,27 @@ stop_on_stdin = true
         let expanded = expand_short_options(["-md", "/d", "-gpu=0,1", "-dev", "1", "-sm", "layer", "-m", "x"].map(Into::into));
         assert_eq!(expanded, ["--model-draft", "/d", "--gpu=0,1", "--gpu", "1", "--split-mode", "layer", "-m", "x"]
                    .map(std::ffi::OsString::from));
+    }
+
+    /// Decides: a Qwen4 bundle started with -m alone drafts with the MTP layer of its own GGUF (three drafts, the drafter its folder,
+    /// from the folder or a shard), --draft-max 0 turns that off, and a Qwen3.8 bundle without -md still does not draft.
+    #[test]
+    fn a_model_holding_its_mtp_layer_drafts_with_it_by_default() {
+        let model = bundle_directory(id(bundle::QWEN4, "UD-Q4_K_XL"));
+        let parse = |first: &Path, args: &[&str]| {
+            let mut all = vec!["-m", first.to_str().unwrap()];
+            all.extend_from_slice(args);
+            let matches = command().try_get_matches_from(all).map_err(|exc| exc.to_string())?;
+            resolve(Options::from_arg_matches(&matches).map_err(|exc| exc.to_string())?)
+        };
+        let by_dir = parse(&model, &[]).unwrap();
+        assert_eq!((by_dir.draft_max, by_dir.model_draft.clone()), (3, Some(model.canonicalize().unwrap())));
+        let shard = model.join(&bundle::shards(id(bundle::QWEN4, "UD-Q4_K_XL")).unwrap()[0].name);
+        assert_eq!(parse(&shard, &[]).unwrap().model_draft, by_dir.model_draft);
+        assert_eq!(parse(&model, &["--draft-max", "0"]).unwrap().draft_max, 0);
+        let qwen38 = bundle_directory(qwen("IQ3_XXS"));
+        let plain = parse(&qwen38, &[]).unwrap();
+        assert_eq!((plain.draft_max, plain.model_draft), (0, None));
     }
 
     #[test]

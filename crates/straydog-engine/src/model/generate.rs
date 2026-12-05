@@ -4,11 +4,12 @@ impl Model {
     /// The rows through every layer and the head: with `sampling`, each row's logits for the draw, or its `top` greatest
     /// when the draw can use those (Sampling::target_read_top: penalty candidates still need a host-side completeness proof).
     pub(super) fn verify(&mut self, tokens: &[u32], sampling: bool, top: usize) -> Result<Verified> {
+        let last = self.weights.shape.layers - 1;
         if !self.partial && self.group.chains_verification() {
             let embeddings = self.verify_chained(tokens)?;
             let mut clock = Instant::now();
             let ((targets, scores, _), hidden) = self.with_operands(Model::head_operands, |group, operands| {
-                group.output_head_chained(operands, 47, tokens.len(), sampling, top, false)
+                group.output_head_chained(operands, last, tokens.len(), sampling, top, false)
             })?;
             self.phase("verify: head", &mut clock);
             return Ok((Vec::new(), embeddings, hidden, targets, scores, None));
@@ -28,9 +29,9 @@ impl Model {
             None => {
                 let ((targets, scores, _), hidden) = self.with_operands(Model::head_operands, |group, operands| {
                     if alone {
-                        group.output_head_chained_alone(operands, 47, tokens.len(), sampling, top, false)
+                        group.output_head_chained_alone(operands, last, tokens.len(), sampling, top, false)
                     } else {
-                        group.output_head_chained(operands, 47, tokens.len(), sampling, top, false)
+                        group.output_head_chained(operands, last, tokens.len(), sampling, top, false)
                     }
                 })?;
                 (targets, scores, hidden)
@@ -58,7 +59,7 @@ impl Model {
     /// A short prompt through the verification spans, up to [`PROMPT_ROWS`] rows per pass and every row
     /// kept: its fixed cost is that of a few decode steps rather than of a batched prefill.
     pub(super) fn prefill_verified(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        let mut rows = Vec::with_capacity(tokens.len() * WIDTH);
+        let mut rows = Vec::with_capacity(tokens.len() * self.weights.shape.hc_width());
         for chunk in tokens.chunks(PROMPT_ROWS) {
             let (first, embeddings, hidden, _) = self.verify_rows(chunk, false)?;
             let hidden = hidden.ok_or("Straydog verification has no rows")?;
@@ -88,6 +89,7 @@ impl Model {
         let kept = context.len();
         context.extend_from_slice(tokens);
         let weights: &Weights = &self.weights;
+        let (width, layers) = (weights.shape.hc_width(), weights.shape.layers);
         let ple_operands = ple_operands_of(weights)?;
         let (first_device, second_device) = self.group.backend_pair()?;
         let mut failure: Option<String> = None;
@@ -95,11 +97,11 @@ impl Model {
             let (sender, receiver) = std::sync::mpsc::sync_channel::<(usize, Vec<f32>)>(1);
             let total = tokens.len();
             let worker = scope.spawn(move || -> Result<Vec<f32>> {
-                let mut rows = Vec::with_capacity(total * WIDTH);
+                let mut rows = Vec::with_capacity(total * width);
                 for (start, hidden) in receiver {
-                    let steps = row_count(&hidden) as u64;
-                    let hidden = second_device.verify_span(split, 48, &hidden, (position + start) as u64)?;
-                    second_device.verify_commit(split, 48, steps)?;
+                    let steps = (hidden.len() / width) as u64;
+                    let hidden = second_device.verify_span(split, layers, &hidden, (position + start) as u64)?;
+                    second_device.verify_commit(split, layers, steps)?;
                     rows.extend_from_slice(&hidden);
                 }
                 Ok(rows)
@@ -108,7 +110,7 @@ impl Model {
                 let end = (start + PROMPT_ROWS).min(tokens.len());
                 let pass = (|| -> Result<Vec<f32>> {
                     let ids: Vec<i64> = tokens[start..end].iter().map(|token| i64::from(*token)).collect();
-                    let hidden = tile(&weights.rows("token_embd.weight", &ids)?);
+                    let hidden = tile(&weights.rows("token_embd.weight", &ids)?, weights.shape);
                     let embeddings = weights.rows(PLE_TABLE, &ple_indices_of(weights, &context[..kept + start], &tokens[start..end])?)?;
                     let at = (position + start) as u64;
                     let first = first_device.verify_span(0, 1, &hidden, at)?;
@@ -135,7 +137,7 @@ impl Model {
             worker.join().unwrap_or_else(|_| Err("a Straydog stage thread panicked".into()))
         });
         let rows = finish_device_work(outcome, failure.map_or(Ok(()), Err))?;
-        if row_count(&rows) != tokens.len() {
+        if rows.len() / width != tokens.len() {
             return Err("Straydog overlapped passes lost rows".into());
         }
         self.metric_count("prefill_overlapped_passes", tokens.len().div_ceil(PROMPT_ROWS) as u64);
@@ -150,7 +152,7 @@ impl Model {
         self.protect(self.history.len(), self.history.len() + tokens.len())?;
         let position = self.history.len() as u64;
         self.prefetch_ple(&self.history, tokens)?;
-        let hidden = tile(&self.token_embeddings(tokens)?);
+        let hidden = tile(&self.token_embeddings(tokens)?, self.weights.shape);
         self.phase("verify: protect, PLE prefetch, embeddings", &mut clock);
         self.group.verify_queue(0, 1, &hidden, position)?;
         self.phase("verify: first layer", &mut clock);
@@ -181,7 +183,7 @@ impl Model {
         self.protect(self.history.len(), self.history.len() + tokens.len())?;
         let position = self.history.len() as u64;
         self.prefetch_ple(&self.history, tokens)?;
-        let hidden = tile(&self.token_embeddings(tokens)?);
+        let hidden = tile(&self.token_embeddings(tokens)?, self.weights.shape);
         self.phase("verify: protect, PLE prefetch, embeddings", &mut clock);
         let chained = self.front_chained();
         // (`None`: the PLE layer's rows are in the first span's workspace, which continues from them)
@@ -254,12 +256,12 @@ impl Model {
         }
         self.phase("commit: DeltaNet replay", &mut clock);
         if kept < tokens.len() {
-            let embeddings = &embeddings[..kept * HIDDEN];
+            let embeddings = &embeddings[..kept * self.weights.shape.hidden];
             if self.front_chained() {
                 self.with_operands(Model::ple_operands, |group, operands| group.ple_replay("blk.1.", embeddings, operands))?;
             } else {
                 self.group.copy_state("@ple:blk.1.", "@ple-snapshot:blk.1.", "blk.1.")?;
-                let first = &first[..kept * WIDTH];
+                let first = &first[..kept * self.weights.shape.hc_width()];
                 self.with_operands(Model::ple_operands, |group, operands| {
                     group.ple_rows("blk.1.", first, embeddings, operands)
                 })?;
@@ -639,9 +641,10 @@ impl Model {
                 emitted.truncate(index);
             }
             self.commit(&rows, kept, &first, &embeddings)?;
+            let width = self.weights.shape.hc_width();
             if let Some(forced) = self.forced_rows.as_mut() {
                 let bytes = |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|value| value.to_le_bytes()).collect() };
-                sha2::Digest::update(&mut forced.digest, bytes(&hidden[..kept * WIDTH]));
+                sha2::Digest::update(&mut forced.digest, bytes(&hidden[..kept * width]));
                 if let Some(Scores::Logits(logits)) = scores.as_ref() {
                     sha2::Digest::update(&mut forced.logits_digest, bytes(&logits[..kept * VOCABULARY]));
                     if forced.keep_logits {
@@ -651,7 +654,7 @@ impl Model {
                 forced.rejected += usize::from(accepted < drafts.len());
                 forced.passes.push((rows.len(), 1e3 * pass_started.elapsed().as_secs_f64()));
             }
-            self.final_hidden = Some(hidden[(kept - 1) * WIDTH..kept * WIDTH].to_vec());
+            self.final_hidden = Some(hidden[(kept - 1) * self.weights.shape.hc_width()..kept * self.weights.shape.hc_width()].to_vec());
             if self.forced_rows.is_none() {
                 self.mark_reply()?;
             }
@@ -718,7 +721,7 @@ impl Model {
             // the next prompt pairs it, from the row before its own).
             let ended = emitted.len() < accepted + 1;
             token = following;
-            mtp_hidden = hidden[..emitted.len().min(kept) * WIDTH].to_vec();
+            mtp_hidden = hidden[..emitted.len().min(kept) * self.weights.shape.hc_width()].to_vec();
             mtp_tokens = emitted;
             mtp_position = position;
             if ended {
@@ -829,7 +832,7 @@ impl Model {
             // (of them the reply's: a decode whose CPU experts fault their pages in waits on the drive, which its time a token alone does not say)
             let reply_read_back = crate::host::fault_reads().zip(self.fault_reads_prompt_end).map(|(now, before)| now.since(before).0);
             let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-            let kv_bytes = attention_layers(self.weights.drafter) * self.kv_capacity as u64 * kv_position_bytes();
+            let kv_bytes = attention_layers(self.weights.drafter, self.weights.shape) * self.kv_capacity as u64 * kv_position_bytes();
             let (taken, left) = self.cpu_read_aheads();
             // (the CPU's time a token by the engine's phases: where a faster kernel shows, or does not)
             let phases = self.cpu_phase_ns();

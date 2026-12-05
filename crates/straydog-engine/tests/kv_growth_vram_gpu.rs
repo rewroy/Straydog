@@ -62,8 +62,7 @@ fn save_memory_records(records: &[Json]) {
 
 fn quantization() -> String {
     std::env::var("STRAYDOG_QUANT").unwrap_or_else(|_| {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/model.json");
-        let golden: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let golden: Json = common::golden_model();
         golden["quantization"].as_str().unwrap().to_string()
     })
 }
@@ -71,7 +70,7 @@ fn quantization() -> String {
 fn open(root: &std::ffi::OsStr, drafter: Option<&std::ffi::OsStr>) -> Model {
     let gib: f64 = std::env::var("STRAYDOG_VRAM_GIB").ok().and_then(|gib| gib.parse().ok()).unwrap_or(if drafter.is_some() { 26.0 } else { 24.0 });
     let budget = (gib * (1u64 << 30) as f64) as u64;
-    let mut group = Group::new(&[0], &[budget], SplitMode::Experts).unwrap();
+    let mut group = Group::new(&[0], &[budget], SplitMode::Experts, straydog_engine::shape::QWEN38).unwrap();
     group.configure_gemm(2, true).unwrap();
     let id = straydog_engine::bundle::Id::find(Some(straydog_engine::bundle::MODEL), None, &quantization()).unwrap();
     let weights = Weights::open(&PathBuf::from(root), id, drafter.map(PathBuf::from).as_deref(), straydog_engine::host::host_memory_bytes(), &|_, _, _| {}).unwrap();
@@ -215,8 +214,7 @@ fn kept_prefix(before: &[String], after: &[String], cached: u64, held: u64) -> u
 }
 
 fn text(length: usize) -> Vec<u32> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/model.json");
-    let golden: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let golden: Json = common::golden_model();
     let requests = golden["placements"]["two-gpu-experts-mtp"]["requests"].as_array().unwrap();
     let mut text: Vec<u32> = Vec::new();
     while text.len() < length {

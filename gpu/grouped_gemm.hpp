@@ -11,7 +11,9 @@ __device__ float grouped_weight(const Matrix& matrix, size_t row, size_t column)
     return 0;
 }
 
-template<bool allow_soa=false>
+// A Qwen model's (M) grouped rows: a routed row's token is route / top_k, a shared one's route - steps * top_k; gate and up outputs are a
+// route's 2 x ffn row (gate, then up), down outputs its hidden row.
+template<class M, bool allow_soa=false>
 __global__ void grouped_moe(const MoeGroup* groups, const MoeTile* tiles, const int32_t* positions,
                             size_t steps, bool down, const float* input, float* output,
                             const unsigned* tile_count=nullptr, int filter=0) {
@@ -32,7 +34,7 @@ __global__ void grouped_moe(const MoeGroup* groups, const MoeTile* tiles, const 
             float value=0;
             if (row<count) {
                 const size_t route=size_t(positions[first+row]);
-                const size_t token=down ? route : route<steps*10 ? route/10 : route-steps*10;
+                const size_t token=down ? route : route<steps*M::top_k ? route/M::top_k : route-steps*M::top_k;
                 value=input[token*matrix.cols+begin+i%32];
                 if (half) value=__half2float(__float2half(value));
             }
@@ -56,14 +58,14 @@ __global__ void grouped_moe(const MoeGroup* groups, const MoeTile* tiles, const 
         const size_t member=tile.first+out_row+row*4;
         if (member<count) {
             const size_t route=size_t(positions[first+member]);
-            output[route*(down ? 2560 : 1280)+(down ? 0 : role*640)+column+out_col]=result[row];
+            output[route*(down ? M::hidden : 2*M::ffn)+(down ? 0 : role*M::ffn)+column+out_col]=result[row];
         }
     }
 }
 
 // RDNA4 fragments follow AMD's documented lane-group-split WMMA ABI.
 // Other targets retain the portable tiled implementation above.
-template<size_t tile_rows,bool allow_soa=false>
+template<class M,size_t tile_rows,bool allow_soa=false>
 __global__ void grouped_moe_wmma(const MoeGroup* groups, const MoeTile* tiles, const int32_t* positions,
                                  size_t steps, bool down, const float* input, float* output,
                                  const unsigned* tile_count=nullptr, int filter=0) {
@@ -88,7 +90,7 @@ __global__ void grouped_moe_wmma(const MoeGroup* groups, const MoeTile* tiles, c
             float value=0;
             if (row<count) {
                 const size_t route=size_t(positions[first+row]);
-                const size_t token=down ? route : route<steps*10 ? route/10 : route-steps*10;
+                const size_t token=down ? route : route<steps*M::top_k ? route/M::top_k : route-steps*M::top_k;
                 value=input[token*matrix.cols+begin+i%32];
             }
             x[(i/32)*34+i%32]=_Float16(value);
@@ -126,7 +128,7 @@ __global__ void grouped_moe_wmma(const MoeGroup* groups, const MoeTile* tiles, c
         const size_t member=tile.first+(wave/4)*16+(lane/16)*8+i;
         if (member<count) {
             const size_t route=size_t(positions[first+member]);
-            output[route*(down ? 2560 : 1280)+(down ? 0 : role*640)+column+(wave%4)*16+lane%16]=result[i];
+            output[route*(down ? M::hidden : 2*M::ffn)+(down ? 0 : role*M::ffn)+column+(wave%4)*16+lane%16]=result[i];
         }
     }
 #endif

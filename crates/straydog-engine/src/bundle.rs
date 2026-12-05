@@ -2,10 +2,10 @@
 
 use serde_json::Value;
 
-/// The manifest, compiled in: a binary authenticates exactly the bundles it was tested with.
+/// Qwen3.8-Flash-Next's manifest, compiled in: a binary authenticates exactly the bundles it was tested with.
 pub const MANIFEST: &str = include_str!("assets.json");
-/// Qwen3.8-Flash-Next's bundles: ISTA-DASLab's (GSQ-RCO), then Unsloth's.
-pub const QUANTIZATIONS: [&str; 8] = ["Q2_0", "IQ2_XS", "IQ3_XXS", "IQ3_S", "UD-IQ1_M", "UD-IQ1_S", "UD-IQ2_XS", "UD-IQ3_XXS"];
+/// Qwen4-35B-A3B's manifest, as Qwen3.8's ([`whole_manifest`]).
+pub const QWEN4_MANIFEST: &str = include_str!("assets_qwen4.json");
 /// The chunk digests of pinned files (see `digest::CHUNK_BYTES`), by whole-file SHA-256:
 /// taken from files that matched their pins, compiled in like the manifest.
 pub const CHUNKS: &str = include_str!("asset_chunks.json");
@@ -15,14 +15,16 @@ pub const CHUNKS: &str = include_str!("asset_chunks.json");
 /// block by block.
 pub const VERITY: &str = include_str!("asset_verity.json");
 pub const MODEL: &str = "Qwen3.8-Flash-Next";
+/// Qwen4-35B-A3B: Qwen3.8-Flash-Next's architecture at a smaller size ([`crate::shape`]).
+pub const QWEN4: &str = "Qwen4-35B-A3B";
 /// The model of the bundles read on demand.
 pub const DEEPSEEK: &str = "DeepSeek-V4.1-Flash-1017";
 /// The bundles' providers: who quantized the model.
 pub const ISTA: &str = "ISTA-DASLab";
 pub const UNSLOTH: &str = "Unsloth";
 
-/// Every pinned bundle: Qwen3.8's, then DeepSeek-V4.1's.
-pub const BUNDLES: [Id; 12] = [
+/// Every pinned bundle: Qwen3.8's, DeepSeek-V4.1's, then Qwen4's.
+pub const BUNDLES: [Id; 13] = [
     Id { model: MODEL, provider: ISTA, quant: "Q2_0" },
     Id { model: MODEL, provider: ISTA, quant: "IQ2_XS" },
     Id { model: MODEL, provider: ISTA, quant: "IQ3_XXS" },
@@ -35,6 +37,7 @@ pub const BUNDLES: [Id; 12] = [
     Id { model: DEEPSEEK, provider: ISTA, quant: "IQ2_XS" },
     Id { model: DEEPSEEK, provider: ISTA, quant: "IQ2_XXS" },
     Id { model: DEEPSEEK, provider: UNSLOTH, quant: "UD-IQ1_M" },
+    Id { model: QWEN4, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
 ];
 
 /// Names earlier releases gave a bundle (their settings files hold them): DeepSeek-V4.1's ISTA-DASLab
@@ -54,11 +57,13 @@ pub struct Model {
     pub license_url: &'static str,
 }
 
-pub const MODELS: [Model; 2] = [
+pub const MODELS: [Model; 3] = [
     Model { name: MODEL, creator: "Qwen", license: "Qwen Community License 1.0",
             license_url: "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE" },
     Model { name: DEEPSEEK, creator: "DeepSeek", license: "MIT",
             license_url: "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017" },
+    Model { name: QWEN4, creator: "Qwen", license: "Apache-2.0",
+            license_url: "https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/LICENSE" },
 ];
 
 /// The model `name` (as [`MODELS`] has it).
@@ -153,7 +158,37 @@ pub struct Bundle {
     pub quantization: String,
     pub shards: Vec<Asset>,
     pub resources: Vec<Asset>,
-    pub drafter: Asset,
+    /// The MTP drafter's file of its own (Qwen3.8's); None where the model's GGUF holds its MTP layer (Qwen4's).
+    pub drafter: Option<Asset>,
+}
+
+/// The manifest pinning a model's bundles that are loaded whole (the `qwen4exp` models'), parsed and checked.
+fn whole_manifest(id: Id) -> Result<Value, String> {
+    let text = match id.model {
+        MODEL => MANIFEST,
+        QWEN4 => QWEN4_MANIFEST,
+        _ => return Err(format!("{id} is not a bundle loaded whole")),
+    };
+    let manifest: Value = serde_json::from_str(text).map_err(|exc| exc.to_string())?;
+    if manifest["schema"] != 1 || manifest["model"] != id.model {
+        return Err("unsupported Straydog model manifest".into());
+    }
+    if !BUNDLES.contains(&id) {
+        return Err(format!("{id} is not a bundle loaded whole"));
+    }
+    Ok(manifest)
+}
+
+/// A bundle's list of shards in its manifest: its entry's, or the manifest's own for its first quantization.
+fn listed_shards<'a>(manifest: &'a Value, id: Id) -> Result<&'a Value, String> {
+    let entry = &manifest["bundles"][id.quant]["assets"];
+    if entry.is_array() {
+        Ok(entry)
+    } else if manifest["quantization"] == id.quant {
+        Ok(&manifest["assets"])
+    } else {
+        Err(format!("unsupported Straydog bundle: {id}"))
+    }
 }
 
 fn asset(value: &Value) -> Result<Asset, String> {
@@ -168,34 +203,22 @@ fn asset(value: &Value) -> Result<Asset, String> {
     })
 }
 
-/// One of Qwen3.8's bundles: its shards with the shared resources and drafter.
+/// One of the bundles loaded whole (Qwen3.8's, Qwen4's): its shards with the model's resources and drafter.
 pub fn bundle(id: Id) -> Result<Bundle, String> {
-    let manifest: Value = serde_json::from_str(MANIFEST).map_err(|exc| exc.to_string())?;
-    if manifest["schema"] != 1 || manifest["model"] != MODEL {
-        return Err("unsupported Straydog model manifest".into());
-    }
-    let quantization = id.quant;
-    let shards = if id.model != MODEL || !BUNDLES.contains(&id) {
-        return Err(format!("{id} is not a bundle loaded whole"));
-    } else if manifest["quantization"] == quantization {
-        &manifest["assets"]
-    } else if QUANTIZATIONS.contains(&quantization) {
-        &manifest["bundles"][quantization]["assets"]
-    } else {
-        return Err(format!("unsupported Straydog bundle: {id}"));
-    };
+    let manifest = whole_manifest(id)?;
     let list = |value: &Value| -> Result<Vec<Asset>, String> {
         value.as_array().ok_or("manifest list missing")?.iter().map(asset).collect()
     };
-    let drafter = &manifest["drafter"];
-    if drafter["kind"] != "mtp" {
-        return Err("Straydog drafter is not pinned in the model manifest".into());
-    }
+    let drafter = match &manifest["drafter"] {
+        Value::Null => None,
+        drafter if drafter["kind"] == "mtp" => Some(asset(drafter)?),
+        _ => return Err("Straydog drafter is not pinned in the model manifest".into()),
+    };
     Ok(Bundle {
-        quantization: quantization.to_string(),
-        shards: list(shards)?,
+        quantization: id.quant.to_string(),
+        shards: list(listed_shards(&manifest, id)?)?,
         resources: list(&manifest["resources"])?,
-        drafter: asset(drafter)?,
+        drafter,
     })
 }
 
@@ -224,7 +247,7 @@ pub fn footprint(id: Id) -> Result<Footprint, String> {
     }
     // (Qwen3.8's state is the engine's: the table's copy of it, 54,912 bytes, was made when the K/V was F32 and outlived it)
     let state_per_token = if architecture_of(id).as_deref() == Ok("qwen4exp") {
-        crate::model::state_per_token(true)
+        crate::model::state_per_token(true, crate::shape::of_model(id.model).ok_or_else(|| format!("no shape for {id}"))?)
     } else {
         bytes("state_per_token")?
     };
@@ -298,11 +321,12 @@ pub fn tables(id: Id) -> Result<Vec<Table>, String> {
     if id.is_on_demand() {
         return Ok(Vec::new());
     }
-    let manifest: Value = serde_json::from_str(MANIFEST).map_err(|exc| exc.to_string())?;
+    let manifest = whole_manifest(id)?;
     let Some(precision) = manifest["bundles"][id.quant]["table"].as_str() else { return Ok(Vec::new()) };
     let shard = bundle(id)?.shards.last().cloned().ok_or("Straydog bundle without shards")?;
     let mut tables = vec![Table { precision: precision.to_string(), asset: shard, bundled: true }];
-    for item in manifest["tables"]["assets"].as_array().ok_or("manifest tables missing")? {
+    // (a model may pin no tables of other precisions)
+    for item in manifest["tables"]["assets"].as_array().into_iter().flatten() {
         let precision = item["precision"].as_str().ok_or("manifest table without a precision")?;
         tables.push(Table { precision: precision.to_string(), asset: asset(item)?, bundled: false });
     }
@@ -516,8 +540,9 @@ pub fn dspark_in(root: &std::path::Path, id: Id) -> Result<Option<(DsparkSource,
     Ok(found.map(|path| (source, path)))
 }
 
-/// The repository the resources (tokenizer, template, config) come from, at the manifest's
-/// tokenizer revision: the official model's.
+/// The repository Qwen3.8's resources (tokenizer, template, config) come from, at the manifest's tokenizer revision: the
+/// official model's. A manifest naming its own (`resource_repository`, Qwen4's) takes the resources from there, each from its
+/// `source_path` in it.
 pub const RESOURCE_REPOSITORY: &str = "Qwen/Qwen3.8-Flash-Next";
 
 /// Where a pinned file comes from: a Hugging Face repository, a revision and a path in it.
@@ -529,17 +554,13 @@ pub struct Source {
     pub path: String,
 }
 
-/// Where every pinned file of one of Qwen3.8's bundles comes from: its shards, then the resources.
+/// Where every pinned file of one of the bundles loaded whole comes from: its shards, then the resources.
 /// Provisioning only; the engine needs the pins alone.
 pub fn sources(id: Id) -> Result<Vec<Source>, String> {
     let pins = bundle(id)?;
     let quantization = id.quant;
-    let manifest: Value = serde_json::from_str(MANIFEST).map_err(|exc| exc.to_string())?;
-    let listed = if manifest["quantization"] == quantization {
-        &manifest["assets"]
-    } else {
-        &manifest["bundles"][quantization]["assets"]
-    };
+    let manifest = whole_manifest(id)?;
+    let listed = listed_shards(&manifest, id)?;
     let text = |value: &Value, what: &str| -> Result<String, String> {
         value.as_str().map(str::to_string).ok_or_else(|| format!("manifest without {what}"))
     };
@@ -553,9 +574,10 @@ pub fn sources(id: Id) -> Result<Vec<Source>, String> {
         let path = text(&item["source_path"], "a source path")?;
         sources.push(Source { asset, repository: repository.clone(), revision: revision.clone(), path });
     }
-    for asset in pins.resources {
-        let path = asset.name.clone();
-        sources.push(Source { asset, repository: RESOURCE_REPOSITORY.into(), revision: tokenizer_revision.clone(), path });
+    let resource_repository = manifest["resource_repository"].as_str().unwrap_or(RESOURCE_REPOSITORY);
+    for (asset, item) in pins.resources.into_iter().zip(manifest["resources"].as_array().ok_or("manifest list missing")?) {
+        let path = item["source_path"].as_str().map_or_else(|| asset.name.clone(), str::to_string);
+        sources.push(Source { asset, repository: resource_repository.into(), revision: tokenizer_revision.clone(), path });
     }
     Ok(sources)
 }
@@ -605,22 +627,27 @@ pub fn drafter_source() -> Result<DrafterSource, String> {
     })
 }
 
-/// Qwen3.8-Flash-Next's vision encoder and projector, one file for every quantization: the GGUF repository's own, pinned by
-/// size and SHA-256 (its LFS oid). Optional: a model without the file reads no images.
-pub fn qwen_vision_source() -> Result<Source, String> {
-    let manifest: Value = serde_json::from_str(MANIFEST).map_err(|exc| exc.to_string())?;
+/// A `qwen4exp` model's vision encoder and projector, one file for every quantization (Qwen3.8's, Qwen4's): the GGUF repository's
+/// own, pinned by size and SHA-256 (its LFS oid). Optional: a model without the file reads no images.
+pub fn qwen_vision_source(model: &str) -> Result<Source, String> {
+    let text = match model {
+        MODEL => MANIFEST,
+        QWEN4 => QWEN4_MANIFEST,
+        _ => return Err(format!("{model} has no Qwen vision encoder")),
+    };
+    let manifest: Value = serde_json::from_str(text).map_err(|exc| exc.to_string())?;
     let vision = &manifest["vision"];
-    if manifest["schema"] != 1 || manifest["model"] != MODEL || vision["kind"] != "mmproj" {
+    if manifest["schema"] != 1 || manifest["model"] != model || vision["kind"] != "mmproj" {
         return Err("Straydog vision encoder is not pinned in the model manifest".into());
     }
     let text = |value: &Value| value.as_str().map(str::to_string).ok_or("manifest vision encoder incomplete");
     Ok(Source { asset: asset(vision)?, repository: text(&vision["repository"])?, revision: text(&vision["revision"])?, path: text(&vision["source_path"])? })
 }
 
-/// Where a Qwen3.8 model in `root` keeps its projector, when nothing names it: the pinned file, else another
+/// Where a `qwen4exp` model in `root` keeps its projector, when nothing names it: the pinned file, else another
 /// `mmproj-*.gguf` (found to be the wrong one when it is opened, with a reason a request is told), in `root` or beside it.
-pub fn qwen_vision_in(root: &std::path::Path) -> Option<std::path::PathBuf> {
-    let pinned = qwen_vision_source().ok().map(|source| source.asset.name);
+pub fn qwen_vision_in(root: &std::path::Path, model: &str) -> Option<std::path::PathBuf> {
+    let pinned = qwen_vision_source(model).ok().map(|source| source.asset.name);
     for directory in [Some(root), root.parent()].into_iter().flatten() {
         if let Some(found) = pinned.as_ref().map(|name| directory.join(name)).filter(|path| path.is_file()) {
             return Some(found);
@@ -763,7 +790,7 @@ pub fn on_demand_sources(id: Id) -> Result<Vec<Source>, String> {
 pub fn architecture_of(id: Id) -> Result<String, String> {
     if id.is_on_demand() {
         Ok(on_demand(id)?.architecture)
-    } else if id.model == MODEL && QUANTIZATIONS.contains(&id.quant) {
+    } else if whole_manifest(id).is_ok() {
         Ok("qwen4exp".into())
     } else {
         Err(format!("unsupported Straydog bundle: {id}"))
@@ -771,12 +798,13 @@ pub fn architecture_of(id: Id) -> Result<String, String> {
 }
 
 /// The most tokens of context a pinned bundle's model is served with: the context its GGUFs
-/// declare, which the model's loader holds it to (Qwen3.8's 262144, DeepSeek-V4.1's 1048576).
+/// declare, which the model's loader holds it to (Qwen3.8's 262144, DeepSeek-V4.1's 1048576), held to what the
+/// GPU library addresses ([`crate::shape::CONTEXT_LIMIT`]: Qwen4 declares 1048576 and is served 262144).
 pub fn context_limit(id: Id) -> Result<usize, String> {
-    Ok(match architecture_of(id)?.as_str() {
-        "deepseek41" => crate::arch::deepseek41::CONTEXT_LIMIT,
-        _ => crate::weights::CONTEXT_LIMIT,
-    })
+    match architecture_of(id)?.as_str() {
+        "deepseek41" => Ok(crate::arch::deepseek41::CONTEXT_LIMIT),
+        _ => crate::shape::of_model(id.model).map(|shape| shape.context).ok_or_else(|| format!("unsupported Straydog bundle: {id}")),
+    }
 }
 
 /// Where every pinned file of a bundle comes from (either kind): provisioning only.
@@ -863,7 +891,8 @@ mod tests {
         assert!(on_demand(Id { model: DEEPSEEK, provider: ISTA, quant: "UD-IQ1_M" }).is_err());
     }
 
-    /// A model's context limit is its architecture's: every DeepSeek-V4.1 bundle's 1048576, every Qwen3.8 bundle's 262144.
+    /// A model's context limit is its own: every DeepSeek-V4.1 bundle's 1048576, every Qwen3.8 bundle's 262144, Qwen4's 262144 (its
+    /// GGUF declares 1048576, past what the GPU library addresses).
     #[test]
     fn a_bundles_context_limit_is_its_models() {
         for id in bundles() {
@@ -911,7 +940,7 @@ mod tests {
         // 0.1.3's names: the GSQ-RCO files' quantizations, the model without its release
         assert_eq!(Id::find(None, None, "GSQ-RCO-IQ2_XXS"), Ok(Id { model: DEEPSEEK, provider: ISTA, quant: "IQ2_XXS" }));
         assert_eq!(Id::find(Some("DeepSeek-V4.1-Flash"), None, "UD-IQ1_M"), Id::find(Some(DEEPSEEK), None, "UD-IQ1_M"));
-        assert_eq!(models(), [MODEL, DEEPSEEK]);
+        assert_eq!(models(), [MODEL, DEEPSEEK, QWEN4]);
         assert!(models().iter().all(|name| model(name).is_some()));
         assert_eq!(unsloth_qwen.to_string(), "Qwen3.8-Flash-Next / Unsloth / UD-IQ1_M");
         // a bundle's three labels name it alone
@@ -973,11 +1002,13 @@ mod tests {
         // the state a token of context takes, which a model's bundles share: Qwen3.8's, the engine's own count (FP16 K/V and
         // the indexer keys of thirteen layers, 6.91 GiB at 262144, in host memory), DeepSeek-V4.1's compressed rows
         assert_eq!(footprint(qw("Q2_0")).unwrap().state_per_token, 28_288);
-        assert_eq!(crate::model::state_per_token(true), 28_288);
-        assert_eq!(crate::model::state_per_token(false), 26_112);
+        assert_eq!(crate::model::state_per_token(true, crate::shape::QWEN38), 28_288);
+        assert_eq!(crate::model::state_per_token(false, crate::shape::QWEN38), 26_112);
         assert_eq!(format!("{:.2}", (28_288u64 * 262_144) as f64 / (1u64 << 30) as f64), "6.91");
-        assert!(bundles().into_iter().filter(|id| architecture_of(*id).as_deref() == Ok("qwen4exp"))
-            .all(|id| footprint(id).unwrap().state_per_token == 28_288));
+        // (Qwen4's: eleven such layers, its ten and its MTP layer's)
+        assert!(bundles().into_iter().filter(|id| id.model == MODEL).all(|id| footprint(id).unwrap().state_per_token == 28_288));
+        assert_eq!(footprint(Id { model: QWEN4, provider: UNSLOTH, quant: "UD-Q4_K_XL" }).unwrap().state_per_token, 23_936);
+        assert_eq!(crate::model::state_per_token(true, crate::shape::QWEN4), 23_936);
         assert!((3000..3500).contains(&footprint(ds("IQ2_XXS")).unwrap().state_per_token));
         assert_eq!(footprint(ds("IQ2_XXS")).unwrap().state_per_token, footprint(ds("UD-IQ2_XXS")).unwrap().state_per_token);
         // the tables read from the drive: Engram (DeepSeek-V4.1's own file), the PLE table (Qwen3.8's)

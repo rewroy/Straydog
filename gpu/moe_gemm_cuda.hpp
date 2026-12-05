@@ -14,7 +14,7 @@ constexpr int moe_cuda_k = 64;
 // the existing MoE workspace, rather than once per expert/column/K tile.
 __global__ void moe_input_half(size_t values, const float* input, __half* output) {
     const size_t index = (size_t(blockIdx.x) * 256 + threadIdx.x) * 4;
-    if (index >= values) return;   // values = steps * 2560, always divisible by four
+    if (index >= values) return;   // values = steps * hidden, always divisible by four
     const float4 v = reinterpret_cast<const float4*>(input)[index / 4];
     reinterpret_cast<__half2*>(output)[index / 2] = __floats2half2_rn(v.x, v.y);
     reinterpret_cast<__half2*>(output)[index / 2 + 1] = __floats2half2_rn(v.z, v.w);
@@ -81,11 +81,34 @@ __device__ __forceinline__ void moe_values16(const Matrix& m, size_t row, size_t
     #undef SD_DECODE
 }
 
-// moe_values16 for a format known when compiling (one of moe_cuda_mode's): the IQ formats decode
+// Sixteen bytes at `p` as four little-endian words, in the widest loads its alignment allows: one 16-byte load (a Q4_K or Q5_K block's
+// codes: its rows and blocks are multiples of 16 bytes), four 4-byte or eight 2-byte ones (Q6_K's 210-byte blocks start at every even
+// address, every other one at a multiple of 4), bytes at an odd address.
+__device__ __forceinline__ void moe_bytes16(const uint8_t* p, uint32_t (&words)[4]) {
+    const uintptr_t at = reinterpret_cast<uintptr_t>(p);
+    if ((at & 15) == 0) {
+        const uint4 v = *reinterpret_cast<const uint4*>(p);
+        words[0] = v.x; words[1] = v.y; words[2] = v.z; words[3] = v.w;
+    } else if ((at & 3) == 0) {
+        const uint32_t* w = reinterpret_cast<const uint32_t*>(p);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) words[i] = w[i];
+    } else if ((at & 1) == 0) {
+        const uint16_t* h = reinterpret_cast<const uint16_t*>(p);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) words[i] = uint32_t(h[2 * i]) | (uint32_t(h[2 * i + 1]) << 16);
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            words[i] = uint32_t(p[4 * i]) | (uint32_t(p[4 * i + 1]) << 8) | (uint32_t(p[4 * i + 2]) << 16) | (uint32_t(p[4 * i + 3]) << 24);
+    }
+}
+
+// moe_values16 for a format known when compiling (one of moe_cuda_gate_mode's): the IQ formats decode
 // their two eight-value groups as iq_decode8 does, IQ4_NL reads its block's scale once and takes the
-// sixteen nibbles of one half of the block (k0 is a multiple of 16), and the rest go through
-// weight<Format>. The values are the ones moe_values16 forms, without its switch on the kind for
-// every sixteen.
+// sixteen nibbles of one half of the block (k0 is a multiple of 16), the K-quants read their group's
+// header once and their code bytes sixteen at a time, and the rest go through weight<Format>. The values
+// are the ones moe_values16 forms, without its switch on the kind for every sixteen.
 template<int Format>
 __device__ __forceinline__ void moe_values16_of(const uint8_t* data, size_t k0, float (&values)[16]) {
     if constexpr (Format == 16 || Format == 17 || Format == 18 || Format == 19 || Format == 21 || Format == 22 || Format == 29) {
@@ -133,6 +156,41 @@ __device__ __forceinline__ void moe_values16_of(const uint8_t* data, size_t k0, 
         const int8_t* q = reinterpret_cast<const int8_t*>(b + 2) + k0 % 32;
         #pragma unroll
         for (int i = 0; i < 16; ++i) values[i] = d * int(q[i]);
+    } else if constexpr (Format == 12 || Format == 13) {
+        // Q4_K, Q5_K (Qwen4-35B-A3B's routed experts): the sixteen values lie in one 32-value group, whose scale and minimum are formed
+        // once, and their code bytes (Q5_K's fifth bits too) come in one 16-byte load, where weight<Format> read the block's header and
+        // a code byte for every value; each value is weight<Format>'s expression, d * scale * code - dmin * minimum.
+        const uint8_t* b = data + (k0 / 256) * (Format == 13 ? 176 : 144);
+        const unsigned i = unsigned(k0 % 256), group = i / 32, shift = (group % 2) * 4;
+        const uint8_t* scales = b + 4;
+        const unsigned scale = group < 4 ? scales[group] & 63 : (scales[8 + group - 4] & 15) | ((scales[group - 4] >> 2) & 48);
+        const unsigned minimum = group < 4 ? scales[4 + group] & 63 : (scales[8 + group - 4] >> 4) | ((scales[group] >> 2) & 48);
+        const float d = half_at(b), dmin = half_at(b + 2);
+        uint32_t codes[4], fifth[4] = {};
+        moe_bytes16(b + (Format == 13 ? 48 : 16) + (group / 2) * 32 + i % 32, codes);
+        if constexpr (Format == 13) moe_bytes16(b + 16 + i % 32, fifth);
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            unsigned code = (codes[j / 4] >> (8 * (j % 4) + shift)) & 15;
+            if constexpr (Format == 13) code |= ((fifth[j / 4] >> (8 * (j % 4) + group)) & 1) << 4;
+            values[j] = d * scale * code - dmin * minimum;
+        }
+    } else if constexpr (Format == 14) {
+        // Q6_K: the sixteen values share their low and high code bytes' shifts and one scale; the bytes come sixteen at a time and the
+        // scale and d once, each value weight<14>'s expression, d * scale * (code - 32).
+        const uint8_t* b = data + (k0 / 256) * 210;
+        const unsigned i = unsigned(k0 % 256), low_shift = (i % 128 / 64) * 4, high_shift = (i / 32 % 4) * 2;
+        uint32_t low[4], high[4];
+        moe_bytes16(b + (i / 128) * 64 + i % 64, low);
+        moe_bytes16(b + 128 + (i / 128) * 32 + i % 32, high);
+        const int scale = reinterpret_cast<const int8_t*>(b + 192)[i / 16];
+        const float d = half_at(b + 208);
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const unsigned l = (low[j / 4] >> (8 * (j % 4) + low_shift)) & 15;
+            const unsigned h = (high[j / 4] >> (8 * (j % 4) + high_shift)) & 3;
+            values[j] = d * scale * (int(l | (h << 4)) - 32);
+        }
     } else {
         #pragma unroll
         for (int i = 0; i < 16; ++i) values[i] = weight<Format>(data, k0 + i);
@@ -450,11 +508,23 @@ __device__ __forceinline__ void moe_store16(const Matrix& m, size_t row, size_t 
     reinterpret_cast<uint4*>(out)[1] = make_uint4(words[4], words[5], words[6], words[7]);
 }
 
+// Tests (sd_test_expert_expand): a matrix to FP16 as the prompt batches' expert GEMMs decode it, sixteen values a thread.
+template<int Mode>
+__global__ void moe_test_expand(Matrix m, __half* out) {
+    const size_t units = m.rows * (m.cols / 16);
+    for (size_t unit = size_t(blockIdx.x) * blockDim.x + threadIdx.x; unit < units; unit += size_t(gridDim.x) * blockDim.x) {
+        const size_t row = unit / (m.cols / 16), k0 = unit % (m.cols / 16) * 16;
+        moe_store16<Mode>(m, row, k0, out + row * m.cols + k0);
+    }
+}
+
 // One block: 32 (Q2) or 64 (generic) routed rows x 64 gate/up product columns. Mode: moe_cuda_gate_mode of
 // gate's format, UpMode of up's (the same unless a shared expert's two differ; 0: the decode that switches on the kind).
 // Stage: the native layout's super-blocks are staged in shared memory (see Staging below); a launch that has no group in the native layout
 // takes the kernel without it, which holds fewer registers and a smaller block (the engine's resident_moe.hpp picks it).
-template<int Mode, int UpMode = Mode, bool allow_soa = false, bool Stage = false>
+// Q: the Qwen model (core.hpp): a routed row's token is route / top_k (a shared row's route - steps * top_k), K runs over its hidden
+// width, a grouped row's product is ffn halves.
+template<class Q, int Mode, int UpMode = Mode, bool allow_soa = false, bool Stage = false>
 __global__ void __launch_bounds__(256) moe_gate_up_mma(const MoeGroup* groups, const MoeTile* tiles,
                                                        const int32_t* positions, size_t steps,
                                                        const __half* input, __half* product, const unsigned* tile_count = nullptr) {
@@ -497,15 +567,15 @@ __global__ void __launch_bounds__(256) moe_gate_up_mma(const MoeGroup* groups, c
     const __half* source = nullptr;
     if (tile.first + arow < count) {
         const size_t route = size_t(positions[first + tile.first + arow]);
-        const size_t token = route < steps * 10 ? route / 10 : route - steps * 10;
-        source = input + token * 2560 + acol;
+        const size_t token = route < steps * Q::top_k ? route / Q::top_k : route - steps * Q::top_k;
+        source = input + token * Q::hidden + acol;
     }
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> gate[FRAGMENTS_N], up[FRAGMENTS_N];
     for (int n = 0; n < FRAGMENTS_N; ++n) { wmma::fill_fragment(gate[n], 0.0f); wmma::fill_fragment(up[n], 0.0f); }
     // A warp whose sixteen rows are all past the group's routes decodes its share and keeps the barriers, but has no product to form:
     // in the layer-ordered prefill a tile holds 10 to 20 of an expert's routes, so two or three of its four row groups are empty.
     const bool rows = tile.first + size_t(wm) * 16 < count;
-    for (size_t k = 0; k < 2560; k += K) {
+    for (size_t k = 0; k < Q::hidden; k += K) {
         if constexpr (Staging) {
             if (natstage && k % 256 == 0) {
                 // (the last step of the super-block before ended with a barrier: nothing reads the slots now)
@@ -582,13 +652,13 @@ __global__ void __launch_bounds__(256) moe_gate_up_mma(const MoeGroup* groups, c
     __syncthreads();
     for (int index = t; index < M * 64; index += 256) {
         const size_t row = tile.first + index / 64;
-        if (row < count) product[(first + row) * 640 + j0 + index % 64] = __float2half(lds.out[(index / 64) * 68 + index % 64]);
+        if (row < count) product[(first + row) * Q::ffn + j0 + index % 64] = __float2half(lds.out[(index / 64) * 68 + index % 64]);
     }
 }
 
 // One block: 32 (Q2) or 64 (generic) product rows x 128 columns; scatter to routes. Mode: moe_cuda_mode
-// of down's format.
-template<int Mode>
+// of down's format. Q: the Qwen model (a product row of ffn halves, an output row of hidden floats).
+template<class Q, int Mode>
 __global__ void __launch_bounds__(256) moe_down_mma(const MoeGroup* groups, const MoeTile* tiles,
                                                     const int32_t* positions, const __half* product, float* outputs,
                                                     const unsigned* tile_count = nullptr) {
@@ -611,12 +681,12 @@ __global__ void __launch_bounds__(256) moe_down_mma(const MoeGroup* groups, cons
     } lds;
     const int arow = t / (LOAD_K / 8), acol = (t % (LOAD_K / 8)) * 8;
     const int brow = t / (LOAD_K / 16), bunit = t % (LOAD_K / 16);
-    const __half* source = tile.first + arow < count ? product + (first + tile.first + arow) * 640 + acol : nullptr;
+    const __half* source = tile.first + arow < count ? product + (first + tile.first + arow) * Q::ffn + acol : nullptr;
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> sum[FRAGMENTS_N];
     for (int n = 0; n < FRAGMENTS_N; ++n) wmma::fill_fragment(sum[n], 0.0f);
     // (as in moe_gate_up_mma: a warp of rows past the group's routes forms no product)
     const bool rows = tile.first + size_t(wm) * 16 < count;
-    for (size_t k = 0; k < 640; k += K) {
+    for (size_t k = 0; k < Q::ffn; k += K) {
         #pragma unroll
         for (int chunk = 0; chunk < K; chunk += LOAD_K) {
             moe_copy8(&lds.in.x[arow * L + chunk + acol], source ? source + k + chunk : nullptr, product);
@@ -647,7 +717,7 @@ __global__ void __launch_bounds__(256) moe_down_mma(const MoeGroup* groups, cons
     __syncthreads();
     for (int index = t; index < M * 128; index += 256) {
         const size_t row = tile.first + index / 128;
-        if (row < count) outputs[size_t(positions[first + row]) * 2560 + n0 + index % 128] = lds.out[(index / 128) * 132 + index % 128];
+        if (row < count) outputs[size_t(positions[first + row]) * Q::hidden + n0 + index % 128] = lds.out[(index / 128) * 132 + index % 128];
     }
 }
 
@@ -672,7 +742,7 @@ __device__ __forceinline__ void moe_hmma(float (&d)[4], const uint32_t (&a)[4], 
 
 // One block: 64 routed rows x 64 gate/up product columns, as moe_gate_up_mma's generic geometry (K steps of 32). A warp takes 16 rows and
 // 32 columns of gate and of up: four m16n8 tiles of each.
-template<int Mode, int UpMode = Mode, bool allow_soa = false>
+template<class Q, int Mode, int UpMode = Mode, bool allow_soa = false>
 __global__ void __launch_bounds__(256) moe_gate_up_pipe(const MoeGroup* groups, const MoeTile* tiles, const int32_t* positions, size_t steps,
                                                         const __half* input, __half* product, const unsigned* tile_count = nullptr) {
 #if __CUDA_ARCH__ >= 800
@@ -696,8 +766,8 @@ __global__ void __launch_bounds__(256) moe_gate_up_pipe(const MoeGroup* groups, 
     const __half* source = nullptr;
     if (tile.first + arow < count) {
         const size_t route = size_t(positions[first + tile.first + arow]);
-        const size_t token = route < steps * 10 ? route / 10 : route - steps * 10;
-        source = input + token * 2560 + acol;
+        const size_t token = route < steps * Q::top_k ? route / Q::top_k : route - steps * Q::top_k;
+        source = input + token * Q::hidden + acol;
     }
     auto copy = [&](size_t k, int b) { moe_copy8(&lds.in.x[b][arow * L + acol], source ? source + k : nullptr, input); };
     auto decode = [&](size_t k, int b) {
@@ -715,9 +785,9 @@ __global__ void __launch_bounds__(256) moe_gate_up_pipe(const MoeGroup* groups, 
     decode(0, 0);
     moe_copy_wait();
     __syncthreads();
-    for (size_t k = 0; k < 2560; k += K) {
+    for (size_t k = 0; k < Q::hidden; k += K) {
         const int b = int(k / K) & 1;
-        const bool next = k + K < 2560;
+        const bool next = k + K < Q::hidden;
         if (next) copy(k + K, b ^ 1);
         if (rows) {
             #pragma unroll
@@ -751,14 +821,14 @@ __global__ void __launch_bounds__(256) moe_gate_up_pipe(const MoeGroup* groups, 
     __syncthreads();
     for (int index = t; index < M * 64; index += 256) {
         const size_t row = tile.first + index / 64;
-        if (row < count) product[(first + row) * 640 + j0 + index % 64] = __float2half(lds.out[(index / 64) * 68 + index % 64]);
+        if (row < count) product[(first + row) * Q::ffn + j0 + index % 64] = __float2half(lds.out[(index / 64) * 68 + index % 64]);
     }
 #endif
 }
 
 // One block: 64 product rows x 128 down columns, scattered to the routes, as moe_down_mma's generic geometry. A warp takes 16 rows and 64
 // columns: eight m16n8 tiles.
-template<int Mode>
+template<class Q, int Mode>
 __global__ void __launch_bounds__(256) moe_down_pipe(const MoeGroup* groups, const MoeTile* tiles, const int32_t* positions, const __half* product,
                                                      float* outputs, const unsigned* tile_count = nullptr) {
 #if __CUDA_ARCH__ >= 800
@@ -776,7 +846,7 @@ __global__ void __launch_bounds__(256) moe_down_pipe(const MoeGroup* groups, con
         float out[M * 132];
     } lds;
     const int arow = t / 4, acol = (t % 4) * 8, brow = t / 2, bunit = t % 2;
-    const __half* source = tile.first + arow < count ? product + (first + tile.first + arow) * 640 + acol : nullptr;
+    const __half* source = tile.first + arow < count ? product + (first + tile.first + arow) * Q::ffn + acol : nullptr;
     auto copy = [&](size_t k, int b) { moe_copy8(&lds.in.x[b][arow * L + acol], source ? source + k : nullptr, product); };
     auto decode = [&](size_t k, int b) { moe_store16<Mode>(down, n0 + brow, k + bunit * 16, &lds.in.w[b][brow * L + bunit * 16]); };
     float sum[8][4] = {};
@@ -785,9 +855,9 @@ __global__ void __launch_bounds__(256) moe_down_pipe(const MoeGroup* groups, con
     decode(0, 0);
     moe_copy_wait();
     __syncthreads();
-    for (size_t k = 0; k < 640; k += K) {
+    for (size_t k = 0; k < Q::ffn; k += K) {
         const int b = int(k / K) & 1;
-        const bool next = k + K < 640;
+        const bool next = k + K < Q::ffn;
         if (next) copy(k + K, b ^ 1);
         if (rows) {
             #pragma unroll
@@ -816,7 +886,7 @@ __global__ void __launch_bounds__(256) moe_down_pipe(const MoeGroup* groups, con
     __syncthreads();
     for (int index = t; index < M * 128; index += 256) {
         const size_t row = tile.first + index / 128;
-        if (row < count) outputs[size_t(positions[first + row]) * 2560 + n0 + index % 128] = lds.out[(index / 128) * 132 + index % 128];
+        if (row < count) outputs[size_t(positions[first + row]) * Q::hidden + n0 + index % 128] = lds.out[(index / 128) * 132 + index % 128];
     }
 #endif
 }

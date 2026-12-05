@@ -177,6 +177,45 @@ template<> struct Block<6> {    // Q5_0: value i of 32 is d * ((its nibble | bit
     const uint8_t* b; float d; uint32_t high;
     void load(const uint8_t* block) { b = block; d = half_at(block); std::memcpy(&high, block + 2, 4); }
 };
+// Q4_K and Q5_K: chunk c of sixteen values is half c % 2 of group c / 2, as decode_k45 reads it (a group's scale and minimum, taken once
+// a block, times the same F32 values); Q5_K's fifth bits are bit c / 2 of sixteen of its 32 high bytes.
+template<int kind> struct BlockK45 {
+    static constexpr size_t values = 256, bytes = kind == 13 ? 176 : 144;
+    static constexpr int grid = -5;
+    const uint8_t* b; float scales[8], minimums[8];
+    void load(const uint8_t* block) {
+        b = block;
+        const float d = half_at(block), minimum = half_at(block + 2);
+        const uint8_t* packed = block + 4;
+        for (int g = 0; g < 8; ++g) {
+            const unsigned scale = g < 4 ? packed[g] & 63 : (packed[g + 4] & 15) | ((packed[g - 4] >> 6) << 4);
+            const unsigned low = g < 4 ? packed[g + 4] & 63 : (packed[g + 4] >> 4) | ((packed[g] >> 6) << 4);
+            scales[g] = d * float(scale); minimums[g] = minimum * float(low);
+        }
+    }
+    const uint8_t* codes(unsigned c) const { return b + (kind == 13 ? 48 : 16) + 32 * (c / 4) + 16 * (c % 2); }
+    int shift(unsigned c) const { return 4 * int((c / 2) % 2); }
+    const uint8_t* fifth(unsigned c) const { return b + 16 + 16 * (c % 2); }
+    float scale(unsigned c) const { return scales[c / 2]; }
+    float offset(unsigned c) const { return minimums[c / 2]; }
+};
+template<> struct Block<12> : BlockK45<12> {};   // Q4_K
+template<> struct Block<13> : BlockK45<13> {};   // Q5_K
+template<> struct Block<14> {   // Q6_K: chunk c is group c, as decode_q6_k reads it; its scale d * (signed byte c), taken once a block
+    static constexpr size_t values = 256, bytes = 210;
+    static constexpr int grid = -6;
+    const uint8_t* b; float scales[16];
+    void load(const uint8_t* block) {
+        b = block;
+        const float d = half_at(block + 208);
+        for (int g = 0; g < 16; ++g) scales[g] = d * float(int8_t(block[192 + g]));
+    }
+    const uint8_t* low(unsigned c) const { return b + 64 * (c / 8) + 32 * ((c / 2) % 2) + 16 * (c % 2); }
+    int low_shift(unsigned c) const { return 4 * int(((c / 2) % 4) / 2); }
+    const uint8_t* high(unsigned c) const { return b + 128 + 32 * (c / 8) + 16 * (c % 2); }
+    int high_shift(unsigned c) const { return 2 * int((c / 2) % 4); }
+    float scale(unsigned c) const { return scales[c]; }
+};
 template<> struct Block<39> {   // MXFP4: doubled E2M1 values times 2^(e - 128)
     static constexpr size_t values = 32, bytes = 17;
     static constexpr int grid = -3;
@@ -226,6 +265,21 @@ inline __m512 values16(const Block<kind>& block, unsigned c, const float* table)
         const __m512i bytes = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block.codes(c))));
         const __m512i codes = _mm512_and_si512(_mm512_srli_epi32(bytes, unsigned(block.shift(c))), _mm512_set1_epi32(15));
         return _mm512_mul_ps(_mm512_permutexvar_ps(codes, fp4), _mm512_set1_ps(block.d));
+    } else if constexpr (B::grid == -5) {
+        const __m512i bytes = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block.codes(c))));
+        __m512i codes = _mm512_and_si512(_mm512_srli_epi32(bytes, unsigned(block.shift(c))), _mm512_set1_epi32(15));
+        if constexpr (kind == 13) {
+            const __m512i fifth = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block.fifth(c))));
+            codes = _mm512_or_si512(codes, _mm512_slli_epi32(_mm512_and_si512(_mm512_srli_epi32(fifth, c / 2), _mm512_set1_epi32(1)), 4));
+        }
+        return _mm512_sub_ps(_mm512_mul_ps(_mm512_set1_ps(block.scale(c)), _mm512_cvtepi32_ps(codes)), _mm512_set1_ps(block.offset(c)));
+    } else if constexpr (B::grid == -6) {
+        const __m512i low = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block.low(c))));
+        const __m512i high = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block.high(c))));
+        const __m512i codes = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi32(low, unsigned(block.low_shift(c))), _mm512_set1_epi32(15)),
+                                              _mm512_slli_epi32(_mm512_and_si512(_mm512_srli_epi32(high, unsigned(block.high_shift(c))),
+                                                                                 _mm512_set1_epi32(3)), 4));
+        return _mm512_mul_ps(_mm512_set1_ps(block.scale(c)), _mm512_cvtepi32_ps(_mm512_sub_epi32(codes, _mm512_set1_epi32(32))));
     } else if constexpr (B::grid == -4) {
         // (chunk c: the low nibbles of the sixteen code bytes, or their high ones, and bits 16c .. 16c + 15 of the high word)
         const __m512i bytes = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block.b + 6)));
@@ -474,12 +528,133 @@ inline float total512(__m512 acc) {
     const __m128 two = _mm_add_ps(four, _mm_movehl_ps(four, four));
     return _mm_cvtss_f32(_mm_add_ss(two, _mm_shuffle_ps(two, two, 1)));
 }
+// ---- K-quants (Q4_K, Q5_K, Q6_K) ----
+// values16's values for these, in its order and rounding, with less work a value: a code byte is widened once for every chunk that reads
+// it (Q4_K/Q5_K: its two nibbles, chunks 4p + s and 4p + 2 + s; Q6_K: the chunks of a half that share a low or a high byte), and a block's
+// scales (and minimums) are made sixteen at a time with the F16C conversion, a block ahead as the lattice blocks are prepared: Block::load's
+// scalar pass over a block's header cost about as much as its 256 values.
+struct KFields { alignas(64) float value[16]; };   // Q4_K/Q5_K: d * scale of the eight groups, then dmin * minimum; Q6_K: d * scale of sixteen
+SD_TARGET("avx2,f16c")
+inline float k_half(const uint8_t* p) {
+    uint16_t bits;
+    std::memcpy(&bits, p, 2);
+    return SD_HALF_TO_FLOAT(bits);
+}
+// Q4_K/Q5_K's twelve packed bytes at p as sixteen: the eight groups' six-bit scales, then their six-bit minimums (BlockK45::load's reading).
+SD_TARGET("avx2,f16c")
+inline __m128i k45_fields(const uint8_t* p) {
+    const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));   // (its last four bytes are codes, not read)
+    // a: bytes 0-3, 8-11, 4-7, 8-11; b: bytes 0-3 at 4-7 and 4-7 at 12-15 (their top two bits are the high groups'), zeros elsewhere
+    const __m128i a = _mm_shuffle_epi8(packed, _mm_setr_epi8(0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 8, 9, 10, 11));
+    const __m128i b = _mm_shuffle_epi8(packed, _mm_setr_epi8(-128, -128, -128, -128, 0, 1, 2, 3, -128, -128, -128, -128, 4, 5, 6, 7));
+    const __m128i low = _mm_and_si128(a, _mm_setr_epi8(63, 63, 63, 63, 15, 15, 15, 15, 63, 63, 63, 63, 0, 0, 0, 0));
+    const __m128i high = _mm_and_si128(_mm_srli_epi16(a, 4), _mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15, 15, 15, 15));
+    return _mm_or_si128(_mm_or_si128(low, high), _mm_and_si128(_mm_srli_epi16(b, 2), _mm_set1_epi8(0x30)));
+}
+template<int kind>
+SD_TARGET("avx512f,avx512bw,avx2,f16c")
+inline void k_fields512(const uint8_t* block, KFields& out) {
+    if constexpr (kind == 14) {
+        const __m512 scales = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 192))));
+        _mm512_store_ps(out.value, _mm512_mul_ps(_mm512_set1_ps(k_half(block + 208)), scales));
+    } else {
+        const __m512 d = _mm512_mask_blend_ps(__mmask16(0xff00), _mm512_set1_ps(k_half(block)), _mm512_set1_ps(k_half(block + 2)));
+        _mm512_store_ps(out.value, _mm512_mul_ps(d, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(k45_fields(block + 4)))));
+    }
+}
+// Chunks 4p .. 4p + 3 of a Q4_K/Q5_K block (groups 2p and 2p + 1) against x's 64 values at xs, into acc in their order.
+template<int kind>
+SD_TARGET("avx512f,avx512bw,avx2,f16c")
+inline void k45_pair512(const uint8_t* block, const float* field, unsigned p, const float* xs, __m512& acc) {
+    const uint8_t* codes = block + (kind == 13 ? 48 : 16) + 32 * p;
+    const __m512i a = bytes16(codes), b = bytes16(codes + 16), fifteen = _mm512_set1_epi32(15);
+    __m512i c0 = _mm512_and_si512(a, fifteen), c1 = _mm512_and_si512(b, fifteen), c2 = _mm512_srli_epi32(a, 4), c3 = _mm512_srli_epi32(b, 4);
+    if constexpr (kind == 13) {
+        // (group g's fifth bits are bit g of the 32 high bytes, sixteen for each half of its chunks: rotated to bit 4, and or'd in alone)
+        const __m512i h0 = bytes16(block + 16), h1 = bytes16(block + 32), sixteen = _mm512_set1_epi32(16);
+        const __m512i first = _mm512_set1_epi32(int((4 - 2 * p) & 31)), second = _mm512_set1_epi32(int((3 - 2 * p) & 31));
+        c0 = _mm512_ternarylogic_epi32(c0, _mm512_rolv_epi32(h0, first), sixteen, 0xF8);
+        c1 = _mm512_ternarylogic_epi32(c1, _mm512_rolv_epi32(h1, first), sixteen, 0xF8);
+        c2 = _mm512_ternarylogic_epi32(c2, _mm512_rolv_epi32(h0, second), sixteen, 0xF8);
+        c3 = _mm512_ternarylogic_epi32(c3, _mm512_rolv_epi32(h1, second), sixteen, 0xF8);
+    }
+    const __m512 s0 = _mm512_set1_ps(field[2 * p]), m0 = _mm512_set1_ps(field[8 + 2 * p]);
+    const __m512 s1 = _mm512_set1_ps(field[2 * p + 1]), m1 = _mm512_set1_ps(field[9 + 2 * p]);
+    acc = _mm512_fmadd_ps(_mm512_sub_ps(_mm512_mul_ps(s0, _mm512_cvtepi32_ps(c0)), m0), _mm512_loadu_ps(xs), acc);
+    acc = _mm512_fmadd_ps(_mm512_sub_ps(_mm512_mul_ps(s0, _mm512_cvtepi32_ps(c1)), m0), _mm512_loadu_ps(xs + 16), acc);
+    acc = _mm512_fmadd_ps(_mm512_sub_ps(_mm512_mul_ps(s1, _mm512_cvtepi32_ps(c2)), m1), _mm512_loadu_ps(xs + 32), acc);
+    acc = _mm512_fmadd_ps(_mm512_sub_ps(_mm512_mul_ps(s1, _mm512_cvtepi32_ps(c3)), m1), _mm512_loadu_ps(xs + 48), acc);
+}
+// A Q6_K chunk's sixteen values from its low four bits and its high two bits at bits 4 and 5 of `high` (the rest masked off).
+SD_TARGET("avx512f,avx512bw,avx2,f16c")
+inline __m512 q6_values512(__m512i low, __m512i high, float scale) {
+    const __m512i codes = _mm512_ternarylogic_epi32(low, high, _mm512_set1_epi32(48), 0xF8);
+    return _mm512_mul_ps(_mm512_set1_ps(scale), _mm512_cvtepi32_ps(_mm512_sub_epi32(codes, _mm512_set1_epi32(32))));
+}
+// The eight chunks of half h of a Q6_K block (8h + 2q + s: low bytes 32 (q % 2) + 16 s at shift 4 (q / 2), high bytes 16 s at shift 2q)
+// against x's 128 values at xs, into acc in their order.
+SD_TARGET("avx512f,avx512bw,avx2,f16c")
+inline void q6_half512(const uint8_t* block, const float* field, unsigned h, const float* xs, __m512& acc) {
+    const uint8_t* low = block + 64 * h;
+    const uint8_t* high = block + 128 + 32 * h;
+    const __m512i l0 = bytes16(low), l1 = bytes16(low + 16), l2 = bytes16(low + 32), l3 = bytes16(low + 48);
+    const __m512i h0 = bytes16(high), h1 = bytes16(high + 16), fifteen = _mm512_set1_epi32(15);
+    const float* f = field + 8 * h;
+    acc = _mm512_fmadd_ps(q6_values512(_mm512_and_si512(l0, fifteen), _mm512_slli_epi32(h0, 4), f[0]), _mm512_loadu_ps(xs), acc);
+    acc = _mm512_fmadd_ps(q6_values512(_mm512_and_si512(l1, fifteen), _mm512_slli_epi32(h1, 4), f[1]), _mm512_loadu_ps(xs + 16), acc);
+    acc = _mm512_fmadd_ps(q6_values512(_mm512_and_si512(l2, fifteen), _mm512_slli_epi32(h0, 2), f[2]), _mm512_loadu_ps(xs + 32), acc);
+    acc = _mm512_fmadd_ps(q6_values512(_mm512_and_si512(l3, fifteen), _mm512_slli_epi32(h1, 2), f[3]), _mm512_loadu_ps(xs + 48), acc);
+    acc = _mm512_fmadd_ps(q6_values512(_mm512_srli_epi32(l0, 4), h0, f[4]), _mm512_loadu_ps(xs + 64), acc);
+    acc = _mm512_fmadd_ps(q6_values512(_mm512_srli_epi32(l1, 4), h1, f[5]), _mm512_loadu_ps(xs + 80), acc);
+    acc = _mm512_fmadd_ps(q6_values512(_mm512_srli_epi32(l2, 4), _mm512_srli_epi32(h0, 2), f[6]), _mm512_loadu_ps(xs + 96), acc);
+    acc = _mm512_fmadd_ps(q6_values512(_mm512_srli_epi32(l3, 4), _mm512_srli_epi32(h1, 2), f[7]), _mm512_loadu_ps(xs + 112), acc);
+}
+template<int kind, int N>
+SD_TARGET("avx512f,avx512bw,avx2,f16c")
+void krows512(const uint8_t* row, size_t stride, const float* x, size_t cols, float* out) {
+    constexpr size_t bytes = Block<kind>::bytes;
+    __m512 acc0 = _mm512_setzero_ps(), acc1 = acc0, acc2 = acc0, acc3 = acc0;
+    KFields fields[2][N];
+    const size_t blocks = cols / 256;
+    for (int r = 0; r < N; ++r) k_fields512<kind>(row + size_t(r) * stride, fields[0][r]);
+    for (size_t b = 0; b < blocks; ++b) {
+        prefetch_next<bytes, N>(row, stride, b);
+        const KFields* now = fields[b & 1];
+        if (b + 1 < blocks) for (int r = 0; r < N; ++r) k_fields512<kind>(row + size_t(r) * stride + (b + 1) * bytes, fields[(b + 1) & 1][r]);
+        const uint8_t* at = row + b * bytes;
+        const float* xs = x + 256 * b;
+        if constexpr (kind == 14) {
+            for (unsigned h = 0; h < 2; ++h) {
+                q6_half512(at, now[0].value, h, xs + 128 * h, acc0);
+                if constexpr (N > 1) q6_half512(at + stride, now[1].value, h, xs + 128 * h, acc1);
+                if constexpr (N > 2) q6_half512(at + 2 * stride, now[2].value, h, xs + 128 * h, acc2);
+                if constexpr (N > 3) q6_half512(at + 3 * stride, now[3].value, h, xs + 128 * h, acc3);
+            }
+        } else {
+            for (unsigned p = 0; p < 4; ++p) {
+                k45_pair512<kind>(at, now[0].value, p, xs + 64 * p, acc0);
+                if constexpr (N > 1) k45_pair512<kind>(at + stride, now[1].value, p, xs + 64 * p, acc1);
+                if constexpr (N > 2) k45_pair512<kind>(at + 2 * stride, now[2].value, p, xs + 64 * p, acc2);
+                if constexpr (N > 3) k45_pair512<kind>(at + 3 * stride, now[3].value, p, xs + 64 * p, acc3);
+            }
+        }
+    }
+    out[0] = total512(acc0);
+    if constexpr (N > 1) out[1] = total512(acc1);
+    if constexpr (N > 2) out[2] = total512(acc2);
+    if constexpr (N > 3) out[3] = total512(acc3);
+}
+
 // The accumulators are separate locals, not an array: cl.exe keeps an array of vectors in memory, a store and a reload through
 // every row's FMA each chunk.
 template<int kind, int N>
 SD_TARGET("avx512f,avx512bw,avx2,f16c")
 void rows512(const uint8_t* row, size_t stride, const float* x, size_t cols, const float* table, float* out) {
     using B = Block<kind>;
+    if constexpr (kind == 12 || kind == 13 || kind == 14) {
+        krows512<kind, N>(row, stride, x, cols, out);
+        return;
+    }
     __m512 acc0 = _mm512_setzero_ps(), acc1 = acc0, acc2 = acc0, acc3 = acc0;
     if constexpr (B::grid > 0) {
         // Each block is prepared while the one before it computes: reading a wide store still in the store queue costs more than the wait.
@@ -582,6 +757,15 @@ inline void add_weighted512(float* out, const float* values, float weight, size_
 }
 
 // AVX2: the same sixteen values as two halves of eight.
+// Eight Q6_K codes minus 32 from eight low-nibble bytes and eight high-bit bytes at their shifts (Block<14>'s values8x2). A function of its
+// own: GCC gives a lambda in values8x2 none of its target's instructions.
+SD_TARGET("avx2")
+inline __m256i q6_codes8(__m128i low, __m128i high, __m256i low_shift, __m256i high_shift) {
+    const __m256i fifteen = _mm256_set1_epi32(15), three = _mm256_set1_epi32(3), bias = _mm256_set1_epi32(32);
+    return _mm256_sub_epi32(_mm256_or_si256(_mm256_and_si256(_mm256_srlv_epi32(_mm256_cvtepu8_epi32(low), low_shift), fifteen),
+                                            _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(_mm256_cvtepu8_epi32(high), high_shift), three), 4)),
+                            bias);
+}
 struct Halves { __m256 low, high; };
 // Eight sign bits as a vector to xor: a table's load against a broadcast, a shift and a mask.
 struct Flips {
@@ -641,6 +825,28 @@ inline Halves values8x2(const Block<kind>& block, unsigned c, const float* table
     } else if constexpr (B::grid == -3) {
         const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block.codes(c)));
         return {nonlinear8(bytes, block.shift(c), block.d, true), nonlinear8(_mm_srli_si128(bytes, 8), block.shift(c), block.d, true)};
+    } else if constexpr (B::grid == -5) {
+        const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block.codes(c)));
+        const __m256 scale = _mm256_set1_ps(block.scale(c)), offset = _mm256_set1_ps(block.offset(c));
+        const __m256i shift = _mm256_set1_epi32(block.shift(c)), fifteen = _mm256_set1_epi32(15);
+        __m256i low = _mm256_and_si256(_mm256_srlv_epi32(_mm256_cvtepu8_epi32(bytes), shift), fifteen);
+        __m256i high = _mm256_and_si256(_mm256_srlv_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(bytes, 8)), shift), fifteen);
+        if constexpr (kind == 13) {
+            const __m128i fifth = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block.fifth(c)));
+            const __m256i group = _mm256_set1_epi32(int(c / 2)), one = _mm256_set1_epi32(1);
+            low = _mm256_or_si256(low, _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(_mm256_cvtepu8_epi32(fifth), group), one), 4));
+            high = _mm256_or_si256(high, _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(fifth, 8)), group),
+                                                                            one), 4));
+        }
+        return {_mm256_sub_ps(_mm256_mul_ps(scale, _mm256_cvtepi32_ps(low)), offset),
+                _mm256_sub_ps(_mm256_mul_ps(scale, _mm256_cvtepi32_ps(high)), offset)};
+    } else if constexpr (B::grid == -6) {
+        const __m128i low = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block.low(c)));
+        const __m128i high = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block.high(c)));
+        const __m256i low_shift = _mm256_set1_epi32(block.low_shift(c)), high_shift = _mm256_set1_epi32(block.high_shift(c));
+        const __m256 scale = _mm256_set1_ps(block.scale(c));
+        return {_mm256_mul_ps(scale, _mm256_cvtepi32_ps(q6_codes8(low, high, low_shift, high_shift))),
+                _mm256_mul_ps(scale, _mm256_cvtepi32_ps(q6_codes8(_mm_srli_si128(low, 8), _mm_srli_si128(high, 8), low_shift, high_shift)))};
     } else if constexpr (B::grid == -4) {
         const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block.b + 6));
         const __m256i shift = _mm256_set1_epi32(4 * int(c)), fifteen = _mm256_set1_epi32(15), one = _mm256_set1_epi32(1);
@@ -675,10 +881,136 @@ inline void accumulate8x2(const Block<kind>& block, unsigned c, const float* tab
     low = _mm256_fmadd_ps(v.low, xl, low);
     high = _mm256_fmadd_ps(v.high, xh, high);
 }
+// The K-quants on AVX2: krows512's work as two halves of eight values (values8x2's halves).
+template<int kind>
+SD_TARGET("avx2,fma,f16c")
+inline void k_fields256(const uint8_t* block, KFields& out) {
+    if constexpr (kind == 14) {
+        const __m128i scales = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 192));
+        const __m256 d = _mm256_set1_ps(k_half(block + 208));
+        _mm256_store_ps(out.value, _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(scales))));
+        _mm256_store_ps(out.value + 8, _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(scales, 8)))));
+    } else {
+        const __m128i fields = k45_fields(block + 4);
+        _mm256_store_ps(out.value, _mm256_mul_ps(_mm256_set1_ps(k_half(block)), _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(fields))));
+        _mm256_store_ps(out.value + 8, _mm256_mul_ps(_mm256_set1_ps(k_half(block + 2)),
+                                                     _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(fields, 8)))));
+    }
+}
+// Eight bytes at p widened to 32-bit lanes.
+SD_TARGET("avx2,fma,f16c")
+inline __m256i bytes8(const uint8_t* p) { return _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p))); }
+// Bit g of each lane at bit 4 (the other bits are masked off after).
+SD_TARGET("avx2,fma,f16c")
+inline __m256i bit_to_4(__m256i lanes, unsigned g) { return g < 4 ? _mm256_slli_epi32(lanes, int(4 - g)) : _mm256_srli_epi32(lanes, int(g - 4)); }
+SD_TARGET("avx2,fma,f16c")
+inline __m256 k45_values8(__m256i codes, __m256 scale, __m256 minimum) {
+    return _mm256_sub_ps(_mm256_mul_ps(scale, _mm256_cvtepi32_ps(codes)), minimum);
+}
+// k45_pair512 as halves: chunk 4p + k's low eight values into low, its high eight into high.
+template<int kind>
+SD_TARGET("avx2,fma,f16c")
+inline void k45_pair256(const uint8_t* block, const float* field, unsigned p, const float* xs, __m256& low, __m256& high) {
+    const uint8_t* codes = block + (kind == 13 ? 48 : 16) + 32 * p;
+    // (separate locals, not arrays: cl.exe keeps an array of vectors in memory)
+    const __m256i a0 = bytes8(codes), a1 = bytes8(codes + 8), b0 = bytes8(codes + 16), b1 = bytes8(codes + 24), fifteen = _mm256_set1_epi32(15);
+    __m256i c0 = _mm256_and_si256(a0, fifteen), c1 = _mm256_and_si256(a1, fifteen), c2 = _mm256_and_si256(b0, fifteen), c3 = _mm256_and_si256(b1, fifteen);
+    __m256i c4 = _mm256_srli_epi32(a0, 4), c5 = _mm256_srli_epi32(a1, 4), c6 = _mm256_srli_epi32(b0, 4), c7 = _mm256_srli_epi32(b1, 4);
+    if constexpr (kind == 13) {
+        // (chunk 4p + k's halves read the high bytes at 16 + 8 (k % 4) for group 2p + k / 4)
+        const __m256i h0 = bytes8(block + 16), h1 = bytes8(block + 24), h2 = bytes8(block + 32), h3 = bytes8(block + 40), sixteen = _mm256_set1_epi32(16);
+        const unsigned g = 2 * p;
+        c0 = _mm256_or_si256(c0, _mm256_and_si256(bit_to_4(h0, g), sixteen));
+        c1 = _mm256_or_si256(c1, _mm256_and_si256(bit_to_4(h1, g), sixteen));
+        c2 = _mm256_or_si256(c2, _mm256_and_si256(bit_to_4(h2, g), sixteen));
+        c3 = _mm256_or_si256(c3, _mm256_and_si256(bit_to_4(h3, g), sixteen));
+        c4 = _mm256_or_si256(c4, _mm256_and_si256(bit_to_4(h0, g + 1), sixteen));
+        c5 = _mm256_or_si256(c5, _mm256_and_si256(bit_to_4(h1, g + 1), sixteen));
+        c6 = _mm256_or_si256(c6, _mm256_and_si256(bit_to_4(h2, g + 1), sixteen));
+        c7 = _mm256_or_si256(c7, _mm256_and_si256(bit_to_4(h3, g + 1), sixteen));
+    }
+    const __m256 s0 = _mm256_set1_ps(field[2 * p]), m0 = _mm256_set1_ps(field[8 + 2 * p]);
+    const __m256 s1 = _mm256_set1_ps(field[2 * p + 1]), m1 = _mm256_set1_ps(field[9 + 2 * p]);
+    low = _mm256_fmadd_ps(k45_values8(c0, s0, m0), _mm256_loadu_ps(xs), low);
+    high = _mm256_fmadd_ps(k45_values8(c1, s0, m0), _mm256_loadu_ps(xs + 8), high);
+    low = _mm256_fmadd_ps(k45_values8(c2, s0, m0), _mm256_loadu_ps(xs + 16), low);
+    high = _mm256_fmadd_ps(k45_values8(c3, s0, m0), _mm256_loadu_ps(xs + 24), high);
+    low = _mm256_fmadd_ps(k45_values8(c4, s1, m1), _mm256_loadu_ps(xs + 32), low);
+    high = _mm256_fmadd_ps(k45_values8(c5, s1, m1), _mm256_loadu_ps(xs + 40), high);
+    low = _mm256_fmadd_ps(k45_values8(c6, s1, m1), _mm256_loadu_ps(xs + 48), low);
+    high = _mm256_fmadd_ps(k45_values8(c7, s1, m1), _mm256_loadu_ps(xs + 56), high);
+}
+SD_TARGET("avx2,fma,f16c")
+inline __m256 q6_values8(__m256i low, __m256i high, float scale) {
+    const __m256i codes = _mm256_or_si256(low, _mm256_and_si256(high, _mm256_set1_epi32(48)));
+    return _mm256_mul_ps(_mm256_set1_ps(scale), _mm256_cvtepi32_ps(_mm256_sub_epi32(codes, _mm256_set1_epi32(32))));
+}
+// q6_half512 as halves.
+SD_TARGET("avx2,fma,f16c")
+inline void q6_half256(const uint8_t* block, const float* field, unsigned h, const float* xs, __m256& low, __m256& high) {
+    const uint8_t* lows = block + 64 * h;
+    const uint8_t* highs = block + 128 + 32 * h;
+    const __m256i fifteen = _mm256_set1_epi32(15);
+    const float* f = field + 8 * h;
+    for (int half = 0; half < 2; ++half) {
+        // (lanes 8 half .. 8 half + 7 of every chunk: its bytes 8 half on)
+        const __m256i l0 = bytes8(lows + 8 * half), l1 = bytes8(lows + 16 + 8 * half), l2 = bytes8(lows + 32 + 8 * half), l3 = bytes8(lows + 48 + 8 * half);
+        const __m256i h0 = bytes8(highs + 8 * half), h1 = bytes8(highs + 16 + 8 * half);
+        const float* xh = xs + 8 * half;
+        __m256& acc = half ? high : low;
+        acc = _mm256_fmadd_ps(q6_values8(_mm256_and_si256(l0, fifteen), _mm256_slli_epi32(h0, 4), f[0]), _mm256_loadu_ps(xh), acc);
+        acc = _mm256_fmadd_ps(q6_values8(_mm256_and_si256(l1, fifteen), _mm256_slli_epi32(h1, 4), f[1]), _mm256_loadu_ps(xh + 16), acc);
+        acc = _mm256_fmadd_ps(q6_values8(_mm256_and_si256(l2, fifteen), _mm256_slli_epi32(h0, 2), f[2]), _mm256_loadu_ps(xh + 32), acc);
+        acc = _mm256_fmadd_ps(q6_values8(_mm256_and_si256(l3, fifteen), _mm256_slli_epi32(h1, 2), f[3]), _mm256_loadu_ps(xh + 48), acc);
+        acc = _mm256_fmadd_ps(q6_values8(_mm256_srli_epi32(l0, 4), h0, f[4]), _mm256_loadu_ps(xh + 64), acc);
+        acc = _mm256_fmadd_ps(q6_values8(_mm256_srli_epi32(l1, 4), h1, f[5]), _mm256_loadu_ps(xh + 80), acc);
+        acc = _mm256_fmadd_ps(q6_values8(_mm256_srli_epi32(l2, 4), _mm256_srli_epi32(h0, 2), f[6]), _mm256_loadu_ps(xh + 96), acc);
+        acc = _mm256_fmadd_ps(q6_values8(_mm256_srli_epi32(l3, 4), _mm256_srli_epi32(h1, 2), f[7]), _mm256_loadu_ps(xh + 112), acc);
+    }
+}
+template<int kind, int N>
+SD_TARGET("avx2,fma,f16c")
+void krows256(const uint8_t* row, size_t stride, const float* x, size_t cols, float* out) {
+    constexpr size_t bytes = Block<kind>::bytes;
+    __m256 low0 = _mm256_setzero_ps(), low1 = low0, low2 = low0, low3 = low0, high0 = low0, high1 = low0, high2 = low0, high3 = low0;
+    KFields fields[2][N];
+    const size_t blocks = cols / 256;
+    for (int r = 0; r < N; ++r) k_fields256<kind>(row + size_t(r) * stride, fields[0][r]);
+    for (size_t b = 0; b < blocks; ++b) {
+        prefetch_next<bytes, N>(row, stride, b);
+        const KFields* now = fields[b & 1];
+        if (b + 1 < blocks) for (int r = 0; r < N; ++r) k_fields256<kind>(row + size_t(r) * stride + (b + 1) * bytes, fields[(b + 1) & 1][r]);
+        const uint8_t* at = row + b * bytes;
+        const float* xs = x + 256 * b;
+        if constexpr (kind == 14) {
+            for (unsigned h = 0; h < 2; ++h) {
+                q6_half256(at, now[0].value, h, xs + 128 * h, low0, high0);
+                if constexpr (N > 1) q6_half256(at + stride, now[1].value, h, xs + 128 * h, low1, high1);
+                if constexpr (N > 2) q6_half256(at + 2 * stride, now[2].value, h, xs + 128 * h, low2, high2);
+                if constexpr (N > 3) q6_half256(at + 3 * stride, now[3].value, h, xs + 128 * h, low3, high3);
+            }
+        } else {
+            for (unsigned p = 0; p < 4; ++p) {
+                k45_pair256<kind>(at, now[0].value, p, xs + 64 * p, low0, high0);
+                if constexpr (N > 1) k45_pair256<kind>(at + stride, now[1].value, p, xs + 64 * p, low1, high1);
+                if constexpr (N > 2) k45_pair256<kind>(at + 2 * stride, now[2].value, p, xs + 64 * p, low2, high2);
+                if constexpr (N > 3) k45_pair256<kind>(at + 3 * stride, now[3].value, p, xs + 64 * p, low3, high3);
+            }
+        }
+    }
+    out[0] = total256(low0, high0);
+    if constexpr (N > 1) out[1] = total256(low1, high1);
+    if constexpr (N > 2) out[2] = total256(low2, high2);
+    if constexpr (N > 3) out[3] = total256(low3, high3);
+}
 template<int kind, int N>
 SD_TARGET("avx2,fma,f16c")
 void rows256(const uint8_t* row, size_t stride, const float* x, size_t cols, const float* table, float* out) {
     using B = Block<kind>;
+    if constexpr (kind == 12 || kind == 13 || kind == 14) {
+        krows256<kind, N>(row, stride, x, cols, out);
+        return;
+    }
     __m256 low0 = _mm256_setzero_ps(), low1 = low0, low2 = low0, low3 = low0, high0 = low0, high1 = low0, high2 = low0, high3 = low0;
     B block[N];
     for (size_t b = 0; b < cols / B::values; ++b) {

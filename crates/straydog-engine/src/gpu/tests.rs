@@ -95,20 +95,21 @@ mod layer_rows_tests {
     fn a_pass_holds_its_rows_in_vram_where_they_fit() {
         const GIB: u64 = 1 << 30;
         let margin = 64 << 20;
-        assert_eq!(layer_rows_room(GIB + margin + 2 * ALLOCATION_TAIL, margin), GIB / 40_960);
-        assert_eq!(layer_rows_room(margin, margin), 0);
-        assert!(layer_rows_refusal(65_536, 7 * GIB / 2, margin).is_none());
-        let refused = layer_rows_refusal(131_072, 7 * GIB / 2, margin).unwrap();
+        assert_eq!(layer_rows_room(GIB + margin + 2 * ALLOCATION_TAIL, margin, crate::shape::QWEN38.hc_width()), GIB / 40_960);
+        assert_eq!(layer_rows_room(margin, margin, crate::shape::QWEN38.hc_width()), 0);
+        assert!(layer_rows_refusal(65_536, 7 * GIB / 2, margin, crate::shape::QWEN38.hc_width()).is_none());
+        let refused = layer_rows_refusal(131_072, 7 * GIB / 2, margin, crate::shape::QWEN38.hc_width()).unwrap();
         assert_eq!(refused, "5.00 GiB of rows, 3.50 GiB of VRAM free");
-        assert!(layer_rows_refusal(16_384, 640 << 20, margin).is_some());
-        assert!(layer_rows_refusal(16_384, (640 << 20) + margin + 2 * ALLOCATION_TAIL, margin).is_none());
+        assert!(layer_rows_refusal(16_384, 640 << 20, margin, crate::shape::QWEN38.hc_width()).is_some());
+        assert!(layer_rows_refusal(16_384, (640 << 20) + margin + 2 * ALLOCATION_TAIL, margin, crate::shape::QWEN38.hc_width()).is_none());
     }
 }
 
 
 #[cfg(test)]
 mod rows_overlap_tests {
-    use super::{layer_rows_refusal, rows_lock_refusal, rows_ring_shape, PageAlignedFloats, ALLOCATION_TAIL, WIDTH};
+    use super::{layer_rows_refusal, rows_lock_refusal, rows_ring_shape, PageAlignedFloats, ALLOCATION_TAIL};
+    const WIDTH: usize = crate::shape::QWEN38.hc_width();
 
     /// Decides: the ring is two slots of the batch's rows where the pass has more rows than a batch, one slot where the pass is a single chunk
     /// (never more rows than the pass has), and it takes the VRAM budget by the rule the held rows follow: 2 x 2048 rows (160 MiB) fit in the
@@ -121,13 +122,13 @@ mod rows_overlap_tests {
         assert_eq!(rows_ring_shape(700, 2048), (700, 1));
         let margin = 64 << 20;
         let free = (0.49 * (1u64 << 30) as f64) as u64;
-        assert!(layer_rows_refusal(16_384, free, margin).is_some(), "the whole rows do not fit");
+        assert!(layer_rows_refusal(16_384, free, margin, crate::shape::QWEN38.hc_width()).is_some(), "the whole rows do not fit");
         let (slot, slots) = rows_ring_shape(16_384, 2048);
-        assert!(layer_rows_refusal(slot * slots, free, margin).is_none(), "the ring does");
+        assert!(layer_rows_refusal(slot * slots, free, margin, crate::shape::QWEN38.hc_width()).is_none(), "the ring does");
         // (and is refused, with why, where even it does not)
         let tight = (slot * slots * WIDTH as u64 * 4) + margin + 2 * ALLOCATION_TAIL - 1;
-        assert!(layer_rows_refusal(slot * slots, tight, margin).is_some());
-        assert!(layer_rows_refusal(slot * slots, tight + 1, margin).is_none());
+        assert!(layer_rows_refusal(slot * slots, tight, margin, crate::shape::QWEN38.hc_width()).is_some());
+        assert!(layer_rows_refusal(slot * slots, tight + 1, margin, crate::shape::QWEN38.hc_width()).is_none());
     }
 
     /// Decides: the page-locked rows are refused, with how much was asked and how much may be locked, where they exceed what may be locked now;

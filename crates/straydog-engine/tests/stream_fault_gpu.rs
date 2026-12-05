@@ -28,7 +28,7 @@ const FAILING_CHUNK: u64 = 7;
 /// The model at a 6 GiB card's budget and a prompt of a few hundred tokens, in batches of 64 rows.
 fn open(root: &std::ffi::OsStr) -> (Model, Vec<u32>) {
     let budget = (5.5 * (1u64 << 30) as f64) as u64;
-    let mut group = Group::new(&[0], &[budget], SplitMode::Experts).unwrap();
+    let mut group = Group::new(&[0], &[budget], SplitMode::Experts, straydog_engine::shape::QWEN38).unwrap();
     group.configure_gemm(2, true).unwrap();
     let quantization = std::env::var("STRAYDOG_QUANT").unwrap_or_else(|_| "UD-IQ1_S".into());
     let bundle = straydog_engine::bundle::Id::find(Some(straydog_engine::bundle::MODEL), None, &quantization).unwrap();

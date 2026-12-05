@@ -1,7 +1,8 @@
-// Independently authored Qwen Gated DeltaNet: fixed geometry, persistent state.
-template<int P = 1>
+// Independently authored Qwen Gated DeltaNet: the model's geometry (H: QwenHeads<M, P>, a whole layer or one GPU's part), persistent state.
+// A value head h reads key head h % H::key: every key head's query and key serve H::value / H::key value heads (Qwen3.8 three, Qwen4 two).
+template<class H>
 __global__ void gdn_conv(float* qkv, float* history, const float* coefficients, size_t steps) {
-    constexpr size_t C = QwenHeads<P>::channels;
+    constexpr size_t C = H::channels;
     const size_t column = size_t(blockIdx.x) * 256 + threadIdx.x;
     if (column >= C) return;
     float a = history[column], b = history[C+column];
@@ -19,9 +20,9 @@ __global__ void gdn_conv(float* qkv, float* history, const float* coefficients, 
 // gdn_conv_run rows (the history's for the first) set aside in `edges` and the history moved on to the chunk's last inputs,
 // then a thread a column and run. (gdn_conv walked a chunk's rows one after the other: 20 or 40 blocks, 0.65 s of a 60K prompt.)
 constexpr size_t gdn_conv_run = 32;
-template<int P = 1>
+template<class H>
 __global__ void gdn_conv_edges(const float* qkv, float* history, size_t steps, float* edges) {
-    constexpr size_t C = QwenHeads<P>::channels;
+    constexpr size_t C = H::channels;
     const size_t column = size_t(blockIdx.x) * 256 + threadIdx.x;
     if (column >= C) return;
     const float old[4] = {history[column], history[C + column], history[2 * C + column], history[3 * C + column]};
@@ -31,9 +32,9 @@ __global__ void gdn_conv_edges(const float* qkv, float* history, size_t steps, f
         for (int tap = 0; tap < 3; ++tap) edges[(run * 3 + tap) * C + column] = at(long(run * gdn_conv_run) - 3 + tap);
     for (int row = 0; row < 4; ++row) history[row * C + column] = at(long(steps) - 4 + row);
 }
-template<int P = 1>
+template<class H>
 __global__ void gdn_conv_runs(float* qkv, const float* edges, const float* coefficients, size_t steps) {
-    constexpr size_t C = QwenHeads<P>::channels;
+    constexpr size_t C = H::channels;
     const size_t column = size_t(blockIdx.x) * 256 + threadIdx.x, run = blockIdx.y;
     if (column >= C) return;
     float b = edges[(run * 3) * C + column], c = edges[(run * 3 + 1) * C + column], d = edges[(run * 3 + 2) * C + column];
@@ -47,9 +48,9 @@ __global__ void gdn_conv_runs(float* qkv, const float* edges, const float* coeff
     }
 }
 
-template<int P = 1>
+template<class H>
 __global__ void gdn_normalize_qk(const float* qkv, size_t steps, float* packed) {
-    using H = QwenHeads<P>;
+    static_assert(H::value % H::key == 0, "every key head serves the same number of value heads");
     const size_t token = blockIdx.x / H::key, head = blockIdx.x % H::key, col = threadIdx.x;
     const size_t source = token*H::channels+head*128+col, elements = steps*H::value*128;
     const float q = qkv[source], k = qkv[source+H::key*128];
@@ -62,16 +63,15 @@ __global__ void gdn_normalize_qk(const float* qkv, size_t steps, float* packed) 
     }
     const float query = q / sqrtf(sums[0][0]+1e-6f) / sqrtf(128.0f);
     const float key = k / sqrtf(sums[1][0]+1e-6f);
-    for (size_t tile=0; tile<3; ++tile) {
+    for (size_t tile=0; tile<H::value/H::key; ++tile) {
         const size_t target = (token*H::value+head+tile*H::key)*128+col;
         packed[target]=query; packed[elements+target]=key;
     }
 }
 
-template<int P = 1>
+template<class H>
 __global__ void gdn_pack_values(const float* qkv, const float* beta, const float* alpha,
                                const float* bias, const float* decay, size_t steps, float* packed) {
-    using H = QwenHeads<P>;
     const size_t index = size_t(blockIdx.x)*256+threadIdx.x, elements=steps*H::value*128;
     if (index >= elements) return;
     const size_t token=index/H::gate, head=(index%H::gate)/128, col=index%128;
@@ -99,27 +99,32 @@ __global__ void gdn_post(const float* recurrent, const float* gate, const float*
 
 
 // Single-token DeltaNet: causal convolution, q/k normalization and value/decay
-// packing in one dispatch (blocks 0-15 queries, 16-31 keys, 32-79 values), then
-// the recurrence fused with its gated RMS output norm. Same equations as the
-// batched kernels above.
+// packing in one dispatch (a block a key head's queries, then a block a key head's
+// keys, then a block a value head's values: Qwen3.8 0-15, 16-31, 32-79), then the
+// recurrence fused with its gated RMS output norm. Same equations as the batched
+// kernels above.
+template<class M>
 __global__ void gdn_prepare_one(float* qkv, float* history, const float* coefficients, const float* beta,
                                 const float* alpha, const float* bias, const float* decay, float* packed) {
+    using H = QwenLayer<M>;
+    constexpr size_t C = H::channels;
     const size_t block = blockIdx.x, t = threadIdx.x;
-    const size_t column = block < 16 ? block * 128 + t : block < 32 ? 2048 + (block - 16) * 128 + t : 4096 + (block - 32) * 128 + t;
-    const float a = history[10240 + column], b = history[20480 + column], c = history[30720 + column], d = qkv[column];
-    history[column] = a; history[10240 + column] = b; history[20480 + column] = c; history[30720 + column] = d;
+    const size_t column = block < H::key ? block * 128 + t : block < 2 * H::key ? H::keys + (block - H::key) * 128 + t
+                                                                                : 2 * H::keys + (block - 2 * H::key) * 128 + t;
+    const float a = history[C + column], b = history[2 * C + column], c = history[3 * C + column], d = qkv[column];
+    history[column] = a; history[C + column] = b; history[2 * C + column] = c; history[3 * C + column] = d;
     float value = a * coefficients[column * 4] + b * coefficients[column * 4 + 1];
     value += c * coefficients[column * 4 + 2]; value += d * coefficients[column * 4 + 3];
     value *= hc_sigmoid(value);
-    constexpr size_t elements = 48 * 128;
-    if (block >= 32) {
-        const size_t head = block - 32;
+    constexpr size_t elements = H::value * 128;
+    if (block >= 2 * H::key) {
+        const size_t head = block - 2 * H::key;
         packed[2 * elements + head * 128 + t] = value;
         if (t == 0) {
             const float raw = alpha[head] + bias[head];
             const float softplus = fmaxf(raw, 0.0f) + log1pf(expf(-fabsf(raw)));
             packed[3 * elements + head] = expf(decay[head] * softplus);
-            packed[3 * elements + 48 + head] = hc_sigmoid(beta[head]);
+            packed[3 * elements + H::value + head] = hc_sigmoid(beta[head]);
         }
         return;
     }
@@ -130,18 +135,20 @@ __global__ void gdn_prepare_one(float* qkv, float* history, const float* coeffic
         if (t < stride) sums[t] += sums[t + stride];
         __syncthreads();
     }
-    const bool query = block < 16;
-    const size_t head = query ? block : block - 16;
+    const bool query = block < H::key;
+    const size_t head = query ? block : block - H::key;
     const float normalized = query ? value / sqrtf(sums[0] + 1e-6f) / sqrtf(128.0f) : value / sqrtf(sums[0] + 1e-6f);
-    for (size_t tile = 0; tile < 3; ++tile) packed[(query ? 0 : elements) + (head + tile * 16) * 128 + t] = normalized;
+    for (size_t tile = 0; tile < H::value / H::key; ++tile) packed[(query ? 0 : elements) + (head + tile * H::key) * 128 + t] = normalized;
 }
+template<class M>
 __global__ void delta_post_one(float* state, const float* packed, const float* gate, const float* norm, float* output) {
+    using H = QwenLayer<M>;
     const size_t head = blockIdx.x, col = threadIdx.x;
-    constexpr size_t elements = 48 * 128;
+    constexpr size_t elements = H::value * 128;
     __shared__ float query[128], keys[128], sums[128];
     query[col] = packed[head * 128 + col]; keys[col] = packed[elements + head * 128 + col];
     __syncthreads();
-    const float factor = packed[3 * elements + head], beta = packed[3 * elements + 48 + head];
+    const float factor = packed[3 * elements + head], beta = packed[3 * elements + H::value + head];
     float memory[128];
     #pragma unroll
     for (unsigned key = 0; key < 128; ++key) memory[key] = state[(head * 128 + key) * 128 + col];
@@ -168,21 +175,21 @@ __global__ void delta_post_one(float* state, const float* packed, const float* g
 
 // Up to eight consecutive tokens with the single-token equations of
 // gdn_prepare_one/delta_post_one. Block h owns value head h, recomputes its query/key
-// head (h % 16) from a private convolution window and keeps its recurrent state in
+// head (h % H::key) from a private convolution window and keeps its recurrent state in
 // registers across the tokens: two threads per state column, each holding 64 keys
 // (their partial sums are added low half first). State and history are read from
 // *_in and written to state/history at the end; snapshot, when set, receives them
-// first. projections: per token qkv (10240) | gate (6144) | beta (48) | alpha (48).
+// first. projections: per token qkv (H::channels) | gate (H::gate) | beta (H::value) | alpha (H::value)
+// (Qwen3.8 whole layer: 10240 | 6144 | 48 | 48).
 constexpr unsigned gdn_threads = 256;
-// Q/K convolution columns are shared by heads h, h+16 and h+32. history_in
+// Q/K convolution columns are shared by heads h, h + H::key, ... (Qwen3.8: h, h+16 and h+32). history_in
 // must not alias history: an owner block can finish before another block reads.
 // (output null: the tokens' outputs are not kept, a replay's)
-template<int P = 1>
+template<class H>
 __device__ __forceinline__ void
 gdn_tokens_head(size_t head, const float* state_in, const float* history_in, float* state, float* history,
                 const float* coefficients, const float* bias, const float* decay, const float* norm,
                 const float* projections, size_t stride, size_t tokens, float* snapshot, float* output) {
-    using H = QwenHeads<P>;
     constexpr size_t C = H::channels;
     const size_t t = threadIdx.x % 128, qk = head % H::key;
     const bool low = threadIdx.x < 128;
@@ -207,6 +214,97 @@ gdn_tokens_head(size_t head, const float* state_in, const float* history_in, flo
         #pragma unroll
         for (unsigned key = 0; key < 64; ++key) snapshot[4 * C + (head * 128 + first + key) * 128 + t] = memory[key];
     }
+#if defined(__HIPCC__)
+    // A sum of 128 threads' values is the tree's of the loop below (t += t + 64, then + 32, ... + 1) with two barriers for its seven: the
+    // first level across the block's shared memory, the second into wave 0 from wave 1's, and the last five within wave 0, lane to lane.
+    // The query's and the key's sums go side by side, and the high half's result into the second row of sums, which nothing reads by
+    // then: ten barriers a token for thirty-three, the same values.
+    __shared__ float query[128], keys[128], sums[2][128], high[128], scalars[5];
+    const bool head_wave = threadIdx.x < 32;
+    for (size_t token = 0; token < tokens; ++token) {
+        const float* p = projections + token * stride;
+        float values[3] = {};
+        if (low) {
+            #pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                const size_t column = columns[c];
+                const float a = window[c][1], b = window[c][2], e = window[c][3], f = p[column];
+                window[c][0] = a; window[c][1] = b; window[c][2] = e; window[c][3] = f;
+                float value = a * coefficients[column * 4] + b * coefficients[column * 4 + 1];
+                value += e * coefficients[column * 4 + 2]; value += f * coefficients[column * 4 + 3];
+                value *= hc_sigmoid(value);
+                values[c] = value;
+            }
+            sums[0][t] = values[0] * values[0];
+            sums[1][t] = values[1] * values[1];
+        }
+        __syncthreads();
+        float folded[2] = {};
+        if (low && t < 64) {
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                sums[c][t] += sums[c][t + 64];
+                folded[c] = sums[c][t];
+            }
+        }
+        __syncthreads();
+        if (head_wave) {
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                float total = folded[c] + sums[c][t + 32];
+                #pragma unroll
+                for (unsigned width = 16; width; width /= 2) total += __shfl_down(total, width, 32);
+                if (threadIdx.x == 0) scalars[2 + c] = total;
+            }
+            if (threadIdx.x == 0) {
+                const float raw = p[H::alpha + head] + bias[head];
+                const float softplus = fmaxf(raw, 0.0f) + log1pf(expf(-fabsf(raw)));
+                scalars[0] = expf(decay[head] * softplus);
+                scalars[1] = hc_sigmoid(p[H::beta + head]);
+            }
+        }
+        __syncthreads();
+        if (low) {
+            query[t] = values[0] / sqrtf(scalars[2] + 1e-6f) / sqrtf(128.0f);
+            keys[t] = values[1] / sqrtf(scalars[3] + 1e-6f);
+        }
+        __syncthreads();
+        const float factor = scalars[0], beta = scalars[1];
+        float prediction = 0;
+        #pragma unroll
+        for (unsigned key = 0; key < 64; ++key) prediction += (memory[key] * factor) * keys[first + key];
+        if (!low) high[t] = prediction;
+        __syncthreads();
+        if (low) high[t] = (values[2] - (prediction + high[t])) * beta;
+        __syncthreads();
+        const float correction = high[t];
+        float result = 0;
+        #pragma unroll
+        for (unsigned key = 0; key < 64; ++key) {
+            memory[key] = memory[key] * factor + keys[first + key] * correction;
+            result += memory[key] * query[first + key];
+        }
+        if (!low) sums[1][t] = result;
+        __syncthreads();
+        if (low) { result += sums[1][t]; sums[0][t] = result * result; }
+        __syncthreads();
+        float fold = 0;
+        if (low && t < 64) {
+            sums[0][t] += sums[0][t + 64];
+            fold = sums[0][t];
+        }
+        __syncthreads();
+        if (head_wave) {
+            float total = fold + sums[0][t + 32];
+            #pragma unroll
+            for (unsigned width = 16; width; width /= 2) total += __shfl_down(total, width, 32);
+            if (threadIdx.x == 0) scalars[4] = total;
+        }
+        __syncthreads();
+        const size_t index = head * 128 + t;
+        if (low && output) output[token * H::gate + index] = result / sqrtf(scalars[4] / 128.0f + 1e-6f) * norm[t] * hc_sigmoid(p[C + index]);
+    }
+#else
     __shared__ float query[128], keys[128], sums[128], high[128], scalars[2];
     for (size_t token = 0; token < tokens; ++token) {
         const float* p = projections + token * stride;
@@ -269,6 +367,7 @@ gdn_tokens_head(size_t head, const float* state_in, const float* history_in, flo
         if (low && output) output[token * H::gate + index] = result / sqrtf(sums[0] / 128.0f + 1e-6f) * norm[t] * hc_sigmoid(p[C + index]);
         __syncthreads();
     }
+#endif
     #pragma unroll
     for (unsigned key = 0; key < 64; ++key) state[(head * 128 + first + key) * 128 + t] = memory[key];
     if (low)
@@ -278,44 +377,57 @@ gdn_tokens_head(size_t head, const float* state_in, const float* history_in, flo
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) history[i * C + columns[c]] = window[c][i];
 }
-template<int P = 1>
+template<class H>
 __global__ void __launch_bounds__(gdn_threads)
 gdn_tokens(const float* state_in, const float* history_in, float* state, float* history,
            const float* coefficients, const float* bias, const float* decay, const float* norm,
            const float* projections, size_t stride, size_t tokens, float* snapshot, float* output) { SD_KERNEL_ACQUIRE;
-    gdn_tokens_head<P>(blockIdx.x, state_in, history_in, state, history, coefficients, bias, decay, norm, projections, stride, tokens,
+    gdn_tokens_head<H>(blockIdx.x, state_in, history_in, state, history, coefficients, bias, decay, norm, projections, stride, tokens,
                     snapshot, output);
 }
 
+// Where a single token's DeltaNet output sits in the input arena (gated_delta's steps == 1), and where the convolution history's
+// snapshot goes after it: fixed offsets for every model, Qwen3.8's room (its packed queries, keys, values and scalars, 4 x 48 heads
+// x 128 floats; then its 6144-value output), which every model's fit under.
+constexpr size_t gdn_one_output = 4 * 48 * 128, gdn_history_offset = gdn_one_output + 6144;
 // Keep every head's old convolution window immutable until all blocks have read
-// it. Reuse the input arena after the 6144-value projected output, so graphs keep
+// it. Reuse the input arena after the projected output, so graphs keep
 // fixed pointers and no allocation or floating-point operation is added.
 // (queue: false, the copy rides in an earlier launch, gdn_history_copy's)
+template<class M>
 const float* gdn_history_snapshot(Device& d, const float* history, size_t parts = 1, bool queue = true) {
-    constexpr size_t offset = 4 * 48 * 128 + 6144;
-    const size_t count = 4 * 10240 / parts;
+    static_assert(4 * QwenLayer<M>::values <= gdn_one_output && gdn_one_output + QwenLayer<M>::values <= gdn_history_offset,
+                  "the model's packed inputs and output fit under the snapshot");
+    constexpr size_t offset = gdn_history_offset;
+    const size_t count = 4 * QwenLayer<M>::channels / parts;
     if (offset + count > d.input_capacity) throw std::runtime_error("DeltaNet history scratch exceeds capacity");
     float* snapshot = d.input + offset;
     if (queue) check(hipMemcpyAsync(snapshot, history, count * sizeof(float), hipMemcpyDeviceToDevice, d.stream));
     return snapshot;
 }
 // gdn_history_snapshot's copy for a HyperConnection's launch to carry (HcCopy).
+template<class M>
 HcCopy gdn_history_copy(Device& d, const float* history, size_t parts) {
-    const float* snapshot = gdn_history_snapshot(d, history, parts, false);
-    return {reinterpret_cast<const float4*>(history), reinterpret_cast<float4*>(const_cast<float*>(snapshot)), uint32_t(4 * 10240 / parts / 4), 0};
+    const float* snapshot = gdn_history_snapshot<M>(d, history, parts, false);
+    return {reinterpret_cast<const float4*>(history), reinterpret_cast<float4*>(const_cast<float*>(snapshot)),
+            uint32_t(4 * QwenLayer<M>::channels / parts / 4), 0};
 }
 
+// A whole DeltaNet layer of a Qwen model (M): its projections (qkv, gate, beta, alpha), the recurrence and the output projection.
 // residual (one device-resident token): the output projection adds into the
 // decoder hidden state instead of writing `output`.
+template<class M>
 void gated_delta(Device& d, void* const* pointers, const int* kinds, void* conv, void* recurrent,
                  size_t steps, const float* input, float* output, bool device_io=false,
                  const GemvResidual& residual={}) {
+    using H = QwenLayer<M>;
+    constexpr size_t hidden = M::hidden;
     if (!pointers || !kinds || !input || (!output && !residual.hidden) || !steps || steps>512 || !d.half_input ||
         (residual.hidden && (steps!=1 || !device_io)) ||
-        steps*48*(3*128+2)>d.input_capacity || steps*16480>d.output_capacity)
+        steps*H::value*(3*128+2)>d.input_capacity || steps*H::projection>d.output_capacity)
         throw std::runtime_error("invalid Straydog fused DeltaNet workspace");
-    const size_t rows[9]={10240,6144,48,48,2560,10240,1,1,1};
-    const size_t cols[9]={2560,2560,2560,2560,6144,4,48,48,128};
+    const size_t rows[9]={H::channels,H::gate,H::value,H::value,hidden,H::channels,1,1,1};
+    const size_t cols[9]={hidden,hidden,hidden,hidden,H::values,4,H::value,H::value,128};
     Matrix matrices[9]{};
     for (size_t i=0;i<9;++i) {
         if (i>=5 && kinds[i]!=0) throw std::runtime_error("invalid DeltaNet vector type");
@@ -326,18 +438,18 @@ void gated_delta(Device& d, void* const* pointers, const int* kinds, void* conv,
         matrices[i]={static_cast<const uint8_t*>(pointers[i]),bytes,rows[i],cols[i],0,0,0,kinds[i]};
     }
     auto cs=d.allocations.find(conv), rs=d.allocations.find(recurrent);
-    if (cs==d.allocations.end() || cs->second!=4*10240*4 ||
-        rs==d.allocations.end() || rs->second!=48*128*128*4)
+    if (cs==d.allocations.end() || cs->second!=4*H::channels*4 ||
+        rs==d.allocations.end() || rs->second!=H::value*128*128*4)
         throw std::runtime_error("invalid DeltaNet state size");
     Matrix descriptors[5][max_batch]{};
     // Device-resident inputs are read in place; host inputs are staged once.
     const float* source=input;
-    if (!device_io) { upload(d,d.input,input,steps*2560*4); source=d.input; }
+    if (!device_io) { upload(d,d.input,input,steps*hidden*4); source=d.input; }
     float* result=device_io ? output : d.output;
     float* qkv=d.output;
-    float* gate=qkv+steps*10240;
-    float* beta=gate+steps*6144;
-    float* alpha=beta+steps*48;
+    float* gate=qkv+steps*H::channels;
+    float* beta=gate+steps*H::gate;
+    float* alpha=beta+steps*H::value;
     float* targets[4]={qkv,gate,beta,alpha};
     auto submit=[&]() {
     if (steps==1) {
@@ -352,22 +464,22 @@ void gated_delta(Device& d, void* const* pointers, const int* kinds, void* conv,
     }
     if (steps==1) {
         // The same kernel verifies speculative tokens, so both paths agree bitwise.
-        const float* history_in = gdn_history_snapshot(d, static_cast<float*>(conv));
-        gdn_tokens<<<48,gdn_threads,0,d.stream>>>(static_cast<float*>(recurrent),history_in,
+        const float* history_in = gdn_history_snapshot<M>(d, static_cast<float*>(conv));
+        gdn_tokens<H><<<unsigned(H::value),gdn_threads,0,d.stream>>>(static_cast<float*>(recurrent),history_in,
             static_cast<float*>(recurrent),static_cast<float*>(conv),static_cast<const float*>(pointers[5]),
             static_cast<const float*>(pointers[6]),static_cast<const float*>(pointers[7]),static_cast<const float*>(pointers[8]),
-            qkv,16480,1,nullptr,d.input+4*48*128);
+            qkv,H::projection,1,nullptr,d.input+gdn_one_output);
     } else {
-    gdn_conv<<<40,256,0,d.stream>>>(qkv,static_cast<float*>(conv),static_cast<const float*>(pointers[5]),steps);
-    gdn_normalize_qk<<<unsigned(steps*16),128,0,d.stream>>>(qkv,steps,d.input);
-    gdn_pack_values<<<unsigned((steps*6144+255)/256),256,0,d.stream>>>(qkv,beta,alpha,
+    gdn_conv<H><<<unsigned((H::channels+255)/256),256,0,d.stream>>>(qkv,static_cast<float*>(conv),static_cast<const float*>(pointers[5]),steps);
+    gdn_normalize_qk<H><<<unsigned(steps*H::key),128,0,d.stream>>>(qkv,steps,d.input);
+    gdn_pack_values<H><<<unsigned((steps*H::gate+255)/256),256,0,d.stream>>>(qkv,beta,alpha,
         static_cast<const float*>(pointers[6]),static_cast<const float*>(pointers[7]),steps,d.input);
     if (d.rdna4 && steps>1)
-        delta_split_sequence<<<delta_split_blocks(),delta_columns*8,0,d.stream>>>(static_cast<float*>(recurrent),steps,d.input,qkv);
-    else delta_register_sequence<<<48,128,0,d.stream>>>(static_cast<float*>(recurrent),48,steps,d.input,qkv);
-    gdn_post<<<unsigned(steps*48),128,0,d.stream>>>(qkv,gate,static_cast<const float*>(pointers[8]),d.input);
+        delta_split_sequence<H><<<delta_split_blocks<H>(),delta_columns*8,0,d.stream>>>(static_cast<float*>(recurrent),steps,d.input,qkv);
+    else delta_register_sequence<<<unsigned(H::value),128,0,d.stream>>>(static_cast<float*>(recurrent),H::value,steps,d.input,qkv);
+    gdn_post<<<unsigned(steps*H::value),128,0,d.stream>>>(qkv,gate,static_cast<const float*>(pointers[8]),d.input);
     }
-    const float* projected=steps==1 ? d.input+4*48*128 : d.input;
+    const float* projected=steps==1 ? d.input+gdn_one_output : d.input;
     if (residual.hidden) gemv(d,&matrices[4],1,projected,nullptr,1,0,0,residual);
     else hc_project(d,matrices[4],steps,projected,result,descriptors[4]);
     };
@@ -377,5 +489,5 @@ void gated_delta(Device& d, void* const* pointers, const int* kinds, void* conv,
         run_graph(d,"gdn",dependencies,11,1,submit);
     } else submit();
     check(hipGetLastError());
-    if (!device_io) download(d,output,d.output,steps*2560*4);
+    if (!device_io) download(d,output,d.output,steps*hidden*4);
 }

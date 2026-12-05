@@ -9,21 +9,25 @@
 //     sum w x = f * d_x * sum_halves c_h * sum g a,     |sum g a| <= 32 * 62 * 127 < 2^18,
 // an exact INT32 dot from mma.sync (m16n8k32; two m16n8k16 for a scale to every 16 values), turned into F32 once and scaled by
 // f * c_h * d_x into the F32 sum. The F32 sums go over the units in order, so a route's sums do not depend on what shares its tile.
-// The gate/up product SiLU(gate) * up leaves as INT8 per 32 values with its F32 scale (a route's row of 1280 bytes: 640 values, then 20
-// scales, where the FP16 row took the same bytes), which down reads as its activations.
+// The gate/up product SiLU(gate) * up leaves as INT8 per 32 values with its F32 scale (a route's row of 2 x ffn bytes: ffn values, then
+// ffn / 32 scales, where the FP16 row took the same bytes; Qwen3.8 1280: 640 values, then 20 scales), which down reads as its activations.
 #pragma once
 #if !defined(__HIPCC__)
 
-constexpr size_t moe_q8_row_bytes = 1280;   // a route's product row: 640 INT8 values, then its 20 F32 scales
+// A route's product row (bytes) of a Qwen model: its ffn INT8 values, then its ffn / 32 F32 scales, in the FP16 row's bytes.
+template<class Q> constexpr size_t moe_q8_row_bytes = 2 * Q::ffn;
+static_assert(moe_q8_row_bytes<Qwen38> == 1280, "Qwen3.8's INT8 product row");
 // The kinds the INT8 kernels decode: the IQ formats of resident_expert_q8.hpp, and IQ4_NL and IQ4_XS for down.
 __host__ __device__ constexpr bool moe_q8_gate_kind(int kind) { return kind == 16 || kind == 17 || kind == 18 || kind == 21 || kind == 22; }
 __host__ __device__ constexpr bool moe_q8_down_kind(int kind) { return moe_q8_gate_kind(kind) || kind == 20 || kind == 23 || kind == 42; }
 __host__ __device__ constexpr bool moe_q8_halves(int kind) { return kind == 17 || kind == 22; }   // a sub-scale to every 16 values
 
-// The token rows as INT8 units: row r's 2560 values at q + r * 2560, its 80 scales at s + r * 80. A warp a unit, a lane a value.
+// The token rows as INT8 units: row r's hidden values at q + r * hidden, its hidden / 32 scales at s + r * hidden / 32 (Qwen3.8 2560 and
+// 80). A warp a unit, a lane a value.
+template<class Q>
 __global__ void __launch_bounds__(256) moe_input_q8(size_t rows, const float* input, int8_t* q, float* s) {
     const size_t unit = size_t(blockIdx.x) * 8 + threadIdx.x / 32;
-    if (unit >= rows * 80) return;
+    if (unit >= rows * (Q::hidden / 32)) return;
     const unsigned lane = threadIdx.x % 32;
     const float v = input[unit * 32 + lane];
     float m = fabsf(v);
@@ -79,12 +83,14 @@ __device__ __forceinline__ void moe_q8_tables(uint8_t* grid, uint2* masks) {
 struct MoeQ8Source {
     const uint8_t* at;   // the row's first byte (native layout), or the matrix's (SoA)
     uint32_t rows;       // (SoA: the matrix's rows)
+    uint32_t units;      // (SoA: a row's units of 32 values)
     bool soa;
 };
 __device__ __forceinline__ MoeQ8Source moe_q8_source(const Matrix& m, uint32_t row) {
     MoeQ8Source s;
     s.soa = m.layout != 0;
     s.rows = uint32_t(m.rows);
+    s.units = uint32_t(m.cols / 32);
     s.at = s.soa ? m.data : m.data + size_t(row) * m.row_bytes;
     return s;
 }
@@ -124,8 +130,8 @@ __device__ __forceinline__ MoeQ8Raw<Kind> moe_q8_fetch(const MoeQ8Source& s, uin
     } else {
         if constexpr (Kind == 16 || Kind == 18 || Kind == 21 || Kind == 22) {
             if (s.soa) {
-                // (expert_soa_fields' places; an SoA matrix has 2560 columns, 80 units a row)
-                const size_t count = size_t(s.rows) * 80, index = size_t(unit / 4) * s.rows * 4 + size_t(row) * 4 + unit % 4;
+                // (expert_soa_fields' places; an SoA matrix has hidden columns, a unit to every 32: Qwen3.8 80 a row)
+                const size_t count = size_t(s.rows) * s.units, index = size_t(unit / 4) * s.rows * 4 + size_t(row) * 4 + unit % 4;
                 const uint32_t* fields = reinterpret_cast<const uint32_t*>(s.at);
                 r.h[1] = fields[index];
                 if constexpr (Kind == 16) {
@@ -321,8 +327,8 @@ __device__ __forceinline__ void moe_q8_copy4(void* dst, const void* src, const v
 
 // One block: 64 routed rows x 64 gate/up product columns (128 weight rows: 64 of gate, then the same 64 of up). Warp w takes rows
 // 16 (w / 2) and product columns 32 (w % 2): eight tiles, four of gate and four of up. `xq`, `xs`: moe_input_q8's rows; `product`: the
-// routes' INT8 product rows (moe_q8_row_bytes each).
-template<int Kind>
+// routes' INT8 product rows (moe_q8_row_bytes<Q> each). Q: the Qwen model.
+template<class Q, int Kind>
 __global__ void __launch_bounds__(256, 2) moe_gate_up_q8(const MoeGroup* groups, const MoeTile* tiles, const int32_t* positions, size_t steps,
                                                       const int8_t* xq, const float* xs, uint8_t* product, const unsigned* tile_count = nullptr) {
     if (tile_count && blockIdx.y >= *tile_count) return;
@@ -339,7 +345,7 @@ __global__ void __launch_bounds__(256, 2) moe_gate_up_q8(const MoeGroup* groups,
     size_t token = SIZE_MAX;
     if (tile.first + arow < count) {
         const size_t route = size_t(positions[first + tile.first + arow]);
-        token = route < steps * 10 ? route / 10 : route - steps * 10;
+        token = route < steps * Q::top_k ? route / Q::top_k : route - steps * Q::top_k;
     }
     const uint32_t wmrow = j0 + uint32_t(wrow % 64);
     const MoeQ8Source wsrc = moe_q8_source(group.weights[wrow / 64], wmrow);
@@ -347,8 +353,8 @@ __global__ void __launch_bounds__(256, 2) moe_gate_up_q8(const MoeGroup* groups,
     const bool rows = tile.first + size_t(wm) * 16 < count;
     __syncthreads();
     // (a step's activation chunk and its scale are copied in the step before, to the other stage; its weight unit is read then too)
-    const int8_t* xrow = token != SIZE_MAX ? xq + token * 2560 + achunk * 16 : nullptr;
-    const float* srow = token != SIZE_MAX && achunk < 2 ? xs + token * 80 + achunk : nullptr;
+    const int8_t* xrow = token != SIZE_MAX ? xq + token * Q::hidden + achunk * 16 : nullptr;
+    const float* srow = token != SIZE_MAX && achunk < 2 ? xs + token * (Q::hidden / 32) + achunk : nullptr;
     auto copy_x = [&](uint32_t k, int stage) {
         moe_copy16(lds.x[stage] + arow * moe_q8_stride + achunk * 16, xrow ? xrow + k * 32 : xq, xrow ? 16u : 0u);
         if (achunk < 2) moe_q8_copy4(&lds.xs[stage][arow][achunk], srow ? srow + k : nullptr, xs);
@@ -373,14 +379,16 @@ __global__ void __launch_bounds__(256, 2) moe_gate_up_q8(const MoeGroup* groups,
     raw = moe_q8_fetch<Kind>(wsrc, wmrow, 2 + wunit);
     moe_copy_wait();
     __syncthreads();
-    for (uint32_t k = 0; k < 2560 / 32; k += 2) {
+    constexpr uint32_t units = uint32_t(Q::hidden / 32);
+    static_assert(units % 2 == 0, "whole K steps of two units");
+    for (uint32_t k = 0; k < units; k += 2) {
         const int stage = (k / 2) % 2;
-        if (k + 2 < 2560 / 32) copy_x(k + 2, stage ^ 1);
+        if (k + 2 < units) copy_x(k + 2, stage ^ 1);
         // (tiles 0-3: gate's columns 32 wn to 32 wn + 31; tiles 4-7: up's, 64 weight rows on)
         if (rows) moe_q8_step<Kind>(lds, stage, wm * 16, wn * 32, 64 + wn * 32, sums);
-        if (k + 2 < 2560 / 32) {
+        if (k + 2 < units) {
             put_w(k + 2, stage ^ 1);
-            if (k + 4 < 2560 / 32) raw = moe_q8_fetch<Kind>(wsrc, wmrow, k + 4 + wunit);
+            if (k + 4 < units) raw = moe_q8_fetch<Kind>(wsrc, wmrow, k + 4 + wunit);
         }
         moe_copy_wait();
         __syncthreads();
@@ -408,7 +416,7 @@ __global__ void __launch_bounds__(256, 2) moe_gate_up_q8(const MoeGroup* groups,
         const size_t row = tile.first + size_t(wm) * 16 + g + 8 * r;
         if (row >= count) continue;
         const float d = m / 127.0f;
-        uint8_t* out = product + (first + row) * moe_q8_row_bytes;
+        uint8_t* out = product + (first + row) * moe_q8_row_bytes<Q>;
         const uint32_t col0 = j0 + uint32_t(wn) * 32;
         #pragma unroll
         for (int n = 0; n < 4; ++n) {
@@ -416,13 +424,13 @@ __global__ void __launch_bounds__(256, 2) moe_gate_up_q8(const MoeGroup* groups,
             const int q1 = d > 0.0f ? max(-127, min(127, __float2int_rn(v[r][2 * n + 1] / d))) : 0;
             *reinterpret_cast<uint16_t*>(out + col0 + 8 * n + 2 * t4) = uint16_t(uint8_t(q0) | (uint32_t(uint8_t(q1)) << 8));
         }
-        if (!t4) reinterpret_cast<float*>(out + 640)[col0 / 32] = d;
+        if (!t4) reinterpret_cast<float*>(out + Q::ffn)[col0 / 32] = d;
     }
 }
 
-// One block: 64 routed rows x 128 output columns (from 128 blockIdx.x) over the 640 product columns. Warp w takes rows 16 (w / 2) and
-// columns 64 (w % 2): eight tiles. The sums go to the routes' output rows as moe_down_mma's do.
-template<int Kind>
+// One block: 64 routed rows x 128 output columns (from 128 blockIdx.x) over the ffn product columns (Qwen3.8 640). Warp w takes rows 16
+// (w / 2) and columns 64 (w % 2): eight tiles. The sums go to the routes' output rows (hidden apart) as moe_down_mma's do.
+template<class Q, int Kind>
 __global__ void __launch_bounds__(256, 2) moe_down_q8(const MoeGroup* groups, const MoeTile* tiles, const int32_t* positions, const uint8_t* product,
                                                    float* outputs, const unsigned* tile_count = nullptr) {
     if (tile_count && blockIdx.y >= *tile_count) return;
@@ -437,14 +445,14 @@ __global__ void __launch_bounds__(256, 2) moe_down_q8(const MoeGroup* groups, co
     const int arow = t / 4, achunk = t % 4, wrow = t / 2, wunit = t % 2;
     const uint32_t wmrow = n0 + uint32_t(wrow);
     const MoeQ8Source wsrc = moe_q8_source(group.weights[2], wmrow);
-    const uint8_t* source = tile.first + arow < count ? product + (first + tile.first + arow) * moe_q8_row_bytes : nullptr;
+    const uint8_t* source = tile.first + arow < count ? product + (first + tile.first + arow) * moe_q8_row_bytes<Q> : nullptr;
     float sums[8][4] = {};
     const bool rows = tile.first + size_t(wm) * 16 < count;
     __syncthreads();
     auto copy_x = [&](uint32_t k, int stage) {
         moe_copy16(lds.x[stage] + arow * moe_q8_stride + achunk * 16, source ? source + k * 32 + achunk * 16 : product, source ? 16u : 0u);
         if (achunk < 2)
-            moe_q8_copy4(&lds.xs[stage][arow][achunk], source ? reinterpret_cast<const float*>(source + 640) + k + achunk : nullptr, product);
+            moe_q8_copy4(&lds.xs[stage][arow][achunk], source ? reinterpret_cast<const float*>(source + Q::ffn) + k + achunk : nullptr, product);
         moe_copy_commit();
     };
     MoeQ8Raw<Kind> raw = moe_q8_fetch<Kind>(wsrc, wmrow, wunit);
@@ -463,13 +471,15 @@ __global__ void __launch_bounds__(256, 2) moe_down_q8(const MoeGroup* groups, co
     raw = moe_q8_fetch<Kind>(wsrc, wmrow, 2 + wunit);
     moe_copy_wait();
     __syncthreads();
-    for (uint32_t k = 0; k < 640 / 32; k += 2) {
+    constexpr uint32_t units = uint32_t(Q::ffn / 32);
+    static_assert(units % 2 == 0, "whole K steps of two units");
+    for (uint32_t k = 0; k < units; k += 2) {
         const int stage = (k / 2) % 2;
-        if (k + 2 < 640 / 32) copy_x(k + 2, stage ^ 1);
+        if (k + 2 < units) copy_x(k + 2, stage ^ 1);
         if (rows) moe_q8_step<Kind>(lds, stage, wm * 16, wn * 64, wn * 64 + 32, sums);
-        if (k + 2 < 640 / 32) {
+        if (k + 2 < units) {
             put_w(k + 2, stage ^ 1);
-            if (k + 4 < 640 / 32) raw = moe_q8_fetch<Kind>(wsrc, wmrow, k + 4 + wunit);
+            if (k + 4 < units) raw = moe_q8_fetch<Kind>(wsrc, wmrow, k + 4 + wunit);
         }
         moe_copy_wait();
         __syncthreads();
@@ -480,7 +490,7 @@ __global__ void __launch_bounds__(256, 2) moe_down_q8(const MoeGroup* groups, co
     for (int r = 0; r < 2; ++r) {
         const size_t row = tile.first + size_t(wm) * 16 + g + 8 * r;
         if (row >= count) continue;
-        float* out = outputs + size_t(positions[first + row]) * 2560 + n0 + uint32_t(wn) * 64 + 2 * t4;
+        float* out = outputs + size_t(positions[first + row]) * Q::hidden + n0 + uint32_t(wn) * 64 + 2 * t4;
         #pragma unroll
         for (int n = 0; n < 8; ++n) *reinterpret_cast<float2*>(out + 8 * n) = make_float2(sums[n][2 * r], sums[n][2 * r + 1]);
     }

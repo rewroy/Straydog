@@ -74,10 +74,13 @@ void kv_prefetch(Device& d, void* state, size_t context, size_t base) {
     d.kv_prefetching=true;
     d.kv_stage_valid=base;
 }
+// The MTP layer of the device's Qwen model: past its last layer (Qwen3.8 48, Qwen4 40), full attention as every fourth layer is.
+inline size_t kv_mtp_layer(const Device& d) { return with_qwen_model(d.qwen_model, [](auto m) { return decltype(m)::layers; }); }
 // The first attention layer from `layer` on this device whose K/V is in host memory, prefetched for `base`.
 void kv_prefetch_from(Device& d, size_t layer, size_t base) {
-    for (;layer<=48;++layer) {
-        if (layer%4!=3 && layer!=48) continue;
+    const size_t mtp=kv_mtp_layer(d);
+    for (;layer<=mtp;++layer) {
+        if (layer%4!=3 && layer!=mtp) continue;
         auto plan=d.decoder.find(layer);
         if (plan==d.decoder.end()) continue;
         if (base<=plan->second.context) kv_prefetch(d,plan->second.states[0],plan->second.context,base);
@@ -173,9 +176,10 @@ size_t kv_union_count(Device& d, const uint32_t* count) {
 // The layer map is fully registered before decode. Preparing here, rather than
 // in qsa_decode_attend, also covers graphs reused after prefill or state restore.
 void kv_prepare_span(Device& d, size_t begin, size_t end, size_t base, size_t count=1) {
+    const size_t mtp=kv_mtp_layer(d);
     for (size_t layer=begin;layer<end;++layer) {
         auto plan=d.decoder.find(layer);
-        if (plan!=d.decoder.end() && (layer%4==3 || layer==48)) {
+        if (plan!=d.decoder.end() && (layer%4==3 || layer==mtp)) {
             if (base>plan->second.context || count>plan->second.context-base)
                 throw std::runtime_error("invalid Straydog K/V mirror position");
             kv_prepare_decode(d,plan->second.states[0],plan->second.context,base,count);

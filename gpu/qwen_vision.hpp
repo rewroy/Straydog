@@ -10,7 +10,8 @@
 
 constexpr size_t qwen_vision_width = 1152, qwen_vision_heads = 16, qwen_vision_dim = 72, qwen_vision_ffn = 4304;
 constexpr size_t qwen_vision_rope = qwen_vision_dim / 2;
-constexpr size_t qwen_vision_merged = qwen_vision_width * 4, qwen_vision_row = 2560;
+// (an image row the merger writes is the language model's hidden width: Qwen3.8 2560, Qwen4 2048)
+constexpr size_t qwen_vision_merged = qwen_vision_width * 4;
 constexpr float qwen_vision_eps = 1e-6f;
 
 // LayerNorm of each row of x (F32) with weight and bias, into FP16.
@@ -162,8 +163,10 @@ static void qwen_vision_block(Device& d, const sd_qwen_vision_layer& w, float* x
     check(hipGetLastError());
 }
 
+template<class M>
 static void qwen_vision_merge(Device& d, const float* x, const sd_qwen_vision_merger& w, size_t n, uint8_t* scratch, size_t scratch_bytes,
                               float* out) {
+    constexpr size_t qwen_vision_row = M::hidden;
     if (!d.blas) throw std::runtime_error("the vision encoder needs the device's GEMM handle");
     if (!n || n % 4) throw std::runtime_error("invalid Straydog Qwen vision patches");
     const size_t bytes = qwen_vision_merge_scratch(n), tokens = n / 4;
@@ -210,7 +213,10 @@ int sd_qwen_vision_merge(void* handle, const float* x, const sd_qwen_vision_merg
     try {
         auto& value = device(handle);
         if (!merger) throw std::runtime_error("no vision merger");
-        qwen_vision_merge(value, x, *merger, size_t(patches), static_cast<uint8_t*>(scratch), size_t(scratch_bytes), out);
+        // (image rows of the device's Qwen model, sd_qwen_model)
+        with_qwen_model(value.qwen_model, [&](auto model) {
+            qwen_vision_merge<decltype(model)>(value, x, *merger, size_t(patches), static_cast<uint8_t*>(scratch), size_t(scratch_bytes), out);
+        });
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }

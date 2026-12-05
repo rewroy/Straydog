@@ -415,13 +415,13 @@ __global__ void __launch_bounds__(256) qsa_iv_threshold(const float* queries, co
 
 // The selection of a row from its candidates (see the top of this file). `flags` holds a row's reason to be left to the exact
 // kernels at its index, and at 256 whether any is.
-template <int P = 1>
+template <class H>
 __global__ void __launch_bounds__(256) qsa_iv_select(const float* queries, const float* scores, const float2* stats, const float* copy, size_t pool,
                                                      size_t base, size_t steps, size_t selected, float* packed, const float* rowinfo,
                                                      const uint16_t* masks, unsigned words, unsigned* flags) {
     const size_t token = blockIdx.x, position = base + token, complete = (position + 1) / 4;
     const unsigned t = threadIdx.x, lane = t & 31;
-    const size_t index_start = steps * QwenHeads<P>::packed;
+    const size_t index_start = steps * H::packed;
     float* indices = packed + index_start + token * selected;
     if (complete <= 512) {
         for (size_t i = t; i <= position; i += 256) indices[i] = float(i);
@@ -597,7 +597,7 @@ __global__ void __launch_bounds__(256) qsa_iv_select(const float* queries, const
 // qsa_index_chunk's selection by intervals: the scores of the candidates go to `scores`, the rest to the attention scratch. The scratch
 // still holds the F32 copy and norms of the first `valid` blocks if the call before it (this layer's, of the same keys) left them there; the
 // call leaves `valid` at its own complete blocks.
-template <int P = 1>
+template <class H>
 void qsa_iv_chunk(Device& d, const float* queries, const float* blocks, size_t pool, size_t base, size_t steps, size_t selected,
                   float* scores, float* packed, size_t& valid) {
     float* scratch = d.attention_scores;
@@ -621,6 +621,6 @@ void qsa_iv_chunk(Device& d, const float* queries, const float* blocks, size_t p
     qsa_iv_threshold<<<unsigned(steps), 256, 0, d.stream>>>(queries, sample, sampled, stats, partial, parts, base, steps, info);
     qsa_iv_scan<qsa_iv_unit, false><<<dim3((tiles + qsa_iv_tiles_per_group - 1) / qsa_iv_tiles_per_group, groups), 32 * qsa_iv_waves, 0, d.stream>>>(
         queries, copy, pool, base, steps, info, scores, masks, words, sample, complete, tiles, qsa_iv_tiles_per_group);
-    qsa_iv_select<P><<<unsigned(steps), 256, 0, d.stream>>>(queries, scores, stats, copy, pool, base, steps, selected, packed, info, masks, words, flags);
+    qsa_iv_select<H><<<unsigned(steps), 256, 0, d.stream>>>(queries, scores, stats, copy, pool, base, steps, selected, packed, info, masks, words, flags);
 }
 #endif

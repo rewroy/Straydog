@@ -11,7 +11,7 @@ size_t gemv_unit(int kind, size_t& alignment) {
         case 12: case 13: alignment = 16; return 64;
         case 23: alignment = 8; return 64;
         case 11: case 14: alignment = 2; return 128;
-        case 8: case 20: case 16: case 17: case 18: case 19: case 21: case 22: case 29: alignment = 2; return 32;
+        case 6: case 8: case 20: case 16: case 17: case 18: case 19: case 21: case 22: case 29: alignment = 2; return 32;
     }
     alignment = 0; return 0;
 }
@@ -33,6 +33,11 @@ unsigned gemv_lanes(const Matrix& m, const float* input, size_t concurrent) {
     while (lanes < 32 && units > lanes * std::max<size_t>(768 / unit, 1)) lanes *= 2;
     while (lanes < 32 && m.rows * concurrent * lanes < 512 * 32) lanes *= 2;
     return lanes;
+}
+// A Qwen model's DeltaNet or attention output projection (hidden rows of the value or query width: Qwen3.8 2560 x 6144, Qwen4 2048 x
+// 4096), which gemv_decode_shared's kernels take with their input cached in LDS (gemv_shared_cols at most).
+inline bool gemv_output_projection(const Matrix& m) {
+    return (m.rows == Qwen38::hidden && m.cols == QwenLayer<Qwen38>::values) || (m.rows == Qwen4::hidden && m.cols == QwenLayer<Qwen4>::values);
 }
 size_t gemv_waves(const Matrix& m, unsigned lanes) {
     const size_t rows = lanes ? 32 / lanes : 1;
@@ -186,7 +191,7 @@ void gemv_launch(Device& d, const FixedGemv& list, unsigned blocks, bool uniform
     }
     if constexpr (V == 1) {
         const GemvItem& item = list.items[0];
-        if (uniform && list.count == 1 && item.matrix.rows == 2560 && item.matrix.cols == 6144) {
+        if (uniform && list.count == 1 && gemv_output_projection(item.matrix)) {
             const unsigned shared_blocks = unsigned((gemv_waves(item.matrix, item.lanes) + 3) / 4);
             #define SD_SHARED(format) case format: launch_gemv_decode_shared<format>(shared_blocks, d.stream, item.matrix, item.lanes, input, output, list.residual); return;
             switch (item.matrix.kind) {
@@ -201,7 +206,7 @@ void gemv_launch(Device& d, const FixedGemv& list, unsigned blocks, bool uniform
     if constexpr (V == 1) {
         const GemvItem& item = list.items[0];
         if (d.rdna4 && uniform && item.matrix.kind == 30 && gemv_shared_input_launch(d, list, input, output)) return;
-        if (d.rdna4 && uniform && list.count == 1 && item.matrix.rows == 2560 && item.matrix.cols == 6144) {
+        if (d.rdna4 && uniform && list.count == 1 && gemv_output_projection(item.matrix)) {
             const unsigned shared_blocks = unsigned((gemv_waves(item.matrix, item.lanes) + 7) / 8);
             // Other packed formats lost in alternating RDNA4 measurements.
             #define SD_RDNA4_SHARED(format) case format: launch_gemv_decode_shared_rdna4<format>(shared_blocks, d.stream, item.matrix, item.lanes, input, output, list.residual); return;
@@ -256,8 +261,8 @@ bool gemv_linked_launch(Device& d, const Matrix& matrix, const float* input, flo
     size_t alignment = 0;
     if (lanes == 2 && min_lanes > 2 && matrix.cols / gemv_unit(matrix.kind, alignment) >= 32) lanes = std::min(32u, min_lanes);
     lanes = gemv_q8_lanes(d, matrix, lanes);
-    // (BF16 rows may read their input from shared memory, and 2560 x 6144 has kernels of its own)
-    if (!lanes || matrix.kind == 30 || (matrix.rows == 2560 && matrix.cols == 6144)) return false;
+    // (BF16 rows may read their input from shared memory, and a Qwen output projection has kernels of its own)
+    if (!lanes || matrix.kind == 30 || gemv_output_projection(matrix)) return false;
     FixedGemv list{};
     list.items[0] = {matrix, 0, lanes};
     list.count = 1;
@@ -284,7 +289,7 @@ void gemv(Device& d, const Matrix* matrices, size_t count, const float* input, f
     if (!count || count > gemv_fixed_items || !vectors || vectors > size_t(gemv_wide_vectors) ||
         (vectors > 1 && (input_stride % 4 || !input_stride || (!output_stride && !residual.hidden) ||
                          input_stride > UINT32_MAX || output_stride > UINT32_MAX)) ||
-        (residual.hidden && (count != 1 || matrices[0].rows != 2560 || !residual.mix)))
+        (residual.hidden && (count != 1 || (matrices[0].rows != Qwen38::hidden && matrices[0].rows != Qwen4::hidden) || !residual.mix)))
         throw std::runtime_error("invalid Straydog GEMV launch");
     FixedGemv list{};
     size_t waves = 0;

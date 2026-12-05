@@ -221,6 +221,27 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_test_expert_expand(
+        handle: *mut ::std::os::raw::c_void,
+        weights: *const ::std::os::raw::c_void,
+        kind: ::std::os::raw::c_int,
+        rows: u64,
+        cols: u64,
+        output: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_test_qsa_select(
+        handle: *mut ::std::os::raw::c_void,
+        scores: *const f32,
+        pool: u64,
+        steps: u64,
+        base: u64,
+        reference: *mut f32,
+        two_pass: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_test_fail_streamed(count: u64) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
@@ -2022,6 +2043,13 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_qwen_model(
+        handle: *mut ::std::os::raw::c_void,
+        sizes: *const u64,
+        count: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_qwen_parts(handle: *mut ::std::os::raw::c_void, parts: u64) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
@@ -2267,6 +2295,7 @@ unsafe extern "C" {
         best: *mut f32,
         layer: u64,
         rows: *mut f32,
+        peer_hc: *const *mut ::std::os::raw::c_void,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
@@ -2400,6 +2429,7 @@ unsafe extern "C" {
         confidence: *mut f32,
         top: u64,
         best: *mut f32,
+        peer_hc: *const *mut ::std::os::raw::c_void,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
@@ -3109,6 +3139,14 @@ unsafe extern "C" {
     pub fn sd_dflash2_create(
         handle: *mut ::std::os::raw::c_void,
         weights: *const sd_dflash2_weights,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_dflash2_create_part(
+        handle: *mut ::std::os::raw::c_void,
+        weights: *const sd_dflash2_weights,
+        parts: u64,
+        part: u64,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {

@@ -350,6 +350,42 @@ void decode_q2_k(const uint8_t* b, float* out) {
         for (int l = 0; l < 16; ++l) out[16 * g + l] = dl * float((codes[l] >> (2 * ((g / 2) % 4))) & 3) - ml;
     }
 }
+// Q4_K (144 bytes) and Q5_K (176): d, dmin, 12 bytes of six-bit scales and minimums (the reference's get_scale_min_k4), Q5_K's 32 bytes
+// of fifth bits, then 128 bytes of nibbles: group g of 32 values takes the low (even g) or high nibbles of bytes 32 * (g / 2) .., and
+// bit g of each fifth-bit byte. A value is d * scale * code - dmin * minimum, as gemv_common.hpp's GemvK45 reads the same block.
+template<bool fifth>
+void decode_k45(const uint8_t* b, float* out) {
+    const float d = half_at(b), minimum = half_at(b + 2);
+    const uint8_t* scales = b + 4;
+    const uint8_t* codes = b + (fifth ? 48 : 16);
+    for (int g = 0; g < 8; ++g) {
+        const unsigned scale = g < 4 ? scales[g] & 63 : (scales[g + 4] & 15) | ((scales[g - 4] >> 6) << 4);
+        const unsigned low = g < 4 ? scales[g + 4] & 63 : (scales[g + 4] >> 4) | ((scales[g] >> 6) << 4);
+        const float dl = d * float(scale), ml = minimum * float(low);
+        for (int l = 0; l < 32; ++l) {
+            unsigned code = (codes[32 * (g / 2) + l] >> (4 * (g % 2))) & 15;
+            if (fifth) code |= ((b[16 + l] >> g) & 1) << 4;
+            out[32 * g + l] = dl * float(code) - ml;
+        }
+    }
+}
+void decode_q4_k(const uint8_t* b, float* out) { decode_k45<false>(b, out); }
+void decode_q5_k(const uint8_t* b, float* out) { decode_k45<true>(b, out); }
+// Q6_K (210 bytes): ql[128] qh[64] scales[16] (signed) d: sixteen groups of 16 six-bit values minus 32. In each 128-value half, quarter j
+// takes nibble j / 2 of ql bytes 32 * (j % 2) .. and two bits of qh at shift 2j, as GemvFormat<14> reads it.
+void decode_q6_k(const uint8_t* b, float* out) {
+    const float d = half_at(b + 208);
+    for (int g = 0; g < 16; ++g) {
+        const int half = g / 8, quarter = (g / 2) % 4, side = g % 2;
+        const float scale = float(int8_t(b[192 + g]));
+        const uint8_t* low = b + 64 * half + 32 * (quarter % 2) + 16 * side;
+        const uint8_t* high = b + 128 + 32 * half + 16 * side;
+        for (int l = 0; l < 16; ++l) {
+            const int code = int(((low[l] >> (4 * (quarter / 2))) & 15) | (((high[l] >> (2 * quarter)) & 3) << 4));
+            out[16 * g + l] = d * scale * float(code - 32);
+        }
+    }
+}
 // MXFP4 (17 bytes): an E8M0 exponent, then 16 bytes of E2M1 codes (low nibbles values 0-15).
 void decode_mxfp4(const uint8_t* b, float* out) {
     const float scale = e8m0_half(b[0]);
@@ -568,6 +604,10 @@ CpuFormat cpu_format(int kind) {
         case 10: return {256, 84, decode_q2_k, decode_q2_k, SD_ROWS(10)};
         case 39: return {32, 17, decode_mxfp4, decode_mxfp4, SD_ROWS(39)};
         case 6: return {32, 22, decode_q5_0, decode_q5_0, SD_ROWS(6)};
+        // The K-quants (Qwen4's UD-Q4_K_XL experts): the same decoder at every width.
+        case 12: return {256, 144, decode_q4_k, decode_q4_k, SD_ROWS(12)};
+        case 13: return {256, 176, decode_q5_k, decode_q5_k, SD_ROWS(13)};
+        case 14: return {256, 210, decode_q6_k, decode_q6_k, SD_ROWS(14)};
     }
     #undef SD_WIDE
     #undef SD_ROWS

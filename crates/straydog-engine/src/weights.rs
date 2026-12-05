@@ -24,10 +24,9 @@ use crate::bundle::{self, Asset};
 use crate::digest::{self, CHUNK_BYTES};
 use crate::formats;
 use crate::rows::{ReadPool, RowTable};
+use crate::shape::Shape;
 use crate::verity;
 
-pub const CONTEXT_LIMIT: usize = 262144;
-const TENSOR_COUNT: usize = 1224;
 const SNAPSHOT_BYTES: u64 = 16 << 20;
 const RESOURCE_LIMIT: u64 = 32 << 20;
 /// Rows gathered by several threads: uncached rows of the 28.8 GB PLE table are random reads.
@@ -38,7 +37,8 @@ const CACHED_BATCH: usize = 8;
 const CACHED_ROWS: usize = 4096;
 /// Checked level-0 tree blocks kept per file.
 const TREE_CACHE_BYTES: usize = 32 << 20;
-/// The drafter's tensors (the pinned MTP layer).
+/// The drafter's tensors in Qwen3.8's MTP file (its MTP layer, pinned as a file of its own). A model whose GGUF holds its
+/// MTP layer has the same tensors by [`engine_name`] ([`drafter_tensors`]).
 pub const DRAFTER_TENSORS: [&str; 33] = [
     "mtp.embed_norm.weight", "mtp.fc_embedding.weight", "mtp.hidden_norm.weight", "mtp.fc_hidden.weight",
     "mtp.hc_out_norm.weight", "mtp.hc_out_down.weight", "mtp.hc_out_up.weight", "blk.48.attn_q.weight",
@@ -51,6 +51,57 @@ pub const DRAFTER_TENSORS: [&str; 33] = [
     "blk.48.hc_attn_up.weight", "blk.48.hc_attn_inject.weight", "blk.48.hc_ffn_norm.weight",
     "blk.48.hc_ffn_down.weight", "blk.48.hc_ffn_up.weight", "blk.48.hc_ffn_inject.weight",
 ];
+
+/// The MTP layer's input projection in a GGUF that holds the layer: `fc_embedding` and `fc_hidden` side by side, the
+/// embedding's columns first. The engine reads its two halves as [`DRAFTER_TENSORS`]' two projections ([`Weights::column_part`]).
+const NEXTN_INPUT: &str = "nextn.eh_proj.weight";
+
+/// A GGUF tensor that is two of the engine's side by side, their rows one after the other (llama.cpp writes the matrices that
+/// read the same input as one): the engine's two names and their rows, by the shape's widths. None for any other tensor.
+fn row_parts(shape: Shape, name: &str) -> Option<[(String, u64); 2]> {
+    let (prefix, suffix) = name.rsplit_once('.').and_then(|(rest, weight)| (weight == "weight").then_some(rest))?.rsplit_once('.')?;
+    let (first, second, rows) = match suffix {
+        "attn_qkv_gate" => ("attn_qkv", "attn_gate", [shape.delta_channels(), shape.delta_values()]),
+        "ssm_beta_alpha" => ("ssm_beta", "ssm_alpha", [shape.delta_value_heads; 2]),
+        "hc_attn_down_inject" => ("hc_attn_down", "hc_attn_inject", [shape.hc_rank, crate::shape::STREAMS]),
+        "hc_ffn_down_inject" => ("hc_ffn_down", "hc_ffn_inject", [shape.hc_rank, crate::shape::STREAMS]),
+        _ => return None,
+    };
+    Some([(format!("{prefix}.{first}.weight"), rows[0] as u64), (format!("{prefix}.{second}.weight"), rows[1] as u64)])
+}
+
+/// The engine's name of a GGUF tensor: the MTP layer's prologue, which a GGUF holding the layer names `blk.{layer}.nextn.*`,
+/// by [`DRAFTER_TENSORS`]' `mtp.*` names; any other tensor by its own.
+pub fn engine_name(shape: Shape, name: &str) -> String {
+    let Some(rest) = name.strip_prefix(&format!("blk.{}.nextn.", shape.mtp_layer())) else { return name.to_string() };
+    match rest {
+        "enorm.weight" => "mtp.embed_norm.weight",
+        "hnorm.weight" => "mtp.hidden_norm.weight",
+        "hc_head_norm.weight" => "mtp.hc_out_norm.weight",
+        "hc_head_down.weight" => "mtp.hc_out_down.weight",
+        "hc_head_up.weight" => "mtp.hc_out_up.weight",
+        _ => return name.to_string(),
+    }.to_string()
+}
+
+/// The MTP layer's tensors by the engine's names, when the model's GGUF holds it: [`DRAFTER_TENSORS`] at the shape's MTP
+/// layer, the input projection one tensor rather than two.
+pub fn drafter_tensors(shape: Shape) -> HashSet<String> {
+    let layer = format!("blk.{}.", shape.mtp_layer());
+    DRAFTER_TENSORS.iter()
+        .filter(|name| !matches!(**name, "mtp.fc_embedding.weight" | "mtp.fc_hidden.weight"))
+        .map(|name| name.replacen("blk.48.", &layer, 1))
+        .chain([format!("{layer}{NEXTN_INPUT}")])
+        .collect()
+}
+
+/// The tensors a model's GGUFs hold by the engine's names, its MTP layer's too when they hold it: the output head, the two
+/// embedding tables and HyperConnection's mix to the head, the PLE layer's six; each layer's MoE (8) and HyperConnections
+/// (8); a DeltaNet layer's 9, an attention layer's 10.
+fn tensor_count(shape: Shape, mtp: bool) -> usize {
+    let count = 6 + 6 + shape.layers * 16 + shape.delta_layers() * 9 + shape.attention_layers() * 10;
+    if mtp { count + drafter_tensors(shape).len() } else { count }
+}
 
 /// Authentication progress: (stage, bytes done, bytes in the stage).
 pub type Progress<'a> = &'a (dyn Fn(&str, u64, u64) + Sync);
@@ -71,16 +122,34 @@ impl Tensor {
     }
 
     /// GPU bytes when pinned: vectors and convolution weights are uploaded as F32.
-    fn device_bytes(&self, name: &str) -> u64 {
+    fn device_bytes(&self, name: &str, shape: Shape) -> u64 {
         if self.dims.len() == 1 || name.ends_with("ssm_conv1d.weight") {
             self.bytes.max(self.elements() * 4)
-        } else if (hc_quantized(name) || drafter_quantized(name) && matches!(self.kind, 0 | 1 | 30)) && self.elements().is_multiple_of(32) {
+        } else if (hc_quantized(name) || drafter_quantized(shape, name) && matches!(self.kind, 0 | 1 | 30)) && self.elements().is_multiple_of(32) {
             // (a HyperConnection's down and up projections and the drafter's dense ones go up as Q8_0: see Model::q8_projection)
             self.elements() / 32 * 34
         } else {
             self.bytes
         }
     }
+
+    /// Rows `first..first + count` of a matrix (the output dimension, GGUF's last), where they lie in its bytes.
+    fn rows(&self, first: u64, count: u64) -> Result<Tensor, String> {
+        let [cols, rows] = self.dims[..] else { return Err("Straydog row range of a tensor that is not a matrix".into()) };
+        if first + count > rows || self.bytes % rows != 0 {
+            return Err("Straydog row range beyond its tensor".into());
+        }
+        let row_bytes = self.bytes / rows;
+        Ok(Tensor { file: self.file, dims: vec![cols, count], kind: self.kind, offset: self.offset + first * row_bytes, bytes: count * row_bytes })
+    }
+}
+
+/// Columns of another tensor read as a matrix of their own ([`Weights::column_part`]): `count` columns from `first` of every row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnPart {
+    pub source: String,
+    pub first: u64,
+    pub count: u64,
 }
 
 /// A decoded vector (norm, bias, convolution): row-major with the GGUF dimensions reversed.
@@ -103,6 +172,8 @@ type EmbeddingCache = (HashMap<i64, Arc<Vec<f32>>>, VecDeque<i64>);
 pub struct Weights {
     pub root: PathBuf,
     pub bundle: bundle::Id,
+    /// The model's sizes, as its first GGUF declares them.
+    pub shape: Shape,
     /// The engram table read in the last shard's place, when it is one of the model's engram files ([`bundle::table_in`]).
     pub table: Option<bundle::Table>,
     pub quantization: String,
@@ -110,11 +181,13 @@ pub struct Weights {
     pub host_memory_bytes: u64,
     pub integer_arrays: BTreeMap<String, Vec<i64>>,
     pub resources: HashMap<String, Vec<u8>>,
-    /// Whether the pinned MTP drafter is authenticated and in use.
+    /// Whether the MTP drafter is authenticated and in use: Qwen3.8's pinned file, or the MTP layer the model's own GGUF holds.
     pub drafter: bool,
     /// Whether the Qwen3.8 DFlash2 block-diffusion drafter is authenticated and in use.
     pub dflash2: bool,
     drafter_names: HashSet<String>,
+    /// The drafter's file, when it is one of its own (the last): read only while the drafter is in use.
+    drafter_file: Option<usize>,
     /// Per file: its asset name, handle, mapping, pinned chunk digests and signature.
     assets: Vec<String>,
     files: Vec<File>,
@@ -125,6 +198,8 @@ pub struct Weights {
     chunk_digests: Vec<Vec<String>>,
     signatures: Vec<Signature>,
     tensors: HashMap<String, Tensor>,
+    /// Matrices that are columns of a tensor ([`Weights::column_part`]).
+    columns: HashMap<String, ColumnPart>,
     order: Vec<String>,
     /// Host copies of tensors made from their verified chunks (see `crate::load`).
     kept: HashMap<String, Vec<u8>>,
@@ -276,39 +351,8 @@ impl Weights {
         let root = absolute_directory(root)?;
         // (Unsloth's Qwen3.8: a more exact engram table there is read in place of the last shard, which holds the bundled one)
         let table = bundle::table_in(&root, id)?.filter(|(table, _)| !table.bundled);
-        let mut weights = Weights {
-            root: root.clone(),
-            bundle: id,
-            table: table.as_ref().map(|(table, _)| table.clone()),
-            quantization: id.quant.to_string(),
-            host_memory_bytes: if host_memory_bytes > 0 { host_memory_bytes } else { crate::host::host_memory_bytes() },
-            integer_arrays: BTreeMap::new(),
-            resources: HashMap::new(),
-            drafter: false,
-            dflash2: false,
-            drafter_names: HashSet::new(),
-            assets: Vec::new(),
-            files: Vec::new(),
-            paths: Vec::new(),
-            maps: Vec::new(),
-            chunk_digests: Vec::new(),
-            signatures: Vec::new(),
-            tensors: HashMap::new(),
-            order: Vec::new(),
-            kept: HashMap::new(),
-            authenticated: false,
-            row_tables: HashMap::new(),
-            verifiers: Vec::new(),
-            tree_current: Vec::new(),
-            stamps: Vec::new(),
-            vectors: Mutex::new(HashMap::new()),
-            bank_files: Mutex::new(HashMap::new()),
-            narrow: std::sync::OnceLock::new(),
-            embeddings: Mutex::new((HashMap::new(), VecDeque::new())),
-        };
-        for asset in &pins.resources {
-            weights.resources.insert(asset.name.clone(), read_resource(&root, asset)?);
-        }
+        let resources = pins.resources.iter().map(|asset| Ok((asset.name.clone(), read_resource(&root, asset)?)))
+            .collect::<Result<HashMap<_, _>, String>>()?;
         let mut files: Vec<Asset> = pins.shards.clone();
         let mut opened = match &table {
             Some((table, path)) => {
@@ -326,6 +370,7 @@ impl Weights {
             Some((_, path)) if index == shards - 1 => path.clone(),
             _ => root.join(&asset.name),
         }).collect();
+        // (a drafter of a file of its own: DFlash2's, or Qwen3.8's MTP layer; a model whose GGUF holds its MTP layer drafts with it)
         let mut drafter_asset: Option<(Asset, bool)> = None;
         if let Some(target) = drafter {
             let target = absolute_directory(target)?;
@@ -347,15 +392,15 @@ impl Weights {
                 opened.extend(open_pinned(dir, std::slice::from_ref(&asset), "drafter", progress)?);
                 paths.push(dflash_path);
                 drafter_asset = Some((asset, true));
-            } else {
+            } else if let Some(pin) = &pins.drafter {
                 let dir = if target.is_file() {
                     target.parent().ok_or_else(|| error("Straydog drafter path has no parent"))?.to_path_buf()
                 } else {
                     target
                 };
-                opened.extend(open_pinned(&dir, std::slice::from_ref(&pins.drafter), "drafter", progress)?);
-                paths.push(dir.join(&pins.drafter.name));
-                drafter_asset = Some((pins.drafter.clone(), false));
+                opened.extend(open_pinned(&dir, std::slice::from_ref(pin), "drafter", progress)?);
+                paths.push(dir.join(&pin.name));
+                drafter_asset = Some((pin.clone(), false));
             }
         }
         // Each header's chunk is read and hashed on a thread of its own.
@@ -369,6 +414,43 @@ impl Weights {
                 .collect();
             threads.into_iter().map(|thread| thread.join().unwrap()).collect()
         });
+        let shape = Shape::of(headers[0].as_ref().map_err(Clone::clone)?)?;
+        if shape.model != id.model {
+            return Err(format!("Straydog bundle {id} holds {}", shape.model));
+        }
+        let mut weights = Weights {
+            root: root.clone(),
+            bundle: id,
+            shape,
+            table: table.as_ref().map(|(table, _)| table.clone()),
+            quantization: id.quant.to_string(),
+            host_memory_bytes: if host_memory_bytes > 0 { host_memory_bytes } else { crate::host::host_memory_bytes() },
+            integer_arrays: BTreeMap::new(),
+            resources,
+            drafter: false,
+            dflash2: false,
+            drafter_names: HashSet::new(),
+            drafter_file: None,
+            assets: Vec::new(),
+            files: Vec::new(),
+            paths: Vec::new(),
+            maps: Vec::new(),
+            chunk_digests: Vec::new(),
+            signatures: Vec::new(),
+            tensors: HashMap::new(),
+            columns: HashMap::new(),
+            order: Vec::new(),
+            kept: HashMap::new(),
+            authenticated: false,
+            row_tables: HashMap::new(),
+            verifiers: Vec::new(),
+            tree_current: Vec::new(),
+            stamps: Vec::new(),
+            vectors: Mutex::new(HashMap::new()),
+            bank_files: Mutex::new(HashMap::new()),
+            narrow: std::sync::OnceLock::new(),
+            embeddings: Mutex::new((HashMap::new(), VecDeque::new())),
+        };
         for (index, (((file, pieces), header), asset)) in opened.into_iter().zip(headers).zip(assets).enumerate() {
             let header = header?;
             if index == shards {
@@ -389,15 +471,25 @@ impl Weights {
             if !architecture_ok {
                 return Err(error("Straydog architecture mismatch"));
             }
-            if index == 0 && header.declared_context != Some(CONTEXT_LIMIT as u64) {
+            if index == 0 && header.declared_context != Some(shape.declared as u64) {
                 return Err(error("Straydog model context declaration mismatch"));
             }
             weights.add_tensors(index, &header.tensors)?;
             weights.integer_arrays.extend(header.integer_arrays.clone());
             weights.map(&asset.name, &paths[index], file, pieces)?;
-            if index == shards - 1 && weights.tensors.len() != TENSOR_COUNT {
-                return Err(error("Straydog model tensor count mismatch"));
-            }
+        }
+        // (the MTP layer the GGUF holds: its tensors are the drafter's, drafting with it when a drafter is asked for)
+        let in_file = drafter_tensors(shape);
+        let mtp = in_file.iter().all(|name| weights.tensors.contains_key(name));
+        if mtp {
+            weights.drafter_names.extend(in_file);
+            weights.columns.insert("mtp.fc_embedding.weight".into(), ColumnPart { source: format!("blk.{}.{NEXTN_INPUT}", shape.mtp_layer()), first: 0, count: shape.hidden as u64 });
+            weights.columns.insert("mtp.fc_hidden.weight".into(), ColumnPart { source: format!("blk.{}.{NEXTN_INPUT}", shape.mtp_layer()), first: shape.hidden as u64, count: shape.hidden as u64 });
+            weights.drafter = drafter.is_some() && drafter_asset.is_none();
+        }
+        let drafted = weights.drafter_file.map_or(0, |file| weights.order.iter().filter(|name| weights.tensors[*name].file == file).count());
+        if weights.tensors.len() - drafted != tensor_count(shape, mtp) {
+            return Err(error("Straydog model tensor count mismatch"));
         }
         Ok(weights)
     }
@@ -508,19 +600,27 @@ impl Weights {
         crate::load::authenticate(self, &["token_embd.weight".to_string()], progress)
     }
 
+    /// A file's tensors by the engine's names: a GGUF tensor that is two of the engine's side by side ([`row_parts`]) as its two
+    /// row ranges, in place, and the MTP layer's prologue by [`engine_name`].
     fn add_tensors(&mut self, index: usize, tensors: &[straydog_gguf::TensorInfo]) -> Result<(), String> {
         for tensor in tensors {
-            if self.tensors.contains_key(&tensor.name) {
-                return Err(error("duplicate tensor across Straydog shards"));
+            let whole = Tensor { file: index, dims: tensor.dimensions.clone(), kind: tensor.quant_type, offset: tensor.offset, bytes: tensor.bytes };
+            let parts = match row_parts(self.shape, &tensor.name) {
+                Some([(first, rows), (second, more)]) => {
+                    if whole.dims.get(1) != Some(&(rows + more)) {
+                        return Err(format!("Straydog model geometry mismatch: {}", tensor.name));
+                    }
+                    vec![(first, whole.rows(0, rows)?), (second, whole.rows(rows, more)?)]
+                }
+                None => vec![(engine_name(self.shape, &tensor.name), whole)],
+            };
+            for (name, part) in parts {
+                if self.tensors.contains_key(&name) {
+                    return Err(error("duplicate tensor across Straydog shards"));
+                }
+                self.order.push(name.clone());
+                self.tensors.insert(name, part);
             }
-            self.order.push(tensor.name.clone());
-            self.tensors.insert(tensor.name.clone(), Tensor {
-                file: index,
-                dims: tensor.dimensions.clone(),
-                kind: tensor.quant_type,
-                offset: tensor.offset,
-                bytes: tensor.bytes,
-            });
         }
         Ok(())
     }
@@ -556,9 +656,10 @@ impl Weights {
         if names.iter().any(|name| self.tensors.contains_key(name)) {
             return Err(error("duplicate tensor across Straydog drafter and model"));
         }
+        self.drafter_file = Some(self.files.len());
         self.add_tensors(self.files.len(), &header.tensors)?;
         self.map(&pin.name, path, file, pieces)?;
-        self.drafter_names = names;
+        self.drafter_names.extend(names);
         if is_dflash2 {
             self.dflash2 = true;
         } else {
@@ -578,13 +679,19 @@ impl Weights {
         self.dflash2 = false;
     }
 
-    /// Decoder layers to place: the 48 model layers, and the MTP layer when drafting.
+    /// Decoder layers to place: the model's layers, and the MTP layer when drafting.
     pub fn layers(&self) -> std::ops::Range<usize> {
-        0..if self.drafter { 49 } else { 48 }
+        0..self.shape.layers + usize::from(self.drafter)
     }
 
     pub fn tensor(&self, name: &str) -> Result<&Tensor, String> {
         self.tensors.get(name).ok_or_else(|| format!("Straydog tensor missing: {name}"))
+    }
+
+    /// A matrix that is columns of another tensor (the MTP layer's two input projections, where the GGUF holds them side by
+    /// side as one), or None for a tensor of its own.
+    pub fn column_part(&self, name: &str) -> Option<&ColumnPart> {
+        self.columns.get(name)
     }
 
     /// The tensor's GGUF dimensions (input dimension first).
@@ -624,9 +731,12 @@ impl Weights {
         self.files.len()
     }
 
-    /// The files to read, in order: the shards, and the drafter's while it is in use.
+    /// The files to read, in order: the shards, and the drafter's file of its own while the drafter is in use.
     pub(crate) fn files_to_read(&self) -> Vec<(&str, &File, &[u8], &[String])> {
-        let count = if self.has_drafter() || self.drafter_names.is_empty() { self.files.len() } else { self.files.len() - 1 };
+        let count = match self.drafter_file {
+            Some(file) if !self.has_drafter() => file,
+            _ => self.files.len(),
+        };
         (0..count)
             .map(|index| (self.assets[index].as_str(), &self.files[index], &self.maps[index][..],
                           self.chunk_digests[index].as_slice()))
@@ -969,17 +1079,17 @@ impl Weights {
 
     /// GPU bytes of a tensor when pinned (Tensor::device_bytes), a narrowed router's as BF16.
     fn device_bytes(&self, name: &str, tensor: &Tensor) -> u64 {
-        if self.narrowed(name) { tensor.elements() * 2 } else { tensor.device_bytes(name) }
+        if self.narrowed(name) { tensor.elements() * 2 } else { tensor.device_bytes(name, self.shape) }
     }
 
     /// GPU bytes of each decoder layer and of the rest placed with the last layer (head,
     /// MTP). Under expert parallelism the routed experts are split wherever the layer
     /// boundary falls, so only the rest is balanced.
     pub fn placement_bytes(&self, expert_parallel: bool) -> (Vec<u64>, u64) {
-        let (mut layers, mut tail) = (vec![0u64; 48], 0u64);
+        let (mut layers, mut tail) = (vec![0u64; self.shape.layers], 0u64);
         for (name, tensor) in self.device_tensors() {
             let layer = layer_of(name);
-            if expert_parallel && layer < 48 && name.ends_with("_exps.weight") {
+            if expert_parallel && layer < self.shape.layers && name.ends_with("_exps.weight") {
                 continue;
             }
             match layers.get_mut(layer) {
@@ -1033,20 +1143,21 @@ pub fn hc_quantized(name: &str) -> bool {
 /// Whether a tensor is one of the MTP drafter's dense projections but its router, uploaded quantized to Q8_0 when it is
 /// a float matrix: a draft step reads them all for one row (BF16, they were a fifth of a step), and only the drafts
 /// depend on them.
-pub fn drafter_quantized(name: &str) -> bool {
+pub fn drafter_quantized(shape: Shape, name: &str) -> bool {
     matches!(name, "mtp.fc_embedding.weight" | "mtp.fc_hidden.weight")
-        || name.strip_prefix("blk.48.").is_some_and(|rest| {
+        || name.strip_prefix(&format!("blk.{}.", shape.mtp_layer())).is_some_and(|rest| {
             matches!(rest, "attn_q.weight" | "attn_k.weight" | "attn_v.weight" | "attn_output.weight" | "indexer.q_proj.weight"
                      | "indexer.k_proj.weight" | "ffn_gate_shexp.weight" | "ffn_up_shexp.weight" | "ffn_down_shexp.weight")
         })
 }
 
-/// The decoder layer a tensor belongs to; 48 for the rest (head, embeddings, MTP).
+/// The layer a tensor belongs to; `usize::MAX` for the rest (head, embeddings, the MTP prologue's `mtp.*`), which are placed
+/// with the last layer.
 pub fn layer_of(name: &str) -> usize {
     name.strip_prefix("blk.")
         .and_then(|rest| rest.split('.').next())
         .and_then(|layer| layer.parse().ok())
-        .unwrap_or(48)
+        .unwrap_or(usize::MAX)
 }
 
 /// The PLE n-gram rows of `tokens` after `history`: 16 heads of bigram (8) and trigram (8)

@@ -5,11 +5,18 @@
 __host__ __device__ constexpr size_t expert_q8_row_words(size_t cols) { return cols / 4 + cols / 32; }
 constexpr unsigned expert_q8_rows_most = 8, expert_q8_share = 4;
 // The device's scratch (bytes): the masks of eight sign bits, the masks of seven stored ones, a (row, route)'s entry of twelve words (how
-// many rows it evaluates, 0 for none; the rows, each row * 10 + route, itself the first; bit 0 and 1 set where its gate and up are in the
-// SoA layout; its gate's and its up's weights), then each row's activations (INT8 words, then a scale to every 32).
+// many rows it evaluates, 0 for none; the rows, each row * top_k + route, itself the first; bit 0 and 1 set where its gate and up are in the
+// SoA layout; its gate's and its up's weights), then each row's activations (INT8 words, then a scale to every 32). Room for the most routes
+// a row has of any model (Qwen3.8's ten) and the widest rows (expert_q8_scratch_cols).
 constexpr size_t expert_q8_masks8_at = 0, expert_q8_masks7_at = 2048, expert_q8_entries_at = 3072, expert_q8_entry_words = 12,
-                 expert_q8_rows_at = expert_q8_entries_at + expert_q8_rows_most * 10 * expert_q8_entry_words * 4;
-__host__ __device__ constexpr size_t expert_q8_scratch_bytes(size_t cols) { return expert_q8_rows_at + expert_q8_rows_most * expert_q8_row_words(cols) * 4; }
+                 expert_q8_rows_at = expert_q8_entries_at + expert_q8_rows_most * Qwen38::top_k * expert_q8_entry_words * 4;
+// After the rows, each row's F32 sum of every 32 of its values (resident_route's, for the K-quants' minimums: resident_expert_pairs_kq8), at
+// expert_q8_sums_words from the rows' start, a row's (cols / 32) floats apart.
+constexpr size_t expert_q8_scratch_cols = Qwen38::hidden;
+__host__ __device__ constexpr size_t expert_q8_sums_words() { return expert_q8_rows_most * expert_q8_row_words(expert_q8_scratch_cols); }
+__host__ __device__ constexpr size_t expert_q8_scratch_bytes(size_t cols) {
+    return expert_q8_rows_at + expert_q8_rows_most * expert_q8_row_words(cols) * 4 + expert_q8_rows_most * (cols / 32) * 4;
+}
 // Whether a pass's routed gate and up take the kernels above: STRAYDOG_EXPERT_Q8=1; 2, with every (row, route) reading its expert itself
 // (the sums a row has are the same either way: the measurement of what the sharing saves, and the check that it changes nothing).
 inline int expert_q8_forced = -1;   // (the benchmark's: a level whatever the environment says)
@@ -35,13 +42,11 @@ inline void expert_q8_read_environment() {
 }
 // The device's scratch: made with the device (a launch may be recorded into a graph, where nothing can be allocated), for rows of
 // expert_q8_scratch_cols values at the most.
-constexpr size_t expert_q8_scratch_cols = 2560;
 inline void expert_q8_scratch_make(Device& d, bool always = false) {
     expert_q8_read_environment();
 #if defined(__HIPCC__)
-    // (a HIP build takes these kernels only when asked, or for the benchmark: otherwise nothing is allocated and the device is as it was
-    // without them)
-    if (!always && !expert_q8_asked) return;
+    // On RDNA4, resident_route pre-quantizes decode inputs into d.expert_q8_scratch (29 KiB) for zero-LDS pairs_q8.
+    if (!always && !expert_q8_asked && !d.rdna4) return;
 #else
     (void)always;
 #endif

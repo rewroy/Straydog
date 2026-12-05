@@ -26,7 +26,7 @@ fn open(root: &Path, drafter: &Path) -> (Model, Text) {
     let devices: Vec<usize> = std::env::var("STRAYDOG_CHUNKED_DEVICES").unwrap_or_else(|_| "0,1".into()).split(',').map(|d| d.parse().unwrap()).collect();
     let gib: f64 = std::env::var("STRAYDOG_CHUNKED_VRAM").map_or(30.0, |v| v.parse().unwrap());
     let budget = (gib * (1u64 << 30) as f64) as u64;
-    let mut group = Group::new(&devices, &vec![budget; devices.len()], SplitMode::Experts).unwrap();
+    let mut group = Group::new(&devices, &vec![budget; devices.len()], SplitMode::Experts, straydog_engine::shape::QWEN38).unwrap();
     group.configure_gemm(2, true).unwrap();
     let quant = std::env::var("STRAYDOG_CHUNKED_QUANT").unwrap_or_else(|_| "UD-IQ3_XXS".into());
     let id = straydog_engine::bundle::Id::find(Some(straydog_engine::bundle::MODEL), None, &quant).unwrap();

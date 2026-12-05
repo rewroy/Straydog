@@ -29,7 +29,7 @@ const IM_END: u32 = 248046;
 /// A model of the bundle, placed in 5.5 GiB with the K/V in host memory, and the prompt: a system block of over 2100 tokens, then a short user turn.
 fn open(root: &std::ffi::OsStr, drafter: Option<&std::ffi::OsStr>) -> (Model, Vec<u32>) {
     let budget = (5.5 * (1u64 << 30) as f64) as u64;
-    let mut group = Group::new(&[0], &[budget], SplitMode::Experts).unwrap();
+    let mut group = Group::new(&[0], &[budget], SplitMode::Experts, straydog_engine::shape::QWEN38).unwrap();
     group.configure_gemm(2, true).unwrap();
     let bundle = straydog_engine::bundle::Id::find(Some(straydog_engine::bundle::MODEL), None, "UD-IQ1_S").unwrap();
     let drafter = drafter.map(PathBuf::from);

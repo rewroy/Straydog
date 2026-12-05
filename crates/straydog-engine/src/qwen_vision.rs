@@ -44,8 +44,6 @@ const HEAD: usize = HIDDEN / HEADS;
 const QKV: usize = 3 * HIDDEN;
 const FFN: usize = 4304;
 const MERGED: usize = HIDDEN * MERGE * MERGE;
-/// The text model's width: a merged token's row.
-pub const ROW: usize = 2560;
 const DEPTH: usize = 27;
 const PATCH_VALUES: usize = 3 * PATCH * PATCH;
 /// The position table's side (2304 rows).
@@ -137,7 +135,7 @@ pub struct ImageSpan {
     pub start: usize,
     /// Its merged tokens' grid (height, width).
     pub grid: (usize, usize),
-    /// Its rows, [`ROW`] values each, in reading order.
+    /// Its rows, the text model's width ([`Encoder::row`]) of values each, in reading order.
     pub rows: Arc<Vec<f32>>,
 }
 
@@ -200,6 +198,8 @@ struct BlockPlaces {
 
 #[derive(Debug, Clone)]
 struct Layout {
+    /// The text model's width: a merged token's row (the projector's `projection_dim`: Qwen3.8's 2560, Qwen4's 2048).
+    row: usize,
     patch: [Place; 2],
     patch_bias: Place,
     positions: Place,
@@ -220,11 +220,15 @@ fn layout(header: &straydog_gguf::ModelHeader) -> Result<Layout, String> {
     }
     for (key, value) in [("clip.vision.patch_size", PATCH), ("clip.vision.embedding_length", HIDDEN), ("clip.vision.block_count", DEPTH),
                          ("clip.vision.attention.head_count", HEADS), ("clip.vision.feed_forward_length", FFN),
-                         ("clip.vision.projection_dim", ROW), ("clip.vision.spatial_merge_size", MERGE)] {
+                         ("clip.vision.spatial_merge_size", MERGE)] {
         if number(key) != Some(value as i64) {
             return Err(format!("its {key} is not {value}"));
         }
     }
+    // (the same tower before the text models' widths: one of the models the engine runs)
+    let row = number("clip.vision.projection_dim").and_then(|row| usize::try_from(row).ok())
+        .filter(|row| crate::shape::SHAPES.iter().any(|shape| shape.hidden == *row))
+        .ok_or("its clip.vision.projection_dim is no text model's width")?;
     let find = |name: &str, dims: &[u64], kind: u32| -> Result<Place, String> {
         let tensor = header.tensors.iter().find(|tensor| tensor.name == name).ok_or_else(|| format!("it has no tensor {name}"))?;
         if tensor.dimensions != dims || tensor.quant_type != kind {
@@ -236,7 +240,7 @@ fn layout(header: &straydog_gguf::ModelHeader) -> Result<Layout, String> {
         }
         Ok(Place { offset: tensor.offset as usize, bytes: tensor.bytes as usize })
     };
-    let (hidden, qkv, ffn, merged, row) = (HIDDEN as u64, QKV as u64, FFN as u64, MERGED as u64, ROW as u64);
+    let (hidden, qkv, ffn, merged) = (HIDDEN as u64, QKV as u64, FFN as u64, MERGED as u64);
     let matrix = |name: &str, cols: u64, rows: u64| -> Result<(Place, Place), String> {
         Ok((find(&format!("{name}.weight"), &[cols, rows], BF16_KIND)?, find(&format!("{name}.bias"), &[rows], F32_KIND)?))
     };
@@ -257,13 +261,14 @@ fn layout(header: &straydog_gguf::ModelHeader) -> Result<Layout, String> {
     }
     let patch_dims = [PATCH as u64, PATCH as u64, 3, hidden];
     Ok(Layout {
+        row,
         patch: [find("v.patch_embd.weight", &patch_dims, F32_KIND)?, find("v.patch_embd.weight.1", &patch_dims, F32_KIND)?],
         patch_bias: find("v.patch_embd.bias", &[hidden], F32_KIND)?,
         positions: find("v.position_embd.weight", &[hidden, (GRID * GRID) as u64], F32_KIND)?,
         blocks,
         post_norm: norm("v.post_ln")?,
         merge_up: matrix("mm.0", merged, merged)?,
-        merge_down: matrix("mm.2", merged, row)?,
+        merge_down: matrix("mm.2", merged, row as u64)?,
     })
 }
 
@@ -285,6 +290,11 @@ pub struct Encoder {
 }
 
 impl Encoder {
+    /// The text model's width the projector writes a merged token's row in.
+    pub fn row(&self) -> usize {
+        self.layout.row
+    }
+
     /// Open the projector at `path`, authenticated against its pin: every byte is hashed through the page cache, so
     /// nothing stays in this process. Err says what is wrong with the file.
     pub fn open(path: &Path, pin: &Asset) -> Result<Encoder, String> {
@@ -304,7 +314,7 @@ impl Encoder {
         Ok(Encoder { path: path.to_path_buf(), file, signature: before, layout, threads })
     }
 
-    /// An image's rows, [`ROW`] values each, in reading order; None when `cancelled` said so between blocks.
+    /// An image's rows, [`Encoder::row`] values each, in reading order; None when `cancelled` said so between blocks.
     pub fn encode(&self, image: &Prepared, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Option<Vec<f32>>, String> {
         let shown = self.path.display();
         if signature(&self.file).map_err(|exc| format!("{shown}: {exc}"))? != self.signature {
@@ -353,7 +363,7 @@ impl Encoder {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(self.threads).build().map_err(|exc| exc.to_string())?;
         let tower = Tower::new(&map, &self.layout)?;
         let counts: Vec<usize> = images.iter().map(|image| image.rows * image.columns).collect();
-        let places = DevicePlaces::new(&counts)?;
+        let places = DevicePlaces::new(&counts, self.layout.row)?;
         let total = places.total;
         let started = std::time::Instant::now();
         let let_go = gpu.make_room(total)?;
@@ -410,7 +420,10 @@ struct ImagePlaces {
 
 /// A block's products in the order they lie on the device, as (rows, columns); then the merger's.
 const BLOCK_PRODUCTS: [(usize, usize); 4] = [(QKV, HIDDEN), (HIDDEN, HIDDEN), (FFN, HIDDEN), (HIDDEN, FFN)];
-const MERGER_PRODUCTS: [(usize, usize); 2] = [(MERGED, MERGED), (ROW, MERGED)];
+/// The merger's products for a text model of `row` values a token.
+fn merger_products(row: usize) -> [(usize, usize); 2] {
+    [(MERGED, MERGED), (row, MERGED)]
+}
 
 fn aligned(bytes: usize) -> u64 {
     (bytes as u64).next_multiple_of(256)
@@ -428,7 +441,7 @@ fn product_offsets(products: &[(usize, usize)]) -> (Vec<u64>, u64) {
 }
 
 impl DevicePlaces {
-    fn new(counts: &[usize]) -> Result<DevicePlaces, String> {
+    fn new(counts: &[usize], row: usize) -> Result<DevicePlaces, String> {
         let mut at = 0u64;
         let mut images = Vec::with_capacity(counts.len());
         let mut scratch_bytes = 0u64;
@@ -444,12 +457,12 @@ impl DevicePlaces {
             images.push(ImagePlaces { count, rows, cosines, sines });
         }
         let most = counts.iter().copied().max().unwrap_or(0);
-        let weights_bytes = product_offsets(&BLOCK_PRODUCTS).1.max(product_offsets(&MERGER_PRODUCTS).1);
-        let vectors_bytes = aligned(BLOCK_VECTORS * 4).max(aligned(MERGER_VECTORS * 4));
+        let weights_bytes = product_offsets(&BLOCK_PRODUCTS).1.max(product_offsets(&merger_products(row)).1);
+        let vectors_bytes = aligned(BLOCK_VECTORS * 4).max(aligned(merger_vectors(row) * 4));
         let weights = at;
         let vectors = weights + weights_bytes;
         let out = vectors + vectors_bytes;
-        let scratch = out + aligned(most / (MERGE * MERGE) * ROW * 4);
+        let scratch = out + aligned(most / (MERGE * MERGE) * row * 4);
         Ok(DevicePlaces { images, weights, vectors, out, scratch, scratch_bytes, total: scratch + scratch_bytes })
     }
 }
@@ -457,8 +470,10 @@ impl DevicePlaces {
 /// A block's vectors as they lie on the device: norm1's weight and bias, the biases of qkv and out, norm2's weight and bias, the biases of up
 /// and down.
 const BLOCK_VECTORS: usize = 2 * HIDDEN + QKV + HIDDEN + 2 * HIDDEN + FFN + HIDDEN;
-/// The merger's: the post norm's weight and bias, mm.0's bias, mm.2's.
-const MERGER_VECTORS: usize = 2 * HIDDEN + MERGED + ROW;
+/// The merger's: the post norm's weight and bias, mm.0's bias, mm.2's (`row` values).
+fn merger_vectors(row: usize) -> usize {
+    2 * HIDDEN + MERGED + row
+}
 
 /// The products' BF16 values at their places, made FP16 there, and the vectors after them; the device addresses of each, in order.
 fn upload_part(gpu: &mut crate::gpu::Backend, buffer: &crate::ops::Buffer, places: &DevicePlaces, tower: &Tower<'_>, products: &[(Place, (usize, usize))],
@@ -519,7 +534,8 @@ fn run_on_device(gpu: &mut crate::gpu::Backend, buffer: &crate::ops::Buffer, pla
         return Ok(None);
     }
     let layout = &tower.layout;
-    let products = [(layout.merge_up.0, MERGER_PRODUCTS[0]), (layout.merge_down.0, MERGER_PRODUCTS[1])];
+    let merger = merger_products(layout.row);
+    let products = [(layout.merge_up.0, merger[0]), (layout.merge_down.0, merger[1])];
     let vectors = [layout.post_norm.0, layout.post_norm.1, layout.merge_up.1, layout.merge_down.1];
     let (m, v) = upload_part(gpu, buffer, places, tower, &products, &vectors)?;
     let merger = straydog_gpu::ffi::sd_qwen_vision_merger { norm: v[0], norm_bias: v[1], up: m[0], up_bias: v[2], down: m[1], down_bias: v[3] };
@@ -530,7 +546,7 @@ fn run_on_device(gpu: &mut crate::gpu::Backend, buffer: &crate::ops::Buffer, pla
             straydog_gpu::ffi::sd_qwen_vision_merge(gpu.handle(), address(image.rows).cast_const().cast(), &merger, image.count as u64, address(places.scratch),
                                                     places.scratch_bytes, address(places.out).cast())
         }).map_err(|error| error.to_string())?;
-        let mut rows = zeros(image.count / (MERGE * MERGE) * ROW)?;
+        let mut rows = zeros(image.count / (MERGE * MERGE) * layout.row)?;
         gpu.read_buffer(buffer, (places.out / 4) as usize, &mut rows)?;
         all.push(rows);
     }
@@ -1247,8 +1263,8 @@ impl<'a> Tower<'a> {
                 *value = gelu(*value);
             }
         });
-        let mut rows = zeros(tokens * ROW)?;
-        self.matrix(self.layout.merge_down, ROW, MERGED, &merged, &mut rows);
+        let mut rows = zeros(tokens * self.layout.row)?;
+        self.matrix(self.layout.merge_down, self.layout.row, MERGED, &merged, &mut rows);
         Ok(Some(rows))
     }
 }

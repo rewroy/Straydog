@@ -135,7 +135,7 @@ impl Provision for Pinned {
         }
         // (one file for every quantization, beside their directories: a server finds it there)
         let beside = place.bundle.parent().unwrap_or(&place.bundle);
-        if let Some(path) = straydog_provision::fetch_qwen_vision(beside, offline, progress)? {
+        if let Some(path) = straydog_provision::fetch_qwen_vision(beside, entry.id.model, offline, progress)? {
             println!("verified {}", path.display());
         }
         Ok(())
@@ -424,10 +424,15 @@ pub fn run(args: &SetupArgs, machine: &Machine, entries: &[Entry], defaults: &De
     }
 
     let drafter_extra = [Extra::Dflash, Extra::Mtp].into_iter().find(|extra| extras.contains(extra));
-    let model_draft = drafter_extra
-        .and_then(|extra| entry.sidecar(extra))
-        .filter(|sidecar| place.drafter.join(&sidecar.file).is_file())
-        .map(|_| place.drafter.clone());
+    // (a model whose GGUF holds its MTP layer drafts with it unless told not to: the drafter is the model's own folder)
+    let model_draft = if entry.mtp_in_model() {
+        (!args.no_mtp).then(|| place.bundle.clone())
+    } else {
+        drafter_extra
+            .and_then(|extra| entry.sidecar(extra))
+            .filter(|sidecar| place.drafter.join(&sidecar.file).is_file())
+            .map(|_| place.drafter.clone())
+    };
     let gpus: Vec<usize> = machine.gpus.iter().map(|gpu| gpu.ordinal).collect();
     let target = args.config.clone().or_else(|| defaults.config.clone()).ok_or("no default folder for settings on this machine: give --config")?;
     let written = write_settings(&target, &Settings {
@@ -482,6 +487,8 @@ fn listing(entries: &[Entry], machine: &Machine) -> serde_json::Value {
                 "purpose": sidecar.purpose,
                 "download_bytes": sidecar.download,
             })).collect::<Vec<_>>(),
+            // (an MTP layer in the model's own GGUF: it drafts with no download, model_draft naming the model's folder)
+            "mtp_in_model": entry.mtp_in_model(),
             "context": context,
             // (the most --ctx-size takes for the model; "context" is what this machine is recommended)
             "context_max": straydog_engine::bundle::context_limit(entry.id).ok(),
@@ -711,7 +718,7 @@ mod tests {
         assert!(said.contains("2 x GPU (31.9 GiB each)") || said.contains("GPUs (ROCm/HIP)"), "{said}");
         let first = said.lines().find(|line| line.contains("1) ")).unwrap_or_default();
         assert!(first.contains("DeepSeek-V4.1-Flash-1017") && first.contains("Unsloth") && first.contains("UD-IQ1_M") && first.contains("recommended"), "{said}");
-        assert!(said.contains("Please give a number from 1 to 12."), "{said}");
+        assert!(said.contains("Please give a number from 1 to 13."), "{said}");
         assert_eq!(outcome.bundle, straydog_engine::bundle::Id { model: straydog_engine::bundle::DEEPSEEK, provider: straydog_engine::bundle::UNSLOTH, quant: "UD-IQ1_M" });
         assert_eq!(outcome.extras, [Extra::Vision]);
         assert_eq!(outcome.place.bundle, root.join("models").join("DeepSeek-V4.1-Flash-1017").join("Unsloth-UD-IQ1_M"));
@@ -819,7 +826,7 @@ mod tests {
         assert_eq!((q38["provider"].as_str(), q38["creator"].as_str()), (Some("ISTA-DASLab"), Some("Qwen")));
         // each bundle's most context: its model's, whatever this machine is recommended
         for bundle in bundles {
-            let most = if bundle["model"] == "Qwen3.8-Flash-Next" { 262_144 } else { 1_048_576 };
+            let most = if bundle["model"] == "DeepSeek-V4.1-Flash-1017" { 1_048_576 } else { 262_144 };
             assert_eq!(bundle["context_max"].as_u64(), Some(most), "{bundle}");
             assert!(bundle["context"].as_u64().unwrap() <= most);
         }

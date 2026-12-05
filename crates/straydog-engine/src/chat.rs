@@ -34,6 +34,28 @@ fn error(message: impl Into<String>) -> ChatError {
 pub struct ChatTemplate {
     environment: Environment<'static>,
     raised: Arc<Mutex<Option<String>>>,
+    /// The levels of [`EFFORTS`] this template renders, each tried once when it is made: a request at another is refused with the
+    /// engine's own message, not the template's.
+    efforts: Vec<&'static str>,
+}
+
+/// The reasoning levels of the templates (Qwen3.8's low, medium and xhigh, Qwen4's low, high, xhigh and off).
+const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "off"];
+
+/// A template's variables for `effort`: thinking at every level but "off" (Qwen4's refuses thinking with "off", and "off" without).
+fn effort_variables(effort: &'static str) -> [(&'static str, Value); 2] {
+    [("enable_thinking", Value::Bool(effort != "off")), ("reasoning_effort", Value::Str(effort.into()))]
+}
+
+/// `source` with Hugging Face's `{% generation %}` blocks (Qwen4's marks the assistant's turns so) as plain blocks: a block
+/// that writes what it holds, which is all the tag does when the template is rendered. Its whitespace control stays.
+fn generation_blocks(source: &str) -> std::borrow::Cow<'_, str> {
+    static TAGS: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\{%(-?)\s*(end)?generation\s*(-?)%\}").unwrap());
+    TAGS.replace_all(source, |found: &regex::Captures<'_>| {
+        let tag = if found.get(2).is_some() { "endif" } else { "if true" };
+        format!("{{%{} {tag} {}%}}", &found[1], &found[3])
+    })
 }
 
 /// `messages` with each message's own text through `defuse` (the worker's
@@ -81,9 +103,17 @@ impl ChatTemplate {
             Err(minijinja::Error::new(ErrorKind::InvalidOperation, message))
         });
         environment
-            .add_template_owned("chat", source.to_string())
+            .add_template_owned("chat", generation_blocks(source).into_owned())
             .map_err(|exc| error(format!("invalid chat template: {exc}")))?;
-        Ok(ChatTemplate { environment, raised })
+        let mut template = ChatTemplate { environment, raised, efforts: Vec::new() };
+        let probe = Self::messages(&pyjson::parse(r#"[{"role": "user", "content": "a"}]"#).expect("a fixed message"), false)?;
+        template.efforts = EFFORTS.into_iter()
+            .filter(|effort| template.render_decoded(&probe, &Value::Array(Vec::new()), &effort_variables(effort)).is_ok()).collect();
+        // (a template that renders none of them says why itself)
+        if template.efforts.is_empty() {
+            template.efforts = EFFORTS.to_vec();
+        }
+        Ok(template)
     }
 
     /// Whether the template takes a system message after the first, where the conversation has it (a client's own notes): Qwen3.8's raises
@@ -92,14 +122,15 @@ impl ChatTemplate {
     pub fn takes_system_after_first(&self) -> bool {
         let messages = pyjson::parse(r#"[{"role": "system", "content": "a"}, {"role": "user", "content": "b"}, {"role": "system", "content": "c"}]"#)
             .expect("a fixed list of messages");
-        self.render(&messages, &Value::Array(Vec::new()), false, "medium").is_ok()
+        let Ok(decoded) = Self::messages(&messages, false) else { return false };
+        self.render_decoded(&decoded, &Value::Array(Vec::new()), &effort_variables(self.efforts[0])).is_ok()
     }
 
     /// The prompt for `messages` and `tools`, ending with the assistant's generation prompt
-    /// (templates that take `enable_thinking` and a `reasoning_effort` of low, medium or xhigh).
+    /// (templates that take `enable_thinking` and a `reasoning_effort` of their own levels, some of [`EFFORTS`]).
     pub fn render(&self, messages: &Value, tools: &Value, thinking: bool, effort: &str) -> Result<String, ChatError> {
         let decoded = Self::messages(messages, false)?;
-        if !matches!(effort, "low" | "medium" | "xhigh") {
+        if !self.efforts.contains(&effort) {
             return Err(error("invalid Straydog reasoning effort"));
         }
         self.render_decoded(&decoded, tools, &[("enable_thinking", Value::Bool(thinking)), ("reasoning_effort", Value::Str(effort.into()))])
@@ -109,7 +140,7 @@ impl ChatTemplate {
     /// part a text part by then (see the worker's images).
     pub fn render_parts(&self, messages: &Value, tools: &Value, thinking: bool, effort: &str) -> Result<String, ChatError> {
         let decoded = Self::messages(messages, true)?;
-        if !matches!(effort, "low" | "medium" | "xhigh") {
+        if !self.efforts.contains(&effort) {
             return Err(error("invalid Straydog reasoning effort"));
         }
         self.render_decoded(&decoded, tools, &[("enable_thinking", Value::Bool(thinking)), ("reasoning_effort", Value::Str(effort.into()))])
@@ -262,6 +293,22 @@ mod tests {
         assert!(!refusing.takes_system_after_first());
         let taking = ChatTemplate::new("{% for message in messages %}<|{{ message.role }}|>{{ message.content }}{% endfor %}").unwrap();
         assert!(taking.takes_system_after_first());
+    }
+
+    /// A template takes the levels it renders (Qwen4's: low, high, xhigh, and off without thinking); another level is refused with the
+    /// engine's message, and whether it takes a later system message is asked at a level it has.
+    #[test]
+    fn a_template_takes_the_reasoning_levels_it_renders() {
+        let source = "{% if reasoning_effort not in ('xhigh', 'high', 'low', 'off') %}{{ raise_exception('Unexpected reasoning effort') }}{% endif %}            {% if enable_thinking and reasoning_effort == 'off' %}{{ raise_exception('Conflicting thinking settings') }}{% endif %}            {% if not enable_thinking and reasoning_effort != 'off' %}{{ raise_exception('Conflicting thinking settings') }}{% endif %}            {% for message in messages %}<|{{ message.role }}|>{{ message.content }}{% endfor %}";
+        let template = ChatTemplate::new(source).unwrap();
+        assert_eq!(template.efforts, ["low", "high", "xhigh", "off"]);
+        let messages = crate::pyjson::parse(r#"[{"role": "user", "content": "b"}]"#).unwrap();
+        let tools = crate::pyjson::Value::Array(Vec::new());
+        assert_eq!(template.render(&messages, &tools, true, "medium").unwrap_err().0, "invalid Straydog reasoning effort");
+        assert!(template.render(&messages, &tools, true, "high").is_ok());
+        assert!(template.takes_system_after_first());
+        // (a template with no levels of its own takes every one)
+        assert_eq!(ChatTemplate::new("{% for message in messages %}{{ message.content }}{% endfor %}").unwrap().efforts.len(), 5);
     }
 
     /// DeepSeek-V4.1's own template places a system message where the conversation has it.

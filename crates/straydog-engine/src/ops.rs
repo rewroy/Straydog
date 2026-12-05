@@ -243,6 +243,23 @@ impl Backend {
         check(unsafe { ffi::sd_test_expand(self.handle(), weights.pointer.cast(), kind as i32, rows, cols, output.pointer, i32::from(generic)) })
     }
 
+    /// Tests: the decode selection of `steps` rows of `pool` block scores (row t at position base + t) by the one-workgroup kernel and
+    /// by the two launches (HIP): each one's indices and counts.
+    pub fn test_qsa_select(&mut self, scores: &[f32], pool: u64, steps: u64, base: u64) -> Result<(Vec<f32>, Vec<f32>)> {
+        let count = steps as usize * 2052 + steps as usize;
+        let (mut reference, mut two_pass) = (vec![0f32; count], vec![0f32; count]);
+        // SAFETY: `scores` holds steps x pool floats, the outputs `count` each; the native side checks the sizes it is given.
+        check(unsafe { ffi::sd_test_qsa_select(self.handle(), scores.as_ptr(), pool, steps, base, reference.as_mut_ptr(), two_pass.as_mut_ptr()) })?;
+        Ok((reference, two_pass))
+    }
+
+    /// Tests: `rows` x `cols` of `weights` (Q8_0, Q4_K, Q5_K or Q6_K) expanded to FP16 into `output` as a prompt batch's expert GEMMs decode
+    /// them (CUDA); waited for.
+    pub fn test_expert_expand(&mut self, weights: &Buffer, kind: u32, rows: u64, cols: u64, output: &Buffer) -> Result<()> {
+        // SAFETY: a live handle; the buffers are this device's, `output` sized by the caller (the expansion is checked by its test).
+        check(unsafe { ffi::sd_test_expert_expand(self.handle(), weights.pointer.cast(), kind as i32, rows, cols, output.pointer) })
+    }
+
     pub fn release_buffer(&mut self, buffer: Buffer) -> Result<()> {
         // SAFETY: a live handle; the library refuses pointers it did not allocate.
         check(unsafe { ffi::sd_release(self.handle(), buffer.pointer) })

@@ -10,9 +10,11 @@ impl Backend {
     /// Pin a layer's shared expert and router and bind its authenticated host expert banks.
     pub fn register_hybrid_moe(&mut self, prefix: &str, operands: &[Operand], banks: [&[u8]; 3], experts: u64,
                                kinds: [u32; 3]) -> Result<()> {
-        let shapes = [(640, 2560), (640, 2560), (2560, 640), (experts, 2560), (1, 2560)];
-        let sizes = [formats::matrix_bytes(kinds[0], 640, 2560), formats::matrix_bytes(kinds[1], 640, 2560),
-                     formats::matrix_bytes(kinds[2], 2560, 640)];
+        let (width, hidden) = (self.shape.expert_width, self.shape.hidden);
+        let shapes = [(width as u64, hidden as u64), (width as u64, hidden as u64), (hidden as u64, width as u64), (experts, hidden as u64),
+                      (1, hidden as u64)];
+        let sizes = [formats::matrix_bytes(kinds[0], width, hidden), formats::matrix_bytes(kinds[1], width, hidden),
+                     formats::matrix_bytes(kinds[2], hidden, width)];
         if kinds.iter().any(|kind| !formats::CPU_EXPERT_KINDS.contains(kind)) {
             return Err("unsupported Straydog hybrid expert format".into());
         }
@@ -33,7 +35,7 @@ impl Backend {
                                       host.as_ptr(), workspace.pointer, capacity)
         })?;
         self.plans.insert(prefix.to_string(), plan);
-        self.slot_bytes = self.slot_bytes.max(expert_bytes(kinds));
+        self.slot_bytes = self.slot_bytes.max(expert_bytes(kinds, self.shape));
         Ok(())
     }
 
@@ -46,9 +48,9 @@ impl Backend {
     }
 
     pub fn experts_beyond_slots(&self, layers: u64, stage: u64, margin: u64) -> Result<u64> {
-        let slot = (if self.slot_bytes > 0 { self.slot_bytes } else { expert_bytes([42, 42, 42]) }).div_ceil(256) * 256;
+        let slot = (if self.slot_bytes > 0 { self.slot_bytes } else { expert_bytes([42, 42, 42], self.shape) }).div_ceil(256) * 256;
         let cache = self.slots_that_fit(stage, margin, slot)?;
-        Ok((layers * 512).saturating_sub(cache) / layers.max(1))
+        Ok((layers * self.shape.experts as u64).saturating_sub(cache) / layers.max(1))
     }
 
     /// Give the remaining budget to expert cache slots; the cache slot count.
@@ -58,7 +60,7 @@ impl Backend {
     /// library. When the only refusal left at stage 2 is the page-locked staging mirror, the pool starts without that
     /// mirror ([`Self::expert_slot_mirror`]).
     pub fn create_expert_slots(&mut self, stage: u64, margin: u64) -> Result<u64> {
-        let slot = (if self.slot_bytes > 0 { self.slot_bytes } else { expert_bytes([42, 42, 42]) }).div_ceil(256) * 256;
+        let slot = (if self.slot_bytes > 0 { self.slot_bytes } else { expert_bytes([42, 42, 42], self.shape) }).div_ceil(256) * 256;
         let mut stage = stage.max(2);
         let mut cache = self.slots_that_fit(stage, margin, slot)?;
         let mut mirror = true;
@@ -118,10 +120,11 @@ impl Backend {
     /// its shared expert's one-row gate, run on `input` (rows of 2560) by the separate kernels and by the one kernel that replaces them; with `assist`
     /// more than 0 the GPU assists that many absent routes of a row, as the export marks them.
     pub fn route_check(&mut self, router: (&[u8], u32), gate: (&[u8], u32), experts: u64, input: &[f32], repeats: u32, assist: u32) -> Result<RouteCheck> {
-        if input.is_empty() || input.len() % 2560 != 0 {
-            return Err("a router check takes whole rows of 2560 values".into());
+        let hidden = self.hidden();
+        if input.is_empty() || input.len() % hidden != 0 {
+            return Err(format!("a router check takes whole rows of {hidden} values"));
         }
-        let rows = input.len() / 2560;
+        let rows = input.len() / hidden;
         let experts_usize = experts as usize;
         let mut fused: c_int = 0;
         let mut out = RouteCheck {

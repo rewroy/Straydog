@@ -142,7 +142,7 @@ fn run(model_dir: &PathBuf, id: bundle::Id, devices: &[usize], budget: u64, floo
         Some(other) => return Err(format!("no mode {other}: @f32, @q8, @e0, @e1, @e2 or @mma")),
         None => {}
     }
-    let mut group = Group::new(devices, &vec![budget; devices.len()], SplitMode::Experts)?;
+    let mut group = Group::new(devices, &vec![budget; devices.len()], SplitMode::Experts, straydog_engine::shape::QWEN38)?;
     group.configure_gemm(2, true)?;
     // (QWEN_FLOOR_DRAFTER=<MTP drafter file>: the continuations by speculative decoding, three drafts, its verification passes of several rows)
     let drafter = std::env::var_os("QWEN_FLOOR_DRAFTER").map(PathBuf::from);

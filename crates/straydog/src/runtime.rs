@@ -283,12 +283,10 @@ pub fn check_model(settings: &Settings) -> Result<String, String> {
         (bundle::on_demand(settings.bundle)?.resources, None)
     } else {
         let pins = bundle::bundle(settings.bundle)?;
-        let drafter = settings.model_draft.as_ref().map(|directory| {
-            if let Some(df) = straydog_engine::dflash2::file_in(directory) {
-                (df, straydog_engine::dflash2::asset())
-            } else {
-                (directory.join(&pins.drafter.name), pins.drafter)
-            }
+        // (a drafter of a file of its own: DFlash2's, or Qwen3.8's MTP layer; a GGUF holding its MTP layer has none)
+        let drafter = settings.model_draft.as_ref().and_then(|directory| match straydog_engine::dflash2::file_in(directory) {
+            Some(df) => Some((df, straydog_engine::dflash2::asset())),
+            None => pins.drafter.clone().map(|pin| (directory.join(&pin.name), pin)),
         });
         (pins.resources, drafter)
     };
@@ -347,9 +345,11 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
         files.push(path);
     }
     if let (Some(drafter), true) = (&settings.model_draft, settings.draft_max > 0) {
-        let path = straydog_engine::dflash2::file_in(drafter).unwrap_or_else(|| drafter.join(&pins.drafter.name));
-        files.push(path);
-        directories.push(drafter.clone());
+        let path = straydog_engine::dflash2::file_in(drafter).or_else(|| pins.drafter.as_ref().map(|pin| drafter.join(&pin.name)));
+        if let Some(path) = path {
+            files.push(path);
+            directories.push(drafter.clone());
+        }
     }
     if let Some(vision) = &settings.model_vision {
         files.push(vision.clone());

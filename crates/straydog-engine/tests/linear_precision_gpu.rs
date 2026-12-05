@@ -24,7 +24,8 @@ fn read(gpu: &mut Backend, buffer: &Buffer, count: usize) -> Vec<f32> {
 /// Decides: a GEMM's weights expanded to FP16 the fast way (Q8_0 and Q6_K a block, a scale group, a thread; Q4_K, Q5_K, F32, FP16 and
 /// BF16 eight values a thread with the row from the grid) are the generic expansion's values bit for bit, for every shape a prompt pass gives
 /// (one block wide to 16,384 columns, one row to thousands), with scales and codes over their whole ranges (subnormal and large FP16
-/// scales, int8 -128, every code, finite floats of every exponent); and what each takes on DeepSeek-V4.1's 5,120 x 4,096.
+/// scales, int8 -128, every code, finite floats of every exponent); so are, on CUDA, Q8_0's and the K-quants' values as a prompt batch's
+/// expert GEMMs decode them, sixteen a thread; and what each takes on DeepSeek-V4.1's 5,120 x 4,096.
 #[test]
 fn weights_expanded_a_block_a_thread_are_the_generic_expansion() {
     let mut gpu = Backend::new(0, 1 << 30).unwrap();
@@ -84,6 +85,14 @@ fn weights_expanded_a_block_a_thread_are_the_generic_expansion() {
         gpu.read_buffer(&generic, 0, &mut b).unwrap();
         let differ = a.iter().zip(&b).position(|(x, y)| x != y);
         assert!(differ.is_none(), "kind{kind} {rows} x {cols}: value {differ:?} differs: {:#06x} against {:#06x}", a[differ.unwrap()], b[differ.unwrap()]);
+        if cfg!(feature = "cuda") && matches!(kind, 8 | 12 | 13 | 14) {
+            // (the decode a prompt batch's expert GEMMs compile for the format, sixteen values a thread: the same values)
+            gpu.test_expert_expand(&weights, kind, rows as u64, cols as u64, &fast).unwrap();
+            gpu.read_buffer(&fast, 0, &mut a).unwrap();
+            let differ = a.iter().zip(&b).position(|(x, y)| x != y);
+            assert!(differ.is_none(), "kind{kind} {rows} x {cols}, the experts' decode: value {differ:?} differs: {:#06x} against {:#06x}",
+                    a[differ.unwrap()], b[differ.unwrap()]);
+        }
         if rows * cols >= 1 << 24 {
             for generic_way in [true, false, true, false] {
                 let started = std::time::Instant::now();

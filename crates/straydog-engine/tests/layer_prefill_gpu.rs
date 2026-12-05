@@ -15,7 +15,7 @@ struct Observed { logits: Vec<f32>, token: Option<u32>, state: Vec<String>, batc
 
 fn open(root: &Path, drafter: &Path, layer: bool) -> (Model, Text) {
     let budget = (5.5 * (1u64 << 30) as f64) as u64;
-    let mut group = Group::new(&[0], &[budget], SplitMode::Experts).unwrap();
+    let mut group = Group::new(&[0], &[budget], SplitMode::Experts, straydog_engine::shape::QWEN38).unwrap();
     group.configure_gemm(2, true).unwrap();
     let quant = std::env::var("STRAYDOG_LAYER_QUANT").unwrap_or_else(|_| "UD-IQ2_XS".into());
     let id = straydog_engine::bundle::Id::find(Some(straydog_engine::bundle::MODEL), None, &quant).unwrap();

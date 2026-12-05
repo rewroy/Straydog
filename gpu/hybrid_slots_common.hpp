@@ -21,6 +21,11 @@ struct StreamEvents {
 extern "C" int sd_cpu_gather(void*, const uint8_t* const*, uint8_t* const*, const uint64_t*, uint32_t);
 extern "C" const char* sd_cpu_error();
 constexpr size_t hybrid_prompt_tail = 64;
+// A Qwen model's expert sizes at run time (host code): those of Device::qwen_model.
+struct QwenMoeSizes { size_t hidden, ffn, top_k, experts; };
+inline QwenMoeSizes qwen_moe_sizes(int model) {
+    return with_qwen_model(model, [](auto m) { using M = decltype(m); return QwenMoeSizes{M::hidden, M::ffn, M::top_k, M::experts}; });
+}
 size_t expert_slot_bytes(const ResidentMoe& plan);
 void prefetch_experts(Device& d, ResidentMoe& plan, const size_t* experts, size_t count);
 // (the experts' gate, up and down slices from the mapped banks, or from `bank_sources`, into the slot images at `slots`)
@@ -31,14 +36,16 @@ void hybrid_point_experts(Device& d, ResidentMoe& plan, const size_t* experts, s
 const std::vector<int32_t>* pregather_held(Device& d, const ResidentMoe& plan);
 void pregather_wait(Device& d, size_t through);
 void pregather_start(Device& d);
-void hybrid_observe_batch(ResidentMoe& plan, const unsigned* counts, size_t tokens, const int32_t* tail, size_t tail_tokens);
+// (`tail`: the last tail_tokens rows' routes, top_k a row)
+void hybrid_observe_batch(ResidentMoe& plan, const unsigned* counts, size_t tokens, const int32_t* tail, size_t tail_tokens, size_t top_k);
 // The deferred observations of a layer-order pass's chunks (Device::deferred): those whose copies have landed, oldest first, or with `all`
 // every one, each waited for.
 void observe_deferred(Device& d, bool all);
-// Copies a chunk's expert counts and last routes to the host behind its routing, on the device's stream, to be observed by observe_deferred;
-// false (nothing done) where an entry cannot hold them.
+// Copies a chunk's expert counts and last routes (the device's model's top_k a row) to the host behind its routing, on the device's stream, to
+// be observed by observe_deferred; false (nothing done) where an entry cannot hold them.
 bool defer_observation(Device& d, ResidentMoe& plan, const unsigned* counts, size_t groups_count, const int32_t* selected, size_t steps);
-// Whether an entry holds a chunk's counts and last routes (defer_observation does not refuse them).
+// Whether an entry holds a chunk's counts and last routes (defer_observation does not refuse them; a row's routes take 40 bytes at the most:
+// ten, Qwen3.8's).
 constexpr size_t deferred_entry_bytes = 16384, deferred_tail_offset = 8192, deferred_slots = 256;
 inline bool observation_deferrable(size_t groups_count, size_t steps) {
     return groups_count * 4 <= deferred_tail_offset && deferred_tail_offset + std::min<size_t>(steps, hybrid_prompt_tail) * 40 <= deferred_entry_bytes;
