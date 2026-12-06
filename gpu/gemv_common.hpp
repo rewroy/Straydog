@@ -1331,7 +1331,8 @@ __device__ __forceinline__ GemvQ8Input gemv_q8_stage_list(const FixedGemv& list,
     const Matrix& first = list.items[0].matrix;
     const size_t cols = first.cols, groups = cols / 32, stride = gemv_q8_vector_words(cols, kind);
     float* xd = reinterpret_cast<float*>(gemv_lds + gemv_q8_value_words(cols, kind));
-    // (the vectors' groups shared out over the block's threads together: a vector's 64 groups (2048 columns) left three
+#if defined(__HIPCC__)
+    // (RDNA4: the vectors' groups shared out over the block's threads together: a vector's 64 groups (2048 columns) left three
     // quarters of the threads idle and its vectors one after another)
     for (size_t at = threadIdx.x; at < V * groups; at += blockDim.x) {
         const size_t v = at / groups, group = at % groups;
@@ -1339,6 +1340,18 @@ __device__ __forceinline__ GemvQ8Input gemv_q8_stage_list(const FixedGemv& list,
         gemv_q8_group(input + first.input_offset + v * list.input_stride + group * 32, gemv_lds + v * stride + gemv_q8_group_word<kind>(group),
                       scales + group, scales + groups + group);
     }
+#else
+    // (CUDA: a vector's groups on the first threads, the vectors one after another. Shared out over the block as on RDNA4, its launches
+    // of two rows and more took 7-22% longer on an RTX 5070 Ti, Qwen3.8 IQ2_XS: gemv_q8_kind<23, 2> 15.1 -> 17.8 us, <8, 8> 23.8 -> 29.1)
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        uint32_t* values = gemv_lds + v * stride;
+        float* scales = xd + v * stride;
+        const float* from = input + first.input_offset + v * list.input_stride;
+        for (size_t group = threadIdx.x; group < groups; group += blockDim.x)
+            gemv_q8_group(from + group * 32, values + gemv_q8_group_word<kind>(group), scales + group, scales + groups + group);
+    }
+#endif
     __syncthreads();
     return {gemv_lds, xd, xd + groups, stride};
 }
