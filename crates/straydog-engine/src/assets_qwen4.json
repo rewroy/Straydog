@@ -2,7 +2,7 @@
   "schema": 1,
   "model": "Qwen4-35B-A3B",
   "repository": "unsloth/Qwen4-35B-A3B-GGUF",
-  "revision": "742bc191ff171a5678cc369d5d82436612426e23",
+  "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
   "bundles": {
     "UD-Q4_K_XL": {
       "provider": "Unsloth",
@@ -26,7 +26,7 @@
   "vision": {
     "kind": "mmproj",
     "repository": "unsloth/Qwen4-35B-A3B-GGUF",
-    "revision": "742bc191ff171a5678cc369d5d82436612426e23",
+    "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
     "source_path": "mmproj-BF16.gguf",
     "name": "mmproj-BF16.gguf",
     "bytes": 902822144,
