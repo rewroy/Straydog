@@ -306,6 +306,8 @@ pub struct Backend {
     /// The last of two devices that split the layers: it keeps a deferred prompt's MTP pairs
     /// (see [`Backend::mtp_keep`]) when it holds the MTP layer.
     pub keeps_mtp_rows: bool,
+    /// The only device, keeping the MTP rows too (Qwen4 on RDNA4, see Group::assign_roles): it holds the first layer as well.
+    pub keeps_mtp_rows_alone: bool,
     /// One of two devices that split every layer's experts: its help for the peer's batches
     /// runs in a workspace of its own (`@moe:helper`), beside its own batch.
     pub expert_parallel: bool,
@@ -406,6 +408,7 @@ impl Backend {
             logical_capacity: if budget >= 2 << 30 { 4096 } else { 1024 },
             output_capacity,
             keeps_mtp_rows: false,
+            keeps_mtp_rows_alone: false,
             expert_parallel: false,
             parts: 1,
             part: 0,
@@ -452,6 +455,7 @@ impl Backend {
             logical_capacity: 1024,
             output_capacity: 262144,
             keeps_mtp_rows: false,
+            keeps_mtp_rows_alone: false,
             expert_parallel: false,
             parts: 1,
             part: 0,
@@ -927,8 +931,9 @@ impl Backend {
                 plan.push((format!("@indexer:blk.{layer}."), (context / 4 + 1) * 128 + INDEX_HISTORY, 1, false));
             }
         }
-        // (the MTP layer's device: with the layers in parts it runs the first layer too)
-        if self.keeps_mtp_rows && self.batch_capacity == 256 && layers.contains(&self.shape.mtp_layer()) && (self.parts == 2 || !layers.contains(&0)) {
+        // (the MTP layer's device: with the layers in parts, or alone, it runs the first layer too)
+        if self.keeps_mtp_rows && self.batch_capacity == 256 && layers.contains(&self.shape.mtp_layer())
+            && (self.parts == 2 || !layers.contains(&0) || self.keeps_mtp_rows_alone) {
             // A batch's rows after the row before it, and the embeddings of the tokens they pair with.
             plan.push(("@mtp:rows".into(), context.min(prefill) + 1, self.width() as u64, false));
             plan.push(("@mtp:embeddings".into(), context.min(prefill), self.hidden() as u64, false));

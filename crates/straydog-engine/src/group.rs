@@ -231,7 +231,8 @@ impl Group {
     }
 
     /// With two devices, what each plans for: help in a workspace of its own under expert
-    /// parallelism (which needs the GEMM options), and the second's kept MTP rows.
+    /// parallelism (which needs the GEMM options), and the second's kept MTP rows. Qwen4 on one RDNA4 device keeps them too: its
+    /// deferred prompt then runs each batch's MTP pairs behind the batch, where they went to the host and back ([`Group::keeps_mtp_rows`]).
     fn assign_roles(&mut self) -> Result<()> {
         if self.backends.len() == 2 {
             let parallel = self.expert_parallel()?;
@@ -239,6 +240,9 @@ impl Group {
                 backend.expert_parallel = parallel;
             }
             self.backends[1].keeps_mtp_rows = true;
+        } else if self.backends.len() == 1 && cfg!(feature = "hip") && self.shape.model == crate::bundle::QWEN4 {
+            self.backends[0].keeps_mtp_rows = true;
+            self.backends[0].keeps_mtp_rows_alone = true;
         }
         Ok(())
     }
@@ -748,7 +752,7 @@ impl Group {
     /// Whether a deferred prompt's MTP pairs stay on the MTP layer's device (see [`Backend::mtp_keep`]).
     pub fn keeps_mtp_rows(&self) -> bool {
         let mtp = self.owner(self.shape.mtp_layer());
-        self.backends[mtp].keeps_mtp_rows && self.owner(self.shape.layers - 1) == mtp && self.owner(0) != mtp
+        self.backends[mtp].keeps_mtp_rows && self.owner(self.shape.layers - 1) == mtp && (self.owner(0) != mtp || self.backends.len() == 1)
     }
 
     pub fn mtp_keep(&mut self, steps: u64, previous: u64, host: Option<&[f32]>) -> Result<()> {
