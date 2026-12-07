@@ -1739,7 +1739,14 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
     // one launch a layer less), the scores after the decode workspace with the gate and up rows' stride.
     const size_t room=tokens<=4 ? 4 : size_t(gemv_wide_vectors), scores=room*(K+1)*(2*F+F+H)+512;
     const auto scratch=d.allocations.find(plan.workspace);
-    const bool together=d.qwen_parts==2 && plan.shared && plan.half[0].data && scratch!=d.allocations.end() && scratch->second/4>=scores+room*(K+1)*2*F;
+    // (Qwen4 alone on one RDNA4 device, its layers whole: the router, the mix and the whole shared expert's gate and up in that launch too,
+    //  then the K-quant pairs and down kernels of the layers in parts, which take the shared expert at its whole width)
+    bool alone=false;
+#if defined(__HIPCC__)
+    if constexpr (M::id == Qwen4::id) alone = d.qwen_parts==1 && d.rdna4 && !d.link.peer && plan.shared && !plan.part && !plan.hybrid;
+#endif
+    const bool together=(d.qwen_parts==2 && plan.half[0].data || alone) && plan.shared && scratch!=d.allocations.end() &&
+                        scratch->second/4>=scores+room*(K+1)*2*F;
     const int routed=plan.weights[0].kind;
     const unsigned lanes=together && plan.weights[1].kind==routed && routed!=14 && !plan.mapped[0] && d.q8_wide && d.rdna4 ?
         resident_lanes(plan.weights,0,input,4) : 0;
