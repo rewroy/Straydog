@@ -720,8 +720,8 @@ impl Model {
     /// The next token and its drafts through every layer with the one-token arithmetic.
     #[allow(clippy::type_complexity)]
     /// The prompt's batches from `position`, with the checkpoints of `plan`: the last batch's
-    /// logits, or None when cancelled. A read of [`CHUNKED_SCAN_READ`] new tokens or more runs its DeltaNet layers' recurrence in
-    /// chunks of tokens on every device (the same sums in another order), a shorter read token by token.
+    /// logits, or None when cancelled. A read of [`CHUNKED_SCAN_READ`] new tokens or more (Qwen4 on RDNA4: any read) runs its DeltaNet layers'
+    /// recurrence in chunks of tokens on every device (the same sums in another order), a shorter read token by token.
     pub(super) fn prefill(&mut self, tokens: &[u32], position: usize, plan: &[(usize, Vec<&'static str>)],
                cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(usize, usize)) -> Result<Option<Option<Vec<f32>>>> {
         let new_tokens = tokens.len().saturating_sub(position);

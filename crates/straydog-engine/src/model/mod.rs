@@ -527,8 +527,14 @@ const MULTI_GPU_LONG_PREFILL: usize = 65_536;
 /// New tokens from which a read's DeltaNet layers scan in chunks of tokens (gpu/gated_delta_chunk.hpp) where the token-by-token scan
 /// ran: a read this long spends a tenth of its time in the recurrence, and the chunked scan takes about 2.5 s off a 242K one. Its sums are in
 /// another order (README, Numerics says how far that moves the outputs). Shorter reads (a conversation's turns, the pinned tests'
-/// prompts) keep the scan, so their bits stay as they were.
+/// prompts) keep the scan, so their bits stay as they were. Qwen4-35B-A3B's reads on RDNA4 do not ([`QWEN4_CHUNKED_SCAN_READ`]).
 pub const CHUNKED_SCAN_READ: usize = 16_384;
+/// [`CHUNKED_SCAN_READ`] of Qwen4-35B-A3B in a HIP build (RDNA4; a CUDA build keeps the other, unmeasured there): every read scans in
+/// chunks and fuses its HyperConnections, whatever its length. Served reads of code (UD-Q4_K_XL, 2026-12-07, alternated twice): one R9700
+/// 2K 470 -> 436 ms, 4K 934 -> 867, 8K 1,908 -> 1,775 (-7%); two R9700 2K 260 -> 238 ms, 8K 965 -> 869 (-10%); 64 and 256 tokens
+/// unchanged. The first logits move as another batch width moves them (KL 0.013-0.074 against 0.032-0.059 for batch 512, at 512, 2K
+/// and 8K tokens, the top token kept); Qwen4 has no pinned test of short reads' bits.
+pub const QWEN4_CHUNKED_SCAN_READ: usize = 0;
 /// A partially resident model's passes in a row with a draft: one alone then keeps [`Model::partial_drawn_cut`]'s measure current.
 const PASSES_BETWEEN_LONE_ROWS: u32 = 64;
 
@@ -1383,9 +1389,10 @@ pub struct Model {
     bank_freeing: Vec<std::thread::JoinHandle<()>>,
     /// The read-ahead buffers the last layer-order pass left for the next one (STRAYDOG_LAYER_BANK_KEEP=0: freed behind each pass).
     bank_pool: Vec<crate::storage::Buffer>,
-    /// New tokens from which a read scans its DeltaNet layers in chunks ([`CHUNKED_SCAN_READ`]; [`Model::chunked_scan_from`] for a test).
+    /// New tokens from which a read scans its DeltaNet layers in chunks ([`CHUNKED_SCAN_READ`], Qwen4's [`QWEN4_CHUNKED_SCAN_READ`];
+    /// [`Model::chunked_scan_from`] for a test).
     chunked_scan_from: usize,
-    /// New tokens from which a read's HyperConnections run their up projection and finish as one kernel ([`CHUNKED_SCAN_READ`], never with
+    /// New tokens from which a read's HyperConnections run their up projection and finish as one kernel (as `chunked_scan_from`, never with
     /// STRAYDOG_HC=blas; [`Model::hc_fused_from`] for a test).
     hc_fused_from: usize,
     layer_prefill_restore_failure: Option<String>,
@@ -1726,6 +1733,9 @@ impl Model {
         let mut load_seconds = vec![("state", lap(&mut clock))];
         crate::host::commit_note("states and checkpoints");
         let devices = group.backends.len();
+        // (HIP builds only: a CUDA build would take the chunked scan too, there unmeasured on short reads)
+        let qwen4_rdna = cfg!(feature = "hip") && weights.shape.model == crate::bundle::QWEN4;
+        let chunked_scan_from = if qwen4_rdna { QWEN4_CHUNKED_SCAN_READ } else { CHUNKED_SCAN_READ };
         let mut model = Model {
             group,
             cpu: None,
@@ -1754,8 +1764,8 @@ impl Model {
             bank_freeing: Vec::new(),
             bank_pool: Vec::new(),
             kept_rows: None,
-            chunked_scan_from: CHUNKED_SCAN_READ,
-            hc_fused_from: CHUNKED_SCAN_READ,
+            chunked_scan_from,
+            hc_fused_from: chunked_scan_from,
             layer_prefill_restore_failure: None,
             recovery_failure: None,
             host_kv: host,
