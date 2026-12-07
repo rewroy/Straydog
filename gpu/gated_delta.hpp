@@ -221,17 +221,43 @@ gdn_tokens_head(size_t head, const float* state_in, const float* history_in, flo
     // then: ten barriers a token for thirty-three, the same values.
     __shared__ float query[128], keys[128], sums[2][128], high[128], scalars[5];
     const bool head_wave = threadIdx.x < 32;
+    // (what every token reads besides its state, read once: the convolution's coefficients, the head's bias and decay, the norm; and a
+    // token's own projections read while the token before it runs, not at its start: each token waited for them in turn)
+    const size_t index = head * 128 + t;
+    float coef[3][4] = {}, cur[3] = {}, gate_cur = 0.0f, alpha_cur = 0.0f, beta_cur = 0.0f, nrm = 0.0f, head_bias = 0.0f, head_decay = 0.0f;
+    if (low) {
+        #pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) coef[c][i] = coefficients[columns[c] * 4 + i];
+            cur[c] = projections[columns[c]];
+        }
+        gate_cur = projections[C + index];
+        nrm = norm[t];
+    }
+    if (threadIdx.x == 0) {
+        alpha_cur = projections[H::alpha + head]; beta_cur = projections[H::beta + head];
+        head_bias = bias[head]; head_decay = decay[head];
+    }
     for (size_t token = 0; token < tokens; ++token) {
-        const float* p = projections + token * stride;
+        float next[3] = {}, gate_next = 0.0f, alpha_next = 0.0f, beta_next = 0.0f;
+        if (token + 1 < tokens) {
+            const float* q = projections + (token + 1) * stride;
+            if (low) {
+                #pragma unroll
+                for (int c = 0; c < 3; ++c) next[c] = q[columns[c]];
+                gate_next = q[C + index];
+            }
+            if (threadIdx.x == 0) { alpha_next = q[H::alpha + head]; beta_next = q[H::beta + head]; }
+        }
         float values[3] = {};
         if (low) {
             #pragma unroll
             for (int c = 0; c < 3; ++c) {
-                const size_t column = columns[c];
-                const float a = window[c][1], b = window[c][2], e = window[c][3], f = p[column];
+                const float a = window[c][1], b = window[c][2], e = window[c][3], f = cur[c];
                 window[c][0] = a; window[c][1] = b; window[c][2] = e; window[c][3] = f;
-                float value = a * coefficients[column * 4] + b * coefficients[column * 4 + 1];
-                value += e * coefficients[column * 4 + 2]; value += f * coefficients[column * 4 + 3];
+                float value = a * coef[c][0] + b * coef[c][1];
+                value += e * coef[c][2]; value += f * coef[c][3];
                 value *= hc_sigmoid(value);
                 values[c] = value;
             }
@@ -257,10 +283,10 @@ gdn_tokens_head(size_t head, const float* state_in, const float* history_in, flo
                 if (threadIdx.x == 0) scalars[2 + c] = total;
             }
             if (threadIdx.x == 0) {
-                const float raw = p[H::alpha + head] + bias[head];
+                const float raw = alpha_cur + head_bias;
                 const float softplus = fmaxf(raw, 0.0f) + log1pf(expf(-fabsf(raw)));
-                scalars[0] = expf(decay[head] * softplus);
-                scalars[1] = hc_sigmoid(p[H::beta + head]);
+                scalars[0] = expf(head_decay * softplus);
+                scalars[1] = hc_sigmoid(beta_cur);
             }
         }
         __syncthreads();
@@ -301,8 +327,10 @@ gdn_tokens_head(size_t head, const float* state_in, const float* history_in, flo
             if (threadIdx.x == 0) scalars[4] = total;
         }
         __syncthreads();
-        const size_t index = head * 128 + t;
-        if (low && output) output[token * H::gate + index] = result / sqrtf(scalars[4] / 128.0f + 1e-6f) * norm[t] * hc_sigmoid(p[C + index]);
+        if (low && output) output[token * H::gate + index] = result / sqrtf(scalars[4] / 128.0f + 1e-6f) * nrm * hc_sigmoid(gate_cur);
+        #pragma unroll
+        for (int c = 0; c < 3; ++c) cur[c] = next[c];
+        gate_cur = gate_next; alpha_cur = alpha_next; beta_cur = beta_next;
     }
 #else
     __shared__ float query[128], keys[128], sums[128], high[128], scalars[2];

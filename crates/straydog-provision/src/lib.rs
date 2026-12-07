@@ -238,10 +238,11 @@ pub fn fetch_drafter(root: &Path, keep_source: bool, progress: Progress) -> Resu
     build_drafter(root, keep_source, progress).map_err(|error| error.to_string())
 }
 
-/// Download (or reuse) `incoai/Qwen3.8-Flash-Next-DFlash2` into `root` and build the
-/// deterministic Q8_0 DFlash2 drafter GGUF (`Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf`).
-pub fn fetch_dflash(root: &Path, keep_source: bool, progress: Progress) -> Result<PathBuf, String> {
-    dflash2::fetch(root, keep_source, progress).map_err(|error| error.to_string())
+/// Download (or reuse) the DFlash2 drafter of the bundle's `model` (Qwen3.8-Flash-Next's or Qwen4-35B-A3B's)
+/// into `root` and build its deterministic Q8_0 GGUF (`straydog_engine::dflash2::Drafter::file_name`).
+pub fn fetch_dflash(root: &Path, model: &str, keep_source: bool, progress: Progress) -> Result<PathBuf, String> {
+    let drafter = straydog_engine::dflash2::for_model(model).ok_or_else(|| format!("{model} has no DFlash2 drafter"))?;
+    dflash2::fetch(drafter, root, keep_source, progress).map_err(|error| error.to_string())
 }
 
 fn build_drafter(root: &Path, keep_source: bool, progress: Progress) -> io::Result<PathBuf> {

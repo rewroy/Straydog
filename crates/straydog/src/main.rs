@@ -82,11 +82,14 @@ enum Command {
         #[arg(long)]
         keep_source: bool,
     },
-    /// Fetch and build the Qwen3.8 DFlash2 block-diffusion drafter (Q8_0 GGUF)
+    /// Fetch and build a DFlash2 block-diffusion drafter (Q8_0 GGUF): Qwen3.8-Flash-Next's, or Qwen4-35B-A3B's
     FetchDflash {
         /// The drafter directory
         #[arg(long = "model-draft", value_name = "DIR")]
         directory: PathBuf,
+        /// The model it drafts for: Qwen3.8-Flash-Next or Qwen4-35B-A3B
+        #[arg(long = "model-name", value_name = "MODEL", default_value = straydog_engine::bundle::MODEL)]
+        model_name: String,
         /// Keep the fetched BF16 model.safetensors
         #[arg(long)]
         keep_source: bool,
@@ -127,8 +130,8 @@ fn main() -> ExitCode {
             straydog_provision::fetch_drafter(&directory, keep_source, &progress::report)
                 .map(|path| println!("verified {}", path.display()))
         }
-        Some(Command::FetchDflash { directory, keep_source }) => {
-            straydog_provision::fetch_dflash(&directory, keep_source, &progress::report)
+        Some(Command::FetchDflash { directory, model_name, keep_source }) => {
+            straydog_provision::fetch_dflash(&directory, &model_name, keep_source, &progress::report)
                 .map(|path| println!("verified {}", path.display()))
         }
         Some(Command::Worker(args)) => worker::main(*args),

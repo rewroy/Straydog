@@ -530,6 +530,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
+name = "foldhash"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
 name = "form_urlencoded"
 version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1415,10 +1421,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash",
  "indexmap",
  "itoa",
  "memchr",
@@ -1549,7 +1556,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "straydog"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "axum",
  "clap",
@@ -1577,7 +1584,7 @@ dependencies = [
 
 [[package]]
 name = "straydog-api"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "axum",
  "futures",
@@ -1593,7 +1600,7 @@ dependencies = [
 
 [[package]]
 name = "straydog-engine"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "getrandom 0.3.4",
  "image",
@@ -1614,11 +1621,11 @@ dependencies = [
 
 [[package]]
 name = "straydog-gguf"
-version = "0.1.23"
+version = "0.1.24"
 
 [[package]]
 name = "straydog-gpu"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "bindgen",
  "cmake",
@@ -1626,7 +1633,7 @@ dependencies = [
 
 [[package]]
 name = "straydog-isolation"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "libc",
  "windows-sys 0.59.0",
@@ -1634,7 +1641,7 @@ dependencies = [
 
 [[package]]
 name = "straydog-provision"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "memmap2",
  "serde_json",

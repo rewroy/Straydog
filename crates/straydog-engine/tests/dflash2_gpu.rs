@@ -388,7 +388,7 @@ fn dflash2_real_q8_gguf_matches_dequantized_reference_and_benchmarks() {
 
     let mut backend = Backend::new(0, 2u64 << 30).expect("GPU device 0");
     backend.configure_gemm(8, true).expect("configure_gemm");
-    let specs = dflash2::tensor_specs();
+    let specs = dflash2::tensor_specs(&dflash2::QWEN38);
     let mut gpu_operands = Vec::with_capacity(DFLASH2_GPU_OPERANDS);
     for spec in &specs {
         if spec.role == TensorRole::CodebookBf16 {

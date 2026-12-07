@@ -527,8 +527,14 @@ const MULTI_GPU_LONG_PREFILL: usize = 65_536;
 /// New tokens from which a read's DeltaNet layers scan in chunks of tokens (gpu/gated_delta_chunk.hpp) where the token-by-token scan
 /// ran: a read this long spends a tenth of its time in the recurrence, and the chunked scan takes about 2.5 s off a 242K one. Its sums are in
 /// another order (README, Numerics says how far that moves the outputs). Shorter reads (a conversation's turns, the pinned tests'
-/// prompts) keep the scan, so their bits stay as they were.
+/// prompts) keep the scan, so their bits stay as they were. Qwen4-35B-A3B's reads on RDNA4 do not ([`QWEN4_CHUNKED_SCAN_READ`]).
 pub const CHUNKED_SCAN_READ: usize = 16_384;
+/// [`CHUNKED_SCAN_READ`] of Qwen4-35B-A3B in a HIP build (RDNA4; a CUDA build keeps the other, unmeasured there): every read scans in
+/// chunks and fuses its HyperConnections, whatever its length. Served reads of code (UD-Q4_K_XL, 2026-12-07, alternated twice): one R9700
+/// 2K 470 -> 436 ms, 4K 934 -> 867, 8K 1,908 -> 1,775 (-7%); two R9700 2K 260 -> 238 ms, 8K 965 -> 869 (-10%); 64 and 256 tokens
+/// unchanged. The first logits move as another batch width moves them (KL 0.013-0.074 against 0.032-0.059 for batch 512, at 512, 2K
+/// and 8K tokens, the top token kept); Qwen4 has no pinned test of short reads' bits.
+pub const QWEN4_CHUNKED_SCAN_READ: usize = 0;
 /// A partially resident model's passes in a row with a draft: one alone then keeps [`Model::partial_drawn_cut`]'s measure current.
 const PASSES_BETWEEN_LONE_ROWS: u32 = 64;
 
@@ -1383,9 +1389,10 @@ pub struct Model {
     bank_freeing: Vec<std::thread::JoinHandle<()>>,
     /// The read-ahead buffers the last layer-order pass left for the next one (STRAYDOG_LAYER_BANK_KEEP=0: freed behind each pass).
     bank_pool: Vec<crate::storage::Buffer>,
-    /// New tokens from which a read scans its DeltaNet layers in chunks ([`CHUNKED_SCAN_READ`]; [`Model::chunked_scan_from`] for a test).
+    /// New tokens from which a read scans its DeltaNet layers in chunks ([`CHUNKED_SCAN_READ`], Qwen4's [`QWEN4_CHUNKED_SCAN_READ`];
+    /// [`Model::chunked_scan_from`] for a test).
     chunked_scan_from: usize,
-    /// New tokens from which a read's HyperConnections run their up projection and finish as one kernel ([`CHUNKED_SCAN_READ`], never with
+    /// New tokens from which a read's HyperConnections run their up projection and finish as one kernel (as `chunked_scan_from`, never with
     /// STRAYDOG_HC=blas; [`Model::hc_fused_from`] for a test).
     hc_fused_from: usize,
     layer_prefill_restore_failure: Option<String>,
@@ -1627,7 +1634,7 @@ impl Model {
         let drafting = settings.speculative > 0 && weights.drafter;
         validate_geometry(&weights)?;
         let derived = settings.prefill_batch_size == DERIVED_BATCH;
-        let asked = if derived { resident_batch(group.memory()?.1) } else { settings.prefill_batch_size };
+        let asked = if derived { derived_batch(weights.shape, group.backends.len(), group.memory()?.1) } else { settings.prefill_batch_size };
         if asked > group.logical_capacity() {
             return Err("Straydog prefill exceeds this GPU workspace capacity".into());
         }
@@ -1665,7 +1672,9 @@ impl Model {
                 // The workspaces of a long read's wider batches, where the layers are in parts and what the placement left holds them.
                 // (the rows named by STRAYDOG_PREFILL_WIDE are tried whatever batch was given: a measurement of what a width is worth)
                 let named = std::env::var("STRAYDOG_PREFILL_WIDE").is_ok_and(|rows| rows != "off" && rows != "0");
-                if (derived || named) && group.parts() {
+                // (and Qwen4 alone on one RDNA4 GPU, its layers whole)
+                let alone = cfg!(feature = "hip") && weights.shape.model == crate::bundle::QWEN4 && group.backends.len() == 1;
+                if (derived || named) && (group.parts() || alone) {
                     (wide, wide_note) = wide_placement(&weights, &group, context64, batch, keep, drafting, host)?;
                 }
             }
@@ -1726,6 +1735,9 @@ impl Model {
         let mut load_seconds = vec![("state", lap(&mut clock))];
         crate::host::commit_note("states and checkpoints");
         let devices = group.backends.len();
+        // (HIP builds only: a CUDA build would take the chunked scan too, there unmeasured on short reads)
+        let qwen4_rdna = cfg!(feature = "hip") && weights.shape.model == crate::bundle::QWEN4;
+        let chunked_scan_from = if qwen4_rdna { QWEN4_CHUNKED_SCAN_READ } else { CHUNKED_SCAN_READ };
         let mut model = Model {
             group,
             cpu: None,
@@ -1754,8 +1766,8 @@ impl Model {
             bank_freeing: Vec::new(),
             bank_pool: Vec::new(),
             kept_rows: None,
-            chunked_scan_from: CHUNKED_SCAN_READ,
-            hc_fused_from: CHUNKED_SCAN_READ,
+            chunked_scan_from,
+            hc_fused_from: chunked_scan_from,
             layer_prefill_restore_failure: None,
             recovery_failure: None,
             host_kv: host,
@@ -2498,11 +2510,30 @@ const WIDE_ROWS: [usize; 1] = [8192];
 /// 4096-row batches, whose halves of 2048 rows let no exchange run beside the work; from 8192 (UD-IQ1_M on two R9700, two runs each)
 /// 8,192 tokens 2.66/2.58 -> 2.56/2.52 s, 10,000 1.83/1.84 -> 1.80/1.81, 12,000 2.15/2.16 -> 2.14/2.14, 14,000 2.52/2.54 -> 2.47/2.48.
 pub const WIDE_READ_TOKENS: usize = 8_192;
+/// A long read's batch rows for Qwen4-35B-A3B alone on one RDNA4 GPU (its derived batch is 2048, [`derived_batch`]): its device's spans
+/// take at most 4096 rows (8192 were refused, "invalid prefill span"). Served reads of code (UD-Q4_K_XL, one R9700, the default context,
+/// alternated twice, 2026-12-07): 16K 2,766-2,842 -> 2,652-2,666 ms, 128K 22,084-22,220 -> 21,089-21,155 ms; 2K and decode the same.
+const QWEN4_ONE_GPU_WIDE_ROWS: usize = 4096;
 pub fn wide_read_tokens() -> usize {
     WIDE_READ_TOKENS
 }
 /// [`Settings::prefill_batch_size`] when the batch is not given: derived from the GPU budgets.
 pub const DERIVED_BATCH: usize = 0;
+
+/// The batch a model derives ([`resident_batch`] of its budgets), but Qwen4-35B-A3B alone on one RDNA4 GPU of [`QWEN4_ONE_GPU_BUDGET`] or more
+/// takes [`QWEN4_ONE_GPU_BATCH`] (a placement that cannot hold it narrows it as any derived batch).
+pub fn derived_batch(shape: crate::shape::Shape, devices: usize, total: u64) -> usize {
+    if cfg!(feature = "hip") && shape.model == crate::bundle::QWEN4 && devices == 1 && total >= QWEN4_ONE_GPU_BUDGET {
+        return QWEN4_ONE_GPU_BATCH;
+    }
+    resident_batch(total)
+}
+/// [`derived_batch`]'s budget for Qwen4's batch of [`QWEN4_ONE_GPU_BATCH`] rows on one GPU.
+const QWEN4_ONE_GPU_BUDGET: u64 = 24 << 30;
+/// Qwen4-35B-A3B's prefill batch on one R9700 (UD-Q4_K_XL, served reads of code, -c 135168, K/V in VRAM at every width, 1024/2048/4096
+/// rows alternated twice, 2026-12-07): 2K 392/358/399 ms, 16K 3,111/2,827/2,697, 128K 24,757/22,205/21,128; decode the same. 4096 reads
+/// a 2K prompt more slowly than 2048, and a long read's wider batches are for layers in parts (`wide_placement`).
+const QWEN4_ONE_GPU_BATCH: usize = 2048;
 
 /// The rows of a prefill batch derived for a resident model on this much GPU budget in all. Under 8 GiB the batches' workspaces rest at 256 rows, with
 /// some 200 MiB more for decode's slots, and widen for a long prompt ([`Group::begin_long_prefill`]). From 48 GiB (two R9700s) it is the widest, 4096,
@@ -2577,7 +2608,8 @@ fn wide_placement(weights: &Weights, group: &Group, context: u64, batch: usize, 
     let rows: Vec<usize> = match std::env::var("STRAYDOG_PREFILL_WIDE").ok().as_deref() {
         Some("off" | "0") => return Ok((0, None)),
         Some(rows) => rows.parse().ok().into_iter().collect(),
-        None => WIDE_ROWS.to_vec(),
+        None if group.parts() => WIDE_ROWS.to_vec(),
+        None => vec![QWEN4_ONE_GPU_WIDE_ROWS],
     };
     let requirements = weights.resident_requirements(keep && weights.drafter);
     let mut note = None;

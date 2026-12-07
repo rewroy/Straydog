@@ -720,8 +720,8 @@ impl Model {
     /// The next token and its drafts through every layer with the one-token arithmetic.
     #[allow(clippy::type_complexity)]
     /// The prompt's batches from `position`, with the checkpoints of `plan`: the last batch's
-    /// logits, or None when cancelled. A read of [`CHUNKED_SCAN_READ`] new tokens or more runs its DeltaNet layers' recurrence in
-    /// chunks of tokens on every device (the same sums in another order), a shorter read token by token.
+    /// logits, or None when cancelled. A read of [`CHUNKED_SCAN_READ`] new tokens or more (Qwen4 on RDNA4: any read) runs its DeltaNet layers'
+    /// recurrence in chunks of tokens on every device (the same sums in another order), a shorter read token by token.
     pub(super) fn prefill(&mut self, tokens: &[u32], position: usize, plan: &[(usize, Vec<&'static str>)],
                cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(usize, usize)) -> Result<Option<Option<Vec<f32>>>> {
         let new_tokens = tokens.len().saturating_sub(position);
@@ -2011,10 +2011,13 @@ impl Model {
 
     /// Whether a prompt's batches overlap on two GPUs: the first device starts batch n+1 on its
     /// layers while the second finishes batch n on its own, nothing waiting on the host between
-    /// (with experts split, each also helps the other's batch on its helper stream).
+    /// (with experts split, each also helps the other's batch on its helper stream). On one device that keeps the MTP rows, each
+    /// batch's MTP pairs follow it on the stream, where its rows went to the host and back with every 512 pairs.
     pub(super) fn pipelined_prefill(&self, tokens: usize) -> Result<bool> {
+        // (one device: only where it keeps the MTP rows, Qwen4 on RDNA4 with MTP, see Group::assign_roles)
+        let devices = match self.group.backends.len() { 2 => true, 1 => self.speculative > 0 && self.group.keeps_mtp_rows(), _ => false };
         Ok(self.images.is_empty() && self.resident && !self.dflash2_active()
-           && (self.speculative == 0 || self.group.keeps_mtp_rows()) && self.group.backends.len() == 2
+           && (self.speculative == 0 || self.group.keeps_mtp_rows()) && devices
            && tokens > self.prefill_batch_size)
     }
 }

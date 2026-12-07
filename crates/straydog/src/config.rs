@@ -125,7 +125,7 @@ pub struct Options {
     /// Context in tokens, at most the model's own: Qwen3.8-Flash-Next's and Qwen4-35B-A3B's 262144, DeepSeek-V4.1-Flash-1017's 1048576 [default: 262144]
     #[arg(short = 'c', long, env = "STRAYDOG_CTX_SIZE", value_name = "N")]
     pub ctx_size: Option<u32>,
-    /// Prefill batch [default: 1024, 4096 with 48 GiB or more of GPU budget; DeepSeek-V4.1: the largest whose pass buffers take at most an eighth of a GPU's budget, 8192 down to 256, or on a card of 24 GiB or more a third of it, 32768 or 16384]
+    /// Prefill batch [default: 1024, 4096 with 48 GiB or more of GPU budget, Qwen4-35B-A3B alone on one RDNA4 GPU of 24 GiB or more 2048; DeepSeek-V4.1: the largest whose pass buffers take at most an eighth of a GPU's budget, 8192 down to 256, or on a card of 24 GiB or more a third of it, 32768 or 16384]
     #[arg(short = 'b', long, env = "STRAYDOG_BATCH_SIZE", value_name = "N",
           value_parser = clap::value_parser!(u16).range(1..=32768))]
     pub batch_size: Option<u16>,
@@ -443,17 +443,13 @@ fn bundle_of_shard(shard: &Path) -> Result<(PathBuf, Option<bundle::Id>), String
     Ok((shard.parent().unwrap().to_path_buf(), Some(id)))
 }
 
-/// The directory of the pinned drafter (MTP or DFlash2) given as a file.
+/// The directory of the pinned drafter (Qwen3.8's MTP, or a DFlash2 drafter: Qwen3.8's or Qwen4's) given as a file.
 fn drafter_directory(file: &Path) -> Result<PathBuf, String> {
     let pin = bundle::bundle(bundle::BUNDLES[0])?.drafter.ok_or("Qwen3.8's MTP drafter is not pinned")?;
     let name = file.file_name().and_then(|name| name.to_str());
-    if name != Some(pin.name.as_str()) && name != Some(straydog_engine::dflash2::FILE_NAME) {
-        return Err(format!(
-            "{} is not a pinned drafter ({} or {})",
-            file.display(),
-            pin.name,
-            straydog_engine::dflash2::FILE_NAME
-        ));
+    if name != Some(pin.name.as_str()) && !name.is_some_and(|name| straydog_engine::dflash2::by_file_name(name).is_some()) {
+        let dflash: Vec<&str> = straydog_engine::dflash2::DRAFTERS.iter().map(|drafter| drafter.file_name).collect();
+        return Err(format!("{} is not a pinned drafter ({} or {})", file.display(), pin.name, dflash.join(", ")));
     }
     Ok(file.parent().unwrap().to_path_buf())
 }
@@ -513,9 +509,10 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
         }
         None => None,
     };
-    let is_dflash2 = model_draft
-        .as_deref()
-        .is_some_and(|dir| straydog_engine::dflash2::file_in(dir).is_some());
+    // (the bundle's model's DFlash2 drafter in the drafter's directory: Qwen3.8-Flash-Next's or Qwen4-35B-A3B's)
+    let is_dflash2 = model_draft.as_deref().is_some_and(|dir| {
+        straydog_engine::dflash2::for_model(id.model).is_some_and(|drafter| dir.join(drafter.file_name).is_file())
+    });
     let max_drafts = if is_dflash2 { straydog_engine::dflash2::MAX_DRAFTS as u8 } else { 3 };
     let draft_max = options.draft_max.unwrap_or(if model_draft.is_some() { max_drafts } else { 0 });
     if draft_max > max_drafts {

@@ -15,15 +15,20 @@ impl Model {
         self.speculative > 0 && self.weights.drafter
     }
 
-    /// Whether the Qwen3.8 DFlash2 block-diffusion drafter is active for this model.
+    /// Whether the DFlash2 block-diffusion drafter is active for this model.
     #[inline]
     pub(super) fn dflash2_active(&self) -> bool {
         self.speculative > 0 && self.weights.dflash2
     }
 
+    /// This model's DFlash2 drafter (Qwen3.8-Flash-Next's or Qwen4-35B-A3B's).
+    pub(super) fn dflash2_drafter(&self) -> Result<&'static dflash2::Drafter> {
+        dflash2::for_model(self.weights.shape.model).ok_or_else(|| format!("{} has no DFlash2 drafter", self.weights.shape.model))
+    }
+
     /// Build the 79 GPU-resident DFlash2 operands in `Backend::dflash2_create` order.
     pub(super) fn dflash2_operands(&self) -> Result<Vec<Operand<'_>>> {
-        let specs = dflash2::tensor_specs();
+        let specs = dflash2::tensor_specs(self.dflash2_drafter()?);
         let mut operands = Vec::with_capacity(DFLASH2_GPU_OPERANDS);
         for spec in &specs {
             if spec.role == TensorRole::CodebookBf16 {
@@ -45,13 +50,18 @@ impl Model {
         Ok(operands)
     }
 
-    /// Build the 79 GPU-resident DFlash2 operands for one TP=2 part (`part` in `0..2`):
-    /// attention heads split 16/4 per GPU, MLP intermediate split 4096 (part 0) / 3584 (part 1)
-    /// so every split dimension is a multiple of 512 for 1088B warp-tiled SoA Q8_0.
+    /// Build the 79 GPU-resident DFlash2 operands for one TP=2 part (`part` in `0..2`): half the attention heads a GPU
+    /// (Qwen3.8's 16 Q / 4 KV, Qwen4's 8 / 1), the MLP intermediate split so every split dimension is a multiple of 512 for
+    /// 1088B warp-tiled SoA Q8_0 (Qwen3.8's 7680 as 4096 / 3584, Qwen4's 6144 as 3072 / 3072; the GPU library's
+    /// DFlash2Shape::tp_inter0).
     pub(super) fn dflash2_part_operands(&self, part: usize) -> Result<Vec<Operand<'_>>> {
+        let drafter = self.dflash2_drafter()?;
         let p = part as u64;
-        let (mlp_first, mlp_width) = if part == 0 { (0u64, 4096u64) } else { (4096u64, 3584u64) };
-        let specs = dflash2::tensor_specs();
+        let (hidden, inter) = (drafter.hidden as u64, drafter.intermediate as u64);
+        let (q_half, kv_half) = (drafter.q_dim() as u64 / 2, drafter.kv_dim() as u64 / 2);
+        let first_share = if drafter.intermediate == 7680 { 4096u64 } else { inter / 2 };
+        let (mlp_first, mlp_width) = if part == 0 { (0u64, first_share) } else { (first_share, inter - first_share) };
+        let specs = dflash2::tensor_specs(drafter);
         let mut operands = Vec::with_capacity(DFLASH2_GPU_OPERANDS);
         for spec in &specs {
             if spec.role == TensorRole::CodebookBf16 {
@@ -59,15 +69,15 @@ impl Model {
             }
             let name = &spec.gguf_name;
             let op = if name.ends_with(".attn_q.weight") {
-                self.part_rows(name, part, &[(2048 * p, 2048)], 2048, dflash2::HIDDEN as u64)?
+                self.part_rows(name, part, &[(q_half * p, q_half)], q_half, hidden)?
             } else if name.ends_with(".attn_k.weight") || name.ends_with(".attn_v.weight") {
-                self.part_rows(name, part, &[(512 * p, 512)], 512, dflash2::HIDDEN as u64)?
+                self.part_rows(name, part, &[(kv_half * p, kv_half)], kv_half, hidden)?
             } else if name.ends_with(".attn_output.weight") {
-                self.part_columns(name, part, &[(2048 * p, 2048)], dflash2::HIDDEN as u64, dflash2::Q_DIM as u64)?
+                self.part_columns(name, part, &[(q_half * p, q_half)], hidden, 2 * q_half)?
             } else if name.ends_with(".ffn_gate.weight") || name.ends_with(".ffn_up.weight") {
-                self.part_rows(name, part, &[(mlp_first, mlp_width)], mlp_width, dflash2::HIDDEN as u64)?
+                self.part_rows(name, part, &[(mlp_first, mlp_width)], mlp_width, hidden)?
             } else if name.ends_with(".ffn_down.weight") {
-                self.part_columns(name, part, &[(mlp_first, mlp_width)], dflash2::HIDDEN as u64, dflash2::INTERMEDIATE as u64)?
+                self.part_columns(name, part, &[(mlp_first, mlp_width)], hidden, inter)?
             } else {
                 let tensor = self.weights.tensor(name)?;
                 let (raw, kind) = self.weights.raw(name, 0, None)?;

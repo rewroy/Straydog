@@ -231,7 +231,8 @@ impl Group {
     }
 
     /// With two devices, what each plans for: help in a workspace of its own under expert
-    /// parallelism (which needs the GEMM options), and the second's kept MTP rows.
+    /// parallelism (which needs the GEMM options), and the second's kept MTP rows. Qwen4 on one RDNA4 device keeps them too: its
+    /// deferred prompt then runs each batch's MTP pairs behind the batch, where they went to the host and back ([`Group::keeps_mtp_rows`]).
     fn assign_roles(&mut self) -> Result<()> {
         if self.backends.len() == 2 {
             let parallel = self.expert_parallel()?;
@@ -239,6 +240,9 @@ impl Group {
                 backend.expert_parallel = parallel;
             }
             self.backends[1].keeps_mtp_rows = true;
+        } else if self.backends.len() == 1 && cfg!(feature = "hip") && self.shape.model == crate::bundle::QWEN4 {
+            self.backends[0].keeps_mtp_rows = true;
+            self.backends[0].keeps_mtp_rows_alone = true;
         }
         Ok(())
     }
@@ -748,7 +752,7 @@ impl Group {
     /// Whether a deferred prompt's MTP pairs stay on the MTP layer's device (see [`Backend::mtp_keep`]).
     pub fn keeps_mtp_rows(&self) -> bool {
         let mtp = self.owner(self.shape.mtp_layer());
-        self.backends[mtp].keeps_mtp_rows && self.owner(self.shape.layers - 1) == mtp && self.owner(0) != mtp
+        self.backends[mtp].keeps_mtp_rows && self.owner(self.shape.layers - 1) == mtp && (self.owner(0) != mtp || self.backends.len() == 1)
     }
 
     pub fn mtp_keep(&mut self, steps: u64, previous: u64, host: Option<&[f32]>) -> Result<()> {
@@ -1243,6 +1247,15 @@ impl Group {
     /// A draft's vocabulary on the MTP layer's device when the head is split across the GPUs (see
     /// [`Backend::draft_vocabulary`]); false (nothing done) when it is not.
     pub fn draft_vocabulary(&mut self, head: &Operand, rows: u64, tokens: &[u32], reset: bool) -> Result<bool> {
+        // (Qwen4 alone on one RDNA4 device: its MTP drafts read the head's first rows and the noted tokens' on that device, where they
+        // read all 248,320 rows, 417 MB of Q6_K, 0.67 ms a draft of a 13.3 ms pass on an R9700; the flag is set with the vocabulary)
+        if self.backends.len() == 1 && cfg!(feature = "hip") && self.shape.model == crate::bundle::QWEN4 {
+            if reset && tokens.is_empty() {
+                self.backends[0].pipeline_setup(false, false, true)?;
+            }
+            self.backends[0].draft_vocabulary(head, rows, tokens, reset)?;
+            return Ok(true);
+        }
         if !(self.expert_parallel()? && self.linked) {
             return Ok(false);
         }
@@ -1259,13 +1272,15 @@ impl Group {
         Ok(true)
     }
 
-    /// Bitmask over the 5 DFlash2 target tap layers `[5, 15, 25, 35, 45]` owned by device `index`.
+    /// Bitmask over the drafter's 5 DFlash2 target tap layers (Qwen3.8's `[5, 15, 25, 35, 45]`, Qwen4's `[19, 23, 27, 31, 35]`)
+    /// owned by device `index`.
     fn dflash2_slot_mask(&self, index: usize) -> u32 {
         if self.parts || self.backends.len() == 1 {
             return 0x1f;
         }
+        let layers = crate::dflash2::for_model(self.shape.model).map_or(crate::dflash2::TARGET_LAYERS, |drafter| drafter.target_layers);
         let mut mask = 0u32;
-        for (slot, &layer) in crate::dflash2::TARGET_LAYERS.iter().enumerate() {
+        for (slot, &layer) in layers.iter().enumerate() {
             if self.owner(layer) == index {
                 mask |= 1u32 << slot;
             }

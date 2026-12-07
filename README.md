@@ -45,7 +45,7 @@ straydog
 
 `straydog setup` lists the pinned bundles that can run on your machine, recommends one, checks free
 disk space, resumes or verifies existing files, fetches optional extras (DSpark and vision for
-DeepSeek-V4.1; MTP or DFlash2 and vision for Qwen3.8), and writes `config.toml` in the platform's
+DeepSeek-V4.1; MTP or DFlash2 and vision for Qwen3.8; DFlash2 and vision for Qwen4), and writes `config.toml` in the platform's
 config directory.
 
 Every interactive prompt also has a CLI flag for scripting:
@@ -82,6 +82,9 @@ straydog -m ~/models/IQ3_S -md ~/models/dflash2 -gpu 0,1 --api-key-file ~/.stray
 # Qwen4-35B-A3B (its GGUF holds its MTP layer: it drafts with it, nothing more to fetch)
 straydog fetch -m ~/models/qwen4 --model-name Qwen4-35B-A3B --quant UD-Q4_K_XL
 straydog -m ~/models/qwen4 -gpu 0,1 --api-key-file ~/.straydog-key
+# or with its DFlash2 drafter (~0.8 GB download)
+straydog fetch-dflash --model-draft ~/models/qwen4-dflash2 --model-name Qwen4-35B-A3B
+straydog -m ~/models/qwen4 -md ~/models/qwen4-dflash2 -gpu 0,1 --api-key-file ~/.straydog-key
 ```
 
 Like `llama-server`, running `straydog` with no subcommand starts the HTTP server on
@@ -130,6 +133,11 @@ continue to map to the corresponding ISTA-DASLab bundles automatically.
   (`--draft-max`, default `3`).
 - **Qwen4 MTP**: The model's own GGUF holds its MTP layer, so it drafts without `-md` or a
   download (up to 3 drafts per pass; `--draft-max 0` turns drafting off).
+- **Qwen4 DFlash2 (`--dflash` / `straydog fetch-dflash --model-name Qwen4-35B-A3B`)**: Five-layer
+  causal block-diffusion drafter converted on CPU from `RadixArk/Qwen4-35B-A3B-Dflash2` (the
+  repository states no license; ~0.8 GB download) into `Qwen4-35B-A3B-DFlash2-Q8_0.gguf` (539 MB),
+  up to 7 drafts per pass. It wins on long reasoning such as math (on two R9700, 3.8 tokens a pass
+  against MTP's 2.8) and loses in agent sessions (201 against 252 tok/s), so MTP stays the default.
 - **DeepSeek-V4.1 DSpark**: 8.0 GB three-stage block drafter downloaded into `dspark/` by `setup`
   and `fetch` and picked up automatically (`DS41_DSPARK=0` disables it).
 - **Vision**: `fetch` / `setup` builds DeepSeek-V4.1's vision encoder from the official checkpoint
@@ -249,6 +257,8 @@ Full KL-divergence and accuracy measurements for each row are recorded in
 | Qwen3.8 prompt routed experts (CUDA `sm_80+`, IQ2/IQ3/IQ4/type-42) | Per-32 INT8 activations with F32 scale, INT32 dots, F32 accumulation | `STRAYDOG_PROMPT_Q8=0` |
 | Qwen3.8 long-prompt DeltaNet scan (16K+ new tokens) | 16-token chunked scan (BF16-split F32 on RDNA4; FP16 tensor-core on CUDA `sm_80+`) | `STRAYDOG_GDN_SCAN=fp32` (CUDA); none on RDNA4 |
 | Qwen3.8 long-prompt HyperConnections (RDNA4, FP16) | Fused up-projection + finish on matrix cores | `--gemm fp32` |
+| Qwen4 prompt DeltaNet scan and HyperConnections (every read) | The same chunked scan and fused finish as Qwen3.8's long prompts (RDNA4) | none |
+| Qwen4 decode/verify routed and shared experts (RDNA4, one GPU or two) | Per-32 INT8 inputs with F32 scale, exact INT32 dots over the K-quant rows | `STRAYDOG_EXPERT_Q8=0`, `STRAYDOG_MOE_DOWN_Q8=0` |
 | Qwen3.8 decode/verify dense projections (`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/`Q8_0`) | Per-32 INT8 inputs with F32 scale, exact INT32 dots | `STRAYDOG_Q8=0` |
 | Qwen3.8 decode/verify experts gate+up (CUDA default) | Per-32 INT8 inputs (`STRAYDOG_EXPERT_Q8=2` on CUDA; opt-in on HIP) | `STRAYDOG_EXPERT_Q8=0` |
 | Qwen3.8 K/V cache | Q8_0 (int8 per 32 values + FP16 scale), dequantized into F32 sums | `STRAYDOG_KV=f16` |

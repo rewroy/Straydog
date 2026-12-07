@@ -1,10 +1,10 @@
-//! Qwen3.8-Flash-Next DFlash2 block-diffusion speculative drafter metadata, header
-//! validation, and host-side [`CandidateSelector`].
+//! DFlash2 block-diffusion speculative drafters (Qwen3.8-Flash-Next's and Qwen4-35B-A3B's): their
+//! metadata, header validation, and host-side [`CandidateSelector`].
 //!
-//! Official weights: `incoai/Qwen3.8-Flash-Next-DFlash2` (`Apache-2.0`), five dense Qwen3
-//! layers with 2-tap grouped dynamic causal convolutions, non-causal sliding-window
-//! attention (`sliding_window = 2048`), and a rank-256 bilinear candidate selector over the
-//! top-16 logits from the target model's shared `lm_head`.
+//! Each is five dense Qwen3 layers with 2-tap grouped dynamic causal convolutions, sliding-window
+//! attention (`sliding_window = 2048`; Qwen3.8's non-causal, Qwen4's causal), and a rank-256 bilinear
+//! candidate selector over the top-16 logits from the target model's shared `lm_head`; its input is
+//! the target's layer outputs at five layers, each the mean of the four HyperConnection streams.
 //!
 //! Keeping the two 248,320 x 256 BF16 codebooks (254 MB) in host memory avoids consuming
 //! VRAM for rows where a single draft pass touches at most `7 * 17` rows (~60 KB).
@@ -14,41 +14,165 @@ use std::collections::HashMap;
 use crate::model::Rng;
 use crate::sampling::{self, Generated, Sampling};
 
-pub const ARCHITECTURE: &str = "qwen38_dflash2";
 pub const DRAFTER_KIND: &str = "dflash2";
-pub const FILE_NAME: &str = "Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf";
 
-pub const SOURCE_REPO: &str = "incoai/Qwen3.8-Flash-Next-DFlash2";
-pub const SOURCE_REVISION: &str = "a22a1744e85c17364dcc54a6a420af7135d4c7f6";
+/// One DFlash2 drafter: the target model it drafts for, where its weights come from, and its shape.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Drafter {
+    /// The target bundle's model ([`crate::bundle::MODEL`], [`crate::bundle::QWEN4`]).
+    pub model: &'static str,
+    /// The converted GGUF's `general.architecture`.
+    pub architecture: &'static str,
+    pub file_name: &'static str,
+    pub source_repo: &'static str,
+    pub source_revision: &'static str,
+    /// The source repository's license, where it names one.
+    pub source_license: Option<&'static str>,
+    pub source_weights_bytes: u64,
+    pub source_weights_sha256: &'static str,
+    pub source_config_bytes: u64,
+    pub source_config_sha256: &'static str,
+    pub hidden: usize,
+    pub intermediate: usize,
+    pub q_heads: usize,
+    pub kv_heads: usize,
+    /// The target layers whose completed outputs feed the drafter, in the order of its features.
+    pub target_layers: [usize; 5],
+    pub rope_theta: f32,
+    /// Whether a block's positions attend only to those before them (Qwen4's) or to the whole block (Qwen3.8's).
+    pub causal: bool,
+    /// Size and SHA-256 of the deterministic Q8_0 GGUF `straydog_provision::dflash2::convert` builds from `source_revision`.
+    pub pinned_gguf_bytes: Option<u64>,
+    pub pinned_gguf_sha256: Option<&'static str>,
+}
+
+impl Drafter {
+    pub const fn q_dim(&self) -> usize {
+        self.q_heads * HEAD_DIM
+    }
+
+    pub const fn kv_dim(&self) -> usize {
+        self.kv_heads * HEAD_DIM
+    }
+
+    pub const fn target_feature_dim(&self) -> usize {
+        self.target_layers.len() * self.hidden
+    }
+
+    pub const fn conv_groups(&self) -> usize {
+        self.hidden / CONV_GROUP
+    }
+
+    pub const fn conv_proj_dim(&self) -> usize {
+        2 * CONV_KERNEL * self.conv_groups()
+    }
+
+    /// Pinned [`crate::bundle::Asset`] metadata for the converted Q8_0 GGUF.
+    pub fn asset(&self) -> crate::bundle::Asset {
+        crate::bundle::Asset {
+            name: self.file_name.to_string(),
+            bytes: self.pinned_gguf_bytes.unwrap_or(0),
+            sha256: self.pinned_gguf_sha256.unwrap_or("").to_string(),
+        }
+    }
+}
+
+/// Qwen3.8-Flash-Next's: `incoai/Qwen3.8-Flash-Next-DFlash2` (`Apache-2.0`).
+pub const QWEN38: Drafter = Drafter {
+    model: crate::bundle::MODEL,
+    architecture: "qwen38_dflash2",
+    file_name: "Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf",
+    source_repo: "incoai/Qwen3.8-Flash-Next-DFlash2",
+    source_revision: "a22a1744e85c17364dcc54a6a420af7135d4c7f6",
+    source_license: Some("Apache-2.0"),
+    source_weights_bytes: 1_206_140_008,
+    source_weights_sha256: "d6723f2a359eaf33ec0c95f22ae8edda896774020c552296a85e1913b4d3186f",
+    source_config_bytes: 1_236,
+    source_config_sha256: "2409575986f9ea24d455343eb469c0e6940def5edab1d1be503bb8eb4cc3b1b9",
+    hidden: 2560,
+    intermediate: 7680,
+    q_heads: 32,
+    kv_heads: 8,
+    target_layers: [5, 15, 25, 35, 45],
+    rope_theta: 10_000.0,
+    causal: false,
+    pinned_gguf_bytes: Some(760_351_456),
+    pinned_gguf_sha256: Some("4b1e8b371b47703ee9b6a92ef4c308b17b3ff1d1106573bff3ce1c6c07b73b22"),
+};
+
+/// Qwen4-35B-A3B's: `RadixArk/Qwen4-35B-A3B-Dflash2` (its card names no license).
+pub const QWEN4: Drafter = Drafter {
+    model: crate::bundle::QWEN4,
+    architecture: "qwen4_dflash2",
+    file_name: "Qwen4-35B-A3B-DFlash2-Q8_0.gguf",
+    source_repo: "RadixArk/Qwen4-35B-A3B-Dflash2",
+    source_revision: "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
+    source_license: None,
+    source_weights_bytes: 790_326_352,
+    source_weights_sha256: "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d",
+    source_config_bytes: 2_072,
+    source_config_sha256: "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f",
+    hidden: 2048,
+    intermediate: 6144,
+    q_heads: 16,
+    kv_heads: 2,
+    target_layers: [19, 23, 27, 31, 35],
+    rope_theta: 10_000_000.0,
+    causal: true,
+    pinned_gguf_bytes: Some(539_372_256),
+    pinned_gguf_sha256: Some("391ee123790cfa7b7fd474211e1c4a8968855afdfed98b5c051ceb4a9af329c6"),
+};
+
+/// Every drafter Straydog runs.
+pub const DRAFTERS: [&Drafter; 2] = [&QWEN38, &QWEN4];
+
+/// The drafter of the target bundle's `model`.
+pub fn for_model(model: &str) -> Option<&'static Drafter> {
+    DRAFTERS.into_iter().find(|drafter| drafter.model == model)
+}
+
+/// The drafter whose converted GGUF has this `general.architecture`.
+pub fn by_architecture(architecture: &str) -> Option<&'static Drafter> {
+    DRAFTERS.into_iter().find(|drafter| drafter.architecture == architecture)
+}
+
+/// The drafter whose converted GGUF has this file name.
+pub fn by_file_name(name: &str) -> Option<&'static Drafter> {
+    DRAFTERS.into_iter().find(|drafter| drafter.file_name == name)
+}
+
+// Qwen3.8's drafter by its old names.
+pub const ARCHITECTURE: &str = QWEN38.architecture;
+pub const FILE_NAME: &str = QWEN38.file_name;
+pub const SOURCE_REPO: &str = QWEN38.source_repo;
+pub const SOURCE_REVISION: &str = QWEN38.source_revision;
 pub const SOURCE_WEIGHTS_FILE: &str = "model.safetensors";
-pub const SOURCE_WEIGHTS_BYTES: u64 = 1_206_140_008;
-pub const SOURCE_WEIGHTS_SHA256: &str =
-    "d6723f2a359eaf33ec0c95f22ae8edda896774020c552296a85e1913b4d3186f";
-pub const SOURCE_CONFIG_BYTES: u64 = 1_236;
-pub const SOURCE_CONFIG_SHA256: &str =
-    "2409575986f9ea24d455343eb469c0e6940def5edab1d1be503bb8eb4cc3b1b9";
+pub const SOURCE_WEIGHTS_BYTES: u64 = QWEN38.source_weights_bytes;
+pub const SOURCE_WEIGHTS_SHA256: &str = QWEN38.source_weights_sha256;
+pub const SOURCE_CONFIG_BYTES: u64 = QWEN38.source_config_bytes;
+pub const SOURCE_CONFIG_SHA256: &str = QWEN38.source_config_sha256;
 
 pub const LAYERS: usize = 5;
-pub const HIDDEN: usize = 2560;
-pub const INTERMEDIATE: usize = 7680;
-pub const Q_HEADS: usize = 32;
-pub const KV_HEADS: usize = 8;
+pub const HIDDEN: usize = QWEN38.hidden;
+pub const INTERMEDIATE: usize = QWEN38.intermediate;
+pub const Q_HEADS: usize = QWEN38.q_heads;
+pub const KV_HEADS: usize = QWEN38.kv_heads;
 pub const HEAD_DIM: usize = 128;
-pub const Q_DIM: usize = Q_HEADS * HEAD_DIM; // 4096
-pub const KV_DIM: usize = KV_HEADS * HEAD_DIM; // 1024
+pub const Q_DIM: usize = QWEN38.q_dim(); // 4096
+pub const KV_DIM: usize = QWEN38.kv_dim(); // 1024
 pub const SLIDING_WINDOW: usize = 2048;
 pub const BLOCK_SIZE: usize = 8;
 pub const MAX_DRAFTS: usize = BLOCK_SIZE - 1;
-pub const TARGET_LAYERS: [usize; 5] = [5, 15, 25, 35, 45];
-pub const TARGET_FEATURE_DIM: usize = TARGET_LAYERS.len() * HIDDEN; // 12800
+pub const TARGET_LAYERS: [usize; 5] = QWEN38.target_layers;
+pub const TARGET_FEATURE_DIM: usize = QWEN38.target_feature_dim(); // 12800
 pub const CONV_KERNEL: usize = 2;
 pub const CONV_GROUP: usize = 16;
-pub const CONV_GROUPS: usize = HIDDEN / CONV_GROUP; // 160
-pub const CONV_PROJ_DIM: usize = 2 * CONV_KERNEL * CONV_GROUPS; // 640
+pub const CONV_GROUPS: usize = QWEN38.conv_groups(); // 160
+pub const CONV_PROJ_DIM: usize = QWEN38.conv_proj_dim(); // 640
 pub const MASK_TOKEN_ID: u32 = 248_077;
 pub const SELECTOR_RANK: usize = 256;
 pub const SELECTOR_TOP_K: usize = 16;
-pub const ROPE_THETA: f32 = 10_000.0;
+pub const ROPE_THETA: f32 = QWEN38.rope_theta;
 pub const RMS_EPS: f32 = 1e-6;
 pub const VOCABULARY: usize = 248_320;
 pub const TENSOR_COUNT: usize = 6 + LAYERS * 15; // 81
@@ -79,31 +203,34 @@ pub struct TensorSpec {
     pub role: TensorRole,
 }
 
-/// Exact deterministic list of all 81 tensors in a Qwen3.8 DFlash2 GGUF file.
-pub fn tensor_specs() -> Vec<TensorSpec> {
+/// Exact deterministic list of all 81 tensors in a DFlash2 GGUF file of `drafter`'s shape.
+pub fn tensor_specs(drafter: &Drafter) -> Vec<TensorSpec> {
+    let (hidden, intermediate) = (drafter.hidden as u64, drafter.intermediate as u64);
+    let (q_dim, kv_dim) = (drafter.q_dim() as u64, drafter.kv_dim() as u64);
+    let (features, conv_proj) = (drafter.target_feature_dim() as u64, drafter.conv_proj_dim() as u64);
     let mut specs = Vec::with_capacity(TENSOR_COUNT);
     specs.push(TensorSpec {
         gguf_name: "dflash.fc.weight".into(),
         source_name: "fc.weight".into(),
-        gguf_dims: vec![TARGET_FEATURE_DIM as u64, HIDDEN as u64],
+        gguf_dims: vec![features, hidden],
         role: TensorRole::Linear,
     });
     specs.push(TensorSpec {
         gguf_name: "dflash.hidden_norm.weight".into(),
         source_name: "hidden_norm.weight".into(),
-        gguf_dims: vec![HIDDEN as u64],
+        gguf_dims: vec![hidden],
         role: TensorRole::Float32,
     });
     specs.push(TensorSpec {
         gguf_name: "dflash.norm.weight".into(),
         source_name: "norm.weight".into(),
-        gguf_dims: vec![HIDDEN as u64],
+        gguf_dims: vec![hidden],
         role: TensorRole::Float32,
     });
     specs.push(TensorSpec {
         gguf_name: "dflash.selector.hidden_proj.weight".into(),
         source_name: "candidate_selector.hidden_projection.weight".into(),
-        gguf_dims: vec![HIDDEN as u64, SELECTOR_RANK as u64],
+        gguf_dims: vec![hidden, SELECTOR_RANK as u64],
         role: TensorRole::Linear,
     });
     specs.push(TensorSpec {
@@ -122,21 +249,21 @@ pub fn tensor_specs() -> Vec<TensorSpec> {
         let g = |suffix: &str| format!("dflash.blk.{layer}.{suffix}");
         let s = |suffix: &str| format!("layers.{layer}.{suffix}");
         let layer_specs = [
-            (g("attn_norm.weight"), s("input_layernorm.weight"), vec![HIDDEN as u64], TensorRole::Float32),
-            (g("attn_conv.base_kernel"), s("attention_conv.base_kernel"), vec![HIDDEN as u64, CONV_KERNEL as u64, 2], TensorRole::Float32),
-            (g("attn_conv.kernel_proj.weight"), s("attention_conv.kernel_projection.weight"), vec![HIDDEN as u64, CONV_PROJ_DIM as u64], TensorRole::Linear),
-            (g("attn_q.weight"), s("self_attn.q_proj.weight"), vec![HIDDEN as u64, Q_DIM as u64], TensorRole::Linear),
-            (g("attn_k.weight"), s("self_attn.k_proj.weight"), vec![HIDDEN as u64, KV_DIM as u64], TensorRole::Linear),
-            (g("attn_v.weight"), s("self_attn.v_proj.weight"), vec![HIDDEN as u64, KV_DIM as u64], TensorRole::Linear),
-            (g("attn_output.weight"), s("self_attn.o_proj.weight"), vec![Q_DIM as u64, HIDDEN as u64], TensorRole::Linear),
+            (g("attn_norm.weight"), s("input_layernorm.weight"), vec![hidden], TensorRole::Float32),
+            (g("attn_conv.base_kernel"), s("attention_conv.base_kernel"), vec![hidden, CONV_KERNEL as u64, 2], TensorRole::Float32),
+            (g("attn_conv.kernel_proj.weight"), s("attention_conv.kernel_projection.weight"), vec![hidden, conv_proj], TensorRole::Linear),
+            (g("attn_q.weight"), s("self_attn.q_proj.weight"), vec![hidden, q_dim], TensorRole::Linear),
+            (g("attn_k.weight"), s("self_attn.k_proj.weight"), vec![hidden, kv_dim], TensorRole::Linear),
+            (g("attn_v.weight"), s("self_attn.v_proj.weight"), vec![hidden, kv_dim], TensorRole::Linear),
+            (g("attn_output.weight"), s("self_attn.o_proj.weight"), vec![q_dim, hidden], TensorRole::Linear),
             (g("attn_q_norm.weight"), s("self_attn.q_norm.weight"), vec![HEAD_DIM as u64], TensorRole::Float32),
             (g("attn_k_norm.weight"), s("self_attn.k_norm.weight"), vec![HEAD_DIM as u64], TensorRole::Float32),
-            (g("ffn_norm.weight"), s("post_attention_layernorm.weight"), vec![HIDDEN as u64], TensorRole::Float32),
-            (g("ffn_conv.base_kernel"), s("mlp_conv.base_kernel"), vec![HIDDEN as u64, CONV_KERNEL as u64, 2], TensorRole::Float32),
-            (g("ffn_conv.kernel_proj.weight"), s("mlp_conv.kernel_projection.weight"), vec![HIDDEN as u64, CONV_PROJ_DIM as u64], TensorRole::Linear),
-            (g("ffn_gate.weight"), s("mlp.gate_proj.weight"), vec![HIDDEN as u64, INTERMEDIATE as u64], TensorRole::Linear),
-            (g("ffn_up.weight"), s("mlp.up_proj.weight"), vec![HIDDEN as u64, INTERMEDIATE as u64], TensorRole::Linear),
-            (g("ffn_down.weight"), s("mlp.down_proj.weight"), vec![INTERMEDIATE as u64, HIDDEN as u64], TensorRole::Linear),
+            (g("ffn_norm.weight"), s("post_attention_layernorm.weight"), vec![hidden], TensorRole::Float32),
+            (g("ffn_conv.base_kernel"), s("mlp_conv.base_kernel"), vec![hidden, CONV_KERNEL as u64, 2], TensorRole::Float32),
+            (g("ffn_conv.kernel_proj.weight"), s("mlp_conv.kernel_projection.weight"), vec![hidden, conv_proj], TensorRole::Linear),
+            (g("ffn_gate.weight"), s("mlp.gate_proj.weight"), vec![hidden, intermediate], TensorRole::Linear),
+            (g("ffn_up.weight"), s("mlp.up_proj.weight"), vec![hidden, intermediate], TensorRole::Linear),
+            (g("ffn_down.weight"), s("mlp.down_proj.weight"), vec![intermediate, hidden], TensorRole::Linear),
         ];
         for (gguf_name, source_name, gguf_dims, role) in layer_specs {
             specs.push(TensorSpec { gguf_name, source_name, gguf_dims, role });
@@ -145,15 +272,13 @@ pub fn tensor_specs() -> Vec<TensorSpec> {
     specs
 }
 
-/// Validate a parsed GGUF header as a Qwen3.8 DFlash2 drafter.
-pub fn validate_header(header: &straydog_gguf::ModelHeader) -> Result<(), String> {
-    if header.shard_count != 1 || header.architecture != ARCHITECTURE {
-        return Err(format!(
-            "Straydog DFlash2 header mismatch: architecture={:?}, shards={}",
-            header.architecture, header.shard_count
-        ));
-    }
-    let specs = tensor_specs();
+/// Validate a parsed GGUF header as a DFlash2 drafter, returning which one it is.
+pub fn validate_header(header: &straydog_gguf::ModelHeader) -> Result<&'static Drafter, String> {
+    let drafter = by_architecture(&header.architecture).filter(|_| header.shard_count == 1).ok_or_else(|| format!(
+        "Straydog DFlash2 header mismatch: architecture={:?}, shards={}",
+        header.architecture, header.shard_count
+    ))?;
+    let specs = tensor_specs(drafter);
     if header.tensors.len() != specs.len() {
         return Err(format!(
             "Straydog DFlash2 tensor count mismatch: got {}, expected {}",
@@ -183,28 +308,26 @@ pub fn validate_header(header: &straydog_gguf::ModelHeader) -> Result<(), String
             ));
         }
     }
-    Ok(())
+    Ok(drafter)
 }
 
-/// Exact pinned artifact size and SHA-256 of the deterministic Q8_0 GGUF built by
-/// `straydog_provision::dflash2::convert` from `SOURCE_REVISION` (`model.safetensors`).
-pub const PINNED_GGUF_BYTES: Option<u64> = Some(760_351_456);
-pub const PINNED_GGUF_SHA256: Option<&str> =
-    Some("4b1e8b371b47703ee9b6a92ef4c308b17b3ff1d1106573bff3ce1c6c07b73b22");
+/// Qwen3.8's converted GGUF, pinned (see [`Drafter::pinned_gguf_bytes`]).
+pub const PINNED_GGUF_BYTES: Option<u64> = QWEN38.pinned_gguf_bytes;
+pub const PINNED_GGUF_SHA256: Option<&str> = QWEN38.pinned_gguf_sha256;
 
-/// Pinned [`crate::bundle::Asset`] metadata for the converted Q8_0 DFlash2 GGUF.
+/// Pinned [`crate::bundle::Asset`] metadata for Qwen3.8's converted Q8_0 DFlash2 GGUF.
 pub fn asset() -> crate::bundle::Asset {
-    crate::bundle::Asset {
-        name: FILE_NAME.to_string(),
-        bytes: PINNED_GGUF_BYTES.unwrap_or(0),
-        sha256: PINNED_GGUF_SHA256.unwrap_or("").to_string(),
-    }
+    QWEN38.asset()
 }
 
-/// Returns the DFlash2 GGUF path inside `dir` when present.
+/// The DFlash2 GGUF inside `dir`, of any drafter, and which drafter's it is.
+pub fn find_in(dir: &std::path::Path) -> Option<(std::path::PathBuf, &'static Drafter)> {
+    DRAFTERS.into_iter().map(|drafter| (dir.join(drafter.file_name), drafter)).find(|(path, _)| path.is_file())
+}
+
+/// Returns the DFlash2 GGUF path inside `dir` when present (of any drafter).
 pub fn file_in(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let path = dir.join(FILE_NAME);
-    path.is_file().then_some(path)
+    find_in(dir).map(|(path, _)| path)
 }
 
 /// Softmax probability of the top-1 candidate over the scored top-K list.
@@ -549,13 +672,39 @@ mod tests {
 
     #[test]
     fn tensor_spec_count_and_uniqueness() {
-        let specs = tensor_specs();
-        assert_eq!(specs.len(), TENSOR_COUNT);
-        assert_eq!(specs.len(), 81);
-        let unique_gguf: std::collections::HashSet<&str> = specs.iter().map(|s| s.gguf_name.as_str()).collect();
-        let unique_src: std::collections::HashSet<&str> = specs.iter().map(|s| s.source_name.as_str()).collect();
-        assert_eq!(unique_gguf.len(), 81);
-        assert_eq!(unique_src.len(), 81);
+        for drafter in DRAFTERS {
+            let specs = tensor_specs(drafter);
+            assert_eq!(specs.len(), TENSOR_COUNT);
+            assert_eq!(specs.len(), 81);
+            let unique_gguf: std::collections::HashSet<&str> = specs.iter().map(|s| s.gguf_name.as_str()).collect();
+            let unique_src: std::collections::HashSet<&str> = specs.iter().map(|s| s.source_name.as_str()).collect();
+            assert_eq!(unique_gguf.len(), 81);
+            assert_eq!(unique_src.len(), 81);
+        }
+    }
+
+    /// Qwen4's drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`): its tensors at the shapes its safetensors header gives (in source
+    /// order, the outer dimension first), and the drafters found by model, architecture and file name.
+    #[test]
+    fn qwen4_drafter_shapes_and_lookups() {
+        let specs = tensor_specs(&QWEN4);
+        let shape = |name: &str| -> Vec<u64> {
+            specs.iter().find(|s| s.source_name == name).unwrap().gguf_dims.iter().rev().copied().collect()
+        };
+        assert_eq!(shape("fc.weight"), vec![2048, 10240]);
+        assert_eq!(shape("candidate_selector.hidden_projection.weight"), vec![256, 2048]);
+        assert_eq!(shape("layers.0.attention_conv.kernel_projection.weight"), vec![512, 2048]);
+        assert_eq!(shape("layers.0.attention_conv.base_kernel"), vec![2, 2, 2048]);
+        assert_eq!(shape("layers.0.self_attn.q_proj.weight"), vec![2048, 2048]);
+        assert_eq!(shape("layers.0.self_attn.k_proj.weight"), vec![256, 2048]);
+        assert_eq!(shape("layers.0.self_attn.o_proj.weight"), vec![2048, 2048]);
+        assert_eq!(shape("layers.4.mlp.gate_proj.weight"), vec![6144, 2048]);
+        assert_eq!(shape("layers.4.mlp.down_proj.weight"), vec![2048, 6144]);
+        assert_eq!(for_model(crate::bundle::QWEN4), Some(&QWEN4));
+        assert_eq!(for_model(crate::bundle::MODEL), Some(&QWEN38));
+        assert_eq!(by_architecture("qwen4_dflash2"), Some(&QWEN4));
+        assert_eq!(by_file_name(QWEN38.file_name), Some(&QWEN38));
+        assert!(QWEN4.causal && !QWEN38.causal);
     }
 
     #[test]

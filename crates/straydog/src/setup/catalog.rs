@@ -139,16 +139,19 @@ impl Entry {
             sidecars.push(Sidecar { kind: Extra::Vision, label: "vision encoder", purpose: "image input", file: source.asset.name.clone(),
                                     download: tensors, kept: source.asset.bytes, tree: tree(source.asset.bytes), scratch: tensors });
         }
-        // (Qwen3.8's drafters and projector; Qwen4's MTP layer is in its own GGUF)
+        // (Qwen3.8's MTP drafter, a file of its own; Qwen4's MTP layer is in its own GGUF)
         if id.model == MODEL {
             let source = bundle::drafter_source()?;
             let tensors = source.tensors.iter().map(|tensor| tensor.bytes).sum();
             sidecars.push(Sidecar { kind: Extra::Mtp, label: "MTP drafter", purpose: "faster replies", file: source.asset.name,
                                     download: tensors, kept: source.asset.bytes, tree: 0, scratch: tensors });
-            let dflash = straydog_engine::dflash2::asset();
+        }
+        // (the model's DFlash2 drafter, built from its source: Qwen3.8's and Qwen4's)
+        if let Some(drafter) = straydog_engine::dflash2::for_model(id.model).filter(|_| !id.is_on_demand()) {
+            let dflash = drafter.asset();
             sidecars.push(Sidecar { kind: Extra::Dflash, label: "DFlash2 drafter", purpose: "faster replies", file: dflash.name,
-                                    download: straydog_engine::dflash2::SOURCE_WEIGHTS_BYTES, kept: dflash.bytes, tree: 0,
-                                    scratch: straydog_engine::dflash2::SOURCE_WEIGHTS_BYTES });
+                                    download: drafter.source_weights_bytes, kept: dflash.bytes, tree: 0,
+                                    scratch: drafter.source_weights_bytes });
         }
         // (a qwen4exp model's projector, one file for every quantization)
         if !id.is_on_demand() {
@@ -665,6 +668,13 @@ pub(crate) mod tests {
                    (straydog_engine::dflash2::FILE_NAME, straydog_engine::dflash2::SOURCE_WEIGHTS_BYTES,
                     straydog_engine::dflash2::PINNED_GGUF_BYTES.unwrap(), straydog_engine::dflash2::SOURCE_WEIGHTS_BYTES, 0));
         assert_eq!((q2.sidecar(Extra::Vision).unwrap().download, q2.sidecar(Extra::Vision).unwrap().tree), (907_543_008, 0));
+        // Qwen4-35B-A3B has its DFlash2 drafter (opt-in via --dflash; its MTP layer is in its own GGUF) and the vision encoder
+        let qwen4 = Entry::of(Id { model: straydog_engine::bundle::QWEN4, provider: UNSLOTH, quant: "UD-Q4_K_XL" }).unwrap();
+        assert_eq!(qwen4.default_extras(), [Extra::Vision]);
+        let dflash4 = qwen4.sidecar(Extra::Dflash).unwrap();
+        assert_eq!((dflash4.file.as_str(), dflash4.download, dflash4.kept),
+                   (straydog_engine::dflash2::QWEN4.file_name, straydog_engine::dflash2::QWEN4.source_weights_bytes,
+                    straydog_engine::dflash2::QWEN4.pinned_gguf_bytes.unwrap()));
         // every DeepSeek-V4.1 bundle has the model's DSpark drafter (Unsloth's UD-IQ2_XXS as the others)
         assert_eq!(entry("UD-IQ2_XXS").default_extras(), [Extra::Dspark, Extra::Vision]);
         // Unsloth's Qwen3.8 UD-IQ1_M: its three shards (68.0 GB) beside the official resources, and Qwen3.8's extras
