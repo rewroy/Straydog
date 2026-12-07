@@ -1672,7 +1672,9 @@ impl Model {
                 // The workspaces of a long read's wider batches, where the layers are in parts and what the placement left holds them.
                 // (the rows named by STRAYDOG_PREFILL_WIDE are tried whatever batch was given: a measurement of what a width is worth)
                 let named = std::env::var("STRAYDOG_PREFILL_WIDE").is_ok_and(|rows| rows != "off" && rows != "0");
-                if (derived || named) && group.parts() {
+                // (and Qwen4 alone on one RDNA4 GPU, its layers whole)
+                let alone = cfg!(feature = "hip") && weights.shape.model == crate::bundle::QWEN4 && group.backends.len() == 1;
+                if (derived || named) && (group.parts() || alone) {
                     (wide, wide_note) = wide_placement(&weights, &group, context64, batch, keep, drafting, host)?;
                 }
             }
@@ -2508,6 +2510,10 @@ const WIDE_ROWS: [usize; 1] = [8192];
 /// 4096-row batches, whose halves of 2048 rows let no exchange run beside the work; from 8192 (UD-IQ1_M on two R9700, two runs each)
 /// 8,192 tokens 2.66/2.58 -> 2.56/2.52 s, 10,000 1.83/1.84 -> 1.80/1.81, 12,000 2.15/2.16 -> 2.14/2.14, 14,000 2.52/2.54 -> 2.47/2.48.
 pub const WIDE_READ_TOKENS: usize = 8_192;
+/// A long read's batch rows for Qwen4-35B-A3B alone on one RDNA4 GPU (its derived batch is 2048, [`derived_batch`]): its device's spans
+/// take at most 4096 rows (8192 were refused, "invalid prefill span"). Served reads of code (UD-Q4_K_XL, one R9700, the default context,
+/// alternated twice, 2026-12-07): 16K 2,766-2,842 -> 2,652-2,666 ms, 128K 22,084-22,220 -> 21,089-21,155 ms; 2K and decode the same.
+const QWEN4_ONE_GPU_WIDE_ROWS: usize = 4096;
 pub fn wide_read_tokens() -> usize {
     WIDE_READ_TOKENS
 }
@@ -2602,7 +2608,8 @@ fn wide_placement(weights: &Weights, group: &Group, context: u64, batch: usize, 
     let rows: Vec<usize> = match std::env::var("STRAYDOG_PREFILL_WIDE").ok().as_deref() {
         Some("off" | "0") => return Ok((0, None)),
         Some(rows) => rows.parse().ok().into_iter().collect(),
-        None => WIDE_ROWS.to_vec(),
+        None if group.parts() => WIDE_ROWS.to_vec(),
+        None => vec![QWEN4_ONE_GPU_WIDE_ROWS],
     };
     let requirements = weights.resident_requirements(keep && weights.drafter);
     let mut note = None;
