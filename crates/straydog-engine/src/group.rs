@@ -1247,6 +1247,15 @@ impl Group {
     /// A draft's vocabulary on the MTP layer's device when the head is split across the GPUs (see
     /// [`Backend::draft_vocabulary`]); false (nothing done) when it is not.
     pub fn draft_vocabulary(&mut self, head: &Operand, rows: u64, tokens: &[u32], reset: bool) -> Result<bool> {
+        // (Qwen4 alone on one RDNA4 device: its MTP drafts read the head's first rows and the noted tokens' on that device, where they
+        // read all 248,320 rows, 417 MB of Q6_K, 0.67 ms a draft of a 13.3 ms pass on an R9700; the flag is set with the vocabulary)
+        if self.backends.len() == 1 && cfg!(feature = "hip") && self.shape.model == crate::bundle::QWEN4 {
+            if reset && tokens.is_empty() {
+                self.backends[0].pipeline_setup(false, false, true)?;
+            }
+            self.backends[0].draft_vocabulary(head, rows, tokens, reset)?;
+            return Ok(true);
+        }
         if !(self.expert_parallel()? && self.linked) {
             return Ok(false);
         }
