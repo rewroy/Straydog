@@ -228,7 +228,7 @@ mod wait_recovery_gpu {
 
 #[cfg(test)]
 mod placement_candidate_tests {
-    use super::{context_state_bytes, kv_fits_budget, partial_drafter_requirements, partial_requirements, placement_candidates, resident_batch, state_per_token,
+    use super::{context_state_bytes, kv_fits_budget, partial_drafter_requirements, partial_requirements, placement_candidates, resident_batch, derived_batch, state_per_token,
                 KV_POSITION_BYTES};
     use crate::gpu::KvFormat;
 
@@ -440,6 +440,16 @@ mod placement_candidate_tests {
         assert_eq!((resident_batch(5 << 30), resident_batch(8 << 30)), (256, 1024), "a small card's batches rest narrow");
         assert_eq!((resident_batch(40 << 30), resident_batch((48 << 30) - 1), resident_batch(48 << 30), resident_batch(64 << 30)),
                    (1024, 1024, 4096, 4096));
+    }
+
+    #[test]
+    fn qwen4_alone_on_one_rdna4_gpu_derives_batches_of_2048() {
+        use crate::shape::{QWEN38, QWEN4};
+        let one = if cfg!(feature = "hip") { 2048 } else { 1024 };
+        assert_eq!(derived_batch(QWEN4, 1, 30 << 30), one, "one R9700");
+        assert_eq!(derived_batch(QWEN4, 1, 20 << 30), resident_batch(20 << 30), "a smaller card keeps the budget's batch");
+        assert_eq!(derived_batch(QWEN4, 2, 60 << 30), 4096, "two R9700");
+        assert_eq!(derived_batch(QWEN38, 1, 30 << 30), 1024, "Qwen3.8 keeps the budget's batch");
     }
 }
 

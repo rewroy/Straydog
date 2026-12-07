@@ -1634,7 +1634,7 @@ impl Model {
         let drafting = settings.speculative > 0 && weights.drafter;
         validate_geometry(&weights)?;
         let derived = settings.prefill_batch_size == DERIVED_BATCH;
-        let asked = if derived { resident_batch(group.memory()?.1) } else { settings.prefill_batch_size };
+        let asked = if derived { derived_batch(weights.shape, group.backends.len(), group.memory()?.1) } else { settings.prefill_batch_size };
         if asked > group.logical_capacity() {
             return Err("Straydog prefill exceeds this GPU workspace capacity".into());
         }
@@ -2513,6 +2513,21 @@ pub fn wide_read_tokens() -> usize {
 }
 /// [`Settings::prefill_batch_size`] when the batch is not given: derived from the GPU budgets.
 pub const DERIVED_BATCH: usize = 0;
+
+/// The batch a model derives ([`resident_batch`] of its budgets), but Qwen4-35B-A3B alone on one RDNA4 GPU of [`QWEN4_ONE_GPU_BUDGET`] or more
+/// takes [`QWEN4_ONE_GPU_BATCH`] (a placement that cannot hold it narrows it as any derived batch).
+pub fn derived_batch(shape: crate::shape::Shape, devices: usize, total: u64) -> usize {
+    if cfg!(feature = "hip") && shape.model == crate::bundle::QWEN4 && devices == 1 && total >= QWEN4_ONE_GPU_BUDGET {
+        return QWEN4_ONE_GPU_BATCH;
+    }
+    resident_batch(total)
+}
+/// [`derived_batch`]'s budget for Qwen4's batch of [`QWEN4_ONE_GPU_BATCH`] rows on one GPU.
+const QWEN4_ONE_GPU_BUDGET: u64 = 24 << 30;
+/// Qwen4-35B-A3B's prefill batch on one R9700 (UD-Q4_K_XL, served reads of code, -c 135168, K/V in VRAM at every width, 1024/2048/4096
+/// rows alternated twice, 2026-12-07): 2K 392/358/399 ms, 16K 3,111/2,827/2,697, 128K 24,757/22,205/21,128; decode the same. 4096 reads
+/// a 2K prompt more slowly than 2048, and a long read's wider batches are for layers in parts (`wide_placement`).
+const QWEN4_ONE_GPU_BATCH: usize = 2048;
 
 /// The rows of a prefill batch derived for a resident model on this much GPU budget in all. Under 8 GiB the batches' workspaces rest at 256 rows, with
 /// some 200 MiB more for decode's slots, and widen for a long prompt ([`Group::begin_long_prefill`]). From 48 GiB (two R9700s) it is the widest, 4096,
