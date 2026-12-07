@@ -335,6 +335,11 @@ pub fn default_models_dir() -> Option<PathBuf> {
     user_folders(Platform::THIS, &|name| std::env::var_os(name)).map(|(data, _)| data.join("models"))
 }
 
+/// Where the signed set of download moves is kept ([`straydog_engine::pins`]): in the data folder.
+pub fn pins_path() -> Option<PathBuf> {
+    user_folders(Platform::THIS, &|name| std::env::var_os(name)).map(|(data, _)| data.join(straydog_engine::pins::FILE_NAME))
+}
+
 /// The settings file `straydog setup` writes and a plain `straydog` reads.
 pub fn default_config_path() -> Option<PathBuf> {
     user_folders(Platform::THIS, &|name| std::env::var_os(name)).map(|(_, config)| config.join("config.toml"))

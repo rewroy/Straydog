@@ -16,6 +16,8 @@ straydog-gpu = { path = "../straydog-gpu" }
 minijinja = { version = "2.24", features = ["preserve_order"] }
 minijinja-contrib = { version = "2.24", features = ["pycompat"] }
 regex = "1"
+# Ed25519, to check the signed set of download moves (`pins`); already in the build through rustls.
+ring = "0.17"
 rayon = "1"
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }

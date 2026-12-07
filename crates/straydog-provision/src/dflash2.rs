@@ -188,7 +188,7 @@ pub fn fetch(drafter: &Drafter, root: &Path, keep_source: bool, progress: Progre
         bytes: drafter.source_weights_bytes,
         sha256: drafter.source_weights_sha256.into(),
     };
-    let url = format!("https://huggingface.co/{}/resolve/{}/{SOURCE_WEIGHTS_FILE}", drafter.source_repo, drafter.source_revision);
+    let url = crate::hf_url(drafter.source_repo, drafter.source_revision, SOURCE_WEIGHTS_FILE);
     let agent = http::agent(assets::TIMEOUT);
     assets::fetch_with(&agent, root, &[(source_asset, url)], false, true, progress)?;
 

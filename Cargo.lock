@@ -1611,6 +1611,7 @@ dependencies = [
  "minijinja-contrib",
  "rayon",
  "regex",
+ "ring",
  "serde_json",
  "sha2",
  "straydog-gguf",
@@ -1644,6 +1645,7 @@ name = "straydog-provision"
 version = "0.1.25"
 dependencies = [
  "memmap2",
+ "ring",
  "serde_json",
  "sha2",
  "straydog-engine",

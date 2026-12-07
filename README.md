@@ -87,6 +87,12 @@ straydog fetch-dflash --model-draft ~/models/qwen4-dflash2 --model-name Qwen4-35
 straydog -m ~/models/qwen4 -md ~/models/qwen4-dflash2 -gpu 0,1 --api-key-file ~/.straydog-key
 ```
 
+Before they download, `straydog setup` and the `fetch` commands read one small file from this repository's
+[v0.1.0 release](https://github.com/rewroy/Straydog/releases/tag/v0.1.0), `pins.signed`: where pinned files
+are now when their repository took away the revision a release pinned, signed with the release key. It
+changes only where a file is downloaded from; the file must still match the release's SHA-256. It is kept
+in Straydog's data folder (`~/.local/share/straydog`, `%LOCALAPPDATA%\Straydog`); `--offline` reads nothing.
+
 Like `llama-server`, running `straydog` with no subcommand starts the HTTP server on
 `http://127.0.0.1:8080`. `-m` accepts a bundle directory or its first shard, and `-md` accepts a
 drafter directory or its GGUF file (DFlash2 vs. MTP is detected automatically). Every CLI flag has
