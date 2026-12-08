@@ -1290,11 +1290,13 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
     // hidden / 8) bytes more (Qwen3.8 2880); the products' INT8 rows in the FP16 product rows' bytes)
     auto* q8_input=reinterpret_cast<int8_t*>(half_input+steps*H);
     auto* q8_scales=reinterpret_cast<float*>(q8_input+steps*H);
+    constexpr bool q8_has_xsums=((K+1)*F/2+H/2+H/4+2*(H/32))<=moe_grouped_front;
+    float* q8_xsums=q8_has_xsums ? q8_scales+steps*(H/32) : nullptr;
     static_assert(((K+1)*F/2+H/2+H/4+H/32)<=moe_grouped_front, "the FP16 and INT8 products and inputs fit a grouped row's front");
     bool q8_ready=false;
     auto q8_inputs=[&]() {
         if (!d.prompt_q8 || q8_ready) return;
-        moe_input_q8<M><<<unsigned((steps*(H/32)+7)/8),256,0,d.stream>>>(steps,input,q8_input,q8_scales);
+        moe_input_q8<M><<<unsigned((steps*(H/32)+7)/8),256,0,d.stream>>>(steps,input,q8_input,q8_scales,q8_xsums);
         q8_ready=true;
     };
     // (the tile lists: the device's from 0, the shared expert's first and the routed experts' after it, the host's from host_base)
@@ -1325,20 +1327,33 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
         // sixteen weights made the generic kernel's prefill about ten times the RDNA4 kernels' a routed row.
         const int gate_kind=plan.weights[group*3].kind, up_kind=plan.weights[group*3+1].kind;
         const int down_kind=plan.weights[group*3+2].kind;
-        if (d.prompt_q8 && group==0 && gate_kind==up_kind && moe_q8_gate_kind(gate_kind) && moe_q8_down_kind(down_kind)) {
+        const bool q8_gate_ok=gate_kind==up_kind && moe_q8_gate_kind(gate_kind) && (!moe_q8_biased(gate_kind) || q8_has_xsums);
+        const bool q8_down_ok=moe_q8_down_kind(down_kind);
+        bool q8_gate_done=false;
+        if (d.prompt_q8 && group==0 && q8_gate_ok && q8_down_ok && !moe_q8_gate_only()) {
             q8_inputs();
             auto* rows=reinterpret_cast<uint8_t*>(product);
             const dim3 gate_tiles(unsigned(F/64),unsigned(finish-start)), down_tiles(unsigned(H/128),unsigned(finish-start));
-            #define SD_Q8_GATE(kind) case kind: moe_gate_up_q8<M,kind><<<gate_tiles,256,0,d.stream>>>(groups,list+start,positions,steps,q8_input,q8_scales,rows,built); break;
+            #define SD_Q8_GATE(kind) case kind: moe_gate_up_q8<M,kind,false><<<gate_tiles,256,0,d.stream>>>(groups,list+start,positions,steps,q8_input,q8_scales,q8_xsums,rows,built); break;
             #define SD_Q8_DOWN(kind) case kind: moe_down_q8<M,kind><<<down_tiles,256,0,d.stream>>>(groups,list+start,positions,rows,outputs,built); break;
-            switch (gate_kind) { SD_Q8_GATE(16) SD_Q8_GATE(17) SD_Q8_GATE(18) SD_Q8_GATE(21) SD_Q8_GATE(22) }
+            switch (gate_kind) { SD_Q8_GATE(12) SD_Q8_GATE(13) SD_Q8_GATE(14) SD_Q8_GATE(16) SD_Q8_GATE(17) SD_Q8_GATE(18) SD_Q8_GATE(21) SD_Q8_GATE(22) }
             phase(d,phase_gate);
-            switch (down_kind) { SD_Q8_DOWN(16) SD_Q8_DOWN(17) SD_Q8_DOWN(18) SD_Q8_DOWN(20) SD_Q8_DOWN(21) SD_Q8_DOWN(22) SD_Q8_DOWN(23) SD_Q8_DOWN(42) }
+            switch (down_kind) { SD_Q8_DOWN(12) SD_Q8_DOWN(13) SD_Q8_DOWN(14) SD_Q8_DOWN(16) SD_Q8_DOWN(17) SD_Q8_DOWN(18) SD_Q8_DOWN(20) SD_Q8_DOWN(21) SD_Q8_DOWN(22) SD_Q8_DOWN(23) SD_Q8_DOWN(42) }
             phase(d,phase_down);
             #undef SD_Q8_DOWN
             #undef SD_Q8_GATE
             check(hipGetLastError());
             return;
+        }
+        if (d.prompt_q8 && group==0 && q8_gate_ok && (moe_q8_gate_only() || !q8_down_ok) && (gate_kind==12 || gate_kind==13 || gate_kind==14)) {
+            q8_inputs();
+            auto* rows=reinterpret_cast<uint8_t*>(product);
+            const dim3 gate_tiles(unsigned(F/64),unsigned(finish-start));
+            #define SD_Q8_GATE_HALF(kind) case kind: moe_gate_up_q8<M,kind,true><<<gate_tiles,256,0,d.stream>>>(groups,list+start,positions,steps,q8_input,q8_scales,q8_xsums,rows,built); break;
+            switch (gate_kind) { SD_Q8_GATE_HALF(12) SD_Q8_GATE_HALF(13) SD_Q8_GATE_HALF(14) }
+            #undef SD_Q8_GATE_HALF
+            phase(d,phase_gate);
+            q8_gate_done=true;
         }
         // (the K-quants have a compiled decode for down as for gate and up: a routed down of Q5_K or Q6_K, Qwen4's UD-Q4_K_XL)
         const int gate_mode=gate_kind==up_kind ? moe_cuda_gate_mode(gate_kind) : 0, down_mode=moe_cuda_gate_mode(down_kind);
@@ -1364,13 +1379,15 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
             if (pipe) moe_gate_up_pipe<M,g,u,true><<<gate_generic,256,0,d.stream>>>(groups,list+start,positions,steps,half_input,product,built); \
             else moe_gate_up_mma<M,g,u,true><<<gate_generic,256,0,d.stream>>>(groups,list+start,positions,steps,half_input,product,built); }
         #define SD_CUDA_PAIRS(g) SD_CUDA_PAIR(g,12) SD_CUDA_PAIR(g,13) SD_CUDA_PAIR(g,14) SD_CUDA_PAIR(g,23)
-        if (gate_kind!=up_kind && gate_only && up_only) { SD_CUDA_PAIRS(12) SD_CUDA_PAIRS(13) SD_CUDA_PAIRS(14) SD_CUDA_PAIRS(23) }
-        #undef SD_CUDA_PAIRS
-        #undef SD_CUDA_PAIR
         #define SD_CUDA_MODES(X) X(0) X(6) X(8) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42)
         #define SD_CUDA_GATE_MODES(X) SD_CUDA_MODES(X) X(12) X(13) X(14)
-        if (!paired) switch (gate_mode) { SD_CUDA_GATE_MODES(SD_CUDA_GATE) }
-        phase(d,group==0 ? phase_gate : "shared_gate_up");
+        if (!q8_gate_done) {
+            if (gate_kind!=up_kind && gate_only && up_only) { SD_CUDA_PAIRS(12) SD_CUDA_PAIRS(13) SD_CUDA_PAIRS(14) SD_CUDA_PAIRS(23) }
+            if (!paired) switch (gate_mode) { SD_CUDA_GATE_MODES(SD_CUDA_GATE) }
+            phase(d,group==0 ? phase_gate : "shared_gate_up");
+        }
+        #undef SD_CUDA_PAIRS
+        #undef SD_CUDA_PAIR
         switch (down_mode) { SD_CUDA_GATE_MODES(SD_CUDA_DOWN) }
         phase(d,group==0 ? phase_down : "shared_down");
         #undef SD_CUDA_GATE_MODES
