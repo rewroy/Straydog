@@ -1184,6 +1184,14 @@ mod tests {
     }
 
 
+    /// A symbolic link to a file (on Windows, where making one takes developer mode or the right to make links).
+    fn link_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(from, to);
+        #[cfg(windows)]
+        return std::os::windows::fs::symlink_file(from, to);
+    }
+
     /// A DeepSeek-V4.1 split no release pins (STRAYDOG_UNLISTED_DS_SOURCE: the directory of a pinned DeepSeek-V4.1 bundle, whose shards are
     /// linked here under other names) is a bundle read on demand of its own: its shards in their order, no verity digests, nothing to fetch,
     /// its footprint the pinned bundle's. Skipped where the source is not given.
@@ -1198,7 +1206,7 @@ mod tests {
         let mine = temp.join("DS-mine");
         std::fs::create_dir_all(&mine).unwrap();
         for (index, shard) in shards.iter().enumerate() {
-            std::os::unix::fs::symlink(source.join(&shard.name), mine.join(format!("Mine-{:05}-of-{:05}.gguf", index + 1, shards.len()))).unwrap();
+            link_file(&source.join(&shard.name), &mine.join(format!("Mine-{:05}-of-{:05}.gguf", index + 1, shards.len()))).unwrap();
         }
         let id = register_local(&mine).unwrap();
         assert_eq!((id.model, id.provider, id.quant, id.is_on_demand()), (DEEPSEEK, LOCAL, "DS-mine", true));
@@ -1232,7 +1240,7 @@ mod tests {
             std::fs::remove_dir_all(&temp).unwrap();
             return;
         };
-        let link = |from: &str, to: &std::path::Path| std::os::unix::fs::symlink(source.join(from), to).unwrap();
+        let link = |from: &str, to: &std::path::Path| link_file(&source.join(from), to).unwrap();
         let shards: Vec<String> = bundle(Id::find(Some(QWEN4), None, "UD-Q4_K_XL").unwrap()).unwrap().shards.into_iter().map(|asset| asset.name).collect();
         let mine = temp.join("Q4-mine");
         std::fs::create_dir_all(&mine).unwrap();
