@@ -214,8 +214,7 @@ gdn_tokens_head(size_t head, const float* state_in, const float* history_in, flo
         #pragma unroll
         for (unsigned key = 0; key < 64; ++key) snapshot[4 * C + (head * 128 + first + key) * 128 + t] = memory[key];
     }
-#if defined(__HIPCC__)
-    // A sum of 128 threads' values is the tree's of the loop below (t += t + 64, then + 32, ... + 1) with two barriers for its seven: the
+    // A sum of 128 threads' values is the tree's (t += t + 64, then + 32, ... + 1) with two barriers for its seven: the
     // first level across the block's shared memory, the second into wave 0 from wave 1's, and the last five within wave 0, lane to lane.
     // The query's and the key's sums go side by side, and the high half's result into the second row of sums, which nothing reads by
     // then: ten barriers a token for thirty-three, the same values.
@@ -332,70 +331,6 @@ gdn_tokens_head(size_t head, const float* state_in, const float* history_in, flo
         for (int c = 0; c < 3; ++c) cur[c] = next[c];
         gate_cur = gate_next; alpha_cur = alpha_next; beta_cur = beta_next;
     }
-#else
-    __shared__ float query[128], keys[128], sums[128], high[128], scalars[2];
-    for (size_t token = 0; token < tokens; ++token) {
-        const float* p = projections + token * stride;
-        float values[3] = {};
-        if (low)
-            #pragma unroll
-            for (int c = 0; c < 3; ++c) {
-                const size_t column = columns[c];
-                const float a = window[c][1], b = window[c][2], e = window[c][3], f = p[column];
-                window[c][0] = a; window[c][1] = b; window[c][2] = e; window[c][3] = f;
-                float value = a * coefficients[column * 4] + b * coefficients[column * 4 + 1];
-                value += e * coefficients[column * 4 + 2]; value += f * coefficients[column * 4 + 3];
-                value *= hc_sigmoid(value);
-                values[c] = value;
-            }
-        #pragma unroll
-        for (int c = 0; c < 2; ++c) {
-            if (low) sums[t] = values[c] * values[c];
-            __syncthreads();
-            for (unsigned width = 64; width; width /= 2) {
-                if (low && t < width) sums[t] += sums[t + width];
-                __syncthreads();
-            }
-            if (low && c == 0) query[t] = values[0] / sqrtf(sums[0] + 1e-6f) / sqrtf(128.0f);
-            else if (low) keys[t] = values[1] / sqrtf(sums[0] + 1e-6f);
-            __syncthreads();
-        }
-        if (threadIdx.x == 0) {
-            const float raw = p[H::alpha + head] + bias[head];
-            const float softplus = fmaxf(raw, 0.0f) + log1pf(expf(-fabsf(raw)));
-            scalars[0] = expf(decay[head] * softplus);
-            scalars[1] = hc_sigmoid(p[H::beta + head]);
-        }
-        __syncthreads();
-        const float factor = scalars[0], beta = scalars[1];
-        float prediction = 0;
-        #pragma unroll
-        for (unsigned key = 0; key < 64; ++key) prediction += (memory[key] * factor) * keys[first + key];
-        if (!low) high[t] = prediction;
-        __syncthreads();
-        if (low) high[t] = (values[2] - (prediction + high[t])) * beta;
-        __syncthreads();
-        const float correction = high[t];
-        float result = 0;
-        #pragma unroll
-        for (unsigned key = 0; key < 64; ++key) {
-            memory[key] = memory[key] * factor + keys[first + key] * correction;
-            result += memory[key] * query[first + key];
-        }
-        __syncthreads();
-        if (!low) high[t] = result;
-        __syncthreads();
-        if (low) { result += high[t]; sums[t] = result * result; }
-        __syncthreads();
-        for (unsigned width = 64; width; width /= 2) {
-            if (low && t < width) sums[t] += sums[t + width];
-            __syncthreads();
-        }
-        const size_t index = head * 128 + t;
-        if (low && output) output[token * H::gate + index] = result / sqrtf(sums[0] / 128.0f + 1e-6f) * norm[t] * hc_sigmoid(p[C + index]);
-        __syncthreads();
-    }
-#endif
     #pragma unroll
     for (unsigned key = 0; key < 64; ++key) state[(head * 128 + first + key) * 128 + t] = memory[key];
     if (low)
