@@ -951,7 +951,7 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
     let started = Instant::now();
     let mut pins = bundle::on_demand(id)?;
     // The vision encoder, when its file is there (the model reads no images without it).
-    if let Some(vision) = bundle::vision_source(id)?.filter(|vision| bundle::file_in(root, &vision.asset.name).is_file()) {
+    if let Some(vision) = bundle::vision_source(id)?.filter(|vision| root.join(&vision.asset.name).is_file()) {
         pins.sidecars.push(bundle::Sidecar { asset: vision.asset, verity: vision.verity, architecture: bundle::VISION_ARCHITECTURE.into() });
     }
     let mut files = Pinned::open(root, data_dir, &pins)?;

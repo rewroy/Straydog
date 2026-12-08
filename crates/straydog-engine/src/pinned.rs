@@ -83,7 +83,7 @@ impl Pinned {
         let count = pins.shards.len();
         let sidecars = pins.sidecars.iter().map(|sidecar| (&sidecar.asset, &sidecar.verity));
         for (index, (asset, digest)) in pins.shards.iter().zip(&pins.verity).chain(sidecars).enumerate() {
-            let file = File::open(bundle::file_in(root, &asset.name)).map_err(|exc| format!("{}: {exc}", asset.name))?;
+            let file = File::open(root.join(&asset.name)).map_err(|exc| format!("{}: {exc}", asset.name))?;
             let before = signature(&file)?;
             if before.0 != asset.bytes {
                 return Err(format!("Straydog asset size mismatch: {}", asset.name));
@@ -250,7 +250,7 @@ pub fn resource(root: &Path, asset: &bundle::Asset) -> Result<Vec<u8>, String> {
     if asset.bytes > RESOURCE_LIMIT {
         return Err(format!("Straydog resource {} exceeds the size limit", asset.name));
     }
-    let mut file = File::open(bundle::file_in(root, &asset.name)).map_err(|exc| format!("{}: {exc}", asset.name))?;
+    let mut file = File::open(root.join(&asset.name)).map_err(|exc| format!("{}: {exc}", asset.name))?;
     let mut data = Vec::new();
     std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, RESOURCE_LIMIT + 1), &mut data).map_err(|exc| exc.to_string())?;
     let digest: String = sha2::Sha256::digest(&data).iter().map(|byte| format!("{byte:02x}")).collect();

@@ -197,13 +197,6 @@ eighth of a small card + 256 MiB, or 2 GiB on 16 GB+ cards, on Windows). Overrid
   - `STRAYDOG_CHECKPOINTS` / `STRAYDOG_CHECKPOINT_GIB` — increase DeepSeek-V4.1's in-memory
     conversation checkpoint pool (default: 4 conversations in 2 GiB).
 
-### A Model on Two Drives
-
-`--model-also DIR` names another directory holding some of the model's files: each file is read
-where it is (the model's own directory first). With part of a model on a second NVMe drive the two
-drives' reads add up, which DeepSeek-V4.1 uses whenever it reads experts from the drive (warming
-its expert tiers after a start, prompts whose experts are not in memory).
-
 ### Keeping a Conversation Across Starts
 
 Enable `--keep-conversation` (`keep_conversation = true` in `config.toml`) to preserve active

@@ -272,7 +272,7 @@ fn open_pinned(root: &Path, assets: &[Asset], stage: &str, progress: Progress) -
         if !seen.insert(&asset.name) {
             return Err(error("invalid Straydog asset name"));
         }
-        let file = File::open(bundle::file_in(root, &asset.name)).map_err(|exc| format!("{}: {exc}", asset.name))?;
+        let file = File::open(root.join(&asset.name)).map_err(|exc| format!("{}: {exc}", asset.name))?;
         if file.metadata().map_err(|exc| exc.to_string())?.len() != asset.bytes {
             return Err(format!("Straydog asset size mismatch: {}", asset.name));
         }
@@ -304,7 +304,7 @@ fn read_resource(root: &Path, asset: &Asset) -> Result<Vec<u8>, String> {
     if asset.bytes > RESOURCE_LIMIT {
         return Err(error("Straydog resource exceeds size limit"));
     }
-    let mut file = File::open(bundle::file_in(root, &asset.name)).map_err(|exc| format!("{}: {exc}", asset.name))?;
+    let mut file = File::open(root.join(&asset.name)).map_err(|exc| format!("{}: {exc}", asset.name))?;
     let mut data = Vec::new();
     (&mut file).take(RESOURCE_LIMIT + 1).read_to_end(&mut data).map_err(|exc| exc.to_string())?;
     // (an unpinned bundle's resource, bundle::LOCAL: as it is)
@@ -377,7 +377,7 @@ impl Weights {
         // (where each file lies: the engram table where it was found, the drafter in its directory, the shards in the model's)
         let mut paths: Vec<PathBuf> = files.iter().enumerate().map(|(index, asset)| match &table {
             Some((_, path)) if index == shards - 1 => path.clone(),
-            _ => bundle::file_in(&root, &asset.name),
+            _ => root.join(&asset.name),
         }).collect();
         // (a drafter of a file of its own: DFlash2's, or Qwen3.8's MTP layer; a model whose GGUF holds its MTP layer drafts with it)
         let mut drafter_asset: Option<(Asset, bool)> = None;

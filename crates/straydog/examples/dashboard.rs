@@ -49,7 +49,6 @@ fn main() {
         expert_floor: None,
         model_draft,
         model_vision: None,
-        model_also: None,
         draft_max,
         ctx_size: 262_144,
         batch_size: Some(4096),

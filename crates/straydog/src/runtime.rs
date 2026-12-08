@@ -196,9 +196,6 @@ pub fn worker_args(settings: &Settings) -> Vec<OsString> {
     push("model-name", settings.bundle.model.to_string());
     push("provider", settings.bundle.provider.to_string());
     push("quant", settings.bundle.quant.to_string());
-    if let Some(also) = &settings.model_also {
-        push("model-also", also.display().to_string());
-    }
     if let (Some(drafter), true) = (&settings.model_draft, settings.draft_max > 0) {
         push("drafter", drafter.display().to_string());
         push("speculative", settings.draft_max.to_string());
@@ -294,7 +291,7 @@ pub fn check_model(settings: &Settings) -> Result<String, String> {
         (pins.resources, drafter)
     };
     for asset in &resources {
-        sized(&bundle::file_in(&settings.model, &asset.name), asset)?;
+        sized(&settings.model.join(&asset.name), asset)?;
     }
     if let Some((path, asset)) = &drafter {
         sized(path, asset)?;
@@ -322,27 +319,27 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
         let pins = bundle::on_demand(settings.bundle)?;
         let sidecars = pins.sidecars.iter().map(|sidecar| &sidecar.asset);
         let mut files: Vec<PathBuf> =
-            pins.shards.iter().chain(&pins.resources).chain(sidecars).map(|asset| bundle::file_in(&settings.model, &asset.name)).collect();
+            pins.shards.iter().chain(&pins.resources).chain(sidecars).map(|asset| settings.model.join(&asset.name)).collect();
         // (the vision encoder and DSpark's drafter when they are there: their trees are among the trees then)
-        files.extend(bundle::vision_source(settings.bundle)?.map(|vision| bundle::file_in(&settings.model, &vision.asset.name)).filter(|path| path.is_file()));
+        files.extend(bundle::vision_source(settings.bundle)?.map(|vision| settings.model.join(&vision.asset.name)).filter(|path| path.is_file()));
         files.extend(bundle::dspark_in(&settings.model, settings.bundle)?.map(|(_, path)| path));
         files.extend(trees);
         return Ok(straydog_isolation::Exposure {
             executable: std::env::current_exe().map_err(|exc| exc.to_string())?,
             files,
-            directories: [settings.model.clone()].into_iter().chain(settings.model_also.clone()).chain(tree_directory).collect(),
+            directories: [settings.model.clone()].into_iter().chain(tree_directory).collect(),
             working_directory: settings.model.clone(),
             secrets: settings.api_key_file.iter().cloned().collect(),
         });
     }
     let pins = straydog_engine::bundle::bundle(settings.bundle)?;
     let mut files: Vec<PathBuf> =
-        pins.shards.iter().chain(&pins.resources).map(|asset| bundle::file_in(&settings.model, &asset.name)).collect();
-    let mut directories: Vec<PathBuf> = [settings.model.clone()].into_iter().chain(settings.model_also.clone()).collect();
+        pins.shards.iter().chain(&pins.resources).map(|asset| settings.model.join(&asset.name)).collect();
+    let mut directories = vec![settings.model.clone()];
     // (a more exact engram table the bundle reads in its last shard's place, there or beside it)
     if let Some((_, path)) = bundle::table_in(&settings.model, settings.bundle)?.filter(|(table, _)| !table.bundled) {
         if let Some(shard) = pins.shards.last() {
-            files.retain(|file| *file != bundle::file_in(&settings.model, &shard.name));
+            files.retain(|file| *file != settings.model.join(&shard.name));
         }
         directories.extend(path.parent().map(std::path::Path::to_path_buf).filter(|directory| *directory != settings.model));
         files.push(path);
