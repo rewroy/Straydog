@@ -24,14 +24,6 @@ __host__ __device__ constexpr bool moe_q8_gate_kind(int kind) { return moe_q8_iq
 __host__ __device__ constexpr bool moe_q8_down_kind(int kind) { return moe_q8_gate_kind(kind) || kind == 20 || kind == 23 || kind == 42; }
 __host__ __device__ constexpr bool moe_q8_halves(int kind) { return kind == 17 || kind == 22 || kind == 14; }   // a sub-scale to every 16 values
 
-inline bool moe_q8_gate_only() {
-    static const bool only = [] {
-        const char* p = std::getenv("STRAYDOG_PROMPT_Q8");
-        return p && std::strcmp(p, "gate") == 0;
-    }();
-    return only;
-}
-
 // The token rows as INT8 units: row r's hidden values at q + r * hidden, its hidden / 32 scales at s + r * hidden / 32 (Qwen3.8 2560 and
 // 80), and optionally each unit's F32 sum in xsum for K-quant minimum terms. A warp a unit, a lane a value.
 template<class Q>

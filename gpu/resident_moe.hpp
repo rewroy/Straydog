@@ -1330,7 +1330,7 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
         const bool q8_gate_ok=gate_kind==up_kind && moe_q8_gate_kind(gate_kind) && (!moe_q8_biased(gate_kind) || q8_has_xsums);
         const bool q8_down_ok=moe_q8_down_kind(down_kind);
         bool q8_gate_done=false;
-        if (d.prompt_q8 && group==0 && q8_gate_ok && q8_down_ok && !moe_q8_gate_only()) {
+        if (d.prompt_q8 && group==0 && q8_gate_ok && q8_down_ok) {
             q8_inputs();
             auto* rows=reinterpret_cast<uint8_t*>(product);
             const dim3 gate_tiles(unsigned(F/64),unsigned(finish-start)), down_tiles(unsigned(H/128),unsigned(finish-start));
@@ -1345,7 +1345,7 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
             check(hipGetLastError());
             return;
         }
-        if (d.prompt_q8 && group==0 && q8_gate_ok && (moe_q8_gate_only() || !q8_down_ok) && (gate_kind==12 || gate_kind==13 || gate_kind==14)) {
+        if (d.prompt_q8 && group==0 && q8_gate_ok && !q8_down_ok && (gate_kind==12 || gate_kind==13 || gate_kind==14)) {
             q8_inputs();
             auto* rows=reinterpret_cast<uint8_t*>(product);
             const dim3 gate_tiles(unsigned(F/64),unsigned(finish-start));
