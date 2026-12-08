@@ -564,6 +564,7 @@ void verify_layer_part(Device& d, DecoderLayer& plan, size_t steps, const Verify
     // (a DeltaNet layer's history copy for its tokens rides in the HyperConnection's second launch)
     const HcCopy copy = linear ? gdn_history_copy<M>(d, static_cast<float*>(plan.states[0]), 2) : HcCopy{};
     hc_decode<M>(d, hc, true, v.hidden, d.output, v.mixed, steps, W + 4, copy);
+    dflash2_tap_input_verify<M>(d, plan.index, v.mixed, W + 4, 0, steps);
     Matrix m[6];
     qwen_part_matrices<M>(plan, linear, m);
     if (linear) {
@@ -633,6 +634,8 @@ void prefill_layer_part(Device& d, size_t layer, size_t position, size_t steps, 
     const bool fold = batch_half(d, own.count);
     // (the HyperConnections' rows in `branch` before they are gathered: the last sum has read the branch there)
     hc_prefill<M>(d, pointers, kinds, own.count, hidden + own.first * 4 * W, branch, scratch, fold && normalized);
+    // (this device's rows of the layer's attention input, before they are gathered: `branch` holds them from row own.first)
+    dflash2_tap_input_prefill<M>(d, layer, branch - own.first * W, position, own.first, own.count);
     // A DeltaNet layer's big projections (qkv, gate) of this device's rows run while its rows go to the other (qwen_gather_fork), the other's after
     // they have come: for the halves of a batch of 8192 rows, whose GEMMs over 4096 rows give each row the bits they do over 8192 (the beta and
     // alpha products of a few rows each, whose GEMMs do not, stay over the whole batch). A batch of 4096 rows was slower so (2048-row GEMMs).

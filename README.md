@@ -151,8 +151,9 @@ that they are unchanged while served.
 - **Qwen4 DFlash2 (`--dflash` / `straydog fetch-dflash --model-name Qwen4-35B-A3B`)**: Five-layer
   causal block-diffusion drafter converted on CPU from `RadixArk/Qwen4-35B-A3B-Dflash2` (the
   repository states no license; ~0.8 GB download) into `Qwen4-35B-A3B-DFlash2-Q8_0.gguf` (539 MB),
-  up to 7 drafts per pass. It wins on long reasoning such as math (on two R9700, 3.8 tokens a pass
-  against MTP's 2.8) and loses in agent sessions (201 against 252 tok/s), so MTP stays the default.
+  up to 7 drafts per pass. Served on two R9700 without a temperature it decodes code at 363 tok/s
+  against MTP's 290 and math at 435 against 351, but agent sessions at 257 against 283 and Japanese at
+  260 against 307, so MTP stays the default.
 - **DeepSeek-V4.1 DSpark**: 8.0 GB three-stage block drafter downloaded into `dspark/` by `setup`
   and `fetch` and picked up automatically (`DS41_DSPARK=0` disables it).
 - **Vision**: `fetch` / `setup` builds DeepSeek-V4.1's vision encoder from the official checkpoint

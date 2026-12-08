@@ -137,6 +137,7 @@ void verify_layer_front(Device& d, DecoderLayer& plan, size_t steps, const Verif
     hc_operands<M>(pointers, kinds, hc);
     const HcCopy copy = linear ? gdn_history_copy<M>(d, static_cast<float*>(plan.states[0]), 1) : HcCopy{};
     hc_decode<M>(d, hc, true, v.hidden, d.output, v.mixed, steps, H + 4, copy);
+    dflash2_tap_input_verify<M>(d, plan.index, v.mixed, H + 4, first, steps);
     const GemvResidual residual{v.hidden, v.mixed, 4 * H, H + 4};
     if (linear) {
         const size_t rows[5] = {L::channels,L::gate,L::value,L::value,H}, cols[5] = {H,H,H,H,L::gate};

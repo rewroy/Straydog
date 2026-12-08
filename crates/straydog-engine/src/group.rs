@@ -1278,10 +1278,13 @@ impl Group {
         if self.parts || self.backends.len() == 1 {
             return 0x1f;
         }
-        let layers = crate::dflash2::for_model(self.shape.model).map_or(crate::dflash2::TARGET_LAYERS, |drafter| drafter.target_layers);
+        let drafter = crate::dflash2::for_model(self.shape.model);
+        let layers = drafter.map_or(crate::dflash2::TARGET_LAYERS, |drafter| drafter.target_layers);
+        // (a feature that is the next layer's attention input is written where that layer runs)
+        let next = usize::from(drafter.is_some_and(|drafter| drafter.next_input));
         let mut mask = 0u32;
         for (slot, &layer) in layers.iter().enumerate() {
-            if self.owner(layer) == index {
+            if self.owner(layer + next) == index {
                 mask |= 1u32 << slot;
             }
         }

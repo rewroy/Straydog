@@ -382,6 +382,7 @@ void decode_span(Device& d,size_t begin,size_t end,size_t position,const float* 
             const auto& plan=d.decoder.find(layer)->second;
             auto* pointers=plan.pointers.data(); const int* kinds=plan.kinds.data();
             hyperconnection<M>(d,pointers,kinds,1,true,hidden,mixed,true);
+            dflash2_tap_input_verify<M>(d,layer,mixed,H+4,0,1);
             const size_t attention=decoder_linear<M>(layer) ? 9 : 10;
             if (decoder_linear<M>(layer))
                 gated_delta<M>(d,pointers+4,kinds+4,plan.states[0],plan.states[1],1,mixed,nullptr,true,residual);
@@ -490,6 +491,7 @@ void prefill_span(Device& d,size_t begin,size_t end,size_t position,size_t steps
             phase(d,start ? "gap_batch_start" : layer==begin ? "gap_span_start" : "gap_in_span");
         }
         record(0,[&]() { hc_prefill<M>(d,pointers,kinds,steps,hidden,mixed,scratch,normalized_ahead); });
+        dflash2_tap_input_prefill<M>(d,layer,mixed,position,0,steps);
         normalized_ahead=false;
         phase(d,"hc");
         SD_PREFILL_OBSERVE(d,layer,1,position,steps,H,mixed);
