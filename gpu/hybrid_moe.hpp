@@ -747,15 +747,30 @@ void hybrid_resident_experts(Device& d, ResidentMoe& plan, const float* input, f
     if (overlap) {
 #if !defined(__HIPCC__)
         // beside the copy: the resident routes' gate and up, and with level 2 their products and down
-        resident_expert_launch<M>(d, plan, groups, s.selected, false, input, s.gate_up, rows, input_stride, (K + 1) * 2 * F, false, stage, d.slots.bytes, assign, 1);
+        const bool fused_gu_both =
+            resident_expert_kq8_fused_takes<M>(d, plan, input, rows, input_stride, false, stage, d.slots.bytes, 1) &&
+            resident_expert_kq8_fused_takes<M>(d, plan, input, rows, input_stride, false, stage, d.slots.bytes, 2);
+        bool fused_gu1 = false;
+        if (fused_gu_both) {
+            fused_gu1 = resident_expert_kq8_fused_launch<M>(d, plan, groups, s.selected, input, s.product, rows, input_stride, (K + 1) * F, false,
+                                                            stage, d.slots.bytes, assign, 1);
+        } else {
+            resident_expert_launch<M>(d, plan, groups, s.selected, false, input, s.gate_up, rows, input_stride, (K + 1) * 2 * F, false, stage, d.slots.bytes, assign, 1);
+        }
         if (overlap >= 2) {
-            launch_moe_product(M::id, unsigned((routes * F + 255) / 256), d.stream, s.gate_up, routes, s.product);
+            if (!fused_gu1)
+                launch_moe_product(M::id, unsigned((routes * F + 255) / 256), d.stream, s.gate_up, routes, s.product);
             resident_expert_launch<M>(d, plan, groups, s.selected, true, s.product, s.outputs, rows, (K + 1) * F, (K + 1) * H, false, stage, d.slots.bytes, assign, 1);
         }
         check(hipStreamWaitEvent(d.stream, d.stage_join, 0));
         // after it: the staged routes', and the products of all routes (the staged routes' gate and up are in now; the resident routes' products come out as before)
-        resident_expert_launch<M>(d, plan, groups, s.selected, false, input, s.gate_up, rows, input_stride, (K + 1) * 2 * F, false, stage, d.slots.bytes, assign, 2);
-        launch_moe_product(M::id, unsigned((routes * F + 255) / 256), d.stream, s.gate_up, routes, s.product);
+        if (fused_gu1) {
+            resident_expert_kq8_fused_launch<M>(d, plan, groups, s.selected, input, s.product, rows, input_stride, (K + 1) * F, false,
+                                                stage, d.slots.bytes, assign, 2);
+        } else {
+            resident_expert_launch<M>(d, plan, groups, s.selected, false, input, s.gate_up, rows, input_stride, (K + 1) * 2 * F, false, stage, d.slots.bytes, assign, 2);
+            launch_moe_product(M::id, unsigned((routes * F + 255) / 256), d.stream, s.gate_up, routes, s.product);
+        }
         resident_expert_launch<M>(d, plan, groups, s.selected, true, s.product, s.outputs, rows, (K + 1) * F, (K + 1) * H, false, stage, d.slots.bytes, assign,
                                   overlap >= 2 ? 2 : 0);
         if (hybrid_check() && hybrid_check_scratch_floats()) {
@@ -763,8 +778,12 @@ void hybrid_resident_experts(Device& d, ResidentMoe& plan, const float* input, f
             float* reference = d.cpu_partial + hybrid_partial_floats;
             float* reference_product = reference + routes * 2 * F;
             float* reference_outputs = reference_product + routes * F;
-            resident_expert_launch<M>(d, plan, groups, s.selected, false, input, reference, rows, input_stride, (K + 1) * 2 * F, false, stage, d.slots.bytes, assign);
-            launch_moe_product(M::id, unsigned((routes * F + 255) / 256), d.stream, reference, routes, reference_product);
+            const bool ref_fused = resident_expert_kq8_fused_launch<M>(d, plan, groups, s.selected, input, reference_product, rows, input_stride,
+                                                                       (K + 1) * F, false, stage, d.slots.bytes, assign, 0);
+            if (!ref_fused) {
+                resident_expert_launch<M>(d, plan, groups, s.selected, false, input, reference, rows, input_stride, (K + 1) * 2 * F, false, stage, d.slots.bytes, assign);
+                launch_moe_product(M::id, unsigned((routes * F + 255) / 256), d.stream, reference, routes, reference_product);
+            }
             resident_expert_launch<M>(d, plan, groups, s.selected, true, reference_product, reference_outputs, rows, (K + 1) * F, (K + 1) * H, false, stage,
                                       d.slots.bytes, assign);
             hybrid_check_outputs<M><<<dim3(unsigned((H + 255) / 256), unsigned(rows)), 256, 0, d.stream>>>(s.outputs, reference_outputs, s.selected, groups,
@@ -773,8 +792,15 @@ void hybrid_resident_experts(Device& d, ResidentMoe& plan, const float* input, f
         }
 #endif
     } else {
-        resident_expert_launch<M>(d, plan, groups, s.selected, false, input, s.gate_up, rows, input_stride, (K + 1) * 2 * F, false, stage, d.slots.bytes, assign);
-        launch_moe_product(M::id, unsigned((routes * F + 255) / 256), d.stream, s.gate_up, routes, s.product);
+        bool fused_gu = false;
+#if !defined(__HIPCC__)
+        fused_gu = resident_expert_kq8_fused_launch<M>(d, plan, groups, s.selected, input, s.product, rows, input_stride, (K + 1) * F, false,
+                                                       stage, d.slots.bytes, assign, 0);
+#endif
+        if (!fused_gu) {
+            resident_expert_launch<M>(d, plan, groups, s.selected, false, input, s.gate_up, rows, input_stride, (K + 1) * 2 * F, false, stage, d.slots.bytes, assign);
+            launch_moe_product(M::id, unsigned((routes * F + 255) / 256), d.stream, s.gate_up, routes, s.product);
+        }
         resident_expert_launch<M>(d, plan, groups, s.selected, true, s.product, s.outputs, rows, (K + 1) * F, (K + 1) * H, false, stage, d.slots.bytes, assign);
     }
     hybrid_combine<M><<<dim3(unsigned((H + 255) / 256), unsigned(rows)), 256, 0, d.stream>>>(s.outputs, s.probabilities, s.selected, groups,

@@ -1891,8 +1891,14 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
             check(hipGetLastError());
         }
     } else {
-        resident_expert_launch<M>(d,plan,moe.groups,moe.selected,false,input,gate_up,tokens,input_stride,(K+1)*2*F,together);
-        moe_product<M><<<unsigned((routes*F+255)/256),256,0,d.stream>>>(gate_up,routes,product);
+        bool fused_gu = false;
+#if !defined(__HIPCC__)
+        fused_gu = resident_expert_kq8_fused_launch<M>(d,plan,moe.groups,moe.selected,input,product,tokens,input_stride,(K+1)*F,together,nullptr,0,nullptr,0);
+#endif
+        if (!fused_gu) {
+            resident_expert_launch<M>(d,plan,moe.groups,moe.selected,false,input,gate_up,tokens,input_stride,(K+1)*2*F,together);
+            moe_product<M><<<unsigned((routes*F+255)/256),256,0,d.stream>>>(gate_up,routes,product);
+        }
     }
 #if defined(__HIPCC__)
     const int down_kind = plan.weights[2].kind;

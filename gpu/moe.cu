@@ -57,6 +57,15 @@ const void* resident_expert_gemv_kind_22_function(int model) {
     template void resident_moe_parts<M>(Device&, void*, size_t, size_t, const float*, float*);
 SD_MOE_ENTRIES(Qwen38)
 SD_MOE_ENTRIES(Qwen4)
+#if !defined(__HIPCC__)
+#define SD_MOE_CUDA_ENTRIES(M) \
+    template bool resident_expert_kq8_fused_takes<M>(const Device&, const ResidentMoe&, const float*, size_t, size_t, bool, const uint8_t*, uint64_t, unsigned); \
+    template bool resident_expert_kq8_fused_launch<M>(Device&, const ResidentMoe&, const MoeGroup*, const int32_t*, const float*, float*, size_t, size_t, \
+                                                      size_t, bool, const uint8_t*, uint64_t, const int32_t*, unsigned);
+SD_MOE_CUDA_ENTRIES(Qwen38)
+SD_MOE_CUDA_ENTRIES(Qwen4)
+#undef SD_MOE_CUDA_ENTRIES
+#endif
 #undef SD_MOE_ENTRIES
 } // namespace sdgpu
 using namespace sdgpu;
