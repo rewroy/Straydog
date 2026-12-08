@@ -31,7 +31,7 @@ mod warm;
 #[cfg(test)]
 mod tests;
 
-pub use reader::{reader_totals, set_arena_limit, Columns, Layout, Reader, Role, Verifier};
+pub use reader::{hold_host_pinning, reader_totals, set_arena_limit, Columns, Layout, PinHold, Reader, Role, Verifier};
 pub(crate) use reader::VerifiedRead;
 #[allow(unused_imports)]
 use reader::*;
