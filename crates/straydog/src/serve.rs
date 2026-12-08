@@ -89,6 +89,10 @@ pub fn main(matches: &ArgMatches, config_file: Option<&Path>, print_config: bool
     let command = if missing_trees { None } else { Some(runtime::worker_command(&settings)?) };
     let tokio = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|exc| exc.to_string())?;
     tokio.block_on(async move {
+        if settings.bundle.is_local() {
+            tracing::warn!("Straydog runs {} unchecked: no release pins its files, so nothing verifies them (their size, SHA-256 or verity tree)",
+                           settings.model.display());
+        }
         tracing::info!(
             "Straydog starting: {} {} ({}), {} from {}, GPU {}, VRAM {}, context {}, prefill batch {}{}",
             if cfg!(feature = "cuda") { "CUDA" } else { "HIP" },

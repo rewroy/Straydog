@@ -81,6 +81,14 @@ pub fn register_local(root: &std::path::Path) -> Result<Id, String> {
         .flatten().filter_map(|entry| entry.file_name().into_string().ok())
         .filter(|name| name.ends_with(".gguf")).collect();
     names.sort();
+    // A file named as a pinned bundle's is that bundle's, which no fallback runs unchecked: one that does not match its pin (another size,
+    // a split missing a part) is a damaged or partial download of it, to fetch again.
+    for id in bundles() {
+        let pinned: Vec<String> = shards(id).unwrap_or_default().into_iter().map(|asset| asset.name).collect();
+        if let Some(name) = names.iter().find(|name| pinned.contains(name)) {
+            return Err(format!("{}: {name} is a file of the pinned bundle {id} that does not match its pins: fetch it again                                 (`straydog fetch`); a file of one's own runs unchecked under another name", root.display()));
+        }
+    }
     // Every GGUF there, its header read whole as a GGUF (straydog_gguf::inspect: magic and version 3, the metadata, the architecture's
     // name, the alignment, the split numbering, every tensor's name, shape, whole quantization blocks and type, its data inside the file
     // and not overlapping another's): a file that is not a well-formed GGUF stops the start, whatever it is.
@@ -1192,6 +1200,11 @@ mod tests {
         }
         let id = register_local(&mine).unwrap();
         assert_eq!((id.model, id.provider, id.quant), (QWEN4, LOCAL, "Q4-mine"));
+        // (a pinned file's name: that bundle's, damaged or partial, never run unchecked)
+        let damaged = temp.join("damaged");
+        std::fs::create_dir_all(&damaged).unwrap();
+        link(&shards[0], &damaged.join(&shards[0]));
+        assert!(register_local(&damaged).unwrap_err().contains("does not match its pins"));
         assert_eq!(register_local(&mine).unwrap(), id, "a directory is registered once");
         assert_eq!(Id::find(Some(QWEN4), Some("local"), "Q4-mine").unwrap(), id);
         let pins = bundle(id).unwrap();
