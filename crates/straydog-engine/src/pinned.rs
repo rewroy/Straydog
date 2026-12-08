@@ -88,14 +88,19 @@ impl Pinned {
             if before.0 != asset.bytes {
                 return Err(format!("Straydog asset size mismatch: {}", asset.name));
             }
-            let tree = bundle::tree_path(data_dir, asset);
-            if !tree.is_file() {
-                return Err(format!(
-                    "no verity tree for {} in {}: build the trees with `straydog verify -m {} --quant {} --data-dir {}`",
-                    asset.name, data_dir.display(), root.display(), pins.quantization, data_dir.display()));
-            }
-            let verifier = Verifier::open(&tree, asset.bytes, &crate::verity::parse_digest(digest)?, TREE_CACHE_BYTES)
-                .map_err(|exc| format!("Straydog verity tree of {}: {exc}", asset.name))?;
+            // (a file no release pins, bundle::LOCAL, has no verity digest and no tree: read as it is)
+            let verifier = if digest.is_empty() {
+                Verifier::unchecked(asset.bytes)
+            } else {
+                let tree = bundle::tree_path(data_dir, asset);
+                if !tree.is_file() {
+                    return Err(format!(
+                        "no verity tree for {} in {}: build the trees with `straydog verify -m {} --quant {} --data-dir {}`",
+                        asset.name, data_dir.display(), root.display(), pins.quantization, data_dir.display()));
+                }
+                Verifier::open(&tree, asset.bytes, &crate::verity::parse_digest(digest)?, TREE_CACHE_BYTES)
+                    .map_err(|exc| format!("Straydog verity tree of {}: {exc}", asset.name))?
+            };
             // SAFETY: a read-only mapping; every byte used is verified first and the file is
             // checked unchanged before each generation.
             let map = unsafe { Mmap::map(&file) }.map_err(|exc| exc.to_string())?;
@@ -219,8 +224,9 @@ impl Pinned {
 
     /// Refuse a new generation if a file has changed since it was opened.
     pub fn check_unchanged(&self) -> Result<(), String> {
-        for (file, expected) in self.files.iter().zip(&self.signatures) {
-            if signature(file)? != *expected {
+        // (a file no release pins is not watched: a file changed under a running server is the user's doing)
+        for ((file, expected), verifier) in self.files.iter().zip(&self.signatures).zip(&self.verifiers) {
+            if verifier.checks() && signature(file)? != *expected {
                 return Err("Straydog model changed after authentication".into());
             }
         }

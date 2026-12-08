@@ -23,8 +23,9 @@ Core principles:
   listed under [Numerics](#numerics) along with its opt-out switch. Speculative decoding never
   changes the output.
 - **Isolated.** The engine runs in a worker process with no network access (`bubblewrap` on Linux,
-  a dedicated `AppContainer` on Windows). Every model, vision, and drafter file is pinned by
-  SHA-256 and authenticated on download.
+  a dedicated `AppContainer` on Windows). Every model, vision, and drafter file a release lists is
+  pinned by SHA-256 and authenticated on download (files it does not list run as they are:
+  [Models](#models)).
 - **Fast on one or several GPUs.** Uses full GPU residency when a model fits; otherwise overflows
   experts to host RAM (computed on CPU for Qwen3.8, streamed on demand into VRAM for
   DeepSeek-V4.1). Multi-GPU setups split layers across cards automatically.
@@ -127,6 +128,14 @@ recommended ahead of ISTA-DASLab bundles by `straydog setup`.
 
 Settings written by `0.1.3` and earlier (`GSQ-RCO-IQ2_XXS`, `GSQ-RCO-IQ2_XS`, `DeepSeek-V4.1-Flash`)
 continue to map to the corresponding ISTA-DASLab bundles automatically.
+
+GGUF files of these models that no release pins (another quantization, a file you made) start too:
+give their directory (or one of their files) as `-m`. They must be the model's architecture at a size
+Straydog computes (Qwen3.8-Flash-Next's or Qwen4-35B-A3B's `qwen4exp`, DeepSeek-V4.1's `deepseek41`),
+well-formed GGUFs with every part of a split there, and a Qwen model needs `tokenizer.json`,
+`chat_template.jinja` and `config.json` beside them. The bundle is named `local`, its quantization
+being the directory's name. Such files are read as they are: no SHA-256, no verity tree, and no check
+that they are unchanged while served.
 
 ### Drafters and Vision Encoders
 

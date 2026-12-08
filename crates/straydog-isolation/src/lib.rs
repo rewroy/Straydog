@@ -473,8 +473,10 @@ mod engine_variables_tests {
     use std::path::{Path, PathBuf};
 
     /// What the engine's code reads that no worker needs, and why: a test's own paths, set by hand where the test runs in-process.
-    const TEST_ONLY: [(&str, &str); 8] = [
+    const TEST_ONLY: [(&str, &str); 10] = [
         ("STRAYDOG_QWEN4_EARLIER", "the earlier-version test's copy of Qwen4-35B-A3B's 12-04 first shard (bundle.rs)"),
+        ("STRAYDOG_UNLISTED_SOURCE", "the unpinned-bundle test's source of Qwen4 files to link (bundle.rs)"),
+        ("STRAYDOG_UNLISTED_DS_SOURCE", "the unpinned-bundle test's source of DeepSeek-V4.1 shards to link (bundle.rs)"),
         ("STRAYDOG_TOKENIZER_JSON", "a test's tokenizer file (text.rs)"),
         ("STRAYDOG_MODEL", "the wait-recovery and KV-placement tests' model directory (model.rs)"),
         ("STRAYDOG_MODEL_QUANT", "the wait-recovery and KV-placement tests' quantization (model.rs)"),

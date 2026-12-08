@@ -276,7 +276,8 @@ fn open_pinned(root: &Path, assets: &[Asset], stage: &str, progress: Progress) -
         if file.metadata().map_err(|exc| exc.to_string())?.len() != asset.bytes {
             return Err(format!("Straydog asset size mismatch: {}", asset.name));
         }
-        let pieces = match bundle::chunk_digests(&asset.sha256)? {
+        // (a file of a bundle no release pins, bundle::LOCAL, has no SHA-256: read as it is, its chunks unchecked)
+        let pieces = if asset.sha256.is_empty() { Vec::new() } else { match bundle::chunk_digests(&asset.sha256)? {
             Some(pieces) => pieces,
             None => {
                 let total = asset.bytes;
@@ -288,8 +289,8 @@ fn open_pinned(root: &Path, assets: &[Asset], stage: &str, progress: Progress) -
                 }
                 pieces
             }
-        };
-        if pieces.len() as u64 != asset.bytes.div_ceil(CHUNK_BYTES) {
+        } };
+        if !asset.sha256.is_empty() && pieces.len() as u64 != asset.bytes.div_ceil(CHUNK_BYTES) {
             return Err(format!("Straydog asset digest mismatch: {}", asset.name));
         }
         let before = signature(&file).map_err(|exc| exc.to_string())?;
@@ -306,6 +307,10 @@ fn read_resource(root: &Path, asset: &Asset) -> Result<Vec<u8>, String> {
     let mut file = File::open(root.join(&asset.name)).map_err(|exc| format!("{}: {exc}", asset.name))?;
     let mut data = Vec::new();
     (&mut file).take(RESOURCE_LIMIT + 1).read_to_end(&mut data).map_err(|exc| exc.to_string())?;
+    // (an unpinned bundle's resource, bundle::LOCAL: as it is)
+    if asset.sha256.is_empty() {
+        return Ok(data);
+    }
     let digest = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&data));
     if data.len() as u64 != asset.bytes || digest != asset.sha256 {
         return Err(format!("Straydog asset digest mismatch: {}", asset.name));
@@ -314,12 +319,13 @@ fn read_resource(root: &Path, asset: &Asset) -> Result<Vec<u8>, String> {
 }
 
 /// The header of a GGUF file, parsed from its first chunk once that matched its digest.
-fn header(file: &File, name: &str, first: &str) -> Result<straydog_gguf::ModelHeader, String> {
+fn header(file: &File, name: &str, first: Option<&str>) -> Result<straydog_gguf::ModelHeader, String> {
     let size = file.metadata().map_err(|exc| exc.to_string())?.len();
     let mut chunk = vec![0u8; size.min(CHUNK_BYTES) as usize];
     digest::will_need(file, &[(0, chunk.len() as u64)]);
     crate::storage::read_at(file, 0, &mut chunk).map_err(|exc| format!("{name}: {exc}"))?;
-    if format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&chunk)) != first {
+    // (None: an unpinned bundle's file, bundle::LOCAL, whose header the GGUF preflight below checks alone)
+    if first.is_some_and(|first| format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&chunk)) != first) {
         return Err(format!("Straydog asset digest mismatch: {name}"));
     }
     let snapshot = &chunk[..chunk.len().min(SNAPSHOT_BYTES as usize)];
@@ -415,7 +421,7 @@ impl Weights {
         }
         let headers: Vec<Result<straydog_gguf::ModelHeader, String>> = std::thread::scope(|scope| {
             let threads: Vec<_> = opened.iter().zip(&assets)
-                .map(|(((file, _), pieces), asset)| scope.spawn(move || header(file, &asset.name, &pieces[0])))
+                .map(|(((file, _), pieces), asset)| scope.spawn(move || header(file, &asset.name, pieces.first().map(String::as_str))))
                 .collect();
             threads.into_iter().map(|thread| thread.join().unwrap()).collect()
         });
@@ -1055,8 +1061,10 @@ impl Weights {
 
     /// Refuse a new generation if an authenticated file has changed.
     pub fn check_unchanged(&self) -> Result<(), String> {
-        for (file, expected) in self.files.iter().zip(&self.signatures) {
-            if signature(file).map_err(|exc| exc.to_string())? != *expected {
+        // (a file no release pins, bundle::LOCAL, which has no chunk hashes, is not watched: a file changed under a running server is the
+        // user's doing)
+        for ((file, expected), pieces) in self.files.iter().zip(&self.signatures).zip(&self.chunk_digests) {
+            if !pieces.is_empty() && signature(file).map_err(|exc| exc.to_string())? != *expected {
                 return Err(error("Straydog model changed after authentication"));
             }
         }

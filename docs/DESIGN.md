@@ -43,7 +43,8 @@ by bubblewrap, and not yet on native Linux.
 - **Isolation.**
   - The engine runs in a worker process without network access: bubblewrap on Linux, an
     AppContainer of its own on Windows. The worker is the same executable.
-  - Every model and drafter file is pinned by size, SHA-256 and fs-verity digest. The pins are
+  - Every model and drafter file a release lists is pinned by size, SHA-256 and fs-verity digest (GGUFs of a supported architecture
+    that no release lists start as a bundle of their own, `local`, read as they are: `bundle::register_local`). The pins are
     compiled into the executable, and every file is authenticated whole when it is downloaded. A start that reads a
     file through and checks it keeps a mark beside its tree (its size, times and file id); a later start reads what it
     places without hashing it again only while the file is as marked. The server reads the marks and passes them to the

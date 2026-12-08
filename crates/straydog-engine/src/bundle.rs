@@ -40,6 +40,177 @@ pub const BUNDLES: [Id; 13] = [
     Id { model: QWEN4, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
 ];
 
+/// The provider label of a bundle no release pins: the GGUF files of a directory given as the model, read as they are, with no pinned
+/// size or SHA-256, no chunk hashes and no verity Merkle tree, and not watched for changes while served (a file changed under a running
+/// server is the user's doing). Only for a model the engine computes: Qwen3.8's or Qwen4's architecture (qwen4exp) at a size
+/// [`crate::shape`] knows, or DeepSeek-V4.1's (deepseek41).
+pub const LOCAL: &str = "local";
+
+/// A bundle no release pins ([`LOCAL`]): what [`register_local`] read of its directory.
+#[derive(Debug, Clone)]
+pub struct Local {
+    pub id: Id,
+    pub root: std::path::PathBuf,
+    /// The GGUF `general.architecture` its shards declare: qwen4exp (loaded whole) or deepseek41 (read on demand).
+    pub architecture: String,
+    pub bundle: Bundle,
+    pub footprint: Footprint,
+    /// A DeepSeek-V4.1 bundle's shards and sidecars as [`on_demand`] gives them, every verity digest empty.
+    pub on_demand: Option<OnDemand>,
+}
+
+/// The unpinned bundles this process registered (a server and its worker each register theirs from the same directory).
+static LOCALS: std::sync::Mutex<Vec<Local>> = std::sync::Mutex::new(Vec::new());
+
+/// The unpinned bundle `id`, if this process registered it.
+pub fn local(id: Id) -> Option<Local> {
+    LOCALS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().find(|local| local.id == id).cloned()
+}
+
+/// Register the GGUF files of `root` that no release pins as a bundle of their own ([`LOCAL`]), and name it: the model the header
+/// declares (Qwen3.8 or Qwen4, by [`crate::shape::Shape::of`], or DeepSeek-V4.1), provider `local`, and the directory's name as its
+/// quantization. The files of the model's architecture are its shards (one file, or the parts of a split one, in their order); a
+/// DeepSeek-V4.1 bundle's Engram files there are its sidecars; other GGUFs there (a projector, a drafter) are not its files. A Qwen
+/// model's resources the engine reads beside it (tokenizer.json, chat_template.jinja, config.json) must be there too, read as they are.
+pub fn register_local(root: &std::path::Path) -> Result<Id, String> {
+    let root = root.canonicalize().map_err(|exc| format!("model {}: {exc}", root.display()))?;
+    if let Some(found) = LOCALS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().find(|local| local.root == root) {
+        return Ok(found.id);
+    }
+    let mut names: Vec<String> = std::fs::read_dir(&root).map_err(|exc| format!("model {}: {exc}", root.display()))?
+        .flatten().filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.ends_with(".gguf")).collect();
+    names.sort();
+    // Every GGUF there, its header read whole as a GGUF (straydog_gguf::inspect: magic and version 3, the metadata, the architecture's
+    // name, the alignment, the split numbering, every tensor's name, shape, whole quantization blocks and type, its data inside the file
+    // and not overlapping another's): a file that is not a well-formed GGUF stops the start, whatever it is.
+    let mut headers = Vec::new();
+    for name in names {
+        let file = std::fs::File::open(root.join(&name)).map_err(|exc| format!("{name}: {exc}"))?;
+        let bytes = file.metadata().map_err(|exc| format!("{name}: {exc}"))?.len();
+        let header = straydog_gguf::inspect(&mut std::io::BufReader::new(file)).map_err(|exc| format!("{name}: not a valid GGUF: {exc}"))?;
+        headers.push((Asset { name, bytes, sha256: String::new() }, header));
+    }
+    // The model: the first part of the one GGUF (or split GGUF) of an architecture the engine computes; its parts by their split
+    // numbers, every one there.
+    const COMPUTED: [&str; 2] = ["qwen4exp", "deepseek41"];
+    let firsts: Vec<usize> = (0..headers.len())
+        .filter(|&at| COMPUTED.contains(&headers[at].1.architecture.as_str()) && headers[at].1.shard_index == 0).collect();
+    let first = match firsts[..] {
+        [at] => at,
+        [] => return Err(format!("{} holds no GGUF of a model Straydog computes (Qwen3.8's or Qwen4's, qwen4exp; DeepSeek-V4.1's, deepseek41)",
+                                 root.display())),
+        _ => return Err(format!("{} holds more than one model: {}", root.display(),
+                                firsts.iter().map(|&at| headers[at].0.name.as_str()).collect::<Vec<_>>().join(", "))),
+    };
+    let architecture = headers[first].1.architecture.clone();
+    let count = headers[first].1.shard_count;
+    let mut shards = vec![headers[first].clone()];
+    if count > 1 {
+        // (llama.cpp's split names: NAME-0000k-of-0000N.gguf)
+        let name = &headers[first].0.name;
+        let suffix = format!("-00001-of-{count:05}.gguf");
+        let stem = name.strip_suffix(&suffix)
+            .ok_or_else(|| format!("{name}: the first of {count} parts is not named …{suffix}"))?;
+        for index in 1..count {
+            let part = format!("{stem}-{:05}-of-{count:05}.gguf", index + 1);
+            let (asset, header) = headers.iter().find(|(asset, _)| asset.name == part)
+                .ok_or_else(|| format!("{}: part {} of {count} of {name} is missing ({part})", root.display(), index + 1))?;
+            // (a DeepSeek-V4.1 split's last part may be the Engram file made before the split layout, a GGUF of its own: as pinned ones are)
+            let engram_last = architecture == "deepseek41" && index + 1 == count && header.architecture == ENGRAM_ARCHITECTURE
+                && header.shard_index == 0 && header.shard_count == 1;
+            if !engram_last && (header.shard_count != count || header.shard_index != index
+                || !(header.architecture.is_empty() || header.architecture == architecture)) {
+                return Err(format!("{part}: its split numbering ({} of {}) or architecture ({}) is not part {} of {count} of {name}",
+                                   header.shard_index + 1, header.shard_count, header.architecture, index + 1));
+            }
+            shards.push((asset.clone(), header.clone()));
+        }
+    }
+    let first = shards[0].1.clone();
+    let deepseek = architecture == "deepseek41";
+    // (Qwen's shape by its declared sizes; DeepSeek-V4.1's hyperparameters are read again when the model is placed, where a bundle that keeps
+    // Engram's in tensors gives them)
+    let shape = if deepseek { None } else { Some(crate::shape::Shape::of(&first)?) };
+    let model = shape.map_or(DEEPSEEK, |shape| shape.model);
+    // A DeepSeek-V4.1 bundle's Engram files beside it, read on demand as its shards are.
+    let sidecars: Vec<Sidecar> = if deepseek {
+        headers.iter().filter(|(asset, header)| header.architecture == ENGRAM_ARCHITECTURE
+                && !shards.iter().any(|(shard, _)| shard.name == asset.name))
+            .map(|(asset, header)| Sidecar { asset: asset.clone(), verity: String::new(), architecture: header.architecture.clone() }).collect()
+    } else {
+        Vec::new()
+    };
+    let resources = if deepseek { Vec::new() } else {
+        ["tokenizer.json", "chat_template.jinja", "config.json"].map(|name| {
+            let bytes = std::fs::metadata(root.join(name)).map_err(|exc| format!("{}: {name} is needed beside the model: {exc}", root.display()))?.len();
+            Ok::<_, String>(Asset { name: name.to_string(), bytes, sha256: String::new() })
+        }).into_iter().collect::<Result<Vec<_>, _>>()?
+    };
+    // (what each tensor is by how the engine places it, as examples/asset_footprint.rs sums a pinned bundle's)
+    let (mut dense, mut experts, mut tables) = (0u64, 0u64, 0u64);
+    let sidecar_headers = headers.iter().filter(|(asset, _)| sidecars.iter().any(|sidecar| sidecar.asset.name == asset.name)).map(|(_, header)| header);
+    for header in shards.iter().map(|(_, header)| header).chain(sidecar_headers) {
+        for tensor in &header.tensors {
+            let sum = if tensor.name.ends_with("_exps.weight") {
+                &mut experts
+            } else if crate::pinned::gathered(&tensor.name) {
+                &mut tables
+            } else {
+                &mut dense
+            };
+            *sum += tensor.bytes;
+        }
+    }
+    // (DeepSeek-V4.1's state a token by its compressed layers, as a pinned bundle's; one whose metadata does not give them takes a pinned one's)
+    let state_per_token = match shape {
+        Some(shape) => crate::model::state_per_token(true, shape),
+        None => match crate::arch::deepseek41::Hparams::from_header(&first) {
+            Ok(hp) => hp.layers.iter().enumerate()
+                .filter_map(|(layer, plan)| plan.compressed.filter(|compressed| compressed.kv_source == layer))
+                .map(|compressed| 2 * (hp.head_dim + hp.index_dim) as u64 / compressed.ratio as u64)
+                .sum(),
+            Err(_) => footprint(BUNDLES.into_iter().find(|id| id.model == DEEPSEEK).ok_or("no pinned DeepSeek-V4.1 bundle")?)?.state_per_token,
+        },
+    };
+    let footprint = Footprint { dense, experts, tables, state_per_token };
+    // (Qwen3.8's MTP drafter is a file of its own, pinned: an unpinned bundle of it reads the pinned drafter as a pinned one does)
+    let drafter = if deepseek { None } else {
+        BUNDLES.into_iter().find(|id| id.model == model && !id.is_on_demand()).map(bundle).transpose()?.and_then(|pinned| pinned.drafter)
+    };
+    let label = root.file_name().and_then(|name| name.to_str()).filter(|name| !name.is_empty()).unwrap_or("unpinned");
+    let id = Id { model, provider: LOCAL, quant: Box::leak(label.to_string().into_boxed_str()) };
+    let shard_assets: Vec<Asset> = shards.into_iter().map(|(asset, _)| asset).collect();
+    let on_demand = deepseek.then(|| OnDemand {
+        model: model.to_string(), architecture: architecture.clone(), quantization: id.quant.to_string(), shards: shard_assets.clone(),
+        verity: vec![String::new(); shard_assets.len()], resources: Vec::new(), sidecars,
+    });
+    let bundle = Bundle { quantization: id.quant.to_string(), shards: shard_assets, resources, drafter };
+    LOCALS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(Local { id, root, architecture, bundle, footprint, on_demand });
+    Ok(id)
+}
+
+/// An unpinned bundle's own table (its engram/PLE rows, gathered by row): the shard that holds a gathered tensor, at that tensor's
+/// precision (the names [`TABLE_PRECISIONS`] has; another type by its number). None where no shard holds one.
+fn local_table(id: Id) -> Result<Option<Table>, String> {
+    let local = local(id).ok_or_else(|| format!("{id} is not registered"))?;
+    for asset in &local.bundle.shards {
+        let file = std::fs::File::open(local.root.join(&asset.name)).map_err(|exc| format!("{}: {exc}", asset.name))?;
+        let header = straydog_gguf::inspect(&mut std::io::BufReader::new(file)).map_err(|exc| format!("{}: {exc}", asset.name))?;
+        if let Some(tensor) = header.tensors.iter().find(|tensor| crate::pinned::gathered(&tensor.name)) {
+            let precision = match tensor.quant_type {
+                30 => "BF16".to_string(),
+                8 => "Q8_0".to_string(),
+                7 => "Q5_1".to_string(),
+                20 => "IQ4_NL".to_string(),
+                other => format!("type {other}"),
+            };
+            return Ok(Some(Table { precision, asset: asset.clone(), bundled: true }));
+        }
+    }
+    Ok(None)
+}
+
 /// Names earlier releases gave a bundle (their settings files hold them): DeepSeek-V4.1's ISTA-DASLab
 /// bundles by their files' GSQ-RCO names, the model without its release.
 const FORMER_QUANTS: [(&str, Id); 2] = [
@@ -88,6 +259,11 @@ impl Id {
     /// The pinned bundle these labels name (model and provider in any case, a label left out matching
     /// any): an error when they name none, or more than one.
     pub fn find(model: Option<&str>, provider: Option<&str>, quant: &str) -> Result<Id, String> {
+        if provider.is_some_and(|provider| provider.eq_ignore_ascii_case(LOCAL)) {
+            let fits = |id: &Id| model.is_none_or(|model| id.model.eq_ignore_ascii_case(model)) && id.quant == quant;
+            return LOCALS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().map(|local| local.id).find(fits)
+                .ok_or_else(|| format!("no unpinned bundle {quant} is registered: give its directory as the model"));
+        }
         if let Some(model) = model.filter(|model| matching(Some(model), None, None).is_empty()) {
             return Err(format!("unknown model {model}: {}", models().join(", ")));
         }
@@ -105,6 +281,11 @@ impl Id {
     /// Whether its shards are read on demand (DeepSeek-V4.1's) rather than loaded whole (Qwen3.8's).
     pub fn is_on_demand(self) -> bool {
         self.model == DEEPSEEK
+    }
+
+    /// Whether no release pins it ([`LOCAL`]): its files are read as they are.
+    pub fn is_local(self) -> bool {
+        self.provider == LOCAL
     }
 }
 
@@ -205,6 +386,9 @@ fn asset(value: &Value) -> Result<Asset, String> {
 
 /// One of the bundles loaded whole (Qwen3.8's, Qwen4's): its shards with the model's resources and drafter.
 pub fn bundle(id: Id) -> Result<Bundle, String> {
+    if id.is_local() {
+        return local(id).map(|local| local.bundle).ok_or_else(|| format!("{id} is not registered"));
+    }
     let manifest = whole_manifest(id)?;
     let list = |value: &Value| -> Result<Vec<Asset>, String> {
         value.as_array().ok_or("manifest list missing")?.iter().map(asset).collect()
@@ -238,6 +422,9 @@ pub struct Footprint {
 
 /// The footprint pinned for a bundle (the table's bundles by model, provider and quantization).
 pub fn footprint(id: Id) -> Result<Footprint, String> {
+    if id.is_local() {
+        return local(id).map(|local| local.footprint).ok_or_else(|| format!("{id} is not registered"));
+    }
     let table: Value = serde_json::from_str(FOOTPRINTS).map_err(|exc| exc.to_string())?;
     let entry = table["bundles"].get(id.model).and_then(|providers| providers.get(id.provider)).and_then(|bundles| bundles.get(id.quant))
         .ok_or_else(|| format!("no footprint pinned for {id}"))?;
@@ -286,6 +473,10 @@ pub fn verity_digest(sha256: &str) -> Result<Option<String>, String> {
 /// A quantization's shards that have a pinned fs-verity digest, with it (hex): every shard of a
 /// bundle read on demand, and of the others those pinned in [`VERITY`].
 pub fn verity_pins(id: Id) -> Result<Vec<(Asset, String)>, String> {
+    // (an unpinned bundle's files are read as they are: no Merkle tree)
+    if id.is_local() {
+        return Ok(Vec::new());
+    }
     if id.is_on_demand() {
         let pins = on_demand(id)?;
         let sidecars = pins.sidecars.into_iter().map(|sidecar| (sidecar.asset, sidecar.verity));
@@ -320,6 +511,9 @@ pub struct Table {
 pub fn tables(id: Id) -> Result<Vec<Table>, String> {
     if id.is_on_demand() {
         return Ok(Vec::new());
+    }
+    if id.is_local() {
+        return local_table(id).map(|table| table.into_iter().collect());
     }
     let manifest = whole_manifest(id)?;
     let Some(precision) = manifest["bundles"][id.quant]["table"].as_str() else { return Ok(Vec::new()) };
@@ -399,7 +593,7 @@ pub const PROBE_BYTES: usize = 4096;
 
 /// The earlier versions of a bundle's shards (the manifest's `previous` of the bundle): none for most bundles.
 pub fn earlier_shards(id: Id) -> Result<Vec<Earlier>, String> {
-    if id.is_on_demand() {
+    if id.is_on_demand() || id.is_local() {
         return Ok(Vec::new());
     }
     let manifest = whole_manifest(id)?;
@@ -643,6 +837,10 @@ pub struct Source {
 /// Where every pinned file of one of the bundles loaded whole comes from: its shards, then the resources.
 /// Provisioning only; the engine needs the pins alone.
 pub fn sources(id: Id) -> Result<Vec<Source>, String> {
+    // (an unpinned bundle is the files there: nothing to fetch)
+    if id.is_local() {
+        return Ok(Vec::new());
+    }
     let pins = bundle(id)?;
     let quantization = id.quant;
     let manifest = whole_manifest(id)?;
@@ -810,6 +1008,9 @@ fn on_demand_manifest(id: Id) -> Result<Value, String> {
 
 /// One on-demand bundle's shards, their digests and the model's resources.
 pub fn on_demand(id: Id) -> Result<OnDemand, String> {
+    if id.is_local() {
+        return local(id).and_then(|local| local.on_demand).ok_or_else(|| format!("{id} is not a registered bundle read on demand"));
+    }
     let manifest = on_demand_manifest(id)?;
     let quantization = id.quant;
     let listed = manifest["bundles"][quantization]["assets"].as_array().ok_or("manifest list missing")?;
@@ -874,6 +1075,9 @@ pub fn on_demand_sources(id: Id) -> Result<Vec<Source>, String> {
 
 /// The GGUF architecture of a pinned bundle's model.
 pub fn architecture_of(id: Id) -> Result<String, String> {
+    if id.is_local() {
+        return local(id).map(|local| local.architecture).ok_or_else(|| format!("{id} is not registered"));
+    }
     if id.is_on_demand() {
         Ok(on_demand(id)?.architecture)
     } else if whole_manifest(id).is_ok() {
@@ -895,6 +1099,10 @@ pub fn context_limit(id: Id) -> Result<usize, String> {
 
 /// Where every pinned file of a bundle comes from (either kind): provisioning only.
 pub fn sources_of(id: Id) -> Result<Vec<Source>, String> {
+    // (an unpinned bundle is the files there: nothing to fetch)
+    if id.is_local() {
+        return Ok(Vec::new());
+    }
     if id.is_on_demand() { on_demand_sources(id) } else { sources(id) }
 }
 
@@ -922,6 +1130,88 @@ pub fn tree_path(data_dir: &std::path::Path, shard: &Asset) -> std::path::PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    /// A DeepSeek-V4.1 split no release pins (STRAYDOG_UNLISTED_DS_SOURCE: the directory of a pinned DeepSeek-V4.1 bundle, whose shards are
+    /// linked here under other names) is a bundle read on demand of its own: its shards in their order, no verity digests, nothing to fetch,
+    /// its footprint the pinned bundle's. Skipped where the source is not given.
+    #[test]
+    fn a_deepseek_split_no_release_pins_is_read_on_demand_unchecked() {
+        let Some(source) = std::env::var_os("STRAYDOG_UNLISTED_DS_SOURCE").map(std::path::PathBuf::from) else { return };
+        let quant = source.file_name().unwrap().to_str().unwrap().to_string();
+        let pinned = Id::find(Some(DEEPSEEK), None, &quant).unwrap();
+        let shards = on_demand(pinned).unwrap().shards;
+        let temp = std::env::temp_dir().join(format!("straydog-unlisted-ds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let mine = temp.join("DS-mine");
+        std::fs::create_dir_all(&mine).unwrap();
+        for (index, shard) in shards.iter().enumerate() {
+            std::os::unix::fs::symlink(source.join(&shard.name), mine.join(format!("Mine-{:05}-of-{:05}.gguf", index + 1, shards.len()))).unwrap();
+        }
+        let id = register_local(&mine).unwrap();
+        assert_eq!((id.model, id.provider, id.quant, id.is_on_demand()), (DEEPSEEK, LOCAL, "DS-mine", true));
+        assert_eq!(architecture_of(id).unwrap(), "deepseek41");
+        let pins = on_demand(id).unwrap();
+        assert_eq!(pins.shards.iter().map(|asset| asset.bytes).collect::<Vec<_>>(), shards.iter().map(|asset| asset.bytes).collect::<Vec<_>>());
+        assert!(pins.verity.iter().all(String::is_empty) && pins.resources.is_empty());
+        assert!(verity_pins(id).unwrap().is_empty() && sources_of(id).unwrap().is_empty());
+        let (mine_footprint, pinned_footprint) = (footprint(id).unwrap(), footprint(pinned).unwrap());
+        assert_eq!((mine_footprint.dense, mine_footprint.experts), (pinned_footprint.dense, pinned_footprint.experts));
+        assert_eq!(mine_footprint.state_per_token, pinned_footprint.state_per_token);
+        std::fs::remove_dir_all(&temp).unwrap();
+    }
+
+    /// A directory of files no release pins (STRAYDOG_UNLISTED_SOURCE: a directory with Qwen4-35B-A3B's two shards and resources, whose
+    /// files are linked here under other names) is a bundle of its own, `local`, named by the directory, its files' sizes as they are
+    /// and no SHA-256; what is not a well-formed model there is refused with its reason. Skipped where the source is not given.
+    #[test]
+    fn files_no_release_pins_are_a_bundle_of_their_own_and_ill_formed_ones_are_refused() {
+        let temp = std::env::temp_dir().join(format!("straydog-unlisted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        // (whatever the source: these are refused before any model file is read)
+        let broken = temp.join("broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("x.gguf"), vec![7u8; 4096]).unwrap();
+        assert!(register_local(&broken).unwrap_err().contains("not a valid GGUF"));
+        let empty = temp.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(register_local(&empty).unwrap_err().contains("holds no GGUF of a model Straydog computes"));
+        let Some(source) = std::env::var_os("STRAYDOG_UNLISTED_SOURCE").map(std::path::PathBuf::from) else {
+            std::fs::remove_dir_all(&temp).unwrap();
+            return;
+        };
+        let link = |from: &str, to: &std::path::Path| std::os::unix::fs::symlink(source.join(from), to).unwrap();
+        let shards: Vec<String> = bundle(Id::find(Some(QWEN4), None, "UD-Q4_K_XL").unwrap()).unwrap().shards.into_iter().map(|asset| asset.name).collect();
+        let mine = temp.join("Q4-mine");
+        std::fs::create_dir_all(&mine).unwrap();
+        for (index, name) in shards.iter().enumerate() {
+            link(name, &mine.join(format!("Mine-{:05}-of-{:05}.gguf", index + 1, shards.len())));
+        }
+        for name in ["tokenizer.json", "chat_template.jinja", "config.json"] {
+            link(name, &mine.join(name));
+        }
+        let id = register_local(&mine).unwrap();
+        assert_eq!((id.model, id.provider, id.quant), (QWEN4, LOCAL, "Q4-mine"));
+        assert_eq!(register_local(&mine).unwrap(), id, "a directory is registered once");
+        assert_eq!(Id::find(Some(QWEN4), Some("local"), "Q4-mine").unwrap(), id);
+        let pins = bundle(id).unwrap();
+        assert_eq!(pins.shards.len(), shards.len());
+        assert!(pins.shards.iter().chain(&pins.resources).all(|asset| asset.sha256.is_empty() && asset.bytes > 0));
+        assert!(verity_pins(id).unwrap().is_empty() && earlier_shards(id).unwrap().is_empty());
+        assert_eq!(footprint(id).unwrap().dense, footprint(Id::find(Some(QWEN4), None, "UD-Q4_K_XL").unwrap()).unwrap().dense);
+        // a part missing, and a resource missing
+        let missing = temp.join("missing");
+        std::fs::create_dir_all(&missing).unwrap();
+        link(&shards[0], &missing.join(format!("Mine-00001-of-{:05}.gguf", shards.len())));
+        assert!(register_local(&missing).unwrap_err().contains("is missing"));
+        let bare = temp.join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        for (index, name) in shards.iter().enumerate() {
+            link(name, &bare.join(format!("Mine-{:05}-of-{:05}.gguf", index + 1, shards.len())));
+        }
+        assert!(register_local(&bare).unwrap_err().contains("tokenizer.json is needed beside the model"));
+        std::fs::remove_dir_all(&temp).unwrap();
+    }
 
     /// Decides: a file whose block at the earlier version's probe is that version's (copied from the 12-04 file, STRAYDOG_QWEN4_EARLIER: its
     /// path) into a sparse file of the shard's size is opened as the earlier version, its chunks and its tree checked against that version's

@@ -205,11 +205,12 @@ fn read<W: Worker>(weights: &Weights, mut ranges: Vec<Vec<Range>>, kept: &BTreeS
     }
     crate::host::commit_note("host copies");
     let sources = sources(weights, &ranges)?;
-    let chunks: usize = sources.iter().map(|source| source.digests.len()).sum();
+    let chunks: usize = sources.iter().map(|source| source.pieces.len()).sum();
     let workers = workers(std::thread::available_parallelism().map_or(4, |count| count.get()).min(chunks).max(1))?;
-    let to_read: u64 = sources.iter().map(|source| match source.checked {
-        Some(_) => source.pieces.iter().flatten().map(|piece| piece.1 as u64).sum(),
-        None => source.map.len() as u64,
+    let to_read: u64 = sources.iter().map(|source| if source.pieces_only() {
+        source.pieces.iter().flatten().map(|piece| piece.1 as u64).sum()
+    } else {
+        source.map.len() as u64
     }).sum();
     crate::host::commit_note("readers");
     progress("load", 0, to_read);
@@ -276,6 +277,14 @@ pub fn verify_file(name: &str, file: &File, digests: &[String]) -> Result<(), St
     stream(std::slice::from_ref(&source), (0..workers).map(|_| Host).collect(), &[], map.len() as u64, &|_, _, _| {})
 }
 
+impl Source<'_> {
+    /// Whether only the bytes placed are read: a file checked whole and unchanged since (`checked`), or one no release pins (no chunk
+    /// hashes, bundle::LOCAL), which nothing checks; the others are read whole, chunk by chunk, each hashed.
+    fn pieces_only(&self) -> bool {
+        self.checked.is_some() || self.digests.is_empty()
+    }
+}
+
 /// Each file's chunks with the targets of their ranges.
 fn sources<'a>(weights: &'a Weights, ranges: &[Vec<Range>]) -> Result<Vec<Source<'a>>, String> {
     let files = weights.files_to_read();
@@ -288,7 +297,8 @@ fn sources<'a>(weights: &'a Weights, ranges: &[Vec<Range>]) -> Result<Vec<Source
     let checked: Vec<_> = (0..files.len()).map(|file| weights.verifier_of(file).filter(|_| weights.file_checked(file))).collect();
     for (index, (name, file, map, digests)) in files.into_iter().enumerate() {
         let chunks = (map.len() as u64).div_ceil(CHUNK_BYTES) as usize;
-        if digests.len() != chunks {
+        // (none for a file of a bundle no release pins, bundle::LOCAL: its chunks are read unchecked)
+        if !digests.is_empty() && digests.len() != chunks {
             return Err(format!("Straydog chunk digests do not match {name}"));
         }
         let mut pieces = vec![Vec::new(); chunks];
@@ -329,8 +339,8 @@ fn stream<W: Worker>(sources: &[Source], workers: Vec<W>, copies: &[(String, Mut
     let mut chunks: Vec<(usize, usize)> = sources
         .iter()
         .enumerate()
-        .flat_map(|(source, file)| (0..file.digests.len()).map(move |chunk| (source, chunk)))
-        .filter(|&(source, chunk)| sources[source].checked.is_none() || !sources[source].pieces[chunk].is_empty())
+        .flat_map(|(source, file)| (0..file.pieces.len()).map(move |chunk| (source, chunk)))
+        .filter(|&(source, chunk)| !sources[source].pieces_only() || !sources[source].pieces[chunk].is_empty())
         .collect();
     chunks.sort_by_key(|&(source, chunk)| {
         sources[source].pieces[chunk].iter().any(|piece| matches!(piece.2, Target::Device { .. }))
@@ -339,7 +349,7 @@ fn stream<W: Worker>(sources: &[Source], workers: Vec<W>, copies: &[(String, Mut
     let failure: Mutex<Option<String>> = Mutex::new(None);
     let count = |bytes: u64| progress("load", done.fetch_add(bytes, Ordering::Relaxed) + bytes, total);
     // (a start of checked files reads a few GiB piece by piece: a chunk's slot a thread is 4 GiB of commit on sixteen threads)
-    let slot_bytes = if sources.iter().all(|source| source.checked.is_some()) { CHECKED_SLOT } else { CHUNK_BYTES as usize };
+    let slot_bytes = if sources.iter().all(|source| source.pieces_only()) { CHECKED_SLOT } else { CHUNK_BYTES as usize };
     std::thread::scope(|scope| {
         for mut worker in workers {
             let (chunks, next, failed, failure, count) = (&chunks, &next, &failed, &failure, &count);
@@ -351,8 +361,9 @@ fn stream<W: Worker>(sources: &[Source], workers: Vec<W>, copies: &[(String, Mut
                             break;
                         }
                         let source = &sources[source];
-                        // (checked whole at download and unchanged since, by design: a start only reads; hashing 58 GB here was 5 of its 7 parts)
-                        if source.checked.is_some() {
+                        // (checked whole at download and unchanged since, by design: a start only reads; hashing 58 GB here was 5 of its 7 parts;
+                        //  or a file no release pins, which nothing checks)
+                        if source.pieces_only() {
                             let base = chunk as u64 * CHUNK_BYTES;
                             for &(at, part, target) in &source.pieces[chunk] {
                                 crate::digest::will_need(source.file, &[(base + at as u64, part as u64)]);
@@ -419,7 +430,8 @@ fn read_chunk(source: &Source, chunk: usize, slot: &mut Buffer) -> Result<usize,
         digest.update(&slot.as_slice()[done..done + part]);
         done += part;
     }
-    if format!("{:x}", digest.finalize()) != source.digests[chunk] {
+    // (an unpinned bundle's file, bundle::LOCAL, has no chunk hashes: read as it is)
+    if !source.digests.is_empty() && format!("{:x}", digest.finalize()) != source.digests[chunk] {
         return Err(format!("{DIGEST_MISMATCH}{}", source.name));
     }
     Ok(length)

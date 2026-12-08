@@ -1292,8 +1292,16 @@ fn budgets(devices: &[usize], given: &str, report: &dyn Fn(&str, u64, u64)) -> R
 }
 
 impl WorkerArgs {
-    /// The pinned bundle its labels name.
+    /// The bundle its labels name: a pinned one, or the files of its model directory no release pins (provider `local`, which
+    /// the worker registers from the directory as the server did).
     pub fn bundle(&self) -> Result<straydog_engine::bundle::Id, String> {
+        if self.provider.eq_ignore_ascii_case(straydog_engine::bundle::LOCAL) {
+            let id = straydog_engine::bundle::register_local(&self.model)?;
+            if id.quant != self.quant || !id.model.eq_ignore_ascii_case(&self.model_name) {
+                return Err(format!("{} holds {id}, not the {} / local / {} the server named", self.model.display(), self.model_name, self.quant));
+            }
+            return Ok(id);
+        }
         straydog_engine::bundle::Id::find(Some(&self.model_name), Some(&self.provider), &self.quant)
     }
 }

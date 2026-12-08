@@ -439,13 +439,26 @@ pub fn find_bundle(model: &Path, model_name: Option<&str>, provider: Option<&str
     }
 }
 
-/// The directory and bundle of a pinned shard given as the model.
+/// The directory of a GGUF given as the model, and its bundle where it is a pinned shard.
 fn bundle_of_shard(shard: &Path) -> Result<(PathBuf, Option<bundle::Id>), String> {
     let name = shard.file_name().and_then(|name| name.to_str()).unwrap_or("");
-    let id = bundle::bundles()
-        .find(|id| bundle::shards(*id).is_ok_and(|shards| shards.iter().any(|pin| pin.name == name)))
-        .ok_or_else(|| format!("{} is not a shard of a pinned model bundle", shard.display()))?;
-    Ok((shard.parent().unwrap().to_path_buf(), Some(id)))
+    let id = bundle::bundles().find(|id| bundle::shards(*id).is_ok_and(|shards| shards.iter().any(|pin| pin.name == name)));
+    // (a file no release pins names its directory, whose files may be a bundle of their own: resolve's find_bundle_or_local)
+    Ok((shard.parent().unwrap().to_path_buf(), id))
+}
+
+/// [`find_bundle`], or else, the labels naming no provider or `local`, the GGUF files of `model` as a bundle no release pins
+/// ([`bundle::register_local`]: a model of an architecture the engine computes, its files well-formed GGUFs, read unchecked).
+fn find_bundle_or_local(model: &Path, model_name: Option<&str>, provider: Option<&str>, quant: Option<&str>) -> Result<bundle::Id, String> {
+    let local_named = provider.is_some_and(|provider| provider.eq_ignore_ascii_case(bundle::LOCAL));
+    let pinned = if local_named { Err(String::new()) } else { find_bundle(model, model_name, provider, quant) };
+    match pinned {
+        Ok(id) => Ok(id),
+        Err(pinned_error) if provider.is_none() || local_named => bundle::register_local(model).map_err(|local_error| {
+            if pinned_error.is_empty() { local_error } else { format!("{pinned_error}; as a bundle no release pins: {local_error}") }
+        }),
+        Err(pinned_error) => Err(pinned_error),
+    }
 }
 
 /// The directory of the pinned drafter (Qwen3.8's MTP, or a DFlash2 drafter: Qwen3.8's or Qwen4's) given as a file.
@@ -463,8 +476,10 @@ fn drafter_directory(file: &Path) -> Result<PathBuf, String> {
 pub fn resolve(options: Options) -> Result<Settings, String> {
     let model = options.model.ok_or("no model: give -m DIR or set model in the config file")?;
     let model = model.canonicalize().map_err(|exc| format!("model {}: {exc}", model.display()))?;
-    // A shard of a bundle, as llama.cpp takes a model, names its directory (and bundle).
-    let (model, shard_bundle) = if model.is_file() { bundle_of_shard(&model)? } else { (model, None) };
+    // A shard of a bundle, as llama.cpp takes a model, names its directory (and bundle); a file no release pins, its directory's files as a
+    // bundle of their own (never another bundle beside it there).
+    let named_file = model.is_file();
+    let (model, shard_bundle) = if named_file { bundle_of_shard(&model)? } else { (model, None) };
     if !model.is_dir() {
         return Err(format!("model directory not found: {}", model.display()));
     }
@@ -474,7 +489,13 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
             return Err(format!("the shard given is of {id}, not of the bundle the options name"));
         }
         Some(id) => id,
-        None => find_bundle(&model, model_name, provider, quant)?,
+        None if named_file => {
+            if provider.is_some_and(|provider| !provider.eq_ignore_ascii_case(bundle::LOCAL)) {
+                return Err(format!("{} holds no shard of a pinned bundle the options name", model.display()));
+            }
+            bundle::register_local(&model)?
+        }
+        None => find_bundle_or_local(&model, model_name, provider, quant)?,
     };
     // The shards' verity trees and the warm-up state: beside the model unless given elsewhere
     // (made there by the server, never by its worker). A bundle read on demand has no MTP drafter.
