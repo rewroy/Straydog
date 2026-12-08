@@ -150,6 +150,15 @@ impl CpuExperts {
         Ok(())
     }
 
+    /// Whether a gather copies from the mapping by streaming stores (`on`) or reads the file where it can ([`Self::gather_file`]; Windows).
+    pub fn gather_mapped(&self, on: bool) -> Result<()> {
+        // SAFETY: a live engine and a plain value.
+        if unsafe { ffi::sd_cpu_gather_mapped(self.handle, i32::from(on)) } != 0 {
+            return Err(format!("Straydog CPU experts: {}", cpu_error()));
+        }
+        Ok(())
+    }
+
     /// out = the sum over the experts of weight x down . (SiLU(gate . x) * (up . x)), each
     /// expert's three matrices (of `kinds`, `inter` x `hidden`, `hidden` x `inter`) in host memory.
     ///

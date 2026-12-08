@@ -804,6 +804,8 @@ int sd_cpu_experts_run_rows(void* handle, const int* kinds, uint32_t rows, const
 int sd_cpu_experts_run_prompt(void* handle, const int* kinds, uint32_t rows, const uint32_t* counts, const uint8_t* const* gate, const uint8_t* const* up, const uint8_t* const* down, const float* weights, uint64_t hidden, uint64_t inter, const float* const* xs, float* const* outs);
 int sd_cpu_gather(void* handle, const uint8_t* const* sources, uint8_t* const* targets, const uint64_t* bytes, uint32_t count);
 int sd_cpu_gather_file(void* handle, const uint8_t* base, uint64_t bytes, void* file);
+int sd_cpu_gather_mapped(void* handle, int on);
+int sd_stream_copy(uint8_t* target, const uint8_t* source, uint64_t bytes);
 int sd_cpu_paging(void* handle, const uint8_t* flag);
 int sd_iq_tables(const uint8_t* iq2_xxs, const uint8_t* iq2_xs, const uint8_t* iq2_s, const uint8_t* iq3_xxs, const uint8_t* iq3_s, const uint8_t* iq1_s);
 const uint8_t* sd_iq_grid(int kind, size_t* bytes);

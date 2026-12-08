@@ -699,6 +699,9 @@ struct Engine {
     // The mapped files a gather reads (sd_cpu_gather_file), each with a handle for concurrent reads.
     struct MappedFile { const uint8_t* base; uint64_t bytes; HANDLE file; };
     std::vector<MappedFile> files;
+    // Copy from the mapping, by streaming stores, instead of reading the file (sd_cpu_gather_mapped): where the banks' pages may stay in the
+    // working set, which the runtime decides.
+    std::atomic<bool> gather_mapped{false};
     // The read-ahead hints' own thread (sd_cpu_read_ahead): PrefetchVirtualMemory costs its caller about 230 us even when every page is
     // in memory, and asked by the thread that runs the layer it held up decode by up to 5 ms a token (Qwen3.8 UD-IQ1_M on an RTX 5070 Ti
     // at 9.5 GiB, the pages in memory: 45.8 tok/s with the hints, 60.3 without, the same page faults a token either way). Here it holds up
@@ -769,6 +772,41 @@ bool read_mapped(const Engine& engine, uint8_t* target, const uint8_t* source, u
     return false;
 }
 #endif
+// A copy into page-locked memory that the GPU then reads by DMA, written by streaming stores past the caches: a copy through them makes the
+// memory read each line of the target before it writes it, four passes a byte with the DMA's read where these take three (RTX 5070 Ti PC,
+// 8 threads in 64 KiB units from a mapped file's pages in the working set, the DMA moving what was copied: 13.2 GB/s by memcpy, 18.7 by these).
+// The target's unaligned head and tail go by memcpy; a fence at the end orders the stores before what follows.
+#if defined(__x86_64__) || defined(_M_X64)
+SD_TARGET("avx512f")
+void stream_lines_avx512(uint8_t* to, const uint8_t* from, size_t lines) {
+    for (size_t line = 0; line < lines; ++line)
+        _mm512_stream_si512(reinterpret_cast<__m512i*>(to + line * 64), _mm512_loadu_si512(from + line * 64));
+}
+SD_TARGET("avx2")
+void stream_lines_avx2(uint8_t* to, const uint8_t* from, size_t lines) {
+    for (size_t line = 0; line < lines; ++line) {
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(to + line * 64), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(from + line * 64)));
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(to + line * 64 + 32), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(from + line * 64 + 32)));
+    }
+}
+#endif
+void stream_copy(uint8_t* to, const uint8_t* from, size_t bytes) {
+#if defined(__x86_64__) || defined(_M_X64)
+    static const int level = cpu_has("avx512") ? 2 : cpu_has("avx2") ? 1 : 0;
+    const size_t head = std::min(bytes, size_t((64 - (reinterpret_cast<uintptr_t>(to) & 63)) & 63)), lines = (bytes - head) / 64;
+    if (level && lines) {
+        std::memcpy(to, from, head);
+        if (level == 2) stream_lines_avx512(to + head, from + head, lines);
+        else stream_lines_avx2(to + head, from + head, lines);
+        const size_t done = head + lines * 64;
+        std::memcpy(to + done, from + done, bytes - done);
+        _mm_sfence();
+        return;
+    }
+#endif
+    std::memcpy(to, from, bytes);
+}
+
 uint64_t elapsed_ns(std::chrono::steady_clock::time_point since) {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - since).count());
 }
@@ -1414,6 +1452,25 @@ int sd_cpu_gather_file(void* handle, const uint8_t* base, uint64_t bytes, void* 
     } catch (const std::exception& e) { cpu_error = e.what(); return -1; }
 }
 
+// Whether a gather copies from the mapping by streaming stores (`on`) or reads the file where it can (sd_cpu_gather_file): Windows only.
+int sd_cpu_gather_mapped(void* handle, int on) {
+    auto* engine = static_cast<Engine*>(handle);
+    if (!engine) { cpu_error = "invalid Straydog CPU gather mode"; return -1; }
+#if defined(_WIN32)
+    engine->gather_mapped.store(on != 0, std::memory_order_relaxed);
+#else
+    (void)on;
+#endif
+    return 0;
+}
+
+// `bytes` from `source` to `target` by streaming stores (stream_copy), on the calling thread.
+int sd_stream_copy(uint8_t* target, const uint8_t* source, uint64_t bytes) {
+    if ((!target || !source) && bytes) { cpu_error = "invalid Straydog streaming copy"; return -1; }
+    stream_copy(target, source, size_t(bytes));
+    return 0;
+}
+
 // Copy `count` byte ranges (sources[i] -> targets[i], bytes[i]) on every worker: prefill gathers
 // absent experts from the read-only model mapping into page-locked staging this way, so cold
 // pages fault in concurrently and resident ones copy at memory bandwidth. Bytes only.
@@ -1443,6 +1500,10 @@ int sd_cpu_gather(void* handle, const uint8_t* const* sources, uint8_t* const* t
                 const uint64_t begin = std::max(first, offset), end = std::min(last, offset + bytes[i]);
                 if (begin >= end) continue;
 #if defined(_WIN32)
+                if (engine->gather_mapped.load(std::memory_order_relaxed)) {
+                    stream_copy(targets[i] + (begin - offset), sources[i] + (begin - offset), size_t(end - begin));
+                    continue;
+                }
                 if (read_mapped(*engine, targets[i] + (begin - offset), sources[i] + (begin - offset), end - begin)) continue;
 #endif
                 std::memcpy(targets[i] + (begin - offset), sources[i] + (begin - offset), size_t(end - begin));

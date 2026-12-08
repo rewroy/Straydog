@@ -726,7 +726,19 @@ impl Model {
                cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(usize, usize)) -> Result<Option<Option<Vec<f32>>>> {
         let new_tokens = tokens.len().saturating_sub(position);
         self.group.prompt_scan(new_tokens >= self.chunked_scan_from, new_tokens >= self.hc_fused_from)?;
+        // (Windows: a read's experts are copied from the mapping where the banks' pages may stay in the working set: layer_bank::mapped_copies)
+        let mapped = self.partial && cfg!(windows) && {
+            use std::sync::atomic::Ordering::Relaxed;
+            let on = crate::layer_bank::mapped_copies(self.banks_bytes, crate::host::available_bytes(), crate::layer_bank::WARM.load(Relaxed));
+            crate::layer_bank::MAPPED_COPIES.store(on, Relaxed);
+            for cpu in self.cpu.iter().chain(self.cpu_second.iter()) { cpu.gather_mapped(on)?; }
+            on
+        };
         let output = self.prefill_read(tokens, position, plan, cancelled, progress);
+        if self.partial && new_tokens >= crate::layer_bank::WARMING_TOKENS && output.is_ok() {
+            crate::layer_bank::WARM.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.last_metrics.insert("bank_copies_mapped".into(), json!(mapped));
         let cleared = self.group.prompt_scan(false, false);
         // (STRAYDOG_PREFILL_PHASES: the prompt's phases, which a served worker would never print otherwise)
         let reported = self.group.phase_report();
