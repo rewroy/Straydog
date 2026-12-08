@@ -1,6 +1,6 @@
 //! A decode pass's selection in two launches (a histogram of each slice of a row, then the threshold and the indices) is the
 //! one-workgroup kernel's, block for block.
-#![cfg(feature = "hip")]
+#![cfg(any(feature = "hip", feature = "cuda"))]
 
 use straydog_engine::gpu::Backend;
 
