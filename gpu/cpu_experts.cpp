@@ -562,6 +562,8 @@ float reduce16(float (&acc)[16]) {
 // count rows of one bank (stride bytes apart) against x; level 2 = AVX-512, 1 = AVX2.
 using RowsKernel = void (*)(int level, const uint8_t* row, size_t stride, size_t count, const float* x, size_t cols,
                             float* out);
+using RowsPairKernel = void (*)(int level, const uint8_t* row, size_t stride, size_t count, const float* x0, const float* x1,
+                                size_t cols, float* out0, float* out1);
 #ifdef SD_X86
 #include "cpu_rows.hpp"
 #endif
@@ -578,39 +580,43 @@ struct CpuFormat {
     size_t values, bytes;
     void (*decode)(const uint8_t*, float*);
     void (*wide)(const uint8_t*, float*);
-    RowsKernel rows;   // fused multi-row kernel (x86), else null
+    RowsKernel rows;            // fused multi-row kernel (x86), else null
+    RowsPairKernel rows_pair;   // fused two-route F32 kernel (x86), else null
 };
 CpuFormat cpu_format(int kind) {
 #ifdef SD_X86
     #define SD_WIDE(name) name##_avx512
     #define SD_ROWS(kind) block_rows<kind>
+    #define SD_KPAIR(kind) kblock_rows_pair<kind>
 #else
     #define SD_WIDE(name) name
     #define SD_ROWS(kind) nullptr
+    #define SD_KPAIR(kind) nullptr
 #endif
     switch (kind) {
-        case 8: return {32, 34, decode_q8_0, SD_WIDE(decode_q8_0), SD_ROWS(8)};
-        case 30: return {32, 64, decode_bf16, decode_bf16, nullptr};
-        case 20: return {32, 18, decode_iq4_nl, SD_WIDE(decode_iq4_nl), SD_ROWS(20)};
-        case 23: return {256, 136, decode_iq4_xs, SD_WIDE(decode_iq4_xs), SD_ROWS(23)};
-        case 16: return {256, 66, decode_iq2_xxs, SD_WIDE(decode_iq2_xxs), SD_ROWS(16)};
-        case 17: return {256, 74, decode_iq2_xs, SD_WIDE(decode_iq2_xs), SD_ROWS(17)};
-        case 22: return {256, 82, decode_iq2_s, SD_WIDE(decode_iq2_s), SD_ROWS(22)};
-        case 18: return {256, 98, decode_iq3_xxs, SD_WIDE(decode_iq3_xxs), SD_ROWS(18)};
-        case 21: return {256, 110, decode_iq3_s, SD_WIDE(decode_iq3_s), SD_ROWS(21)};
-        case 29: return {256, 56, decode_iq1_m, SD_WIDE(decode_iq1_m), SD_ROWS(29)};
+        case 8: return {32, 34, decode_q8_0, SD_WIDE(decode_q8_0), SD_ROWS(8), nullptr};
+        case 30: return {32, 64, decode_bf16, decode_bf16, nullptr, nullptr};
+        case 20: return {32, 18, decode_iq4_nl, SD_WIDE(decode_iq4_nl), SD_ROWS(20), nullptr};
+        case 23: return {256, 136, decode_iq4_xs, SD_WIDE(decode_iq4_xs), SD_ROWS(23), nullptr};
+        case 16: return {256, 66, decode_iq2_xxs, SD_WIDE(decode_iq2_xxs), SD_ROWS(16), nullptr};
+        case 17: return {256, 74, decode_iq2_xs, SD_WIDE(decode_iq2_xs), SD_ROWS(17), nullptr};
+        case 22: return {256, 82, decode_iq2_s, SD_WIDE(decode_iq2_s), SD_ROWS(22), nullptr};
+        case 18: return {256, 98, decode_iq3_xxs, SD_WIDE(decode_iq3_xxs), SD_ROWS(18), nullptr};
+        case 21: return {256, 110, decode_iq3_s, SD_WIDE(decode_iq3_s), SD_ROWS(21), nullptr};
+        case 29: return {256, 56, decode_iq1_m, SD_WIDE(decode_iq1_m), SD_ROWS(29), nullptr};
         // No wide decoders: their fused row kernels take the AVX paths.
-        case 19: return {256, 50, decode_iq1_s, decode_iq1_s, SD_ROWS(19)};
-        case 10: return {256, 84, decode_q2_k, decode_q2_k, SD_ROWS(10)};
-        case 39: return {32, 17, decode_mxfp4, decode_mxfp4, SD_ROWS(39)};
-        case 6: return {32, 22, decode_q5_0, decode_q5_0, SD_ROWS(6)};
+        case 19: return {256, 50, decode_iq1_s, decode_iq1_s, SD_ROWS(19), nullptr};
+        case 10: return {256, 84, decode_q2_k, decode_q2_k, SD_ROWS(10), nullptr};
+        case 39: return {32, 17, decode_mxfp4, decode_mxfp4, SD_ROWS(39), nullptr};
+        case 6: return {32, 22, decode_q5_0, decode_q5_0, SD_ROWS(6), nullptr};
         // The K-quants (Qwen4's UD-Q4_K_XL experts): the same decoder at every width.
-        case 12: return {256, 144, decode_q4_k, decode_q4_k, SD_ROWS(12)};
-        case 13: return {256, 176, decode_q5_k, decode_q5_k, SD_ROWS(13)};
-        case 14: return {256, 210, decode_q6_k, decode_q6_k, SD_ROWS(14)};
+        case 12: return {256, 144, decode_q4_k, decode_q4_k, SD_ROWS(12), SD_KPAIR(12)};
+        case 13: return {256, 176, decode_q5_k, decode_q5_k, SD_ROWS(13), SD_KPAIR(13)};
+        case 14: return {256, 210, decode_q6_k, decode_q6_k, SD_ROWS(14), SD_KPAIR(14)};
     }
     #undef SD_WIDE
     #undef SD_ROWS
+    #undef SD_KPAIR
     throw std::runtime_error("unsupported Straydog CPU expert format");
 }
 float decoded_scalar(const CpuFormat& f, const uint8_t* row, const float* x, size_t cols) {
@@ -1004,6 +1010,24 @@ int sd_cpu_rows(int kind, int level, const uint8_t* row, uint64_t stride, uint32
         throw std::runtime_error("this CPU lacks that instruction set");
     } catch (const std::exception& e) { cpu_error = e.what(); return -1; }
 }
+// Test hook: sd_cpu_rows for two routes of one expert at once (x0 and x1); 1 where the format has no F32 pair kernel.
+int sd_cpu_rows_pair(int kind, int level, const uint8_t* row, uint64_t stride, uint32_t count, const float* x0, const float* x1,
+                     uint64_t cols, float* out0, float* out1) {
+    try {
+        if (!row || !x0 || !x1 || !out0 || !out1 || !count || !cols) throw std::runtime_error("invalid Straydog CPU rows request");
+        const CpuFormat format = cpu_format(kind);
+        if (cols % format.values || stride < cols / format.values * format.bytes)
+            throw std::runtime_error("invalid Straydog CPU rows shape");
+        if (level == 0 || !format.rows_pair) return 1;
+#ifdef SD_X86
+        if ((level == 2 && cpu_has("avx512")) || (level == 1 && cpu_has("avx2"))) {
+            format.rows_pair(level, row, size_t(stride), count, x0, x1, size_t(cols), out0, out1);
+            return 0;
+        }
+#endif
+        throw std::runtime_error("this CPU lacks that instruction set");
+    } catch (const std::exception& e) { cpu_error = e.what(); return -1; }
+}
 const uint8_t* sd_iq_grid(int kind, size_t* bytes) {
     std::lock_guard<std::mutex> lock(iq_mutex);
     const int index = iq_index(kind);
@@ -1182,6 +1206,13 @@ int run_rows(void* handle, const int* kinds, uint32_t rows, const uint32_t* coun
                         m += 2;
                         continue;
                     }
+                    if (!gate_int[role] && kinds[role] != 42 && level && formats[role].rows_pair && m + 1 < first[u + 1]) {
+                        const uint32_t next = route_of[m + 1];
+                        formats[role].rows_pair(level, bank, bytes[role], end - row, xs[r], xs[row_of[next]], hidden,
+                                                gate_up + i * 2 * inter + local, gate_up + next * 2 * inter + local);
+                        m += 2;
+                        continue;
+                    }
                     project_rows(role, bank, end - row, xs[r], lane_input(r), x_int, hidden, gate_up + i * 2 * inter + local);
                     ++m;
                 }
@@ -1233,6 +1264,12 @@ int run_rows(void* handle, const int* kinds, uint32_t rows, const uint32_t* coun
                     if (down_int) {
                         down_int(bank, bytes[2], last - begin, engine->products_int.data() + i * (inter / 64), inter / 64,
                                  down_rows + i * hidden + begin);
+                        continue;
+                    }
+                    if (kinds[2] != 42 && level && formats[2].rows_pair && m + 1 < first[u + 1]) {
+                        const uint32_t next = route_of[++m];
+                        formats[2].rows_pair(level, bank, bytes[2], last - begin, products + i * inter, products + next * inter, inter,
+                                             down_rows + i * hidden + begin, down_rows + next * hidden + begin);
                         continue;
                     }
                     const float* p = products + i * inter;

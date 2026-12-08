@@ -2879,6 +2879,20 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_cpu_rows_pair(
+        kind: ::std::os::raw::c_int,
+        level: ::std::os::raw::c_int,
+        row: *const u8,
+        stride: u64,
+        count: u32,
+        x0: *const f32,
+        x1: *const f32,
+        cols: u64,
+        out0: *mut f32,
+        out1: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_cpu_rows_int8(
         kind: ::std::os::raw::c_int,
         level: ::std::os::raw::c_int,
