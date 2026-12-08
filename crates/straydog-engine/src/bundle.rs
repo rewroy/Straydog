@@ -423,19 +423,33 @@ pub fn earlier_shards(id: Id) -> Result<Vec<Earlier>, String> {
 /// (`probe(name, offset)`) hashes to that version's is that version, with its digest; the others (and a shard whose file is not there) are
 /// the current ones.
 pub fn installed_pins(id: Id, pins: Vec<(Asset, String)>, probe: impl Fn(&str, u64) -> Option<Vec<u8>>) -> Result<Vec<(Asset, String)>, String> {
-    use sha2::{Digest, Sha256};
     let earlier = earlier_shards(id)?;
-    pins.into_iter().map(|(current, digest)| {
-        for version in earlier.iter().filter(|version| version.asset.name == current.name && version.asset.bytes == current.bytes) {
-            let Some(block) = probe(&current.name, version.probe_offset) else { continue };
-            if format!("{:x}", Sha256::digest(&block)) == version.probe_sha256 {
-                let digest = verity_digest(&version.asset.sha256)?
-                    .ok_or_else(|| format!("{} (an earlier version) has no pinned verity digest", version.asset.name))?;
-                return Ok((version.asset.clone(), digest));
-            }
+    pins.into_iter().map(|(current, digest)| match told(&earlier, &current, |offset| probe(&current.name, offset)) {
+        Some(version) => {
+            let digest = verity_digest(&version.asset.sha256)?
+                .ok_or_else(|| format!("{} (an earlier version) has no pinned verity digest", version.asset.name))?;
+            Ok((version.asset.clone(), digest))
         }
-        Ok((current, digest))
+        None => Ok((current, digest)),
     }).collect()
+}
+
+/// `shards` (a bundle's, as [`bundle`] pins them) as the versions the files in `root` are ([`installed_pins`]'s choice): what their chunks
+/// are checked against when they are read.
+pub fn installed_shards(id: Id, root: &std::path::Path, shards: Vec<Asset>) -> Result<Vec<Asset>, String> {
+    let earlier = earlier_shards(id)?;
+    Ok(shards.into_iter().map(|current| {
+        let probe = |offset| std::fs::File::open(root.join(&current.name)).ok().and_then(|file| probe_block(&file, offset));
+        told(&earlier, &current, probe).map_or(current.clone(), |version| version.asset.clone())
+    }).collect())
+}
+
+/// The earlier version of `current` its block at that version's probe tells, if any.
+fn told<'a>(earlier: &'a [Earlier], current: &Asset, probe: impl Fn(u64) -> Option<Vec<u8>>) -> Option<&'a Earlier> {
+    use sha2::{Digest, Sha256};
+    earlier.iter().filter(|version| version.asset.name == current.name && version.asset.bytes == current.bytes).find(|version| {
+        probe(version.probe_offset).is_some_and(|block| format!("{:x}", Sha256::digest(&block)) == version.probe_sha256)
+    })
 }
 
 /// The [`PROBE_BYTES`] of `file` at `offset`, if the file has them.
@@ -908,6 +922,42 @@ pub fn tree_path(data_dir: &std::path::Path, shard: &Asset) -> std::path::PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decides: a file whose block at the earlier version's probe is that version's (copied from the 12-04 file, STRAYDOG_QWEN4_EARLIER: its
+    /// path) into a sparse file of the shard's size is opened as the earlier version, its chunks and its tree checked against that version's
+    /// pins; the same file with that block changed by one byte is the current one. Skipped where the 12-04 file is not given.
+    #[test]
+    fn a_file_is_told_the_earlier_version_by_its_probe_block_alone() {
+        let Some(source) = std::env::var_os("STRAYDOG_QWEN4_EARLIER") else {
+            eprintln!("skipped: STRAYDOG_QWEN4_EARLIER (the 12-04 first shard) is not set");
+            return;
+        };
+        let id = Id { model: QWEN4, provider: UNSLOTH, quant: "UD-Q4_K_XL" };
+        let earlier = earlier_shards(id).unwrap().remove(0);
+        let block = probe_block(&std::fs::File::open(source).unwrap(), earlier.probe_offset).unwrap();
+        let root = std::env::temp_dir().join(format!("straydog-earlier-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join(&earlier.asset.name);
+        let write = |block: &[u8]| {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.set_len(earlier.asset.bytes).unwrap();
+            file.seek(SeekFrom::Start(earlier.probe_offset)).unwrap();
+            file.write_all(block).unwrap();
+        };
+        write(&block);
+        let shards = installed_shards(id, &root, bundle(id).unwrap().shards).unwrap();
+        assert_eq!(shards[0], earlier.asset);
+        let pins = installed_pins(id, verity_pins(id).unwrap(), |name, offset| {
+            std::fs::File::open(root.join(name)).ok().and_then(|file| probe_block(&file, offset))
+        }).unwrap();
+        assert_eq!((&pins[0].0, Some(&pins[0].1)), (&earlier.asset, verity_digest(&earlier.asset.sha256).unwrap().as_ref()));
+        let mut changed = block.clone();
+        changed[100] ^= 1;
+        write(&changed);
+        assert_eq!(installed_shards(id, &root, bundle(id).unwrap().shards).unwrap(), bundle(id).unwrap().shards);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     /// Decides: Qwen4-35B-A3B's first shard, re-published with its MTP layer updated (2026-12-07), keeps its earlier version openable: the
     /// earlier version's size, chunk and verity pins are there beside the current one's, and a file is told the earlier version only by its

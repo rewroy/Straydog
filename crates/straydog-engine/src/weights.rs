@@ -338,7 +338,7 @@ impl Weights {
     /// (placement may run; [`crate::load::load`] or [`Weights::authenticate`] reads them).
     pub fn open(root: &Path, id: bundle::Id, drafter: Option<&Path>, host_memory_bytes: u64,
                 progress: Progress) -> Result<Weights, String> {
-        let pins = bundle::bundle(id)?;
+        let mut pins = bundle::bundle(id)?;
         // (GSQ-RCO's two shards, Unsloth's three: its first holds the metadata alone)
         let shards = pins.shards.len();
         if shards == 0 {
@@ -349,6 +349,9 @@ impl Weights {
             return Err(error("Straydog requires authenticated tokenizer, template, and config"));
         }
         let root = absolute_directory(root)?;
+        // (each shard as the version the file is: an earlier one its provider has since re-published is read and checked against its own pins,
+        // bundle::installed_shards)
+        pins.shards = bundle::installed_shards(id, &root, pins.shards)?;
         // (Unsloth's Qwen3.8: a more exact engram table there is read in place of the last shard, which holds the bundled one)
         let table = bundle::table_in(&root, id)?.filter(|(table, _)| !table.bundled);
         let resources = pins.resources.iter().map(|asset| Ok((asset.name.clone(), read_resource(&root, asset)?)))
