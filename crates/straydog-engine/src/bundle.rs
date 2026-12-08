@@ -383,6 +383,74 @@ pub fn table_source(table: &Table) -> Result<Source, String> {
                 path: text(&item["source_path"])? })
 }
 
+/// An earlier version of a shard that a bundle still opens: its provider re-published the shard under the same name (Qwen4-35B-A3B's
+/// first shard, its MTP layer updated on 2026-12-07), and a model fetched before keeps its file until a fetch brings the current one. The
+/// versions are told apart by one block of [`PROBE_BYTES`] at `probe_offset`, where they differ; the file is then checked against the
+/// version told, block by block, as ever.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Earlier {
+    pub asset: Asset,
+    pub probe_offset: u64,
+    pub probe_sha256: String,
+}
+
+/// The block a version is told by.
+pub const PROBE_BYTES: usize = 4096;
+
+/// The earlier versions of a bundle's shards (the manifest's `previous` of the bundle): none for most bundles.
+pub fn earlier_shards(id: Id) -> Result<Vec<Earlier>, String> {
+    if id.is_on_demand() {
+        return Ok(Vec::new());
+    }
+    let manifest = whole_manifest(id)?;
+    let items = match &manifest["bundles"][id.quant]["previous"] {
+        Value::Null => return Ok(Vec::new()),
+        Value::Array(items) => items,
+        _ => return Err("invalid Straydog earlier shards".into()),
+    };
+    items.iter().map(|item| {
+        let hex = |text: &str| text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit());
+        Ok(Earlier {
+            asset: asset(item)?,
+            probe_offset: item["probe_offset"].as_u64().filter(|offset| offset % PROBE_BYTES as u64 == 0)
+                .ok_or("an earlier Straydog shard without its probe")?,
+            probe_sha256: item["probe_sha256"].as_str().filter(|text| hex(text)).ok_or("an earlier Straydog shard without its probe")?.to_string(),
+        })
+    }).collect()
+}
+
+/// `pins` (a bundle's shards with their fs-verity digests) as the versions a model has: a shard whose block at an earlier version's probe
+/// (`probe(name, offset)`) hashes to that version's is that version, with its digest; the others (and a shard whose file is not there) are
+/// the current ones.
+pub fn installed_pins(id: Id, pins: Vec<(Asset, String)>, probe: impl Fn(&str, u64) -> Option<Vec<u8>>) -> Result<Vec<(Asset, String)>, String> {
+    use sha2::{Digest, Sha256};
+    let earlier = earlier_shards(id)?;
+    pins.into_iter().map(|(current, digest)| {
+        for version in earlier.iter().filter(|version| version.asset.name == current.name && version.asset.bytes == current.bytes) {
+            let Some(block) = probe(&current.name, version.probe_offset) else { continue };
+            if format!("{:x}", Sha256::digest(&block)) == version.probe_sha256 {
+                let digest = verity_digest(&version.asset.sha256)?
+                    .ok_or_else(|| format!("{} (an earlier version) has no pinned verity digest", version.asset.name))?;
+                return Ok((version.asset.clone(), digest));
+            }
+        }
+        Ok((current, digest))
+    }).collect()
+}
+
+/// The [`PROBE_BYTES`] of `file` at `offset`, if the file has them.
+pub fn probe_block(file: &std::fs::File, offset: u64) -> Option<Vec<u8>> {
+    let mut block = vec![0u8; PROBE_BYTES];
+    let mut done = 0;
+    while done < PROBE_BYTES {
+        match crate::storage::read_partial(file, &mut block[done..], offset + done as u64) {
+            Ok(0) | Err(_) => return None,
+            Ok(count) => done += count,
+        }
+    }
+    Some(block)
+}
+
 /// [`verity_pins`] of the files a model in `root` has: with its vision encoder and its DSpark
 /// drafter when pinned and there ([`vision_source`], [`dspark_in`]).
 pub fn verity_pins_in(root: &std::path::Path, id: Id) -> Result<Vec<(Asset, String)>, String> {
@@ -392,7 +460,11 @@ pub fn verity_pins_in(root: &std::path::Path, id: Id) -> Result<Vec<(Asset, Stri
 /// [`verity_pins_in`] with where each file lies: the shards, sidecars and vision encoder in `root`,
 /// the DSpark drafter where [`dspark_in`] finds it.
 pub fn verity_files_in(root: &std::path::Path, id: Id) -> Result<Vec<(std::path::PathBuf, Asset, String)>, String> {
-    let mut files: Vec<_> = verity_pins(id)?.into_iter().map(|(asset, digest)| (root.join(&asset.name), asset, digest)).collect();
+    // (each shard as the version there: an earlier one a provider has since re-published, [`installed_pins`])
+    let shards = installed_pins(id, verity_pins(id)?, |name, offset| {
+        std::fs::File::open(root.join(name)).ok().and_then(|file| probe_block(&file, offset))
+    })?;
+    let mut files: Vec<_> = shards.into_iter().map(|(asset, digest)| (root.join(&asset.name), asset, digest)).collect();
     // (the table the bundle reads, when it is an engram file rather than its own last shard: in the shard's place)
     if let Some((table, path)) = table_in(root, id)?.filter(|(table, _)| !table.bundled) {
         let shard = bundle(id)?.shards.last().cloned().ok_or("Straydog bundle without shards")?;
@@ -836,6 +908,36 @@ pub fn tree_path(data_dir: &std::path::Path, shard: &Asset) -> std::path::PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decides: Qwen4-35B-A3B's first shard, re-published with its MTP layer updated (2026-12-07), keeps its earlier version openable: the
+    /// earlier version's size, chunk and verity pins are there beside the current one's, and a file is told the earlier version only by its
+    /// probe; a file not there, short of the probe, or whose block hashes otherwise is the current one.
+    #[test]
+    fn qwen4_s_first_shard_keeps_its_earlier_version_and_tells_it_only_by_its_probe() {
+        let id = Id { model: QWEN4, provider: UNSLOTH, quant: "UD-Q4_K_XL" };
+        let earlier = earlier_shards(id).unwrap();
+        assert_eq!(earlier.len(), 1);
+        let current = bundle(id).unwrap().shards;
+        let first = &current[0];
+        assert_eq!((earlier[0].asset.name.as_str(), earlier[0].asset.bytes), (first.name.as_str(), first.bytes));
+        assert_ne!(earlier[0].asset.sha256, first.sha256);
+        for asset in [&earlier[0].asset, first] {
+            assert!(verity_digest(&asset.sha256).unwrap().is_some(), "{}", asset.sha256);
+            assert_eq!(chunk_digests(&asset.sha256).unwrap().map(|list| list.len()), Some(93));
+        }
+        assert!(earlier[0].probe_offset < first.bytes && earlier[0].probe_offset % PROBE_BYTES as u64 == 0);
+        let pins = verity_pins(id).unwrap();
+        // (no file, a short one, another block: the current version)
+        for probe in [None, Some(vec![0u8; PROBE_BYTES])] {
+            let chosen = installed_pins(id, pins.clone(), |_, _| probe.clone()).unwrap();
+            assert_eq!(chosen, pins);
+        }
+        // (bundles without earlier versions are left as they are, whatever the probe says)
+        let other = Id::find(Some(MODEL), None, "IQ3_S").unwrap();
+        assert!(earlier_shards(other).unwrap().is_empty());
+        let pins = verity_pins(other).unwrap();
+        assert_eq!(installed_pins(other, pins.clone(), |_, _| Some(vec![1u8; PROBE_BYTES])).unwrap(), pins);
+    }
 
     fn qw(quant: &str) -> Id {
         Id::find(Some(MODEL), None, quant).unwrap()

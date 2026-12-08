@@ -2,7 +2,7 @@
   "schema": 1,
   "model": "Qwen4-35B-A3B",
   "repository": "unsloth/Qwen4-35B-A3B-GGUF",
-  "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+  "revision": "400b9113d44de8dfb8541a690aebbeaf8f597d3b",
   "bundles": {
     "UD-Q4_K_XL": {
       "provider": "Unsloth",
@@ -12,7 +12,7 @@
           "name": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
           "source_path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
           "bytes": 24719106144,
-          "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
+          "sha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"
         },
         {
           "name": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
@@ -20,13 +20,22 @@
           "bytes": 11520258240,
           "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
         }
+      ],
+      "previous": [
+        {
+          "name": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+          "bytes": 24719106144,
+          "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+          "probe_offset": 23421976576,
+          "probe_sha256": "151e06d360c0b45ff0e5e9ab536c5c72155f99d3ee40a1b35fb1d0ec5d286064"
+        }
       ]
     }
   },
   "vision": {
     "kind": "mmproj",
     "repository": "unsloth/Qwen4-35B-A3B-GGUF",
-    "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+    "revision": "400b9113d44de8dfb8541a690aebbeaf8f597d3b",
     "source_path": "mmproj-BF16.gguf",
     "name": "mmproj-BF16.gguf",
     "bytes": 902822144,

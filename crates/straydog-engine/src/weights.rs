@@ -517,7 +517,12 @@ impl Weights {
             let digest = bundle::verity_digest(&table.asset.sha256)?.ok_or_else(|| format!("{} has no pinned verity digest", table.asset.name))?;
             Ok((table.asset.clone(), digest))
         }).transpose()?;
-        for (asset, digest) in bundle::verity_pins(self.bundle)?.into_iter().chain(table) {
+        // (each shard as the version the file is: an earlier one its provider has since re-published, bundle::installed_pins)
+        let shards = bundle::installed_pins(self.bundle, bundle::verity_pins(self.bundle)?, |name, offset| {
+            let index = self.assets.iter().position(|asset| asset == name)?;
+            bundle::probe_block(&self.files[index], offset)
+        })?;
+        for (asset, digest) in shards.into_iter().chain(table) {
             let Some(index) = self.assets.iter().position(|name| *name == asset.name) else { continue };
             let tree = bundle::tree_path(data_dir, &asset);
             current[index] = match marks {
