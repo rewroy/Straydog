@@ -257,7 +257,7 @@ fn a_pair_of_routes_sums_as_each_route_alone() {
     let mut random = Random(23);
     let avx512 = std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw")
         && std::is_x86_feature_detected!("avx512vbmi");
-    for (kind, cols) in [(16u32, 2560usize), (22, 2560), (42, 640)] {
+    for (kind, cols) in [(12u32, 2048usize), (13, 2048), (14, 512), (16, 2560), (22, 2560), (42, 640)] {
         let (values, _) = formats::block(kind).unwrap();
         for rows in [1usize, 2, 5, 32] {
             let data: Vec<u8> = (0..rows * cols / values).flat_map(|_| generated_block(kind, &mut random)).collect();
@@ -286,7 +286,7 @@ fn cpu_integer_rows_equal_their_scalar_kernels_and_err_by_the_rounding_of_x_alon
     let mut random = Random(9);
     let avx512 = std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw")
         && std::is_x86_feature_detected!("avx512vbmi");
-    for (kind, cols, block) in [(16u32, 2560usize, 256usize), (22, 2560, 256), (42, 640, 64)] {
+    for (kind, cols, block) in [(12u32, 2048usize, 256usize), (13, 2048, 256), (14, 512, 256), (16, 2560, 256), (22, 2560, 256), (42, 640, 64)] {
         let (values, _) = formats::block(kind).unwrap();
         let rows = 7;
         let data: Vec<u8> = (0..rows * cols / values).flat_map(|_| generated_block(kind, &mut random)).collect();

@@ -685,6 +685,7 @@ struct Engine {
     int int_level = 0;   // the integer kernels: 2 = AVX-512 with VBMI, 1 = AVX2, 0 = scalar
     std::vector<Q8K> x_int;
     std::vector<Q8S> products_int;
+    std::vector<Q8K> products_int_k;
     std::vector<float> gate_up, products, x_lanes, down_rows;
     // The engine's scratch and its pool serve one call at a time: two GPUs' threads (a prompt read through both at once) take turns.
     std::mutex call_lock;
@@ -1149,6 +1150,8 @@ int run_rows(void* handle, const int* kinds, uint32_t rows, const uint32_t* coun
         GatePairKernel gate_pair[2] = {};
         DownKernel down_int = nullptr;
         DownPairKernel down_pair = nullptr;
+        GateKernel down_int_k = nullptr;
+        GatePairKernel down_pair_k = nullptr;
         if (engine->int8) {
             if (hidden % 256 == 0)
                 for (int role = 0; role < 2; ++role) {
@@ -1158,6 +1161,10 @@ int run_rows(void* handle, const int* kinds, uint32_t rows, const uint32_t* coun
             if (inter % 64 == 0) {
                 down_int = down_int_kernel(kinds[2], engine->int_level);
                 down_pair = down_pair_kernel(kinds[2], engine->int_level);
+            }
+            if (!down_int && inter % 256 == 0) {
+                down_int_k = gate_int_kernel(kinds[2], engine->int_level);
+                down_pair_k = gate_pair_kernel(kinds[2], engine->int_level);
             }
         }
         if (gate_int[0] || gate_int[1]) {
@@ -1236,6 +1243,18 @@ int run_rows(void* handle, const int* kinds, uint32_t rows, const uint32_t* coun
                     quantize(values, 1, quantized + block);
                 }
             });
+        } else if (down_int_k) {
+            engine->products_int_k.resize(count * (inter / 256));
+            Q8K* quantized = engine->products_int_k.data();
+            const QuantizeK quantize = quantize_k(engine->int_level);
+            engine->workers->run_blocks(product_count / 256, 1, [&](size_t begin, size_t last) {
+                float values[256];
+                for (size_t block = begin; block < last; ++block) {
+                    const float* g = gate_up + (block * 256 / inter) * 2 * inter + (block * 256) % inter;
+                    for (size_t i = 0; i < 256; ++i) values[i] = silu(g[i]) * g[inter + i];
+                    quantize(values, 1, quantized + block);
+                }
+            });
         } else {
             engine->workers->run_blocks(product_count, 128, [&](size_t begin, size_t last) {
                 for (size_t i = begin; i < last; ++i) {
@@ -1264,6 +1283,18 @@ int run_rows(void* handle, const int* kinds, uint32_t rows, const uint32_t* coun
                     if (down_int) {
                         down_int(bank, bytes[2], last - begin, engine->products_int.data() + i * (inter / 64), inter / 64,
                                  down_rows + i * hidden + begin);
+                        continue;
+                    }
+                    if (down_pair_k && m + 1 < first[u + 1]) {
+                        const uint32_t next = route_of[++m];
+                        down_pair_k(bank, bytes[2], last - begin, engine->products_int_k.data() + i * (inter / 256),
+                                    engine->products_int_k.data() + next * (inter / 256), inter / 256, down_rows + i * hidden + begin,
+                                    down_rows + next * hidden + begin);
+                        continue;
+                    }
+                    if (down_int_k) {
+                        down_int_k(bank, bytes[2], last - begin, engine->products_int_k.data() + i * (inter / 256), inter / 256,
+                                   down_rows + i * hidden + begin);
                         continue;
                     }
                     if (kinds[2] != 42 && level && formats[2].rows_pair && m + 1 < first[u + 1]) {
