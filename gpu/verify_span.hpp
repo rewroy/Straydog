@@ -258,8 +258,7 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
         auto submit = [&]() {
             if (finish) finish_previous(layer - 1);
             verify_layer_front<M>(d, plan, steps, v);
-            const bool deferred = hybrid_route_export<M>(d, experts, v.mixed, steps, H + 4, hybrid_slot_of(layer));
-            hybrid_publish<M>(d, experts, steps, finish, hybrid_slot_of(layer), deferred ? v.mixed : nullptr, H + 4);
+            hybrid_route_publish<M>(d, experts, v.mixed, steps, H + 4, finish, hybrid_slot_of(layer));
             hybrid_resident_experts<M>(d, experts, v.mixed, v.branch, steps);
             if (layer + 1 < end) hybrid_l2_ahead_launch<M>(d, layer + 1, hybrid_need(d));
             check(hipGetLastError());
@@ -333,8 +332,7 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
             auto submit = [&]() {
                 if (finish) finish_unit(u - 2);
                 verify_layer_front<M>(d, plan, group_rows[g], r, first_rows[g]);
-                const bool deferred = hybrid_route_export<M>(d, experts, r.mixed, group_rows[g], H + 4, unit_slot(u));
-                hybrid_publish<M>(d, experts, group_rows[g], finish, unit_slot(u), deferred ? r.mixed : nullptr, H + 4, g);
+                hybrid_route_publish<M>(d, experts, r.mixed, group_rows[g], H + 4, finish, unit_slot(u), g);
                 hybrid_resident_experts<M>(d, experts, r.mixed, r.branch, group_rows[g]);
                 // (the second group's unit is a layer's last: the next layer's operands then, as hybrid_l2_ahead_launch says)
                 if (g == 1 && layer + 1 < end) hybrid_l2_ahead_launch<M>(d, layer + 1, hybrid_need(d, 1));

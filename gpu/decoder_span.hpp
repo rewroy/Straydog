@@ -289,8 +289,7 @@ void hybrid_decode_span(Device& d,size_t begin,size_t end,size_t position,const 
                     plan.context,gpu_position,mixed,branch);
             decoder_residual<M><<<unsigned(S/256),256,0,d.stream>>>(hidden,mixed,branch);
             hyperconnection<M>(d,pointers+4+attention,kinds+4+attention,1,true,hidden,mixed,true);
-            const bool deferred=hybrid_route_export<M>(d,experts,mixed,1,H+4,hybrid_slot_of(layer));
-            hybrid_publish<M>(d,experts,1,finish,hybrid_slot_of(layer),deferred ? mixed : nullptr,H+4);
+            hybrid_route_publish<M>(d,experts,mixed,1,H+4,finish,hybrid_slot_of(layer));
             hybrid_resident_experts<M>(d,experts,mixed,branch);
             if (layer+1<end) hybrid_l2_ahead_launch<M>(d,layer+1,hybrid_need(d));
             check(hipGetLastError());
