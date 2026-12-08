@@ -31,9 +31,14 @@ const CP932_HAN_FIRST: u32 = 0x3400;
 /// Real Japanese kanji CP932 has no form of, which a reply may still write.
 const BEYOND_CP932: [char; 8] = ['塡', '剝', '頰', '噓', '俱', '繫', '鷗', '醬'];
 
-/// Whether a suppression refuses this character: a Han letter in U+3400-U+9FFF with no CP932 form. (U+4DC0-U+4DFF, between
-/// the two blocks, are hexagrams, not letters.)
+/// Whether a suppression refuses this character: a Han letter in U+3400-U+9FFF with no CP932 form (U+4DC0-U+4DFF, between the two
+/// blocks, are hexagrams, not letters), or a letter of a script CP932 has none of and a Japanese reply never writes, which Qwen4-35B-A3B
+/// slips into one: Hangul (its syllables, jamo and compatibility jamo; 10 of 102 Japanese answers with the Han suppressed, 2026-12-09),
+/// Thai and Lao, the Indic scripts. Greek and Cyrillic stay: CP932 has them, and Japanese writes β-グルカン.
 fn suppressed_letter(code: u32) -> bool {
+    if matches!(code, 0x0900..=0x0DFF | 0x0E00..=0x0EFF | 0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7A3 | 0xD7B0..=0xD7FF) {
+        return true;
+    }
     if !matches!(code, 0x3400..=0x4DBF | 0x4E00..=0x9FFF) {
         return false;
     }
@@ -42,7 +47,7 @@ fn suppressed_letter(code: u32) -> bool {
 }
 
 /// What the bytes so far leave open of a character that could be a suppressed letter: every one is three bytes long and
-/// starts with 0xE3 to 0xE9. A token can end inside one, the next finish it.
+/// starts with 0xE0 to 0xED (U+0800-U+D7FF). A token can end inside one, the next finish it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct OpenLetter {
     /// 0: none.
@@ -64,7 +69,7 @@ impl OpenLetter {
             let code = (u32::from(lead & 0x0F) << 12) | (u32::from(second & 0x3F) << 6) | u32::from(byte & 0x3F);
             return suppressed_letter(code);
         }
-        if matches!(byte, 0xE3..=0xE9) {
+        if matches!(byte, 0xE0..=0xED) {
             self.lead = byte;
         }
         false
@@ -1381,9 +1386,13 @@ mod tests {
         for letter in ['会', '員', '約', '畳', '疊', '国', '語', '亜', '熙', '塡', '剝', '頰', '噓', '俱', '繫', '鷗', '醬', '為', '們', '一', '龠'] {
             assert!(!suppressed_letter(letter as u32), "{letter}");
         }
-        // Not Han letters of the range: kana, a hexagram, Hangul, past the range.
-        for letter in ['あ', 'ア', '䷀', '한', '\u{2000B}', '！'] {
+        // Not Han letters of the range: kana, a hexagram, past the range; and the letters CP932 has that Japanese writes.
+        for letter in ['あ', 'ア', '䷀', '\u{2000B}', '！', '々', 'β', 'α', 'к', 'Ж', 'é', 'Ω'] {
             assert!(!suppressed_letter(letter as u32), "{letter}");
+        }
+        // Scripts CP932 has none of: Hangul (a syllable, a jamo, a compatibility jamo), Thai, Lao, Devanagari, Bengali, Tamil.
+        for letter in ['한', '비', '교', 'ᄀ', 'ㄱ', 'ก', 'ກ', 'क', 'ल', 'ক', 'த'] {
+            assert!(suppressed_letter(letter as u32), "{letter}");
         }
         let cp932 = (0x3400..=0x9FFFu32).filter(|code| CP932_HAN[(code - CP932_HAN_FIRST) as usize / 8] & (1 << ((code - CP932_HAN_FIRST) % 8)) != 0).count();
         assert_eq!(cp932, 6682);
@@ -1392,12 +1401,13 @@ mod tests {
     #[test]
     fn a_token_holding_a_suppressed_letter_is_refused_and_others_are_not() {
         let pieces: Vec<&[u8]> = vec![b"<|end|>", "员".as_bytes(), "会员".as_bytes(), "x约y".as_bytes(), "員".as_bytes(), "会員".as_bytes(),
-                                      "塡".as_bytes(), "あ".as_bytes(), b"hello", "<|员|>".as_bytes()];
+                                      "塡".as_bytes(), "あ".as_bytes(), b"hello", "<|员|>".as_bytes(), "비교".as_bytes(), " 한".as_bytes(),
+                                      "β-グルカン".as_bytes(), "Ж".as_bytes(), "ภาษา".as_bytes()];
         let vocabulary = raw_tokens(&pieces);
         let held = suppressing(&vocabulary);
         let allowed: Vec<bool> = (0..pieces.len() as u32).map(|token| held.allows(token)).collect();
-        // (the last looks like a control token, and is an ordinary one)
-        assert_eq!(allowed, [true, false, false, false, true, true, true, true, true, false]);
+        // (the 10th looks like a control token, and is an ordinary one)
+        assert_eq!(allowed, [true, false, false, false, true, true, true, true, true, false, false, false, true, true, false]);
         // A control token spells nothing a reply writes.
         let marked = Arc::new(TokenBytes::new(vec!["员".as_bytes().to_vec()], vec![true]));
         assert!(suppressing(&marked).allows(0));

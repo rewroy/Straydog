@@ -590,8 +590,10 @@ token) and past a forced call's opening (§6.3).
     `create_file` at 44.7-44.9 tok/s on two R9700 with DeepSeek-V4.1, where the replies around it drafted 2.3-3.0 tokens a
     pass).
 - **Suppression** (`constraint.rs`). A request's `suppress: "not_cp932_han"` refuses every token that would write a Han
-  letter in U+3400-U+9FFF with no CP932 form (a simplified 员, 约, 叠 in a Japanese reply), reasoning and tool arguments
-  included. 塡剝頰噓俱繫鷗醬 are real Japanese with no CP932 form, and stay.
+  letter in U+3400-U+9FFF with no CP932 form (a simplified 员, 约, 叠 in a Japanese reply), or a letter of a script CP932 has
+  none of (Hangul, Thai and Lao, the Indic scripts: Qwen4-35B-A3B put Hangul in 10 of 102 Japanese answers with the Han
+  suppressed), reasoning and tool arguments included. 塡剝頰噓俱繫鷗醬 are real Japanese with no CP932 form, and stay; so do
+  Greek and Cyrillic letters, which CP932 has (β-グルカン).
   - The tokens come from a table read off the vocabulary by the first request that asks (24603 tokens of Qwen3.8's 248K).
     A token that only finishes a letter from the bytes the last one left open is refused by that state: a character can
     split across tokens.
