@@ -1661,6 +1661,18 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
     const bool gathered=prompt_gathered(d,plan) && std::any_of(missing.begin(),missing.end(),[&](size_t expert) { return !expert_tiered(plan,expert); });
     if (missing.size()>=16 && !gathered) prompt_cost(d.prompt_stream_ns,double(stream_ns)/double(missing.size()));
     if (cpu_routes.size()>=16) prompt_cost(d.prompt_cpu_ns,double(compute_ns)/double(cpu_routes.size()));
+    // A route's cost is learned only from routes the CPU computed: one learned while the model's pages were still on the drive (the
+    // warm-up after a start, 0.74-0.91 ms a route on an RTX 5070 Ti PC, 0.03-0.17 ms once they are in memory) kept the CPU out of every
+    // later batch, whose experts all streamed. A layer that streamed experts while the CPU took none moves the cost a tenth lower, so
+    // that the CPU takes routes again within a batch's layers and the cost is measured anew. Not below four fifths of what streaming an
+    // expert costs (its gather where the CPU's workers gather it, else the bus's): there the CPU takes only experts of one row, so a CPU
+    // that is slow indeed loses at most a few of those before its cost is measured up again.
+    else if (cpu_routes.empty() && !missing.empty() && d.prompt_cpu && d.cpu && d.prompt_cpu_ns>0) {
+        const double gather=d.prompt_gather_ns>0 ? d.prompt_gather_ns : double(expert_slot_bytes(plan))/8.0;
+        const double stream=d.prompt_stream_ns>0 ? d.prompt_stream_ns : double(expert_slot_bytes(plan))/16.0;
+        const double floor=0.8*(prompt_gathered(d,plan) ? gather : stream);
+        if (d.prompt_cpu_ns>floor) d.prompt_cpu_ns=std::max(floor,0.9*d.prompt_cpu_ns);
+    }
     // The share moves toward the CPU finishing at nine tenths of the GPU's time (a CPU that took everything finished last); a gathered
     // layer's CPU time is its gathers' too, and its share is set otherwise (prompt_cpu_share).
     if (!cpu_routes.empty() && (!prompt_gathered(d,plan) || !plan.tier[0].empty())) {
