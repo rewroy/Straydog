@@ -40,6 +40,27 @@ pub const BUNDLES: [Id; 13] = [
     Id { model: QWEN4, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
 ];
 
+/// Another directory holding some of a model's files, by the model's directory (`--model-also`: a second drive read beside the first).
+static ALSO: std::sync::Mutex<Vec<(std::path::PathBuf, std::path::PathBuf)>> = std::sync::Mutex::new(Vec::new());
+
+/// Read the files `root` lacks from `also` ([`file_in`]): the parts of a model spread over two drives, each read where it is, so that the
+/// drives' reads add up (two NVMe drives, 3.0 and 2.5 GiB/s alone, read 5.5 together on a Linux desktop).
+pub fn set_also(root: &std::path::Path, also: &std::path::Path) {
+    let mut held = ALSO.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    held.retain(|(model, _)| model != root);
+    held.push((root.to_path_buf(), also.to_path_buf()));
+}
+
+/// Where the file `name` of the model in `root` is: there, or in the directory [`set_also`] put beside it where only that one holds it.
+pub fn file_in(root: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let own = root.join(name);
+    if own.exists() {
+        return own;
+    }
+    ALSO.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().find(|(model, _)| model == root)
+        .map(|(_, also)| also.join(name)).filter(|path| path.exists()).unwrap_or(own)
+}
+
 /// The provider label of a bundle no release pins: the GGUF files of a directory given as the model, read as they are, with no pinned
 /// size or SHA-256, no chunk hashes and no verity Merkle tree, and not watched for changes while served (a file changed under a running
 /// server is the user's doing). Only for a model the engine computes: Qwen3.8's or Qwen4's architecture (qwen4exp) at a size
@@ -678,9 +699,9 @@ pub fn verity_pins_in(root: &std::path::Path, id: Id) -> Result<Vec<(Asset, Stri
 pub fn verity_files_in(root: &std::path::Path, id: Id) -> Result<Vec<(std::path::PathBuf, Asset, String)>, String> {
     // (each shard as the version there: an earlier one a provider has since re-published, [`installed_pins`])
     let shards = installed_pins(id, verity_pins(id)?, |name, offset| {
-        std::fs::File::open(root.join(name)).ok().and_then(|file| probe_block(&file, offset))
+        std::fs::File::open(file_in(root, name)).ok().and_then(|file| probe_block(&file, offset))
     })?;
-    let mut files: Vec<_> = shards.into_iter().map(|(asset, digest)| (root.join(&asset.name), asset, digest)).collect();
+    let mut files: Vec<_> = shards.into_iter().map(|(asset, digest)| (file_in(root, &asset.name), asset, digest)).collect();
     // (the table the bundle reads, when it is an engram file rather than its own last shard: in the shard's place)
     if let Some((table, path)) = table_in(root, id)?.filter(|(table, _)| !table.bundled) {
         let shard = bundle(id)?.shards.last().cloned().ok_or("Straydog bundle without shards")?;
@@ -688,8 +709,8 @@ pub fn verity_files_in(root: &std::path::Path, id: Id) -> Result<Vec<(std::path:
         let digest = verity_digest(&table.asset.sha256)?.ok_or_else(|| format!("{} has no pinned verity digest", table.asset.name))?;
         files.push((path, table.asset, digest));
     }
-    if let Some(vision) = vision_source(id)?.filter(|vision| root.join(&vision.asset.name).is_file()) {
-        files.push((root.join(&vision.asset.name), vision.asset, vision.verity));
+    if let Some(vision) = vision_source(id)?.filter(|vision| file_in(root, &vision.asset.name).is_file()) {
+        files.push((file_in(root, &vision.asset.name), vision.asset, vision.verity));
     }
     if let Some((dspark, path)) = dspark_in(root, id)? {
         files.push((path, dspark.asset, dspark.verity));
@@ -815,9 +836,12 @@ pub fn dspark_source(id: Id) -> Result<Option<DsparkSource>, String> {
 
 /// Where a model in `root` keeps its DSpark drafter file: in `root/dspark`, else in a `dspark`
 /// directory beside `root` (a drafter belongs to the model, not to a quantization, so the
-/// directories of one model's quantizations share one).
+/// directories of one model's quantizations share one); then the same of the directory beside it ([`set_also`]).
 pub fn dspark_directories(root: &std::path::Path) -> Vec<std::path::PathBuf> {
-    [Some(root.join(DSPARK_DIRECTORY)), root.parent().map(|parent| parent.join(DSPARK_DIRECTORY))].into_iter().flatten().collect()
+    let also = ALSO.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().find(|(model, _)| model == root).map(|(_, also)| also.clone());
+    [Some(root), also.as_deref()].into_iter().flatten()
+        .flat_map(|directory| [Some(directory.join(DSPARK_DIRECTORY)), directory.parent().map(|parent| parent.join(DSPARK_DIRECTORY))])
+        .flatten().collect()
 }
 
 /// The DSpark drafter of the model in `root` and the file's path, when one is pinned for the
@@ -1138,6 +1162,26 @@ pub fn tree_path(data_dir: &std::path::Path, shard: &Asset) -> std::path::PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decides: a model's file is read from its own directory where that holds it, else from the directory registered beside it
+    /// (`--model-also`), and another model's directory sees nothing of that one.
+    #[test]
+    fn a_file_the_model_directory_lacks_is_read_from_the_one_beside_it() {
+        let temp = std::env::temp_dir().join(format!("straydog-also-{}", std::process::id()));
+        let (root, also, other) = (temp.join("model"), temp.join("also"), temp.join("other"));
+        for directory in [&root, &also, &other] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        std::fs::write(root.join("a.gguf"), b"a").unwrap();
+        std::fs::write(also.join("a.gguf"), b"also's a").unwrap();
+        std::fs::write(also.join("b.gguf"), b"b").unwrap();
+        set_also(&root, &also);
+        assert_eq!(file_in(&root, "a.gguf"), root.join("a.gguf"), "the model's own copy first");
+        assert_eq!(file_in(&root, "b.gguf"), also.join("b.gguf"));
+        assert_eq!(file_in(&root, "c.gguf"), root.join("c.gguf"), "a file neither holds: the model's own path, for its error");
+        assert_eq!(file_in(&other, "b.gguf"), other.join("b.gguf"));
+        std::fs::remove_dir_all(&temp).unwrap();
+    }
 
 
     /// A DeepSeek-V4.1 split no release pins (STRAYDOG_UNLISTED_DS_SOURCE: the directory of a pinned DeepSeek-V4.1 bundle, whose shards are

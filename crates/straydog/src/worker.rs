@@ -55,6 +55,9 @@ pub struct WorkerArgs {
     pub quant: String,
     #[arg(long)]
     pub drafter: Option<PathBuf>,
+    /// The directory holding the model's files its own lacks (`--model-also`).
+    #[arg(long)]
+    pub model_also: Option<PathBuf>,
     /// Qwen3.8's vision encoder and projector.
     #[arg(long)]
     pub mmproj: Option<PathBuf>,
@@ -1295,6 +1298,10 @@ impl WorkerArgs {
     /// The bundle its labels name: a pinned one, or the files of its model directory no release pins (provider `local`, which
     /// the worker registers from the directory as the server did).
     pub fn bundle(&self) -> Result<straydog_engine::bundle::Id, String> {
+        // (the model's files its directory lacks are in the other one, read where they are: registered before anything is opened)
+        if let Some(also) = &self.model_also {
+            straydog_engine::bundle::set_also(&self.model, also);
+        }
         if self.provider.eq_ignore_ascii_case(straydog_engine::bundle::LOCAL) {
             let id = straydog_engine::bundle::register_local(&self.model)?;
             if id.quant != self.quant || !id.model.eq_ignore_ascii_case(&self.model_name) {

@@ -21,6 +21,7 @@ fn settings() -> Settings {
         expert_floor: None,
         model_draft: None,
         model_vision: None,
+        model_also: None,
         draft_max: 0,
         ctx_size: 8192,
         batch_size: Some(1024),

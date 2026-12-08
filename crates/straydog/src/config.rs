@@ -119,6 +119,10 @@ pub struct Options {
     /// Qwen3.8-Flash-Next's vision encoder and projector, mmproj-Qwen3.8-Flash-Next-BF16.gguf: it reads images with it [default: a mmproj-*.gguf in the model's directory or the one above it]. DeepSeek-V4.1 keeps its own beside its shards
     #[arg(long = "mmproj", env = "STRAYDOG_MODEL_VISION", value_name = "FILE")]
     pub model_vision: Option<PathBuf>,
+    /// Another directory holding some of the model's files, on another drive: each file is read where it is, and the drives' reads add
+    /// up (a model read on demand reads its experts from both)
+    #[arg(long = "model-also", env = "STRAYDOG_MODEL_ALSO", value_name = "DIR")]
+    pub model_also: Option<PathBuf>,
     /// Speculative drafts per pass, 0 turns speculation off [default: 7 with DFlash2, 3 with MTP]
     #[arg(long, env = "STRAYDOG_DRAFT_MAX", value_name = "N", value_parser = clap::value_parser!(u8).range(0..=7))]
     pub draft_max: Option<u8>,
@@ -233,6 +237,8 @@ pub struct Settings {
     pub model_draft: Option<PathBuf>,
     /// Qwen3.8's projector, given or found: the worker checks it, and images are refused with the reason if it is not the pinned file.
     pub model_vision: Option<PathBuf>,
+    /// The directory holding the model's files its own lacks (`bundle::file_in`).
+    pub model_also: Option<PathBuf>,
     pub draft_max: u8,
     pub ctx_size: u32,
     /// None: chosen by the worker from the GPUs' budgets (`--vram auto`).
@@ -387,7 +393,7 @@ pub fn load(matches: &ArgMatches, config: Option<&Path>) -> Result<(Options, Sou
             options
         }};
     }
-    let options = merge!(model, model_name, provider, quant, engram, expert_floor, model_draft, model_vision, draft_max, ctx_size, batch_size, gpu, split_mode, vram,
+    let options = merge!(model, model_name, provider, quant, engram, expert_floor, model_draft, model_vision, model_also, draft_max, ctx_size, batch_size, gpu, split_mode, vram,
                          state_ram, row_cache, gemm, gemm_min_batch, host, port, api_key, api_key_file, alias, temp, top_k,
                          top_p, min_p, presence_penalty, seed, reasoning_effort, startup_timeout, log_file, verbose,
                          data_dir, expert_ram, prefix_cache, no_prefix_cache, keep_conversation, stop_on_stdin);
@@ -428,7 +434,7 @@ pub fn find_bundle(model: &Path, model_name: Option<&str>, provider: Option<&str
         };
     }
     let here: Vec<bundle::Id> = fitting.iter().copied()
-        .filter(|id| bundle::shards(*id).is_ok_and(|shards| shards.iter().all(|shard| model.join(&shard.name).is_file())))
+        .filter(|id| bundle::shards(*id).is_ok_and(|shards| shards.iter().all(|shard| bundle::file_in(model, &shard.name).is_file())))
         .collect();
     let named = |ids: &[bundle::Id]| ids.iter().map(bundle::Id::to_string).collect::<Vec<_>>().join(", ");
     match here[..] {
@@ -483,6 +489,18 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     if !model.is_dir() {
         return Err(format!("model directory not found: {}", model.display()));
     }
+    // (registered before the bundle is found: its shards may be in either directory)
+    let model_also = match options.model_also {
+        Some(also) => {
+            let also = also.canonicalize().map_err(|exc| format!("--model-also {}: {exc}", also.display()))?;
+            if !also.is_dir() || also == model {
+                return Err(format!("--model-also {}: another directory than the model's", also.display()));
+            }
+            bundle::set_also(&model, &also);
+            Some(also)
+        }
+        None => None,
+    };
     let (model_name, provider, quant) = (options.model_name.as_deref(), options.provider.as_deref(), options.quant.as_deref());
     let id = match shard_bundle {
         Some(id) if !bundle::matching(model_name, provider, quant).contains(&id) => {
@@ -653,6 +671,7 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
         expert_floor,
         model_draft,
         model_vision,
+        model_also,
         draft_max,
         ctx_size,
         batch_size,
@@ -702,6 +721,7 @@ pub fn describe(settings: &Settings, sources: &Sources) -> Vec<String> {
         ("expert_floor", settings.expert_floor.map_or_else(|| "0 (every route)".into(), |floor| floor.to_string())),
         ("model_draft", path(&settings.model_draft)),
         ("model_vision", path(&settings.model_vision)),
+        ("model_also", path(&settings.model_also)),
         ("draft_max", settings.draft_max.to_string()),
         ("ctx_size", settings.ctx_size.to_string()),
         ("batch_size", settings.batch_size.map_or_else(|| "(from the GPUs' budgets)".into(), |batch| batch.to_string())),
