@@ -567,6 +567,148 @@ __global__ void __launch_bounds__(256) hybrid_router(HybridRouter router, const 
     if (i < size_t(K)) target[hybrid_export_flags + i] = groups[selected[i]].weights[0].data ? 1.0f : expert_source<M>(groups, selected, i, 0, plan) ? 2.0f : 0.0f;
     if (!defer_activation) activation();
 }
+// Specialized 256-expert BF16 router + F32 shared-gate kernel (16 blocks x 512 threads per row):
+// - 16 uniform blocks (16 warps/block = 1 expert/warp, zero loop over rows, half the atomic contenders of 33 blocks).
+// - Shared gate (1 x hidden F32) runs on warp 1 of the last block in parallel with warp 0's zero-syncthreads 8-round top-K,
+//   eliminating the separate 33rd block and straggler imbalance while keeping every dot, reduction, tie-break and softmax bit-exact.
+template<class M>
+__global__ void __launch_bounds__(512) hybrid_router_bf16_f32_256(const uint8_t* __restrict__ w_scores, const uint8_t* __restrict__ w_gate,
+                                                                  const float* __restrict__ input, size_t input_stride, float* __restrict__ scores,
+                                                                  int32_t* __restrict__ selected, float* __restrict__ probabilities,
+                                                                  const MoeGroup* __restrict__ groups, ExpertGemv plan,
+                                                                  volatile float* target, uint32_t* counters, bool defer_activation) { SD_KERNEL_ACQUIRE;
+    constexpr int E = 256, K = int(M::top_k);
+    constexpr size_t H = M::hidden, stride = size_t(E) + 1u;
+    constexpr size_t score_units = H / 8u / 32u;
+    constexpr size_t gate_units = H / 4u / 32u;
+    constexpr size_t gate_batch = (gate_units % 8u == 0u) ? 8u : 5u;
+    static_assert(H % 256u == 0u && K <= 32, "256-expert BF16+F32 hybrid router");
+    const size_t row = blockIdx.y;
+    const unsigned t = threadIdx.x, warp = t >> 5, lane = t & 31u;
+    const float* x = input + row * input_stride;
+    float* y = scores + row * stride;
+
+    // 1. 16 warps compute 16 contiguous expert rows (identical load on all 16 blocks).
+    const size_t erow = size_t(blockIdx.x) * 16u + warp;
+    const uint4* wptr = reinterpret_cast<const uint4*>(w_scores + erow * (H * 2u));
+    uint4 q[score_units];
+    #pragma unroll
+    for (size_t j = 0; j < score_units; ++j) q[j] = wptr[lane + j * 32u];
+    float sum = 0.0f;
+    #pragma unroll
+    for (size_t j = 0; j < score_units; ++j) {
+        const size_t unit = lane + j * 32u;
+        const float4 a = gemv_load4(x + unit * 8u);
+        const float4 b = gemv_load4(x + unit * 8u + 4u);
+        float d = __uint_as_float(q[j].x << 16) * a.x;
+        d = fmaf(__uint_as_float(q[j].x & 0xffff0000u), a.y, d);
+        d = fmaf(__uint_as_float(q[j].y << 16), a.z, d);
+        d = fmaf(__uint_as_float(q[j].y & 0xffff0000u), a.w, d);
+        d = fmaf(__uint_as_float(q[j].z << 16), b.x, d);
+        d = fmaf(__uint_as_float(q[j].z & 0xffff0000u), b.y, d);
+        d = fmaf(__uint_as_float(q[j].w << 16), b.z, d);
+        d = fmaf(__uint_as_float(q[j].w & 0xffff0000u), b.w, d);
+        sum += d;
+    }
+    for (unsigned off = 16u; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
+    if (lane == 0u) y[erow] = sum;
+
+    // 2. Single GPU-scope acquire-release barrier across the 16 blocks of this row.
+    __shared__ uint32_t last;
+    __syncthreads();
+    if (t == 0u) {
+        uint32_t prev;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;" : "=r"(prev) : "l"(counters + row), "r"(1u) : "memory");
+#else
+        __threadfence();
+        prev = atomicAdd(counters + row, 1u);
+#endif
+        const bool done = (prev == 15u);
+        if (done) counters[row] = 0u;
+        last = done;
+    }
+    __syncthreads();
+    target += row * hybrid_row_floats;
+    if (!defer_activation) {
+        for (size_t i = size_t(blockIdx.x) * 512u + t; i < H; i += 16u * 512u) target[32u + i] = x[i];
+    }
+    if (!last) return;
+
+    selected += row * size_t(K);
+    probabilities += row * size_t(K + 1);
+    if (warp == 0u) {
+        // Warp 0: zero-syncthreads 8-round warp argmax over all 256 scores, then exact-order softmax and export.
+        float vals[8];
+        int idxs[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            idxs[j] = j * 32 + int(lane);
+            vals[j] = __ldcg(y + idxs[j]);
+        }
+        float top_v[K];
+        int top_i[K];
+        #pragma unroll
+        for (int k = 0; k < K; ++k) {
+            float bv = vals[0];
+            int bi = idxs[0], bslot = 0;
+            #pragma unroll
+            for (int j = 1; j < 8; ++j) {
+                if (route_better(vals[j], idxs[j], bv, bi)) { bv = vals[j]; bi = idxs[j]; bslot = j; }
+            }
+            float wv = bv;
+            int wi = bi;
+            #pragma unroll
+            for (unsigned off = 16u; off; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, wv, off);
+                const int oi = __shfl_xor_sync(0xffffffffu, wi, off);
+                if (route_better(ov, oi, wv, wi)) { wv = ov; wi = oi; }
+            }
+            top_v[k] = wv;
+            top_i[k] = wi;
+            if (bi == wi) { vals[bslot] = -INFINITY; idxs[bslot] = 0x7fffffff; }
+        }
+        constexpr unsigned k_mask = (1u << K) - 1u;
+        if (lane < unsigned(K)) {
+            const float w = expf(top_v[lane] - top_v[0]);
+            float wsum = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < K; ++k) wsum += __shfl_sync(k_mask, w, k);
+            const int expert = top_i[lane];
+            const float p = w / wsum;
+            selected[lane] = expert;
+            probabilities[lane] = p;
+            target[lane] = float(expert);
+            target[16u + lane] = p;
+            __syncwarp(k_mask);
+            if (plan.assist) __threadfence_block();
+            target[hybrid_export_flags + lane] = groups[expert].weights[0].data ? 1.0f : expert_source<M>(groups, selected, lane, 0, plan) ? 2.0f : 0.0f;
+        }
+    } else if (warp == 1u) {
+        // Warp 1: compute the shared-expert gate (1 x hidden F32) in parallel with Warp 0's top-K.
+        const float4* gptr = reinterpret_cast<const float4*>(w_gate);
+        float gsum = 0.0f;
+        #pragma unroll
+        for (size_t base = 0; base < gate_units; base += gate_batch) {
+            float4 gw[gate_batch];
+            #pragma unroll
+            for (size_t j = 0; j < gate_batch; ++j) gw[j] = gptr[lane + (base + j) * 32u];
+            #pragma unroll
+            for (size_t j = 0; j < gate_batch; ++j) {
+                const size_t unit = lane + (base + j) * 32u;
+                const float4 a = gemv_load4(x + unit * 4u);
+                gsum += fmaf(gw[j].x, a.x, fmaf(gw[j].y, a.y, fmaf(gw[j].z, a.z, gw[j].w * a.w)));
+            }
+        }
+        for (unsigned off = 16u; off; off >>= 1) gsum += __shfl_xor(gsum, off, 32);
+        if (lane == 0u) {
+            y[E] = gsum;
+            const float gate = hc_sigmoid(gsum);
+            probabilities[K] = gate;
+            target[16u + K] = gate;
+        }
+    }
+}
 // The launch of hybrid_router for the router and the gate of `plan`; false (nothing launched) where gemv() would not run them as it does
 // (other formats or shapes, misaligned input), and the separate kernels do.
 template<class M>
@@ -584,6 +726,15 @@ bool hybrid_router_launch(Device& d, ResidentMoe& plan, const HybridScratch& s, 
     router.scores_lanes = gemv_q8_lanes(d, scores, gemv_lanes(scores, input));
     router.gate_lanes = gemv_q8_lanes(d, gate, gemv_lanes(gate, input));
     if (!router.scores_lanes || !router.gate_lanes) return false;
+    if (experts == 256 && scores.kind == 30 && gate.kind == 0 && router.scores_lanes == 32 && router.gate_lanes == 32 &&
+        scores.row_bytes == M::hidden * 2u && gate.row_bytes == M::hidden * 4u) {
+        hybrid_router_bf16_f32_256<M><<<dim3(16u, unsigned(rows)), 512, 0, d.stream>>>(
+            scores.data, gate.data, input, input_stride, d.output, s.selected, s.probabilities,
+            static_cast<const MoeGroup*>(plan.table), hybrid_assist(d, plan, true),
+            d.exchange_device + slot * hybrid_slot_floats, d.flags + hybrid_router_counters, defer_activation);
+        check(hipGetLastError());
+        return true;
+    }
     router.scores_waves = unsigned(gemv_waves(scores, router.scores_lanes));
     const size_t waves = router.scores_waves + gemv_waves(gate, router.gate_lanes);
     hybrid_router<M><<<dim3(unsigned((waves + 7) / 8), unsigned(rows)), 256, 0, d.stream>>>(
