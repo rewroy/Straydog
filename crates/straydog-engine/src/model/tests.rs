@@ -541,7 +541,7 @@ mod partial_pair_tests {
 
 #[cfg(test)]
 mod layer_prefill_policy_tests {
-    use super::{layer_prefill_fit_halves, layer_prefill_needed, layer_prefill_room};
+    use super::{layer_prefill_fit_halves, layer_prefill_needed, layer_prefill_room, layer_prefill_scarce};
     const G:u64=1<<30;
     // The T284 cases: RAM `memory` with `pinned` state and nothing else taking memory (`now` unknown), Linux (no fit rule).
     fn needed(new:usize,batch:usize,ordinary:usize,banks:u64,memory:u64,pinned:u64)->bool{
@@ -574,6 +574,20 @@ mod layer_prefill_policy_tests {
         assert!(needed(30000,256,4096,usable+1,32*G,G));
         assert!(!needed(30000,256,4096,39*G,0,G));
         assert!(!needed(30000,0,0,0,32*G,G));
+    }
+    #[test]
+    fn scarce_slots_take_layer_order_for_a_short_follow_up_on_windows_only() {
+        // Qwen4-35B-A3B UD-Q4_K_XL at --vram 5.5: 1,240 slots for 40 layers of 256 experts, layer batches of 2048 rows
+        assert!(layer_prefill_scarce(1820,1240,10240,2048,true));
+        assert!(layer_prefill_scarce(3735,1240,10240,2048,true));
+        assert!(!layer_prefill_scarce(1603,1240,10240,2048,true));
+        assert!(!layer_prefill_scarce(3735,1240,10240,2048,false));
+        // at --vram 8.5, 2,605 slots
+        assert!(layer_prefill_scarce(1820,2605,10240,2048,true));
+        // layer batches too narrow to win, and slots that hold more of the banks
+        assert!(!layer_prefill_scarce(3735,1240,10240,256,true));
+        assert!(!layer_prefill_scarce(3735,2800,10240,2048,true));
+        assert!(!layer_prefill_scarce(3735,1240,0,2048,true));
     }
     #[test]
     fn memory_another_program_takes_counts_as_a_shortage() {

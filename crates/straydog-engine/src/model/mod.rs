@@ -351,6 +351,24 @@ fn layer_prefill_needed(new_tokens: usize, batch: usize, ordinary: usize, banks:
     new_tokens > ordinary.max(batch).max(1)
 }
 
+/// The new tokens from which [`layer_prefill_scarce`] takes layer order.
+const LAYER_PREFILL_SCARCE_TOKENS: usize = 1800;
+/// The share of a model's routed experts the slots hold at most for [`layer_prefill_scarce`]: at --vram 8.5 the same replay's follow-ups of
+/// 1,800 new tokens or more took 1.8 s less in layer order with 2,516-2,605 slots for 10,240 experts (Qwen4-35B-A3B on the RTX 5070 Ti), where
+/// one of 3584 new tokens was slower in layer order at 9.5 GiB ([`layer_prefill_fit_halves`]).
+const LAYER_PREFILL_SCARCE_SHARE: f64 = 0.27;
+
+/// Where the slots hold little of the banks (`slots` of `experts`, at most [`LAYER_PREFILL_SCARCE_SHARE`]), the one ordinary batch of a short
+/// follow-up streams nearly every expert of every layer, each layer's gathered by the CPU once its routes are known while the GPU waits, where
+/// layer order reads the banks ahead beside the compute. On Windows, layer order is taken there from [`LAYER_PREFILL_SCARCE_TOKENS`] new
+/// tokens when it can take [`LAYER_PREFILL_FIT_ROWS`] (`rows`) (Qwen4-35B-A3B UD-Q4_K_XL on an RTX 5070 Ti at --vram 5.5, 1,240 slots for
+/// 10,240 experts, ordinary batches of 4096 rows, a coding agent's conversation of 26 requests replayed: 1,820 to 3,735 new tokens 0.06-0.66 s
+/// less, 3,735 2.58-2.73 s against 2.02; 683 new 1.39-1.57 s against 1.94, 1,603 1.81-1.87 against 1.98).
+fn layer_prefill_scarce(new_tokens: usize, slots: u64, experts: u64, rows: u64, windows: bool) -> bool {
+    windows && rows >= LAYER_PREFILL_FIT_ROWS && experts > 0 && new_tokens >= LAYER_PREFILL_SCARCE_TOKENS
+        && (slots as f64) <= LAYER_PREFILL_SCARCE_SHARE * experts as f64
+}
+
 /// The spans a resident prefill runs: the first layer alone, then each device's decoder layers (`boundaries`, from layer 1) in spans of at most
 /// `width` layers.
 fn prefill_spans(boundaries: &[(usize, usize)], width: usize) -> Vec<(usize, usize)> {

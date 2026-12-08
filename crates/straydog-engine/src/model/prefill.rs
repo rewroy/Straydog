@@ -767,11 +767,16 @@ impl Model {
             let hidden = ((tokens.len() - position).min(layer_prefill_rows(self.weights.shape)) * self.weights.shape.hc_width() * 4) as u64;
             let room = layer_prefill_room(memory, pinned, crate::host::bank_room_now(pinned, self.locked_bank_bytes()?))
                 .map(|room| room.saturating_sub(hidden));
-            let selected = self.layer_prefill_forced
+            // (a short follow-up where the slots hold little of the banks: layer_prefill_scarce)
+            let (slots, _) = self.group.slots()?;
+            let experts = (self.weights.shape.layers * self.weights.shape.experts) as u64;
+            let scarce = layer_prefill_scarce(tokens.len() - position, slots, experts, rows, cfg!(windows));
+            let selected = self.layer_prefill_forced || scarce
                 || layer_prefill_needed(tokens.len() - position, batch, ordinary, self.banks_bytes, room, rows,
                                         layer_prefill_fit_halves(self.layer_rows_overlap));
             self.last_metrics.insert("layer_prefill_policy".into(), json!({"ordinary_batch_rows": ordinary, "layer_batch_rows": rows,
-                                     "staging_kept": staging, "bank_bytes": self.banks_bytes, "bank_room": room, "selected": selected}));
+                                     "staging_kept": staging, "bank_bytes": self.banks_bytes, "bank_room": room, "slots": slots,
+                                     "scarce": scarce, "selected": selected}));
             selected
         };
         let mut position = position;
