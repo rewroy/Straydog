@@ -997,8 +997,32 @@ pub(super) struct PreparedRows {
     /// (the last two tokens before the batch: what its PLE rows read of the history)
     before: Vec<u32>,
     tokens: Vec<u32>,
-    pub(super) rows: Option<std::thread::JoinHandle<Result<Vec<f32>>>>,
-    pub(super) ple: std::thread::JoinHandle<Result<Vec<f32>>>,
+    pub(super) rows: Option<std::thread::JoinHandle<Result<BatchRows>>>,
+    pub(super) ple: std::thread::JoinHandle<Result<BatchRows>>,
+}
+
+/// A batch's first-layer rows or its PLE rows: decoded to F32 on the host, or as the table holds them, which the devices expand to the
+/// same F32 rows (an IQ4_NL table's rows are 0.14 of the F32 rows' bytes: a fresh 8K batch of Qwen4 staged 9.4 MB of each, not 67).
+pub(super) enum BatchRows {
+    Floats(Vec<f32>),
+    Table(crate::weights::TableRows),
+}
+
+impl BatchRows {
+    /// `name`'s rows `indices` of `weights`: as the table holds them where the devices expand its format ([`Weights::table_rows`]).
+    pub(super) fn of(weights: &Weights, name: &str, indices: &[i64]) -> Result<BatchRows> {
+        Ok(match weights.table_rows(name, indices)? {
+            Some(rows) => BatchRows::Table(rows),
+            None => BatchRows::Floats(weights.rows(name, indices)?),
+        })
+    }
+
+    pub(super) fn floats(&self) -> Result<&[f32]> {
+        match self {
+            BatchRows::Floats(rows) => Ok(rows),
+            BatchRows::Table(_) => Err("Straydog batch rows were not decoded on the host".into()),
+        }
+    }
 }
 
 impl PreparedRows {

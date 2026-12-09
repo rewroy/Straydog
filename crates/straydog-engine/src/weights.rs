@@ -107,6 +107,14 @@ fn tensor_count(shape: Shape, mtp: bool) -> usize {
 pub type Progress<'a> = &'a (dyn Fn(&str, u64, u64) + Sync);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// A table's rows as the file holds them ([`Weights::table_rows`]): `bytes`, `row_bytes` a row of `width` values of `kind`.
+pub struct TableRows {
+    pub kind: i32,
+    pub row_bytes: usize,
+    pub width: usize,
+    pub bytes: Vec<u8>,
+}
+
 pub struct Tensor {
     pub file: usize,
     /// GGUF order: the input dimension first.
@@ -1057,6 +1065,69 @@ impl Weights {
             return Err(error("non-finite Straydog embedding row batch"));
         }
         Ok(output)
+    }
+
+    /// `name`'s rows `indices` as the file holds them, for a device to expand ([`TableRows`]): `None` where the table's format is not
+    /// one the devices expand to the bits [`Weights::rows`] decodes (a block's scale times a code, one product: Q8_0, IQ4_NL). Fetched
+    /// as [`Weights::rows`] fetches them (the row cache, a checked copy, the mapping), each block's scale checked finite, as the decoded
+    /// rows are.
+    pub fn table_rows(&self, name: &str, indices: &[i64]) -> Result<Option<TableRows>, String> {
+        self.require_authenticated()?;
+        let tensor = self.tensor(name)?;
+        let [width, count] = tensor.dims[..] else {
+            return Err(error("invalid Straydog embedding row batch"));
+        };
+        let block = match tensor.kind { 8 => 34, 20 => 18, _ => return Ok(None) };
+        if !(1..=16 * crate::gpu::PREFILL_ROWS_MAX as usize).contains(&indices.len())
+            || indices.len() as u64 * width > 64 << 20
+            || indices.iter().any(|index| *index < 0 || *index as u64 >= count)
+            || width % 32 != 0
+        {
+            return Err(error("invalid Straydog embedding row batch"));
+        }
+        let row_bytes = (tensor.bytes / count) as usize;
+        if row_bytes != width as usize / 32 * block {
+            return Ok(None);
+        }
+        let verifier = self.verifier_of(tensor.file).filter(|_| !self.kept.contains_key(name));
+        let bytes = match (self.row_tables.get(name), verifier) {
+            (Some(rows), _) => rows.read(&indices.iter().map(|&index| index as u32).collect::<Vec<_>>())?,
+            (None, Some(verifier)) => {
+                let mut bytes = Vec::with_capacity(indices.len() * row_bytes);
+                for &index in indices {
+                    let at = tensor.offset + index as u64 * row_bytes as u64;
+                    bytes.extend(verity::read_verified(&self.maps[tensor.file], verifier, at, row_bytes as u64)
+                        .map_err(|error| format!("Straydog model bytes do not verify: {error}"))?);
+                }
+                bytes
+            }
+            (None, None) => {
+                let table = self.raw(name, 0, None)?.0;
+                let mut bytes = vec![0u8; indices.len() * row_bytes];
+                let copy = |first: usize, out: &mut [u8]| {
+                    for (index, target) in indices[first..].iter().zip(out.chunks_exact_mut(row_bytes)) {
+                        target.copy_from_slice(&table[*index as usize * row_bytes..(*index as usize + 1) * row_bytes]);
+                    }
+                };
+                if indices.len() >= PARALLEL_ROWS {
+                    let per = indices.len().div_ceil(ROW_THREADS);
+                    std::thread::scope(|scope| {
+                        for (part, out) in bytes.chunks_mut(per * row_bytes).enumerate() {
+                            scope.spawn(move || copy(part * per, out));
+                        }
+                    });
+                } else {
+                    copy(0, &mut bytes);
+                }
+                bytes
+            }
+        };
+        if bytes.len() != indices.len() * row_bytes
+            || bytes.chunks_exact(block).any(|block| u16::from_le_bytes([block[0], block[1]]) & 0x7c00 == 0x7c00)
+        {
+            return Err(error("non-finite Straydog embedding row batch"));
+        }
+        Ok(Some(TableRows { kind: tensor.kind as i32, row_bytes, width: width as usize, bytes }))
     }
 
     /// Refuse a new generation if an authenticated file has changed.

@@ -2131,6 +2131,30 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_prefill_embed_table(
+        handle: *mut ::std::os::raw::c_void,
+        layer: u64,
+        rows: *const u8,
+        row_bytes: u64,
+        kind: ::std::os::raw::c_int,
+        steps: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_prefill_ple_rows(
+        handle: *mut ::std::os::raw::c_void,
+        pointers: *const *mut ::std::os::raw::c_void,
+        kinds: *const ::std::os::raw::c_int,
+        history: *mut ::std::os::raw::c_void,
+        steps: u64,
+        embeddings: *const f32,
+        table: *const u8,
+        row_bytes: u64,
+        kind: ::std::os::raw::c_int,
+        layer: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_prefill_embed_peer(
         from: *mut ::std::os::raw::c_void,
         to: *mut ::std::os::raw::c_void,
@@ -2167,6 +2191,16 @@ unsafe extern "C" {
     pub fn sd_mtp_embed(
         handle: *mut ::std::os::raw::c_void,
         embeddings: *const f32,
+        count: u64,
+        target: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_mtp_embed_table(
+        handle: *mut ::std::os::raw::c_void,
+        rows: *const u8,
+        row_bytes: u64,
+        kind: ::std::os::raw::c_int,
         count: u64,
         target: *mut ::std::os::raw::c_void,
     ) -> ::std::os::raw::c_int;

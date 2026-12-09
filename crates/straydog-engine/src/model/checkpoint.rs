@@ -450,17 +450,17 @@ impl Model {
     pub(super) fn prepare_rows(&self, before: &[u32], tokens: &[u32], token_rows: bool) -> Result<PreparedRows> {
         let indices = self.ple_indices(before, tokens)?;
         let weights = Arc::clone(&self.weights);
-        let ple = std::thread::spawn(move || weights.rows(PLE_TABLE, &indices));
+        let ple = std::thread::spawn(move || BatchRows::of(&weights, PLE_TABLE, &indices));
         let rows = token_rows.then(|| {
             let ids: Vec<i64> = tokens.iter().map(|token| *token as i64).collect();
             let weights = Arc::clone(&self.weights);
-            std::thread::spawn(move || weights.rows("token_embd.weight", &ids))
+            std::thread::spawn(move || BatchRows::of(&weights, "token_embd.weight", &ids))
         });
         Ok(PreparedRows { before: before[before.len().saturating_sub(2)..].to_vec(), tokens: tokens.to_vec(), rows, ple })
     }
 
     /// A prepared batch's PLE rows ([`Model::prepare_rows`]), counted as the time waited for them.
-    pub(super) fn prepared_ple(&mut self, ple: std::thread::JoinHandle<Result<Vec<f32>>>) -> Result<Vec<f32>> {
+    pub(super) fn prepared_ple(&mut self, ple: std::thread::JoinHandle<Result<BatchRows>>) -> Result<BatchRows> {
         let started = Instant::now();
         let rows = ple.join().map_err(|_| "Straydog PLE rows could not be decoded".to_string())?;
         self.ple_wait += started.elapsed().as_secs_f64();

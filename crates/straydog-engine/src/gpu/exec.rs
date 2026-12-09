@@ -193,6 +193,18 @@ impl Backend {
         check(unsafe { ffi::sd_mtp_embed(self.handle, embeddings.as_ptr(), count as u64, target.pointer) }).map(drop)
     }
 
+    /// [`Backend::mtp_embed`] from the token table's rows as the file holds them, expanded on the device.
+    pub fn mtp_embed_table(&mut self, rows: &crate::weights::TableRows) -> Result<()> {
+        let target = self.state_entry("@mtp:embeddings")?;
+        let count = rows.bytes.len() / rows.row_bytes.max(1);
+        if count == 0 || rows.width != self.hidden() || count * rows.row_bytes != rows.bytes.len() || count as u64 > target.rows {
+            return Err("invalid Straydog MTP embeddings".into());
+        }
+        // SAFETY: count rows of row_bytes; the embeddings state holds their F32 rows, the native side checks the format.
+        check(unsafe { ffi::sd_mtp_embed_table(self.handle, rows.bytes.as_ptr(), rows.row_bytes as u64, rows.kind, count as u64, target.pointer) })
+            .map(drop)
+    }
+
     /// `count` MTP pairs from kept row `row` and embedding row `offset`, at `position`.
     pub fn mtp_prompt_kept(&mut self, operands: &[Operand], row: u64, offset: u64, count: u64, position: u64)
                            -> Result<()> {
@@ -304,6 +316,38 @@ impl Backend {
     }
 
     /// PLE in place on the rows resident in `layer`'s decoder workspace.
+    /// [`Backend::prefill_embed`] from the token table's rows as the file holds them ([`crate::weights::TableRows`]), expanded on the
+    /// device to the same F32 rows.
+    pub fn prefill_embed_table(&mut self, layer: usize, rows: &crate::weights::TableRows) -> Result<()> {
+        let steps = rows.bytes.len() / rows.row_bytes.max(1);
+        if rows.width != self.hidden() || steps * rows.row_bytes != rows.bytes.len() || !(2..=self.prefill_capacity as usize).contains(&steps) {
+            return Err("invalid Straydog prefill embeddings".into());
+        }
+        // SAFETY: steps rows of row_bytes; the native side checks the format and the workspace.
+        check(unsafe {
+            ffi::sd_prefill_embed_table(self.handle, layer as u64, rows.bytes.as_ptr(), rows.row_bytes as u64, rows.kind, steps as u64)
+        })?;
+        Ok(())
+    }
+
+    /// [`Backend::prefill_ple`] from the PLE table's rows as the file holds them (sixteen a token), expanded on the device.
+    pub fn prefill_ple_table(&mut self, prefix: &str, rows: &crate::weights::TableRows, operands: &[Operand], layer: u64) -> Result<()> {
+        let count = rows.bytes.len() / rows.row_bytes.max(1);
+        let steps = count * rows.width / self.hidden();
+        if count * rows.row_bytes != rows.bytes.len() || steps * self.hidden() != count * rows.width
+            || !(2..=PREFILL_ROWS_MAX as usize).contains(&steps)
+        {
+            return Err("invalid Straydog PLE geometry".into());
+        }
+        let (pointers, kinds, state) = self.ple_operands(prefix, operands)?;
+        // SAFETY: operands and state on this device; the rows sized above, their format checked by the native side.
+        check(unsafe {
+            ffi::sd_prefill_ple_rows(self.handle, pointers.as_ptr(), kinds.as_ptr(), state.pointer, steps as u64, std::ptr::null(),
+                                     rows.bytes.as_ptr(), rows.row_bytes as u64, rows.kind, layer)
+        })
+        .map(drop)
+    }
+
     pub fn prefill_ple(&mut self, prefix: &str, embeddings: &[f32], operands: &[Operand], layer: u64) -> Result<()> {
         let steps = embeddings.len() / self.hidden();
         if !embeddings.len().is_multiple_of(self.hidden()) || !(2..=PREFILL_ROWS_MAX as usize).contains(&steps) {

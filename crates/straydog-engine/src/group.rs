@@ -783,6 +783,15 @@ impl Group {
         self.backends[mtp].mtp_embed(embeddings)
     }
 
+    /// [`Group::mtp_embed`] from the token table's rows as the file holds them.
+    pub fn mtp_embed_table(&mut self, rows: &crate::weights::TableRows) -> Result<()> {
+        if self.mtp_parts {
+            return self.backends.iter_mut().try_for_each(|backend| backend.mtp_embed_table(rows));
+        }
+        let mtp = self.owner(self.shape.mtp_layer());
+        self.backends[mtp].mtp_embed_table(rows)
+    }
+
     /// With the MTP layer in parts, only the prologue: each device leaves the pairs in its part's workspace at `offset`, and
     /// [`Group::mtp_prompt_layer`] runs the layer once over the batch's pairs.
     pub fn mtp_prompt_kept(&mut self, operands: &[Operand], row: u64, offset: u64, count: u64, position: u64)
@@ -829,6 +838,28 @@ impl Group {
     /// The devices running the PLE layer `prefix`: its owner's, or with the layers in parts both (each has the rows).
     fn ple_devices(&self, prefix: &str) -> std::ops::Range<usize> {
         if self.parts { 0..self.backends.len() } else { let owner = self.index(prefix); owner..owner + 1 }
+    }
+
+    /// [`Group::prefill_embed`] from the token table's rows as the file holds them ([`crate::weights::TableRows`]).
+    pub fn prefill_embed_table(&mut self, layer: usize, rows: &crate::weights::TableRows) -> Result<()> {
+        if self.in_parts(layer, layer + 1) && self.backends.len() == 2 {
+            self.backends[0].prefill_embed_table(layer, rows)?;
+            let steps = (rows.bytes.len() / rows.row_bytes.max(1)) as u64;
+            return crate::gpu::prefill_embed_peer(&self.backends[0], &self.backends[1], layer, steps);
+        }
+        if self.in_parts(layer, layer + 1) {
+            return self.backends.iter_mut().try_for_each(|backend| backend.prefill_embed_table(layer, rows));
+        }
+        let owner = self.owner(layer);
+        self.backends[owner].prefill_embed_table(layer, rows)
+    }
+
+    /// [`Group::prefill_ple`] from the PLE table's rows as the file holds them.
+    pub fn prefill_ple_table(&mut self, prefix: &str, rows: &crate::weights::TableRows, operands: &[Operand]) -> Result<()> {
+        for index in self.ple_devices(prefix) {
+            self.backends[index].prefill_ple_table(prefix, rows, operands, 1)?;
+        }
+        Ok(())
     }
 
     pub fn prefill_ple(&mut self, prefix: &str, embeddings: &[f32], operands: &[Operand]) -> Result<()> {

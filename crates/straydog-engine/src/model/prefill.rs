@@ -60,7 +60,8 @@ impl Model {
         }
         let embeddings = match prepared.as_mut().and_then(|prepared| prepared.rows.take()) {
             Some(rows) => rows.join().map_err(|_| "Straydog token rows could not be decoded".to_string())??,
-            None => self.rows_at(start, tokens)?,
+            None if ahead => BatchRows::of(&self.weights, "token_embd.weight", &tokens.iter().map(|token| *token as i64).collect::<Vec<_>>())?,
+            None => BatchRows::Floats(self.rows_at(start, tokens)?),
         };
         let previous = self.final_hidden.clone();
         let position = self.history.len() as u64;
@@ -116,7 +117,7 @@ impl Model {
             rows
         } else {
             let mut clock = Instant::now();
-            let mut hidden = self.group.decode_span(0, 1, &tile(&embeddings, self.weights.shape), position)?;
+            let mut hidden = self.group.decode_span(0, 1, &tile(embeddings.floats()?, self.weights.shape), position)?;
             self.phase("step: first layer", &mut clock);
             let embeddings = self.ple_embeddings(tokens)?;
             self.phase("step: PLE rows wait", &mut clock);
@@ -409,8 +410,8 @@ impl Model {
     /// the last comes back; otherwise speculation takes them all.
     /// `keep_rows`: whether the last span returns rows (a deferred batch before the last does not).
     /// `ple`: the batch's PLE rows on their way ([`Model::prepare_rows`]); else they are decoded when the PLE layer is queued.
-    pub(super) fn resident_prefill(&mut self, embeddings: &[f32], tokens: &[u32], stash: bool, keep_rows: bool,
-                                   mut ple: Option<std::thread::JoinHandle<Result<Vec<f32>>>>) -> Result<Vec<f32>> {
+    pub(super) fn resident_prefill(&mut self, embeddings: &BatchRows, tokens: &[u32], stash: bool, keep_rows: bool,
+                                   mut ple: Option<std::thread::JoinHandle<Result<BatchRows>>>) -> Result<Vec<f32>> {
         let (steps, position) = (tokens.len() as u64, self.history.len() as u64);
         // (the warm-up's pass is thrown away, and a request that comes meanwhile is seen at every layer; any other pass runs in spans of four)
         let stop = self.warm_stop;
@@ -423,7 +424,10 @@ impl Model {
         }
         // The prompt's embeddings start the first span; later spans continue on the device, and
         // rows move GPU to GPU where the next span is on the other device.
-        self.group.prefill_embed(0, embeddings)?;
+        match embeddings {
+            BatchRows::Floats(rows) => self.group.prefill_embed(0, rows)?,
+            BatchRows::Table(rows) => self.group.prefill_embed_table(0, rows)?,
+        }
         let mut rows_out = Vec::new();
         let mut previous: Option<usize> = None;
         for (index, (first, last)) in spans.into_iter().enumerate() {
@@ -438,10 +442,11 @@ impl Model {
             if index == 1 {
                 let embeddings = match ple.take() {
                     Some(ple) => self.prepared_ple(ple)?,
-                    None => self.ple_embeddings(tokens)?,
+                    None => BatchRows::Floats(self.ple_embeddings(tokens)?),
                 };
-                self.with_operands(Model::ple_operands, |group, operands| {
-                    group.prefill_ple("blk.1.", &embeddings, operands)
+                self.with_operands(Model::ple_operands, |group, operands| match &embeddings {
+                    BatchRows::Floats(rows) => group.prefill_ple("blk.1.", rows, operands),
+                    BatchRows::Table(rows) => group.prefill_ple_table("blk.1.", rows, operands),
                 })?;
                 // (this batch's rows are on the devices: the next batch's decode begins, beside its layers)
                 if let Some((before, next)) = self.prepare_next.take() {
@@ -539,8 +544,14 @@ impl Model {
         if following.is_empty() {
             return Ok(());
         }
-        let embedded = self.rows_at(first + 1, following)?;
-        self.group.mtp_embed(&embedded)?;
+        // (text: the token table's rows as the file holds them, expanded on the devices, where its format allows: BatchRows)
+        let table = if self.images.is_empty() {
+            self.weights.table_rows("token_embd.weight", &following.iter().map(|token| *token as i64).collect::<Vec<_>>())?
+        } else { None };
+        match table {
+            Some(rows) => self.group.mtp_embed_table(&rows)?,
+            None => self.group.mtp_embed(&self.rows_at(first + 1, following)?)?,
+        }
         for offset in (0..following.len()).step_by(512) {
             let count = (following.len() - offset).min(512) as u64;
             self.with_operands(Model::mtp_operands, |group, operands| {

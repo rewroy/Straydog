@@ -627,6 +627,13 @@ int sd_prefill_settle(void* handle);
 /* Start a prompt in layer's decoder workspace from its embeddings (steps rows of the model's hidden width), each
    row repeated into the four hyper-connection streams on the device. */
 int sd_prefill_embed(void* handle, uint64_t layer, const float* embeddings, uint64_t steps);
+/* sd_prefill_embed's rows as the token table holds them: steps rows of row_bytes of a format whose value is a block scale times a
+   code (kind 8, Q8_0; 20, IQ4_NL), expanded to F32 on the device as the host decodes them. */
+int sd_prefill_embed_table(void* handle, uint64_t layer, const uint8_t* rows, uint64_t row_bytes, int kind, uint64_t steps);
+/* sd_prefill_ple with the PLE rows either as F32 `embeddings` or, with `table` set, as the PLE table holds them (row_bytes each, of
+   kind 8 or 20; sixteen rows a token, in the host's order), expanded on the device. */
+int sd_prefill_ple_rows(void* handle, void* const* pointers, const int* kinds, void* history, uint64_t steps, const float* embeddings,
+                        const uint8_t* table, uint64_t row_bytes, int kind, uint64_t layer);
 /* The embeddings sd_prefill_embed staged on `from` (layer's workspace, steps rows) copied device to device into `to`'s and tiled
    there, as sd_prefill_embed would have: a batch starting on both devices crosses the host once. */
 int sd_prefill_embed_peer(void* from, void* to, uint64_t layer, uint64_t steps);
@@ -639,6 +646,8 @@ int sd_mtp_prompt_rows(void* handle, void* const* pointers, const int* kinds, vo
                        uint64_t position, uint64_t layer);
 int sd_mtp_keep(void* handle, uint64_t layer, uint64_t steps, void* rows, uint64_t previous, const float* host);
 int sd_mtp_embed(void* handle, const float* embeddings, uint64_t count, void* target);
+/* sd_mtp_embed's rows as the token table holds them (count rows of row_bytes, kind 8 or 20), expanded on the device. */
+int sd_mtp_embed_table(void* handle, const uint8_t* rows, uint64_t row_bytes, int kind, uint64_t count, void* target);
 int sd_mtp_prompt_kept(void* handle, void* const* pointers, const int* kinds, void* rows, uint64_t row, void* embeddings,
                        uint64_t offset, uint64_t count, uint64_t position, uint64_t layer);
 int sd_verify_span(void* handle, uint64_t begin, uint64_t end, uint64_t position, uint64_t steps, const float* input, float* output);

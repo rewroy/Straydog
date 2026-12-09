@@ -1157,6 +1157,18 @@ int sd_mtp_embed(void* handle,const float* embeddings,uint64_t count,void* targe
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
+// sd_mtp_embed's rows as the token table holds them, expanded on the device (stage_table_rows, prefill_abi.hpp).
+void stage_table_rows(Device& d, RowStaging& staging, float* target, const uint8_t* raw, size_t rows, size_t row_bytes, size_t width, int kind);
+int sd_mtp_embed_table(void* handle,const uint8_t* rows,uint64_t row_bytes,int kind,uint64_t count,void* target) {
+    try {
+        Device& d=device(handle);
+        if (!rows || !count) throw std::runtime_error("invalid MTP embeddings");
+        const size_t H=with_qwen_model(d.qwen_model,[](auto m) { return decltype(m)::hidden; });
+        float* device_rows=mtp_allocation(d,target,size_t(count)*H);
+        stage_table_rows(d,d.mtp_rows,device_rows,rows,size_t(count),size_t(row_bytes),H,kind);
+        return 0;
+    } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
 // `count` pairs: kept rows from `row`, embeddings from `offset` (see sd_mtp_keep, sd_mtp_embed).
 int sd_mtp_prompt_kept(void* handle,void* const* pointers,const int* kinds,void* rows,uint64_t row,void* embeddings,
                        uint64_t offset,uint64_t count,uint64_t position,uint64_t layer) {
