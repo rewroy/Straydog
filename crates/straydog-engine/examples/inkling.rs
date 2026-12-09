@@ -35,6 +35,7 @@ fn main() -> Result<(), String> {
     let counts_in = option("--counts").map(PathBuf::from);
     let counts_out = option("--counts-out").map(PathBuf::from);
     let dump = option("--dump").map(PathBuf::from);
+    let dspark_path = option("--dspark").map(PathBuf::from);
     let gpus: usize = option("--gpus").map_or(1, |value| value.parse().unwrap());
     let split: Option<u64> = option("--split").map(|value| value.parse().unwrap());
     let tensor_parallel = args.iter().position(|arg| arg == "--tp").map(|at| { args.remove(at); }).is_some();
@@ -297,6 +298,18 @@ fn main() -> Result<(), String> {
         }
     }
     let model = described[0].0;
+    let mut drafter = match &dspark_path {
+        Some(path) => {
+            if gpus > 1 && !tensor_parallel {
+                return Err("--dspark requires 1 GPU or --gpus 2 --tp".into());
+            }
+            let d = straydog_engine::arch::inkling2::dspark::InkDsparkDrafter::from_file(
+                &mut devices[0], engines[0], path, &header, context)?;
+            eprintln!("attached DSpark drafter {} (max {} draft tokens)", path.display(), d.max_draft());
+            Some(d)
+        }
+        None => None,
+    };
     let text = straydog_engine::text::Text::from_gguf(&header).map_err(|exc| exc.to_string())?;
     let tokens: Vec<u32> = match (&prompt, &tokens_file) {
         (_, Some(file)) => serde_json::from_slice(&std::fs::read(file).map_err(|exc| exc.to_string())?).map_err(|exc| exc.to_string())?,
@@ -323,11 +336,37 @@ fn main() -> Result<(), String> {
         if status != 0 { return Err(straydog_gpu::last_error().to_string()); }
         Ok(())
     };
+    let verify = |rows: &[u32], position: usize, out: &mut Vec<f32>| -> Result<(), String> {
+        out.resize(rows.len() * vocabulary, 0.0);
+        // SAFETY: live engines on their devices, tokens (<= 8) and logits buffer of rows.len() * vocabulary.
+        let status = unsafe {
+            if engines.len() == 1 {
+                ffi::sd_ink_verify(devices[0].handle(), engines[0], rows.as_ptr(), rows.len() as u64, position as u64, out.as_mut_ptr())
+            } else {
+                ffi::sd_ink_verify_tp(devices[0].handle(), engines[0], devices[1].handle(), engines[1], rows.as_ptr(), rows.len() as u64,
+                                      position as u64, out.as_mut_ptr())
+            }
+        };
+        if status != 0 { return Err(straydog_gpu::last_error().to_string()); }
+        Ok(())
+    };
+    let rewind = |keep: usize| -> Result<(), String> {
+        for (gpu, &eng) in devices.iter().zip(&engines) {
+            // SAFETY: live engine on its device.
+            let status = unsafe { ffi::sd_ink_rewind(gpu.handle(), eng, keep as u64) };
+            if status != 0 { return Err(straydog_gpu::last_error().to_string()); }
+        }
+        Ok(())
+    };
     let read = std::time::Instant::now();
     let chunks = tokens.len().div_ceil(max_rows);
     for (index, chunk) in tokens.chunks(max_rows).enumerate() {
         // (the last batch's logits only: the earlier ones go on without waiting)
-        forward(chunk, index * max_rows, (index + 1 == chunks).then_some(&mut logits))?;
+        let chunk_pos = index * max_rows;
+        forward(chunk, chunk_pos, (index + 1 == chunks).then_some(&mut logits))?;
+        if let Some(ds) = drafter.as_mut() {
+            ds.inject(engines[0], chunk_pos, chunk.len())?;
+        }
     }
     eprintln!("prompt read in {:.2} s", read.elapsed().as_secs_f64());
     if let Some(dump) = &dump {
@@ -342,16 +381,110 @@ fn main() -> Result<(), String> {
     let mut generated = Vec::new();
     let mut position = tokens.len();
     let mut next = order[0] as u32;
+    let argmax = |slice: &[f32]| -> u32 {
+        (0..slice.len()).max_by(|a, b| slice[*a].total_cmp(&slice[*b])).unwrap() as u32
+    };
     let decode = std::time::Instant::now();
-    for _ in 0..generate {
-        generated.push(next);
-        forward(&[next], position, Some(&mut logits))?;
-        position += 1;
-        next = (0..vocabulary).max_by(|a, b| logits[*a].total_cmp(&logits[*b])).unwrap() as u32;
+    if let Some(ds) = drafter.as_mut() {
+        let peer = (engines.len() > 1).then(|| (devices[1].handle(), engines[1]));
+        let mut vlogits = Vec::new();
+        let mut steps = 0usize;
+        let mut total_drafted = 0usize;
+        let mut total_accepted = 0usize;
+        let mut verify_ms = 0.0f64;
+        let mut rewind_ms = 0.0f64;
+        let mut inject_ms = 0.0f64;
+        let mut argmax_ms = 0.0f64;
+        while generated.len() < generate {
+            generated.push(next);
+            if generated.len() == generate {
+                break;
+            }
+            let rem = generate - generated.len();
+            let max_d = ds.max_draft().min(rem);
+            let proposal = ds.draft(engines[0], peer, next, position, max_d, None)?;
+            let drafts = proposal.map(|p| p.tokens).unwrap_or_default();
+            if drafts.is_empty() {
+                forward(&[next], position, Some(&mut logits))?;
+                ds.inject(engines[0], position, 1)?;
+                position += 1;
+                next = argmax(&logits);
+                steps += 1;
+                continue;
+            }
+            let mut fed = Vec::with_capacity(1 + drafts.len());
+            fed.push(next);
+            fed.extend_from_slice(&drafts);
+            let tv = std::time::Instant::now();
+            verify(&fed, position, &mut vlogits)?;
+            verify_ms += 1e3 * tv.elapsed().as_secs_f64();
+            let ta = std::time::Instant::now();
+            let mut accepted = 0usize;
+            let mut bonus = 0u32;
+            let mut targets = Vec::with_capacity(drafts.len() + 1);
+            for (i, &d_tok) in drafts.iter().enumerate() {
+                let row = &vlogits[i * vocabulary..(i + 1) * vocabulary];
+                let t_tok = argmax(row);
+                targets.push(t_tok);
+                if t_tok == d_tok {
+                    accepted += 1;
+                } else {
+                    bonus = t_tok;
+                    break;
+                }
+            }
+            if accepted == drafts.len() {
+                let last_row = &vlogits[drafts.len() * vocabulary..(drafts.len() + 1) * vocabulary];
+                bonus = argmax(last_row);
+                targets.push(bonus);
+            }
+            argmax_ms += 1e3 * ta.elapsed().as_secs_f64();
+            if std::env::var_os("INK_DSPARK_DEBUG").is_some() && steps < 8 {
+                eprintln!(
+                    "  step={steps} pos={position} anchor={next:?}({:?}) drafts={drafts:?}({:?}) targets={targets:?}({:?}) acc={accepted}",
+                    text.decode(&[next]).unwrap_or_default(),
+                    drafts.iter().map(|&t| text.decode(&[t]).unwrap_or_default()).collect::<Vec<_>>(),
+                    targets.iter().map(|&t| text.decode(&[t]).unwrap_or_default()).collect::<Vec<_>>(),
+                );
+            }
+            let keep = 1 + accepted;
+            let tr = std::time::Instant::now();
+            rewind(keep)?;
+            rewind_ms += 1e3 * tr.elapsed().as_secs_f64();
+            let ti = std::time::Instant::now();
+            ds.inject(engines[0], position, keep)?;
+            inject_ms += 1e3 * ti.elapsed().as_secs_f64();
+            ds.record_verified(accepted);
+            position += keep;
+            for &d_tok in &drafts[..accepted] {
+                if generated.len() < generate {
+                    generated.push(d_tok);
+                }
+            }
+            next = bonus;
+            steps += 1;
+            total_drafted += drafts.len();
+            total_accepted += accepted;
+        }
+        let seconds = decode.elapsed().as_secs_f64();
+        let (runs, widths, draft_ms) = ds.take_stats();
+        let avg_emit = generated.len() as f64 / steps.max(1) as f64;
+        let accept_pct = if total_drafted > 0 { 100.0 * total_accepted as f64 / total_drafted as f64 } else { 0.0 };
+        eprintln!("dspark: steps={steps} runs={runs} drafted={total_drafted} accepted={total_accepted} ({accept_pct:.1}%) avg_emit={avg_emit:.2} tok/step draft_ms={draft_ms:.1}ms ({:.2}ms) verify_ms={verify_ms:.1}ms ({:.2}ms) rewind_ms={rewind_ms:.1}ms inject_ms={inject_ms:.1}ms argmax_ms={argmax_ms:.1}ms hist={widths:?}",
+                  draft_ms / runs.max(1) as f64, verify_ms / steps.max(1) as f64);
+        println!("generated {} tokens in {seconds:.2} s ({:.1} tok/s): {:?}", generated.len(), generated.len() as f64 / seconds,
+                 text.decode(&generated).unwrap_or_default());
+    } else {
+        for _ in 0..generate {
+            generated.push(next);
+            forward(&[next], position, Some(&mut logits))?;
+            position += 1;
+            next = argmax(&logits);
+        }
+        let seconds = decode.elapsed().as_secs_f64();
+        println!("generated {} tokens in {seconds:.2} s ({:.1} tok/s): {:?}", generated.len(), generated.len() as f64 / seconds,
+                 text.decode(&generated).unwrap_or_default());
     }
-    let seconds = decode.elapsed().as_secs_f64();
-    println!("generated {} tokens in {seconds:.2} s ({:.1} tok/s): {:?}", generated.len(), generated.len() as f64 / seconds,
-             text.decode(&generated).unwrap_or_default());
     if let Some(file) = &counts_out {
         let mut counts = vec![0u32; layer_count * expert_count];
         // SAFETY: a live engine on its device and room for its layers' counts.
@@ -360,6 +493,11 @@ fn main() -> Result<(), String> {
         }
         std::fs::write(file, counts.iter().flat_map(|count| count.to_le_bytes()).collect::<Vec<u8>>()).map_err(|exc| exc.to_string())?;
         eprintln!("expert choices written to {}", file.display());
+    }
+    drop(drafter);
+    for (gpu, &eng) in devices.iter().zip(&engines) {
+        // SAFETY: live engine destroyed once before GPU drops.
+        unsafe { ffi::sd_ink_destroy(gpu.handle(), eng) };
     }
     Ok(())
 }

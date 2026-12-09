@@ -778,6 +778,7 @@ pub const DSPARK_DIRECTORY: &str = "dspark";
 /// shards ([`DsparkSource::pins`]). Optional: a model without the file drafts from its own text.
 #[derive(Debug, Clone)]
 pub struct DsparkSource {
+    pub model: String,
     pub asset: Asset,
     pub verity: String,
     pub repository: String,
@@ -786,14 +787,17 @@ pub struct DsparkSource {
     pub path: String,
 }
 
-const DSPARK_MANIFEST: &str = include_str!("assets_deepseek41_dspark.json");
+const DSPARK_MANIFESTS: &[&str] = &[
+    include_str!("assets_deepseek41_dspark.json"),
+    include_str!("assets_inkling2_dspark.json"),
+];
 
 impl DsparkSource {
     /// The drafter as a bundle of one shard, to open ([`crate::pinned::Pinned::open`]) from the
     /// directory it lies in.
     pub fn pins(&self) -> OnDemand {
         OnDemand {
-            model: DEEPSEEK.into(), architecture: DSPARK_ARCHITECTURE.into(), quantization: "DSpark".into(),
+            model: self.model.clone(), architecture: DSPARK_ARCHITECTURE.into(), quantization: "DSpark".into(),
             shards: vec![self.asset.clone()], verity: vec![self.verity.clone()], resources: Vec::new(), sidecars: Vec::new(),
         }
     }
@@ -805,24 +809,28 @@ pub fn dspark_source(id: Id) -> Result<Option<DsparkSource>, String> {
         return Ok(None);
     }
     let pins = on_demand(id)?;
-    let manifest: Value = serde_json::from_str(DSPARK_MANIFEST).map_err(|exc| exc.to_string())?;
-    // (the model's drafter, whatever the bundle's provider and quantization: it only proposes, and every draft is verified)
-    if manifest["architecture"] != pins.architecture.as_str() {
-        return Ok(None);
+    for raw in DSPARK_MANIFESTS {
+        let manifest: Value = serde_json::from_str(raw).map_err(|exc| exc.to_string())?;
+        // (the model's drafter, whatever the bundle's provider and quantization: it only proposes, and every draft is verified)
+        if manifest["architecture"] != pins.architecture.as_str() {
+            continue;
+        }
+        let dspark = &manifest["dspark"];
+        let incomplete = "manifest DSpark source incomplete";
+        if manifest["schema"] != 1 || dspark["kind"] != "dspark" || dspark["architecture"] != DSPARK_ARCHITECTURE {
+            return Err("unsupported Straydog DSpark manifest".into());
+        }
+        let text = |value: &Value| value.as_str().map(str::to_string).ok_or(incomplete);
+        return Ok(Some(DsparkSource {
+            model: text(&manifest["model"])?,
+            asset: asset(dspark)?,
+            verity: verity_of(dspark)?,
+            repository: text(&dspark["repository"])?,
+            revision: text(&dspark["revision"])?,
+            path: text(&dspark["source_path"])?,
+        }));
     }
-    let dspark = &manifest["dspark"];
-    let incomplete = "manifest DSpark source incomplete";
-    if manifest["schema"] != 1 || dspark["kind"] != "dspark" || dspark["architecture"] != DSPARK_ARCHITECTURE {
-        return Err("unsupported Straydog DSpark manifest".into());
-    }
-    let text = |value: &Value| value.as_str().map(str::to_string).ok_or(incomplete);
-    Ok(Some(DsparkSource {
-        asset: asset(dspark)?,
-        verity: verity_of(dspark)?,
-        repository: text(&dspark["repository"])?,
-        revision: text(&dspark["revision"])?,
-        path: text(&dspark["source_path"])?,
-    }))
+    Ok(None)
 }
 
 /// Where a model in `root` keeps its DSpark drafter file: in `root/dspark`, else in a `dspark`
@@ -1539,5 +1547,20 @@ mod tests {
         assert_eq!(dspark_in(&root, ds("UD-IQ2_XXS")).unwrap().unwrap().1, root.join("dspark").join(&source.asset.name));
         assert!(dspark_in(&root, qw("IQ2_XS")).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&family);
+    }
+
+    /// DSpark's drafter is pinned for every Inkling-2-Mini bundle and discovered in `dspark/` inside or beside the bundle directory.
+    #[test]
+    fn the_dspark_drafter_is_pinned_for_every_inkling_bundle() {
+        let ink = |quant: &'static str| Id { model: INKLING, provider: UNSLOTH, quant };
+        let source = dspark_source(ink("UD-Q4_K_XL")).unwrap().expect("a pinned Inkling DSpark");
+        assert_eq!((source.asset.sha256.len(), source.verity.len(), source.revision.len()), (64, 64, 40));
+        assert_eq!(source.asset.name.as_str(), "dspark-Inkling-2-Mini-Q8_0.gguf");
+        assert_eq!(source.asset.bytes, 503_889_952);
+        for id in bundles().into_iter().filter(|id| id.model == INKLING) {
+            assert_eq!(dspark_source(id).unwrap().unwrap().asset, source.asset, "{id}");
+        }
+        let pins = source.pins();
+        assert_eq!((pins.architecture.as_str(), pins.shards.len(), pins.verity.len(), pins.sidecars.len()), ("dflash", 1, 1, 0));
     }
 }

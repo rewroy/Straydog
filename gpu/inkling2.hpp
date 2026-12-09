@@ -44,9 +44,11 @@ constexpr size_t ink_nvfp4_block = 36;   // 4 scale bytes, 32 bytes of codes
 #if defined(__HIPCC__)
 using ink_half = _Float16;
 __device__ __forceinline__ ink_half ink_to_half(float x) { return _Float16(x); }
+__device__ __forceinline__ float ink_from_half(ink_half x) { return float(x); }
 #else
 using ink_half = __half;
 __device__ __forceinline__ ink_half ink_to_half(float x) { return __float2half(x); }
+__device__ __forceinline__ float ink_from_half(ink_half x) { return __half2float(x); }
 #endif
 // Eight FP16 values from 16 aligned bytes, as floats
 __device__ __forceinline__ void ink_load8(const ink_half* p, float out[8]) {
@@ -85,8 +87,9 @@ struct InkLayer {
     const float* msg_query; InkMatrix ctrl_down[4], ctrl_gain[4], ctrl_forget[4];
 };
 // A layer slot's state: K and V rows by position modulo `capacity` (a sliding-window layer's ring: the window and a batch), the
-// convolutions' history
-struct InkSlot { ink_half *k, *v; float* conv; size_t physical, capacity; };
+// convolutions' history, and the verify snapshot (pre-verify history + up to 8 verify inputs, for lossless rewind).
+constexpr size_t ink_max_verify_rows = 8;
+struct InkSlot { ink_half *k, *v; float* conv; float* conv_snap; size_t physical, capacity; };
 // A tile of a batch's pairs sorted by expert: its expert, its first sorted pair, how many of its 64 are there
 struct InkTile { int32_t expert, first, count; };
 struct InkEngine;
@@ -146,6 +149,22 @@ struct InkEngine {
     std::vector<std::unique_ptr<InkHostTask>> tasks;
     std::string cpu_failure;   // (a decode pass's host node's failure, thrown after the pass)
     uint32_t* counts = nullptr;   // (each layer's experts' choices since the engine was made: layers x experts, sd_ink_counts)
+    // (verify & rewind: whether any layer is partially resident, whether the current pass saves conv snapshots & all rows' logits,
+    // the rows of the last verify pass, and the device tables of all live slots' conv/snap pointers for one-launch rewind)
+    bool partial_any = false;
+    bool verify_save = false;
+    size_t last_verify_rows = 0;
+    float** rewind_convs = nullptr;
+    float** rewind_snaps = nullptr;
+    size_t rewind_slot_count = 0;
+    // (DSpark target feature taps: up to 4 target steps, BF16 [max_rows, hidden] each, allocated on sd_ink_enable_taps)
+    bool tap_enabled = false;
+    size_t tap_count = 0;
+    size_t tap_steps[4] = {0, 0, 0, 0};
+    uint16_t* taps[4] = {nullptr, nullptr, nullptr, nullptr};
+    size_t last_tap_rows = 0;
+    // (scratch for multi-row Q8_0 input pre-quantization in ink_head_linear / DSpark: 8 rows x max_cols)
+    uint32_t* q8_rows = nullptr;
     // (partial residency, a prompt pass: the staging of a layer's chosen experts not on the device, and the pass's tables pointing there)
     uint8_t *stage_up = nullptr, *stage_down = nullptr;
     const uint8_t **pass_up = nullptr, **pass_down = nullptr;
@@ -609,11 +628,17 @@ __global__ void ink_conv_par(const float* in, float* out, size_t rows, size_t ch
     if (accumulate) out[t * channels + c] += y;
     else out[t * channels + c] = y;
 }
-// The history after a batch: the last conv - 1 inputs (one thread a channel)
+// The history after a batch: the last conv - 1 inputs (one thread a channel). When `snap` is given (verify pass), saves the
+// pre-verify history and the `rows` inputs contiguously so sd_ink_rewind can restore any prefix length.
 template<int CONV>
-__global__ void ink_conv_history(const float* in, size_t rows, size_t channels, float* history) {
+__global__ void ink_conv_history(const float* in, size_t rows, size_t channels, float* history, float* snap = nullptr) {
     const size_t c = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c >= channels) return;
+    if (snap) {
+        #pragma unroll
+        for (int k = 0; k + 1 < CONV; ++k) snap[k * channels + c] = history[k * channels + c];
+        for (size_t t = 0; t < rows; ++t) snap[(CONV - 1 + t) * channels + c] = in[t * channels + c];
+    }
     #pragma unroll
     for (int k = 0; k + 1 < CONV; ++k) {
         const long long u = (long long)rows - (CONV - 1) + k;
@@ -623,14 +648,20 @@ __global__ void ink_conv_history(const float* in, size_t rows, size_t channels, 
 // A few rows' output convolution into the residual (one thread a channel, the rows in order): the input is src[row][c], or the
 // router-weighted sum of the row's expert outputs where expert_out is given; x[row][c] += the result, or = it where `replace`
 // (saving the old x into save_x where given). ink_combine, block save, convolution and residual add in one launch.
+// When `snap` is given (verify pass), saves the pre-verify history and each row's input for lossless rewind.
 template<int CONV>
 __global__ void ink_conv_residual(const float* src, const float* expert_out, const float* weights, size_t used, size_t rows,
-                                  size_t channels, const float* weight, float* history, float* x, bool replace, float* save_x = nullptr) {
+                                  size_t channels, const float* weight, float* history, float* x, bool replace, float* save_x = nullptr,
+                                  float* snap = nullptr) {
     const size_t c = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     const float scale = rsqrtf(float(CONV + 1));
     float past[CONV];
     for (int k = 0; k + 1 < CONV; ++k) past[k] = history[k * channels + c];
+    if (snap) {
+        #pragma unroll
+        for (int k = 0; k + 1 < CONV; ++k) snap[k * channels + c] = past[k];
+    }
     for (size_t t = 0; t < rows; ++t) {
         float current;
         if (expert_out) {
@@ -639,6 +670,7 @@ __global__ void ink_conv_residual(const float* src, const float* expert_out, con
         } else {
             current = src[t * channels + c];
         }
+        if (snap) snap[(CONV - 1 + t) * channels + c] = current;
         float out = weight[c * CONV + CONV - 1] * current;
         for (int k = 0; k + 1 < CONV; ++k) out += weight[c * CONV + k] * past[k];
         for (int k = 0; k + 2 < CONV; ++k) past[k] = past[k + 1];
@@ -649,6 +681,280 @@ __global__ void ink_conv_residual(const float* src, const float* expert_out, con
         else x[t * channels + c] += y;
     }
     for (int k = 0; k + 1 < CONV; ++k) history[k * channels + c] = past[k];
+}
+// Restore every active slot's four short-convolution histories from their verify snapshots to the state after `kept` tokens.
+__global__ void ink_rewind_conv(float* const* convs, const float* const* snaps, size_t n_slots,
+                                size_t kw, size_t h, size_t conv, size_t snap_rows, size_t kept) {
+    const size_t s = blockIdx.y;
+    if (s >= n_slots) return;
+    const size_t conv_rows = conv - 1;
+    const size_t channels = 2 * kw + 2 * h;
+    const size_t c = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    size_t base_h, base_s, sub_ch, local_c;
+    if (c < kw) { base_h = 0; base_s = 0; sub_ch = kw; local_c = c; }
+    else if (c < 2 * kw) { base_h = conv_rows * kw; base_s = snap_rows * kw; sub_ch = kw; local_c = c - kw; }
+    else if (c < 2 * kw + h) { base_h = conv_rows * 2 * kw; base_s = snap_rows * 2 * kw; sub_ch = h; local_c = c - 2 * kw; }
+    else { base_h = conv_rows * (2 * kw + h); base_s = snap_rows * (2 * kw + h); sub_ch = h; local_c = c - (2 * kw + h); }
+    float* dst = convs[s] + base_h;
+    const float* src = snaps[s] + base_s;
+    for (size_t k = 0; k < conv_rows; ++k) dst[k * sub_ch + local_c] = src[(kept + k) * sub_ch + local_c];
+}
+// Round-to-nearest-even F32 -> BF16 copy for DSpark target hidden-state taps.
+__global__ void ink_tap_store_bf16(const float* src, uint16_t* dst, size_t count) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const uint32_t u = __float_as_uint(src[i]);
+    dst[i] = uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+// Pre-quantize `rows` (1..8) input vectors of length `cols` (multiple of 32) into Q8_0 blocks:
+// per (row, block): 8 int32_t words (32 int8s) followed by float d (stored as 9 uint32_t = 36 bytes/block).
+__global__ void ink_q8_quantize_rows(const float* in, size_t in_stride, size_t rows, size_t cols, uint32_t* out) {
+    const size_t nb = cols / 32;
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t blk = idx / 32;
+    const uint32_t lane = uint32_t(idx & 31);
+    const size_t row = blk / nb;
+    const size_t b = blk % nb;
+    if (row >= rows) return;
+    const float v = in[row * in_stride + b * 32 + lane];
+    float amax = fabsf(v);
+    for (int off = 16; off; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+    const float d = amax / 127.0f;
+    const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+    const int q = max(-127, min(127, __float2int_rn(v * inv)));
+    const uint8_t qb = uint8_t(int8_t(q));
+    // Pack 4 lanes into 1 uint32_t via warp shuffle (lane 0,4,8,... writes)
+    const uint32_t b0 = uint32_t(qb);
+    const uint32_t b1 = uint32_t(__shfl_xor(int(b0), 1, 32)) & 0xFFu;
+    const uint32_t b2 = uint32_t(__shfl_xor(int(b0), 2, 32)) & 0xFFu;
+    const uint32_t b3 = uint32_t(__shfl_xor(int(b0), 3, 32)) & 0xFFu;
+    uint32_t* dst = out + (row * nb + b) * 9;
+    if ((lane & 3u) == 0) dst[lane >> 2] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    if (lane == 0) dst[8] = __float_as_uint(d);
+}
+// Multi-row Q8_0 GEMV (1..8 rows): reads each Q8_0 weight row ONCE for all R rows using sudot4/__dp4a.
+template<int R>
+__global__ void __launch_bounds__(256) ink_q8_gemv_rows_kernel(const uint8_t* w, size_t out_rows, size_t cols, size_t w_stride,
+                                                               const uint32_t* xq, float* out, size_t out_stride) {
+    const size_t warp = threadIdx.x >> 5;
+    const uint32_t lane = uint32_t(threadIdx.x & 31);
+    const size_t row = size_t(blockIdx.x) * 8 + warp;
+    if (row >= out_rows) return;
+    const size_t nb = cols / 32;
+    const uint8_t* wrow = w + row * w_stride;
+    float acc[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (size_t b = lane; b < nb; b += 32) {
+        const uint8_t* blk = wrow + b * 34;
+        uint16_t raw_d;
+        memcpy(&raw_d, blk, 2);
+        const float wd = __half2float(__ushort_as_half(raw_d));
+        const uint16_t* p16 = reinterpret_cast<const uint16_t*>(blk + 2);
+        int32_t wq[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            wq[k] = int32_t(uint32_t(p16[2 * k]) | (uint32_t(p16[2 * k + 1]) << 16));
+        }
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint32_t* xb = xq + (size_t(r) * nb + b) * 9;
+            int isum = 0;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) isum = gemv_dot_s8s8(wq[k], int32_t(xb[k]), isum);
+            acc[r] = fmaf(wd * __uint_as_float(xb[8]), float(isum), acc[r]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float v = acc[r];
+        for (int off = 16; off; off >>= 1) v += __shfl_xor(v, off, 32);
+        if (lane == 0) out[size_t(r) * out_stride + row] = v;
+    }
+}
+// Multi-row BF16 GEMV (1..8 rows): reads each BF16 weight row ONCE (uint4 = 8 BF16s) for all R rows.
+template<int R>
+__global__ void __launch_bounds__(256) ink_bf16_gemv_rows_kernel(const uint8_t* w, size_t out_rows, size_t cols, size_t w_stride,
+                                                                 const float* x, size_t in_stride, float* out, size_t out_stride) {
+    const size_t warp = threadIdx.x >> 5;
+    const uint32_t lane = uint32_t(threadIdx.x & 31);
+    const size_t row = size_t(blockIdx.x) * 8 + warp;
+    if (row >= out_rows) return;
+    const size_t n8 = cols >> 3;
+    const uint4* wrow = reinterpret_cast<const uint4*>(w + row * w_stride);
+    float acc[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (size_t k8 = lane; k8 < n8; k8 += 32) {
+        const uint4 raw = wrow[k8];
+        const float w0 = __uint_as_float((raw.x & 0xFFFFu) << 16);
+        const float w1 = __uint_as_float(raw.x & 0xFFFF0000u);
+        const float w2 = __uint_as_float((raw.y & 0xFFFFu) << 16);
+        const float w3 = __uint_as_float(raw.y & 0xFFFF0000u);
+        const float w4 = __uint_as_float((raw.z & 0xFFFFu) << 16);
+        const float w5 = __uint_as_float(raw.z & 0xFFFF0000u);
+        const float w6 = __uint_as_float((raw.w & 0xFFFFu) << 16);
+        const float w7 = __uint_as_float(raw.w & 0xFFFF0000u);
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float4* x4 = reinterpret_cast<const float4*>(x + size_t(r) * in_stride);
+            const float4 a = x4[2 * k8], b = x4[2 * k8 + 1];
+            float s = acc[r];
+            s = fmaf(w0, a.x, s); s = fmaf(w1, a.y, s); s = fmaf(w2, a.z, s); s = fmaf(w3, a.w, s);
+            s = fmaf(w4, b.x, s); s = fmaf(w5, b.y, s); s = fmaf(w6, b.z, s); s = fmaf(w7, b.w, s);
+            acc[r] = s;
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float v = acc[r];
+        for (int off = 16; off; off >>= 1) v += __shfl_xor(v, off, 32);
+        if (lane == 0) out[size_t(r) * out_stride + row] = v;
+    }
+}
+inline void ink_q8_gemv_rows(Device& d, const InkMatrix& w, const float* x, size_t in_stride, float* out, size_t out_stride,
+                             size_t rows, uint32_t* q8_scratch, bool prequantized = false) {
+    const size_t nb = w.cols / 32;
+    if (!prequantized) {
+        const size_t total_threads = rows * nb * 32;
+        ink_q8_quantize_rows<<<unsigned((total_threads + 255) / 256), 256, 0, d.stream>>>(x, in_stride, rows, w.cols, q8_scratch);
+    }
+    const size_t w_stride = w.stride ? w.stride : matrix_row_bytes(8, w.cols);
+    const unsigned blocks = unsigned((w.rows + 7) / 8);
+    switch (rows) {
+        case 1: ink_q8_gemv_rows_kernel<1><<<blocks, 256, 0, d.stream>>>(w.data, w.rows, w.cols, w_stride, q8_scratch, out, out_stride); break;
+        case 2: ink_q8_gemv_rows_kernel<2><<<blocks, 256, 0, d.stream>>>(w.data, w.rows, w.cols, w_stride, q8_scratch, out, out_stride); break;
+        case 3: ink_q8_gemv_rows_kernel<3><<<blocks, 256, 0, d.stream>>>(w.data, w.rows, w.cols, w_stride, q8_scratch, out, out_stride); break;
+        case 4: ink_q8_gemv_rows_kernel<4><<<blocks, 256, 0, d.stream>>>(w.data, w.rows, w.cols, w_stride, q8_scratch, out, out_stride); break;
+        case 5: ink_q8_gemv_rows_kernel<5><<<blocks, 256, 0, d.stream>>>(w.data, w.rows, w.cols, w_stride, q8_scratch, out, out_stride); break;
+        case 6: ink_q8_gemv_rows_kernel<6><<<blocks, 256, 0, d.stream>>>(w.data, w.rows, w.cols, w_stride, q8_scratch, out, out_stride); break;
+        case 7: ink_q8_gemv_rows_kernel<7><<<blocks, 256, 0, d.stream>>>(w.data, w.rows, w.cols, w_stride, q8_scratch, out, out_stride); break;
+        case 8: ink_q8_gemv_rows_kernel<8><<<blocks, 256, 0, d.stream>>>(w.data, w.rows, w.cols, w_stride, q8_scratch, out, out_stride); break;
+        default: throw std::runtime_error("ink_q8_gemv_rows: rows out of range");
+    }
+    check(hipGetLastError());
+}
+// Multi-row F32 GEMV (1..8 rows): reads each F32 weight row ONCE (float4) for all R rows.
+template<int R, int LANES>
+__global__ void __launch_bounds__(256) ink_f32_gemv_rows_kernel(const float* w, size_t out_rows, size_t cols, size_t w_stride_floats,
+                                                                const float* x, size_t in_stride, float* out, size_t out_stride) {
+    const unsigned sub_lane = threadIdx.x & (LANES - 1);
+    const size_t row = size_t(blockIdx.x) * (256 / LANES) + (threadIdx.x / LANES);
+    if (row >= out_rows) return;
+    const size_t n4 = cols >> 2;
+    const float4* w4 = reinterpret_cast<const float4*>(w + row * w_stride_floats);
+    float acc[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (size_t k4 = sub_lane; k4 < n4; k4 += LANES) {
+        const float4 wv = w4[k4];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float4 xv = reinterpret_cast<const float4*>(x + size_t(r) * in_stride)[k4];
+            acc[r] = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc[r]))));
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float v = acc[r];
+        #pragma unroll
+        for (unsigned off = LANES / 2; off; off >>= 1) v += __shfl_xor(v, off, 32);
+        if (sub_lane == 0) out[size_t(r) * out_stride + row] = v;
+    }
+}
+// Wide multi-row F32 GEMV (1..8 rows) for tall-skinny-transposed matrices (out_rows <= 64, cols >= 512: sink, k/v_dyn, ctrl_down):
+// 1 output row per block of 128 threads (4 warps), maximizing CU utilization with coalesced float4 weight reads.
+template<int R>
+__global__ void __launch_bounds__(128) ink_f32_gemv_rows_wide_kernel(const float* w, size_t out_rows, size_t cols, size_t w_stride_floats,
+                                                                     const float* x, size_t in_stride, float* out, size_t out_stride) {
+    __shared__ float sm[4][R];
+    const size_t row = blockIdx.x;
+    if (row >= out_rows) return;
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const size_t n4 = cols >> 2;
+    const float4* w4 = reinterpret_cast<const float4*>(w + row * w_stride_floats);
+    float acc[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (size_t k4 = threadIdx.x; k4 < n4; k4 += 128) {
+        const float4 wv = w4[k4];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float4 xv = reinterpret_cast<const float4*>(x + size_t(r) * in_stride)[k4];
+            acc[r] = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc[r]))));
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float v = acc[r];
+        #pragma unroll
+        for (int off = 16; off; off >>= 1) v += __shfl_xor(v, off, 32);
+        if (lane == 0) sm[warp][r] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < uint32_t(R)) {
+        const size_t r = threadIdx.x;
+        out[r * out_stride + row] = sm[0][r] + sm[1][r] + sm[2][r] + sm[3][r];
+    }
+}
+inline void ink_f32_gemv_rows(Device& d, const InkMatrix& w, const float* x, size_t in_stride, float* out, size_t out_stride, size_t rows) {
+    const float* wp = reinterpret_cast<const float*>(w.data);
+    const size_t w_stride_floats = (w.stride ? w.stride : matrix_row_bytes(0, w.cols)) / sizeof(float);
+    if (w.cols >= 512 && w.rows <= 64) {
+        const unsigned blocks = unsigned(w.rows);
+        switch (rows) {
+            case 2: ink_f32_gemv_rows_wide_kernel<2><<<blocks, 128, 0, d.stream>>>(wp, w.rows, w.cols, w_stride_floats, x, in_stride, out, out_stride); break;
+            case 3: ink_f32_gemv_rows_wide_kernel<3><<<blocks, 128, 0, d.stream>>>(wp, w.rows, w.cols, w_stride_floats, x, in_stride, out, out_stride); break;
+            case 4: ink_f32_gemv_rows_wide_kernel<4><<<blocks, 128, 0, d.stream>>>(wp, w.rows, w.cols, w_stride_floats, x, in_stride, out, out_stride); break;
+            case 5: ink_f32_gemv_rows_wide_kernel<5><<<blocks, 128, 0, d.stream>>>(wp, w.rows, w.cols, w_stride_floats, x, in_stride, out, out_stride); break;
+            case 6: ink_f32_gemv_rows_wide_kernel<6><<<blocks, 128, 0, d.stream>>>(wp, w.rows, w.cols, w_stride_floats, x, in_stride, out, out_stride); break;
+            case 7: ink_f32_gemv_rows_wide_kernel<7><<<blocks, 128, 0, d.stream>>>(wp, w.rows, w.cols, w_stride_floats, x, in_stride, out, out_stride); break;
+            case 8: ink_f32_gemv_rows_wide_kernel<8><<<blocks, 128, 0, d.stream>>>(wp, w.rows, w.cols, w_stride_floats, x, in_stride, out, out_stride); break;
+            default: throw std::runtime_error("ink_f32_gemv_rows: rows out of range");
+        }
+    } else if (w.cols <= 128) {
+        const unsigned blocks = unsigned((w.rows + 31) / 32);
+        switch (rows) {
+            case 2: ink_f32_gemv_rows_kernel<2, 8><<<blocks, 256, 0, d.stream>>>(wp, w.rows, w.cols, w_stride_floats, x, in_stride, out, out_stride); break;
+            case 3: ink_f32_gemv_rows_kernel<3, 8><<<blocks, 256, 0, d.stream>>>(wp, w.rows, w.cols, w_stride_floats, x, in_stride, out, out_stride); break;
+            case 4: ink_f32_gemv_rows_kernel<4, 8><<<blocks, 256, 0, d.stream>>>(wp, w.rows, w.cols, w_stride_floats, x, in_stride, out, out_stride); break;
+            case 5: ink_f32_gemv_rows_kernel<5, 8><<<blocks, 256, 0, d.stream>>>(wp, w.rows, w.cols, w_stride_floats, x, in_stride, out, out_stride); break;
+            case 6: ink_f32_gemv_rows_kernel<6, 8><<<blocks, 256, 0, d.stream>>>(wp, w.rows, w.cols, w_stride_floats, x, in_stride, out, out_stride); break;
+            case 7: ink_f32_gemv_rows_kernel<7, 8><<<blocks, 256, 0, d.stream>>>(wp, w.rows, w.cols, w_stride_floats, x, in_stride, out, out_stride); break;
+            case 8: ink_f32_gemv_rows_kernel<8, 8><<<blocks, 256, 0, d.stream>>>(wp, w.rows, w.cols, w_stride_floats, x, in_stride, out, out_stride); break;
+            default: throw std::runtime_error("ink_f32_gemv_rows: rows out of range");
+        }
+    } else {
+        const unsigned blocks = unsigned((w.rows + 7) / 8);
+        switch (rows) {
+            case 2: ink_f32_gemv_rows_kernel<2, 32><<<blocks, 256, 0, d.stream>>>(wp, w.rows, w.cols, w_stride_floats, x, in_stride, out, out_stride); break;
+            case 3: ink_f32_gemv_rows_kernel<3, 32><<<blocks, 256, 0, d.stream>>>(wp, w.rows, w.cols, w_stride_floats, x, in_stride, out, out_stride); break;
+            case 4: ink_f32_gemv_rows_kernel<4, 32><<<blocks, 256, 0, d.stream>>>(wp, w.rows, w.cols, w_stride_floats, x, in_stride, out, out_stride); break;
+            case 5: ink_f32_gemv_rows_kernel<5, 32><<<blocks, 256, 0, d.stream>>>(wp, w.rows, w.cols, w_stride_floats, x, in_stride, out, out_stride); break;
+            case 6: ink_f32_gemv_rows_kernel<6, 32><<<blocks, 256, 0, d.stream>>>(wp, w.rows, w.cols, w_stride_floats, x, in_stride, out, out_stride); break;
+            case 7: ink_f32_gemv_rows_kernel<7, 32><<<blocks, 256, 0, d.stream>>>(wp, w.rows, w.cols, w_stride_floats, x, in_stride, out, out_stride); break;
+            case 8: ink_f32_gemv_rows_kernel<8, 32><<<blocks, 256, 0, d.stream>>>(wp, w.rows, w.cols, w_stride_floats, x, in_stride, out, out_stride); break;
+            default: throw std::runtime_error("ink_f32_gemv_rows: rows out of range");
+        }
+    }
+    check(hipGetLastError());
+}
+inline void ink_bf16_gemv_rows(Device& d, const InkMatrix& w, const float* x, size_t in_stride, float* out, size_t out_stride, size_t rows) {
+    const size_t w_stride = w.stride ? w.stride : matrix_row_bytes(30, w.cols);
+    const unsigned blocks = unsigned((w.rows + 7) / 8);
+    switch (rows) {
+        case 1: ink_bf16_gemv_rows_kernel<1><<<blocks, 256, 0, d.stream>>>(w.data, w.rows, w.cols, w_stride, x, in_stride, out, out_stride); break;
+        case 2: ink_bf16_gemv_rows_kernel<2><<<blocks, 256, 0, d.stream>>>(w.data, w.rows, w.cols, w_stride, x, in_stride, out, out_stride); break;
+        case 3: ink_bf16_gemv_rows_kernel<3><<<blocks, 256, 0, d.stream>>>(w.data, w.rows, w.cols, w_stride, x, in_stride, out, out_stride); break;
+        case 4: ink_bf16_gemv_rows_kernel<4><<<blocks, 256, 0, d.stream>>>(w.data, w.rows, w.cols, w_stride, x, in_stride, out, out_stride); break;
+        case 5: ink_bf16_gemv_rows_kernel<5><<<blocks, 256, 0, d.stream>>>(w.data, w.rows, w.cols, w_stride, x, in_stride, out, out_stride); break;
+        case 6: ink_bf16_gemv_rows_kernel<6><<<blocks, 256, 0, d.stream>>>(w.data, w.rows, w.cols, w_stride, x, in_stride, out, out_stride); break;
+        case 7: ink_bf16_gemv_rows_kernel<7><<<blocks, 256, 0, d.stream>>>(w.data, w.rows, w.cols, w_stride, x, in_stride, out, out_stride); break;
+        case 8: ink_bf16_gemv_rows_kernel<8><<<blocks, 256, 0, d.stream>>>(w.data, w.rows, w.cols, w_stride, x, in_stride, out, out_stride); break;
+        default: throw std::runtime_error("ink_bf16_gemv_rows: rows out of range");
+    }
+    check(hipGetLastError());
 }
 #if defined(__HIPCC__)
 // Fused TP MoE combine + P2P all-reduce + output convolution + residual add (one block of 1024 threads, rows == 1, count <= link_single_floats).
@@ -1790,6 +2096,206 @@ __global__ void __launch_bounds__(256) ink_experts_q8_preq(const uint8_t* const*
     #pragma unroll
     for (unsigned off = LANES / 2; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
     if (sub_lane == 0 && row < rows) out[pair * rows + row] = sum * (scale ? scale[e] : 1.0f);
+}
+// Grouped multi-row (rows <= 8) fused gate+up+SITU+Q8-quantize for NVFP4 (40) & Q8_0 (8) on HIP/RDNA4:
+// Reads each active expert's weights ONCE for all tokens (1..8) selecting it, with zero input LDS staging,
+// and quantizes the 32-channel SITU outputs directly into q8_act in parallel across warps.
+template<int kind>
+__global__ void __launch_bounds__(256) ink_experts_grouped_situ_sdot4(
+    const uint8_t* const* experts, size_t ffn, size_t cols, size_t row_bytes, const float* scale,
+    const int32_t* starts, const int32_t* order, size_t used, const uint32_t* q8_in,
+    float beta, float linear_beta, uint32_t* q8_act, size_t ffn_full, size_t gate_row0) {
+    const size_t e = blockIdx.y;
+    const int32_t begin = starts[e], end = starts[e + 1];
+    const int32_t cnt = end - begin;
+    if (cnt <= 0) return;
+    __shared__ int32_t s_tok[8];
+    __shared__ float act_grp[8][32];
+    if (threadIdx.x < uint32_t(cnt)) s_tok[threadIdx.x] = int32_t(size_t(order[begin + int32_t(threadIdx.x)]) / used);
+    __syncthreads();
+    const uint8_t* base = experts[e];
+    const unsigned sub_lane = threadIdx.x & 7;
+    const unsigned local_r = threadIdx.x >> 3;
+    const size_t c = size_t(blockIdx.x) * 32 + local_r;
+    const size_t nb = cols >> 5;
+    float g[8], u[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) { g[t] = 0.0f; u[t] = 0.0f; }
+    if (base && c < ffn) {
+        const uint8_t* wg = base + (gate_row0 + c) * row_bytes;
+        const uint8_t* wu = base + (ffn_full + gate_row0 + c) * row_bytes;
+        if constexpr (kind == 40) {
+            const size_t subs = cols >> 4;
+            for (size_t sub = sub_lane; sub < subs; sub += 8) {
+                const size_t blk_off = (sub >> 2) * ink_nvfp4_block, s = sub & 3;
+                const uint8_t* bg = wg + blk_off;
+                const uint8_t* bu = wu + blk_off;
+                const uint32_t* cpg = reinterpret_cast<const uint32_t*>(bg + 4 + s * 8);
+                const uint32_t* cpu = reinterpret_cast<const uint32_t*>(bu + 4 + s * 8);
+                const uint32_t cg0 = cpg[0], cg1 = cpg[1], cu0 = cpu[0], cu1 = cpu[1];
+                const uint32_t wg0 = ink_e2m1_s8x4(cg0), wg1 = ink_e2m1_s8x4(cg0 >> 4);
+                const uint32_t wg2 = ink_e2m1_s8x4(cg1), wg3 = ink_e2m1_s8x4(cg1 >> 4);
+                const uint32_t wu0 = ink_e2m1_s8x4(cu0), wu1 = ink_e2m1_s8x4(cu0 >> 4);
+                const uint32_t wu2 = ink_e2m1_s8x4(cu1), wu3 = ink_e2m1_s8x4(cu1 >> 4);
+                const float sg = ink_ue4m3(bg[s]), su = ink_ue4m3(bu[s]);
+                const size_t b = sub >> 1, half_off = (sub & 1) << 2;
+                for (int t = 0; t < cnt; ++t) {
+                    const uint32_t* xb = q8_in + (size_t(s_tok[t]) * nb + b) * 9;
+                    const uint32_t x0 = xb[half_off + 0], x1 = xb[half_off + 1];
+                    const uint32_t x2 = xb[half_off + 2], x3 = xb[half_off + 3];
+                    const float xd = __uint_as_float(xb[8]);
+                    int ig = gemv_dot_s8s8(wg0, x0, 0);
+                    ig = gemv_dot_s8s8(wg1, x2, ig);
+                    ig = gemv_dot_s8s8(wg2, x1, ig);
+                    ig = gemv_dot_s8s8(wg3, x3, ig);
+                    int iu = gemv_dot_s8s8(wu0, x0, 0);
+                    iu = gemv_dot_s8s8(wu1, x2, iu);
+                    iu = gemv_dot_s8s8(wu2, x1, iu);
+                    iu = gemv_dot_s8s8(wu3, x3, iu);
+                    g[t] = fmaf(float(ig), sg * xd, g[t]);
+                    u[t] = fmaf(float(iu), su * xd, u[t]);
+                }
+            }
+        } else {
+            for (size_t b = sub_lane; b < nb; b += 8) {
+                const uint8_t* bg = wg + b * 34;
+                const uint8_t* bu = wu + b * 34;
+                const float dg = half_at(bg), du = half_at(bu);
+                const uint16_t* pg = reinterpret_cast<const uint16_t*>(bg + 2);
+                const uint16_t* pu = reinterpret_cast<const uint16_t*>(bu + 2);
+                int32_t wqg[8], wqu[8];
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    wqg[k] = int32_t(uint32_t(pg[2 * k]) | (uint32_t(pg[2 * k + 1]) << 16));
+                    wqu[k] = int32_t(uint32_t(pu[2 * k]) | (uint32_t(pu[2 * k + 1]) << 16));
+                }
+                for (int t = 0; t < cnt; ++t) {
+                    const uint32_t* xb = q8_in + (size_t(s_tok[t]) * nb + b) * 9;
+                    int ig = 0, iu = 0;
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        const int32_t xv = int32_t(xb[k]);
+                        ig = gemv_dot_s8s8(wqg[k], xv, ig);
+                        iu = gemv_dot_s8s8(wqu[k], xv, iu);
+                    }
+                    const float xd = __uint_as_float(xb[8]);
+                    g[t] = fmaf(dg * xd, float(ig), g[t]);
+                    u[t] = fmaf(du * xd, float(iu), u[t]);
+                }
+            }
+        }
+    }
+    const float factor = scale ? scale[e] : 1.0f;
+    for (int t = 0; t < cnt; ++t) {
+        float gv = g[t], uv = u[t];
+        #pragma unroll
+        for (unsigned off = 4; off; off >>= 1) {
+            gv += __shfl_xor(gv, off, 32);
+            uv += __shfl_xor(uv, off, 32);
+        }
+        if (sub_lane == 0) {
+            float val = 0.0f;
+            if (base && c < ffn) {
+                gv *= factor;
+                uv *= factor;
+                const float a = beta * tanhf(gv / beta) / (1.0f + expf(-gv));
+                val = a * (linear_beta > 0.0f ? linear_beta * tanhf(uv / linear_beta) : uv);
+            }
+            act_grp[t][local_r] = val;
+        }
+    }
+    __syncthreads();
+    const int warp = int(threadIdx.x >> 5);
+    const uint32_t lane = uint32_t(threadIdx.x & 31);
+    if (warp < cnt) {
+        const float v = act_grp[warp][lane];
+        float amax = fabsf(v);
+        #pragma unroll
+        for (int off = 16; off; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+        const float d = amax / 127.0f;
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        const int q = max(-127, min(127, __float2int_rn(v * inv)));
+        const uint32_t b0 = uint32_t(uint8_t(int8_t(q)));
+        const uint32_t b1 = uint32_t(__shfl_xor(int(b0), 1, 32)) & 0xFFu;
+        const uint32_t b2 = uint32_t(__shfl_xor(int(b0), 2, 32)) & 0xFFu;
+        const uint32_t b3 = uint32_t(__shfl_xor(int(b0), 3, 32)) & 0xFFu;
+        const size_t nb_ffn = ffn >> 5;
+        const size_t sorted_pair = size_t(begin + warp);
+        uint32_t* dst = q8_act + (sorted_pair * nb_ffn + size_t(blockIdx.x)) * 9;
+        if ((lane & 3u) == 0) dst[lane >> 2] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        if (lane == 0) dst[8] = __float_as_uint(d);
+    }
+}
+// Grouped multi-row (rows <= 8) down projection for NVFP4 (40) & Q8_0 (8) on HIP/RDNA4:
+// Reads each active expert's down weights ONCE for all tokens (1..8) selecting it, writing unsorted expert_out directly.
+template<int kind>
+__global__ void __launch_bounds__(256) ink_experts_grouped_down_sdot4(
+    const uint8_t* const* experts, size_t rows, size_t cols, size_t row_bytes, const float* scale,
+    const int32_t* starts, const int32_t* order, const uint32_t* q8_act, float* out) {
+    const size_t e = blockIdx.y;
+    const int32_t begin = starts[e], end = starts[e + 1];
+    const int32_t cnt = end - begin;
+    if (cnt <= 0) return;
+    __shared__ int32_t s_ord[8];
+    if (threadIdx.x < uint32_t(cnt)) s_ord[threadIdx.x] = order[begin + int32_t(threadIdx.x)];
+    __syncthreads();
+    const uint8_t* base = experts[e];
+    const unsigned sub_lane = threadIdx.x & 7;
+    const size_t row = size_t(blockIdx.x) * 32 + (threadIdx.x >> 3);
+    const size_t nb = cols >> 5;
+    float acc[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+    if (base && row < rows) {
+        const uint8_t* w = base + row * row_bytes;
+        if constexpr (kind == 40) {
+            const size_t subs = cols >> 4;
+            for (size_t sub = sub_lane; sub < subs; sub += 8) {
+                const uint8_t* b = w + (sub >> 2) * ink_nvfp4_block;
+                const size_t s = sub & 3;
+                const uint32_t* cp = reinterpret_cast<const uint32_t*>(b + 4 + s * 8);
+                const uint32_t c0 = cp[0], c1 = cp[1];
+                const uint32_t w0 = ink_e2m1_s8x4(c0), w1 = ink_e2m1_s8x4(c0 >> 4);
+                const uint32_t w2 = ink_e2m1_s8x4(c1), w3 = ink_e2m1_s8x4(c1 >> 4);
+                const float sw = ink_ue4m3(b[s]);
+                const size_t blk = sub >> 1, half_off = (sub & 1) << 2;
+                for (int t = 0; t < cnt; ++t) {
+                    const uint32_t* xb = q8_act + (size_t(begin + t) * nb + blk) * 9;
+                    const uint32_t x0 = xb[half_off + 0], x1 = xb[half_off + 1];
+                    const uint32_t x2 = xb[half_off + 2], x3 = xb[half_off + 3];
+                    const float xd = __uint_as_float(xb[8]);
+                    int isum = gemv_dot_s8s8(w0, x0, 0);
+                    isum = gemv_dot_s8s8(w1, x2, isum);
+                    isum = gemv_dot_s8s8(w2, x1, isum);
+                    isum = gemv_dot_s8s8(w3, x3, isum);
+                    acc[t] = fmaf(float(isum), sw * xd, acc[t]);
+                }
+            }
+        } else {
+            for (size_t b = sub_lane; b < nb; b += 8) {
+                const uint8_t* blk = w + b * 34;
+                const float dw = half_at(blk);
+                const uint16_t* p16 = reinterpret_cast<const uint16_t*>(blk + 2);
+                int32_t wq[8];
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) wq[k] = int32_t(uint32_t(p16[2 * k]) | (uint32_t(p16[2 * k + 1]) << 16));
+                for (int t = 0; t < cnt; ++t) {
+                    const uint32_t* xb = q8_act + (size_t(begin + t) * nb + b) * 9;
+                    int isum = 0;
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) isum = gemv_dot_s8s8(wq[k], int32_t(xb[k]), isum);
+                    acc[t] = fmaf(dw * __uint_as_float(xb[8]), float(isum), acc[t]);
+                }
+            }
+        }
+    }
+    const float factor = scale ? scale[e] : 1.0f;
+    for (int t = 0; t < cnt; ++t) {
+        float v = acc[t];
+        #pragma unroll
+        for (unsigned off = 4; off; off >>= 1) v += __shfl_xor(v, off, 32);
+        if (sub_lane == 0 && row < rows) out[size_t(s_ord[t]) * rows + row] = base ? v * factor : 0.0f;
+    }
 }
 #endif
 __device__ __forceinline__ float ink_nvfp4_dot8(const uint8_t* w, size_t cols, const float4* xs4, unsigned sub_lane) {
@@ -2962,11 +3468,11 @@ inline void ink_sum(Device& d, float* data, size_t count) {
 }
 // A batch's convolution of `in` into `out` (= or +=), then the history (conv 4: in parallel over rows)
 inline void ink_conv_batch(Device& d, const float* in, float* out, size_t rows, size_t channels, const float* weight, size_t conv,
-                           const float* dyn, size_t heads, float* history, bool accumulate) {
+                           const float* dyn, size_t heads, float* history, bool accumulate, float* snap = nullptr) {
     if (conv != 4) throw std::runtime_error("Inkling: a batch's convolution of width other than 4");
     ink_conv_par<4><<<dim3(unsigned((channels + 255) / 256), unsigned(rows)), 256, 0, d.stream>>>(in, out, rows, channels, weight, dyn, heads,
                                                                                                history, accumulate);
-    ink_conv_history<4><<<unsigned((channels + 255) / 256), 256, 0, d.stream>>>(in, rows, channels, history);
+    ink_conv_history<4><<<unsigned((channels + 255) / 256), 256, 0, d.stream>>>(in, rows, channels, history, snap);
     check(hipGetLastError());
 }
 inline unsigned ink_blocks(size_t count, size_t threads = 256) { return unsigned((count + threads - 1) / threads); }
@@ -3019,10 +3525,34 @@ inline void ink_linear(Device& d, const InkMatrix& m, const float* in, size_t in
         }
         return;
     }
+    if (rows >= 2 && rows <= 8 && m.kind == 0 && (m.cols & 3) == 0 && (in_stride & 3) == 0) {
+        const size_t w_stride = m.stride ? m.stride : matrix_row_bytes(0, m.cols);
+        if ((w_stride & 15) == 0 && (reinterpret_cast<uintptr_t>(m.data) & 15) == 0 && (reinterpret_cast<uintptr_t>(in) & 15) == 0) {
+            ink_f32_gemv_rows(d, m, in, in_stride, out, out_stride, rows);
+            return;
+        }
+    }
     for (size_t first = 0; first < rows; first += 8) {
         const size_t count = std::min<size_t>(8, rows - first);
         gemv(d, &matrix, 1, in + first * in_stride, out + first * out_stride, count, count > 1 ? in_stride : 0, count > 1 ? out_stride : 0);
     }
+}
+// Single-weight-read multi-row projection for 2..8 rows (verify head & DSpark head) on Q8_0 / BF16, falling back to ink_linear.
+inline void ink_head_linear(Device& d, const InkMatrix& w, const float* x, size_t in_stride, float* out, size_t out_stride,
+                            size_t rows, uint32_t* q8_scratch) {
+    if (rows >= 2 && rows <= 8) {
+        if (w.kind == 8 && (w.cols % 32) == 0 && q8_scratch) {
+            ink_q8_gemv_rows(d, w, x, in_stride, out, out_stride, rows, q8_scratch, false);
+            return;
+        }
+        const size_t w_stride = w.stride ? w.stride : matrix_row_bytes(w.kind, w.cols);
+        if (w.kind == 30 && (w.cols % 8) == 0 && (in_stride % 4) == 0 && (w_stride % 16) == 0 &&
+            (reinterpret_cast<uintptr_t>(w.data) & 15) == 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0) {
+            ink_bf16_gemv_rows(d, w, x, in_stride, out, out_stride, rows);
+            return;
+        }
+    }
+    ink_linear(d, w, x, in_stride, out, out_stride, rows);
 }
 inline void ink_norm(Device& d, const float* in, size_t in_stride, const float* weight, float eps, float* out, size_t out_stride,
                      size_t rows, size_t width, size_t segments = 1) {
@@ -3222,7 +3752,8 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
     // the convolutions of K and V (state channels 0 and KW); q, k clipped; v normed; r clipped; q and r of a full-attention layer scaled
     // by the log of the position; K and V stored
     const float* taus = L.swa ? nullptr : m.taus;
-    if (rows == 1 && D == 128 && m.rel <= 128) {
+    const size_t snap_rows = (m.conv - 1) + ink_max_verify_rows;
+    if (rows == 1 && !m.verify_save && D == 128 && m.rel <= 128) {
         ink_attn_post<<<unsigned(NH + NKV), 128, 0, d.stream>>>(m.q, m.k, m.v, m.r, L.swa ? nullptr : m.dyn_k, L.swa ? nullptr : m.dyn_v,
                                                                 L.k_conv, L.v_conv, slot.conv, m.conv, NH, NKV, m.rel, L.q_clip, L.rel_clip,
                                                                 m.qk_clip, m.rel_clip, taus, m.eps, slot.k, slot.v, position, m.at,
@@ -3232,8 +3763,10 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
         // (K and V through their convolutions into scratch rows, in parallel over the rows)
         float* kc = m.o;
         float* vc = m.o + rows * KW;
-        ink_conv_batch(d, m.k, kc, rows, KW, L.k_conv, m.conv, L.swa ? nullptr : m.dyn_k, NKV, slot.conv, false);
-        ink_conv_batch(d, m.v, vc, rows, KW, L.v_conv, m.conv, L.swa ? nullptr : m.dyn_v, NKV, slot.conv + (m.conv - 1) * KW, false);
+        float* k_snap = m.verify_save ? slot.conv_snap : nullptr;
+        float* v_snap = m.verify_save ? (slot.conv_snap + snap_rows * KW) : nullptr;
+        ink_conv_batch(d, m.k, kc, rows, KW, L.k_conv, m.conv, L.swa ? nullptr : m.dyn_k, NKV, slot.conv, false, k_snap);
+        ink_conv_batch(d, m.v, vc, rows, KW, L.v_conv, m.conv, L.swa ? nullptr : m.dyn_v, NKV, slot.conv + (m.conv - 1) * KW, false, v_snap);
         ink_clip<<<unsigned(rows * NH), 128, 0, d.stream>>>(m.q, D, NH, L.q_clip, m.qk_clip, taus);
         ink_clip<<<unsigned(rows * NKV), 128, 0, d.stream>>>(kc, D, NKV, nullptr, m.qk_clip, nullptr);
         ink_norm(d, vc, D, nullptr, m.eps, vc, D, rows * NKV, D);
@@ -3308,8 +3841,9 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
             save_x = take();
             blocks.push_back(save_x);
         }
+        float* attn_snap = m.verify_save ? (slot.conv_snap + snap_rows * 2 * KW) : nullptr;
         ink_conv_residual<4><<<ink_blocks(H), 256, 0, d.stream>>>(m.o, nullptr, nullptr, 0, rows, H, L.attn_post_conv,
-                                                                  slot.conv + conv_rows * 2 * KW, m.x, ip % m.block == 0, save_x);
+                                                                  slot.conv + conv_rows * 2 * KW, m.x, ip % m.block == 0, save_x, attn_snap);
         check(hipGetLastError());
     } else {
         // (the block's residual: the first layer of a block starts a new stream, the earlier one joining the mixed blocks)
@@ -3357,8 +3891,11 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
     check(hipGetLastError());
     const size_t pairs = rows * m.used, F = m.ffn;
     const dim3 up_grid(unsigned((2 * F + 7) / 8), unsigned(pairs)), down_grid(unsigned((H + 7) / 8), unsigned(pairs));
-    // (a batch's pairs grouped by their experts: each expert's rows read once for all of them)
-    const bool grouped = pairs >= 32;
+    // (a batch's pairs grouped by their experts: each expert's rows read once for all of them.
+    // On small verify batches (rows <= 8), non-NVFP4/Q8/BF16 quants (IQ/Q2_0) are much faster on the fused INT8 __dp4a kernels.)
+    const bool wmma_experts = (L.expert_kind == 40 || L.expert_kind == 8 || L.expert_kind == 30) &&
+                              (L.down_kind == 40 || L.down_kind == 8 || L.down_kind == 30);
+    const bool grouped = pairs >= 32 && (rows > 8 || wmma_experts);
     if (grouped) {
         ink_sort_pairs<<<1, 256, 0, d.stream>>>(m.selected, pairs, m.experts, m.starts, m.order);
         check(hipGetLastError());
@@ -3545,6 +4082,33 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
         check(hipGetLastError());
     } else
 #endif
+#if defined(__HIPCC__)
+    if (grouped && rows <= ink_max_verify_rows && d.rdna4 &&
+        (L.expert_kind == 40 || L.expert_kind == 8) && (L.down_kind == 40 || L.down_kind == 8) &&
+        L.on_device.empty() && H % 64 == 0 && F % 64 == 0) {
+        const size_t total_q8_threads = rows * (H >> 5) * 32;
+        ink_q8_quantize_rows<<<unsigned((total_q8_threads + 255) / 256), 256, 0, d.stream>>>(m.ffn_in, H, rows, H, m.q8_rows);
+        const size_t up_bytes = ink_row_bytes(L.expert_kind, H);
+        const size_t down_bytes = L.down_stride ? L.down_stride : ink_row_bytes(L.down_kind, F);
+        const dim3 situ_grid(unsigned((F + 31) / 32), unsigned(m.experts));
+        if (L.expert_kind == 40)
+            ink_experts_grouped_situ_sdot4<40><<<situ_grid, 256, 0, d.stream>>>(
+                up_tab, F, H, up_bytes, L.gate_up_scale, m.starts, m.order, m.used, m.q8_rows,
+                m.situ_beta, m.situ_linear_beta, m.q8_act, m.ffn_full, m.gate_row0);
+        else
+            ink_experts_grouped_situ_sdot4<8><<<situ_grid, 256, 0, d.stream>>>(
+                up_tab, F, H, up_bytes, L.gate_up_scale, m.starts, m.order, m.used, m.q8_rows,
+                m.situ_beta, m.situ_linear_beta, m.q8_act, m.ffn_full, m.gate_row0);
+        const dim3 down_grid_g(unsigned((H + 31) / 32), unsigned(m.experts));
+        if (L.down_kind == 40)
+            ink_experts_grouped_down_sdot4<40><<<down_grid_g, 256, 0, d.stream>>>(
+                down_tab, H, F, down_bytes, L.down_scale, m.starts, m.order, m.q8_act, m.expert_out);
+        else
+            ink_experts_grouped_down_sdot4<8><<<down_grid_g, 256, 0, d.stream>>>(
+                down_tab, H, F, down_bytes, L.down_scale, m.starts, m.order, m.q8_act, m.expert_out);
+        check(hipGetLastError());
+    } else
+#endif
     if (grouped && d.rdna4 && wmma_kind(L.expert_kind) && wmma_kind(L.down_kind) && L.on_device.empty()) {
         const unsigned tiles = unsigned(pairs / 64 + m.experts);
         ink_tiles<<<1, 1, 0, d.stream>>>(m.starts, m.experts, m.tiles, m.tile_count);
@@ -3675,7 +4239,7 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
     if (few && m.tps > 1) {
         // (a tensor-parallel part: its experts' share combined, summed with its pair's, then the convolution into the residual)
 #if defined(__HIPCC__)
-        if (rows == 1 && H <= link_single_floats && d.sums.peer) {
+        if (rows == 1 && !m.verify_save && H <= link_single_floats && d.sums.peer) {
             SumLink& link = d.sums;
             ink_combine_link_conv<4><<<1, 1024, 0, d.stream>>>(
                 m.expert_out, m.weights, m.used, H, link.state, link.peer_flag, link.peer_inbox, link.inbox, link.capacity,
@@ -3684,15 +4248,17 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
         } else
 #endif
         {
+            float* ffn_snap = m.verify_save ? (slot.conv_snap + snap_rows * (2 * KW + H)) : nullptr;
             ink_combine_wide<<<dim3(unsigned((H + 255) / 256), unsigned(rows)), 256, 0, d.stream>>>(m.expert_out, m.weights, m.used, H, m.moe);
             ink_sum(d, m.moe, rows * H);
             ink_conv_residual<4><<<ink_blocks(H), 256, 0, d.stream>>>(m.moe, nullptr, nullptr, 0, rows, H, L.ffn_post_conv,
-                                                                      slot.conv + conv_rows * (2 * KW + H), m.x, false);
+                                                                      slot.conv + conv_rows * (2 * KW + H), m.x, false, nullptr, ffn_snap);
             check(hipGetLastError());
         }
     } else if (few) {
+        float* ffn_snap = m.verify_save ? (slot.conv_snap + snap_rows * (2 * KW + H)) : nullptr;
         ink_conv_residual<4><<<ink_blocks(H), 256, 0, d.stream>>>(nullptr, m.expert_out, m.weights, m.used, rows, H, L.ffn_post_conv,
-                                                                  slot.conv + conv_rows * (2 * KW + H), m.x, false);
+                                                                  slot.conv + conv_rows * (2 * KW + H), m.x, false, nullptr, ffn_snap);
         check(hipGetLastError());
     } else {
         ink_combine<<<unsigned(rows), 256, 0, d.stream>>>(m.expert_out, m.weights, m.used, H, m.moe);
@@ -3706,21 +4272,30 @@ inline size_t ink_pass(Device& d, InkEngine& m, size_t rows, size_t position, in
 // device). Returns how many pool buffers the pass has taken.
 inline size_t ink_part(Device& d, InkEngine& m, const uint32_t* tokens, size_t rows, size_t position, int set) {
     if (!rows || rows > m.max_rows || position + rows > m.context) throw std::runtime_error("Inkling pass out of range");
+    if (m.verify_save && rows > ink_max_verify_rows) throw std::runtime_error("Inkling verify rows out of range");
     if (m.step_begin == 0) upload(d, m.tokens, tokens, rows * 4);
     size_t taken = 0;
-    if (rows == 1 && d.graph_capture) {
+    const bool capture_decode = rows == 1 && !m.verify_save && d.graph_capture;
+    const bool capture_verify = m.verify_save && rows <= ink_max_verify_rows && !m.partial_any && d.graph_capture;
+    if (capture_decode || capture_verify) {
         const uint64_t at = position;
         upload(d, m.position, &at, 8);
         m.at = m.position;
         void* const dependencies[] = {&m};
+        const char* tag = capture_verify ? "inkling verify" : "inkling decode";
+        const size_t variant = capture_verify
+            ? ((rows - 1) + 8 * (size_t(set) + 2 * ink_key_bucket(position)) + 512 * size_t(m.tap_enabled))
+            : (size_t(set) + 2 * ink_key_bucket(position) + 64 * size_t(m.tap_enabled));
         try {
-            run_graph(d, "inkling decode", dependencies, 1, size_t(set) + 2 * ink_key_bucket(position),
-                      [&]() { taken = ink_pass(d, m, 1, position, set); });
+            run_graph(d, tag, dependencies, 1, variant,
+                      [&]() { taken = ink_pass(d, m, rows, position, set); });
         } catch (...) { m.at = nullptr; throw; }
         m.at = nullptr;
     } else {
         taken = ink_pass(d, m, rows, position, set);
     }
+    m.last_tap_rows = rows;
+    if (m.verify_save) m.last_verify_rows = rows;
     // (a replayed graph runs no host code: the count of the last pass that did, the same for every pass of this part)
     if (taken) m.sent_pool = taken;
     return m.sent_pool;
@@ -3833,9 +4408,22 @@ inline size_t ink_pass(Device& d, InkEngine& m, size_t rows, size_t position, in
     size_t next = 0;
     auto take = [&]() { if (next >= pool.size()) throw std::runtime_error("Inkling: block pool exhausted"); return pool[next++]; };
     std::vector<float*> blocks;
+    auto maybe_tap = [&](size_t s, const float* vec) {
+        if (!m.tap_enabled) return;
+        for (size_t ti = 0; ti < m.tap_count; ++ti) {
+            if (m.tap_steps[ti] == s) {
+                const size_t cnt = rows * H;
+                ink_tap_store_bf16<<<ink_blocks(cnt), 256, 0, d.stream>>>(vec, m.taps[ti], cnt);
+                check(hipGetLastError());
+            }
+        }
+    };
     // (a step before this part: its block noted, nothing run)
     auto layer = [&](size_t step, size_t ip, const float* messages, bool attn_pre_mixed = false) {
-        if (live(step)) ink_layer(d, m, ink_step_slot(m, step), ip, rows, position, blocks, messages, take, attn_pre_mixed);
+        if (live(step)) {
+            maybe_tap(step, m.x);
+            ink_layer(d, m, ink_step_slot(m, step), ip, rows, position, blocks, messages, take, attn_pre_mixed);
+        }
         else if (ip % m.block == 0) blocks.push_back(take());
     };
     const size_t start = m.loop_start, end = m.loop_end;
@@ -3887,12 +4475,21 @@ inline size_t ink_pass(Device& d, InkEngine& m, size_t rows, size_t position, in
     }
     for (size_t il = end; il < m.layers && step < last; ++il, ++step) layer(step, il, nullptr);
     if (last < total) return next;
-    // the output: the mix of the blocks and the last row, normed, the head, the soft cap
+    // the output: the mix of the blocks and the row(s), normed, the head, the soft cap
     ink_mix_rows(d, m, blocks, m.x, m.output_res_query, 1, rows, m.ffn_in);
-    const float* last_row = m.ffn_in + (rows - 1) * H;
-    ink_norm(d, last_row, H, m.output_norm, m.eps, m.moe, H, 1, H);
-    ink_linear(d, m.head, m.moe, H, m.logits, m.vocab, 1);
-    ink_softcap<<<ink_blocks(m.vocab), 256, 0, d.stream>>>(m.logits, m.vocab, m.softcap);
+    if (m.tap_enabled || m.verify_save) {
+        ink_norm(d, m.ffn_in, H, m.output_norm, m.eps, m.moe, H, rows, H);
+        maybe_tap(total, m.moe);
+        const size_t logit_rows = m.verify_save ? rows : 1;
+        const float* head_in = m.verify_save ? m.moe : (m.moe + (rows - 1) * H);
+        ink_head_linear(d, m.head, head_in, H, m.logits, m.vocab, logit_rows, m.q8_rows);
+        ink_softcap<<<ink_blocks(logit_rows * m.vocab), 256, 0, d.stream>>>(m.logits, logit_rows * m.vocab, m.softcap);
+    } else {
+        const float* last_row = m.ffn_in + (rows - 1) * H;
+        ink_norm(d, last_row, H, m.output_norm, m.eps, m.moe, H, 1, H);
+        ink_linear(d, m.head, m.moe, H, m.logits, m.vocab, 1);
+        ink_softcap<<<ink_blocks(m.vocab), 256, 0, d.stream>>>(m.logits, m.vocab, m.softcap);
+    }
     check(hipGetLastError());
     return next;
 }
@@ -4062,19 +4659,32 @@ int sd_ink_create_tp(void* handle, const sd_ink_model* model, uint64_t context, 
         // (the slots of this part's steps hold state here)
         std::vector<bool> mine(slots, false);
         for (size_t step = m->step_begin; step < m->step_end; ++step) mine[ink_step_slot(*m, step)] = true;
+        const size_t snap_rows = (m->conv - 1) + ink_max_verify_rows;
+        std::vector<float*> host_convs, host_snaps;
         for (size_t s = 0; s < slots; ++s) {
             const size_t physical = s < m->layers ? s : m->loop_start + (s - m->layers) % (m->loop_end - m->loop_start);
-            if (!mine[s]) { m->slots.push_back(InkSlot{nullptr, nullptr, nullptr, physical, 0}); continue; }
+            if (!mine[s]) { m->slots.push_back(InkSlot{nullptr, nullptr, nullptr, nullptr, physical, 0}); continue; }
+            float* conv_buf = buffer((m->conv - 1) * m->channels);
+            float* snap_buf = buffer(snap_rows * m->channels);
+            host_convs.push_back(conv_buf);
+            host_snaps.push_back(snap_buf);
             // (a sliding-window layer's ring holds the window before a batch and the batch. A full-attention layer's K/V rows wait for
             // sd_ink_set_context when the engine is made with no context: the budget it leaves then decides them)
             const bool swa = m->layer[physical].swa;
             if (!swa && !m->context) {
-                m->slots.push_back(InkSlot{nullptr, nullptr, buffer((m->conv - 1) * m->channels), physical, 0});
+                m->slots.push_back(InkSlot{nullptr, nullptr, conv_buf, snap_buf, physical, 0});
                 continue;
             }
             const size_t capacity = swa ? (m->context ? std::min(m->context, m->window + m->max_rows) : m->window + m->max_rows) : m->context;
             m->slots.push_back(InkSlot{reinterpret_cast<ink_half*>(buffer(capacity * KW / 2 + 1)), reinterpret_cast<ink_half*>(buffer(capacity * KW / 2 + 1)),
-                                       buffer((m->conv - 1) * m->channels), physical, capacity});
+                                       conv_buf, snap_buf, physical, capacity});
+        }
+        m->rewind_slot_count = host_convs.size();
+        if (m->rewind_slot_count) {
+            m->rewind_convs = static_cast<float**>(allocate(d, m->rewind_slot_count * sizeof(float*)));
+            m->rewind_snaps = static_cast<float**>(allocate(d, m->rewind_slot_count * sizeof(float*)));
+            upload(d, m->rewind_convs, host_convs.data(), m->rewind_slot_count * sizeof(float*));
+            upload(d, m->rewind_snaps, host_snaps.data(), m->rewind_slot_count * sizeof(float*));
         }
         m->x = buffer(R * H);
         m->normed_base = buffer(3 * R * H);
@@ -4090,7 +4700,9 @@ int sd_ink_create_tp(void* handle, const sd_ink_model* model, uint64_t context, 
         m->weights = buffer(R * m->used); m->gate_up = buffer(R * m->used * 2 * m->ffn); m->act = buffer(R * m->used * m->ffn);
         m->expert_out = buffer(R * m->used * H);
         m->moe = buffer(R * H); m->messages = buffer(R * 4 * H); m->ctrl_in = buffer(3 * R * 2 * H); m->ctrl_low = buffer(std::max<size_t>(3 * R * m->rank, 64));
-        m->ctrl_gain = buffer(6 * R * H); m->ctrl_forget = m->ctrl_gain + 3 * R * H; m->taus = buffer(R); m->logits = buffer(m->vocab);
+        m->ctrl_gain = buffer(6 * R * H); m->ctrl_forget = m->ctrl_gain + 3 * R * H; m->taus = buffer(R);
+        m->logits = buffer(ink_max_verify_rows * m->vocab);
+        m->q8_rows = reinterpret_cast<uint32_t*>(buffer(ink_max_verify_rows * (std::max<size_t>(H, 9216) / 32) * 9));
         m->selected = reinterpret_cast<int32_t*>(buffer(std::max(R * m->used, R)));
         m->starts = reinterpret_cast<int32_t*>(buffer(m->experts + 1));
         m->order = reinterpret_cast<int32_t*>(buffer(R * m->used));
@@ -4120,6 +4732,7 @@ int sd_ink_create_tp(void* handle, const sd_ink_model* model, uint64_t context, 
         // (partial residency: the CPU's threads, the side stream and its events, the pinned exchange, the device's copy of the CPU's rows)
         bool partial = false;
         for (const auto& layer : m->layer) partial = partial || !layer.on_device.empty();
+        m->partial_any = partial;
         if (partial) {
             m->cpu = sd_ink_cpu_create(0);
             if (!m->cpu) throw std::runtime_error(std::string("Inkling CPU workers: ") + sd_cpu_error());
@@ -4153,7 +4766,9 @@ int sd_ink_create_tp(void* handle, const sd_ink_model* model, uint64_t context, 
         m->link = reinterpret_cast<uint32_t*>(buffer(4));
         m->route_done = reinterpret_cast<uint32_t*>(buffer(1));
         m->q8_in = reinterpret_cast<uint32_t*>(buffer(1280));
-        m->q8_act = reinterpret_cast<uint32_t*>(buffer(m->used * (((m->ffn + 3) / 4) + ((m->ffn + 15) / 16) + 4)));
+        m->q8_act = reinterpret_cast<uint32_t*>(buffer(
+            std::max(m->used, ink_max_verify_rows * m->used) *
+            std::max<size_t>(((m->ffn + 3) / 4) + ((m->ffn + 15) / 16) + 4, (m->ffn / 32) * 9)));
         m->attn_done = reinterpret_cast<uint32_t*>(buffer(m->split_rows * m->kv_heads));
         // Warm up BLAS FP16 GEMM library once at engine creation (avoids 300-550 ms Tensile lazy-load stall on first prompt)
         if (d.blas && m->half_in && d.expanded) {
@@ -4317,6 +4932,110 @@ int sd_ink_counts(void* handle, void* engine, uint32_t* out) {
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
+int sd_ink_enable_taps(void* handle, void* engine, const uint64_t* target_steps, uint64_t count) {
+    using namespace sdgpu;
+    try {
+        Device& d = device(handle);
+        if (!engine || !target_steps || !count || count > 4) throw std::runtime_error("invalid Inkling tap configuration");
+        auto& m = *static_cast<InkEngine*>(engine);
+        const size_t total = ink_steps(m);
+        for (size_t i = 0; i < size_t(count); ++i) {
+            if (target_steps[i] > total) throw std::runtime_error("Inkling tap step out of range");
+            m.tap_steps[i] = size_t(target_steps[i]);
+            if (!m.taps[i]) {
+                const size_t bytes = m.max_rows * m.hidden * sizeof(uint16_t);
+                m.taps[i] = static_cast<uint16_t*>(allocate(d, bytes));
+                check(hipMemsetAsync(m.taps[i], 0, bytes, d.stream));
+            }
+        }
+        m.tap_count = size_t(count);
+        m.tap_enabled = true;
+        check(hipStreamSynchronize(d.stream));
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_ink_verify(void* handle, void* engine, const uint32_t* tokens, uint64_t rows, uint64_t position, float* logits) {
+    using namespace sdgpu;
+    try {
+        Device& d = device(handle);
+        if (!engine || !tokens || !logits || !rows || rows > ink_max_verify_rows) throw std::runtime_error("invalid Inkling verify pass");
+        auto& m = *static_cast<InkEngine*>(engine);
+        if (m.step_begin != 0 || m.step_end < ink_steps(m)) throw std::runtime_error("Inkling: verify requires a full-pass engine");
+        struct ResetGuard { InkEngine& e; ~ResetGuard() { e.verify_save = false; } } guard{m};
+        m.verify_save = true;
+        ink_part(d, m, tokens, size_t(rows), size_t(position), 0);
+        check(hipMemcpy2DAsync(logits, m.vocab_unpadded * 4, m.logits, m.vocab * 4, m.vocab_unpadded * 4, size_t(rows),
+                               hipMemcpyDeviceToHost, d.stream));
+        check(hipStreamSynchronize(d.stream));
+        if (!m.cpu_failure.empty()) {
+            const std::string failure = m.cpu_failure;
+            m.cpu_failure.clear();
+            throw std::runtime_error("Inkling CPU experts: " + failure);
+        }
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_ink_verify_tp(void* handle_first, void* first, void* handle_second, void* second, const uint32_t* tokens, uint64_t rows,
+                     uint64_t position, float* logits) {
+    using namespace sdgpu;
+    try {
+        Device& da = device(handle_first);
+        Device& db = device(handle_second);
+        auto& a = *static_cast<InkEngine*>(first);
+        auto& b = *static_cast<InkEngine*>(second);
+        if (!tokens || !logits || !rows || rows > ink_max_verify_rows || a.tps != 2 || b.tps != 2 || a.tp != 0 || b.tp != 1)
+            throw std::runtime_error("invalid Inkling tensor-parallel verify pass");
+        const size_t total_v = a.vocab_unpadded + b.vocab_unpadded;
+        std::string error;
+        std::thread second_part([&]() {
+            try {
+                check(hipSetDevice(db.ordinal));
+                struct ResetGuard { InkEngine& e; ~ResetGuard() { e.verify_save = false; } } guard{b};
+                b.verify_save = true;
+                ink_part(db, b, tokens, size_t(rows), size_t(position), 0);
+                if (b.vocab_unpadded) {
+                    check(hipMemcpy2DAsync(logits + b.vocab_first, total_v * 4, b.logits, b.vocab * 4, b.vocab_unpadded * 4, size_t(rows),
+                                           hipMemcpyDeviceToHost, db.stream));
+                    check(hipStreamSynchronize(db.stream));
+                }
+            } catch (const std::exception& e) { error = e.what(); }
+        });
+        try {
+            check(hipSetDevice(da.ordinal));
+            struct ResetGuard { InkEngine& e; ~ResetGuard() { e.verify_save = false; } } guard{a};
+            a.verify_save = true;
+            ink_part(da, a, tokens, size_t(rows), size_t(position), 0);
+            check(hipMemcpy2DAsync(logits + a.vocab_first, total_v * 4, a.logits, a.vocab * 4, a.vocab_unpadded * 4, size_t(rows),
+                                   hipMemcpyDeviceToHost, da.stream));
+            check(hipStreamSynchronize(da.stream));
+        } catch (...) { second_part.join(); throw; }
+        second_part.join();
+        if (!error.empty()) throw std::runtime_error(error);
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_ink_rewind(void* handle, void* engine, uint64_t kept) {
+    using namespace sdgpu;
+    try {
+        Device& d = device(handle);
+        if (!engine) throw std::runtime_error("invalid Inkling rewind");
+        auto& m = *static_cast<InkEngine*>(engine);
+        if (kept > m.last_verify_rows) throw std::runtime_error("Inkling rewind exceeds last verify rows");
+        if (kept < m.last_verify_rows && m.rewind_slot_count) {
+            const size_t kw = m.kv_heads * m.head_dim;
+            const size_t snap_rows = (m.conv - 1) + ink_max_verify_rows;
+            ink_rewind_conv<<<dim3(ink_blocks(m.channels), unsigned(m.rewind_slot_count)), 256, 0, d.stream>>>(
+                m.rewind_convs, m.rewind_snaps, m.rewind_slot_count, kw, m.hidden, m.conv, snap_rows, size_t(kept));
+            check(hipGetLastError());
+            check(hipStreamSynchronize(d.stream));
+        }
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
 int sd_ink_reset(void* handle, void* engine) {
     using namespace sdgpu;
     try {
@@ -4324,6 +5043,8 @@ int sd_ink_reset(void* handle, void* engine) {
         auto& m = *static_cast<InkEngine*>(engine);
         for (const auto& slot : m.slots)
             if (slot.conv) check(hipMemsetAsync(slot.conv, 0, (m.conv - 1) * m.channels * 4, d.stream));
+        m.last_verify_rows = 0;
+        m.last_tap_rows = 0;
         check(hipStreamSynchronize(d.stream));
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }

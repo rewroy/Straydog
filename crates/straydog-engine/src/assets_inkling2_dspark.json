@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "model": "Inkling-2-Mini",
+  "architecture": "inkling2_loop",
+  "dspark": {
+    "kind": "dspark",
+    "name": "dspark-Inkling-2-Mini-Q8_0.gguf",
+    "bytes": 503889952,
+    "sha256": "3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0",
+    "verity": "7989c8154e2b029eaacdd901460244553715b03066a4e352de5cca246b3d3489",
+    "architecture": "dflash",
+    "repository": "unsloth/Inkling-2-Mini-GGUF",
+    "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+    "source_path": "dspark-Inkling-2-Mini-Q8_0.gguf"
+  }
+}

@@ -1319,3 +1319,4 @@ int sd_copy_allocation(void* handle,void* target,const void* source) {
 #include "dspark_attention.hpp"
 #include "dflash2.hpp"
 #include "inkling2.hpp"
+#include "inkling_dspark.hpp"

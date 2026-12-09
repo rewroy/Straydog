@@ -1048,10 +1048,55 @@ int sd_ink_link_tp(void* handle_first, void* first, void* handle_second, void* s
 int sd_ink_forward_tp(void* handle_first, void* first, void* handle_second, void* second, const uint32_t* tokens, uint64_t rows,
                       uint64_t position, float* logits);
 int sd_ink_forward(void* handle, void* engine, const uint32_t* tokens, uint64_t rows, uint64_t position, float* logits);
+/* Multi-row speculative verification (1..8 rows): saves convolution snapshots and outputs all rows' logits. */
+int sd_ink_verify(void* handle, void* engine, const uint32_t* tokens, uint64_t rows, uint64_t position, float* logits);
+int sd_ink_verify_tp(void* handle_first, void* first, void* handle_second, void* second, const uint32_t* tokens, uint64_t rows,
+                     uint64_t position, float* logits);
+/* Restore all convolution histories after sd_ink_verify / sd_ink_verify_tp to the state after `kept` tokens. */
+int sd_ink_rewind(void* handle, void* engine, uint64_t kept);
+/* Enable BF16 target hidden-state capture at up to 4 execution steps (e.g. [5, 23, 41, 48]) for DSpark drafting. */
+int sd_ink_enable_taps(void* handle, void* engine, const uint64_t* target_steps, uint64_t count);
 int sd_ink_reset(void* handle, void* engine);
 /* Each layer's experts' choices since the engine was made, layers x experts (for placing the most chosen on the device). */
 int sd_ink_counts(void* handle, void* engine, uint32_t* out);
 int sd_ink_destroy(void* handle, void* engine);
+
+/* Inkling-2-Mini DSpark speculative drafter (gpu/inkling_dspark.hpp): 3-layer block-diffusion + recurrent Markov head. */
+typedef struct sd_ink_dspark_layer {
+    const float *ctx_mix, *ctx_norm;
+    sd_ink_matrix k_ctx, v_ctx;
+    const float *k_ctx_norm;
+    const float *attn_norm;
+    sd_ink_matrix q, k, v, out;
+    const float *q_norm, *k_norm;
+    const float *ffn_norm;
+    sd_ink_matrix gate, up, down;
+    int32_t swa;
+} sd_ink_dspark_layer;
+typedef struct sd_ink_dspark_model {
+    uint64_t layers, hidden, heads, kv_heads, head_dim, ffn, block_size, markov_rank, vocab_unpadded, swa_window;
+    uint64_t target_layers[4];
+    float eps, rope_theta, softcap;
+    const float *token_embd_norm, *mask_embd, *output_norm;
+    const float *markov_ctx_mix, *markov_ctx_norm;
+    sd_ink_matrix joint_proj;
+    const float *joint_proj_bias;
+    sd_ink_matrix markov_w1;
+    sd_ink_matrix markov_w2;
+    const float *markov_w2_bias;
+    const sd_ink_dspark_layer *layer;
+} sd_ink_dspark_model;
+int sd_ink_dspark_create(void* handle, void* target_engine, const sd_ink_dspark_model* model, uint64_t context, void** drafter);
+int sd_ink_dspark_set_context(void* handle, void* drafter, uint64_t context);
+int sd_ink_dspark_reset(void* handle, void* drafter);
+int sd_ink_dspark_inject(void* handle, void* drafter, void* target_engine, uint64_t position, uint64_t rows);
+int sd_ink_dspark_draft(void* handle, void* drafter, void* target_engine,
+                        void* peer_handle, void* peer_target_engine,
+                        uint32_t anchor_token, uint64_t anchor_pos, uint64_t max_draft,
+                        float inverse_temperature, uint64_t seed,
+                        int32_t* out_tokens, float* out_probs, uint64_t* out_count);
+int sd_ink_dspark_drawn_row(void* handle, void* drafter, uint64_t slot, float* out_logits);
+int sd_ink_dspark_destroy(void* handle, void* drafter);
 
 #ifdef __cplusplus
 }

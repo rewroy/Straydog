@@ -3455,6 +3455,43 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_ink_verify(
+        handle: *mut ::std::os::raw::c_void,
+        engine: *mut ::std::os::raw::c_void,
+        tokens: *const u32,
+        rows: u64,
+        position: u64,
+        logits: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_verify_tp(
+        handle_first: *mut ::std::os::raw::c_void,
+        first: *mut ::std::os::raw::c_void,
+        handle_second: *mut ::std::os::raw::c_void,
+        second: *mut ::std::os::raw::c_void,
+        tokens: *const u32,
+        rows: u64,
+        position: u64,
+        logits: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_rewind(
+        handle: *mut ::std::os::raw::c_void,
+        engine: *mut ::std::os::raw::c_void,
+        kept: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_enable_taps(
+        handle: *mut ::std::os::raw::c_void,
+        engine: *mut ::std::os::raw::c_void,
+        target_steps: *const u64,
+        count: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_ink_reset(
         handle: *mut ::std::os::raw::c_void,
         engine: *mut ::std::os::raw::c_void,
@@ -3471,5 +3508,117 @@ unsafe extern "C" {
     pub fn sd_ink_destroy(
         handle: *mut ::std::os::raw::c_void,
         engine: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sd_ink_dspark_layer {
+    pub ctx_mix: *const f32,
+    pub ctx_norm: *const f32,
+    pub k_ctx: sd_ink_matrix,
+    pub v_ctx: sd_ink_matrix,
+    pub k_ctx_norm: *const f32,
+    pub attn_norm: *const f32,
+    pub q: sd_ink_matrix,
+    pub k: sd_ink_matrix,
+    pub v: sd_ink_matrix,
+    pub out: sd_ink_matrix,
+    pub q_norm: *const f32,
+    pub k_norm: *const f32,
+    pub ffn_norm: *const f32,
+    pub gate: sd_ink_matrix,
+    pub up: sd_ink_matrix,
+    pub down: sd_ink_matrix,
+    pub swa: i32,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sd_ink_dspark_model {
+    pub layers: u64,
+    pub hidden: u64,
+    pub heads: u64,
+    pub kv_heads: u64,
+    pub head_dim: u64,
+    pub ffn: u64,
+    pub block_size: u64,
+    pub markov_rank: u64,
+    pub vocab_unpadded: u64,
+    pub swa_window: u64,
+    pub target_layers: [u64; 4usize],
+    pub eps: f32,
+    pub rope_theta: f32,
+    pub softcap: f32,
+    pub token_embd_norm: *const f32,
+    pub mask_embd: *const f32,
+    pub output_norm: *const f32,
+    pub markov_ctx_mix: *const f32,
+    pub markov_ctx_norm: *const f32,
+    pub joint_proj: sd_ink_matrix,
+    pub joint_proj_bias: *const f32,
+    pub markov_w1: sd_ink_matrix,
+    pub markov_w2: sd_ink_matrix,
+    pub markov_w2_bias: *const f32,
+    pub layer: *const sd_ink_dspark_layer,
+}
+unsafe extern "C" {
+    pub fn sd_ink_dspark_create(
+        handle: *mut ::std::os::raw::c_void,
+        target_engine: *mut ::std::os::raw::c_void,
+        model: *const sd_ink_dspark_model,
+        context: u64,
+        drafter: *mut *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_dspark_set_context(
+        handle: *mut ::std::os::raw::c_void,
+        drafter: *mut ::std::os::raw::c_void,
+        context: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_dspark_reset(
+        handle: *mut ::std::os::raw::c_void,
+        drafter: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_dspark_inject(
+        handle: *mut ::std::os::raw::c_void,
+        drafter: *mut ::std::os::raw::c_void,
+        target_engine: *mut ::std::os::raw::c_void,
+        position: u64,
+        rows: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_dspark_draft(
+        handle: *mut ::std::os::raw::c_void,
+        drafter: *mut ::std::os::raw::c_void,
+        target_engine: *mut ::std::os::raw::c_void,
+        peer_handle: *mut ::std::os::raw::c_void,
+        peer_target_engine: *mut ::std::os::raw::c_void,
+        anchor_token: u32,
+        anchor_pos: u64,
+        max_draft: u64,
+        inverse_temperature: f32,
+        seed: u64,
+        out_tokens: *mut i32,
+        out_probs: *mut f32,
+        out_count: *mut u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_dspark_drawn_row(
+        handle: *mut ::std::os::raw::c_void,
+        drafter: *mut ::std::os::raw::c_void,
+        slot: u64,
+        out_logits: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_dspark_destroy(
+        handle: *mut ::std::os::raw::c_void,
+        drafter: *mut ::std::os::raw::c_void,
     ) -> ::std::os::raw::c_int;
 }
