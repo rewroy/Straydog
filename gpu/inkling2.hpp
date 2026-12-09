@@ -131,6 +131,9 @@ struct InkEngine {
     // (a decode row's handover inside the captured passes: [0] sent, [1] received, [2] a wait that gave up, [3] the flag the peer raises)
     uint32_t* link = nullptr;
     uint32_t* route_done = nullptr;   // (the decode router's count of finished blocks)
+    uint32_t* q8_in = nullptr;        // (pre-quantized Q8_0 decode ffn_in: xq, xd, xsum for zero-LDS RDNA4 experts)
+    uint32_t* q8_act = nullptr;       // (pre-quantized Q8_0 decode expert act: used * (ffn/4 + ffn/32 * 2) for zero-LDS down)
+    uint32_t* attn_done = nullptr;    // (fused attention split+merge finished split counters, split_rows * kv_heads)
     size_t sent_pool = 0;   // (how many pool buffers this part's passes take)
     bool peer_direct = false;   // (this device writes its pair's memory: peer access on)
     // (partial residency: the CPU's worker pool, a side stream and its events for a decode pass's host node, its pinned exchange (the
@@ -177,6 +180,36 @@ inline size_t ink_step_slot(const InkEngine& m, size_t step) {
     if (step < m.loop_end) return step;
     if (step < looped) return m.layers + (step - m.loop_end);
     return m.loop_end + (step - looped);
+}
+
+// Device-wide cache-coherent load & fences for cross-block last-block reductions (RDNA4 L0 coherency & CUDA).
+__device__ __forceinline__ void ink_agent_release() {
+#if defined(__HIPCC__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+#else
+    __threadfence();
+#endif
+}
+__device__ __forceinline__ void ink_agent_acquire() {
+#if defined(__HIPCC__)
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#else
+    __threadfence();
+#endif
+}
+__device__ __forceinline__ float ink_agent_load(const float* p) {
+#if defined(__HIPCC__)
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    return *static_cast<const volatile float*>(p);
+#endif
+}
+__device__ __forceinline__ void ink_agent_store(float* p, float v) {
+#if defined(__HIPCC__)
+    __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    *static_cast<volatile float*>(p) = v;
+#endif
 }
 
 // ---- kernels (one block a row unless said) ----
@@ -304,7 +337,18 @@ __global__ void ink_mix_scores(InkBlocks blocks, size_t count, const float* cur,
     const float* x = (s < count ? ink_block_ptr(blocks, s) : cur) + row * hidden;
     const float* qv = query + qi * hidden;
     float sum = 0.0f, dot = 0.0f;
-    for (size_t c = threadIdx.x; c < hidden; c += blockDim.x) { sum += x[c] * x[c]; dot += qv[c] * x[c]; }
+    if ((hidden & 3) == 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0 && (reinterpret_cast<uintptr_t>(qv) & 15) == 0) {
+        const size_t n4 = hidden >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        const float4* q4 = reinterpret_cast<const float4*>(qv);
+        for (size_t c = threadIdx.x; c < n4; c += blockDim.x) {
+            const float4 xv = x4[c], q = q4[c];
+            sum = fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, fmaf(xv.w, xv.w, sum))));
+            dot = fmaf(q.x, xv.x, fmaf(q.y, xv.y, fmaf(q.z, xv.z, fmaf(q.w, xv.w, dot))));
+        }
+    } else {
+        for (size_t c = threadIdx.x; c < hidden; c += blockDim.x) { sum += x[c] * x[c]; dot += qv[c] * x[c]; }
+    }
     sum = ink_block_sum(sum, shared);
     dot = ink_block_sum(dot, shared);
     if (threadIdx.x == 0) {
@@ -314,17 +358,44 @@ __global__ void ink_mix_scores(InkBlocks blocks, size_t count, const float* cur,
     }
 }
 __global__ void ink_mix_out(InkBlocks blocks, size_t count, const float* cur, size_t queries, size_t hidden, const float* scores, float* out) {
+    __shared__ float w[16];
     const size_t rq = blockIdx.y, row = rq / queries, states = count + 1;
-    const float* sc = scores + rq * 32;
-    float m = -INFINITY;
-    for (size_t s = 0; s < states; ++s) m = fmaxf(m, sc[s * 2 + 1]);
-    float denominator = 0.0f;
-    for (size_t s = 0; s < states; ++s) denominator += expf(sc[s * 2 + 1] - m);
+    if (threadIdx.x == 0) {
+        const float* sc = scores + rq * 32;
+        float m = -INFINITY;
+        for (size_t s = 0; s < states; ++s) m = fmaxf(m, sc[s * 2 + 1]);
+        float denominator = 0.0f;
+        for (size_t s = 0; s < states; ++s) {
+            const float e = expf(sc[s * 2 + 1] - m);
+            w[s] = e;
+            denominator += e;
+        }
+        const float inv = 1.0f / denominator;
+        for (size_t s = 0; s < states; ++s) w[s] = w[s] * inv * sc[s * 2];
+    }
+    __syncthreads();
+    if ((hidden & 3) == 0 && (reinterpret_cast<uintptr_t>(out) & 15) == 0 && (reinterpret_cast<uintptr_t>(cur) & 15) == 0) {
+        const size_t n4 = hidden >> 2;
+        const size_t c4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (c4 >= n4) return;
+        float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+        for (size_t s = 0; s < states; ++s) {
+            const float ws = w[s];
+            const float4* x4 = reinterpret_cast<const float4*>((s < count ? ink_block_ptr(blocks, s) : cur) + row * hidden);
+            const float4 xv = x4[c4];
+            acc.x = fmaf(ws, xv.x, acc.x);
+            acc.y = fmaf(ws, xv.y, acc.y);
+            acc.z = fmaf(ws, xv.z, acc.z);
+            acc.w = fmaf(ws, xv.w, acc.w);
+        }
+        reinterpret_cast<float4*>(out + rq * hidden)[c4] = acc;
+        return;
+    }
     const size_t c = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c >= hidden) return;
     float value = 0.0f;
     for (size_t s = 0; s < states; ++s)
-        value += expf(sc[s * 2 + 1] - m) / denominator * ((s < count ? ink_block_ptr(blocks, s) : cur) + row * hidden)[c] * sc[s * 2];
+        value = fmaf(w[s], ((s < count ? ink_block_ptr(blocks, s) : cur) + row * hidden)[c], value);
     out[rq * hidden + c] = value;
 }
 // A decode row's depth mix and the RMS norm after it, one launch: one block per query (when gridDim.x == 1 and hidden <= 4096,
@@ -332,115 +403,112 @@ __global__ void ink_mix_out(InkBlocks blocks, size_t count, const float* cur, si
 struct InkMixOut { float* out[4]; const float* weight[4]; };
 __device__ __forceinline__ float* ink_mix_out_ptr(const InkMixOut& o, size_t q) { return q == 0 ? o.out[0] : q == 1 ? o.out[1] : q == 2 ? o.out[2] : o.out[3]; }
 __device__ __forceinline__ const float* ink_mix_w_ptr(const InkMixOut& o, size_t q) { return q == 0 ? o.weight[0] : q == 1 ? o.weight[1] : q == 2 ? o.weight[2] : o.weight[3]; }
-__global__ void __launch_bounds__(256) ink_mix_one(InkBlocks blocks, size_t count, const float* cur, const float* query, size_t hidden,
-                                                   InkMixOut o, bool normed, float eps) {
-    __shared__ float scale[16], score[16], share[16], shared[32];
-    __shared__ float part[8][8];
-    const size_t qi = blockIdx.y, states = count + 1, wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const float* qv = query + qi * hidden;
+// Shared single-block decode depth-mix body (hidden <= 3072, aligned to 4 floats) used by ink_mix_one and ink_mix_pair.
+__device__ __forceinline__ void ink_mix_one_fast(const InkBlocks& blocks, size_t count, const float* cur, const float* qv, size_t hidden,
+                                                 float* out_ptr, const float* w_ptr, bool normed, float eps) {
+    __shared__ float share[16], shared[32];
+    __shared__ float part_s[8][16], part_d[8][16];
+    const size_t states = count + 1, wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const float inv_h = 1.0f / float(hidden), inv_sqrt_h = rsqrtf(float(hidden));
-    if (gridDim.x == 1 && (hidden & 3) == 0 && hidden <= 4096) {
-        const size_t n4 = hidden >> 2;
-        const float4* q4 = reinterpret_cast<const float4*>(qv);
-        float4 qreg[4];
+    const size_t n4 = hidden >> 2;
+    const float4* q4 = reinterpret_cast<const float4*>(qv);
+    float4 qreg[3];
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const size_t idx = threadIdx.x + size_t(i) * 256;
+        qreg[i] = idx < n4 ? q4[idx] : make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+    for (size_t s = 0; s < states; ++s) {
+        const float4* x4 = reinterpret_cast<const float4*>(s < count ? ink_block_ptr(blocks, s) : cur);
+        float sm = 0.0f, dt = 0.0f;
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const size_t idx = threadIdx.x + size_t(i) * 256;
-            qreg[i] = idx < n4 ? q4[idx] : make_float4(0.f, 0.f, 0.f, 0.f);
-        }
-        // Process 4 states per barrier (3 barriers for 12 states instead of 52)
-        for (size_t s0 = 0; s0 < states; s0 += 4) {
-            float ss[4] = {0.f, 0.f, 0.f, 0.f}, dd[4] = {0.f, 0.f, 0.f, 0.f};
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const size_t s = s0 + k;
-                if (s >= states) break;
-                const float4* x4 = reinterpret_cast<const float4*>(s < count ? ink_block_ptr(blocks, s) : cur);
-                float sm = 0.0f, dt = 0.0f;
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const size_t idx = threadIdx.x + size_t(i) * 256;
-                    if (idx < n4) {
-                        const float4 x = x4[idx];
-                        sm += x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
-                        dt += qreg[i].x * x.x + qreg[i].y * x.y + qreg[i].z * x.z + qreg[i].w * x.w;
-                    }
-                }
-                #pragma unroll
-                for (int off = 16; off; off >>= 1) { sm += __shfl_xor(sm, off, 32); dt += __shfl_xor(dt, off, 32); }
-                ss[k] = sm; dd[k] = dt;
-            }
-            if (lane == 0) {
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) { part[wave][2 * k] = ss[k]; part[wave][2 * k + 1] = dd[k]; }
-            }
-            __syncthreads();
-            if (threadIdx.x < 4) {
-                const size_t k = threadIdx.x, s = s0 + k;
-                if (s < states) {
-                    float total_sum = 0.0f, total_dot = 0.0f;
-                    #pragma unroll
-                    for (int w = 0; w < 8; ++w) { total_sum += part[w][2 * k]; total_dot += part[w][2 * k + 1]; }
-                    const float sc = rsqrtf(total_sum * inv_h + 1e-6f);
-                    scale[s] = sc;
-                    score[s] = total_dot * sc * inv_sqrt_h;
-                }
-            }
-            __syncthreads();
-        }
-        if (threadIdx.x == 0) {
-            float m = -INFINITY;
-            for (size_t s = 0; s < states; ++s) m = fmaxf(m, score[s]);
-            float denominator = 0.0f;
-            for (size_t s = 0; s < states; ++s) denominator += expf(score[s] - m);
-            for (size_t s = 0; s < states; ++s) share[s] = (expf(score[s] - m) / denominator) * scale[s];
-        }
-        __syncthreads();
-        float4 own[4];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) own[i] = make_float4(0.f, 0.f, 0.f, 0.f);
-        for (size_t s = 0; s < states; ++s) {
-            const float ws = share[s];
-            const float4* x4 = reinterpret_cast<const float4*>(s < count ? ink_block_ptr(blocks, s) : cur);
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const size_t idx = threadIdx.x + size_t(i) * 256;
-                if (idx < n4) {
-                    const float4 x = x4[idx];
-                    own[i].x = fmaf(ws, x.x, own[i].x);
-                    own[i].y = fmaf(ws, x.y, own[i].y);
-                    own[i].z = fmaf(ws, x.z, own[i].z);
-                    own[i].w = fmaf(ws, x.w, own[i].w);
-                }
-            }
-        }
-        float factor = 1.0f;
-        if (normed) {
-            float sq = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const size_t idx = threadIdx.x + size_t(i) * 256;
-                if (idx < n4) sq += own[i].x * own[i].x + own[i].y * own[i].y + own[i].z * own[i].z + own[i].w * own[i].w;
-            }
-            factor = rsqrtf(ink_block_sum(sq, shared) * inv_h + eps);
-        }
-        float4* out4 = reinterpret_cast<float4*>(ink_mix_out_ptr(o, qi));
-        const float* w = normed ? ink_mix_w_ptr(o, qi) : nullptr;
-        const float4* w4 = reinterpret_cast<const float4*>(w);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 3; ++i) {
             const size_t idx = threadIdx.x + size_t(i) * 256;
             if (idx < n4) {
-                if (w4) {
-                    const float4 wt = w4[idx];
-                    out4[idx] = make_float4(own[i].x * factor * wt.x, own[i].y * factor * wt.y, own[i].z * factor * wt.z, own[i].w * factor * wt.w);
-                } else {
-                    out4[idx] = make_float4(own[i].x * factor, own[i].y * factor, own[i].z * factor, own[i].w * factor);
-                }
+                const float4 x = x4[idx];
+                sm = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, fmaf(x.w, x.w, sm))));
+                dt = fmaf(qreg[i].x, x.x, fmaf(qreg[i].y, x.y, fmaf(qreg[i].z, x.z, fmaf(qreg[i].w, x.w, dt))));
             }
         }
+        #pragma unroll
+        for (int off = 16; off; off >>= 1) { sm += __shfl_xor(sm, off, 32); dt += __shfl_xor(dt, off, 32); }
+        if (lane == 0) { part_s[wave][s] = sm; part_d[wave][s] = dt; }
+    }
+    __syncthreads();
+    if (wave == 0) {
+        const size_t s = lane;
+        float sc_val = 0.0f, score_val = -INFINITY;
+        if (s < states) {
+            float total_sum = 0.0f, total_dot = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) { total_sum += part_s[w][s]; total_dot += part_d[w][s]; }
+            sc_val = rsqrtf(total_sum * inv_h + 1e-6f);
+            score_val = total_dot * sc_val * inv_sqrt_h;
+        }
+        float m = score_val;
+        #pragma unroll
+        for (int off = 8; off; off >>= 1) m = fmaxf(m, __shfl_xor(m, off, 32));
+        const float ex = s < states ? expf(score_val - m) : 0.0f;
+        float denom = ex;
+        #pragma unroll
+        for (int off = 8; off; off >>= 1) denom += __shfl_xor(denom, off, 32);
+        if (s < states) share[s] = (ex / denom) * sc_val;
+    }
+    __syncthreads();
+    float4 own[3];
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) own[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (size_t s = 0; s < states; ++s) {
+        const float ws = share[s];
+        const float4* x4 = reinterpret_cast<const float4*>(s < count ? ink_block_ptr(blocks, s) : cur);
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            const size_t idx = threadIdx.x + size_t(i) * 256;
+            if (idx < n4) {
+                const float4 x = x4[idx];
+                own[i].x = fmaf(ws, x.x, own[i].x);
+                own[i].y = fmaf(ws, x.y, own[i].y);
+                own[i].z = fmaf(ws, x.z, own[i].z);
+                own[i].w = fmaf(ws, x.w, own[i].w);
+            }
+        }
+    }
+    float factor = 1.0f;
+    if (normed) {
+        float sq = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            const size_t idx = threadIdx.x + size_t(i) * 256;
+            if (idx < n4) sq = fmaf(own[i].x, own[i].x, fmaf(own[i].y, own[i].y, fmaf(own[i].z, own[i].z, fmaf(own[i].w, own[i].w, sq))));
+        }
+        factor = rsqrtf(ink_block_sum(sq, shared) * inv_h + eps);
+    }
+    float4* out4 = reinterpret_cast<float4*>(out_ptr);
+    const float4* w4 = reinterpret_cast<const float4*>(normed ? w_ptr : nullptr);
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const size_t idx = threadIdx.x + size_t(i) * 256;
+        if (idx < n4) {
+            if (w4) {
+                const float4 wt = w4[idx];
+                out4[idx] = make_float4(own[i].x * factor * wt.x, own[i].y * factor * wt.y, own[i].z * factor * wt.z, own[i].w * factor * wt.w);
+            } else {
+                out4[idx] = make_float4(own[i].x * factor, own[i].y * factor, own[i].z * factor, own[i].w * factor);
+            }
+        }
+    }
+}
+__global__ void __launch_bounds__(256) ink_mix_one(InkBlocks blocks, size_t count, const float* cur, const float* query, size_t hidden,
+                                                   InkMixOut o, bool normed, float eps) {
+    const size_t qi = blockIdx.y;
+    if (gridDim.x == 1 && (hidden & 3) == 0 && hidden <= 3072) {
+        ink_mix_one_fast(blocks, count, cur, query + qi * hidden, hidden, ink_mix_out_ptr(o, qi), ink_mix_w_ptr(o, qi), normed, eps);
         return;
     }
+    __shared__ float scale[16], score[16], share[16], shared[32];
+    const size_t states = count + 1;
+    const float* qv = query + qi * hidden;
+    const float inv_h = 1.0f / float(hidden), inv_sqrt_h = rsqrtf(float(hidden));
     // Generic fallback for hidden > 4096 or unaligned hidden
     for (size_t s = 0; s < states; ++s) {
         const float* xp = s < count ? ink_block_ptr(blocks, s) : cur;
@@ -488,6 +556,18 @@ __global__ void __launch_bounds__(256) ink_mix_one(InkBlocks blocks, size_t coun
     if (c >= hidden) return;
     const float* w = ink_mix_w_ptr(o, qi);
     ink_mix_out_ptr(o, qi)[c] = own * factor * (normed && w ? w[c] : 1.0f);
+}
+// Fused loop-pass decode mix: runs both bank->messages (4 queries) and blocks->mixed (queries_b) in one parallel launch (-24 launches/tok).
+__global__ void __launch_bounds__(256) ink_mix_pair(InkBlocks bank, size_t bank_count, const float* bank_out, const float* msg_query,
+                                                    float* messages, InkBlocks blocks, size_t block_count, const float* cur,
+                                                    const float* attn_query, float* mixed, size_t hidden) {
+    if (blockIdx.y < 4) {
+        const size_t q = blockIdx.y;
+        ink_mix_one_fast(bank, bank_count, bank_out, msg_query + q * hidden, hidden, messages + q * hidden, nullptr, false, 0.0f);
+    } else {
+        const size_t q = blockIdx.y - 4;
+        ink_mix_one_fast(blocks, block_count, cur, attn_query + q * hidden, hidden, mixed + q * hidden, nullptr, false, 0.0f);
+    }
 }
 // Scale each segment (a head's row of `width`) by scale[head][width] if given, then down to an L2 norm of at most `threshold`,
 // then by taus[row] if given.
@@ -541,11 +621,11 @@ __global__ void ink_conv_history(const float* in, size_t rows, size_t channels, 
     }
 }
 // A few rows' output convolution into the residual (one thread a channel, the rows in order): the input is src[row][c], or the
-// router-weighted sum of the row's expert outputs where expert_out is given; x[row][c] += the result, or = it where `replace`.
-// ink_combine, the convolution and the residual add (or the copy of a block's start) in one launch, the same sums as ink_conv_par.
+// router-weighted sum of the row's expert outputs where expert_out is given; x[row][c] += the result, or = it where `replace`
+// (saving the old x into save_x where given). ink_combine, block save, convolution and residual add in one launch.
 template<int CONV>
 __global__ void ink_conv_residual(const float* src, const float* expert_out, const float* weights, size_t used, size_t rows,
-                                  size_t channels, const float* weight, float* history, float* x, bool replace) {
+                                  size_t channels, const float* weight, float* history, float* x, bool replace, float* save_x = nullptr) {
     const size_t c = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     const float scale = rsqrtf(float(CONV + 1));
@@ -564,15 +644,85 @@ __global__ void ink_conv_residual(const float* src, const float* expert_out, con
         for (int k = 0; k + 2 < CONV; ++k) past[k] = past[k + 1];
         if (CONV > 1) past[CONV - 2] = current;
         const float y = (current + out) * scale;
+        if (save_x) save_x[t * channels + c] = x[t * channels + c];
         if (replace) x[t * channels + c] = y;
         else x[t * channels + c] += y;
     }
     for (int k = 0; k + 1 < CONV; ++k) history[k * channels + c] = past[k];
 }
-// x[i] *= sigmoid(g[i])
-__global__ void ink_gate(float* x, const float* g, size_t count) {
+#if defined(__HIPCC__)
+// Fused TP MoE combine + P2P all-reduce + output convolution + residual add (one block of 1024 threads, rows == 1, count <= link_single_floats).
+template<int CONV>
+__global__ void __launch_bounds__(1024) ink_combine_link_conv(const float* expert_out, const float* weights, size_t used, size_t channels,
+                                                              uint32_t* state, uint32_t* peer_flag, float* peer_inbox, const float* inbox,
+                                                              size_t capacity, uint64_t timeout, const float* conv_weight, float* history,
+                                                              float* x) {
+    __shared__ uint32_t sent;
+    const uint32_t next = state[0] + 1;
+    const size_t slot = size_t(next & 1) * capacity;
+    // Combine up to 8 channels per thread (channels <= 8192) into registers and push to peer inbox
+    float mine[8];
+    int n_own = 0;
+    for (size_t c = threadIdx.x; c < channels; c += blockDim.x) {
+        float val = 0.0f;
+        for (size_t k = 0; k < used; ++k) val += weights[k] * expert_out[k * channels + c];
+        mine[n_own++] = val;
+        __hip_atomic_store(peer_inbox + slot + c, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    if (!threadIdx.x) {
+        sent = next;
+        state[0] = sent;
+        __threadfence_system();
+        peer_store(peer_flag, sent);
+        const uint64_t start = peer_clock();
+        while (int32_t(peer_load(state + 1) - sent) < 0) {
+            if (peer_clock() - start > timeout) { state[2] = sent; break; }
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    __syncthreads();
+    const float scale = rsqrtf(float(CONV + 1));
+    int idx = 0;
+    for (size_t c = threadIdx.x; c < channels; c += blockDim.x) {
+        const float current = mine[idx++] + link_load(inbox + slot + c);
+        float past[CONV];
+        #pragma unroll
+        for (int k = 0; k + 1 < CONV; ++k) past[k] = history[k * channels + c];
+        float out = conv_weight[c * CONV + CONV - 1] * current;
+        #pragma unroll
+        for (int k = 0; k + 1 < CONV; ++k) out += conv_weight[c * CONV + k] * past[k];
+        #pragma unroll
+        for (int k = 0; k + 2 < CONV; ++k) history[k * channels + c] = past[k + 1];
+        if (CONV > 1) history[(CONV - 2) * channels + c] = current;
+        x[c] += (current + out) * scale;
+    }
+}
+#endif
+// x[i] *= sigmoid(g[i]) (or writes directly to out_half as FP16 when given, skipping a separate cast_half launch)
+__global__ void ink_gate(float* x, const float* g, size_t count, ink_half* out_half = nullptr) {
+    if (out_half && (count & 3) == 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0 && (reinterpret_cast<uintptr_t>(g) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(out_half) & 7) == 0) {
+        const size_t i4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i4 >= (count >> 2)) return;
+        const float4 xv = reinterpret_cast<const float4*>(x)[i4];
+        const float4 gv = reinterpret_cast<const float4*>(g)[i4];
+        ink_half h[4] = {
+            ink_to_half(xv.x / (1.0f + expf(-gv.x))),
+            ink_to_half(xv.y / (1.0f + expf(-gv.y))),
+            ink_to_half(xv.z / (1.0f + expf(-gv.z))),
+            ink_to_half(xv.w / (1.0f + expf(-gv.w))),
+        };
+        reinterpret_cast<uint2*>(out_half)[i4] = *reinterpret_cast<const uint2*>(h);
+        return;
+    }
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < count) x[i] = x[i] / (1.0f + expf(-g[i]));
+    if (i < count) {
+        const float v = x[i] / (1.0f + expf(-g[i]));
+        if (out_half) out_half[i] = ink_to_half(v);
+        else x[i] = v;
+    }
 }
 __global__ void ink_add(float* x, const float* y, size_t count) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -710,7 +860,8 @@ template<int G>
 __global__ void __launch_bounds__(128) ink_attention_split(const float* q, const float* r, const float* sinks, const ink_half* cache_k,
                                                            const ink_half* cache_v, const float* rel_bias, size_t heads, size_t kv_heads,
                                                            size_t rel, size_t extent, size_t window, size_t position, const uint64_t* at,
-                                                           size_t capacity, size_t splits, float* part_ml, float* part_o) {
+                                                           size_t capacity, size_t splits, float* part_ml, float* part_o,
+                                                           const float* gate = nullptr, float* out = nullptr, uint32_t* attn_done = nullptr) {
     // (32-bit indices and bounded unrolls: 64-bit remainders and full unrolls took 256 VGPRs and 980 bytes of scratch a thread)
     constexpr uint32_t D = 128, C = 128;
     __shared__ float qs[G][D], rs[G][16], probs[G][C], reduce[4][G];
@@ -822,12 +973,57 @@ __global__ void __launch_bounds__(128) ink_attention_split(const float* q, const
         }
         __syncthreads();
     }
+    if (splits == 1 && out) {
+        #pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const size_t rh = size_t(row) * heads + kvh * G + g;
+            const float mx = run_max[g];
+            const float top = fmaxf(0.0f, mx);
+            float total = expf(-top), value = 0.0f;
+            if (mx != -INFINITY) {
+                const float w = expf(mx - top);
+                total += run_sum[g] * w;
+                value = acc[g] * w;
+            }
+            out[rh * D + t] = value / total / (gate ? 1.0f + expf(-gate[rh * D + t]) : 1.0f);
+        }
+        return;
+    }
     #pragma unroll
     for (int g = 0; g < G; ++g) {
         const size_t at_part = (size_t(row) * heads + kvh * G + g) * splits + split;
-        if (t == 0) { part_ml[at_part * 2] = run_max[g]; part_ml[at_part * 2 + 1] = run_sum[g]; }
-        part_o[at_part * D + t] = acc[g];
+        if (t == 0) {
+            ink_agent_store(&part_ml[at_part * 2], run_max[g]);
+            ink_agent_store(&part_ml[at_part * 2 + 1], run_sum[g]);
+        }
+        ink_agent_store(&part_o[at_part * D + t], acc[g]);
     }
+    if (!out || !attn_done) return;
+    ink_agent_release();
+    __syncthreads();
+    __shared__ bool last_split;
+    const size_t done_idx = size_t(row) * kv_heads + kvh;
+    if (t == 0) last_split = atomicAdd(&attn_done[done_idx], 1u) == uint32_t(splits - 1);
+    __syncthreads();
+    if (!last_split) return;
+    ink_agent_acquire();
+    #pragma unroll
+    for (int g = 0; g < G; ++g) {
+        const size_t rh = size_t(row) * heads + kvh * G + g;
+        float top = 0.0f;
+        for (size_t s = 0; s < splits; ++s) top = fmaxf(top, ink_agent_load(&part_ml[(rh * splits + s) * 2]));
+        float total = expf(-top), value = 0.0f;
+        for (size_t s = 0; s < splits; ++s) {
+            const float mx = ink_agent_load(&part_ml[(rh * splits + s) * 2]);
+            if (mx == -INFINITY) continue;
+            const float w = expf(mx - top);
+            total += ink_agent_load(&part_ml[(rh * splits + s) * 2 + 1]) * w;
+            value += ink_agent_load(&part_o[(rh * splits + s) * D + t]) * w;
+        }
+        out[rh * D + t] = value / total / (gate ? 1.0f + expf(-gate[rh * D + t]) : 1.0f);
+    }
+    __syncthreads();
+    if (t == 0) attn_done[done_idx] = 0u;
 }
 // The splits of ink_attention_split folded with the sink's zero logit: out[row][head][dim] (a block a row and head, a thread a dimension),
 // times sigmoid(gate) where given
@@ -899,13 +1095,16 @@ __global__ void __launch_bounds__(128) ink_attention_wmma(const float* q, const 
     Float8 acc[8];
     #pragma unroll
     for (int t = 0; t < 8; ++t) acc[t] = Float8{};
+    constexpr float log2e = 1.4426950408889634f;
+    const float inv_l2 = inv * log2e;
     for (size_t kb = key_begin; kb < key_end; kb += KT) {
-        // the tile's K rows and V columns
+        // the tile's K rows and V columns (kb_mod hoisted out of inner loop)
+        const size_t kb_mod = kb % capacity;
         for (size_t idx = threadIdx.x; idx < KT * D / 8; idx += blockDim.x) {
             const size_t key = idx / (D / 8), c = (idx % (D / 8)) * 8;
             Half8 v8{}, k8{};
             if (kb + key < key_end) {
-                const size_t at = (ink_wrap(kb % capacity + key, capacity) * kv_heads + kvh) * D + c;
+                const size_t at = (ink_wrap(kb_mod + key, capacity) * kv_heads + kvh) * D + c;
                 k8 = *reinterpret_cast<const Half8*>(cache_k + at);
                 v8 = *reinterpret_cast<const Half8*>(cache_v + at);
             }
@@ -913,10 +1112,10 @@ __global__ void __launch_bounds__(128) ink_attention_wmma(const float* q, const 
             #pragma unroll
             for (int j = 0; j < 8; ++j) vt[(c + j) * VS + key] = v8[j];
         }
-        // the wave's bias over the distances (position + row0 + M) - (kb + N): index KT - 1 + M - N
+        // skip causal-masked tiles for earlier waves (all waves still participate in tile load & barrier)
+        const bool wave_active = row0 < rows && kb <= position + min(row0 + 15, rows - 1);
         const long long dmin = (long long)(position + row0) - (long long)kb - (long long)(KT - 1);
-        // (a tile whose distances are all past the table's extent has no bias)
-        const bool biased = dmin < (long long)extent;
+        const bool biased = wave_active && dmin < (long long)extent;
         if (biased)
         #pragma unroll
         for (int t = 0; t < int((KT + 15 + 15) / 16); ++t) {   // (KT + 15 distances)
@@ -929,66 +1128,70 @@ __global__ void __launch_bounds__(128) ink_attention_wmma(const float* q, const 
             }
             const Float8 c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ra, b, Float8{});
             #pragma unroll
-            for (int i = 0; i < 8; ++i) bias[((lane / 16) * 8 + i) * TS + t * 16 + lane % 16] = c[i];
+            for (int i = 0; i < 8; ++i) bias[((lane / 16) * 8 + i) * TS + t * 16 + lane % 16] = c[i] * log2e;
         }
         __syncthreads();
-        // the logits of 16 rows x KT keys
-        Float8 sc[KT / 16];
-        #pragma unroll
-        for (int n = 0; n < int(KT / 16); ++n) {
-            Float8 c{};
-            #pragma unroll
-            for (int step = 0; step < 8; ++step) {
-                const Half8 b = ink_frag(kt + (n * 16 + lane % 16) * KS + step * 16 + kl);
-                c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(qa[step], b, c);
-            }
-            sc[n] = c;
-        }
-        float tile_max[8];
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const size_t M = (lane / 16) * 8 + i, qpos = position + row0 + M;
-            float mx = -INFINITY;
+        if (wave_active) {
+            // the logits of 16 rows x KT keys
+            Float8 sc[KT / 16];
             #pragma unroll
             for (int n = 0; n < int(KT / 16); ++n) {
-                const size_t N = n * 16 + lane % 16, kpos = kb + N;
-                const bool valid = row0 + M < rows && kpos <= qpos && (!window || qpos - kpos < window);
-                const float logit = valid ? sc[n][i] * inv + (biased ? bias[M * TS + KT - 1 + M - N] : 0.0f) - sink[i] : -INFINITY;
-                sc[n][i] = logit;
-                mx = fmaxf(mx, logit);
+                Float8 c{};
+                #pragma unroll
+                for (int step = 0; step < 8; ++step) {
+                    const Half8 b = ink_frag(kt + (n * 16 + lane % 16) * KS + step * 16 + kl);
+                    c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(qa[step], b, c);
+                }
+                sc[n] = c;
             }
+            float tile_max[8];
             #pragma unroll
-            for (int off = 8; off; off >>= 1) mx = fmaxf(mx, __shfl_xor(mx, off, 32));
-            tile_max[i] = mx;
-        }
-        __syncthreads();
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const size_t M = (lane / 16) * 8 + i;
-            const float next = fmaxf(run_max[i], tile_max[i]), correction = expf(run_max[i] - next);
-            float sum = 0.0f;
-            #pragma unroll
-            for (int n = 0; n < int(KT / 16); ++n) {
-                const float p = expf(sc[n][i] - next);
-                sum += p;
-                probs[M * (2 * TS) + n * 16 + lane % 16] = _Float16(p);
+            for (int i = 0; i < 8; ++i) {
+                const size_t M = (lane / 16) * 8 + i, qpos = position + row0 + M;
+                const float sink_l2 = sink[i] * log2e;
+                float mx = -INFINITY;
+                #pragma unroll
+                for (int n = 0; n < int(KT / 16); ++n) {
+                    const size_t N = n * 16 + lane % 16, kpos = kb + N;
+                    const bool valid = row0 + M < rows && kpos <= qpos && (!window || qpos - kpos < window);
+                    const float logit = valid ? sc[n][i] * inv_l2 + (biased ? bias[M * TS + KT - 1 + M - N] : 0.0f) - sink_l2 : -INFINITY;
+                    sc[n][i] = logit;
+                    mx = fmaxf(mx, logit);
+                }
+                #pragma unroll
+                for (int off = 8; off; off >>= 1) mx = fmaxf(mx, __shfl_xor(mx, off, 32));
+                tile_max[i] = mx;
             }
+            // bias/probs are strictly per-wave (wave32 SIMD lockstep: no workgroup __syncthreads needed!)
+            __builtin_amdgcn_wave_barrier();
             #pragma unroll
-            for (int off = 8; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
-            run_sum[i] = run_sum[i] * correction + sum;
-            run_max[i] = next;
+            for (int i = 0; i < 8; ++i) {
+                const size_t M = (lane / 16) * 8 + i;
+                const float next = fmaxf(run_max[i], tile_max[i]), correction = exp2f(run_max[i] - next);
+                float sum = 0.0f;
+                #pragma unroll
+                for (int n = 0; n < int(KT / 16); ++n) {
+                    const float p = exp2f(sc[n][i] - next);
+                    sum += p;
+                    probs[M * (2 * TS) + n * 16 + lane % 16] = _Float16(p);
+                }
+                #pragma unroll
+                for (int off = 8; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
+                run_sum[i] = run_sum[i] * correction + sum;
+                run_max[i] = next;
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) acc[t][i] *= correction;
+            }
+            __builtin_amdgcn_wave_barrier();
+            // the values: probabilities (16 x KT) x V (KT x 128)
             #pragma unroll
-            for (int t = 0; t < 8; ++t) acc[t][i] *= correction;
-        }
-        __syncthreads();
-        // the values: probabilities (16 x KT) x V (KT x 128)
-        #pragma unroll
-        for (int step = 0; step < int(KT / 16); ++step) {
-            const Half8 a = ink_frag(probs + (lane % 16) * (2 * TS) + step * 16 + kl);
-            #pragma unroll
-            for (int t = 0; t < 8; ++t) {
-                const Half8 b = ink_frag(vt + (t * 16 + lane % 16) * VS + step * 16 + kl);
-                acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc[t]);
+            for (int step = 0; step < int(KT / 16); ++step) {
+                const Half8 a = ink_frag(probs + (lane % 16) * (2 * TS) + step * 16 + kl);
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    const Half8 b = ink_frag(vt + (t * 16 + lane % 16) * VS + step * 16 + kl);
+                    acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc[t]);
+                }
             }
         }
         __syncthreads();
@@ -1170,13 +1373,14 @@ __global__ void __launch_bounds__(128) ink_attention_mma(const float* q, const f
 // The router (one block a row): sigmoid of the logits, the top `used` of sigmoid + bias, their sigmoids normalized to a sum of
 // one and times `scale`.
 // (one block of 256 threads a row, a thread an expert; each round the highest score, the lowest index among equals)
-__device__ __forceinline__ void ink_route_row(const volatile float* l, const float* bias, size_t experts, size_t used, float scale,
-                                              int32_t* selected, float* weights) {
+__device__ __forceinline__ void ink_route_row(const float* l, const float* bias, size_t experts, size_t used, float scale,
+                                              int32_t* selected, float* weights, uint32_t* counts = nullptr, bool agent_coherent = false) {
     __shared__ float scores[256], probs[256];
     __shared__ float chosen[16];
     __shared__ int chosen_index[16];
     for (size_t e = threadIdx.x; e < experts; e += blockDim.x) {
-        const float prob = 1.0f / (1.0f + expf(-l[e]));
+        const float lv = agent_coherent ? ink_agent_load(l + e) : l[e];
+        const float prob = 1.0f / (1.0f + expf(-lv));
         probs[e] = prob;
         scores[e] = prob + (bias ? bias[e] : 0.0f);
     }
@@ -1191,9 +1395,12 @@ __device__ __forceinline__ void ink_route_row(const volatile float* l, const flo
     if (threadIdx.x == 0) {
         float sum = 0.0f;
         for (size_t k = 0; k < used; ++k) sum += chosen[k];
+        const float inv_sum = scale / (sum + 1e-20f);
         for (size_t k = 0; k < used; ++k) {
-            selected[k] = int32_t(chosen_index[k]);
-            weights[k] = chosen[k] / (sum + 1e-20f) * scale;
+            const int32_t idx = int32_t(chosen_index[k]);
+            selected[k] = idx;
+            weights[k] = chosen[k] * inv_sum;
+            if (counts) counts[idx] += 1u;
         }
     }
 }
@@ -1201,10 +1408,59 @@ __global__ void __launch_bounds__(256) ink_route(const float* logits, const floa
                                                  int32_t* selected, float* weights) {
     ink_route_row(logits + size_t(blockIdx.x) * experts, bias, experts, used, scale, selected + blockIdx.x * used, weights + blockIdx.x * used);
 }
-// A decode row's router (F32, 8 experts per block of 256 threads with `in` staged once in shared memory) and routing by the last block.
+// A decode row's router (F32) and routing by the last block (with fused expert counts and Q8 activation pre-quantization on HIP).
+// On HIP/RDNA4: 4 experts per block of 256 threads (2 waves = 64 lanes/expert -> 256 waves across GPU), zero LDS for `in`,
+// block 0 pre-quantizes `in -> q8_in` in parallel with the router dot product (zero critical-path serialization).
+#if defined(__HIPCC__)
 __global__ void __launch_bounds__(256) ink_router_route(const float* router, size_t experts, size_t hidden, const float* in, float* logits,
                                                         const float* bias, size_t used, float scale, int32_t* selected, float* weights,
-                                                        uint32_t* done) {
+                                                        uint32_t* done, uint32_t* counts, uint32_t* q8_in) {
+    __shared__ float wsum[4][2];
+    const size_t n4 = hidden >> 2;
+    const float4* in4 = reinterpret_cast<const float4*>(in);
+    const size_t sub_e = threadIdx.x >> 6, sub_lane = threadIdx.x & 63, e = size_t(blockIdx.x) * 4 + sub_e;
+    if (q8_in && sub_lane == 0) {
+        const size_t groups = hidden >> 5;
+        const size_t g = size_t(blockIdx.x) * 4 + sub_e;
+        if (g < groups) {
+            uint32_t* xq = q8_in;
+            float* xd = reinterpret_cast<float*>(q8_in + (hidden >> 2));
+            float* xs_sum = xd + groups;
+            gemv_q8_group(in + g * 32, xq + g * 8, xd + g, xs_sum + g);
+        }
+    }
+    if (e < experts) {
+        const float4* w4 = reinterpret_cast<const float4*>(router + e * hidden);
+        float sum = 0.0f;
+        for (size_t c = sub_lane; c < n4; c += 64) {
+            const float4 a = w4[c], x = in4[c];
+            sum = fmaf(a.x, x.x, fmaf(a.y, x.y, fmaf(a.z, x.z, fmaf(a.w, x.w, sum))));
+        }
+        #pragma unroll
+        for (int off = 16; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
+        if ((sub_lane & 31) == 0) wsum[sub_e][sub_lane >> 5] = sum;
+    }
+    __syncthreads();
+    if (threadIdx.x < 4) {
+        const size_t ee = size_t(blockIdx.x) * 4 + threadIdx.x;
+        if (ee < experts) ink_agent_store(logits + ee, wsum[threadIdx.x][0] + wsum[threadIdx.x][1]);
+    }
+    ink_agent_release();
+    __syncthreads();
+    __shared__ bool last;
+    if (threadIdx.x == 0) last = atomicAdd(done, 1u) == gridDim.x - 1;
+    __syncthreads();
+    if (!last) return;
+    ink_agent_acquire();
+    ink_route_row(logits, bias, experts, used, scale, selected, weights, counts, true);
+    __syncthreads();
+    if (threadIdx.x == 0) *done = 0;
+}
+#else
+__global__ void __launch_bounds__(256) ink_router_route(const float* router, size_t experts, size_t hidden, const float* in, float* logits,
+                                                        const float* bias, size_t used, float scale, int32_t* selected, float* weights,
+                                                        uint32_t* done, uint32_t* counts, uint32_t* q8_in) {
+    (void)q8_in;
     extern __shared__ __align__(16) float ink_router_xs[];
     const size_t n4 = hidden >> 2;
     const float4* in4 = reinterpret_cast<const float4*>(in);
@@ -1220,18 +1476,20 @@ __global__ void __launch_bounds__(256) ink_router_route(const float* router, siz
             sum += a.x * x.x + a.y * x.y + a.z * x.z + a.w * x.w;
         }
         for (int off = 16; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
-        if (lane == 0) logits[e] = sum;
+        if (lane == 0) ink_agent_store(logits + e, sum);
     }
-    __threadfence();
+    ink_agent_release();
     __syncthreads();
     __shared__ bool last;
     if (threadIdx.x == 0) last = atomicAdd(done, 1u) == gridDim.x - 1;
     __syncthreads();
     if (!last) return;
-    __threadfence();
-    ink_route_row(logits, bias, experts, used, scale, selected, weights);
+    ink_agent_acquire();
+    ink_route_row(logits, bias, experts, used, scale, selected, weights, counts, true);
+    __syncthreads();
     if (threadIdx.x == 0) *done = 0;
 }
+#endif
 // A lane's share of an expert row's dot with x (NVFP4, Q8_0 and BF16 in their own loops, every other type a weight at a time); the
 // wave's lanes sum them after
 template<int kind>
@@ -1313,9 +1571,227 @@ __global__ void ink_experts_situ(const uint8_t* const* experts, size_t ffn, size
     const float a = beta * tanhf(g / beta) / (1.0f + expf(-g));
     act[pair * ffn + c] = a * (linear_beta > 0.0f ? linear_beta * tanhf(u / linear_beta) : u);
 }
-// Fast decode NVFP4 dot product over 8 lanes per row (4 rows per warp, 32 rows per block) with `x` staged in shared memory:
-// lanes 0..3 read the 4 sub-blocks of block 2k (36 contiguous bytes), lanes 4..7 read block 2k+1 (36 contiguous bytes) -> 100% coalesced,
-// 4-byte aligned uint32 loads, and zero global re-reads of x.
+// Fast decode NVFP4 & Q8_0 experts on HIP/RDNA4:
+// Zero LDS for activations (pre-quantized Q8_0 in L2 via ink_router_route / fused into situ epilogue),
+// hardware v_perm_b32 + sdot4 for NVFP4 (zero LDS LUT bank conflicts, 600 GB/s class), exact LANES=8/4 matching cols.
+#if defined(__HIPCC__)
+__host__ __device__ __forceinline__ size_t ink_q8_vec_words(size_t cols) {
+    return ((cols >> 2) + (cols >> 4) + 3u) & ~size_t(3u);
+}
+__device__ __forceinline__ uint32_t ink_e2m1_s8x4(uint32_t nibbles) {
+    const uint32_t sel = nibbles & 0x07070707u;
+    const uint32_t pos = __builtin_amdgcn_perm(0x0C080604u, 0x03020100u, sel);
+    const uint32_t neg = __builtin_amdgcn_perm(0xF4F8FAFCu, 0xFDFEFF00u, sel);
+    const uint32_t mask = ((nibbles & 0x08080808u) >> 3) * 255u;
+    return (neg & mask) | (pos & ~mask);
+}
+__device__ __forceinline__ int ink_nvfp4_sub_dot(uint32_t c0, uint32_t c1, const uint4& xv) {
+    int isum = gemv_dot_s8s8(ink_e2m1_s8x4(c0), xv.x, 0);
+    isum = gemv_dot_s8s8(ink_e2m1_s8x4(c0 >> 4), xv.z, isum);
+    isum = gemv_dot_s8s8(ink_e2m1_s8x4(c1), xv.y, isum);
+    isum = gemv_dot_s8s8(ink_e2m1_s8x4(c1 >> 4), xv.w, isum);
+    return isum;
+}
+template<int LANES>
+__device__ __forceinline__ float ink_nvfp4_sdot4_hip(const uint8_t* w, size_t cols, const uint32_t* xq, const float* xd, unsigned sub_lane) {
+    float sum = 0.0f;
+    const size_t subs = cols >> 4;
+    for (size_t sub = sub_lane; sub < subs; sub += LANES) {
+        const uint8_t* b = w + (sub >> 2) * ink_nvfp4_block;
+        const size_t s = sub & 3;
+        const uint32_t* cp = reinterpret_cast<const uint32_t*>(b + 4 + s * 8);
+        const uint32_t c0 = cp[0], c1 = cp[1];
+        const uint4 xv = *reinterpret_cast<const uint4*>(xq + sub * 4);
+        const float sc = ink_ue4m3(b[s]) * xd[sub >> 1];
+        sum = fmaf(float(ink_nvfp4_sub_dot(c0, c1, xv)), sc, sum);
+    }
+    return sum;
+}
+template<int LANES>
+__global__ void __launch_bounds__(256) ink_experts_nvfp4_sdot4(const uint8_t* const* experts, size_t rows, size_t cols, size_t row_bytes,
+                                                               const float* scale, const int32_t* selected, size_t used,
+                                                               const uint32_t* q8_base, bool shared_input, float* out) {
+    const size_t pair = blockIdx.y;
+    const int32_t e = selected[pair];
+    const uint8_t* base = experts[e];
+    const unsigned sub_lane = threadIdx.x & (LANES - 1);
+    const size_t rows_per_block = blockDim.x / LANES;
+    const size_t row = size_t(blockIdx.x) * rows_per_block + (threadIdx.x / LANES);
+    if (!base) { if (sub_lane == 0 && row < rows) out[pair * rows + row] = 0.0f; return; }
+    const uint32_t* q8 = q8_base + (shared_input ? pair / used : pair) * ink_q8_vec_words(cols);
+    const float* xd = reinterpret_cast<const float*>(q8 + (cols >> 2));
+    float sum = row < rows ? ink_nvfp4_sdot4_hip<LANES>(base + row * row_bytes, cols, q8, xd, sub_lane) : 0.0f;
+    #pragma unroll
+    for (unsigned off = LANES / 2; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
+    if (sub_lane == 0 && row < rows) out[pair * rows + row] = sum * (scale ? scale[e] : 1.0f);
+}
+__global__ void __launch_bounds__(256) ink_experts_situ_nvfp4_sdot4(const uint8_t* const* experts, size_t ffn, size_t cols, size_t row_bytes,
+                                                                    const float* scale, const int32_t* selected, size_t used,
+                                                                    const uint32_t* q8_in, float beta, float linear_beta, float* act,
+                                                                    uint32_t* q8_act, size_t ffn_full, size_t gate_row0) {
+    __shared__ float act_grp[32];
+    (void)used;
+    const size_t pair = blockIdx.y;
+    const int32_t e = selected[pair];
+    const uint8_t* base = experts[e];
+    const unsigned sub_lane = threadIdx.x & 7;
+    const unsigned local_r = threadIdx.x >> 3;
+    const size_t c = size_t(blockIdx.x) * 32 + local_r;
+    if (!base) {
+        if (sub_lane == 0 && c < ffn) {
+            if (act) act[pair * ffn + c] = 0.0f;
+            act_grp[local_r] = 0.0f;
+        }
+        if (q8_act) {
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                uint32_t* dst = q8_act + pair * ink_q8_vec_words(ffn);
+                float* dxd = reinterpret_cast<float*>(dst + (ffn >> 2));
+                float* dxs = dxd + (ffn >> 5);
+                gemv_q8_group(act_grp, dst + blockIdx.x * 8, dxd + blockIdx.x, dxs + blockIdx.x);
+            }
+        }
+        return;
+    }
+    const float* xd = reinterpret_cast<const float*>(q8_in + (cols >> 2));
+    float g = 0.0f, u = 0.0f;
+    if (c < ffn) {
+        // Interleave gate & up in one loop: reads q8_in once and issues both weight loads in parallel (2x MLP)
+        const uint8_t* wg = base + (gate_row0 + c) * row_bytes;
+        const uint8_t* wu = base + (ffn_full + gate_row0 + c) * row_bytes;
+        const size_t subs = cols >> 4;
+        for (size_t sub = sub_lane; sub < subs; sub += 8) {
+            const size_t blk_off = (sub >> 2) * ink_nvfp4_block, s = sub & 3;
+            const uint8_t* bg = wg + blk_off;
+            const uint8_t* bu = wu + blk_off;
+            const uint32_t* cpg = reinterpret_cast<const uint32_t*>(bg + 4 + s * 8);
+            const uint32_t* cpu = reinterpret_cast<const uint32_t*>(bu + 4 + s * 8);
+            const uint32_t cg0 = cpg[0], cg1 = cpg[1], cu0 = cpu[0], cu1 = cpu[1];
+            const uint8_t sg = bg[s], su = bu[s];
+            const uint4 xv = *reinterpret_cast<const uint4*>(q8_in + sub * 4);
+            const float xdv = xd[sub >> 1];
+            g = fmaf(float(ink_nvfp4_sub_dot(cg0, cg1, xv)), ink_ue4m3(sg) * xdv, g);
+            u = fmaf(float(ink_nvfp4_sub_dot(cu0, cu1, xv)), ink_ue4m3(su) * xdv, u);
+        }
+    }
+    #pragma unroll
+    for (unsigned off = 4; off; off >>= 1) { g += __shfl_xor(g, off, 32); u += __shfl_xor(u, off, 32); }
+    if (sub_lane == 0 && c < ffn) {
+        const float factor = scale ? scale[e] : 1.0f;
+        g *= factor;
+        u *= factor;
+        const float a = beta * tanhf(g / beta) / (1.0f + expf(-g));
+        const float val = a * (linear_beta > 0.0f ? linear_beta * tanhf(u / linear_beta) : u);
+        if (act) act[pair * ffn + c] = val;
+        if (q8_act) act_grp[local_r] = val;
+    }
+    if (q8_act) {
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            uint32_t* dst = q8_act + pair * ink_q8_vec_words(ffn);
+            float* dxd = reinterpret_cast<float*>(dst + (ffn >> 2));
+            float* dxs = dxd + (ffn >> 5);
+            gemv_q8_group(act_grp, dst + blockIdx.x * 8, dxd + blockIdx.x, dxs + blockIdx.x);
+        }
+    }
+}
+// Zero-LDS Q8_0 gate/up+SITU reading pre-quantized L2-cached q8_in (and optionally writing q8_act for zero-LDS down).
+__global__ void __launch_bounds__(256) ink_experts_situ_q8_preq(const uint8_t* const* experts, size_t ffn, size_t cols, size_t row_bytes,
+                                                                const float* scale, const int32_t* selected, size_t used, const uint32_t* q8_in,
+                                                                float beta, float linear_beta, float* act, uint32_t* q8_act,
+                                                                size_t ffn_full, size_t gate_row0) {
+    __shared__ float act_grp[32];
+    (void)used;
+    const size_t pair = blockIdx.y;
+    const int32_t e = selected[pair];
+    const uint8_t* base = experts[e];
+    const unsigned sub_lane = threadIdx.x & 7;
+    const unsigned local_r = threadIdx.x >> 3;
+    const size_t c = size_t(blockIdx.x) * 32 + local_r;
+    if (!base) {
+        if (sub_lane == 0 && c < ffn) {
+            if (act) act[pair * ffn + c] = 0.0f;
+            act_grp[local_r] = 0.0f;
+        }
+        if (q8_act) {
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                uint32_t* dst = q8_act + pair * ink_q8_vec_words(ffn);
+                float* dxd = reinterpret_cast<float*>(dst + (ffn >> 2));
+                float* dxs = dxd + (ffn >> 5);
+                gemv_q8_group(act_grp, dst + blockIdx.x * 8, dxd + blockIdx.x, dxs + blockIdx.x);
+            }
+        }
+        return;
+    }
+    const size_t groups = cols >> 5;
+    const uint32_t* xq = q8_in;
+    const float* xd = reinterpret_cast<const float*>(q8_in + (cols >> 2));
+    const float* xs_sum = xd + groups;
+    const GemvQ8Input qin{xq, xd, xs_sum, 0};
+    float gsum = 0.0f, usum = 0.0f;
+    if (c < ffn) {
+        const uint8_t* wg = base + (gate_row0 + c) * row_bytes;
+        const uint8_t* wu = base + (ffn_full + gate_row0 + c) * row_bytes;
+        for (size_t u = sub_lane; u < groups; u += 8) {
+            float rg[1], ru[1];
+            GemvQ8<8>::template dots<1, 0>(wg, u, qin, rg);
+            GemvQ8<8>::template dots<1, 0>(wu, u, qin, ru);
+            gsum += rg[0];
+            usum += ru[0];
+        }
+    }
+    #pragma unroll
+    for (unsigned off = 4; off; off >>= 1) { gsum += __shfl_xor(gsum, off, 32); usum += __shfl_xor(usum, off, 32); }
+    if (sub_lane == 0 && c < ffn) {
+        const float factor = scale ? scale[e] : 1.0f;
+        gsum *= factor;
+        usum *= factor;
+        const float a = beta * tanhf(gsum / beta) / (1.0f + expf(-gsum));
+        const float val = a * (linear_beta > 0.0f ? linear_beta * tanhf(usum / linear_beta) : usum);
+        if (act) act[pair * ffn + c] = val;
+        if (q8_act) act_grp[local_r] = val;
+    }
+    if (q8_act) {
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            uint32_t* dst = q8_act + pair * ink_q8_vec_words(ffn);
+            float* dxd = reinterpret_cast<float*>(dst + (ffn >> 2));
+            float* dxs = dxd + (ffn >> 5);
+            gemv_q8_group(act_grp, dst + blockIdx.x * 8, dxd + blockIdx.x, dxs + blockIdx.x);
+        }
+    }
+}
+template<int LANES>
+__global__ void __launch_bounds__(256) ink_experts_q8_preq(const uint8_t* const* experts, size_t rows, size_t cols, size_t row_bytes,
+                                                           const float* scale, const int32_t* selected, size_t used,
+                                                           const uint32_t* q8_base, bool shared_input, float* out) {
+    const size_t pair = blockIdx.y;
+    const int32_t e = selected[pair];
+    const uint8_t* base = experts[e];
+    const unsigned sub_lane = threadIdx.x & (LANES - 1);
+    const size_t rows_per_block = blockDim.x / LANES;
+    const size_t row = size_t(blockIdx.x) * rows_per_block + (threadIdx.x / LANES);
+    if (!base) { if (sub_lane == 0 && row < rows) out[pair * rows + row] = 0.0f; return; }
+    const size_t groups = cols >> 5;
+    const uint32_t* q8 = q8_base + (shared_input ? pair / used : pair) * ink_q8_vec_words(cols);
+    const float* xd = reinterpret_cast<const float*>(q8 + (cols >> 2));
+    const float* xs_sum = xd + groups;
+    const GemvQ8Input qin{q8, xd, xs_sum, 0};
+    float sum = 0.0f;
+    if (row < rows) {
+        const uint8_t* w = base + row * row_bytes;
+        for (size_t u = sub_lane; u < groups; u += LANES) {
+            float r[1];
+            GemvQ8<8>::template dots<1, 0>(w, u, qin, r);
+            sum += r[0];
+        }
+    }
+    #pragma unroll
+    for (unsigned off = LANES / 2; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
+    if (sub_lane == 0 && row < rows) out[pair * rows + row] = sum * (scale ? scale[e] : 1.0f);
+}
+#endif
 __device__ __forceinline__ float ink_nvfp4_dot8(const uint8_t* w, size_t cols, const float4* xs4, unsigned sub_lane) {
     float sum = 0.0f;
     const size_t subs = cols >> 4;
@@ -1725,7 +2201,20 @@ __global__ void ink_gather_half(const float* in, const int32_t* order, size_t pa
     const size_t i = blockIdx.x;
     if (i >= pairs) return;
     const size_t source = by_token ? size_t(order[i]) / used : size_t(order[i]);
-    for (size_t c = threadIdx.x; c < cols; c += blockDim.x) out[i * cols + c] = ink_to_half(in[source * cols + c]);
+    const float* src = in + source * cols;
+    ink_half* dst = out + i * cols;
+    if ((cols & 3) == 0 && (reinterpret_cast<uintptr_t>(src) & 15) == 0 && (reinterpret_cast<uintptr_t>(dst) & 7) == 0) {
+        const size_t n4 = cols >> 2;
+        const float4* s4 = reinterpret_cast<const float4*>(src);
+        uint2* d4 = reinterpret_cast<uint2*>(dst);
+        for (size_t c = threadIdx.x; c < n4; c += blockDim.x) {
+            const float4 v = s4[c];
+            ink_half h[4] = {ink_to_half(v.x), ink_to_half(v.y), ink_to_half(v.z), ink_to_half(v.w)};
+            d4[c] = *reinterpret_cast<const uint2*>(h);
+        }
+        return;
+    }
+    for (size_t c = threadIdx.x; c < cols; c += blockDim.x) dst[c] = ink_to_half(src[c]);
 }
 // One tile's pairs (up to 64 of one expert) against 128 rows of its expert's matrix: a wave 16 rows, its weights decoded once a
 // k-step for the tile's four groups of 16 pairs, whose inputs the block stages in LDS 128 columns at a time. NVFP4: each k-step of 16
@@ -1766,19 +2255,29 @@ __global__ void __launch_bounds__(256) ink_experts_wmma(const uint8_t* weights, 
         Half8 bw[2];
         float d = 1.0f;
         if (kind == 40) {
+            // Hardware v_perm_b32 FP16 decode: every doubled E2M1 value {0,1,2,3,4,6,8,12} has FP16 low byte 0x00
+            // and high byte in {0x00,0x3C,0x40,0x42,0x44,0x46,0x48,0x4A} | sign_bit (bit 7). Zero LDS, zero extra VGPRs.
+            using Half2 = _Float16 __attribute__((ext_vector_type(2)));
             const uint8_t* b = w + (k / 64) * ink_nvfp4_block;
             #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const size_t sub = (k % 64) / 16 + h;
                 uint32_t codes;
                 memcpy(&codes, b + 4 + sub * 8 + kb, 4);
-                const float sd = ink_ue4m3(b[sub]);
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const unsigned byte = (codes >> (8 * i)) & 0xFF;
-                    bw[h][i] = _Float16(ink_e2m1(byte & 15) * sd);
-                    bw[h][i + 4] = _Float16(ink_e2m1(byte >> 4) * sd);
-                }
+                const _Float16 sdh = _Float16(ink_ue4m3(b[sub]));
+                const Half2 sd2{sdh, sdh};
+                const uint32_t hi_lo = __builtin_amdgcn_perm(0x4A484644u, 0x42403C00u, codes & 0x07070707u) | ((codes & 0x08080808u) << 4);
+                const uint32_t ch = codes >> 4;
+                const uint32_t hi_hi = __builtin_amdgcn_perm(0x4A484644u, 0x42403C00u, ch & 0x07070707u) | ((ch & 0x08080808u) << 4);
+                const uint32_t p0 = __builtin_amdgcn_perm(0u, hi_lo, 0x01040004u);
+                const uint32_t p1 = __builtin_amdgcn_perm(0u, hi_lo, 0x03040204u);
+                const uint32_t p2 = __builtin_amdgcn_perm(0u, hi_hi, 0x01040004u);
+                const uint32_t p3 = __builtin_amdgcn_perm(0u, hi_hi, 0x03040204u);
+                Half2 v0, v1, v2, v3;
+                memcpy(&v0, &p0, 4); memcpy(&v1, &p1, 4); memcpy(&v2, &p2, 4); memcpy(&v3, &p3, 4);
+                v0 *= sd2; v1 *= sd2; v2 *= sd2; v3 *= sd2;
+                bw[h][0] = v0[0]; bw[h][1] = v0[1]; bw[h][2] = v1[0]; bw[h][3] = v1[1];
+                bw[h][4] = v2[0]; bw[h][5] = v2[1]; bw[h][6] = v3[0]; bw[h][7] = v3[1];
             }
         } else if (kind == 8) {
             const uint8_t* b = w + (k / 32) * 34;
@@ -1830,6 +2329,137 @@ __global__ void __launch_bounds__(256) ink_experts_wmma(const uint8_t* weights, 
                 const size_t sorted = size_t(tile.first + local);
                 const size_t target = unsorted ? size_t(order[sorted]) : sorted;
                 out[target * out_stride + out_col0 + row] = result[g][i] * factor;
+            }
+        }
+    }
+#endif
+}
+// Fused gate + up + SITU -> FP16 half_act on RDNA4 matrix cores:
+// 4 waves compute 64 gate rows, 4 waves compute the matching 64 up rows sharing one xs LDS stage (halves half_in loads).
+// After the k-loop, gate waves reuse xs (17.4 KB >= 64*64*4 B) to hand gate values to up waves, which apply SITU -> _Float16 directly.
+// Zero extra LDS, zero extra VGPRs, eliminates m.gate_up global write/read and ink_situ_half kernel completely!
+template<int kind>
+__global__ void __launch_bounds__(256) ink_experts_wmma_situ(const uint8_t* weights, size_t ffn, size_t cols, const float* scale,
+                                                             const InkTile* tiles, const int32_t* tile_count, const ink_half* half,
+                                                             float beta, float linear_beta, ink_half* half_act, size_t row_bytes,
+                                                             size_t ffn_full, size_t gate_row0) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    if (int32_t(blockIdx.y) >= *tile_count) return;
+    using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+    using Float8 = float __attribute__((ext_vector_type(8)));
+    constexpr size_t STAGE = 128, XS = STAGE + 8;
+    constexpr int GROUPS = 4;
+    __shared__ __attribute__((aligned(16))) _Float16 xs[GROUPS * 16 * XS];
+    const InkTile tile = tiles[blockIdx.y];
+    const int groups = (tile.count + 15) / 16;
+    const size_t wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const size_t is_up = wave >> 2, sub_w = wave & 3;
+    const size_t local_c = sub_w * 16 + lane % 16;
+    const size_t c = size_t(blockIdx.x) * 64 + local_c;
+    const size_t w_row = (is_up ? ffn_full : 0) + gate_row0 + min(c, ffn - 1);
+    const uint8_t* w = weights + (size_t(tile.expert) * (2 * ffn_full) + w_row) * row_bytes;
+    const size_t kb = (lane / 16) * 4;
+    Float8 result[GROUPS];
+    #pragma unroll
+    for (int g = 0; g < GROUPS; ++g) result[g] = Float8{};
+    for (size_t k0 = 0; k0 < cols; k0 += STAGE) {
+        __syncthreads();
+        for (size_t idx = threadIdx.x; idx < GROUPS * 16 * (STAGE / 8); idx += blockDim.x) {
+            const size_t pair = idx / (STAGE / 8), col = (idx % (STAGE / 8)) * 8;
+            *reinterpret_cast<Half8*>(xs + pair * XS + col) = int32_t(pair) < tile.count && k0 + col < cols
+                ? *reinterpret_cast<const Half8*>(half + (size_t(tile.first) + pair) * cols + k0 + col) : Half8{};
+        }
+        __syncthreads();
+        for (size_t k = k0; k < min(cols, k0 + STAGE); k += 32) {
+            Half8 bw[2];
+            float d = 1.0f;
+            if (kind == 40) {
+                using Half2 = _Float16 __attribute__((ext_vector_type(2)));
+                const uint8_t* b = w + (k / 64) * ink_nvfp4_block;
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const size_t sub = (k % 64) / 16 + h;
+                    uint32_t codes;
+                    memcpy(&codes, b + 4 + sub * 8 + kb, 4);
+                    const _Float16 sdh = _Float16(ink_ue4m3(b[sub]));
+                    const Half2 sd2{sdh, sdh};
+                    const uint32_t hi_lo = __builtin_amdgcn_perm(0x4A484644u, 0x42403C00u, codes & 0x07070707u) | ((codes & 0x08080808u) << 4);
+                    const uint32_t ch = codes >> 4;
+                    const uint32_t hi_hi = __builtin_amdgcn_perm(0x4A484644u, 0x42403C00u, ch & 0x07070707u) | ((ch & 0x08080808u) << 4);
+                    const uint32_t p0 = __builtin_amdgcn_perm(0u, hi_lo, 0x01040004u);
+                    const uint32_t p1 = __builtin_amdgcn_perm(0u, hi_lo, 0x03040204u);
+                    const uint32_t p2 = __builtin_amdgcn_perm(0u, hi_hi, 0x01040004u);
+                    const uint32_t p3 = __builtin_amdgcn_perm(0u, hi_hi, 0x03040204u);
+                    Half2 v0, v1, v2, v3;
+                    memcpy(&v0, &p0, 4); memcpy(&v1, &p1, 4); memcpy(&v2, &p2, 4); memcpy(&v3, &p3, 4);
+                    v0 *= sd2; v1 *= sd2; v2 *= sd2; v3 *= sd2;
+                    bw[h][0] = v0[0]; bw[h][1] = v0[1]; bw[h][2] = v1[0]; bw[h][3] = v1[1];
+                    bw[h][4] = v2[0]; bw[h][5] = v2[1]; bw[h][6] = v3[0]; bw[h][7] = v3[1];
+                }
+            } else if (kind == 8) {
+                const uint8_t* b = w + (k / 32) * 34;
+                d = half_at(b);
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int8_t* q = reinterpret_cast<const int8_t*>(b + 2 + h * 16 + kb);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) { bw[h][i] = _Float16(float(q[i])); bw[h][i + 4] = _Float16(float(q[8 + i])); }
+                }
+            } else {
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const uint16_t* bf = reinterpret_cast<const uint16_t*>(w) + k + h * 16 + kb;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        bw[h][i] = _Float16(__uint_as_float(uint32_t(bf[i]) << 16));
+                        bw[h][i + 4] = _Float16(__uint_as_float(uint32_t(bf[8 + i]) << 16));
+                    }
+                }
+            }
+            #pragma unroll
+            for (int g = 0; g < GROUPS; ++g) {
+                if (g >= groups) break;
+                Half8 a[2];
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) a[h] = ink_frag(xs + (g * 16 + lane % 16) * XS + (k - k0) + h * 16 + kb);
+                if (kind == 8) {
+                    Float8 part = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[0], bw[0], Float8{});
+                    part = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[1], bw[1], part);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) result[g][i] += part[i] * d;
+                } else {
+                    result[g] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[0], bw[0], result[g]);
+                    result[g] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[1], bw[1], result[g]);
+                }
+            }
+        }
+    }
+    __syncthreads();
+    float* gate_buf = reinterpret_cast<float*>(xs);
+    const float factor = scale ? scale[tile.expert] : 1.0f;
+    if (!is_up) {
+        #pragma unroll
+        for (int g = 0; g < GROUPS; ++g) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int32_t local = int32_t(g * 16 + (lane / 16) * 8 + i);
+                if (local < tile.count) gate_buf[size_t(local) * 64 + local_c] = result[g][i] * factor;
+            }
+        }
+    }
+    __syncthreads();
+    if (!is_up || c >= ffn) return;
+    #pragma unroll
+    for (int g = 0; g < GROUPS; ++g) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int32_t local = int32_t(g * 16 + (lane / 16) * 8 + i);
+            if (local < tile.count) {
+                const float gv = gate_buf[size_t(local) * 64 + local_c];
+                const float uv = result[g][i] * factor;
+                const float a = beta * tanhf(gv / beta) / (1.0f + expf(-gv));
+                const float v = a * (linear_beta > 0.0f ? linear_beta * tanhf(uv / linear_beta) : uv);
+                half_act[size_t(tile.first + local) * ffn + c] = _Float16(v);
             }
         }
     }
@@ -1969,6 +2599,21 @@ __global__ void ink_scale_rows(float* rows, const float* scale, const int32_t* s
 // out[token] = sum over k of weights[token][k] * expert_out[token][k]
 __global__ void ink_combine(const float* expert_out, const float* weights, size_t used, size_t hidden, float* out) {
     const size_t token = blockIdx.x;
+    if ((hidden & 3) == 0 && (reinterpret_cast<uintptr_t>(expert_out) & 15) == 0 && (reinterpret_cast<uintptr_t>(out) & 15) == 0) {
+        const size_t n4 = hidden >> 2;
+        float4* o4 = reinterpret_cast<float4*>(out + token * hidden);
+        for (size_t c = threadIdx.x; c < n4; c += blockDim.x) {
+            float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+            for (size_t k = 0; k < used; ++k) {
+                const float wk = weights[token * used + k];
+                const float4 ev = reinterpret_cast<const float4*>(expert_out + (token * used + k) * hidden)[c];
+                acc.x = fmaf(wk, ev.x, acc.x); acc.y = fmaf(wk, ev.y, acc.y);
+                acc.z = fmaf(wk, ev.z, acc.z); acc.w = fmaf(wk, ev.w, acc.w);
+            }
+            o4[c] = acc;
+        }
+        return;
+    }
     for (size_t c = threadIdx.x; c < hidden; c += blockDim.x) {
         float value = 0.0f;
         for (size_t k = 0; k < used; ++k) value += weights[token * used + k] * expert_out[(token * used + k) * hidden + c];
@@ -1981,12 +2626,49 @@ struct InkControls { const float* source[4]; float* cur[4]; const float* message
 __device__ __forceinline__ const float* ink_ctrl_src(const InkControls& c, size_t j) { return j == 0 ? c.source[0] : j == 1 ? c.source[1] : j == 2 ? c.source[2] : c.source[3]; }
 __device__ __forceinline__ float* ink_ctrl_cur(const InkControls& c, size_t j) { return j == 0 ? c.cur[0] : j == 1 ? c.cur[1] : j == 2 ? c.cur[2] : c.cur[3]; }
 __device__ __forceinline__ const float* ink_ctrl_msg(const InkControls& c, size_t j) { return j == 0 ? c.message[0] : j == 1 ? c.message[1] : j == 2 ? c.message[2] : c.message[3]; }
-__global__ void ink_ctrl_in_many(InkControls c, size_t rows, size_t source_stride, size_t message_stride, size_t hidden, float* out) {
+__global__ void ink_ctrl_in_many(InkControls c, size_t rows, size_t source_stride, size_t message_stride, size_t hidden, float* out,
+                                 ink_half* out_half = nullptr) {
     __shared__ float shared[32];
     const size_t j = blockIdx.x / rows, row = blockIdx.x % rows;
     const float* src = ink_ctrl_src(c, j) + row * source_stride;
     float* cur = ink_ctrl_cur(c, j) + row * hidden;
+    const float* msg = ink_ctrl_msg(c, j) + row * message_stride;
     float* o = out + (j * rows + row) * 2 * hidden;
+    ink_half* oh = out_half ? out_half + (j * rows + row) * 2 * hidden : nullptr;
+    if ((hidden & 3) == 0 && (reinterpret_cast<uintptr_t>(src) & 15) == 0 && (reinterpret_cast<uintptr_t>(cur) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(msg) & 15) == 0 && (reinterpret_cast<uintptr_t>(o) & 15) == 0) {
+        const size_t n4 = hidden >> 2;
+        const float4* src4 = reinterpret_cast<const float4*>(src);
+        float4* cur4 = reinterpret_cast<float4*>(cur);
+        const float4* msg4 = reinterpret_cast<const float4*>(msg);
+        float sa = 0.0f, sb = 0.0f;
+        for (size_t i = threadIdx.x; i < n4; i += blockDim.x) {
+            const float4 x = src4[i], m = msg4[i];
+            if (cur != src) cur4[i] = x;
+            sa = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, fmaf(x.w, x.w, sa))));
+            sb = fmaf(m.x, m.x, fmaf(m.y, m.y, fmaf(m.z, m.z, fmaf(m.w, m.w, sb))));
+        }
+        const float scale_a = rsqrtf(ink_block_sum(sa, shared) / float(hidden) + 1e-6f);
+        const float scale_b = rsqrtf(ink_block_sum(sb, shared) / float(hidden) + 1e-6f);
+        if (oh) {
+            uint2* oh4 = reinterpret_cast<uint2*>(oh);
+            for (size_t i = threadIdx.x; i < n4; i += blockDim.x) {
+                const float4 x = src4[i], m = msg4[i];
+                ink_half ha[4] = {ink_to_half(x.x * scale_a), ink_to_half(x.y * scale_a), ink_to_half(x.z * scale_a), ink_to_half(x.w * scale_a)};
+                ink_half hb[4] = {ink_to_half(m.x * scale_b), ink_to_half(m.y * scale_b), ink_to_half(m.z * scale_b), ink_to_half(m.w * scale_b)};
+                oh4[i] = *reinterpret_cast<const uint2*>(ha);
+                oh4[n4 + i] = *reinterpret_cast<const uint2*>(hb);
+            }
+        } else {
+            float4* o4 = reinterpret_cast<float4*>(o);
+            for (size_t i = threadIdx.x; i < n4; i += blockDim.x) {
+                const float4 x = src4[i], m = msg4[i];
+                o4[i] = make_float4(x.x * scale_a, x.y * scale_a, x.z * scale_a, x.w * scale_a);
+                o4[n4 + i] = make_float4(m.x * scale_b, m.y * scale_b, m.z * scale_b, m.w * scale_b);
+            }
+        }
+        return;
+    }
     float sum = 0.0f;
     for (size_t i = threadIdx.x; i < hidden; i += blockDim.x) {
         const float x = src[i];
@@ -1994,12 +2676,17 @@ __global__ void ink_ctrl_in_many(InkControls c, size_t rows, size_t source_strid
         sum += x * x;
     }
     float scale = rsqrtf(ink_block_sum(sum, shared) / float(hidden) + 1e-6f);
-    for (size_t i = threadIdx.x; i < hidden; i += blockDim.x) o[i] = src[i] * scale;
-    const float* msg = ink_ctrl_msg(c, j) + row * message_stride;
+    for (size_t i = threadIdx.x; i < hidden; i += blockDim.x) {
+        if (oh) oh[i] = ink_to_half(src[i] * scale);
+        else o[i] = src[i] * scale;
+    }
     sum = 0.0f;
     for (size_t i = threadIdx.x; i < hidden; i += blockDim.x) sum += msg[i] * msg[i];
     scale = rsqrtf(ink_block_sum(sum, shared) / float(hidden) + 1e-6f);
-    for (size_t i = threadIdx.x; i < hidden; i += blockDim.x) o[hidden + i] = msg[i] * scale;
+    for (size_t i = threadIdx.x; i < hidden; i += blockDim.x) {
+        if (oh) oh[hidden + i] = ink_to_half(msg[i] * scale);
+        else o[hidden + i] = msg[i] * scale;
+    }
 }
 // A decode row's controls in two launches (zero stack spills via switch getters):
 // 1. ink_ctrl_down_one: 4 rows per block of 128 threads (fills 48+ SMs), vectorized float4 RMS & dot.
@@ -2008,6 +2695,38 @@ struct InkControlWeights { const float* down[4]; const float* gain[4]; const flo
 __device__ __forceinline__ const float* ink_ctrl_w_down(const InkControlWeights& w, size_t j) { return j == 0 ? w.down[0] : j == 1 ? w.down[1] : j == 2 ? w.down[2] : w.down[3]; }
 __device__ __forceinline__ const float* ink_ctrl_w_gain(const InkControlWeights& w, size_t j) { return j == 0 ? w.gain[0] : j == 1 ? w.gain[1] : j == 2 ? w.gain[2] : w.gain[3]; }
 __device__ __forceinline__ const float* ink_ctrl_w_forget(const InkControlWeights& w, size_t j) { return j == 0 ? w.forget[0] : j == 1 ? w.forget[1] : j == 2 ? w.forget[2] : w.forget[3]; }
+#if defined(__HIPCC__)
+__global__ void __launch_bounds__(64) ink_ctrl_down_one(InkControls c, InkControlWeights w, size_t hidden, size_t rank, float* low) {
+    __shared__ float shared[4];
+    const size_t row = blockIdx.x, j = blockIdx.y;
+    if (row >= rank) return;
+    const float* src = ink_ctrl_src(c, j);
+    const float* msg = ink_ctrl_msg(c, j);
+    float* cur = ink_ctrl_cur(c, j);
+    const size_t n4 = hidden >> 2;
+    const float4* src4 = reinterpret_cast<const float4*>(src);
+    const float4* msg4 = reinterpret_cast<const float4*>(msg);
+    float4* cur4 = reinterpret_cast<float4*>(cur);
+    const float4* wa4 = reinterpret_cast<const float4*>(ink_ctrl_w_down(w, j) + row * 2 * hidden);
+    const float4* wb4 = wa4 + n4;
+    float a = 0.0f, b = 0.0f, sum_a = 0.0f, sum_b = 0.0f;
+    const bool copy = (row == 0 && cur != src);
+    for (size_t i = threadIdx.x; i < n4; i += 64) {
+        const float4 va = src4[i], vb = msg4[i];
+        const float4 wa = wa4[i], wb = wb4[i];
+        if (copy) cur4[i] = va;
+        a = fmaf(va.x, va.x, fmaf(va.y, va.y, fmaf(va.z, va.z, fmaf(va.w, va.w, a))));
+        b = fmaf(vb.x, vb.x, fmaf(vb.y, vb.y, fmaf(vb.z, vb.z, fmaf(vb.w, vb.w, b))));
+        sum_a = fmaf(wa.x, va.x, fmaf(wa.y, va.y, fmaf(wa.z, va.z, fmaf(wa.w, va.w, sum_a))));
+        sum_b = fmaf(wb.x, vb.x, fmaf(wb.y, vb.y, fmaf(wb.z, vb.z, fmaf(wb.w, vb.w, sum_b))));
+    }
+    // Single-pass fused RMS + dot! Both src and msg are read ONCE instead of twice!
+    const float sa = rsqrtf(ink_block_sum(a, shared) / float(hidden) + 1e-6f);
+    const float sb = rsqrtf(ink_block_sum(b, shared) / float(hidden) + 1e-6f);
+    const float total = ink_block_sum(sum_a * sa + sum_b * sb, shared);
+    if (threadIdx.x == 0) low[j * rank + row] = total;
+}
+#else
 __global__ void __launch_bounds__(128) ink_ctrl_down_one(InkControls c, InkControlWeights w, size_t hidden, size_t rank, float* low) {
     __shared__ float shared[32];
     const size_t j = blockIdx.y, wave = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -2042,6 +2761,7 @@ __global__ void __launch_bounds__(128) ink_ctrl_down_one(InkControls c, InkContr
     for (int off = 16; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
     if (lane == 0) low[j * rank + row] = sum;
 }
+#endif
 __global__ void __launch_bounds__(256) ink_ctrl_up_one(InkControls c, InkControlWeights w, size_t hidden, size_t rank, const float* low) {
     __shared__ float lows[256];
     const size_t j = blockIdx.y;
@@ -2091,6 +2811,23 @@ __global__ void __launch_bounds__(256) ink_ctrl_up_one(InkControls c, InkControl
 // at j * rows * hidden)
 __global__ void ink_ctrl_apply_many(InkControls c, size_t count, size_t rows, size_t message_stride, const float* gain, const float* forget,
                                     size_t hidden) {
+    if ((hidden & 3) == 0 && (message_stride & 3) == 0) {
+        const size_t n4 = hidden >> 2;
+        const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (idx >= count * rows * n4) return;
+        const size_t j = idx / (rows * n4), row = (idx / n4) % rows, h4 = idx % n4;
+        float4* cur4 = reinterpret_cast<float4*>(ink_ctrl_cur(c, j) + row * hidden);
+        const float4* msg4 = reinterpret_cast<const float4*>(ink_ctrl_msg(c, j) + row * message_stride);
+        const float4 x = cur4[h4], m = msg4[h4];
+        const float4 g = reinterpret_cast<const float4*>(gain)[idx];
+        const float4 f = reinterpret_cast<const float4*>(forget)[idx];
+        cur4[h4] = make_float4(
+            x.x - tanhf(f.x) * x.x + tanhf(g.x) * m.x,
+            x.y - tanhf(f.y) * x.y + tanhf(g.y) * m.y,
+            x.z - tanhf(f.z) * x.z + tanhf(g.z) * m.z,
+            x.w - tanhf(f.w) * x.w + tanhf(g.w) * m.w);
+        return;
+    }
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count * rows * hidden) return;
     const size_t j = i / (rows * hidden), row = (i / hidden) % rows, h = i % hidden;
@@ -2156,6 +2893,43 @@ __global__ void ink_add_rows(const float* rows, const int32_t* pairs, size_t cou
 // ---- the pass ----
 // A tensor-parallel part's partial sums added to its pair's, in place (both parts get the same sum): the device's sum link
 // (device_link.hpp), inside a captured pass as well
+#if defined(__HIPCC__)
+// Wide 16-byte (uint4 = 8 FP16) PCIe P2P all-reduce kernels for large prefill sums:
+// halves PCIe bytes (FP16 vs FP32) and widens writes from 4B scalar to 16B coalesced transactions (4x-5x faster on 8.7K TP prefill!).
+__global__ void ink_link_copy_half(const float* part, size_t count, float* peer_inbox, const uint32_t* state, size_t capacity) {
+    const size_t slot = size_t((state[0] + 1) & 1) * capacity;
+    uint4* dst = reinterpret_cast<uint4*>(peer_inbox + slot);
+    const float4* src = reinterpret_cast<const float4*>(part);
+    const size_t n8 = count >> 3;
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n8; i += size_t(gridDim.x) * blockDim.x) {
+        const float4 a = src[2 * i], b = src[2 * i + 1];
+        _Float16 h[8] = {
+            _Float16(fminf(fmaxf(a.x, -65504.0f), 65504.0f)), _Float16(fminf(fmaxf(a.y, -65504.0f), 65504.0f)),
+            _Float16(fminf(fmaxf(a.z, -65504.0f), 65504.0f)), _Float16(fminf(fmaxf(a.w, -65504.0f), 65504.0f)),
+            _Float16(fminf(fmaxf(b.x, -65504.0f), 65504.0f)), _Float16(fminf(fmaxf(b.y, -65504.0f), 65504.0f)),
+            _Float16(fminf(fmaxf(b.z, -65504.0f), 65504.0f)), _Float16(fminf(fmaxf(b.w, -65504.0f), 65504.0f)),
+        };
+        dst[i] = *reinterpret_cast<const uint4*>(h);
+    }
+}
+__global__ void ink_link_add_half(const float* part, size_t count, const uint32_t* state, const float* inbox, size_t capacity, float* out) {
+    const size_t slot = size_t(state[0] & 1) * capacity;
+    const uint64_t* src_in = reinterpret_cast<const uint64_t*>(inbox + slot);
+    const float4* p4 = reinterpret_cast<const float4*>(part);
+    float4* o4 = reinterpret_cast<float4*>(out);
+    const size_t n8 = count >> 3;
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n8; i += size_t(gridDim.x) * blockDim.x) {
+        const uint64_t lo = link_load64(src_in + 2 * i);
+        const uint64_t hi = link_load64(src_in + 2 * i + 1);
+        _Float16 ha[4], hb[4];
+        memcpy(ha, &lo, 8);
+        memcpy(hb, &hi, 8);
+        const float4 a = p4[2 * i], b = p4[2 * i + 1];
+        o4[2 * i] = make_float4(a.x + float(ha[0]), a.y + float(ha[1]), a.z + float(ha[2]), a.w + float(ha[3]));
+        o4[2 * i + 1] = make_float4(b.x + float(hb[0]), b.y + float(hb[1]), b.z + float(hb[2]), b.w + float(hb[3]));
+    }
+}
+#endif
 inline void ink_sum(Device& d, float* data, size_t count) {
 #if defined(__HIPCC__)
     SumLink& link = d.sums;
@@ -2168,6 +2942,12 @@ inline void ink_sum(Device& d, float* data, size_t count) {
         const unsigned blocks = unsigned(std::min<size_t>({(count + 255) / 256, link_grid_blocks, room}));
         link_sum_grid_kernel<<<blocks, 256, 0, d.stream>>>(data, count, link.state, link.peer_flag, link.peer_inbox, link.inbox, link.capacity,
                                                            d.await_timeout, 0, data);
+    } else if ((count & 7) == 0 && (reinterpret_cast<uintptr_t>(data) & 15) == 0) {
+        const size_t n8 = count >> 3;
+        const unsigned blocks = unsigned(std::min<size_t>((n8 + 255) / 256, 1024));
+        ink_link_copy_half<<<blocks, 256, 0, d.stream>>>(data, count, link.peer_inbox, link.state, link.capacity);
+        link_signal_kernel<<<1, 1, 0, d.stream>>>(link.state, link.peer_flag, d.await_timeout);
+        ink_link_add_half<<<blocks, 256, 0, d.stream>>>(data, count, link.state, link.inbox, link.capacity, data);
     } else {
         const unsigned blocks = unsigned(std::min<size_t>((count + 255) / 256, 1024));
         link_copy_kernel<<<blocks, 256, 0, d.stream>>>(data, count, link.peer_inbox, link.state, link.capacity);
@@ -2214,23 +2994,25 @@ inline Matrix ink_matrix(const InkMatrix& m) {
 // out[rows][m.rows] = m . in[rows][m.cols], in strides of `in_stride` and `out_stride` floats, eight rows a launch. `half`: a scratch of
 // rows x cols halves for a batch's inputs.
 inline void ink_linear(Device& d, const InkMatrix& m, const float* in, size_t in_stride, float* out, size_t out_stride, size_t rows,
-                       ink_half* half = nullptr, size_t half_count = 0) {
+                       ink_half* half = nullptr, size_t half_count = 0, bool in_already_half = false) {
     // (a batch's FP16 inputs only where the scratch holds rows x cols of them)
     if (half && rows * m.cols > half_count) half = nullptr;
     const Matrix matrix = ink_matrix(m);
-    // (a batch of contiguous rows: one GEMM. F32 matrices (the router, the loop controllers) in F32; quantized ones expanded to FP16 once
-    // a call and multiplied with the inputs in FP16, sums in F32. Decode rows and strided ones take GEMVs.)
+    // (a batch of contiguous rows: one GEMM. On RDNA4, F32 matrices (router, loop controllers) also cast to FP16 for WMMA HGEMM -> F32;
+    // quantized ones expanded to FP16 once a call and multiplied with the inputs in FP16, sums in F32. Decode rows take GEMVs.)
     if (rows >= 16 && in_stride == m.cols && out_stride == m.rows && d.blas && m.rows * m.cols <= gemm_elements) {
         const float alpha = 1, beta = 0;
-        if (m.kind == 0 || !half) {
+        const bool use_fp16 = half != nullptr && (m.kind != 0 || d.rdna4);
+        if (!use_fp16) {
             const float* weights = reinterpret_cast<const float*>(m.data);
             if (m.kind != 0) { expand(matrix, d.expanded, d.stream, false); weights = d.expanded; }
             blas_check(hipblasSgemm(d.blas_f32, HIPBLAS_OP_T, HIPBLAS_OP_N, int(m.rows), int(rows), int(m.cols), &alpha, weights, int(m.cols),
                                     in, int(m.cols), &beta, out, int(m.rows)));
         } else {
             __half* weights = reinterpret_cast<__half*>(d.expanded);
-            expand(matrix, d.expanded, d.stream, true);
-            batch_cast(d, in, reinterpret_cast<__half*>(half), rows * m.cols);
+            if (m.kind == 0) batch_cast(d, reinterpret_cast<const float*>(m.data), weights, m.rows * m.cols);
+            else expand(matrix, d.expanded, d.stream, true);
+            if (!in_already_half) batch_cast(d, in, reinterpret_cast<__half*>(half), rows * m.cols);
             blas_check(hipblasGemmEx(d.blas, HIPBLAS_OP_T, HIPBLAS_OP_N, int(m.rows), int(rows), int(m.cols), &alpha, weights, HIP_R_16F,
                                      int(m.cols), half, HIP_R_16F, int(m.cols), &beta, out, HIP_R_32F, int(m.rows), HIPBLAS_COMPUTE_32F,
                                      HIPBLAS_GEMM_DEFAULT));
@@ -2255,7 +3037,7 @@ inline void ink_mix_decode(Device& d, InkEngine& m, const std::vector<float*>& b
     for (size_t i = 0; i < blocks.size(); ++i) table.p[i] = blocks[i];
     InkMixOut o{};
     for (size_t q = 0; q < queries; ++q) { o.out[q] = out[q]; o.weight[q] = weight ? weight[q] : nullptr; }
-    const unsigned gx = (m.hidden <= 4096 && (m.hidden & 3) == 0) ? 1u : unsigned((m.hidden + 255) / 256);
+    const unsigned gx = (m.hidden <= 3072 && (m.hidden & 3) == 0) ? 1u : unsigned((m.hidden + 255) / 256);
     ink_mix_one<<<dim3(gx, unsigned(queries)), 256, 0, d.stream>>>(table, blocks.size(), cur, query, m.hidden,
                                                                    o, normed, m.eps);
     check(hipGetLastError());
@@ -2268,8 +3050,9 @@ inline void ink_mix_rows(Device& d, InkEngine& m, const std::vector<float*>& blo
     (void)m;
     ink_mix_scores<<<unsigned(rows * queries * (blocks.size() + 1)), 256, 0, d.stream>>>(table, blocks.size(), cur, query, queries, m.hidden,
                                                                                          m.mix_scores);
-    ink_mix_out<<<dim3(unsigned((m.hidden + 255) / 256), unsigned(rows * queries)), 256, 0, d.stream>>>(table, blocks.size(), cur, queries,
-                                                                                                     m.hidden, m.mix_scores, out);
+    const unsigned gx = (m.hidden & 3) == 0 ? unsigned(((m.hidden >> 2) + 255) / 256) : unsigned((m.hidden + 255) / 256);
+    ink_mix_out<<<dim3(gx, unsigned(rows * queries)), 256, 0, d.stream>>>(table, blocks.size(), cur, queries,
+                                                                          m.hidden, m.mix_scores, out);
     check(hipGetLastError());
 }
 // The loop's controls of `count` inputs at once with controllers first .. first + count - 1 of layer `L`: control j copies
@@ -2289,14 +3072,20 @@ inline void ink_controls(Device& d, InkEngine& m, const InkLayer& L, int first, 
             w.forget[j] = reinterpret_cast<const float*>(forget.data);
         }
         if (w.down[0]) {
+#if defined(__HIPCC__)
+            ink_ctrl_down_one<<<dim3(unsigned(K), unsigned(count)), 64, 0, d.stream>>>(c, w, H, K, m.ctrl_low);
+#else
             ink_ctrl_down_one<<<dim3(unsigned((K + 3) / 4), unsigned(count)), 128, 0, d.stream>>>(c, w, H, K, m.ctrl_low);
+#endif
             const unsigned up_gx = (K & 31) == 0 ? unsigned((H + 31) / 32) : unsigned((H + 255) / 256);
             ink_ctrl_up_one<<<dim3(up_gx, unsigned(count)), 256, 0, d.stream>>>(c, w, H, K, m.ctrl_low);
             check(hipGetLastError());
             return;
         }
     }
-    ink_ctrl_in_many<<<unsigned(count * rows), 256, 0, d.stream>>>(c, rows, source_stride, message_stride, H, m.ctrl_in);
+    const bool ctrl_in_half = rows >= 16 && d.rdna4 && d.blas;
+    ink_half* ctrl_half = ctrl_in_half ? reinterpret_cast<ink_half*>(m.ctrl_in) : nullptr;
+    ink_ctrl_in_many<<<unsigned(count * rows), 256, 0, d.stream>>>(c, rows, source_stride, message_stride, H, m.ctrl_in, ctrl_half);
     check(hipGetLastError());
     if (rows == 1) {
         Matrix down[4], up[8];
@@ -2315,18 +3104,27 @@ inline void ink_controls(Device& d, InkEngine& m, const InkLayer& L, int first, 
         gemv(d, up, 2 * count, m.ctrl_low, m.ctrl_gain);
     } else {
         for (size_t j = 0; j < count; ++j) {
-            ink_linear(d, L.ctrl_down[first + j], m.ctrl_in + j * rows * 2 * H, 2 * H, m.ctrl_low + j * rows * K, K, rows);
-            ink_linear(d, L.ctrl_gain[first + j], m.ctrl_low + j * rows * K, K, m.ctrl_gain + j * rows * H, H, rows);
-            ink_linear(d, L.ctrl_forget[first + j], m.ctrl_low + j * rows * K, K, m.ctrl_forget + j * rows * H, H, rows);
+            if (ctrl_in_half) {
+                ink_linear(d, L.ctrl_down[first + j], m.ctrl_in + j * rows * 2 * H, 2 * H, m.ctrl_low + j * rows * K, K, rows,
+                           ctrl_half + j * rows * 2 * H, rows * 2 * H, true);
+            } else {
+                ink_linear(d, L.ctrl_down[first + j], m.ctrl_in + j * rows * 2 * H, 2 * H, m.ctrl_low + j * rows * K, K, rows,
+                           m.half_in, m.half_in_count);
+            }
+            const bool cached_low = d.rdna4 && rows >= 16 && m.half_in && rows * K <= m.half_in_count;
+            if (cached_low) batch_cast(d, m.ctrl_low + j * rows * K, reinterpret_cast<__half*>(m.half_in), rows * K);
+            ink_linear(d, L.ctrl_gain[first + j], m.ctrl_low + j * rows * K, K, m.ctrl_gain + j * rows * H, H, rows, m.half_in, m.half_in_count, cached_low);
+            ink_linear(d, L.ctrl_forget[first + j], m.ctrl_low + j * rows * K, K, m.ctrl_forget + j * rows * H, H, rows, m.half_in, m.half_in_count, cached_low);
         }
     }
-    ink_ctrl_apply_many<<<ink_blocks(count * rows * H), 256, 0, d.stream>>>(c, count, rows, message_stride, m.ctrl_gain, m.ctrl_forget, H);
+    const size_t apply_elems = ((H & 3) == 0 && (message_stride & 3) == 0) ? count * rows * (H >> 2) : count * rows * H;
+    ink_ctrl_apply_many<<<ink_blocks(apply_elems), 256, 0, d.stream>>>(c, count, rows, message_stride, m.ctrl_gain, m.ctrl_forget, H);
     check(hipGetLastError());
 }
 // One layer slot over `rows` rows at `position`: x in place. `messages` (rows x 4 x hidden) on a looped pass after the first.
 template<class Take>
 inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, size_t rows, size_t position, std::vector<float*>& blocks,
-                      const float* messages, Take&& take) {
+                      const float* messages, Take&& take, bool attn_pre_mixed = false) {
     const InkSlot& slot = m.slots[slot_index];
     const InkLayer& L = m.layer[slot.physical];
     const size_t H = m.hidden, D = m.head_dim, NH = m.heads, NKV = m.kv_heads, KW = NKV * D, QW = NH * D;
@@ -2342,7 +3140,9 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
         if (L.swa) normed[1] = normed[2] = normed[0];
         for (int j = 0; j < 3; ++j) in[j] = normed[j];
     } else if (queries) {
-        if (rows == 1) {
+        if (attn_pre_mixed) {
+            // (already computed in parallel with bank->messages by ink_mix_pair)
+        } else if (rows == 1) {
             float* outs[3] = {m.mixed, m.mixed + H, m.mixed + 2 * H};
             ink_mix_decode(d, m, blocks, m.x, L.attn_res_query, queries, outs, nullptr, false);
         } else {
@@ -2395,15 +3195,28 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
         if (!L.swa) { add(L.k_dyn, nk, m.dyn_k); add(L.v_dyn, nv, m.dyn_v); }
         gemv(d, items, n, m.normed_base, m.projected);
     } else {
-        ink_linear(d, L.q, nq, H, m.q, QW, rows, m.half_in, m.half_in_count);
-        ink_linear(d, L.k, nk, H, m.k, KW, rows, m.half_in, m.half_in_count);
-        ink_linear(d, L.v, nv, H, m.v, KW, rows, m.half_in, m.half_in_count);
-        ink_linear(d, L.rel, nq, H, m.r, NH * m.rel, rows, m.half_in, m.half_in_count);
-        ink_linear(d, L.sink, nq, H, m.sinks, NH, rows, m.half_in, m.half_in_count);
-        ink_linear(d, L.gate, nq, H, m.gate, QW, rows, m.half_in, m.half_in_count);
-        if (!L.swa) {
-            ink_linear(d, L.k_dyn, nk, H, m.dyn_k, NKV * m.conv, rows, m.half_in, m.half_in_count);
-            ink_linear(d, L.v_dyn, nv, H, m.dyn_v, NKV * m.conv, rows, m.half_in, m.half_in_count);
+        // Deduplicate batch_cast of nq/nk/nv across all attention input projections (saves ~500 cast_half calls on 8K prefill)
+        const bool can_half = rows >= 16 && d.blas && m.half_in && rows * H <= m.half_in_count;
+        if (can_half) batch_cast(d, nq, reinterpret_cast<__half*>(m.half_in), rows * H);
+        ink_linear(d, L.q, nq, H, m.q, QW, rows, m.half_in, m.half_in_count, can_half);
+        ink_linear(d, L.rel, nq, H, m.r, NH * m.rel, rows, m.half_in, m.half_in_count, can_half);
+        ink_linear(d, L.sink, nq, H, m.sinks, NH, rows, m.half_in, m.half_in_count, can_half);
+        ink_linear(d, L.gate, nq, H, m.gate, QW, rows, m.half_in, m.half_in_count, can_half);
+        if (nk == nq) {
+            ink_linear(d, L.k, nk, H, m.k, KW, rows, m.half_in, m.half_in_count, can_half);
+            if (!L.swa) ink_linear(d, L.k_dyn, nk, H, m.dyn_k, NKV * m.conv, rows, m.half_in, m.half_in_count, can_half);
+        } else {
+            if (can_half) batch_cast(d, nk, reinterpret_cast<__half*>(m.half_in), rows * H);
+            ink_linear(d, L.k, nk, H, m.k, KW, rows, m.half_in, m.half_in_count, can_half);
+            if (!L.swa) ink_linear(d, L.k_dyn, nk, H, m.dyn_k, NKV * m.conv, rows, m.half_in, m.half_in_count, can_half);
+        }
+        if (nv == nk) {
+            ink_linear(d, L.v, nv, H, m.v, KW, rows, m.half_in, m.half_in_count, can_half);
+            if (!L.swa) ink_linear(d, L.v_dyn, nv, H, m.dyn_v, NKV * m.conv, rows, m.half_in, m.half_in_count, can_half);
+        } else {
+            if (can_half) batch_cast(d, nv, reinterpret_cast<__half*>(m.half_in), rows * H);
+            ink_linear(d, L.v, nv, H, m.v, KW, rows, m.half_in, m.half_in_count, can_half);
+            if (!L.swa) ink_linear(d, L.v_dyn, nv, H, m.dyn_v, NKV * m.conv, rows, m.half_in, m.half_in_count, can_half);
         }
     }
     // the convolutions of K and V (state channels 0 and KW); q, k clipped; v normed; r clipped; q and r of a full-attention layer scaled
@@ -2451,8 +3264,7 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
                                     : std::min<size_t>(m.splits, size_t(1) << (bucket ? bucket - 1 : 0));
         ink_attention_split<3><<<dim3(unsigned(splits), unsigned(NKV), unsigned(rows)), 128, 0, d.stream>>>(
             m.q, m.r, m.sinks, slot.k, slot.v, L.rel_bias, NH, NKV, m.rel, L.swa ? m.window : m.rel_extent, L.swa ? m.window : 0, position,
-            m.at, slot.capacity, splits, m.part_ml, m.part_o);
-        ink_attention_merge<<<unsigned(rows * NH), 128, 0, d.stream>>>(m.part_ml, m.part_o, splits, D, m.gate, m.attn);
+            m.at, slot.capacity, splits, m.part_ml, m.part_o, m.gate, m.attn, m.attn_done);
         gated = true;
     } else {
         ink_attention<<<unsigned(rows * NH), 256, 0, d.stream>>>(m.q, m.r, m.sinks, slot.k, slot.v, L.rel_bias, NH, NKV, D, m.rel,
@@ -2460,20 +3272,44 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
                                                                  m.attn, slot.capacity);
     }
     check(hipGetLastError());
-    if (!gated) ink_gate<<<ink_blocks(rows * QW), 256, 0, d.stream>>>(m.attn, m.gate, rows * QW);
-    ink_linear(d, L.out, m.attn, QW, m.o, H, rows, m.half_in, m.half_in_count);
-    if (m.tps > 1) ink_sum(d, m.o, rows * H);   // (this part's heads' share of the output)
+    bool attn_half_ready = false;
+    if (!gated) {
+        const size_t total_g = rows * QW;
+        if (rows >= 16 && d.blas && m.half_in && total_g <= m.half_in_count && L.out.rows * L.out.cols <= gemm_elements &&
+            (L.out.kind != 0 || d.rdna4)) {
+            const size_t elems = ((total_g & 3) == 0) ? (total_g >> 2) : total_g;
+            ink_gate<<<ink_blocks(elems), 256, 0, d.stream>>>(m.attn, m.gate, total_g, m.half_in);
+            attn_half_ready = true;
+        } else {
+            ink_gate<<<ink_blocks(total_g), 256, 0, d.stream>>>(m.attn, m.gate, total_g);
+        }
+    }
+#if defined(__HIPCC__)
+    if (m.tps > 1 && rows == 1 && H <= link_single_floats && d.sums.peer) {
+        SumLink& link = d.sums;
+        const LinkTail tail{m.o, uint32_t(H), link.state, link.peer_flag, link.peer_inbox, link.inbox, uint32_t(link.capacity), 0,
+                            d.await_timeout, m.o, link.skew};
+        if (!gemv_linked_launch(d, ink_matrix(L.out), m.attn, m.o, tail, 0)) {
+            ink_linear(d, L.out, m.attn, QW, m.o, H, rows, m.half_in, m.half_in_count, attn_half_ready);
+            ink_sum(d, m.o, rows * H);
+        }
+    } else
+#endif
+    {
+        ink_linear(d, L.out, m.attn, QW, m.o, H, rows, m.half_in, m.half_in_count, attn_half_ready);
+        if (m.tps > 1) ink_sum(d, m.o, rows * H);   // (this part's heads' share of the output)
+    }
     const size_t conv_rows = m.conv - 1;
-    // (a few rows: the convolution writes into the residual, one launch)
+    // (a few rows: the convolution writes into the residual, saving the old block start in one launch)
     const bool few = rows <= 8 && m.conv == 4;
     if (few) {
+        float* save_x = nullptr;
         if (ip % m.block == 0) {
-            float* block_out = take();
-            check(hipMemcpyAsync(block_out, m.x, rows * H * 4, hipMemcpyDeviceToDevice, d.stream));
-            blocks.push_back(block_out);
+            save_x = take();
+            blocks.push_back(save_x);
         }
         ink_conv_residual<4><<<ink_blocks(H), 256, 0, d.stream>>>(m.o, nullptr, nullptr, 0, rows, H, L.attn_post_conv,
-                                                                  slot.conv + conv_rows * 2 * KW, m.x, ip % m.block == 0);
+                                                                  slot.conv + conv_rows * 2 * KW, m.x, ip % m.block == 0, save_x);
         check(hipGetLastError());
     } else {
         // (the block's residual: the first layer of a block starts a new stream, the earlier one joining the mixed blocks)
@@ -2499,13 +3335,23 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
         ink_controls(d, m, L, 3, 1, c, H, 4 * H, rows);
     }
     if (rows != 1 || messages) ink_norm(d, m.ffn_in, H, L.ffn_norm, m.eps, m.ffn_in, H, rows, H);
+    bool counted = false;
+    bool preq_q8 = false;
     if (rows == 1 && L.router.kind == 0 && H % 128 == 0 && m.experts <= 256 && H <= 4096) {
-        // (a decode row: the router and the routing in one launch; 8 experts per block of 256 threads with `in` staged in shared memory)
+        // (a decode row: the router, routing, expert counts, and Q8 activation pre-quantization in one launch)
+#if defined(__HIPCC__)
+        preq_q8 = (L.expert_kind == 40 || L.expert_kind == 8) && H % 32 == 0;
+        ink_router_route<<<unsigned((m.experts + 3) / 4), 256, 0, d.stream>>>(
+            reinterpret_cast<const float*>(L.router.data), m.experts, H, m.ffn_in, m.router_logits, L.probs_bias, m.used, m.expert_scale,
+            m.selected, m.weights, m.route_done, m.counts + slot.physical * m.experts, preq_q8 ? m.q8_in : nullptr);
+#else
         ink_router_route<<<unsigned((m.experts + 7) / 8), 256, H * sizeof(float), d.stream>>>(
             reinterpret_cast<const float*>(L.router.data), m.experts, H, m.ffn_in, m.router_logits, L.probs_bias, m.used, m.expert_scale,
-            m.selected, m.weights, m.route_done);
+            m.selected, m.weights, m.route_done, m.counts + slot.physical * m.experts, nullptr);
+#endif
+        counted = true;
     } else {
-        ink_linear(d, L.router, m.ffn_in, H, m.router_logits, m.experts, rows);
+        ink_linear(d, L.router, m.ffn_in, H, m.router_logits, m.experts, rows, m.half_in, m.half_in_count);
         ink_route<<<unsigned(rows), 256, 0, d.stream>>>(m.router_logits, L.probs_bias, m.experts, m.used, m.expert_scale, m.selected, m.weights);
     }
     check(hipGetLastError());
@@ -2517,6 +3363,7 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
         ink_sort_pairs<<<1, 256, 0, d.stream>>>(m.selected, pairs, m.experts, m.starts, m.order);
         check(hipGetLastError());
     }
+    const bool preq_down = preq_q8 && rows == 1 && (L.down_kind == 40 || L.down_kind == 8) && F % 32 == 0 && F <= 4096;
     auto experts = [&](int type, dim3 grid, const uint8_t* const* w, size_t rows, size_t cols, size_t stride, const float* scale,
                        const float* in, bool shared, float* out) {
         const size_t row_bytes = stride ? stride : ink_row_bytes(type, cols);
@@ -2525,12 +3372,40 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
             if (!grouped) {
                 if constexpr (K == 40) {
                     if (cols % 64 == 0 && cols <= 4096) {
+#if defined(__HIPCC__)
+                        if (!shared && preq_down) {
+                            if (cols % 128 == 0) {
+                                ink_experts_nvfp4_sdot4<8><<<dim3(unsigned((rows + 31) / 32), unsigned(pairs)), 256, 0, d.stream>>>(
+                                    w, rows, cols, row_bytes, scale, m.selected, m.used, m.q8_act, false, out);
+                            } else {
+                                ink_experts_nvfp4_sdot4<4><<<dim3(unsigned((rows + 31) / 32), unsigned(pairs)), 128, 0, d.stream>>>(
+                                    w, rows, cols, row_bytes, scale, m.selected, m.used, m.q8_act, false, out);
+                            }
+                            return;
+                        }
+#else
                         ink_experts_nvfp4<<<dim3(unsigned((rows + 31) / 32), unsigned(pairs)), 256, cols * sizeof(float), d.stream>>>(
                             w, rows, cols, row_bytes, scale, m.selected, m.used, in, shared, out);
                         return;
+#endif
                     }
                 } else if constexpr (K == 8) {
                     if (cols % 32 == 0 && cols <= 4096) {
+#if defined(__HIPCC__)
+                        if (!shared && preq_down) {
+                            if (cols % 256 == 0) {
+                                ink_experts_q8_preq<8><<<dim3(unsigned((rows + 31) / 32), unsigned(pairs)), 256, 0, d.stream>>>(
+                                    w, rows, cols, row_bytes, scale, m.selected, m.used, m.q8_act, false, out);
+                            } else if (cols % 128 == 0) {
+                                ink_experts_q8_preq<4><<<dim3(unsigned((rows + 31) / 32), unsigned(pairs)), 128, 0, d.stream>>>(
+                                    w, rows, cols, row_bytes, scale, m.selected, m.used, m.q8_act, false, out);
+                            } else {
+                                ink_experts_q8_preq<2><<<dim3(unsigned((rows + 63) / 64), unsigned(pairs)), 128, 0, d.stream>>>(
+                                    w, rows, cols, row_bytes, scale, m.selected, m.used, m.q8_act, false, out);
+                            }
+                            return;
+                        }
+#endif
                         const size_t smem = (cols / 4) * 4 + (cols / 32) * 8;
                         ink_experts_q8<<<dim3(unsigned((rows + 31) / 32), unsigned(pairs)), 256, smem, d.stream>>>(
                             w, rows, cols, row_bytes, scale, m.selected, m.used, in, shared, out);
@@ -2569,8 +3444,10 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
                                                                                          in, shared, out, lanes);
         });
     };
-    ink_count<<<ink_blocks(pairs), 256, 0, d.stream>>>(m.selected, pairs, m.counts + slot.physical * m.experts);
-    check(hipGetLastError());
+    if (!counted) {
+        ink_count<<<ink_blocks(pairs), 256, 0, d.stream>>>(m.selected, pairs, m.counts + slot.physical * m.experts);
+        check(hipGetLastError());
+    }
     // (partial residency: the experts not on the device go to the CPU, beside the device's own, whose kernels give them zero rows. The
     // device's down rows carry their scale before the CPU's join them, so the CPU applies it too.)
     const bool partial = !L.on_device.empty(), down_scaled = true;
@@ -2689,10 +3566,20 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
                                                                  row_bytes, expert_rows, row0, out_stride, out_col0);
         };
         const size_t FF = m.ffn_full, up_bytes = ink_row_bytes(L.expert_kind, H);
-        // (gate and up: this part's rows of each half, side by side in the output)
-        wmma(L.expert_kind, L.gate_up, F, H, up_bytes, 2 * FF, m.gate_row0, L.gate_up_scale, m.half_in, false, m.gate_up, 2 * F, 0);
-        wmma(L.expert_kind, L.gate_up, F, H, up_bytes, 2 * FF, FF + m.gate_row0, L.gate_up_scale, m.half_in, false, m.gate_up, 2 * F, F);
-        ink_situ_half<<<ink_blocks(pairs * F), 256, 0, d.stream>>>(m.gate_up, F, pairs, m.situ_beta, m.situ_linear_beta, m.half_act);
+        // Fused gate + up + SITU -> m.half_act in one launch (halves half_in loads, eliminates m.gate_up & ink_situ_half!)
+        {
+            const dim3 situ_grid(unsigned((F + 63) / 64), tiles);
+            if (H % 64) throw std::runtime_error("Inkling: an expert matrix whose columns are not a multiple of 64");
+            if (L.expert_kind == 40)
+                ink_experts_wmma_situ<40><<<situ_grid, 256, 0, d.stream>>>(L.gate_up, F, H, L.gate_up_scale, m.tiles, m.tile_count, m.half_in,
+                                                                           m.situ_beta, m.situ_linear_beta, m.half_act, up_bytes, FF, m.gate_row0);
+            else if (L.expert_kind == 8)
+                ink_experts_wmma_situ<8><<<situ_grid, 256, 0, d.stream>>>(L.gate_up, F, H, L.gate_up_scale, m.tiles, m.tile_count, m.half_in,
+                                                                          m.situ_beta, m.situ_linear_beta, m.half_act, up_bytes, FF, m.gate_row0);
+            else
+                ink_experts_wmma_situ<30><<<situ_grid, 256, 0, d.stream>>>(L.gate_up, F, H, L.gate_up_scale, m.tiles, m.tile_count, m.half_in,
+                                                                           m.situ_beta, m.situ_linear_beta, m.half_act, up_bytes, FF, m.gate_row0);
+        }
         wmma(L.down_kind, L.down, H, F, L.down_stride ? L.down_stride : ink_row_bytes(L.down_kind, F), H, 0, L.down_scale, m.half_act, true,
              m.expert_out, H, 0);
         check(hipGetLastError());
@@ -2720,14 +3607,35 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
         // (a few rows: gate, up and SITU in one launch)
         const size_t row_bytes = ink_row_bytes(L.expert_kind, H);
         if (L.expert_kind == 40 && H % 64 == 0 && H <= 4096) {
+#if defined(__HIPCC__)
+            if (preq_q8 && H % 128 == 0) {
+                ink_experts_situ_nvfp4_sdot4<<<dim3(unsigned((F + 31) / 32), unsigned(pairs)), 256, 0, d.stream>>>(
+                    up_tab, F, H, row_bytes, L.gate_up_scale, m.selected, m.used, m.q8_in, m.situ_beta, m.situ_linear_beta,
+                    preq_down ? nullptr : m.act, preq_down ? m.q8_act : nullptr, m.ffn_full, m.gate_row0);
+            } else {
+                ink_experts_situ<40><<<dim3(unsigned((F + 7) / 8), unsigned(pairs)), 256, 0, d.stream>>>(
+                    up_tab, F, H, row_bytes, L.gate_up_scale, m.selected, m.used, m.ffn_in, m.situ_beta, m.situ_linear_beta, m.act, m.ffn_full,
+                    m.gate_row0);
+            }
+#else
             ink_experts_situ_nvfp4<<<dim3(unsigned((F + 31) / 32), unsigned(pairs)), 256, H * sizeof(float), d.stream>>>(
                 up_tab, F, H, row_bytes, L.gate_up_scale, m.selected, m.used, m.ffn_in, m.situ_beta, m.situ_linear_beta, m.act, m.ffn_full,
                 m.gate_row0);
+#endif
         } else if (L.expert_kind == 8 && H % 32 == 0 && H <= 4096) {
-            const size_t smem = (H / 4) * 4 + (H / 32) * 8;
-            ink_experts_situ_q8<<<dim3(unsigned((F + 31) / 32), unsigned(pairs)), 256, smem, d.stream>>>(
-                up_tab, F, H, row_bytes, L.gate_up_scale, m.selected, m.used, m.ffn_in, m.situ_beta, m.situ_linear_beta, m.act, m.ffn_full,
-                m.gate_row0);
+#if defined(__HIPCC__)
+            if (preq_q8) {
+                ink_experts_situ_q8_preq<<<dim3(unsigned((F + 31) / 32), unsigned(pairs)), 256, 0, d.stream>>>(
+                    up_tab, F, H, row_bytes, L.gate_up_scale, m.selected, m.used, m.q8_in, m.situ_beta, m.situ_linear_beta,
+                    preq_down ? nullptr : m.act, preq_down ? m.q8_act : nullptr, m.ffn_full, m.gate_row0);
+            } else
+#endif
+            {
+                const size_t smem = (H / 4) * 4 + (H / 32) * 8;
+                ink_experts_situ_q8<<<dim3(unsigned((F + 31) / 32), unsigned(pairs)), 256, smem, d.stream>>>(
+                    up_tab, F, H, row_bytes, L.gate_up_scale, m.selected, m.used, m.ffn_in, m.situ_beta, m.situ_linear_beta, m.act, m.ffn_full,
+                    m.gate_row0);
+            }
         } else {
             ink_by_kind(L.expert_kind, [&](auto kind) {
                 ink_experts_situ<decltype(kind)::value><<<dim3(unsigned((F + 7) / 8), unsigned(pairs)), 256, 0, d.stream>>>(
@@ -2766,11 +3674,22 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
     }
     if (few && m.tps > 1) {
         // (a tensor-parallel part: its experts' share combined, summed with its pair's, then the convolution into the residual)
-        ink_combine_wide<<<dim3(unsigned((H + 255) / 256), unsigned(rows)), 256, 0, d.stream>>>(m.expert_out, m.weights, m.used, H, m.moe);
-        ink_sum(d, m.moe, rows * H);
-        ink_conv_residual<4><<<ink_blocks(H), 256, 0, d.stream>>>(m.moe, nullptr, nullptr, 0, rows, H, L.ffn_post_conv,
-                                                                  slot.conv + conv_rows * (2 * KW + H), m.x, false);
-        check(hipGetLastError());
+#if defined(__HIPCC__)
+        if (rows == 1 && H <= link_single_floats && d.sums.peer) {
+            SumLink& link = d.sums;
+            ink_combine_link_conv<4><<<1, 1024, 0, d.stream>>>(
+                m.expert_out, m.weights, m.used, H, link.state, link.peer_flag, link.peer_inbox, link.inbox, link.capacity,
+                d.await_timeout, L.ffn_post_conv, slot.conv + conv_rows * (2 * KW + H), m.x);
+            check(hipGetLastError());
+        } else
+#endif
+        {
+            ink_combine_wide<<<dim3(unsigned((H + 255) / 256), unsigned(rows)), 256, 0, d.stream>>>(m.expert_out, m.weights, m.used, H, m.moe);
+            ink_sum(d, m.moe, rows * H);
+            ink_conv_residual<4><<<ink_blocks(H), 256, 0, d.stream>>>(m.moe, nullptr, nullptr, 0, rows, H, L.ffn_post_conv,
+                                                                      slot.conv + conv_rows * (2 * KW + H), m.x, false);
+            check(hipGetLastError());
+        }
     } else if (few) {
         ink_conv_residual<4><<<ink_blocks(H), 256, 0, d.stream>>>(nullptr, m.expert_out, m.weights, m.used, rows, H, L.ffn_post_conv,
                                                                   slot.conv + conv_rows * (2 * KW + H), m.x, false);
@@ -2915,8 +3834,8 @@ inline size_t ink_pass(Device& d, InkEngine& m, size_t rows, size_t position, in
     auto take = [&]() { if (next >= pool.size()) throw std::runtime_error("Inkling: block pool exhausted"); return pool[next++]; };
     std::vector<float*> blocks;
     // (a step before this part: its block noted, nothing run)
-    auto layer = [&](size_t step, size_t ip, const float* messages) {
-        if (live(step)) ink_layer(d, m, ink_step_slot(m, step), ip, rows, position, blocks, messages, take);
+    auto layer = [&](size_t step, size_t ip, const float* messages, bool attn_pre_mixed = false) {
+        if (live(step)) ink_layer(d, m, ink_step_slot(m, step), ip, rows, position, blocks, messages, take, attn_pre_mixed);
         else if (ip % m.block == 0) blocks.push_back(take());
     };
     const size_t start = m.loop_start, end = m.loop_end;
@@ -2942,15 +3861,26 @@ inline size_t ink_pass(Device& d, InkEngine& m, size_t rows, size_t position, in
             if (pass == 0) {
                 layer(step, ip, nullptr);
             } else {
+                bool pre_mixed = false;
                 if (live(step)) {
-                    if (rows == 1) {
+                    const InkLayer& L = m.layer[ip];
+                    const size_t aq = L.attn_res_query ? L.attn_res_queries : 0;
+                    if (rows == 1 && aq && aq <= 3 && H <= 3072 && (H & 3) == 0 && bank.size() <= 15 && blocks.size() <= 15) {
+                        InkBlocks bt{}, blt{};
+                        for (size_t i = 0; i < bank.size(); ++i) bt.p[i] = bank[i];
+                        for (size_t i = 0; i < blocks.size(); ++i) blt.p[i] = blocks[i];
+                        ink_mix_pair<<<dim3(1, unsigned(4 + aq)), 256, 0, d.stream>>>(
+                            bt, bank.size(), bank_out, L.msg_query, m.messages, blt, blocks.size(), m.x, L.attn_res_query, m.mixed, H);
+                        check(hipGetLastError());
+                        pre_mixed = true;
+                    } else if (rows == 1) {
                         float* outs[4] = {m.messages, m.messages + H, m.messages + 2 * H, m.messages + 3 * H};
-                        ink_mix_decode(d, m, bank, bank_out, m.layer[ip].msg_query, 4, outs, nullptr, false);
+                        ink_mix_decode(d, m, bank, bank_out, L.msg_query, 4, outs, nullptr, false);
                     } else {
-                        ink_mix_rows(d, m, bank, bank_out, m.layer[ip].msg_query, 4, rows, m.messages);
+                        ink_mix_rows(d, m, bank, bank_out, L.msg_query, 4, rows, m.messages);
                     }
                 }
-                layer(step, ip, m.messages);
+                layer(step, ip, m.messages, pre_mixed);
             }
         }
         // (a pass's blocks stay where they are; the bank keeps the latest pass's)
@@ -3216,6 +4146,15 @@ int sd_ink_create_tp(void* handle, const sd_ink_model* model, uint64_t context, 
         check(hipEventCreateWithFlags(&m->sent, hipEventDisableTiming));
         m->link = reinterpret_cast<uint32_t*>(buffer(4));
         m->route_done = reinterpret_cast<uint32_t*>(buffer(1));
+        m->q8_in = reinterpret_cast<uint32_t*>(buffer(1280));
+        m->q8_act = reinterpret_cast<uint32_t*>(buffer(m->used * (((m->ffn + 3) / 4) + ((m->ffn + 15) / 16) + 4)));
+        m->attn_done = reinterpret_cast<uint32_t*>(buffer(m->split_rows * m->kv_heads));
+        // Warm up BLAS FP16 GEMM library once at engine creation (avoids 300-550 ms Tensile lazy-load stall on first prompt)
+        if (d.blas && m->half_in && d.expanded) {
+            const float alpha = 1.0f, beta = 0.0f;
+            blas_check(hipblasGemmEx(d.blas, HIPBLAS_OP_T, HIPBLAS_OP_N, 16, 16, 16, &alpha, d.expanded, HIP_R_16F, 16,
+                                     m->half_in, HIP_R_16F, 16, &beta, m->o, HIP_R_32F, 16, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+        }
         check(hipStreamSynchronize(d.stream));
         *engine = m.release();
         return 0;
