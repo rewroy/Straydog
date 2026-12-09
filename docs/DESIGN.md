@@ -2,18 +2,20 @@
 
 Straydog is a local inference engine and a server with an OpenAI-compatible API, shipped as one
 executable per GPU backend (HIP on Linux, CUDA on Windows and on Linux). It serves pinned GGUF
-bundles of two models:
+bundles of four models, and other GGUFs of their architectures as they are (§2):
 
 - **DeepSeek-V4.1-Flash** (748B total, 16B active), the main one;
-- **Qwen3.8-Flash-Next**, with its MTP drafter, also the model for a small GPU (5-6 GB of VRAM)
-  and 32 GB of RAM.
+- **Qwen3.8-Flash-Next**, with its MTP or DFlash2 drafter, also the model for a small GPU (5-6 GB
+  of VRAM) and 32 GB of RAM;
+- **Qwen4-35B-A3B**, the same architecture at smaller sizes, its MTP layer in its own GGUF (§8.2);
+- **Inkling-2-Mini**, whole in VRAM on one GPU or as tensor-parallel halves on two (§13).
 
 This document describes what the code does now. It does not keep the project's history; git
 does. The roundings are listed in the README's Numerics, which this document does not repeat.
 
-Updated: 2026-11-08. Both models run on Linux with ROCm. Qwen3.8 and `straydog setup` have run on
-Windows with CUDA; DeepSeek-V4.1 has not. Both models have run on Linux with CUDA under WSL2, isolated
-by bubblewrap, and not yet on native Linux.
+Updated: 2026-12-10. The four models run on Linux with ROCm (two R9700). Qwen3.8, Qwen4-35B-A3B,
+Inkling-2-Mini and `straydog setup` have run on Windows with CUDA (RTX 4060, RTX 5070 Ti). Linux
+with CUDA has run under WSL2, isolated by bubblewrap, and not yet on native Linux.
 
 ## 1. Goals
 
@@ -128,7 +130,7 @@ The engine is built in layers:
    - hyper-connections (n streams, Sinkhorn);
    - embedding tables: token embeddings, and per-layer n-gram tables gathered by row;
    - output heads.
-4. **Architectures** (`arch/deepseek41`, the Qwen3.8 engine). An architecture
+4. **Architectures** (`arch/deepseek41`, `arch/inkling2`, and the `qwen4exp` engine of Qwen3.8 and Qwen4). An architecture
    reads its hyperparameters and tensor names, gives every tensor a role (dense per layer,
    routed experts, a gathered table, the head, a drafter) and composes its layers from the ops.
    `arch/served.rs` holds what every served model shares: continuing the held sequence,
@@ -363,6 +365,8 @@ There is no `-ngl`. Placement measures what fits, in this order:
 3. **Partial residency.** Dense weights and sequence state in VRAM; routed experts in an expert
    store of VRAM slots over a page-locked host tier over the files.
 
+Inkling-2-Mini takes the first step only: the whole model in VRAM, its context what the budgets leave (§13).
+
 Each GPU's budget is its free memory less max(512 MiB, 3%) (`--vram auto`), or what `--vram`
 gives. Two GPUs of similar budgets split every layer between them (§7.1, §8); GPUs whose
 budgets differ by more than a tenth split by layers, each taking layers in proportion to its
@@ -545,7 +549,8 @@ Four drafters:
   choice and at each change, and the request line the drafts in force.
 - **DeepSeek-V4.1's DSpark** (§7.4). It needs no option: it is used when its file sits beside the
   bundle.
-- **An n-gram lookup of the sequence's own text** (`drafts.rs`), for both models. A match of eight
+- **An n-gram lookup of the sequence's own text** (`drafts.rs`), for DeepSeek-V4.1 and the Qwen models (Inkling-2-Mini's engines
+  verify no drafts yet). A match of eight
   tokens or more (an edit repeating its source, a tool's output quoted back) is verified as it is,
   without asking a drafter. A resident Qwen3.8 verifies up to eight rows a pass for such copies
   (three for its MTP drafts): a long match is checked seven tokens at a time.
@@ -2085,11 +2090,12 @@ expert-cache state and page-locked layer count when comparing startup with a war
   vendor's compiler and links the result statically. The architectures come from
   `STRAYDOG_GPU_ARCHITECTURES` (`gfx1201`; `75-real;86-real;89-real;120`).
 - A GPU without code in the executable fails at startup, with its architecture named.
-- Release artifacts: `straydog-linux-x86_64-hip` (needs the ROCm 10 runtime) and
-  `straydog-windows-x86_64-cuda.exe` (needs the NVIDIA driver and `cublas64_13.dll`). The
-  executable's SHA-256 is published with each release. The model pins are compiled in, so a
-  binary authenticates exactly the bundles it was tested with. Linux with CUDA is built the same
-  way and is not a release artifact yet.
+- Release artifacts: `straydog-linux-x86_64-hip` (needs the ROCm 10 runtime), `straydog-linux-x86_64-cuda` (built under WSL2;
+  needs the NVIDIA driver and CUDA 13's `libcublas.so.13` and `libcublasLt.so.13`) and `straydog-windows-x86_64-cuda.exe` (needs
+  the NVIDIA driver and `cublas64_13.dll`, `cublasLt64_13.dll`). Each also comes packed with the README, the license and
+  `THIRD_PARTY_LICENSES.txt`: a `.tar.gz` on Linux, and on Windows a `.zip` that carries the two cuBLAS DLLs and NVIDIA's license
+  for them. `SHA256SUMS` lists every asset's digest. The model pins are compiled in, so a binary authenticates exactly the
+  bundles it was tested with.
 
 ## 12. Decisions
 
