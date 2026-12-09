@@ -846,8 +846,14 @@ fn warm_up(model: &mut Model, cancelled: &dyn Fn() -> bool, arrived: &'static At
 /// The passes of [`warm_up`]: whether they ran to their ends.
 fn warm_up_passes(model: &mut Model, cancelled: &dyn Fn() -> bool) -> Result<bool, String> {
     let longest = model.prefill_batch_size.min(model.context.saturating_sub(4));
+    // (a model whose long reads take wider batches reads one such first: the first fresh 8K request after a start, Qwen4 on two R9700, took
+    // 1.65-1.78 s where the next ones read 8K in 0.75)
+    let wide = if model.wide_batch_size > model.prefill_batch_size {
+        model.wide_batch_size.max(straydog_engine::model::wide_read_tokens())
+    } else { 0 };
+    let wide = if wide + 4 <= model.context { wide } else { 0 };
     let mut complete = true;
-    for length in [longest, longest.min(300)] {
+    for length in [wide, longest, longest.min(300)] {
         if length >= 2 {
             if cancelled() {
                 complete = false;
