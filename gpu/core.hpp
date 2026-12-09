@@ -413,6 +413,9 @@ struct DecoderLayer {
     std::vector<int> kinds;
     void* states[3]{};
     void* moe=nullptr;
+    // (a layer part with experts on both GPUs: every routed expert and the whole shared expert, a whole layer's plan over the same banks,
+    // for a prompt batch's experts of this device's own rows; sd_decoder_moe_rows)
+    void* moe_rows=nullptr;
     float* workspace=nullptr;
     size_t context=0,index=0,capacity=0;
     float* snapshot=nullptr;      // speculative verification: DeltaNet states before the tokens

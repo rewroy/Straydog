@@ -943,19 +943,24 @@ __global__ void resident_scatter(const MoeGroup* groups,unsigned* cursors,const 
 // Banks hold routed experts [first, first + count); a part plan (expert parallelism)
 // leaves the others with null data, and without `shared` the shared
 // expert too (null pointers 3-5), so this device evaluates only its own routes.
+// `own_first`, `own_count` (experts on both GPUs: banks of every routed expert, sd_resident_moe_both): the experts of the banks this
+// plan reads, every path's, a layer part's half; the others' banks serve the layer's rows plan (DecoderLayer::moe_rows).
 template<class M>
 void* create_resident_moe(Device& d,void* const* pointers,const int* kinds,size_t experts,
-                          void* workspace,size_t capacity,size_t first,size_t count,bool shared) {
+                          void* workspace,size_t capacity,size_t first,size_t count,bool shared,size_t own_first,size_t own_count) {
     constexpr size_t F = M::ffn, H = M::hidden;
     if (count==SIZE_MAX) count=experts;
+    const bool both=own_count!=SIZE_MAX;
+    if (!both) { own_first=first; own_count=count; }
     if (!pointers || !kinds || experts<M::top_k || experts>M::experts || !capacity || capacity>4096 || !count ||
-        first>experts || count>experts-first)
+        first>experts || count>experts-first || !own_count || own_first>experts || own_count>experts-own_first ||
+        (both && (first!=0 || count!=experts || own_count==experts || d.qwen_parts!=2 || shared)))
         throw std::runtime_error("invalid resident MoE plan");
     auto storage=d.allocations.find(workspace);
-    if (storage==d.allocations.end() || storage->second<moe_workspace_floats(capacity,d.qwen_parts==2 && (count<experts || !shared))*4)
+    if (storage==d.allocations.end() || storage->second<moe_workspace_floats(capacity,d.qwen_parts==2 && (own_count<experts || !shared))*4)
         throw std::runtime_error("invalid resident MoE workspace");
     auto plan=std::make_unique<ResidentMoe>(); plan->experts=experts; plan->capacity=capacity;
-    plan->part=count<experts || !shared; plan->shared=shared;
+    plan->part=own_count<experts || !shared; plan->shared=shared;
     plan->workspace=static_cast<float*>(workspace);
     const size_t rows[8]={F,F,H,F,F,H,experts,1};
     const size_t cols[8]={H,H,F,H,H,F,H,H};
@@ -985,7 +990,7 @@ void* create_resident_moe(Device& d,void* const* pointers,const int* kinds,size_
     for (size_t expert=0;expert<experts;++expert)
         for (size_t role=0;role<3;++role) {
             Matrix matrix=matrices[role];
-            const bool held=expert>=first && expert-first<count;
+            const bool held=expert>=first && expert-first<count && expert>=own_first && expert-own_first<own_count;
             matrix.data=held ? matrix.data+(expert-first)*matrix.rows*matrix.row_bytes : nullptr;
             plan->weights.push_back(matrix);
         }
@@ -1005,9 +1010,9 @@ void* create_resident_moe(Device& d,void* const* pointers,const int* kinds,size_
     return handle;
 }
 void* create_resident_moe(Device& d,void* const* pointers,const int* kinds,size_t experts,
-                          void* workspace,size_t capacity,size_t first,size_t count,bool shared) {
+                          void* workspace,size_t capacity,size_t first,size_t count,bool shared,size_t own_first,size_t own_count) {
     return with_qwen_model(d.qwen_model,[&](auto m) {
-        return create_resident_moe<decltype(m)>(d,pointers,kinds,experts,workspace,capacity,first,count,shared);
+        return create_resident_moe<decltype(m)>(d,pointers,kinds,experts,workspace,capacity,first,count,shared,own_first,own_count);
     });
 }
 

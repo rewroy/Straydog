@@ -71,6 +71,69 @@ impl Backend {
         Ok(())
     }
 
+    /// A layer part's experts on both GPUs (Group::set_experts_both): `operands` the banks of every routed expert, the shared expert's
+    /// matrices (described, not pinned: its half comes with attach_shared_half), the router and its mix; `own` (first, count) the experts
+    /// the part's plan reads, as a half's, for every path. The banks also serve the layer's rows plan (register_moe_rows).
+    pub fn register_resident_moe_both(&mut self, prefix: &str, operands: &[Operand], experts: u64, own: (u64, u64)) -> Result<()> {
+        let (width, hidden) = (self.shape.expert_width as u64, self.shape.hidden as u64);
+        let shapes = [(experts * width, hidden), (experts * width, hidden), (experts * hidden, width), (width, hidden), (width, hidden),
+                      (hidden, width), (experts, hidden), (1, hidden)];
+        if !(10..=512).contains(&experts) || operands.len() != 8 || self.plans.contains_key(prefix) || self.parts != 2
+            || own.1 == 0 || own.0 + own.1 > experts || own.1 == experts
+            || operands.iter().zip(shapes).any(|(operand, shape)| (operand.rows, operand.cols) != shape)
+        {
+            return Err("invalid Straydog resident MoE geometry".into());
+        }
+        let (workspace, capacity) = self.moe_workspace(false)?;
+        let mut pointers = Vec::with_capacity(8);
+        let mut kinds = Vec::with_capacity(8);
+        for (index, operand) in operands.iter().enumerate() {
+            if (3..6).contains(&index) {
+                pointers.push(std::ptr::null_mut());
+                kinds.push(operand.kind as c_int);
+            } else {
+                let entry = self.prepare(operand)?;
+                self.resident.insert(operand.key.clone());
+                pointers.push(entry.pointer);
+                kinds.push(entry.kind);
+            }
+        }
+        // SAFETY: eight operand pointers and kinds on this device; the workspace is this device's.
+        let plan = pointer(unsafe {
+            ffi::sd_resident_moe_both(self.handle, pointers.as_ptr(), kinds.as_ptr(), experts, own.0, own.1, workspace.pointer, capacity)
+        })?;
+        self.plans.insert(prefix.to_string(), plan);
+        Ok(())
+    }
+
+    /// A layer part's rows plan (experts on both GPUs): a whole layer's plan over the banks of every routed expert
+    /// (register_resident_moe_both's), the whole shared expert, the router and its mix, which a prompt batch's own rows go through.
+    pub fn register_moe_rows(&mut self, prefix: &str, operands: &[Operand], experts: u64) -> Result<()> {
+        let (width, hidden) = (self.shape.expert_width as u64, self.shape.hidden as u64);
+        let shapes = [(experts * width, hidden), (experts * width, hidden), (experts * hidden, width), (width, hidden), (width, hidden),
+                      (hidden, width), (experts, hidden), (1, hidden)];
+        if operands.len() != 8 || self.rows_plans.contains_key(prefix) || !self.plans.contains_key(prefix)
+            || operands.iter().zip(shapes).any(|(operand, shape)| (operand.rows, operand.cols) != shape)
+        {
+            return Err("invalid Straydog rows MoE geometry".into());
+        }
+        let (workspace, capacity) = self.moe_workspace(false)?;
+        let mut pointers = Vec::with_capacity(8);
+        let mut kinds = Vec::with_capacity(8);
+        for operand in operands {
+            let entry = self.prepare(operand)?;
+            self.resident.insert(operand.key.clone());
+            pointers.push(entry.pointer);
+            kinds.push(entry.kind);
+        }
+        // SAFETY: eight operand pointers and kinds on this device; the workspace is this device's.
+        let plan = pointer(unsafe {
+            ffi::sd_resident_moe_create(self.handle, pointers.as_ptr(), kinds.as_ptr(), experts, workspace.pointer, capacity)
+        })?;
+        self.rows_plans.insert(prefix.to_string(), plan);
+        Ok(())
+    }
+
     /// A layer part's half of its shared expert's width (gate, up, down: Group::shared_half) beside its routed experts' plan.
     pub fn attach_shared_half(&mut self, prefix: &str, operands: &[Operand]) -> Result<()> {
         let plan = *self.plans.get(prefix).ok_or("Straydog shared expert half without its MoE plan")?;
@@ -115,6 +178,11 @@ impl Backend {
                                       pointers.len() as u64, states.as_ptr(), workspace.pointer, plan)
             }
         })?;
+        // (experts on both GPUs: the rows plan beside the part's)
+        if let Some(rows) = self.rows_plans.get(&prefix) {
+            // SAFETY: a plan of this device, the layer just registered.
+            check(unsafe { ffi::sd_decoder_moe_rows(self.handle, layer as u64, *rows) })?;
+        }
         self.decoder_layers.insert(layer);
         Ok(())
     }

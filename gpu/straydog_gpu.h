@@ -718,6 +718,12 @@ int sd_execution_counts(void* handle, uint64_t* graphs, uint64_t* replays, uint6
 int sd_experts_finalize(void* handle);
 void* sd_resident_moe_create(void* handle, void* const* pointers, const int* kinds, uint64_t experts, void* workspace, uint64_t capacity);
 void* sd_resident_moe_part(void* handle, void* const* pointers, const int* kinds, uint64_t experts, uint64_t first, uint64_t count, int shared, void* workspace, uint64_t capacity);
+/* Experts on both GPUs: banks of every routed expert (pointers 0-2), the plan this device's half [own_first, +own_count) as a layer
+   part's (no shared expert: sd_moe_shared_half attaches its half). The banks also serve the layer's rows plan (sd_decoder_moe_rows). */
+void* sd_resident_moe_both(void* handle, void* const* pointers, const int* kinds, uint64_t experts, uint64_t own_first, uint64_t own_count, void* workspace, uint64_t capacity);
+/* A layer part's rows plan (experts on both GPUs: a whole layer's plan, every routed expert and the whole shared expert): a prompt
+   batch's experts of this device's own rows, without the exchanges of the part's sums. */
+int sd_decoder_moe_rows(void* handle, uint64_t layer, void* plan);
 int sd_helper_moe(void* handle, uint64_t layer, void* plan);
 int sd_peer_attach(void* first, void* second, uint64_t rows);
 /* 1: the linked devices write each other's VRAM; 0: through host memory; -1: not linked; -2: failure. */

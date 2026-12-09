@@ -130,7 +130,8 @@ struct StepMoe {
 // ---- moe.cu's, called from kernels.cpp ----
 // (Each takes the device's Qwen model, Device::qwen_model, and runs moe.cu's code compiled for it: set it before a plan is made.)
 void* create_resident_moe(Device& d,void* const* pointers,const int* kinds,size_t experts,
-                          void* workspace,size_t capacity,size_t first=0,size_t count=SIZE_MAX,bool shared=true);
+                          void* workspace,size_t capacity,size_t first=0,size_t count=SIZE_MAX,bool shared=true,
+                          size_t own_first=0,size_t own_count=SIZE_MAX);
 void finalize_resident_experts(Device& d);
 unsigned resident_lanes(const std::vector<Matrix>& weights,size_t role,const float* input,size_t concurrent);
 void resident_expert_launch(Device& d,const ResidentMoe& plan,const MoeGroup* groups,const int32_t* selected,

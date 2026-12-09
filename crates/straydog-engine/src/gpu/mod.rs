@@ -270,6 +270,8 @@ pub struct Backend {
     resident: HashSet<String>,
     plans: HashMap<String, *mut c_void>,
     helper_plans: HashMap<String, *mut c_void>,
+    /// Experts on both GPUs: each layer part's rows plan (Backend::register_moe_rows), handed to its decoder layer.
+    rows_plans: HashMap<String, *mut c_void>,
     decoder_layers: HashSet<usize>,
     states: IndexMap<String, Entry>,
     checkpoints: Vec<*mut c_void>,
@@ -311,6 +313,9 @@ pub struct Backend {
     /// One of two devices that split every layer's experts: its help for the peer's batches
     /// runs in a workspace of its own (`@moe:helper`), beside its own batch.
     pub expert_parallel: bool,
+    /// With parts: every routed expert and the whole shared expert here as well (Group::set_experts_both): the experts' workspace a
+    /// whole layer's, which the layer's rows plan needs.
+    pub experts_both: bool,
     /// Qwen3.8's layers split across this many devices (1, or 2: gpu/qwen_parts.hpp), this one running part `part` of each.
     pub parts: u64,
     pub part: u64,
@@ -393,6 +398,7 @@ impl Backend {
             resident: HashSet::new(),
             plans: HashMap::new(),
             helper_plans: HashMap::new(),
+            rows_plans: HashMap::new(),
             decoder_layers: HashSet::new(),
             states: IndexMap::new(),
             checkpoints: Vec::new(),
@@ -418,6 +424,7 @@ impl Backend {
             keeps_mtp_rows: false,
             keeps_mtp_rows_alone: false,
             expert_parallel: false,
+            experts_both: false,
             parts: 1,
             part: 0,
             mtp_parts: false,
@@ -440,6 +447,7 @@ impl Backend {
             resident: HashSet::new(),
             plans: HashMap::new(),
             helper_plans: HashMap::new(),
+            rows_plans: HashMap::new(),
             decoder_layers: HashSet::new(),
             states: IndexMap::new(),
             checkpoints: Vec::new(),
@@ -465,6 +473,7 @@ impl Backend {
             keeps_mtp_rows: false,
             keeps_mtp_rows_alone: false,
             expert_parallel: false,
+            experts_both: false,
             parts: 1,
             part: 0,
             mtp_parts: false,
@@ -915,7 +924,7 @@ impl Backend {
                   -> Result<Vec<(String, u64, u64, bool)>> {
         let mut plan = Vec::new();
         if self.batch_capacity == 256 {
-            plan.push(("@moe:workspace".into(), moe_workspace_floats(context.min(prefill), self.parts == 2), 1, false));
+            plan.push(("@moe:workspace".into(), moe_workspace_floats(context.min(prefill), self.parts == 2 && !self.experts_both), 1, false));
             if self.expert_parallel && self.parts == 1 {
                 // Help for batches up to 2048 rows at once, longer ones in pieces (layers in parts have no helper).
                 plan.push(("@moe:helper".into(), context.min(prefill).min(HELP_ROWS) * MOE_ROW + 65536, 1, false));

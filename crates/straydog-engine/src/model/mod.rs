@@ -1739,6 +1739,18 @@ impl Model {
                 if (derived || named) && (group.parts() || alone) {
                     (wide, wide_note) = wide_placement(&weights, &group, context64, batch, keep, drafting, host)?;
                 }
+                // Every routed expert and the whole shared expert on both GPUs where the VRAM the placement leaves holds them beside its
+                // state and its widest batch (Group::set_experts_both): a prompt batch's experts of each device's own rows without the
+                // exchanges of the parts' sums (Qwen4 on two R9700: a fresh 8K read 0.70 -> 0.62 s, 32K 3.00 -> 2.69-2.81 s, 14.4 -> 24.8
+                // GiB a device). STRAYDOG_EXPERTS_BOTH=0 keeps the halves (README, Numerics: the sums' order is another).
+                if group.parts() && weights.shape.model == crate::bundle::QWEN4
+                    && std::env::var("STRAYDOG_EXPERTS_BOTH").map_or(true, |value| value != "0") {
+                    group.set_experts_both(true);
+                    let planned = group.planned_state_bytes(context64, batch.max(wide) as u64, drafting, host)?;
+                    if group.pin_lack_model(&weights.resident_requirements(keep && weights.drafter), Some(&planned))? != 0 {
+                        group.set_experts_both(false);
+                    }
+                }
             }
         }
         // STRAYDOG_SPLIT=N: the second device's first layer, in place of the balance of weight bytes (two GPUs, a model that is not fully

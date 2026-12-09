@@ -1529,6 +1529,18 @@ pass or a prompt batch at once, each its part, a half-size Qwen3.8 layer (`QwenH
   (the PLE layer's input) and the last. Against the F32 reference a prompt's first logits are as far
   as with whole layers (KL 1.3e-3, 5.8e-5, 2.4e-3 at 600, 2500, 5000 tokens; whole: 3.7e-4, 1.3e-3,
   2.9e-3).
+- **Experts on both GPUs** (Qwen4, where the VRAM the placement leaves holds them beside its state and its widest batch:
+  `Group::set_experts_both`): the banks of every routed expert and the whole shared expert are on each device. Every
+  path but a prompt batch's experts reads the part's half as above, from the same banks (`sd_resident_moe_both`); a
+  prompt batch runs each device's own rows through every expert and the whole shared expert (the layer's rows plan,
+  `sd_decoder_moe_rows`, a whole layer's plan over the same banks), sums each row's routes in F32 and updates its
+  streams there: no all-gather before the experts and no reduce-scatter after them, the router and the shared expert
+  over half the rows. Two R9700, Qwen4 UD-Q4_K_XL: a fresh 8K read 0.698/0.700 to 0.614-0.618 s, 32K 2.99-3.00 to
+  2.69-2.81 s; 14.4 to 24.8 GiB a device. The sums' order is another (F32 throughout, no FP16 parts): first logits
+  against the halves KL 9.5e-3 / 3.1e-6 after English 2K / 8K prompts and 2.0e-3 / 2.6e-7 after Japanese ones, where
+  the same read at another batch width moves them 6.2e-3 / 1.3e-5 and 1.5e-3 / 1.7e-7 (rounding the rows and sums to
+  FP16 as the exchanges did moved them further: 1.1e-2 / 3.9e-5, 3.6e-3 / 7.9e-7). `STRAYDOG_EXPERTS_BOTH=0` keeps the
+  halves.
 - **A prompt's batches** follow each other with no host wait, the MTP layer's pairs read from rows the
   second GPU keeps (the deferred prefill of layers split, §8 above), and a DeltaNet's causal convolution
   runs over runs of 32 rows at once (bit for bit the rows' one after the other).

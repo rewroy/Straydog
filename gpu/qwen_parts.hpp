@@ -542,6 +542,59 @@ void moe_half_batch(Device& d, const StepMoe& moe, size_t steps, const float* in
     check(hipGetLastError());
 }
 
+// A chunk of this device's own rows through every routed expert and the whole shared expert (DecoderLayer::moe_rows): each row's
+// weighted sum of its routes and the shared expert, into `result` (the rows' own place in `branch`), as moe_combine forms it.
+template<class M>
+__global__ void qwen_rows_combine(const float* outputs, const float* probabilities, size_t steps, float* result) {
+    constexpr size_t H = M::hidden, K = M::top_k;
+    const size_t index = size_t(blockIdx.x) * 256 + threadIdx.x;
+    if (index >= steps * H) return;
+    const size_t token = index / H, col = index % H;
+    float sum = 0;
+    for (size_t route = 0; route < K; ++route) sum += probabilities[token * (K + 1) + route] * outputs[(token * K + route) * H + col];
+    result[index] = sum + probabilities[token * (K + 1) + K] * outputs[(steps * K + token) * H + col];
+}
+// The residual update of this device's own rows from their sums held here (qwen_rows_combine's: no other device's part), and with `next`
+// the normalize of the next HyperConnection folded in, as qwen_scatter_residual_normalize's; `mixes`: the rows' four mixes each.
+template<class M, bool normalize>
+__global__ void __launch_bounds__(256) qwen_rows_residual(const float* sums, size_t count, const float* mixes, float* hidden, HcNext next) {
+    constexpr size_t H = M::hidden, per_thread = M::hidden / 256;
+    static_assert(M::hidden % 256 == 0, "a stream's columns are whole rounds of the block");
+    const size_t local = blockIdx.x, t = threadIdx.x;
+    if (local >= count) return;
+    const float mix[4] = {mixes[local * 4], mixes[local * 4 + 1], mixes[local * 4 + 2], mixes[local * 4 + 3]};
+    float* streams = hidden + local * 4 * H;
+    float values[4][per_thread], totals[4] = {0, 0, 0, 0};
+    for (size_t k = 0; k < per_thread; ++k) {
+        const size_t column = t + 256 * k;
+        const float total = sums[local * H + column];
+        for (size_t stream = 0; stream < 4; ++stream) {
+            const float value = fmaf(mix[stream], total, streams[stream * H + column]);
+            streams[stream * H + column] = value;
+            values[stream][k] = value;
+            totals[stream] = fmaf(value, value, totals[stream]);
+        }
+    }
+    if constexpr (!normalize) return;
+    __shared__ float sum[4][256];
+    for (size_t stream = 0; stream < 4; ++stream) sum[stream][t] = totals[stream];
+    __syncthreads();
+    for (unsigned stride = 128; stride; stride /= 2) {
+        if (t < stride)
+            for (size_t stream = 0; stream < 4; ++stream) sum[stream][t] += sum[stream][t + stride];
+        __syncthreads();
+    }
+    for (size_t stream = 0; stream < 4; ++stream) {
+        const float denominator = sqrtf(sum[stream][0] / float(H) + 1e-6f);
+        if (t == 0) next.denominators[local * 4 + stream] = denominator;
+        for (size_t k = 0; k < per_thread; ++k) {
+            const size_t column = t + 256 * k;
+            next.half[local * 4 * H + stream * H + column] =
+                __float2half(hc_f32(values[stream][k] / denominator * next.norm[stream * H + column]));
+        }
+    }
+}
+
 // The part's matrices of a layer, from its registered operands (register_decoder_layer's rows and columns for two parts).
 template<class M>
 void qwen_part_matrices(const DecoderLayer& plan, bool linear, Matrix (&m)[6]) {
@@ -669,6 +722,36 @@ void prefill_layer_part(Device& d, size_t layer, size_t position, size_t steps, 
     const HcNext second_next = hc_next<M>(static_cast<const float*>(second[0]), scratch, own.count);
     qwen_scatter_prefill<M>(d, branch, steps, own, other, hidden, mixed, fold ? &second_next : nullptr);
     hc_prefill<M>(d, second, kinds + 4 + (linear ? 9 : 10), own.count, hidden + own.first * 4 * W, branch, scratch, fold);
+    // Experts on both GPUs (DecoderLayer::moe_rows): this device's own rows through every routed expert and the whole shared expert, at
+    // most a chunk of the plan's capacity at a time; no gather before and no sum of parts after: each row's weighted sum goes into
+    // `branch` in its own place and into its streams here.
+    if (plan.moe_rows && batch_half(d, own.count)) {
+        const ResidentMoe& whole = *d.resident.find(plan.moe_rows)->second;
+        const float* mixes = branch + own.count * W;
+        for (size_t first = 0, count = 0; first < own.count; first += count) {
+            const size_t left = own.count - first, chunks = (left + whole.capacity - 1) / whole.capacity;
+            count = left / chunks + (left % chunks ? 1 : 0);
+            if (left - count == 1) --count;   // (none of a lone row)
+            float* rows = branch + first * W;
+            const StepMoe moe = step_moe<M>(d, plan.moe_rows, count);
+            moe_steps_route<M>(d, moe, count, rows);
+            moe_steps_compute<M>(d, moe, count, rows);
+            qwen_rows_combine<M><<<unsigned((count * W + 255) / 256), 256, 0, d.stream>>>(moe.outputs, moe.probabilities, count, rows);
+            check(hipGetLastError());
+        }
+        float* own_hidden = hidden + own.first * 4 * W;
+        if (fold && next) {
+            const auto& following = d.decoder.find(layer + 1)->second;
+            const HcNext first_next = hc_next<M>(static_cast<const float*>(following.pointers[0]),
+                                                 d.resident.find(following.moe)->second->workspace, own.count);
+            qwen_rows_residual<M, true><<<unsigned(own.count), 256, 0, d.stream>>>(branch, own.count, mixes, own_hidden, first_next);
+        } else {
+            qwen_rows_residual<M, false><<<unsigned(own.count), 256, 0, d.stream>>>(branch, own.count, mixes, own_hidden, HcNext{});
+        }
+        check(hipGetLastError());
+        dflash2_tap_prefill<M>(d, layer, hidden, position, own.first, own.count);
+        return;
+    }
     // The experts of at most `experts.capacity` rows at a time (a batch of no more is one chunk, as ever): each row's routes and outputs are its own,
     // so the chunks give a row the sum a batch of its own would; a wider batch's chunks read the experts again, as the batches of that width do. The
     // chunks are as even as can be, none of a lone row (a row alone takes the decode layout of the experts' outputs).
@@ -839,6 +922,20 @@ int sd_parts_settle(void* first, void* second) {
         if (a.sums.peer != &b) throw std::runtime_error("invalid Straydog parts");
         for (Device* side : {&a, &b}) on_device(side->ordinal, [&]() { check(hipStreamSynchronize(side->stream)); });
         qwen_sums_settle(a);
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+// A layer part's rows plan (experts on both GPUs): a whole layer's plan, every routed expert and the whole shared expert, over the
+// banks the part's plan reads its half of.
+int sd_decoder_moe_rows(void* handle, uint64_t layer, void* plan) {
+    try {
+        Device& d = device(handle);
+        auto found = d.decoder.find(size_t(layer));
+        auto rows = d.resident.find(plan);
+        if (found == d.decoder.end() || rows == d.resident.end() || found->second.parts != 2 || rows->second->part || !rows->second->shared ||
+            rows->second->hybrid)
+            throw std::runtime_error("invalid Straydog layer rows plan");
+        found->second.moe_rows = plan;
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }

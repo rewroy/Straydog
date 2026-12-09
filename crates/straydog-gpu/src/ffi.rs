@@ -2544,6 +2544,25 @@ unsafe extern "C" {
     ) -> *mut ::std::os::raw::c_void;
 }
 unsafe extern "C" {
+    pub fn sd_resident_moe_both(
+        handle: *mut ::std::os::raw::c_void,
+        pointers: *const *mut ::std::os::raw::c_void,
+        kinds: *const ::std::os::raw::c_int,
+        experts: u64,
+        own_first: u64,
+        own_count: u64,
+        workspace: *mut ::std::os::raw::c_void,
+        capacity: u64,
+    ) -> *mut ::std::os::raw::c_void;
+}
+unsafe extern "C" {
+    pub fn sd_decoder_moe_rows(
+        handle: *mut ::std::os::raw::c_void,
+        layer: u64,
+        plan: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_helper_moe(
         handle: *mut ::std::os::raw::c_void,
         layer: u64,

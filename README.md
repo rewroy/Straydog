@@ -274,6 +274,7 @@ Full KL-divergence and accuracy measurements for each row are recorded in
 | Qwen3.8 long-prompt DeltaNet scan (16K+ new tokens) | 16-token chunked scan, FP16 operands on the matrix cores with F32 sums (RDNA4, CUDA `sm_80+`) | `STRAYDOG_GDN_SCAN=fp32` (RDNA4: BF16-split, about F32's bits) |
 | Qwen3.8 long-prompt HyperConnections (RDNA4, FP16) | Fused up-projection + finish on matrix cores | `--gemm fp32` |
 | Qwen4 prompt DeltaNet scan and HyperConnections (every read) | The same chunked scan and fused finish as Qwen3.8's long prompts (RDNA4) | `STRAYDOG_GDN_SCAN=fp32` (the scan) |
+| Qwen4 prompt experts on two GPUs (where VRAM holds every expert on both) | Each GPU sums its own rows' routes and shared expert in F32 (no FP16 parts exchanged) | `STRAYDOG_EXPERTS_BOTH=0` |
 | Qwen4 decode/verify routed and shared experts (RDNA4, one GPU or two) | Per-32 INT8 inputs with F32 scale, exact INT32 dots over the K-quant rows | `STRAYDOG_EXPERT_Q8=0`, `STRAYDOG_MOE_DOWN_Q8=0` |
 | Qwen3.8 decode/verify dense projections (`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/`Q8_0`) | Per-32 INT8 inputs with F32 scale, exact INT32 dots | `STRAYDOG_Q8=0` |
 | Qwen3.8 decode/verify experts gate+up (CUDA default) | Per-32 INT8 inputs (`STRAYDOG_EXPERT_Q8=2` on CUDA; opt-in on HIP) | `STRAYDOG_EXPERT_Q8=0` |
