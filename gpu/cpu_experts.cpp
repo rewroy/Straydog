@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <array>
 #include <cstring>
 #include <exception>
 #include <functional>
@@ -196,11 +197,16 @@ float e8m0_half(uint8_t e) {
 }
 // NVFP4: doubled E2M1 values; each 16 values' UE4M3 scale is halved to match: (1 + m/8) 2^(e - 8), or m 2^-10 below e = 1
 // (0 and 0x7F, a NaN, read as zero, as the GGUF's reference decoder reads them).
-float ue4m3_half(uint8_t x) {
-    if (x == 0 || x == 0x7F) return 0.0f;
-    const unsigned e = (x >> 3) & 15, m = x & 7;
-    return e ? std::ldexp(1.0f + float(m) / 8.0f, int(e) - 8) : float(m) * 0.0009765625f;
-}
+// (a table of the 256 bytes, made when the library loads: the row kernels read a scale every 16 values)
+const std::array<float, 256> ue4m3_halves = [] {
+    std::array<float, 256> values{};
+    for (unsigned byte = 0; byte < 256; ++byte) {
+        const unsigned e = (byte >> 3) & 15, m = byte & 7;
+        values[byte] = byte == 0 || byte == 0x7F ? 0.0f : e ? std::ldexp(1.0f + float(m) / 8.0f, int(e) - 8) : float(m) * 0.0009765625f;
+    }
+    return values;
+}();
+inline float ue4m3_half(uint8_t x) { return ue4m3_halves[x]; }
 unsigned iq_signs(unsigned bits) {
     unsigned parity = bits;
     parity ^= parity >> 4; parity ^= parity >> 2; parity ^= parity >> 1;
@@ -1052,6 +1058,19 @@ int sd_cpu_rows(int kind, int level, const uint8_t* row, uint64_t stride, uint32
                 float* out) {
     try {
         if (!row || !x || !out || !count || !cols) throw std::runtime_error("invalid Straydog CPU rows request");
+        // (Q2_0: its own row kernels; the AVX-512 one reads its activations in lane order, so both wider levels take AVX2's)
+        if (kind == 42) {
+            if (cols % 64 || stride < cols / 64 * 18) throw std::runtime_error("invalid Straydog CPU rows shape");
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint8_t* r = row + i * stride;
+#ifdef SD_X86
+                if (level >= 1 && cpu_has("avx2")) { out[i] = row_avx2(r, x, size_t(cols / 64)); continue; }
+#endif
+                if (level != 0) throw std::runtime_error("this CPU lacks that instruction set");
+                out[i] = row_scalar(r, x, size_t(cols / 64));
+            }
+            return 0;
+        }
         const CpuFormat format = cpu_format(kind);
         if (cols % format.values || stride < cols / format.values * format.bytes)
             throw std::runtime_error("invalid Straydog CPU rows shape");

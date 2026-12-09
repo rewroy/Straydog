@@ -3320,6 +3320,12 @@ pub struct sd_ink_layer {
     pub ctrl_down: [sd_ink_matrix; 4usize],
     pub ctrl_gain: [sd_ink_matrix; 4usize],
     pub ctrl_forget: [sd_ink_matrix; 4usize],
+    pub gate_up_experts: *const *const ::std::os::raw::c_void,
+    pub down_experts: *const *const ::std::os::raw::c_void,
+    pub gate_up_host: *const ::std::os::raw::c_void,
+    pub down_host: *const ::std::os::raw::c_void,
+    pub gate_up_scale_host: *const f32,
+    pub down_scale_host: *const f32,
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -3438,6 +3444,13 @@ unsafe extern "C" {
     pub fn sd_ink_reset(
         handle: *mut ::std::os::raw::c_void,
         engine: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_counts(
+        handle: *mut ::std::os::raw::c_void,
+        engine: *mut ::std::os::raw::c_void,
+        out: *mut u32,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {

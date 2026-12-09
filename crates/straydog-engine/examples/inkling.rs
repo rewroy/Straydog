@@ -2,9 +2,12 @@
 //! greedy continuation, and the logits written out for a comparison with a reference.
 //!
 //! cargo run --release --features hip -p straydog-engine --example inkling -- MODEL.gguf [--prompt TEXT | --tokens FILE]
-//!     [--generate N] [--context N] [--rows N] [--vram GIB] [--dump FILE] [--gpus 2 [--split STEP]]
+//!     [--generate N] [--context N] [--rows N] [--vram GIB] [--experts-gib GIB] [--dump FILE] [--gpus 2 [--split STEP]]
 //! --gpus 2: the pass's layer slots [0, STEP) on device 0 and the rest on device 1, a prompt's batches overlapping.
 //! --gpus 2 --tp: each device a tensor-parallel half of every layer slot (heads, experts' rows, vocabulary).
+//! --experts-gib: partial residency, the routed experts' bytes on a device at most (each layer the same share of its experts, the
+//! rest computed on the CPU from the mapped file). --counts FILE: each layer's most chosen experts on the device, by the choices
+//! --counts-out FILE wrote after an earlier run (u32 LE, layers x experts), else each layer's first ones.
 //! TOKENS FILE: a JSON array of token ids. --dump writes the prompt's last row's logits (the unpadded vocabulary, F32 LE).
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -28,6 +31,9 @@ fn main() -> Result<(), String> {
     let max_rows: usize = option("--rows").map_or(256, |value| value.parse().unwrap());
     // (the device's budget: the most VRAM the weights, the state and the pass buffers may take)
     let vram: f64 = option("--vram").map_or(30.0, |value| value.parse().unwrap());
+    let experts_gib: Option<f64> = option("--experts-gib").map(|value| value.parse().unwrap());
+    let counts_in = option("--counts").map(PathBuf::from);
+    let counts_out = option("--counts-out").map(PathBuf::from);
     let dump = option("--dump").map(PathBuf::from);
     let gpus: usize = option("--gpus").map_or(1, |value| value.parse().unwrap());
     let split: Option<u64> = option("--split").map(|value| value.parse().unwrap());
@@ -44,6 +50,26 @@ fn main() -> Result<(), String> {
     let mut devices = Vec::new();
     let mut uploads = Vec::new();
     let mut info = HashMap::new();
+    // (partial residency: each layer's first `resident` experts of the routed tensors on the device, a prefix of each tensor)
+    let routed = |name: &str| name.ends_with("ffn_gate_up_exps.weight") || name.ends_with("ffn_down_exps.weight");
+    let expert_count = header.metadata.get("inkling2_loop.expert_count").and_then(Metadata::integer).ok_or("no expert count")? as usize;
+    let routed_bytes: u64 = header.tensors.iter().filter(|tensor| routed(&tensor.name)).map(|tensor| tensor.bytes).sum();
+    let resident = experts_gib.map(|gib| ((gib * f64::from(1u32 << 30) / routed_bytes as f64).min(1.0) * expert_count as f64) as usize);
+    // (each layer's experts on the device, in their order there: the most chosen by --counts, else the first ones)
+    let layer_count = header.metadata.get("inkling2_loop.block_count").and_then(Metadata::integer).ok_or("no block count")? as usize;
+    let counts: Option<Vec<u32>> = match &counts_in {
+        Some(file) => Some(std::fs::read(file).map_err(|exc| exc.to_string())?.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()),
+        None => None,
+    };
+    let chosen: Vec<Vec<usize>> = (0..layer_count).map(|il| {
+        let mut order: Vec<usize> = (0..expert_count).collect();
+        if let Some(counts) = &counts {
+            order.sort_by_key(|&e| (std::cmp::Reverse(counts.get(il * expert_count + e).copied().unwrap_or(0)), e));
+        }
+        order.truncate(resident.unwrap_or(expert_count));
+        order
+    }).collect();
+    let layer_of = |name: &str| name.strip_prefix("blk.").and_then(|rest| rest.split('.').next()).and_then(|il| il.parse::<usize>().ok());
     for ordinal in 0..gpus {
         let mut gpu = Backend::new(ordinal, (vram * f64::from(1u32 << 30)) as u64)?;
         // (a batch's dense projections as GEMMs)
@@ -51,13 +77,31 @@ fn main() -> Result<(), String> {
         let mut buffers = HashMap::new();
         for tensor in &header.tensors {
             let bytes = &map[tensor.offset as usize..(tensor.offset + tensor.bytes) as usize];
-            buffers.insert(tensor.name.clone(), gpu.upload_bytes(bytes)?);
             info.insert(tensor.name.clone(), (tensor.quant_type, tensor.dimensions.clone()));
+            match (resident, layer_of(&tensor.name)) {
+                (Some(_), Some(il)) if routed(&tensor.name) => {
+                    // (the layer's chosen experts, one after another)
+                    let per_expert = bytes.len() / expert_count;
+                    let packed: Vec<u8> = chosen[il].iter().flat_map(|&e| bytes[e * per_expert..(e + 1) * per_expert].iter().copied()).collect();
+                    if !packed.is_empty() {
+                        buffers.insert(tensor.name.clone(), gpu.upload_bytes(&packed)?);
+                    }
+                }
+                _ => { buffers.insert(tensor.name.clone(), gpu.upload_bytes(bytes)?); }
+            }
         }
         devices.push(gpu);
         uploads.push(buffers);
     }
     eprintln!("uploaded {} tensors to {gpus} device(s) in {:.1} s", header.tensors.len(), started.elapsed().as_secs_f64());
+    if let Some(count) = resident {
+        eprintln!("partial residency: {count} of {expert_count} experts a layer on the device ({:.2} of {:.2} GiB)",
+                  routed_bytes as f64 * count as f64 / expert_count as f64 / f64::from(1u32 << 30), routed_bytes as f64 / f64::from(1u32 << 30));
+    }
+    let mapped = |name: &str| -> *const c_void {
+        header.tensors.iter().find(|tensor| tensor.name == name).map_or(std::ptr::null(), |tensor| map[tensor.offset as usize..].as_ptr() as *const c_void)
+    };
+    let mut tables: Vec<Vec<*const c_void>> = Vec::new();
     let mut engines = Vec::new();
     let mut described = Vec::new();
     let mut split_at = 0;
@@ -117,6 +161,24 @@ fn main() -> Result<(), String> {
         layer.down_scale = floats(&t("ffn_down_exps.scale"));
         layer.expert_kind = info.get(&t("ffn_gate_up_exps.weight")).map_or(0, |(kind, _)| *kind as i32);
         layer.down_kind = info.get(&t("ffn_down_exps.weight")).map_or(0, |(kind, _)| *kind as i32);
+        if let Some(count) = resident {
+            for (name, host) in [("ffn_gate_up_exps", &mut layer.gate_up_host), ("ffn_down_exps", &mut layer.down_host)] {
+                let tensor = header.tensors.iter().find(|tensor| tensor.name == t(&format!("{name}.weight"))).ok_or("no routed experts")?;
+                let per_expert = tensor.bytes as usize / expert_count;
+                let base = pointer(&t(&format!("{name}.weight"))) as *const u8;
+                let _ = count;
+                let mut table = vec![std::ptr::null::<c_void>(); expert_count];
+                for (slot, &e) in chosen[il].iter().enumerate() {
+                    table[e] = base.wrapping_add(slot * per_expert) as *const c_void;
+                }
+                tables.push(table);
+                *host = mapped(&t(&format!("{name}.weight")));
+            }
+            layer.gate_up_experts = tables[tables.len() - 2].as_ptr();
+            layer.down_experts = tables[tables.len() - 1].as_ptr();
+            layer.gate_up_scale_host = mapped(&t("ffn_gate_up_exps.scale")) as *const f32;
+            layer.down_scale_host = mapped(&t("ffn_down_exps.scale")) as *const f32;
+        }
         layer.swa = i32::from(swa[il]);
         if (loop_start..loop_end).contains(&(il as u64)) {
             layer.msg_query = floats(&t("loop_msg_query.weight"));
@@ -245,5 +307,14 @@ fn main() -> Result<(), String> {
     let seconds = decode.elapsed().as_secs_f64();
     println!("generated {} tokens in {seconds:.2} s ({:.1} tok/s): {:?}", generated.len(), generated.len() as f64 / seconds,
              text.decode(&generated).unwrap_or_default());
+    if let Some(file) = &counts_out {
+        let mut counts = vec![0u32; layer_count * expert_count];
+        // SAFETY: a live engine on its device and room for its layers' counts.
+        if unsafe { ffi::sd_ink_counts(devices[0].handle(), engines[0], counts.as_mut_ptr()) } != 0 {
+            return Err(straydog_gpu::last_error().to_string());
+        }
+        std::fs::write(file, counts.iter().flat_map(|count| count.to_le_bytes()).collect::<Vec<u8>>()).map_err(|exc| exc.to_string())?;
+        eprintln!("expert choices written to {}", file.display());
+    }
     Ok(())
 }

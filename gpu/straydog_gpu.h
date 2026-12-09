@@ -1012,6 +1012,11 @@ typedef struct sd_ink_layer {
     int32_t down_kind;     /* the down experts' GGML type, from the same set */
     int32_t swa;
     const float* msg_query; sd_ink_matrix ctrl_down[4], ctrl_gain[4], ctrl_forget[4];
+    /* Partial residency (null: every expert on the device in gate_up and down): each expert's matrix on the device, null for one the
+       CPU computes from the whole tensors in host memory (gate_up_host, down_host) and their scales (gate_up_scale_host,
+       down_scale_host, null where the GGUF has none). */
+    const void* const* gate_up_experts; const void* const* down_experts;
+    const void* gate_up_host; const void* down_host; const float* gate_up_scale_host; const float* down_scale_host;
 } sd_ink_layer;
 typedef struct sd_ink_model {
     uint64_t hidden, heads, kv_heads, head_dim, rel, rel_extent, window, conv, block, experts, used, ffn, vocab, vocab_unpadded;
@@ -1039,6 +1044,8 @@ int sd_ink_forward_tp(void* handle_first, void* first, void* handle_second, void
                       uint64_t position, float* logits);
 int sd_ink_forward(void* handle, void* engine, const uint32_t* tokens, uint64_t rows, uint64_t position, float* logits);
 int sd_ink_reset(void* handle, void* engine);
+/* Each layer's experts' choices since the engine was made, layers x experts (for placing the most chosen on the device). */
+int sd_ink_counts(void* handle, void* engine, uint32_t* out);
 int sd_ink_destroy(void* handle, void* engine);
 
 #ifdef __cplusplus

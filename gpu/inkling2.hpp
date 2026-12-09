@@ -5,6 +5,14 @@
 //
 // A pass (sd_ink_forward) runs on one device: the token rows, then every layer slot in order (the looped layers' later
 // passes are slots of their own, with their own K/V and convolution state), then the output head on the last row.
+//
+// Partially resident (sd_ink_layer's gate_up_experts): the experts not on the device are computed on the CPU from the tensors in host
+// memory, beside the device's own; a decode pass's are a host node of its graph on a side stream, a prompt pass's a synchronous step.
+
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
 
 namespace sdgpu {
 
@@ -54,6 +62,14 @@ struct InkLayer {
     const uint8_t *gate_up, *down; const float *gate_up_scale, *down_scale;
     int expert_kind, down_kind;   // (the gate/up and the down matrices' GGML types: they differ in the smaller quants)
     size_t down_stride = 0;       // (a tensor-parallel part's down: some columns of each row, its rows this far apart)
+    // (on the device: each expert's gate/up and down matrix, null for one not on the device)
+    const uint8_t* const* gate_up_table = nullptr;
+    const uint8_t* const* down_table = nullptr;
+    // (partial residency: the whole tensors and their scales in host memory, and which experts are on the device; empty: all)
+    const uint8_t *gate_up_host = nullptr, *down_host = nullptr;
+    const float *gate_up_scale_host = nullptr, *down_scale_host = nullptr;
+    std::vector<uint8_t> on_device;
+    std::vector<const uint8_t*> host_up_table, host_down_table;   // (the device tables' entries, kept here for a prompt pass's own tables)
     bool swa;
     const float* msg_query; InkMatrix ctrl_down[4], ctrl_gain[4], ctrl_forget[4];
 };
@@ -62,6 +78,10 @@ struct InkLayer {
 struct InkSlot { ink_half *k, *v; float* conv; size_t physical, capacity; };
 // A tile of a batch's pairs sorted by expert: its expert, its first sorted pair, how many of its 64 are there
 struct InkTile { int32_t expert, first, count; };
+struct InkEngine;
+// A layer slot's host node (partial residency): the engine, which layer, and whether the down rows' scale is the CPU's to apply
+struct InkHostTask { InkEngine* m; size_t layer; bool down_scaled; };
+struct InkCpu;
 struct InkEngine {
     size_t hidden, heads, kv_heads, head_dim, rel, rel_extent, window, conv, block, experts, used, ffn, vocab, vocab_unpadded;
     size_t loop_start, loop_end, passes, rank, layers;
@@ -102,9 +122,33 @@ struct InkEngine {
     uint32_t* route_done = nullptr;   // (the decode router's count of finished blocks)
     size_t sent_pool = 0;   // (how many pool buffers this part's passes take)
     bool peer_direct = false;   // (this device writes its pair's memory: peer access on)
+    // (partial residency: the CPU's threads, a side stream and its events for a decode pass's host node, its pinned exchange (the
+    // pass's expert ids and input, the CPU's rows), the device's copy of those rows and their pairs, and each layer slot's task)
+    std::shared_ptr<InkCpu> cpu;
+    hipStream_t side = nullptr;
+    hipEvent_t fork = nullptr, joined = nullptr;
+    int32_t* x_ids = nullptr; float *x_in = nullptr, *x_out = nullptr;
+    float* cpu_rows = nullptr; int32_t* cpu_pairs = nullptr;
+    std::vector<std::unique_ptr<InkHostTask>> tasks;
+    int cpu_level = 2;
+    std::string cpu_failure;   // (a decode pass's host node's failure, thrown after the pass)
+    uint32_t* counts = nullptr;   // (each layer's experts' choices since the engine was made: layers x experts, sd_ink_counts)
+    // (partial residency, a prompt pass: the staging of a layer's chosen experts not on the device, and the pass's tables pointing there)
+    uint8_t *stage_up = nullptr, *stage_down = nullptr;
+    const uint8_t **pass_up = nullptr, **pass_down = nullptr;
     ~InkEngine() {
         for (auto& e : set_free) if (e) cleanup(hipEventDestroy(e));
         if (sent) cleanup(hipEventDestroy(sent));
+        if (side) {
+            cleanup(hipStreamSynchronize(side));
+            cpu.reset();
+            cleanup(hipStreamDestroy(side));
+            cleanup(hipEventDestroy(fork));
+            cleanup(hipEventDestroy(joined));
+            cleanup(hipHostFree(x_ids));
+            cleanup(hipHostFree(x_in));
+            cleanup(hipHostFree(x_out));
+        }
     }
 };
 // A position's bucket of keys: ceil(log2(ceil((position + 1) / 128))), at most 10 (the split attention's blocks grow with it)
@@ -1041,19 +1085,21 @@ __device__ __forceinline__ float ink_expert_dot(const uint8_t* w, size_t cols, c
     if (kind != 8 && kind != 30 && kind != 40) for (size_t c = lane; c < cols; c += 32) sum += ink_weight<kind>(w, c) * x[c];
     return sum;
 }
-// One expert matrix (rows x cols of row_bytes, `experts` of them) on the selected experts' inputs (one wave a row of a (token, k)):
-// out[token][k][row] = (W_e row . in[token][k or 0]) * scale[e] (none: 1). `shared_input`: every k reads the token's one input row.
-// NVFP4, Q8_0 and BF16 have their own loops; every other type is read a weight at a time (ink_weight).
+// One expert matrix (rows x cols of row_bytes; experts[e] expert e's, null where it is not on the device) on the selected experts'
+// inputs (one wave a row of a (token, k)): out[token][k][row] = (W_e row . in[token][k or 0]) * scale[e] (none: 1), 0 for an expert not
+// on the device. `shared_input`: every k reads the token's one input row. NVFP4, Q8_0 and BF16 have their own loops; every other type
+// is read a weight at a time (ink_weight).
 template<int kind>
-__global__ void ink_experts(const uint8_t* weights, size_t rows, size_t cols, size_t row_bytes, const float* scale, const int32_t* selected,
-                            size_t used, const float* in, bool shared_input, float* out) {
+__global__ void ink_experts(const uint8_t* const* experts, size_t rows, size_t cols, size_t row_bytes, const float* scale,
+                            const int32_t* selected, size_t used, const float* in, bool shared_input, float* out) {
     const size_t wave = threadIdx.x / 32, lane = threadIdx.x % 32;
     const size_t row = size_t(blockIdx.x) * (blockDim.x / 32) + wave;
     const size_t pair = blockIdx.y;   // token * used + k
     if (row >= rows) return;
     const size_t token = pair / used;
     const int32_t e = selected[pair];
-    const uint8_t* w = weights + (size_t(e) * rows + row) * row_bytes;
+    if (!experts[e]) { if (lane == 0) out[pair * rows + row] = 0.0f; return; }
+    const uint8_t* w = experts[e] + row * row_bytes;
     const float* x = in + (shared_input ? token : pair) * cols;
     float sum = ink_expert_dot<kind>(w, cols, x, lane);
     for (unsigned off = 16; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
@@ -1062,15 +1108,17 @@ __global__ void ink_experts(const uint8_t* weights, size_t rows, size_t cols, si
 // A decode row's gate and up of the selected experts with SITU after them (a wave the rows c and ffn + c of a (token, k)):
 // act[token][k][c] = SITU(gate, up), each of the row's dot times scale[e]. ink_experts over 2 x ffn rows and ink_situ, one launch.
 template<int kind>
-__global__ void ink_experts_situ(const uint8_t* weights, size_t ffn, size_t cols, size_t row_bytes, const float* scale,
+__global__ void ink_experts_situ(const uint8_t* const* experts, size_t ffn, size_t cols, size_t row_bytes, const float* scale,
                                  const int32_t* selected, size_t used, const float* in, float beta, float linear_beta, float* act,
                                  size_t ffn_full, size_t gate_row0) {
-    // (a tensor-parallel part's columns c of this part's ffn: rows gate_row0 + c and ffn_full + gate_row0 + c of the expert's 2 ffn_full)
+    // (a tensor-parallel part's columns c of this part's ffn: rows gate_row0 + c and ffn_full + gate_row0 + c of the expert's 2 ffn_full;
+    // experts[e] the expert's whole matrix, null where it is not on the device)
     const size_t wave = threadIdx.x / 32, lane = threadIdx.x % 32;
     const size_t c = size_t(blockIdx.x) * (blockDim.x / 32) + wave, pair = blockIdx.y;
     if (c >= ffn) return;
     const int32_t e = selected[pair];
-    const uint8_t* base = weights + size_t(e) * 2 * ffn_full * row_bytes;
+    const uint8_t* base = experts[e];
+    if (!base) { if (lane == 0) act[pair * ffn + c] = 0.0f; return; }   // (not on the device)
     const float* x = in + (pair / used) * cols;
     float g = ink_expert_dot<kind>(base + (gate_row0 + c) * row_bytes, cols, x, lane);
     float u = ink_expert_dot<kind>(base + (ffn_full + gate_row0 + c) * row_bytes, cols, x, lane);
@@ -1081,6 +1129,24 @@ __global__ void ink_experts_situ(const uint8_t* weights, size_t ffn, size_t cols
     u *= factor;
     const float a = beta * tanhf(g / beta) / (1.0f + expf(-g));
     act[pair * ffn + c] = a * (linear_beta > 0.0f ? linear_beta * tanhf(u / linear_beta) : u);
+}
+// A (token, k) pair's expert rows by the library's GEMV units (gemv_rows: every type but NVFP4), the few pairs of a decode pass:
+// blockIdx.y the pair, a wave 32 / lanes rows. out[pair][row] = W_e row . in[pair, or its token's]; the expert's scale is applied
+// after (ink_situ, ink_scale_rows).
+template<int kind>
+__global__ void __launch_bounds__(256) ink_experts_rows(const uint8_t* const* experts, size_t rows, size_t cols, size_t row_bytes,
+                                                        const int32_t* selected, size_t used, const float* in, bool shared_input,
+                                                        float* out, unsigned lanes) {
+    const size_t pair = blockIdx.y, wave = size_t(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
+    const uint8_t* weights = experts[selected[pair]];
+    if (!weights) {   // (not on the device: its rows are 0 here)
+        const unsigned lane = threadIdx.x % 32;
+        const size_t row = wave * (32 / lanes) + lane / lanes;
+        if (lane % lanes == 0 && row < rows) out[pair * rows + row] = 0.0f;
+        return;
+    }
+    const Matrix m{weights, row_bytes, rows, cols, 0, pair * rows, 0, kind};
+    gemv_rows<kind, 1>(m, wave * (32 / lanes), lanes, in + (shared_input ? pair / used : pair) * cols, 0, out, 0);
 }
 // One weight of a row: NVFP4 here, every other type as the library's matrices read it
 template<int kind>
@@ -1115,7 +1181,7 @@ __global__ void ink_sort_pairs(const int32_t* selected, size_t pairs, size_t exp
 // An expert matrix on every pair routed to it (one wave a row of an expert): the row decoded once into the lanes' registers, then
 // each pair's dot with it. out[pair][row] = (W_e row . in[pair, or its token's]) * scale[e] (none: 1). cols at most 32 * MAXC.
 template<int kind, int MAXC>
-__global__ void __launch_bounds__(256) ink_experts_grouped(const uint8_t* weights, size_t rows, size_t cols, size_t row_bytes,
+__global__ void __launch_bounds__(256) ink_experts_grouped(const uint8_t* const* experts, size_t rows, size_t cols, size_t row_bytes,
                                                            const float* scale, const int32_t* starts, const int32_t* order, size_t used,
                                                            const float* in, bool shared_input, float* out) {
     const size_t wave = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -1123,7 +1189,11 @@ __global__ void __launch_bounds__(256) ink_experts_grouped(const uint8_t* weight
     const size_t e = blockIdx.y;
     const int32_t begin = starts[e], end = starts[e + 1];
     if (row >= rows || begin == end) return;
-    const uint8_t* w = weights + (e * rows + row) * row_bytes;
+    if (!experts[e]) {   // (not on the device: 0 for its pairs)
+        if (lane == 0) for (int32_t at = begin; at < end; ++at) out[size_t(order[at]) * rows + row] = 0.0f;
+        return;
+    }
+    const uint8_t* w = experts[e] + row * row_bytes;
     float weight[MAXC];
     const size_t per_lane = cols / 32;
     #pragma unroll
@@ -1270,9 +1340,9 @@ __global__ void __launch_bounds__(256) ink_experts_wmma(const uint8_t* weights, 
 // pairs; the block stages the pairs' inputs 32 columns at a time. out[sorted pair][row], or out[pair][row] where `unsorted`, times
 // scale[expert] (none: 1). Inputs half[sorted pair][cols].
 template<int kind>
-__global__ void __launch_bounds__(256) ink_experts_mma(const uint8_t* weights, size_t rows, size_t cols, size_t row_bytes, const float* scale,
-                                                       const InkTile* tiles, const int32_t* tile_count, const int32_t* order, size_t pairs,
-                                                       const ink_half* half, bool unsorted, float* out) {
+__global__ void __launch_bounds__(256) ink_experts_mma(const uint8_t* const* experts, size_t rows, size_t cols, size_t row_bytes,
+                                                       const float* scale, const InkTile* tiles, const int32_t* tile_count,
+                                                       const int32_t* order, size_t pairs, const ink_half* half, bool unsorted, float* out) {
     if (int32_t(blockIdx.y) >= *tile_count) return;
     constexpr size_t XS = 40;   // (halves a staged pair: 32 and 8 more, so a warp's reads of its pairs fall in distinct banks)
     __shared__ __align__(16) ink_half xs[64 * XS];
@@ -1281,8 +1351,16 @@ __global__ void __launch_bounds__(256) ink_experts_mma(const uint8_t* weights, s
     const size_t warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
     // (the m16n8k16 fragments: A rows g and g + 8, columns 2t, 2t + 1 and 8 on; B and C columns, here pairs, g and 2t)
     const size_t row_lo = size_t(blockIdx.x) * 128 + warp * 16 + g, row_hi = row_lo + 8;
-    const uint8_t* w_lo = weights + (size_t(tile.expert) * rows + min(row_lo, rows - 1)) * row_bytes;
-    const uint8_t* w_hi = weights + (size_t(tile.expert) * rows + min(row_hi, rows - 1)) * row_bytes;
+    const uint8_t* weights = experts[tile.expert];
+    if (!weights) {   // (not on the device: 0 for the tile's pairs)
+        for (size_t i = threadIdx.x; i < 128 * size_t(tile.count); i += blockDim.x) {
+            const size_t row = size_t(blockIdx.x) * 128 + i % 128, sorted = size_t(tile.first) + i / 128;
+            if (row < rows) out[(unsorted ? size_t(order[sorted]) : sorted) * rows + row] = 0.0f;
+        }
+        return;
+    }
+    const uint8_t* w_lo = weights + min(row_lo, rows - 1) * row_bytes;
+    const uint8_t* w_hi = weights + min(row_hi, rows - 1) * row_bytes;
     // (a thread stages one pair's 8 columns)
     const size_t stage_pair = threadIdx.x / 4, stage_col = (threadIdx.x % 4) * 8;
     const bool staged = int32_t(stage_pair) < tile.count;
@@ -1337,11 +1415,14 @@ __global__ void ink_situ_half(const float* gate_up, size_t ffn, size_t pairs, fl
     act[i] = ink_to_half(a * (linear_beta > 0.0f ? linear_beta * tanhf(u / linear_beta) : u));
 }
 // SITU over a (token, k)'s gate and up halves: beta tanh(g / beta) sigmoid(g) * lb tanh(u / lb)
-__global__ void ink_situ(const float* gate_up, size_t ffn, size_t pairs, float beta, float linear_beta, float* act) {
+// `scale` (or none): the pair's expert's scale, not yet applied to its gate and up rows (scale[selected[pair]]).
+__global__ void ink_situ(const float* gate_up, size_t ffn, size_t pairs, float beta, float linear_beta, float* act,
+                         const float* scale = nullptr, const int32_t* selected = nullptr) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= pairs * ffn) return;
     const size_t pair = i / ffn, c = i % ffn;
-    const float g = gate_up[pair * 2 * ffn + c], u = gate_up[pair * 2 * ffn + ffn + c];
+    const float factor = scale ? scale[selected[pair]] : 1.0f;
+    const float g = gate_up[pair * 2 * ffn + c] * factor, u = gate_up[pair * 2 * ffn + ffn + c] * factor;
     const float a = beta * tanhf(g / beta) / (1.0f + expf(-g));
     act[i] = a * (linear_beta > 0.0f ? linear_beta * tanhf(u / linear_beta) : u);
 }
@@ -1352,6 +1433,11 @@ __global__ void ink_combine_wide(const float* expert_out, const float* weights, 
     float value = 0.0f;
     for (size_t k = 0; k < used; ++k) value += weights[token * used + k] * expert_out[(token * used + k) * hidden + c];
     out[token * hidden + c] = value;
+}
+// rows[pair][c] *= scale[selected[pair]]: the down rows' scale, after the GEMV units
+__global__ void ink_scale_rows(float* rows, const float* scale, const int32_t* selected, size_t pairs, size_t width) {
+    const size_t pair = blockIdx.y, c = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (pair < pairs && c < width) rows[pair * width + c] *= scale[selected[pair]];
 }
 // out[token] = sum over k of weights[token][k] * expert_out[token][k]
 __global__ void ink_combine(const float* expert_out, const float* weights, size_t used, size_t hidden, float* out) {
@@ -1445,6 +1531,124 @@ __global__ void ink_ctrl_apply_many(InkControls c, size_t count, size_t rows, si
 __global__ void ink_softcap(float* x, size_t count, float cap) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < count) x[i] = cap * tanhf(x[i] / cap);
+}
+
+// ---- partial residency: the experts not on the device, on the CPU ----
+// The CPU's threads: parallel(n, job) runs job(0) .. job(n - 1) on them and the caller, returning when all are done.
+struct InkCpu {
+    std::vector<std::thread> threads;
+    std::mutex lock;
+    std::condition_variable wake, done;
+    std::function<void(size_t)> job;
+    size_t jobs = 0, next = 0, finished = 0;
+    uint64_t generation = 0;
+    bool stop = false;
+    std::exception_ptr error;   // (a job's first failure, rethrown by parallel)
+    explicit InkCpu(size_t count) { for (size_t i = 0; i < count; ++i) threads.emplace_back([this] { work(); }); }
+    ~InkCpu() {
+        { std::lock_guard<std::mutex> hold(lock); stop = true; }
+        wake.notify_all();
+        for (auto& thread : threads) thread.join();
+    }
+    void take(std::unique_lock<std::mutex>& hold) {
+        while (next < jobs) {
+            const size_t i = next++;
+            hold.unlock();
+            std::exception_ptr failed;
+            try { job(i); } catch (...) { failed = std::current_exception(); }
+            hold.lock();
+            if (failed && !error) error = failed;
+            if (++finished == jobs) done.notify_all();
+        }
+    }
+    void work() {
+        uint64_t seen = 0;
+        std::unique_lock<std::mutex> hold(lock);
+        for (;;) {
+            wake.wait(hold, [&] { return stop || generation != seen; });
+            if (stop) return;
+            seen = generation;
+            take(hold);
+        }
+    }
+    void parallel(size_t count, std::function<void(size_t)> f) {
+        std::unique_lock<std::mutex> hold(lock);
+        job = std::move(f); jobs = count; next = 0; finished = 0; ++generation;
+        wake.notify_all();
+        take(hold);
+        done.wait(hold, [&] { return finished == jobs; });
+        if (error) { std::exception_ptr failed = error; error = nullptr; std::rethrow_exception(failed); }
+    }
+};
+inline size_t ink_row_bytes(int kind, size_t cols);
+// rows of `kind` (row_bytes apart) against x, on the widest instruction set this CPU has (sd_cpu_rows; the level found once)
+inline void ink_cpu_rows(InkEngine& m, int kind, const uint8_t* row, size_t row_bytes, size_t count, const float* x, size_t cols, float* out) {
+    while (sd_cpu_rows(kind, m.cpu_level, row, row_bytes, uint32_t(count), x, cols, out) != 0) {
+        if (m.cpu_level == 0) throw std::runtime_error(std::string("Inkling CPU experts: ") + sd_cpu_error());
+        --m.cpu_level;
+    }
+}
+// Pairs on the CPU, as the device computes them: for pair i (expert ids[i], input x[i]) out[i][hidden] = W_down (SITU of W_gate_up x
+// times the gate/up scale), times the down scale where `down_scaled`. Every pair's gate/up rows, then every pair's down rows, split
+// over the CPU's threads in one round each.
+inline void ink_cpu_pairs(InkEngine& m, const InkLayer& L, size_t count, const int32_t* ids, const float* const* x, float* const* out,
+                          bool down_scaled) {
+    if (!count) return;
+    const size_t H = m.hidden, F = m.ffn, chunk = 64, up_chunks = (2 * F + chunk - 1) / chunk, down_chunks = (H + chunk - 1) / chunk;
+    const size_t up_bytes = ink_row_bytes(L.expert_kind, H), down_bytes = ink_row_bytes(L.down_kind, F);
+    std::vector<float> gate_up(count * 2 * F), act(count * F);
+    m.cpu->parallel(count * up_chunks, [&](size_t job) {
+        const size_t i = job / up_chunks, first = (job % up_chunks) * chunk, rows = std::min(chunk, 2 * F - first);
+        const uint8_t* up = L.gate_up_host + (size_t(ids[i]) * 2 * F + first) * up_bytes;
+        ink_cpu_rows(m, L.expert_kind, up, up_bytes, rows, x[i], H, gate_up.data() + i * 2 * F + first);
+    });
+    for (size_t i = 0; i < count; ++i) {
+        const float up_scale = L.gate_up_scale_host ? L.gate_up_scale_host[ids[i]] : 1.0f;
+        for (size_t c = 0; c < F; ++c) {
+            const float g = gate_up[i * 2 * F + c] * up_scale, u = gate_up[i * 2 * F + F + c] * up_scale;
+            const float a = m.situ_beta * std::tanh(g / m.situ_beta) / (1.0f + std::exp(-g));
+            act[i * F + c] = a * (m.situ_linear_beta > 0.0f ? m.situ_linear_beta * std::tanh(u / m.situ_linear_beta) : u);
+        }
+    }
+    m.cpu->parallel(count * down_chunks, [&](size_t job) {
+        const size_t i = job / down_chunks, first = (job % down_chunks) * chunk, rows = std::min(chunk, H - first);
+        const uint8_t* down = L.down_host + (size_t(ids[i]) * H + first) * down_bytes;
+        ink_cpu_rows(m, L.down_kind, down, down_bytes, rows, act.data() + i * F, F, out[i] + first);
+    });
+    if (down_scaled && L.down_scale_host)
+        for (size_t i = 0; i < count; ++i)
+            for (size_t c = 0; c < H; ++c) out[i][c] *= L.down_scale_host[ids[i]];
+}
+// A decode pass's host node: the CPU's rows for each of the row's pairs (0 for an expert on the device)
+inline void ink_cpu_decode(void* data) {
+    const InkHostTask& task = *static_cast<InkHostTask*>(data);
+    InkEngine& m = *task.m;
+    const InkLayer& L = m.layer[task.layer];
+    try {
+        std::vector<int32_t> ids;
+        std::vector<const float*> x;
+        std::vector<float*> out;
+        for (size_t k = 0; k < m.used; ++k) {
+            float* row = m.x_out + k * m.hidden;
+            const int32_t e = m.x_ids[k];
+            if (L.on_device[size_t(e)]) { std::fill(row, row + m.hidden, 0.0f); continue; }
+            ids.push_back(e); x.push_back(m.x_in); out.push_back(row);
+        }
+        ink_cpu_pairs(m, L, ids.size(), ids.data(), x.data(), out.data(), task.down_scaled);
+    } catch (const std::exception& error) {
+        if (m.cpu_failure.empty()) m.cpu_failure = error.what();
+    }
+}
+// counts[selected[i]] += 1 for each of `pairs` choices (a layer's experts' choices, for placing the most chosen on the device)
+__global__ void ink_count(const int32_t* selected, size_t pairs, uint32_t* counts) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < pairs) atomicAdd(&counts[selected[i]], 1u);
+}
+// expert_out[pairs[i] (or i)][c] += rows[i][c]
+__global__ void ink_add_rows(const float* rows, const int32_t* pairs, size_t count, size_t hidden, float* expert_out) {
+    const size_t i = blockIdx.y, c = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count || c >= hidden) return;
+    expert_out[size_t(pairs ? pairs[i] : int32_t(i)) * hidden + c] += rows[i * hidden + c];
 }
 
 // ---- the pass ----
@@ -1809,8 +2013,8 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
         ink_sort_pairs<<<1, 256, 0, d.stream>>>(m.selected, pairs, m.experts, m.starts, m.order);
         check(hipGetLastError());
     }
-    auto experts = [&](int type, dim3 grid, const uint8_t* w, size_t rows, size_t cols, size_t stride, const float* scale, const float* in, bool shared,
-                       float* out) {
+    auto experts = [&](int type, dim3 grid, const uint8_t* const* w, size_t rows, size_t cols, size_t stride, const float* scale,
+                       const float* in, bool shared, float* out) {
         const size_t row_bytes = stride ? stride : ink_row_bytes(type, cols);
         ink_by_kind(type, [&](auto kind) {
             constexpr int K = decltype(kind)::value;
@@ -1827,6 +2031,73 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
             }
         });
     };
+    // (a decode pass's few pairs: every type but NVFP4, Q8_0 and BF16 through the library's GEMV units, their lanes here, 0 where the
+    // fused kernel takes the matrix. The experts' scales are applied after: the gate and up rows' in SITU, the down rows' by
+    // ink_scale_rows.)
+    auto gemv_plan = [&](int type, const uint8_t* base, size_t out_rows, size_t cols, const float* in) -> unsigned {
+        if (grouped || type == 40 || type == 8 || type == 30) return 0;
+        return gemv_lanes(Matrix{base, ink_row_bytes(type, cols), out_rows, cols, 0, 0, 0, type}, in, pairs);
+    };
+    const unsigned up_lanes = gemv_plan(L.expert_kind, L.gate_up, 2 * F, H, m.ffn_in);
+    const unsigned down_lanes = gemv_plan(L.down_kind, L.down, H, F, m.act);
+    auto gemv_rows_of = [&](int type, const uint8_t* const* w, size_t out_rows, size_t cols, const float* in, bool shared, float* out,
+                            unsigned lanes) {
+        const Matrix probe{nullptr, ink_row_bytes(type, cols), out_rows, cols, 0, 0, 0, type};
+        const unsigned blocks = unsigned((gemv_waves(probe, lanes) + 7) / 8);
+        ink_by_kind(type, [&](auto kind) {
+            constexpr int K = decltype(kind)::value;
+            if constexpr (K != 40)
+                ink_experts_rows<K><<<dim3(blocks, unsigned(pairs)), 256, 0, d.stream>>>(w, out_rows, cols, probe.row_bytes, m.selected, m.used,
+                                                                                         in, shared, out, lanes);
+        });
+    };
+    ink_count<<<ink_blocks(pairs), 256, 0, d.stream>>>(m.selected, pairs, m.counts + slot.physical * m.experts);
+    check(hipGetLastError());
+    // (partial residency: the experts not on the device go to the CPU, beside the device's own, whose kernels give them zero rows. The
+    // device's down rows carry their scale before the CPU's join them, so the CPU applies it too.)
+    const bool partial = !L.on_device.empty(), down_scaled = true;
+    const uint8_t* const* up_tab = L.gate_up_table;
+    const uint8_t* const* down_tab = L.down_table;
+    std::vector<float> cpu_out;
+    std::vector<int32_t> cpu_pairs;
+    if (partial && m.at) {
+        // (a captured decode pass: a host node on the side stream, between copies through the pinned exchange)
+        if (m.tasks.size() <= slot_index) m.tasks.resize(slot_index + 1);
+        m.tasks[slot_index] = std::make_unique<InkHostTask>(InkHostTask{&m, slot.physical, down_scaled});
+        check(hipEventRecord(m.fork, d.stream));
+        check(hipStreamWaitEvent(m.side, m.fork, 0));
+        check(hipMemcpyAsync(m.x_ids, m.selected, m.used * 4, hipMemcpyDeviceToHost, m.side));
+        check(hipMemcpyAsync(m.x_in, m.ffn_in, H * 4, hipMemcpyDeviceToHost, m.side));
+        check(cudaLaunchHostFunc(m.side, ink_cpu_decode, m.tasks[slot_index].get()));
+        check(hipMemcpyAsync(m.cpu_rows, m.x_out, m.used * H * 4, hipMemcpyHostToDevice, m.side));
+        check(hipEventRecord(m.joined, m.side));
+    } else if (partial) {
+        // (a prompt pass: the experts its pairs chose that are not on the device are copied to the staging area first (pageable copies
+        // from host memory), and the layer's launches read tables pointing at them there, so every pair runs on the device)
+        std::vector<int32_t> ids(pairs);
+        download(d, ids.data(), m.selected, pairs * 4);
+        std::vector<uint8_t> chosen(m.experts, 0);
+        for (size_t pair = 0; pair < pairs; ++pair) chosen[size_t(ids[pair])] = 1;
+        const size_t up_bytes = 2 * F * ink_row_bytes(L.expert_kind, H), down_bytes = H * ink_row_bytes(L.down_kind, F);
+        std::vector<const uint8_t*> up_table = L.host_up_table, down_table = L.host_down_table;
+        size_t staged = 0;
+        for (size_t e = 0; e < m.experts; ++e) {
+            if (L.on_device[e] || !chosen[e]) continue;
+            uint8_t* up = m.stage_up + staged * up_bytes;
+            uint8_t* down = m.stage_down + staged * down_bytes;
+            upload(d, up, L.gate_up_host + e * up_bytes, up_bytes);
+            upload(d, down, L.down_host + e * down_bytes, down_bytes);
+            up_table[e] = up;
+            down_table[e] = down;
+            ++staged;
+        }
+        if (staged) {
+            upload(d, m.pass_up, up_table.data(), m.experts * sizeof(void*));
+            upload(d, m.pass_down, down_table.data(), m.experts * sizeof(void*));
+            up_tab = m.pass_up;
+            down_tab = m.pass_down;
+        }
+    }
     // (a batch's experts on the matrix cores, their inputs in FP16, the pairs in their experts' order until the down projection writes
     // each pair's row back: CUDA's kernel reads every type, RDNA4's NVFP4, Q8_0 and BF16)
     const auto wmma_kind = [](int kind) { return kind == 40 || kind == 8 || kind == 30; };
@@ -1835,20 +2106,21 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
         const unsigned tiles = unsigned(pairs / 64 + m.experts);
         ink_tiles<<<1, 1, 0, d.stream>>>(m.starts, m.experts, m.tiles, m.tile_count);
         ink_gather_half<<<unsigned(pairs), 256, 0, d.stream>>>(m.ffn_in, m.order, pairs, m.used, true, H, m.half_in);
-        auto mma = [&](int type, const uint8_t* w, size_t out_rows, size_t cols, const float* scale, const ink_half* in, bool unsorted, float* out) {
+        auto mma = [&](int type, const uint8_t* const* w, size_t out_rows, size_t cols, const float* scale, const ink_half* in, bool unsorted,
+                       float* out) {
             const size_t row_bytes = ink_row_bytes(type, cols);
             ink_by_kind(type, [&](auto kind) {
                 ink_experts_mma<decltype(kind)::value><<<dim3(unsigned((out_rows + 127) / 128), tiles), 256, 0, d.stream>>>(
                     w, out_rows, cols, row_bytes, scale, m.tiles, m.tile_count, m.order, pairs, in, unsorted, out);
             });
         };
-        mma(L.expert_kind, L.gate_up, 2 * F, H, L.gate_up_scale, m.half_in, false, m.gate_up);
+        mma(L.expert_kind, up_tab, 2 * F, H, L.gate_up_scale, m.half_in, false, m.gate_up);
         ink_situ_half<<<ink_blocks(pairs * F), 256, 0, d.stream>>>(m.gate_up, F, pairs, m.situ_beta, m.situ_linear_beta, m.half_act);
-        mma(L.down_kind, L.down, H, F, L.down_scale, m.half_act, true, m.expert_out);
+        mma(L.down_kind, down_tab, H, F, L.down_scale, m.half_act, true, m.expert_out);
         check(hipGetLastError());
     } else
 #endif
-    if (grouped && d.rdna4 && wmma_kind(L.expert_kind) && wmma_kind(L.down_kind)) {
+    if (grouped && d.rdna4 && wmma_kind(L.expert_kind) && wmma_kind(L.down_kind) && L.on_device.empty()) {
         const unsigned tiles = unsigned(pairs / 64 + m.experts);
         ink_tiles<<<1, 1, 0, d.stream>>>(m.starts, m.experts, m.tiles, m.tile_count);
         ink_gather_half<<<unsigned(pairs), 256, 0, d.stream>>>(m.ffn_in, m.order, pairs, m.used, true, H, m.half_in);
@@ -1877,21 +2149,41 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
              m.expert_out, H, 0);
         check(hipGetLastError());
     } else {
-    if (!grouped) {
+    if (up_lanes) {
+        gemv_rows_of(L.expert_kind, up_tab, 2 * F, H, m.ffn_in, true, m.gate_up, up_lanes);
+        ink_situ<<<ink_blocks(pairs * F), 256, 0, d.stream>>>(m.gate_up, F, pairs, m.situ_beta, m.situ_linear_beta, m.act, L.gate_up_scale,
+                                                              m.selected);
+    } else if (!grouped) {
         // (a few rows: gate, up and SITU in one launch, a wave a column of the activation)
         const size_t row_bytes = ink_row_bytes(L.expert_kind, H);
         ink_by_kind(L.expert_kind, [&](auto kind) {
             ink_experts_situ<decltype(kind)::value><<<dim3(unsigned((F + 7) / 8), unsigned(pairs)), 256, 0, d.stream>>>(
-                L.gate_up, F, H, row_bytes, L.gate_up_scale, m.selected, m.used, m.ffn_in, m.situ_beta, m.situ_linear_beta, m.act, m.ffn_full,
+                up_tab, F, H, row_bytes, L.gate_up_scale, m.selected, m.used, m.ffn_in, m.situ_beta, m.situ_linear_beta, m.act, m.ffn_full,
                 m.gate_row0);
         });
         check(hipGetLastError());
     } else {
         if (m.tps > 1) throw std::runtime_error("Inkling: a tensor-parallel part's batch experts need the RDNA4 kernels");
-        experts(L.expert_kind, up_grid, L.gate_up, 2 * F, H, 0, L.gate_up_scale, m.ffn_in, true, m.gate_up);
+        experts(L.expert_kind, up_grid, up_tab, 2 * F, H, 0, L.gate_up_scale, m.ffn_in, true, m.gate_up);
         ink_situ<<<ink_blocks(pairs * F), 256, 0, d.stream>>>(m.gate_up, F, pairs, m.situ_beta, m.situ_linear_beta, m.act);
     }
-    experts(L.down_kind, down_grid, L.down, H, F, L.down_stride, L.down_scale, m.act, false, m.expert_out);
+    if (down_lanes) {
+        gemv_rows_of(L.down_kind, down_tab, H, F, m.act, false, m.expert_out, down_lanes);
+        if (L.down_scale) ink_scale_rows<<<dim3(ink_blocks(H), unsigned(pairs)), 256, 0, d.stream>>>(m.expert_out, L.down_scale, m.selected, pairs, H);
+    } else {
+        experts(L.down_kind, down_grid, down_tab, H, F, L.down_stride, L.down_scale, m.act, false, m.expert_out);
+    }
+    check(hipGetLastError());
+    }
+    // (the CPU's rows join the device's)
+    if (partial && m.at) {
+        check(hipStreamWaitEvent(d.stream, m.joined, 0));
+        ink_add_rows<<<dim3(ink_blocks(H), unsigned(m.used)), 256, 0, d.stream>>>(m.cpu_rows, nullptr, m.used, H, m.expert_out);
+        check(hipGetLastError());
+    } else if (partial && !cpu_pairs.empty()) {
+        ink_add_rows<<<dim3(ink_blocks(H), unsigned(cpu_pairs.size())), 256, 0, d.stream>>>(m.cpu_rows, m.cpu_pairs, cpu_pairs.size(), H,
+                                                                                           m.expert_out);
+        check(hipGetLastError());
     }
     if (few && m.tps > 1) {
         // (a tensor-parallel part: its experts' share combined, summed with its pair's, then the convolution into the residual)
@@ -1940,6 +2232,11 @@ inline size_t ink_part(Device& d, InkEngine& m, const uint32_t* tokens, size_t r
 inline void ink_forward(Device& d, InkEngine& m, const uint32_t* tokens, size_t rows, size_t position, float* logits) {
     ink_part(d, m, tokens, rows, position, 0);
     if (logits) download(d, logits, m.logits, m.vocab_unpadded * 4);
+    if (!m.cpu_failure.empty()) {
+        const std::string failure = m.cpu_failure;
+        m.cpu_failure.clear();
+        throw std::runtime_error("Inkling CPU experts: " + failure);
+    }
 }
 // A decode row handed to the second device's memory from the first's kernels: x, then the taken pool buffers' rows (rows x hidden each,
 // max_rows x hidden apart on both)
@@ -2149,7 +2446,8 @@ int sd_ink_create_tp(void* handle, const sd_ink_model* model, uint64_t context, 
                 {L.rel.data, "attn_rel"}, {L.sink.data, "attn_sink_proj"}, {L.router.data, "ffn_gate_inp"}, {L.q_clip, "attn_q_clip"},
                 {L.rel_clip, "attn_rel_clip"}, {L.rel_bias, "attn_rel_bias"}, {L.k_conv, "attn_k_conv"}, {L.v_conv, "attn_v_conv"},
                 {L.attn_post_conv, "attn_post_conv"}, {L.ffn_post_conv, "ffn_post_conv"}, {L.ffn_res_query, "ffn_res_query"},
-                {L.ffn_norm, "ffn_norm"}, {L.gate_up, "ffn_gate_up_exps"}, {L.down, "ffn_down_exps"}, {L.expert_kind == 40 ? static_cast<const void*>(L.gate_up_scale) : L.q.data, "ffn_gate_up_exps.scale"},
+                {L.ffn_norm, "ffn_norm"}, {L.gate_up ? static_cast<const void*>(L.gate_up) : static_cast<const void*>(s.gate_up_experts), "ffn_gate_up_exps"},
+                {L.down ? static_cast<const void*>(L.down) : static_cast<const void*>(s.down_experts), "ffn_down_exps"}, {L.expert_kind == 40 ? static_cast<const void*>(L.gate_up_scale) : L.q.data, "ffn_gate_up_exps.scale"},
                 {L.down_kind == 40 ? static_cast<const void*>(L.down_scale) : L.q.data, "ffn_down_exps.scale"},
                 {L.swa ? L.attn_norm : L.q_norm, "attn_norm / attn_q_inp_norm"}, {L.swa ? L.attn_norm : L.k_norm, "attn_k_inp_norm"},
                 {L.swa ? L.attn_norm : L.v_norm, "attn_v_inp_norm"}, {L.swa ? L.q.data : L.k_dyn.data, "attn_k_conv_proj"},
@@ -2215,6 +2513,36 @@ int sd_ink_create_tp(void* handle, const sd_ink_model* model, uint64_t context, 
                 L.down_stride = 0;
             }
         }
+        // (each expert's matrices on the device, as the layer's kernels read them: from the given pointers (partial residency), else
+        // expert e at e times a matrix's bytes from the tensor's start, after a tensor-parallel part's own layout)
+        for (size_t i = 0; i < m->layer.size(); ++i) {
+            InkLayer& L = m->layer[i];
+            const sd_ink_layer& s = model->layer[i];
+            // (partial residency: the given matrices, null for an expert the CPU computes)
+            auto table = [&](const uint8_t* base, const void* const* given, size_t bytes) {
+                std::vector<const uint8_t*> host(m->experts, nullptr);
+                if (given) for (size_t e = 0; e < m->experts; ++e) host[e] = static_cast<const uint8_t*>(given[e]);
+                else if (base) for (size_t e = 0; e < m->experts; ++e) host[e] = base + e * bytes;
+                auto* device = static_cast<const uint8_t**>(allocate(d, host.size() * sizeof(void*)));
+                upload(d, device, host.data(), host.size() * sizeof(void*));
+                return std::make_pair(static_cast<const uint8_t* const*>(device), host);
+            };
+            std::tie(L.gate_up_table, L.host_up_table) = table(L.gate_up, s.gate_up_experts, 2 * m->ffn_full * ink_row_bytes(L.expert_kind, m->hidden));
+            std::tie(L.down_table, L.host_down_table) = table(L.down, s.down_experts, m->hidden * ink_row_bytes(L.down_kind, m->ffn));
+            if (s.gate_up_experts || s.down_experts) {
+                if (!s.gate_up_experts || !s.down_experts || !s.gate_up_host || !s.down_host)
+                    throw std::runtime_error("Inkling layer " + std::to_string(i) + ": a partially resident layer needs both tables and both host tensors");
+                if (m->tps > 1) throw std::runtime_error("Inkling: a tensor-parallel part keeps every expert on its device");
+                L.gate_up_host = static_cast<const uint8_t*>(s.gate_up_host); L.down_host = static_cast<const uint8_t*>(s.down_host);
+                L.gate_up_scale_host = s.gate_up_scale_host; L.down_scale_host = s.down_scale_host;
+                L.on_device.resize(m->experts);
+                for (size_t e = 0; e < m->experts; ++e) {
+                    if (!s.gate_up_experts[e] != !s.down_experts[e])
+                        throw std::runtime_error("Inkling layer " + std::to_string(i) + ": an expert's two matrices are on the device or off it together");
+                    L.on_device[e] = s.gate_up_experts[e] != nullptr;
+                }
+            }
+        }
         const size_t slots = m->layers + (m->passes - 1) * (m->loop_end - m->loop_start);
         if (step_begin >= std::min<uint64_t>(step_end, slots)) throw std::runtime_error("Inkling: an empty part of the pass");
         m->step_begin = size_t(step_begin);
@@ -2269,6 +2597,33 @@ int sd_ink_create_tp(void* handle, const sd_ink_model* model, uint64_t context, 
             if (set == 1 && !receives) { m->pools[1] = m->pools[0]; break; }
             float* base = buffer(12 * R * H);
             for (int i = 0; i < 12; ++i) m->pools[set].push_back(base + i * R * H);
+        }
+        m->counts = reinterpret_cast<uint32_t*>(buffer(m->layers * m->experts));
+        // (partial residency: the CPU's threads, the side stream and its events, the pinned exchange, the device's copy of the CPU's rows)
+        bool partial = false;
+        for (const auto& layer : m->layer) partial = partial || !layer.on_device.empty();
+        if (partial) {
+            m->cpu = std::make_shared<InkCpu>(std::max<size_t>(2, std::thread::hardware_concurrency() / 2) - 1);
+            check(hipStreamCreateWithFlags(&m->side, hipStreamNonBlocking));
+            check(hipEventCreateWithFlags(&m->fork, hipEventDisableTiming));
+            check(hipEventCreateWithFlags(&m->joined, hipEventDisableTiming));
+            check(hipHostMalloc(reinterpret_cast<void**>(&m->x_ids), m->used * 4, hipHostMallocDefault));
+            check(hipHostMalloc(reinterpret_cast<void**>(&m->x_in), H * 4, hipHostMallocDefault));
+            check(hipHostMalloc(reinterpret_cast<void**>(&m->x_out), m->used * H * 4, hipHostMallocDefault));
+            m->cpu_rows = buffer(R * m->used * H);
+            m->cpu_pairs = reinterpret_cast<int32_t*>(buffer(R * m->used));
+            // (a prompt pass's staging: room for the most experts any layer keeps off the device)
+            size_t up_stage = 0, down_stage = 0;
+            for (const auto& layer : m->layer) {
+                if (layer.on_device.empty()) continue;
+                const size_t missing = size_t(std::count(layer.on_device.begin(), layer.on_device.end(), uint8_t(0)));
+                up_stage = std::max(up_stage, missing * 2 * m->ffn * ink_row_bytes(layer.expert_kind, H));
+                down_stage = std::max(down_stage, missing * H * ink_row_bytes(layer.down_kind, m->ffn));
+            }
+            m->stage_up = static_cast<uint8_t*>(allocate(d, std::max<size_t>(up_stage, 256)));
+            m->stage_down = static_cast<uint8_t*>(allocate(d, std::max<size_t>(down_stage, 256)));
+            m->pass_up = static_cast<const uint8_t**>(allocate(d, m->experts * sizeof(void*)));
+            m->pass_down = static_cast<const uint8_t**>(allocate(d, m->experts * sizeof(void*)));
         }
         for (int set = 0; set < 2; ++set) {
             m->staged_x[set] = receives ? buffer(R * H) : nullptr;
@@ -2381,6 +2736,16 @@ int sd_ink_forward_tp(void* handle_first, void* first, void* handle_second, void
 }
 
 // Forget the sequence: the convolutions' history zeroed (the K/V rows past a position are never read before they are written).
+// Each layer's experts' choices since the engine was made, layers x experts, into `out`
+int sd_ink_counts(void* handle, void* engine, uint32_t* out) {
+    using namespace sdgpu;
+    try {
+        Device& d = device(handle);
+        auto& m = *static_cast<InkEngine*>(engine);
+        download(d, out, m.counts, m.layers * m.experts * 4);
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
 int sd_ink_reset(void* handle, void* engine) {
     using namespace sdgpu;
     try {
