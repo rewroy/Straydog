@@ -197,12 +197,103 @@ pub struct InkDsparkDrafter {
     widths: Vec<usize>,
     draft_ms: f64,
     last_drafted: bool,
-    adaptive: bool,
+    policy: AdaptivePolicy,
+}
+
+/// Cost-aware adaptive drafting policy: pauses DSpark when recent acceptance drops below
+/// break-even (`~2.15` accepted drafts per 7-token step) and periodically probes with width 3
+/// so low-acceptance domains (e.g., Japanese prose) run at near-baseline decode speed while
+/// immediately resuming full width on code/English segments.
+struct AdaptivePolicy {
+    enabled: bool,
     ewma_accept: f32,
+    runs_since_resume: u32,
     streak_low: u32,
     pause_left: u32,
     cooldown: u32,
     probing: bool,
+}
+
+impl AdaptivePolicy {
+    const INITIAL_EWMA: f32 = 2.8;
+    const BREAK_EVEN: f32 = 2.15;
+    const INITIAL_COOLDOWN: u32 = 32;
+    const MAX_COOLDOWN: u32 = 128;
+    const PROBE_WIDTH: usize = 3;
+
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            ewma_accept: Self::INITIAL_EWMA,
+            runs_since_resume: 0,
+            streak_low: 0,
+            pause_left: 0,
+            cooldown: Self::INITIAL_COOLDOWN,
+            probing: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.ewma_accept = Self::INITIAL_EWMA;
+        self.runs_since_resume = 0;
+        self.streak_low = 0;
+        self.pause_left = 0;
+        self.cooldown = Self::INITIAL_COOLDOWN;
+        self.probing = false;
+    }
+
+    /// Decide draft width for the next step (`0` means skip drafting and let target run 1-token decode / N-gram).
+    fn next_width(&mut self, max_allowed: usize) -> usize {
+        if !self.enabled {
+            return max_allowed;
+        }
+        if self.pause_left > 0 {
+            self.pause_left -= 1;
+            if self.pause_left == 0 {
+                self.probing = true;
+            }
+            return 0;
+        }
+        if self.probing {
+            max_allowed.min(Self::PROBE_WIDTH)
+        } else {
+            max_allowed
+        }
+    }
+
+    fn observe(&mut self, accepted_drafts: usize) {
+        if !self.enabled {
+            return;
+        }
+        if self.probing {
+            self.probing = false;
+            if accepted_drafts >= 2 {
+                self.ewma_accept = Self::INITIAL_EWMA;
+                self.runs_since_resume = 1;
+                self.streak_low = 0;
+                self.cooldown = Self::INITIAL_COOLDOWN;
+            } else {
+                self.pause_left = self.cooldown;
+                self.cooldown = self.cooldown.saturating_mul(2).min(Self::MAX_COOLDOWN);
+            }
+        } else {
+            self.runs_since_resume += 1;
+            self.ewma_accept = 0.70 * self.ewma_accept + 0.30 * (accepted_drafts as f32);
+            if accepted_drafts <= 1 {
+                self.streak_low += 1;
+            } else {
+                self.streak_low = 0;
+            }
+            if accepted_drafts >= 3 {
+                self.cooldown = Self::INITIAL_COOLDOWN;
+            }
+            if self.streak_low >= 3 || (self.runs_since_resume >= 4 && self.ewma_accept < Self::BREAK_EVEN) {
+                self.pause_left = self.cooldown;
+                self.streak_low = 0;
+                self.runs_since_resume = 0;
+            }
+        }
+    }
 }
 
 // SAFETY: accessed only from the single session thread that owns the parent `Engines`.
@@ -301,12 +392,7 @@ impl InkDsparkDrafter {
             widths: vec![0; max_draft + 1],
             draft_ms: 0.0,
             last_drafted: false,
-            adaptive: std::env::var_os("INK_DSPARK_FIXED").is_none(),
-            ewma_accept: 3.0,
-            streak_low: 0,
-            pause_left: 0,
-            cooldown: 24,
-            probing: false,
+            policy: AdaptivePolicy::new(std::env::var_os("INK_DSPARK_FIXED").is_none()),
         })
     }
 
@@ -330,11 +416,7 @@ impl InkDsparkDrafter {
         // SAFETY: live handle & drafter.
         unsafe { ffi::sd_ink_dspark_reset(self.handle, self.drafter) };
         self.last_drafted = false;
-        self.ewma_accept = 3.0;
-        self.streak_low = 0;
-        self.pause_left = 0;
-        self.cooldown = 24;
-        self.probing = false;
+        self.policy.reset();
     }
 
     /// Ingest `rows` committed tokens starting at `position` from `target_engine`'s captured taps.
@@ -363,18 +445,7 @@ impl InkDsparkDrafter {
         max: usize,
         draw: Option<Draw>,
     ) -> Result<Option<Proposal>, String> {
-        if self.adaptive && self.pause_left > 0 {
-            self.pause_left -= 1;
-            if self.pause_left == 0 {
-                self.probing = true;
-            }
-            return Ok(None);
-        }
-        let want = if self.adaptive && self.probing {
-            max.min(self.max_draft).min(4)
-        } else {
-            max.min(self.max_draft)
-        };
+        let want = self.policy.next_width(max.min(self.max_draft));
         if want == 0 || anchor_pos == 0 {
             return Ok(None);
         }
@@ -431,31 +502,7 @@ impl InkDsparkDrafter {
         if std::mem::take(&mut self.last_drafted) {
             let bucket = accepted_drafts.min(self.max_draft);
             self.widths[bucket] += 1;
-            if self.adaptive {
-                if self.probing {
-                    self.probing = false;
-                    if accepted_drafts >= 2 {
-                        self.ewma_accept = 3.0;
-                        self.streak_low = 0;
-                        self.cooldown = 24;
-                    } else {
-                        self.pause_left = self.cooldown;
-                        self.cooldown = self.cooldown.saturating_mul(2).min(64);
-                    }
-                } else {
-                    self.ewma_accept = 0.8 * self.ewma_accept + 0.2 * (accepted_drafts as f32);
-                    if accepted_drafts <= 1 {
-                        self.streak_low += 1;
-                    } else {
-                        self.streak_low = 0;
-                        self.cooldown = 24;
-                    }
-                    if self.streak_low >= 4 || self.ewma_accept < 1.0 {
-                        self.pause_left = self.cooldown;
-                        self.streak_low = 0;
-                    }
-                }
-            }
+            self.policy.observe(accepted_drafts);
         }
     }
 
@@ -486,5 +533,58 @@ impl Drop for InkDsparkDrafter {
             unsafe { ffi::sd_ink_dspark_destroy(self.handle, self.drafter) };
             self.drafter = std::ptr::null_mut();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AdaptivePolicy;
+
+    #[test]
+    fn high_acceptance_never_pauses() {
+        let mut p = AdaptivePolicy::new(true);
+        for &acc in &[5, 4, 6, 2, 7, 3, 5, 1, 6, 4, 7, 3] {
+            assert_eq!(p.next_width(7), 7);
+            p.observe(acc);
+        }
+    }
+
+    #[test]
+    fn unprofitable_acceptance_pauses_and_backs_off() {
+        let mut p = AdaptivePolicy::new(true);
+        // Mixed low acceptance below break-even (0, 2, 1, 1): triggers pause after 4 runs
+        for &acc in &[0, 2, 1, 1] {
+            assert_eq!(p.next_width(7), 7);
+            p.observe(acc);
+        }
+        for _ in 0..32 {
+            assert_eq!(p.next_width(7), 0);
+        }
+        // Probe with narrow width 3; failing probe doubles cooldown to 64 (after 32 pause)
+        assert_eq!(p.next_width(7), 3);
+        p.observe(1);
+        for _ in 0..32 {
+            assert_eq!(p.next_width(7), 0);
+        }
+        assert_eq!(p.next_width(7), 3);
+        p.observe(0);
+        for _ in 0..64 {
+            assert_eq!(p.next_width(7), 0);
+        }
+    }
+
+    #[test]
+    fn successful_probe_resumes_full_width() {
+        let mut p = AdaptivePolicy::new(true);
+        for _ in 0..3 {
+            assert_eq!(p.next_width(7), 7);
+            p.observe(0);
+        }
+        for _ in 0..32 {
+            assert_eq!(p.next_width(7), 0);
+        }
+        assert_eq!(p.next_width(7), 3);
+        p.observe(2);
+        assert_eq!(p.next_width(7), 7);
     }
 }
