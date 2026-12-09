@@ -26,8 +26,15 @@ pub const ARCHITECTURE: &str = "inkling2_loop";
 /// The token that ends a reply (`<|content_model_end_sampling|>`), and the one that ends a message.
 pub const END_SAMPLING: u32 = 200006;
 pub const END_MESSAGE: u32 = 200010;
-/// Rows a pass reads at most.
-pub const BATCH: usize = 2048;
+/// Rows a pass reads at most: 8192 where every device has 8 GiB or more left after the weights (an 8.7K-token read 6% faster on an
+/// R9700 than in 2048-row batches, ~4.5 GiB more of pass buffers), else 2048.
+pub const BATCH: usize = 8192;
+pub const SMALL_BATCH: usize = 2048;
+
+/// The batch for the least VRAM a device has left after its weights.
+pub fn batch_for(left: u64) -> usize {
+    if left >= 8 << 30 { BATCH } else { SMALL_BATCH }
+}
 /// The most context the model is served with: what its GGUF declares (the placement holds it to what the VRAM left takes).
 pub const CONTEXT_LIMIT: usize = 1 << 20;
 
@@ -168,10 +175,10 @@ pub fn position_bytes(model: &ffi::sd_ink_model, layers: &[ffi::sd_ink_layer]) -
 }
 
 /// Bytes of the sliding-window slots' rings (the window and a batch of positions each).
-pub fn ring_bytes(model: &ffi::sd_ink_model, layers: &[ffi::sd_ink_layer]) -> u64 {
+pub fn ring_bytes(model: &ffi::sd_ink_model, layers: &[ffi::sd_ink_layer], batch: usize) -> u64 {
     let slots: u64 = (0..model.layers as usize).filter(|&il| layers[il].swa != 0)
         .map(|il| if (model.loop_start..model.loop_end).contains(&(il as u64)) { model.passes } else { 1 }).sum();
-    slots * (model.window + BATCH as u64) * 2 * model.kv_heads * model.head_dim * 2
+    slots * (model.window + batch as u64) * 2 * model.kv_heads * model.head_dim * 2
 }
 
 /// The placed model: on one device, or as tensor-parallel halves on two.
@@ -182,6 +189,7 @@ pub struct Engines {
     _layers: Vec<Vec<ffi::sd_ink_layer>>,
     position: usize,
     vocabulary: usize,
+    batch: usize,
 }
 
 impl Engines {
@@ -216,8 +224,8 @@ impl Drop for Engines {
 impl served::Engines for Engines {
     fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
         let mut logits = vec![0f32; self.vocabulary];
-        let chunks = tokens.len().div_ceil(BATCH);
-        for (index, chunk) in tokens.chunks(BATCH).enumerate() {
+        let chunks = tokens.len().div_ceil(self.batch);
+        for (index, chunk) in tokens.chunks(self.batch).enumerate() {
             // (the last batch's logits only: the earlier ones go on without waiting for the device)
             let out = if index + 1 == chunks { logits.as_mut_ptr() } else { std::ptr::null_mut() };
             self.pass(chunk, self.position, out)?;
@@ -299,6 +307,14 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
         described.push((model, layers));
     }
     let place_seconds = placing.elapsed().as_secs_f64();
+    // (what each device has left after its weights, and its part's halves of two matrices laid out again, ~3 GiB)
+    let relaid: u64 = if parts > 1 { 3 << 30 } else { 0 };
+    let mut least = u64::MAX;
+    for (index, gpu) in gpus.iter().enumerate() {
+        let (used, _) = gpu.memory()?;
+        least = least.min(settings.vram_bytes[index].saturating_sub(used).saturating_sub(relaid));
+    }
+    let batch = batch_for(least);
     // The context the VRAM left holds: the full-attention slots' K/V rows, after the pass buffers and the sliding-window slots' rings
     // (each part holds its share of the heads' rows; a part's halves of two matrices laid out again take ~3 GiB more).
     let (model, layers) = (&described[0].0, &described[0].1);
@@ -306,18 +322,21 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
     for (index, gpu) in gpus.iter().enumerate() {
         let budget = settings.vram_bytes[index];
         let (used, _) = gpu.memory()?;
-        let relaid = if parts > 1 { 3u64 << 30 } else { 0 };
-        let left = budget.saturating_sub(used).saturating_sub(2 << 30).saturating_sub(relaid).saturating_sub(ring_bytes(model, layers) / parts);
+        let buffers: u64 = if batch > SMALL_BATCH { 6 << 30 } else { 2 << 30 };
+        let left = budget.saturating_sub(used).saturating_sub(buffers).saturating_sub(relaid).saturating_sub(ring_bytes(model, layers, batch) / parts);
         context = context.min((left / (position_bytes(model, layers) / parts).max(1)) as usize).max(1);
     }
     if context < settings.context {
         eprintln!("Straydog Inkling-2-Mini: context {context} of the {} asked for (the full-attention slots' K/V rows in FP16)", settings.context);
     }
+    if context < settings.context.min(1024) {
+        return Err(format!("Inkling-2-Mini leaves room for {context} positions of context on these GPUs: it runs whole in VRAM"));
+    }
     let mut engines = Vec::new();
     for (index, gpu) in gpus.iter().enumerate() {
         let mut engine: *mut c_void = std::ptr::null_mut();
         // SAFETY: the model's pointers are this device's uploads, alive with `weights`.
-        if unsafe { ffi::sd_ink_create_tp(gpu.handle(), &described[index].0, context as u64, BATCH as u64, 0, u64::MAX, index as u64, parts,
+        if unsafe { ffi::sd_ink_create_tp(gpu.handle(), &described[index].0, context as u64, batch as u64, 0, u64::MAX, index as u64, parts,
                                           &mut engine) } != 0 {
             let error = straydog_gpu::last_error().to_string();
             for (gpu, &made) in gpus.iter().zip(&engines) {
@@ -330,9 +349,9 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
     }
     let vocabulary = model.vocab_unpadded as usize;
     let (layer_count, expert_count) = (model.layers as usize, model.experts as usize);
-    let state_bytes = position_bytes(model, layers) * context as u64 + ring_bytes(model, layers);
+    let state_bytes = position_bytes(model, layers) * context as u64 + ring_bytes(model, layers, batch);
     let engines = Engines { gpus, engines, _weights: weights, _layers: described.into_iter().map(|(_, layers)| layers).collect(), position: 0,
-                            vocabulary };
+                            vocabulary, batch };
     if parts > 1 {
         // SAFETY: the two live parts on their devices.
         if unsafe { ffi::sd_ink_link_tp(engines.gpus[0].handle(), engines.engines[0], engines.gpus[1].handle(), engines.engines[1]) } != 0 {
@@ -361,12 +380,12 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
         layers: layer_count,
         experts: expert_count,
         context,
-        batch: BATCH,
+        batch,
         end: vec![END_SAMPLING],
         turn_start: None,
         root_end: None,
         card: served::card(&header)?,
-        placement: json!({"devices": devices, "tensor parallel": parts > 1, "context": context, "batch": BATCH, "weights": total}),
+        placement: json!({"devices": devices, "tensor parallel": parts > 1, "context": context, "batch": batch, "weights": total}),
         state_bytes,
         load_seconds: vec![("open".into(), open_seconds), ("place".into(), place_seconds), ("first pass".into(), warm_seconds)],
     }))

@@ -2262,13 +2262,16 @@ int sd_ink_create_tp(void* handle, const sd_ink_model* model, uint64_t context, 
         m->half_in_count = R * std::max({m->used * H, QW, 2 * H, H});
         m->half_in = reinterpret_cast<ink_half*>(buffer(m->half_in_count / 2 + 1));
         m->half_act = reinterpret_cast<ink_half*>(buffer(R * m->used * m->ffn / 2 + 1));
-        // (a set's buffers one after another: a handover is one strided copy)
+        // (a set's buffers one after another: a handover is one strided copy. The second set, and the rows handed over, only on the
+        // second part of a layer-split pair: anywhere else set 1 is set 0)
+        const bool receives = m->step_begin > 0;
         for (int set = 0; set < 2; ++set) {
+            if (set == 1 && !receives) { m->pools[1] = m->pools[0]; break; }
             float* base = buffer(12 * R * H);
             for (int i = 0; i < 12; ++i) m->pools[set].push_back(base + i * R * H);
         }
         for (int set = 0; set < 2; ++set) {
-            m->staged_x[set] = buffer(R * H);
+            m->staged_x[set] = receives ? buffer(R * H) : nullptr;
             check(hipEventCreateWithFlags(&m->set_free[set], hipEventDisableTiming));
             check(hipEventRecord(m->set_free[set], d.stream));
         }
