@@ -592,7 +592,7 @@ __global__ void __launch_bounds__(256) moe_qwen4_router_shared(Matrix router, Ma
                                                                const float* input, size_t input_stride,
                                                                float* scores_buf, int32_t* selected, float* probabilities,
                                                                float* product, uint32_t* q8_rows, uint32_t* barrier_rt) { SD_KERNEL_ACQUIRE;
-    static_assert(M::id == Qwen4::id && M::hidden == 2048 && M::top_k == 8 && M::ffn == 512 && V >= 1 && V <= 4 && (sh_kind == 8 || sh_kind == 13));
+    static_assert(M::id == Qwen4::id && M::hidden == 2048 && M::top_k == 8 && M::ffn == 512 && V >= 1 && V <= 8 && (sh_kind == 8 || sh_kind == 13));
     constexpr size_t H = 2048, K = 8, F = 512, E = 256;
     const uint32_t t = threadIdx.x, wave = t >> 5, lane = t & 31u;
     __shared__ union {
@@ -1818,7 +1818,10 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
         const bool sh_q5k = sh_g.kind == 13 && sh_u.kind == 13 &&
             sh_g.row_bytes % 16 == 0 && sh_u.row_bytes % 16 == 0 &&
             reinterpret_cast<uintptr_t>(sh_g.data) % 16 == 0 && reinterpret_cast<uintptr_t>(sh_u.data) % 16 == 0;
-        if (together && pairs_q8 && moe_router_fused_enabled() && tokens >= 1 && tokens <= 4 && experts == 256 &&
+        // (every pass up to eight rows, a verification's most: a row's sums are the same whatever the rows beside it, so a pass of drafts
+        // or of a copy leaves the bits of one-token decoding; at four, passes of five to eight rows took the unfused router and shared
+        // expert, whose sums are in another order, and a copy changed the next turn's answer)
+        if (together && pairs_q8 && moe_router_fused_enabled() && tokens >= 1 && tokens <= 8 && experts == 256 &&
             projections[0].kind == 30 && projections[1].kind == 30 && (sh_q8 || sh_q5k) &&
             sh_g.rows == F / 2 && sh_u.rows == F / 2 &&
             reinterpret_cast<uintptr_t>(projections[0].data) % 16 == 0 && reinterpret_cast<uintptr_t>(projections[1].data) % 16 == 0 &&
@@ -1831,6 +1834,10 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
                     case 2: moe_qwen4_router_shared<M, 2, 8><<<64, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br); break;
                     case 3: moe_qwen4_router_shared<M, 3, 8><<<64, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br); break;
                     case 4: moe_qwen4_router_shared<M, 4, 8><<<64, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br); break;
+                    case 5: moe_qwen4_router_shared<M, 5, 8><<<64, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br); break;
+                    case 6: moe_qwen4_router_shared<M, 6, 8><<<64, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br); break;
+                    case 7: moe_qwen4_router_shared<M, 7, 8><<<64, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br); break;
+                    case 8: moe_qwen4_router_shared<M, 8, 8><<<64, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br); break;
                 }
             } else {
                 switch (tokens) {
@@ -1838,6 +1845,10 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
                     case 2: moe_qwen4_router_shared<M, 2, 13><<<64, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br); break;
                     case 3: moe_qwen4_router_shared<M, 3, 13><<<64, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br); break;
                     case 4: moe_qwen4_router_shared<M, 4, 13><<<64, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br); break;
+                    case 5: moe_qwen4_router_shared<M, 5, 13><<<64, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br); break;
+                    case 6: moe_qwen4_router_shared<M, 6, 13><<<64, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br); break;
+                    case 7: moe_qwen4_router_shared<M, 7, 13><<<64, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br); break;
+                    case 8: moe_qwen4_router_shared<M, 8, 13><<<64, 256, 0, d.stream>>>(projections[0], projections[1], sh_g, sh_u, input, input_stride, gate_up, moe.selected, moe.probabilities, product, q8_rows, br); break;
                 }
             }
             check(hipGetLastError());
