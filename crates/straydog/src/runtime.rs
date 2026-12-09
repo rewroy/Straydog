@@ -390,6 +390,9 @@ fn refusal_of(settings: &Settings) -> Refusal {
 
 /// The start of the server's message for a worker that was still loading when its startup timeout ran out.
 const STARTUP_TIMEOUT: &str = "Straydog did not load within its startup timeout";
+/// The start of the server's message for a worker whose ready frame is not the one asked for: the server's own finding, reported as
+/// it is (the worker's last line is an earlier step's).
+const STARTUP_MISMATCH: &str = "Straydog startup contract mismatch";
 
 /// The reason a worker failed to start, cut to its last 500 characters: the panic it ended in (its
 /// `panicked at` line and the message after it, without Rust's backtrace note), else the last line
@@ -1953,12 +1956,20 @@ impl Driver {
                     continue;
                 }
                 let (context, id) = &self.expected;
-                if frame["event"] != "ready" || frame["protocol"] != 1 || frame["engine"] != "Straydog"
-                    || frame["context"].as_u64() != Some(*context)
-                    || frame["model"].as_str() != Some(id.model) || frame["provider"].as_str() != Some(id.provider)
-                    || frame["quantization"].as_str() != Some(id.quant)
-                {
-                    return Err("Straydog startup contract mismatch".to_string());
+                // (a model that runs whole in VRAM serves the context its GPUs hold, at most what was asked: the API reads it from the
+                // ready frame)
+                let served = frame["context"].as_u64().filter(|&served| served > 0 && served <= *context);
+                let mismatch: Vec<&str> = [
+                    (frame["event"] != "ready", "event"), (frame["protocol"] != 1, "protocol"), (frame["engine"] != "Straydog", "engine"),
+                    (served.is_none(), "context"), (frame["model"].as_str() != Some(id.model), "model"),
+                    (frame["provider"].as_str() != Some(id.provider), "provider"), (frame["quantization"].as_str() != Some(id.quant), "quantization"),
+                ].into_iter().filter(|(differs, _)| *differs).map(|(_, field)| field).collect();
+                if !mismatch.is_empty() {
+                    return Err(format!("{STARTUP_MISMATCH}: the worker's ready frame differs in {} (context {} asked for, {} served)",
+                                       mismatch.join(", "), context, frame["context"]));
+                }
+                if served != Some(*context) {
+                    tracing::info!("Straydog serves context {} of the {context} asked for: what the GPUs hold", frame["context"]);
                 }
                 return Ok(frame);
             }
@@ -1992,7 +2003,7 @@ impl Driver {
                 // Let the last stderr lines arrive: the worker's last line names the cause.
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 let tail = String::from_utf8_lossy(&self.shared.stderr_tail.lock().unwrap()).to_string();
-                let reason = start_reason(&tail, message);
+                let reason = if message.starts_with(STARTUP_MISMATCH) { message } else { start_reason(&tail, message) };
                 // (a file the worker found unlike its pin keeps no mark: the next start reads it through again)
                 if let Some(name) = reason.split(straydog_engine::load::DIGEST_MISMATCH).nth(1).and_then(|rest| rest.split_whitespace().next()) {
                     straydog_provision::forget_stamp(&self.trees.0, self.expected.1, &self.trees.1, name);

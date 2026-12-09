@@ -3917,7 +3917,7 @@ int sd_ink_create_tp(void* handle, const sd_ink_model* model, uint64_t context, 
     using namespace sdgpu;
     try {
         Device& d = device(handle);
-        if (!model || !engine || !context || !max_rows || model->layers == 0 || model->head_dim == 0 || model->conv < 2 || model->conv > 16 ||
+        if (!model || !engine || !max_rows || model->layers == 0 || model->head_dim == 0 || model->conv < 2 || model->conv > 16 ||
             model->experts > 256 || model->ffn % 64 || model->hidden % 64 || model->loop_end > model->layers || model->loop_start >= model->loop_end)
             throw std::runtime_error("invalid Inkling model");
         auto m = std::make_unique<InkEngine>();
@@ -4065,8 +4065,14 @@ int sd_ink_create_tp(void* handle, const sd_ink_model* model, uint64_t context, 
         for (size_t s = 0; s < slots; ++s) {
             const size_t physical = s < m->layers ? s : m->loop_start + (s - m->layers) % (m->loop_end - m->loop_start);
             if (!mine[s]) { m->slots.push_back(InkSlot{nullptr, nullptr, nullptr, physical, 0}); continue; }
-            // (a sliding-window layer's ring holds the window before a batch and the batch)
-            const size_t capacity = m->layer[physical].swa ? std::min(m->context, m->window + m->max_rows) : m->context;
+            // (a sliding-window layer's ring holds the window before a batch and the batch. A full-attention layer's K/V rows wait for
+            // sd_ink_set_context when the engine is made with no context: the budget it leaves then decides them)
+            const bool swa = m->layer[physical].swa;
+            if (!swa && !m->context) {
+                m->slots.push_back(InkSlot{nullptr, nullptr, buffer((m->conv - 1) * m->channels), physical, 0});
+                continue;
+            }
+            const size_t capacity = swa ? (m->context ? std::min(m->context, m->window + m->max_rows) : m->window + m->max_rows) : m->context;
             m->slots.push_back(InkSlot{reinterpret_cast<ink_half*>(buffer(capacity * KW / 2 + 1)), reinterpret_cast<ink_half*>(buffer(capacity * KW / 2 + 1)),
                                        buffer((m->conv - 1) * m->channels), physical, capacity});
         }
@@ -4161,6 +4167,49 @@ int sd_ink_create_tp(void* handle, const sd_ink_model* model, uint64_t context, 
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
 
+// The positions of context this device's budget has room for, at the engine's full-attention slots' K/V bytes a position (FP16):
+// for an engine made with no context, after everything else it takes (its parts' link included), before sd_ink_set_context.
+int sd_ink_room(void* handle, void* engine, uint64_t* positions) {
+    using namespace sdgpu;
+    try {
+        Device& d = device(handle);
+        if (!engine || !positions) throw std::runtime_error("invalid Inkling room query");
+        const auto& m = *static_cast<InkEngine*>(engine);
+        size_t full = 0;
+        for (const auto& slot : m.slots) full += slot.conv && !m.layer[slot.physical].swa;
+        // (each slot's K and V: context x KW halves, as buffer() takes them: a float more and the allocation's tail)
+        const size_t per_position = full * 2 * m.kv_heads * m.head_dim * 2, fixed = full * 2 * (4 + allocation_tail);
+        const size_t available = budget_available(d);
+        *positions = per_position && available > fixed ? (available - fixed) / per_position : 0;
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+// An engine made with no context: its full-attention slots' K/V rows for `context` positions, from the device's budget.
+int sd_ink_set_context(void* handle, void* engine, uint64_t context) {
+    using namespace sdgpu;
+    try {
+        Device& d = device(handle);
+        if (!engine) throw std::runtime_error("invalid Inkling engine");
+        auto& m = *static_cast<InkEngine*>(engine);
+        if (m.context || !context) throw std::runtime_error("Inkling: an engine's context is set once, to a positive length");
+        if (context > m.window + m.max_rows) {
+            for (const auto& slot : m.slots)
+                if (slot.conv && m.layer[slot.physical].swa && slot.capacity < m.window + m.max_rows)
+                    throw std::runtime_error("Inkling: a ring shorter than its window and a batch");
+        }
+        const size_t KW = m.kv_heads * m.head_dim;
+        auto buffer = [&](size_t floats) { float* p = static_cast<float*>(allocate(d, floats * 4)); check(hipMemsetAsync(p, 0, floats * 4, d.stream)); return p; };
+        for (auto& slot : m.slots) {
+            if (!slot.conv || m.layer[slot.physical].swa) continue;
+            slot.k = reinterpret_cast<ink_half*>(buffer(size_t(context) * KW / 2 + 1));
+            slot.v = reinterpret_cast<ink_half*>(buffer(size_t(context) * KW / 2 + 1));
+            slot.capacity = size_t(context);
+        }
+        m.context = size_t(context);
+        check(hipStreamSynchronize(d.stream));
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
 int sd_ink_create(void* handle, const sd_ink_model* model, uint64_t context, uint64_t max_rows, void** engine) {
     return sd_ink_create_part(handle, model, context, max_rows, 0, UINT64_MAX, engine);
 }

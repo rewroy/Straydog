@@ -3411,6 +3411,20 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_ink_room(
+        handle: *mut ::std::os::raw::c_void,
+        engine: *mut ::std::os::raw::c_void,
+        positions: *mut u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_set_context(
+        handle: *mut ::std::os::raw::c_void,
+        engine: *mut ::std::os::raw::c_void,
+        context: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_ink_link_tp(
         handle_first: *mut ::std::os::raw::c_void,
         first: *mut ::std::os::raw::c_void,

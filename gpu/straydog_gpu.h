@@ -1035,9 +1035,14 @@ int sd_ink_create_part(void* handle, const sd_ink_model* model, uint64_t context
 int sd_ink_forward_pair(void* handle_first, void* first, void* handle_second, void* second, const uint32_t* tokens, uint64_t rows,
                         uint64_t position, float* logits);
 // A tensor-parallel part `tp` of `tps` (1 or 2): its share of the heads, of each expert's rows and columns, and of the vocabulary;
-// the model's matrices are this device's copies of the whole ones.
+// the model's matrices are this device's copies of the whole ones. A context of 0: the full-attention slots' K/V rows wait for
+// sd_ink_set_context (the sliding-window rings hold the window and a batch).
 int sd_ink_create_tp(void* handle, const sd_ink_model* model, uint64_t context, uint64_t max_rows, uint64_t step_begin, uint64_t step_end,
                      uint64_t tp, uint64_t tps, void** engine);
+// The positions of context the device's budget has left room for (an engine made with no context, after its link).
+int sd_ink_room(void* handle, void* engine, uint64_t* positions);
+// An engine made with no context: its full-attention slots' K/V rows for `context` positions.
+int sd_ink_set_context(void* handle, void* engine, uint64_t context);
 // Two tensor-parallel parts' sums linked; then a pass on both (logits of the whole vocabulary, or null).
 int sd_ink_link_tp(void* handle_first, void* first, void* handle_second, void* second);
 int sd_ink_forward_tp(void* handle_first, void* first, void* handle_second, void* second, const uint32_t* tokens, uint64_t rows,

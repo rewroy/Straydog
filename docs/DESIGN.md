@@ -2098,7 +2098,10 @@ from its one GGUF, read on demand as DeepSeek-V4.1's bundles are (`crates/strayd
   over the depth's block outputs instead of a plain residual, controls that move the looped passes' inputs by messages from the
   pass before, and 128 experts under a sigmoid router (NVFP4 with per-expert scales, the last four layers Q8_0 or BF16).
 - **State.** K and V in FP16: the 8 full-attention slots keep every position (32,768 bytes a token), the 40 window slots a ring of
-  the window and a batch whatever the context.
+  the window and a batch whatever the context. The context is what the GPUs' budgets have left: each engine is made with none,
+  everything else it takes (its buffers, a part's laid-out columns, the parts' link) comes from its device's budget first, and the
+  least room over the devices, at most what was asked, holds the full-attention rows. A smaller context than asked starts, and the
+  server serves the one the worker reports.
 - **Prompts.** Batches of 2,048 rows with no wait between them. The dense projections are FP16 GEMMs of the Q8_0 matrices expanded
   once a call (F32 GEMMs for the F32 router and controls); a batch's experts are grouped by expert and multiplied on the matrix
   cores with FP16 inputs (the NVFP4 weights exact in FP16 times their scale); the attention runs flash-style on the matrix cores,

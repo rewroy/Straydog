@@ -308,64 +308,91 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
         described.push((model, layers));
     }
     let place_seconds = placing.elapsed().as_secs_f64();
-    // (what each device has left after its weights, and its part's halves of two matrices laid out again, ~3 GiB)
-    let relaid: u64 = if parts > 1 { 3 << 30 } else { 0 };
+    let (model, layers) = (&described[0].0, &described[0].1);
+    // (the batch by what each device's budget has left after its weights and, on two, its part's own copies of the output
+    // projections and the experts' down laid out again: a part's share of those tensors' bytes)
+    let relaid: u64 = if parts > 1 {
+        header.tensors.iter().filter(|tensor| tensor.name.ends_with(".attn_output.weight") || tensor.name.ends_with(".ffn_down_exps.weight"))
+            .map(|tensor| tensor.bytes).sum::<u64>() / parts
+    } else {
+        0
+    };
     let mut least = u64::MAX;
-    for (index, gpu) in gpus.iter().enumerate() {
-        let (used, _) = gpu.memory()?;
-        least = least.min(settings.vram_bytes[index].saturating_sub(used).saturating_sub(relaid));
+    for gpu in &gpus {
+        let (used, budget) = gpu.memory()?;
+        least = least.min(budget.saturating_sub(used).saturating_sub(relaid));
     }
     let batch = batch_for(least);
-    // The context the VRAM left holds: the full-attention slots' K/V rows, after the pass buffers and the sliding-window slots' rings
-    // (each part holds its share of the heads' rows; a part's halves of two matrices laid out again take ~3 GiB more).
-    let (model, layers) = (&described[0].0, &described[0].1);
-    let mut context = settings.context;
-    for (index, gpu) in gpus.iter().enumerate() {
-        let budget = settings.vram_bytes[index];
-        let (used, _) = gpu.memory()?;
-        let buffers: u64 = if batch > SMALL_BATCH { 6 << 30 } else { 2 << 30 };
-        let left = budget.saturating_sub(used).saturating_sub(buffers).saturating_sub(relaid).saturating_sub(ring_bytes(model, layers, batch) / parts);
-        context = context.min((left / (position_bytes(model, layers) / parts).max(1)) as usize).max(1);
-    }
-    if context < settings.context {
-        eprintln!("Straydog Inkling-2-Mini: context {context} of the {} asked for (the full-attention slots' K/V rows in FP16)", settings.context);
-    }
-    if context < settings.context.min(1024) {
-        return Err(format!("Inkling-2-Mini leaves room for {context} positions of context on these GPUs: it runs whole in VRAM"));
-    }
-    let mut engines = Vec::new();
+    // The engines with no context yet: everything else they take (and their link) from the budgets first, so what is left is the
+    // full-attention slots' K/V rows
+    let mut made = Vec::new();
     for (index, gpu) in gpus.iter().enumerate() {
         let mut engine: *mut c_void = std::ptr::null_mut();
         // SAFETY: the model's pointers are this device's uploads, alive with `weights`.
-        if unsafe { ffi::sd_ink_create_tp(gpu.handle(), &described[index].0, context as u64, batch as u64, 0, u64::MAX, index as u64, parts,
-                                          &mut engine) } != 0 {
-            let error = straydog_gpu::last_error().to_string();
-            for (gpu, &made) in gpus.iter().zip(&engines) {
+        if unsafe { ffi::sd_ink_create_tp(gpu.handle(), &described[index].0, 0, batch as u64, 0, u64::MAX, index as u64, parts, &mut engine) } != 0 {
+            let error = format!("Inkling-2-Mini's engine on GPU {}: {}", devices[index], straydog_gpu::last_error());
+            // (the reason written before anything is released: the server reports the worker's last line)
+            eprintln!("Straydog {error}");
+            for (gpu, &engine) in gpus.iter().zip(&made) {
                 // SAFETY: an engine made above, released once.
-                unsafe { ffi::sd_ink_destroy(gpu.handle(), made) };
+                unsafe { ffi::sd_ink_destroy(gpu.handle(), engine) };
             }
             return Err(error);
         }
-        engines.push(engine);
+        made.push(engine);
     }
     let vocabulary = model.vocab_unpadded as usize;
     let (layer_count, expert_count) = (model.layers as usize, model.experts as usize);
-    let state_bytes = position_bytes(model, layers) * context as u64 + ring_bytes(model, layers, batch);
-    let engines = Engines { gpus, engines, _weights: weights, _layers: described.into_iter().map(|(_, layers)| layers).collect(), position: 0,
-                            vocabulary, batch };
+    let state_per_position = position_bytes(model, layers);
+    let rings = ring_bytes(model, layers, batch);
+    let engines = Engines { gpus, engines: made, _weights: weights, _layers: described.into_iter().map(|(_, layers)| layers).collect(),
+                            position: 0, vocabulary, batch };
+    let fail = |error: String| {
+        eprintln!("Straydog {error}");
+        error
+    };
     if parts > 1 {
         // SAFETY: the two live parts on their devices.
         if unsafe { ffi::sd_ink_link_tp(engines.gpus[0].handle(), engines.engines[0], engines.gpus[1].handle(), engines.engines[1]) } != 0 {
-            return Err(straydog_gpu::last_error().to_string());
+            return Err(fail(format!("Inkling-2-Mini's two parts could not be linked: {}", straydog_gpu::last_error())));
         }
     }
+    // The context the budgets have room for: each device's, as its engine counts it, the least of them, at most what was asked
+    let mut room = u64::MAX;
+    for (gpu, &engine) in engines.gpus.iter().zip(&engines.engines) {
+        let mut positions = 0u64;
+        // SAFETY: a live engine on its device and an out-parameter.
+        if unsafe { ffi::sd_ink_room(gpu.handle(), engine, &mut positions) } != 0 {
+            return Err(fail(format!("Inkling-2-Mini's room for context: {}", straydog_gpu::last_error())));
+        }
+        room = room.min(positions);
+    }
+    let context = settings.context.min(usize::try_from(room).unwrap_or(usize::MAX));
+    if context < settings.context {
+        eprintln!("Straydog Inkling-2-Mini: context {context} of the {} asked for (the full-attention slots' K/V rows in FP16, what the GPUs' \
+                   budgets hold)", settings.context);
+    }
+    if context < settings.context.min(1024) {
+        return Err(fail(format!("Inkling-2-Mini leaves room for {context} positions of context on these GPUs: it runs whole in VRAM")));
+    }
+    for (gpu, &engine) in engines.gpus.iter().zip(&engines.engines) {
+        // SAFETY: a live engine made with no context.
+        if unsafe { ffi::sd_ink_set_context(gpu.handle(), engine, context as u64) } != 0 {
+            return Err(fail(format!("Inkling-2-Mini's K/V rows for context {context}: {}", straydog_gpu::last_error())));
+        }
+    }
+    let state_bytes = state_per_position * context as u64 + rings;
     // (a pass of a batch and a decode row before the first request: the kernels loaded and the decode pass captured, so the first
     // request is not the slower one)
     let warm = Instant::now();
     let mut logits = vec![0f32; vocabulary];
     let rows = [END_MESSAGE; 64];
-    engines.pass(&rows, 0, logits.as_mut_ptr())?;
-    engines.pass(&rows[..1], rows.len(), logits.as_mut_ptr())?;
+    // (a failure's reason written before the engines are released: the server reports the worker's last line)
+    if let Err(error) = engines.pass(&rows, 0, logits.as_mut_ptr()).and_then(|()| engines.pass(&rows[..1], rows.len(), logits.as_mut_ptr())) {
+        let error = format!("Inkling-2-Mini's first pass failed at context {context}: {error}");
+        eprintln!("Straydog {error}");
+        return Err(error);
+    }
     for (gpu, &engine) in engines.gpus.iter().zip(&engines.engines) {
         // SAFETY: a live engine on its device: its state forgotten.
         if unsafe { ffi::sd_ink_reset(gpu.handle(), engine) } != 0 {
