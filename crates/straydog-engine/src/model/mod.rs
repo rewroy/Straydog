@@ -991,6 +991,22 @@ fn mtp_operands_of(weights: &Weights) -> Result<Vec<Operand<'_>>> {
 }
 
 /// The PLE table rows of `tokens`, which follow `before` (see [`Model::ple_indices`]), from the weights alone.
+/// A text batch's token rows (unless they are decoded where they are needed) and its PLE rows, each decoded on a thread of its own
+/// ([`Model::prepare_rows`]); `tokens` and `before` say which batch they are for.
+pub(super) struct PreparedRows {
+    /// (the last two tokens before the batch: what its PLE rows read of the history)
+    before: Vec<u32>,
+    tokens: Vec<u32>,
+    pub(super) rows: Option<std::thread::JoinHandle<Result<Vec<f32>>>>,
+    pub(super) ple: std::thread::JoinHandle<Result<Vec<f32>>>,
+}
+
+impl PreparedRows {
+    pub(super) fn of(&self, before: &[u32], tokens: &[u32]) -> bool {
+        self.tokens == tokens && before[before.len().saturating_sub(2)..] == self.before[..]
+    }
+}
+
 fn ple_indices_of(weights: &Weights, before: &[u32], tokens: &[u32]) -> Result<Vec<i64>> {
     let id = |token: &u32| if *token >= IMAGE_TOKEN { i64::from(IMAGE_PAD) } else { i64::from(*token) };
     let history: Vec<i64> = before[before.len().saturating_sub(2)..].iter().map(id).collect();
@@ -1572,6 +1588,10 @@ pub struct Model {
     /// The PLE table's row counts when the request began, and the seconds it has waited for rows since.
     ple_counts: (u64, u64, u64),
     ple_wait: f64,
+    /// A text batch's rows decoded ahead on threads of their own ([`Model::prepare_rows`]): the next batch's, during this one; and the
+    /// next batch (the last two tokens before it, its tokens), whose decode starts once this batch's own rows are on the devices.
+    prepared: Option<PreparedRows>,
+    prepare_next: Option<(Vec<u32>, Vec<u32>)>,
     /// The request's images, by their first positions: their rows and what they do to the rope positions.
     images: Vec<ImageSpan>,
     /// What the devices hold for a sequence with images: the delta of its decode and verification rows (`sd_rope_delta`) and
@@ -1869,6 +1889,8 @@ impl Model {
             interleave: InterleaveChoice::default(),
             ple_counts: (0, 0, 0),
             ple_wait: 0.0,
+            prepared: None,
+            prepare_next: None,
             images: Vec::new(),
             rope_delta: 0,
             rope_table: false,

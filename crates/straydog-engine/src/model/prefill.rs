@@ -41,16 +41,32 @@ impl Model {
         self.ensure_kv(start + tokens.len())?;
         self.protect(start.saturating_sub(usize::from(self.mtp_active())), start + tokens.len())?;
         self.prefetch_ple(&self.history, tokens)?;
-        let embeddings = self.rows_at(start, tokens)?;
+        let passes = if self.resident { VERIFIED_PREFILL }
+                     else if self.partial && self.prompt_cold != Some(true) { prompt_passes(self.prompt_passes_overlap()) }
+                     else { 0 };
+        let verified = tokens.len() > 1 && tokens.len() <= passes && !touches_image;
+        // A text batch a fully resident model reads on the devices takes the rows the batch before it decoded ahead (prefill_batches), or
+        // decodes its PLE rows on threads of their own while its token rows are decoded here and its first layer runs: the PLE layer then
+        // waits only for what is left of them (an 8K read on two R9700: its PLE layer queued 23 ms sooner, the read 0-6 ms shorter).
+        let ahead = tokens.len() > 1 && !verified && self.resident && self.images.is_empty();
+        let prepared = self.prepared.take().filter(|prepared| ahead && prepared.of(&self.history, tokens));
+        let mut prepared = match prepared {
+            Some(prepared) => Some(prepared),
+            None if ahead => Some(self.prepare_rows(&self.history, tokens, false)?),
+            None => None,
+        };
+        if !ahead {
+            self.prepare_next = None;
+        }
+        let embeddings = match prepared.as_mut().and_then(|prepared| prepared.rows.take()) {
+            Some(rows) => rows.join().map_err(|_| "Straydog token rows could not be decoded".to_string())??,
+            None => self.rows_at(start, tokens)?,
+        };
         let previous = self.final_hidden.clone();
         let position = self.history.len() as u64;
         // Inside a pipelined prompt the last batch's rows stayed on the GPUs: a batch on the
         // verified or the one-token path pairs its first token with that batch's last row, read
         // back from where the MTP layer's device kept it (the next batch pairs from this one's).
-        let passes = if self.resident { VERIFIED_PREFILL }
-                     else if self.partial && self.prompt_cold != Some(true) { prompt_passes(self.prompt_passes_overlap()) }
-                     else { 0 };
-        let verified = tokens.len() > 1 && tokens.len() <= passes && !touches_image;
         let previous = match previous {
             None if verified || tokens.len() == 1 => {
                 let kept = self.kept_hidden()?;
@@ -72,7 +88,7 @@ impl Model {
             // With another device to keep them on, the prompt's rows never leave the GPUs.
             let stash = self.mtp_active() && !self.deferred && self.group.mtp_stash();
             let (tap_begin, tap_count) = self.arm_dflash2_prefill(start, start + tokens.len())?;
-            let rows = self.resident_prefill(&embeddings, tokens, stash, logits || !self.deferred);
+            let rows = self.resident_prefill(&embeddings, tokens, stash, logits || !self.deferred, prepared.map(|prepared| prepared.ple));
             if tap_count > 0 {
                 if rows.is_ok() {
                     if self.group.parts() {
@@ -392,7 +408,9 @@ impl Model {
     /// `stash`: the MTP layer reads every final row from the first layer's workspace, so only
     /// the last comes back; otherwise speculation takes them all.
     /// `keep_rows`: whether the last span returns rows (a deferred batch before the last does not).
-    pub(super) fn resident_prefill(&mut self, embeddings: &[f32], tokens: &[u32], stash: bool, keep_rows: bool) -> Result<Vec<f32>> {
+    /// `ple`: the batch's PLE rows on their way ([`Model::prepare_rows`]); else they are decoded when the PLE layer is queued.
+    pub(super) fn resident_prefill(&mut self, embeddings: &[f32], tokens: &[u32], stash: bool, keep_rows: bool,
+                                   mut ple: Option<std::thread::JoinHandle<Result<Vec<f32>>>>) -> Result<Vec<f32>> {
         let (steps, position) = (tokens.len() as u64, self.history.len() as u64);
         // (the warm-up's pass is thrown away, and a request that comes meanwhile is seen at every layer; any other pass runs in spans of four)
         let stop = self.warm_stop;
@@ -418,10 +436,17 @@ impl Model {
             }
             previous = Some(last - 1);
             if index == 1 {
-                let embeddings = self.ple_embeddings(tokens)?;
+                let embeddings = match ple.take() {
+                    Some(ple) => self.prepared_ple(ple)?,
+                    None => self.ple_embeddings(tokens)?,
+                };
                 self.with_operands(Model::ple_operands, |group, operands| {
                     group.prefill_ple("blk.1.", &embeddings, operands)
                 })?;
+                // (this batch's rows are on the devices: the next batch's decode begins, beside its layers)
+                if let Some((before, next)) = self.prepare_next.take() {
+                    self.prepared = Some(self.prepare_rows(&before, &next, true)?);
+                }
             }
             // Speculation keeps every final row: the MTP layer reads the prompt's hidden states.
             let rows = match last {
@@ -831,6 +856,7 @@ impl Model {
             None => { self.last_metrics.insert("prefill_batch_rows".into(), json!(batch)); }
         }
         let output = self.prefill_batches(tokens, position, plan, batch, empty_before_prepare, cancelled, progress);
+        (self.prepared, self.prepare_next) = (None, None);
         let restoring = Instant::now();
         let restored = if long { self.end_long_prefill() } else { Ok(()) };
         self.metric_add("prefill_restore_seconds", restoring.elapsed().as_secs_f64());
@@ -1762,9 +1788,12 @@ impl Model {
                 if !self.images.is_empty() && stop - end == 1 && end - position > 2 {
                     end -= 1;
                 }
-                // The next batch's PLE rows arrive while this one runs.
+                // The next batch's PLE rows arrive while this one runs (a fully resident model's next text batch, its rows decoded too:
+                // forward takes them).
                 let next = (end + batch).min(tokens.len());
                 self.prefetch_ple(&tokens[..end], &tokens[end..next])?;
+                self.prepare_next = (self.resident && self.images.is_empty() && next - end > VERIFIED_PREFILL)
+                    .then(|| (tokens[end.saturating_sub(2)..end].to_vec(), tokens[end..next].to_vec()));
                 let inside = capture.as_ref().map(|(at, _)| *at).filter(|at| *at > position && *at < end);
                 if let Some(at) = inside {
                     self.group.capture_at((at - position) as u64)?;
