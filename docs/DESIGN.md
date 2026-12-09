@@ -89,9 +89,10 @@ sees only what isolation exposes:
 - the executable and the GPU runtime;
 - the pinned model and drafter files;
 - the GPU device nodes;
-- a short list of environment variables: the system's and the GPU runtime's, and the engine's switches (the `DS41_*` controls
-  named below, `STRAYDOG_ENGRAM`, `STRAYDOG_EXPERT_FLOOR`, `STRAYDOG_CPU_INT8`, `STRAYDOG_CPU_AVX512`, `STRAYDOG_PROMPT_CPU`, `STRAYDOG_HOST_REGISTER_READ_ONLY`, `STRAYDOG_DIRECT`), one list for bubblewrap and
-  the AppContainer (`straydog_isolation::ENGINE_VARIABLES`).
+- a list of environment variables: the system's and the GPU runtime's, and the engine's switches, one list for bubblewrap and
+  the AppContainer (`straydog_isolation::ENGINE_VARIABLES`): the configuration's (`STRAYDOG_ENGRAM`, `STRAYDOG_EXPERT_FLOOR`, the
+  `DS41_*` controls named below), the runtime's memory and placement controls, and the engine's development switches. A test
+  checks that every variable the engine's code reads is on it, or is a test's own.
 
 ```
 crates/
@@ -1864,6 +1865,26 @@ How an image is read (`qwen_vision.rs`, after transformers' `qwen3_5` vision mod
    image's position the image's own row (llama.cpp's MTP graph takes `inp->embd` there), at the same rope positions as the
    model's layers: a table in batches, the delta in the reply's rows. So a conversation holding an image keeps its speed.
 
+### 8.2 Qwen4-35B-A3B
+
+Qwen4-35B-A3B is the same `qwen4exp` architecture at other sizes (`shape.rs`), served by the same kernels compiled for its sizes
+beside Qwen3.8's: 40 layers, a hidden width of 2048, 16 attention heads and 32 DeltaNet value heads, 256 experts of width 512 with
+8 routes, a HyperConnection rank of 256 and PLE rows of 128. It declares 1,048,576 tokens and is served at most 262,144, what the
+GPU library addresses; its state takes 23,936 bytes a token.
+- **Bundle.** Unsloth's UD-Q4_K_XL: two shards and the official tokenizer, template and config files. Its MTP layer is in its
+  own first GGUF (the updated one; a model fetched before the update is read against its own shard's pins), and its vision
+  encoder is pinned as Qwen3.8's is (§8.1). Its template renders the reasoning levels it takes. Setup offers it after Qwen3.8 (§9).
+- **Drafts.** Its own MTP layer drafts unless `--model-draft` names a DFlash2 drafter, which then drafts from the next layer's
+  attention input (that layer's HyperConnection mix of the normed streams), as it was trained. Greedy chains are cut at 0.35 (its
+  passes are about 8.5 ms on two R9700), drawn drafts at 0.3.
+- **One RDNA4 GPU.** Prompts in batches of 2,048 rows, long ones of 4,096; every prompt scans DeltaNet in chunks and fuses its
+  HyperConnections; a prompt's MTP rows stay on the device; the decode's experts run through the INT8 K-quant pairs and the MTP
+  drafts read the draft vocabulary.
+- **Two GPUs.** As Qwen3.8's layers in parts, with every expert on both devices for a prompt where the VRAM holds them ("Experts
+  on both GPUs" above).
+- **CUDA.** The Q8_0 HyperConnection decode multiplies with dp4a.
+- **CPU.** A partially resident placement's experts (K-quants) on AVX2 and AVX-512; setup finds a 4 GiB GPU holds it on Linux.
+
 ## 9. Command line, configuration and setup
 
 With no subcommand, `straydog` is the server, as llama-server is. Every setting is an option,
@@ -1876,8 +1897,8 @@ named as llama-server names it where it has the same setting.
 | `-md, --model-draft DIR` | Qwen3.8's MTP or DFlash2 drafter (directory or GGUF) | none |
 | `--mmproj FILE` | Qwen3.8's vision encoder and projector (§8.1) | a `mmproj-*.gguf` in the model's directory or the one above it |
 | `--draft-max N` | most drafts per pass (0 turns speculation off; up to 7 with DFlash2, 3 with MTP) | 7 with DFlash2, 3 with MTP |
-| `-c, --ctx-size N` | context in tokens, at most the model's own: Qwen3.8 and Qwen4 262144, DeepSeek-V4.1 1048576 | 262144 |
-| `-b, --batch-size N` | prefill batch, 1-4096; DeepSeek-V4.1: up to 32768 | 1024; 4096 with 48 GiB or more of GPU budget; DeepSeek-V4.1: from its GPUs' budgets (§7.2) |
+| `-c, --ctx-size N` | context in tokens, at most the model's own: Qwen3.8 and Qwen4 262144, DeepSeek-V4.1 and Inkling-2-Mini 1048576 (Inkling: at most what its GPUs' VRAM holds, §13) | 262144 |
+| `-b, --batch-size N` | prefill batch, 1-4096; DeepSeek-V4.1: up to 32768 | from the GPU budgets in all: 256 under 8 GiB, 1024, 4096 from 48 GiB; Qwen4-35B-A3B alone on one RDNA4 GPU 2048; DeepSeek-V4.1: from its GPUs' budgets (§7.2); Inkling-2-Mini: its own, 8192 or 2048 (§13) |
 | `-gpu, --gpu LIST` | GPU ordinals (`-dev`, `--device` also accepted) | `0` |
 | `-sm, --split-mode MODE` | `experts`: every layer split across the GPUs; `layer`: ranges of layers | `experts` |
 | `--vram GIB[,GIB...]\|auto` | VRAM budget for every GPU, or one per GPU (`30,10`) | `auto` (§5) |
@@ -1934,12 +1955,14 @@ starts. When the data directory cannot be written, the start fails, naming `--da
      writes `ctx_size` when that is less than the default.
    - The first model, in the order DeepSeek-V4.1, Qwen3.8, with a bundle that VRAM and
      RAM hold alone is recommended, with its best bundle in that class. Failing that, the bundle
-     that reads least from the drive is.
+     that reads least from the drive is. Qwen4-35B-A3B and Inkling-2-Mini are offered after them
+     and recommended only where no other model runs (Inkling-2-Mini runs whole in VRAM).
 3. It asks where the models go. The default is the platform's data folder:
    `$XDG_DATA_HOME/straydog/models` or `%LOCALAPPDATA%\Straydog\models`. The bundle goes in
    `<dir>/<model>/<quant>`.
 4. It checks the free space and asks which extras to add: DSpark and the vision encoder for
-   DeepSeek-V4.1, MTP and the vision encoder for Qwen3.8.
+   DeepSeek-V4.1, MTP (or DFlash2, `--dflash`) and the vision encoder for Qwen3.8, DFlash2 and the vision
+   encoder for Qwen4-35B-A3B (its MTP layer is in its own GGUF).
 5. It fetches as `fetch` does.
 6. It writes `config.toml` in the platform's config folder. The file is written whole and
    renamed, keeping the earlier one as `config.toml.old`.
@@ -2072,8 +2095,9 @@ expert-cache state and page-locked layer count when comparing startup with a war
 
 - **Rust host, C++ kernels.** The host is Rust; the kernels stay C++/HIP/CUDA behind a C ABI.
   HTTP is `axum` on `tokio`.
-- **Pinned bundles only.** There is no arbitrary-GGUF mode: a model is one of the pinned bundles,
-  authenticated before use.
+- **Pinned bundles, and other files as they are.** A release pins its bundles, authenticated before use. A directory of
+  another GGUF of an architecture and size the engine runs is a bundle of its own (`local`, §2), read without pins or trees:
+  the files are the user's.
 - **Dense weights must fit the GPU budget.** Layers are never computed in host memory; a budget
   below the dense weights is an error. Partial residency covers routed experts only.
 - **The model card's sampling by default,** not greedy decoding, which loops on some models.
@@ -2102,21 +2126,31 @@ from its one GGUF, read on demand as DeepSeek-V4.1's bundles are (`crates/strayd
   everything else it takes (its buffers, a part's laid-out columns, the parts' link) comes from its device's budget first, and the
   least room over the devices, at most what was asked, holds the full-attention rows. A smaller context than asked starts, and the
   server serves the one the worker reports.
-- **Prompts.** Batches of 2,048 rows with no wait between them. The dense projections are FP16 GEMMs of the Q8_0 matrices expanded
-  once a call (F32 GEMMs for the F32 router and controls); a batch's experts are grouped by expert and multiplied on the matrix
-  cores with FP16 inputs (the NVFP4 weights exact in FP16 times their scale); the attention runs flash-style on the matrix cores,
-  the bias of a tile's distances one more product; the convolutions run over rows in parallel.
-- **Decode.** One captured graph a token, its position read on the device. Kernels that each did one small step are one launch:
-  a mix and its norm, the three controls of a looped pass, the router and its routing, gate, up and SITU. The attention splits the
-  keys over blocks in number by the position's bucket (a captured variant each), and merges with the gate.
+- **Prompts.** Batches of 8,192 rows where every device has 8 GiB or more left after its weights, else 2,048, with no wait between
+  them. The dense projections are FP16 GEMMs of the Q8_0 matrices expanded once a call; the F32 router and controls are FP16
+  GEMMs too, their inputs cast once, written in FP16 by the kernels before them. A batch's experts are grouped by expert and run
+  gate, up and SITU in one matrix-core pass into FP16 activations; the NVFP4 codes become FP16 by byte permutes (the doubled E2M1
+  values' low bytes are zero), exact times their scale. The attention runs flash-style on the matrix cores, the bias of a tile's
+  distances one more product; the convolutions run over rows in parallel. A GEMM at the engine's creation loads the BLAS
+  kernels, so the first prompt does not wait for them.
+- **Decode.** One captured graph a token, its position read on the device. The activations are quantized to Q8_0 once (the
+  SITU's end writes its own), and the NVFP4 experts and the Q8_0 projections run on 8-bit integer dot products with nothing
+  staged in LDS. One launch each: a mix and its norm (a looped pass's two mixes together), the three controls of a looped pass,
+  the router with its routing, count and quantization, the attention's split over the keys with its merge and the gate, the
+  convolution and the residual with the block's save. The attention splits the keys over blocks in number by the position's
+  bucket (a captured variant each).
 - **Two GPUs.** Tensor-parallel halves of every slot: each device holds its half of the heads (their projections' rows, the output
-  projection's columns), of each expert's gate and up rows and down columns, and of the vocabulary; the output projection's and the
-  experts' partial sums are added over the devices' sum link inside the captured passes; everything else runs on both. A part's
-  column slices are laid out again on its device (read as half of each whole row they ran at half the bandwidth).
-- **Numerics.** Decode's products are F32 on the GGML weights; a batch's are FP16-input matrix products, as a resident model's
-  prefill. Two devices add their halves in another order than one: the prompt's logits match within KL 1e-9 on most prompts, and
-  where a router's choice is close it can move (KL ~2e-3 on a 2.5K-token prompt; one device's own 2,048- and 4,096-row batches
-  differ as much there).
+  projection's columns), of each expert's gate and up rows and down columns, and of the vocabulary; everything else runs on both.
+  The output projection's partial sums are added over the devices' sum link by its GEMV's own launch, the experts' by one launch
+  with their combine and the convolution; a prompt's sums go over in 16-byte FP16 writes. A part's column slices are laid out
+  again on its device (read as half of each whole row they ran at half the bandwidth).
+- **Partial residency.** The engine and its example (`--experts-gib`) keep part of each layer's experts on the host, the looped
+  layers' first on the device, and the CPU computes them (AVX-512 VNNI for NVFP4 and Q8_0). The server places the model whole.
+- **Numerics.** A batch's products are FP16-input matrix products, as a resident model's prefill; the decode's are 8-bit
+  integer ones on Q8_0 activations (a short prompt's logits KL 1.5e-4 from the F32 activations', the same top tokens). Two
+  devices add their halves in another order than one: where a router's choice is close it can move (KL ~2e-3 on a 2.5K-token
+  prompt; one device's own 2,048- and 4,096-row batches differ as much there).
 
-Measured on 2x R9700 (UD-Q4_K_XL, served, 2026-12-10): decode 82.3 tok/s on one GPU and 97.2 on two, 75.2 and 92.0 after an
-8,744-token prompt read in 2.90 s and 2.19 s.
+Measured on R9700 (UD-Q4_K_XL, 2026-12-10, an 8,509-token prompt): decode 92.1 tok/s on one GPU and 118.9 on two, 80.5 and
+103.5 after the prompt, read in 2.17 s and 1.56 s (3,921 and 5,454 tok/s). UD-Q8_K_XL on two: 96.1 and 85.1 tok/s, the prompt
+in 1.61 s.
