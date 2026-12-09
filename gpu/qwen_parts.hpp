@@ -171,14 +171,15 @@ inline BatchRows batch_rows(size_t steps, size_t part) {
 // loads, never a stale cached line): a 95K prompt's exchanges were 1.2% faster than with a value or two a thread.
 __device__ inline uint32_t qwen_half2_bits(__half2 value) { uint32_t bits; memcpy(&bits, &value, 4); return bits; }
 __device__ inline uint64_t qwen_inbox_bits(const void* at) { return link_load64(at); }
-// Four halves of this device's inbox, as floats.
-__device__ inline float4 qwen_inbox_half4(const __half* at) {
-    const uint64_t bits = qwen_inbox_bits(at);
+// Four halves (their bits), as floats.
+__device__ inline float4 qwen_bits_half4(uint64_t bits) {
     const uint32_t low = uint32_t(bits), high = uint32_t(bits >> 32);
     __half2 a, b;
     memcpy(&a, &low, 4); memcpy(&b, &high, 4);
     return make_float4(__low2float(a), __high2float(a), __low2float(b), __high2float(b));
 }
+// Four halves of this device's inbox, as floats.
+__device__ inline float4 qwen_inbox_half4(const __half* at) { return qwen_bits_half4(qwen_inbox_bits(at)); }
 // Four floats of this device's inbox.
 __device__ inline float4 qwen_inbox_float4(const float* at) {
     const uint64_t a = qwen_inbox_bits(at), b = qwen_inbox_bits(at + 2);
@@ -287,14 +288,17 @@ __global__ void __launch_bounds__(256) qwen_scatter_residual_normalize(const flo
 }
 // A HyperConnection's mixed rows of this device's rows (`local`: their rows of hidden values, then their four mixes each) into the
 // batch's layout, rounded to FP16 as they go to the other's inbox slot (the rows' halves, qwen_inbox_row a row, then the mixes as floats).
+// `halves` (or none): the batch's rows of mixed as halves too, rows of H (a consumer's FP16 GEMM input: gdn_input_halves, qsa_input_halves).
 template<class M>
 __global__ void qwen_gather_send(const float* local, size_t steps, size_t first, size_t count, float* mixed, __half* peer_inbox,
-                                 const uint32_t* state, size_t capacity) {
+                                 const uint32_t* state, size_t capacity, __half* halves) {
     constexpr size_t H = M::hidden, units = M::hidden / 8;
     __half* slot = peer_inbox + size_t((state[0] + 1) & 1) * capacity;
     for (size_t g = size_t(blockIdx.x) * blockDim.x + threadIdx.x; g < count * (units + 1); g += size_t(gridDim.x) * blockDim.x) {
         if (g < count * units) {
-            *reinterpret_cast<uint4*>(slot + qwen_inbox_at<M, 8>(g)) = qwen_round8(local + 8 * g, mixed + first * H + 8 * g);
+            const uint4 rounded = qwen_round8(local + 8 * g, mixed + first * H + 8 * g);
+            *reinterpret_cast<uint4*>(slot + qwen_inbox_at<M, 8>(g)) = rounded;
+            if (halves) *reinterpret_cast<uint4*>(halves + first * H + 8 * g) = rounded;
         } else {
             const size_t j = g - count * units;
             const float4 mixes = reinterpret_cast<const float4*>(local + count * H)[j];
@@ -307,12 +311,15 @@ __global__ void qwen_gather_send(const float* local, size_t steps, size_t first,
 // the two the sums alternate between).
 template<class M, bool fixed = false>
 __global__ void qwen_gather_receive(size_t steps, size_t first, size_t count, const uint32_t* state, const __half* inbox, size_t capacity,
-                                    float* mixed) {
+                                    float* mixed, __half* halves) {
     constexpr size_t H = M::hidden, units = M::hidden / 4;
     const __half* slot = fixed ? inbox : inbox + size_t(state[0] & 1) * capacity;
     for (size_t g = size_t(blockIdx.x) * blockDim.x + threadIdx.x; g < count * (units + 1); g += size_t(gridDim.x) * blockDim.x) {
-        if (g < count * units) reinterpret_cast<float4*>(mixed + first * H)[g] = qwen_inbox_half4(slot + qwen_inbox_at<M, 4>(g));
-        else {
+        if (g < count * units) {
+            const uint64_t bits = qwen_inbox_bits(slot + qwen_inbox_at<M, 4>(g));
+            reinterpret_cast<float4*>(mixed + first * H)[g] = qwen_bits_half4(bits);
+            if (halves) reinterpret_cast<uint64_t*>(halves + first * H)[g] = bits;
+        } else {
             const size_t j = g - count * units;
             reinterpret_cast<float4*>(mixed + steps * H + first * 4)[j] =
                 qwen_inbox_float4(reinterpret_cast<const float*>(slot + count * qwen_inbox_row) + 4 * j);
@@ -378,16 +385,16 @@ void qwen_scatter_prefill(Device& d, const float* part, size_t steps, BatchRows 
 constexpr size_t qwen_gather_row = qwen_inbox_row + 8;
 // A HyperConnection's mixed rows of every row of the batch, from this device's rows' (`local`, hc_prefill's layout) and the other's.
 template<class M>
-void qwen_gather_mixed(Device& d, const float* local, size_t steps, BatchRows own, BatchRows other, float* mixed) {
+void qwen_gather_mixed(Device& d, const float* local, size_t steps, BatchRows own, BatchRows other, float* mixed, __half* halves = nullptr) {
     constexpr size_t units = M::hidden / 8, quads = M::hidden / 4;   // (Qwen3.8: 320 and 640 a row)
     SumLink& link = d.sums;
     if (!link.peer || std::max(own.count, other.count) * qwen_gather_row > link.capacity * 2 || link.capacity % 8)
         throw std::runtime_error("invalid Straydog row gather");
     qwen_gather_send<M><<<unsigned(std::min<size_t>((own.count * (units + 1) + 255) / 256, 1024)), 256, 0, d.stream>>>(
-        local, steps, own.first, own.count, mixed, reinterpret_cast<__half*>(link.peer_inbox), link.state, link.capacity * 2);
+        local, steps, own.first, own.count, mixed, reinterpret_cast<__half*>(link.peer_inbox), link.state, link.capacity * 2, halves);
     link_signal_kernel<<<1, 1, 0, d.stream>>>(link.state, link.peer_flag, d.await_timeout);
     qwen_gather_receive<M, false><<<unsigned(std::min<size_t>((other.count * (quads + 1) + 255) / 256, 1024)), 256, 0, d.stream>>>(
-        steps, other.first, other.count, link.state, reinterpret_cast<const __half*>(link.inbox), link.capacity * 2, mixed);
+        steps, other.first, other.count, link.state, reinterpret_cast<const __half*>(link.inbox), link.capacity * 2, mixed, halves);
     check(hipGetLastError());
 }
 // qwen_gather_mixed in the experts' order (prefill_layer_part): the send of this device's rows to the other goes on the send stream while
@@ -398,11 +405,13 @@ void qwen_gather_mixed(Device& d, const float* local, size_t steps, BatchRows ow
 // between: the copy's address is the host's, the alternating slot's the device's count). The slot is free to write once this device's
 // last signal has returned: the other raised its flag for it after it had read the slot's last use (the gather before), as with every slot.
 template<class M>
-__global__ void qwen_gather_stage(const float* local, size_t steps, size_t first, size_t count, float* mixed, __half* stage) {
+__global__ void qwen_gather_stage(const float* local, size_t steps, size_t first, size_t count, float* mixed, __half* stage, __half* halves) {
     constexpr size_t H = M::hidden, units = M::hidden / 8;
     for (size_t g = size_t(blockIdx.x) * blockDim.x + threadIdx.x; g < count * (units + 1); g += size_t(gridDim.x) * blockDim.x) {
         if (g < count * units) {
-            *reinterpret_cast<uint4*>(stage + qwen_inbox_at<M, 8>(g)) = qwen_round8(local + 8 * g, mixed + first * H + 8 * g);
+            const uint4 rounded = qwen_round8(local + 8 * g, mixed + first * H + 8 * g);
+            *reinterpret_cast<uint4*>(stage + qwen_inbox_at<M, 8>(g)) = rounded;
+            if (halves) *reinterpret_cast<uint4*>(halves + first * H + 8 * g) = rounded;
         } else {
             const size_t j = g - count * units;
             const float4 mixes = reinterpret_cast<const float4*>(local + count * H)[j];
@@ -425,7 +434,7 @@ void qwen_send_streams(Device& d) {
 }
 // (the stage sits in the other's rows of `mixed`, own.count * qwen_gather_row halves within other.count rows of hidden floats)
 template<class M>
-void qwen_gather_fork(Device& d, const float* local, size_t steps, BatchRows own, BatchRows other, float* mixed) {
+void qwen_gather_fork(Device& d, const float* local, size_t steps, BatchRows own, BatchRows other, float* mixed, __half* halves = nullptr) {
     constexpr size_t H = M::hidden, units = M::hidden / 8;
     SumLink& link = d.sums;
     if (!link.peer || d.send_pending || own.count * qwen_gather_row > link.capacity * 2 || link.capacity % 8 ||
@@ -434,7 +443,7 @@ void qwen_gather_fork(Device& d, const float* local, size_t steps, BatchRows own
     qwen_send_streams(d);
     auto* stage = reinterpret_cast<__half*>(mixed + other.first * H);
     qwen_gather_stage<M><<<unsigned(std::min<size_t>((own.count * (units + 1) + 255) / 256, 1024)), 256, 0, d.stream>>>(
-        local, steps, own.first, own.count, mixed, stage);
+        local, steps, own.first, own.count, mixed, stage, halves);
     check(hipGetLastError());
     // (after the stream's last signal and the stage: the slot is free, and the copy reads what the stage wrote)
     check(hipEventRecord(d.send_fork, d.stream));
@@ -446,7 +455,7 @@ void qwen_gather_fork(Device& d, const float* local, size_t steps, BatchRows own
 }
 // The signal waits for the copy (an event after it on the send stream); then the other's rows.
 template<class M>
-void qwen_gather_complete(Device& d, size_t steps, BatchRows other, float* mixed) {
+void qwen_gather_complete(Device& d, size_t steps, BatchRows other, float* mixed, __half* halves = nullptr) {
     constexpr size_t quads = M::hidden / 4;
     SumLink& link = d.sums;
     if (!link.peer || !d.send_pending || other.count * qwen_gather_row > link.capacity * 2) throw std::runtime_error("invalid Straydog row gather");
@@ -455,7 +464,7 @@ void qwen_gather_complete(Device& d, size_t steps, BatchRows other, float* mixed
     link_signal_kernel<<<1, 1, 0, d.stream>>>(link.state, link.peer_flag, d.await_timeout);
     qwen_gather_receive<M, true><<<unsigned(std::min<size_t>((other.count * (quads + 1) + 255) / 256, 1024)), 256, 0, d.stream>>>(
         steps, other.first, other.count, link.state, reinterpret_cast<const __half*>(link.inbox + qwen_gather_slot * link.capacity),
-        link.capacity * 2, mixed);
+        link.capacity * 2, mixed, halves);
     check(hipGetLastError());
 }
 void qsa_share_signal(Device& d) {
@@ -640,16 +649,20 @@ void prefill_layer_part(Device& d, size_t layer, size_t position, size_t steps, 
     // they have come: for the halves of a batch of 8192 rows, whose GEMMs over 4096 rows give each row the bits they do over 8192 (the beta and
     // alpha products of a few rows each, whose GEMMs do not, stay over the whole batch). A batch of 4096 rows was slower so (2048-row GEMMs).
     const bool project_first = linear && d.parts_overlap && batch_half(d, steps) && fold && own.count == other.count && own.count == 4096;
-    if (project_first) qwen_gather_fork<M>(d, branch, steps, own, other, mixed);
-    else qwen_gather_mixed<M>(d, branch, steps, own, other, mixed);
+    // (with FP16 projections, the gather leaves the rows' halves where the attention's GEMMs read them: the halves it rounded them to, which
+    // the attention's own cast of the rows would make again)
+    __half* halves = !batch_half(d, steps) ? nullptr : linear ? gdn_input_halves<H>(scratch, steps) : qsa_input_halves<H>(scratch, steps);
+    if (reinterpret_cast<uintptr_t>(halves) % 16) throw std::runtime_error("a gather's halves are not 16-byte aligned");
+    if (project_first) qwen_gather_fork<M>(d, branch, steps, own, other, mixed, halves);
+    else qwen_gather_mixed<M>(d, branch, steps, own, other, mixed, halves);
     if (linear) {
         const size_t chunk = d.input_capacity >= 16 * 1024 * 1024 ? 512 : 128;
-        GdnSplit split{{own.first, other.first}, {own.count, other.count}, [&]() { qwen_gather_complete<M>(d, steps, other, mixed); }};
+        GdnSplit split{{own.first, other.first}, {own.count, other.count}, [&]() { qwen_gather_complete<M>(d, steps, other, mixed, halves); }};
         gdn_prefill<H>(d, pointers + 4, kinds + 4, plan.states[0], plan.states[1], steps, chunk, mixed, branch, scratch,
-                       project_first ? &split : nullptr);
+                       project_first ? &split : nullptr, halves != nullptr);
     } else {
         qsa_prefill<H>(d, pointers + 4, kinds + 4, plan.states[0], plan.states[1], plan.states[2], plan.context, position, steps, mixed,
-                       branch, scratch, int(plan.part));
+                       branch, scratch, int(plan.part), halves != nullptr);
         if (steps > 1) kv_prefetch_from(d, layer + 1, position);
     }
     void* const* second = pointers + 4 + (linear ? 9 : 10);

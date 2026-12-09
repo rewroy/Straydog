@@ -145,9 +145,16 @@ constexpr size_t gdn_batch_floats = 10240 + 6144 + 96 + 6144 + 3072;
 // A layer in parts whose input rows are not all here yet (the other device's are on the way): the rows that are (first[0], count[0]) go through
 // the big projections, qkv and gate, as a batch of their own; `between` brings in the rest (first[1], count[1]), which then do the same.
 struct GdnSplit { size_t first[2], count[2]; std::function<void()> between; };
+// Where gdn_prefill keeps its input rows' halves in `scratch` (after qkv, gate, beta, alpha and post): a gather that rounds the rows to FP16 as
+// they come may leave them there (qwen_gather_mixed's `halves`), and gdn_prefill takes them as they are (`halves_ready`).
+template<class H>
+__half* gdn_input_halves(float* scratch, size_t steps) {
+    return reinterpret_cast<__half*>(scratch + steps * (H::channels + H::gate + 2 * H::value + H::gate));
+}
 template<class H>
 void gdn_prefill(Device& d, void* const* pointers, const int* kinds, void* conv, void* recurrent, size_t steps,
-                 size_t chunk, const float* mixed, float* branch, float* scratch, const GdnSplit* split = nullptr) {
+                 size_t chunk, const float* mixed, float* branch, float* scratch, const GdnSplit* split = nullptr,
+                 bool halves_ready = false) {
     constexpr size_t W = H::hidden;
     const Matrix qkv_weights = batch_matrix(pointers, kinds, 0, H::channels, W), gate_weights = batch_matrix(pointers, kinds, 1, H::gate, W);
     const Matrix beta_weights = batch_matrix(pointers, kinds, 2, H::value, W), alpha_weights = batch_matrix(pointers, kinds, 3, H::value, W);
@@ -158,6 +165,7 @@ void gdn_prefill(Device& d, void* const* pointers, const int* kinds, void* conv,
     float* alpha = beta + steps * H::value;
     float* post = alpha + steps * H::value;
     auto* half = reinterpret_cast<__half*>(post + steps * H::gate);
+    if (half != gdn_input_halves<H>(scratch, steps)) throw std::runtime_error("gdn_input_halves is not gdn_prefill's layout");
     const bool cast = batch_half(d, steps);
     if (split && cast) {
         // (the same FP16 products over a row range as over the batch, the bits of each row: checked for the ranges the caller gives)
@@ -168,13 +176,13 @@ void gdn_prefill(Device& d, void* const* pointers, const int* kinds, void* conv,
         for (size_t turn = 0; turn < 2; ++turn) {
             if (turn) split->between();
             const size_t first = split->first[turn], count = split->count[turn];
-            batch_cast(d, mixed + first * W, half + first * W, count * W);
+            if (!halves_ready) batch_cast(d, mixed + first * W, half + first * W, count * W);
             batch_project(d, qkv_weights, count, mixed + first * W, half + first * W, qkv + first * H::channels, qkv_kept, turn == 0);
             batch_project(d, gate_weights, count, mixed + first * W, half + first * W, gate + first * H::gate, gate_kept, turn == 0);
         }
     } else {
         if (split) split->between();
-        if (cast) batch_cast(d, mixed, half, steps * W);
+        if (cast && !halves_ready) batch_cast(d, mixed, half, steps * W);
         batch_project(d, qkv_weights, steps, mixed, half, qkv);
         batch_project(d, gate_weights, steps, mixed, half, gate);
     }
@@ -307,9 +315,16 @@ static_assert(batch_floats_fit<Qwen38>() && batch_floats_fit<Qwen4>(), "a batch'
 // after its own chunks (a part's host must not wait inside a layer). From qsa_prompt_from (per_token) there are no marks: a device attends
 // its own chunks in the loop, from the selection it made (and sends its blocks), keeps the other chunks' normalized queries in the place of
 // their attended values, and after the wait attends those from the blocks it received (qsa_prompt_received).
+// Where qsa_prefill keeps its input rows' halves in `scratch` (after qgate, key, value, iq, ik and attended), as gdn_input_halves.
+template<class H>
+__half* qsa_input_halves(float* scratch, size_t steps) {
+    constexpr size_t Q = H::query * 256, K = H::kv * 256;
+    return reinterpret_cast<__half*>(scratch + steps * (2 * Q + 2 * K + 512 + 128 + Q));
+}
 template<class H>
 void qsa_prefill(Device& d, void* const* pointers, const int* kinds, void* kv_state, void* index_state, void* scores,
-                 size_t context, size_t base, size_t steps, const float* mixed, float* branch, float* scratch, int part = -1) {
+                 size_t context, size_t base, size_t steps, const float* mixed, float* branch, float* scratch, int part = -1,
+                 bool halves_ready = false) {
     constexpr size_t Q = H::query * 256, K = H::kv * 256, W = H::hidden;   // a row's attended values (and query rows), its keys, its inputs
     const size_t rows[6] = {2 * Q, K, K, 512, 128, W}, cols[6] = {W, W, W, W, W, Q};
     Matrix matrices[6];
@@ -321,9 +336,10 @@ void qsa_prefill(Device& d, void* const* pointers, const int* kinds, void* kv_st
     float* ik = iq + steps * 512;
     float* attended = ik + steps * 128;
     auto* half = reinterpret_cast<__half*>(attended + steps * Q);
+    if (half != qsa_input_halves<H>(scratch, steps)) throw std::runtime_error("qsa_input_halves is not qsa_prefill's layout");
     float* targets[5] = {qgate, key, value, iq, ik};
     const bool cast = batch_half(d, steps);
-    if (cast) batch_cast(d, mixed, half, steps * W);
+    if (cast && !halves_ready) batch_cast(d, mixed, half, steps * W);
     for (size_t i = 0; i < 5; ++i) batch_project(d, matrices[i], steps, mixed, half, targets[i]);
     phase(d, "qsa_proj_in");
     const size_t pool = context / 4 + 1;
