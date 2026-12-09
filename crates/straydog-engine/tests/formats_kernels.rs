@@ -82,6 +82,8 @@ fn generated_block(kind: u32, random: &mut Random) -> Vec<u8> {
         12 | 13 => { half(&mut block, 0); half(&mut block, 2); }
         14 => half(&mut block, 208),
         39 => block[0] = 118 + (random.next() % 8) as u8,
+        // (NVFP4: four UE4M3 group scales of moderate size)
+        40 => for scale in &mut block[..4] { *scale = 0x30 + (random.next() % 0x30) as u8; },
         29 => {
             let bits = 0x1c00 + (random.next() % 0x1800) as u16;
             for k in 0..4 {
@@ -94,7 +96,7 @@ fn generated_block(kind: u32, random: &mut Random) -> Vec<u8> {
 }
 
 /// The CPU expert engine's formats.
-const CPU_KINDS: [u32; 16] = [6, 8, 10, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 39];
+const CPU_KINDS: [u32; 17] = [6, 8, 10, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 39, 40];
 
 fn load_tables() {
     straydog_engine::gpu::load_iq_tables().unwrap();

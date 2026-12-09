@@ -194,6 +194,13 @@ float e8m0_half(uint8_t e) {
     float value; std::memcpy(&value, &bits, 4);
     return value;
 }
+// NVFP4: doubled E2M1 values; each 16 values' UE4M3 scale is halved to match: (1 + m/8) 2^(e - 8), or m 2^-10 below e = 1
+// (0 and 0x7F, a NaN, read as zero, as the GGUF's reference decoder reads them).
+float ue4m3_half(uint8_t x) {
+    if (x == 0 || x == 0x7F) return 0.0f;
+    const unsigned e = (x >> 3) & 15, m = x & 7;
+    return e ? std::ldexp(1.0f + float(m) / 8.0f, int(e) - 8) : float(m) * 0.0009765625f;
+}
 unsigned iq_signs(unsigned bits) {
     unsigned parity = bits;
     parity ^= parity >> 4; parity ^= parity >> 2; parity ^= parity >> 1;
@@ -392,6 +399,17 @@ void decode_mxfp4(const uint8_t* b, float* out) {
     for (int j = 0; j < 16; ++j) {
         out[j] = float(fp4_values[b[1 + j] & 15]) * scale;
         out[j + 16] = float(fp4_values[b[1 + j] >> 4]) * scale;
+    }
+}
+// NVFP4 (36 bytes, 64 values): four UE4M3 scales, then 32 bytes of E2M1 codes, 8 a group of 16 values: value j of a group the low
+// nibble of its byte j, value j + 8 that byte's high nibble.
+void decode_nvfp4(const uint8_t* b, float* out) {
+    for (int s = 0; s < 4; ++s) {
+        const float scale = ue4m3_half(b[s]);
+        for (int j = 0; j < 8; ++j) {
+            out[16 * s + j] = float(fp4_values[b[4 + 8 * s + j] & 15]) * scale;
+            out[16 * s + j + 8] = float(fp4_values[b[4 + 8 * s + j] >> 4]) * scale;
+        }
     }
 }
 void decode_iq3_s(const uint8_t* b, float* out) {
@@ -608,6 +626,7 @@ CpuFormat cpu_format(int kind) {
         case 19: return {256, 50, decode_iq1_s, decode_iq1_s, SD_ROWS(19), nullptr};
         case 10: return {256, 84, decode_q2_k, decode_q2_k, SD_ROWS(10), nullptr};
         case 39: return {32, 17, decode_mxfp4, decode_mxfp4, SD_ROWS(39), nullptr};
+        case 40: return {64, 36, decode_nvfp4, decode_nvfp4, SD_ROWS(40), nullptr};
         case 6: return {32, 22, decode_q5_0, decode_q5_0, SD_ROWS(6), nullptr};
         // The K-quants (Qwen4's UD-Q4_K_XL experts): the same decoder at every width.
         case 12: return {256, 144, decode_q4_k, decode_q4_k, SD_ROWS(12), SD_KPAIR(12)};

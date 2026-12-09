@@ -17,6 +17,7 @@ pub fn block(kind: u32) -> Option<(usize, usize)> {
         8 => (32, 34),
         20 => (32, 18),
         39 => (32, 17),
+        40 => (64, 36),
         10 => (256, 84),
         11 => (256, 110),
         12 => (256, 144),
@@ -36,7 +37,7 @@ pub fn block(kind: u32) -> Option<(usize, usize)> {
 }
 
 /// Formats the CPU expert engine evaluates (routed experts of a partially resident model).
-pub const CPU_EXPERT_KINDS: [u32; 17] = [6, 8, 10, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 39, 42];
+pub const CPU_EXPERT_KINDS: [u32; 18] = [6, 8, 10, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 39, 40, 42];
 
 /// Packed size of a `rows` x `cols` matrix of whole blocks.
 pub fn matrix_bytes(kind: u32, rows: usize, cols: usize) -> Option<usize> {
@@ -177,6 +178,7 @@ fn decode_blocks(kind: u32, data: &[u8], size: usize, target: &mut [f32]) {
         8 => blocks(data, target, size, q8_0),
         20 => blocks(data, target, size, iq4_nl),
         39 => blocks(data, target, size, mxfp4),
+        40 => blocks(data, target, size, nvfp4),
         10 => blocks(data, target, size, q2_k),
         11 => blocks(data, target, size, q3_k),
         12 => blocks(data, target, size, k_quant_45::<false>),
@@ -249,6 +251,22 @@ fn mxfp4(block: &[u8], out: &mut [f32]) {
     let e = u32::from(block[0]);
     let scale = f32::from_bits(if e < 2 { 0x0020_0000 << e } else { (e - 1) << 23 });
     nibbles(&block[1..17], out, |nibble, _| f32::from(FP4_VALUES[usize::from(nibble)]) * scale);
+}
+
+/// NVFP4: four UE4M3 scales, then 32 bytes of E2M1 codes, 8 a group of 16 values (value j the low nibble of byte j, value j + 8
+/// its high nibble). The doubled values take half each group's scale: (1 + m/8) 2^(e - 8), or m 2^-10 below e = 1; 0 and 0x7F
+/// (a NaN) read as zero and the sign bit is not read, as the GGUF's reference decoder reads them.
+fn nvfp4(block: &[u8], out: &mut [f32]) {
+    for (s, group) in out.chunks_exact_mut(16).enumerate() {
+        let x = block[s];
+        let (e, m) = (i32::from((x >> 3) & 15), f32::from(x & 7));
+        let scale = if x == 0 || x == 0x7F { 0.0 } else if e == 0 { m * 0.000_976_562_5 } else { (1.0 + m / 8.0) * 2f32.powi(e - 8) };
+        for j in 0..8 {
+            let code = block[4 + 8 * s + j];
+            group[j] = f32::from(FP4_VALUES[usize::from(code & 15)]) * scale;
+            group[j + 8] = f32::from(FP4_VALUES[usize::from(code >> 4)]) * scale;
+        }
+    }
 }
 
 /// Q2_K: scales[16] qs[64] d dmin (f16); 16 groups of 16 with a 4-bit scale and minimum each.

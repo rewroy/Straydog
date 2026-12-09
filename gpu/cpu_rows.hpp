@@ -224,6 +224,14 @@ template<> struct Block<39> {   // MXFP4: doubled E2M1 values times 2^(e - 128)
     const uint8_t* codes(unsigned) const { return b + 1; }
     int shift(unsigned c) const { return 4 * int(c); }
 };
+template<> struct Block<40> {   // NVFP4: chunk c is group c of 16, its eight code bytes (low nibbles values 0-7, high 8-15) and its scale
+    static constexpr size_t values = 64, bytes = 36;
+    static constexpr int grid = -7;
+    const uint8_t* b;
+    void load(const uint8_t* block) { b = block; }
+    const uint8_t* codes(unsigned c) const { return b + 4 + 8 * c; }
+    float scale(unsigned c) const { return ue4m3_half(b[c]); }
+};
 
 SD_TARGET("avx512f,avx2,f16c")
 inline __m512 grid16(const GridChunk& k, int width) {
@@ -265,6 +273,14 @@ inline __m512 values16(const Block<kind>& block, unsigned c, const float* table)
         const __m512i bytes = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block.codes(c))));
         const __m512i codes = _mm512_and_si512(_mm512_srli_epi32(bytes, unsigned(block.shift(c))), _mm512_set1_epi32(15));
         return _mm512_mul_ps(_mm512_permutexvar_ps(codes, fp4), _mm512_set1_ps(block.d));
+    } else if constexpr (B::grid == -7) {
+        // (the chunk's eight bytes twice: the first eight lanes take their low nibbles, the last eight their high ones)
+        const __m512 fp4 = _mm512_setr_ps(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+        const __m128i eight = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(block.codes(c)));
+        const __m512i bytes = _mm512_cvtepu8_epi32(_mm_unpacklo_epi64(eight, eight));
+        const __m512i shift = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4, 4);
+        const __m512i codes = _mm512_and_si512(_mm512_srlv_epi32(bytes, shift), _mm512_set1_epi32(15));
+        return _mm512_mul_ps(_mm512_permutexvar_ps(codes, fp4), _mm512_set1_ps(block.scale(c)));
     } else if constexpr (B::grid == -5) {
         const __m512i bytes = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block.codes(c))));
         __m512i codes = _mm512_and_si512(_mm512_srli_epi32(bytes, unsigned(block.shift(c))), _mm512_set1_epi32(15));
@@ -916,6 +932,10 @@ inline Halves values8x2(const Block<kind>& block, unsigned c, const float* table
     } else if constexpr (B::grid == -3) {
         const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block.codes(c)));
         return {nonlinear8(bytes, block.shift(c), block.d, true), nonlinear8(_mm_srli_si128(bytes, 8), block.shift(c), block.d, true)};
+    } else if constexpr (B::grid == -7) {
+        const __m128i bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(block.codes(c)));
+        const float scale = block.scale(c);
+        return {nonlinear8(bytes, 0, scale, true), nonlinear8(bytes, 4, scale, true)};
     } else if constexpr (B::grid == -5) {
         const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block.codes(c)));
         const __m256 scale = _mm256_set1_ps(block.scale(c)), offset = _mm256_set1_ps(block.offset(c));
