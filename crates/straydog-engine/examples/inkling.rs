@@ -50,36 +50,80 @@ fn main() -> Result<(), String> {
     let mut devices = Vec::new();
     let mut uploads = Vec::new();
     let mut info = HashMap::new();
-    // (partial residency: each layer's first `resident` experts of the routed tensors on the device, a prefix of each tensor)
+    // (partial residency: prioritize looped layers (executed `passes` times per token) or global --counts frequency within experts_gib)
     let routed = |name: &str| name.ends_with("ffn_gate_up_exps.weight") || name.ends_with("ffn_down_exps.weight");
     let expert_count = header.metadata.get("inkling2_loop.expert_count").and_then(Metadata::integer).ok_or("no expert count")? as usize;
-    let routed_bytes: u64 = header.tensors.iter().filter(|tensor| routed(&tensor.name)).map(|tensor| tensor.bytes).sum();
-    let resident = experts_gib.map(|gib| ((gib * f64::from(1u32 << 30) / routed_bytes as f64).min(1.0) * expert_count as f64) as usize);
-    // (each layer's experts on the device, in their order there: the most chosen by --counts, else the first ones)
     let layer_count = header.metadata.get("inkling2_loop.block_count").and_then(Metadata::integer).ok_or("no block count")? as usize;
+    let loop_start = header.metadata.get("inkling2_loop.loop.start").and_then(Metadata::integer).unwrap_or(0) as usize;
+    let loop_end = header.metadata.get("inkling2_loop.loop.end").and_then(Metadata::integer).unwrap_or(0) as usize;
+    let loop_passes = header.metadata.get("inkling2_loop.loop.count").and_then(Metadata::integer).unwrap_or(1) as usize;
+    let routed_bytes: u64 = header.tensors.iter().filter(|tensor| routed(&tensor.name)).map(|tensor| tensor.bytes).sum();
+    let layer_of = |name: &str| name.strip_prefix("blk.").and_then(|rest| rest.split('.').next()).and_then(|il| il.parse::<usize>().ok());
+    let mut layer_routed_bytes = vec![0u64; layer_count];
+    for tensor in &header.tensors {
+        if let Some(il) = layer_of(&tensor.name) {
+            if routed(&tensor.name) && il < layer_count {
+                layer_routed_bytes[il] += tensor.bytes;
+            }
+        }
+    }
     let counts: Option<Vec<u32>> = match &counts_in {
         Some(file) => Some(std::fs::read(file).map_err(|exc| exc.to_string())?.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()),
         None => None,
     };
-    let chosen: Vec<Vec<usize>> = (0..layer_count).map(|il| {
-        let mut order: Vec<usize> = (0..expert_count).collect();
+    let partial_mode = experts_gib.is_some();
+    let mut chosen: Vec<Vec<usize>> = vec![Vec::new(); layer_count];
+    let mut placed_bytes: u64 = 0;
+    if let Some(gib) = experts_gib {
+        let budget = (gib * f64::from(1u32 << 30)) as u64;
         if let Some(counts) = &counts {
-            order.sort_by_key(|&e| (std::cmp::Reverse(counts.get(il * expert_count + e).copied().unwrap_or(0)), e));
+            // Global greedy by choice count (counts already accumulates across loop passes, so count == expected CPU bytes saved / VRAM byte)
+            let mut all: Vec<(u32, usize, usize, u64)> = Vec::with_capacity(layer_count * expert_count);
+            for il in 0..layer_count {
+                let per_exp = layer_routed_bytes[il] / expert_count as u64;
+                for e in 0..expert_count {
+                    all.push((counts.get(il * expert_count + e).copied().unwrap_or(0), il, e, per_exp));
+                }
+            }
+            all.sort_by_key(|&(c, il, e, _)| (std::cmp::Reverse(c), !(loop_start..loop_end).contains(&il), il, e));
+            for (_, il, e, per_exp) in all {
+                if placed_bytes + per_exp <= budget {
+                    chosen[il].push(e);
+                    placed_bytes += per_exp;
+                }
+            }
+            for list in &mut chosen { list.sort_unstable(); }
+        } else {
+            // Without counts: fill looped layers (executed `loop_passes` times/tok) completely first, then outer layers whole-layer-first
+            let mut layer_order: Vec<usize> = (0..layer_count).collect();
+            layer_order.sort_by_key(|&il| {
+                let mult = if (loop_start..loop_end).contains(&il) { loop_passes } else { 1 };
+                (std::cmp::Reverse(mult), layer_routed_bytes[il], il)
+            });
+            for il in layer_order {
+                let per_exp = (layer_routed_bytes[il] / expert_count as u64).max(1);
+                let rem = budget.saturating_sub(placed_bytes);
+                let take = ((rem / per_exp) as usize).min(expert_count);
+                chosen[il] = (0..take).collect();
+                placed_bytes += take as u64 * per_exp;
+            }
         }
-        order.truncate(resident.unwrap_or(expert_count));
-        order
-    }).collect();
-    let layer_of = |name: &str| name.strip_prefix("blk.").and_then(|rest| rest.split('.').next()).and_then(|il| il.parse::<usize>().ok());
+    } else {
+        for il in 0..layer_count { chosen[il] = (0..expert_count).collect(); }
+        placed_bytes = routed_bytes;
+    }
+    let layer_is_partial = |il: usize| partial_mode && chosen[il].len() < expert_count;
     for ordinal in 0..gpus {
         let mut gpu = Backend::new(ordinal, (vram * f64::from(1u32 << 30)) as u64)?;
-        // (a batch's dense projections as GEMMs)
+        // (a batch's dense projections as GEMMs, and decode projections on the wide Q8/DP4A kernels)
         gpu.configure_gemm(16, false)?;
+        gpu.wide_q8_decode()?;
         let mut buffers = HashMap::new();
         for tensor in &header.tensors {
             let bytes = &map[tensor.offset as usize..(tensor.offset + tensor.bytes) as usize];
             info.insert(tensor.name.clone(), (tensor.quant_type, tensor.dimensions.clone()));
-            match (resident, layer_of(&tensor.name)) {
-                (Some(_), Some(il)) if routed(&tensor.name) => {
+            match layer_of(&tensor.name) {
+                Some(il) if partial_mode && routed(&tensor.name) && chosen[il].len() < expert_count => {
                     // (the layer's chosen experts, one after another)
                     let per_expert = bytes.len() / expert_count;
                     let packed: Vec<u8> = chosen[il].iter().flat_map(|&e| bytes[e * per_expert..(e + 1) * per_expert].iter().copied()).collect();
@@ -94,9 +138,11 @@ fn main() -> Result<(), String> {
         uploads.push(buffers);
     }
     eprintln!("uploaded {} tensors to {gpus} device(s) in {:.1} s", header.tensors.len(), started.elapsed().as_secs_f64());
-    if let Some(count) = resident {
-        eprintln!("partial residency: {count} of {expert_count} experts a layer on the device ({:.2} of {:.2} GiB)",
-                  routed_bytes as f64 * count as f64 / expert_count as f64 / f64::from(1u32 << 30), routed_bytes as f64 / f64::from(1u32 << 30));
+    if partial_mode {
+        let full_layers = (0..layer_count).filter(|&il| chosen[il].len() == expert_count).count();
+        let part_layers = layer_count - full_layers;
+        eprintln!("partial residency: {full_layers} full + {part_layers} partial layers ({:.2} of {:.2} GiB)",
+                  placed_bytes as f64 / f64::from(1u32 << 30), routed_bytes as f64 / f64::from(1u32 << 30));
     }
     let mapped = |name: &str| -> *const c_void {
         header.tensors.iter().find(|tensor| tensor.name == name).map_or(std::ptr::null(), |tensor| map[tensor.offset as usize..].as_ptr() as *const c_void)
@@ -161,12 +207,11 @@ fn main() -> Result<(), String> {
         layer.down_scale = floats(&t("ffn_down_exps.scale"));
         layer.expert_kind = info.get(&t("ffn_gate_up_exps.weight")).map_or(0, |(kind, _)| *kind as i32);
         layer.down_kind = info.get(&t("ffn_down_exps.weight")).map_or(0, |(kind, _)| *kind as i32);
-        if let Some(count) = resident {
+        if layer_is_partial(il) {
             for (name, host) in [("ffn_gate_up_exps", &mut layer.gate_up_host), ("ffn_down_exps", &mut layer.down_host)] {
                 let tensor = header.tensors.iter().find(|tensor| tensor.name == t(&format!("{name}.weight"))).ok_or("no routed experts")?;
                 let per_expert = tensor.bytes as usize / expert_count;
                 let base = pointer(&t(&format!("{name}.weight"))) as *const u8;
-                let _ = count;
                 let mut table = vec![std::ptr::null::<c_void>(); expert_count];
                 for (slot, &e) in chosen[il].iter().enumerate() {
                     table[e] = base.wrapping_add(slot * per_expert) as *const c_void;

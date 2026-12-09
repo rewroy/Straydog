@@ -289,8 +289,9 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
     for (index, &device) in devices.iter().enumerate() {
         let budget = settings.vram_bytes.get(index).copied().ok_or("no VRAM budget for a device")?;
         let mut gpu = Backend::new(device, budget)?;
-        // (a batch's dense projections as GEMMs)
+        // (a batch's dense projections as GEMMs, and decode projections on the wide Q8/DP4A kernels)
         gpu.configure_gemm(16, false)?;
+        gpu.wide_q8_decode()?;
         let (mut buffers, mut tensors) = (Vec::new(), HashMap::new());
         for tensor in &header.tensors {
             let data = files.tensor(&tensor.name)?;

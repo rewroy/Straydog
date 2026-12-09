@@ -1550,4 +1550,351 @@ int sd_cpu_gather(void* handle, const uint8_t* const* sources, uint8_t* const* t
         return 0;
     } catch (const std::exception& e) { cpu_error = e.what(); return -1; }
 }
+} // extern "C"
+
+// ---- Inkling-2-Mini partial-residency CPU engine: spinning physical-core workers + AVX-512 VNNI NVFP4/Q8_0 ----
+namespace {
+
+struct alignas(64) InkQ8Block {
+    int8_t q[64];
+    int32_t bias[16];
+    float d[4];
+};
+
+#ifdef SD_X86
+SD_TARGET("avx512f,avx512bw,avx512vnni,avx2,f16c")
+inline void ink_quantize_sub16_avx512(const float* src, int8_t* dst, float& scale_out, int32_t& bias_out, int32_t bias_mul) {
+    const __m512 v = _mm512_loadu_ps(src);
+    const float amax = _mm512_reduce_max_ps(_mm512_abs_ps(v));
+    if (amax == 0.0f || !std::isfinite(amax)) {
+        _mm_store_si128(reinterpret_cast<__m128i*>(dst), _mm_setzero_si128());
+        scale_out = 0.0f;
+        bias_out = 0;
+        return;
+    }
+    const float inv = 127.0f / amax;
+    const __m512i q32 = _mm512_min_epi32(_mm512_max_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v, _mm512_set1_ps(inv))),
+                                                          _mm512_set1_epi32(-127)),
+                                         _mm512_set1_epi32(127));
+    _mm_store_si128(reinterpret_cast<__m128i*>(dst), _mm512_cvtepi32_epi8(q32));
+    scale_out = amax / 127.0f;
+    bias_out = bias_mul * _mm512_reduce_add_epi32(q32);
 }
+
+// Quantize `blocks` 64-value blocks of `x` into InkQ8Block.
+// For NVFP4 (nvfp4=true): sub-blocks are stored in [sub0, sub2, sub1, sub3] order to match
+// _mm256_unpacklo/hi_epi64 on the 32 nibble bytes without an extra cross-lane permute in the hot loop.
+SD_TARGET("avx512f,avx512bw,avx512vnni,avx2,f16c")
+void ink_quantize_q8_avx512(const float* x, size_t blocks, InkQ8Block* out, bool nvfp4) {
+    const int32_t bias_mul = nvfp4 ? -12 : -128;
+    const int order[4] = {0, nvfp4 ? 2 : 1, nvfp4 ? 1 : 2, 3};
+    for (size_t b = 0; b < blocks; ++b) {
+        InkQ8Block& dst = out[b];
+        _mm512_store_si512(dst.bias, _mm512_setzero_si512());
+        for (int slot = 0; slot < 4; ++slot) {
+            const int s = order[slot];
+            ink_quantize_sub16_avx512(x + 64 * b + 16 * s, dst.q + 16 * slot, dst.d[slot], dst.bias[4 * slot], bias_mul);
+        }
+    }
+}
+
+// Unpack one 36-byte NVFP4 block's 32 nibble bytes into 64 shifted uint8_t weights (e2m1 + 12) in [sub0, sub2, sub1, sub3] order.
+SD_TARGET("avx512f,avx512bw,avx512vnni,avx2,f16c")
+SD_INLINE __m512i ink_nvfp4_weights_u8(const uint8_t* block, __m512i lut, __m256i mask15) {
+    const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(block + 4));
+    const __m256i lo = _mm256_and_si256(raw, mask15);
+    const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask15);
+    const __m256i p02 = _mm256_unpacklo_epi64(lo, hi);
+    const __m256i p13 = _mm256_unpackhi_epi64(lo, hi);
+    const __m512i nibbles = _mm512_inserti64x4(_mm512_castsi256_si512(p02), p13, 1);
+    return _mm512_shuffle_epi8(lut, nibbles);
+}
+
+SD_TARGET("avx512f,avx512bw,avx512vnni,avx2,f16c")
+SD_INLINE __m512 ink_nvfp4_scales16(const uint8_t* block, __m128 dx, __m512i spread4) {
+    const __m128 sw = _mm_set_ps(ue4m3_half(block[3]), ue4m3_half(block[1]), ue4m3_half(block[2]), ue4m3_half(block[0]));
+    return _mm512_permutexvar_ps(spread4, _mm512_castps128_ps512(_mm_mul_ps(sw, dx)));
+}
+
+template<int N>
+SD_TARGET("avx512f,avx512bw,avx512vnni,avx2,f16c")
+void ink_nvfp4_rows_vnni(const uint8_t* row, size_t stride, const InkQ8Block* q, size_t blocks, float* out, float scale) {
+    const __m512i lut = _mm512_broadcast_i32x4(_mm_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0));
+    const __m256i mask15 = _mm256_set1_epi8(0x0F);
+    const __m512i spread4 = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    __m512 acc0 = _mm512_setzero_ps(), acc1 = acc0, acc2 = acc0, acc3 = acc0;
+    const uint8_t* r0 = row;
+    const uint8_t* r1 = row + stride;
+    const uint8_t* r2 = row + 2 * stride;
+    const uint8_t* r3 = row + 3 * stride;
+    for (size_t b = 0; b < blocks; ++b) {
+        if (b + 2 < blocks) {
+            _mm_prefetch(reinterpret_cast<const char*>(r0 + (b + 2) * 36), _MM_HINT_T0);
+            if constexpr (N > 1) _mm_prefetch(reinterpret_cast<const char*>(r1 + (b + 2) * 36), _MM_HINT_T0);
+            if constexpr (N > 2) _mm_prefetch(reinterpret_cast<const char*>(r2 + (b + 2) * 36), _MM_HINT_T0);
+            if constexpr (N > 3) _mm_prefetch(reinterpret_cast<const char*>(r3 + (b + 2) * 36), _MM_HINT_T0);
+        }
+        const __m512i qx = _mm512_load_si512(q[b].q);
+        const __m512i bias = _mm512_load_si512(q[b].bias);
+        const __m128 dx = _mm_load_ps(q[b].d);
+        {
+            const uint8_t* p = r0 + b * 36;
+            const __m512i w = ink_nvfp4_weights_u8(p, lut, mask15);
+            acc0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, w, qx)), ink_nvfp4_scales16(p, dx, spread4), acc0);
+        }
+        if constexpr (N > 1) {
+            const uint8_t* p = r1 + b * 36;
+            const __m512i w = ink_nvfp4_weights_u8(p, lut, mask15);
+            acc1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, w, qx)), ink_nvfp4_scales16(p, dx, spread4), acc1);
+        }
+        if constexpr (N > 2) {
+            const uint8_t* p = r2 + b * 36;
+            const __m512i w = ink_nvfp4_weights_u8(p, lut, mask15);
+            acc2 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, w, qx)), ink_nvfp4_scales16(p, dx, spread4), acc2);
+        }
+        if constexpr (N > 3) {
+            const uint8_t* p = r3 + b * 36;
+            const __m512i w = ink_nvfp4_weights_u8(p, lut, mask15);
+            acc3 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, w, qx)), ink_nvfp4_scales16(p, dx, spread4), acc3);
+        }
+    }
+    out[0] = _mm512_reduce_add_ps(acc0) * scale;
+    if constexpr (N > 1) out[1] = _mm512_reduce_add_ps(acc1) * scale;
+    if constexpr (N > 2) out[2] = _mm512_reduce_add_ps(acc2) * scale;
+    if constexpr (N > 3) out[3] = _mm512_reduce_add_ps(acc3) * scale;
+}
+
+// Two 34-byte Q8_0 blocks (64 values) per step: signed int8 weights XOR 0x80 -> uint8 [0..255], exact with -128*sum(qx) bias.
+SD_TARGET("avx512f,avx512bw,avx512vnni,avx2,f16c")
+SD_INLINE __m512i ink_q8_0_weights_u8(const uint8_t* pair68, __m512i flip) {
+    const __m256i lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pair68 + 2));
+    const __m256i hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pair68 + 36));
+    return _mm512_xor_si512(_mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1), flip);
+}
+
+SD_TARGET("avx512f,avx512bw,avx512vnni,avx2,f16c")
+SD_INLINE __m512 ink_q8_0_scales16(const uint8_t* pair68, __m128 dx, __m512i spread4) {
+    uint16_t b0, b1;
+    std::memcpy(&b0, pair68, 2);
+    std::memcpy(&b1, pair68 + 34, 2);
+    const float d0 = SD_HALF_TO_FLOAT(b0), d1 = SD_HALF_TO_FLOAT(b1);
+    const __m128 sw = _mm_set_ps(d1, d1, d0, d0);
+    return _mm512_permutexvar_ps(spread4, _mm512_castps128_ps512(_mm_mul_ps(sw, dx)));
+}
+
+template<int N>
+SD_TARGET("avx512f,avx512bw,avx512vnni,avx2,f16c")
+void ink_q8_0_rows_vnni(const uint8_t* row, size_t stride, const InkQ8Block* q, size_t blocks, float* out, float scale) {
+    const __m512i flip = _mm512_set1_epi8(char(0x80));
+    const __m512i spread4 = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    __m512 acc0 = _mm512_setzero_ps(), acc1 = acc0, acc2 = acc0, acc3 = acc0;
+    const uint8_t* r0 = row;
+    const uint8_t* r1 = row + stride;
+    const uint8_t* r2 = row + 2 * stride;
+    const uint8_t* r3 = row + 3 * stride;
+    for (size_t b = 0; b < blocks; ++b) {
+        if (b + 2 < blocks) {
+            _mm_prefetch(reinterpret_cast<const char*>(r0 + (b + 2) * 68), _MM_HINT_T0);
+            if constexpr (N > 1) _mm_prefetch(reinterpret_cast<const char*>(r1 + (b + 2) * 68), _MM_HINT_T0);
+            if constexpr (N > 2) _mm_prefetch(reinterpret_cast<const char*>(r2 + (b + 2) * 68), _MM_HINT_T0);
+            if constexpr (N > 3) _mm_prefetch(reinterpret_cast<const char*>(r3 + (b + 2) * 68), _MM_HINT_T0);
+        }
+        const __m512i qx = _mm512_load_si512(q[b].q);
+        const __m512i bias = _mm512_load_si512(q[b].bias);
+        const __m128 dx = _mm_load_ps(q[b].d);
+        {
+            const uint8_t* p = r0 + b * 68;
+            acc0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, ink_q8_0_weights_u8(p, flip), qx)),
+                                   ink_q8_0_scales16(p, dx, spread4), acc0);
+        }
+        if constexpr (N > 1) {
+            const uint8_t* p = r1 + b * 68;
+            acc1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, ink_q8_0_weights_u8(p, flip), qx)),
+                                   ink_q8_0_scales16(p, dx, spread4), acc1);
+        }
+        if constexpr (N > 2) {
+            const uint8_t* p = r2 + b * 68;
+            acc2 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, ink_q8_0_weights_u8(p, flip), qx)),
+                                   ink_q8_0_scales16(p, dx, spread4), acc2);
+        }
+        if constexpr (N > 3) {
+            const uint8_t* p = r3 + b * 68;
+            acc3 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, ink_q8_0_weights_u8(p, flip), qx)),
+                                   ink_q8_0_scales16(p, dx, spread4), acc3);
+        }
+    }
+    out[0] = _mm512_reduce_add_ps(acc0) * scale;
+    if constexpr (N > 1) out[1] = _mm512_reduce_add_ps(acc1) * scale;
+    if constexpr (N > 2) out[2] = _mm512_reduce_add_ps(acc2) * scale;
+    if constexpr (N > 3) out[3] = _mm512_reduce_add_ps(acc3) * scale;
+}
+
+void ink_run_vnni_rows(int kind, const uint8_t* row, size_t stride, size_t count, const InkQ8Block* q, size_t blocks, float* out, float scale) {
+    size_t r = 0;
+    if (kind == 40) {
+        for (; r + 4 <= count; r += 4) ink_nvfp4_rows_vnni<4>(row + r * stride, stride, q, blocks, out + r, scale);
+        switch (count - r) {
+            case 3: ink_nvfp4_rows_vnni<3>(row + r * stride, stride, q, blocks, out + r, scale); break;
+            case 2: ink_nvfp4_rows_vnni<2>(row + r * stride, stride, q, blocks, out + r, scale); break;
+            case 1: ink_nvfp4_rows_vnni<1>(row + r * stride, stride, q, blocks, out + r, scale); break;
+            default: break;
+        }
+    } else {
+        for (; r + 4 <= count; r += 4) ink_q8_0_rows_vnni<4>(row + r * stride, stride, q, blocks, out + r, scale);
+        switch (count - r) {
+            case 3: ink_q8_0_rows_vnni<3>(row + r * stride, stride, q, blocks, out + r, scale); break;
+            case 2: ink_q8_0_rows_vnni<2>(row + r * stride, stride, q, blocks, out + r, scale); break;
+            case 1: ink_q8_0_rows_vnni<1>(row + r * stride, stride, q, blocks, out + r, scale); break;
+            default: break;
+        }
+    }
+}
+#endif
+
+struct InkCpuEngine {
+    std::unique_ptr<sd_cpu::Workers> workers;
+    bool has_vnni = false;
+    int f32_level = 0;
+    std::vector<float> gate_up;
+    std::vector<float> act;
+    std::vector<InkQ8Block> q_in;
+    std::vector<InkQ8Block> q_act;
+};
+
+} // namespace
+
+extern "C" {
+
+void* sd_ink_cpu_create(uint64_t threads) {
+    try {
+        auto eng = std::make_unique<InkCpuEngine>();
+        size_t count = size_t(threads);
+        if (!count) count = std::max<size_t>(1, std::thread::hardware_concurrency() / 2);
+        eng->workers = std::make_unique<sd_cpu::Workers>(count);
+#ifdef SD_X86
+        eng->has_vnni = cpu_has("avx512") && cpu_has("avx512vnni") && cpu_has("avx2");
+        eng->f32_level = cpu_has("avx512") ? 2 : cpu_has("avx2") ? 1 : 0;
+#endif
+        return eng.release();
+    } catch (const std::exception& e) { cpu_error = e.what(); return nullptr; }
+}
+
+void sd_ink_cpu_destroy(void* handle) {
+    delete static_cast<InkCpuEngine*>(handle);
+}
+
+int sd_ink_cpu_layer(void* handle, int up_kind, int down_kind, const uint8_t* gate_up_host, const uint8_t* down_host,
+                     const float* gate_up_scale, const float* down_scale, uint64_t hidden, uint64_t ffn,
+                     uint64_t up_row_bytes, uint64_t down_row_bytes, float situ_beta, float situ_linear_beta,
+                     uint32_t count, const int32_t* ids, const int32_t* slots, const float* x_in, float* out_base,
+                     int down_scaled) {
+    try {
+        if (!count) return 0;
+        auto& eng = *static_cast<InkCpuEngine*>(handle);
+        const size_t H = size_t(hidden), F = size_t(ffn);
+        if (eng.gate_up.size() < size_t(count) * 2 * F) eng.gate_up.resize(size_t(count) * 2 * F);
+        if (eng.act.size() < size_t(count) * F) eng.act.resize(size_t(count) * F);
+
+        const bool up_vnni = eng.has_vnni && (up_kind == 40 || up_kind == 8) && (H % 64 == 0);
+        const bool down_vnni = eng.has_vnni && (down_kind == 40 || down_kind == 8) && (F % 64 == 0);
+        const size_t h_blocks = H / 64, f_blocks = F / 64;
+
+#ifdef SD_X86
+        if (up_vnni) {
+            if (eng.q_in.size() < h_blocks) eng.q_in.resize(h_blocks);
+            ink_quantize_q8_avx512(x_in, h_blocks, eng.q_in.data(), up_kind == 40);
+        }
+        if (down_vnni) {
+            if (eng.q_act.size() < size_t(count) * f_blocks) eng.q_act.resize(size_t(count) * f_blocks);
+        }
+#endif
+        constexpr size_t chunk = 64;
+        const size_t up_chunks = (2 * F + chunk - 1) / chunk;
+        const size_t down_chunks = (H + chunk - 1) / chunk;
+
+        // 1. Gate + Up projections across all missing experts
+        eng.workers->run_blocks(size_t(count) * up_chunks, 1, [&](size_t first_job, size_t last_job) {
+            for (size_t job = first_job; job < last_job; ++job) {
+                const size_t i = job / up_chunks, first = (job % up_chunks) * chunk;
+                const size_t rows = std::min(chunk, 2 * F - first);
+                const uint8_t* w = gate_up_host + (size_t(ids[i]) * 2 * F + first) * size_t(up_row_bytes);
+                float* dst = eng.gate_up.data() + i * 2 * F + first;
+#ifdef SD_X86
+                if (up_vnni) {
+                    const float up_s = gate_up_scale ? gate_up_scale[ids[i]] : 1.0f;
+                    ink_run_vnni_rows(up_kind, w, size_t(up_row_bytes), rows, eng.q_in.data(), h_blocks, dst, up_s);
+                    continue;
+                }
+#endif
+                if (sd_cpu_rows(up_kind, eng.f32_level, w, up_row_bytes, uint32_t(rows), x_in, hidden, dst) != 0)
+                    throw std::runtime_error(cpu_error);
+                if (gate_up_scale) {
+                    const float up_s = gate_up_scale[ids[i]];
+                    for (size_t r = 0; r < rows; ++r) dst[r] *= up_s;
+                }
+            }
+        });
+
+        // 2. Parallel SITU activation + optional Q8 quantization of act[i] per missing expert
+        eng.workers->run_blocks(size_t(count), 1, [&](size_t first_i, size_t last_i) {
+            for (size_t i = first_i; i < last_i; ++i) {
+                const float* g_row = eng.gate_up.data() + i * 2 * F;
+                const float* u_row = g_row + F;
+                float* a_row = eng.act.data() + i * F;
+                for (size_t c = 0; c < F; ++c) {
+                    const float g = g_row[c], u = u_row[c];
+                    const float a = situ_beta * std::tanh(g / situ_beta) / (1.0f + std::exp(-g));
+                    a_row[c] = a * (situ_linear_beta > 0.0f ? situ_linear_beta * std::tanh(u / situ_linear_beta) : u);
+                }
+#ifdef SD_X86
+                if (down_vnni) ink_quantize_q8_avx512(a_row, f_blocks, eng.q_act.data() + i * f_blocks, down_kind == 40);
+#endif
+            }
+        });
+
+        // 3. Down projections + fused down_scale across all missing experts
+        eng.workers->run_blocks(size_t(count) * down_chunks, 1, [&](size_t first_job, size_t last_job) {
+            for (size_t job = first_job; job < last_job; ++job) {
+                const size_t i = job / down_chunks, first = (job % down_chunks) * chunk;
+                const size_t rows = std::min(chunk, H - first);
+                const uint8_t* w = down_host + (size_t(ids[i]) * H + first) * size_t(down_row_bytes);
+                float* dst = out_base + size_t(slots[i]) * H + first;
+                const float ds = (down_scaled && down_scale) ? down_scale[ids[i]] : 1.0f;
+#ifdef SD_X86
+                if (down_vnni) {
+                    ink_run_vnni_rows(down_kind, w, size_t(down_row_bytes), rows, eng.q_act.data() + i * f_blocks, f_blocks, dst, ds);
+                    continue;
+                }
+#endif
+                if (sd_cpu_rows(down_kind, eng.f32_level, w, down_row_bytes, uint32_t(rows), eng.act.data() + i * F, ffn, dst) != 0)
+                    throw std::runtime_error(cpu_error);
+                if (ds != 1.0f) for (size_t r = 0; r < rows; ++r) dst[r] *= ds;
+            }
+        });
+        return 0;
+    } catch (const std::exception& e) { cpu_error = e.what(); return -1; }
+}
+
+// Parallel host-to-pinned copy of `count` ranges using the InkCpuEngine's worker pool (for partial-residency prefill staging).
+int sd_ink_cpu_copy(void* handle, const uint8_t* const* sources, uint8_t* const* targets, const uint64_t* bytes, uint32_t count) {
+    try {
+        if (!count) return 0;
+        auto& eng = *static_cast<InkCpuEngine*>(handle);
+        uint64_t total = 0;
+        for (uint32_t i = 0; i < count; ++i) total += bytes[i];
+        if (!total) return 0;
+        constexpr uint64_t unit = 64 * 1024;
+        eng.workers->run_blocks(size_t((total + unit - 1) / unit), 4, [&](size_t first_unit, size_t last_unit) {
+            const uint64_t first = first_unit * unit, last = std::min(total, uint64_t(last_unit) * unit);
+            uint64_t offset = 0;
+            for (uint32_t i = 0; i < count && offset < last; offset += bytes[i], ++i) {
+                const uint64_t begin = std::max(first, offset), end = std::min(last, offset + bytes[i]);
+                if (begin >= end) continue;
+                std::memcpy(targets[i] + (begin - offset), sources[i] + (begin - offset), size_t(end - begin));
+            }
+        });
+        return 0;
+    } catch (const std::exception& e) { cpu_error = e.what(); return -1; }
+}
+
+} // extern "C"

@@ -14,6 +14,17 @@
 #include <mutex>
 #include <thread>
 
+extern "C" {
+void* sd_ink_cpu_create(uint64_t threads);
+void sd_ink_cpu_destroy(void* handle);
+int sd_ink_cpu_layer(void* handle, int up_kind, int down_kind, const uint8_t* gate_up_host, const uint8_t* down_host,
+                     const float* gate_up_scale, const float* down_scale, uint64_t hidden, uint64_t ffn,
+                     uint64_t up_row_bytes, uint64_t down_row_bytes, float situ_beta, float situ_linear_beta,
+                     uint32_t count, const int32_t* ids, const int32_t* slots, const float* x_in, float* out_base,
+                     int down_scaled);
+int sd_ink_cpu_copy(void* handle, const uint8_t* const* sources, uint8_t* const* targets, const uint64_t* bytes, uint32_t count);
+}
+
 namespace sdgpu {
 
 // ---- NVFP4 (GGML type 40): 64 values a block, a UE4M3 scale to every 16, doubled E2M1 values ----
@@ -122,15 +133,14 @@ struct InkEngine {
     uint32_t* route_done = nullptr;   // (the decode router's count of finished blocks)
     size_t sent_pool = 0;   // (how many pool buffers this part's passes take)
     bool peer_direct = false;   // (this device writes its pair's memory: peer access on)
-    // (partial residency: the CPU's threads, a side stream and its events for a decode pass's host node, its pinned exchange (the
+    // (partial residency: the CPU's worker pool, a side stream and its events for a decode pass's host node, its pinned exchange (the
     // pass's expert ids and input, the CPU's rows), the device's copy of those rows and their pairs, and each layer slot's task)
-    std::shared_ptr<InkCpu> cpu;
+    void* cpu = nullptr;
     hipStream_t side = nullptr;
     hipEvent_t fork = nullptr, joined = nullptr;
     int32_t* x_ids = nullptr; float *x_in = nullptr, *x_out = nullptr;
     float* cpu_rows = nullptr; int32_t* cpu_pairs = nullptr;
     std::vector<std::unique_ptr<InkHostTask>> tasks;
-    int cpu_level = 2;
     std::string cpu_failure;   // (a decode pass's host node's failure, thrown after the pass)
     uint32_t* counts = nullptr;   // (each layer's experts' choices since the engine was made: layers x experts, sd_ink_counts)
     // (partial residency, a prompt pass: the staging of a layer's chosen experts not on the device, and the pass's tables pointing there)
@@ -141,13 +151,16 @@ struct InkEngine {
         if (sent) cleanup(hipEventDestroy(sent));
         if (side) {
             cleanup(hipStreamSynchronize(side));
-            cpu.reset();
+            if (cpu) { sd_ink_cpu_destroy(cpu); cpu = nullptr; }
             cleanup(hipStreamDestroy(side));
             cleanup(hipEventDestroy(fork));
             cleanup(hipEventDestroy(joined));
             cleanup(hipHostFree(x_ids));
             cleanup(hipHostFree(x_in));
             cleanup(hipHostFree(x_out));
+        } else if (cpu) {
+            sd_ink_cpu_destroy(cpu);
+            cpu = nullptr;
         }
     }
 };
@@ -202,33 +215,93 @@ __global__ void ink_rms_norm(const float* input, size_t width, size_t in_stride,
     const float* in = input + row * in_stride + segment * width;
     float* out = output + row * out_stride + segment * width;
     float sum = 0.0f;
+    if ((width & 3) == 0 && (reinterpret_cast<uintptr_t>(in) & 15) == 0 && (reinterpret_cast<uintptr_t>(out) & 15) == 0 &&
+        (!weight || (reinterpret_cast<uintptr_t>(weight) & 15) == 0)) {
+        const size_t n4 = width >> 2;
+        const float4* in4 = reinterpret_cast<const float4*>(in);
+        float4* out4 = reinterpret_cast<float4*>(out);
+        for (size_t c = threadIdx.x; c < n4; c += blockDim.x) {
+            const float4 v = in4[c];
+            sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+        const float scale = rsqrtf(ink_block_sum(sum, shared) / float(width) + eps);
+        if (weight) {
+            const float4* w4 = reinterpret_cast<const float4*>(weight);
+            for (size_t c = threadIdx.x; c < n4; c += blockDim.x) {
+                const float4 v = in4[c], w = w4[c];
+                out4[c] = make_float4(v.x * scale * w.x, v.y * scale * w.y, v.z * scale * w.z, v.w * scale * w.w);
+            }
+        } else {
+            for (size_t c = threadIdx.x; c < n4; c += blockDim.x) {
+                const float4 v = in4[c];
+                out4[c] = make_float4(v.x * scale, v.y * scale, v.z * scale, v.w * scale);
+            }
+        }
+        return;
+    }
     for (size_t c = threadIdx.x; c < width; c += blockDim.x) sum += in[c] * in[c];
     const float scale = rsqrtf(ink_block_sum(sum, shared) / float(width) + eps);
     for (size_t c = threadIdx.x; c < width; c += blockDim.x) out[c] = in[c] * scale * (weight ? weight[c] : 1.0f);
 }
 // Up to three RMS norms of `rows` rows in one launch (a block a row of one of them): in[j] rows of in_stride, weight[j], out[j] rows of
-// `width`. ink_rms_norm's sums.
+// `width`. ink_rms_norm's sums. Constant-index switch getters keep InkNorms in constant memory (zero stack spill).
 struct InkNorms { const float* in[3]; const float* weight[3]; float* out[3]; };
+__device__ __forceinline__ const float* ink_norm_in(const InkNorms& n, size_t j) { return j == 0 ? n.in[0] : j == 1 ? n.in[1] : n.in[2]; }
+__device__ __forceinline__ const float* ink_norm_weight(const InkNorms& n, size_t j) { return j == 0 ? n.weight[0] : j == 1 ? n.weight[1] : n.weight[2]; }
+__device__ __forceinline__ float* ink_norm_out(const InkNorms& n, size_t j) { return j == 0 ? n.out[0] : j == 1 ? n.out[1] : n.out[2]; }
 __global__ void ink_rms_norm_many(InkNorms n, size_t rows, size_t width, size_t in_stride, float eps) {
     __shared__ float shared[32];
     const size_t j = blockIdx.x / rows, row = blockIdx.x % rows;
-    const float* in = n.in[j] + row * in_stride;
-    float* out = n.out[j] + row * width;
+    const float* in = ink_norm_in(n, j) + row * in_stride;
+    const float* weight = ink_norm_weight(n, j);
+    float* out = ink_norm_out(n, j) + row * width;
     float sum = 0.0f;
+    if ((width & 3) == 0 && (reinterpret_cast<uintptr_t>(in) & 15) == 0 && (reinterpret_cast<uintptr_t>(out) & 15) == 0 &&
+        (!weight || (reinterpret_cast<uintptr_t>(weight) & 15) == 0)) {
+        const size_t n4 = width >> 2;
+        const float4* in4 = reinterpret_cast<const float4*>(in);
+        float4* out4 = reinterpret_cast<float4*>(out);
+        for (size_t c = threadIdx.x; c < n4; c += blockDim.x) {
+            const float4 v = in4[c];
+            sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+        const float scale = rsqrtf(ink_block_sum(sum, shared) / float(width) + eps);
+        if (weight) {
+            const float4* w4 = reinterpret_cast<const float4*>(weight);
+            for (size_t c = threadIdx.x; c < n4; c += blockDim.x) {
+                const float4 v = in4[c], w = w4[c];
+                out4[c] = make_float4(v.x * scale * w.x, v.y * scale * w.y, v.z * scale * w.z, v.w * scale * w.w);
+            }
+        } else {
+            for (size_t c = threadIdx.x; c < n4; c += blockDim.x) {
+                const float4 v = in4[c];
+                out4[c] = make_float4(v.x * scale, v.y * scale, v.z * scale, v.w * scale);
+            }
+        }
+        return;
+    }
     for (size_t c = threadIdx.x; c < width; c += blockDim.x) sum += in[c] * in[c];
     const float scale = rsqrtf(ink_block_sum(sum, shared) / float(width) + eps);
-    for (size_t c = threadIdx.x; c < width; c += blockDim.x) out[c] = in[c] * scale * (n.weight[j] ? n.weight[j][c] : 1.0f);
+    for (size_t c = threadIdx.x; c < width; c += blockDim.x) out[c] = in[c] * scale * (weight ? weight[c] : 1.0f);
 }
 // Attention over the depth: the earlier block outputs and the current row, each RMS-normed, mixed by the
 // softmax of each query's dot with them over sqrt(hidden); out[row][q] for each of `queries`.
 struct InkBlocks { const float* p[15]; };
+__device__ __forceinline__ const float* ink_block_ptr(const InkBlocks& b, size_t s) {
+    switch (s) {
+        case 0: return b.p[0]; case 1: return b.p[1]; case 2: return b.p[2]; case 3: return b.p[3];
+        case 4: return b.p[4]; case 5: return b.p[5]; case 6: return b.p[6]; case 7: return b.p[7];
+        case 8: return b.p[8]; case 9: return b.p[9]; case 10: return b.p[10]; case 11: return b.p[11];
+        case 12: return b.p[12]; case 13: return b.p[13]; default: return b.p[14];
+    }
+}
 // The mix's scores in two steps: for each (row, query, state) its RMS scale and its scaled dot with the query (a block each,
 // scores[(row * queries + query) * 16 + state] = (scale, score)), then each output channel from them (blocks across the channels).
 __global__ void ink_mix_scores(InkBlocks blocks, size_t count, const float* cur, const float* query, size_t queries, size_t hidden,
                                float* scores) {
     __shared__ float shared[32];
     const size_t states = count + 1, s = blockIdx.x % states, rq = blockIdx.x / states, row = rq / queries, qi = rq % queries;
-    const float* x = (s < count ? blocks.p[s] : cur) + row * hidden;
+    const float* x = (s < count ? ink_block_ptr(blocks, s) : cur) + row * hidden;
     const float* qv = query + qi * hidden;
     float sum = 0.0f, dot = 0.0f;
     for (size_t c = threadIdx.x; c < hidden; c += blockDim.x) { sum += x[c] * x[c]; dot += qv[c] * x[c]; }
@@ -251,64 +324,152 @@ __global__ void ink_mix_out(InkBlocks blocks, size_t count, const float* cur, si
     if (c >= hidden) return;
     float value = 0.0f;
     for (size_t s = 0; s < states; ++s)
-        value += expf(sc[s * 2 + 1] - m) / denominator * ((s < count ? blocks.p[s] : cur) + row * hidden)[c] * sc[s * 2];
+        value += expf(sc[s * 2 + 1] - m) / denominator * ((s < count ? ink_block_ptr(blocks, s) : cur) + row * hidden)[c] * sc[s * 2];
     out[rq * hidden + c] = value;
 }
-// A decode row's depth mix and the RMS norm after it, one launch: a block per 256 of hidden and per query, each block reckoning every
-// state's scale and score itself (a wave a state) and, for the norm, the whole mixed row's sum of squares; out[q] = the mixed row
-// normed by weight[q] (or the mixed row where weight[q] is null and `normed` false). The sums of ink_mix_scores, ink_mix_out and
-// ink_rms_norm, a row at a time.
+// A decode row's depth mix and the RMS norm after it, one launch: one block per query (when gridDim.x == 1 and hidden <= 4096,
+// each thread holds up to 4 float4s so every state is read once without redundant blocks or stack spills).
 struct InkMixOut { float* out[4]; const float* weight[4]; };
+__device__ __forceinline__ float* ink_mix_out_ptr(const InkMixOut& o, size_t q) { return q == 0 ? o.out[0] : q == 1 ? o.out[1] : q == 2 ? o.out[2] : o.out[3]; }
+__device__ __forceinline__ const float* ink_mix_w_ptr(const InkMixOut& o, size_t q) { return q == 0 ? o.weight[0] : q == 1 ? o.weight[1] : q == 2 ? o.weight[2] : o.weight[3]; }
 __global__ void __launch_bounds__(256) ink_mix_one(InkBlocks blocks, size_t count, const float* cur, const float* query, size_t hidden,
                                                    InkMixOut o, bool normed, float eps) {
-    __shared__ float scale[16], score[16], shared[32];
-    __shared__ float partial[8][32];
-    const size_t qi = blockIdx.y, states = count + 1, wave = threadIdx.x / 32, lane = threadIdx.x % 32;
-    auto state = [&](size_t s) { return s < count ? blocks.p[s] : cur; };
+    __shared__ float scale[16], score[16], share[16], shared[32];
+    __shared__ float part[8][8];
+    const size_t qi = blockIdx.y, states = count + 1, wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const float* qv = query + qi * hidden;
-    // (every state at once: a thread's channels of each state, their loads independent, then a block sum of the 2 x 16 partials)
-    float sums[16], dots[16];
-    #pragma unroll
-    for (int s = 0; s < 16; ++s) { sums[s] = 0.0f; dots[s] = 0.0f; }
-    for (size_t c = threadIdx.x; c < hidden; c += blockDim.x) {
-        const float qc = qv[c];
+    const float inv_h = 1.0f / float(hidden), inv_sqrt_h = rsqrtf(float(hidden));
+    if (gridDim.x == 1 && (hidden & 3) == 0 && hidden <= 4096) {
+        const size_t n4 = hidden >> 2;
+        const float4* q4 = reinterpret_cast<const float4*>(qv);
+        float4 qreg[4];
         #pragma unroll
-        for (int s = 0; s < 16; ++s) {
-            if (size_t(s) >= states) break;
-            const float x = state(s)[c];
-            sums[s] += x * x;
-            dots[s] += qc * x;
+        for (int i = 0; i < 4; ++i) {
+            const size_t idx = threadIdx.x + size_t(i) * 256;
+            qreg[i] = idx < n4 ? q4[idx] : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        // Process 4 states per barrier (3 barriers for 12 states instead of 52)
+        for (size_t s0 = 0; s0 < states; s0 += 4) {
+            float ss[4] = {0.f, 0.f, 0.f, 0.f}, dd[4] = {0.f, 0.f, 0.f, 0.f};
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const size_t s = s0 + k;
+                if (s >= states) break;
+                const float4* x4 = reinterpret_cast<const float4*>(s < count ? ink_block_ptr(blocks, s) : cur);
+                float sm = 0.0f, dt = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const size_t idx = threadIdx.x + size_t(i) * 256;
+                    if (idx < n4) {
+                        const float4 x = x4[idx];
+                        sm += x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
+                        dt += qreg[i].x * x.x + qreg[i].y * x.y + qreg[i].z * x.z + qreg[i].w * x.w;
+                    }
+                }
+                #pragma unroll
+                for (int off = 16; off; off >>= 1) { sm += __shfl_xor(sm, off, 32); dt += __shfl_xor(dt, off, 32); }
+                ss[k] = sm; dd[k] = dt;
+            }
+            if (lane == 0) {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) { part[wave][2 * k] = ss[k]; part[wave][2 * k + 1] = dd[k]; }
+            }
+            __syncthreads();
+            if (threadIdx.x < 4) {
+                const size_t k = threadIdx.x, s = s0 + k;
+                if (s < states) {
+                    float total_sum = 0.0f, total_dot = 0.0f;
+                    #pragma unroll
+                    for (int w = 0; w < 8; ++w) { total_sum += part[w][2 * k]; total_dot += part[w][2 * k + 1]; }
+                    const float sc = rsqrtf(total_sum * inv_h + 1e-6f);
+                    scale[s] = sc;
+                    score[s] = total_dot * sc * inv_sqrt_h;
+                }
+            }
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) {
+            float m = -INFINITY;
+            for (size_t s = 0; s < states; ++s) m = fmaxf(m, score[s]);
+            float denominator = 0.0f;
+            for (size_t s = 0; s < states; ++s) denominator += expf(score[s] - m);
+            for (size_t s = 0; s < states; ++s) share[s] = (expf(score[s] - m) / denominator) * scale[s];
+        }
+        __syncthreads();
+        float4 own[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) own[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+        for (size_t s = 0; s < states; ++s) {
+            const float ws = share[s];
+            const float4* x4 = reinterpret_cast<const float4*>(s < count ? ink_block_ptr(blocks, s) : cur);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const size_t idx = threadIdx.x + size_t(i) * 256;
+                if (idx < n4) {
+                    const float4 x = x4[idx];
+                    own[i].x = fmaf(ws, x.x, own[i].x);
+                    own[i].y = fmaf(ws, x.y, own[i].y);
+                    own[i].z = fmaf(ws, x.z, own[i].z);
+                    own[i].w = fmaf(ws, x.w, own[i].w);
+                }
+            }
+        }
+        float factor = 1.0f;
+        if (normed) {
+            float sq = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const size_t idx = threadIdx.x + size_t(i) * 256;
+                if (idx < n4) sq += own[i].x * own[i].x + own[i].y * own[i].y + own[i].z * own[i].z + own[i].w * own[i].w;
+            }
+            factor = rsqrtf(ink_block_sum(sq, shared) * inv_h + eps);
+        }
+        float4* out4 = reinterpret_cast<float4*>(ink_mix_out_ptr(o, qi));
+        const float* w = normed ? ink_mix_w_ptr(o, qi) : nullptr;
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const size_t idx = threadIdx.x + size_t(i) * 256;
+            if (idx < n4) {
+                if (w4) {
+                    const float4 wt = w4[idx];
+                    out4[idx] = make_float4(own[i].x * factor * wt.x, own[i].y * factor * wt.y, own[i].z * factor * wt.z, own[i].w * factor * wt.w);
+                } else {
+                    out4[idx] = make_float4(own[i].x * factor, own[i].y * factor, own[i].z * factor, own[i].w * factor);
+                }
+            }
+        }
+        return;
+    }
+    // Generic fallback for hidden > 4096 or unaligned hidden
+    for (size_t s = 0; s < states; ++s) {
+        const float* xp = s < count ? ink_block_ptr(blocks, s) : cur;
+        float sum = 0.0f, dot = 0.0f;
+        for (size_t c = threadIdx.x; c < hidden; c += blockDim.x) {
+            const float x = xp[c];
+            sum += x * x;
+            dot += qv[c] * x;
+        }
+        const float total_sum = ink_block_sum(sum, shared);
+        const float total_dot = ink_block_sum(dot, shared);
+        if (threadIdx.x == 0) {
+            const float sc = rsqrtf(total_sum * inv_h + 1e-6f);
+            scale[s] = sc;
+            score[s] = total_dot * sc * inv_sqrt_h;
         }
     }
-    #pragma unroll
-    for (int s = 0; s < 16; ++s) {
-        if (size_t(s) >= states) break;
-        float a = sums[s], b = dots[s];
-        for (int off = 16; off; off >>= 1) { a += __shfl_xor(a, off, 32); b += __shfl_xor(b, off, 32); }
-        if (lane == 0) { partial[wave][2 * s] = a; partial[wave][2 * s + 1] = b; }
-    }
     __syncthreads();
-    if (threadIdx.x < states) {
-        const size_t s = threadIdx.x;
-        float sum = 0.0f, dot = 0.0f;
-        for (size_t w = 0; w < blockDim.x / 32; ++w) { sum += partial[w][2 * s]; dot += partial[w][2 * s + 1]; }
-        scale[s] = rsqrtf(sum / float(hidden) + 1e-6f);
-        score[s] = dot * scale[s] * rsqrtf(float(hidden));
-    }
-    __syncthreads();
-    // (each state's weight once: its softmax share times its scale, the sums' factors as ink_mix_out's)
-    __shared__ float share[16];
     if (threadIdx.x == 0) {
         float m = -INFINITY;
         for (size_t s = 0; s < states; ++s) m = fmaxf(m, score[s]);
         float denominator = 0.0f;
         for (size_t s = 0; s < states; ++s) denominator += expf(score[s] - m);
-        for (size_t s = 0; s < states; ++s) share[s] = expf(score[s] - m) / denominator;
+        for (size_t s = 0; s < states; ++s) share[s] = (expf(score[s] - m) / denominator) * scale[s];
     }
     __syncthreads();
     auto mixed = [&](size_t c) {
         float value = 0.0f;
-        for (size_t s = 0; s < states; ++s) value += share[s] * state(s)[c] * scale[s];
+        for (size_t s = 0; s < states; ++s) value += share[s] * (s < count ? ink_block_ptr(blocks, s) : cur)[c];
         return value;
     };
     const size_t c = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -320,13 +481,13 @@ __global__ void __launch_bounds__(256) ink_mix_one(InkBlocks blocks, size_t coun
             sum += v * v;
             if (at == c) own = v;
         }
-        factor = rsqrtf(ink_block_sum(sum, shared) / float(hidden) + eps);
+        factor = rsqrtf(ink_block_sum(sum, shared) * inv_h + eps);
     } else if (c < hidden) {
         own = mixed(c);
     }
     if (c >= hidden) return;
-    const float* w = o.weight[qi];
-    o.out[qi][c] = own * factor * (normed && w ? w[c] : 1.0f);
+    const float* w = ink_mix_w_ptr(o, qi);
+    ink_mix_out_ptr(o, qi)[c] = own * factor * (normed && w ? w[c] : 1.0f);
 }
 // Scale each segment (a head's row of `width`) by scale[head][width] if given, then down to an L2 norm of at most `threshold`,
 // then by taus[row] if given.
@@ -571,37 +732,55 @@ __global__ void __launch_bounds__(128) ink_attention_split(const float* q, const
     __syncthreads();
     const float inv = rsqrtf(float(D));
     for (uint32_t chunk = split; chunk * C < keys; chunk += uint32_t(splits)) {
-        // (the chunk's first key's place in the ring, then each key's by one subtraction at most)
+        // (the chunk's first key's place in the ring; 8 lanes cooperate on each key so cache_k loads are 100% coalesced)
         uint32_t base = first_place + (chunk * C) % cap;
         if (base >= cap) base -= cap;
-        const uint32_t j = chunk * C + t;
-        float logit[G];
-        #pragma unroll
-        for (int g = 0; g < G; ++g) logit[g] = -INFINITY;
-        if (j < keys) {
-            uint32_t place = base + t;
-            while (place >= cap) place -= cap;
-            const ink_half* kv = cache_k + size_t(place) * stride + kvh * D;
+        const uint32_t count = min(C, keys - chunk * C);
+        const uint32_t key_group = t >> 3, sub = t & 7;
+        for (uint32_t step = 0; step < count; step += 16) {
+            const uint32_t local_k = step + key_group;
+            const bool active = local_k < count;
             float dot[G];
             #pragma unroll
             for (int g = 0; g < G; ++g) dot[g] = 0.0f;
-            #pragma unroll 4
-            for (uint32_t c = 0; c < D; c += 8) {
-                float k8[8];
-                ink_load8(kv + c, k8);
+            float rb0 = 0.0f, rb1 = 0.0f;
+            if (active) {
+                uint32_t place = base + local_k;
+                while (place >= cap) place -= cap;
+                const ink_half* kv = cache_k + size_t(place) * stride + kvh * D;
+                float k_lo[8], k_hi[8];
+                ink_load8(kv + sub * 8, k_lo);
+                ink_load8(kv + 64 + sub * 8, k_hi);
                 #pragma unroll
-                for (int e = 0; e < 8; ++e)
+                for (int e = 0; e < 8; ++e) {
                     #pragma unroll
-                    for (int g = 0; g < G; ++g) dot[g] += qs[g][c + e] * k8[e];
+                    for (int g = 0; g < G; ++g)
+                        dot[g] = fmaf(qs[g][sub * 8 + e], k_lo[e], fmaf(qs[g][64 + sub * 8 + e], k_hi[e], dot[g]));
+                }
+                const uint32_t j_cur = chunk * C + local_k;
+                const uint32_t distance = uint32_t(pos - (first + j_cur));
+                if (distance < extent) {
+                    const uint32_t r0 = sub * 2, r1 = r0 + 1;
+                    if (r0 < nrel) rb0 = rel_bias[distance * nrel + r0];
+                    if (r1 < nrel) rb1 = rel_bias[distance * nrel + r1];
+                }
             }
-            const uint32_t distance = uint32_t(pos - (first + j));
             #pragma unroll
             for (int g = 0; g < G; ++g) {
-                float bias = 0.0f;
-                if (distance < extent) for (uint32_t i = 0; i < nrel; ++i) bias += rs[g][i] * rel_bias[distance * nrel + i];
-                logit[g] = dot[g] * inv + bias - sink[g];
+                float dsum = dot[g];
+                float bsum = rs[g][sub * 2] * rb0 + rs[g][sub * 2 + 1] * rb1;
+                #pragma unroll
+                for (int off = 4; off; off >>= 1) {
+                    dsum += __shfl_xor(dsum, off, 32);
+                    bsum += __shfl_xor(bsum, off, 32);
+                }
+                if (active && sub == 0) probs[g][local_k] = dsum * inv + bsum - sink[g];
             }
         }
+        __syncthreads();
+        float logit[G];
+        #pragma unroll
+        for (int g = 0; g < G; ++g) logit[g] = t < count ? probs[g][t] : -INFINITY;
         #pragma unroll
         for (int g = 0; g < G; ++g) {
             float v = logit[g];
@@ -626,7 +805,6 @@ __global__ void __launch_bounds__(128) ink_attention_split(const float* q, const
             if (lane == 0) reduce[wave][g] = v;
         }
         __syncthreads();
-        const uint32_t count = min(C, keys - chunk * C);
         #pragma unroll
         for (int g = 0; g < G; ++g) {
             run_sum[g] = run_sum[g] * correction[g] + reduce[0][g] + reduce[1][g] + reduce[2][g] + reduce[3][g];
@@ -994,23 +1172,23 @@ __global__ void __launch_bounds__(128) ink_attention_mma(const float* q, const f
 // (one block of 256 threads a row, a thread an expert; each round the highest score, the lowest index among equals)
 __device__ __forceinline__ void ink_route_row(const volatile float* l, const float* bias, size_t experts, size_t used, float scale,
                                               int32_t* selected, float* weights) {
-    // (each expert's rank: the experts scoring higher, or as high with a lower index; the first `used` ranks are the choice, in the
-    // order the highest-first rounds would pick them)
-    __shared__ float scores[256];
+    __shared__ float scores[256], probs[256];
     __shared__ float chosen[16];
     __shared__ int chosen_index[16];
-    const size_t e = threadIdx.x;
-    const float prob = e < experts ? 1.0f / (1.0f + expf(-l[e])) : 0.0f;
-    const float score = e < experts ? prob + (bias ? bias[e] : 0.0f) : -INFINITY;
-    scores[e] = score;
-    __syncthreads();
-    if (e < experts) {
-        size_t rank = 0;
-        for (size_t f = 0; f < experts; ++f) rank += scores[f] > score || (scores[f] == score && f < e);
-        if (rank < used) { chosen[rank] = prob; chosen_index[rank] = int(e); }
+    for (size_t e = threadIdx.x; e < experts; e += blockDim.x) {
+        const float prob = 1.0f / (1.0f + expf(-l[e]));
+        probs[e] = prob;
+        scores[e] = prob + (bias ? bias[e] : 0.0f);
     }
     __syncthreads();
-    if (e == 0) {
+    for (size_t e = threadIdx.x; e < experts; e += blockDim.x) {
+        const float score = scores[e];
+        size_t rank = 0;
+        for (size_t f = 0; f < experts; ++f) rank += scores[f] > score || (scores[f] == score && f < e);
+        if (rank < used) { chosen[rank] = probs[e]; chosen_index[rank] = int(e); }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
         float sum = 0.0f;
         for (size_t k = 0; k < used; ++k) sum += chosen[k];
         for (size_t k = 0; k < used; ++k) {
@@ -1023,17 +1201,22 @@ __global__ void __launch_bounds__(256) ink_route(const float* logits, const floa
                                                  int32_t* selected, float* weights) {
     ink_route_row(logits + size_t(blockIdx.x) * experts, bias, experts, used, scale, selected + blockIdx.x * used, weights + blockIdx.x * used);
 }
-// A decode row's router (F32, a wave an expert's logit) and its routing by the block that finishes last (the others' logits seen
-// after their fences and its count): ink_linear of the router and ink_route, one launch. `done` is back at zero after.
+// A decode row's router (F32, 8 experts per block of 256 threads with `in` staged once in shared memory) and routing by the last block.
 __global__ void __launch_bounds__(256) ink_router_route(const float* router, size_t experts, size_t hidden, const float* in, float* logits,
                                                         const float* bias, size_t used, float scale, int32_t* selected, float* weights,
                                                         uint32_t* done) {
-    const size_t wave = threadIdx.x / 32, lane = threadIdx.x % 32, e = size_t(blockIdx.x) * (blockDim.x / 32) + wave;
+    extern __shared__ __align__(16) float ink_router_xs[];
+    const size_t n4 = hidden >> 2;
+    const float4* in4 = reinterpret_cast<const float4*>(in);
+    float4* xs4 = reinterpret_cast<float4*>(ink_router_xs);
+    for (size_t i = threadIdx.x; i < n4; i += blockDim.x) xs4[i] = in4[i];
+    __syncthreads();
+    const size_t wave = threadIdx.x / 32, lane = threadIdx.x % 32, e = size_t(blockIdx.x) * 8 + wave;
     if (e < experts) {
-        const float* w = router + e * hidden;
+        const float4* w4 = reinterpret_cast<const float4*>(router + e * hidden);
         float sum = 0.0f;
-        for (size_t c = lane * 4; c < hidden; c += 128) {
-            const float4 a = *reinterpret_cast<const float4*>(w + c), x = *reinterpret_cast<const float4*>(in + c);
+        for (size_t c = lane; c < n4; c += 32) {
+            const float4 a = w4[c], x = xs4[c];
             sum += a.x * x.x + a.y * x.y + a.z * x.z + a.w * x.w;
         }
         for (int off = 16; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
@@ -1129,6 +1312,325 @@ __global__ void ink_experts_situ(const uint8_t* const* experts, size_t ffn, size
     u *= factor;
     const float a = beta * tanhf(g / beta) / (1.0f + expf(-g));
     act[pair * ffn + c] = a * (linear_beta > 0.0f ? linear_beta * tanhf(u / linear_beta) : u);
+}
+// Fast decode NVFP4 dot product over 8 lanes per row (4 rows per warp, 32 rows per block) with `x` staged in shared memory:
+// lanes 0..3 read the 4 sub-blocks of block 2k (36 contiguous bytes), lanes 4..7 read block 2k+1 (36 contiguous bytes) -> 100% coalesced,
+// 4-byte aligned uint32 loads, and zero global re-reads of x.
+__device__ __forceinline__ float ink_nvfp4_dot8(const uint8_t* w, size_t cols, const float4* xs4, unsigned sub_lane) {
+    float sum = 0.0f;
+    const size_t subs = cols >> 4;
+    for (size_t sub = sub_lane; sub < subs; sub += 8) {
+        const uint8_t* b = w + (sub >> 2) * ink_nvfp4_block;
+        const size_t s = sub & 3;
+        const uint32_t* cp = reinterpret_cast<const uint32_t*>(b + 4 + s * 8);
+        const uint32_t c0 = cp[0], c1 = cp[1];
+        const float sc = ink_ue4m3(b[s]);
+        const float4 x0 = xs4[sub * 4 + 0];
+        const float4 x1 = xs4[sub * 4 + 1];
+        const float4 x2 = xs4[sub * 4 + 2];
+        const float4 x3 = xs4[sub * 4 + 3];
+        float part = ink_e2m1(c0 & 15) * x0.x + ink_e2m1((c0 >> 4) & 15) * x2.x;
+        part = fmaf(ink_e2m1((c0 >> 8) & 15), x0.y, fmaf(ink_e2m1((c0 >> 12) & 15), x2.y, part));
+        part = fmaf(ink_e2m1((c0 >> 16) & 15), x0.z, fmaf(ink_e2m1((c0 >> 20) & 15), x2.z, part));
+        part = fmaf(ink_e2m1((c0 >> 24) & 15), x0.w, fmaf(ink_e2m1((c0 >> 28) & 15), x2.w, part));
+        part = fmaf(ink_e2m1(c1 & 15), x1.x, fmaf(ink_e2m1((c1 >> 4) & 15), x3.x, part));
+        part = fmaf(ink_e2m1((c1 >> 8) & 15), x1.y, fmaf(ink_e2m1((c1 >> 12) & 15), x3.y, part));
+        part = fmaf(ink_e2m1((c1 >> 16) & 15), x1.z, fmaf(ink_e2m1((c1 >> 20) & 15), x3.z, part));
+        part = fmaf(ink_e2m1((c1 >> 24) & 15), x1.w, fmaf(ink_e2m1((c1 >> 28) & 15), x3.w, part));
+        sum = fmaf(part, sc, sum);
+    }
+    return sum;
+}
+__global__ void __launch_bounds__(256) ink_experts_nvfp4(const uint8_t* const* experts, size_t rows, size_t cols, size_t row_bytes,
+                                                         const float* scale, const int32_t* selected, size_t used, const float* in,
+                                                         bool shared_input, float* out) {
+    extern __shared__ __align__(16) float ink_nvfp4_xs[];
+    const size_t pair = blockIdx.y;
+    const int32_t e = selected[pair];
+    const uint8_t* base = experts[e];
+    const unsigned sub_lane = threadIdx.x & 7;
+    const size_t row = size_t(blockIdx.x) * 32 + (threadIdx.x >> 3);
+    if (!base) { if (sub_lane == 0 && row < rows) out[pair * rows + row] = 0.0f; return; }
+    const float4* src4 = reinterpret_cast<const float4*>(in + (shared_input ? pair / used : pair) * cols);
+    float4* xs4 = reinterpret_cast<float4*>(ink_nvfp4_xs);
+    const size_t n4 = cols >> 2;
+    for (size_t i = threadIdx.x; i < n4; i += blockDim.x) xs4[i] = src4[i];
+    __syncthreads();
+    float sum = row < rows ? ink_nvfp4_dot8(base + row * row_bytes, cols, xs4, sub_lane) : 0.0f;
+    #pragma unroll
+    for (unsigned off = 4; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
+    if (sub_lane == 0 && row < rows) out[pair * rows + row] = sum * (scale ? scale[e] : 1.0f);
+}
+__global__ void __launch_bounds__(256) ink_experts_situ_nvfp4(const uint8_t* const* experts, size_t ffn, size_t cols, size_t row_bytes,
+                                                              const float* scale, const int32_t* selected, size_t used, const float* in,
+                                                              float beta, float linear_beta, float* act, size_t ffn_full, size_t gate_row0) {
+    extern __shared__ __align__(16) float ink_nvfp4_xs[];
+    const size_t pair = blockIdx.y;
+    const int32_t e = selected[pair];
+    const uint8_t* base = experts[e];
+    const unsigned sub_lane = threadIdx.x & 7;
+    const size_t c = size_t(blockIdx.x) * 32 + (threadIdx.x >> 3);
+    if (!base) { if (sub_lane == 0 && c < ffn) act[pair * ffn + c] = 0.0f; return; }
+    const float4* src4 = reinterpret_cast<const float4*>(in + (pair / used) * cols);
+    float4* xs4 = reinterpret_cast<float4*>(ink_nvfp4_xs);
+    const size_t n4 = cols >> 2;
+    for (size_t i = threadIdx.x; i < n4; i += blockDim.x) xs4[i] = src4[i];
+    __syncthreads();
+    float g = c < ffn ? ink_nvfp4_dot8(base + (gate_row0 + c) * row_bytes, cols, xs4, sub_lane) : 0.0f;
+    float u = c < ffn ? ink_nvfp4_dot8(base + (ffn_full + gate_row0 + c) * row_bytes, cols, xs4, sub_lane) : 0.0f;
+    #pragma unroll
+    for (unsigned off = 4; off; off >>= 1) { g += __shfl_xor(g, off, 32); u += __shfl_xor(u, off, 32); }
+    if (sub_lane != 0 || c >= ffn) return;
+    const float factor = scale ? scale[e] : 1.0f;
+    g *= factor;
+    u *= factor;
+    const float a = beta * tanhf(g / beta) / (1.0f + expf(-g));
+    act[pair * ffn + c] = a * (linear_beta > 0.0f ? linear_beta * tanhf(u / linear_beta) : u);
+}
+// Fast decode Q8_0 experts using shared-memory Q8-quantized activations and GemvQ8<8> (__dp4a / sudot4), 8 lanes per row (32 rows per block).
+__global__ void __launch_bounds__(256) ink_experts_q8(const uint8_t* const* experts, size_t rows, size_t cols, size_t row_bytes,
+                                                      const float* scale, const int32_t* selected, size_t used, const float* in,
+                                                      bool shared_input, float* out) {
+    extern __shared__ __align__(16) uint32_t ink_q8_smem[];
+    const size_t pair = blockIdx.y;
+    const int32_t e = selected[pair];
+    const uint8_t* base = experts[e];
+    const unsigned sub_lane = threadIdx.x & 7;
+    const size_t row = size_t(blockIdx.x) * 32 + (threadIdx.x >> 3);
+    if (!base) { if (sub_lane == 0 && row < rows) out[pair * rows + row] = 0.0f; return; }
+    const size_t groups = cols >> 5;
+    uint32_t* xq = ink_q8_smem;
+    float* xd = reinterpret_cast<float*>(ink_q8_smem + (cols >> 2));
+    float* xs_sum = xd + groups;
+    const float* src = in + (shared_input ? pair / used : pair) * cols;
+    for (size_t g = threadIdx.x; g < groups; g += blockDim.x) gemv_q8_group(src + g * 32, xq + g * 8, xd + g, xs_sum + g);
+    __syncthreads();
+    const GemvQ8Input qin{xq, xd, xs_sum, 0};
+    float sum = 0.0f;
+    if (row < rows) {
+        const uint8_t* w = base + row * row_bytes;
+        for (size_t u = sub_lane; u < groups; u += 8) {
+            float r[1];
+            GemvQ8<8>::template dots<1, 0>(w, u, qin, r);
+            sum += r[0];
+        }
+    }
+    #pragma unroll
+    for (unsigned off = 4; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
+    if (sub_lane == 0 && row < rows) out[pair * rows + row] = sum * (scale ? scale[e] : 1.0f);
+}
+__global__ void __launch_bounds__(256) ink_experts_situ_q8(const uint8_t* const* experts, size_t ffn, size_t cols, size_t row_bytes,
+                                                           const float* scale, const int32_t* selected, size_t used, const float* in,
+                                                           float beta, float linear_beta, float* act, size_t ffn_full, size_t gate_row0) {
+    extern __shared__ __align__(16) uint32_t ink_q8_smem[];
+    const size_t pair = blockIdx.y;
+    const int32_t e = selected[pair];
+    const uint8_t* base = experts[e];
+    const unsigned sub_lane = threadIdx.x & 7;
+    const size_t c = size_t(blockIdx.x) * 32 + (threadIdx.x >> 3);
+    if (!base) { if (sub_lane == 0 && c < ffn) act[pair * ffn + c] = 0.0f; return; }
+    const size_t groups = cols >> 5;
+    uint32_t* xq = ink_q8_smem;
+    float* xd = reinterpret_cast<float*>(ink_q8_smem + (cols >> 2));
+    float* xs_sum = xd + groups;
+    const float* src = in + (pair / used) * cols;
+    for (size_t g = threadIdx.x; g < groups; g += blockDim.x) gemv_q8_group(src + g * 32, xq + g * 8, xd + g, xs_sum + g);
+    __syncthreads();
+    const GemvQ8Input qin{xq, xd, xs_sum, 0};
+    float gsum = 0.0f, usum = 0.0f;
+    if (c < ffn) {
+        const uint8_t* wg = base + (gate_row0 + c) * row_bytes;
+        const uint8_t* wu = base + (ffn_full + gate_row0 + c) * row_bytes;
+        for (size_t u = sub_lane; u < groups; u += 8) {
+            float rg[1], ru[1];
+            GemvQ8<8>::template dots<1, 0>(wg, u, qin, rg);
+            GemvQ8<8>::template dots<1, 0>(wu, u, qin, ru);
+            gsum += rg[0];
+            usum += ru[0];
+        }
+    }
+    #pragma unroll
+    for (unsigned off = 4; off; off >>= 1) { gsum += __shfl_xor(gsum, off, 32); usum += __shfl_xor(usum, off, 32); }
+    if (sub_lane != 0 || c >= ffn) return;
+    const float factor = scale ? scale[e] : 1.0f;
+    gsum *= factor;
+    usum *= factor;
+    const float a = beta * tanhf(gsum / beta) / (1.0f + expf(-gsum));
+    act[pair * ffn + c] = a * (linear_beta > 0.0f ? linear_beta * tanhf(usum / linear_beta) : usum);
+}
+// Fast decode fused gate+up+SITU for IQ2_XXS (16), IQ2_XS (17), IQ2_S (22), and IQ1_S (19) using shared-memory Q8 activations
+// and __dp4a / sudot4 (8 lanes per output, 32 outputs per block).
+__device__ __forceinline__ uint32_t ink_spread4(uint32_t bits) { return ((bits * 0x00204081u) & 0x01010101u) * 0xffu; }
+__device__ __forceinline__ uint32_t ink_iq_pair(const uint16_t* h, size_t at) { return uint32_t(h[at]) | (uint32_t(h[at + 1]) << 16); }
+__device__ __forceinline__ uint32_t ink_iq1_to_s8(uint32_t g) {
+    const uint32_t z = (~(g | (g >> 1))) & 0x01010101u;
+    return (z * 0xffu) | ((g >> 1) & 0x01010101u);
+}
+template<int kind>
+__device__ __forceinline__ float ink_iq_row_dot8(const uint8_t* w, size_t groups, const uint32_t* xq, const float* xd,
+                                                 const float* xsum, const uint2* masks, unsigned sub_lane) {
+    float acc = 0.0f;
+    if constexpr (kind == 19) {
+        const uint2* grid = reinterpret_cast<const uint2*>(iq_grid1s);
+        for (size_t unit = sub_lane; unit < groups; unit += 8) {
+            const uint16_t* h = reinterpret_cast<const uint16_t*>(w + (unit >> 3) * 50);
+            const unsigned ib = unsigned(unit & 7);
+            const uint32_t q0 = ink_iq_pair(h, 1 + 2 * ib);
+            const uint32_t qh = h[17 + ib];
+            const float scale = gemv_half(h[0]) * float(2 * ((qh >> 12) & 7) + 1);
+            const float delta = (qh & 0x8000u) ? -0.125f : 0.125f;
+            const uint4 xa = reinterpret_cast<const uint4*>(xq + unit * 8)[0];
+            const uint4 xb = reinterpret_cast<const uint4*>(xq + unit * 8)[1];
+            const uint32_t xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+            int s = 0;
+            #pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const unsigned idx = ((q0 >> (8 * l)) & 255u) | (((qh >> (3 * l)) & 7u) << 8);
+                const uint2 raw = grid[idx];
+                s = gemv_dot_s8s8(ink_iq1_to_s8(raw.x), xv[2 * l], s);
+                s = gemv_dot_s8s8(ink_iq1_to_s8(raw.y), xv[2 * l + 1], s);
+            }
+            acc = fmaf(scale, fmaf(float(s), xd[unit], delta * xsum[unit]), acc);
+        }
+    } else {
+        constexpr size_t block_bytes = kind == 16 ? 66 : kind == 17 ? 74 : 82;
+        const uint2* grid = reinterpret_cast<const uint2*>(kind == 16 ? iq_grid2xxs : kind == 17 ? iq_grid2xs : iq_grid2s);
+        for (size_t unit = sub_lane; unit < groups; unit += 8) {
+            const uint16_t* h = reinterpret_cast<const uint16_t*>(w + (unit >> 3) * block_bytes);
+            const unsigned ib = unsigned(unit & 7);
+            const float factor = gemv_half(h[0]) * 0.125f;
+            uint32_t q0 = 0, q1 = 0, signs = 0, high = 0, sc = 0;
+            if constexpr (kind == 16) {
+                q0 = ink_iq_pair(h, 1 + 4 * ib);
+                signs = ink_iq_pair(h, 3 + 4 * ib);
+                sc = signs >> 28;
+            } else if constexpr (kind == 17) {
+                q0 = ink_iq_pair(h, 1 + 4 * ib);
+                q1 = ink_iq_pair(h, 3 + 4 * ib);
+                sc = (h[33 + (ib >> 1)] >> (8 * (ib & 1))) & 255u;
+            } else {
+                q0 = ink_iq_pair(h, 1 + 2 * ib);
+                signs = ink_iq_pair(h, 17 + 2 * ib);
+                high = (h[33 + (ib >> 1)] >> (8 * (ib & 1))) & 255u;
+                sc = (h[37 + (ib >> 1)] >> (8 * (ib & 1))) & 255u;
+            }
+            const uint4 xa = reinterpret_cast<const uint4*>(xq + unit * 8)[0];
+            const uint4 xb = reinterpret_cast<const uint4*>(xq + unit * 8)[1];
+            uint32_t words[8];
+            #pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                uint2 g, m;
+                if constexpr (kind == 16) {
+                    g = grid[(q0 >> (8 * l)) & 255u];
+                    m = masks[(signs >> (7 * l)) & 127u];
+                } else if constexpr (kind == 17) {
+                    const unsigned code = ((l < 2 ? q0 : q1) >> (16 * (l & 1))) & 0xffffu;
+                    g = grid[code & 511u];
+                    m = masks[code >> 9];
+                } else {
+                    g = grid[((q0 >> (8 * l)) & 255u) | ((high << (8 - 2 * l)) & 0x300u)];
+                    m = masks[(signs >> (8 * l)) & 255u];
+                }
+                words[2 * l] = (g.x ^ m.x) + (m.x & 0x01010101u);
+                words[2 * l + 1] = (g.y ^ m.y) + (m.y & 0x01010101u);
+            }
+            int first = gemv_dot_s8s8(words[0], xa.x, 0), second = gemv_dot_s8s8(words[4], xb.x, 0);
+            first = gemv_dot_s8s8(words[1], xa.y, first); second = gemv_dot_s8s8(words[5], xb.y, second);
+            first = gemv_dot_s8s8(words[2], xa.z, first); second = gemv_dot_s8s8(words[6], xb.z, second);
+            first = gemv_dot_s8s8(words[3], xa.w, first); second = gemv_dot_s8s8(words[7], xb.w, second);
+            int isum;
+            if constexpr (kind == 16) isum = int(2 * sc + 1) * (first + second);
+            else isum = int(2 * (sc & 15u) + 1) * first + int(2 * (sc >> 4) + 1) * second;
+            acc = fmaf(float(isum), factor * xd[unit], acc);
+        }
+    }
+    return acc;
+}
+template<int kind>
+__global__ void __launch_bounds__(256) ink_experts_situ_iq_q8(const uint8_t* const* experts, size_t ffn, size_t cols, size_t row_bytes,
+                                                              const float* scale, const int32_t* selected, size_t used, const float* in,
+                                                              float beta, float linear_beta, float* act, size_t ffn_full, size_t gate_row0) {
+    extern __shared__ __align__(16) uint32_t ink_iq_smem[];
+    const size_t pair = blockIdx.y;
+    const int32_t e = selected[pair];
+    const uint8_t* base = experts[e];
+    const unsigned sub_lane = threadIdx.x & 7;
+    const size_t c = size_t(blockIdx.x) * 32 + (threadIdx.x >> 3);
+    if (!base) { if (sub_lane == 0 && c < ffn) act[pair * ffn + c] = 0.0f; return; }
+    const size_t groups = cols >> 5;
+    uint32_t* xq = ink_iq_smem;
+    float* xd = reinterpret_cast<float*>(ink_iq_smem + (cols >> 2));
+    float* xsum = xd + groups;
+    uint2* masks = reinterpret_cast<uint2*>(xsum + groups);
+    const float* src = in + (pair / used) * cols;
+    for (size_t g = threadIdx.x; g < groups; g += blockDim.x) gemv_q8_group(src + g * 32, xq + g * 8, xd + g, xsum + g);
+    if constexpr (kind == 16 || kind == 17) {
+        if (threadIdx.x < 128) {
+            const unsigned s = iq_signs(threadIdx.x);
+            masks[threadIdx.x] = uint2{ink_spread4(s & 15u), ink_spread4(s >> 4)};
+        }
+    } else if constexpr (kind == 22) {
+        const unsigned s = threadIdx.x;
+        masks[s] = uint2{ink_spread4(s & 15u), ink_spread4(s >> 4)};
+    }
+    __syncthreads();
+    float gsum = c < ffn ? ink_iq_row_dot8<kind>(base + (gate_row0 + c) * row_bytes, groups, xq, xd, xsum, masks, sub_lane) : 0.0f;
+    float usum = c < ffn ? ink_iq_row_dot8<kind>(base + (ffn_full + gate_row0 + c) * row_bytes, groups, xq, xd, xsum, masks, sub_lane) : 0.0f;
+    #pragma unroll
+    for (unsigned off = 4; off; off >>= 1) { gsum += __shfl_xor(gsum, off, 32); usum += __shfl_xor(usum, off, 32); }
+    if (sub_lane != 0 || c >= ffn) return;
+    const float factor = scale ? scale[e] : 1.0f;
+    gsum *= factor;
+    usum *= factor;
+    const float a = beta * tanhf(gsum / beta) / (1.0f + expf(-gsum));
+    act[pair * ffn + c] = a * (linear_beta > 0.0f ? linear_beta * tanhf(usum / linear_beta) : usum);
+}
+// Fast decode Q2_0 (kind 42) experts with shared-memory Q8 activations, __dp4a / sudot4, and fused down scale (32 rows per block, 8 lanes per row).
+__device__ __forceinline__ uint32_t ink_q2_unpack4(uint32_t byte) {
+    return (byte & 0x03u) | ((byte & 0x0cu) << 6) | ((byte & 0x30u) << 12) | ((byte & 0xc0u) << 18);
+}
+__global__ void __launch_bounds__(256) ink_experts_q2_0(const uint8_t* const* experts, size_t rows, size_t cols, size_t row_bytes,
+                                                        const float* scale, const int32_t* selected, size_t used, const float* in,
+                                                        bool shared_input, float* out) {
+    extern __shared__ __align__(16) uint32_t ink_q2_smem[];
+    const size_t pair = blockIdx.y;
+    const int32_t e = selected[pair];
+    const uint8_t* base = experts[e];
+    const unsigned sub_lane = threadIdx.x & 7;
+    const size_t row = size_t(blockIdx.x) * 32 + (threadIdx.x >> 3);
+    if (!base) { if (sub_lane == 0 && row < rows) out[pair * rows + row] = 0.0f; return; }
+    const size_t groups = cols >> 5;
+    uint32_t* xq = ink_q2_smem;
+    float* xd = reinterpret_cast<float*>(ink_q2_smem + (cols >> 2));
+    float* xsum = xd + groups;
+    const float* src = in + (shared_input ? pair / used : pair) * cols;
+    for (size_t g = threadIdx.x; g < groups; g += blockDim.x) gemv_q8_group(src + g * 32, xq + g * 8, xd + g, xsum + g);
+    __syncthreads();
+    float sum = 0.0f;
+    if (row < rows) {
+        const uint8_t* w = base + row * row_bytes;
+        const size_t blocks = cols >> 6;
+        for (size_t blk = sub_lane; blk < blocks; blk += 8) {
+            const uint16_t* h = reinterpret_cast<const uint16_t*>(w + blk * 18);
+            const float d = gemv_half(h[0]);
+            const size_t g0 = blk * 2, g1 = g0 + 1;
+            const uint32_t* x0 = xq + g0 * 8;
+            const uint32_t* x1 = xq + g1 * 8;
+            int s0 = 0, s1 = 0;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t p0 = h[1 + j], p1 = h[5 + j];
+                s0 = gemv_dot_s8s8(ink_q2_unpack4(p0 & 0xffu), x0[2 * j], s0);
+                s0 = gemv_dot_s8s8(ink_q2_unpack4(p0 >> 8), x0[2 * j + 1], s0);
+                s1 = gemv_dot_s8s8(ink_q2_unpack4(p1 & 0xffu), x1[2 * j], s1);
+                s1 = gemv_dot_s8s8(ink_q2_unpack4(p1 >> 8), x1[2 * j + 1], s1);
+            }
+            sum = fmaf(d, fmaf(float(s0), xd[g0], -xsum[g0]) + fmaf(float(s1), xd[g1], -xsum[g1]), sum);
+        }
+    }
+    #pragma unroll
+    for (unsigned off = 4; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
+    if (sub_lane == 0 && row < rows) out[pair * rows + row] = sum * (scale ? scale[e] : 1.0f);
 }
 // A (token, k) pair's expert rows by the library's GEMV units (gemv_rows: every type but NVFP4), the few pairs of a decode pass:
 // blockIdx.y the pair, a wave 32 / lanes rows. out[pair][row] = W_e row . in[pair, or its token's]; the expert's scale is applied
@@ -1377,10 +1879,35 @@ __global__ void __launch_bounds__(256) ink_experts_mma(const uint8_t* const* exp
         #pragma unroll
         for (int h = 0; h < 2; ++h) {
             const size_t c = k + h * 16 + 2 * t;
-            const uint32_t a0 = ink_half2_bits(ink_weight<kind>(w_lo, c), ink_weight<kind>(w_lo, c + 1));
-            const uint32_t a1 = ink_half2_bits(ink_weight<kind>(w_hi, c), ink_weight<kind>(w_hi, c + 1));
-            const uint32_t a2 = ink_half2_bits(ink_weight<kind>(w_lo, c + 8), ink_weight<kind>(w_lo, c + 9));
-            const uint32_t a3 = ink_half2_bits(ink_weight<kind>(w_hi, c + 8), ink_weight<kind>(w_hi, c + 9));
+            uint32_t a0, a1, a2, a3;
+            if constexpr (kind == 40) {
+                const size_t blk = c >> 6, s = (c >> 4) & 3, off = 4 + s * 8 + (c & 7);
+                const uint8_t* blo = w_lo + blk * ink_nvfp4_block;
+                const uint8_t* bhi = w_hi + blk * ink_nvfp4_block;
+                const float slo = ink_ue4m3(blo[s]), shi = ink_ue4m3(bhi[s]);
+                const uint32_t plo = uint32_t(blo[off]) | (uint32_t(blo[off + 1]) << 8);
+                const uint32_t phi = uint32_t(bhi[off]) | (uint32_t(bhi[off + 1]) << 8);
+                a0 = ink_half2_bits(ink_e2m1(plo & 15) * slo, ink_e2m1((plo >> 8) & 15) * slo);
+                a1 = ink_half2_bits(ink_e2m1(phi & 15) * shi, ink_e2m1((phi >> 8) & 15) * shi);
+                a2 = ink_half2_bits(ink_e2m1((plo >> 4) & 15) * slo, ink_e2m1((plo >> 12) & 15) * slo);
+                a3 = ink_half2_bits(ink_e2m1((phi >> 4) & 15) * shi, ink_e2m1((phi >> 12) & 15) * shi);
+            } else if constexpr (kind == 8) {
+                const size_t blk = c >> 5, j = c & 31;
+                const uint8_t* blo = w_lo + blk * 34;
+                const uint8_t* bhi = w_hi + blk * 34;
+                const float dlo = half_at(blo), dhi = half_at(bhi);
+                const int8_t* qlo = reinterpret_cast<const int8_t*>(blo + 2);
+                const int8_t* qhi = reinterpret_cast<const int8_t*>(bhi + 2);
+                a0 = ink_half2_bits(dlo * float(qlo[j]), dlo * float(qlo[j + 1]));
+                a1 = ink_half2_bits(dhi * float(qhi[j]), dhi * float(qhi[j + 1]));
+                a2 = ink_half2_bits(dlo * float(qlo[j + 8]), dlo * float(qlo[j + 9]));
+                a3 = ink_half2_bits(dhi * float(qhi[j + 8]), dhi * float(qhi[j + 9]));
+            } else {
+                a0 = ink_half2_bits(ink_weight<kind>(w_lo, c), ink_weight<kind>(w_lo, c + 1));
+                a1 = ink_half2_bits(ink_weight<kind>(w_hi, c), ink_weight<kind>(w_hi, c + 1));
+                a2 = ink_half2_bits(ink_weight<kind>(w_lo, c + 8), ink_weight<kind>(w_lo, c + 9));
+                a3 = ink_half2_bits(ink_weight<kind>(w_hi, c + 8), ink_weight<kind>(w_hi, c + 9));
+            }
             #pragma unroll
             for (int n = 0; n < 8; ++n) {
                 if (n >= groups) break;
@@ -1451,11 +1978,14 @@ __global__ void ink_combine(const float* expert_out, const float* weights, size_
 // Several controls at once (count of them, their rows `rows`): control j reads source[j] (rows of source_stride floats), copies it to
 // cur[j] where they differ (rows of hidden), and writes rms(cur) and rms(message[j]) side by side as row (j * rows + row) of out.
 struct InkControls { const float* source[4]; float* cur[4]; const float* message[4]; };
+__device__ __forceinline__ const float* ink_ctrl_src(const InkControls& c, size_t j) { return j == 0 ? c.source[0] : j == 1 ? c.source[1] : j == 2 ? c.source[2] : c.source[3]; }
+__device__ __forceinline__ float* ink_ctrl_cur(const InkControls& c, size_t j) { return j == 0 ? c.cur[0] : j == 1 ? c.cur[1] : j == 2 ? c.cur[2] : c.cur[3]; }
+__device__ __forceinline__ const float* ink_ctrl_msg(const InkControls& c, size_t j) { return j == 0 ? c.message[0] : j == 1 ? c.message[1] : j == 2 ? c.message[2] : c.message[3]; }
 __global__ void ink_ctrl_in_many(InkControls c, size_t rows, size_t source_stride, size_t message_stride, size_t hidden, float* out) {
     __shared__ float shared[32];
     const size_t j = blockIdx.x / rows, row = blockIdx.x % rows;
-    const float* src = c.source[j] + row * source_stride;
-    float* cur = c.cur[j] + row * hidden;
+    const float* src = ink_ctrl_src(c, j) + row * source_stride;
+    float* cur = ink_ctrl_cur(c, j) + row * hidden;
     float* o = out + (j * rows + row) * 2 * hidden;
     float sum = 0.0f;
     for (size_t i = threadIdx.x; i < hidden; i += blockDim.x) {
@@ -1465,31 +1995,42 @@ __global__ void ink_ctrl_in_many(InkControls c, size_t rows, size_t source_strid
     }
     float scale = rsqrtf(ink_block_sum(sum, shared) / float(hidden) + 1e-6f);
     for (size_t i = threadIdx.x; i < hidden; i += blockDim.x) o[i] = src[i] * scale;
-    const float* msg = c.message[j] + row * message_stride;
+    const float* msg = ink_ctrl_msg(c, j) + row * message_stride;
     sum = 0.0f;
     for (size_t i = threadIdx.x; i < hidden; i += blockDim.x) sum += msg[i] * msg[i];
     scale = rsqrtf(ink_block_sum(sum, shared) / float(hidden) + 1e-6f);
     for (size_t i = threadIdx.x; i < hidden; i += blockDim.x) o[hidden + i] = msg[i] * scale;
 }
-// A decode row's controls in two launches. The first: a block a control and 8 rows of its down projection (a wave a row): the RMS
-// scales of the control's input and message (each block reckons them itself), the copy of the input to cur (the first block of a
-// control), and low[j][row] = W_down[row] . [input * s | message * s']. The second: a block a control and 256 of hidden: the gain and
-// forget of each from low (64 wide), and cur moved by the message. The sums of ink_ctrl_in_many, the two GEMVs and ink_ctrl_apply_many.
+// A decode row's controls in two launches (zero stack spills via switch getters):
+// 1. ink_ctrl_down_one: 4 rows per block of 128 threads (fills 48+ SMs), vectorized float4 RMS & dot.
+// 2. ink_ctrl_up_one: 8 lanes per output channel h (32 channels per block of 256 threads), 100% coalesced rank loads.
 struct InkControlWeights { const float* down[4]; const float* gain[4]; const float* forget[4]; };
-__global__ void __launch_bounds__(256) ink_ctrl_down_one(InkControls c, InkControlWeights w, size_t hidden, size_t rank, float* low) {
+__device__ __forceinline__ const float* ink_ctrl_w_down(const InkControlWeights& w, size_t j) { return j == 0 ? w.down[0] : j == 1 ? w.down[1] : j == 2 ? w.down[2] : w.down[3]; }
+__device__ __forceinline__ const float* ink_ctrl_w_gain(const InkControlWeights& w, size_t j) { return j == 0 ? w.gain[0] : j == 1 ? w.gain[1] : j == 2 ? w.gain[2] : w.gain[3]; }
+__device__ __forceinline__ const float* ink_ctrl_w_forget(const InkControlWeights& w, size_t j) { return j == 0 ? w.forget[0] : j == 1 ? w.forget[1] : j == 2 ? w.forget[2] : w.forget[3]; }
+__global__ void __launch_bounds__(128) ink_ctrl_down_one(InkControls c, InkControlWeights w, size_t hidden, size_t rank, float* low) {
     __shared__ float shared[32];
     const size_t j = blockIdx.y, wave = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const float* src = c.source[j];
-    const float* msg = c.message[j];
+    const float* src = ink_ctrl_src(c, j);
+    const float* msg = ink_ctrl_msg(c, j);
+    float* cur = ink_ctrl_cur(c, j);
+    const size_t n4 = hidden >> 2;
+    const float4* src4 = reinterpret_cast<const float4*>(src);
+    const float4* msg4 = reinterpret_cast<const float4*>(msg);
+    float4* cur4 = reinterpret_cast<float4*>(cur);
     float a = 0.0f, b = 0.0f;
-    for (size_t i = threadIdx.x; i < hidden; i += blockDim.x) { a += src[i] * src[i]; b += msg[i] * msg[i]; }
+    const bool copy = (blockIdx.x == 0 && cur != src);
+    for (size_t i = threadIdx.x; i < n4; i += blockDim.x) {
+        const float4 va = src4[i], vb = msg4[i];
+        if (copy) cur4[i] = va;
+        a += va.x * va.x + va.y * va.y + va.z * va.z + va.w * va.w;
+        b += vb.x * vb.x + vb.y * vb.y + vb.z * vb.z + vb.w * vb.w;
+    }
     const float sa = rsqrtf(ink_block_sum(a, shared) / float(hidden) + 1e-6f);
     const float sb = rsqrtf(ink_block_sum(b, shared) / float(hidden) + 1e-6f);
-    if (blockIdx.x == 0 && c.cur[j] != src)
-        for (size_t i = threadIdx.x; i < hidden; i += blockDim.x) c.cur[j][i] = src[i];
-    const size_t row = size_t(blockIdx.x) * 8 + wave;
+    const size_t row = size_t(blockIdx.x) * 4 + wave;
     if (row >= rank) return;
-    const float* wr = w.down[j] + row * 2 * hidden;
+    const float* wr = ink_ctrl_w_down(w, j) + row * 2 * hidden;
     float sum_a = 0.0f, sum_b = 0.0f;
     for (size_t i = lane * 4; i < hidden; i += 128) {
         const float4 wa = *reinterpret_cast<const float4*>(wr + i), wb = *reinterpret_cast<const float4*>(wr + hidden + i);
@@ -1503,20 +2044,48 @@ __global__ void __launch_bounds__(256) ink_ctrl_down_one(InkControls c, InkContr
 }
 __global__ void __launch_bounds__(256) ink_ctrl_up_one(InkControls c, InkControlWeights w, size_t hidden, size_t rank, const float* low) {
     __shared__ float lows[256];
-    const size_t j = blockIdx.y, h = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t j = blockIdx.y;
     for (size_t i = threadIdx.x; i < rank; i += blockDim.x) lows[i] = low[j * rank + i];
     __syncthreads();
+    const float* wgain = ink_ctrl_w_gain(w, j);
+    const float* wforget = ink_ctrl_w_forget(w, j);
+    float* cur = ink_ctrl_cur(c, j);
+    const float* msg = ink_ctrl_msg(c, j);
+    if ((rank & 31) == 0) {
+        // 8 lanes per output channel h -> 32 channels per block, 100% coalesced 128B loads across rank
+        const unsigned sub = threadIdx.x & 7;
+        const size_t h = size_t(blockIdx.x) * 32 + (threadIdx.x >> 3);
+        float g = 0.0f, f = 0.0f;
+        if (h < hidden) {
+            const float* wg = wgain + h * rank;
+            const float* wf = wforget + h * rank;
+            for (size_t r = sub * 4; r < rank; r += 32) {
+                const float4 a = *reinterpret_cast<const float4*>(wg + r), b = *reinterpret_cast<const float4*>(wf + r);
+                const float4 lv = *reinterpret_cast<const float4*>(lows + r);
+                g += a.x * lv.x + a.y * lv.y + a.z * lv.z + a.w * lv.w;
+                f += b.x * lv.x + b.y * lv.y + b.z * lv.z + b.w * lv.w;
+            }
+        }
+        #pragma unroll
+        for (unsigned off = 4; off; off >>= 1) { g += __shfl_xor(g, off, 32); f += __shfl_xor(f, off, 32); }
+        if (sub == 0 && h < hidden) {
+            float& x = cur[h];
+            x = x - tanhf(f) * x + tanhf(g) * msg[h];
+        }
+        return;
+    }
+    const size_t h = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (h >= hidden) return;
-    const float* wg = w.gain[j] + h * rank;
-    const float* wf = w.forget[j] + h * rank;
+    const float* wg = wgain + h * rank;
+    const float* wf = wforget + h * rank;
     float g = 0.0f, f = 0.0f;
     for (size_t r = 0; r < rank; r += 4) {
         const float4 a = *reinterpret_cast<const float4*>(wg + r), b = *reinterpret_cast<const float4*>(wf + r);
         g += a.x * lows[r] + a.y * lows[r + 1] + a.z * lows[r + 2] + a.w * lows[r + 3];
         f += b.x * lows[r] + b.y * lows[r + 1] + b.z * lows[r + 2] + b.w * lows[r + 3];
     }
-    float& x = c.cur[j][h];
-    x = x - tanhf(f) * x + tanhf(g) * c.message[j][h];
+    float& x = cur[h];
+    x = x - tanhf(f) * x + tanhf(g) * msg[h];
 }
 // cur[j] = cur[j] - tanh(forget[j]) * cur[j] + tanh(gain[j]) * message[j] for each of `count` controls (gain[j], forget[j]: rows x hidden
 // at j * rows * hidden)
@@ -1525,8 +2094,8 @@ __global__ void ink_ctrl_apply_many(InkControls c, size_t count, size_t rows, si
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count * rows * hidden) return;
     const size_t j = i / (rows * hidden), row = (i / hidden) % rows, h = i % hidden;
-    float& x = c.cur[j][row * hidden + h];
-    x = x - tanhf(forget[i]) * x + tanhf(gain[i]) * c.message[j][row * message_stride + h];
+    float& x = ink_ctrl_cur(c, j)[row * hidden + h];
+    x = x - tanhf(forget[i]) * x + tanhf(gain[i]) * ink_ctrl_msg(c, j)[row * message_stride + h];
 }
 __global__ void ink_softcap(float* x, size_t count, float cap) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1534,107 +2103,40 @@ __global__ void ink_softcap(float* x, size_t count, float cap) {
 }
 
 // ---- partial residency: the experts not on the device, on the CPU ----
-// The CPU's threads: parallel(n, job) runs job(0) .. job(n - 1) on them and the caller, returning when all are done.
-struct InkCpu {
-    std::vector<std::thread> threads;
-    std::mutex lock;
-    std::condition_variable wake, done;
-    std::function<void(size_t)> job;
-    size_t jobs = 0, next = 0, finished = 0;
-    uint64_t generation = 0;
-    bool stop = false;
-    std::exception_ptr error;   // (a job's first failure, rethrown by parallel)
-    explicit InkCpu(size_t count) { for (size_t i = 0; i < count; ++i) threads.emplace_back([this] { work(); }); }
-    ~InkCpu() {
-        { std::lock_guard<std::mutex> hold(lock); stop = true; }
-        wake.notify_all();
-        for (auto& thread : threads) thread.join();
-    }
-    void take(std::unique_lock<std::mutex>& hold) {
-        while (next < jobs) {
-            const size_t i = next++;
-            hold.unlock();
-            std::exception_ptr failed;
-            try { job(i); } catch (...) { failed = std::current_exception(); }
-            hold.lock();
-            if (failed && !error) error = failed;
-            if (++finished == jobs) done.notify_all();
-        }
-    }
-    void work() {
-        uint64_t seen = 0;
-        std::unique_lock<std::mutex> hold(lock);
-        for (;;) {
-            wake.wait(hold, [&] { return stop || generation != seen; });
-            if (stop) return;
-            seen = generation;
-            take(hold);
-        }
-    }
-    void parallel(size_t count, std::function<void(size_t)> f) {
-        std::unique_lock<std::mutex> hold(lock);
-        job = std::move(f); jobs = count; next = 0; finished = 0; ++generation;
-        wake.notify_all();
-        take(hold);
-        done.wait(hold, [&] { return finished == jobs; });
-        if (error) { std::exception_ptr failed = error; error = nullptr; std::rethrow_exception(failed); }
-    }
-};
 inline size_t ink_row_bytes(int kind, size_t cols);
-// rows of `kind` (row_bytes apart) against x, on the widest instruction set this CPU has (sd_cpu_rows; the level found once)
-inline void ink_cpu_rows(InkEngine& m, int kind, const uint8_t* row, size_t row_bytes, size_t count, const float* x, size_t cols, float* out) {
-    while (sd_cpu_rows(kind, m.cpu_level, row, row_bytes, uint32_t(count), x, cols, out) != 0) {
-        if (m.cpu_level == 0) throw std::runtime_error(std::string("Inkling CPU experts: ") + sd_cpu_error());
-        --m.cpu_level;
-    }
-}
-// Pairs on the CPU, as the device computes them: for pair i (expert ids[i], input x[i]) out[i][hidden] = W_down (SITU of W_gate_up x
-// times the gate/up scale), times the down scale where `down_scaled`. Every pair's gate/up rows, then every pair's down rows, split
-// over the CPU's threads in one round each.
-inline void ink_cpu_pairs(InkEngine& m, const InkLayer& L, size_t count, const int32_t* ids, const float* const* x, float* const* out,
-                          bool down_scaled) {
-    if (!count) return;
-    const size_t H = m.hidden, F = m.ffn, chunk = 64, up_chunks = (2 * F + chunk - 1) / chunk, down_chunks = (H + chunk - 1) / chunk;
-    const size_t up_bytes = ink_row_bytes(L.expert_kind, H), down_bytes = ink_row_bytes(L.down_kind, F);
-    std::vector<float> gate_up(count * 2 * F), act(count * F);
-    m.cpu->parallel(count * up_chunks, [&](size_t job) {
-        const size_t i = job / up_chunks, first = (job % up_chunks) * chunk, rows = std::min(chunk, 2 * F - first);
-        const uint8_t* up = L.gate_up_host + (size_t(ids[i]) * 2 * F + first) * up_bytes;
-        ink_cpu_rows(m, L.expert_kind, up, up_bytes, rows, x[i], H, gate_up.data() + i * 2 * F + first);
-    });
-    for (size_t i = 0; i < count; ++i) {
-        const float up_scale = L.gate_up_scale_host ? L.gate_up_scale_host[ids[i]] : 1.0f;
-        for (size_t c = 0; c < F; ++c) {
-            const float g = gate_up[i * 2 * F + c] * up_scale, u = gate_up[i * 2 * F + F + c] * up_scale;
-            const float a = m.situ_beta * std::tanh(g / m.situ_beta) / (1.0f + std::exp(-g));
-            act[i * F + c] = a * (m.situ_linear_beta > 0.0f ? m.situ_linear_beta * std::tanh(u / m.situ_linear_beta) : u);
-        }
-    }
-    m.cpu->parallel(count * down_chunks, [&](size_t job) {
-        const size_t i = job / down_chunks, first = (job % down_chunks) * chunk, rows = std::min(chunk, H - first);
-        const uint8_t* down = L.down_host + (size_t(ids[i]) * H + first) * down_bytes;
-        ink_cpu_rows(m, L.down_kind, down, down_bytes, rows, act.data() + i * F, F, out[i] + first);
-    });
-    if (down_scaled && L.down_scale_host)
-        for (size_t i = 0; i < count; ++i)
-            for (size_t c = 0; c < H; ++c) out[i][c] *= L.down_scale_host[ids[i]];
-}
-// A decode pass's host node: the CPU's rows for each of the row's pairs (0 for an expert on the device)
+// A decode pass's host node: the CPU's rows for each of the row's pairs (0 for an expert on the device), zero heap allocations.
 inline void ink_cpu_decode(void* data) {
     const InkHostTask& task = *static_cast<InkHostTask*>(data);
     InkEngine& m = *task.m;
     const InkLayer& L = m.layer[task.layer];
     try {
-        std::vector<int32_t> ids;
-        std::vector<const float*> x;
-        std::vector<float*> out;
-        for (size_t k = 0; k < m.used; ++k) {
-            float* row = m.x_out + k * m.hidden;
-            const int32_t e = m.x_ids[k];
-            if (L.on_device[size_t(e)]) { std::fill(row, row + m.hidden, 0.0f); continue; }
-            ids.push_back(e); x.push_back(m.x_in); out.push_back(row);
+        int32_t stack_ids[32], stack_slots[32];
+        std::vector<int32_t> heap_ids, heap_slots;
+        int32_t* ids = stack_ids;
+        int32_t* slots = stack_slots;
+        if (m.used > 32) {
+            heap_ids.resize(m.used); heap_slots.resize(m.used);
+            ids = heap_ids.data(); slots = heap_slots.data();
         }
-        ink_cpu_pairs(m, L, ids.size(), ids.data(), x.data(), out.data(), task.down_scaled);
+        uint32_t miss = 0;
+        for (size_t k = 0; k < m.used; ++k) {
+            const int32_t e = m.x_ids[k];
+            if (L.on_device[size_t(e)]) {
+                std::memset(m.x_out + k * m.hidden, 0, m.hidden * sizeof(float));
+            } else {
+                ids[miss] = e;
+                slots[miss] = int32_t(k);
+                ++miss;
+            }
+        }
+        if (miss) {
+            const size_t up_bytes = ink_row_bytes(L.expert_kind, m.hidden);
+            const size_t down_bytes = ink_row_bytes(L.down_kind, m.ffn);
+            if (sd_ink_cpu_layer(m.cpu, L.expert_kind, L.down_kind, L.gate_up_host, L.down_host, L.gate_up_scale_host, L.down_scale_host,
+                                 m.hidden, m.ffn, up_bytes, down_bytes, m.situ_beta, m.situ_linear_beta, miss, ids, slots, m.x_in,
+                                 m.x_out, task.down_scaled ? 1 : 0) != 0)
+                throw std::runtime_error(sd_cpu_error());
+        }
     } catch (const std::exception& error) {
         if (m.cpu_failure.empty()) m.cpu_failure = error.what();
     }
@@ -1753,8 +2255,9 @@ inline void ink_mix_decode(Device& d, InkEngine& m, const std::vector<float*>& b
     for (size_t i = 0; i < blocks.size(); ++i) table.p[i] = blocks[i];
     InkMixOut o{};
     for (size_t q = 0; q < queries; ++q) { o.out[q] = out[q]; o.weight[q] = weight ? weight[q] : nullptr; }
-    ink_mix_one<<<dim3(unsigned((m.hidden + 255) / 256), unsigned(queries)), 256, 0, d.stream>>>(table, blocks.size(), cur, query, m.hidden,
-                                                                                               o, normed, m.eps);
+    const unsigned gx = (m.hidden <= 4096 && (m.hidden & 3) == 0) ? 1u : unsigned((m.hidden + 255) / 256);
+    ink_mix_one<<<dim3(gx, unsigned(queries)), 256, 0, d.stream>>>(table, blocks.size(), cur, query, m.hidden,
+                                                                   o, normed, m.eps);
     check(hipGetLastError());
 }
 inline void ink_mix_rows(Device& d, InkEngine& m, const std::vector<float*>& blocks, const float* cur, const float* query,
@@ -1786,8 +2289,9 @@ inline void ink_controls(Device& d, InkEngine& m, const InkLayer& L, int first, 
             w.forget[j] = reinterpret_cast<const float*>(forget.data);
         }
         if (w.down[0]) {
-            ink_ctrl_down_one<<<dim3(unsigned((K + 7) / 8), unsigned(count)), 256, 0, d.stream>>>(c, w, H, K, m.ctrl_low);
-            ink_ctrl_up_one<<<dim3(unsigned((H + 255) / 256), unsigned(count)), 256, 0, d.stream>>>(c, w, H, K, m.ctrl_low);
+            ink_ctrl_down_one<<<dim3(unsigned((K + 3) / 4), unsigned(count)), 128, 0, d.stream>>>(c, w, H, K, m.ctrl_low);
+            const unsigned up_gx = (K & 31) == 0 ? unsigned((H + 31) / 32) : unsigned((H + 255) / 256);
+            ink_ctrl_up_one<<<dim3(up_gx, unsigned(count)), 256, 0, d.stream>>>(c, w, H, K, m.ctrl_low);
             check(hipGetLastError());
             return;
         }
@@ -1995,11 +2499,11 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
         ink_controls(d, m, L, 3, 1, c, H, 4 * H, rows);
     }
     if (rows != 1 || messages) ink_norm(d, m.ffn_in, H, L.ffn_norm, m.eps, m.ffn_in, H, rows, H);
-    if (rows == 1 && L.router.kind == 0 && H % 128 == 0 && m.experts <= 256) {
-        // (a decode row: the router and the routing in one launch)
-        ink_router_route<<<unsigned((m.experts + 7) / 8), 256, 0, d.stream>>>(reinterpret_cast<const float*>(L.router.data), m.experts, H,
-                                                                             m.ffn_in, m.router_logits, L.probs_bias, m.used, m.expert_scale,
-                                                                             m.selected, m.weights, m.route_done);
+    if (rows == 1 && L.router.kind == 0 && H % 128 == 0 && m.experts <= 256 && H <= 4096) {
+        // (a decode row: the router and the routing in one launch; 8 experts per block of 256 threads with `in` staged in shared memory)
+        ink_router_route<<<unsigned((m.experts + 7) / 8), 256, H * sizeof(float), d.stream>>>(
+            reinterpret_cast<const float*>(L.router.data), m.experts, H, m.ffn_in, m.router_logits, L.probs_bias, m.used, m.expert_scale,
+            m.selected, m.weights, m.route_done);
     } else {
         ink_linear(d, L.router, m.ffn_in, H, m.router_logits, m.experts, rows);
         ink_route<<<unsigned(rows), 256, 0, d.stream>>>(m.router_logits, L.probs_bias, m.experts, m.used, m.expert_scale, m.selected, m.weights);
@@ -2019,6 +2523,20 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
         ink_by_kind(type, [&](auto kind) {
             constexpr int K = decltype(kind)::value;
             if (!grouped) {
+                if constexpr (K == 40) {
+                    if (cols % 64 == 0 && cols <= 4096) {
+                        ink_experts_nvfp4<<<dim3(unsigned((rows + 31) / 32), unsigned(pairs)), 256, cols * sizeof(float), d.stream>>>(
+                            w, rows, cols, row_bytes, scale, m.selected, m.used, in, shared, out);
+                        return;
+                    }
+                } else if constexpr (K == 8) {
+                    if (cols % 32 == 0 && cols <= 4096) {
+                        const size_t smem = (cols / 4) * 4 + (cols / 32) * 8;
+                        ink_experts_q8<<<dim3(unsigned((rows + 31) / 32), unsigned(pairs)), 256, smem, d.stream>>>(
+                            w, rows, cols, row_bytes, scale, m.selected, m.used, in, shared, out);
+                        return;
+                    }
+                }
                 ink_experts<K><<<grid, 256, 0, d.stream>>>(w, rows, cols, row_bytes, scale, m.selected, m.used, in, shared, out);
             } else if (cols <= 32 * 36) {
                 ink_experts_grouped<K, 36><<<dim3(grid.x, unsigned(m.experts)), 256, 0, d.stream>>>(w, rows, cols, row_bytes, scale, m.starts,
@@ -2068,30 +2586,60 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
         check(hipStreamWaitEvent(m.side, m.fork, 0));
         check(hipMemcpyAsync(m.x_ids, m.selected, m.used * 4, hipMemcpyDeviceToHost, m.side));
         check(hipMemcpyAsync(m.x_in, m.ffn_in, H * 4, hipMemcpyDeviceToHost, m.side));
+#if defined(__HIPCC__)
+        check(hipLaunchHostFunc(m.side, ink_cpu_decode, m.tasks[slot_index].get()));
+#else
         check(cudaLaunchHostFunc(m.side, ink_cpu_decode, m.tasks[slot_index].get()));
+#endif
         check(hipMemcpyAsync(m.cpu_rows, m.x_out, m.used * H * 4, hipMemcpyHostToDevice, m.side));
         check(hipEventRecord(m.joined, m.side));
     } else if (partial) {
-        // (a prompt pass: the experts its pairs chose that are not on the device are copied to the staging area first (pageable copies
-        // from host memory), and the layer's launches read tables pointing at them there, so every pair runs on the device)
+        // (a prompt pass: gather all chosen off-device experts in batches through d.io's double-buffered pinned halves using parallel CPU copy)
         std::vector<int32_t> ids(pairs);
         download(d, ids.data(), m.selected, pairs * 4);
         std::vector<uint8_t> chosen(m.experts, 0);
         for (size_t pair = 0; pair < pairs; ++pair) chosen[size_t(ids[pair])] = 1;
         const size_t up_bytes = 2 * F * ink_row_bytes(L.expert_kind, H), down_bytes = H * ink_row_bytes(L.down_kind, F);
         std::vector<const uint8_t*> up_table = L.host_up_table, down_table = L.host_down_table;
-        size_t staged = 0;
+        std::vector<size_t> missing_ids;
+        missing_ids.reserve(m.experts);
         for (size_t e = 0; e < m.experts; ++e) {
             if (L.on_device[e] || !chosen[e]) continue;
-            uint8_t* up = m.stage_up + staged * up_bytes;
-            uint8_t* down = m.stage_down + staged * down_bytes;
-            upload(d, up, L.gate_up_host + e * up_bytes, up_bytes);
-            upload(d, down, L.down_host + e * down_bytes, down_bytes);
-            up_table[e] = up;
-            down_table[e] = down;
-            ++staged;
+            up_table[e] = m.stage_up + missing_ids.size() * up_bytes;
+            down_table[e] = m.stage_down + missing_ids.size() * down_bytes;
+            missing_ids.push_back(e);
         }
-        if (staged) {
+        if (!missing_ids.empty()) {
+            constexpr size_t half = io_arena_bytes / 2;
+            size_t piece = 0;
+            auto stream_staged = [&](const uint8_t* host_base, uint8_t* dev_base, size_t exp_bytes) {
+                const size_t batch_max = std::max<size_t>(1, half / exp_bytes);
+                std::vector<const uint8_t*> srcs;
+                std::vector<uint8_t*> dsts;
+                std::vector<uint64_t> lens;
+                srcs.reserve(batch_max); dsts.reserve(batch_max); lens.reserve(batch_max);
+                for (size_t idx = 0; idx < missing_ids.size(); ) {
+                    const size_t take_n = std::min(batch_max, missing_ids.size() - idx);
+                    const size_t which = piece % 2;
+                    if (piece >= 2) check(hipEventSynchronize(d.io_halves[which]));
+                    uint8_t* slot = d.io + which * half;
+                    srcs.clear(); dsts.clear(); lens.clear();
+                    for (size_t k = 0; k < take_n; ++k) {
+                        srcs.push_back(host_base + missing_ids[idx + k] * exp_bytes);
+                        dsts.push_back(slot + k * exp_bytes);
+                        lens.push_back(exp_bytes);
+                    }
+                    if (sd_ink_cpu_copy(m.cpu, srcs.data(), dsts.data(), lens.data(), uint32_t(take_n)) != 0)
+                        throw std::runtime_error(sd_cpu_error());
+                    check(hipMemcpyAsync(dev_base + idx * exp_bytes, slot, take_n * exp_bytes, hipMemcpyHostToDevice, d.stream));
+                    check(hipEventRecord(d.io_halves[which], d.stream));
+                    ++piece;
+                    idx += take_n;
+                }
+            };
+            stream_staged(L.gate_up_host, m.stage_up, up_bytes);
+            stream_staged(L.down_host, m.stage_down, down_bytes);
+            d.io_used = io_arena_bytes;
             upload(d, m.pass_up, up_table.data(), m.experts * sizeof(void*));
             upload(d, m.pass_down, down_table.data(), m.experts * sizeof(void*));
             up_tab = m.pass_up;
@@ -2149,25 +2697,56 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
              m.expert_out, H, 0);
         check(hipGetLastError());
     } else {
-    if (up_lanes) {
+    const bool iq_up_q8 = !grouped && H % 256 == 0 && H <= 4096 &&
+                          (L.expert_kind == 16 || L.expert_kind == 17 || L.expert_kind == 19 || L.expert_kind == 22);
+    const bool q2_down_q8 = !grouped && F % 64 == 0 && F <= 4096 && L.down_kind == 42;
+    if (iq_up_q8) {
+        const size_t row_bytes = ink_row_bytes(L.expert_kind, H);
+        const size_t masks_bytes = L.expert_kind == 22 ? 256 * sizeof(uint2) : L.expert_kind == 19 ? 0 : 128 * sizeof(uint2);
+        const size_t smem = (H / 4) * 4 + (H / 32) * 8 + masks_bytes;
+        const dim3 g(unsigned((F + 31) / 32), unsigned(pairs));
+        switch (L.expert_kind) {
+            case 16: ink_experts_situ_iq_q8<16><<<g, 256, smem, d.stream>>>(up_tab, F, H, row_bytes, L.gate_up_scale, m.selected, m.used, m.ffn_in, m.situ_beta, m.situ_linear_beta, m.act, m.ffn_full, m.gate_row0); break;
+            case 17: ink_experts_situ_iq_q8<17><<<g, 256, smem, d.stream>>>(up_tab, F, H, row_bytes, L.gate_up_scale, m.selected, m.used, m.ffn_in, m.situ_beta, m.situ_linear_beta, m.act, m.ffn_full, m.gate_row0); break;
+            case 19: ink_experts_situ_iq_q8<19><<<g, 256, smem, d.stream>>>(up_tab, F, H, row_bytes, L.gate_up_scale, m.selected, m.used, m.ffn_in, m.situ_beta, m.situ_linear_beta, m.act, m.ffn_full, m.gate_row0); break;
+            default: ink_experts_situ_iq_q8<22><<<g, 256, smem, d.stream>>>(up_tab, F, H, row_bytes, L.gate_up_scale, m.selected, m.used, m.ffn_in, m.situ_beta, m.situ_linear_beta, m.act, m.ffn_full, m.gate_row0); break;
+        }
+        check(hipGetLastError());
+    } else if (up_lanes) {
         gemv_rows_of(L.expert_kind, up_tab, 2 * F, H, m.ffn_in, true, m.gate_up, up_lanes);
         ink_situ<<<ink_blocks(pairs * F), 256, 0, d.stream>>>(m.gate_up, F, pairs, m.situ_beta, m.situ_linear_beta, m.act, L.gate_up_scale,
                                                               m.selected);
     } else if (!grouped) {
-        // (a few rows: gate, up and SITU in one launch, a wave a column of the activation)
+        // (a few rows: gate, up and SITU in one launch)
         const size_t row_bytes = ink_row_bytes(L.expert_kind, H);
-        ink_by_kind(L.expert_kind, [&](auto kind) {
-            ink_experts_situ<decltype(kind)::value><<<dim3(unsigned((F + 7) / 8), unsigned(pairs)), 256, 0, d.stream>>>(
+        if (L.expert_kind == 40 && H % 64 == 0 && H <= 4096) {
+            ink_experts_situ_nvfp4<<<dim3(unsigned((F + 31) / 32), unsigned(pairs)), 256, H * sizeof(float), d.stream>>>(
                 up_tab, F, H, row_bytes, L.gate_up_scale, m.selected, m.used, m.ffn_in, m.situ_beta, m.situ_linear_beta, m.act, m.ffn_full,
                 m.gate_row0);
-        });
+        } else if (L.expert_kind == 8 && H % 32 == 0 && H <= 4096) {
+            const size_t smem = (H / 4) * 4 + (H / 32) * 8;
+            ink_experts_situ_q8<<<dim3(unsigned((F + 31) / 32), unsigned(pairs)), 256, smem, d.stream>>>(
+                up_tab, F, H, row_bytes, L.gate_up_scale, m.selected, m.used, m.ffn_in, m.situ_beta, m.situ_linear_beta, m.act, m.ffn_full,
+                m.gate_row0);
+        } else {
+            ink_by_kind(L.expert_kind, [&](auto kind) {
+                ink_experts_situ<decltype(kind)::value><<<dim3(unsigned((F + 7) / 8), unsigned(pairs)), 256, 0, d.stream>>>(
+                    up_tab, F, H, row_bytes, L.gate_up_scale, m.selected, m.used, m.ffn_in, m.situ_beta, m.situ_linear_beta, m.act, m.ffn_full,
+                    m.gate_row0);
+            });
+        }
         check(hipGetLastError());
     } else {
         if (m.tps > 1) throw std::runtime_error("Inkling: a tensor-parallel part's batch experts need the RDNA4 kernels");
         experts(L.expert_kind, up_grid, up_tab, 2 * F, H, 0, L.gate_up_scale, m.ffn_in, true, m.gate_up);
         ink_situ<<<ink_blocks(pairs * F), 256, 0, d.stream>>>(m.gate_up, F, pairs, m.situ_beta, m.situ_linear_beta, m.act);
     }
-    if (down_lanes) {
+    if (q2_down_q8) {
+        const size_t row_bytes = L.down_stride ? L.down_stride : ink_row_bytes(42, F);
+        const size_t smem = (F / 4) * 4 + (F / 32) * 8;
+        ink_experts_q2_0<<<dim3(unsigned((H + 31) / 32), unsigned(pairs)), 256, smem, d.stream>>>(
+            down_tab, H, F, row_bytes, L.down_scale, m.selected, m.used, m.act, false, m.expert_out);
+    } else if (down_lanes) {
         gemv_rows_of(L.down_kind, down_tab, H, F, m.act, false, m.expert_out, down_lanes);
         if (L.down_scale) ink_scale_rows<<<dim3(ink_blocks(H), unsigned(pairs)), 256, 0, d.stream>>>(m.expert_out, L.down_scale, m.selected, pairs, H);
     } else {
@@ -2536,11 +3115,14 @@ int sd_ink_create_tp(void* handle, const sd_ink_model* model, uint64_t context, 
                 L.gate_up_host = static_cast<const uint8_t*>(s.gate_up_host); L.down_host = static_cast<const uint8_t*>(s.down_host);
                 L.gate_up_scale_host = s.gate_up_scale_host; L.down_scale_host = s.down_scale_host;
                 L.on_device.resize(m->experts);
+                bool any_missing = false;
                 for (size_t e = 0; e < m->experts; ++e) {
                     if (!s.gate_up_experts[e] != !s.down_experts[e])
                         throw std::runtime_error("Inkling layer " + std::to_string(i) + ": an expert's two matrices are on the device or off it together");
                     L.on_device[e] = s.gate_up_experts[e] != nullptr;
+                    any_missing |= !L.on_device[e];
                 }
+                if (!any_missing) L.on_device.clear();
             }
         }
         const size_t slots = m->layers + (m->passes - 1) * (m->loop_end - m->loop_start);
@@ -2603,7 +3185,8 @@ int sd_ink_create_tp(void* handle, const sd_ink_model* model, uint64_t context, 
         bool partial = false;
         for (const auto& layer : m->layer) partial = partial || !layer.on_device.empty();
         if (partial) {
-            m->cpu = std::make_shared<InkCpu>(std::max<size_t>(2, std::thread::hardware_concurrency() / 2) - 1);
+            m->cpu = sd_ink_cpu_create(0);
+            if (!m->cpu) throw std::runtime_error(std::string("Inkling CPU workers: ") + sd_cpu_error());
             check(hipStreamCreateWithFlags(&m->side, hipStreamNonBlocking));
             check(hipEventCreateWithFlags(&m->fork, hipEventDisableTiming));
             check(hipEventCreateWithFlags(&m->joined, hipEventDisableTiming));
