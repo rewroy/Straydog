@@ -577,10 +577,11 @@ fn exit_status(status: &std::process::ExitStatus) -> String {
 
 /// Whether a line the worker wrote on stderr is in the log without --verbose. The warm-up's own account stays: how long it took, and what it
 /// placed; so does the account of the host banks a partially resident model page-locked; of the GPU memory freed after the start that the
-/// expert slots took, or could not; and of the drafts a pass offers, which the engine chooses by what its passes cost, at the first choice
-/// and at each change. When the read-ahead hint opens and shuts (Windows) is only with --verbose: it follows the drive's reads, a line every
-/// few seconds through a day of serving, and each request's line already says how many hints were taken and left. The expert store's account
-/// of its evictions against an LRU's and the best possible ones stays: a line every 2^20 uses of decode and verify passes, a few minutes
+/// expert slots took, or could not; and of the drafts a pass offers and those a long match's copy takes, which the engine chooses by
+/// what their passes cost, at the first choice and at each change. When the read-ahead hint opens and shuts (Windows) is only with
+/// --verbose: it follows the drive's reads, a line every few seconds through a day of serving, and each request's line already says how
+/// many hints were taken and left. The expert store's account of its evictions against an LRU's and the best possible ones stays: a line
+/// every 2^20 uses of decode and verify passes, a few minutes
 /// of decoding. A row table's account of its cache (Engram's rows) stays too: a line every 2^20 rows asked, ~20K tokens. So does what
 /// DSpark's confidences met on served drafts: a line every 4096 drafts tried, some minutes of an agent's use. The machine's memory as a start
 /// finds it is a line a start. A read's phases (STRAYDOG_PREFILL_PHASES) are what that switch asks for: written only with it set. A failed
@@ -591,8 +592,8 @@ fn stays_in_the_log(line: &str) -> bool {
     ["Straydog warm", "Straydog filled", "Straydog stopped warming", "Straydog cannot warm", "Straydog host banks", "Straydog speed first",
      "Straydog prefix", "Straydog conversation", "Straydog layer trace:", "Straydog CPU experts", "Straydog GPU read-only host registration:",
      "Straydog VRAM:", "WARN Straydog VRAM:", "WARN Straydog host banks", "WARN Straydog cannot lock more banks", "Straydog drafts:",
-     "Straydog row proofs:", "Straydog layer split", "Straydog expert slots by device", "Straydog pipelined", "Straydog state digest", "Straydog pass:",
-     "Straydog assist profile:", "Straydog expert reuse", "Straydog vision", "Straydog row cache:",
+     "Straydog copies:", "Straydog row proofs:", "Straydog layer split", "Straydog expert slots by device", "Straydog pipelined",
+     "Straydog state digest", "Straydog pass:", "Straydog assist profile:", "Straydog expert reuse", "Straydog vision", "Straydog row cache:",
      "Straydog DSpark calibration", "Straydog memory at the start", "PHASES ", "Straydog could not reset after a failed generation",
      "Straydog failure place: ", "Straydog gather ahead", "Straydog host tier", "Straydog trees:"]
         .iter().any(|start| line.starts_with(start))
@@ -2525,6 +2526,7 @@ mod tests {
     fn the_drafts_a_pass_offers_are_said_in_the_log() {
         assert!(stays_in_the_log("Straydog drafts: 0 18.2 ms/token, 1 16.9, 2 17.4 (accepted 0.93, 0.71); keeping 1"));
         assert!(stays_in_the_log("Straydog drafts: 0 41.0 ms/token, 1 23.8, 2 18.5, 3 16.5 (accepted 0.77, 0.56, 0.33); now 3 (was 1)"));
+        assert!(stays_in_the_log("Straydog copies: 1 draft 5.9 ms/token, 3 drafts 4.8 (a pass of 2 rows 11.7, 4 rows 19.0 ms; kept 0.99); taking 3"));
         assert!(stays_in_the_log("Straydog host banks: 14 of 48 layers page-locked"));
         assert!(stays_in_the_log("PHASES device 0: 9 batches, 432 layers; stream time 5210.4 ms = 578.9 ms a batch"));
         assert!(stays_in_the_log("Straydog could not reset after a failed generation: Straydog GPU: an illegal memory access was encountered \

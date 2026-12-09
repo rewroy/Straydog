@@ -1534,6 +1534,9 @@ pub struct Model {
     /// A partially resident model with a drafter chooses how many drafts a pass offers by what its passes cost ([`width`]); `speculative` is
     /// the most.
     width: Option<width::Chooser>,
+    /// A partially resident model's copies: one draft or the most a pass takes, by what they cost a token (None: `copy_drafts`, as where the
+    /// drafts are held).
+    copy_width: Option<width::CopyWidth>,
     /// Full-residency DFlash2 online expectation-optimal draft width policy (`T(k) / E(k)`).
     dflash2_policy: crate::dflash2::Policy,
     /// The drafts were held by [`Model::pin_drafts`] (a test, or STRAYDOG_PIPELINE_DRAFTS): no width an earlier run chose is taken then.
@@ -1887,6 +1890,7 @@ impl Model {
             passes_with_draft: 0,
             drafts: 0,
             width: None,
+            copy_width: None,
             dflash2_policy: crate::dflash2::Policy::new(),
             drafts_held: false,
             pass_clock: None,
@@ -2094,8 +2098,10 @@ impl Model {
         model.speculative = most;
         model.drafts = start;
         model.width = (model.partial && most > 0).then(|| width::Chooser::new(most, start));
-        // (a partially resident model's rows cost it far more: as many as it drafts)
+        // (a partially resident model's rows cost it far more: as many as it drafts. Its copies, kept nearly whole, take one draft or the most
+        // by what their own passes cost a token: [`width::CopyWidth`])
         model.copy_drafts = if model.partial || most == 0 { start } else { VERIFY_ROWS - 1 };
+        model.copy_width = (model.partial && most > 1).then(|| width::CopyWidth::new(most));
         // (STRAYDOG_PIPELINE_DRAFTS with the pipeline or `freeze`: the drafts of every pass held, not chosen by the passes' times)
         if model.pipeline.frozen_slots() {
             if let Some(drafts) = model.pipeline.drafts() {
@@ -2130,6 +2136,13 @@ impl Model {
             self.copy_drafts = self.drafts;
             self.drafts_held = drafts.is_some();
         }
+    }
+
+    /// The most drafts a long match's copy verifies, held at `drafts` (at most a pass's rows less one) and no longer chosen by what copies
+    /// cost.
+    pub fn hold_copy_drafts(&mut self, drafts: usize) {
+        self.copy_drafts = drafts.min(self.pass_rows() - 1);
+        self.copy_width = None;
     }
 
     /// The width in force of a partially resident model's drafts, once the passes have chosen it (the chooser's first table was given): the width a

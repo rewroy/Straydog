@@ -514,7 +514,8 @@ impl Model {
         // accepted nearly always, and the drafter's steps are saved. The MTP layer still takes the kept rows' pairs.
         let mut ngrams = Ngrams::new();
         ngrams.extend(&self.history);
-        let mut policy = Policy::new(self.copy_drafts + 1);
+        // (the copy's drafts are cut to what each pass may take by its copy_limit)
+        let mut policy = Policy::new(self.pass_rows());
         if let Some(chooser) = self.width.as_mut().filter(|_| !resumed) {
             chooser.begin_request();
         }
@@ -548,7 +549,13 @@ impl Model {
             self.prefetch_ple(&self.history, &[token])?;
             self.phase("PLE prefetch", &mut clock);
             ngrams.push(token);
-            let copy_limit = if force_single_row || !open || plan.probe || self.pipeline.no_copy() { 0 } else { self.copy_drafts.min(max_new - produced - 1).min(self.context.saturating_sub(self.history.len() + 1)) };
+            // (a partially resident model's copies take one draft or the most a pass takes by what they cost a token, unless the drafts
+            // are held)
+            let copy_most = match self.copy_width.as_ref() {
+                Some(copies) if !self.drafts_held => copies.drafts(),
+                _ => self.copy_drafts,
+            };
+            let copy_limit = if force_single_row || !open || plan.probe || self.pipeline.no_copy() { 0 } else { copy_most.min(max_new - produced - 1).min(self.context.saturating_sub(self.history.len() + 1)) };
             let (copy, matched) = ngrams.propose(copy_limit);
             let width = if matched >= LONG_MATCH { policy.width(matched).min(copy.len()) } else { 0 };
             // (a copied token the request refuses could only be rejected: no row is spent on it)
@@ -686,8 +693,13 @@ impl Model {
                     if outcome.chosen != self.drafts {
                         self.drafts = outcome.chosen;
                         self.copy_drafts = outcome.chosen;
-                        policy.set_rows(self.copy_drafts + 1);
                     }
+                }
+            }
+            // (and what a whole copy cost a token goes to the copies' own windows)
+            if copied && !self.drafts_held && self.forced_rows.is_none() {
+                if let Some(line) = self.copy_width.as_mut().and_then(|copies| copies.record(copy_most, drafts.len(), accepted, seconds)) {
+                    eprintln!("{line}");
                 }
             }
             if !assist_measured {

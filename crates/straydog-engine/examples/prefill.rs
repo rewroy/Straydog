@@ -112,7 +112,7 @@ fn main() -> Result<(), String> {
     }
     // --copy-drafts N: the most drafts a long match's copy verifies.
     if let Some(copies) = copy_drafts {
-        model.copy_drafts = copies.min(model.pass_rows() - 1);
+        model.hold_copy_drafts(copies);
     }
     let steps: Vec<String> =
         model.load_seconds.iter().map(|(step, seconds)| format!("{step} {seconds:.2} s")).collect();
