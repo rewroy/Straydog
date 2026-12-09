@@ -43,10 +43,11 @@ const PLE_TABLE: &str = "per_layer_token_embd.weight";
 const VERIFY_ROWS: usize = crate::gpu::VERIFY_MAX;
 /// Most rows a partially resident model's pass takes (gpu/hybrid_slots.hpp, hybrid_rows).
 const PARTIAL_ROWS: usize = 4;
-/// Rows a pass of a short prompt takes: every row is kept, and four cost less per row than a wider pass.
+/// Rows a partially resident model's pass of a short prompt takes: every row is kept, and four cost less per row than a wider pass (a
+/// fully resident model's take up to [`VERIFY_ROWS`]: `Model::prefill_verified`).
 const PROMPT_ROWS: usize = 4;
-/// Longest fully resident prompt that runs as verification passes (about 27 ms per four rows)
-/// rather than as a batched prefill, whose fixed cost is about 110 ms on two R9700s.
+/// Longest fully resident prompt that runs as verification passes (Qwen4 on two R9700: 11 ms for five rows, 16 ms for eight) rather than
+/// as a batched prefill (41 ms for 28 rows).
 const VERIFIED_PREFILL: usize = 16;
 /// Longest prompt batch of a partially resident model on two devices that runs as passes of [`PROMPT_ROWS`] rows, the first device on
 /// the next pass while the second has this one. Two RTX 3090 (IQ3_S, context 262144) read a 23-token prompt in 441 ms as two batches,

@@ -56,11 +56,13 @@ impl Model {
         }
     }
 
-    /// A short prompt through the verification spans, up to [`PROMPT_ROWS`] rows per pass and every row
-    /// kept: its fixed cost is that of a few decode steps rather than of a batched prefill.
+    /// A short prompt through the verification spans, every row kept: its fixed cost is that of a few decode steps rather than of a batched
+    /// prefill. A partially resident model's passes take up to [`PROMPT_ROWS`] rows (four cost it less per row than a wider pass); a fully
+    /// resident one's as many as a verification takes, so a turn's tail after its checkpoint (the generation prompt, five or six tokens)
+    /// is one pass, not two.
     pub(super) fn prefill_verified(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         let mut rows = Vec::with_capacity(tokens.len() * self.weights.shape.hc_width());
-        for chunk in tokens.chunks(PROMPT_ROWS) {
+        for chunk in tokens.chunks(if self.partial { PROMPT_ROWS } else { VERIFY_ROWS }) {
             let (first, embeddings, hidden, _) = self.verify_rows(chunk, false)?;
             let hidden = hidden.ok_or("Straydog verification has no rows")?;
             self.commit(chunk, chunk.len(), &first, &embeddings)?;
