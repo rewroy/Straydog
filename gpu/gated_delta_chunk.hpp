@@ -67,7 +67,7 @@ template<class H> constexpr unsigned gdn_chunk_prep_threads = 256 + 128 * unsign
 template<class H>
 __global__ void __launch_bounds__(gdn_chunk_prep_threads<H>) gdn_chunk_prep(const float* rows, const float* history, const float* coefficients,
                                                       const float* beta, const float* alpha, const float* bias, const float* decay, size_t count,
-                                                      float* scratch) {
+                                                      float* scratch, bool half_pieces = false) {
     constexpr unsigned CT = gdn_chunk_tokens, KS = 129, J = H::value / H::key, THREADS = gdn_chunk_prep_threads<H>, WAVES = THREADS / 32;
     static_assert(H::value % H::key == 0 && J >= 1 && J <= 3 && CT == 16, "one block takes a key head's value heads (three at most)");
     const GdnChunkLayout<H> layout(count);
@@ -148,8 +148,31 @@ __global__ void __launch_bounds__(gdn_chunk_prep_threads<H>) gdn_chunk_prep(cons
     }
     __syncthreads();
 #if defined(__HIPCC__)
-    // The keys and queries as pieces for the scan: a wave a row of four keys a lane, then a thread a key's column of tokens.
-    {
+    // The keys and queries as pieces for the scan: a wave a row of four keys a lane, then a thread a key's column of tokens. (`half_pieces`:
+    // the FP16 scan's operands, each value rounded to FP16 in the first piece's place, the other two not written: gdn_chunk_scan<H, true>)
+    if (half_pieces) {
+        uint16_t* pieces = reinterpret_cast<uint16_t*>(scratch + layout.pieces + (chunk * H::key + kh) * gdn_piece_floats);
+        for (unsigned v = wave; v < 2 * CT; v += WAVES) {
+            const bool query = v >= CT;
+            const unsigned t = query ? v - CT : v;
+            const float* row = (query ? sq : sk) + t * KS + 4 * lane;
+            uint16_t h[4];
+            #pragma unroll
+            for (unsigned e = 0; e < 4; ++e) h[e] = __half_as_ushort(__float2half_rn(row[e]));
+            *reinterpret_cast<uint2*>(pieces + (query ? 3 * 16 * 136 : 0) + t * 136 + 4 * lane) =
+                make_uint2(h[0] | unsigned(h[1]) << 16, h[2] | unsigned(h[3]) << 16);
+        }
+        if (tid < 128) {
+            uint16_t h[16];
+            #pragma unroll
+            for (unsigned t = 0; t < 16; ++t) h[t] = __half_as_ushort(__float2half_rn(sk[t * KS + tid]));
+            #pragma unroll
+            for (unsigned g = 0; g < 2; ++g)
+                *reinterpret_cast<uint4*>(pieces + 2 * 3 * 16 * 136 + tid * 24 + 8 * g) =
+                    make_uint4(h[8 * g] | unsigned(h[8 * g + 1]) << 16, h[8 * g + 2] | unsigned(h[8 * g + 3]) << 16,
+                               h[8 * g + 4] | unsigned(h[8 * g + 5]) << 16, h[8 * g + 6] | unsigned(h[8 * g + 7]) << 16);
+        }
+    } else {
         uint16_t* pieces = reinterpret_cast<uint16_t*>(scratch + layout.pieces + (chunk * H::key + kh) * gdn_piece_floats);
         for (unsigned v = wave; v < 2 * CT; v += WAVES) {
             const bool query = v >= CT;
@@ -292,6 +315,21 @@ __device__ __forceinline__ gdn_f8 gdn_wmma(const gdn_bf8& a, const gdn_bf8& b, c
     return c;
 #endif
 }
+// The FP16 scan's (gdn_chunk_scan<H, true>) fragments: eight values rounded to FP16, and their product with F32 sums.
+typedef _Float16 gdn_h8 __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ gdn_h8 gdn_half(const gdn_f8& x) {
+    gdn_h8 out;
+    #pragma unroll
+    for (unsigned i = 0; i < 8; ++i) out[i] = _Float16(x[i]);
+    return out;
+}
+__device__ __forceinline__ gdn_f8 gdn_hwmma(const gdn_h8& a, const gdn_h8& b, const gdn_f8& c) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#else
+    return c;
+#endif
+}
 // a * b of two pieced fragments (16x16x16): the six larger products of nine, the three small ones summed apart from the three large.
 __device__ __forceinline__ gdn_f8 gdn_product(const gdn_bf8 (&a)[3], const gdn_bf8 (&b)[3]) {
     gdn_f8 large = {}, small = {};
@@ -337,8 +375,10 @@ __device__ __forceinline__ gdn_f8 gdn_product(const gdn_bf8 (&a)[3], const gdn_b
 // columns a tile, the layout the products read it in); the chunk's pieces are staged in LDS once for the heads, the next chunk's
 // loaded into registers while this one's products run. Every 16 x 16 product here (M0^T k, M0^T q, W P, B C, the update) is a sum
 // of bf16 pieces' products whose operand fragments are the layout the previous result was left in.
+// Half (the default, STRAYDOG_GDN_SCAN unset; as CUDA's gdn_chunk_scan_h<H, 1>): every product's operands rounded to FP16 instead, a product one
+// FP16 WMMA with F32 sums, the keys and queries the FP16 values gdn_chunk_prep left in the first piece's place (its `half_pieces`).
 constexpr unsigned gdn_chunk_scan_threads = 192;
-template<class H>
+template<class H, bool Half>
 __global__ void __launch_bounds__(gdn_chunk_scan_threads) gdn_chunk_scan(float* state, size_t count, const float* scratch, float* output, float* history) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     constexpr unsigned CT = gdn_chunk_tokens, THREADS = gdn_chunk_scan_threads, PIECE_WORDS = gdn_piece_floats / 4, J = H::value / H::key;
@@ -376,6 +416,13 @@ __global__ void __launch_bounds__(gdn_chunk_scan_threads) gdn_chunk_scan(float* 
         #pragma unroll
         for (unsigned ks = 0; ks < 4; ++ks) {
             __builtin_amdgcn_sched_barrier(0);   // (else every step's fragment loads are issued ahead, and the registers the next chunk's inputs need go)
+            if constexpr (Half) {
+                const unsigned kk = 64 * hk + 16 * ks + 8 * lh;
+                const gdn_h8 b = gdn_half(m[ks]);
+                ph = gdn_hwmma(*reinterpret_cast<const gdn_h8*>(skp + lc * 136 + kk), b, ph);
+                qh = gdn_hwmma(*reinterpret_cast<const gdn_h8*>(sqp + lc * 136 + kk), b, qh);
+                continue;
+            }
             gdn_bf8 b[3], ak[3], aq[3];
             gdn_pieces(m[ks], b);
             const unsigned kk = 64 * hk + 16 * ks + 8 * lh;
@@ -389,7 +436,7 @@ __global__ void __launch_bounds__(gdn_chunk_scan_threads) gdn_chunk_scan(float* 
             pl = gdn_wmma(ak[0], b[2], pl); pl = gdn_wmma(ak[1], b[1], pl); pl = gdn_wmma(ak[2], b[0], pl);
             ql = gdn_wmma(aq[0], b[2], ql); ql = gdn_wmma(aq[1], b[1], ql); ql = gdn_wmma(aq[2], b[0], ql);
         }
-        gdn_f8 pt = pl + ph, st = ql + qh;
+        gdn_f8 pt = Half ? ph : pl + ph, st = Half ? qh : ql + qh;
         #pragma unroll
         for (unsigned i = 0; i < 8; ++i) { sex[wave][0][i][lane] = pt[i]; sex[wave][1][i][lane] = st[i]; }
         __syncthreads();
@@ -399,24 +446,32 @@ __global__ void __launch_bounds__(gdn_chunk_scan_threads) gdn_chunk_scan(float* 
         // this lane's accumulator already is
         gdn_f8 cr, wf;
         {
-            gdn_bf8 pieces[3], wa[3];
-            gdn_pieces(pt, pieces);
             #pragma unroll
             for (unsigned i = 0; i < 8; ++i) wf[i] = sw[j][lc][8 * lh + i];
-            gdn_pieces(wf, wa);
-            const gdn_f8 d = gdn_product(wa, pieces);
+            gdn_f8 d;
+            if constexpr (Half) d = gdn_hwmma(gdn_half(wf), gdn_half(pt), gdn_f8{});
+            else {
+                gdn_bf8 pieces[3], wa[3];
+                gdn_pieces(pt, pieces);
+                gdn_pieces(wf, wa);
+                d = gdn_product(wa, pieces);
+            }
             #pragma unroll
             for (unsigned i = 0; i < 8; ++i) cr[i] = u[i] - d[i];
         }
         gdn_bf8 cp[3];
-        gdn_pieces(cr, cp);
+        if constexpr (!Half) gdn_pieces(cr, cp);
         if (hk == 0 && (full || active)) {
-            gdn_bf8 ba[3];
             gdn_f8 bf;
             #pragma unroll
             for (unsigned i = 0; i < 8; ++i) bf[i] = sb[j][lc][8 * lh + i];
-            gdn_pieces(bf, ba);
-            const gdn_f8 d = gdn_product(ba, cp);
+            gdn_f8 d;
+            if constexpr (Half) d = gdn_hwmma(gdn_half(bf), gdn_half(cr), gdn_f8{});
+            else {
+                gdn_bf8 ba[3];
+                gdn_pieces(bf, ba);
+                d = gdn_product(ba, cp);
+            }
             #pragma unroll
             for (unsigned i = 0; i < 8; ++i) {
                 const unsigned t = 8 * lh + i;
@@ -429,15 +484,20 @@ __global__ void __launch_bounds__(gdn_chunk_scan_threads) gdn_chunk_scan(float* 
         #pragma unroll
         for (unsigned i = 0; i < 8; ++i) ce[i] = (lh == 1 && i == 7 ? 1.0f : sv[j][1][8 * lh + i]) * cr[i];
         gdn_bf8 cb[3];
-        gdn_pieces(ce, cb);
+        gdn_h8 ch;
+        if constexpr (Half) ch = gdn_half(ce);
+        else gdn_pieces(ce, cb);
         #pragma unroll
         for (unsigned kt = 0; kt < 4; ++kt) {
-            gdn_bf8 a[3];
-            #pragma unroll
-            for (unsigned k = 0; k < 3; ++k) a[k] = *reinterpret_cast<const gdn_bf8*>(skt + (k * 128 + 64 * hk + 16 * kt + lc) * 24 + 8 * lh);
             gdn_f8 acc = {};
-            acc = gdn_wmma(a[2], cb[0], acc); acc = gdn_wmma(a[1], cb[1], acc); acc = gdn_wmma(a[0], cb[2], acc);
-            acc = gdn_wmma(a[1], cb[0], acc); acc = gdn_wmma(a[0], cb[1], acc); acc = gdn_wmma(a[0], cb[0], acc);
+            if constexpr (Half) acc = gdn_hwmma(*reinterpret_cast<const gdn_h8*>(skt + (64 * hk + 16 * kt + lc) * 24 + 8 * lh), ch, acc);
+            else {
+                gdn_bf8 a[3];
+                #pragma unroll
+                for (unsigned k = 0; k < 3; ++k) a[k] = *reinterpret_cast<const gdn_bf8*>(skt + (k * 128 + 64 * hk + 16 * kt + lc) * 24 + 8 * lh);
+                acc = gdn_wmma(a[2], cb[0], acc); acc = gdn_wmma(a[1], cb[1], acc); acc = gdn_wmma(a[0], cb[2], acc);
+                acc = gdn_wmma(a[1], cb[0], acc); acc = gdn_wmma(a[0], cb[1], acc); acc = gdn_wmma(a[0], cb[0], acc);
+            }
             // the state's own decay is F32 fused multiply-adds (g_end as two floats: its rounding is a coherent loss each chunk), the matrix core's
             // sum is the small change alone: added into the state itself its accumulation drops the sum's low bits towards zero, a shrinking of the
             // state each chunk (the outputs of a long-memory head ended 10x to 100x further from an F64 scan than the token scan's)
@@ -478,6 +538,13 @@ __global__ void __launch_bounds__(128) gdn_post_rows(const float* recurrent, con
     output[index] = x / sqrtf(sum[0] / 128.0f + 1e-6f) * norm[col] * hc_sigmoid(gate[index]);
 }
 #endif
+
+// The scan's form (STRAYDOG_GDN_SCAN, read once per Device): fp32 the F32 kernel (CUDA gdn_chunk_scan_f32; RDNA4 the bf16 pieces of
+// gdn_chunk_scan<H, false>, about F32's bits), fp16x2 CUDA's two-piece form, anything else (unset) the FP16 form; CUDA before sm_80 the F32 one.
+inline int gdn_scan_form_named(const char* name) {
+    const std::string form = name ? name : "";
+    return form == "fp32" ? 0 : form == "fp16x2" ? 2 : 1;
+}
 
 #if !defined(__HIPCC__)
 // 16 bytes from global memory to shared memory without a register in between (Ampere and later): copies in flight while the matrix is multiplied.
@@ -896,12 +963,6 @@ __global__ void __launch_bounds__(32 * gdn_scan_warps) gdn_chunk_scan_h(float* s
 #endif
 }
 
-// The CUDA scan's form (STRAYDOG_GDN_SCAN, read once per Device) from sm_80: fp32 gdn_chunk_scan_f32, fp16x2 the two-piece form, anything else
-// (unset) the FP16 form; before sm_80 gdn_chunk_scan_f32.
-inline int gdn_scan_form_named(const char* name) {
-    const std::string form = name ? name : "";
-    return form == "fp32" ? 0 : form == "fp16x2" ? 2 : 1;
-}
 template<class H>
 void gdn_chunk_scan_cuda(Device& d, float* state, size_t count, const float* scratch, float* output, float* history) {
     if (d.gdn_scan_form < 0) d.gdn_scan_form = d.mma_f16 ? gdn_scan_form_named(std::getenv("STRAYDOG_GDN_SCAN")) : 0;

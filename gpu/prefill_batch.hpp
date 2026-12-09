@@ -203,11 +203,18 @@ void gdn_prefill(Device& d, void* const* pointers, const int* kinds, void* conv,
         // A long read's chunk goes through the chunked scan (gated_delta_chunk.hpp): its first kernel convolves, normalizes and packs, its
         // second scans and moves the convolution's history on.
         if (d.gdn_chunked && count > 1 && GdnChunkLayout<H>(count).total <= d.input_capacity) {
+            // (the scan's form, read once a Device: FP16 operands, or with STRAYDOG_GDN_SCAN=fp32 the bf16 pieces that carry about F32's bits)
+            if (d.gdn_scan_form < 0) d.gdn_scan_form = gdn_scan_form_named(std::getenv("STRAYDOG_GDN_SCAN")) == 0 ? 0 : 1;
+            const bool half = d.gdn_scan_form == 1;
             gdn_chunk_prep<H><<<dim3(unsigned((count + gdn_chunk_tokens - 1) / gdn_chunk_tokens), unsigned(H::key)), gdn_chunk_prep_threads<H>, 0, d.stream>>>(rows,
                 static_cast<const float*>(conv), static_cast<const float*>(pointers[5]), beta + first * H::value, alpha + first * H::value,
-                static_cast<const float*>(pointers[6]), static_cast<const float*>(pointers[7]), count, d.input);
-            gdn_chunk_scan<H><<<unsigned(H::key * 8), gdn_chunk_scan_threads, 0, d.stream>>>(static_cast<float*>(recurrent), count, d.input, rows,
-                static_cast<float*>(conv));
+                static_cast<const float*>(pointers[6]), static_cast<const float*>(pointers[7]), count, d.input, half);
+            if (half)
+                gdn_chunk_scan<H, true><<<unsigned(H::key * 8), gdn_chunk_scan_threads, 0, d.stream>>>(static_cast<float*>(recurrent), count, d.input,
+                    rows, static_cast<float*>(conv));
+            else
+                gdn_chunk_scan<H, false><<<unsigned(H::key * 8), gdn_chunk_scan_threads, 0, d.stream>>>(static_cast<float*>(recurrent), count, d.input,
+                    rows, static_cast<float*>(conv));
             gdn_post_rows<<<unsigned(count * H::value), 128, 0, d.stream>>>(rows, gate + first * H::gate, static_cast<const float*>(pointers[8]),
                 post + first * H::gate);
             continue;

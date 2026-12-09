@@ -1409,7 +1409,11 @@ for bit. A deliberate numerical change is checked against an F32-GEMM run, then 
   gdn_conv_runs, gdn_normalize_qk and gdn_pack_values. `gdn_chunk_scan` keeps the state in WMMA accumulators and does
   every product against it in bf16 pieces: a value is three bf16 (each the leading 8 bits of what the ones before
   leave), a product is six of the nine pieces' products with F32 sums, which carries about F32's bits (FP16 operands
-  would round every product to 11). The F32 FMA form of the same algebra measured 1.3x slower than delta_split_sequence
+  would round every product to 11). That form is now `STRAYDOG_GDN_SCAN=fp32`; by default every product takes FP16
+  operands, one WMMA with F32 sums, as CUDA's tensor-core scan (gdn_chunk_scan<H, true>, the keys and queries rounded
+  once by gdn_chunk_prep): Qwen4 UD-Q4_K_XL on two R9700, a fresh 8K read 0.762 to 0.734 s; the first logits after 8K
+  prompts KL 3.5e-5 and 3.5e-7 from the bf16-piece scan (English, Japanese); chunked against token-by-token at 3001
+  tokens (Qwen3.8, tests/chunked_scan_gpu.rs) KL 1.2e-4, where the token scan at another batch width moves 5.9e-4. The F32 FMA form of the same algebra measured 1.3x slower than delta_split_sequence
   on an R9700: its operands stream through LDS a float an FMA, and a chunk's products are too small to tile (24 heads x
   128 columns of state).
   The layer's output norm after it (`gdn_post_rows`) is `gdn_post`'s tree of sums with five of its seven barriers replaced by shuffles:
