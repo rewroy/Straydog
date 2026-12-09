@@ -520,6 +520,43 @@ int sd_prefill_embed(void* handle,uint64_t layer,const float* embeddings,uint64_
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
+// The embeddings `from` staged (sd_prefill_embed, layer `layer`'s workspace) into `to`'s, device to device, and tiled there: a batch that
+// starts on both devices (a layer in parts) crosses the host once. The copy starts once `from`'s stream has the rows, and `from`'s
+// later work (the span that writes over them) waits until they have left.
+int sd_prefill_embed_peer(void* from,void* to,uint64_t layer,uint64_t steps) {
+    try {
+        Device& a=device(from);
+        Device& b=device(to);
+        auto rows=[&](Device& d) {
+            auto found=d.decoder.find(size_t(layer));
+            if (found==d.decoder.end() || !steps || steps>found->second.capacity)
+                throw std::runtime_error("prefill embeddings have no compatible resident layer");
+            return found->second.workspace+size_t(steps)*4*prefill_hidden(d);
+        };
+        if (a.qwen_model!=b.qwen_model || prefill_hidden(a)!=prefill_hidden(b))
+            throw std::runtime_error("prefill embeddings between devices of different models");
+        const float* source=rows(a);
+        float* target=rows(b);
+        const size_t width=prefill_hidden(b),row=4*width;
+        on_device(a.ordinal,[&]() { check(hipEventRecord(a.handoff,a.stream)); });
+        on_device(b.ordinal,[&]() {
+            check(hipStreamWaitEvent(b.stream,a.handoff,0));
+            check(hipMemcpyPeerAsync(target,b.ordinal,source,a.ordinal,size_t(steps)*width*4,b.stream));
+            check(hipEventRecord(b.handoff,b.stream));
+            float* hidden=target-size_t(steps)*row;
+            with_qwen_model(b.qwen_model,[&](auto m) {
+                prefill_tile<decltype(m)><<<unsigned((size_t(steps)*row+255)/256),256,0,b.stream>>>(target,size_t(steps),hidden);
+            });
+            check(hipGetLastError());
+        });
+        on_device(a.ordinal,[&]() { check(hipStreamWaitEvent(a.stream,b.handoff,0)); });
+#if !defined(__HIPCC__)
+        on_device(a.ordinal,[&]() { flush_launches(a); });
+        on_device(b.ordinal,[&]() { flush_launches(b); });
+#endif
+        return 0;
+    } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
 int sd_prefill_ple(void* handle,void* const* pointers,const int* kinds,void* history,uint64_t steps,
                    const float* embeddings,uint64_t layer) {
     try {

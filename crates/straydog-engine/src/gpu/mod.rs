@@ -332,6 +332,14 @@ pub fn prefill_handoff(from: &Backend, to: &Backend, from_layer: usize, to_layer
     Ok(())
 }
 
+/// The prompt embeddings `from` took ([`Backend::prefill_embed`], layer `layer`'s workspace) into `to`'s, device to device, and tiled
+/// there: a batch that starts on both devices crosses the host once.
+pub fn prefill_embed_peer(from: &Backend, to: &Backend, layer: usize, steps: u64) -> Result<()> {
+    // SAFETY: two live devices; the native side checks both workspaces against `steps`.
+    check(unsafe { ffi::sd_prefill_embed_peer(from.handle, to.handle, layer as u64, steps) })?;
+    Ok(())
+}
+
 /// A prompt batch through layers [begin, end) of two devices' parts (see [`Backend::set_parts`]); the last `output_rows` rows
 /// from the second.
 #[allow(clippy::too_many_arguments)]

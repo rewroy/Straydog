@@ -2131,6 +2131,14 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_prefill_embed_peer(
+        from: *mut ::std::os::raw::c_void,
+        to: *mut ::std::os::raw::c_void,
+        layer: u64,
+        steps: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_mtp_prompt_rows(
         handle: *mut ::std::os::raw::c_void,
         pointers: *const *mut ::std::os::raw::c_void,

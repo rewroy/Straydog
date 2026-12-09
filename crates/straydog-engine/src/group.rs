@@ -705,6 +705,12 @@ impl Group {
     }
 
     pub fn prefill_embed(&mut self, layer: usize, embeddings: &[f32]) -> Result<()> {
+        // (a layer in parts: the first device takes the rows from the host, the second from it, device to device)
+        if self.in_parts(layer, layer + 1) && self.backends.len() == 2 {
+            self.backends[0].prefill_embed(layer, embeddings)?;
+            let steps = (embeddings.len() / self.shape.hidden) as u64;
+            return crate::gpu::prefill_embed_peer(&self.backends[0], &self.backends[1], layer, steps);
+        }
         if self.in_parts(layer, layer + 1) {
             return self.backends.iter_mut().try_for_each(|backend| backend.prefill_embed(layer, embeddings));
         }

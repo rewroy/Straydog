@@ -627,6 +627,9 @@ int sd_prefill_settle(void* handle);
 /* Start a prompt in layer's decoder workspace from its embeddings (steps rows of the model's hidden width), each
    row repeated into the four hyper-connection streams on the device. */
 int sd_prefill_embed(void* handle, uint64_t layer, const float* embeddings, uint64_t steps);
+/* The embeddings sd_prefill_embed staged on `from` (layer's workspace, steps rows) copied device to device into `to`'s and tiled
+   there, as sd_prefill_embed would have: a batch starting on both devices crosses the host once. */
+int sd_prefill_embed_peer(void* from, void* to, uint64_t layer, uint64_t steps);
 /* Feed the MTP layer (`layer`, on this device) one batch of prompt pairs at `position`: the
    hidden rows are `previous` (one row, or none) then rows first .. of the prompt rows left in
    `stash`'s decoder workspace (of stash_layer), the embeddings (count x hidden) come from the host,
