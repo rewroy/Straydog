@@ -19,12 +19,14 @@ pub const MODEL: &str = "Qwen3.8-Flash-Next";
 pub const QWEN4: &str = "Qwen4-35B-A3B";
 /// The model of the bundles read on demand.
 pub const DEEPSEEK: &str = "DeepSeek-V4.1-Flash-1017";
+/// Inkling-2-Mini, read on demand from its one GGUF (crate::arch::inkling2).
+pub const INKLING: &str = "Inkling-2-Mini";
 /// The bundles' providers: who quantized the model.
 pub const ISTA: &str = "ISTA-DASLab";
 pub const UNSLOTH: &str = "Unsloth";
 
-/// Every pinned bundle: Qwen3.8's, DeepSeek-V4.1's, then Qwen4's.
-pub const BUNDLES: [Id; 13] = [
+/// Every pinned bundle: Qwen3.8's, DeepSeek-V4.1's, Qwen4's, then Inkling-2-Mini's.
+pub const BUNDLES: [Id; 15] = [
     Id { model: MODEL, provider: ISTA, quant: "Q2_0" },
     Id { model: MODEL, provider: ISTA, quant: "IQ2_XS" },
     Id { model: MODEL, provider: ISTA, quant: "IQ3_XXS" },
@@ -38,6 +40,8 @@ pub const BUNDLES: [Id; 13] = [
     Id { model: DEEPSEEK, provider: ISTA, quant: "IQ2_XXS" },
     Id { model: DEEPSEEK, provider: UNSLOTH, quant: "UD-IQ1_M" },
     Id { model: QWEN4, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
+    Id { model: INKLING, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
+    Id { model: INKLING, provider: UNSLOTH, quant: "UD-Q8_K_XL" },
 ];
 
 /// The provider label of a bundle no release pins: the GGUF files of a directory given as the model, read as they are, with no pinned
@@ -101,12 +105,13 @@ pub fn register_local(root: &std::path::Path) -> Result<Id, String> {
     }
     // The model: the first part of the one GGUF (or split GGUF) of an architecture the engine computes; its parts by their split
     // numbers, every one there.
-    const COMPUTED: [&str; 2] = ["qwen4exp", "deepseek41"];
+    const COMPUTED: [&str; 3] = ["qwen4exp", "deepseek41", crate::arch::inkling2::ARCHITECTURE];
     let firsts: Vec<usize> = (0..headers.len())
         .filter(|&at| COMPUTED.contains(&headers[at].1.architecture.as_str()) && headers[at].1.shard_index == 0).collect();
     let first = match firsts[..] {
         [at] => at,
-        [] => return Err(format!("{} holds no GGUF of a model Straydog computes (Qwen3.8's or Qwen4's, qwen4exp; DeepSeek-V4.1's, deepseek41)",
+        [] => return Err(format!("{} holds no GGUF of a model Straydog computes (Qwen3.8's or Qwen4's, qwen4exp; DeepSeek-V4.1's, deepseek41; \
+                                  Inkling-2-Mini's, inkling2_loop)",
                                  root.display())),
         _ => return Err(format!("{} holds more than one model: {}", root.display(),
                                 firsts.iter().map(|&at| headers[at].0.name.as_str()).collect::<Vec<_>>().join(", "))),
@@ -137,10 +142,12 @@ pub fn register_local(root: &std::path::Path) -> Result<Id, String> {
     }
     let first = shards[0].1.clone();
     let deepseek = architecture == "deepseek41";
+    // (Inkling-2-Mini: read on demand from its GGUF alone, as DeepSeek-V4.1 is)
+    let inkling = architecture == crate::arch::inkling2::ARCHITECTURE;
     // (Qwen's shape by its declared sizes; DeepSeek-V4.1's hyperparameters are read again when the model is placed, where a bundle that keeps
     // Engram's in tensors gives them)
-    let shape = if deepseek { None } else { Some(crate::shape::Shape::of(&first)?) };
-    let model = shape.map_or(DEEPSEEK, |shape| shape.model);
+    let shape = if deepseek || inkling { None } else { Some(crate::shape::Shape::of(&first)?) };
+    let model = if inkling { INKLING } else { shape.map_or(DEEPSEEK, |shape| shape.model) };
     // A DeepSeek-V4.1 bundle's Engram files beside it, read on demand as its shards are.
     let sidecars: Vec<Sidecar> = if deepseek {
         headers.iter().filter(|(asset, header)| header.architecture == ENGRAM_ARCHITECTURE
@@ -149,7 +156,7 @@ pub fn register_local(root: &std::path::Path) -> Result<Id, String> {
     } else {
         Vec::new()
     };
-    let resources = if deepseek { Vec::new() } else {
+    let resources = if deepseek || inkling { Vec::new() } else {
         ["tokenizer.json", "chat_template.jinja", "config.json"].map(|name| {
             let bytes = std::fs::metadata(root.join(name)).map_err(|exc| format!("{}: {name} is needed beside the model: {exc}", root.display()))?.len();
             Ok::<_, String>(Asset { name: name.to_string(), bytes, sha256: String::new() })
@@ -173,6 +180,9 @@ pub fn register_local(root: &std::path::Path) -> Result<Id, String> {
     // (DeepSeek-V4.1's state a token by its compressed layers, as a pinned bundle's; one whose metadata does not give them takes a pinned one's)
     let state_per_token = match shape {
         Some(shape) => crate::model::state_per_token(true, shape),
+        // (Inkling-2-Mini: the K and V rows of its 8 full-attention layer slots in FP16; the 40 sliding-window slots keep rings of the
+        // window and a batch whatever the context)
+        None if inkling => 8 * 2 * 1024 * 2,
         None => match crate::arch::deepseek41::Hparams::from_header(&first) {
             Ok(hp) => hp.layers.iter().enumerate()
                 .filter_map(|(layer, plan)| plan.compressed.filter(|compressed| compressed.kv_source == layer))
@@ -183,13 +193,13 @@ pub fn register_local(root: &std::path::Path) -> Result<Id, String> {
     };
     let footprint = Footprint { dense, experts, tables, state_per_token };
     // (Qwen3.8's MTP drafter is a file of its own, pinned: an unpinned bundle of it reads the pinned drafter as a pinned one does)
-    let drafter = if deepseek { None } else {
+    let drafter = if deepseek || inkling { None } else {
         BUNDLES.into_iter().find(|id| id.model == model && !id.is_on_demand()).map(bundle).transpose()?.and_then(|pinned| pinned.drafter)
     };
     let label = root.file_name().and_then(|name| name.to_str()).filter(|name| !name.is_empty()).unwrap_or("unpinned");
     let id = Id { model, provider: LOCAL, quant: Box::leak(label.to_string().into_boxed_str()) };
     let shard_assets: Vec<Asset> = shards.into_iter().map(|(asset, _)| asset).collect();
-    let on_demand = deepseek.then(|| OnDemand {
+    let on_demand = (deepseek || inkling).then(|| OnDemand {
         model: model.to_string(), architecture: architecture.clone(), quantization: id.quant.to_string(), shards: shard_assets.clone(),
         verity: vec![String::new(); shard_assets.len()], resources: Vec::new(), sidecars,
     });
@@ -236,13 +246,15 @@ pub struct Model {
     pub license_url: &'static str,
 }
 
-pub const MODELS: [Model; 3] = [
+pub const MODELS: [Model; 4] = [
     Model { name: MODEL, creator: "Qwen", license: "Qwen Community License 1.0",
             license_url: "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE" },
     Model { name: DEEPSEEK, creator: "DeepSeek", license: "MIT",
             license_url: "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017" },
     Model { name: QWEN4, creator: "Qwen", license: "Apache-2.0",
             license_url: "https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/LICENSE" },
+    Model { name: INKLING, creator: "Thinking Machines", license: "Apache-2.0",
+            license_url: "https://huggingface.co/thinkingmachines/Inkling-2-Mini" },
 ];
 
 /// The model `name` (as [`MODELS`] has it).
@@ -288,7 +300,7 @@ impl Id {
 
     /// Whether its shards are read on demand (DeepSeek-V4.1's) rather than loaded whole (Qwen3.8's).
     pub fn is_on_demand(self) -> bool {
-        self.model == DEEPSEEK
+        self.model == DEEPSEEK || self.model == INKLING
     }
 
     /// Whether no release pins it ([`LOCAL`]): its files are read as they are.
@@ -960,11 +972,13 @@ pub fn qwen_vision_in(root: &std::path::Path, model: &str) -> Option<std::path::
 /// trees are built once from the files into Straydog's data directory ([`tree_path`]), and the
 /// worker checks every block it uses against them. A model whose official repository gives its
 /// tokenizer and chat template has them pinned too, as resources (read whole and hashed).
-/// The manifest pinning DeepSeek-V4.1's bundles of a provider: Unsloth's, ISTA-DASLab's (GSQ-RCO).
-fn on_demand_manifest_text(provider: &str) -> Option<&'static str> {
-    match provider {
-        UNSLOTH => Some(include_str!("assets_deepseek41.json")),
-        ISTA => Some(include_str!("assets_deepseek41_gsq.json")),
+/// The manifest pinning a model's on-demand bundles of a provider: DeepSeek-V4.1's (Unsloth's, ISTA-DASLab's GSQ-RCO), Inkling-2-Mini's
+/// (Unsloth's).
+fn on_demand_manifest_text(model: &str, provider: &str) -> Option<&'static str> {
+    match (model, provider) {
+        (DEEPSEEK, UNSLOTH) => Some(include_str!("assets_deepseek41.json")),
+        (DEEPSEEK, ISTA) => Some(include_str!("assets_deepseek41_gsq.json")),
+        (INKLING, UNSLOTH) => Some(include_str!("assets_inkling2.json")),
         _ => None,
     }
 }
@@ -1004,7 +1018,7 @@ fn verity_of(item: &Value) -> Result<String, String> {
 /// The manifest pinning an on-demand bundle.
 fn on_demand_manifest(id: Id) -> Result<Value, String> {
     let quantization = id.quant;
-    let text = on_demand_manifest_text(id.provider).filter(|_| id.is_on_demand() && BUNDLES.contains(&id))
+    let text = on_demand_manifest_text(id.model, id.provider).filter(|_| id.is_on_demand() && BUNDLES.contains(&id))
         .ok_or_else(|| format!("{id} is not a bundle read on demand"))?;
     let manifest: Value = serde_json::from_str(text).map_err(|exc| exc.to_string())?;
     if manifest["schema"] != 1 || manifest["model"] != id.model || manifest["provider"] != id.provider || !manifest["architecture"].is_string()
@@ -1101,6 +1115,7 @@ pub fn architecture_of(id: Id) -> Result<String, String> {
 pub fn context_limit(id: Id) -> Result<usize, String> {
     match architecture_of(id)?.as_str() {
         "deepseek41" => Ok(crate::arch::deepseek41::CONTEXT_LIMIT),
+        crate::arch::inkling2::ARCHITECTURE => Ok(crate::arch::inkling2::CONTEXT_LIMIT),
         _ => crate::shape::of_model(id.model).map(|shape| shape.context).ok_or_else(|| format!("unsupported Straydog bundle: {id}")),
     }
 }
@@ -1318,8 +1333,11 @@ mod tests {
             assert!(!pins.shards.is_empty() && pins.shards.iter().all(|asset| asset.sha256.len() == 64), "{id}");
             let sources = on_demand_sources(id).unwrap();
             assert_eq!(sources.len(), pins.shards.len() + pins.resources.len() + pins.sidecars.len(), "{id}");
-            assert_eq!(pins.model, DEEPSEEK);
+            assert_eq!(pins.model, id.model);
         }
+        // Inkling-2-Mini: one GGUF a bundle, from Unsloth's repository at its revision, nothing beside it
+        let inkling = on_demand(Id { model: INKLING, provider: UNSLOTH, quant: "UD-Q8_K_XL" }).unwrap();
+        assert_eq!((inkling.architecture.as_str(), inkling.shards.len(), inkling.resources.len()), (crate::arch::inkling2::ARCHITECTURE, 1, 0));
         assert!(on_demand(ds("UD-IQ2_XXS")).unwrap().resources.is_empty());
         // ISTA's GSQ-RCO DeepSeek-V4.1: four shards and the Engram tables beside them, apart from
         // Qwen3.8's IQ2_XS
@@ -1355,11 +1373,11 @@ mod tests {
     }
 
     /// A model's context limit is its own: every DeepSeek-V4.1 bundle's 1048576, every Qwen3.8 bundle's 262144, Qwen4's 262144 (its
-    /// GGUF declares 1048576, past what the GPU library addresses).
+    /// GGUF declares 1048576, past what the GPU library addresses), Inkling-2-Mini's 1048576.
     #[test]
     fn a_bundles_context_limit_is_its_models() {
         for id in bundles() {
-            let expected = if id.model == DEEPSEEK { 1_048_576 } else { 262_144 };
+            let expected = if id.model == DEEPSEEK || id.model == INKLING { 1_048_576 } else { 262_144 };
             assert_eq!(context_limit(id).unwrap(), expected, "{id}");
         }
         assert_eq!((context_limit(ds("IQ2_XS")).unwrap(), context_limit(qw("IQ3_S")).unwrap()), (1 << 20, 1 << 18));
@@ -1403,7 +1421,7 @@ mod tests {
         // 0.1.3's names: the GSQ-RCO files' quantizations, the model without its release
         assert_eq!(Id::find(None, None, "GSQ-RCO-IQ2_XXS"), Ok(Id { model: DEEPSEEK, provider: ISTA, quant: "IQ2_XXS" }));
         assert_eq!(Id::find(Some("DeepSeek-V4.1-Flash"), None, "UD-IQ1_M"), Id::find(Some(DEEPSEEK), None, "UD-IQ1_M"));
-        assert_eq!(models(), [MODEL, DEEPSEEK, QWEN4]);
+        assert_eq!(models(), [MODEL, DEEPSEEK, QWEN4, INKLING]);
         assert!(models().iter().all(|name| model(name).is_some()));
         assert_eq!(unsloth_qwen.to_string(), "Qwen3.8-Flash-Next / Unsloth / UD-IQ1_M");
         // a bundle's three labels name it alone

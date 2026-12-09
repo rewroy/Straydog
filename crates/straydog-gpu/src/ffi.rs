@@ -3272,3 +3272,177 @@ unsafe extern "C" {
         hidden_proj_out: *mut f32,
     ) -> ::std::os::raw::c_int;
 }
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sd_ink_matrix {
+    pub data: *const ::std::os::raw::c_void,
+    pub rows: u64,
+    pub cols: u64,
+    pub kind: i32,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sd_ink_layer {
+    pub q: sd_ink_matrix,
+    pub k: sd_ink_matrix,
+    pub v: sd_ink_matrix,
+    pub gate: sd_ink_matrix,
+    pub out: sd_ink_matrix,
+    pub rel: sd_ink_matrix,
+    pub sink: sd_ink_matrix,
+    pub k_dyn: sd_ink_matrix,
+    pub v_dyn: sd_ink_matrix,
+    pub router: sd_ink_matrix,
+    pub attn_norm: *const f32,
+    pub q_norm: *const f32,
+    pub k_norm: *const f32,
+    pub v_norm: *const f32,
+    pub q_clip: *const f32,
+    pub rel_clip: *const f32,
+    pub rel_bias: *const f32,
+    pub k_conv: *const f32,
+    pub v_conv: *const f32,
+    pub attn_post_conv: *const f32,
+    pub ffn_post_conv: *const f32,
+    pub attn_res_query: *const f32,
+    pub attn_res_queries: u64,
+    pub ffn_res_query: *const f32,
+    pub ffn_norm: *const f32,
+    pub probs_bias: *const f32,
+    pub gate_up: *const ::std::os::raw::c_void,
+    pub down: *const ::std::os::raw::c_void,
+    pub gate_up_scale: *const f32,
+    pub down_scale: *const f32,
+    pub expert_kind: i32,
+    pub down_kind: i32,
+    pub swa: i32,
+    pub msg_query: *const f32,
+    pub ctrl_down: [sd_ink_matrix; 4usize],
+    pub ctrl_gain: [sd_ink_matrix; 4usize],
+    pub ctrl_forget: [sd_ink_matrix; 4usize],
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sd_ink_model {
+    pub hidden: u64,
+    pub heads: u64,
+    pub kv_heads: u64,
+    pub head_dim: u64,
+    pub rel: u64,
+    pub rel_extent: u64,
+    pub window: u64,
+    pub conv: u64,
+    pub block: u64,
+    pub experts: u64,
+    pub used: u64,
+    pub ffn: u64,
+    pub vocab: u64,
+    pub vocab_unpadded: u64,
+    pub loop_start: u64,
+    pub loop_end: u64,
+    pub passes: u64,
+    pub rank: u64,
+    pub layers: u64,
+    pub log_floor: u64,
+    pub eps: f32,
+    pub qk_clip: f32,
+    pub rel_clip: f32,
+    pub log_alpha: f32,
+    pub situ_beta: f32,
+    pub situ_linear_beta: f32,
+    pub expert_scale: f32,
+    pub softcap: f32,
+    pub embed: sd_ink_matrix,
+    pub head: sd_ink_matrix,
+    pub embed_norm: *const f32,
+    pub output_norm: *const f32,
+    pub output_res_query: *const f32,
+    pub layer: *const sd_ink_layer,
+}
+unsafe extern "C" {
+    pub fn sd_ink_create(
+        handle: *mut ::std::os::raw::c_void,
+        model: *const sd_ink_model,
+        context: u64,
+        max_rows: u64,
+        engine: *mut *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_create_part(
+        handle: *mut ::std::os::raw::c_void,
+        model: *const sd_ink_model,
+        context: u64,
+        max_rows: u64,
+        step_begin: u64,
+        step_end: u64,
+        engine: *mut *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_forward_pair(
+        handle_first: *mut ::std::os::raw::c_void,
+        first: *mut ::std::os::raw::c_void,
+        handle_second: *mut ::std::os::raw::c_void,
+        second: *mut ::std::os::raw::c_void,
+        tokens: *const u32,
+        rows: u64,
+        position: u64,
+        logits: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_create_tp(
+        handle: *mut ::std::os::raw::c_void,
+        model: *const sd_ink_model,
+        context: u64,
+        max_rows: u64,
+        step_begin: u64,
+        step_end: u64,
+        tp: u64,
+        tps: u64,
+        engine: *mut *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_link_tp(
+        handle_first: *mut ::std::os::raw::c_void,
+        first: *mut ::std::os::raw::c_void,
+        handle_second: *mut ::std::os::raw::c_void,
+        second: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_forward_tp(
+        handle_first: *mut ::std::os::raw::c_void,
+        first: *mut ::std::os::raw::c_void,
+        handle_second: *mut ::std::os::raw::c_void,
+        second: *mut ::std::os::raw::c_void,
+        tokens: *const u32,
+        rows: u64,
+        position: u64,
+        logits: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_forward(
+        handle: *mut ::std::os::raw::c_void,
+        engine: *mut ::std::os::raw::c_void,
+        tokens: *const u32,
+        rows: u64,
+        position: u64,
+        logits: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_reset(
+        handle: *mut ::std::os::raw::c_void,
+        engine: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_destroy(
+        handle: *mut ::std::os::raw::c_void,
+        engine: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}

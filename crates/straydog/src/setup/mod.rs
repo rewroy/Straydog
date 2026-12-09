@@ -718,7 +718,7 @@ mod tests {
         assert!(said.contains("2 x GPU (31.9 GiB each)") || said.contains("GPUs (ROCm/HIP)"), "{said}");
         let first = said.lines().find(|line| line.contains("1) ")).unwrap_or_default();
         assert!(first.contains("DeepSeek-V4.1-Flash-1017") && first.contains("Unsloth") && first.contains("UD-IQ1_M") && first.contains("recommended"), "{said}");
-        assert!(said.contains("Please give a number from 1 to 13."), "{said}");
+        assert!(said.contains("Please give a number from 1 to 15."), "{said}");
         assert_eq!(outcome.bundle, straydog_engine::bundle::Id { model: straydog_engine::bundle::DEEPSEEK, provider: straydog_engine::bundle::UNSLOTH, quant: "UD-IQ1_M" });
         assert_eq!(outcome.extras, [Extra::Vision]);
         assert_eq!(outcome.place.bundle, root.join("models").join("DeepSeek-V4.1-Flash-1017").join("Unsloth-UD-IQ1_M"));
@@ -826,7 +826,7 @@ mod tests {
         assert_eq!((q38["provider"].as_str(), q38["creator"].as_str()), (Some("ISTA-DASLab"), Some("Qwen")));
         // each bundle's most context: its model's, whatever this machine is recommended
         for bundle in bundles {
-            let most = if bundle["model"] == "DeepSeek-V4.1-Flash-1017" { 1_048_576 } else { 262_144 };
+            let most = if bundle["model"] == "DeepSeek-V4.1-Flash-1017" || bundle["model"] == "Inkling-2-Mini" { 1_048_576 } else { 262_144 };
             assert_eq!(bundle["context_max"].as_u64(), Some(most), "{bundle}");
             assert!(bundle["context"].as_u64().unwrap() <= most);
         }

@@ -999,6 +999,48 @@ int sd_dflash2_draft(void* handle, uint64_t start_pos, uint64_t block_size, cons
 int sd_dflash2_head(void* handle, const void* head_weight, int head_kind, uint64_t vocabulary, uint64_t split,
                     void* peer_head, uint64_t rows, unsigned int top_count, float* best_out, float* hidden_proj_out);
 
+/* Inkling-2-Mini (inkling2_loop): a device's weights, by pointer, and a pass of token rows. A matrix's rows are its outputs, its
+ * cols its inputs, kind its GGML type; the routed experts are experts x rows x cols. */
+typedef struct sd_ink_matrix { const void* data; uint64_t rows, cols; int32_t kind; } sd_ink_matrix;
+typedef struct sd_ink_layer {
+    sd_ink_matrix q, k, v, gate, out, rel, sink, k_dyn, v_dyn, router;
+    const float *attn_norm, *q_norm, *k_norm, *v_norm, *q_clip, *rel_clip, *rel_bias, *k_conv, *v_conv, *attn_post_conv, *ffn_post_conv;
+    const float* attn_res_query; uint64_t attn_res_queries;
+    const float *ffn_res_query, *ffn_norm, *probs_bias;
+    const void *gate_up, *down; const float *gate_up_scale, *down_scale;   /* per-expert scales where the GGUF has them, else none */
+    int32_t expert_kind;   /* the gate/up experts' GGML type: NVFP4 (40), Q8_0, BF16, or a K-quant, IQ type, Q2_0 or MXFP4 */
+    int32_t down_kind;     /* the down experts' GGML type, from the same set */
+    int32_t swa;
+    const float* msg_query; sd_ink_matrix ctrl_down[4], ctrl_gain[4], ctrl_forget[4];
+} sd_ink_layer;
+typedef struct sd_ink_model {
+    uint64_t hidden, heads, kv_heads, head_dim, rel, rel_extent, window, conv, block, experts, used, ffn, vocab, vocab_unpadded;
+    uint64_t loop_start, loop_end, passes, rank, layers, log_floor;
+    float eps, qk_clip, rel_clip, log_alpha, situ_beta, situ_linear_beta, expert_scale, softcap;
+    sd_ink_matrix embed, head;
+    const float *embed_norm, *output_norm, *output_res_query;
+    const sd_ink_layer* layer;
+} sd_ink_model;
+int sd_ink_create(void* handle, const sd_ink_model* model, uint64_t context, uint64_t max_rows, void** engine);
+// An engine for the layer slots [step_begin, step_end) of a pass in their order of execution (0, UINT64_MAX: all): their state on this
+// device. Two such parts run a pass with sd_ink_forward_pair.
+int sd_ink_create_part(void* handle, const sd_ink_model* model, uint64_t context, uint64_t max_rows, uint64_t step_begin, uint64_t step_end,
+                       void** engine);
+// A pass on two devices: engine `first` (the pass's first steps) then engine `second` (the rest); logits (the last row's) or null.
+int sd_ink_forward_pair(void* handle_first, void* first, void* handle_second, void* second, const uint32_t* tokens, uint64_t rows,
+                        uint64_t position, float* logits);
+// A tensor-parallel part `tp` of `tps` (1 or 2): its share of the heads, of each expert's rows and columns, and of the vocabulary;
+// the model's matrices are this device's copies of the whole ones.
+int sd_ink_create_tp(void* handle, const sd_ink_model* model, uint64_t context, uint64_t max_rows, uint64_t step_begin, uint64_t step_end,
+                     uint64_t tp, uint64_t tps, void** engine);
+// Two tensor-parallel parts' sums linked; then a pass on both (logits of the whole vocabulary, or null).
+int sd_ink_link_tp(void* handle_first, void* first, void* handle_second, void* second);
+int sd_ink_forward_tp(void* handle_first, void* first, void* handle_second, void* second, const uint32_t* tokens, uint64_t rows,
+                      uint64_t position, float* logits);
+int sd_ink_forward(void* handle, void* engine, const uint32_t* tokens, uint64_t rows, uint64_t position, float* logits);
+int sd_ink_reset(void* handle, void* engine);
+int sd_ink_destroy(void* handle, void* engine);
+
 #ifdef __cplusplus
 }
 #endif

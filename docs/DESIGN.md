@@ -2086,3 +2086,34 @@ expert-cache state and page-locked layer count when comparing startup with a war
   Both were measured against the alternatives.
 - **DeepSeek-V4.1's template is Straydog's own** (§7.1): a template that misrenders tool calls
   costs every turn a full prompt.
+
+## 13. Inkling-2-Mini
+
+Thinking Machines' Inkling-2-Mini (GGUF architecture `inkling2_loop`, Unsloth's UD-Q4_K_XL and UD-Q8_K_XL pinned) runs whole in VRAM
+from its one GGUF, read on demand as DeepSeek-V4.1's bundles are (`crates/straydog-engine/src/arch/inkling2`, `gpu/inkling2.hpp`).
+
+- **Shape.** 24 layers whose middle twelve run three times: 48 layer slots, each with its own K/V and convolution state. Attention
+  without rotary positions: a relative-position bias (a 16-wide projection of each query against a 1,024-row table), a sink logit
+  per head, a 1,024-position window in 40 slots and the whole sequence in 8. Short convolutions on K, V and both outputs, attention
+  over the depth's block outputs instead of a plain residual, controls that move the looped passes' inputs by messages from the
+  pass before, and 128 experts under a sigmoid router (NVFP4 with per-expert scales, the last four layers Q8_0 or BF16).
+- **State.** K and V in FP16: the 8 full-attention slots keep every position (32,768 bytes a token), the 40 window slots a ring of
+  the window and a batch whatever the context.
+- **Prompts.** Batches of 2,048 rows with no wait between them. The dense projections are FP16 GEMMs of the Q8_0 matrices expanded
+  once a call (F32 GEMMs for the F32 router and controls); a batch's experts are grouped by expert and multiplied on the matrix
+  cores with FP16 inputs (the NVFP4 weights exact in FP16 times their scale); the attention runs flash-style on the matrix cores,
+  the bias of a tile's distances one more product; the convolutions run over rows in parallel.
+- **Decode.** One captured graph a token, its position read on the device. Kernels that each did one small step are one launch:
+  a mix and its norm, the three controls of a looped pass, the router and its routing, gate, up and SITU. The attention splits the
+  keys over blocks in number by the position's bucket (a captured variant each), and merges with the gate.
+- **Two GPUs.** Tensor-parallel halves of every slot: each device holds its half of the heads (their projections' rows, the output
+  projection's columns), of each expert's gate and up rows and down columns, and of the vocabulary; the output projection's and the
+  experts' partial sums are added over the devices' sum link inside the captured passes; everything else runs on both. A part's
+  column slices are laid out again on its device (read as half of each whole row they ran at half the bandwidth).
+- **Numerics.** Decode's products are F32 on the GGML weights; a batch's are FP16-input matrix products, as a resident model's
+  prefill. Two devices add their halves in another order than one: the prompt's logits match within KL 1e-9 on most prompts, and
+  where a router's choice is close it can move (KL ~2e-3 on a 2.5K-token prompt; one device's own 2,048- and 4,096-row batches
+  differ as much there).
+
+Measured on 2x R9700 (UD-Q4_K_XL, served, 2026-12-10): decode 82.3 tok/s on one GPU and 97.2 on two, 75.2 and 92.0 after an
+8,744-token prompt read in 2.90 s and 2.19 s.

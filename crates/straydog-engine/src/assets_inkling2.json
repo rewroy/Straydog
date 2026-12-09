@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "model": "Inkling-2-Mini",
+  "provider": "Unsloth",
+  "architecture": "inkling2_loop",
+  "repository": "unsloth/Inkling-2-Mini-GGUF",
+  "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+  "bundles": {
+    "UD-Q4_K_XL": {
+      "assets": [
+        {
+          "name": "Inkling-2-Mini-UD-Q4_K_XL.gguf",
+          "source_path": "Inkling-2-Mini-UD-Q4_K_XL.gguf",
+          "bytes": 17629760736,
+          "sha256": "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3",
+          "verity": "5ccad4e94cb75538527887fe9c8a4e58992ddbd25ec77f8ad0392498f34c7ad1"
+        }
+      ]
+    },
+    "UD-Q8_K_XL": {
+      "assets": [
+        {
+          "name": "Inkling-2-Mini-UD-Q8_K_XL.gguf",
+          "source_path": "Inkling-2-Mini-UD-Q8_K_XL.gguf",
+          "bytes": 22867452896,
+          "sha256": "2da51788d43a17e1f033bec420fa83ba9cb87ac1f0130dc9135a4d2ed2678b68",
+          "verity": "b580c7099a784cc725538568a33e24a66f45ab75ffa48ea857ba13486441f571"
+        }
+      ]
+    }
+  }
+}

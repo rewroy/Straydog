@@ -145,6 +145,8 @@ impl Served for Handle {
 pub(crate) fn main(args: &WorkerArgs, plan: &Plan, output: Output, report: &(dyn Fn(&str, u64, u64) + Sync)) -> Result<(), String> {
     match bundle::architecture_of(args.bundle()?)?.as_str() {
         "deepseek41" => run::<deepseek41::serve::Engines>(args, plan, output, report, deepseek41::serve::place),
+        straydog_engine::arch::inkling2::ARCHITECTURE => run::<straydog_engine::arch::inkling2::Engines>(args, plan, output, report,
+                                                                                                       straydog_engine::arch::inkling2::place),
         other => Err(format!("no engine for the {other} architecture")),
     }
 }

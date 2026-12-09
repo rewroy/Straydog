@@ -8,8 +8,8 @@
 # Straydog
 
 A local inference engine with an OpenAI-compatible server, packaged as one executable per GPU
-backend. It serves pinned GGUF bundles of **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash-1017** and
-**Qwen4-35B-A3B**.
+backend. It serves pinned GGUF bundles of **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash-1017**,
+**Qwen4-35B-A3B** and **Inkling-2-Mini**.
 
 Supported platforms:
 - **Linux + AMD GPUs (ROCm)** — primary ROCm/HIP target (RDNA4 by default).
@@ -86,6 +86,10 @@ straydog -m ~/models/qwen4 -gpu 0,1 --api-key-file ~/.straydog-key
 # or with its DFlash2 drafter (~0.8 GB download)
 straydog fetch-dflash --model-draft ~/models/qwen4-dflash2 --model-name Qwen4-35B-A3B
 straydog -m ~/models/qwen4 -md ~/models/qwen4-dflash2 -gpu 0,1 --api-key-file ~/.straydog-key
+
+# Inkling-2-Mini (whole in VRAM; with two GPUs each runs half of every layer)
+straydog fetch -m ~/models/inkling --model-name Inkling-2-Mini --quant UD-Q4_K_XL
+straydog -m ~/models/inkling -gpu 0,1 --api-key-file ~/.straydog-key
 ```
 
 Before they download, `straydog setup` and the `fetch` commands read one small file from this repository's
@@ -125,13 +129,16 @@ recommended ahead of ISTA-DASLab bundles by `straydog setup`.
 | | ISTA-DASLab | `IQ2_XS` | 68.0 GB | |
 | | ISTA-DASLab | `Q2_0` | 66.4 GB | fastest |
 | Qwen4-35B-A3B | Unsloth | `UD-Q4_K_XL` | 37.2 GB | Apache-2.0; MTP layer in the model's GGUF |
+| Inkling-2-Mini | Unsloth | `UD-Q4_K_XL` | 17.6 GB | Apache-2.0; whole in VRAM |
+| | Unsloth | `UD-Q8_K_XL` | 22.9 GB | |
 
 Settings written by `0.1.3` and earlier (`GSQ-RCO-IQ2_XXS`, `GSQ-RCO-IQ2_XS`, `DeepSeek-V4.1-Flash`)
 continue to map to the corresponding ISTA-DASLab bundles automatically.
 
 GGUF files of these models that no release pins (another quantization, a file you made) start too:
 give their directory (or one of their files) as `-m`. They must be the model's architecture at a size
-Straydog computes (Qwen3.8-Flash-Next's or Qwen4-35B-A3B's `qwen4exp`, DeepSeek-V4.1's `deepseek41`),
+Straydog computes (Qwen3.8-Flash-Next's or Qwen4-35B-A3B's `qwen4exp`, DeepSeek-V4.1's `deepseek41`, Inkling-2-Mini's
+`inkling2_loop`),
 well-formed GGUFs with every part of a split there, and a Qwen model needs `tokenizer.json`,
 `chat_template.jinja` and `config.json` beside them. The bundle is named `local`, its quantization
 being the directory's name. Such files are read as they are: no SHA-256, no verity tree, and no check

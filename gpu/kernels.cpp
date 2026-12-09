@@ -1318,3 +1318,4 @@ int sd_copy_allocation(void* handle,void* target,const void* source) {
 #include "qwen_vision.hpp"
 #include "dspark_attention.hpp"
 #include "dflash2.hpp"
+#include "inkling2.hpp"

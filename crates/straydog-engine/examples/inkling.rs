@@ -1,0 +1,249 @@
+//! Inkling-2-Mini (inkling2_loop) on one GPU from its GGUF, for checking the engine's arithmetic: a prompt's last logits, the
+//! greedy continuation, and the logits written out for a comparison with a reference.
+//!
+//! cargo run --release --features hip -p straydog-engine --example inkling -- MODEL.gguf [--prompt TEXT | --tokens FILE]
+//!     [--generate N] [--context N] [--rows N] [--vram GIB] [--dump FILE] [--gpus 2 [--split STEP]]
+//! --gpus 2: the pass's layer slots [0, STEP) on device 0 and the rest on device 1, a prompt's batches overlapping.
+//! --gpus 2 --tp: each device a tensor-parallel half of every layer slot (heads, experts' rows, vocabulary).
+//! TOKENS FILE: a JSON array of token ids. --dump writes the prompt's last row's logits (the unpadded vocabulary, F32 LE).
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::path::PathBuf;
+
+use straydog_engine::gpu::Backend;
+use straydog_gguf::Metadata;
+use straydog_gpu::ffi;
+
+fn main() -> Result<(), String> {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut option = |name: &str| -> Option<String> {
+        let at = args.iter().position(|arg| arg == name)?;
+        args.remove(at);
+        (at < args.len()).then(|| args.remove(at))
+    };
+    let prompt = option("--prompt");
+    let tokens_file = option("--tokens");
+    let generate: usize = option("--generate").map_or(16, |value| value.parse().unwrap());
+    let context: usize = option("--context").map_or(8192, |value| value.parse().unwrap());
+    let max_rows: usize = option("--rows").map_or(256, |value| value.parse().unwrap());
+    // (the device's budget: the most VRAM the weights, the state and the pass buffers may take)
+    let vram: f64 = option("--vram").map_or(30.0, |value| value.parse().unwrap());
+    let dump = option("--dump").map(PathBuf::from);
+    let gpus: usize = option("--gpus").map_or(1, |value| value.parse().unwrap());
+    let split: Option<u64> = option("--split").map(|value| value.parse().unwrap());
+    let tensor_parallel = args.iter().position(|arg| arg == "--tp").map(|at| { args.remove(at); }).is_some();
+    let path = PathBuf::from(args.first().ok_or("usage: inkling MODEL.gguf [--prompt TEXT | --tokens FILE]")?);
+    let file = std::fs::File::open(&path).map_err(|exc| exc.to_string())?;
+    let header = straydog_gguf::inspect(&mut std::io::BufReader::new(&file)).map_err(|exc| exc.to_string())?;
+    if header.architecture != "inkling2_loop" {
+        return Err(format!("{} is {}, not inkling2_loop", path.display(), header.architecture));
+    }
+    // SAFETY: a read-only mapping of a file this process does not write.
+    let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|exc| exc.to_string())?;
+    let started = std::time::Instant::now();
+    let mut devices = Vec::new();
+    let mut uploads = Vec::new();
+    let mut info = HashMap::new();
+    for ordinal in 0..gpus {
+        let mut gpu = Backend::new(ordinal, (vram * f64::from(1u32 << 30)) as u64)?;
+        // (a batch's dense projections as GEMMs)
+        gpu.configure_gemm(16, false)?;
+        let mut buffers = HashMap::new();
+        for tensor in &header.tensors {
+            let bytes = &map[tensor.offset as usize..(tensor.offset + tensor.bytes) as usize];
+            buffers.insert(tensor.name.clone(), gpu.upload_bytes(bytes)?);
+            info.insert(tensor.name.clone(), (tensor.quant_type, tensor.dimensions.clone()));
+        }
+        devices.push(gpu);
+        uploads.push(buffers);
+    }
+    eprintln!("uploaded {} tensors to {gpus} device(s) in {:.1} s", header.tensors.len(), started.elapsed().as_secs_f64());
+    let mut engines = Vec::new();
+    let mut described = Vec::new();
+    let mut split_at = 0;
+    for (index, buffers) in uploads.iter().enumerate() {
+    let pointer = |name: &str| -> *const c_void { buffers.get(name).map_or(std::ptr::null(), |buffer| buffer.base() as *const c_void) };
+    let floats = |name: &str| pointer(name) as *const f32;
+    let matrix = |name: &str| -> ffi::sd_ink_matrix {
+        match info.get(name) {
+            Some((kind, dims)) => ffi::sd_ink_matrix { data: pointer(name), rows: dims[1], cols: dims[0], kind: *kind as i32 },
+            None => ffi::sd_ink_matrix { data: std::ptr::null(), rows: 0, cols: 0, kind: 0 },
+        }
+    };
+    let key = |name: &str| -> Result<&Metadata, String> {
+        header.metadata.get(&format!("inkling2_loop.{name}")).ok_or_else(|| format!("no inkling2_loop.{name}"))
+    };
+    let integer = |name: &str| -> Result<u64, String> { key(name)?.integer().map(|value| value as u64).ok_or_else(|| format!("{name} is not an integer")) };
+    let float = |name: &str| -> Result<f32, String> { key(name)?.float().map(|value| value as f32).ok_or_else(|| format!("{name} is not a number")) };
+    let layers = integer("block_count")? as usize;
+    let swa: Vec<bool> = key("attention.sliding_window_pattern")?.array().ok_or("no window pattern")?.iter()
+        .map(|value| matches!(value, Metadata::Bool(true))).collect();
+    let (loop_start, loop_end) = (integer("loop.start")?, integer("loop.end")?);
+    let mut plan = Vec::new();
+    for il in 0..layers {
+        let t = |suffix: &str| format!("blk.{il}.{suffix}");
+        let res_queries = info.get(&t("attn_res_query.weight")).map_or(0, |(_, dims)| dims.get(1).copied().unwrap_or(1));
+        // SAFETY: plain data, every field set below or zero.
+        let mut layer: ffi::sd_ink_layer = unsafe { std::mem::zeroed() };
+        layer.q = matrix(&t("attn_q.weight"));
+        layer.k = matrix(&t("attn_k.weight"));
+        layer.v = matrix(&t("attn_v.weight"));
+        layer.gate = matrix(&t("attn_gate.weight"));
+        layer.out = matrix(&t("attn_output.weight"));
+        layer.rel = matrix(&t("attn_rel.weight"));
+        layer.sink = matrix(&t("attn_sink_proj.weight"));
+        layer.k_dyn = matrix(&t("attn_k_conv_proj.weight"));
+        layer.v_dyn = matrix(&t("attn_v_conv_proj.weight"));
+        layer.router = matrix(&t("ffn_gate_inp.weight"));
+        layer.attn_norm = floats(&t("attn_norm.weight"));
+        layer.q_norm = floats(&t("attn_q_inp_norm.weight"));
+        layer.k_norm = floats(&t("attn_k_inp_norm.weight"));
+        layer.v_norm = floats(&t("attn_v_inp_norm.weight"));
+        layer.q_clip = floats(&t("attn_q_clip.weight"));
+        layer.rel_clip = floats(&t("attn_rel_clip.weight"));
+        layer.rel_bias = floats(&t("attn_rel_bias.weight"));
+        layer.k_conv = floats(&t("attn_k_conv.weight"));
+        layer.v_conv = floats(&t("attn_v_conv.weight"));
+        layer.attn_post_conv = floats(&t("attn_post_conv.weight"));
+        layer.ffn_post_conv = floats(&t("ffn_post_conv.weight"));
+        layer.attn_res_query = floats(&t("attn_res_query.weight"));
+        layer.attn_res_queries = res_queries;
+        layer.ffn_res_query = floats(&t("ffn_res_query.weight"));
+        layer.ffn_norm = floats(&t("ffn_norm.weight"));
+        layer.probs_bias = floats(&t("exp_probs_b.bias"));
+        layer.gate_up = pointer(&t("ffn_gate_up_exps.weight"));
+        layer.down = pointer(&t("ffn_down_exps.weight"));
+        layer.gate_up_scale = floats(&t("ffn_gate_up_exps.scale"));
+        layer.down_scale = floats(&t("ffn_down_exps.scale"));
+        layer.expert_kind = info.get(&t("ffn_gate_up_exps.weight")).map_or(0, |(kind, _)| *kind as i32);
+        layer.down_kind = info.get(&t("ffn_down_exps.weight")).map_or(0, |(kind, _)| *kind as i32);
+        layer.swa = i32::from(swa[il]);
+        if (loop_start..loop_end).contains(&(il as u64)) {
+            layer.msg_query = floats(&t("loop_msg_query.weight"));
+            for (c, role) in ["q", "k", "v", "ffn"].iter().enumerate() {
+                layer.ctrl_down[c] = matrix(&t(&format!("loop_{role}_ctrl_down.weight")));
+                layer.ctrl_gain[c] = matrix(&t(&format!("loop_{role}_ctrl_gain.weight")));
+                layer.ctrl_forget[c] = matrix(&t(&format!("loop_{role}_ctrl_forget.weight")));
+            }
+        }
+        plan.push(layer);
+    }
+    let heads = key("attention.head_count")?.array().and_then(|items| items.first()).and_then(Metadata::integer).ok_or("no head count")? as u64;
+    let kv_heads = key("attention.head_count_kv")?.array().and_then(|items| items.first()).and_then(Metadata::integer).ok_or("no kv heads")? as u64;
+    let vocab = info.get("output.weight").ok_or("no output")?.1[1];
+    // SAFETY: plain data, every field set below.
+    let mut model: ffi::sd_ink_model = unsafe { std::mem::zeroed() };
+    model.hidden = integer("embedding_length")?;
+    model.heads = heads;
+    model.kv_heads = kv_heads;
+    model.head_dim = integer("attention.key_length")?;
+    model.rel = integer("attention.relative_length")?;
+    model.rel_extent = integer("attention.relative_extent")?;
+    model.window = integer("attention.sliding_window")?;
+    model.conv = integer("shortconv.l_cache")?;
+    model.block = integer("attn_res.block_size")?;
+    model.experts = integer("expert_count")?;
+    model.used = integer("expert_used_count")?;
+    model.ffn = integer("expert_feed_forward_length")?;
+    model.vocab = vocab;
+    model.vocab_unpadded = integer("vocab_size_unpadded")?;
+    model.loop_start = loop_start;
+    model.loop_end = loop_end;
+    model.passes = integer("loop.count")?;
+    model.rank = integer("loop.gate_rank")?;
+    model.layers = layers as u64;
+    model.log_floor = integer("attention.log_scale_floor")?;
+    model.eps = float("attention.layer_norm_rms_epsilon")?;
+    model.qk_clip = float("attention.qk_clip")?;
+    model.rel_clip = float("attention.relative_clip")?;
+    model.log_alpha = float("attention.log_scale_alpha")?;
+    model.situ_beta = float("activation.situ_beta")?;
+    model.situ_linear_beta = float("activation.situ_linear_beta")?;
+    model.expert_scale = float("expert_weights_scale")?;
+    model.softcap = float("final_logit_softcapping")?;
+    model.embed = matrix("token_embd.weight");
+    model.head = matrix("output.weight");
+    model.embed_norm = floats("token_embd_norm.weight");
+    model.output_norm = floats("output_norm.weight");
+    model.output_res_query = floats("output_res_query.weight");
+    model.layer = plan.as_ptr();
+    // (two devices: the first takes the slots before the split; by default the split that evens their time out)
+    let steps = model.layers + (model.passes - 1) * (model.loop_end - model.loop_start);
+    let at = split.unwrap_or(steps / 2 + 2);
+    split_at = at;
+    let (begin, end) = match (gpus, index) { (1, _) => (0, u64::MAX), _ if tensor_parallel => (0, u64::MAX), (_, 0) => (0, at), _ => (at, u64::MAX) };
+    let (part, parts) = if tensor_parallel && gpus > 1 { (index as u64, gpus as u64) } else { (0, 1) };
+    let mut engine: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the model's pointers are this device's uploads, alive while `uploads` is.
+    if unsafe { ffi::sd_ink_create_tp(devices[index].handle(), &model, context as u64, max_rows as u64, begin, end, part, parts, &mut engine) } != 0 {
+        return Err(straydog_gpu::last_error().to_string());
+    }
+    engines.push(engine);
+    described.push((model, plan));
+    }
+    if gpus > 1 && !tensor_parallel { eprintln!("the pass split at step {split_at}"); }
+    if gpus > 1 && tensor_parallel {
+        eprintln!("tensor-parallel halves on {gpus} devices");
+        // SAFETY: the two live parts on their devices.
+        if unsafe { ffi::sd_ink_link_tp(devices[0].handle(), engines[0], devices[1].handle(), engines[1]) } != 0 {
+            return Err(straydog_gpu::last_error().to_string());
+        }
+    }
+    let model = described[0].0;
+    let text = straydog_engine::text::Text::from_gguf(&header).map_err(|exc| exc.to_string())?;
+    let tokens: Vec<u32> = match (&prompt, &tokens_file) {
+        (_, Some(file)) => serde_json::from_slice(&std::fs::read(file).map_err(|exc| exc.to_string())?).map_err(|exc| exc.to_string())?,
+        (Some(prompt), None) => text.encode(prompt).map_err(|exc| exc.to_string())?,
+        (None, None) => return Err("give --prompt or --tokens".into()),
+    };
+    eprintln!("{} prompt tokens", tokens.len());
+    let vocabulary = model.vocab_unpadded as usize;
+    let mut logits = vec![0f32; vocabulary];
+    let forward = |rows: &[u32], position: usize, logits: Option<&mut Vec<f32>>| -> Result<(), String> {
+        let out = logits.map_or(std::ptr::null_mut(), |logits| logits.as_mut_ptr());
+        // SAFETY: live engines on their devices, tokens and logits of the sizes given (or no logits).
+        let status = unsafe {
+            if engines.len() == 1 {
+                ffi::sd_ink_forward(devices[0].handle(), engines[0], rows.as_ptr(), rows.len() as u64, position as u64, out)
+            } else if tensor_parallel {
+                ffi::sd_ink_forward_tp(devices[0].handle(), engines[0], devices[1].handle(), engines[1], rows.as_ptr(), rows.len() as u64,
+                                       position as u64, out)
+            } else {
+                ffi::sd_ink_forward_pair(devices[0].handle(), engines[0], devices[1].handle(), engines[1], rows.as_ptr(), rows.len() as u64,
+                                         position as u64, out)
+            }
+        };
+        if status != 0 { return Err(straydog_gpu::last_error().to_string()); }
+        Ok(())
+    };
+    let read = std::time::Instant::now();
+    let chunks = tokens.len().div_ceil(max_rows);
+    for (index, chunk) in tokens.chunks(max_rows).enumerate() {
+        // (the last batch's logits only: the earlier ones go on without waiting)
+        forward(chunk, index * max_rows, (index + 1 == chunks).then_some(&mut logits))?;
+    }
+    eprintln!("prompt read in {:.2} s", read.elapsed().as_secs_f64());
+    if let Some(dump) = &dump {
+        let bytes: Vec<u8> = logits.iter().flat_map(|value| value.to_le_bytes()).collect();
+        std::fs::write(dump, bytes).map_err(|exc| exc.to_string())?;
+    }
+    let mut order: Vec<usize> = (0..vocabulary).collect();
+    order.sort_by(|a, b| logits[*b].total_cmp(&logits[*a]));
+    for &token in &order[..5] {
+        println!("top {token} {:.3} {:?}", logits[token], text.decode(&[token as u32]).unwrap_or_default());
+    }
+    let mut generated = Vec::new();
+    let mut position = tokens.len();
+    let mut next = order[0] as u32;
+    let decode = std::time::Instant::now();
+    for _ in 0..generate {
+        generated.push(next);
+        forward(&[next], position, Some(&mut logits))?;
+        position += 1;
+        next = (0..vocabulary).max_by(|a, b| logits[*a].total_cmp(&logits[*b])).unwrap() as u32;
+    }
+    let seconds = decode.elapsed().as_secs_f64();
+    println!("generated {} tokens in {seconds:.2} s ({:.1} tok/s): {:?}", generated.len(), generated.len() as f64 / seconds,
+             text.decode(&generated).unwrap_or_default());
+    Ok(())
+}
