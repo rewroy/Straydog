@@ -52,14 +52,10 @@ impl Facts<'_> {
 fn facts<'a>(settings: &Settings, ready: &'a Value, build: &'a str) -> Option<Facts<'a>> {
     let placement = &ready["placement"];
     let layout = ready["prefix"]["layout"].as_str()?;
-    // Inkling-2-Mini's serialized sequence state is independent of the allocated context capacity
-    // (`sd_ink_snapshot_restore` checks `position <= context` on load), so small free-VRAM swings under
-    // `--vram auto` that shift `ready["context"]` must not invalidate the sealed system-block cache.
-    let context = if ready["architecture"].as_str() == Some(straydog_engine::arch::inkling2::ARCHITECTURE) {
-        "any".to_string()
-    } else {
-        ready["context"].to_string()
-    };
+    // Serialized sequence states across Inkling-2-Mini, DeepSeek-V4.1, and Qwen store exact `0..position` rows independent
+    // of the allocated context capacity (checking `position <= context` on restore), so small free-VRAM swings under
+    // `--vram auto` that shift `ready["context"]` must not invalidate sealed prefix caches or kept conversations.
+    let context = "any".to_string();
     Some(Facts {
         bundle: format!("{}/{}/{}", settings.bundle.model, settings.bundle.provider, settings.bundle.quant),
         version: env!("CARGO_PKG_VERSION"),
@@ -409,6 +405,9 @@ mod tests {
         assert_eq!(a, b, "Inkling key must stay identical across context shifts");
         let c = description(&settings, &ready_at("deepseek41", 262_144, "deepseek41 checkpoint 1"), "b").unwrap();
         let d = description(&settings, &ready_at("deepseek41", 131_072, "deepseek41 checkpoint 1"), "b").unwrap();
-        assert_ne!(c, d, "non-Inkling architectures must keep context in their key");
+        assert_eq!(c, d, "DeepSeek-V4.1 key must also stay identical across context shifts");
+        let e = description(&settings, &ready_at("qwen4exp", 262_144, "qwen4exp layout"), "b").unwrap();
+        let f = description(&settings, &ready_at("qwen4exp", 131_072, "qwen4exp layout"), "b").unwrap();
+        assert_eq!(e, f, "Qwen key must also stay identical across context shifts");
     }
 }

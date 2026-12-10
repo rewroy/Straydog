@@ -126,16 +126,15 @@ impl Provision for Pinned {
             let path = straydog_provision::fetch_dflash(&place.drafter, entry.id.model, false, progress)?;
             println!("verified {}", path.display());
         }
-        if extras.contains(&Extra::Vision) {
+        if extras.contains(&Extra::Vision) && !entry.id.is_on_demand() {
             self.fetch_vision(place, entry, offline, progress)?;
         }
         Ok(())
     }
 
     fn fetch_vision(&self, place: &Place, entry: &Entry, offline: bool, progress: straydog_provision::Progress) -> Result<(), String> {
-        // (DeepSeek's is built with its bundle, in `fetch`)
         if entry.id.is_on_demand() {
-            return Ok(());
+            return straydog_provision::fetch_on_demand_vision(&place.bundle, entry.id, offline, Some(&place.data), progress);
         }
         // (one file for every quantization, beside their directories: a server finds it there)
         let beside = place.bundle.parent().unwrap_or(&place.bundle);

@@ -350,10 +350,19 @@ impl Encoder {
         Ok(self.encode_all_on(gpu, &[image], cancelled)?.map(|mut all| all.remove(0)))
     }
 
-    /// [`Encoder::encode_on`] for each of `images`, in one stay on the device: the room for the largest is taken once and given back once
-    /// (letting the expert pool go and having it back is what costs, not an image).
+    /// The device bytes a single maximum-size image (`MAX_PIXELS`) takes while encoded: the cap each multi-image batch stays within.
+    pub fn device_bytes(&self) -> Result<u64, String> {
+        let max_patches = MAX_PIXELS / (PATCH * PATCH);
+        Ok(DevicePlaces::new(&[max_patches], self.layout.row)?.total)
+    }
+
+    /// [`Encoder::encode_on`] for each of `images`, chunked into batches that stay within [`Encoder::device_bytes`] so multi-image
+    /// requests never exceed a single maximum-size image's device footprint.
     pub fn encode_all_on(&self, gpu: &mut crate::gpu::Backend, images: &[&Prepared], cancelled: &(dyn Fn() -> bool + Sync))
                          -> Result<Option<Vec<Vec<f32>>>, String> {
+        if images.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
         let shown = self.path.display();
         if signature(&self.file).map_err(|exc| format!("{shown}: {exc}"))? != self.signature {
             return Err(format!("the vision encoder {shown} changed on disk"));
@@ -363,38 +372,52 @@ impl Encoder {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(self.threads).build().map_err(|exc| exc.to_string())?;
         let tower = Tower::new(&map, &self.layout)?;
         let counts: Vec<usize> = images.iter().map(|image| image.rows * image.columns).collect();
-        let places = DevicePlaces::new(&counts, self.layout.row)?;
-        let total = places.total;
+        let limit = self.device_bytes()?;
+        let ranges = qwen_batch_ranges(&counts, self.layout.row, limit)?;
         let started = std::time::Instant::now();
-        let let_go = gpu.make_room(total)?;
-        let made = started.elapsed();
-        let ran = gpu.buffer_unset(total).and_then(|buffer| {
-            let ran = (|| {
-                // Each image's rows and angles on the device first; then each block's weights once, for all of them.
-                for (image, (count, at)) in images.iter().zip(counts.iter().zip(&places.images)) {
-                    let order = merge_order(image.rows, image.columns);
-                    let (cosines, sines) = rope_angles(&order);
-                    let mut hidden = zeros(count * HIDDEN)?;
-                    pool.install(|| tower.embed(image, &order, &mut hidden));
-                    gpu.write_buffer(&buffer, at.rows, &hidden)?;
-                    gpu.write_buffer(&buffer, at.cosines, &cosines)?;
-                    gpu.write_buffer(&buffer, at.sines, &sines)?;
-                }
-                run_on_device(gpu, &buffer, &places, &tower, cancelled)
-            })();
-            gpu.release_buffer(buffer).and(ran)
-        });
-        let rows = ran.and_then(|rows| match rows {
-            Some(all) if all.iter().any(|rows| !rows.iter().all(|value| value.is_finite())) => Err("the vision encoder's rows are not finite".to_string()),
-            other => Ok(other),
-        });
-        let encoded = started.elapsed();
-        let back = gpu.room_back(let_go);
-        eprintln!("Straydog vision: {} image(s) on the GPU in {:.2} s (room {:.2} s{}, back {:.2} s)", images.len(), encoded.as_secs_f64(), made.as_secs_f64(),
-                  if let_go { ", the expert pool let go" } else { "" }, (started.elapsed() - encoded).as_secs_f64());
-        let rows = rows?;
-        back?;
-        Ok(rows)
+        let mut made = std::time::Duration::ZERO;
+        let mut let_go_any = false;
+        let mut all_rows = Vec::with_capacity(images.len());
+        for range in ranges {
+            let batch_counts = &counts[range.clone()];
+            let batch_images = &images[range];
+            let places = DevicePlaces::new(batch_counts, self.layout.row)?;
+            let total = places.total;
+            let room_start = std::time::Instant::now();
+            let let_go = gpu.make_room(total)?;
+            made += room_start.elapsed();
+            let_go_any |= let_go;
+            let ran = gpu.buffer_unset(total).and_then(|buffer| {
+                let ran = (|| {
+                    // Each image's rows and angles on the device first; then each block's weights once, for all of them.
+                    for (image, (count, at)) in batch_images.iter().zip(batch_counts.iter().zip(&places.images)) {
+                        let order = merge_order(image.rows, image.columns);
+                        let (cosines, sines) = rope_angles(&order);
+                        let mut hidden = zeros(count * HIDDEN)?;
+                        pool.install(|| tower.embed(image, &order, &mut hidden));
+                        gpu.write_buffer(&buffer, at.rows, &hidden)?;
+                        gpu.write_buffer(&buffer, at.cosines, &cosines)?;
+                        gpu.write_buffer(&buffer, at.sines, &sines)?;
+                    }
+                    run_on_device(gpu, &buffer, &places, &tower, cancelled)
+                })();
+                gpu.release_buffer(buffer).and(ran)
+            });
+            let rows = ran.and_then(|rows| match rows {
+                Some(all) if all.iter().any(|rows| !rows.iter().all(|value| value.is_finite())) => Err("the vision encoder's rows are not finite".to_string()),
+                other => Ok(other),
+            });
+            let back = gpu.room_back(let_go);
+            let rows = rows?;
+            back?;
+            match rows {
+                Some(batch_rows) => all_rows.extend(batch_rows),
+                None => return Ok(None),
+            }
+        }
+        eprintln!("Straydog vision: {} image(s) on the GPU in {:.2} s (room {:.2} s{})", images.len(), started.elapsed().as_secs_f64(), made.as_secs_f64(),
+                  if let_go_any { ", the expert pool let go" } else { "" });
+        Ok(Some(all_rows))
     }
 }
 
@@ -465,6 +488,22 @@ impl DevicePlaces {
         let scratch = out + aligned(most / (MERGE * MERGE) * row * 4);
         Ok(DevicePlaces { images, weights, vectors, out, scratch, scratch_bytes, total: scratch + scratch_bytes })
     }
+}
+
+/// Partition Qwen vision patch counts into consecutive batches whose [`DevicePlaces::total`] fits within `limit`
+/// (always at least one image per batch).
+fn qwen_batch_ranges(counts: &[usize], row: usize, limit: u64) -> Result<Vec<std::ops::Range<usize>>, String> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < counts.len() {
+        let mut end = start + 1;
+        while end < counts.len() && DevicePlaces::new(&counts[start..=end], row)?.total <= limit {
+            end += 1;
+        }
+        ranges.push(start..end);
+        start = end;
+    }
+    Ok(ranges)
 }
 
 /// A block's vectors as they lie on the device: norm1's weight and bias, the biases of qkv and out, norm2's weight and bias, the biases of up
@@ -1524,5 +1563,27 @@ mod tests {
         let header = straydog_gguf::inspect(&mut std::io::BufReader::new(&file)).unwrap();
         let layout = layout(&header).unwrap();
         assert_eq!(layout.blocks.len(), DEPTH);
+    }
+
+    #[test]
+    fn qwen_vision_batches_stay_within_device_bytes_cap() {
+        let row = 2048usize;
+        let max_patches = MAX_PIXELS / (PATCH * PATCH);
+        let limit = DevicePlaces::new(&[max_patches], row).unwrap().total;
+        assert!(qwen_batch_ranges(&[], row, limit).unwrap().is_empty());
+
+        // Multiple typical screenshots (1024 patches each) pack into a single batch within the max-image cap.
+        let small = vec![1024; 4];
+        assert_eq!(qwen_batch_ranges(&small, row, limit).unwrap(), vec![0..4]);
+        assert!(DevicePlaces::new(&small, row).unwrap().total <= limit);
+
+        // Two max-size images exceed a single max-image cap together and split into separate batches.
+        let pair = [max_patches, max_patches];
+        assert!(DevicePlaces::new(&pair, row).unwrap().total > limit);
+        let split = qwen_batch_ranges(&pair, row, limit).unwrap();
+        assert_eq!(split, vec![0..1, 1..2]);
+        for range in split {
+            assert!(DevicePlaces::new(&pair[range], row).unwrap().total <= limit);
+        }
     }
 }

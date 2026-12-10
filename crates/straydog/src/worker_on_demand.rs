@@ -457,7 +457,7 @@ impl<E: Engines> Loaded<E> {
         // (each image part a marker of its own until the prompt is rendered)
         let (messages, images) = images::take(messages).map_err(refused)?;
         if !images.is_empty() && !self.model.engines.vision() {
-            return Err(refused("this model reads no images: its vision encoder file is not beside it (`straydog fetch` builds it)"));
+            return Err(refused("this model reads no images: its vision encoder file is not beside it (`straydog setup --vision-only` fetches it)"));
         }
         let messages = &messages;
         let tools = body.get("tools").cloned().unwrap_or(Py::Null);
@@ -566,9 +566,9 @@ impl<E: Engines> Loaded<E> {
         // (a conversation an earlier run kept, which this prompt goes on from: its images' positions are in the state, by their digests' ids)
         let kept_seconds = crate::worker::take_kept(&mut self.model, output, id, cancel, &ids);
         let image_started = Instant::now();
-        // (an image the session already holds past needs no rows, as the passes embed only what they read: after a start that took a
-        // kept conversation, every screenshot of it was encoded again for the first request, a second or more each)
-        let held = self.model.held_prefix(&ids);
+        // (an image covered by a checkpoint needs no rows, as even a VOID_PASS retry from checkpoints skips past it;
+        //  for Inkling, which never retries a void pass, the live held prefix is also safe to skip)
+        let held = if self.inkling { self.model.held_prefix(&ids) } else { self.model.checkpointed_prefix(&ids) };
         let rows = self.image_rows(&images, &spans, held)?;
         self.model.engines.set_images(spans.iter().map(|&(index, start)| (start, rows[index].clone().unwrap_or_default())).collect());
         let image_seconds = image_started.elapsed().as_secs_f64();

@@ -1038,10 +1038,17 @@ pub fn qwen_vision_source(model: &str) -> Result<Source, String> {
 /// `mmproj-*.gguf` (found to be the wrong one when it is opened, with a reason a request is told), in `root` or beside it.
 pub fn qwen_vision_in(root: &std::path::Path, model: &str) -> Option<std::path::PathBuf> {
     let pinned = qwen_vision_source(model).ok().map(|source| source.asset.name);
-    for directory in [Some(root), root.parent()].into_iter().flatten() {
-        if let Some(found) = pinned.as_ref().map(|name| directory.join(name)).filter(|path| path.is_file()) {
-            return Some(found);
+    let dirs: Vec<&std::path::Path> = [Some(root), root.parent()].into_iter().flatten().collect();
+    // Always prefer the model's exact pinned projector across every search directory before falling back to any other `mmproj-*.gguf`.
+    if let Some(name) = pinned.as_ref() {
+        for directory in &dirs {
+            let candidate = directory.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
+    }
+    for directory in &dirs {
         let mut others: Vec<_> = std::fs::read_dir(directory).into_iter().flatten().flatten().map(|entry| entry.path())
             .filter(|path| path.is_file() && path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("mmproj-") && name.ends_with(".gguf")))
             .collect();

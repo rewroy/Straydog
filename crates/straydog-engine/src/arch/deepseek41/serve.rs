@@ -153,6 +153,18 @@ impl Drafting {
     }
 }
 
+fn read_vision_once(vision_read: &mut bool, engine: &Engine<'static, Pinned>) {
+    if !*vision_read {
+        *vision_read = true;
+        let started = std::time::Instant::now();
+        match engine.read_vision() {
+            Ok(0) => {}
+            Ok(bytes) => eprintln!("Straydog vision encoder read ahead of the warm-up: {:.2} GB in {:.2} s", bytes as f64 / 1e9, started.elapsed().as_secs_f64()),
+            Err(error) => eprintln!("Straydog vision encoder not read ahead: {error}"),
+        }
+    }
+}
+
 impl served::Engines for Engines {
     fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
         let started = Instant::now();
@@ -219,15 +231,7 @@ impl served::Engines for Engines {
 
     fn warm(&mut self, vram: &[(usize, usize)], host: &[(usize, usize)]) -> Result<(usize, usize, usize), String> {
         // (the vision encoder first, while the drive has nothing else to read: see Engine::read_vision)
-        if !self.vision_read {
-            self.vision_read = true;
-            let started = std::time::Instant::now();
-            match self.engines[0].read_vision() {
-                Ok(0) => {}
-                Ok(bytes) => eprintln!("Straydog vision encoder read ahead of the warm-up: {:.2} GB in {:.2} s", bytes as f64 / 1e9, started.elapsed().as_secs_f64()),
-                Err(error) => eprintln!("Straydog vision encoder not read ahead: {error}"),
-            }
-        }
+        read_vision_once(&mut self.vision_read, &self.engines[0]);
         let (mut reading, mut placed, mut hosted) = (0, vram.len(), host.len());
         for engine in &mut self.engines {
             let (read, engine_placed, engine_hosted) = engine.warm_experts(vram, host)?;
@@ -341,6 +345,8 @@ impl served::Engines for Engines {
     }
 
     fn tend_memory(&mut self) -> Result<(), String> {
+        // On a cold start with no saved warm-up JSON, `warm()` is never called; read vision weights on the first idle tick.
+        read_vision_once(&mut self.vision_read, &self.engines[0]);
         let available = crate::host::available_bytes();
         let floor = host_floor();
         if available == 0 || available >= floor {
@@ -1052,7 +1058,9 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
         let resident: u64 = range.clone().map(|layer| whole[layer] + parted[layer].div_ceil(parts)).sum::<u64>() + head;
         // a pass of up to the batch's rows, layer by layer: its buffers of every row (in the arena
         // lent to the expert store between long passes), and a few rows' own
-        let rows = (batch + OWN_ROWS.min(batch)) as u64 * pass_row_bytes(&hp, devices.len(), range.clone());
+        let has_vision = index == 0 && files.tensor_shape("vision.patch_embed.proj.weight").is_ok();
+        let arena_min = if has_vision { super::engine::VISION_ARENA_MIN } else { 0 };
+        let rows = ((batch + OWN_ROWS.min(batch)) as u64 * pass_row_bytes(&hp, devices.len(), range.clone())).max(arena_min);
         // Reserved on each device, so it comes out of that device's expert slots.
         let expansions = if settings.half_gemm { EXPANSIONS } else { 0 };
         // (and the index scores of a pass's rows over the whole context: lent to the store past what a pass

@@ -733,6 +733,10 @@ pub(super) fn columns(kind: u32, rows: usize, cols: usize, data: &[u8], first: u
     Ok(out)
 }
 
+/// Minimum GPU 0 arena bytes when DeepSeek-V4.1's vision encoder is present (~970 MB weights + max 1024-token scratch + patches/out).
+/// Lent back to the expert store between image requests so steady-state expert slots are unchanged.
+pub const VISION_ARENA_MIN: u64 = 1_360 << 20;
+
 impl<'a, T: Tensors> Engine<'a, T> {
     /// An engine over `devices`: one, or several splitting every layer (tensor parallel).
     pub fn new(hp: Hparams, tensors: &'a T, devices: &[usize], budget: u64, settings: Settings) -> Result<Engine<'a, T>> {
@@ -777,7 +781,12 @@ impl<'a, T: Tensors> Engine<'a, T> {
             let laying = std::time::Instant::now();
             let layout = Arc::new(Layout::new(&files, roles, tensors.verifier())?.with_experts(hp.experts));
             let laid = laying.elapsed().as_secs_f64();
-            let mut shard = Shard::new(&hp, &settings, device, budget, layout, rows, parts)?;
+            let vision_arena = if part == 0 && range.start == 0 && tensors.tensor("vision.patch_embed.proj.weight").is_ok() {
+                VISION_ARENA_MIN
+            } else {
+                0
+            };
+            let mut shard = Shard::new(&hp, &settings, device, budget, layout, rows, parts, vision_arena)?;
             if part == 0 {
                 // (how far the store's evictions are from an LRU's and the best possible ones, on the uses it sees: a log line every
                 // window of uses)

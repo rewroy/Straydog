@@ -1283,6 +1283,15 @@ impl<E: Engines> Session<E> {
             .map(|checkpoint| checkpoint.tokens.len()).chain([live]).max().unwrap_or(0)
     }
 
+    /// How many of `tokens` are covered by a saved checkpoint (survives `self.reset()`, e.g. on a `VOID_PASS` retry).
+    pub fn checkpointed_prefix(&self, tokens: &[u32]) -> usize {
+        self.checkpoints.iter()
+            .filter(|checkpoint| self.engines.holds(checkpoint.slot) && tokens.starts_with(&checkpoint.tokens))
+            .map(|checkpoint| checkpoint.tokens.len())
+            .max()
+            .unwrap_or(0)
+    }
+
     /// The bytes [`export_conversation`](Self::export_conversation) would give now (the latest turn's tokens with them); None as it gives none.
     pub fn conversation_size(&self) -> Option<(usize, u64)> {
         let checkpoint = self.kept_checkpoint()?;
