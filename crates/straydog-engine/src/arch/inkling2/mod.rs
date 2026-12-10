@@ -424,6 +424,8 @@ pub fn ring_bytes(model: &ffi::sd_ink_model, layers: &[ffi::sd_ink_layer], batch
 /// The placed model: on one device, or as tensor-parallel halves on two.
 pub struct Engines {
     drafter: Option<dspark::InkDsparkDrafter>,
+    /// The vision tower, where its projector lies beside the bundle ([`bundle::mmproj_in`]); it runs on the first GPU.
+    vision: Option<crate::inkling_vision::Encoder>,
     gpus: Vec<Backend>,
     engines: Vec<*mut c_void>,
     _weights: Vec<Vec<Buffer>>,
@@ -587,6 +589,15 @@ impl Drop for Engines {
 }
 
 impl served::Engines for Engines {
+    fn vision(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    fn encode_prepared(&mut self, images: &[&crate::inkling_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
+        let encoder = self.vision.as_ref().ok_or("this model reads no images: its vision projector file is not beside it")?;
+        encoder.encode_all_on(&mut self.gpus[0], images)
+    }
+
     fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
         let mut logits = vec![0f32; self.vocabulary];
         let chunks = tokens.len().div_ceil(self.batch);
@@ -864,7 +875,9 @@ impl served::Engines for Engines {
 ///   before filling remaining VRAM with looped-first routed experts, and evaluates off-device routed experts on the CPU.
 pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, progress: &(dyn Fn(&str, u64, u64) + Sync))
     -> Result<Session<Engines>, String> {
-    place_with_vision_reserve(root, id, data_dir, settings, 0, progress)
+    // (the vision tower's room on GPU 0 where its projector lies beside the bundle: what the largest image takes while it is encoded)
+    let reserve = if bundle::mmproj_in(root, id)?.is_some() { crate::inkling_vision::Encoder::device_bytes()? } else { 0 };
+    place_with_vision_reserve(root, id, data_dir, settings, reserve, progress)
 }
 
 /// [`place`] while leaving `vision_reserve` bytes unallocated in GPU 0's VRAM budget for the vision encoder.
@@ -895,6 +908,15 @@ pub fn place_with_vision_reserve(
         None
     };
     let dspark_weights_bytes: u64 = dspark_files.as_ref().map_or(0, |f| f.header.tensors.iter().map(|t| t.bytes).sum());
+    // (the vision tower where its projector lies beside the bundle: its weights checked copies on the host, about 640 MB)
+    let vision = match bundle::mmproj_in(root, id)? {
+        Some((source, path)) => {
+            let directory = path.parent().ok_or("the Inkling vision projector has no directory")?;
+            let file = Pinned::open(directory, data_dir, &source.pins()).map_err(|e| format!("Inkling vision projector: {e}"))?;
+            Some(crate::inkling_vision::Encoder::open(&file).map_err(|e| format!("Inkling vision projector: {e}"))?)
+        }
+        None => None,
+    };
     let open_seconds = started.elapsed().as_secs_f64();
     let header = files.header.clone();
     let mut devices: Vec<usize> = if settings.devices.is_empty() { vec![0] } else { settings.devices.iter().copied().take(2).collect() };
@@ -1256,6 +1278,7 @@ pub fn place_with_vision_reserve(
     };
     let mut engines = Engines {
         drafter,
+        vision,
         gpus,
         engines: made,
         _weights: weights,

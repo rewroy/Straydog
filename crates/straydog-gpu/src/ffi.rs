@@ -3158,6 +3158,62 @@ unsafe extern "C" {
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct sd_ink_vision_layer {
+    pub norm1: *const ::std::os::raw::c_void,
+    pub norm1_bias: *const ::std::os::raw::c_void,
+    pub qkv: *const ::std::os::raw::c_void,
+    pub qkv_bias: *const ::std::os::raw::c_void,
+    pub out: *const ::std::os::raw::c_void,
+    pub out_bias: *const ::std::os::raw::c_void,
+    pub scale1: *const ::std::os::raw::c_void,
+    pub norm2: *const ::std::os::raw::c_void,
+    pub norm2_bias: *const ::std::os::raw::c_void,
+    pub up: *const ::std::os::raw::c_void,
+    pub up_bias: *const ::std::os::raw::c_void,
+    pub down: *const ::std::os::raw::c_void,
+    pub down_bias: *const ::std::os::raw::c_void,
+    pub scale2: *const ::std::os::raw::c_void,
+}
+unsafe extern "C" {
+    pub fn sd_ink_vision_scratch_bytes(patches: u64, bytes: *mut u64) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_vision_embed(
+        handle: *mut ::std::os::raw::c_void,
+        patch: *const ::std::os::raw::c_void,
+        pixels: *const ::std::os::raw::c_void,
+        patches: u64,
+        norm: *const f32,
+        norm_bias: *const f32,
+        x: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_vision_block(
+        handle: *mut ::std::os::raw::c_void,
+        layer: *const sd_ink_vision_layer,
+        x: *mut f32,
+        cosines: *const f32,
+        sines: *const f32,
+        rows: u64,
+        scratch: *mut ::std::os::raw::c_void,
+        scratch_bytes: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_vision_merge(
+        handle: *mut ::std::os::raw::c_void,
+        x: *const f32,
+        up: *const ::std::os::raw::c_void,
+        down: *const ::std::os::raw::c_void,
+        patches: u64,
+        scratch: *mut ::std::os::raw::c_void,
+        scratch_bytes: u64,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct sd_dflash2_layer {
     pub attn_norm: *const ::std::os::raw::c_void,
     pub attn_base: *const ::std::os::raw::c_void,

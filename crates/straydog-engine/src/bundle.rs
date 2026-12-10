@@ -706,6 +706,9 @@ pub fn verity_files_in(root: &std::path::Path, id: Id) -> Result<Vec<(std::path:
     if let Some((dspark, path)) = dspark_in(root, id)? {
         files.push((path, dspark.asset, dspark.verity));
     }
+    if let Some((mmproj, path)) = mmproj_in(root, id)? {
+        files.push((path, mmproj.asset, mmproj.verity));
+    }
     Ok(files)
 }
 
@@ -845,6 +848,79 @@ pub fn dspark_directories(root: &std::path::Path) -> Vec<std::path::PathBuf> {
 pub fn dspark_in(root: &std::path::Path, id: Id) -> Result<Option<(DsparkSource, std::path::PathBuf)>, String> {
     let Some(source) = dspark_source(id)? else { return Ok(None) };
     let found = dspark_directories(root).into_iter().map(|directory| directory.join(&source.asset.name)).find(|path| path.is_file());
+    Ok(found.map(|path| (source, path)))
+}
+
+/// The GGUF `general.architecture` of a vision projector fetched as it is (Inkling-2-Mini's mmproj).
+pub const MMPROJ_ARCHITECTURE: &str = "clip";
+
+/// The directory beside (or inside) a model's directory that holds its vision projector, as [`DSPARK_DIRECTORY`] its drafter.
+pub const MMPROJ_DIRECTORY: &str = "mmproj";
+
+/// The pins of a model's vision projector file, fetched as it is from its repository: Inkling-2-Mini's is Unsloth's mmproj-F16.gguf (the
+/// checkpoint's vision tower and merger, its BF16 values as F16). Optional: a model without the file reads no images.
+#[derive(Debug, Clone)]
+pub struct MmprojSource {
+    pub model: String,
+    pub asset: Asset,
+    pub verity: String,
+    pub repository: String,
+    pub revision: String,
+    /// The file's path in the repository.
+    pub path: String,
+}
+
+const MMPROJ_MANIFESTS: &[&str] = &[include_str!("assets_inkling2_mmproj.json")];
+
+impl MmprojSource {
+    /// The projector as a bundle of one shard, to open ([`crate::pinned::Pinned::open`]) from the directory it lies in.
+    pub fn pins(&self) -> OnDemand {
+        OnDemand {
+            model: self.model.clone(), architecture: MMPROJ_ARCHITECTURE.into(), quantization: "mmproj".into(),
+            shards: vec![self.asset.clone()], verity: vec![self.verity.clone()], resources: Vec::new(), sidecars: Vec::new(),
+        }
+    }
+}
+
+/// The vision projector pinned for an on-demand bundle's model, if it has one (whatever the bundle's quantization).
+pub fn mmproj_source(id: Id) -> Result<Option<MmprojSource>, String> {
+    if !id.is_on_demand() {
+        return Ok(None);
+    }
+    let pins = on_demand(id)?;
+    for raw in MMPROJ_MANIFESTS {
+        let manifest: Value = serde_json::from_str(raw).map_err(|exc| exc.to_string())?;
+        if manifest["architecture"] != pins.architecture.as_str() {
+            continue;
+        }
+        let mmproj = &manifest["mmproj"];
+        let incomplete = "manifest vision projector source incomplete";
+        if manifest["schema"] != 1 || mmproj["kind"] != "mmproj" || mmproj["architecture"] != MMPROJ_ARCHITECTURE {
+            return Err("unsupported Straydog vision projector manifest".into());
+        }
+        let text = |value: &Value| value.as_str().map(str::to_string).ok_or(incomplete);
+        return Ok(Some(MmprojSource {
+            model: text(&manifest["model"])?,
+            asset: asset(mmproj)?,
+            verity: verity_of(mmproj)?,
+            repository: text(&mmproj["repository"])?,
+            revision: text(&mmproj["revision"])?,
+            path: text(&mmproj["source_path"])?,
+        }));
+    }
+    Ok(None)
+}
+
+/// Where a model in `root` keeps its vision projector: in `root/mmproj`, else in an `mmproj` directory beside `root` (one projector
+/// for all of a model's quantizations).
+pub fn mmproj_directories(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    [Some(root.join(MMPROJ_DIRECTORY)), root.parent().map(|parent| parent.join(MMPROJ_DIRECTORY))].into_iter().flatten().collect()
+}
+
+/// The vision projector of the model in `root` and the file's path, when one is pinned for the bundle and there.
+pub fn mmproj_in(root: &std::path::Path, id: Id) -> Result<Option<(MmprojSource, std::path::PathBuf)>, String> {
+    let Some(source) = mmproj_source(id)? else { return Ok(None) };
+    let found = mmproj_directories(root).into_iter().map(|directory| directory.join(&source.asset.name)).find(|path| path.is_file());
     Ok(found.map(|path| (source, path)))
 }
 

@@ -134,6 +134,7 @@ pub fn fetch_extras(root: &Path, id: bundle::Id, offline: bool, data_dir: Option
         assets::fetch_with(&agent, root, &entries, offline, false, progress).map_err(|error| error.to_string())?;
         build_vision(root, id, offline || !extras.vision, progress).map_err(|error| error.to_string())?;
         fetch_dspark(root, id, offline || !extras.dspark, progress).map_err(|error| error.to_string())?;
+        fetch_mmproj(root, id, offline || !extras.vision, progress).map_err(|error| error.to_string())?;
         return print_trees(root, id, &data_dir, false, progress);
     }
     match extras.table.as_deref().map(|precision| chosen_table(id, precision)).transpose()?.flatten() {
@@ -388,6 +389,19 @@ fn fetch_dspark(root: &Path, id: bundle::Id, offline: bool, progress: Progress) 
     }
     let agent = http::agent(assets::TIMEOUT);
     assets::fetch_with(&agent, &root.join(bundle::DSPARK_DIRECTORY), &[dspark_entry(&source)], false, false, progress)
+}
+
+/// Download a model's vision projector (Inkling-2-Mini's mmproj) into `root/mmproj` when the bundle's model has one pinned and it is in
+/// neither of its directories ([`bundle::mmproj_in`]) yet; with `offline`, leave it missing (the model then reads no images).
+/// Authenticated by its SHA-256 before it is published; its verity tree then authenticates it for good.
+fn fetch_mmproj(root: &Path, id: bundle::Id, offline: bool, progress: Progress) -> io::Result<()> {
+    let Some(source) = bundle::mmproj_source(id).map_err(invalid)? else { return Ok(()) };
+    if offline || bundle::mmproj_in(root, id).map_err(invalid)?.is_some() {
+        return Ok(());
+    }
+    let agent = http::agent(assets::TIMEOUT);
+    let entry = (source.asset.clone(), hf_url(&source.repository, &source.revision, &source.path));
+    assets::fetch_with(&agent, &root.join(bundle::MMPROJ_DIRECTORY), &[entry], false, false, progress)
 }
 
 /// A file or an answer that is not what it must be (the reference's ValueError), as opposed

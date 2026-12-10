@@ -323,6 +323,7 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
         // (the vision encoder and DSpark's drafter when they are there: their trees are among the trees then)
         files.extend(bundle::vision_source(settings.bundle)?.map(|vision| settings.model.join(&vision.asset.name)).filter(|path| path.is_file()));
         files.extend(bundle::dspark_in(&settings.model, settings.bundle)?.map(|(_, path)| path));
+        files.extend(bundle::mmproj_in(&settings.model, settings.bundle)?.map(|(_, path)| path));
         files.extend(trees);
         return Ok(straydog_isolation::Exposure {
             executable: std::env::current_exe().map_err(|exc| exc.to_string())?,

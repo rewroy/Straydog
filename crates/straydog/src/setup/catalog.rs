@@ -136,6 +136,11 @@ impl Entry {
             sidecars.push(Sidecar { kind: Extra::Dspark, label: "DSpark drafter", purpose: "faster replies", file: source.asset.name,
                                     download: bytes, kept: bytes, tree: tree(bytes), scratch: 0 });
         }
+        if let Some(source) = bundle::mmproj_source(id)? {
+            let bytes = source.asset.bytes;
+            sidecars.push(Sidecar { kind: Extra::Vision, label: "vision encoder", purpose: "image input", file: source.asset.name,
+                                    download: bytes, kept: bytes, tree: tree(bytes), scratch: 0 });
+        }
         if let Some(source) = bundle::vision_source(id)? {
             let tensors = source.tensors.iter().map(|tensor| tensor.bytes).sum();
             sidecars.push(Sidecar { kind: Extra::Vision, label: "vision encoder", purpose: "image input", file: source.asset.name.clone(),
@@ -253,7 +258,9 @@ impl Entry {
             let places = match sidecar.kind {
                 Extra::Dspark => bundle::dspark_directories(&place.bundle),
                 // (Qwen3.8's serves every quantization, from the folder above theirs)
-                Extra::Vision => [Some(place.bundle.clone()), place.bundle.parent().map(Path::to_path_buf)].into_iter().flatten().collect(),
+                // (Inkling-2-Mini's projector: in the bundle's mmproj folder or beside it)
+                Extra::Vision => [Some(place.bundle.clone()), place.bundle.parent().map(Path::to_path_buf)].into_iter().flatten()
+                    .chain(bundle::mmproj_directories(&place.bundle)).collect(),
                 Extra::Mtp | Extra::Dflash => vec![place.drafter.clone()],
             };
             present += places.iter().map(|directory| on_disk(&directory.join(&sidecar.file), sidecar.kept)).max().unwrap_or(0);

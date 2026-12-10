@@ -29,9 +29,11 @@ struct Loaded<E: Engines> {
     template: ChatTemplate,
     /// Whether the template takes a reasoning effort of its own (DeepSeek-V4.1's levels).
     efforts: bool,
-    /// The span rows of the images encoded last (by their bytes' digest), newest last, with each one's plan: a
+    /// Whether the model is Inkling-2-Mini, whose images are its own tower's ([`images::prepare_inkling`]).
+    inkling: bool,
+    /// The span rows of the images encoded last (by their bytes' digest), newest last, with each one's shape: a
     /// conversation sends its images again with every turn.
-    encoded: Vec<([u8; 32], Arc<Vec<f32>>, straydog_engine::vision::Plan)>,
+    encoded: Vec<([u8; 32], Arc<Vec<f32>>, images::Shape)>,
 }
 
 /// Bytes of image rows kept for the turns after ([`Loaded::encoded`]): ~30 screenshots (a
@@ -391,7 +393,8 @@ fn load<E: Engines>(args: &WorkerArgs, data_dir: &Path, settings: &Settings, rep
         // (what the kept conversation's file is keyed on beside the bundle and the build: Session::export_conversation's layout)
         "prefix": {"version": straydog_engine::prefix::VERSION, "layout": prefix_layout},
     });
-    Ok((Loaded { model, template, efforts, encoded: Vec::new() }, frame, Arc::new(text)))
+    let inkling = architecture == straydog_engine::arch::inkling2::ARCHITECTURE;
+    Ok((Loaded { model, template, efforts, inkling, encoded: Vec::new() }, frame, Arc::new(text)))
 }
 
 /// The speculation a served model runs, as its ready frame says: DSpark when it is placed (the most
@@ -481,10 +484,12 @@ impl<E: Engines> Loaded<E> {
         let unreasoned = thinking && matches!(body.get("reasoning"), Some(Py::Bool(false)));
         let prompt = if unreasoned && prompt.ends_with(THINK_OPEN) { prompt + THINK_CLOSE } else { prompt };
         let thinking = thinking && !unreasoned;
+        // (Inkling-2-Mini's image parts are opened as images: its template wrote each marker's part as a text part)
+        let prompt = if self.inkling && !images.is_empty() { images::inkling_prompt(&prompt).map_err(refused)? } else { prompt };
         let pieces = images::pieces(&prompt, images.len()).map_err(refused)?;
         // (one whose rows are kept is not decoded again: its plan says how long its span is)
         // (one named by its digest is one whose rows are kept, or the request is sent again with its bytes: refused before any is decoded)
-        let kept_plan = |digest: &[u8; 32]| self.encoded.iter().find(|(kept, _, _)| kept == digest).map(|&(_, _, plan)| plan);
+        let kept_plan = |digest: &[u8; 32]| self.encoded.iter().find(|(kept, _, _)| kept == digest).map(|&(_, _, shape)| shape);
         let gone: Vec<[u8; 32]> = images.iter().filter_map(|image| match image {
             images::Taken::Held(digest) if kept_plan(digest).is_none() => Some(*digest),
             _ => None,
@@ -500,6 +505,7 @@ impl<E: Engines> Loaded<E> {
                     let digest = images::digest(bytes);
                     match kept_plan(&digest) {
                         Some(plan) => Ok(images::known(digest, plan)),
+                        None if self.inkling => images::prepare_inkling(bytes),
                         None => images::prepare(bytes),
                     }
                 }
@@ -517,7 +523,7 @@ impl<E: Engines> Loaded<E> {
                 images::Piece::Text(part) => Part::Text(part),
                 images::Piece::Image(_) => {
                     let &(index, start) = placed.next().expect("a span for each picture placed");
-                    Part::Image(&ids[start..start + images[index].plan.tokens()])
+                    Part::Image(&ids[start..start + images[index].shape.tokens()])
                 }
             }).collect()
         };
@@ -676,7 +682,7 @@ impl<E: Engines> Loaded<E> {
         let mut rows: Vec<Option<Arc<Vec<f32>>>> = vec![None; images.len()];
         let mut missing = Vec::new();
         for &(index, start) in spans {
-            if passed(start, images[index].plan.tokens(), held) {
+            if passed(start, images[index].shape.tokens(), held) {
                 continue;
             }
             match self.encoded.iter().position(|(digest, _, _)| *digest == images[index].digest) {
@@ -692,17 +698,27 @@ impl<E: Engines> Loaded<E> {
         if missing.is_empty() {
             return Ok(rows);
         }
-        // (an image taken as known had its rows above: one with no patches here would be a mistake of this worker's, said and not served)
-        let patches: Vec<_> = missing
-            .iter()
-            .map(|&index| images[index].patches.clone().ok_or_else(|| refused("an image's kept rows went before they were read".to_string())))
-            .collect::<Result<_, _>>()?;
+        // (an image taken as known had its rows above: one with no input here would be a mistake of this worker's, said and not served)
+        let gone = || refused("an image's kept rows went before they were read".to_string());
         // (a refusal: a device that failed fails the reset after it)
-        let encoded = self.model.engines.encode_images(&patches).map_err(|message| refused(format!("the vision encoder: {message}")))?;
+        let failed = |message: String| refused(format!("the vision encoder: {message}"));
+        let encoded = if self.inkling {
+            let prepared: Vec<_> = missing.iter().map(|&index| match &images[index].input {
+                Some(images::Input::Inkling(prepared)) => Ok(prepared),
+                _ => Err(gone()),
+            }).collect::<Result<_, _>>()?;
+            self.model.engines.encode_prepared(&prepared).map_err(failed)?
+        } else {
+            let patches: Vec<_> = missing.iter().map(|&index| match &images[index].input {
+                Some(images::Input::DeepSeek(patches)) => Ok(patches.clone()),
+                _ => Err(gone()),
+            }).collect::<Result<_, _>>()?;
+            self.model.engines.encode_images(&patches).map_err(failed)?
+        };
         for (index, values) in missing.into_iter().zip(encoded) {
             let values = Arc::new(values);
             rows[index] = Some(values.clone());
-            self.encoded.push((images[index].digest, values, images[index].plan));
+            self.encoded.push((images[index].digest, values, images[index].shape));
         }
         while self.encoded.iter().map(|(_, values, _)| values.len() * 4).sum::<usize>() > ENCODED_BYTES && self.encoded.len() > 1 {
             self.encoded.remove(0);

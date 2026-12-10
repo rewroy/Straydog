@@ -948,6 +948,41 @@ int sd_qwen_vision_block(void* handle, const sd_qwen_vision_layer* layer, float*
 int sd_qwen_vision_merge(void* handle, const float* x, const sd_qwen_vision_merger* merger, uint64_t patches, void* scratch,
                          uint64_t scratch_bytes, float* out);
 
+/* Inkling-2-Mini's vision tower (gpu/inkling_vision.hpp): a block's weights, its products FP16 ([out][in]), the rest F32. qkv is
+ * q, k and v's three [1024][1024] one after another ([3072][1024]), qkv_bias theirs; scale1 and scale2 the branches' layer scales. */
+typedef struct sd_ink_vision_layer {
+    const void* norm1;
+    const void* norm1_bias;
+    const void* qkv;
+    const void* qkv_bias;
+    const void* out;
+    const void* out_bias;
+    const void* scale1;
+    const void* norm2;
+    const void* norm2_bias;
+    const void* up;
+    const void* up_bias;
+    const void* down;
+    const void* down_bias;
+    const void* scale2;
+} sd_ink_vision_layer;
+
+/* The scratch bytes an image of `patches` patches (a multiple of four; its rows are a class row and the patches') takes, for a block
+ * and for the merger. */
+int sd_ink_vision_scratch_bytes(uint64_t patches, uint64_t* bytes);
+/* x[1..] += pixels . patch^T ([patches][1200] FP16 against [1024][1200] FP16), then every row of x ([patches + 1][1024], F32, the
+ * class row first, the patches' rows holding their position embeddings) LayerNorm'ed in place (pre_layernorm). */
+int sd_ink_vision_embed(void* handle, const void* patch, const void* pixels, uint64_t patches, const float* norm, const float* norm_bias,
+                        float* x);
+/* One block on the device's stream over `x` ([rows][1024], F32), in place; `cosines` and `sines` are each row's 32 angles (16 by its
+ * column, then 16 by its row; the class row's 0). */
+int sd_ink_vision_block(void* handle, const sd_ink_vision_layer* layer, float* x, const float* cosines, const float* sines, uint64_t rows,
+                        void* scratch, uint64_t scratch_bytes);
+/* The merger over the patch rows of `x` after the last block (mm.1 [4096][4096] and mm.2 [2304][4096], FP16): `out` is
+ * [patches / 4][2304], F32. */
+int sd_ink_vision_merge(void* handle, const float* x, const void* up, const void* down, uint64_t patches, void* scratch, uint64_t scratch_bytes,
+                        float* out);
+
 /* Qwen3.8-Flash-Next DFlash2 block-diffusion drafter (gpu/dflash2.hpp). */
 typedef struct sd_dflash2_layer {
     const void* attn_norm;
