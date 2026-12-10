@@ -2151,14 +2151,26 @@ from its one GGUF, read on demand as DeepSeek-V4.1's bundles are (`crates/strayd
   with their combine and the convolution; a prompt's sums go over in 16-byte FP16 writes. A part's column slices are laid out
   again on its device (read as half of each whole row they ran at half the bandwidth).
 - **Partial residency.** Where the whole model does not fit one GPU (two take it whole or not at all), the server keeps the
-  non-routed weights, the K/V of up to 16,384 positions and the largest layer's experts staged on the GPU, fills what is left with
-  whole layers' experts, the looped layers first (they run three times a token), and the CPU computes the rest (AVX-512 VNNI or AVX2
-  for NVFP4, Q8_0 and BF16), its prompt batches 512 rows. The host's experts are copies checked against the files' trees, made once
-  on eight threads, and the mapping's pages then leave the working set. Setup counts this placement (`partial_min_vram`): an RTX
-  5070 Ti with 9.5 GiB of budget started UD-Q4_K_XL in 9 s and decoded about 31 tok/s.
+  non-routed weights and the largest layer's experts staged on the GPU, then the K/V of the context asked (up to 131,072 positions:
+  an agent's conversation needs it more than a few more experts), and fills what is left with whole layers' experts, the looped
+  layers first (they run three times a token); only where not even one layer's would fit is the context cut. The CPU computes the
+  rest (AVX-512 VNNI or AVX2 for NVFP4, Q8_0 and BF16), its prompt batches 512 rows. The host's experts are copies checked against
+  the files' trees, made once on eight threads, and the mapping's pages then leave the working set. Setup counts this placement
+  (`partial_min_vram`). An RTX 5070 Ti with 9.75 GiB of budget (UD-Q4_K_XL) decodes 30 tok/s with 26,334 positions, 25 with
+  65,536 and 19 with 131,072.
 - **Drafts.** The DSpark drafter (`dspark/`, pinned beside the bundle) drafts on GPU 0 where the whole model is resident: three
-  layers over taps of the model's, a recurrent head, verified in passes of up to eight rows. It pauses where its drafts do not pay
-  (an acceptance under the break-even of the passes it costs) and probes again later, so a reply in prose loses little.
+  layers over taps of the model's, a recurrent head, verified in passes of up to eight rows. What a 1-token pass and a draft's
+  draft-verify-rewind take are measured as it runs; where the tokens a draft keeps do not pay for its passes it drafts three tokens
+  instead of seven, or pauses and probes again later. While it does not draft, a pass only stashes its taps (a ring of 256 rows),
+  which the drafter reads in one batch before it drafts again: a pause costs the model nothing.
+- **Images.** The vision tower (Unsloth's `mmproj-F16.gguf` in `mmproj/` beside the bundle, pinned) runs on GPU 0, its weights
+  checked copies on the host uploaded a block at a time; the engine keeps what the largest image takes (338 MiB) out of GPU 0's
+  budget. As transformers' Inkling2ImageProcessor, an image is not resized but padded to whole 40x40 squares, one token each (up
+  to 4,096; a larger image is scaled down), a transparent one laid over an 8-pixel checkerboard. The tower: 23 blocks of full
+  attention (16 heads of 64, an axial rope over value pairs, a class token, layer scales; positions bilinear from a 32x32 table)
+  and a merger of each 2x2 block of patches to the model's 2304, FP16 products with F32 sums (rows within 0.006 of the reference's
+  F32 ones, a row's cosine 0.99995). The prompt has `<|content_image|>` and one `<|unused_200054|>` a token, whose embedding the
+  pass replaces with the image's row.
 - **Reasoning effort.** The template takes the level by name (none, minimal, low, medium, high, xhigh) and tells the model its
   thinking effort (0 to 0.99); the model may think at none too.
 - **Numerics.** A batch's products are FP16-input matrix products, as a resident model's prefill; the decode's are 8-bit
