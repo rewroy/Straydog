@@ -1167,8 +1167,11 @@ fn adjust_windows_vram(model: &mut Model, limits: &mut Vec<Option<VramLimit>>, g
 const SETTLE: Duration = Duration::from_secs(5);
 /// The same with more than a quarter of the GPU held. On Windows the desktop's programs hold that as often as not and keep it, so a start
 /// waited [`VRAM_PATIENCE`] for nothing each time: `--vram auto` on an RTX 5070 Ti with 72% free came up in 78 s, of which 18 were the model's.
+/// Ten seconds still went to that wait at every start (Inkling-2-Mini on the same card: 10 of 16 s, the desktop holding 3.8 GB). A Straydog
+/// server that stops waits for its worker to give the GPUs back before it exits, so the next start finds that memory free: two seconds
+/// without growth are enough for what another program is still releasing.
 #[cfg(windows)]
-const SETTLE_HELD: Duration = Duration::from_secs(10);
+const SETTLE_HELD: Duration = Duration::from_secs(2);
 #[cfg(not(windows))]
 const SETTLE_HELD: Duration = VRAM_PATIENCE;
 
