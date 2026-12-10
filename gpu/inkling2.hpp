@@ -4497,9 +4497,10 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
     std::vector<float> cpu_out;
     std::vector<int32_t> cpu_pairs;
     if (partial && m.at) {
-        // (a captured decode pass: a host node on the side stream, between copies through the pinned exchange)
+        // (a captured decode pass: a host node on the side stream, between copies through the pinned exchange;
+        // allocate each slot's task once so earlier cached graphs keep valid host-node pointers across buckets)
         if (m.tasks.size() <= slot_index) m.tasks.resize(slot_index + 1);
-        m.tasks[slot_index] = std::make_unique<InkHostTask>(InkHostTask{&m, slot.physical, down_scaled});
+        if (!m.tasks[slot_index]) m.tasks[slot_index] = std::make_unique<InkHostTask>(InkHostTask{&m, slot.physical, down_scaled});
         check(hipEventRecord(m.fork, d.stream));
         check(hipStreamWaitEvent(m.side, m.fork, 0));
         check(hipMemcpyAsync(m.x_ids, m.selected, m.used * 4, hipMemcpyDeviceToHost, m.side));

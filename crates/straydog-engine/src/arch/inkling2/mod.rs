@@ -32,10 +32,87 @@ pub const END_MESSAGE: u32 = 200010;
 /// R9700 than in 2048-row batches, ~4.5 GiB more of pass buffers), else 2048.
 pub const BATCH: usize = 8192;
 pub const SMALL_BATCH: usize = 2048;
+/// Rows a pass reads at most in partial-residency mode: keeps pass buffers + SWA rings compact (~0.68 GiB) so more VRAM goes to
+/// resident experts on 12–16 GiB GPUs.
+pub const PARTIAL_BATCH: usize = 512;
+/// Conservative fixed pass-buffer + SWA-ring + alignment reserve per GPU at `SMALL_BATCH` (full residency).
+pub const FULL_BUFFERS: u64 = 185 * (1 << 30) / 100;
+/// Conservative fixed pass-buffer + SWA-ring + CPU-exchange + alignment reserve at `PARTIAL_BATCH` (partial residency),
+/// excluding per-layer prompt staging (`stage_up + stage_down`) and full-attention K/V.
+pub const PARTIAL_BUFFERS: u64 = 960 << 20;
 
 /// The batch for the least VRAM a device has left after its weights.
 pub fn batch_for(left: u64) -> usize {
     if left >= 8 << 30 { BATCH } else { SMALL_BATCH }
+}
+
+/// Minimum single-GPU VRAM budget (bytes) required to serve Inkling-2-Mini in partial-residency mode with `context` tokens:
+/// all dense weights + `PARTIAL_BATCH` buffers + worst-case single-layer prompt staging + full-attention K/V.
+pub fn partial_min_vram(dense_bytes: u64, max_layer_routed: u64, state_per_pos: u64, context: u64) -> u64 {
+    dense_bytes
+        .saturating_add(PARTIAL_BUFFERS)
+        .saturating_add(max_layer_routed)
+        .saturating_add(state_per_pos.saturating_mul(context))
+}
+
+fn is_routed_expert_weight(name: &str) -> bool {
+    name.ends_with(".ffn_gate_up_exps.weight") || name.ends_with(".ffn_down_exps.weight")
+}
+
+fn layer_index(name: &str) -> Option<usize> {
+    name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
+}
+
+/// Choose which routed experts stay in VRAM within `budget` bytes:
+/// fills looped layers (`loop_start..loop_end`, executed `loop_passes` times/token) whole first so they stay pure-GPU with zero
+/// CPU sync, then outer layers smallest-first so as many whole layers as possible avoid partial overhead.
+/// Returns `(chosen_per_layer, placed_bytes)`.
+pub fn plan_partial_experts(
+    layer_routed_bytes: &[u64],
+    expert_count: usize,
+    loop_start: usize,
+    loop_end: usize,
+    loop_passes: usize,
+    budget: u64,
+) -> (Vec<Vec<usize>>, u64) {
+    let layer_count = layer_routed_bytes.len();
+    let mut chosen: Vec<Vec<usize>> = vec![Vec::new(); layer_count];
+    if expert_count == 0 || budget == 0 {
+        return (chosen, 0);
+    }
+    let mut order: Vec<usize> = (0..layer_count).collect();
+    order.sort_by_key(|&il| {
+        let mult = if (loop_start..loop_end).contains(&il) { loop_passes } else { 1 };
+        (std::cmp::Reverse(mult), layer_routed_bytes[il], il)
+    });
+    let mut placed: u64 = 0;
+    for il in order {
+        let per_exp = (layer_routed_bytes[il] / expert_count as u64).max(1);
+        let rem = budget.saturating_sub(placed);
+        let take = ((rem / per_exp) as usize).min(expert_count);
+        if take > 0 {
+            chosen[il] = (0..take).collect();
+            placed += take as u64 * per_exp;
+        }
+    }
+    (chosen, placed)
+}
+
+/// Worst-case prompt staging VRAM (`stage_up + stage_down`) allocated by the partial-residency engine for `chosen`.
+fn partial_stage_bytes(layer_up_bytes: &[u64], layer_down_bytes: &[u64], expert_count: usize, chosen: &[Vec<usize>]) -> u64 {
+    if expert_count == 0 {
+        return 0;
+    }
+    let (mut up_stage, mut down_stage) = (0u64, 0u64);
+    for il in 0..chosen.len() {
+        let missing = expert_count.saturating_sub(chosen[il].len()) as u64;
+        if missing == 0 {
+            continue;
+        }
+        up_stage = up_stage.max(missing * (layer_up_bytes[il] / expert_count as u64));
+        down_stage = down_stage.max(missing * (layer_down_bytes[il] / expert_count as u64));
+    }
+    up_stage + down_stage
 }
 /// The most context the model is served with: what its GGUF declares (the placement holds it to what the VRAM left takes).
 pub const CONTEXT_LIMIT: usize = 1 << 20;
@@ -352,17 +429,21 @@ impl served::Engines for Engines {
     }
 }
 
-/// Open the bundle in `root` (trees from `data_dir`) and place it on the devices of `settings`: one, or the first two as
-/// tensor-parallel halves of every layer slot (each with every weight; its halves of the output projection and the experts' down
-/// laid out on it again).
+/// Open the bundle in `root` (trees from `data_dir`) and place it on the devices of `settings`:
+/// - When every device's budget holds the full model, runs whole in VRAM on one GPU or as tensor-parallel halves on two.
+/// - When a single GPU (or fallback to GPU 0 when multi-GPU budgets cannot hold full copies) cannot fit every routed expert in
+///   VRAM, activates partial residency automatically: keeps all dense weights + looped layers' experts (as many as fit) in VRAM
+///   and evaluates off-device routed experts on the CPU from the memory-mapped shards.
 pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, progress: &(dyn Fn(&str, u64, u64) + Sync))
     -> Result<Session<Engines>, String> {
     let started = Instant::now();
     let pins = bundle::on_demand(id)?;
-    let files = Pinned::open(root, data_dir, &pins)?;
+    // Keep `files` in a Box so its memory-mapped shards stay at fixed addresses for host-side partial-residency pointers;
+    // leaked only once `Session` is returned successfully (dropped cleanly on any early error).
+    let files = Box::new(Pinned::open(root, data_dir, &pins)?);
     let drafts_on = std::env::var_os("INK_DRAFTS").is_none_or(|value| value != "0");
     let dspark_on = drafts_on && std::env::var_os("INK_DSPARK").is_none_or(|value| value != "0");
-    let dspark_files = if dspark_on {
+    let mut dspark_files = if dspark_on {
         if let Some((source, path)) = bundle::dspark_in(root, id)? {
             let directory = path.parent().ok_or("the Inkling DSpark drafter has no directory")?;
             Some(Pinned::open(directory, data_dir, &source.pins()).map_err(|e| format!("Inkling DSpark drafter: {e}"))?)
@@ -375,55 +456,303 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
     let dspark_weights_bytes: u64 = dspark_files.as_ref().map_or(0, |f| f.header.tensors.iter().map(|t| t.bytes).sum());
     let open_seconds = started.elapsed().as_secs_f64();
     let header = files.header.clone();
-    let devices: Vec<usize> = if settings.devices.is_empty() { vec![0] } else { settings.devices.iter().copied().take(2).collect() };
-    let parts = devices.len() as u64;
+    let mut devices: Vec<usize> = if settings.devices.is_empty() { vec![0] } else { settings.devices.iter().copied().take(2).collect() };
+    let mut parts = devices.len() as u64;
     let total: u64 = header.tensors.iter().map(|tensor| tensor.bytes).sum();
-    let placing = Instant::now();
-    let (mut gpus, mut weights, mut described, mut done) = (Vec::new(), Vec::new(), Vec::new(), 0u64);
-    for (index, &device) in devices.iter().enumerate() {
-        let budget = settings.vram_bytes.get(index).copied().ok_or("no VRAM budget for a device")?;
-        let mut gpu = Backend::new(device, budget)?;
-        // (a batch's dense projections as GEMMs, and decode projections on the wide Q8/DP4A kernels)
-        gpu.configure_gemm(16, false)?;
-        gpu.wide_q8_decode()?;
-        let (mut buffers, mut tensors) = (Vec::new(), HashMap::new());
-        for tensor in &header.tensors {
-            let data = files.tensor(&tensor.name)?;
-            let buffer = gpu.upload_bytes(data.data)?;
-            tensors.insert(tensor.name.clone(), DeviceTensor { pointer: buffer.base() as *const c_void, kind: data.kind, dims: data.dims.iter().map(|&d| d as u64).collect() });
-            buffers.push(buffer);
-            done += tensor.bytes;
-            progress("load", done, total * parts);
+
+    // Inspect model layout from GGUF metadata before allocating GPU memory so we know whether full residency fits.
+    let meta_int = |name: &str| -> Result<u64, String> {
+        let key = format!("{ARCHITECTURE}.{name}");
+        match header.metadata.get(&key).ok_or_else(|| format!("the GGUF has no {key}"))? {
+            Metadata::Array(items) => items.first().and_then(Metadata::integer).and_then(|v| u64::try_from(v).ok())
+                .ok_or_else(|| format!("{key} is empty")),
+            other => other.integer().and_then(|v| u64::try_from(v).ok()).ok_or_else(|| format!("{key} is not a count")),
         }
-        let (mut model, layers) = describe(&header, &tensors)?;
-        model.layer = layers.as_ptr();
-        gpus.push(gpu);
-        weights.push(buffers);
-        described.push((model, layers));
+    };
+    let meta_layers = meta_int("block_count")? as usize;
+    let meta_experts = meta_int("expert_count")? as usize;
+    let meta_loop_start = meta_int("loop.start")? as usize;
+    let meta_loop_end = meta_int("loop.end")? as usize;
+    let meta_passes = meta_int("loop.count")? as usize;
+    let meta_kv_heads = meta_int("attention.head_count_kv")?;
+    let meta_head_dim = meta_int("attention.key_length")?;
+    let meta_swa: Vec<bool> = header.metadata.get(&format!("{ARCHITECTURE}.attention.sliding_window_pattern"))
+        .and_then(Metadata::array)
+        .ok_or("no sliding window pattern")?
+        .iter()
+        .map(|v| matches!(v, Metadata::Bool(true)))
+        .collect();
+    let full_slots: u64 = (0..meta_layers)
+        .filter(|&il| !meta_swa.get(il).copied().unwrap_or(false))
+        .map(|il| if (meta_loop_start..meta_loop_end).contains(&il) { meta_passes as u64 } else { 1 })
+        .sum();
+    let header_state_per_pos = full_slots * 2 * meta_kv_heads * meta_head_dim * 2;
+
+    let mut layer_up_bytes = vec![0u64; meta_layers];
+    let mut layer_down_bytes = vec![0u64; meta_layers];
+    let mut dense_bytes = 0u64;
+    let mut routed_bytes = 0u64;
+    for tensor in &header.tensors {
+        if is_routed_expert_weight(&tensor.name) {
+            routed_bytes += tensor.bytes;
+            if let Some(il) = layer_index(&tensor.name) {
+                if il < meta_layers {
+                    if tensor.name.ends_with(".ffn_gate_up_exps.weight") {
+                        layer_up_bytes[il] += tensor.bytes;
+                    } else {
+                        layer_down_bytes[il] += tensor.bytes;
+                    }
+                }
+            }
+        } else {
+            dense_bytes += tensor.bytes;
+        }
     }
-    let place_seconds = placing.elapsed().as_secs_f64();
-    let (model, layers) = (&described[0].0, &described[0].1);
-    // (the batch by what each device's budget has left after its weights and, on two, its part's own copies of the output
-    // projections and the experts' down laid out again: a part's share of those tensors' bytes)
-    let relaid: u64 = if parts > 1 {
-        header.tensors.iter().filter(|tensor| tensor.name.ends_with(".attn_output.weight") || tensor.name.ends_with(".ffn_down_exps.weight"))
+    let layer_routed_bytes: Vec<u64> = (0..meta_layers).map(|il| layer_up_bytes[il] + layer_down_bytes[il]).collect();
+    let max_stage_bytes = layer_up_bytes.iter().copied().max().unwrap_or(0)
+        + layer_down_bytes.iter().copied().max().unwrap_or(0);
+
+    let full_relaid: u64 = if parts > 1 {
+        header.tensors.iter()
+            .filter(|tensor| tensor.name.ends_with(".attn_output.weight") || tensor.name.ends_with(".ffn_down_exps.weight"))
             .map(|tensor| tensor.bytes).sum::<u64>() / parts
     } else {
         0
     };
-    let mut least = u64::MAX;
-    for (index, gpu) in gpus.iter().enumerate() {
-        let (used, budget) = gpu.memory()?;
-        let ds_reserve = if index == 0 && dspark_files.is_some() { dspark::dspark_fixed_bytes(dspark_weights_bytes, BATCH) } else { 0 };
-        least = least.min(budget.saturating_sub(used).saturating_sub(relaid).saturating_sub(ds_reserve));
+    let min_context = settings.context.min(1024) as u64;
+    let fits_whole = (0..devices.len()).all(|index| {
+        let budget = settings.vram_bytes.get(index).copied().unwrap_or(0);
+        let ds_res = if index == 0 && dspark_files.is_some() {
+            dspark::dspark_fixed_bytes(dspark_weights_bytes, SMALL_BATCH) + dspark::dspark_position_bytes() * min_context
+        } else {
+            0
+        };
+        let need = total
+            .saturating_add(full_relaid)
+            .saturating_add(FULL_BUFFERS)
+            .saturating_add(ds_res)
+            .saturating_add((header_state_per_pos / parts) * min_context);
+        budget >= need
+    });
+
+    let partial_mode = !fits_whole;
+    if partial_mode && parts > 1 {
+        eprintln!(
+            "Straydog Inkling-2-Mini: {} GPUs cannot hold full copies in VRAM; falling back to single-GPU partial residency on GPU {}",
+            parts, devices[0]
+        );
+        devices.truncate(1);
+        parts = 1;
     }
-    let batch = batch_for(least);
+    if partial_mode && dspark_files.is_some() {
+        // Prioritize VRAM for looped-layer experts and context in partial-residency mode.
+        dspark_files = None;
+    }
+
+    let placing = Instant::now();
+    let (mut gpus, mut weights, mut described, mut done) = (Vec::new(), Vec::new(), Vec::new(), 0u64);
+    let mut partial_tables: Vec<Vec<*const c_void>> = Vec::new();
+    let mut placed_expert_bytes = routed_bytes;
+    let mut partial_full_layers = meta_layers;
+
+    if partial_mode {
+        let device = devices[0];
+        let budget = settings.vram_bytes.first().copied().ok_or("no VRAM budget for a device")?;
+        let mut gpu = Backend::new(device, budget)?;
+        gpu.configure_gemm(16, false)?;
+        gpu.wide_q8_decode()?;
+
+        // 1) Upload all dense (non-routed) tensors first and measure exact remaining VRAM.
+        let (mut buffers, mut tensors) = (Vec::new(), HashMap::new());
+        let mut host_ptrs: HashMap<String, *const c_void> = HashMap::new();
+        // Estimate total bytes to upload up front so progress stays monotonic across dense + expert phases.
+        let est_expert_room = budget.saturating_sub(dense_bytes.saturating_add(PARTIAL_BUFFERS).saturating_add(max_stage_bytes)
+            .saturating_add(header_state_per_pos * settings.context.min(16_384) as u64)).min(routed_bytes);
+        let est_upload_total = (dense_bytes + est_expert_room).max(1);
+        for tensor in &header.tensors {
+            if is_routed_expert_weight(&tensor.name) {
+                let data = files.tensor(&tensor.name)?;
+                host_ptrs.insert(tensor.name.clone(), data.data.as_ptr() as *const c_void);
+                tensors.insert(tensor.name.clone(), DeviceTensor {
+                    pointer: std::ptr::null(),
+                    kind: data.kind,
+                    dims: data.dims.iter().map(|&d| d as u64).collect(),
+                });
+                continue;
+            }
+            let data = files.tensor(&tensor.name)?;
+            if tensor.name.ends_with(".ffn_gate_up_exps.scale") || tensor.name.ends_with(".ffn_down_exps.scale") {
+                host_ptrs.insert(tensor.name.clone(), data.data.as_ptr() as *const c_void);
+            }
+            let buffer = gpu.upload_bytes(data.data)?;
+            tensors.insert(tensor.name.clone(), DeviceTensor {
+                pointer: buffer.base() as *const c_void,
+                kind: data.kind,
+                dims: data.dims.iter().map(|&d| d as u64).collect(),
+            });
+            buffers.push(buffer);
+            done += tensor.bytes;
+            progress("load", done.min(est_upload_total), est_upload_total);
+        }
+
+        let (used_dense, total_budget) = gpu.memory()?;
+        // Reserve context K/V (prefer up to 16K tokens, degrading gracefully to 4K / 1K on tight budgets).
+        let mut reserved_ctx = None;
+        for &cand in &[settings.context.min(16_384), settings.context.min(4_096), settings.context.min(1_024)] {
+            let need = used_dense
+                .saturating_add(PARTIAL_BUFFERS)
+                .saturating_add(max_stage_bytes)
+                .saturating_add(header_state_per_pos * cand as u64);
+            if total_budget >= need {
+                reserved_ctx = Some((cand, total_budget - need));
+                break;
+            }
+        }
+        let Some((_target_ctx, initial_expert_budget)) = reserved_ctx else {
+            let min_need = partial_min_vram(used_dense, max_stage_bytes, header_state_per_pos, min_context);
+            let error = format!(
+                "Inkling-2-Mini partial residency on GPU {device} needs at least {:.2} GiB VRAM budget, have {:.2} GiB",
+                min_need as f64 / f64::from(1u32 << 30),
+                total_budget as f64 / f64::from(1u32 << 30),
+            );
+            eprintln!("Straydog {error}");
+            return Err(error);
+        };
+
+        let (mut chosen, mut placed_bytes) = plan_partial_experts(
+            &layer_routed_bytes, meta_experts, meta_loop_start, meta_loop_end, meta_passes, initial_expert_budget,
+        );
+        // Refine once if actual worst-case staging is smaller than the conservative upper bound.
+        let actual_stage = partial_stage_bytes(&layer_up_bytes, &layer_down_bytes, meta_experts, &chosen);
+        if actual_stage < max_stage_bytes {
+            let refined_budget = initial_expert_budget.saturating_add(max_stage_bytes - actual_stage);
+            let (cand_chosen, cand_placed) = plan_partial_experts(
+                &layer_routed_bytes, meta_experts, meta_loop_start, meta_loop_end, meta_passes, refined_budget,
+            );
+            let cand_stage = partial_stage_bytes(&layer_up_bytes, &layer_down_bytes, meta_experts, &cand_chosen);
+            if cand_placed + cand_stage <= initial_expert_budget + max_stage_bytes {
+                chosen = cand_chosen;
+                placed_bytes = cand_placed;
+            }
+        }
+        placed_expert_bytes = placed_bytes;
+        partial_full_layers = chosen.iter().filter(|list| list.len() == meta_experts).count();
+
+        // 2) Upload chosen routed experts (whole tensor for full layers, packed subset for partial layers).
+        let upload_total = dense_bytes + placed_bytes;
+        for tensor in &header.tensors {
+            if !is_routed_expert_weight(&tensor.name) {
+                continue;
+            }
+            let Some(il) = layer_index(&tensor.name) else { continue };
+            if chosen[il].is_empty() {
+                continue;
+            }
+            let data = files.tensor(&tensor.name)?;
+            let buffer = if chosen[il].len() == meta_experts {
+                gpu.upload_bytes(data.data)?
+            } else {
+                let per_expert = data.data.len() / meta_experts;
+                let mut packed = Vec::with_capacity(chosen[il].len() * per_expert);
+                for &e in &chosen[il] {
+                    packed.extend_from_slice(&data.data[e * per_expert..(e + 1) * per_expert]);
+                }
+                gpu.upload_bytes(&packed)?
+            };
+            let uploaded_len = if chosen[il].len() == meta_experts {
+                tensor.bytes
+            } else {
+                (tensor.bytes / meta_experts as u64) * chosen[il].len() as u64
+            };
+            if let Some(entry) = tensors.get_mut(&tensor.name) {
+                entry.pointer = buffer.base() as *const c_void;
+            }
+            buffers.push(buffer);
+            done += uploaded_len;
+            progress("load", done.min(upload_total), upload_total.max(1));
+        }
+
+        let (mut model, mut layers) = describe(&header, &tensors)?;
+        for il in 0..meta_layers {
+            if chosen[il].len() == meta_experts {
+                continue;
+            }
+            let t = |suffix: &str| format!("blk.{il}.{suffix}");
+            let layer = &mut layers[il];
+            for (suffix, is_up) in [("ffn_gate_up_exps.weight", true), ("ffn_down_exps.weight", false)] {
+                let name = t(suffix);
+                let tensor_info = header.tensors.iter().find(|ti| ti.name == name)
+                    .ok_or_else(|| format!("missing routed tensor {name}"))?;
+                let per_expert = tensor_info.bytes as usize / meta_experts;
+                let base = tensors.get(&name).map_or(std::ptr::null(), |dt| dt.pointer) as *const u8;
+                let mut table = vec![std::ptr::null::<c_void>(); meta_experts];
+                for (slot, &e) in chosen[il].iter().enumerate() {
+                    table[e] = base.wrapping_add(slot * per_expert) as *const c_void;
+                }
+                let host_ptr = host_ptrs.get(&name).copied().unwrap_or(std::ptr::null());
+                partial_tables.push(table);
+                let ptr = partial_tables.last().unwrap().as_ptr();
+                if is_up {
+                    layer.gate_up_host = host_ptr;
+                    layer.gate_up_experts = ptr;
+                } else {
+                    layer.down_host = host_ptr;
+                    layer.down_experts = ptr;
+                }
+            }
+            layer.gate_up_scale_host = host_ptrs.get(&t("ffn_gate_up_exps.scale")).copied().unwrap_or(std::ptr::null()) as *const f32;
+            layer.down_scale_host = host_ptrs.get(&t("ffn_down_exps.scale")).copied().unwrap_or(std::ptr::null()) as *const f32;
+        }
+        model.layer = layers.as_ptr();
+        gpus.push(gpu);
+        weights.push(buffers);
+        described.push((model, layers));
+    } else {
+        for (index, &device) in devices.iter().enumerate() {
+            let budget = settings.vram_bytes.get(index).copied().ok_or("no VRAM budget for a device")?;
+            let mut gpu = Backend::new(device, budget)?;
+            // (a batch's dense projections as GEMMs, and decode projections on the wide Q8/DP4A kernels)
+            gpu.configure_gemm(16, false)?;
+            gpu.wide_q8_decode()?;
+            let (mut buffers, mut tensors) = (Vec::new(), HashMap::new());
+            for tensor in &header.tensors {
+                let data = files.tensor(&tensor.name)?;
+                let buffer = gpu.upload_bytes(data.data)?;
+                tensors.insert(tensor.name.clone(), DeviceTensor { pointer: buffer.base() as *const c_void, kind: data.kind, dims: data.dims.iter().map(|&d| d as u64).collect() });
+                buffers.push(buffer);
+                done += tensor.bytes;
+                progress("load", done, total * parts);
+            }
+            let (mut model, layers) = describe(&header, &tensors)?;
+            model.layer = layers.as_ptr();
+            gpus.push(gpu);
+            weights.push(buffers);
+            described.push((model, layers));
+        }
+    }
+    let place_seconds = placing.elapsed().as_secs_f64();
+    let (model, layers) = (&described[0].0, &described[0].1);
+    let batch = if partial_mode {
+        PARTIAL_BATCH
+    } else {
+        // (the batch by what each device's budget has left after its weights and, on two, its part's own copies of the output
+        // projections and the experts' down laid out again: a part's share of those tensors' bytes)
+        let relaid: u64 = if parts > 1 { full_relaid } else { 0 };
+        let mut least = u64::MAX;
+        for (index, gpu) in gpus.iter().enumerate() {
+            let (used, budget) = gpu.memory()?;
+            let ds_reserve = if index == 0 && dspark_files.is_some() { dspark::dspark_fixed_bytes(dspark_weights_bytes, BATCH) } else { 0 };
+            least = least.min(budget.saturating_sub(used).saturating_sub(relaid).saturating_sub(ds_reserve));
+        }
+        batch_for(least)
+    };
     // The engines with no context yet: everything else they take (and their link + DSpark fixed buffers) from the budgets first,
     // so what is left is the full-attention slots' K/V rows (plus DSpark layer 1's K/V rows on GPU 0).
     let mut made = Vec::new();
     for (index, gpu) in gpus.iter().enumerate() {
         let mut engine: *mut c_void = std::ptr::null_mut();
-        // SAFETY: the model's pointers are this device's uploads, alive with `weights`.
+        // SAFETY: the model's pointers are this device's uploads (alive with `weights`) and mapped host shards (alive with `files`),
+        // and `partial_tables` stays alive through this call while the engine copies the pointer tables.
         if unsafe { ffi::sd_ink_create_tp(gpu.handle(), &described[index].0, 0, batch as u64, 0, u64::MAX, index as u64, parts, &mut engine) } != 0 {
             let error = format!("Inkling-2-Mini's engine on GPU {}: {}", devices[index], straydog_gpu::last_error());
             // (the reason written before anything is released: the server reports the worker's last line)
@@ -436,12 +765,13 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
         }
         made.push(engine);
     }
+    drop(partial_tables);
     let vocabulary = model.vocab_unpadded as usize;
     let (layer_count, expert_count) = (model.layers as usize, model.experts as usize);
     let state_per_position = position_bytes(model, layers);
     let rings = ring_bytes(model, layers, batch);
     let has_dspark = dspark_files.is_some();
-    let verify_rows = if drafts_on { dspark::MAX_VERIFY_ROWS } else { 1 };
+    let verify_rows = if drafts_on && !partial_mode { dspark::MAX_VERIFY_ROWS } else { 1 };
     let fail = |error: String| {
         eprintln!("Straydog {error}");
         error
@@ -503,7 +833,7 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
                    budgets hold)", settings.context);
     }
     if context < settings.context.min(1024) {
-        return Err(fail(format!("Inkling-2-Mini leaves room for {context} positions of context on these GPUs: it runs whole in VRAM")));
+        return Err(fail(format!("Inkling-2-Mini leaves room for {context} positions of context on these GPUs")));
     }
     for (gpu, &engine) in engines.gpus.iter().zip(&engines.engines) {
         // SAFETY: a live engine made with no context.
@@ -514,12 +844,26 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
     if let Some(ds) = engines.drafter.as_mut() {
         ds.set_context(context).map_err(|e| fail(format!("Inkling-2-Mini DSpark context {context}: {e}")))?;
     }
+    if partial_mode {
+        let part_layers = layer_count - partial_full_layers;
+        eprintln!(
+            "Straydog Inkling-2-Mini: partial residency on GPU {}: {} full + {} partial layers ({:.2} of {:.2} GiB experts in VRAM, batch {}, context {})",
+            devices[0],
+            partial_full_layers,
+            part_layers,
+            placed_expert_bytes as f64 / f64::from(1u32 << 30),
+            routed_bytes as f64 / f64::from(1u32 << 30),
+            batch,
+            context,
+        );
+    }
     let state_bytes = state_per_position * context as u64 + rings
         + if has_dspark { dspark::dspark_position_bytes() * context as u64 } else { 0 };
     // (a pass of a batch, a decode row, and a verify pass before the first request: the kernels loaded and the graphs captured)
     let warm = Instant::now();
     let mut logits = vec![0f32; vocabulary];
-    let rows = [END_MESSAGE; 64];
+    let warm_len = if partial_mode { 16 } else { 64 };
+    let rows = vec![END_MESSAGE; warm_len];
     let warm_run = (|| -> Result<(), String> {
         engines.pass(&rows, 0, logits.as_mut_ptr())?;
         if let Some(ds) = engines.drafter.as_mut() {
@@ -537,7 +881,23 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
     }
     <Engines as served::Engines>::reset(&mut engines);
     let warm_seconds = warm.elapsed().as_secs_f64();
-    let files: &'static Pinned = Box::leak(Box::new(files));
+    let files: &'static Pinned = Box::leak(files);
+    let mut placement = json!({
+        "devices": devices,
+        "tensor parallel": parts > 1,
+        "context": context,
+        "batch": batch,
+        "weights": total,
+        "dspark": has_dspark,
+    });
+    if partial_mode {
+        if let Some(obj) = placement.as_object_mut() {
+            obj.insert("partial".into(), json!(true));
+            obj.insert("experts in vram".into(), json!(placed_expert_bytes));
+            obj.insert("experts total".into(), json!(routed_bytes));
+            obj.insert("full layers".into(), json!(partial_full_layers));
+        }
+    }
     Ok(Session::new(Placed {
         engines,
         files,
@@ -550,9 +910,55 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
         turn_start: None,
         root_end: None,
         card: served::card(&header)?,
-        placement: json!({"devices": devices, "tensor parallel": parts > 1, "context": context, "batch": batch, "weights": total,
-                          "dspark": has_dspark}),
+        placement,
         state_bytes,
         load_seconds: vec![("open".into(), open_seconds), ("place".into(), place_seconds), ("first pass".into(), warm_seconds)],
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_planner_prioritizes_looped_layers_then_smallest_outer() {
+        // 24 layers, looped 6..18 (12 layers x 540 MiB = 6.48 GiB), outer 12 layers (8 x 540 MiB, 4 x 1024 MiB)
+        let mut sizes = vec![540u64 << 20; 24];
+        for il in [0, 1, 22, 23] {
+            sizes[il] = 1024u64 << 20;
+        }
+        let budget = 5500u64 << 20; // fits 10 whole looped layers + partial 11th
+        let (chosen, placed) = plan_partial_experts(&sizes, 128, 6, 18, 3, budget);
+        assert!(placed <= budget);
+        let full_looped = (6..18).filter(|&il| chosen[il].len() == 128).count();
+        assert_eq!(full_looped, 10);
+        // No outer layer should get experts while looped layers are still incomplete.
+        for il in (0..6).chain(18..24) {
+            assert!(chosen[il].is_empty(), "outer layer {il} filled before looped layers");
+        }
+    }
+
+    #[test]
+    fn partial_planner_handles_zero_and_full_budgets() {
+        let sizes = vec![512u64 << 20; 4];
+        let (empty, bytes) = plan_partial_experts(&sizes, 128, 1, 3, 3, 0);
+        assert_eq!(bytes, 0);
+        assert!(empty.iter().all(|v| v.is_empty()));
+
+        let (full, bytes) = plan_partial_experts(&sizes, 128, 1, 3, 3, 4 * (512u64 << 20));
+        assert_eq!(bytes, 4 * (512u64 << 20));
+        assert!(full.iter().all(|v| v.len() == 128));
+        assert_eq!(partial_stage_bytes(&sizes, &sizes, 128, &full), 0);
+    }
+
+    #[test]
+    fn partial_min_vram_fits_16gb_gpu_for_q4_and_q8() {
+        let state_per_pos = 32u64 << 10; // 32 KiB/tok
+        // UD-Q4_K_XL: dense ~1.69 GiB, max 1 layer ~1.01 GiB, 16K ctx
+        let q4_min = partial_min_vram(1730 << 20, 1035 << 20, state_per_pos, 16_384);
+        assert!(q4_min < 5 << 30, "q4 partial min {q4_min} should be < 5 GiB");
+        // UD-Q8_K_XL: dense ~3.01 GiB, max 1 layer ~1.90 GiB, 16K ctx
+        let q8_min = partial_min_vram(3082 << 20, 1946 << 20, state_per_pos, 16_384);
+        assert!(q8_min < 7 << 30, "q8 partial min {q8_min} should be < 7 GiB");
+    }
 }

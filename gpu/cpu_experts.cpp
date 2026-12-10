@@ -1052,6 +1052,26 @@ int sd_cpu_rows_int8_pair(int kind, int level, const uint8_t* row, uint64_t stri
         return 0;
     } catch (const std::exception& e) { cpu_error = e.what(); return -1; }
 }
+#ifdef SD_X86
+SD_TARGET("avx2,fma")
+float row_bf16_avx2(const uint8_t* row, const float* x, size_t cols) {
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    for (size_t c = 0; c < cols; c += 16) {
+        const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + 2 * c));
+        const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + 2 * c + 16));
+        const __m256 w0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b0), 16));
+        const __m256 w1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b1), 16));
+        acc0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x + c), acc0);
+        acc1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x + c + 8), acc1);
+    }
+    const __m256 sum = _mm256_add_ps(acc0, acc1);
+    const __m128 hi = _mm256_extractf128_ps(sum, 1);
+    const __m128 lo = _mm_add_ps(_mm256_castps256_ps128(sum), hi);
+    const __m128 s1 = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+    const __m128 s2 = _mm_add_ss(s1, _mm_shuffle_ps(s1, s1, 1));
+    return _mm_cvtss_f32(s2);
+}
+#endif
 // Test hook: count rows (stride bytes apart) of one format against x, through the fused
 // kernel at level (2 = AVX-512, 1 = AVX2) or the per-row decoded scalar path (0).
 int sd_cpu_rows(int kind, int level, const uint8_t* row, uint64_t stride, uint32_t count, const float* x, uint64_t cols,
@@ -1074,7 +1094,13 @@ int sd_cpu_rows(int kind, int level, const uint8_t* row, uint64_t stride, uint32
         const CpuFormat format = cpu_format(kind);
         if (cols % format.values || stride < cols / format.values * format.bytes)
             throw std::runtime_error("invalid Straydog CPU rows shape");
-        if (level == 0) {
+#ifdef SD_X86
+        if (kind == 30 && level >= 1 && (cols % 16 == 0) && cpu_has("avx2")) {
+            for (uint32_t i = 0; i < count; ++i) out[i] = row_bf16_avx2(row + i * stride, x, size_t(cols));
+            return 0;
+        }
+#endif
+        if (level == 0 || !format.rows) {
             for (uint32_t i = 0; i < count; ++i) out[i] = decoded_scalar(format, row + i * stride, x, size_t(cols));
             return 0;
         }
