@@ -197,6 +197,10 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                     return;
                 }
             };
+            // (Inkling-2-Mini's vision tower once, at the first moment no job waits: a device's first encode loads its products' kernels,
+            //  0.44 s of a 1280x800 screenshot's on an RTX 5070 Ti after a restart and 3.83 s with the driver's cache cold, 0.16 s after.
+            //  An 80x80 image's encode loads the same ones; run between jobs, it keeps no text request or restore waiting)
+            let mut vision_cold = served.inkling && served.model.engines.vision();
             // Between requests, the stores make room for the next prefill a few write-backs at a
             // time (and copy the checkpoints a request took); an earlier run's experts come back a
             // few reads at a time, then the free slots fill, in the time that leaves.
@@ -208,11 +212,20 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
             let mut reads_at = straydog_engine::experts::reader_totals();
             let mut paused = std::time::Duration::ZERO;
             loop {
-                let job = if warming.is_some() || rooming {
+                let job = if warming.is_some() || rooming || vision_cold {
                     match recv_within(&queue, std::time::Duration::from_millis(1)) {
                         Ok(job) => job,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if rooming {
+                            if vision_cold {
+                                vision_cold = false;
+                                let started = Instant::now();
+                                let gray = straydog_engine::vision::Rgb { width: 80, height: 80, pixels: vec![128; 80 * 80 * 3] };
+                                match straydog_engine::inkling_vision::prepare(gray)
+                                    .and_then(|image| served.model.engines.encode_prepared(&[&image])) {
+                                    Ok(_) => eprintln!("Straydog vision: warmed in {:.2} s", started.elapsed().as_secs_f64()),
+                                    Err(message) => eprintln!("Straydog vision: not warmed ({message})"),
+                                }
+                            } else if rooming {
                                 let rooming_began = Instant::now();
                                 let made = served.model.make_room();
                                 if warming.is_some() {
