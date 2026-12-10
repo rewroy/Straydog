@@ -911,10 +911,12 @@ pub fn mmproj_source(id: Id) -> Result<Option<MmprojSource>, String> {
     Ok(None)
 }
 
-/// Where a model in `root` keeps its vision projector: in `root/mmproj`, else in an `mmproj` directory beside `root` (one projector
-/// for all of a model's quantizations).
+/// Where a model in `root` keeps its vision projector: in `root/mmproj` (where a fetch puts it), in an `mmproj` directory beside `root`
+/// (one projector for all of a model's quantizations), or beside the model's GGUF in `root` or the directory above it, where one
+/// downloaded by hand lies (each pinned all the same). The same places as setup's and the app's.
 pub fn mmproj_directories(root: &std::path::Path) -> Vec<std::path::PathBuf> {
-    [Some(root.join(MMPROJ_DIRECTORY)), root.parent().map(|parent| parent.join(MMPROJ_DIRECTORY))].into_iter().flatten().collect()
+    [Some(root.join(MMPROJ_DIRECTORY)), root.parent().map(|parent| parent.join(MMPROJ_DIRECTORY)), Some(root.to_path_buf()),
+     root.parent().map(std::path::Path::to_path_buf)].into_iter().flatten().collect()
 }
 
 /// The vision projector of the model in `root` and the file's path, when one is pinned for the bundle and there.
@@ -1237,6 +1239,22 @@ pub fn tree_path(data_dir: &std::path::Path, shard: &Asset) -> std::path::PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decides: Inkling-2-Mini's projector is found in its mmproj folder first, and beside the GGUF where one was put there by hand.
+    #[test]
+    fn the_projector_is_found_in_its_folder_or_beside_the_gguf() {
+        let id = Id::find(Some(INKLING), None, "UD-Q4_K_XL").unwrap();
+        let name = mmproj_source(id).unwrap().unwrap().asset.name;
+        let base = std::env::temp_dir().join(format!("straydog-mmproj-places-{}", std::process::id()));
+        let root = base.join("UD-Q4_K_XL");
+        std::fs::create_dir_all(root.join(MMPROJ_DIRECTORY)).unwrap();
+        assert!(mmproj_in(&root, id).unwrap().is_none());
+        std::fs::write(root.join(&name), b"x").unwrap();
+        assert_eq!(mmproj_in(&root, id).unwrap().unwrap().1, root.join(&name));
+        std::fs::write(root.join(MMPROJ_DIRECTORY).join(&name), b"x").unwrap();
+        assert_eq!(mmproj_in(&root, id).unwrap().unwrap().1, root.join(MMPROJ_DIRECTORY).join(&name));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
 
     /// A symbolic link to a file (on Windows, where making one takes developer mode or the right to make links).

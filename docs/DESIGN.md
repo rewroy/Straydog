@@ -2163,7 +2163,7 @@ from its one GGUF, read on demand as DeepSeek-V4.1's bundles are (`crates/strayd
   draft-verify-rewind take are measured as it runs; where the tokens a draft keeps do not pay for its passes it drafts three tokens
   instead of seven, or pauses and probes again later. While it does not draft, a pass only stashes its taps (a ring of 256 rows),
   which the drafter reads in one batch before it drafts again: a pause costs the model nothing.
-- **Images.** The vision tower (Unsloth's `mmproj-F16.gguf` in `mmproj/` beside the bundle, pinned) runs on GPU 0, its weights
+- **Images.** The vision tower (Unsloth's `mmproj-F16.gguf`, pinned, in `mmproj/` or beside the GGUF) runs on GPU 0, its weights
   checked copies on the host uploaded a block at a time; the engine keeps what the largest image takes (338 MiB) out of GPU 0's
   budget. As transformers' Inkling2ImageProcessor, an image is not resized but padded to whole 40x40 squares, one token each (up
   to 4,096; a larger image is scaled down), a transparent one laid over an 8-pixel checkerboard. The tower: 23 blocks of full
