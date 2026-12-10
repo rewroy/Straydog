@@ -249,7 +249,7 @@ void hybrid_decode_span(Device& d,size_t begin,size_t end,size_t position,const 
     float* hidden=workspace; float* mixed=hidden+S; float* branch=mixed+H+4;
     auto* gpu_position=reinterpret_cast<uint32_t*>(branch+H);
     const uint32_t current[2]={uint32_t(position),uint32_t(position)-d.rope_delta};
-    upload(d,hidden,input,S*4);
+    if (input) upload(d,hidden,input,S*4);
     upload(d,gpu_position,current,sizeof(current));
     if (position!=d.hybrid_position) { d.hybrid_position=position; ++d.hybrid_tokens; }
     hybrid_settle(d,false);
@@ -281,13 +281,13 @@ void hybrid_decode_span(Device& d,size_t begin,size_t end,size_t position,const 
         const bool finish=layer>begin;
         auto submit=[&]() {
             if (finish) finish_previous(layer-1);
+            const GemvResidual residual{hidden,mixed,0,0};
             hyperconnection<M>(d,pointers,kinds,1,true,hidden,mixed,true);
             if (decoder_linear<M>(layer))
-                gated_delta<M>(d,pointers+4,kinds+4,plan.states[0],plan.states[1],1,mixed,branch,true);
+                gated_delta<M>(d,pointers+4,kinds+4,plan.states[0],plan.states[1],1,mixed,nullptr,true,residual);
             else
                 qsa_decode_device<M>(d,pointers+4,kinds+4,plan.states[0],plan.states[1],plan.states[2],
-                    plan.context,gpu_position,mixed,branch);
-            decoder_residual<M><<<unsigned(S/256),256,0,d.stream>>>(hidden,mixed,branch);
+                    plan.context,gpu_position,mixed,nullptr,residual);
             hyperconnection<M>(d,pointers+4+attention,kinds+4+attention,1,true,hidden,mixed,true);
             hybrid_route_publish<M>(d,experts,mixed,1,H+4,finish,hybrid_slot_of(layer));
             hybrid_resident_experts<M>(d,experts,mixed,branch);
@@ -341,7 +341,8 @@ void hybrid_decode_span(Device& d,size_t begin,size_t end,size_t position,const 
     if (!ahead) finish_previous(end-1);
     d.hybrid_layers+=end-begin; d.hybrid_timed_layers+=end-begin-1;
     check(hipGetLastError());
-    download(d,output,hidden,S*4);
+    if (output) download(d,output,hidden,S*4);
+    else if (ahead) check(hipStreamSynchronize(d.stream));
     if (ahead) await.check_failed();
     hybrid_check_report(d);
     // Follow decode routing: up to 32 swaps every four tokens where the slots miss routes (hybrid_refresh_due), issued after this
@@ -352,7 +353,7 @@ void hybrid_decode_span(Device& d,size_t begin,size_t end,size_t position,const 
 template<class M>
 void decode_span(Device& d,size_t begin,size_t end,size_t position,const float* input,float* output) {
     constexpr size_t H=M::hidden,S=4*M::hidden;
-    if (!input || !output || begin>=end || end>M::layers+1) throw std::runtime_error("invalid decoder span");
+    if (begin>=end || end>M::layers+1) throw std::runtime_error("invalid decoder span");
     auto first=d.decoder.find(begin);
     if (first!=d.decoder.end() && d.resident.find(first->second.moe)->second->hybrid) {
         hybrid_decode_span<M>(d,begin,end,position,input,output);
@@ -372,7 +373,7 @@ void decode_span(Device& d,size_t begin,size_t end,size_t position,const float* 
     float* hidden=workspace; float* mixed=hidden+S; float* branch=mixed+H+4;
     auto* gpu_position=reinterpret_cast<uint32_t*>(branch+H);
     const uint32_t current[2]={uint32_t(position),uint32_t(position)-d.rope_delta};
-    upload(d,hidden,input,S*4);
+    if (input) upload(d,hidden,input,S*4);
     upload(d,gpu_position,current,sizeof(current));
     auto submit=[&]() {
         // Both residual updates are fused: into the attention output projection and
@@ -401,7 +402,7 @@ void decode_span(Device& d,size_t begin,size_t end,size_t position,const float* 
         });
         finish_with_helper(d);
     } else run_graph(d,"decode-span",dependencies.data(),dependencies.size(),begin*64+end,submit);
-    download(d,output,hidden,S*4);
+    if (output) download(d,output,hidden,S*4);
 }
 void decode_span(Device& d,size_t begin,size_t end,size_t position,const float* input,float* output) {
     with_qwen_model(d.qwen_model,[&](auto m) { decode_span<decltype(m)>(d,begin,end,position,input,output); });

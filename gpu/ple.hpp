@@ -71,22 +71,36 @@ void ple(Device& d,void* const* pointers,const int* kinds,void* history,size_t s
     else upload(d,d.input,embeddings,steps*H*4);
     float* key=d.output; float* value=key+steps*S; float* residual=resident ? resident : value+steps*H;
     float* gated=value+steps*H+steps*S;
-    Matrix descriptors[2][max_batch]{};
-    if (exact) {
-        if (steps>gemv_wide_vectors) throw std::runtime_error("invalid exact PLE rows");
-        gemv(d,&matrices[0],1,d.input,key,steps,H,S);
-        gemv(d,&matrices[1],1,d.input,value,steps,H,H);
-    } else {
-        hc_project(d,matrices[0],steps,d.input,key,descriptors[0]);
-        hc_project(d,matrices[1],steps,d.input,value,descriptors[1]);
-    }
     if (!resident) upload(d,residual,hidden,steps*S*4);
-    ple_gate<M><<<unsigned(steps*4),256,0,d.stream>>>(residual,key,value,static_cast<float*>(pointers[2]),
-        static_cast<float*>(pointers[3]),gated);
-    hc_normalize<M><<<unsigned(steps*4),256,0,d.stream>>>(gated,static_cast<float*>(pointers[4]),d.input);
-    ple_convolve<M><<<unsigned((S+255)/256),256,0,d.stream>>>(residual,gated,d.input,static_cast<float*>(history),
-        static_cast<float*>(pointers[5]),steps);
-    check(hipGetLastError());
+    auto launches=[&]() {
+        Matrix descriptors[2][max_batch]{};
+        if (exact) {
+            if (steps>gemv_wide_vectors) throw std::runtime_error("invalid exact PLE rows");
+            gemv(d,&matrices[0],1,d.input,key,steps,H,S);
+            gemv(d,&matrices[1],1,d.input,value,steps,H,H);
+        } else {
+            hc_project(d,matrices[0],steps,d.input,key,descriptors[0]);
+            hc_project(d,matrices[1],steps,d.input,value,descriptors[1]);
+        }
+        ple_gate<M><<<unsigned(steps*4),256,0,d.stream>>>(residual,key,value,static_cast<float*>(pointers[2]),
+            static_cast<float*>(pointers[3]),gated);
+        hc_normalize<M><<<unsigned(steps*4),256,0,d.stream>>>(gated,static_cast<float*>(pointers[4]),d.input);
+        ple_convolve<M><<<unsigned((S+255)/256),256,0,d.stream>>>(residual,gated,d.input,static_cast<float*>(history),
+            static_cast<float*>(pointers[5]),steps);
+        check(hipGetLastError());
+    };
+#if !defined(__HIPCC__)
+    if (exact && resident && !d.phase_on) {
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        check(cudaStreamIsCapturing(d.stream, &capture));
+        if (capture == cudaStreamCaptureStatusNone) {
+            void* deps[10] = {pointers[0],pointers[1],pointers[2],pointers[3],pointers[4],pointers[5],history,residual,d.input,d.output};
+            run_graph(d, "ple-exact", deps, 10, steps, launches);
+        } else launches();
+    } else launches();
+#else
+    launches();
+#endif
     if (!resident) download(d,output,residual,steps*S*4);
     else if (wait) check(hipStreamSynchronize(d.stream));
 }

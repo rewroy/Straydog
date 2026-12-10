@@ -1051,11 +1051,23 @@ impl Model {
         // CUDA credits the previous forward only after its next token is emitted.
         // Some(None) is an outside-round token; None is the initial prefill token.
         let mut pending_assist: Option<Option<f64>> = None;
+        let can_chain = self.group.backends.len() == 1
+            && self.group.chains_verification()
+            && !self.group.parts()
+            && !self.dflash2_active()
+            && !self.mtp_active()
+            && self.images.is_empty()
+            && self.capture_back == 0
+            && constraint.is_none();
+        let mut next_token: Option<u32> = None;
         for index in 0..max_new {
             if cancelled() {
                 return Ok(());
             }
-            let token = constraint::pick(&logits, sampling, &generated, &mut rng, &mut constraint)?;
+            let token = match next_token.take() {
+                Some(token) => token,
+                None => constraint::pick(&logits, sampling, &generated, &mut rng, &mut constraint)?,
+            };
             generated.insert(token);
             if END_TOKENS.contains(&token) {
                 return Ok(());
@@ -1082,9 +1094,16 @@ impl Model {
             }
             if index + 1 < max_new {
                 let decode_started = Instant::now();
-                let (next, assist_layers) = self.forward(&[token], true)?;
-                let next = next.ok_or("Straydog decode step returned no logits")?;
-                self.logits_spare = std::mem::replace(&mut logits, next);
+                let assist_layers = if can_chain {
+                    let (picked, assist_layers) = self.decode_step_chained(token, sampling, &mut generated, &mut rng)?;
+                    next_token = Some(picked);
+                    assist_layers
+                } else {
+                    let (next, assist_layers) = self.forward(&[token], true)?;
+                    let next = next.ok_or("Straydog decode step returned no logits")?;
+                    self.logits_spare = std::mem::replace(&mut logits, next);
+                    assist_layers
+                };
                 if cfg!(feature = "cuda") {
                     pending_assist = Some(assist_layers);
                 }
@@ -1105,5 +1124,85 @@ impl Model {
             }
         }
         Ok(())
+    }
+
+    /// Plain single-token decode chained on one device: layer 0 -> PLE -> layers 1..N -> output_head_chained,
+    /// avoiding three host round-trips and full-vocabulary logit download when argmax or top-k suffices.
+    fn decode_step_chained(&mut self, token: u32, sampling: &Sampling, generated: &mut Generated,
+                           rng: &mut Rng) -> Result<(u32, Option<f64>)> {
+        let mut assist_layers = None;
+        let start = self.history.len();
+        if start + 1 > self.context || token as usize >= VOCABULARY {
+            return Err("Straydog token or context is out of range".into());
+        }
+        self.set_rope(start, 1)?;
+        self.ensure_kv(start + 1)?;
+        self.protect(start, start + 1)?;
+        self.prefetch_ple(&self.history, &[token])?;
+        let token_rows = self.rows_at(start, &[token])?;
+        let position = start as u64;
+        let mut clock = Instant::now();
+        self.group.decode_span_queue(0, 1, Some(&tile(&token_rows, self.weights.shape)), position)?;
+        self.phase("step: first layer", &mut clock);
+        let embeddings = self.ple_embeddings(&[token])?;
+        self.phase("step: PLE rows wait", &mut clock);
+        self.with_operands(Model::ple_operands, |group, operands| {
+            group.ple_decode_queue("blk.1.", &embeddings, operands)
+        })?;
+        self.phase("step: PLE layer", &mut clock);
+        let layers = Instant::now();
+        for (index, (begin, end)) in self.group.decoder_spans(1).into_iter().enumerate() {
+            self.group.decode_span_queue(begin, end, None, position)?;
+            self.phase(["step: layers (first device)", "step: layers (second device)"][index.min(1)], &mut clock);
+        }
+        let seconds = layers.elapsed().as_secs_f64();
+        if !cfg!(feature = "cuda") || self.assist_script.is_some() {
+            self.assist_pass(seconds)?;
+        } else if self.assist_probing() {
+            assist_layers = Some(seconds);
+        }
+        self.history.push(token);
+        self.draft_note(&[token]);
+        let last = self.weights.shape.layers - 1;
+        let record_logits = self.logits_digests.is_some() || self.logits_capture.is_some();
+        let top = if record_logits { 0 } else { sampling.target_read_top().unwrap_or(0) };
+        let ((targets, scores, _), hidden) = self.with_operands(Model::head_operands, |group, operands| {
+            group.output_head_chained(operands, last, 1, sampling.needs_logits() || record_logits, top, false)
+        })?;
+        self.phase("step: head", &mut clock);
+        if let Some(profile) = self.profile.as_mut() {
+            profile.end_pass(1, 0.0);
+        }
+        if record_logits {
+            if let Some(Scores::Logits(full_logits)) = scores.as_ref() {
+                if let Some(digests) = self.logits_digests.as_mut() {
+                    let bytes: Vec<u8> = full_logits.iter().flat_map(|value| value.to_le_bytes()).collect();
+                    digests.push(format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&bytes)));
+                }
+                if let Some(capture) = self.logits_capture.as_mut() {
+                    capture.push(full_logits.clone());
+                }
+            }
+        }
+        let picked = if sampling.presence_penalty != 0.0 {
+            if let Some(Scores::Top(top_rows)) = scores.as_ref() {
+                match self.try_penalty_top(&[], &[], top_rows, sampling, generated, rng, position + 1, false) {
+                    Some((_, picked)) => picked,
+                    None => {
+                        let full = self.verified_full_scores(&hidden)?;
+                        let Scores::Logits(full_logits) = full else {
+                            return Err("Straydog decode head returned no full logits".into());
+                        };
+                        constraint::pick(&full_logits, sampling, generated, rng, &mut None)?
+                    }
+                }
+            } else {
+                Self::accept(&[], &[], &targets, scores.as_ref(), sampling, generated, rng).1
+            }
+        } else {
+            Self::accept(&[], &[], &targets, scores.as_ref(), sampling, generated, rng).1
+        };
+        self.final_hidden = Some(hidden);
+        Ok((picked, assist_layers))
     }
 }

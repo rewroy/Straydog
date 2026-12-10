@@ -432,7 +432,7 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
     check(hipGetLastError());
     for (size_t layer = begin; layer < end; ++layer) d.decoder.find(layer)->second.verified = steps;
     if (output) download(d, output, v.hidden, steps * S * 4);
-    else check(hipStreamSynchronize(d.stream));
+    else if (ahead) check(hipStreamSynchronize(d.stream));
     if (ahead) await.check_failed();
     hybrid_check_report(d);
     if (begin < M::layers && (end == M::layers || d.decoder.find(end) == d.decoder.end()) && d.hybrid_verify_balanced / 4 != d.hybrid_tokens / 4 &&
@@ -1832,6 +1832,14 @@ void ple_front(Device& d, void* const* pointers, const int* kinds, void* history
         using M = decltype(m);
         constexpr size_t S = 4 * M::hidden;
         if (!first != !hidden) throw std::runtime_error("invalid PLE rows");
+        if (!snapshot && !kept) {
+            if (first || !steps || steps > verify_max) throw std::runtime_error("invalid PLE decode rows");
+            auto found = d.decoder.find(layer);
+            if (found == d.decoder.end()) throw std::runtime_error("PLE layer has no decoded rows");
+            float* rows = found->second.workspace;
+            ple<M>(d, pointers, kinds, history, steps, embeddings, nullptr, nullptr, rows, true, false);
+            return;
+        }
         float* rows = verified_rows<M>(d, layer, steps);
         ple_state_check<M>(d, history, snapshot, kept);
         check(hipMemcpyAsync(snapshot, history, 10 * S * 4, hipMemcpyDeviceToDevice, d.stream));

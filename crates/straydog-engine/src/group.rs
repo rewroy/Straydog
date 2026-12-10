@@ -672,6 +672,11 @@ impl Group {
         self.backends[owner].decode_span(begin, end, values, position)
     }
 
+    pub fn decode_span_queue(&mut self, begin: usize, end: usize, values: Option<&[f32]>, position: u64) -> Result<()> {
+        let owner = self.owner_of_span(begin, end)?;
+        self.backends[owner].decode_span_queue(begin, end, values, position)
+    }
+
     pub fn verify_span(&mut self, begin: usize, end: usize, values: &[f32], position: u64) -> Result<Vec<f32>> {
         if self.in_parts(begin, end) {
             // (the first queued while the second waits: each one's sums wait for the other's parts)
@@ -949,6 +954,14 @@ impl Group {
     pub fn ple_front_queue(&mut self, prefix: &str, embeddings: &[f32], operands: &[Operand]) -> Result<()> {
         for index in self.ple_devices(prefix) {
             self.backends[index].ple_front_queue(prefix, 0, embeddings, operands)?;
+        }
+        Ok(())
+    }
+
+    /// Plain-decode PLE queued in-place over layer 0's workspace (no snapshot, no wait).
+    pub fn ple_decode_queue(&mut self, prefix: &str, embeddings: &[f32], operands: &[Operand]) -> Result<()> {
+        for index in self.ple_devices(prefix) {
+            self.backends[index].ple_decode_queue(prefix, 0, embeddings, operands)?;
         }
         Ok(())
     }
