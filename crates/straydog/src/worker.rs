@@ -60,6 +60,9 @@ pub struct WorkerArgs {
     pub mmproj: Option<PathBuf>,
     #[arg(long, default_value_t = 0)]
     pub speculative: usize,
+    /// No drafter of any kind (draft_max = 0 given): a bundle's DSpark drafter is left out too.
+    #[arg(long)]
+    pub no_drafts: bool,
     #[arg(long, value_delimiter = ',', default_value = "0")]
     pub devices: Vec<usize>,
     #[arg(long, default_value = "experts")]

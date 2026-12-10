@@ -342,6 +342,8 @@ pub struct Settings {
     pub row_cache_bytes: u64,
     /// Prefill products as FP16 GEMMs with F32 sums (`--gemm fp16`), where an architecture takes them.
     pub half_gemm: bool,
+    /// Whether the model drafts with its bundle's DSpark drafter where the file is there: false with `draft_max = 0` given.
+    pub drafts: bool,
 }
 
 /// The sequence state saved where a prompt's reply began (or, the root, where its system prompt

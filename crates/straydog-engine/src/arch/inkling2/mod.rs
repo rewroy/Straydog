@@ -894,9 +894,8 @@ pub fn place_with_vision_reserve(
     // Keep `files` in a Box so its memory-mapped shards stay at fixed addresses for host-side partial-residency pointers;
     // leaked only once `Session` is returned successfully (dropped cleanly on any early error).
     let files = Box::new(Pinned::open(root, data_dir, &pins)?);
-    // (the DSpark drafter drafts where its file lies beside the bundle, as DeepSeek-V4.1's: a run without it moves the file away)
-    let drafts_on = true;
-    let dspark_on = true;
+    // (the DSpark drafter drafts where its file lies beside the bundle, as DeepSeek-V4.1's, unless the settings say draft_max = 0)
+    let (drafts_on, dspark_on) = (settings.drafts, settings.drafts);
     let mut dspark_files = if dspark_on {
         if let Some((source, path)) = bundle::dspark_in(root, id)? {
             let directory = path.parent().ok_or("the Inkling DSpark drafter has no directory")?;

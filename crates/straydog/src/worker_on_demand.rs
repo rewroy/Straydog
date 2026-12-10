@@ -168,6 +168,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
         host_memory_bytes,
         row_cache_bytes: args.row_cache_bytes.unwrap_or(straydog_engine::rows::DEFAULT_CACHE_BYTES),
         half_gemm: args.gemm == "fp16",
+        drafts: !args.no_drafts,
     };
     let (jobs, queue) = mpsc::channel::<Job>();
     let (loaded, ready) = mpsc::channel::<Result<(Value, Arc<Text>), String>>();

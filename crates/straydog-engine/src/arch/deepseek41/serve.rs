@@ -1073,10 +1073,11 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
         let per_row = groups.iter().map(|(devices, range)| pass_row_bytes(&hp, devices.len(), range.clone())).max().unwrap_or(1);
         auto_batch(budget, per_row)
     };
-    // DSpark, when its file is there: opened (and its layout checked against the model's), and
-    // the VRAM it takes counted with the engine it sits beside.
+    // DSpark, when its file is there and the settings do not say draft_max = 0: opened (and its layout
+    // checked against the model's), and the VRAM it takes counted with the engine it sits beside.
     let device_vram = |device: usize| settings.devices.iter().position(|&other| other == device).map_or(0, |at| settings.vram_bytes[at]);
-    let (mut dspark_files, mut dspark_plan) = match open_dspark(root, id, data_dir, &files, &groups, &device_vram)? {
+    let dspark = if settings.drafts { open_dspark(root, id, data_dir, &files, &groups, &device_vram)? } else { None };
+    let (mut dspark_files, mut dspark_plan) = match dspark {
         Some((files, plan)) => (Some(files), Some(plan)),
         None => (None, None),
     };

@@ -362,6 +362,7 @@ mod tests {
             model_draft: None,
             model_vision: None,
             draft_max: 0,
+            no_drafts: false,
             ctx_size: 262_144,
             batch_size: None,
             batch_derived: true,

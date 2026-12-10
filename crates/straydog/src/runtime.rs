@@ -235,6 +235,10 @@ pub fn worker_args(settings: &Settings) -> Vec<OsString> {
     if let Some(gib) = settings.expert_ram {
         push("host-expert-bytes", ((gib * (1u64 << 30) as f64) as u64).to_string());
     }
+    // (draft_max = 0 given: the worker leaves DSpark out as well)
+    if settings.no_drafts {
+        args.push("--no-drafts".into());
+    }
     args
 }
 
@@ -494,7 +498,10 @@ pub fn ready_summary(ready: &Value) -> String {
         (Some(rows), Some(from)) if rows > 0 => format!(", up to {rows} rows from a read of {from} new tokens"),
         _ => placement["prefill_wide_note"].as_str().map_or_else(String::new, |note| format!(" ({note})")),
     };
-    let spec_label = if drafts > 0 {
+    // (Inkling-2-Mini's DSpark drafter, placed: it drafts with no `speculative_drafts` of its own)
+    let spec_label = if placement["dspark"] == true {
+        "DSpark drafter".to_string()
+    } else if drafts > 0 {
         let kind = ready["speculation"]
             .as_array()
             .and_then(|list| list.first())
@@ -2654,6 +2661,13 @@ mod tests {
         let mut plain = ready.clone();
         plain["placement"]["dspark"] = Value::Null;
         assert!(!ready_summary(&plain).contains("DSpark"));
+        // (Inkling-2-Mini's placement says it with a flag: its line said "no speculation" while DSpark drafted)
+        let inkling = json!({"quantization": "UD-Q8_K_XL", "context": 177204, "speculative_drafts": 0, "gpu": {"name": "g"},
+                             "placement": {"dspark": true, "prefill_batch_size": null}});
+        assert!(ready_summary(&inkling).contains(", DSpark drafter, ") && !ready_summary(&inkling).contains("no speculation"), "{}", ready_summary(&inkling));
+        let mut without = inkling.clone();
+        without["placement"]["dspark"] = json!(false);
+        assert!(ready_summary(&without).contains("no speculation"), "{}", ready_summary(&without));
     }
 
     /// The ready line says what the placement's first choice would have needed, when the VRAM did not hold it.

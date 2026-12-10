@@ -50,7 +50,7 @@ fn drafter_clause(settings: &config::Settings) -> String {
             return format!(", DFlash2 drafter with {drafts} drafts");
         }
     }
-    let dspark = !off("DS41_DSPARK") && !off("DS41_DRAFTS")
+    let dspark = !settings.no_drafts && !off("DS41_DSPARK") && !off("DS41_DRAFTS")
         && matches!(straydog_engine::bundle::dspark_in(&settings.model, settings.bundle), Ok(Some(_)));
     drafter_phrase(drafts, dspark)
 }

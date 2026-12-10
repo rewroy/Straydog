@@ -119,7 +119,7 @@ pub struct Options {
     /// Qwen3.8-Flash-Next's vision encoder and projector, mmproj-Qwen3.8-Flash-Next-BF16.gguf: it reads images with it [default: a mmproj-*.gguf in the model's directory or the one above it]. DeepSeek-V4.1 keeps its own beside its shards
     #[arg(long = "mmproj", env = "STRAYDOG_MODEL_VISION", value_name = "FILE")]
     pub model_vision: Option<PathBuf>,
-    /// Speculative drafts per pass, 0 turns speculation off [default: 7 with DFlash2, 3 with MTP]
+    /// Speculative drafts per pass, 0 turns speculation off (DeepSeek-V4.1's and Inkling-2-Mini's DSpark drafter too) [default: 7 with DFlash2, 3 with MTP]
     #[arg(long, env = "STRAYDOG_DRAFT_MAX", value_name = "N", value_parser = clap::value_parser!(u8).range(0..=7))]
     pub draft_max: Option<u8>,
     /// Context in tokens, at most the model's own: Qwen3.8-Flash-Next's and Qwen4-35B-A3B's 262144, DeepSeek-V4.1-Flash-1017's 1048576 [default: 262144]
@@ -234,6 +234,9 @@ pub struct Settings {
     /// Qwen3.8's projector, given or found: the worker checks it, and images are refused with the reason if it is not the pinned file.
     pub model_vision: Option<PathBuf>,
     pub draft_max: u8,
+    /// draft_max = 0 given (the settings file, the command line or STRAYDOG_DRAFT_MAX): no drafter of any kind, DSpark's left out too, which
+    /// gives its VRAM to the context. Left unset, a model with no drafter named has a draft_max of 0 and DSpark drafts where its file is.
+    pub no_drafts: bool,
     pub ctx_size: u32,
     /// None: chosen by the worker from the GPUs' budgets (`--vram auto`).
     pub batch_size: Option<u16>,
@@ -654,6 +657,7 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
         model_draft,
         model_vision,
         draft_max,
+        no_drafts: options.draft_max == Some(0),
         ctx_size,
         batch_size,
         batch_derived,
@@ -1270,6 +1274,14 @@ stop_on_stdin = true
         let qwen38 = bundle_directory(qwen("IQ3_XXS"));
         let plain = parse(&qwen38, &[]).unwrap();
         assert_eq!((plain.draft_max, plain.model_draft), (0, None));
+        // (a draft_max of 0 given is no drafter at all, DSpark's too, and the worker is told so; a draft_max that is 0 because no drafter
+        // was named leaves a bundle's DSpark to draft)
+        let worker_says = |settings: &Settings| crate::runtime::worker_args(settings).iter().any(|arg| arg == "--no-drafts");
+        let off = parse(&model, &["--draft-max", "0"]).unwrap();
+        assert!(off.no_drafts && worker_says(&off));
+        assert!(!by_dir.no_drafts && !worker_says(&by_dir));
+        let plain = parse(&qwen38, &[]).unwrap();
+        assert!(!plain.no_drafts && !worker_says(&plain));
     }
 
     #[test]

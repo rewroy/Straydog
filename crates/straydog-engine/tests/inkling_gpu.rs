@@ -22,7 +22,7 @@ fn settings(devices: usize) -> Settings {
     Settings {
         devices: (0..devices).collect(), split_mode: SplitMode::Experts, vram_bytes: vec![28 << 30; devices], context: 8192, batch: 2048,
         host_expert_bytes: None, host_memory_bytes: straydog_engine::host::host_memory_bytes(),
-        row_cache_bytes: straydog_engine::rows::DEFAULT_CACHE_BYTES, half_gemm: false,
+        row_cache_bytes: straydog_engine::rows::DEFAULT_CACHE_BYTES, half_gemm: false, drafts: true,
     }
 }
 
@@ -118,7 +118,7 @@ fn checkpoints_reuse_root_and_turn_and_roundtrip_export() {
         host_expert_bytes: None,
         host_memory_bytes: straydog_engine::host::host_memory_bytes(),
         row_cache_bytes: straydog_engine::rows::DEFAULT_CACHE_BYTES,
-        half_gemm: false,
+        half_gemm: false, drafts: true,
     };
     let id = Id { model: INKLING, provider: UNSLOTH, quant: "UD-Q4_K_XL" };
     let mut session = place(&root, id, &root.join(".straydog"), &cfg, &|_, _, _| {}).unwrap();
@@ -287,7 +287,7 @@ fn set_images_replaces_embedding_rows_in_prefill() {
         host_expert_bytes: None,
         host_memory_bytes: straydog_engine::host::host_memory_bytes(),
         row_cache_bytes: straydog_engine::rows::DEFAULT_CACHE_BYTES,
-        half_gemm: false,
+        half_gemm: false, drafts: true,
     };
     let id = Id { model: INKLING, provider: UNSLOTH, quant: "UD-Q4_K_XL" };
     let mut session = place(&root, id, &root.join(".straydog"), &cfg, &|_, _, _| {}).unwrap();
@@ -382,7 +382,7 @@ fn vision_encoder_runs_single_and_multi_max_images_within_budget() {
         host_expert_bytes: None,
         host_memory_bytes: straydog_engine::host::host_memory_bytes(),
         row_cache_bytes: straydog_engine::rows::DEFAULT_CACHE_BYTES,
-        half_gemm: false,
+        half_gemm: false, drafts: true,
     };
     let mut session = place(&root, id, &root.join(".straydog"), &cfg, &|_, _, _| {}).unwrap();
     assert!(session.engines.vision(), "vision encoder should be active when mmproj is present");
