@@ -1057,6 +1057,11 @@ int sd_ink_rewind(void* handle, void* engine, uint64_t kept);
 /* Enable BF16 target hidden-state capture at up to 4 execution steps (e.g. [5, 23, 41, 48]) for DSpark drafting. */
 int sd_ink_enable_taps(void* handle, void* engine, const uint64_t* target_steps, uint64_t count);
 int sd_ink_reset(void* handle, void* engine);
+/* Sequence-state snapshots (convolution histories + SWA ring rows + full-attention K/V rows) for checkpoints and prefix cache. */
+int sd_ink_snapshot_bytes(void* engine, uint64_t position, uint64_t* bytes);
+int sd_ink_snapshot_check(void* engine, const void* data, uint64_t bytes, uint64_t* out_position);
+int sd_ink_snapshot_save(void* handle, void* engine, uint64_t position, void* out, uint64_t capacity);
+int sd_ink_snapshot_restore(void* handle, void* engine, uint64_t position, const void* data, uint64_t bytes);
 /* Each layer's experts' choices since the engine was made, layers x experts (for placing the most chosen on the device). */
 int sd_ink_counts(void* handle, void* engine, uint32_t* out);
 int sd_ink_destroy(void* handle, void* engine);
@@ -1096,6 +1101,10 @@ int sd_ink_dspark_draft(void* handle, void* drafter, void* target_engine,
                         float inverse_temperature, uint64_t seed,
                         int32_t* out_tokens, float* out_probs, uint64_t* out_count);
 int sd_ink_dspark_drawn_row(void* handle, void* drafter, uint64_t slot, float* out_logits);
+int sd_ink_dspark_snapshot_bytes(void* drafter, uint64_t position, uint64_t* bytes);
+int sd_ink_dspark_snapshot_check(void* drafter, const void* data, uint64_t bytes, uint64_t* out_position);
+int sd_ink_dspark_snapshot_save(void* handle, void* drafter, uint64_t position, void* out, uint64_t capacity);
+int sd_ink_dspark_snapshot_restore(void* handle, void* drafter, uint64_t position, const void* data, uint64_t bytes);
 int sd_ink_dspark_destroy(void* handle, void* drafter);
 
 #ifdef __cplusplus

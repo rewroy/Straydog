@@ -3505,6 +3505,39 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_ink_snapshot_bytes(
+        engine: *mut ::std::os::raw::c_void,
+        position: u64,
+        bytes: *mut u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_snapshot_check(
+        engine: *mut ::std::os::raw::c_void,
+        data: *const ::std::os::raw::c_void,
+        bytes: u64,
+        out_position: *mut u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_snapshot_save(
+        handle: *mut ::std::os::raw::c_void,
+        engine: *mut ::std::os::raw::c_void,
+        position: u64,
+        out: *mut ::std::os::raw::c_void,
+        capacity: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_snapshot_restore(
+        handle: *mut ::std::os::raw::c_void,
+        engine: *mut ::std::os::raw::c_void,
+        position: u64,
+        data: *const ::std::os::raw::c_void,
+        bytes: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_ink_destroy(
         handle: *mut ::std::os::raw::c_void,
         engine: *mut ::std::os::raw::c_void,
@@ -3614,6 +3647,39 @@ unsafe extern "C" {
         drafter: *mut ::std::os::raw::c_void,
         slot: u64,
         out_logits: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_dspark_snapshot_bytes(
+        drafter: *mut ::std::os::raw::c_void,
+        position: u64,
+        bytes: *mut u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_dspark_snapshot_check(
+        drafter: *mut ::std::os::raw::c_void,
+        data: *const ::std::os::raw::c_void,
+        bytes: u64,
+        out_position: *mut u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_dspark_snapshot_save(
+        handle: *mut ::std::os::raw::c_void,
+        drafter: *mut ::std::os::raw::c_void,
+        position: u64,
+        out: *mut ::std::os::raw::c_void,
+        capacity: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_dspark_snapshot_restore(
+        handle: *mut ::std::os::raw::c_void,
+        drafter: *mut ::std::os::raw::c_void,
+        position: u64,
+        data: *const ::std::os::raw::c_void,
+        bytes: u64,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {

@@ -5559,6 +5559,215 @@ int sd_ink_reset(void* handle, void* engine) {
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
 
+namespace sdgpu {
+
+constexpr uint64_t ink_snapshot_magic = 0x50414E534B4E4953ULL; // "SINKSNAP"
+constexpr uint32_t ink_snapshot_version = 1;
+
+struct InkSnapshotHeader {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t tp;
+    uint32_t tps;
+    uint32_t active_slots;
+    uint32_t conv;
+    uint32_t channels;
+    uint32_t kv_heads;
+    uint32_t head_dim;
+    uint32_t window;
+    uint32_t reserved;
+    uint64_t position;
+};
+
+static uint64_t ink_snapshot_size_bytes(const InkEngine& m, uint64_t position) {
+    size_t active = 0, swa_slots = 0, full_slots = 0;
+    for (const auto& slot : m.slots) {
+        if (!slot.conv) continue;
+        ++active;
+        if (m.layer[slot.physical].swa) ++swa_slots;
+        else ++full_slots;
+    }
+    const uint64_t flags_bytes = (uint64_t(active) + 7ULL) & ~7ULL;
+    const uint64_t conv_bytes = uint64_t(active) * uint64_t(m.conv - 1) * uint64_t(m.channels) * sizeof(float);
+    const uint64_t kw_bytes = uint64_t(m.kv_heads) * uint64_t(m.head_dim) * sizeof(ink_half);
+    const uint64_t swa_keep = std::min<uint64_t>(position, uint64_t(m.window));
+    const uint64_t swa_kv_bytes = uint64_t(swa_slots) * 2ULL * swa_keep * kw_bytes;
+    const uint64_t full_kv_bytes = uint64_t(full_slots) * 2ULL * position * kw_bytes;
+    return uint64_t(sizeof(InkSnapshotHeader)) + flags_bytes + conv_bytes + swa_kv_bytes + full_kv_bytes;
+}
+
+static uint64_t ink_snapshot_validate(const InkEngine& m, const uint8_t* src, uint64_t bytes) {
+    if (!src || bytes < sizeof(InkSnapshotHeader)) throw std::runtime_error("Inkling snapshot cut short");
+    InkSnapshotHeader h{};
+    memcpy(&h, src, sizeof(h));
+    if (h.magic != ink_snapshot_magic || h.version != ink_snapshot_version)
+        throw std::runtime_error("not an Inkling sequence snapshot");
+    size_t active = 0;
+    for (const auto& slot : m.slots) if (slot.conv) ++active;
+    if (h.tp != m.tp || h.tps != m.tps || h.active_slots != active || h.conv != m.conv || h.channels != m.channels ||
+        h.kv_heads != m.kv_heads || h.head_dim != m.head_dim || h.window != m.window || h.reserved != 0)
+        throw std::runtime_error("Inkling snapshot geometry does not match this engine");
+    if (h.position > m.context)
+        throw std::runtime_error("Inkling snapshot position exceeds engine context");
+    const uint64_t need = ink_snapshot_size_bytes(m, h.position);
+    if (bytes != need)
+        throw std::runtime_error("Inkling snapshot byte length does not match its geometry");
+    const uint8_t* flags = src + sizeof(InkSnapshotHeader);
+    const size_t flags_bytes = (active + 7) & ~size_t(7);
+    size_t idx = 0;
+    for (const auto& slot : m.slots) {
+        if (!slot.conv) continue;
+        const uint8_t expected = m.layer[slot.physical].swa ? 1 : 0;
+        if (flags[idx++] != expected)
+            throw std::runtime_error("Inkling snapshot SWA slot pattern does not match this engine");
+    }
+    for (size_t pad = active; pad < flags_bytes; ++pad)
+        if (flags[pad] != 0) throw std::runtime_error("Inkling snapshot header padding is non-zero");
+    return h.position;
+}
+
+} // namespace sdgpu
+
+int sd_ink_snapshot_bytes(void* engine, uint64_t position, uint64_t* bytes) {
+    using namespace sdgpu;
+    try {
+        if (!engine || !bytes) throw std::runtime_error("invalid Inkling snapshot_bytes arguments");
+        const auto& m = *static_cast<const InkEngine*>(engine);
+        *bytes = ink_snapshot_size_bytes(m, position);
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_ink_snapshot_check(void* engine, const void* data, uint64_t bytes, uint64_t* out_position) {
+    using namespace sdgpu;
+    try {
+        if (!engine || !data || !out_position) throw std::runtime_error("invalid Inkling snapshot_check arguments");
+        const auto& m = *static_cast<const InkEngine*>(engine);
+        *out_position = ink_snapshot_validate(m, static_cast<const uint8_t*>(data), bytes);
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_ink_snapshot_save(void* handle, void* engine, uint64_t position, void* out, uint64_t capacity) {
+    using namespace sdgpu;
+    try {
+        Device& d = device(handle);
+        if (!engine || !out) throw std::runtime_error("invalid Inkling snapshot_save arguments");
+        const auto& m = *static_cast<const InkEngine*>(engine);
+        if (position > m.context) throw std::runtime_error("Inkling snapshot_save position exceeds context");
+        const uint64_t need = ink_snapshot_size_bytes(m, position);
+        if (capacity < need) throw std::runtime_error("Inkling snapshot_save buffer too small");
+        size_t active = 0;
+        for (const auto& slot : m.slots) if (slot.conv) ++active;
+        auto* dst = static_cast<uint8_t*>(out);
+        InkSnapshotHeader h{};
+        h.magic = ink_snapshot_magic;
+        h.version = ink_snapshot_version;
+        h.tp = uint32_t(m.tp);
+        h.tps = uint32_t(m.tps);
+        h.active_slots = uint32_t(active);
+        h.conv = uint32_t(m.conv);
+        h.channels = uint32_t(m.channels);
+        h.kv_heads = uint32_t(m.kv_heads);
+        h.head_dim = uint32_t(m.head_dim);
+        h.window = uint32_t(m.window);
+        h.reserved = 0;
+        h.position = position;
+        memcpy(dst, &h, sizeof(h));
+        dst += sizeof(h);
+        const size_t flags_bytes = (active + 7) & ~size_t(7);
+        memset(dst, 0, flags_bytes);
+        size_t idx = 0;
+        for (const auto& slot : m.slots) {
+            if (!slot.conv) continue;
+            dst[idx++] = m.layer[slot.physical].swa ? 1 : 0;
+        }
+        dst += flags_bytes;
+        const size_t conv_bytes = (m.conv - 1) * m.channels * sizeof(float);
+        const size_t kw = m.kv_heads * m.head_dim;
+        const size_t kw_bytes = kw * sizeof(ink_half);
+        for (const auto& slot : m.slots) {
+            if (!slot.conv) continue;
+            check(hipMemcpyAsync(dst, slot.conv, conv_bytes, hipMemcpyDeviceToHost, d.stream));
+            dst += conv_bytes;
+            const bool is_swa = m.layer[slot.physical].swa;
+            const size_t keep = is_swa ? std::min<size_t>(size_t(position), m.window) : size_t(position);
+            if (keep > 0) {
+                if (keep > slot.capacity || (!is_swa && size_t(position) > slot.capacity))
+                    throw std::runtime_error("Inkling slot capacity too small for snapshot_save");
+                const size_t start = is_swa ? (size_t(position) - keep) : 0;
+                const size_t first = start % slot.capacity;
+                const size_t n1 = std::min<size_t>(keep, slot.capacity - first);
+                const size_t n2 = keep - n1;
+                check(hipMemcpyAsync(dst, slot.k + first * kw, n1 * kw_bytes, hipMemcpyDeviceToHost, d.stream));
+                dst += n1 * kw_bytes;
+                if (n2 > 0) {
+                    check(hipMemcpyAsync(dst, slot.k, n2 * kw_bytes, hipMemcpyDeviceToHost, d.stream));
+                    dst += n2 * kw_bytes;
+                }
+                check(hipMemcpyAsync(dst, slot.v + first * kw, n1 * kw_bytes, hipMemcpyDeviceToHost, d.stream));
+                dst += n1 * kw_bytes;
+                if (n2 > 0) {
+                    check(hipMemcpyAsync(dst, slot.v, n2 * kw_bytes, hipMemcpyDeviceToHost, d.stream));
+                    dst += n2 * kw_bytes;
+                }
+            }
+        }
+        check(hipStreamSynchronize(d.stream));
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_ink_snapshot_restore(void* handle, void* engine, uint64_t position, const void* data, uint64_t bytes) {
+    using namespace sdgpu;
+    try {
+        Device& d = device(handle);
+        if (!engine || !data) throw std::runtime_error("invalid Inkling snapshot_restore arguments");
+        auto& m = *static_cast<InkEngine*>(engine);
+        const auto* src = static_cast<const uint8_t*>(data);
+        const uint64_t snap_pos = ink_snapshot_validate(m, src, bytes);
+        if (snap_pos != position) throw std::runtime_error("Inkling snapshot_restore position mismatch");
+        size_t active = 0;
+        for (const auto& slot : m.slots) if (slot.conv) ++active;
+        const size_t flags_bytes = (active + 7) & ~size_t(7);
+        src += sizeof(InkSnapshotHeader) + flags_bytes;
+        const size_t conv_bytes = (m.conv - 1) * m.channels * sizeof(float);
+        const size_t kw = m.kv_heads * m.head_dim;
+        const size_t kw_bytes = kw * sizeof(ink_half);
+        for (const auto& slot : m.slots) {
+            if (!slot.conv) continue;
+            check(hipMemcpyAsync(slot.conv, src, conv_bytes, hipMemcpyHostToDevice, d.stream));
+            src += conv_bytes;
+            const bool is_swa = m.layer[slot.physical].swa;
+            const size_t keep = is_swa ? std::min<size_t>(size_t(position), m.window) : size_t(position);
+            if (keep > 0) {
+                if (keep > slot.capacity || (!is_swa && size_t(position) > slot.capacity))
+                    throw std::runtime_error("Inkling slot capacity too small for snapshot_restore");
+                const size_t start = is_swa ? (size_t(position) - keep) : 0;
+                const size_t first = start % slot.capacity;
+                const size_t n1 = std::min<size_t>(keep, slot.capacity - first);
+                const size_t n2 = keep - n1;
+                check(hipMemcpyAsync(slot.k + first * kw, src, n1 * kw_bytes, hipMemcpyHostToDevice, d.stream));
+                src += n1 * kw_bytes;
+                if (n2 > 0) {
+                    check(hipMemcpyAsync(slot.k, src, n2 * kw_bytes, hipMemcpyHostToDevice, d.stream));
+                    src += n2 * kw_bytes;
+                }
+                check(hipMemcpyAsync(slot.v + first * kw, src, n1 * kw_bytes, hipMemcpyHostToDevice, d.stream));
+                src += n1 * kw_bytes;
+                if (n2 > 0) {
+                    check(hipMemcpyAsync(slot.v, src, n2 * kw_bytes, hipMemcpyHostToDevice, d.stream));
+                    src += n2 * kw_bytes;
+                }
+            }
+        }
+        m.last_verify_rows = 0;
+        m.last_tap_rows = 0;
+        check(hipStreamSynchronize(d.stream));
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
 int sd_ink_destroy(void* handle, void* engine) {
     using namespace sdgpu;
     try {

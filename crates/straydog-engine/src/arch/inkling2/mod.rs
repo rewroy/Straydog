@@ -25,9 +25,131 @@ pub mod dspark;
 
 /// The GGUF architecture.
 pub const ARCHITECTURE: &str = "inkling2_loop";
-/// The token that ends a reply (`<|content_model_end_sampling|>`), and the one that ends a message.
+/// The token that begins a user message (`<|message_user|>`): the root checkpoint sits just before the first one.
+pub const MESSAGE_USER: u32 = 200000;
+/// The token that ends a reply (`<|content_model_end_sampling|>`), and the one that ends a message (`<|end_message|>`).
 pub const END_SAMPLING: u32 = 200006;
 pub const END_MESSAGE: u32 = 200010;
+/// Sequence-state checkpoints kept in host memory (root + recent turns), overrideable with `STRAYDOG_CHECKPOINTS` (2..=32).
+pub const CHECKPOINTS: usize = 4;
+/// Default host-memory budget shared by all kept checkpoints (2 GiB), overrideable with `STRAYDOG_CHECKPOINT_GIB` (1..=64).
+pub const CHECKPOINT_BYTES: u64 = 2 << 30;
+
+/// Number of checkpoint slots kept for Inkling-2-Mini.
+pub fn checkpoint_slots() -> usize {
+    std::env::var("STRAYDOG_CHECKPOINTS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|slots| (2..=32).contains(slots))
+        .unwrap_or(CHECKPOINTS)
+}
+
+/// Host-memory budget for Inkling-2-Mini checkpoints: `STRAYDOG_CHECKPOINT_GIB` if set, else [`CHECKPOINT_BYTES`]
+/// capped to a quarter of host RAM (with a 512 MiB floor) so tight-RAM partial placements stay safe.
+pub fn checkpoint_budget(host_memory_bytes: u64) -> u64 {
+    if let Some(gib) = std::env::var("STRAYDOG_CHECKPOINT_GIB")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|gib| (1..=64).contains(gib))
+    {
+        return gib << 30;
+    }
+    if host_memory_bytes == 0 {
+        return CHECKPOINT_BYTES;
+    }
+    CHECKPOINT_BYTES.min((host_memory_bytes / 4).max(512 << 20))
+}
+
+/// Checkpoint slots (oldest first, with the kept root slot last) to evict so a new snapshot of `required` bytes fits within `cap`.
+/// Returns `None` if `required` alone exceeds `cap`.
+fn evictions(held: &[(usize, u64)], required: u64, cap: u64) -> Option<Vec<usize>> {
+    if required > cap {
+        return None;
+    }
+    let mut total = required + held.iter().map(|(_, bytes)| bytes).sum::<u64>();
+    let mut given_up = Vec::new();
+    for &(slot, bytes) in held {
+        if total <= cap {
+            break;
+        }
+        total -= bytes;
+        given_up.push(slot);
+    }
+    Some(given_up)
+}
+
+/// Serialized whole-sequence state for one checkpoint slot across all GPU parts (and optional DSpark drafter).
+struct InkSnapshot {
+    position: usize,
+    parts: Vec<Vec<u8>>,
+    dspark: Option<Vec<u8>>,
+}
+
+impl InkSnapshot {
+    fn bytes(&self) -> u64 {
+        let parts: u64 = self.parts.iter().map(|p| p.len() as u64).sum();
+        let ds = self.dspark.as_ref().map_or(0, |d| d.len() as u64);
+        parts + ds
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + self.bytes() as usize + 8 * self.parts.len());
+        out.extend_from_slice(&(self.parts.len() as u64).to_le_bytes());
+        for part in &self.parts {
+            out.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            out.extend_from_slice(part);
+        }
+        match &self.dspark {
+            Some(ds) => {
+                out.push(1);
+                out.extend_from_slice(&(ds.len() as u64).to_le_bytes());
+                out.extend_from_slice(ds);
+            }
+            None => out.push(0),
+        }
+        out
+    }
+
+    fn decode<'a>(bytes: &'a [u8], expected_parts: usize, expect_dspark: bool) -> Result<(Vec<&'a [u8]>, Option<&'a [u8]>), String> {
+        let cut = || "a kept conversation cut short".to_string();
+        let count = u64::from_le_bytes(bytes.get(..8).ok_or_else(cut)?.try_into().unwrap()) as usize;
+        if count != expected_parts {
+            return Err(format!("a kept conversation of {count} engines, against {expected_parts}"));
+        }
+        let mut at = 8usize;
+        let mut parts = Vec::with_capacity(count);
+        for _ in 0..count {
+            let len = u64::from_le_bytes(bytes.get(at..at + 8).ok_or_else(cut)?.try_into().unwrap()) as usize;
+            let end = (at + 8).checked_add(len).ok_or_else(cut)?;
+            parts.push(bytes.get(at + 8..end).ok_or_else(cut)?);
+            at = end;
+        }
+        let has_dspark = *bytes.get(at).ok_or_else(cut)?;
+        at += 1;
+        if has_dspark > 1 {
+            return Err("invalid Inkling kept conversation header".into());
+        }
+        if (has_dspark == 1) != expect_dspark {
+            return Err(format!(
+                "a kept conversation with dspark={} against dspark={expect_dspark}",
+                has_dspark == 1
+            ));
+        }
+        let dspark = if has_dspark == 1 {
+            let len = u64::from_le_bytes(bytes.get(at..at + 8).ok_or_else(cut)?.try_into().unwrap()) as usize;
+            let end = (at + 8).checked_add(len).ok_or_else(cut)?;
+            let slice = bytes.get(at + 8..end).ok_or_else(cut)?;
+            at = end;
+            Some(slice)
+        } else {
+            None
+        };
+        if at != bytes.len() {
+            return Err("a kept conversation with bytes after its end".into());
+        }
+        Ok((parts, dspark))
+    }
+}
 /// Rows a pass reads at most: 8192 where every device has 8 GiB or more left after the weights (an 8.7K-token read 6% faster on an
 /// R9700 than in 2048-row batches, ~4.5 GiB more of pass buffers), else 2048.
 pub const BATCH: usize = 8192;
@@ -276,6 +398,10 @@ pub struct Engines {
     verify_rows: usize,
     last_verify_pos: usize,
     last_verify_len: usize,
+    saved: Vec<Option<InkSnapshot>>,
+    order: Vec<usize>,
+    kept: Option<usize>,
+    budget: u64,
 }
 
 impl Engines {
@@ -307,6 +433,34 @@ impl Engines {
         };
         if status != 0 { return Err(straydog_gpu::last_error().to_string()); }
         Ok(())
+    }
+
+    /// Exact total snapshot bytes across all GPU parts (and DSpark drafter if attached) at `position`.
+    fn snapshot_bytes_at(&self, position: usize) -> Result<u64, String> {
+        let mut total = 0u64;
+        for &engine in &self.engines {
+            let mut bytes = 0u64;
+            // SAFETY: live engine and valid out-parameter.
+            if unsafe { ffi::sd_ink_snapshot_bytes(engine, position as u64, &mut bytes) } != 0 {
+                return Err(straydog_gpu::last_error().to_string());
+            }
+            total = total.saturating_add(bytes);
+        }
+        if let Some(drafter) = self.drafter.as_ref() {
+            total = total.saturating_add(drafter.snapshot_bytes(position)?);
+        }
+        Ok(total)
+    }
+
+    /// Held checkpoints ordered oldest-first with the kept root slot last (excluding `exclude`).
+    fn eviction_order(&self, exclude: usize) -> Vec<(usize, u64)> {
+        let kept = self.kept.filter(|&k| k != exclude);
+        self.order
+            .iter()
+            .filter(|&&held| held != exclude && Some(held) != kept)
+            .chain(kept.iter().filter(|k| self.order.contains(k)))
+            .map(|&held| (held, self.saved[held].as_ref().map_or(0, InkSnapshot::bytes)))
+            .collect()
     }
 }
 
@@ -429,6 +583,147 @@ impl served::Engines for Engines {
 
     fn settle(&mut self) -> Result<(), String> {
         Ok(())
+    }
+
+    fn checkpoints(&self) -> usize {
+        self.saved.len()
+    }
+
+    fn whole_checkpoints(&self) -> bool {
+        true
+    }
+
+    fn holds(&self, slot: usize) -> bool {
+        self.saved.get(slot).is_some_and(Option::is_some)
+    }
+
+    fn keep_checkpoint(&mut self, slot: Option<usize>) {
+        self.kept = slot;
+    }
+
+    fn checkpoint_bytes(&self, slot: usize) -> u64 {
+        self.saved.get(slot).and_then(Option::as_ref).map_or(0, InkSnapshot::bytes)
+    }
+
+    fn state_bytes(&self, tokens: usize) -> u64 {
+        self.snapshot_bytes_at(tokens).unwrap_or(0)
+    }
+
+    fn checkpoint(&mut self, slot: usize, save: bool) -> Result<(), String> {
+        if slot >= self.saved.len() {
+            return Err("no such Straydog checkpoint".into());
+        }
+        if !save {
+            let snap = self.saved[slot].as_ref().ok_or("the Straydog checkpoint was given up")?;
+            let pos = snap.position;
+            if snap.parts.len() != self.engines.len() {
+                return Err("Inkling checkpoint engine count mismatch".into());
+            }
+            for ((gpu, &engine), bytes) in self.gpus.iter().zip(&self.engines).zip(&snap.parts) {
+                // SAFETY: live engine on its device and valid snapshot buffer.
+                let status = unsafe {
+                    ffi::sd_ink_snapshot_restore(gpu.handle(), engine, pos as u64, bytes.as_ptr() as *const c_void, bytes.len() as u64)
+                };
+                if status != 0 {
+                    return Err(straydog_gpu::last_error().to_string());
+                }
+            }
+            if let Some(drafter) = self.drafter.as_mut() {
+                if let Some(ds_bytes) = snap.dspark.as_deref() {
+                    drafter.snapshot_restore(pos, ds_bytes)?;
+                } else {
+                    drafter.reset();
+                }
+            }
+            self.position = pos;
+            self.last_verify_pos = 0;
+            self.last_verify_len = 0;
+            return Ok(());
+        }
+        // Save: free the target slot and any evicted older slots before allocating new host buffers.
+        self.saved[slot] = None;
+        self.order.retain(|&held| held != slot);
+        let pos = self.position;
+        let required = self.snapshot_bytes_at(pos)?;
+        let held = self.eviction_order(slot);
+        let Some(given_up) = evictions(&held, required, self.budget) else {
+            return Ok(());
+        };
+        for oldest in given_up {
+            self.saved[oldest] = None;
+            self.order.retain(|&held| held != oldest);
+        }
+        let mut parts = Vec::with_capacity(self.engines.len());
+        for (gpu, &engine) in self.gpus.iter().zip(&self.engines) {
+            let mut need = 0u64;
+            // SAFETY: live engine and out-parameter.
+            if unsafe { ffi::sd_ink_snapshot_bytes(engine, pos as u64, &mut need) } != 0 {
+                return Err(straydog_gpu::last_error().to_string());
+            }
+            let mut buf = vec![0u8; need as usize];
+            // SAFETY: live engine on its device and buffer of `need` bytes.
+            let status = unsafe {
+                ffi::sd_ink_snapshot_save(gpu.handle(), engine, pos as u64, buf.as_mut_ptr() as *mut c_void, need)
+            };
+            if status != 0 {
+                return Err(straydog_gpu::last_error().to_string());
+            }
+            parts.push(buf);
+        }
+        let dspark = match self.drafter.as_ref() {
+            Some(drafter) => Some(drafter.snapshot_save(pos)?),
+            None => None,
+        };
+        self.saved[slot] = Some(InkSnapshot { position: pos, parts, dspark });
+        self.order.push(slot);
+        Ok(())
+    }
+
+    fn export_checkpoint(&mut self, slot: usize) -> Result<Vec<u8>, String> {
+        let snap = self.saved.get(slot).and_then(Option::as_ref).ok_or("the Straydog checkpoint was given up")?;
+        Ok(snap.encode())
+    }
+
+    fn import_checkpoint(&mut self, slot: usize, bytes: &[u8], tokens: &[u32]) -> Result<usize, String> {
+        if slot >= self.saved.len() {
+            return Err("no such Straydog checkpoint".into());
+        }
+        let (part_slices, ds_slice) = InkSnapshot::decode(bytes, self.engines.len(), self.drafter.is_some())?;
+        for (&engine, part) in self.engines.iter().zip(&part_slices) {
+            let mut pos = 0u64;
+            // SAFETY: live engine and readable slice.
+            if unsafe { ffi::sd_ink_snapshot_check(engine, part.as_ptr() as *const c_void, part.len() as u64, &mut pos) } != 0 {
+                return Err(straydog_gpu::last_error().to_string());
+            }
+            if pos as usize != tokens.len() {
+                return Err("a kept conversation whose state is not of its tokens".into());
+            }
+        }
+        if let (Some(drafter), Some(ds_bytes)) = (self.drafter.as_ref(), ds_slice) {
+            let ds_pos = drafter.snapshot_check(ds_bytes)?;
+            if ds_pos != tokens.len() {
+                return Err("a kept conversation whose drafter state is not of its tokens".into());
+            }
+        }
+        let required: u64 = part_slices.iter().map(|p| p.len() as u64).sum::<u64>()
+            + ds_slice.map_or(0, |d| d.len() as u64);
+        let held = self.eviction_order(slot);
+        let given_up = evictions(&held, required, self.budget)
+            .ok_or("a kept conversation larger than the checkpoints' budget")?;
+        self.saved[slot] = None;
+        self.order.retain(|&held| held != slot);
+        for oldest in given_up {
+            self.saved[oldest] = None;
+            self.order.retain(|&held| held != oldest);
+        }
+        let snapshot = InkSnapshot {
+            position: tokens.len(),
+            parts: part_slices.into_iter().map(|s| s.to_vec()).collect(),
+            dspark: ds_slice.map(|s| s.to_vec()),
+        };
+        self.saved[slot] = Some(snapshot);
+        self.order.push(slot);
+        Ok(tokens.len())
     }
 }
 
@@ -826,6 +1121,10 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
         verify_rows,
         last_verify_pos: 0,
         last_verify_len: 0,
+        saved: (0..checkpoint_slots()).map(|_| None).collect(),
+        order: Vec::new(),
+        kept: None,
+        budget: checkpoint_budget(settings.host_memory_bytes),
     };
     if parts > 1 {
         // SAFETY: the two live parts on their devices.
@@ -936,8 +1235,8 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
         context,
         batch,
         end: vec![END_SAMPLING],
-        turn_start: None,
-        root_end: None,
+        turn_start: Some(END_MESSAGE),
+        root_end: Some(MESSAGE_USER),
         card: served::card(&header)?,
         placement,
         state_bytes,
@@ -989,5 +1288,34 @@ mod tests {
         // UD-Q8_K_XL: dense ~3.01 GiB, max 1 layer ~1.90 GiB, 16K ctx
         let q8_min = partial_min_vram(3082 << 20, 1946 << 20, state_per_pos, 16_384);
         assert!(q8_min < 7 << 30, "q8 partial min {q8_min} should be < 7 GiB");
+    }
+
+    #[test]
+    fn checkpoint_eviction_keeps_root_last_and_rejects_oversized() {
+        // Older turns evicted before root (placed at end of `held`).
+        let held = vec![(1, 400 << 20), (2, 500 << 20), (0, 400 << 20)];
+        let drop = evictions(&held, 900 << 20, 1500 << 20).expect("fits after evicting oldest");
+        assert_eq!(drop, vec![1, 2], "evict older turns first, preserve kept root slot 0");
+        assert!(evictions(&held, 2000 << 20, 1500 << 20).is_none(), "single snapshot over cap rejected");
+    }
+
+    #[test]
+    fn snapshot_envelope_roundtrip_and_rejects_corrupt() {
+        let snap = InkSnapshot {
+            position: 42,
+            parts: vec![vec![1, 2, 3, 4], vec![5, 6, 7]],
+            dspark: Some(vec![9, 10]),
+        };
+        let encoded = snap.encode();
+        let (parts, ds) = InkSnapshot::decode(&encoded, 2, true).expect("valid decode");
+        assert_eq!(parts, vec![&[1u8, 2, 3, 4][..], &[5u8, 6, 7][..]]);
+        assert_eq!(ds, Some(&[9u8, 10][..]));
+        // Wrong part count, wrong dspark flag, truncated, or trailing byte all rejected.
+        assert!(InkSnapshot::decode(&encoded, 1, true).is_err());
+        assert!(InkSnapshot::decode(&encoded, 2, false).is_err());
+        assert!(InkSnapshot::decode(&encoded[..encoded.len() - 1], 2, true).is_err());
+        let mut extra = encoded.clone();
+        extra.push(0);
+        assert!(InkSnapshot::decode(&extra, 2, true).is_err());
     }
 }

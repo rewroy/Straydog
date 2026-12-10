@@ -865,6 +865,186 @@ int sd_ink_dspark_drawn_row(void* handle, void* drafter, uint64_t slot, float* o
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
 
+namespace sdgpu {
+
+constexpr uint64_t ink_dspark_snapshot_magic = 0x50414E5353444B49ULL; // "IKDSSNAP"
+constexpr uint32_t ink_dspark_snapshot_version = 1;
+
+struct InkDsparkSnapshotHeader {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t layers;
+    uint32_t hidden;
+    uint32_t kv_heads;
+    uint32_t head_dim;
+    uint32_t swa_window;
+    uint32_t frnn_ring;
+    uint32_t swa_mask;
+    uint32_t reserved;
+    uint64_t position;
+};
+
+static uint32_t ink_dspark_swa_mask(const InkDspark& ds) {
+    uint32_t mask = 0;
+    for (size_t il = 0; il < ds.layers; ++il)
+        if (ds.layer[il].swa) mask |= (1u << il);
+    return mask;
+}
+
+static uint64_t ink_dspark_snapshot_size_bytes(const InkDspark& ds, uint64_t position) {
+    uint64_t total = sizeof(InkDsparkSnapshotHeader) + uint64_t(ink_dspark_frnn_ring) * uint64_t(ds.hidden) * sizeof(ink_half);
+    const uint64_t kv_bytes = uint64_t(ds.kv_heads) * uint64_t(ds.head_dim) * sizeof(ink_half);
+    for (size_t il = 0; il < ds.layers; ++il) {
+        const uint64_t keep = ds.layer[il].swa ? std::min<uint64_t>(position, uint64_t(ds.swa_window)) : position;
+        total += 2ULL * keep * kv_bytes;
+    }
+    return total;
+}
+
+static uint64_t ink_dspark_snapshot_validate(const InkDspark& ds, const uint8_t* src, uint64_t bytes) {
+    if (!src || bytes < sizeof(InkDsparkSnapshotHeader)) throw std::runtime_error("Inkling DSpark snapshot cut short");
+    InkDsparkSnapshotHeader h{};
+    memcpy(&h, src, sizeof(h));
+    if (h.magic != ink_dspark_snapshot_magic || h.version != ink_dspark_snapshot_version)
+        throw std::runtime_error("not an Inkling DSpark snapshot");
+    if (h.layers != ds.layers || h.hidden != ds.hidden || h.kv_heads != ds.kv_heads || h.head_dim != ds.head_dim ||
+        h.swa_window != ds.swa_window || h.frnn_ring != ink_dspark_frnn_ring || h.swa_mask != ink_dspark_swa_mask(ds) || h.reserved != 0)
+        throw std::runtime_error("Inkling DSpark snapshot geometry does not match this drafter");
+    if (h.position > ds.context)
+        throw std::runtime_error("Inkling DSpark snapshot position exceeds context");
+    if (bytes != ink_dspark_snapshot_size_bytes(ds, h.position))
+        throw std::runtime_error("Inkling DSpark snapshot byte length mismatch");
+    return h.position;
+}
+
+} // namespace sdgpu
+
+int sd_ink_dspark_snapshot_bytes(void* drafter, uint64_t position, uint64_t* bytes) {
+    using namespace sdgpu;
+    try {
+        if (!drafter || !bytes) throw std::runtime_error("invalid Inkling DSpark snapshot_bytes arguments");
+        const auto& ds = *static_cast<const InkDspark*>(drafter);
+        *bytes = ink_dspark_snapshot_size_bytes(ds, position);
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_ink_dspark_snapshot_check(void* drafter, const void* data, uint64_t bytes, uint64_t* out_position) {
+    using namespace sdgpu;
+    try {
+        if (!drafter || !data || !out_position) throw std::runtime_error("invalid Inkling DSpark snapshot_check arguments");
+        const auto& ds = *static_cast<const InkDspark*>(drafter);
+        *out_position = ink_dspark_snapshot_validate(ds, static_cast<const uint8_t*>(data), bytes);
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_ink_dspark_snapshot_save(void* handle, void* drafter, uint64_t position, void* out, uint64_t capacity) {
+    using namespace sdgpu;
+    try {
+        Device& d = device(handle);
+        if (!drafter || !out) throw std::runtime_error("invalid Inkling DSpark snapshot_save arguments");
+        const auto& ds = *static_cast<const InkDspark*>(drafter);
+        if (position > ds.context || position > ds.ctx_len)
+            throw std::runtime_error("Inkling DSpark snapshot_save position out of range");
+        const uint64_t need = ink_dspark_snapshot_size_bytes(ds, position);
+        if (capacity < need) throw std::runtime_error("Inkling DSpark snapshot_save buffer too small");
+        auto* dst = static_cast<uint8_t*>(out);
+        InkDsparkSnapshotHeader h{};
+        h.magic = ink_dspark_snapshot_magic;
+        h.version = ink_dspark_snapshot_version;
+        h.layers = uint32_t(ds.layers);
+        h.hidden = uint32_t(ds.hidden);
+        h.kv_heads = uint32_t(ds.kv_heads);
+        h.head_dim = uint32_t(ds.head_dim);
+        h.swa_window = uint32_t(ds.swa_window);
+        h.frnn_ring = uint32_t(ink_dspark_frnn_ring);
+        h.swa_mask = ink_dspark_swa_mask(ds);
+        h.reserved = 0;
+        h.position = position;
+        memcpy(dst, &h, sizeof(h));
+        dst += sizeof(h);
+        const size_t frnn_bytes = ink_dspark_frnn_ring * ds.hidden * sizeof(ink_half);
+        check(hipMemcpyAsync(dst, ds.frnn, frnn_bytes, hipMemcpyDeviceToHost, d.stream));
+        dst += frnn_bytes;
+        const size_t kv_dim = ds.kv_heads * ds.head_dim;
+        const size_t kv_bytes = kv_dim * sizeof(ink_half);
+        for (size_t il = 0; il < ds.layers; ++il) {
+            const InkDsparkLayer& L = ds.layer[il];
+            const size_t keep = L.swa ? std::min<size_t>(size_t(position), ds.swa_window) : size_t(position);
+            if (keep > 0) {
+                if (keep > L.cache_cap || (!L.swa && size_t(position) > L.cache_cap))
+                    throw std::runtime_error("Inkling DSpark cache capacity too small for snapshot_save");
+                const size_t start = L.swa ? (size_t(position) - keep) : 0;
+                const size_t first = start % L.cache_cap;
+                const size_t n1 = std::min<size_t>(keep, L.cache_cap - first);
+                const size_t n2 = keep - n1;
+                check(hipMemcpyAsync(dst, L.k_cache + first * kv_dim, n1 * kv_bytes, hipMemcpyDeviceToHost, d.stream));
+                dst += n1 * kv_bytes;
+                if (n2 > 0) {
+                    check(hipMemcpyAsync(dst, L.k_cache, n2 * kv_bytes, hipMemcpyDeviceToHost, d.stream));
+                    dst += n2 * kv_bytes;
+                }
+                check(hipMemcpyAsync(dst, L.v_cache + first * kv_dim, n1 * kv_bytes, hipMemcpyDeviceToHost, d.stream));
+                dst += n1 * kv_bytes;
+                if (n2 > 0) {
+                    check(hipMemcpyAsync(dst, L.v_cache, n2 * kv_bytes, hipMemcpyDeviceToHost, d.stream));
+                    dst += n2 * kv_bytes;
+                }
+            }
+        }
+        check(hipStreamSynchronize(d.stream));
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_ink_dspark_snapshot_restore(void* handle, void* drafter, uint64_t position, const void* data, uint64_t bytes) {
+    using namespace sdgpu;
+    try {
+        Device& d = device(handle);
+        if (!drafter || !data) throw std::runtime_error("invalid Inkling DSpark snapshot_restore arguments");
+        auto& ds = *static_cast<InkDspark*>(drafter);
+        const auto* src = static_cast<const uint8_t*>(data);
+        const uint64_t snap_pos = ink_dspark_snapshot_validate(ds, src, bytes);
+        if (snap_pos != position) throw std::runtime_error("Inkling DSpark snapshot_restore position mismatch");
+        src += sizeof(InkDsparkSnapshotHeader);
+        const size_t frnn_bytes = ink_dspark_frnn_ring * ds.hidden * sizeof(ink_half);
+        check(hipMemcpyAsync(ds.frnn, src, frnn_bytes, hipMemcpyHostToDevice, d.stream));
+        src += frnn_bytes;
+        const size_t kv_dim = ds.kv_heads * ds.head_dim;
+        const size_t kv_bytes = kv_dim * sizeof(ink_half);
+        for (size_t il = 0; il < ds.layers; ++il) {
+            InkDsparkLayer& L = ds.layer[il];
+            const size_t keep = L.swa ? std::min<size_t>(size_t(position), ds.swa_window) : size_t(position);
+            if (keep > 0) {
+                if (keep > L.cache_cap || (!L.swa && size_t(position) > L.cache_cap))
+                    throw std::runtime_error("Inkling DSpark cache capacity too small for snapshot_restore");
+                const size_t start = L.swa ? (size_t(position) - keep) : 0;
+                const size_t first = start % L.cache_cap;
+                const size_t n1 = std::min<size_t>(keep, L.cache_cap - first);
+                const size_t n2 = keep - n1;
+                check(hipMemcpyAsync(L.k_cache + first * kv_dim, src, n1 * kv_bytes, hipMemcpyHostToDevice, d.stream));
+                src += n1 * kv_bytes;
+                if (n2 > 0) {
+                    check(hipMemcpyAsync(L.k_cache, src, n2 * kv_bytes, hipMemcpyHostToDevice, d.stream));
+                    src += n2 * kv_bytes;
+                }
+                check(hipMemcpyAsync(L.v_cache + first * kv_dim, src, n1 * kv_bytes, hipMemcpyHostToDevice, d.stream));
+                src += n1 * kv_bytes;
+                if (n2 > 0) {
+                    check(hipMemcpyAsync(L.v_cache, src, n2 * kv_bytes, hipMemcpyHostToDevice, d.stream));
+                    src += n2 * kv_bytes;
+                }
+            }
+        }
+        ds.ctx_len = size_t(position);
+        ds.last_drawn_slots = 0;
+        ds.last_was_drawn = false;
+        check(hipStreamSynchronize(d.stream));
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
 int sd_ink_dspark_destroy(void* handle, void* drafter) {
     using namespace sdgpu;
     try {

@@ -367,6 +367,14 @@ fn load<E: Engines>(args: &WorkerArgs, data_dir: &Path, settings: &Settings, rep
     }
     seconds.insert("warm".into(), warming.elapsed().as_secs_f64().into());
     let card = model.card.clone();
+    let prefix_layout = if architecture == straydog_engine::arch::inkling2::ARCHITECTURE {
+        format!(
+            "inkling2_loop checkpoint 1 devices {} tp {} dspark {}",
+            model.placement["devices"], model.placement["tensor parallel"], model.placement["dspark"]
+        )
+    } else {
+        format!("{KEPT_LAYOUT} layers {}", model.placement["layers"])
+    };
     let frame = json!({
         "event": "ready", "protocol": 1, "engine": "Straydog",
         "model": id.model, "provider": id.provider, "architecture": architecture,
@@ -381,7 +389,7 @@ fn load<E: Engines>(args: &WorkerArgs, data_dir: &Path, settings: &Settings, rep
         "latest_reminder": reminders,
         "system_after_first": system_after_first,
         // (what the kept conversation's file is keyed on beside the bundle and the build: Session::export_conversation's layout)
-        "prefix": {"version": straydog_engine::prefix::VERSION, "layout": format!("{KEPT_LAYOUT} layers {}", model.placement["layers"])},
+        "prefix": {"version": straydog_engine::prefix::VERSION, "layout": prefix_layout},
     });
     Ok((Loaded { model, template, efforts, encoded: Vec::new() }, frame, Arc::new(text)))
 }

@@ -96,3 +96,170 @@ fn two_devices_read_what_one_does() {
         assert!(divergence < 1e-2, "{} prompt tokens: KL {divergence:e}", prompt.len());
     }
 }
+
+/// Checkpoints & prefix export/import across a >7K-token system prompt (multiple SWA ring wraps):
+/// - First conversation saves root (before `<|message_user|>`) and turn (before `<|end_message|>`).
+/// - New conversation resumes from `"root"` with bit/token-identical output and KL < 1e-4 against cold prefill.
+/// - Stripped-thinking follow-up resumes from `"turn"`.
+/// - `export_root` / `import_root` and `export_conversation` / `import_conversation` round-trip identically.
+#[test]
+fn checkpoints_reuse_root_and_turn_and_roundtrip_export() {
+    use straydog_engine::arch::inkling2::{END_MESSAGE, MESSAGE_USER};
+    let Some(root) = common::model_env("STRAYDOG_INKLING", "the Inkling-2-Mini UD-Q4_K_XL bundle directory") else { return };
+    let root = PathBuf::from(root);
+    let devices: usize = std::env::var("STRAYDOG_INKLING_GPUS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let vram_gib: u64 = std::env::var("STRAYDOG_INKLING_VRAM_GIB").ok().and_then(|v| v.parse().ok()).unwrap_or(28);
+    let cfg = Settings {
+        devices: (0..devices).collect(),
+        split_mode: SplitMode::Experts,
+        vram_bytes: vec![vram_gib << 30; devices],
+        context: 12_288,
+        batch: 2048,
+        host_expert_bytes: None,
+        host_memory_bytes: straydog_engine::host::host_memory_bytes(),
+        row_cache_bytes: straydog_engine::rows::DEFAULT_CACHE_BYTES,
+        half_gemm: false,
+    };
+    let id = Id { model: INKLING, provider: UNSLOTH, quant: "UD-Q4_K_XL" };
+    let mut session = place(&root, id, &root.join(".straydog"), &cfg, &|_, _, _| {}).unwrap();
+
+    // Build a ~7.6K-token system block (wraps the 1024-token SWA ring > 7 times).
+    let mut sys_text = String::from("You are a precise software engineering assistant.\n");
+    for i in 1..=225 {
+        sys_text.push_str(&format!(
+            "Rule {i:03}: Inspect module component_{i:03} in subsystem_{}, preserve alignment invariants, check buffer capacity before transfer, and validate tensor shapes deterministically.\n",
+            i % 17
+        ));
+    }
+    let mut sys_tokens = vec![200002u32, 200004]; // <|message_system|><|content_text|>
+    sys_tokens.extend(prompt(&root, &sys_text));
+    sys_tokens.push(END_MESSAGE);
+    let root_len = sys_tokens.len();
+    assert!(root_len >= 5000, "system block too short: {root_len}");
+
+    let make_conv = |user_text: &str| {
+        let mut p = sys_tokens.clone();
+        p.push(MESSAGE_USER);
+        p.push(200004); // <|content_text|>
+        p.extend(prompt(&root, user_text));
+        p.push(END_MESSAGE);
+        p
+    };
+
+    let q1 = make_conv("Give a brief one-sentence greeting and stop immediately.");
+    let q2 = make_conv("What is 17 multiplied by 23? Answer with the number and nothing else.");
+
+    // 1) Cold Q1: saves root checkpoint at `root_len` and turn checkpoint near end of Q1.
+    let mut r1 = Vec::new();
+    session.generate(&q1, 16, &Sampling::GREEDY, 0, &|| false, &mut |_, _| {}, &mut |t| r1.push(t)).unwrap();
+    let m1 = session.last_metrics.clone();
+    eprintln!(
+        "[Q1 cold] dev={devices} resumed={} root={:?} prefill={:.3}s ckpt={:.3}s ttft={:.3}s",
+        m1["resumed_from"], m1.get("root_checkpoint"), m1["prefill_seconds"].as_f64().unwrap_or(0.0),
+        m1["checkpoint_seconds"].as_f64().unwrap_or(0.0), m1["ttft_seconds"].as_f64().unwrap_or(0.0)
+    );
+    assert_eq!(m1["resumed_from"], "none");
+    assert_eq!(m1["root_checkpoint"].as_u64(), Some(root_len as u64));
+
+    // 2) Brand-new conversation Q2: must hit in-memory "root" checkpoint!
+    session.prompt_logits = Some(Vec::new());
+    let mut r2_root = Vec::new();
+    session.generate(&q2, 24, &Sampling::GREEDY, 0, &|| false, &mut |_, _| {}, &mut |t| r2_root.push(t)).unwrap();
+    let l2_root = session.prompt_logits.take().unwrap();
+    let m2 = session.last_metrics.clone();
+    eprintln!(
+        "[Q2 in-mem root] cached={} resumed={} resume={:.3}s prefill={:.3}s ttft={:.3}s",
+        m2["cached_tokens"], m2["resumed_from"], m2["resume_seconds"].as_f64().unwrap_or(0.0),
+        m2["prefill_seconds"].as_f64().unwrap_or(0.0), m2["ttft_seconds"].as_f64().unwrap_or(0.0)
+    );
+    assert_eq!(m2["resumed_from"], "root");
+    assert_eq!(m2["cached_tokens"].as_u64(), Some(root_len as u64));
+
+    // 3) Stripped-thinking follow-up Q3 on Q2: must resume from Q2's "turn" checkpoint (past root!).
+    let mut q3 = q2.clone();
+    q3.push(200001); // <|message_model|>
+    q3.push(200004); // <|content_text|>
+    q3.extend(prompt(&root, "391"));
+    q3.push(END_MESSAGE);
+    q3.push(200006); // <|content_model_end_sampling|>
+    q3.push(MESSAGE_USER);
+    q3.push(200004);
+    q3.extend(prompt(&root, "Now add 9 to that number and reply with the result."));
+    q3.push(END_MESSAGE);
+    let mut r3_turn = Vec::new();
+    session.generate(&q3, 16, &Sampling::GREEDY, 0, &|| false, &mut |_, _| {}, &mut |t| r3_turn.push(t)).unwrap();
+    let m3 = session.last_metrics.clone();
+    eprintln!(
+        "[Q3 turn] cached={} resumed={} prefill={:.3}s ttft={:.3}s",
+        m3["cached_tokens"], m3["resumed_from"], m3["prefill_seconds"].as_f64().unwrap_or(0.0),
+        m3["ttft_seconds"].as_f64().unwrap_or(0.0)
+    );
+    assert_eq!(m3["resumed_from"], "turn");
+    assert!(m3["cached_tokens"].as_u64().unwrap() > root_len as u64);
+
+    // 4) Export root & latest conversation before forgetting everything.
+    let (exp_root_toks, exp_root_bytes) = session.export_root().unwrap().expect("exported root checkpoint");
+    assert_eq!(exp_root_toks.len(), root_len);
+    let (exp_conv_toks, exp_conv_bytes) = session.export_conversation().unwrap().expect("exported turn checkpoint");
+    eprintln!(
+        "[export] root={} toks ({:.1} MiB), conv={} toks ({:.1} MiB)",
+        exp_root_toks.len(), exp_root_bytes.len() as f64 / (1u64 << 20) as f64,
+        exp_conv_toks.len(), exp_conv_bytes.len() as f64 / (1u64 << 20) as f64
+    );
+
+    // 5) Fresh cold Q2 (all state & checkpoints forgotten): compare against cached root!
+    session.forget();
+    session.prompt_logits = Some(Vec::new());
+    let mut r2_cold = Vec::new();
+    session.generate(&q2, 24, &Sampling::GREEDY, 0, &|| false, &mut |_, _| {}, &mut |t| r2_cold.push(t)).unwrap();
+    let l2_cold = session.prompt_logits.take().unwrap();
+    let m2_cold = session.last_metrics.clone();
+    let div_root = kl(&l2_cold, &l2_root);
+    eprintln!(
+        "[Q2 cold vs root] cold_ttft={:.3}s root_ttft={:.3}s KL={div_root:e} top=({},{}) tokens_equal={}",
+        m2_cold["ttft_seconds"].as_f64().unwrap_or(0.0), m2["ttft_seconds"].as_f64().unwrap_or(0.0),
+        top(&l2_cold), top(&l2_root), r2_cold == r2_root
+    );
+    assert_eq!(m2_cold["resumed_from"], "none");
+    assert_eq!(top(&l2_cold), top(&l2_root));
+    assert!(div_root < 1e-4, "root checkpoint logits diverged from cold: KL {div_root:e}");
+    assert_eq!(r2_cold, r2_root, "greedy tokens after root restore differ from cold prefill");
+
+    // 6) Cross-restart simulation: forget all -> import_root -> Q2 matches cold!
+    session.forget();
+    let imported = session.import_root(&exp_root_bytes).unwrap();
+    assert_eq!(imported, root_len);
+    session.prompt_logits = Some(Vec::new());
+    let mut r2_imp = Vec::new();
+    session.generate(&q2, 24, &Sampling::GREEDY, 0, &|| false, &mut |_, _| {}, &mut |t| r2_imp.push(t)).unwrap();
+    let l2_imp = session.prompt_logits.take().unwrap();
+    let m2_imp = session.last_metrics.clone();
+    let div_imp = kl(&l2_cold, &l2_imp);
+    eprintln!(
+        "[Q2 imported root] cached={} resumed={} ttft={:.3}s KL={div_imp:e} tokens_equal={}",
+        m2_imp["cached_tokens"], m2_imp["resumed_from"], m2_imp["ttft_seconds"].as_f64().unwrap_or(0.0),
+        r2_cold == r2_imp
+    );
+    assert_eq!(m2_imp["resumed_from"], "root");
+    assert_eq!(m2_imp["cached_tokens"].as_u64(), Some(root_len as u64));
+    assert!(div_imp < 1e-4, "imported root logits diverged: KL {div_imp:e}");
+    assert_eq!(r2_cold, r2_imp);
+
+    // 7) Cross-restart kept conversation: forget all -> import_conversation -> Q3 continuation!
+    session.forget();
+    let imported_conv = session.import_conversation(&exp_conv_bytes).unwrap();
+    assert_eq!(imported_conv, exp_conv_toks.len());
+    let mut q3_ext = q3.clone();
+    q3_ext.pop(); // replace END_MESSAGE with a tiny extra word + END_MESSAGE so prompt strictly extends imported turn checkpoint
+    q3_ext.extend(prompt(&root, " Please."));
+    q3_ext.push(END_MESSAGE);
+    let mut r3_imp = Vec::new();
+    session.generate(&q3_ext, 8, &Sampling::GREEDY, 0, &|| false, &mut |_, _| {}, &mut |t| r3_imp.push(t)).unwrap();
+    let m3_imp = session.last_metrics.clone();
+    eprintln!(
+        "[Q3 imported conv] cached={} resumed={} ttft={:.3}s",
+        m3_imp["cached_tokens"], m3_imp["resumed_from"], m3_imp["ttft_seconds"].as_f64().unwrap_or(0.0)
+    );
+    assert_eq!(m3_imp["resumed_from"], "turn");
+    assert_eq!(m3_imp["cached_tokens"].as_u64(), Some(exp_conv_toks.len() as u64));
+}

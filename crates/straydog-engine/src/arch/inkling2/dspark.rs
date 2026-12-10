@@ -524,6 +524,64 @@ impl InkDsparkDrafter {
         let ms = std::mem::take(&mut self.draft_ms);
         (runs, widths, ms)
     }
+
+    /// Exact byte length of a drafter sequence-state snapshot at `position`.
+    pub fn snapshot_bytes(&self, position: usize) -> Result<u64, String> {
+        let mut bytes = 0u64;
+        // SAFETY: live drafter and valid out-parameter.
+        let status = unsafe { ffi::sd_ink_dspark_snapshot_bytes(self.drafter, position as u64, &mut bytes) };
+        if status != 0 {
+            return Err(straydog_gpu::last_error().to_string());
+        }
+        Ok(bytes)
+    }
+
+    /// Copy the drafter's sequence state at `position` (`frnn` ring + SWA/full K/V caches) into host bytes.
+    pub fn snapshot_save(&self, position: usize) -> Result<Vec<u8>, String> {
+        let need = self.snapshot_bytes(position)? as usize;
+        let mut out = vec![0u8; need];
+        // SAFETY: live handle & drafter, `out` has length `need`.
+        let status = unsafe {
+            ffi::sd_ink_dspark_snapshot_save(self.handle, self.drafter, position as u64, out.as_mut_ptr() as *mut c_void, need as u64)
+        };
+        if status != 0 {
+            return Err(straydog_gpu::last_error().to_string());
+        }
+        Ok(out)
+    }
+
+    /// Validate a serialized drafter snapshot against this drafter without mutating device state; returns its position.
+    pub fn snapshot_check(&self, bytes: &[u8]) -> Result<usize, String> {
+        let mut pos = 0u64;
+        // SAFETY: live drafter and readable `bytes` slice.
+        let status = unsafe {
+            ffi::sd_ink_dspark_snapshot_check(self.drafter, bytes.as_ptr() as *const c_void, bytes.len() as u64, &mut pos)
+        };
+        if status != 0 {
+            return Err(straydog_gpu::last_error().to_string());
+        }
+        usize::try_from(pos).map_err(|_| "Inkling DSpark snapshot position overflow".into())
+    }
+
+    /// Restore the drafter's sequence state at `position` from a previously saved snapshot.
+    pub fn snapshot_restore(&mut self, position: usize, bytes: &[u8]) -> Result<(), String> {
+        // SAFETY: live handle & drafter and readable `bytes` slice.
+        let status = unsafe {
+            ffi::sd_ink_dspark_snapshot_restore(
+                self.handle,
+                self.drafter,
+                position as u64,
+                bytes.as_ptr() as *const c_void,
+                bytes.len() as u64,
+            )
+        };
+        if status != 0 {
+            return Err(straydog_gpu::last_error().to_string());
+        }
+        self.last_drafted = false;
+        self.policy.reset();
+        Ok(())
+    }
 }
 
 impl Drop for InkDsparkDrafter {
