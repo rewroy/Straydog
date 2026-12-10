@@ -1546,6 +1546,78 @@ int sd_cpu_experts_run_rows(void* handle, const int* kinds, uint32_t rows, const
                             uint64_t inter, const float* const* xs, float* const* outs) {
     return run_rows(handle, kinds, rows, counts, gate, up, down, weights, hidden, inter, xs, outs, true);
 }
+#ifdef SD_X86
+SD_TARGET("avx512f")
+static void stream_copy_avx512(void* dst_v, const void* src_v, size_t n) {
+    uint8_t* dst = static_cast<uint8_t*>(dst_v);
+    const uint8_t* src = static_cast<const uint8_t*>(src_v);
+    const size_t head = (64 - (reinterpret_cast<uintptr_t>(dst) & 63)) & 63;
+    if (head && head < n) {
+        std::memcpy(dst, src, head);
+        dst += head; src += head; n -= head;
+    }
+    if ((reinterpret_cast<uintptr_t>(dst) & 63) == 0) {
+        while (n >= 256) {
+            const __m512i v0 = _mm512_loadu_si512(src);
+            const __m512i v1 = _mm512_loadu_si512(src + 64);
+            const __m512i v2 = _mm512_loadu_si512(src + 128);
+            const __m512i v3 = _mm512_loadu_si512(src + 192);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst), v0);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + 64), v1);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + 128), v2);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + 192), v3);
+            dst += 256; src += 256; n -= 256;
+        }
+        while (n >= 64) {
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst), _mm512_loadu_si512(src));
+            dst += 64; src += 64; n -= 64;
+        }
+        _mm_sfence();
+    }
+    if (n) std::memcpy(dst, src, n);
+}
+SD_TARGET("avx2")
+static void stream_copy_avx2(void* dst_v, const void* src_v, size_t n) {
+    uint8_t* dst = static_cast<uint8_t*>(dst_v);
+    const uint8_t* src = static_cast<const uint8_t*>(src_v);
+    const size_t head = (32 - (reinterpret_cast<uintptr_t>(dst) & 31)) & 31;
+    if (head && head < n) {
+        std::memcpy(dst, src, head);
+        dst += head; src += head; n -= head;
+    }
+    if ((reinterpret_cast<uintptr_t>(dst) & 31) == 0) {
+        while (n >= 128) {
+            const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src));
+            const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 32));
+            const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 64));
+            const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 96));
+            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst), v0);
+            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + 32), v1);
+            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + 64), v2);
+            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + 96), v3);
+            dst += 128; src += 128; n -= 128;
+        }
+        while (n >= 32) {
+            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src)));
+            dst += 32; src += 32; n -= 32;
+        }
+        _mm_sfence();
+    }
+    if (n) std::memcpy(dst, src, n);
+}
+#endif
+extern "C" void sd_cpu_stream_copy(void* dst, const void* src, size_t bytes) {
+    if (!bytes) return;
+#ifdef SD_X86
+    static void (*const fn)(void*, const void*, size_t) = []() -> void (*)(void*, const void*, size_t) {
+        if (cpu_has("avx512f")) return stream_copy_avx512;
+        if (cpu_has("avx2")) return stream_copy_avx2;
+        return nullptr;
+    }();
+    if (fn) { fn(dst, src, bytes); return; }
+#endif
+    std::memcpy(dst, src, bytes);
+}
 int sd_cpu_experts_run_prompt(void* handle, const int* kinds, uint32_t rows, const uint32_t* counts, const uint8_t* const* gate,
                               const uint8_t* const* up, const uint8_t* const* down, const float* weights, uint64_t hidden,
                               uint64_t inter, const float* const* xs, float* const* outs) {

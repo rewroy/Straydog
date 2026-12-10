@@ -135,6 +135,7 @@ template<class Compute, class Meanwhile>
 uint64_t hybrid_stream_missing(Device& d, ResidentMoe& plan, const std::vector<size_t>& missing, Compute&& compute, Meanwhile&& meanwhile) {
     if (missing.empty()) { meanwhile(); pregather_start(d); return 0; }
     if (d.copier) d.copier->wait();   // the copy stream and read-ahead state are this thread's again
+    if (!d.slots.pending.empty()) check(hipEventSynchronize(d.swapped));
     struct Span {
         hipEvent_t began = nullptr, ended = nullptr;
         ~Span() { if (began) cleanup(hipEventDestroy(began)); if (ended) cleanup(hipEventDestroy(ended)); }

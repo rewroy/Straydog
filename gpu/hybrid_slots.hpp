@@ -552,6 +552,30 @@ void set_expert(Device& d, ResidentMoe& plan, size_t expert, uint8_t* base, hipS
     auto* entry = static_cast<MoeGroup*>(plan.table) + expert;
     check(hipMemcpyAsync(entry, &plan.weights[expert * 3], 3 * sizeof(Matrix), hipMemcpyHostToDevice, stream));
 }
+extern "C" void sd_cpu_stream_copy(void* dst, const void* src, size_t bytes);
+
+inline bool hybrid_yield_swap_enabled() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static const bool enabled = [] {
+        const char* p = std::getenv("STRAYDOG_YIELD_SWAP");
+        return !p || std::string(p) != "0";
+    }();
+    return enabled;
+#endif
+}
+
+inline void hybrid_copier_yield_if_cpu_busy(Device& d) {
+    if (!d.cpu_experts_active.load(std::memory_order_acquire)) return;
+    d.copier_waiting.fetch_add(1, std::memory_order_seq_cst);
+    if (d.cpu_experts_active.load(std::memory_order_seq_cst)) {
+        std::unique_lock<std::mutex> lock(d.copier_mutex);
+        d.copier_cv.wait(lock, [&]() { return !d.cpu_experts_active.load(std::memory_order_acquire); });
+    }
+    d.copier_waiting.fetch_sub(1, std::memory_order_relaxed);
+}
+
 void copy_expert(Device& d, const ResidentMoe& plan, size_t expert, uint8_t* base, hipStream_t stream) {
     size_t offset = 0;
     for (size_t role = 0; role < 3; ++role) {
@@ -1119,9 +1143,51 @@ void hybrid_rebalance(Device& d, size_t max_swaps, bool wait) {
     std::vector<Copy> copies;
     for (const size_t slot : d.slots.pending)
         copies.push_back({d.slots.owner[slot].first, size_t(d.slots.owner[slot].second), expert_slot_pointer(d,slot)});
-    auto issue = [&d, copies]() {
+    const bool yield_staged = !wait && d.copier && d.slots.host && copies.size() <= d.slots.chunk && hybrid_yield_swap_enabled();
+    auto issue = [&d, copies, yield_staged]() {
         for (const Copy& copy : copies) prefetch_experts(d, *copy.plan, &copy.expert, 1);
-        for (const Copy& copy : copies) copy_expert(d, *copy.plan, copy.expert, copy.base, d.copy_stream);
+        for (size_t idx = 0; idx < copies.size(); ++idx) {
+            const Copy& copy = copies[idx];
+            const ResidentMoe& plan = *copy.plan;
+            const bool already_pinned = plan.mapped[0] != nullptr || expert_tiered(plan, copy.expert);
+            if (!yield_staged || already_pinned) {
+                copy_expert(d, plan, copy.expert, copy.base, d.copy_stream);
+                continue;
+            }
+            uint8_t* stage = d.slots.host + idx * d.slots.bytes;
+            size_t offset = 0;
+            bool any_soa = false;
+            constexpr size_t chunk_bytes = 65536;
+            for (size_t role = 0; role < 3; ++role) {
+                const uint8_t* source = expert_host(plan, role, copy.expert);
+                const size_t total = plan.host_bytes[role];
+                any_soa |= slot_soa_layout(d, plan, copy.base, role);
+                for (size_t pos = 0; pos < total; pos += chunk_bytes) {
+                    hybrid_copier_yield_if_cpu_busy(d);
+                    BankReading reading(d);
+                    const size_t step = std::min(chunk_bytes, total - pos);
+                    sd_cpu_stream_copy(stage + offset + pos, source + pos, step);
+                }
+                offset += total;
+            }
+            if (!any_soa) {
+                check(hipMemcpyAsync(copy.base, stage, offset, hipMemcpyHostToDevice, d.copy_stream));
+            } else {
+                size_t role_off = 0;
+                for (size_t role = 0; role < 3; ++role) {
+                    const size_t total = plan.host_bytes[role];
+                    if (slot_soa_layout(d, plan, copy.base, role)) {
+                        uint8_t* scratch = expert_scratch_pointer(d);
+                        check(hipMemcpyAsync(scratch, stage + role_off, total, hipMemcpyHostToDevice, d.copy_stream));
+                        const Matrix& matrix = plan.weights[role];
+                        expert_soa_pack_launch(scratch, copy.base + role_off, matrix.kind, matrix.rows, matrix.cols, d.copy_stream);
+                    } else {
+                        check(hipMemcpyAsync(copy.base + role_off, stage + role_off, total, hipMemcpyHostToDevice, d.copy_stream));
+                    }
+                    role_off += total;
+                }
+            }
+        }
         check(hipEventRecord(d.swapped, d.copy_stream));
     };
     if (wait || !d.copier) issue();

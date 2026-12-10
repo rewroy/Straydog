@@ -1319,6 +1319,17 @@ void hybrid_host_experts_rows(Device& d, ResidentMoe& plan, size_t rows, const f
         const int kinds[3] = {plan.weights[0].kind, plan.weights[1].kind, plan.weights[2].kind};
         const float* xs[16];
         for (size_t r = 0; r < rows; ++r) xs[r] = exported[r] + 32;
+        struct CpuActiveGuard {
+            Device& dev;
+            explicit CpuActiveGuard(Device& dev) : dev(dev) { dev.cpu_experts_active.store(true, std::memory_order_seq_cst); }
+            ~CpuActiveGuard() {
+                dev.cpu_experts_active.store(false, std::memory_order_seq_cst);
+                if (dev.copier_waiting.load(std::memory_order_seq_cst) != 0) {
+                    std::lock_guard<std::mutex> lock(dev.copier_mutex);
+                    dev.copier_cv.notify_all();
+                }
+            }
+        } cpu_active(d);
         if (sd_cpu_experts_run_rows(d.cpu, kinds, uint32_t(rows), counts, gate, up, down, weights, M::hidden, M::ffn, xs, result))
             throw std::runtime_error(std::string("Straydog CPU experts: ") + sd_cpu_error());
         d.cpu_experts += count;

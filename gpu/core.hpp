@@ -1144,6 +1144,10 @@ struct Device {
     size_t head_graph_extras=SIZE_MAX;   // the extra rows of the draft's head whose graph is cached (output_head_forget)
     hipEvent_t swapped=nullptr;   // the pending swaps' copies have landed
     std::unique_ptr<Background> copier;   // issues bounded swaps' copies (hybrid_rebalance)
+    alignas(64) std::atomic<bool> cpu_experts_active{false};
+    alignas(64) std::atomic<uint32_t> copier_waiting{0};
+    std::mutex copier_mutex;
+    std::condition_variable copier_cv;
     std::unique_ptr<Background> bank_loader;   // gathers and copies a layer-order pass's bank loaded ahead (load_prefill_bank)
     std::shared_ptr<struct Transfers> transfers;   // asynchronous uploads (transfer.hpp), from the first use
 #if defined(__linux__) || defined(_WIN32)
