@@ -968,6 +968,14 @@ struct GemvQ8Input {
 };
 // A unit of a row against every vector: decoded once, each vector's dot exact in INT32 and scaled
 // as one vector's alone (a vector's result does not depend on how many share the pass).
+template<class T>
+__device__ __forceinline__ T gemv_ldg(const T* p) {
+#if defined(__HIPCC__)
+    return *p;
+#else
+    return __ldg(p);
+#endif
+}
 template<int kind> struct GemvQ8;
 // (PAD: words after each unit's INT8 words in the staged input, see gemv_q8_stage_list; the slot kernels' staging has none)
 template<> struct GemvQ8<13> {   // Q5_K: a unit is two 32-value groups of a 176-byte block, as GemvK45<13> reads them
@@ -977,8 +985,8 @@ template<> struct GemvQ8<13> {   // Q5_K: a unit is two 32-value groups of a 176
     __device__ static Unit load(const uint8_t* row, size_t unit) {
         const uint8_t* block = row + (unit / 4) * 176;
         const uint4* packed = reinterpret_cast<const uint4*>(block + 48 + 32 * (unit % 4));
-        return {*reinterpret_cast<const uint4*>(block), packed[0], packed[1], reinterpret_cast<const uint4*>(block + 16)[0],
-                reinterpret_cast<const uint4*>(block + 16)[1]};
+        const uint4* high = reinterpret_cast<const uint4*>(block + 16);
+        return {gemv_ldg(reinterpret_cast<const uint4*>(block)), gemv_ldg(packed), gemv_ldg(packed + 1), gemv_ldg(high), gemv_ldg(high + 1)};
     }
     template<int V, uint32_t PAD = 0>
     __device__ static void dots(const uint8_t* row, size_t unit, const GemvQ8Input& in, float (&r)[V]) {
@@ -991,6 +999,14 @@ template<> struct GemvQ8<13> {   // Q5_K: a unit is two 32-value groups of a 176
         const GemvQ8Input& in;
         size_t unit;
         __device__ uint32_t word(int v, int i) const { return in.xq[v * in.stride + unit * (16 + PAD) + i]; }
+        __device__ uint4 quad(int v, int q) const {
+            if constexpr ((PAD & 3u) == 0u) {
+                if ((in.stride & 3u) == 0u)
+                    return reinterpret_cast<const uint4*>(in.xq + v * in.stride + unit * (16 + PAD))[q];
+            }
+            const uint32_t* p = in.xq + v * in.stride + unit * (16 + PAD) + 4 * q;
+            return make_uint4(p[0], p[1], p[2], p[3]);
+        }
         __device__ float scale(int v, int g) const { return in.xd[v * in.stride + 2 * unit + g]; }
         __device__ float sum(int v, int g) const { return in.xs[v * in.stride + 2 * unit + g]; }
     };
@@ -1015,6 +1031,9 @@ template<> struct GemvQ8<13> {   // Q5_K: a unit is two 32-value groups of a 176
             }
         }
         __device__ uint32_t word(int v, int i) const { return words[v][i]; }
+        __device__ uint4 quad(int v, int q) const {
+            return make_uint4(words[v][4 * q], words[v][4 * q + 1], words[v][4 * q + 2], words[v][4 * q + 3]);
+        }
         __device__ float scale(int v, int g) const { return scales[v][g]; }
         __device__ float sum(int v, int g) const { return sums[v][g]; }
     };
@@ -1027,20 +1046,25 @@ template<> struct GemvQ8<13> {   // Q5_K: a unit is two 32-value groups of a 176
         const unsigned scale0 = scales & 255, scale1 = scales >> 8, min0 = mins & 255, min1 = mins >> 8;
         const uint32_t codes[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
         const uint32_t high[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
-        int s0[V] = {}, s1[V] = {};
+        uint32_t c0[8], c1[8];
         #pragma unroll
         for (int m = 0; m < 8; ++m) {
-            const uint32_t c0 = (codes[m] & 0x0F0F0F0Fu) | (((high[m] >> (2 * pair)) & 0x01010101u) << 4);
-            const uint32_t c1 = ((codes[m] >> 4) & 0x0F0F0F0Fu) | (((high[m] >> (2 * pair + 1)) & 0x01010101u) << 4);
-            #pragma unroll
-            for (int v = 0; v < V; ++v) {
-                s0[v] = gemv_dot_u8s8(c0, x.word(v, m), s0[v]);
-                s1[v] = gemv_dot_u8s8(c1, x.word(v, 8 + m), s1[v]);
-            }
+            c0[m] = (codes[m] & 0x0F0F0F0Fu) | (((high[m] >> (2 * pair)) & 0x01010101u) << 4);
+            c1[m] = ((codes[m] >> 4) & 0x0F0F0F0Fu) | (((high[m] >> (2 * pair + 1)) & 0x01010101u) << 4);
         }
         #pragma unroll
         for (int v = 0; v < V; ++v) {
-            r[v] = gemv_half(header.x) * (float(scale0) * x.scale(v, 0) * float(s0[v]) + float(scale1) * x.scale(v, 1) * float(s1[v]))
+            const uint4 xa = x.quad(v, 0), xb = x.quad(v, 1), xc = x.quad(v, 2), xd = x.quad(v, 3);
+            int s0 = 0, s1 = 0;
+            s0 = gemv_dot_u8s8(c0[0], xa.x, s0); s0 = gemv_dot_u8s8(c0[1], xa.y, s0);
+            s0 = gemv_dot_u8s8(c0[2], xa.z, s0); s0 = gemv_dot_u8s8(c0[3], xa.w, s0);
+            s0 = gemv_dot_u8s8(c0[4], xb.x, s0); s0 = gemv_dot_u8s8(c0[5], xb.y, s0);
+            s0 = gemv_dot_u8s8(c0[6], xb.z, s0); s0 = gemv_dot_u8s8(c0[7], xb.w, s0);
+            s1 = gemv_dot_u8s8(c1[0], xc.x, s1); s1 = gemv_dot_u8s8(c1[1], xc.y, s1);
+            s1 = gemv_dot_u8s8(c1[2], xc.z, s1); s1 = gemv_dot_u8s8(c1[3], xc.w, s1);
+            s1 = gemv_dot_u8s8(c1[4], xd.x, s1); s1 = gemv_dot_u8s8(c1[5], xd.y, s1);
+            s1 = gemv_dot_u8s8(c1[6], xd.z, s1); s1 = gemv_dot_u8s8(c1[7], xd.w, s1);
+            r[v] = gemv_half(header.x) * (float(scale0) * x.scale(v, 0) * float(s0) + float(scale1) * x.scale(v, 1) * float(s1))
                  - gemv_half(header.x >> 16) * (float(min0) * x.sum(v, 0) + float(min1) * x.sum(v, 1));
         }
     }
@@ -1073,30 +1097,42 @@ template<> struct GemvQ8<8> {   // Q8_0: a unit is one 34-byte block of 32 value
     }
 };
 #else
-// (CUDA's loads are naturally aligned: a block's 32 bytes as nine words, realigned when the block starts two bytes in, as GemvFormat<8> reads them)
+// (CUDA: divergence-free __ldg weight loads + uint4 LDS.128 activation loads; skips base[8] when !odd)
 template<> struct GemvQ8<8> {   // Q8_0: a unit is one 34-byte block of 32 values
     static constexpr size_t elements = 32;
     template<int V, uint32_t PAD = 0>
     __device__ static void dots(const uint8_t* row, size_t unit, const GemvQ8Input& in, float (&r)[V]) {
         static_assert(PAD == 0, "Q8_0 units are staged end to end");
         const uint8_t* block = row + unit * 34;
-        const float d = gemv_half(*reinterpret_cast<const uint16_t*>(block));
         const uintptr_t address = reinterpret_cast<uintptr_t>(block + 2);
         const uint32_t* base = reinterpret_cast<const uint32_t*>(address & ~uintptr_t(3));
         const bool odd = (address & 2) != 0;
-        uint32_t words[9];
-        #pragma unroll
-        for (int i = 0; i < 9; ++i) words[i] = base[i];
+        const uint32_t w0 = __ldg(base);
+        const float d = odd ? gemv_half(w0) : gemv_half(__ldg(reinterpret_cast<const uint16_t*>(block)));
         uint32_t q[8];
+        uint32_t prev = w0;
         #pragma unroll
-        for (int i = 0; i < 8; ++i) q[i] = odd ? gemv_realign(words[i], words[i + 1], 2) : words[i];
+        for (int i = 0; i < 7; ++i) {
+            const uint32_t next = __ldg(base + i + 1);
+            q[i] = odd ? gemv_realign(prev, next, 2) : prev;
+            prev = next;
+        }
+        const uint32_t last = odd ? __ldg(base + 8) : 0u;
+        q[7] = odd ? gemv_realign(prev, last, 2) : prev;
         #pragma unroll
         for (int v = 0; v < V; ++v) {
-            const uint32_t* x = in.xq + v * in.stride + unit * 8;
+            const uint4* x4 = reinterpret_cast<const uint4*>(in.xq + v * in.stride + unit * 8);
+            const uint4 xa = x4[0], xb = x4[1];
             int s = 0;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) s = gemv_dot_s8s8(q[i], x[i], s);
-            r[v] = d * in.xd[v * in.stride + unit] * float(s);
+            s = gemv_dot_s8s8(q[0], xa.x, s);
+            s = gemv_dot_s8s8(q[1], xa.y, s);
+            s = gemv_dot_s8s8(q[2], xa.z, s);
+            s = gemv_dot_s8s8(q[3], xa.w, s);
+            s = gemv_dot_s8s8(q[4], xb.x, s);
+            s = gemv_dot_s8s8(q[5], xb.y, s);
+            s = gemv_dot_s8s8(q[6], xb.z, s);
+            s = gemv_dot_s8s8(q[7], xb.w, s);
+            r[v] = __fmul_rn(__fmul_rn(d, in.xd[v * in.stride + unit]), float(s));
         }
     }
 };
@@ -1109,29 +1145,44 @@ template<> struct GemvQ8<12> {   // Q4_K: GemvQ8<13>'s unit without the high bit
     __device__ static void dots(const uint8_t* row, size_t unit, const GemvQ8Input& in, float (&r)[V]) {
         const uint8_t* block = row + (unit / 4) * 144;
         const int pair = int(unit % 4);
-        const uint4 header = *reinterpret_cast<const uint4*>(block);
+        const uint4 header = gemv_ldg(reinterpret_cast<const uint4*>(block));
         const uint4* packed = reinterpret_cast<const uint4*>(block + 16 + 32 * pair);
-        const uint4 q0 = packed[0], q1 = packed[1];
+        const uint4 q0 = gemv_ldg(packed), q1 = gemv_ldg(packed + 1);
         uint32_t scales, mins;
         gemv_pair_scale_min(pair, header.y, header.z, header.w, scales, mins);
         const unsigned scale0 = scales & 255, scale1 = scales >> 8, min0 = mins & 255, min1 = mins >> 8;
         const uint32_t codes[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
-        int s0[V] = {}, s1[V] = {};
+        uint32_t c0[8], c1[8];
         #pragma unroll
         for (int m = 0; m < 8; ++m) {
-            const uint32_t c0 = codes[m] & 0x0F0F0F0Fu, c1 = (codes[m] >> 4) & 0x0F0F0F0Fu;
-            #pragma unroll
-            for (int v = 0; v < V; ++v) {
-                const uint32_t* x = in.xq + v * in.stride + unit * (16 + PAD);
-                s0[v] = gemv_dot_u8s8(c0, x[m], s0[v]);
-                s1[v] = gemv_dot_u8s8(c1, x[8 + m], s1[v]);
-            }
+            c0[m] = codes[m] & 0x0F0F0F0Fu;
+            c1[m] = (codes[m] >> 4) & 0x0F0F0F0Fu;
         }
         #pragma unroll
         for (int v = 0; v < V; ++v) {
+            const uint32_t* x = in.xq + v * in.stride + unit * (16 + PAD);
+            int s0 = 0, s1 = 0;
+            if ((PAD & 3u) == 0u && (in.stride & 3u) == 0u) {
+                const uint4* x4 = reinterpret_cast<const uint4*>(x);
+                const uint4 xa = x4[0], xb = x4[1], xc = x4[2], xd = x4[3];
+                s0 = gemv_dot_u8s8(c0[0], xa.x, s0); s0 = gemv_dot_u8s8(c0[1], xa.y, s0);
+                s0 = gemv_dot_u8s8(c0[2], xa.z, s0); s0 = gemv_dot_u8s8(c0[3], xa.w, s0);
+                s0 = gemv_dot_u8s8(c0[4], xb.x, s0); s0 = gemv_dot_u8s8(c0[5], xb.y, s0);
+                s0 = gemv_dot_u8s8(c0[6], xb.z, s0); s0 = gemv_dot_u8s8(c0[7], xb.w, s0);
+                s1 = gemv_dot_u8s8(c1[0], xc.x, s1); s1 = gemv_dot_u8s8(c1[1], xc.y, s1);
+                s1 = gemv_dot_u8s8(c1[2], xc.z, s1); s1 = gemv_dot_u8s8(c1[3], xc.w, s1);
+                s1 = gemv_dot_u8s8(c1[4], xd.x, s1); s1 = gemv_dot_u8s8(c1[5], xd.y, s1);
+                s1 = gemv_dot_u8s8(c1[6], xd.z, s1); s1 = gemv_dot_u8s8(c1[7], xd.w, s1);
+            } else {
+                #pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    s0 = gemv_dot_u8s8(c0[m], x[m], s0);
+                    s1 = gemv_dot_u8s8(c1[m], x[8 + m], s1);
+                }
+            }
             const float* xd = in.xd + v * in.stride + 2 * unit;
             const float* xs = in.xs + v * in.stride + 2 * unit;
-            r[v] = gemv_half(header.x) * (float(scale0) * xd[0] * float(s0[v]) + float(scale1) * xd[1] * float(s1[v]))
+            r[v] = gemv_half(header.x) * (float(scale0) * xd[0] * float(s0) + float(scale1) * xd[1] * float(s1))
                  - gemv_half(header.x >> 16) * (float(min0) * xs[0] + float(min1) * xs[1]);
         }
     }
@@ -1190,51 +1241,64 @@ template<> struct GemvQ8<14> {   // Q6_K: GemvFormat<14>'s unit, half of a 210-b
         #pragma unroll
         for (int v = 0; v < V; ++v) r[v] = d * result[v];
 #else
-        const uintptr_t address = reinterpret_cast<uintptr_t>(row + (unit / 2) * 210);
+        // Register-lean CUDA Q6_K: stream ql per quarter (8 words) and qh (8 words) with uint4 LDS loads to avoid register spills for V=2..4.
+        const uint8_t* blk = row + (unit / 2) * 210;
+        const uintptr_t address = reinterpret_cast<uintptr_t>(blk);
         const int half = int(unit % 2);
         const uint32_t* base = reinterpret_cast<const uint32_t*>(address & ~uintptr_t(3));
         const uint32_t shift = uint32_t(address & 3);
-        uint32_t low[16], high[8];
+        uint32_t high[8];
         {
-            uint32_t t[17];
+            const uint32_t hi_off = 32u + 8u * half;
+            uint32_t prev = __ldg(base + hi_off);
             #pragma unroll
-            for (int i = 0; i < 17; ++i) t[i] = base[16 * half + i];
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) low[i] = gemv_realign(t[i], t[i + 1], shift);
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t next = (shift || i < 7) ? __ldg(base + hi_off + i + 1) : 0u;
+                high[i] = gemv_realign(prev, next, shift);
+                prev = next;
+            }
         }
-        {
-            uint32_t t[9];
-            #pragma unroll
-            for (int i = 0; i < 9; ++i) t[i] = base[32 + 8 * half + i];
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) high[i] = gemv_realign(t[i], t[i + 1], shift);
-        }
-        const uint32_t w0 = base[48 + 2 * half], w1 = base[49 + 2 * half], w2 = base[50 + 2 * half];
+        const uint32_t w0 = __ldg(base + 48 + 2 * half), w1 = __ldg(base + 49 + 2 * half);
+        const uint32_t w2 = shift ? __ldg(base + 50 + 2 * half) : 0u;
         const uint32_t scales[2] = {gemv_realign(w0, w1, shift), gemv_realign(w1, w2, shift)};
-        const float d = gemv_half(gemv_realign(base[52], base[53], shift));
+        const float d = gemv_half(*reinterpret_cast<const uint16_t*>(blk + 208));
         float result[V] = {};
         #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            // value i = 32k + 4m of the half: its low nibble in low[(i % 64) / 4] (the high nibble from 64 on), its two high bits in
-            // high[(i % 32) / 4] at 2 * (i / 32); a 16-value scale for m below 4 and one for the rest
-            int lo[V] = {}, hi[V] = {};
+        for (int qtr = 0; qtr < 2; ++qtr) {
+            uint32_t lo[8];
+            const uint32_t lo_off = 16u * half + 8u * qtr;
+            uint32_t prev = __ldg(base + lo_off);
             #pragma unroll
-            for (int m = 0; m < 8; ++m) {
-                const uint32_t l = (low[8 * (k % 2) + m] >> (4 * (k / 2))) & 0x0F0F0F0Fu;
-                const uint32_t h = (high[m] >> (2 * k)) & 0x03030303u;
-                const uint32_t q = gemv_q6_signed(l | (h << 4));
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t next = (shift || i < 7) ? __ldg(base + lo_off + i + 1) : 0u;
+                lo[i] = gemv_realign(prev, next, shift);
+                prev = next;
+            }
+            #pragma unroll
+            for (int pass = 0; pass < 2; ++pass) {
+                const int k = pass * 2 + qtr;
+                const unsigned lsh = 4u * unsigned(pass), hsh = 2u * unsigned(k);
+                uint32_t q[8];
+                #pragma unroll
+                for (int m = 0; m < 8; ++m)
+                    q[m] = gemv_q6_signed(((lo[m] >> lsh) & 0x0F0F0F0Fu) | (((high[m] >> hsh) & 0x03030303u) << 4));
+                const int scale_lo = int(int8_t(uint8_t(scales[pass] >> (16 * qtr)))),
+                          scale_hi = int(int8_t(uint8_t(scales[pass] >> (16 * qtr + 8))));
                 #pragma unroll
                 for (int v = 0; v < V; ++v) {
-                    const uint32_t x = in.xq[v * in.stride + unit * (32 + PAD) + 8 * k + m];
-                    if (m < 4) lo[v] = gemv_dot_s8s8(q, x, lo[v]);
-                    else hi[v] = gemv_dot_s8s8(q, x, hi[v]);
+                    const uint4* x4 = reinterpret_cast<const uint4*>(in.xq + v * in.stride + unit * (32 + PAD) + 8 * k);
+                    const uint4 xa = x4[0], xb = x4[1];
+                    int lv = gemv_dot_s8s8(q[0], xa.x, 0);
+                    lv = gemv_dot_s8s8(q[1], xa.y, lv);
+                    lv = gemv_dot_s8s8(q[2], xa.z, lv);
+                    lv = gemv_dot_s8s8(q[3], xa.w, lv);
+                    int hv = gemv_dot_s8s8(q[4], xb.x, 0);
+                    hv = gemv_dot_s8s8(q[5], xb.y, hv);
+                    hv = gemv_dot_s8s8(q[6], xb.z, hv);
+                    hv = gemv_dot_s8s8(q[7], xb.w, hv);
+                    result[v] = fmaf(in.xd[v * in.stride + unit * 4 + k], float(scale_lo * lv + scale_hi * hv), result[v]);
                 }
             }
-            const int scale_lo = int(int8_t(uint8_t(scales[k / 2] >> (16 * (k % 2))))),
-                      scale_hi = int(int8_t(uint8_t(scales[k / 2] >> (16 * (k % 2) + 8))));
-            #pragma unroll
-            for (int v = 0; v < V; ++v)
-                result[v] = fmaf(in.xd[v * in.stride + unit * 4 + k], float(scale_lo * lo[v] + scale_hi * hi[v]), result[v]);
         }
         #pragma unroll
         for (int v = 0; v < V; ++v) r[v] = d * result[v];

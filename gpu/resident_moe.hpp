@@ -1951,6 +1951,8 @@ void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float*
         }
         check(hipGetLastError());
     } else
+#else
+    if (!resident_expert_down_kq8_launch<M>(d,plan,moe.groups,moe.selected,product,moe.outputs,tokens,(K+1)*F,(K+1)*H,nullptr,0,nullptr,0))
 #endif
     resident_expert_launch<M>(d,plan,moe.groups,moe.selected,true,product,moe.outputs,tokens,(K+1)*F,(K+1)*H);
 }

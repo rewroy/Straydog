@@ -494,12 +494,12 @@ __device__ __forceinline__ const uint8_t* expert_kq8_source(const MoeGroup* grou
                                                             uint32_t row, uint32_t route, uint32_t role, bool allow_staged) {
     constexpr uint32_t K = uint32_t(M::top_k);
     const uint32_t expert = uint32_t(selected[row * K + route]);
-    const uint8_t* data = role == 0 ? groups[expert].weights[0].data : groups[expert].weights[1].data;
+    const uint8_t* data = role == 0 ? groups[expert].weights[0].data : role == 1 ? groups[expert].weights[1].data : groups[expert].weights[2].data;
     if (data) return plan.only == 2 ? nullptr : data;
     if (!allow_staged || plan.only == 1 || !plan.assist || !plan.stage || !plan.assign) return nullptr;
     const int32_t slot = plan.assign[row * K + route];
     if (slot < 0) return nullptr;
-    const uint64_t within = role > 0 ? plan.bytes[0] : 0ull;
+    const uint64_t within = (role > 0 ? plan.bytes[0] : 0ull) + (role > 1 ? plan.bytes[1] : 0ull);
     return plan.stage + uint64_t(slot) * plan.slot_bytes + within;
 }
 
@@ -1004,5 +1004,229 @@ bool resident_expert_kq8_fused_launch(Device& d, const ResidentMoe& plan, const 
     }
     check(hipGetLastError());
     return true;
+}
+
+// ---- CUDA K-quant routed + shared down on INT8 activations: zero-SMEM, multi-row weight sharing, lanes=8 ----
+template<class M>
+__global__ void __launch_bounds__(256) resident_kq8_down_plan(const MoeGroup* groups, const int32_t* selected, ExpertGemv plan,
+                                                              const float* product, size_t product_stride, uint8_t* scratch,
+                                                              uint32_t rows, uint32_t share, uint32_t allow_staged, uint32_t with_shared) {
+    SD_KERNEL_ACQUIRE;
+    constexpr uint32_t K = uint32_t(M::top_k), F = uint32_t(M::ffn), G = F / 32u;
+    constexpr uint32_t route_words = uint32_t(expert_q8_down_route_words(F));
+    const uint32_t row = blockIdx.y, tid = threadIdx.x;
+    const bool staged = allow_staged != 0;
+
+    // 1. Quantize every active route's F-element product vector for this row into scratch (1 thread per 32-element group).
+    const uint32_t total_groups = (K + (with_shared ? 1u : 0u)) * G;
+    for (uint32_t idx = tid; idx < total_groups; idx += blockDim.x) {
+        const uint32_t r = idx / G, g = idx % G;
+        const bool active = (r == K) ? (with_shared != 0) : (expert_kq8_source<M>(groups, selected, plan, row, r, 2, staged) != nullptr);
+        if (!active) continue;
+        const uint32_t flat = row * (K + 1u) + r;
+        uint32_t* to = reinterpret_cast<uint32_t*>(scratch + expert_q8_rows_at) + size_t(flat) * route_words;
+        float* xd = reinterpret_cast<float*>(to + F / 4u);
+        float* xs = xd + G;
+        gemv_q8_group(product + size_t(row) * product_stride + size_t(r) * F + size_t(g) * 32u, to + g * 8u, xd + g, xs + g);
+    }
+
+    // 2. Deduplicate up to expert_q8_share routes sharing the same down weights into entries[].
+    if (tid >= K) return;
+    const uint32_t route = tid, pair = row * K + route;
+    uint32_t* entry = reinterpret_cast<uint32_t*>(scratch + expert_q8_entries_at) + pair * expert_q8_entry_words;
+    const int32_t expert = selected[pair];
+    const uint8_t* down = expert_kq8_source<M>(groups, selected, plan, row, route, 2, staged);
+    if (!down) { entry[0] = 0u; return; }
+    uint32_t earlier = 0u, count = 1u;
+    entry[1] = pair;
+    if (share) {
+        for (uint32_t other = 0u; other < rows; ++other) {
+            if (other == row) continue;
+            for (uint32_t r = 0u; r < K; ++r) {
+                if (selected[other * K + r] != expert) continue;
+                if (expert_kq8_source<M>(groups, selected, plan, other, r, 2, staged) != down) continue;
+                if (other < row) ++earlier;
+                else if (count < expert_q8_share) entry[1 + count++] = other * K + r;
+            }
+        }
+    }
+    entry[5] = 0u;
+    *reinterpret_cast<const uint8_t**>(entry + 6) = down;
+    entry[0] = (earlier % expert_q8_share) ? 0u : count;
+}
+
+// Block = 256 threads (8 warps); 8 lanes/row -> 4 rows/warp -> 32 output rows/block -> grid.x = H / 32.
+// For F=512: each lane handles exactly 1 K-quant 64-value unit (zero loop) or 2 Q8_0 32-value units.
+template<class M, int kind>
+__global__ void __launch_bounds__(256) resident_down_kq8_fused(const uint8_t* __restrict__ scratch, float* __restrict__ outputs,
+                                                               size_t output_stride, uint32_t tokens, uint32_t routed_row_bytes,
+                                                               const uint8_t* __restrict__ sh_down, uint32_t sh_row_bytes, uint32_t sh_is_q8) {
+    SD_KERNEL_ACQUIRE;
+    static_assert(expert_kq8_kind(kind));
+    constexpr uint32_t K = uint32_t(M::top_k), F = uint32_t(M::ffn), H = uint32_t(M::hidden);
+    static_assert(F % 256 == 0);
+    constexpr uint32_t route_words = uint32_t(expert_q8_down_route_words(F)), G = F / 32u;
+    const uint32_t routed_y = tokens * K;
+    const bool is_shared = blockIdx.y >= routed_y;
+    uint32_t count = 0u, base_v = 0u;
+    uint32_t users[4] = {}, flat_routes[4] = {};
+    const uint8_t* down_ptr = nullptr;
+    if (!is_shared) {
+        const uint32_t* entry = reinterpret_cast<const uint32_t*>(scratch + expert_q8_entries_at) + blockIdx.y * expert_q8_entry_words;
+        count = entry[0];
+        if (!count) return;
+        users[0] = entry[1]; users[1] = entry[2]; users[2] = entry[3]; users[3] = entry[4];
+        #pragma unroll
+        for (int v = 0; v < 4; ++v) flat_routes[v] = (users[v] / K) * (K + 1u) + (users[v] % K);
+        down_ptr = *reinterpret_cast<const uint8_t* const*>(entry + 6);
+    } else {
+        base_v = (blockIdx.y - routed_y) * expert_q8_share;
+        if (base_v >= tokens) return;
+        count = min(uint32_t(expert_q8_share), tokens - base_v);
+        #pragma unroll
+        for (uint32_t v = 0; v < 4; ++v) flat_routes[v] = (base_v + v) * (K + 1u) + K;
+        down_ptr = sh_down;
+    }
+
+    const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const uint32_t row_in_wave = lane >> 3, sub = lane & 7u;
+    const uint32_t matrix_row = blockIdx.x * 32u + wave * 4u + row_in_wave;
+    if (matrix_row >= H) return;
+
+    const uint32_t* rows_base = reinterpret_cast<const uint32_t*>(scratch + expert_q8_rows_at);
+    const uint32_t* xq_ptrs[4];
+    const float* xd_ptrs[4];
+    const float* xs_ptrs[4];
+    #pragma unroll
+    for (int v = 0; v < 4; ++v) {
+        const uint32_t* base = rows_base + size_t(flat_routes[v]) * route_words;
+        xq_ptrs[v] = base;
+        xd_ptrs[v] = reinterpret_cast<const float*>(base + F / 4u);
+        xs_ptrs[v] = xd_ptrs[v] + G;
+    }
+
+    const uint32_t row_bytes = is_shared ? sh_row_bytes : routed_row_bytes;
+    const uint8_t* row_ptr = down_ptr + size_t(matrix_row) * row_bytes;
+    const bool is_q80 = is_shared && (sh_is_q8 != 0);
+    float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    switch (count) {
+        case 1: expert_kq8_eval_units<kind, 1, 8u>(row_ptr, sub, F, xq_ptrs, xd_ptrs, xs_ptrs, is_q80, sums); break;
+        case 2: expert_kq8_eval_units<kind, 2, 8u>(row_ptr, sub, F, xq_ptrs, xd_ptrs, xs_ptrs, is_q80, sums); break;
+        case 3: expert_kq8_eval_units<kind, 3, 8u>(row_ptr, sub, F, xq_ptrs, xd_ptrs, xs_ptrs, is_q80, sums); break;
+        default: expert_kq8_eval_units<kind, 4, 8u>(row_ptr, sub, F, xq_ptrs, xd_ptrs, xs_ptrs, is_q80, sums); break;
+    }
+
+    #pragma unroll
+    for (uint32_t v = 0; v < expert_q8_share; ++v) {
+        if (v >= count) break;
+        float val = sums[v];
+        val += __shfl_xor(val, 4, 32);
+        val += __shfl_xor(val, 2, 32);
+        val += __shfl_xor(val, 1, 32);
+        if (sub == 0u) {
+            if (!is_shared) {
+                const uint32_t p = users[v];
+                outputs[size_t(p / K) * output_stride + size_t(p % K) * H + matrix_row] = val;
+            } else {
+                outputs[size_t(base_v + v) * output_stride + size_t(K) * H + matrix_row] = val;
+            }
+        }
+    }
+}
+
+template<class M>
+bool resident_expert_down_kq8_takes(const Device& d, const ResidentMoe& plan, const float* input, size_t tokens,
+                                    size_t input_stride, const uint8_t* assist_stage, uint64_t assist_slot_bytes, unsigned only) {
+    constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
+    if (!d.expert_q8_scratch || !tokens || tokens > expert_q8_rows_most) return false;
+    if (!expert_q8_level()) return false;
+    if constexpr (F % 256 != 0 || F > Qwen4::ffn) return false;
+    const size_t eff_in_stride = input_stride ? input_stride : (K + 1) * F;
+    if (reinterpret_cast<uintptr_t>(input) % 16 != 0 || (eff_in_stride * 4) % 16 != 0) return false;
+
+    const size_t assist = plan.mapped[2] ? hybrid_level(d, plan) : 0;
+    const bool allow_staged = assist_stage != nullptr && assist_slot_bytes > 0;
+    if (plan.mapped[2] && assist > 0 && only != 1 && !allow_staged) return false;
+    if (only == 2 && !allow_staged) return false;
+
+    const size_t shared = plan.experts * 3;
+    const bool with_shared = plan.shared && only != 2;
+
+    const Matrix& down = plan.weights[2];
+    const int kind = down.kind;
+    if (!expert_kq8_kind(kind) || down.rows != H || down.cols != F || !expert_kq8_matrix_aligned(down)) return false;
+    if (allow_staged && only != 1) {
+        const size_t align = (kind == 14) ? 4u : 16u;
+        const size_t offset = plan.host_bytes[0] + plan.host_bytes[1];
+        if (reinterpret_cast<uintptr_t>(assist_stage) % align != 0 || assist_slot_bytes % align != 0 || offset % align != 0)
+            return false;
+    }
+    if (with_shared) {
+        const Matrix& sd = plan.weights[shared + 2];
+        if (!sd.data || sd.rows != H || sd.cols != F) return false;
+        if (sd.kind != 8 && sd.kind != kind) return false;
+        if (sd.kind != 8 && !expert_kq8_matrix_aligned(sd)) return false;
+        if (sd.kind == 8 && reinterpret_cast<uintptr_t>(sd.data) % 4 != 0) return false;
+    }
+    if (plan.hybrid) {
+        const size_t align = (kind == 14) ? 4u : 16u;
+        if ((plan.host_bytes[0] + plan.host_bytes[1]) % align != 0) return false;
+        if (d.slots.bytes && d.slots.bytes % align != 0) return false;
+    }
+    for (size_t e = 0; e < plan.experts; ++e) {
+        const Matrix& dm = plan.weights[e * 3 + 2];
+        if (!dm.data) continue;
+        if (!expert_kq8_matrix_aligned(dm)) return false;
+    }
+    return true;
+}
+
+template<class M>
+bool resident_expert_down_kq8_launch(Device& d, const ResidentMoe& plan, const MoeGroup* groups, const int32_t* selected,
+                                     const float* input, float* output, size_t tokens, size_t input_stride,
+                                     size_t output_stride, const uint8_t* assist_stage, uint64_t assist_slot_bytes,
+                                     const int32_t* assist_assign, unsigned only) {
+    if (!resident_expert_down_kq8_takes<M>(d, plan, input, tokens, input_stride, assist_stage, assist_slot_bytes, only))
+        return false;
+    if constexpr (M::ffn % 256 != 0 || M::ffn > Qwen4::ffn) return false;
+    else {
+        constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
+        const size_t eff_in_stride = input_stride ? input_stride : (K + 1) * F;
+        const size_t eff_out_stride = output_stride ? output_stride : (K + 1) * H;
+        const size_t shared = plan.experts * 3;
+        const bool with_shared = plan.shared && only != 2;
+        const uint32_t shared_slices = with_shared ? uint32_t((tokens + expert_q8_share - 1) / expert_q8_share) : 0u;
+        const uint32_t share = expert_kq8_share() ? 1u : 0u;
+        const bool allow_staged = assist_stage != nullptr && assist_slot_bytes > 0;
+        uint8_t* scratch = d.expert_q8_scratch;
+
+        ExpertGemv geometry{};
+        for (size_t role = 0; role < 3; ++role) { geometry.mapped[role] = plan.mapped[role]; geometry.bytes[role] = plan.host_bytes[role]; }
+        geometry.assist = plan.mapped[2] ? hybrid_level(d, plan) : 0;
+        geometry.stage = assist_stage; geometry.slot_bytes = assist_slot_bytes; geometry.assign = assist_assign; geometry.only = only;
+
+        resident_kq8_down_plan<M><<<dim3(1, unsigned(tokens)), 256, 0, d.stream>>>(
+            groups, selected, geometry, input, eff_in_stride, scratch, uint32_t(tokens), share, allow_staged ? 1u : 0u, with_shared ? 1u : 0u);
+
+        const Matrix& down = plan.weights[2];
+        const int kind = down.kind;
+        static bool told_down[64] = {};
+        if (!told_down[kind & 63]) {
+            told_down[kind & 63] = true;
+            std::fprintf(stderr, "Straydog expert Q8: fused K-quant down of kind %d (lanes=8, share=%u, %zu rows at first)\n",
+                         kind, share, tokens);
+        }
+        const uint8_t* sh_d = with_shared ? plan.weights[shared + 2].data : nullptr;
+        const uint32_t sh_rb = with_shared ? uint32_t(plan.weights[shared + 2].row_bytes) : 0u;
+        const uint32_t sh_q8 = with_shared && plan.weights[shared + 2].kind == 8 ? 1u : 0u;
+        const dim3 grid(unsigned((H + 31) / 32), unsigned(tokens * K + shared_slices));
+        switch (kind) {
+            case 12: resident_down_kq8_fused<M, 12><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(down.row_bytes), sh_d, sh_rb, sh_q8); break;
+            case 13: resident_down_kq8_fused<M, 13><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(down.row_bytes), sh_d, sh_rb, sh_q8); break;
+            case 14: resident_down_kq8_fused<M, 14><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(down.row_bytes), sh_d, sh_rb, sh_q8); break;
+        }
+        check(hipGetLastError());
+        return true;
+    }
 }
 #endif
