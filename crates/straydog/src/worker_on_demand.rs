@@ -455,6 +455,14 @@ impl<E: Engines> Loaded<E> {
                 Some(_) => return Err(refused("invalid Straydog reasoning effort")),
             };
             variables.push(("reasoning_effort", effort));
+        } else {
+            // Inkling-2-Mini's template takes the level by its own name (none, minimal, low, medium, high, xhigh) and writes it as the
+            // thinking effort the model is told; the API has checked the name. Without one, the template's own default (0.9, high).
+            match body.get("reasoning_effort") {
+                None | Some(Py::Null) => {}
+                Some(level @ Py::Str(_)) => variables.push(("reasoning_effort", level.clone())),
+                Some(_) => return Err(refused("invalid Straydog reasoning effort")),
+            }
         }
         // (a message's own text never writes the template's tokens: see Text::defuse)
         let messages = &chat::defuse_messages(messages, &|own| text.defuse(own).into_owned());
