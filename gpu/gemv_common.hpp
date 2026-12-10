@@ -1046,27 +1046,29 @@ template<> struct GemvQ8<13> {   // Q5_K: a unit is two 32-value groups of a 176
         const unsigned scale0 = scales & 255, scale1 = scales >> 8, min0 = mins & 255, min1 = mins >> 8;
         const uint32_t codes[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
         const uint32_t high[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
-        uint32_t c0[8], c1[8];
+        int s0[V] = {}, s1[V] = {};
+        auto acc_quad = [&](int base, int qidx, int shift, int (&acc)[V]) {
+            const uint32_t w0 = ((codes[base + 0] >> shift) & 0x0F0F0F0Fu) | (((high[base + 0] >> (2 * pair + (shift ? 1 : 0))) & 0x01010101u) << 4);
+            const uint32_t w1 = ((codes[base + 1] >> shift) & 0x0F0F0F0Fu) | (((high[base + 1] >> (2 * pair + (shift ? 1 : 0))) & 0x01010101u) << 4);
+            const uint32_t w2 = ((codes[base + 2] >> shift) & 0x0F0F0F0Fu) | (((high[base + 2] >> (2 * pair + (shift ? 1 : 0))) & 0x01010101u) << 4);
+            const uint32_t w3 = ((codes[base + 3] >> shift) & 0x0F0F0F0Fu) | (((high[base + 3] >> (2 * pair + (shift ? 1 : 0))) & 0x01010101u) << 4);
+            #pragma unroll
+            for (int v = 0; v < V; ++v) {
+                const uint4 xv = x.quad(v, qidx);
+                int s = acc[v];
+                s = gemv_dot_u8s8(w0, xv.x, s); s = gemv_dot_u8s8(w1, xv.y, s);
+                s = gemv_dot_u8s8(w2, xv.z, s); s = gemv_dot_u8s8(w3, xv.w, s);
+                acc[v] = s;
+            }
+        };
+        acc_quad(0, 0, 0, s0);
+        acc_quad(4, 1, 0, s0);
+        acc_quad(0, 2, 4, s1);
+        acc_quad(4, 3, 4, s1);
         #pragma unroll
-        for (int m = 0; m < 8; ++m) {
-            c0[m] = (codes[m] & 0x0F0F0F0Fu) | (((high[m] >> (2 * pair)) & 0x01010101u) << 4);
-            c1[m] = ((codes[m] >> 4) & 0x0F0F0F0Fu) | (((high[m] >> (2 * pair + 1)) & 0x01010101u) << 4);
-        }
-        #pragma unroll
-        for (int v = 0; v < V; ++v) {
-            const uint4 xa = x.quad(v, 0), xb = x.quad(v, 1), xc = x.quad(v, 2), xd = x.quad(v, 3);
-            int s0 = 0, s1 = 0;
-            s0 = gemv_dot_u8s8(c0[0], xa.x, s0); s0 = gemv_dot_u8s8(c0[1], xa.y, s0);
-            s0 = gemv_dot_u8s8(c0[2], xa.z, s0); s0 = gemv_dot_u8s8(c0[3], xa.w, s0);
-            s0 = gemv_dot_u8s8(c0[4], xb.x, s0); s0 = gemv_dot_u8s8(c0[5], xb.y, s0);
-            s0 = gemv_dot_u8s8(c0[6], xb.z, s0); s0 = gemv_dot_u8s8(c0[7], xb.w, s0);
-            s1 = gemv_dot_u8s8(c1[0], xc.x, s1); s1 = gemv_dot_u8s8(c1[1], xc.y, s1);
-            s1 = gemv_dot_u8s8(c1[2], xc.z, s1); s1 = gemv_dot_u8s8(c1[3], xc.w, s1);
-            s1 = gemv_dot_u8s8(c1[4], xd.x, s1); s1 = gemv_dot_u8s8(c1[5], xd.y, s1);
-            s1 = gemv_dot_u8s8(c1[6], xd.z, s1); s1 = gemv_dot_u8s8(c1[7], xd.w, s1);
-            r[v] = gemv_half(header.x) * (float(scale0) * x.scale(v, 0) * float(s0) + float(scale1) * x.scale(v, 1) * float(s1))
+        for (int v = 0; v < V; ++v)
+            r[v] = gemv_half(header.x) * (float(scale0) * x.scale(v, 0) * float(s0[v]) + float(scale1) * x.scale(v, 1) * float(s1[v]))
                  - gemv_half(header.x >> 16) * (float(min0) * x.sum(v, 0) + float(min1) * x.sum(v, 1));
-        }
     }
 };
 #if defined(__HIPCC__)
@@ -1152,37 +1154,36 @@ template<> struct GemvQ8<12> {   // Q4_K: GemvQ8<13>'s unit without the high bit
         gemv_pair_scale_min(pair, header.y, header.z, header.w, scales, mins);
         const unsigned scale0 = scales & 255, scale1 = scales >> 8, min0 = mins & 255, min1 = mins >> 8;
         const uint32_t codes[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
-        uint32_t c0[8], c1[8];
-        #pragma unroll
-        for (int m = 0; m < 8; ++m) {
-            c0[m] = codes[m] & 0x0F0F0F0Fu;
-            c1[m] = (codes[m] >> 4) & 0x0F0F0F0Fu;
-        }
+        int s0[V] = {}, s1[V] = {};
+        auto acc_quad = [&](int base, int qidx, int shift, int (&acc)[V]) {
+            const uint32_t w0 = (codes[base + 0] >> shift) & 0x0F0F0F0Fu;
+            const uint32_t w1 = (codes[base + 1] >> shift) & 0x0F0F0F0Fu;
+            const uint32_t w2 = (codes[base + 2] >> shift) & 0x0F0F0F0Fu;
+            const uint32_t w3 = (codes[base + 3] >> shift) & 0x0F0F0F0Fu;
+            #pragma unroll
+            for (int v = 0; v < V; ++v) {
+                const uint32_t* x = in.xq + v * in.stride + unit * (16 + PAD) + 4 * qidx;
+                uint4 xv;
+                if constexpr ((PAD & 3u) == 0u) {
+                    xv = (in.stride & 3u) == 0u ? *reinterpret_cast<const uint4*>(x) : make_uint4(x[0], x[1], x[2], x[3]);
+                } else {
+                    xv = make_uint4(x[0], x[1], x[2], x[3]);
+                }
+                int s = acc[v];
+                s = gemv_dot_u8s8(w0, xv.x, s); s = gemv_dot_u8s8(w1, xv.y, s);
+                s = gemv_dot_u8s8(w2, xv.z, s); s = gemv_dot_u8s8(w3, xv.w, s);
+                acc[v] = s;
+            }
+        };
+        acc_quad(0, 0, 0, s0);
+        acc_quad(4, 1, 0, s0);
+        acc_quad(0, 2, 4, s1);
+        acc_quad(4, 3, 4, s1);
         #pragma unroll
         for (int v = 0; v < V; ++v) {
-            const uint32_t* x = in.xq + v * in.stride + unit * (16 + PAD);
-            int s0 = 0, s1 = 0;
-            if ((PAD & 3u) == 0u && (in.stride & 3u) == 0u) {
-                const uint4* x4 = reinterpret_cast<const uint4*>(x);
-                const uint4 xa = x4[0], xb = x4[1], xc = x4[2], xd = x4[3];
-                s0 = gemv_dot_u8s8(c0[0], xa.x, s0); s0 = gemv_dot_u8s8(c0[1], xa.y, s0);
-                s0 = gemv_dot_u8s8(c0[2], xa.z, s0); s0 = gemv_dot_u8s8(c0[3], xa.w, s0);
-                s0 = gemv_dot_u8s8(c0[4], xb.x, s0); s0 = gemv_dot_u8s8(c0[5], xb.y, s0);
-                s0 = gemv_dot_u8s8(c0[6], xb.z, s0); s0 = gemv_dot_u8s8(c0[7], xb.w, s0);
-                s1 = gemv_dot_u8s8(c1[0], xc.x, s1); s1 = gemv_dot_u8s8(c1[1], xc.y, s1);
-                s1 = gemv_dot_u8s8(c1[2], xc.z, s1); s1 = gemv_dot_u8s8(c1[3], xc.w, s1);
-                s1 = gemv_dot_u8s8(c1[4], xd.x, s1); s1 = gemv_dot_u8s8(c1[5], xd.y, s1);
-                s1 = gemv_dot_u8s8(c1[6], xd.z, s1); s1 = gemv_dot_u8s8(c1[7], xd.w, s1);
-            } else {
-                #pragma unroll
-                for (int m = 0; m < 8; ++m) {
-                    s0 = gemv_dot_u8s8(c0[m], x[m], s0);
-                    s1 = gemv_dot_u8s8(c1[m], x[8 + m], s1);
-                }
-            }
             const float* xd = in.xd + v * in.stride + 2 * unit;
             const float* xs = in.xs + v * in.stride + 2 * unit;
-            r[v] = gemv_half(header.x) * (float(scale0) * xd[0] * float(s0) + float(scale1) * xd[1] * float(s1))
+            r[v] = gemv_half(header.x) * (float(scale0) * xd[0] * float(s0[v]) + float(scale1) * xd[1] * float(s1[v]))
                  - gemv_half(header.x >> 16) * (float(min0) * xs[0] + float(min1) * xs[1]);
         }
     }
@@ -1278,25 +1279,37 @@ template<> struct GemvQ8<14> {   // Q6_K: GemvFormat<14>'s unit, half of a 210-b
             for (int pass = 0; pass < 2; ++pass) {
                 const int k = pass * 2 + qtr;
                 const unsigned lsh = 4u * unsigned(pass), hsh = 2u * unsigned(k);
-                uint32_t q[8];
-                #pragma unroll
-                for (int m = 0; m < 8; ++m)
-                    q[m] = gemv_q6_signed(((lo[m] >> lsh) & 0x0F0F0F0Fu) | (((high[m] >> hsh) & 0x03030303u) << 4));
                 const int scale_lo = int(int8_t(uint8_t(scales[pass] >> (16 * qtr)))),
                           scale_hi = int(int8_t(uint8_t(scales[pass] >> (16 * qtr + 8))));
-                #pragma unroll
-                for (int v = 0; v < V; ++v) {
-                    const uint4* x4 = reinterpret_cast<const uint4*>(in.xq + v * in.stride + unit * (32 + PAD) + 8 * k);
-                    const uint4 xa = x4[0], xb = x4[1];
-                    int lv = gemv_dot_s8s8(q[0], xa.x, 0);
-                    lv = gemv_dot_s8s8(q[1], xa.y, lv);
-                    lv = gemv_dot_s8s8(q[2], xa.z, lv);
-                    lv = gemv_dot_s8s8(q[3], xa.w, lv);
-                    int hv = gemv_dot_s8s8(q[4], xb.x, 0);
-                    hv = gemv_dot_s8s8(q[5], xb.y, hv);
-                    hv = gemv_dot_s8s8(q[6], xb.z, hv);
-                    hv = gemv_dot_s8s8(q[7], xb.w, hv);
-                    result[v] = fmaf(in.xd[v * in.stride + unit * 4 + k], float(scale_lo * lv + scale_hi * hv), result[v]);
+                int lv[V];
+                {
+                    const uint32_t q0 = gemv_q6_signed(((lo[0] >> lsh) & 0x0F0F0F0Fu) | (((high[0] >> hsh) & 0x03030303u) << 4));
+                    const uint32_t q1 = gemv_q6_signed(((lo[1] >> lsh) & 0x0F0F0F0Fu) | (((high[1] >> hsh) & 0x03030303u) << 4));
+                    const uint32_t q2 = gemv_q6_signed(((lo[2] >> lsh) & 0x0F0F0F0Fu) | (((high[2] >> hsh) & 0x03030303u) << 4));
+                    const uint32_t q3 = gemv_q6_signed(((lo[3] >> lsh) & 0x0F0F0F0Fu) | (((high[3] >> hsh) & 0x03030303u) << 4));
+                    #pragma unroll
+                    for (int v = 0; v < V; ++v) {
+                        const uint4 xa = *reinterpret_cast<const uint4*>(in.xq + v * in.stride + unit * (32 + PAD) + 8 * k);
+                        int a = gemv_dot_s8s8(q0, xa.x, 0);
+                        a = gemv_dot_s8s8(q1, xa.y, a);
+                        a = gemv_dot_s8s8(q2, xa.z, a);
+                        lv[v] = gemv_dot_s8s8(q3, xa.w, a);
+                    }
+                }
+                {
+                    const uint32_t q4 = gemv_q6_signed(((lo[4] >> lsh) & 0x0F0F0F0Fu) | (((high[4] >> hsh) & 0x03030303u) << 4));
+                    const uint32_t q5 = gemv_q6_signed(((lo[5] >> lsh) & 0x0F0F0F0Fu) | (((high[5] >> hsh) & 0x03030303u) << 4));
+                    const uint32_t q6 = gemv_q6_signed(((lo[6] >> lsh) & 0x0F0F0F0Fu) | (((high[6] >> hsh) & 0x03030303u) << 4));
+                    const uint32_t q7 = gemv_q6_signed(((lo[7] >> lsh) & 0x0F0F0F0Fu) | (((high[7] >> hsh) & 0x03030303u) << 4));
+                    #pragma unroll
+                    for (int v = 0; v < V; ++v) {
+                        const uint4 xb = *reinterpret_cast<const uint4*>(in.xq + v * in.stride + unit * (32 + PAD) + 8 * k + 4);
+                        int hv = gemv_dot_s8s8(q4, xb.x, 0);
+                        hv = gemv_dot_s8s8(q5, xb.y, hv);
+                        hv = gemv_dot_s8s8(q6, xb.z, hv);
+                        hv = gemv_dot_s8s8(q7, xb.w, hv);
+                        result[v] = fmaf(in.xd[v * in.stride + unit * 4 + k], float(scale_lo * lv[v] + scale_hi * hv), result[v]);
+                    }
                 }
             }
         }
