@@ -263,3 +263,85 @@ fn checkpoints_reuse_root_and_turn_and_roundtrip_export() {
     assert_eq!(m3_imp["resumed_from"], "turn");
     assert_eq!(m3_imp["cached_tokens"].as_u64(), Some(exp_conv_toks.len() as u64));
 }
+
+/// Engine-side image row override (`Engines::set_images`):
+/// - Injecting custom 2,304-dim image vectors at synthetic `IMAGE_TOKEN` positions alters logits after `embed_norm`.
+/// - Clearing `set_images` leaves subsequent text-only passes bit-identical (`KL < 1e-6`).
+/// - Multi-chunk prefill maps `position`-relative span offsets cleanly, and missing spans return `Err`.
+#[test]
+fn set_images_replaces_embedding_rows_in_prefill() {
+    use std::sync::Arc;
+    use straydog_engine::arch::served::Engines as _;
+    use straydog_engine::vision::IMAGE_TOKEN;
+
+    let Some(root) = common::model_env("STRAYDOG_INKLING", "the Inkling-2-Mini UD-Q4_K_XL bundle directory") else { return };
+    let root = PathBuf::from(root);
+    let devices: usize = std::env::var("STRAYDOG_INKLING_GPUS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let vram_gib: u64 = std::env::var("STRAYDOG_INKLING_VRAM_GIB").ok().and_then(|v| v.parse().ok()).unwrap_or(28);
+    let cfg = Settings {
+        devices: (0..devices).collect(),
+        split_mode: SplitMode::Experts,
+        vram_bytes: vec![vram_gib << 30; devices],
+        context: 4096,
+        batch: 2048,
+        host_expert_bytes: None,
+        host_memory_bytes: straydog_engine::host::host_memory_bytes(),
+        row_cache_bytes: straydog_engine::rows::DEFAULT_CACHE_BYTES,
+        half_gemm: false,
+    };
+    let id = Id { model: INKLING, provider: UNSLOTH, quant: "UD-Q4_K_XL" };
+    let mut session = place(&root, id, &root.join(".straydog"), &cfg, &|_, _, _| {}).unwrap();
+    let hidden = 2304usize;
+    let base = prompt(&root, "The history of the printing press began");
+    assert!(base.len() >= 7, "prompt too short: {}", base.len());
+
+    // 1) Baseline text-only forward.
+    let logits_base = session.engines.forward(&base).unwrap();
+    assert!(logits_base.iter().all(|v| v.is_finite()));
+
+    // 2) Replace position 3 with two distinct synthetic 2,304-dim image vectors.
+    let mut with_img = base.clone();
+    with_img[3] = IMAGE_TOKEN;
+    let vec_a = Arc::new((0..hidden).map(|i| if i % 2 == 0 { 0.35f32 } else { -0.35f32 }).collect::<Vec<_>>());
+    let vec_b = Arc::new((0..hidden).map(|i| if i % 2 == 0 { -0.35f32 } else { 0.35f32 }).collect::<Vec<_>>());
+
+    session.engines.reset();
+    session.engines.set_images(vec![(3, vec_a.clone())]);
+    let logits_a = session.engines.forward(&with_img).unwrap();
+    assert!(logits_a.iter().all(|v| v.is_finite()));
+
+    session.engines.reset();
+    session.engines.set_images(vec![(3, vec_b)]);
+    let logits_b = session.engines.forward(&with_img).unwrap();
+    assert!(logits_b.iter().all(|v| v.is_finite()));
+
+    let div_a_base = kl(&logits_a, &logits_base);
+    let div_a_b = kl(&logits_a, &logits_b);
+    eprintln!("[set_images] dev={devices} KL(imgA, base)={div_a_base:e} KL(imgA, imgB)={div_a_b:e}");
+    assert!(div_a_base > 1e-3, "image override did not change logits vs text baseline: KL={div_a_base:e}");
+    assert!(div_a_b > 1e-3, "distinct image rows produced nearly identical logits: KL={div_a_b:e}");
+
+    // 3) Multi-chunk prefill: split right before position 3 and verify chunked pass matches single-pass imgA!
+    session.engines.reset();
+    session.engines.set_images(vec![(3, vec_a)]);
+    let _ = session.engines.forward(&with_img[..2]).unwrap();
+    let logits_a_split = session.engines.forward(&with_img[2..]).unwrap();
+    let div_split = kl(&logits_a, &logits_a_split);
+    eprintln!("[set_images split] top=({},{}) KL(single, split)={div_split:e}", top(&logits_a), top(&logits_a_split));
+    assert_eq!(top(&logits_a), top(&logits_a_split), "split-chunk image pass changed top token");
+    assert!(div_split < 1e-2, "split-chunk image pass diverged from single-chunk: KL={div_split:e}");
+
+    // 4) Missing span returns an explicit error before GPU launch.
+    session.engines.reset();
+    session.engines.set_images(Vec::new());
+    let err = session.engines.forward(&with_img).unwrap_err();
+    assert!(err.contains("position 3"), "expected missing-span error for pos 3, got: {err}");
+
+    // 5) Clearing images restores exact text-only baseline (`m.img_count` reset cleanly).
+    session.engines.reset();
+    session.engines.set_images(Vec::new());
+    let logits_after = session.engines.forward(&base).unwrap();
+    let div_after = kl(&logits_base, &logits_after);
+    eprintln!("[set_images clear] KL(base, after)={div_after:e}");
+    assert!(div_after < 1e-6, "text baseline changed after image passes: KL={div_after:e}");
+}

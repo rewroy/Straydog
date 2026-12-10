@@ -30,6 +30,8 @@ pub const MESSAGE_USER: u32 = 200000;
 /// The token that ends a reply (`<|content_model_end_sampling|>`), and the one that ends a message (`<|end_message|>`).
 pub const END_SAMPLING: u32 = 200006;
 pub const END_MESSAGE: u32 = 200010;
+/// Placeholder token (`<|unused_200054|>`) substituted for synthetic image-position ids (`>= IMAGE_TOKEN`) before embedding lookup.
+pub const IMAGE_PLACEHOLDER: u32 = 200054;
 /// Sequence-state checkpoints kept in host memory (root + recent turns), overrideable with `STRAYDOG_CHECKPOINTS` (2..=32).
 pub const CHECKPOINTS: usize = 4;
 /// Default host-memory budget shared by all kept checkpoints (2 GiB), overrideable with `STRAYDOG_CHECKPOINT_GIB` (1..=64).
@@ -162,6 +164,43 @@ pub const FULL_BUFFERS: u64 = 185 * (1 << 30) / 100;
 /// Conservative fixed pass-buffer + SWA-ring + CPU-exchange + alignment reserve at `PARTIAL_BATCH` (partial residency),
 /// excluding per-layer prompt staging (`stage_up + stage_down`) and full-attention K/V.
 pub const PARTIAL_BUFFERS: u64 = 960 << 20;
+/// Upper bound on K/V context reserved before routed experts in partial-residency mode.
+/// Covers long agentic sessions (5K-90K+ tokens) while capping reservation so an explicit 1M context limit does not starve experts.
+pub const PARTIAL_CONTEXT_CAP: usize = 131_072;
+
+/// Reserve VRAM for the requested context K/V (up to [`PARTIAL_CONTEXT_CAP`]) before placing routed experts in partial-residency mode.
+/// Only shrinks context below the target once zero VRAM experts remain (requiring at least `min_context`).
+/// Returns `Some((reserved_context, expert_budget))`, or `None` when even `min_context` with zero VRAM experts does not fit.
+pub fn partial_context_and_expert_budget(
+    total_budget: u64,
+    used_dense: u64,
+    max_stage_bytes: u64,
+    vision_reserve: u64,
+    state_per_pos: u64,
+    requested_context: usize,
+    min_context: usize,
+) -> Option<(usize, u64)> {
+    let fixed = used_dense
+        .saturating_add(PARTIAL_BUFFERS)
+        .saturating_add(max_stage_bytes)
+        .saturating_add(vision_reserve);
+    if total_budget < fixed {
+        return None;
+    }
+    let avail = total_budget - fixed;
+    let target_ctx = requested_context.min(PARTIAL_CONTEXT_CAP);
+    let target_kv = state_per_pos.saturating_mul(target_ctx as u64);
+    if avail >= target_kv {
+        Some((target_ctx, avail - target_kv))
+    } else {
+        let fit_ctx = if state_per_pos > 0 {
+            usize::try_from(avail / state_per_pos).unwrap_or(usize::MAX).min(target_ctx)
+        } else {
+            target_ctx
+        };
+        (fit_ctx >= min_context).then_some((fit_ctx, 0))
+    }
+}
 
 /// The batch for the least VRAM a device has left after its weights.
 pub fn batch_for(left: u64) -> usize {
@@ -403,6 +442,51 @@ pub struct Engines {
     order: Vec<usize>,
     kept: Option<usize>,
     budget: u64,
+    hidden: usize,
+    images: Vec<(usize, std::sync::Arc<Vec<f32>>)>,
+}
+
+/// Inspect a prefill chunk starting at `position` for synthetic image-position tokens (`>= IMAGE_TOKEN`):
+/// returns `Ok(None)` on text-only passes (zero allocation), or `Ok(Some((sanitized_tokens, row_indices, flat_rows)))`
+/// replacing image token ids with [`IMAGE_PLACEHOLDER`] and gathering the corresponding `hidden`-dim rows from `spans`.
+fn gather_pass_images(
+    spans: &[(usize, std::sync::Arc<Vec<f32>>)],
+    hidden: usize,
+    tokens: &[u32],
+    position: usize,
+) -> Result<Option<(Vec<u32>, Vec<u32>, Vec<f32>)>, String> {
+    let image_count = tokens.iter().filter(|&&t| t >= crate::vision::IMAGE_TOKEN).count();
+    if image_count == 0 {
+        return Ok(None);
+    }
+    let mut sanitized = tokens.to_vec();
+    let mut row_indices = Vec::with_capacity(image_count);
+    let mut flat_rows = Vec::with_capacity(image_count * hidden);
+    for (row, tok) in sanitized.iter_mut().enumerate() {
+        if *tok < crate::vision::IMAGE_TOKEN {
+            continue;
+        }
+        *tok = IMAGE_PLACEHOLDER;
+        let abs_pos = position + row;
+        let slice = spans
+            .iter()
+            .find_map(|(first, rows)| {
+                if hidden == 0 || rows.len() % hidden != 0 {
+                    return None;
+                }
+                let len = rows.len() / hidden;
+                if abs_pos >= *first && abs_pos < first + len {
+                    let off = (abs_pos - *first) * hidden;
+                    Some(&rows[off..off + hidden])
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| format!("no Inkling image rows for position {abs_pos}"))?;
+        row_indices.push(row as u32);
+        flat_rows.extend_from_slice(slice);
+    }
+    Ok(Some((sanitized, row_indices, flat_rows)))
 }
 
 impl Engines {
@@ -453,6 +537,29 @@ impl Engines {
         Ok(total)
     }
 
+    /// Stage image row overrides on every GPU part before a prefill pass.
+    fn set_pass_image_rows(&self, row_indices: &[u32], flat_rows: &[f32]) -> Result<(), String> {
+        for (gpu, &engine) in self.gpus.iter().zip(&self.engines) {
+            // SAFETY: live engine on its device; `row_indices` has `count` entries and `flat_rows` has `count * hidden` floats.
+            let status = unsafe {
+                ffi::sd_ink_set_image_rows(gpu.handle(), engine, row_indices.as_ptr(), flat_rows.as_ptr(), row_indices.len() as u64)
+            };
+            if status != 0 {
+                self.clear_pass_image_rows();
+                return Err(straydog_gpu::last_error().to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// Clear any staged image row overrides on every GPU part (error cleanup).
+    fn clear_pass_image_rows(&self) {
+        for (gpu, &engine) in self.gpus.iter().zip(&self.engines) {
+            // SAFETY: live engine on its device; count=0 clears without dereferencing pointers.
+            unsafe { ffi::sd_ink_set_image_rows(gpu.handle(), engine, std::ptr::null(), std::ptr::null(), 0) };
+        }
+    }
+
     /// Held checkpoints ordered oldest-first with the kept root slot last (excluding `exclude`).
     fn eviction_order(&self, exclude: usize) -> Vec<(usize, u64)> {
         let kept = self.kept.filter(|&k| k != exclude);
@@ -488,7 +595,15 @@ impl served::Engines for Engines {
             let out = if index + 1 == chunks { logits.as_mut_ptr() } else { std::ptr::null_mut() };
             let chunk_pos = self.position;
             let decode1_started = (tokens.len() == 1).then(Instant::now);
-            self.pass(chunk, chunk_pos, out)?;
+            if let Some((sanitized, row_indices, flat_rows)) = gather_pass_images(&self.images, self.hidden, chunk, chunk_pos)? {
+                self.set_pass_image_rows(&row_indices, &flat_rows)?;
+                if let Err(error) = self.pass(&sanitized, chunk_pos, out) {
+                    self.clear_pass_image_rows();
+                    return Err(error);
+                }
+            } else {
+                self.pass(chunk, chunk_pos, out)?;
+            }
             if let Some(drafter) = self.drafter.as_mut() {
                 drafter.inject(self.engines[0], chunk_pos, chunk.len())?;
                 if let Some(started) = decode1_started {
@@ -595,6 +710,10 @@ impl served::Engines for Engines {
         Ok(())
     }
 
+    fn set_images(&mut self, spans: Vec<(usize, std::sync::Arc<Vec<f32>>)>) {
+        self.images = spans;
+    }
+
     fn checkpoints(&self) -> usize {
         self.saved.len()
     }
@@ -648,6 +767,7 @@ impl served::Engines for Engines {
             self.position = pos;
             self.last_verify_pos = 0;
             self.last_verify_len = 0;
+            self.verify_started = None;
             return Ok(());
         }
         // Save: free the target slot and any evicted older slots before allocating new host buffers.
@@ -740,10 +860,22 @@ impl served::Engines for Engines {
 /// Open the bundle in `root` (trees from `data_dir`) and place it on the devices of `settings`:
 /// - When every device's budget holds the full model, runs whole in VRAM on one GPU or as tensor-parallel halves on two.
 /// - When a single GPU (or fallback to GPU 0 when multi-GPU budgets cannot hold full copies) cannot fit every routed expert in
-///   VRAM, activates partial residency automatically: keeps all dense weights + looped layers' experts (as many as fit) in VRAM
-///   and evaluates off-device routed experts on the CPU from the memory-mapped shards.
+///   VRAM, activates partial residency automatically: keeps all dense weights, reserves context K/V (up to [`PARTIAL_CONTEXT_CAP`])
+///   before filling remaining VRAM with looped-first routed experts, and evaluates off-device routed experts on the CPU.
 pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, progress: &(dyn Fn(&str, u64, u64) + Sync))
     -> Result<Session<Engines>, String> {
+    place_with_vision_reserve(root, id, data_dir, settings, 0, progress)
+}
+
+/// [`place`] while leaving `vision_reserve` bytes unallocated in GPU 0's VRAM budget for the vision encoder.
+pub fn place_with_vision_reserve(
+    root: &Path,
+    id: bundle::Id,
+    data_dir: &Path,
+    settings: &Settings,
+    vision_reserve: u64,
+    progress: &(dyn Fn(&str, u64, u64) + Sync),
+) -> Result<Session<Engines>, String> {
     let started = Instant::now();
     let pins = bundle::on_demand(id)?;
     // Keep `files` in a Box so its memory-mapped shards stay at fixed addresses for host-side partial-residency pointers;
@@ -836,10 +968,12 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
         } else {
             0
         };
+        let vis_res = if index == 0 { vision_reserve } else { 0 };
         let need = total
             .saturating_add(full_relaid)
             .saturating_add(FULL_BUFFERS)
             .saturating_add(ds_res)
+            .saturating_add(vis_res)
             .saturating_add((header_state_per_pos / parts) * min_context);
         budget >= need
     });
@@ -878,8 +1012,9 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
         // 1) Upload all dense (non-routed) tensors first and measure exact remaining VRAM.
         let (mut buffers, mut tensors) = (Vec::new(), HashMap::new());
         // Estimate total bytes to upload up front so progress stays monotonic across dense + expert phases.
-        let est_expert_room = budget.saturating_sub(dense_bytes.saturating_add(PARTIAL_BUFFERS).saturating_add(max_stage_bytes)
-            .saturating_add(header_state_per_pos * settings.context.min(16_384) as u64)).min(routed_bytes);
+        let est_expert_room = partial_context_and_expert_budget(
+            budget, dense_bytes, max_stage_bytes, vision_reserve, header_state_per_pos, settings.context, min_context as usize,
+        ).map_or(0, |(_, exp_budget)| exp_budget).min(routed_bytes);
         let est_upload_total = (dense_bytes + est_expert_room).max(1);
         for tensor in &header.tensors {
             if is_routed_expert_weight(&tensor.name) {
@@ -905,20 +1040,19 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
         }
 
         let (used_dense, total_budget) = gpu.memory()?;
-        // Reserve context K/V (prefer up to 16K tokens, degrading gracefully to 4K / 1K on tight budgets).
-        let mut reserved_ctx = None;
-        for &cand in &[settings.context.min(16_384), settings.context.min(4_096), settings.context.min(1_024)] {
-            let need = used_dense
-                .saturating_add(PARTIAL_BUFFERS)
-                .saturating_add(max_stage_bytes)
-                .saturating_add(header_state_per_pos * cand as u64);
-            if total_budget >= need {
-                reserved_ctx = Some((cand, total_budget - need));
-                break;
-            }
-        }
-        let Some((_target_ctx, initial_expert_budget)) = reserved_ctx else {
-            let min_need = partial_min_vram(used_dense, max_stage_bytes, header_state_per_pos, min_context);
+        // Reserve requested context K/V (up to PARTIAL_CONTEXT_CAP) and vision encoder budget before placing routed experts;
+        // only shrink context below the target after VRAM experts are reduced to zero.
+        let Some((_target_ctx, initial_expert_budget)) = partial_context_and_expert_budget(
+            total_budget,
+            used_dense,
+            max_stage_bytes,
+            vision_reserve,
+            header_state_per_pos,
+            settings.context,
+            min_context as usize,
+        ) else {
+            let min_need = partial_min_vram(used_dense, max_stage_bytes, header_state_per_pos, min_context)
+                .saturating_add(vision_reserve);
             let error = format!(
                 "Inkling-2-Mini partial residency on GPU {device} needs at least {:.2} GiB VRAM budget, have {:.2} GiB",
                 min_need as f64 / f64::from(1u32 << 30),
@@ -1069,7 +1203,8 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
         for (index, gpu) in gpus.iter().enumerate() {
             let (used, budget) = gpu.memory()?;
             let ds_reserve = if index == 0 && dspark_files.is_some() { dspark::dspark_fixed_bytes(dspark_weights_bytes, BATCH) } else { 0 };
-            least = least.min(budget.saturating_sub(used).saturating_sub(relaid).saturating_sub(ds_reserve));
+            let vis_res = if index == 0 { vision_reserve } else { 0 };
+            least = least.min(budget.saturating_sub(used).saturating_sub(relaid).saturating_sub(ds_reserve).saturating_sub(vis_res));
         }
         batch_for(least)
     };
@@ -1094,6 +1229,7 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
     }
     drop(partial_tables);
     let vocabulary = model.vocab_unpadded as usize;
+    let hidden = model.hidden as usize;
     let (layer_count, expert_count) = (model.layers as usize, model.experts as usize);
     let state_per_position = position_bytes(model, layers);
     let rings = ring_bytes(model, layers, batch);
@@ -1137,6 +1273,8 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
         order: Vec::new(),
         kept: None,
         budget: checkpoint_budget(settings.host_memory_bytes),
+        hidden,
+        images: Vec::new(),
     };
     if parts > 1 {
         // SAFETY: the two live parts on their devices.
@@ -1154,9 +1292,9 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
         if unsafe { ffi::sd_ink_room(gpu.handle(), engine, &mut positions) } != 0 {
             return Err(fail(format!("Inkling-2-Mini's room for context: {}", straydog_gpu::last_error())));
         }
-        if index == 0 && has_dspark {
-            let ds_pos = dspark::dspark_position_bytes();
-            let avail_bytes = positions.saturating_mul(target_per_pos);
+        if index == 0 && (has_dspark || vision_reserve > 0) {
+            let ds_pos = if has_dspark { dspark::dspark_position_bytes() } else { 0 };
+            let avail_bytes = positions.saturating_mul(target_per_pos).saturating_sub(vision_reserve);
             positions = avail_bytes / (target_per_pos + ds_pos);
         }
         room = room.min(positions);
@@ -1329,5 +1467,66 @@ mod tests {
         let mut extra = encoded.clone();
         extra.push(0);
         assert!(InkSnapshot::decode(&extra, 2, true).is_err());
+    }
+
+    #[test]
+    fn gather_pass_images_fast_paths_text_and_maps_spans_across_chunks() {
+        let hidden = 4usize;
+        // Text-only chunk returns Ok(None) with no work.
+        assert!(gather_pass_images(&[], hidden, &[10, 20, 30], 0).unwrap().is_none());
+
+        let img_tok = crate::vision::IMAGE_TOKEN;
+        let span_a = std::sync::Arc::new(vec![
+            1.0, 2.0, 3.0, 4.0, // pos 2
+            5.0, 6.0, 7.0, 8.0, // pos 3
+        ]);
+        let span_b = std::sync::Arc::new(vec![
+            9.0, 10.0, 11.0, 12.0, // pos 6
+        ]);
+        let spans = vec![(2usize, span_a), (6usize, span_b)];
+        // Chunk covering positions 3..8: contains second row of span_a (at row 0) and span_b (at row 3).
+        let chunk = [img_tok + 1, 42, 43, img_tok + 99, 44];
+        let (sanitized, rows, vecs) = gather_pass_images(&spans, hidden, &chunk, 3).unwrap().unwrap();
+        assert_eq!(sanitized, vec![IMAGE_PLACEHOLDER, 42, 43, IMAGE_PLACEHOLDER, 44]);
+        assert_eq!(rows, vec![0, 3]);
+        assert_eq!(vecs, vec![5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
+
+        // Missing image span is refused cleanly before GPU launch.
+        let err = gather_pass_images(&spans, hidden, &[img_tok], 5).unwrap_err();
+        assert!(err.contains("position 5"), "{err}");
+    }
+
+    #[test]
+    fn partial_context_first_reserves_up_to_131k_and_vision_before_experts() {
+        let state_per_pos = 32u64 << 10; // 32 KiB/tok (8 full slots x 8 kv_heads x 128 x FP16 K/V)
+        let dense = 1736u64 << 20;       // UD-Q4_K_XL dense (~1.695 GiB)
+        let max_stage = 1033u64 << 20;   // UD-Q4_K_XL max layer routed (~1.009 GiB)
+        let budget_975 = (975u64 << 30) / 100; // 9.75 GiB (16 GB desktop GPU under auto)
+
+        // 1) Explicit 1M context is capped at 131,072 (4.0 GiB K/V), leaving ~2.1 GiB for experts.
+        let (ctx_131k, exp_131k) = partial_context_and_expert_budget(
+            budget_975, dense, max_stage, 0, state_per_pos, 1 << 20, 1024,
+        ).expect("131K fits on 9.75 GiB");
+        assert_eq!(ctx_131k, PARTIAL_CONTEXT_CAP);
+        assert!(exp_131k > (2000u64 << 20) && exp_131k < (2300u64 << 20), "exp_131k={exp_131k}");
+
+        // 2) Reserving 350 MiB for the vision encoder deducts exactly 350 MiB from expert budget while keeping 131K context.
+        let vis = 350u64 << 20;
+        let (ctx_vis, exp_vis) = partial_context_and_expert_budget(
+            budget_975, dense, max_stage, vis, state_per_pos, 1 << 20, 1024,
+        ).expect("131K + 350 MiB vision fits on 9.75 GiB");
+        assert_eq!(ctx_vis, PARTIAL_CONTEXT_CAP);
+        assert_eq!(exp_131k - exp_vis, vis);
+
+        // 3) Tight 6.0 GiB budget cannot hold 131K even with 0 experts: drops experts to 0 FIRST, then shrinks context smoothly.
+        let budget_6g = 6u64 << 30;
+        let (ctx_tight, exp_tight) = partial_context_and_expert_budget(
+            budget_6g, dense, max_stage, vis, state_per_pos, 1 << 20, 1024,
+        ).expect("tight budget degrades context after 0 experts");
+        assert_eq!(exp_tight, 0);
+        assert!(ctx_tight >= 60_000 && ctx_tight < PARTIAL_CONTEXT_CAP, "ctx_tight={ctx_tight}");
+
+        // 4) Budget smaller than fixed + min_context is rejected.
+        assert!(partial_context_and_expert_budget(3u64 << 30, dense, max_stage, 0, state_per_pos, 1 << 20, 1024).is_none());
     }
 }

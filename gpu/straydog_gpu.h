@@ -1057,6 +1057,8 @@ int sd_ink_rewind(void* handle, void* engine, uint64_t kept);
 /* Enable BF16 target hidden-state capture at up to 4 execution steps (e.g. [5, 23, 41, 48]) for DSpark drafting. */
 int sd_ink_enable_taps(void* handle, void* engine, const uint64_t* target_steps, uint64_t count);
 int sd_ink_reset(void* handle, void* engine);
+/* Stage per-pass image embedding overrides (applied right after embed + embed_norm on the next pass; count=0 clears). */
+int sd_ink_set_image_rows(void* handle, void* engine, const uint32_t* row_indices, const float* rows, uint64_t count);
 /* Sequence-state snapshots (convolution histories + SWA ring rows + full-attention K/V rows) for checkpoints and prefix cache. */
 int sd_ink_snapshot_bytes(void* engine, uint64_t position, uint64_t* bytes);
 int sd_ink_snapshot_check(void* engine, const void* data, uint64_t bytes, uint64_t* out_position);

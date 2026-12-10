@@ -168,6 +168,8 @@ struct InkEngine {
     // (partial residency, a prompt pass: the staging of a layer's chosen experts not on the device, and the pass's tables pointing there)
     uint8_t *stage_up = nullptr, *stage_down = nullptr;
     const uint8_t **pass_up = nullptr, **pass_down = nullptr;
+    // (optional per-pass image row overrides staged in scratch m.order / m.o before ink_pass and cleared right after embed_norm)
+    size_t img_count = 0;
     ~InkEngine() {
         for (auto& e : set_free) if (e) cleanup(hipEventDestroy(e));
         if (sent) cleanup(hipEventDestroy(sent));
@@ -238,6 +240,16 @@ template<int kind>
 __global__ void ink_embed(const uint8_t* table, size_t row_bytes, const uint32_t* tokens, size_t hidden, float* out) {
     const uint8_t* row = table + size_t(tokens[blockIdx.x]) * row_bytes;
     for (size_t c = threadIdx.x; c < hidden; c += blockDim.x) out[size_t(blockIdx.x) * hidden + c] = ink_weight<kind>(row, c);
+}
+// Overwrite selected prefill rows of `x` right after embed + embed_norm with externally encoded image embeddings.
+__global__ void __launch_bounds__(256) ink_scatter_image_rows(
+    const uint32_t* row_indices, const float* image_vecs, size_t count, size_t hidden, float* x) {
+    const size_t i = blockIdx.x;
+    if (i >= count) return;
+    const size_t dst_row = size_t(row_indices[i]);
+    const float* src = image_vecs + i * hidden;
+    float* dst = x + dst_row * hidden;
+    for (size_t c = threadIdx.x; c < hidden; c += blockDim.x) dst[c] = src[c];
 }
 __device__ float ink_block_sum(float value, float* shared) {
     for (unsigned off = 16; off; off >>= 1) value += __shfl_xor(value, off, 32);
@@ -4909,6 +4921,12 @@ inline size_t ink_pass(Device& d, InkEngine& m, size_t rows, size_t position, in
         });
         check(hipGetLastError());
         ink_norm(d, m.x, H, m.embed_norm, m.eps, m.x, H, rows, H);
+        if (m.img_count > 0) {
+            ink_scatter_image_rows<<<unsigned(m.img_count), 256, 0, d.stream>>>(
+                reinterpret_cast<const uint32_t*>(m.order), m.o, m.img_count, H, m.x);
+            check(hipGetLastError());
+            m.img_count = 0;
+        }
     }
     ink_taus<<<ink_blocks(rows), 256, 0, d.stream>>>(m.taus, rows, position, m.at, m.log_floor, m.log_alpha);
     check(hipGetLastError());
@@ -5554,7 +5572,31 @@ int sd_ink_reset(void* handle, void* engine) {
             if (slot.conv) check(hipMemsetAsync(slot.conv, 0, (m.conv - 1) * m.channels * 4, d.stream));
         m.last_verify_rows = 0;
         m.last_tap_rows = 0;
+        m.img_count = 0;
         check(hipStreamSynchronize(d.stream));
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_ink_set_image_rows(void* handle, void* engine, const uint32_t* row_indices, const float* rows, uint64_t count) {
+    using namespace sdgpu;
+    try {
+        Device& d = device(handle);
+        if (!engine) throw std::runtime_error("invalid Inkling set_image_rows engine");
+        auto& m = *static_cast<InkEngine*>(engine);
+        if (count == 0) {
+            m.img_count = 0;
+            return 0;
+        }
+        if (!row_indices || !rows || size_t(count) > m.max_rows)
+            throw std::runtime_error("invalid Inkling set_image_rows arguments");
+        for (size_t i = 0; i < size_t(count); ++i) {
+            if (size_t(row_indices[i]) >= m.max_rows)
+                throw std::runtime_error("Inkling set_image_rows index out of range");
+        }
+        check(hipMemcpyAsync(m.order, row_indices, size_t(count) * sizeof(uint32_t), hipMemcpyHostToDevice, d.stream));
+        check(hipMemcpyAsync(m.o, rows, size_t(count) * m.hidden * sizeof(float), hipMemcpyHostToDevice, d.stream));
+        m.img_count = size_t(count);
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
@@ -5763,6 +5805,7 @@ int sd_ink_snapshot_restore(void* handle, void* engine, uint64_t position, const
         }
         m.last_verify_rows = 0;
         m.last_tap_rows = 0;
+        m.img_count = 0;
         check(hipStreamSynchronize(d.stream));
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }

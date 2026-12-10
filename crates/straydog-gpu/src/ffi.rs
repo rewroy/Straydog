@@ -3498,6 +3498,15 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_ink_set_image_rows(
+        handle: *mut ::std::os::raw::c_void,
+        engine: *mut ::std::os::raw::c_void,
+        row_indices: *const u32,
+        rows: *const f32,
+        count: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_ink_snapshot_bytes(
         engine: *mut ::std::os::raw::c_void,
         position: u64,

@@ -1005,7 +1005,9 @@ int sd_ink_dspark_draft(void* handle, void* drafter, void* target_engine,
         const size_t Q_DIM = H * HD, KV_DIM = KV * HD, V = ds.vocab_unpadded, R = ds.markov_rank;
 
         // 1. Build draft block cur[0..B-1]: slot 0 = rms(embed(anchor_token), token_embd_norm), slots 1..B-1 = mask_embd[0..B-2]
-        upload(d, ds.anchor_tok_dev, &anchor_token, sizeof(uint32_t));
+        // Clamp any synthetic image-position token id (>= vocab_unpadded) to <|unused_200054|> so embedding lookup stays in bounds.
+        const uint32_t safe_anchor = anchor_token < te.vocab_unpadded ? anchor_token : 200054u;
+        upload(d, ds.anchor_tok_dev, &safe_anchor, sizeof(uint32_t));
         const size_t embed_row = ink_row_bytes(te.embed.kind, te.embed.cols);
         ink_by_kind(te.embed.kind, [&](auto kind) {
             ink_embed<decltype(kind)::value><<<1, 256, 0, d.stream>>>(te.embed.data, embed_row, ds.anchor_tok_dev, D, ds.cur);
@@ -1075,7 +1077,7 @@ int sd_ink_dspark_draft(void* handle, void* drafter, void* target_engine,
         const size_t joint_dim = 2 * R + 2 * D;
         for (size_t step = 0; step < n_draft; ++step) {
             ink_dspark_markov_build_joint<<<ink_blocks(joint_dim), 256, 0, d.stream>>>(
-                ds.markov_state, reinterpret_cast<const uint16_t*>(ds.markov_w1.data), ds.draft_tokens, anchor_token,
+                ds.markov_state, reinterpret_cast<const uint16_t*>(ds.markov_w1.data), ds.draft_tokens, safe_anchor,
                 step, V, R, D, ds.cur + (step + 1) * D, frnn_row, ds.markov_joint);
             ink_bf16_gemv_rows(d, ds.joint_proj, ds.markov_joint, joint_dim, ds.markov_proj, 3 * R, 1);
             ink_dspark_markov_gru<<<1, 256, 0, d.stream>>>(ds.markov_proj, ds.joint_proj_bias, R, ds.markov_state, ds.markov_latent);
