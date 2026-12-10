@@ -267,6 +267,9 @@ pub struct Engines {
     engines: Vec<*mut c_void>,
     _weights: Vec<Vec<Buffer>>,
     _layers: Vec<Vec<ffi::sd_ink_layer>>,
+    /// A partial placement's host experts and scales, which the engines read (checked copies).
+    _host_experts: Vec<Vec<u8>>,
+    _host_scales: Vec<Vec<f32>>,
     position: usize,
     vocabulary: usize,
     batch: usize,
@@ -552,6 +555,8 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
     let placing = Instant::now();
     let (mut gpus, mut weights, mut described, mut done) = (Vec::new(), Vec::new(), Vec::new(), 0u64);
     let mut partial_tables: Vec<Vec<*const c_void>> = Vec::new();
+    // (a partial layer's experts and scales as the CPU reads them: copies checked against the files' trees, alive with the engines)
+    let (mut host_experts, mut host_scales): (Vec<Vec<u8>>, Vec<Vec<f32>>) = (Vec::new(), Vec::new());
     let mut placed_expert_bytes = routed_bytes;
     let mut partial_full_layers = meta_layers;
 
@@ -564,7 +569,6 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
 
         // 1) Upload all dense (non-routed) tensors first and measure exact remaining VRAM.
         let (mut buffers, mut tensors) = (Vec::new(), HashMap::new());
-        let mut host_ptrs: HashMap<String, *const c_void> = HashMap::new();
         // Estimate total bytes to upload up front so progress stays monotonic across dense + expert phases.
         let est_expert_room = budget.saturating_sub(dense_bytes.saturating_add(PARTIAL_BUFFERS).saturating_add(max_stage_bytes)
             .saturating_add(header_state_per_pos * settings.context.min(16_384) as u64)).min(routed_bytes);
@@ -572,7 +576,6 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
         for tensor in &header.tensors {
             if is_routed_expert_weight(&tensor.name) {
                 let data = files.tensor(&tensor.name)?;
-                host_ptrs.insert(tensor.name.clone(), data.data.as_ptr() as *const c_void);
                 tensors.insert(tensor.name.clone(), DeviceTensor {
                     pointer: std::ptr::null(),
                     kind: data.kind,
@@ -581,9 +584,6 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
                 continue;
             }
             let data = files.tensor(&tensor.name)?;
-            if tensor.name.ends_with(".ffn_gate_up_exps.scale") || tensor.name.ends_with(".ffn_down_exps.scale") {
-                host_ptrs.insert(tensor.name.clone(), data.data.as_ptr() as *const c_void);
-            }
             let buffer = gpu.upload_bytes(data.data)?;
             tensors.insert(tensor.name.clone(), DeviceTensor {
                 pointer: buffer.base() as *const c_void,
@@ -689,7 +689,9 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
                 for (slot, &e) in chosen[il].iter().enumerate() {
                     table[e] = base.wrapping_add(slot * per_expert) as *const c_void;
                 }
-                let host_ptr = host_ptrs.get(&name).copied().unwrap_or(std::ptr::null());
+                let copy = files.tensor_copy(&name)?;
+                let host_ptr = copy.as_ptr() as *const c_void;
+                host_experts.push(copy);
                 partial_tables.push(table);
                 let ptr = partial_tables.last().unwrap().as_ptr();
                 if is_up {
@@ -700,8 +702,19 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
                     layer.down_experts = ptr;
                 }
             }
-            layer.gate_up_scale_host = host_ptrs.get(&t("ffn_gate_up_exps.scale")).copied().unwrap_or(std::ptr::null()) as *const f32;
-            layer.down_scale_host = host_ptrs.get(&t("ffn_down_exps.scale")).copied().unwrap_or(std::ptr::null()) as *const f32;
+            // (a scale tensor, F32, copied into floats: its pointer aligned as the CPU reads it)
+            let mut scales = |name: String| -> Result<*const f32, String> {
+                if !header.tensors.iter().any(|ti| ti.name == name) {
+                    return Ok(std::ptr::null());
+                }
+                let bytes = files.tensor_copy(&name)?;
+                let floats: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+                let pointer = floats.as_ptr();
+                host_scales.push(floats);
+                Ok(pointer)
+            };
+            layer.gate_up_scale_host = scales(t("ffn_gate_up_exps.scale"))?;
+            layer.down_scale_host = scales(t("ffn_down_exps.scale"))?;
         }
         model.layer = layers.as_ptr();
         gpus.push(gpu);
@@ -797,6 +810,8 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
         engines: made,
         _weights: weights,
         _layers: described.into_iter().map(|(_, layers)| layers).collect(),
+        _host_experts: host_experts,
+        _host_scales: host_scales,
         position: 0,
         vocabulary,
         batch,

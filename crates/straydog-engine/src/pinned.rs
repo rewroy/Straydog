@@ -222,6 +222,19 @@ impl Pinned {
         self.tensors.iter().map(|(name, (_, info))| (name.as_str(), info.bytes))
     }
 
+    /// A tensor's bytes copied out of its mapping, the copy itself checked against its file's tree (a file no release pins: copied as
+    /// it is): for bytes the host keeps reading after the load, which the page cache may drop and read again unchecked.
+    pub fn tensor_copy(&self, name: &str) -> Result<Vec<u8>, String> {
+        let (file, info) = self.tensors.get(name).ok_or_else(|| format!("tensor {name} is missing"))?;
+        let map = &self.maps[*file];
+        if self.verifiers[*file].checks() {
+            crate::verity::read_verified(map, &self.verifiers[*file], info.offset, info.bytes)
+                .map_err(|error| format!("{name}: Straydog model bytes do not verify: {error}"))
+        } else {
+            Ok(map[info.offset as usize..(info.offset + info.bytes) as usize].to_vec())
+        }
+    }
+
     /// Refuse a new generation if a file has changed since it was opened.
     pub fn check_unchanged(&self) -> Result<(), String> {
         // (a file no release pins is not watched: a file changed under a running server is the user's doing)
