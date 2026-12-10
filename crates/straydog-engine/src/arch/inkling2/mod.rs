@@ -557,6 +557,8 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
     let mut partial_tables: Vec<Vec<*const c_void>> = Vec::new();
     // (a partial layer's experts and scales as the CPU reads them: copies checked against the files' trees, alive with the engines)
     let (mut host_experts, mut host_scales): (Vec<Vec<u8>>, Vec<Vec<f32>>) = (Vec::new(), Vec::new());
+    // (a partial layer's checked copies made where its chosen experts were packed, until the host takes them)
+    let mut host_copied: HashMap<String, Vec<u8>> = HashMap::new();
     let mut placed_expert_bytes = routed_bytes;
     let mut partial_full_layers = meta_layers;
 
@@ -575,11 +577,12 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
         let est_upload_total = (dense_bytes + est_expert_room).max(1);
         for tensor in &header.tensors {
             if is_routed_expert_weight(&tensor.name) {
-                let data = files.tensor(&tensor.name)?;
+                // (its type and shape only: its bytes are checked once, where they are uploaded or copied for the host)
+                let (kind, dims) = files.tensor_shape(&tensor.name)?;
                 tensors.insert(tensor.name.clone(), DeviceTensor {
                     pointer: std::ptr::null(),
-                    kind: data.kind,
-                    dims: data.dims.iter().map(|&d| d as u64).collect(),
+                    kind,
+                    dims: dims.iter().map(|&d| d as u64).collect(),
                 });
                 continue;
             }
@@ -648,15 +651,17 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
             if chosen[il].is_empty() {
                 continue;
             }
-            let data = files.tensor(&tensor.name)?;
             let buffer = if chosen[il].len() == meta_experts {
-                gpu.upload_bytes(data.data)?
+                gpu.upload_bytes(files.tensor(&tensor.name)?.data)?
             } else {
-                let per_expert = data.data.len() / meta_experts;
+                // (a partial layer: its checked copy for the host first, the chosen experts packed from it)
+                let copy = files.tensor_copy(&tensor.name)?;
+                let per_expert = copy.len() / meta_experts;
                 let mut packed = Vec::with_capacity(chosen[il].len() * per_expert);
                 for &e in &chosen[il] {
-                    packed.extend_from_slice(&data.data[e * per_expert..(e + 1) * per_expert]);
+                    packed.extend_from_slice(&copy[e * per_expert..(e + 1) * per_expert]);
                 }
+                host_copied.insert(tensor.name.clone(), copy);
                 gpu.upload_bytes(&packed)?
             };
             let uploaded_len = if chosen[il].len() == meta_experts {
@@ -689,7 +694,10 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
                 for (slot, &e) in chosen[il].iter().enumerate() {
                     table[e] = base.wrapping_add(slot * per_expert) as *const c_void;
                 }
-                let copy = files.tensor_copy(&name)?;
+                let copy = match host_copied.remove(&name) {
+                    Some(copy) => copy,
+                    None => files.tensor_copy(&name)?,
+                };
                 let host_ptr = copy.as_ptr() as *const c_void;
                 host_experts.push(copy);
                 partial_tables.push(table);

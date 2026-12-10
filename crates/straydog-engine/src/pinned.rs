@@ -222,17 +222,39 @@ impl Pinned {
         self.tensors.iter().map(|(name, (_, info))| (name.as_str(), info.bytes))
     }
 
+    /// A tensor's type and dimensions from the header, its bytes neither read nor checked.
+    pub fn tensor_shape(&self, name: &str) -> Result<(u32, Vec<usize>), String> {
+        let (_, info) = self.tensors.get(name).ok_or_else(|| format!("tensor {name} is missing"))?;
+        Ok((info.quant_type, info.dimensions.iter().map(|&d| d as usize).collect()))
+    }
+
     /// A tensor's bytes copied out of its mapping, the copy itself checked against its file's tree (a file no release pins: copied as
-    /// it is): for bytes the host keeps reading after the load, which the page cache may drop and read again unchecked.
+    /// it is): for bytes the host keeps reading after the load, which the page cache may drop and read again unchecked. The copy and
+    /// the check run on `THREADS` threads, as the load's checks do.
     pub fn tensor_copy(&self, name: &str) -> Result<Vec<u8>, String> {
         let (file, info) = self.tensors.get(name).ok_or_else(|| format!("tensor {name} is missing"))?;
         let map = &self.maps[*file];
-        if self.verifiers[*file].checks() {
-            crate::verity::read_verified(map, &self.verifiers[*file], info.offset, info.bytes)
-                .map_err(|error| format!("{name}: Straydog model bytes do not verify: {error}"))
-        } else {
-            Ok(map[info.offset as usize..(info.offset + info.bytes) as usize].to_vec())
+        let verifier = &self.verifiers[*file];
+        if !verifier.checks() {
+            return Ok(map[info.offset as usize..(info.offset + info.bytes) as usize].to_vec());
         }
+        // (the whole blocks around the tensor, copied in pieces, then the copy's own bytes checked)
+        let (start, end) = crate::verity::covering_blocks(map.len() as u64, info.offset, info.bytes)
+            .ok_or_else(|| format!("tensor {name} reaches past its file"))?;
+        let mut blocks = vec![0u8; (end - start) as usize];
+        let piece = blocks.len().div_ceil(THREADS).next_multiple_of(BLOCK).max(BLOCK);
+        let source = &map[start as usize..end as usize];
+        std::thread::scope(|scope| {
+            for (to, from) in blocks.chunks_mut(piece).zip(source.chunks(piece)) {
+                scope.spawn(move || to.copy_from_slice(from));
+            }
+        });
+        crate::verity::verify_copy_at(&blocks, start, verifier, info.offset, info.bytes, THREADS, crate::host::Priority::Normal)
+            .map_err(|error| format!("{name}: Straydog model bytes do not verify: {error}"))?;
+        let from = (info.offset - start) as usize;
+        blocks.drain(..from);
+        blocks.truncate(info.bytes as usize);
+        Ok(blocks)
     }
 
     /// Refuse a new generation if a file has changed since it was opened.
