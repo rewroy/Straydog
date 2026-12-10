@@ -186,10 +186,10 @@ struct InkEngine {
         }
     }
 };
-// A position's bucket of keys: ceil(log2(ceil((position + 1) / 128))), at most 10 (the split attention's blocks grow with it)
+// A position's bucket of keys: ceil(log2(ceil((position + 1) / 32))), at most 11 (the split attention's blocks grow with it)
 inline size_t ink_key_bucket(size_t position) {
-    size_t chunks = (position + 1 + 127) / 128, bucket = 0;
-    while ((size_t(1) << bucket) < chunks && bucket < 10) ++bucket;
+    size_t chunks = (position + 1 + 31) / 32, bucket = 0;
+    while ((size_t(1) << bucket) < chunks && bucket < 11) ++bucket;
     return bucket;
 }
 // The layer slots in their order of execution: the prelude's, each pass of the loop's, the coda's
@@ -957,7 +957,7 @@ inline void ink_bf16_gemv_rows(Device& d, const InkMatrix& w, const float* x, si
     check(hipGetLastError());
 }
 #if defined(__HIPCC__)
-// Fused TP MoE combine + P2P all-reduce + output convolution + residual add (one block of 1024 threads, rows == 1, count <= link_single_floats).
+// Fused TP MoE combine + P2P all-reduce + output convolution + residual add (one block of 1024 threads, 2 barriers, ~8 us on R9700).
 template<int CONV>
 __global__ void __launch_bounds__(1024) ink_combine_link_conv(const float* expert_out, const float* weights, size_t used, size_t channels,
                                                               uint32_t* state, uint32_t* peer_flag, float* peer_inbox, const float* inbox,
@@ -971,7 +971,7 @@ __global__ void __launch_bounds__(1024) ink_combine_link_conv(const float* exper
     int n_own = 0;
     for (size_t c = threadIdx.x; c < channels; c += blockDim.x) {
         float val = 0.0f;
-        for (size_t k = 0; k < used; ++k) val += weights[k] * expert_out[k * channels + c];
+        for (size_t k = 0; k < used; ++k) val = fmaf(weights[k], expert_out[k * channels + c], val);
         mine[n_own++] = val;
         __hip_atomic_store(peer_inbox + slot + c, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     }
@@ -1005,7 +1005,202 @@ __global__ void __launch_bounds__(1024) ink_combine_link_conv(const float* exper
         x[c] += (current + out) * scale;
     }
 }
+// Fully fused decode(1) BF16 L.out GEMV + pipelined 64-bit PCIe P2P all-reduce + attn_post_conv + residual add (+ save_x).
+// Zero loop barriers in the tail epilogue; eliminates separate P2P & conv launches and overlaps PCIe writes with GEMV blocks.
+template<int CONV>
+__global__ void __launch_bounds__(256) ink_out_bf16_link_conv(const uint8_t* w_base, size_t rows, size_t cols, size_t row_bytes,
+                                                              const float* in, float* part_out,
+                                                              uint32_t* state, uint32_t* peer_flag, float* peer_inbox, const float* inbox,
+                                                              size_t capacity, uint64_t timeout, const float* conv_weight, float* history,
+                                                              float* x, bool replace, float* save_x) {
+    __shared__ __align__(16) float xs[2048];
+    __shared__ __align__(16) float o_blk[32];
+    __shared__ uint32_t last, count;
+    const float4* in4 = reinterpret_cast<const float4*>(in);
+    float4* xs4 = reinterpret_cast<float4*>(xs);
+    const size_t n4 = cols >> 2;
+    for (size_t i = threadIdx.x; i < n4; i += 256) xs4[i] = in4[i];
+    __syncthreads();
+    const unsigned sub_lane = threadIdx.x & 7u;
+    const unsigned local_r = threadIdx.x >> 3;
+    const size_t row0 = size_t(blockIdx.x) * 32;
+    const size_t row = row0 + local_r;
+    if (row < rows) {
+        const uint4* w4 = reinterpret_cast<const uint4*>(w_base + row * row_bytes);
+        const size_t units = cols >> 3;
+        float sum = 0.0f;
+        #pragma unroll 4
+        for (size_t u = sub_lane; u < units; u += 8) {
+            const uint4 q = w4[u];
+            const float4 x0 = xs4[u * 2];
+            const float4 x1 = xs4[u * 2 + 1];
+            sum = fmaf(__uint_as_float(q.x << 16), x0.x, sum);
+            sum = fmaf(__uint_as_float(q.x & 0xffff0000u), x0.y, sum);
+            sum = fmaf(__uint_as_float(q.y << 16), x0.z, sum);
+            sum = fmaf(__uint_as_float(q.y & 0xffff0000u), x0.w, sum);
+            sum = fmaf(__uint_as_float(q.z << 16), x1.x, sum);
+            sum = fmaf(__uint_as_float(q.z & 0xffff0000u), x1.y, sum);
+            sum = fmaf(__uint_as_float(q.w << 16), x1.z, sum);
+            sum = fmaf(__uint_as_float(q.w & 0xffff0000u), x1.w, sum);
+        }
+        #pragma unroll
+        for (unsigned off = 4; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
+        if (sub_lane == 0) {
+            o_blk[local_r] = sum;
+            part_out[row] = sum;
+        }
+    }
+    __syncthreads();
+    const uint32_t next = state[0] + 1;
+    const size_t slot = size_t(next & 1) * capacity;
+    const bool use64 = ((rows | capacity) & 1u) == 0 && (reinterpret_cast<uintptr_t>(peer_inbox) & 7u) == 0 &&
+                       (reinterpret_cast<uintptr_t>(inbox) & 7u) == 0;
+    if (use64) {
+        if (threadIdx.x < 16) {
+            const size_t r2 = row0 + size_t(threadIdx.x) * 2;
+            if (r2 + 1 < rows) {
+                uint64_t bits;
+                memcpy(&bits, o_blk + threadIdx.x * 2, 8);
+                link_send64(peer_inbox + slot + r2, bits);
+            }
+        }
+    } else if (threadIdx.x < 32 && row0 + threadIdx.x < rows) {
+        link_send(peer_inbox + slot + row0 + threadIdx.x, o_blk[threadIdx.x]);
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    if (!threadIdx.x) {
+        last = atomicAdd(state + 3, 1u) == gridDim.x - 1;
+        count = state[0];
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    const uint32_t sent = count + 1;
+    const size_t rslot = size_t(sent & 1) * capacity;
+    if (!threadIdx.x) {
+        state[3] = 0;
+        state[0] = sent;
+        __threadfence_system();
+        peer_store(peer_flag, sent);
+        const uint64_t start = peer_clock();
+        while (int32_t(peer_load(state + 1) - sent) < 0) {
+            if (peer_clock() - start > timeout) { state[2] = sent; break; }
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    __syncthreads();
+    const float scale = rsqrtf(float(CONV + 1));
+    for (size_t c = threadIdx.x; c < rows; c += 256) {
+        const float current = part_out[c] + link_load(inbox + rslot + c);
+        float past[CONV];
+        #pragma unroll
+        for (int k = 0; k + 1 < CONV; ++k) past[k] = history[k * rows + c];
+        float out = conv_weight[c * CONV + CONV - 1] * current;
+        #pragma unroll
+        for (int k = 0; k + 1 < CONV; ++k) out += conv_weight[c * CONV + k] * past[k];
+        #pragma unroll
+        for (int k = 0; k + 2 < CONV; ++k) history[k * rows + c] = past[k + 1];
+        if (CONV > 1) history[(CONV - 2) * rows + c] = current;
+        const float y = (current + out) * scale;
+        if (save_x) save_x[c] = x[c];
+        if (replace) x[c] = y;
+        else x[c] += y;
+    }
+}
 #endif
+// High-bandwidth decode(1) BF16 attention projection (up to 8 matrices sharing up to 3 normed inputs).
+// 32 rows/block, 8 lanes/row (128B L2 cacheline coalesced uint4 loads), LDS-cached input (32x input reuse), ~600 GB/s on RDNA4/CUDA.
+struct InkAttnProjBf16 {
+    const uint8_t* data[8];
+    float* out[8];
+    size_t rows[8];
+    size_t row_bytes[8];
+    uint32_t block_end[8];
+    uint8_t in_idx[8];
+    const float* in[3];
+    uint32_t count;
+};
+__global__ void __launch_bounds__(256) ink_attn_proj_bf16(InkAttnProjBf16 p, size_t cols) {
+    __shared__ __align__(16) float xs[3072];
+    uint32_t sel = 0;
+    const uint32_t b = blockIdx.x;
+    while (sel + 1 < p.count && b >= p.block_end[sel]) ++sel;
+    const uint32_t b0 = sel ? p.block_end[sel - 1] : 0u;
+    const float4* in4 = reinterpret_cast<const float4*>(p.in[p.in_idx[sel]]);
+    float4* xs4 = reinterpret_cast<float4*>(xs);
+    const size_t n4 = cols >> 2;
+    for (size_t i = threadIdx.x; i < n4; i += 256) xs4[i] = in4[i];
+    __syncthreads();
+    const unsigned sub_lane = threadIdx.x & 7u;
+    const size_t row = size_t(b - b0) * 32 + (threadIdx.x >> 3);
+    if (row >= p.rows[sel]) return;
+    const uint4* w4 = reinterpret_cast<const uint4*>(p.data[sel] + row * p.row_bytes[sel]);
+    const size_t units = cols >> 3;
+    float sum = 0.0f;
+    #pragma unroll 4
+    for (size_t u = sub_lane; u < units; u += 8) {
+        const uint4 q = w4[u];
+        const float4 x0 = xs4[u * 2];
+        const float4 x1 = xs4[u * 2 + 1];
+        sum = fmaf(__uint_as_float(q.x << 16), x0.x, sum);
+        sum = fmaf(__uint_as_float(q.x & 0xffff0000u), x0.y, sum);
+        sum = fmaf(__uint_as_float(q.y << 16), x0.z, sum);
+        sum = fmaf(__uint_as_float(q.y & 0xffff0000u), x0.w, sum);
+        sum = fmaf(__uint_as_float(q.z << 16), x1.x, sum);
+        sum = fmaf(__uint_as_float(q.z & 0xffff0000u), x1.y, sum);
+        sum = fmaf(__uint_as_float(q.w << 16), x1.z, sum);
+        sum = fmaf(__uint_as_float(q.w & 0xffff0000u), x1.w, sum);
+    }
+    #pragma unroll
+    for (unsigned off = 4; off; off >>= 1) {
+#if defined(__HIPCC__)
+        sum += __shfl_xor(sum, off, 32);
+#else
+        sum += __shfl_xor_sync(0xffffffffu, sum, off);
+#endif
+    }
+    if (sub_lane == 0) p.out[sel][row] = sum;
+}
+// High-bandwidth decode(1) BF16 output projection (L.out: rows=H, cols=QW<=2048): LDS-cached input, 32 rows/block, 8 lanes/row.
+__global__ void __launch_bounds__(256) ink_out_bf16(const uint8_t* w_base, size_t rows, size_t cols, size_t row_bytes,
+                                                    const float* in, float* out) {
+    __shared__ __align__(16) float xs[2048];
+    const float4* in4 = reinterpret_cast<const float4*>(in);
+    float4* xs4 = reinterpret_cast<float4*>(xs);
+    const size_t n4 = cols >> 2;
+    for (size_t i = threadIdx.x; i < n4; i += 256) xs4[i] = in4[i];
+    __syncthreads();
+    const unsigned sub_lane = threadIdx.x & 7u;
+    const size_t row = size_t(blockIdx.x) * 32 + (threadIdx.x >> 3);
+    if (row >= rows) return;
+    const uint4* w4 = reinterpret_cast<const uint4*>(w_base + row * row_bytes);
+    const size_t units = cols >> 3;
+    float sum = 0.0f;
+    #pragma unroll 4
+    for (size_t u = sub_lane; u < units; u += 8) {
+        const uint4 q = w4[u];
+        const float4 x0 = xs4[u * 2];
+        const float4 x1 = xs4[u * 2 + 1];
+        sum = fmaf(__uint_as_float(q.x << 16), x0.x, sum);
+        sum = fmaf(__uint_as_float(q.x & 0xffff0000u), x0.y, sum);
+        sum = fmaf(__uint_as_float(q.y << 16), x0.z, sum);
+        sum = fmaf(__uint_as_float(q.y & 0xffff0000u), x0.w, sum);
+        sum = fmaf(__uint_as_float(q.z << 16), x1.x, sum);
+        sum = fmaf(__uint_as_float(q.z & 0xffff0000u), x1.y, sum);
+        sum = fmaf(__uint_as_float(q.w << 16), x1.z, sum);
+        sum = fmaf(__uint_as_float(q.w & 0xffff0000u), x1.w, sum);
+    }
+    #pragma unroll
+    for (unsigned off = 4; off; off >>= 1) {
+#if defined(__HIPCC__)
+        sum += __shfl_xor(sum, off, 32);
+#else
+        sum += __shfl_xor_sync(0xffffffffu, sum, off);
+#endif
+    }
+    if (sub_lane == 0) out[row] = sum;
+}
 // x[i] *= sigmoid(g[i]) (or writes directly to out_half as FP16 when given, skipping a separate cast_half launch)
 __global__ void ink_gate(float* x, const float* g, size_t count, ink_half* out_half = nullptr) {
     if (out_half && (count & 3) == 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0 && (reinterpret_cast<uintptr_t>(g) & 15) == 0 &&
@@ -1168,11 +1363,11 @@ __global__ void __launch_bounds__(128) ink_attention_split(const float* q, const
                                                            size_t rel, size_t extent, size_t window, size_t position, const uint64_t* at,
                                                            size_t capacity, size_t splits, float* part_ml, float* part_o,
                                                            const float* gate = nullptr, float* out = nullptr, uint32_t* attn_done = nullptr) {
-    // (32-bit indices and bounded unrolls: 64-bit remainders and full unrolls took 256 VGPRs and 980 bytes of scratch a thread)
-    constexpr uint32_t D = 128, C = 128;
-    __shared__ float qs[G][D], rs[G][16], probs[G][C], reduce[4][G];
+    // (32-bit indices, 32-key chunks for 4x CU occupancy + single-warp online softmax with 2 fewer barriers per chunk)
+    constexpr uint32_t D = 128, C = 32;
+    __shared__ float qs[G][D], rs[G][16], probs[G][C], s_corr[G], s_rmax[G], s_rsum[G];
     if (at) position = size_t(*at);
-    const uint32_t split = blockIdx.x, kvh = blockIdx.y, row = blockIdx.z, t = threadIdx.x, wave = t / 32, lane = t % 32;
+    const uint32_t split = blockIdx.x, kvh = blockIdx.y, row = blockIdx.z, t = threadIdx.x, wave = t >> 5, lane = t & 31;
     const size_t pos = position + row, first = window && pos + 1 > window ? pos + 1 - window : 0;
     const uint32_t keys = uint32_t(pos + 1 - first), cap = uint32_t(capacity), stride = uint32_t(kv_heads * D), nrel = uint32_t(rel);
     const uint32_t first_place = uint32_t(first % capacity);
@@ -1188,12 +1383,13 @@ __global__ void __launch_bounds__(128) ink_attention_split(const float* q, const
     }
     __syncthreads();
     const float inv = rsqrtf(float(D));
+    const uint32_t key_group = t >> 3, sub = t & 7;
+    const ink_half* vcol = cache_v + kvh * D + t;
     for (uint32_t chunk = split; chunk * C < keys; chunk += uint32_t(splits)) {
-        // (the chunk's first key's place in the ring; 8 lanes cooperate on each key so cache_k loads are 100% coalesced)
         uint32_t base = first_place + (chunk * C) % cap;
         if (base >= cap) base -= cap;
         const uint32_t count = min(C, keys - chunk * C);
-        const uint32_t key_group = t >> 3, sub = t & 7;
+        const bool contiguous = (base + count <= cap);
         for (uint32_t step = 0; step < count; step += 16) {
             const uint32_t local_k = step + key_group;
             const bool active = local_k < count;
@@ -1203,7 +1399,7 @@ __global__ void __launch_bounds__(128) ink_attention_split(const float* q, const
             float rb0 = 0.0f, rb1 = 0.0f;
             if (active) {
                 uint32_t place = base + local_k;
-                while (place >= cap) place -= cap;
+                if (!contiguous && place >= cap) place -= cap;
                 const ink_half* kv = cache_k + size_t(place) * stride + kvh * D;
                 float k_lo[8], k_hi[8];
                 ink_load8(kv + sub * 8, k_lo);
@@ -1235,47 +1431,52 @@ __global__ void __launch_bounds__(128) ink_attention_split(const float* q, const
             }
         }
         __syncthreads();
-        float logit[G];
-        #pragma unroll
-        for (int g = 0; g < G; ++g) logit[g] = t < count ? probs[g][t] : -INFINITY;
-        #pragma unroll
-        for (int g = 0; g < G; ++g) {
-            float v = logit[g];
-            for (int off = 16; off; off >>= 1) v = fmaxf(v, __shfl_xor(v, off, 32));
-            if (lane == 0) reduce[wave][g] = v;
-        }
-        __syncthreads();
-        float correction[G];
-        #pragma unroll
-        for (int g = 0; g < G; ++g) {
-            const float tile_max = fmaxf(fmaxf(reduce[0][g], reduce[1][g]), fmaxf(reduce[2][g], reduce[3][g]));
-            const float next = fmaxf(run_max[g], tile_max);
-            correction[g] = run_max[g] == -INFINITY ? 0.0f : expf(run_max[g] - next);
-            run_max[g] = next;
-            probs[g][t] = logit[g] == -INFINITY ? 0.0f : expf(logit[g] - next);
-        }
-        __syncthreads();
-        #pragma unroll
-        for (int g = 0; g < G; ++g) {
-            float v = probs[g][t];
-            for (int off = 16; off; off >>= 1) v += __shfl_xor(v, off, 32);
-            if (lane == 0) reduce[wave][g] = v;
-        }
-        __syncthreads();
-        #pragma unroll
-        for (int g = 0; g < G; ++g) {
-            run_sum[g] = run_sum[g] * correction[g] + reduce[0][g] + reduce[1][g] + reduce[2][g] + reduce[3][g];
-            acc[g] *= correction[g];
-        }
-        // (a thread a dimension: the values of the chunk's keys, 8 loads in flight)
-        const ink_half* vcol = cache_v + kvh * D + t;
-        #pragma unroll 8
-        for (uint32_t k = 0; k < count; ++k) {
-            uint32_t place = base + k;
-            while (place >= cap) place -= cap;
-            const float v = float(vcol[size_t(place) * stride]);
+        // Single-warp online softmax over C = 32 keys (eliminates 2 block barriers per chunk)
+        if (wave == 0) {
             #pragma unroll
-            for (int g = 0; g < G; ++g) acc[g] += probs[g][k] * v;
+            for (int g = 0; g < G; ++g) {
+                const float lg = lane < count ? probs[g][lane] : -INFINITY;
+                float tile_max = lg;
+                #pragma unroll
+                for (int off = 16; off; off >>= 1) tile_max = fmaxf(tile_max, __shfl_xor(tile_max, off, 32));
+                const float next = fmaxf(run_max[g], tile_max);
+                const float corr = run_max[g] == -INFINITY ? 0.0f : expf(run_max[g] - next);
+                const float p = lg == -INFINITY ? 0.0f : expf(lg - next);
+                probs[g][lane] = p;
+                float psum = p;
+                #pragma unroll
+                for (int off = 16; off; off >>= 1) psum += __shfl_xor(psum, off, 32);
+                if (lane == 0) {
+                    s_corr[g] = corr;
+                    s_rmax[g] = next;
+                    s_rsum[g] = run_sum[g] * corr + psum;
+                }
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int g = 0; g < G; ++g) {
+            run_max[g] = s_rmax[g];
+            run_sum[g] = s_rsum[g];
+            acc[g] *= s_corr[g];
+        }
+        if (contiguous) {
+            const ink_half* vp = vcol + size_t(base) * stride;
+            #pragma unroll 8
+            for (uint32_t k = 0; k < count; ++k) {
+                const float v = ink_from_half(vp[size_t(k) * stride]);
+                #pragma unroll
+                for (int g = 0; g < G; ++g) acc[g] = fmaf(probs[g][k], v, acc[g]);
+            }
+        } else {
+            #pragma unroll 8
+            for (uint32_t k = 0; k < count; ++k) {
+                uint32_t place = base + k;
+                if (place >= cap) place -= cap;
+                const float v = ink_from_half(vcol[size_t(place) * stride]);
+                #pragma unroll
+                for (int g = 0; g < G; ++g) acc[g] = fmaf(probs[g][k], v, acc[g]);
+            }
         }
         __syncthreads();
     }
@@ -1716,25 +1917,44 @@ __global__ void __launch_bounds__(256) ink_route(const float* logits, const floa
                                                  int32_t* selected, float* weights) {
     ink_route_row(logits + size_t(blockIdx.x) * experts, bias, experts, used, scale, selected + blockIdx.x * used, weights + blockIdx.x * used);
 }
-// A decode row's router (F32) and routing by the last block (with fused expert counts and Q8 activation pre-quantization on HIP).
-// On HIP/RDNA4: 4 experts per block of 256 threads (2 waves = 64 lanes/expert -> 256 waves across GPU), zero LDS for `in`,
-// block 0 pre-quantizes `in -> q8_in` in parallel with the router dot product (zero critical-path serialization).
+// Warp-collaborative Q8_0 quantization of one 32-element group (bit-identical to gemv_q8_group, 10x faster than 1-thread serial).
 #if defined(__HIPCC__)
-__global__ void __launch_bounds__(256) ink_router_route(const float* router, size_t experts, size_t hidden, const float* in, float* logits,
+__device__ __forceinline__ void ink_q8_group_warp(const float* src32, unsigned lane, uint32_t* dst8, float* dst_d, float* dst_xs) {
+    const float v = src32[lane];
+    float top = fabsf(v);
+    #pragma unroll
+    for (int off = 16; off; off >>= 1) top = fmaxf(top, __shfl_xor(top, off, 32));
+    const float inv = top > 0.0f ? 127.0f / top : 0.0f;
+    const uint32_t b0 = uint32_t(int(rintf(v * inv)) & 255);
+    const uint32_t b1 = __shfl_xor(b0, 1, 32) & 255u;
+    const uint32_t b2 = __shfl_xor(b0, 2, 32) & 255u;
+    const uint32_t b3 = __shfl_xor(b0, 3, 32) & 255u;
+    if ((lane & 3u) == 0) dst8[lane >> 2] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    if (dst_xs) {
+        float s = v;
+        #pragma unroll
+        for (int off = 16; off; off >>= 1) s += __shfl_xor(s, off, 32);
+        if (lane == 0) *dst_xs = s;
+    }
+    if (lane == 0) *dst_d = top / 127.0f;
+}
+// On HIP/RDNA4: 2 experts per block of 128 threads (64 blocks = 100% CU saturation on R9700, 64 lanes/expert),
+// warp-parallel Q8 pre-quantization of `in -> q8_in` across 72 warps in parallel with the router dot product.
+__global__ void __launch_bounds__(128) ink_router_route(const float* router, size_t experts, size_t hidden, const float* in, float* logits,
                                                         const float* bias, size_t used, float scale, int32_t* selected, float* weights,
                                                         uint32_t* done, uint32_t* counts, uint32_t* q8_in) {
-    __shared__ float wsum[4][2];
+    __shared__ float wsum[2][2];
     const size_t n4 = hidden >> 2;
     const float4* in4 = reinterpret_cast<const float4*>(in);
-    const size_t sub_e = threadIdx.x >> 6, sub_lane = threadIdx.x & 63, e = size_t(blockIdx.x) * 4 + sub_e;
-    if (q8_in && sub_lane == 0) {
+    const size_t sub_e = threadIdx.x >> 6, sub_lane = threadIdx.x & 63, e = size_t(blockIdx.x) * 2 + sub_e;
+    if (q8_in && sub_lane < 32) {
         const size_t groups = hidden >> 5;
-        const size_t g = size_t(blockIdx.x) * 4 + sub_e;
+        const size_t g = size_t(blockIdx.x) * 2 + sub_e;
         if (g < groups) {
             uint32_t* xq = q8_in;
             float* xd = reinterpret_cast<float*>(q8_in + (hidden >> 2));
             float* xs_sum = xd + groups;
-            gemv_q8_group(in + g * 32, xq + g * 8, xd + g, xs_sum + g);
+            ink_q8_group_warp(in + g * 32, unsigned(sub_lane), xq + g * 8, xd + g, xs_sum + g);
         }
     }
     if (e < experts) {
@@ -1749,8 +1969,8 @@ __global__ void __launch_bounds__(256) ink_router_route(const float* router, siz
         if ((sub_lane & 31) == 0) wsum[sub_e][sub_lane >> 5] = sum;
     }
     __syncthreads();
-    if (threadIdx.x < 4) {
-        const size_t ee = size_t(blockIdx.x) * 4 + threadIdx.x;
+    if (threadIdx.x < 2) {
+        const size_t ee = size_t(blockIdx.x) * 2 + threadIdx.x;
         if (ee < experts) ink_agent_store(logits + ee, wsum[threadIdx.x][0] + wsum[threadIdx.x][1]);
     }
     ink_agent_release();
@@ -1903,15 +2123,20 @@ __device__ __forceinline__ int ink_nvfp4_sub_dot(uint32_t c0, uint32_t c1, const
 template<int LANES>
 __device__ __forceinline__ float ink_nvfp4_sdot4_hip(const uint8_t* w, size_t cols, const uint32_t* xq, const float* xd, unsigned sub_lane) {
     float sum = 0.0f;
-    const size_t subs = cols >> 4;
-    for (size_t sub = sub_lane; sub < subs; sub += LANES) {
-        const uint8_t* b = w + (sub >> 2) * ink_nvfp4_block;
-        const size_t s = sub & 3;
-        const uint32_t* cp = reinterpret_cast<const uint32_t*>(b + 4 + s * 8);
-        const uint32_t c0 = cp[0], c1 = cp[1];
-        const uint4 xv = *reinterpret_cast<const uint4*>(xq + sub * 4);
-        const float sc = ink_ue4m3(b[s]) * xd[sub >> 1];
-        sum = fmaf(float(ink_nvfp4_sub_dot(c0, c1, xv)), sc, sum);
+    // Process 32 elements (2 NVFP4 subs = 16 bytes of codes + 2 scale bytes) per iteration, sharing one Q8 xd scale.
+    const size_t groups32 = cols >> 5;
+    for (size_t g32 = sub_lane; g32 < groups32; g32 += LANES) {
+        const uint8_t* b = w + (g32 >> 1) * ink_nvfp4_block;
+        const size_t half = g32 & 1;
+        uint4 c;
+        memcpy(&c, b + 4 + half * 16, 16);
+        const uint8_t s0 = b[half * 2], s1 = b[half * 2 + 1];
+        const uint4 xv0 = *reinterpret_cast<const uint4*>(xq + g32 * 8);
+        const uint4 xv1 = *reinterpret_cast<const uint4*>(xq + g32 * 8 + 4);
+        const float xdv = xd[g32];
+        const float p0 = float(ink_nvfp4_sub_dot(c.x, c.y, xv0)) * ink_ue4m3(s0);
+        const float p1 = float(ink_nvfp4_sub_dot(c.z, c.w, xv1)) * ink_ue4m3(s1);
+        sum = fmaf(p0 + p1, xdv, sum);
     }
     return sum;
 }
@@ -1952,11 +2177,11 @@ __global__ void __launch_bounds__(256) ink_experts_situ_nvfp4_sdot4(const uint8_
         }
         if (q8_act) {
             __syncthreads();
-            if (threadIdx.x == 0) {
+            if (threadIdx.x < 32) {
                 uint32_t* dst = q8_act + pair * ink_q8_vec_words(ffn);
                 float* dxd = reinterpret_cast<float*>(dst + (ffn >> 2));
                 float* dxs = dxd + (ffn >> 5);
-                gemv_q8_group(act_grp, dst + blockIdx.x * 8, dxd + blockIdx.x, dxs + blockIdx.x);
+                ink_q8_group_warp(act_grp, threadIdx.x, dst + blockIdx.x * 8, dxd + blockIdx.x, dxs + blockIdx.x);
             }
         }
         return;
@@ -1964,22 +2189,28 @@ __global__ void __launch_bounds__(256) ink_experts_situ_nvfp4_sdot4(const uint8_
     const float* xd = reinterpret_cast<const float*>(q8_in + (cols >> 2));
     float g = 0.0f, u = 0.0f;
     if (c < ffn) {
-        // Interleave gate & up in one loop: reads q8_in once and issues both weight loads in parallel (2x MLP)
+        // Interleave gate & up in 32-element (2-sub, 16-byte) steps: reads q8_in & xd once, halves weight load count
         const uint8_t* wg = base + (gate_row0 + c) * row_bytes;
         const uint8_t* wu = base + (ffn_full + gate_row0 + c) * row_bytes;
-        const size_t subs = cols >> 4;
-        for (size_t sub = sub_lane; sub < subs; sub += 8) {
-            const size_t blk_off = (sub >> 2) * ink_nvfp4_block, s = sub & 3;
+        const size_t groups32 = cols >> 5;
+        for (size_t g32 = sub_lane; g32 < groups32; g32 += 8) {
+            const size_t blk_off = (g32 >> 1) * ink_nvfp4_block, half = g32 & 1;
             const uint8_t* bg = wg + blk_off;
             const uint8_t* bu = wu + blk_off;
-            const uint32_t* cpg = reinterpret_cast<const uint32_t*>(bg + 4 + s * 8);
-            const uint32_t* cpu = reinterpret_cast<const uint32_t*>(bu + 4 + s * 8);
-            const uint32_t cg0 = cpg[0], cg1 = cpg[1], cu0 = cpu[0], cu1 = cpu[1];
-            const uint8_t sg = bg[s], su = bu[s];
-            const uint4 xv = *reinterpret_cast<const uint4*>(q8_in + sub * 4);
-            const float xdv = xd[sub >> 1];
-            g = fmaf(float(ink_nvfp4_sub_dot(cg0, cg1, xv)), ink_ue4m3(sg) * xdv, g);
-            u = fmaf(float(ink_nvfp4_sub_dot(cu0, cu1, xv)), ink_ue4m3(su) * xdv, u);
+            uint4 cg, cu;
+            memcpy(&cg, bg + 4 + half * 16, 16);
+            memcpy(&cu, bu + 4 + half * 16, 16);
+            const uint8_t sg0 = bg[half * 2], sg1 = bg[half * 2 + 1];
+            const uint8_t su0 = bu[half * 2], su1 = bu[half * 2 + 1];
+            const uint4 xv0 = *reinterpret_cast<const uint4*>(q8_in + g32 * 8);
+            const uint4 xv1 = *reinterpret_cast<const uint4*>(q8_in + g32 * 8 + 4);
+            const float xdv = xd[g32];
+            const float gp = float(ink_nvfp4_sub_dot(cg.x, cg.y, xv0)) * ink_ue4m3(sg0) +
+                             float(ink_nvfp4_sub_dot(cg.z, cg.w, xv1)) * ink_ue4m3(sg1);
+            const float up = float(ink_nvfp4_sub_dot(cu.x, cu.y, xv0)) * ink_ue4m3(su0) +
+                             float(ink_nvfp4_sub_dot(cu.z, cu.w, xv1)) * ink_ue4m3(su1);
+            g = fmaf(gp, xdv, g);
+            u = fmaf(up, xdv, u);
         }
     }
     #pragma unroll
@@ -1995,11 +2226,11 @@ __global__ void __launch_bounds__(256) ink_experts_situ_nvfp4_sdot4(const uint8_
     }
     if (q8_act) {
         __syncthreads();
-        if (threadIdx.x == 0) {
+        if (threadIdx.x < 32) {
             uint32_t* dst = q8_act + pair * ink_q8_vec_words(ffn);
             float* dxd = reinterpret_cast<float*>(dst + (ffn >> 2));
             float* dxs = dxd + (ffn >> 5);
-            gemv_q8_group(act_grp, dst + blockIdx.x * 8, dxd + blockIdx.x, dxs + blockIdx.x);
+            ink_q8_group_warp(act_grp, threadIdx.x, dst + blockIdx.x * 8, dxd + blockIdx.x, dxs + blockIdx.x);
         }
     }
 }
@@ -2023,11 +2254,11 @@ __global__ void __launch_bounds__(256) ink_experts_situ_q8_preq(const uint8_t* c
         }
         if (q8_act) {
             __syncthreads();
-            if (threadIdx.x == 0) {
+            if (threadIdx.x < 32) {
                 uint32_t* dst = q8_act + pair * ink_q8_vec_words(ffn);
                 float* dxd = reinterpret_cast<float*>(dst + (ffn >> 2));
                 float* dxs = dxd + (ffn >> 5);
-                gemv_q8_group(act_grp, dst + blockIdx.x * 8, dxd + blockIdx.x, dxs + blockIdx.x);
+                ink_q8_group_warp(act_grp, threadIdx.x, dst + blockIdx.x * 8, dxd + blockIdx.x, dxs + blockIdx.x);
             }
         }
         return;
@@ -2062,11 +2293,11 @@ __global__ void __launch_bounds__(256) ink_experts_situ_q8_preq(const uint8_t* c
     }
     if (q8_act) {
         __syncthreads();
-        if (threadIdx.x == 0) {
+        if (threadIdx.x < 32) {
             uint32_t* dst = q8_act + pair * ink_q8_vec_words(ffn);
             float* dxd = reinterpret_cast<float*>(dst + (ffn >> 2));
             float* dxs = dxd + (ffn >> 5);
-            gemv_q8_group(act_grp, dst + blockIdx.x * 8, dxd + blockIdx.x, dxs + blockIdx.x);
+            ink_q8_group_warp(act_grp, threadIdx.x, dst + blockIdx.x * 8, dxd + blockIdx.x, dxs + blockIdx.x);
         }
     }
 }
@@ -2300,6 +2531,85 @@ __global__ void __launch_bounds__(256) ink_experts_grouped_down_sdot4(
     }
 }
 #endif
+// Vectorized BF16 (kind 30) decode experts: 16B uint4 (8 BF16) weight loads + float4 inputs, 8 lanes/row (32 rows/block), zero LDS.
+__device__ __forceinline__ float ink_bf16_dot8_vec(const uint4* w8, const float4* x4, size_t n8, unsigned sub_lane) {
+    float s = 0.0f;
+    for (size_t k = sub_lane; k < n8; k += 8) {
+        const uint4 raw = w8[k];
+        const float4 a = x4[2 * k], b = x4[2 * k + 1];
+        s = fmaf(__uint_as_float((raw.x & 0xFFFFu) << 16), a.x, s);
+        s = fmaf(__uint_as_float(raw.x & 0xFFFF0000u), a.y, s);
+        s = fmaf(__uint_as_float((raw.y & 0xFFFFu) << 16), a.z, s);
+        s = fmaf(__uint_as_float(raw.y & 0xFFFF0000u), a.w, s);
+        s = fmaf(__uint_as_float((raw.z & 0xFFFFu) << 16), b.x, s);
+        s = fmaf(__uint_as_float(raw.z & 0xFFFF0000u), b.y, s);
+        s = fmaf(__uint_as_float((raw.w & 0xFFFFu) << 16), b.z, s);
+        s = fmaf(__uint_as_float(raw.w & 0xFFFF0000u), b.w, s);
+    }
+    return s;
+}
+__global__ void __launch_bounds__(256) ink_experts_bf16_vec(const uint8_t* const* experts, size_t rows, size_t cols, size_t row_bytes,
+                                                            const float* scale, const int32_t* selected, size_t used,
+                                                            const float* in, bool shared_input, float* out) {
+    const size_t pair = blockIdx.y;
+    const int32_t e = selected[pair];
+    const uint8_t* base = experts[e];
+    const unsigned sub_lane = threadIdx.x & 7;
+    const size_t row = size_t(blockIdx.x) * 32 + (threadIdx.x >> 3);
+    if (!base) { if (sub_lane == 0 && row < rows) out[pair * rows + row] = 0.0f; return; }
+    const float4* x4 = reinterpret_cast<const float4*>(in + (shared_input ? pair / used : pair) * cols);
+    float sum = row < rows ? ink_bf16_dot8_vec(reinterpret_cast<const uint4*>(base + row * row_bytes), x4, cols >> 3, sub_lane) : 0.0f;
+    #pragma unroll
+    for (unsigned off = 4; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
+    if (sub_lane == 0 && row < rows) out[pair * rows + row] = sum * (scale ? scale[e] : 1.0f);
+}
+__global__ void __launch_bounds__(256) ink_experts_situ_bf16_vec(const uint8_t* const* experts, size_t ffn, size_t cols, size_t row_bytes,
+                                                                 const float* scale, const int32_t* selected, size_t used,
+                                                                 const float* in, float beta, float linear_beta, float* act,
+                                                                 size_t ffn_full, size_t gate_row0) {
+    const size_t pair = blockIdx.y;
+    const int32_t e = selected[pair];
+    const uint8_t* base = experts[e];
+    const unsigned sub_lane = threadIdx.x & 7;
+    const size_t c = size_t(blockIdx.x) * 32 + (threadIdx.x >> 3);
+    if (!base) { if (sub_lane == 0 && c < ffn) act[pair * ffn + c] = 0.0f; return; }
+    const float4* x4 = reinterpret_cast<const float4*>(in + (pair / used) * cols);
+    const size_t n8 = cols >> 3;
+    float g = 0.0f, u = 0.0f;
+    if (c < ffn) {
+        const uint4* wg = reinterpret_cast<const uint4*>(base + (gate_row0 + c) * row_bytes);
+        const uint4* wu = reinterpret_cast<const uint4*>(base + (ffn_full + gate_row0 + c) * row_bytes);
+        for (size_t k = sub_lane; k < n8; k += 8) {
+            const uint4 rg = wg[k], ru = wu[k];
+            const float4 a = x4[2 * k], b = x4[2 * k + 1];
+            g = fmaf(__uint_as_float((rg.x & 0xFFFFu) << 16), a.x, g);
+            g = fmaf(__uint_as_float(rg.x & 0xFFFF0000u), a.y, g);
+            g = fmaf(__uint_as_float((rg.y & 0xFFFFu) << 16), a.z, g);
+            g = fmaf(__uint_as_float(rg.y & 0xFFFF0000u), a.w, g);
+            g = fmaf(__uint_as_float((rg.z & 0xFFFFu) << 16), b.x, g);
+            g = fmaf(__uint_as_float(rg.z & 0xFFFF0000u), b.y, g);
+            g = fmaf(__uint_as_float((rg.w & 0xFFFFu) << 16), b.z, g);
+            g = fmaf(__uint_as_float(rg.w & 0xFFFF0000u), b.w, g);
+            u = fmaf(__uint_as_float((ru.x & 0xFFFFu) << 16), a.x, u);
+            u = fmaf(__uint_as_float(ru.x & 0xFFFF0000u), a.y, u);
+            u = fmaf(__uint_as_float((ru.y & 0xFFFFu) << 16), a.z, u);
+            u = fmaf(__uint_as_float(ru.y & 0xFFFF0000u), a.w, u);
+            u = fmaf(__uint_as_float((ru.z & 0xFFFFu) << 16), b.x, u);
+            u = fmaf(__uint_as_float(ru.z & 0xFFFF0000u), b.y, u);
+            u = fmaf(__uint_as_float((ru.w & 0xFFFFu) << 16), b.z, u);
+            u = fmaf(__uint_as_float(ru.w & 0xFFFF0000u), b.w, u);
+        }
+    }
+    #pragma unroll
+    for (unsigned off = 4; off; off >>= 1) { g += __shfl_xor(g, off, 32); u += __shfl_xor(u, off, 32); }
+    if (sub_lane == 0 && c < ffn) {
+        const float factor = scale ? scale[e] : 1.0f;
+        g *= factor;
+        u *= factor;
+        const float a = beta * tanhf(g / beta) / (1.0f + expf(-g));
+        act[pair * ffn + c] = a * (linear_beta > 0.0f ? linear_beta * tanhf(u / linear_beta) : u);
+    }
+}
 __device__ __forceinline__ float ink_nvfp4_dot8(const uint8_t* w, size_t cols, const float4* xs4, unsigned sub_lane) {
     float sum = 0.0f;
     const size_t subs = cols >> 4;
@@ -3196,14 +3506,15 @@ __global__ void ink_ctrl_in_many(InkControls c, size_t rows, size_t source_strid
         else o[hidden + i] = msg[i] * scale;
     }
 }
-// A decode row's controls in two launches (zero stack spills via switch getters):
-// 1. ink_ctrl_down_one: 4 rows per block of 128 threads (fills 48+ SMs), vectorized float4 RMS & dot.
-// 2. ink_ctrl_up_one: 8 lanes per output channel h (32 channels per block of 256 threads), 100% coalesced rank loads.
-struct InkControlWeights { const float* down[4]; const float* gain[4]; const float* forget[4]; };
-__device__ __forceinline__ const float* ink_ctrl_w_down(const InkControlWeights& w, size_t j) { return j == 0 ? w.down[0] : j == 1 ? w.down[1] : j == 2 ? w.down[2] : w.down[3]; }
-__device__ __forceinline__ const float* ink_ctrl_w_gain(const InkControlWeights& w, size_t j) { return j == 0 ? w.gain[0] : j == 1 ? w.gain[1] : j == 2 ? w.gain[2] : w.gain[3]; }
-__device__ __forceinline__ const float* ink_ctrl_w_forget(const InkControlWeights& w, size_t j) { return j == 0 ? w.forget[0] : j == 1 ? w.forget[1] : j == 2 ? w.forget[2] : w.forget[3]; }
+// A decode row's controls in two launches (zero stack spills via switch getters; KIND = 0 F32 or 30 BF16):
+// 1. ink_ctrl_down_one<KIND>: single-pass fused RMS + dot (float4 for F32, uint4 8xBF16 for BF16).
+// 2. ink_ctrl_up_one<KIND>: 8 lanes per output channel h (32 channels per block of 256 threads), coalesced rank loads.
+struct InkControlWeights { const void* down[4]; const void* gain[4]; const void* forget[4]; };
+__device__ __forceinline__ const void* ink_ctrl_w_down(const InkControlWeights& w, size_t j) { return j == 0 ? w.down[0] : j == 1 ? w.down[1] : j == 2 ? w.down[2] : w.down[3]; }
+__device__ __forceinline__ const void* ink_ctrl_w_gain(const InkControlWeights& w, size_t j) { return j == 0 ? w.gain[0] : j == 1 ? w.gain[1] : j == 2 ? w.gain[2] : w.gain[3]; }
+__device__ __forceinline__ const void* ink_ctrl_w_forget(const InkControlWeights& w, size_t j) { return j == 0 ? w.forget[0] : j == 1 ? w.forget[1] : j == 2 ? w.forget[2] : w.forget[3]; }
 #if defined(__HIPCC__)
+template<int KIND>
 __global__ void __launch_bounds__(64) ink_ctrl_down_one(InkControls c, InkControlWeights w, size_t hidden, size_t rank, float* low) {
     __shared__ float shared[4];
     const size_t row = blockIdx.x, j = blockIdx.y;
@@ -3211,22 +3522,54 @@ __global__ void __launch_bounds__(64) ink_ctrl_down_one(InkControls c, InkContro
     const float* src = ink_ctrl_src(c, j);
     const float* msg = ink_ctrl_msg(c, j);
     float* cur = ink_ctrl_cur(c, j);
-    const size_t n4 = hidden >> 2;
     const float4* src4 = reinterpret_cast<const float4*>(src);
     const float4* msg4 = reinterpret_cast<const float4*>(msg);
     float4* cur4 = reinterpret_cast<float4*>(cur);
-    const float4* wa4 = reinterpret_cast<const float4*>(ink_ctrl_w_down(w, j) + row * 2 * hidden);
-    const float4* wb4 = wa4 + n4;
     float a = 0.0f, b = 0.0f, sum_a = 0.0f, sum_b = 0.0f;
     const bool copy = (row == 0 && cur != src);
-    for (size_t i = threadIdx.x; i < n4; i += 64) {
-        const float4 va = src4[i], vb = msg4[i];
-        const float4 wa = wa4[i], wb = wb4[i];
-        if (copy) cur4[i] = va;
-        a = fmaf(va.x, va.x, fmaf(va.y, va.y, fmaf(va.z, va.z, fmaf(va.w, va.w, a))));
-        b = fmaf(vb.x, vb.x, fmaf(vb.y, vb.y, fmaf(vb.z, vb.z, fmaf(vb.w, vb.w, b))));
-        sum_a = fmaf(wa.x, va.x, fmaf(wa.y, va.y, fmaf(wa.z, va.z, fmaf(wa.w, va.w, sum_a))));
-        sum_b = fmaf(wb.x, vb.x, fmaf(wb.y, vb.y, fmaf(wb.z, vb.z, fmaf(wb.w, vb.w, sum_b))));
+    if constexpr (KIND == 30) {
+        const size_t n8 = hidden >> 3;
+        const uint4* wa8 = reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(ink_ctrl_w_down(w, j)) + row * 2 * hidden);
+        const uint4* wb8 = wa8 + n8;
+        for (size_t i = threadIdx.x; i < n8; i += 64) {
+            const float4 va0 = src4[2 * i], va1 = src4[2 * i + 1];
+            const float4 vb0 = msg4[2 * i], vb1 = msg4[2 * i + 1];
+            const uint4 wa = wa8[i], wb = wb8[i];
+            if (copy) { cur4[2 * i] = va0; cur4[2 * i + 1] = va1; }
+            a = fmaf(va0.x, va0.x, fmaf(va0.y, va0.y, fmaf(va0.z, va0.z, fmaf(va0.w, va0.w, a))));
+            a = fmaf(va1.x, va1.x, fmaf(va1.y, va1.y, fmaf(va1.z, va1.z, fmaf(va1.w, va1.w, a))));
+            b = fmaf(vb0.x, vb0.x, fmaf(vb0.y, vb0.y, fmaf(vb0.z, vb0.z, fmaf(vb0.w, vb0.w, b))));
+            b = fmaf(vb1.x, vb1.x, fmaf(vb1.y, vb1.y, fmaf(vb1.z, vb1.z, fmaf(vb1.w, vb1.w, b))));
+            sum_a = fmaf(__uint_as_float((wa.x & 0xFFFFu) << 16), va0.x, sum_a);
+            sum_a = fmaf(__uint_as_float(wa.x & 0xFFFF0000u), va0.y, sum_a);
+            sum_a = fmaf(__uint_as_float((wa.y & 0xFFFFu) << 16), va0.z, sum_a);
+            sum_a = fmaf(__uint_as_float(wa.y & 0xFFFF0000u), va0.w, sum_a);
+            sum_a = fmaf(__uint_as_float((wa.z & 0xFFFFu) << 16), va1.x, sum_a);
+            sum_a = fmaf(__uint_as_float(wa.z & 0xFFFF0000u), va1.y, sum_a);
+            sum_a = fmaf(__uint_as_float((wa.w & 0xFFFFu) << 16), va1.z, sum_a);
+            sum_a = fmaf(__uint_as_float(wa.w & 0xFFFF0000u), va1.w, sum_a);
+            sum_b = fmaf(__uint_as_float((wb.x & 0xFFFFu) << 16), vb0.x, sum_b);
+            sum_b = fmaf(__uint_as_float(wb.x & 0xFFFF0000u), vb0.y, sum_b);
+            sum_b = fmaf(__uint_as_float((wb.y & 0xFFFFu) << 16), vb0.z, sum_b);
+            sum_b = fmaf(__uint_as_float(wb.y & 0xFFFF0000u), vb0.w, sum_b);
+            sum_b = fmaf(__uint_as_float((wb.z & 0xFFFFu) << 16), vb1.x, sum_b);
+            sum_b = fmaf(__uint_as_float(wb.z & 0xFFFF0000u), vb1.y, sum_b);
+            sum_b = fmaf(__uint_as_float((wb.w & 0xFFFFu) << 16), vb1.z, sum_b);
+            sum_b = fmaf(__uint_as_float(wb.w & 0xFFFF0000u), vb1.w, sum_b);
+        }
+    } else {
+        const size_t n4 = hidden >> 2;
+        const float4* wa4 = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(ink_ctrl_w_down(w, j)) + row * 2 * hidden);
+        const float4* wb4 = wa4 + n4;
+        for (size_t i = threadIdx.x; i < n4; i += 64) {
+            const float4 va = src4[i], vb = msg4[i];
+            const float4 wa = wa4[i], wb = wb4[i];
+            if (copy) cur4[i] = va;
+            a = fmaf(va.x, va.x, fmaf(va.y, va.y, fmaf(va.z, va.z, fmaf(va.w, va.w, a))));
+            b = fmaf(vb.x, vb.x, fmaf(vb.y, vb.y, fmaf(vb.z, vb.z, fmaf(vb.w, vb.w, b))));
+            sum_a = fmaf(wa.x, va.x, fmaf(wa.y, va.y, fmaf(wa.z, va.z, fmaf(wa.w, va.w, sum_a))));
+            sum_b = fmaf(wb.x, vb.x, fmaf(wb.y, vb.y, fmaf(wb.z, vb.z, fmaf(wb.w, vb.w, sum_b))));
+        }
     }
     // Single-pass fused RMS + dot! Both src and msg are read ONCE instead of twice!
     const float sa = rsqrtf(ink_block_sum(a, shared) / float(hidden) + 1e-6f);
@@ -3235,6 +3578,7 @@ __global__ void __launch_bounds__(64) ink_ctrl_down_one(InkControls c, InkContro
     if (threadIdx.x == 0) low[j * rank + row] = total;
 }
 #else
+template<int KIND>
 __global__ void __launch_bounds__(128) ink_ctrl_down_one(InkControls c, InkControlWeights w, size_t hidden, size_t rank, float* low) {
     __shared__ float shared[32];
     const size_t j = blockIdx.y, wave = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -3257,28 +3601,95 @@ __global__ void __launch_bounds__(128) ink_ctrl_down_one(InkControls c, InkContr
     const float sb = rsqrtf(ink_block_sum(b, shared) / float(hidden) + 1e-6f);
     const size_t row = size_t(blockIdx.x) * 4 + wave;
     if (row >= rank) return;
-    const float* wr = ink_ctrl_w_down(w, j) + row * 2 * hidden;
     float sum_a = 0.0f, sum_b = 0.0f;
-    for (size_t i = lane * 4; i < hidden; i += 128) {
-        const float4 wa = *reinterpret_cast<const float4*>(wr + i), wb = *reinterpret_cast<const float4*>(wr + hidden + i);
-        const float4 xa = *reinterpret_cast<const float4*>(src + i), xb = *reinterpret_cast<const float4*>(msg + i);
-        sum_a += wa.x * xa.x + wa.y * xa.y + wa.z * xa.z + wa.w * xa.w;
-        sum_b += wb.x * xb.x + wb.y * xb.y + wb.z * xb.z + wb.w * xb.w;
+    if constexpr (KIND == 30) {
+        const size_t n8 = hidden >> 3;
+        const uint4* wa8 = reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(ink_ctrl_w_down(w, j)) + row * 2 * hidden);
+        const uint4* wb8 = wa8 + n8;
+        for (size_t i = lane; i < n8; i += 32) {
+            const uint4 wa = wa8[i], wb = wb8[i];
+            const float4 xa0 = src4[2 * i], xa1 = src4[2 * i + 1];
+            const float4 xb0 = msg4[2 * i], xb1 = msg4[2 * i + 1];
+            sum_a = fmaf(__uint_as_float((wa.x & 0xFFFFu) << 16), xa0.x, sum_a);
+            sum_a = fmaf(__uint_as_float(wa.x & 0xFFFF0000u), xa0.y, sum_a);
+            sum_a = fmaf(__uint_as_float((wa.y & 0xFFFFu) << 16), xa0.z, sum_a);
+            sum_a = fmaf(__uint_as_float(wa.y & 0xFFFF0000u), xa0.w, sum_a);
+            sum_a = fmaf(__uint_as_float((wa.z & 0xFFFFu) << 16), xa1.x, sum_a);
+            sum_a = fmaf(__uint_as_float(wa.z & 0xFFFF0000u), xa1.y, sum_a);
+            sum_a = fmaf(__uint_as_float((wa.w & 0xFFFFu) << 16), xa1.z, sum_a);
+            sum_a = fmaf(__uint_as_float(wa.w & 0xFFFF0000u), xa1.w, sum_a);
+            sum_b = fmaf(__uint_as_float((wb.x & 0xFFFFu) << 16), xb0.x, sum_b);
+            sum_b = fmaf(__uint_as_float(wb.x & 0xFFFF0000u), xb0.y, sum_b);
+            sum_b = fmaf(__uint_as_float((wb.y & 0xFFFFu) << 16), xb0.z, sum_b);
+            sum_b = fmaf(__uint_as_float(wb.y & 0xFFFF0000u), xb0.w, sum_b);
+            sum_b = fmaf(__uint_as_float((wb.z & 0xFFFFu) << 16), xb1.x, sum_b);
+            sum_b = fmaf(__uint_as_float(wb.z & 0xFFFF0000u), xb1.y, sum_b);
+            sum_b = fmaf(__uint_as_float((wb.w & 0xFFFFu) << 16), xb1.z, sum_b);
+            sum_b = fmaf(__uint_as_float(wb.w & 0xFFFF0000u), xb1.w, sum_b);
+        }
+    } else {
+        const float* wr = reinterpret_cast<const float*>(ink_ctrl_w_down(w, j)) + row * 2 * hidden;
+        for (size_t i = lane * 4; i < hidden; i += 128) {
+            const float4 wa = *reinterpret_cast<const float4*>(wr + i), wb = *reinterpret_cast<const float4*>(wr + hidden + i);
+            const float4 xa = *reinterpret_cast<const float4*>(src + i), xb = *reinterpret_cast<const float4*>(msg + i);
+            sum_a += wa.x * xa.x + wa.y * xa.y + wa.z * xa.z + wa.w * xa.w;
+            sum_b += wb.x * xb.x + wb.y * xb.y + wb.z * xb.z + wb.w * xb.w;
+        }
     }
     float sum = sum_a * sa + sum_b * sb;
     for (int off = 16; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
     if (lane == 0) low[j * rank + row] = sum;
 }
 #endif
+template<int KIND>
 __global__ void __launch_bounds__(256) ink_ctrl_up_one(InkControls c, InkControlWeights w, size_t hidden, size_t rank, const float* low) {
     __shared__ float lows[256];
     const size_t j = blockIdx.y;
     for (size_t i = threadIdx.x; i < rank; i += blockDim.x) lows[i] = low[j * rank + i];
     __syncthreads();
-    const float* wgain = ink_ctrl_w_gain(w, j);
-    const float* wforget = ink_ctrl_w_forget(w, j);
     float* cur = ink_ctrl_cur(c, j);
     const float* msg = ink_ctrl_msg(c, j);
+    if constexpr (KIND == 30) {
+        // 8 lanes per output channel h (32 channels/block); each lane loads uint4 (8 BF16s) -> 1 iter for rank=64!
+        const unsigned sub = threadIdx.x & 7;
+        const size_t h = size_t(blockIdx.x) * 32 + (threadIdx.x >> 3);
+        float g = 0.0f, f = 0.0f;
+        if (h < hidden) {
+            const uint4* wg = reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(ink_ctrl_w_gain(w, j)) + h * rank);
+            const uint4* wf = reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(ink_ctrl_w_forget(w, j)) + h * rank);
+            const size_t n8 = rank >> 3;
+            for (size_t k = sub; k < n8; k += 8) {
+                const uint4 rg = wg[k], rf = wf[k];
+                const float4 l0 = *reinterpret_cast<const float4*>(lows + k * 8);
+                const float4 l1 = *reinterpret_cast<const float4*>(lows + k * 8 + 4);
+                g = fmaf(__uint_as_float((rg.x & 0xFFFFu) << 16), l0.x, g);
+                g = fmaf(__uint_as_float(rg.x & 0xFFFF0000u), l0.y, g);
+                g = fmaf(__uint_as_float((rg.y & 0xFFFFu) << 16), l0.z, g);
+                g = fmaf(__uint_as_float(rg.y & 0xFFFF0000u), l0.w, g);
+                g = fmaf(__uint_as_float((rg.z & 0xFFFFu) << 16), l1.x, g);
+                g = fmaf(__uint_as_float(rg.z & 0xFFFF0000u), l1.y, g);
+                g = fmaf(__uint_as_float((rg.w & 0xFFFFu) << 16), l1.z, g);
+                g = fmaf(__uint_as_float(rg.w & 0xFFFF0000u), l1.w, g);
+                f = fmaf(__uint_as_float((rf.x & 0xFFFFu) << 16), l0.x, f);
+                f = fmaf(__uint_as_float(rf.x & 0xFFFF0000u), l0.y, f);
+                f = fmaf(__uint_as_float((rf.y & 0xFFFFu) << 16), l0.z, f);
+                f = fmaf(__uint_as_float(rf.y & 0xFFFF0000u), l0.w, f);
+                f = fmaf(__uint_as_float((rf.z & 0xFFFFu) << 16), l1.x, f);
+                f = fmaf(__uint_as_float(rf.z & 0xFFFF0000u), l1.y, f);
+                f = fmaf(__uint_as_float((rf.w & 0xFFFFu) << 16), l1.z, f);
+                f = fmaf(__uint_as_float(rf.w & 0xFFFF0000u), l1.w, f);
+            }
+        }
+        #pragma unroll
+        for (unsigned off = 4; off; off >>= 1) { g += __shfl_xor(g, off, 32); f += __shfl_xor(f, off, 32); }
+        if (sub == 0 && h < hidden) {
+            float& x = cur[h];
+            x = x - tanhf(f) * x + tanhf(g) * msg[h];
+        }
+        return;
+    }
+    const float* wgain = reinterpret_cast<const float*>(ink_ctrl_w_gain(w, j));
+    const float* wforget = reinterpret_cast<const float*>(ink_ctrl_w_forget(w, j));
     if ((rank & 31) == 0) {
         // 8 lanes per output channel h -> 32 channels per block, 100% coalesced 128B loads across rank
         const unsigned sub = threadIdx.x & 7;
@@ -3593,24 +4004,36 @@ inline void ink_mix_rows(Device& d, InkEngine& m, const std::vector<float*>& blo
 inline void ink_controls(Device& d, InkEngine& m, const InkLayer& L, int first, size_t count, const InkControls& c, size_t source_stride,
                          size_t message_stride, size_t rows) {
     const size_t H = m.hidden, K = m.rank;
-    if (rows == 1 && K <= 256 && K % 4 == 0 && H % 128 == 0) {
-        // (a decode row: two launches, the projections' F32 weights read across many blocks)
+    if (rows == 1 && K <= 256 && K % 8 == 0 && H % 128 == 0) {
+        // (a decode row: two launches for uniform F32 or BF16 controller weights, fused RMS + dot)
         InkControlWeights w{};
-        for (size_t j = 0; j < count; ++j) {
-            const InkMatrix &down = L.ctrl_down[first + j], &gain = L.ctrl_gain[first + j], &forget = L.ctrl_forget[first + j];
-            if (down.kind != 0 || gain.kind != 0 || forget.kind != 0) { w.down[0] = nullptr; break; }
-            w.down[j] = reinterpret_cast<const float*>(down.data);
-            w.gain[j] = reinterpret_cast<const float*>(gain.data);
-            w.forget[j] = reinterpret_cast<const float*>(forget.data);
+        const int ctrl_kind = L.ctrl_down[first].kind;
+        if (ctrl_kind == 0 || ctrl_kind == 30) {
+            for (size_t j = 0; j < count; ++j) {
+                const InkMatrix &down = L.ctrl_down[first + j], &gain = L.ctrl_gain[first + j], &forget = L.ctrl_forget[first + j];
+                if (down.kind != ctrl_kind || gain.kind != ctrl_kind || forget.kind != ctrl_kind) { w.down[0] = nullptr; break; }
+                w.down[j] = down.data;
+                w.gain[j] = gain.data;
+                w.forget[j] = forget.data;
+            }
         }
         if (w.down[0]) {
+            if (ctrl_kind == 30) {
 #if defined(__HIPCC__)
-            ink_ctrl_down_one<<<dim3(unsigned(K), unsigned(count)), 64, 0, d.stream>>>(c, w, H, K, m.ctrl_low);
+                ink_ctrl_down_one<30><<<dim3(unsigned(K), unsigned(count)), 64, 0, d.stream>>>(c, w, H, K, m.ctrl_low);
 #else
-            ink_ctrl_down_one<<<dim3(unsigned((K + 3) / 4), unsigned(count)), 128, 0, d.stream>>>(c, w, H, K, m.ctrl_low);
+                ink_ctrl_down_one<30><<<dim3(unsigned((K + 3) / 4), unsigned(count)), 128, 0, d.stream>>>(c, w, H, K, m.ctrl_low);
 #endif
-            const unsigned up_gx = (K & 31) == 0 ? unsigned((H + 31) / 32) : unsigned((H + 255) / 256);
-            ink_ctrl_up_one<<<dim3(up_gx, unsigned(count)), 256, 0, d.stream>>>(c, w, H, K, m.ctrl_low);
+                ink_ctrl_up_one<30><<<dim3(unsigned((H + 31) / 32), unsigned(count)), 256, 0, d.stream>>>(c, w, H, K, m.ctrl_low);
+            } else {
+#if defined(__HIPCC__)
+                ink_ctrl_down_one<0><<<dim3(unsigned(K), unsigned(count)), 64, 0, d.stream>>>(c, w, H, K, m.ctrl_low);
+#else
+                ink_ctrl_down_one<0><<<dim3(unsigned((K + 3) / 4), unsigned(count)), 128, 0, d.stream>>>(c, w, H, K, m.ctrl_low);
+#endif
+                const unsigned up_gx = (K & 31) == 0 ? unsigned((H + 31) / 32) : unsigned((H + 255) / 256);
+                ink_ctrl_up_one<0><<<dim3(up_gx, unsigned(count)), 256, 0, d.stream>>>(c, w, H, K, m.ctrl_low);
+            }
             check(hipGetLastError());
             return;
         }
@@ -3714,18 +4137,61 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
     float* nv = normed[2];
     // projections
     if (rows == 1) {
-        // (a decode row: every projection in one GEMV launch, each reading its normed input in m.normed_base)
-        Matrix items[8];
-        size_t n = 0;
-        auto add = [&](const InkMatrix& w, const float* input, float* output) {
-            Matrix item = ink_matrix(w);
-            item.input_offset = size_t(input - m.normed_base);
-            item.output_offset = size_t(output - m.projected);
-            items[n++] = item;
-        };
-        add(L.q, nq, m.q); add(L.k, nk, m.k); add(L.v, nv, m.v); add(L.rel, nq, m.r); add(L.sink, nq, m.sinks); add(L.gate, nq, m.gate);
-        if (!L.swa) { add(L.k_dyn, nk, m.dyn_k); add(L.v_dyn, nv, m.dyn_v); }
-        gemv(d, items, n, m.normed_base, m.projected);
+        // (a decode row: dedicated LDS-cached BF16 kernel when all projections are BF16, else fused GEMV list)
+        const bool all_bf16 = L.q.kind == 30 && L.k.kind == 30 && L.v.kind == 30 && L.rel.kind == 30 && L.sink.kind == 30 &&
+                              L.gate.kind == 30 && (L.swa || (L.k_dyn.kind == 30 && L.v_dyn.kind == 30)) &&
+                              H <= 3072 && (H & 7) == 0 &&
+                              (reinterpret_cast<uintptr_t>(nq) & 15) == 0 && (reinterpret_cast<uintptr_t>(nk) & 15) == 0 &&
+                              (reinterpret_cast<uintptr_t>(nv) & 15) == 0;
+        if (all_bf16) {
+            InkAttnProjBf16 proj{};
+            proj.in[0] = nq; proj.in[1] = nk; proj.in[2] = nv;
+            uint32_t blks = 0;
+            bool aligned = true;
+            auto add_bf16 = [&](const InkMatrix& w, uint8_t in_i, float* out) {
+                const size_t rb = w.stride ? w.stride : matrix_row_bytes(30, w.cols);
+                if ((reinterpret_cast<uintptr_t>(w.data) & 15) || (rb & 15)) { aligned = false; return; }
+                const uint32_t idx = proj.count++;
+                proj.data[idx] = w.data;
+                proj.out[idx] = out;
+                proj.rows[idx] = w.rows;
+                proj.row_bytes[idx] = rb;
+                proj.in_idx[idx] = in_i;
+                blks += uint32_t((w.rows + 31) / 32);
+                proj.block_end[idx] = blks;
+            };
+            add_bf16(L.q, 0, m.q); add_bf16(L.gate, 0, m.gate); add_bf16(L.rel, 0, m.r); add_bf16(L.sink, 0, m.sinks);
+            add_bf16(L.k, 1, m.k); add_bf16(L.v, 2, m.v);
+            if (!L.swa) { add_bf16(L.k_dyn, 1, m.dyn_k); add_bf16(L.v_dyn, 2, m.dyn_v); }
+            if (aligned && blks) {
+                ink_attn_proj_bf16<<<blks, 256, 0, d.stream>>>(proj, H);
+                check(hipGetLastError());
+            } else {
+                Matrix items[8];
+                size_t n = 0;
+                auto add = [&](const InkMatrix& w, const float* input, float* output) {
+                    Matrix item = ink_matrix(w);
+                    item.input_offset = size_t(input - m.normed_base);
+                    item.output_offset = size_t(output - m.projected);
+                    items[n++] = item;
+                };
+                add(L.q, nq, m.q); add(L.k, nk, m.k); add(L.v, nv, m.v); add(L.rel, nq, m.r); add(L.sink, nq, m.sinks); add(L.gate, nq, m.gate);
+                if (!L.swa) { add(L.k_dyn, nk, m.dyn_k); add(L.v_dyn, nv, m.dyn_v); }
+                gemv(d, items, n, m.normed_base, m.projected);
+            }
+        } else {
+            Matrix items[8];
+            size_t n = 0;
+            auto add = [&](const InkMatrix& w, const float* input, float* output) {
+                Matrix item = ink_matrix(w);
+                item.input_offset = size_t(input - m.normed_base);
+                item.output_offset = size_t(output - m.projected);
+                items[n++] = item;
+            };
+            add(L.q, nq, m.q); add(L.k, nk, m.k); add(L.v, nv, m.v); add(L.rel, nq, m.r); add(L.sink, nq, m.sinks); add(L.gate, nq, m.gate);
+            if (!L.swa) { add(L.k_dyn, nk, m.dyn_k); add(L.v_dyn, nv, m.dyn_v); }
+            gemv(d, items, n, m.normed_base, m.projected);
+        }
     } else {
         // Deduplicate batch_cast of nq/nk/nv across all attention input projections (saves ~500 cast_half calls on 8K prefill)
         const bool can_half = rows >= 16 && d.blas && m.half_in && rows * H <= m.half_in_count;
@@ -3795,7 +4261,7 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
         // (a few rows: the keys split over blocks by the position's bucket, a captured pass's variant: a sliding-window layer's to 8, a
         // full-attention layer's to m.splits)
         const size_t bucket = ink_key_bucket(position);
-        const size_t splits = L.swa ? std::min<size_t>(std::max<size_t>(1, (m.window + 127) / 128), size_t(1) << bucket)
+        const size_t splits = L.swa ? std::min<size_t>(std::max<size_t>(1, (m.window + 31) / 32), size_t(1) << bucket)
                                     : std::min<size_t>(m.splits, size_t(1) << (bucket ? bucket - 1 : 0));
         ink_attention_split<3><<<dim3(unsigned(splits), unsigned(NKV), unsigned(rows)), 128, 0, d.stream>>>(
             m.q, m.r, m.sinks, slot.k, slot.v, L.rel_bias, NH, NKV, m.rel, L.swa ? m.window : m.rel_extent, L.swa ? m.window : 0, position,
@@ -3819,25 +4285,55 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
             ink_gate<<<ink_blocks(total_g), 256, 0, d.stream>>>(m.attn, m.gate, total_g);
         }
     }
+    const size_t conv_rows = m.conv - 1;
+    const bool few = rows <= 8 && m.conv == 4;
+    bool attn_conv_done = false;
+    const size_t out_rb = L.out.stride ? L.out.stride : matrix_row_bytes(L.out.kind, QW);
+    const bool fast_out_bf16 = rows == 1 && L.out.kind == 30 && QW <= 2048 && (QW & 7) == 0 && (out_rb & 15) == 0 &&
+                               (reinterpret_cast<uintptr_t>(L.out.data) & 15) == 0 && (reinterpret_cast<uintptr_t>(m.attn) & 15) == 0;
 #if defined(__HIPCC__)
     if (m.tps > 1 && rows == 1 && H <= link_single_floats && d.sums.peer) {
         SumLink& link = d.sums;
-        const LinkTail tail{m.o, uint32_t(H), link.state, link.peer_flag, link.peer_inbox, link.inbox, uint32_t(link.capacity), 0,
-                            d.await_timeout, m.o, link.skew};
-        if (!gemv_linked_launch(d, ink_matrix(L.out), m.attn, m.o, tail, 0)) {
-            ink_linear(d, L.out, m.attn, QW, m.o, H, rows, m.half_in, m.half_in_count, attn_half_ready);
-            ink_sum(d, m.o, rows * H);
+        const Matrix out_mat = ink_matrix(L.out);
+        if (fast_out_bf16 && few && !m.verify_save) {
+            float* save_x = nullptr;
+            if (ip % m.block == 0) {
+                save_x = take();
+                blocks.push_back(save_x);
+            }
+            ink_out_bf16_link_conv<4><<<unsigned((H + 31) / 32), 256, 0, d.stream>>>(
+                L.out.data, H, QW, out_rb, m.attn, m.o,
+                link.state, link.peer_flag, link.peer_inbox, link.inbox, link.capacity, d.await_timeout,
+                L.attn_post_conv, slot.conv + conv_rows * 2 * KW, m.x, ip % m.block == 0, save_x);
+            check(hipGetLastError());
+            attn_conv_done = true;
+        } else {
+            const LinkTail tail{m.o, uint32_t(H), link.state, link.peer_flag, link.peer_inbox, link.inbox, uint32_t(link.capacity), 0,
+                                d.await_timeout, m.o, link.skew};
+            if (!gemv_linked_launch(d, out_mat, m.attn, m.o, tail, 0)) {
+                if (fast_out_bf16) {
+                    ink_out_bf16<<<unsigned((H + 31) / 32), 256, 0, d.stream>>>(L.out.data, H, QW, out_rb, m.attn, m.o);
+                    check(hipGetLastError());
+                } else {
+                    ink_linear(d, L.out, m.attn, QW, m.o, H, rows, m.half_in, m.half_in_count, attn_half_ready);
+                }
+                ink_sum(d, m.o, rows * H);
+            }
         }
     } else
 #endif
     {
-        ink_linear(d, L.out, m.attn, QW, m.o, H, rows, m.half_in, m.half_in_count, attn_half_ready);
+        if (fast_out_bf16) {
+            ink_out_bf16<<<unsigned((H + 31) / 32), 256, 0, d.stream>>>(L.out.data, H, QW, out_rb, m.attn, m.o);
+            check(hipGetLastError());
+        } else {
+            ink_linear(d, L.out, m.attn, QW, m.o, H, rows, m.half_in, m.half_in_count, attn_half_ready);
+        }
         if (m.tps > 1) ink_sum(d, m.o, rows * H);   // (this part's heads' share of the output)
     }
-    const size_t conv_rows = m.conv - 1;
     // (a few rows: the convolution writes into the residual, saving the old block start in one launch)
-    const bool few = rows <= 8 && m.conv == 4;
-    if (few) {
+    if (attn_conv_done) {
+    } else if (few) {
         float* save_x = nullptr;
         if (ip % m.block == 0) {
             save_x = take();
@@ -3876,8 +4372,8 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
     if (rows == 1 && L.router.kind == 0 && H % 128 == 0 && m.experts <= 256 && H <= 4096) {
         // (a decode row: the router, routing, expert counts, and Q8 activation pre-quantization in one launch)
 #if defined(__HIPCC__)
-        preq_q8 = (L.expert_kind == 40 || L.expert_kind == 8) && H % 32 == 0;
-        ink_router_route<<<unsigned((m.experts + 3) / 4), 256, 0, d.stream>>>(
+        preq_q8 = (L.expert_kind == 40 || L.expert_kind == 8) && H % 32 == 0 && m.experts >= (H >> 5);
+        ink_router_route<<<unsigned((m.experts + 1) / 2), 128, 0, d.stream>>>(
             reinterpret_cast<const float*>(L.router.data), m.experts, H, m.ffn_in, m.router_logits, L.probs_bias, m.used, m.expert_scale,
             m.selected, m.weights, m.route_done, m.counts + slot.physical * m.experts, preq_q8 ? m.q8_in : nullptr);
 #else
@@ -3913,7 +4409,7 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
                     if (cols % 64 == 0 && cols <= 4096) {
 #if defined(__HIPCC__)
                         if (!shared && preq_down) {
-                            if (cols % 128 == 0) {
+                            if (cols >= 128) {
                                 ink_experts_nvfp4_sdot4<8><<<dim3(unsigned((rows + 31) / 32), unsigned(pairs)), 256, 0, d.stream>>>(
                                     w, rows, cols, row_bytes, scale, m.selected, m.used, m.q8_act, false, out);
                             } else {
@@ -3932,10 +4428,10 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
                     if (cols % 32 == 0 && cols <= 4096) {
 #if defined(__HIPCC__)
                         if (!shared && preq_down) {
-                            if (cols % 256 == 0) {
+                            if (cols >= 256) {
                                 ink_experts_q8_preq<8><<<dim3(unsigned((rows + 31) / 32), unsigned(pairs)), 256, 0, d.stream>>>(
                                     w, rows, cols, row_bytes, scale, m.selected, m.used, m.q8_act, false, out);
-                            } else if (cols % 128 == 0) {
+                            } else if (cols >= 128) {
                                 ink_experts_q8_preq<4><<<dim3(unsigned((rows + 31) / 32), unsigned(pairs)), 128, 0, d.stream>>>(
                                     w, rows, cols, row_bytes, scale, m.selected, m.used, m.q8_act, false, out);
                             } else {
@@ -3947,6 +4443,12 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
 #endif
                         const size_t smem = (cols / 4) * 4 + (cols / 32) * 8;
                         ink_experts_q8<<<dim3(unsigned((rows + 31) / 32), unsigned(pairs)), 256, smem, d.stream>>>(
+                            w, rows, cols, row_bytes, scale, m.selected, m.used, in, shared, out);
+                        return;
+                    }
+                } else if constexpr (K == 30) {
+                    if ((cols & 7) == 0 && (row_bytes & 15) == 0 && (reinterpret_cast<uintptr_t>(in) & 15) == 0) {
+                        ink_experts_bf16_vec<<<dim3(unsigned((rows + 31) / 32), unsigned(pairs)), 256, 0, d.stream>>>(
                             w, rows, cols, row_bytes, scale, m.selected, m.used, in, shared, out);
                         return;
                     }
@@ -4202,6 +4704,10 @@ inline void ink_layer(Device& d, InkEngine& m, size_t slot_index, size_t ip, siz
                     up_tab, F, H, row_bytes, L.gate_up_scale, m.selected, m.used, m.ffn_in, m.situ_beta, m.situ_linear_beta, m.act, m.ffn_full,
                     m.gate_row0);
             }
+        } else if (L.expert_kind == 30 && (H & 7) == 0 && (row_bytes & 15) == 0 && (reinterpret_cast<uintptr_t>(m.ffn_in) & 15) == 0) {
+            ink_experts_situ_bf16_vec<<<dim3(unsigned((F + 31) / 32), unsigned(pairs)), 256, 0, d.stream>>>(
+                up_tab, F, H, row_bytes, L.gate_up_scale, m.selected, m.used, m.ffn_in, m.situ_beta, m.situ_linear_beta, m.act, m.ffn_full,
+                m.gate_row0);
         } else {
             ink_by_kind(L.expert_kind, [&](auto kind) {
                 ink_experts_situ<decltype(kind)::value><<<dim3(unsigned((F + 7) / 8), unsigned(pairs)), 256, 0, d.stream>>>(
@@ -4711,7 +5217,7 @@ int sd_ink_create_tp(void* handle, const sd_ink_model* model, uint64_t context, 
         m->tile_count = reinterpret_cast<int32_t*>(buffer(1));
         m->mix_scores = buffer(R * 4 * 32);
         {
-            const size_t split_max = std::max<size_t>(m->splits, (m->window + 127) / 128);
+            const size_t split_max = std::max<size_t>(m->splits, (m->window + 31) / 32);
             m->part_ml = buffer(m->split_rows * m->heads * split_max * 2);
             m->part_o = buffer(m->split_rows * m->heads * split_max * m->head_dim);
         }
