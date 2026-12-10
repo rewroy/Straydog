@@ -2150,8 +2150,17 @@ from its one GGUF, read on demand as DeepSeek-V4.1's bundles are (`crates/strayd
   The output projection's partial sums are added over the devices' sum link by its GEMV's own launch, the experts' by one launch
   with their combine and the convolution; a prompt's sums go over in 16-byte FP16 writes. A part's column slices are laid out
   again on its device (read as half of each whole row they ran at half the bandwidth).
-- **Partial residency.** The engine and its example (`--experts-gib`) keep part of each layer's experts on the host, the looped
-  layers' first on the device, and the CPU computes them (AVX-512 VNNI for NVFP4 and Q8_0). The server places the model whole.
+- **Partial residency.** Where the whole model does not fit one GPU (two take it whole or not at all), the server keeps the
+  non-routed weights, the K/V of up to 16,384 positions and the largest layer's experts staged on the GPU, fills what is left with
+  whole layers' experts, the looped layers first (they run three times a token), and the CPU computes the rest (AVX-512 VNNI or AVX2
+  for NVFP4, Q8_0 and BF16), its prompt batches 512 rows. The host's experts are copies checked against the files' trees, made once
+  on eight threads, and the mapping's pages then leave the working set. Setup counts this placement (`partial_min_vram`): an RTX
+  5070 Ti with 9.5 GiB of budget started UD-Q4_K_XL in 9 s and decoded about 31 tok/s.
+- **Drafts.** The DSpark drafter (`dspark/`, pinned beside the bundle) drafts on GPU 0 where the whole model is resident: three
+  layers over taps of the model's, a recurrent head, verified in passes of up to eight rows. It pauses where its drafts do not pay
+  (an acceptance under the break-even of the passes it costs) and probes again later, so a reply in prose loses little.
+- **Reasoning effort.** The template takes the level by name (none, minimal, low, medium, high, xhigh) and tells the model its
+  thinking effort (0 to 0.99); the model may think at none too.
 - **Numerics.** A batch's products are FP16-input matrix products, as a resident model's prefill; the decode's are 8-bit
   integer ones on Q8_0 activations (a short prompt's logits KL 1.5e-4 from the F32 activations', the same top tokens). Two
   devices add their halves in another order than one: where a router's choice is close it can move (KL ~2e-3 on a 2.5K-token
