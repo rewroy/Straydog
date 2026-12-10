@@ -417,6 +417,37 @@ fn inkling_gpus(gpus: usize) -> u64 {
     gpus.min(2) as u64
 }
 
+/// What a partially resident Inkling-2-Mini's GPU holds before any routed expert, and the largest layer's routed experts it stages,
+/// as the server's placement measured them (the non-routed weights uploaded): UD-Q4_K_XL 1730 and 1035 MiB, UD-Q8_K_XL 3082 and
+/// 1946 MiB. Another file of the architecture: its dense bytes, and twice a layer's average experts.
+fn inkling_partial_weights(entry: &Entry) -> (u64, u64) {
+    match (entry.id.provider, entry.id.quant) {
+        (UNSLOTH, "UD-Q4_K_XL") => (1730 << 20, 1035 << 20),
+        (UNSLOTH, "UD-Q8_K_XL") => (3082 << 20, 1946 << 20),
+        _ => (entry.footprint.dense, entry.footprint.experts / 24 * 2),
+    }
+}
+
+/// The context a partially resident Inkling-2-Mini's placement reserves the K/V of before its experts, at the most: it takes the
+/// rest of the context from what the experts leave (`arch::inkling2::place`).
+const INKLING_PARTIAL_CONTEXT: u64 = 16_384;
+
+/// What a partially resident Inkling-2-Mini takes of its one GPU besides the experts it keeps there with `context` tokens asked for
+/// (`arch::inkling2::partial_min_vram`: the non-routed weights, its pass buffers, the largest layer's experts staged, the K/V).
+fn inkling_partial_floor(entry: &Entry, context: u64) -> u64 {
+    let (weights, staged) = inkling_partial_weights(entry);
+    straydog_engine::arch::inkling2::partial_min_vram(weights, staged, entry.footprint.state_per_token, context.min(INKLING_PARTIAL_CONTEXT))
+}
+
+/// The routed experts a partially resident Inkling-2-Mini keeps on its GPU at the least: none (the staged layer is in the floor).
+const INKLING_MIN_EXPERTS: u64 = 0;
+
+/// The host memory a partially resident Inkling-2-Mini takes for the `beyond` bytes of experts its GPU does not hold: the checked
+/// copies of its partial layers' experts, about those bytes.
+fn inkling_host_bytes(beyond: u64) -> u64 {
+    beyond
+}
+
 /// A Qwen3.8 prefill batch below 48 GiB of budgets (`worker::plan`).
 const PARTIAL_BATCH: u64 = 1024;
 
@@ -466,8 +497,9 @@ pub fn min_vram(entry: &Entry, gpus: usize, context: u64) -> u64 {
         return counted(entry, gpus, context) + gpus as u64 * working(&entry.architecture).arena;
     }
     if entry.architecture == straydog_engine::arch::inkling2::ARCHITECTURE {
+        // (whole on one or two GPUs, or partially resident on the first: the less of the two)
         let parts = inkling_gpus(gpus);
-        return inkling_per_gpu(entry, parts, context) * parts;
+        return (inkling_per_gpu(entry, parts, context) * parts).min(inkling_partial_floor(entry, context) + INKLING_MIN_EXPERTS);
     }
     const STEP: u64 = 16 << 20;
     let least = (1..(1 << 16)).map(|steps| steps * STEP).find(|&budget| partial_room(entry, &vec![budget; gpus], context).is_some());
@@ -518,11 +550,20 @@ fn fit_on(windows: bool, entry: &Entry, machine: &Machine, context: u64) -> Fit 
         let per_gpu = inkling_per_gpu(entry, parts, context);
         let margins: u64 = machine.gpus.iter().take(parts as usize).map(|gpu| margin_on(windows, gpu.total)).sum();
         let has: u64 = machine.gpus.iter().take(parts as usize).map(free_for_auto).sum();
-        return if budgets.iter().take(parts as usize).all(|&budget| budget >= per_gpu) {
-            Fit::Vram
-        } else {
-            Fit::TooLittleVram { needs: per_gpu * parts + margins, has }
-        };
+        if budgets.iter().take(parts as usize).all(|&budget| budget >= per_gpu) {
+            return Fit::Vram;
+        }
+        // (else on the first GPU alone, the experts it cannot hold computed on the host: a tensor-parallel part keeps them all)
+        let floor = inkling_partial_floor(entry, context) + INKLING_MIN_EXPERTS;
+        let first = budgets[0];
+        if first >= floor {
+            let room = first - floor + INKLING_MIN_EXPERTS;
+            let beyond = entry.footprint.experts.saturating_sub(room);
+            if inkling_host_bytes(beyond) <= share.saturating_sub(HOST_OTHER) {
+                return Fit::Ram(beyond);
+            }
+        }
+        return Fit::TooLittleVram { needs: (floor + machine.gpus.first().map_or(0, |gpu| margin_on(windows, gpu.total))).min(per_gpu * parts + margins), has };
     }
     if entry.architecture == "deepseek41" {
         if budget < min_vram(entry, gpus, context) {
@@ -1094,11 +1135,17 @@ pub(crate) mod tests {
     fn inkling_fits_whole_in_vram_or_says_what_it_needs() {
         let entry = |quant| Entry::of(Id { model: bundle::INKLING, provider: UNSLOTH, quant }).unwrap();
         let (q4, q8) = (entry("UD-Q4_K_XL"), entry("UD-Q8_K_XL"));
+        // (a 16 GiB GPU under Windows: the experts it cannot hold in host memory)
         match fit_on(true, &q4, &machine(1, 16 * GIB, 64 * GIB), 16_384) {
-            Fit::TooLittleVram { needs, .. } => assert!((17 * GIB..22 * GIB).contains(&needs), "needs {needs}"),
+            Fit::Ram(beyond) => assert!((2 * GIB..8 * GIB).contains(&beyond), "{beyond} bytes on the host"),
             other => panic!("UD-Q4_K_XL on 16 GiB: {other:?}"),
         }
-        assert!(min_vram(&q4, 1, 16_384) < 20 * GIB);
+        // (a 4 GiB GPU holds not even what stays on the GPU)
+        match fit_on(true, &q4, &machine(1, 4 * GIB, 64 * GIB), 16_384) {
+            Fit::TooLittleVram { needs, .. } => assert!((4 * GIB..8 * GIB).contains(&needs), "needs {needs}"),
+            other => panic!("UD-Q4_K_XL on 4 GiB: {other:?}"),
+        }
+        assert!(min_vram(&q4, 1, 16_384) < 6 * GIB);
         assert_eq!(fit_on(false, &q8, &machine(2, 32 * GIB, 128 * GIB), 262_144), Fit::Vram);
         assert_eq!(fit_on(false, &q4, &machine(1, 32 * GIB, 128 * GIB), 131_072), Fit::Vram);
     }
