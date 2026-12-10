@@ -14,7 +14,7 @@ use serde_json::json;
 
 use super::drafter::{self, Drafter, Policy, Rings, MAX_SLOTS};
 use super::dspark::Dspark;
-use super::engine::{divided, forward_split, full_snapshot_bytes, pass_row_bytes, score_bytes, verify_split, Engine, Settings as EngineSettings, Snapshot,
+use super::engine::{divided, forward_split, full_snapshot_bytes, pass_row_bytes, score_bytes, verify_split, work_fixed_bytes, Engine, Settings as EngineSettings, Snapshot,
                     ATTENTION_ROWS, EXPANSIONS, OWN_ROWS, TAP_LAYERS, TAP_ROWS};
 use super::Hparams;
 use crate::arch::served::{self, Draw, Placed, Proposal, Session, Settings};
@@ -136,6 +136,10 @@ struct Drafting {
     deciding: bool,
     /// Whether the verify pass to come checks DSpark's draft: the policy learns how much of it was kept.
     drafted: bool,
+    /// Trailing rows currently sitting in the target engine's tap waiting to be injected into DSpark's
+    /// rings. Deferred across long prefill chunks so intermediate chunks whose 128-row window is fully
+    /// overwritten by the next chunk pay zero injection work.
+    pending_inject: usize,
     /// Tests only: verify this many of every draft, whatever the policy (which times the passes) would.
     fixed_width: Option<usize>,
     /// Per checkpoint slot, the rings of the sequence it holds.
@@ -149,7 +153,7 @@ impl Drafting {
     fn forget(&mut self) {
         self.drafter.forget_from(0);
         self.policy.reset();
-        (self.deciding, self.drafted) = (false, false);
+        (self.deciding, self.drafted, self.pending_inject) = (false, false, 0);
     }
 }
 
@@ -169,9 +173,22 @@ impl served::Engines for Engines {
     fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
         let started = Instant::now();
         self.finish_checkpoints_below(tokens.len())?;
+        // A forward pass that was preceded by a truncated draft does not verify it.
+        if let Some(drafting) = self.drafting.as_mut() {
+            drafting.drafted = false;
+        }
+        // Flush deferred rows before a short pass overwrites the tap; a full-ring (>= TAP_ROWS)
+        // pass overwrites every row of the ring anyway, so previous deferred rows are discarded.
+        if tokens.len() < TAP_ROWS {
+            self.flush_inject()?;
+        } else if let Some(drafting) = self.drafting.as_mut() {
+            drafting.pending_inject = 0;
+        }
         let logits = forward_split(&mut self.engines, tokens)?;
         self.passed(tokens.len(), started);
-        self.inject(tokens.len())?;
+        if let Some(drafting) = self.drafting.as_mut().filter(|d| d.on) {
+            drafting.pending_inject = tokens.len().min(TAP_ROWS);
+        }
         Ok(logits)
     }
 
@@ -380,6 +397,7 @@ impl served::Engines for Engines {
     /// there is no drafter, it is paused, finds none worth it, or lacks the history (the lookup
     /// of the sequence's own text then drafts).
     fn draft(&mut self, anchor: u32, max: usize, draw: Option<Draw>) -> Result<Option<Proposal>, String> {
+        self.flush_inject()?;
         let Some(drafting) = self.drafting.as_mut().filter(|drafting| drafting.on) else { return Ok(None) };
         drafting.deciding = true;
         let engine = &mut self.engines[drafting.engine];
@@ -413,6 +431,7 @@ impl served::Engines for Engines {
     fn verify(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
         let started = Instant::now();
         self.finish_checkpoints_below(tokens.len())?;
+        self.flush_inject()?;
         let logits = verify_split(&mut self.engines, tokens)?;
         self.passed(tokens.len(), started);
         Ok(logits)
@@ -425,8 +444,9 @@ impl served::Engines for Engines {
             if std::mem::take(&mut drafting.drafted) {
                 drafting.policy.verified(keep.saturating_sub(1));
             }
+            drafting.pending_inject = keep.min(TAP_ROWS);
         }
-        self.inject(keep)
+        Ok(())
     }
 
     fn checkpoints(&self) -> usize {
@@ -586,6 +606,9 @@ impl served::Engines for Engines {
         for oldest in given_up {
             self.saved[oldest] = None;
             self.order.retain(|&held| held != oldest);
+            if let Some(drafting) = self.drafting.as_mut() {
+                drafting.rings[oldest] = None;
+            }
         }
         if let Some(drafting) = self.drafting.as_mut() {
             drafting.rings[slot] = None;
@@ -625,6 +648,18 @@ impl Engines {
         }
     }
 
+    /// Flush any deferred trailing tap rows into DSpark's rings.
+    fn flush_inject(&mut self) -> Result<(), String> {
+        let kept = match self.drafting.as_mut().filter(|drafting| drafting.on) {
+            Some(drafting) => std::mem::take(&mut drafting.pending_inject),
+            None => 0,
+        };
+        if kept > 0 {
+            self.inject(kept)?;
+        }
+        Ok(())
+    }
+
     /// DSpark's history after a pass (or a rewind of one): the first `kept` rows of what the last
     /// pass's tap kept, at the positions up to the engine's.
     fn inject(&mut self, kept: usize) -> Result<(), String> {
@@ -632,6 +667,9 @@ impl Engines {
         let engine = &mut self.engines[drafting.engine];
         let end = engine.position();
         let kept = kept.min(TAP_ROWS).min(end);
+        if kept == 0 {
+            return Ok(());
+        }
         let positions: Vec<i32> = (end - kept..end).map(|at| at as i32).collect();
         drafting.drafter.inject(&mut engine.beside()?, &positions)
     }
@@ -663,13 +701,15 @@ impl Engines {
     #[doc(hidden)]
     pub fn dspark_history(&self) -> Option<bool> {
         let drafting = self.drafting.as_ref()?;
-        Some(drafting.drafter.has_history(self.engines[drafting.engine].position()))
+        let position = self.engines[drafting.engine].position();
+        Some(drafting.drafter.has_history_with(position, drafting.pending_inject))
     }
 
     /// Tests only: DSpark's draft of `slots` tokens after `anchor` at the held position and its
     /// confidences, whatever its policy (None: no drafter).
     #[doc(hidden)]
     pub fn dspark_probe(&mut self, anchor: u32, slots: usize) -> Result<Option<drafter::Draft>, String> {
+        self.flush_inject()?;
         let Some(drafting) = self.drafting.as_mut() else { return Ok(None) };
         let engine = &mut self.engines[drafting.engine];
         let position = engine.position();
@@ -689,6 +729,9 @@ impl Engines {
                 Err(error) => {
                     self.saved[slot] = None;
                     self.order.retain(|&held| held != slot);
+                    if let Some(drafting) = self.drafting.as_mut() {
+                        drafting.rings[slot] = None;
+                    }
                     return Err(error);
                 }
             }
@@ -703,26 +746,34 @@ impl Engines {
     /// captured position, to checkpoint `slot`: room first, the copy after (the budget bounds the host memory at its peak too;
     /// the kept slot, the conversation root's, gives its up last).
     fn save_snapshots(&mut self, slot: usize, captured: bool) -> Result<(), String> {
-        // (the slot's snapshots, or one given up for room, are taken again in place: Engine::snapshot_into)
+        // Always clear the target slot (and its DSpark rings) even if the new snapshot exceeds the
+        // budget so `Engines::holds(slot)` never reports a stale snapshot from an earlier conversation
+        // under the new slot metadata, while leaving all other slots intact when returning early.
         let mut reuse = self.saved[slot].take();
         self.order.retain(|&held| held != slot);
-        // Room first, the copy after: the budget bounds the host memory at its peak too. The kept
-        // slot (the conversation root's) gives its up last.
+        if let Some(drafting) = self.drafting.as_mut() {
+            drafting.rings[slot] = None;
+        }
         let required: u64 = self.engines.iter().map(Engine::snapshot_bytes).sum();
         let kept = self.kept.filter(|&kept| kept != slot);
-        let held: Vec<(usize, u64)> = self.order.iter().filter(|&&held| Some(held) != kept).chain(kept.iter().filter(|kept| self.order.contains(kept)))
+        let held: Vec<(usize, u64)> = self.order.iter().filter(|&&held| Some(held) != kept)
+            .chain(kept.iter().filter(|kept| self.order.contains(kept)))
             .map(|&held| (held, self.saved[held].iter().flatten().map(Snapshot::bytes).sum())).collect();
         let Some(given_up) = evictions(&held, required, self.budget) else { return Ok(()) };
         for oldest in given_up {
             let freed = self.saved[oldest].take();
             reuse = reuse.or(freed);
             self.order.retain(|&held| held != oldest);
+            if let Some(drafting) = self.drafting.as_mut() {
+                drafting.rings[oldest] = None;
+            }
         }
         let mut snapshots = reuse.unwrap_or_default();
         snapshots.resize_with(self.engines.len(), Snapshot::default);
         for (engine, snapshot) in self.engines.iter_mut().zip(&mut snapshots) {
             if captured { engine.snapshot_captured_into(snapshot)? } else { engine.snapshot_into(snapshot)? }
         }
+        self.flush_inject()?;
         if let Some(drafting) = self.drafting.as_mut() {
             drafting.rings[slot] = None;
             if drafting.on {
@@ -754,6 +805,9 @@ impl Engines {
             if let Err(error) = copied {
                 self.saved[slot] = None;
                 self.order.retain(|&held| held != slot);
+                if let Some(drafting) = self.drafting.as_mut() {
+                    drafting.rings[slot] = None;
+                }
                 self.hold_pending();
                 return Err(error);
             }
@@ -784,6 +838,9 @@ impl Engines {
             if let Err(error) = copied {
                 self.saved[slot] = None;
                 self.order.retain(|&held| held != slot);
+                if let Some(drafting) = self.drafting.as_mut() {
+                    drafting.rings[slot] = None;
+                }
                 return Err(error);
             }
         }
@@ -1019,13 +1076,9 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
     // DSpark, when its file is there: opened (and its layout checked against the model's), and
     // the VRAM it takes counted with the engine it sits beside.
     let device_vram = |device: usize| settings.devices.iter().position(|&other| other == device).map_or(0, |at| settings.vram_bytes[at]);
-    let (dspark_files, dspark_plan) = match open_dspark(root, id, data_dir, &files, &groups, &device_vram)? {
+    let (mut dspark_files, mut dspark_plan) = match open_dspark(root, id, data_dir, &files, &groups, &device_vram)? {
         Some((files, plan)) => (Some(files), Some(plan)),
         None => (None, None),
-    };
-    let dspark_bytes = |group: usize| -> u64 {
-        dspark_plan.as_ref().filter(|plan| plan.engine == group)
-            .map_or(0, |plan| drafter::footprint(0, groups[group].0.len(), hp.vocabulary, plan.resident))
     };
     // The largest of the engine's layers' experts, each device holding its rows of it (whole
     // 256-byte units, as the store lays them out): the store takes VRAM as so many of these.
@@ -1066,7 +1119,31 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
         // (and the index scores of a pass's rows over the whole context: lent to the store past what a pass
         // reaches, as the pass buffers are, but taken from the card like them)
         let scores = score_bytes(batch.min(ATTENTION_ROWS), settings.context);
-        let fixed = resident + state(range) + rows + scores + SCRATCH + expansions + RESERVE + dspark_bytes(index);
+        let work_fixed = work_fixed_bytes(&hp, batch.min(ATTENTION_ROWS), devices.len(), range.end == layers);
+        let fixed_base = resident + state(range) + rows + work_fixed + scores + SCRATCH + expansions + RESERVE;
+        let dspark_cost = if let Some(plan) = dspark_plan.as_mut().filter(|plan| plan.engine == index) {
+            let cost = drafter::footprint(0, devices.len(), hp.vocabulary, plan.resident);
+            if fixed_base.saturating_add(cost) <= vram {
+                cost
+            } else {
+                let min_cost = drafter::footprint(0, devices.len(), hp.vocabulary, [0, 0, 0]);
+                if fixed_base.saturating_add(min_cost) <= vram {
+                    eprintln!("Straydog DSpark: reduced resident experts from {:?} to [0, 0, 0] to fit {:.1} GiB VRAM on GPU {devices:?}",
+                              plan.resident, vram as f64 / (1u64 << 30) as f64);
+                    plan.resident = [0, 0, 0];
+                    min_cost
+                } else {
+                    eprintln!("Straydog DSpark: left out to fit within {:.1} GiB VRAM on GPU {devices:?}",
+                              vram as f64 / (1u64 << 30) as f64);
+                    dspark_plan = None;
+                    dspark_files = None;
+                    0
+                }
+            }
+        } else {
+            0
+        };
+        let fixed = fixed_base + dspark_cost;
         let free = vram.checked_sub(fixed)
             .ok_or_else(|| format!("DeepSeek-V4.1 layers {range:?} need more than {:.1} GiB of VRAM on GPU {devices:?}", vram as f64 / (1u64 << 30) as f64))?;
         // Each device's share of an expert is 1/parts of a slot: free / share experts.
@@ -1137,7 +1214,8 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
     })?;
     let drafting = match (dspark_files, dspark_plan, drafter) {
         (Some(files), Some(plan), Some(drafter)) => Some(Drafting {
-            drafter, policy: Policy::default(), engine: plan.engine, resident: plan.resident, on: true, deciding: false, drafted: false, fixed_width: fixed_width(), rings: (0..checkpoint_slots()).map(|_| None).collect(),
+            drafter, policy: Policy::default(), engine: plan.engine, resident: plan.resident, on: true, deciding: false, drafted: false,
+            pending_inject: 0, fixed_width: fixed_width(), rings: (0..checkpoint_slots()).map(|_| None).collect(),
             _files: files,
         }),
         _ => None,
@@ -1310,5 +1388,23 @@ mod tests {
         assert_eq!(auto_batch(16 * GIB, per_row), 4096);
         assert_eq!(auto_batch(8 * GIB, per_row), 2048);
         assert_eq!(auto_batch(GIB, per_row), 256);
+    }
+
+    #[test]
+    fn work_fixed_bytes_counts_shard_batch_buffers() {
+        let mut hp = hparams();
+        hp.width = 5120;
+        hp.heads = 64;
+        hp.q_rank = 1536;
+        hp.out_groups = 16;
+        hp.out_rank = 256;
+        hp.experts = 256;
+        hp.experts_used = 8;
+        hp.expert_ff = 2048;
+        hp.hc = 4;
+        hp.vocabulary = 129_280;
+        let bytes = work_fixed_bytes(&hp, ATTENTION_ROWS, 1, true);
+        // Attention Q/O (64 MiB) + Engram/HC/experts/head (~60+ MiB) should be in the 100..200 MiB band.
+        assert!(bytes > (100 << 20) && bytes < (200 << 20), "bytes={bytes}");
     }
 }

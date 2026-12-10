@@ -63,7 +63,7 @@ mod shard;
 mod snapshot;
 
 pub use attention::{
-    divided, forward_split, pass_row_bytes, verify_split, ATTENTION_ROWS,
+    divided, forward_split, pass_row_bytes, verify_split, work_fixed_bytes, ATTENTION_ROWS,
 };
 #[allow(unused_imports)]
 use attention::*;

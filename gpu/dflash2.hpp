@@ -885,10 +885,10 @@ __device__ __forceinline__ void dflash2_attn_accum(
 // block (Qwen4's 16 Q / 2 KV: a row sees the block's rows up to its own).
 // Reads committed K/V from FP16 ring [ring_begin, ring_end) and ephemeral noise K/V from qkv [start_pos, start_pos + steps).
 // Reads {start_pos, ring_begin, ring_end} from params[0..3] so the full 5-layer denoiser can be graph-captured.
-// Grid: dim3(q_heads / 2, steps), Block: 512 (16 warps of 32 lanes; each block handles 2 Q heads of one KV head,
-// filling all 64 CUs on RDNA4 in TP=2 mode while halving register pressure and serial reduction barriers).
+// Grid: dim3(q_heads / 2, (steps + 1) / 2), Block: 256 (8 warps of 32 lanes; each block handles 2 Q heads x 2 draft rows = 4 queries
+// sharing every FP16 KV ring read, halving KV bandwidth and block-reduction work with zero stack spill).
 // Optionally quantizes output directly into Q8_0 staging (q8_xq/q8_xd) for o_proj and skips F32 global output when out == nullptr.
-__global__ void __launch_bounds__(512) dflash2_sliding_attention_kernel(
+__global__ void __launch_bounds__(256) dflash2_sliding_attention_kernel(
     const float* qkv, size_t qkv_stride, const __half* k_ring, const __half* v_ring,
     const uint64_t* params, size_t steps, float* out,
     uint32_t* q8_xq = nullptr, float* q8_xd = nullptr,
@@ -904,36 +904,42 @@ __global__ void __launch_bounds__(512) dflash2_sliding_attention_kernel(
     const size_t kv_head = blockIdx.x / pairs;
     const size_t q_pair = blockIdx.x % pairs;
     const size_t q_head0 = kv_head * q_per_kv + q_pair * 2;
-    const size_t q_row = blockIdx.y;
-    const size_t q_pos = start_pos + q_row;
-    const unsigned warp = threadIdx.x / 32;
-    const unsigned lane = threadIdx.x % 32;
+    const size_t row0 = size_t(blockIdx.y) * 2;
+    const size_t row1 = row0 + 1 < steps ? row0 + 1 : steps - 1;
+    const size_t q_pos0 = start_pos + row0;
+    const size_t q_pos1 = start_pos + row1;
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
     const unsigned d0 = lane * 4;
-    const float* q_base = qkv + q_row * qkv_stride + q_head0 * dflash2_head_dim + d0;
-    float4 qv[2];
-    #pragma unroll
-    for (int g = 0; g < 2; ++g) {
-        qv[g] = *reinterpret_cast<const float4*>(q_base + size_t(g) * dflash2_head_dim);
-    }
+    const float* q_base0 = qkv + row0 * qkv_stride + q_head0 * dflash2_head_dim + d0;
+    const float* q_base1 = qkv + row1 * qkv_stride + q_head0 * dflash2_head_dim + d0;
+    float4 qv[4];
+    qv[0] = *reinterpret_cast<const float4*>(q_base0);
+    qv[1] = *reinterpret_cast<const float4*>(q_base0 + dflash2_head_dim);
+    qv[2] = *reinterpret_cast<const float4*>(q_base1);
+    qv[3] = *reinterpret_cast<const float4*>(q_base1 + dflash2_head_dim);
     const float scale = 0.08838834764831845f; // 1 / sqrt(128)
     // Exact sliding window: |q_pos - k_pos| < 2048 -> k_pos in [min_k, q_pos + 2048); causal: k_pos <= q_pos.
-    const size_t min_k = q_pos >= dflash2_window ? q_pos - dflash2_window + 1 : 0;
-    const size_t valid_begin = ring_begin > min_k ? ring_begin : min_k;
-    const size_t max_k = causal ? q_pos + 1 : q_pos + dflash2_window;
-    const size_t valid_end = ring_end < max_k ? ring_end : max_k;
+    const size_t min_k0 = q_pos0 >= dflash2_window ? q_pos0 - dflash2_window + 1 : 0;
+    const size_t min_k1 = q_pos1 >= dflash2_window ? q_pos1 - dflash2_window + 1 : 0;
+    const size_t max_k0 = causal ? q_pos0 + 1 : q_pos0 + dflash2_window;
+    const size_t max_k1 = causal ? q_pos1 + 1 : q_pos1 + dflash2_window;
+    const size_t valid_begin = ring_begin > min_k0 ? ring_begin : min_k0;
+    const size_t valid_end = ring_end < max_k1 ? ring_end : max_k1;
     const size_t ctx_count = valid_end > valid_begin ? valid_end - valid_begin : 0;
 
-    float m[2], l[2], o0[2], o1[2], o2[2], o3[2];
+    float m[4], l[4], o0[4], o1[4], o2[4], o3[4];
     #pragma unroll
-    for (int g = 0; g < 2; ++g) {
-        m[g] = -INFINITY; l[g] = 0.0f;
-        o0[g] = 0.0f; o1[g] = 0.0f; o2[g] = 0.0f; o3[g] = 0.0f;
+    for (int q = 0; q < 4; ++q) {
+        m[q] = -INFINITY; l[q] = 0.0f;
+        o0[q] = 0.0f; o1[q] = 0.0f; o2[q] = 0.0f; o3[q] = 0.0f;
     }
 
-    // 1) Committed FP16 sliding KV ring (branchless window, bitmask wrap, 2x GQA KV sharing, 16 warps/block).
+    // 1) Committed FP16 sliding KV ring (4x query reuse per KV read: 2 Q heads x 2 draft rows, 8 warps/block).
     const size_t head_off = kv_head * dflash2_head_dim + d0;
-    for (size_t idx = warp; idx < ctx_count; idx += 16) {
-        const size_t slot = (valid_begin + idx) & (dflash2_window - 1);
+    for (size_t idx = warp; idx < ctx_count; idx += 8) {
+        const size_t k_pos = valid_begin + idx;
+        const size_t slot = k_pos & (dflash2_window - 1);
         const size_t off = slot * kv_dim + head_off;
         const uint2 kh = *reinterpret_cast<const uint2*>(k_ring + off);
         const uint2 vh = *reinterpret_cast<const uint2*>(v_ring + off);
@@ -942,78 +948,89 @@ __global__ void __launch_bounds__(512) dflash2_sliding_attention_kernel(
         memcpy(&vh0, &vh.x, 4); memcpy(&vh1, &vh.y, 4);
         const float k0 = __low2float(kh0), k1 = __high2float(kh0), k2 = __low2float(kh1), k3 = __high2float(kh1);
         const float v0 = __low2float(vh0), v1 = __high2float(vh0), v2 = __low2float(vh1), v3 = __high2float(vh1);
-        float d_acc[2];
+        float d_acc[4];
         #pragma unroll
-        for (int g = 0; g < 2; ++g) {
-            d_acc[g] = fmaf(qv[g].x, k0, fmaf(qv[g].y, k1, fmaf(qv[g].z, k2, qv[g].w * k3)));
+        for (int q = 0; q < 4; ++q) {
+            d_acc[q] = fmaf(qv[q].x, k0, fmaf(qv[q].y, k1, fmaf(qv[q].z, k2, qv[q].w * k3)));
         }
         #pragma unroll
         for (unsigned offset = 16; offset; offset /= 2) {
             #pragma unroll
-            for (int g = 0; g < 2; ++g) d_acc[g] += __shfl_xor(d_acc[g], offset, 32);
+            for (int q = 0; q < 4; ++q) d_acc[q] += __shfl_xor(d_acc[q], offset, 32);
         }
-        #pragma unroll
-        for (int g = 0; g < 2; ++g) {
-            dflash2_attn_accum(d_acc[g] * scale, v0, v1, v2, v3, m[g], l[g], o0[g], o1[g], o2[g], o3[g]);
+        if (k_pos >= min_k0 && k_pos < max_k0) {
+            dflash2_attn_accum(d_acc[0] * scale, v0, v1, v2, v3, m[0], l[0], o0[0], o1[0], o2[0], o3[0]);
+            dflash2_attn_accum(d_acc[1] * scale, v0, v1, v2, v3, m[1], l[1], o0[1], o1[1], o2[1], o3[1]);
+        }
+        if (k_pos >= min_k1 && k_pos < max_k1) {
+            dflash2_attn_accum(d_acc[2] * scale, v0, v1, v2, v3, m[2], l[2], o0[2], o1[2], o2[2], o3[2]);
+            dflash2_attn_accum(d_acc[3] * scale, v0, v1, v2, v3, m[3], l[3], o0[3], o1[3], o2[3], o3[3]);
         }
     }
 
-    // 2) Ephemeral noise-block K/V (steps <= 8 -> at most 1 iteration on warps 0..steps-1; causal: the rows up to q_row).
-    const size_t noise_end = causal ? q_row + 1 : steps;
-    for (size_t n_row = warp; n_row < noise_end; n_row += 16) {
+    // 2) Ephemeral noise-block K/V (steps <= 8 -> at most 1 iteration across 8 warps; causal: rows up to q_row).
+    const size_t noise_end = causal ? row1 + 1 : steps;
+    for (size_t n_row = warp; n_row < noise_end; n_row += 8) {
         const float* base = qkv + n_row * qkv_stride + q_dim + head_off;
         const float4 kv = *reinterpret_cast<const float4*>(base);
         const float4 vv = *reinterpret_cast<const float4*>(base + kv_dim);
-        float d_acc[2];
+        float d_acc[4];
         #pragma unroll
-        for (int g = 0; g < 2; ++g) {
-            d_acc[g] = fmaf(qv[g].x, kv.x, fmaf(qv[g].y, kv.y, fmaf(qv[g].z, kv.z, qv[g].w * kv.w)));
+        for (int q = 0; q < 4; ++q) {
+            d_acc[q] = fmaf(qv[q].x, kv.x, fmaf(qv[q].y, kv.y, fmaf(qv[q].z, kv.z, qv[q].w * kv.w)));
         }
         #pragma unroll
         for (unsigned offset = 16; offset; offset /= 2) {
             #pragma unroll
-            for (int g = 0; g < 2; ++g) d_acc[g] += __shfl_xor(d_acc[g], offset, 32);
+            for (int q = 0; q < 4; ++q) d_acc[q] += __shfl_xor(d_acc[q], offset, 32);
         }
-        #pragma unroll
-        for (int g = 0; g < 2; ++g) {
-            dflash2_attn_accum(d_acc[g] * scale, vv.x, vv.y, vv.z, vv.w, m[g], l[g], o0[g], o1[g], o2[g], o3[g]);
+        if (!causal || n_row <= row0) {
+            dflash2_attn_accum(d_acc[0] * scale, vv.x, vv.y, vv.z, vv.w, m[0], l[0], o0[0], o1[0], o2[0], o3[0]);
+            dflash2_attn_accum(d_acc[1] * scale, vv.x, vv.y, vv.z, vv.w, m[1], l[1], o0[1], o1[1], o2[1], o3[1]);
+        }
+        if (!causal || n_row <= row1) {
+            dflash2_attn_accum(d_acc[2] * scale, vv.x, vv.y, vv.z, vv.w, m[2], l[2], o0[2], o1[2], o2[2], o3[2]);
+            dflash2_attn_accum(d_acc[3] * scale, vv.x, vv.y, vv.z, vv.w, m[3], l[3], o0[3], o1[3], o2[3], o3[3]);
         }
     }
 
-    __shared__ float sm[16];
-    __shared__ float sl[16];
-    __shared__ float so[16][128];
+    __shared__ float sm[8];
+    __shared__ float sl[8];
+    __shared__ float so[8][128];
     #pragma unroll
-    for (int g = 0; g < 2; ++g) {
-        if (lane == 0) { sm[warp] = m[g]; sl[warp] = l[g]; }
-        so[warp][d0 + 0] = o0[g];
-        so[warp][d0 + 1] = o1[g];
-        so[warp][d0 + 2] = o2[g];
-        so[warp][d0 + 3] = o3[g];
-        __syncthreads();
-        if (threadIdx.x < 128) {
-            const unsigned dim = threadIdx.x;
-            float m_all = -INFINITY;
-            #pragma unroll
-            for (int w = 0; w < 16; ++w) m_all = fmaxf(m_all, sm[w]);
-            float l_all = 0.0f, acc = 0.0f;
-            #pragma unroll
-            for (int w = 0; w < 16; ++w) {
-                if (sm[w] != -INFINITY) {
-                    const float sw = __expf(sm[w] - m_all);
-                    l_all = fmaf(sl[w], sw, l_all);
-                    acc = fmaf(so[w][dim], sw, acc);
+    for (int q = 0; q < 4; ++q) {
+        const size_t q_row = (q < 2) ? row0 : (row0 + 1);
+        const size_t q_head = q_head0 + size_t(q & 1);
+        if (q_row < steps) {
+            if (lane == 0) { sm[warp] = m[q]; sl[warp] = l[q]; }
+            so[warp][d0 + 0] = o0[q];
+            so[warp][d0 + 1] = o1[q];
+            so[warp][d0 + 2] = o2[q];
+            so[warp][d0 + 3] = o3[q];
+            __syncthreads();
+            if (threadIdx.x < 128) {
+                const unsigned dim = threadIdx.x;
+                float m_all = -INFINITY;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) m_all = fmaxf(m_all, sm[w]);
+                float l_all = 0.0f, acc = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    if (sm[w] != -INFINITY) {
+                        const float sw = __expf(sm[w] - m_all);
+                        l_all = fmaf(sl[w], sw, l_all);
+                        acc = fmaf(so[w][dim], sw, acc);
+                    }
+                }
+                const float out_val = l_all > 0.0f ? acc / l_all : 0.0f;
+                if (out) out[(q_row * q_heads + q_head) * dflash2_head_dim + dim] = out_val;
+                if (q8_xq) {
+                    dflash2_warp_store_q8(out_val, dim & 31u, q_row, q_head * 4 + (dim >> 5),
+                                          steps, q_dim / 32, q8_xq, q8_xd);
                 }
             }
-            const float out_val = l_all > 0.0f ? acc / l_all : 0.0f;
-            const size_t q_head = q_head0 + size_t(g);
-            if (out) out[(q_row * q_heads + q_head) * dflash2_head_dim + dim] = out_val;
-            if (q8_xq) {
-                dflash2_warp_store_q8(out_val, dim & 31u, q_row, q_head * 4 + (dim >> 5),
-                                      steps, q_dim / 32, q8_xq, q8_xd);
-            }
+            if (q < 3) __syncthreads();
         }
-        if (g == 0) __syncthreads();
     }
 }
 
@@ -1349,7 +1366,7 @@ void dflash2_draft(Device& d, size_t start_pos, size_t block_size, const float* 
 
             const bool q8_o = d.q8_wide && ly.o_proj.kind == 8;
             const size_t layer_off = l * dflash2_window * kv_dim;
-            dflash2_sliding_attention_kernel<<<dim3(unsigned(q_heads / 2), unsigned(block_size)), 512, 0, d.stream>>>(
+            dflash2_sliding_attention_kernel<<<dim3(unsigned(q_heads / 2), unsigned((block_size + 1) / 2)), 256, 0, d.stream>>>(
                 qkv, qkv_stride, s.k_ring + layer_off, s.v_ring + layer_off,
                 params, block_size, q8_o ? nullptr : attn_out,
                 q8_o ? q8_xq : nullptr, q8_o ? q8_xd : nullptr, q_heads, kv_heads, sh.causal);

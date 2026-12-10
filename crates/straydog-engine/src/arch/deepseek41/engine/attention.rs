@@ -446,6 +446,34 @@ pub fn verify_split<T: Tensors>(engines: &mut [Engine<'_, T>], tokens: &[u32]) -
     split_pass(engines, tokens, true)
 }
 
+/// Fixed per-device work buffers allocated in [`Shard::new`] independent of `pass_row_bytes` and
+/// `score_bytes` (attention Q/output, index queries, Engram buffers, HC workspace, expert products,
+/// and logits head). Counted in placement so small-VRAM GPUs do not oversubscribe expert slots.
+pub fn work_fixed_bytes(hp: &Hparams, batch: usize, parts: usize, has_head: bool) -> u64 {
+    let b = batch.min(ATTENTION_ROWS);
+    let parts = parts.max(1);
+    let engram_dim = hp.engram.as_ref().map_or(1, |e| e.head_dim);
+    let floats = b * hp.q_rank
+        + hp.q_rank
+        + 2 * b * hp.heads * hp.head_dim
+        + b * hp.head_dim
+        + b * hp.out_groups * hp.out_rank
+        + 2 * (b + 1) * hp.head_dim
+        + (b + 1)
+        + b * hp.index_heads * hp.index_dim
+        + b * hp.index_heads
+        + (b + 1) * hp.experts
+        + b
+        + b * hp.engram_columns() * engram_dim
+        + b * (hp.hc + 1) * hp.width
+        + if has_head { VERIFY_ROWS * hp.vocabulary / parts + 1 } else { 1 }
+        + b * hp.width.div_ceil(64) * ((2 + hp.hc) * hp.hc + 2)
+        + b
+        + if parts == 2 { b * hp.width } else { 0 }
+        + (3 * SLOT_ROWS * (hp.experts_used + 1) + SLOT_ROWS * hp.experts_used) * hp.expert_ff;
+    (floats as u64) * 4
+}
+
 pub(super) fn split_pass<T: Tensors>(engines: &mut [Engine<'_, T>], tokens: &[u32], verify: bool) -> Result<Vec<f32>> {
     for i in 0..engines.len().saturating_sub(1) {
         if verify { engines[i].verify_pass(tokens)? } else { engines[i].pass(tokens)? };

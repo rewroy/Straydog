@@ -14,6 +14,7 @@ pub const THINK_CLOSE: &str = "</think>";
 const TOOL_CALL_OPEN: &str = "<tool_call>";
 /// DSML: the tool calls follow the answer after a blank line (DeepSeek-V4.1's tag names start
 /// with a space).
+const DSML_CALLS_TAG: &str = "<｜DSML｜ calls";
 const DSML_CALLS_OPEN: &str = "\n\n<｜DSML｜ calls";
 const DSML_CALLS_CLOSE: &str = "</｜DSML｜ calls>";
 
@@ -216,6 +217,7 @@ pub struct ToolCallSplitter {
     carry: String,
     markup: Option<String>,
     line_start: bool,
+    seen_answer: bool,
     format: Markup,
     /// Malformed tool calls [`ToolCallSplitter::finish`] dropped (see `parse_dsml`, `ToolCallSplitter::repair`).
     pub dropped: usize,
@@ -325,6 +327,7 @@ impl ToolCallSplitter {
             carry: String::new(),
             markup: None,
             line_start: true,
+            seen_answer: false,
             format,
             dropped: 0,
             cut: false,
@@ -364,6 +367,23 @@ impl ToolCallSplitter {
             return String::new();
         }
         let mut buffer = std::mem::take(&mut self.carry) + text;
+        if self.format == Markup::Dsml && !self.seen_answer {
+            let trimmed = buffer.trim_start_matches('\n');
+            let lead = buffer.len() - trimmed.len();
+            if lead <= 2 {
+                if trimmed.starts_with(DSML_CALLS_TAG) {
+                    if let Some(writer) = self.writer.as_mut() {
+                        writer.feed(&buffer, &self.parameters);
+                    }
+                    self.markup = Some(buffer);
+                    return String::new();
+                }
+                if trimmed.is_empty() || DSML_CALLS_TAG.starts_with(trimmed) {
+                    self.carry = buffer;
+                    return String::new();
+                }
+            }
+        }
         let (open, start) = match self.format {
             Markup::Qwen => (TOOL_CALL_OPEN, line_tag(&buffer, TOOL_CALL_OPEN, self.line_start)),
             Markup::Qwen4 | Markup::Inkling => (TOOL_CALL_OPEN, buffer.find(TOOL_CALL_OPEN)),
@@ -375,6 +395,9 @@ impl ToolCallSplitter {
                 writer.feed(&markup, &self.parameters);
             }
             self.markup = Some(markup);
+            if !buffer.is_empty() {
+                self.seen_answer = true;
+            }
             return buffer;
         }
         let hold = split_tail(&buffer, open);
@@ -383,6 +406,7 @@ impl ToolCallSplitter {
         }
         if !buffer.is_empty() {
             self.line_start = buffer.ends_with('\n');
+            self.seen_answer = true;
         }
         buffer
     }
@@ -763,14 +787,21 @@ impl CallWriter {
         true
     }
 
-    /// DSML: the calls' open, `>` and the line it ends.
+    /// DSML: the calls' open (with 0 to 2 leading newlines), `>` and the line it ends.
     fn calls(&mut self) -> bool {
-        match self.pending.strip_prefix(DSML_CALLS_OPEN) {
+        let trimmed = self.pending.trim_start_matches('\n');
+        let lead = self.pending.len() - trimmed.len();
+        if lead > 2 {
+            self.part = Part::Done;
+            return true;
+        }
+        match trimmed.strip_prefix(DSML_CALLS_TAG) {
             Some(after) if after.starts_with('>') => {
-                self.pending.drain(..DSML_CALLS_OPEN.len() + 1);
+                self.pending.drain(..lead + DSML_CALLS_TAG.len() + 1);
                 self.part = Part::Invoke;
             }
             Some(after) if after.is_empty() => return false,
+            _ if trimmed.is_empty() || DSML_CALLS_TAG.starts_with(trimmed) => return false,
             _ => self.part = Part::Done,
         }
         true
@@ -1120,58 +1151,119 @@ fn read_until<'a>(text: &'a str, at: usize, stops: &[&'static str]) -> (usize, &
     }
 }
 
-/// DSML tool calls from `\n\n<｜DSML｜ calls` to the end of the text, and the invokes dropped.
-/// Each invoke the reference's parser reads is a call: a string parameter's value is the text
-/// itself, any other's is JSON (one that does not parse goes as a string). An invoke it would
-/// refuse (the model's slip: a mismatched tag, a name used twice) is dropped and the calls around
-/// it kept: the reference fails the whole reply, and its well-formed calls then reached the client
-/// as answer text, which ended an agent's run. None when no invoke reads.
+/// DSML tool calls from `[0..=2 newlines]<｜DSML｜ calls>\n` to the end of the text, and the
+/// invokes dropped. Invokes and parameters are parsed sequentially so DSML tags quoted inside a
+/// parameter's value (such as `<｜DSML｜ invoke`, `</｜DSML｜ parameter>`, or `</｜DSML｜ calls>`)
+/// never split or invalidate surrounding calls. An invoke that does not parse (mismatched tag or
+/// duplicate parameter name) is dropped and the calls around it kept. None when no invoke reads or
+/// non-whitespace trails the calls' close.
 fn parse_dsml(markup: &str) -> Option<(Vec<ToolCall>, usize)> {
-    let body = markup.strip_prefix(DSML_CALLS_OPEN)?;
-    let body = body.strip_prefix(">\n")?;
-    // The calls end at their close, after which only whitespace may follow (the end-of-sentence
-    // token is not text); without one (an answer cut short) at the end.
-    let body = match body.find(DSML_CALLS_CLOSE) {
-        Some(close) if python_strip(&body[close + DSML_CALLS_CLOSE.len()..]).is_empty() => &body[..close],
-        Some(_) => return None,
-        None => body,
-    };
-    let starts: Vec<usize> = body.match_indices(DSML_INVOKE_OPEN).map(|(at, _)| at).collect();
-    if starts.first() != Some(&0) {
+    let trimmed = markup.trim_start_matches('\n');
+    if markup.len() - trimmed.len() > 2 {
         return None;
     }
+    let body = trimmed.strip_prefix(DSML_CALLS_TAG)?.strip_prefix(">\n")?;
     let (mut calls, mut dropped) = (Vec::new(), 0);
-    for (index, &start) in starts.iter().enumerate() {
-        let end = starts.get(index + 1).copied().unwrap_or(body.len());
-        match parse_invoke(&body[start + DSML_INVOKE_OPEN.len()..end]) {
-            Some((namespace, name, arguments)) => calls.push(ToolCall {
-                index: calls.len(),
-                id: format!("call_{}", random_hex(24)),
-                name,
-                arguments,
-                namespace,
-            }),
-            None => dropped += 1,
+    let mut at = 0;
+    while at < body.len() {
+        let rest = &body[at..];
+        if let Some(after) = rest.strip_prefix(DSML_CALLS_CLOSE) {
+            if !python_strip(after).is_empty() {
+                return None;
+            }
+            break;
+        }
+        if !rest.starts_with(DSML_INVOKE_OPEN) {
+            return None;
+        }
+        match parse_invoke_at(body, at + DSML_INVOKE_OPEN.len()) {
+            Ok((next, namespace, name, arguments)) => {
+                calls.push(ToolCall {
+                    index: calls.len(),
+                    id: format!("call_{}", random_hex(24)),
+                    name,
+                    arguments,
+                    namespace,
+                });
+                at = next;
+            }
+            Err(next) => {
+                dropped += 1;
+                match next {
+                    Some(pos) => at = pos,
+                    None => break,
+                }
+            }
         }
     }
     (!calls.is_empty()).then_some((calls, dropped))
 }
 
-/// One invoke after its `<｜DSML｜ invoke` (up to the next invoke or the calls' close): its
-/// namespace, name and JSON arguments, or None when the reference's parser would refuse it.
-fn parse_invoke(invoke: &str) -> Option<(Option<String>, String, String)> {
-    let (next, header, mut stop) = read_until(invoke, 0, &[DSML_PARAMETER_OPEN, DSML_INVOKE_CLOSE]);
+/// Find the end of a malformed DSML invoke starting at `from`, returning the offset of the next
+/// invoke or calls' close (`None` if none follows).
+fn recover_dsml_invoke(body: &str, from: usize) -> Option<usize> {
+    if let Some(close) = body[from..].find(DSML_INVOKE_END) {
+        let after = from + close + DSML_INVOKE_END.len();
+        let next = if body[after..].starts_with('\n') { after + 1 } else { after };
+        if next < body.len() && (body[next..].starts_with(DSML_INVOKE_OPEN) || body[next..].starts_with(DSML_CALLS_CLOSE)) {
+            return Some(next);
+        }
+    }
+    let next_invoke = body[from..].find(DSML_INVOKE_OPEN).map(|pos| from + pos);
+    let next_close = body[from..].find(DSML_CALLS_CLOSE).map(|pos| from + pos);
+    match (next_invoke, next_close) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Parse one DSML invoke starting right after `<｜DSML｜ invoke` at `start` in `body`.
+/// Returns `Ok((next_offset, namespace, name, arguments))` on success, or `Err(recovery_offset)` if
+/// the invoke is malformed.
+fn parse_invoke_at(body: &str, start: usize) -> Result<(usize, Option<String>, String, String), Option<usize>> {
+    let fail = || Err(recover_dsml_invoke(body, start));
+    let (next, header, mut stop) = read_until(body, start, &[DSML_PARAMETER_OPEN, DSML_INVOKE_CLOSE]);
     let mut at = next;
-    let qualified = DSML_NAME.captures(header)?.get(1)?.as_str();
+    let Some(qualified) = DSML_NAME.captures(header).and_then(|c| c.get(1)).map(|m| m.as_str()) else {
+        return fail();
+    };
     let mut arguments: Vec<String> = Vec::new();
     let mut names: Vec<&str> = Vec::new();
     while stop == Some(DSML_PARAMETER_OPEN) {
-        let (next, parameter, _) = read_until(invoke, at, &[DSML_PARAMETER_CLOSE]);
-        at = next;
-        let fields = DSML_PARAMETER.captures(parameter)?;
-        let (name, string, value) = (fields.get(1)?.as_str(), &fields[2], fields.get(3)?.as_str());
+        // Scan for the real `</｜DSML｜ parameter>\n` followed by the next parameter or invoke close
+        // so quoted DSML tags inside string parameter values never prematurely terminate the value.
+        let mut scan = at;
+        let found = loop {
+            let Some(rel) = body[scan..].find(DSML_PARAMETER_CLOSE) else {
+                break None;
+            };
+            let close_start = scan + rel;
+            let close_end = close_start + DSML_PARAMETER_CLOSE.len();
+            if let Some(after_tag) = body[close_end..].strip_prefix(">\n") {
+                if after_tag.starts_with(DSML_PARAMETER_OPEN) {
+                    let next_at = close_end + ">\n".len() + DSML_PARAMETER_OPEN.len();
+                    break Some((close_start, next_at, Some(DSML_PARAMETER_OPEN)));
+                }
+                if after_tag.starts_with(DSML_INVOKE_CLOSE) {
+                    let next_at = close_end + ">\n".len() + DSML_INVOKE_CLOSE.len();
+                    break Some((close_start, next_at, Some(DSML_INVOKE_CLOSE)));
+                }
+            }
+            scan = close_end;
+        };
+        let Some((close_start, next_at, after)) = found else {
+            return fail();
+        };
+        let parameter = &body[at..close_start];
+        let Some(fields) = DSML_PARAMETER.captures(parameter) else {
+            return fail();
+        };
+        let (Some(name_m), Some(val_m)) = (fields.get(1), fields.get(3)) else {
+            return fail();
+        };
+        let (name, string, value) = (name_m.as_str(), &fields[2], val_m.as_str());
         if names.contains(&name) {
-            return None;
+            return fail();
         }
         names.push(name);
         // A non-string value that is not JSON (the model's slip, such as an invalid escape) goes
@@ -1183,24 +1275,27 @@ fn parse_invoke(invoke: &str) -> Option<(Option<String>, String, String)> {
             value.to_string()
         };
         arguments.push(format!("{}: {value}", pyjson::dumps(&Value::Str(name.to_string()))));
-        let (next, between, after) = read_until(invoke, at, &[DSML_PARAMETER_OPEN, DSML_INVOKE_CLOSE]);
-        if between != ">\n" {
-            return None;
-        }
-        (at, stop) = (next, after);
+        (at, stop) = (next_at, after);
     }
-    // the invoke's close, then the line it ends
-    if stop != Some(DSML_INVOKE_CLOSE) || invoke[at..] != *">\n" {
-        return None;
+    if stop != Some(DSML_INVOKE_CLOSE) {
+        return fail();
     }
+    let next = if let Some(after) = body[at..].strip_prefix(">\n") {
+        let _ = after;
+        at + ">\n".len()
+    } else if body[at..].strip_prefix('>').is_some_and(|after| after.is_empty() || after.starts_with(DSML_CALLS_CLOSE)) {
+        at + 1
+    } else {
+        return fail();
+    };
     let (namespace, name) = match qualified.split_once("::") {
         Some((namespace, name)) => (Some(namespace.to_string()), name),
         None => (None, qualified),
     };
     if name.contains("::") {
-        return None;
+        return fail();
     }
-    Some((namespace, name.to_string(), format!("{{{}}}", arguments.join(", "))))
+    Ok((next, namespace, name.to_string(), format!("{{{}}}", arguments.join(", "))))
 }
 
 /// Undo the newline the template writes on each side of a value.
@@ -1509,6 +1604,27 @@ mod tests {
         let trailing = format!("\n\n<｜DSML｜ calls>\n{good}</｜DSML｜ calls>\nmore");
         let (_, answer, calls) = split_dsml(&[&trailing], false, Some(&tools));
         assert_eq!((answer, calls.len()), (trailing.clone(), 0));
+    }
+
+    #[test]
+    fn dsml_parameter_values_may_contain_dsml_tags_and_start_without_blank_line() {
+        let tools = create_file();
+        let embedded = "fn parser() {\n    let a = \"<｜DSML｜ invoke name=\\\"fake\\\">\";\n    let b = \"</｜DSML｜ parameter>\";\n    let c = \"</｜DSML｜ calls>\";\n}";
+        let markup = format!(
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"create_file\">\n\
+             <｜DSML｜ parameter name=\"path\" string=\"true\">src/reply.rs</｜DSML｜ parameter>\n\
+             <｜DSML｜ parameter name=\"content\" string=\"true\">{embedded}</｜DSML｜ parameter>\n\
+             </｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        );
+        for prefix in ["", "\n", "\n\n"] {
+            let full = format!("{prefix}{markup}");
+            let (_, answer, calls) = split_dsml(&[&full], false, Some(&tools));
+            assert_eq!((answer.as_str(), calls.len()), ("", 1), "prefix={prefix:?}");
+            assert_eq!(calls[0].name, "create_file");
+            let parsed = pyjson::parse(&calls[0].arguments).unwrap();
+            assert_eq!(parsed.get("path").and_then(Value::as_str), Some("src/reply.rs"));
+            assert_eq!(parsed.get("content").and_then(Value::as_str), Some(embedded));
+        }
     }
 
     // The calls as they are written (`ToolCallSplitter::writing`).

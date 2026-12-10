@@ -1088,6 +1088,14 @@ async fn a_dsml_reply_that_ends_in_its_thinking_on_its_calls_makes_them() {
         assert!(body["choices"][0]["message"]["tool_calls"].is_null(), "reply {index}: {body}");
         assert_eq!(body["choices"][0]["finish_reason"], reason, "reply {index}");
     }
+    // A malformed DSML block at the end of unclosed reasoning must not be duplicated into content.
+    let malformed = "\n\n<｜DSML｜ calls>\nnot an invoke\n</｜DSML｜ calls>";
+    let mock = Mock::new(vec![Script::Events(vec![delta("Thinking."), delta(malformed), done("stop")])]);
+    let (status, body) = fetch(router(mock, ApiConfig { markup: Markup::Dsml, ..config() }), chat(ask(json!({"tools": read_file()})).to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["choices"][0]["message"]["tool_calls"].is_null(), "{body}");
+    assert_eq!(body["choices"][0]["message"]["content"].as_str(), Some(""), "{body}");
+    assert_eq!(body["choices"][0]["message"]["reasoning_content"].as_str(), Some(&format!("Thinking.{malformed}")[..]), "{body}");
 }
 
 /// A streamed body with what the server draws at random (the ids) and the clock (`created`) replaced.

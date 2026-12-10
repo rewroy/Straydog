@@ -519,6 +519,9 @@ impl Model {
         if let Some(chooser) = self.width.as_mut().filter(|_| !resumed) {
             chooser.begin_request();
         }
+        if !resumed {
+            self.dflash2_policy.begin_request();
+        }
         while produced < max_new {
             if cancelled() {
                 break;
@@ -562,6 +565,7 @@ impl Model {
             let width = held.as_deref().map_or(width, |held| held.allowed_prefix(&copy[..width]));
             let copied = width > 0 && self.forced_rows.is_none();
             let suppression = held.as_deref().and_then(Constraint::suppression).cloned();
+            let mut dflash2_draft_seconds = 0.0f64;
             let (drafts, proposed) = if let Some(forced) = self.forced_rows.as_ref() {
                 let (pass, width) = (forced.passes.len(), forced.widths[forced.passes.len() % forced.widths.len()]);
                 let most = (width - 1).min(max_new - produced - 1).min(self.context.saturating_sub(self.history.len() + 1));
@@ -580,8 +584,15 @@ impl Model {
                 self.protect(self.history.len(), self.history.len() + 1 + width)?;
                 (copy[..width].to_vec(), Vec::new())
             } else if self.dflash2_active() {
-                let pos = self.history.len() as u64;
-                self.draft_dflash2(token, limit, sampling, rng, &generated, pos, suppression)?
+                if limit > 0 && (self.partial || self.dflash2_policy.should_draft()) {
+                    let pos = self.history.len() as u64;
+                    let draft_started = Instant::now();
+                    let res = self.draft_dflash2(token, limit, sampling, rng, &generated, pos, suppression)?;
+                    dflash2_draft_seconds = draft_started.elapsed().as_secs_f64();
+                    res
+                } else {
+                    (Vec::new(), Vec::new())
+                }
             } else {
                 self.draft(&mtp_hidden, &mtp_tokens, mtp_position, limit, sampling, rng, suppression)?
             };
@@ -684,7 +695,7 @@ impl Model {
             self.passes_with_draft = if rows.len() == 1 { 0 } else { self.passes_with_draft + 1 };
             // What the pass cost and kept goes to the windows the drafts are chosen by; the end of a probe may change them.
             if !measuring && !copied && open && self.forced_rows.is_none() {
-                self.dflash2_record(drafts.len(), accepted, seconds);
+                self.dflash2_record(drafts.len(), accepted, seconds, dflash2_draft_seconds);
                 let outcome = self.width.as_mut().and_then(|chooser| chooser.record(plan, limit, rows.len(), accepted, seconds));
                 if let Some(outcome) = outcome {
                     if outcome.worth_saying() {

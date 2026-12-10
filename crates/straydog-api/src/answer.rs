@@ -172,32 +172,35 @@ impl Reply {
             deltas.push(Delta::Reasoning(thought));
         }
         // (a reply that ended in its thinking on a whole block of calls: the block goes to the calls, as if after `</think>`; its text was
-        // sent as reasoning, and stays so)
-        if let Some(open) = self.open_thought.take().filter(|_| !cut) {
+        // sent as reasoning, and stays so; if the block does not parse into calls, never re-emit it as duplicate content)
+        let mut rescued_open_thought = false;
+        let mut rescued_bytes = 0usize;
+        if let Some(open) = self.open_thought.take().filter(|_| !cut && !self.stop.stopped) {
             if let Some(start) = dsml_calls_at_end(&open) {
                 let block = &open[start..];
                 let block = if block.starts_with("\n\n") { block.to_string() } else { format!("\n\n{block}") };
-                let text = self.tools.feed(&block);
-                if !text.trim().is_empty() {
-                    deltas.push(Delta::Content(text));
-                }
-                eprintln!("WARN Straydog took the tool calls a reply wrote in its unclosed reasoning ({} bytes of markup)", block.len());
+                let _ = self.tools.feed(&block);
+                rescued_open_thought = true;
+                rescued_bytes = block.len();
             }
         }
         let (late, calls) = self.tools.finish();
+        if rescued_open_thought && !calls.is_empty() {
+            eprintln!("WARN Straydog took the tool calls a reply wrote in its unclosed reasoning ({rescued_bytes} bytes of markup)");
+        }
         if self.tools.dropped > 0 {
             eprintln!("WARN Straydog dropped {} malformed tool call(s) of a reply and kept {}", self.tools.dropped, calls.len());
         }
         if self.tools.repaired {
             eprintln!("WARN Straydog repaired the tool-call markup of a reply: {} call(s)", calls.len());
         }
-        if self.tools.unread {
+        if self.tools.unread && !rescued_open_thought {
             eprintln!("WARN Straydog read no tool call in a reply's tool-call markup and released it as text");
         }
         if self.tools.left_out > 0 {
             eprintln!("WARN Straydog left out a tool call the reply was cut in ({} bytes of markup): neither run nor sent as text", self.tools.left_out);
         }
-        if !late.is_empty() {
+        if !late.is_empty() && !rescued_open_thought {
             deltas.push(Delta::Content(late));
         }
         if !calls.is_empty() {
