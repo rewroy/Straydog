@@ -302,25 +302,37 @@ impl Encoder {
         Ok(DevicePlaces::new(&[MAX_TOKENS * MERGE * MERGE])?.total)
     }
 
-    /// Each image's rows ([`ROW`] values a token, its tokens in reading order), on `gpu`, all of them in one stay on the device.
+    /// Each image's rows ([`ROW`] values a token, its tokens in reading order), on `gpu`, chunked into batches that stay within
+    /// [`Encoder::device_bytes`] so multi-image requests never exceed the VRAM reserved on GPU 0.
     pub fn encode_all_on(&self, gpu: &mut Backend, images: &[&Prepared]) -> Result<Vec<Vec<f32>>, String> {
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
         let counts: Vec<usize> = images.iter().map(|image| image.patches()).collect();
-        let places = DevicePlaces::new(&counts)?;
+        let limit = Self::device_bytes()?;
+        let ranges = batch_ranges(&counts, limit)?;
         let started = std::time::Instant::now();
-        let let_go = gpu.make_room(places.total)?;
-        let ran = gpu.buffer_unset(places.total).and_then(|buffer| {
-            let ran = self.run(gpu, &buffer, &places, images);
-            gpu.release_buffer(buffer).and(ran)
-        });
-        let back = gpu.room_back(let_go);
-        let rows = ran?;
-        back?;
-        if rows.iter().any(|rows| !rows.iter().all(|value| value.is_finite())) {
+        let mut all = Vec::with_capacity(images.len());
+        for range in ranges {
+            let batch_counts = &counts[range.clone()];
+            let batch_images = &images[range];
+            let places = DevicePlaces::new(batch_counts)?;
+            let let_go = gpu.make_room(places.total)?;
+            let ran = gpu.buffer_unset(places.total).and_then(|buffer| {
+                let ran = self.run(gpu, &buffer, &places, batch_images);
+                gpu.release_buffer(buffer).and(ran)
+            });
+            let back = gpu.room_back(let_go);
+            let rows = ran?;
+            back?;
+            all.extend(rows);
+        }
+        if all.iter().any(|rows| !rows.iter().all(|value| value.is_finite())) {
             return Err("the vision encoder's rows are not finite".into());
         }
         eprintln!("Straydog vision: {} image(s) of {} tokens on the GPU in {:.2} s", images.len(), counts.iter().sum::<usize>() / 4,
                   started.elapsed().as_secs_f64());
-        Ok(rows)
+        Ok(all)
     }
 
     fn run(&self, gpu: &mut Backend, buffer: &crate::ops::Buffer, places: &DevicePlaces, images: &[&Prepared]) -> Result<Vec<Vec<f32>>, String> {
@@ -445,6 +457,22 @@ impl DevicePlaces {
     }
 }
 
+/// Partition image patch counts into consecutive batches whose [`DevicePlaces::total`] fits within `limit` (at least one image per
+/// batch, since every [`Prepared`] image is capped at [`MAX_TOKENS`]).
+fn batch_ranges(counts: &[usize], limit: u64) -> Result<Vec<std::ops::Range<usize>>, String> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < counts.len() {
+        let mut end = start + 1;
+        while end < counts.len() && DevicePlaces::new(&counts[start..=end])?.total <= limit {
+            end += 1;
+        }
+        ranges.push(start..end);
+        start = end;
+    }
+    Ok(ranges)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,5 +525,26 @@ mod tests {
         let [(a, wa), (b, wb)] = taps(0, 64);
         assert_eq!((a, b), (0, 0));
         assert!((wa + wb - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn encode_batches_stay_within_device_bytes_cap() {
+        let limit = Encoder::device_bytes().unwrap();
+        assert!(batch_ranges(&[], limit).unwrap().is_empty());
+
+        // Multiple 1280x800 screenshots (640 tokens = 2,560 patches each) pack into a single batch within the 338 MiB reserve.
+        let screenshots = vec![640 * 4; 4];
+        let packed = batch_ranges(&screenshots, limit).unwrap();
+        assert_eq!(packed, vec![0..4]);
+        assert!(DevicePlaces::new(&screenshots).unwrap().total <= limit);
+
+        // Two max-size 2560x2560 images (4,096 tokens = 16,384 patches each) exceed `device_bytes()` together and must split.
+        let max_pair = [MAX_TOKENS * 4, MAX_TOKENS * 4];
+        assert!(DevicePlaces::new(&max_pair).unwrap().total > limit);
+        let split = batch_ranges(&max_pair, limit).unwrap();
+        assert_eq!(split, vec![0..1, 1..2]);
+        for range in split {
+            assert!(DevicePlaces::new(&max_pair[range]).unwrap().total <= limit);
+        }
     }
 }

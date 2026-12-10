@@ -345,3 +345,96 @@ fn set_images_replaces_embedding_rows_in_prefill() {
     eprintln!("[set_images clear] KL(base, after)={div_after:e}");
     assert!(div_after < 1e-6, "text baseline changed after image passes: KL={div_after:e}");
 }
+
+/// Real ViT encoder on GPU beside the placed model (runs when `mmproj-F16.gguf` is beside the bundle):
+/// - Encodes a 1280x800 screenshot (640 tokens) and feeds it into the engine via `set_images`.
+/// - Encodes TWO max-size 2560x2560 images (4,096 tokens each) in one call while the GPU budget is filled with context + weights,
+///   proving batched encoding stays within `Encoder::device_bytes()` (338 MiB) without OOM.
+#[test]
+fn vision_encoder_runs_single_and_multi_max_images_within_budget() {
+    use std::sync::Arc;
+    use straydog_engine::arch::served::Engines as _;
+    use straydog_engine::inkling_vision::{prepare, ROW};
+    use straydog_engine::vision::{Rgb, IMAGE_TOKEN};
+
+    let Some(root) = common::model_env("STRAYDOG_INKLING", "the Inkling-2-Mini UD-Q4_K_XL bundle directory") else { return };
+    let root = PathBuf::from(root);
+    let id = Id { model: INKLING, provider: UNSLOTH, quant: "UD-Q4_K_XL" };
+    if straydog_engine::bundle::mmproj_in(&root, id).unwrap().is_none() {
+        eprintln!("skipped: mmproj-F16.gguf not present under mmproj/ beside {}", root.display());
+        return;
+    }
+    let devices: usize = std::env::var("STRAYDOG_INKLING_GPUS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let vram_bytes: u64 = std::env::var("STRAYDOG_INKLING_VRAM_MIB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|mib| mib << 20)
+        .unwrap_or_else(|| {
+            let gib: u64 = std::env::var("STRAYDOG_INKLING_VRAM_GIB").ok().and_then(|v| v.parse().ok()).unwrap_or(28);
+            gib << 30
+        });
+    let cfg = Settings {
+        devices: (0..devices).collect(),
+        split_mode: SplitMode::Experts,
+        vram_bytes: vec![vram_bytes; devices],
+        context: 131_072,
+        batch: 2048,
+        host_expert_bytes: None,
+        host_memory_bytes: straydog_engine::host::host_memory_bytes(),
+        row_cache_bytes: straydog_engine::rows::DEFAULT_CACHE_BYTES,
+        half_gemm: false,
+    };
+    let mut session = place(&root, id, &root.join(".straydog"), &cfg, &|_, _, _| {}).unwrap();
+    assert!(session.engines.vision(), "vision encoder should be active when mmproj is present");
+    eprintln!("[vision_gpu] placed dev={devices} ctx={} placement={}", session.context, session.placement);
+
+    // 1) Encode a 1280x800 screenshot (640 tokens) and run it through the text model.
+    let make_rgb = |w: usize, h: usize, bias: u8| {
+        let mut pixels = vec![bias; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                pixels[i] = ((x + y + bias as usize) % 256) as u8;
+                pixels[i + 1] = ((x * 2 + bias as usize) % 256) as u8;
+                pixels[i + 2] = ((y * 2 + bias as usize) % 256) as u8;
+            }
+        }
+        Rgb { width: w, height: h, pixels }
+    };
+    let shot = prepare(make_rgb(1280, 800, 17)).unwrap();
+    assert_eq!(shot.tokens(), 640);
+    let t0 = std::time::Instant::now();
+    let encoded_shot = session.engines.encode_prepared(&[&shot]).unwrap();
+    let shot_s = t0.elapsed().as_secs_f64();
+    assert_eq!(encoded_shot.len(), 1);
+    assert_eq!(encoded_shot[0].len(), 640 * ROW);
+    assert!(encoded_shot[0].iter().all(|v| v.is_finite()));
+    eprintln!("[vision_gpu] 1280x800 (640 tok) encoded in {:.3}s", shot_s);
+
+    // Feed the encoded image span through `set_images` + `generate` (greedy 8 tokens).
+    let mut seq = vec![200000u32, 200005]; // <|message_user|><|content_image|>
+    let img_start = seq.len();
+    seq.extend((0..shot.tokens() as u32).map(|k| IMAGE_TOKEN + k));
+    seq.push(200004); // <|content_text|>
+    seq.extend(prompt(&root, "Describe the image briefly."));
+    seq.push(200010); // <|end_message|>
+    session.engines.set_images(vec![(img_start, Arc::new(encoded_shot.into_iter().next().unwrap()))]);
+    let mut out = Vec::new();
+    session.generate(&seq, 8, &Sampling::GREEDY, 0, &|| false, &mut |_, _| {}, &mut |t| out.push(t)).unwrap();
+    session.engines.set_images(Vec::new());
+    assert!(!out.is_empty(), "expected generated tokens after image prompt");
+    eprintln!("[vision_gpu] image prompt generated {} tokens ok", out.len());
+
+    // 2) Multi-image stress test: TWO max-size 2560x2560 images (4,096 tokens each) in one call!
+    let big_a = prepare(make_rgb(2560, 2560, 31)).unwrap();
+    let big_b = prepare(make_rgb(2560, 2560, 97)).unwrap();
+    assert_eq!((big_a.tokens(), big_b.tokens()), (4096, 4096));
+    let t1 = std::time::Instant::now();
+    let encoded_pair = session.engines.encode_prepared(&[&big_a, &big_b]).unwrap();
+    let pair_s = t1.elapsed().as_secs_f64();
+    assert_eq!(encoded_pair.len(), 2);
+    assert_eq!(encoded_pair[0].len(), 4096 * ROW);
+    assert_eq!(encoded_pair[1].len(), 4096 * ROW);
+    assert!(encoded_pair.iter().all(|r| r.iter().all(|v| v.is_finite())));
+    eprintln!("[vision_gpu] 2x 2560x2560 (8,192 tok) encoded in {:.3}s without OOM!", pair_s);
+}
