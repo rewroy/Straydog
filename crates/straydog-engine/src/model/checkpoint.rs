@@ -403,9 +403,9 @@ impl Model {
             Some((_, kinds)) => kinds.push(kind),
             None => plan.push((position, vec![kind])),
         };
-        // (the place this prompt's system prompt ends, and whether a root is held there: a stem, which is a root that ends before it, is
+        // (the place this prompt's system block ends, and whether a root is held there: a stem, which is a root that ends before it, is
         // not this system prompt's root)
-        let root_at = tokens.iter().position(|token| *token == IM_END).map(|end| (end + 1) / 4 * 4);
+        let root_at = root_checkpoint_position(tokens);
         let root_held = root_at.is_some_and(|root| ["root", ROOT_BEFORE].iter().filter_map(|kind| self.checkpoints.get(*kind)).any(|held| {
             held.tokens.len() == root && held.tokens[..] == tokens[..root]
         }));
@@ -890,5 +890,68 @@ impl Model {
         self.last_metrics.insert("kv_growth_slots".into(), json!([slots_before, slots_after]));
         eprintln!("Straydog K/V growth: {from} -> {capacity} positions in {seconds:.2} s, {slots_before} -> {slots_after} expert slots");
         Ok(())
+    }
+}
+
+/// 4-aligned end of the prompt's leading system block (including its closing `<|im_end|>`):
+/// Qwen3.8 emits one `<|im_start|>system\n...<|im_end|>\n` block; Qwen4 always emits a short
+/// `<|im_start|>system\nReasoning effort is set to ...<|im_end|>\n` preamble (plus any tools)
+/// followed by each `system`/`developer` message as a separate `<|im_start|>system\n...<|im_end|>\n`
+/// block. Advancing across all consecutive leading `<|im_start|>system` blocks ensures Qwen4
+/// checkpoints and caches both its preamble/tools and its full system prompt rather than stopping
+/// at the ~10-token preamble.
+pub(super) fn root_checkpoint_position(tokens: &[u32]) -> Option<usize> {
+    let mut end = tokens.iter().position(|&token| token == IM_END)?;
+    if tokens.get(..2) == Some(&[IM_START, SYSTEM_ROLE]) {
+        loop {
+            let mut next = end + 1;
+            // Skip the template's single newline token between `<|im_end|>` and `<|im_start|>`.
+            if tokens.get(next).is_some_and(|&token| token != IM_START) && tokens.get(next + 1) == Some(&IM_START) {
+                next += 1;
+            }
+            if tokens.get(next..next + 2) != Some(&[IM_START, SYSTEM_ROLE]) {
+                break;
+            }
+            match tokens[next + 2..].iter().position(|&token| token == IM_END) {
+                Some(rel) => end = next + 2 + rel,
+                None => break,
+            }
+        }
+    }
+    Some((end + 1) / 4 * 4)
+}
+
+#[cfg(test)]
+mod root_tests {
+    use super::*;
+
+    #[test]
+    fn qwen4_root_checkpoint_spans_preamble_and_system_messages() {
+        const NL: u32 = 198;
+        const USER: u32 = 846;
+        // Qwen4 layout: ~10-token reasoning-effort preamble + 3000-token system prompt + user turn.
+        let mut qwen4 = vec![IM_START, SYSTEM_ROLE, NL, 1, 2, 3, 4, 5, 6, IM_END, NL];
+        qwen4.extend([IM_START, SYSTEM_ROLE, NL]);
+        qwen4.extend(std::iter::repeat_n(42u32, 3000));
+        qwen4.push(IM_END);
+        let second_end = qwen4.len() - 1;
+        qwen4.extend([NL, IM_START, USER, NL, 99, IM_END]);
+        let root = root_checkpoint_position(&qwen4).unwrap();
+        assert_eq!(root, (second_end + 1) / 4 * 4);
+        assert!(root >= ROOT_MINIMUM);
+
+        // Qwen3.8 single system block stops at the first <|im_end|>.
+        let mut qwen38 = vec![IM_START, SYSTEM_ROLE, NL];
+        qwen38.extend(std::iter::repeat_n(7u32, 2500));
+        qwen38.push(IM_END);
+        let first_end = qwen38.len() - 1;
+        qwen38.extend([NL, IM_START, USER, NL, 99, IM_END]);
+        assert_eq!(root_checkpoint_position(&qwen38), Some((first_end + 1) / 4 * 4));
+
+        // Consecutive non-system (user) blocks are never merged.
+        let mut users = vec![IM_START, USER, NL, 1, 2, 3, 4, IM_END, NL];
+        let user1_end = 7;
+        users.extend([IM_START, USER, NL, 5, 6, 7, 8, IM_END]);
+        assert_eq!(root_checkpoint_position(&users), Some((user1_end + 1) / 4 * 4));
     }
 }

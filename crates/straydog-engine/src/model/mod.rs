@@ -68,6 +68,8 @@ const COLD_PROMPT_ROUTES: usize = 8;
 pub const END_TOKENS: [u32; 2] = [248044, 248046];
 const IM_START: u32 = 248045;
 const IM_END: u32 = 248046;
+/// The `system` role token in the shared Qwen3.8 / Qwen4 vocabulary (248,320 tokens).
+const SYSTEM_ROLE: u32 = 8678;
 /// Drafts stop where the product of their probabilities under the drafter falls below
 /// this. Replayed over 16 prompts, with and without reasoning, greedy and with the model
 /// card's sampling (every pass drafting three), 0.6 was best or within 1% everywhere: 3-9%
