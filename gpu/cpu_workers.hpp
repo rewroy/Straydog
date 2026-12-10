@@ -162,7 +162,8 @@ public:
     ~Workers() {
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            stop_.store(true, std::memory_order_release); generation_.fetch_add(1);
+            stop_.store(true, std::memory_order_seq_cst);
+            generation_.fetch_add(1, std::memory_order_seq_cst);
         }
         wake_.notify_all();
         for (auto& thread : threads_) thread.join();
@@ -194,12 +195,12 @@ public:
             if (!dispatch) std::this_thread::yield();
         }
         dispatch->reset(rows, block, count_, std::move(job));
-        {
+        current_.store(dispatch, std::memory_order_seq_cst);
+        generation_.fetch_add(1, std::memory_order_seq_cst);
+        if (sleeping_.load(std::memory_order_seq_cst) != 0) {
             std::lock_guard<std::mutex> lock(mutex_);
-            current_.store(dispatch);
-            generation_.fetch_add(1, std::memory_order_release);
+            wake_.notify_all();
         }
-        wake_.notify_all();
         dispatch->execute();
         // The last blocks are a few microseconds off: a yield here gives the core to whatever is ready on it, a build at low priority as
         // readily as anything, and the layer waits for this thread to come back with its work long done. Qwen3.8 IQ3_XXS, Ryzen 9700X, four
@@ -235,9 +236,14 @@ private:
                 now = generation_.load(std::memory_order_acquire);
             }
             if (now == seen) {
-                std::unique_lock<std::mutex> lock(mutex_);
-                wake_.wait(lock, [&]() { return generation_.load() != seen; });
-                now = generation_.load(std::memory_order_acquire);
+                sleeping_.fetch_add(1, std::memory_order_seq_cst);
+                now = generation_.load(std::memory_order_seq_cst);
+                if (now == seen) {
+                    std::unique_lock<std::mutex> lock(mutex_);
+                    wake_.wait(lock, [&]() { return generation_.load(std::memory_order_acquire) != seen; });
+                    now = generation_.load(std::memory_order_acquire);
+                }
+                sleeping_.fetch_sub(1, std::memory_order_relaxed);
             }
             if (stop_.load(std::memory_order_acquire)) return;
             seen = now;
@@ -268,7 +274,8 @@ private:
     std::vector<GROUP_AFFINITY> cores_;
 #endif
     std::vector<std::thread> threads_;
-    std::atomic<uint64_t> generation_{0};
+    alignas(64) std::atomic<uint64_t> generation_{0};
+    alignas(64) std::atomic<size_t> sleeping_{0};
     std::atomic<RowDispatch*> current_{nullptr};
     std::mutex mutex_;
     std::condition_variable wake_;
