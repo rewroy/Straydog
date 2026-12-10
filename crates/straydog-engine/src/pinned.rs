@@ -222,6 +222,12 @@ impl Pinned {
         self.tensors.iter().map(|(name, (_, info))| (name.as_str(), info.bytes))
     }
 
+    /// Every tensor's bytes in the mappings, as (address, length): for giving their pages back once nothing reads them
+    /// ([`crate::host::leave_working_set`]).
+    pub fn tensor_ranges(&self) -> Vec<(usize, usize)> {
+        self.tensors.values().map(|(file, info)| (self.maps[*file].as_ptr() as usize + info.offset as usize, info.bytes as usize)).collect()
+    }
+
     /// A tensor's type and dimensions from the header, its bytes neither read nor checked.
     pub fn tensor_shape(&self, name: &str) -> Result<(u32, Vec<usize>), String> {
         let (_, info) = self.tensors.get(name).ok_or_else(|| format!("tensor {name} is missing"))?;

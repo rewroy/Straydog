@@ -904,6 +904,12 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
     }
     <Engines as served::Engines>::reset(&mut engines);
     let warm_seconds = warm.elapsed().as_secs_f64();
+    // (every weight is on a GPU or in the host's checked copies now: the mapping's pages leave the working set, so under Windows they count
+    // as available again instead of sitting beside the copies; elsewhere they are the page cache's)
+    let left = crate::host::leave_working_set(&files.tensor_ranges());
+    if left > 0 {
+        eprintln!("Straydog Inkling-2-Mini: {:.1} GiB of the model's mapped pages left the working set", left as f64 / f64::from(1u32 << 30));
+    }
     let files: &'static Pinned = Box::leak(files);
     let mut placement = json!({
         "devices": devices,
