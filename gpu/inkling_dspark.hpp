@@ -14,6 +14,7 @@ constexpr size_t ink_dspark_max_layers = 3;
 constexpr size_t ink_dspark_swa_ring = 2048;       // power of 2 > 1024 + 8 so verify/rewind never evicts live SWA keys
 constexpr size_t ink_dspark_frnn_ring = 32;        // power of 2 > 8 for Markov context lookup at anchor_pos - 1
 constexpr size_t ink_dspark_inject_chunk = 256;    // max tokens injected per chunk (keeps inject scratch < 6 MB)
+constexpr size_t ink_dspark_pending_cap = 256;     // deferred tap staging capacity for paused/1-token decode
 constexpr size_t ink_dspark_max_splits = 64;       // split-K partitions for full-attention layer 1
 
 struct InkDsparkLayer {
@@ -43,6 +44,9 @@ struct InkDspark {
 
     // Context state
     ink_half* frnn = nullptr;   // [ink_dspark_frnn_ring, hidden]
+    uint16_t* pending_taps[4] = {nullptr, nullptr, nullptr, nullptr}; // deferred [ink_dspark_pending_cap, hidden] BF16 taps
+    size_t pending_start = 0;
+    size_t pending_rows = 0;
     size_t context = 0;
     size_t ctx_len = 0;
 
@@ -71,6 +75,22 @@ struct InkDspark {
     size_t last_drawn_slots = 0;
     bool last_was_drawn = false;
 };
+
+// Copy `rows` BF16 rows of all 4 target tap buffers into pending_taps[0..3] starting at `dst_row`.
+// Grid: 4 * rows, Block: 256. For rows=1: copies 18 KiB in 1 launch (~5 us), avoiding 13 inject launches while paused.
+__global__ void __launch_bounds__(256) ink_dspark_stash_taps(
+    const uint16_t* t0, const uint16_t* t1, const uint16_t* t2, const uint16_t* t3,
+    uint16_t* p0, uint16_t* p1, uint16_t* p2, uint16_t* p3,
+    size_t dst_row, size_t rows, size_t hidden) {
+    const size_t tap = blockIdx.x / rows;
+    const size_t r = blockIdx.x % rows;
+    const uint16_t* src = tap == 0 ? t0 : tap == 1 ? t1 : tap == 2 ? t2 : t3;
+    uint16_t* dst = tap == 0 ? p0 : tap == 1 ? p1 : tap == 2 ? p2 : p3;
+    const size_t h4 = hidden >> 2;
+    const uint2* s = reinterpret_cast<const uint2*>(src + r * hidden);
+    uint2* d = reinterpret_cast<uint2*>(dst + (dst_row + r) * hidden);
+    for (size_t i = threadIdx.x; i < h4; i += blockDim.x) d[i] = s[i];
+}
 
 // Mix 4 BF16 target tap vectors [rows, D] with pre-softmaxed weights mix[4] and RMSNorm with norm_w[D].
 // Writes F32 to `out_f32` (if non-null) and/or FP16 to `out_ring[((pos_base + row) & ring_mask) * D]` (if non-null).
@@ -326,6 +346,185 @@ __global__ void __launch_bounds__(128) ink_dspark_attn_split(
             part_ml[(size_t(rh) * splits + split) * 2 + 1] = run_sum;
         }
         part_o[(size_t(rh) * splits + split) * HD + t] = acc;
+    }
+}
+
+// Block-shared GQA split-K attention for block_size == 8: one block per (split, head) processes all 8 query rows
+// together, loading each K and V context row from HBM once instead of 8 times (8x lower KV bandwidth at long context).
+// Grid: (splits, H), Block: 128.
+__global__ void __launch_bounds__(128) ink_dspark_attn_split_b8(
+    const float* q, const ink_half* cache_k, const ink_half* cache_v,
+    const float* kd, const float* vd,
+    size_t heads, size_t kv_heads, size_t anchor_pos, size_t swa_window, bool swa,
+    size_t splits, float* part_ml, float* part_o, float* out_direct) {
+    constexpr uint32_t B = 8;
+    constexpr uint32_t HD = 128;
+    constexpr uint32_t CHUNK = 32;
+    const uint32_t split = blockIdx.x;
+    const uint32_t hh = blockIdx.y;
+    const uint32_t kvh = hh / uint32_t(heads / kv_heads);
+    const uint32_t t = threadIdx.x;
+
+    const size_t c0 = (swa && anchor_pos + 1 > swa_window) ? (anchor_pos + 1 - swa_window) : 0;
+    const size_t c_len = anchor_pos > c0 ? (anchor_pos - c0) : 0;
+    const size_t kv_stride = kv_heads * HD;
+    const float scale = rsqrtf(float(HD));
+
+    __shared__ float qs[B][HD];
+    __shared__ float scores[B][CHUNK];
+    #pragma unroll
+    for (uint32_t qi = 0; qi < B; ++qi)
+        qs[qi][t] = q[(size_t(qi) * heads + hh) * HD + t];
+    __syncthreads();
+
+    float run_max[B], run_sum[B], acc[B];
+    #pragma unroll
+    for (uint32_t qi = 0; qi < B; ++qi) {
+        run_max[qi] = -INFINITY;
+        run_sum[qi] = 0.0f;
+        acc[qi] = 0.0f;
+    }
+
+    const uint32_t key_group = t >> 3;   // 0..15
+    const uint32_t sub = t & 7u;         // 0..7 (each lane handles 16 dims of HD=128)
+    const uint32_t base_d = sub * 16;
+
+    // 1. Context keys [c0, anchor_pos), partitioned across `splits` in chunks of 32
+    const size_t n_chunks = (c_len + CHUNK - 1) / CHUNK;
+    for (size_t ch = split; ch < n_chunks; ch += splits) {
+        const size_t base_k = ch * CHUNK;
+        const uint32_t cnt = uint32_t(min(size_t(CHUNK), c_len - base_k));
+        for (uint32_t step = 0; step < cnt; step += 16) {
+            const uint32_t lk = step + key_group;
+            float dot[B];
+            #pragma unroll
+            for (uint32_t qi = 0; qi < B; ++qi) dot[qi] = 0.0f;
+            if (lk < cnt) {
+                const size_t abs_pos = c0 + base_k + lk;
+                const size_t slot = swa ? (abs_pos & (ink_dspark_swa_ring - 1)) : abs_pos;
+                const ink_half* kp = cache_k + slot * kv_stride + kvh * HD + base_d;
+#if defined(__HIPCC__)
+                float kv0[8], kv1[8];
+                ink_load8(kp, kv0);
+                ink_load8(kp + 8, kv1);
+                #pragma unroll
+                for (uint32_t qi = 0; qi < B; ++qi) {
+                    const float* qr = qs[qi] + base_d;
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) dot[qi] = fmaf(qr[e], kv0[e], dot[qi]);
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) dot[qi] = fmaf(qr[8 + e], kv1[e], dot[qi]);
+                }
+#else
+                float kv[16];
+                const __half2* hp = reinterpret_cast<const __half2*>(kp);
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const float2 f = __half22float2(hp[e]);
+                    kv[2 * e] = f.x;
+                    kv[2 * e + 1] = f.y;
+                }
+                #pragma unroll
+                for (uint32_t qi = 0; qi < B; ++qi) {
+                    const float* qr = qs[qi] + base_d;
+                    #pragma unroll
+                    for (int e = 0; e < 16; ++e) dot[qi] = fmaf(qr[e], kv[e], dot[qi]);
+                }
+#endif
+            }
+            #pragma unroll
+            for (uint32_t qi = 0; qi < B; ++qi) {
+                dot[qi] += __shfl_xor(dot[qi], 4, 32);
+                dot[qi] += __shfl_xor(dot[qi], 2, 32);
+                dot[qi] += __shfl_xor(dot[qi], 1, 32);
+                if (sub == 0 && lk < cnt) scores[qi][lk] = dot[qi] * scale;
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (uint32_t qi = 0; qi < B; ++qi) {
+            float chunk_max = run_max[qi];
+            for (uint32_t k = 0; k < cnt; ++k) chunk_max = fmaxf(chunk_max, scores[qi][k]);
+            const float rescale = (run_sum[qi] > 0.0f) ? expf(run_max[qi] - chunk_max) : 0.0f;
+            run_sum[qi] *= rescale;
+            acc[qi] *= rescale;
+            run_max[qi] = chunk_max;
+        }
+        for (uint32_t k = 0; k < cnt; ++k) {
+            const size_t abs_pos = c0 + base_k + k;
+            const size_t slot = swa ? (abs_pos & (ink_dspark_swa_ring - 1)) : abs_pos;
+            const float v = ink_from_half(cache_v[slot * kv_stride + kvh * HD + t]);
+            #pragma unroll
+            for (uint32_t qi = 0; qi < B; ++qi) {
+                const float w = expf(scores[qi][k] - run_max[qi]);
+                run_sum[qi] += w;
+                acc[qi] = fmaf(w, v, acc[qi]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // 2. Non-causal block keys [0, B) handled on split 0
+    if (split == 0) {
+        float dot[B];
+        #pragma unroll
+        for (uint32_t qi = 0; qi < B; ++qi) dot[qi] = 0.0f;
+        if (key_group < B) {
+            const float* kp = kd + (size_t(key_group) * kv_heads + kvh) * HD + base_d;
+            float kv[16];
+            #pragma unroll
+            for (int e = 0; e < 16; ++e) kv[e] = kp[e];
+            #pragma unroll
+            for (uint32_t qi = 0; qi < B; ++qi) {
+                const float* qr = qs[qi] + base_d;
+                #pragma unroll
+                for (int e = 0; e < 16; ++e) dot[qi] = fmaf(qr[e], kv[e], dot[qi]);
+            }
+        }
+        #pragma unroll
+        for (uint32_t qi = 0; qi < B; ++qi) {
+            dot[qi] += __shfl_xor(dot[qi], 4, 32);
+            dot[qi] += __shfl_xor(dot[qi], 2, 32);
+            dot[qi] += __shfl_xor(dot[qi], 1, 32);
+            if (sub == 0 && key_group < B) scores[qi][key_group] = dot[qi] * scale;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (uint32_t qi = 0; qi < B; ++qi) {
+            float chunk_max = run_max[qi];
+            #pragma unroll
+            for (uint32_t k = 0; k < B; ++k) chunk_max = fmaxf(chunk_max, scores[qi][k]);
+            const float rescale = (run_sum[qi] > 0.0f) ? expf(run_max[qi] - chunk_max) : 0.0f;
+            run_sum[qi] *= rescale;
+            acc[qi] *= rescale;
+            run_max[qi] = chunk_max;
+        }
+        #pragma unroll
+        for (uint32_t k = 0; k < B; ++k) {
+            const float v = vd[(size_t(k) * kv_heads + kvh) * HD + t];
+            #pragma unroll
+            for (uint32_t qi = 0; qi < B; ++qi) {
+                const float w = expf(scores[qi][k] - run_max[qi]);
+                run_sum[qi] += w;
+                acc[qi] = fmaf(w, v, acc[qi]);
+            }
+        }
+    }
+
+    if (splits == 1 && out_direct) {
+        #pragma unroll
+        for (uint32_t qi = 0; qi < B; ++qi)
+            out_direct[(size_t(qi) * heads + hh) * HD + t] = acc[qi] / run_sum[qi];
+    } else {
+        #pragma unroll
+        for (uint32_t qi = 0; qi < B; ++qi) {
+            const size_t rh = size_t(qi) * heads + hh;
+            if (t == 0) {
+                part_ml[(rh * splits + split) * 2 + 0] = run_max[qi];
+                part_ml[(rh * splits + split) * 2 + 1] = run_sum[qi];
+            }
+            part_o[(rh * splits + split) * HD + t] = acc[qi];
+        }
     }
 }
 
@@ -601,6 +800,10 @@ int sd_ink_dspark_create(void* handle, void* target_engine, const sd_ink_dspark_
         }
 
         ds->frnn = buf_f16(ink_dspark_frnn_ring * D);
+        for (int i = 0; i < 4; ++i)
+            ds->pending_taps[i] = reinterpret_cast<uint16_t*>(buf_f16(ink_dspark_pending_cap * D));
+        ds->pending_start = 0;
+        ds->pending_rows = 0;
         std::vector<float> inv_freq(HD / 2);
         for (size_t j = 0; j < HD / 2; ++j)
             inv_freq[j] = float(1.0 / std::pow(double(ds->rope_theta), double(2 * j) / double(HD)));
@@ -678,6 +881,8 @@ int sd_ink_dspark_reset(void* handle, void* drafter) {
         (void)handle;
         if (!drafter) throw std::runtime_error("invalid Inkling DSpark reset");
         auto& ds = *static_cast<InkDspark*>(drafter);
+        ds.pending_start = 0;
+        ds.pending_rows = 0;
         ds.ctx_len = 0;
         ds.last_drawn_slots = 0;
         ds.last_was_drawn = false;
@@ -685,7 +890,65 @@ int sd_ink_dspark_reset(void* handle, void* drafter) {
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
 
+namespace sdgpu {
+
+static void ink_dspark_inject_from_taps(
+    Device& d, InkDspark& ds,
+    const uint16_t* t0, const uint16_t* t1, const uint16_t* t2, const uint16_t* t3,
+    size_t position, size_t rows) {
+    if (!rows) return;
+    const size_t D = ds.hidden, KV = ds.kv_heads, KV_DIM = KV * ds.head_dim;
+    for (size_t off = 0; off < rows; off += ink_dspark_inject_chunk) {
+        const size_t chunk = std::min<size_t>(ink_dspark_inject_chunk, rows - off);
+        const size_t pos = position + off;
+        for (size_t il = 0; il < ds.layers; ++il) {
+            InkDsparkLayer& L = ds.layer[il];
+            // Skip SWA rows that will be strictly outside the sliding window at the end of this inject call.
+            if (L.swa && pos + chunk + ds.swa_window <= position + rows) continue;
+            ink_dspark_ctx_mix_norm<<<unsigned(chunk), 256, 0, d.stream>>>(
+                t0, t1, t2, t3, off, chunk, D,
+                L.ctx_mix, L.ctx_norm, ds.eps, ds.inj_ctx, nullptr, 0, 0);
+            if (chunk <= 8 && L.k_ctx.kind == 8 && (D % 32) == 0) {
+                ink_q8_gemv_rows(d, L.k_ctx, ds.inj_ctx, D, ds.inj_k, KV_DIM, chunk, ds.q8_rows, false);
+                ink_q8_gemv_rows(d, L.v_ctx, ds.inj_ctx, D, ds.inj_v, KV_DIM, chunk, ds.q8_rows, true);
+            } else {
+                const bool can_half = chunk >= 16 && d.blas && ds.inj_half != nullptr;
+                if (can_half) batch_cast(d, ds.inj_ctx, reinterpret_cast<__half*>(ds.inj_half), chunk * D);
+                ink_linear(d, L.k_ctx, ds.inj_ctx, D, ds.inj_k, KV_DIM, chunk, ds.inj_half, chunk * D, can_half);
+                ink_linear(d, L.v_ctx, ds.inj_ctx, D, ds.inj_v, KV_DIM, chunk, ds.inj_half, chunk * D, can_half);
+            }
+            ink_dspark_k_norm_rope_store<<<unsigned(chunk * KV), 128, 0, d.stream>>>(
+                ds.inj_k, ds.inj_v, L.k_ctx_norm, ds.rope_inv_freq, chunk, KV, pos, L.cache_cap, L.swa, ds.eps,
+                L.k_cache, L.v_cache);
+            check(hipGetLastError());
+        }
+        // Only compute Markov context `frnn` for rows within the last 16 tokens of this inject call.
+        const size_t tail_start = rows > 16 ? (rows - 16) : 0;
+        if (off + chunk > tail_start) {
+            const size_t m_off = std::max(off, tail_start);
+            const size_t m_cnt = (off + chunk) - m_off;
+            ink_dspark_ctx_mix_norm<<<unsigned(m_cnt), 256, 0, d.stream>>>(
+                t0, t1, t2, t3, m_off, m_cnt, D,
+                ds.markov_ctx_mix, ds.markov_ctx_norm, ds.eps,
+                nullptr, ds.frnn, position + m_off, ink_dspark_frnn_ring - 1);
+            check(hipGetLastError());
+        }
+    }
+}
+
+static void ink_dspark_flush_pending(Device& d, InkDspark& ds) {
+    if (!ds.pending_rows) return;
+    ink_dspark_inject_from_taps(
+        d, ds, ds.pending_taps[0], ds.pending_taps[1], ds.pending_taps[2], ds.pending_taps[3],
+        ds.pending_start, ds.pending_rows);
+    ds.pending_start = 0;
+    ds.pending_rows = 0;
+}
+
+} // namespace sdgpu
+
 // Ingest `rows` committed tokens starting at `position` from target_engine->taps[0..3] (rows 0..rows-1 of last pass).
+// Small decode/rewind updates (<= 8 rows) are staged into pending_taps in 1 launch (~5 us) and flushed in batch on demand.
 int sd_ink_dspark_inject(void* handle, void* drafter, void* target_engine, uint64_t position, uint64_t rows) {
     using namespace sdgpu;
     try {
@@ -696,44 +959,25 @@ int sd_ink_dspark_inject(void* handle, void* drafter, void* target_engine, uint6
         auto& te = *static_cast<InkEngine*>(target_engine);
         if (!te.tap_enabled || te.tap_count < 4 || rows > te.last_tap_rows || position + rows > ds.context)
             throw std::runtime_error("Inkling DSpark inject out of range or taps disabled");
-        const size_t D = ds.hidden, KV = ds.kv_heads, KV_DIM = KV * ds.head_dim;
 
-        for (size_t off = 0; off < size_t(rows); off += ink_dspark_inject_chunk) {
-            const size_t chunk = std::min<size_t>(ink_dspark_inject_chunk, size_t(rows) - off);
-            const size_t pos = size_t(position) + off;
-            for (size_t il = 0; il < ds.layers; ++il) {
-                InkDsparkLayer& L = ds.layer[il];
-                // Skip SWA rows that will be strictly outside the sliding window at the end of this inject call!
-                if (L.swa && pos + chunk + ds.swa_window <= size_t(position) + size_t(rows)) continue;
-                ink_dspark_ctx_mix_norm<<<unsigned(chunk), 256, 0, d.stream>>>(
-                    te.taps[0], te.taps[1], te.taps[2], te.taps[3], off, chunk, D,
-                    L.ctx_mix, L.ctx_norm, ds.eps, ds.inj_ctx, nullptr, 0, 0);
-                if (chunk <= 8 && L.k_ctx.kind == 8 && (D % 32) == 0) {
-                    ink_q8_gemv_rows(d, L.k_ctx, ds.inj_ctx, D, ds.inj_k, KV_DIM, chunk, ds.q8_rows, false);
-                    ink_q8_gemv_rows(d, L.v_ctx, ds.inj_ctx, D, ds.inj_v, KV_DIM, chunk, ds.q8_rows, true);
-                } else {
-                    const bool can_half = chunk >= 16 && d.blas && ds.inj_half != nullptr;
-                    if (can_half) batch_cast(d, ds.inj_ctx, reinterpret_cast<__half*>(ds.inj_half), chunk * D);
-                    ink_linear(d, L.k_ctx, ds.inj_ctx, D, ds.inj_k, KV_DIM, chunk, ds.inj_half, chunk * D, can_half);
-                    ink_linear(d, L.v_ctx, ds.inj_ctx, D, ds.inj_v, KV_DIM, chunk, ds.inj_half, chunk * D, can_half);
-                }
-                ink_dspark_k_norm_rope_store<<<unsigned(chunk * KV), 128, 0, d.stream>>>(
-                    ds.inj_k, ds.inj_v, L.k_ctx_norm, ds.rope_inv_freq, chunk, KV, pos, L.cache_cap, L.swa, ds.eps,
-                    L.k_cache, L.v_cache);
-                check(hipGetLastError());
+        if (rows <= 8 && (ds.hidden % 4) == 0) {
+            if (ds.pending_rows > 0 &&
+                (ds.pending_start + ds.pending_rows != size_t(position) || ds.pending_rows + size_t(rows) > ink_dspark_pending_cap)) {
+                ink_dspark_flush_pending(d, ds);
             }
-            // Only compute Markov context `frnn` for rows within the last 16 tokens of this inject call!
-            const size_t tail_start = size_t(rows) > 16 ? (size_t(rows) - 16) : 0;
-            if (off + chunk > tail_start) {
-                const size_t m_off = std::max(off, tail_start);
-                const size_t m_cnt = (off + chunk) - m_off;
-                ink_dspark_ctx_mix_norm<<<unsigned(m_cnt), 256, 0, d.stream>>>(
-                    te.taps[0], te.taps[1], te.taps[2], te.taps[3], m_off, m_cnt, D,
-                    ds.markov_ctx_mix, ds.markov_ctx_norm, ds.eps,
-                    nullptr, ds.frnn, size_t(position) + m_off, ink_dspark_frnn_ring - 1);
-                check(hipGetLastError());
-            }
+            if (ds.pending_rows == 0) ds.pending_start = size_t(position);
+            ink_dspark_stash_taps<<<unsigned(4 * size_t(rows)), 256, 0, d.stream>>>(
+                te.taps[0], te.taps[1], te.taps[2], te.taps[3],
+                ds.pending_taps[0], ds.pending_taps[1], ds.pending_taps[2], ds.pending_taps[3],
+                ds.pending_rows, size_t(rows), ds.hidden);
+            check(hipGetLastError());
+            ds.pending_rows += size_t(rows);
+            ds.ctx_len = size_t(position) + size_t(rows);
+            return 0;
         }
+
+        ink_dspark_flush_pending(d, ds);
+        ink_dspark_inject_from_taps(d, ds, te.taps[0], te.taps[1], te.taps[2], te.taps[3], size_t(position), size_t(rows));
         ds.ctx_len = size_t(position) + size_t(rows);
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -754,6 +998,7 @@ int sd_ink_dspark_draft(void* handle, void* drafter, void* target_engine,
             *out_count = 0;
             return 0;
         }
+        ink_dspark_flush_pending(d, ds);
         const size_t B = ds.block_size;
         const size_t n_draft = std::min<size_t>(size_t(max_draft), B - 1);
         const size_t D = ds.hidden, H = ds.heads, KV = ds.kv_heads, HD = ds.head_dim, I = ds.ffn;
@@ -786,9 +1031,15 @@ int sd_ink_dspark_draft(void* handle, void* drafter, void* target_engine,
             const size_t c_len = size_t(anchor_pos) > c0 ? (size_t(anchor_pos) - c0) : 0;
             size_t splits = 1;
             if (c_len > 512) splits = std::min<size_t>(ink_dspark_max_splits, (c_len + 255) / 256);
-            ink_dspark_attn_split<<<dim3(unsigned(splits), unsigned(B * H)), 128, 0, d.stream>>>(
-                ds.q, L.k_cache, L.v_cache, ds.kd, ds.vd, B, H, KV, size_t(anchor_pos), ds.swa_window, L.swa,
-                splits, ds.part_ml, ds.part_o, splits == 1 ? ds.attn_out : nullptr);
+            if (B == 8) {
+                ink_dspark_attn_split_b8<<<dim3(unsigned(splits), unsigned(H)), 128, 0, d.stream>>>(
+                    ds.q, L.k_cache, L.v_cache, ds.kd, ds.vd, H, KV, size_t(anchor_pos), ds.swa_window, L.swa,
+                    splits, ds.part_ml, ds.part_o, splits == 1 ? ds.attn_out : nullptr);
+            } else {
+                ink_dspark_attn_split<<<dim3(unsigned(splits), unsigned(B * H)), 128, 0, d.stream>>>(
+                    ds.q, L.k_cache, L.v_cache, ds.kd, ds.vd, B, H, KV, size_t(anchor_pos), ds.swa_window, L.swa,
+                    splits, ds.part_ml, ds.part_o, splits == 1 ? ds.attn_out : nullptr);
+            }
             if (splits > 1) {
                 ink_dspark_attn_merge<<<unsigned(B * H), 128, 0, d.stream>>>(ds.part_ml, ds.part_o, splits, ds.attn_out);
             }
@@ -1037,6 +1288,8 @@ int sd_ink_dspark_snapshot_restore(void* handle, void* drafter, uint64_t positio
                 }
             }
         }
+        ds.pending_start = 0;
+        ds.pending_rows = 0;
         ds.ctx_len = size_t(position);
         ds.last_drawn_slots = 0;
         ds.last_was_drawn = false;

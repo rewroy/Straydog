@@ -398,6 +398,7 @@ pub struct Engines {
     verify_rows: usize,
     last_verify_pos: usize,
     last_verify_len: usize,
+    verify_started: Option<Instant>,
     saved: Vec<Option<InkSnapshot>>,
     order: Vec<usize>,
     kept: Option<usize>,
@@ -486,9 +487,13 @@ impl served::Engines for Engines {
             // (the last batch's logits only: the earlier ones go on without waiting for the device)
             let out = if index + 1 == chunks { logits.as_mut_ptr() } else { std::ptr::null_mut() };
             let chunk_pos = self.position;
+            let decode1_started = (tokens.len() == 1).then(Instant::now);
             self.pass(chunk, chunk_pos, out)?;
             if let Some(drafter) = self.drafter.as_mut() {
                 drafter.inject(self.engines[0], chunk_pos, chunk.len())?;
+                if let Some(started) = decode1_started {
+                    drafter.record_decode1(1e3 * started.elapsed().as_secs_f64());
+                }
             }
             self.position += chunk.len();
         }
@@ -506,6 +511,7 @@ impl served::Engines for Engines {
         self.position = 0;
         self.last_verify_pos = 0;
         self.last_verify_len = 0;
+        self.verify_started = None;
     }
 
     fn verify_rows(&self) -> usize {
@@ -529,6 +535,7 @@ impl served::Engines for Engines {
         }
         let mut logits = vec![0f32; tokens.len() * self.vocabulary];
         let pos = self.position;
+        self.verify_started = Some(Instant::now());
         self.pass_verify(tokens, pos, logits.as_mut_ptr())?;
         self.last_verify_pos = pos;
         self.last_verify_len = tokens.len();
@@ -548,7 +555,10 @@ impl served::Engines for Engines {
         self.position = self.last_verify_pos + keep;
         if let Some(drafter) = self.drafter.as_mut() {
             drafter.inject(self.engines[0], self.last_verify_pos, keep)?;
-            drafter.record_verified(keep.saturating_sub(1));
+            let verify_rewind_ms = self.verify_started.take().map_or(0.0, |t| 1e3 * t.elapsed().as_secs_f64());
+            drafter.record_verified(keep.saturating_sub(1), verify_rewind_ms);
+        } else {
+            self.verify_started = None;
         }
         Ok(())
     }
@@ -1122,6 +1132,7 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings, 
         verify_rows,
         last_verify_pos: 0,
         last_verify_len: 0,
+        verify_started: None,
         saved: (0..checkpoint_slots()).map(|_| None).collect(),
         order: Vec::new(),
         kept: None,

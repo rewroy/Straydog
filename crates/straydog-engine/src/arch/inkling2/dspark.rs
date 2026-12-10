@@ -197,49 +197,108 @@ pub struct InkDsparkDrafter {
     widths: Vec<usize>,
     draft_ms: f64,
     last_drafted: bool,
+    last_draft_width: usize,
+    last_draft_ms: f64,
     policy: AdaptivePolicy,
 }
 
-/// Cost-aware adaptive drafting policy: pauses DSpark when recent acceptance drops below
-/// break-even (`~2.15` accepted drafts per 7-token step) and periodically probes with width 3
-/// so low-acceptance domains (e.g., Japanese prose) run at near-baseline decode speed while
-/// immediately resuming full width on code/English segments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftMode {
+    Full,
+    Mid,
+    Paused,
+}
+
+/// Measured-cost adaptive drafting policy: tracks EWMA latencies of single-token decode (`t1`)
+/// and speculative `draft(w) + verify(w+1) + rewind` steps (`step_full`, `step_mid`) to compute
+/// live break-even thresholds `(step_ms / t1_ms) - 1 + margin`.
+/// Automatically steps down from width 7 -> width 3 -> paused when acceptance falls below break-even
+/// (so fast decode(1) or long contexts never lose throughput) and promotes back on high-acceptance probes.
 struct AdaptivePolicy {
     enabled: bool,
+    mode: DraftMode,
     ewma_accept: f32,
-    runs_since_resume: u32,
+    runs_in_mode: u32,
     streak_low: u32,
+    streak_zero: u32,
+    streak_max: u32,
     pause_left: u32,
     cooldown: u32,
     probing: bool,
+    decode1_ms: Option<f64>,
+    step_ms_full: Option<f64>,
+    step_ms_mid: Option<f64>,
 }
 
 impl AdaptivePolicy {
-    const INITIAL_EWMA: f32 = 2.8;
-    const BREAK_EVEN: f32 = 2.15;
+    const INITIAL_EWMA: f32 = 3.0;
+    const DEFAULT_BREAK_EVEN_FULL: f32 = 2.60;
+    const DEFAULT_BREAK_EVEN_MID: f32 = 1.45;
+    const MARGIN: f32 = 0.15;
     const INITIAL_COOLDOWN: u32 = 32;
     const MAX_COOLDOWN: u32 = 128;
+    const MID_WIDTH: usize = 3;
     const PROBE_WIDTH: usize = 3;
 
     fn new(enabled: bool) -> Self {
         Self {
             enabled,
+            mode: DraftMode::Full,
             ewma_accept: Self::INITIAL_EWMA,
-            runs_since_resume: 0,
+            runs_in_mode: 0,
             streak_low: 0,
+            streak_zero: 0,
+            streak_max: 0,
             pause_left: 0,
             cooldown: Self::INITIAL_COOLDOWN,
             probing: false,
+            decode1_ms: None,
+            step_ms_full: None,
+            step_ms_mid: None,
         }
     }
 
     fn reset(&mut self) {
+        self.mode = DraftMode::Full;
         self.ewma_accept = Self::INITIAL_EWMA;
-        self.runs_since_resume = 0;
+        self.runs_in_mode = 0;
         self.streak_low = 0;
+        self.streak_zero = 0;
+        self.streak_max = 0;
         self.pause_left = 0;
         self.cooldown = Self::INITIAL_COOLDOWN;
         self.probing = false;
+    }
+
+    fn update_ewma(slot: &mut Option<f64>, sample_ms: f64) {
+        if !(sample_ms.is_finite() && sample_ms > 0.0) {
+            return;
+        }
+        *slot = Some(match *slot {
+            Some(prev) => 0.75 * prev + 0.25 * sample_ms,
+            None => sample_ms,
+        });
+    }
+
+    fn observe_decode1(&mut self, ms: f64) {
+        Self::update_ewma(&mut self.decode1_ms, ms);
+    }
+
+    fn break_even_full(&self) -> f32 {
+        match (self.decode1_ms, self.step_ms_full) {
+            (Some(t1), Some(tf)) if t1 > 0.05 => ((tf / t1) as f32 - 1.0 + Self::MARGIN).clamp(1.2, 6.0),
+            _ => Self::DEFAULT_BREAK_EVEN_FULL,
+        }
+    }
+
+    fn break_even_mid(&self) -> f32 {
+        match (self.decode1_ms, self.step_ms_mid) {
+            (Some(t1), Some(tm)) if t1 > 0.05 => ((tm / t1) as f32 - 1.0 + Self::MARGIN).clamp(0.6, 2.8),
+            (Some(t1), None) if t1 > 0.05 => self
+                .step_ms_full
+                .map_or(Self::DEFAULT_BREAK_EVEN_MID, |tf| ((0.62 * tf / t1) as f32 - 1.0 + Self::MARGIN).clamp(0.6, 2.8)),
+            _ => Self::DEFAULT_BREAK_EVEN_MID,
+        }
     }
 
     /// Decide draft width for the next step (`0` means skip drafting and let target run 1-token decode / N-gram).
@@ -247,51 +306,126 @@ impl AdaptivePolicy {
         if !self.enabled {
             return max_allowed;
         }
-        if self.pause_left > 0 {
-            self.pause_left -= 1;
-            if self.pause_left == 0 {
-                self.probing = true;
+        if self.mode == DraftMode::Paused {
+            if self.pause_left > 0 {
+                self.pause_left -= 1;
+                if self.pause_left == 0 {
+                    self.probing = true;
+                }
+                return 0;
             }
-            return 0;
+            if self.probing {
+                return max_allowed.min(Self::PROBE_WIDTH);
+            }
         }
-        if self.probing {
-            max_allowed.min(Self::PROBE_WIDTH)
-        } else {
-            max_allowed
+        match self.mode {
+            DraftMode::Full => max_allowed,
+            DraftMode::Mid => max_allowed.min(Self::MID_WIDTH),
+            DraftMode::Paused => 0,
         }
     }
 
-    fn observe(&mut self, accepted_drafts: usize) {
+    fn enter_pause(&mut self) {
+        self.mode = DraftMode::Paused;
+        self.pause_left = self.cooldown;
+        self.runs_in_mode = 0;
+        self.streak_low = 0;
+        self.streak_zero = 0;
+        self.streak_max = 0;
+        self.probing = false;
+    }
+
+    fn observe(&mut self, accepted_drafts: usize, drafted_width: usize, total_step_ms: f64) {
+        if drafted_width > Self::MID_WIDTH {
+            Self::update_ewma(&mut self.step_ms_full, total_step_ms);
+        } else if drafted_width > 0 {
+            Self::update_ewma(&mut self.step_ms_mid, total_step_ms);
+        }
         if !self.enabled {
             return;
         }
+        let be_full = self.break_even_full();
+        let be_mid = self.break_even_mid();
         if self.probing {
             self.probing = false;
-            if accepted_drafts >= 2 {
-                self.ewma_accept = Self::INITIAL_EWMA;
-                self.runs_since_resume = 1;
+            if accepted_drafts >= drafted_width && drafted_width > 0 {
+                self.mode = DraftMode::Full;
+                self.ewma_accept = be_full.max(Self::INITIAL_EWMA);
+                self.runs_in_mode = 1;
                 self.streak_low = 0;
+                self.streak_zero = 0;
+                self.streak_max = 0;
+                self.cooldown = Self::INITIAL_COOLDOWN;
+            } else if (accepted_drafts as f32) >= be_mid {
+                self.mode = DraftMode::Mid;
+                self.ewma_accept = accepted_drafts as f32;
+                self.runs_in_mode = 1;
+                self.streak_low = 0;
+                self.streak_zero = 0;
+                self.streak_max = 0;
                 self.cooldown = Self::INITIAL_COOLDOWN;
             } else {
+                self.mode = DraftMode::Paused;
                 self.pause_left = self.cooldown;
                 self.cooldown = self.cooldown.saturating_mul(2).min(Self::MAX_COOLDOWN);
             }
+            return;
+        }
+
+        self.runs_in_mode += 1;
+        self.ewma_accept = 0.70 * self.ewma_accept + 0.30 * (accepted_drafts as f32);
+        if accepted_drafts == 0 {
+            self.streak_zero += 1;
         } else {
-            self.runs_since_resume += 1;
-            self.ewma_accept = 0.70 * self.ewma_accept + 0.30 * (accepted_drafts as f32);
-            if accepted_drafts <= 1 {
-                self.streak_low += 1;
-            } else {
-                self.streak_low = 0;
+            self.streak_zero = 0;
+        }
+        if accepted_drafts <= 1 {
+            self.streak_low += 1;
+        } else {
+            self.streak_low = 0;
+        }
+        if drafted_width > 0 && accepted_drafts >= drafted_width {
+            self.streak_max += 1;
+        } else {
+            self.streak_max = 0;
+        }
+
+        match self.mode {
+            DraftMode::Full => {
+                if (accepted_drafts as f32) >= be_full {
+                    self.cooldown = Self::INITIAL_COOLDOWN;
+                }
+                if self.streak_low >= 3 {
+                    self.enter_pause();
+                } else if self.runs_in_mode >= 4 && self.ewma_accept < be_full {
+                    if self.ewma_accept >= be_mid {
+                        self.mode = DraftMode::Mid;
+                        self.ewma_accept = self.ewma_accept.min(Self::MID_WIDTH as f32);
+                        self.runs_in_mode = 0;
+                        self.streak_low = 0;
+                        self.streak_zero = 0;
+                        self.streak_max = 0;
+                    } else {
+                        self.enter_pause();
+                    }
+                }
             }
-            if accepted_drafts >= 3 {
-                self.cooldown = Self::INITIAL_COOLDOWN;
+            DraftMode::Mid => {
+                if (accepted_drafts as f32) >= be_mid {
+                    self.cooldown = Self::INITIAL_COOLDOWN;
+                }
+                if self.streak_max >= 2 || (self.runs_in_mode >= 4 && self.ewma_accept >= 2.5) {
+                    self.mode = DraftMode::Full;
+                    self.ewma_accept = be_full.max(Self::INITIAL_EWMA);
+                    self.runs_in_mode = 0;
+                    self.streak_low = 0;
+                    self.streak_zero = 0;
+                    self.streak_max = 0;
+                } else if self.streak_zero >= 2 || (self.runs_in_mode >= 3 && self.ewma_accept < be_mid) {
+                    self.enter_pause();
+                }
             }
-            if self.streak_low >= 3 || (self.runs_since_resume >= 4 && self.ewma_accept < Self::BREAK_EVEN) {
-                self.pause_left = self.cooldown;
-                self.streak_low = 0;
-                self.runs_since_resume = 0;
-            }
+            DraftMode::Paused => {}
         }
     }
 }
@@ -392,6 +526,8 @@ impl InkDsparkDrafter {
             widths: vec![0; max_draft + 1],
             draft_ms: 0.0,
             last_drafted: false,
+            last_draft_width: 0,
+            last_draft_ms: 0.0,
             policy: AdaptivePolicy::new(true),
         })
     }
@@ -416,7 +552,14 @@ impl InkDsparkDrafter {
         // SAFETY: live handle & drafter.
         unsafe { ffi::sd_ink_dspark_reset(self.handle, self.drafter) };
         self.last_drafted = false;
+        self.last_draft_width = 0;
+        self.last_draft_ms = 0.0;
         self.policy.reset();
+    }
+
+    /// Record a measured single-token decode pass duration (milliseconds) for dynamic break-even calibration.
+    pub fn record_decode1(&mut self, ms: f64) {
+        self.policy.observe_decode1(ms);
     }
 
     /// Ingest `rows` committed tokens starting at `position` from `target_engine`'s captured taps.
@@ -476,7 +619,8 @@ impl InkDsparkDrafter {
         if status != 0 {
             return Err(straydog_gpu::last_error().to_string());
         }
-        self.draft_ms += 1e3 * started.elapsed().as_secs_f64();
+        let elapsed_ms = 1e3 * started.elapsed().as_secs_f64();
+        self.draft_ms += elapsed_ms;
         let n = (count as usize).min(want);
         if n == 0 {
             return Ok(None);
@@ -494,15 +638,19 @@ impl InkDsparkDrafter {
         let probabilities = if draw.is_some() { raw_probs[..tokens.len()].to_vec() } else { Vec::new() };
         self.runs += 1;
         self.last_drafted = true;
+        self.last_draft_width = tokens.len();
+        self.last_draft_ms = elapsed_ms;
         Ok(Some(Proposal { tokens, probabilities }))
     }
 
-    /// Record how many drafted tokens were accepted after `verify` + `rewind`.
-    pub fn record_verified(&mut self, accepted_drafts: usize) {
+    /// Record how many drafted tokens were accepted and how long `verify + rewind` took (milliseconds).
+    pub fn record_verified(&mut self, accepted_drafts: usize, verify_rewind_ms: f64) {
         if std::mem::take(&mut self.last_drafted) {
+            let width = std::mem::take(&mut self.last_draft_width);
+            let total_step_ms = std::mem::take(&mut self.last_draft_ms) + verify_rewind_ms;
             let bucket = accepted_drafts.min(self.max_draft);
             self.widths[bucket] += 1;
-            self.policy.observe(accepted_drafts);
+            self.policy.observe(accepted_drafts, width, total_step_ms);
         }
     }
 
@@ -579,6 +727,8 @@ impl InkDsparkDrafter {
             return Err(straydog_gpu::last_error().to_string());
         }
         self.last_drafted = false;
+        self.last_draft_width = 0;
+        self.last_draft_ms = 0.0;
         self.policy.reset();
         Ok(())
     }
@@ -601,48 +751,80 @@ mod tests {
     #[test]
     fn high_acceptance_never_pauses() {
         let mut p = AdaptivePolicy::new(true);
-        for &acc in &[5, 4, 6, 2, 7, 3, 5, 1, 6, 4, 7, 3] {
+        p.observe_decode1(10.0);
+        for &acc in &[5, 4, 6, 3, 7, 3, 5, 2, 6, 4, 7, 3] {
             assert_eq!(p.next_width(7), 7);
-            p.observe(acc);
+            p.observe(acc, 7, 34.0);
         }
+    }
+
+    #[test]
+    fn measured_cost_steps_down_to_mid_width_and_promotes_back() {
+        let mut p = AdaptivePolicy::new(true);
+        // Fast decode(1) = 10ms, full step = 38ms -> break_even_full = 2.95; mid step = 22ms -> break_even_mid = 1.35.
+        p.observe_decode1(10.0);
+        for &acc in &[2, 2, 2, 2] {
+            assert_eq!(p.next_width(7), 7);
+            p.observe(acc, 7, 38.0);
+        }
+        // Moderate acceptance (2.0) is below full break-even (2.95) but above mid (~1.50): steps down to width 3!
+        assert_eq!(p.next_width(7), 3);
+        p.observe(2, 3, 22.0);
+        assert_eq!(p.next_width(7), 3);
+        // Two consecutive 3/3 accepts promote straight back to width 7!
+        p.observe(3, 3, 22.0);
+        assert_eq!(p.next_width(7), 3);
+        p.observe(3, 3, 22.0);
+        assert_eq!(p.next_width(7), 7);
     }
 
     #[test]
     fn unprofitable_acceptance_pauses_and_backs_off() {
         let mut p = AdaptivePolicy::new(true);
-        // Mixed low acceptance below break-even (0, 2, 1, 1): triggers pause after 4 runs
-        for &acc in &[0, 2, 1, 1] {
+        p.observe_decode1(10.0);
+        for &acc in &[0, 1, 1] {
             assert_eq!(p.next_width(7), 7);
-            p.observe(acc);
+            p.observe(acc, 7, 38.0);
         }
         for _ in 0..32 {
             assert_eq!(p.next_width(7), 0);
         }
-        // Probe with narrow width 3; failing probe doubles cooldown to 64 (after 32 pause)
+        // Probe with width 3; failing probe (1 < break_even_mid 1.45) pauses again and doubles cooldown to 64.
         assert_eq!(p.next_width(7), 3);
-        p.observe(1);
+        p.observe(1, 3, 25.0);
         for _ in 0..32 {
             assert_eq!(p.next_width(7), 0);
         }
         assert_eq!(p.next_width(7), 3);
-        p.observe(0);
+        p.observe(0, 3, 25.0);
         for _ in 0..64 {
             assert_eq!(p.next_width(7), 0);
         }
     }
 
     #[test]
-    fn successful_probe_resumes_full_width() {
+    fn successful_probe_resumes_mid_or_full_width() {
         let mut p = AdaptivePolicy::new(true);
+        p.observe_decode1(10.0);
         for _ in 0..3 {
             assert_eq!(p.next_width(7), 7);
-            p.observe(0);
+            p.observe(0, 7, 38.0);
         }
         for _ in 0..32 {
             assert_eq!(p.next_width(7), 0);
         }
+        // 2/3 probe beats mid break-even -> resumes at width 3.
         assert_eq!(p.next_width(7), 3);
-        p.observe(2);
+        p.observe(2, 3, 22.0);
+        assert_eq!(p.next_width(7), 3);
+        // Reset back to pause, then 3/3 probe promotes straight to width 7.
+        p.observe(0, 3, 22.0);
+        p.observe(0, 3, 22.0);
+        for _ in 0..32 {
+            assert_eq!(p.next_width(7), 0);
+        }
+        assert_eq!(p.next_width(7), 3);
+        p.observe(3, 3, 22.0);
         assert_eq!(p.next_width(7), 7);
     }
 }
