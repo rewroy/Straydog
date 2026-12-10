@@ -398,6 +398,25 @@ fn counted(entry: &Entry, gpus: usize, context: u64) -> u64 {
     entry.footprint.dense + working(&entry.architecture).vram(gpus, entry.footprint.state_per_token * context) + gpus as u64 * RESERVE
 }
 
+/// Inkling-2-Mini's pass buffers on a GPU at the 2048-row batch a GPU with less than 8 GiB left after its weights takes (with more
+/// it takes 8192 rows and its context from what is left: `arch::inkling2::place`). Two R9700s, UD-Q8_K_XL at 262144 tokens: 30.25 GiB
+/// a GPU, of which 21.29 GiB of weights, 3.13 GiB of the part's laid-out columns and 4.0 GiB of K/V.
+const INKLING_BUFFERS: u64 = gib_hundredths(185);
+
+/// What Inkling-2-Mini takes of each of `gpus` GPUs (one, or two as tensor-parallel halves) with `context` tokens. It runs whole in
+/// VRAM: the server keeps no expert on the host. Every GPU holds every weight; on two, its part's output projections and experts'
+/// down are laid out again (about a sixth of the experts' bytes) and it keeps half of the full-attention K/V. Its budget is all it
+/// takes (the libraries' memory is in what `auto` leaves), so no `RESERVE`.
+fn inkling_per_gpu(entry: &Entry, gpus: u64, context: u64) -> u64 {
+    let relaid = if gpus > 1 { entry.footprint.experts / 6 } else { 0 };
+    entry.footprint.dense + entry.footprint.experts + relaid + INKLING_BUFFERS + entry.footprint.state_per_token * context / gpus
+}
+
+/// The GPUs Inkling-2-Mini runs on: at most two.
+fn inkling_gpus(gpus: usize) -> u64 {
+    gpus.min(2) as u64
+}
+
 /// A Qwen3.8 prefill batch below 48 GiB of budgets (`worker::plan`).
 const PARTIAL_BATCH: u64 = 1024;
 
@@ -446,6 +465,10 @@ pub fn min_vram(entry: &Entry, gpus: usize, context: u64) -> u64 {
     if entry.architecture == "deepseek41" {
         return counted(entry, gpus, context) + gpus as u64 * working(&entry.architecture).arena;
     }
+    if entry.architecture == straydog_engine::arch::inkling2::ARCHITECTURE {
+        let parts = inkling_gpus(gpus);
+        return inkling_per_gpu(entry, parts, context) * parts;
+    }
     const STEP: u64 = 16 << 20;
     let least = (1..(1 << 16)).map(|steps| steps * STEP).find(|&budget| partial_room(entry, &vec![budget; gpus], context).is_some());
     gpus as u64 * least.unwrap_or(u64::MAX / 256)
@@ -489,6 +512,18 @@ fn fit_on(windows: bool, entry: &Entry, machine: &Machine, context: u64) -> Fit 
     let share = host_share(machine);
     // (the experts' slots take what the placement does not count: the rows' arena is lent to them)
     let whole = counted(entry, gpus, context);
+    if entry.architecture == straydog_engine::arch::inkling2::ARCHITECTURE {
+        // (whole in VRAM on the first one or two GPUs, or not at all)
+        let parts = inkling_gpus(gpus);
+        let per_gpu = inkling_per_gpu(entry, parts, context);
+        let margins: u64 = machine.gpus.iter().take(parts as usize).map(|gpu| margin_on(windows, gpu.total)).sum();
+        let has: u64 = machine.gpus.iter().take(parts as usize).map(free_for_auto).sum();
+        return if budgets.iter().take(parts as usize).all(|&budget| budget >= per_gpu) {
+            Fit::Vram
+        } else {
+            Fit::TooLittleVram { needs: per_gpu * parts + margins, has }
+        };
+    }
     if entry.architecture == "deepseek41" {
         if budget < min_vram(entry, gpus, context) {
             return Fit::TooLittleVram { needs, has };
@@ -1050,5 +1085,21 @@ pub(crate) mod tests {
         let mut inkling: Vec<Fit> = vec![Fit::NoGpu; 13];
         inkling.extend([Fit::Vram, Fit::Vram]);
         assert_eq!(recommend(&entries, &inkling), Some(13));
+    }
+
+    /// Inkling-2-Mini runs whole in VRAM: a 16 GiB GPU under Windows is told what it needs for UD-Q4_K_XL (17 to 22 GiB with what
+    /// `auto` leaves), never the search's sentinel (it was shown as 67108866 GiB); two 32 GiB GPUs hold UD-Q8_K_XL at 262144 tokens
+    /// (two R9700s did, 30.25 GiB a GPU), and one holds UD-Q4_K_XL at 131072.
+    #[test]
+    fn inkling_fits_whole_in_vram_or_says_what_it_needs() {
+        let entry = |quant| Entry::of(Id { model: bundle::INKLING, provider: UNSLOTH, quant }).unwrap();
+        let (q4, q8) = (entry("UD-Q4_K_XL"), entry("UD-Q8_K_XL"));
+        match fit_on(true, &q4, &machine(1, 16 * GIB, 64 * GIB), 16_384) {
+            Fit::TooLittleVram { needs, .. } => assert!((17 * GIB..22 * GIB).contains(&needs), "needs {needs}"),
+            other => panic!("UD-Q4_K_XL on 16 GiB: {other:?}"),
+        }
+        assert!(min_vram(&q4, 1, 16_384) < 20 * GIB);
+        assert_eq!(fit_on(false, &q8, &machine(2, 32 * GIB, 128 * GIB), 262_144), Fit::Vram);
+        assert_eq!(fit_on(false, &q4, &machine(1, 32 * GIB, 128 * GIB), 131_072), Fit::Vram);
     }
 }
