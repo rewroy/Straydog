@@ -43,13 +43,13 @@ enum Command {
         /// The bundle directory
         #[arg(short = 'm', long, value_name = "DIR")]
         model: PathBuf,
-        /// The bundle's model: Qwen3.8-Flash-Next or DeepSeek-V4.1-Flash-1017 (needed where another model has a bundle of the provider and quantization given)
+        /// The bundle's model, as `straydog setup` lists it: Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash-1017, Qwen4-35B-A3B or Inkling-2-Mini (needed where another model has a bundle of the provider and quantization given)
         #[arg(long = "model-name", value_name = "NAME")]
         model_name: Option<String>,
         /// The bundle's provider: ISTA-DASLab or Unsloth (needed where another provider has a bundle of the model and quantization given)
         #[arg(long, value_name = "NAME")]
         provider: Option<String>,
-        /// Qwen3.8-Flash-Next: ISTA-DASLab's Q2_0 (66.4 GB), IQ2_XS (68.0 GB), IQ3_XXS (75.8 GB), IQ3_S (83.6 GB), Unsloth's UD-IQ1_M (68.0 GB); DeepSeek-V4.1-Flash-1017: ISTA-DASLab's IQ2_XXS (248.8 GB), IQ2_XS (265.8 GB), Unsloth's UD-IQ1_M (250.4 GB), UD-IQ2_XXS (300.5 GB). `straydog setup` chooses for you
+        /// The bundle's quantization (UD-Q4_K_XL, IQ2_XS, ...): `straydog setup` lists every pinned bundle with its size and chooses for you
         #[arg(long, value_name = "NAME")]
         quant: String,
         /// Authenticate what is there; download nothing
