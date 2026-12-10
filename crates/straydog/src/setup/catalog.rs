@@ -509,7 +509,9 @@ pub fn min_vram(entry: &Entry, gpus: usize, context: u64) -> u64 {
 /// A GPU's free memory as `auto` will find it: a share of up to a quarter that another program keeps is
 /// left to it, and a job holding more is waited for (`worker::budgets`), so that it says nothing of what will be free.
 fn free_for_auto(gpu: &Gpu) -> u64 {
-    if gpu.free >= gpu.total / 4 * 3 { gpu.free } else { gpu.total }
+    // (told what a running Straydog holds, `setup --held`: the free memory with it is what the server's `auto` will find, what other programs
+    // hold kept by them, a desktop's included)
+    if gpu.held.is_some() || gpu.free >= gpu.total / 4 * 3 { gpu.free } else { gpu.total }
 }
 
 /// Whether `machine` runs `entry` with `context` tokens and how.
@@ -683,7 +685,7 @@ pub(crate) mod tests {
 
     /// A machine of `gpus` GPUs of `bytes` each and `ram` bytes of memory.
     pub fn machine(gpus: usize, bytes: u64, ram: u64) -> Machine {
-        let gpus = (0..gpus).map(|ordinal| Gpu { ordinal, name: "GPU".into(), total: bytes, free: bytes }).collect();
+        let gpus = (0..gpus).map(|ordinal| Gpu { ordinal, name: "GPU".into(), total: bytes, free: bytes, held: None }).collect();
         Machine { backend: "ROCm/HIP", gpus, gpu_error: None, ram, free_ram: ram }
     }
 
@@ -855,7 +857,7 @@ pub(crate) mod tests {
     /// `machine` with `others` bytes of each GPU held by the desktop and other programs, and a reported card of `mib`.
     fn windows_pc(mib: u64, others: u64, ram: u64) -> Machine {
         let total = mib << 20;
-        let gpus = vec![Gpu { ordinal: 0, name: "GPU".into(), total, free: total - others }];
+        let gpus = vec![Gpu { ordinal: 0, name: "GPU".into(), total, free: total - others, held: None }];
         Machine { backend: "CUDA", gpus, gpu_error: None, ram, free_ram: ram }
     }
 
@@ -1131,6 +1133,26 @@ pub(crate) mod tests {
     /// Inkling-2-Mini runs whole in VRAM: a 16 GiB GPU under Windows is told what it needs for UD-Q4_K_XL (17 to 22 GiB with what
     /// `auto` leaves), never the search's sentinel (it was shown as 67108866 GiB); two 32 GiB GPUs hold UD-Q8_K_XL at 262144 tokens
     /// (two R9700s did, 30.25 GiB a GPU), and one holds UD-Q4_K_XL at 131072.
+    /// `setup --held`: a 16 GiB GPU whose desktop holds 4.4 GiB is counted at what is free (the server's `auto` finds that, the desktop's kept),
+    /// not at its total as an unknown program's share is; while a Straydog server holds 9.5 GiB of it, what it holds counts as free.
+    #[test]
+    fn held_memory_is_counted_free_and_the_rest_kept_by_others() {
+        let q4 = Entry::of(Id { model: bundle::INKLING, provider: UNSLOTH, quant: "UD-Q4_K_XL" }).unwrap();
+        let mut desktop = machine(1, 16 * GIB, 64 * GIB);
+        desktop.gpus[0].free = 11 * GIB + GIB / 2;
+        let host = |fit: Fit| match fit { Fit::Ram(bytes) => bytes, other => panic!("{other:?}") };
+        let guessed = host(fit_on(true, &q4, &desktop, 16_384));
+        let told = host(fit_on(true, &q4, &desktop.clone().with_held(&[0.0]), 16_384));
+        assert!(guessed < 6 * GIB && told > 8 * GIB, "guessed {guessed}, told {told}");
+        let mut serving = machine(1, 16 * GIB, 64 * GIB);
+        serving.gpus[0].free = 2 * GIB + GIB / 2;
+        let serving = serving.with_held(&[9.5]);
+        assert_eq!(serving.gpus[0].free, 12 * GIB);
+        assert!(fit_on(true, &q4, &serving, 16_384).runs());
+        // (at most the total)
+        assert_eq!(machine(1, 16 * GIB, 64 * GIB).with_held(&[20.0]).gpus[0].free, 16 * GIB);
+    }
+
     #[test]
     fn inkling_fits_whole_in_vram_or_says_what_it_needs() {
         let entry = |quant| Entry::of(Id { model: bundle::INKLING, provider: UNSLOTH, quant }).unwrap();

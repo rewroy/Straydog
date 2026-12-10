@@ -77,6 +77,10 @@ pub struct SetupArgs {
     /// Print this machine and every bundle, with how it would run here and which is recommended, as JSON, and exit
     #[arg(long)]
     pub list: bool,
+    /// What a running Straydog server holds of each GPU, in GiB, by the GPUs' ordinals (0 for one it does not use): counted as free, as it
+    /// is once that server stops, and the rest as other programs keep it (an app that lists while its server runs)
+    #[arg(long, value_name = "GIB[,GIB...]", value_delimiter = ',')]
+    pub held: Vec<f64>,
 }
 
 /// What the person has on this machine that setup defaults from.
@@ -514,7 +518,11 @@ fn listing(entries: &[Entry], machine: &Machine) -> serde_json::Value {
 
 pub fn main(args: &SetupArgs) -> Result<(), String> {
     let entries = catalog::pinned()?;
+    if args.held.iter().any(|gib| !gib.is_finite() || *gib < 0.0) {
+        return Err("--held takes GiB of each GPU, 0 or more".into());
+    }
     let machine = Machine::probe(args.gpu.as_deref());
+    let machine = if args.held.is_empty() { machine } else { machine.with_held(&args.held) };
     if args.list {
         println!("{}", listing(&entries, &machine));
         return Ok(());

@@ -13,6 +13,8 @@ pub struct Gpu {
     pub total: u64,
     /// What is free now: less than the total when something else holds memory.
     pub free: u64,
+    /// What a running Straydog server holds of it and gives back when it stops, as `setup --held` says: counted in `free`. None when not told.
+    pub held: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +51,7 @@ impl Machine {
                 let ordinals: Vec<usize> = only.map_or_else(|| (0..count).collect(), <[usize]>::to_vec);
                 for ordinal in ordinals.into_iter().take(4) {
                     match straydog_gpu::device_info(ordinal) {
-                        Ok((name, free, total)) => machine.gpus.push(Gpu { ordinal, name, total, free }),
+                        Ok((name, free, total)) => machine.gpus.push(Gpu { ordinal, name, total, free, held: None }),
                         Err(error) => machine.gpu_error = Some(format!("GPU {ordinal}: {error}")),
                     }
                 }
@@ -57,6 +59,17 @@ impl Machine {
             Err(error) => machine.gpu_error = Some(error.to_string()),
         }
         machine
+    }
+
+    /// The machine as it is once the Straydog server that holds `held` GiB of each GPU (by the GPUs' ordinals, 0 for one it does not use)
+    /// stops: that much more free on each, at most its total, and the free memory then known rather than guessed (`catalog::free_for_auto`).
+    pub fn with_held(mut self, held: &[f64]) -> Machine {
+        for gpu in &mut self.gpus {
+            let bytes = (held.get(gpu.ordinal).copied().unwrap_or(0.0).max(0.0) * GIB as f64) as u64;
+            gpu.held = Some(bytes);
+            gpu.free = gpu.free.saturating_add(bytes).min(gpu.total);
+        }
+        self
     }
 
     /// What was found, in a line or two.
@@ -127,7 +140,7 @@ mod tests {
     use super::*;
 
     fn gpu(ordinal: usize, name: &str, gib: u64, free_gib: u64) -> Gpu {
-        Gpu { ordinal, name: name.into(), total: gib * GIB, free: free_gib * GIB }
+        Gpu { ordinal, name: name.into(), total: gib * GIB, free: free_gib * GIB, held: None }
     }
 
     #[test]
