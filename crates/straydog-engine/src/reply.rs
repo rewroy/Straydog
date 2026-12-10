@@ -1800,7 +1800,8 @@ mod tests {
 }
 
 /// Inkling-2-Mini's reply ([`Markup::Inkling`]) as reasoning, answer and tool calls. The reply is segments, each opened by a content
-/// token and closed by `<|end_message|>`: `<|content_thinking|>` (reasoning), `<|content_text|>` (the answer), and a tool call's
+/// token and closed by `<|end_message|>`: `<|content_thinking|>` (reasoning), `<|content_text|>` (the answer, as are
+/// `<|content_invoke_tool_text|>` and `<|content_tool_error|>`: the reference's response_template reads them so), and a tool call's
 /// `<|content_invoke_tool_json|>`, whose JSON is `{"name": …, "args": {…}}` and whose segment header (after `<|message_model|>`) names the
 /// tool. `<|message_model|>` starts a later segment, `<|content_model_end_sampling|>` ends the reply. A marker split across pieces of the
 /// text waits for its end.
@@ -1882,7 +1883,7 @@ impl InklingSplitter {
     fn marker(&mut self, marker: &str, content: &mut String, thought: &mut String) {
         match marker {
             "<|content_thinking|>" => self.state = InklingSegment::Thinking,
-            "<|content_text|>" => self.state = InklingSegment::Text,
+            "<|content_text|>" | "<|content_invoke_tool_text|>" | "<|content_tool_error|>" => self.state = InklingSegment::Text,
             "<|content_invoke_tool_json|>" => {
                 self.state = InklingSegment::Call;
                 self.call.clear();
@@ -1963,6 +1964,18 @@ mod inkling_tests {
             assert_eq!((thought.as_str(), content.as_str()), ("Need the tool.", "Checking."), "pieces of {size}");
             assert_eq!(calls.len(), 1);
             assert_eq!((calls[0].name.as_str(), calls[0].arguments.as_str()), ("get_weather", "{\"city\": \"Tokyo\"}"));
+        }
+    }
+
+    /// Decides: the segments the reference reads as answer text besides `<|content_text|>` (a text tool invocation, a tool error) are the
+    /// answer's, not dropped with the segment's header.
+    #[test]
+    fn inkling_text_invocations_and_tool_errors_are_answer_text() {
+        let text = "<|message_model|>shell<|content_invoke_tool_text|>ls -la<|end_message|><|message_model|><|content_tool_error|>no such tool\
+<|end_message|><|content_model_end_sampling|>";
+        for size in [1, 4, 1000] {
+            let (content, thought, calls) = split_in_pieces(text, size);
+            assert_eq!((content.as_str(), thought.as_str(), calls.len()), ("ls -lano such tool", "", 0), "pieces of {size}");
         }
     }
 

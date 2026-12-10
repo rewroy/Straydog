@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "model": "Inkling-2-Mini",
+  "architecture": "inkling2_loop",
+  "mmproj": {
+    "kind": "mmproj",
+    "name": "mmproj-F16.gguf",
+    "bytes": 639348160,
+    "sha256": "3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f",
+    "verity": "c129a9ae29c9478c1ed0ba78f1e05f68b528d0166c47c9301e037a929eb95d10",
+    "architecture": "clip",
+    "repository": "unsloth/Inkling-2-Mini-GGUF",
+    "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+    "source_path": "mmproj-F16.gguf"
+  }
+}
