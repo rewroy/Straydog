@@ -1523,6 +1523,7 @@ pub fn main(args: WorkerArgs) -> Result<(), String> {
     seconds.insert("warm".into(), warming.elapsed().as_secs_f64().into());
     let ready = json!({
         "event": "ready", "protocol": 1, "engine": "Straydog", "model": id.model, "provider": id.provider,
+        "architecture": straydog_engine::bundle::architecture_of(id).unwrap_or_else(|_| "qwen4exp".into()),
         "quantization": id.quant, "context": model.context, "state_bytes": model.state_bytes,
         "speculative_drafts": model.speculative,
         "speculation": if model.speculative > 0 {
@@ -2034,7 +2035,7 @@ fn failure_place(read: (usize, usize), generated: usize, prompt: usize, model: &
     };
     let mut place = format!("{doing}, a prompt of {prompt} tokens");
     if model.partial {
-        place += &format!(", {} of 48 layers' banks locked", model.locked_layers());
+        place += &format!(", {} of {} layers' banks locked", model.locked_layers(), model.weights.shape.layers);
     }
     for (ordinal, used, budget) in model.vram_budgets().unwrap_or_default() {
         place += &format!(", GPU {ordinal} {:.2} of {:.2} GiB", gib(used), gib(budget));
@@ -2280,8 +2281,20 @@ fn run(engine: &mut Engine, text: &Text, output: &Output, id: &str, body: &pyjso
     // The held tokens can be more than the tokenizer's for the same text, and with no `max_tokens` the reply's room was all that `ids` left: a
     // client that sends none, as some do, ended the worker on "exceeds the allocated context" on the first such reply.
     let _ = take_prefix(&mut engine.model, &ids);
-    let agreed = engine.model.agree_with_held(&ids, &text.token_bytes());
-    let agreed = if agreed.len() < context { agreed } else { ids.clone() };
+    let mut agreed = engine.model.agree_with_held(&ids, &text.token_bytes());
+    if agreed.len() >= context {
+        agreed = ids.clone();
+    }
+    // After a restart, align to a kept conversation's written tokens so multi-turn resumption does not miss on a re-tokenization boundary.
+    for kept in kept_tokens() {
+        if !agreed.starts_with(&kept) {
+            let aligned = engine.model.agree_with(&agreed, &kept, &text.token_bytes());
+            if aligned.len() > kept.len() && aligned.len() < context && aligned.starts_with(&kept) {
+                agreed = aligned;
+                break;
+            }
+        }
+    }
     // (the images past such a place have moved with it)
     let (agreed, placed) = match images::spans_in(&spans, &ids, &agreed) {
         Some(placed) => (agreed, placed),

@@ -32,10 +32,9 @@ const QUIET: Duration = Duration::from_secs(5);
 pub(crate) async fn respond(generation: Generation, shape: Shape, model: &str) -> Result<Response, ApiError> {
     let reply = Reply {
         stop: StopMatcher::new(&shape.stops),
-        // (DeepSeek-V4.1's and Qwen4's workers mark its reasoning's end at the template's own `</think>` token)
+        // (DeepSeek-V4.1's, Qwen4's, and Qwen3.8's workers mark reasoning's end at the template's own `</think>` added token)
         reasoning: match shape.markup {
-            Markup::Dsml | Markup::Qwen4 => ReasoningSplitter::with_markup(shape.thinking, shape.markup).ending_by_token(),
-            Markup::Qwen => ReasoningSplitter::with_markup(shape.thinking, shape.markup),
+            Markup::Dsml | Markup::Qwen4 | Markup::Qwen => ReasoningSplitter::with_markup(shape.thinking, shape.markup).ending_by_token(),
             // (Inkling-2-Mini's segments are split by `inkling`: no reasoning is held here)
             Markup::Inkling => ReasoningSplitter::with_markup(false, Markup::Qwen),
         },

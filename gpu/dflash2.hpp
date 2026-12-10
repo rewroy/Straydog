@@ -342,10 +342,17 @@ __global__ void __launch_bounds__(256) dflash2_quantize_q8_kernel(
 // Zero-LDS, zero-barrier Q8_0 GEMV for DFlash2 (V = 1..=8 vectors).
 // 16 lanes/row (exact divisor of every DFlash2 group count: 80, 128, 240, 400 -> zero tail waste),
 // 2 rows per 16-lane half-warp (4 rows per 32-thread warp), 128 threads/block (16 rows/block).
+// Flat scalar fields (no fixed-size arrays) so nvcc keeps the parameter struct in constant memory without an 88-byte per-thread local stack copy.
 struct DFlash2Q8List {
-    const uint8_t* data[3];
-    size_t rows[3];
-    size_t output_offset[3];
+    const uint8_t* data0;
+    const uint8_t* data1;
+    const uint8_t* data2;
+    size_t rows0;
+    size_t rows1;
+    size_t rows2;
+    size_t off0;
+    size_t off1;
+    size_t off2;
     size_t row_bytes;
     unsigned count;
 };
@@ -464,14 +471,20 @@ __global__ void __launch_bounds__(64) dflash2_q8_soa_gemv_kernel(
     size_t rq = size_t(blockIdx.x) * 2 + warp;
     const uint8_t* tile_base = nullptr;
     size_t out_row0 = 0;
-    for (unsigned i = 0; i < list.count; ++i) {
-        const size_t m_rqs = list.rows[i] / 4;
-        if (rq < m_rqs) {
-            tile_base = list.data[i] + rq * (g_steps * 2 * 1088);
-            out_row0 = list.output_offset[i] + rq * 4 + hw * 2;
-            break;
-        }
-        rq -= m_rqs;
+    const size_t m0 = list.rows0 / 4;
+    const size_t m1 = list.rows1 / 4;
+    const size_t m2 = list.rows2 / 4;
+    if (list.count > 0 && rq < m0) {
+        tile_base = list.data0 + rq * (g_steps * 2 * 1088);
+        out_row0 = list.off0 + rq * 4 + hw * 2;
+    } else if (list.count > 1 && rq - m0 < m1) {
+        const size_t r = rq - m0;
+        tile_base = list.data1 + r * (g_steps * 2 * 1088);
+        out_row0 = list.off1 + r * 4 + hw * 2;
+    } else if (list.count > 2 && rq - m0 - m1 < m2) {
+        const size_t r = rq - m0 - m1;
+        tile_base = list.data2 + r * (g_steps * 2 * 1088);
+        out_row0 = list.off2 + r * 4 + hw * 2;
     }
     if (!tile_base) return;
     const size_t out_row1 = out_row0 + 1;
@@ -541,22 +554,26 @@ __global__ void __launch_bounds__(128) dflash2_q8_gemv_kernel(
     const unsigned lane = threadIdx.x % 16;
     const size_t base_r = (size_t(blockIdx.x) * 8 + half_warp) * 2;
 
-    const uint8_t* row_ptr[2] = {nullptr, nullptr};
-    size_t out_row[2] = {0, 0};
-    #pragma unroll
-    for (int k = 0; k < 2; ++k) {
-        size_t r_idx = base_r + size_t(k);
-        for (unsigned i = 0; i < list.count; ++i) {
-            if (r_idx < list.rows[i]) {
-                row_ptr[k] = list.data[i] + r_idx * list.row_bytes;
-                out_row[k] = list.output_offset[i] + r_idx;
-                break;
-            }
-            r_idx -= list.rows[i];
+    auto resolve_row = [&](size_t r_idx, const uint8_t*& ptr, size_t& out_r) {
+        if (list.count > 0 && r_idx < list.rows0) {
+            ptr = list.data0 + r_idx * list.row_bytes;
+            out_r = list.off0 + r_idx;
+        } else if (list.count > 1 && r_idx - list.rows0 < list.rows1) {
+            const size_t r = r_idx - list.rows0;
+            ptr = list.data1 + r * list.row_bytes;
+            out_r = list.off1 + r;
+        } else if (list.count > 2 && r_idx - list.rows0 - list.rows1 < list.rows2) {
+            const size_t r = r_idx - list.rows0 - list.rows1;
+            ptr = list.data2 + r * list.row_bytes;
+            out_r = list.off2 + r;
         }
-    }
-    if (!row_ptr[0]) return;
-    const bool has1 = row_ptr[1] != nullptr;
+    };
+    const uint8_t *row_ptr0 = nullptr, *row_ptr1 = nullptr;
+    size_t out_row0 = 0, out_row1 = 0;
+    resolve_row(base_r, row_ptr0, out_row0);
+    resolve_row(base_r + 1, row_ptr1, out_row1);
+    if (!row_ptr0) return;
+    const bool has1 = row_ptr1 != nullptr;
 
     float sum0[V], sum1[V];
     #pragma unroll
@@ -569,8 +586,8 @@ __global__ void __launch_bounds__(128) dflash2_q8_gemv_kernel(
         const size_t g = gs * 16 + lane;
         float d0 = 0.0f, d1 = 0.0f;
         uint32_t q0[8], q1[8];
-        dflash2_load_q8_block(row_ptr[0] + g * 34, d0, q0);
-        if (has1) dflash2_load_q8_block(row_ptr[1] + g * 34, d1, q1);
+        dflash2_load_q8_block(row_ptr0 + g * 34, d0, q0);
+        if (has1) dflash2_load_q8_block(row_ptr1 + g * 34, d1, q1);
 
         const size_t gs_base = gs * size_t(V) * 16 + lane;
         #pragma unroll
@@ -610,14 +627,14 @@ __global__ void __launch_bounds__(128) dflash2_q8_gemv_kernel(
         t0 += __shfl_xor(t0, 4, 32);
         t0 += __shfl_xor(t0, 2, 32);
         t0 += __shfl_xor(t0, 1, 32);
-        if (lane == 0) output[size_t(v) * output_stride + out_row[0]] = t0;
+        if (lane == 0) output[size_t(v) * output_stride + out_row0] = t0;
         if (has1) {
             float t1 = sum1[v];
             t1 += __shfl_xor(t1, 8, 32);
             t1 += __shfl_xor(t1, 4, 32);
             t1 += __shfl_xor(t1, 2, 32);
             t1 += __shfl_xor(t1, 1, 32);
-            if (lane == 0) output[size_t(v) * output_stride + out_row[1]] = t1;
+            if (lane == 0) output[size_t(v) * output_stride + out_row1] = t1;
         }
     }
 }
@@ -681,9 +698,13 @@ void dflash2_project(Device& d, const Matrix* matrices, size_t count, const floa
                 break;
             }
             all_soa &= (matrices[i].layout == 1) && ((matrices[i].rows % 4) == 0);
-            list.data[i] = matrices[i].data;
-            list.rows[i] = matrices[i].rows;
-            list.output_offset[i] = matrices[i].output_offset;
+            if (i == 0) {
+                list.data0 = matrices[0].data; list.rows0 = matrices[0].rows; list.off0 = matrices[0].output_offset;
+            } else if (i == 1) {
+                list.data1 = matrices[1].data; list.rows1 = matrices[1].rows; list.off1 = matrices[1].output_offset;
+            } else {
+                list.data2 = matrices[2].data; list.rows2 = matrices[2].rows; list.off2 = matrices[2].output_offset;
+            }
             total_rows += matrices[i].rows;
         }
     }

@@ -1698,6 +1698,7 @@ impl Model {
         let (layer_bytes, tail) = weights.placement_bytes(group.expert_parallel()?);
         group.balance_layers(&layer_bytes, tail)?;
         let drafting = settings.speculative > 0 && weights.drafter;
+        let keep_drafter = settings.speculative > 0 && weights.has_drafter();
         validate_geometry(&weights)?;
         let derived = settings.prefill_batch_size == DERIVED_BATCH;
         let asked = if derived { derived_batch(weights.shape, group.backends.len(), group.memory()?.1) } else { settings.prefill_batch_size };
@@ -1721,14 +1722,14 @@ impl Model {
             // The layers in parts on two GPUs that hold them so (Group::enable_parts), else split by layers.
             let mut placed = (None, None);
             if group.enable_parts()? {
-                placed = resident_placement(&weights, &group, context64, asked, drafting, fits)?;
+                placed = resident_placement(&weights, &group, context64, asked, drafting, keep_drafter, fits)?;
                 if placed.0.is_none() {
                     group.disable_parts()?;
                 }
             }
             if placed.0.is_none() {
                 // (none fitting either way, the note stays the parts' when they were tried: the placement a little more VRAM gives)
-                let split = working_split(&weights, &mut group, context64, asked, drafting, fits)?;
+                let split = working_split(&weights, &mut group, context64, asked, drafting, keep_drafter, fits)?;
                 placed = (split.0, if split.0.is_some() { split.1 } else { placed.1.or(split.1) });
             }
             placement_note = placed.1;
@@ -1751,7 +1752,7 @@ impl Model {
                     && std::env::var("STRAYDOG_EXPERTS_BOTH").map_or(true, |value| value != "0") {
                     group.set_experts_both(true);
                     let planned = group.planned_state_bytes(context64, batch.max(wide) as u64, drafting, host)?;
-                    if group.pin_lack_model(&weights.resident_requirements(keep && weights.drafter), Some(&planned))? != 0 {
+                    if group.pin_lack_model(&planned_resident_requirements(&weights, keep), Some(&planned))? != 0 {
                         group.set_experts_both(false);
                     }
                 }
@@ -2408,11 +2409,7 @@ impl Model {
     }
 
     fn resident_requirements(&self, drafter: bool) -> Vec<(String, u64)> {
-        let mut reqs = self.weights.resident_requirements(drafter && self.weights.has_drafter());
-        if drafter && self.weights.dflash2 {
-            reqs.push(("@dflash2:state".into(), dflash2::DFLASH2_STATE_OVERHEAD));
-        }
-        reqs
+        planned_resident_requirements(&self.weights, drafter)
     }
 
     // ---- placement ----
@@ -2552,11 +2549,20 @@ impl Model {
 /// 25 balanced their work there (20000 tokens 10.2 -> 9.0 s, decode unchanged).
 const EVEN_SPLIT: usize = 25;
 
+/// Full-residency pinned weight requirements (including DFlash2 weights and scratch overhead when `drafter` is kept).
+fn planned_resident_requirements(weights: &Weights, drafter: bool) -> Vec<(String, u64)> {
+    let mut reqs = weights.resident_requirements(drafter && weights.has_drafter());
+    if drafter && weights.dflash2 {
+        reqs.push(("@dflash2:state".into(), dflash2::DFLASH2_STATE_OVERHEAD));
+    }
+    reqs
+}
+
 /// The layer split and its full-residency placement (see [`resident_placement`]): the split
 /// balancing bytes moves toward [`EVEN_SPLIT`] while the placement stays as good.
-fn working_split(weights: &Weights, group: &mut Group, context: u64, prefill: usize, drafting: bool, vram_kv: bool)
+fn working_split(weights: &Weights, group: &mut Group, context: u64, prefill: usize, drafting: bool, keep_drafter: bool, vram_kv: bool)
                  -> Result<(Option<(bool, bool, usize)>, Option<String>)> {
-    let placed = resident_placement(weights, group, context, prefill, drafting, vram_kv)?;
+    let placed = resident_placement(weights, group, context, prefill, drafting, keep_drafter, vram_kv)?;
     let (Some(baseline), Some(balanced)) = (placed.0, group.split()) else { return Ok(placed) };
     if !group.expert_parallel()? || balanced <= EVEN_SPLIT {
         return Ok(placed);
@@ -2564,7 +2570,7 @@ fn working_split(weights: &Weights, group: &mut Group, context: u64, prefill: us
     let as_good = |(keep, host, batch): (bool, bool, usize)| keep >= baseline.0 && (!host || baseline.1) && batch >= baseline.2;
     for split in EVEN_SPLIT..balanced {
         group.set_split(split)?;
-        let placement = resident_placement(weights, group, context, prefill, drafting, vram_kv)?;
+        let placement = resident_placement(weights, group, context, prefill, drafting, keep_drafter, vram_kv)?;
         if placement.0.is_some_and(as_good) {
             return Ok(placement);
         }
@@ -2662,22 +2668,27 @@ fn placement_candidates(prefill: usize, vram_kv: bool) -> Vec<(bool, usize)> {
 /// The first placement that fits, of `placement_candidates`; with the MTP drafter, then without. With it, what the first choice lacked, when it was not taken:
 /// a placement depends on the VRAM left, and the start's line says what a little more would have bought. None fitting, the note says
 /// what the least of them (the last) lacked: what full residency needs.
-fn resident_placement(weights: &Weights, group: &Group, context: u64, prefill: usize, drafting: bool, vram_kv: bool)
+fn resident_placement(weights: &Weights, group: &Group, context: u64, prefill: usize, drafting: bool, keep_drafter: bool, vram_kv: bool)
                       -> Result<(Option<(bool, bool, usize)>, Option<String>)> {
     let candidates = placement_candidates(prefill, vram_kv);
-    let keeps: &[bool] = if drafting { &[true, false] } else { &[false] };
+    let keeps: &[bool] = if keep_drafter { &[true, false] } else { &[false] };
     let (mut first, mut last): (Option<String>, Option<String>) = (None, None);
     for keep in keeps {
         for (host, batch) in &candidates {
-            let planned = group.planned_state_bytes(context, *batch as u64, drafting, *host)?;
-            let requirements = weights.resident_requirements(*keep && weights.drafter);
+            let planned = group.planned_state_bytes(context, *batch as u64, drafting && *keep, *host)?;
+            let requirements = planned_resident_requirements(weights, *keep);
             let lack = group.pin_lack_model(&requirements, Some(&planned))?;
             if lack == 0 {
                 return Ok((Some((*keep, *host, *batch)), first));
             }
+            let drafter_note = if *keep && weights.has_drafter() {
+                if weights.dflash2 { ", DFlash2 drafter" } else { ", MTP drafter" }
+            } else {
+                ""
+            };
             last = (lack != u64::MAX).then(|| {
-                format!("K/V in {}, prefill batch {batch}{} would need {:.1} GiB more VRAM", if *host { "host memory" } else { "VRAM" },
-                        if *keep && weights.drafter { ", MTP drafter" } else { "" }, lack as f64 / (1u64 << 30) as f64)
+                format!("K/V in {}, prefill batch {batch}{drafter_note} would need {:.1} GiB more VRAM", if *host { "host memory" } else { "VRAM" },
+                        lack as f64 / (1u64 << 30) as f64)
             });
             if first.is_none() {
                 first = last.clone();
@@ -2701,10 +2712,10 @@ fn wide_placement(weights: &Weights, group: &Group, context: u64, batch: usize, 
         None if group.parts() => WIDE_ROWS.to_vec(),
         None => vec![QWEN4_ONE_GPU_WIDE_ROWS],
     };
-    let requirements = weights.resident_requirements(keep && weights.drafter);
+    let requirements = planned_resident_requirements(weights, keep);
     let mut note = None;
     for rows in rows.into_iter().filter(|rows| *rows > batch && *rows as u64 <= crate::gpu::PREFILL_ROWS_MAX) {
-        let planned = group.planned_state_bytes(context, rows as u64, drafting, host)?;
+        let planned = group.planned_state_bytes(context, rows as u64, drafting && keep, host)?;
         let lack = group.pin_lack_model(&requirements, Some(&planned))?;
         if lack == 0 {
             return Ok((rows, note));

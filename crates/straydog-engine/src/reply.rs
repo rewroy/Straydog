@@ -432,13 +432,22 @@ impl ToolCallSplitter {
         let (mut calls, mut dropped, mut prose) = (Vec::new(), 0, String::new());
         let mut at = 0;
         while at < markup.len() {
-            let Some(open) = line_tag(&markup[at..], TOOL_CALL_OPEN, at == 0 || markup.as_bytes()[at - 1] == b'\n') else {
+            let open = if self.format == Markup::Qwen4 {
+                markup[at..].find(TOOL_CALL_OPEN)
+            } else {
+                line_tag(&markup[at..], TOOL_CALL_OPEN, at == 0 || markup.as_bytes()[at - 1] == b'\n')
+            };
+            let Some(open) = open else {
                 prose.push_str(&markup[at..]);
                 break;
             };
             prose.push_str(&markup[at..at + open]);
             let body = at + open + TOOL_CALL_OPEN.len();
-            let next = line_tag(&markup[body..], TOOL_CALL_OPEN, false).map_or(markup.len(), |found| body + found);
+            let next = if self.format == Markup::Qwen4 {
+                markup[body..].find(TOOL_CALL_OPEN)
+            } else {
+                line_tag(&markup[body..], TOOL_CALL_OPEN, false)
+            }.map_or(markup.len(), |found| body + found);
             let block = read_block(&markup[body..next]);
             let last = next == markup.len();
             match block {
@@ -1987,5 +1996,22 @@ mod inkling_tests {
             let (content, thought, calls) = split_in_pieces(text, size);
             assert_eq!((content.as_str(), thought.as_str(), calls.len()), ("a <| b |> c", "", 0), "pieces of {size}");
         }
+    }
+
+    /// Decides: Qwen4's repair path accepts inline `<tool_call>` tags without requiring a leading newline.
+    #[test]
+    fn qwen4_repair_recovers_inline_tool_calls() {
+        let tools = crate::pyjson::parse(r#"[{"type": "function", "function": {"name": "read", "parameters": {"properties": {"path": {"type": "string"}}}}}]"#).unwrap();
+        let mut splitter = ToolCallSplitter::with_markup(Some(&tools), Markup::Qwen4);
+        // Inline `<tool_call>` after prose and back-to-back `</tool_call><tool_call>` with an unclosed trailing call triggers repair().
+        let text = "Checking.<tool_call><function=read><parameter=path>a.rs</parameter></function></tool_call><tool_call><function=read><parameter=path>b.rs</parameter></function>";
+        let _ = splitter.feed(text);
+        let (late, calls) = splitter.finish();
+        assert_eq!(calls.len(), 2, "expected both inline calls recovered, late={late:?}");
+        assert_eq!(calls[0].name, "read");
+        assert_eq!(calls[0].arguments, "{\"path\": \"a.rs\"}");
+        assert_eq!(calls[1].name, "read");
+        assert_eq!(calls[1].arguments, "{\"path\": \"b.rs\"}");
+        assert!(!late.contains("<tool_call>"), "raw markup leaked: {late:?}");
     }
 }

@@ -352,7 +352,10 @@ impl Model {
     /// byte is refused with nothing changed.
     pub fn import_prefix(&mut self, bytes: &[u8]) -> Result<usize> {
         let parsed = crate::prefix::parse(bytes)?;
-        let image = self.prefix_plan(parsed.tokens, parsed.hidden)?.decode(&parsed)?;
+        if parsed.tokens == 0 || parsed.tokens % 4 != 0 || parsed.tokens + 1 >= self.context {
+            return Err(format!("Straydog prefix state refused: {} tokens do not fit this model's context", parsed.tokens));
+        }
+        let image = self.prefix_plan_for(parsed.tokens, parsed.hidden, parsed.tokens)?.decode(&parsed)?;
         self.install_prefix(image, bytes)
     }
 
@@ -362,7 +365,7 @@ impl Model {
     /// grow it again and drop the state with its old places. The tokens held. Whatever the model held is parked, as for any request.
     pub fn import_conversation(&mut self, bytes: &[u8], positions: usize) -> Result<usize> {
         let parsed = crate::prefix::parse(bytes)?;
-        if parsed.tokens == 0 || parsed.tokens % 4 != 0 || parsed.tokens + 1 >= self.context || positions >= self.context {
+        if parsed.tokens == 0 || parsed.tokens % 4 != 0 || parsed.tokens + 1 >= self.context || positions > self.context {
             return Err(format!("Straydog prefix state refused: {} tokens do not fit this model's context", parsed.tokens));
         }
         let plan = self.prefix_plan_for(parsed.tokens, parsed.hidden, positions)?;
@@ -645,7 +648,7 @@ impl Model {
             self.draft_extras.clear();
             self.draft_pending.clear();
             for &token in self.history.iter().rev() {
-                if u64::from(token) >= rows && self.draft_extras.insert(token) {
+                if u64::from(token) >= rows && (token as usize) < VOCABULARY && self.draft_extras.insert(token) {
                     self.draft_pending.push(token);
                     if self.draft_pending.len() == DRAFT_EXTRAS {
                         break;
@@ -1509,7 +1512,8 @@ impl Model {
                             }
                         }
                         // (two layers before the end, the head's pages start faulting back in beside the compute)
-                        if layer == 46 && self.head_touch.is_none() { self.touch_head_behind(); }
+                        let touch_at = self.weights.shape.layers.saturating_sub(2);
+                        if layer == touch_at && self.head_touch.is_none() { self.touch_head_behind(); }
                         let bank_bytes = if cfg!(feature = "prefill-observer") { Self::host_banks(&self.weights, layer)?.iter().map(|b| b.len() as u64).sum() } else { 0 };
                         let trace_bank = crate::layer_trace::Span::new("bank", Some(layer), begin, stop, bank_bytes);
                         if bank_ahead {

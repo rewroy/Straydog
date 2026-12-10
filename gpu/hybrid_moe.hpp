@@ -129,7 +129,8 @@ __device__ void hybrid_plan_block(const int32_t* selected, const MoeGroup* group
     // the next layer's operands are read into L2 where it has two or more, hybrid_l2_ahead)
     *need = (used && !stage) ? int32_t(used) : 0;
     if (check) {
-        int32_t list[40];
+        // Reuse dead shared_expert[40] (only threadIdx.x == 0 runs here after __syncthreads()) to avoid a 160-byte local stack frame for all threads.
+        int32_t* list = shared_expert;
         uint32_t listed = 0;
         for (uint32_t i = 0; i < routes; ++i) {
             const int32_t e = selected[i];

@@ -755,6 +755,11 @@ impl Model {
         same_text(tokens, held, &|token| text.text_of(token))
     }
 
+    /// `tokens`, aligned to `reference` wherever both spell the same text (e.g. a kept conversation from an earlier run).
+    pub fn agree_with(&self, tokens: &[u32], reference: &[u32], text: &crate::constraint::TokenBytes) -> Vec<u32> {
+        same_text(tokens, reference, &|token| text.text_of(token))
+    }
+
     /// Room in the K/V for `positions`. A parked sequence's copies have the old pitches and go; the
     /// live sequence and the checkpoints below it stay.
     ///
