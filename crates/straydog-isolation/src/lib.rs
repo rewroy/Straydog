@@ -22,7 +22,7 @@ pub use tree::{prepare, ProcessTree};
 /// The engine's allowlisted environment variables passed to the isolated worker on both Linux
 /// (bubblewrap) and Windows (AppContainer). Every variable read by the engine (`crates/straydog-engine/src`
 /// and `gpu/`) or the worker must be listed here (enforced by `every_variable_the_engine_reads_reaches_the_worker`).
-pub const ENGINE_VARIABLES: [&str; 69] = [
+pub const ENGINE_VARIABLES: [&str; 70] = [
     // Configuration, numerics & CLI-linked controls
     "STRAYDOG_ENGRAM",
     "STRAYDOG_EXPERT_FLOOR",
@@ -47,6 +47,7 @@ pub const ENGINE_VARIABLES: [&str; 69] = [
     "STRAYDOG_PREFILL_WIDE",
     "STRAYDOG_PRESTAGE",
     "STRAYDOG_SPLIT",
+    "STRAYDOG_EXPERTS_BOTH",
     "STRAYDOG_DFLASH2_TP",
     // Execution, kernel & hardware fallback controls
     "STRAYDOG_DIRECT",
@@ -473,7 +474,10 @@ mod engine_variables_tests {
     use std::path::{Path, PathBuf};
 
     /// What the engine's code reads that no worker needs, and why: a test's own paths, set by hand where the test runs in-process.
-    const TEST_ONLY: [(&str, &str); 7] = [
+    const TEST_ONLY: [(&str, &str); 10] = [
+        ("STRAYDOG_QWEN4_EARLIER", "the earlier-version test's copy of Qwen4-35B-A3B's 12-04 first shard (bundle.rs)"),
+        ("STRAYDOG_UNLISTED_SOURCE", "the unpinned-bundle test's source of Qwen4 files to link (bundle.rs)"),
+        ("STRAYDOG_UNLISTED_DS_SOURCE", "the unpinned-bundle test's source of DeepSeek-V4.1 shards to link (bundle.rs)"),
         ("STRAYDOG_TOKENIZER_JSON", "a test's tokenizer file (text.rs)"),
         ("STRAYDOG_MODEL", "the wait-recovery and KV-placement tests' model directory (model.rs)"),
         ("STRAYDOG_MODEL_QUANT", "the wait-recovery and KV-placement tests' quantization (model.rs)"),

@@ -23,19 +23,44 @@ fn marker(index: usize) -> String {
     format!("{MARKER}{index}{MARK}")
 }
 
-/// An image of the request: its encoded bytes' digest and its patches.
+/// An image of the request: its encoded bytes' digest and what its encoder takes.
 pub struct Image {
     pub digest: [u8; 32],
     /// Its size for the encoder, which says how long its span is.
-    pub plan: Plan,
+    pub shape: Shape,
     /// What the encoder takes. None for an image whose rows are kept from an earlier request ([`known`]), which is not decoded again.
-    pub patches: Option<Patches>,
+    pub input: Option<Input>,
+}
+
+/// An image's size for its model's encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    /// DeepSeek-V4.1's plan.
+    DeepSeek(Plan),
+    /// Inkling-2-Mini's token grid (40x40 pixels a token).
+    Inkling { rows: usize, columns: usize },
+}
+
+impl Shape {
+    /// The positions its span takes.
+    pub fn tokens(&self) -> usize {
+        match self {
+            Shape::DeepSeek(plan) => plan.tokens(),
+            Shape::Inkling { rows, columns } => rows * columns,
+        }
+    }
+}
+
+/// What an image's encoder takes.
+pub enum Input {
+    DeepSeek(Patches),
+    Inkling(straydog_engine::inkling_vision::Prepared),
 }
 
 impl Image {
     /// The ids of its span: from its digest, consecutive.
     fn ids(&self) -> impl Iterator<Item = u32> + '_ {
-        span_ids(&self.digest, self.plan.tokens())
+        span_ids(&self.digest, self.shape.tokens())
     }
 }
 
@@ -46,8 +71,8 @@ pub fn digest(bytes: &[u8]) -> [u8; 32] {
 
 /// An image sent again, whose encoder rows are kept, with its plan from when it was first prepared: a conversation sends all its images with every
 /// request, and decoding each again was ~15 ms an image of every request's first token (0.37 s of 2 s at the 24 screenshots of an agent's page checks).
-pub fn known(digest: [u8; 32], plan: Plan) -> Image {
-    Image { digest, plan, patches: None }
+pub fn known(digest: [u8; 32], shape: Shape) -> Image {
+    Image { digest, shape, input: None }
 }
 
 /// An image part as the request gave it: its encoded bytes, or the digest of an image sent before whose rows the worker keeps ([`HELD`]).
@@ -221,7 +246,34 @@ fn base64(text: &str) -> Result<Vec<u8>, String> {
 pub fn prepare(bytes: &[u8]) -> Result<Image, String> {
     let rgb = vision::decode(bytes)?;
     let patches = vision::patches(&rgb, &VisionConfig::DEEPSEEK41);
-    Ok(Image { digest: digest(bytes), plan: patches.plan, patches: Some(patches) })
+    Ok(Image { digest: digest(bytes), shape: Shape::DeepSeek(patches.plan), input: Some(Input::DeepSeek(patches)) })
+}
+
+/// An Inkling-2-Mini request's image: decoded (upright, any transparency laid over the processor's checkerboard) and ready for its
+/// tower, one token a 40x40 square.
+pub fn prepare_inkling(bytes: &[u8]) -> Result<Image, String> {
+    let prepared = straydog_engine::inkling_vision::prepare(vision::decode_composited(bytes)?)?;
+    Ok(Image { digest: digest(bytes), shape: Shape::Inkling { rows: prepared.rows, columns: prepared.columns },
+               input: Some(Input::Inkling(prepared)) })
+}
+
+/// Inkling-2-Mini's rendered prompt with each image's part opened as an image: its template writes the text part an image's marker
+/// stands in as `<|content_text|>` and the marker, and an image's part is `<|content_image|>` and its tokens. Err where a marker is not
+/// a part's whole text.
+pub fn inkling_prompt(prompt: &str) -> Result<String, String> {
+    use straydog_engine::inkling_vision::{CONTENT_IMAGE, CONTENT_TEXT};
+    let opened = prompt.replace(&format!("{CONTENT_TEXT}{MARKER}"), &format!("{CONTENT_IMAGE}{MARKER}"));
+    // (each marker now opens an image part and closes it: `<|content_image|>`, the marker, `<|end_message|>`)
+    let mut rest = opened.as_str();
+    while let Some(at) = rest.find(MARKER) {
+        let after = &rest[at + MARKER.len()..];
+        let end = after.find(MARK).ok_or("a malformed image marker in the prompt")?;
+        if !rest[..at].ends_with(CONTENT_IMAGE) || !after[end + MARK.len_utf8()..].starts_with("<|end_message|>") {
+            return Err("an image inside a text part: Inkling-2-Mini reads an image only as a part of its own".into());
+        }
+        rest = &after[end + MARK.len_utf8()..];
+    }
+    Ok(opened)
 }
 
 /// A Qwen3.8 request's image: its encoded bytes' digest and what its encoder takes.
@@ -416,6 +468,18 @@ mod tests {
             .unwrap()).unwrap_err().contains("data: URL"));
     }
 
+    /// Decides: Inkling-2-Mini's template writes an image's marker as a text part; its part is opened as an image's instead, and a marker
+    /// inside a longer text part is refused.
+    #[test]
+    fn an_inkling_image_part_is_opened_as_an_image() {
+        let prompt = format!("<|message_user|><|content_text|>{}<|end_message|><|message_user|><|content_text|>look<|end_message|>", marker(0));
+        let opened = inkling_prompt(&prompt).unwrap();
+        assert_eq!(opened, format!("<|message_user|><|content_image|>{}<|end_message|><|message_user|><|content_text|>look<|end_message|>", marker(0)));
+        assert_eq!(pieces(&opened, 1).unwrap()[1], Piece::Image(0));
+        let inside = format!("<|message_user|><|content_text|>see {} here<|end_message|>", marker(0));
+        assert!(inkling_prompt(&inside).is_err());
+    }
+
     #[test]
     fn a_prompt_is_cut_at_its_markers() {
         let prompt = format!("a{}b{}", marker(1), marker(0));
@@ -467,9 +531,9 @@ mod tests {
         const GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
         let text = Text::new(br#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"a":0},"unk_token":"a"}}"#).unwrap();
         let prepared = prepare(GIF).unwrap();
-        assert!(prepared.patches.is_some() && prepared.plan.tokens() > 0);
-        let again = known(digest(GIF), prepared.plan);
-        assert!(again.patches.is_none());
+        assert!(prepared.input.is_some() && prepared.shape.tokens() > 0);
+        let again = known(digest(GIF), prepared.shape);
+        assert!(again.input.is_none());
         let prompt = format!("a{}a", marker(0));
         let pieces = pieces(&prompt, 1).unwrap();
         assert_eq!(ids(&text, &pieces, &[again]).unwrap(), ids(&text, &pieces, &[prepared]).unwrap());

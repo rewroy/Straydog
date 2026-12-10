@@ -130,7 +130,8 @@ struct StepMoe {
 // ---- moe.cu's, called from kernels.cpp ----
 // (Each takes the device's Qwen model, Device::qwen_model, and runs moe.cu's code compiled for it: set it before a plan is made.)
 void* create_resident_moe(Device& d,void* const* pointers,const int* kinds,size_t experts,
-                          void* workspace,size_t capacity,size_t first=0,size_t count=SIZE_MAX,bool shared=true);
+                          void* workspace,size_t capacity,size_t first=0,size_t count=SIZE_MAX,bool shared=true,
+                          size_t own_first=0,size_t own_count=SIZE_MAX);
 void finalize_resident_experts(Device& d);
 unsigned resident_lanes(const std::vector<Matrix>& weights,size_t role,const float* input,size_t concurrent);
 void resident_expert_launch(Device& d,const ResidentMoe& plan,const MoeGroup* groups,const int32_t* selected,
@@ -155,6 +156,17 @@ void resident_expert_launch(Device& d,const ResidentMoe& plan,const MoeGroup* gr
                             bool down,const float* input,float* output,
                             size_t tokens=1,size_t input_stride=0,size_t output_stride=0,bool shared_done=false,
                             const uint8_t* assist_stage=nullptr,uint64_t assist_slot_bytes=0,const int32_t* assist_assign=nullptr,unsigned only=0);
+#if !defined(__HIPCC__)
+template<class M>
+bool resident_expert_kq8_fused_takes(const Device& d, const ResidentMoe& plan, const float* input, size_t tokens,
+                                     size_t input_stride, bool shared_done, const uint8_t* assist_stage, uint64_t assist_slot_bytes,
+                                     unsigned only);
+template<class M>
+bool resident_expert_kq8_fused_launch(Device& d, const ResidentMoe& plan, const MoeGroup* groups, const int32_t* selected,
+                                      const float* input, float* output, size_t tokens, size_t input_stride,
+                                      size_t output_stride, bool shared_done, const uint8_t* assist_stage,
+                                      uint64_t assist_slot_bytes, const int32_t* assist_assign, unsigned only);
+#endif
 template<class M> TokenMoe token_moe(Device& d,void* handle,size_t tokens);
 template<class M> void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float* input,size_t input_stride);
 template<class M> void moe_tokens(Device& d,void* handle,size_t tokens,const float* input,size_t input_stride,float* hidden);

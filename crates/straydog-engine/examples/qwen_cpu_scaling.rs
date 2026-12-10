@@ -4,7 +4,7 @@
 //!
 //! STRAYDOG_MODEL=<a bundle's directory> cargo run --release --features hip --example qwen_cpu_scaling
 //! under the bench lock. STRAYDOG_BENCH_SHARED=1: each call is two rows routed to the same expert (a verification's rows often are), one
-//! route each, which the pair kernels take with one decoding of the expert's rows (STRAYDOG_CPU_PAIR=0 for one route after another).
+//! route each, which the pair kernels take with one decoding of the expert's rows.
 
 use std::fs::File;
 use std::path::PathBuf;

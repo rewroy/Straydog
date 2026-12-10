@@ -99,11 +99,11 @@ struct SpanAborted : std::runtime_error { SpanAborted() : std::runtime_error("St
 // `first`: the verification's row the steps start at (an interleaved verification's second group). Only the rows from the first save the
 // state before them (plan.snapshot, what a replay starts from); a later group continues from the state the earlier rows left.
 template<class M>
-void gdn_verify(Device& d, const DecoderLayer& plan, size_t steps, bool replay, float* post, size_t first = 0) {
+void gdn_verify(Device& d, const DecoderLayer& plan, size_t steps, bool replay, float* post, size_t first = 0, bool snapshot_copied = false) {
     using L = QwenLayer<M>;
     void* const* p = plan.pointers.data() + 4;
     auto* conv = static_cast<float*>(plan.states[0]); auto* recurrent = static_cast<float*>(plan.states[1]);
-    const float* history_in = replay ? plan.snapshot : gdn_history_snapshot<M>(d, conv);
+    const float* history_in = replay ? plan.snapshot : gdn_history_snapshot<M>(d, conv, 1, !snapshot_copied);
     gdn_tokens<L><<<unsigned(L::value),gdn_threads,0,d.stream>>>(replay ? plan.snapshot + 4 * L::channels : recurrent, history_in,
         recurrent, conv, static_cast<const float*>(p[5]), static_cast<const float*>(p[6]), static_cast<const float*>(p[7]),
         static_cast<const float*>(p[8]), plan.projections + first * verify_projection<M>, verify_projection<M>, steps,
@@ -135,7 +135,9 @@ void verify_layer_front(Device& d, DecoderLayer& plan, size_t steps, const Verif
     const size_t attention = linear ? 9 : 10;
     Matrix hc[4];
     hc_operands<M>(pointers, kinds, hc);
-    hc_decode<M>(d, hc, true, v.hidden, d.output, v.mixed, steps, H + 4);
+    const HcCopy copy = linear ? gdn_history_copy<M>(d, static_cast<float*>(plan.states[0]), 1) : HcCopy{};
+    hc_decode<M>(d, hc, true, v.hidden, d.output, v.mixed, steps, H + 4, copy);
+    dflash2_tap_input_verify<M>(d, plan.index, v.mixed, H + 4, first, steps);
     const GemvResidual residual{v.hidden, v.mixed, 4 * H, H + 4};
     if (linear) {
         const size_t rows[5] = {L::channels,L::gate,L::value,L::value,H}, cols[5] = {H,H,H,H,L::gate};
@@ -146,7 +148,7 @@ void verify_layer_front(Device& d, DecoderLayer& plan, size_t steps, const Verif
             if (i < 4) { m[i].output_offset = offset; offset += rows[i]; }
         }
         gemv(d, m, 4, v.mixed, plan.projections + first * verify_projection<M>, steps, H + 4, verify_projection<M>);
-        gdn_verify<M>(d, plan, steps, false, v.post, first);
+        gdn_verify<M>(d, plan, steps, false, v.post, first, true);
         gemv(d, &m[4], 1, v.post, nullptr, steps, L::gate, 0, residual);
     } else {
         Matrix m[6];
@@ -257,8 +259,7 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
         auto submit = [&]() {
             if (finish) finish_previous(layer - 1);
             verify_layer_front<M>(d, plan, steps, v);
-            const bool deferred = hybrid_route_export<M>(d, experts, v.mixed, steps, H + 4, hybrid_slot_of(layer));
-            hybrid_publish<M>(d, experts, steps, finish, hybrid_slot_of(layer), deferred ? v.mixed : nullptr, H + 4);
+            hybrid_route_publish<M>(d, experts, v.mixed, steps, H + 4, finish, hybrid_slot_of(layer));
             hybrid_resident_experts<M>(d, experts, v.mixed, v.branch, steps);
             if (layer + 1 < end) hybrid_l2_ahead_launch<M>(d, layer + 1, hybrid_need(d));
             check(hipGetLastError());
@@ -332,8 +333,7 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
             auto submit = [&]() {
                 if (finish) finish_unit(u - 2);
                 verify_layer_front<M>(d, plan, group_rows[g], r, first_rows[g]);
-                const bool deferred = hybrid_route_export<M>(d, experts, r.mixed, group_rows[g], H + 4, unit_slot(u));
-                hybrid_publish<M>(d, experts, group_rows[g], finish, unit_slot(u), deferred ? r.mixed : nullptr, H + 4, g);
+                hybrid_route_publish<M>(d, experts, r.mixed, group_rows[g], H + 4, finish, unit_slot(u), g);
                 hybrid_resident_experts<M>(d, experts, r.mixed, r.branch, group_rows[g]);
                 // (the second group's unit is a layer's last: the next layer's operands then, as hybrid_l2_ahead_launch says)
                 if (g == 1 && layer + 1 < end) hybrid_l2_ahead_launch<M>(d, layer + 1, hybrid_need(d, 1));

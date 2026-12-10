@@ -45,6 +45,13 @@ impl ReasoningEffort {
             (Markup::Dsml, ReasoningEffort::Medium) => (true, "medium"),
             (Markup::Dsml, ReasoningEffort::High) => (true, "high"),
             (Markup::Dsml, ReasoningEffort::Xhigh) => (true, "max"),
+            // (Inkling-2-Mini's template takes the levels by name, "none" its effort of 0: the model may still think a line)
+            (Markup::Inkling, ReasoningEffort::None) => (false, "none"),
+            (Markup::Inkling, ReasoningEffort::Minimal) => (true, "minimal"),
+            (Markup::Inkling, ReasoningEffort::Low) => (true, "low"),
+            (Markup::Inkling, ReasoningEffort::Medium) => (true, "medium"),
+            (Markup::Inkling, ReasoningEffort::High) => (true, "high"),
+            (Markup::Inkling, ReasoningEffort::Xhigh) => (true, "xhigh"),
         }
     }
 
@@ -54,6 +61,7 @@ impl ReasoningEffort {
             Markup::Qwen => &["low", "medium", "xhigh"],
             Markup::Qwen4 => &["low", "high", "xhigh", "off"],
             Markup::Dsml => &["low", "medium", "high", "max"],
+            Markup::Inkling => &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
         }
     }
 }
@@ -313,7 +321,7 @@ pub(crate) fn translate(payload: &Value, config: &ApiConfig, vision: bool, remin
              Value::Float(top_p.unwrap_or(defaults.top_p)), Value::Float(min_p.unwrap_or(defaults.min_p)),
              Value::Float(presence_penalty.unwrap_or(defaults.presence_penalty)))
         }
-        Markup::Dsml => {
+        Markup::Dsml | Markup::Inkling => {
             let set = &config.sampling;
             let float = |value: Option<f64>| value.map_or(Value::Null, Value::Float);
             (float(temperature.or(set.temperature)), top_k.or(set.top_k).map_or(Value::Null, |k| Value::Int(k as i128)),
@@ -363,6 +371,8 @@ fn constraint(markup: Markup, json: Option<Value>, names: &[String], forced: Opt
         let (open, whitespace, until, close) = match markup {
             Markup::Dsml => (format!("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"{name}\">\n"), 0, "</｜DSML｜ invoke>", "\n</｜DSML｜ calls>"),
             Markup::Qwen | Markup::Qwen4 => (format!("<tool_call>\n<function={name}>\n"), 4, "</function>", "\n</tool_call>"),
+            // (the reply opens its own segment: a call's header names the tool, its JSON follows)
+            Markup::Inkling => (format!("<|message_model|>{name}<|content_invoke_tool_json|>"), 0, "<|end_message|>", "<|content_model_end_sampling|>"),
         };
         let mut fields = vec![("prefix".into(), Value::Str(open)), ("whitespace".into(), Value::Int(whitespace))];
         if once {

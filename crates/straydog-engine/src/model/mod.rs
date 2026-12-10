@@ -43,10 +43,11 @@ const PLE_TABLE: &str = "per_layer_token_embd.weight";
 const VERIFY_ROWS: usize = crate::gpu::VERIFY_MAX;
 /// Most rows a partially resident model's pass takes (gpu/hybrid_slots.hpp, hybrid_rows).
 const PARTIAL_ROWS: usize = 4;
-/// Rows a pass of a short prompt takes: every row is kept, and four cost less per row than a wider pass.
+/// Rows a partially resident model's pass of a short prompt takes: every row is kept, and four cost less per row than a wider pass (a
+/// fully resident model's take up to [`VERIFY_ROWS`]: `Model::prefill_verified`).
 const PROMPT_ROWS: usize = 4;
-/// Longest fully resident prompt that runs as verification passes (about 27 ms per four rows)
-/// rather than as a batched prefill, whose fixed cost is about 110 ms on two R9700s.
+/// Longest fully resident prompt that runs as verification passes (Qwen4 on two R9700: 11 ms for five rows, 16 ms for eight) rather than
+/// as a batched prefill (41 ms for 28 rows).
 const VERIFIED_PREFILL: usize = 16;
 /// Longest prompt batch of a partially resident model on two devices that runs as passes of [`PROMPT_ROWS`] rows, the first device on
 /// the next pass while the second has this one. Two RTX 3090 (IQ3_S, context 262144) read a 23-token prompt in 441 ms as two batches,
@@ -349,6 +350,24 @@ fn layer_prefill_needed(new_tokens: usize, batch: usize, ordinary: usize, banks:
     let Some(room) = room else { return false };
     if banks <= room || rows < LAYER_PREFILL_SHORT_ROWS { return false; }
     new_tokens > ordinary.max(batch).max(1)
+}
+
+/// The new tokens from which [`layer_prefill_scarce`] takes layer order.
+const LAYER_PREFILL_SCARCE_TOKENS: usize = 1800;
+/// The share of a model's routed experts the slots hold at most for [`layer_prefill_scarce`]: at --vram 8.5 the same replay's follow-ups of
+/// 1,800 new tokens or more took 1.8 s less in layer order with 2,516-2,605 slots for 10,240 experts (Qwen4-35B-A3B on the RTX 5070 Ti), where
+/// one of 3584 new tokens was slower in layer order at 9.5 GiB ([`layer_prefill_fit_halves`]).
+const LAYER_PREFILL_SCARCE_SHARE: f64 = 0.27;
+
+/// Where the slots hold little of the banks (`slots` of `experts`, at most [`LAYER_PREFILL_SCARCE_SHARE`]), the one ordinary batch of a short
+/// follow-up streams nearly every expert of every layer, each layer's gathered by the CPU once its routes are known while the GPU waits, where
+/// layer order reads the banks ahead beside the compute. On Windows, layer order is taken there from [`LAYER_PREFILL_SCARCE_TOKENS`] new
+/// tokens when it can take [`LAYER_PREFILL_FIT_ROWS`] (`rows`) (Qwen4-35B-A3B UD-Q4_K_XL on an RTX 5070 Ti at --vram 5.5, 1,240 slots for
+/// 10,240 experts, ordinary batches of 4096 rows, a coding agent's conversation of 26 requests replayed: 1,820 to 3,735 new tokens 0.06-0.66 s
+/// less, 3,735 2.58-2.73 s against 2.02; 683 new 1.39-1.57 s against 1.94, 1,603 1.81-1.87 against 1.98).
+fn layer_prefill_scarce(new_tokens: usize, slots: u64, experts: u64, rows: u64, windows: bool) -> bool {
+    windows && rows >= LAYER_PREFILL_FIT_ROWS && experts > 0 && new_tokens >= LAYER_PREFILL_SCARCE_TOKENS
+        && (slots as f64) <= LAYER_PREFILL_SCARCE_SHARE * experts as f64
 }
 
 /// The spans a resident prefill runs: the first layer alone, then each device's decoder layers (`boundaries`, from layer 1) in spans of at most
@@ -973,6 +992,46 @@ fn mtp_operands_of(weights: &Weights) -> Result<Vec<Operand<'_>>> {
 }
 
 /// The PLE table rows of `tokens`, which follow `before` (see [`Model::ple_indices`]), from the weights alone.
+/// A text batch's token rows (unless they are decoded where they are needed) and its PLE rows, each decoded on a thread of its own
+/// ([`Model::prepare_rows`]); `tokens` and `before` say which batch they are for.
+pub(super) struct PreparedRows {
+    /// (the last two tokens before the batch: what its PLE rows read of the history)
+    before: Vec<u32>,
+    tokens: Vec<u32>,
+    pub(super) rows: Option<std::thread::JoinHandle<Result<BatchRows>>>,
+    pub(super) ple: std::thread::JoinHandle<Result<BatchRows>>,
+}
+
+/// A batch's first-layer rows or its PLE rows: decoded to F32 on the host, or as the table holds them, which the devices expand to the
+/// same F32 rows (an IQ4_NL table's rows are 0.14 of the F32 rows' bytes: a fresh 8K batch of Qwen4 staged 9.4 MB of each, not 67).
+pub(super) enum BatchRows {
+    Floats(Vec<f32>),
+    Table(crate::weights::TableRows),
+}
+
+impl BatchRows {
+    /// `name`'s rows `indices` of `weights`: as the table holds them where the devices expand its format ([`Weights::table_rows`]).
+    pub(super) fn of(weights: &Weights, name: &str, indices: &[i64]) -> Result<BatchRows> {
+        Ok(match weights.table_rows(name, indices)? {
+            Some(rows) => BatchRows::Table(rows),
+            None => BatchRows::Floats(weights.rows(name, indices)?),
+        })
+    }
+
+    pub(super) fn floats(&self) -> Result<&[f32]> {
+        match self {
+            BatchRows::Floats(rows) => Ok(rows),
+            BatchRows::Table(_) => Err("Straydog batch rows were not decoded on the host".into()),
+        }
+    }
+}
+
+impl PreparedRows {
+    pub(super) fn of(&self, before: &[u32], tokens: &[u32]) -> bool {
+        self.tokens == tokens && before[before.len().saturating_sub(2)..] == self.before[..]
+    }
+}
+
 fn ple_indices_of(weights: &Weights, before: &[u32], tokens: &[u32]) -> Result<Vec<i64>> {
     let id = |token: &u32| if *token >= IMAGE_TOKEN { i64::from(IMAGE_PAD) } else { i64::from(*token) };
     let history: Vec<i64> = before[before.len().saturating_sub(2)..].iter().map(id).collect();
@@ -1475,6 +1534,9 @@ pub struct Model {
     /// A partially resident model with a drafter chooses how many drafts a pass offers by what its passes cost ([`width`]); `speculative` is
     /// the most.
     width: Option<width::Chooser>,
+    /// A partially resident model's copies: one draft or the most a pass takes, by what they cost a token (None: `copy_drafts`, as where the
+    /// drafts are held).
+    copy_width: Option<width::CopyWidth>,
     /// Full-residency DFlash2 online expectation-optimal draft width policy (`T(k) / E(k)`).
     dflash2_policy: crate::dflash2::Policy,
     /// The drafts were held by [`Model::pin_drafts`] (a test, or STRAYDOG_PIPELINE_DRAFTS): no width an earlier run chose is taken then.
@@ -1554,6 +1616,10 @@ pub struct Model {
     /// The PLE table's row counts when the request began, and the seconds it has waited for rows since.
     ple_counts: (u64, u64, u64),
     ple_wait: f64,
+    /// A text batch's rows decoded ahead on threads of their own ([`Model::prepare_rows`]): the next batch's, during this one; and the
+    /// next batch (the last two tokens before it, its tokens), whose decode starts once this batch's own rows are on the devices.
+    prepared: Option<PreparedRows>,
+    prepare_next: Option<(Vec<u32>, Vec<u32>)>,
     /// The request's images, by their first positions: their rows and what they do to the rope positions.
     images: Vec<ImageSpan>,
     /// What the devices hold for a sequence with images: the delta of its decode and verification rows (`sd_rope_delta`) and
@@ -1676,6 +1742,18 @@ impl Model {
                 let alone = cfg!(feature = "hip") && weights.shape.model == crate::bundle::QWEN4 && group.backends.len() == 1;
                 if (derived || named) && (group.parts() || alone) {
                     (wide, wide_note) = wide_placement(&weights, &group, context64, batch, keep, drafting, host)?;
+                }
+                // Every routed expert and the whole shared expert on both GPUs where the VRAM the placement leaves holds them beside its
+                // state and its widest batch (Group::set_experts_both): a prompt batch's experts of each device's own rows without the
+                // exchanges of the parts' sums (Qwen4 on two R9700: a fresh 8K read 0.70 -> 0.62 s, 32K 3.00 -> 2.69-2.81 s, 14.4 -> 24.8
+                // GiB a device). STRAYDOG_EXPERTS_BOTH=0 keeps the halves (README, Numerics: the sums' order is another).
+                if group.parts() && weights.shape.model == crate::bundle::QWEN4
+                    && std::env::var("STRAYDOG_EXPERTS_BOTH").map_or(true, |value| value != "0") {
+                    group.set_experts_both(true);
+                    let planned = group.planned_state_bytes(context64, batch.max(wide) as u64, drafting, host)?;
+                    if group.pin_lack_model(&weights.resident_requirements(keep && weights.drafter), Some(&planned))? != 0 {
+                        group.set_experts_both(false);
+                    }
                 }
             }
         }
@@ -1812,6 +1890,7 @@ impl Model {
             passes_with_draft: 0,
             drafts: 0,
             width: None,
+            copy_width: None,
             dflash2_policy: crate::dflash2::Policy::new(),
             drafts_held: false,
             pass_clock: None,
@@ -1851,6 +1930,8 @@ impl Model {
             interleave: InterleaveChoice::default(),
             ple_counts: (0, 0, 0),
             ple_wait: 0.0,
+            prepared: None,
+            prepare_next: None,
             images: Vec::new(),
             rope_delta: 0,
             rope_table: false,
@@ -2017,8 +2098,10 @@ impl Model {
         model.speculative = most;
         model.drafts = start;
         model.width = (model.partial && most > 0).then(|| width::Chooser::new(most, start));
-        // (a partially resident model's rows cost it far more: as many as it drafts)
+        // (a partially resident model's rows cost it far more: as many as it drafts. Its copies, kept nearly whole, take one draft or the most
+        // by what their own passes cost a token: [`width::CopyWidth`])
         model.copy_drafts = if model.partial || most == 0 { start } else { VERIFY_ROWS - 1 };
+        model.copy_width = (model.partial && most > 1).then(|| width::CopyWidth::new(most));
         // (STRAYDOG_PIPELINE_DRAFTS with the pipeline or `freeze`: the drafts of every pass held, not chosen by the passes' times)
         if model.pipeline.frozen_slots() {
             if let Some(drafts) = model.pipeline.drafts() {
@@ -2053,6 +2136,13 @@ impl Model {
             self.copy_drafts = self.drafts;
             self.drafts_held = drafts.is_some();
         }
+    }
+
+    /// The most drafts a long match's copy verifies, held at `drafts` (at most a pass's rows less one) and no longer chosen by what copies
+    /// cost.
+    pub fn hold_copy_drafts(&mut self, drafts: usize) {
+        self.copy_drafts = drafts.min(self.pass_rows() - 1);
+        self.copy_width = None;
     }
 
     /// The width in force of a partially resident model's drafts, once the passes have chosen it (the chooser's first table was given): the width a

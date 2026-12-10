@@ -92,8 +92,19 @@ impl ChatTemplate {
         environment.set_keep_trailing_newline(false);
         environment.set_auto_escape_callback(|_| AutoEscape::None);
         environment.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-        environment.add_filter("tojson", |value: JinjaValue| -> Result<String, minijinja::Error> {
-            Ok(pyjson::dumps(&from_jinja(&value)?))
+        // (Python's json.dumps keywords a template may give: separators and sort_keys)
+        environment.add_filter("tojson", |value: JinjaValue, kwargs: minijinja::value::Kwargs| -> Result<String, minijinja::Error> {
+            let sort_keys = kwargs.get::<Option<bool>>("sort_keys")?.unwrap_or(false);
+            let separators = kwargs.get::<Option<Vec<String>>>("separators")?;
+            let _ = kwargs.get::<Option<JinjaValue>>("indent")?;
+            kwargs.assert_all_used()?;
+            let value = from_jinja(&value)?;
+            Ok(match separators.as_deref() {
+                Some([item, key]) => pyjson::dumps_with(&value, item, key, sort_keys),
+                Some(_) => return Err(minijinja::Error::new(ErrorKind::InvalidOperation, "tojson separators must be two strings")),
+                None if sort_keys => pyjson::dumps_with(&value, ", ", ": ", true),
+                None => pyjson::dumps(&value),
+            })
         });
         environment.add_filter("trim", |value: JinjaValue| -> String { python_strip(&value.to_string()).to_string() });
         let raised = Arc::new(Mutex::new(None));
@@ -283,6 +294,16 @@ fn from_jinja(value: &JinjaValue) -> Result<Value, minijinja::Error> {
 #[cfg(test)]
 mod tests {
     use super::ChatTemplate;
+
+    /// Decides: `tojson` takes Python's separators and sort_keys (Inkling-2-Mini's template writes its tools and calls so).
+    #[test]
+    fn tojson_takes_separators_and_sorted_keys() {
+        let template = ChatTemplate::new("{% for message in messages %}{{ {'b': 1, 'a': [1, 2]} | tojson(sort_keys=true, separators=(',', ':')) }}\
+{{ {'b': 1, 'a': 2} | tojson }}{% endfor %}").unwrap();
+        let messages = crate::pyjson::parse(r#"[{"role": "user", "content": "x"}]"#).unwrap();
+        let rendered = template.render(&messages, &crate::pyjson::Value::Array(Vec::new()), true, "high").unwrap();
+        assert_eq!(rendered, r#"{"a":[1,2],"b":1}{"b": 1, "a": 2}"#);
+    }
 
     /// Decides: a template that raises for a system message past the first says it takes none (Qwen3.8's words); one that renders every
     /// message where it is takes them.

@@ -21,9 +21,14 @@ __host__ __device__ constexpr size_t expert_q8_scratch_bytes(size_t cols) {
 // (the sums a row has are the same either way: the measurement of what the sharing saves, and the check that it changes nothing).
 inline int expert_q8_forced = -1;   // (the benchmark's: a level whatever the environment says)
 inline int expert_q8_asked = 0;     // (the environment's level, as expert_q8_read_environment found it)
+inline bool expert_q8_explicit = false;
 inline int expert_q8_level() {
     if (expert_q8_forced >= 0) return expert_q8_forced;
     return expert_q8_asked;
+}
+inline bool expert_kq8_share() {
+    if (expert_q8_forced >= 0) return expert_q8_forced == 1;
+    return expert_q8_explicit ? expert_q8_asked == 1 : true;
 }
 // The switch as the environment has it: read when a device's scratch is made (a model's load), not at every layer's launches, and again at
 // the next load (a process that loads a model twice may have changed it between: examples/qwen_floor does).
@@ -38,6 +43,7 @@ inline void expert_q8_read_environment() {
 #else
     const int unset = 2;
 #endif
+    expert_q8_explicit = p != nullptr;
     expert_q8_asked = !p ? unset : (p[0] == '1' || p[0] == '2') && !p[1] ? p[0] - '0' : 0;
 }
 // The device's scratch: made with the device (a launch may be recorded into a graph, where nothing can be allocated), for rows of

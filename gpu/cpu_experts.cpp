@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <array>
 #include <cstring>
 #include <exception>
 #include <functional>
@@ -194,6 +195,18 @@ float e8m0_half(uint8_t e) {
     float value; std::memcpy(&value, &bits, 4);
     return value;
 }
+// NVFP4: doubled E2M1 values; each 16 values' UE4M3 scale is halved to match: (1 + m/8) 2^(e - 8), or m 2^-10 below e = 1
+// (0 and 0x7F, a NaN, read as zero, as the GGUF's reference decoder reads them).
+// (a table of the 256 bytes, made when the library loads: the row kernels read a scale every 16 values)
+const std::array<float, 256> ue4m3_halves = [] {
+    std::array<float, 256> values{};
+    for (unsigned byte = 0; byte < 256; ++byte) {
+        const unsigned e = (byte >> 3) & 15, m = byte & 7;
+        values[byte] = byte == 0 || byte == 0x7F ? 0.0f : e ? std::ldexp(1.0f + float(m) / 8.0f, int(e) - 8) : float(m) * 0.0009765625f;
+    }
+    return values;
+}();
+inline float ue4m3_half(uint8_t x) { return ue4m3_halves[x]; }
 unsigned iq_signs(unsigned bits) {
     unsigned parity = bits;
     parity ^= parity >> 4; parity ^= parity >> 2; parity ^= parity >> 1;
@@ -394,6 +407,17 @@ void decode_mxfp4(const uint8_t* b, float* out) {
         out[j + 16] = float(fp4_values[b[1 + j] >> 4]) * scale;
     }
 }
+// NVFP4 (36 bytes, 64 values): four UE4M3 scales, then 32 bytes of E2M1 codes, 8 a group of 16 values: value j of a group the low
+// nibble of its byte j, value j + 8 that byte's high nibble.
+void decode_nvfp4(const uint8_t* b, float* out) {
+    for (int s = 0; s < 4; ++s) {
+        const float scale = ue4m3_half(b[s]);
+        for (int j = 0; j < 8; ++j) {
+            out[16 * s + j] = float(fp4_values[b[4 + 8 * s + j] & 15]) * scale;
+            out[16 * s + j + 8] = float(fp4_values[b[4 + 8 * s + j] >> 4]) * scale;
+        }
+    }
+}
 void decode_iq3_s(const uint8_t* b, float* out) {
     const float d = half_at(b);
     const uint8_t* grid = iq_table(21);
@@ -562,6 +586,8 @@ float reduce16(float (&acc)[16]) {
 // count rows of one bank (stride bytes apart) against x; level 2 = AVX-512, 1 = AVX2.
 using RowsKernel = void (*)(int level, const uint8_t* row, size_t stride, size_t count, const float* x, size_t cols,
                             float* out);
+using RowsPairKernel = void (*)(int level, const uint8_t* row, size_t stride, size_t count, const float* x0, const float* x1,
+                                size_t cols, float* out0, float* out1);
 #ifdef SD_X86
 #include "cpu_rows.hpp"
 #endif
@@ -578,39 +604,44 @@ struct CpuFormat {
     size_t values, bytes;
     void (*decode)(const uint8_t*, float*);
     void (*wide)(const uint8_t*, float*);
-    RowsKernel rows;   // fused multi-row kernel (x86), else null
+    RowsKernel rows;            // fused multi-row kernel (x86), else null
+    RowsPairKernel rows_pair;   // fused two-route F32 kernel (x86), else null
 };
 CpuFormat cpu_format(int kind) {
 #ifdef SD_X86
     #define SD_WIDE(name) name##_avx512
     #define SD_ROWS(kind) block_rows<kind>
+    #define SD_KPAIR(kind) kblock_rows_pair<kind>
 #else
     #define SD_WIDE(name) name
     #define SD_ROWS(kind) nullptr
+    #define SD_KPAIR(kind) nullptr
 #endif
     switch (kind) {
-        case 8: return {32, 34, decode_q8_0, SD_WIDE(decode_q8_0), SD_ROWS(8)};
-        case 30: return {32, 64, decode_bf16, decode_bf16, nullptr};
-        case 20: return {32, 18, decode_iq4_nl, SD_WIDE(decode_iq4_nl), SD_ROWS(20)};
-        case 23: return {256, 136, decode_iq4_xs, SD_WIDE(decode_iq4_xs), SD_ROWS(23)};
-        case 16: return {256, 66, decode_iq2_xxs, SD_WIDE(decode_iq2_xxs), SD_ROWS(16)};
-        case 17: return {256, 74, decode_iq2_xs, SD_WIDE(decode_iq2_xs), SD_ROWS(17)};
-        case 22: return {256, 82, decode_iq2_s, SD_WIDE(decode_iq2_s), SD_ROWS(22)};
-        case 18: return {256, 98, decode_iq3_xxs, SD_WIDE(decode_iq3_xxs), SD_ROWS(18)};
-        case 21: return {256, 110, decode_iq3_s, SD_WIDE(decode_iq3_s), SD_ROWS(21)};
-        case 29: return {256, 56, decode_iq1_m, SD_WIDE(decode_iq1_m), SD_ROWS(29)};
+        case 8: return {32, 34, decode_q8_0, SD_WIDE(decode_q8_0), SD_ROWS(8), nullptr};
+        case 30: return {32, 64, decode_bf16, decode_bf16, nullptr, nullptr};
+        case 20: return {32, 18, decode_iq4_nl, SD_WIDE(decode_iq4_nl), SD_ROWS(20), nullptr};
+        case 23: return {256, 136, decode_iq4_xs, SD_WIDE(decode_iq4_xs), SD_ROWS(23), nullptr};
+        case 16: return {256, 66, decode_iq2_xxs, SD_WIDE(decode_iq2_xxs), SD_ROWS(16), nullptr};
+        case 17: return {256, 74, decode_iq2_xs, SD_WIDE(decode_iq2_xs), SD_ROWS(17), nullptr};
+        case 22: return {256, 82, decode_iq2_s, SD_WIDE(decode_iq2_s), SD_ROWS(22), nullptr};
+        case 18: return {256, 98, decode_iq3_xxs, SD_WIDE(decode_iq3_xxs), SD_ROWS(18), nullptr};
+        case 21: return {256, 110, decode_iq3_s, SD_WIDE(decode_iq3_s), SD_ROWS(21), nullptr};
+        case 29: return {256, 56, decode_iq1_m, SD_WIDE(decode_iq1_m), SD_ROWS(29), nullptr};
         // No wide decoders: their fused row kernels take the AVX paths.
-        case 19: return {256, 50, decode_iq1_s, decode_iq1_s, SD_ROWS(19)};
-        case 10: return {256, 84, decode_q2_k, decode_q2_k, SD_ROWS(10)};
-        case 39: return {32, 17, decode_mxfp4, decode_mxfp4, SD_ROWS(39)};
-        case 6: return {32, 22, decode_q5_0, decode_q5_0, SD_ROWS(6)};
+        case 19: return {256, 50, decode_iq1_s, decode_iq1_s, SD_ROWS(19), nullptr};
+        case 10: return {256, 84, decode_q2_k, decode_q2_k, SD_ROWS(10), nullptr};
+        case 39: return {32, 17, decode_mxfp4, decode_mxfp4, SD_ROWS(39), nullptr};
+        case 40: return {64, 36, decode_nvfp4, decode_nvfp4, SD_ROWS(40), nullptr};
+        case 6: return {32, 22, decode_q5_0, decode_q5_0, SD_ROWS(6), nullptr};
         // The K-quants (Qwen4's UD-Q4_K_XL experts): the same decoder at every width.
-        case 12: return {256, 144, decode_q4_k, decode_q4_k, SD_ROWS(12)};
-        case 13: return {256, 176, decode_q5_k, decode_q5_k, SD_ROWS(13)};
-        case 14: return {256, 210, decode_q6_k, decode_q6_k, SD_ROWS(14)};
+        case 12: return {256, 144, decode_q4_k, decode_q4_k, SD_ROWS(12), SD_KPAIR(12)};
+        case 13: return {256, 176, decode_q5_k, decode_q5_k, SD_ROWS(13), SD_KPAIR(13)};
+        case 14: return {256, 210, decode_q6_k, decode_q6_k, SD_ROWS(14), SD_KPAIR(14)};
     }
     #undef SD_WIDE
     #undef SD_ROWS
+    #undef SD_KPAIR
     throw std::runtime_error("unsupported Straydog CPU expert format");
 }
 float decoded_scalar(const CpuFormat& f, const uint8_t* row, const float* x, size_t cols) {
@@ -679,6 +710,7 @@ struct Engine {
     int int_level = 0;   // the integer kernels: 2 = AVX-512 with VBMI, 1 = AVX2, 0 = scalar
     std::vector<Q8K> x_int;
     std::vector<Q8S> products_int;
+    std::vector<Q8K> products_int_k;
     std::vector<float> gate_up, products, x_lanes, down_rows;
     // The engine's scratch and its pool serve one call at a time: two GPUs' threads (a prompt read through both at once) take turns.
     std::mutex call_lock;
@@ -692,6 +724,9 @@ struct Engine {
     // The mapped files a gather reads (sd_cpu_gather_file), each with a handle for concurrent reads.
     struct MappedFile { const uint8_t* base; uint64_t bytes; HANDLE file; };
     std::vector<MappedFile> files;
+    // Copy from the mapping, by streaming stores, instead of reading the file (sd_cpu_gather_mapped): where the banks' pages may stay in the
+    // working set, which the runtime decides.
+    std::atomic<bool> gather_mapped{false};
     // The read-ahead hints' own thread (sd_cpu_read_ahead): PrefetchVirtualMemory costs its caller about 230 us even when every page is
     // in memory, and asked by the thread that runs the layer it held up decode by up to 5 ms a token (Qwen3.8 UD-IQ1_M on an RTX 5070 Ti
     // at 9.5 GiB, the pages in memory: 45.8 tok/s with the hints, 60.3 without, the same page faults a token either way). Here it holds up
@@ -762,6 +797,41 @@ bool read_mapped(const Engine& engine, uint8_t* target, const uint8_t* source, u
     return false;
 }
 #endif
+// A copy into page-locked memory that the GPU then reads by DMA, written by streaming stores past the caches: a copy through them makes the
+// memory read each line of the target before it writes it, four passes a byte with the DMA's read where these take three (RTX 5070 Ti PC,
+// 8 threads in 64 KiB units from a mapped file's pages in the working set, the DMA moving what was copied: 13.2 GB/s by memcpy, 18.7 by these).
+// The target's unaligned head and tail go by memcpy; a fence at the end orders the stores before what follows.
+#if defined(__x86_64__) || defined(_M_X64)
+SD_TARGET("avx512f")
+void stream_lines_avx512(uint8_t* to, const uint8_t* from, size_t lines) {
+    for (size_t line = 0; line < lines; ++line)
+        _mm512_stream_si512(reinterpret_cast<__m512i*>(to + line * 64), _mm512_loadu_si512(from + line * 64));
+}
+SD_TARGET("avx2")
+void stream_lines_avx2(uint8_t* to, const uint8_t* from, size_t lines) {
+    for (size_t line = 0; line < lines; ++line) {
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(to + line * 64), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(from + line * 64)));
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(to + line * 64 + 32), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(from + line * 64 + 32)));
+    }
+}
+#endif
+void stream_copy(uint8_t* to, const uint8_t* from, size_t bytes) {
+#if defined(__x86_64__) || defined(_M_X64)
+    static const int level = cpu_has("avx512") ? 2 : cpu_has("avx2") ? 1 : 0;
+    const size_t head = std::min(bytes, size_t((64 - (reinterpret_cast<uintptr_t>(to) & 63)) & 63)), lines = (bytes - head) / 64;
+    if (level && lines) {
+        std::memcpy(to, from, head);
+        if (level == 2) stream_lines_avx512(to + head, from + head, lines);
+        else stream_lines_avx2(to + head, from + head, lines);
+        const size_t done = head + lines * 64;
+        std::memcpy(to + done, from + done, bytes - done);
+        _mm_sfence();
+        return;
+    }
+#endif
+    std::memcpy(to, from, bytes);
+}
+
 uint64_t elapsed_ns(std::chrono::steady_clock::time_point since) {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - since).count());
 }
@@ -982,22 +1052,79 @@ int sd_cpu_rows_int8_pair(int kind, int level, const uint8_t* row, uint64_t stri
         return 0;
     } catch (const std::exception& e) { cpu_error = e.what(); return -1; }
 }
+#ifdef SD_X86
+SD_TARGET("avx2,fma")
+float row_bf16_avx2(const uint8_t* row, const float* x, size_t cols) {
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    for (size_t c = 0; c < cols; c += 16) {
+        const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + 2 * c));
+        const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + 2 * c + 16));
+        const __m256 w0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b0), 16));
+        const __m256 w1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b1), 16));
+        acc0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x + c), acc0);
+        acc1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x + c + 8), acc1);
+    }
+    const __m256 sum = _mm256_add_ps(acc0, acc1);
+    const __m128 hi = _mm256_extractf128_ps(sum, 1);
+    const __m128 lo = _mm_add_ps(_mm256_castps256_ps128(sum), hi);
+    const __m128 s1 = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+    const __m128 s2 = _mm_add_ss(s1, _mm_shuffle_ps(s1, s1, 1));
+    return _mm_cvtss_f32(s2);
+}
+#endif
 // Test hook: count rows (stride bytes apart) of one format against x, through the fused
 // kernel at level (2 = AVX-512, 1 = AVX2) or the per-row decoded scalar path (0).
 int sd_cpu_rows(int kind, int level, const uint8_t* row, uint64_t stride, uint32_t count, const float* x, uint64_t cols,
                 float* out) {
     try {
         if (!row || !x || !out || !count || !cols) throw std::runtime_error("invalid Straydog CPU rows request");
+        // (Q2_0: its own row kernels; the AVX-512 one reads its activations in lane order, so both wider levels take AVX2's)
+        if (kind == 42) {
+            if (cols % 64 || stride < cols / 64 * 18) throw std::runtime_error("invalid Straydog CPU rows shape");
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint8_t* r = row + i * stride;
+#ifdef SD_X86
+                if (level >= 1 && cpu_has("avx2")) { out[i] = row_avx2(r, x, size_t(cols / 64)); continue; }
+#endif
+                if (level != 0) throw std::runtime_error("this CPU lacks that instruction set");
+                out[i] = row_scalar(r, x, size_t(cols / 64));
+            }
+            return 0;
+        }
         const CpuFormat format = cpu_format(kind);
         if (cols % format.values || stride < cols / format.values * format.bytes)
             throw std::runtime_error("invalid Straydog CPU rows shape");
-        if (level == 0) {
+#ifdef SD_X86
+        if (kind == 30 && level >= 1 && (cols % 16 == 0) && cpu_has("avx2")) {
+            for (uint32_t i = 0; i < count; ++i) out[i] = row_bf16_avx2(row + i * stride, x, size_t(cols));
+            return 0;
+        }
+#endif
+        if (level == 0 || !format.rows) {
             for (uint32_t i = 0; i < count; ++i) out[i] = decoded_scalar(format, row + i * stride, x, size_t(cols));
             return 0;
         }
 #ifdef SD_X86
         if ((level == 2 && cpu_has("avx512")) || (level == 1 && cpu_has("avx2"))) {
             format.rows(level, row, size_t(stride), count, x, size_t(cols), out);
+            return 0;
+        }
+#endif
+        throw std::runtime_error("this CPU lacks that instruction set");
+    } catch (const std::exception& e) { cpu_error = e.what(); return -1; }
+}
+// Test hook: sd_cpu_rows for two routes of one expert at once (x0 and x1); 1 where the format has no F32 pair kernel.
+int sd_cpu_rows_pair(int kind, int level, const uint8_t* row, uint64_t stride, uint32_t count, const float* x0, const float* x1,
+                     uint64_t cols, float* out0, float* out1) {
+    try {
+        if (!row || !x0 || !x1 || !out0 || !out1 || !count || !cols) throw std::runtime_error("invalid Straydog CPU rows request");
+        const CpuFormat format = cpu_format(kind);
+        if (cols % format.values || stride < cols / format.values * format.bytes)
+            throw std::runtime_error("invalid Straydog CPU rows shape");
+        if (level == 0 || !format.rows_pair) return 1;
+#ifdef SD_X86
+        if ((level == 2 && cpu_has("avx512")) || (level == 1 && cpu_has("avx2"))) {
+            format.rows_pair(level, row, size_t(stride), count, x0, x1, size_t(cols), out0, out1);
             return 0;
         }
 #endif
@@ -1125,6 +1252,8 @@ int run_rows(void* handle, const int* kinds, uint32_t rows, const uint32_t* coun
         GatePairKernel gate_pair[2] = {};
         DownKernel down_int = nullptr;
         DownPairKernel down_pair = nullptr;
+        GateKernel down_int_k = nullptr;
+        GatePairKernel down_pair_k = nullptr;
         if (engine->int8) {
             if (hidden % 256 == 0)
                 for (int role = 0; role < 2; ++role) {
@@ -1134,6 +1263,10 @@ int run_rows(void* handle, const int* kinds, uint32_t rows, const uint32_t* coun
             if (inter % 64 == 0) {
                 down_int = down_int_kernel(kinds[2], engine->int_level);
                 down_pair = down_pair_kernel(kinds[2], engine->int_level);
+            }
+            if (!down_int && inter % 256 == 0) {
+                down_int_k = gate_int_kernel(kinds[2], engine->int_level);
+                down_pair_k = gate_pair_kernel(kinds[2], engine->int_level);
             }
         }
         if (gate_int[0] || gate_int[1]) {
@@ -1182,6 +1315,13 @@ int run_rows(void* handle, const int* kinds, uint32_t rows, const uint32_t* coun
                         m += 2;
                         continue;
                     }
+                    if (!gate_int[role] && kinds[role] != 42 && level && formats[role].rows_pair && m + 1 < first[u + 1]) {
+                        const uint32_t next = route_of[m + 1];
+                        formats[role].rows_pair(level, bank, bytes[role], end - row, xs[r], xs[row_of[next]], hidden,
+                                                gate_up + i * 2 * inter + local, gate_up + next * 2 * inter + local);
+                        m += 2;
+                        continue;
+                    }
                     project_rows(role, bank, end - row, xs[r], lane_input(r), x_int, hidden, gate_up + i * 2 * inter + local);
                     ++m;
                 }
@@ -1202,6 +1342,18 @@ int run_rows(void* handle, const int* kinds, uint32_t rows, const uint32_t* coun
                 for (size_t block = begin; block < last; ++block) {
                     const float* g = gate_up + (block * 64 / inter) * 2 * inter + (block * 64) % inter;
                     for (size_t i = 0; i < 64; ++i) values[i] = silu(g[i]) * g[inter + i];
+                    quantize(values, 1, quantized + block);
+                }
+            });
+        } else if (down_int_k) {
+            engine->products_int_k.resize(count * (inter / 256));
+            Q8K* quantized = engine->products_int_k.data();
+            const QuantizeK quantize = quantize_k(engine->int_level);
+            engine->workers->run_blocks(product_count / 256, 1, [&](size_t begin, size_t last) {
+                float values[256];
+                for (size_t block = begin; block < last; ++block) {
+                    const float* g = gate_up + (block * 256 / inter) * 2 * inter + (block * 256) % inter;
+                    for (size_t i = 0; i < 256; ++i) values[i] = silu(g[i]) * g[inter + i];
                     quantize(values, 1, quantized + block);
                 }
             });
@@ -1233,6 +1385,24 @@ int run_rows(void* handle, const int* kinds, uint32_t rows, const uint32_t* coun
                     if (down_int) {
                         down_int(bank, bytes[2], last - begin, engine->products_int.data() + i * (inter / 64), inter / 64,
                                  down_rows + i * hidden + begin);
+                        continue;
+                    }
+                    if (down_pair_k && m + 1 < first[u + 1]) {
+                        const uint32_t next = route_of[++m];
+                        down_pair_k(bank, bytes[2], last - begin, engine->products_int_k.data() + i * (inter / 256),
+                                    engine->products_int_k.data() + next * (inter / 256), inter / 256, down_rows + i * hidden + begin,
+                                    down_rows + next * hidden + begin);
+                        continue;
+                    }
+                    if (down_int_k) {
+                        down_int_k(bank, bytes[2], last - begin, engine->products_int_k.data() + i * (inter / 256), inter / 256,
+                                   down_rows + i * hidden + begin);
+                        continue;
+                    }
+                    if (kinds[2] != 42 && level && formats[2].rows_pair && m + 1 < first[u + 1]) {
+                        const uint32_t next = route_of[++m];
+                        formats[2].rows_pair(level, bank, bytes[2], last - begin, products + i * inter, products + next * inter, inter,
+                                             down_rows + i * hidden + begin, down_rows + next * hidden + begin);
                         continue;
                     }
                     const float* p = products + i * inter;
@@ -1346,6 +1516,25 @@ int sd_cpu_gather_file(void* handle, const uint8_t* base, uint64_t bytes, void* 
     } catch (const std::exception& e) { cpu_error = e.what(); return -1; }
 }
 
+// Whether a gather copies from the mapping by streaming stores (`on`) or reads the file where it can (sd_cpu_gather_file): Windows only.
+int sd_cpu_gather_mapped(void* handle, int on) {
+    auto* engine = static_cast<Engine*>(handle);
+    if (!engine) { cpu_error = "invalid Straydog CPU gather mode"; return -1; }
+#if defined(_WIN32)
+    engine->gather_mapped.store(on != 0, std::memory_order_relaxed);
+#else
+    (void)on;
+#endif
+    return 0;
+}
+
+// `bytes` from `source` to `target` by streaming stores (stream_copy), on the calling thread.
+int sd_stream_copy(uint8_t* target, const uint8_t* source, uint64_t bytes) {
+    if ((!target || !source) && bytes) { cpu_error = "invalid Straydog streaming copy"; return -1; }
+    stream_copy(target, source, size_t(bytes));
+    return 0;
+}
+
 // Copy `count` byte ranges (sources[i] -> targets[i], bytes[i]) on every worker: prefill gathers
 // absent experts from the read-only model mapping into page-locked staging this way, so cold
 // pages fault in concurrently and resident ones copy at memory bandwidth. Bytes only.
@@ -1375,6 +1564,10 @@ int sd_cpu_gather(void* handle, const uint8_t* const* sources, uint8_t* const* t
                 const uint64_t begin = std::max(first, offset), end = std::min(last, offset + bytes[i]);
                 if (begin >= end) continue;
 #if defined(_WIN32)
+                if (engine->gather_mapped.load(std::memory_order_relaxed)) {
+                    stream_copy(targets[i] + (begin - offset), sources[i] + (begin - offset), size_t(end - begin));
+                    continue;
+                }
                 if (read_mapped(*engine, targets[i] + (begin - offset), sources[i] + (begin - offset), end - begin)) continue;
 #endif
                 std::memcpy(targets[i] + (begin - offset), sources[i] + (begin - offset), size_t(end - begin));
@@ -1383,4 +1576,351 @@ int sd_cpu_gather(void* handle, const uint8_t* const* sources, uint8_t* const* t
         return 0;
     } catch (const std::exception& e) { cpu_error = e.what(); return -1; }
 }
+} // extern "C"
+
+// ---- Inkling-2-Mini partial-residency CPU engine: spinning physical-core workers + AVX-512 VNNI NVFP4/Q8_0 ----
+namespace {
+
+struct alignas(64) InkQ8Block {
+    int8_t q[64];
+    int32_t bias[16];
+    float d[4];
+};
+
+#ifdef SD_X86
+SD_TARGET("avx512f,avx512bw,avx512vnni,avx2,f16c")
+inline void ink_quantize_sub16_avx512(const float* src, int8_t* dst, float& scale_out, int32_t& bias_out, int32_t bias_mul) {
+    const __m512 v = _mm512_loadu_ps(src);
+    const float amax = _mm512_reduce_max_ps(_mm512_abs_ps(v));
+    if (amax == 0.0f || !std::isfinite(amax)) {
+        _mm_store_si128(reinterpret_cast<__m128i*>(dst), _mm_setzero_si128());
+        scale_out = 0.0f;
+        bias_out = 0;
+        return;
+    }
+    const float inv = 127.0f / amax;
+    const __m512i q32 = _mm512_min_epi32(_mm512_max_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v, _mm512_set1_ps(inv))),
+                                                          _mm512_set1_epi32(-127)),
+                                         _mm512_set1_epi32(127));
+    _mm_store_si128(reinterpret_cast<__m128i*>(dst), _mm512_cvtepi32_epi8(q32));
+    scale_out = amax / 127.0f;
+    bias_out = bias_mul * _mm512_reduce_add_epi32(q32);
 }
+
+// Quantize `blocks` 64-value blocks of `x` into InkQ8Block.
+// For NVFP4 (nvfp4=true): sub-blocks are stored in [sub0, sub2, sub1, sub3] order to match
+// _mm256_unpacklo/hi_epi64 on the 32 nibble bytes without an extra cross-lane permute in the hot loop.
+SD_TARGET("avx512f,avx512bw,avx512vnni,avx2,f16c")
+void ink_quantize_q8_avx512(const float* x, size_t blocks, InkQ8Block* out, bool nvfp4) {
+    const int32_t bias_mul = nvfp4 ? -12 : -128;
+    const int order[4] = {0, nvfp4 ? 2 : 1, nvfp4 ? 1 : 2, 3};
+    for (size_t b = 0; b < blocks; ++b) {
+        InkQ8Block& dst = out[b];
+        _mm512_store_si512(dst.bias, _mm512_setzero_si512());
+        for (int slot = 0; slot < 4; ++slot) {
+            const int s = order[slot];
+            ink_quantize_sub16_avx512(x + 64 * b + 16 * s, dst.q + 16 * slot, dst.d[slot], dst.bias[4 * slot], bias_mul);
+        }
+    }
+}
+
+// Unpack one 36-byte NVFP4 block's 32 nibble bytes into 64 shifted uint8_t weights (e2m1 + 12) in [sub0, sub2, sub1, sub3] order.
+SD_TARGET("avx512f,avx512bw,avx512vnni,avx2,f16c")
+SD_INLINE __m512i ink_nvfp4_weights_u8(const uint8_t* block, __m512i lut, __m256i mask15) {
+    const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(block + 4));
+    const __m256i lo = _mm256_and_si256(raw, mask15);
+    const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask15);
+    const __m256i p02 = _mm256_unpacklo_epi64(lo, hi);
+    const __m256i p13 = _mm256_unpackhi_epi64(lo, hi);
+    const __m512i nibbles = _mm512_inserti64x4(_mm512_castsi256_si512(p02), p13, 1);
+    return _mm512_shuffle_epi8(lut, nibbles);
+}
+
+SD_TARGET("avx512f,avx512bw,avx512vnni,avx2,f16c")
+SD_INLINE __m512 ink_nvfp4_scales16(const uint8_t* block, __m128 dx, __m512i spread4) {
+    const __m128 sw = _mm_set_ps(ue4m3_half(block[3]), ue4m3_half(block[1]), ue4m3_half(block[2]), ue4m3_half(block[0]));
+    return _mm512_permutexvar_ps(spread4, _mm512_castps128_ps512(_mm_mul_ps(sw, dx)));
+}
+
+template<int N>
+SD_TARGET("avx512f,avx512bw,avx512vnni,avx2,f16c")
+void ink_nvfp4_rows_vnni(const uint8_t* row, size_t stride, const InkQ8Block* q, size_t blocks, float* out, float scale) {
+    const __m512i lut = _mm512_broadcast_i32x4(_mm_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0));
+    const __m256i mask15 = _mm256_set1_epi8(0x0F);
+    const __m512i spread4 = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    __m512 acc0 = _mm512_setzero_ps(), acc1 = acc0, acc2 = acc0, acc3 = acc0;
+    const uint8_t* r0 = row;
+    const uint8_t* r1 = row + stride;
+    const uint8_t* r2 = row + 2 * stride;
+    const uint8_t* r3 = row + 3 * stride;
+    for (size_t b = 0; b < blocks; ++b) {
+        if (b + 2 < blocks) {
+            _mm_prefetch(reinterpret_cast<const char*>(r0 + (b + 2) * 36), _MM_HINT_T0);
+            if constexpr (N > 1) _mm_prefetch(reinterpret_cast<const char*>(r1 + (b + 2) * 36), _MM_HINT_T0);
+            if constexpr (N > 2) _mm_prefetch(reinterpret_cast<const char*>(r2 + (b + 2) * 36), _MM_HINT_T0);
+            if constexpr (N > 3) _mm_prefetch(reinterpret_cast<const char*>(r3 + (b + 2) * 36), _MM_HINT_T0);
+        }
+        const __m512i qx = _mm512_load_si512(q[b].q);
+        const __m512i bias = _mm512_load_si512(q[b].bias);
+        const __m128 dx = _mm_load_ps(q[b].d);
+        {
+            const uint8_t* p = r0 + b * 36;
+            const __m512i w = ink_nvfp4_weights_u8(p, lut, mask15);
+            acc0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, w, qx)), ink_nvfp4_scales16(p, dx, spread4), acc0);
+        }
+        if constexpr (N > 1) {
+            const uint8_t* p = r1 + b * 36;
+            const __m512i w = ink_nvfp4_weights_u8(p, lut, mask15);
+            acc1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, w, qx)), ink_nvfp4_scales16(p, dx, spread4), acc1);
+        }
+        if constexpr (N > 2) {
+            const uint8_t* p = r2 + b * 36;
+            const __m512i w = ink_nvfp4_weights_u8(p, lut, mask15);
+            acc2 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, w, qx)), ink_nvfp4_scales16(p, dx, spread4), acc2);
+        }
+        if constexpr (N > 3) {
+            const uint8_t* p = r3 + b * 36;
+            const __m512i w = ink_nvfp4_weights_u8(p, lut, mask15);
+            acc3 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, w, qx)), ink_nvfp4_scales16(p, dx, spread4), acc3);
+        }
+    }
+    out[0] = _mm512_reduce_add_ps(acc0) * scale;
+    if constexpr (N > 1) out[1] = _mm512_reduce_add_ps(acc1) * scale;
+    if constexpr (N > 2) out[2] = _mm512_reduce_add_ps(acc2) * scale;
+    if constexpr (N > 3) out[3] = _mm512_reduce_add_ps(acc3) * scale;
+}
+
+// Two 34-byte Q8_0 blocks (64 values) per step: signed int8 weights XOR 0x80 -> uint8 [0..255], exact with -128*sum(qx) bias.
+SD_TARGET("avx512f,avx512bw,avx512vnni,avx2,f16c")
+SD_INLINE __m512i ink_q8_0_weights_u8(const uint8_t* pair68, __m512i flip) {
+    const __m256i lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pair68 + 2));
+    const __m256i hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pair68 + 36));
+    return _mm512_xor_si512(_mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1), flip);
+}
+
+SD_TARGET("avx512f,avx512bw,avx512vnni,avx2,f16c")
+SD_INLINE __m512 ink_q8_0_scales16(const uint8_t* pair68, __m128 dx, __m512i spread4) {
+    uint16_t b0, b1;
+    std::memcpy(&b0, pair68, 2);
+    std::memcpy(&b1, pair68 + 34, 2);
+    const float d0 = SD_HALF_TO_FLOAT(b0), d1 = SD_HALF_TO_FLOAT(b1);
+    const __m128 sw = _mm_set_ps(d1, d1, d0, d0);
+    return _mm512_permutexvar_ps(spread4, _mm512_castps128_ps512(_mm_mul_ps(sw, dx)));
+}
+
+template<int N>
+SD_TARGET("avx512f,avx512bw,avx512vnni,avx2,f16c")
+void ink_q8_0_rows_vnni(const uint8_t* row, size_t stride, const InkQ8Block* q, size_t blocks, float* out, float scale) {
+    const __m512i flip = _mm512_set1_epi8(char(0x80));
+    const __m512i spread4 = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    __m512 acc0 = _mm512_setzero_ps(), acc1 = acc0, acc2 = acc0, acc3 = acc0;
+    const uint8_t* r0 = row;
+    const uint8_t* r1 = row + stride;
+    const uint8_t* r2 = row + 2 * stride;
+    const uint8_t* r3 = row + 3 * stride;
+    for (size_t b = 0; b < blocks; ++b) {
+        if (b + 2 < blocks) {
+            _mm_prefetch(reinterpret_cast<const char*>(r0 + (b + 2) * 68), _MM_HINT_T0);
+            if constexpr (N > 1) _mm_prefetch(reinterpret_cast<const char*>(r1 + (b + 2) * 68), _MM_HINT_T0);
+            if constexpr (N > 2) _mm_prefetch(reinterpret_cast<const char*>(r2 + (b + 2) * 68), _MM_HINT_T0);
+            if constexpr (N > 3) _mm_prefetch(reinterpret_cast<const char*>(r3 + (b + 2) * 68), _MM_HINT_T0);
+        }
+        const __m512i qx = _mm512_load_si512(q[b].q);
+        const __m512i bias = _mm512_load_si512(q[b].bias);
+        const __m128 dx = _mm_load_ps(q[b].d);
+        {
+            const uint8_t* p = r0 + b * 68;
+            acc0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, ink_q8_0_weights_u8(p, flip), qx)),
+                                   ink_q8_0_scales16(p, dx, spread4), acc0);
+        }
+        if constexpr (N > 1) {
+            const uint8_t* p = r1 + b * 68;
+            acc1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, ink_q8_0_weights_u8(p, flip), qx)),
+                                   ink_q8_0_scales16(p, dx, spread4), acc1);
+        }
+        if constexpr (N > 2) {
+            const uint8_t* p = r2 + b * 68;
+            acc2 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, ink_q8_0_weights_u8(p, flip), qx)),
+                                   ink_q8_0_scales16(p, dx, spread4), acc2);
+        }
+        if constexpr (N > 3) {
+            const uint8_t* p = r3 + b * 68;
+            acc3 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, ink_q8_0_weights_u8(p, flip), qx)),
+                                   ink_q8_0_scales16(p, dx, spread4), acc3);
+        }
+    }
+    out[0] = _mm512_reduce_add_ps(acc0) * scale;
+    if constexpr (N > 1) out[1] = _mm512_reduce_add_ps(acc1) * scale;
+    if constexpr (N > 2) out[2] = _mm512_reduce_add_ps(acc2) * scale;
+    if constexpr (N > 3) out[3] = _mm512_reduce_add_ps(acc3) * scale;
+}
+
+void ink_run_vnni_rows(int kind, const uint8_t* row, size_t stride, size_t count, const InkQ8Block* q, size_t blocks, float* out, float scale) {
+    size_t r = 0;
+    if (kind == 40) {
+        for (; r + 4 <= count; r += 4) ink_nvfp4_rows_vnni<4>(row + r * stride, stride, q, blocks, out + r, scale);
+        switch (count - r) {
+            case 3: ink_nvfp4_rows_vnni<3>(row + r * stride, stride, q, blocks, out + r, scale); break;
+            case 2: ink_nvfp4_rows_vnni<2>(row + r * stride, stride, q, blocks, out + r, scale); break;
+            case 1: ink_nvfp4_rows_vnni<1>(row + r * stride, stride, q, blocks, out + r, scale); break;
+            default: break;
+        }
+    } else {
+        for (; r + 4 <= count; r += 4) ink_q8_0_rows_vnni<4>(row + r * stride, stride, q, blocks, out + r, scale);
+        switch (count - r) {
+            case 3: ink_q8_0_rows_vnni<3>(row + r * stride, stride, q, blocks, out + r, scale); break;
+            case 2: ink_q8_0_rows_vnni<2>(row + r * stride, stride, q, blocks, out + r, scale); break;
+            case 1: ink_q8_0_rows_vnni<1>(row + r * stride, stride, q, blocks, out + r, scale); break;
+            default: break;
+        }
+    }
+}
+#endif
+
+struct InkCpuEngine {
+    std::unique_ptr<sd_cpu::Workers> workers;
+    bool has_vnni = false;
+    int f32_level = 0;
+    std::vector<float> gate_up;
+    std::vector<float> act;
+    std::vector<InkQ8Block> q_in;
+    std::vector<InkQ8Block> q_act;
+};
+
+} // namespace
+
+extern "C" {
+
+void* sd_ink_cpu_create(uint64_t threads) {
+    try {
+        auto eng = std::make_unique<InkCpuEngine>();
+        size_t count = size_t(threads);
+        if (!count) count = std::max<size_t>(1, std::thread::hardware_concurrency() / 2);
+        eng->workers = std::make_unique<sd_cpu::Workers>(count);
+#ifdef SD_X86
+        eng->has_vnni = cpu_has("avx512") && cpu_has("avx512vnni") && cpu_has("avx2");
+        eng->f32_level = cpu_has("avx512") ? 2 : cpu_has("avx2") ? 1 : 0;
+#endif
+        return eng.release();
+    } catch (const std::exception& e) { cpu_error = e.what(); return nullptr; }
+}
+
+void sd_ink_cpu_destroy(void* handle) {
+    delete static_cast<InkCpuEngine*>(handle);
+}
+
+int sd_ink_cpu_layer(void* handle, int up_kind, int down_kind, const uint8_t* gate_up_host, const uint8_t* down_host,
+                     const float* gate_up_scale, const float* down_scale, uint64_t hidden, uint64_t ffn,
+                     uint64_t up_row_bytes, uint64_t down_row_bytes, float situ_beta, float situ_linear_beta,
+                     uint32_t count, const int32_t* ids, const int32_t* slots, const float* x_in, float* out_base,
+                     int down_scaled) {
+    try {
+        if (!count) return 0;
+        auto& eng = *static_cast<InkCpuEngine*>(handle);
+        const size_t H = size_t(hidden), F = size_t(ffn);
+        if (eng.gate_up.size() < size_t(count) * 2 * F) eng.gate_up.resize(size_t(count) * 2 * F);
+        if (eng.act.size() < size_t(count) * F) eng.act.resize(size_t(count) * F);
+
+        const bool up_vnni = eng.has_vnni && (up_kind == 40 || up_kind == 8) && (H % 64 == 0);
+        const bool down_vnni = eng.has_vnni && (down_kind == 40 || down_kind == 8) && (F % 64 == 0);
+        const size_t h_blocks = H / 64, f_blocks = F / 64;
+
+#ifdef SD_X86
+        if (up_vnni) {
+            if (eng.q_in.size() < h_blocks) eng.q_in.resize(h_blocks);
+            ink_quantize_q8_avx512(x_in, h_blocks, eng.q_in.data(), up_kind == 40);
+        }
+        if (down_vnni) {
+            if (eng.q_act.size() < size_t(count) * f_blocks) eng.q_act.resize(size_t(count) * f_blocks);
+        }
+#endif
+        constexpr size_t chunk = 64;
+        const size_t up_chunks = (2 * F + chunk - 1) / chunk;
+        const size_t down_chunks = (H + chunk - 1) / chunk;
+
+        // 1. Gate + Up projections across all missing experts
+        eng.workers->run_blocks(size_t(count) * up_chunks, 1, [&](size_t first_job, size_t last_job) {
+            for (size_t job = first_job; job < last_job; ++job) {
+                const size_t i = job / up_chunks, first = (job % up_chunks) * chunk;
+                const size_t rows = std::min(chunk, 2 * F - first);
+                const uint8_t* w = gate_up_host + (size_t(ids[i]) * 2 * F + first) * size_t(up_row_bytes);
+                float* dst = eng.gate_up.data() + i * 2 * F + first;
+#ifdef SD_X86
+                if (up_vnni) {
+                    const float up_s = gate_up_scale ? gate_up_scale[ids[i]] : 1.0f;
+                    ink_run_vnni_rows(up_kind, w, size_t(up_row_bytes), rows, eng.q_in.data(), h_blocks, dst, up_s);
+                    continue;
+                }
+#endif
+                if (sd_cpu_rows(up_kind, eng.f32_level, w, up_row_bytes, uint32_t(rows), x_in, hidden, dst) != 0)
+                    throw std::runtime_error(cpu_error);
+                if (gate_up_scale) {
+                    const float up_s = gate_up_scale[ids[i]];
+                    for (size_t r = 0; r < rows; ++r) dst[r] *= up_s;
+                }
+            }
+        });
+
+        // 2. Parallel SITU activation + optional Q8 quantization of act[i] per missing expert
+        eng.workers->run_blocks(size_t(count), 1, [&](size_t first_i, size_t last_i) {
+            for (size_t i = first_i; i < last_i; ++i) {
+                const float* g_row = eng.gate_up.data() + i * 2 * F;
+                const float* u_row = g_row + F;
+                float* a_row = eng.act.data() + i * F;
+                for (size_t c = 0; c < F; ++c) {
+                    const float g = g_row[c], u = u_row[c];
+                    const float a = situ_beta * std::tanh(g / situ_beta) / (1.0f + std::exp(-g));
+                    a_row[c] = a * (situ_linear_beta > 0.0f ? situ_linear_beta * std::tanh(u / situ_linear_beta) : u);
+                }
+#ifdef SD_X86
+                if (down_vnni) ink_quantize_q8_avx512(a_row, f_blocks, eng.q_act.data() + i * f_blocks, down_kind == 40);
+#endif
+            }
+        });
+
+        // 3. Down projections + fused down_scale across all missing experts
+        eng.workers->run_blocks(size_t(count) * down_chunks, 1, [&](size_t first_job, size_t last_job) {
+            for (size_t job = first_job; job < last_job; ++job) {
+                const size_t i = job / down_chunks, first = (job % down_chunks) * chunk;
+                const size_t rows = std::min(chunk, H - first);
+                const uint8_t* w = down_host + (size_t(ids[i]) * H + first) * size_t(down_row_bytes);
+                float* dst = out_base + size_t(slots[i]) * H + first;
+                const float ds = (down_scaled && down_scale) ? down_scale[ids[i]] : 1.0f;
+#ifdef SD_X86
+                if (down_vnni) {
+                    ink_run_vnni_rows(down_kind, w, size_t(down_row_bytes), rows, eng.q_act.data() + i * f_blocks, f_blocks, dst, ds);
+                    continue;
+                }
+#endif
+                if (sd_cpu_rows(down_kind, eng.f32_level, w, down_row_bytes, uint32_t(rows), eng.act.data() + i * F, ffn, dst) != 0)
+                    throw std::runtime_error(cpu_error);
+                if (ds != 1.0f) for (size_t r = 0; r < rows; ++r) dst[r] *= ds;
+            }
+        });
+        return 0;
+    } catch (const std::exception& e) { cpu_error = e.what(); return -1; }
+}
+
+// Parallel host-to-pinned copy of `count` ranges using the InkCpuEngine's worker pool (for partial-residency prefill staging).
+int sd_ink_cpu_copy(void* handle, const uint8_t* const* sources, uint8_t* const* targets, const uint64_t* bytes, uint32_t count) {
+    try {
+        if (!count) return 0;
+        auto& eng = *static_cast<InkCpuEngine*>(handle);
+        uint64_t total = 0;
+        for (uint32_t i = 0; i < count; ++i) total += bytes[i];
+        if (!total) return 0;
+        constexpr uint64_t unit = 64 * 1024;
+        eng.workers->run_blocks(size_t((total + unit - 1) / unit), 4, [&](size_t first_unit, size_t last_unit) {
+            const uint64_t first = first_unit * unit, last = std::min(total, uint64_t(last_unit) * unit);
+            uint64_t offset = 0;
+            for (uint32_t i = 0; i < count && offset < last; offset += bytes[i], ++i) {
+                const uint64_t begin = std::max(first, offset), end = std::min(last, offset + bytes[i]);
+                if (begin >= end) continue;
+                std::memcpy(targets[i] + (begin - offset), sources[i] + (begin - offset), size_t(end - begin));
+            }
+        });
+        return 0;
+    } catch (const std::exception& e) { cpu_error = e.what(); return -1; }
+}
+
+} // extern "C"

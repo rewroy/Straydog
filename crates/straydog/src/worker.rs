@@ -846,8 +846,14 @@ fn warm_up(model: &mut Model, cancelled: &dyn Fn() -> bool, arrived: &'static At
 /// The passes of [`warm_up`]: whether they ran to their ends.
 fn warm_up_passes(model: &mut Model, cancelled: &dyn Fn() -> bool) -> Result<bool, String> {
     let longest = model.prefill_batch_size.min(model.context.saturating_sub(4));
+    // (a model whose long reads take wider batches reads one such first: the first fresh 8K request after a start, Qwen4 on two R9700, took
+    // 1.65-1.78 s where the next ones read 8K in 0.75)
+    let wide = if model.wide_batch_size > model.prefill_batch_size {
+        model.wide_batch_size.max(straydog_engine::model::wide_read_tokens())
+    } else { 0 };
+    let wide = if wide + 4 <= model.context { wide } else { 0 };
     let mut complete = true;
-    for length in [longest, longest.min(300)] {
+    for length in [wide, longest, longest.min(300)] {
         if length >= 2 {
             if cancelled() {
                 complete = false;
@@ -1161,8 +1167,11 @@ fn adjust_windows_vram(model: &mut Model, limits: &mut Vec<Option<VramLimit>>, g
 const SETTLE: Duration = Duration::from_secs(5);
 /// The same with more than a quarter of the GPU held. On Windows the desktop's programs hold that as often as not and keep it, so a start
 /// waited [`VRAM_PATIENCE`] for nothing each time: `--vram auto` on an RTX 5070 Ti with 72% free came up in 78 s, of which 18 were the model's.
+/// Ten seconds still went to that wait at every start (Inkling-2-Mini on the same card: 10 of 16 s, the desktop holding 3.8 GB). A Straydog
+/// server that stops waits for its worker to give the GPUs back before it exits, so the next start finds that memory free: two seconds
+/// without growth are enough for what another program is still releasing.
 #[cfg(windows)]
-const SETTLE_HELD: Duration = Duration::from_secs(10);
+const SETTLE_HELD: Duration = Duration::from_secs(2);
 #[cfg(not(windows))]
 const SETTLE_HELD: Duration = VRAM_PATIENCE;
 
@@ -1292,8 +1301,16 @@ fn budgets(devices: &[usize], given: &str, report: &dyn Fn(&str, u64, u64)) -> R
 }
 
 impl WorkerArgs {
-    /// The pinned bundle its labels name.
+    /// The bundle its labels name: a pinned one, or the files of its model directory no release pins (provider `local`, which
+    /// the worker registers from the directory as the server did).
     pub fn bundle(&self) -> Result<straydog_engine::bundle::Id, String> {
+        if self.provider.eq_ignore_ascii_case(straydog_engine::bundle::LOCAL) {
+            let id = straydog_engine::bundle::register_local(&self.model)?;
+            if id.quant != self.quant || !id.model.eq_ignore_ascii_case(&self.model_name) {
+                return Err(format!("{} holds {id}, not the {} / local / {} the server named", self.model.display(), self.model_name, self.quant));
+            }
+            return Ok(id);
+        }
         straydog_engine::bundle::Id::find(Some(&self.model_name), Some(&self.provider), &self.quant)
     }
 }

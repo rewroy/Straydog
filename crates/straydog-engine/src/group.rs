@@ -165,6 +165,8 @@ pub struct Group {
     parts: bool,
     /// The MTP layer split as well: a draft step on both devices.
     mtp_parts: bool,
+    /// With parts: every routed expert and the whole shared expert on both devices (see [`Group::set_experts_both`]).
+    experts_both: bool,
     /// Staging slots beyond the chunks' two buffers, on each device, for the experts of a wide read's layer asked for ahead (see
     /// `crate::model::PRESTAGE_SLOTS`).
     prestage: u64,
@@ -225,7 +227,7 @@ impl Group {
         let baseline = backends.iter().map(|backend| backend.memory().map(|(used, _)| used)).collect::<Result<_>>()?;
         // An even split until the weights are balanced.
         let starts = (0..devices.len()).map(|index| (index * shape.layers).div_ceil(devices.len())).collect();
-        let mut group = Group { backends, starts, baseline, split_mode, linked: false, parts: false, mtp_parts: false, prestage: 0, shape, queuer: None };
+        let mut group = Group { backends, starts, baseline, split_mode, linked: false, parts: false, mtp_parts: false, experts_both: false, prestage: 0, shape, queuer: None };
         group.assign_roles()?;
         Ok(group)
     }
@@ -293,6 +295,7 @@ impl Group {
         self.backends[0].keeps_mtp_rows = false;
         self.parts = false;
         self.mtp_parts = false;
+        self.set_experts_both(false);
         Ok(())
     }
 
@@ -309,6 +312,21 @@ impl Group {
     /// The model's sizes.
     pub fn shape(&self) -> Shape {
         self.shape
+    }
+
+    /// With the layers in parts, every routed expert and the whole shared expert on both devices as well as each one's half (before
+    /// anything is placed): a prompt batch's experts of each device's own rows run there with no gather before them and no sum of
+    /// parts after (the layer's rows plan, gpu/qwen_parts.hpp); every other path reads the halves as before.
+    pub fn set_experts_both(&mut self, both: bool) {
+        self.experts_both = both && self.parts;
+        for backend in &mut self.backends {
+            backend.experts_both = self.experts_both;
+        }
+    }
+
+    /// Whether every routed expert is on both devices (see [`Group::set_experts_both`]).
+    pub fn experts_both(&self) -> bool {
+        self.experts_both
     }
 
     /// Whether `key`'s tensor belongs to a layer in parts.
@@ -455,8 +473,14 @@ impl Group {
             if parallel && (layer < self.shape.layers || self.parted(key)) && key.ends_with("_exps.weight") {
                 let experts = self.shape.experts as u64;
                 for (index, group) in groups.iter_mut().enumerate() {
-                    *group += size * Self::expert_half(index, experts).1 / experts;
+                    // (experts on both devices: every one on each)
+                    *group += if self.experts_both && self.parted(key) { *size } else { size * Self::expert_half(index, experts).1 / experts };
                 }
+                continue;
+            }
+            if self.experts_both && self.parted(key) && key.contains("_shexp.weight") && !key.contains("ffn_gate_inp") {
+                // (the shared expert's halves and the whole of it on each: three halves' worth)
+                groups.iter_mut().for_each(|group| *group += size / 2 + *size);
                 continue;
             }
             if self.parted(key) {
@@ -490,6 +514,16 @@ impl Group {
         }
         for index in 0..self.backends.len() {
             let (first, count) = Self::expert_half(index, experts);
+            if self.experts_both && self.parted(prefix) {
+                // (every routed expert's banks on each device, its half the part's plan; half the shared expert's width as below; and the
+                // layer's rows plan over the same banks with the whole shared expert)
+                let mut every: Vec<Operand> = operands[..3].iter().map(|bank| Operand { key: format!("{}:0+{experts}", bank.key), ..bank.clone() }).collect();
+                every.extend(operands[3..].iter().cloned());
+                self.backends[index].register_resident_moe_both(prefix, &every, experts, (first, count))?;
+                self.backends[index].attach_shared_half(prefix, &Self::shared_half(&operands[3..6], index as u64, self.shape.expert_width as u64)?)?;
+                self.backends[index].register_moe_rows(prefix, &every, experts)?;
+                continue;
+            }
             // (parts: each device half the shared expert's width, below; no helper)
             let (shared, helper) = if self.parts { (false, false) } else { (index == owner, index != owner) };
             let mut parts: Vec<Operand> = operands[..3]
@@ -705,6 +739,12 @@ impl Group {
     }
 
     pub fn prefill_embed(&mut self, layer: usize, embeddings: &[f32]) -> Result<()> {
+        // (a layer in parts: the first device takes the rows from the host, the second from it, device to device)
+        if self.in_parts(layer, layer + 1) && self.backends.len() == 2 {
+            self.backends[0].prefill_embed(layer, embeddings)?;
+            let steps = (embeddings.len() / self.shape.hidden) as u64;
+            return crate::gpu::prefill_embed_peer(&self.backends[0], &self.backends[1], layer, steps);
+        }
         if self.in_parts(layer, layer + 1) {
             return self.backends.iter_mut().try_for_each(|backend| backend.prefill_embed(layer, embeddings));
         }
@@ -777,6 +817,15 @@ impl Group {
         self.backends[mtp].mtp_embed(embeddings)
     }
 
+    /// [`Group::mtp_embed`] from the token table's rows as the file holds them.
+    pub fn mtp_embed_table(&mut self, rows: &crate::weights::TableRows) -> Result<()> {
+        if self.mtp_parts {
+            return self.backends.iter_mut().try_for_each(|backend| backend.mtp_embed_table(rows));
+        }
+        let mtp = self.owner(self.shape.mtp_layer());
+        self.backends[mtp].mtp_embed_table(rows)
+    }
+
     /// With the MTP layer in parts, only the prologue: each device leaves the pairs in its part's workspace at `offset`, and
     /// [`Group::mtp_prompt_layer`] runs the layer once over the batch's pairs.
     pub fn mtp_prompt_kept(&mut self, operands: &[Operand], row: u64, offset: u64, count: u64, position: u64)
@@ -823,6 +872,28 @@ impl Group {
     /// The devices running the PLE layer `prefix`: its owner's, or with the layers in parts both (each has the rows).
     fn ple_devices(&self, prefix: &str) -> std::ops::Range<usize> {
         if self.parts { 0..self.backends.len() } else { let owner = self.index(prefix); owner..owner + 1 }
+    }
+
+    /// [`Group::prefill_embed`] from the token table's rows as the file holds them ([`crate::weights::TableRows`]).
+    pub fn prefill_embed_table(&mut self, layer: usize, rows: &crate::weights::TableRows) -> Result<()> {
+        if self.in_parts(layer, layer + 1) && self.backends.len() == 2 {
+            self.backends[0].prefill_embed_table(layer, rows)?;
+            let steps = (rows.bytes.len() / rows.row_bytes.max(1)) as u64;
+            return crate::gpu::prefill_embed_peer(&self.backends[0], &self.backends[1], layer, steps);
+        }
+        if self.in_parts(layer, layer + 1) {
+            return self.backends.iter_mut().try_for_each(|backend| backend.prefill_embed_table(layer, rows));
+        }
+        let owner = self.owner(layer);
+        self.backends[owner].prefill_embed_table(layer, rows)
+    }
+
+    /// [`Group::prefill_ple`] from the PLE table's rows as the file holds them.
+    pub fn prefill_ple_table(&mut self, prefix: &str, rows: &crate::weights::TableRows, operands: &[Operand]) -> Result<()> {
+        for index in self.ple_devices(prefix) {
+            self.backends[index].prefill_ple_table(prefix, rows, operands, 1)?;
+        }
+        Ok(())
     }
 
     pub fn prefill_ple(&mut self, prefix: &str, embeddings: &[f32], operands: &[Operand]) -> Result<()> {
@@ -1278,10 +1349,13 @@ impl Group {
         if self.parts || self.backends.len() == 1 {
             return 0x1f;
         }
-        let layers = crate::dflash2::for_model(self.shape.model).map_or(crate::dflash2::TARGET_LAYERS, |drafter| drafter.target_layers);
+        let drafter = crate::dflash2::for_model(self.shape.model);
+        let layers = drafter.map_or(crate::dflash2::TARGET_LAYERS, |drafter| drafter.target_layers);
+        // (a feature that is the next layer's attention input is written where that layer runs)
+        let next = usize::from(drafter.is_some_and(|drafter| drafter.next_input));
         let mut mask = 0u32;
         for (slot, &layer) in layers.iter().enumerate() {
-            if self.owner(layer) == index {
+            if self.owner(layer + next) == index {
                 mask |= 1u32 << slot;
             }
         }

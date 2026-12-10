@@ -88,14 +88,19 @@ impl Pinned {
             if before.0 != asset.bytes {
                 return Err(format!("Straydog asset size mismatch: {}", asset.name));
             }
-            let tree = bundle::tree_path(data_dir, asset);
-            if !tree.is_file() {
-                return Err(format!(
-                    "no verity tree for {} in {}: build the trees with `straydog verify -m {} --quant {} --data-dir {}`",
-                    asset.name, data_dir.display(), root.display(), pins.quantization, data_dir.display()));
-            }
-            let verifier = Verifier::open(&tree, asset.bytes, &crate::verity::parse_digest(digest)?, TREE_CACHE_BYTES)
-                .map_err(|exc| format!("Straydog verity tree of {}: {exc}", asset.name))?;
+            // (a file no release pins, bundle::LOCAL, has no verity digest and no tree: read as it is)
+            let verifier = if digest.is_empty() {
+                Verifier::unchecked(asset.bytes)
+            } else {
+                let tree = bundle::tree_path(data_dir, asset);
+                if !tree.is_file() {
+                    return Err(format!(
+                        "no verity tree for {} in {}: build the trees with `straydog verify -m {} --quant {} --data-dir {}`",
+                        asset.name, data_dir.display(), root.display(), pins.quantization, data_dir.display()));
+                }
+                Verifier::open(&tree, asset.bytes, &crate::verity::parse_digest(digest)?, TREE_CACHE_BYTES)
+                    .map_err(|exc| format!("Straydog verity tree of {}: {exc}", asset.name))?
+            };
             // SAFETY: a read-only mapping; every byte used is verified first and the file is
             // checked unchanged before each generation.
             let map = unsafe { Mmap::map(&file) }.map_err(|exc| exc.to_string())?;
@@ -217,10 +222,52 @@ impl Pinned {
         self.tensors.iter().map(|(name, (_, info))| (name.as_str(), info.bytes))
     }
 
+    /// Every tensor's bytes in the mappings, as (address, length): for giving their pages back once nothing reads them
+    /// ([`crate::host::leave_working_set`]).
+    pub fn tensor_ranges(&self) -> Vec<(usize, usize)> {
+        self.tensors.values().map(|(file, info)| (self.maps[*file].as_ptr() as usize + info.offset as usize, info.bytes as usize)).collect()
+    }
+
+    /// A tensor's type and dimensions from the header, its bytes neither read nor checked.
+    pub fn tensor_shape(&self, name: &str) -> Result<(u32, Vec<usize>), String> {
+        let (_, info) = self.tensors.get(name).ok_or_else(|| format!("tensor {name} is missing"))?;
+        Ok((info.quant_type, info.dimensions.iter().map(|&d| d as usize).collect()))
+    }
+
+    /// A tensor's bytes copied out of its mapping, the copy itself checked against its file's tree (a file no release pins: copied as
+    /// it is): for bytes the host keeps reading after the load, which the page cache may drop and read again unchecked. The copy and
+    /// the check run on `THREADS` threads, as the load's checks do.
+    pub fn tensor_copy(&self, name: &str) -> Result<Vec<u8>, String> {
+        let (file, info) = self.tensors.get(name).ok_or_else(|| format!("tensor {name} is missing"))?;
+        let map = &self.maps[*file];
+        let verifier = &self.verifiers[*file];
+        if !verifier.checks() {
+            return Ok(map[info.offset as usize..(info.offset + info.bytes) as usize].to_vec());
+        }
+        // (the whole blocks around the tensor, copied in pieces, then the copy's own bytes checked)
+        let (start, end) = crate::verity::covering_blocks(map.len() as u64, info.offset, info.bytes)
+            .ok_or_else(|| format!("tensor {name} reaches past its file"))?;
+        let mut blocks = vec![0u8; (end - start) as usize];
+        let piece = blocks.len().div_ceil(THREADS).next_multiple_of(BLOCK).max(BLOCK);
+        let source = &map[start as usize..end as usize];
+        std::thread::scope(|scope| {
+            for (to, from) in blocks.chunks_mut(piece).zip(source.chunks(piece)) {
+                scope.spawn(move || to.copy_from_slice(from));
+            }
+        });
+        crate::verity::verify_copy_at(&blocks, start, verifier, info.offset, info.bytes, THREADS, crate::host::Priority::Normal)
+            .map_err(|error| format!("{name}: Straydog model bytes do not verify: {error}"))?;
+        let from = (info.offset - start) as usize;
+        blocks.drain(..from);
+        blocks.truncate(info.bytes as usize);
+        Ok(blocks)
+    }
+
     /// Refuse a new generation if a file has changed since it was opened.
     pub fn check_unchanged(&self) -> Result<(), String> {
-        for (file, expected) in self.files.iter().zip(&self.signatures) {
-            if signature(file)? != *expected {
+        // (a file no release pins is not watched: a file changed under a running server is the user's doing)
+        for ((file, expected), verifier) in self.files.iter().zip(&self.signatures).zip(&self.verifiers) {
+            if verifier.checks() && signature(file)? != *expected {
                 return Err("Straydog model changed after authentication".into());
             }
         }

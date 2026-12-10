@@ -94,6 +94,22 @@
           "state_per_token": 23936
         }
       }
+    },
+    "Inkling-2-Mini": {
+      "Unsloth": {
+        "UD-Q4_K_XL": {
+          "dense": 1819934720,
+          "experts": 15797846016,
+          "tables": 0,
+          "state_per_token": 32768
+        },
+        "UD-Q8_K_XL": {
+          "dense": 3235567616,
+          "experts": 19619905536,
+          "tables": 0,
+          "state_per_token": 32768
+        }
+      }
     }
   }
 }

@@ -25,7 +25,7 @@ pub fn entries(id: bundle::Id) -> Result<Vec<(Asset, String)>, String> {
     Ok(sources
         .into_iter()
         .map(|source| {
-            let url = format!("https://huggingface.co/{}/resolve/{}/{}", source.repository, source.revision, source.path);
+            let url = crate::hf_url(&source.repository, &source.revision, &source.path);
             (source.asset, url)
         })
         .collect())

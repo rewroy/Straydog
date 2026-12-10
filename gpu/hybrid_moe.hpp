@@ -567,6 +567,323 @@ __global__ void __launch_bounds__(256) hybrid_router(HybridRouter router, const 
     if (i < size_t(K)) target[hybrid_export_flags + i] = groups[selected[i]].weights[0].data ? 1.0f : expert_source<M>(groups, selected, i, 0, plan) ? 2.0f : 0.0f;
     if (!defer_activation) activation();
 }
+// Arguments for fusing hybrid_tick / hybrid_tick_plan into the single final block of hybrid_router_bf16_f32_256.
+struct HybridTick {
+    uint32_t* counter;
+    volatile uint32_t* published;
+    uint64_t* clock;
+    int32_t* assign;
+    int32_t* stage_list;
+    int32_t* stage_count;
+    volatile int32_t* need;
+    volatile int32_t* histogram;
+    volatile int32_t* bad;
+    uint32_t cap;
+    uint32_t direct_assist;
+    uint8_t timed;
+    uint8_t staged;
+    uint8_t check;
+};
+// Specialized 256-expert BF16 router + F32 shared-gate kernel (16 blocks x 512 threads per row):
+// - 16 uniform blocks (16 warps/block = 1 expert/warp, zero loop over rows, half the atomic contenders of 33 blocks).
+// - Shared gate (1 x hidden F32) runs on warp 1 of the last block in parallel with warp 0's zero-syncthreads 8-round top-K,
+//   eliminating the separate 33rd block and straggler imbalance while keeping every dot, reduction, tie-break and softmax bit-exact.
+// - With FusedTick=true, the single final block across all rows also builds the staging plan, writes the host exchange (once,
+//   so a single __threadfence_system orders all rows' mapped host stores), copies activations with all 512 threads, and publishes.
+template<class M, bool FusedTick>
+__device__ __forceinline__ void hybrid_router_bf16_f32_256_body(const uint8_t* __restrict__ w_scores, const uint8_t* __restrict__ w_gate,
+                                                                const float* __restrict__ input, size_t input_stride, float* __restrict__ scores,
+                                                                int32_t* __restrict__ selected, float* __restrict__ probabilities,
+                                                                const MoeGroup* __restrict__ groups, ExpertGemv plan,
+                                                                volatile float* target, uint32_t* counters, bool defer_activation,
+                                                                HybridTick tick) {
+    constexpr int E = 256, K = int(M::top_k);
+    constexpr size_t H = M::hidden, stride = size_t(E) + 1u;
+    constexpr size_t score_units = H / 8u / 32u;
+    constexpr size_t gate_units = H / 4u / 32u;
+    constexpr size_t gate_batch = (gate_units % 8u == 0u) ? 8u : 5u;
+    static_assert(H % 256u == 0u && K <= 32, "256-expert BF16+F32 hybrid router");
+    const size_t row = blockIdx.y;
+    const unsigned t = threadIdx.x, warp = t >> 5, lane = t & 31u;
+    const float* x = input + row * input_stride;
+    float* y = scores + row * stride;
+
+    // 1. 16 warps compute 16 contiguous expert rows (identical load on all 16 blocks).
+    const size_t erow = size_t(blockIdx.x) * 16u + warp;
+    const uint4* wptr = reinterpret_cast<const uint4*>(w_scores + erow * (H * 2u));
+    uint4 q[score_units];
+    #pragma unroll
+    for (size_t j = 0; j < score_units; ++j) q[j] = wptr[lane + j * 32u];
+    float sum = 0.0f;
+    #pragma unroll
+    for (size_t j = 0; j < score_units; ++j) {
+        const size_t unit = lane + j * 32u;
+        const float4 a = gemv_load4(x + unit * 8u);
+        const float4 b = gemv_load4(x + unit * 8u + 4u);
+        float d = __uint_as_float(q[j].x << 16) * a.x;
+        d = fmaf(__uint_as_float(q[j].x & 0xffff0000u), a.y, d);
+        d = fmaf(__uint_as_float(q[j].y << 16), a.z, d);
+        d = fmaf(__uint_as_float(q[j].y & 0xffff0000u), a.w, d);
+        d = fmaf(__uint_as_float(q[j].z << 16), b.x, d);
+        d = fmaf(__uint_as_float(q[j].z & 0xffff0000u), b.y, d);
+        d = fmaf(__uint_as_float(q[j].w << 16), b.z, d);
+        d = fmaf(__uint_as_float(q[j].w & 0xffff0000u), b.w, d);
+        sum += d;
+    }
+    for (unsigned off = 16u; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
+    if (lane == 0u) y[erow] = sum;
+
+    // 2. Single GPU-scope acquire-release barrier across the 16 blocks of this row.
+    __shared__ uint32_t last;
+    __syncthreads();
+    if (t == 0u) {
+        uint32_t prev;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;" : "=r"(prev) : "l"(counters + row), "r"(1u) : "memory");
+#else
+        __threadfence();
+        prev = atomicAdd(counters + row, 1u);
+#endif
+        const bool done = (prev == 15u);
+        if (done) counters[row] = 0u;
+        last = done;
+    }
+    __syncthreads();
+    if constexpr (!FusedTick) {
+        volatile float* row_target = target + row * hybrid_row_floats;
+        if (!defer_activation) {
+            for (size_t i = size_t(blockIdx.x) * 512u + t; i < H; i += 16u * 512u) row_target[32u + i] = x[i];
+        }
+    }
+    if (!last) return;
+
+    int32_t* row_selected = selected + row * size_t(K);
+    float* row_probabilities = probabilities + row * size_t(K + 1);
+    if (warp == 0u) {
+        // Warp 0: zero-syncthreads 8-round warp argmax over all 256 scores, then exact-order softmax and export.
+        float vals[8];
+        int idxs[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            idxs[j] = j * 32 + int(lane);
+            vals[j] = __ldcg(y + idxs[j]);
+        }
+        float top0 = 0.0f, my_v = 0.0f;
+        int my_i = 0;
+        #pragma unroll
+        for (int k = 0; k < K; ++k) {
+            float bv = vals[0];
+            int bi = idxs[0];
+            #pragma unroll
+            for (int j = 1; j < 8; ++j) {
+                if (route_better(vals[j], idxs[j], bv, bi)) { bv = vals[j]; bi = idxs[j]; }
+            }
+            float wv = bv;
+            int wi = bi;
+            #pragma unroll
+            for (unsigned off = 16u; off; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, wv, off);
+                const int oi = __shfl_xor_sync(0xffffffffu, wi, off);
+                if (route_better(ov, oi, wv, wi)) { wv = ov; wi = oi; }
+            }
+            if (k == 0) top0 = wv;
+            if (lane == unsigned(k)) { my_v = wv; my_i = wi; }
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (idxs[j] == wi) { vals[j] = -INFINITY; idxs[j] = 0x7fffffff; }
+            }
+        }
+        constexpr unsigned k_mask = (1u << K) - 1u;
+        if (lane < unsigned(K)) {
+            const float w = expf(my_v - top0);
+            float wsum = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < K; ++k) wsum += __shfl_sync(k_mask, w, k);
+            const int expert = my_i;
+            const float p = w / wsum;
+            row_selected[lane] = expert;
+            row_probabilities[lane] = p;
+            if constexpr (!FusedTick) {
+                volatile float* row_target = target + row * hybrid_row_floats;
+                row_target[lane] = float(expert);
+                row_target[16u + lane] = p;
+                __syncwarp(k_mask);
+                if (plan.assist) __threadfence_block();
+                row_target[hybrid_export_flags + lane] = groups[expert].weights[0].data ? 1.0f : expert_source<M>(groups, row_selected, lane, 0, plan) ? 2.0f : 0.0f;
+            }
+        }
+    } else if (warp == 1u) {
+        // Warp 1: compute the shared-expert gate (1 x hidden F32) in parallel with Warp 0's top-K.
+        const float4* gptr = reinterpret_cast<const float4*>(w_gate);
+        float gsum = 0.0f;
+        #pragma unroll
+        for (size_t base = 0; base < gate_units; base += gate_batch) {
+            float4 gw[gate_batch];
+            #pragma unroll
+            for (size_t j = 0; j < gate_batch; ++j) gw[j] = gptr[lane + (base + j) * 32u];
+            #pragma unroll
+            for (size_t j = 0; j < gate_batch; ++j) {
+                const size_t unit = lane + (base + j) * 32u;
+                const float4 a = gemv_load4(x + unit * 4u);
+                gsum += fmaf(gw[j].x, a.x, fmaf(gw[j].y, a.y, fmaf(gw[j].z, a.z, gw[j].w * a.w)));
+            }
+        }
+        for (unsigned off = 16u; off; off >>= 1) gsum += __shfl_xor(gsum, off, 32);
+        if (lane == 0u) {
+            y[E] = gsum;
+            const float gate = hc_sigmoid(gsum);
+            row_probabilities[K] = gate;
+            if constexpr (!FusedTick) {
+                target[row * hybrid_row_floats + 16u + K] = gate;
+            }
+        }
+    }
+    if constexpr (FusedTick) {
+        __syncthreads();
+        const uint32_t rows = gridDim.y;
+        if (rows > 1u) {
+            if (t == 0u) {
+                uint32_t prev;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+                asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;" : "=r"(prev) : "l"(counters + hybrid_rows), "r"(1u) : "memory");
+#else
+                __threadfence();
+                prev = atomicAdd(counters + hybrid_rows, 1u);
+#endif
+                const bool done = (prev == rows - 1u);
+                if (done) counters[hybrid_rows] = 0u;
+                last = done;
+            }
+            __syncthreads();
+            if (!last) return;
+        }
+        // Single final block for all rows: build the staging plan, write the host exchange, copy activations and publish.
+        __shared__ int32_t shared_sel[40], shared_expert[40], shared_first[40], shared_rank[40], check_list[40];
+        const uint32_t routes = rows * uint32_t(K);
+        int32_t sel = -1, expert = -1;
+        if (t < routes) {
+            sel = (rows > 1u) ? __ldcg(selected + t) : selected[t];
+            shared_sel[t] = sel;
+            if (!groups[sel].weights[0].data) expert = sel;
+            shared_expert[t] = expert;
+            target[size_t(t / uint32_t(K)) * hybrid_row_floats + (t % uint32_t(K))] = float(sel);
+        }
+        if (t < rows * uint32_t(K + 1)) {
+            const uint32_t pr = t / uint32_t(K + 1), pk = t % uint32_t(K + 1);
+            target[size_t(pr) * hybrid_row_floats + 16u + pk] = (rows > 1u) ? __ldcg(probabilities + t) : probabilities[t];
+        }
+        __syncthreads();
+        int32_t first_route = -1, first = 0;
+        if (t < routes && expert >= 0) {
+            first_route = int32_t(t);
+            for (uint32_t j = 0u; j < t; ++j)
+                if (shared_expert[j] == expert) { first_route = int32_t(j); break; }
+            first = first_route == int32_t(t);
+        }
+        if (t < routes) shared_first[t] = first;
+        __syncthreads();
+        uint32_t used = 0u, rank = 0u;
+        for (uint32_t j = 0u; j < routes; ++j) {
+            if (j == t) rank = used;
+            used += uint32_t(shared_first[j]);
+        }
+        if (t < routes && first) shared_rank[t] = int32_t(rank);
+        __syncthreads();
+        const bool stage = tick.staged && used <= tick.cap;
+        if (t < routes) {
+            int32_t slot = -1;
+            if (tick.staged) {
+                slot = stage && expert >= 0 ? shared_rank[first_route] : -1;
+                tick.assign[t] = slot;
+                if (stage && first) tick.stage_list[rank] = expert;
+            }
+            float flag = 1.0f;
+            if (expert >= 0) {
+                if (tick.staged) {
+                    flag = slot >= 0 ? 2.0f : 0.0f;
+                } else if (tick.direct_assist) {
+                    uint32_t earlier = 0u, absent = 0u;
+                    const uint32_t base = (t / uint32_t(K)) * uint32_t(K);
+                    for (uint32_t j = 0u; j < uint32_t(K); ++j) {
+                        const bool miss = shared_expert[base + j] >= 0;
+                        absent += miss;
+                        earlier += miss && (base + j < t);
+                    }
+                    const uint32_t share = min(tick.direct_assist, (5u * absent + 4u) / 12u);
+                    flag = earlier < share ? 2.0f : 0.0f;
+                } else {
+                    flag = 0.0f;
+                }
+            }
+            target[size_t(t / uint32_t(K)) * hybrid_row_floats + hybrid_export_flags + (t % uint32_t(K))] = flag;
+        }
+        const bool host_routes = used && !stage;
+        if (host_routes) {
+            for (uint32_t i = t; i < rows * (H / 4u); i += 512u) {
+                const uint32_t r = i / (H / 4u), k = i % (H / 4u);
+                reinterpret_cast<float4*>(const_cast<float*>(target) + size_t(r) * hybrid_row_floats + 32u)[k] =
+                    reinterpret_cast<const float4*>(input + size_t(r) * input_stride)[k];
+            }
+        }
+        __threadfence();
+        __syncthreads();
+        if (t) return;
+        tick.histogram[used < 5u ? used : 5u] += 1;
+        if (tick.staged) *tick.stage_count = stage ? int32_t(used) : 0;
+        *tick.need = host_routes ? int32_t(used) : 0;
+        if (tick.check) {
+            uint32_t listed = 0u;
+            for (uint32_t i = 0u; i < routes; ++i) {
+                const int32_t e = shared_sel[i];
+                if (groups[e].weights[0].data) continue;
+                bool seen = false;
+                for (uint32_t j = 0u; j < listed && !seen; ++j) seen = check_list[j] == e;
+                if (!seen) check_list[listed++] = e;
+            }
+            const bool whole = tick.staged && listed <= tick.cap;
+            uint32_t differing = listed != used;
+            if (tick.staged) {
+                for (uint32_t i = 0u; i < routes; ++i) {
+                    const int32_t e = shared_sel[i];
+                    int32_t slot = -1;
+                    if (whole && !groups[e].weights[0].data)
+                        for (uint32_t j = 0u; j < listed; ++j)
+                            if (check_list[j] == e) { slot = int32_t(j); break; }
+                    differing += *reinterpret_cast<volatile int32_t*>(tick.assign + i) != slot;
+                    differing += (target[size_t(i / uint32_t(K)) * hybrid_row_floats + hybrid_export_flags + (i % uint32_t(K))] == 2.0f) != (slot >= 0);
+                }
+                for (uint32_t j = 0u; whole && j < listed; ++j) differing += *reinterpret_cast<volatile int32_t*>(tick.stage_list + j) != check_list[j];
+                differing += *reinterpret_cast<volatile int32_t*>(tick.stage_count) != int32_t(whole ? listed : 0);
+            }
+            differing += *tick.need != int32_t((listed && !whole) ? listed : 0);
+            if (host_routes)
+                for (uint32_t i = 0u; i < rows * uint32_t(H); ++i)
+                    differing += target[size_t(i / uint32_t(H)) * hybrid_row_floats + 32u + (i % uint32_t(H))] != input[size_t(i / uint32_t(H)) * input_stride + (i % uint32_t(H))];
+            if (differing) atomicAdd(const_cast<int32_t*>(tick.bad), int32_t(differing));
+        }
+        hybrid_publish_count(tick.counter, tick.published, tick.clock, tick.timed != 0);
+    }
+}
+template<class M>
+__global__ void __launch_bounds__(512) hybrid_router_bf16_f32_256(const uint8_t* __restrict__ w_scores, const uint8_t* __restrict__ w_gate,
+                                                                  const float* __restrict__ input, size_t input_stride, float* __restrict__ scores,
+                                                                  int32_t* __restrict__ selected, float* __restrict__ probabilities,
+                                                                  const MoeGroup* __restrict__ groups, ExpertGemv plan,
+                                                                  volatile float* target, uint32_t* counters, bool defer_activation) { SD_KERNEL_ACQUIRE;
+    const HybridTick no_tick{};
+    hybrid_router_bf16_f32_256_body<M, false>(w_scores, w_gate, input, input_stride, scores, selected, probabilities, groups, plan, target, counters,
+                                              defer_activation, no_tick);
+}
+template<class M>
+__global__ void __launch_bounds__(512) hybrid_router_publish_bf16_f32_256(const uint8_t* __restrict__ w_scores, const uint8_t* __restrict__ w_gate,
+                                                                          const float* __restrict__ input, size_t input_stride, float* __restrict__ scores,
+                                                                          int32_t* __restrict__ selected, float* __restrict__ probabilities,
+                                                                          const MoeGroup* __restrict__ groups, volatile float* target,
+                                                                          uint32_t* counters, HybridTick tick) { SD_KERNEL_ACQUIRE;
+    const ExpertGemv no_plan{};
+    hybrid_router_bf16_f32_256_body<M, true>(w_scores, w_gate, input, input_stride, scores, selected, probabilities, groups, no_plan, target, counters,
+                                             true, tick);
+}
 // The launch of hybrid_router for the router and the gate of `plan`; false (nothing launched) where gemv() would not run them as it does
 // (other formats or shapes, misaligned input), and the separate kernels do.
 template<class M>
@@ -584,6 +901,15 @@ bool hybrid_router_launch(Device& d, ResidentMoe& plan, const HybridScratch& s, 
     router.scores_lanes = gemv_q8_lanes(d, scores, gemv_lanes(scores, input));
     router.gate_lanes = gemv_q8_lanes(d, gate, gemv_lanes(gate, input));
     if (!router.scores_lanes || !router.gate_lanes) return false;
+    if (experts == 256 && scores.kind == 30 && gate.kind == 0 && router.scores_lanes == 32 && router.gate_lanes == 32 &&
+        scores.row_bytes == M::hidden * 2u && gate.row_bytes == M::hidden * 4u) {
+        hybrid_router_bf16_f32_256<M><<<dim3(16u, unsigned(rows)), 512, 0, d.stream>>>(
+            scores.data, gate.data, input, input_stride, d.output, s.selected, s.probabilities,
+            static_cast<const MoeGroup*>(plan.table), hybrid_assist(d, plan, true),
+            d.exchange_device + slot * hybrid_slot_floats, d.flags + hybrid_router_counters, defer_activation);
+        check(hipGetLastError());
+        return true;
+    }
     router.scores_waves = unsigned(gemv_waves(scores, router.scores_lanes));
     const size_t waves = router.scores_waves + gemv_waves(gate, router.gate_lanes);
     hybrid_router<M><<<dim3(unsigned((waves + 7) / 8), unsigned(rows)), 256, 0, d.stream>>>(
@@ -747,15 +1073,30 @@ void hybrid_resident_experts(Device& d, ResidentMoe& plan, const float* input, f
     if (overlap) {
 #if !defined(__HIPCC__)
         // beside the copy: the resident routes' gate and up, and with level 2 their products and down
-        resident_expert_launch<M>(d, plan, groups, s.selected, false, input, s.gate_up, rows, input_stride, (K + 1) * 2 * F, false, stage, d.slots.bytes, assign, 1);
+        const bool fused_gu_both =
+            resident_expert_kq8_fused_takes<M>(d, plan, input, rows, input_stride, false, stage, d.slots.bytes, 1) &&
+            resident_expert_kq8_fused_takes<M>(d, plan, input, rows, input_stride, false, stage, d.slots.bytes, 2);
+        bool fused_gu1 = false;
+        if (fused_gu_both) {
+            fused_gu1 = resident_expert_kq8_fused_launch<M>(d, plan, groups, s.selected, input, s.product, rows, input_stride, (K + 1) * F, false,
+                                                            stage, d.slots.bytes, assign, 1);
+        } else {
+            resident_expert_launch<M>(d, plan, groups, s.selected, false, input, s.gate_up, rows, input_stride, (K + 1) * 2 * F, false, stage, d.slots.bytes, assign, 1);
+        }
         if (overlap >= 2) {
-            launch_moe_product(M::id, unsigned((routes * F + 255) / 256), d.stream, s.gate_up, routes, s.product);
+            if (!fused_gu1)
+                launch_moe_product(M::id, unsigned((routes * F + 255) / 256), d.stream, s.gate_up, routes, s.product);
             resident_expert_launch<M>(d, plan, groups, s.selected, true, s.product, s.outputs, rows, (K + 1) * F, (K + 1) * H, false, stage, d.slots.bytes, assign, 1);
         }
         check(hipStreamWaitEvent(d.stream, d.stage_join, 0));
         // after it: the staged routes', and the products of all routes (the staged routes' gate and up are in now; the resident routes' products come out as before)
-        resident_expert_launch<M>(d, plan, groups, s.selected, false, input, s.gate_up, rows, input_stride, (K + 1) * 2 * F, false, stage, d.slots.bytes, assign, 2);
-        launch_moe_product(M::id, unsigned((routes * F + 255) / 256), d.stream, s.gate_up, routes, s.product);
+        if (fused_gu1) {
+            resident_expert_kq8_fused_launch<M>(d, plan, groups, s.selected, input, s.product, rows, input_stride, (K + 1) * F, false,
+                                                stage, d.slots.bytes, assign, 2);
+        } else {
+            resident_expert_launch<M>(d, plan, groups, s.selected, false, input, s.gate_up, rows, input_stride, (K + 1) * 2 * F, false, stage, d.slots.bytes, assign, 2);
+            launch_moe_product(M::id, unsigned((routes * F + 255) / 256), d.stream, s.gate_up, routes, s.product);
+        }
         resident_expert_launch<M>(d, plan, groups, s.selected, true, s.product, s.outputs, rows, (K + 1) * F, (K + 1) * H, false, stage, d.slots.bytes, assign,
                                   overlap >= 2 ? 2 : 0);
         if (hybrid_check() && hybrid_check_scratch_floats()) {
@@ -763,8 +1104,12 @@ void hybrid_resident_experts(Device& d, ResidentMoe& plan, const float* input, f
             float* reference = d.cpu_partial + hybrid_partial_floats;
             float* reference_product = reference + routes * 2 * F;
             float* reference_outputs = reference_product + routes * F;
-            resident_expert_launch<M>(d, plan, groups, s.selected, false, input, reference, rows, input_stride, (K + 1) * 2 * F, false, stage, d.slots.bytes, assign);
-            launch_moe_product(M::id, unsigned((routes * F + 255) / 256), d.stream, reference, routes, reference_product);
+            const bool ref_fused = resident_expert_kq8_fused_launch<M>(d, plan, groups, s.selected, input, reference_product, rows, input_stride,
+                                                                       (K + 1) * F, false, stage, d.slots.bytes, assign, 0);
+            if (!ref_fused) {
+                resident_expert_launch<M>(d, plan, groups, s.selected, false, input, reference, rows, input_stride, (K + 1) * 2 * F, false, stage, d.slots.bytes, assign);
+                launch_moe_product(M::id, unsigned((routes * F + 255) / 256), d.stream, reference, routes, reference_product);
+            }
             resident_expert_launch<M>(d, plan, groups, s.selected, true, reference_product, reference_outputs, rows, (K + 1) * F, (K + 1) * H, false, stage,
                                       d.slots.bytes, assign);
             hybrid_check_outputs<M><<<dim3(unsigned((H + 255) / 256), unsigned(rows)), 256, 0, d.stream>>>(s.outputs, reference_outputs, s.selected, groups,
@@ -773,8 +1118,15 @@ void hybrid_resident_experts(Device& d, ResidentMoe& plan, const float* input, f
         }
 #endif
     } else {
-        resident_expert_launch<M>(d, plan, groups, s.selected, false, input, s.gate_up, rows, input_stride, (K + 1) * 2 * F, false, stage, d.slots.bytes, assign);
-        launch_moe_product(M::id, unsigned((routes * F + 255) / 256), d.stream, s.gate_up, routes, s.product);
+        bool fused_gu = false;
+#if !defined(__HIPCC__)
+        fused_gu = resident_expert_kq8_fused_launch<M>(d, plan, groups, s.selected, input, s.product, rows, input_stride, (K + 1) * F, false,
+                                                       stage, d.slots.bytes, assign, 0);
+#endif
+        if (!fused_gu) {
+            resident_expert_launch<M>(d, plan, groups, s.selected, false, input, s.gate_up, rows, input_stride, (K + 1) * 2 * F, false, stage, d.slots.bytes, assign);
+            launch_moe_product(M::id, unsigned((routes * F + 255) / 256), d.stream, s.gate_up, routes, s.product);
+        }
         resident_expert_launch<M>(d, plan, groups, s.selected, true, s.product, s.outputs, rows, (K + 1) * F, (K + 1) * H, false, stage, d.slots.bytes, assign);
     }
     hybrid_combine<M><<<dim3(unsigned((H + 255) / 256), unsigned(rows)), 256, 0, d.stream>>>(s.outputs, s.probabilities, s.selected, groups,
@@ -807,6 +1159,61 @@ void hybrid_publish(Device& d, ResidentMoe& plan, size_t rows, bool finish, size
                                          static_cast<const MoeGroup*>(plan.table), uint32_t(rows), hybrid_histogram(d, plan), hybrid_check(),
                                          hybrid_plan_room(d) + hybrid_plan_tick_bad, d.exchange_device + slot * hybrid_slot_floats, activation, activation_stride);
 #endif
+}
+
+#if !defined(__HIPCC__)
+template<class M>
+bool hybrid_router_publish_launch(Device& d, ResidentMoe& plan, const HybridScratch& s, const float* input, size_t rows, size_t input_stride,
+                                  bool finish, size_t slot, size_t group = 0) {
+    if (!d.cpu_partial) return false;
+    const size_t experts = plan.experts;
+    const Matrix& scores = plan.weights[(experts + 1) * 3];
+    const Matrix& gate = plan.weights[(experts + 1) * 3 + 1];
+    if (experts != 256 || scores.kind != 30 || gate.kind != 0 || scores.rows != 256 || gate.rows != 1 ||
+        scores.cols != M::hidden || gate.cols != M::hidden || scores.input_offset || gate.input_offset || scores.output_offset ||
+        scores.row_bytes != M::hidden * 2u || gate.row_bytes != M::hidden * 4u ||
+        !rows || rows > hybrid_rows || input_stride % 4)
+        return false;
+    Matrix gate_offset = gate;
+    gate_offset.output_offset = experts;
+    if (gemv_q8_lanes(d, scores, gemv_lanes(scores, input)) != 32 || gemv_q8_lanes(d, gate_offset, gemv_lanes(gate_offset, input)) != 32)
+        return false;
+    const bool staged = hybrid_staged(d, plan);
+    int32_t* room = hybrid_plan_room(d);
+    const ExpertGemv assist = hybrid_assist(d, plan, true);
+    HybridTick tick{};
+    tick.counter = d.flags + 1;
+    tick.published = reinterpret_cast<uint32_t*>(d.exchange_device + hybrid_sequence_slot);
+    tick.clock = hybrid_clock(d);
+    tick.need = hybrid_need(d, group);
+    tick.histogram = hybrid_histogram(d, plan);
+    tick.bad = room + hybrid_plan_tick_bad;
+    tick.timed = finish ? 1 : 0;
+    tick.staged = staged ? 1 : 0;
+    tick.check = hybrid_check() ? 1 : 0;
+    if (staged) {
+        tick.assign = room;
+        tick.stage_list = room + hybrid_plan_list;
+        tick.stage_count = room + hybrid_plan_count;
+        tick.cap = uint32_t(std::min<size_t>(std::min<size_t>(hybrid_level(d, plan), d.slots.stage), 32));
+    } else {
+        tick.direct_assist = assist.mapped[0] ? assist.assist : 0u;
+    }
+    hybrid_router_publish_bf16_f32_256<M><<<dim3(16u, unsigned(rows)), 512, 0, d.stream>>>(
+        scores.data, gate.data, input, input_stride, d.output, s.selected, s.probabilities,
+        static_cast<const MoeGroup*>(plan.table), d.exchange_device + slot * hybrid_slot_floats,
+        d.flags + hybrid_router_counters, tick);
+    check(hipGetLastError());
+    return true;
+}
+#endif
+template<class M>
+void hybrid_route_publish(Device& d, ResidentMoe& plan, const float* input, size_t rows, size_t input_stride, bool finish, size_t slot, size_t group = 0) {
+#if !defined(__HIPCC__)
+    if (hybrid_router_publish_launch<M>(d, plan, hybrid_scratch<M>(plan, rows), input, rows, input_stride, finish, slot, group)) return;
+#endif
+    const bool deferred = hybrid_route_export<M>(d, plan, input, rows, input_stride, slot);
+    hybrid_publish<M>(d, plan, rows, finish, slot, deferred ? input : nullptr, input_stride, group);
 }
 
 // Host half of a hybrid layer: CPU experts for absent routes, then the residual update.

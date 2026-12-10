@@ -1647,13 +1647,8 @@ int sd_expert_rows(void* handle, void* const* banks, const int* kinds, uint64_t 
 
 // Tests (qsa_select_gpu.rs): `steps` rows of `pool` block scores (row t at position base + t) selected by qsa_select_rows and by the
 // two launches; each one's indices and counts (steps x 2052 floats, then steps) into `reference` and `two_pass`, every float first NaN.
-// HIP only: the two launches are RDNA's.
 int sd_test_qsa_select(void* handle, const float* scores, uint64_t pool, uint64_t steps, uint64_t base, float* reference, float* two_pass) {
     try {
-#if !defined(__HIPCC__)
-        (void)handle; (void)scores; (void)pool; (void)steps; (void)base; (void)reference; (void)two_pass;
-        throw std::runtime_error("the two-launch selection is HIP's");
-#else
         auto& d = device(handle);
         using H = QwenHeads<Qwen4, 2>;
         constexpr size_t selected = 2052;
@@ -1675,6 +1670,5 @@ int sd_test_qsa_select(void* handle, const float* scores, uint64_t pool, uint64_
         check(hipMemcpy(two_pass, out + packed + start, count * 4, hipMemcpyDeviceToHost));
         check(hipFree(rows)); check(hipFree(out)); check(hipFree(position));
         return 0;
-#endif
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }

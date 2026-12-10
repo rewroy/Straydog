@@ -71,6 +71,69 @@ impl Backend {
         Ok(())
     }
 
+    /// A layer part's experts on both GPUs (Group::set_experts_both): `operands` the banks of every routed expert, the shared expert's
+    /// matrices (described, not pinned: its half comes with attach_shared_half), the router and its mix; `own` (first, count) the experts
+    /// the part's plan reads, as a half's, for every path. The banks also serve the layer's rows plan (register_moe_rows).
+    pub fn register_resident_moe_both(&mut self, prefix: &str, operands: &[Operand], experts: u64, own: (u64, u64)) -> Result<()> {
+        let (width, hidden) = (self.shape.expert_width as u64, self.shape.hidden as u64);
+        let shapes = [(experts * width, hidden), (experts * width, hidden), (experts * hidden, width), (width, hidden), (width, hidden),
+                      (hidden, width), (experts, hidden), (1, hidden)];
+        if !(10..=512).contains(&experts) || operands.len() != 8 || self.plans.contains_key(prefix) || self.parts != 2
+            || own.1 == 0 || own.0 + own.1 > experts || own.1 == experts
+            || operands.iter().zip(shapes).any(|(operand, shape)| (operand.rows, operand.cols) != shape)
+        {
+            return Err("invalid Straydog resident MoE geometry".into());
+        }
+        let (workspace, capacity) = self.moe_workspace(false)?;
+        let mut pointers = Vec::with_capacity(8);
+        let mut kinds = Vec::with_capacity(8);
+        for (index, operand) in operands.iter().enumerate() {
+            if (3..6).contains(&index) {
+                pointers.push(std::ptr::null_mut());
+                kinds.push(operand.kind as c_int);
+            } else {
+                let entry = self.prepare(operand)?;
+                self.resident.insert(operand.key.clone());
+                pointers.push(entry.pointer);
+                kinds.push(entry.kind);
+            }
+        }
+        // SAFETY: eight operand pointers and kinds on this device; the workspace is this device's.
+        let plan = pointer(unsafe {
+            ffi::sd_resident_moe_both(self.handle, pointers.as_ptr(), kinds.as_ptr(), experts, own.0, own.1, workspace.pointer, capacity)
+        })?;
+        self.plans.insert(prefix.to_string(), plan);
+        Ok(())
+    }
+
+    /// A layer part's rows plan (experts on both GPUs): a whole layer's plan over the banks of every routed expert
+    /// (register_resident_moe_both's), the whole shared expert, the router and its mix, which a prompt batch's own rows go through.
+    pub fn register_moe_rows(&mut self, prefix: &str, operands: &[Operand], experts: u64) -> Result<()> {
+        let (width, hidden) = (self.shape.expert_width as u64, self.shape.hidden as u64);
+        let shapes = [(experts * width, hidden), (experts * width, hidden), (experts * hidden, width), (width, hidden), (width, hidden),
+                      (hidden, width), (experts, hidden), (1, hidden)];
+        if operands.len() != 8 || self.rows_plans.contains_key(prefix) || !self.plans.contains_key(prefix)
+            || operands.iter().zip(shapes).any(|(operand, shape)| (operand.rows, operand.cols) != shape)
+        {
+            return Err("invalid Straydog rows MoE geometry".into());
+        }
+        let (workspace, capacity) = self.moe_workspace(false)?;
+        let mut pointers = Vec::with_capacity(8);
+        let mut kinds = Vec::with_capacity(8);
+        for operand in operands {
+            let entry = self.prepare(operand)?;
+            self.resident.insert(operand.key.clone());
+            pointers.push(entry.pointer);
+            kinds.push(entry.kind);
+        }
+        // SAFETY: eight operand pointers and kinds on this device; the workspace is this device's.
+        let plan = pointer(unsafe {
+            ffi::sd_resident_moe_create(self.handle, pointers.as_ptr(), kinds.as_ptr(), experts, workspace.pointer, capacity)
+        })?;
+        self.rows_plans.insert(prefix.to_string(), plan);
+        Ok(())
+    }
+
     /// A layer part's half of its shared expert's width (gate, up, down: Group::shared_half) beside its routed experts' plan.
     pub fn attach_shared_half(&mut self, prefix: &str, operands: &[Operand]) -> Result<()> {
         let plan = *self.plans.get(prefix).ok_or("Straydog shared expert half without its MoE plan")?;
@@ -115,6 +178,11 @@ impl Backend {
                                       pointers.len() as u64, states.as_ptr(), workspace.pointer, plan)
             }
         })?;
+        // (experts on both GPUs: the rows plan beside the part's)
+        if let Some(rows) = self.rows_plans.get(&prefix) {
+            // SAFETY: a plan of this device, the layer just registered.
+            check(unsafe { ffi::sd_decoder_moe_rows(self.handle, layer as u64, *rows) })?;
+        }
         self.decoder_layers.insert(layer);
         Ok(())
     }
@@ -191,6 +259,18 @@ impl Backend {
         }
         // SAFETY: count rows of 2560 floats; the embeddings state holds them.
         check(unsafe { ffi::sd_mtp_embed(self.handle, embeddings.as_ptr(), count as u64, target.pointer) }).map(drop)
+    }
+
+    /// [`Backend::mtp_embed`] from the token table's rows as the file holds them, expanded on the device.
+    pub fn mtp_embed_table(&mut self, rows: &crate::weights::TableRows) -> Result<()> {
+        let target = self.state_entry("@mtp:embeddings")?;
+        let count = rows.bytes.len() / rows.row_bytes.max(1);
+        if count == 0 || rows.width != self.hidden() || count * rows.row_bytes != rows.bytes.len() || count as u64 > target.rows {
+            return Err("invalid Straydog MTP embeddings".into());
+        }
+        // SAFETY: count rows of row_bytes; the embeddings state holds their F32 rows, the native side checks the format.
+        check(unsafe { ffi::sd_mtp_embed_table(self.handle, rows.bytes.as_ptr(), rows.row_bytes as u64, rows.kind, count as u64, target.pointer) })
+            .map(drop)
     }
 
     /// `count` MTP pairs from kept row `row` and embedding row `offset`, at `position`.
@@ -304,6 +384,38 @@ impl Backend {
     }
 
     /// PLE in place on the rows resident in `layer`'s decoder workspace.
+    /// [`Backend::prefill_embed`] from the token table's rows as the file holds them ([`crate::weights::TableRows`]), expanded on the
+    /// device to the same F32 rows.
+    pub fn prefill_embed_table(&mut self, layer: usize, rows: &crate::weights::TableRows) -> Result<()> {
+        let steps = rows.bytes.len() / rows.row_bytes.max(1);
+        if rows.width != self.hidden() || steps * rows.row_bytes != rows.bytes.len() || !(2..=self.prefill_capacity as usize).contains(&steps) {
+            return Err("invalid Straydog prefill embeddings".into());
+        }
+        // SAFETY: steps rows of row_bytes; the native side checks the format and the workspace.
+        check(unsafe {
+            ffi::sd_prefill_embed_table(self.handle, layer as u64, rows.bytes.as_ptr(), rows.row_bytes as u64, rows.kind, steps as u64)
+        })?;
+        Ok(())
+    }
+
+    /// [`Backend::prefill_ple`] from the PLE table's rows as the file holds them (sixteen a token), expanded on the device.
+    pub fn prefill_ple_table(&mut self, prefix: &str, rows: &crate::weights::TableRows, operands: &[Operand], layer: u64) -> Result<()> {
+        let count = rows.bytes.len() / rows.row_bytes.max(1);
+        let steps = count * rows.width / self.hidden();
+        if count * rows.row_bytes != rows.bytes.len() || steps * self.hidden() != count * rows.width
+            || !(2..=PREFILL_ROWS_MAX as usize).contains(&steps)
+        {
+            return Err("invalid Straydog PLE geometry".into());
+        }
+        let (pointers, kinds, state) = self.ple_operands(prefix, operands)?;
+        // SAFETY: operands and state on this device; the rows sized above, their format checked by the native side.
+        check(unsafe {
+            ffi::sd_prefill_ple_rows(self.handle, pointers.as_ptr(), kinds.as_ptr(), state.pointer, steps as u64, std::ptr::null(),
+                                     rows.bytes.as_ptr(), rows.row_bytes as u64, rows.kind, layer)
+        })
+        .map(drop)
+    }
+
     pub fn prefill_ple(&mut self, prefix: &str, embeddings: &[f32], operands: &[Operand], layer: u64) -> Result<()> {
         let steps = embeddings.len() / self.hidden();
         if !embeddings.len().is_multiple_of(self.hidden()) || !(2..=PREFILL_ROWS_MAX as usize).contains(&steps) {

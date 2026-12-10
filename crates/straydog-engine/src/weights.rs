@@ -107,6 +107,14 @@ fn tensor_count(shape: Shape, mtp: bool) -> usize {
 pub type Progress<'a> = &'a (dyn Fn(&str, u64, u64) + Sync);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// A table's rows as the file holds them ([`Weights::table_rows`]): `bytes`, `row_bytes` a row of `width` values of `kind`.
+pub struct TableRows {
+    pub kind: i32,
+    pub row_bytes: usize,
+    pub width: usize,
+    pub bytes: Vec<u8>,
+}
+
 pub struct Tensor {
     pub file: usize,
     /// GGUF order: the input dimension first.
@@ -276,7 +284,8 @@ fn open_pinned(root: &Path, assets: &[Asset], stage: &str, progress: Progress) -
         if file.metadata().map_err(|exc| exc.to_string())?.len() != asset.bytes {
             return Err(format!("Straydog asset size mismatch: {}", asset.name));
         }
-        let pieces = match bundle::chunk_digests(&asset.sha256)? {
+        // (a file of a bundle no release pins, bundle::LOCAL, has no SHA-256: read as it is, its chunks unchecked)
+        let pieces = if asset.sha256.is_empty() { Vec::new() } else { match bundle::chunk_digests(&asset.sha256)? {
             Some(pieces) => pieces,
             None => {
                 let total = asset.bytes;
@@ -288,8 +297,8 @@ fn open_pinned(root: &Path, assets: &[Asset], stage: &str, progress: Progress) -
                 }
                 pieces
             }
-        };
-        if pieces.len() as u64 != asset.bytes.div_ceil(CHUNK_BYTES) {
+        } };
+        if !asset.sha256.is_empty() && pieces.len() as u64 != asset.bytes.div_ceil(CHUNK_BYTES) {
             return Err(format!("Straydog asset digest mismatch: {}", asset.name));
         }
         let before = signature(&file).map_err(|exc| exc.to_string())?;
@@ -306,6 +315,10 @@ fn read_resource(root: &Path, asset: &Asset) -> Result<Vec<u8>, String> {
     let mut file = File::open(root.join(&asset.name)).map_err(|exc| format!("{}: {exc}", asset.name))?;
     let mut data = Vec::new();
     (&mut file).take(RESOURCE_LIMIT + 1).read_to_end(&mut data).map_err(|exc| exc.to_string())?;
+    // (an unpinned bundle's resource, bundle::LOCAL: as it is)
+    if asset.sha256.is_empty() {
+        return Ok(data);
+    }
     let digest = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&data));
     if data.len() as u64 != asset.bytes || digest != asset.sha256 {
         return Err(format!("Straydog asset digest mismatch: {}", asset.name));
@@ -314,12 +327,13 @@ fn read_resource(root: &Path, asset: &Asset) -> Result<Vec<u8>, String> {
 }
 
 /// The header of a GGUF file, parsed from its first chunk once that matched its digest.
-fn header(file: &File, name: &str, first: &str) -> Result<straydog_gguf::ModelHeader, String> {
+fn header(file: &File, name: &str, first: Option<&str>) -> Result<straydog_gguf::ModelHeader, String> {
     let size = file.metadata().map_err(|exc| exc.to_string())?.len();
     let mut chunk = vec![0u8; size.min(CHUNK_BYTES) as usize];
     digest::will_need(file, &[(0, chunk.len() as u64)]);
     crate::storage::read_at(file, 0, &mut chunk).map_err(|exc| format!("{name}: {exc}"))?;
-    if format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&chunk)) != first {
+    // (None: an unpinned bundle's file, bundle::LOCAL, whose header the GGUF preflight below checks alone)
+    if first.is_some_and(|first| format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&chunk)) != first) {
         return Err(format!("Straydog asset digest mismatch: {name}"));
     }
     let snapshot = &chunk[..chunk.len().min(SNAPSHOT_BYTES as usize)];
@@ -338,7 +352,7 @@ impl Weights {
     /// (placement may run; [`crate::load::load`] or [`Weights::authenticate`] reads them).
     pub fn open(root: &Path, id: bundle::Id, drafter: Option<&Path>, host_memory_bytes: u64,
                 progress: Progress) -> Result<Weights, String> {
-        let pins = bundle::bundle(id)?;
+        let mut pins = bundle::bundle(id)?;
         // (GSQ-RCO's two shards, Unsloth's three: its first holds the metadata alone)
         let shards = pins.shards.len();
         if shards == 0 {
@@ -349,6 +363,9 @@ impl Weights {
             return Err(error("Straydog requires authenticated tokenizer, template, and config"));
         }
         let root = absolute_directory(root)?;
+        // (each shard as the version the file is: an earlier one its provider has since re-published is read and checked against its own pins,
+        // bundle::installed_shards)
+        pins.shards = bundle::installed_shards(id, &root, pins.shards)?;
         // (Unsloth's Qwen3.8: a more exact engram table there is read in place of the last shard, which holds the bundled one)
         let table = bundle::table_in(&root, id)?.filter(|(table, _)| !table.bundled);
         let resources = pins.resources.iter().map(|asset| Ok((asset.name.clone(), read_resource(&root, asset)?)))
@@ -412,7 +429,7 @@ impl Weights {
         }
         let headers: Vec<Result<straydog_gguf::ModelHeader, String>> = std::thread::scope(|scope| {
             let threads: Vec<_> = opened.iter().zip(&assets)
-                .map(|(((file, _), pieces), asset)| scope.spawn(move || header(file, &asset.name, &pieces[0])))
+                .map(|(((file, _), pieces), asset)| scope.spawn(move || header(file, &asset.name, pieces.first().map(String::as_str))))
                 .collect();
             threads.into_iter().map(|thread| thread.join().unwrap()).collect()
         });
@@ -517,7 +534,12 @@ impl Weights {
             let digest = bundle::verity_digest(&table.asset.sha256)?.ok_or_else(|| format!("{} has no pinned verity digest", table.asset.name))?;
             Ok((table.asset.clone(), digest))
         }).transpose()?;
-        for (asset, digest) in bundle::verity_pins(self.bundle)?.into_iter().chain(table) {
+        // (each shard as the version the file is: an earlier one its provider has since re-published, bundle::installed_pins)
+        let shards = bundle::installed_pins(self.bundle, bundle::verity_pins(self.bundle)?, |name, offset| {
+            let index = self.assets.iter().position(|asset| asset == name)?;
+            bundle::probe_block(&self.files[index], offset)
+        })?;
+        for (asset, digest) in shards.into_iter().chain(table) {
             let Some(index) = self.assets.iter().position(|name| *name == asset.name) else { continue };
             let tree = bundle::tree_path(data_dir, &asset);
             current[index] = match marks {
@@ -1045,10 +1067,75 @@ impl Weights {
         Ok(output)
     }
 
+    /// `name`'s rows `indices` as the file holds them, for a device to expand ([`TableRows`]): `None` where the table's format is not
+    /// one the devices expand to the bits [`Weights::rows`] decodes (a block's scale times a code, one product: Q8_0, IQ4_NL). Fetched
+    /// as [`Weights::rows`] fetches them (the row cache, a checked copy, the mapping), each block's scale checked finite, as the decoded
+    /// rows are.
+    pub fn table_rows(&self, name: &str, indices: &[i64]) -> Result<Option<TableRows>, String> {
+        self.require_authenticated()?;
+        let tensor = self.tensor(name)?;
+        let [width, count] = tensor.dims[..] else {
+            return Err(error("invalid Straydog embedding row batch"));
+        };
+        let block = match tensor.kind { 8 => 34, 20 => 18, _ => return Ok(None) };
+        if !(1..=16 * crate::gpu::PREFILL_ROWS_MAX as usize).contains(&indices.len())
+            || indices.len() as u64 * width > 64 << 20
+            || indices.iter().any(|index| *index < 0 || *index as u64 >= count)
+            || width % 32 != 0
+        {
+            return Err(error("invalid Straydog embedding row batch"));
+        }
+        let row_bytes = (tensor.bytes / count) as usize;
+        if row_bytes != width as usize / 32 * block {
+            return Ok(None);
+        }
+        let verifier = self.verifier_of(tensor.file).filter(|_| !self.kept.contains_key(name));
+        let bytes = match (self.row_tables.get(name), verifier) {
+            (Some(rows), _) => rows.read(&indices.iter().map(|&index| index as u32).collect::<Vec<_>>())?,
+            (None, Some(verifier)) => {
+                let mut bytes = Vec::with_capacity(indices.len() * row_bytes);
+                for &index in indices {
+                    let at = tensor.offset + index as u64 * row_bytes as u64;
+                    bytes.extend(verity::read_verified(&self.maps[tensor.file], verifier, at, row_bytes as u64)
+                        .map_err(|error| format!("Straydog model bytes do not verify: {error}"))?);
+                }
+                bytes
+            }
+            (None, None) => {
+                let table = self.raw(name, 0, None)?.0;
+                let mut bytes = vec![0u8; indices.len() * row_bytes];
+                let copy = |first: usize, out: &mut [u8]| {
+                    for (index, target) in indices[first..].iter().zip(out.chunks_exact_mut(row_bytes)) {
+                        target.copy_from_slice(&table[*index as usize * row_bytes..(*index as usize + 1) * row_bytes]);
+                    }
+                };
+                if indices.len() >= PARALLEL_ROWS {
+                    let per = indices.len().div_ceil(ROW_THREADS);
+                    std::thread::scope(|scope| {
+                        for (part, out) in bytes.chunks_mut(per * row_bytes).enumerate() {
+                            scope.spawn(move || copy(part * per, out));
+                        }
+                    });
+                } else {
+                    copy(0, &mut bytes);
+                }
+                bytes
+            }
+        };
+        if bytes.len() != indices.len() * row_bytes
+            || bytes.chunks_exact(block).any(|block| u16::from_le_bytes([block[0], block[1]]) & 0x7c00 == 0x7c00)
+        {
+            return Err(error("non-finite Straydog embedding row batch"));
+        }
+        Ok(Some(TableRows { kind: tensor.kind as i32, row_bytes, width: width as usize, bytes }))
+    }
+
     /// Refuse a new generation if an authenticated file has changed.
     pub fn check_unchanged(&self) -> Result<(), String> {
-        for (file, expected) in self.files.iter().zip(&self.signatures) {
-            if signature(file).map_err(|exc| exc.to_string())? != *expected {
+        // (a file no release pins, bundle::LOCAL, which has no chunk hashes, is not watched: a file changed under a running server is the
+        // user's doing)
+        for ((file, expected), pieces) in self.files.iter().zip(&self.signatures).zip(&self.chunk_digests) {
+            if !pieces.is_empty() && signature(file).map_err(|exc| exc.to_string())? != *expected {
                 return Err(error("Straydog model changed after authentication"));
             }
         }

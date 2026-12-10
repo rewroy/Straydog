@@ -43,6 +43,15 @@ fn sign(signs: u8, j: usize) -> f32 {
 fn e8m0_half(x: u8) -> f32 {
     f32::from_bits(if x < 2 { 0x0020_0000 << x } else { u32::from(x - 1) << 23 })
 }
+/// ggml_ue4m3_to_fp32: 0 and 0x7F read as zero, the sign bit not read, the value halved.
+fn ue4m3(x: u8) -> f32 {
+    if x == 0 || x == 0x7F {
+        return 0.0;
+    }
+    let (exp, man) = (i32::from((x >> 3) & 0xF), f32::from(x & 0x7));
+    let raw = if exp == 0 { man * 2f32.powi(-9) } else { (1.0 + man / 8.0) * 2f32.powi(exp - 7) };
+    raw * 0.5
+}
 fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     if j < 4 {
         (q[j] & 63, q[j + 4] & 63)
@@ -91,6 +100,18 @@ fn ggml_dequantize(kind: u32, x: &[u8]) -> Vec<f32> {
             for j in 0..16 {
                 y[j] = d * f32::from(KVALUES_IQ4NL[usize::from(x[2 + j] & 0xf)]);
                 y[j + 16] = d * f32::from(KVALUES_IQ4NL[usize::from(x[2 + j] >> 4)]);
+            }
+        }
+        40 => {   // dequantize_row_nvfp4: d[4] (UE4M3), qs[32]
+            y.resize(64, 0.0);
+            for s in 0..4 {
+                let d = ue4m3(x[s]);
+                for j in 0..8 {
+                    let v0 = KVALUES_MXFP4[usize::from(x[4 + s * 8 + j] & 0x0F)];
+                    let v1 = KVALUES_MXFP4[usize::from(x[4 + s * 8 + j] >> 4)];
+                    y[s * 16 + j] = f32::from(v0) * d;
+                    y[s * 16 + j + 8] = f32::from(v1) * d;
+                }
             }
         }
         39 => {   // dequantize_row_mxfp4: e, qs[16]
@@ -432,7 +453,7 @@ fn generated_blocks_of_every_format_decode_as_ggml_defines_them() {
     let scales: &[(u32, &[usize])] = &[
         (1, &[0]), (2, &[0]), (6, &[0]), (8, &[0]), (20, &[0]), (39, &[]), (10, &[80, 82]), (11, &[108]),
         (12, &[0, 2]), (13, &[0, 2]), (14, &[208]), (16, &[0]), (17, &[0]), (18, &[0]), (19, &[0]), (21, &[0]),
-        (22, &[0]), (23, &[0]), (29, &[]), (42, &[0]), (0, &[]), (30, &[]),
+        (22, &[0]), (23, &[0]), (29, &[]), (42, &[0]), (0, &[]), (30, &[]), (40, &[]),
     ];
     for &(kind, halves) in scales {
         let (_, size) = formats::block(kind).unwrap();
@@ -465,6 +486,15 @@ fn every_scale_exponent_of_mxfp4_decodes_as_ggml_defines_it() {
     for e in 0..=255u8 {
         let block: Vec<u8> = std::iter::once(e).chain(codes.iter().copied()).collect();
         assert_eq!(bits(&decoded(39, &block)), bits(&ported(39, &block)), "e = {e}");
+    }
+}
+
+#[test]
+fn every_scale_byte_of_nvfp4_decodes_as_ggml_defines_it() {
+    let codes: Vec<u8> = (0..32).map(|i| (i * 37) as u8).collect();
+    for x in 0..=255u8 {
+        let block: Vec<u8> = [x, x.wrapping_add(1), x.wrapping_add(64), x ^ 0x80].into_iter().chain(codes.iter().copied()).collect();
+        assert_eq!(bits(&decoded(40, &block)), bits(&ported(40, &block)), "x = {x}");
     }
 }
 

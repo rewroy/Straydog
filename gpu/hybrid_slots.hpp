@@ -51,7 +51,7 @@ constexpr size_t hybrid_published_slot = 1, hybrid_awaited_slot = 2, hybrid_awai
 constexpr size_t hybrid_await_late_slot = 4;
 // Device::flags[4]: a failed await stays latched until checked recovery; the existing device initialization clears it.
 constexpr size_t hybrid_await_device_failed = 4;
-// Device::flags[16 + row]: the blocks of a row that hybrid_router has counted in (zero between launches, from create_hybrid_moe on).
+// Device::flags[16 + row]: the blocks of a row that hybrid_router has counted in, and +hybrid_rows across rows (zero between launches, from create_hybrid_moe on).
 constexpr size_t hybrid_router_counters = 16;
 
 size_t expert_slot_bytes(const ResidentMoe& plan) {
@@ -141,7 +141,11 @@ void* create_hybrid_moe(Device& d, void* const* pointers, const int* kinds, cons
     void* table = nullptr; check(hipMalloc(&table, bytes));
     try {
         upload(d, table, groups.data(), bytes);
+#if !defined(__HIPCC__)
+        check(hipMemsetAsync(d.flags + hybrid_router_counters, 0, (hybrid_rows + 1) * sizeof(unsigned), d.stream));
+#else
         check(hipMemsetAsync(d.flags + hybrid_router_counters, 0, hybrid_rows * sizeof(unsigned), d.stream));
+#endif
         check(hipStreamSynchronize(d.stream));
     } catch (...) { cleanup(hipFree(table)); throw; }
     d.allocations.emplace(table, bytes); d.used += bytes; plan->table = table;

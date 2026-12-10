@@ -454,8 +454,9 @@ inline void resident_gate_up_q8_launch(Device& d, const ResidentMoe& plan, const
     const Matrix &gate = plan.weights[0];
     const int kind = gate.kind;
     const int level = expert_q8_level();
-    // Two lanes a matrix row: a wave's load of a field is two runs of 16 rows side by side, whole cache lines still.
-    constexpr int lanes = 2;
+    // Two lanes a matrix row for IQ SoA (two runs of 16 rows side by side); 8 lanes for K-quant native rows so a warp spans only 4 rows.
+    const int lanes = expert_kq8_kind(kind) ? 8 : 2;
+    const uint32_t share = expert_kq8_kind(kind) ? (expert_kq8_share() ? 1u : 0u) : (level == 1 ? 1u : 0u);
     static bool told[64] = {};
     if (!told[kind & 63]) {
         told[kind & 63] = true;
@@ -465,7 +466,7 @@ inline void resident_gate_up_q8_launch(Device& d, const ResidentMoe& plan, const
     uint8_t* scratch = d.expert_q8_scratch;
     const uint32_t waves = uint32_t((gate.rows * lanes + 31) / 32);
     resident_gate_up_q8_plan<M><<<dim3(1, unsigned(tokens)), 256, 0, d.stream>>>(groups, selected, geometry, input, input_stride, scratch, uint32_t(tokens),
-                                                                             level == 1 ? 1u : 0u, uint32_t(gate.cols));
+                                                                             share, uint32_t(gate.cols));
     // (Blocks of 256 threads: one copies some 14 to 22 KB of tables before its rows, and an SM loads about 10 GB/s whatever the source, so
     // larger blocks copy less, but each takes longer to end and they came out slower: RTX 3090, 40 routes, 71 us at 256 threads, 87 at 512.)
     const int block = 256;
@@ -482,3 +483,526 @@ inline void resident_gate_up_q8_launch(Device& d, const ResidentMoe& plan, const
     #undef SD_EXPERT_KQ8
     check(hipGetLastError());
 }
+
+#if !defined(__HIPCC__)
+// ---- CUDA K-quant routed + shared gate+up+SiLU: zero-SMEM, 128B-coalesced lanes=16 ----
+// Uses d.expert_q8_scratch directly from L1 cache (2.56-10.24 KiB input rows): zero SMEM, zero __syncthreads(),
+// 4 consecutive lanes read one contiguous 128B cache line per super-block with 4-way L1 broadcast of header/qh, zero stack spill.
+
+template<class M>
+__device__ __forceinline__ const uint8_t* expert_kq8_source(const MoeGroup* groups, const int32_t* selected, const ExpertGemv& plan,
+                                                            uint32_t row, uint32_t route, uint32_t role, bool allow_staged) {
+    constexpr uint32_t K = uint32_t(M::top_k);
+    const uint32_t expert = uint32_t(selected[row * K + route]);
+    const uint8_t* data = role == 0 ? groups[expert].weights[0].data : groups[expert].weights[1].data;
+    if (data) return plan.only == 2 ? nullptr : data;
+    if (!allow_staged || plan.only == 1 || !plan.assist || !plan.stage || !plan.assign) return nullptr;
+    const int32_t slot = plan.assign[row * K + route];
+    if (slot < 0) return nullptr;
+    const uint64_t within = role > 0 ? plan.bytes[0] : 0ull;
+    return plan.stage + uint64_t(slot) * plan.slot_bytes + within;
+}
+
+template<class M>
+__global__ void __launch_bounds__(256) resident_kq8_plan(const MoeGroup* groups, const int32_t* selected, ExpertGemv plan,
+                                                         const float* input, size_t input_stride, uint8_t* scratch,
+                                                         uint32_t rows, uint32_t share, uint32_t cols, uint32_t allow_staged) {
+    SD_KERNEL_ACQUIRE;
+    const uint32_t row = blockIdx.y, lane = threadIdx.x;
+    if (lane < cols / 32) {
+        const uint32_t each = uint32_t(expert_q8_row_words(cols));
+        uint32_t* rows_base = reinterpret_cast<uint32_t*>(scratch + expert_q8_rows_at);
+        uint32_t* to = rows_base + row * each;
+        float* sums = reinterpret_cast<float*>(rows_base + expert_q8_sums_words()) + row * (cols / 32);
+        gemv_q8_group(input + size_t(row) * input_stride + lane * 32, to + lane * 8, reinterpret_cast<float*>(to + cols / 4) + lane, sums + lane);
+    }
+    constexpr uint32_t K = uint32_t(M::top_k);
+    if (lane >= K) return;
+    const uint32_t route = lane, pair = row * K + route;
+    uint32_t* entry = reinterpret_cast<uint32_t*>(scratch + expert_q8_entries_at) + pair * expert_q8_entry_words;
+    const int32_t expert = selected[pair];
+    const bool staged = allow_staged != 0;
+    const uint8_t* gate = expert_kq8_source<M>(groups, selected, plan, row, route, 0, staged);
+    const uint8_t* up = expert_kq8_source<M>(groups, selected, plan, row, route, 1, staged);
+    if (!gate || !up) { entry[0] = 0; return; }
+    uint32_t earlier = 0, count = 1;
+    entry[1] = pair;
+    if (share) {
+        for (uint32_t other = 0; other < rows; ++other) {
+            if (other == row) continue;
+            for (uint32_t r = 0; r < K; ++r) {
+                if (selected[other * K + r] != expert) continue;
+                if (expert_kq8_source<M>(groups, selected, plan, other, r, 0, staged) != gate) continue;
+                if (other < row) ++earlier;
+                else if (count < expert_q8_share) entry[1 + count++] = other * K + r;
+            }
+        }
+    }
+    entry[5] = 0;
+    *reinterpret_cast<const uint8_t**>(entry + 6) = gate;
+    *reinterpret_cast<const uint8_t**>(entry + 8) = up;
+    entry[0] = (earlier % expert_q8_share) ? 0u : count;
+}
+
+// One 64-value pair of Q4_K (12) against V L1-cached INT8 rows (4 consecutive lanes share one 144B super-block).
+template<int V>
+__device__ __forceinline__ void expert_kq8_q4k_pair(const uint8_t* __restrict__ row_ptr, uint32_t unit,
+                                                    const uint32_t* const (&xq_ptrs)[4],
+                                                    const float* const (&xd_ptrs)[4],
+                                                    const float* const (&xs_ptrs)[4],
+                                                    float (&sums)[4]) {
+    const uint8_t* blk = row_ptr + size_t(unit >> 2) * 144u;
+    const uint32_t pair = unit & 3u;
+    const uint4 header = *reinterpret_cast<const uint4*>(blk);
+    const uint4* packed = reinterpret_cast<const uint4*>(blk + 16u + 32u * pair);
+    const uint4 q0 = packed[0], q1 = packed[1];
+    uint32_t scales, mins;
+    gemv_pair_scale_min(int(pair), header.y, header.z, header.w, scales, mins);
+    const float d = gemv_half(header.x), dmin = gemv_half(header.x >> 16);
+    const float sc0 = float(scales & 255u), sc1 = float(scales >> 8);
+    const float mn0 = float(mins & 255u), mn1 = float(mins >> 8);
+    const uint32_t c00 = q0.x & 0x0F0F0F0Fu, c01 = q0.y & 0x0F0F0F0Fu, c02 = q0.z & 0x0F0F0F0Fu, c03 = q0.w & 0x0F0F0F0Fu;
+    const uint32_t c04 = q1.x & 0x0F0F0F0Fu, c05 = q1.y & 0x0F0F0F0Fu, c06 = q1.z & 0x0F0F0F0Fu, c07 = q1.w & 0x0F0F0F0Fu;
+    int s0[V];
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        const uint4* x4 = reinterpret_cast<const uint4*>(xq_ptrs[v] + unit * 16u);
+        const uint4 xa = x4[0], xb = x4[1];
+        int a = gemv_dot_u8s8(c00, xa.x, 0);
+        a = gemv_dot_u8s8(c01, xa.y, a);
+        a = gemv_dot_u8s8(c02, xa.z, a);
+        a = gemv_dot_u8s8(c03, xa.w, a);
+        a = gemv_dot_u8s8(c04, xb.x, a);
+        a = gemv_dot_u8s8(c05, xb.y, a);
+        a = gemv_dot_u8s8(c06, xb.z, a);
+        s0[v] = gemv_dot_u8s8(c07, xb.w, a);
+    }
+    const uint32_t c10 = (q0.x >> 4) & 0x0F0F0F0Fu, c11 = (q0.y >> 4) & 0x0F0F0F0Fu, c12 = (q0.z >> 4) & 0x0F0F0F0Fu, c13 = (q0.w >> 4) & 0x0F0F0F0Fu;
+    const uint32_t c14 = (q1.x >> 4) & 0x0F0F0F0Fu, c15 = (q1.y >> 4) & 0x0F0F0F0Fu, c16 = (q1.z >> 4) & 0x0F0F0F0Fu, c17 = (q1.w >> 4) & 0x0F0F0F0Fu;
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        const uint4* x4 = reinterpret_cast<const uint4*>(xq_ptrs[v] + unit * 16u + 8u);
+        const uint4 xc = x4[0], xdw = x4[1];
+        int s1 = gemv_dot_u8s8(c10, xc.x, 0);
+        s1 = gemv_dot_u8s8(c11, xc.y, s1);
+        s1 = gemv_dot_u8s8(c12, xc.z, s1);
+        s1 = gemv_dot_u8s8(c13, xc.w, s1);
+        s1 = gemv_dot_u8s8(c14, xdw.x, s1);
+        s1 = gemv_dot_u8s8(c15, xdw.y, s1);
+        s1 = gemv_dot_u8s8(c16, xdw.z, s1);
+        s1 = gemv_dot_u8s8(c17, xdw.w, s1);
+        const float* xd = xd_ptrs[v] + unit * 2u;
+        const float* xs = xs_ptrs[v] + unit * 2u;
+        sums[v] += d * (sc0 * xd[0] * float(s0[v]) + sc1 * xd[1] * float(s1))
+                 - dmin * (mn0 * xs[0] + mn1 * xs[1]);
+    }
+}
+
+// One 64-value pair of Q5_K (13) against V L1-cached INT8 rows (4 consecutive lanes share header+qh in L1 and read 128B contiguous qs).
+template<int V>
+__device__ __forceinline__ void expert_kq8_q5k_pair(const uint8_t* __restrict__ row_ptr, uint32_t unit,
+                                                    const uint32_t* const (&xq_ptrs)[4],
+                                                    const float* const (&xd_ptrs)[4],
+                                                    const float* const (&xs_ptrs)[4],
+                                                    float (&sums)[4]) {
+    const uint8_t* blk = row_ptr + size_t(unit >> 2) * 176u;
+    const uint32_t pair = unit & 3u;
+    const uint4 header = *reinterpret_cast<const uint4*>(blk);
+    const uint4 h0 = reinterpret_cast<const uint4*>(blk + 16u)[0];
+    const uint4 h1 = reinterpret_cast<const uint4*>(blk + 16u)[1];
+    const uint4* packed = reinterpret_cast<const uint4*>(blk + 48u + 32u * pair);
+    const uint4 q0 = packed[0], q1 = packed[1];
+    uint32_t scales, mins;
+    gemv_pair_scale_min(int(pair), header.y, header.z, header.w, scales, mins);
+    const float d = gemv_half(header.x), dmin = gemv_half(header.x >> 16);
+    const float sc0 = float(scales & 255u), sc1 = float(scales >> 8);
+    const float mn0 = float(mins & 255u), mn1 = float(mins >> 8);
+    const unsigned sh0 = 2u * pair, sh1 = 2u * pair + 1u;
+    const uint32_t c00 = (q0.x & 0x0F0F0F0Fu) | (((h0.x >> sh0) & 0x01010101u) << 4);
+    const uint32_t c01 = (q0.y & 0x0F0F0F0Fu) | (((h0.y >> sh0) & 0x01010101u) << 4);
+    const uint32_t c02 = (q0.z & 0x0F0F0F0Fu) | (((h0.z >> sh0) & 0x01010101u) << 4);
+    const uint32_t c03 = (q0.w & 0x0F0F0F0Fu) | (((h0.w >> sh0) & 0x01010101u) << 4);
+    const uint32_t c04 = (q1.x & 0x0F0F0F0Fu) | (((h1.x >> sh0) & 0x01010101u) << 4);
+    const uint32_t c05 = (q1.y & 0x0F0F0F0Fu) | (((h1.y >> sh0) & 0x01010101u) << 4);
+    const uint32_t c06 = (q1.z & 0x0F0F0F0Fu) | (((h1.z >> sh0) & 0x01010101u) << 4);
+    const uint32_t c07 = (q1.w & 0x0F0F0F0Fu) | (((h1.w >> sh0) & 0x01010101u) << 4);
+    int s0[V];
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        const uint4* x4 = reinterpret_cast<const uint4*>(xq_ptrs[v] + unit * 16u);
+        const uint4 xa = x4[0], xb = x4[1];
+        int a = gemv_dot_u8s8(c00, xa.x, 0);
+        a = gemv_dot_u8s8(c01, xa.y, a);
+        a = gemv_dot_u8s8(c02, xa.z, a);
+        a = gemv_dot_u8s8(c03, xa.w, a);
+        a = gemv_dot_u8s8(c04, xb.x, a);
+        a = gemv_dot_u8s8(c05, xb.y, a);
+        a = gemv_dot_u8s8(c06, xb.z, a);
+        s0[v] = gemv_dot_u8s8(c07, xb.w, a);
+    }
+    const uint32_t c10 = ((q0.x >> 4) & 0x0F0F0F0Fu) | (((h0.x >> sh1) & 0x01010101u) << 4);
+    const uint32_t c11 = ((q0.y >> 4) & 0x0F0F0F0Fu) | (((h0.y >> sh1) & 0x01010101u) << 4);
+    const uint32_t c12 = ((q0.z >> 4) & 0x0F0F0F0Fu) | (((h0.z >> sh1) & 0x01010101u) << 4);
+    const uint32_t c13 = ((q0.w >> 4) & 0x0F0F0F0Fu) | (((h0.w >> sh1) & 0x01010101u) << 4);
+    const uint32_t c14 = ((q1.x >> 4) & 0x0F0F0F0Fu) | (((h1.x >> sh1) & 0x01010101u) << 4);
+    const uint32_t c15 = ((q1.y >> 4) & 0x0F0F0F0Fu) | (((h1.y >> sh1) & 0x01010101u) << 4);
+    const uint32_t c16 = ((q1.z >> 4) & 0x0F0F0F0Fu) | (((h1.z >> sh1) & 0x01010101u) << 4);
+    const uint32_t c17 = ((q1.w >> 4) & 0x0F0F0F0Fu) | (((h1.w >> sh1) & 0x01010101u) << 4);
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        const uint4* x4 = reinterpret_cast<const uint4*>(xq_ptrs[v] + unit * 16u + 8u);
+        const uint4 xc = x4[0], xdw = x4[1];
+        int s1 = gemv_dot_u8s8(c10, xc.x, 0);
+        s1 = gemv_dot_u8s8(c11, xc.y, s1);
+        s1 = gemv_dot_u8s8(c12, xc.z, s1);
+        s1 = gemv_dot_u8s8(c13, xc.w, s1);
+        s1 = gemv_dot_u8s8(c14, xdw.x, s1);
+        s1 = gemv_dot_u8s8(c15, xdw.y, s1);
+        s1 = gemv_dot_u8s8(c16, xdw.z, s1);
+        s1 = gemv_dot_u8s8(c17, xdw.w, s1);
+        const float* xd = xd_ptrs[v] + unit * 2u;
+        const float* xs = xs_ptrs[v] + unit * 2u;
+        sums[v] += d * (sc0 * xd[0] * float(s0[v]) + sc1 * xd[1] * float(s1))
+                 - dmin * (mn0 * xs[0] + mn1 * xs[1]);
+    }
+}
+
+// One 64-value quarter of a 210-byte Q6_K super-block (unit = b*4 + half*2 + qtr):
+// qtr=0 evaluates k=0,2 (low[0..7]), qtr=1 evaluates k=1,3 (low[8..15]). 4 consecutive lanes read 128B contiguous ql with zero stack spill.
+template<int V>
+__device__ __forceinline__ void expert_kq8_q6k_quarter(const uint8_t* __restrict__ row_ptr, uint32_t unit,
+                                                       const uint32_t* const (&xq_ptrs)[4],
+                                                       const float* const (&xd_ptrs)[4],
+                                                       float (&sums)[4]) {
+    const uint32_t b = unit >> 2, half = (unit >> 1) & 1u, qtr = unit & 1u;
+    const uint8_t* blk = row_ptr + size_t(b) * 210u;
+    const uintptr_t address = reinterpret_cast<uintptr_t>(blk);
+    const uint32_t* base = reinterpret_cast<const uint32_t*>(address & ~uintptr_t(3));
+    const uint32_t shift = uint32_t(address & 3);
+    uint32_t lo[8], high[8];
+    {
+        const uint32_t lo_off = 16u * half + 8u * qtr;
+        uint32_t prev = base[lo_off];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t next = (shift || i < 7) ? base[lo_off + i + 1] : 0u;
+            lo[i] = gemv_realign(prev, next, shift);
+            prev = next;
+        }
+    }
+    {
+        const uint32_t hi_off = 32u + 8u * half;
+        uint32_t prev = base[hi_off];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t next = (shift || i < 7) ? base[hi_off + i + 1] : 0u;
+            high[i] = gemv_realign(prev, next, shift);
+            prev = next;
+        }
+    }
+    const uint32_t w0 = base[48u + 2u * half], w1 = base[49u + 2u * half];
+    const uint32_t w2 = shift ? base[50u + 2u * half] : 0u;
+    const uint32_t sc0_w = gemv_realign(w0, w1, shift), sc1_w = gemv_realign(w1, w2, shift);
+    const float d = gemv_half(*reinterpret_cast<const uint16_t*>(blk + 208u));
+    const uint32_t g0 = b * 8u + half * 4u + qtr;
+    const uint32_t g2 = g0 + 2u;
+    const unsigned hsh0 = 2u * qtr, hsh2 = 4u + 2u * qtr;
+    const int sc0_lo = int(int8_t(uint8_t(sc0_w >> (16u * qtr))));
+    const int sc0_hi = int(int8_t(uint8_t(sc0_w >> (16u * qtr + 8u))));
+    const int sc2_lo = int(int8_t(uint8_t(sc1_w >> (16u * qtr))));
+    const int sc2_hi = int(int8_t(uint8_t(sc1_w >> (16u * qtr + 8u))));
+    float res[V];
+    {
+        uint32_t q[8];
+        #pragma unroll
+        for (int m = 0; m < 8; ++m)
+            q[m] = gemv_q6_signed((lo[m] & 0x0F0F0F0Fu) | (((high[m] >> hsh0) & 0x03030303u) << 4));
+        #pragma unroll
+        for (int v = 0; v < V; ++v) {
+            const uint4* x4 = reinterpret_cast<const uint4*>(xq_ptrs[v] + g0 * 8u);
+            const uint4 xa = x4[0], xb = x4[1];
+            int l = gemv_dot_s8s8(q[0], xa.x, 0);
+            l = gemv_dot_s8s8(q[1], xa.y, l);
+            l = gemv_dot_s8s8(q[2], xa.z, l);
+            l = gemv_dot_s8s8(q[3], xa.w, l);
+            int h = gemv_dot_s8s8(q[4], xb.x, 0);
+            h = gemv_dot_s8s8(q[5], xb.y, h);
+            h = gemv_dot_s8s8(q[6], xb.z, h);
+            h = gemv_dot_s8s8(q[7], xb.w, h);
+            res[v] = xd_ptrs[v][g0] * float(sc0_lo * l + sc0_hi * h);
+        }
+    }
+    {
+        uint32_t q[8];
+        #pragma unroll
+        for (int m = 0; m < 8; ++m)
+            q[m] = gemv_q6_signed(((lo[m] >> 4) & 0x0F0F0F0Fu) | (((high[m] >> hsh2) & 0x03030303u) << 4));
+        #pragma unroll
+        for (int v = 0; v < V; ++v) {
+            const uint4* x4 = reinterpret_cast<const uint4*>(xq_ptrs[v] + g2 * 8u);
+            const uint4 xa = x4[0], xb = x4[1];
+            int l = gemv_dot_s8s8(q[0], xa.x, 0);
+            l = gemv_dot_s8s8(q[1], xa.y, l);
+            l = gemv_dot_s8s8(q[2], xa.z, l);
+            l = gemv_dot_s8s8(q[3], xa.w, l);
+            int h = gemv_dot_s8s8(q[4], xb.x, 0);
+            h = gemv_dot_s8s8(q[5], xb.y, h);
+            h = gemv_dot_s8s8(q[6], xb.z, h);
+            h = gemv_dot_s8s8(q[7], xb.w, h);
+            sums[v] += d * fmaf(xd_ptrs[v][g2], float(sc2_lo * l + sc2_hi * h), res[v]);
+        }
+    }
+}
+
+// One 34-byte Q8_0 block (32 values) against V L1-cached INT8 rows, strictly in-bounds tail load.
+template<int V>
+__device__ __forceinline__ void expert_kq8_q80_unit(const uint8_t* __restrict__ row_ptr, uint32_t grp,
+                                                    const uint32_t* const (&xq_ptrs)[4],
+                                                    const float* const (&xd_ptrs)[4],
+                                                    float (&sums)[4]) {
+    const uint8_t* blk = row_ptr + size_t(grp) * 34u;
+    const float d = gemv_half(*reinterpret_cast<const uint16_t*>(blk));
+    const uintptr_t address = reinterpret_cast<uintptr_t>(blk + 2u);
+    const uint32_t* base = reinterpret_cast<const uint32_t*>(address & ~uintptr_t(3));
+    const bool odd = (address & 2u) != 0;
+    uint32_t q[8];
+    if (!odd) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) q[i] = base[i];
+    } else {
+        uint32_t prev = base[0];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t next = base[i + 1];
+            q[i] = gemv_realign(prev, next, 2);
+            prev = next;
+        }
+    }
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        const uint4* x4 = reinterpret_cast<const uint4*>(xq_ptrs[v] + grp * 8u);
+        const uint4 xa = x4[0], xb = x4[1];
+        int s = gemv_dot_s8s8(q[0], xa.x, 0);
+        s = gemv_dot_s8s8(q[1], xa.y, s);
+        s = gemv_dot_s8s8(q[2], xa.z, s);
+        s = gemv_dot_s8s8(q[3], xa.w, s);
+        s = gemv_dot_s8s8(q[4], xb.x, s);
+        s = gemv_dot_s8s8(q[5], xb.y, s);
+        s = gemv_dot_s8s8(q[6], xb.z, s);
+        s = gemv_dot_s8s8(q[7], xb.w, s);
+        sums[v] = fmaf(d * xd_ptrs[v][grp], float(s), sums[v]);
+    }
+}
+
+template<int kind, int V, uint32_t LANES>
+__device__ __forceinline__ void expert_kq8_eval_units(const uint8_t* __restrict__ row_ptr, uint32_t sub, uint32_t cols,
+                                                      const uint32_t* const (&xq_ptrs)[4],
+                                                      const float* const (&xd_ptrs)[4],
+                                                      const float* const (&xs_ptrs)[4],
+                                                      bool is_q80, float (&sums)[4]) {
+    if (is_q80) {
+        const uint32_t n_groups = cols / 32u;
+        #pragma unroll 1
+        for (uint32_t g = sub; g < n_groups; g += LANES)
+            expert_kq8_q80_unit<V>(row_ptr, g, xq_ptrs, xd_ptrs, sums);
+        return;
+    }
+    const uint32_t n_units = cols / 64u;
+    #pragma unroll 1
+    for (uint32_t u = sub; u < n_units; u += LANES) {
+        if constexpr (kind == 12) expert_kq8_q4k_pair<V>(row_ptr, u, xq_ptrs, xd_ptrs, xs_ptrs, sums);
+        else if constexpr (kind == 13) expert_kq8_q5k_pair<V>(row_ptr, u, xq_ptrs, xd_ptrs, xs_ptrs, sums);
+        else expert_kq8_q6k_quarter<V>(row_ptr, u, xq_ptrs, xd_ptrs, sums);
+    }
+}
+
+// Fused K-quant routed + shared gate + up + SiLU(gate)*up on INT8 activations (zero SMEM, zero __syncthreads()).
+// Block = 256 threads (8 warps); each warp handles 1 output row (lanes 0..15 gate, lanes 16..31 up),
+// 8 output rows/block -> grid.x = F / 8 (64 blocks/expert on Qwen4). 4 consecutive lanes hit one 128B cache line.
+template<class M, int kind>
+__global__ void __launch_bounds__(256) resident_gate_up_kq8_fused(const uint8_t* __restrict__ scratch, float* __restrict__ product,
+                                                                  size_t output_stride, uint32_t tokens, uint32_t routed_row_bytes,
+                                                                  const uint8_t* __restrict__ sh_gate, const uint8_t* __restrict__ sh_up,
+                                                                  uint32_t sh_row_bytes, uint32_t sh_is_q8) {
+    SD_KERNEL_ACQUIRE;
+    static_assert(expert_kq8_kind(kind));
+    constexpr uint32_t K = uint32_t(M::top_k), F = uint32_t(M::ffn), H = uint32_t(M::hidden);
+    static_assert(H % 256 == 0);
+    const uint32_t routed_y = tokens * K;
+    const bool is_shared = blockIdx.y >= routed_y;
+    uint32_t count = 0, base_v = 0;
+    uint32_t users[4] = {}, user_rows[4] = {};
+    const uint8_t *gate_ptr = nullptr, *up_ptr = nullptr;
+    if (!is_shared) {
+        const uint32_t* entry = reinterpret_cast<const uint32_t*>(scratch + expert_q8_entries_at) + blockIdx.y * expert_q8_entry_words;
+        count = entry[0];
+        if (!count) return;
+        users[0] = entry[1]; users[1] = entry[2]; users[2] = entry[3]; users[3] = entry[4];
+        user_rows[0] = users[0] / K; user_rows[1] = users[1] / K; user_rows[2] = users[2] / K; user_rows[3] = users[3] / K;
+        gate_ptr = *reinterpret_cast<const uint8_t* const*>(entry + 6);
+        up_ptr = *reinterpret_cast<const uint8_t* const*>(entry + 8);
+    } else {
+        base_v = (blockIdx.y - routed_y) * expert_q8_share;
+        if (base_v >= tokens) return;
+        count = min(uint32_t(expert_q8_share), tokens - base_v);
+        user_rows[0] = base_v; user_rows[1] = base_v + 1u; user_rows[2] = base_v + 2u; user_rows[3] = base_v + 3u;
+        gate_ptr = sh_gate;
+        up_ptr = sh_up;
+    }
+
+    const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const uint32_t matrix_row = blockIdx.x * 8u + wave;
+    if (matrix_row >= F) return;
+    const bool is_up = lane >= 16u;
+    const uint32_t sub = lane & 15u;
+
+    constexpr uint32_t each = uint32_t(expert_q8_row_words(H)), n_groups = H / 32u;
+    const uint32_t* rows_base = reinterpret_cast<const uint32_t*>(scratch + expert_q8_rows_at);
+    const float* sums_base = reinterpret_cast<const float*>(rows_base + expert_q8_sums_words());
+    const uint32_t* xq_ptrs[4];
+    const float* xd_ptrs[4];
+    const float* xs_ptrs[4];
+    #pragma unroll
+    for (int v = 0; v < 4; ++v) {
+        const uint32_t ur = user_rows[v];
+        xq_ptrs[v] = rows_base + size_t(ur) * each;
+        xd_ptrs[v] = reinterpret_cast<const float*>(xq_ptrs[v] + H / 4u);
+        xs_ptrs[v] = sums_base + size_t(ur) * n_groups;
+    }
+
+    const uint32_t row_bytes = is_shared ? sh_row_bytes : routed_row_bytes;
+    const uint8_t* row_ptr = (is_up ? up_ptr : gate_ptr) + size_t(matrix_row) * row_bytes;
+    const bool is_q80 = is_shared && (sh_is_q8 != 0);
+    float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    switch (count) {
+        case 1: expert_kq8_eval_units<kind, 1, 16u>(row_ptr, sub, H, xq_ptrs, xd_ptrs, xs_ptrs, is_q80, sums); break;
+        case 2: expert_kq8_eval_units<kind, 2, 16u>(row_ptr, sub, H, xq_ptrs, xd_ptrs, xs_ptrs, is_q80, sums); break;
+        case 3: expert_kq8_eval_units<kind, 3, 16u>(row_ptr, sub, H, xq_ptrs, xd_ptrs, xs_ptrs, is_q80, sums); break;
+        default: expert_kq8_eval_units<kind, 4, 16u>(row_ptr, sub, H, xq_ptrs, xd_ptrs, xs_ptrs, is_q80, sums); break;
+    }
+
+    #pragma unroll
+    for (uint32_t v = 0; v < expert_q8_share; ++v) {
+        if (v >= count) break;
+        float val = sums[v];
+        val += __shfl_xor(val, 8, 32);
+        val += __shfl_xor(val, 4, 32);
+        val += __shfl_xor(val, 2, 32);
+        val += __shfl_xor(val, 1, 32);
+        const float up_val = __shfl_xor(val, 16, 32);
+        if (!is_up && sub == 0u) {
+            const float prod = val * hc_sigmoid(val) * up_val;
+            if (!is_shared) {
+                const uint32_t p = users[v];
+                product[size_t(p / K) * output_stride + size_t(p % K) * F + matrix_row] = prod;
+            } else {
+                product[size_t(base_v + v) * output_stride + size_t(K) * F + matrix_row] = prod;
+            }
+        }
+    }
+}
+
+inline bool expert_kq8_matrix_aligned(const Matrix& m) {
+    const size_t align = (m.kind == 14) ? 4u : 16u;
+    const size_t row_align = (m.kind == 14) ? 2u : 16u;
+    return (!m.data || reinterpret_cast<uintptr_t>(m.data) % align == 0) && (m.row_bytes % row_align == 0);
+}
+
+template<class M>
+bool resident_expert_kq8_fused_takes(const Device& d, const ResidentMoe& plan, const float* input, size_t tokens,
+                                     size_t input_stride, bool shared_done, const uint8_t* assist_stage, uint64_t assist_slot_bytes,
+                                     unsigned only) {
+    constexpr size_t F = M::ffn, H = M::hidden;
+    if (!d.expert_q8_scratch || !tokens || tokens > expert_q8_rows_most) return false;
+    if (shared_done || !expert_q8_level()) return false;
+    if constexpr (H % 256 != 0) return false;
+    const size_t eff_in_stride = input_stride ? input_stride : H;
+    if (reinterpret_cast<uintptr_t>(input) % 16 != 0 || (eff_in_stride * 4) % 16 != 0) return false;
+
+    const size_t assist = plan.mapped[0] ? hybrid_level(d, plan) : 0;
+    const bool allow_staged = assist_stage != nullptr && assist_slot_bytes > 0;
+    if (plan.mapped[0] && assist > 0 && only != 1 && !allow_staged) return false;
+    if (only == 2 && !allow_staged) return false;
+
+    const size_t shared = plan.experts * 3;
+    const bool with_shared = plan.shared && only != 2;
+
+    const Matrix &gate = plan.weights[0], &up = plan.weights[1];
+    const int kind = gate.kind;
+    if (!expert_kq8_kind(kind) || up.kind != kind || gate.rows != F || up.rows != F || gate.cols != H || up.cols != H) return false;
+    if (H / 32 > 256 || H > expert_q8_scratch_cols || !expert_kq8_matrix_aligned(gate) || !expert_kq8_matrix_aligned(up)) return false;
+    if (allow_staged && only != 1) {
+        const size_t align = (kind == 14) ? 4u : 16u;
+        if (reinterpret_cast<uintptr_t>(assist_stage) % align != 0 || assist_slot_bytes % align != 0 ||
+            plan.host_bytes[0] % align != 0 || plan.host_bytes[1] % align != 0)
+            return false;
+    }
+    if (with_shared) {
+        const Matrix &sg = plan.weights[shared], &su = plan.weights[shared + 1];
+        if (!sg.data || !su.data || sg.rows != F || su.rows != F || sg.cols != H || su.cols != H) return false;
+        if ((sg.kind != 8 && sg.kind != kind) || su.kind != sg.kind) return false;
+        if (sg.kind != 8 && (!expert_kq8_matrix_aligned(sg) || !expert_kq8_matrix_aligned(su))) return false;
+        if (sg.kind == 8 && (reinterpret_cast<uintptr_t>(sg.data) % 4 != 0 || reinterpret_cast<uintptr_t>(su.data) % 4 != 0)) return false;
+    }
+    if (plan.hybrid) {
+        const size_t align = (kind == 14) ? 4u : 16u;
+        if (plan.host_bytes[0] % align != 0 || plan.host_bytes[1] % align != 0) return false;
+        if (d.slots.bytes && d.slots.bytes % align != 0) return false;
+    }
+    for (size_t e = 0; e < plan.experts; ++e) {
+        const Matrix &g = plan.weights[e * 3], &u = plan.weights[e * 3 + 1];
+        if (!g.data) continue;
+        if (!expert_kq8_matrix_aligned(g)) return false;
+        if (!plan.hybrid && (!u.data || !expert_kq8_matrix_aligned(u))) return false;
+        if (u.data && !expert_kq8_matrix_aligned(u)) return false;
+    }
+    return true;
+}
+
+template<class M>
+bool resident_expert_kq8_fused_launch(Device& d, const ResidentMoe& plan, const MoeGroup* groups, const int32_t* selected,
+                                      const float* input, float* output, size_t tokens, size_t input_stride,
+                                      size_t output_stride, bool shared_done, const uint8_t* assist_stage,
+                                      uint64_t assist_slot_bytes, const int32_t* assist_assign, unsigned only) {
+    if (!resident_expert_kq8_fused_takes<M>(d, plan, input, tokens, input_stride, shared_done, assist_stage, assist_slot_bytes, only))
+        return false;
+    constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
+    const size_t eff_in_stride = input_stride ? input_stride : H;
+    const size_t eff_out_stride = output_stride ? output_stride : (K + 1) * F;
+    const size_t shared = plan.experts * 3;
+    const bool with_shared = plan.shared && only != 2;
+    const uint32_t shared_slices = with_shared ? uint32_t((tokens + expert_q8_share - 1) / expert_q8_share) : 0u;
+    const uint32_t share = expert_kq8_share() ? 1u : 0u;
+    const bool allow_staged = assist_stage != nullptr && assist_slot_bytes > 0;
+    uint8_t* scratch = d.expert_q8_scratch;
+
+    ExpertGemv geometry{};
+    for (size_t role = 0; role < 3; ++role) { geometry.mapped[role] = plan.mapped[role]; geometry.bytes[role] = plan.host_bytes[role]; }
+    geometry.assist = plan.mapped[0] ? hybrid_level(d, plan) : 0;
+    geometry.stage = assist_stage; geometry.slot_bytes = assist_slot_bytes; geometry.assign = assist_assign; geometry.only = only;
+
+    resident_kq8_plan<M><<<dim3(1, unsigned(tokens)), 256, 0, d.stream>>>(
+        groups, selected, geometry, input, eff_in_stride, scratch, uint32_t(tokens), share, uint32_t(H), allow_staged ? 1u : 0u);
+
+    const Matrix& gate = plan.weights[0];
+    const int kind = gate.kind;
+    static bool told_gu[64] = {};
+    if (!told_gu[kind & 63]) {
+        told_gu[kind & 63] = true;
+        std::fprintf(stderr, "Straydog expert Q8: fused K-quant gate+up+SiLU of kind %d (lanes=16, share=%u, %zu rows at first)\n",
+                     kind, share, tokens);
+    }
+    const uint8_t* sh_g = with_shared ? plan.weights[shared].data : nullptr;
+    const uint8_t* sh_u = with_shared ? plan.weights[shared + 1].data : nullptr;
+    const uint32_t sh_rb = with_shared ? uint32_t(plan.weights[shared].row_bytes) : 0u;
+    const uint32_t sh_q8 = with_shared && plan.weights[shared].kind == 8 ? 1u : 0u;
+    const dim3 grid(unsigned((F + 7) / 8), unsigned(tokens * K + shared_slices));
+    switch (kind) {
+        case 12: resident_gate_up_kq8_fused<M, 12><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(gate.row_bytes), sh_g, sh_u, sh_rb, sh_q8); break;
+        case 13: resident_gate_up_kq8_fused<M, 13><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(gate.row_bytes), sh_g, sh_u, sh_rb, sh_q8); break;
+        case 14: resident_gate_up_kq8_fused<M, 14><<<grid, 256, 0, d.stream>>>(scratch, output, eff_out_stride, uint32_t(tokens), uint32_t(gate.row_bytes), sh_g, sh_u, sh_rb, sh_q8); break;
+    }
+    check(hipGetLastError());
+    return true;
+}
+#endif

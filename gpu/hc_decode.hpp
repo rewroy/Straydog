@@ -607,7 +607,6 @@ void hc_decode_stage_one(Device& d, const Matrix& down, const Matrix& inject, bo
         }
     }
 }
-#if defined(__HIPCC__)
 inline bool hc_q8_enabled() {
     static const bool on = []() {
         const char* p = std::getenv("STRAYDOG_HC_Q8");
@@ -624,15 +623,45 @@ __device__ __forceinline__ uint32_t hc_q8_pack4(float4 v, float inv_scale) {
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
 }
 
+// Load one 34-byte Q8_0 block (scale + 32 signed int8 weights). On CUDA, rows contain an even number
+// of 34-byte blocks and start 16-byte aligned, so every block is 2-byte aligned and reads safely in
+// 9 aligned 32-bit loads with zero out-of-bounds access.
+__device__ __forceinline__ void hc_load_q8_block(const uint8_t* block, float& d, uint32_t (&q)[8]) {
+#if defined(__HIPCC__)
+    d = gemv_half(*reinterpret_cast<const uint16_t*>(block));
+    const gemv_word4 qa = *reinterpret_cast<const gemv_word4_u*>(block + 2);
+    const gemv_word4 qb = *reinterpret_cast<const gemv_word4_u*>(block + 18);
+    q[0] = qa[0]; q[1] = qa[1]; q[2] = qa[2]; q[3] = qa[3];
+    q[4] = qb[0]; q[5] = qb[1]; q[6] = qb[2]; q[7] = qb[3];
+#else
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(block);
+    const uint32_t* base = reinterpret_cast<const uint32_t*>(addr & ~uintptr_t(3));
+    uint32_t w[9];
+    #pragma unroll
+    for (int i = 0; i < 9; ++i) w[i] = base[i];
+    if (addr & 2u) {
+        d = gemv_half(w[0] >> 16);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) q[i] = w[i + 1];
+    } else {
+        d = gemv_half(w[0]);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) q[i] = __funnelshift_r(w[i], w[i + 1], 16);
+    }
+#endif
+}
+
 // Qwen4 (H=2048, R=256) two-launch mixed-precision HyperConnection for V=1..8:
 // Launch 1 (hc_decode_q8_partial, 64 blocks x 256t, 2 rows/wave): quantizes x*norm to INT8 in LDS alongside RMS,
-// runs down with v_dot4_i32_i8, and computes 4 inject rows in parallel on blk=0..3.
-// Launch 2 (hc_decode_finish_f16, 128 blocks x 256t, 2 cols/wave): converts silu(low) to FP16 in LDS (10-bit mantissa + 5-bit exp,
-// preserving full MTP acceptance) and runs up with RDNA4 v_dot2_f32_f16 (__builtin_amdgcn_fdot2). Low VGPR, 0 spill.
+// runs down with v_dot4_i32_i8 / dp4a, and computes 4 inject rows in parallel on blk=0..3.
+// Launch 2: RDNA4 runs hc_decode_finish_f16 (v_dot2_f32_f16); CUDA runs hc_decode_finish_q8_cuda with
+// 32-bit aligned Q8_0 block loads and full F32 low-rank activations.
+#if defined(__HIPCC__)
 using hc_f16x2 = _Float16 __attribute__((ext_vector_type(2)));
 __device__ __forceinline__ hc_f16x2 hc_s8x2_to_f16x2(uint32_t p) {
     return hc_f16x2{ _Float16(int(int8_t(p & 0xFFu))), _Float16(int(int8_t((p >> 8) & 0xFFu))) };
 }
+#endif
 template<class M, int inject_kind, int V>
 __global__ void __launch_bounds__(256) hc_decode_q8_partial(Matrix down, Matrix inject, bool has_inject,
                                                             const float* x, const float* norm, float* partial, float* inverse) { SD_KERNEL_ACQUIRE;
@@ -699,26 +728,24 @@ __global__ void __launch_bounds__(256) hc_decode_q8_partial(Matrix down, Matrix 
     for (uint32_t u = lane; u < 64u; u += 32u) {
         const uint8_t* b0 = ptr0 + u * 34u;
         const uint8_t* b1 = ptr1 + u * 34u;
-        const float d0 = gemv_half(*reinterpret_cast<const uint16_t*>(b0));
-        const gemv_word4 q0a = *reinterpret_cast<const gemv_word4_u*>(b0 + 2);
-        const gemv_word4 q0b = *reinterpret_cast<const gemv_word4_u*>(b0 + 18);
-        const float d1 = gemv_half(*reinterpret_cast<const uint16_t*>(b1));
-        const gemv_word4 q1a = *reinterpret_cast<const gemv_word4_u*>(b1 + 2);
-        const gemv_word4 q1b = *reinterpret_cast<const gemv_word4_u*>(b1 + 18);
+        float d0, d1;
+        uint32_t q0[8], q1[8];
+        hc_load_q8_block(b0, d0, q0);
+        hc_load_q8_block(b1, d1, q1);
         #pragma unroll
         for (int v = 0; v < V; ++v) {
             const uint4* x4 = reinterpret_cast<const uint4*>(&xq[v][u * 8u]);
             const uint4 xa = x4[0], xb = x4[1];
             const float xdv = xd[v][u];
             int acc0 = 0, acc1 = 0;
-            acc0 = gemv_dot_s8s8(q0a[0], xa.x, acc0); acc0 = gemv_dot_s8s8(q0a[1], xa.y, acc0);
-            acc0 = gemv_dot_s8s8(q0a[2], xa.z, acc0); acc0 = gemv_dot_s8s8(q0a[3], xa.w, acc0);
-            acc0 = gemv_dot_s8s8(q0b[0], xb.x, acc0); acc0 = gemv_dot_s8s8(q0b[1], xb.y, acc0);
-            acc0 = gemv_dot_s8s8(q0b[2], xb.z, acc0); acc0 = gemv_dot_s8s8(q0b[3], xb.w, acc0);
-            acc1 = gemv_dot_s8s8(q1a[0], xa.x, acc1); acc1 = gemv_dot_s8s8(q1a[1], xa.y, acc1);
-            acc1 = gemv_dot_s8s8(q1a[2], xa.z, acc1); acc1 = gemv_dot_s8s8(q1a[3], xa.w, acc1);
-            acc1 = gemv_dot_s8s8(q1b[0], xb.x, acc1); acc1 = gemv_dot_s8s8(q1b[1], xb.y, acc1);
-            acc1 = gemv_dot_s8s8(q1b[2], xb.z, acc1); acc1 = gemv_dot_s8s8(q1b[3], xb.w, acc1);
+            acc0 = gemv_dot_s8s8(q0[0], xa.x, acc0); acc0 = gemv_dot_s8s8(q0[1], xa.y, acc0);
+            acc0 = gemv_dot_s8s8(q0[2], xa.z, acc0); acc0 = gemv_dot_s8s8(q0[3], xa.w, acc0);
+            acc0 = gemv_dot_s8s8(q0[4], xb.x, acc0); acc0 = gemv_dot_s8s8(q0[5], xb.y, acc0);
+            acc0 = gemv_dot_s8s8(q0[6], xb.z, acc0); acc0 = gemv_dot_s8s8(q0[7], xb.w, acc0);
+            acc1 = gemv_dot_s8s8(q1[0], xa.x, acc1); acc1 = gemv_dot_s8s8(q1[1], xa.y, acc1);
+            acc1 = gemv_dot_s8s8(q1[2], xa.z, acc1); acc1 = gemv_dot_s8s8(q1[3], xa.w, acc1);
+            acc1 = gemv_dot_s8s8(q1[4], xb.x, acc1); acc1 = gemv_dot_s8s8(q1[5], xb.y, acc1);
+            acc1 = gemv_dot_s8s8(q1[6], xb.z, acc1); acc1 = gemv_dot_s8s8(q1[7], xb.w, acc1);
             sum0[v] = fmaf(d0 * xdv, float(acc0), sum0[v]);
             sum1[v] = fmaf(d1 * xdv, float(acc1), sum1[v]);
         }
@@ -735,6 +762,7 @@ __global__ void __launch_bounds__(256) hc_decode_q8_partial(Matrix down, Matrix 
     }
 }
 
+#if defined(__HIPCC__)
 template<class M, int V>
 __global__ void __launch_bounds__(256) hc_decode_finish_f16(Matrix up, bool has_inject, const float* partial, const float* inverse,
                                                             const float* x, const float* norm, float* output, size_t output_stride,
@@ -804,6 +832,103 @@ __global__ void __launch_bounds__(256) hc_decode_finish_f16(Matrix up, bool has_
         }
     }
 }
+#else
+template<class M, int V>
+__global__ void __launch_bounds__(256) hc_decode_finish_q8_cuda(Matrix up, bool has_inject, const float* partial, const float* inverse,
+                                                                const float* x, const float* norm, float* output, size_t output_stride,
+                                                                HcCopy copy) { SD_KERNEL_ACQUIRE;
+    constexpr size_t H = M::hidden, R = M::hc_rank, S = hc_decode_stride<M>;
+    constexpr uint32_t row_bytes = 272u;           // (R / 32) * 34 bytes = 17 * 16 bytes
+    constexpr uint32_t stream_stride_u32 = 548u;   // 8 * 272 / 4 = 544 words + 4-word pad (16-byte aligned)
+    static_assert(H == 2048 && R == 256 && V >= 1 && V <= 8, "Qwen4 H=2048 R=256 V=1..8 CUDA Q8_0 finish HC");
+    if (copy.count && hc_copy_block(copy)) return;
+    const uint32_t t = threadIdx.x, wave = t >> 5, lane = t & 31u;
+    // Issue coalesced 128-bit loads for this block's 8 columns x 4 streams (136 uint4 per stream)
+    // before rebuilding low-rank activations so memory latency overlaps with SiLU.
+    const uint32_t ls = t >> 6, lt = t & 63u;
+    const uint4* up_src = reinterpret_cast<const uint4*>(up.data + (size_t(ls) * H + size_t(blockIdx.x) * 8u) * row_bytes);
+    const uint4 g0 = up_src[lt];
+    const uint4 g1 = up_src[64u + lt];
+    uint4 g2{};
+    if (lt < 8u) g2 = up_src[128u + lt];
+
+    // Pad each 32-float group to 36 floats (stride 4 mod 32 banks) so sub=0..7 float4 loads are conflict-free.
+    __shared__ __align__(16) float low[V][8][36];
+    __shared__ __align__(16) uint32_t up_lds[4][stream_stride_u32];
+    const uint32_t t_grp = t >> 5, t_off = t & 31u;
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        const float* own = partial + size_t(v) * hc_decode_scratch<M>;
+        const float mean = ((own[t] + own[S + t]) + (own[2u * S + t] + own[3u * S + t])) * 0.25f;
+        low[v][t_grp][t_off] = mean * hc_sigmoid(mean);
+    }
+    if (has_inject && blockIdx.x == 0u && t < 4u) {
+        const size_t k = R + t;
+        #pragma unroll
+        for (int v = 0; v < V; ++v) {
+            const float* own = partial + size_t(v) * hc_decode_scratch<M>;
+            const float val = (own[k] + own[S + k]) + (own[2u * S + k] + own[3u * S + k]);
+            output[size_t(v) * output_stride + H + t] = 2.0f * hc_sigmoid(val * 0.25f);
+        }
+    }
+    uint4* up_dst = reinterpret_cast<uint4*>(up_lds[ls]);
+    up_dst[lt] = g0;
+    up_dst[64u + lt] = g1;
+    if (lt < 8u) up_dst[128u + lt] = g2;
+    __syncthreads();
+
+    const uint32_t stream = lane >> 3, sub = lane & 7u;
+    const uint32_t col = blockIdx.x * 8u + wave;
+    const size_t row = size_t(stream) * H + col;
+    const float nr = (sub == 0u) ? norm[row] : 0.0f;
+    const uint32_t byte_off = wave * row_bytes + sub * 34u;
+    const uint32_t* wptr = &up_lds[stream][byte_off >> 2];
+    const bool odd = (sub & 1u) != 0u;
+    uint32_t w_prev = wptr[0];
+    const float d = gemv_half(odd ? (w_prev >> 16) : w_prev);
+    float dot[V] = {};
+    auto step_unit = [&](int i) {
+        const uint32_t w_cur = wptr[i + 1];
+        const uint32_t p = odd ? w_cur : __funnelshift_r(w_prev, w_cur, 16);
+        w_prev = w_cur;
+        const float w0 = float(int8_t(uint8_t(p)));
+        const float w1 = float(int8_t(uint8_t(p >> 8)));
+        const float w2 = float(int8_t(uint8_t(p >> 16)));
+        const float w3 = float(int8_t(uint8_t(p >> 24)));
+        #pragma unroll
+        for (int v = 0; v < V; ++v) {
+            const float4 a = *reinterpret_cast<const float4*>(&low[v][sub][uint32_t(i) * 4u]);
+            float acc = dot[v];
+            acc = fmaf(w0, a.x, acc);
+            acc = fmaf(w1, a.y, acc);
+            acc = fmaf(w2, a.z, acc);
+            acc = fmaf(w3, a.w, acc);
+            dot[v] = acc;
+        }
+    };
+    if constexpr (V <= 3) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) step_unit(i);
+    } else {
+        #pragma unroll 1
+        for (int i = 0; i < 8; ++i) step_unit(i);
+    }
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        float total = d * dot[v];
+        total += __shfl_xor(total, 4, 32);
+        total += __shfl_xor(total, 2, 32);
+        total += __shfl_xor(total, 1, 32);
+        float value = 0.0f;
+        if (sub == 0u) {
+            const float inv = inverse[size_t(v) * hc_decode_scratch<M> + stream];
+            value = hc_sigmoid(total) * (x[size_t(v) * 4u * H + row] * inv * nr);
+        }
+        value += __shfl_xor(value, 8, 32);
+        value += __shfl_xor(value, 16, 32);
+        if (lane == 0) output[size_t(v) * output_stride + col] = value * 0.25f;
+    }
+}
 #endif
 
 template<class M, int V>
@@ -845,6 +970,20 @@ void hc_decode_vectors(Device& d, const Matrix* matrices, bool has_inject, const
             else
                 hc_decode_fused<M, 30, V><<<blocks, hc_partial_rows * 32, 0, d.stream>>>(down, inject, up, false, x, norm, partial, inverse,
                                                                                           output, output_stride, copy, barrier, row_blocks, finish_blocks);
+            check(hipGetLastError());
+            return;
+        }
+    }
+#else
+    if constexpr (M::id == Qwen4::id) {
+        if (hc_q8_enabled() && down.kind == 8 && up.kind == 8 && up.row_bytes == 272 &&
+            (reinterpret_cast<uintptr_t>(up.data) & 15u) == 0u &&
+            (!has_inject || inject.kind == 0 || inject.kind == 30)) {
+            if (has_inject && inject.kind == 0)
+                hc_decode_q8_partial<M, 0, V><<<64, 256, 0, d.stream>>>(down, inject, true, x, norm, partial, inverse);
+            else
+                hc_decode_q8_partial<M, 30, V><<<64, 256, 0, d.stream>>>(down, inject, has_inject, x, norm, partial, inverse);
+            hc_decode_finish_q8_cuda<M, V><<<columns / 8 + copy_blocks, 256, 0, d.stream>>>(up, has_inject, partial, inverse, x, norm, output, output_stride, own_wide);
             check(hipGetLastError());
             return;
         }

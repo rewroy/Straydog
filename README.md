@@ -8,8 +8,8 @@
 # Straydog
 
 A local inference engine with an OpenAI-compatible server, packaged as one executable per GPU
-backend. It serves pinned GGUF bundles of **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash-1017** and
-**Qwen4-35B-A3B**.
+backend. It serves pinned GGUF bundles of **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash-1017**,
+**Qwen4-35B-A3B** and **Inkling-2-Mini**.
 
 Supported platforms:
 - **Linux + AMD GPUs (ROCm)** — primary ROCm/HIP target (RDNA4 by default).
@@ -23,8 +23,9 @@ Core principles:
   listed under [Numerics](#numerics) along with its opt-out switch. Speculative decoding never
   changes the output.
 - **Isolated.** The engine runs in a worker process with no network access (`bubblewrap` on Linux,
-  a dedicated `AppContainer` on Windows). Every model, vision, and drafter file is pinned by
-  SHA-256 and authenticated on download.
+  a dedicated `AppContainer` on Windows). Every model, vision, and drafter file a release lists is
+  pinned by SHA-256 and authenticated on download (files it does not list run as they are:
+  [Models](#models)).
 - **Fast on one or several GPUs.** Uses full GPU residency when a model fits; otherwise overflows
   experts to host RAM (computed on CPU for Qwen3.8, streamed on demand into VRAM for
   DeepSeek-V4.1). Multi-GPU setups split layers across cards automatically.
@@ -85,7 +86,17 @@ straydog -m ~/models/qwen4 -gpu 0,1 --api-key-file ~/.straydog-key
 # or with its DFlash2 drafter (~0.8 GB download)
 straydog fetch-dflash --model-draft ~/models/qwen4-dflash2 --model-name Qwen4-35B-A3B
 straydog -m ~/models/qwen4 -md ~/models/qwen4-dflash2 -gpu 0,1 --api-key-file ~/.straydog-key
+
+# Inkling-2-Mini (whole in VRAM; with two GPUs each runs half of every layer)
+straydog fetch -m ~/models/inkling --model-name Inkling-2-Mini --quant UD-Q4_K_XL
+straydog -m ~/models/inkling -gpu 0,1 --api-key-file ~/.straydog-key
 ```
+
+Before they download, `straydog setup` and the `fetch` commands read one small file from this repository's
+[v0.1.0 release](https://github.com/rewroy/Straydog/releases/tag/v0.1.0), `pins.signed`: where pinned files
+are now when their repository took away the revision a release pinned, signed with the release key. It
+changes only where a file is downloaded from; the file must still match the release's SHA-256. It is kept
+in Straydog's data folder (`~/.local/share/straydog`, `%LOCALAPPDATA%\Straydog`); `--offline` reads nothing.
 
 Like `llama-server`, running `straydog` with no subcommand starts the HTTP server on
 `http://127.0.0.1:8080`. `-m` accepts a bundle directory or its first shard, and `-md` accepts a
@@ -118,9 +129,20 @@ recommended ahead of ISTA-DASLab bundles by `straydog setup`.
 | | ISTA-DASLab | `IQ2_XS` | 68.0 GB | |
 | | ISTA-DASLab | `Q2_0` | 66.4 GB | fastest |
 | Qwen4-35B-A3B | Unsloth | `UD-Q4_K_XL` | 37.2 GB | Apache-2.0; MTP layer in the model's GGUF |
+| Inkling-2-Mini | Unsloth | `UD-Q4_K_XL` | 17.6 GB | Apache-2.0; whole in VRAM |
+| | Unsloth | `UD-Q8_K_XL` | 22.9 GB | |
 
 Settings written by `0.1.3` and earlier (`GSQ-RCO-IQ2_XXS`, `GSQ-RCO-IQ2_XS`, `DeepSeek-V4.1-Flash`)
 continue to map to the corresponding ISTA-DASLab bundles automatically.
+
+GGUF files of these models that no release pins (another quantization, a file you made) start too:
+give their directory (or one of their files) as `-m`. They must be the model's architecture at a size
+Straydog computes (Qwen3.8-Flash-Next's or Qwen4-35B-A3B's `qwen4exp`, DeepSeek-V4.1's `deepseek41`, Inkling-2-Mini's
+`inkling2_loop`),
+well-formed GGUFs with every part of a split there, and a Qwen model needs `tokenizer.json`,
+`chat_template.jinja` and `config.json` beside them. The bundle is named `local`, its quantization
+being the directory's name. Such files are read as they are: no SHA-256, no verity tree, and no check
+that they are unchanged while served.
 
 ### Drafters and Vision Encoders
 
@@ -136,8 +158,9 @@ continue to map to the corresponding ISTA-DASLab bundles automatically.
 - **Qwen4 DFlash2 (`--dflash` / `straydog fetch-dflash --model-name Qwen4-35B-A3B`)**: Five-layer
   causal block-diffusion drafter converted on CPU from `RadixArk/Qwen4-35B-A3B-Dflash2` (the
   repository states no license; ~0.8 GB download) into `Qwen4-35B-A3B-DFlash2-Q8_0.gguf` (539 MB),
-  up to 7 drafts per pass. It wins on long reasoning such as math (on two R9700, 3.8 tokens a pass
-  against MTP's 2.8) and loses in agent sessions (201 against 252 tok/s), so MTP stays the default.
+  up to 7 drafts per pass. Served on two R9700 without a temperature it decodes code at 363 tok/s
+  against MTP's 290 and math at 435 against 351, but agent sessions at 257 against 283 and Japanese at
+  260 against 307, so MTP stays the default.
 - **DeepSeek-V4.1 DSpark**: 8.0 GB three-stage block drafter downloaded into `dspark/` by `setup`
   and `fetch` and picked up automatically (`DS41_DSPARK=0` disables it).
 - **Vision**: `fetch` / `setup` builds DeepSeek-V4.1's vision encoder from the official checkpoint
@@ -255,9 +278,10 @@ Full KL-divergence and accuracy measurements for each row are recorded in
 | Qwen3.8 wide prompt batches (>4096 rows on 16K+ new tokens) | Same FP16/F32 math with wider tiling | `STRAYDOG_PREFILL_WIDE=off` |
 | Qwen3.8 prompt attention (RDNA4 / CUDA `sm_80+`) | FP16 tensor/matrix-core products, F32 softmax & sums | `--gemm fp32` (RDNA4) / `STRAYDOG_QSA_MMA=0` (CUDA) |
 | Qwen3.8 prompt routed experts (CUDA `sm_80+`, IQ2/IQ3/IQ4/type-42) | Per-32 INT8 activations with F32 scale, INT32 dots, F32 accumulation | `STRAYDOG_PROMPT_Q8=0` |
-| Qwen3.8 long-prompt DeltaNet scan (16K+ new tokens) | 16-token chunked scan (BF16-split F32 on RDNA4; FP16 tensor-core on CUDA `sm_80+`) | `STRAYDOG_GDN_SCAN=fp32` (CUDA); none on RDNA4 |
+| Qwen3.8 long-prompt DeltaNet scan (16K+ new tokens) | 16-token chunked scan, FP16 operands on the matrix cores with F32 sums (RDNA4, CUDA `sm_80+`) | `STRAYDOG_GDN_SCAN=fp32` (RDNA4: BF16-split, about F32's bits) |
 | Qwen3.8 long-prompt HyperConnections (RDNA4, FP16) | Fused up-projection + finish on matrix cores | `--gemm fp32` |
-| Qwen4 prompt DeltaNet scan and HyperConnections (every read) | The same chunked scan and fused finish as Qwen3.8's long prompts (RDNA4) | none |
+| Qwen4 prompt DeltaNet scan and HyperConnections (every read) | The same chunked scan and fused finish as Qwen3.8's long prompts (RDNA4) | `STRAYDOG_GDN_SCAN=fp32` (the scan) |
+| Qwen4 prompt experts on two GPUs (where VRAM holds every expert on both) | Each GPU sums its own rows' routes and shared expert in F32 (no FP16 parts exchanged) | `STRAYDOG_EXPERTS_BOTH=0` |
 | Qwen4 decode/verify routed and shared experts (RDNA4, one GPU or two) | Per-32 INT8 inputs with F32 scale, exact INT32 dots over the K-quant rows | `STRAYDOG_EXPERT_Q8=0`, `STRAYDOG_MOE_DOWN_Q8=0` |
 | Qwen3.8 decode/verify dense projections (`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/`Q8_0`) | Per-32 INT8 inputs with F32 scale, exact INT32 dots | `STRAYDOG_Q8=0` |
 | Qwen3.8 decode/verify experts gate+up (CUDA default) | Per-32 INT8 inputs (`STRAYDOG_EXPERT_Q8=2` on CUDA; opt-in on HIP) | `STRAYDOG_EXPERT_Q8=0` |
@@ -266,6 +290,10 @@ Full KL-divergence and accuracy measurements for each row are recorded in
 | DeepSeek-V4.1 prompt GEMM (≥8 rows) & decode attention/indexer | FP16 operands, F32 sums and outputs | `--gemm fp32` |
 | DeepSeek-V4.1 decode/verify (`Q8_0`/`Q5_K` & IQ2 gate/up) | Per-32 INT8 inputs, exact INT32 dots, F32 scale | `DS41_Q8=0` (examples only) |
 | DeepSeek-V4.1 compressed K/V, index keys, device HC weights | BF16 on device (window rows stay F32) | none |
+| Inkling-2-Mini prompt products (dense, router, loop controllers, attention) | FP16 operands on the matrix cores (Q8_0 matrices expanded, F32 router and controllers cast), F32 sums | none |
+| Inkling-2-Mini prompt experts | FP16 activations; NVFP4 weights exact in FP16 times their scale; F32 sums | none |
+| Inkling-2-Mini decode activations | Q8_0 (int8 per 32 values + F32 scale) into exact INT32 dots with the NVFP4 experts and Q8_0 projections, F32 sums | none |
+| Inkling-2-Mini K/V cache | FP16 | none |
 | Speculative drafters (MTP Q2_0, DFlash2 Q8_0, DSpark expert cap) | Proposals only — affects acceptance rate, never model output | Run without `-md` / `DS41_DSPARK=0` / `DS41_DSPARK_RESIDENT=all` |
 
 Numerical verification: Qwen3.8 GPU tests pin greedy tokens, logits, and final hidden states

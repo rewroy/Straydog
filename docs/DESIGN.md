@@ -2,18 +2,20 @@
 
 Straydog is a local inference engine and a server with an OpenAI-compatible API, shipped as one
 executable per GPU backend (HIP on Linux, CUDA on Windows and on Linux). It serves pinned GGUF
-bundles of two models:
+bundles of four models, and other GGUFs of their architectures as they are (§2):
 
 - **DeepSeek-V4.1-Flash** (748B total, 16B active), the main one;
-- **Qwen3.8-Flash-Next**, with its MTP drafter, also the model for a small GPU (5-6 GB of VRAM)
-  and 32 GB of RAM.
+- **Qwen3.8-Flash-Next**, with its MTP or DFlash2 drafter, also the model for a small GPU (5-6 GB
+  of VRAM) and 32 GB of RAM;
+- **Qwen4-35B-A3B**, the same architecture at smaller sizes, its MTP layer in its own GGUF (§8.2);
+- **Inkling-2-Mini**, whole in VRAM on one GPU or as tensor-parallel halves on two (§13).
 
 This document describes what the code does now. It does not keep the project's history; git
 does. The roundings are listed in the README's Numerics, which this document does not repeat.
 
-Updated: 2026-11-08. Both models run on Linux with ROCm. Qwen3.8 and `straydog setup` have run on
-Windows with CUDA; DeepSeek-V4.1 has not. Both models have run on Linux with CUDA under WSL2, isolated
-by bubblewrap, and not yet on native Linux.
+Updated: 2026-12-10. The four models run on Linux with ROCm (two R9700). Qwen3.8, Qwen4-35B-A3B,
+Inkling-2-Mini and `straydog setup` have run on Windows with CUDA (RTX 4060, RTX 5070 Ti). Linux
+with CUDA has run under WSL2, isolated by bubblewrap, and not yet on native Linux.
 
 ## 1. Goals
 
@@ -43,7 +45,8 @@ by bubblewrap, and not yet on native Linux.
 - **Isolation.**
   - The engine runs in a worker process without network access: bubblewrap on Linux, an
     AppContainer of its own on Windows. The worker is the same executable.
-  - Every model and drafter file is pinned by size, SHA-256 and fs-verity digest. The pins are
+  - Every model and drafter file a release lists is pinned by size, SHA-256 and fs-verity digest (GGUFs of a supported architecture
+    that no release lists start as a bundle of their own, `local`, read as they are: `bundle::register_local`). The pins are
     compiled into the executable, and every file is authenticated whole when it is downloaded. A start that reads a
     file through and checks it keeps a mark beside its tree (its size, times and file id); a later start reads what it
     places without hashing it again only while the file is as marked. The server reads the marks and passes them to the
@@ -88,9 +91,10 @@ sees only what isolation exposes:
 - the executable and the GPU runtime;
 - the pinned model and drafter files;
 - the GPU device nodes;
-- a short list of environment variables: the system's and the GPU runtime's, and the engine's switches (the `DS41_*` controls
-  named below, `STRAYDOG_ENGRAM`, `STRAYDOG_EXPERT_FLOOR`, `STRAYDOG_CPU_INT8`, `STRAYDOG_CPU_AVX512`, `STRAYDOG_PROMPT_CPU`, `STRAYDOG_HOST_REGISTER_READ_ONLY`, `STRAYDOG_DIRECT`), one list for bubblewrap and
-  the AppContainer (`straydog_isolation::ENGINE_VARIABLES`).
+- a list of environment variables: the system's and the GPU runtime's, and the engine's switches, one list for bubblewrap and
+  the AppContainer (`straydog_isolation::ENGINE_VARIABLES`): the configuration's (`STRAYDOG_ENGRAM`, `STRAYDOG_EXPERT_FLOOR`, the
+  `DS41_*` controls named below), the runtime's memory and placement controls, and the engine's development switches. A test
+  checks that every variable the engine's code reads is on it, or is a test's own.
 
 ```
 crates/
@@ -126,7 +130,7 @@ The engine is built in layers:
    - hyper-connections (n streams, Sinkhorn);
    - embedding tables: token embeddings, and per-layer n-gram tables gathered by row;
    - output heads.
-4. **Architectures** (`arch/deepseek41`, the Qwen3.8 engine). An architecture
+4. **Architectures** (`arch/deepseek41`, `arch/inkling2`, and the `qwen4exp` engine of Qwen3.8 and Qwen4). An architecture
    reads its hyperparameters and tensor names, gives every tensor a role (dense per layer,
    routed experts, a gathered table, the head, a drafter) and composes its layers from the ops.
    `arch/served.rs` holds what every served model shares: continuing the held sequence,
@@ -361,6 +365,8 @@ There is no `-ngl`. Placement measures what fits, in this order:
 3. **Partial residency.** Dense weights and sequence state in VRAM; routed experts in an expert
    store of VRAM slots over a page-locked host tier over the files.
 
+Inkling-2-Mini takes the first step only: the whole model in VRAM, its context what the budgets leave (§13).
+
 Each GPU's budget is its free memory less max(512 MiB, 3%) (`--vram auto`), or what `--vram`
 gives. Two GPUs of similar budgets split every layer between them (§7.1, §8); GPUs whose
 budgets differ by more than a tenth split by layers, each taking layers in proportion to its
@@ -543,7 +549,8 @@ Four drafters:
   choice and at each change, and the request line the drafts in force.
 - **DeepSeek-V4.1's DSpark** (§7.4). It needs no option: it is used when its file sits beside the
   bundle.
-- **An n-gram lookup of the sequence's own text** (`drafts.rs`), for both models. A match of eight
+- **An n-gram lookup of the sequence's own text** (`drafts.rs`), for DeepSeek-V4.1 and the Qwen models (Inkling-2-Mini's engines
+  verify no drafts yet). A match of eight
   tokens or more (an edit repeating its source, a tool's output quoted back) is verified as it is,
   without asking a drafter. A resident Qwen3.8 verifies up to eight rows a pass for such copies
   (three for its MTP drafts): a long match is checked seven tokens at a time.
@@ -590,8 +597,10 @@ token) and past a forced call's opening (§6.3).
     `create_file` at 44.7-44.9 tok/s on two R9700 with DeepSeek-V4.1, where the replies around it drafted 2.3-3.0 tokens a
     pass).
 - **Suppression** (`constraint.rs`). A request's `suppress: "not_cp932_han"` refuses every token that would write a Han
-  letter in U+3400-U+9FFF with no CP932 form (a simplified 员, 约, 叠 in a Japanese reply), reasoning and tool arguments
-  included. 塡剝頰噓俱繫鷗醬 are real Japanese with no CP932 form, and stay.
+  letter in U+3400-U+9FFF with no CP932 form (a simplified 员, 约, 叠 in a Japanese reply), or a letter of a script CP932 has
+  none of (Hangul, Thai and Lao, the Indic scripts: Qwen4-35B-A3B put Hangul in 10 of 102 Japanese answers with the Han
+  suppressed), reasoning and tool arguments included. 塡剝頰噓俱繫鷗醬 are real Japanese with no CP932 form, and stay; so do
+  Greek and Cyrillic letters, which CP932 has (β-グルカン).
   - The tokens come from a table read off the vocabulary by the first request that asks (24603 tokens of Qwen3.8's 248K).
     A token that only finishes a letter from the bytes the last one left open is refused by that state: a character can
     split across tokens.
@@ -1406,7 +1415,11 @@ for bit. A deliberate numerical change is checked against an F32-GEMM run, then 
   gdn_conv_runs, gdn_normalize_qk and gdn_pack_values. `gdn_chunk_scan` keeps the state in WMMA accumulators and does
   every product against it in bf16 pieces: a value is three bf16 (each the leading 8 bits of what the ones before
   leave), a product is six of the nine pieces' products with F32 sums, which carries about F32's bits (FP16 operands
-  would round every product to 11). The F32 FMA form of the same algebra measured 1.3x slower than delta_split_sequence
+  would round every product to 11). That form is now `STRAYDOG_GDN_SCAN=fp32`; by default every product takes FP16
+  operands, one WMMA with F32 sums, as CUDA's tensor-core scan (gdn_chunk_scan<H, true>, the keys and queries rounded
+  once by gdn_chunk_prep): Qwen4 UD-Q4_K_XL on two R9700, a fresh 8K read 0.762 to 0.734 s; the first logits after 8K
+  prompts KL 3.5e-5 and 3.5e-7 from the bf16-piece scan (English, Japanese); chunked against token-by-token at 3001
+  tokens (Qwen3.8, tests/chunked_scan_gpu.rs) KL 1.2e-4, where the token scan at another batch width moves 5.9e-4. The F32 FMA form of the same algebra measured 1.3x slower than delta_split_sequence
   on an R9700: its operands stream through LDS a float an FMA, and a chunk's products are too small to tile (24 heads x
   128 columns of state).
   The layer's output norm after it (`gdn_post_rows`) is `gdn_post`'s tree of sums with five of its seven barriers replaced by shuffles:
@@ -1522,6 +1535,18 @@ pass or a prompt batch at once, each its part, a half-size Qwen3.8 layer (`QwenH
   (the PLE layer's input) and the last. Against the F32 reference a prompt's first logits are as far
   as with whole layers (KL 1.3e-3, 5.8e-5, 2.4e-3 at 600, 2500, 5000 tokens; whole: 3.7e-4, 1.3e-3,
   2.9e-3).
+- **Experts on both GPUs** (Qwen4, where the VRAM the placement leaves holds them beside its state and its widest batch:
+  `Group::set_experts_both`): the banks of every routed expert and the whole shared expert are on each device. Every
+  path but a prompt batch's experts reads the part's half as above, from the same banks (`sd_resident_moe_both`); a
+  prompt batch runs each device's own rows through every expert and the whole shared expert (the layer's rows plan,
+  `sd_decoder_moe_rows`, a whole layer's plan over the same banks), sums each row's routes in F32 and updates its
+  streams there: no all-gather before the experts and no reduce-scatter after them, the router and the shared expert
+  over half the rows. Two R9700, Qwen4 UD-Q4_K_XL: a fresh 8K read 0.698/0.700 to 0.614-0.618 s, 32K 2.99-3.00 to
+  2.69-2.81 s; 14.4 to 24.8 GiB a device. The sums' order is another (F32 throughout, no FP16 parts): first logits
+  against the halves KL 9.5e-3 / 3.1e-6 after English 2K / 8K prompts and 2.0e-3 / 2.6e-7 after Japanese ones, where
+  the same read at another batch width moves them 6.2e-3 / 1.3e-5 and 1.5e-3 / 1.7e-7 (rounding the rows and sums to
+  FP16 as the exchanges did moved them further: 1.1e-2 / 3.9e-5, 3.6e-3 / 7.9e-7). `STRAYDOG_EXPERTS_BOTH=0` keeps the
+  halves.
 - **A prompt's batches** follow each other with no host wait, the MTP layer's pairs read from rows the
   second GPU keeps (the deferred prefill of layers split, §8 above), and a DeltaNet's causal convolution
   runs over runs of 32 rows at once (bit for bit the rows' one after the other).
@@ -1845,6 +1870,26 @@ How an image is read (`qwen_vision.rs`, after transformers' `qwen3_5` vision mod
    image's position the image's own row (llama.cpp's MTP graph takes `inp->embd` there), at the same rope positions as the
    model's layers: a table in batches, the delta in the reply's rows. So a conversation holding an image keeps its speed.
 
+### 8.2 Qwen4-35B-A3B
+
+Qwen4-35B-A3B is the same `qwen4exp` architecture at other sizes (`shape.rs`), served by the same kernels compiled for its sizes
+beside Qwen3.8's: 40 layers, a hidden width of 2048, 16 attention heads and 32 DeltaNet value heads, 256 experts of width 512 with
+8 routes, a HyperConnection rank of 256 and PLE rows of 128. It declares 1,048,576 tokens and is served at most 262,144, what the
+GPU library addresses; its state takes 23,936 bytes a token.
+- **Bundle.** Unsloth's UD-Q4_K_XL: two shards and the official tokenizer, template and config files. Its MTP layer is in its
+  own first GGUF (the updated one; a model fetched before the update is read against its own shard's pins), and its vision
+  encoder is pinned as Qwen3.8's is (§8.1). Its template renders the reasoning levels it takes. Setup offers it after Qwen3.8 (§9).
+- **Drafts.** Its own MTP layer drafts unless `--model-draft` names a DFlash2 drafter, which then drafts from the next layer's
+  attention input (that layer's HyperConnection mix of the normed streams), as it was trained. Greedy chains are cut at 0.35 (its
+  passes are about 8.5 ms on two R9700), drawn drafts at 0.3.
+- **One RDNA4 GPU.** Prompts in batches of 2,048 rows, long ones of 4,096; every prompt scans DeltaNet in chunks and fuses its
+  HyperConnections; a prompt's MTP rows stay on the device; the decode's experts run through the INT8 K-quant pairs and the MTP
+  drafts read the draft vocabulary.
+- **Two GPUs.** As Qwen3.8's layers in parts, with every expert on both devices for a prompt where the VRAM holds them ("Experts
+  on both GPUs" above).
+- **CUDA.** The Q8_0 HyperConnection decode multiplies with dp4a.
+- **CPU.** A partially resident placement's experts (K-quants) on AVX2 and AVX-512; setup finds a 4 GiB GPU holds it on Linux.
+
 ## 9. Command line, configuration and setup
 
 With no subcommand, `straydog` is the server, as llama-server is. Every setting is an option,
@@ -1857,8 +1902,8 @@ named as llama-server names it where it has the same setting.
 | `-md, --model-draft DIR` | Qwen3.8's MTP or DFlash2 drafter (directory or GGUF) | none |
 | `--mmproj FILE` | Qwen3.8's vision encoder and projector (§8.1) | a `mmproj-*.gguf` in the model's directory or the one above it |
 | `--draft-max N` | most drafts per pass (0 turns speculation off; up to 7 with DFlash2, 3 with MTP) | 7 with DFlash2, 3 with MTP |
-| `-c, --ctx-size N` | context in tokens, at most the model's own: Qwen3.8 and Qwen4 262144, DeepSeek-V4.1 1048576 | 262144 |
-| `-b, --batch-size N` | prefill batch, 1-4096; DeepSeek-V4.1: up to 32768 | 1024; 4096 with 48 GiB or more of GPU budget; DeepSeek-V4.1: from its GPUs' budgets (§7.2) |
+| `-c, --ctx-size N` | context in tokens, at most the model's own: Qwen3.8 and Qwen4 262144, DeepSeek-V4.1 and Inkling-2-Mini 1048576 (Inkling: at most what its GPUs' VRAM holds, §13) | 262144 |
+| `-b, --batch-size N` | prefill batch, 1-4096; DeepSeek-V4.1: up to 32768 | from the GPU budgets in all: 256 under 8 GiB, 1024, 4096 from 48 GiB; Qwen4-35B-A3B alone on one RDNA4 GPU 2048; DeepSeek-V4.1: from its GPUs' budgets (§7.2); Inkling-2-Mini: its own, 8192 or 2048 (§13) |
 | `-gpu, --gpu LIST` | GPU ordinals (`-dev`, `--device` also accepted) | `0` |
 | `-sm, --split-mode MODE` | `experts`: every layer split across the GPUs; `layer`: ranges of layers | `experts` |
 | `--vram GIB[,GIB...]\|auto` | VRAM budget for every GPU, or one per GPU (`30,10`) | `auto` (§5) |
@@ -1915,12 +1960,14 @@ starts. When the data directory cannot be written, the start fails, naming `--da
      writes `ctx_size` when that is less than the default.
    - The first model, in the order DeepSeek-V4.1, Qwen3.8, with a bundle that VRAM and
      RAM hold alone is recommended, with its best bundle in that class. Failing that, the bundle
-     that reads least from the drive is.
+     that reads least from the drive is. Qwen4-35B-A3B and Inkling-2-Mini are offered after them
+     and recommended only where no other model runs (Inkling-2-Mini runs whole in VRAM).
 3. It asks where the models go. The default is the platform's data folder:
    `$XDG_DATA_HOME/straydog/models` or `%LOCALAPPDATA%\Straydog\models`. The bundle goes in
    `<dir>/<model>/<quant>`.
 4. It checks the free space and asks which extras to add: DSpark and the vision encoder for
-   DeepSeek-V4.1, MTP and the vision encoder for Qwen3.8.
+   DeepSeek-V4.1, MTP (or DFlash2, `--dflash`) and the vision encoder for Qwen3.8, DFlash2 and the vision
+   encoder for Qwen4-35B-A3B (its MTP layer is in its own GGUF).
 5. It fetches as `fetch` does.
 6. It writes `config.toml` in the platform's config folder. The file is written whole and
    renamed, keeping the earlier one as `config.toml.old`.
@@ -2043,18 +2090,20 @@ expert-cache state and page-locked layer count when comparing startup with a war
   vendor's compiler and links the result statically. The architectures come from
   `STRAYDOG_GPU_ARCHITECTURES` (`gfx1201`; `75-real;86-real;89-real;120`).
 - A GPU without code in the executable fails at startup, with its architecture named.
-- Release artifacts: `straydog-linux-x86_64-hip` (needs the ROCm 10 runtime) and
-  `straydog-windows-x86_64-cuda.exe` (needs the NVIDIA driver and `cublas64_13.dll`). The
-  executable's SHA-256 is published with each release. The model pins are compiled in, so a
-  binary authenticates exactly the bundles it was tested with. Linux with CUDA is built the same
-  way and is not a release artifact yet.
+- Release artifacts: `straydog-linux-x86_64-hip` (needs the ROCm 10 runtime), `straydog-linux-x86_64-cuda` (built under WSL2;
+  needs the NVIDIA driver and CUDA 13's `libcublas.so.13` and `libcublasLt.so.13`) and `straydog-windows-x86_64-cuda.exe` (needs
+  the NVIDIA driver and `cublas64_13.dll`, `cublasLt64_13.dll`). Each also comes packed with the README, the license and
+  `THIRD_PARTY_LICENSES.txt`: a `.tar.gz` on Linux, and on Windows a `.zip` that carries the two cuBLAS DLLs and NVIDIA's license
+  for them. `SHA256SUMS` lists every asset's digest. The model pins are compiled in, so a binary authenticates exactly the
+  bundles it was tested with.
 
 ## 12. Decisions
 
 - **Rust host, C++ kernels.** The host is Rust; the kernels stay C++/HIP/CUDA behind a C ABI.
   HTTP is `axum` on `tokio`.
-- **Pinned bundles only.** There is no arbitrary-GGUF mode: a model is one of the pinned bundles,
-  authenticated before use.
+- **Pinned bundles, and other files as they are.** A release pins its bundles, authenticated before use. A directory of
+  another GGUF of an architecture and size the engine runs is a bundle of its own (`local`, §2), read without pins or trees:
+  the files are the user's.
 - **Dense weights must fit the GPU budget.** Layers are never computed in host memory; a budget
   below the dense weights is an error. Partial residency covers routed experts only.
 - **The model card's sampling by default,** not greedy decoding, which loops on some models.
@@ -2067,3 +2116,68 @@ expert-cache state and page-locked layer count when comparing startup with a war
   Both were measured against the alternatives.
 - **DeepSeek-V4.1's template is Straydog's own** (§7.1): a template that misrenders tool calls
   costs every turn a full prompt.
+
+## 13. Inkling-2-Mini
+
+Thinking Machines' Inkling-2-Mini (GGUF architecture `inkling2_loop`, Unsloth's UD-Q4_K_XL and UD-Q8_K_XL pinned) runs whole in VRAM
+from its one GGUF, read on demand as DeepSeek-V4.1's bundles are (`crates/straydog-engine/src/arch/inkling2`, `gpu/inkling2.hpp`).
+
+- **Shape.** 24 layers whose middle twelve run three times: 48 layer slots, each with its own K/V and convolution state. Attention
+  without rotary positions: a relative-position bias (a 16-wide projection of each query against a 1,024-row table), a sink logit
+  per head, a 1,024-position window in 40 slots and the whole sequence in 8. Short convolutions on K, V and both outputs, attention
+  over the depth's block outputs instead of a plain residual, controls that move the looped passes' inputs by messages from the
+  pass before, and 128 experts under a sigmoid router (NVFP4 with per-expert scales, the last four layers Q8_0 or BF16).
+- **State.** K and V in FP16: the 8 full-attention slots keep every position (32,768 bytes a token), the 40 window slots a ring of
+  the window and a batch whatever the context. The context is what the GPUs' budgets have left: each engine is made with none,
+  everything else it takes (its buffers, a part's laid-out columns, the parts' link) comes from its device's budget first, and the
+  least room over the devices, at most what was asked, holds the full-attention rows. A smaller context than asked starts, and the
+  server serves the one the worker reports.
+- **Prompts.** Batches of 8,192 rows where every device has 8 GiB or more left after its weights, else 2,048, with no wait between
+  them. The dense projections are FP16 GEMMs of the Q8_0 matrices expanded once a call; the F32 router and controls are FP16
+  GEMMs too, their inputs cast once, written in FP16 by the kernels before them. A batch's experts are grouped by expert and run
+  gate, up and SITU in one matrix-core pass into FP16 activations; the NVFP4 codes become FP16 by byte permutes (the doubled E2M1
+  values' low bytes are zero), exact times their scale. The attention runs flash-style on the matrix cores, the bias of a tile's
+  distances one more product; the convolutions run over rows in parallel. A GEMM at the engine's creation loads the BLAS
+  kernels, so the first prompt does not wait for them.
+- **Decode.** One captured graph a token, its position read on the device. The activations are quantized to Q8_0 once (the
+  SITU's end writes its own), and the NVFP4 experts and the Q8_0 projections run on 8-bit integer dot products with nothing
+  staged in LDS. One launch each: a mix and its norm (a looped pass's two mixes together), the three controls of a looped pass,
+  the router with its routing, count and quantization, the attention's split over the keys with its merge and the gate, the
+  convolution and the residual with the block's save. The attention splits the keys over blocks in number by the position's
+  bucket (a captured variant each).
+- **Two GPUs.** Tensor-parallel halves of every slot: each device holds its half of the heads (their projections' rows, the output
+  projection's columns), of each expert's gate and up rows and down columns, and of the vocabulary; everything else runs on both.
+  The output projection's partial sums are added over the devices' sum link by its GEMV's own launch, the experts' by one launch
+  with their combine and the convolution; a prompt's sums go over in 16-byte FP16 writes. A part's column slices are laid out
+  again on its device (read as half of each whole row they ran at half the bandwidth).
+- **Partial residency.** Where the whole model does not fit one GPU (two take it whole or not at all), the server keeps the
+  non-routed weights and the largest layer's experts staged on the GPU, then the K/V of the context asked (up to 131,072 positions:
+  an agent's conversation needs it more than a few more experts), and fills what is left with whole layers' experts, the looped
+  layers first (they run three times a token); only where not even one layer's would fit is the context cut. The CPU computes the
+  rest (AVX-512 VNNI or AVX2 for NVFP4, Q8_0 and BF16), its prompt batches 512 rows. The host's experts are copies checked against
+  the files' trees, made once on eight threads, and the mapping's pages then leave the working set. Setup counts this placement
+  (`partial_min_vram`). An RTX 5070 Ti with 9.75 GiB of budget (UD-Q4_K_XL) decodes 30 tok/s with 26,334 positions, 25 with
+  65,536 and 19 with 131,072.
+- **Drafts.** The DSpark drafter (`dspark/`, pinned beside the bundle) drafts on GPU 0 where the whole model is resident: three
+  layers over taps of the model's, a recurrent head, verified in passes of up to eight rows. What a 1-token pass and a draft's
+  draft-verify-rewind take are measured as it runs; where the tokens a draft keeps do not pay for its passes it drafts three tokens
+  instead of seven, or pauses and probes again later. While it does not draft, a pass only stashes its taps (a ring of 256 rows),
+  which the drafter reads in one batch before it drafts again: a pause costs the model nothing.
+- **Images.** The vision tower (Unsloth's `mmproj-F16.gguf`, pinned, in `mmproj/` or beside the GGUF) runs on GPU 0, its weights
+  checked copies on the host uploaded a block at a time; the engine keeps what the largest image takes (338 MiB) out of GPU 0's
+  budget. As transformers' Inkling2ImageProcessor, an image is not resized but padded to whole 40x40 squares, one token each (up
+  to 4,096; a larger image is scaled down), a transparent one laid over an 8-pixel checkerboard. The tower: 23 blocks of full
+  attention (16 heads of 64, an axial rope over value pairs, a class token, layer scales; positions bilinear from a 32x32 table)
+  and a merger of each 2x2 block of patches to the model's 2304, FP16 products with F32 sums (rows within 0.006 of the reference's
+  F32 ones, a row's cosine 0.99995). The prompt has `<|content_image|>` and one `<|unused_200054|>` a token, whose embedding the
+  pass replaces with the image's row.
+- **Reasoning effort.** The template takes the level by name (none, minimal, low, medium, high, xhigh) and tells the model its
+  thinking effort (0 to 0.99); the model may think at none too.
+- **Numerics.** A batch's products are FP16-input matrix products, as a resident model's prefill; the decode's are 8-bit
+  integer ones on Q8_0 activations (a short prompt's logits KL 1.5e-4 from the F32 activations', the same top tokens). Two
+  devices add their halves in another order than one: where a router's choice is close it can move (KL ~2e-3 on a 2.5K-token
+  prompt; one device's own 2,048- and 4,096-row batches differ as much there).
+
+Measured on R9700 (UD-Q4_K_XL, 2026-12-10, an 8,509-token prompt): decode 92.1 tok/s on one GPU and 118.9 on two, 80.5 and
+103.5 after the prompt, read in 2.17 s and 1.56 s (3,921 and 5,454 tok/s). UD-Q8_K_XL on two: 96.1 and 85.1 tok/s, the prompt
+in 1.61 s.

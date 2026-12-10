@@ -43,13 +43,13 @@ enum Command {
         /// The bundle directory
         #[arg(short = 'm', long, value_name = "DIR")]
         model: PathBuf,
-        /// The bundle's model: Qwen3.8-Flash-Next or DeepSeek-V4.1-Flash-1017 (needed where another model has a bundle of the provider and quantization given)
+        /// The bundle's model, as `straydog setup` lists it: Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash-1017, Qwen4-35B-A3B or Inkling-2-Mini (needed where another model has a bundle of the provider and quantization given)
         #[arg(long = "model-name", value_name = "NAME")]
         model_name: Option<String>,
         /// The bundle's provider: ISTA-DASLab or Unsloth (needed where another provider has a bundle of the model and quantization given)
         #[arg(long, value_name = "NAME")]
         provider: Option<String>,
-        /// Qwen3.8-Flash-Next: ISTA-DASLab's Q2_0 (66.4 GB), IQ2_XS (68.0 GB), IQ3_XXS (75.8 GB), IQ3_S (83.6 GB), Unsloth's UD-IQ1_M (68.0 GB); DeepSeek-V4.1-Flash-1017: ISTA-DASLab's IQ2_XXS (248.8 GB), IQ2_XS (265.8 GB), Unsloth's UD-IQ1_M (250.4 GB), UD-IQ2_XXS (300.5 GB). `straydog setup` chooses for you
+        /// The bundle's quantization (UD-Q4_K_XL, IQ2_XS, ...): `straydog setup` lists every pinned bundle with its size and chooses for you
         #[arg(long, value_name = "NAME")]
         quant: String,
         /// Authenticate what is there; download nothing
@@ -111,6 +111,26 @@ fn main() -> ExitCode {
     let args = config::expand_short_options(std::env::args_os());
     let matches = <Cli as clap::CommandFactory>::command().get_matches_from(args);
     let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    // Where downloads go: the release's own sources, or the signed set of moves kept in the data folder, which a command that
+    // downloads (not offline) refreshes first.
+    let downloads = match &cli.command {
+        Some(Command::Setup(args)) => !args.offline && !args.list,
+        Some(Command::Fetch { offline, .. }) => !offline,
+        Some(Command::FetchMtp { .. } | Command::FetchDflash { .. }) => true,
+        _ => false,
+    };
+    if let Some(path) = config::pins_path() {
+        if downloads {
+            match straydog_provision::refresh_pins(&path) {
+                Ok(Some(serial)) => eprintln!("Straydog pins: download sources updated ({serial})"),
+                Ok(None) => {}
+                Err(why) => eprintln!("{why} (downloads go where this release says)"),
+            }
+        }
+        if let Some(why) = straydog_engine::pins::install(Some(&path)) {
+            eprintln!("{why}");
+        }
+    }
     let result = match cli.command {
         None => {
             let file = cli.config.clone().or_else(|| config::implicit_config(&cli.options, config::default_config_path()));

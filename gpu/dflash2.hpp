@@ -50,8 +50,53 @@ __global__ void __launch_bounds__(256) dflash2_tap_mean_fp16_kernel(
     dst[row * dst_stride + c] = __float2half_rn(avg);
 }
 
+__global__ void __launch_bounds__(256) dflash2_tap_copy_f32_kernel(const float* src, size_t src_stride, float* dst, size_t dst_stride) { SD_KERNEL_ACQUIRE;
+    const size_t c = size_t(blockIdx.x) * 256 + threadIdx.x;
+    const size_t row = blockIdx.y;
+    dst[row * dst_stride + c] = src[row * src_stride + c];
+}
+
+__global__ void __launch_bounds__(256) dflash2_tap_copy_fp16_kernel(const float* src, size_t src_stride, __half* dst, size_t dst_stride) { SD_KERNEL_ACQUIRE;
+    const size_t c = size_t(blockIdx.x) * 256 + threadIdx.x;
+    const size_t row = blockIdx.y;
+    dst[row * dst_stride + c] = __float2half_rn(src[row * src_stride + c]);
+}
+
+// A drafter fed the next layer's attention input (DFlash2Shape::next_input): `layer`'s mixed rows (`stride` floats apart), taken at the start
+// of `layer`, are the feature of the tapped layer before it.
+void dflash2_tap_input_verify(Device& d, size_t layer, const float* mixed, size_t stride, size_t first_row, size_t rows) {
+    if (!d.dflash_tap || !d.dflash_shape || !d.dflash_shape->next_input || !rows || layer == 0) return;
+    const int slot = dflash2_tap_slot(d, layer - 1);
+    if (slot < 0) return;
+    if (first_row + rows > verify_max) throw std::runtime_error("DFlash2 verify tap out of range");
+    const DFlash2Shape& sh = *d.dflash_shape;
+    dflash2_tap_copy_f32_kernel<<<dim3(unsigned(sh.hidden / 256), unsigned(rows)), 256, 0, d.stream>>>(
+        mixed, stride, d.dflash_tap + first_row * sh.feat() + size_t(slot) * sh.hidden, sh.feat());
+    check(hipGetLastError());
+}
+
+// The prompt's rows of the same (a prompt batch's mixed rows are `hidden` floats apart).
+void dflash2_tap_input_prefill(Device& d, size_t layer, const float* mixed, size_t position, size_t first_row, size_t rows) {
+    if (!d.dflash_prefill_tap || !d.dflash_tap_count || !d.dflash_shape || !d.dflash_shape->next_input || !rows || layer == 0) return;
+    const int slot = dflash2_tap_slot(d, layer - 1);
+    if (slot < 0) return;
+    const DFlash2Shape& sh = *d.dflash_shape;
+    const size_t row_pos_lo = position + first_row;
+    const size_t row_pos_hi = row_pos_lo + rows;
+    const size_t tap_hi = d.dflash_tap_begin + d.dflash_tap_count;
+    const size_t lo = std::max(row_pos_lo, d.dflash_tap_begin);
+    const size_t hi = std::min(row_pos_hi, tap_hi);
+    if (lo >= hi) return;
+    const size_t count = hi - lo;
+    const size_t src_row = lo - position;
+    const size_t dst_row = lo - d.dflash_tap_begin;
+    dflash2_tap_copy_fp16_kernel<<<dim3(unsigned(sh.hidden / 256), unsigned(count)), 256, 0, d.stream>>>(
+        mixed + src_row * sh.hidden, sh.hidden, d.dflash_prefill_tap + dst_row * sh.feat() + size_t(slot) * sh.hidden, sh.feat());
+    check(hipGetLastError());
+}
+
 void dflash2_tap_verify(Device& d, size_t layer, const float* hidden, size_t first_row, size_t rows) {
-    if (!d.dflash_tap || !rows) return;
+    if (!d.dflash_tap || !rows || (d.dflash_shape && d.dflash_shape->next_input)) return;
     const int slot = dflash2_tap_slot(d, layer);
     if (slot < 0) return;
     if (first_row + rows > verify_max) throw std::runtime_error("DFlash2 verify tap out of range");
@@ -62,7 +107,7 @@ void dflash2_tap_verify(Device& d, size_t layer, const float* hidden, size_t fir
 }
 
 void dflash2_tap_prefill(Device& d, size_t layer, const float* hidden, size_t position, size_t first_row, size_t rows) {
-    if (!d.dflash_prefill_tap || !d.dflash_tap_count || !rows) return;
+    if (!d.dflash_prefill_tap || !d.dflash_tap_count || !rows || (d.dflash_shape && d.dflash_shape->next_input)) return;
     const int slot = dflash2_tap_slot(d, layer);
     if (slot < 0) return;
     const DFlash2Shape& sh = *d.dflash_shape;

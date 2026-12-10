@@ -168,7 +168,7 @@ impl Policy {
         wanted.min(self.rows - 1)
     }
 
-    /// The most tokens a verification takes is now `rows` (the drafts a partially resident model offers have changed).
+    /// The most tokens a verification takes is now `rows`.
     pub fn set_rows(&mut self, rows: usize) {
         self.rows = rows;
     }

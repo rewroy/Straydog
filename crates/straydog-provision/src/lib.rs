@@ -22,13 +22,65 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use straydog_engine::bundle;
+use straydog_engine::{bundle, pins};
 
 /// Progress of a stage: (stage, done, in the stage). Counts are bytes, except while the
 /// drafter is built ("building the drafter (Q2_0 experts)"), when they are the routed-expert
 /// values quantized. Calls may come from several threads at once (the drafter's download
 /// connections, files hashed two at a time).
 pub type Progress<'a> = &'a (dyn Fn(&str, u64, u64) + Sync);
+
+/// The URL of the pinned file `path` of `repository` at `revision`, where it is now: where a signed move sends it, if one does
+/// ([`pins::locate`]). What is downloaded is checked against the pins as ever.
+pub fn hf_url(repository: &str, revision: &str, path: &str) -> String {
+    let at = pins::locate(repository, revision, Some(path));
+    format!("https://huggingface.co/{}/resolve/{}/{}", at.repository, at.revision, at.path.as_deref().unwrap_or(path))
+}
+
+/// The URL a pinned revision's files are under (each named after it), where they are now: [`hf_url`]'s move of the whole revision.
+pub fn hf_base(repository: &str, revision: &str) -> String {
+    let at = pins::locate(repository, revision, None);
+    format!("https://huggingface.co/{}/resolve/{}/", at.repository, at.revision)
+}
+
+/// How long the published set of moves may take to come.
+const PINS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Fetch the published set of download moves ([`pins::URL`]) and keep it at `path` when the release key signed it and its serial
+/// is higher than the kept one's: the serial kept, or None when nothing newer was there (none published included). Before
+/// [`pins::install`], which takes the set kept for the run.
+pub fn refresh_pins(path: &Path) -> Result<Option<u64>, String> {
+    refresh_pins_from(&http::agent(PINS_TIMEOUT), pins::URL, path, &pins::PUBLIC_KEY)
+}
+
+fn refresh_pins_from(agent: &ureq::Agent, url: &str, path: &Path, key: &[u8; 32]) -> Result<Option<u64>, String> {
+    use std::io::Read;
+    let response = match agent.get(url).call() {
+        Ok(response) => response,
+        Err(ureq::Error::StatusCode(404)) => return Ok(None),
+        Err(error) => return Err(format!("Straydog pins: {error}")),
+    };
+    let mut bytes = Vec::new();
+    response.into_body().into_reader().take(pins::MOST_BYTES as u64 + 1).read_to_end(&mut bytes)
+        .map_err(|exc| format!("Straydog pins: {exc}"))?;
+    keep_pins_if_newer(&bytes, path, key)
+}
+
+/// Keep `bytes` at `path` when they are a set signed with `key` and newer than the one kept there (written whole, then renamed
+/// over it: a reader finds the one or the other).
+fn keep_pins_if_newer(bytes: &[u8], path: &Path, key: &[u8; 32]) -> Result<Option<u64>, String> {
+    let published = pins::check_signed(bytes, key)?;
+    let kept = fs::read(path).ok().and_then(|kept| pins::check_signed(&kept, key).ok()).map_or(0, |kept| kept.serial);
+    if published.serial <= kept {
+        return Ok(None);
+    }
+    let failed = |exc: io::Error| format!("{}: {exc}", path.display());
+    fs::create_dir_all(path.parent().ok_or("Straydog pins: no folder")?).map_err(failed)?;
+    let partial = path.with_extension("signed.part");
+    fs::write(&partial, bytes).map_err(failed)?;
+    fs::rename(&partial, path).map_err(failed)?;
+    Ok(Some(published.serial))
+}
 
 /// The optional files of a bundle read on demand that a fetch adds to its shards: DeepSeek-V4.1's
 /// DSpark drafter and its vision encoder (a model without either pinned has nothing to add).
@@ -82,6 +134,7 @@ pub fn fetch_extras(root: &Path, id: bundle::Id, offline: bool, data_dir: Option
         assets::fetch_with(&agent, root, &entries, offline, false, progress).map_err(|error| error.to_string())?;
         build_vision(root, id, offline || !extras.vision, progress).map_err(|error| error.to_string())?;
         fetch_dspark(root, id, offline || !extras.dspark, progress).map_err(|error| error.to_string())?;
+        fetch_mmproj(root, id, offline || !extras.vision, progress).map_err(|error| error.to_string())?;
         return print_trees(root, id, &data_dir, false, progress);
     }
     match extras.table.as_deref().map(|precision| chosen_table(id, precision)).transpose()?.flatten() {
@@ -91,7 +144,7 @@ pub fn fetch_extras(root: &Path, id: bundle::Id, offline: bool, data_dir: Option
             let agent = http::agent(assets::TIMEOUT);
             assets::fetch_with(&agent, root, &entries, offline, true, progress).map_err(|error| error.to_string())?;
             let source = bundle::table_source(&table)?;
-            let url = format!("https://huggingface.co/{}/resolve/{}/{}", source.repository, source.revision, source.path);
+            let url = hf_url(&source.repository, &source.revision, &source.path);
             let directory = root.parent().unwrap_or(root).join(bundle::ENGRAM_DIRECTORY);
             assets::fetch_with(&agent, &directory, &[(table.asset, url)], offline, true, progress).map_err(|error| error.to_string())?;
         }
@@ -264,7 +317,7 @@ fn build_drafter(root: &Path, keep_source: bool, progress: Progress) -> io::Resu
         let done = AtomicU64::new(0);
         progress(stage, 0, total);
         let count = |bytes: u64| progress(stage, done.fetch_add(bytes, Ordering::Relaxed) + bytes, total);
-        let base = format!("https://huggingface.co/{}/resolve/{}/", drafter.repository, drafter.revision);
+        let base = hf_base(&drafter.repository, &drafter.revision);
         let agent = http::agent(mtp::TIMEOUT);
         mtp::fetch_source(&agent, &base, &drafter.tensors, &source, mtp::PIECE, &count)?;
     }
@@ -286,7 +339,7 @@ pub fn fetch_qwen_vision(root: &Path, model: &str, offline: bool, progress: Prog
     if offline && !target.is_file() {
         return Ok(None);
     }
-    let url = format!("https://huggingface.co/{}/resolve/{}/{}", source.repository, source.revision, source.path);
+    let url = hf_url(&source.repository, &source.revision, &source.path);
     assets::fetch_with(&http::agent(assets::TIMEOUT), root, &[(source.asset, url)], offline, true, progress).map_err(|error| error.to_string())?;
     Ok(Some(target))
 }
@@ -307,7 +360,7 @@ fn build_vision(root: &Path, id: bundle::Id, offline: bool, progress: Progress) 
         let done = AtomicU64::new(0);
         progress(stage, 0, total);
         let count = |bytes: u64| progress(stage, done.fetch_add(bytes, Ordering::Relaxed) + bytes, total);
-        let base = format!("https://huggingface.co/{}/resolve/{}/", source_pins.repository, source_pins.revision);
+        let base = hf_base(&source_pins.repository, &source_pins.revision);
         let agent = http::agent(mtp::TIMEOUT);
         mtp::fetch_source(&agent, &base, &source_pins.tensors, &source, mtp::PIECE, &count)?;
     }
@@ -322,7 +375,7 @@ fn build_vision(root: &Path, id: bundle::Id, offline: bool, progress: Progress) 
 
 /// Where DSpark's drafter is downloaded from, with its pin.
 fn dspark_entry(source: &bundle::DsparkSource) -> (bundle::Asset, String) {
-    (source.asset.clone(), format!("https://huggingface.co/{}/resolve/{}/{}", source.repository, source.revision, source.path))
+    (source.asset.clone(), hf_url(&source.repository, &source.revision, &source.path))
 }
 
 /// Download DSpark's drafter into `root/dspark` when the quantization's model has one pinned and it
@@ -336,6 +389,19 @@ fn fetch_dspark(root: &Path, id: bundle::Id, offline: bool, progress: Progress) 
     }
     let agent = http::agent(assets::TIMEOUT);
     assets::fetch_with(&agent, &root.join(bundle::DSPARK_DIRECTORY), &[dspark_entry(&source)], false, false, progress)
+}
+
+/// Download a model's vision projector (Inkling-2-Mini's mmproj) into `root/mmproj` when the bundle's model has one pinned and it is in
+/// neither of its directories ([`bundle::mmproj_in`]) yet; with `offline`, leave it missing (the model then reads no images).
+/// Authenticated by its SHA-256 before it is published; its verity tree then authenticates it for good.
+fn fetch_mmproj(root: &Path, id: bundle::Id, offline: bool, progress: Progress) -> io::Result<()> {
+    let Some(source) = bundle::mmproj_source(id).map_err(invalid)? else { return Ok(()) };
+    if offline || bundle::mmproj_in(root, id).map_err(invalid)?.is_some() {
+        return Ok(());
+    }
+    let agent = http::agent(assets::TIMEOUT);
+    let entry = (source.asset.clone(), hf_url(&source.repository, &source.revision, &source.path));
+    assets::fetch_with(&agent, &root.join(bundle::MMPROJ_DIRECTORY), &[entry], false, false, progress)
 }
 
 /// A file or an answer that is not what it must be (the reference's ValueError), as opposed
@@ -385,6 +451,59 @@ mod tests {
         fs::write(scratch.path().join("dspark").join(&asset.name), b"").unwrap();
         fetch_dspark(&root, bundle::Id::find(Some(bundle::DEEPSEEK), None, "IQ2_XS").unwrap(), false, &quiet).unwrap();
         assert!(!root.join("dspark").exists());
+    }
+}
+
+#[cfg(test)]
+mod pins_tests {
+    use super::*;
+    use crate::mock::{reply, Scratch, Server};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    fn signed(pair: &Ed25519KeyPair, serial: u64) -> Vec<u8> {
+        let body = serde_json::to_vec(&serde_json::json!({"schema": 1, "serial": serial, "moves": [
+            {"repository": "unsloth/Qwen4-35B-A3B-GGUF", "revision": "742bc191ff171a5678cc369d5d82436612426e23",
+             "to_revision": "85a51187d937d87d799be9a10fa30732ee31432c"}]})).unwrap();
+        let mut bytes = pair.sign(&body).as_ref().to_vec();
+        bytes.extend(body);
+        bytes
+    }
+
+    /// Decides: a published set is kept only when the release key signed it and it is newer than the kept one; none published yet
+    /// is no failure, and a set another key signed is refused and leaves the kept one as it was.
+    #[test]
+    fn a_published_set_is_kept_only_when_signed_and_newer() {
+        let document = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(document.as_ref()).unwrap();
+        let key: [u8; 32] = pair.public_key().as_ref().try_into().unwrap();
+        let other = Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap().as_ref()).unwrap();
+        let scratch = Scratch::new("pins");
+        let path = scratch.path().join("data").join(pins::FILE_NAME);
+        let agent = http::plain(PINS_TIMEOUT);
+        let serve = |bytes: Vec<u8>| Server::start(move |_| reply(200, &[], &bytes));
+        let missing = Server::start(|_| reply(404, &[], b"Entry not found"));
+        assert_eq!(refresh_pins_from(&agent, &missing.url, &path, &key), Ok(None));
+        assert!(!path.exists());
+        let first = serve(signed(&pair, 2));
+        assert_eq!(refresh_pins_from(&agent, &first.url, &path, &key), Ok(Some(2)));
+        assert_eq!(pins::check_signed(&fs::read(&path).unwrap(), &key).unwrap().serial, 2);
+        let older = serve(signed(&pair, 1));
+        assert_eq!(refresh_pins_from(&agent, &older.url, &path, &key), Ok(None));
+        let forged = serve(signed(&other, 7));
+        assert!(refresh_pins_from(&agent, &forged.url, &path, &key).unwrap_err().contains("signature"));
+        assert_eq!(pins::check_signed(&fs::read(&path).unwrap(), &key).unwrap().serial, 2);
+        let newer = serve(signed(&pair, 3));
+        assert_eq!(refresh_pins_from(&agent, &newer.url, &path, &key), Ok(Some(3)));
+        assert!(!path.with_extension("signed.part").exists());
+    }
+
+    /// With no set kept, every URL is the release's own: the moves change nothing until one is installed.
+    #[test]
+    fn without_a_kept_set_every_url_is_the_release_s() {
+        assert_eq!(hf_url("unsloth/Qwen4-35B-A3B-GGUF", "85a51187d937d87d799be9a10fa30732ee31432c", "mmproj-BF16.gguf"),
+                   "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/mmproj-BF16.gguf");
+        assert_eq!(hf_base("Qwen/Qwen3.8-Flash-Next", "de4b8e4d43b917e7706784d8bb445c9af86a3540"),
+                   "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/resolve/de4b8e4d43b917e7706784d8bb445c9af86a3540/");
     }
 }
 

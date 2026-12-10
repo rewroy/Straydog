@@ -35,6 +35,49 @@ pub(crate) static CACHED_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomi
 /// The bytes direct passes copied from the mapping ([`split_resident`]), since the process began (for a request's metrics).
 pub(crate) static CACHED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether a pass copies every layer's banks from the mapping by streaming stores, the pages staying in the working set ([`mapped_copies`]),
+/// instead of reading what is not in it from the file.
+pub(crate) static MAPPED_COPIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a read has brought the banks into memory: one of [`WARMING_TOKENS`] new tokens or more ([`mapped_copies`]'s `warm`).
+pub(crate) static WARM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The new tokens of a read that reads nearly every bank, after which the banks are in memory.
+pub(crate) const WARMING_TOKENS: usize = 1800;
+
+/// What the memory available leaves beside the banks for their pages to stay in the working set: the copies from the mapping are taken
+/// from a first read on only where it has the banks and this much more ([`mapped_copies`]).
+const MAPPED_MARGIN: u64 = 8 << 30;
+
+/// The memory available under which the copies from the mapping stop and the reads of the file come back ([`mapped_copies`]).
+const MAPPED_FLOOR: u64 = 6 << 30;
+
+/// Whether a prompt's experts are copied from the mapping (Windows): decided at the first read, from `available` and the `banks`, never
+/// before one has read the banks into memory (`warm`), and not while the memory available is under [`MAPPED_FLOOR`].
+pub(crate) fn mapped_copies(banks: u64, available: u64, warm: bool) -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static ROOM: AtomicU8 = AtomicU8::new(0);
+    if ROOM.load(Ordering::Relaxed) == 0 {
+        let room = available >= banks.saturating_add(MAPPED_MARGIN);
+        ROOM.store(if room { 1 } else { 2 }, Ordering::Relaxed);
+        eprintln!("Straydog bank copies: {} (banks {:.1} GiB, {:.1} GiB available)", if room { "from the mapping after a first read" } else { "read from the files" },
+                  banks as f64 / (1u64 << 30) as f64, available as f64 / (1u64 << 30) as f64);
+    }
+    cfg!(windows) && ROOM.load(Ordering::Relaxed) == 1 && warm && available >= MAPPED_FLOOR
+}
+
+/// `source` into `target` by streaming stores where the native library is linked, else by a plain copy.
+fn copy_streaming(target: &mut [u8], source: &[u8]) {
+    #[cfg(feature = "gpu")]
+    {
+        // SAFETY: two slices of the same length, the target writable; the call reads and writes only them.
+        if unsafe { straydog_gpu::ffi::sd_stream_copy(target.as_mut_ptr(), source.as_ptr(), target.len() as u64) } == 0 {
+            return;
+        }
+    }
+    target.copy_from_slice(source);
+}
+
 /// The most a copy or a read of a layer's chunks takes at once ([`split_resident`]): the readers' piece.
 const RESIDENT_PIECE: usize = 32 << 20;
 
@@ -110,15 +153,18 @@ fn resident_runs(total: usize, mapped: usize, pages: &[bool]) -> Vec<(usize, usi
 
 /// A role's span split into runs ([`resident_runs`]): those in memory to `copies`, the others to `reads` (around the cache, as a direct pass
 /// reads). Returns the bytes to be copied.
-fn split_resident<'a>(role: &Role, target: &'a mut [u8], reads: &mut Vec<VerifiedRead<'a>>, copies: &mut Vec<MappedPiece<'a>>) -> usize {
+fn split_resident<'a>(role: &Role, target: &'a mut [u8], reads: &mut Vec<VerifiedRead<'a>>, copies: &mut Vec<MappedPiece<'a>>, all: bool) -> usize {
     let total = target.len();
     // (the span's first byte in the mapping: the prefix before the tensor is the same file's, which the mapping holds too; the span's
     // aligned end past the tensor is looked up no further than the tensor's end)
     let base = role.mapped.0.wrapping_sub(role.prefix);
     let mapped = (role.prefix + role.mapped.1).min(total);
     // SAFETY: inside the file's mapping, which outlives the pass; only its pages' state is asked.
-    let pages = (role.mapped.0 != 0).then(|| storage::resident_pages(unsafe { std::slice::from_raw_parts(base as *const u8, mapped) },
-                                                                       RESIDENT_UNIT)).flatten();
+    // (`all`: every page taken as in memory, the copies from the mapping faulting in what is not: MAPPED_COPIES)
+    let pages = if all && role.mapped.0 != 0 { Some(vec![true; mapped.div_ceil(ALIGN)]) } else {
+        (role.mapped.0 != 0).then(|| storage::resident_pages(unsafe { std::slice::from_raw_parts(base as *const u8, mapped) },
+                                                              RESIDENT_UNIT)).flatten()
+    };
     let Some(pages) = pages.filter(|pages| pages.iter().any(|page| *page)) else {
         reads.push(VerifiedRead { file: role.file.clone(), file_index: role.file_index, offset: role.offset, target, verifier: role.verifier.clone() });
         return 0;
@@ -140,7 +186,7 @@ fn split_resident<'a>(role: &Role, target: &'a mut [u8], reads: &mut Vec<Verifie
 
 /// Copy `copies` from the mapping on [`RESIDENT_COPIERS`] threads, each run checked as a read's bytes are: in pieces of at most
 /// [`RESIDENT_PIECE`], dealt by their bytes ([`deal_by_bytes`]).
-fn copy_resident(copies: &mut [MappedPiece<'_>]) -> Result<(), String> {
+fn copy_resident(copies: &mut [MappedPiece<'_>], streaming: bool) -> Result<(), String> {
     if copies.is_empty() { return Ok(()); }
     let mut pieces: Vec<MappedPiece<'_>> = Vec::new();
     for (source, piece, offset, file, verifier) in copies.iter_mut() {
@@ -153,7 +199,8 @@ fn copy_resident(copies: &mut [MappedPiece<'_>]) -> Result<(), String> {
             at += len;
         }
     }
-    let threads = RESIDENT_COPIERS.min(pieces.len());
+    // (the copies from the mapping take a whole pass's banks, each checked: twice the threads, the checks' SHA-256 taking 2.0-2.6 GB/s a core)
+    let threads = (if streaming { 2 * RESIDENT_COPIERS } else { RESIDENT_COPIERS }).min(pieces.len());
     let dealt = deal_by_bytes(&pieces.iter().map(|piece| piece.1.len()).collect::<Vec<_>>(), threads);
     let mut shares: Vec<Vec<MappedPiece<'_>>> = (0..threads).map(|_| Vec::new()).collect();
     for (piece, thread) in pieces.into_iter().zip(dealt) { shares[thread].push(piece); }
@@ -161,7 +208,8 @@ fn copy_resident(copies: &mut [MappedPiece<'_>]) -> Result<(), String> {
         let workers: Vec<_> = shares.into_iter().map(|share| scope.spawn(move || -> Result<(), String> {
             for (source, piece, offset, file, verifier) in share {
                 // SAFETY: split_resident took the run inside the file's mapping, which outlives the pass; read only.
-                piece.copy_from_slice(unsafe { std::slice::from_raw_parts(source as *const u8, piece.len()) });
+                let from = unsafe { std::slice::from_raw_parts(source as *const u8, piece.len()) };
+                if streaming { copy_streaming(piece, from); } else { piece.copy_from_slice(from); }
                 verifier(file, offset, piece)?;
             }
             Ok(())
@@ -207,7 +255,8 @@ impl Plan {
             self.roles.iter().map(|r| r.bytes as u64).sum());
         // (a direct plan takes the chunks of its layer that are in memory from the mapping: the pages a reply's experts touched or the bank
         // read back after it brought in, not from the drive again; checked as every read is)
-        let resident = self.direct;
+        let mapped = MAPPED_COPIES.load(std::sync::atomic::Ordering::Relaxed);
+        let resident = self.direct || mapped;
         let mut tail = &mut buffer.as_mut_slice()[..self.bytes];
         if !resident {
             let mut ranges = Vec::new();
@@ -229,7 +278,7 @@ impl Plan {
                 let (target, remaining) = std::mem::take(&mut tail).split_at_mut(role.length);
                 tail = remaining;
                 let mut ranges = Vec::new();
-                copied += split_resident(role, target, &mut ranges, &mut copies);
+                copied += split_resident(role, target, &mut ranges, &mut copies, mapped);
                 if !ranges.is_empty() {
                     reads.push(scope.spawn(move || reader.read_verified(&mut ranges)));
                 }
@@ -238,7 +287,7 @@ impl Plan {
                 CACHED_LAYERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 CACHED_BYTES.fetch_add(copied as u64, std::sync::atomic::Ordering::Relaxed);
             }
-            let copied = copy_resident(&mut copies);
+            let copied = copy_resident(&mut copies, mapped);
             for read in reads {
                 read.join().unwrap_or_else(|_| Err("a bank read panicked".into()))?;
             }

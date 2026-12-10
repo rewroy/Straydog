@@ -142,11 +142,15 @@ fn every_pass_runs_at_its_level() {
 /// A model that changes level between passes gives each pass the results of the model at that level: close to the pass of a model that
 /// ran at that level throughout, and as close as two runs of the same levels are to each other. Not equal bit for bit in either case: the
 /// level decides which device computes an expert, and which experts the slots hold at a moment depends on timing (docs/DESIGN.md, partial
-/// residency).
+/// residency). Compared with every INT8 path off (`Exact`): with them, an expert's INT8 rounding is the device's, and where a run's
+/// experts were computed moved the logits of two runs of one script by up to 0.137 (relative) through the layers, half the runs past
+/// what two runs at one level differed by; with them off, the passes after a change were within 3e-4 of a run at their level throughout
+/// (2026-12-09, Qwen3.8 UD-IQ1_S).
 #[test]
 fn passes_after_a_change_have_the_results_of_their_level() {
     let Some(root) = common::model_env("STRAYDOG_MODEL", "the UD-IQ1_S model bundle directory") else { return };
     let _gpu = GPUS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _exact = Exact::on();
     let script: Vec<u32> = [2, 0, 1, 2, 0, 1].iter().flat_map(|level| [*level; 3]).collect();
     let passes = script.len();
     // What two runs that never change level differ by. Which experts the slots hold at a moment, and so which device computes an expert,
@@ -172,6 +176,33 @@ fn passes_after_a_change_have_the_results_of_their_level() {
         eprintln!("level {level}: {compared} passes compared with a run at that level throughout, the worst relative difference {worst:.2e}");
         assert!(compared >= 3, "level {level}: too few passes before the tokens parted ({compared})");
         assert!(worst < tolerance, "level {level}: {worst} against {tolerance}");
+    }
+}
+
+/// Every INT8 path off for the models made while it lives (decode projections, the GPU's expert pairs and downs, the CPU's experts), and
+/// back as they were when it goes, a failed assertion's unwinding included. The models a test makes read these when they are made.
+struct Exact(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+impl Exact {
+    const SWITCHES: [&'static str; 4] = ["STRAYDOG_Q8", "STRAYDOG_EXPERT_Q8", "STRAYDOG_MOE_DOWN_Q8", "STRAYDOG_CPU_INT8"];
+
+    fn on() -> Exact {
+        let held = Self::SWITCHES.iter().map(|name| (*name, std::env::var_os(name))).collect();
+        for name in Self::SWITCHES {
+            std::env::set_var(name, "0");
+        }
+        Exact(held)
+    }
+}
+
+impl Drop for Exact {
+    fn drop(&mut self) {
+        for (name, value) in &self.0 {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
     }
 }
 

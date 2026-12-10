@@ -82,6 +82,8 @@ fn generated_block(kind: u32, random: &mut Random) -> Vec<u8> {
         12 | 13 => { half(&mut block, 0); half(&mut block, 2); }
         14 => half(&mut block, 208),
         39 => block[0] = 118 + (random.next() % 8) as u8,
+        // (NVFP4: four UE4M3 group scales of moderate size)
+        40 => for scale in &mut block[..4] { *scale = 0x30 + (random.next() % 0x30) as u8; },
         29 => {
             let bits = 0x1c00 + (random.next() % 0x1800) as u16;
             for k in 0..4 {
@@ -94,7 +96,7 @@ fn generated_block(kind: u32, random: &mut Random) -> Vec<u8> {
 }
 
 /// The CPU expert engine's formats.
-const CPU_KINDS: [u32; 16] = [6, 8, 10, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 39];
+const CPU_KINDS: [u32; 17] = [6, 8, 10, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 39, 40];
 
 fn load_tables() {
     straydog_engine::gpu::load_iq_tables().unwrap();
@@ -209,6 +211,45 @@ fn cpu_rows_int8_pair(kind: u32, level: i32, rows: &[u8], count: usize, x0: &[f3
     (status == 0).then_some((out0, out1))
 }
 
+/// Two routes of one expert through the F32 pair kernels (sd_cpu_rows_pair): weights unpacked once for both x0 and x1.
+fn cpu_rows_pair(kind: u32, level: i32, rows: &[u8], count: usize, x0: &[f32], x1: &[f32]) -> Option<(Vec<f32>, Vec<f32>)> {
+    let (mut out0, mut out1) = (vec![0f32; count], vec![0f32; count]);
+    // SAFETY: `count` rows of len/count bytes each against two x of their width.
+    let status = unsafe {
+        ffi::sd_cpu_rows_pair(kind as i32, level, rows.as_ptr(), (rows.len() / count) as u64, count as u32, x0.as_ptr(), x1.as_ptr(),
+                              x0.len() as u64, out0.as_mut_ptr(), out1.as_mut_ptr())
+    };
+    (status == 0).then_some((out0, out1))
+}
+
+#[test]
+fn k_quant_f32_pair_rows_sum_as_each_route_alone() {
+    load_tables();
+    let mut random = Random(29);
+    let levels: Vec<i32> = [(1, "avx2"), (2, "avx512f")].into_iter()
+        .filter(|(_, feature)| match *feature { "avx2" => std::is_x86_feature_detected!("avx2"), _ => std::is_x86_feature_detected!("avx512f") })
+        .map(|(level, _)| level).collect();
+    for kind in [12u32, 13, 14] {
+        let (values, _) = formats::block(kind).unwrap();
+        for cols in [512usize, 2048] {
+            for rows in [1usize, 2, 3, 5, 32] {
+                let data: Vec<u8> = (0..rows * cols / values).flat_map(|_| generated_block(kind, &mut random)).collect();
+                let x0: Vec<f32> = (0..cols).map(|_| random.activation()).collect();
+                let x1: Vec<f32> = (0..cols).map(|_| random.activation()).collect();
+                let ref0 = cpu_rows(kind, 0, &data, rows, &x0).unwrap();
+                let ref1 = cpu_rows(kind, 0, &data, rows, &x1).unwrap();
+                let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                for &level in &levels {
+                    let (out0, out1) = cpu_rows_pair(kind, level, &data, rows, &x0, &x1).expect("K-quant F32 pair kernel");
+                    assert_eq!(bits(&out0), bits(&ref0), "kind {kind} cols {cols} rows {rows} level {level} x0");
+                    assert_eq!(bits(&out1), bits(&ref1), "kind {kind} cols {cols} rows {rows} level {level} x1");
+                }
+                assert!(cpu_rows_pair(kind, 0, &data, rows, &x0, &x1).is_none());
+            }
+        }
+    }
+}
+
 /// Two routes of one expert take one decoding of its rows (the AVX-512 pair kernels, with GFNI and VNNI and without, and AVX2's for gate
 /// and up): each route's sums are, bit for bit, those of the route alone, for IQ2_XXS and IQ2_S gate and up rows and Q2_0 down rows, even
 /// and odd counts of rows; where there is no pair kernel (the scalar reference) the hook says so.
@@ -218,7 +259,7 @@ fn a_pair_of_routes_sums_as_each_route_alone() {
     let mut random = Random(23);
     let avx512 = std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw")
         && std::is_x86_feature_detected!("avx512vbmi");
-    for (kind, cols) in [(16u32, 2560usize), (22, 2560), (42, 640)] {
+    for (kind, cols) in [(12u32, 2048usize), (13, 2048), (14, 512), (16, 2560), (22, 2560), (42, 640)] {
         let (values, _) = formats::block(kind).unwrap();
         for rows in [1usize, 2, 5, 32] {
             let data: Vec<u8> = (0..rows * cols / values).flat_map(|_| generated_block(kind, &mut random)).collect();
@@ -247,7 +288,7 @@ fn cpu_integer_rows_equal_their_scalar_kernels_and_err_by_the_rounding_of_x_alon
     let mut random = Random(9);
     let avx512 = std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw")
         && std::is_x86_feature_detected!("avx512vbmi");
-    for (kind, cols, block) in [(16u32, 2560usize, 256usize), (22, 2560, 256), (42, 640, 64)] {
+    for (kind, cols, block) in [(12u32, 2048usize, 256usize), (13, 2048, 256), (14, 512, 256), (16, 2560, 256), (22, 2560, 256), (42, 640, 64)] {
         let (values, _) = formats::block(kind).unwrap();
         let rows = 7;
         let data: Vec<u8> = (0..rows * cols / values).flat_map(|_| generated_block(kind, &mut random)).collect();

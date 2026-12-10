@@ -51,6 +51,9 @@ pub enum Markup {
     /// DeepSeek-V4.1: the first `</think>` ends the reasoning, the answer is verbatim, and a
     /// `<｜DSML｜ calls>` block after a blank line holds the tool calls.
     Dsml,
+    /// Inkling-2-Mini: the reply is segments of its own tokens ([`InklingSplitter`]): `<|content_thinking|>` reasoning, `<|content_text|>`
+    /// answer, `<|message_model|>NAME<|content_invoke_tool_json|>` a call's JSON, each up to `<|end_message|>`.
+    Inkling,
 }
 
 impl Markup {
@@ -61,6 +64,7 @@ impl Markup {
             "qwen4exp" if model == crate::bundle::QWEN4 => Some(Markup::Qwen4),
             "qwen4exp" => Some(Markup::Qwen),
             "deepseek41" => Some(Markup::Dsml),
+            "inkling2_loop" => Some(Markup::Inkling),
             _ => None,
         }
     }
@@ -156,7 +160,8 @@ impl ReasoningSplitter {
         let mut buffer = std::mem::take(&mut self.carry) + text;
         let close = match self.markup {
             Markup::Qwen => line_tag(&buffer, THINK_CLOSE, self.line_start),
-            Markup::Qwen4 | Markup::Dsml => buffer.find(THINK_CLOSE),
+            // (Inkling-2-Mini's replies go to InklingSplitter: none reaches here)
+            Markup::Qwen4 | Markup::Dsml | Markup::Inkling => buffer.find(THINK_CLOSE),
         };
         if let Some(end) = close {
             self.reasoning = false;
@@ -361,7 +366,7 @@ impl ToolCallSplitter {
         let mut buffer = std::mem::take(&mut self.carry) + text;
         let (open, start) = match self.format {
             Markup::Qwen => (TOOL_CALL_OPEN, line_tag(&buffer, TOOL_CALL_OPEN, self.line_start)),
-            Markup::Qwen4 => (TOOL_CALL_OPEN, buffer.find(TOOL_CALL_OPEN)),
+            Markup::Qwen4 | Markup::Inkling => (TOOL_CALL_OPEN, buffer.find(TOOL_CALL_OPEN)),
             Markup::Dsml => (DSML_CALLS_OPEN, buffer.find(DSML_CALLS_OPEN)),
         };
         if let Some(start) = start {
@@ -387,7 +392,7 @@ impl ToolCallSplitter {
         let carry = std::mem::take(&mut self.carry);
         let Some(markup) = self.markup.take() else { return (carry, Vec::new()) };
         let parsed = match self.format {
-            Markup::Qwen | Markup::Qwen4 => match self.parse(&markup) {
+            Markup::Qwen | Markup::Qwen4 | Markup::Inkling => match self.parse(&markup) {
                 Some(calls) => Some((calls, 0, String::new())),
                 None => {
                     let repaired = self.repair(&markup);
@@ -1791,5 +1796,196 @@ mod tests {
         let mut stop = StopMatcher::new(&["END".into()]);
         assert_eq!(stop.feed("hello E"), "hello ");
         assert_eq!(stop.finish(), "E");
+    }
+}
+
+/// Inkling-2-Mini's reply ([`Markup::Inkling`]) as reasoning, answer and tool calls. The reply is segments, each opened by a content
+/// token and closed by `<|end_message|>`: `<|content_thinking|>` (reasoning), `<|content_text|>` (the answer, as are
+/// `<|content_invoke_tool_text|>` and `<|content_tool_error|>`: the reference's response_template reads them so), and a tool call's
+/// `<|content_invoke_tool_json|>`, whose JSON is `{"name": …, "args": {…}}` and whose segment header (after `<|message_model|>`) names the
+/// tool. `<|message_model|>` starts a later segment, `<|content_model_end_sampling|>` ends the reply. A marker split across pieces of the
+/// text waits for its end.
+pub struct InklingSplitter {
+    carry: String,
+    state: InklingSegment,
+    header: String,
+    call: String,
+    calls: Vec<ToolCall>,
+    /// Calls whose JSON did not parse (released as text).
+    pub dropped: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum InklingSegment {
+    Header,
+    Thinking,
+    Text,
+    Call,
+    Done,
+}
+
+impl Default for InklingSplitter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InklingSplitter {
+    pub fn new() -> InklingSplitter {
+        InklingSplitter { carry: String::new(), state: InklingSegment::Header, header: String::new(), call: String::new(), calls: Vec::new(),
+                          dropped: 0 }
+    }
+
+    /// The answer and the reasoning in `text` (the reply's next piece).
+    pub fn feed(&mut self, text: &str) -> (String, String) {
+        self.carry.push_str(text);
+        let (mut content, mut thought) = (String::new(), String::new());
+        loop {
+            let Some(at) = self.carry.find("<|") else {
+                // (a "<" at the end may begin a marker)
+                let keep = usize::from(self.carry.ends_with('<'));
+                let all: String = self.carry.drain(..self.carry.len() - keep).collect();
+                self.text(&all, &mut content, &mut thought);
+                break;
+            };
+            let before = self.carry[..at].to_string();
+            self.text(&before, &mut content, &mut thought);
+            self.carry.drain(..at);
+            // (a marker is "<|", lowercase letters, digits and underscores, "|>": anything else after the "<|" is the text's own)
+            let name = self.carry[2..].bytes().take_while(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'_').count();
+            let rest = &self.carry[2 + name..];
+            if rest.starts_with("|>") && name > 0 {
+                let marker = self.carry[..2 + name + 2].to_string();
+                self.carry.drain(..2 + name + 2);
+                self.marker(&marker, &mut content, &mut thought);
+            } else if (rest.is_empty() || rest == "|") && name < 48 {
+                // (a marker still being written)
+                break;
+            } else {
+                let head = self.carry[..2].to_string();
+                self.carry.drain(..2);
+                self.text(&head, &mut content, &mut thought);
+            }
+        }
+        (content, thought)
+    }
+
+    fn text(&mut self, text: &str, content: &mut String, thought: &mut String) {
+        match self.state {
+            InklingSegment::Header => self.header.push_str(text),
+            InklingSegment::Thinking => thought.push_str(text),
+            InklingSegment::Text => content.push_str(text),
+            InklingSegment::Call => self.call.push_str(text),
+            InklingSegment::Done => {}
+        }
+    }
+
+    fn marker(&mut self, marker: &str, content: &mut String, thought: &mut String) {
+        match marker {
+            "<|content_thinking|>" => self.state = InklingSegment::Thinking,
+            "<|content_text|>" | "<|content_invoke_tool_text|>" | "<|content_tool_error|>" => self.state = InklingSegment::Text,
+            "<|content_invoke_tool_json|>" => {
+                self.state = InklingSegment::Call;
+                self.call.clear();
+            }
+            "<|end_message|>" => {
+                if self.state == InklingSegment::Call {
+                    self.close_call(content);
+                }
+                self.state = InklingSegment::Header;
+                self.header.clear();
+            }
+            "<|message_model|>" => {
+                self.state = InklingSegment::Header;
+                self.header.clear();
+            }
+            "<|content_model_end_sampling|>" => self.state = InklingSegment::Done,
+            other => self.text(other, content, thought),
+        }
+    }
+
+    fn close_call(&mut self, content: &mut String) {
+        let json = std::mem::take(&mut self.call);
+        let parsed = crate::pyjson::parse(json.trim()).ok();
+        let name = parsed.as_ref().and_then(|value| value.get("name")).and_then(|name| name.as_str().map(str::to_string))
+            .unwrap_or_else(|| self.header.trim().to_string());
+        let arguments = parsed.as_ref().and_then(|value| value.get("args")).map(crate::pyjson::dumps);
+        match arguments {
+            Some(arguments) if !name.is_empty() => {
+                self.calls.push(ToolCall { index: self.calls.len(), id: format!("call_{}", random_hex(24)), name, arguments, namespace: None });
+            }
+            _ => {
+                self.dropped += 1;
+                content.push_str(&json);
+            }
+        }
+    }
+
+    /// The text still held (a marker never finished) and the calls, once the reply has ended.
+    pub fn finish(&mut self) -> (String, String, Vec<ToolCall>) {
+        let (mut content, mut thought) = (String::new(), String::new());
+        let held = std::mem::take(&mut self.carry);
+        self.text(&held, &mut content, &mut thought);
+        if self.state == InklingSegment::Call && !self.call.is_empty() {
+            self.close_call(&mut content);
+        }
+        (content, thought, std::mem::take(&mut self.calls))
+    }
+}
+
+#[cfg(test)]
+mod inkling_tests {
+    use super::*;
+
+    fn split_in_pieces(text: &str, size: usize) -> (String, String, Vec<ToolCall>) {
+        let mut splitter = InklingSplitter::new();
+        let (mut content, mut thought) = (String::new(), String::new());
+        let chars: Vec<char> = text.chars().collect();
+        for piece in chars.chunks(size) {
+            let (c, t) = splitter.feed(&piece.iter().collect::<String>());
+            content.push_str(&c);
+            thought.push_str(&t);
+        }
+        let (c, t, calls) = splitter.finish();
+        content.push_str(&c);
+        thought.push_str(&t);
+        (content, thought, calls)
+    }
+
+    /// Decides: Inkling-2-Mini's segments come apart as reasoning, answer and calls however the text arrives, a marker split across
+    /// its pieces included.
+    #[test]
+    fn inkling_segments_split_into_reasoning_answer_and_calls() {
+        let text = "<|message_model|><|content_thinking|>Need the tool.<|end_message|><|message_model|><|content_text|>Checking.<|end_message|>\
+<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Tokyo\"}}<|end_message|>\
+<|content_model_end_sampling|>";
+        for size in [1, 3, 7, 1000] {
+            let (content, thought, calls) = split_in_pieces(text, size);
+            assert_eq!((thought.as_str(), content.as_str()), ("Need the tool.", "Checking."), "pieces of {size}");
+            assert_eq!(calls.len(), 1);
+            assert_eq!((calls[0].name.as_str(), calls[0].arguments.as_str()), ("get_weather", "{\"city\": \"Tokyo\"}"));
+        }
+    }
+
+    /// Decides: the segments the reference reads as answer text besides `<|content_text|>` (a text tool invocation, a tool error) are the
+    /// answer's, not dropped with the segment's header.
+    #[test]
+    fn inkling_text_invocations_and_tool_errors_are_answer_text() {
+        let text = "<|message_model|>shell<|content_invoke_tool_text|>ls -la<|end_message|><|message_model|><|content_tool_error|>no such tool\
+<|end_message|><|content_model_end_sampling|>";
+        for size in [1, 4, 1000] {
+            let (content, thought, calls) = split_in_pieces(text, size);
+            assert_eq!((content.as_str(), thought.as_str(), calls.len()), ("ls -lano such tool", "", 0), "pieces of {size}");
+        }
+    }
+
+    /// Decides: a "<|" of the answer itself stays the answer's, and the marker after it still ends the segment.
+    #[test]
+    fn inkling_text_keeps_its_own_angle_bars() {
+        let text = "<|message_model|><|content_text|>a <| b |> c<|end_message|><|content_model_end_sampling|>";
+        for size in [1, 2, 1000] {
+            let (content, thought, calls) = split_in_pieces(text, size);
+            assert_eq!((content.as_str(), thought.as_str(), calls.len()), ("a <| b |> c", "", 0), "pieces of {size}");
+        }
     }
 }

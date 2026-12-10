@@ -519,6 +519,93 @@ impl Chooser {
     }
 }
 
+/// Copies a long match's copy is timed at, at each of its two widths, before either is kept.
+pub const COPY_SAMPLES: usize = 8;
+/// Of the copies after that, one in this many takes the width not kept, so that what its pass costs stays current.
+pub const COPY_RECHECK: u64 = 16;
+/// Copies a width's window holds, and the drafts the copies' acceptance is told from.
+const COPY_WINDOW: usize = 32;
+const COPY_DRAFTS: usize = 128;
+
+/// How many drafts a long match's copy verifies on a partially resident model: one, or the most a pass takes, chosen by what a copy's pass
+/// costs at each and how many of a copy's drafts are kept. A copy is kept nearly whole, so the wider pays where a pass's rows cost little
+/// beside its first (an RTX 5070 Ti, Qwen4 UD-Q4_K_XL in 9.5 GiB: four rows 19.2 ms, two 12.7; an edit at 150 tok/s with three against 130
+/// with one) and not where each costs as much (an R9700, Qwen3.8 UD-IQ2_XS in 5.5 GiB: four rows 72.2 ms, two 35.4; the edit 2-3% slower
+/// with three). The drafter's width says nothing of it: its passes are of other text, which costs another amount a pass. The first copies
+/// take the two widths in turn until each has [`COPY_SAMPLES`]; then the width in force changes only to one whose token costs [`MARGIN`]
+/// less by more than [`CONFIDENCE`] of its error (as the drafter's does, [`choose`]), and one copy in [`COPY_RECHECK`] takes the other.
+/// A token's cost is a pass's (the mean without the slowest eighth) over the tokens a pass gives, one and the drafts kept: a draft is kept
+/// at the share the copies' drafts were (both widths' together, each draft only after the one before it).
+pub struct CopyWidth {
+    most: usize,
+    /// Seconds of a copy's pass at one draft, and at `most`.
+    seconds: [Window; 2],
+    /// Of the copies' drafts that were verified (those up to the first refused), 1 where it was kept.
+    kept: Window,
+    /// The wider is in force.
+    wide: bool,
+    /// Copies timed, and whether the width in force has been said.
+    copies: u64,
+    said: bool,
+    /// The first copy at each width is not timed: the layers' graphs for its rows may be captured in it.
+    cold: [bool; 2],
+}
+
+impl CopyWidth {
+    /// Copies of one draft or `most` (two or more).
+    pub fn new(most: usize) -> CopyWidth {
+        CopyWidth { most, seconds: [Window::new(COPY_WINDOW), Window::new(COPY_WINDOW)], kept: Window::new(COPY_DRAFTS), wide: false, copies: 0,
+                    said: false, cold: [true; 2] }
+    }
+
+    /// The drafts the next copy is to take.
+    pub fn drafts(&self) -> usize {
+        let wide = if self.seconds.iter().any(|window| window.values.len() < COPY_SAMPLES) {
+            // (in turn while either has too few: the one with fewer, one draft first)
+            self.seconds[1].values.len() < self.seconds[0].values.len()
+        } else if (self.copies + 1) % COPY_RECHECK == 0 {
+            !self.wide
+        } else {
+            self.wide
+        };
+        if wide { self.most } else { 1 }
+    }
+
+    /// What a token costs at `drafts` drafts, of a pass at `index` (0: one draft, 1: `most`) with each draft kept at `share`.
+    fn estimate(&self, drafts: usize, index: usize, share: f64) -> Option<Estimate> {
+        let (seconds, error) = self.seconds[index].seconds_from(COPY_SAMPLES)?;
+        let tokens: f64 = (0..=drafts).map(|at| share.powi(at as i32)).sum();
+        Some(Estimate { drafts, seconds: seconds / tokens, error: error / tokens })
+    }
+
+    /// A copy of `drafts` drafts, `asked` of it ([`CopyWidth::drafts`]: one that ran out of its match sooner is not timed), kept `accepted`
+    /// and took `seconds`. The log line, where the width in force is told for the first time or changes.
+    pub fn record(&mut self, asked: usize, drafts: usize, accepted: usize, seconds: f64) -> Option<String> {
+        if drafts != asked || !(asked == 1 || asked == self.most) {
+            return None;
+        }
+        let index = usize::from(asked == self.most);
+        if std::mem::replace(&mut self.cold[index], false) {
+            return None;
+        }
+        self.copies += 1;
+        self.seconds[index].push(seconds);
+        for at in 0..asked.min(accepted + 1) {
+            self.kept.push(f64::from(at < accepted));
+        }
+        let (share, _) = self.kept.share()?;
+        let (Some(one), Some(wide)) = (self.estimate(1, 0, share), self.estimate(self.most, 1, share)) else { return None };
+        let now = choose(&[one, wide], if self.wide { self.most } else { 1 }) == self.most;
+        if now == self.wide && self.said {
+            return None;
+        }
+        (self.wide, self.said) = (now, true);
+        Some(format!("Straydog copies: 1 draft {:.1} ms/token, {} drafts {:.1} (a pass of 2 rows {:.1}, {} rows {:.1} ms; kept {share:.2}); taking {}",
+                     one.seconds * 1e3, self.most, wide.seconds * 1e3, one.seconds * 1e3 * (1.0 + share), self.most + 1,
+                     wide.seconds * 1e3 * (0..=self.most).map(|at| share.powi(at as i32)).sum::<f64>(), if now { self.most } else { 1 }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -995,5 +1082,65 @@ mod tests {
         let mut cheaper = Machine::new(8.5, [8.5, 8.8, 9.0, 9.2], [0.93, 0.75, 0.7]);
         let run = run(&mut chooser, &mut cheaper, 8000);
         assert_eq!(run.drafts, 3, "{:?}", run.lines);
+    }
+
+    /// `copies` copies through `width`, each taking what it asks for, kept whole at `kept` a draft (each draft only after the one before
+    /// it) and costing `cost[rows - 1]` ms with a tenth of noise: the drafts each copy took, and the log lines.
+    fn copies(width: &mut CopyWidth, cost: [f64; 4], kept: f64, copies: usize, seed: u64) -> (Vec<usize>, Vec<String>) {
+        let mut machine = Machine::new(0.0, cost, [kept; 3]).noisy(0.1, seed);
+        let (mut taken, mut lines) = (Vec::new(), Vec::new());
+        for _ in 0..copies {
+            let asked = width.drafts();
+            let accepted = (0..asked).take_while(|_| machine.next() < kept).count();
+            let seconds = cost[asked] * (1.0 + 0.1 * (2.0 * machine.next() - 1.0)) * 1e-3;
+            taken.push(asked);
+            lines.extend(width.record(asked, asked, accepted, seconds));
+        }
+        (taken, lines)
+    }
+
+    /// Where a pass's rows cost little beside its first (an RTX 5070 Ti: four rows 19.2 ms, two 12.7), copies kept whole take three drafts
+    /// once both widths are timed, and one copy in [`COPY_RECHECK`] goes on taking one.
+    #[test]
+    fn copies_take_the_widest_where_rows_cost_little() {
+        for seed in 1..=8 {
+            let mut width = CopyWidth::new(3);
+            let (taken, lines) = copies(&mut width, [9.0, 12.7, 16.1, 19.2], 0.98, 400, seed);
+            assert_eq!(&taken[..6], &[1, 1, 3, 3, 1, 3], "the first copies take the two in turn (the first at each untimed)");
+            assert_eq!(width.drafts(), 3, "seed {seed}: {lines:?}");
+            let after = &taken[2 * COPY_SAMPLES + 2..];
+            let ones = after.iter().filter(|&&drafts| drafts == 1).count();
+            let rechecks = after.len() / COPY_RECHECK as usize;
+            assert!(ones + 1 >= rechecks && ones <= rechecks + 1, "seed {seed}: {ones} of {}: {lines:?}", after.len());
+            assert_eq!(lines.len(), 1, "seed {seed}: {lines:?}");
+            assert!(lines[0].starts_with("Straydog copies: 1 draft ") && lines[0].ends_with("; taking 3"), "{}", lines[0]);
+        }
+    }
+
+    /// Where each row costs about what the first does (an R9700: four rows 72.2 ms, two 35.4), copies keep one draft.
+    #[test]
+    fn copies_take_one_where_each_row_costs_as_much() {
+        for seed in 1..=8 {
+            let mut width = CopyWidth::new(3);
+            let (_, lines) = copies(&mut width, [20.0, 35.4, 54.0, 72.2], 0.98, 400, seed);
+            assert_eq!(width.drafts(), 1, "seed {seed}: {lines:?}");
+            assert!(lines.iter().all(|line| line.ends_with("; taking 1")), "seed {seed}: {lines:?}");
+        }
+    }
+
+    /// A copy that ran out of its match before the drafts asked for is not timed, nor one of a width the chooser does not take; the machine
+    /// changing is followed, by the copies that recheck the width not kept.
+    #[test]
+    fn copies_are_timed_only_whole_and_follow_the_machine() {
+        let mut width = CopyWidth::new(3);
+        assert_eq!(width.record(3, 2, 2, 0.010), None);
+        assert_eq!(width.record(2, 2, 2, 0.010), None);
+        assert_eq!(width.copies, 0);
+        copies(&mut width, [9.0, 12.7, 16.1, 19.2], 0.98, 200, 3);
+        assert_eq!(width.drafts(), 3);
+        // (its rows now cost as much as its first: one draft is taken back once the rechecks have filled its window again)
+        let (_, lines) = copies(&mut width, [20.0, 35.4, 54.0, 72.2], 0.98, 1200, 4);
+        assert_eq!(width.drafts(), 1, "{lines:?}");
+        assert!(lines.last().is_some_and(|line| line.ends_with("; taking 1")), "{lines:?}");
     }
 }

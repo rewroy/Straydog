@@ -17,15 +17,17 @@
 // A route's product row (bytes) of a Qwen model: its ffn INT8 values, then its ffn / 32 F32 scales, in the FP16 row's bytes.
 template<class Q> constexpr size_t moe_q8_row_bytes = 2 * Q::ffn;
 static_assert(moe_q8_row_bytes<Qwen38> == 1280, "Qwen3.8's INT8 product row");
-// The kinds the INT8 kernels decode: the IQ formats of resident_expert_q8.hpp, and IQ4_NL and IQ4_XS for down.
-__host__ __device__ constexpr bool moe_q8_gate_kind(int kind) { return kind == 16 || kind == 17 || kind == 18 || kind == 21 || kind == 22; }
+// The kinds the INT8 kernels decode: the IQ formats of resident_expert_q8.hpp, the K-quants Q4_K/Q5_K/Q6_K, and IQ4_NL/IQ4_XS/Q2_0 for down.
+__host__ __device__ constexpr bool moe_q8_iq_kind(int kind) { return kind == 16 || kind == 17 || kind == 18 || kind == 21 || kind == 22; }
+__host__ __device__ constexpr bool moe_q8_biased(int kind) { return kind == 12 || kind == 13; }
+__host__ __device__ constexpr bool moe_q8_gate_kind(int kind) { return moe_q8_iq_kind(kind) || kind == 12 || kind == 13 || kind == 14; }
 __host__ __device__ constexpr bool moe_q8_down_kind(int kind) { return moe_q8_gate_kind(kind) || kind == 20 || kind == 23 || kind == 42; }
-__host__ __device__ constexpr bool moe_q8_halves(int kind) { return kind == 17 || kind == 22; }   // a sub-scale to every 16 values
+__host__ __device__ constexpr bool moe_q8_halves(int kind) { return kind == 17 || kind == 22 || kind == 14; }   // a sub-scale to every 16 values
 
 // The token rows as INT8 units: row r's hidden values at q + r * hidden, its hidden / 32 scales at s + r * hidden / 32 (Qwen3.8 2560 and
-// 80). A warp a unit, a lane a value.
+// 80), and optionally each unit's F32 sum in xsum for K-quant minimum terms. A warp a unit, a lane a value.
 template<class Q>
-__global__ void __launch_bounds__(256) moe_input_q8(size_t rows, const float* input, int8_t* q, float* s) {
+__global__ void __launch_bounds__(256) moe_input_q8(size_t rows, const float* input, int8_t* q, float* s, float* xsum = nullptr) {
     const size_t unit = size_t(blockIdx.x) * 8 + threadIdx.x / 32;
     if (unit >= rows * (Q::hidden / 32)) return;
     const unsigned lane = threadIdx.x % 32;
@@ -37,6 +39,12 @@ __global__ void __launch_bounds__(256) moe_input_q8(size_t rows, const float* in
     const int code = d > 0.0f ? max(-127, min(127, __float2int_rn(v / d))) : 0;
     q[unit * 32 + lane] = int8_t(code);
     if (!lane) s[unit] = d;
+    if (xsum) {
+        float sv = v;
+        #pragma unroll
+        for (int o = 16; o; o >>= 1) sv += __shfl_xor_sync(0xffffffffu, sv, o);
+        if (!lane) xsum[unit] = sv;
+    }
 }
 
 __device__ __forceinline__ void moe_q8_mma32(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
@@ -60,7 +68,7 @@ __device__ __forceinline__ void moe_q8_mma16(int (&c)[4], uint32_t a0, uint32_t 
 // eight bytes of 0xff where a sign bit is set; IQ2_XXS, IQ2_XS and IQ3_XXS store seven bits and the eighth is their parity).
 template<int Kind>
 __device__ __forceinline__ void moe_q8_tables(uint8_t* grid, uint2* masks) {
-    if constexpr (moe_q8_gate_kind(Kind)) {
+    if constexpr (moe_q8_iq_kind(Kind)) {
         const uint4* from = reinterpret_cast<const uint4*>(expert_q8_grid(Kind));
         for (uint32_t i = threadIdx.x; i < expert_q8_grid_bytes(Kind) / 16; i += blockDim.x) reinterpret_cast<uint4*>(grid)[i] = from[i];
         for (uint32_t i = threadIdx.x; i < uint32_t(expert_q8_masks(Kind)); i += blockDim.x) {
@@ -99,7 +107,8 @@ __device__ __forceinline__ MoeQ8Source moe_q8_source(const Matrix& m, uint32_t r
 // scale, then the 16 code bytes as eight halves. IQ4_XS: the scale, the high scale bits, the unit's low scale byte, its eight halves of codes.
 // Kind 42 (a half scale to 64 values, their 2-bit codes four to a byte): the scale, then the unit's 8 code bytes as four halves.
 __host__ __device__ constexpr int moe_q8_raw_words(int kind) {
-    return kind == 16 || kind == 42 ? 5 : kind == 17 ? 6 : kind == 20 || kind == 21 ? 9 : kind == 23 ? 11 : 7;
+    return kind == 16 || kind == 42 ? 5 : kind == 17 ? 6 : kind == 20 || kind == 21 ? 9 : kind == 23 ? 11 :
+           kind == 12 ? 12 : (kind == 13 || kind == 14) ? 20 : 7;
 }
 template<int Kind>
 struct MoeQ8Raw {
@@ -108,7 +117,43 @@ struct MoeQ8Raw {
 template<int Kind>
 __device__ __forceinline__ MoeQ8Raw<Kind> moe_q8_fetch(const MoeQ8Source& s, uint32_t row, uint32_t unit) {
     MoeQ8Raw<Kind> r{};
-    if constexpr (Kind == 42) {
+    if constexpr (Kind == 12) {
+        const uint8_t* b = s.at + size_t(unit / 8) * 144;
+        const unsigned pair = (unit % 8) / 2;
+        const uint4 hdr = *reinterpret_cast<const uint4*>(b);
+        const uint4* qs = reinterpret_cast<const uint4*>(b + 16 + 32 * pair);
+        const uint4 q0 = qs[0], q1 = qs[1];
+        r.h[0] = hdr.x; r.h[1] = hdr.y; r.h[2] = hdr.z; r.h[3] = hdr.w;
+        r.h[4] = q0.x; r.h[5] = q0.y; r.h[6] = q0.z; r.h[7] = q0.w;
+        r.h[8] = q1.x; r.h[9] = q1.y; r.h[10] = q1.z; r.h[11] = q1.w;
+    } else if constexpr (Kind == 13) {
+        const uint8_t* b = s.at + size_t(unit / 8) * 176;
+        const unsigned pair = (unit % 8) / 2;
+        const uint4 hdr = *reinterpret_cast<const uint4*>(b);
+        const uint4* qh = reinterpret_cast<const uint4*>(b + 16);
+        const uint4* qs = reinterpret_cast<const uint4*>(b + 48 + 32 * pair);
+        const uint4 q0 = qs[0], q1 = qs[1], h0 = qh[0], h1 = qh[1];
+        r.h[0] = hdr.x; r.h[1] = hdr.y; r.h[2] = hdr.z; r.h[3] = hdr.w;
+        r.h[4] = q0.x; r.h[5] = q0.y; r.h[6] = q0.z; r.h[7] = q0.w;
+        r.h[8] = q1.x; r.h[9] = q1.y; r.h[10] = q1.z; r.h[11] = q1.w;
+        r.h[12] = h0.x; r.h[13] = h0.y; r.h[14] = h0.z; r.h[15] = h0.w;
+        r.h[16] = h1.x; r.h[17] = h1.y; r.h[18] = h1.z; r.h[19] = h1.w;
+    } else if constexpr (Kind == 14) {
+        const uint8_t* b = s.at + size_t(unit / 8) * 210;
+        const unsigned half = (unit % 8) / 4, k = unit % 4;
+        const uintptr_t address = reinterpret_cast<uintptr_t>(b);
+        const uint32_t* base = reinterpret_cast<const uint32_t*>(address & ~uintptr_t(3));
+        const unsigned ql_off = 16 * half + 8 * (k & 1);
+        const unsigned qh_off = 32 + 8 * half;
+        #pragma unroll
+        for (int i = 0; i < 9; ++i) r.h[i] = base[ql_off + i];
+        #pragma unroll
+        for (int i = 0; i < 9; ++i) r.h[9 + i] = base[qh_off + i];
+        const uint32_t sc = *reinterpret_cast<const uint16_t*>(b + 192 + 8 * half + 2 * k);
+        const uint32_t d = *reinterpret_cast<const uint16_t*>(b + 208);
+        r.h[18] = sc | (d << 16);
+        r.h[19] = uint32_t(address & 3);
+    } else if constexpr (Kind == 42) {
         // (a unit is half of an 18-byte block: the block's scale, then its 64 codes, the unit's 32 in 8 bytes)
         const uint16_t* b = reinterpret_cast<const uint16_t*>(s.at + size_t(unit / 2) * 18);
         r.h[0] = b[0];
@@ -203,7 +248,42 @@ __device__ __forceinline__ ExpertQ8Unit moe_q8_join(const MoeQ8Raw<Kind>& r, boo
 template<int Kind>
 __device__ __forceinline__ void moe_q8_decode(const MoeQ8Raw<Kind>& r, bool soa, uint32_t unit, const uint8_t* grid, const uint2* masks,
                                               uint32_t (&words)[8], float& low, float& high) {
-    if constexpr (Kind == 42) {
+    if constexpr (Kind == 12) {
+        const unsigned pair = (unit % 8) / 2, odd = unit & 1, shift = odd * 4u;
+        uint32_t scales, mins;
+        gemv_pair_scale_min(pair, r.h[1], r.h[2], r.h[3], scales, mins);
+        const unsigned sc = odd ? (scales >> 8) : (scales & 255u);
+        const unsigned mv = odd ? (mins >> 8) : (mins & 255u);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) words[i] = (r.h[4 + i] >> shift) & 0x0F0F0F0Fu;
+        low = gemv_half(r.h[0]) * float(sc);
+        high = -gemv_half(r.h[0] >> 16) * float(mv);
+    } else if constexpr (Kind == 13) {
+        const unsigned pair = (unit % 8) / 2, odd = unit & 1, bit = unit % 8, shift = odd * 4u;
+        uint32_t scales, mins;
+        gemv_pair_scale_min(pair, r.h[1], r.h[2], r.h[3], scales, mins);
+        const unsigned sc = odd ? (scales >> 8) : (scales & 255u);
+        const unsigned mv = odd ? (mins >> 8) : (mins & 255u);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i)
+            words[i] = ((r.h[4 + i] >> shift) & 0x0F0F0F0Fu) | (((r.h[12 + i] >> bit) & 0x01010101u) << 4);
+        low = gemv_half(r.h[0]) * float(sc);
+        high = -gemv_half(r.h[0] >> 16) * float(mv);
+    } else if constexpr (Kind == 14) {
+        const unsigned k = unit % 4, ql_shift = 4u * (k >> 1), qh_shift = 2u * k;
+        const uint32_t shift = r.h[19];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t ql = shift ? gemv_realign(r.h[i], r.h[i + 1], shift) : r.h[i];
+            const uint32_t qh = shift ? gemv_realign(r.h[9 + i], r.h[10 + i], shift) : r.h[9 + i];
+            const uint32_t l = (ql >> ql_shift) & 0x0F0F0F0Fu;
+            const uint32_t h = (qh >> qh_shift) & 0x03030303u;
+            words[i] = gemv_q6_signed(l | (h << 4));
+        }
+        const float d = gemv_half(r.h[18] >> 16);
+        low = d * float(int(int8_t(r.h[18] & 0xFFu)));
+        high = d * float(int(int8_t((r.h[18] >> 8) & 0xFFu)));
+    } else if constexpr (Kind == 42) {
         // (byte i holds values 4i to 4i + 3, two bits each from the low end; a value is its code - 1: -1, 0, 1 or 2)
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -267,9 +347,10 @@ struct MoeQ8Lds {
     uint8_t x[2][moe_q8_m * moe_q8_stride];
     uint8_t w[2][128 * moe_q8_stride];
     float xs[2][moe_q8_m][2];
-    float ws[2][128][2][2];   // (stage, row, unit, half)
-    uint8_t grid[moe_q8_gate_kind(Kind) ? expert_q8_grid_bytes(Kind) : 16];
-    uint2 masks[moe_q8_gate_kind(Kind) ? expert_q8_masks(Kind) : 1];
+    float xsum[2][moe_q8_biased(Kind) ? moe_q8_m : 1][2];
+    float ws[2][128][2][2];   // (stage, row, unit, half or scale/min)
+    uint8_t grid[moe_q8_iq_kind(Kind) ? expert_q8_grid_bytes(Kind) : 16];
+    uint2 masks[moe_q8_iq_kind(Kind) ? expert_q8_masks(Kind) : 1];
 };
 
 // A warp's share of a K step of two units: its 16 rows against its eight tiles of eight weight rows (tiles 0-3 from row `col_a` of the
@@ -284,6 +365,11 @@ __device__ __forceinline__ void moe_q8_step(const MoeQ8Lds<Kind>& lds, int stage
         const uint32_t a0 = *reinterpret_cast<const uint32_t*>(xa), a1 = *reinterpret_cast<const uint32_t*>(xb);
         const uint32_t a2 = *reinterpret_cast<const uint32_t*>(xa + 16), a3 = *reinterpret_cast<const uint32_t*>(xb + 16);
         const float xs0 = lds.xs[stage][row0 + g][unit], xs1 = lds.xs[stage][row0 + g + 8][unit];
+        float xm0 = 0.0f, xm1 = 0.0f;
+        if constexpr (moe_q8_biased(Kind)) {
+            xm0 = lds.xsum[stage][row0 + g][unit];
+            xm1 = lds.xsum[stage][row0 + g + 8][unit];
+        }
         #pragma unroll
         for (int n = 0; n < 8; ++n) {
             const int col = n < 4 ? col_a + 8 * n : col_b + 8 * (n - 4);
@@ -302,6 +388,15 @@ __device__ __forceinline__ void moe_q8_step(const MoeQ8Lds<Kind>& lds, int stage
                     sums[n][2] += (xs1 * w0) * float(c[2]);
                     sums[n][3] += (xs1 * w1) * float(c[3]);
                 }
+            } else if constexpr (moe_q8_biased(Kind)) {
+                int c[4] = {0, 0, 0, 0};
+                moe_q8_mma32(c, a0, a1, a2, a3, b0, b1);
+                const float w0 = lds.ws[stage][c0][unit][0], w1 = lds.ws[stage][c1][unit][0];
+                const float m0 = lds.ws[stage][c0][unit][1], m1 = lds.ws[stage][c1][unit][1];
+                sums[n][0] += (xs0 * w0) * float(c[0]) + xm0 * m0;
+                sums[n][1] += (xs0 * w1) * float(c[1]) + xm0 * m1;
+                sums[n][2] += (xs1 * w0) * float(c[2]) + xm1 * m0;
+                sums[n][3] += (xs1 * w1) * float(c[3]) + xm1 * m1;
             } else {
                 int c[4] = {0, 0, 0, 0};
                 moe_q8_mma32(c, a0, a1, a2, a3, b0, b1);
@@ -328,9 +423,10 @@ __device__ __forceinline__ void moe_q8_copy4(void* dst, const void* src, const v
 // One block: 64 routed rows x 64 gate/up product columns (128 weight rows: 64 of gate, then the same 64 of up). Warp w takes rows
 // 16 (w / 2) and product columns 32 (w % 2): eight tiles, four of gate and four of up. `xq`, `xs`: moe_input_q8's rows; `product`: the
 // routes' INT8 product rows (moe_q8_row_bytes<Q> each). Q: the Qwen model.
-template<class Q, int Kind>
+template<class Q, int Kind, bool OutputHalf = false>
 __global__ void __launch_bounds__(256, 2) moe_gate_up_q8(const MoeGroup* groups, const MoeTile* tiles, const int32_t* positions, size_t steps,
-                                                      const int8_t* xq, const float* xs, uint8_t* product, const unsigned* tile_count = nullptr) {
+                                                      const int8_t* xq, const float* xs, const float* xsum, uint8_t* product,
+                                                      const unsigned* tile_count = nullptr) {
     if (tile_count && blockIdx.y >= *tile_count) return;
     const MoeTile tile = tiles[blockIdx.y];
     const MoeGroup& group = groups[tile.group];
@@ -355,9 +451,13 @@ __global__ void __launch_bounds__(256, 2) moe_gate_up_q8(const MoeGroup* groups,
     // (a step's activation chunk and its scale are copied in the step before, to the other stage; its weight unit is read then too)
     const int8_t* xrow = token != SIZE_MAX ? xq + token * Q::hidden + achunk * 16 : nullptr;
     const float* srow = token != SIZE_MAX && achunk < 2 ? xs + token * (Q::hidden / 32) + achunk : nullptr;
+    const float* mrow = moe_q8_biased(Kind) && token != SIZE_MAX && achunk < 2 ? xsum + token * (Q::hidden / 32) + achunk : nullptr;
     auto copy_x = [&](uint32_t k, int stage) {
         moe_copy16(lds.x[stage] + arow * moe_q8_stride + achunk * 16, xrow ? xrow + k * 32 : xq, xrow ? 16u : 0u);
-        if (achunk < 2) moe_q8_copy4(&lds.xs[stage][arow][achunk], srow ? srow + k : nullptr, xs);
+        if (achunk < 2) {
+            moe_q8_copy4(&lds.xs[stage][arow][achunk], srow ? srow + k : nullptr, xs);
+            if constexpr (moe_q8_biased(Kind)) moe_q8_copy4(&lds.xsum[stage][arow][achunk], mrow ? mrow + k : nullptr, xsum);
+        }
         moe_copy_commit();
     };
     MoeQ8Raw<Kind> raw = moe_q8_fetch<Kind>(wsrc, wmrow, wunit);
@@ -408,23 +508,36 @@ __global__ void __launch_bounds__(256, 2) moe_gate_up_q8(const MoeGroup* groups,
     }
     #pragma unroll
     for (int r = 0; r < 2; ++r) {
-        float m = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) m = fmaxf(m, fabsf(v[r][i]));
-        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
-        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
         const size_t row = tile.first + size_t(wm) * 16 + g + 8 * r;
-        if (row >= count) continue;
-        const float d = m / 127.0f;
-        uint8_t* out = product + (first + row) * moe_q8_row_bytes<Q>;
         const uint32_t col0 = j0 + uint32_t(wn) * 32;
-        #pragma unroll
-        for (int n = 0; n < 4; ++n) {
-            const int q0 = d > 0.0f ? max(-127, min(127, __float2int_rn(v[r][2 * n] / d))) : 0;
-            const int q1 = d > 0.0f ? max(-127, min(127, __float2int_rn(v[r][2 * n + 1] / d))) : 0;
-            *reinterpret_cast<uint16_t*>(out + col0 + 8 * n + 2 * t4) = uint16_t(uint8_t(q0) | (uint32_t(uint8_t(q1)) << 8));
+        if constexpr (OutputHalf) {
+            if (row >= count) continue;
+            __half* out_h = reinterpret_cast<__half*>(product) + (first + row) * Q::ffn + col0;
+            #pragma unroll
+            for (int n = 0; n < 4; ++n)
+                *reinterpret_cast<__half2*>(out_h + 8 * n + 2 * t4) = __floats2half2_rn(v[r][2 * n], v[r][2 * n + 1]);
+        } else {
+            float m = 0.0f, sv = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) { m = fmaxf(m, fabsf(v[r][i])); sv += v[r][i]; }
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+            sv += __shfl_xor_sync(0xffffffffu, sv, 1);
+            sv += __shfl_xor_sync(0xffffffffu, sv, 2);
+            if (row >= count) continue;
+            const float d = m / 127.0f;
+            uint8_t* out = product + (first + row) * moe_q8_row_bytes<Q>;
+            #pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                const int q0 = d > 0.0f ? max(-127, min(127, __float2int_rn(v[r][2 * n] / d))) : 0;
+                const int q1 = d > 0.0f ? max(-127, min(127, __float2int_rn(v[r][2 * n + 1] / d))) : 0;
+                *reinterpret_cast<uint16_t*>(out + col0 + 8 * n + 2 * t4) = uint16_t(uint8_t(q0) | (uint32_t(uint8_t(q1)) << 8));
+            }
+            if (!t4) {
+                reinterpret_cast<float*>(out + Q::ffn)[col0 / 32] = d;
+                reinterpret_cast<float*>(out + Q::ffn)[Q::ffn / 32 + col0 / 32] = sv;
+            }
         }
-        if (!t4) reinterpret_cast<float*>(out + Q::ffn)[col0 / 32] = d;
     }
 }
 
@@ -451,8 +564,11 @@ __global__ void __launch_bounds__(256, 2) moe_down_q8(const MoeGroup* groups, co
     __syncthreads();
     auto copy_x = [&](uint32_t k, int stage) {
         moe_copy16(lds.x[stage] + arow * moe_q8_stride + achunk * 16, source ? source + k * 32 + achunk * 16 : product, source ? 16u : 0u);
-        if (achunk < 2)
+        if (achunk < 2) {
             moe_q8_copy4(&lds.xs[stage][arow][achunk], source ? reinterpret_cast<const float*>(source + Q::ffn) + k + achunk : nullptr, product);
+            if constexpr (moe_q8_biased(Kind))
+                moe_q8_copy4(&lds.xsum[stage][arow][achunk], source ? reinterpret_cast<const float*>(source + Q::ffn) + Q::ffn / 32 + k + achunk : nullptr, product);
+        }
         moe_copy_commit();
     };
     MoeQ8Raw<Kind> raw = moe_q8_fetch<Kind>(wsrc, wmrow, wunit);

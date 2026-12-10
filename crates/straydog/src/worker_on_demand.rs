@@ -29,9 +29,11 @@ struct Loaded<E: Engines> {
     template: ChatTemplate,
     /// Whether the template takes a reasoning effort of its own (DeepSeek-V4.1's levels).
     efforts: bool,
-    /// The span rows of the images encoded last (by their bytes' digest), newest last, with each one's plan: a
+    /// Whether the model is Inkling-2-Mini, whose images are its own tower's ([`images::prepare_inkling`]).
+    inkling: bool,
+    /// The span rows of the images encoded last (by their bytes' digest), newest last, with each one's shape: a
     /// conversation sends its images again with every turn.
-    encoded: Vec<([u8; 32], Arc<Vec<f32>>, straydog_engine::vision::Plan)>,
+    encoded: Vec<([u8; 32], Arc<Vec<f32>>, images::Shape)>,
 }
 
 /// Bytes of image rows kept for the turns after ([`Loaded::encoded`]): ~30 screenshots (a
@@ -145,6 +147,8 @@ impl Served for Handle {
 pub(crate) fn main(args: &WorkerArgs, plan: &Plan, output: Output, report: &(dyn Fn(&str, u64, u64) + Sync)) -> Result<(), String> {
     match bundle::architecture_of(args.bundle()?)?.as_str() {
         "deepseek41" => run::<deepseek41::serve::Engines>(args, plan, output, report, deepseek41::serve::place),
+        straydog_engine::arch::inkling2::ARCHITECTURE => run::<straydog_engine::arch::inkling2::Engines>(args, plan, output, report,
+                                                                                                       straydog_engine::arch::inkling2::place),
         other => Err(format!("no engine for the {other} architecture")),
     }
 }
@@ -193,6 +197,10 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                     return;
                 }
             };
+            // (Inkling-2-Mini's vision tower once, at the first moment no job waits: a device's first encode loads its products' kernels,
+            //  0.44 s of a 1280x800 screenshot's on an RTX 5070 Ti after a restart and 3.83 s with the driver's cache cold, 0.16 s after.
+            //  An 80x80 image's encode loads the same ones; run between jobs, it keeps no text request or restore waiting)
+            let mut vision_cold = served.inkling && served.model.engines.vision();
             // Between requests, the stores make room for the next prefill a few write-backs at a
             // time (and copy the checkpoints a request took); an earlier run's experts come back a
             // few reads at a time, then the free slots fill, in the time that leaves.
@@ -204,11 +212,20 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
             let mut reads_at = straydog_engine::experts::reader_totals();
             let mut paused = std::time::Duration::ZERO;
             loop {
-                let job = if warming.is_some() || rooming {
+                let job = if warming.is_some() || rooming || vision_cold {
                     match recv_within(&queue, std::time::Duration::from_millis(1)) {
                         Ok(job) => job,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if rooming {
+                            if vision_cold {
+                                vision_cold = false;
+                                let started = Instant::now();
+                                let gray = straydog_engine::vision::Rgb { width: 80, height: 80, pixels: vec![128; 80 * 80 * 3] };
+                                match straydog_engine::inkling_vision::prepare(gray)
+                                    .and_then(|image| served.model.engines.encode_prepared(&[&image])) {
+                                    Ok(_) => eprintln!("Straydog vision: warmed in {:.2} s", started.elapsed().as_secs_f64()),
+                                    Err(message) => eprintln!("Straydog vision: not warmed ({message})"),
+                                }
+                            } else if rooming {
                                 let rooming_began = Instant::now();
                                 let made = served.model.make_room();
                                 if warming.is_some() {
@@ -365,6 +382,14 @@ fn load<E: Engines>(args: &WorkerArgs, data_dir: &Path, settings: &Settings, rep
     }
     seconds.insert("warm".into(), warming.elapsed().as_secs_f64().into());
     let card = model.card.clone();
+    let prefix_layout = if architecture == straydog_engine::arch::inkling2::ARCHITECTURE {
+        format!(
+            "inkling2_loop checkpoint 1 devices {} tp {} dspark {}",
+            model.placement["devices"], model.placement["tensor parallel"], model.placement["dspark"]
+        )
+    } else {
+        format!("{KEPT_LAYOUT} layers {}", model.placement["layers"])
+    };
     let frame = json!({
         "event": "ready", "protocol": 1, "engine": "Straydog",
         "model": id.model, "provider": id.provider, "architecture": architecture,
@@ -379,9 +404,10 @@ fn load<E: Engines>(args: &WorkerArgs, data_dir: &Path, settings: &Settings, rep
         "latest_reminder": reminders,
         "system_after_first": system_after_first,
         // (what the kept conversation's file is keyed on beside the bundle and the build: Session::export_conversation's layout)
-        "prefix": {"version": straydog_engine::prefix::VERSION, "layout": format!("{KEPT_LAYOUT} layers {}", model.placement["layers"])},
+        "prefix": {"version": straydog_engine::prefix::VERSION, "layout": prefix_layout},
     });
-    Ok((Loaded { model, template, efforts, encoded: Vec::new() }, frame, Arc::new(text)))
+    let inkling = architecture == straydog_engine::arch::inkling2::ARCHITECTURE;
+    Ok((Loaded { model, template, efforts, inkling, encoded: Vec::new() }, frame, Arc::new(text)))
 }
 
 /// The speculation a served model runs, as its ready frame says: DSpark when it is placed (the most
@@ -453,6 +479,14 @@ impl<E: Engines> Loaded<E> {
                 Some(_) => return Err(refused("invalid Straydog reasoning effort")),
             };
             variables.push(("reasoning_effort", effort));
+        } else {
+            // Inkling-2-Mini's template takes the level by its own name (none, minimal, low, medium, high, xhigh) and writes it as the
+            // thinking effort the model is told; the API has checked the name. Without one, the template's own default (0.9, high).
+            match body.get("reasoning_effort") {
+                None | Some(Py::Null) => {}
+                Some(level @ Py::Str(_)) => variables.push(("reasoning_effort", level.clone())),
+                Some(_) => return Err(refused("invalid Straydog reasoning effort")),
+            }
         }
         // (a message's own text never writes the template's tokens: see Text::defuse)
         let messages = &chat::defuse_messages(messages, &|own| text.defuse(own).into_owned());
@@ -463,10 +497,12 @@ impl<E: Engines> Loaded<E> {
         let unreasoned = thinking && matches!(body.get("reasoning"), Some(Py::Bool(false)));
         let prompt = if unreasoned && prompt.ends_with(THINK_OPEN) { prompt + THINK_CLOSE } else { prompt };
         let thinking = thinking && !unreasoned;
+        // (Inkling-2-Mini's image parts are opened as images: its template wrote each marker's part as a text part)
+        let prompt = if self.inkling && !images.is_empty() { images::inkling_prompt(&prompt).map_err(refused)? } else { prompt };
         let pieces = images::pieces(&prompt, images.len()).map_err(refused)?;
         // (one whose rows are kept is not decoded again: its plan says how long its span is)
         // (one named by its digest is one whose rows are kept, or the request is sent again with its bytes: refused before any is decoded)
-        let kept_plan = |digest: &[u8; 32]| self.encoded.iter().find(|(kept, _, _)| kept == digest).map(|&(_, _, plan)| plan);
+        let kept_plan = |digest: &[u8; 32]| self.encoded.iter().find(|(kept, _, _)| kept == digest).map(|&(_, _, shape)| shape);
         let gone: Vec<[u8; 32]> = images.iter().filter_map(|image| match image {
             images::Taken::Held(digest) if kept_plan(digest).is_none() => Some(*digest),
             _ => None,
@@ -482,6 +518,7 @@ impl<E: Engines> Loaded<E> {
                     let digest = images::digest(bytes);
                     match kept_plan(&digest) {
                         Some(plan) => Ok(images::known(digest, plan)),
+                        None if self.inkling => images::prepare_inkling(bytes),
                         None => images::prepare(bytes),
                     }
                 }
@@ -499,7 +536,7 @@ impl<E: Engines> Loaded<E> {
                 images::Piece::Text(part) => Part::Text(part),
                 images::Piece::Image(_) => {
                     let &(index, start) = placed.next().expect("a span for each picture placed");
-                    Part::Image(&ids[start..start + images[index].plan.tokens()])
+                    Part::Image(&ids[start..start + images[index].shape.tokens()])
                 }
             }).collect()
         };
@@ -658,7 +695,7 @@ impl<E: Engines> Loaded<E> {
         let mut rows: Vec<Option<Arc<Vec<f32>>>> = vec![None; images.len()];
         let mut missing = Vec::new();
         for &(index, start) in spans {
-            if passed(start, images[index].plan.tokens(), held) {
+            if passed(start, images[index].shape.tokens(), held) {
                 continue;
             }
             match self.encoded.iter().position(|(digest, _, _)| *digest == images[index].digest) {
@@ -674,17 +711,27 @@ impl<E: Engines> Loaded<E> {
         if missing.is_empty() {
             return Ok(rows);
         }
-        // (an image taken as known had its rows above: one with no patches here would be a mistake of this worker's, said and not served)
-        let patches: Vec<_> = missing
-            .iter()
-            .map(|&index| images[index].patches.clone().ok_or_else(|| refused("an image's kept rows went before they were read".to_string())))
-            .collect::<Result<_, _>>()?;
+        // (an image taken as known had its rows above: one with no input here would be a mistake of this worker's, said and not served)
+        let gone = || refused("an image's kept rows went before they were read".to_string());
         // (a refusal: a device that failed fails the reset after it)
-        let encoded = self.model.engines.encode_images(&patches).map_err(|message| refused(format!("the vision encoder: {message}")))?;
+        let failed = |message: String| refused(format!("the vision encoder: {message}"));
+        let encoded = if self.inkling {
+            let prepared: Vec<_> = missing.iter().map(|&index| match &images[index].input {
+                Some(images::Input::Inkling(prepared)) => Ok(prepared),
+                _ => Err(gone()),
+            }).collect::<Result<_, _>>()?;
+            self.model.engines.encode_prepared(&prepared).map_err(failed)?
+        } else {
+            let patches: Vec<_> = missing.iter().map(|&index| match &images[index].input {
+                Some(images::Input::DeepSeek(patches)) => Ok(patches.clone()),
+                _ => Err(gone()),
+            }).collect::<Result<_, _>>()?;
+            self.model.engines.encode_images(&patches).map_err(failed)?
+        };
         for (index, values) in missing.into_iter().zip(encoded) {
             let values = Arc::new(values);
             rows[index] = Some(values.clone());
-            self.encoded.push((images[index].digest, values, images[index].plan));
+            self.encoded.push((images[index].digest, values, images[index].shape));
         }
         while self.encoded.iter().map(|(_, values, _)| values.len() * 4).sum::<usize>() > ENCODED_BYTES && self.encoded.len() > 1 {
             self.encoded.remove(0);

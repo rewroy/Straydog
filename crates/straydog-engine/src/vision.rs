@@ -80,7 +80,41 @@ pub fn decode_upright(bytes: &[u8]) -> Result<Rgb, String> {
     decode_with(bytes, true)
 }
 
+/// [`decode_upright`], an image with transparency laid over a checkerboard of 8-pixel squares (204 where the square's row and column
+/// add to an even number, 153 elsewhere), as Inkling-2-Mini's processor does (`Inkling2ImageProcessor.convert_to_rgb`):
+/// `(rgb * alpha + board * (255 - alpha) + 127) / 255` in integers. Pillow reads such an image as RGBA (`has_transparency_data`), and
+/// so does this: an alpha channel, or a palette's or a color's transparency, which the decoder expands to one.
+pub fn decode_composited(bytes: &[u8]) -> Result<Rgb, String> {
+    let (image, orientation) = open(bytes, true)?;
+    let mut image = image;
+    image.apply_orientation(orientation);
+    if !image.color().has_alpha() {
+        let rgb = image.into_rgb8();
+        return Ok(Rgb { width: rgb.width() as usize, height: rgb.height() as usize, pixels: rgb.into_raw() });
+    }
+    let rgba = image.into_rgba8();
+    let (width, height) = (rgba.width() as usize, rgba.height() as usize);
+    let mut pixels = Vec::with_capacity(width * height * 3);
+    for (i, pixel) in rgba.into_raw().chunks_exact(4).enumerate() {
+        let (y, x) = (i / width, i % width);
+        let board: u32 = if (y / 8 + x / 8) % 2 == 0 { 204 } else { 153 };
+        let alpha = u32::from(pixel[3]);
+        for &value in &pixel[..3] {
+            pixels.push(((u32::from(value) * alpha + board * (255 - alpha) + 127) / 255) as u8);
+        }
+    }
+    Ok(Rgb { width, height, pixels })
+}
+
 fn decode_with(bytes: &[u8], upright: bool) -> Result<Rgb, String> {
+    let (mut image, orientation) = open(bytes, upright)?;
+    image.apply_orientation(orientation);
+    let rgb = image.into_rgb8();
+    Ok(Rgb { width: rgb.width() as usize, height: rgb.height() as usize, pixels: rgb.into_raw() })
+}
+
+/// The decoded image and its EXIF orientation (none unless `upright`).
+fn open(bytes: &[u8], upright: bool) -> Result<(image::DynamicImage, image::metadata::Orientation), String> {
     if bytes.len() > MAX_BYTES {
         return Err(format!("an image of more than {} MB", MAX_BYTES >> 20));
     }
@@ -100,10 +134,8 @@ fn decode_with(bytes: &[u8], upright: bool) -> Result<Rgb, String> {
     if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
         return Err(format!("an image of {width}x{height} pixels (at most {} million)", MAX_PIXELS >> 20));
     }
-    let mut image = image::DynamicImage::from_decoder(decoder).map_err(|exc| format!("the image does not decode: {exc}"))?;
-    image.apply_orientation(orientation);
-    let rgb = image.into_rgb8();
-    Ok(Rgb { width: rgb.width() as usize, height: rgb.height() as usize, pixels: rgb.into_raw() })
+    let image = image::DynamicImage::from_decoder(decoder).map_err(|exc| format!("the image does not decode: {exc}"))?;
+    Ok((image, orientation))
 }
 
 /// The reference's size for an image: its model token grid and its pixel size (a multiple of

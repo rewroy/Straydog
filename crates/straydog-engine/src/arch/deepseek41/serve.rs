@@ -1096,6 +1096,8 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
             }
         });
         let mut engines = Vec::new();
+        // (the host tiers fill once the dense weights are in: see experts::hold_host_pinning)
+        let hold = crate::experts::hold_host_pinning();
         let result = (|| {
             for ((devices, range), (&slots, &experts)) in groups.iter().zip(slots.iter().zip(&group_experts)) {
                 let share = (host as u128 * experts as u128 / total_experts.max(1) as u128 / devices.len() as u128) as u64;
@@ -1121,6 +1123,7 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
             };
             Ok::<_, String>(drafter)
         })();
+        drop(hold);
         loading.store(false, std::sync::atomic::Ordering::Relaxed);
         result.map(|drafter| (engines, drafter))
     })?;

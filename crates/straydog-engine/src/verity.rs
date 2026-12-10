@@ -274,6 +274,9 @@ fn verify_held_at(held: &[u8], base: u64, size: u64, verifier: &Verifier, offset
     if start < base || end.min(size) > base.saturating_add(held.len() as u64) {
         return Err("a verified range outside the bytes held".into());
     }
+    if !verifier.checks() {
+        return Ok(());
+    }
     // Whole blocks within the file go straight from the bytes held; a last partial one is padded.
     let whole_end = end.min(size / BLOCK as u64 * BLOCK as u64).max(start);
     let pieces: Vec<(u64, u64)> = (start..whole_end).step_by(PIECE as usize).map(|at| (at, (at + PIECE).min(whole_end))).collect();
@@ -430,7 +433,8 @@ pub fn with_mapped_checks<R>(ranges: &[MappedRange<'_>], run: impl FnOnce(&Mappe
 
 pub struct Verifier {
     geometry: Geometry,
-    tree: File,
+    /// The tree file; none for a file no release pins ([`Verifier::unchecked`]).
+    tree: Option<File>,
     digest: Hash,
     /// The hash of each level-0 block, from the checked level 1 (empty when level 0 is one
     /// block, which the digest checks).
@@ -497,11 +501,33 @@ impl Verifier {
         // (verifications on many threads read its blocks at once)
         let tree = crate::storage::concurrent(&tree).unwrap_or(tree);
         Ok(Verifier {
-            geometry, tree, digest: *digest, level0, resident: std::sync::OnceLock::new(),
+            geometry, tree: Some(tree), digest: *digest, level0, resident: std::sync::OnceLock::new(),
             cache: Mutex::new(Level0 { blocks: HashMap::new(), order: Vec::new(), hand: 0, capacity }),
             tree_reads: AtomicU64::new(0),
             tree_read_calls: AtomicU64::new(0),
         })
+    }
+
+    /// A verifier of a file no release pins (crate::bundle::LOCAL): no tree, every check passes (such files are read as they are); standing for
+    /// its tree, it keeps the reads of a file pinned or not on one path.
+    pub fn unchecked(size: u64) -> Verifier {
+        Verifier {
+            geometry: Geometry { size, levels: Vec::new(), starts: Vec::new() }, tree: None, digest: [0; 32], level0: Vec::new(),
+            resident: std::sync::OnceLock::new(),
+            cache: Mutex::new(Level0 { blocks: HashMap::new(), order: Vec::new(), hand: 0, capacity: 1 }),
+            tree_reads: AtomicU64::new(0),
+            tree_read_calls: AtomicU64::new(0),
+        }
+    }
+
+    /// Whether it checks anything: false for [`Verifier::unchecked`].
+    pub fn checks(&self) -> bool {
+        self.tree.is_some()
+    }
+
+    /// The tree file, for the reads of a verifier that checks.
+    fn tree(&self) -> std::io::Result<&File> {
+        self.tree.as_ref().ok_or_else(|| std::io::Error::other("a file no release pins has no tree"))
     }
 
     /// The size of the file the tree is of.
@@ -534,7 +560,7 @@ impl Verifier {
         let (start, mut done) = (self.geometry.starts[0], 0u64);
         while done < bytes {
             let length = (bytes - done).min(buffer.len() as u64) as usize;
-            read_exact_at(&self.tree, &mut buffer[..length], start + done)?;
+            read_exact_at(self.tree()?, &mut buffer[..length], start + done)?;
             done += length as u64;
         }
         Ok(bytes)
@@ -562,7 +588,7 @@ impl Verifier {
             return Ok(0);
         }
         blocks.resize(length, 0);
-        read_exact_at(&self.tree, &mut blocks, self.geometry.starts[0]).map_err(|error| format!("tree read: {error}"))?;
+        read_exact_at(self.tree().map_err(|error| error.to_string())?, &mut blocks, self.geometry.starts[0]).map_err(|error| format!("tree read: {error}"))?;
         self.tree_reads.fetch_add(bytes / BLOCK as u64, Ordering::Relaxed);
         // (checked on every core: one thread hashed 565 MiB of leaf levels in 0.55-0.89 s on Linux, before a partially resident model's
         // first layer-order pass read its first bank, most of a PC's 0.85 s wait at that pass's start)
@@ -604,6 +630,9 @@ impl Verifier {
         let _trace = crate::layer_trace::Verify::new(data.len() as u64);
         if !offset.is_multiple_of(BLOCK as u64) || !data.len().is_multiple_of(BLOCK) {
             return Err("a verified read must be whole blocks".into());
+        }
+        if self.tree.is_none() {
+            return Ok(());
         }
         let size = self.geometry.size;
         // (the span's level-0 blocks the cache lacks, in one read)
@@ -656,7 +685,7 @@ impl Verifier {
             }
         }
         let mut block = Box::new([0u8; BLOCK]);
-        read_exact_at(&self.tree, &mut block[..], self.geometry.starts[0] + tree_block * BLOCK as u64)
+        read_exact_at(self.tree().map_err(|error| error.to_string())?, &mut block[..], self.geometry.starts[0] + tree_block * BLOCK as u64)
             .map_err(|exc| format!("tree read: {exc}"))?;
         self.tree_reads.fetch_add(1, Ordering::Relaxed);
         self.tree_read_calls.fetch_add(1, Ordering::Relaxed);
@@ -684,7 +713,7 @@ impl Verifier {
         let count = high - low + 1;
         if count < 2 || count as usize > self.cache.lock().unwrap().capacity / 2 { return Ok(()); }
         let mut blocks = vec![0u8; count as usize * BLOCK];
-        read_exact_at(&self.tree, &mut blocks, self.geometry.starts[0] + low * BLOCK as u64).map_err(|exc| format!("tree read: {exc}"))?;
+        read_exact_at(self.tree().map_err(|exc| exc.to_string())?, &mut blocks, self.geometry.starts[0] + low * BLOCK as u64).map_err(|exc| format!("tree read: {exc}"))?;
         self.tree_reads.fetch_add(count, Ordering::Relaxed);
         self.tree_read_calls.fetch_add(1, Ordering::Relaxed);
         let mut checked = Vec::with_capacity(count as usize);

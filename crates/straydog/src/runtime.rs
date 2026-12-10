@@ -323,6 +323,7 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
         // (the vision encoder and DSpark's drafter when they are there: their trees are among the trees then)
         files.extend(bundle::vision_source(settings.bundle)?.map(|vision| settings.model.join(&vision.asset.name)).filter(|path| path.is_file()));
         files.extend(bundle::dspark_in(&settings.model, settings.bundle)?.map(|(_, path)| path));
+        files.extend(bundle::mmproj_in(&settings.model, settings.bundle)?.map(|(_, path)| path));
         files.extend(trees);
         return Ok(straydog_isolation::Exposure {
             executable: std::env::current_exe().map_err(|exc| exc.to_string())?,
@@ -390,6 +391,9 @@ fn refusal_of(settings: &Settings) -> Refusal {
 
 /// The start of the server's message for a worker that was still loading when its startup timeout ran out.
 const STARTUP_TIMEOUT: &str = "Straydog did not load within its startup timeout";
+/// The start of the server's message for a worker whose ready frame is not the one asked for: the server's own finding, reported as
+/// it is (the worker's last line is an earlier step's).
+const STARTUP_MISMATCH: &str = "Straydog startup contract mismatch";
 
 /// The reason a worker failed to start, cut to its last 500 characters: the panic it ended in (its
 /// `panicked at` line and the message after it, without Rust's backtrace note), else the last line
@@ -577,10 +581,11 @@ fn exit_status(status: &std::process::ExitStatus) -> String {
 
 /// Whether a line the worker wrote on stderr is in the log without --verbose. The warm-up's own account stays: how long it took, and what it
 /// placed; so does the account of the host banks a partially resident model page-locked; of the GPU memory freed after the start that the
-/// expert slots took, or could not; and of the drafts a pass offers, which the engine chooses by what its passes cost, at the first choice
-/// and at each change. When the read-ahead hint opens and shuts (Windows) is only with --verbose: it follows the drive's reads, a line every
-/// few seconds through a day of serving, and each request's line already says how many hints were taken and left. The expert store's account
-/// of its evictions against an LRU's and the best possible ones stays: a line every 2^20 uses of decode and verify passes, a few minutes
+/// expert slots took, or could not; and of the drafts a pass offers and those a long match's copy takes, which the engine chooses by
+/// what their passes cost, at the first choice and at each change. When the read-ahead hint opens and shuts (Windows) is only with
+/// --verbose: it follows the drive's reads, a line every few seconds through a day of serving, and each request's line already says how
+/// many hints were taken and left. The expert store's account of its evictions against an LRU's and the best possible ones stays: a line
+/// every 2^20 uses of decode and verify passes, a few minutes
 /// of decoding. A row table's account of its cache (Engram's rows) stays too: a line every 2^20 rows asked, ~20K tokens. So does what
 /// DSpark's confidences met on served drafts: a line every 4096 drafts tried, some minutes of an agent's use. The machine's memory as a start
 /// finds it is a line a start. A read's phases (STRAYDOG_PREFILL_PHASES) are what that switch asks for: written only with it set. A failed
@@ -591,8 +596,8 @@ fn stays_in_the_log(line: &str) -> bool {
     ["Straydog warm", "Straydog filled", "Straydog stopped warming", "Straydog cannot warm", "Straydog host banks", "Straydog speed first",
      "Straydog prefix", "Straydog conversation", "Straydog layer trace:", "Straydog CPU experts", "Straydog GPU read-only host registration:",
      "Straydog VRAM:", "WARN Straydog VRAM:", "WARN Straydog host banks", "WARN Straydog cannot lock more banks", "Straydog drafts:",
-     "Straydog row proofs:", "Straydog layer split", "Straydog expert slots by device", "Straydog pipelined", "Straydog state digest", "Straydog pass:",
-     "Straydog assist profile:", "Straydog expert reuse", "Straydog vision", "Straydog row cache:",
+     "Straydog copies:", "Straydog row proofs:", "Straydog layer split", "Straydog expert slots by device", "Straydog pipelined",
+     "Straydog state digest", "Straydog pass:", "Straydog assist profile:", "Straydog expert reuse", "Straydog vision", "Straydog row cache:",
      "Straydog DSpark calibration", "Straydog memory at the start", "PHASES ", "Straydog could not reset after a failed generation",
      "Straydog failure place: ", "Straydog gather ahead", "Straydog host tier", "Straydog trees:"]
         .iter().any(|start| line.starts_with(start))
@@ -1952,12 +1957,20 @@ impl Driver {
                     continue;
                 }
                 let (context, id) = &self.expected;
-                if frame["event"] != "ready" || frame["protocol"] != 1 || frame["engine"] != "Straydog"
-                    || frame["context"].as_u64() != Some(*context)
-                    || frame["model"].as_str() != Some(id.model) || frame["provider"].as_str() != Some(id.provider)
-                    || frame["quantization"].as_str() != Some(id.quant)
-                {
-                    return Err("Straydog startup contract mismatch".to_string());
+                // (a model that runs whole in VRAM serves the context its GPUs hold, at most what was asked: the API reads it from the
+                // ready frame)
+                let served = frame["context"].as_u64().filter(|&served| served > 0 && served <= *context);
+                let mismatch: Vec<&str> = [
+                    (frame["event"] != "ready", "event"), (frame["protocol"] != 1, "protocol"), (frame["engine"] != "Straydog", "engine"),
+                    (served.is_none(), "context"), (frame["model"].as_str() != Some(id.model), "model"),
+                    (frame["provider"].as_str() != Some(id.provider), "provider"), (frame["quantization"].as_str() != Some(id.quant), "quantization"),
+                ].into_iter().filter(|(differs, _)| *differs).map(|(_, field)| field).collect();
+                if !mismatch.is_empty() {
+                    return Err(format!("{STARTUP_MISMATCH}: the worker's ready frame differs in {} (context {} asked for, {} served)",
+                                       mismatch.join(", "), context, frame["context"]));
+                }
+                if served != Some(*context) {
+                    tracing::info!("Straydog serves context {} of the {context} asked for: what the GPUs hold", frame["context"]);
                 }
                 return Ok(frame);
             }
@@ -1991,7 +2004,7 @@ impl Driver {
                 // Let the last stderr lines arrive: the worker's last line names the cause.
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 let tail = String::from_utf8_lossy(&self.shared.stderr_tail.lock().unwrap()).to_string();
-                let reason = start_reason(&tail, message);
+                let reason = if message.starts_with(STARTUP_MISMATCH) { message } else { start_reason(&tail, message) };
                 // (a file the worker found unlike its pin keeps no mark: the next start reads it through again)
                 if let Some(name) = reason.split(straydog_engine::load::DIGEST_MISMATCH).nth(1).and_then(|rest| rest.split_whitespace().next()) {
                     straydog_provision::forget_stamp(&self.trees.0, self.expected.1, &self.trees.1, name);
@@ -2525,6 +2538,7 @@ mod tests {
     fn the_drafts_a_pass_offers_are_said_in_the_log() {
         assert!(stays_in_the_log("Straydog drafts: 0 18.2 ms/token, 1 16.9, 2 17.4 (accepted 0.93, 0.71); keeping 1"));
         assert!(stays_in_the_log("Straydog drafts: 0 41.0 ms/token, 1 23.8, 2 18.5, 3 16.5 (accepted 0.77, 0.56, 0.33); now 3 (was 1)"));
+        assert!(stays_in_the_log("Straydog copies: 1 draft 5.9 ms/token, 3 drafts 4.8 (a pass of 2 rows 11.7, 4 rows 19.0 ms; kept 0.99); taking 3"));
         assert!(stays_in_the_log("Straydog host banks: 14 of 48 layers page-locked"));
         assert!(stays_in_the_log("PHASES device 0: 9 batches, 432 layers; stream time 5210.4 ms = 578.9 ms a batch"));
         assert!(stays_in_the_log("Straydog could not reset after a failed generation: Straydog GPU: an illegal memory access was encountered \

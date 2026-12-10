@@ -36,11 +36,14 @@ pub struct Drafter {
     pub intermediate: usize,
     pub q_heads: usize,
     pub kv_heads: usize,
-    /// The target layers whose completed outputs feed the drafter, in the order of its features.
+    /// The target layers tapped for the drafter's features, in their order ([`Drafter::next_input`] says what of each is taken).
     pub target_layers: [usize; 5],
     pub rope_theta: f32,
     /// Whether a block's positions attend only to those before them (Qwen4's) or to the whole block (Qwen3.8's).
     pub causal: bool,
+    /// Whether a tapped layer's feature is the next layer's attention input (its hyperconnection's mix of the normed streams: what
+    /// Qwen4's drafter was trained on) rather than the mean of the layer's output streams.
+    pub next_input: bool,
     /// Size and SHA-256 of the deterministic Q8_0 GGUF `straydog_provision::dflash2::convert` builds from `source_revision`.
     pub pinned_gguf_bytes: Option<u64>,
     pub pinned_gguf_sha256: Option<&'static str>,
@@ -96,6 +99,7 @@ pub const QWEN38: Drafter = Drafter {
     target_layers: [5, 15, 25, 35, 45],
     rope_theta: 10_000.0,
     causal: false,
+    next_input: false,
     pinned_gguf_bytes: Some(760_351_456),
     pinned_gguf_sha256: Some("4b1e8b371b47703ee9b6a92ef4c308b17b3ff1d1106573bff3ce1c6c07b73b22"),
 };
@@ -119,6 +123,7 @@ pub const QWEN4: Drafter = Drafter {
     target_layers: [19, 23, 27, 31, 35],
     rope_theta: 10_000_000.0,
     causal: true,
+    next_input: true,
     pinned_gguf_bytes: Some(539_372_256),
     pinned_gguf_sha256: Some("391ee123790cfa7b7fd474211e1c4a8968855afdfed98b5c051ceb4a9af329c6"),
 };

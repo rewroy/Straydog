@@ -52,12 +52,20 @@ impl Facts<'_> {
 fn facts<'a>(settings: &Settings, ready: &'a Value, build: &'a str) -> Option<Facts<'a>> {
     let placement = &ready["placement"];
     let layout = ready["prefix"]["layout"].as_str()?;
+    // Inkling-2-Mini's serialized sequence state is independent of the allocated context capacity
+    // (`sd_ink_snapshot_restore` checks `position <= context` on load), so small free-VRAM swings under
+    // `--vram auto` that shift `ready["context"]` must not invalidate the sealed system-block cache.
+    let context = if ready["architecture"].as_str() == Some(straydog_engine::arch::inkling2::ARCHITECTURE) {
+        "any".to_string()
+    } else {
+        ready["context"].to_string()
+    };
     Some(Facts {
         bundle: format!("{}/{}/{}", settings.bundle.model, settings.bundle.provider, settings.bundle.quant),
         version: env!("CARGO_PKG_VERSION"),
         build,
         layout,
-        context: ready["context"].to_string(),
+        context,
         // (what the worker chose, which the settings leave to it: the budget, the batch, where the K/V is, how much is resident)
         placement: format!("resident {} partial {} kv-on-host {} prefill-batch {}", placement["resident"], placement["partial"], placement["host_kv"],
                            placement["prefill_batch_size"]),
@@ -339,5 +347,68 @@ mod tests {
         assert_eq!(lasting, facts("0.1.16", "c", "262144").lasting().description());
         assert!(lasting.contains("\nversion \nbuild \n"), "{lasting}");
         assert_ne!(lasting, facts("0.1.15", "b", "131072").lasting().description());
+    }
+
+    /// Inkling-2-Mini's sequence snapshot is independent of allocated context capacity (`position <= context` is checked at restore),
+    /// so shifting `ready["context"]` between starts (e.g. from free-VRAM jitter under `--vram auto`) keeps the same cache key,
+    /// while other architectures keep `context` in their key.
+    #[test]
+    fn inkling_prefix_key_ignores_context_capacity_shifts() {
+        let settings = Settings {
+            model: std::path::PathBuf::from("."),
+            bundle: straydog_engine::bundle::Id {
+                model: straydog_engine::bundle::INKLING,
+                provider: straydog_engine::bundle::UNSLOTH,
+                quant: "UD-Q8_K_XL",
+            },
+            engram: None,
+            expert_floor: None,
+            model_draft: None,
+            model_vision: None,
+            draft_max: 0,
+            ctx_size: 262_144,
+            batch_size: None,
+            batch_derived: true,
+            gpu: vec![0],
+            split_mode: crate::config::SplitMode::Experts,
+            vram: crate::config::Vram::Auto,
+            state_ram: 0.0,
+            row_cache: None,
+            gemm: crate::config::Gemm::Fp16,
+            gemm_min_batch: 2,
+            host: "127.0.0.1".into(),
+            port: 8080,
+            api_key: None,
+            api_key_file: None,
+            alias: "Inkling".into(),
+            temp: None,
+            top_k: None,
+            top_p: None,
+            min_p: None,
+            presence_penalty: None,
+            seed: None,
+            reasoning_effort: crate::config::Effort::High,
+            startup_timeout: 180.0,
+            log_file: None,
+            verbose: false,
+            data_dir: std::path::PathBuf::from("."),
+            expert_ram: None,
+            prefix_cache: true,
+            keep_conversation: false,
+            stop_on_stdin: false,
+        };
+        let ready_at = |arch: &str, ctx: u64, layout: &str| json!({
+            "architecture": arch,
+            "context": ctx,
+            "speculative_drafts": 0,
+            "prefix": {"version": 1, "layout": layout},
+            "placement": {"partial": true, "devices": [0], "tensor parallel": false, "dspark": false},
+        });
+        let a = description(&settings, &ready_at(straydog_engine::arch::inkling2::ARCHITECTURE, 26_435, "inkling2_loop checkpoint 1"), "b").unwrap();
+        let b = description(&settings, &ready_at(straydog_engine::arch::inkling2::ARCHITECTURE, 18_000, "inkling2_loop checkpoint 1"), "b").unwrap();
+        assert_eq!(a, b, "Inkling key must stay identical across context shifts");
+        let c = description(&settings, &ready_at("deepseek41", 262_144, "deepseek41 checkpoint 1"), "b").unwrap();
+        let d = description(&settings, &ready_at("deepseek41", 131_072, "deepseek41 checkpoint 1"), "b").unwrap();
+        assert_ne!(c, d, "non-Inkling architectures must keep context in their key");
     }
 }

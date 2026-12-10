@@ -306,6 +306,46 @@ pub fn dumps(value: &Value) -> String {
     out
 }
 
+/// `json.dumps(value, ensure_ascii=False, separators=(item, key), sort_keys=sort_keys)`: a chat template's
+/// `tojson(separators=(",", ":"), sort_keys=true)` (Inkling-2-Mini's writes its tools and calls so).
+pub fn dumps_with(value: &Value, item: &str, key: &str, sort_keys: bool) -> String {
+    let mut out = String::new();
+    write_with(&mut out, value, item, key, sort_keys);
+    out
+}
+
+fn write_with(out: &mut String, value: &Value, item: &str, key: &str, sort_keys: bool) {
+    match value {
+        Value::Array(items) => {
+            out.push('[');
+            for (index, element) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(item);
+                }
+                write_with(out, element, item, key, sort_keys);
+            }
+            out.push(']');
+        }
+        Value::Object(entries) => {
+            let mut order: Vec<&(String, Value)> = entries.iter().collect();
+            if sort_keys {
+                order.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+            out.push('{');
+            for (index, (name, element)) in order.into_iter().enumerate() {
+                if index > 0 {
+                    out.push_str(item);
+                }
+                write_string(out, name);
+                out.push_str(key);
+                write_with(out, element, item, key, sort_keys);
+            }
+            out.push('}');
+        }
+        other => write_value(out, other),
+    }
+}
+
 fn write_value(out: &mut String, value: &Value) {
     match value {
         Value::Null => out.push_str("null"),

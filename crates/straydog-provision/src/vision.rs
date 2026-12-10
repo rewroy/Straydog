@@ -58,7 +58,7 @@ mod tests {
         let pins = bundle::vision_source(bundle::Id::find(Some(bundle::DEEPSEEK), None, "IQ2_XS").unwrap()).unwrap().expect("a pinned vision encoder");
         let source = directory.join(SOURCE_FILE);
         if !source.is_file() {
-            let base = format!("https://huggingface.co/{}/resolve/{}/", pins.repository, pins.revision);
+            let base = crate::hf_base(&pins.repository, &pins.revision);
             mtp::fetch_source(&http::agent(mtp::TIMEOUT), &base, &pins.tensors, &source, mtp::PIECE, &|_| {}).unwrap();
         }
         let target = directory.join(&pins.asset.name);

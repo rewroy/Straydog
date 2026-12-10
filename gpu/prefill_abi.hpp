@@ -503,6 +503,36 @@ int sd_prefill_handoff(void* from,void* to,uint64_t from_layer,uint64_t to_layer
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
+// `rows` rows of a table of `kind` as the file holds them (`row_bytes` each, `width` values) into F32 rows at `target`: staged as they
+// are (an IQ4_NL row is 0.14 of its F32 row) into the GEMM workspace, d.expanded, and expanded from there on the stream, which takes the
+// workspace's next use after it. Formats whose value is its block's scale times a code, one product (Q8_0, IQ4_NL), as the host decodes
+// them: the same F32 rows.
+void stage_table_rows(Device& d, RowStaging& staging, float* target, const uint8_t* raw, size_t rows, size_t row_bytes, size_t width, int kind) {
+    const size_t bytes=rows*row_bytes;
+    if ((kind!=8 && kind!=20) || !raw || !rows || bytes%4 || width%32 || row_bytes!=width/32*(kind==8 ? 34 : 18))
+        throw std::runtime_error("invalid Straydog table rows");
+    if (!d.expanded || bytes+64>d.expanded_bytes) throw std::runtime_error("Straydog table rows exceed the GEMM workspace");
+    stage_rows(d,staging,d.expanded,reinterpret_cast<const float*>(raw),bytes/4);
+    Matrix table{reinterpret_cast<const uint8_t*>(d.expanded),row_bytes,rows,width,0,0,0,kind};
+    expand(table,target,d.stream,false);
+}
+// sd_prefill_embed's rows as the token table holds them (stage_table_rows).
+int sd_prefill_embed_table(void* handle,uint64_t layer,const uint8_t* rows,uint64_t row_bytes,int kind,uint64_t steps) {
+    try {
+        Device& d=device(handle);
+        auto found=d.decoder.find(size_t(layer));
+        if (found==d.decoder.end() || !steps || steps>found->second.capacity)
+            throw std::runtime_error("prefill embeddings have no compatible resident layer");
+        const size_t width=prefill_hidden(d),row=4*width;
+        float* hidden=found->second.workspace; float* target=hidden+size_t(steps)*row;
+        stage_table_rows(d,d.prefill_rows,target,rows,size_t(steps),size_t(row_bytes),width,kind);
+        with_qwen_model(d.qwen_model,[&](auto m) {
+            prefill_tile<decltype(m)><<<unsigned((size_t(steps)*row+255)/256),256,0,d.stream>>>(target,size_t(steps),hidden);
+        });
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
 int sd_prefill_embed(void* handle,uint64_t layer,const float* embeddings,uint64_t steps) {
     try {
         Device& d=device(handle);
@@ -520,8 +550,52 @@ int sd_prefill_embed(void* handle,uint64_t layer,const float* embeddings,uint64_
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
+// The embeddings `from` staged (sd_prefill_embed, layer `layer`'s workspace) into `to`'s, device to device, and tiled there: a batch that
+// starts on both devices (a layer in parts) crosses the host once. The copy starts once `from`'s stream has the rows, and `from`'s
+// later work (the span that writes over them) waits until they have left.
+int sd_prefill_embed_peer(void* from,void* to,uint64_t layer,uint64_t steps) {
+    try {
+        Device& a=device(from);
+        Device& b=device(to);
+        auto rows=[&](Device& d) {
+            auto found=d.decoder.find(size_t(layer));
+            if (found==d.decoder.end() || !steps || steps>found->second.capacity)
+                throw std::runtime_error("prefill embeddings have no compatible resident layer");
+            return found->second.workspace+size_t(steps)*4*prefill_hidden(d);
+        };
+        if (a.qwen_model!=b.qwen_model || prefill_hidden(a)!=prefill_hidden(b))
+            throw std::runtime_error("prefill embeddings between devices of different models");
+        const float* source=rows(a);
+        float* target=rows(b);
+        const size_t width=prefill_hidden(b),row=4*width;
+        on_device(a.ordinal,[&]() { check(hipEventRecord(a.handoff,a.stream)); });
+        on_device(b.ordinal,[&]() {
+            check(hipStreamWaitEvent(b.stream,a.handoff,0));
+            check(hipMemcpyPeerAsync(target,b.ordinal,source,a.ordinal,size_t(steps)*width*4,b.stream));
+            check(hipEventRecord(b.handoff,b.stream));
+            float* hidden=target-size_t(steps)*row;
+            with_qwen_model(b.qwen_model,[&](auto m) {
+                prefill_tile<decltype(m)><<<unsigned((size_t(steps)*row+255)/256),256,0,b.stream>>>(target,size_t(steps),hidden);
+            });
+            check(hipGetLastError());
+        });
+        on_device(a.ordinal,[&]() { check(hipStreamWaitEvent(a.stream,b.handoff,0)); });
+#if !defined(__HIPCC__)
+        on_device(a.ordinal,[&]() { flush_launches(a); });
+        on_device(b.ordinal,[&]() { flush_launches(b); });
+#endif
+        return 0;
+    } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
+int sd_prefill_ple_rows(void* handle,void* const* pointers,const int* kinds,void* history,uint64_t steps,
+                        const float* embeddings,const uint8_t* table,uint64_t row_bytes,int kind,uint64_t layer);
 int sd_prefill_ple(void* handle,void* const* pointers,const int* kinds,void* history,uint64_t steps,
                    const float* embeddings,uint64_t layer) {
+    return sd_prefill_ple_rows(handle,pointers,kinds,history,steps,embeddings,nullptr,0,0,layer);
+}
+// `embeddings` F32 rows, or (`table`) the rows as the PLE table holds them, `row_bytes` each of `kind` (stage_table_rows).
+int sd_prefill_ple_rows(void* handle,void* const* pointers,const int* kinds,void* history,uint64_t steps,
+                        const float* embeddings,const uint8_t* table,uint64_t row_bytes,int kind,uint64_t layer) {
     try {
         auto& d=device(handle);
         auto found=d.decoder.find(size_t(layer));
@@ -532,7 +606,12 @@ int sd_prefill_ple(void* handle,void* const* pointers,const int* kinds,void* his
         // the layer's rows on the host, and what follows is queued on the stream: no wait at its end either.)
         const size_t width=prefill_hidden(d),row=4*width;
         float* rows=found->second.workspace+size_t(steps)*row;
-        stage_rows(d,d.ple_rows,rows,embeddings,size_t(steps)*width);
+        if (table) {
+            // (the table's rows of 128 values, sixteen a token, as the host decodes them in order)
+            if (!row_bytes || width%(row_bytes/(kind==8 ? 34 : 18)*32)) throw std::runtime_error("invalid Straydog PLE table rows");
+            const size_t per=row_bytes/(kind==8 ? 34 : 18)*32;
+            stage_table_rows(d,d.ple_rows,rows,table,size_t(steps)*width/per,size_t(row_bytes),per,kind);
+        } else stage_rows(d,d.ple_rows,rows,embeddings,size_t(steps)*width);
         const size_t at=capture_row(d,size_t(steps));
         for (size_t first=0,count=0;first<steps;first+=count) {
             count=std::min<size_t>(256,size_t(steps)-first);

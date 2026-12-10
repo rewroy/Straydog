@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use straydog_engine::arch::deepseek41::serve::CHECKPOINT_BYTES;
 use straydog_engine::arch::served::{HOST_OTHER, HOST_SHARE, RESERVE};
-use straydog_engine::bundle::{self, Asset, Footprint, Id, DEEPSEEK, ISTA, MODEL, QWEN4, UNSLOTH};
+use straydog_engine::bundle::{self, Asset, Footprint, Id, DEEPSEEK, INKLING, ISTA, MODEL, QWEN4, UNSLOTH};
 use straydog_engine::model::{checkpoint_bytes, partial_slot_bytes, SCARCE_ROW_CACHE, STARTING_KV};
 use straydog_engine::rows::{auto_budget as row_cache_budget, DEFAULT_CACHE_BYTES};
 use straydog_engine::shape::Shape;
@@ -25,7 +25,7 @@ pub const DEFAULT_CONTEXT: u64 = 262_144;
 /// DeepSeek-V4.1-Flash-1017's UD-IQ1_M (the size of ISTA-DASLab's IQ2_XXS) and UD-IQ2_XXS, then ISTA-DASLab's two; then
 /// Qwen3.8-Flash-Next's, Unsloth's and then ISTA-DASLab's, each from the most exact quantization to the smallest; then Qwen4-35B-A3B's
 /// ([`RECOMMENDED_LAST`]).
-pub const ORDER: [Id; 13] = [
+pub const ORDER: [Id; 15] = [
     Id { model: DEEPSEEK, provider: UNSLOTH, quant: "UD-IQ1_M" },
     Id { model: DEEPSEEK, provider: UNSLOTH, quant: "UD-IQ2_XXS" },
     Id { model: DEEPSEEK, provider: ISTA, quant: "IQ2_XXS" },
@@ -39,6 +39,8 @@ pub const ORDER: [Id; 13] = [
     Id { model: MODEL, provider: ISTA, quant: "IQ2_XS" },
     Id { model: MODEL, provider: ISTA, quant: "Q2_0" },
     Id { model: QWEN4, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
+    Id { model: INKLING, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
+    Id { model: INKLING, provider: UNSLOTH, quant: "UD-Q8_K_XL" },
 ];
 
 /// A file a model can do without, which `setup` offers to add.
@@ -132,6 +134,11 @@ impl Entry {
         if let Some(source) = bundle::dspark_source(id)? {
             let bytes = source.asset.bytes;
             sidecars.push(Sidecar { kind: Extra::Dspark, label: "DSpark drafter", purpose: "faster replies", file: source.asset.name,
+                                    download: bytes, kept: bytes, tree: tree(bytes), scratch: 0 });
+        }
+        if let Some(source) = bundle::mmproj_source(id)? {
+            let bytes = source.asset.bytes;
+            sidecars.push(Sidecar { kind: Extra::Vision, label: "vision encoder", purpose: "image input", file: source.asset.name,
                                     download: bytes, kept: bytes, tree: tree(bytes), scratch: 0 });
         }
         if let Some(source) = bundle::vision_source(id)? {
@@ -251,7 +258,9 @@ impl Entry {
             let places = match sidecar.kind {
                 Extra::Dspark => bundle::dspark_directories(&place.bundle),
                 // (Qwen3.8's serves every quantization, from the folder above theirs)
-                Extra::Vision => [Some(place.bundle.clone()), place.bundle.parent().map(Path::to_path_buf)].into_iter().flatten().collect(),
+                // (Inkling-2-Mini's projector: in the bundle's mmproj folder or beside it)
+                Extra::Vision => [Some(place.bundle.clone()), place.bundle.parent().map(Path::to_path_buf)].into_iter().flatten()
+                    .chain(bundle::mmproj_directories(&place.bundle)).collect(),
                 Extra::Mtp | Extra::Dflash => vec![place.drafter.clone()],
             };
             present += places.iter().map(|directory| on_disk(&directory.join(&sidecar.file), sidecar.kept)).max().unwrap_or(0);
@@ -396,6 +405,56 @@ fn counted(entry: &Entry, gpus: usize, context: u64) -> u64 {
     entry.footprint.dense + working(&entry.architecture).vram(gpus, entry.footprint.state_per_token * context) + gpus as u64 * RESERVE
 }
 
+/// Inkling-2-Mini's pass buffers on a GPU at the 2048-row batch a GPU with less than 8 GiB left after its weights takes (with more
+/// it takes 8192 rows and its context from what is left: `arch::inkling2::place`). Two R9700s, UD-Q8_K_XL at 262144 tokens: 30.25 GiB
+/// a GPU, of which 21.29 GiB of weights, 3.13 GiB of the part's laid-out columns and 4.0 GiB of K/V.
+const INKLING_BUFFERS: u64 = gib_hundredths(185);
+
+/// What Inkling-2-Mini takes of each of `gpus` GPUs (one, or two as tensor-parallel halves) with `context` tokens. It runs whole in
+/// VRAM: the server keeps no expert on the host. Every GPU holds every weight; on two, its part's output projections and experts'
+/// down are laid out again (about a sixth of the experts' bytes) and it keeps half of the full-attention K/V. Its budget is all it
+/// takes (the libraries' memory is in what `auto` leaves), so no `RESERVE`.
+fn inkling_per_gpu(entry: &Entry, gpus: u64, context: u64) -> u64 {
+    let relaid = if gpus > 1 { entry.footprint.experts / 6 } else { 0 };
+    entry.footprint.dense + entry.footprint.experts + relaid + INKLING_BUFFERS + entry.footprint.state_per_token * context / gpus
+}
+
+/// The GPUs Inkling-2-Mini runs on: at most two.
+fn inkling_gpus(gpus: usize) -> u64 {
+    gpus.min(2) as u64
+}
+
+/// What a partially resident Inkling-2-Mini's GPU holds before any routed expert, and the largest layer's routed experts it stages,
+/// as the server's placement measured them (the non-routed weights uploaded): UD-Q4_K_XL 1730 and 1035 MiB, UD-Q8_K_XL 3082 and
+/// 1946 MiB. Another file of the architecture: its dense bytes, and twice a layer's average experts.
+fn inkling_partial_weights(entry: &Entry) -> (u64, u64) {
+    match (entry.id.provider, entry.id.quant) {
+        (UNSLOTH, "UD-Q4_K_XL") => (1730 << 20, 1035 << 20),
+        (UNSLOTH, "UD-Q8_K_XL") => (3082 << 20, 1946 << 20),
+        _ => (entry.footprint.dense, entry.footprint.experts / 24 * 2),
+    }
+}
+
+/// The context a partially resident Inkling-2-Mini's placement reserves the K/V of before its experts, at the most: it takes the
+/// rest of the context from what the experts leave (`arch::inkling2::place`).
+const INKLING_PARTIAL_CONTEXT: u64 = 16_384;
+
+/// What a partially resident Inkling-2-Mini takes of its one GPU besides the experts it keeps there with `context` tokens asked for
+/// (`arch::inkling2::partial_min_vram`: the non-routed weights, its pass buffers, the largest layer's experts staged, the K/V).
+fn inkling_partial_floor(entry: &Entry, context: u64) -> u64 {
+    let (weights, staged) = inkling_partial_weights(entry);
+    straydog_engine::arch::inkling2::partial_min_vram(weights, staged, entry.footprint.state_per_token, context.min(INKLING_PARTIAL_CONTEXT))
+}
+
+/// The routed experts a partially resident Inkling-2-Mini keeps on its GPU at the least: none (the staged layer is in the floor).
+const INKLING_MIN_EXPERTS: u64 = 0;
+
+/// The host memory a partially resident Inkling-2-Mini takes for the `beyond` bytes of experts its GPU does not hold: the checked
+/// copies of its partial layers' experts, about those bytes.
+fn inkling_host_bytes(beyond: u64) -> u64 {
+    beyond
+}
+
 /// A Qwen3.8 prefill batch below 48 GiB of budgets (`worker::plan`).
 const PARTIAL_BATCH: u64 = 1024;
 
@@ -444,6 +503,11 @@ pub fn min_vram(entry: &Entry, gpus: usize, context: u64) -> u64 {
     if entry.architecture == "deepseek41" {
         return counted(entry, gpus, context) + gpus as u64 * working(&entry.architecture).arena;
     }
+    if entry.architecture == straydog_engine::arch::inkling2::ARCHITECTURE {
+        // (whole on one or two GPUs, or partially resident on the first: the less of the two)
+        let parts = inkling_gpus(gpus);
+        return (inkling_per_gpu(entry, parts, context) * parts).min(inkling_partial_floor(entry, context) + INKLING_MIN_EXPERTS);
+    }
     const STEP: u64 = 16 << 20;
     let least = (1..(1 << 16)).map(|steps| steps * STEP).find(|&budget| partial_room(entry, &vec![budget; gpus], context).is_some());
     gpus as u64 * least.unwrap_or(u64::MAX / 256)
@@ -452,7 +516,9 @@ pub fn min_vram(entry: &Entry, gpus: usize, context: u64) -> u64 {
 /// A GPU's free memory as `auto` will find it: a share of up to a quarter that another program keeps is
 /// left to it, and a job holding more is waited for (`worker::budgets`), so that it says nothing of what will be free.
 fn free_for_auto(gpu: &Gpu) -> u64 {
-    if gpu.free >= gpu.total / 4 * 3 { gpu.free } else { gpu.total }
+    // (told what a running Straydog holds, `setup --held`: the free memory with it is what the server's `auto` will find, what other programs
+    // hold kept by them, a desktop's included)
+    if gpu.held.is_some() || gpu.free >= gpu.total / 4 * 3 { gpu.free } else { gpu.total }
 }
 
 /// Whether `machine` runs `entry` with `context` tokens and how.
@@ -487,6 +553,27 @@ fn fit_on(windows: bool, entry: &Entry, machine: &Machine, context: u64) -> Fit 
     let share = host_share(machine);
     // (the experts' slots take what the placement does not count: the rows' arena is lent to them)
     let whole = counted(entry, gpus, context);
+    if entry.architecture == straydog_engine::arch::inkling2::ARCHITECTURE {
+        // (whole in VRAM on the first one or two GPUs, or not at all)
+        let parts = inkling_gpus(gpus);
+        let per_gpu = inkling_per_gpu(entry, parts, context);
+        let margins: u64 = machine.gpus.iter().take(parts as usize).map(|gpu| margin_on(windows, gpu.total)).sum();
+        let has: u64 = machine.gpus.iter().take(parts as usize).map(free_for_auto).sum();
+        if budgets.iter().take(parts as usize).all(|&budget| budget >= per_gpu) {
+            return Fit::Vram;
+        }
+        // (else on the first GPU alone, the experts it cannot hold computed on the host: a tensor-parallel part keeps them all)
+        let floor = inkling_partial_floor(entry, context) + INKLING_MIN_EXPERTS;
+        let first = budgets[0];
+        if first >= floor {
+            let room = first - floor + INKLING_MIN_EXPERTS;
+            let beyond = entry.footprint.experts.saturating_sub(room);
+            if inkling_host_bytes(beyond) <= share.saturating_sub(HOST_OTHER) {
+                return Fit::Ram(beyond);
+            }
+        }
+        return Fit::TooLittleVram { needs: (floor + machine.gpus.first().map_or(0, |gpu| margin_on(windows, gpu.total))).min(per_gpu * parts + margins), has };
+    }
     if entry.architecture == "deepseek41" {
         if budget < min_vram(entry, gpus, context) {
             return Fit::TooLittleVram { needs, has };
@@ -577,9 +664,10 @@ pub fn recommend(entries: &[Entry], fits: &[Fit]) -> Option<usize> {
     recommend_among(entries, fits, &|model| !RECOMMENDED_LAST.contains(&model)).or_else(|| recommend_among(entries, fits, &|_| true))
 }
 
-/// Models offered but recommended only where no other runs: Qwen4-35B-A3B, not yet weighed against Qwen3.8 on the machines the
-/// recommendations were chosen for (on 6 GB of VRAM and 32 GB of RAM it runs from RAM where Qwen3.8 reads from the drive).
-const RECOMMENDED_LAST: [&str; 1] = [bundle::QWEN4];
+/// Models offered but recommended only where no other runs: Qwen4-35B-A3B and Inkling-2-Mini, not yet weighed against Qwen3.8 on the
+/// machines the recommendations were chosen for (on 6 GB of VRAM and 32 GB of RAM Qwen4 runs from RAM where Qwen3.8 reads from the
+/// drive; Inkling-2-Mini runs whole in VRAM only).
+const RECOMMENDED_LAST: [&str; 2] = [bundle::QWEN4, bundle::INKLING];
 
 /// [`recommend`]'s rule over the bundles of the models `taken` says.
 fn recommend_among(entries: &[Entry], fits: &[Fit], taken: &dyn Fn(&str) -> bool) -> Option<usize> {
@@ -604,7 +692,7 @@ pub(crate) mod tests {
 
     /// A machine of `gpus` GPUs of `bytes` each and `ram` bytes of memory.
     pub fn machine(gpus: usize, bytes: u64, ram: u64) -> Machine {
-        let gpus = (0..gpus).map(|ordinal| Gpu { ordinal, name: "GPU".into(), total: bytes, free: bytes }).collect();
+        let gpus = (0..gpus).map(|ordinal| Gpu { ordinal, name: "GPU".into(), total: bytes, free: bytes, held: None }).collect();
         Machine { backend: "ROCm/HIP", gpus, gpu_error: None, ram, free_ram: ram }
     }
 
@@ -633,7 +721,7 @@ pub(crate) mod tests {
         assert_eq!(ORDER.len(), bundle::BUNDLES.len());
         assert!(bundle::BUNDLES.iter().all(|pinned| ORDER.iter().filter(|offered| *offered == pinned).count() == 1));
         let entries = pinned_entries();
-        assert_eq!(models(&entries), ["DeepSeek-V4.1-Flash-1017", "Qwen3.8-Flash-Next", "Qwen4-35B-A3B"]);
+        assert_eq!(models(&entries), ["DeepSeek-V4.1-Flash-1017", "Qwen3.8-Flash-Next", "Qwen4-35B-A3B", "Inkling-2-Mini"]);
     }
 
     fn pinned_entries() -> Vec<Entry> {
@@ -687,7 +775,7 @@ pub(crate) mod tests {
         // every bundle: its tokenizer files come with it and are small
         for id in ORDER {
             let entry = Entry::of(id).unwrap();
-            assert!(entry.download_bytes(&[]) > 30_000_000_000, "{id}");
+            assert!(entry.download_bytes(&[]) > 15_000_000_000, "{id}");
             assert!(entry.footprint.dense + entry.footprint.experts + entry.footprint.tables <= entry.download_bytes(&[]), "{id}");
         }
     }
@@ -776,7 +864,7 @@ pub(crate) mod tests {
     /// `machine` with `others` bytes of each GPU held by the desktop and other programs, and a reported card of `mib`.
     fn windows_pc(mib: u64, others: u64, ram: u64) -> Machine {
         let total = mib << 20;
-        let gpus = vec![Gpu { ordinal: 0, name: "GPU".into(), total, free: total - others }];
+        let gpus = vec![Gpu { ordinal: 0, name: "GPU".into(), total, free: total - others, held: None }];
         Machine { backend: "CUDA", gpus, gpu_error: None, ram, free_ram: ram }
     }
 
@@ -1013,7 +1101,7 @@ pub(crate) mod tests {
         // (Qwen3.8's: Unsloth's UD-IQ3_XXS, UD-IQ2_XS, UD-IQ1_M and UD-IQ1_S, ISTA-DASLab's IQ3_S, IQ3_XXS, IQ2_XS and Q2_0)
         // (Qwen4's UD-Q4_K_XL last, on the drive)
         let mut fits: Vec<Fit> = vec![Fit::Drive(5), Fit::Drive(5), Fit::Drive(4), Fit::Drive(3), Fit::Ram(9), Fit::Ram(8), Fit::Vram, Fit::Vram,
-                                      Fit::Ram(9), Fit::Ram(8), Fit::Vram, Fit::Vram, Fit::Drive(5)];
+                                      Fit::Ram(9), Fit::Ram(8), Fit::Vram, Fit::Vram, Fit::Drive(5), Fit::Drive(5), Fit::Drive(5)];
         assert_eq!(recommend(&entries, &fits), Some(6));
         // DeepSeek in RAM wins over Qwen3.8 in VRAM: the first model that runs well, its first bundle of the best class
         fits[2] = Fit::Ram(1);
@@ -1026,21 +1114,68 @@ pub(crate) mod tests {
         // nothing runs well: of the model reading least from the drive, the first bundle within a twentieth of its experts of that
         let bytes = |gib: u64| gib * GIB;
         let slow: Vec<Fit> = vec![Fit::Drive(bytes(20)), Fit::Drive(bytes(20)), Fit::Drive(bytes(19)), Fit::NoGpu, Fit::Drive(bytes(30)), Fit::Drive(bytes(18)), Fit::Drive(bytes(11)), Fit::Drive(bytes(11)),
-                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(18)), Fit::Drive(bytes(11)), Fit::Drive(bytes(10)), Fit::Drive(0)];
+                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(18)), Fit::Drive(bytes(11)), Fit::Drive(bytes(10)), Fit::Drive(0), Fit::NoGpu, Fit::NoGpu];
         assert_eq!(recommend(&entries, &slow), Some(6));
         // ... or the one reading least, past that
         let wide: Vec<Fit> = vec![Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(16)), Fit::Drive(bytes(16)),
-                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(16)), Fit::Drive(bytes(10)), Fit::Ram(bytes(20))];
+                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(16)), Fit::Drive(bytes(10)), Fit::Ram(bytes(20)), Fit::NoGpu, Fit::NoGpu];
         assert_eq!(recommend(&entries, &wide), Some(11));
         // a model that reads least is chosen over the bundles of another, however near
         let other: Vec<Fit> = vec![Fit::Drive(bytes(11)), Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(11)), Fit::Drive(bytes(11)),
-                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(11)), Fit::Drive(bytes(10)), Fit::NoGpu];
+                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(11)), Fit::Drive(bytes(10)), Fit::NoGpu, Fit::NoGpu, Fit::NoGpu];
         assert_eq!(recommend(&entries, &other), Some(6));
         // Qwen4 (RECOMMENDED_LAST), in RAM or reading nothing from the drive, only where no other model runs
         let mut alone: Vec<Fit> = vec![Fit::NoGpu; 12];
         alone.push(Fit::Drive(0));
+        alone.extend([Fit::NoGpu, Fit::NoGpu]);
         assert_eq!(recommend(&entries, &alone), Some(12));
         alone[11] = Fit::Drive(bytes(40));
         assert_eq!(recommend(&entries, &alone), Some(11));
+        // Inkling-2-Mini (RECOMMENDED_LAST) in VRAM, where nothing else runs
+        let mut inkling: Vec<Fit> = vec![Fit::NoGpu; 13];
+        inkling.extend([Fit::Vram, Fit::Vram]);
+        assert_eq!(recommend(&entries, &inkling), Some(13));
+    }
+
+    /// Inkling-2-Mini runs whole in VRAM: a 16 GiB GPU under Windows is told what it needs for UD-Q4_K_XL (17 to 22 GiB with what
+    /// `auto` leaves), never the search's sentinel (it was shown as 67108866 GiB); two 32 GiB GPUs hold UD-Q8_K_XL at 262144 tokens
+    /// (two R9700s did, 30.25 GiB a GPU), and one holds UD-Q4_K_XL at 131072.
+    /// `setup --held`: a 16 GiB GPU whose desktop holds 4.4 GiB is counted at what is free (the server's `auto` finds that, the desktop's kept),
+    /// not at its total as an unknown program's share is; while a Straydog server holds 9.5 GiB of it, what it holds counts as free.
+    #[test]
+    fn held_memory_is_counted_free_and_the_rest_kept_by_others() {
+        let q4 = Entry::of(Id { model: bundle::INKLING, provider: UNSLOTH, quant: "UD-Q4_K_XL" }).unwrap();
+        let mut desktop = machine(1, 16 * GIB, 64 * GIB);
+        desktop.gpus[0].free = 11 * GIB + GIB / 2;
+        let host = |fit: Fit| match fit { Fit::Ram(bytes) => bytes, other => panic!("{other:?}") };
+        let guessed = host(fit_on(true, &q4, &desktop, 16_384));
+        let told = host(fit_on(true, &q4, &desktop.clone().with_held(&[0.0]), 16_384));
+        assert!(guessed < 6 * GIB && told > 8 * GIB, "guessed {guessed}, told {told}");
+        let mut serving = machine(1, 16 * GIB, 64 * GIB);
+        serving.gpus[0].free = 2 * GIB + GIB / 2;
+        let serving = serving.with_held(&[9.5]);
+        assert_eq!(serving.gpus[0].free, 12 * GIB);
+        assert!(fit_on(true, &q4, &serving, 16_384).runs());
+        // (at most the total)
+        assert_eq!(machine(1, 16 * GIB, 64 * GIB).with_held(&[20.0]).gpus[0].free, 16 * GIB);
+    }
+
+    #[test]
+    fn inkling_fits_whole_in_vram_or_says_what_it_needs() {
+        let entry = |quant| Entry::of(Id { model: bundle::INKLING, provider: UNSLOTH, quant }).unwrap();
+        let (q4, q8) = (entry("UD-Q4_K_XL"), entry("UD-Q8_K_XL"));
+        // (a 16 GiB GPU under Windows: the experts it cannot hold in host memory)
+        match fit_on(true, &q4, &machine(1, 16 * GIB, 64 * GIB), 16_384) {
+            Fit::Ram(beyond) => assert!((2 * GIB..8 * GIB).contains(&beyond), "{beyond} bytes on the host"),
+            other => panic!("UD-Q4_K_XL on 16 GiB: {other:?}"),
+        }
+        // (a 4 GiB GPU holds not even what stays on the GPU)
+        match fit_on(true, &q4, &machine(1, 4 * GIB, 64 * GIB), 16_384) {
+            Fit::TooLittleVram { needs, .. } => assert!((4 * GIB..8 * GIB).contains(&needs), "needs {needs}"),
+            other => panic!("UD-Q4_K_XL on 4 GiB: {other:?}"),
+        }
+        assert!(min_vram(&q4, 1, 16_384) < 6 * GIB);
+        assert_eq!(fit_on(false, &q8, &machine(2, 32 * GIB, 128 * GIB), 262_144), Fit::Vram);
+        assert_eq!(fit_on(false, &q4, &machine(1, 32 * GIB, 128 * GIB), 131_072), Fit::Vram);
     }
 }

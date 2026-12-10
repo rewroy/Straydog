@@ -158,6 +158,10 @@ pub trait Engines {
     fn encode_images(&mut self, _images: &[crate::vision::Patches]) -> Result<Vec<Vec<f32>>, String> {
         Err("this model reads no images".into())
     }
+    /// Each Inkling-2-Mini image's rows ([`crate::inkling_vision::ROW`] values a token, in reading order).
+    fn encode_prepared(&mut self, _images: &[&crate::inkling_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
+        Err("this model reads no images".into())
+    }
     /// The rows the next passes embed at image positions: each span's first position and its rows.
     fn set_images(&mut self, _spans: Vec<(usize, std::sync::Arc<Vec<f32>>)>) {}
     /// Copies of the sequence state the engines keep ([`Engines::checkpoint`]); none: a session

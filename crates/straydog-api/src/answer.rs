@@ -15,7 +15,7 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use futures::stream::{self, StreamExt};
 use serde_json::{json, Map, Value};
-use straydog_engine::reply::{dsml_calls_at_end, Markup, ReasoningSplitter, StopMatcher, ToolCall, ToolCallSplitter, ToolPiece};
+use straydog_engine::reply::{dsml_calls_at_end, InklingSplitter, Markup, ReasoningSplitter, StopMatcher, ToolCall, ToolCallSplitter, ToolPiece};
 
 use crate::request::Shape;
 use crate::{ApiError, Generation};
@@ -36,7 +36,10 @@ pub(crate) async fn respond(generation: Generation, shape: Shape, model: &str) -
         reasoning: match shape.markup {
             Markup::Dsml | Markup::Qwen4 => ReasoningSplitter::with_markup(shape.thinking, shape.markup).ending_by_token(),
             Markup::Qwen => ReasoningSplitter::with_markup(shape.thinking, shape.markup),
+            // (Inkling-2-Mini's segments are split by `inkling`: no reasoning is held here)
+            Markup::Inkling => ReasoningSplitter::with_markup(false, Markup::Qwen),
         },
+        inkling: (shape.markup == Markup::Inkling).then(InklingSplitter::new),
         tools: {
             let tools = ToolCallSplitter::with_markup(shape.tools.as_ref(), shape.markup);
             if shape.tool_writing { tools.writing() } else { tools }
@@ -83,6 +86,8 @@ struct Reply {
     tools: ToolCallSplitter,
     /// The tool calls, once the text has ended.
     calls: Vec<ToolCall>,
+    /// Inkling-2-Mini's reply, split by its own segment tokens in place of `reasoning` and `tools`.
+    inkling: Option<InklingSplitter>,
     /// A DSML reply's reasoning while it has not ended, where tools were offered: if the reply ends there on a whole block of tool calls
     /// (the model wrote its calls in its thinking and no `</think>` before them), those calls are taken as the reply's ([`dsml_calls_at_end`]).
     open_thought: Option<String>,
@@ -95,6 +100,17 @@ impl Reply {
     }
 
     fn split(&mut self, text: &str) -> Vec<Delta> {
+        if let Some(inkling) = self.inkling.as_mut() {
+            let (content, thought) = inkling.feed(text);
+            let mut deltas = Vec::new();
+            if !thought.is_empty() {
+                deltas.push(Delta::Reasoning(thought));
+            }
+            if !content.is_empty() {
+                deltas.push(Delta::Content(content));
+            }
+            return deltas;
+        }
         let (content, thought) = self.reasoning.feed(text);
         let content = self.tools.feed(&content);
         let mut deltas = Vec::new();
@@ -132,6 +148,23 @@ impl Reply {
         self.tools.cut = cut || self.stop.stopped;
         let held = self.stop.finish();
         let mut deltas = self.split(&held);
+        if let Some(inkling) = self.inkling.as_mut() {
+            let (content, thought, calls) = inkling.finish();
+            if inkling.dropped > 0 {
+                eprintln!("WARN Straydog released {} tool call(s) of a reply as text: their JSON did not parse", inkling.dropped);
+            }
+            if !thought.is_empty() {
+                deltas.push(Delta::Reasoning(thought));
+            }
+            if !content.is_empty() {
+                deltas.push(Delta::Content(content));
+            }
+            if !calls.is_empty() {
+                self.calls = calls.clone();
+                deltas.push(Delta::Calls(calls));
+            }
+            return deltas;
+        }
         let thought = self.reasoning.finish();
         if !thought.is_empty() {
             if let Some(open) = self.open_thought.as_mut() {

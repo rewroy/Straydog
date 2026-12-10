@@ -212,6 +212,8 @@ fn geometry(kind: u32) -> io::Result<(u64, u64)> {
         23 => Ok((256, 136)),
         29 => Ok((256, 56)),
         39 => Ok((32, 17)),
+        // (NVFP4: 64 values, a UE4M3 scale to every 16, 32 bytes of E2M1 codes)
+        40 => Ok((64, 36)),
         42 => Ok((64, 18)),
         _ => Err(invalid(format!("unsupported tensor type {kind}"))),
     }

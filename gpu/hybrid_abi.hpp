@@ -17,6 +17,16 @@ void* sd_resident_moe_part(void* handle,void* const* pointers,const int* kinds,u
                                    size_t(first),size_t(count),shared!=0);
     } catch (const std::exception& e) { last_error=e.what(); return nullptr; }
 }
+// Experts on both GPUs: banks of every routed expert, the plan this device's half [own_first, own_first + own_count) as a layer
+// part's, for every path (without the shared expert, whose half sd_moe_shared_half attaches); the full banks also serve the
+// layer's rows plan (sd_decoder_moe_rows).
+void* sd_resident_moe_both(void* handle,void* const* pointers,const int* kinds,uint64_t experts,uint64_t own_first,
+                           uint64_t own_count,void* workspace,uint64_t capacity) {
+    try {
+        return create_resident_moe(device(handle),pointers,kinds,size_t(experts),workspace,size_t(capacity),
+                                   0,size_t(experts),false,size_t(own_first),size_t(own_count));
+    } catch (const std::exception& e) { last_error=e.what(); return nullptr; }
+}
 // The plan this device evaluates for `layer` while its linked peer owns the layer.
 int sd_helper_moe(void* handle,uint64_t layer,void* plan) {
     try {

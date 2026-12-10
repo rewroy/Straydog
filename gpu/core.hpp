@@ -413,6 +413,9 @@ struct DecoderLayer {
     std::vector<int> kinds;
     void* states[3]{};
     void* moe=nullptr;
+    // (a layer part with experts on both GPUs: every routed expert and the whole shared expert, a whole layer's plan over the same banks,
+    // for a prompt batch's experts of this device's own rows; sd_decoder_moe_rows)
+    void* moe_rows=nullptr;
     float* workspace=nullptr;
     size_t context=0,index=0,capacity=0;
     float* snapshot=nullptr;      // speculative verification: DeltaNet states before the tokens
@@ -723,13 +726,15 @@ struct DFlash2Shape {
     size_t tp_inter0;   // the first GPU's share of the MLP rows when two GPUs split the drafter (a multiple of 512)
     bool causal;        // a block's rows attend only to those before them (Qwen4's) or to the whole block (Qwen3.8's)
     int rope;           // the RoPE table: 0 theta 1e4 (Qwen3.8's), 1 theta 1e7 (Qwen4's)
-    size_t layers[5];   // the target layers whose completed outputs are the features, in order
+    size_t layers[5];   // the target layers tapped, in the features' order
+    bool next_input;    // a tap is the next layer's attention input (its hyperconnection's mix of the normed streams: Qwen4's drafter), not the
+                        // mean of the tapped layer's output streams (Qwen3.8's)
     size_t feat() const { return 5 * hidden; }
     size_t groups() const { return hidden / 16; }
     size_t conv_proj() const { return 4 * groups(); }
 };
-inline constexpr DFlash2Shape dflash2_qwen38{2560, 7680, 32, 8, 4096, false, 0, {5, 15, 25, 35, 45}};
-inline constexpr DFlash2Shape dflash2_qwen4{2048, 6144, 16, 2, 3072, true, 1, {19, 23, 27, 31, 35}};
+inline constexpr DFlash2Shape dflash2_qwen38{2560, 7680, 32, 8, 4096, false, 0, {5, 15, 25, 35, 45}, false};
+inline constexpr DFlash2Shape dflash2_qwen4{2048, 6144, 16, 2, 3072, true, 1, {19, 23, 27, 31, 35}, true};
 // The drafter of a Qwen model (Qwen38::id, Qwen4::id), or none.
 inline const DFlash2Shape* dflash2_shape_of(int qwen_model) {
     return qwen_model == Qwen38::id ? &dflash2_qwen38 : qwen_model == Qwen4::id ? &dflash2_qwen4 : nullptr;
@@ -799,7 +804,7 @@ struct Device {
     uint64_t direct_tail_object = 0;
     int direct_mode = -1;
     int qsa_mma = -1;   // the prompt's sparse attention on tensor cores over Q8_0 K/V, unless STRAYDOG_QSA_MMA=0 (read at the first prompt batch)
-    int gdn_scan_form = -1;   // CUDA: a long read's DeltaNet chunk scan, FP16 tensor cores from sm_80 or F32 (gdn_chunk_scan_cuda, STRAYDOG_GDN_SCAN; read at the first chunked batch)
+    int gdn_scan_form = -1;   // a chunked read's DeltaNet scan: FP16 matrix products, or F32 (CUDA from sm_80: gdn_chunk_scan_cuda; RDNA4: gdn_chunk_scan; STRAYDOG_GDN_SCAN, read at the first chunked batch)
     bool mma_f16 = false;   // sm_80+: mma.sync m16n8k16 with FP16 operands (qsa_flash_mma, hc_up_finish_mma)
     int moe_pipe = -1;   // sm_80+: a prompt batch's FP16 expert GEMMs in two stages on mma.sync (moe_gate_up_pipe, moe_down_pipe) unless STRAYDOG_MOE_PIPE=0 (read at the first)
     bool prompt_q8 = false;   // sm_80+ and STRAYDOG_PROMPT_Q8 not 0: a prompt batch's routed experts on INT8 operands (moe_gemm_cuda_q8.hpp)
@@ -1665,6 +1670,15 @@ inline int dflash2_tap_slot(const Device& d, size_t layer) {
 }
 void dflash2_tap_verify(Device& d, size_t layer, const float* hidden, size_t first_row, size_t rows);
 void dflash2_tap_prefill(Device& d, size_t layer, const float* hidden, size_t position, size_t first_row, size_t rows);
+void dflash2_tap_input_verify(Device& d, size_t layer, const float* mixed, size_t stride, size_t first_row, size_t rows);
+void dflash2_tap_input_prefill(Device& d, size_t layer, const float* mixed, size_t position, size_t first_row, size_t rows);
+// (a drafter fed the next layer's attention input, DFlash2Shape::next_input: `layer`'s mixed rows, at its start, into the slot of layer - 1)
+template<class M> void dflash2_tap_input_verify(Device& d, size_t layer, const float* mixed, size_t stride, size_t first_row, size_t rows) {
+    if constexpr (std::is_same_v<M, Qwen38> || std::is_same_v<M, Qwen4>) dflash2_tap_input_verify(d, layer, mixed, stride, first_row, rows);
+}
+template<class M> void dflash2_tap_input_prefill(Device& d, size_t layer, const float* mixed, size_t position, size_t first_row, size_t rows) {
+    if constexpr (std::is_same_v<M, Qwen38> || std::is_same_v<M, Qwen4>) dflash2_tap_input_prefill(d, layer, mixed, position, first_row, rows);
+}
 // The DFlash2 drafters (dflash2.hpp) are Qwen3.8-Flash-Next's and Qwen4-35B-A3B's: another model's layers tap nothing.
 template<class M> void dflash2_tap_verify(Device& d, size_t layer, const float* hidden, size_t first_row, size_t rows) {
     if constexpr (std::is_same_v<M, Qwen38> || std::is_same_v<M, Qwen4>) dflash2_tap_verify(d, layer, hidden, first_row, rows);

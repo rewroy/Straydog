@@ -627,6 +627,16 @@ int sd_prefill_settle(void* handle);
 /* Start a prompt in layer's decoder workspace from its embeddings (steps rows of the model's hidden width), each
    row repeated into the four hyper-connection streams on the device. */
 int sd_prefill_embed(void* handle, uint64_t layer, const float* embeddings, uint64_t steps);
+/* sd_prefill_embed's rows as the token table holds them: steps rows of row_bytes of a format whose value is a block scale times a
+   code (kind 8, Q8_0; 20, IQ4_NL), expanded to F32 on the device as the host decodes them. */
+int sd_prefill_embed_table(void* handle, uint64_t layer, const uint8_t* rows, uint64_t row_bytes, int kind, uint64_t steps);
+/* sd_prefill_ple with the PLE rows either as F32 `embeddings` or, with `table` set, as the PLE table holds them (row_bytes each, of
+   kind 8 or 20; sixteen rows a token, in the host's order), expanded on the device. */
+int sd_prefill_ple_rows(void* handle, void* const* pointers, const int* kinds, void* history, uint64_t steps, const float* embeddings,
+                        const uint8_t* table, uint64_t row_bytes, int kind, uint64_t layer);
+/* The embeddings sd_prefill_embed staged on `from` (layer's workspace, steps rows) copied device to device into `to`'s and tiled
+   there, as sd_prefill_embed would have: a batch starting on both devices crosses the host once. */
+int sd_prefill_embed_peer(void* from, void* to, uint64_t layer, uint64_t steps);
 /* Feed the MTP layer (`layer`, on this device) one batch of prompt pairs at `position`: the
    hidden rows are `previous` (one row, or none) then rows first .. of the prompt rows left in
    `stash`'s decoder workspace (of stash_layer), the embeddings (count x hidden) come from the host,
@@ -636,6 +646,8 @@ int sd_mtp_prompt_rows(void* handle, void* const* pointers, const int* kinds, vo
                        uint64_t position, uint64_t layer);
 int sd_mtp_keep(void* handle, uint64_t layer, uint64_t steps, void* rows, uint64_t previous, const float* host);
 int sd_mtp_embed(void* handle, const float* embeddings, uint64_t count, void* target);
+/* sd_mtp_embed's rows as the token table holds them (count rows of row_bytes, kind 8 or 20), expanded on the device. */
+int sd_mtp_embed_table(void* handle, const uint8_t* rows, uint64_t row_bytes, int kind, uint64_t count, void* target);
 int sd_mtp_prompt_kept(void* handle, void* const* pointers, const int* kinds, void* rows, uint64_t row, void* embeddings,
                        uint64_t offset, uint64_t count, uint64_t position, uint64_t layer);
 int sd_verify_span(void* handle, uint64_t begin, uint64_t end, uint64_t position, uint64_t steps, const float* input, float* output);
@@ -706,6 +718,12 @@ int sd_execution_counts(void* handle, uint64_t* graphs, uint64_t* replays, uint6
 int sd_experts_finalize(void* handle);
 void* sd_resident_moe_create(void* handle, void* const* pointers, const int* kinds, uint64_t experts, void* workspace, uint64_t capacity);
 void* sd_resident_moe_part(void* handle, void* const* pointers, const int* kinds, uint64_t experts, uint64_t first, uint64_t count, int shared, void* workspace, uint64_t capacity);
+/* Experts on both GPUs: banks of every routed expert (pointers 0-2), the plan this device's half [own_first, +own_count) as a layer
+   part's (no shared expert: sd_moe_shared_half attaches its half). The banks also serve the layer's rows plan (sd_decoder_moe_rows). */
+void* sd_resident_moe_both(void* handle, void* const* pointers, const int* kinds, uint64_t experts, uint64_t own_first, uint64_t own_count, void* workspace, uint64_t capacity);
+/* A layer part's rows plan (experts on both GPUs: a whole layer's plan, every routed expert and the whole shared expert): a prompt
+   batch's experts of this device's own rows, without the exchanges of the part's sums. */
+int sd_decoder_moe_rows(void* handle, uint64_t layer, void* plan);
 int sd_helper_moe(void* handle, uint64_t layer, void* plan);
 int sd_peer_attach(void* first, void* second, uint64_t rows);
 /* 1: the linked devices write each other's VRAM; 0: through host memory; -1: not linked; -2: failure. */
@@ -804,11 +822,16 @@ int sd_cpu_experts_run_rows(void* handle, const int* kinds, uint32_t rows, const
 int sd_cpu_experts_run_prompt(void* handle, const int* kinds, uint32_t rows, const uint32_t* counts, const uint8_t* const* gate, const uint8_t* const* up, const uint8_t* const* down, const float* weights, uint64_t hidden, uint64_t inter, const float* const* xs, float* const* outs);
 int sd_cpu_gather(void* handle, const uint8_t* const* sources, uint8_t* const* targets, const uint64_t* bytes, uint32_t count);
 int sd_cpu_gather_file(void* handle, const uint8_t* base, uint64_t bytes, void* file);
+int sd_cpu_gather_mapped(void* handle, int on);
+int sd_stream_copy(uint8_t* target, const uint8_t* source, uint64_t bytes);
 int sd_cpu_paging(void* handle, const uint8_t* flag);
 int sd_iq_tables(const uint8_t* iq2_xxs, const uint8_t* iq2_xs, const uint8_t* iq2_s, const uint8_t* iq3_xxs, const uint8_t* iq3_s, const uint8_t* iq1_s);
 const uint8_t* sd_iq_grid(int kind, size_t* bytes);
 int sd_cpu_decode(int kind, int wide, const uint8_t* block, float* out);
 int sd_cpu_rows(int kind, int level, const uint8_t* row, uint64_t stride, uint32_t count, const float* x, uint64_t cols, float* out);
+/* sd_cpu_rows for two routes of one expert at once (x0, x1 -> out0, out1); 1 where the format has no F32 pair kernel. */
+int sd_cpu_rows_pair(int kind, int level, const uint8_t* row, uint64_t stride, uint32_t count, const float* x0, const float* x1,
+                     uint64_t cols, float* out0, float* out1);
 int sd_cpu_rows_int8(int kind, int level, const uint8_t* row, uint64_t stride, uint32_t count, const float* x, uint64_t cols, float* out);
 /* sd_cpu_rows_int8 for two routes of one expert at once (x0, x1 -> out0, out1; gate and up rows, or Q2_0 down rows), the engine's pair
    kernels; 1 where the format has none at this level. */
@@ -925,6 +948,41 @@ int sd_qwen_vision_block(void* handle, const sd_qwen_vision_layer* layer, float*
 int sd_qwen_vision_merge(void* handle, const float* x, const sd_qwen_vision_merger* merger, uint64_t patches, void* scratch,
                          uint64_t scratch_bytes, float* out);
 
+/* Inkling-2-Mini's vision tower (gpu/inkling_vision.hpp): a block's weights, its products FP16 ([out][in]), the rest F32. qkv is
+ * q, k and v's three [1024][1024] one after another ([3072][1024]), qkv_bias theirs; scale1 and scale2 the branches' layer scales. */
+typedef struct sd_ink_vision_layer {
+    const void* norm1;
+    const void* norm1_bias;
+    const void* qkv;
+    const void* qkv_bias;
+    const void* out;
+    const void* out_bias;
+    const void* scale1;
+    const void* norm2;
+    const void* norm2_bias;
+    const void* up;
+    const void* up_bias;
+    const void* down;
+    const void* down_bias;
+    const void* scale2;
+} sd_ink_vision_layer;
+
+/* The scratch bytes an image of `patches` patches (a multiple of four; its rows are a class row and the patches') takes, for a block
+ * and for the merger. */
+int sd_ink_vision_scratch_bytes(uint64_t patches, uint64_t* bytes);
+/* x[1..] += pixels . patch^T ([patches][1200] FP16 against [1024][1200] FP16), then every row of x ([patches + 1][1024], F32, the
+ * class row first, the patches' rows holding their position embeddings) LayerNorm'ed in place (pre_layernorm). */
+int sd_ink_vision_embed(void* handle, const void* patch, const void* pixels, uint64_t patches, const float* norm, const float* norm_bias,
+                        float* x);
+/* One block on the device's stream over `x` ([rows][1024], F32), in place; `cosines` and `sines` are each row's 32 angles (16 by its
+ * column, then 16 by its row; the class row's 0). */
+int sd_ink_vision_block(void* handle, const sd_ink_vision_layer* layer, float* x, const float* cosines, const float* sines, uint64_t rows,
+                        void* scratch, uint64_t scratch_bytes);
+/* The merger over the patch rows of `x` after the last block (mm.1 [4096][4096] and mm.2 [2304][4096], FP16): `out` is
+ * [patches / 4][2304], F32. */
+int sd_ink_vision_merge(void* handle, const float* x, const void* up, const void* down, uint64_t patches, void* scratch, uint64_t scratch_bytes,
+                        float* out);
+
 /* Qwen3.8-Flash-Next DFlash2 block-diffusion drafter (gpu/dflash2.hpp). */
 typedef struct sd_dflash2_layer {
     const void* attn_norm;
@@ -975,6 +1033,116 @@ int sd_dflash2_draft(void* handle, uint64_t start_pos, uint64_t block_size, cons
                      float* hidden_proj_out, float* hidden_out);
 int sd_dflash2_head(void* handle, const void* head_weight, int head_kind, uint64_t vocabulary, uint64_t split,
                     void* peer_head, uint64_t rows, unsigned int top_count, float* best_out, float* hidden_proj_out);
+
+/* Inkling-2-Mini (inkling2_loop): a device's weights, by pointer, and a pass of token rows. A matrix's rows are its outputs, its
+ * cols its inputs, kind its GGML type; the routed experts are experts x rows x cols. */
+typedef struct sd_ink_matrix { const void* data; uint64_t rows, cols; int32_t kind; } sd_ink_matrix;
+typedef struct sd_ink_layer {
+    sd_ink_matrix q, k, v, gate, out, rel, sink, k_dyn, v_dyn, router;
+    const float *attn_norm, *q_norm, *k_norm, *v_norm, *q_clip, *rel_clip, *rel_bias, *k_conv, *v_conv, *attn_post_conv, *ffn_post_conv;
+    const float* attn_res_query; uint64_t attn_res_queries;
+    const float *ffn_res_query, *ffn_norm, *probs_bias;
+    const void *gate_up, *down; const float *gate_up_scale, *down_scale;   /* per-expert scales where the GGUF has them, else none */
+    int32_t expert_kind;   /* the gate/up experts' GGML type: NVFP4 (40), Q8_0, BF16, or a K-quant, IQ type, Q2_0 or MXFP4 */
+    int32_t down_kind;     /* the down experts' GGML type, from the same set */
+    int32_t swa;
+    const float* msg_query; sd_ink_matrix ctrl_down[4], ctrl_gain[4], ctrl_forget[4];
+    /* Partial residency (null: every expert on the device in gate_up and down): each expert's matrix on the device, null for one the
+       CPU computes from the whole tensors in host memory (gate_up_host, down_host) and their scales (gate_up_scale_host,
+       down_scale_host, null where the GGUF has none). */
+    const void* const* gate_up_experts; const void* const* down_experts;
+    const void* gate_up_host; const void* down_host; const float* gate_up_scale_host; const float* down_scale_host;
+} sd_ink_layer;
+typedef struct sd_ink_model {
+    uint64_t hidden, heads, kv_heads, head_dim, rel, rel_extent, window, conv, block, experts, used, ffn, vocab, vocab_unpadded;
+    uint64_t loop_start, loop_end, passes, rank, layers, log_floor;
+    float eps, qk_clip, rel_clip, log_alpha, situ_beta, situ_linear_beta, expert_scale, softcap;
+    sd_ink_matrix embed, head;
+    const float *embed_norm, *output_norm, *output_res_query;
+    const sd_ink_layer* layer;
+} sd_ink_model;
+int sd_ink_create(void* handle, const sd_ink_model* model, uint64_t context, uint64_t max_rows, void** engine);
+// An engine for the layer slots [step_begin, step_end) of a pass in their order of execution (0, UINT64_MAX: all): their state on this
+// device. Two such parts run a pass with sd_ink_forward_pair.
+int sd_ink_create_part(void* handle, const sd_ink_model* model, uint64_t context, uint64_t max_rows, uint64_t step_begin, uint64_t step_end,
+                       void** engine);
+// A pass on two devices: engine `first` (the pass's first steps) then engine `second` (the rest); logits (the last row's) or null.
+int sd_ink_forward_pair(void* handle_first, void* first, void* handle_second, void* second, const uint32_t* tokens, uint64_t rows,
+                        uint64_t position, float* logits);
+// A tensor-parallel part `tp` of `tps` (1 or 2): its share of the heads, of each expert's rows and columns, and of the vocabulary;
+// the model's matrices are this device's copies of the whole ones. A context of 0: the full-attention slots' K/V rows wait for
+// sd_ink_set_context (the sliding-window rings hold the window and a batch).
+int sd_ink_create_tp(void* handle, const sd_ink_model* model, uint64_t context, uint64_t max_rows, uint64_t step_begin, uint64_t step_end,
+                     uint64_t tp, uint64_t tps, void** engine);
+// The positions of context the device's budget has left room for (an engine made with no context, after its link).
+int sd_ink_room(void* handle, void* engine, uint64_t* positions);
+// An engine made with no context: its full-attention slots' K/V rows for `context` positions.
+int sd_ink_set_context(void* handle, void* engine, uint64_t context);
+// Two tensor-parallel parts' sums linked; then a pass on both (logits of the whole vocabulary, or null).
+int sd_ink_link_tp(void* handle_first, void* first, void* handle_second, void* second);
+int sd_ink_forward_tp(void* handle_first, void* first, void* handle_second, void* second, const uint32_t* tokens, uint64_t rows,
+                      uint64_t position, float* logits);
+int sd_ink_forward(void* handle, void* engine, const uint32_t* tokens, uint64_t rows, uint64_t position, float* logits);
+/* Multi-row speculative verification (1..8 rows): saves convolution snapshots and outputs all rows' logits. */
+int sd_ink_verify(void* handle, void* engine, const uint32_t* tokens, uint64_t rows, uint64_t position, float* logits);
+int sd_ink_verify_tp(void* handle_first, void* first, void* handle_second, void* second, const uint32_t* tokens, uint64_t rows,
+                     uint64_t position, float* logits);
+/* Restore all convolution histories after sd_ink_verify / sd_ink_verify_tp to the state after `kept` tokens. */
+int sd_ink_rewind(void* handle, void* engine, uint64_t kept);
+/* Enable BF16 target hidden-state capture at up to 4 execution steps (e.g. [5, 23, 41, 48]) for DSpark drafting. */
+int sd_ink_enable_taps(void* handle, void* engine, const uint64_t* target_steps, uint64_t count);
+int sd_ink_reset(void* handle, void* engine);
+/* Stage per-pass image embedding overrides (applied right after embed + embed_norm on the next pass; count=0 clears). */
+int sd_ink_set_image_rows(void* handle, void* engine, const uint32_t* row_indices, const float* rows, uint64_t count);
+/* Sequence-state snapshots (convolution histories + SWA ring rows + full-attention K/V rows) for checkpoints and prefix cache. */
+int sd_ink_snapshot_bytes(void* engine, uint64_t position, uint64_t* bytes);
+int sd_ink_snapshot_check(void* engine, const void* data, uint64_t bytes, uint64_t* out_position);
+int sd_ink_snapshot_save(void* handle, void* engine, uint64_t position, void* out, uint64_t capacity);
+int sd_ink_snapshot_restore(void* handle, void* engine, uint64_t position, const void* data, uint64_t bytes);
+/* Each layer's experts' choices since the engine was made, layers x experts (for placing the most chosen on the device). */
+int sd_ink_counts(void* handle, void* engine, uint32_t* out);
+int sd_ink_destroy(void* handle, void* engine);
+
+/* Inkling-2-Mini DSpark speculative drafter (gpu/inkling_dspark.hpp): 3-layer block-diffusion + recurrent Markov head. */
+typedef struct sd_ink_dspark_layer {
+    const float *ctx_mix, *ctx_norm;
+    sd_ink_matrix k_ctx, v_ctx;
+    const float *k_ctx_norm;
+    const float *attn_norm;
+    sd_ink_matrix q, k, v, out;
+    const float *q_norm, *k_norm;
+    const float *ffn_norm;
+    sd_ink_matrix gate, up, down;
+    int32_t swa;
+} sd_ink_dspark_layer;
+typedef struct sd_ink_dspark_model {
+    uint64_t layers, hidden, heads, kv_heads, head_dim, ffn, block_size, markov_rank, vocab_unpadded, swa_window;
+    uint64_t target_layers[4];
+    float eps, rope_theta, softcap;
+    const float *token_embd_norm, *mask_embd, *output_norm;
+    const float *markov_ctx_mix, *markov_ctx_norm;
+    sd_ink_matrix joint_proj;
+    const float *joint_proj_bias;
+    sd_ink_matrix markov_w1;
+    sd_ink_matrix markov_w2;
+    const float *markov_w2_bias;
+    const sd_ink_dspark_layer *layer;
+} sd_ink_dspark_model;
+int sd_ink_dspark_create(void* handle, void* target_engine, const sd_ink_dspark_model* model, uint64_t context, void** drafter);
+int sd_ink_dspark_set_context(void* handle, void* drafter, uint64_t context);
+int sd_ink_dspark_reset(void* handle, void* drafter);
+int sd_ink_dspark_inject(void* handle, void* drafter, void* target_engine, uint64_t position, uint64_t rows);
+int sd_ink_dspark_draft(void* handle, void* drafter, void* target_engine,
+                        void* peer_handle, void* peer_target_engine,
+                        uint32_t anchor_token, uint64_t anchor_pos, uint64_t max_draft,
+                        float inverse_temperature, uint64_t seed,
+                        int32_t* out_tokens, float* out_probs, uint64_t* out_count);
+int sd_ink_dspark_drawn_row(void* handle, void* drafter, uint64_t slot, float* out_logits);
+int sd_ink_dspark_snapshot_bytes(void* drafter, uint64_t position, uint64_t* bytes);
+int sd_ink_dspark_snapshot_check(void* drafter, const void* data, uint64_t bytes, uint64_t* out_position);
+int sd_ink_dspark_snapshot_save(void* handle, void* drafter, uint64_t position, void* out, uint64_t capacity);
+int sd_ink_dspark_snapshot_restore(void* handle, void* drafter, uint64_t position, const void* data, uint64_t bytes);
+int sd_ink_dspark_destroy(void* handle, void* drafter);
 
 #ifdef __cplusplus
 }

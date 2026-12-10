@@ -558,6 +558,40 @@ impl Drop for AllocatedOnce {
     }
 }
 
+/// While a start holds it ([`hold_host_pinning`]), a host tier's pinner hands over its first arena only and waits to allocate the rest.
+/// A pinner allocates (and zeroes) its whole tier at once, ~101 GiB for DeepSeek-V4.1 UD-IQ1_M on two R9700 beside 125 GB: on a cold
+/// start that took the memory from under the dense weights the start was reading (12-09 00:57: free memory 75 -> 0 GiB in 6 s while
+/// they read, swapping out at up to 135 MB/s; 12-08 14:08, with the page cache full, 61.6 s of read and place).
+static PIN_HOLD: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Holds the host tiers' pinners to their first arena until dropped (see [`PIN_HOLD`]).
+pub struct PinHold(());
+
+/// Hold every host tier's pinner to its first arena, until the hold is dropped.
+pub fn hold_host_pinning() -> PinHold {
+    *PIN_HOLD.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
+    PinHold(())
+}
+
+impl Drop for PinHold {
+    fn drop(&mut self) {
+        let mut holds = PIN_HOLD.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *holds = holds.saturating_sub(1);
+        if *holds == 0 {
+            PIN_HOLD.1.notify_all();
+        }
+    }
+}
+
+/// Until no start holds the pinners, or `stop`, or two minutes (a hold never keeps a tier from filling for good).
+fn wait_pin_hold(stop: &AtomicBool) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let mut holds = PIN_HOLD.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    while *holds > 0 && !stop.load(Ordering::Relaxed) && std::time::Instant::now() < until {
+        holds = PIN_HOLD.1.wait_timeout(holds, std::time::Duration::from_millis(100)).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+    }
+}
+
 impl Pinner {
     pub(super) fn new(count: usize, bytes: usize, allocated: Arc<Allocated>) -> Pinner {
         let (tx, arenas) = channel();
@@ -590,6 +624,7 @@ impl Pinner {
             if count == 0 || stopped.load(Ordering::Relaxed) || !hand_over(storage::Buffer::new(bytes)) {
                 return;
             }
+            wait_pin_hold(&stopped);
             let mut rest = Vec::with_capacity(count - 1);
             for _ in 1..count {
                 if stopped.load(Ordering::Relaxed) {
@@ -798,3 +833,38 @@ mod host_budget_tests {
     }
 }
 
+
+#[cfg(test)]
+mod pin_hold_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A pinner's wait for the rest of its tier returns at once with no hold, waits while a start holds it, and goes on as soon as
+    /// the last hold is dropped (or when stopped). (One test: the hold is process-wide.)
+    #[test]
+    fn a_pinner_waits_for_the_holds_and_no_longer() {
+        let stop = AtomicBool::new(false);
+        let started = Instant::now();
+        wait_pin_hold(&stop);
+        assert!(started.elapsed() < Duration::from_millis(50), "no hold: no wait");
+        let (first, second) = (hold_host_pinning(), hold_host_pinning());
+        let waiter = std::thread::spawn(|| {
+            let stop = AtomicBool::new(false);
+            let started = Instant::now();
+            wait_pin_hold(&stop);
+            started.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        drop(first);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiter.is_finished(), "one hold left: still waiting");
+        drop(second);
+        let waited = waiter.join().unwrap();
+        assert!(waited >= Duration::from_millis(550) && waited < Duration::from_secs(5), "{waited:?}");
+        let _held = hold_host_pinning();
+        let stopped = AtomicBool::new(true);
+        let started = Instant::now();
+        wait_pin_hold(&stopped);
+        assert!(started.elapsed() < Duration::from_millis(50), "stopped: no wait");
+    }
+}
