@@ -1519,8 +1519,10 @@ __device__ __forceinline__ uint32_t ink_half2_bits(float lo, float hi) {
 }
 // c += a . b: mma.sync m16n8k16, FP16 operands, F32 sums (a: rows g and g + 8, columns 2t, 2t + 1 and 8 on; b and c: column g, 2t)
 __device__ __forceinline__ void ink_mma(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 800   // (sm_75 has no m16n8k16: ink_attention_mma and ink_experts_mma are launched only where the device has mma_f16)
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 // (the tile's K rows, its V columns, and each warp's bias over a tile's 79 distances)
 constexpr size_t ink_attn_kt = 64, ink_attn_ks = 128 + 8, ink_attn_vs = 64 + 8, ink_attn_ts = 80;
