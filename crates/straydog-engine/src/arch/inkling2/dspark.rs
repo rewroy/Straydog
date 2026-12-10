@@ -392,7 +392,7 @@ impl InkDsparkDrafter {
             widths: vec![0; max_draft + 1],
             draft_ms: 0.0,
             last_drafted: false,
-            policy: AdaptivePolicy::new(std::env::var_os("INK_DSPARK_FIXED").is_none()),
+            policy: AdaptivePolicy::new(true),
         })
     }
 

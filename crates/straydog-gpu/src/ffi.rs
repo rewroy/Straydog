@@ -3498,13 +3498,6 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
-    pub fn sd_ink_counts(
-        handle: *mut ::std::os::raw::c_void,
-        engine: *mut ::std::os::raw::c_void,
-        out: *mut u32,
-    ) -> ::std::os::raw::c_int;
-}
-unsafe extern "C" {
     pub fn sd_ink_snapshot_bytes(
         engine: *mut ::std::os::raw::c_void,
         position: u64,
@@ -3535,6 +3528,13 @@ unsafe extern "C" {
         position: u64,
         data: *const ::std::os::raw::c_void,
         bytes: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_ink_counts(
+        handle: *mut ::std::os::raw::c_void,
+        engine: *mut ::std::os::raw::c_void,
+        out: *mut u32,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
