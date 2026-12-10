@@ -21,7 +21,7 @@ pub use settings::{write_settings, Settings, Written};
 /// The options of `straydog setup`.
 #[derive(Args, Debug, Clone, Default)]
 pub struct SetupArgs {
-    /// The model to set up (DeepSeek-V4.1-Flash-1017 or Qwen3.8-Flash-Next): alone, its best bundle for this machine
+    /// The model to set up (Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash-1017, Qwen4-35B-A3B or Inkling-2-Mini): alone, its best bundle for this machine
     #[arg(long, value_name = "NAME")]
     pub model_name: Option<String>,
     /// The provider whose bundle to set up (ISTA-DASLab or Unsloth)
@@ -48,7 +48,7 @@ pub struct SetupArgs {
     /// Fetch only the vision encoder, for a model already set up: its shards are not read again
     #[arg(long, conflicts_with = "no_vision")]
     pub vision_only: bool,
-    /// Leave out the MTP drafter (Qwen3.8)
+    /// Leave out the MTP drafter: Qwen3.8's file, or Qwen4's own layer (the settings then say draft_max = 0)
     #[arg(long)]
     pub no_mtp: bool,
     /// Get the MTP drafter (Qwen3.8) even where this machine's VRAM would leave it out by default
@@ -445,6 +445,7 @@ pub fn run(args: &SetupArgs, machine: &Machine, entries: &[Entry], defaults: &De
         quant: entry.id.quant.to_string(),
         engram: entry.table.clone(),
         model_draft,
+        own_drafter: entry.mtp_in_model().then_some(!args.no_mtp),
         gpu: (gpus != [0]).then_some(gpus),
         ctx_size: (*context < DEFAULT_CONTEXT).then_some(*context as u32),
         data_dir: args.data_dir.clone(),

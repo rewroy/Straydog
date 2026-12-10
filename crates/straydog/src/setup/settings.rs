@@ -18,6 +18,9 @@ pub struct Settings {
     pub engram: Option<String>,
     /// The MTP or DFlash2 drafter's directory, when the model has one.
     pub model_draft: Option<PathBuf>,
+    /// For a model whose own GGUF holds its MTP layer (Qwen4-35B-A3B), whether it drafts with it: the server drafts with that layer
+    /// whatever `model_draft` says, unless `draft_max` is 0. None for any other model, whose `draft_max` setup leaves as it is.
+    pub own_drafter: Option<bool>,
     /// GPU ordinals, when not just the first.
     pub gpu: Option<Vec<usize>>,
     /// The context in tokens, when the model starts with less than the server's default.
@@ -40,7 +43,7 @@ pub struct Written {
 
 const HEADER: &str = "# Written by `straydog setup`; a plain `straydog` reads it. Options and STRAYDOG_* variables\n\
                       # beat it. Setup changes model, model_name, provider, quant, engram, model_draft, gpu and data_dir, lowers ctx_size to what the model\n\
-                      # starts with, and keeps the rest.\n";
+                      # starts with, sets draft_max to 0 where a model's own MTP layer is not to draft, and keeps the rest.\n";
 
 fn text(path: &Path) -> Result<Value, String> {
     path.to_str().map(|text| Value::String(text.to_string())).ok_or_else(|| format!("{} is not valid UTF-8, which a settings file needs", path.display()))
@@ -63,6 +66,17 @@ fn merged(old: Table, settings: &Settings) -> Result<Table, String> {
             Some(value) => table.insert(key.into(), value),
             None => table.remove(key),
         };
+    }
+    // (a model's own MTP layer declined: draft_max 0, the one setting that keeps the server from drafting with it; chosen again, a 0
+    // left from then goes, and any other number the person set stays)
+    match settings.own_drafter {
+        Some(false) => {
+            table.insert("draft_max".into(), Value::Integer(0));
+        }
+        Some(true) if table.get("draft_max").and_then(Value::as_integer) == Some(0) => {
+            table.remove("draft_max");
+        }
+        _ => {}
     }
     // (a context the person set smaller stays; one the model cannot start with is lowered to what it can)
     if let Some(tokens) = settings.ctx_size {
@@ -127,7 +141,29 @@ mod tests {
 
     fn settings() -> Settings {
         Settings { model: "/models/DeepSeek-V4.1-Flash-1017/ISTA-DASLab-IQ2_XXS".into(), model_name: "DeepSeek-V4.1-Flash-1017".into(), provider: "ISTA-DASLab".into(),
-                   quant: "IQ2_XXS".into(), engram: None, model_draft: None, gpu: Some(vec![0, 1]), ctx_size: None, data_dir: None }
+                   quant: "IQ2_XXS".into(), engram: None, model_draft: None, own_drafter: None, gpu: Some(vec![0, 1]), ctx_size: None, data_dir: None }
+    }
+
+    /// Decides: Qwen4's own MTP layer declined writes draft_max 0 (the server drafts with it otherwise), chosen again removes that 0,
+    /// and a draft_max the person set otherwise, or any model's without its own layer, stays.
+    #[test]
+    fn a_declined_own_mtp_layer_is_draft_max_zero() {
+        let dir = scratch("own-mtp");
+        let path = dir.join("straydog.toml");
+        let qwen4 = |own| Settings { model: "/models/Qwen4/UD-Q4_K_XL".into(), model_name: "Qwen4-35B-A3B".into(), provider: "Unsloth".into(),
+                                    quant: "UD-Q4_K_XL".into(), own_drafter: Some(own), gpu: None, ..settings() };
+        let read = |path: &Path| std::fs::read_to_string(path).unwrap().parse::<Table>().unwrap().get("draft_max").and_then(Value::as_integer);
+        write_settings(&path, &qwen4(false)).unwrap();
+        assert_eq!(read(&path), Some(0));
+        write_settings(&path, &qwen4(true)).unwrap();
+        assert_eq!(read(&path), None);
+        std::fs::write(&path, "draft_max = 2\n").unwrap();
+        write_settings(&path, &qwen4(true)).unwrap();
+        assert_eq!(read(&path), Some(2));
+        std::fs::write(&path, "draft_max = 0\n").unwrap();
+        write_settings(&path, &settings()).unwrap();
+        assert_eq!(read(&path), Some(0));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// What the server reads back is what setup chose; a file's other settings stay, the model's own
