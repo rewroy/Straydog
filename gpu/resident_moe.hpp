@@ -1123,10 +1123,18 @@ __global__ void __launch_bounds__(moe_tile_threads) moe_device_tiles(const MoeGr
 constexpr size_t prompt_cpu_routes_max=4096;
 // Whether a prompt batch's streamed experts of `plan` are gathered by the CPU's workers (banks not page-locked; hybrid_stream_missing).
 inline bool prompt_gathered(const Device& d,const ResidentMoe& plan) { return d.slots.host && d.cpu && !plan.mapped[0]; }
+// Multi-row CPU expert kernels (gate_pair/triple/quad + down_pair_k/triple_k/quad_k) read each
+// expert's weight bank once per up-to-4-row group. Relative to a 1-row expert (1.0), 2..4 rows
+// amortize the weight read almost completely and extra rows beyond 4 scale by ~0.22x each.
+inline double prompt_cpu_expert_units(size_t rows) {
+    if (rows <= 1) return double(rows);
+    if (rows <= 4) return 1.0 + 0.04 * double(rows - 1);
+    return 1.12 + 0.22 * double(rows - 4);
+}
 // The experts of `missing` (a batch's rows each in `counts`) the CPU takes instead of the bus: the GPU streams an expert whatever
-// its rows, the CPU computes a route at a time, so those with the fewest rows go to the CPU while its time for their routes stays
-// under its share (Device::prompt_scale) of the GPU's for the experts left to stream (each cost from the last batches,
-// Device::prompt_stream_ns and prompt_cpu_ns; before any, a 16 GB/s bus and 60 us a route). They leave `missing`.
+// its rows, while the CPU amortizes each expert's weight read across up to 4 rows at a time, so those with the fewest rows go to
+// the CPU while its cost stays under the gather/stream budget (each cost from the last batches, Device::prompt_stream_ns,
+// prompt_gather_ns and prompt_cpu_ns in 1-row expert units). They leave `missing`.
 inline std::vector<size_t> prompt_cpu_share(const Device& d,const ResidentMoe& plan,const unsigned* counts,std::vector<size_t>& missing) {
     std::vector<size_t> taken;
     if (!d.prompt_cpu || !d.cpu || !plan.host[0] || missing.empty()) return taken;
@@ -1137,12 +1145,11 @@ inline std::vector<size_t> prompt_cpu_share(const Device& d,const ResidentMoe& p
     // (at most prompt_cpu_routes_max routes a batch: the CPU's buffers and the batch's pinned results stay within some tens of MB)
     size_t routes_taken=0;
     // Banks not page-locked: the CPU's workers gather each streamed expert into pinned memory before the bus takes it, and the CPU's own
-    // routes wait behind those gathers on the same workers, so the CPU's time is the layer's. An expert goes to the CPU only when its routes
-    // cost less than its gather (before any measurement, a gather at 8 GB/s).
+    // routes share the same workers. An expert goes to the CPU whenever its multi-row CPU compute cost is cheaper than gathering it.
     auto gathered_rule=[&](const std::vector<size_t>& candidates) {
-        const double gather=d.prompt_gather_ns>0 ? d.prompt_gather_ns : double(expert_slot_bytes(plan))/8.0;
+        const double gather=d.prompt_gather_ns>0 ? d.prompt_gather_ns : double(expert_slot_bytes(plan))/16.0;
         for (size_t expert : candidates) {
-            if (route*counts[expert]>0.9*gather || routes_taken+counts[expert]>prompt_cpu_routes_max) break;
+            if (route*prompt_cpu_expert_units(counts[expert])>0.9*gather || routes_taken+counts[expert]>prompt_cpu_routes_max) break;
             routes_taken+=counts[expert];
             taken.push_back(expert);
         }
@@ -1153,7 +1160,7 @@ inline std::vector<size_t> prompt_cpu_share(const Device& d,const ResidentMoe& p
         double cpu=0;
         size_t left=candidates.size();
         for (size_t expert : candidates) {
-            const double next=cpu+route*counts[expert];
+            const double next=cpu+route*prompt_cpu_expert_units(counts[expert]);
             if (next>d.prompt_scale*stream*double(left-1) || routes_taken+counts[expert]>prompt_cpu_routes_max) break;
             routes_taken+=counts[expert];
             cpu=next; --left; taken.push_back(expert);
@@ -1626,10 +1633,10 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
         phase(d,"moe_prestaged");
     }
 #endif
-    // Meanwhile the CPU computes its routes (one row a route, weight 1: the combine weighs them) and they go to their output rows
-    // through the gate/up scratch, after the GPU's GEMMs (stream order).
+    // Meanwhile the CPU computes its routes (one row a route, weight 1: the combine weighs them) overlapped with copy-stream DMAs,
+    // and their outputs scatter through the gate/up scratch only after all GPU GEMMs have been queued on d.stream.
     uint64_t cpu_ns=0,compute_ns=0;
-    auto meanwhile=[&]() {
+    auto cpu_compute=[&]() {
         const size_t n=cpu_routes.size();
         if (!n) return;
         BankReading reading(d);   // (the CPU's workers read the banks' bytes below: sd_hybrid_repoint waits)
@@ -1658,6 +1665,10 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
         if (d.phase_on) d.phase_host_cpu_ns+=cpu_ns;
         compute_ns=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(done-computing).count());
         d.prompt_cpu_routes+=n;
+    };
+    auto cpu_scatter=[&]() {
+        const size_t n=cpu_routes.size();
+        if (!n) return;
         // (the scratch before the outputs, the GPU's GEMMs done with it: a staged row and its route each)
         const size_t room=size_t(outputs-scratch)/(H+1);
         const auto* routes_host=reinterpret_cast<const int32_t*>(cpu_results+n*H);
@@ -1673,7 +1684,7 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
     };
     phase_gate="str_gate_up"; phase_down="str_down";
     const uint64_t stream_ns=hybrid_stream_missing(d,plan,missing,[&](size_t begin,size_t count) { launch(offsets[begin],offsets[begin+count]); },
-                                                   meanwhile);
+                                                   cpu_compute,cpu_scatter);
 #if !defined(__HIPCC__)
     prestage.end();
 #endif
@@ -1682,7 +1693,11 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
     // the next 765-token batch, 174 ms a layer)
     const bool gathered=prompt_gathered(d,plan) && std::any_of(missing.begin(),missing.end(),[&](size_t expert) { return !expert_tiered(plan,expert); });
     if (missing.size()>=16 && !gathered) prompt_cost(d.prompt_stream_ns,double(stream_ns)/double(missing.size()));
-    if (cpu_routes.size()>=16) prompt_cost(d.prompt_cpu_ns,double(compute_ns)/double(cpu_routes.size()));
+    if (cpu_routes.size()>=16) {
+        double cpu_units=0;
+        for (size_t expert : on_cpu) cpu_units+=prompt_cpu_expert_units(host_counts[expert]);
+        if (cpu_units>0) prompt_cost(d.prompt_cpu_ns,double(compute_ns)/cpu_units);
+    }
     // A route's cost is learned only from routes the CPU computed: one learned while the model's pages were still on the drive (the
     // warm-up after a start, 0.74-0.91 ms a route on an RTX 5070 Ti PC, 0.03-0.17 ms once they are in memory) kept the CPU out of every
     // later batch, whose experts all streamed. A layer that streamed experts while the CPU took none moves the cost a tenth lower, so
@@ -1690,7 +1705,7 @@ void grouped_expert_prefill(Device& d,ResidentMoe& plan,MoeGroup* groups,size_t 
     // expert costs (its gather where the CPU's workers gather it, else the bus's): there the CPU takes only experts of one row, so a CPU
     // that is slow indeed loses at most a few of those before its cost is measured up again.
     else if (cpu_routes.empty() && !missing.empty() && d.prompt_cpu && d.cpu && d.prompt_cpu_ns>0) {
-        const double gather=d.prompt_gather_ns>0 ? d.prompt_gather_ns : double(expert_slot_bytes(plan))/8.0;
+        const double gather=d.prompt_gather_ns>0 ? d.prompt_gather_ns : double(expert_slot_bytes(plan))/16.0;
         const double stream=d.prompt_stream_ns>0 ? d.prompt_stream_ns : double(expert_slot_bytes(plan))/16.0;
         const double floor=0.8*(prompt_gathered(d,plan) ? gather : stream);
         if (d.prompt_cpu_ns>floor) d.prompt_cpu_ns=std::max(floor,0.9*d.prompt_cpu_ns);

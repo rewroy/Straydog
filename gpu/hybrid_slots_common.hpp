@@ -129,11 +129,13 @@ struct CopyBatch {
         targets.clear(); sources.clear(); sizes.clear();
     }
 };
-// compute(first, count) launches the expert GEMMs for missing[first, first+count); meanwhile() runs on this thread while they
-// stream, before they are waited for. The GPU's time from the first copy to the last expert's GEMMs, in ns (0 with none missing).
-template<class Compute, class Meanwhile>
-uint64_t hybrid_stream_missing(Device& d, ResidentMoe& plan, const std::vector<size_t>& missing, Compute&& compute, Meanwhile&& meanwhile) {
-    if (missing.empty()) { meanwhile(); pregather_start(d); return 0; }
+// compute(first, count) launches the expert GEMMs for missing[first, first+count); cpu_compute() runs the CPU routes on the host
+// overlapped with copy-stream DMAs; cpu_scatter() copies those CPU outputs to the device after all GPU GEMMs have finished reading scratch.
+// Returns the GPU's time from the first copy to the last expert's GEMMs, in ns (0 with none missing).
+template<class Compute, class CpuCompute, class CpuScatter>
+uint64_t hybrid_stream_missing(Device& d, ResidentMoe& plan, const std::vector<size_t>& missing, Compute&& compute,
+                               CpuCompute&& cpu_compute, CpuScatter&& cpu_scatter) {
+    if (missing.empty()) { cpu_compute(); cpu_scatter(); pregather_start(d); return 0; }
     if (d.copier) d.copier->wait();   // the copy stream and read-ahead state are this thread's again
     if (!d.slots.pending.empty()) check(hipEventSynchronize(d.swapped));
     struct Span {
@@ -180,6 +182,7 @@ uint64_t hybrid_stream_missing(Device& d, ResidentMoe& plan, const std::vector<s
     StreamEvents events;
     std::vector<uint8_t*> targets;
     CopyBatch copies;
+    bool ran_cpu = false;
     for (size_t first = 0, chunk = 0; first < order.size(); first += half, ++chunk) {
         const size_t count = std::min(half, order.size() - first), buffer = chunk % 2;
         uint8_t* base = expert_stage_pointer(d) + buffer * half * d.slots.bytes;
@@ -243,6 +246,13 @@ uint64_t hybrid_stream_missing(Device& d, ResidentMoe& plan, const std::vector<s
         if (fail_streamed_chunk.load() && fail_streamed_chunk.fetch_sub(1) == 1) throw std::runtime_error("Straydog test: a streamed chunk fails");
         check(hipEventRecord(events.used[buffer], d.stream));
         d.streamed_experts += count;
+        // Run host CPU routes as soon as full chunk(s) have DMA in flight (after chunk 1 for 3+ chunks,
+        // or after chunk 0 when only 2 chunks exist) so CPU compute overlaps a full 16-expert DMA rather
+        // than stalling behind a tiny trailing chunk.
+        if (!ran_cpu && first + count < order.size() && (chunk == 1 || (chunk == 0 && order.size() <= 2 * half))) {
+            cpu_compute();
+            ran_cpu = true;
+        }
     }
     check(hipEventRecord(span.ended, d.stream));
     if (ahead) {
@@ -250,7 +260,8 @@ uint64_t hybrid_stream_missing(Device& d, ResidentMoe& plan, const std::vector<s
         if (ahead_read) { check(hipEventRecord(d.pregather.read, d.copy_stream)); d.pregather.read_pending = true; }
         d.pregather.plan = nullptr;
     }
-    meanwhile();
+    if (!ran_cpu) cpu_compute();
+    cpu_scatter();
     pregather_start(d);
     const auto settling = std::chrono::steady_clock::now();
     streamed.settle();
@@ -261,7 +272,7 @@ uint64_t hybrid_stream_missing(Device& d, ResidentMoe& plan, const std::vector<s
     float ms = 0;
     check(hipEventElapsedTime(&ms, span.began, span.ended));
     // (what a gathered expert cost the CPU's workers: prompt_cpu_share weighs a route against it)
-    if (gather_layer && plan.tier[0].empty() && missing.size() >= 16) {
+    if (gather_layer && plan.tier[0].empty() && missing.size() >= 4) {
         const double sample = double(gathered_ns) / double(missing.size());
         // (by at most half or double a sample, as prompt_cost)
         d.prompt_gather_ns = d.prompt_gather_ns > 0 ? 0.7 * d.prompt_gather_ns + 0.3 * std::clamp(sample, 0.5 * d.prompt_gather_ns, 2.0 * d.prompt_gather_ns)
