@@ -183,6 +183,10 @@ struct Engine {
 /// Bytes of image rows kept for the turns after ([`Engine::encoded`]): about 40 full screens (1440x900 is 1260 rows of 2560 values).
 const ENCODED_BYTES: usize = 512 << 20;
 
+/// The positions past the held sequence that the K/V is grown to hold between requests ([`straydog_engine::model::Model::grow_kv_ahead`]):
+/// an agent's follow-up and its reply (an RTX 5070 Ti's four-turn job: follow-ups of up to 11,248 new tokens, 18,398 once, replies of up to 1,750).
+const KV_AHEAD: usize = 16_384;
+
 /// What a model's images are refused with when it has no encoder file.
 const NO_VISION_FILE: &str = "its vision encoder file is not beside it: `straydog setup` fetches it, or give --mmproj FILE";
 
@@ -273,6 +277,12 @@ impl Served for Engine {
         if let Err(error) = adjusted { eprintln!("WARN Straydog VRAM: {error}"); }
         #[cfg(windows)]
         if permitted.is_err() { return; }
+        // (the K/V grown now where the held sequence nears its capacity, while the client runs its tools, not at the next request's start)
+        match self.model.grow_kv_ahead(KV_AHEAD) {
+            Ok(Some((before, after, seconds))) => eprintln!("Straydog K/V: grown ahead between requests, {before} -> {after} positions in {seconds:.2} s"),
+            Ok(None) => {}
+            Err(error) => eprintln!("WARN Straydog K/V: not grown ahead: {error}"),
+        }
         self.lock_more();
     }
 

@@ -807,6 +807,21 @@ impl Model {
     /// experts and the K/V of a conversation is not. Only with no layer left to give back does the request fail, with [`KV_NO_MEMORY`].
     ///
     /// A K/V in VRAM grows the same way and takes its bytes from the expert slots for good ([`Model::grow_vram_kv`]).
+    /// Between requests: where the held sequence has come within `headroom` positions of the K/V's capacity, grow the K/V now (in VRAM, by
+    /// its own rule, to hold the sequence and `headroom` more), so that the next request, an agent's follow-up most often, does not wait for
+    /// the growth at its start. Nothing where the K/V is in host memory or would move there (that is the next request's to decide). The
+    /// capacities before and after and the seconds it took, where it grew. (A partly resident Qwen4-35B-A3B on an RTX 5070 Ti, context 262,144:
+    /// a four-turn agent job grew its K/V two or three times, 0.26-0.35 s each, at the start of a request.)
+    pub fn grow_kv_ahead(&mut self, headroom: usize) -> Result<Option<(usize, usize, f64)>> {
+        let wanted = self.history.len().saturating_add(headroom).min(self.context);
+        if !self.partial || self.host_kv || self.history.is_empty() || wanted <= self.kv_capacity || self.vram_kv_target(wanted).is_none() {
+            return Ok(None);
+        }
+        let (before, began) = (self.kv_capacity, std::time::Instant::now());
+        self.ensure_kv(wanted)?;
+        Ok(Some((before, self.kv_capacity, began.elapsed().as_secs_f64())))
+    }
+
     pub(super) fn ensure_kv(&mut self, positions: usize) -> Result<()> {
         if positions <= self.kv_capacity {
             return Ok(());
