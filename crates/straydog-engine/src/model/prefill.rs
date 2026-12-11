@@ -1344,16 +1344,23 @@ impl Model {
                     }
                 }
             }
-            // (the short tail after the plan's last checkpoint, which the split leaves to the ordinary path, read in this pass with the banks
-            // still loaded, the checkpoint taken inside it where it can be: Model::layer_capture_possible)
-            if layer_end < tokens.len() {
-                if let Some((at, _)) = plan.last().filter(|(at, _)| *at == layer_end) {
-                    if self.layer_capture_possible(*at, position, tokens.len(), &plan[..plan.len() - 1], segment) {
+            // (the short tail after layer_end, which the split leaves to the ordinary path, read in this pass with the banks
+            // still loaded, one or more checkpoints taken inside it where they can be: Model::layer_tail_captures)
+            let tail_captures = if layer_end < tokens.len() {
+                if let Some(range) = self.layer_tail_captures(position, tokens.len(), layer_end, plan, segment) {
+                    if self.group.ensure_captures(range.len()) {
                         layer_end = tokens.len();
                         self.metric_count("prefill_layer_tail_in_pass", 1);
+                        &plan[range]
+                    } else {
+                        &[]
                     }
+                } else {
+                    &[]
                 }
-            }
+            } else {
+                &[]
+            };
             // (not held whole: on the host, moving beside the compute where it can, the rows page-locked until the segments end)
             let trace_lock = crate::layer_trace::Span::new("rows_lock", None, position, tokens.len(), (hidden.len() * 4) as u64);
             let (overlap, locked) = if host.is_none() { (None, 0) } else { self.begin_rows_overlap(&mut hidden, rows, kept_lock.is_some())? };
@@ -1361,7 +1368,7 @@ impl Model {
             let rows_in = if host.is_none() { PassRows::Held } else if overlap.is_some() { PassRows::Overlapped } else { PassRows::Host };
             let moved = self.group.prefill_row_transfers().ok();
             let waited = self.group.rows_overlap_times().ok();
-            let done = self.layer_prefill_segments(tokens, position, layer_end, segment, staging, plan, rows as usize, &mut hidden, rows_in,
+            let done = self.layer_prefill_segments(tokens, position, layer_end, segment, staging, plan, tail_captures, rows as usize, &mut hidden, rows_in,
                                                    bank_reader.take(), cancelled, progress);
             // (however the segments ended, the copies are waited for; the pages are let go of before the rows are freed, behind the pass)
             let trace_finish = crate::layer_trace::Span::new("rows_finish", None, position, tokens.len(), 0);
@@ -1453,14 +1460,13 @@ impl Model {
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn layer_prefill_segments(&mut self, tokens: &[u32], position: usize, end: usize, segment: usize, staging: bool, plan: &[(usize, Vec<&'static str>)],
-                              batch: usize, hidden: &mut [f32], rows_in: PassRows, bank_reader: Option<crate::layer_bank::Prefetch>,
-                              cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(usize, usize)) -> Result<bool> {
-        // (the plan's last checkpoint a few rows before the end (a turn's, before the generation prompt), taken inside the pass that reads on
-        // to the end, its layers' recurrent states copied as each layer's chunk ends there: as a segment of its own after the banks went,
-        // those rows read their experts again, 0.45-0.51 s of a 2,076-token request's 8.8-9.0 s to its first character on an RTX 5070 Ti PC)
-        let tail_capture = plan.last().filter(|(at, _)| self.layer_capture_possible(*at, position, end, &plan[..plan.len() - 1], segment))
-            .map(|(at, kinds)| (*at, kinds.clone()));
-        let checkpoints: Vec<usize> = plan.iter().map(|(at, _)| *at).filter(|at| tail_capture.as_ref().is_none_or(|(taken, _)| taken != at)).collect();
+                              tail_captures: &[(usize, Vec<&'static str>)], batch: usize, hidden: &mut [f32], rows_in: PassRows,
+                              bank_reader: Option<crate::layer_bank::Prefetch>, cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(usize, usize)) -> Result<bool> {
+        // (short tail checkpoints before the end, e.g. root + turn before the generation prompt, are taken inside the pass that reads on
+        // to the end, each layer's recurrent states copied into its spare capture buffer as that chunk ends there: leaving those rows to
+        // the ordinary path with empty slots streamed thousands of experts again)
+        let checkpoints: Vec<usize> = plan.iter().map(|(at, _)| *at)
+            .filter(|at| !tail_captures.iter().any(|(taken, _)| taken == at)).collect();
         let layers = self.weights.shape.layers + usize::from(self.mtp_active());
         let mut bank_reader = bank_reader;
         let cached_before = crate::layer_bank::CACHED_LAYERS.load(std::sync::atomic::Ordering::Relaxed);
@@ -1507,14 +1513,26 @@ impl Model {
                 }
                 let (dflash_tap_begin, dflash_tap_count) = self.arm_dflash2_prefill(begin, stop)?;
                 // Avoid a final prefill call of one row; the existing one-row path is a different API.
-                // (a captured checkpoint ends a chunk: the chunks before it are those of a segment that ended there)
-                let captured = tail_capture.as_ref().map(|(at, _)| *at).filter(|at| begin < *at && *at < stop);
-                let chunks = match captured {
-                    Some(at) => layer_prefill_chunks(begin, at, batch).into_iter().chain(layer_prefill_chunks(at, stop, batch)).collect(),
-                    None => layer_prefill_chunks(begin, stop, batch),
+                // (each captured checkpoint ends a chunk: the chunks before the first are those of a segment that ended there)
+                let captured: Vec<(usize, usize, Vec<&'static str>)> = tail_captures.iter().enumerate()
+                    .filter(|(_, (at, _))| begin < *at && *at < stop)
+                    .map(|(slot, (at, kinds))| (slot, *at, kinds.clone()))
+                    .collect();
+                let chunks = if captured.is_empty() {
+                    layer_prefill_chunks(begin, stop, batch)
+                } else {
+                    let mut chunks = Vec::new();
+                    let mut cursor = begin;
+                    for &(_, at, _) in &captured {
+                        chunks.extend(layer_prefill_chunks(cursor, at, batch));
+                        cursor = at;
+                    }
+                    chunks.extend(layer_prefill_chunks(cursor, stop, batch));
+                    chunks
                 };
-                // (a row no batch reaches: the states are copied by layer, at the chunk's end, not inside a batch)
-                if captured.is_some() { self.group.capture_at(1 << 40)?; }
+                // (a row no batch reaches: the states are copied by layer, at each captured chunk's end, not inside a batch)
+                if !captured.is_empty() { self.group.capture_at(1 << 40)?; }
+                let mut captured_done = vec![0usize; captured.len()];
                 let previous = self.final_hidden.clone();
                 // (the spans' check of their rows is deferred to the pass's end, where it is waited for once: checked at each span, it kept the host
                 // behind the GPU, so the next layer's bank began loading only once the layer's last chunk had computed. An 8000-token prompt on an
@@ -1601,7 +1619,9 @@ impl Model {
                                     }
                                 }
                             }
-                            if captured == Some(end) { self.group.capture_layer_now(layer)?; }
+                            if let Some(index) = captured.iter().position(|&(_, at, _)| at == end) {
+                                captured_done[index] += self.group.capture_layer_into(captured[index].0, layer)?;
+                            }
                             // (from the layer's fourth chunk on, once the half the next bank takes is free, the layer before it having computed,
                             // and after its last chunk at the latest: loaded while that layer still computed, its copies waited for it, and its
                             // gather, through a staging of two parts, for them, 540 ms of each copied layer of a 90,000-token prompt on an RTX
@@ -1642,6 +1662,7 @@ impl Model {
                         let _ = self.group.dflash2_arm_prefill(0, 0);
                     }
                 }
+                if !captured.is_empty() { let _ = self.group.capture_at(0); }
                 layers_run?;
                 settled?;
                 match rows_in {
@@ -1650,6 +1671,7 @@ impl Model {
                     PassRows::Overlapped => self.group.rows_overlap_wait()?,
                     PassRows::Host => {}
                 }
+                let mut captured_histories: Vec<Option<crate::group::Positions>> = (0..captured.len()).map(|_| None).collect();
                 if self.mtp_active() {
                     let bank_bytes = if cfg!(feature = "prefill-observer") { Self::host_banks(&self.weights, self.weights.shape.layers)?.iter().map(|b| b.len() as u64).sum() } else { 0 };
                     let trace_bank = crate::layer_trace::Span::new("bank", Some(self.weights.shape.layers), begin, stop, bank_bytes);
@@ -1661,30 +1683,67 @@ impl Model {
                     drop(trace_bank);
                     let _trace_compute = crate::layer_trace::Span::new("compute", Some(self.weights.shape.layers), begin, stop, 0);
                     // Preserve the ordinary chunk order's pair positions and prologue batch shapes. The bank stays loaded once.
-                    let mut previous = previous;
-                    for &(first, end) in &chunks {
-                        let chunk = &rows[(first - begin) * self.weights.shape.hc_width()..(end - begin) * self.weights.shape.hc_width()];
-                        self.mtp_prompt_batched(&tokens[first..end], chunk, previous, batch.min(512), first)?;
-                        previous = Some(last_row(chunk, self.weights.shape).to_vec());
+                    // Save each captured checkpoint's MTP indexer ring right as its chunk finishes, before later chunks overwrite the ring.
+                    let mtp = format!("blk.{}.", self.weights.shape.mtp_layer());
+                    let mtp_run = (|| -> Result<()> {
+                        let mut previous = previous;
+                        for &(first, end) in &chunks {
+                            let chunk = &rows[(first - begin) * self.weights.shape.hc_width()..(end - begin) * self.weights.shape.hc_width()];
+                            self.mtp_prompt_batched(&tokens[first..end], chunk, previous, batch.min(512), first)?;
+                            previous = Some(last_row(chunk, self.weights.shape).to_vec());
+                            if let Some(index) = captured.iter().position(|&(_, at, _)| at == end) {
+                                captured_histories[index] = Some(self.group.save_history(end as u64, Some(&mtp))?);
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(error) = mtp_run {
+                        for history in captured_histories.into_iter().flatten() {
+                            let _ = self.group.release_positions(history);
+                        }
+                        return Err(error);
                     }
                 }
                 self.final_hidden = Some(last_row(rows, self.weights.shape).to_vec());
                 self.history.extend_from_slice(&tokens[begin..stop]);
                 self.draft_note(&tokens[begin..stop]);
-                if let (Some(at), Some((_, kinds))) = (captured, tail_capture.as_ref()) {
-                    let complete = self.group.capture_complete();
-                    self.group.capture_at(0)?;
-                    if complete {
-                        let _trace_checkpoint = crate::layer_trace::Span::new("checkpoint", None, begin, at, 0);
-                        let hidden = Some(rows[(at - 1 - begin) * self.weights.shape.hc_width()..(at - begin) * self.weights.shape.hc_width()].to_vec());
-                        let mut first = None;
-                        for kind in kinds.clone() {
-                            let saved = first.map_or(Saved::Capture, Saved::Slot);
-                            first = Some(self.save_checkpoint_from(kind, at, saved, hidden.clone())?);
+                if !captured.is_empty() {
+                    let expected = self.group.capture_state_count();
+                    for (index, &(capture_slot, at, ref kinds)) in captured.iter().enumerate() {
+                        let complete = captured_done[index] == expected;
+                        let mut history = captured_histories[index].take();
+                        if complete {
+                            let _trace_checkpoint = crate::layer_trace::Span::new("checkpoint", None, begin, at, 0);
+                            let hidden = Some(rows[(at - 1 - begin) * self.weights.shape.hc_width()..(at - begin) * self.weights.shape.hc_width()].to_vec());
+                            let mut first = None;
+                            let saved_all = (|| -> Result<()> {
+                                for (kind_idx, &kind) in kinds.iter().enumerate() {
+                                    let saved = first.map_or(Saved::Capture(capture_slot), Saved::Slot);
+                                    let kind_history = if kind_idx + 1 == kinds.len() {
+                                        history.take()
+                                    } else {
+                                        history.as_ref().and_then(crate::group::Positions::clone_host)
+                                    };
+                                    first = Some(self.save_checkpoint_from(kind, at, saved, hidden.clone(), kind_history)?);
+                                }
+                                Ok(())
+                            })();
+                            if let Some(leftover) = history.take() {
+                                let _ = self.group.release_positions(leftover);
+                            }
+                            if let Err(error) = saved_all {
+                                for remaining in captured_histories[index + 1..].iter_mut().filter_map(Option::take) {
+                                    let _ = self.group.release_positions(remaining);
+                                }
+                                return Err(error);
+                            }
+                            self.metric_count("prefill_captured_checkpoints", 1);
+                        } else {
+                            if let Some(leftover) = history.take() {
+                                let _ = self.group.release_positions(leftover);
+                            }
+                            self.metric_count("prefill_capture_missed", 1);
                         }
-                        self.metric_count("prefill_captured_checkpoints", 1);
-                    } else {
-                        self.metric_count("prefill_capture_missed", 1);
                     }
                 }
             }
@@ -1868,8 +1927,8 @@ impl Model {
                     let hidden = self.captured_hidden.take();
                     let mut first = None;
                     for kind in kinds.clone() {
-                        let saved = first.map_or(Saved::Capture, Saved::Slot);
-                        first = Some(self.save_checkpoint_from(kind, at, saved, hidden.clone())?);
+                        let saved = first.map_or(Saved::Capture(0), Saved::Slot);
+                        first = Some(self.save_checkpoint_from(kind, at, saved, hidden.clone(), None)?);
                     }
                     self.metric_count("prefill_captured_checkpoints", 1);
                 } else if let Some((at, kinds)) = capture.as_ref().filter(|(at, _)| *at == end) {
@@ -1904,19 +1963,16 @@ impl Model {
         Ok(Some(output))
     }
 
-    /// Whether a layer-order read from `position` to `end` takes its last checkpoint `at` inside its pass ([`Model::layer_prefill_segments`]):
-    /// fewer than [`LAYER_PREFILL_MIN`] rows (and two at least) after it, the segment before it a layer-order pass of its own (no earlier
-    /// checkpoint or segment end within [`LAYER_PREFILL_MIN`] of it, the read reaching the end in that segment), a text prompt, a spare
-    /// checkpoint buffer on the one device. STRAYDOG_CAPTURE=0 (development) ends a segment there as before.
-    pub(super) fn layer_capture_possible(&self, at: usize, position: usize, end: usize, earlier: &[(usize, Vec<&'static str>)], segment: usize) -> bool {
-        if !(self.capture && self.partial && !self.deferred && self.images.is_empty() && self.group.backends.len() == 1 && self.group.can_capture()
-             && !self.group.mtp_parts() && at > position && at < end && end - at >= 2 && end - at < LAYER_PREFILL_MIN) {
-            return false;
+    /// Range in `plan` of trailing checkpoints from `layer_end` to `end` that a layer-order pass can capture inside itself
+    /// ([`Model::layer_prefill_segments`]): fewer than [`LAYER_PREFILL_MIN`] rows in total after `layer_end` (with at least two rows
+    /// between adjacent checkpoints and after the last), the prefix before `layer_end` at least [`LAYER_PREFILL_MIN`] rows in the same
+    /// segment, a text prompt on one device with capture enabled. STRAYDOG_CAPTURE=0 (development) leaves them to the ordinary path.
+    pub(super) fn layer_tail_captures(&self, position: usize, end: usize, layer_end: usize, plan: &[(usize, Vec<&'static str>)], segment: usize) -> Option<std::ops::Range<usize>> {
+        if !(self.capture && self.partial && !self.deferred && self.images.is_empty() && self.group.backends.len() == 1
+             && self.group.can_capture() && !self.group.mtp_parts()) {
+            return None;
         }
-        let checkpoints: Vec<usize> = earlier.iter().map(|(at, _)| *at).collect();
-        let stops = layer_prefill_stops(position, end, &checkpoints, segment);
-        let begin = stops.iter().rev().nth(1).copied().unwrap_or(position);
-        stops.last() == Some(&end) && at > begin && at - begin >= LAYER_PREFILL_MIN
+        layer_tail_capture_range(position, end, layer_end, plan, segment)
     }
 
     /// Whether a read from `position` to `end` takes its checkpoint at `at` inside a batch ([`Model::prefill_batches`]): a partially resident

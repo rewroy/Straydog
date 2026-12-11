@@ -905,7 +905,7 @@ mod same_text_tests {
 }
 #[cfg(test)]
 mod layer_prefill_tests {
-    use super::{layer_prefill_chunks, layer_prefill_rows_for, layer_prefill_rows_named, layer_prefill_split, layer_prefill_stops, LAYER_PREFILL_MIN, LAYER_PREFILL_ROWS as N};
+    use super::{layer_prefill_chunks, layer_prefill_rows_for, layer_prefill_rows_named, layer_prefill_split, layer_prefill_stops, layer_tail_capture_range, LAYER_PREFILL_MIN, LAYER_PREFILL_ROWS as N};
 
     fn layer_prefill_stops_default(begin: usize, end: usize, checkpoints: &[usize]) -> Vec<usize> {
         layer_prefill_stops(begin, end, checkpoints, N)
@@ -1139,6 +1139,34 @@ mod layer_prefill_tests {
         assert!(layer_prefill_stops_default(7, 7, &[7]).is_empty());
         assert_eq!(layer_prefill_stops_default(100, 2 * N + 100, &[N + 100]), [N + 100, 2 * N + 100]);
         assert_eq!(layer_prefill_stops_default(0, 20000, &[1000, 1000]), [1000, 17384, 20000]);
+    }
+
+    #[test]
+    fn layer_tail_capture_absorbs_multiple_short_tail_checkpoints() {
+        let plan = |stops: &[usize]| stops.iter().map(|at| (*at, vec!["turn"])).collect::<Vec<(usize, Vec<&'static str>)>>();
+        // Single tail checkpoint (standard turn before generation prompt).
+        assert_eq!(layer_tail_capture_range(0, 5375, 5368, &plan(&[5368]), N), Some(0..1));
+        // Two tail checkpoints within < LAYER_PREFILL_MIN (e.g. system root + user turn).
+        assert_eq!(layer_tail_capture_range(0, 5375, 5200, &plan(&[5200, 5368]), N), Some(0..2));
+        // Earlier checkpoint well before tail + two tail checkpoints.
+        assert_eq!(layer_tail_capture_range(0, 5375, 5200, &plan(&[2000, 5200, 5368]), N), Some(1..3));
+        // Three tail checkpoints (e.g. stem + root + turn) all inside < LAYER_PREFILL_MIN.
+        assert_eq!(layer_tail_capture_range(0, 5375, 5100, &plan(&[5100, 5200, 5368]), N), Some(0..3));
+        // Trailing entry >= end is ignored while valid tail checkpoints are kept.
+        assert_eq!(layer_tail_capture_range(0, 5375, 5200, &plan(&[5200, 5368, 9000]), N), Some(0..2));
+        // Reject when total tail >= LAYER_PREFILL_MIN.
+        assert_eq!(layer_tail_capture_range(0, 5375, 5375 - LAYER_PREFILL_MIN, &plan(&[5375 - LAYER_PREFILL_MIN, 5368]), N), None);
+        // Reject when any adjacent interval has < 2 rows (would create a 1-row prefill chunk).
+        assert_eq!(layer_tail_capture_range(0, 5375, 5200, &plan(&[5200, 5201, 5368]), N), None);
+        assert_eq!(layer_tail_capture_range(0, 5375, 5200, &plan(&[5200, 5374]), N), None);
+        // Reject when layer_end is a segment boundary rather than a checkpoint in plan.
+        assert_eq!(layer_tail_capture_range(0, N + 10, N, &plan(&[]), N), None);
+        // Reject when absorbing the tail would cross the segment limit into a short extra pass.
+        assert_eq!(layer_tail_capture_range(0, 5375, 5200, &plan(&[5200, 5368]), 5300), None);
+        // Reject when prefix before layer_end is shorter than LAYER_PREFILL_MIN.
+        assert_eq!(layer_tail_capture_range(0, 600, 400, &plan(&[400, 590]), N), None);
+        // Reject more than MAX_LAYER_TAIL_CAPTURES checkpoints.
+        assert_eq!(layer_tail_capture_range(0, 5375, 5100, &plan(&[5100, 5120, 5140, 5160, 5368]), N), None);
     }
 }
 

@@ -199,8 +199,8 @@ fn host_tier_on() -> bool {
 enum Saved {
     /// The devices' states now: the sequence ends at the checkpoint.
     Device,
-    /// The capture a prompt batch took at the checkpoint, inside itself.
-    Capture,
+    /// The capture a prompt batch or layer-order pass took at the checkpoint, inside spare capture buffer `slot`.
+    Capture(usize),
     /// The checkpoint slot another kind took at the same place.
     Slot(usize),
 }
@@ -878,6 +878,40 @@ fn layer_prefill_split(begin: usize, end: usize, plan: &[(usize, Vec<&'static st
         Some(at) if at > 0 && end - starts[at] < LAYER_PREFILL_MIN => (starts[at], false),
         Some(_) => (end, true),
     }
+}
+
+/// Maximum number of tail checkpoints captured inside a single layer-order pass.
+const MAX_LAYER_TAIL_CAPTURES: usize = 4;
+
+/// If the trailing checkpoints from `layer_end` to `end` can all be captured inside the last
+/// layer-order pass (eliminating the fallback ordinary prefill pass after `layer_end`), returns
+/// the range `first..last` in `plan` of those tail checkpoints.
+fn layer_tail_capture_range(position: usize, end: usize, layer_end: usize, plan: &[(usize, Vec<&'static str>)], segment: usize) -> Option<std::ops::Range<usize>> {
+    if layer_end <= position || layer_end >= end || end - layer_end >= LAYER_PREFILL_MIN {
+        return None;
+    }
+    let first = plan.iter().position(|(at, _)| *at == layer_end)?;
+    let last = plan[first..].iter().position(|(at, _)| *at >= end).map_or(plan.len(), |offset| first + offset);
+    let tail = &plan[first..last];
+    if tail.is_empty() || tail.len() > MAX_LAYER_TAIL_CAPTURES {
+        return None;
+    }
+    let mut prev: Option<usize> = None;
+    for &(at, _) in tail {
+        if let Some(before) = prev {
+            if at <= before || at - before < 2 {
+                return None;
+            }
+        }
+        prev = Some(at);
+    }
+    if end - prev? < 2 {
+        return None;
+    }
+    let earlier: Vec<usize> = plan[..first].iter().map(|(at, _)| *at).collect();
+    let stops = layer_prefill_stops(position, end, &earlier, segment);
+    let begin = stops.iter().rev().nth(1).copied().unwrap_or(position);
+    (stops.last() == Some(&end) && layer_end > begin && layer_end - begin >= LAYER_PREFILL_MIN).then_some(first..last)
 }
 
 /// Common positions at which a layer-ordered prompt may stop: checkpoints plus segments of at most `segment` rows (a pass's).

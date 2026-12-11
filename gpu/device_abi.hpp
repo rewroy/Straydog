@@ -856,6 +856,33 @@ int sd_capture_states_now(void* handle, void* const* states, uint64_t count) {
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
+// A layer-order pass's capture into a specific checkpoint buffer `buffer` (using the state layout set by sd_capture_at):
+// copies `states` into `buffer` behind the chunk on the stream and returns the count of states copied (negative on error).
+int sd_capture_states_into(void* handle, void* buffer, void* const* states, uint64_t count) {
+    try {
+        auto& d = device(handle);
+        if (!d.capture.buffer) return 0;
+        if (count && !states) throw std::runtime_error("invalid Straydog capture states");
+        const auto found = d.checkpoints.find(buffer);
+        const auto base = d.checkpoints.find(d.capture.buffer);
+        if (found == d.checkpoints.end() || base == d.checkpoints.end() || found->second < base->second)
+            throw std::runtime_error("invalid Straydog capture buffer");
+        uint8_t* view = nullptr;
+        if (buffer == d.capture.buffer) {
+            view = d.capture.view;
+        } else {
+#if !defined(__HIPCC__)
+            void* mapped = nullptr;
+            if (hipHostGetDevicePointer(&mapped, buffer, 0) == hipSuccess) view = static_cast<uint8_t*>(mapped);
+            else (void)hipGetLastError();
+#endif
+        }
+        size_t copied = 0;
+        for (uint64_t i = 0; i < count; ++i)
+            capture_state_into(d, static_cast<uint8_t*>(buffer), view, states[i], &copied);
+        return int(copied);
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
 // The states the capture set by sd_capture_at has copied so far: all of them once a batch's row loops passed its row (a batch read
 // another way, as passes, copies none, and its capture is not to be taken).
 uint64_t sd_capture_done(void* handle) {

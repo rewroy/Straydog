@@ -247,6 +247,22 @@ pub struct StatePart {
     device: Option<crate::ops::Buffer>,
 }
 
+impl StatePart {
+    /// Clone a host-backed state part (returns `None` if it owns a VRAM buffer).
+    pub fn clone_host(&self) -> Option<Self> {
+        self.device.is_none().then(|| Self {
+            key: self.key.clone(),
+            offset: self.offset,
+            pitch: self.pitch,
+            width: self.width,
+            height: self.height,
+            first: self.first,
+            data: self.data.clone(),
+            device: None,
+        })
+    }
+}
+
 /// An indexer's rolling history: its last inputs, a ring by position (gpu/sparse_attention.hpp, qsa_history), so that a rewind's
 /// rows never overwrite the inputs a block completed after it still pools. A pass of eight rows that keeps one needs ten.
 const INDEX_HISTORY_ROWS: u64 = 16;
@@ -275,8 +291,8 @@ pub struct Backend {
     decoder_layers: HashSet<usize>,
     states: IndexMap<String, Entry>,
     checkpoints: Vec<*mut c_void>,
-    /// A spare checkpoint buffer a prompt batch's capture fills ([`Backend::capture_at`]); the checkpoint it becomes trades buffers with it.
-    capture: Option<*mut c_void>,
+    /// Spare checkpoint buffers prompt captures fill ([`Backend::capture_at`], [`Backend::capture_layer_into`]); each adopted checkpoint trades buffers with its slot.
+    captures: Vec<*mut c_void>,
     checkpoint_states: Vec<*mut c_void>,
     /// Bytes of one checkpoint buffer (the recurrent states packed).
     checkpoint_bytes: u64,
@@ -402,7 +418,7 @@ impl Backend {
             decoder_layers: HashSet::new(),
             states: IndexMap::new(),
             checkpoints: Vec::new(),
-            capture: None,
+            captures: Vec::new(),
             checkpoint_states: Vec::new(),
             checkpoint_bytes: 0,
             prefill_capacity: 1024,
@@ -451,7 +467,7 @@ impl Backend {
             decoder_layers: HashSet::new(),
             states: IndexMap::new(),
             checkpoints: Vec::new(),
-            capture: None,
+            captures: Vec::new(),
             checkpoint_states: Vec::new(),
             checkpoint_bytes: 0,
             prefill_capacity: 1024,

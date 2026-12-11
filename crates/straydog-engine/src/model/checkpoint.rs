@@ -17,12 +17,14 @@ impl Model {
     }
 
     pub(super) fn save_checkpoint(&mut self, kind: &'static str) -> Result<()> {
-        self.save_checkpoint_from(kind, self.history.len(), Saved::Device, None).map(|_| ())
+        self.save_checkpoint_from(kind, self.history.len(), Saved::Device, None, None).map(|_| ())
     }
 
     /// [`Model::save_checkpoint`] of the sequence's first `length` tokens, its recurrent states from `saved` ([`Saved`]; `hidden`: a capture's
-    /// last row before `length`, the row a prompt resuming there pairs its first token with). The slot it took.
-    pub(super) fn save_checkpoint_from(&mut self, kind: &'static str, length: usize, saved: Saved, hidden: Option<Vec<f32>>) -> Result<usize> {
+    /// last row before `length`, the row a prompt resuming there pairs its first token with; `captured_history`: a pre-captured MTP indexer
+    /// rolling history taken at `length`, or `None` to sample it now). The slot it took.
+    pub(super) fn save_checkpoint_from(&mut self, kind: &'static str, length: usize, saved: Saved, hidden: Option<Vec<f32>>,
+                                       captured_history: Option<crate::group::Positions>) -> Result<usize> {
         let tokens = self.history[..length].to_vec();
         if kind == "root" {
             if let Some(given_up) = keep_root_before(&mut self.checkpoints, |checkpoint| &checkpoint.tokens, &tokens) {
@@ -63,8 +65,8 @@ impl Model {
                     hidden => hidden,
                 }
             }
-            Saved::Capture => {
-                self.group.adopt_capture(slot)?;
+            Saved::Capture(capture_slot) => {
+                self.group.adopt_capture(capture_slot, slot)?;
                 hidden
             }
             Saved::Slot(from) => {
@@ -73,9 +75,13 @@ impl Model {
             }
         };
         // (the MTP layer's alone: the target's layers resume at a block boundary and read none; after a capture its ring still holds the
-        // inputs a resume at `length` reads, CAPTURE_TAIL)
+        // inputs a resume at `length` reads, CAPTURE_TAIL, or was saved at the chunk boundary during a layer-order pass)
         let mtp = format!("blk.{}.", self.weights.shape.mtp_layer());
-        let history = if self.mtp_active() { Some(self.group.save_history(length as u64, Some(&mtp))?) } else { None };
+        let history = match captured_history {
+            Some(history) => Some(history),
+            None if self.mtp_active() => Some(self.group.save_history(length as u64, Some(&mtp))?),
+            None => None,
+        };
         if let Some(replaced) = self.checkpoints.insert(kind, Checkpoint { slot, tokens, final_hidden, history }) {
             self.release_checkpoint(replaced)?;
         }

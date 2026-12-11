@@ -27,6 +27,19 @@ impl Positions {
     pub fn move_history(&mut self, capacity: u64) {
         self.parts.iter_mut().for_each(|parts| Backend::move_history(parts, capacity));
     }
+
+    /// Clone a host-backed positions snapshot (returns `None` if any part owns a VRAM buffer).
+    pub fn clone_host(&self) -> Option<Self> {
+        let mut parts = Vec::with_capacity(self.parts.len());
+        for device in &self.parts {
+            let mut cloned = Vec::with_capacity(device.len());
+            for part in device {
+                cloned.push(part.clone_host()?);
+            }
+            parts.push(cloned);
+        }
+        Some(Self { from: self.from, parts })
+    }
 }
 
 /// The thread that queues the first device's share of a pass beside the caller's queueing of the second's ([`Group::on_both`]), kept from
@@ -1873,8 +1886,21 @@ impl Group {
         self.backends.iter_mut().try_for_each(|backend| backend.capture_at(row))
     }
 
-    /// A layer-order pass's capture: `layer`'s recurrent states now ([`Backend::capture_layer_now`]; a layer-order pass runs on one device).
-    pub fn capture_layer_now(&mut self, layer: usize) -> Result<()> { self.backends[0].capture_layer_now(layer) }
+    /// Ensure at least `count` spare capture buffers on the layer-order device ([`Backend::ensure_captures`]).
+    pub fn ensure_captures(&mut self, count: usize) -> bool {
+        self.backends.len() == 1 && self.backends[0].ensure_captures(count)
+    }
+
+    /// A layer-order pass's capture: `layer`'s recurrent states now into spare capture buffer `capture_slot`
+    /// ([`Backend::capture_layer_into`]; a layer-order pass runs on one device).
+    pub fn capture_layer_into(&mut self, capture_slot: usize, layer: usize) -> Result<usize> {
+        self.backends[0].capture_layer_into(capture_slot, layer)
+    }
+
+    /// Number of recurrent states a complete capture copies on the layer-order device.
+    pub fn capture_state_count(&self) -> usize {
+        self.backends[0].capture_state_count()
+    }
 
     /// Whether every device's capture copied every state it was to ([`Backend::capture_complete`]).
     pub fn capture_complete(&self) -> bool {
@@ -1886,9 +1912,9 @@ impl Group {
         self.backends.iter().all(Backend::can_capture)
     }
 
-    /// What the last capture filled becomes checkpoint `slot` on every device ([`Backend::adopt_capture`]).
-    pub fn adopt_capture(&mut self, slot: usize) -> Result<()> {
-        self.backends.iter_mut().try_for_each(|backend| backend.adopt_capture(slot))
+    /// What capture buffer `capture_slot` filled becomes checkpoint `slot` on every device ([`Backend::adopt_capture`]).
+    pub fn adopt_capture(&mut self, capture_slot: usize, slot: usize) -> Result<()> {
+        self.backends.iter_mut().try_for_each(|backend| backend.adopt_capture(capture_slot, slot))
     }
 
     /// Checkpoint `to` holds what checkpoint `from` holds, on every device ([`Backend::clone_checkpoint`]).

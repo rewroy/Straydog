@@ -129,6 +129,8 @@ int sd_checkpoint_clone(void* handle, void* from, void* to);
 uint64_t sd_capture_done(void* handle);
 /* A layer-order pass's capture: `states` (a layer's recurrent states, its chunk ended at the captured position) into the capture's buffer now. */
 int sd_capture_states_now(void* handle, void* const* states, uint64_t count);
+/* A layer-order pass's capture into a specific checkpoint buffer (layout set by sd_capture_at); returns states copied or negative on error. */
+int sd_capture_states_into(void* handle, void* buffer, void* const* states, uint64_t count);
 int sd_state_copy(void* handle, void* state, uint64_t offset, uint64_t pitch, uint64_t width, uint64_t height,
                   float* host, uint64_t first, int save);
 /* Asynchronous copies: page-locked host memory (sd_host_register, or sd_host_pin where devices
