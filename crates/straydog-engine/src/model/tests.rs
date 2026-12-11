@@ -584,9 +584,12 @@ mod layer_prefill_policy_tests {
         assert!(!layer_prefill_scarce(3735,1240,10240,2048,false));
         // at --vram 8.5, 2,605 slots
         assert!(layer_prefill_scarce(1820,2605,10240,2048,true));
+        // at VRAM auto on the RTX 5070 Ti, 3,061-3,683 slots
+        assert!(layer_prefill_scarce(3082,3061,10240,2048,true));
+        assert!(layer_prefill_scarce(3650,3683,10240,2048,true));
         // layer batches too narrow to win, and slots that hold more of the banks
         assert!(!layer_prefill_scarce(3735,1240,10240,256,true));
-        assert!(!layer_prefill_scarce(3735,2800,10240,2048,true));
+        assert!(!layer_prefill_scarce(3735,3900,10240,2048,true));
         assert!(!layer_prefill_scarce(3735,1240,0,2048,true));
     }
     #[test]

@@ -418,9 +418,10 @@ fn layer_prefill_needed(new_tokens: usize, batch: usize, ordinary: usize, banks:
 /// The new tokens from which [`layer_prefill_scarce`] takes layer order.
 const LAYER_PREFILL_SCARCE_TOKENS: usize = 1800;
 /// The share of a model's routed experts the slots hold at most for [`layer_prefill_scarce`]: at --vram 8.5 the same replay's follow-ups of
-/// 1,800 new tokens or more took 1.8 s less in layer order with 2,516-2,605 slots for 10,240 experts (Qwen4-35B-A3B on the RTX 5070 Ti), where
-/// one of 3584 new tokens was slower in layer order at 9.5 GiB ([`layer_prefill_fit_halves`]).
-const LAYER_PREFILL_SCARCE_SHARE: f64 = 0.27;
+/// 1,800 new tokens or more took 1.8 s less in layer order with 2,516-2,605 slots for 10,240 experts (Qwen4-35B-A3B on the RTX 5070 Ti). At
+/// VRAM auto there (3,338-3,584 slots, context 262,144) the ordinary path took 2.10-3.01 s for follow-ups of 3,082-3,650 new tokens, where
+/// layer order took 2.21-2.44 s for 5,759-8,271.
+const LAYER_PREFILL_SCARCE_SHARE: f64 = 0.375;
 
 /// Where the slots hold little of the banks (`slots` of `experts`, at most [`LAYER_PREFILL_SCARCE_SHARE`]), the one ordinary batch of a short
 /// follow-up streams nearly every expert of every layer, each layer's gathered by the CPU once its routes are known while the GPU waits, where
