@@ -22,6 +22,7 @@ fn settings() -> Settings {
         model_draft: None,
         model_vision: None,
         draft_max: 0,
+        no_drafts: false,
         ctx_size: 8192,
         batch_size: Some(1024),
         batch_derived: true,

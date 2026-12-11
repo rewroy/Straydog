@@ -50,6 +50,7 @@ fn main() {
         model_draft,
         model_vision: None,
         draft_max,
+        no_drafts: false,
         ctx_size: 262_144,
         batch_size: Some(4096),
         batch_derived: true,
