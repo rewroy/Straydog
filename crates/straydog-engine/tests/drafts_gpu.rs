@@ -35,11 +35,12 @@ fn open(root: &std::ffi::OsStr, drafter: &std::ffi::OsStr) -> (Model, Vec<u32>) 
     let prompt = Text::new(weights.resources.get("tokenizer.json").unwrap()).unwrap()
         .encode("<|im_start|>user\nExplain how a hash map gives average constant time lookups, and when that breaks down.<|im_end|>\n<|im_start|>assistant\n")
         .unwrap();
-    // (128K of context: Q8 K/V stays in host memory at this budget and starts at 32K positions)
+    // (128K of context: the K/V starts at 32K positions, in VRAM while it fits its share of this budget (the default) and in host memory
+    // with STRAYDOG_KV_VRAM_SHARE=0; the release tests run it both ways)
     let settings = Settings { context: 131072, state_budget_bytes: 8 << 30, prefill_batch_size: 256, speculative: 3, cpu_threads: 0, row_cache_bytes: None };
     let mut model = Model::new(weights, group, &settings, &|_, _, _| {}).unwrap();
     assert!(model.partial, "the model must be partially resident at this budget");
-    assert!(model.host_kv, "its K/V must be in host memory");
+    assert!(model.host_kv || !host_from_start(), "its K/V must be in host memory with STRAYDOG_KV_VRAM_SHARE=0");
     assert_eq!(model.speculative, 3, "the most drafts a pass takes is the settings'");
     // (the prompt's experts all stream: the runs compared begin alike)
     model.prompt_share(false).unwrap();
@@ -143,4 +144,9 @@ fn rows_that_cost_a_pass_each_give_none() {
     let _gpu = GPUS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     // (each row doubles, triples, quadruples the pass: the CPU-bound machine at its worst)
     follow(&root, &drafter, |rows| 0.020 * rows as f64, 0);
+}
+
+/// The K/V is the host's from the start only where STRAYDOG_KV_VRAM_SHARE turns the VRAM start off.
+fn host_from_start() -> bool {
+    std::env::var("STRAYDOG_KV_VRAM_SHARE").is_ok_and(|share| matches!(share.trim(), "0" | "off"))
 }

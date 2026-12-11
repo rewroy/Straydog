@@ -45,12 +45,13 @@ fn open(root: &std::ffi::OsStr, drafter: Option<&std::ffi::OsStr>) -> (Model, Ve
             break prompt;
         }
     };
-    // (128K of context: Q8 K/V is over a quarter of this budget, so it stays in host memory and starts at 32K positions)
+    // (128K of context: the K/V starts at 32K positions, in VRAM while it fits its share of this budget (the default) and in host memory
+    // with STRAYDOG_KV_VRAM_SHARE=0; the release tests run it both ways)
     let settings = Settings { context: 131072, state_budget_bytes: 8 << 30, prefill_batch_size: 256, speculative: if drafter.is_some() { 3 } else { 0 },
                               cpu_threads: 0, row_cache_bytes: None };
     let mut model = Model::new(weights, group, &settings, &|_, _, _| {}).unwrap();
     assert!(model.partial, "the model must be partially resident at this budget");
-    assert!(model.host_kv, "its K/V must be in host memory");
+    assert!(model.host_kv || !host_from_start(), "its K/V must be in host memory with STRAYDOG_KV_VRAM_SHARE=0");
     // (the prompt's experts all stream: the fresh models compared begin alike; prompt_cpu_gpu checks the CPU's share of a prompt)
     model.prompt_share(false).unwrap();
     (model, prompt)
@@ -198,4 +199,9 @@ fn a_fresh_model_takes_the_state_with_the_mtp_layers_too() {
     let Some(root) = common::model_env("STRAYDOG_MODEL", "the UD-IQ1_S model bundle directory") else { return };
     let Some(drafter) = common::model_env("STRAYDOG_DRAFTER", "the MTP drafter's directory") else { return };
     handed_over(Some(&drafter), &root);
+}
+
+/// The K/V is the host's from the start only where STRAYDOG_KV_VRAM_SHARE turns the VRAM start off.
+fn host_from_start() -> bool {
+    std::env::var("STRAYDOG_KV_VRAM_SHARE").is_ok_and(|share| matches!(share.trim(), "0" | "off"))
 }
