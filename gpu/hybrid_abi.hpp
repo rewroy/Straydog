@@ -350,6 +350,106 @@ int sd_expert_slots_retain_finish(void* handle,int* retained) {
     } catch (const std::exception& error) { last_error=error.what(); return -1; }
 }
 
+// A long prompt's layer-order pass borrows `bytes` of the expert pool's VRAM (its banks, rows and wider workspaces) where the pool is held in
+// chunks (STRAYDOG_KV_CACHE_RETAIN, on by default): whole chunks go, the last of a group first, and the experts that score highest stay,
+// moved within the device out of the chunks that go. sd_expert_slots_lend_back gives the pool its size again, the slots it gained empty for
+// the reply's re-pick. Where the whole pool was let go instead, every expert was copied again after the pass while the reply began (an RTX
+// 5070 Ti at VRAM auto, Qwen4-35B-A3B: some 3,500 experts, 7.4 GB; replies of 212-314 tokens 102-123 tok/s after it, 150-160 after a short
+// prompt). *lent 0: the pool is not held in chunks, or a pass holds a bank already: the caller lets it all go, as before.
+int sd_expert_slots_lend(void* handle,uint64_t bytes,uint64_t* kept,int* lent) {
+    try {
+        auto& d=device(handle);
+        if (!kept || !lent) throw std::runtime_error("invalid expert pool lend output");
+        *kept=0; *lent=0;
+        if (d.slots.lent) throw std::runtime_error("the expert pool is lent already");
+        if (!d.slots.retained_requested || !d.slots.segmented || d.slots.retained_disabled || d.slots.growth || d.slots.chunks.empty()) return 0;
+        for (const auto& item : d.resident) if (item.second->hybrid && item.second->layer_prefill) return 0;
+        expert_cache_quiesce(d);
+        // (the layout the chunks hold now: a K/V growth may have changed it since the start's)
+        std::vector<size_t> stride, counts;
+        for (const auto& chunk : d.slots.chunks) {
+            if (chunk.group>=stride.size()) { stride.resize(size_t(chunk.group)+1,0); counts.resize(size_t(chunk.group)+1,0); }
+            if (stride[chunk.group] && stride[chunk.group]!=chunk.stride) throw std::runtime_error("an expert cache group of two strides");
+            stride[chunk.group]=chunk.stride; counts[chunk.group]+=chunk.count;
+        }
+        // (a group with no chunk: no slots, at a stride that divides nothing by zero)
+        for (size_t& each : stride) if (!each) each=1;
+        auto saved=std::make_unique<ExpertCacheLend>();
+        saved->arena=d.slots.arena; saved->stride=stride; saved->counts=counts;
+        // (whole chunks only: a group's last chunk cut short would be allocated anew before its old one went)
+        std::vector<size_t> during=counts;
+        size_t freed=checked_sum({uint64_t(d.slots.padding_bytes),uint64_t(d.slots.padding_reserve)});
+        const size_t full=expert_cache_counts_cost(stride,counts);
+        while (freed+full-expert_cache_counts_cost(stride,during)<bytes) {
+            size_t chosen=SIZE_MAX,best=0;
+            for (size_t g=0;g<during.size();++g) {
+                if (!during[g]) continue;
+                const size_t step=expert_cache_chunk_slots(stride[g]);
+                const size_t last=during[g]-(during[g]-1)/step*step;
+                const size_t gain=last*stride[g];
+                if (gain>best) { chosen=g; best=gain; }
+            }
+            if (chosen==SIZE_MAX) break;
+            const size_t step=expert_cache_chunk_slots(stride[chosen]);
+            during[chosen]-=during[chosen]-(during[chosen]-1)/step*step;
+        }
+        // (the experts that stay: the highest scores of each group, as many as its slots that stay)
+        struct Held { ResidentMoe* plan; size_t expert; double score; };
+        std::vector<Held> held;
+        for (auto& item : d.resident) if (item.second->hybrid) {
+            auto& plan=*item.second;
+            for (size_t expert=0;expert<plan.experts;++expert) if (plan.slot_of[expert]>=0) {
+                if (!std::isfinite(plan.usage[expert])) throw std::runtime_error("non-finite expert cache score");
+                held.push_back({&plan,expert,plan.usage[expert]});
+            }
+        }
+        std::sort(held.begin(),held.end(),[](const Held& a,const Held& b) {
+            return a.score!=b.score ? a.score>b.score : a.plan!=b.plan ? a.plan<b.plan : a.expert<b.expert;
+        });
+        std::vector<size_t> staying(during.size(),0);
+        kv_clear_graphs(d);
+        d.prestage.plan=nullptr; d.prestage.experts.clear();
+        size_t stays=0;
+        for (const auto& entry : held) {
+            const size_t group=entry.plan->slot_group;
+            if (group<during.size() && staying[group]<during[group]) { ++staying[group]; ++stays; continue; }
+            set_expert(d,*entry.plan,entry.expert,nullptr,d.stream); entry.plan->slot_of[entry.expert]=-1;
+        }
+        check(hipStreamSynchronize(d.stream));
+        const size_t padding=d.slots.padding_bytes;
+        expert_cache_free(d,d.slots.padding,d.slots.padding_bytes,d.slots.padding_reserve); d.slots.retained_stats[11]+=padding;
+        expert_cache_account(d);
+        expert_cache_resize(d,stride,during);
+        d.slots.lent=std::move(saved);
+        *kept=stays; *lent=1;
+        return 0;
+    } catch (const std::exception& error) { last_error=error.what(); return -1; }
+}
+
+// The pool lent by sd_expert_slots_lend at its size again, after the pass: the chunks it gave allocated anew, empty, the experts it kept where
+// they are. *back 0: the device had no room for them (the pool stays as it is, smaller, and the caller gives it back whole).
+int sd_expert_slots_lend_back(void* handle,int* back) {
+    try {
+        auto& d=device(handle);
+        if (!back) throw std::runtime_error("invalid expert pool lend output");
+        *back=0;
+        if (!d.slots.lent) throw std::runtime_error("the expert pool is not lent");
+        expert_cache_quiesce(d);
+        const auto saved=std::move(d.slots.lent);
+        try {
+            expert_cache_resize(d,saved->stride,saved->counts);
+            const size_t wanted=checked_sum({uint64_t(saved->arena),uint64_t(d.slots.stage*d.slots.bytes)});
+            const size_t physical=expert_cache_physical(d);
+            if (physical>wanted) throw std::runtime_error("lent expert cache exceeds its arena");
+            if (wanted>physical) { d.slots.padding=expert_cache_allocate(d,wanted-physical,d.slots.padding_reserve); d.slots.padding_bytes=wanted-physical; }
+            expert_cache_account(d);
+        } catch (const ExpertCacheOOM&) { ++d.slots.retained_stats[2]; kv_clear_graphs(d); return 0; }
+        kv_clear_graphs(d);
+        *back=1;
+        return 0;
+    } catch (const std::exception& error) { last_error=error.what(); return -1; }
+}
+
 int sd_expert_slots_retain_oom(void* handle) {
     try { return int(device(handle).slots.retained_oom); }
     catch (const std::exception& error) { last_error=error.what(); return -1; }

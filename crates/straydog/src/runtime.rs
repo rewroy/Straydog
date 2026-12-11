@@ -695,7 +695,12 @@ fn partial_summary(detail: &Value, timings: &Value) -> String {
                                                             number("prefill_bank_wait_seconds").unwrap_or(0.0)),
             _ => String::new(),
         };
-        format!("; prefill layers first,{passes} {} rows a batch{held}{moved}{banks}", timings["prefill_batch_rows"].as_u64().unwrap_or(0))
+        // (the experts the expert slots kept through the pass: the reply's first tokens find them there, where a pool let go whole was filled again)
+        let kept = match number("prefill_slots_kept") {
+            Some(kept) => format!(", {kept:.0} experts kept in the slots"),
+            None => String::new(),
+        };
+        format!("; prefill layers first,{passes} {} rows a batch{held}{moved}{banks}{kept}", timings["prefill_batch_rows"].as_u64().unwrap_or(0))
     } else {
         // (a long prompt's layer order considered and not taken: the rows it could have had, the banks and the memory they had now)
         let policy = &timings["layer_prefill_policy"];
@@ -2480,6 +2485,9 @@ mod tests {
         };
         let with = request_summary(&event(json!({"prefill_layer_passes": 4, "prefill_layer_rows": 65536})), None);
         assert!(with.contains("; prefill layers first, in 4 passes of up to 65536 rows, 2048 rows a batch"), "{with}");
+        // (and the experts the slots kept through it, where the pool lent the pass only what it takes)
+        let kept = request_summary(&event(json!({"prefill_layer_passes": 1, "prefill_layer_rows": 114688, "prefill_slots_kept": 2304})), None);
+        assert!(kept.contains("2048 rows a batch, 2304 experts kept in the slots"), "{kept}");
         // (and the hidden rows it moved to the GPU and back, where the engine timed them)
         let moved = request_summary(&event(json!({"prefill_layer_passes": 16, "prefill_layer_rows": 16384, "prefill_rows_up_bytes": 491.2e9,
                                                   "prefill_rows_up_seconds": 31.04, "prefill_rows_down_bytes": 491.2e9,

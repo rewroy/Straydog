@@ -380,6 +380,11 @@ struct ExpertCacheGrowth {
     std::vector<size_t> stride, counts;
     std::vector<RetainedExpert> target;
 };
+// The pool's layout before a long prompt's pass borrowed some of it (sd_expert_slots_lend), for sd_expert_slots_lend_back.
+struct ExpertCacheLend {
+    size_t arena=0;
+    std::vector<size_t> stride, counts;
+};
 struct ExpertSlots {
     uint8_t* base=nullptr;
     uint8_t* host=nullptr;   // page-locked mirror of the staging slots: prefill gathers absent experts here
@@ -409,6 +414,7 @@ struct ExpertSlots {
     std::vector<ExpertCacheChunk> chunks;
     std::vector<uint8_t*> pointers;
     std::unique_ptr<ExpertCacheGrowth> growth;
+    std::unique_ptr<ExpertCacheLend> lent;
     uint64_t retained_stats[16]{};
 };
 struct DecoderLayer {

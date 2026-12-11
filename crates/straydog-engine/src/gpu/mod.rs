@@ -312,6 +312,8 @@ pub struct Backend {
     slot_size: u64,
     /// The prefill rows before a long prompt's batches took the slots' VRAM (see [`Backend::begin_long_prefill`]).
     long_prefill: Option<u64>,
+    /// A long prompt's layer-order pass holds part of the expert pool's VRAM, the rest of the pool keeping its experts ([`Backend::begin_layer_prefill`]).
+    slots_lent: bool,
     /// Temporary routed-bank allocation for a layer-ordered prompt.
     layer_prefill_pool: Option<(*mut c_void, u64)>,
     /// A layer-order pass's hidden rows held in VRAM ([`Backend::hold_layer_rows`]), or the ring of chunk slots that stands for them while they move
@@ -430,6 +432,7 @@ impl Backend {
             dflash2_dims: None,
             grouped_prompt: std::sync::atomic::AtomicBool::new(false),
             long_prefill: None,
+            slots_lent: false,
             layer_prefill_pool: None,
             layer_rows: None,
             slot_size: 0,
@@ -479,6 +482,7 @@ impl Backend {
             dflash2_dims: None,
             grouped_prompt: std::sync::atomic::AtomicBool::new(false),
             long_prefill: None,
+            slots_lent: false,
             layer_prefill_pool: None,
             layer_rows: None,
             slot_size: 0,

@@ -760,6 +760,10 @@ int sd_expert_slots_accounting(void* handle, uint64_t* out, uint64_t count);
 int sd_expert_slots_retain_prepare(void* handle, const uint64_t* ordered_layers, uint64_t count,
                                    uint64_t capacity, uint64_t margin, int* retained);
 int sd_expert_slots_retain_finish(void* handle, int* retained);
+// A long prompt's layer-order pass borrows `bytes` of a pool held in chunks, the highest-scoring experts kept (*kept); *lent 0 where it
+// cannot (the caller lets the whole pool go). lend_back: the pool at its size again, the slots it gained empty; *back 0 where it found no room.
+int sd_expert_slots_lend(void* handle, uint64_t bytes, uint64_t* kept, int* lent);
+int sd_expert_slots_lend_back(void* handle, int* back);
 int sd_expert_slots_retain_oom(void* handle);
 // Cumulative counters: attempts, successes, fallbacks, in-place experts,
 // D2D experts/bytes, new H2D experts/bytes, temporary evictions,

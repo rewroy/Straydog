@@ -1313,6 +1313,8 @@ impl Model {
             let Some(rows) = self.group.begin_layer_prefill(bank_bytes, staging, count as u64, ring, self.layer_rows_vram, self.layer_batch_most)? else { return Ok(None) };
             self.last_metrics.insert("prefill_order".into(), json!("layer"));
             self.last_metrics.insert("prefill_batch_rows".into(), json!(rows));
+            // (the experts the slots kept through the pass, where the pool lent it only what it takes: 0 where it all went)
+            self.last_metrics.insert("prefill_slots_kept".into(), json!(self.group.slots()?.1));
             self.last_metrics.insert("prefill_layer_rows".into(), json!(segment));
             self.last_metrics.insert("prefill_layer_bank_bytes".into(), json!(bank_bytes));
             self.metric_add("prefill_prepare_seconds", preparing.elapsed().as_secs_f64());

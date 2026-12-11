@@ -1573,6 +1573,15 @@ inline bool hybrid_refresh_due(Device& d) {
 }
 
 
+// A layer's table entries after its bank: the experts a slot still holds (a pool lent only in part, sd_expert_slots_lend) point at their
+// slots again, the others are absent.
+static std::vector<std::pair<size_t, const uint8_t*>> prefill_bank_after(const ResidentMoe& plan) {
+    std::vector<std::pair<size_t, const uint8_t*>> entries;
+    entries.reserve(plan.experts);
+    for (size_t expert = 0; expert < plan.experts; ++expert)
+        entries.emplace_back(expert, plan.slot_of[expert] >= 0 ? plan.weights[expert * 3].data : nullptr);
+    return entries;
+}
 // A whole prompt segment uses one layer at a time. Its table may point into a borrowed bank pool only until it is cleared.
 void clear_prefill_bank(Device& d) {
     // (a bank loading ahead on its thread: its copies issued, or its failure, which a commit would have said, left behind)
@@ -1586,9 +1595,7 @@ void clear_prefill_bank(Device& d) {
     observe_deferred(d, true);
     if (!d.layer_prefill_plan) return;
     auto& plan = *d.layer_prefill_plan;
-    std::vector<std::pair<size_t, const uint8_t*>> absent;
-    for (size_t expert = 0; expert < plan.experts; ++expert) absent.emplace_back(expert, nullptr);
-    hybrid_point_list(d, plan, absent);
+    hybrid_point_list(d, plan, prefill_bank_after(plan));
     check(hipStreamSynchronize(d.stream));
     plan.layer_prefill = false;
     d.layer_prefill_plan = nullptr;
@@ -1601,9 +1608,7 @@ void clear_prefill_bank(Device& d) {
 void release_prefill_bank_behind(Device& d) {
     if (!d.layer_prefill_plan) return;
     auto& plan = *d.layer_prefill_plan;
-    std::vector<std::pair<size_t, const uint8_t*>> absent;
-    for (size_t expert = 0; expert < plan.experts; ++expert) absent.emplace_back(expert, nullptr);
-    hybrid_point_list(d, plan, absent);
+    hybrid_point_list(d, plan, prefill_bank_after(plan));
     const int half = d.layer_bank_half;
     if (!d.layer_bank_free[half]) check(hipEventCreateWithFlags(&d.layer_bank_free[half], hipEventDisableTiming));
     check(hipEventRecord(d.layer_bank_free[half], d.stream));
@@ -1668,8 +1673,9 @@ void load_prefill_bank(Device& d, size_t layer, void* storage, size_t bytes,
     } else {
         clear_prefill_bank(d);
     }
-    if (!plan.hybrid || required > bytes || d.slots.cache || !d.slots.host || d.slots.stage < 2 || !d.cpu)
-        throw std::runtime_error("layer prefill bank needs empty expert cache and staging");
+    // (the slots hold experts through the pass only where the pool lent it what it takes: sd_expert_slots_lend)
+    if (!plan.hybrid || required > bytes || (d.slots.cache && !d.slots.lent) || !d.slots.host || d.slots.stage < 2 || !d.cpu)
+        throw std::runtime_error("layer prefill bank needs an empty or lent expert cache and staging");
     if (sources) {
         for (size_t role = 0; role < 3; ++role)
             if (!source_bytes || !sources[role] || source_bytes[role] != plan.host_bytes[role] * plan.experts)

@@ -2679,6 +2679,20 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_expert_slots_lend(
+        handle: *mut ::std::os::raw::c_void,
+        bytes: u64,
+        kept: *mut u64,
+        lent: *mut ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_expert_slots_lend_back(
+        handle: *mut ::std::os::raw::c_void,
+        back: *mut ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_expert_slots_retain_oom(handle: *mut ::std::os::raw::c_void)
         -> ::std::os::raw::c_int;
 }

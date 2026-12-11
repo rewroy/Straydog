@@ -146,15 +146,18 @@ impl Backend {
             return Ok(None);
         }
         self.long_prefill = Some(self.prefill_capacity);
-        // SAFETY: between passes, no decoder work in flight.
-        check(unsafe { ffi::sd_expert_slots_release(self.handle) })?;
-        // (the restore also drops the captured graphs that held the pool's addresses)
-        self.restore_slots(0)?;
-        if !staging {
-            // SAFETY: as above; end_long_prefill puts the whole pool back.
-            check(unsafe { ffi::sd_expert_slots_release(self.handle) })?;
-        }
         self.prefill_buffers(2)?;
+        // (the pool lends what the pass takes, its highest-scoring experts kept; else it all goes, the staging slots too without `staging`)
+        if !self.lend_slots(bank_bytes, rows, held, most)? {
+            // SAFETY: between passes, no decoder work in flight.
+            check(unsafe { ffi::sd_expert_slots_release(self.handle) })?;
+            // (the restore also drops the captured graphs that held the pool's addresses)
+            self.restore_slots(0)?;
+            if !staging {
+                // SAFETY: as above; end_long_prefill puts the whole pool back.
+                check(unsafe { ffi::sd_expert_slots_release(self.handle) })?;
+            }
+        }
         let (used, budget) = self.budget_memory()?;
         let free = budget.saturating_sub(used) + prefill_workspace_bytes(self.prefill_capacity, self.grouped());
         let Some(capacity) = self.layer_prefill_capacity(bank_bytes, free) else { return Ok(None) };
@@ -175,6 +178,22 @@ impl Backend {
         if check(status)? == 1 { return Ok(None); }
         pointer(pool)?;
         Ok(Some(self.prefill_capacity))
+    }
+
+    /// Lend a layer-order pass what it takes of the expert pool's VRAM at its widest batch (`most` at most): two banks of `bank_bytes`, the
+    /// workspaces, and the `rows` hidden rows where they are to be `held` in VRAM, beyond what is free. The pool keeps its highest-scoring
+    /// experts in the rest ([`ffi::sd_expert_slots_lend`]); false where it cannot (a pool not held in chunks), and nothing is lent.
+    fn lend_slots(&mut self, bank_bytes: u64, rows: u64, held: bool, most: u64) -> Result<bool> {
+        let (used, budget) = self.budget_memory()?;
+        let free = budget.saturating_sub(used) + prefill_workspace_bytes(self.prefill_capacity, self.grouped());
+        let widest = LAYER_CAPACITIES[0].min(most).max(8);
+        let rows_bytes = if held { rows * self.width() as u64 * 4 + 2 * ALLOCATION_TAIL } else { 0 };
+        let need = 2 * bank_bytes + prefill_workspace_bytes(widest, self.grouped()) + 2 * self.slot_margin + 5 * ALLOCATION_TAIL + rows_bytes;
+        let (mut kept, mut lent) = (0u64, 0i32);
+        // SAFETY: a live handle and out-parameters, between passes with no decoder work in flight.
+        check(unsafe { ffi::sd_expert_slots_lend(self.handle, need.saturating_sub(free), &mut kept, &mut lent) })?;
+        self.slots_lent = lent == 1;
+        Ok(self.slots_lent)
     }
 
     /// Hold `rows` rows of a layer-order pass's hidden state in VRAM, beside what layer order holds (after begin_layer_prefill): None where they
@@ -455,6 +474,17 @@ impl Backend {
             self.prefill_buffers(capacity)?;
             if capacity != self.prefill_capacity {
                 return Err("Straydog could not restore the prefill workspaces".into());
+            }
+        }
+        // (a pool lent in part takes its size again, the experts it kept where they are; where the device has no room for that, it goes
+        // back whole as below)
+        if std::mem::take(&mut self.slots_lent) {
+            let mut back = 0i32;
+            // SAFETY: a live handle and out-parameter, between requests.
+            check(unsafe { ffi::sd_expert_slots_lend_back(self.handle, &mut back) })?;
+            if back == 1 {
+                self.long_prefill = None;
+                return if refill { self.rebalance(0) } else { Ok(()) };
             }
         }
         // SAFETY: a live handle, between requests.
