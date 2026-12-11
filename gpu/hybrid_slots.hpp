@@ -1630,14 +1630,20 @@ static void point_prefill_bank(Device& d, ResidentMoe& plan, void* storage, uint
 #endif
     const size_t entry = expert_slot_bytes(plan);
     std::vector<std::pair<size_t, const uint8_t*>> loaded;
-    for (size_t expert = 0; expert < plan.experts; ++expert) loaded.emplace_back(expert, bank + expert * entry);
+    size_t copied = 0;
+    // (an expert a slot holds through the pass was not copied into the bank: load_prefill_bank)
+    for (size_t expert = 0; expert < plan.experts; ++expert) {
+        const bool held = plan.slot_of[expert] >= 0;
+        loaded.emplace_back(expert, held ? plan.weights[expert * 3].data : bank + expert * entry);
+        copied += !held;
+    }
     d.layer_prefill_plan = &plan;
     d.layer_prefill_storage = storage;
     hybrid_point_list(d, plan, loaded);
     if (halves) d.layer_bank_half = use;
     else check(hipStreamSynchronize(d.stream));
     plan.layer_prefill = true;
-    d.streamed_experts += plan.experts;
+    d.streamed_experts += copied;
 }
 // `ahead`: the bank goes into the half the computing layer does not use (two halves only), while that layer's compute is still being
 // queued, and the layer's turn points the table at it (commit_prefill_bank): the copies have the rest of that layer's compute to land in.
@@ -1696,7 +1702,13 @@ void load_prefill_bank(Device& d, size_t layer, void* storage, size_t bytes,
     const bool from_copies = sources != nullptr;
     auto* bank = static_cast<uint8_t*>(storage) + (halves ? size_t(use) * half : 0);
     const bool after_free = halves && d.layer_bank_used[use];
-    auto copies = [&d, &plan, layer, required, entry, bank, use, after_free, from_copies, locked_sources, c0 = copied[0], c1 = copied[1], c2 = copied[2]]() {
+    // (the experts a slot still holds through the pass, a pool lent in part (sd_expert_slots_lend), are read in their slots: only the others
+    // are copied, and point_prefill_bank points the table at the slots for those. Listed here: the copies may run on the loader's thread)
+    std::vector<size_t> absent;
+    absent.reserve(plan.experts);
+    for (size_t expert = 0; expert < plan.experts; ++expert) if (plan.slot_of[expert] < 0) absent.push_back(expert);
+    auto copies = [&d, &plan, layer, required, entry, bank, use, after_free, from_copies, locked_sources, c0 = copied[0], c1 = copied[1], c2 = copied[2],
+                   experts = std::move(absent)]() {
     const uint8_t* const own[3] = {c0, c1, c2};
     const uint8_t* const* sources = from_copies ? own : nullptr;
     (void)layer; (void)required; (void)use;
@@ -1704,13 +1716,11 @@ void load_prefill_bank(Device& d, size_t layer, void* storage, size_t bytes,
     const auto since = [](std::chrono::steady_clock::time_point from) {
         return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
     };
-    std::vector<size_t> experts(plan.experts);
-    for (size_t i = 0; i < experts.size(); ++i) experts[i] = i;
 #if defined(STRAYDOG_PREFILL_OBSERVER)
     LayerBankTrace trace(d, layer, required);
     const uint64_t hint_started = layer_trace_tick();
 #endif
-    if (!sources) prefetch_experts(d, plan, experts.data(), experts.size());
+    if (!sources && !experts.empty()) prefetch_experts(d, plan, experts.data(), experts.size());
 #if defined(STRAYDOG_PREFILL_OBSERVER)
     trace.hint_ns += layer_trace_tick() - hint_started;
 #endif
@@ -1720,10 +1730,18 @@ void load_prefill_bank(Device& d, size_t layer, void* storage, size_t bytes,
 #if defined(STRAYDOG_PREFILL_OBSERVER)
         trace.before_copy(0);
 #endif
-        for (size_t role = 0; role < 3; ++role) {
-            check(hipMemcpy2DAsync(bank + offset, entry, locked_sources ? sources[role] : plan.host[role], plan.host_bytes[role], plan.host_bytes[role],
-                                   plan.experts, hipMemcpyHostToDevice, d.copy_stream));
-            offset += plan.host_bytes[role];
+        for (size_t at = 0; at < experts.size();) {
+            size_t end = at + 1;
+            while (end < experts.size() && experts[end] == experts[end - 1] + 1) ++end;
+            const size_t first = experts[at], count = end - at;
+            offset = 0;
+            for (size_t role = 0; role < 3; ++role) {
+                const uint8_t* from = (locked_sources ? sources[role] : plan.host[role]) + first * plan.host_bytes[role];
+                check(hipMemcpy2DAsync(bank + first * entry + offset, entry, from, plan.host_bytes[role], plan.host_bytes[role],
+                                       count, hipMemcpyHostToDevice, d.copy_stream));
+                offset += plan.host_bytes[role];
+            }
+            at = end;
         }
 #if defined(STRAYDOG_PREFILL_OBSERVER)
         trace.after_copy(0);
@@ -1736,8 +1754,8 @@ void load_prefill_bank(Device& d, size_t layer, void* storage, size_t bytes,
         // The same authenticated mapping/file gather as ordinary streaming, overlapped with the previous half's DMA.
         const size_t half = d.slots.chunk / 2;
         StreamEvents events;
-        for (size_t first = 0, chunk = 0; first < plan.experts; first += half, ++chunk) {
-            const size_t count = std::min(half, plan.experts - first), buffer = chunk % 2;
+        for (size_t first = 0, chunk = 0; first < experts.size(); first += half, ++chunk) {
+            const size_t count = std::min(half, experts.size() - first), buffer = chunk % 2;
 #if defined(STRAYDOG_PREFILL_OBSERVER)
             const uint64_t wait_started = layer_trace_tick();
 #endif
@@ -1764,7 +1782,7 @@ void load_prefill_bank(Device& d, size_t layer, void* storage, size_t bytes,
             const uint64_t submit_started = layer_trace_tick();
 #endif
             for (size_t i = 0; i < count; ++i)
-                check(hipMemcpyAsync(bank + (first + i) * entry, targets[i], entry, hipMemcpyHostToDevice, d.copy_stream));
+                check(hipMemcpyAsync(bank + experts[first + i] * entry, targets[i], entry, hipMemcpyHostToDevice, d.copy_stream));
 #if defined(STRAYDOG_PREFILL_OBSERVER)
             trace.submit_ns += layer_trace_tick() - submit_started;
             trace.after_copy(buffer);
