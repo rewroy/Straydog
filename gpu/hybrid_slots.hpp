@@ -858,8 +858,17 @@ void hybrid_point_staged(Device& d, ResidentMoe& plan, const size_t* experts, si
 // so recent prompt and decode routing decide residency and every layer's scores
 // are comparable: the cache holds the globally highest (layer, expert) scores.
 // A prompt batch counts its head as a uniform average and its last tokens one by
-// one, so the end of the prompt (the request itself) weighs most.
+// one, so the end of the prompt (the request itself) weighs most. Once a token
+// has been decoded it moves the scores as much as hybrid_prompt_tokens decoded
+// tokens would: an agent's follow-up (a file or a tool's output) routes otherwise
+// than the reply that comes after it, and a prompt that replaced the scores
+// evicted the experts the replies use (Qwen4-35B-A3B on an RTX 5070 Ti, 3,584
+// slots for 10,240 experts: replies of 28-290 tokens after a prompt routed
+// 2.6-6.6 ms a token on the CPU, long replies 1.4-1.7). Before that the scores
+// are a warm start's long-run rates, and the first prompt replaces them as before
+// (its reply 65.5/71.6 tok/s, 54.4/66.5 kept at eight tokens).
 double hybrid_token_decay = 0.95;
+constexpr double hybrid_prompt_tokens = 8;
 void hybrid_observe_batch(ResidentMoe& plan, const unsigned* counts, size_t tokens, const int32_t* tail, size_t tail_tokens, size_t top_k) {
     const double decay = hybrid_token_decay;
     std::vector<double> recent(plan.experts, 0.0), tail_counts(plan.experts, 0.0);
@@ -871,10 +880,13 @@ void hybrid_observe_batch(ResidentMoe& plan, const unsigned* counts, size_t toke
             recent[expert] += weight; tail_counts[expert] += 1;
         }
     const size_t head = tokens - tail_tokens;
-    const double keep = std::pow(decay, double(tokens));
+    const double whole = std::pow(decay, double(tokens));
+    const double keep = std::pow(decay, plan.usage_decoded ? std::min(double(tokens), hybrid_prompt_tokens) : double(tokens));
+    // (the batch's weights in proportion, their sum that of the tokens it counts as)
+    const double scale = tokens ? (1 - keep) / (1 - whole) : 0;
     const double head_weight = head ? weight * (1 - std::pow(decay, double(head))) / ((1 - decay) * double(head)) : 0;
     for (size_t expert = 0; expert < plan.experts; ++expert)
-        plan.usage[expert] = plan.usage[expert] * keep + (counts[expert] - tail_counts[expert]) * head_weight + recent[expert];
+        plan.usage[expert] = plan.usage[expert] * keep + ((counts[expert] - tail_counts[expert]) * head_weight + recent[expert]) * scale;
 }
 // (an entry: the counts, then from deferred_tail_offset the last routes, top_k a token; deferred_slots entries, 4 MiB page-locked)
 void observe_deferred(Device& d, bool all) {
@@ -925,6 +937,7 @@ bool defer_observation(Device& d, ResidentMoe& plan, const unsigned* counts, siz
 }
 // (`selected`: a token's top_k routes)
 void hybrid_observe_token(ResidentMoe& plan, const size_t* selected, size_t top_k) {
+    plan.usage_decoded = true;
     for (double& value : plan.usage) value *= hybrid_token_decay;
     for (size_t route = 0; route < top_k; ++route) plan.usage[selected[route]] += 1;
 }

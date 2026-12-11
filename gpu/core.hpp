@@ -248,6 +248,7 @@ struct ResidentMoe {
     std::vector<int32_t> slot_of;
     uint8_t slot_group=0;   // the slots its experts take (expert_slots_carve)
     std::vector<double> usage;
+    bool usage_decoded=false;   // a decoded token has moved the scores since the start (hybrid_observe_batch)
     // The decode and verification rows routed to each expert, to one in a slot and not (hybrid_host_experts): the warm-up state's counts.
     std::vector<uint32_t> routed_gpu, routed_host;
     const uint8_t* mapped[3]{};   // device view of page-locked host banks (zero-copy assist)
