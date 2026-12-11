@@ -431,6 +431,7 @@ void rollback_expert_slots(Device& d, size_t added) {
     }
     d.slots.stage = 0; d.slots.chunk = 0; d.slots.bytes = 0; d.slots.cache = 0; d.slots.arena = 0; d.slots.soa_scratch=0;
     d.slots.at.clear(); d.slots.group.clear(); d.slots.owner.clear(); d.slots.pending.clear();
+    d.slots.pending_settled = 0; d.slots.pending_landed.store(0, std::memory_order_relaxed);
     d.hybrid_sequence = 0;
 }
 void create_expert_slots(Device& d, size_t cache, size_t stage, size_t slot_bytes, bool mirror) {
@@ -946,32 +947,48 @@ void hybrid_point_list(Device& d, ResidentMoe& plan, const std::vector<std::pair
     }
     check(hipGetLastError());
 }
-// Swapped-in experts become visible only after their copies have landed; until
-// then they stay absent (CPU in decode, streamed in prefill). Returns false while
-// the copies are still in flight and `wait` is not set.
-bool hybrid_settle(Device& d, bool wait) {
-    if (d.slots.pending.empty()) return true;
-    if (d.copier) {
-        if (!wait && d.copier->busy()) return false;
-        d.copier->wait();   // the copies are issued and d.swapped is recorded (or the failure rethrown)
-    }
-    if (wait) check(hipEventSynchronize(d.swapped));
-    else {
-        const hipError_t state = hipEventQuery(d.swapped);
-        if (state == hipErrorNotReady) return false;
-        check(state);
-    }
+static void hybrid_publish_pending(Device& d, size_t begin, size_t end) {
+    if (begin >= end) return;
     std::unordered_map<ResidentMoe*, std::vector<std::pair<size_t, const uint8_t*>>> loaded;
-    for (const size_t slot : d.slots.pending) {
+    for (size_t i = begin; i < end; ++i) {
+        const size_t slot = d.slots.pending[i];
         ResidentMoe* plan = d.slots.owner[slot].first;
         const size_t expert = size_t(d.slots.owner[slot].second);
-        uint8_t* base = expert_slot_pointer(d,slot);
+        uint8_t* base = expert_slot_pointer(d, slot);
         loaded[plan].emplace_back(expert, base);
         plan->slot_of[expert] = int32_t(slot);
         plan->weights[expert * 3].data = base;
     }
     for (const auto& item : loaded) hybrid_point_list(d, *item.first, item.second);
+}
+// Swapped-in experts become visible only after their copies have landed; until
+// then they stay absent (CPU in decode, streamed in prefill). Returns false while
+// the copies are still in flight and `wait` is not set. During bulk ping-pong refills,
+// already-landed hottest prefixes are published incrementally into GPU slot tables.
+bool hybrid_settle(Device& d, bool wait) {
+    if (d.slots.pending.empty()) return true;
+    auto publish_ready = [&]() {
+        const size_t ready = std::min(d.slots.pending.size(), d.slots.pending_landed.load(std::memory_order_acquire));
+        const size_t delta = ready > d.slots.pending_settled ? ready - d.slots.pending_settled : 0;
+        if (delta >= (d.slots.pending_settled == 0 ? 16 : 64)) {
+            hybrid_publish_pending(d, d.slots.pending_settled, ready);
+            d.slots.pending_settled = ready;
+        }
+    };
+    if (d.copier) {
+        if (!wait && d.copier->busy()) { publish_ready(); return false; }
+        d.copier->wait();   // the copies are issued and d.swapped is recorded (or the failure rethrown)
+    }
+    if (wait) check(hipEventSynchronize(d.swapped));
+    else {
+        const hipError_t state = hipEventQuery(d.swapped);
+        if (state == hipErrorNotReady) { publish_ready(); return false; }
+        check(state);
+    }
+    hybrid_publish_pending(d, d.slots.pending_settled, d.slots.pending.size());
     d.slots.pending.clear();
+    d.slots.pending_settled = 0;
+    d.slots.pending_landed.store(0, std::memory_order_relaxed);
     return true;
 }
 
@@ -1143,12 +1160,15 @@ void hybrid_rebalance(Device& d, size_t max_swaps, bool wait) {
     std::vector<Copy> copies;
     for (const size_t slot : d.slots.pending)
         copies.push_back({d.slots.owner[slot].first, size_t(d.slots.owner[slot].second), expert_slot_pointer(d,slot)});
+    d.slots.pending_settled = 0;
+    d.slots.pending_landed.store(0, std::memory_order_relaxed);
     const bool yield_staged = !wait && d.copier && d.slots.host && d.slots.chunk >= 2 && hybrid_yield_swap_enabled();
     auto issue = [&d, copies, yield_staged]() {
         const size_t half = std::max<size_t>(1, d.slots.chunk / 2);
         const bool pingpong = yield_staged && copies.size() > d.slots.chunk;
         hipEvent_t half_done[2] = {nullptr, nullptr};
         bool armed[2] = {false, false};
+        size_t half_end[2] = {0, 0};
         if (pingpong) {
             for (int b = 0; b < 2; ++b) check(hipEventCreateWithFlags(&half_done[b], hipEventDisableTiming));
         }
@@ -1163,6 +1183,8 @@ void hybrid_rebalance(Device& d, size_t max_swaps, bool wait) {
                     if (armed[buf]) {
                         check(hipEventSynchronize(half_done[buf]));
                         armed[buf] = false;
+                        // All copies up to half_end[buf] are now device-wide visible in VRAM.
+                        d.slots.pending_landed.store(half_end[buf], std::memory_order_release);
                     }
                     const size_t end = std::min(copies.size(), idx + half);
                     for (size_t j = idx; j < end; ++j) prefetch_experts(d, *copies[j].plan, &copies[j].expert, 1);
@@ -1213,6 +1235,7 @@ void hybrid_rebalance(Device& d, size_t max_swaps, bool wait) {
                 if (pingpong && (local + 1 == half || idx + 1 == copies.size())) {
                     check(hipEventRecord(half_done[buf], d.copy_stream));
                     armed[buf] = true;
+                    half_end[buf] = idx + 1;
                 }
             }
             check(hipEventRecord(d.swapped, d.copy_stream));

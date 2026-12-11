@@ -529,7 +529,7 @@ int sd_hybrid_refresh(void* handle,uint64_t max_swaps,uint64_t* pending,uint64_t
         hybrid_rebalance(d,size_t(max_swaps),false);
         size_t occupied=0;
         for (const auto& owner : d.slots.owner) occupied+=owner.first!=nullptr;
-        *pending=d.slots.pending.size(); *slots=d.slots.cache; *held=occupied;
+        *pending=d.slots.pending.size()-d.slots.pending_settled; *slots=d.slots.cache; *held=occupied;
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }

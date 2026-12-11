@@ -390,6 +390,8 @@ struct ExpertSlots {
     std::vector<uint8_t> group;         // and only a slot of its size group
     std::vector<std::pair<ResidentMoe*,int32_t>> owner;
     std::vector<size_t> pending;   // decode swaps still loading on the copy stream
+    size_t pending_settled=0;      // prefix of `pending` already published into GPU slot tables during a bulk refill
+    std::atomic<size_t> pending_landed{0};   // prefix of `pending` whose copy-stream DMA has completed (written by copier, read by main)
     // Opt-in cache allocations are independent; base then owns only the fixed stage.
     // (gpu.rs's kv_cache_retention_requested: unless STRAYDOG_KV_CACHE_RETAIN=0)
     bool retained_requested=[]() { const char* v=std::getenv("STRAYDOG_KV_CACHE_RETAIN"); return !(v && std::strcmp(v,"0")==0); }();
