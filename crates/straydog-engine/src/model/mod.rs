@@ -235,7 +235,57 @@ fn attention_layers(drafting: bool, shape: Shape) -> u64 {
 /// Whether the whole context's K/V, in its held format, takes at most a quarter of the
 /// GPUs' total budget. Weights, workspaces and each GPU's share are checked by placement.
 fn kv_fits_budget(context: u64, drafting: bool, format: crate::gpu::KvFormat, budget: u64, shape: Shape) -> bool {
-    u128::from(attention_layers(drafting, shape)) * u128::from(context) * 4 * u128::from(format.row_bytes()) <= u128::from(budget / 4)
+    kv_bytes_for(context, drafting, format, shape) <= u128::from(budget / 4)
+}
+
+/// Bytes held by `positions` of QSA K/V across all attention layers in `format`.
+pub(super) fn kv_bytes_for(positions: u64, drafting: bool, format: crate::gpu::KvFormat, shape: Shape) -> u128 {
+    u128::from(attention_layers(drafting, shape)) * u128::from(positions) * 4 * u128::from(format.row_bytes())
+}
+
+/// Whether `positions` of QSA K/V fit within `limit` bytes of VRAM.
+pub(super) fn kv_fits_limit(positions: u64, drafting: bool, format: crate::gpu::KvFormat, limit: u64, shape: Shape) -> bool {
+    kv_bytes_for(positions, drafting, format, shape) <= u128::from(limit)
+}
+
+/// Maximum 4096-aligned K/V positions whose held QSA bytes stay within `limit` bytes of VRAM.
+pub(super) fn kv_max_positions_for_limit(drafting: bool, format: crate::gpu::KvFormat, limit: u64, shape: Shape) -> usize {
+    let per_position = u128::from(attention_layers(drafting, shape)) * 4 * u128::from(format.row_bytes());
+    if per_position == 0 {
+        return 0;
+    }
+    let positions = (u128::from(limit) / per_position).min(usize::MAX as u128) as usize;
+    positions / 4096 * 4096
+}
+
+/// Maximum VRAM bytes a partially resident model may dedicate to K/V before migrating it to mapped host memory.
+/// Controlled by `STRAYDOG_KV_VRAM_SHARE`: unset defaults to `1/4` (`budget / 4`), `0`/`off` disables dynamic
+/// VRAM-start + host spillover (reverts to whole-context `kv_fits_budget` only), and a fraction `a/b` or float
+/// in `(0, 0.5]` sets that share of `budget`.
+pub(super) fn kv_vram_limit_bytes(budget: u64) -> Result<Option<u64>> {
+    kv_vram_limit_from_str(std::env::var("STRAYDOG_KV_VRAM_SHARE").ok().as_deref(), budget)
+}
+
+pub(super) fn kv_vram_limit_from_str(value: Option<&str>, budget: u64) -> Result<Option<u64>> {
+    let Some(raw) = value.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(Some(budget / 4));
+    };
+    if raw == "0" || raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("false") {
+        return Ok(None);
+    }
+    if let Some((num, den)) = raw.split_once('/') {
+        let num: u64 = num.trim().parse().map_err(|_| format!("STRAYDOG_KV_VRAM_SHARE {raw:?}: 0, off, a fraction in (0, 1/2], or a share in (0, 0.5]"))?;
+        let den: u64 = den.trim().parse().map_err(|_| format!("STRAYDOG_KV_VRAM_SHARE {raw:?}: 0, off, a fraction in (0, 1/2], or a share in (0, 0.5]"))?;
+        if num == 0 || den == 0 || u128::from(num) * 2 > u128::from(den) {
+            return Err(format!("STRAYDOG_KV_VRAM_SHARE {raw:?}: 0, off, a fraction in (0, 1/2], or a share in (0, 0.5]"));
+        }
+        return Ok(Some(((u128::from(budget) * u128::from(num)) / u128::from(den)) as u64));
+    }
+    let share: f64 = raw.parse().map_err(|_| format!("STRAYDOG_KV_VRAM_SHARE {raw:?}: 0, off, a fraction in (0, 1/2], or a share in (0, 0.5]"))?;
+    if !share.is_finite() || share <= 0.0 || share > 0.5 {
+        return Err(format!("STRAYDOG_KV_VRAM_SHARE {raw:?}: 0, off, a fraction in (0, 1/2], or a share in (0, 0.5]"));
+    }
+    Ok(Some((budget as f64 * share) as u64))
 }
 
 /// The end of a K/V growth's error when page-locking found no memory (`sd_kv_grow`): every state
@@ -1562,6 +1612,8 @@ pub struct Model {
     cpu_phases_before: [u64; 3],
     /// Positions the K/V holds now (the context, unless it started small: `ensure_kv`).
     kv_capacity: usize,
+    /// Maximum VRAM bytes a partially resident model's K/V may hold before migrating to mapped host memory (`u64::MAX`: never migrate).
+    kv_vram_limit: u64,
     /// What is page-locked, for the thread that keeps the working set's limit.
     pinned_now: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// The bytes of the banks page-locked in place now (not the layers held as copies, which are the process's own memory): what the working set's
@@ -1710,8 +1762,10 @@ impl Model {
         let context64 = context as u64;
         let mut state_bytes = context_state_bytes(context64, drafting, weights.shape);
         let attention_capable = group.batch_capacity() == 256;
+        let budget = group.memory()?.1;
+        let kv_vram_limit = kv_vram_limit_bytes(budget)?;
         let kv_bytes = attention_layers(drafting, weights.shape) * context64 * KV_POSITION_BYTES;
-        let fits = attention_capable && kv_fits_budget(context64, drafting, crate::gpu::KvFormat::selected(), group.memory()?.1, weights.shape);
+        let fits = attention_capable && kv_fits_budget(context64, drafting, crate::gpu::KvFormat::selected(), budget, weights.shape);
         let host_capable = attention_capable && group.host_state_supported()?;
         let recurrent_bytes = (weights.shape.delta_layers() * weights.shape.delta_value_heads * crate::shape::DELTA_HEAD * crate::shape::DELTA_HEAD * 4) as u64;
         // K/V beyond a quarter of the VRAM budget stays in mapped host memory, which the
@@ -1783,6 +1837,15 @@ impl Model {
         if !resident && batch >= PRESTAGE_BATCH && partial_pair(cfg!(feature = "cuda"), group.backends.len(), group.memory()?.1) {
             group.set_prestage(prestage_slots());
         }
+        let start = starting_kv(context);
+        let mut spill_kv = false;
+        // A partially resident model whose full-context K/V exceeds the VRAM share can still start with `start` positions
+        // in VRAM and migrate to mapped host memory only if a sequence grows past `kv_vram_limit`.
+        if !resident && host && attention_capable && host_capable && !group.parts() && context > start && start >= batch.max(wide)
+            && kv_vram_limit.is_some_and(|limit| kv_fits_limit(start as u64, drafting, crate::gpu::KvFormat::selected(), limit, weights.shape)) {
+            host = false;
+            spill_kv = true;
+        }
         if !resident && !host && host_capable {
             let kinds = (0..weights.shape.layers).map(|layer| weights.expert_kinds(layer)).collect::<Result<Vec<_>>>()?;
             let requirements = partial_requirements(weights.dense_requirements(), &kinds, group.prestage_slots(), weights.shape);
@@ -1795,27 +1858,33 @@ impl Model {
             } else {
                 requirements
             };
-            let planned = group.planned_state_bytes(context64, batch as u64, drafting, false)?;
+            let planned_context = if spill_kv { start as u64 } else { context64 };
+            let planned = group.planned_state_bytes(planned_context, batch as u64, drafting, false)?;
             // Before any state is allocated: keep the host path if VRAM K/V crowds out dense weights
             // or a requested drafter. Its indexers start small before the partial placement's gates.
-            host = !group.can_pin_model(&requirements, Some(&planned))?;
+            if !group.can_pin_model(&requirements, Some(&planned))? {
+                host = true;
+                spill_kv = false;
+            }
         }
-        let gpu_attention = fits || host;
+        let gpu_attention = fits || host || spill_kv;
         if !gpu_attention {
             return Err("the GPU budget cannot hold the attention state; raise --vram".into());
         }
-        if !host {
+        if !host && !spill_kv {
             state_bytes -= kv_bytes;
         }
         state_bytes -= recurrent_bytes;
         if state_bytes > settings.state_budget_bytes {
             return Err(format!("Straydog context state needs {state_bytes} bytes, over its RAM budget"));
         }
-        group.reserve_model_state(context64, batch.max(wide) as u64, drafting, host)?;
+        let reserve_context = if spill_kv { start as u64 } else { context64 };
+        group.reserve_model_state(reserve_context, batch.max(wide) as u64, drafting, host)?;
         let checkpoint_bytes = group.reserve_checkpoints(CHECKPOINTS.len() + PARK_SLOTS.len())?;
         let mut load_seconds = vec![("state", lap(&mut clock))];
         crate::host::commit_note("states and checkpoints");
         let devices = group.backends.len();
+        let group_parts = group.parts();
         // (HIP builds only: a CUDA build would take the chunked scan too, there unmeasured on short reads)
         let qwen4_rdna = cfg!(feature = "hip") && weights.shape.model == crate::bundle::QWEN4;
         let chunked_scan_from = if qwen4_rdna { QWEN4_CHUNKED_SCAN_READ } else { CHUNKED_SCAN_READ };
@@ -1905,7 +1974,8 @@ impl Model {
             fault_reads_prompt_end: None,
             read_aheads_before: (0, 0),
             cpu_phases_before: [0; 3],
-            kv_capacity: context,
+            kv_capacity: if spill_kv { start } else { context },
+            kv_vram_limit: if !resident && host_capable && !group_parts { kv_vram_limit.unwrap_or(u64::MAX) } else { u64::MAX },
             pinned_now: Default::default(),
             in_place_now: Default::default(),
             memory_watch: Default::default(),
@@ -1955,7 +2025,7 @@ impl Model {
             model.partial = model.group.batch_capacity() == 256 && model.prepare_hybrid_moe(settings.cpu_threads)?;
             // A K/V in VRAM starts small after the placement's gates, which counted it at the whole context: the placement is one that the K/V can
             // grow to fill (the slots, made below, give the VRAM back for it as it grows), and the slots start with what a short conversation leaves them.
-            if growing && !host && model.partial {
+            if growing && !host && model.partial && model.kv_capacity != start {
                 model.kv_capacity = start;
                 model.group.start_kv(start as u64)?;
             }

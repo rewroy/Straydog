@@ -959,7 +959,8 @@ int sd_state_copy(void* handle, void* state, uint64_t offset, uint64_t pitch, ui
 // A decoder layer's K/V grown to `capacity` positions, wherever it is held: in mapped host memory (the planes copied by the CPU, `valid`
 // positions of them) or in VRAM (a new allocation of the device, the planes' first `from` positions copied on the device and the old one
 // released, so the VRAM a growth takes is the new K/V and, for the length of one layer's copy, the old). Its indexer follows at the new pitch.
-int sd_kv_grow(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, void** state, void** index_state) {
+static int kv_grow_layer(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, bool to_host,
+                         void** state, void** index_state) {
     try {
         auto& d = device(handle);
         d.slots.retained_oom=false;
@@ -969,10 +970,12 @@ int sd_kv_grow(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, 
         const size_t from = plan.context, to = size_t(capacity);
         auto host = d.host_states.find(plan.states[0]);
         const bool on_host = host != d.host_states.end();
+        const bool target_host = on_host || to_host;
         auto kv = d.allocations.find(plan.states[0]);
         auto index = d.allocations.find(plan.states[1]);
         const size_t old_pool = from / 4 + 1, pool = to / 4 + 1, history = qsa_history * 128, kv_bytes = to * 4 * d.kv_row;
-        if (kv == d.allocations.end() || index == d.allocations.end() || plan.parts != 1 || to <= from || to > 262144 || valid > from
+        if (kv == d.allocations.end() || index == d.allocations.end() || plan.parts != 1 || to > 262144 || valid > from
+            || (!to_host && to <= from) || (to_host && to < from) || (to_host && on_host && to <= from)
             || (!on_host && kv->second != from * 4 * d.kv_row))
             throw std::runtime_error("invalid Straydog K/V growth");
         check(hipStreamSynchronize(d.stream));
@@ -989,12 +992,12 @@ int sd_kv_grow(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, 
                     if (status!=hipSuccess && failure.empty()) failure=hipGetErrorString(status);
                     return status==hipSuccess;
                 };
-                if (grown && on_host && note(hipHostFree(grown))) {
+                if (grown && target_host && note(hipHostFree(grown))) {
                     auto owned=std::find(d.retained_host_new.begin(),d.retained_host_new.end(),grown);
                     if (owned!=d.retained_host_new.end()) d.retained_host_new.erase(owned);
                     grown=nullptr;
                 }
-                for (void* made : {on_host ? nullptr : grown,grown_index,grown_scratch}) {
+                for (void* made : {target_host ? nullptr : grown,grown_index,grown_scratch}) {
                     auto allocation=made ? d.allocations.find(made) : d.allocations.end();
                     if (allocation==d.allocations.end()) continue;
                     try { retained_tracked_free(d,made,allocation->second+allocation_tail); d.allocations.erase(allocation); }
@@ -1003,8 +1006,8 @@ int sd_kv_grow(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, 
                 if (!failure.empty()) { d.slots.retained_oom=false; throw std::runtime_error(failure); }
                 return;
             }
-            if (grown && on_host) cleanup(hipHostFree(grown));
-            for (void* made : {on_host ? nullptr : grown, grown_index, grown_scratch}) {
+            if (grown && target_host) cleanup(hipHostFree(grown));
+            for (void* made : {target_host ? nullptr : grown, grown_index, grown_scratch}) {
                 const auto allocation = made ? d.allocations.find(made) : d.allocations.end();
                 if (allocation == d.allocations.end()) continue;
                 d.used -= allocation->second + allocation_tail;
@@ -1031,7 +1034,7 @@ int sd_kv_grow(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, 
         };
         // No memory leaves every state as it was: the request fails, the engine stays (see kv_no_memory); the engine may give page locks
         // back and ask again (Model::ensure_kv): a layer grown by an earlier call is left as it is.
-        if (on_host) {
+        if (target_host) {
             if (d.slots.retained_requested) {
                 try { d.retained_host_new.reserve(d.retained_host_new.size()+1); }
                 catch (const std::bad_alloc&) { throw std::runtime_error(kv_no_memory); }
@@ -1044,11 +1047,18 @@ int sd_kv_grow(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, 
             if (d.slots.retained_requested) d.retained_host_new.push_back(grown);
         }
         try {
-            if (on_host) {
+            if (target_host) {
                 std::memset(grown, 0, kv_bytes + allocation_tail);
-                for (size_t plane = 0; plane < 4; ++plane)
-                    std::memcpy(static_cast<kv_t*>(grown) + plane * to * d.kv_row, static_cast<const kv_t*>(host->second) + plane * from * d.kv_row,
-                                valid * d.kv_row);
+                if (on_host) {
+                    for (size_t plane = 0; plane < 4; ++plane)
+                        std::memcpy(static_cast<kv_t*>(grown) + plane * to * d.kv_row, static_cast<const kv_t*>(host->second) + plane * from * d.kv_row,
+                                    valid * d.kv_row);
+                } else if (valid) {
+                    for (size_t plane = 0; plane < 4; ++plane)
+                        check(hipMemcpyAsync(static_cast<kv_t*>(grown) + plane * to * d.kv_row, static_cast<const kv_t*>(plan.states[0]) + plane * from * d.kv_row,
+                                             valid * d.kv_row, hipMemcpyDeviceToHost, d.stream));
+                    check(hipStreamSynchronize(d.stream));
+                }
                 check(hipHostGetDevicePointer(&pointer, grown, 0));
             } else {
                 // Every position the old K/V has, not only the `valid` ones: what a later read finds is then what it would have found in a K/V
@@ -1060,16 +1070,18 @@ int sd_kv_grow(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, 
                                          from * d.kv_row, hipMemcpyDeviceToDevice, d.stream));
                 check(hipStreamSynchronize(d.stream));
             }
-            // The indexer's blocks at their new pitch, then its rolling history: all of it through host memory, in its allocation.
-            std::vector<float> before(old_pool * 128 + history), after(pool * 128 + history, 0.0f);
-            check(hipMemcpy(before.data(), plan.states[1], before.size() * 4, hipMemcpyDeviceToHost));
-            for (size_t column = 0; column < 128; ++column)
-                std::copy_n(before.data() + column * old_pool, std::min(old_pool, valid / 4 + 1), after.data() + column * pool);
-            std::copy_n(before.data() + 128 * old_pool, history, after.data() + 128 * pool);
-            if (index->second < after.size() * 4) grown_index = vram(after.size() * 4);
-            check(hipMemcpy(grown_index ? grown_index : plan.states[1], after.data(), after.size() * 4, hipMemcpyHostToDevice));
-            // The layers' one scratch, once: it holds nothing between uses.
-            if (plan.states[2] && d.allocations.at(plan.states[2]) < 256 * pool * 4) grown_scratch = vram(256 * pool * 4);
+            if (to != from) {
+                // The indexer's blocks at their new pitch, then its rolling history: all of it through host memory, in its allocation.
+                std::vector<float> before(old_pool * 128 + history), after(pool * 128 + history, 0.0f);
+                check(hipMemcpy(before.data(), plan.states[1], before.size() * 4, hipMemcpyDeviceToHost));
+                for (size_t column = 0; column < 128; ++column)
+                    std::copy_n(before.data() + column * old_pool, std::min(old_pool, valid / 4 + 1), after.data() + column * pool);
+                std::copy_n(before.data() + 128 * old_pool, history, after.data() + 128 * pool);
+                if (index->second < after.size() * 4) grown_index = vram(after.size() * 4);
+                check(hipMemcpy(grown_index ? grown_index : plan.states[1], after.data(), after.size() * 4, hipMemcpyHostToDevice));
+                // The layers' one scratch, once: it holds nothing between uses.
+                if (plan.states[2] && d.allocations.at(plan.states[2]) < 256 * pool * 4) grown_scratch = vram(256 * pool * 4);
+            }
         } catch (const std::bad_alloc&) {
             // (the indexer's blocks go through host memory: a few tens of MB a layer; the growth is refused as when the K/V found none)
             discard_new();
@@ -1078,9 +1090,11 @@ int sd_kv_grow(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, 
         // Every captured graph holds the old K/V or the old pitches.
         kv_clear_graphs(d);
         void* old_kv = plan.states[0];
-        if (on_host) {
-            check(hipHostFree(host->second));
-            d.host_states.erase(host); d.allocations.erase(old_kv); d.kv_mirrors.erase(old_kv);
+        if (target_host) {
+            if (on_host) {
+                check(hipHostFree(host->second));
+                d.host_states.erase(host); d.allocations.erase(old_kv); d.kv_mirrors.erase(old_kv);
+            }
             d.host_states.emplace(pointer, grown); d.allocations.emplace(pointer, kv_bytes);
             if (d.slots.retained_requested) {
                 auto owned=std::find(d.retained_host_new.begin(),d.retained_host_new.end(),grown);
@@ -1112,6 +1126,14 @@ int sd_kv_grow(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, 
         *index_state = plan.states[1];
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_kv_grow(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, void** state, void** index_state) {
+    return kv_grow_layer(handle, layer, capacity, valid, false, state, index_state);
+}
+
+int sd_kv_grow_to_host(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, void** state, void** index_state) {
+    return kv_grow_layer(handle, layer, capacity, valid, true, state, index_state);
 }
 
 // The scratch the K/V layers share, as sd_kv_grow left it.

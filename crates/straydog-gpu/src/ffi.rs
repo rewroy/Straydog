@@ -322,6 +322,16 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_kv_grow_to_host(
+        handle: *mut ::std::os::raw::c_void,
+        layer: u64,
+        capacity: u64,
+        valid: u64,
+        state: *mut *mut ::std::os::raw::c_void,
+        index_state: *mut *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_prefill_buffers(
         handle: *mut ::std::os::raw::c_void,
         capacity: u64,

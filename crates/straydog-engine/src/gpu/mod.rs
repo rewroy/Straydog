@@ -1129,6 +1129,84 @@ impl Backend {
         grown
     }
 
+    /// Migrate every layer's K/V from VRAM to mapped host memory at `capacity` positions, preserving `valid` positions, allocate and register
+    /// `@kv:stage` if absent, and rebuild the expert slot pool into the reclaimed VRAM.
+    pub fn migrate_kv_to_host(&mut self, capacity: u64, valid: u64, context: u64) -> Result<()> {
+        crate::host::commit_note("K/V migrate to host");
+        // Release expert slots before migrating K/V out of VRAM so the rebuilt pool reclaims the freed VRAM.
+        // SAFETY: a live handle, between requests.
+        check(unsafe { ffi::sd_expert_slots_release(self.handle) })?;
+        crate::host::commit_note("slots released");
+        let migrated = self.migrate_kv_layers_to_host(capacity, valid);
+        crate::host::commit_note("K/V migrated");
+        let result = match migrated {
+            Ok(()) => self.ensure_kv_stage(context),
+            Err(error) => Err(error),
+        };
+        if kv_cache_retention_requested() {
+            if let Err(error) = &result {
+                // SAFETY: a live handle, whose most recent growth owns the classification flag.
+                let refused = check(unsafe { ffi::sd_expert_slots_retain_oom(self.handle) })? != 0;
+                if !refused && !error.ends_with(crate::model::KV_NO_MEMORY) {
+                    self.slots_absent = self.slot_stage > 0;
+                    return result;
+                }
+            }
+        }
+        self.restore_after_kv_growth()?;
+        result
+    }
+
+    fn ensure_kv_stage(&mut self, context: u64) -> Result<()> {
+        if self.batch_capacity != 256 || self.states.contains_key("@kv:stage") {
+            return Ok(());
+        }
+        let rows = context.min(self.memory()?.1 / 64 / 4096);
+        if rows >= 256 {
+            self.state("@kv:stage", rows * 4, 256, false)?;
+            self.register_kv_stage()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn migrate_kv_layers_to_host(&mut self, capacity: u64, valid: u64) -> Result<()> {
+        let layers: Vec<(String, u64)> = self.states.keys()
+            .filter_map(|key| Some((key.clone(), key.strip_prefix("@qsa:blk.")?.strip_suffix('.')?.parse().ok()?)))
+            .collect();
+        for (key, layer) in layers {
+            // Skip layers already migrated to host memory at `capacity` or larger on an earlier retry.
+            if self.states.get(&key).is_some_and(|entry| entry.rows >= capacity * 4) && !self.cache.contains_key(&key) {
+                continue;
+            }
+            let (mut state, mut index_state) = (std::ptr::null_mut(), std::ptr::null_mut());
+            // SAFETY: a live handle and out-parameters; the layer's states are the native side's.
+            check(unsafe { ffi::sd_kv_grow_to_host(self.handle, layer, capacity, valid, &mut state, &mut index_state) })?;
+            let entry = self.states.get_mut(&key).ok_or("no such Straydog state")?;
+            (entry.pointer, entry.rows) = (state, capacity * 4);
+            // A host K/V is never kept in `self.cache`.
+            self.cache.remove(&key);
+            let index = key.replace("@qsa:", "@indexer:");
+            let rows = (capacity / 4 + 1) * 128 + INDEX_HISTORY;
+            let entry = self.states.get_mut(&index).ok_or("no such Straydog state")?;
+            (entry.pointer, entry.rows) = (index_state, rows);
+            if let Some(cached) = self.cache.get_mut(&index) {
+                (cached.pointer, cached.rows) = (index_state, rows);
+            }
+        }
+        let mut scratch = std::ptr::null_mut();
+        // SAFETY: a live handle and an out-parameter.
+        check(unsafe { ffi::sd_kv_scratch(self.handle, &mut scratch) })?;
+        if !scratch.is_null() {
+            let rows = 256 * (capacity / 4 + 1);
+            let entry = self.states.get_mut("@scratch:qsa").ok_or("no such Straydog state")?;
+            (entry.pointer, entry.rows) = (scratch, rows);
+            if let Some(cached) = self.cache.get_mut("@scratch:qsa") {
+                (cached.pointer, cached.rows) = (scratch, rows);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn restore_after_kv_growth(&mut self) -> Result<()> {
         if self.slot_stage > 0 {
             let cache = if self.long_prefill.is_some() { 0 } else { self.slots_that_fit(self.slot_stage, self.slot_margin, self.slot_size)? };

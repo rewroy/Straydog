@@ -114,6 +114,9 @@ int sd_row_staging_prefetch(void* handle, uint64_t floats);
 // allocation; the new K/V's pointer in `state`. Its plans and captured graphs follow. A device with no room for it answers with an error that
 // ends in "not enough VRAM for the K/V of this sequence", every state as it was (a host K/V's: "not enough host memory for the K/V of this sequence").
 int sd_kv_grow(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, void** state, void** index_state);
+// A decoder layer's K/V moved from VRAM to mapped, page-locked host memory at `capacity` positions (preserving `valid` positions), releasing
+// the old VRAM K/V; its indexer and scratch follow as in `sd_kv_grow`. Refusal on host memory ends in "not enough host memory for the K/V of this sequence".
+int sd_kv_grow_to_host(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, void** state, void** index_state);
 int sd_prefill_buffers(void* handle, uint64_t capacity, uint64_t moe_bytes, uint64_t decoder_bytes, void** moe, void** decoder);
 int sd_kv_scratch(void* handle, void** scratch);
 int sd_host_state_supported(void* handle);

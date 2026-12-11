@@ -1245,6 +1245,10 @@ impl Group {
         self.backends.iter_mut().try_for_each(|backend| backend.grow_kv(capacity, valid))
     }
 
+    pub fn migrate_kv_to_host(&mut self, capacity: u64, valid: u64, context: u64) -> Result<()> {
+        self.backends.iter_mut().try_for_each(|backend| backend.migrate_kv_to_host(capacity, valid, context))
+    }
+
     /// Sum each device's cumulative counters for retained expert-cache growth.
     pub fn kv_cache_retain_stats(&self) -> Result<[u64; 16]> {
         let mut total = [0u64; 16];
