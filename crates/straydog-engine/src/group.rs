@@ -1707,6 +1707,23 @@ impl Group {
         self.refresh_slots(max_swaps).map(drop)
     }
 
+    /// Refill every device's empty expert slots plus at most `extra_evictions` live-resident swaps without waiting for the copies:
+    /// after a layer-order pass that kept most residents, filling the vacant slots without mass upfront eviction avoids starving
+    /// the start of the reply and lets decode's 4-token refresh follow the reply's routing sooner.
+    pub fn refresh_ahead_refill(&mut self, extra_evictions: u64) -> Result<()> {
+        for backend in &mut self.backends {
+            backend.drain_slot_copies()?;
+        }
+        for backend in &mut self.backends {
+            let (slots, held) = backend.slots()?;
+            let budget = slots.saturating_sub(held).saturating_add(extra_evictions);
+            if budget > 0 {
+                backend.refresh_slots(budget)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn enable_assist(&mut self, routes: u32) -> Result<u64> {
         self.backends.iter_mut().map(|backend| backend.enable_assist(routes)).sum()
     }

@@ -248,7 +248,11 @@ struct ResidentMoe {
     std::vector<int32_t> slot_of;
     uint8_t slot_group=0;   // the slots its experts take (expert_slots_carve)
     std::vector<double> usage;
+    std::vector<double> usage_fast, usage_slow;
+    std::vector<double> usage_prompt_base, usage_prompt_ema;
+    double usage_slow_weight=0.0, usage_prompt_tokens=0.0;
     bool usage_decoded=false;   // a decoded token has moved the scores since the start (hybrid_observe_batch)
+    bool usage_in_prompt=false;
     // The decode and verification rows routed to each expert, to one in a slot and not (hybrid_host_experts): the warm-up state's counts.
     std::vector<uint32_t> routed_gpu, routed_host;
     const uint8_t* mapped[3]{};   // device view of page-locked host banks (zero-copy assist)
@@ -1059,7 +1063,13 @@ struct Device {
     hipError_t span_drain_error=hipSuccess;
     // What a speculative pass's rows observe (the layers' route scores and counts, hybrid_tokens), as it was before the pass: put back
     // when the pass is given up (sd_hybrid_usage), so that a pass that never was leaves no trace in what the slots are chosen by.
-    struct UsageMark { std::vector<double> usage; std::vector<uint32_t> routed_gpu, routed_host, host_read; uint32_t host_token=0; };
+    struct UsageMark {
+        std::vector<double> usage, usage_fast, usage_slow;
+        double usage_slow_weight=0.0;
+        bool usage_decoded=false;
+        std::vector<uint32_t> routed_gpu, routed_host, host_read;
+        uint32_t host_token=0;
+    };
     std::unordered_map<ResidentMoe*,UsageMark> usage_marks;
     uint64_t mark_tokens=0, mark_balanced=0; size_t mark_position=SIZE_MAX;
     std::unordered_map<void*,ExchangeArea> exchanges;   // host exchanges by host address (sd_exchange)

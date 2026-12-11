@@ -61,6 +61,11 @@ const PARTIAL_PROMPT_PASSES: usize = 32;
 /// tokens 0.47 -> 0.38 s and 8 tokens 0.20 -> 0.15 s, decode the same. A longer prompt's wait is a small part of its read, and its
 /// routes say more about the reply's.
 const REFRESH_AHEAD_PROMPT: usize = 128;
+/// Live-resident evictions allowed on top of empty-slot refill in the asynchronous post-layer-order refresh, and the cap
+/// for the asynchronous refresh after a short prompt (`<= REFRESH_AHEAD_PROMPT`). Keeping upfront evictions small avoids
+/// unmapping hundreds of warm residents before copies land and avoids locking out decode's 4-token refresh during short replies.
+const REFRESH_AHEAD_REFILL_EVICTIONS: u64 = 32;
+const REFRESH_AHEAD_SHORT_SWAPS: u64 = 64;
 /// The CPU's routes a row in a prompt batch's first pass from which the slots are taken not to hold the prompt's experts, and the rest of
 /// the batch is read as a batch ([`Model::forward`]). A prompt the slots know leaves the CPU a route a row or none.
 const COLD_PROMPT_ROUTES: usize = 8;

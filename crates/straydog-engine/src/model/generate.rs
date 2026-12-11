@@ -1014,12 +1014,12 @@ impl Model {
             // Re-pick cached experts from this prompt's routing before decoding.
             let rebalance = Instant::now();
             if std::mem::take(&mut self.slots_refill_ahead) {
-                // (a long prefill gave the pool back empty: its whole refill is asked for and lands while the reply begins)
-                let (slots, _) = self.group.slots()?;
-                self.group.refresh_ahead(slots.max(1))?;
+                // (a long prefill lent part or all of the pool: refill every vacant slot without mass upfront eviction of kept residents)
+                self.group.refresh_ahead_refill(REFRESH_AHEAD_REFILL_EVICTIONS)?;
             } else if tokens.len() - reused <= REFRESH_AHEAD_PROMPT {
-                // (a short prompt's swaps are asked for and land while the reply begins: the first token does not wait for their copies)
-                self.group.refresh_ahead(2048)?;
+                // (a short prompt's swaps land while the reply begins: fill any vacant slots and cap upfront evictions so the cache
+                // stays warm and decode's 4-token refresh can follow the reply's routing immediately)
+                self.group.refresh_ahead_refill(REFRESH_AHEAD_SHORT_SWAPS)?;
             } else {
                 self.group.rebalance(0)?;
             }

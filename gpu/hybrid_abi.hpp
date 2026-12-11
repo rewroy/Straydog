@@ -615,8 +615,15 @@ int sd_hybrid_seed(void* handle,void* plan,const double* rates,uint64_t experts)
             throw std::runtime_error("invalid hybrid scores");
         for (size_t expert=0;expert<size_t(experts);++expert)
             if (!(rates[expert]>=0)) throw std::runtime_error("invalid hybrid scores");
-        for (size_t expert=0;expert<size_t(experts);++expert)
-            found->second->usage[expert]=rates[expert]/(1-hybrid_token_decay);
+        for (size_t expert=0;expert<size_t(experts);++expert) {
+            const double score=rates[expert]/(1-hybrid_token_decay);
+            found->second->usage[expert]=score;
+            found->second->usage_fast[expert]=score;
+            found->second->usage_slow[expert]=0.0;
+        }
+        found->second->usage_slow_weight=0.0;
+        found->second->usage_in_prompt=false;
+        found->second->usage_prompt_tokens=0.0;
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }

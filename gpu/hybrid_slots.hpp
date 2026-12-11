@@ -132,6 +132,13 @@ void* create_hybrid_moe(Device& d, void* const* pointers, const int* kinds, cons
     for (size_t i = 0; i < 5; ++i) plan->weights.push_back(dense[i]);
     plan->slot_of.assign(experts, -1);
     plan->usage.assign(experts, 0);
+    plan->usage_fast.assign(experts, 0);
+    plan->usage_slow.assign(experts, 0);
+    plan->usage_prompt_base.assign(experts, 0);
+    plan->usage_prompt_ema.assign(experts, 0);
+    plan->usage_slow_weight = 0.0;
+    plan->usage_prompt_tokens = 0.0;
+    plan->usage_in_prompt = false;
     plan->routed_gpu.assign(experts, 0); plan->routed_host.assign(experts, 0);
     std::vector<MoeGroup> groups(experts + 1);
     for (size_t group = 0; group <= experts; ++group)
@@ -854,25 +861,37 @@ void hybrid_point_staged(Device& d, ResidentMoe& plan, const size_t* experts, si
     check(hipGetLastError());
 }
 #endif
-// Routing scores are exponential moving averages over tokens (factor per token),
-// so recent prompt and decode routing decide residency and every layer's scores
-// are comparable: the cache holds the globally highest (layer, expert) scores.
-// A prompt batch counts its head as a uniform average and its last tokens one by
-// one, so the end of the prompt (the request itself) weighs most. Once a token
-// has been decoded it moves the scores as much as hybrid_prompt_tokens decoded
-// tokens would: an agent's follow-up (a file or a tool's output) routes otherwise
-// than the reply that comes after it, and a prompt that replaced the scores
-// evicted the experts the replies use (Qwen4-35B-A3B on an RTX 5070 Ti, 3,584
-// slots for 10,240 experts: replies of 28-290 tokens after a prompt routed
-// 2.6-6.6 ms a token on the CPU, long replies 1.4-1.7). Before that the scores
-// are a warm start's long-run rates, and the first prompt replaces them as before
-// (its reply 65.5/71.6 tok/s, 54.4/66.5 kept at eight tokens).
+// Routing scores blend a short-window EMA (hybrid_fast_decay) with a long-window
+// decode-only EMA (hybrid_slow_decay), both normalized to the reference scale
+// 1 / (1 - hybrid_token_decay) so every layer's scores stay comparable and the
+// hysteresis threshold remains invariant:
+// - The short EMA reacts within a few tokens without letting a single one-off hit
+//   evict warm residents (0.97 vs 0.95).
+// - The slow decode EMA retains session-recurring experts (reasoning, tool calls,
+//   formatting) across long prose replies so turn boundaries do not start cold.
+// - Once a token has been decoded, a whole prompt (even across multiple batches of
+//   a layer-order pass) moves the fast EMA by at most hybrid_prompt_tokens decoded
+//   tokens and never overwrites the slow decode EMA. Before decoding starts, the
+//   first prompt replaces the warm-start scores as before.
 double hybrid_token_decay = 0.95;
+constexpr double hybrid_fast_decay = 0.97;
+constexpr double hybrid_slow_decay = 0.999;
+constexpr double hybrid_slow_weight = 0.40;
 constexpr double hybrid_prompt_tokens = 8;
+static void hybrid_combine_usage(ResidentMoe& plan) {
+    if (!plan.usage_decoded || plan.usage_slow_weight <= 0.0) {
+        plan.usage = plan.usage_fast;
+        return;
+    }
+    const double fast_w = 1.0 - hybrid_slow_weight * plan.usage_slow_weight;
+    for (size_t expert = 0; expert < plan.experts; ++expert)
+        plan.usage[expert] = fast_w * plan.usage_fast[expert] + hybrid_slow_weight * plan.usage_slow[expert];
+}
 void hybrid_observe_batch(ResidentMoe& plan, const unsigned* counts, size_t tokens, const int32_t* tail, size_t tail_tokens, size_t top_k) {
-    const double decay = hybrid_token_decay;
+    const double decay = hybrid_fast_decay;
+    const double step_gain = (1.0 - decay) / (1.0 - hybrid_token_decay);
     std::vector<double> recent(plan.experts, 0.0), tail_counts(plan.experts, 0.0);
-    double weight = 1;
+    double weight = step_gain;
     for (size_t t = tail_tokens; t-- > 0; weight *= decay)
         for (size_t route = 0; route < top_k; ++route) {
             const size_t expert = size_t(tail[t * top_k + route]);
@@ -880,13 +899,35 @@ void hybrid_observe_batch(ResidentMoe& plan, const unsigned* counts, size_t toke
             recent[expert] += weight; tail_counts[expert] += 1;
         }
     const size_t head = tokens - tail_tokens;
-    const double whole = std::pow(decay, double(tokens));
-    const double keep = std::pow(decay, plan.usage_decoded ? std::min(double(tokens), hybrid_prompt_tokens) : double(tokens));
-    // (the batch's weights in proportion, their sum that of the tokens it counts as)
-    const double scale = tokens ? (1 - keep) / (1 - whole) : 0;
     const double head_weight = head ? weight * (1 - std::pow(decay, double(head))) / ((1 - decay) * double(head)) : 0;
-    for (size_t expert = 0; expert < plan.experts; ++expert)
-        plan.usage[expert] = plan.usage[expert] * keep + ((counts[expert] - tail_counts[expert]) * head_weight + recent[expert]) * scale;
+    if (plan.usage_decoded) {
+        if (!plan.usage_in_prompt) {
+            plan.usage_in_prompt = true;
+            plan.usage_prompt_base = plan.usage_fast;
+            plan.usage_prompt_ema.assign(plan.experts, 0.0);
+            plan.usage_prompt_tokens = 0.0;
+        }
+        const double batch_decay = std::pow(decay, double(tokens));
+        for (size_t expert = 0; expert < plan.experts; ++expert) {
+            const double contrib = (counts[expert] - tail_counts[expert]) * head_weight + recent[expert];
+            plan.usage_prompt_ema[expert] = plan.usage_prompt_ema[expert] * batch_decay + contrib;
+        }
+        plan.usage_prompt_tokens += double(tokens);
+        const double total_whole = std::pow(decay, plan.usage_prompt_tokens);
+        const double keep = std::pow(decay, std::min(plan.usage_prompt_tokens, hybrid_prompt_tokens));
+        const double denom = 1.0 - total_whole;
+        const double scale = (plan.usage_prompt_tokens > 0 && denom > 1e-12) ? (1.0 - keep) / denom : 0.0;
+        for (size_t expert = 0; expert < plan.experts; ++expert)
+            plan.usage_fast[expert] = plan.usage_prompt_base[expert] * keep + plan.usage_prompt_ema[expert] * scale;
+    } else {
+        const double whole = std::pow(decay, double(tokens));
+        const double keep = whole;
+        const double denom = 1.0 - whole;
+        const double scale = (tokens && denom > 1e-12) ? (1.0 - keep) / denom : 0.0;
+        for (size_t expert = 0; expert < plan.experts; ++expert)
+            plan.usage_fast[expert] = plan.usage_fast[expert] * keep + ((counts[expert] - tail_counts[expert]) * head_weight + recent[expert]) * scale;
+    }
+    hybrid_combine_usage(plan);
 }
 // (an entry: the counts, then from deferred_tail_offset the last routes, top_k a token; deferred_slots entries, 4 MiB page-locked)
 void observe_deferred(Device& d, bool all) {
@@ -937,9 +978,17 @@ bool defer_observation(Device& d, ResidentMoe& plan, const unsigned* counts, siz
 }
 // (`selected`: a token's top_k routes)
 void hybrid_observe_token(ResidentMoe& plan, const size_t* selected, size_t top_k) {
+    constexpr double fast_step = (1.0 - hybrid_fast_decay) / (1.0 - 0.95);
+    constexpr double slow_step = (1.0 - hybrid_slow_decay) / (1.0 - 0.95);
     plan.usage_decoded = true;
-    for (double& value : plan.usage) value *= hybrid_token_decay;
-    for (size_t route = 0; route < top_k; ++route) plan.usage[selected[route]] += 1;
+    plan.usage_in_prompt = false;
+    plan.usage_prompt_tokens = 0.0;
+    for (double& value : plan.usage_fast) value *= hybrid_fast_decay;
+    for (size_t route = 0; route < top_k; ++route) plan.usage_fast[selected[route]] += fast_step;
+    for (double& value : plan.usage_slow) value *= hybrid_slow_decay;
+    for (size_t route = 0; route < top_k; ++route) plan.usage_slow[selected[route]] += slow_step;
+    plan.usage_slow_weight = plan.usage_slow_weight * hybrid_slow_decay + (1.0 - hybrid_slow_decay);
+    hybrid_combine_usage(plan);
 }
 
 // Swap in higher-scoring experts. Table switches run in stream order through
@@ -1092,6 +1141,12 @@ void restore_expert_slots(Device& d, size_t cache) {
 // and hybrid_settle maps them once loaded. A refresh in flight skips the round.
 void hybrid_rebalance(Device& d, size_t max_swaps, bool wait) {
     observe_deferred(d, true);
+    // A rebalance after prefill completes the prompt's observation window even for single-token
+    // (prefill-only) requests that never call hybrid_observe_token.
+    for (auto& item : d.resident) if (item.second->hybrid) {
+        item.second->usage_in_prompt = false;
+        item.second->usage_prompt_tokens = 0.0;
+    }
     if (!d.slots.base || !hybrid_settle(d, wait)) return;
     struct Entry { ResidentMoe* plan; size_t expert; double score; };
     const auto order = [](const Entry& a, const Entry& b) {
@@ -1142,23 +1197,43 @@ void hybrid_rebalance(Device& d, size_t max_swaps, bool wait) {
     std::sort(candidates.begin(), candidates.end(), order);
     std::unordered_map<ResidentMoe*, std::vector<std::pair<size_t, const uint8_t*>>> released;
     std::vector<size_t> victim(group_count, 0), next_free(group_count, 0);
-    for (const Entry& candidate : candidates) {
+    // Fill empty slots across every size group first so bounded refreshes never leave
+    // vacant slots behind while spending their budget evicting live residents.
+    size_t total_free = 0;
+    for (size_t g = 0; g < group_count; ++g) total_free += free_slots[g].size();
+    const size_t evict_cap = (!wait && max_swaps && total_free)
+        ? (max_swaps > total_free ? max_swaps - total_free : 0)
+        : (max_swaps ? max_swaps : SIZE_MAX);
+    std::vector<uint8_t> taken(candidates.size(), 0);
+    for (size_t ci = 0; ci < candidates.size(); ++ci) {
         if (max_swaps && d.slots.pending.size() == max_swaps) break;
+        const Entry& candidate = candidates[ci];
         const size_t g = candidate.plan->slot_group;
-        size_t slot;
-        if (next_free[g] < free_slots[g].size()) slot = free_slots[g][next_free[g]++];
-        else {
-            // Hysteresis: replace only clearly weaker residents.
-            if (victim[g] == residents[g].size() || candidate.score <= residents[g][victim[g]].score * 1.25 + 0.05) continue;
-            const Entry& old = residents[g][victim[g]++];
-            slot = size_t(old.plan->slot_of[old.expert]);
-            released[old.plan].emplace_back(old.expert, nullptr);
-            old.plan->slot_of[old.expert] = -1;
-            old.plan->weights[old.expert * 3].data = nullptr;
-        }
+        if (next_free[g] >= free_slots[g].size()) continue;
+        const size_t slot = free_slots[g][next_free[g]++];
+        taken[ci] = 1;
         candidate.plan->slot_of[candidate.expert] = -2;   // loading
         d.slots.owner[slot] = {candidate.plan, int32_t(candidate.expert)};
         d.slots.pending.push_back(slot);
+    }
+    size_t evicted = 0;
+    for (size_t ci = 0; ci < candidates.size(); ++ci) {
+        if (max_swaps && d.slots.pending.size() == max_swaps) break;
+        if (evicted >= evict_cap) break;
+        if (taken[ci]) continue;
+        const Entry& candidate = candidates[ci];
+        const size_t g = candidate.plan->slot_group;
+        // Hysteresis: replace only clearly weaker residents.
+        if (victim[g] == residents[g].size() || candidate.score <= residents[g][victim[g]].score * 1.25 + 0.05) continue;
+        const Entry& old = residents[g][victim[g]++];
+        const size_t slot = size_t(old.plan->slot_of[old.expert]);
+        released[old.plan].emplace_back(old.expert, nullptr);
+        old.plan->slot_of[old.expert] = -1;
+        old.plan->weights[old.expert * 3].data = nullptr;
+        candidate.plan->slot_of[candidate.expert] = -2;   // loading
+        d.slots.owner[slot] = {candidate.plan, int32_t(candidate.expert)};
+        d.slots.pending.push_back(slot);
+        ++evicted;
     }
     if (d.slots.pending.empty()) return;
     for (const auto& item : released) hybrid_point_list(d, *item.first, item.second);

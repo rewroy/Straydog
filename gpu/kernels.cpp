@@ -803,14 +803,17 @@ int sd_hybrid_usage(void* handle,uint64_t restore) {
             for (auto& item : d.resident) {
                 ResidentMoe& plan=*item.second;
                 if (!plan.hybrid) continue;
-                d.usage_marks[&plan]={plan.usage,plan.routed_gpu,plan.routed_host,plan.host_read,plan.host_token};
+                d.usage_marks[&plan]={plan.usage,plan.usage_fast,plan.usage_slow,plan.usage_slow_weight,plan.usage_decoded,
+                                      plan.routed_gpu,plan.routed_host,plan.host_read,plan.host_token};
             }
             d.mark_tokens=d.hybrid_tokens; d.mark_balanced=d.hybrid_verify_balanced; d.mark_position=d.hybrid_position;
             return 0;
         }
         for (auto& item : d.usage_marks) {
             ResidentMoe& plan=*item.first;
-            plan.usage=item.second.usage; plan.routed_gpu=item.second.routed_gpu; plan.routed_host=item.second.routed_host;
+            plan.usage=item.second.usage; plan.usage_fast=item.second.usage_fast; plan.usage_slow=item.second.usage_slow;
+            plan.usage_slow_weight=item.second.usage_slow_weight; plan.usage_decoded=item.second.usage_decoded;
+            plan.routed_gpu=item.second.routed_gpu; plan.routed_host=item.second.routed_host;
             plan.host_read=item.second.host_read; plan.host_token=item.second.host_token;
         }
         d.hybrid_tokens=d.mark_tokens; d.hybrid_verify_balanced=d.mark_balanced; d.hybrid_position=d.mark_position;
