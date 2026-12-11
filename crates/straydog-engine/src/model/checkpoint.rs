@@ -880,7 +880,7 @@ impl Model {
     /// (a read of the slots' experts from host memory, whose time is the growth's, the line below says it). A device with no VRAM for the longer
     /// K/V refuses the request ([`KV_NO_VRAM`]) with every state as it was: what had grown stays at its size, and a later request asks again.
     pub(super) fn grow_vram_kv(&mut self, positions: usize, began: Instant) -> Result<()> {
-        let capacity = (positions + 4096).next_power_of_two().min(self.context);
+        let capacity = vram_kv_capacity(self.partial, self.kv_capacity, positions, self.context);
         let slots_before = self.group.slots().map_or(0, |(slots, _)| slots);
         self.group.grow_kv(capacity as u64, self.history.len() as u64)?;
         let (from, seconds) = (self.kv_capacity, began.elapsed().as_secs_f64());
@@ -890,6 +890,46 @@ impl Model {
         self.last_metrics.insert("kv_growth_slots".into(), json!([slots_before, slots_after]));
         eprintln!("Straydog K/V growth: {from} -> {capacity} positions in {seconds:.2} s, {slots_before} -> {slots_after} expert slots");
         Ok(())
+    }
+}
+
+/// The positions a K/V in VRAM grows to for `positions`, from `capacity`, in a context of `context`. A whole model in VRAM doubles (the fewest
+/// growths: its K/V takes from nothing else). A partially resident one takes what it grows by from the expert slots, so it grows by a quarter, or
+/// to what the sequence needs where that is more, in whole multiples of 4096 positions: doubling gave a 62.7K-token conversation 131,072
+/// positions, 1.46 GiB, some 650 slots of an RTX 5070 Ti, where it needed half.
+pub(super) fn vram_kv_capacity(partial: bool, capacity: usize, positions: usize, context: usize) -> usize {
+    if !partial {
+        return (positions + 4096).next_power_of_two().min(context);
+    }
+    let least = (positions + 4096).div_ceil(4096) * 4096;
+    let quarter = (capacity + capacity / 4).div_ceil(4096) * 4096;
+    least.max(quarter).min(context)
+}
+
+#[cfg(test)]
+mod vram_kv_tests {
+    use super::vram_kv_capacity;
+
+    #[test]
+    fn a_partially_resident_kv_grows_by_what_it_needs_or_a_quarter() {
+        // (the 62.7K-token conversation that doubling gave 131,072 positions)
+        assert_eq!(vram_kv_capacity(true, 32_768, 62_700, 262_144), 69_632);
+        assert_eq!(vram_kv_capacity(true, 32_768, 33_000, 262_144), 40_960);
+        assert_eq!(vram_kv_capacity(true, 69_632, 70_000, 262_144), 90_112);
+        assert_eq!(vram_kv_capacity(true, 200_704, 250_000, 262_144), 258_048);
+        assert_eq!(vram_kv_capacity(true, 258_048, 260_000, 262_144), 262_144);
+        // (every size a whole number of 4096 positions, and never short of what is asked)
+        for positions in [1, 4_095, 4_096, 40_001, 131_071] {
+            let grown = vram_kv_capacity(true, 32_768, positions.max(32_769), 262_144);
+            assert_eq!(grown % 4096, 0);
+            assert!(grown >= positions.max(32_769));
+        }
+    }
+
+    #[test]
+    fn a_whole_model_in_vram_still_doubles() {
+        assert_eq!(vram_kv_capacity(false, 32_768, 62_700, 262_144), 131_072);
+        assert_eq!(vram_kv_capacity(false, 131_072, 200_000, 262_144), 262_144);
     }
 }
 
