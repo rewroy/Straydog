@@ -415,8 +415,12 @@ fn layer_prefill_needed(new_tokens: usize, batch: usize, ordinary: usize, banks:
     new_tokens > ordinary.max(batch).max(1)
 }
 
-/// The new tokens from which [`layer_prefill_scarce`] takes layer order.
-const LAYER_PREFILL_SCARCE_TOKENS: usize = 1800;
+/// The new tokens from which [`layer_prefill_scarce`] takes layer order: those from which an ordinary batch of 1,024 rows widens and lets
+/// the expert pool go, where a layer-order pass keeps most of it (sd_expert_slots_lend). On an RTX 5070 Ti at VRAM auto (Qwen4-35B-A3B,
+/// context 262,144, an agent job) follow-ups of 1,079 and 1,324 new tokens took 1.68 and 1.55 s the ordinary way, the replies after them
+/// 116 and 75 tok/s, where layer order read 1,853 and 1,929 in 1.32 and 1.35 s, its replies 172 and 150 tok/s. (1,800 until 12-12, when a
+/// pass let the whole pool go too: at --vram 5.5, 1,603 new 1.98 s in layer order against 1.81-1.87.)
+const LAYER_PREFILL_SCARCE_TOKENS: usize = 1024;
 /// The share of a model's routed experts the slots hold at most for [`layer_prefill_scarce`]: at --vram 8.5 the same replay's follow-ups of
 /// 1,800 new tokens or more took 1.8 s less in layer order with 2,516-2,605 slots for 10,240 experts (Qwen4-35B-A3B on the RTX 5070 Ti). At
 /// VRAM auto there (3,338-3,584 slots, context 262,144) the ordinary path took 2.10-3.01 s for follow-ups of 3,082-3,650 new tokens, where

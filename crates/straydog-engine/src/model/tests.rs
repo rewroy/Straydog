@@ -580,7 +580,9 @@ mod layer_prefill_policy_tests {
         // Qwen4-35B-A3B UD-Q4_K_XL at --vram 5.5: 1,240 slots for 40 layers of 256 experts, layer batches of 2048 rows
         assert!(layer_prefill_scarce(1820,1240,10240,2048,true));
         assert!(layer_prefill_scarce(3735,1240,10240,2048,true));
-        assert!(!layer_prefill_scarce(1603,1240,10240,2048,true));
+        assert!(layer_prefill_scarce(1603,1240,10240,2048,true));
+        assert!(layer_prefill_scarce(1079,3584,10240,2048,true));
+        assert!(!layer_prefill_scarce(1000,3584,10240,2048,true));
         assert!(!layer_prefill_scarce(3735,1240,10240,2048,false));
         // at --vram 8.5, 2,605 slots
         assert!(layer_prefill_scarce(1820,2605,10240,2048,true));
