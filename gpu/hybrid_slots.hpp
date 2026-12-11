@@ -1143,52 +1143,84 @@ void hybrid_rebalance(Device& d, size_t max_swaps, bool wait) {
     std::vector<Copy> copies;
     for (const size_t slot : d.slots.pending)
         copies.push_back({d.slots.owner[slot].first, size_t(d.slots.owner[slot].second), expert_slot_pointer(d,slot)});
-    const bool yield_staged = !wait && d.copier && d.slots.host && copies.size() <= d.slots.chunk && hybrid_yield_swap_enabled();
+    const bool yield_staged = !wait && d.copier && d.slots.host && d.slots.chunk >= 2 && hybrid_yield_swap_enabled();
     auto issue = [&d, copies, yield_staged]() {
-        for (const Copy& copy : copies) prefetch_experts(d, *copy.plan, &copy.expert, 1);
-        for (size_t idx = 0; idx < copies.size(); ++idx) {
-            const Copy& copy = copies[idx];
-            const ResidentMoe& plan = *copy.plan;
-            const bool already_pinned = plan.mapped[0] != nullptr || expert_tiered(plan, copy.expert);
-            if (!yield_staged || already_pinned) {
-                copy_expert(d, plan, copy.expert, copy.base, d.copy_stream);
-                continue;
-            }
-            uint8_t* stage = d.slots.host + idx * d.slots.bytes;
-            size_t offset = 0;
-            bool any_soa = false;
-            constexpr size_t chunk_bytes = 65536;
-            for (size_t role = 0; role < 3; ++role) {
-                const uint8_t* source = expert_host(plan, role, copy.expert);
-                const size_t total = plan.host_bytes[role];
-                any_soa |= slot_soa_layout(d, plan, copy.base, role);
-                for (size_t pos = 0; pos < total; pos += chunk_bytes) {
-                    hybrid_copier_yield_if_cpu_busy(d);
-                    BankReading reading(d);
-                    const size_t step = std::min(chunk_bytes, total - pos);
-                    sd_cpu_stream_copy(stage + offset + pos, source + pos, step);
-                }
-                offset += total;
-            }
-            if (!any_soa) {
-                check(hipMemcpyAsync(copy.base, stage, offset, hipMemcpyHostToDevice, d.copy_stream));
-            } else {
-                size_t role_off = 0;
-                for (size_t role = 0; role < 3; ++role) {
-                    const size_t total = plan.host_bytes[role];
-                    if (slot_soa_layout(d, plan, copy.base, role)) {
-                        uint8_t* scratch = expert_scratch_pointer(d);
-                        check(hipMemcpyAsync(scratch, stage + role_off, total, hipMemcpyHostToDevice, d.copy_stream));
-                        const Matrix& matrix = plan.weights[role];
-                        expert_soa_pack_launch(scratch, copy.base + role_off, matrix.kind, matrix.rows, matrix.cols, d.copy_stream);
-                    } else {
-                        check(hipMemcpyAsync(copy.base + role_off, stage + role_off, total, hipMemcpyHostToDevice, d.copy_stream));
-                    }
-                    role_off += total;
-                }
-            }
+        const size_t half = std::max<size_t>(1, d.slots.chunk / 2);
+        const bool pingpong = yield_staged && copies.size() > d.slots.chunk;
+        hipEvent_t half_done[2] = {nullptr, nullptr};
+        bool armed[2] = {false, false};
+        if (pingpong) {
+            for (int b = 0; b < 2; ++b) check(hipEventCreateWithFlags(&half_done[b], hipEventDisableTiming));
         }
-        check(hipEventRecord(d.swapped, d.copy_stream));
+        try {
+            if (!pingpong) {
+                for (const Copy& copy : copies) prefetch_experts(d, *copy.plan, &copy.expert, 1);
+            }
+            for (size_t idx = 0; idx < copies.size(); ++idx) {
+                const size_t local = pingpong ? (idx % half) : idx;
+                const int buf = pingpong ? int((idx / half) & 1) : 0;
+                if (pingpong && local == 0) {
+                    if (armed[buf]) {
+                        check(hipEventSynchronize(half_done[buf]));
+                        armed[buf] = false;
+                    }
+                    const size_t end = std::min(copies.size(), idx + half);
+                    for (size_t j = idx; j < end; ++j) prefetch_experts(d, *copies[j].plan, &copies[j].expert, 1);
+                }
+                const Copy& copy = copies[idx];
+                const ResidentMoe& plan = *copy.plan;
+                const bool already_pinned = plan.mapped[0] != nullptr || expert_tiered(plan, copy.expert);
+                if (!yield_staged || already_pinned) {
+                    copy_expert(d, plan, copy.expert, copy.base, d.copy_stream);
+                } else {
+                    const size_t slot_idx = pingpong ? (size_t(buf) * half + local) : idx;
+                    uint8_t* stage = d.slots.host + slot_idx * d.slots.bytes;
+                    size_t offset = 0;
+                    bool any_soa = false;
+                    constexpr size_t chunk_bytes = 65536;
+                    for (size_t role = 0; role < 3; ++role) {
+                        const uint8_t* source = expert_host(plan, role, copy.expert);
+                        const size_t total = plan.host_bytes[role];
+                        any_soa |= slot_soa_layout(d, plan, copy.base, role);
+                        for (size_t pos = 0; pos < total; pos += chunk_bytes) {
+                            // Only yield to CPU experts on small steady-state swaps; during bulk refills
+                            // (pingpong), yielding starves slot refilling while empty slots keep the CPU busy.
+                            if (!pingpong) hybrid_copier_yield_if_cpu_busy(d);
+                            BankReading reading(d);
+                            const size_t step = std::min(chunk_bytes, total - pos);
+                            sd_cpu_stream_copy(stage + offset + pos, source + pos, step);
+                        }
+                        offset += total;
+                    }
+                    if (!any_soa) {
+                        check(hipMemcpyAsync(copy.base, stage, offset, hipMemcpyHostToDevice, d.copy_stream));
+                    } else {
+                        size_t role_off = 0;
+                        for (size_t role = 0; role < 3; ++role) {
+                            const size_t total = plan.host_bytes[role];
+                            if (slot_soa_layout(d, plan, copy.base, role)) {
+                                uint8_t* scratch = expert_scratch_pointer(d);
+                                check(hipMemcpyAsync(scratch, stage + role_off, total, hipMemcpyHostToDevice, d.copy_stream));
+                                const Matrix& matrix = plan.weights[role];
+                                expert_soa_pack_launch(scratch, copy.base + role_off, matrix.kind, matrix.rows, matrix.cols, d.copy_stream);
+                            } else {
+                                check(hipMemcpyAsync(copy.base + role_off, stage + role_off, total, hipMemcpyHostToDevice, d.copy_stream));
+                            }
+                            role_off += total;
+                        }
+                    }
+                }
+                if (pingpong && (local + 1 == half || idx + 1 == copies.size())) {
+                    check(hipEventRecord(half_done[buf], d.copy_stream));
+                    armed[buf] = true;
+                }
+            }
+            check(hipEventRecord(d.swapped, d.copy_stream));
+        } catch (...) {
+            for (int b = 0; b < 2; ++b) if (half_done[b]) cleanup(hipEventDestroy(half_done[b]));
+            throw;
+        }
+        for (int b = 0; b < 2; ++b) if (half_done[b]) cleanup(hipEventDestroy(half_done[b]));
     };
     if (wait || !d.copier) issue();
     else d.copier->run(std::move(issue));
