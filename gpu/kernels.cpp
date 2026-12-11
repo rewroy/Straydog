@@ -957,7 +957,11 @@ __global__ void draft_gather_rows(const uint8_t* head, size_t row_bytes, const i
 // A draft's vocabulary (draft_step with the head split, docs/DESIGN.md §8): the head's rows [0, rows) (of the model's hidden width) and
 // those of `count` more tokens (each at least `rows`), after the ones before unless `reset`. Its space (draft_vocabulary_capacity rows) is
 // taken by the first call. rows 0: drafts read the whole head.
+#if defined(__HIPCC__)
 constexpr size_t draft_vocabulary_capacity = 16384;
+#else
+constexpr size_t draft_vocabulary_capacity = 24576;
+#endif
 int sd_draft_vocabulary(void* handle, void* head, int kind, uint64_t vocabulary, uint64_t rows, const int32_t* tokens,
                         uint64_t count, int reset) {
     try {
@@ -976,8 +980,12 @@ int sd_draft_vocabulary(void* handle, void* head, int kind, uint64_t vocabulary,
             if (bytes > budget_available(d)) throw std::runtime_error("the Straydog draft vocabulary exceeds the VRAM budget");
             check(hipMalloc(reinterpret_cast<void**>(&d.draft_extras), draft_vocabulary_capacity * row_bytes));
             check(hipMalloc(reinterpret_cast<void**>(&d.draft_extra_tokens), draft_vocabulary_capacity * 4));
+            check(hipMemset(d.draft_extras, 0, draft_vocabulary_capacity * row_bytes));
+            check(hipMemset(d.draft_extra_tokens, 0xff, draft_vocabulary_capacity * 4));
             d.used += bytes;
             d.draft_extra_capacity = draft_vocabulary_capacity; d.draft_extra_row_bytes = row_bytes;
+        } else if (reset && d.draft_extra_tokens) {
+            check(hipMemsetAsync(d.draft_extra_tokens, 0xff, d.draft_extra_capacity * 4, d.stream));
         }
         if (!count) return 0;
         if (d.draft_extra_count + count > d.draft_extra_capacity) throw std::runtime_error("the Straydog draft vocabulary is full");

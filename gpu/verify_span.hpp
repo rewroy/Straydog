@@ -1167,6 +1167,13 @@ inline void output_head_forget(Device& d, size_t variant) {
 // (An index past the rows read is no row's: the choice of a step whose scores are all NaN, and a top pair that was not filled, stay as they
 // are. Equal scores among the extras fall to the one added first, where the whole head's fall to the lower token, and an extra's score is
 // summed in the lanes its few rows give it: this head's tokens are a draft's guesses, which the verification's whole head decides.)
+__global__ void __launch_bounds__(256) head_mask_unused(float* logits, size_t steps, size_t stride, size_t vocabulary,
+                                                        const int32_t* extra_tokens, size_t extra_read) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < extra_read && extra_tokens[i] < 0) {
+        for (size_t s = 0; s < steps; ++s) logits[s * stride + vocabulary + i] = -INFINITY;
+    }
+}
 __global__ void __launch_bounds__(64) head_extra_tokens(int32_t* chosen, float* ranked, uint32_t steps, uint32_t rows, const int32_t* extra_tokens,
                                                         uint32_t extra_count, unsigned top) {
     const uint32_t row = blockIdx.x;
@@ -1186,7 +1193,17 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
                  unsigned top_count = 0, float* best = nullptr, float* rows_out = nullptr, size_t allocated = 0,
                  bool draft_timing = false, const uint8_t* extras = nullptr, size_t extra_count = 0, const int32_t* extra_tokens = nullptr) {
     constexpr size_t H = M::hidden, S = 4 * M::hidden;
-    const size_t read = vocabulary + extra_count;
+#if !defined(__HIPCC__)
+    // Bucket extra rows to 1024-row steps on CUDA so growing dynamic draft vocabulary tokens does not
+    // invalidate and re-capture the output-head CUDA graph on every new token. Unused trailing slots hold -1
+    // in `extra_tokens` and are masked to -INFINITY before argmax / softmax / top-k.
+    const size_t extra_read = extra_count && d.draft_extra_capacity >= extra_count
+        ? std::min(d.draft_extra_capacity, ((extra_count + 1023) / 1024) * 1024)
+        : extra_count;
+#else
+    const size_t extra_read = extra_count;
+#endif
+    const size_t read = vocabulary + extra_read;
     if (!steps || steps > verify_max || (!input && !source) || !tokens || !vocabulary || steps * read > d.output_capacity ||
         steps * (S + H + 4) + 2 * verify_max * argmax_chunks + 4 * verify_max + head_top_floats > d.input_capacity ||
         top_count > head_top_max || (top_count && !best) || (extra_count && (!extras || !extra_tokens || logits)))
@@ -1209,12 +1226,16 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
     else check(hipMemcpyAsync(rows, source, steps * S * 4, hipMemcpyDeviceToDevice, d.stream));
     float* top = reinterpret_cast<float*>(chosen + verify_max);
     float* ranked = top + 4 * verify_max;
-    const Matrix own[2] = {head, {extras, head.row_bytes, extra_count, H, 0, vocabulary, 0, kinds[3]}};
+    const Matrix own[2] = {head, {extras, head.row_bytes, extra_read, H, 0, vocabulary, 0, kinds[3]}};
     auto launches = [&]() {
         hc_decode<M>(d, hc, false, rows, d.output, mixed, steps, H + 4);
         total_time.begin(); projection_time.begin();
-        gemv(d, own, extra_count ? 2 : 1, mixed, d.output, steps, H + 4, read);
+        gemv(d, own, extra_read ? 2 : 1, mixed, d.output, steps, H + 4, read);
         projection_time.end();
+#if !defined(__HIPCC__)
+        if (extra_read) head_mask_unused<<<unsigned((extra_read + 255) / 256), 256, 0, d.stream>>>(
+            d.output, steps, read, vocabulary, extra_tokens, extra_read);
+#endif
         row_argmax(d, d.output, steps, read, read, partial, chosen);
         if (confidence) {
             row_exp_sum(d, d.output, steps, read, read, chosen, partial, top);
@@ -1222,8 +1243,8 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
         }
         if (top_count) row_top(d, d.output, steps, read, read, top_count, ranked + verify_max * 2 * head_top_max, ranked);
         // (after the probability, which is read at the chosen row: the rows past the head's become their tokens)
-        if (extra_count) head_extra_tokens<<<unsigned(steps), 64, 0, d.stream>>>(chosen, ranked, uint32_t(steps), uint32_t(vocabulary), extra_tokens,
-                                                                                    uint32_t(extra_count), top_count);
+        if (extra_read) head_extra_tokens<<<unsigned(steps), 64, 0, d.stream>>>(chosen, ranked, uint32_t(steps), uint32_t(vocabulary), extra_tokens,
+                                                                                    uint32_t(extra_read), top_count);
         check(hipGetLastError());
     };
     if (timed) launches();   // (the timers' events are this call's own)
@@ -1231,11 +1252,11 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
         // (what the launches hold beside the operands: the rows read, the extra rows, the rows of the pass, the pairs asked for)
         void* dependencies[8] = {pointers[0], pointers[1], pointers[2], pointers[3], const_cast<uint8_t*>(extras), const_cast<int32_t*>(extra_tokens),
                                  d.input, d.output};
-        const size_t variant = steps + 32 * top_count + 32 * 128 * size_t(confidence != nullptr) + output_head_extras_at * extra_count +
+        const size_t variant = steps + 32 * top_count + 32 * 128 * size_t(confidence != nullptr) + output_head_extras_at * extra_read +
                                (vocabulary << 32);
-        if (extra_count && extra_count != d.head_graph_extras) {
+        if (extra_read && extra_read != d.head_graph_extras) {
             output_head_forget(d, variant);
-            d.head_graph_extras = extra_count;
+            d.head_graph_extras = extra_read;
         }
         run_small_graph(d, "output-head", dependencies, 8, variant, launches);
     }

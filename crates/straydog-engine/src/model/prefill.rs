@@ -637,6 +637,33 @@ impl Model {
         Ok(())
     }
 
+    /// Initialize single-GPU CUDA reduced draft vocabulary seeded with Japanese kana/punctuation, all single-character
+    /// kanji, and the lowest-ID (most frequent BPE) multi-character CJK tokens from `tokenizer.json`.
+    /// Falls back cleanly to full-vocabulary drafting if VRAM budget cannot fit the extra buffer.
+    pub(super) fn init_single_cuda_draft_vocabulary(&mut self, head: &Operand, draft_rows: u64) -> Result<()> {
+        let seed = self.weights.resources.get("tokenizer.json")
+            .and_then(|json| crate::text::Text::new(json).ok())
+            .map(|text| select_draft_seed_tokens(&text.token_bytes(), draft_rows, DRAFT_SEED_LIMIT))
+            .unwrap_or_default();
+        match self.group.draft_vocabulary(head, draft_rows, &seed, true) {
+            Ok(true) => {
+                self.group.enable_single_draft_vocab(self.pipeline.frozen_slots())?;
+                self.draft_vocabulary = true;
+                self.draft_extras.clear();
+                self.draft_extras.extend(seed.iter().copied());
+                self.draft_seed = seed;
+                eprintln!("Straydog draft vocabulary: {draft_rows} base + {} seeded extras (cap {DRAFT_EXTRAS})", self.draft_seed.len());
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            Err(error) if error.contains("exceeds the VRAM budget") => {
+                eprintln!("Straydog draft vocabulary skipped ({error}); using full vocabulary");
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// The tokens noted since the last update and whether the vocabulary starts again from the history's (taken: noted no more), or none.
     pub(super) fn draft_vocabulary_pending(&mut self) -> Option<(Vec<u32>, bool)> {
         if self.draft_pending.is_empty() {
@@ -647,11 +674,21 @@ impl Model {
         if reset {
             self.draft_extras.clear();
             self.draft_pending.clear();
-            for &token in self.history.iter().rev() {
-                if u64::from(token) >= rows && (token as usize) < VOCABULARY && self.draft_extras.insert(token) {
+            for &token in &self.draft_seed {
+                if self.draft_extras.insert(token) {
                     self.draft_pending.push(token);
                     if self.draft_pending.len() == DRAFT_EXTRAS {
                         break;
+                    }
+                }
+            }
+            if self.draft_pending.len() < DRAFT_EXTRAS {
+                for &token in self.history.iter().rev() {
+                    if u64::from(token) >= rows && (token as usize) < VOCABULARY && self.draft_extras.insert(token) {
+                        self.draft_pending.push(token);
+                        if self.draft_pending.len() == DRAFT_EXTRAS {
+                            break;
+                        }
                     }
                 }
             }
@@ -2080,5 +2117,91 @@ impl Model {
         Ok(self.images.is_empty() && self.resident && !self.dflash2_active()
            && (self.speculative == 0 || self.group.keeps_mtp_rows()) && devices
            && tokens > self.prefill_batch_size)
+    }
+}
+
+fn is_kana_or_jp_punct(c: char) -> bool {
+    ('\u{3040}'..='\u{30FF}').contains(&c)
+        || ('\u{FF65}'..='\u{FF9F}').contains(&c)
+        || matches!(
+            c,
+            '、' | '。' | '「' | '」' | '『' | '』' | '（' | '）' | '・' | 'ー'
+                | '〜' | '！' | '？' | '：' | '；' | '【' | '】' | '《' | '》'
+                | '〈' | '〉' | '〔' | '〕' | '…' | '‥'
+        )
+}
+
+fn is_cjk_ideograph(c: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&c)
+}
+
+/// Select up to `limit` token IDs at or past `base_rows` for single-GPU CUDA reduced draft vocabulary:
+/// 1. All Japanese kana and punctuation tokens (which sit high in Qwen4's byte-level BPE IDs: ~153K..248K).
+/// 2. All single-character CJK ideograph tokens.
+/// 3. Lowest-ID (most frequent BPE merge) multi-character CJK tokens up to `limit`.
+pub(super) fn select_draft_seed_tokens(token_bytes: &crate::constraint::TokenBytes, base_rows: u64, limit: usize) -> Vec<u32> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let upper = token_bytes.len().min(VOCABULARY);
+    let start = (base_rows as usize).min(upper);
+    let mut kana = Vec::new();
+    let mut single_kanji = Vec::new();
+    let mut multi_kanji = Vec::new();
+    for id in start..upper {
+        let Some(bytes) = token_bytes.text_of(id as u32) else { continue };
+        let Ok(text) = std::str::from_utf8(bytes) else { continue };
+        if text.is_empty() {
+            continue;
+        }
+        if text.chars().any(is_kana_or_jp_punct) {
+            kana.push(id as u32);
+        } else if text.chars().any(is_cjk_ideograph) {
+            if text.chars().count() == 1 {
+                single_kanji.push(id as u32);
+            } else {
+                multi_kanji.push(id as u32);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(limit.min(kana.len() + single_kanji.len() + multi_kanji.len()));
+    for bucket in [&kana, &single_kanji, &multi_kanji] {
+        let take = limit.saturating_sub(out.len());
+        if take == 0 {
+            break;
+        }
+        out.extend_from_slice(&bucket[..bucket.len().min(take)]);
+    }
+    out
+}
+
+#[cfg(test)]
+mod draft_seed_tests {
+    use super::select_draft_seed_tokens;
+
+    #[test]
+    fn seed_tokens_prioritize_kana_then_single_kanji_then_low_id_multi_kanji() {
+        let mut bytes = vec![b"x".to_vec(); 40];
+        let special = vec![false; 40];
+        // Below base_rows (10): must never be included.
+        bytes[3] = "あ".as_bytes().to_vec();
+        bytes[5] = "漢".as_bytes().to_vec();
+        // Multi-char kanji at low IDs (12, 14).
+        bytes[12] = "日本語".as_bytes().to_vec();
+        bytes[14] = "計算".as_bytes().to_vec();
+        // Single-char kanji at mid ID (20).
+        bytes[20] = "字".as_bytes().to_vec();
+        // Kana & JP punctuation at high IDs (30, 35) — as in Qwen4 BPE.
+        bytes[30] = "です".as_bytes().to_vec();
+        bytes[35] = "。".as_bytes().to_vec();
+        // ASCII / invalid UTF-8 above base_rows: ignored.
+        bytes[25] = b"hello".to_vec();
+        bytes[26] = vec![0xff, 0xfe];
+
+        let table = crate::constraint::TokenBytes::new(bytes, special);
+        assert_eq!(select_draft_seed_tokens(&table, 10, 10), vec![30, 35, 20, 12, 14]);
+        // Tight limit keeps all kana + single kanji before multi-char kanji.
+        assert_eq!(select_draft_seed_tokens(&table, 10, 4), vec![30, 35, 20, 12]);
+        assert_eq!(select_draft_seed_tokens(&table, 10, 0), Vec::<u32>::new());
     }
 }

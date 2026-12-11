@@ -22,7 +22,7 @@ pub use tree::{prepare, ProcessTree};
 /// The engine's allowlisted environment variables passed to the isolated worker on both Linux
 /// (bubblewrap) and Windows (AppContainer). Every variable read by the engine (`crates/straydog-engine/src`
 /// and `gpu/`) or the worker must be listed here (enforced by `every_variable_the_engine_reads_reaches_the_worker`).
-pub const ENGINE_VARIABLES: [&str; 72] = [
+pub const ENGINE_VARIABLES: [&str; 73] = [
     // Configuration, numerics & CLI-linked controls
     "STRAYDOG_ENGRAM",
     "STRAYDOG_EXPERT_FLOOR",
@@ -33,6 +33,7 @@ pub const ENGINE_VARIABLES: [&str; 72] = [
     "DS41_DSPARK",
     "DS41_DSPARK_RESIDENT",
     "DS41_DSPARK_WIDTH",
+    "STRAYDOG_DRAFT_VOCAB",
     // Runtime fallback & memory / placement controls
     "STRAYDOG_LOCK_BUDGET",
     "STRAYDOG_PREGATHER",

@@ -96,7 +96,18 @@ const DRAWN_DRAFT_CUT: f32 = 0.3;
 /// rows: a pass 0.6 ms shorter, the same drafts on the served cases. Verification reads the whole head.
 const DRAFT_ROWS: u64 = 100_000;
 /// Tokens past DRAFT_ROWS a draft's vocabulary holds at most (sd_draft_vocabulary's space).
-const DRAFT_EXTRAS: usize = 16384;
+/// CUDA reserves 24,576 extras so single-GPU Qwen4 can keep 16,384 seeded Japanese/CJK rows plus 8,192 dynamic context rows.
+const DRAFT_EXTRAS: usize = if cfg!(feature = "hip") { 16384 } else { 24576 };
+/// Seeded Japanese/CJK extra tokens installed at load for single-GPU CUDA Qwen4 reduced draft vocabulary.
+const DRAFT_SEED_LIMIT: usize = 16384;
+
+/// Whether single-GPU CUDA reduced draft vocabulary is enabled (default on; STRAYDOG_DRAFT_VOCAB=0/off disables it).
+fn single_cuda_draft_vocab_enabled() -> bool {
+    !std::env::var("STRAYDOG_DRAFT_VOCAB").ok().is_some_and(|v| {
+        let s = v.trim();
+        s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false")
+    })
+}
 /// Conversation checkpoints, each a page-locked host copy of the recurrent state (~118 MB):
 /// root (the end of the system prompt), root_before (the root of the system prompt before, see [`ROOT_BEFORE`]), turn (where the reply
 /// to the last user message began), prior (the same for the message before), step (the reply to the last tool result), and the last
@@ -1571,9 +1582,10 @@ pub struct Model {
     head_touch: Option<std::thread::JoinHandle<()>>,
     /// Rows of the last batch the MTP layer's device kept (0: none, see `mtp_prompt_kept`).
     mtp_kept: u64,
-    /// A draft's vocabulary (DRAFT_ROWS) in use; the tokens past DRAFT_ROWS it holds, and those noted but not yet on the device.
+    /// A draft's vocabulary (DRAFT_ROWS) in use; the tokens past DRAFT_ROWS it holds, seeded tokens kept across resets, and those noted but not yet on the device.
     draft_vocabulary: bool,
     draft_extras: HashSet<u32>,
+    draft_seed: Vec<u32>,
     draft_pending: Vec<u32>,
     /// Seconds each step of loading took, in order.
     pub load_seconds: Vec<(&'static str, f64)>,
@@ -1955,6 +1967,7 @@ impl Model {
             mtp_kept: 0,
             draft_vocabulary: false,
             draft_extras: HashSet::new(),
+            draft_seed: Vec::new(),
             draft_pending: Vec::new(),
             load_seconds: Vec::new(),
             profile: std::env::var_os("DS41_PROFILE").map(|_| Profile::new(true)),
@@ -2100,7 +2113,13 @@ impl Model {
             // before the slots take the rest (34 MB: 17 slots of 17855).
             let draft_rows = model.draft_rows();
             if drafting && model.weights.drafter && cfg!(feature = "cuda") {
-                model.draft_vocabulary = model.group.draft_vocabulary(&head, draft_rows, &[], true)?;
+                if model.group.backends.len() == 1 && model.weights.shape.model == crate::bundle::QWEN4 {
+                    if single_cuda_draft_vocab_enabled() {
+                        model.init_single_cuda_draft_vocabulary(&head, draft_rows)?;
+                    }
+                } else {
+                    model.draft_vocabulary = model.group.draft_vocabulary(&head, draft_rows, &[], true)?;
+                }
             } else if dflash2_requested && model.weights.dflash2 {
                 model.draft_vocabulary = model.group.draft_vocabulary_dflash2(&head, draft_rows, &[], true)?;
             }
@@ -2123,7 +2142,13 @@ impl Model {
         }
         let draft_rows = model.draft_rows();
         if drafting && model.resident && model.weights.drafter {
-            model.draft_vocabulary = model.group.draft_vocabulary(&head, draft_rows, &[], true)?;
+            if cfg!(feature = "cuda") && model.group.backends.len() == 1 && model.weights.shape.model == crate::bundle::QWEN4 {
+                if single_cuda_draft_vocab_enabled() {
+                    model.init_single_cuda_draft_vocabulary(&head, draft_rows)?;
+                }
+            } else {
+                model.draft_vocabulary = model.group.draft_vocabulary(&head, draft_rows, &[], true)?;
+            }
         } else if dflash2_requested && model.resident && model.weights.dflash2 {
             model.draft_vocabulary = model.group.draft_vocabulary_dflash2(&head, draft_rows, &[], true)?;
         }
