@@ -312,6 +312,110 @@ __global__ void hybrid_stage(const volatile float* result, float* target, const 
     const bool none = *need == 0;
     for (size_t i = threadIdx.x; i < M::hidden / 4; i += blockDim.x) reinterpret_cast<float4*>(target)[i] = none ? make_float4(0, 0, 0, 0) : __ldcv(source + i);
 }
+// Fused graph-safe wait + uncached PCIe host-result read + residual update (CUDA):
+// replaces hybrid_await + hybrid_stage + hybrid_finish (2-3 launches and a d.cpu_partial VRAM round-trip)
+// with one 512-thread block, issuing all rows' PCIe __ldcv loads upfront when H / 4 == 512 and steps <= 4
+// so multi-row PCIe latency overlaps while preserving bit-exact residual arithmetic, hybrid_clock[0], and timeout semantics.
+template<class M>
+__global__ void __launch_bounds__(512) hybrid_await_finish(
+    volatile uint32_t* counters, const volatile float* result, uint64_t timeout,
+    const volatile int32_t* need, volatile uint32_t* awaited, volatile uint32_t* device_failed,
+    float* hidden, const float* mixed, size_t mixed_stride, const float* gpu,
+    size_t steps, uint64_t* clock) { SD_KERNEL_ACQUIRE;
+    constexpr size_t H = M::hidden, H4 = H / 4;
+    static_assert(H % 4 == 0, "hidden width must be 16-byte aligned");
+    __shared__ uint32_t ready, none;
+    if (threadIdx.x == 0) {
+        ready = *device_failed == 0;
+        const uint32_t expected = *awaited + 1;
+        *awaited = expected;
+        none = *need == 0;
+        if (!none) {
+            const uint64_t start = await_clock();
+            uint32_t spin = 0;
+            while (ready && int32_t(counters[hybrid_published_slot] - expected) < 0) {
+                if ((++spin & 255) == 0 && counters[hybrid_await_failed_slot]) {
+                    ready = 0; break;
+                }
+                if (await_clock() - start > timeout) {
+                    if (int32_t(counters[hybrid_published_slot] - expected) < 0) ready = 0;
+                    else counters[hybrid_await_late_slot] = counters[hybrid_await_late_slot] + 1;
+                    break;
+                }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+                __nanosleep(256);
+#endif
+            }
+            __threadfence_system();
+        }
+        if (!ready) {
+            *device_failed = 1;
+            counters[hybrid_await_failed_slot] = 1;
+            __threadfence_system();
+        }
+        clock[0] = await_clock();
+    }
+    __syncthreads();
+    const bool read_host = ready && !none;
+    if constexpr (H4 == 512) {
+        if (steps <= 4) {
+            const size_t col4 = threadIdx.x, col = col4 * 4;
+            float4 hosts[4];
+            if (read_host) {
+                #pragma unroll
+                for (size_t row = 0; row < 4; ++row) {
+                    if (row < steps) {
+                        const float4* c_row = reinterpret_cast<const float4*>(const_cast<const float*>(result + row * hybrid_row_floats));
+                        hosts[row] = __ldcv(c_row + col4);
+                    }
+                }
+            }
+            for (size_t row = 0; row < steps; ++row) {
+                float* h_row = hidden + row * 4 * H;
+                const float* m_row = mixed + row * mixed_stride;
+                const float* g_row = gpu + row * H;
+                const float4 own = *reinterpret_cast<const float4*>(g_row + col);
+                const float4 host = read_host ? hosts[row] : make_float4(0, 0, 0, 0);
+                const float4 sum = make_float4(own.x + host.x, own.y + host.y, own.z + host.z, own.w + host.w);
+                const float mix0 = m_row[H + 0], mix1 = m_row[H + 1], mix2 = m_row[H + 2], mix3 = m_row[H + 3];
+                float4* at0 = reinterpret_cast<float4*>(h_row + 0 * H + col);
+                float4* at1 = reinterpret_cast<float4*>(h_row + 1 * H + col);
+                float4* at2 = reinterpret_cast<float4*>(h_row + 2 * H + col);
+                float4* at3 = reinterpret_cast<float4*>(h_row + 3 * H + col);
+                float4 v0 = *at0, v1 = *at1, v2 = *at2, v3 = *at3;
+                v0.x += mix0 * sum.x; v0.y += mix0 * sum.y; v0.z += mix0 * sum.z; v0.w += mix0 * sum.w;
+                v1.x += mix1 * sum.x; v1.y += mix1 * sum.y; v1.z += mix1 * sum.z; v1.w += mix1 * sum.w;
+                v2.x += mix2 * sum.x; v2.y += mix2 * sum.y; v2.z += mix2 * sum.z; v2.w += mix2 * sum.w;
+                v3.x += mix3 * sum.x; v3.y += mix3 * sum.y; v3.z += mix3 * sum.z; v3.w += mix3 * sum.w;
+                *at0 = v0; *at1 = v1; *at2 = v2; *at3 = v3;
+            }
+            return;
+        }
+    }
+    for (size_t row = 0; row < steps; ++row) {
+        float* h_row = hidden + row * 4 * H;
+        const float* m_row = mixed + row * mixed_stride;
+        const float* g_row = gpu + row * H;
+        const float4* c_row = reinterpret_cast<const float4*>(const_cast<const float*>(result + row * hybrid_row_floats));
+        const float mix0 = m_row[H + 0], mix1 = m_row[H + 1], mix2 = m_row[H + 2], mix3 = m_row[H + 3];
+        for (size_t col4 = threadIdx.x; col4 < H4; col4 += blockDim.x) {
+            const size_t col = col4 * 4;
+            const float4 own = *reinterpret_cast<const float4*>(g_row + col);
+            const float4 host = read_host ? __ldcv(c_row + col4) : make_float4(0, 0, 0, 0);
+            const float4 sum = make_float4(own.x + host.x, own.y + host.y, own.z + host.z, own.w + host.w);
+            float4* at0 = reinterpret_cast<float4*>(h_row + 0 * H + col);
+            float4* at1 = reinterpret_cast<float4*>(h_row + 1 * H + col);
+            float4* at2 = reinterpret_cast<float4*>(h_row + 2 * H + col);
+            float4* at3 = reinterpret_cast<float4*>(h_row + 3 * H + col);
+            float4 v0 = *at0, v1 = *at1, v2 = *at2, v3 = *at3;
+            v0.x += mix0 * sum.x; v0.y += mix0 * sum.y; v0.z += mix0 * sum.z; v0.w += mix0 * sum.w;
+            v1.x += mix1 * sum.x; v1.y += mix1 * sum.y; v1.z += mix1 * sum.z; v1.w += mix1 * sum.w;
+            v2.x += mix2 * sum.x; v2.y += mix2 * sum.y; v2.z += mix2 * sum.z; v2.w += mix2 * sum.w;
+            v3.x += mix3 * sum.x; v3.y += mix3 * sum.y; v3.z += mix3 * sum.z; v3.w += mix3 * sum.w;
+            *at0 = v0; *at1 = v1; *at2 = v2; *at3 = v3;
+        }
+    }
+}
 #endif
 // (d.cpu_partial: the rows' CPU results, M::hidden apart, then the plan's room after room for Qwen3.8's, the widest)
 inline int32_t* hybrid_plan_room(const Device& d) { return reinterpret_cast<int32_t*>(d.cpu_partial + hybrid_rows * Qwen38::hidden); }

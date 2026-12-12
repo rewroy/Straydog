@@ -1648,6 +1648,12 @@ int sd_cpu_paging(void* handle, const uint8_t* flag) {
     } catch (const std::exception& e) { cpu_error = e.what(); return -1; }
 }
 
+// Nonzero while the host paging observer reports active paging or low available memory.
+int sd_cpu_is_paging(void* handle) {
+    auto* engine = static_cast<Engine*>(handle);
+    return engine && engine->paging && engine->paging->load(std::memory_order_relaxed) != 0 ? 1 : 0;
+}
+
 // Ask for the pages of `count` byte ranges (on Linux on every worker), before a layer's experts read them: with less host memory than
 // the banks some are out, and the rows' faults read them a little at a time, each holding up every thread. Hints only.
 int sd_cpu_read_ahead(void* handle, const uint8_t* const* ranges, const uint64_t* bytes, uint32_t count) {

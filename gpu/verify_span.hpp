@@ -230,25 +230,27 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
     if (begin < M::layers && position != d.hybrid_position) { d.hybrid_position = position; d.hybrid_tokens += steps; }
     hybrid_settle(d, false);
     const bool ahead = hybrid_ahead(d, begin, end);
+    const uint64_t late_before = d.late_waits;
     HybridAwait await(d);
+    UnlockedPrelaunchGuard unlocked(d, end - begin, late_before);
     auto* counters = reinterpret_cast<volatile uint32_t*>(d.exchange_device + hybrid_sequence_slot);
-#if defined(__HIPCC__)
-    const bool stage = false;
-#else
-    const bool stage = ahead;
-#endif
     // The previous layer's CPU result: its exchange is the one of its parity.
     auto finish_previous = [&](size_t previous) {
         const size_t slot = hybrid_slot_of(previous);
-        if (ahead) hybrid_await<M><<<1,256,0,d.stream>>>(counters, d.exchange_device + hybrid_result_at(0, slot), stage ? d.cpu_partial : nullptr, d.await_timeout, hybrid_need(d),
-                                                      HYBRID_AWAITED(d), d.flags + hybrid_await_device_failed);
 #if !defined(__HIPCC__)
-        if (stage && steps > 1)
-            hybrid_stage<M><<<dim3(1,unsigned(steps - 1)),256,0,d.stream>>>(d.exchange_device + hybrid_result_at(1, slot), d.cpu_partial + H, hybrid_need(d));
+        if (ahead) {
+            hybrid_await_finish<M><<<1,512,0,d.stream>>>(counters, d.exchange_device + hybrid_result_at(0, slot), d.await_timeout, hybrid_need(d),
+                                                         HYBRID_AWAITED(d), d.flags + hybrid_await_device_failed,
+                                                         v.hidden, v.mixed, H + 4, v.branch, steps, hybrid_clock(d));
+            dflash2_tap_verify<M>(d, previous, v.hidden, 0, steps);
+            return;
+        }
 #endif
+        if (ahead) hybrid_await<M><<<1,256,0,d.stream>>>(counters, d.exchange_device + hybrid_result_at(0, slot), nullptr, d.await_timeout, hybrid_need(d),
+                                                      HYBRID_AWAITED(d), d.flags + hybrid_await_device_failed);
         hybrid_finish<M><<<dim3(unsigned(H / 256),unsigned(steps)),hybrid_finish_threads,0,d.stream>>>(v.hidden, v.mixed, H + 4, v.branch,
-                                                                   stage ? d.cpu_partial : d.exchange_device + hybrid_result_at(0, slot),
-                                                                   stage ? H : hybrid_row_floats, hybrid_clock(d));
+                                                                   d.exchange_device + hybrid_result_at(0, slot),
+                                                                   hybrid_row_floats, hybrid_clock(d));
         dflash2_tap_verify<M>(d, previous, v.hidden, 0, steps);
     };
     auto launch = [&](size_t layer) {
@@ -300,8 +302,13 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
     // (CUDA: a layer that stages experts copies them on a stream of its own into slots both groups would share)
     for (size_t layer = begin; interleaved && layer < end; ++layer)
         interleaved = !hybrid_staged(d, *d.resident.find(d.decoder.find(layer)->second.moe)->second);
-    // (and only under prelaunch: CUDA's hybrid_await stages into its target, which is d.cpu_partial only then)
-    interleaved = interleaved && ahead;
+    // (and only under prelaunch: keep automatic interleaving off on unlocked Windows banks where
+    // prelaunch was previously off, unless STRAYDOG_INTERLEAVE=1 explicitly asks for it)
+    static const bool explicit_interleave = [] {
+        const char* value = std::getenv("STRAYDOG_INTERLEAVE");
+        return value && std::string(value) == "1";
+    }();
+    interleaved = interleaved && (explicit_interleave ? ahead : hybrid_ahead_locked(d, begin, end));
 #endif
     if (interleaved) {
         const size_t first_rows[2] = {0, (steps + 1) / 2}, group_rows[2] = {(steps + 1) / 2, steps / 2};
@@ -311,17 +318,17 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
         auto finish_unit = [&](size_t u) {
             const size_t g = u % 2;
             const VerifyLayout r = verify_rows<M>(v, first_rows[g]);
-            // (CUDA stages the rows' CPU results into device memory first, as the rows taken together do under prelaunch)
-            hybrid_await<M><<<1,256,0,d.stream>>>(counters, d.exchange_device + hybrid_result_at(0, unit_slot(u)), stage ? d.cpu_partial : nullptr, d.await_timeout,
-                                               hybrid_need(d, g), HYBRID_AWAITED(d), d.flags + hybrid_await_device_failed);
 #if !defined(__HIPCC__)
-            if (stage && group_rows[g] > 1)
-                hybrid_stage<M><<<dim3(1,unsigned(group_rows[g] - 1)),256,0,d.stream>>>(d.exchange_device + hybrid_result_at(1, unit_slot(u)), d.cpu_partial + H,
-                                                                                    hybrid_need(d, g));
-#endif
+            hybrid_await_finish<M><<<1,512,0,d.stream>>>(counters, d.exchange_device + hybrid_result_at(0, unit_slot(u)), d.await_timeout,
+                                                         hybrid_need(d, g), HYBRID_AWAITED(d), d.flags + hybrid_await_device_failed,
+                                                         r.hidden, r.mixed, H + 4, r.branch, group_rows[g], hybrid_clock(d));
+#else
+            hybrid_await<M><<<1,256,0,d.stream>>>(counters, d.exchange_device + hybrid_result_at(0, unit_slot(u)), nullptr, d.await_timeout,
+                                               hybrid_need(d, g), HYBRID_AWAITED(d), d.flags + hybrid_await_device_failed);
             hybrid_finish<M><<<dim3(unsigned(H / 256),unsigned(group_rows[g])),hybrid_finish_threads,0,d.stream>>>(r.hidden, r.mixed, H + 4, r.branch,
-                                                                              stage ? d.cpu_partial : d.exchange_device + hybrid_result_at(0, unit_slot(u)),
-                                                                              stage ? H : hybrid_row_floats, hybrid_clock(d));
+                                                                              d.exchange_device + hybrid_result_at(0, unit_slot(u)),
+                                                                              hybrid_row_floats, hybrid_clock(d));
+#endif
             dflash2_tap_verify<M>(d, begin + u / 2, r.hidden, first_rows[g], group_rows[g]);
         };
         auto launch_unit = [&](size_t u) {
@@ -380,21 +387,24 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
                 rows_result[row] = d.exchange + hybrid_result_at(row, unit_slot(u));
             }
             // (early as a layer, or this unit's CPU routes all in the layer's tier: hybrid_unit_tiered)
-            const bool before = hybrid_early(d, layer) || hybrid_unit_tiered<M>(d, experts, group_rows[g], rows_exported);
+            const bool before = hybrid_early(d, layer, unlocked.early) || hybrid_unit_tiered<M>(d, experts, group_rows[g], rows_exported);
             if (before) queue_next(u);
             hybrid_host_experts_rows<M>(d, experts, group_rows[g], rows_exported, rows_result);
             await.publish();
             const auto finished = std::chrono::steady_clock::now();
-            d.hybrid_wait_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(computed - waited).count());
-            d.hybrid_cpu_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - computed).count());
-            span_unit_took(d, layer, uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(computed - waited).count()),
-                           uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - computed).count()));
+            const uint64_t wait_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(computed - waited).count());
+            const uint64_t cpu_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - computed).count());
+            d.hybrid_wait_ns += wait_ns;
+            d.hybrid_cpu_ns += cpu_ns;
+            unlocked.observe(experts, cpu_ns);
+            span_unit_took(d, layer, wait_ns, cpu_ns);
             if (!before) queue_next(u);
         }
+        unlocked.finish();
     } else {
         if (ahead) launch(begin);
         for (size_t layer = begin; layer < end; ++layer) {
-            bool before = ahead && hybrid_early(d, layer);
+            bool before = ahead && hybrid_early(d, layer, unlocked.early);
             if (!ahead) launch(layer);
             else if (before) launch_after(layer);
             ResidentMoe& experts = *d.resident.find(d.decoder.find(layer)->second.moe)->second;
@@ -420,12 +430,15 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
             }
             if (ahead) await.publish();
             const auto finished = std::chrono::steady_clock::now();
-            d.hybrid_wait_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(computed - waited).count());
-            d.hybrid_cpu_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - computed).count());
-            span_unit_took(d, layer, uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(computed - waited).count()),
-                           uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - computed).count()));
+            const uint64_t wait_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(computed - waited).count());
+            const uint64_t cpu_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - computed).count());
+            d.hybrid_wait_ns += wait_ns;
+            d.hybrid_cpu_ns += cpu_ns;
+            unlocked.observe(experts, cpu_ns);
+            span_unit_took(d, layer, wait_ns, cpu_ns);
             if (ahead && !before) launch_after(layer);
         }
+        unlocked.finish();
         if (!ahead) finish_previous(end - 1);
     }
     d.hybrid_layers += end - begin; d.hybrid_timed_layers += end - begin - 1;

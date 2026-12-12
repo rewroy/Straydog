@@ -1154,6 +1154,8 @@ struct Device {
     uint32_t late_seen=0;
     uint64_t late_waits=0;
     std::chrono::steady_clock::time_point late_told{};
+    bool unlocked_prelaunch_ready=false;   // Windows unlocked banks: prelaunch engaged only after a fast non-paging span
+    uint32_t unlocked_prelaunch_cooldown=0;
     uint64_t hybrid_layers=0, hybrid_timed_layers=0;   // layers decoded hybrid, and of them those with a start on the GPU clock (hybrid_clock)
     uint32_t hybrid_sequence=0;
     size_t hybrid_position=SIZE_MAX;

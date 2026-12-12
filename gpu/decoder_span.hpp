@@ -189,44 +189,108 @@ void register_decoder_layer(Device& d,size_t layer,size_t context,void* const* p
     });
 }
 
+extern "C" int sd_cpu_is_paging(void*);
+
+// Unlocked Windows banks may prelaunch the next layer's graph when the host is not paging and recent unlocked
+// CPU layers finished well below Windows' 1 s await deadline. STRAYDOG_UNLOCKED_PRELAUNCH=0 disables this.
+constexpr uint64_t hybrid_unlocked_cpu_limit_ns = 15000000ull;
+
+inline bool hybrid_unlocked_prelaunch_enabled() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static const bool enabled = [] {
+        const char* p = std::getenv("STRAYDOG_UNLOCKED_PRELAUNCH");
+        return !p || std::string(p) != "0";
+    }();
+    return enabled;
+#endif
+}
+
+struct UnlockedPrelaunchGuard {
+    Device& d;
+    size_t span_layers;
+    bool host_paging;
+    uint64_t late_before;
+    bool early;
+    uint64_t max_cpu_ns = 0;
+
+    UnlockedPrelaunchGuard(Device& device, size_t layers, uint64_t late_waits_before)
+        : d(device), span_layers(layers),
+          host_paging(device.await_watchdog && sd_cpu_is_paging(device.cpu) != 0),
+          late_before(late_waits_before), early(false) {
+        if (!d.await_watchdog) { early = true; return; }
+        if (host_paging) {
+            d.unlocked_prelaunch_ready = false;
+            d.unlocked_prelaunch_cooldown = std::max<uint32_t>(d.unlocked_prelaunch_cooldown, 4u);
+        }
+        if (d.late_waits != late_before) {
+            d.unlocked_prelaunch_ready = false;
+            d.unlocked_prelaunch_cooldown = std::max<uint32_t>(d.unlocked_prelaunch_cooldown, 8u);
+        }
+        early = hybrid_unlocked_prelaunch_enabled() && !host_paging && d.unlocked_prelaunch_ready && d.unlocked_prelaunch_cooldown == 0;
+    }
+
+    void observe(const ResidentMoe& plan, uint64_t cpu_ns) {
+        if (!d.await_watchdog || plan.mapped[0] != nullptr) return;
+        if (cpu_ns > max_cpu_ns) max_cpu_ns = cpu_ns;
+        if (cpu_ns > hybrid_unlocked_cpu_limit_ns) {
+            early = false;
+            d.unlocked_prelaunch_ready = false;
+            d.unlocked_prelaunch_cooldown = std::max<uint32_t>(d.unlocked_prelaunch_cooldown, 8u);
+        }
+    }
+
+    void finish() {
+        if (!d.await_watchdog || span_layers < 4 || host_paging || d.late_waits != late_before || max_cpu_ns > hybrid_unlocked_cpu_limit_ns)
+            return;
+        if (d.unlocked_prelaunch_cooldown > 0) --d.unlocked_prelaunch_cooldown;
+        if (d.unlocked_prelaunch_cooldown == 0) d.unlocked_prelaunch_ready = true;
+    }
+};
+
 // With prelaunch, layer L+1's graph is launched before the host computes layer L's
 // CPU experts and starts by awaiting that result on the GPU, so no launch latency
 // sits between the host's result and the GPU's next layer.
 // Under a kernel run-time limit (Windows display GPUs) an await may last ~1 s at
-// most, so layer L+1 goes ahead of layer L's CPU experts only where those read
-// page-locked banks (they never wait for storage); otherwise it is launched once
-// L's result is published.
-bool hybrid_early(const Device& d,size_t layer) {
-    return !d.await_watchdog || d.resident.find(d.decoder.find(layer)->second.moe)->second->mapped[0]!=nullptr;
+// most, so layer L+1 goes ahead of layer L's CPU experts where those read
+// page-locked banks, or where unlocked banks have proven non-paging and fast
+// (UnlockedPrelaunchGuard); otherwise it is launched once L's result is published.
+bool hybrid_early(const Device& d,size_t layer,bool unlocked_early=false) {
+    return !d.await_watchdog || unlocked_early || d.resident.find(d.decoder.find(layer)->second.moe)->second->mapped[0]!=nullptr;
 }
 // For one unit of a layer that is not early as a whole: whether every route its CPU takes (the rows' exports: a route the CPU runs has the
 // flag 0 and a weight at the floor or over, as hybrid_host_experts_rows takes them) reads an expert of the layer's tier (page-locked
-// copies), so its CPU work waits for no storage either and the next launch may go ahead of it.
+// copies) — or there are no CPU routes at all — so its CPU work waits for no storage either and the next launch may go ahead of it.
 template<class M>
 bool hybrid_unit_tiered(const Device& d,const ResidentMoe& plan,size_t rows,const float* const* exported) {
-    if (plan.tier[0].empty()) return false;
     for (size_t r=0;r<rows;++r) {
         const float* e=exported[r];
         for (size_t route=0;route<M::top_k;++route) {
             if (e[hybrid_export_flags+route]!=0 || e[16+route]<d.route_floor) continue;
+            if (plan.tier[0].empty()) return false;
             const float raw=e[route];
             if (!(raw>=0 && raw<float(plan.experts)) || !expert_tiered(plan,size_t(raw))) return false;
         }
     }
     return true;
 }
-bool hybrid_ahead(const Device& d,size_t begin,size_t end) {
+bool hybrid_ahead_locked(const Device& d,size_t begin,size_t end) {
     bool any_early=false;
     // (a layer with a tier may be early unit by unit: hybrid_unit_tiered)
     for (size_t layer=begin;layer<end;++layer)
         any_early|=hybrid_early(d,layer) || !d.resident.find(d.decoder.find(layer)->second.moe)->second->tier[0].empty();
+    return d.hybrid_prelaunch && any_early;
+}
+bool hybrid_ahead(const Device& d,size_t begin,size_t end) {
+    const bool locked_early=hybrid_ahead_locked(d,begin,end);
 #if defined(__HIPCC__)
     // With high residency, the CPU fits inside the resident GPU work and the
     // extra wait dispatch loses. Use accumulated timings, not a VRAM cutoff:
     // prelaunch when CPU work is at least half the time waiting for exports.
-    return d.hybrid_prelaunch && any_early && d.hybrid_cpu_ns>=d.hybrid_wait_ns/2;
+    return locked_early && d.hybrid_cpu_ns>=d.hybrid_wait_ns/2;
 #else
-    return d.hybrid_prelaunch && any_early;
+    return d.hybrid_prelaunch && (locked_early || hybrid_unlocked_prelaunch_enabled());
 #endif
 }
 
@@ -253,22 +317,24 @@ void hybrid_decode_span(Device& d,size_t begin,size_t end,size_t position,const 
     upload(d,gpu_position,current,sizeof(current));
     if (position!=d.hybrid_position) { d.hybrid_position=position; ++d.hybrid_tokens; }
     hybrid_settle(d,false);
-    auto early=[&](size_t layer) { return hybrid_early(d,layer); };
     const bool ahead=hybrid_ahead(d,begin,end);
+    const uint64_t late_before=d.late_waits;
     HybridAwait await(d);
+    UnlockedPrelaunchGuard unlocked(d,end-begin,late_before);
     auto* counters=reinterpret_cast<volatile uint32_t*>(d.exchange_device+hybrid_sequence_slot);
-#if defined(__HIPCC__)
-    // RDNA4's fine-grained exchange is coherent: finish can consume it after the
-    // wait without a staging kernel's serialized PCIe reads.
-    const bool stage_cpu_result=false;
-#else
-    const bool stage_cpu_result=ahead;
-#endif
     auto finish_previous=[&](size_t previous) {
         const size_t slot=hybrid_slot_of(previous);
-        if (ahead) hybrid_await<M><<<1,256,0,d.stream>>>(counters,d.exchange_device+hybrid_result_at(0,slot),stage_cpu_result ? d.cpu_partial : nullptr,d.await_timeout,hybrid_need(d),
+#if !defined(__HIPCC__)
+        if (ahead) {
+            hybrid_await_finish<M><<<1,512,0,d.stream>>>(counters,d.exchange_device+hybrid_result_at(0,slot),d.await_timeout,hybrid_need(d),
+                                                         HYBRID_AWAITED(d),d.flags+hybrid_await_device_failed,
+                                                         hidden,mixed,0,branch,1,hybrid_clock(d));
+            return;
+        }
+#endif
+        if (ahead) hybrid_await<M><<<1,256,0,d.stream>>>(counters,d.exchange_device+hybrid_result_at(0,slot),nullptr,d.await_timeout,hybrid_need(d),
                                                       HYBRID_AWAITED(d),d.flags+hybrid_await_device_failed);
-        hybrid_finish<M><<<unsigned(H/256),hybrid_finish_threads,0,d.stream>>>(hidden,mixed,0,branch,stage_cpu_result ? d.cpu_partial : d.exchange_device+hybrid_result_at(0,slot),0,hybrid_clock(d));
+        hybrid_finish<M><<<unsigned(H/256),hybrid_finish_threads,0,d.stream>>>(hidden,mixed,0,branch,d.exchange_device+hybrid_result_at(0,slot),0,hybrid_clock(d));
     };
     // One captured graph per layer: the previous layer's residual (adding the CPU
     // result), this layer up to routing, the export to pinned memory and its
@@ -315,7 +381,7 @@ void hybrid_decode_span(Device& d,size_t begin,size_t end,size_t position,const 
     };
     if (ahead) launch(begin);
     for (size_t layer=begin;layer<end;++layer) {
-        bool before=ahead && early(layer);
+        bool before=ahead && hybrid_early(d,layer,unlocked.early);
         if (!ahead) launch(layer);
         else if (before) launch_after(layer);
         auto& experts=*d.resident.find(d.decoder.find(layer)->second.moe)->second;
@@ -332,12 +398,15 @@ void hybrid_decode_span(Device& d,size_t begin,size_t end,size_t position,const 
         hybrid_host_experts<M>(d,experts,exported,d.exchange+hybrid_result_at(0,hybrid_slot_of(layer)));
         if (ahead) await.publish();
         const auto finished=std::chrono::steady_clock::now();
-        d.hybrid_wait_ns+=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(computed-waited).count());
-        d.hybrid_cpu_ns+=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(finished-computed).count());
-        span_unit_took(d,layer,uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(computed-waited).count()),
-                       uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(finished-computed).count()));
+        const uint64_t wait_ns=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(computed-waited).count());
+        const uint64_t cpu_ns=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(finished-computed).count());
+        d.hybrid_wait_ns+=wait_ns;
+        d.hybrid_cpu_ns+=cpu_ns;
+        unlocked.observe(experts,cpu_ns);
+        span_unit_took(d,layer,wait_ns,cpu_ns);
         if (ahead && !before) launch_after(layer);
     }
+    unlocked.finish();
     if (!ahead) finish_previous(end-1);
     d.hybrid_layers+=end-begin; d.hybrid_timed_layers+=end-begin-1;
     check(hipGetLastError());

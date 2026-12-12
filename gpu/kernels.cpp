@@ -485,6 +485,8 @@ void* expert_cache_kv_allocate(Device& d,size_t bytes) {
 int recover_hybrid_wait(void* handle) {
     try {
         auto& d = device(handle);
+        d.unlocked_prelaunch_ready = false;
+        d.unlocked_prelaunch_cooldown = 64;
         // What held the host up in the pass the GPU gave up waiting for (Device::span_call_ns): a call, its CPU experts or an export, against
         // the GPU's wait of ~1 s under a kernel run-time limit. Until this, a timeout said only that it happened (an RTX 4060 PC, five a day).
         {
