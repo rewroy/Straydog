@@ -265,6 +265,9 @@ fn a_vram_kv_grows_and_the_slots_pay_for_it() {
     let retain = std::env::var("STRAYDOG_KV_CACHE_RETAIN").is_ok_and(|value| value == "1");
     let retained_before = if retain { Some(model.kv_cache_retain_stats_for_test().unwrap()) } else { None };
     if observe { memory_records.push(memory_record(&model, "before-allocation-only-growth")); }
+    // (the slots just before the growth: the request before it may place the pool again larger than at the start, an RTX 5070 Ti at 12 GiB
+    // 4,865 -> 4,921 across it)
+    let slots_before_growth = model.slot_counts().0;
     let growth_began = std::time::Instant::now();
     model.ensure_kv_for_test(STARTING_KV + 1).unwrap();
     let growth_seconds = growth_began.elapsed().as_secs_f64();
@@ -285,7 +288,8 @@ fn a_vram_kv_grows_and_the_slots_pay_for_it() {
     // (a partial model's VRAM K/V grows by a quarter or to what is asked, in steps of 4096: 32768 -> 40960; it doubled until 2026-12-11)
     if !whole {
         assert!(model.kv_positions() > STARTING_KV && model.kv_positions() < 2 * STARTING_KV, "{}", model.kv_positions());
-        assert!(model.slot_counts().0 < slots_at_start, "allocation-only growth must take slots");
+        assert!(model.slot_counts().0 < slots_before_growth, "allocation-only growth must take slots: {slots_before_growth} -> {}",
+                model.slot_counts().0);
     } else {
         assert_eq!(model.kv_positions(), start);
     }
@@ -297,7 +301,7 @@ fn a_vram_kv_grows_and_the_slots_pay_for_it() {
     if !whole {
         assert!(model.kv_positions() >= 40000, "{}", model.kv_positions());
         let slots = model.slot_counts().0;
-        assert!(slots < slots_at_start, "the growth took VRAM from the slots: {slots_at_start} -> {slots}");
+        assert!(slots < slots_before_growth, "the growth took VRAM from the slots: {slots_before_growth} -> {slots}");
     }
     // A departure resuming below the growth (a checkpoint's recurrent state), parking the sequence.
     let mut other = text[..32000].to_vec();
@@ -314,7 +318,7 @@ fn a_vram_kv_grows_and_the_slots_pay_for_it() {
     eprintln!("K/V positions after the far and whole requests: {}", model.kv_positions());
     let slots_after = model.slot_counts().0;
     if !whole {
-        assert!(slots_after < slots_at_start, "{slots_at_start} -> {slots_after}");
+        assert!(slots_after < slots_before_growth, "{slots_before_growth} -> {slots_after}");
     }
     drop(model);
     // Past the first capacity one token at a time, in decode.
