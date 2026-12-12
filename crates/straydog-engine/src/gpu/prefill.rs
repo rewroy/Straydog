@@ -5,6 +5,14 @@ use straydog_gpu::ffi;
 use super::*;
 
 impl Backend {
+    /// The bytes the expert slots hold, apart from the staging slots (0 without a pool).
+    pub fn expert_cache_bytes(&self) -> Result<u64> {
+        let mut arena = 0;
+        // SAFETY: a live device and a valid out-parameter; this only reads its current allocation accounting.
+        check(unsafe { ffi::sd_hybrid_cache_bytes(self.handle, &mut arena) })?;
+        Ok(arena)
+    }
+
     /// Predict the ordinary single-device batch after lending the cache, without reallocating or changing a decoder plan.
     pub(crate) fn ordinary_prefill_rows(&self, batch: u64) -> Result<u64> {
         if self.slot_stage == 0 || self.parts != 1 || self.long_prefill.is_some() || batch >= LONG_PREFILL_ROWS {

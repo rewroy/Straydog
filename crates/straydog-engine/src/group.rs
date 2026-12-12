@@ -1754,6 +1754,11 @@ impl Group {
         Ok(total)
     }
 
+    /// The bytes every device's expert slots hold, apart from the staging slots.
+    pub fn expert_cache_bytes(&self) -> Result<u64> {
+        self.backends.iter().map(|backend| backend.expert_cache_bytes()).sum()
+    }
+
     /// The expert slots, and what they hold, in all.
     pub fn slots(&self) -> Result<(u64, u64)> {
         let mut total = (0, 0);

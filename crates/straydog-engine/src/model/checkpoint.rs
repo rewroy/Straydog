@@ -783,7 +783,21 @@ impl Model {
     /// and the K/V should migrate to mapped host memory instead.
     pub(super) fn vram_kv_target(&self, positions: usize) -> Option<usize> {
         vram_kv_target_with(self.partial, self.kv_capacity, positions, self.context, self.weights.drafter,
-                            crate::gpu::KvFormat::selected(), self.kv_vram_limit, self.weights.shape)
+                            crate::gpu::KvFormat::selected(), self.kv_vram_limit.min(self.kv_pool_limit()), self.weights.shape)
+    }
+
+    /// The most VRAM a partly resident K/V takes beside the expert slots: half of what the two share (the K/V's bytes now and the slots'),
+    /// so that a growth leaves the slots at least as much as it takes. A budget's quarter ([`kv_vram_limit_bytes`]) alone let Qwen3.8-Flash-Next
+    /// UD-IQ1_S at --vram 5.5 on an RTX 5070 Ti, whose dense weights leave the K/V and the slots some 1.1 GiB, grow its K/V in VRAM to 69,632
+    /// positions and the slots 598 -> 0, its prompts read 4-5 times slower until the K/V moved to host memory at 90,112. No bound where the
+    /// K/V does not grow in VRAM.
+    fn kv_pool_limit(&self) -> u64 {
+        if !self.partial || self.host_kv || self.kv_vram_limit == u64::MAX {
+            return u64::MAX;
+        }
+        let kv = kv_bytes_for(self.kv_capacity as u64, self.weights.drafter, crate::gpu::KvFormat::selected(), self.weights.shape);
+        let cache = self.group.expert_cache_bytes().unwrap_or(0);
+        ((u128::from(cache) + kv) / 2).min(u128::from(u64::MAX)) as u64
     }
 
     /// `tokens`, with the tokens of the sequence it goes on from wherever both spell the same text. A reply read back is tokenized anew, and a
