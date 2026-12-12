@@ -1098,14 +1098,26 @@ static int kv_grow_layer(void* handle, uint64_t layer, uint64_t capacity, uint64
                 check(hipStreamSynchronize(d.stream));
             }
             if (to != from) {
-                // The indexer's blocks at their new pitch, then its rolling history: all of it through host memory, in its allocation.
-                std::vector<float> before(old_pool * 128 + history), after(pool * 128 + history, 0.0f);
-                check(hipMemcpy(before.data(), plan.states[1], before.size() * 4, hipMemcpyDeviceToHost));
-                for (size_t column = 0; column < 128; ++column)
-                    std::copy_n(before.data() + column * old_pool, std::min(old_pool, valid / 4 + 1), after.data() + column * pool);
-                std::copy_n(before.data() + 128 * old_pool, history, after.data() + 128 * pool);
-                if (index->second < after.size() * 4) grown_index = vram(after.size() * 4);
-                check(hipMemcpy(grown_index ? grown_index : plan.states[1], after.data(), after.size() * 4, hipMemcpyHostToDevice));
+                // The indexer's blocks at their new pitch, then its rolling history, the rest zero. Into a new allocation on the device, as
+                // one strided copy: through host memory it was two pageable copies of the whole indexer and a pass of the CPU over it, a
+                // layer at a time (an RTX 5070 Ti PC, Qwen4-35B-A3B growing 57,344 -> 73,728 positions: 11 layers in 35-81 ms). In its own
+                // allocation, where it already has the room, through host memory as before (the new pitch would overwrite what it reads).
+                const size_t floats = pool * 128 + history, kept = std::min(old_pool, valid / 4 + 1);
+                if (index->second < floats * 4) {
+                    grown_index = vram(floats * 4);
+                    check(hipMemsetAsync(grown_index, 0, floats * 4, d.stream));
+                    if (kept) check(hipMemcpy2DAsync(grown_index, pool * 4, plan.states[1], old_pool * 4, kept * 4, 128, hipMemcpyDeviceToDevice, d.stream));
+                    check(hipMemcpyAsync(static_cast<float*>(grown_index) + 128 * pool, static_cast<const float*>(plan.states[1]) + 128 * old_pool,
+                                         history * 4, hipMemcpyDeviceToDevice, d.stream));
+                    check(hipStreamSynchronize(d.stream));
+                } else {
+                    std::vector<float> before(old_pool * 128 + history), after(floats, 0.0f);
+                    check(hipMemcpy(before.data(), plan.states[1], before.size() * 4, hipMemcpyDeviceToHost));
+                    for (size_t column = 0; column < 128; ++column)
+                        std::copy_n(before.data() + column * old_pool, kept, after.data() + column * pool);
+                    std::copy_n(before.data() + 128 * old_pool, history, after.data() + 128 * pool);
+                    check(hipMemcpy(plan.states[1], after.data(), after.size() * 4, hipMemcpyHostToDevice));
+                }
                 // The layers' one scratch, once: it holds nothing between uses.
                 if (plan.states[2] && d.allocations.at(plan.states[2]) < 256 * pool * 4) grown_scratch = vram(256 * pool * 4);
             }
