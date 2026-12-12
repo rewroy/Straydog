@@ -274,6 +274,10 @@ pub(super) fn kv_max_positions_for_limit(drafting: bool, format: crate::gpu::KvF
     positions / 4096 * 4096
 }
 
+/// The share of what a partly resident K/V and the expert slots hold together past which a K/V that started in VRAM goes to host memory at
+/// the first request: a tenth ([`Model::kv_to_host_if_crowding`]).
+pub(super) const KV_CROWDING_SHARE: u128 = 10;
+
 /// Maximum VRAM bytes a partially resident model may dedicate to K/V before migrating it to mapped host memory.
 /// Controlled by `STRAYDOG_KV_VRAM_SHARE`: unset defaults to `1/4` (`budget / 4`), `0`/`off` disables dynamic
 /// VRAM-start + host spillover (reverts to whole-context `kv_fits_budget` only), and a fraction `a/b` or float
@@ -1679,6 +1683,8 @@ pub struct Model {
     kv_capacity: usize,
     /// Maximum VRAM bytes a partially resident model's K/V may hold before migrating to mapped host memory (`u64::MAX`: never migrate).
     kv_vram_limit: u64,
+    /// The first request decides where a K/V that started in VRAM stays ([`Model::kv_to_host_if_crowding`]).
+    kv_place_pending: bool,
     /// What is page-locked, for the thread that keeps the working set's limit.
     pinned_now: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// The bytes of the banks page-locked in place now (not the layers held as copies, which are the process's own memory): what the working set's
@@ -2041,6 +2047,7 @@ impl Model {
             read_aheads_before: (0, 0),
             cpu_phases_before: [0; 3],
             kv_capacity: if spill_kv { start } else { context },
+            kv_place_pending: spill_kv,
             kv_vram_limit: if !resident && host_capable && !group_parts { kv_vram_limit.unwrap_or(u64::MAX) } else { u64::MAX },
             pinned_now: Default::default(),
             in_place_now: Default::default(),

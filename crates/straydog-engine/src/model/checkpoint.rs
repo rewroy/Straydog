@@ -836,7 +836,32 @@ impl Model {
         Ok(Some((before, self.kv_capacity, began.elapsed().as_secs_f64())))
     }
 
+    /// At a partly resident model's first request: where the K/V it started with in VRAM is more than a tenth of what it shares with the
+    /// expert slots, it moves to host memory, empty, and the slots take its VRAM. There the slots it would cost are worth more than reading
+    /// the K/V in VRAM: Qwen4-35B-A3B at --vram 5.5 on an RTX 5070 Ti (0.37 GiB of K/V beside 1,081 slots, 14%), an agent's four-turn job
+    /// at context 262,144, alternated twice: decode 100.8/99.8 -> 104.0/105.2 tok/s with the K/V in host memory and 1,218 slots, replies of
+    /// 1,000 tokens or more as fast or faster at 15-56K; Qwen3.8-Flash-Next UD-IQ1_S there (24%) the same or faster. Where the K/V is a small
+    /// part of it (that GPU at VRAM auto: 0.37 GiB beside 7.4 GB, 5%) it stays: replies past 30K 154.1 against 140.6 tok/s in host memory.
+    fn kv_to_host_if_crowding(&mut self) -> Result<()> {
+        if !self.partial || self.host_kv || self.kv_vram_limit == u64::MAX {
+            return Ok(());
+        }
+        let kv = kv_bytes_for(self.kv_capacity as u64, self.weights.drafter, crate::gpu::KvFormat::selected(), self.weights.shape);
+        let cache = u128::from(self.group.expert_cache_bytes()?);
+        if kv * KV_CROWDING_SHARE <= kv + cache {
+            return Ok(());
+        }
+        eprintln!("Straydog K/V: {:.2} GiB beside {:.2} GiB of expert slots, more than a tenth of them: the K/V goes to host memory",
+                  kv as f64 / (1u64 << 30) as f64, cache as f64 / (1u64 << 30) as f64);
+        let growing = Instant::now();
+        let cache_before = crate::gpu::kv_cache_retention_requested().then(|| self.group.kv_cache_retain_stats()).transpose()?;
+        self.migrate_vram_kv_to_host(self.kv_capacity, growing, cache_before)
+    }
+
     pub(super) fn ensure_kv(&mut self, positions: usize) -> Result<()> {
+        if std::mem::take(&mut self.kv_place_pending) {
+            self.kv_to_host_if_crowding()?;
+        }
         if positions <= self.kv_capacity {
             return Ok(());
         }
