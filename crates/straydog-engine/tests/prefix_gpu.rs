@@ -69,6 +69,89 @@ fn first_logits(model: &mut Model, prompt: &[u32]) -> Vec<f32> {
     model.logits_capture.take().unwrap().remove(0)
 }
 
+/// What a section of a prefix state is, from its tag: the tokens, the hidden row, a layer's K/V, its indexer's blocks or history on a
+/// device (their tags are hashes of these names: gpu::section_tag), else a device's recurrent state.
+fn section_name(tag: u64) -> String {
+    let named = |name: &str| straydog_engine::gpu::section_tag(name) == tag;
+    for name in ["tokens", "hidden"] {
+        if named(name) { return name.to_string(); }
+    }
+    for device in 0..2 {
+        for layer in 0..64 {
+            for (key, kinds) in [("@qsa:blk.", &["kv"][..]), ("@indexer:blk.", &["pool", "history"][..])] {
+                for kind in kinds {
+                    let name = format!("{device}|{key}{layer}.|{kind}");
+                    if named(&name) { return name; }
+                }
+            }
+        }
+    }
+    format!("{tag:016x} (a device's recurrent state)")
+}
+
+/// The sections where two prefix states of one layout differ: each with how many of its bytes and where the first is.
+fn differing_sections(a: &[u8], b: &[u8]) -> String {
+    let count = u32::from_le_bytes(a[20..24].try_into().unwrap()) as usize;
+    let mut at = 24 + 16 * count;
+    let mut out = Vec::new();
+    for section in 0..count {
+        let tag = u64::from_le_bytes(a[24 + 16 * section..32 + 16 * section].try_into().unwrap());
+        let length = u64::from_le_bytes(a[32 + 16 * section..40 + 16 * section].try_into().unwrap()) as usize;
+        let (x, y) = (&a[at..at + length], &b[at..at + length]);
+        let differ = x.iter().zip(y).filter(|(p, q)| p != q).count();
+        if differ > 0 {
+            let first = x.iter().zip(y).position(|(p, q)| p != q).unwrap();
+            out.push(format!("{}: {differ} of {length} bytes, the first at {first}", section_name(tag)));
+        }
+        at += length;
+    }
+    if out.is_empty() { "none".into() } else { out.join("; ") }
+}
+
+/// The bytes where two prefix states of one layout differ outside the MTP layer's boundary: its K/V's last position (each plane's last row)
+/// and its indexer's last block (each column's last value). A prompt resuming at the root pairs the root's last row with its first token
+/// and computes that position of the MTP layer again (the checkpoint's final hidden row), where a layer-order pass that read on past the root
+/// computed it from the pass's own row: the same sums by another way, a few bytes apart; every other byte is the root's.
+fn outside_the_mtp_boundary(a: &[u8], b: &[u8], tokens: usize, mtp: usize) -> String {
+    let (kv, pool) = (straydog_engine::gpu::section_tag(&format!("0|@qsa:blk.{mtp}.|kv")),
+                      straydog_engine::gpu::section_tag(&format!("0|@indexer:blk.{mtp}.|pool")));
+    let count = u32::from_le_bytes(a[20..24].try_into().unwrap()) as usize;
+    let mut at = 24 + 16 * count;
+    let mut out = Vec::new();
+    for section in 0..count {
+        let tag = u64::from_le_bytes(a[24 + 16 * section..32 + 16 * section].try_into().unwrap());
+        let length = u64::from_le_bytes(a[32 + 16 * section..40 + 16 * section].try_into().unwrap()) as usize;
+        let allowed = |offset: usize| -> bool {
+            if tag == kv {
+                let (plane, row) = (length / 4, length / 4 / tokens);
+                offset % plane >= (tokens - 1) * row
+            } else if tag == pool {
+                let column = length / 4 / 128;
+                (offset / 4) % column == tokens / 4 - 1
+            } else {
+                false
+            }
+        };
+        let outside = a[at..at + length].iter().zip(&b[at..at + length]).enumerate().filter(|(offset, (p, q))| p != q && !allowed(*offset)).count();
+        if outside > 0 { out.push(format!("{}: {outside} bytes", section_name(tag))); }
+        at += length;
+    }
+    if out.is_empty() { "none".into() } else { out.join("; ") }
+}
+
+/// The Kullback-Leibler divergence of `b`'s next-token distribution from `a`'s, and whether their greedy tokens are the same.
+fn divergence(a: &[f32], b: &[f32]) -> (f64, bool) {
+    let log_softmax = |logits: &[f32]| {
+        let most = logits.iter().copied().map(f64::from).fold(f64::NEG_INFINITY, f64::max);
+        let sum: f64 = logits.iter().map(|x| (f64::from(*x) - most).exp()).sum();
+        logits.iter().map(|x| f64::from(*x) - most - sum.ln()).collect::<Vec<_>>()
+    };
+    let (p, q) = (log_softmax(a), log_softmax(b));
+    let kl = p.iter().zip(&q).map(|(lp, lq)| lp.exp() * (lp - lq)).sum();
+    let greedy = |logits: &[f32]| logits.iter().enumerate().fold(0, |best, (i, x)| if *x > logits[best] { i } else { best });
+    (kl, greedy(a) == greedy(b))
+}
+
 fn relative_difference(a: &[f32], b: &[f32]) -> f64 {
     let (mut diff, mut norm) = (0f64, 0f64);
     for (x, y) in a.iter().zip(b) {
@@ -143,7 +226,11 @@ fn handed_over(drafter: Option<&std::ffi::OsStr>, root_dir: &std::ffi::OsStr) {
     first_logits(&mut a, &other);
     let again = a.export_prefix().unwrap().expect("the root is still held");
     assert_eq!(again.bytes.len(), exported.bytes.len());
-    assert!(again.bytes[..] == exported.bytes[..], "the state of the root changed with the sequence that went on from it");
+    // (the root's state is the root's: apart from the MTP layer's boundary position, which every resume computes again, not a byte moves)
+    eprintln!("the root's state again, sections that differ: {}", differing_sections(&exported.bytes, &again.bytes));
+    let mtp = a.weights.shape.mtp_layer();
+    let outside = outside_the_mtp_boundary(&exported.bytes, &again.bytes, root, mtp);
+    assert!(outside == "none", "the state of the root changed with the sequence that went on from it: {outside}");
     drop(a);
 
     // B: a fresh model that is handed the state
@@ -161,6 +248,9 @@ fn handed_over(drafter: Option<&std::ffi::OsStr>, root_dir: &std::ffi::OsStr) {
     assert!(b.parked_coverage().is_none(), "the state is the held sequence now");
     // (and its root is a checkpoint again, as it is after any request that made one)
     let kept = b.export_prefix().unwrap().expect("the root is saved again after a restore");
+    if kept.bytes.len() == exported.bytes.len() {
+        eprintln!("the root B saved again against the one A gave, sections that differ: {}", differing_sections(&exported.bytes, &kept.bytes));
+    }
     assert_eq!((kept.tokens, kept.digest.as_str()), (root, exported.digest.as_str()));
     drop(b);
 
@@ -168,6 +258,7 @@ fn handed_over(drafter: Option<&std::ffi::OsStr>, root_dir: &std::ffi::OsStr) {
     let (mut c, _) = open(root_dir, drafter);
     let whole = first_logits(&mut c, &prompt);
     assert_eq!(c.last_metrics["cached_tokens"], 0);
+    let order = c.last_metrics.get("prefill_order").and_then(|order| order.as_str()).unwrap_or("batch").to_string();
     drop(c);
     let (mut d, _) = open(root_dir, drafter);
     let whole_again = first_logits(&mut d, &prompt);
@@ -175,8 +266,16 @@ fn handed_over(drafter: Option<&std::ffi::OsStr>, root_dir: &std::ffi::OsStr) {
     let noise = relative_difference(&whole, &whole_again);
     let tolerance = (4.0 * noise).max(1e-4);
     let worst = relative_difference(&handed, &whole);
-    eprintln!("two fresh models differ by {noise:.2e}; the one handed the state differs from a fresh one by {worst:.2e}; the tolerance {tolerance:.2e}");
-    assert!(worst <= tolerance, "{worst} against {tolerance}");
+    let (kl, same) = divergence(&whole, &handed);
+    eprintln!("two fresh models differ by {noise:.2e}; the one handed the state differs from a fresh one by {worst:.2e} (KL {kl:.2e}, \
+               the same token {same}, the fresh one read in {order} order); the tolerance {tolerance:.2e}");
+    if order == "layer" {
+        // (a fresh model that reads the root and the turn after it in one layer-order pass sums the turn's rows at that pass's widths, where the
+        // one handed the root reads them the ordinary way: layer_prefill_gpu's bounds for the two orders, the same token and KL at most 0.0035)
+        assert!(same && kl <= 0.0035, "KL {kl} (the same token {same}) between the layer order and the ordinary way");
+    } else {
+        assert!(worst <= tolerance, "{worst} against {tolerance}");
+    }
 }
 
 /// The tokens of another short user turn, after the system block.
