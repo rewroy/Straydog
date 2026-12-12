@@ -45,12 +45,13 @@ fn open_with(root: &std::ffi::OsStr, drafter: Option<&std::ffi::OsStr>, half: bo
     let drafter = drafter.map(PathBuf::from);
     let weights = Weights::open(&PathBuf::from(root), bundle, drafter.as_deref(), straydog_engine::host::host_memory_bytes(), &|_, _, _| {}).unwrap();
     let text = Text::new(weights.resources.get("tokenizer.json").unwrap()).unwrap();
-    // (128K of context: Q8 K/V is over a quarter of this budget, so it stays in host memory and starts at 32K positions)
+    // (128K of context: the K/V starts at 32K positions, in VRAM while it fits its share of this budget (the default) and in host memory
+    // with STRAYDOG_KV_VRAM_SHARE=0; the release tests run it both ways)
     let settings = Settings { context: 131072, state_budget_bytes: 8 << 30, prefill_batch_size: 256, speculative: if drafter.is_some() { 3 } else { 0 },
                               cpu_threads: 0, row_cache_bytes: None };
     let mut model = Model::new(weights, group, &settings, &|_, _, _| {}).unwrap();
     assert!(model.partial, "the model must be partially resident at this budget");
-    assert!(model.host_kv, "its K/V must be in host memory");
+    assert!(model.host_kv || !host_from_start(), "its K/V must be in host memory with STRAYDOG_KV_VRAM_SHARE=0");
     // (the prompt's experts all stream: the fresh models compared begin alike)
     model.prompt_share(false).unwrap();
     (model, text)
@@ -495,4 +496,9 @@ fn a_turns_checkpoint_taken_inside_its_batch_holds_nothing_of_the_rows_after_it_
     let Some(root) = common::model_env("STRAYDOG_MODEL", "the UD-IQ1_S model bundle directory") else { return };
     let Some(drafter) = common::model_env("STRAYDOG_DRAFTER", "the MTP drafter's directory") else { return };
     turn_captured(Some(&drafter), &root);
+}
+
+/// The K/V is the host's from the start only where STRAYDOG_KV_VRAM_SHARE turns the VRAM start off.
+fn host_from_start() -> bool {
+    std::env::var("STRAYDOG_KV_VRAM_SHARE").is_ok_and(|share| matches!(share.trim(), "0" | "off"))
 }

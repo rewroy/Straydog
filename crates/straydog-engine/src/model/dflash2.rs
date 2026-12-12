@@ -238,9 +238,9 @@ impl Model {
     }
 
     /// Record a completed DFlash2 verify pass for the online full-residency width policy.
-    pub(super) fn dflash2_record(&mut self, drafts: usize, accepted: usize, pass_seconds: f64) {
+    pub(super) fn dflash2_record(&mut self, drafts: usize, accepted: usize, pass_seconds: f64, draft_seconds: f64) {
         if self.dflash2_active() && !self.partial {
-            self.dflash2_policy.record(drafts, accepted, pass_seconds);
+            self.dflash2_policy.record_pass(drafts, accepted, pass_seconds, draft_seconds);
         }
     }
 

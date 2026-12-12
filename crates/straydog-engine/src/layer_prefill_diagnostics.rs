@@ -52,7 +52,8 @@ fn open() -> (Model, Vec<u32>) {
     let settings = Settings { context: 262144, state_budget_bytes: 14 << 30, prefill_batch_size: 256,
                               speculative: 3, cpu_threads: 0, row_cache_bytes: None };
     let mut model = Model::new(weights, group, &settings, &|_, _, _| {}).unwrap();
-    assert!(model.partial && model.host_kv && model.speculative > 0);
+    // (the diagnostic follows the host K/V's path, which a partially resident model now takes only past its VRAM share)
+    assert!(model.partial && model.host_kv && model.speculative > 0, "run the diagnostic with STRAYDOG_KV_VRAM_SHARE=0");
     model.prompt_share(false).unwrap();
     let mut tokens = text.encode(&"A printed source lets readers compare the same words, check the evidence, and correct errors in the next edition. ".repeat(140)).unwrap();
     tokens.truncate(1025);

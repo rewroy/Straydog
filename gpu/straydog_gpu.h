@@ -114,6 +114,9 @@ int sd_row_staging_prefetch(void* handle, uint64_t floats);
 // allocation; the new K/V's pointer in `state`. Its plans and captured graphs follow. A device with no room for it answers with an error that
 // ends in "not enough VRAM for the K/V of this sequence", every state as it was (a host K/V's: "not enough host memory for the K/V of this sequence").
 int sd_kv_grow(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, void** state, void** index_state);
+// A decoder layer's K/V moved from VRAM to mapped, page-locked host memory at `capacity` positions (preserving `valid` positions), releasing
+// the old VRAM K/V; its indexer and scratch follow as in `sd_kv_grow`. Refusal on host memory ends in "not enough host memory for the K/V of this sequence".
+int sd_kv_grow_to_host(void* handle, uint64_t layer, uint64_t capacity, uint64_t valid, void** state, void** index_state);
 int sd_prefill_buffers(void* handle, uint64_t capacity, uint64_t moe_bytes, uint64_t decoder_bytes, void** moe, void** decoder);
 int sd_kv_scratch(void* handle, void** scratch);
 int sd_host_state_supported(void* handle);
@@ -126,6 +129,8 @@ int sd_checkpoint_clone(void* handle, void* from, void* to);
 uint64_t sd_capture_done(void* handle);
 /* A layer-order pass's capture: `states` (a layer's recurrent states, its chunk ended at the captured position) into the capture's buffer now. */
 int sd_capture_states_now(void* handle, void* const* states, uint64_t count);
+/* A layer-order pass's capture into a specific checkpoint buffer (layout set by sd_capture_at); returns states copied or negative on error. */
+int sd_capture_states_into(void* handle, void* buffer, void* const* states, uint64_t count);
 int sd_state_copy(void* handle, void* state, uint64_t offset, uint64_t pitch, uint64_t width, uint64_t height,
                   float* host, uint64_t first, int save);
 /* Asynchronous copies: page-locked host memory (sd_host_register, or sd_host_pin where devices
@@ -755,7 +760,19 @@ int sd_expert_slots_accounting(void* handle, uint64_t* out, uint64_t count);
 int sd_expert_slots_retain_prepare(void* handle, const uint64_t* ordered_layers, uint64_t count,
                                    uint64_t capacity, uint64_t margin, int* retained);
 int sd_expert_slots_retain_finish(void* handle, int* retained);
+// A long prompt's layer-order pass borrows `bytes` of a pool held in chunks, the highest-scoring experts kept (*kept); *lent 0 where it
+// cannot (the caller lets the whole pool go). lend_back: the pool at its size again, the slots it gained empty; *back 0 where it found no room.
+int sd_expert_slots_lend(void* handle, uint64_t bytes, uint64_t* kept, int* lent);
+int sd_expert_slots_lend_back(void* handle, int* back);
+// The pool at `cache` slots for a raised budget, its experts kept and the slots it gains empty; *grown below 1 where it cannot, the reason
+// (the caller places the pool again).
+int sd_expert_slots_grow(void* handle, uint64_t cache, int* grown);
+// The pool made smaller where it is for a budget lowered to `budget` (whole chunks, the lowest-scored experts let go); *shrunk below 1 where it
+// cannot, the reason (the caller lets the pool go as before).
+int sd_expert_slots_shrink(void* handle, uint64_t budget, uint64_t margin, int* shrunk);
 int sd_expert_slots_retain_oom(void* handle);
+/* Why a K/V growth last placed the expert pool again, or its chunks stopped being kept (0: kept); the codes are hybrid_abi.hpp's. */
+int sd_expert_slots_retain_why(void* handle, int* why);
 // Cumulative counters: attempts, successes, fallbacks, in-place experts,
 // D2D experts/bytes, new H2D experts/bytes, temporary evictions,
 // temporary H2D experts/bytes, freed bytes, pack launches, chunk allocations,

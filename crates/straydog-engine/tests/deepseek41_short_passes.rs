@@ -60,7 +60,7 @@ fn passes_of_sixteen_rows_in_fp16_are_as_near_f32_as_passes_of_sixty_four() {
         let settings = Settings {
             devices: vec![0, 1], split_mode: SplitMode::Experts, vram_bytes: vec![28 << 30; 2], context: 16384, batch: 2048,
             host_expert_bytes: None, host_memory_bytes: straydog_engine::host::host_memory_bytes(),
-            row_cache_bytes: straydog_engine::rows::DEFAULT_CACHE_BYTES, half_gemm: half,
+            row_cache_bytes: straydog_engine::rows::DEFAULT_CACHE_BYTES, half_gemm: half, drafts: true,
         };
         let mut model = place(&root, common::deepseek41_bundle(), &root.join(".straydog"), &settings, &|_, _, _| {}).unwrap();
         model.prompt_logits = Some(Vec::new());

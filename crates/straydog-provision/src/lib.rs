@@ -153,6 +153,14 @@ pub fn fetch_extras(root: &Path, id: bundle::Id, offline: bool, data_dir: Option
     print_trees(root, id, &data_dir, true, progress)
 }
 
+/// Fetch or build only the vision encoder / projector for an on-demand bundle (DeepSeek-V4.1 or Inkling-2-Mini) and refresh its verity trees.
+pub fn fetch_on_demand_vision(root: &Path, id: bundle::Id, offline: bool, data_dir: Option<&Path>, progress: Progress) -> Result<(), String> {
+    let data_dir = data_dir.map_or_else(|| bundle::default_data_dir(root), Path::to_path_buf);
+    build_vision(root, id, offline, progress).map_err(|error| error.to_string())?;
+    fetch_mmproj(root, id, offline, progress).map_err(|error| error.to_string())?;
+    print_trees(root, id, &data_dir, false, progress)
+}
+
 /// Authenticate every pinned file of the bundle in `root` (a bundle read on demand: by
 /// building its verity trees into `data_dir`, by default `.straydog` in `root`; another: by
 /// hashing, then building the trees missing there).

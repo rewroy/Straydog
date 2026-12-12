@@ -22,7 +22,7 @@ pub use tree::{prepare, ProcessTree};
 /// The engine's allowlisted environment variables passed to the isolated worker on both Linux
 /// (bubblewrap) and Windows (AppContainer). Every variable read by the engine (`crates/straydog-engine/src`
 /// and `gpu/`) or the worker must be listed here (enforced by `every_variable_the_engine_reads_reaches_the_worker`).
-pub const ENGINE_VARIABLES: [&str; 70] = [
+pub const ENGINE_VARIABLES: [&str; 74] = [
     // Configuration, numerics & CLI-linked controls
     "STRAYDOG_ENGRAM",
     "STRAYDOG_EXPERT_FLOOR",
@@ -33,6 +33,7 @@ pub const ENGINE_VARIABLES: [&str; 70] = [
     "DS41_DSPARK",
     "DS41_DSPARK_RESIDENT",
     "DS41_DSPARK_WIDTH",
+    "STRAYDOG_DRAFT_VOCAB",
     // Runtime fallback & memory / placement controls
     "STRAYDOG_LOCK_BUDGET",
     "STRAYDOG_PREGATHER",
@@ -40,6 +41,7 @@ pub const ENGINE_VARIABLES: [&str; 70] = [
     "STRAYDOG_CHECKPOINTS",
     "STRAYDOG_CHECKPOINT_GIB",
     "STRAYDOG_KV_START",
+    "STRAYDOG_KV_VRAM_SHARE",
     "STRAYDOG_KV_CACHE_RETAIN",
     "STRAYDOG_LAYER_PREFILL",
     "STRAYDOG_LAYER_PREFILL_ROWS",
@@ -62,6 +64,7 @@ pub const ENGINE_VARIABLES: [&str; 70] = [
     "STRAYDOG_VISION_GPU",
     "STRAYDOG_ASSIST",
     "STRAYDOG_INTERLEAVE",
+    "STRAYDOG_UNLOCKED_PRELAUNCH",
     "DS41_NO_GRAPHS",
     "DS41_SLOT_WMMA",
     "DS41_PREDICT",
@@ -98,6 +101,7 @@ pub const ENGINE_VARIABLES: [&str; 70] = [
     "STRAYDOG_STATE_DIGEST",
     "STRAYDOG_INDEXER_Q8",
     "STRAYDOG_MOE_ROUTER_FUSED",
+    "STRAYDOG_YIELD_SWAP",
 ];
 
 #[cfg(any(windows, test))]

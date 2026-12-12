@@ -13,9 +13,13 @@ constexpr size_t expert_q8_masks8_at = 0, expert_q8_masks7_at = 2048, expert_q8_
 // After the rows, each row's F32 sum of every 32 of its values (resident_route's, for the K-quants' minimums: resident_expert_pairs_kq8), at
 // expert_q8_sums_words from the rows' start, a row's (cols / 32) floats apart.
 constexpr size_t expert_q8_scratch_cols = Qwen38::hidden;
+// Words per (row, route) quantized intermediate product for K-quant down (ffn <= 512): ffn/4 INT8 words + ffn/32 scales + ffn/32 sums.
+__host__ __device__ constexpr size_t expert_q8_down_route_words(size_t ffn) { return ffn / 4 + ffn / 16; }
 __host__ __device__ constexpr size_t expert_q8_sums_words() { return expert_q8_rows_most * expert_q8_row_words(expert_q8_scratch_cols); }
 __host__ __device__ constexpr size_t expert_q8_scratch_bytes(size_t cols) {
-    return expert_q8_rows_at + expert_q8_rows_most * expert_q8_row_words(cols) * 4 + expert_q8_rows_most * (cols / 32) * 4;
+    const size_t gate_up = expert_q8_rows_most * expert_q8_row_words(cols) * 4 + expert_q8_rows_most * (cols / 32) * 4;
+    const size_t down = expert_q8_rows_most * (Qwen38::top_k + 1) * expert_q8_down_route_words(Qwen4::ffn) * 4;
+    return expert_q8_rows_at + (gate_up > down ? gate_up : down);
 }
 // Whether a pass's routed gate and up take the kernels above: STRAYDOG_EXPERT_Q8=1; 2, with every (row, route) reading its expert itself
 // (the sums a row has are the same either way: the measurement of what the sharing saves, and the check that it changes nothing).

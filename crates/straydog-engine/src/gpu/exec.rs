@@ -209,6 +209,21 @@ impl Backend {
         Ok(output)
     }
 
+    /// One token through layers [begin, end), leaving its row in the workspace with nothing read back;
+    /// `values == None` continues from the row already in the workspace.
+    pub fn decode_span_queue(&mut self, begin: usize, end: usize, values: Option<&[f32]>, position: u64) -> Result<()> {
+        if begin >= end || end > self.shape.mtp_layer() + 1 || position >= self.shape.context as u64
+            || values.is_some_and(|values| values.len() != self.width())
+        {
+            return Err("invalid Straydog decoder span".into());
+        }
+        let input = values.map_or(std::ptr::null(), <[f32]>::as_ptr);
+        // SAFETY: one row in (or workspace in-place), no host output.
+        check(unsafe {
+            ffi::sd_decode_span(self.handle, begin as u64, end as u64, position, input, std::ptr::null_mut())
+        }).map(drop)
+    }
+
     /// Advance resident prefill rows through [begin, end) (at most four layers). `values`
     /// uploads new rows; `None` continues from this GPU's previous span. The last
     /// `output_rows` rows come back.
@@ -652,6 +667,19 @@ impl Backend {
         // SAFETY: `steps` rows of embeddings; the states are this device's; no rows out.
         check(unsafe {
             ffi::sd_ple_front(self.handle, pointers.as_ptr(), kinds.as_ptr(), state.pointer, snapshot.pointer, kept.pointer,
+                              layer as u64, steps as u64, embeddings.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut())
+        })
+        .map(drop)
+    }
+
+    /// Plain-decode PLE over the row [`Backend::decode_span_queue`] left in `layer`'s workspace (no snapshot, no wait).
+    pub fn ple_decode_queue(&mut self, prefix: &str, layer: usize, embeddings: &[f32], operands: &[Operand]) -> Result<()> {
+        let steps = Self::rows(embeddings, self.hidden())?;
+        let state = self.state(&format!("@ple:{prefix}"), 10, self.width() as u64, false)?;
+        let (pointers, kinds) = self.operands(operands)?;
+        // SAFETY: `steps` rows of embeddings; state is this device's; null snapshot/kept skips rollback copies.
+        check(unsafe {
+            ffi::sd_ple_front(self.handle, pointers.as_ptr(), kinds.as_ptr(), state.pointer, std::ptr::null_mut(), std::ptr::null_mut(),
                               layer as u64, steps as u64, embeddings.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut())
         })
         .map(drop)

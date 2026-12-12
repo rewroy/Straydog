@@ -27,6 +27,19 @@ impl Positions {
     pub fn move_history(&mut self, capacity: u64) {
         self.parts.iter_mut().for_each(|parts| Backend::move_history(parts, capacity));
     }
+
+    /// Clone a host-backed positions snapshot (returns `None` if any part owns a VRAM buffer).
+    pub fn clone_host(&self) -> Option<Self> {
+        let mut parts = Vec::with_capacity(self.parts.len());
+        for device in &self.parts {
+            let mut cloned = Vec::with_capacity(device.len());
+            for part in device {
+                cloned.push(part.clone_host()?);
+            }
+            parts.push(cloned);
+        }
+        Some(Self { from: self.from, parts })
+    }
 }
 
 /// The thread that queues the first device's share of a pass beside the caller's queueing of the second's ([`Group::on_both`]), kept from
@@ -672,6 +685,11 @@ impl Group {
         self.backends[owner].decode_span(begin, end, values, position)
     }
 
+    pub fn decode_span_queue(&mut self, begin: usize, end: usize, values: Option<&[f32]>, position: u64) -> Result<()> {
+        let owner = self.owner_of_span(begin, end)?;
+        self.backends[owner].decode_span_queue(begin, end, values, position)
+    }
+
     pub fn verify_span(&mut self, begin: usize, end: usize, values: &[f32], position: u64) -> Result<Vec<f32>> {
         if self.in_parts(begin, end) {
             // (the first queued while the second waits: each one's sums wait for the other's parts)
@@ -949,6 +967,14 @@ impl Group {
     pub fn ple_front_queue(&mut self, prefix: &str, embeddings: &[f32], operands: &[Operand]) -> Result<()> {
         for index in self.ple_devices(prefix) {
             self.backends[index].ple_front_queue(prefix, 0, embeddings, operands)?;
+        }
+        Ok(())
+    }
+
+    /// Plain-decode PLE queued in-place over layer 0's workspace (no snapshot, no wait).
+    pub fn ple_decode_queue(&mut self, prefix: &str, embeddings: &[f32], operands: &[Operand]) -> Result<()> {
+        for index in self.ple_devices(prefix) {
+            self.backends[index].ple_decode_queue(prefix, 0, embeddings, operands)?;
         }
         Ok(())
     }
@@ -1232,6 +1258,10 @@ impl Group {
         self.backends.iter_mut().try_for_each(|backend| backend.grow_kv(capacity, valid))
     }
 
+    pub fn migrate_kv_to_host(&mut self, capacity: u64, valid: u64, context: u64) -> Result<()> {
+        self.backends.iter_mut().try_for_each(|backend| backend.migrate_kv_to_host(capacity, valid, context))
+    }
+
     /// Sum each device's cumulative counters for retained expert-cache growth.
     pub fn kv_cache_retain_stats(&self) -> Result<[u64; 16]> {
         let mut total = [0u64; 16];
@@ -1318,14 +1348,20 @@ impl Group {
     /// A draft's vocabulary on the MTP layer's device when the head is split across the GPUs (see
     /// [`Backend::draft_vocabulary`]); false (nothing done) when it is not.
     pub fn draft_vocabulary(&mut self, head: &Operand, rows: u64, tokens: &[u32], reset: bool) -> Result<bool> {
-        // (Qwen4 alone on one RDNA4 device: its MTP drafts read the head's first rows and the noted tokens' on that device, where they
-        // read all 248,320 rows, 417 MB of Q6_K, 0.67 ms a draft of a 13.3 ms pass on an R9700; the flag is set with the vocabulary)
-        if self.backends.len() == 1 && cfg!(feature = "hip") && self.shape.model == crate::bundle::QWEN4 {
-            if reset && tokens.is_empty() {
-                self.backends[0].pipeline_setup(false, false, true)?;
+        // (Qwen4 alone on one device: its MTP drafts read the head's first rows and the noted/seeded tokens' on that device,
+        // where they otherwise read all 248,320 rows, 417 MB of Q6_K.)
+        if self.backends.len() == 1 && self.shape.model == crate::bundle::QWEN4 {
+            if cfg!(feature = "hip") {
+                if reset && tokens.is_empty() {
+                    self.backends[0].pipeline_setup(false, false, true)?;
+                }
+                self.backends[0].draft_vocabulary(head, rows, tokens, reset)?;
+                return Ok(true);
             }
-            self.backends[0].draft_vocabulary(head, rows, tokens, reset)?;
-            return Ok(true);
+            if cfg!(feature = "cuda") {
+                self.backends[0].draft_vocabulary(head, rows, tokens, reset)?;
+                return Ok(true);
+            }
         }
         if !(self.expert_parallel()? && self.linked) {
             return Ok(false);
@@ -1333,6 +1369,14 @@ impl Group {
         let last = self.backends.len() - 1;
         self.backends[last].draft_vocabulary(head, rows, tokens, reset)?;
         Ok(true)
+    }
+
+    /// Enable single-device reduced draft vocabulary reading while preserving `frozen` slot status.
+    pub fn enable_single_draft_vocab(&mut self, frozen: bool) -> Result<()> {
+        if self.backends.len() == 1 {
+            self.backends[0].pipeline_setup(false, frozen, true)?;
+        }
+        Ok(())
     }
 
     /// Enable or update a draft's reduced vocabulary on the head device (works on both single-GPU
@@ -1663,6 +1707,23 @@ impl Group {
         self.refresh_slots(max_swaps).map(drop)
     }
 
+    /// Refill every device's empty expert slots plus at most `extra_evictions` live-resident swaps without waiting for the copies:
+    /// after a layer-order pass that kept most residents, filling the vacant slots without mass upfront eviction avoids starving
+    /// the start of the reply and lets decode's 4-token refresh follow the reply's routing sooner.
+    pub fn refresh_ahead_refill(&mut self, extra_evictions: u64) -> Result<()> {
+        for backend in &mut self.backends {
+            backend.drain_slot_copies()?;
+        }
+        for backend in &mut self.backends {
+            let (slots, held) = backend.slots()?;
+            let budget = slots.saturating_sub(held).saturating_add(extra_evictions);
+            if budget > 0 {
+                backend.refresh_slots(budget)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn enable_assist(&mut self, routes: u32) -> Result<u64> {
         self.backends.iter_mut().map(|backend| backend.enable_assist(routes)).sum()
     }
@@ -1691,6 +1752,11 @@ impl Group {
             total = (total.0 + pending, total.1 + slots, total.2 + held);
         }
         Ok(total)
+    }
+
+    /// The bytes every device's expert slots hold, apart from the staging slots.
+    pub fn expert_cache_bytes(&self) -> Result<u64> {
+        self.backends.iter().map(|backend| backend.expert_cache_bytes()).sum()
     }
 
     /// The expert slots, and what they hold, in all.
@@ -1842,8 +1908,21 @@ impl Group {
         self.backends.iter_mut().try_for_each(|backend| backend.capture_at(row))
     }
 
-    /// A layer-order pass's capture: `layer`'s recurrent states now ([`Backend::capture_layer_now`]; a layer-order pass runs on one device).
-    pub fn capture_layer_now(&mut self, layer: usize) -> Result<()> { self.backends[0].capture_layer_now(layer) }
+    /// Ensure at least `count` spare capture buffers on the layer-order device ([`Backend::ensure_captures`]).
+    pub fn ensure_captures(&mut self, count: usize) -> bool {
+        self.backends.len() == 1 && self.backends[0].ensure_captures(count)
+    }
+
+    /// A layer-order pass's capture: `layer`'s recurrent states now into spare capture buffer `capture_slot`
+    /// ([`Backend::capture_layer_into`]; a layer-order pass runs on one device).
+    pub fn capture_layer_into(&mut self, capture_slot: usize, layer: usize) -> Result<usize> {
+        self.backends[0].capture_layer_into(capture_slot, layer)
+    }
+
+    /// Number of recurrent states a complete capture copies on the layer-order device.
+    pub fn capture_state_count(&self) -> usize {
+        self.backends[0].capture_state_count()
+    }
 
     /// Whether every device's capture copied every state it was to ([`Backend::capture_complete`]).
     pub fn capture_complete(&self) -> bool {
@@ -1855,9 +1934,9 @@ impl Group {
         self.backends.iter().all(Backend::can_capture)
     }
 
-    /// What the last capture filled becomes checkpoint `slot` on every device ([`Backend::adopt_capture`]).
-    pub fn adopt_capture(&mut self, slot: usize) -> Result<()> {
-        self.backends.iter_mut().try_for_each(|backend| backend.adopt_capture(slot))
+    /// What capture buffer `capture_slot` filled becomes checkpoint `slot` on every device ([`Backend::adopt_capture`]).
+    pub fn adopt_capture(&mut self, capture_slot: usize, slot: usize) -> Result<()> {
+        self.backends.iter_mut().try_for_each(|backend| backend.adopt_capture(capture_slot, slot))
     }
 
     /// Checkpoint `to` holds what checkpoint `from` holds, on every device ([`Backend::clone_checkpoint`]).

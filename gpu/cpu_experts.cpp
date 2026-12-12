@@ -840,6 +840,50 @@ float silu(float x) {
     const float e = std::exp(-std::fabs(x));
     return x * (x >= 0 ? 1.0f / (1.0f + e) : e / (1.0f + e));
 }
+#ifdef SD_X86
+// Vectorized SiLU(g) * u on 16-wide AVX-512F using Cody-Waite range reduction + degree-6 polynomial for exp(-|g|) (< 2 ULP).
+SD_TARGET("avx512f")
+void silu_mul_avx512(const float* g, const float* u, float* out, size_t n) {
+    const __m512 zero = _mm512_setzero_ps();
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 min_z = _mm512_set1_ps(-87.33654475f);
+    const __m512 log2e = _mm512_set1_ps(1.4426950408889634f);
+    const __m512 ln2_hi = _mm512_set1_ps(0.693145751953125f);
+    const __m512 ln2_lo = _mm512_set1_ps(1.428606765330187045e-6f);
+    const __m512 c2 = _mm512_set1_ps(0.5f);
+    const __m512 c3 = _mm512_set1_ps(0.16666667f);
+    const __m512 c4 = _mm512_set1_ps(0.041666668f);
+    const __m512 c5 = _mm512_set1_ps(0.008333334f);
+    const __m512 c6 = _mm512_set1_ps(0.0013888889f);
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m512 x = _mm512_loadu_ps(g + i);
+        const __m512 uv = _mm512_loadu_ps(u + i);
+        const __m512 neg_abs = _mm512_sub_ps(zero, _mm512_abs_ps(x));
+        const __m512 z = _mm512_max_ps(neg_abs, min_z);
+        const __m512 k = _mm512_roundscale_ps(_mm512_mul_ps(z, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m512 r = _mm512_fnmadd_ps(k, ln2_lo, _mm512_fnmadd_ps(k, ln2_hi, z));
+        __m512 p = _mm512_fmadd_ps(r, c6, c5);
+        p = _mm512_fmadd_ps(r, p, c4);
+        p = _mm512_fmadd_ps(r, p, c3);
+        p = _mm512_fmadd_ps(r, p, c2);
+        p = _mm512_fmadd_ps(r, p, one);
+        p = _mm512_fmadd_ps(r, p, one);
+        const __m512 e = _mm512_mask_mov_ps(zero, _mm512_cmp_ps_mask(neg_abs, min_z, _CMP_GT_OQ), _mm512_scalef_ps(p, k));
+        const __m512 num = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(x, zero, _CMP_GE_OQ), e, one);
+        const __m512 s = _mm512_mul_ps(x, _mm512_div_ps(num, _mm512_add_ps(one, e)));
+        _mm512_storeu_ps(out + i, _mm512_mul_ps(s, uv));
+    }
+    for (; i < n; ++i) out[i] = silu(g[i]) * u[i];
+}
+#endif
+inline void silu_mul_slice(int level, const float* g, const float* u, float* out, size_t n) {
+#ifdef SD_X86
+    if (level == 2) { silu_mul_avx512(g, u, out, n); return; }
+#endif
+    (void)level;
+    for (size_t i = 0; i < n; ++i) out[i] = silu(g[i]) * u[i];
+}
 // Round-to-nearest-even FP32 -> FP16 bits (finite inputs).
 uint16_t half_bits(float value) {
     uint32_t x; std::memcpy(&x, &value, 4);
@@ -1250,15 +1294,21 @@ int run_rows(void* handle, const int* kinds, uint32_t rows, const uint32_t* coun
         // in 64-value blocks.
         GateKernel gate_int[2] = {};
         GatePairKernel gate_pair[2] = {};
+        GateMultiKernel gate_triple[2] = {};
+        GateMultiKernel gate_quad[2] = {};
         DownKernel down_int = nullptr;
         DownPairKernel down_pair = nullptr;
         GateKernel down_int_k = nullptr;
         GatePairKernel down_pair_k = nullptr;
+        GateMultiKernel down_triple_k = nullptr;
+        GateMultiKernel down_quad_k = nullptr;
         if (engine->int8) {
             if (hidden % 256 == 0)
                 for (int role = 0; role < 2; ++role) {
                     gate_int[role] = gate_int_kernel(kinds[role], engine->int_level);
                     gate_pair[role] = gate_pair_kernel(kinds[role], engine->int_level);
+                    gate_triple[role] = gate_triple_kernel(kinds[role], engine->int_level);
+                    gate_quad[role] = gate_quad_kernel(kinds[role], engine->int_level);
                 }
             if (inter % 64 == 0) {
                 down_int = down_int_kernel(kinds[2], engine->int_level);
@@ -1267,6 +1317,8 @@ int run_rows(void* handle, const int* kinds, uint32_t rows, const uint32_t* coun
             if (!down_int && inter % 256 == 0) {
                 down_int_k = gate_int_kernel(kinds[2], engine->int_level);
                 down_pair_k = gate_pair_kernel(kinds[2], engine->int_level);
+                down_triple_k = gate_triple_kernel(kinds[2], engine->int_level);
+                down_quad_k = gate_quad_kernel(kinds[2], engine->int_level);
             }
         }
         if (gate_int[0] || gate_int[1]) {
@@ -1308,6 +1360,40 @@ int run_rows(void* handle, const int* kinds, uint32_t rows, const uint32_t* coun
                 for (uint32_t m = first[u]; m < first[u + 1];) {
                     const uint32_t i = route_of[m], r = row_of[i];
                     const Q8K* x_int = gate_int[0] || gate_int[1] ? engine->x_int.data() + r * (hidden / 256) : nullptr;
+                    if (gate_quad[role] && m + 3 < first[u + 1]) {
+                        const uint32_t i1 = route_of[m + 1], i2 = route_of[m + 2], i3 = route_of[m + 3];
+                        const Q8K* qx[4] = {
+                            x_int,
+                            engine->x_int.data() + row_of[i1] * (hidden / 256),
+                            engine->x_int.data() + row_of[i2] * (hidden / 256),
+                            engine->x_int.data() + row_of[i3] * (hidden / 256),
+                        };
+                        float* dst[4] = {
+                            gate_up + i * 2 * inter + local,
+                            gate_up + i1 * 2 * inter + local,
+                            gate_up + i2 * 2 * inter + local,
+                            gate_up + i3 * 2 * inter + local,
+                        };
+                        gate_quad[role](bank, bytes[role], end - row, qx, hidden / 256, dst);
+                        m += 4;
+                        continue;
+                    }
+                    if (gate_triple[role] && m + 2 < first[u + 1]) {
+                        const uint32_t i1 = route_of[m + 1], i2 = route_of[m + 2];
+                        const Q8K* qx[3] = {
+                            x_int,
+                            engine->x_int.data() + row_of[i1] * (hidden / 256),
+                            engine->x_int.data() + row_of[i2] * (hidden / 256),
+                        };
+                        float* dst[3] = {
+                            gate_up + i * 2 * inter + local,
+                            gate_up + i1 * 2 * inter + local,
+                            gate_up + i2 * 2 * inter + local,
+                        };
+                        gate_triple[role](bank, bytes[role], end - row, qx, hidden / 256, dst);
+                        m += 3;
+                        continue;
+                    }
                     if (gate_pair[role] && m + 1 < first[u + 1]) {
                         const uint32_t next = route_of[m + 1];
                         gate_pair[role](bank, bytes[role], end - row, x_int, engine->x_int.data() + row_of[next] * (hidden / 256), hidden / 256,
@@ -1349,14 +1435,18 @@ int run_rows(void* handle, const int* kinds, uint32_t rows, const uint32_t* coun
             engine->products_int_k.resize(count * (inter / 256));
             Q8K* quantized = engine->products_int_k.data();
             const QuantizeK quantize = quantize_k(engine->int_level);
-            engine->workers->run_blocks(product_count / 256, 1, [&](size_t begin, size_t last) {
-                float values[256];
+            const size_t total_blocks = product_count / 256;
+            auto run_block_range = [&](size_t begin, size_t last) {
+                alignas(64) float values[256];
                 for (size_t block = begin; block < last; ++block) {
                     const float* g = gate_up + (block * 256 / inter) * 2 * inter + (block * 256) % inter;
-                    for (size_t i = 0; i < 256; ++i) values[i] = silu(g[i]) * g[inter + i];
+                    silu_mul_slice(level, g, g + inter, values, 256);
                     quantize(values, 1, quantized + block);
                 }
-            });
+            };
+            // Avoid an 8-core barrier for decode-sized route counts (e.g. 2..16 routes * 2 blocks take ~0.4-3 us inline).
+            if (total_blocks <= 32) run_block_range(0, total_blocks);
+            else engine->workers->run_blocks(total_blocks, 1, run_block_range);
         } else {
             engine->workers->run_blocks(product_count, 128, [&](size_t begin, size_t last) {
                 for (size_t i = begin; i < last; ++i) {
@@ -1368,52 +1458,78 @@ int run_rows(void* handle, const int* kinds, uint32_t rows, const uint32_t* coun
         }
         if (timed) engine->product_ns += elapsed_ns(phase);
         phase = std::chrono::steady_clock::now();
-        engine->down_rows.resize(count * hidden);
-        float* down_rows = engine->down_rows.data();
+        const bool use_tile = count <= 64;
+        if (!use_tile) engine->down_rows.resize(count * hidden);
+        float* down_rows = use_tile ? nullptr : engine->down_rows.data();
         engine->workers->run_blocks(hidden, 32, [&](size_t begin, size_t last) {
+            alignas(64) float tile[64 * 128];
+            const size_t span = last - begin;
+            const bool tiled = use_tile && count * span <= 64 * 128;
+            auto dst_of = [&](size_t i) -> float* { return tiled ? tile + i * span : down_rows + i * hidden + begin; };
             for (size_t u = 0; u < experts; ++u) {
                 const uint8_t* bank = down[distinct[u]] + begin * bytes[2];
                 for (uint32_t m = first[u]; m < first[u + 1]; ++m) {
                     const uint32_t i = route_of[m];
                     if (down_pair && m + 1 < first[u + 1]) {
                         const uint32_t next = route_of[++m];
-                        down_pair(bank, bytes[2], last - begin, engine->products_int.data() + i * (inter / 64),
-                                  engine->products_int.data() + next * (inter / 64), inter / 64, down_rows + i * hidden + begin,
-                                  down_rows + next * hidden + begin);
+                        down_pair(bank, bytes[2], span, engine->products_int.data() + i * (inter / 64),
+                                  engine->products_int.data() + next * (inter / 64), inter / 64, dst_of(i), dst_of(next));
                         continue;
                     }
                     if (down_int) {
-                        down_int(bank, bytes[2], last - begin, engine->products_int.data() + i * (inter / 64), inter / 64,
-                                 down_rows + i * hidden + begin);
+                        down_int(bank, bytes[2], span, engine->products_int.data() + i * (inter / 64), inter / 64, dst_of(i));
+                        continue;
+                    }
+                    if (down_quad_k && m + 3 < first[u + 1]) {
+                        const uint32_t i1 = route_of[m + 1], i2 = route_of[m + 2], i3 = route_of[m + 3];
+                        const Q8K* qx[4] = {
+                            engine->products_int_k.data() + i * (inter / 256),
+                            engine->products_int_k.data() + i1 * (inter / 256),
+                            engine->products_int_k.data() + i2 * (inter / 256),
+                            engine->products_int_k.data() + i3 * (inter / 256),
+                        };
+                        float* dst[4] = {dst_of(i), dst_of(i1), dst_of(i2), dst_of(i3)};
+                        down_quad_k(bank, bytes[2], span, qx, inter / 256, dst);
+                        m += 3;
+                        continue;
+                    }
+                    if (down_triple_k && m + 2 < first[u + 1]) {
+                        const uint32_t i1 = route_of[m + 1], i2 = route_of[m + 2];
+                        const Q8K* qx[3] = {
+                            engine->products_int_k.data() + i * (inter / 256),
+                            engine->products_int_k.data() + i1 * (inter / 256),
+                            engine->products_int_k.data() + i2 * (inter / 256),
+                        };
+                        float* dst[3] = {dst_of(i), dst_of(i1), dst_of(i2)};
+                        down_triple_k(bank, bytes[2], span, qx, inter / 256, dst);
+                        m += 2;
                         continue;
                     }
                     if (down_pair_k && m + 1 < first[u + 1]) {
                         const uint32_t next = route_of[++m];
-                        down_pair_k(bank, bytes[2], last - begin, engine->products_int_k.data() + i * (inter / 256),
-                                    engine->products_int_k.data() + next * (inter / 256), inter / 256, down_rows + i * hidden + begin,
-                                    down_rows + next * hidden + begin);
+                        down_pair_k(bank, bytes[2], span, engine->products_int_k.data() + i * (inter / 256),
+                                    engine->products_int_k.data() + next * (inter / 256), inter / 256, dst_of(i), dst_of(next));
                         continue;
                     }
                     if (down_int_k) {
-                        down_int_k(bank, bytes[2], last - begin, engine->products_int_k.data() + i * (inter / 256), inter / 256,
-                                   down_rows + i * hidden + begin);
+                        down_int_k(bank, bytes[2], span, engine->products_int_k.data() + i * (inter / 256), inter / 256, dst_of(i));
                         continue;
                     }
                     if (kinds[2] != 42 && level && formats[2].rows_pair && m + 1 < first[u + 1]) {
                         const uint32_t next = route_of[++m];
-                        formats[2].rows_pair(level, bank, bytes[2], last - begin, products + i * inter, products + next * inter, inter,
-                                             down_rows + i * hidden + begin, down_rows + next * hidden + begin);
+                        formats[2].rows_pair(level, bank, bytes[2], span, products + i * inter, products + next * inter, inter,
+                                             dst_of(i), dst_of(next));
                         continue;
                     }
                     const float* p = products + i * inter;
-                    project_rows(2, bank, last - begin, p, p, nullptr, inter, down_rows + i * hidden + begin);
+                    project_rows(2, bank, span, p, p, nullptr, inter, dst_of(i));
                 }
             }
             // (each row's sum in its routes' order, as a loop over its routes would make it)
             for (uint32_t r = 0, i = 0; r < rows; ++r) {
                 float* out = outs[r];
                 std::fill(out + begin, out + last, 0.0f);
-                for (uint32_t k = 0; k < counts[r]; ++k, ++i) add_weighted(level, out + begin, down_rows + i * hidden + begin, weights[i], last - begin);
+                for (uint32_t k = 0; k < counts[r]; ++k, ++i) add_weighted(level, out + begin, dst_of(i), weights[i], span);
             }
         });
         if (timed) {
@@ -1429,6 +1545,78 @@ int sd_cpu_experts_run_rows(void* handle, const int* kinds, uint32_t rows, const
                             const uint8_t* const* up, const uint8_t* const* down, const float* weights, uint64_t hidden,
                             uint64_t inter, const float* const* xs, float* const* outs) {
     return run_rows(handle, kinds, rows, counts, gate, up, down, weights, hidden, inter, xs, outs, true);
+}
+#ifdef SD_X86
+SD_TARGET("avx512f")
+static void stream_copy_avx512(void* dst_v, const void* src_v, size_t n) {
+    uint8_t* dst = static_cast<uint8_t*>(dst_v);
+    const uint8_t* src = static_cast<const uint8_t*>(src_v);
+    const size_t head = (64 - (reinterpret_cast<uintptr_t>(dst) & 63)) & 63;
+    if (head && head < n) {
+        std::memcpy(dst, src, head);
+        dst += head; src += head; n -= head;
+    }
+    if ((reinterpret_cast<uintptr_t>(dst) & 63) == 0) {
+        while (n >= 256) {
+            const __m512i v0 = _mm512_loadu_si512(src);
+            const __m512i v1 = _mm512_loadu_si512(src + 64);
+            const __m512i v2 = _mm512_loadu_si512(src + 128);
+            const __m512i v3 = _mm512_loadu_si512(src + 192);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst), v0);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + 64), v1);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + 128), v2);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + 192), v3);
+            dst += 256; src += 256; n -= 256;
+        }
+        while (n >= 64) {
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst), _mm512_loadu_si512(src));
+            dst += 64; src += 64; n -= 64;
+        }
+        _mm_sfence();
+    }
+    if (n) std::memcpy(dst, src, n);
+}
+SD_TARGET("avx2")
+static void stream_copy_avx2(void* dst_v, const void* src_v, size_t n) {
+    uint8_t* dst = static_cast<uint8_t*>(dst_v);
+    const uint8_t* src = static_cast<const uint8_t*>(src_v);
+    const size_t head = (32 - (reinterpret_cast<uintptr_t>(dst) & 31)) & 31;
+    if (head && head < n) {
+        std::memcpy(dst, src, head);
+        dst += head; src += head; n -= head;
+    }
+    if ((reinterpret_cast<uintptr_t>(dst) & 31) == 0) {
+        while (n >= 128) {
+            const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src));
+            const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 32));
+            const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 64));
+            const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 96));
+            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst), v0);
+            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + 32), v1);
+            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + 64), v2);
+            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + 96), v3);
+            dst += 128; src += 128; n -= 128;
+        }
+        while (n >= 32) {
+            _mm256_stream_si256(reinterpret_cast<__m256i*>(dst), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src)));
+            dst += 32; src += 32; n -= 32;
+        }
+        _mm_sfence();
+    }
+    if (n) std::memcpy(dst, src, n);
+}
+#endif
+extern "C" void sd_cpu_stream_copy(void* dst, const void* src, size_t bytes) {
+    if (!bytes) return;
+#ifdef SD_X86
+    static void (*const fn)(void*, const void*, size_t) = []() -> void (*)(void*, const void*, size_t) {
+        if (cpu_has("avx512f")) return stream_copy_avx512;
+        if (cpu_has("avx2")) return stream_copy_avx2;
+        return nullptr;
+    }();
+    if (fn) { fn(dst, src, bytes); return; }
+#endif
+    std::memcpy(dst, src, bytes);
 }
 int sd_cpu_experts_run_prompt(void* handle, const int* kinds, uint32_t rows, const uint32_t* counts, const uint8_t* const* gate,
                               const uint8_t* const* up, const uint8_t* const* down, const float* weights, uint64_t hidden,
@@ -1458,6 +1646,12 @@ int sd_cpu_paging(void* handle, const uint8_t* flag) {
 #endif
         return 0;
     } catch (const std::exception& e) { cpu_error = e.what(); return -1; }
+}
+
+// Nonzero while the host paging observer reports active paging or low available memory.
+int sd_cpu_is_paging(void* handle) {
+    auto* engine = static_cast<Engine*>(handle);
+    return engine && engine->paging && engine->paging->load(std::memory_order_relaxed) != 0 ? 1 : 0;
 }
 
 // Ask for the pages of `count` byte ranges (on Linux on every worker), before a layer's experts read them: with less host memory than

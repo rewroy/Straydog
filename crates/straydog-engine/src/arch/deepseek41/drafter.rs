@@ -675,6 +675,14 @@ impl Drafter {
         self.held.lacking(position).is_none()
     }
 
+    /// Whether a draft at `position` will have complete history once `pending` trailing positions
+    /// `[position - pending .. position)` have been flushed into the rings.
+    pub fn has_history_with(&self, position: usize, pending: usize) -> bool {
+        let covered = position.saturating_sub(pending.min(RING).min(position));
+        let start = position.saturating_sub(RING);
+        (start..covered).all(|at| self.held.0[at % RING] == at as i64)
+    }
+
     /// A copy of the rings (every device's, every stage's) and of which positions they hold, for a
     /// checkpoint of the target's sequence ([`Drafter::restore_rings`] puts them back).
     pub fn save_rings(&self, devices: &mut [Beside<'_>]) -> Result<Rings> {
@@ -844,17 +852,23 @@ impl Drafter {
         let tail = (split < vocabulary).then(|| (self.tail.base().cast_const(), split as u64));
         let gpu = &mut *first[0].gpu;
         gpu.write_buffer(&self.anchor, 0, &[anchor as i32])?;
-        // (the head's graph is recorded once, with the probabilities in it: they are left unread for a draft that draws nothing)
         let drawn = draw.is_some();
-        let draw = draw.map_or([0u32; 4], |draw| [draw.inverse_temperature.to_bits(), draw.seed as u32, (draw.seed >> 32) as u32, 0]);
-        gpu.write_buffer(&self.sample, 0, &draw)?;
-        let (markov, ran) = (key(10), self.ran(key(10)));
+        if let Some(draw) = draw {
+            let draw = [draw.inverse_temperature.to_bits(), draw.seed as u32, (draw.seed >> 32) as u32, 0];
+            gpu.write_buffer(&self.sample, 0, &draw)?;
+        }
+        // Separate graph keys for greedy vs sampled heads so greedy runs direct argmax and skips
+        // the per-slot vocabulary-wide softmax probability scan.
+        let head_part = if drawn { 11 } else { 10 };
+        let (markov, ran) = (key(head_part), self.ran(key(head_part)));
+        let sample_at = drawn.then(|| self.sample.base().cast_const());
+        let probabilities = drawn.then(|| self.results.at(2 * MAX_SLOTS + 1));
         replay(gpu, markov, ran, |gpu| {
             gpu.dspark_head(self.logits.base(), tail, self.parts[0].collapsed.base(), (&self.markov[0], true), (&self.markov[1], true), &self.confidence, rows,
                             vocabulary as u64, MARKOV as u64, WIDTH as u64, anchor, Some(self.anchor.base().cast_const()),
-                            Some(self.sample.base().cast_const()), 0.0, 0,
+                            sample_at, 0.0, 0,
                             self.corrected.base(), self.results.at(0), self.results.at(MAX_SLOTS), self.results.at(2 * MAX_SLOTS),
-                            Some(self.results.at(2 * MAX_SLOTS + 1)), &self.parts[0].scratch)
+                            probabilities, &self.parts[0].scratch)
         })?;
         let mut results = [0u32; 3 * MAX_SLOTS + 1];
         gpu.read_buffer(&self.results, 0, &mut results)?;
@@ -1156,6 +1170,16 @@ mod tests {
         stale.note(228);
         assert_eq!(stale.lacking(229), Some(101));
         assert_eq!(History(vec![5; RING]).lacking(6), Some(0));
+        // pending trailing rows cover [pos - pending .. pos) without requiring prior ring writes
+        let partial = noted(0..100);
+        let has_with = |h: &History, pos: usize, pending: usize| {
+            let covered = pos.saturating_sub(pending.min(RING).min(pos));
+            let start = pos.saturating_sub(RING);
+            (start..covered).all(|at| h.0[at % RING] == at as i64)
+        };
+        assert!(has_with(&partial, 150, 50));
+        assert!(!has_with(&partial, 150, 49));
+        assert!(has_with(&History::new(), 4096, 128));
     }
 
     /// A rewind of the target takes back the positions from where it went, and nothing before; a

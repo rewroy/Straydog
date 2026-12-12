@@ -230,25 +230,27 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
     if (begin < M::layers && position != d.hybrid_position) { d.hybrid_position = position; d.hybrid_tokens += steps; }
     hybrid_settle(d, false);
     const bool ahead = hybrid_ahead(d, begin, end);
-    HybridAwait await(d);
+    const uint64_t late_before = d.late_waits;
+    HybridAwait await(d, ahead);
+    UnlockedPrelaunchGuard unlocked(d, end - begin, late_before);
     auto* counters = reinterpret_cast<volatile uint32_t*>(d.exchange_device + hybrid_sequence_slot);
-#if defined(__HIPCC__)
-    const bool stage = false;
-#else
-    const bool stage = ahead;
-#endif
     // The previous layer's CPU result: its exchange is the one of its parity.
     auto finish_previous = [&](size_t previous) {
         const size_t slot = hybrid_slot_of(previous);
-        if (ahead) hybrid_await<M><<<1,256,0,d.stream>>>(counters, d.exchange_device + hybrid_result_at(0, slot), stage ? d.cpu_partial : nullptr, d.await_timeout, hybrid_need(d),
-                                                      HYBRID_AWAITED(d), d.flags + hybrid_await_device_failed);
 #if !defined(__HIPCC__)
-        if (stage && steps > 1)
-            hybrid_stage<M><<<dim3(1,unsigned(steps - 1)),256,0,d.stream>>>(d.exchange_device + hybrid_result_at(1, slot), d.cpu_partial + H, hybrid_need(d));
+        if (ahead) {
+            hybrid_await_finish<M><<<1,512,0,d.stream>>>(counters, d.exchange_device + hybrid_result_at(0, slot), d.await_timeout, hybrid_need(d),
+                                                         HYBRID_AWAITED(d), d.flags + hybrid_await_device_failed,
+                                                         v.hidden, v.mixed, H + 4, v.branch, steps, hybrid_clock(d));
+            dflash2_tap_verify<M>(d, previous, v.hidden, 0, steps);
+            return;
+        }
 #endif
+        if (ahead) hybrid_await<M><<<1,256,0,d.stream>>>(counters, d.exchange_device + hybrid_result_at(0, slot), nullptr, d.await_timeout, hybrid_need(d),
+                                                      HYBRID_AWAITED(d), d.flags + hybrid_await_device_failed);
         hybrid_finish<M><<<dim3(unsigned(H / 256),unsigned(steps)),hybrid_finish_threads,0,d.stream>>>(v.hidden, v.mixed, H + 4, v.branch,
-                                                                   stage ? d.cpu_partial : d.exchange_device + hybrid_result_at(0, slot),
-                                                                   stage ? H : hybrid_row_floats, hybrid_clock(d));
+                                                                   d.exchange_device + hybrid_result_at(0, slot),
+                                                                   hybrid_row_floats, hybrid_clock(d));
         dflash2_tap_verify<M>(d, previous, v.hidden, 0, steps);
     };
     auto launch = [&](size_t layer) {
@@ -300,8 +302,13 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
     // (CUDA: a layer that stages experts copies them on a stream of its own into slots both groups would share)
     for (size_t layer = begin; interleaved && layer < end; ++layer)
         interleaved = !hybrid_staged(d, *d.resident.find(d.decoder.find(layer)->second.moe)->second);
-    // (and only under prelaunch: CUDA's hybrid_await stages into its target, which is d.cpu_partial only then)
-    interleaved = interleaved && ahead;
+    // (and only under prelaunch: keep automatic interleaving off on unlocked Windows banks where
+    // prelaunch was previously off, unless STRAYDOG_INTERLEAVE=1 explicitly asks for it)
+    static const bool explicit_interleave = [] {
+        const char* value = std::getenv("STRAYDOG_INTERLEAVE");
+        return value && std::string(value) == "1";
+    }();
+    interleaved = interleaved && (explicit_interleave ? ahead : hybrid_ahead_locked(d, begin, end));
 #endif
     if (interleaved) {
         const size_t first_rows[2] = {0, (steps + 1) / 2}, group_rows[2] = {(steps + 1) / 2, steps / 2};
@@ -311,17 +318,17 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
         auto finish_unit = [&](size_t u) {
             const size_t g = u % 2;
             const VerifyLayout r = verify_rows<M>(v, first_rows[g]);
-            // (CUDA stages the rows' CPU results into device memory first, as the rows taken together do under prelaunch)
-            hybrid_await<M><<<1,256,0,d.stream>>>(counters, d.exchange_device + hybrid_result_at(0, unit_slot(u)), stage ? d.cpu_partial : nullptr, d.await_timeout,
-                                               hybrid_need(d, g), HYBRID_AWAITED(d), d.flags + hybrid_await_device_failed);
 #if !defined(__HIPCC__)
-            if (stage && group_rows[g] > 1)
-                hybrid_stage<M><<<dim3(1,unsigned(group_rows[g] - 1)),256,0,d.stream>>>(d.exchange_device + hybrid_result_at(1, unit_slot(u)), d.cpu_partial + H,
-                                                                                    hybrid_need(d, g));
-#endif
+            hybrid_await_finish<M><<<1,512,0,d.stream>>>(counters, d.exchange_device + hybrid_result_at(0, unit_slot(u)), d.await_timeout,
+                                                         hybrid_need(d, g), HYBRID_AWAITED(d), d.flags + hybrid_await_device_failed,
+                                                         r.hidden, r.mixed, H + 4, r.branch, group_rows[g], hybrid_clock(d));
+#else
+            hybrid_await<M><<<1,256,0,d.stream>>>(counters, d.exchange_device + hybrid_result_at(0, unit_slot(u)), nullptr, d.await_timeout,
+                                               hybrid_need(d, g), HYBRID_AWAITED(d), d.flags + hybrid_await_device_failed);
             hybrid_finish<M><<<dim3(unsigned(H / 256),unsigned(group_rows[g])),hybrid_finish_threads,0,d.stream>>>(r.hidden, r.mixed, H + 4, r.branch,
-                                                                              stage ? d.cpu_partial : d.exchange_device + hybrid_result_at(0, unit_slot(u)),
-                                                                              stage ? H : hybrid_row_floats, hybrid_clock(d));
+                                                                              d.exchange_device + hybrid_result_at(0, unit_slot(u)),
+                                                                              hybrid_row_floats, hybrid_clock(d));
+#endif
             dflash2_tap_verify<M>(d, begin + u / 2, r.hidden, first_rows[g], group_rows[g]);
         };
         auto launch_unit = [&](size_t u) {
@@ -380,21 +387,24 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
                 rows_result[row] = d.exchange + hybrid_result_at(row, unit_slot(u));
             }
             // (early as a layer, or this unit's CPU routes all in the layer's tier: hybrid_unit_tiered)
-            const bool before = hybrid_early(d, layer) || hybrid_unit_tiered<M>(d, experts, group_rows[g], rows_exported);
+            const bool before = hybrid_early(d, layer, unlocked.early) || hybrid_unit_tiered<M>(d, experts, group_rows[g], rows_exported);
             if (before) queue_next(u);
             hybrid_host_experts_rows<M>(d, experts, group_rows[g], rows_exported, rows_result);
             await.publish();
             const auto finished = std::chrono::steady_clock::now();
-            d.hybrid_wait_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(computed - waited).count());
-            d.hybrid_cpu_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - computed).count());
-            span_unit_took(d, layer, uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(computed - waited).count()),
-                           uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - computed).count()));
+            const uint64_t wait_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(computed - waited).count());
+            const uint64_t cpu_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - computed).count());
+            d.hybrid_wait_ns += wait_ns;
+            d.hybrid_cpu_ns += cpu_ns;
+            unlocked.observe(experts, cpu_ns);
+            span_unit_took(d, layer, wait_ns, cpu_ns);
             if (!before) queue_next(u);
         }
+        unlocked.finish();
     } else {
         if (ahead) launch(begin);
         for (size_t layer = begin; layer < end; ++layer) {
-            bool before = ahead && hybrid_early(d, layer);
+            bool before = ahead && hybrid_early(d, layer, unlocked.early);
             if (!ahead) launch(layer);
             else if (before) launch_after(layer);
             ResidentMoe& experts = *d.resident.find(d.decoder.find(layer)->second.moe)->second;
@@ -420,19 +430,22 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
             }
             if (ahead) await.publish();
             const auto finished = std::chrono::steady_clock::now();
-            d.hybrid_wait_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(computed - waited).count());
-            d.hybrid_cpu_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - computed).count());
-            span_unit_took(d, layer, uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(computed - waited).count()),
-                           uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - computed).count()));
+            const uint64_t wait_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(computed - waited).count());
+            const uint64_t cpu_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - computed).count());
+            d.hybrid_wait_ns += wait_ns;
+            d.hybrid_cpu_ns += cpu_ns;
+            unlocked.observe(experts, cpu_ns);
+            span_unit_took(d, layer, wait_ns, cpu_ns);
             if (ahead && !before) launch_after(layer);
         }
+        unlocked.finish();
         if (!ahead) finish_previous(end - 1);
     }
     d.hybrid_layers += end - begin; d.hybrid_timed_layers += end - begin - 1;
     check(hipGetLastError());
     for (size_t layer = begin; layer < end; ++layer) d.decoder.find(layer)->second.verified = steps;
     if (output) download(d, output, v.hidden, steps * S * 4);
-    else check(hipStreamSynchronize(d.stream));
+    else if (ahead) check(hipStreamSynchronize(d.stream));
     if (ahead) await.check_failed();
     hybrid_check_report(d);
     if (begin < M::layers && (end == M::layers || d.decoder.find(end) == d.decoder.end()) && d.hybrid_verify_balanced / 4 != d.hybrid_tokens / 4 &&
@@ -865,19 +878,196 @@ __device__ void top_block(const float* from_values, const uint32_t* from_indices
     }
     top_wave(held, at, top, out_values, out_indices);
 }
-__global__ void __launch_bounds__(256) row_top_chunks(const float* values, size_t count, size_t stride, unsigned top,
-                                                      float* chunk_values, uint32_t* chunk_indices) {
-    const size_t row = blockIdx.y, per = (count + argmax_chunks - 1) / argmax_chunks;
-    const size_t first = std::min(count, size_t(blockIdx.x) * per), last = std::min(count, first + per);
-    const size_t slot = (row * argmax_chunks + blockIdx.x) * top;
-    top_block(values + row * stride + first, nullptr, first, last - first, top, chunk_values + slot, chunk_indices + slot);
+constexpr unsigned head_top_blocks = 256;
+constexpr size_t head_top_row_scratch = 128 + size_t(head_top_max) * head_top_max * 2;
+
+// 256-thread descending bitonic sort by `top_better` (non-NaN values; sentinels are (-INFINITY, ~0u)).
+__device__ __forceinline__ void top_bitonic_256(float (&sv)[256], uint32_t (&si)[256]) {
+    const unsigned t = threadIdx.x;
+    for (unsigned k = 2; k <= 256; k <<= 1) {
+        for (unsigned j = k >> 1; j > 0; j >>= 1) {
+            const unsigned partner = t ^ j;
+            if (partner > t) {
+                const bool want_desc = (t & k) == 0;
+                const float vt = sv[t], vp = sv[partner];
+                const uint32_t it = si[t], ip = si[partner];
+                const bool swap = want_desc ? top_better(vp, ip, vt, it) : top_better(vt, it, vp, ip);
+                if (swap) { sv[t] = vp; si[t] = ip; sv[partner] = vt; si[partner] = it; }
+            }
+            __syncthreads();
+        }
+    }
 }
-__global__ void __launch_bounds__(256) row_top_finish(const float* chunk_values, const uint32_t* chunk_indices, unsigned top,
-                                                      float* result) {
-    const size_t row = blockIdx.x, candidates = size_t(argmax_chunks) * top;
+
+// 256-thread exclusive prefix sum of a 0/1 flag across 8 32-lane waves.
+__device__ __forceinline__ unsigned top_prefix_256(unsigned flag, unsigned& total_out) {
+    const unsigned lane = threadIdx.x & 31u, wave = threadIdx.x >> 5;
+    unsigned val = flag;
+    for (unsigned off = 1; off < 32; off <<= 1) {
+        const unsigned prev = __shfl_up(val, off, 32);
+        if (lane >= off) val += prev;
+    }
+    __shared__ unsigned wsum[8];
+    if (lane == 31) wsum[wave] = val;
+    __syncthreads();
+    if (wave == 0) {
+        unsigned wt = lane < 8 ? wsum[lane] : 0u;
+        for (unsigned off = 1; off < 8; off <<= 1) {
+            const unsigned prev = __shfl_up(wt, off, 32);
+            if (lane >= off) wt += prev;
+        }
+        if (lane < 8) wsum[lane] = wt;
+    }
+    __syncthreads();
+    total_out = wsum[7];
+    const unsigned res = (wave > 0 ? wsum[wave - 1] : 0u) + val - flag;
+    __syncthreads();
+    return res;
+}
+
+__global__ void __launch_bounds__(256) row_top_small(const float* values, size_t count, size_t stride, unsigned top,
+                                                     float* result, int32_t* chosen_out) { SD_KERNEL_ACQUIRE;
+    const size_t row = blockIdx.x;
+    const unsigned t = threadIdx.x;
+    __shared__ float sv[256];
+    __shared__ uint32_t si[256];
+    float v = -INFINITY;
+    uint32_t idx = ~0u;
+    if (t < count) {
+        const float x = values[row * stride + t];
+        if (!isnan(x)) { v = x; idx = uint32_t(t); }
+    }
+    sv[t] = v; si[t] = idx;
+    __syncthreads();
+    top_bitonic_256(sv, si);
     float* out = result + row * 2 * top;
-    top_block(chunk_values + row * candidates, chunk_indices + row * candidates, 0, candidates, top, out,
-              reinterpret_cast<uint32_t*>(out + top));
+    uint32_t* out_idx = reinterpret_cast<uint32_t*>(out + top);
+    if (t < top) { out[t] = sv[t]; out_idx[t] = si[t]; }
+    if (t == 0 && chosen_out) chosen_out[row] = int32_t(si[0]);
+}
+
+// Pass 1: find each of the 256 chunks' single maximum (value, index) per row.
+__global__ void __launch_bounds__(256) row_top_blockmax(const float* values, size_t count, size_t stride, float* scratch) { SD_KERNEL_ACQUIRE;
+    const size_t row = blockIdx.y, b = blockIdx.x;
+    const float* r = values + row * stride;
+    const size_t per = (count + head_top_blocks - 1) / head_top_blocks;
+    const size_t first = std::min(count, b * per), last = std::min(count, first + per);
+    float best = -INFINITY; uint32_t index = ~0u;
+    for (size_t i = first + threadIdx.x; i < last; i += 256) {
+        const float v = r[i];
+        if (top_better(v, uint32_t(i), best, index)) { best = v; index = uint32_t(i); }
+    }
+    __shared__ float sv[256]; __shared__ uint32_t si[256];
+    argmax_reduce(best, index, sv, si);
+    if (threadIdx.x == 0) {
+        float* row_s = scratch + row * head_top_row_scratch;
+        float* bmax = row_s + 128;
+        uint32_t* bidx = reinterpret_cast<uint32_t*>(row_s + 128 + size_t(head_top_max) * head_top_max);
+        bmax[b] = best; bidx[b] = index;
+    }
+}
+
+// Pass 2: find the `top`-th largest chunk maximum `tau` (exact lower bound for the global top-`top`)
+// and record the at most `top` active chunks: every chunk with max > tau, plus the first `top - gt_count`
+// chunks (in index order) with max == tau.
+__global__ void __launch_bounds__(256) row_top_threshold(unsigned top, float* scratch) { SD_KERNEL_ACQUIRE;
+    const size_t row = blockIdx.x;
+    const unsigned t = threadIdx.x;
+    float* row_s = scratch + row * head_top_row_scratch;
+    uint32_t* meta = reinterpret_cast<uint32_t*>(row_s);
+    const float* bmax = row_s + 128;
+    const uint32_t* bidx = reinterpret_cast<uint32_t*>(row_s + 128 + size_t(head_top_max) * head_top_max);
+    const float orig_v = bmax[t];
+    const uint32_t orig_i = bidx[t];
+    __shared__ float sv[256]; __shared__ uint32_t si[256];
+    sv[t] = orig_v; si[t] = orig_i;
+    __syncthreads();
+    top_bitonic_256(sv, si);
+    const float tau = sv[top - 1];
+    const bool valid = orig_i != ~0u;
+    const bool is_gt = valid && (orig_v > tau);
+    const bool is_eq = valid && (orig_v == tau);
+    unsigned gt_total = 0, eq_total = 0, active_total = 0;
+    (void)top_prefix_256(is_gt ? 1u : 0u, gt_total);
+    const unsigned eq_rank = top_prefix_256(is_eq ? 1u : 0u, eq_total);
+    const bool active = is_gt || (is_eq && gt_total < top && eq_rank < (top - gt_total));
+    const unsigned out_pos = top_prefix_256(active ? 1u : 0u, active_total);
+    if (active) meta[4 + out_pos] = t;
+    if (t == 0) {
+        meta[0] = active_total;
+        meta[1] = __float_as_uint(tau);
+        meta[2] = 0u;
+    }
+}
+
+// Pass 3: scan only the `<= top` active chunks, collecting all elements `>= tau` (at most `top` per chunk,
+// falling back to `top_block` only if a single chunk has more than `top` elements `>= tau`).
+__global__ void __launch_bounds__(256) row_top_filter(const float* values, size_t count, size_t stride, unsigned top, float* scratch) { SD_KERNEL_ACQUIRE;
+    const size_t row = blockIdx.y;
+    float* row_s = scratch + row * head_top_row_scratch;
+    uint32_t* meta = reinterpret_cast<uint32_t*>(row_s);
+    const uint32_t active_total = meta[0];
+    if (blockIdx.x >= active_total) return;
+    const uint32_t b = meta[4 + blockIdx.x];
+    const float tau = __uint_as_float(meta[1]);
+    const float* r = values + row * stride;
+    const size_t per = (count + head_top_blocks - 1) / head_top_blocks;
+    const size_t first = std::min(count, size_t(b) * per), last = std::min(count, first + per);
+    __shared__ uint32_t blk_cnt;
+    __shared__ float blk_v[head_top_max];
+    __shared__ uint32_t blk_i[head_top_max];
+    __shared__ uint32_t base;
+    if (threadIdx.x == 0) blk_cnt = 0u;
+    __syncthreads();
+    for (size_t i = first + threadIdx.x; i < last; i += 256) {
+        const float v = r[i];
+        if (v >= tau) {
+            const uint32_t pos = atomicAdd(&blk_cnt, 1u);
+            if (pos < head_top_max) { blk_v[pos] = v; blk_i[pos] = uint32_t(i); }
+        }
+    }
+    __syncthreads();
+    uint32_t emit = blk_cnt;
+    if (emit > top) {
+        top_block(r + first, nullptr, first, last - first, top, blk_v, blk_i);
+        emit = top;
+        __syncthreads();
+    }
+    if (emit == 0) return;
+    if (threadIdx.x == 0) base = atomicAdd(&meta[2], emit);
+    __syncthreads();
+    float* cand_v = row_s + 128;
+    uint32_t* cand_i = reinterpret_cast<uint32_t*>(row_s + 128 + size_t(head_top_max) * head_top_max);
+    if (threadIdx.x < emit) {
+        cand_v[base + threadIdx.x] = blk_v[threadIdx.x];
+        cand_i[base + threadIdx.x] = blk_i[threadIdx.x];
+    }
+}
+
+// Pass 4: sort the collected candidates (typically ~74 <= 256 via one bitonic sort; fallback to `top_block` up to 4096)
+// and optionally emit the top-1 argmax into `chosen_out`.
+__global__ void __launch_bounds__(256) row_top_finish(unsigned top, float* scratch, float* result, int32_t* chosen_out) { SD_KERNEL_ACQUIRE;
+    const size_t row = blockIdx.x;
+    const unsigned t = threadIdx.x;
+    float* row_s = scratch + row * head_top_row_scratch;
+    const uint32_t n = reinterpret_cast<const uint32_t*>(row_s)[2];
+    const float* cand_v = row_s + 128;
+    const uint32_t* cand_i = reinterpret_cast<const uint32_t*>(row_s + 128 + size_t(head_top_max) * head_top_max);
+    float* out = result + row * 2 * top;
+    uint32_t* out_idx = reinterpret_cast<uint32_t*>(out + top);
+    if (n <= 256u) {
+        __shared__ float sv[256]; __shared__ uint32_t si[256];
+        sv[t] = t < n ? cand_v[t] : -INFINITY;
+        si[t] = t < n ? cand_i[t] : ~0u;
+        __syncthreads();
+        top_bitonic_256(sv, si);
+        if (t < top) { out[t] = sv[t]; out_idx[t] = si[t]; }
+        if (t == 0 && chosen_out) chosen_out[row] = int32_t(si[0]);
+    } else {
+        top_block(cand_v, cand_i, 0, n, top, out, out_idx);
+        __syncthreads();
+        if (t == 0 && chosen_out) chosen_out[row] = int32_t(out_idx[0]);
+    }
 }
 // The two halves' `top` pairs of each row (the peer's rows [0, split), this device's from split on) as one row's: one wave.
 // (this device's rows are the head's from `first`, then the tokens of `extra_tokens`, a draft's vocabulary)
@@ -899,14 +1089,20 @@ __global__ void __launch_bounds__(32) head_top_merge(const float* own, const flo
     float* out = result + row * 2 * top;
     top_wave(held, at, top, out, reinterpret_cast<uint32_t*>(out + top));
 }
-// Each row's `top` pairs into result: `top` values, then `top` indices (bits); scratch: rows x argmax_chunks x top x 2 words.
-void row_top(Device& d, const float* values, size_t rows, size_t count, size_t stride, unsigned top, float* scratch, float* result) {
-    if (!top || top > head_top_max || (count + argmax_chunks - 1) / argmax_chunks > 256 * head_top_held)
+// Each row's `top` pairs into result: `top` values, then `top` indices (bits); scratch: rows x head_top_row_scratch words.
+// When `chosen_out` is non-null, also writes each row's exact top-1 argmax index (avoiding a separate row_argmax pass).
+void row_top(Device& d, const float* values, size_t rows, size_t count, size_t stride, unsigned top, float* scratch, float* result,
+             int32_t* chosen_out = nullptr) {
+    if (!top || top > head_top_max || (count + head_top_blocks - 1) / head_top_blocks > 256 * head_top_held)
         throw std::runtime_error("invalid Straydog row top");
-    // (a block's waves hand on at most 8 x top pairs, which the first wave holds: top at most 64)
-    auto* indices = reinterpret_cast<uint32_t*>(scratch + rows * argmax_chunks * top);
-    row_top_chunks<<<dim3(argmax_chunks, unsigned(rows)), 256, 0, d.stream>>>(values, count, stride, top, scratch, indices);
-    row_top_finish<<<unsigned(rows), 256, 0, d.stream>>>(scratch, indices, top, result);
+    if (count <= head_top_blocks) {
+        row_top_small<<<unsigned(rows), 256, 0, d.stream>>>(values, count, stride, top, result, chosen_out);
+        return;
+    }
+    row_top_blockmax<<<dim3(head_top_blocks, unsigned(rows)), 256, 0, d.stream>>>(values, count, stride, scratch);
+    row_top_threshold<<<unsigned(rows), 256, 0, d.stream>>>(top, scratch);
+    row_top_filter<<<dim3(top, unsigned(rows)), 256, 0, d.stream>>>(values, count, stride, top, scratch);
+    row_top_finish<<<unsigned(rows), 256, 0, d.stream>>>(top, scratch, result, chosen_out);
 }
 // Single-block fused argmax + exp-sum for reduced draft heads (<= 65536 rows: eliminates 2-pass launch & inter-kernel gap).
 __global__ void __launch_bounds__(1024) draft_argmax_exp_single(const float* row, size_t count, float* out, bool for_peer) { SD_KERNEL_ACQUIRE;
@@ -1041,7 +1237,7 @@ __global__ void head_confidence(const float* own, const float* other, size_t ste
 // asked, its probability (drafts stop at an unlikely one).
 // The rows come from the host (`input`) or, when that is null, from device memory (`source`).
 // With `top` (at most head_top_max), each row's `top` greatest logits and their tokens (row_top) come back in `best`.
-constexpr size_t head_top_floats = verify_max * 2 * head_top_max + verify_max * argmax_chunks * head_top_max * 2;
+constexpr size_t head_top_floats = verify_max * 2 * head_top_max + verify_max * head_top_row_scratch;
 // Diagnostics and their cleanup restore the caller's device with checked errors.
 template <class Function>
 void head_on_device(int ordinal, Function&& work) {
@@ -1167,6 +1363,13 @@ inline void output_head_forget(Device& d, size_t variant) {
 // (An index past the rows read is no row's: the choice of a step whose scores are all NaN, and a top pair that was not filled, stay as they
 // are. Equal scores among the extras fall to the one added first, where the whole head's fall to the lower token, and an extra's score is
 // summed in the lanes its few rows give it: this head's tokens are a draft's guesses, which the verification's whole head decides.)
+__global__ void __launch_bounds__(256) head_mask_unused(float* logits, size_t steps, size_t stride, size_t vocabulary,
+                                                        const int32_t* extra_tokens, size_t extra_read) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < extra_read && extra_tokens[i] < 0) {
+        for (size_t s = 0; s < steps; ++s) logits[s * stride + vocabulary + i] = -INFINITY;
+    }
+}
 __global__ void __launch_bounds__(64) head_extra_tokens(int32_t* chosen, float* ranked, uint32_t steps, uint32_t rows, const int32_t* extra_tokens,
                                                         uint32_t extra_count, unsigned top) {
     const uint32_t row = blockIdx.x;
@@ -1186,7 +1389,17 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
                  unsigned top_count = 0, float* best = nullptr, float* rows_out = nullptr, size_t allocated = 0,
                  bool draft_timing = false, const uint8_t* extras = nullptr, size_t extra_count = 0, const int32_t* extra_tokens = nullptr) {
     constexpr size_t H = M::hidden, S = 4 * M::hidden;
-    const size_t read = vocabulary + extra_count;
+#if !defined(__HIPCC__)
+    // Bucket extra rows to 1024-row steps on CUDA so growing dynamic draft vocabulary tokens does not
+    // invalidate and re-capture the output-head CUDA graph on every new token. Unused trailing slots hold -1
+    // in `extra_tokens` and are masked to -INFINITY before argmax / softmax / top-k.
+    const size_t extra_read = extra_count && d.draft_extra_capacity >= extra_count
+        ? std::min(d.draft_extra_capacity, ((extra_count + 1023) / 1024) * 1024)
+        : extra_count;
+#else
+    const size_t extra_read = extra_count;
+#endif
+    const size_t read = vocabulary + extra_read;
     if (!steps || steps > verify_max || (!input && !source) || !tokens || !vocabulary || steps * read > d.output_capacity ||
         steps * (S + H + 4) + 2 * verify_max * argmax_chunks + 4 * verify_max + head_top_floats > d.input_capacity ||
         top_count > head_top_max || (top_count && !best) || (extra_count && (!extras || !extra_tokens || logits)))
@@ -1205,43 +1418,51 @@ void output_head(Device& d, void* const* pointers, const int* kinds, size_t step
     float* rows = d.input; float* mixed = rows + steps * S;
     float* partial = mixed + steps * (H + 4);
     auto* chosen = reinterpret_cast<int32_t*>(partial + 2 * verify_max * argmax_chunks);
+    const float* hc_in = input ? rows : source;
     if (input) upload(d, rows, input, steps * S * 4);
-    else check(hipMemcpyAsync(rows, source, steps * S * 4, hipMemcpyDeviceToDevice, d.stream));
     float* top = reinterpret_cast<float*>(chosen + verify_max);
     float* ranked = top + 4 * verify_max;
-    const Matrix own[2] = {head, {extras, head.row_bytes, extra_count, H, 0, vocabulary, 0, kinds[3]}};
+    const Matrix own[2] = {head, {extras, head.row_bytes, extra_read, H, 0, vocabulary, 0, kinds[3]}};
     auto launches = [&]() {
-        hc_decode<M>(d, hc, false, rows, d.output, mixed, steps, H + 4);
+        hc_decode<M>(d, hc, false, hc_in, d.output, mixed, steps, H + 4);
         total_time.begin(); projection_time.begin();
-        gemv(d, own, extra_count ? 2 : 1, mixed, d.output, steps, H + 4, read);
+        gemv(d, own, extra_read ? 2 : 1, mixed, d.output, steps, H + 4, read);
         projection_time.end();
-        row_argmax(d, d.output, steps, read, read, partial, chosen);
-        if (confidence) {
-            row_exp_sum(d, d.output, steps, read, read, chosen, partial, top);
-            head_confidence<<<1, 32, 0, d.stream>>>(top, nullptr, steps, top + 2 * verify_max);
+#if !defined(__HIPCC__)
+        if (extra_read) head_mask_unused<<<unsigned((extra_read + 255) / 256), 256, 0, d.stream>>>(
+            d.output, steps, read, vocabulary, extra_tokens, extra_read);
+#endif
+        if (top_count && !confidence) {
+            row_top(d, d.output, steps, read, read, top_count, ranked + verify_max * 2 * head_top_max, ranked, chosen);
+        } else {
+            row_argmax(d, d.output, steps, read, read, partial, chosen);
+            if (confidence) {
+                row_exp_sum(d, d.output, steps, read, read, chosen, partial, top);
+                head_confidence<<<1, 32, 0, d.stream>>>(top, nullptr, steps, top + 2 * verify_max);
+            }
+            if (top_count) row_top(d, d.output, steps, read, read, top_count, ranked + verify_max * 2 * head_top_max, ranked);
         }
-        if (top_count) row_top(d, d.output, steps, read, read, top_count, ranked + verify_max * 2 * head_top_max, ranked);
         // (after the probability, which is read at the chosen row: the rows past the head's become their tokens)
-        if (extra_count) head_extra_tokens<<<unsigned(steps), 64, 0, d.stream>>>(chosen, ranked, uint32_t(steps), uint32_t(vocabulary), extra_tokens,
-                                                                                    uint32_t(extra_count), top_count);
+        if (extra_read) head_extra_tokens<<<unsigned(steps), 64, 0, d.stream>>>(chosen, ranked, uint32_t(steps), uint32_t(vocabulary), extra_tokens,
+                                                                                    uint32_t(extra_read), top_count);
         check(hipGetLastError());
     };
     if (timed) launches();   // (the timers' events are this call's own)
     else {
         // (what the launches hold beside the operands: the rows read, the extra rows, the rows of the pass, the pairs asked for)
-        void* dependencies[8] = {pointers[0], pointers[1], pointers[2], pointers[3], const_cast<uint8_t*>(extras), const_cast<int32_t*>(extra_tokens),
-                                 d.input, d.output};
-        const size_t variant = steps + 32 * top_count + 32 * 128 * size_t(confidence != nullptr) + output_head_extras_at * extra_count +
+        void* dependencies[9] = {pointers[0], pointers[1], pointers[2], pointers[3], const_cast<uint8_t*>(extras), const_cast<int32_t*>(extra_tokens),
+                                 d.input, d.output, const_cast<float*>(hc_in)};
+        const size_t variant = steps + 32 * top_count + 32 * 128 * size_t(confidence != nullptr) + output_head_extras_at * extra_read +
                                (vocabulary << 32);
-        if (extra_count && extra_count != d.head_graph_extras) {
+        if (extra_read && extra_read != d.head_graph_extras) {
             output_head_forget(d, variant);
-            d.head_graph_extras = extra_count;
+            d.head_graph_extras = extra_read;
         }
-        run_small_graph(d, "output-head", dependencies, 8, variant, launches);
+        run_small_graph(d, "output-head", dependencies, 9, variant, launches);
     }
     total_time.end();
     Piece pieces[5]; size_t count = 0;
-    if (rows_out) pieces[count++] = {rows_out, rows, steps * S * 4};
+    if (rows_out) pieces[count++] = {rows_out, hc_in, steps * S * 4};
     pieces[count++] = {tokens, chosen, steps * 4};
     if (confidence) pieces[count++] = {confidence, top + 2 * verify_max, steps * 4};
     if (logits) pieces[count++] = {logits, d.output, steps * vocabulary * 4};
@@ -1733,16 +1954,63 @@ float* draft_queue(Device& d, void* const* mtp, const int* mtp_kinds, size_t lay
         plan.verified = steps;
         return v.hidden;
     }
+    const VerifyLayout v = verify_layout<M>(plan.workspace);
     upload(d, mtp_prologue_embeddings(d), embeddings, steps * H * 4);
     float* rows = mtp_prologue_hidden<M>(d, steps);
+#if !defined(__HIPCC__)
+    if (hybrid) {
+        hybrid_settle(d, false);
+        auto& experts = *d.resident.find(plan.moe)->second;
+        bool all_resident = !hybrid_check() && !d.front_active && !d.aborted() && position + steps <= plan.context &&
+                            steps <= size_t(gemv_wide_vectors) && steps <= experts.capacity &&
+                            d.allocations.find(plan.workspace)->second / 4 >= verify_extent && !experts.part;
+        for (size_t e = 0; all_resident && e < experts.experts; ++e) all_resident = experts.slot_of[e] >= 0;
+        if (all_resident) {
+            if (decoder_linear<M>(layer)) verify_buffers<M>(d, plan);
+            kv_prepare_span(d, layer, layer + 1, position, steps);
+            const float* h_in = hidden ? rows : (v.hidden + (previous - 1) * S);
+            if (hidden) upload(d, rows, hidden, steps * S * 4);
+            uint32_t positions[verify_max + verify_ropes]{};
+            for (size_t b = 0; b < steps; ++b) {
+                positions[b] = uint32_t(position + b);
+                positions[verify_ropes + b] = positions[b] - d.rope_delta;
+            }
+            upload(d, v.positions, positions, sizeof(positions));
+            std::vector<void*> deps = plan.dependencies;
+            for (size_t i = 0; i < 4; ++i) deps.push_back(mtp[i]);
+            deps.push_back(d.input); deps.push_back(d.output);
+            const size_t variant = ((layer * 32 + (hidden ? 0 : previous)) * 32) + steps;
+            parts = false;
+            run_graph(d, "draft-step-resident", deps.data(), deps.size(), variant, [&]() {
+                mtp_prologue_launches<M>(d, mtp, mtp_kinds, steps, true, h_in, v.hidden);
+                verify_layer<M>(d, plan, steps, v);
+                check(hipGetLastError());
+            });
+            plan.verified = steps;
+            return v.hidden;
+        }
+    }
+#endif
+    if (hybrid || !span_has_parts(d, layer, layer + 1)) {
+        if (d.allocations.find(plan.workspace)->second / 4 < verify_extent)
+            throw std::runtime_error("speculative verification needs a larger decoder workspace");
+        const float* h_in = hidden ? rows : (v.hidden + (previous - 1) * S);
+        if (hidden) upload(d, rows, hidden, steps * S * 4);
+        void* deps[7] = {mtp[0], mtp[1], mtp[2], mtp[3], d.input, d.output, plan.workspace};
+        const size_t variant = ((layer * 32 + (hidden ? 0 : previous)) * 32) + steps;
+        run_small_graph(d, "mtp-prologue-direct", deps, 7, variant, [&]() {
+            mtp_prologue_launches<M>(d, mtp, mtp_kinds, steps, true, h_in, v.hidden);
+        });
+        if (hybrid) {
+            hybrid_verify_span<M>(d, layer, layer + 1, position, steps, nullptr, nullptr, v.hidden);
+            return v.hidden;
+        }
+        return verify_span_queue<M>(d, layer, layer + 1, position, steps, nullptr, v.hidden, parts);
+    }
     if (hidden) upload(d, rows, hidden, steps * S * 4);
-    else check(hipMemcpyAsync(rows, verify_layout<M>(plan.workspace).hidden + (previous - 1) * S, S * 4,
+    else check(hipMemcpyAsync(rows, v.hidden + (previous - 1) * S, S * 4,
                               hipMemcpyDeviceToDevice, d.stream));
     mtp_prologue_device<M>(d, mtp, mtp_kinds, steps, true);
-    if (hybrid) {
-        hybrid_verify_span<M>(d, layer, layer + 1, position, steps, nullptr, nullptr, rows);
-        return verify_layout<M>(plan.workspace).hidden;
-    }
     return verify_span_queue<M>(d, layer, layer + 1, position, steps, nullptr, rows, parts);
 }
 float* draft_queue(Device& d, void* const* mtp, const int* mtp_kinds, size_t layer, size_t position, size_t steps,
@@ -1801,7 +2069,9 @@ void draft_step(Device& d, void* const* mtp, const int* mtp_kinds, size_t layer,
     float* output = draft_queue(d, mtp, mtp_kinds, layer, position, steps, embeddings, hidden, previous, parts);
     if (!head) {
         if (parts) finish_with_helper(d);
+#if defined(__HIPCC__)
         else check(hipStreamSynchronize(d.stream));
+#endif
         return;
     }
     draft_head(d, head, head_kinds, vocabulary, split, peer_head, output + (steps - 1) * 4 * qwen_hidden(d), parts, token, confidence, top, best);
@@ -1832,6 +2102,14 @@ void ple_front(Device& d, void* const* pointers, const int* kinds, void* history
         using M = decltype(m);
         constexpr size_t S = 4 * M::hidden;
         if (!first != !hidden) throw std::runtime_error("invalid PLE rows");
+        if (!snapshot && !kept) {
+            if (first || !steps || steps > verify_max) throw std::runtime_error("invalid PLE decode rows");
+            auto found = d.decoder.find(layer);
+            if (found == d.decoder.end()) throw std::runtime_error("PLE layer has no decoded rows");
+            float* rows = found->second.workspace;
+            ple<M>(d, pointers, kinds, history, steps, embeddings, nullptr, nullptr, rows, true, false);
+            return;
+        }
         float* rows = verified_rows<M>(d, layer, steps);
         ple_state_check<M>(d, history, snapshot, kept);
         check(hipMemcpyAsync(snapshot, history, 10 * S * 4, hipMemcpyDeviceToDevice, d.stream));

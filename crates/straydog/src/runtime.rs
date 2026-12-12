@@ -235,6 +235,10 @@ pub fn worker_args(settings: &Settings) -> Vec<OsString> {
     if let Some(gib) = settings.expert_ram {
         push("host-expert-bytes", ((gib * (1u64 << 30) as f64) as u64).to_string());
     }
+    // (draft_max = 0 given: the worker leaves DSpark out as well)
+    if settings.no_drafts {
+        args.push("--no-drafts".into());
+    }
     args
 }
 
@@ -494,7 +498,10 @@ pub fn ready_summary(ready: &Value) -> String {
         (Some(rows), Some(from)) if rows > 0 => format!(", up to {rows} rows from a read of {from} new tokens"),
         _ => placement["prefill_wide_note"].as_str().map_or_else(String::new, |note| format!(" ({note})")),
     };
-    let spec_label = if drafts > 0 {
+    // (Inkling-2-Mini's DSpark drafter, placed: it drafts with no `speculative_drafts` of its own)
+    let spec_label = if placement["dspark"] == true {
+        "DSpark drafter".to_string()
+    } else if drafts > 0 {
         let kind = ready["speculation"]
             .as_array()
             .and_then(|list| list.first())
@@ -591,7 +598,8 @@ fn exit_status(status: &std::process::ExitStatus) -> String {
 /// finds it is a line a start. A read's phases (STRAYDOG_PREFILL_PHASES) are what that switch asks for: written only with it set. A failed
 /// request whose reset failed too keeps its original failure here: the request's own error says only that the reset failed (a GPU fault is
 /// found at the reset's wait), and the operation that faulted, with its file and line, was otherwise only in a --verbose log; and so does the
-/// line that says where in the request a fatal failure came (the prompt's read or the reply, the banks locked, the GPUs' budgets).
+/// line that says where in the request a fatal failure came (the prompt's read or the reply, the banks locked, the GPUs' budgets). A K/V
+/// grown ahead between requests is a line a growth, a few a conversation.
 fn stays_in_the_log(line: &str) -> bool {
     ["Straydog warm", "Straydog filled", "Straydog stopped warming", "Straydog cannot warm", "Straydog host banks", "Straydog speed first",
      "Straydog prefix", "Straydog conversation", "Straydog layer trace:", "Straydog CPU experts", "Straydog GPU read-only host registration:",
@@ -599,7 +607,7 @@ fn stays_in_the_log(line: &str) -> bool {
      "Straydog copies:", "Straydog row proofs:", "Straydog layer split", "Straydog expert slots by device", "Straydog pipelined",
      "Straydog state digest", "Straydog pass:", "Straydog assist profile:", "Straydog expert reuse", "Straydog vision", "Straydog row cache:",
      "Straydog DSpark calibration", "Straydog memory at the start", "PHASES ", "Straydog could not reset after a failed generation",
-     "Straydog failure place: ", "Straydog gather ahead", "Straydog host tier", "Straydog trees:"]
+     "Straydog failure place: ", "Straydog gather ahead", "Straydog host tier", "Straydog trees:", "Straydog K/V:", "WARN Straydog K/V:"]
         .iter().any(|start| line.starts_with(start))
 }
 
@@ -688,7 +696,12 @@ fn partial_summary(detail: &Value, timings: &Value) -> String {
                                                             number("prefill_bank_wait_seconds").unwrap_or(0.0)),
             _ => String::new(),
         };
-        format!("; prefill layers first,{passes} {} rows a batch{held}{moved}{banks}", timings["prefill_batch_rows"].as_u64().unwrap_or(0))
+        // (the experts the expert slots kept through the pass: the reply's first tokens find them there, where a pool let go whole was filled again)
+        let kept = match number("prefill_slots_kept") {
+            Some(kept) => format!(", {kept:.0} experts kept in the slots"),
+            None => String::new(),
+        };
+        format!("; prefill layers first,{passes} {} rows a batch{held}{moved}{banks}{kept}", timings["prefill_batch_rows"].as_u64().unwrap_or(0))
     } else {
         // (a long prompt's layer order considered and not taken: the rows it could have had, the banks and the memory they had now)
         let policy = &timings["layer_prefill_policy"];
@@ -2473,6 +2486,9 @@ mod tests {
         };
         let with = request_summary(&event(json!({"prefill_layer_passes": 4, "prefill_layer_rows": 65536})), None);
         assert!(with.contains("; prefill layers first, in 4 passes of up to 65536 rows, 2048 rows a batch"), "{with}");
+        // (and the experts the slots kept through it, where the pool lent the pass only what it takes)
+        let kept = request_summary(&event(json!({"prefill_layer_passes": 1, "prefill_layer_rows": 114688, "prefill_slots_kept": 2304})), None);
+        assert!(kept.contains("2048 rows a batch, 2304 experts kept in the slots"), "{kept}");
         // (and the hidden rows it moved to the GPU and back, where the engine timed them)
         let moved = request_summary(&event(json!({"prefill_layer_passes": 16, "prefill_layer_rows": 16384, "prefill_rows_up_bytes": 491.2e9,
                                                   "prefill_rows_up_seconds": 31.04, "prefill_rows_down_bytes": 491.2e9,
@@ -2537,6 +2553,7 @@ mod tests {
     #[test]
     fn the_drafts_a_pass_offers_are_said_in_the_log() {
         assert!(stays_in_the_log("Straydog drafts: 0 18.2 ms/token, 1 16.9, 2 17.4 (accepted 0.93, 0.71); keeping 1"));
+        assert!(stays_in_the_log("Straydog K/V: grown ahead between requests, 40960 -> 57344 positions in 0.28 s"));
         assert!(stays_in_the_log("Straydog drafts: 0 41.0 ms/token, 1 23.8, 2 18.5, 3 16.5 (accepted 0.77, 0.56, 0.33); now 3 (was 1)"));
         assert!(stays_in_the_log("Straydog copies: 1 draft 5.9 ms/token, 3 drafts 4.8 (a pass of 2 rows 11.7, 4 rows 19.0 ms; kept 0.99); taking 3"));
         assert!(stays_in_the_log("Straydog host banks: 14 of 48 layers page-locked"));
@@ -2654,6 +2671,13 @@ mod tests {
         let mut plain = ready.clone();
         plain["placement"]["dspark"] = Value::Null;
         assert!(!ready_summary(&plain).contains("DSpark"));
+        // (Inkling-2-Mini's placement says it with a flag: its line said "no speculation" while DSpark drafted)
+        let inkling = json!({"quantization": "UD-Q8_K_XL", "context": 177204, "speculative_drafts": 0, "gpu": {"name": "g"},
+                             "placement": {"dspark": true, "prefill_batch_size": null}});
+        assert!(ready_summary(&inkling).contains(", DSpark drafter, ") && !ready_summary(&inkling).contains("no speculation"), "{}", ready_summary(&inkling));
+        let mut without = inkling.clone();
+        without["placement"]["dspark"] = json!(false);
+        assert!(ready_summary(&without).contains("no speculation"), "{}", ready_summary(&without));
     }
 
     /// The ready line says what the placement's first choice would have needed, when the VRAM did not hold it.

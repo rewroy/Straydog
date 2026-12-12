@@ -132,6 +132,13 @@ void* create_hybrid_moe(Device& d, void* const* pointers, const int* kinds, cons
     for (size_t i = 0; i < 5; ++i) plan->weights.push_back(dense[i]);
     plan->slot_of.assign(experts, -1);
     plan->usage.assign(experts, 0);
+    plan->usage_fast.assign(experts, 0);
+    plan->usage_slow.assign(experts, 0);
+    plan->usage_prompt_base.assign(experts, 0);
+    plan->usage_prompt_ema.assign(experts, 0);
+    plan->usage_slow_weight = 0.0;
+    plan->usage_prompt_tokens = 0.0;
+    plan->usage_in_prompt = false;
     plan->routed_gpu.assign(experts, 0); plan->routed_host.assign(experts, 0);
     std::vector<MoeGroup> groups(experts + 1);
     for (size_t group = 0; group <= experts; ++group)
@@ -189,25 +196,53 @@ struct ExpertCacheLayout {
 ExpertCacheLayout expert_cache_layout(Device& d, size_t arena, bool assign_groups=true) {
     ExpertCacheLayout result;
     result.arena=arena;
-    std::vector<std::pair<size_t, ResidentMoe*>> layers;
-    for (auto& item : d.resident) if (item.second->hybrid) layers.emplace_back(expert_slot_bytes(*item.second), item.second.get());
-    std::sort(layers.begin(), layers.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first < b.first : a.second < b.second; });
-    struct Group { size_t bytes, layers; };
+    std::vector<std::pair<size_t, ResidentMoe*>> layers, drafters;
+    for (auto& item : d.resident) if (item.second->hybrid) {
+        if (item.second->drafter) drafters.emplace_back(expert_slot_bytes(*item.second), item.second.get());
+        else layers.emplace_back(expert_slot_bytes(*item.second), item.second.get());
+    }
+    auto by_size = [](const auto& a, const auto& b) { return a.first != b.first ? a.first < b.first : a.second < b.second; };
+    std::sort(layers.begin(), layers.end(), by_size);
+    std::sort(drafters.begin(), drafters.end(), by_size);
+    struct Group { size_t bytes, shares, cap; bool drafter; };
     std::vector<Group> groups;
     size_t floor_bytes = 0;
     for (const auto& layer : layers) {
-        if (groups.empty() || layer.first > floor_bytes + floor_bytes / 10) { groups.push_back({layer.first, 0}); floor_bytes = layer.first; }
+        if (groups.empty() || layer.first > floor_bytes + floor_bytes / 10) { groups.push_back({layer.first, 0, 0, false}); floor_bytes = layer.first; }
         groups.back().bytes = (layer.first + 255) / 256 * 256;
-        ++groups.back().layers;
+        groups.back().shares += 2;
+        groups.back().cap += layer.second->experts;
         if (assign_groups) layer.second->slot_group = uint8_t(groups.size() - 1);
     }
-    size_t weight = 0;
-    for (const Group& group : groups) weight += group.bytes * group.layers;
+    // Give the unpipelined MTP drafter layer its own size group at 3.0x a pipelined decoder layer's share
+    // (capped at its expert count) so it does not compete with the last decoder layer and reaches 100%
+    // residency (pure-GPU fused draft graph) on 16 GB+ GPUs while scaling gracefully on smaller cards.
+    for (const auto& layer : drafters) {
+        const size_t stride = (layer.first + 255) / 256 * 256;
+        groups.push_back({stride, 6, layer.second->experts, true});
+        if (assign_groups) layer.second->slot_group = uint8_t(groups.size() - 1);
+    }
+    size_t total_weight = 0, decoder_weight = 0;
+    for (const Group& group : groups) {
+        total_weight += group.bytes * group.shares;
+        if (!group.drafter) decoder_weight += group.bytes * group.shares;
+    }
     for (const auto& group : groups) { result.stride.push_back(group.bytes); result.counts.push_back(0); }
+    std::vector<size_t> wanted(groups.size(), 0);
+    size_t drafter_arena = 0;
+    for (size_t g = 0; g < groups.size() && total_weight; ++g) {
+        if (!groups[g].drafter) continue;
+        wanted[g] = std::min(groups[g].cap, size_t(double(arena) * double(groups[g].shares) / double(total_weight)));
+        drafter_arena += wanted[g] * groups[g].bytes;
+    }
+    const size_t rem_arena = arena > drafter_arena ? arena - drafter_arena : 0;
+    for (size_t g = 0; g < groups.size() && decoder_weight; ++g) {
+        if (groups[g].drafter) continue;
+        wanted[g] = size_t(double(rem_arena) * double(groups[g].shares) / double(decoder_weight));
+    }
     size_t at = 0;
-    for (size_t g = 0; g < groups.size() && weight; ++g) {
-        const size_t count = size_t(double(arena) * double(groups[g].layers) / double(weight));
-        for (size_t i = 0; i < count; ++i, at += groups[g].bytes) {
+    for (size_t g = 0; g < groups.size(); ++g) {
+        for (size_t i = 0; i < wanted[g]; ++i, at += groups[g].bytes) {
             result.at.push_back(at);
             result.group.push_back(uint8_t(g));
             ++result.counts[g];
@@ -215,6 +250,11 @@ ExpertCacheLayout expert_cache_layout(Device& d, size_t arena, bool assign_group
     }
     size_t scratch=0;
     for (const auto& layer:layers) if (slot_soa_plan(*layer.second))
+        for (size_t role=0;role<2;++role) {
+            const Matrix& matrix=layer.second->weights[role];
+            scratch=std::max(scratch,(matrix.rows*matrix.row_bytes+255)/256*256);
+        }
+    for (const auto& layer:drafters) if (slot_soa_plan(*layer.second))
         for (size_t role=0;role<2;++role) {
             const Matrix& matrix=layer.second->weights[role];
             scratch=std::max(scratch,(matrix.rows*matrix.row_bytes+255)/256*256);
@@ -431,6 +471,7 @@ void rollback_expert_slots(Device& d, size_t added) {
     }
     d.slots.stage = 0; d.slots.chunk = 0; d.slots.bytes = 0; d.slots.cache = 0; d.slots.arena = 0; d.slots.soa_scratch=0;
     d.slots.at.clear(); d.slots.group.clear(); d.slots.owner.clear(); d.slots.pending.clear();
+    d.slots.pending_settled = 0; d.slots.pending_landed.store(0, std::memory_order_relaxed);
     d.hybrid_sequence = 0;
 }
 void create_expert_slots(Device& d, size_t cache, size_t stage, size_t slot_bytes, bool mirror) {
@@ -450,7 +491,7 @@ void create_expert_slots(Device& d, size_t cache, size_t stage, size_t slot_byte
         d.slots.stage = stage; d.slots.bytes = slot_bytes;
         if (cache != 0 && d.slots.retained_requested && !d.slots.retained_disabled) {
             try { expert_cache_make_segmented(d,cache*slot_bytes,extra); }
-            catch (const ExpertCacheOOM&) { d.slots.retained_disabled=true; }
+            catch (const ExpertCacheOOM&) { d.slots.retained_disabled=true; d.slots.retained_why=13; }
         }
         if (!d.slots.segmented) {
             if (d.slots.retained_requested) d.slots.base=expert_cache_allocate(d,bytes,d.slots.base_reserve);
@@ -552,6 +593,30 @@ void set_expert(Device& d, ResidentMoe& plan, size_t expert, uint8_t* base, hipS
     auto* entry = static_cast<MoeGroup*>(plan.table) + expert;
     check(hipMemcpyAsync(entry, &plan.weights[expert * 3], 3 * sizeof(Matrix), hipMemcpyHostToDevice, stream));
 }
+extern "C" void sd_cpu_stream_copy(void* dst, const void* src, size_t bytes);
+
+inline bool hybrid_yield_swap_enabled() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static const bool enabled = [] {
+        const char* p = std::getenv("STRAYDOG_YIELD_SWAP");
+        return !p || std::string(p) != "0";
+    }();
+    return enabled;
+#endif
+}
+
+inline void hybrid_copier_yield_if_cpu_busy(Device& d) {
+    if (!d.cpu_experts_active.load(std::memory_order_acquire)) return;
+    d.copier_waiting.fetch_add(1, std::memory_order_seq_cst);
+    if (d.cpu_experts_active.load(std::memory_order_seq_cst)) {
+        std::unique_lock<std::mutex> lock(d.copier_mutex);
+        d.copier_cv.wait(lock, [&]() { return !d.cpu_experts_active.load(std::memory_order_acquire); });
+    }
+    d.copier_waiting.fetch_sub(1, std::memory_order_relaxed);
+}
+
 void copy_expert(Device& d, const ResidentMoe& plan, size_t expert, uint8_t* base, hipStream_t stream) {
     size_t offset = 0;
     for (size_t role = 0; role < 3; ++role) {
@@ -829,16 +894,37 @@ void hybrid_point_staged(Device& d, ResidentMoe& plan, const size_t* experts, si
     check(hipGetLastError());
 }
 #endif
-// Routing scores are exponential moving averages over tokens (factor per token),
-// so recent prompt and decode routing decide residency and every layer's scores
-// are comparable: the cache holds the globally highest (layer, expert) scores.
-// A prompt batch counts its head as a uniform average and its last tokens one by
-// one, so the end of the prompt (the request itself) weighs most.
+// Routing scores blend a short-window EMA (hybrid_fast_decay) with a long-window
+// decode-only EMA (hybrid_slow_decay), both normalized to the reference scale
+// 1 / (1 - hybrid_token_decay) so every layer's scores stay comparable and the
+// hysteresis threshold remains invariant:
+// - The short EMA reacts within a few tokens without letting a single one-off hit
+//   evict warm residents (0.97 vs 0.95).
+// - The slow decode EMA retains session-recurring experts (reasoning, tool calls,
+//   formatting) across long prose replies so turn boundaries do not start cold.
+// - Once a token has been decoded, a whole prompt (even across multiple batches of
+//   a layer-order pass) moves the fast EMA by at most hybrid_prompt_tokens decoded
+//   tokens and never overwrites the slow decode EMA. Before decoding starts, the
+//   first prompt replaces the warm-start scores as before.
 double hybrid_token_decay = 0.95;
+constexpr double hybrid_fast_decay = 0.97;
+constexpr double hybrid_slow_decay = 0.999;
+constexpr double hybrid_slow_weight = 0.40;
+constexpr double hybrid_prompt_tokens = 8;
+static void hybrid_combine_usage(ResidentMoe& plan) {
+    if (!plan.usage_decoded || plan.usage_slow_weight <= 0.0) {
+        plan.usage = plan.usage_fast;
+        return;
+    }
+    const double fast_w = 1.0 - hybrid_slow_weight * plan.usage_slow_weight;
+    for (size_t expert = 0; expert < plan.experts; ++expert)
+        plan.usage[expert] = fast_w * plan.usage_fast[expert] + hybrid_slow_weight * plan.usage_slow[expert];
+}
 void hybrid_observe_batch(ResidentMoe& plan, const unsigned* counts, size_t tokens, const int32_t* tail, size_t tail_tokens, size_t top_k) {
-    const double decay = hybrid_token_decay;
+    const double decay = hybrid_fast_decay;
+    const double step_gain = (1.0 - decay) / (1.0 - hybrid_token_decay);
     std::vector<double> recent(plan.experts, 0.0), tail_counts(plan.experts, 0.0);
-    double weight = 1;
+    double weight = step_gain;
     for (size_t t = tail_tokens; t-- > 0; weight *= decay)
         for (size_t route = 0; route < top_k; ++route) {
             const size_t expert = size_t(tail[t * top_k + route]);
@@ -846,10 +932,35 @@ void hybrid_observe_batch(ResidentMoe& plan, const unsigned* counts, size_t toke
             recent[expert] += weight; tail_counts[expert] += 1;
         }
     const size_t head = tokens - tail_tokens;
-    const double keep = std::pow(decay, double(tokens));
     const double head_weight = head ? weight * (1 - std::pow(decay, double(head))) / ((1 - decay) * double(head)) : 0;
-    for (size_t expert = 0; expert < plan.experts; ++expert)
-        plan.usage[expert] = plan.usage[expert] * keep + (counts[expert] - tail_counts[expert]) * head_weight + recent[expert];
+    if (plan.usage_decoded) {
+        if (!plan.usage_in_prompt) {
+            plan.usage_in_prompt = true;
+            plan.usage_prompt_base = plan.usage_fast;
+            plan.usage_prompt_ema.assign(plan.experts, 0.0);
+            plan.usage_prompt_tokens = 0.0;
+        }
+        const double batch_decay = std::pow(decay, double(tokens));
+        for (size_t expert = 0; expert < plan.experts; ++expert) {
+            const double contrib = (counts[expert] - tail_counts[expert]) * head_weight + recent[expert];
+            plan.usage_prompt_ema[expert] = plan.usage_prompt_ema[expert] * batch_decay + contrib;
+        }
+        plan.usage_prompt_tokens += double(tokens);
+        const double total_whole = std::pow(decay, plan.usage_prompt_tokens);
+        const double keep = std::pow(decay, std::min(plan.usage_prompt_tokens, hybrid_prompt_tokens));
+        const double denom = 1.0 - total_whole;
+        const double scale = (plan.usage_prompt_tokens > 0 && denom > 1e-12) ? (1.0 - keep) / denom : 0.0;
+        for (size_t expert = 0; expert < plan.experts; ++expert)
+            plan.usage_fast[expert] = plan.usage_prompt_base[expert] * keep + plan.usage_prompt_ema[expert] * scale;
+    } else {
+        const double whole = std::pow(decay, double(tokens));
+        const double keep = whole;
+        const double denom = 1.0 - whole;
+        const double scale = (tokens && denom > 1e-12) ? (1.0 - keep) / denom : 0.0;
+        for (size_t expert = 0; expert < plan.experts; ++expert)
+            plan.usage_fast[expert] = plan.usage_fast[expert] * keep + ((counts[expert] - tail_counts[expert]) * head_weight + recent[expert]) * scale;
+    }
+    hybrid_combine_usage(plan);
 }
 // (an entry: the counts, then from deferred_tail_offset the last routes, top_k a token; deferred_slots entries, 4 MiB page-locked)
 void observe_deferred(Device& d, bool all) {
@@ -900,8 +1011,17 @@ bool defer_observation(Device& d, ResidentMoe& plan, const unsigned* counts, siz
 }
 // (`selected`: a token's top_k routes)
 void hybrid_observe_token(ResidentMoe& plan, const size_t* selected, size_t top_k) {
-    for (double& value : plan.usage) value *= hybrid_token_decay;
-    for (size_t route = 0; route < top_k; ++route) plan.usage[selected[route]] += 1;
+    constexpr double fast_step = (1.0 - hybrid_fast_decay) / (1.0 - 0.95);
+    constexpr double slow_step = (1.0 - hybrid_slow_decay) / (1.0 - 0.95);
+    plan.usage_decoded = true;
+    plan.usage_in_prompt = false;
+    plan.usage_prompt_tokens = 0.0;
+    for (double& value : plan.usage_fast) value *= hybrid_fast_decay;
+    for (size_t route = 0; route < top_k; ++route) plan.usage_fast[selected[route]] += fast_step;
+    for (double& value : plan.usage_slow) value *= hybrid_slow_decay;
+    for (size_t route = 0; route < top_k; ++route) plan.usage_slow[selected[route]] += slow_step;
+    plan.usage_slow_weight = plan.usage_slow_weight * hybrid_slow_decay + (1.0 - hybrid_slow_decay);
+    hybrid_combine_usage(plan);
 }
 
 // Swap in higher-scoring experts. Table switches run in stream order through
@@ -922,32 +1042,48 @@ void hybrid_point_list(Device& d, ResidentMoe& plan, const std::vector<std::pair
     }
     check(hipGetLastError());
 }
-// Swapped-in experts become visible only after their copies have landed; until
-// then they stay absent (CPU in decode, streamed in prefill). Returns false while
-// the copies are still in flight and `wait` is not set.
-bool hybrid_settle(Device& d, bool wait) {
-    if (d.slots.pending.empty()) return true;
-    if (d.copier) {
-        if (!wait && d.copier->busy()) return false;
-        d.copier->wait();   // the copies are issued and d.swapped is recorded (or the failure rethrown)
-    }
-    if (wait) check(hipEventSynchronize(d.swapped));
-    else {
-        const hipError_t state = hipEventQuery(d.swapped);
-        if (state == hipErrorNotReady) return false;
-        check(state);
-    }
+static void hybrid_publish_pending(Device& d, size_t begin, size_t end) {
+    if (begin >= end) return;
     std::unordered_map<ResidentMoe*, std::vector<std::pair<size_t, const uint8_t*>>> loaded;
-    for (const size_t slot : d.slots.pending) {
+    for (size_t i = begin; i < end; ++i) {
+        const size_t slot = d.slots.pending[i];
         ResidentMoe* plan = d.slots.owner[slot].first;
         const size_t expert = size_t(d.slots.owner[slot].second);
-        uint8_t* base = expert_slot_pointer(d,slot);
+        uint8_t* base = expert_slot_pointer(d, slot);
         loaded[plan].emplace_back(expert, base);
         plan->slot_of[expert] = int32_t(slot);
         plan->weights[expert * 3].data = base;
     }
     for (const auto& item : loaded) hybrid_point_list(d, *item.first, item.second);
+}
+// Swapped-in experts become visible only after their copies have landed; until
+// then they stay absent (CPU in decode, streamed in prefill). Returns false while
+// the copies are still in flight and `wait` is not set. During bulk ping-pong refills,
+// already-landed hottest prefixes are published incrementally into GPU slot tables.
+bool hybrid_settle(Device& d, bool wait) {
+    if (d.slots.pending.empty()) return true;
+    auto publish_ready = [&]() {
+        const size_t ready = std::min(d.slots.pending.size(), d.slots.pending_landed.load(std::memory_order_acquire));
+        const size_t delta = ready > d.slots.pending_settled ? ready - d.slots.pending_settled : 0;
+        if (delta >= (d.slots.pending_settled == 0 ? 16 : 64)) {
+            hybrid_publish_pending(d, d.slots.pending_settled, ready);
+            d.slots.pending_settled = ready;
+        }
+    };
+    if (d.copier) {
+        if (!wait && d.copier->busy()) { publish_ready(); return false; }
+        d.copier->wait();   // the copies are issued and d.swapped is recorded (or the failure rethrown)
+    }
+    if (wait) check(hipEventSynchronize(d.swapped));
+    else {
+        const hipError_t state = hipEventQuery(d.swapped);
+        if (state == hipErrorNotReady) { publish_ready(); return false; }
+        check(state);
+    }
+    hybrid_publish_pending(d, d.slots.pending_settled, d.slots.pending.size());
     d.slots.pending.clear();
+    d.slots.pending_settled = 0;
+    d.slots.pending_landed.store(0, std::memory_order_relaxed);
     return true;
 }
 
@@ -1003,7 +1139,7 @@ void restore_expert_slots(Device& d, size_t cache) {
             kv_clear_graphs(d);
             d.slots.restore_cap_live=false;
             return;
-        } catch (const ExpertCacheOOM&) { d.slots.retained_disabled=true; }
+        } catch (const ExpertCacheOOM&) { d.slots.retained_disabled=true; d.slots.retained_why=14; }
     }
     // The budget was measured at the start: other programs may hold what it counted by now, and a sequence must not die of that
     // when the experts that find no slot can run on the CPU. A smaller pool, then, down to the stage alone.
@@ -1038,6 +1174,12 @@ void restore_expert_slots(Device& d, size_t cache) {
 // and hybrid_settle maps them once loaded. A refresh in flight skips the round.
 void hybrid_rebalance(Device& d, size_t max_swaps, bool wait) {
     observe_deferred(d, true);
+    // A rebalance after prefill completes the prompt's observation window even for single-token
+    // (prefill-only) requests that never call hybrid_observe_token.
+    for (auto& item : d.resident) if (item.second->hybrid) {
+        item.second->usage_in_prompt = false;
+        item.second->usage_prompt_tokens = 0.0;
+    }
     if (!d.slots.base || !hybrid_settle(d, wait)) return;
     struct Entry { ResidentMoe* plan; size_t expert; double score; };
     const auto order = [](const Entry& a, const Entry& b) {
@@ -1069,16 +1211,17 @@ void hybrid_rebalance(Device& d, size_t max_swaps, bool wait) {
         }
         kept.insert(std::upper_bound(kept.begin(), kept.end(), entry, before), entry);
     };
+    for (size_t slot = 0; slot < d.slots.cache; ++slot) if (!d.slots.owner[slot].first) free_slots[d.slots.group[slot]].push_back(slot);
     if (!listed) for (size_t g = 0; g < group_count; ++g) { residents[g].reserve(max_swaps + 1); waiting[g].reserve(max_swaps + 1); }
     for (auto& item : d.resident) {
         if (!item.second->hybrid) continue;
         ResidentMoe& plan = *item.second;
+        const bool fill_cold = plan.drafter && !free_slots[plan.slot_group].empty();
         for (size_t expert = 0; expert < plan.experts; ++expert) {
             if (plan.slot_of[expert] >= 0) keep(residents[plan.slot_group], {&plan, expert, plan.usage[expert]}, weakest, false);
-            else if (plan.slot_of[expert] == -1 && plan.usage[expert] > 0) keep(waiting[plan.slot_group], {&plan, expert, plan.usage[expert]}, order, true);
+            else if (plan.slot_of[expert] == -1 && (plan.usage[expert] > 0 || fill_cold)) keep(waiting[plan.slot_group], {&plan, expert, plan.usage[expert]}, order, true);
         }
     }
-    for (size_t slot = 0; slot < d.slots.cache; ++slot) if (!d.slots.owner[slot].first) free_slots[d.slots.group[slot]].push_back(slot);
     std::vector<Entry> candidates;
     for (size_t g = 0; g < group_count; ++g) {
         candidates.insert(candidates.end(), waiting[g].begin(), waiting[g].end());
@@ -1088,23 +1231,43 @@ void hybrid_rebalance(Device& d, size_t max_swaps, bool wait) {
     std::sort(candidates.begin(), candidates.end(), order);
     std::unordered_map<ResidentMoe*, std::vector<std::pair<size_t, const uint8_t*>>> released;
     std::vector<size_t> victim(group_count, 0), next_free(group_count, 0);
-    for (const Entry& candidate : candidates) {
+    // Fill empty slots across every size group first so bounded refreshes never leave
+    // vacant slots behind while spending their budget evicting live residents.
+    size_t total_free = 0;
+    for (size_t g = 0; g < group_count; ++g) total_free += free_slots[g].size();
+    const size_t evict_cap = (!wait && max_swaps && total_free)
+        ? (max_swaps > total_free ? max_swaps - total_free : 0)
+        : (max_swaps ? max_swaps : SIZE_MAX);
+    std::vector<uint8_t> taken(candidates.size(), 0);
+    for (size_t ci = 0; ci < candidates.size(); ++ci) {
         if (max_swaps && d.slots.pending.size() == max_swaps) break;
+        const Entry& candidate = candidates[ci];
         const size_t g = candidate.plan->slot_group;
-        size_t slot;
-        if (next_free[g] < free_slots[g].size()) slot = free_slots[g][next_free[g]++];
-        else {
-            // Hysteresis: replace only clearly weaker residents.
-            if (victim[g] == residents[g].size() || candidate.score <= residents[g][victim[g]].score * 1.25 + 0.05) continue;
-            const Entry& old = residents[g][victim[g]++];
-            slot = size_t(old.plan->slot_of[old.expert]);
-            released[old.plan].emplace_back(old.expert, nullptr);
-            old.plan->slot_of[old.expert] = -1;
-            old.plan->weights[old.expert * 3].data = nullptr;
-        }
+        if (next_free[g] >= free_slots[g].size()) continue;
+        const size_t slot = free_slots[g][next_free[g]++];
+        taken[ci] = 1;
         candidate.plan->slot_of[candidate.expert] = -2;   // loading
         d.slots.owner[slot] = {candidate.plan, int32_t(candidate.expert)};
         d.slots.pending.push_back(slot);
+    }
+    size_t evicted = 0;
+    for (size_t ci = 0; ci < candidates.size(); ++ci) {
+        if (max_swaps && d.slots.pending.size() == max_swaps) break;
+        if (evicted >= evict_cap) break;
+        if (taken[ci]) continue;
+        const Entry& candidate = candidates[ci];
+        const size_t g = candidate.plan->slot_group;
+        // Hysteresis: replace only clearly weaker residents.
+        if (victim[g] == residents[g].size() || candidate.score <= residents[g][victim[g]].score * 1.25 + 0.05) continue;
+        const Entry& old = residents[g][victim[g]++];
+        const size_t slot = size_t(old.plan->slot_of[old.expert]);
+        released[old.plan].emplace_back(old.expert, nullptr);
+        old.plan->slot_of[old.expert] = -1;
+        old.plan->weights[old.expert * 3].data = nullptr;
+        candidate.plan->slot_of[candidate.expert] = -2;   // loading
+        d.slots.owner[slot] = {candidate.plan, int32_t(candidate.expert)};
+        d.slots.pending.push_back(slot);
+        ++evicted;
     }
     if (d.slots.pending.empty()) return;
     for (const auto& item : released) hybrid_point_list(d, *item.first, item.second);
@@ -1119,10 +1282,90 @@ void hybrid_rebalance(Device& d, size_t max_swaps, bool wait) {
     std::vector<Copy> copies;
     for (const size_t slot : d.slots.pending)
         copies.push_back({d.slots.owner[slot].first, size_t(d.slots.owner[slot].second), expert_slot_pointer(d,slot)});
-    auto issue = [&d, copies]() {
-        for (const Copy& copy : copies) prefetch_experts(d, *copy.plan, &copy.expert, 1);
-        for (const Copy& copy : copies) copy_expert(d, *copy.plan, copy.expert, copy.base, d.copy_stream);
-        check(hipEventRecord(d.swapped, d.copy_stream));
+    d.slots.pending_settled = 0;
+    d.slots.pending_landed.store(0, std::memory_order_relaxed);
+    const bool yield_staged = !wait && d.copier && d.slots.host && d.slots.chunk >= 2 && hybrid_yield_swap_enabled();
+    auto issue = [&d, copies, yield_staged]() {
+        const size_t half = std::max<size_t>(1, d.slots.chunk / 2);
+        const bool pingpong = yield_staged && copies.size() > d.slots.chunk;
+        hipEvent_t half_done[2] = {nullptr, nullptr};
+        bool armed[2] = {false, false};
+        size_t half_end[2] = {0, 0};
+        if (pingpong) {
+            for (int b = 0; b < 2; ++b) check(hipEventCreateWithFlags(&half_done[b], hipEventDisableTiming));
+        }
+        try {
+            if (!pingpong) {
+                for (const Copy& copy : copies) prefetch_experts(d, *copy.plan, &copy.expert, 1);
+            }
+            for (size_t idx = 0; idx < copies.size(); ++idx) {
+                const size_t local = pingpong ? (idx % half) : idx;
+                const int buf = pingpong ? int((idx / half) & 1) : 0;
+                if (pingpong && local == 0) {
+                    if (armed[buf]) {
+                        check(hipEventSynchronize(half_done[buf]));
+                        armed[buf] = false;
+                        // All copies up to half_end[buf] are now device-wide visible in VRAM.
+                        d.slots.pending_landed.store(half_end[buf], std::memory_order_release);
+                    }
+                    const size_t end = std::min(copies.size(), idx + half);
+                    for (size_t j = idx; j < end; ++j) prefetch_experts(d, *copies[j].plan, &copies[j].expert, 1);
+                }
+                const Copy& copy = copies[idx];
+                const ResidentMoe& plan = *copy.plan;
+                const bool already_pinned = plan.mapped[0] != nullptr || expert_tiered(plan, copy.expert);
+                if (!yield_staged || already_pinned) {
+                    copy_expert(d, plan, copy.expert, copy.base, d.copy_stream);
+                } else {
+                    const size_t slot_idx = pingpong ? (size_t(buf) * half + local) : idx;
+                    uint8_t* stage = d.slots.host + slot_idx * d.slots.bytes;
+                    size_t offset = 0;
+                    bool any_soa = false;
+                    constexpr size_t chunk_bytes = 65536;
+                    for (size_t role = 0; role < 3; ++role) {
+                        const uint8_t* source = expert_host(plan, role, copy.expert);
+                        const size_t total = plan.host_bytes[role];
+                        any_soa |= slot_soa_layout(d, plan, copy.base, role);
+                        for (size_t pos = 0; pos < total; pos += chunk_bytes) {
+                            // Only yield to CPU experts on small steady-state swaps; during bulk refills
+                            // (pingpong), yielding starves slot refilling while empty slots keep the CPU busy.
+                            if (!pingpong) hybrid_copier_yield_if_cpu_busy(d);
+                            BankReading reading(d);
+                            const size_t step = std::min(chunk_bytes, total - pos);
+                            sd_cpu_stream_copy(stage + offset + pos, source + pos, step);
+                        }
+                        offset += total;
+                    }
+                    if (!any_soa) {
+                        check(hipMemcpyAsync(copy.base, stage, offset, hipMemcpyHostToDevice, d.copy_stream));
+                    } else {
+                        size_t role_off = 0;
+                        for (size_t role = 0; role < 3; ++role) {
+                            const size_t total = plan.host_bytes[role];
+                            if (slot_soa_layout(d, plan, copy.base, role)) {
+                                uint8_t* scratch = expert_scratch_pointer(d);
+                                check(hipMemcpyAsync(scratch, stage + role_off, total, hipMemcpyHostToDevice, d.copy_stream));
+                                const Matrix& matrix = plan.weights[role];
+                                expert_soa_pack_launch(scratch, copy.base + role_off, matrix.kind, matrix.rows, matrix.cols, d.copy_stream);
+                            } else {
+                                check(hipMemcpyAsync(copy.base + role_off, stage + role_off, total, hipMemcpyHostToDevice, d.copy_stream));
+                            }
+                            role_off += total;
+                        }
+                    }
+                }
+                if (pingpong && (local + 1 == half || idx + 1 == copies.size())) {
+                    check(hipEventRecord(half_done[buf], d.copy_stream));
+                    armed[buf] = true;
+                    half_end[buf] = idx + 1;
+                }
+            }
+            check(hipEventRecord(d.swapped, d.copy_stream));
+        } catch (...) {
+            for (int b = 0; b < 2; ++b) if (half_done[b]) cleanup(hipEventDestroy(half_done[b]));
+            throw;
+        }
+        for (int b = 0; b < 2; ++b) if (half_done[b]) cleanup(hipEventDestroy(half_done[b]));
     };
     if (wait || !d.copier) issue();
     else d.copier->run(std::move(issue));
@@ -1439,6 +1682,15 @@ inline bool hybrid_refresh_due(Device& d) {
 }
 
 
+// A layer's table entries after its bank: the experts a slot still holds (a pool lent only in part, sd_expert_slots_lend) point at their
+// slots again, the others are absent.
+static std::vector<std::pair<size_t, const uint8_t*>> prefill_bank_after(const ResidentMoe& plan) {
+    std::vector<std::pair<size_t, const uint8_t*>> entries;
+    entries.reserve(plan.experts);
+    for (size_t expert = 0; expert < plan.experts; ++expert)
+        entries.emplace_back(expert, plan.slot_of[expert] >= 0 ? plan.weights[expert * 3].data : nullptr);
+    return entries;
+}
 // A whole prompt segment uses one layer at a time. Its table may point into a borrowed bank pool only until it is cleared.
 void clear_prefill_bank(Device& d) {
     // (a bank loading ahead on its thread: its copies issued, or its failure, which a commit would have said, left behind)
@@ -1452,9 +1704,7 @@ void clear_prefill_bank(Device& d) {
     observe_deferred(d, true);
     if (!d.layer_prefill_plan) return;
     auto& plan = *d.layer_prefill_plan;
-    std::vector<std::pair<size_t, const uint8_t*>> absent;
-    for (size_t expert = 0; expert < plan.experts; ++expert) absent.emplace_back(expert, nullptr);
-    hybrid_point_list(d, plan, absent);
+    hybrid_point_list(d, plan, prefill_bank_after(plan));
     check(hipStreamSynchronize(d.stream));
     plan.layer_prefill = false;
     d.layer_prefill_plan = nullptr;
@@ -1467,9 +1717,7 @@ void clear_prefill_bank(Device& d) {
 void release_prefill_bank_behind(Device& d) {
     if (!d.layer_prefill_plan) return;
     auto& plan = *d.layer_prefill_plan;
-    std::vector<std::pair<size_t, const uint8_t*>> absent;
-    for (size_t expert = 0; expert < plan.experts; ++expert) absent.emplace_back(expert, nullptr);
-    hybrid_point_list(d, plan, absent);
+    hybrid_point_list(d, plan, prefill_bank_after(plan));
     const int half = d.layer_bank_half;
     if (!d.layer_bank_free[half]) check(hipEventCreateWithFlags(&d.layer_bank_free[half], hipEventDisableTiming));
     check(hipEventRecord(d.layer_bank_free[half], d.stream));
@@ -1491,14 +1739,20 @@ static void point_prefill_bank(Device& d, ResidentMoe& plan, void* storage, uint
 #endif
     const size_t entry = expert_slot_bytes(plan);
     std::vector<std::pair<size_t, const uint8_t*>> loaded;
-    for (size_t expert = 0; expert < plan.experts; ++expert) loaded.emplace_back(expert, bank + expert * entry);
+    size_t copied = 0;
+    // (an expert a slot holds through the pass was not copied into the bank: load_prefill_bank)
+    for (size_t expert = 0; expert < plan.experts; ++expert) {
+        const bool held = plan.slot_of[expert] >= 0;
+        loaded.emplace_back(expert, held ? plan.weights[expert * 3].data : bank + expert * entry);
+        copied += !held;
+    }
     d.layer_prefill_plan = &plan;
     d.layer_prefill_storage = storage;
     hybrid_point_list(d, plan, loaded);
     if (halves) d.layer_bank_half = use;
     else check(hipStreamSynchronize(d.stream));
     plan.layer_prefill = true;
-    d.streamed_experts += plan.experts;
+    d.streamed_experts += copied;
 }
 // `ahead`: the bank goes into the half the computing layer does not use (two halves only), while that layer's compute is still being
 // queued, and the layer's turn points the table at it (commit_prefill_bank): the copies have the rest of that layer's compute to land in.
@@ -1534,8 +1788,9 @@ void load_prefill_bank(Device& d, size_t layer, void* storage, size_t bytes,
     } else {
         clear_prefill_bank(d);
     }
-    if (!plan.hybrid || required > bytes || d.slots.cache || !d.slots.host || d.slots.stage < 2 || !d.cpu)
-        throw std::runtime_error("layer prefill bank needs empty expert cache and staging");
+    // (the slots hold experts through the pass only where the pool lent it what it takes: sd_expert_slots_lend)
+    if (!plan.hybrid || required > bytes || (d.slots.cache && !d.slots.lent) || !d.slots.host || d.slots.stage < 2 || !d.cpu)
+        throw std::runtime_error("layer prefill bank needs an empty or lent expert cache and staging");
     if (sources) {
         for (size_t role = 0; role < 3; ++role)
             if (!source_bytes || !sources[role] || source_bytes[role] != plan.host_bytes[role] * plan.experts)
@@ -1556,7 +1811,13 @@ void load_prefill_bank(Device& d, size_t layer, void* storage, size_t bytes,
     const bool from_copies = sources != nullptr;
     auto* bank = static_cast<uint8_t*>(storage) + (halves ? size_t(use) * half : 0);
     const bool after_free = halves && d.layer_bank_used[use];
-    auto copies = [&d, &plan, layer, required, entry, bank, use, after_free, from_copies, locked_sources, c0 = copied[0], c1 = copied[1], c2 = copied[2]]() {
+    // (the experts a slot still holds through the pass, a pool lent in part (sd_expert_slots_lend), are read in their slots: only the others
+    // are copied, and point_prefill_bank points the table at the slots for those. Listed here: the copies may run on the loader's thread)
+    std::vector<size_t> absent;
+    absent.reserve(plan.experts);
+    for (size_t expert = 0; expert < plan.experts; ++expert) if (plan.slot_of[expert] < 0) absent.push_back(expert);
+    auto copies = [&d, &plan, layer, required, entry, bank, use, after_free, from_copies, locked_sources, c0 = copied[0], c1 = copied[1], c2 = copied[2],
+                   experts = std::move(absent)]() {
     const uint8_t* const own[3] = {c0, c1, c2};
     const uint8_t* const* sources = from_copies ? own : nullptr;
     (void)layer; (void)required; (void)use;
@@ -1564,13 +1825,11 @@ void load_prefill_bank(Device& d, size_t layer, void* storage, size_t bytes,
     const auto since = [](std::chrono::steady_clock::time_point from) {
         return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
     };
-    std::vector<size_t> experts(plan.experts);
-    for (size_t i = 0; i < experts.size(); ++i) experts[i] = i;
 #if defined(STRAYDOG_PREFILL_OBSERVER)
     LayerBankTrace trace(d, layer, required);
     const uint64_t hint_started = layer_trace_tick();
 #endif
-    if (!sources) prefetch_experts(d, plan, experts.data(), experts.size());
+    if (!sources && !experts.empty()) prefetch_experts(d, plan, experts.data(), experts.size());
 #if defined(STRAYDOG_PREFILL_OBSERVER)
     trace.hint_ns += layer_trace_tick() - hint_started;
 #endif
@@ -1580,10 +1839,18 @@ void load_prefill_bank(Device& d, size_t layer, void* storage, size_t bytes,
 #if defined(STRAYDOG_PREFILL_OBSERVER)
         trace.before_copy(0);
 #endif
-        for (size_t role = 0; role < 3; ++role) {
-            check(hipMemcpy2DAsync(bank + offset, entry, locked_sources ? sources[role] : plan.host[role], plan.host_bytes[role], plan.host_bytes[role],
-                                   plan.experts, hipMemcpyHostToDevice, d.copy_stream));
-            offset += plan.host_bytes[role];
+        for (size_t at = 0; at < experts.size();) {
+            size_t end = at + 1;
+            while (end < experts.size() && experts[end] == experts[end - 1] + 1) ++end;
+            const size_t first = experts[at], count = end - at;
+            offset = 0;
+            for (size_t role = 0; role < 3; ++role) {
+                const uint8_t* from = (locked_sources ? sources[role] : plan.host[role]) + first * plan.host_bytes[role];
+                check(hipMemcpy2DAsync(bank + first * entry + offset, entry, from, plan.host_bytes[role], plan.host_bytes[role],
+                                       count, hipMemcpyHostToDevice, d.copy_stream));
+                offset += plan.host_bytes[role];
+            }
+            at = end;
         }
 #if defined(STRAYDOG_PREFILL_OBSERVER)
         trace.after_copy(0);
@@ -1596,8 +1863,8 @@ void load_prefill_bank(Device& d, size_t layer, void* storage, size_t bytes,
         // The same authenticated mapping/file gather as ordinary streaming, overlapped with the previous half's DMA.
         const size_t half = d.slots.chunk / 2;
         StreamEvents events;
-        for (size_t first = 0, chunk = 0; first < plan.experts; first += half, ++chunk) {
-            const size_t count = std::min(half, plan.experts - first), buffer = chunk % 2;
+        for (size_t first = 0, chunk = 0; first < experts.size(); first += half, ++chunk) {
+            const size_t count = std::min(half, experts.size() - first), buffer = chunk % 2;
 #if defined(STRAYDOG_PREFILL_OBSERVER)
             const uint64_t wait_started = layer_trace_tick();
 #endif
@@ -1624,7 +1891,7 @@ void load_prefill_bank(Device& d, size_t layer, void* storage, size_t bytes,
             const uint64_t submit_started = layer_trace_tick();
 #endif
             for (size_t i = 0; i < count; ++i)
-                check(hipMemcpyAsync(bank + (first + i) * entry, targets[i], entry, hipMemcpyHostToDevice, d.copy_stream));
+                check(hipMemcpyAsync(bank + experts[first + i] * entry, targets[i], entry, hipMemcpyHostToDevice, d.copy_stream));
 #if defined(STRAYDOG_PREFILL_OBSERVER)
             trace.submit_ns += layer_trace_tick() - submit_started;
             trace.after_copy(buffer);

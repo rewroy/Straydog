@@ -51,6 +51,15 @@ fn close(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
 }
 
+/// How far the greatest of `logits` is above the next.
+fn margin(logits: &[f32]) -> f32 {
+    let (mut first, mut second) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for &value in logits {
+        if value > first { second = first; first = value; } else if value > second { second = value; }
+    }
+    first - second
+}
+
 #[test]
 fn rope_positions_agree_on_every_path() {
     let Some(mut model) = open() else { return };
@@ -111,8 +120,16 @@ fn rope_positions_agree_on_every_path() {
         let longer: Vec<u32> = prompt.iter().chain(&tokens[..kept]).copied().collect();
         let (next, next_logits) = reply(&mut model, &longer, 1);
         let apart = close(&next_logits[0], &logits[kept]);
-        println!("after {kept} tokens: the batch's logits apart from the decode's by {apart}");
-        assert_eq!(next[0], tokens[kept], "after {kept} tokens read in a batch");
+        let lead = margin(&next_logits[0]);
+        println!("after {kept} tokens: the batch's logits apart from the decode's by {apart}, its first above its second by {lead}");
+        // (logits no further apart than `apart` keep their greatest where it leads by more than twice that; where it leads by less, the two
+        // paths' own difference, FP16 batches against INT8 decoding and the CPU's experts where the slots differ, may change it: 9117 against
+        // 4034 after the first token once, 1.13 apart, as the slots' scores changed. The positions' bound below holds either way)
+        if lead > 2.0 * apart {
+            assert_eq!(next[0], tokens[kept], "after {kept} tokens read in a batch");
+        } else {
+            println!("after {kept} tokens: a near tie ({lead} against twice {apart}), the batch took {} and the decode {}", next[0], tokens[kept]);
+        }
         assert!(apart < 0.5 * positions_do, "after {kept}: logits apart by {apart}, the positions' own effect {positions_do}");
     }
 }

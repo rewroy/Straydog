@@ -133,14 +133,24 @@ impl<T: Tensors> Engine<'_, T> {
         let shard = &mut self.shards[0];
         let arena = shard.arena.ok_or("this placement has no arena for the vision encoder")?;
         let (experts, reclaimed, region) = (&mut shard.experts, &mut shard.reclaimed, shard.arena_region);
+        let prev_reclaimed = *reclaimed;
         // (the arena taken back from the expert store as far as the encoder reaches, as a long pass takes it)
-        encode_image_rows(&mut shard.gpu, arena, self.tensors, width, images, |gpu, total| {
+        let result = encode_image_rows(&mut shard.gpu, arena, self.tensors, width, images, |gpu, total| {
             if let Some(region) = region.filter(|_| total > *reclaimed) {
                 experts.reclaim_region(gpu, region, total)?;
                 *reclaimed = total;
             }
             Ok(())
-        })
+        });
+        // Give the vision encoder's reclaimed arena back to the expert store past whatever the live pass needed,
+        // whether encoding succeeded or failed, so short image prompts do not lose ~1.2 GiB of expert slots.
+        if let Some(region) = region.filter(|_| *reclaimed > prev_reclaimed) {
+            if let Ok(after) = shard.gpu.mark(crate::transfer::Stream::Compute) {
+                experts.restore_region(region, after, prev_reclaimed);
+                *reclaimed = prev_reclaimed;
+            }
+        }
+        result
     }
 }
 

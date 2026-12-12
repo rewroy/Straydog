@@ -322,6 +322,16 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_kv_grow_to_host(
+        handle: *mut ::std::os::raw::c_void,
+        layer: u64,
+        capacity: u64,
+        valid: u64,
+        state: *mut *mut ::std::os::raw::c_void,
+        index_state: *mut *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_prefill_buffers(
         handle: *mut ::std::os::raw::c_void,
         capacity: u64,
@@ -387,6 +397,14 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn sd_capture_states_now(
         handle: *mut ::std::os::raw::c_void,
+        states: *const *mut ::std::os::raw::c_void,
+        count: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_capture_states_into(
+        handle: *mut ::std::os::raw::c_void,
+        buffer: *mut ::std::os::raw::c_void,
         states: *const *mut ::std::os::raw::c_void,
         count: u64,
     ) -> ::std::os::raw::c_int;
@@ -2661,8 +2679,43 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_expert_slots_lend(
+        handle: *mut ::std::os::raw::c_void,
+        bytes: u64,
+        kept: *mut u64,
+        lent: *mut ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_expert_slots_lend_back(
+        handle: *mut ::std::os::raw::c_void,
+        back: *mut ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_expert_slots_grow(
+        handle: *mut ::std::os::raw::c_void,
+        cache: u64,
+        grown: *mut ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_expert_slots_shrink(
+        handle: *mut ::std::os::raw::c_void,
+        budget: u64,
+        margin: u64,
+        shrunk: *mut ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_expert_slots_retain_oom(handle: *mut ::std::os::raw::c_void)
         -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_expert_slots_retain_why(
+        handle: *mut ::std::os::raw::c_void,
+        why: *mut ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
     pub fn sd_expert_slots_retain_stats(

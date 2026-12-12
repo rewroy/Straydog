@@ -166,6 +166,14 @@ bool resident_expert_kq8_fused_launch(Device& d, const ResidentMoe& plan, const 
                                       const float* input, float* output, size_t tokens, size_t input_stride,
                                       size_t output_stride, bool shared_done, const uint8_t* assist_stage,
                                       uint64_t assist_slot_bytes, const int32_t* assist_assign, unsigned only);
+template<class M>
+bool resident_expert_down_kq8_takes(const Device& d, const ResidentMoe& plan, const float* input, size_t tokens,
+                                    size_t input_stride, const uint8_t* assist_stage, uint64_t assist_slot_bytes, unsigned only);
+template<class M>
+bool resident_expert_down_kq8_launch(Device& d, const ResidentMoe& plan, const MoeGroup* groups, const int32_t* selected,
+                                     const float* input, float* output, size_t tokens, size_t input_stride,
+                                     size_t output_stride, const uint8_t* assist_stage, uint64_t assist_slot_bytes,
+                                     const int32_t* assist_assign, unsigned only);
 #endif
 template<class M> TokenMoe token_moe(Device& d,void* handle,size_t tokens);
 template<class M> void moe_tokens_experts(Device& d,const TokenMoe& moe,size_t tokens,const float* input,size_t input_stride);

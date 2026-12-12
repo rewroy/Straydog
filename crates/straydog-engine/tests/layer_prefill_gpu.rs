@@ -14,7 +14,14 @@ use straydog_engine::weights::Weights;
 struct Observed { logits: Vec<f32>, token: Option<u32>, state: Vec<String>, batch: u64, order: serde_json::Value }
 
 fn open(root: &Path, drafter: &Path, layer: bool) -> (Model, Text) {
-    let budget = (5.5 * (1u64 << 30) as f64) as u64;
+    let (model, text) = open_at(root, drafter, layer, 5.5);
+    assert!(model.host_kv);
+    (model, text)
+}
+
+/// [`open`] at a budget of `gib`, the K/V wherever the budget puts it.
+fn open_at(root: &Path, drafter: &Path, layer: bool, gib: f64) -> (Model, Text) {
+    let budget = (gib * (1u64 << 30) as f64) as u64;
     let mut group = Group::new(&[0], &[budget], SplitMode::Experts, straydog_engine::shape::QWEN38).unwrap();
     group.configure_gemm(2, true).unwrap();
     let quant = std::env::var("STRAYDOG_LAYER_QUANT").unwrap_or_else(|_| "UD-IQ2_XS".into());
@@ -24,7 +31,7 @@ fn open(root: &Path, drafter: &Path, layer: bool) -> (Model, Text) {
     let settings = Settings { context: 262144, state_budget_bytes: 14 << 30, prefill_batch_size: 256,
                               speculative: 3, cpu_threads: 0, row_cache_bytes: None };
     let mut model = Model::new(weights, group, &settings, &|_, _, _| {}).unwrap();
-    assert!(model.partial && model.host_kv && model.speculative > 0);
+    assert!(model.partial && model.speculative > 0);
     // Keep both arithmetic paths on the GPU during the prompt; decode's ordinary cache still gets restored.
     model.prompt_share(false).unwrap();
     model.layer_prefill(layer);
@@ -196,6 +203,54 @@ fn layer_order_preserves_logits_checkpoints_and_cancelled_prefixes() {
     } else {
         assert!(exact, "inspect all reported logit and state differences before accepting");
     }
+}
+
+/// A layer-order pass after replies have filled the expert slots borrows only the VRAM it takes from the pool: the slots keep the experts that
+/// score highest through it, the replies after it decode from them, and a second pass lends and takes back the pool again. Its first token is
+/// the batch order's and its logits within the batch widths' difference (KL at most 0.0035 where the widths differ, as the test above says).
+/// At 12 GiB, where the pool holds more than a pass takes (at the other tests' 5.5 GiB, 368 slots, the pass takes the whole pool).
+#[test]
+fn a_layer_order_pass_keeps_the_experts_the_replies_put_in_the_slots() {
+    let (Some(root), Some(drafter)) = (common::model_env("STRAYDOG_LAYER_MODEL", "the Qwen model bundle directory"),
+                                     common::model_env("STRAYDOG_DRAFTER", "the MTP bundle directory")) else { return };
+    let line = "A printed source lets readers compare the same words, check the evidence, and correct errors in the next edition. ";
+    let mut runs = Vec::new();
+    for layer in [true, false] {
+        let (mut model, text) = open_at(Path::new(&root), Path::new(&drafter), layer, 12.0);
+        let warm = text.encode("<|im_start|>user\nWrite a short note on why printed books carry errata.<|im_end|>\n<|im_start|>assistant\n").unwrap();
+        let mut replied = Vec::new();
+        model.generate(&warm, 64, &Sampling::GREEDY, 0, &|| false, &mut |_, _| {}, true, false, &mut |t| replied.push(t)).unwrap();
+        let (slots, held) = model.slot_counts();
+        assert!(held > 0, "the replies filled none of the {slots} slots");
+        let mut plain = text.encode(&line.repeat(140)).unwrap();
+        plain.truncate(1025);
+        runs.push(observed(&mut model, &plain, false));
+        if layer {
+            assert_eq!(model.last_metrics["prefill_order"], "layer", "the candidate fell back");
+            let kept = model.last_metrics["prefill_slots_kept"].as_u64().unwrap_or(0);
+            eprintln!("slots {slots}, held after the replies {held}, kept through the pass {kept}");
+            assert!(kept > 0, "the pool was let go whole ({slots} slots, {held} held)");
+            // (the reply after the pass decodes from the slots it kept, and a second pass lends the pool and takes it back again)
+            let mut after = Vec::new();
+            model.generate(&plain, 24, &Sampling::GREEDY, 0, &|| false, &mut |_, _| {}, true, false, &mut |t| after.push(t)).unwrap();
+            assert_eq!(after.len(), 24, "the reply after the pass stopped early");
+            let again = observed(&mut model, &plain, false);
+            assert_eq!(again.token, runs[0].token, "a second pass's first token changed");
+            assert!(model.last_metrics["prefill_slots_kept"].as_u64().unwrap_or(0) > 0, "the second pass let the pool go whole");
+        }
+    }
+    let (a, b) = (&runs[0], &runs[1]);
+    assert_eq!(a.token, b.token, "the first token changed");
+    let max_a = a.logits.iter().copied().map(f64::from).fold(f64::NEG_INFINITY, f64::max);
+    let max_b = b.logits.iter().copied().map(f64::from).fold(f64::NEG_INFINITY, f64::max);
+    let za: f64 = a.logits.iter().map(|x| (f64::from(*x) - max_a).exp()).sum::<f64>().ln();
+    let zb: f64 = b.logits.iter().map(|x| (f64::from(*x) - max_b).exp()).sum::<f64>().ln();
+    let kl: f64 = a.logits.iter().zip(&b.logits).map(|(&x, &y)| {
+        let (p, q) = (f64::from(x) - max_a - za, f64::from(y) - max_b - zb);
+        p.exp() * (p - q)
+    }).sum();
+    eprintln!("{}", serde_json::json!({"kl": kl, "batch_a": a.batch, "batch_b": b.batch, "bitwise": a.logits.iter().zip(&b.logits).all(|(x, y)| x.to_bits() == y.to_bits())}));
+    assert!(kl <= 0.0035, "KL {kl} between the layer order with the slots kept and the batch order");
 }
 
 /// A layer-order pass whose layer's banks fail to load mid-pass (as Windows' working-set quota refused a read of them, with the layers before it

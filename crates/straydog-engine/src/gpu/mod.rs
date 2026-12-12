@@ -247,6 +247,22 @@ pub struct StatePart {
     device: Option<crate::ops::Buffer>,
 }
 
+impl StatePart {
+    /// Clone a host-backed state part (returns `None` if it owns a VRAM buffer).
+    pub fn clone_host(&self) -> Option<Self> {
+        self.device.is_none().then(|| Self {
+            key: self.key.clone(),
+            offset: self.offset,
+            pitch: self.pitch,
+            width: self.width,
+            height: self.height,
+            first: self.first,
+            data: self.data.clone(),
+            device: None,
+        })
+    }
+}
+
 /// An indexer's rolling history: its last inputs, a ring by position (gpu/sparse_attention.hpp, qsa_history), so that a rewind's
 /// rows never overwrite the inputs a block completed after it still pools. A pass of eight rows that keeps one needs ten.
 const INDEX_HISTORY_ROWS: u64 = 16;
@@ -275,8 +291,8 @@ pub struct Backend {
     decoder_layers: HashSet<usize>,
     states: IndexMap<String, Entry>,
     checkpoints: Vec<*mut c_void>,
-    /// A spare checkpoint buffer a prompt batch's capture fills ([`Backend::capture_at`]); the checkpoint it becomes trades buffers with it.
-    capture: Option<*mut c_void>,
+    /// Spare checkpoint buffers prompt captures fill ([`Backend::capture_at`], [`Backend::capture_layer_into`]); each adopted checkpoint trades buffers with its slot.
+    captures: Vec<*mut c_void>,
     checkpoint_states: Vec<*mut c_void>,
     /// Bytes of one checkpoint buffer (the recurrent states packed).
     checkpoint_bytes: u64,
@@ -296,6 +312,8 @@ pub struct Backend {
     slot_size: u64,
     /// The prefill rows before a long prompt's batches took the slots' VRAM (see [`Backend::begin_long_prefill`]).
     long_prefill: Option<u64>,
+    /// A long prompt's layer-order pass holds part of the expert pool's VRAM, the rest of the pool keeping its experts ([`Backend::begin_layer_prefill`]).
+    slots_lent: bool,
     /// Temporary routed-bank allocation for a layer-ordered prompt.
     layer_prefill_pool: Option<(*mut c_void, u64)>,
     /// A layer-order pass's hidden rows held in VRAM ([`Backend::hold_layer_rows`]), or the ring of chunk slots that stands for them while they move
@@ -402,7 +420,7 @@ impl Backend {
             decoder_layers: HashSet::new(),
             states: IndexMap::new(),
             checkpoints: Vec::new(),
-            capture: None,
+            captures: Vec::new(),
             checkpoint_states: Vec::new(),
             checkpoint_bytes: 0,
             prefill_capacity: 1024,
@@ -414,6 +432,7 @@ impl Backend {
             dflash2_dims: None,
             grouped_prompt: std::sync::atomic::AtomicBool::new(false),
             long_prefill: None,
+            slots_lent: false,
             layer_prefill_pool: None,
             layer_rows: None,
             slot_size: 0,
@@ -451,7 +470,7 @@ impl Backend {
             decoder_layers: HashSet::new(),
             states: IndexMap::new(),
             checkpoints: Vec::new(),
-            capture: None,
+            captures: Vec::new(),
             checkpoint_states: Vec::new(),
             checkpoint_bytes: 0,
             prefill_capacity: 1024,
@@ -463,6 +482,7 @@ impl Backend {
             dflash2_dims: None,
             grouped_prompt: std::sync::atomic::AtomicBool::new(false),
             long_prefill: None,
+            slots_lent: false,
             layer_prefill_pool: None,
             layer_rows: None,
             slot_size: 0,
@@ -541,14 +561,30 @@ impl Backend {
         Ok(value)
     }
 
-    /// Raise the budget to `budget` and place the expert slots again at what fits then, with the experts that use them most (as after a K/V
-    /// growth, [`Backend::grow_kv`]): GPU memory that other programs freed since the start, under `auto`. The slots before and after; a device
-    /// with no slots placed, or in a long prompt's prefill, only takes the budget.
+    /// Raise the budget to `budget` and grow the expert pool to what fits then: where it is, its experts kept (sd_expert_slots_grow), or else
+    /// placed again with the experts that use it most (as after a K/V growth, [`Backend::grow_kv`]): GPU memory that other programs freed since
+    /// the start, under `auto`. The slots before and after (a pool grown where it is holds no expert in the slots it gained until the next
+    /// re-pick); a device with no slots placed, or in a long prompt's prefill, only takes the budget.
     pub fn raise_budget(&mut self, budget: u64) -> Result<(u64, u64)> {
-        let (before, (_, was)) = (self.hybrid_counts()?[3], self.memory()?);
+        let (before, (_, was)) = (self.slots()?.0, self.memory()?);
         // SAFETY: a live handle and plain values (both here and below).
         check(unsafe { ffi::sd_set_budget(self.handle, budget) })?;
         if self.slot_stage > 0 && self.long_prefill.is_none() {
+            // (a pool held in chunks grows where it is, its experts kept and the slots it gains filled by the next re-pick: sd_expert_slots_grow)
+            if !self.slots_absent && kv_cache_retention_requested() {
+                let cache = self.slots_that_fit(self.slot_stage, self.slot_margin, self.slot_size)?;
+                let mut grown = 0i32;
+                // SAFETY: a live handle and out-parameter, between requests.
+                check(unsafe { ffi::sd_expert_slots_grow(self.handle, cache, &mut grown) })?;
+                if grown == 1 {
+                    return Ok((before, self.slots()?.0));
+                }
+                let why = match grown {
+                    -1 => "its chunks are not kept", -2 => "a prompt pass holds it", -3 => "the larger pool lays out otherwise",
+                    -4 => "a group would be smaller", -5 => "it would be no larger", _ => "the device had no room",
+                };
+                eprintln!("Straydog VRAM: the expert pool is placed again to grow ({why})");
+            }
             // SAFETY: a live handle, between requests.
             check(unsafe { ffi::sd_expert_slots_release(self.handle) })?;
             if let Err(error) = self.slots_back() {
@@ -559,7 +595,7 @@ impl Backend {
                 return Err(error);
             }
         }
-        Ok((before, self.hybrid_counts()?[3]))
+        Ok((before, self.slots()?.0))
     }
 
     /// Resize the expert pool between requests. A reduction releases its old arena before
@@ -578,6 +614,19 @@ impl Backend {
             // SAFETY: a live handle; fixed allocations remain within the enforced budget.
             check(unsafe { ffi::sd_set_budget(self.handle, budget.max(used)) })?;
             return Ok((before, before));
+        }
+        // (a pool held in chunks gives whole chunks back where it is, its other experts kept: sd_expert_slots_shrink)
+        if !self.slots_absent && kv_cache_retention_requested() {
+            let mut shrunk = 0i32;
+            // SAFETY: a live handle and out-parameter, between requests.
+            check(unsafe { ffi::sd_expert_slots_shrink(self.handle, budget, self.slot_margin, &mut shrunk) })?;
+            if shrunk == 1 {
+                // SAFETY: a live handle; the pool now fits the smaller budget (native checks it).
+                check(unsafe { ffi::sd_set_budget(self.handle, budget) })?;
+                return Ok((before, self.hybrid_counts()?[3]));
+            }
+            let why = match shrunk { -1 => "its chunks are not kept", -2 => "a prompt pass holds it", _ => "whole chunks would not free enough" };
+            eprintln!("Straydog VRAM: the expert pool is placed again to shrink ({why})");
         }
         // SAFETY: the caller holds the model between requests. Native release settles the
         // copies and clears every slot's table entry before freeing its arena.
@@ -1107,6 +1156,13 @@ impl Backend {
                 }
             }
         }
+        // (a pool whose chunks are kept, placed again here: which of retain_prepare's tests turned it away, or what stopped the keeping)
+        if kv_cache_retention_requested() && self.slot_stage > 0 && self.long_prefill.is_none() {
+            let mut why = 0i32;
+            // SAFETY: a live handle and out-parameter.
+            check(unsafe { ffi::sd_expert_slots_retain_why(self.handle, &mut why) })?;
+            eprintln!("Straydog K/V: the growth places the expert pool again ({})", retain_why(why));
+        }
         // The slots give up their VRAM for the longer indexers and take what is left, whether every layer grew or memory ran out.
         crate::host::commit_note("K/V growth");
         // SAFETY: a live handle, between requests.
@@ -1127,6 +1183,84 @@ impl Backend {
         }
         self.restore_after_kv_growth()?;
         grown
+    }
+
+    /// Migrate every layer's K/V from VRAM to mapped host memory at `capacity` positions, preserving `valid` positions, allocate and register
+    /// `@kv:stage` if absent, and rebuild the expert slot pool into the reclaimed VRAM.
+    pub fn migrate_kv_to_host(&mut self, capacity: u64, valid: u64, context: u64) -> Result<()> {
+        crate::host::commit_note("K/V migrate to host");
+        // Release expert slots before migrating K/V out of VRAM so the rebuilt pool reclaims the freed VRAM.
+        // SAFETY: a live handle, between requests.
+        check(unsafe { ffi::sd_expert_slots_release(self.handle) })?;
+        crate::host::commit_note("slots released");
+        let migrated = self.migrate_kv_layers_to_host(capacity, valid);
+        crate::host::commit_note("K/V migrated");
+        let result = match migrated {
+            Ok(()) => self.ensure_kv_stage(context),
+            Err(error) => Err(error),
+        };
+        if kv_cache_retention_requested() {
+            if let Err(error) = &result {
+                // SAFETY: a live handle, whose most recent growth owns the classification flag.
+                let refused = check(unsafe { ffi::sd_expert_slots_retain_oom(self.handle) })? != 0;
+                if !refused && !error.ends_with(crate::model::KV_NO_MEMORY) {
+                    self.slots_absent = self.slot_stage > 0;
+                    return result;
+                }
+            }
+        }
+        self.restore_after_kv_growth()?;
+        result
+    }
+
+    fn ensure_kv_stage(&mut self, context: u64) -> Result<()> {
+        if self.batch_capacity != 256 || self.states.contains_key("@kv:stage") {
+            return Ok(());
+        }
+        let rows = context.min(self.memory()?.1 / 64 / 4096);
+        if rows >= 256 {
+            self.state("@kv:stage", rows * 4, 256, false)?;
+            self.register_kv_stage()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn migrate_kv_layers_to_host(&mut self, capacity: u64, valid: u64) -> Result<()> {
+        let layers: Vec<(String, u64)> = self.states.keys()
+            .filter_map(|key| Some((key.clone(), key.strip_prefix("@qsa:blk.")?.strip_suffix('.')?.parse().ok()?)))
+            .collect();
+        for (key, layer) in layers {
+            // Skip layers already migrated to host memory at `capacity` or larger on an earlier retry.
+            if self.states.get(&key).is_some_and(|entry| entry.rows >= capacity * 4) && !self.cache.contains_key(&key) {
+                continue;
+            }
+            let (mut state, mut index_state) = (std::ptr::null_mut(), std::ptr::null_mut());
+            // SAFETY: a live handle and out-parameters; the layer's states are the native side's.
+            check(unsafe { ffi::sd_kv_grow_to_host(self.handle, layer, capacity, valid, &mut state, &mut index_state) })?;
+            let entry = self.states.get_mut(&key).ok_or("no such Straydog state")?;
+            (entry.pointer, entry.rows) = (state, capacity * 4);
+            // A host K/V is never kept in `self.cache`.
+            self.cache.remove(&key);
+            let index = key.replace("@qsa:", "@indexer:");
+            let rows = (capacity / 4 + 1) * 128 + INDEX_HISTORY;
+            let entry = self.states.get_mut(&index).ok_or("no such Straydog state")?;
+            (entry.pointer, entry.rows) = (index_state, rows);
+            if let Some(cached) = self.cache.get_mut(&index) {
+                (cached.pointer, cached.rows) = (index_state, rows);
+            }
+        }
+        let mut scratch = std::ptr::null_mut();
+        // SAFETY: a live handle and an out-parameter.
+        check(unsafe { ffi::sd_kv_scratch(self.handle, &mut scratch) })?;
+        if !scratch.is_null() {
+            let rows = 256 * (capacity / 4 + 1);
+            let entry = self.states.get_mut("@scratch:qsa").ok_or("no such Straydog state")?;
+            (entry.pointer, entry.rows) = (scratch, rows);
+            if let Some(cached) = self.cache.get_mut("@scratch:qsa") {
+                (cached.pointer, cached.rows) = (scratch, rows);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn restore_after_kv_growth(&mut self) -> Result<()> {
@@ -1221,3 +1355,23 @@ fn bytemuck_bytes(values: &[f32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) }
 }
 
+/// The words for sd_expert_slots_retain_why's code (hybrid_abi.hpp).
+fn retain_why(code: i32) -> &'static str {
+    match code {
+        0 => "its chunks are kept",
+        1 => "it is not held in chunks",
+        3 => "a layer-order pass held it",
+        4 => "no pool fits beside the longer K/V",
+        5 => "its scratch would move",
+        6 => "no padding fits",
+        7 => "what stays exceeds the budget",
+        8 => "the growth's peak does not fit",
+        9 => "nothing could be trimmed for the peak",
+        10 => "its resize had no room",
+        11 => "its finish had no room",
+        12 => "the K/V had no VRAM",
+        13 => "it could not be made in chunks at the start",
+        14 => "it could not be made in chunks where it was placed again",
+        _ => "an unknown reason",
+    }
+}

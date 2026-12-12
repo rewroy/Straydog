@@ -248,6 +248,11 @@ struct ResidentMoe {
     std::vector<int32_t> slot_of;
     uint8_t slot_group=0;   // the slots its experts take (expert_slots_carve)
     std::vector<double> usage;
+    std::vector<double> usage_fast, usage_slow;
+    std::vector<double> usage_prompt_base, usage_prompt_ema;
+    double usage_slow_weight=0.0, usage_prompt_tokens=0.0;
+    bool usage_decoded=false;   // a decoded token has moved the scores since the start (hybrid_observe_batch)
+    bool usage_in_prompt=false;
     // The decode and verification rows routed to each expert, to one in a slot and not (hybrid_host_experts): the warm-up state's counts.
     std::vector<uint32_t> routed_gpu, routed_host;
     const uint8_t* mapped[3]{};   // device view of page-locked host banks (zero-copy assist)
@@ -379,6 +384,11 @@ struct ExpertCacheGrowth {
     std::vector<size_t> stride, counts;
     std::vector<RetainedExpert> target;
 };
+// The pool's layout before a long prompt's pass borrowed some of it (sd_expert_slots_lend), for sd_expert_slots_lend_back.
+struct ExpertCacheLend {
+    size_t arena=0;
+    std::vector<size_t> stride, counts;
+};
 struct ExpertSlots {
     uint8_t* base=nullptr;
     uint8_t* host=nullptr;   // page-locked mirror of the staging slots: prefill gathers absent experts here
@@ -390,10 +400,14 @@ struct ExpertSlots {
     std::vector<uint8_t> group;         // and only a slot of its size group
     std::vector<std::pair<ResidentMoe*,int32_t>> owner;
     std::vector<size_t> pending;   // decode swaps still loading on the copy stream
+    size_t pending_settled=0;      // prefix of `pending` already published into GPU slot tables during a bulk refill
+    std::atomic<size_t> pending_landed{0};   // prefix of `pending` whose copy-stream DMA has completed (written by copier, read by main)
     // Opt-in cache allocations are independent; base then owns only the fixed stage.
     // (gpu.rs's kv_cache_retention_requested: unless STRAYDOG_KV_CACHE_RETAIN=0)
     bool retained_requested=[]() { const char* v=std::getenv("STRAYDOG_KV_CACHE_RETAIN"); return !(v && std::strcmp(v,"0")==0); }();
     bool segmented=false, retained_disabled=false, retained_oom=false;
+    // Why the pool's chunks stopped being kept, or a K/V growth last placed it again (sd_expert_slots_retain_why): 0 kept so far.
+    int retained_why=0;
     bool restore_cap_live=false;
     size_t restore_cap=0;
     uint8_t* scratch=nullptr;
@@ -406,6 +420,7 @@ struct ExpertSlots {
     std::vector<ExpertCacheChunk> chunks;
     std::vector<uint8_t*> pointers;
     std::unique_ptr<ExpertCacheGrowth> growth;
+    std::unique_ptr<ExpertCacheLend> lent;
     uint64_t retained_stats[16]{};
 };
 struct DecoderLayer {
@@ -1050,7 +1065,13 @@ struct Device {
     hipError_t span_drain_error=hipSuccess;
     // What a speculative pass's rows observe (the layers' route scores and counts, hybrid_tokens), as it was before the pass: put back
     // when the pass is given up (sd_hybrid_usage), so that a pass that never was leaves no trace in what the slots are chosen by.
-    struct UsageMark { std::vector<double> usage; std::vector<uint32_t> routed_gpu, routed_host, host_read; uint32_t host_token=0; };
+    struct UsageMark {
+        std::vector<double> usage, usage_fast, usage_slow;
+        double usage_slow_weight=0.0;
+        bool usage_decoded=false;
+        std::vector<uint32_t> routed_gpu, routed_host, host_read;
+        uint32_t host_token=0;
+    };
     std::unordered_map<ResidentMoe*,UsageMark> usage_marks;
     uint64_t mark_tokens=0, mark_balanced=0; size_t mark_position=SIZE_MAX;
     std::unordered_map<void*,ExchangeArea> exchanges;   // host exchanges by host address (sd_exchange)
@@ -1135,6 +1156,8 @@ struct Device {
     uint32_t late_seen=0;
     uint64_t late_waits=0;
     std::chrono::steady_clock::time_point late_told{};
+    bool unlocked_prelaunch_ready=false;   // Windows unlocked banks: prelaunch engaged only after a fast non-paging span
+    uint32_t unlocked_prelaunch_cooldown=0;
     uint64_t hybrid_layers=0, hybrid_timed_layers=0;   // layers decoded hybrid, and of them those with a start on the GPU clock (hybrid_clock)
     uint32_t hybrid_sequence=0;
     size_t hybrid_position=SIZE_MAX;
@@ -1144,6 +1167,10 @@ struct Device {
     size_t head_graph_extras=SIZE_MAX;   // the extra rows of the draft's head whose graph is cached (output_head_forget)
     hipEvent_t swapped=nullptr;   // the pending swaps' copies have landed
     std::unique_ptr<Background> copier;   // issues bounded swaps' copies (hybrid_rebalance)
+    alignas(64) std::atomic<bool> cpu_experts_active{false};
+    alignas(64) std::atomic<uint32_t> copier_waiting{0};
+    std::mutex copier_mutex;
+    std::condition_variable copier_cv;
     std::unique_ptr<Background> bank_loader;   // gathers and copies a layer-order pass's bank loaded ahead (load_prefill_bank)
     std::shared_ptr<struct Transfers> transfers;   // asynchronous uploads (transfer.hpp), from the first use
 #if defined(__linux__) || defined(_WIN32)

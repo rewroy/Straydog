@@ -17,12 +17,14 @@ impl Model {
     }
 
     pub(super) fn save_checkpoint(&mut self, kind: &'static str) -> Result<()> {
-        self.save_checkpoint_from(kind, self.history.len(), Saved::Device, None).map(|_| ())
+        self.save_checkpoint_from(kind, self.history.len(), Saved::Device, None, None).map(|_| ())
     }
 
     /// [`Model::save_checkpoint`] of the sequence's first `length` tokens, its recurrent states from `saved` ([`Saved`]; `hidden`: a capture's
-    /// last row before `length`, the row a prompt resuming there pairs its first token with). The slot it took.
-    pub(super) fn save_checkpoint_from(&mut self, kind: &'static str, length: usize, saved: Saved, hidden: Option<Vec<f32>>) -> Result<usize> {
+    /// last row before `length`, the row a prompt resuming there pairs its first token with; `captured_history`: a pre-captured MTP indexer
+    /// rolling history taken at `length`, or `None` to sample it now). The slot it took.
+    pub(super) fn save_checkpoint_from(&mut self, kind: &'static str, length: usize, saved: Saved, hidden: Option<Vec<f32>>,
+                                       captured_history: Option<crate::group::Positions>) -> Result<usize> {
         let tokens = self.history[..length].to_vec();
         if kind == "root" {
             if let Some(given_up) = keep_root_before(&mut self.checkpoints, |checkpoint| &checkpoint.tokens, &tokens) {
@@ -63,8 +65,8 @@ impl Model {
                     hidden => hidden,
                 }
             }
-            Saved::Capture => {
-                self.group.adopt_capture(slot)?;
+            Saved::Capture(capture_slot) => {
+                self.group.adopt_capture(capture_slot, slot)?;
                 hidden
             }
             Saved::Slot(from) => {
@@ -73,9 +75,13 @@ impl Model {
             }
         };
         // (the MTP layer's alone: the target's layers resume at a block boundary and read none; after a capture its ring still holds the
-        // inputs a resume at `length` reads, CAPTURE_TAIL)
+        // inputs a resume at `length` reads, CAPTURE_TAIL, or was saved at the chunk boundary during a layer-order pass)
         let mtp = format!("blk.{}.", self.weights.shape.mtp_layer());
-        let history = if self.mtp_active() { Some(self.group.save_history(length as u64, Some(&mtp))?) } else { None };
+        let history = match captured_history {
+            Some(history) => Some(history),
+            None if self.mtp_active() => Some(self.group.save_history(length as u64, Some(&mtp))?),
+            None => None,
+        };
         if let Some(replaced) = self.checkpoints.insert(kind, Checkpoint { slot, tokens, final_hidden, history }) {
             self.release_checkpoint(replaced)?;
         }
@@ -403,9 +409,9 @@ impl Model {
             Some((_, kinds)) => kinds.push(kind),
             None => plan.push((position, vec![kind])),
         };
-        // (the place this prompt's system prompt ends, and whether a root is held there: a stem, which is a root that ends before it, is
+        // (the place this prompt's system block ends, and whether a root is held there: a stem, which is a root that ends before it, is
         // not this system prompt's root)
-        let root_at = tokens.iter().position(|token| *token == IM_END).map(|end| (end + 1) / 4 * 4);
+        let root_at = root_checkpoint_position(tokens);
         let root_held = root_at.is_some_and(|root| ["root", ROOT_BEFORE].iter().filter_map(|kind| self.checkpoints.get(*kind)).any(|held| {
             held.tokens.len() == root && held.tokens[..] == tokens[..root]
         }));
@@ -602,6 +608,12 @@ impl Model {
         (capacity - self.kv_capacity) as u64 * position + capacity as u64 * kv_position_bytes() + KV_COMMIT_MARGIN
     }
 
+    /// Host commit bytes required to migrate all attention layers' K/V from VRAM to mapped host memory at `capacity` positions.
+    pub(super) fn kv_migration_cost(&self, capacity: usize) -> u64 {
+        let position = attention_layers(self.weights.drafter, self.weights.shape) * kv_position_bytes();
+        capacity as u64 * position + KV_COMMIT_MARGIN
+    }
+
     /// A request found no memory for `wanted` bytes of what it asks (`asked_by` says what): the page locks of the expert banks give way. The locking
     /// behind "ready" ends first if it is under way (it must not lock again what is given back, and a layer its thread has locked meanwhile is let go by
     /// [`Model::banks_locked`]); then locked layers are taken back, newest first, as many as their bytes cover what the memory available now lacks
@@ -746,6 +758,48 @@ impl Model {
         Err(KV_NO_MEMORY.into())
     }
 
+    /// Target mapped-host K/V capacity when migrating a partially resident model's K/V out of VRAM for `positions`.
+    pub(super) fn kv_capacity_for_migration(&self, positions: usize) -> Result<usize> {
+        let doubled = (positions + 4096).next_power_of_two().min(self.context);
+        let Some((free, left)) = crate::host::commit_left() else { return Ok(doubled) };
+        let position = attention_layers(self.weights.drafter, self.weights.shape) * kv_position_bytes();
+        let cost = |capacity: usize| self.kv_migration_cost(capacity);
+        let least = self.kv_least(positions);
+        let quarter = least.max((self.kv_capacity + self.kv_capacity / 4).div_ceil(4096) * 4096).min(self.context);
+        let spare = free.saturating_sub(crate::host::left_free(self.weights.host_memory_bytes));
+        for capacity in [doubled, quarter] {
+            let locked = capacity as u64 * position;
+            if cost(capacity) <= left && locked <= spare {
+                return Ok(capacity);
+            }
+        }
+        if cost(least) <= left {
+            return Ok(least);
+        }
+        Err(KV_NO_MEMORY.into())
+    }
+
+    /// Target VRAM K/V capacity for `positions`, or `None` when growing would exceed `kv_vram_limit`
+    /// and the K/V should migrate to mapped host memory instead.
+    pub(super) fn vram_kv_target(&self, positions: usize) -> Option<usize> {
+        vram_kv_target_with(self.partial, self.kv_capacity, positions, self.context, self.weights.drafter,
+                            crate::gpu::KvFormat::selected(), self.kv_vram_limit.min(self.kv_pool_limit()), self.weights.shape)
+    }
+
+    /// The most VRAM a partly resident K/V takes beside the expert slots: half of what the two share (the K/V's bytes now and the slots'),
+    /// so that a growth leaves the slots at least as much as it takes. A budget's quarter ([`kv_vram_limit_bytes`]) alone let Qwen3.8-Flash-Next
+    /// UD-IQ1_S at --vram 5.5 on an RTX 5070 Ti, whose dense weights leave the K/V and the slots some 1.1 GiB, grow its K/V in VRAM to 69,632
+    /// positions and the slots 598 -> 0, its prompts read 4-5 times slower until the K/V moved to host memory at 90,112. No bound where the
+    /// K/V does not grow in VRAM.
+    fn kv_pool_limit(&self) -> u64 {
+        if !self.partial || self.host_kv || self.kv_vram_limit == u64::MAX {
+            return u64::MAX;
+        }
+        let kv = kv_bytes_for(self.kv_capacity as u64, self.weights.drafter, crate::gpu::KvFormat::selected(), self.weights.shape);
+        let cache = self.group.expert_cache_bytes().unwrap_or(0);
+        ((u128::from(cache) + kv) / 2).min(u128::from(u64::MAX)) as u64
+    }
+
     /// `tokens`, with the tokens of the sequence it goes on from wherever both spell the same text. A reply read back is tokenized anew, and a
     /// model does not always write the tokens the tokenizer would: one such place in a long reply cost all of it, read again from the last
     /// checkpoint (25000 tokens, 139 s, for a reply with two files in it).
@@ -755,6 +809,11 @@ impl Model {
         same_text(tokens, held, &|token| text.text_of(token))
     }
 
+    /// `tokens`, aligned to `reference` wherever both spell the same text (e.g. a kept conversation from an earlier run).
+    pub fn agree_with(&self, tokens: &[u32], reference: &[u32], text: &crate::constraint::TokenBytes) -> Vec<u32> {
+        same_text(tokens, reference, &|token| text.text_of(token))
+    }
+
     /// Room in the K/V for `positions`. A parked sequence's copies have the old pitches and go; the
     /// live sequence and the checkpoints below it stay.
     ///
@@ -762,7 +821,47 @@ impl Model {
     /// experts and the K/V of a conversation is not. Only with no layer left to give back does the request fail, with [`KV_NO_MEMORY`].
     ///
     /// A K/V in VRAM grows the same way and takes its bytes from the expert slots for good ([`Model::grow_vram_kv`]).
+    /// Between requests: where the held sequence has come within `headroom` positions of the K/V's capacity, grow the K/V now (in VRAM, by
+    /// its own rule, to hold the sequence and `headroom` more), so that the next request, an agent's follow-up most often, does not wait for
+    /// the growth at its start. Nothing where the K/V is in host memory or would move there (that is the next request's to decide). The
+    /// capacities before and after and the seconds it took, where it grew. (A partly resident Qwen4-35B-A3B on an RTX 5070 Ti, context 262,144:
+    /// a four-turn agent job grew its K/V two or three times, 0.26-0.35 s each, at the start of a request.)
+    pub fn grow_kv_ahead(&mut self, headroom: usize) -> Result<Option<(usize, usize, f64)>> {
+        let wanted = self.history.len().saturating_add(headroom).min(self.context);
+        if !self.partial || self.host_kv || self.history.is_empty() || wanted <= self.kv_capacity || self.vram_kv_target(wanted).is_none() {
+            return Ok(None);
+        }
+        let (before, began) = (self.kv_capacity, std::time::Instant::now());
+        self.ensure_kv(wanted)?;
+        Ok(Some((before, self.kv_capacity, began.elapsed().as_secs_f64())))
+    }
+
+    /// At a partly resident model's first request: where the K/V it started with in VRAM is more than a tenth of what it shares with the
+    /// expert slots, it moves to host memory, empty, and the slots take its VRAM. There the slots it would cost are worth more than reading
+    /// the K/V in VRAM: Qwen4-35B-A3B at --vram 5.5 on an RTX 5070 Ti (0.37 GiB of K/V beside 1,081 slots, 14%), an agent's four-turn job
+    /// at context 262,144, alternated twice: decode 100.8/99.8 -> 104.0/105.2 tok/s with the K/V in host memory and 1,218 slots, replies of
+    /// 1,000 tokens or more as fast or faster at 15-56K; Qwen3.8-Flash-Next UD-IQ1_S there (24%) the same or faster. Where the K/V is a small
+    /// part of it (that GPU at VRAM auto: 0.37 GiB beside 7.4 GB, 5%) it stays: replies past 30K 154.1 against 140.6 tok/s in host memory.
+    fn kv_to_host_if_crowding(&mut self) -> Result<()> {
+        if !self.partial || self.host_kv || self.kv_vram_limit == u64::MAX {
+            return Ok(());
+        }
+        let kv = kv_bytes_for(self.kv_capacity as u64, self.weights.drafter, crate::gpu::KvFormat::selected(), self.weights.shape);
+        let cache = u128::from(self.group.expert_cache_bytes()?);
+        if kv * KV_CROWDING_SHARE <= kv + cache {
+            return Ok(());
+        }
+        eprintln!("Straydog K/V: {:.2} GiB beside {:.2} GiB of expert slots, more than a tenth of them: the K/V goes to host memory",
+                  kv as f64 / (1u64 << 30) as f64, cache as f64 / (1u64 << 30) as f64);
+        let growing = Instant::now();
+        let cache_before = crate::gpu::kv_cache_retention_requested().then(|| self.group.kv_cache_retain_stats()).transpose()?;
+        self.migrate_vram_kv_to_host(self.kv_capacity, growing, cache_before)
+    }
+
     pub(super) fn ensure_kv(&mut self, positions: usize) -> Result<()> {
+        if std::mem::take(&mut self.kv_place_pending) {
+            self.kv_to_host_if_crowding()?;
+        }
         if positions <= self.kv_capacity {
             return Ok(());
         }
@@ -770,9 +869,15 @@ impl Model {
         // more, and where the commit left would not hold the growth beside them they go here and now, so that the growth counts the commit they
         // held: on an RTX 5070 Ti PC a 35,910-token request 10 s after a 2,076-token one found 2.11 GiB of commit left, where its growth asked
         // 2.15 (its margin among them), with two buffers of 1.1 GB kept, and failed)
+        let will_migrate = !self.host_kv && self.vram_kv_target(positions).is_none();
+        let host_commit_needed = if self.host_kv {
+            self.kv_growth_cost(self.kv_least(positions))
+        } else {
+            self.kv_migration_cost(self.kv_least(positions))
+        };
         let pooled: u64 = self.bank_pool.iter().map(|buffer| buffer.capacity() as u64).sum();
         if pooled > 0 {
-            let short = self.host_kv && crate::host::commit_left().is_some_and(|(_, left)| self.kv_growth_cost(self.kv_least(positions)) > left);
+            let short = (self.host_kv || will_migrate) && crate::host::commit_left().is_some_and(|(_, left)| host_commit_needed > left);
             if short {
                 drop(std::mem::take(&mut self.bank_pool));
             } else if crate::host::prefetch_available_bytes() < pooled + (2 << 30) {
@@ -783,7 +888,7 @@ impl Model {
         // (and the rows a pass kept, as the buffers: here and now where the commit left would not hold the growth beside them, so that it
         // counts the commit they held; on a thread where the memory available would not hold them and 2 GiB more)
         if let Some((rows, bytes)) = self.kept_rows.take() {
-            let short = self.host_kv && crate::host::commit_left().is_some_and(|(_, left)| self.kv_growth_cost(self.kv_least(positions)) > left);
+            let short = (self.host_kv || will_migrate) && crate::host::commit_left().is_some_and(|(_, left)| host_commit_needed > left);
             if short {
                 self.let_go_of_rows_now(rows, bytes);
             } else if crate::host::prefetch_available_bytes() < rows.bytes() + (2 << 30) {
@@ -799,10 +904,20 @@ impl Model {
             self.discard(parked)?;
         }
         if !self.host_kv {
-            self.grow_vram_kv(positions, growing)?;
-            self.record_kv_cache_growth(cache_before)?;
-            self.after_kv_growth();
-            return Ok(());
+            if let Some(target) = self.vram_kv_target(positions) {
+                match self.grow_vram_kv(target, growing) {
+                    Ok(()) => {
+                        self.record_kv_cache_growth(cache_before)?;
+                        self.after_kv_growth();
+                        return Ok(());
+                    }
+                    Err(error) if error.ends_with(KV_NO_VRAM) && self.partial && self.kv_vram_limit < u64::MAX => {
+                        eprintln!("Straydog K/V VRAM growth to {target} positions ran out of VRAM; migrating to host memory");
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            return self.migrate_vram_kv_to_host(positions, growing, cache_before);
         }
         // The size a growth that has begun is for: a layer is grown or it is not, and asking again finishes what was begun (a layer grown is skipped,
         // and layers of two sizes would be left if the size were chosen anew).
@@ -874,8 +989,7 @@ impl Model {
     /// its bytes from the slots for good, a slot for each 1.95 MiB of IQ3_S experts, and the pool is filled again from the experts' scores
     /// (a read of the slots' experts from host memory, whose time is the growth's, the line below says it). A device with no VRAM for the longer
     /// K/V refuses the request ([`KV_NO_VRAM`]) with every state as it was: what had grown stays at its size, and a later request asks again.
-    pub(super) fn grow_vram_kv(&mut self, positions: usize, began: Instant) -> Result<()> {
-        let capacity = (positions + 4096).next_power_of_two().min(self.context);
+    pub(super) fn grow_vram_kv(&mut self, capacity: usize, began: Instant) -> Result<()> {
         let slots_before = self.group.slots().map_or(0, |(slots, _)| slots);
         self.group.grow_kv(capacity as u64, self.history.len() as u64)?;
         let (from, seconds) = (self.kv_capacity, began.elapsed().as_secs_f64());
@@ -885,5 +999,212 @@ impl Model {
         self.last_metrics.insert("kv_growth_slots".into(), json!([slots_before, slots_after]));
         eprintln!("Straydog K/V growth: {from} -> {capacity} positions in {seconds:.2} s, {slots_before} -> {slots_after} expert slots");
         Ok(())
+    }
+
+    /// Migrate a partially resident model's K/V from VRAM to mapped host memory for `positions`, preserving the live sequence,
+    /// allocating `@kv:stage`, and reclaiming the old VRAM K/V into the expert slot pool. Retries with `give_back` on host commit refusal.
+    pub(super) fn migrate_vram_kv_to_host(&mut self, positions: usize, growing: Instant, cache_before: Option<[u64; 16]>) -> Result<()> {
+        let slots_before = self.group.slots().map_or(0, |(slots, _)| slots);
+        let mut begun: Option<usize> = None;
+        let capacity = loop {
+            let attempt = begun.map_or_else(|| self.kv_capacity_for_migration(positions), Ok).and_then(|capacity| {
+                let pinned = self.pinned_other + self.bank_buffers_locked.load(std::sync::atomic::Ordering::Relaxed)
+                    + attention_layers(self.weights.drafter, self.weights.shape) * capacity as u64 * kv_position_bytes();
+                if self.lock_pending.is_empty() {
+                    crate::host::keep_resident(self.weights.host_memory_bytes, pinned, self.banks_bytes,
+                                               self.in_place_now.load(std::sync::atomic::Ordering::Relaxed));
+                }
+                begun = Some(capacity);
+                self.group.migrate_kv_to_host(capacity as u64, self.history.len() as u64, self.context as u64).map(|()| capacity)
+            });
+            let refused = match attempt {
+                Ok(capacity) => break capacity,
+                Err(error) if error.ends_with(KV_NO_MEMORY) => error,
+                Err(error) => return Err(error),
+            };
+            let capacity = begun.unwrap_or_else(|| self.kv_least(positions));
+            if !self.bank_pool.is_empty() {
+                drop(std::mem::take(&mut self.bank_pool));
+                continue;
+            }
+            if let Some((rows, bytes)) = self.kept_rows.take() {
+                self.let_go_of_rows_now(rows, bytes);
+                continue;
+            }
+            if self.give_back(self.kv_migration_cost(capacity), &format!("a K/V migration to host ({capacity} positions)"))?.is_none() {
+                return Err(refused);
+            }
+        };
+        let from = self.kv_capacity;
+        self.host_kv = true;
+        self.kv_capacity = capacity;
+        self.hold_memory();
+        self.refresh_kv_ahead();
+        let seconds = growing.elapsed().as_secs_f64();
+        self.metric_add("kv_growth_seconds", seconds);
+        let slots_after = self.group.slots().map_or(0, |(slots, _)| slots);
+        self.last_metrics.insert("kv_growth_slots".into(), json!([slots_before, slots_after]));
+        self.last_metrics.insert("kv_migrated_to_host".into(), json!(true));
+        eprintln!("Straydog K/V migration VRAM -> host: {from} -> {capacity} positions in {seconds:.2} s, {slots_before} -> {slots_after} expert slots");
+        self.record_kv_cache_growth(cache_before)?;
+        self.after_kv_growth();
+        Ok(())
+    }
+}
+
+/// Target VRAM K/V capacity for `positions`, or `None` when a partially resident model's minimum growth
+/// (`(positions + 4096)` rounded up to 4096) exceeds `limit` bytes and should spill to mapped host memory.
+pub(super) fn vram_kv_target_with(partial: bool, capacity: usize, positions: usize, context: usize, drafting: bool,
+                                  format: crate::gpu::KvFormat, limit: u64, shape: Shape) -> Option<usize> {
+    let next = vram_kv_capacity(partial, capacity, positions, context);
+    if !partial || limit == u64::MAX {
+        return Some(next);
+    }
+    if kv_fits_limit(next as u64, drafting, format, limit, shape) {
+        return Some(next);
+    }
+    let least = (positions + 4096).div_ceil(4096).saturating_mul(4096).min(context);
+    if kv_fits_limit(least as u64, drafting, format, limit, shape) {
+        let cap = kv_max_positions_for_limit(drafting, format, limit, shape).min(context);
+        return Some(next.min(cap).max(least));
+    }
+    None
+}
+
+/// The positions a K/V in VRAM grows to for `positions`, from `capacity`, in a context of `context`. A whole model in VRAM doubles (the fewest
+/// growths: its K/V takes from nothing else). A partially resident one takes what it grows by from the expert slots, so it grows by a quarter, or
+/// to what the sequence needs where that is more, in whole multiples of 4096 positions: doubling gave a 62.7K-token conversation 131,072
+/// positions, 1.46 GiB, some 650 slots of an RTX 5070 Ti, where it needed half.
+pub(super) fn vram_kv_capacity(partial: bool, capacity: usize, positions: usize, context: usize) -> usize {
+    if !partial {
+        return (positions + 4096).next_power_of_two().min(context);
+    }
+    let least = (positions + 4096).div_ceil(4096) * 4096;
+    let quarter = (capacity + capacity / 4).div_ceil(4096) * 4096;
+    least.max(quarter).min(context)
+}
+
+#[cfg(test)]
+mod vram_kv_tests {
+    use super::vram_kv_capacity;
+
+    #[test]
+    fn a_partially_resident_kv_grows_by_what_it_needs_or_a_quarter() {
+        // (the 62.7K-token conversation that doubling gave 131,072 positions)
+        assert_eq!(vram_kv_capacity(true, 32_768, 62_700, 262_144), 69_632);
+        assert_eq!(vram_kv_capacity(true, 32_768, 33_000, 262_144), 40_960);
+        assert_eq!(vram_kv_capacity(true, 69_632, 70_000, 262_144), 90_112);
+        assert_eq!(vram_kv_capacity(true, 200_704, 250_000, 262_144), 258_048);
+        assert_eq!(vram_kv_capacity(true, 258_048, 260_000, 262_144), 262_144);
+        // (every size a whole number of 4096 positions, and never short of what is asked)
+        for positions in [1, 4_095, 4_096, 40_001, 131_071] {
+            let grown = vram_kv_capacity(true, 32_768, positions.max(32_769), 262_144);
+            assert_eq!(grown % 4096, 0);
+            assert!(grown >= positions.max(32_769));
+        }
+    }
+
+    #[test]
+    fn a_whole_model_in_vram_still_doubles() {
+        assert_eq!(vram_kv_capacity(false, 32_768, 62_700, 262_144), 131_072);
+        assert_eq!(vram_kv_capacity(false, 131_072, 200_000, 262_144), 262_144);
+    }
+
+    #[test]
+    fn vram_kv_share_parsing_and_spill_thresholds() {
+        use super::{kv_fits_limit, kv_max_positions_for_limit, kv_vram_limit_from_str, vram_kv_target_with};
+        use crate::gpu::KvFormat;
+
+        let budget = 12u64 << 30;
+        assert_eq!(kv_vram_limit_from_str(None, budget).unwrap(), Some(budget / 4));
+        assert_eq!(kv_vram_limit_from_str(Some(""), budget).unwrap(), Some(budget / 4));
+        assert_eq!(kv_vram_limit_from_str(Some("0"), budget).unwrap(), None);
+        assert_eq!(kv_vram_limit_from_str(Some("off"), budget).unwrap(), None);
+        assert_eq!(kv_vram_limit_from_str(Some("1/8"), budget).unwrap(), Some(budget / 8));
+        assert_eq!(kv_vram_limit_from_str(Some("1/6"), budget).unwrap(), Some(budget / 6));
+        assert_eq!(kv_vram_limit_from_str(Some("0.25"), budget).unwrap(), Some(budget / 4));
+        assert!(kv_vram_limit_from_str(Some("0.6"), budget).is_err());
+        assert!(kv_vram_limit_from_str(Some("2/3"), budget).is_err());
+        assert!(kv_vram_limit_from_str(Some("abc"), budget).is_err());
+
+        // Qwen4 + MTP (11 attention layers, Q8): 1/8 of 12 GiB = 1.5 GiB holds ~131,072 positions.
+        let limit_eighth = budget / 8;
+        let cap = kv_max_positions_for_limit(true, KvFormat::Q8, limit_eighth, crate::shape::QWEN4);
+        assert_eq!(cap % 4096, 0);
+        assert!(kv_fits_limit(cap as u64, true, KvFormat::Q8, limit_eighth, crate::shape::QWEN4));
+        assert!(!kv_fits_limit((cap + 4096) as u64, true, KvFormat::Q8, limit_eighth, crate::shape::QWEN4));
+        // Growing inside limit stays in VRAM (62.7K -> 69,632).
+        assert_eq!(vram_kv_target_with(true, 32_768, 62_700, 262_144, true, KvFormat::Q8, limit_eighth, crate::shape::QWEN4), Some(69_632));
+        // When the 1.25x quarter jump crosses the limit but `least` still fits, clamp to `cap` in VRAM.
+        let near = cap - 8192;
+        assert_eq!(vram_kv_target_with(true, near, near + 100, 262_144, true, KvFormat::Q8, limit_eighth, crate::shape::QWEN4), Some(cap));
+        // Once `least` itself crosses the limit, return None to spill to host memory.
+        assert_eq!(vram_kv_target_with(true, cap, cap + 1, 262_144, true, KvFormat::Q8, limit_eighth, crate::shape::QWEN4), None);
+        // Full residency or u64::MAX limit never spills.
+        assert_eq!(vram_kv_target_with(false, cap, cap + 1, 262_144, true, KvFormat::Q8, limit_eighth, crate::shape::QWEN4), Some(262_144));
+        assert_eq!(vram_kv_target_with(true, cap, cap + 1, 262_144, true, KvFormat::Q8, u64::MAX, crate::shape::QWEN4), Some((cap + cap / 4).div_ceil(4096) * 4096));
+    }
+}
+
+/// 4-aligned end of the prompt's leading system block (including its closing `<|im_end|>`):
+/// Qwen3.8 emits one `<|im_start|>system\n...<|im_end|>\n` block; Qwen4 always emits a short
+/// `<|im_start|>system\nReasoning effort is set to ...<|im_end|>\n` preamble (plus any tools)
+/// followed by each `system`/`developer` message as a separate `<|im_start|>system\n...<|im_end|>\n`
+/// block. Advancing across all consecutive leading `<|im_start|>system` blocks ensures Qwen4
+/// checkpoints and caches both its preamble/tools and its full system prompt rather than stopping
+/// at the ~10-token preamble.
+pub(super) fn root_checkpoint_position(tokens: &[u32]) -> Option<usize> {
+    let mut end = tokens.iter().position(|&token| token == IM_END)?;
+    if tokens.get(..2) == Some(&[IM_START, SYSTEM_ROLE]) {
+        loop {
+            let mut next = end + 1;
+            // Skip the template's single newline token between `<|im_end|>` and `<|im_start|>`.
+            if tokens.get(next).is_some_and(|&token| token != IM_START) && tokens.get(next + 1) == Some(&IM_START) {
+                next += 1;
+            }
+            if tokens.get(next..next + 2) != Some(&[IM_START, SYSTEM_ROLE]) {
+                break;
+            }
+            match tokens[next + 2..].iter().position(|&token| token == IM_END) {
+                Some(rel) => end = next + 2 + rel,
+                None => break,
+            }
+        }
+    }
+    Some((end + 1) / 4 * 4)
+}
+
+#[cfg(test)]
+mod root_tests {
+    use super::*;
+
+    #[test]
+    fn qwen4_root_checkpoint_spans_preamble_and_system_messages() {
+        const NL: u32 = 198;
+        const USER: u32 = 846;
+        // Qwen4 layout: ~10-token reasoning-effort preamble + 3000-token system prompt + user turn.
+        let mut qwen4 = vec![IM_START, SYSTEM_ROLE, NL, 1, 2, 3, 4, 5, 6, IM_END, NL];
+        qwen4.extend([IM_START, SYSTEM_ROLE, NL]);
+        qwen4.extend(std::iter::repeat_n(42u32, 3000));
+        qwen4.push(IM_END);
+        let second_end = qwen4.len() - 1;
+        qwen4.extend([NL, IM_START, USER, NL, 99, IM_END]);
+        let root = root_checkpoint_position(&qwen4).unwrap();
+        assert_eq!(root, (second_end + 1) / 4 * 4);
+        assert!(root >= ROOT_MINIMUM);
+
+        // Qwen3.8 single system block stops at the first <|im_end|>.
+        let mut qwen38 = vec![IM_START, SYSTEM_ROLE, NL];
+        qwen38.extend(std::iter::repeat_n(7u32, 2500));
+        qwen38.push(IM_END);
+        let first_end = qwen38.len() - 1;
+        qwen38.extend([NL, IM_START, USER, NL, 99, IM_END]);
+        assert_eq!(root_checkpoint_position(&qwen38), Some((first_end + 1) / 4 * 4));
+
+        // Consecutive non-system (user) blocks are never merged.
+        let mut users = vec![IM_START, USER, NL, 1, 2, 3, 4, IM_END, NL];
+        let user1_end = 7;
+        users.extend([IM_START, USER, NL, 5, 6, 7, 8, IM_END]);
+        assert_eq!(root_checkpoint_position(&users), Some((user1_end + 1) / 4 * 4));
     }
 }

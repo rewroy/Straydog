@@ -365,6 +365,12 @@ pub struct Policy {
     gamma: f64,
     last_probs: [f32; MAX_DRAFTS],
     last_len: usize,
+    /// Running mean of net milliseconds saved per drafted round (`(1 + accepted) * T(0) - pass_ms`).
+    net_saved_ema: f64,
+    drafted_rounds: u32,
+    unprofitable_streak: u32,
+    pause_left: u32,
+    pause_len: u32,
 }
 
 impl Default for Policy {
@@ -374,6 +380,9 @@ impl Default for Policy {
 }
 
 impl Policy {
+    const INITIAL_PAUSE: u32 = 6;
+    const MAX_PAUSE: u32 = 24;
+
     pub fn new() -> Self {
         Self {
             ema_ms: [0.0; BLOCK_SIZE],
@@ -383,7 +392,31 @@ impl Policy {
             gamma: 1.6,
             last_probs: [0.0; MAX_DRAFTS],
             last_len: 0,
+            net_saved_ema: 0.0,
+            drafted_rounds: 0,
+            unprofitable_streak: 0,
+            pause_left: 0,
+            pause_len: Self::INITIAL_PAUSE,
         }
+    }
+
+    /// Clear transient pause state at the start of a new request while preserving learned timings.
+    pub fn begin_request(&mut self) {
+        self.pause_left = 0;
+        self.unprofitable_streak = 0;
+        self.pause_len = Self::INITIAL_PAUSE;
+        self.net_saved_ema = 0.0;
+        self.drafted_rounds = 0;
+    }
+
+    /// Whether to run the 5-layer denoiser on this decode step (false while paused after sustained
+    /// unprofitable drafting, automatically probing once the pause elapses).
+    pub fn should_draft(&mut self) -> bool {
+        if self.pause_left > 0 {
+            self.pause_left -= 1;
+            return false;
+        }
+        true
     }
 
     /// Current power-scaling exponent `gamma in [1.0, 4.0]`.
@@ -484,18 +517,33 @@ impl Policy {
 
     /// Record the actual duration and accepted draft count of a completed verify pass.
     pub fn record(&mut self, drafts: usize, accepted: usize, pass_seconds: f64) {
+        self.record_pass(drafts, accepted, pass_seconds, 0.0);
+    }
+
+    /// Record a completed pass with the drafter's own duration separated out:
+    /// - When `drafts == 0`, subtracts `draft_seconds` before updating `ema_ms[0]` so a discarded
+    ///   draft pass does not inflate the 1-row baseline cost `T(0)`.
+    /// - Tracks realized net milliseconds saved on drafted rounds and pauses drafting with backoff
+    ///   when drafting is consistently slower than 1-row decoding.
+    pub fn record_pass(&mut self, drafts: usize, accepted: usize, pass_seconds: f64, draft_seconds: f64) {
         let k = drafts.min(MAX_DRAFTS);
-        let ms = pass_seconds * 1e3;
-        if ms.is_finite() && ms > 0.5 && ms < 500.0 {
+        let baseline_ms = self.latency_curve()[0];
+        let total_ms = pass_seconds * 1e3;
+        let curve_ms = if k == 0 && draft_seconds > 0.0 {
+            (pass_seconds - draft_seconds).max(0.0) * 1e3
+        } else {
+            total_ms
+        };
+        if curve_ms.is_finite() && curve_ms > 0.5 && curve_ms < 500.0 {
             if !self.warmed[k] {
                 // Skip each width's first pass because it includes cold CUDA/HIP graph capture.
                 self.warmed[k] = true;
             } else {
                 let c = self.counts[k];
                 if c == 0 {
-                    self.ema_ms[k] = ms;
+                    self.ema_ms[k] = curve_ms;
                 } else {
-                    let capped = ms.min(1.6 * self.ema_ms[k]);
+                    let capped = curve_ms.min(1.6 * self.ema_ms[k]);
                     let alpha = if c < 4 { 1.0 / (c + 1) as f64 } else { 0.15 };
                     self.ema_ms[k] += alpha * (capped - self.ema_ms[k]);
                 }
@@ -517,6 +565,23 @@ impl Policy {
             if neg_deriv > 1e-3 {
                 let step = (0.08 * (pred_sum - accepted as f64) / neg_deriv.max(0.25)).clamp(-0.25, 0.25);
                 self.gamma = (self.gamma + step).clamp(1.0, 4.0);
+            }
+        }
+        if draft_seconds > 0.0 && total_ms.is_finite() && total_ms < 500.0 {
+            let saved = (1 + accepted) as f64 * baseline_ms - total_ms;
+            self.drafted_rounds = self.drafted_rounds.saturating_add(1);
+            let alpha = if self.drafted_rounds <= 4 { 1.0 / self.drafted_rounds as f64 } else { 0.25 };
+            self.net_saved_ema += alpha * (saved - self.net_saved_ema);
+            if saved >= 0.0 {
+                self.unprofitable_streak = 0;
+                self.pause_len = Self::INITIAL_PAUSE;
+            } else if self.drafted_rounds >= 4 && self.net_saved_ema < -0.5 {
+                self.unprofitable_streak = self.unprofitable_streak.saturating_add(1);
+                if self.unprofitable_streak >= 3 {
+                    self.pause_left = self.pause_len;
+                    self.pause_len = (self.pause_len * 2).min(Self::MAX_PAUSE);
+                    self.unprofitable_streak = 0;
+                }
             }
         }
         self.last_len = 0;
@@ -783,5 +848,39 @@ mod tests {
         assert_eq!(policy.choose_drafts(&[0.45, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15]), 1);
         // High confidence across all 7 positions (code/boilerplate) -> drafts all 7 tokens.
         assert_eq!(policy.choose_drafts(&[0.98, 0.97, 0.96, 0.96, 0.95, 0.95, 0.95]), 7);
+    }
+
+    #[test]
+    fn policy_excludes_discarded_draft_time_from_t0_and_pauses_when_unprofitable() {
+        let mut policy = Policy::new();
+        // Warm T(0) = 10 ms, T(2) = 16 ms.
+        for _ in 0..4 {
+            policy.record_pass(0, 0, 10.0 / 1e3, 0.0);
+            policy.record_pass(2, 1, 16.0 / 1e3, 3.0 / 1e3);
+        }
+        let t0_before = policy.predict_ms(0);
+        assert!((t0_before - 10.0).abs() < 0.5, "t0_before={t0_before}");
+        // Repeated discarded drafts (drafts=0, total=15ms including 5ms draft -> target 1-row=10ms)
+        // must NOT inflate T(0) above 10ms, and must trigger a pause!
+        let mut paused = false;
+        for _ in 0..10 {
+            if !policy.should_draft() {
+                paused = true;
+                break;
+            }
+            policy.record_pass(0, 0, 15.0 / 1e3, 5.0 / 1e3);
+        }
+        assert!((policy.predict_ms(0) - 10.0).abs() < 0.5, "T(0) polluted: {}", policy.predict_ms(0));
+        assert!(paused, "unprofitable drafting must enter pause");
+        // Drain remaining pause steps until probe fires (1 already consumed by the break above).
+        let mut skipped = 1;
+        while !policy.should_draft() {
+            skipped += 1;
+            assert!(skipped <= Policy::MAX_PAUSE + 1);
+        }
+        assert_eq!(skipped, Policy::INITIAL_PAUSE);
+        // Profitable probe (2 accepted tokens in 15ms vs 30ms without drafting) resumes immediately.
+        policy.record_pass(2, 2, 15.0 / 1e3, 3.0 / 1e3);
+        assert!(policy.should_draft());
     }
 }

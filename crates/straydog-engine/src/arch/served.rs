@@ -342,6 +342,8 @@ pub struct Settings {
     pub row_cache_bytes: u64,
     /// Prefill products as FP16 GEMMs with F32 sums (`--gemm fp16`), where an architecture takes them.
     pub half_gemm: bool,
+    /// Whether the model drafts with its bundle's DSpark drafter where the file is there: false with `draft_max = 0` given.
+    pub drafts: bool,
 }
 
 /// The sequence state saved where a prompt's reply began (or, the root, where its system prompt
@@ -1281,6 +1283,15 @@ impl<E: Engines> Session<E> {
         let live = if !self.history.is_empty() && tokens.starts_with(&self.history) { self.history.len() } else { 0 };
         self.checkpoints.iter().filter(|checkpoint| self.engines.holds(checkpoint.slot) && tokens.starts_with(&checkpoint.tokens))
             .map(|checkpoint| checkpoint.tokens.len()).chain([live]).max().unwrap_or(0)
+    }
+
+    /// How many of `tokens` are covered by a saved checkpoint (survives `self.reset()`, e.g. on a `VOID_PASS` retry).
+    pub fn checkpointed_prefix(&self, tokens: &[u32]) -> usize {
+        self.checkpoints.iter()
+            .filter(|checkpoint| self.engines.holds(checkpoint.slot) && tokens.starts_with(&checkpoint.tokens))
+            .map(|checkpoint| checkpoint.tokens.len())
+            .max()
+            .unwrap_or(0)
     }
 
     /// The bytes [`export_conversation`](Self::export_conversation) would give now (the latest turn's tokens with them); None as it gives none.

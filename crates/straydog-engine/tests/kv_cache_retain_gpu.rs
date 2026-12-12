@@ -43,6 +43,9 @@ fn open(root: &std::ffi::OsStr, quantization: &str) -> (Model, Vec<u32>) {
         .encode("The history of the printing press begins in the fifteenth century, when").unwrap();
     let settings = Settings { context: 131072, state_budget_bytes: 6 << 30, prefill_batch_size: 256, speculative: 0,
                               cpu_threads: 0, row_cache_bytes: None };
+    // (this test follows the host K/V path, which a partially resident model now takes only past its VRAM share: the share is off here,
+    // read when the model is made; every test of this file wants it so)
+    std::env::set_var("STRAYDOG_KV_VRAM_SHARE", "0");
     let mut model = Model::new(weights, group, &settings, &|_, _, _| {}).unwrap();
     assert!(model.partial && model.host_kv, "partial {} host K/V {}: this test needs the host K/V path", model.partial, model.host_kv);
     model.prompt_share(false).unwrap();

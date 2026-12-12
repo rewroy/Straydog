@@ -34,7 +34,7 @@ impl Backend {
         self.checkpoint_states = keys.iter().map(|key| self.states[*key].pointer).collect();
         let size: u64 = keys.iter().map(|key| self.states[*key].rows * self.states[*key].cols * 4).sum();
         self.checkpoints.clear();
-        self.capture = None;
+        self.captures.clear();
         self.checkpoint_bytes = size;
         if !self.checkpoint_states.is_empty() {
             // (and one more, the spare a prompt batch's capture fills)
@@ -42,16 +42,18 @@ impl Backend {
                 // SAFETY: a live handle.
                 self.checkpoints.push(pointer(unsafe { ffi::sd_checkpoint_buffer(self.handle, size) })?);
             }
-            self.capture = self.checkpoints.pop();
+            if let Some(spare) = self.checkpoints.pop() {
+                self.captures.push(spare);
+            }
         }
-        Ok(size * (self.checkpoints.len() + usize::from(self.capture.is_some())) as u64)
+        Ok(size * (self.checkpoints.len() + self.captures.len()) as u64)
     }
 
     /// The next prompt batch also leaves its recurrent states after its row `row` (0 < row < the batch's rows) in the spare checkpoint buffer,
     /// as [`Backend::checkpoint`] would after a batch that ended there (sd_capture_at); 0 takes it back. Nothing on a device with no recurrent
     /// state.
     pub fn capture_at(&mut self, row: u64) -> Result<()> {
-        let Some(buffer) = self.capture else { return Ok(()) };
+        let Some(&buffer) = self.captures.first() else { return Ok(()) };
         let (states, count, buffer) = if row == 0 { (std::ptr::null(), 0, std::ptr::null_mut()) }
                                       else { (self.checkpoint_states.as_ptr(), self.checkpoint_states.len() as u64, buffer) };
         // SAFETY: the states and the buffer were reserved together on this device (or none, to take it back).
@@ -59,33 +61,59 @@ impl Backend {
         Ok(())
     }
 
+    /// Ensure at least `count` spare checkpoint buffers exist for multi-checkpoint layer-order captures.
+    /// Allocates additional buffers on demand; returns `false` if allocation is refused so the caller can fall back.
+    pub fn ensure_captures(&mut self, count: usize) -> bool {
+        if self.checkpoint_states.is_empty() || self.captures.len() >= count {
+            return true;
+        }
+        if self.captures.is_empty() || self.checkpoint_bytes == 0 {
+            return false;
+        }
+        while self.captures.len() < count {
+            // SAFETY: a live handle and valid checkpoint buffer size.
+            match pointer(unsafe { ffi::sd_checkpoint_buffer(self.handle, self.checkpoint_bytes) }) {
+                Ok(buffer) => self.captures.push(buffer),
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
     /// A layer-order pass's capture (set by [`Backend::capture_at`] with a row no batch reaches): `layer`'s recurrent states now, its chunk
-    /// having ended at the captured position.
-    pub fn capture_layer_now(&mut self, layer: usize) -> Result<()> {
-        if self.capture.is_none() { return Ok(()); }
+    /// having ended at the captured position, into spare capture buffer `capture_slot`. Returns the count of states copied.
+    pub fn capture_layer_into(&mut self, capture_slot: usize, layer: usize) -> Result<usize> {
+        if self.checkpoint_states.is_empty() { return Ok(0); }
+        let &buffer = self.captures.get(capture_slot).ok_or("missing Straydog capture buffer")?;
         // (its DeltaNet and convolution states, and the PLE history where the layer has it: every recurrent state a checkpoint takes)
         let states: Vec<*mut c_void> = RECURRENT.iter().filter_map(|kind| self.states.get(&format!("{kind}blk.{layer}.")))
             .map(|entry| entry.pointer).collect();
-        if states.is_empty() { return Ok(()); }
-        // SAFETY: a live handle; the states are this device's, taken by the capture where it reserved them.
-        check(unsafe { ffi::sd_capture_states_now(self.handle, states.as_ptr(), states.len() as u64) }).map(drop)
+        if states.is_empty() { return Ok(0); }
+        // SAFETY: a live handle; the states and buffer belong to this device and match the layout armed by capture_at.
+        let copied = check(unsafe { ffi::sd_capture_states_into(self.handle, buffer, states.as_ptr(), states.len() as u64) })?;
+        Ok(copied as usize)
+    }
+
+    /// Number of recurrent states a complete checkpoint capture copies on this device.
+    pub fn capture_state_count(&self) -> usize {
+        self.checkpoint_states.len()
     }
 
     /// Whether the capture set by [`Backend::capture_at`] has copied every state it was to (a batch read another way copies none).
     pub fn capture_complete(&self) -> bool {
         // SAFETY: a live handle.
-        self.capture.is_none() || unsafe { ffi::sd_capture_done(self.handle) } == self.checkpoint_states.len() as u64
+        self.captures.is_empty() || unsafe { ffi::sd_capture_done(self.handle) } == self.checkpoint_states.len() as u64
     }
 
     /// Whether a prompt batch can take a checkpoint inside itself here: a spare buffer, or no recurrent state to take.
     pub fn can_capture(&self) -> bool {
-        self.capture.is_some() || self.checkpoint_states.is_empty()
+        !self.captures.is_empty() || self.checkpoint_states.is_empty()
     }
 
-    /// What the last capture filled becomes checkpoint `slot`: the spare buffer and the slot's trade places (the copies into it are on the
-    /// stream before anything that reads the slot).
-    pub fn adopt_capture(&mut self, slot: usize) -> Result<()> {
-        if let (Some(capture), Some(held)) = (self.capture.as_mut(), self.checkpoints.get_mut(slot)) {
+    /// What capture buffer `capture_slot` filled becomes checkpoint `slot`: the spare buffer and the slot's trade places (the copies into it
+    /// are on the stream before anything that reads the slot).
+    pub fn adopt_capture(&mut self, capture_slot: usize, slot: usize) -> Result<()> {
+        if let (Some(capture), Some(held)) = (self.captures.get_mut(capture_slot), self.checkpoints.get_mut(slot)) {
             std::mem::swap(capture, held);
         }
         Ok(())

@@ -265,6 +265,9 @@ fn a_vram_kv_grows_and_the_slots_pay_for_it() {
     let retain = std::env::var("STRAYDOG_KV_CACHE_RETAIN").is_ok_and(|value| value == "1");
     let retained_before = if retain { Some(model.kv_cache_retain_stats_for_test().unwrap()) } else { None };
     if observe { memory_records.push(memory_record(&model, "before-allocation-only-growth")); }
+    // (the slots just before the growth: the request before it may place the pool again larger than at the start, an RTX 5070 Ti at 12 GiB
+    // 4,865 -> 4,921 across it)
+    let slots_before_growth = model.slot_counts().0;
     let growth_began = std::time::Instant::now();
     model.ensure_kv_for_test(STARTING_KV + 1).unwrap();
     let growth_seconds = growth_began.elapsed().as_secs_f64();
@@ -282,9 +285,11 @@ fn a_vram_kv_grows_and_the_slots_pay_for_it() {
     let allocated = model.state_digest().unwrap();
     eprintln!("{} positional parts preserved by allocation-only growth ({start} -> {})",
               kept_by_growth(&before.state, &allocated), model.kv_positions());
+    // (a partial model's VRAM K/V grows by a quarter or to what is asked, in steps of 4096: 32768 -> 40960; it doubled until 2026-12-11)
     if !whole {
-        assert_eq!(model.kv_positions(), 65536);
-        assert!(model.slot_counts().0 < slots_at_start, "allocation-only growth must take slots");
+        assert!(model.kv_positions() > STARTING_KV && model.kv_positions() < 2 * STARTING_KV, "{}", model.kv_positions());
+        assert!(model.slot_counts().0 < slots_before_growth, "allocation-only growth must take slots: {slots_before_growth} -> {}",
+                model.slot_counts().0);
     } else {
         assert_eq!(model.kv_positions(), start);
     }
@@ -294,9 +299,9 @@ fn a_vram_kv_grows_and_the_slots_pay_for_it() {
     record(&mut out, "grown", &grown);
     eprintln!("{} untouched prefix parts kept at cached {}", kept_prefix(&allocated, &grown.state, grown.cached, 32000), grown.cached);
     if !whole {
-        assert_eq!(model.kv_positions(), 65536);
+        assert!(model.kv_positions() >= 40000, "{}", model.kv_positions());
         let slots = model.slot_counts().0;
-        assert!(slots < slots_at_start, "the growth took VRAM from the slots: {slots_at_start} -> {slots}");
+        assert!(slots < slots_before_growth, "the growth took VRAM from the slots: {slots_before_growth} -> {slots}");
     }
     // A departure resuming below the growth (a checkpoint's recurrent state), parking the sequence.
     let mut other = text[..32000].to_vec();
@@ -305,14 +310,15 @@ fn a_vram_kv_grows_and_the_slots_pay_for_it() {
     // Past the next capacity with that sequence parked: it goes.
     let far = go(&mut model, &text[..70000], 1);
     record(&mut out, "far", &far);
-    if !whole { assert_eq!(model.kv_positions(), 131072); }
-    // And to the whole context.
+    if !whole { assert!(model.kv_positions() >= 70000, "{}", model.kv_positions()); }
+    // And past half the context.
     let whole_context = go(&mut model, &text[..140_000], 1);
     record(&mut out, "whole", &whole_context);
-    assert_eq!(model.kv_positions(), 262144);
+    if whole { assert_eq!(model.kv_positions(), 262144); } else { assert!(model.kv_positions() >= 140_000, "{}", model.kv_positions()); }
+    eprintln!("K/V positions after the far and whole requests: {}", model.kv_positions());
     let slots_after = model.slot_counts().0;
     if !whole {
-        assert!(slots_after < slots_at_start, "{slots_at_start} -> {slots_after}");
+        assert!(slots_after < slots_before_growth, "{slots_before_growth} -> {slots_after}");
     }
     drop(model);
     // Past the first capacity one token at a time, in decode.
@@ -325,7 +331,7 @@ fn a_vram_kv_grows_and_the_slots_pay_for_it() {
     if !whole {
         assert!(32760usize.checked_add(decoded.generated.saturating_sub(1)).unwrap() > 32768,
                 "decode ended before crossing the first capacity: {} emitted tokens", decoded.generated);
-        assert_eq!(model.kv_positions(), 65536, "decode must cross the first capacity");
+        assert!(model.kv_positions() > STARTING_KV, "decode must cross the first capacity: {}", model.kv_positions());
     }
     if let Some(file) = std::env::var_os("KV_GROWTH_OUT") {
         std::fs::write(file, out).unwrap();

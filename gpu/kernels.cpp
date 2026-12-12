@@ -485,6 +485,8 @@ void* expert_cache_kv_allocate(Device& d,size_t bytes) {
 int recover_hybrid_wait(void* handle) {
     try {
         auto& d = device(handle);
+        d.unlocked_prelaunch_ready = false;
+        d.unlocked_prelaunch_cooldown = 64;
         // What held the host up in the pass the GPU gave up waiting for (Device::span_call_ns): a call, its CPU experts or an export, against
         // the GPU's wait of ~1 s under a kernel run-time limit. Until this, a timeout said only that it happened (an RTX 4060 PC, five a day).
         {
@@ -803,14 +805,17 @@ int sd_hybrid_usage(void* handle,uint64_t restore) {
             for (auto& item : d.resident) {
                 ResidentMoe& plan=*item.second;
                 if (!plan.hybrid) continue;
-                d.usage_marks[&plan]={plan.usage,plan.routed_gpu,plan.routed_host,plan.host_read,plan.host_token};
+                d.usage_marks[&plan]={plan.usage,plan.usage_fast,plan.usage_slow,plan.usage_slow_weight,plan.usage_decoded,
+                                      plan.routed_gpu,plan.routed_host,plan.host_read,plan.host_token};
             }
             d.mark_tokens=d.hybrid_tokens; d.mark_balanced=d.hybrid_verify_balanced; d.mark_position=d.hybrid_position;
             return 0;
         }
         for (auto& item : d.usage_marks) {
             ResidentMoe& plan=*item.first;
-            plan.usage=item.second.usage; plan.routed_gpu=item.second.routed_gpu; plan.routed_host=item.second.routed_host;
+            plan.usage=item.second.usage; plan.usage_fast=item.second.usage_fast; plan.usage_slow=item.second.usage_slow;
+            plan.usage_slow_weight=item.second.usage_slow_weight; plan.usage_decoded=item.second.usage_decoded;
+            plan.routed_gpu=item.second.routed_gpu; plan.routed_host=item.second.routed_host;
             plan.host_read=item.second.host_read; plan.host_token=item.second.host_token;
         }
         d.hybrid_tokens=d.mark_tokens; d.hybrid_verify_balanced=d.mark_balanced; d.hybrid_position=d.mark_position;
@@ -957,7 +962,11 @@ __global__ void draft_gather_rows(const uint8_t* head, size_t row_bytes, const i
 // A draft's vocabulary (draft_step with the head split, docs/DESIGN.md §8): the head's rows [0, rows) (of the model's hidden width) and
 // those of `count` more tokens (each at least `rows`), after the ones before unless `reset`. Its space (draft_vocabulary_capacity rows) is
 // taken by the first call. rows 0: drafts read the whole head.
+#if defined(__HIPCC__)
 constexpr size_t draft_vocabulary_capacity = 16384;
+#else
+constexpr size_t draft_vocabulary_capacity = 24576;
+#endif
 int sd_draft_vocabulary(void* handle, void* head, int kind, uint64_t vocabulary, uint64_t rows, const int32_t* tokens,
                         uint64_t count, int reset) {
     try {
@@ -976,8 +985,12 @@ int sd_draft_vocabulary(void* handle, void* head, int kind, uint64_t vocabulary,
             if (bytes > budget_available(d)) throw std::runtime_error("the Straydog draft vocabulary exceeds the VRAM budget");
             check(hipMalloc(reinterpret_cast<void**>(&d.draft_extras), draft_vocabulary_capacity * row_bytes));
             check(hipMalloc(reinterpret_cast<void**>(&d.draft_extra_tokens), draft_vocabulary_capacity * 4));
+            check(hipMemset(d.draft_extras, 0, draft_vocabulary_capacity * row_bytes));
+            check(hipMemset(d.draft_extra_tokens, 0xff, draft_vocabulary_capacity * 4));
             d.used += bytes;
             d.draft_extra_capacity = draft_vocabulary_capacity; d.draft_extra_row_bytes = row_bytes;
+        } else if (reset && d.draft_extra_tokens) {
+            check(hipMemsetAsync(d.draft_extra_tokens, 0xff, d.draft_extra_capacity * 4, d.stream));
         }
         if (!count) return 0;
         if (d.draft_extra_count + count > d.draft_extra_capacity) throw std::runtime_error("the Straydog draft vocabulary is full");

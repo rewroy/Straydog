@@ -417,7 +417,8 @@ fn main() -> Result<(), String> {
             fed.extend_from_slice(&drafts);
             let tv = std::time::Instant::now();
             verify(&fed, position, &mut vlogits)?;
-            verify_ms += 1e3 * tv.elapsed().as_secs_f64();
+            let step_verify_ms = 1e3 * tv.elapsed().as_secs_f64();
+            verify_ms += step_verify_ms;
             let ta = std::time::Instant::now();
             let mut accepted = 0usize;
             let mut bonus = 0u32;
@@ -450,11 +451,12 @@ fn main() -> Result<(), String> {
             let keep = 1 + accepted;
             let tr = std::time::Instant::now();
             rewind(keep)?;
-            rewind_ms += 1e3 * tr.elapsed().as_secs_f64();
+            let step_rewind_ms = 1e3 * tr.elapsed().as_secs_f64();
+            rewind_ms += step_rewind_ms;
             let ti = std::time::Instant::now();
             ds.inject(engines[0], position, keep)?;
             inject_ms += 1e3 * ti.elapsed().as_secs_f64();
-            ds.record_verified(accepted);
+            ds.record_verified(accepted, step_verify_ms + step_rewind_ms);
             position += keep;
             for &d_tok in &drafts[..accepted] {
                 if generated.len() < generate {

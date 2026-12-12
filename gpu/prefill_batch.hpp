@@ -18,20 +18,23 @@ inline size_t capture_row(const Device& d, size_t steps) {
 __global__ void capture_words_kernel(const uint32_t* from, uint32_t* to, size_t words) {
     for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < words; i += size_t(gridDim.x) * blockDim.x) to[i] = from[i];
 }
-inline void capture_state(Device& d, const void* state) {
+inline void capture_state_into(Device& d, uint8_t* buffer, uint8_t* view, const void* state, size_t* done) {
     const auto found = d.capture.offsets.find(state);
-    if (!d.capture.buffer || found == d.capture.offsets.end()) return;
+    if (!buffer || found == d.capture.offsets.end()) return;
     const size_t bytes = d.allocations.find(const_cast<void*>(state))->second;
-    if (d.capture.view && bytes > 0 && bytes % 4 == 0 && found->second % 4 == 0) {
+    if (view && bytes > 0 && bytes % 4 == 0 && found->second % 4 == 0) {
         const size_t words = bytes / 4;
         const unsigned blocks = unsigned(std::min<size_t>((words + 255) / 256, 1024));
         capture_words_kernel<<<blocks, 256, 0, d.stream>>>(static_cast<const uint32_t*>(state),
-                                                         reinterpret_cast<uint32_t*>(d.capture.view + found->second), words);
+                                                         reinterpret_cast<uint32_t*>(view + found->second), words);
         check(hipGetLastError());
     } else {
-        check(hipMemcpyAsync(d.capture.buffer + found->second, state, bytes, hipMemcpyDeviceToHost, d.stream));
+        check(hipMemcpyAsync(buffer + found->second, state, bytes, hipMemcpyDeviceToHost, d.stream));
     }
-    ++d.capture.done;
+    if (done) ++(*done);
+}
+inline void capture_state(Device& d, const void* state) {
+    capture_state_into(d, d.capture.buffer, d.capture.view, state, &d.capture.done);
 }
 
 // Contiguous-row projection. In FP16 mode `half` must already hold the inputs. `kept` (FP16 mode): the matrix's expansion is in (or goes into) this

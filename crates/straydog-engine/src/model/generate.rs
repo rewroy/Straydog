@@ -519,6 +519,9 @@ impl Model {
         if let Some(chooser) = self.width.as_mut().filter(|_| !resumed) {
             chooser.begin_request();
         }
+        if !resumed {
+            self.dflash2_policy.begin_request();
+        }
         while produced < max_new {
             if cancelled() {
                 break;
@@ -562,6 +565,7 @@ impl Model {
             let width = held.as_deref().map_or(width, |held| held.allowed_prefix(&copy[..width]));
             let copied = width > 0 && self.forced_rows.is_none();
             let suppression = held.as_deref().and_then(Constraint::suppression).cloned();
+            let mut dflash2_draft_seconds = 0.0f64;
             let (drafts, proposed) = if let Some(forced) = self.forced_rows.as_ref() {
                 let (pass, width) = (forced.passes.len(), forced.widths[forced.passes.len() % forced.widths.len()]);
                 let most = (width - 1).min(max_new - produced - 1).min(self.context.saturating_sub(self.history.len() + 1));
@@ -580,8 +584,15 @@ impl Model {
                 self.protect(self.history.len(), self.history.len() + 1 + width)?;
                 (copy[..width].to_vec(), Vec::new())
             } else if self.dflash2_active() {
-                let pos = self.history.len() as u64;
-                self.draft_dflash2(token, limit, sampling, rng, &generated, pos, suppression)?
+                if limit > 0 && (self.partial || self.dflash2_policy.should_draft()) {
+                    let pos = self.history.len() as u64;
+                    let draft_started = Instant::now();
+                    let res = self.draft_dflash2(token, limit, sampling, rng, &generated, pos, suppression)?;
+                    dflash2_draft_seconds = draft_started.elapsed().as_secs_f64();
+                    res
+                } else {
+                    (Vec::new(), Vec::new())
+                }
             } else {
                 self.draft(&mtp_hidden, &mtp_tokens, mtp_position, limit, sampling, rng, suppression)?
             };
@@ -602,17 +613,26 @@ impl Model {
             }
             let position = self.history.len() as u64;
             let read_logits = self.forced_rows.as_ref().is_some_and(|forced| forced.read_logits);
-            let top = if held.is_some() || (sampling.presence_penalty != 0.0 && read_logits) { 0 }
-                      else { sampling.target_read_top().unwrap_or(0) };
+            let top = if read_logits {
+                if held.is_some() || sampling.presence_penalty != 0.0 { 0 } else { sampling.target_read_top().unwrap_or(0) }
+            } else if let Some(held) = held.as_deref() {
+                if held.takes_drafts() { sampling.constrained_read_top().unwrap_or(0) } else { 0 }
+            } else {
+                sampling.target_read_top().unwrap_or(0)
+            };
             let (first, embeddings, hidden, targets, mut scores, assist_layers) = self.verify(&rows, sampling.needs_logits() || held.is_some() || read_logits, top)?;
             let mut clock = Instant::now();
-            let penalty_top = (sampling.presence_penalty != 0.0 || (self.frozen_now() && proposed.is_empty()))
+            let held_top = held.is_some() && matches!(scores.as_ref(), Some(Scores::Top(_)));
+            let penalty_top = !held_top
+                && (sampling.presence_penalty != 0.0 || (self.frozen_now() && proposed.is_empty()))
                 && matches!(scores.as_ref(), Some(Scores::Top(_)));
-            let certified = if let Some(Scores::Top(top)) = scores.as_ref().filter(|_| penalty_top) {
+            let certified = if let Some(Scores::Top(top)) = scores.as_ref().filter(|_| held_top) {
+                held.as_deref_mut().and_then(|held| held.try_accept_top(&drafts, &proposed, top, VOCABULARY, sampling, &mut generated, rng))
+            } else if let Some(Scores::Top(top)) = scores.as_ref().filter(|_| penalty_top) {
                 let keyed = self.frozen_now() && proposed.is_empty();
                 self.try_penalty_top(&drafts, &proposed, top, sampling, &mut generated, rng, position, keyed)
             } else { None };
-            if penalty_top && certified.is_none() {
+            if (held_top || penalty_top) && certified.is_none() {
                 self.phase("accept", &mut clock);
                 scores = Some(self.verified_full_scores(&hidden)?);
                 self.phase("verify: head", &mut clock);
@@ -684,7 +704,7 @@ impl Model {
             self.passes_with_draft = if rows.len() == 1 { 0 } else { self.passes_with_draft + 1 };
             // What the pass cost and kept goes to the windows the drafts are chosen by; the end of a probe may change them.
             if !measuring && !copied && open && self.forced_rows.is_none() {
-                self.dflash2_record(drafts.len(), accepted, seconds);
+                self.dflash2_record(drafts.len(), accepted, seconds, dflash2_draft_seconds);
                 let outcome = self.width.as_mut().and_then(|chooser| chooser.record(plan, limit, rows.len(), accepted, seconds));
                 if let Some(outcome) = outcome {
                     if outcome.worth_saying() {
@@ -1003,12 +1023,12 @@ impl Model {
             // Re-pick cached experts from this prompt's routing before decoding.
             let rebalance = Instant::now();
             if std::mem::take(&mut self.slots_refill_ahead) {
-                // (a long prefill gave the pool back empty: its whole refill is asked for and lands while the reply begins)
-                let (slots, _) = self.group.slots()?;
-                self.group.refresh_ahead(slots.max(1))?;
+                // (a long prefill lent part or all of the pool: refill every vacant slot without mass upfront eviction of kept residents)
+                self.group.refresh_ahead_refill(REFRESH_AHEAD_REFILL_EVICTIONS)?;
             } else if tokens.len() - reused <= REFRESH_AHEAD_PROMPT {
-                // (a short prompt's swaps are asked for and land while the reply begins: the first token does not wait for their copies)
-                self.group.refresh_ahead(2048)?;
+                // (a short prompt's swaps land while the reply begins: fill any vacant slots and cap upfront evictions so the cache
+                // stays warm and decode's 4-token refresh can follow the reply's routing immediately)
+                self.group.refresh_ahead_refill(REFRESH_AHEAD_SHORT_SWAPS)?;
             } else {
                 self.group.rebalance(0)?;
             }
@@ -1040,11 +1060,23 @@ impl Model {
         // CUDA credits the previous forward only after its next token is emitted.
         // Some(None) is an outside-round token; None is the initial prefill token.
         let mut pending_assist: Option<Option<f64>> = None;
+        let can_chain = self.group.backends.len() == 1
+            && self.group.chains_verification()
+            && !self.group.parts()
+            && !self.dflash2_active()
+            && !self.mtp_active()
+            && self.images.is_empty()
+            && self.capture_back == 0
+            && constraint.is_none();
+        let mut next_token: Option<u32> = None;
         for index in 0..max_new {
             if cancelled() {
                 return Ok(());
             }
-            let token = constraint::pick(&logits, sampling, &generated, &mut rng, &mut constraint)?;
+            let token = match next_token.take() {
+                Some(token) => token,
+                None => constraint::pick(&logits, sampling, &generated, &mut rng, &mut constraint)?,
+            };
             generated.insert(token);
             if END_TOKENS.contains(&token) {
                 return Ok(());
@@ -1071,9 +1103,16 @@ impl Model {
             }
             if index + 1 < max_new {
                 let decode_started = Instant::now();
-                let (next, assist_layers) = self.forward(&[token], true)?;
-                let next = next.ok_or("Straydog decode step returned no logits")?;
-                self.logits_spare = std::mem::replace(&mut logits, next);
+                let assist_layers = if can_chain {
+                    let (picked, assist_layers) = self.decode_step_chained(token, sampling, &mut generated, &mut rng)?;
+                    next_token = Some(picked);
+                    assist_layers
+                } else {
+                    let (next, assist_layers) = self.forward(&[token], true)?;
+                    let next = next.ok_or("Straydog decode step returned no logits")?;
+                    self.logits_spare = std::mem::replace(&mut logits, next);
+                    assist_layers
+                };
                 if cfg!(feature = "cuda") {
                     pending_assist = Some(assist_layers);
                 }
@@ -1094,5 +1133,85 @@ impl Model {
             }
         }
         Ok(())
+    }
+
+    /// Plain single-token decode chained on one device: layer 0 -> PLE -> layers 1..N -> output_head_chained,
+    /// avoiding three host round-trips and full-vocabulary logit download when argmax or top-k suffices.
+    fn decode_step_chained(&mut self, token: u32, sampling: &Sampling, generated: &mut Generated,
+                           rng: &mut Rng) -> Result<(u32, Option<f64>)> {
+        let mut assist_layers = None;
+        let start = self.history.len();
+        if start + 1 > self.context || token as usize >= VOCABULARY {
+            return Err("Straydog token or context is out of range".into());
+        }
+        self.set_rope(start, 1)?;
+        self.ensure_kv(start + 1)?;
+        self.protect(start, start + 1)?;
+        self.prefetch_ple(&self.history, &[token])?;
+        let token_rows = self.rows_at(start, &[token])?;
+        let position = start as u64;
+        let mut clock = Instant::now();
+        self.group.decode_span_queue(0, 1, Some(&tile(&token_rows, self.weights.shape)), position)?;
+        self.phase("step: first layer", &mut clock);
+        let embeddings = self.ple_embeddings(&[token])?;
+        self.phase("step: PLE rows wait", &mut clock);
+        self.with_operands(Model::ple_operands, |group, operands| {
+            group.ple_decode_queue("blk.1.", &embeddings, operands)
+        })?;
+        self.phase("step: PLE layer", &mut clock);
+        let layers = Instant::now();
+        for (index, (begin, end)) in self.group.decoder_spans(1).into_iter().enumerate() {
+            self.group.decode_span_queue(begin, end, None, position)?;
+            self.phase(["step: layers (first device)", "step: layers (second device)"][index.min(1)], &mut clock);
+        }
+        let seconds = layers.elapsed().as_secs_f64();
+        if !cfg!(feature = "cuda") || self.assist_script.is_some() {
+            self.assist_pass(seconds)?;
+        } else if self.assist_probing() {
+            assist_layers = Some(seconds);
+        }
+        self.history.push(token);
+        self.draft_note(&[token]);
+        let last = self.weights.shape.layers - 1;
+        let record_logits = self.logits_digests.is_some() || self.logits_capture.is_some();
+        let top = if record_logits { 0 } else { sampling.target_read_top().unwrap_or(0) };
+        let ((targets, scores, _), hidden) = self.with_operands(Model::head_operands, |group, operands| {
+            group.output_head_chained(operands, last, 1, sampling.needs_logits() || record_logits, top, false)
+        })?;
+        self.phase("step: head", &mut clock);
+        if let Some(profile) = self.profile.as_mut() {
+            profile.end_pass(1, 0.0);
+        }
+        if record_logits {
+            if let Some(Scores::Logits(full_logits)) = scores.as_ref() {
+                if let Some(digests) = self.logits_digests.as_mut() {
+                    let bytes: Vec<u8> = full_logits.iter().flat_map(|value| value.to_le_bytes()).collect();
+                    digests.push(format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&bytes)));
+                }
+                if let Some(capture) = self.logits_capture.as_mut() {
+                    capture.push(full_logits.clone());
+                }
+            }
+        }
+        let picked = if sampling.presence_penalty != 0.0 {
+            if let Some(Scores::Top(top_rows)) = scores.as_ref() {
+                match self.try_penalty_top(&[], &[], top_rows, sampling, generated, rng, position + 1, false) {
+                    Some((_, picked)) => picked,
+                    None => {
+                        let full = self.verified_full_scores(&hidden)?;
+                        let Scores::Logits(full_logits) = full else {
+                            return Err("Straydog decode head returned no full logits".into());
+                        };
+                        constraint::pick(&full_logits, sampling, generated, rng, &mut None)?
+                    }
+                }
+            } else {
+                Self::accept(&[], &[], &targets, scores.as_ref(), sampling, generated, rng).1
+            }
+        } else {
+            Self::accept(&[], &[], &targets, scores.as_ref(), sampling, generated, rng).1
+        };
+        self.final_hidden = Some(hidden);
+        Ok((picked, assist_layers))
     }
 }

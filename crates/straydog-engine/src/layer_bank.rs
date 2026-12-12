@@ -226,6 +226,10 @@ impl Plan {
         let roles = ["gate", "up", "down"].map(|role| -> Option<Role> {
             let tensor = weights.tensor(&format!("blk.{layer}.ffn_{role}_exps.weight")).ok()?;
             let verifier = weights.verifier_of(tensor.file)?.clone();
+            // (a file the start found as it was when it was last read through and checked against its pin, by its mark, is read unhashed
+            // here as the start's load reads it: its blocks' SHA-256 took a 5,403-token first prompt 3.22-3.28 -> 2.82-2.86 s on one R9700
+            // with its banks unlocked; a file without that mark keeps every block checked)
+            let checked = weights.file_checked(tensor.file);
             // (`direct`: around the page cache, as the experts' own reads are, with their fallback through it where the working-set quota
             // refuses a direct read; else through it: [`BankReads`])
             let opened = files.get(tensor.file)?.1;
@@ -241,7 +245,12 @@ impl Plan {
             // A pinned tree must cover the source tensor. The final rounded block
             // is zero-padded by Reader, then verified like every other block.
             if tensor.offset.checked_add(tensor.bytes)? > files[tensor.file].1.metadata().ok()?.len() { return None; }
-            let check: Verifier = Arc::new(move |_, at, data| verifier.verify(at, data));
+            let check: Verifier = if checked {
+                drop(verifier);
+                Arc::new(|_, _, _| Ok(()))
+            } else {
+                Arc::new(move |_, at, data| verifier.verify(at, data))
+            };
             Some(Role { file: Arc::new(file), mapped, file_index: tensor.file, offset: tensor.offset - prefix as u64,
                         length, prefix, bytes, verifier: check })
         });

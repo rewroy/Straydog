@@ -69,7 +69,7 @@ fn greedy_tokens_are_those_without_the_drafter_and_its_history_follows_the_seque
     let settings = Settings {
         devices: vec![0, 1], split_mode: SplitMode::Experts, vram_bytes: vec![28 << 30; 2], context: 16384, batch: 2048,
         host_expert_bytes: None, host_memory_bytes: straydog_engine::host::host_memory_bytes(),
-        row_cache_bytes: straydog_engine::rows::DEFAULT_CACHE_BYTES, half_gemm: true,
+        row_cache_bytes: straydog_engine::rows::DEFAULT_CACHE_BYTES, half_gemm: true, drafts: true,
     };
     let mut model = place(&root, common::deepseek41_bundle(), &root.join(".straydog"), &settings, &|_, _, _| {}).unwrap();
     // (as the worker does after its first passes: the VRAM the cards have spare goes to the expert stores)

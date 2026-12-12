@@ -2,7 +2,9 @@
 //!
 //! cargo test --release -p straydog-engine --features hip --test kv_growth_gpu, with STRAYDOG_MODEL and STRAYDOG_DRAFTER, one test
 //! at a time. KV_GROWTH_OUT writes each request's logits and state digests: with `STARTING_KV` at the whole context (no growth)
-//! the file is the same, and the same with the drafter dropped.
+//! the file is the same, and the same with the drafter dropped. With STRAYDOG_KV_VRAM_SHARE=0 the K/V is the host's from the start;
+//! with a share the K/V starts in VRAM and moves to the host past it (1/20 of the 12 GiB moves it between 40000 and 70000 positions),
+//! and the file must be the one of STRAYDOG_KV_VRAM_SHARE=0.
 #![cfg(any(feature = "hip", feature = "cuda"))]
 
 mod common;
@@ -27,6 +29,11 @@ fn open_with(root: &std::ffi::OsStr, drafter: Option<&std::ffi::OsStr>, quantiza
     let weights = Weights::open(&PathBuf::from(root), straydog_engine::bundle::Id::find(Some(straydog_engine::bundle::MODEL), None, quantization).unwrap(), drafter.map(PathBuf::from).as_deref(), straydog_engine::host::host_memory_bytes(), &|_, _, _| {}).unwrap();
     let settings = Settings { context: 262144, state_budget_bytes: 14 << 30, prefill_batch_size: 4096, speculative: if drafter.is_some() { 3 } else { 0 }, cpu_threads: 0, row_cache_bytes: None };
     Model::new(weights, group, &settings, &|_, _, _| {}).unwrap()
+}
+
+/// The K/V is the host's from the start only where STRAYDOG_KV_VRAM_SHARE turns the VRAM start off; elsewhere it may start in VRAM.
+fn host_from_start() -> bool {
+    std::env::var("STRAYDOG_KV_VRAM_SHARE").is_ok_and(|share| matches!(share.trim(), "0" | "off"))
 }
 
 struct Seen { first: u32, logits: Vec<String>, state: Vec<String>, resumed: Json }
@@ -76,7 +83,7 @@ fn growth_keeps_the_sequence() {
         out.push_str(&line);
     };
     let mut model = open(&root, quantization);
-    assert!(model.partial && model.host_kv, "partial {} host K/V {}", model.partial, model.host_kv);
+    assert!(model.partial && (model.host_kv || !host_from_start()), "partial {} host K/V {}", model.partial, model.host_kv);
     // Below the first capacity, then past it in a prefill.
     let before = go(&mut model, &text[..32000], 1);
     record("below", &before);
@@ -116,7 +123,7 @@ fn growth_with_a_drafter() {
         text.push(text.len() as u32 % 200000);
     }
     let mut model = open_with(&root, Some(&drafter), golden["quantization"].as_str().unwrap());
-    assert!(model.partial && model.host_kv, "partial {} host K/V {}", model.partial, model.host_kv);
+    assert!(model.partial && (model.host_kv || !host_from_start()), "partial {} host K/V {}", model.partial, model.host_kv);
     let mut out = String::new();
     for (name, end) in [("below", 32000), ("grown", 40000)] {
         let seen = go(&mut model, &text[..end], 1);

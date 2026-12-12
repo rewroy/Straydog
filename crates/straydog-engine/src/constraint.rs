@@ -1050,6 +1050,52 @@ impl Constraint {
         Ok(token)
     }
 
+    /// Certifies and runs the accept rule from raw GPU top rows (`Scores::Top`) while the constraint
+    /// takes drafts (`Suppression` or open `Alternative::Free` / thinking spans), avoiding a full-vocabulary
+    /// logits download and CPU mask/top-k scan. Returns `None` without mutating `self`, `generated`, or `rng`
+    /// if any row leaves `takes_drafts` or fails completeness proof, so the caller falls back to full logits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_accept_top(
+        &mut self,
+        drafts: &[u32],
+        proposed: &[Vec<(f32, u32)>],
+        top: &[Vec<(f32, u32)>],
+        vocabulary: usize,
+        sampling: &Sampling,
+        generated: &mut Generated,
+        rng: &mut Rng,
+    ) -> Option<(usize, u32)> {
+        if top.len() != drafts.len().checked_add(1)? {
+            return None;
+        }
+        let mut states = Vec::with_capacity(top.len());
+        let mut cur = self.clone();
+        for index in 0..top.len() {
+            if !cur.takes_drafts() {
+                return None;
+            }
+            states.push(cur.clone());
+            if let Some(&draft) = drafts.get(index) {
+                cur.advance(draft);
+            }
+        }
+        let (accepted, token) = sampling::try_accept_top_filtered(
+            drafts,
+            proposed,
+            top,
+            vocabulary,
+            sampling,
+            generated,
+            rng,
+            &mut |row, tok| states[row].allows(tok),
+        )?;
+        for &draft in &drafts[..accepted] {
+            self.advance(draft);
+        }
+        self.advance(token);
+        Some((accepted, token))
+    }
+
     /// The accept rule over a verification's rows of whole logits (`rows`, masked here): [`sampling::accept_top_drawn`] of drafts
     /// drawn from `proposed`, each row's top read here rather than by the head, else [`sampling::accept`]. Accepted draft count and
     /// the next token, all taken.
@@ -1632,5 +1678,113 @@ mod tests {
         assert!(!constraint.allows(5) && !constraint.allows(0) && constraint.allows(4), "the close, nothing else");
         constraint.advance(4);
         assert!(constraint.allows(0) && !constraint.allows(2));
+    }
+
+    #[test]
+    fn try_accept_top_matches_full_accept_rows_and_falls_back_cleanly() {
+        let size = 256;
+        let mut pieces: Vec<Vec<u8>> = (0..size).map(|i| format!("t{i}").into_bytes()).collect();
+        // Put suppressed non-CP932 Hanzi at tokens 10..20, and a 3-byte split suppressed Hanzi ("员" = E5 91 98) at 21 (first 2 bytes) + 22 (last byte).
+        let suppressed_bytes = "员".as_bytes();
+        for tok in 10..20 {
+            pieces[tok] = suppressed_bytes.to_vec();
+        }
+        pieces[21] = suppressed_bytes[..2].to_vec();
+        pieces[22] = suppressed_bytes[2..].to_vec();
+        let vocabulary = Arc::new(TokenBytes::new(pieces, vec![false; size]));
+        let make_row = |seed: u64| -> Vec<f32> {
+            let mut s = seed;
+            (0..size)
+                .map(|i| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let base = ((s >> 40) as f32 / (1u64 << 24) as f32) * 8.0 - 4.0;
+                    // Push several suppressed tokens into the very top so filtering is exercised.
+                    if (10..18).contains(&i) || i == 22 { base + 5.0 } else { base }
+                })
+                .collect()
+        };
+
+        let row0 = make_row(101);
+        let row1 = make_row(202);
+        let row2 = make_row(303);
+        let all_rows = [row0.as_slice(), row1.as_slice(), row2.as_slice()].concat();
+        let top_rows: Vec<Vec<(f32, u32)>> = [&row0, &row1, &row2].iter().map(|r| sampling::top_of(r, 64)).collect();
+
+        // 1. Greedy, top-k point drafts, top-k drawn proposals, and split UTF-8 opener draft (token 21 -> row 1 forbids 22):
+        let cases: Vec<(Sampling, Vec<u32>, Vec<Vec<(f32, u32)>>, bool)> = vec![
+            (Sampling::GREEDY, vec![21, 5], vec![], false),
+            (Sampling { temperature: 1.0, top_k: 20, top_p: 0.95, ..Sampling::GREEDY }, vec![21, 5], vec![], false),
+            (
+                Sampling { temperature: 1.0, top_k: 20, top_p: 0.95, ..Sampling::GREEDY },
+                vec![21, 5],
+                vec![
+                    sampling::top_of(&row0, 20).into_iter().filter(|&(_, t)| !(10..20).contains(&(t as usize))).collect(),
+                    sampling::top_of(&row1, 20).into_iter().filter(|&(_, t)| !(10..20).contains(&(t as usize)) && t != 22).collect(),
+                ],
+                false,
+            ),
+            (Sampling { temperature: 0.7, top_k: 20, top_p: 0.8, presence_penalty: 1.5, ..Sampling::GREEDY }, vec![21, 5], vec![], true),
+        ];
+
+        for (case_idx, (sampling, drafts, proposed, with_generated)) in cases.into_iter().enumerate() {
+            for seed in 1u64..=12 {
+                let mut gen_full = Generated::new(size);
+                if with_generated {
+                    for t in [1u32, 3, 5, 7, 25, 30] {
+                        gen_full.insert(t);
+                    }
+                }
+                let mut gen_top = gen_full.clone();
+                let mut held_full = Constraint::suppressing(None, &Value::Str(NOT_CP932_HAN.into()), Arc::clone(&vocabulary)).unwrap().unwrap();
+                let mut held_top = held_full.clone();
+                let mut rng_full = Rng::new(seed);
+                let mut rng_top = Rng::new(seed);
+
+                let mut full_buf = all_rows.clone();
+                let full_res = held_full.accept_rows(&drafts, &proposed, &mut full_buf, size, &sampling, &mut gen_full, &mut rng_full).unwrap();
+                if let Some(top_res) = held_top.try_accept_top(&drafts, &proposed, &top_rows, size, &sampling, &mut gen_top, &mut rng_top) {
+                    assert_eq!(top_res, full_res, "case {case_idx} seed {seed}");
+                    assert_eq!(rng_top.random().to_bits(), rng_full.random().to_bits(), "rng drift case {case_idx} seed {seed}");
+                    assert_eq!(held_top.allows(22), held_full.allows(22), "constraint state mismatch case {case_idx} seed {seed}");
+                } else {
+                    // On None (only possible here for presence_penalty proof failure), rng and constraint must be untouched.
+                    assert!(with_generated, "unexpected None on non-penalty case {case_idx} seed {seed}");
+                    assert_eq!(rng_top.random().to_bits(), Rng::new(seed).random().to_bits());
+                    assert!(held_top.allows(22));
+                }
+            }
+        }
+
+        // 2. Fallback when > (64 - top_k) tokens in raw top-64 are suppressed: must return None with zero side effects.
+        let mut many_suppressed = vec![b"ok".to_vec(); size];
+        for tok in 0..50 {
+            many_suppressed[tok] = suppressed_bytes.to_vec();
+        }
+        let voc2 = Arc::new(TokenBytes::new(many_suppressed, vec![false; size]));
+        let mut held = Constraint::suppressing(None, &Value::Str(NOT_CP932_HAN.into()), Arc::clone(&voc2)).unwrap().unwrap();
+        let row_sup: Vec<f32> = (0..size).map(|i| if i < 50 { 10.0 } else { (i as f32) * 0.01 }).collect();
+        let top_sup = vec![sampling::top_of(&row_sup, 64)];
+        let samp = Sampling { temperature: 1.0, top_k: 20, top_p: 0.95, ..Sampling::GREEDY };
+        let mut gen = Generated::new(size);
+        let mut rng = Rng::new(99);
+        assert!(held.try_accept_top(&[], &[], &top_sup, size, &samp, &mut gen, &mut rng).is_none());
+        assert_eq!(rng.random().to_bits(), Rng::new(99).random().to_bits(), "rng untouched on fallback");
+
+        // 3. Fallback when a draft closes thinking (`</think>`) so row 1 is no longer `takes_drafts`: must return None with zero side effects.
+        let mut think_pieces: Vec<Vec<u8>> = (0..size).map(|i| format!("w{i}").into_bytes()).collect();
+        think_pieces[0] = b"<|end|>".to_vec();
+        think_pieces[1] = b"</think>".to_vec();
+        think_pieces[2] = b"{".to_vec();
+        let mut think_special = vec![false; size];
+        think_special[0] = true;
+        think_special[1] = true;
+        let voc3 = Arc::new(TokenBytes::new(think_pieces, think_special).with_think_close(Some(1)));
+        let mut held3 = Constraint::new(voc3, &[0], true, vec![Alternative::prefix("{", 0)]);
+        assert!(held3.takes_drafts());
+        let two_tops = vec![sampling::top_of(&row0, 64), sampling::top_of(&row1, 64)];
+        let mut rng3 = Rng::new(77);
+        assert!(held3.try_accept_top(&[1], &[], &two_tops, size, &samp, &mut gen, &mut rng3).is_none());
+        assert!(held3.takes_drafts(), "constraint state untouched on fallback");
+        assert_eq!(rng3.random().to_bits(), Rng::new(77).random().to_bits(), "rng untouched on fallback");
     }
 }

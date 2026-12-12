@@ -73,7 +73,7 @@ fn an_fp16_pass_through_the_grouped_kernels_is_as_accurate_as_the_expanded_gemms
             devices: vec![0, 1], split_mode: SplitMode::Experts, vram_bytes: vec![28 << 30; 2], context: 16384, batch: 2048,
             // (a small host tier: the test places the model three times in one process)
             host_expert_bytes: Some(12 << 30), host_memory_bytes: straydog_engine::host::host_memory_bytes(),
-            row_cache_bytes: straydog_engine::rows::DEFAULT_CACHE_BYTES, half_gemm: half,
+            row_cache_bytes: straydog_engine::rows::DEFAULT_CACHE_BYTES, half_gemm: half, drafts: true,
         };
         let mut model = place(&root, common::deepseek41_bundle(), &root.join(".straydog"), &settings, &|_, _, _| {}).unwrap();
         model.prompt_logits = Some(Vec::new());

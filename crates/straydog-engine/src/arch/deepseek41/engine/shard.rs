@@ -9,7 +9,8 @@ use super::super::Hparams;
 use super::*;
 
 impl Shard {
-    pub(super) fn new(hp: &Hparams, settings: &Settings, device: usize, budget: u64, layout: Arc<Layout>, rows: Rows, parts: usize)
+    pub(super) fn new(hp: &Hparams, settings: &Settings, device: usize, budget: u64, layout: Arc<Layout>, rows: Rows, parts: usize,
+                      vision_arena: u64)
            -> Result<Shard> {
         let range = settings.layers.clone();
         let started = std::time::Instant::now();
@@ -172,7 +173,8 @@ impl Shard {
         let shape = RowShape {
             hc, w, k, ff, top_k: hp.index_top_k, chosen: work.chosen.keys().copied().collect(), blocks, split: parts > 1, capacity: r,
         };
-        let arena = if r > own { Some(gpu.buffer(shape.bytes(r))?) } else { None };
+        let arena_bytes = (if r > own { shape.bytes(r) } else { 0 }).max(vision_arena);
+        let arena = if arena_bytes > 0 { Some(gpu.buffer(arena_bytes)?) } else { None };
         let arena_region = match arena {
             Some(arena) => Some(experts.lend_region(arena)?.0),
             None => None,

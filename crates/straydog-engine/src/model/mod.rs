@@ -61,6 +61,11 @@ const PARTIAL_PROMPT_PASSES: usize = 32;
 /// tokens 0.47 -> 0.38 s and 8 tokens 0.20 -> 0.15 s, decode the same. A longer prompt's wait is a small part of its read, and its
 /// routes say more about the reply's.
 const REFRESH_AHEAD_PROMPT: usize = 128;
+/// Live-resident evictions allowed on top of empty-slot refill in the asynchronous post-layer-order refresh, and the cap
+/// for the asynchronous refresh after a short prompt (`<= REFRESH_AHEAD_PROMPT`). Keeping upfront evictions small avoids
+/// unmapping hundreds of warm residents before copies land and avoids locking out decode's 4-token refresh during short replies.
+const REFRESH_AHEAD_REFILL_EVICTIONS: u64 = 32;
+const REFRESH_AHEAD_SHORT_SWAPS: u64 = 64;
 /// The CPU's routes a row in a prompt batch's first pass from which the slots are taken not to hold the prompt's experts, and the rest of
 /// the batch is read as a batch ([`Model::forward`]). A prompt the slots know leaves the CPU a route a row or none.
 const COLD_PROMPT_ROUTES: usize = 8;
@@ -68,6 +73,8 @@ const COLD_PROMPT_ROUTES: usize = 8;
 pub const END_TOKENS: [u32; 2] = [248044, 248046];
 const IM_START: u32 = 248045;
 const IM_END: u32 = 248046;
+/// The `system` role token in the shared Qwen3.8 / Qwen4 vocabulary (248,320 tokens).
+const SYSTEM_ROLE: u32 = 8678;
 /// Drafts stop where the product of their probabilities under the drafter falls below
 /// this. Replayed over 16 prompts, with and without reasoning, greedy and with the model
 /// card's sampling (every pass drafting three), 0.6 was best or within 1% everywhere: 3-9%
@@ -94,7 +101,18 @@ const DRAWN_DRAFT_CUT: f32 = 0.3;
 /// rows: a pass 0.6 ms shorter, the same drafts on the served cases. Verification reads the whole head.
 const DRAFT_ROWS: u64 = 100_000;
 /// Tokens past DRAFT_ROWS a draft's vocabulary holds at most (sd_draft_vocabulary's space).
-const DRAFT_EXTRAS: usize = 16384;
+/// CUDA reserves 24,576 extras so single-GPU Qwen4 can keep 16,384 seeded Japanese/CJK rows plus 8,192 dynamic context rows.
+const DRAFT_EXTRAS: usize = if cfg!(feature = "hip") { 16384 } else { 24576 };
+/// Seeded Japanese/CJK extra tokens installed at load for single-GPU CUDA Qwen4 reduced draft vocabulary.
+const DRAFT_SEED_LIMIT: usize = 16384;
+
+/// Whether single-GPU CUDA reduced draft vocabulary is enabled (default on; STRAYDOG_DRAFT_VOCAB=0/off disables it).
+fn single_cuda_draft_vocab_enabled() -> bool {
+    !std::env::var("STRAYDOG_DRAFT_VOCAB").ok().is_some_and(|v| {
+        let s = v.trim();
+        s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false")
+    })
+}
 /// Conversation checkpoints, each a page-locked host copy of the recurrent state (~118 MB):
 /// root (the end of the system prompt), root_before (the root of the system prompt before, see [`ROOT_BEFORE`]), turn (where the reply
 /// to the last user message began), prior (the same for the message before), step (the reply to the last tool result), and the last
@@ -186,8 +204,8 @@ fn host_tier_on() -> bool {
 enum Saved {
     /// The devices' states now: the sequence ends at the checkpoint.
     Device,
-    /// The capture a prompt batch took at the checkpoint, inside itself.
-    Capture,
+    /// The capture a prompt batch or layer-order pass took at the checkpoint, inside spare capture buffer `slot`.
+    Capture(usize),
     /// The checkpoint slot another kind took at the same place.
     Slot(usize),
 }
@@ -233,7 +251,61 @@ fn attention_layers(drafting: bool, shape: Shape) -> u64 {
 /// Whether the whole context's K/V, in its held format, takes at most a quarter of the
 /// GPUs' total budget. Weights, workspaces and each GPU's share are checked by placement.
 fn kv_fits_budget(context: u64, drafting: bool, format: crate::gpu::KvFormat, budget: u64, shape: Shape) -> bool {
-    u128::from(attention_layers(drafting, shape)) * u128::from(context) * 4 * u128::from(format.row_bytes()) <= u128::from(budget / 4)
+    kv_bytes_for(context, drafting, format, shape) <= u128::from(budget / 4)
+}
+
+/// Bytes held by `positions` of QSA K/V across all attention layers in `format`.
+pub(super) fn kv_bytes_for(positions: u64, drafting: bool, format: crate::gpu::KvFormat, shape: Shape) -> u128 {
+    u128::from(attention_layers(drafting, shape)) * u128::from(positions) * 4 * u128::from(format.row_bytes())
+}
+
+/// Whether `positions` of QSA K/V fit within `limit` bytes of VRAM.
+pub(super) fn kv_fits_limit(positions: u64, drafting: bool, format: crate::gpu::KvFormat, limit: u64, shape: Shape) -> bool {
+    kv_bytes_for(positions, drafting, format, shape) <= u128::from(limit)
+}
+
+/// Maximum 4096-aligned K/V positions whose held QSA bytes stay within `limit` bytes of VRAM.
+pub(super) fn kv_max_positions_for_limit(drafting: bool, format: crate::gpu::KvFormat, limit: u64, shape: Shape) -> usize {
+    let per_position = u128::from(attention_layers(drafting, shape)) * 4 * u128::from(format.row_bytes());
+    if per_position == 0 {
+        return 0;
+    }
+    let positions = (u128::from(limit) / per_position).min(usize::MAX as u128) as usize;
+    positions / 4096 * 4096
+}
+
+/// The share of what a partly resident K/V and the expert slots hold together past which a K/V that started in VRAM goes to host memory at
+/// the first request: a tenth ([`Model::kv_to_host_if_crowding`]).
+pub(super) const KV_CROWDING_SHARE: u128 = 10;
+
+/// Maximum VRAM bytes a partially resident model may dedicate to K/V before migrating it to mapped host memory.
+/// Controlled by `STRAYDOG_KV_VRAM_SHARE`: unset defaults to `1/4` (`budget / 4`), `0`/`off` disables dynamic
+/// VRAM-start + host spillover (reverts to whole-context `kv_fits_budget` only), and a fraction `a/b` or float
+/// in `(0, 0.5]` sets that share of `budget`.
+pub(super) fn kv_vram_limit_bytes(budget: u64) -> Result<Option<u64>> {
+    kv_vram_limit_from_str(std::env::var("STRAYDOG_KV_VRAM_SHARE").ok().as_deref(), budget)
+}
+
+pub(super) fn kv_vram_limit_from_str(value: Option<&str>, budget: u64) -> Result<Option<u64>> {
+    let Some(raw) = value.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(Some(budget / 4));
+    };
+    if raw == "0" || raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("false") {
+        return Ok(None);
+    }
+    if let Some((num, den)) = raw.split_once('/') {
+        let num: u64 = num.trim().parse().map_err(|_| format!("STRAYDOG_KV_VRAM_SHARE {raw:?}: 0, off, a fraction in (0, 1/2], or a share in (0, 0.5]"))?;
+        let den: u64 = den.trim().parse().map_err(|_| format!("STRAYDOG_KV_VRAM_SHARE {raw:?}: 0, off, a fraction in (0, 1/2], or a share in (0, 0.5]"))?;
+        if num == 0 || den == 0 || u128::from(num) * 2 > u128::from(den) {
+            return Err(format!("STRAYDOG_KV_VRAM_SHARE {raw:?}: 0, off, a fraction in (0, 1/2], or a share in (0, 0.5]"));
+        }
+        return Ok(Some(((u128::from(budget) * u128::from(num)) / u128::from(den)) as u64));
+    }
+    let share: f64 = raw.parse().map_err(|_| format!("STRAYDOG_KV_VRAM_SHARE {raw:?}: 0, off, a fraction in (0, 1/2], or a share in (0, 0.5]"))?;
+    if !share.is_finite() || share <= 0.0 || share > 0.5 {
+        return Err(format!("STRAYDOG_KV_VRAM_SHARE {raw:?}: 0, off, a fraction in (0, 1/2], or a share in (0, 0.5]"));
+    }
+    Ok(Some((budget as f64 * share) as u64))
 }
 
 /// The end of a K/V growth's error when page-locking found no memory (`sd_kv_grow`): every state
@@ -352,22 +424,29 @@ fn layer_prefill_needed(new_tokens: usize, batch: usize, ordinary: usize, banks:
     new_tokens > ordinary.max(batch).max(1)
 }
 
-/// The new tokens from which [`layer_prefill_scarce`] takes layer order.
-const LAYER_PREFILL_SCARCE_TOKENS: usize = 1800;
-/// The share of a model's routed experts the slots hold at most for [`layer_prefill_scarce`]: at --vram 8.5 the same replay's follow-ups of
-/// 1,800 new tokens or more took 1.8 s less in layer order with 2,516-2,605 slots for 10,240 experts (Qwen4-35B-A3B on the RTX 5070 Ti), where
-/// one of 3584 new tokens was slower in layer order at 9.5 GiB ([`layer_prefill_fit_halves`]).
-const LAYER_PREFILL_SCARCE_SHARE: f64 = 0.27;
-
-/// Where the slots hold little of the banks (`slots` of `experts`, at most [`LAYER_PREFILL_SCARCE_SHARE`]), the one ordinary batch of a short
-/// follow-up streams nearly every expert of every layer, each layer's gathered by the CPU once its routes are known while the GPU waits, where
-/// layer order reads the banks ahead beside the compute. On Windows, layer order is taken there from [`LAYER_PREFILL_SCARCE_TOKENS`] new
-/// tokens when it can take [`LAYER_PREFILL_FIT_ROWS`] (`rows`) (Qwen4-35B-A3B UD-Q4_K_XL on an RTX 5070 Ti at --vram 5.5, 1,240 slots for
-/// 10,240 experts, ordinary batches of 4096 rows, a coding agent's conversation of 26 requests replayed: 1,820 to 3,735 new tokens 0.06-0.66 s
-/// less, 3,735 2.58-2.73 s against 2.02; 683 new 1.39-1.57 s against 1.94, 1,603 1.81-1.87 against 1.98).
+/// The new tokens from which [`layer_prefill_scarce`] takes layer order: those from which an ordinary batch of 1,024 rows widens and lets
+/// the expert pool go, where a layer-order pass keeps most of it (sd_expert_slots_lend). On an RTX 5070 Ti at VRAM auto (Qwen4-35B-A3B,
+/// context 262,144, an agent job) follow-ups of 1,079 and 1,324 new tokens took 1.68 and 1.55 s the ordinary way, the replies after them
+/// 116 and 75 tok/s, where layer order read 1,853 and 1,929 in 1.32 and 1.35 s, its replies 172 and 150 tok/s. (1,800 until 12-12, when a
+/// pass let the whole pool go too: at --vram 5.5, 1,603 new 1.98 s in layer order against 1.81-1.87.)
+const LAYER_PREFILL_SCARCE_TOKENS: usize = 1024;
+/// [`LAYER_PREFILL_SCARCE_TOKENS`] where the slots hold less than [`LAYER_PREFILL_SMALL_POOL_SHARE`] of the experts: a small pool costs the
+/// ordinary path little to let go and fill again, and below this layer order was slower (--vram 5.5, 1,081 slots for 10,240 experts of
+/// Qwen4-35B-A3B, a coding agent's replayed conversation alternated twice: 1,093-1,383 new tokens 24-149 ms slower in layer order, 1,603
+/// 44 ms faster; Qwen3.8-Flash-Next UD-IQ1_S there 1,212 new 260 ms slower, 1,386 and 1,609 287 and 434 ms faster).
+const LAYER_PREFILL_SCARCE_TOKENS_SMALL_POOL: usize = 1536;
+/// The share of the experts below which the slots are a small pool for [`LAYER_PREFILL_SCARCE_TOKENS_SMALL_POOL`]: between the 10.5% at
+/// --vram 5.5 and the 32-35% at VRAM auto on an RTX 5070 Ti.
+const LAYER_PREFILL_SMALL_POOL_SHARE: f64 = 0.2;
+/// On Windows, once a short follow-up widens past one ordinary batch (1,024 rows), the ordinary path lets the whole expert pool go
+/// (`begin_long_prefill` on one GPU) and streams every routed expert while the GPU waits, starting the reply cold. A layer-order pass
+/// keeps most of the pool (`sd_expert_slots_lend`) and reads banks ahead beside compute, so Windows takes layer order from
+/// [`LAYER_PREFILL_SCARCE_TOKENS`] new tokens (or [`LAYER_PREFILL_SCARCE_TOKENS_SMALL_POOL`] when the pool holds less than
+/// [`LAYER_PREFILL_SMALL_POOL_SHARE`] of the experts) regardless of how large the partial pool is, whenever it can take
+/// [`LAYER_PREFILL_FIT_ROWS`] (`rows`).
 fn layer_prefill_scarce(new_tokens: usize, slots: u64, experts: u64, rows: u64, windows: bool) -> bool {
-    windows && rows >= LAYER_PREFILL_FIT_ROWS && experts > 0 && new_tokens >= LAYER_PREFILL_SCARCE_TOKENS
-        && (slots as f64) <= LAYER_PREFILL_SCARCE_SHARE * experts as f64
+    let least = if (slots as f64) < LAYER_PREFILL_SMALL_POOL_SHARE * experts as f64 { LAYER_PREFILL_SCARCE_TOKENS_SMALL_POOL } else { LAYER_PREFILL_SCARCE_TOKENS };
+    windows && rows >= LAYER_PREFILL_FIT_ROWS && experts > 0 && new_tokens >= least
 }
 
 /// The spans a resident prefill runs: the first layer alone, then each device's decoder layers (`boundaries`, from layer 1) in spans of at most
@@ -815,6 +894,40 @@ fn layer_prefill_split(begin: usize, end: usize, plan: &[(usize, Vec<&'static st
         Some(at) if at > 0 && end - starts[at] < LAYER_PREFILL_MIN => (starts[at], false),
         Some(_) => (end, true),
     }
+}
+
+/// Maximum number of tail checkpoints captured inside a single layer-order pass.
+const MAX_LAYER_TAIL_CAPTURES: usize = 4;
+
+/// If the trailing checkpoints from `layer_end` to `end` can all be captured inside the last
+/// layer-order pass (eliminating the fallback ordinary prefill pass after `layer_end`), returns
+/// the range `first..last` in `plan` of those tail checkpoints.
+fn layer_tail_capture_range(position: usize, end: usize, layer_end: usize, plan: &[(usize, Vec<&'static str>)], segment: usize) -> Option<std::ops::Range<usize>> {
+    if layer_end <= position || layer_end >= end || end - layer_end >= LAYER_PREFILL_MIN {
+        return None;
+    }
+    let first = plan.iter().position(|(at, _)| *at == layer_end)?;
+    let last = plan[first..].iter().position(|(at, _)| *at >= end).map_or(plan.len(), |offset| first + offset);
+    let tail = &plan[first..last];
+    if tail.is_empty() || tail.len() > MAX_LAYER_TAIL_CAPTURES {
+        return None;
+    }
+    let mut prev: Option<usize> = None;
+    for &(at, _) in tail {
+        if let Some(before) = prev {
+            if at <= before || at - before < 2 {
+                return None;
+            }
+        }
+        prev = Some(at);
+    }
+    if end - prev? < 2 {
+        return None;
+    }
+    let earlier: Vec<usize> = plan[..first].iter().map(|(at, _)| *at).collect();
+    let stops = layer_prefill_stops(position, end, &earlier, segment);
+    let begin = stops.iter().rev().nth(1).copied().unwrap_or(position);
+    (stops.last() == Some(&end) && layer_end > begin && layer_end - begin >= LAYER_PREFILL_MIN).then_some(first..last)
 }
 
 /// Common positions at which a layer-ordered prompt may stop: checkpoints plus segments of at most `segment` rows (a pass's).
@@ -1519,9 +1632,10 @@ pub struct Model {
     head_touch: Option<std::thread::JoinHandle<()>>,
     /// Rows of the last batch the MTP layer's device kept (0: none, see `mtp_prompt_kept`).
     mtp_kept: u64,
-    /// A draft's vocabulary (DRAFT_ROWS) in use; the tokens past DRAFT_ROWS it holds, and those noted but not yet on the device.
+    /// A draft's vocabulary (DRAFT_ROWS) in use; the tokens past DRAFT_ROWS it holds, seeded tokens kept across resets, and those noted but not yet on the device.
     draft_vocabulary: bool,
     draft_extras: HashSet<u32>,
+    draft_seed: Vec<u32>,
     draft_pending: Vec<u32>,
     /// Seconds each step of loading took, in order.
     pub load_seconds: Vec<(&'static str, f64)>,
@@ -1560,6 +1674,10 @@ pub struct Model {
     cpu_phases_before: [u64; 3],
     /// Positions the K/V holds now (the context, unless it started small: `ensure_kv`).
     kv_capacity: usize,
+    /// Maximum VRAM bytes a partially resident model's K/V may hold before migrating to mapped host memory (`u64::MAX`: never migrate).
+    kv_vram_limit: u64,
+    /// The first request decides where a K/V that started in VRAM stays ([`Model::kv_to_host_if_crowding`]).
+    kv_place_pending: bool,
     /// What is page-locked, for the thread that keeps the working set's limit.
     pinned_now: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// The bytes of the banks page-locked in place now (not the layers held as copies, which are the process's own memory): what the working set's
@@ -1698,6 +1816,7 @@ impl Model {
         let (layer_bytes, tail) = weights.placement_bytes(group.expert_parallel()?);
         group.balance_layers(&layer_bytes, tail)?;
         let drafting = settings.speculative > 0 && weights.drafter;
+        let keep_drafter = settings.speculative > 0 && weights.has_drafter();
         validate_geometry(&weights)?;
         let derived = settings.prefill_batch_size == DERIVED_BATCH;
         let asked = if derived { derived_batch(weights.shape, group.backends.len(), group.memory()?.1) } else { settings.prefill_batch_size };
@@ -1707,8 +1826,10 @@ impl Model {
         let context64 = context as u64;
         let mut state_bytes = context_state_bytes(context64, drafting, weights.shape);
         let attention_capable = group.batch_capacity() == 256;
+        let budget = group.memory()?.1;
+        let kv_vram_limit = kv_vram_limit_bytes(budget)?;
         let kv_bytes = attention_layers(drafting, weights.shape) * context64 * KV_POSITION_BYTES;
-        let fits = attention_capable && kv_fits_budget(context64, drafting, crate::gpu::KvFormat::selected(), group.memory()?.1, weights.shape);
+        let fits = attention_capable && kv_fits_budget(context64, drafting, crate::gpu::KvFormat::selected(), budget, weights.shape);
         let host_capable = attention_capable && group.host_state_supported()?;
         let recurrent_bytes = (weights.shape.delta_layers() * weights.shape.delta_value_heads * crate::shape::DELTA_HEAD * crate::shape::DELTA_HEAD * 4) as u64;
         // K/V beyond a quarter of the VRAM budget stays in mapped host memory, which the
@@ -1721,14 +1842,14 @@ impl Model {
             // The layers in parts on two GPUs that hold them so (Group::enable_parts), else split by layers.
             let mut placed = (None, None);
             if group.enable_parts()? {
-                placed = resident_placement(&weights, &group, context64, asked, drafting, fits)?;
+                placed = resident_placement(&weights, &group, context64, asked, drafting, keep_drafter, fits)?;
                 if placed.0.is_none() {
                     group.disable_parts()?;
                 }
             }
             if placed.0.is_none() {
                 // (none fitting either way, the note stays the parts' when they were tried: the placement a little more VRAM gives)
-                let split = working_split(&weights, &mut group, context64, asked, drafting, fits)?;
+                let split = working_split(&weights, &mut group, context64, asked, drafting, keep_drafter, fits)?;
                 placed = (split.0, if split.0.is_some() { split.1 } else { placed.1.or(split.1) });
             }
             placement_note = placed.1;
@@ -1751,7 +1872,7 @@ impl Model {
                     && std::env::var("STRAYDOG_EXPERTS_BOTH").map_or(true, |value| value != "0") {
                     group.set_experts_both(true);
                     let planned = group.planned_state_bytes(context64, batch.max(wide) as u64, drafting, host)?;
-                    if group.pin_lack_model(&weights.resident_requirements(keep && weights.drafter), Some(&planned))? != 0 {
+                    if group.pin_lack_model(&planned_resident_requirements(&weights, keep), Some(&planned))? != 0 {
                         group.set_experts_both(false);
                     }
                 }
@@ -1780,6 +1901,15 @@ impl Model {
         if !resident && batch >= PRESTAGE_BATCH && partial_pair(cfg!(feature = "cuda"), group.backends.len(), group.memory()?.1) {
             group.set_prestage(prestage_slots());
         }
+        let start = starting_kv(context);
+        let mut spill_kv = false;
+        // A partially resident model whose full-context K/V exceeds the VRAM share can still start with `start` positions
+        // in VRAM and migrate to mapped host memory only if a sequence grows past `kv_vram_limit`.
+        if !resident && host && attention_capable && host_capable && !group.parts() && context > start && start >= batch.max(wide)
+            && kv_vram_limit.is_some_and(|limit| kv_fits_limit(start as u64, drafting, crate::gpu::KvFormat::selected(), limit, weights.shape)) {
+            host = false;
+            spill_kv = true;
+        }
         if !resident && !host && host_capable {
             let kinds = (0..weights.shape.layers).map(|layer| weights.expert_kinds(layer)).collect::<Result<Vec<_>>>()?;
             let requirements = partial_requirements(weights.dense_requirements(), &kinds, group.prestage_slots(), weights.shape);
@@ -1792,27 +1922,33 @@ impl Model {
             } else {
                 requirements
             };
-            let planned = group.planned_state_bytes(context64, batch as u64, drafting, false)?;
+            let planned_context = if spill_kv { start as u64 } else { context64 };
+            let planned = group.planned_state_bytes(planned_context, batch as u64, drafting, false)?;
             // Before any state is allocated: keep the host path if VRAM K/V crowds out dense weights
             // or a requested drafter. Its indexers start small before the partial placement's gates.
-            host = !group.can_pin_model(&requirements, Some(&planned))?;
+            if !group.can_pin_model(&requirements, Some(&planned))? {
+                host = true;
+                spill_kv = false;
+            }
         }
-        let gpu_attention = fits || host;
+        let gpu_attention = fits || host || spill_kv;
         if !gpu_attention {
             return Err("the GPU budget cannot hold the attention state; raise --vram".into());
         }
-        if !host {
+        if !host && !spill_kv {
             state_bytes -= kv_bytes;
         }
         state_bytes -= recurrent_bytes;
         if state_bytes > settings.state_budget_bytes {
             return Err(format!("Straydog context state needs {state_bytes} bytes, over its RAM budget"));
         }
-        group.reserve_model_state(context64, batch.max(wide) as u64, drafting, host)?;
+        let reserve_context = if spill_kv { start as u64 } else { context64 };
+        group.reserve_model_state(reserve_context, batch.max(wide) as u64, drafting, host)?;
         let checkpoint_bytes = group.reserve_checkpoints(CHECKPOINTS.len() + PARK_SLOTS.len())?;
         let mut load_seconds = vec![("state", lap(&mut clock))];
         crate::host::commit_note("states and checkpoints");
         let devices = group.backends.len();
+        let group_parts = group.parts();
         // (HIP builds only: a CUDA build would take the chunked scan too, there unmeasured on short reads)
         let qwen4_rdna = cfg!(feature = "hip") && weights.shape.model == crate::bundle::QWEN4;
         let chunked_scan_from = if qwen4_rdna { QWEN4_CHUNKED_SCAN_READ } else { CHUNKED_SCAN_READ };
@@ -1883,6 +2019,7 @@ impl Model {
             mtp_kept: 0,
             draft_vocabulary: false,
             draft_extras: HashSet::new(),
+            draft_seed: Vec::new(),
             draft_pending: Vec::new(),
             load_seconds: Vec::new(),
             profile: std::env::var_os("DS41_PROFILE").map(|_| Profile::new(true)),
@@ -1902,7 +2039,9 @@ impl Model {
             fault_reads_prompt_end: None,
             read_aheads_before: (0, 0),
             cpu_phases_before: [0; 3],
-            kv_capacity: context,
+            kv_capacity: if spill_kv { start } else { context },
+            kv_place_pending: spill_kv,
+            kv_vram_limit: if !resident && host_capable && !group_parts { kv_vram_limit.unwrap_or(u64::MAX) } else { u64::MAX },
             pinned_now: Default::default(),
             in_place_now: Default::default(),
             memory_watch: Default::default(),
@@ -1952,7 +2091,7 @@ impl Model {
             model.partial = model.group.batch_capacity() == 256 && model.prepare_hybrid_moe(settings.cpu_threads)?;
             // A K/V in VRAM starts small after the placement's gates, which counted it at the whole context: the placement is one that the K/V can
             // grow to fill (the slots, made below, give the VRAM back for it as it grows), and the slots start with what a short conversation leaves them.
-            if growing && !host && model.partial {
+            if growing && !host && model.partial && model.kv_capacity != start {
                 model.kv_capacity = start;
                 model.group.start_kv(start as u64)?;
             }
@@ -2027,7 +2166,13 @@ impl Model {
             // before the slots take the rest (34 MB: 17 slots of 17855).
             let draft_rows = model.draft_rows();
             if drafting && model.weights.drafter && cfg!(feature = "cuda") {
-                model.draft_vocabulary = model.group.draft_vocabulary(&head, draft_rows, &[], true)?;
+                if model.group.backends.len() == 1 && model.weights.shape.model == crate::bundle::QWEN4 {
+                    if single_cuda_draft_vocab_enabled() {
+                        model.init_single_cuda_draft_vocabulary(&head, draft_rows)?;
+                    }
+                } else {
+                    model.draft_vocabulary = model.group.draft_vocabulary(&head, draft_rows, &[], true)?;
+                }
             } else if dflash2_requested && model.weights.dflash2 {
                 model.draft_vocabulary = model.group.draft_vocabulary_dflash2(&head, draft_rows, &[], true)?;
             }
@@ -2050,7 +2195,13 @@ impl Model {
         }
         let draft_rows = model.draft_rows();
         if drafting && model.resident && model.weights.drafter {
-            model.draft_vocabulary = model.group.draft_vocabulary(&head, draft_rows, &[], true)?;
+            if cfg!(feature = "cuda") && model.group.backends.len() == 1 && model.weights.shape.model == crate::bundle::QWEN4 {
+                if single_cuda_draft_vocab_enabled() {
+                    model.init_single_cuda_draft_vocabulary(&head, draft_rows)?;
+                }
+            } else {
+                model.draft_vocabulary = model.group.draft_vocabulary(&head, draft_rows, &[], true)?;
+            }
         } else if dflash2_requested && model.resident && model.weights.dflash2 {
             model.draft_vocabulary = model.group.draft_vocabulary_dflash2(&head, draft_rows, &[], true)?;
         }
@@ -2408,11 +2559,7 @@ impl Model {
     }
 
     fn resident_requirements(&self, drafter: bool) -> Vec<(String, u64)> {
-        let mut reqs = self.weights.resident_requirements(drafter && self.weights.has_drafter());
-        if drafter && self.weights.dflash2 {
-            reqs.push(("@dflash2:state".into(), dflash2::DFLASH2_STATE_OVERHEAD));
-        }
-        reqs
+        planned_resident_requirements(&self.weights, drafter)
     }
 
     // ---- placement ----
@@ -2552,11 +2699,20 @@ impl Model {
 /// 25 balanced their work there (20000 tokens 10.2 -> 9.0 s, decode unchanged).
 const EVEN_SPLIT: usize = 25;
 
+/// Full-residency pinned weight requirements (including DFlash2 weights and scratch overhead when `drafter` is kept).
+fn planned_resident_requirements(weights: &Weights, drafter: bool) -> Vec<(String, u64)> {
+    let mut reqs = weights.resident_requirements(drafter && weights.has_drafter());
+    if drafter && weights.dflash2 {
+        reqs.push(("@dflash2:state".into(), dflash2::DFLASH2_STATE_OVERHEAD));
+    }
+    reqs
+}
+
 /// The layer split and its full-residency placement (see [`resident_placement`]): the split
 /// balancing bytes moves toward [`EVEN_SPLIT`] while the placement stays as good.
-fn working_split(weights: &Weights, group: &mut Group, context: u64, prefill: usize, drafting: bool, vram_kv: bool)
+fn working_split(weights: &Weights, group: &mut Group, context: u64, prefill: usize, drafting: bool, keep_drafter: bool, vram_kv: bool)
                  -> Result<(Option<(bool, bool, usize)>, Option<String>)> {
-    let placed = resident_placement(weights, group, context, prefill, drafting, vram_kv)?;
+    let placed = resident_placement(weights, group, context, prefill, drafting, keep_drafter, vram_kv)?;
     let (Some(baseline), Some(balanced)) = (placed.0, group.split()) else { return Ok(placed) };
     if !group.expert_parallel()? || balanced <= EVEN_SPLIT {
         return Ok(placed);
@@ -2564,7 +2720,7 @@ fn working_split(weights: &Weights, group: &mut Group, context: u64, prefill: us
     let as_good = |(keep, host, batch): (bool, bool, usize)| keep >= baseline.0 && (!host || baseline.1) && batch >= baseline.2;
     for split in EVEN_SPLIT..balanced {
         group.set_split(split)?;
-        let placement = resident_placement(weights, group, context, prefill, drafting, vram_kv)?;
+        let placement = resident_placement(weights, group, context, prefill, drafting, keep_drafter, vram_kv)?;
         if placement.0.is_some_and(as_good) {
             return Ok(placement);
         }
@@ -2662,22 +2818,27 @@ fn placement_candidates(prefill: usize, vram_kv: bool) -> Vec<(bool, usize)> {
 /// The first placement that fits, of `placement_candidates`; with the MTP drafter, then without. With it, what the first choice lacked, when it was not taken:
 /// a placement depends on the VRAM left, and the start's line says what a little more would have bought. None fitting, the note says
 /// what the least of them (the last) lacked: what full residency needs.
-fn resident_placement(weights: &Weights, group: &Group, context: u64, prefill: usize, drafting: bool, vram_kv: bool)
+fn resident_placement(weights: &Weights, group: &Group, context: u64, prefill: usize, drafting: bool, keep_drafter: bool, vram_kv: bool)
                       -> Result<(Option<(bool, bool, usize)>, Option<String>)> {
     let candidates = placement_candidates(prefill, vram_kv);
-    let keeps: &[bool] = if drafting { &[true, false] } else { &[false] };
+    let keeps: &[bool] = if keep_drafter { &[true, false] } else { &[false] };
     let (mut first, mut last): (Option<String>, Option<String>) = (None, None);
     for keep in keeps {
         for (host, batch) in &candidates {
-            let planned = group.planned_state_bytes(context, *batch as u64, drafting, *host)?;
-            let requirements = weights.resident_requirements(*keep && weights.drafter);
+            let planned = group.planned_state_bytes(context, *batch as u64, drafting && *keep, *host)?;
+            let requirements = planned_resident_requirements(weights, *keep);
             let lack = group.pin_lack_model(&requirements, Some(&planned))?;
             if lack == 0 {
                 return Ok((Some((*keep, *host, *batch)), first));
             }
+            let drafter_note = if *keep && weights.has_drafter() {
+                if weights.dflash2 { ", DFlash2 drafter" } else { ", MTP drafter" }
+            } else {
+                ""
+            };
             last = (lack != u64::MAX).then(|| {
-                format!("K/V in {}, prefill batch {batch}{} would need {:.1} GiB more VRAM", if *host { "host memory" } else { "VRAM" },
-                        if *keep && weights.drafter { ", MTP drafter" } else { "" }, lack as f64 / (1u64 << 30) as f64)
+                format!("K/V in {}, prefill batch {batch}{drafter_note} would need {:.1} GiB more VRAM", if *host { "host memory" } else { "VRAM" },
+                        lack as f64 / (1u64 << 30) as f64)
             });
             if first.is_none() {
                 first = last.clone();
@@ -2701,10 +2862,10 @@ fn wide_placement(weights: &Weights, group: &Group, context: u64, batch: usize, 
         None if group.parts() => WIDE_ROWS.to_vec(),
         None => vec![QWEN4_ONE_GPU_WIDE_ROWS],
     };
-    let requirements = weights.resident_requirements(keep && weights.drafter);
+    let requirements = planned_resident_requirements(weights, keep);
     let mut note = None;
     for rows in rows.into_iter().filter(|rows| *rows > batch && *rows as u64 <= crate::gpu::PREFILL_ROWS_MAX) {
-        let planned = group.planned_state_bytes(context, rows as u64, drafting, host)?;
+        let planned = group.planned_state_bytes(context, rows as u64, drafting && keep, host)?;
         let lack = group.pin_lack_model(&requirements, Some(&planned))?;
         if lack == 0 {
             return Ok((rows, note));
