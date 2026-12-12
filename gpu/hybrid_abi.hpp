@@ -472,8 +472,21 @@ int sd_expert_slots_grow(void* handle,uint64_t cache,int* grown) {
             if (chunk.group>=layout.counts.size() || layout.stride[chunk.group]!=chunk.stride) { *grown=-3; return 0; }
             held[chunk.group]+=chunk.count;
         }
-        for (size_t g=0;g<held.size();++g) if (layout.counts[g]<held[g]) { *grown=-4; return 0; }
-        if (layout.counts==held) { *grown=-5; return 0; }
+        // (a group the larger layout would make smaller, as a pool made smaller where it is leaves one, whole chunks off the group whose
+        // last chunk gave the most: it keeps what it holds, and the others grow by what the larger pool's cost leaves them, the group that
+        // would grow most giving way first)
+        std::vector<size_t> target=layout.counts;
+        for (size_t g=0;g<held.size();++g) target[g]=std::max(target[g],held[g]);
+        const size_t limit=expert_cache_counts_cost(layout.stride,layout.counts);
+        while (expert_cache_counts_cost(layout.stride,target)>limit) {
+            size_t chosen=SIZE_MAX,most=0;
+            for (size_t g=0;g<target.size();++g)
+                if (target[g]>held[g] && (target[g]-held[g])*layout.stride[g]>most) { chosen=g; most=(target[g]-held[g])*layout.stride[g]; }
+            if (chosen==SIZE_MAX) { *grown=-4; return 0; }
+            --target[chosen];
+        }
+        if (target==held) { *grown=-5; return 0; }
+        layout.counts=target;
         expert_cache_quiesce(d);
         // (a growing group's last chunk cut short would be allocated anew beside the old one, and the raise has no room for both: an RTX
         // 5070 Ti PC at VRAM auto raised 0.5 GiB for 272 more slots and refused. It goes first: the group's lowest-scored experts are let go
@@ -518,6 +531,96 @@ int sd_expert_slots_grow(void* handle,uint64_t cache,int* grown) {
         } catch (const ExpertCacheOOM&) { ++d.slots.retained_stats[2]; kv_clear_graphs(d); *grown=-6; return 0; }
         kv_clear_graphs(d);
         *grown=1;
+        return 0;
+    } catch (const std::exception& error) { last_error=error.what(); return -1; }
+}
+
+// The pool made smaller where it is for a budget lowered between requests to `budget`, as much as the plan of a pool placed again leaves
+// free (the margin and its allowance, expert_cache_plan): whole chunks go, the group whose last chunk gives the most first, with the
+// lowest-scored experts let go for their slots and the others moved into the chunks that stay. Where the pool was let go and placed again,
+// every expert that stayed was copied anew and the request after waited for it (an RTX 5070 Ti PC at VRAM auto, 12.50 -> 12.25 GiB: 619
+// ms, and the next request 593). *shrunk 1: the caller lowers the budget; below 1 (-1 not held in chunks, -2 a prompt pass or a growth
+// holds it, -3 whole chunks would not free enough): nothing changed, and the caller lets the pool go as before.
+int sd_expert_slots_shrink(void* handle,uint64_t budget,uint64_t margin,int* shrunk) {
+    try {
+        auto& d=device(handle);
+        if (!shrunk) throw std::runtime_error("invalid expert pool shrink output");
+        *shrunk=0;
+        if (!d.slots.retained_requested || !d.slots.segmented || d.slots.retained_disabled || d.slots.chunks.empty()) { *shrunk=-1; return 0; }
+        if (d.slots.growth || d.slots.lent) { *shrunk=-2; return 0; }
+        for (const auto& item : d.resident) if (item.second->hybrid && item.second->layer_prefill) { *shrunk=-2; return 0; }
+        // (what stays beside the pool, as expert_cache_plan counts it for a pool placed again)
+        const size_t pool=expert_cache_physical(d),pool_reserve=expert_cache_pool_reserve(d);
+        if (pool>d.used || pool_reserve>d.retained_reserve) throw std::runtime_error("invalid expert pool accounting");
+        const size_t partial=d.cpu_partial ? 0 : (hybrid_partial_floats+hybrid_check_scratch_floats())*4;
+        size_t fixed=checked_sum({uint64_t(d.used-pool),uint64_t(d.retained_reserve-pool_reserve),
+                                  uint64_t(std::max(checked_sum({margin,32768}),uint64_t(partial)))});
+        if (!d.cpu_partial) fixed=checked_sum({uint64_t(fixed),uint64_t(expert_cache_allocation_reserve)});
+        if (fixed>=budget) { *shrunk=-3; return 0; }
+        const size_t available=size_t(budget)-fixed;
+        // (the pool but its chunks and padding: the stage and the scratch, which stay)
+        size_t chunked=0,chunked_reserve=0;
+        for (const auto& chunk : d.slots.chunks) { chunked+=chunk.bytes; chunked_reserve+=chunk.reserve; }
+        const size_t other=pool-d.slots.padding_bytes-chunked,other_reserve=pool_reserve-d.slots.padding_reserve-chunked_reserve;
+        std::vector<size_t> stride,counts;
+        for (const auto& chunk : d.slots.chunks) {
+            if (chunk.group>=stride.size()) { stride.resize(size_t(chunk.group)+1,0); counts.resize(size_t(chunk.group)+1,0); }
+            if (stride[chunk.group] && stride[chunk.group]!=chunk.stride) throw std::runtime_error("an expert cache group of two strides");
+            stride[chunk.group]=chunk.stride; counts[chunk.group]+=chunk.count;
+        }
+        for (size_t& each : stride) if (!each) each=1;
+        const auto cost=[&](const std::vector<size_t>& during) {
+            size_t chunks=0;
+            for (size_t g=0;g<during.size();++g) { const size_t step=expert_cache_chunk_slots(stride[g]); chunks+=(during[g]+step-1)/step; }
+            return checked_sum({uint64_t(other),uint64_t(other_reserve),uint64_t(expert_cache_counts_cost(stride,during)),
+                                uint64_t(checked_product({uint64_t(chunks),uint64_t(expert_cache_allocation_reserve)}))});
+        };
+        // (whole chunks only: a group's last chunk cut short would be allocated anew before its old one went)
+        std::vector<size_t> during=counts;
+        while (cost(during)>available) {
+            size_t chosen=SIZE_MAX,best=0;
+            for (size_t g=0;g<during.size();++g) {
+                if (!during[g]) continue;
+                const size_t step=expert_cache_chunk_slots(stride[g]);
+                const size_t gain=(during[g]-(during[g]-1)/step*step)*stride[g];
+                if (gain>best) { chosen=g; best=gain; }
+            }
+            if (chosen==SIZE_MAX) { *shrunk=-3; return 0; }
+            const size_t step=expert_cache_chunk_slots(stride[chosen]);
+            during[chosen]=(during[chosen]-1)/step*step;
+        }
+        expert_cache_quiesce(d);
+        if (during!=counts) {
+            // (the experts that stay: the highest scores of each group, as many as its slots that stay)
+            struct Held { ResidentMoe* plan; size_t expert; double score; };
+            std::vector<Held> held;
+            for (auto& item : d.resident) if (item.second->hybrid) {
+                auto& plan=*item.second;
+                for (size_t expert=0;expert<plan.experts;++expert) if (plan.slot_of[expert]>=0) {
+                    if (!std::isfinite(plan.usage[expert])) throw std::runtime_error("non-finite expert cache score");
+                    held.push_back({&plan,expert,plan.usage[expert]});
+                }
+            }
+            std::sort(held.begin(),held.end(),[](const Held& a,const Held& b) {
+                return a.score!=b.score ? a.score>b.score : a.plan!=b.plan ? a.plan<b.plan : a.expert<b.expert;
+            });
+            kv_clear_graphs(d);
+            d.prestage.plan=nullptr; d.prestage.experts.clear();
+            std::vector<size_t> staying(during.size(),0);
+            for (const auto& entry : held) {
+                const size_t group=entry.plan->slot_group;
+                if (group<during.size() && staying[group]<during[group]) { ++staying[group]; continue; }
+                set_expert(d,*entry.plan,entry.expert,nullptr,d.stream); entry.plan->slot_of[entry.expert]=-1;
+            }
+            check(hipStreamSynchronize(d.stream));
+        }
+        const size_t padding=d.slots.padding_bytes;
+        expert_cache_free(d,d.slots.padding,d.slots.padding_bytes,d.slots.padding_reserve); d.slots.retained_stats[11]+=padding;
+        expert_cache_account(d);
+        if (during!=counts) expert_cache_resize(d,stride,during);
+        expert_cache_account(d);
+        kv_clear_graphs(d);
+        *shrunk=1;
         return 0;
     } catch (const std::exception& error) { last_error=error.what(); return -1; }
 }

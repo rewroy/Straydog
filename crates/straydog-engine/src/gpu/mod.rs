@@ -615,6 +615,19 @@ impl Backend {
             check(unsafe { ffi::sd_set_budget(self.handle, budget.max(used)) })?;
             return Ok((before, before));
         }
+        // (a pool held in chunks gives whole chunks back where it is, its other experts kept: sd_expert_slots_shrink)
+        if !self.slots_absent && kv_cache_retention_requested() {
+            let mut shrunk = 0i32;
+            // SAFETY: a live handle and out-parameter, between requests.
+            check(unsafe { ffi::sd_expert_slots_shrink(self.handle, budget, self.slot_margin, &mut shrunk) })?;
+            if shrunk == 1 {
+                // SAFETY: a live handle; the pool now fits the smaller budget (native checks it).
+                check(unsafe { ffi::sd_set_budget(self.handle, budget) })?;
+                return Ok((before, self.hybrid_counts()?[3]));
+            }
+            let why = match shrunk { -1 => "its chunks are not kept", -2 => "a prompt pass holds it", _ => "whole chunks would not free enough" };
+            eprintln!("Straydog VRAM: the expert pool is placed again to shrink ({why})");
+        }
         // SAFETY: the caller holds the model between requests. Native release settles the
         // copies and clears every slot's table entry before freeing its arena.
         check(unsafe { ffi::sd_expert_slots_release(self.handle) })?;
