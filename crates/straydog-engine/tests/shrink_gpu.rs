@@ -105,6 +105,17 @@ fn conversation(model: &mut Model, prompt: &[u32], more: &[u32], shrink: bool, l
     if shrink {
         let (before, after) = model.resize_vram(0, budget).unwrap();
         eprintln!("shrink {label}: budget given back, expert slots {before} -> {after}");
+        // (a raise reports the slots: a pool grown where it is holds fewer experts than its slots until the next re-pick)
+        // (a pool held in chunks grows where it is, its experts kept: sd_expert_slots_grow; and a request runs on it)
+        assert!(after > before, "the budget given back must give the pool its slots again: {before} -> {after}");
+        let (_, held) = model.slot_counts();
+        eprintln!("shrink {label}: {held} experts held after the pool grew");
+        // (in place: the slots it gains are empty until the next re-pick; placed again, every slot would be filled at once)
+        assert!(held < after, "the pool was placed again, not grown where it is: {held} experts held of {after} slots");
+        let mut longer = continued.clone();
+        longer.extend_from_slice(&second.tokens);
+        let third = request(model, &longer);
+        assert!(!third.tokens.is_empty(), "a request after the pool grew wrote nothing");
     }
     second
 }

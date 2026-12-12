@@ -764,6 +764,9 @@ int sd_expert_slots_retain_finish(void* handle, int* retained);
 // cannot (the caller lets the whole pool go). lend_back: the pool at its size again, the slots it gained empty; *back 0 where it found no room.
 int sd_expert_slots_lend(void* handle, uint64_t bytes, uint64_t* kept, int* lent);
 int sd_expert_slots_lend_back(void* handle, int* back);
+// The pool at `cache` slots for a raised budget, its experts kept and the slots it gains empty; *grown below 1 where it cannot, the reason
+// (the caller places the pool again).
+int sd_expert_slots_grow(void* handle, uint64_t cache, int* grown);
 int sd_expert_slots_retain_oom(void* handle);
 // Cumulative counters: attempts, successes, fallbacks, in-place experts,
 // D2D experts/bytes, new H2D experts/bytes, temporary evictions,

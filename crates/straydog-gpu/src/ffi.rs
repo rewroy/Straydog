@@ -2693,6 +2693,13 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_expert_slots_grow(
+        handle: *mut ::std::os::raw::c_void,
+        cache: u64,
+        grown: *mut ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_expert_slots_retain_oom(handle: *mut ::std::os::raw::c_void)
         -> ::std::os::raw::c_int;
 }

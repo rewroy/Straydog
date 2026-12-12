@@ -561,14 +561,30 @@ impl Backend {
         Ok(value)
     }
 
-    /// Raise the budget to `budget` and place the expert slots again at what fits then, with the experts that use them most (as after a K/V
-    /// growth, [`Backend::grow_kv`]): GPU memory that other programs freed since the start, under `auto`. The slots before and after; a device
-    /// with no slots placed, or in a long prompt's prefill, only takes the budget.
+    /// Raise the budget to `budget` and grow the expert pool to what fits then: where it is, its experts kept (sd_expert_slots_grow), or else
+    /// placed again with the experts that use it most (as after a K/V growth, [`Backend::grow_kv`]): GPU memory that other programs freed since
+    /// the start, under `auto`. The slots before and after (a pool grown where it is holds no expert in the slots it gained until the next
+    /// re-pick); a device with no slots placed, or in a long prompt's prefill, only takes the budget.
     pub fn raise_budget(&mut self, budget: u64) -> Result<(u64, u64)> {
-        let (before, (_, was)) = (self.hybrid_counts()?[3], self.memory()?);
+        let (before, (_, was)) = (self.slots()?.0, self.memory()?);
         // SAFETY: a live handle and plain values (both here and below).
         check(unsafe { ffi::sd_set_budget(self.handle, budget) })?;
         if self.slot_stage > 0 && self.long_prefill.is_none() {
+            // (a pool held in chunks grows where it is, its experts kept and the slots it gains filled by the next re-pick: sd_expert_slots_grow)
+            if !self.slots_absent && kv_cache_retention_requested() {
+                let cache = self.slots_that_fit(self.slot_stage, self.slot_margin, self.slot_size)?;
+                let mut grown = 0i32;
+                // SAFETY: a live handle and out-parameter, between requests.
+                check(unsafe { ffi::sd_expert_slots_grow(self.handle, cache, &mut grown) })?;
+                if grown == 1 {
+                    return Ok((before, self.slots()?.0));
+                }
+                let why = match grown {
+                    -1 => "its chunks are not kept", -2 => "a prompt pass holds it", -3 => "the larger pool lays out otherwise",
+                    -4 => "a group would be smaller", -5 => "it would be no larger", _ => "the device had no room",
+                };
+                eprintln!("Straydog VRAM: the expert pool is placed again to grow ({why})");
+            }
             // SAFETY: a live handle, between requests.
             check(unsafe { ffi::sd_expert_slots_release(self.handle) })?;
             if let Err(error) = self.slots_back() {
@@ -579,7 +595,7 @@ impl Backend {
                 return Err(error);
             }
         }
-        Ok((before, self.hybrid_counts()?[3]))
+        Ok((before, self.slots()?.0))
     }
 
     /// Resize the expert pool between requests. A reduction releases its old arena before
