@@ -438,22 +438,15 @@ const LAYER_PREFILL_SCARCE_TOKENS_SMALL_POOL: usize = 1536;
 /// The share of the experts below which the slots are a small pool for [`LAYER_PREFILL_SCARCE_TOKENS_SMALL_POOL`]: between the 10.5% at
 /// --vram 5.5 and the 32-35% at VRAM auto on an RTX 5070 Ti.
 const LAYER_PREFILL_SMALL_POOL_SHARE: f64 = 0.2;
-/// The share of a model's routed experts the slots hold at most for [`layer_prefill_scarce`]: at --vram 8.5 the same replay's follow-ups of
-/// 1,800 new tokens or more took 1.8 s less in layer order with 2,516-2,605 slots for 10,240 experts (Qwen4-35B-A3B on the RTX 5070 Ti). At
-/// VRAM auto there (3,338-3,584 slots, context 262,144) the ordinary path took 2.10-3.01 s for follow-ups of 3,082-3,650 new tokens, where
-/// layer order took 2.21-2.44 s for 5,759-8,271.
-const LAYER_PREFILL_SCARCE_SHARE: f64 = 0.375;
-
-/// Where the slots hold little of the banks (`slots` of `experts`, at most [`LAYER_PREFILL_SCARCE_SHARE`]), the one ordinary batch of a short
-/// follow-up streams nearly every expert of every layer, each layer's gathered by the CPU once its routes are known while the GPU waits, where
-/// layer order reads the banks ahead beside the compute. On Windows, layer order is taken there from [`LAYER_PREFILL_SCARCE_TOKENS`] new
-/// tokens when it can take [`LAYER_PREFILL_FIT_ROWS`] (`rows`) (Qwen4-35B-A3B UD-Q4_K_XL on an RTX 5070 Ti at --vram 5.5, 1,240 slots for
-/// 10,240 experts, ordinary batches of 4096 rows, a coding agent's conversation of 26 requests replayed: 1,820 to 3,735 new tokens 0.06-0.66 s
-/// less, 3,735 2.58-2.73 s against 2.02; 683 new 1.39-1.57 s against 1.94, 1,603 1.81-1.87 against 1.98).
+/// On Windows, once a short follow-up widens past one ordinary batch (1,024 rows), the ordinary path lets the whole expert pool go
+/// (`begin_long_prefill` on one GPU) and streams every routed expert while the GPU waits, starting the reply cold. A layer-order pass
+/// keeps most of the pool (`sd_expert_slots_lend`) and reads banks ahead beside compute, so Windows takes layer order from
+/// [`LAYER_PREFILL_SCARCE_TOKENS`] new tokens (or [`LAYER_PREFILL_SCARCE_TOKENS_SMALL_POOL`] when the pool holds less than
+/// [`LAYER_PREFILL_SMALL_POOL_SHARE`] of the experts) regardless of how large the partial pool is, whenever it can take
+/// [`LAYER_PREFILL_FIT_ROWS`] (`rows`).
 fn layer_prefill_scarce(new_tokens: usize, slots: u64, experts: u64, rows: u64, windows: bool) -> bool {
     let least = if (slots as f64) < LAYER_PREFILL_SMALL_POOL_SHARE * experts as f64 { LAYER_PREFILL_SCARCE_TOKENS_SMALL_POOL } else { LAYER_PREFILL_SCARCE_TOKENS };
     windows && rows >= LAYER_PREFILL_FIT_ROWS && experts > 0 && new_tokens >= least
-        && (slots as f64) <= LAYER_PREFILL_SCARCE_SHARE * experts as f64
 }
 
 /// The spans a resident prefill runs: the first layer alone, then each device's decoder layers (`boundaries`, from layer 1) in spans of at most
