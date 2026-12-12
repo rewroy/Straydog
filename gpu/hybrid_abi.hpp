@@ -376,18 +376,24 @@ int sd_expert_slots_lend(void* handle,uint64_t bytes,uint64_t* kept,int* lent) {
         for (size_t& each : stride) if (!each) each=1;
         auto saved=std::make_unique<ExpertCacheLend>();
         saved->arena=d.slots.arena; saved->stride=stride; saved->counts=counts;
-        // (whole chunks only: a group's last chunk cut short would be allocated anew before its old one went)
+        // (whole chunks only: a group's last chunk cut short would be allocated anew before its old one went;
+        // prefer non-drafter groups with >1 chunk so small single-layer groups and the drafter stay intact)
+        std::vector<uint8_t> is_drafter(counts.size(),0);
+        for (const auto& item : d.resident) if (item.second->hybrid && item.second->drafter && item.second->slot_group<is_drafter.size())
+            is_drafter[item.second->slot_group]=1;
         std::vector<size_t> during=counts;
         size_t freed=checked_sum({uint64_t(d.slots.padding_bytes),uint64_t(d.slots.padding_reserve)});
         const size_t full=expert_cache_counts_cost(stride,counts);
         while (freed+full-expert_cache_counts_cost(stride,during)<bytes) {
             size_t chosen=SIZE_MAX,best=0;
+            int best_tier=-1;
             for (size_t g=0;g<during.size();++g) {
                 if (!during[g]) continue;
                 const size_t step=expert_cache_chunk_slots(stride[g]);
                 const size_t last=during[g]-(during[g]-1)/step*step;
                 const size_t gain=last*stride[g];
-                if (gain>best) { chosen=g; best=gain; }
+                const int tier=(during[g]>step ? 2 : 0)+(is_drafter[g] ? 0 : 1);
+                if (tier>best_tier || (tier==best_tier && gain>best)) { chosen=g; best=gain; best_tier=tier; }
             }
             if (chosen==SIZE_MAX) break;
             const size_t step=expert_cache_chunk_slots(stride[chosen]);
@@ -575,15 +581,21 @@ int sd_expert_slots_shrink(void* handle,uint64_t budget,uint64_t margin,int* shr
             return checked_sum({uint64_t(other),uint64_t(other_reserve),uint64_t(expert_cache_counts_cost(stride,during)),
                                 uint64_t(checked_product({uint64_t(chunks),uint64_t(expert_cache_allocation_reserve)}))});
         };
-        // (whole chunks only: a group's last chunk cut short would be allocated anew before its old one went)
+        // (whole chunks only: a group's last chunk cut short would be allocated anew before its old one went;
+        // prefer non-drafter groups with >1 chunk before shrinking the drafter or emptying a 1-chunk group)
+        std::vector<uint8_t> is_drafter(counts.size(),0);
+        for (const auto& item : d.resident) if (item.second->hybrid && item.second->drafter && item.second->slot_group<is_drafter.size())
+            is_drafter[item.second->slot_group]=1;
         std::vector<size_t> during=counts;
         while (cost(during)>available) {
             size_t chosen=SIZE_MAX,best=0;
+            int best_tier=-1;
             for (size_t g=0;g<during.size();++g) {
                 if (!during[g]) continue;
                 const size_t step=expert_cache_chunk_slots(stride[g]);
                 const size_t gain=(during[g]-(during[g]-1)/step*step)*stride[g];
-                if (gain>best) { chosen=g; best=gain; }
+                const int tier=(during[g]>step ? 2 : 0)+(is_drafter[g] ? 0 : 1);
+                if (tier>best_tier || (tier==best_tier && gain>best)) { chosen=g; best=gain; best_tier=tier; }
             }
             if (chosen==SIZE_MAX) { *shrunk=-3; return 0; }
             const size_t step=expert_cache_chunk_slots(stride[chosen]);

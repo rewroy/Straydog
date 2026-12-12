@@ -231,7 +231,7 @@ void hybrid_verify_span(Device& d, size_t begin, size_t end, size_t position, si
     hybrid_settle(d, false);
     const bool ahead = hybrid_ahead(d, begin, end);
     const uint64_t late_before = d.late_waits;
-    HybridAwait await(d);
+    HybridAwait await(d, ahead);
     UnlockedPrelaunchGuard unlocked(d, end - begin, late_before);
     auto* counters = reinterpret_cast<volatile uint32_t*>(d.exchange_device + hybrid_sequence_slot);
     // The previous layer's CPU result: its exchange is the one of its parity.
@@ -1954,16 +1954,63 @@ float* draft_queue(Device& d, void* const* mtp, const int* mtp_kinds, size_t lay
         plan.verified = steps;
         return v.hidden;
     }
+    const VerifyLayout v = verify_layout<M>(plan.workspace);
     upload(d, mtp_prologue_embeddings(d), embeddings, steps * H * 4);
     float* rows = mtp_prologue_hidden<M>(d, steps);
+#if !defined(__HIPCC__)
+    if (hybrid) {
+        hybrid_settle(d, false);
+        auto& experts = *d.resident.find(plan.moe)->second;
+        bool all_resident = !hybrid_check() && !d.front_active && !d.aborted() && position + steps <= plan.context &&
+                            steps <= size_t(gemv_wide_vectors) && steps <= experts.capacity &&
+                            d.allocations.find(plan.workspace)->second / 4 >= verify_extent && !experts.part;
+        for (size_t e = 0; all_resident && e < experts.experts; ++e) all_resident = experts.slot_of[e] >= 0;
+        if (all_resident) {
+            if (decoder_linear<M>(layer)) verify_buffers<M>(d, plan);
+            kv_prepare_span(d, layer, layer + 1, position, steps);
+            const float* h_in = hidden ? rows : (v.hidden + (previous - 1) * S);
+            if (hidden) upload(d, rows, hidden, steps * S * 4);
+            uint32_t positions[verify_max + verify_ropes]{};
+            for (size_t b = 0; b < steps; ++b) {
+                positions[b] = uint32_t(position + b);
+                positions[verify_ropes + b] = positions[b] - d.rope_delta;
+            }
+            upload(d, v.positions, positions, sizeof(positions));
+            std::vector<void*> deps = plan.dependencies;
+            for (size_t i = 0; i < 4; ++i) deps.push_back(mtp[i]);
+            deps.push_back(d.input); deps.push_back(d.output);
+            const size_t variant = ((layer * 32 + (hidden ? 0 : previous)) * 32) + steps;
+            parts = false;
+            run_graph(d, "draft-step-resident", deps.data(), deps.size(), variant, [&]() {
+                mtp_prologue_launches<M>(d, mtp, mtp_kinds, steps, true, h_in, v.hidden);
+                verify_layer<M>(d, plan, steps, v);
+                check(hipGetLastError());
+            });
+            plan.verified = steps;
+            return v.hidden;
+        }
+    }
+#endif
+    if (hybrid || !span_has_parts(d, layer, layer + 1)) {
+        if (d.allocations.find(plan.workspace)->second / 4 < verify_extent)
+            throw std::runtime_error("speculative verification needs a larger decoder workspace");
+        const float* h_in = hidden ? rows : (v.hidden + (previous - 1) * S);
+        if (hidden) upload(d, rows, hidden, steps * S * 4);
+        void* deps[7] = {mtp[0], mtp[1], mtp[2], mtp[3], d.input, d.output, plan.workspace};
+        const size_t variant = ((layer * 32 + (hidden ? 0 : previous)) * 32) + steps;
+        run_small_graph(d, "mtp-prologue-direct", deps, 7, variant, [&]() {
+            mtp_prologue_launches<M>(d, mtp, mtp_kinds, steps, true, h_in, v.hidden);
+        });
+        if (hybrid) {
+            hybrid_verify_span<M>(d, layer, layer + 1, position, steps, nullptr, nullptr, v.hidden);
+            return v.hidden;
+        }
+        return verify_span_queue<M>(d, layer, layer + 1, position, steps, nullptr, v.hidden, parts);
+    }
     if (hidden) upload(d, rows, hidden, steps * S * 4);
-    else check(hipMemcpyAsync(rows, verify_layout<M>(plan.workspace).hidden + (previous - 1) * S, S * 4,
+    else check(hipMemcpyAsync(rows, v.hidden + (previous - 1) * S, S * 4,
                               hipMemcpyDeviceToDevice, d.stream));
     mtp_prologue_device<M>(d, mtp, mtp_kinds, steps, true);
-    if (hybrid) {
-        hybrid_verify_span<M>(d, layer, layer + 1, position, steps, nullptr, nullptr, rows);
-        return verify_layout<M>(plan.workspace).hidden;
-    }
     return verify_span_queue<M>(d, layer, layer + 1, position, steps, nullptr, rows, parts);
 }
 float* draft_queue(Device& d, void* const* mtp, const int* mtp_kinds, size_t layer, size_t position, size_t steps,
@@ -2022,7 +2069,9 @@ void draft_step(Device& d, void* const* mtp, const int* mtp_kinds, size_t layer,
     float* output = draft_queue(d, mtp, mtp_kinds, layer, position, steps, embeddings, hidden, previous, parts);
     if (!head) {
         if (parts) finish_with_helper(d);
+#if defined(__HIPCC__)
         else check(hipStreamSynchronize(d.stream));
+#endif
         return;
     }
     draft_head(d, head, head_kinds, vocabulary, split, peer_head, output + (steps - 1) * 4 * qwen_hidden(d), parts, token, confidence, top, best);

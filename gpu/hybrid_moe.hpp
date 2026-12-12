@@ -441,14 +441,16 @@ struct HybridAwait {
     uint32_t launched = 0, published = 0;
     bool timed_out = false;
     const int unwinding = std::uncaught_exceptions();
-    explicit HybridAwait(Device& device)
+    explicit HybridAwait(Device& device, bool active = true)
         : d(device), counters(reinterpret_cast<volatile uint32_t*>(device.exchange + hybrid_sequence_slot)) {
 #if defined(__HIPCC__)
-        counters[hybrid_published_slot] = counters[hybrid_awaited_slot];
+        if (active) counters[hybrid_published_slot] = counters[hybrid_awaited_slot];
 #else
-        // (the span's awaits and publishes are both counted from 0; the stream is idle, the reset is stream-ordered before the first await)
-        counters[hybrid_published_slot] = 0;
-        check(hipMemsetAsync(hybrid_awaited(device), 0, 4, device.stream));
+        if (active) {
+            // (the span's awaits and publishes are both counted from 0; the stream is idle, the reset is stream-ordered before the first await)
+            counters[hybrid_published_slot] = 0;
+            check(hipMemsetAsync(hybrid_awaited(device), 0, 4, device.stream));
+        }
 #endif
         counters[hybrid_await_failed_slot] = 0;
         d.span_call_ns = d.span_cpu_ns = d.span_export_ns = 0;

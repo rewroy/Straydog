@@ -196,25 +196,53 @@ struct ExpertCacheLayout {
 ExpertCacheLayout expert_cache_layout(Device& d, size_t arena, bool assign_groups=true) {
     ExpertCacheLayout result;
     result.arena=arena;
-    std::vector<std::pair<size_t, ResidentMoe*>> layers;
-    for (auto& item : d.resident) if (item.second->hybrid) layers.emplace_back(expert_slot_bytes(*item.second), item.second.get());
-    std::sort(layers.begin(), layers.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first < b.first : a.second < b.second; });
-    struct Group { size_t bytes, layers; };
+    std::vector<std::pair<size_t, ResidentMoe*>> layers, drafters;
+    for (auto& item : d.resident) if (item.second->hybrid) {
+        if (item.second->drafter) drafters.emplace_back(expert_slot_bytes(*item.second), item.second.get());
+        else layers.emplace_back(expert_slot_bytes(*item.second), item.second.get());
+    }
+    auto by_size = [](const auto& a, const auto& b) { return a.first != b.first ? a.first < b.first : a.second < b.second; };
+    std::sort(layers.begin(), layers.end(), by_size);
+    std::sort(drafters.begin(), drafters.end(), by_size);
+    struct Group { size_t bytes, shares, cap; bool drafter; };
     std::vector<Group> groups;
     size_t floor_bytes = 0;
     for (const auto& layer : layers) {
-        if (groups.empty() || layer.first > floor_bytes + floor_bytes / 10) { groups.push_back({layer.first, 0}); floor_bytes = layer.first; }
+        if (groups.empty() || layer.first > floor_bytes + floor_bytes / 10) { groups.push_back({layer.first, 0, 0, false}); floor_bytes = layer.first; }
         groups.back().bytes = (layer.first + 255) / 256 * 256;
-        ++groups.back().layers;
+        groups.back().shares += 2;
+        groups.back().cap += layer.second->experts;
         if (assign_groups) layer.second->slot_group = uint8_t(groups.size() - 1);
     }
-    size_t weight = 0;
-    for (const Group& group : groups) weight += group.bytes * group.layers;
+    // Give the unpipelined MTP drafter layer its own size group at 3.0x a pipelined decoder layer's share
+    // (capped at its expert count) so it does not compete with the last decoder layer and reaches 100%
+    // residency (pure-GPU fused draft graph) on 16 GB+ GPUs while scaling gracefully on smaller cards.
+    for (const auto& layer : drafters) {
+        const size_t stride = (layer.first + 255) / 256 * 256;
+        groups.push_back({stride, 6, layer.second->experts, true});
+        if (assign_groups) layer.second->slot_group = uint8_t(groups.size() - 1);
+    }
+    size_t total_weight = 0, decoder_weight = 0;
+    for (const Group& group : groups) {
+        total_weight += group.bytes * group.shares;
+        if (!group.drafter) decoder_weight += group.bytes * group.shares;
+    }
     for (const auto& group : groups) { result.stride.push_back(group.bytes); result.counts.push_back(0); }
+    std::vector<size_t> wanted(groups.size(), 0);
+    size_t drafter_arena = 0;
+    for (size_t g = 0; g < groups.size() && total_weight; ++g) {
+        if (!groups[g].drafter) continue;
+        wanted[g] = std::min(groups[g].cap, size_t(double(arena) * double(groups[g].shares) / double(total_weight)));
+        drafter_arena += wanted[g] * groups[g].bytes;
+    }
+    const size_t rem_arena = arena > drafter_arena ? arena - drafter_arena : 0;
+    for (size_t g = 0; g < groups.size() && decoder_weight; ++g) {
+        if (groups[g].drafter) continue;
+        wanted[g] = size_t(double(rem_arena) * double(groups[g].shares) / double(decoder_weight));
+    }
     size_t at = 0;
-    for (size_t g = 0; g < groups.size() && weight; ++g) {
-        const size_t count = size_t(double(arena) * double(groups[g].layers) / double(weight));
-        for (size_t i = 0; i < count; ++i, at += groups[g].bytes) {
+    for (size_t g = 0; g < groups.size(); ++g) {
+        for (size_t i = 0; i < wanted[g]; ++i, at += groups[g].bytes) {
             result.at.push_back(at);
             result.group.push_back(uint8_t(g));
             ++result.counts[g];
@@ -222,6 +250,11 @@ ExpertCacheLayout expert_cache_layout(Device& d, size_t arena, bool assign_group
     }
     size_t scratch=0;
     for (const auto& layer:layers) if (slot_soa_plan(*layer.second))
+        for (size_t role=0;role<2;++role) {
+            const Matrix& matrix=layer.second->weights[role];
+            scratch=std::max(scratch,(matrix.rows*matrix.row_bytes+255)/256*256);
+        }
+    for (const auto& layer:drafters) if (slot_soa_plan(*layer.second))
         for (size_t role=0;role<2;++role) {
             const Matrix& matrix=layer.second->weights[role];
             scratch=std::max(scratch,(matrix.rows*matrix.row_bytes+255)/256*256);
@@ -1178,16 +1211,17 @@ void hybrid_rebalance(Device& d, size_t max_swaps, bool wait) {
         }
         kept.insert(std::upper_bound(kept.begin(), kept.end(), entry, before), entry);
     };
+    for (size_t slot = 0; slot < d.slots.cache; ++slot) if (!d.slots.owner[slot].first) free_slots[d.slots.group[slot]].push_back(slot);
     if (!listed) for (size_t g = 0; g < group_count; ++g) { residents[g].reserve(max_swaps + 1); waiting[g].reserve(max_swaps + 1); }
     for (auto& item : d.resident) {
         if (!item.second->hybrid) continue;
         ResidentMoe& plan = *item.second;
+        const bool fill_cold = plan.drafter && !free_slots[plan.slot_group].empty();
         for (size_t expert = 0; expert < plan.experts; ++expert) {
             if (plan.slot_of[expert] >= 0) keep(residents[plan.slot_group], {&plan, expert, plan.usage[expert]}, weakest, false);
-            else if (plan.slot_of[expert] == -1 && plan.usage[expert] > 0) keep(waiting[plan.slot_group], {&plan, expert, plan.usage[expert]}, order, true);
+            else if (plan.slot_of[expert] == -1 && (plan.usage[expert] > 0 || fill_cold)) keep(waiting[plan.slot_group], {&plan, expert, plan.usage[expert]}, order, true);
         }
     }
-    for (size_t slot = 0; slot < d.slots.cache; ++slot) if (!d.slots.owner[slot].first) free_slots[d.slots.group[slot]].push_back(slot);
     std::vector<Entry> candidates;
     for (size_t g = 0; g < group_count; ++g) {
         candidates.insert(candidates.end(), waiting[g].begin(), waiting[g].end());

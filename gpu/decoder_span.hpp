@@ -290,7 +290,9 @@ bool hybrid_ahead(const Device& d,size_t begin,size_t end) {
     // prelaunch when CPU work is at least half the time waiting for exports.
     return locked_early && d.hybrid_cpu_ns>=d.hybrid_wait_ns/2;
 #else
-    return d.hybrid_prelaunch && (locked_early || hybrid_unlocked_prelaunch_enabled());
+    // A single-layer span (layer 0 before PLE, or MTP layer 40 before draft_head) has no next layer to prelaunch;
+    // skipping prelaunch avoids HybridAwait setup and the trailing hipStreamSynchronize before the next op on d.stream.
+    return d.hybrid_prelaunch && (end-begin>1) && (locked_early || hybrid_unlocked_prelaunch_enabled());
 #endif
 }
 
@@ -319,7 +321,7 @@ void hybrid_decode_span(Device& d,size_t begin,size_t end,size_t position,const 
     hybrid_settle(d,false);
     const bool ahead=hybrid_ahead(d,begin,end);
     const uint64_t late_before=d.late_waits;
-    HybridAwait await(d);
+    HybridAwait await(d,ahead);
     UnlockedPrelaunchGuard unlocked(d,end-begin,late_before);
     auto* counters=reinterpret_cast<volatile uint32_t*>(d.exchange_device+hybrid_sequence_slot);
     auto finish_previous=[&](size_t previous) {

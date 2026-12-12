@@ -1764,7 +1764,13 @@ template<class M>
 TokenMoe token_moe(Device& d,void* handle,size_t tokens) {
     constexpr size_t K = M::top_k, F = M::ffn, H = M::hidden;
     auto found=d.resident.find(handle);
-    if (found==d.resident.end() || !tokens || tokens>size_t(gemv_wide_vectors) || tokens>found->second->capacity || found->second->hybrid)
+    bool hybrid_ok = found != d.resident.end() && !found->second->hybrid;
+    if (found != d.resident.end() && found->second->hybrid) {
+        const auto& p = *found->second;
+        hybrid_ok = p.experts > 0;
+        for (size_t e = 0; hybrid_ok && e < p.experts; ++e) hybrid_ok = p.slot_of[e] >= 0;
+    }
+    if (found==d.resident.end() || !tokens || tokens>size_t(gemv_wide_vectors) || tokens>found->second->capacity || !hybrid_ok)
         throw std::runtime_error("invalid resident MoE token batch");
     ResidentMoe& plan=*found->second;
     const size_t routes=tokens*(K+1);
