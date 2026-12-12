@@ -426,6 +426,14 @@ fn layer_prefill_needed(new_tokens: usize, batch: usize, ordinary: usize, banks:
 /// 116 and 75 tok/s, where layer order read 1,853 and 1,929 in 1.32 and 1.35 s, its replies 172 and 150 tok/s. (1,800 until 12-12, when a
 /// pass let the whole pool go too: at --vram 5.5, 1,603 new 1.98 s in layer order against 1.81-1.87.)
 const LAYER_PREFILL_SCARCE_TOKENS: usize = 1024;
+/// [`LAYER_PREFILL_SCARCE_TOKENS`] where the slots hold less than [`LAYER_PREFILL_SMALL_POOL_SHARE`] of the experts: a small pool costs the
+/// ordinary path little to let go and fill again, and below this layer order was slower (--vram 5.5, 1,081 slots for 10,240 experts of
+/// Qwen4-35B-A3B, a coding agent's replayed conversation alternated twice: 1,093-1,383 new tokens 24-149 ms slower in layer order, 1,603
+/// 44 ms faster; Qwen3.8-Flash-Next UD-IQ1_S there 1,212 new 260 ms slower, 1,386 and 1,609 287 and 434 ms faster).
+const LAYER_PREFILL_SCARCE_TOKENS_SMALL_POOL: usize = 1536;
+/// The share of the experts below which the slots are a small pool for [`LAYER_PREFILL_SCARCE_TOKENS_SMALL_POOL`]: between the 10.5% at
+/// --vram 5.5 and the 32-35% at VRAM auto on an RTX 5070 Ti.
+const LAYER_PREFILL_SMALL_POOL_SHARE: f64 = 0.2;
 /// The share of a model's routed experts the slots hold at most for [`layer_prefill_scarce`]: at --vram 8.5 the same replay's follow-ups of
 /// 1,800 new tokens or more took 1.8 s less in layer order with 2,516-2,605 slots for 10,240 experts (Qwen4-35B-A3B on the RTX 5070 Ti). At
 /// VRAM auto there (3,338-3,584 slots, context 262,144) the ordinary path took 2.10-3.01 s for follow-ups of 3,082-3,650 new tokens, where
@@ -439,7 +447,8 @@ const LAYER_PREFILL_SCARCE_SHARE: f64 = 0.375;
 /// 10,240 experts, ordinary batches of 4096 rows, a coding agent's conversation of 26 requests replayed: 1,820 to 3,735 new tokens 0.06-0.66 s
 /// less, 3,735 2.58-2.73 s against 2.02; 683 new 1.39-1.57 s against 1.94, 1,603 1.81-1.87 against 1.98).
 fn layer_prefill_scarce(new_tokens: usize, slots: u64, experts: u64, rows: u64, windows: bool) -> bool {
-    windows && rows >= LAYER_PREFILL_FIT_ROWS && experts > 0 && new_tokens >= LAYER_PREFILL_SCARCE_TOKENS
+    let least = if (slots as f64) < LAYER_PREFILL_SMALL_POOL_SHARE * experts as f64 { LAYER_PREFILL_SCARCE_TOKENS_SMALL_POOL } else { LAYER_PREFILL_SCARCE_TOKENS };
+    windows && rows >= LAYER_PREFILL_FIT_ROWS && experts > 0 && new_tokens >= least
         && (slots as f64) <= LAYER_PREFILL_SCARCE_SHARE * experts as f64
 }
 

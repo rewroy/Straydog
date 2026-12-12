@@ -581,6 +581,9 @@ mod layer_prefill_policy_tests {
         assert!(layer_prefill_scarce(1820,1240,10240,2048,true));
         assert!(layer_prefill_scarce(3735,1240,10240,2048,true));
         assert!(layer_prefill_scarce(1603,1240,10240,2048,true));
+        // (a small pool: from 1,536 new tokens)
+        assert!(!layer_prefill_scarce(1383,1081,10240,2048,true));
+        assert!(layer_prefill_scarce(1536,1081,10240,2048,true));
         assert!(layer_prefill_scarce(1079,3584,10240,2048,true));
         assert!(!layer_prefill_scarce(1000,3584,10240,2048,true));
         assert!(!layer_prefill_scarce(3735,1240,10240,2048,false));
