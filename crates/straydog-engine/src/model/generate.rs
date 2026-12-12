@@ -613,17 +613,26 @@ impl Model {
             }
             let position = self.history.len() as u64;
             let read_logits = self.forced_rows.as_ref().is_some_and(|forced| forced.read_logits);
-            let top = if held.is_some() || (sampling.presence_penalty != 0.0 && read_logits) { 0 }
-                      else { sampling.target_read_top().unwrap_or(0) };
+            let top = if read_logits {
+                if held.is_some() || sampling.presence_penalty != 0.0 { 0 } else { sampling.target_read_top().unwrap_or(0) }
+            } else if let Some(held) = held.as_deref() {
+                if held.takes_drafts() { sampling.constrained_read_top().unwrap_or(0) } else { 0 }
+            } else {
+                sampling.target_read_top().unwrap_or(0)
+            };
             let (first, embeddings, hidden, targets, mut scores, assist_layers) = self.verify(&rows, sampling.needs_logits() || held.is_some() || read_logits, top)?;
             let mut clock = Instant::now();
-            let penalty_top = (sampling.presence_penalty != 0.0 || (self.frozen_now() && proposed.is_empty()))
+            let held_top = held.is_some() && matches!(scores.as_ref(), Some(Scores::Top(_)));
+            let penalty_top = !held_top
+                && (sampling.presence_penalty != 0.0 || (self.frozen_now() && proposed.is_empty()))
                 && matches!(scores.as_ref(), Some(Scores::Top(_)));
-            let certified = if let Some(Scores::Top(top)) = scores.as_ref().filter(|_| penalty_top) {
+            let certified = if let Some(Scores::Top(top)) = scores.as_ref().filter(|_| held_top) {
+                held.as_deref_mut().and_then(|held| held.try_accept_top(&drafts, &proposed, top, VOCABULARY, sampling, &mut generated, rng))
+            } else if let Some(Scores::Top(top)) = scores.as_ref().filter(|_| penalty_top) {
                 let keyed = self.frozen_now() && proposed.is_empty();
                 self.try_penalty_top(&drafts, &proposed, top, sampling, &mut generated, rng, position, keyed)
             } else { None };
-            if penalty_top && certified.is_none() {
+            if (held_top || penalty_top) && certified.is_none() {
                 self.phase("accept", &mut clock);
                 scores = Some(self.verified_full_scores(&hidden)?);
                 self.phase("verify: head", &mut clock);

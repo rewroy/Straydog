@@ -102,6 +102,16 @@ impl Sampling {
         (1..=SCANNED_TOP_K).contains(&self.top_k).then_some(if self.presence_penalty == 0.0 { self.top_k } else { SCANNED_TOP_K })
     }
 
+    /// Raw greatest logits to read when a host-side constraint (`Suppression` or an open `Constraint`)
+    /// filters them before drawing: `SCANNED_TOP_K` whenever the draw depends only on top-k or greedy
+    /// allowed tokens, so filtering out refused tokens still leaves a provably complete candidate set.
+    pub fn constrained_read_top(&self) -> Option<usize> {
+        if self.check().is_err() {
+            return None;
+        }
+        (self.temperature == 0.0 || (1..=SCANNED_TOP_K).contains(&self.top_k)).then_some(SCANNED_TOP_K)
+    }
+
     /// Whether a draw is from the whole softmax of the logits at the temperature: above 0, with no
     /// cut and no penalty. Only then can a drafter draw from its own logits what the target
     /// draws from its own (see [`accept_drawn`]).
@@ -1109,6 +1119,130 @@ pub fn try_accept_top_keyed(drafts: &[u32], top: &[Vec<(f32, u32)>], vocabulary:
 pub fn draw_top(row: &[(f32, u32)], sampling: &Sampling, rng: &mut Rng) -> (u32, f32) {
     let proposal = cut(row.iter().map(|&(logit, token)| (f64::from(logit), token)).collect(), sampling);
     (proposal.draw(rng), proposal.probability(row[0].1) as f32)
+}
+
+/// [`Constraint::accept_rows`]'s accept rule over raw top rows filtered by `row_allows(row_index, token)`.
+/// Proves every row's filtered top-k (or greedy winner) is complete against all unread tokens before drawing
+/// or mutating `generated` / `rng`; returns `None` to fall back to whole logits without side effects.
+#[allow(clippy::too_many_arguments)]
+pub fn try_accept_top_filtered(
+    drafts: &[u32],
+    proposed: &[Vec<(f32, u32)>],
+    top: &[Vec<(f32, u32)>],
+    vocabulary: usize,
+    sampling: &Sampling,
+    generated: &mut Generated,
+    rng: &mut Rng,
+    row_allows: &mut dyn FnMut(usize, u32) -> bool,
+) -> Option<(usize, u32)> {
+    let read = sampling.constrained_read_top()?.min(vocabulary);
+    if read == 0 || top.len() != drafts.len().checked_add(1)? {
+        return None;
+    }
+    if sampling.presence_penalty != 0.0 && !proposed.is_empty() {
+        return None;
+    }
+    let valid_row = |row: &[(f32, u32)]| -> bool {
+        row.len() == read
+            && !row.iter().enumerate().any(|(at, &(logit, token))| {
+                !logit.is_finite() || token as usize >= vocabulary || row[..at].iter().any(|&(_, other)| token == other)
+            })
+            && !row.windows(2).any(|pair| pair[0].0 < pair[1].0 || (pair[0].0 == pair[1].0 && pair[0].1 > pair[1].1))
+    };
+
+    let mut prefix = generated.clone();
+    if sampling.temperature == 0.0 {
+        let mut tokens = Vec::with_capacity(top.len());
+        for (index, row) in top.iter().enumerate() {
+            if !valid_row(row) {
+                return None;
+            }
+            let allowed: Vec<(f32, u32)> = row.iter().copied().filter(|&(_, token)| row_allows(index, token)).collect();
+            if allowed.is_empty() {
+                return None;
+            }
+            let token = if sampling.presence_penalty == 0.0 {
+                allowed[0].1
+            } else {
+                let mut best: Option<(f64, u32)> = None;
+                for &(logit, token) in &allowed {
+                    let value = penalized_logit(logit, token, sampling, &prefix);
+                    if best.is_none_or(|(greatest, chosen)| value > greatest || (value == greatest && token < chosen)) {
+                        best = Some((value, token));
+                    }
+                }
+                let (value, token) = best?;
+                if read < vocabulary && !(value > f64::from(row[read - 1].0) + (-sampling.presence_penalty).max(0.0)) {
+                    return None;
+                }
+                token
+            };
+            tokens.push(token);
+            if let Some(&draft) = drafts.get(index) {
+                prefix.insert(draft);
+            }
+        }
+        return Some(accept_greedy(drafts, &tokens, generated));
+    }
+
+    let keep = sampling.top_k.min(vocabulary);
+    if keep == 0 {
+        return None;
+    }
+    if sampling.presence_penalty == 0.0 {
+        let mut filtered_tops = Vec::with_capacity(top.len());
+        for (index, row) in top.iter().enumerate() {
+            if !valid_row(row) {
+                return None;
+            }
+            let mut allowed: Vec<(f32, u32)> = row.iter().copied().filter(|&(_, token)| row_allows(index, token)).collect();
+            if allowed.len() < keep {
+                return None;
+            }
+            allowed.truncate(keep);
+            filtered_tops.push(allowed);
+        }
+        return Some(if sampling.top_candidates().is_some() && !drafts.is_empty() && proposed.len() == drafts.len() {
+            accept_top_drawn(drafts, proposed, &filtered_tops, sampling, generated, rng)
+        } else {
+            accept_top(drafts, &filtered_tops, sampling, generated, rng)
+        });
+    }
+
+    let mut distributions = Vec::with_capacity(top.len());
+    for (index, row) in top.iter().enumerate() {
+        if !valid_row(row) {
+            return None;
+        }
+        let mut candidates: Vec<(f64, u32)> = row
+            .iter()
+            .filter(|&&(_, token)| row_allows(index, token))
+            .map(|&(logit, token)| (penalized_logit(logit, token, sampling, &prefix), token))
+            .collect();
+        if candidates.len() < keep {
+            return None;
+        }
+        candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
+        if read < vocabulary {
+            let outside = f64::from(row[read - 1].0) + (-sampling.presence_penalty).max(0.0);
+            if !(candidates[keep - 1].0 > outside) {
+                return None;
+            }
+        }
+        candidates.truncate(keep);
+        distributions.push(cut(candidates, sampling));
+        if let Some(&draft) = drafts.get(index) {
+            prefix.insert(draft);
+        }
+    }
+    let bonus = distributions.pop()?;
+    for (index, (draft, target)) in drafts.iter().zip(distributions).enumerate() {
+        if rng.random() >= target.probability(*draft) {
+            return Some((index, target.without(*draft).draw(rng)));
+        }
+        generated.insert(*draft);
+    }
+    Some((drafts.len(), bonus.draw(rng)))
 }
 
 /// [`accept_top`] of drafts [`draw_top`] drew from `proposed`: each kept with min(1, p / q), a rejected one's replacement drawn from
