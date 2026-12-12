@@ -1047,7 +1047,7 @@ static int kv_grow_layer(void* handle, uint64_t layer, uint64_t capacity, uint64
             if (d.slots.retained_requested) {
                 try { return expert_cache_kv_allocate(d,bytes); }
                 catch (const ExpertCacheOOM&) {
-                    d.slots.retained_oom=true; d.slots.retained_disabled=true;
+                    d.slots.retained_oom=true; d.slots.retained_disabled=true; d.slots.retained_why=12;
                     if (d.slots.growth) ++d.slots.retained_stats[2];
                     throw std::runtime_error(kv_no_vram);
                 }

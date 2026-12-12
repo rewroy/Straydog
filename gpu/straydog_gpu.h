@@ -771,6 +771,8 @@ int sd_expert_slots_grow(void* handle, uint64_t cache, int* grown);
 // cannot, the reason (the caller lets the pool go as before).
 int sd_expert_slots_shrink(void* handle, uint64_t budget, uint64_t margin, int* shrunk);
 int sd_expert_slots_retain_oom(void* handle);
+/* Why a K/V growth last placed the expert pool again, or its chunks stopped being kept (0: kept); the codes are hybrid_abi.hpp's. */
+int sd_expert_slots_retain_why(void* handle, int* why);
 // Cumulative counters: attempts, successes, fallbacks, in-place experts,
 // D2D experts/bytes, new H2D experts/bytes, temporary evictions,
 // temporary H2D experts/bytes, freed bytes, pack launches, chunk allocations,

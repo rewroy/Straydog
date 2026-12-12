@@ -406,6 +406,8 @@ struct ExpertSlots {
     // (gpu.rs's kv_cache_retention_requested: unless STRAYDOG_KV_CACHE_RETAIN=0)
     bool retained_requested=[]() { const char* v=std::getenv("STRAYDOG_KV_CACHE_RETAIN"); return !(v && std::strcmp(v,"0")==0); }();
     bool segmented=false, retained_disabled=false, retained_oom=false;
+    // Why the pool's chunks stopped being kept, or a K/V growth last placed it again (sd_expert_slots_retain_why): 0 kept so far.
+    int retained_why=0;
     bool restore_cap_live=false;
     size_t restore_cap=0;
     uint8_t* scratch=nullptr;

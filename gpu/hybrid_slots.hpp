@@ -491,7 +491,7 @@ void create_expert_slots(Device& d, size_t cache, size_t stage, size_t slot_byte
         d.slots.stage = stage; d.slots.bytes = slot_bytes;
         if (cache != 0 && d.slots.retained_requested && !d.slots.retained_disabled) {
             try { expert_cache_make_segmented(d,cache*slot_bytes,extra); }
-            catch (const ExpertCacheOOM&) { d.slots.retained_disabled=true; }
+            catch (const ExpertCacheOOM&) { d.slots.retained_disabled=true; d.slots.retained_why=13; }
         }
         if (!d.slots.segmented) {
             if (d.slots.retained_requested) d.slots.base=expert_cache_allocate(d,bytes,d.slots.base_reserve);
@@ -1139,7 +1139,7 @@ void restore_expert_slots(Device& d, size_t cache) {
             kv_clear_graphs(d);
             d.slots.restore_cap_live=false;
             return;
-        } catch (const ExpertCacheOOM&) { d.slots.retained_disabled=true; }
+        } catch (const ExpertCacheOOM&) { d.slots.retained_disabled=true; d.slots.retained_why=14; }
     }
     // The budget was measured at the start: other programs may hold what it counted by now, and a sequence must not die of that
     // when the experts that find no slot can run on the CPU. A smaller pool, then, down to the stage alone.

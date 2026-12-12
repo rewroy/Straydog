@@ -1156,6 +1156,13 @@ impl Backend {
                 }
             }
         }
+        // (a pool whose chunks are kept, placed again here: which of retain_prepare's tests turned it away, or what stopped the keeping)
+        if kv_cache_retention_requested() && self.slot_stage > 0 && self.long_prefill.is_none() {
+            let mut why = 0i32;
+            // SAFETY: a live handle and out-parameter.
+            check(unsafe { ffi::sd_expert_slots_retain_why(self.handle, &mut why) })?;
+            eprintln!("Straydog K/V: the growth places the expert pool again ({})", retain_why(why));
+        }
         // The slots give up their VRAM for the longer indexers and take what is left, whether every layer grew or memory ran out.
         crate::host::commit_note("K/V growth");
         // SAFETY: a live handle, between requests.
@@ -1348,3 +1355,23 @@ fn bytemuck_bytes(values: &[f32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) }
 }
 
+/// The words for sd_expert_slots_retain_why's code (hybrid_abi.hpp).
+fn retain_why(code: i32) -> &'static str {
+    match code {
+        0 => "its chunks are kept",
+        1 => "it is not held in chunks",
+        3 => "a layer-order pass held it",
+        4 => "no pool fits beside the longer K/V",
+        5 => "its scratch would move",
+        6 => "no padding fits",
+        7 => "what stays exceeds the budget",
+        8 => "the growth's peak does not fit",
+        9 => "nothing could be trimmed for the peak",
+        10 => "its resize had no room",
+        11 => "its finish had no room",
+        12 => "the K/V had no VRAM",
+        13 => "it could not be made in chunks at the start",
+        14 => "it could not be made in chunks where it was placed again",
+        _ => "an unknown reason",
+    }
+}

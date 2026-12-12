@@ -114,9 +114,9 @@ int sd_expert_slots_retain_prepare(void* handle,const uint64_t* layers,uint64_t 
         d.slots.restore_cap_live=false;
         if (!d.slots.retained_requested || !d.slots.base) return 0;
         ++d.slots.retained_stats[0];
-        if (!d.slots.segmented || d.slots.retained_disabled) { ++d.slots.retained_stats[2]; return 0; }
+        if (!d.slots.segmented || d.slots.retained_disabled) { ++d.slots.retained_stats[2]; if (!d.slots.retained_why) d.slots.retained_why=1; return 0; }
         for (const auto& item : d.resident) if (item.second->hybrid && item.second->layer_prefill) {
-            ++d.slots.retained_stats[2]; d.slots.retained_disabled=true; return 0;
+            ++d.slots.retained_stats[2]; d.slots.retained_disabled=true; d.slots.retained_why=3; return 0;
         }
         expert_cache_quiesce(d);
         const size_t fixed=d.used-expert_cache_physical(d);
@@ -172,13 +172,13 @@ int sd_expert_slots_retain_prepare(void* handle,const uint64_t* layers,uint64_t 
         const size_t reserved=checked_sum({uint64_t(growth->expected_fixed),uint64_t(growth->expected_reserve),margin,32768});
         ExpertCacheFootprint footprint;
         try { footprint=expert_cache_fit(d,65536-d.slots.stage,d.slots.stage,d.slots.bytes,d.budget>reserved ? d.budget-reserved : 0); }
-        catch (const ExpertCacheOOM&) { ++d.slots.retained_stats[2]; d.slots.retained_disabled=true; return 0; }
+        catch (const ExpertCacheOOM&) { ++d.slots.retained_stats[2]; d.slots.retained_disabled=true; d.slots.retained_why=4; return 0; }
         d.slots.restore_cap=footprint.cache; d.slots.restore_cap_live=true;
         growth->arena=footprint.cache*d.slots.bytes;
         auto layout=expert_cache_layout(d,growth->arena);
-        if (layout.scratch!=d.slots.soa_scratch) { ++d.slots.retained_stats[2]; d.slots.retained_disabled=true; return 0; }
+        if (layout.scratch!=d.slots.soa_scratch) { ++d.slots.retained_stats[2]; d.slots.retained_disabled=true; d.slots.retained_why=5; return 0; }
         try { (void)expert_cache_padding(layout); }
-        catch (const ExpertCacheOOM&) { ++d.slots.retained_stats[2]; d.slots.retained_disabled=true; return 0; }
+        catch (const ExpertCacheOOM&) { ++d.slots.retained_stats[2]; d.slots.retained_disabled=true; d.slots.retained_why=6; return 0; }
         growth->stride=layout.stride; growth->counts=layout.counts;
         std::vector<RetainedExpert> candidates;
         for (auto& item : d.resident) if (item.second->hybrid) {
@@ -208,7 +208,7 @@ int sd_expert_slots_retain_prepare(void* handle,const uint64_t* layers,uint64_t 
         }
         const size_t permanent=checked_sum({uint64_t(peak),uint64_t(d.slots.stage_bytes),uint64_t(d.slots.scratch_bytes),
                                            uint64_t(d.slots.base_reserve),uint64_t(d.slots.scratch_reserve)});
-        if (permanent>d.budget) { ++d.slots.retained_stats[2]; d.slots.retained_disabled=true; return 0; }
+        if (permanent>d.budget) { ++d.slots.retained_stats[2]; d.slots.retained_disabled=true; d.slots.retained_why=7; return 0; }
         const size_t available=d.budget-permanent;
         std::vector<size_t> during=layout.counts;
         // Empty final slots go first. If more physical room is required, each
@@ -226,8 +226,8 @@ int sd_expert_slots_retain_prepare(void* handle,const uint64_t* layers,uint64_t 
                 --during[chosen];
             }
         }
-        if (expert_cache_counts_cost(layout.stride,during)>available) { ++d.slots.retained_stats[2]; d.slots.retained_disabled=true; return 0; }
-        if (!expert_cache_trim_during(d,*growth,peak,during)) { ++d.slots.retained_stats[2]; d.slots.retained_disabled=true; return 0; }
+        if (expert_cache_counts_cost(layout.stride,during)>available) { ++d.slots.retained_stats[2]; d.slots.retained_disabled=true; d.slots.retained_why=8; return 0; }
+        if (!expert_cache_trim_during(d,*growth,peak,during)) { ++d.slots.retained_stats[2]; d.slots.retained_disabled=true; d.slots.retained_why=9; return 0; }
         std::vector<size_t> kept(during.size(),0);
         std::set<std::pair<ResidentMoe*,size_t>> keep;
         for (auto& entry : growth->target) if (entry.original) {
@@ -253,7 +253,7 @@ int sd_expert_slots_retain_prepare(void* handle,const uint64_t* layers,uint64_t 
         expert_cache_account(d);
         try { expert_cache_resize(d,layout.stride,during); }
         catch (const ExpertCacheOOM&) {
-            ++d.slots.retained_stats[2]; d.slots.retained_disabled=true; return 0;
+            ++d.slots.retained_stats[2]; d.slots.retained_disabled=true; d.slots.retained_why=10; return 0;
         }
         *retained=1;
         return 0;
@@ -278,7 +278,7 @@ int sd_expert_slots_retain_finish(void* handle,int* retained) {
             if (padding) { d.slots.padding=expert_cache_allocate(d,padding,d.slots.padding_reserve); d.slots.padding_bytes=padding; }
             expert_cache_account(d);
         } catch (const ExpertCacheOOM&) {
-            ++d.slots.retained_stats[2]; d.slots.retained_disabled=true; return 0;
+            ++d.slots.retained_stats[2]; d.slots.retained_disabled=true; d.slots.retained_why=11; return 0;
         }
         std::vector<std::vector<size_t>> vacant(growth.counts.size());
         for (size_t slot=0;slot<d.slots.cache;++slot) if (!d.slots.owner[slot].first) vacant[d.slots.group[slot]].push_back(slot);
@@ -637,6 +637,17 @@ int sd_expert_slots_shrink(void* handle,uint64_t budget,uint64_t margin,int* shr
     } catch (const std::exception& error) { last_error=error.what(); return -1; }
 }
 
+// Why a K/V growth last placed the expert pool again, or why its chunks stopped being kept (0: they are kept): 1 not held in chunks,
+// 3 a layer-order pass held it, 4 no footprint fits, 5 the scratch would move, 6 no padding fits, 7 what stays exceeds the budget,
+// 8 the growth's peak does not fit, 9 nothing could be trimmed for the peak, 10 the pool's resize had no room, 11 the finish had no room,
+// 12 the K/V had no VRAM, 13 the pool could not be made in chunks at its start, 14 nor where it was placed again.
+int sd_expert_slots_retain_why(void* handle,int* why) {
+    try {
+        if (!why) throw std::runtime_error("invalid retained expert pool reason output");
+        *why=device(handle).slots.retained_why;
+        return 0;
+    } catch (const std::exception& error) { last_error=error.what(); return -1; }
+}
 int sd_expert_slots_retain_oom(void* handle) {
     try { return int(device(handle).slots.retained_oom); }
     catch (const std::exception& error) { last_error=error.what(); return -1; }
