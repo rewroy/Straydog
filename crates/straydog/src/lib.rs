@@ -7,6 +7,7 @@ pub mod conversation_store;
 pub mod crash;
 pub mod dashboard;
 pub mod frames;
+pub mod loop_guard;
 pub mod monitor;
 pub mod prefix;
 #[cfg(any(windows, target_os = "linux"))]

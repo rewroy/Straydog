@@ -19,6 +19,8 @@ use serde_json::{json, Value};
 use straydog_engine::chat::{self, ChatTemplate};
 use straydog_engine::constraint::Constraint;
 use straydog_engine::reply::THINK_CLOSE;
+
+use crate::loop_guard::{self, LoopGuard, Seen};
 use straydog_engine::group::{Group, SplitMode};
 use straydog_engine::model::{routed, Model, Settings, WarmStart, END_TOKENS};
 use straydog_engine::pyjson;
@@ -32,6 +34,26 @@ use straydog_engine::weights::Weights;
 /// reply that reasons ends the reasoning (the caller marks the place); one the model writes again after that, or in a reply that does
 /// not reason, is dropped as well, where it went out as text ("Hello! It's great to meet you.</think>He", DeepSeek-V4.1, 11-24). The same characters
 /// written as ordinary tokens (a reasoning that quotes the tag) are other tokens and stay.
+/// A tool call's opening and closing tokens in Qwen's templates: the loop guard reads none of what is between them (a file written
+/// may repeat itself).
+const TOOL_OPEN: &str = "<tool_call>";
+const TOOL_CLOSE: &str = "</tool_call>";
+/// The loop that ends a reply: the third.
+const LOOPS_ENDING: usize = 3;
+
+/// Whether the loop guard reads the replies: STRAYDOG_LOOP_GUARD=0 turns it off (a measurement's other side).
+fn loop_guarding() -> bool {
+    std::env::var("STRAYDOG_LOOP_GUARD").map_or(true, |value| value != "0")
+}
+
+/// After `reply`'s tokens: whether it still reasons (a reasoning closed by `close`), and whether it is inside a tool call.
+fn reply_places(reply: &[u32], close: Option<u32>, open: Option<u32>, end: Option<u32>) -> (bool, bool) {
+    let reasoning = close.is_some_and(|close| !reply.contains(&close));
+    let in_tool = open.is_some_and(|open| reply.iter().rposition(|&token| token == open)
+        .is_some_and(|at| end.is_none_or(|end| !reply[at..].contains(&end))));
+    (reasoning, in_tool)
+}
+
 pub(crate) fn reply_text(delta: String, token: u32, close: Option<u32>) -> String {
     if close == Some(token) { delta.strip_suffix(THINK_CLOSE).map(str::to_string).unwrap_or(delta) } else { delta }
 }
@@ -2328,6 +2350,9 @@ fn run(engine: &mut Engine, text: &Text, output: &Output, id: &str, body: &pyjso
     // an 11.4 ms pass of two RTX 3090). Off Windows the emitter looks for tokens rather than sleeping on the channel, so that handing one
     // over is no wake-up call either. The frames keep their order: this thread sends none between the first token and the emitter's end.
     let (tokens_out, tokens_in) = std::sync::mpsc::channel::<u32>();
+    // (what the loop guard needs of the reply: where it reasons, and where it writes a tool call)
+    let (reasoning_close, tool_open, tool_close) = (think_close, text.added_token(TOOL_OPEN), text.added_token(TOOL_CLOSE));
+    let (mut loops, mut loop_dropped) = (0usize, 0usize);
     let result = std::thread::scope(|scope| {
         let (stream, generated, first_text, decode_error, think_close) =
             (&mut stream, &mut generated, &mut first_text, &mut decode_error, &mut think_close);
@@ -2368,18 +2393,100 @@ fn run(engine: &mut Engine, text: &Text, output: &Output, id: &str, body: &pyjso
                 }
             }
         });
-        let result = engine.model.generate_constrained(
-            &agreed, max_new, &sampling, seed, &cancelled,
-            &mut |done, total| {
-                read = (done, total);
-                output.send(&json!({"id": id, "event": "progress", "done": done, "total": total}))
-            },
-            turn, checkpoint,
-            &mut |token| {
-                let _ = tokens_out.send(token);
-            },
-            constraint.as_mut(),
-        );
+        // A reply that falls into a loop (crate::loop_guard) is sent none of its copies but the first: the tokens of a run that may
+        // become one wait here, and once it is one the generation stops, the copies the reader has not had are let go, and the reply
+        // goes on from there with the token they began with refused for a while. A third loop ends the reply. Until then nothing
+        // changes what is generated, and a token waits only while a run repeats.
+        let guarding = loop_guarding();
+        let token_bytes = text.token_bytes();
+        let mut guard = LoopGuard::new();
+        let (mut reply, mut waiting, mut sent): (Vec<u32>, Vec<u32>, usize) = (Vec::new(), Vec::new(), 0);
+        let (mut prompt, mut going_on) = (agreed.clone(), false);
+        let looped = AtomicBool::new(false);
+        let result = loop {
+            let stop = || cancelled() || looped.load(Ordering::SeqCst);
+            let (mut reasoning, mut in_tool) = reply_places(&reply, reasoning_close, tool_open, tool_close);
+            let mut found: Option<(usize, usize)> = None;
+            let attempt = engine.model.generate_constrained(
+                &prompt, max_new - reply.len(), &sampling, seed, &stop,
+                &mut |done, total| {
+                    read = (done, total);
+                    output.send(&json!({"id": id, "event": "progress", "done": done, "total": total}))
+                },
+                turn && !going_on, checkpoint,
+                &mut |token| {
+                    // (a pass's tokens after a loop's last: let go with it)
+                    if found.is_some() {
+                        return;
+                    }
+                    reply.push(token);
+                    let bounds = if reasoning { loop_guard::REASONING } else { loop_guard::ANSWER };
+                    let seen = guard.push(token, bounds, loop_guard::word(token_bytes.bytes_of(token)));
+                    if Some(token) == reasoning_close {
+                        reasoning = false;
+                    }
+                    if Some(token) == tool_open {
+                        in_tool = true;
+                    } else if Some(token) == tool_close {
+                        in_tool = false;
+                    }
+                    match seen {
+                        Seen::Loop { keep, period } if guarding && !in_tool => {
+                            found = Some((keep, period));
+                            looped.store(true, Ordering::SeqCst);
+                        }
+                        Seen::Repeating if guarding && !in_tool => waiting.push(token),
+                        _ => {
+                            for waited in waiting.drain(..).chain([token]) {
+                                let _ = tokens_out.send(waited);
+                                sent += 1;
+                            }
+                        }
+                    }
+                },
+                constraint.as_mut(),
+            );
+            let Some((keep, period)) = found.filter(|_| attempt.is_ok()) else {
+                for waited in waiting.drain(..) {
+                    let _ = tokens_out.send(waited);
+                }
+                break attempt;
+            };
+            // The copies the reader has not had go; the reply goes on after what it has, the token they began with refused.
+            let cut = keep.max(sent);
+            let refused = reply.get(cut).copied();
+            loops += 1;
+            loop_dropped += reply.len() - cut;
+            eprintln!("Straydog loop guard: a loop of {period}-token blocks from token {} of the reply; {} tokens let go{}",
+                      keep - period, reply.len() - cut, if loops == LOOPS_ENDING { ", the reply ends" } else { "" });
+            reply.truncate(cut);
+            waiting.clear();
+            guard.truncate(cut);
+            looped.store(false, Ordering::SeqCst);
+            if loops == LOOPS_ENDING || cut >= max_new || cancelled() {
+                break Ok(());
+            }
+            let rebuilt = Constraint::from_request(body.get("constraint").unwrap_or(&Py::Null), text.token_bytes(), &END_TOKENS, thinking)
+                .and_then(|held| Constraint::suppressing(held, body.get("suppress").unwrap_or(&Py::Null), text.token_bytes()));
+            constraint = match rebuilt {
+                Ok(held) => held,
+                Err(message) => break Err(message),
+            };
+            if let Some(held) = constraint.as_mut() {
+                for &token in &reply {
+                    held.advance(token);
+                }
+            }
+            if let Some(refused) = refused {
+                let steps = (2 * period).max(32) as u32;
+                match constraint.as_mut() {
+                    Some(held) => held.ban(refused, steps),
+                    None => constraint = Some(Constraint::banning(text.token_bytes(), refused, steps)),
+                }
+            }
+            prompt = agreed.iter().chain(&reply).copied().collect();
+            going_on = true;
+        };
         // (every token handed over is out before anything after the generation is sent)
         drop(tokens_out);
         if emitter.join().is_err() {
@@ -2417,6 +2524,10 @@ fn run(engine: &mut Engine, text: &Text, output: &Output, id: &str, body: &pyjso
     }
     if let Some(seconds) = kept_seconds {
         timings.insert("kept_seconds".into(), json!(seconds));
+    }
+    if loops > 0 {
+        timings.insert("loops".into(), json!(loops));
+        timings.insert("loop_dropped_tokens".into(), json!(loop_dropped));
     }
     timings.insert("first_text_seconds".into(), json!(first_text));
     timings.insert("request_seconds".into(), json!(started.elapsed().as_secs_f64()));
