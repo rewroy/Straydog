@@ -133,6 +133,26 @@ __global__ void op_half_rows(const float* input, size_t stride, size_t cols, siz
     const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index < steps * cols) out[index] = __float2half(input[(index / cols) * stride + index % cols]);
 }
+__global__ void op_half_rows_vec4(const float* input, size_t stride, size_t cols, __half* out) {
+    const size_t col4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col4 * 4 >= cols) return;
+    const size_t row = blockIdx.y;
+    const float4 v = reinterpret_cast<const float4*>(input + row * stride)[col4];
+    const __half2 h0 = __halves2half2(__float2half(v.x), __float2half(v.y));
+    const __half2 h1 = __halves2half2(__float2half(v.z), __float2half(v.w));
+    uint32_t u0, u1;
+    memcpy(&u0, &h0, 4); memcpy(&u1, &h1, 4);
+    reinterpret_cast<uint2*>(out + row * cols)[col4] = uint2{u0, u1};
+}
+inline void launch_half_rows(hipStream_t stream, const float* input, size_t stride, size_t cols, size_t steps, __half* out) {
+    if (cols % 4 == 0 && stride >= cols && stride % 4 == 0 && steps <= 65535 &&
+        (reinterpret_cast<uintptr_t>(input) & 15u) == 0 && (reinterpret_cast<uintptr_t>(out) & 7u) == 0) {
+        const dim3 grid(unsigned((cols / 4 + 255) / 256), unsigned(steps));
+        op_half_rows_vec4<<<grid, 256, 0, stream>>>(input, stride, cols, out);
+    } else {
+        op_half_rows<<<unsigned((steps * cols + 255) / 256), 256, 0, stream>>>(input, stride, cols, steps, out);
+    }
+}
 
 // Quality-only observers of the actual cast operands; never launched unless explicitly enabled.
 __global__ void op_half_input_checks(const float* input, size_t stride, size_t cols, size_t steps,
@@ -255,7 +275,7 @@ inline StagedHalfInput stage_half_gemm_input(Device& d, const float* input, size
     const size_t input_bytes = (steps * cols * 2 + 255) & ~size_t(255);
     if (scratch_bytes <= input_bytes) throw std::runtime_error("Straydog op: GEMM scratch holds no row");
     auto* half_input = reinterpret_cast<__half*>(reinterpret_cast<uint8_t*>(scratch) + scratch_bytes - input_bytes);
-    op_half_rows<<<unsigned((steps * cols + 255) / 256), 256, 0, d.stream>>>(input, input_stride, cols, steps, half_input);
+    launch_half_rows(d.stream, input, input_stride, cols, steps, half_input);
     if (d.gemm_checks)
         op_half_input_checks<<<unsigned((steps * cols + 255) / 256), 256, 0, d.stream>>>(
             input, input_stride, cols, steps, half_input, d.gemm_checks);
@@ -1275,6 +1295,34 @@ __global__ void op_scatter_rows_kernel(const float* x, size_t x_rows, const int3
         if (route < x_rows) v += x[size_t(route) * stride + col];
     }
     *at = v;
+}
+__global__ void op_scatter_rows_vec4(const float* x, size_t x_rows, const int32_t* offsets, const int32_t* table, size_t table_values,
+                                     size_t cols, size_t stride, float* out) {
+    const size_t col4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col4 * 4 >= cols) return;
+    const size_t row = blockIdx.y;
+    const int32_t begin = offsets[row], end = offsets[row + 1];
+    if (begin < 0 || begin >= end || size_t(end) > table_values) return;
+    float4* at = reinterpret_cast<float4*>(out + row * stride) + col4;
+    float4 v = *at;
+    for (int32_t i = begin; i < end; ++i) {
+        const uint32_t route = uint32_t(table[i]);
+        if (route < x_rows) {
+            const float4 xv = reinterpret_cast<const float4*>(x + size_t(route) * stride)[col4];
+            v.x += xv.x; v.y += xv.y; v.z += xv.z; v.w += xv.w;
+        }
+    }
+    *at = v;
+}
+inline void launch_scatter_rows(hipStream_t stream, const float* x, size_t x_rows, const int32_t* offsets, const int32_t* table,
+                                size_t table_values, size_t rows, size_t cols, size_t stride, float* out) {
+    if (cols % 4 == 0 && stride % 4 == 0 && rows <= 65535 &&
+        (reinterpret_cast<uintptr_t>(x) & 15u) == 0 && (reinterpret_cast<uintptr_t>(out) & 15u) == 0) {
+        const dim3 grid(unsigned((cols / 4 + 255) / 256), unsigned(rows));
+        op_scatter_rows_vec4<<<grid, 256, 0, stream>>>(x, x_rows, offsets, table, table_values, cols, stride, out);
+    } else {
+        op_scatter_rows_kernel<<<unsigned((rows * cols + 255) / 256), 256, 0, stream>>>(x, x_rows, offsets, table, table_values, rows, cols, stride, out);
+    }
 }
 
 // ---- Latent attention over a sliding window and selected compressed rows ----

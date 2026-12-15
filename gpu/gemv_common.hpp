@@ -87,6 +87,7 @@ template<> struct GemvFormat<30> {
 #if defined(__HIPCC__)
 typedef uint32_t gemv_word4 __attribute__((ext_vector_type(4)));
 typedef gemv_word4 gemv_word4_u __attribute__((aligned(2)));
+typedef gemv_word4 gemv_word4_b __attribute__((aligned(1)));
 #endif
 
 // Q2_0: one 18-byte block of 64 values; blocks are only two-byte aligned.
@@ -373,18 +374,28 @@ template<> struct GemvFormat<8> {
     __device__ static void dots(const uint8_t* row, size_t unit, const float* x, uint32_t stride, float (&r)[V]) {
         const uint8_t* block = row + unit * 34;
         const float d = gemv_half(*reinterpret_cast<const uint16_t*>(block));
+#if defined(__HIPCC__)
+        const gemv_word4 q0 = *reinterpret_cast<const gemv_word4_u*>(block + 2);
+        const gemv_word4 q1 = *reinterpret_cast<const gemv_word4_u*>(block + 18);
+        const uint32_t qwords[8] = {q0[0], q0[1], q0[2], q0[3], q1[0], q1[1], q1[2], q1[3]};
+#else
         const uintptr_t address = reinterpret_cast<uintptr_t>(block + 2);
         const uint32_t* base = reinterpret_cast<const uint32_t*>(address & ~uintptr_t(3));
         const bool odd = (address & 2) != 0;
         uint32_t words[9];
         #pragma unroll
         for (int i = 0; i < 9; ++i) words[i] = base[i];
+#endif
         float a[V], s[V];
         #pragma unroll
         for (int v = 0; v < V; ++v) { a[v] = 0; s[v] = 0; }
         #pragma unroll
         for (int m = 0; m < 8; ++m) {
+#if defined(__HIPCC__)
+            const uint32_t q = qwords[m] ^ 0x80808080u;
+#else
             const uint32_t q = (odd ? gemv_realign(words[m], words[m + 1], 2) : words[m]) ^ 0x80808080u;
+#endif
             #pragma unroll
             for (int v = 0; v < V; ++v) {
                 const float4 xv = gemv_load4(x + v * stride + unit * 32 + 4 * m);
@@ -783,18 +794,28 @@ template<> struct GemvFormat<39> {
     template<int V>
     __device__ static void dots(const uint8_t* row, size_t unit, const float* x, uint32_t stride, float (&r)[V]) {
         const uint8_t* block = row + unit * 17;
+        const uint32_t e = block[0];
+#if defined(__HIPCC__)
+        const gemv_word4 qv = *reinterpret_cast<const gemv_word4_b*>(block + 1);
+        const uint32_t qwords[4] = {qv[0], qv[1], qv[2], qv[3]};
+#else
         const uintptr_t address = reinterpret_cast<uintptr_t>(block + 1);
         const uint32_t* base = reinterpret_cast<const uint32_t*>(address & ~uintptr_t(3));
-        const uint32_t shift = uint32_t(address & 3), e = block[0];
+        const uint32_t shift = uint32_t(address & 3);
         uint32_t words[5];
         #pragma unroll
         for (int i = 0; i < 5; ++i) words[i] = base[i];
+#endif
         float a[V], s[V];
         #pragma unroll
         for (int v = 0; v < V; ++v) { a[v] = 0; s[v] = 0; }
         #pragma unroll
         for (int m = 0; m < 4; ++m) {
+#if defined(__HIPCC__)
+            const uint32_t codes = qwords[m];
+#else
             const uint32_t codes = gemv_realign(words[m], words[m + 1], shift);
+#endif
             const uint32_t low = gemv_fp4(codes & 0x0F0F0F0Fu), high = gemv_fp4((codes >> 4) & 0x0F0F0F0Fu);
             #pragma unroll
             for (int v = 0; v < V; ++v) {

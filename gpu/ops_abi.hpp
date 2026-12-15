@@ -197,8 +197,7 @@ int sd_op_half_rows(void* handle, const float* input, uint64_t stride, uint64_t 
         if (!input || !output || !cols || !steps || stride < cols) throw std::runtime_error("invalid Straydog half rows");
         op_span(value, input, size_t((steps - 1) * stride + cols) * 4, "rows to round");
         op_span(value, output, size_t(steps * cols) * 2, "rounded rows");
-        op_half_rows<<<unsigned((steps * cols + 255) / 256), 256, 0, value.stream>>>(input, size_t(stride), size_t(cols), size_t(steps),
-                                                                                     static_cast<__half*>(output));
+        launch_half_rows(value.stream, input, size_t(stride), size_t(cols), size_t(steps), static_cast<__half*>(output));
         check(hipGetLastError());
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -740,8 +739,8 @@ int sd_op_scatter_rows(void* handle, const float* x, uint64_t x_rows, const int3
     op_span(value, table, size_t(table_values) * 4, "routes by row");
     op_span(value, out, size_t((rows - 1) * stride + cols) * 4, "a scatter output");
     if (offsets < table || offsets + rows + 1 > table + table_values) throw std::runtime_error("row offsets outside their table");
-    op_scatter_rows_kernel<<<op_blocks(size_t(rows * cols)), 256, 0, value.stream>>>(x, size_t(x_rows), offsets, table, size_t(table_values),
-                                                                                     size_t(rows), size_t(cols), size_t(stride), out);
+    launch_scatter_rows(value.stream, x, size_t(x_rows), offsets, table, size_t(table_values),
+                        size_t(rows), size_t(cols), size_t(stride), out);
     SD_OP_END
 }
 
