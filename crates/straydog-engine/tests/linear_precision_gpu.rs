@@ -105,6 +105,10 @@ fn weights_expanded_a_block_a_thread_are_the_generic_expansion() {
     }
 }
 
+/// The most rows a linear op takes through GEMV, each row's bits those of it alone (gpu/gemv_common.hpp's gemv_verify_vectors: six
+/// since a verify pass holds five drafts and the anchor); past it, the op is a GEMM, in FP16 where asked.
+const GEMV_ROWS: usize = 6;
+
 #[test]
 fn explicit_precision_preserves_gemv_strides_and_device_defaults() {
     straydog_engine::gpu::load_iq_tables().unwrap();
@@ -128,7 +132,7 @@ fn explicit_precision_preserves_gemv_strides_and_device_defaults() {
         let mut decoded = Vec::new();
         formats::decode_into(kind, &bytes, &mut decoded).unwrap();
         let weights = gpu.upload_bytes(&bytes).unwrap();
-        for steps in [1usize, 4, 5] {
+        for steps in [1usize, GEMV_ROWS, GEMV_ROWS + 1] {
             let (input_stride, output_stride) = (cols + 8, rows + 5);
             let mut x = vec![f32::NAN; steps * input_stride];
             for t in 0..steps {
@@ -162,11 +166,11 @@ fn explicit_precision_preserves_gemv_strides_and_device_defaults() {
                 for row in 0..output_stride {
                     let expected = if row < rows { decoded[(first + row) * cols + t] } else { sentinel };
                     assert_eq!(a[t * output_stride + row].to_bits(), expected.to_bits(), "F32 kind{kind} steps{steps} row{row}");
-                    let expected = if row < rows && steps > 4 { round_f16(expected) } else { expected };
+                    let expected = if row < rows && steps > GEMV_ROWS { round_f16(expected) } else { expected };
                     assert_eq!(b[t * output_stride + row].to_bits(), expected.to_bits(), "FP16 kind{kind} steps{steps} row{row}");
                 }
             }
-            if steps <= 4 {
+            if steps <= GEMV_ROWS {
                 assert_eq!(a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
             } else {
                 if kind == 0 { assert!(a.iter().zip(&b).any(|(x, y)| x.to_bits() != y.to_bits())); }
@@ -192,13 +196,15 @@ fn cast_checks_detect_finite_input_overflow() {
     gpu.enable_gemm_checks().unwrap();
     let weights = gpu.buffer(2 * 256 * 4).unwrap();
     gpu.write_buffer(&weights, 0, &vec![0.25f32; 2 * 256]).unwrap();
-    let input = gpu.buffer(5 * 256 * 4).unwrap();
-    let mut values = vec![1f32; 5 * 256];
+    // (one row past the GEMV boundary: the GEMM's FP16 cast)
+    let steps = GEMV_ROWS + 1;
+    let input = gpu.buffer((steps * 256 * 4) as u64).unwrap();
+    let mut values = vec![1f32; steps * 256];
     values[0] = 1e10;
     gpu.write_buffer(&input, 0, &values).unwrap();
-    let output = gpu.buffer(5 * 2 * 4).unwrap();
+    let output = gpu.buffer((steps * 2 * 4) as u64).unwrap();
     let scratch = gpu.buffer(1 << 20).unwrap();
-    gpu.linear_gemm(&weights, 0, 2, 256, 0, input.base(), 0, 5, output.base(), 0, &scratch, true).unwrap();
+    gpu.linear_gemm(&weights, 0, 2, 256, 0, input.base(), 0, steps as u64, output.base(), 0, &scratch, true).unwrap();
     let counts = gpu.gemm_checks().unwrap();
     assert_eq!(counts[0], 0, "the source value was finite");
     assert_eq!(counts[1], 1);
