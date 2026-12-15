@@ -947,7 +947,7 @@ struct Device {
     size_t attention_turns_ready_pairs = 0;
     size_t slot_routes_count = 0;   // the routes uploaded there last (sd_op_experts may reuse them)
     // Or, when the last call passed its few routes by value, those (reused alike).
-    uint64_t inline_routes[32] = {};
+    uint64_t inline_routes[48] = {};
     size_t inline_routes_count = 0;
     hipEvent_t parts_ready = nullptr;   // sd_op_sum_devices: this device's part is written
     hipEvent_t parts_read = nullptr;    // sd_op_sum_devices: this device has read the others' parts

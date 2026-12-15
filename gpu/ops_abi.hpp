@@ -160,7 +160,7 @@ static int op_linear_checked(void* handle, const void* weights, int kind, uint64
         op_span(value, weights, size_t(first_row + rows) * row_bytes, "a weight matrix");
         op_span(value, input, size_t((steps - 1) * input_stride + cols) * 4, "a linear input");
         op_span(value, output, size_t((steps - 1) * output_stride + rows) * 4, "a linear output");
-        if (steps > uint64_t(gemv_max_vectors)) op_span(value, scratch, size_t(scratch_bytes), "a linear scratch");
+        if (steps > uint64_t(gemv_verify_vectors)) op_span(value, scratch, size_t(scratch_bytes), "a linear scratch");
         op_linear(value, static_cast<const uint8_t*>(weights), kind, size_t(rows), size_t(cols), size_t(first_row), input,
                   size_t(input_stride), size_t(steps), output, size_t(output_stride), scratch, size_t(scratch_bytes), precision);
         check(hipGetLastError());
@@ -322,7 +322,7 @@ int sd_op_linears(void* handle, const sd_linear* items, uint64_t count, uint64_t
             output = !output || item.output < output ? item.output : output;
             shared &= steps == 1 || (input_stride && output_stride);
         }
-        if (steps <= uint64_t(gemv_max_vectors) && shared) {
+        if (steps <= uint64_t(gemv_verify_vectors) && shared) {
             // One launch: every item addressed from the lowest input and output.
             for (size_t i = 0; i < count; ++i) {
                 matrices[i].input_offset = size_t(items[i].input - input);
@@ -330,7 +330,7 @@ int sd_op_linears(void* handle, const sd_linear* items, uint64_t count, uint64_t
             }
             gemv(value, matrices, size_t(count), input, output, size_t(steps), size_t(input_stride), size_t(output_stride), {},
                  op_lanes);
-        } else if (steps > uint64_t(gemv_max_vectors)) {
+        } else if (steps > uint64_t(gemv_verify_vectors)) {
             op_span(value, scratch, size_t(scratch_bytes), "a linear scratch");
             // Several half GEMMs of one row range used to round those rows once per matrix. Round once
             // when every item reads the same rows (same pointer, width and stride); each product is then
@@ -598,7 +598,7 @@ static int linear_route(void* handle, const void* weights, int kind, uint64_t ex
     try {
         auto& value = device(handle);
         // (the softmax router of 256 experts has a one-wave route kernel of its own)
-        const bool fused = (kind == 0 || kind == 1 || kind == 30) && steps >= 1 && steps <= 4 && !(experts == 256 && gating == 0 && !bias && scale == 1.0f);
+        const bool fused = (kind == 0 || kind == 1 || kind == 30) && steps >= 1 && steps <= uint64_t(gemv_verify_vectors) && !(experts == 256 && gating == 0 && !bias && scale == 1.0f);
         if (publish && (!fused || !value.route_mailbox || steps * k > route_mailbox_ids))
             throw std::runtime_error("Straydog routes are published by the fused router alone, into a cleared mailbox");
         if (!fused) {
@@ -806,10 +806,10 @@ int sd_op_sparse_attention(void* handle, const float* q, const float* raw, uint6
     const size_t share_keys = (stride + shares * attention_keys - 1) / (shares * attention_keys) * attention_keys;
 #if defined(__HIPCC__)
     // An FP16 prompt pass on RDNA4: both products through WMMA, every head of a row in one block
-    // (ds_attention_wmma.hpp). Decode and short passes keep the F32 kernels below.
+    // (ds_attention_wmma.hpp). Decode and verify passes (up to gemv_verify_vectors rows) keep the F32 kernels below.
     const size_t wmma_chunks = (stride + ds_attention_chunk - 1) / ds_attention_chunk;
     const size_t wmma_need = score_bytes + size_t(rows * heads) * wmma_chunks * 8;
-    if (value.rdna4 && value.half_gemm && rows > 4 && dim % 64 == 0 && (heads == 32 || heads == 64) && scratch &&
+    if (value.rdna4 && value.half_gemm && rows > uint64_t(gemv_verify_vectors) && dim % 64 == 0 && (heads == 32 || heads == 64) && scratch &&
         scratch_bytes >= wmma_need && stride * sizeof(float*) <= 32 * 1024) {
         op_span(value, scratch, wmma_need, "attention scratch");
         float* scores = scratch;
@@ -1037,8 +1037,8 @@ int sd_op_index_select(void* handle, const float* q, const float* keys, const fl
     op_span(value, out, checked_floats({rows, k}), "top-k indices");
 #if defined(__HIPCC__)
     // An FP16 prompt pass on RDNA4: the scores through WMMA (ds_index_scores_wmma_rows), every index head
-    // of 32 rows and 256 groups a block, then each row's top groups. Decode keeps the kernel below.
-    if (value.rdna4 && value.half_gemm && rows > 4 && dim == 128 && (heads == 32 || heads == 64)) {
+    // of 32 rows and 256 groups a block, then each row's top groups. Decode and verify passes keep the kernel below.
+    if (value.rdna4 && value.half_gemm && rows > uint64_t(gemv_verify_vectors) && dim == 128 && (heads == 32 || heads == 64)) {
         // The queries FP16 and rotated once a row (ds_index_query_rows), then the scores, ds_index_query_capacity rows at a time.
         _Float16* queries = ds_index_queries(value);
         for (uint64_t first = 0; first < rows; first += ds_index_query_capacity) {
@@ -1569,16 +1569,16 @@ int sd_op_experts(void* handle, const uint64_t* bases, uint64_t slot_bytes, cons
     if (!plan.uniform && value.inline_routes_count) {
         std::copy(value.inline_routes, value.inline_routes + value.inline_routes_count, plan.inline_bases);
         plan.inline_count = uint32_t(value.inline_routes_count);
-        // (a pass of a few rows: an expert's routes together)
-        if (bases && rows >= 2 && rows <= 4 && (part.stages & 1) && !part.send) {
-            uint32_t taken = 0;
+        // (a pass of a few rows: an expert's routes together, up to gemv_verify_vectors tokens)
+        if (bases && rows >= 2 && rows <= uint64_t(gemv_verify_vectors) && (part.stages & 1) && !part.send) {
+            uint64_t taken = 0;
             for (size_t route = 0; route < routes; ++route) {
-                if (!bases[route] || (taken >> route) & 1) continue;
-                uint32_t list = 0xffffff00u | uint32_t(route);
-                for (size_t other = route + 1, n = 1; other < routes && n < 4; ++other)
+                if (!bases[route] || ((taken >> route) & 1ull)) continue;
+                uint64_t list = 0xffffffffffffff00ull | uint64_t(route);
+                for (size_t other = route + 1, n = 1; other < routes && n < size_t(gemv_verify_vectors); ++other)
                     if (bases[other] == bases[route]) {
-                        list = (list & ~(0xffu << (8 * n))) | uint32_t(other) << (8 * n);
-                        taken |= 1u << other;
+                        list = (list & ~(0xffull << (8 * n))) | (uint64_t(other) << (8 * n));
+                        taken |= 1ull << other;
                         ++n;
                     }
                 plan.group_routes[plan.groups++] = list;

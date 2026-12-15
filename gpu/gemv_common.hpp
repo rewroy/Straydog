@@ -847,6 +847,9 @@ constexpr size_t gemv_fixed_items = 24;
 // input + v*input_stride and writes output + v*output_stride. Each vector's sum is
 // formed exactly as in the one-vector kernel, so results are bitwise identical.
 constexpr int gemv_max_vectors = 4;
+// A verify pass's most rows: a linear op of up to this many takes gemv() (past gemv_max_vectors its wide kernels, else launches of
+// at most four), each vector the bits of one alone, where more go to a GEMM.
+constexpr int gemv_verify_vectors = 6;
 // The widest input a Qwen output projection's cached-input kernels hold in LDS (gemv_decode_shared: Qwen3.8's 6144 columns).
 constexpr size_t gemv_shared_cols = 6144;
 // A verification's rows past four (gemv()): the rows' sums do not depend on what shares their launch.
@@ -1427,10 +1430,13 @@ __host__ __device__ constexpr size_t gemv_q8_group_word_of(int kind, size_t grou
 }
 template<int kind>
 __host__ __device__ constexpr size_t gemv_q8_group_word(size_t group) { return gemv_q8_group_word_of(kind, group); }
+__host__ __device__ constexpr bool gemv_q8_needs_sum(int kind) { return kind == 12 || kind == 13; }
 __host__ __device__ constexpr size_t gemv_q8_value_words(size_t cols, int kind) {
     return cols / 4 + cols / (32 * gemv_q8_unit_groups(kind)) * gemv_q8_pad(kind);
 }
-__host__ __device__ constexpr size_t gemv_q8_vector_words(size_t cols, int kind) { return gemv_q8_value_words(cols, kind) + cols / 32 * 2; }
+__host__ __device__ constexpr size_t gemv_q8_vector_words(size_t cols, int kind) {
+    return gemv_q8_value_words(cols, kind) + cols / 32 * (gemv_q8_needs_sum(kind) ? 2 : 1);
+}
 template<int kind, int V>
 __device__ __forceinline__ GemvQ8Input gemv_q8_stage_list(const FixedGemv& list, const float* input) {
     extern __shared__ __align__(16) uint32_t gemv_lds[];
@@ -1444,7 +1450,7 @@ __device__ __forceinline__ GemvQ8Input gemv_q8_stage_list(const FixedGemv& list,
         const size_t v = at / groups, group = at % groups;
         float* scales = xd + v * stride;
         gemv_q8_group(input + first.input_offset + v * list.input_stride + group * 32, gemv_lds + v * stride + gemv_q8_group_word<kind>(group),
-                      scales + group, scales + groups + group);
+                      scales + group, gemv_q8_needs_sum(kind) ? scales + groups + group : nullptr);
     }
 #else
     // (CUDA: a vector's groups on the first threads, the vectors one after another. Shared out over the block as on RDNA4, its launches
@@ -1455,11 +1461,12 @@ __device__ __forceinline__ GemvQ8Input gemv_q8_stage_list(const FixedGemv& list,
         float* scales = xd + v * stride;
         const float* from = input + first.input_offset + v * list.input_stride;
         for (size_t group = threadIdx.x; group < groups; group += blockDim.x)
-            gemv_q8_group(from + group * 32, values + gemv_q8_group_word<kind>(group), scales + group, scales + groups + group);
+            gemv_q8_group(from + group * 32, values + gemv_q8_group_word<kind>(group), scales + group,
+                          gemv_q8_needs_sum(kind) ? scales + groups + group : nullptr);
     }
 #endif
     __syncthreads();
-    return {gemv_lds, xd, xd + groups, stride};
+    return {gemv_lds, xd, gemv_q8_needs_sum(kind) ? xd + groups : nullptr, stride};
 }
 __device__ __forceinline__ const GemvItem& gemv_q8_item(const FixedGemv& list, size_t wave) {
     unsigned selected = 0;

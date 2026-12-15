@@ -287,7 +287,7 @@ void op_linear(Device& d, const uint8_t* weights, int kind, size_t rows, size_t 
                float* scratch, size_t scratch_bytes, int precision = -1) {
     const size_t row_bytes = matrix_row_bytes(kind, cols);
     const Matrix matrix{weights + first * row_bytes, row_bytes, rows, cols, 0, 0, 0, kind};
-    if (steps <= size_t(gemv_max_vectors)) {
+    if (steps <= size_t(gemv_verify_vectors)) {
         if (steps == 1) gemv(d, &matrix, 1, input, output, 1, 0, 0, {}, op_lanes);
         else gemv(d, &matrix, 1, input, output, steps, input_stride, output_stride, {}, op_lanes);   // strides in values
         return;
@@ -1219,11 +1219,11 @@ __global__ void gemv_routed_kind(FixedGemv list, const float* input, float* outp
 #endif
     }
 }
-// gemv() of one matrix (an F32, F16 or BF16 router) for 1-4 vectors with the rows' routes in its
+// gemv() of one matrix (an F32, F16 or BF16 router) for 1..=gemv_verify_vectors vectors with the rows' routes in its
 // last block, on the kernel and lanes gemv() would take; false (nothing launched) otherwise.
 bool gemv_route_launch(Device& d, const Matrix& matrix, const float* input, float* output, size_t vectors, size_t input_stride,
                        size_t output_stride, RouteTail tail, unsigned min_lanes) {
-    if ((matrix.kind != 0 && matrix.kind != 1 && matrix.kind != 30) || vectors < 1 || vectors > 4) return false;
+    if ((matrix.kind != 0 && matrix.kind != 1 && matrix.kind != 30) || vectors < 1 || vectors > size_t(gemv_verify_vectors)) return false;
     unsigned lanes = gemv_lanes(matrix, input);
     size_t alignment = 0;
     if (lanes == 2 && min_lanes > 2 && matrix.cols / gemv_unit(matrix.kind, alignment) >= 32) lanes = std::min(32u, min_lanes);
@@ -1236,13 +1236,13 @@ bool gemv_route_launch(Device& d, const Matrix& matrix, const float* input, floa
     const unsigned blocks = unsigned((gemv_waves(matrix, lanes) + 7) / 8);
     const size_t shared = route_scratch_bytes(vectors, tail.experts, tail.k, tail.gating);
     #define SD_ROUTED(format, v) gemv_routed_kind<format, v><<<blocks, 256, shared, d.stream>>>(list, input, output, tail)
-    if (matrix.kind == 0) {
-        switch (vectors) { case 1: SD_ROUTED(0, 1); break; case 2: SD_ROUTED(0, 2); break; case 3: SD_ROUTED(0, 3); break; default: SD_ROUTED(0, 4); }
-    } else if (matrix.kind == 30) {
-        switch (vectors) { case 1: SD_ROUTED(30, 1); break; case 2: SD_ROUTED(30, 2); break; case 3: SD_ROUTED(30, 3); break; default: SD_ROUTED(30, 4); }
-    } else {
-        switch (vectors) { case 1: SD_ROUTED(1, 1); break; case 2: SD_ROUTED(1, 2); break; case 3: SD_ROUTED(1, 3); break; default: SD_ROUTED(1, 4); }
-    }
+    #define SD_ROUTED_SWITCH(format) \
+        switch (vectors) { case 1: SD_ROUTED(format, 1); break; case 2: SD_ROUTED(format, 2); break; case 3: SD_ROUTED(format, 3); break; \
+                           case 4: SD_ROUTED(format, 4); break; case 5: SD_ROUTED(format, 5); break; default: SD_ROUTED(format, 6); }
+    if (matrix.kind == 0) { SD_ROUTED_SWITCH(0) }
+    else if (matrix.kind == 30) { SD_ROUTED_SWITCH(30) }
+    else { SD_ROUTED_SWITCH(1) }
+    #undef SD_ROUTED_SWITCH
     #undef SD_ROUTED
     return true;
 }

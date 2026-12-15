@@ -24,7 +24,7 @@ int sd_op_dspark_inject(void* handle, const float* features, const int32_t* posi
     const size_t kv_bytes = checked_floats({rows, 512});
     const size_t working_bytes = checked_product({kv_bytes, 2});
     size_t linear_min = 0;
-    if (rows > uint64_t(gemv_max_vectors)) {
+    if (rows > uint64_t(gemv_verify_vectors)) {
         const size_t half_input = checked_sum({checked_product({rows, 15360, 2}), 255}) & ~size_t(255);
         linear_min = checked_sum({half_input, 15360 * 4});
     }

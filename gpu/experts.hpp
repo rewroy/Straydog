@@ -779,7 +779,7 @@ __global__ void __launch_bounds__(512) slot_gate_up_q8(SlotExperts plan, const u
 // slot_gate_up_q8 of a pass of a few rows, an expert's rows read once: rows of a pass share a quarter of their routes, and these kernels are
 // bound by those reads (DeepSeek-V4.1 3-row pass 26.89 -> 26.30 ms with IQ1_M on it; IQ1_M alone on the Q8 kernel without this, 0.3%). Every row's activations are staged; a wave takes a distinct expert's matrix rows, and each route of it its own dots and
 // epilogue, in the order a route's own wave would: the same values.
-template<int kind>
+template<int kind, int MAX_V>
 __global__ void __launch_bounds__(512) slot_gate_up_q8_groups(SlotExperts plan, const float* input, size_t input_stride, const float* weights,
                                                               float* product, uint32_t tokens) {
     extern __shared__ __align__(16) uint32_t slot_lds[];
@@ -793,14 +793,14 @@ __global__ void __launch_bounds__(512) slot_gate_up_q8_groups(SlotExperts plan, 
     const size_t wave = SD_WAVE_UNIFORM(blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32);
     const size_t group = wave / plan.waves[0];
     if (group >= plan.groups) return;
-    const uint32_t routes = plan.group_routes[group];
-    const uint8_t* base = reinterpret_cast<const uint8_t*>(plan.inline_bases[routes & 255]);
+    const uint64_t routes = plan.group_routes[group];
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(plan.inline_bases[routes & 255u]);
     const Matrix &gate = plan.role[0], &up = plan.role[1];
     const unsigned lanes = plan.lanes[0], lane = threadIdx.x % 32, sub = lane % lanes;
     const size_t row = (wave % plan.waves[0]) * (32 / lanes) + lane / lanes, last = std::min(row, gate.rows - 1);
     const uint8_t* gate_row = base + size_t(gate.data) + last * gate.row_bytes;
     const uint8_t* up_row = base + size_t(up.data) + last * up.row_bytes;
-    float g[4] = {0.0f, 0.0f, 0.0f, 0.0f}, u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float g[MAX_V] = {}, u[MAX_V] = {};
     const size_t pairs = cols / 64;
     #pragma unroll 2
     for (size_t pair = sub; pair < pairs; pair += lanes) {
@@ -811,8 +811,8 @@ __global__ void __launch_bounds__(512) slot_gate_up_q8_groups(SlotExperts plan, 
         for (int h = 0; h < 2; ++h) {
             const size_t unit = 2 * pair + h;
             #pragma unroll
-            for (int v = 0; v < 4; ++v) {
-                const unsigned route = (routes >> (8 * v)) & 255;
+            for (int v = 0; v < MAX_V; ++v) {
+                const unsigned route = unsigned((routes >> (8 * v)) & 255u);
                 if (route == 255) break;
                 const uint32_t* xq = staged + (route / plan.top_k) * each;
                 const float scale = reinterpret_cast<const float*>(xq + words)[unit];
@@ -822,8 +822,8 @@ __global__ void __launch_bounds__(512) slot_gate_up_q8_groups(SlotExperts plan, 
         }
     }
     #pragma unroll
-    for (int v = 0; v < 4; ++v) {
-        const unsigned route = (routes >> (8 * v)) & 255;
+    for (int v = 0; v < MAX_V; ++v) {
+        const unsigned route = unsigned((routes >> (8 * v)) & 255u);
         if (route == 255) break;
         float gv = slot_reduce(g[v], lanes), uv = slot_reduce(u[v], lanes);
         if (sub || row >= gate.rows) continue;
@@ -1005,13 +1005,15 @@ bool slot_experts(Device& d, SlotExperts plan, int stages, const uint64_t* bases
 #if defined(__HIPCC__)
     // Each Q8 block stages a token's activations once: as few blocks as fill every CU twice, each covering as many waves.
     const auto gate_q8 = [&](bool sent) {
-        if (!sent && plan.groups && slot_q8_kind(gate_kind)) {
+        if (!sent && plan.groups && slot_q8_kind(gate_kind) && slot_q8_lds(gate_kind, gate.cols, tokens) <= 65536) {
             const size_t waves = size_t(plan.groups) * plan.waves[0], slots = 2 * size_t(d.compute_units);
             const size_t per_block = std::clamp<size_t>((waves + slots - 1) / slots, 2, 16);
             const unsigned blocks = unsigned((waves + per_block - 1) / per_block), threads = unsigned(32 * per_block);
             const size_t lds = slot_q8_lds(gate_kind, gate.cols, tokens);
             #define SD_SLOT_GROUPS(format) case format: \
-                slot_gate_up_q8_groups<format><<<blocks, threads, lds, d.stream>>>(plan, input, input_stride, weights, product, uint32_t(tokens)); break;
+                if (tokens <= 4) slot_gate_up_q8_groups<format, 4><<<blocks, threads, lds, d.stream>>>(plan, input, input_stride, weights, product, uint32_t(tokens)); \
+                else slot_gate_up_q8_groups<format, 6><<<blocks, threads, lds, d.stream>>>(plan, input, input_stride, weights, product, uint32_t(tokens)); \
+                break;
             switch (gate_kind) { SD_SLOT_GROUPS(16) SD_SLOT_GROUPS(17) SD_SLOT_GROUPS(19) SD_SLOT_GROUPS(22) SD_SLOT_GROUPS(29) SD_SLOT_GROUPS(39) }
             #undef SD_SLOT_GROUPS
             check(hipGetLastError());

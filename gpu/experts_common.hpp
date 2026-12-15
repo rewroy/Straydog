@@ -11,8 +11,8 @@
 // product_stride apart with this device's at product_first, and its down rows land at out_first.
 // A uniform base (every route the same slot, as the shared expert's) is passed by value.
 // Routes whose slots an experts call passes by value (in its launch's arguments): a decode row's,
-// or a verify pass's (4 rows of 6); more go through an upload, a copy kernel before the launch.
-constexpr size_t slot_inline_routes = 32;
+// or a verify pass's (up to 6 rows of 8); more go through an upload, a copy kernel before the launch.
+constexpr size_t slot_inline_routes = 48;
 struct SlotExperts {
     Matrix role[3];
     uint32_t top_k, lanes[2], waves[2], accumulate, product_stride, product_first, out_first;
@@ -26,12 +26,12 @@ struct SlotExperts {
     // memory.
     uint32_t inline_count;
     uint64_t inline_bases[slot_inline_routes];
-    // A verify pass's gate/up: its distinct experts, each its routes as four bytes (255 past the last).
+    // A verify pass's gate/up: its distinct experts, each its routes as up to eight bytes (255 past the last).
     uint32_t groups;
-    uint32_t group_routes[slot_inline_routes];
+    uint64_t group_routes[slot_inline_routes];
 };
 // (passed by value: well inside a launch's 4 KiB of arguments)
-static_assert(sizeof(SlotExperts) <= 1024, "SlotExperts outgrew its launch arguments");
+static_assert(sizeof(SlotExperts) <= 2048, "SlotExperts outgrew its launch arguments");
 bool slot_experts(Device& d, SlotExperts plan, int stages, const uint64_t* bases, size_t tokens, const float* input,
                   size_t input_stride, const float* weights, float* product, float* out, size_t out_stride,
                   const LinkTail* tail = nullptr, size_t send_at = 0, int raise = 1);

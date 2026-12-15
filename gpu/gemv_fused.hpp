@@ -104,11 +104,17 @@ __global__ void gemv_norm_tail_kind(FixedGemv list, const float* input, float* o
     if (threadIdx.x == 0) gemv_norm_tail_done = 0;
     norm_tail_rows<V>(tail, sums);
 }
-// The tail's rows on their own, after a GEMV that took other kernels (sd_op_linears_norm_rope_rows).
-template<int V>
-__global__ void op_norm_tail_rows_kernel(NormTail tail) { SD_KERNEL_ACQUIRE;
+// The tail's rows on their own, after a GEMV that took other kernels (sd_op_linears_norm_rope_rows):
+// one block per row so all V rows' RMS norm and RoPE execute in parallel with identical per-row arithmetic.
+__global__ void op_norm_tail_parallel_kernel(NormTail tail) { SD_KERNEL_ACQUIRE;
     __shared__ float sums[256];
-    norm_tail_rows<V>(tail, sums);
+    const size_t v = blockIdx.x;
+    op_rms_norm_row(tail.x + v * tail.stride, tail.weight, tail.width, tail.eps, tail.normed + v * tail.stride, sums);
+    __syncthreads();
+    const NormRopeJob& job = tail.side;
+    const float* input = job.input + (ptrdiff_t(tail.stride) - ptrdiff_t(job.width)) * ptrdiff_t(v);
+    op_norm_rope_row(input, job.weight, job.width, job.eps, job.pairs, job.positions, job.frequencies, job.rows, job.output, v,
+                     sums, job.forward, job.inverse);
 }
 
 #if defined(__HIPCC__)
@@ -447,12 +453,12 @@ int sd_op_linears_norm_rope(void* handle, const sd_linear* items, uint64_t count
 }
 
 namespace sdgpu {
-// sd_op_linears_norm_rope_rows: linears_norm of 2 to 4 rows. The GEMV of every row and the tail of every row in one launch where
+// sd_op_linears_norm_rope_rows: linears_norm of 2 to gemv_verify_vectors rows. The GEMV of every row and the tail of every row in one launch where
 // linears_norm takes one row in one (else the GEMV, then the tail's rows in a launch of their own): each row's results are that row's
 // alone (the GEMV's rows do not depend on the vectors beside them; the tail forms each row as a row alone).
 void linears_norm_rows(Device& value, const sd_linear* items, uint64_t count, uint64_t rows, uint64_t input_stride, uint64_t stride,
                        const float* x, const float* weight, uint64_t width, float eps, float* normed, const sd_norm_rope& side) {
-    if (!items || !count || count > gemv_fixed_items || !width || width > 8192 || rows < 2 || rows > 4 || !input_stride ||
+    if (!items || !count || count > gemv_fixed_items || !width || width > 8192 || rows < 2 || rows > uint64_t(gemv_verify_vectors) || !input_stride ||
         input_stride % 4 || input_stride > UINT32_MAX || stride % 4 || stride > UINT32_MAX || stride < width || stride < side.width)
         throw std::runtime_error("invalid Straydog linears norm rows");
     const size_t last = size_t(rows - 1);
@@ -485,11 +491,19 @@ void linears_norm_rows(Device& value, const sd_linear* items, uint64_t count, ui
     if (uniform && kind != 30) {
         const unsigned blocks = unsigned((waves + 7) / 8);
 #if defined(__HIPCC__)
-        if (const size_t lds = kind == 13 || kind == 8 || kind == 14 ? gemv_q8_input(value, list, input, size_t(rows)) : 0) {
+        // Q6_K (kind 14) with 2..=6 rows avoids inlining norm_tail_rows (double sin/cos + sums[256] register bloat)
+        // by launching clean gemv_q8_kind<14, V> + parallel V-block op_norm_tail_parallel_kernel.
+        if (const size_t lds = kind == 13 || kind == 8 ? gemv_q8_input(value, list, input, size_t(rows)) : 0) {
             #define SD_NORM_TAIL_Q8(format, V) gemv_norm_tail_q8<format, V><<<blocks, 256, lds, value.stream>>>(list, input, output, tail)
-            if (kind == 13) { if (rows == 2) SD_NORM_TAIL_Q8(13, 2); else if (rows == 3) SD_NORM_TAIL_Q8(13, 3); else SD_NORM_TAIL_Q8(13, 4); }
-            else if (kind == 14) { if (rows == 2) SD_NORM_TAIL_Q8(14, 2); else if (rows == 3) SD_NORM_TAIL_Q8(14, 3); else SD_NORM_TAIL_Q8(14, 4); }
-            else { if (rows == 2) SD_NORM_TAIL_Q8(8, 2); else if (rows == 3) SD_NORM_TAIL_Q8(8, 3); else SD_NORM_TAIL_Q8(8, 4); }
+            #define SD_NORM_TAIL_Q8_DISPATCH(format) \
+                if (rows == 2) SD_NORM_TAIL_Q8(format, 2); \
+                else if (rows == 3) SD_NORM_TAIL_Q8(format, 3); \
+                else if (rows == 4) SD_NORM_TAIL_Q8(format, 4); \
+                else if (rows == 5) SD_NORM_TAIL_Q8(format, 5); \
+                else SD_NORM_TAIL_Q8(format, 6);
+            if (kind == 13) { SD_NORM_TAIL_Q8_DISPATCH(13) }
+            else { SD_NORM_TAIL_Q8_DISPATCH(8) }
+            #undef SD_NORM_TAIL_Q8_DISPATCH
             #undef SD_NORM_TAIL_Q8
             launched = true;
         }
@@ -499,14 +513,12 @@ void linears_norm_rows(Device& value, const sd_linear* items, uint64_t count, ui
             else if (rows == 3) gemv_norm_tail_kind<format, 3><<<blocks, 256, 0, value.stream>>>(list, input, output, tail); \
             else gemv_norm_tail_kind<format, 4><<<blocks, 256, 0, value.stream>>>(list, input, output, tail); \
             launched = true; break;
-        if (!launched) switch (kind) { SD_FAST_FORMATS(SD_NORM_TAIL_ROWS) }
+        if (!launched && rows <= 4 && !(value.q8_decode && kind == 14)) switch (kind) { SD_FAST_FORMATS(SD_NORM_TAIL_ROWS) }
         #undef SD_NORM_TAIL_ROWS
     }
     if (!launched) {
         gemv(value, matrices, size_t(count), input, output, size_t(rows), size_t(input_stride), size_t(stride), {}, op_lanes);
-        if (rows == 2) op_norm_tail_rows_kernel<2><<<1, 256, 0, value.stream>>>(tail);
-        else if (rows == 3) op_norm_tail_rows_kernel<3><<<1, 256, 0, value.stream>>>(tail);
-        else op_norm_tail_rows_kernel<4><<<1, 256, 0, value.stream>>>(tail);
+        op_norm_tail_parallel_kernel<<<unsigned(rows), 256, 0, value.stream>>>(tail);
     }
     check(hipGetLastError());
     if (job.publish) attention_turns_mark_ready(value, size_t(rows), job.pairs);
