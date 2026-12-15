@@ -615,6 +615,20 @@ impl DeviceExperts {
         if on {
             return Ok(());
         }
+        // Any speculative next-layer guesses for the layer that just finished streaming and no
+        // wave took are cancelled and released now, leaving the next layer's guesses untouched.
+        for slot in self.speculative.remove(&self.stream_layer).unwrap_or_default() {
+            let entry = &mut self.slots[slot];
+            if entry.speculative && entry.key.is_some_and(|key| key.0 == self.stream_layer) {
+                entry.speculative = false;
+                if !std::mem::take(&mut entry.warmed) {
+                    self.counts.prefetch_unused += 1;
+                }
+                if let Some(host) = entry.waiting {
+                    self.host[host].cancel.store(true, Ordering::Relaxed);
+                }
+            }
+        }
         for slot in 0..self.slots.len() {
             let entry = &mut self.slots[slot];
             if !entry.streamed || entry.speculative {
@@ -812,19 +826,20 @@ impl DeviceExperts {
         let tails = self.upload_tails(gpu);
         filled.and(tails)?;
         // This layer's prefetches it did not take: reads not yet started are skipped, so the
-        // drive's time goes to what passes need. Those that landed keep their recency: demoting
-        // them to the eviction end sent ~25% more experts back through the host tier, since a
-        // later token's route often takes them.
-        for slot in self.speculative.remove(&(layer as u32)).unwrap_or_default() {
-            let entry = &mut self.slots[slot];
-            if entry.speculative && entry.key.is_some_and(|key| key.0 == layer as u32) {
-                entry.speculative = false;
-                // (a warm-up's placements came before any request: counted with none's prefetches)
-                if !std::mem::take(&mut entry.warmed) {
-                    self.counts.prefetch_unused += 1;
-                }
-                if let Some(host) = entry.waiting {
-                    self.host[host].cancel.store(true, Ordering::Relaxed);
+        // drive's time goes to what passes need. While streaming a layer across waves, guesses
+        // for this layer may belong to a later wave and are cancelled at set_streaming(false).
+        if !self.streaming {
+            for slot in self.speculative.remove(&(layer as u32)).unwrap_or_default() {
+                let entry = &mut self.slots[slot];
+                if entry.speculative && entry.key.is_some_and(|key| key.0 == layer as u32) {
+                    entry.speculative = false;
+                    // (a warm-up's placements came before any request: counted with none's prefetches)
+                    if !std::mem::take(&mut entry.warmed) {
+                        self.counts.prefetch_unused += 1;
+                    }
+                    if let Some(host) = entry.waiting {
+                        self.host[host].cancel.store(true, Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -903,16 +918,23 @@ impl DeviceExperts {
     /// (and drive time: the scarcest), never a result. Its uploads queue apart from those a pass
     /// waits for.
     pub fn prefetch(&mut self, gpu: &mut Backend, layer: usize, experts: &[usize], drive: bool) -> Result<()> {
-        self.prefetch_with(gpu, layer, experts, drive, CHUNK, true)
+        self.prefetch_with(gpu, layer, experts, drive, CHUNK, true, true)
     }
 
-    /// A bulk prefill wave or warm-up, not decode/verify prediction.
+    /// A speculative bulk prefill guess (next layer's ahead experts), not decode/verify prediction.
     pub fn prefetch_bulk(&mut self, gpu: &mut Backend, layer: usize, experts: &[usize], drive: bool) -> Result<()> {
-        self.prefetch_with(gpu, layer, experts, drive, BULK_CHUNK, true)
+        self.prefetch_with(gpu, layer, experts, drive, BULK_CHUNK, true, true)
     }
 
-    /// (`guess`: a prefetch of the passes', counted; else a warm-up's placement)
-    fn prefetch_with(&mut self, gpu: &mut Backend, layer: usize, experts: &[usize], drive: bool, chunk: u64, guess: bool) -> Result<()> {
+    /// The known next wave of the layer currently streaming: non-urgent reads/uploads that are
+    /// guaranteed to be acquired next and must not be cancelled as speculative guesses.
+    pub fn prefetch_wave(&mut self, gpu: &mut Backend, layer: usize, experts: &[usize], drive: bool) -> Result<()> {
+        self.prefetch_with(gpu, layer, experts, drive, BULK_CHUNK, false, false)
+    }
+
+    /// (`guess`: a prefetch of the passes', counted; `speculative`: tracked for cancellation if unused)
+    fn prefetch_with(&mut self, gpu: &mut Backend, layer: usize, experts: &[usize], drive: bool, chunk: u64, guess: bool,
+                     speculative: bool) -> Result<()> {
         self.settled = false;
         let class = self.class_of.get(layer).copied().flatten().ok_or_else(|| format!("layer {layer} has no routed experts"))?;
         for &expert in experts {
@@ -923,10 +945,12 @@ impl DeviceExperts {
                     break;
                 }
                 let slot = self.fill(gpu, key, false, chunk)?;
-                self.slots[slot].speculative = true;
+                self.slots[slot].speculative = speculative;
                 self.slots[slot].fresh = false;
-                self.slots[slot].warmed = !guess;
-                self.speculative.entry(layer as u32).or_default().push(slot);
+                self.slots[slot].warmed = speculative && !guess;
+                if speculative {
+                    self.speculative.entry(layer as u32).or_default().push(slot);
+                }
                 self.counts.prefetched += u64::from(guess);
             }
         }
@@ -953,10 +977,17 @@ impl DeviceExperts {
         self.requested.clear();
         // A streamed expert's slot comes free for the prefill's next wave; the host tier holds
         // it, so the eviction writes nothing back (unless the host tier gave it up meanwhile).
+        // When a class still has plenty of empty VRAM slots beyond two streaming waves plus its
+        // reserve (e.g. cold start before warm-up completes or after lend_spare), keep the
+        // streamed expert resident instead of leaving VRAM empty and overflowing the host tier.
         for slot in released {
             if self.slots[slot].streamed {
                 self.slots[slot].streamed = false;
-                self.evict(gpu, slot)?;
+                let class = self.slots[slot].class;
+                let keep_free = self.classes[class].reserve + 64;
+                if self.classes[class].free.len() < keep_free {
+                    self.evict(gpu, slot)?;
+                }
             }
         }
         self.keep_free(gpu, mark)

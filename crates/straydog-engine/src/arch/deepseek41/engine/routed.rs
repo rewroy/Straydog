@@ -504,7 +504,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     shard.experts.request_bulk(&mut shard.gpu, layer, &experts(wave))?;
                 }
                 if let Some(next) = waves.get(index + 1) {
-                    shard.experts.prefetch_bulk(&mut shard.gpu, layer, &experts(next), true)?;
+                    shard.experts.prefetch_wave(&mut shard.gpu, layer, &experts(next), true)?;
                 } else if !ahead.is_empty() {
                     shard.experts.prefetch_bulk(&mut shard.gpu, layer + 1, &ahead, true)?;
                 }

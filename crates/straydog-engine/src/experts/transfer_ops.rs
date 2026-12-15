@@ -529,7 +529,7 @@ impl DeviceExperts {
                     }
                 }
                 Some(slot) => {
-                    let stream = if self.slots[slot].speculative { Stream::LaterUpload } else { Stream::Upload };
+                    let stream = if self.slots[slot].speculative || !self.slots[slot].held { Stream::LaterUpload } else { Stream::Upload };
                     if let Err(error) = self.upload(gpu, slot, host, stream) {
                         self.discard(host, Some(slot));
                         first_error.get_or_insert(error);

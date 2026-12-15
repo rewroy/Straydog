@@ -191,7 +191,7 @@ impl DeviceExperts {
                     }
                     let rank = self.warm_ranks.remove(&key).map(|rank| self.warm_used(rank));
                     if !self.classes[class].free.is_empty() {
-                        self.prefetch_with(gpu, layer, &[expert], true, chunk, false)?;
+                        self.prefetch_with(gpu, layer, &[expert], true, chunk, false, true)?;
                         if let (Some(used), Some(&slot)) = (rank, self.map.get(&key)) {
                             self.reorder(slot, used);
                         }
