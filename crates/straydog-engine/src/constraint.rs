@@ -917,12 +917,15 @@ pub struct Constraint {
     /// None: only the suppression holds the reply.
     alternatives: Vec<Alternative>,
     suppression: Option<Suppression>,
+    /// (token, tokens left): a token refused for the reply's next few tokens, as a reply that looped goes on
+    /// (crates/straydog/src/loop_guard.rs): the token its copies began with.
+    bans: Vec<(u32, u32)>,
 }
 
 impl Constraint {
     /// `thinking`: the reply starts as reasoning, held to nothing but going on until `</think>`.
     pub fn new(tokens: Arc<TokenBytes>, end: &[u32], thinking: bool, alternatives: Vec<Alternative>) -> Constraint {
-        Constraint { tokens, end: end.to_vec(), thinking: thinking.then(Vec::new), alternatives, suppression: None }
+        Constraint { tokens, end: end.to_vec(), thinking: thinking.then(Vec::new), alternatives, suppression: None, bans: Vec::new() }
     }
 
     /// Whether the reply, as it stands, takes drafts ([`Constraint::allowed_prefix`], [`Constraint::mask_rows`]): held by a
@@ -969,12 +972,31 @@ impl Constraint {
 
     /// Whether `token` may come next.
     pub fn allows(&self, token: u32) -> bool {
-        self.suppression.as_ref().is_none_or(|suppression| suppression.allows(token))
+        !self.banned(token)
+            && self.suppression.as_ref().is_none_or(|suppression| suppression.allows(token))
             && (self.alternatives.is_empty() || self.after(token).is_some())
+    }
+
+    /// `token` refused for the reply's next `tokens` tokens.
+    pub fn ban(&mut self, token: u32, tokens: u32) {
+        self.bans.push((token, tokens));
+    }
+
+    /// A reply held to nothing but `token` refused for its next `tokens` tokens.
+    pub fn banning(vocabulary: Arc<TokenBytes>, token: u32, tokens: u32) -> Constraint {
+        Constraint { tokens: vocabulary, end: Vec::new(), thinking: None, alternatives: Vec::new(), suppression: None, bans: vec![(token, tokens)] }
+    }
+
+    fn banned(&self, token: u32) -> bool {
+        self.bans.iter().any(|&(banned, left)| banned == token && left > 0)
     }
 
     /// Take `token` (one [`Constraint::allows`] accepted).
     pub fn advance(&mut self, token: u32) {
+        for (_, left) in &mut self.bans {
+            *left = left.saturating_sub(1);
+        }
+        self.bans.retain(|&(_, left)| left > 0);
         if let Some(suppression) = &mut self.suppression {
             suppression.advance(token);
         }
@@ -1016,13 +1038,18 @@ impl Constraint {
     /// probability 0 under its row, so the rule rejects it; the token is drawn from the row without it. The row after a draft
     /// with which the reply stops taking drafts, the last ([`Constraint::allowed_prefix`]), is left to [`Constraint::settle`].
     pub fn mask_rows(&self, rows: &mut [f32], vocabulary: usize, drafts: &[u32]) {
-        if self.suppression.is_none() && self.alternatives.is_empty() {
+        if self.suppression.is_none() && self.alternatives.is_empty() && self.bans.is_empty() {
             return;
         }
         let mut held = self.clone();
         for (index, row) in rows.chunks_exact_mut(vocabulary).enumerate() {
             if let Some(suppression) = &held.suppression {
                 suppression.mask(row);
+            }
+            for &(token, _) in &held.bans {
+                if let Some(logit) = row.get_mut(token as usize) {
+                    *logit = f32::NEG_INFINITY;
+                }
             }
             if let (false, Some(ends)) = (held.alternatives.is_empty(), held.open()) {
                 held.mask_open(row, ends);
@@ -1197,7 +1224,7 @@ impl Constraint {
                 let suppression = Some(Suppression::new(Arc::clone(&tokens)));
                 Ok(Some(match constraint {
                     Some(constraint) => Constraint { suppression, ..constraint },
-                    None => Constraint { tokens, end: Vec::new(), thinking: None, alternatives: Vec::new(), suppression },
+                    None => Constraint { tokens, end: Vec::new(), thinking: None, alternatives: Vec::new(), suppression, bans: Vec::new() },
                 }))
             }
             _ => Err(format!("a Straydog suppress must be {NOT_CP932_HAN}")),
@@ -1457,6 +1484,28 @@ mod tests {
         // A control token spells nothing a reply writes.
         let marked = Arc::new(TokenBytes::new(vec!["员".as_bytes().to_vec()], vec![true]));
         assert!(suppressing(&marked).allows(0));
+    }
+
+    #[test]
+    fn a_banned_token_is_refused_for_its_tokens_then_taken_again() {
+        let vocabulary = raw_tokens(&[b"<|end|>", b"here", "所".as_bytes()]);
+        let mut held = Constraint::banning(Arc::clone(&vocabulary), 1, 2);
+        assert!(!held.allows(1) && held.allows(2) && held.takes_drafts());
+        // Rows of two drafts and the token after them: refused in the first two, taken in the third.
+        let mut rows = vec![0.0, 5.0, 1.0, 0.0, 5.0, 1.0, 0.0, 5.0, 1.0];
+        held.mask_rows(&mut rows, 3, &[2, 2]);
+        assert_eq!((rows[1], rows[4], rows[7]), (f32::NEG_INFINITY, f32::NEG_INFINITY, 5.0));
+        held.advance(2);
+        assert!(!held.allows(1));
+        held.advance(2);
+        assert!(held.allows(1));
+        // With a suppression: both hold.
+        let both = raw_tokens(&[b"<|end|>", b"here", "员".as_bytes(), "所".as_bytes()]);
+        let mut held = suppressing(&both);
+        held.ban(1, 1);
+        assert!(!held.allows(1) && !held.allows(2) && held.allows(3));
+        held.advance(3);
+        assert!(held.allows(1) && !held.allows(2));
     }
 
     #[test]

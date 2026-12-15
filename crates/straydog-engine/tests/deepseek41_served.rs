@@ -2,7 +2,7 @@
 //! checkpoint as if nothing had come between, and a reply goes on past a void pass.
 //!
 //! cargo test -p straydog-engine --features hip --test deepseek41_served, with STRAYDOG_DS41 (the
-//! GSQ-RCO IQ2_XS bundle directory (STRAYDOG_DS41_QUANT=GSQ-RCO-IQ2_XXS for the IQ2_XXS one), its verity trees in .straydog there); under the GPU lock.
+//! pinned bundle directory (DeepSeek-V4.1-Flash-1214's UD-IQ1_M, or STRAYDOG_DS41_QUANT's), its verity trees in .straydog there); under the GPU lock.
 #![cfg(any(feature = "hip", feature = "cuda"))]
 
 mod common;
@@ -50,7 +50,7 @@ fn go(model: &mut Model, prompt: &[u32], max_new: usize) -> Outcome {
 /// first) in small steps between requests.
 #[test]
 fn a_switched_conversation_comes_back_from_its_checkpoint() {
-    let Some(root) = common::model_env("STRAYDOG_DS41", "the DeepSeek-V4.1 GSQ-RCO IQ2_XS bundle directory") else { return };
+    let Some(root) = common::model_env("STRAYDOG_DS41", "a pinned DeepSeek-V4.1 bundle directory (1214's UD-IQ1_M, or STRAYDOG_DS41_QUANT's)") else { return };
     let root = PathBuf::from(root);
     let settings = Settings {
         devices: vec![0, 1], split_mode: SplitMode::Experts, vram_bytes: vec![28 << 30; 2], context: 16384, batch: 2048,

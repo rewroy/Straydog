@@ -8,7 +8,7 @@
 //! every pass runs through the Engram layers, whose n-grams read the tokens kept.
 //!
 //! cargo test -p straydog-engine --features hip --test deepseek41_verify, with STRAYDOG_DEEPSEEK
-//! (the UD-IQ2_XXS directory); under the GPU lock. On one GPU and split across two.
+//! (a DeepSeek-V4.1-Flash bundle directory: 1214's UD-IQ1_M); under the GPU lock. On one GPU and split across two.
 #![cfg(any(feature = "hip", feature = "cuda"))]
 
 mod common;
@@ -54,7 +54,7 @@ fn best(logits: &[f32], not: Option<u32>) -> u32 {
 }
 
 fn take_back(devices: &[usize]) {
-    let Some(model) = common::model_env("STRAYDOG_DEEPSEEK", "the DeepSeek-V4.1-Flash UD-IQ2_XXS directory") else { return };
+    let Some(model) = common::model_env("STRAYDOG_DEEPSEEK", "a DeepSeek-V4.1-Flash bundle directory (1214's UD-IQ1_M)") else { return };
     let _gpus = GPUS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let files = Files::open(Path::new(&model)).unwrap();
     let hp = Hparams::from_model(&files.header, &files).unwrap();

@@ -17,8 +17,14 @@ pub const VERITY: &str = include_str!("asset_verity.json");
 pub const MODEL: &str = "Qwen3.8-Flash-Next";
 /// Qwen4-35B-A3B: Qwen3.8-Flash-Next's architecture at a smaller size ([`crate::shape`]).
 pub const QWEN4: &str = "Qwen4-35B-A3B";
-/// The model of the bundles read on demand.
+/// DeepSeek-V4.1-Flash-1017: pinned for the installations that have it, set up no more ([`RETIRED`]).
 pub const DEEPSEEK: &str = "DeepSeek-V4.1-Flash-1017";
+/// DeepSeek-V4.1-Flash-1214: the DeepSeek-V4.1 that setup offers, on the same `deepseek41` architecture.
+pub const DEEPSEEK_1214: &str = "DeepSeek-V4.1-Flash-1214";
+/// Models whose bundles stay pinned, so that an installation that has one starts checked as before (its DSpark drafter and
+/// vision encoder too), but that setup no longer offers or recommends, nor sets up unless the model is named: a later release
+/// replaced them, and they are tested and measured no more.
+pub const RETIRED: [&str; 1] = [DEEPSEEK];
 /// Inkling-2-Mini, read on demand from its one GGUF (crate::arch::inkling2).
 pub const INKLING: &str = "Inkling-2-Mini";
 /// The bundles' providers: who quantized the model.
@@ -26,7 +32,7 @@ pub const ISTA: &str = "ISTA-DASLab";
 pub const UNSLOTH: &str = "Unsloth";
 
 /// Every pinned bundle: Qwen3.8's, DeepSeek-V4.1's, Qwen4's, then Inkling-2-Mini's.
-pub const BUNDLES: [Id; 15] = [
+pub const BUNDLES: [Id; 17] = [
     Id { model: MODEL, provider: ISTA, quant: "Q2_0" },
     Id { model: MODEL, provider: ISTA, quant: "IQ2_XS" },
     Id { model: MODEL, provider: ISTA, quant: "IQ3_XXS" },
@@ -35,6 +41,8 @@ pub const BUNDLES: [Id; 15] = [
     Id { model: MODEL, provider: UNSLOTH, quant: "UD-IQ1_S" },
     Id { model: MODEL, provider: UNSLOTH, quant: "UD-IQ2_XS" },
     Id { model: MODEL, provider: UNSLOTH, quant: "UD-IQ3_XXS" },
+    Id { model: DEEPSEEK_1214, provider: UNSLOTH, quant: "UD-IQ1_M" },
+    Id { model: DEEPSEEK_1214, provider: UNSLOTH, quant: "UD-IQ2_XXS" },
     Id { model: DEEPSEEK, provider: UNSLOTH, quant: "UD-IQ2_XXS" },
     Id { model: DEEPSEEK, provider: ISTA, quant: "IQ2_XS" },
     Id { model: DEEPSEEK, provider: ISTA, quant: "IQ2_XXS" },
@@ -147,7 +155,10 @@ pub fn register_local(root: &std::path::Path) -> Result<Id, String> {
     // (Qwen's shape by its declared sizes; DeepSeek-V4.1's hyperparameters are read again when the model is placed, where a bundle that keeps
     // Engram's in tensors gives them)
     let shape = if deepseek || inkling { None } else { Some(crate::shape::Shape::of(&first)?) };
-    let model = if inkling { INKLING } else { shape.map_or(DEEPSEEK, |shape| shape.model) };
+    let is_1214 = deepseek
+        && (first.metadata.get("general.version").and_then(|value| value.text()) == Some("1214")
+            || first.metadata.get("general.name").and_then(|value| value.text()).is_some_and(|name| name.contains("1214")));
+    let model = if inkling { INKLING } else if is_1214 { DEEPSEEK_1214 } else { shape.map_or(DEEPSEEK, |shape| shape.model) };
     // A DeepSeek-V4.1 bundle's Engram files beside it, read on demand as its shards are.
     let sidecars: Vec<Sidecar> = if deepseek {
         headers.iter().filter(|(asset, header)| header.architecture == ENGRAM_ARCHITECTURE
@@ -237,6 +248,11 @@ const FORMER_QUANTS: [(&str, Id); 2] = [
 ];
 const FORMER_MODELS: [(&str, &str); 1] = [("DeepSeek-V4.1-Flash", DEEPSEEK)];
 
+/// Whether `quant` is a name an earlier release gave a bundle ([`FORMER_QUANTS`]): it names its bundle's model too.
+pub fn is_former_quant(quant: &str) -> bool {
+    FORMER_QUANTS.iter().any(|(former, _)| *former == quant)
+}
+
 /// A model with pinned bundles: who made it and the license its weights are under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Model {
@@ -246,9 +262,11 @@ pub struct Model {
     pub license_url: &'static str,
 }
 
-pub const MODELS: [Model; 4] = [
+pub const MODELS: [Model; 5] = [
     Model { name: MODEL, creator: "Qwen", license: "Qwen Community License 1.0",
             license_url: "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE" },
+    Model { name: DEEPSEEK_1214, creator: "DeepSeek", license: "MIT",
+            license_url: "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214" },
     Model { name: DEEPSEEK, creator: "DeepSeek", license: "MIT",
             license_url: "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017" },
     Model { name: QWEN4, creator: "Qwen", license: "Apache-2.0",
@@ -300,7 +318,7 @@ impl Id {
 
     /// Whether its shards are read on demand (DeepSeek-V4.1's) rather than loaded whole (Qwen3.8's).
     pub fn is_on_demand(self) -> bool {
-        self.model == DEEPSEEK || self.model == INKLING
+        self.model == DEEPSEEK || self.model == DEEPSEEK_1214 || self.model == INKLING
     }
 
     /// Whether no release pins it ([`LOCAL`]): its files are read as they are.
@@ -732,7 +750,10 @@ pub struct VisionSource {
     pub tensors: Vec<SourceTensor>,
 }
 
-const VISION_MANIFEST: &str = include_str!("assets_deepseek41_vision.json");
+const VISION_MANIFESTS: &[&str] = &[
+    include_str!("assets_deepseek41_1214_vision.json"),
+    include_str!("assets_deepseek41_vision.json"),
+];
 
 /// The vision encoder pinned for an on-demand bundle's model, if it has one.
 pub fn vision_source(id: Id) -> Result<Option<VisionSource>, String> {
@@ -740,33 +761,36 @@ pub fn vision_source(id: Id) -> Result<Option<VisionSource>, String> {
         return Ok(None);
     }
     let pins = on_demand(id)?;
-    let manifest: Value = serde_json::from_str(VISION_MANIFEST).map_err(|exc| exc.to_string())?;
-    if manifest["architecture"] != pins.architecture.as_str() {
-        return Ok(None);
+    for raw in VISION_MANIFESTS {
+        let manifest: Value = serde_json::from_str(raw).map_err(|exc| exc.to_string())?;
+        if manifest["model"] != pins.model.as_str() || manifest["architecture"] != pins.architecture.as_str() {
+            continue;
+        }
+        let vision = &manifest["vision"];
+        if manifest["schema"] != 1 || vision["kind"] != "vision" {
+            return Err("unsupported Straydog vision manifest".into());
+        }
+        let incomplete = "manifest vision source incomplete";
+        let text = |value: &Value| value.as_str().map(str::to_string).ok_or(incomplete);
+        let mut tensors = Vec::new();
+        for (name, pin) in vision["source_tensors"].as_object().ok_or(incomplete)? {
+            tensors.push(SourceTensor {
+                name: name.clone(),
+                shard: text(&pin["shard"])?,
+                bytes: pin["bytes"].as_u64().ok_or(incomplete)?,
+                sha256: text(&pin["sha256"])?,
+            });
+        }
+        tensors.sort_by(|a, b| a.name.cmp(&b.name));
+        return Ok(Some(VisionSource {
+            asset: asset(vision)?,
+            verity: verity_of(vision)?,
+            repository: text(&vision["repository"])?,
+            revision: text(&vision["revision"])?,
+            tensors,
+        }));
     }
-    let vision = &manifest["vision"];
-    if manifest["schema"] != 1 || vision["kind"] != "vision" {
-        return Err("unsupported Straydog vision manifest".into());
-    }
-    let incomplete = "manifest vision source incomplete";
-    let text = |value: &Value| value.as_str().map(str::to_string).ok_or(incomplete);
-    let mut tensors = Vec::new();
-    for (name, pin) in vision["source_tensors"].as_object().ok_or(incomplete)? {
-        tensors.push(SourceTensor {
-            name: name.clone(),
-            shard: text(&pin["shard"])?,
-            bytes: pin["bytes"].as_u64().ok_or(incomplete)?,
-            sha256: text(&pin["sha256"])?,
-        });
-    }
-    tensors.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(Some(VisionSource {
-        asset: asset(vision)?,
-        verity: verity_of(vision)?,
-        repository: text(&vision["repository"])?,
-        revision: text(&vision["revision"])?,
-        tensors,
-    }))
+    Ok(None)
 }
 
 /// The GGUF `general.architecture` of DeepSeek-V4.1's DSpark drafter file.
@@ -791,6 +815,7 @@ pub struct DsparkSource {
 }
 
 const DSPARK_MANIFESTS: &[&str] = &[
+    include_str!("assets_deepseek41_1214_dspark.json"),
     include_str!("assets_deepseek41_dspark.json"),
     include_str!("assets_inkling2_dspark.json"),
 ];
@@ -815,7 +840,7 @@ pub fn dspark_source(id: Id) -> Result<Option<DsparkSource>, String> {
     for raw in DSPARK_MANIFESTS {
         let manifest: Value = serde_json::from_str(raw).map_err(|exc| exc.to_string())?;
         // (the model's drafter, whatever the bundle's provider and quantization: it only proposes, and every draft is verified)
-        if manifest["architecture"] != pins.architecture.as_str() {
+        if manifest["model"] != pins.model.as_str() || manifest["architecture"] != pins.architecture.as_str() {
             continue;
         }
         let dspark = &manifest["dspark"];
@@ -1069,6 +1094,7 @@ pub fn qwen_vision_in(root: &std::path::Path, model: &str) -> Option<std::path::
 /// (Unsloth's).
 fn on_demand_manifest_text(model: &str, provider: &str) -> Option<&'static str> {
     match (model, provider) {
+        (DEEPSEEK_1214, UNSLOTH) => Some(include_str!("assets_deepseek41_1214.json")),
         (DEEPSEEK, UNSLOTH) => Some(include_str!("assets_deepseek41.json")),
         (DEEPSEEK, ISTA) => Some(include_str!("assets_deepseek41_gsq.json")),
         (INKLING, UNSLOTH) => Some(include_str!("assets_inkling2.json")),
@@ -1486,7 +1512,7 @@ mod tests {
     #[test]
     fn a_bundles_context_limit_is_its_models() {
         for id in bundles() {
-            let expected = if id.model == DEEPSEEK || id.model == INKLING { 1_048_576 } else { 262_144 };
+            let expected = if id.model == DEEPSEEK || id.model == DEEPSEEK_1214 || id.model == INKLING { 1_048_576 } else { 262_144 };
             assert_eq!(context_limit(id).unwrap(), expected, "{id}");
         }
         assert_eq!((context_limit(ds("IQ2_XS")).unwrap(), context_limit(qw("IQ3_S")).unwrap()), (1 << 20, 1 << 18));
@@ -1518,19 +1544,22 @@ mod tests {
         let unsloth_qwen = Id { model: MODEL, provider: UNSLOTH, quant: "UD-IQ1_M" };
         assert_eq!(Id::find(Some("qwen3.8-flash-next"), Some("unsloth"), "UD-IQ1_M"), Ok(unsloth_qwen));
         assert_eq!(Id::find(Some("Qwen3.8-Flash-Next"), None, "UD-IQ1_M"), Ok(unsloth_qwen));
+        assert_eq!(Id::find(Some("DeepSeek-V4.1-Flash-1214"), None, "UD-IQ1_M").map(|id| id.provider), Ok(UNSLOTH));
         assert_eq!(Id::find(Some("DeepSeek-V4.1-Flash-1017"), None, "UD-IQ1_M").map(|id| id.provider), Ok(UNSLOTH));
-        // IQ2_XS: ISTA-DASLab's, of both models; UD-IQ1_M: Unsloth's, of both
+        // IQ2_XS: ISTA-DASLab's, of both models; UD-IQ1_M: Unsloth's, of Qwen3.8 and DeepSeek-V4.1
         for (quant, provider) in [("IQ2_XS", Some("ISTA-DASLab")), ("UD-IQ1_M", None), ("UD-IQ1_M", Some("Unsloth"))] {
             let both = Id::find(None, provider, quant).unwrap_err();
             assert!(both.contains("Qwen3.8-Flash-Next") && both.contains("DeepSeek-V4.1-Flash-1017") && both.contains("give the model"), "{both}");
         }
-        assert_eq!(Id::find(None, None, "UD-IQ2_XXS"), Ok(Id { model: DEEPSEEK, provider: UNSLOTH, quant: "UD-IQ2_XXS" }));
+        // (UD-IQ2_XXS: Unsloth's, of both DeepSeek-V4.1 releases)
+        assert!(Id::find(None, None, "UD-IQ2_XXS").unwrap_err().contains("give the model"));
+        assert_eq!(Id::find(Some(DEEPSEEK_1214), None, "UD-IQ2_XXS"), Ok(Id { model: DEEPSEEK_1214, provider: UNSLOTH, quant: "UD-IQ2_XXS" }));
         assert!(Id::find(Some("Qwen3.8-Flash-Next"), Some("ISTA-DASLab"), "UD-IQ1_M").unwrap_err().contains("unknown bundle UD-IQ1_M"));
         assert!(Id::find(Some("Qwen3.6-35B-A3B"), None, "Q4_K_M").unwrap_err().contains("unknown model"));
         // 0.1.3's names: the GSQ-RCO files' quantizations, the model without its release
         assert_eq!(Id::find(None, None, "GSQ-RCO-IQ2_XXS"), Ok(Id { model: DEEPSEEK, provider: ISTA, quant: "IQ2_XXS" }));
         assert_eq!(Id::find(Some("DeepSeek-V4.1-Flash"), None, "UD-IQ1_M"), Id::find(Some(DEEPSEEK), None, "UD-IQ1_M"));
-        assert_eq!(models(), [MODEL, DEEPSEEK, QWEN4, INKLING]);
+        assert_eq!(models(), [MODEL, DEEPSEEK_1214, DEEPSEEK, QWEN4, INKLING]);
         assert!(models().iter().all(|name| model(name).is_some()));
         assert_eq!(unsloth_qwen.to_string(), "Qwen3.8-Flash-Next / Unsloth / UD-IQ1_M");
         // a bundle's three labels name it alone
@@ -1663,5 +1692,23 @@ mod tests {
         }
         let pins = source.pins();
         assert_eq!((pins.architecture.as_str(), pins.shards.len(), pins.verity.len(), pins.sidecars.len()), ("dflash", 1, 1, 0));
+    }
+
+    /// DeepSeek-V4.1-Flash-1214 has its own DSpark drafter and vision encoder manifests, distinct from 1017's.
+    #[test]
+    fn deepseek_1214_uses_its_own_dspark_and_vision_manifests() {
+        let id_1214 = Id { model: DEEPSEEK_1214, provider: UNSLOTH, quant: "UD-IQ1_M" };
+        let id_1017 = ds("UD-IQ1_M");
+        let dspark_1214 = dspark_source(id_1214).unwrap().expect("1214 DSpark");
+        let dspark_1017 = dspark_source(id_1017).unwrap().expect("1017 DSpark");
+        assert_eq!(dspark_1214.asset.name, "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf");
+        assert_eq!(dspark_1214.repository, "unsloth/DeepSeek-V4.1-Flash-1214-GGUF");
+        assert_ne!(dspark_1214.asset.sha256, dspark_1017.asset.sha256);
+        let vision_1214 = vision_source(id_1214).unwrap().expect("1214 vision");
+        let vision_1017 = vision_source(id_1017).unwrap().expect("1017 vision");
+        assert_eq!(vision_1214.asset.name, "DeepSeek-V4.1-Flash-1214-Vision-BF16.gguf");
+        assert_eq!(vision_1214.repository, "deepseek-ai/DeepSeek-V4.1-Flash-1214");
+        assert_eq!(vision_1214.tensors.len(), 306);
+        assert_ne!(vision_1214.asset.sha256, vision_1017.asset.sha256);
     }
 }

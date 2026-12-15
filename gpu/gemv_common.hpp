@@ -87,6 +87,7 @@ template<> struct GemvFormat<30> {
 #if defined(__HIPCC__)
 typedef uint32_t gemv_word4 __attribute__((ext_vector_type(4)));
 typedef gemv_word4 gemv_word4_u __attribute__((aligned(2)));
+typedef gemv_word4 gemv_word4_b __attribute__((aligned(1)));
 #endif
 
 // Q2_0: one 18-byte block of 64 values; blocks are only two-byte aligned.
@@ -373,18 +374,28 @@ template<> struct GemvFormat<8> {
     __device__ static void dots(const uint8_t* row, size_t unit, const float* x, uint32_t stride, float (&r)[V]) {
         const uint8_t* block = row + unit * 34;
         const float d = gemv_half(*reinterpret_cast<const uint16_t*>(block));
+#if defined(__HIPCC__)
+        const gemv_word4 q0 = *reinterpret_cast<const gemv_word4_u*>(block + 2);
+        const gemv_word4 q1 = *reinterpret_cast<const gemv_word4_u*>(block + 18);
+        const uint32_t qwords[8] = {q0[0], q0[1], q0[2], q0[3], q1[0], q1[1], q1[2], q1[3]};
+#else
         const uintptr_t address = reinterpret_cast<uintptr_t>(block + 2);
         const uint32_t* base = reinterpret_cast<const uint32_t*>(address & ~uintptr_t(3));
         const bool odd = (address & 2) != 0;
         uint32_t words[9];
         #pragma unroll
         for (int i = 0; i < 9; ++i) words[i] = base[i];
+#endif
         float a[V], s[V];
         #pragma unroll
         for (int v = 0; v < V; ++v) { a[v] = 0; s[v] = 0; }
         #pragma unroll
         for (int m = 0; m < 8; ++m) {
+#if defined(__HIPCC__)
+            const uint32_t q = qwords[m] ^ 0x80808080u;
+#else
             const uint32_t q = (odd ? gemv_realign(words[m], words[m + 1], 2) : words[m]) ^ 0x80808080u;
+#endif
             #pragma unroll
             for (int v = 0; v < V; ++v) {
                 const float4 xv = gemv_load4(x + v * stride + unit * 32 + 4 * m);
@@ -777,24 +788,42 @@ __device__ __forceinline__ uint32_t gemv_fp4(uint32_t nibbles) {
     const uint32_t mask = ((nibbles >> 3) & 0x01010101u) * 0xFFu;
     return (low & ~mask) | (high & mask);
 }
+// MXFP4 doubled E2M1 values as signed INT8 ({0, +-1, +-2, +-3, +-4, +-6, +-8, +-12}) for INT8 dot4.
+__device__ __forceinline__ uint32_t gemv_fp4_signed(uint32_t nibbles) {
+    const uint32_t select = nibbles & 0x07070707u;
+    const uint32_t low = gemv_perm(0x0C080604u, 0x03020100u, select);
+    const uint32_t high = gemv_perm(0xF4F8FAFCu, 0xFDFEFF00u, select);
+    const uint32_t mask = ((nibbles >> 3) & 0x01010101u) * 0xFFu;
+    return (low & ~mask) | (high & mask);
+}
 // A 17-byte block starts at any byte: its codes are read as four realigned words.
 template<> struct GemvFormat<39> {
     static constexpr size_t elements = 32, alignment = 1;
     template<int V>
     __device__ static void dots(const uint8_t* row, size_t unit, const float* x, uint32_t stride, float (&r)[V]) {
         const uint8_t* block = row + unit * 17;
+        const uint32_t e = block[0];
+#if defined(__HIPCC__)
+        const gemv_word4 qv = *reinterpret_cast<const gemv_word4_b*>(block + 1);
+        const uint32_t qwords[4] = {qv[0], qv[1], qv[2], qv[3]};
+#else
         const uintptr_t address = reinterpret_cast<uintptr_t>(block + 1);
         const uint32_t* base = reinterpret_cast<const uint32_t*>(address & ~uintptr_t(3));
-        const uint32_t shift = uint32_t(address & 3), e = block[0];
+        const uint32_t shift = uint32_t(address & 3);
         uint32_t words[5];
         #pragma unroll
         for (int i = 0; i < 5; ++i) words[i] = base[i];
+#endif
         float a[V], s[V];
         #pragma unroll
         for (int v = 0; v < V; ++v) { a[v] = 0; s[v] = 0; }
         #pragma unroll
         for (int m = 0; m < 4; ++m) {
+#if defined(__HIPCC__)
+            const uint32_t codes = qwords[m];
+#else
             const uint32_t codes = gemv_realign(words[m], words[m + 1], shift);
+#endif
             const uint32_t low = gemv_fp4(codes & 0x0F0F0F0Fu), high = gemv_fp4((codes >> 4) & 0x0F0F0F0Fu);
             #pragma unroll
             for (int v = 0; v < V; ++v) {
@@ -818,6 +847,9 @@ constexpr size_t gemv_fixed_items = 24;
 // input + v*input_stride and writes output + v*output_stride. Each vector's sum is
 // formed exactly as in the one-vector kernel, so results are bitwise identical.
 constexpr int gemv_max_vectors = 4;
+// A verify pass's most rows: a linear op of up to this many takes gemv() (past gemv_max_vectors its wide kernels, else launches of
+// at most four), each vector the bits of one alone, where more go to a GEMM.
+constexpr int gemv_verify_vectors = 6;
 // The widest input a Qwen output projection's cached-input kernels hold in LDS (gemv_decode_shared: Qwen3.8's 6144 columns).
 constexpr size_t gemv_shared_cols = 6144;
 // A verification's rows past four (gemv()): the rows' sums do not depend on what shares their launch.
@@ -1398,10 +1430,13 @@ __host__ __device__ constexpr size_t gemv_q8_group_word_of(int kind, size_t grou
 }
 template<int kind>
 __host__ __device__ constexpr size_t gemv_q8_group_word(size_t group) { return gemv_q8_group_word_of(kind, group); }
+__host__ __device__ constexpr bool gemv_q8_needs_sum(int kind) { return kind == 12 || kind == 13; }
 __host__ __device__ constexpr size_t gemv_q8_value_words(size_t cols, int kind) {
     return cols / 4 + cols / (32 * gemv_q8_unit_groups(kind)) * gemv_q8_pad(kind);
 }
-__host__ __device__ constexpr size_t gemv_q8_vector_words(size_t cols, int kind) { return gemv_q8_value_words(cols, kind) + cols / 32 * 2; }
+__host__ __device__ constexpr size_t gemv_q8_vector_words(size_t cols, int kind) {
+    return gemv_q8_value_words(cols, kind) + cols / 32 * (gemv_q8_needs_sum(kind) ? 2 : 1);
+}
 template<int kind, int V>
 __device__ __forceinline__ GemvQ8Input gemv_q8_stage_list(const FixedGemv& list, const float* input) {
     extern __shared__ __align__(16) uint32_t gemv_lds[];
@@ -1415,7 +1450,7 @@ __device__ __forceinline__ GemvQ8Input gemv_q8_stage_list(const FixedGemv& list,
         const size_t v = at / groups, group = at % groups;
         float* scales = xd + v * stride;
         gemv_q8_group(input + first.input_offset + v * list.input_stride + group * 32, gemv_lds + v * stride + gemv_q8_group_word<kind>(group),
-                      scales + group, scales + groups + group);
+                      scales + group, gemv_q8_needs_sum(kind) ? scales + groups + group : nullptr);
     }
 #else
     // (CUDA: a vector's groups on the first threads, the vectors one after another. Shared out over the block as on RDNA4, its launches
@@ -1426,11 +1461,12 @@ __device__ __forceinline__ GemvQ8Input gemv_q8_stage_list(const FixedGemv& list,
         float* scales = xd + v * stride;
         const float* from = input + first.input_offset + v * list.input_stride;
         for (size_t group = threadIdx.x; group < groups; group += blockDim.x)
-            gemv_q8_group(from + group * 32, values + gemv_q8_group_word<kind>(group), scales + group, scales + groups + group);
+            gemv_q8_group(from + group * 32, values + gemv_q8_group_word<kind>(group), scales + group,
+                          gemv_q8_needs_sum(kind) ? scales + groups + group : nullptr);
     }
 #endif
     __syncthreads();
-    return {gemv_lds, xd, xd + groups, stride};
+    return {gemv_lds, xd, gemv_q8_needs_sum(kind) ? xd + groups : nullptr, stride};
 }
 __device__ __forceinline__ const GemvItem& gemv_q8_item(const FixedGemv& list, size_t wave) {
     unsigned selected = 0;

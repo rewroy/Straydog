@@ -87,16 +87,19 @@ pub fn model_env(name: &str, what: &str) -> Option<std::ffi::OsString> {
     value
 }
 
-/// The quantization of the DeepSeek-V4.1 GSQ-RCO bundle in STRAYDOG_DS41: STRAYDOG_DS41_QUANT, else
-/// IQ2_XS (GSQ-RCO-IQ2_XXS for the six-shard bundle).
+/// The quantization of the pinned DeepSeek-V4.1 bundle in STRAYDOG_DS41: STRAYDOG_DS41_QUANT, else UD-IQ1_M
+/// (DeepSeek-V4.1-Flash-1214's, the one setup offers; GSQ-RCO-IQ2_XS names DeepSeek-V4.1-Flash-1017's, which
+/// installations keep).
 #[allow(dead_code)]
 pub fn deepseek41_quantization() -> String {
-    std::env::var("STRAYDOG_DS41_QUANT").unwrap_or_else(|_| "IQ2_XS".into())
+    std::env::var("STRAYDOG_DS41_QUANT").unwrap_or_else(|_| "UD-IQ1_M".into())
 }
 
-/// The DeepSeek-V4.1 bundle of [`deepseek41_quantization`].
+/// The DeepSeek-V4.1 bundle of [`deepseek41_quantization`]: DeepSeek-V4.1-Flash-1214's where it has one, else
+/// DeepSeek-V4.1-Flash-1017's.
 #[allow(dead_code)]
 pub fn deepseek41_bundle() -> straydog_engine::bundle::Id {
-    let bundle = straydog_engine::bundle::Id::find(Some(straydog_engine::bundle::DEEPSEEK), None, &deepseek41_quantization());
-    bundle.expect("a pinned DeepSeek-V4.1 bundle")
+    use straydog_engine::bundle::{Id, DEEPSEEK, DEEPSEEK_1214};
+    let quant = deepseek41_quantization();
+    Id::find(Some(DEEPSEEK_1214), None, &quant).or_else(|_| Id::find(Some(DEEPSEEK), None, &quant)).expect("a pinned DeepSeek-V4.1 bundle")
 }

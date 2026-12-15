@@ -1040,7 +1040,7 @@ with the policy's skill and pass costs then.
 ### 7.5 Images
 
 The official checkpoint's vision tower and its other image tensors make an optional file beside
-the bundle, `DeepSeek-V4.1-Flash-1017-Vision-BF16.gguf`:
+the bundle (`DeepSeek-V4.1-Flash-1214-Vision-BF16.gguf` or `DeepSeek-V4.1-Flash-1017-Vision-BF16.gguf`):
 - the tower: 32 blocks of 1024, 16 heads, 2D rope, 14-pixel patches;
 - the aligner: each 3×3 of patches to one row of 5120;
 - the image span's START, NEWLINE and END rows.

@@ -1,0 +1,1546 @@
+{
+  "schema": 1,
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "architecture": "deepseek41",
+  "vision": {
+    "kind": "vision",
+    "name": "DeepSeek-V4.1-Flash-1214-Vision-BF16.gguf",
+    "bytes": 970618336,
+    "sha256": "9b7d54ec2e9bfbdb5d7831d9de85a7a59cb9b40547a54fcbee71f655b4e78b13",
+    "verity": "9a58d3bf20195c0011b3ffcf1f67ab47895477b65bc0cdc827be646980d69650",
+    "repository": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    "revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+    "source_tensors": {
+      "aligner.w1.bias": {
+        "bytes": 10240,
+        "sha256": "b82c62336c4497f75017fe49a775bce0adbadfb152de4758f948ca5d836d44ab",
+        "shard": "model-00001-of-00048.safetensors"
+      },
+      "aligner.w1.weight": {
+        "bytes": 94371840,
+        "sha256": "90965a3cff176fcbc6e3dc6d759536c561b8360ee3180782733702a2ed9f0ae2",
+        "shard": "model-00001-of-00048.safetensors"
+      },
+      "aligner.w2.bias": {
+        "bytes": 10240,
+        "sha256": "254f5400425c5a4063ee63f7d9b2d4c719f619790d9223b6e989ce29c0d6831f",
+        "shard": "model-00001-of-00048.safetensors"
+      },
+      "aligner.w2.weight": {
+        "bytes": 52428800,
+        "sha256": "028317cd346df1a40d02411df6f962372932ad1c91c1558676cb7bdae2007371",
+        "shard": "model-00001-of-00048.safetensors"
+      },
+      "image_end": {
+        "bytes": 10240,
+        "sha256": "a10589cb178cef20dd0155f318a05a72efe1264203c952bf1616780f5f3cb1cb",
+        "shard": "model-00002-of-00048.safetensors"
+      },
+      "image_newline": {
+        "bytes": 10240,
+        "sha256": "fe43838dfa80164e7a411ecb30f48b3eff1597acf313c2fbb106ca6844dab052",
+        "shard": "model-00002-of-00048.safetensors"
+      },
+      "image_start": {
+        "bytes": 10240,
+        "sha256": "9034296c2c90d32eb64fdbf4d3c65617a538d38102027db9dafd65fa591b2a0b",
+        "shard": "model-00002-of-00048.safetensors"
+      },
+      "layers.0.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "e02ebee0d9bdbce5f0d558478920684e3e9892e6be7c1e012528f6c6e0109e99",
+        "shard": "model-00003-of-00048.safetensors"
+      },
+      "layers.1.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "510a1a559face6af07e0e55b962258089a3c43f1b25068a80b0368506c99eb3e",
+        "shard": "model-00004-of-00048.safetensors"
+      },
+      "layers.10.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "82883cab5c3267d68072f22897be004f647be4862e9f0b4ddf10d85f61c08ac0",
+        "shard": "model-00013-of-00048.safetensors"
+      },
+      "layers.11.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "68ffcb41be933aefba93f00d73dd666a8d888afaec024d2c535d7fe7c0126226",
+        "shard": "model-00014-of-00048.safetensors"
+      },
+      "layers.12.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "085b93ce04676d3f6ef2f5614b77bf91ec41e60afd42331fded429c2c7440692",
+        "shard": "model-00015-of-00048.safetensors"
+      },
+      "layers.13.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "93cda4f6092485616242e0f929d296650fd5c99aa56938a2a0821b9f45aab7b0",
+        "shard": "model-00016-of-00048.safetensors"
+      },
+      "layers.14.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "60bdc007242516968079a8396cb95d42981442c17d9f4572aae7f7d915271125",
+        "shard": "model-00017-of-00048.safetensors"
+      },
+      "layers.15.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "7b32c812b4738beb66bd7ea4bb88b9c78daf567fe69f9919aa87d77c82f216f5",
+        "shard": "model-00018-of-00048.safetensors"
+      },
+      "layers.16.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "047162849a5fca18354362feb899c747f887983a9d255fa3d24abdc75c9cca4e",
+        "shard": "model-00019-of-00048.safetensors"
+      },
+      "layers.17.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "7fccf9d6b8962783061a956d5ac873e9d2d8d810c6e08dd1250628eada7a1598",
+        "shard": "model-00020-of-00048.safetensors"
+      },
+      "layers.18.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "12a25e1cef09c410c381715fd2921a9118d74e5c4191861c32a66bde9a1bdaab",
+        "shard": "model-00021-of-00048.safetensors"
+      },
+      "layers.19.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "e095344881ac2328f558bf58351f379c307ba4c2de6581c39551b7f910710e80",
+        "shard": "model-00022-of-00048.safetensors"
+      },
+      "layers.2.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "c25988ebfa2a2561d8c6e2243cacc0f00b94ee68a9037ef5d1710f85f215380a",
+        "shard": "model-00005-of-00048.safetensors"
+      },
+      "layers.20.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "e5253eb4019d81339acdd0a4632cd08fb39ffd64578b385b0f2d541fba0622f8",
+        "shard": "model-00023-of-00048.safetensors"
+      },
+      "layers.21.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "a1783f36fcd0d945b5c5a7d16770a6a04acbcf85508665031f7fc1c78e9c7833",
+        "shard": "model-00024-of-00048.safetensors"
+      },
+      "layers.22.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "2ac7e2d8ec48094804ab78048500b848b1803be4c3a20881861d40bba01a3de4",
+        "shard": "model-00025-of-00048.safetensors"
+      },
+      "layers.23.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "e0dfb9a39362e741253667d630b3ce0f9e6f7e446e0e3c413cbd4269b8c1d935",
+        "shard": "model-00026-of-00048.safetensors"
+      },
+      "layers.24.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "3c13705480ee15e3dc6d03a24ed0e31da1ac6fd8705e01ba4f3ae858c89495a3",
+        "shard": "model-00027-of-00048.safetensors"
+      },
+      "layers.25.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "64ee014e852e32f673ff8e7978ad3d92f6f74e98b4777c7224b7faa473a28e79",
+        "shard": "model-00028-of-00048.safetensors"
+      },
+      "layers.26.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "b6c1555496f064752600ae44cee3f084912b58fe06a6433e615fb81ee809d6b6",
+        "shard": "model-00029-of-00048.safetensors"
+      },
+      "layers.27.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "0e275b150ba452ff0f4aea086c0648e07324e308eea3198d375975d08d025dd4",
+        "shard": "model-00030-of-00048.safetensors"
+      },
+      "layers.28.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "18ab09580c75a39692764c0fcec51592eca530179602827b5eb76ceb80ddede5",
+        "shard": "model-00031-of-00048.safetensors"
+      },
+      "layers.29.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "b7ef0067603e98c98a25e2dbbd6bd9da818ff9961f6de4cfce01da7a4d68d85f",
+        "shard": "model-00032-of-00048.safetensors"
+      },
+      "layers.3.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "774a3c9c9f7abd96232f34413e7ceaa32e6b680fbd0d337addc51cc83eb302bd",
+        "shard": "model-00006-of-00048.safetensors"
+      },
+      "layers.30.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "645a05f825faec5ef61a1185f8481221db68c88e5fc676d32d7a6e67d4a83736",
+        "shard": "model-00033-of-00048.safetensors"
+      },
+      "layers.31.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "5f96c4373bd6c85f47384a98d7c87285ff5b8656c78b81f36fbff8f6eb25eb57",
+        "shard": "model-00034-of-00048.safetensors"
+      },
+      "layers.32.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "8f44e539c105bd63dcef1c5c535e828aad9f57b29212e04ec59ebc3c8010aee1",
+        "shard": "model-00035-of-00048.safetensors"
+      },
+      "layers.33.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "ed0dccca1029906d90e5c42333a298acca40588a872a580dd5aa45a9f10a1fdf",
+        "shard": "model-00036-of-00048.safetensors"
+      },
+      "layers.34.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "ed6f9cbcec0ad97baa3d456b57e1b6dfbba1a78e03e5edf6ebc0f86a4edb2b32",
+        "shard": "model-00037-of-00048.safetensors"
+      },
+      "layers.35.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "7c56fcef203801a9d7a410a15a73665bb880e1cb93789ecdbc6ec5a360fa4b48",
+        "shard": "model-00038-of-00048.safetensors"
+      },
+      "layers.36.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "0d291071ccd0ff02ecd8777400fb03a4e772aa3bc2c4c03a2cba0e022bf51b1b",
+        "shard": "model-00039-of-00048.safetensors"
+      },
+      "layers.37.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "c54fd9b532c142e99ac8fc0390f6055a24ed3c67d525dff0b0e7cfa28f50cc95",
+        "shard": "model-00040-of-00048.safetensors"
+      },
+      "layers.38.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "2869656ecb2009631910fa7dc389dc5ab581dd9866446ef7e842fdeec26897c0",
+        "shard": "model-00041-of-00048.safetensors"
+      },
+      "layers.39.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "f369e60a3151f2b43fdd244d7d5c1bbfafe0e90abe034e849a334c352f696525",
+        "shard": "model-00042-of-00048.safetensors"
+      },
+      "layers.4.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "f706189d64961f93c26551bacb4ecbaf92b084fbd76e0632e394855127e78649",
+        "shard": "model-00007-of-00048.safetensors"
+      },
+      "layers.5.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "653758c50b3acf3a0dcf7a1b17f466f2dcaa6832fa60b44728754d2da700e9ba",
+        "shard": "model-00008-of-00048.safetensors"
+      },
+      "layers.6.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "32b64d35b956cb10a51501425c5262cbd087981a4ae978ac98054d1ab515307f",
+        "shard": "model-00009-of-00048.safetensors"
+      },
+      "layers.7.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "85f8da0686dd5b47cb27f5cc6b7d3b08f24dde7d7be81acdddd05dd840f09655",
+        "shard": "model-00010-of-00048.safetensors"
+      },
+      "layers.8.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "80365f68314394f01caeea17f719d1aaeab507b5a4f84cea61b0a3ff961f19c4",
+        "shard": "model-00011-of-00048.safetensors"
+      },
+      "layers.9.ffn.gate.bias_vl": {
+        "bytes": 1536,
+        "sha256": "88534cd28b2413c11207b7f3cd6d48d4bb17ee5e92a3145ec1e4fedd09f112bd",
+        "shard": "model-00012-of-00048.safetensors"
+      },
+      "vision.blocks.0.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "aa1b23e1f1c3a984914d4f2727133dc472e60e7845ced01eaa05ef02b111a9ae",
+        "shard": "model-00003-of-00048.safetensors"
+      },
+      "vision.blocks.0.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "54c70a2086ef9e7f2aac76b3fb218686591c65ad0640a43273f669b8880dd32d",
+        "shard": "model-00003-of-00048.safetensors"
+      },
+      "vision.blocks.0.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "d01c5c52dd16eb37c2e5df39b8681b62734a8ff42446fdb2a87bac0fd2f8e146",
+        "shard": "model-00003-of-00048.safetensors"
+      },
+      "vision.blocks.0.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "b39fb8b412f7ac7c5495489d3d32bc1b397cef87ad4aa1158e2ff455d73e31bb",
+        "shard": "model-00003-of-00048.safetensors"
+      },
+      "vision.blocks.0.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "36e4cd41e98bf3ad1da7576875906d44f7b11f93fc342b9ebd6242ab974932d4",
+        "shard": "model-00003-of-00048.safetensors"
+      },
+      "vision.blocks.0.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "25968009eb34e6950dfb9315f36d6d612ce31555bd5256c7af5b6337eadf9bc3",
+        "shard": "model-00003-of-00048.safetensors"
+      },
+      "vision.blocks.0.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "e3bd1b35c725249a32b721354414d74d177ed4ce0fdfe3336d9fba3ce64cf1c4",
+        "shard": "model-00003-of-00048.safetensors"
+      },
+      "vision.blocks.0.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "a23d4bd62590b9ec15938e320207a8e72d5820a8a6b974e1f05bbd12f00752f0",
+        "shard": "model-00003-of-00048.safetensors"
+      },
+      "vision.blocks.1.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "123a220112f7e7398973b447b7ca169cc71992ecfb897f691fdf2a71adde73b4",
+        "shard": "model-00004-of-00048.safetensors"
+      },
+      "vision.blocks.1.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "7a818a7039185e1794632c800f4e8550b06ae361bbe5383b7d5cfa9c391815ee",
+        "shard": "model-00004-of-00048.safetensors"
+      },
+      "vision.blocks.1.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "c62384ae3f5ff6a88c2db2e28e942660d0fc64fa11f52085e550742839080080",
+        "shard": "model-00004-of-00048.safetensors"
+      },
+      "vision.blocks.1.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "ab520c401f4ba66f0d00a66298c3c24e8e74265e75bd171a8d99954c5a877227",
+        "shard": "model-00004-of-00048.safetensors"
+      },
+      "vision.blocks.1.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "b8161002b5b315308bcd2b5615b133b93f9ab1b02e192e854c3efdce84125380",
+        "shard": "model-00004-of-00048.safetensors"
+      },
+      "vision.blocks.1.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "6b27da9bf6cfd55411b2a8b843534e54f11682a51ec7ef1f379f2e1aa2b0910e",
+        "shard": "model-00004-of-00048.safetensors"
+      },
+      "vision.blocks.1.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "7aec5af3854ad54c33ef082ac641ef479d5befcf2cea852f25aa69cc01d8a135",
+        "shard": "model-00004-of-00048.safetensors"
+      },
+      "vision.blocks.1.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "5e21931ddb3dcd27fb2b1d2abc26fe3f305d30562f80dbd525b4bace6bafa39f",
+        "shard": "model-00004-of-00048.safetensors"
+      },
+      "vision.blocks.10.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "4c42727d6b8f1b7c047a6c168d0ea8211f70f192db359608ceb78cf9dfdf841c",
+        "shard": "model-00013-of-00048.safetensors"
+      },
+      "vision.blocks.10.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "1b92dc1620122a65891470f4f11f48b2af1144e2cc9396d6d800689c6fc96038",
+        "shard": "model-00013-of-00048.safetensors"
+      },
+      "vision.blocks.10.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "9810a10b2be54180194f35904225ddde52ba04c2b77f82a82cec657e2ff1c553",
+        "shard": "model-00013-of-00048.safetensors"
+      },
+      "vision.blocks.10.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "3456266cdaf8f2c042f6507b401f1ffe99129be6c4b9c687da505c0a75d8c3b4",
+        "shard": "model-00013-of-00048.safetensors"
+      },
+      "vision.blocks.10.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "637391b0f806aa11415f3dba3636b8e94fdd9f9bf6cac178f06df571295fc589",
+        "shard": "model-00013-of-00048.safetensors"
+      },
+      "vision.blocks.10.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "a4e48c10a9f4c7cbfe8e91b2fd014894754813748fd9e87ad5514e77228d298d",
+        "shard": "model-00013-of-00048.safetensors"
+      },
+      "vision.blocks.10.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "fd55248a5aa7a1d3a76c1fdd1dea2323a1655cce04a7ef2d5495f0787b3ffa65",
+        "shard": "model-00013-of-00048.safetensors"
+      },
+      "vision.blocks.10.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "c11af534c64a7fc307991dee85d199be20f3700c05e3c22deb288bf574974682",
+        "shard": "model-00013-of-00048.safetensors"
+      },
+      "vision.blocks.11.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "3d388d17622daf2be14b5e00a31d2c9620de654f2fee26b14e0cd6be64e404d4",
+        "shard": "model-00014-of-00048.safetensors"
+      },
+      "vision.blocks.11.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "2a6969ba50cb05bf3b2aecf00e75872766c545628228afdaddd5741cd64284bd",
+        "shard": "model-00014-of-00048.safetensors"
+      },
+      "vision.blocks.11.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "8f9b6b238e8c9dc7e8db86a4eab1e0168760cd8a6167c717fa5b1921e58159b0",
+        "shard": "model-00014-of-00048.safetensors"
+      },
+      "vision.blocks.11.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "6fea527bb49f6b481c1746f21f13970ca1c6caa12938cc0576986656934ab012",
+        "shard": "model-00014-of-00048.safetensors"
+      },
+      "vision.blocks.11.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "a7e506f7d5a433a4b5dfe97cbd218f7725107dcbd3c69b3b29b361ad5b95a7ea",
+        "shard": "model-00014-of-00048.safetensors"
+      },
+      "vision.blocks.11.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "47c3f795764e59fc9aa9751b55efda115dee5437e9fc3e232e1931514ad6d7e5",
+        "shard": "model-00014-of-00048.safetensors"
+      },
+      "vision.blocks.11.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "b987e89b71f7c08100eb6797a5b94d5d8d1cb823021c263e5cb4ab6c28c30624",
+        "shard": "model-00014-of-00048.safetensors"
+      },
+      "vision.blocks.11.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "a459bcc13284cb6bf2767ba93db059c4fbd2c5a91c040ea9bfac96dc9104859a",
+        "shard": "model-00014-of-00048.safetensors"
+      },
+      "vision.blocks.12.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "175860bc138383af7c6582be03c553adeefcbea3ec9357b52b3a4981798c4206",
+        "shard": "model-00015-of-00048.safetensors"
+      },
+      "vision.blocks.12.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "80a9060c7375fd883a15bb2092b53db5e167faa14a51e9a5f59457c60411c646",
+        "shard": "model-00015-of-00048.safetensors"
+      },
+      "vision.blocks.12.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "4fc7bf11e04dd4eb1c3025011b7cb0dda3b7b10614c5b759d3c16cff89bbdec0",
+        "shard": "model-00015-of-00048.safetensors"
+      },
+      "vision.blocks.12.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "1be7a21ed42373ff274c99d844bd5a3cbf67803dfbe3e9f36703eb7374a35612",
+        "shard": "model-00015-of-00048.safetensors"
+      },
+      "vision.blocks.12.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "1c2f9b2034ec2c4f25843bafc412a7e3ed47d3531434228483d96e1ef91fc152",
+        "shard": "model-00015-of-00048.safetensors"
+      },
+      "vision.blocks.12.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "2b18f2312fe1fe987b70b246b6abe0011ab3794d913b95933af7153d1e7f9b66",
+        "shard": "model-00015-of-00048.safetensors"
+      },
+      "vision.blocks.12.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "d7c4c37d63d478ceddf6002318624c1892f10b3c46fd4670a9fadcd9f1ef5060",
+        "shard": "model-00015-of-00048.safetensors"
+      },
+      "vision.blocks.12.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "3c78d578acaa4b3f4960cd33fab0f7645e59b01896d8745f5896323b4a4aea15",
+        "shard": "model-00015-of-00048.safetensors"
+      },
+      "vision.blocks.13.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "d15952aff1f8374631b60b6b27430f166a3ec7bd6cddcb04c2d29a42207edf14",
+        "shard": "model-00016-of-00048.safetensors"
+      },
+      "vision.blocks.13.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "092de00856d5d8ee7e0323932b249102dc4913ae59b089a461c7e5bbfa13c071",
+        "shard": "model-00016-of-00048.safetensors"
+      },
+      "vision.blocks.13.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "04bc0ea2f639467405e4d1863de3246b9eb118b586f3d83b803852414f56720c",
+        "shard": "model-00016-of-00048.safetensors"
+      },
+      "vision.blocks.13.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "fc7a1df3da75081fdb830de926ed4bf27a5e9d4619925586cbaab3e20cdc0754",
+        "shard": "model-00016-of-00048.safetensors"
+      },
+      "vision.blocks.13.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "9051efbc21874d5218e84894627840df6382d09052e226ad29f8fab56d32680c",
+        "shard": "model-00016-of-00048.safetensors"
+      },
+      "vision.blocks.13.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "e5c49b8bf12420d4378529e745cfb5cfe4bc71c2c455a83de9649da9b8a7acc6",
+        "shard": "model-00016-of-00048.safetensors"
+      },
+      "vision.blocks.13.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "25a58406790f8ac2c481c03d7cde4a51dcb6ed5be74d4a8739dfc2cfc0fd6041",
+        "shard": "model-00016-of-00048.safetensors"
+      },
+      "vision.blocks.13.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "a7508bf7707f88488931981e189bcc99e2e1524977f38baa992ef046542face3",
+        "shard": "model-00016-of-00048.safetensors"
+      },
+      "vision.blocks.14.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "630eac499ee56cb0122338b79e5196385c5d7b10a2367c7755af00a547de0b79",
+        "shard": "model-00017-of-00048.safetensors"
+      },
+      "vision.blocks.14.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "244894061324ac6fee51a3cd5002a5bcfba7a9481f8934031d762b6f96a6ad84",
+        "shard": "model-00017-of-00048.safetensors"
+      },
+      "vision.blocks.14.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "54613f7ff7691e61d787f513634cbdb6560f780258d1fe76c883cd4c70eb9569",
+        "shard": "model-00017-of-00048.safetensors"
+      },
+      "vision.blocks.14.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "4dab97c3b49b6316f05d7b3d0f7f0237de2f0e58460a43e42fa15f33820cf5fc",
+        "shard": "model-00017-of-00048.safetensors"
+      },
+      "vision.blocks.14.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "b5df351f7fbba53ff308b33138cbc75e76283b3a8b9ecb09cb8e4b0378cd8f87",
+        "shard": "model-00017-of-00048.safetensors"
+      },
+      "vision.blocks.14.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "93ae7192876bab256f520d8a0c17798a0ab4ccee8fa4b79d8558987302be3534",
+        "shard": "model-00017-of-00048.safetensors"
+      },
+      "vision.blocks.14.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "b655b66573ef231dd1f386852ea057694cc79fe0a7bb61df57ea07f87a9094ae",
+        "shard": "model-00017-of-00048.safetensors"
+      },
+      "vision.blocks.14.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "9988818abf636a9344bbdf3e5bf60279b4f295e41f907cfb9b9ecc9d863eb41c",
+        "shard": "model-00017-of-00048.safetensors"
+      },
+      "vision.blocks.15.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "acd540dfbc2e728de7fc1e9a2aa0bb700e908826f4cf8f14bc8de36bad39d234",
+        "shard": "model-00018-of-00048.safetensors"
+      },
+      "vision.blocks.15.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "51bb3e435cb41bb3860de540fc14868c96e8190ece5a84c4af502d365ccfe768",
+        "shard": "model-00018-of-00048.safetensors"
+      },
+      "vision.blocks.15.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "7222f31aea5381579eed6a98d17ae66f01edab7b04e7ccb940bf4749e0b859ca",
+        "shard": "model-00018-of-00048.safetensors"
+      },
+      "vision.blocks.15.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "664717a96f55d7d154a0b4a2d8f5b5f19c364837097328641e6ee86b6a6a952a",
+        "shard": "model-00018-of-00048.safetensors"
+      },
+      "vision.blocks.15.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "048bffb67f487bf4e22366d2f5c2d9c4e7cb2cd6730949201e22aa01b39853dd",
+        "shard": "model-00018-of-00048.safetensors"
+      },
+      "vision.blocks.15.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "754b0acb2a31346a5bc971add9841e5e1c2882b68c271b5705f47f790d4f0ec0",
+        "shard": "model-00018-of-00048.safetensors"
+      },
+      "vision.blocks.15.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "cf6fe2dfa021bf7221fc48b7f74379cf1ff2c3faa85f74584409f5c094f4fddc",
+        "shard": "model-00018-of-00048.safetensors"
+      },
+      "vision.blocks.15.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "32bfc001ee8cabd35c5617e000f1e2be59a51908871751149af189d895759bb2",
+        "shard": "model-00018-of-00048.safetensors"
+      },
+      "vision.blocks.16.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "6a536a21f0e06851a7ed155a5ded5b6f77377c528f7cf64c862e0c170ecab78b",
+        "shard": "model-00019-of-00048.safetensors"
+      },
+      "vision.blocks.16.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "145d6ed52e77959ee8d31250d912b95903788480a84b55fbcab2e7d3e0dc5fb6",
+        "shard": "model-00019-of-00048.safetensors"
+      },
+      "vision.blocks.16.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "42814aff9ab66d6706b4a63ffbf2c40815347b949a53f25aa6210a4c15e26108",
+        "shard": "model-00019-of-00048.safetensors"
+      },
+      "vision.blocks.16.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "aad540100d5ea6e79eb19519d5caf85112c5fd04ae45a9f9dd9798c704c422a3",
+        "shard": "model-00019-of-00048.safetensors"
+      },
+      "vision.blocks.16.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "fb4d3ab64dd292c2d762e42b1f37cb71df6e028c7192c907740913d19472c0cb",
+        "shard": "model-00019-of-00048.safetensors"
+      },
+      "vision.blocks.16.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "e9aaa5af8ccd6665a94054b400250654c0f9c060ce48263248fda30c3db37be7",
+        "shard": "model-00019-of-00048.safetensors"
+      },
+      "vision.blocks.16.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "6cd8231d4e048a27298f30205aa33f95633849f96d0978b991fdfd21bf49a361",
+        "shard": "model-00019-of-00048.safetensors"
+      },
+      "vision.blocks.16.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "361974fa4b65a36a1c311a7af760aebe0909493cff430303ac89c214612d39d2",
+        "shard": "model-00019-of-00048.safetensors"
+      },
+      "vision.blocks.17.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "08116480badceeeeafdfeb5dde7c8b38135b48f5ade0c8812b767ab317b2b344",
+        "shard": "model-00020-of-00048.safetensors"
+      },
+      "vision.blocks.17.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "a32344aeaf5bcab6d83f7ca5ce17a740a2694026ae0d1c9dd6c38ed3e090cfa6",
+        "shard": "model-00020-of-00048.safetensors"
+      },
+      "vision.blocks.17.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "a93b74cbafedf3be7f616e81a7bee2bcbcc96b5767f5c62a212b7b62c095b8ce",
+        "shard": "model-00020-of-00048.safetensors"
+      },
+      "vision.blocks.17.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "148d6445bfae276342287ca3700c2db6c47400348b2cb3c4e1af9c54494931eb",
+        "shard": "model-00020-of-00048.safetensors"
+      },
+      "vision.blocks.17.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "051a768d161269f93a9daf276a2b239a33a7a8f61708760e896acf73f283ceaa",
+        "shard": "model-00020-of-00048.safetensors"
+      },
+      "vision.blocks.17.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "ca229886565d2b89e6d815c2622134179bfa83d26f3d5975ef13018d36f81e64",
+        "shard": "model-00020-of-00048.safetensors"
+      },
+      "vision.blocks.17.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "5206e33f9bb04e0a400a1ee7b02a9b387ede4deb5daa48b41620f2f8ebd0528b",
+        "shard": "model-00020-of-00048.safetensors"
+      },
+      "vision.blocks.17.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "fff8c67437b945d08abfaedbc0256cda09df6cf11928bee3724b20de96f7119c",
+        "shard": "model-00020-of-00048.safetensors"
+      },
+      "vision.blocks.18.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "f2c048ad862a617e11eec101a32002ddf12e18f8822cffbaa591eb0bc5e73e0d",
+        "shard": "model-00021-of-00048.safetensors"
+      },
+      "vision.blocks.18.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "a7abe1a3e1b67d7fa49a298dd971e808e66a00a2e2324fc887ed24fcb9fa95e8",
+        "shard": "model-00021-of-00048.safetensors"
+      },
+      "vision.blocks.18.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "18e1de56207e8b15e8c1cd55096d7242640e9f7cd2527b46cc1b4db397ef9aea",
+        "shard": "model-00021-of-00048.safetensors"
+      },
+      "vision.blocks.18.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "0ec71d75c921617a2661c4d963d129be97eb5e5215bc906f98bce68cbba25a27",
+        "shard": "model-00021-of-00048.safetensors"
+      },
+      "vision.blocks.18.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "54f111d52b247d2025dd15d36bb74a34011c4b578218d6e03def1649cc1117b8",
+        "shard": "model-00021-of-00048.safetensors"
+      },
+      "vision.blocks.18.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "b3b6992fb448fce6ca47221520ca6f5e032183b0c81bb20f7f20b9473c92c4a0",
+        "shard": "model-00021-of-00048.safetensors"
+      },
+      "vision.blocks.18.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "e0188932e05c1b03e4170db0c563b94ef6732207035c2e285394f5c0200c51bd",
+        "shard": "model-00021-of-00048.safetensors"
+      },
+      "vision.blocks.18.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "f408937d8d84a4fa7b6aa2f1805471d8c6ff18ed2bcbf4a304218809ff9dbcab",
+        "shard": "model-00021-of-00048.safetensors"
+      },
+      "vision.blocks.19.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "2f4c5e201f03880f7b2ebafa0a36712e44ca816224aa2f690501413974a8f38f",
+        "shard": "model-00022-of-00048.safetensors"
+      },
+      "vision.blocks.19.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "200a2ada9ee0d0cd8c3cab75f21cfa47e6a5727cfbf3e36ac202943c2919ae85",
+        "shard": "model-00022-of-00048.safetensors"
+      },
+      "vision.blocks.19.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "1d8e53e480bd974ee9f0cbba08b0586b0736ca9e0982abe1f0403d49c728feff",
+        "shard": "model-00022-of-00048.safetensors"
+      },
+      "vision.blocks.19.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "2b60abda564f45e3606da89193bed50399816b60d2d8917975ab8a8372b4b8fb",
+        "shard": "model-00022-of-00048.safetensors"
+      },
+      "vision.blocks.19.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "f71e6c858b1b0e39d58c06fe90ea0ed8da2922812839dc96b68b297f8ec2b870",
+        "shard": "model-00022-of-00048.safetensors"
+      },
+      "vision.blocks.19.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "2348b4ef9d265c8435eb2dc80d78fd9933f8c22f79adc5dd864d26e90082c611",
+        "shard": "model-00022-of-00048.safetensors"
+      },
+      "vision.blocks.19.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "0699b5f371e64a4ae3886275b37168b8223e596c8c840f7ac72981566bdd9366",
+        "shard": "model-00022-of-00048.safetensors"
+      },
+      "vision.blocks.19.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "98a6b471848a1f4ae979e1e78a606fbdccf63c4f73bb216120daf770fbfd0b6b",
+        "shard": "model-00022-of-00048.safetensors"
+      },
+      "vision.blocks.2.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "efe22e6e0c4147ead8fdeaa3d3a7c4b7a2108ba65dbf5323b464a0e98eb1f911",
+        "shard": "model-00005-of-00048.safetensors"
+      },
+      "vision.blocks.2.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "c33a3875c71a8c69a31c702539abaa292e84afad5bd725efd3aff07c3ba6e4f2",
+        "shard": "model-00005-of-00048.safetensors"
+      },
+      "vision.blocks.2.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "793d27cc368c10323f6156b86bc04455dfff965365efefc84352dd4774ac9a55",
+        "shard": "model-00005-of-00048.safetensors"
+      },
+      "vision.blocks.2.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "18305bcdca5ab76db3a1e3383e2f13d963603f421b710cf2f633d413a4001b7b",
+        "shard": "model-00005-of-00048.safetensors"
+      },
+      "vision.blocks.2.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "8e94ab19668bd98f1456632ca8114ed9e4572992a0e0f9dbf2a677cc51536e35",
+        "shard": "model-00005-of-00048.safetensors"
+      },
+      "vision.blocks.2.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "f4e23b2f05b9ef1bcb05e6c7b3a8c48c5b30ec0a456694baaeb4f460cc5139e7",
+        "shard": "model-00005-of-00048.safetensors"
+      },
+      "vision.blocks.2.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "18df4680ec7235e48f54c66645ed3ead6bac612ef15ce8acd53a42b15fec0171",
+        "shard": "model-00005-of-00048.safetensors"
+      },
+      "vision.blocks.2.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "c7103ea13ba8615f26169978ebd30e4fe5bf8959d897837f1ea3a8f4d7e5e867",
+        "shard": "model-00005-of-00048.safetensors"
+      },
+      "vision.blocks.20.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "351d5cb92618a3ea09b1b1679a46e1b8fa81d5cea2f000b4be2b73557639145b",
+        "shard": "model-00023-of-00048.safetensors"
+      },
+      "vision.blocks.20.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "f2c2c7fc870eba0ce5985a5d47365ae862d5d902f1bc1e9526232ec080b41085",
+        "shard": "model-00023-of-00048.safetensors"
+      },
+      "vision.blocks.20.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "b97b1f54fceb69376d541a5930a4f4d51c11a65c42bad130fbc88cc573b7f0f3",
+        "shard": "model-00023-of-00048.safetensors"
+      },
+      "vision.blocks.20.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "d9ccdb9fd61049111819cac7750a55a4cafb8b5e2dfdbb65b9a98b7855acb7bc",
+        "shard": "model-00023-of-00048.safetensors"
+      },
+      "vision.blocks.20.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "eab5538761731a29438aad5a32c5143574743a2d1cb521c390ad4a75e7dceae2",
+        "shard": "model-00023-of-00048.safetensors"
+      },
+      "vision.blocks.20.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "281db146662cdcab3a3437617f99374aa557959ecc76cc5127f0196c7615b362",
+        "shard": "model-00023-of-00048.safetensors"
+      },
+      "vision.blocks.20.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "1f1b6b716e0ac2d035d5ea48998443ca1d0cb5cbe1805ec1074fb319575551f2",
+        "shard": "model-00023-of-00048.safetensors"
+      },
+      "vision.blocks.20.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "59673066e13ab293f962342a2b45d053f2ed8a6c8ef640decbe376a10b8b6b62",
+        "shard": "model-00023-of-00048.safetensors"
+      },
+      "vision.blocks.21.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "97d1ae967bf9a91993305310a63db61a7cbb88ebe4848eef86fd7015f64f05b8",
+        "shard": "model-00024-of-00048.safetensors"
+      },
+      "vision.blocks.21.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "7db2cf98aef5080da3556d3fafa731fc6d9c27fc0e6ecf51ba2e9c7a6f0d3e4e",
+        "shard": "model-00024-of-00048.safetensors"
+      },
+      "vision.blocks.21.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "72a1cb12d42e993e8b6f1867269c2ff6edb27120898bad0f64c5127778e05a71",
+        "shard": "model-00024-of-00048.safetensors"
+      },
+      "vision.blocks.21.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "1ff410a55500dbf95ab173e1e9dab80a532ec2c0e987bd3b020f4657b61a5237",
+        "shard": "model-00024-of-00048.safetensors"
+      },
+      "vision.blocks.21.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "0ec6d6f67e9eb727b788b92a3facd6e3a305b62ac59bf4f0f64b64a76bad2643",
+        "shard": "model-00024-of-00048.safetensors"
+      },
+      "vision.blocks.21.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "d0107e9e686a12ed4ff46a467f4009ef5ee9d625d3c3b121f7193cc6d5686a65",
+        "shard": "model-00024-of-00048.safetensors"
+      },
+      "vision.blocks.21.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "466c395bc113e37d32ff4e54f9076b6e5c4614d1aff9bd23ee69e3b0425ca216",
+        "shard": "model-00024-of-00048.safetensors"
+      },
+      "vision.blocks.21.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "d14dee7ff2ab8849b3098c73f0927f63ab4fdc85898b85d67de0a6ea08c64d06",
+        "shard": "model-00024-of-00048.safetensors"
+      },
+      "vision.blocks.22.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "3015bc9cbc78b71c421410a1bf9863b8ffb69c48e87e1c5781dd048467cdc668",
+        "shard": "model-00025-of-00048.safetensors"
+      },
+      "vision.blocks.22.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "964301deb0318099d4d7660d9299261bf6193cb8f06a2ac92655f53c7c9c7e90",
+        "shard": "model-00025-of-00048.safetensors"
+      },
+      "vision.blocks.22.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "9fb54565d601bdbbca66cc901b1f1bba29629e7aad828e17c689a0157ad00730",
+        "shard": "model-00025-of-00048.safetensors"
+      },
+      "vision.blocks.22.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "104c75d136ce83c17a05cfa7d35775491b01c8e9cde46c30bfec90402762eeb4",
+        "shard": "model-00025-of-00048.safetensors"
+      },
+      "vision.blocks.22.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "ed556d05507e2dd94abd022fe51e1c13798bf914295c66d02ba614d55327b68a",
+        "shard": "model-00025-of-00048.safetensors"
+      },
+      "vision.blocks.22.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "56c269026e3047c7586b8d628ea81494ca8b8d41c1ba6997148841dbf4a69086",
+        "shard": "model-00025-of-00048.safetensors"
+      },
+      "vision.blocks.22.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "360154aa084bb2d56501b96f22baa746a063910f60c1dd2c5c8739a159928e4a",
+        "shard": "model-00025-of-00048.safetensors"
+      },
+      "vision.blocks.22.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "c661dde4352e0f3a0d957d3c21dcd99df172b9a2e74873c7de03f9dddecf671a",
+        "shard": "model-00025-of-00048.safetensors"
+      },
+      "vision.blocks.23.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "349cf1e43cd52299619f5a5d9802855a76a65185be384bedd57d222a9576b66c",
+        "shard": "model-00026-of-00048.safetensors"
+      },
+      "vision.blocks.23.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "c7802f54c9cc1592fc6a6a6a7b70fb1b0ad9c6d5a7ef36d7cc620d9cf08471ec",
+        "shard": "model-00026-of-00048.safetensors"
+      },
+      "vision.blocks.23.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "921a186e8fa782ba3744af70c20f594019af3f434d45484fb95d5e49f3e7372f",
+        "shard": "model-00026-of-00048.safetensors"
+      },
+      "vision.blocks.23.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "580a7e38e8c1b254496d7ffb8ebdd493d42a76830a6f896e5e2430f628a8f8df",
+        "shard": "model-00026-of-00048.safetensors"
+      },
+      "vision.blocks.23.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "b2134765dd9cecb876bd63a4ec89e872821f1f64ee26778aa2e9e75d55645d6e",
+        "shard": "model-00026-of-00048.safetensors"
+      },
+      "vision.blocks.23.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "2e89782d8df86f1c7622f03ca679dea65dbdb294ffbab1028acfa2a3bcecd864",
+        "shard": "model-00026-of-00048.safetensors"
+      },
+      "vision.blocks.23.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "1f9af1b9386d16f8bc47a19ba0b512a89d8cb7a4d1be6c9078e06a963beaaaef",
+        "shard": "model-00026-of-00048.safetensors"
+      },
+      "vision.blocks.23.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "7e718ae68803110db7eb31d5caaa65a807e1f31aa8498c9be5aa8cd27c9d1f93",
+        "shard": "model-00026-of-00048.safetensors"
+      },
+      "vision.blocks.24.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "237c87768aa58488700ea0caac4a04571ce2e74bee6715979301e7b858b3839d",
+        "shard": "model-00027-of-00048.safetensors"
+      },
+      "vision.blocks.24.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "718a839bf2c2205c339850ce0dc0a64529504f3fe9751ab987cfce0f53d8c448",
+        "shard": "model-00027-of-00048.safetensors"
+      },
+      "vision.blocks.24.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "6c48968900009c7284e9ac8e21cdfce7af133aa2d171eb6e6f4107ef4fae0fe6",
+        "shard": "model-00027-of-00048.safetensors"
+      },
+      "vision.blocks.24.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "bfa29ab8acb2b4298ce868edd29528238fbd628e2497f467ee46f6845c051cd2",
+        "shard": "model-00027-of-00048.safetensors"
+      },
+      "vision.blocks.24.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "7963d2bf3b5c29fb224211fe3e1c198edb00dfba83ff5bc4062922f92a58b857",
+        "shard": "model-00027-of-00048.safetensors"
+      },
+      "vision.blocks.24.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "1479c715b325775e24b222873cf5cd7a7532757f842652829b128cfa16be8659",
+        "shard": "model-00027-of-00048.safetensors"
+      },
+      "vision.blocks.24.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "4678cf4e536a0d50793924c25cc7d1e992ec07e6653d4cd407cf967bc10db6fb",
+        "shard": "model-00027-of-00048.safetensors"
+      },
+      "vision.blocks.24.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "e054e33e017b10886a0a7e2452bb4d77ec05f528dc6945ce75561f36937f9b13",
+        "shard": "model-00027-of-00048.safetensors"
+      },
+      "vision.blocks.25.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "186fd516808361700ad81167b547c4b58699a928def0aaad39179230b9ee7c8f",
+        "shard": "model-00028-of-00048.safetensors"
+      },
+      "vision.blocks.25.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "6a79237a821fdc71bdfb0c7f18a55b0c864a642b09da9340909016b088d3c498",
+        "shard": "model-00028-of-00048.safetensors"
+      },
+      "vision.blocks.25.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "47f65d904b81232fdcc6afb9b4965d14902c0e4c9a8a6dcb77a5a36998ab403e",
+        "shard": "model-00028-of-00048.safetensors"
+      },
+      "vision.blocks.25.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "58ffd44ee0b32d61a9f3681fc18e35c7f8a5f055b0dcd3802bc91dffaedd9f35",
+        "shard": "model-00028-of-00048.safetensors"
+      },
+      "vision.blocks.25.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "773f8ac41f0a00cddc16c7058ceb77fdab658259209ed39055da75fec73d8ce0",
+        "shard": "model-00028-of-00048.safetensors"
+      },
+      "vision.blocks.25.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "2062a1d4647511200a51078f37f3dace191f2f39187cba6d0f7acd9bea57614c",
+        "shard": "model-00028-of-00048.safetensors"
+      },
+      "vision.blocks.25.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "2a9dfd59013419d53b774c4128939dcfc6fc0e8e23d7795be1f0e99b641624e3",
+        "shard": "model-00028-of-00048.safetensors"
+      },
+      "vision.blocks.25.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "2cada17bb1fc08ab061345975c7ceb66ffca1b57a082003c6f477dee10161098",
+        "shard": "model-00028-of-00048.safetensors"
+      },
+      "vision.blocks.26.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "6223c944c012a61d5038d444c6da8c5b1892f2dfa36b038c4c16c0eb6b3d291a",
+        "shard": "model-00029-of-00048.safetensors"
+      },
+      "vision.blocks.26.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "47476656914917c9688e262fd7710954ce7486655d9e2ebd65b3133c0abd26e3",
+        "shard": "model-00029-of-00048.safetensors"
+      },
+      "vision.blocks.26.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "4153931e67610409fe62c0b6e77b2916c6fe8b97d55c39a5f3834bc9f39d74b5",
+        "shard": "model-00029-of-00048.safetensors"
+      },
+      "vision.blocks.26.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "f5766a00e6d2c5b1ec9e0f01437a28d0e0c4f0aa2aa516202e6f834aa4361abf",
+        "shard": "model-00029-of-00048.safetensors"
+      },
+      "vision.blocks.26.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "b2a2cb290aed44a0cb64782e84e6f4b855e9e49a10ae5e3f1be87d4a3879b5ca",
+        "shard": "model-00029-of-00048.safetensors"
+      },
+      "vision.blocks.26.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "8c6c690523e982c5628136cb98dcd2b7d876bead46fb7fc3835ab8611e5c3d42",
+        "shard": "model-00029-of-00048.safetensors"
+      },
+      "vision.blocks.26.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "c74f180fc799634a6c6433252d2549eb446e8e3b2dcd37c07a9c85cdd3c1d097",
+        "shard": "model-00029-of-00048.safetensors"
+      },
+      "vision.blocks.26.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "ade35ae212bde843527b642b2dd24243ec3b99a49dd98bbad38f8af2f80f1aa2",
+        "shard": "model-00029-of-00048.safetensors"
+      },
+      "vision.blocks.27.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "946b5080686c53f74339eefbd2259f0fbfc8f0e6f01b2350222ea45710b337b9",
+        "shard": "model-00030-of-00048.safetensors"
+      },
+      "vision.blocks.27.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "8038571f0ab1b8927512ad8d587a36286fcde2a73ca98a270c6d036050b7adc1",
+        "shard": "model-00030-of-00048.safetensors"
+      },
+      "vision.blocks.27.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "f18c5185e3b7ed6bdb3116f12a6b1d69d225dd59cd6f99fe2d3afbf824fc7723",
+        "shard": "model-00030-of-00048.safetensors"
+      },
+      "vision.blocks.27.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "381cc1e5dd9a36ea04fe1dbf99d2912fe93c90cf9345c93f4369ceb729969f61",
+        "shard": "model-00030-of-00048.safetensors"
+      },
+      "vision.blocks.27.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "0ef7f025fc61d8e74915464ebeeca0773a245ad584608d41f75dc21bb3eb566f",
+        "shard": "model-00030-of-00048.safetensors"
+      },
+      "vision.blocks.27.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "9539ef28f90e2a21ae2fdb022bd33a23775ae9a4a61354f47b23f3c71a66c113",
+        "shard": "model-00030-of-00048.safetensors"
+      },
+      "vision.blocks.27.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "cc90648118dde1a9708e66f086ec8b4ca75184efd8fc671244a21ca5162cbd46",
+        "shard": "model-00030-of-00048.safetensors"
+      },
+      "vision.blocks.27.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "eb5147d56073a1a60ccda71eee7451746742852d7eda6ad4b673132539f69f64",
+        "shard": "model-00030-of-00048.safetensors"
+      },
+      "vision.blocks.28.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "9adb3804d582f865f46d30c4187b0b02f8de24fb5deb9a4ef06d8df063320cd6",
+        "shard": "model-00031-of-00048.safetensors"
+      },
+      "vision.blocks.28.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "108ad73e5d27be708292595bb3563be75f3b7bd81c6f1524196403177b64dd91",
+        "shard": "model-00031-of-00048.safetensors"
+      },
+      "vision.blocks.28.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "5b7ecb84cc37a1b9d193d78821edd4e54f15f643e77a93f6f16894b4013f4e2a",
+        "shard": "model-00031-of-00048.safetensors"
+      },
+      "vision.blocks.28.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "843a55079a0341c9310814043d3f6f9e73d2cb5812079b5cc4ec3aac35a876cf",
+        "shard": "model-00031-of-00048.safetensors"
+      },
+      "vision.blocks.28.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "f6acdd476a6cf44a4a41b83b1b097db08a113719342081433e0a27b68ad9b4e9",
+        "shard": "model-00031-of-00048.safetensors"
+      },
+      "vision.blocks.28.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "fe86f452e0ab176f0a8a6b09753358b03666b606cee6b8dcaf508d56759ca61f",
+        "shard": "model-00031-of-00048.safetensors"
+      },
+      "vision.blocks.28.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "a1bf5530e02f2908e377cbd6c6abed59726bbd77c3263400020950c8a05181d4",
+        "shard": "model-00031-of-00048.safetensors"
+      },
+      "vision.blocks.28.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "b24ab88580da6ebcaad9ad686a86311a4df2c1740459e750dde391901a87cb3e",
+        "shard": "model-00031-of-00048.safetensors"
+      },
+      "vision.blocks.29.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "78d43e7f934eebb60140b5fecf7af99125310c04069223eadb273f03978f7279",
+        "shard": "model-00032-of-00048.safetensors"
+      },
+      "vision.blocks.29.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "5dc5182492bb6ed7ad8c4582d66f619e950999808d1376285edca56f0c0913b2",
+        "shard": "model-00032-of-00048.safetensors"
+      },
+      "vision.blocks.29.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "6c6b88f2e9c8bcebdab69ac6081eba1c7d55a9a6741aba62cc941591ca9d8108",
+        "shard": "model-00032-of-00048.safetensors"
+      },
+      "vision.blocks.29.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "f08bdc388e6db7ccd0c7beb97ecc352642f33981a5095c86a06832ecfd121134",
+        "shard": "model-00032-of-00048.safetensors"
+      },
+      "vision.blocks.29.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "c1be2f17a5c8e7fd42bb5c71a1d775cde29b9909f5ec7976fe339ea4afb37c9a",
+        "shard": "model-00032-of-00048.safetensors"
+      },
+      "vision.blocks.29.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "f882093934c1774b2d4de34c0ebdf4842fba25182b81ec87662cbeaa029e0320",
+        "shard": "model-00032-of-00048.safetensors"
+      },
+      "vision.blocks.29.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "dde7916d30ec758809518db2d16015396b67850e6ad6c074167a6f0c6ed0e72c",
+        "shard": "model-00032-of-00048.safetensors"
+      },
+      "vision.blocks.29.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "6fda4a3de362b3bddde6df53318bbed916f4ab4e3ac7a31d0d5afde2b79f06ab",
+        "shard": "model-00032-of-00048.safetensors"
+      },
+      "vision.blocks.3.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "5e01b9f5cd414587f09e46e563acf75c1496dbe5cd483db9a452187bd38f41c4",
+        "shard": "model-00006-of-00048.safetensors"
+      },
+      "vision.blocks.3.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "20ddf1612ddd81753b801737e8cabea22ad086f6538f62d399f1a69c8c46b1a4",
+        "shard": "model-00006-of-00048.safetensors"
+      },
+      "vision.blocks.3.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "a5d1bf2eb75c92748363879e6b2478ee9948d21413ff35328d4f5648e2d33708",
+        "shard": "model-00006-of-00048.safetensors"
+      },
+      "vision.blocks.3.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "c4e1a023962f596e3901ca3d8978660913db35c9317485740874ffa285d26194",
+        "shard": "model-00006-of-00048.safetensors"
+      },
+      "vision.blocks.3.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "ed70d0fcca817879dce38b204dd40c5fabf73975116a8962b56e40ef2deea43a",
+        "shard": "model-00006-of-00048.safetensors"
+      },
+      "vision.blocks.3.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "88147a43260dd4fef154f04971970a12c2e7fe83bcdc1a222b6e9f6211505bbb",
+        "shard": "model-00006-of-00048.safetensors"
+      },
+      "vision.blocks.3.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "52f2c7de30ca82978046b8f2aab7d8ad49ad9c4578835209acc4427d98507934",
+        "shard": "model-00006-of-00048.safetensors"
+      },
+      "vision.blocks.3.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "2fc20cb4216cdcadf9c820a509630dcd4efa0285bed2a43a3f47a15ee5fcf190",
+        "shard": "model-00006-of-00048.safetensors"
+      },
+      "vision.blocks.30.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "5a8943e60e6df012e87db52c31dd558f1d63f86ea0d7577869e532d22f3e6b26",
+        "shard": "model-00033-of-00048.safetensors"
+      },
+      "vision.blocks.30.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "d73c291e08b663f54e7e459d168dae2c9b0971eb2558d8e0cabd86f64c7d4387",
+        "shard": "model-00033-of-00048.safetensors"
+      },
+      "vision.blocks.30.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "f60d9183233a38a8e8399ff6c462911947461f67eba255d70d16bc195ab56bfe",
+        "shard": "model-00033-of-00048.safetensors"
+      },
+      "vision.blocks.30.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "c0f473ada86ff8db8bff439ee45c9d7e6959a59b540546dc97ded01e19729a35",
+        "shard": "model-00033-of-00048.safetensors"
+      },
+      "vision.blocks.30.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "eede70a51cc72b18c271f709e2922a78a7ed453da588bd8f6c57b6321ad5e524",
+        "shard": "model-00033-of-00048.safetensors"
+      },
+      "vision.blocks.30.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "5a5e69cd2fc42878744b843a27cead185420a0f29e761804a36c87235a697bc9",
+        "shard": "model-00033-of-00048.safetensors"
+      },
+      "vision.blocks.30.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "47546c9905a0dff7b76c8d080f36035ab84e08913806039cec6528cfc5653615",
+        "shard": "model-00033-of-00048.safetensors"
+      },
+      "vision.blocks.30.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "aa4103db97c5219c14e9184b75dd2c89e69c7b39ad2f53ab0225c88456c0f5d1",
+        "shard": "model-00033-of-00048.safetensors"
+      },
+      "vision.blocks.31.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "682643486d52f25ee3ca8cf8d505eb8f32eb51e9ce520fb3ef9df9fa63d34205",
+        "shard": "model-00034-of-00048.safetensors"
+      },
+      "vision.blocks.31.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "011b4ad59cfb5fb184116e66612350d9195f9132046fad4c67057d995590d232",
+        "shard": "model-00034-of-00048.safetensors"
+      },
+      "vision.blocks.31.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "8642cf9cc9c6f03e0cc86a9643a3aa06181ccb4d066a2b64dcdddd30cdeb1088",
+        "shard": "model-00034-of-00048.safetensors"
+      },
+      "vision.blocks.31.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "6b4872f08ea8baca7d95fd3a9f8901703d6e852b44b6e7cbec1abe4a77d456bb",
+        "shard": "model-00034-of-00048.safetensors"
+      },
+      "vision.blocks.31.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "269341d6c21acb1abf9912516676025d350f0ae1ac423008956eacbb6fbca543",
+        "shard": "model-00034-of-00048.safetensors"
+      },
+      "vision.blocks.31.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "f51e3c0ce6cbd9994a9e43704f558067ec160ea0fed4c55f025317ce5f3513b8",
+        "shard": "model-00034-of-00048.safetensors"
+      },
+      "vision.blocks.31.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "7a8475819deecde506a320ce63ce7de0d11c1983f3503fd7073f6865e99d3e76",
+        "shard": "model-00034-of-00048.safetensors"
+      },
+      "vision.blocks.31.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "893e0260080a76cee132b6892070fe16aaa7800bfde034a1f1194fee7eb3626b",
+        "shard": "model-00034-of-00048.safetensors"
+      },
+      "vision.blocks.4.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "271a4fef5f659b322b8e3aa18eb4e30774c990b1fdffd55347c98a9747d3c70d",
+        "shard": "model-00007-of-00048.safetensors"
+      },
+      "vision.blocks.4.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "877fae4dda1b7f4daeac4304ce5039166f3772875d03f061d9619e4edfd53cfa",
+        "shard": "model-00007-of-00048.safetensors"
+      },
+      "vision.blocks.4.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "55f263fa8b8122b34776af09f22846481744cc3d8f05f6aabe1f5d845dbbc977",
+        "shard": "model-00007-of-00048.safetensors"
+      },
+      "vision.blocks.4.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "9b86612799d40d9524f026c03661d8269b2beab7d8f4317694830770a3f51a39",
+        "shard": "model-00007-of-00048.safetensors"
+      },
+      "vision.blocks.4.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "0f8dac917d55b024e095af2a87f7255d22640325c18eb4d37bca6ad5e5daee8e",
+        "shard": "model-00007-of-00048.safetensors"
+      },
+      "vision.blocks.4.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "be67bd3c4b8667d471c082a59426917c5aac8958f960625a57887a7b50f31e7c",
+        "shard": "model-00007-of-00048.safetensors"
+      },
+      "vision.blocks.4.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "9f264b70edd86d2b646a5cc3b9bdafcb64dd93545166d18e6241f770a1755921",
+        "shard": "model-00007-of-00048.safetensors"
+      },
+      "vision.blocks.4.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "93dddf30519cbc6f95556248a1bd6bb9e92eeac462f0ef8dac4c312532e17402",
+        "shard": "model-00007-of-00048.safetensors"
+      },
+      "vision.blocks.5.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "da512d224117602e13c07c1df7faef74bcb18ddfab355bf5f1c7f336e3c34d7b",
+        "shard": "model-00008-of-00048.safetensors"
+      },
+      "vision.blocks.5.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "5c7b7e4c52ee5e3927607a3de0cb31bb0b300bcb22a91a7a68215e0695b85c52",
+        "shard": "model-00008-of-00048.safetensors"
+      },
+      "vision.blocks.5.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "5801b5c0282e6a957d074fa3bfb1ef0409078152bf68e14c638ded289c6d9600",
+        "shard": "model-00008-of-00048.safetensors"
+      },
+      "vision.blocks.5.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "ffd414d274d709ba0d72f5fbf4cc753a1e4fad47bc64644d7986d5e384cda44b",
+        "shard": "model-00008-of-00048.safetensors"
+      },
+      "vision.blocks.5.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "821e772340237fec5844696cd37e95d6c61b464712d8a4aeebb3de128546c113",
+        "shard": "model-00008-of-00048.safetensors"
+      },
+      "vision.blocks.5.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "5c3a95757a5a4d63b2407b4e64ca49f28036d15f62e640c09d2ff23ba760d0e4",
+        "shard": "model-00008-of-00048.safetensors"
+      },
+      "vision.blocks.5.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "aa014d67ad82c6ce8782e33aa4ef03336ff72dadc451f5db009f85ab43b622f3",
+        "shard": "model-00008-of-00048.safetensors"
+      },
+      "vision.blocks.5.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "92ed3ee6e7114dee2883ad5360702689ec8256e21d9342812ff000b3835bb604",
+        "shard": "model-00008-of-00048.safetensors"
+      },
+      "vision.blocks.6.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "99ddad017ccec368d69c1fc0f188ffa6e5241a056fb7cb7e9ccb58698a2749dc",
+        "shard": "model-00009-of-00048.safetensors"
+      },
+      "vision.blocks.6.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "cb0552648e7f4deef585845e7d3cc882104de629cd843bb9012be4992194765f",
+        "shard": "model-00009-of-00048.safetensors"
+      },
+      "vision.blocks.6.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "df4744635124ff707f6dbca209b7a5704756b878fb96098cc412502dac3ff487",
+        "shard": "model-00009-of-00048.safetensors"
+      },
+      "vision.blocks.6.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "f440cdfa661bb1a0d3a1a0642e9125d67449d6214e5fdad4b684ef57171f861e",
+        "shard": "model-00009-of-00048.safetensors"
+      },
+      "vision.blocks.6.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "ccb3e39d2469aceb7c76d1a5aa24076af27c4c7a0a5c59df3a18cf46bc04a292",
+        "shard": "model-00009-of-00048.safetensors"
+      },
+      "vision.blocks.6.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "e49444b6ed02a388a98f04c3018a44686397c7b524e66c0f8a3cfb824ba9ff83",
+        "shard": "model-00009-of-00048.safetensors"
+      },
+      "vision.blocks.6.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "d80d3abda2bd2e3a47554b76c72643731f9ee4ea7bdcbe6ef4767b147b0339e2",
+        "shard": "model-00009-of-00048.safetensors"
+      },
+      "vision.blocks.6.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "9a9bdce2e5d2395c991190065f67f5a0335ba6ad1d62745f7411d20396daf8fd",
+        "shard": "model-00009-of-00048.safetensors"
+      },
+      "vision.blocks.7.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "b29a8a3c76950df9e0a4b3a41da70da059ad9327e6a6606aabb28f10a2b36aef",
+        "shard": "model-00010-of-00048.safetensors"
+      },
+      "vision.blocks.7.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "40da980af2eb179f5450aac810a7c4df8a232a59d14282a7d1bd2ebf9635bd3a",
+        "shard": "model-00010-of-00048.safetensors"
+      },
+      "vision.blocks.7.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "6ab469f023963ddb4521a81caad492bd8eeb11df858102f3828887b15c36396b",
+        "shard": "model-00010-of-00048.safetensors"
+      },
+      "vision.blocks.7.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "05f00c7084d6c85c5d79137124b611592fe5e2798ee7e8b4dd827c7bc2c40435",
+        "shard": "model-00010-of-00048.safetensors"
+      },
+      "vision.blocks.7.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "55b4383fa00e6db011b06ca9dd3fdbb88e0f79e5c81ab3dbc57f5f0cb456e822",
+        "shard": "model-00010-of-00048.safetensors"
+      },
+      "vision.blocks.7.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "f3d7d9724f83a6c001fb18d1518649e2ffd92ae8a299171c03b185e96805e454",
+        "shard": "model-00010-of-00048.safetensors"
+      },
+      "vision.blocks.7.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "745f1734d3acec14a82a16d66a08e626967e8822e4b5682bdec95dd741cd0f08",
+        "shard": "model-00010-of-00048.safetensors"
+      },
+      "vision.blocks.7.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "019c84c273826ec3702687acc7fcbb3b9cb0c005ec27caaaa28a6b1d93c3294d",
+        "shard": "model-00010-of-00048.safetensors"
+      },
+      "vision.blocks.8.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "59a32cd8531eb0b886adad59c6db61ee8142d52c67ad8e9edb7e8a660a2ea6c2",
+        "shard": "model-00011-of-00048.safetensors"
+      },
+      "vision.blocks.8.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "756210aff2454f1c0584532fff07415158d2e729d762173950aa712d065792ad",
+        "shard": "model-00011-of-00048.safetensors"
+      },
+      "vision.blocks.8.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "7e85914c5466790d42a2dbc2556d00a8b9cac66519527a0264cabbff04b87099",
+        "shard": "model-00011-of-00048.safetensors"
+      },
+      "vision.blocks.8.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "c3ee192acb1276444a17604f54b6bb88348542423ce6e5cd700dd0742bf0df65",
+        "shard": "model-00011-of-00048.safetensors"
+      },
+      "vision.blocks.8.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "62893caff3c5625f1ab36bdb917bf2a403e505aa91e2950171718c914205aa9d",
+        "shard": "model-00011-of-00048.safetensors"
+      },
+      "vision.blocks.8.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "47e91b2442a23ab66f40c30f1e0aef44e3810d5de1bdf8ffb40d84152fb95a65",
+        "shard": "model-00011-of-00048.safetensors"
+      },
+      "vision.blocks.8.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "1fe80546f868cc4f44a6fbfb3f9aa36cd5ccf64b346e329cd966ba9191d20e63",
+        "shard": "model-00011-of-00048.safetensors"
+      },
+      "vision.blocks.8.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "8afce6f59a33e65959297d61c8e401f78e2d8dc896994483c6eae03598af9b4d",
+        "shard": "model-00011-of-00048.safetensors"
+      },
+      "vision.blocks.9.attn.wo.bias": {
+        "bytes": 2048,
+        "sha256": "e8dee97e30b891de583c91942ffcbe67036cc89864bae5baeb710ea43ad44141",
+        "shard": "model-00012-of-00048.safetensors"
+      },
+      "vision.blocks.9.attn.wo.weight": {
+        "bytes": 2097152,
+        "sha256": "ff2c3dd01c002f381b61f34d8a13b7bcdee3a11d0e76774d1814c988ad990e72",
+        "shard": "model-00012-of-00048.safetensors"
+      },
+      "vision.blocks.9.attn.wqkv.bias": {
+        "bytes": 6144,
+        "sha256": "a3212e25ed0223871fbd1c6ffd457ba3747fcf36853af20918f5e554ed5164f4",
+        "shard": "model-00012-of-00048.safetensors"
+      },
+      "vision.blocks.9.attn.wqkv.weight": {
+        "bytes": 6291456,
+        "sha256": "bf9de85faa39171838343ee38cceaa8113930e3edd483dd57bd4c3ee338c91cd",
+        "shard": "model-00012-of-00048.safetensors"
+      },
+      "vision.blocks.9.mlp.w1.weight": {
+        "bytes": 11534336,
+        "sha256": "e956f490d9e0b163bb277e65bb473fef30f2588e4940650d8c68d21bc7ae6ecf",
+        "shard": "model-00012-of-00048.safetensors"
+      },
+      "vision.blocks.9.mlp.w2.weight": {
+        "bytes": 5767168,
+        "sha256": "55a2b2498bf9636764ade90276e17f72e5acadabc50e76c48886deee21204723",
+        "shard": "model-00012-of-00048.safetensors"
+      },
+      "vision.blocks.9.norm1.weight": {
+        "bytes": 2048,
+        "sha256": "95ca1d37a078cebd6264cfb261e9690a492eb9943794bf84c23c649fc82cab3f",
+        "shard": "model-00012-of-00048.safetensors"
+      },
+      "vision.blocks.9.norm2.weight": {
+        "bytes": 2048,
+        "sha256": "8072033152bff03ca7a477ce8938ff69e78ddc6867aead36913c9a6764ceec32",
+        "shard": "model-00012-of-00048.safetensors"
+      },
+      "vision.norm.weight": {
+        "bytes": 2048,
+        "sha256": "f8313008b264b88614e5aa1494fc3b8b4fa87a100cc791616a55e66e766a620e",
+        "shard": "model-00001-of-00048.safetensors"
+      },
+      "vision.patch_embed.proj.bias": {
+        "bytes": 2048,
+        "sha256": "251acf9bdf0acdd3a2aca21b39fad9550ce4a41492d6da713386eae966bc1ed1",
+        "shard": "model-00001-of-00048.safetensors"
+      },
+      "vision.patch_embed.proj.weight": {
+        "bytes": 1204224,
+        "sha256": "d67b3063a77888be14fdf6f1731b8697c8818c4d756a8d4b800ea8df52ef359f",
+        "shard": "model-00001-of-00048.safetensors"
+      }
+    }
+  }
+}

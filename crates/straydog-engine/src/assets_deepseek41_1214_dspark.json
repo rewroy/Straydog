@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "architecture": "deepseek41",
+  "dspark": {
+    "kind": "dspark",
+    "name": "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+    "bytes": 7976914912,
+    "sha256": "adb95a4eaf057dfbf5b7431e6479e56eaa83ca83af2587675de6d2f0d974c887",
+    "verity": "ab451f440f0877f70a912b52d3ad0bf5458cc23740176096f183b804c827f406",
+    "architecture": "dflash",
+    "repository": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+    "revision": "b2c616c4982785309538f17e1e2a4b22bc99b625",
+    "source_path": "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
+  }
+}

@@ -1,13 +1,13 @@
 //! Where a long agent conversation's request spends its time before the engine runs: the messages' defusing, the chat template's
 //! rendering and the encoding, for DeepSeek-V4.1's tokenizer and template over a conversation of tool calls built from this repository's
-//! files, at a few lengths, each step timed twice (the second as the next request of the same conversation finds the memo); then, for a
+//! files (reads, and every third a write whose arguments hold a file's text), at a few lengths, each step timed twice (the second as the next request of the same conversation finds the memo); then, for a
 //! body with 26 screenshots, parsing it, writing it to the worker, cloning it and the images' digests.
 //!
 //! cargo run --release -p straydog-engine --example encode_cost -- FIRST_SHARD.gguf
 
 use std::time::Instant;
 
-use straydog_engine::chat::{defuse_messages, ChatTemplate};
+use straydog_engine::chat::{defuse_messages, defuse_tools, ChatTemplate};
 use straydog_engine::pyjson::{self, Value};
 use straydog_engine::text::Text;
 
@@ -41,20 +41,27 @@ fn main() -> Result<(), String> {
         format!(r#"{{"role": "system", "content": {}}}"#, quote(&system)),
         format!(r#"{{"role": "user", "content": {}}}"#, quote("Please look through the engine and tell me where the prompt's time goes.")),
     ];
-    let tools = pyjson::parse(r#"[{"type": "function", "function": {"name": "read_file", "description": "Read a file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}]"#)
+    let tools = pyjson::parse(r#"[{"type": "function", "function": {"name": "read_file", "description": "Read a file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+        {"type": "function", "function": {"name": "write_file", "description": "Write a file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "text": {"type": "string"}}, "required": ["path", "text"]}}}]"#)
         .map_err(|exc| format!("{exc:?}"))?;
     let (mut code_at, mut prose_at) = (0usize, 0usize);
     let mut round = 0usize;
     let targets = [50_000usize, 100_000, 150_000, 190_000];
     let mut target = 0;
-    println!("tokens   messages  defuse ms  render ms  encode ms (first, again)");
+    println!("tokens   messages  defuse ms (its calls' arguments decoded)  render ms  encode ms (first, again)");
     while target < targets.len() {
         let reasoning = take(&prose, &mut prose_at, 600 + (round * 379) % 2400);
         let id = format!("call_{round}");
+        // (every third call writes a file: its arguments hold the file's text, escaped as JSON, as an agent's edits do)
+        let (name, arguments) = if round % 3 == 2 {
+            let written = take(&sources, &mut code_at, sizes[(round * 5) % 4]);
+            ("write_file", format!(r#"{{"path": "crates/straydog-engine/src/file_{round}.rs", "text": {}}}"#, quote(&written)))
+        } else {
+            ("read_file", format!(r#"{{"path": "crates/straydog-engine/src/file_{round}.rs"}}"#))
+        };
         messages.push(format!(
-            r#"{{"role": "assistant", "content": {}, "reasoning_content": {}, "tool_calls": [{{"id": "{id}", "type": "function", "function": {{"name": "read_file", "arguments": {}}}}}]}}"#,
-            quote(&take(&prose, &mut prose_at, 120 + (round * 53) % 300)), quote(&reasoning),
-            quote(&format!(r#"{{"path": "crates/straydog-engine/src/file_{round}.rs"}}"#))));
+            r#"{{"role": "assistant", "content": {}, "reasoning_content": {}, "tool_calls": [{{"id": "{id}", "type": "function", "function": {{"name": "{name}", "arguments": {}}}}}]}}"#,
+            quote(&take(&prose, &mut prose_at, 120 + (round * 53) % 300)), quote(&reasoning), quote(&arguments)));
         messages.push(format!(r#"{{"role": "tool", "tool_call_id": "{id}", "content": {}}}"#,
                               quote(&take(&sources, &mut code_at, sizes[(round * 7 + round / 3) % sizes.len()]))));
         round += 1;
@@ -64,10 +71,26 @@ fn main() -> Result<(), String> {
         let body = pyjson::parse(&format!("[{}]", messages.join(","))).map_err(|exc| format!("{exc:?}"))?;
         let variables = [("enable_thinking", Value::Bool(true)), ("reasoning_effort", Value::Int(75))];
         let started = Instant::now();
-        let defused = defuse_messages(&body, &|own| text.defuse(own).into_owned());
+        let own = |own: &str, assistant: bool| text.defuse_own(own, assistant).into_owned();
+        let (defused, defused_tools) = (defuse_messages(&body, &own), defuse_tools(&tools, &own));
         let defuse = started.elapsed().as_secs_f64() * 1e3;
+        // (what decoding the calls' arguments alone takes of that: those with an escape are decoded, as defuse_messages does)
         let started = Instant::now();
-        let prompt = template.render_with(&defused, &tools, &variables).map_err(|exc| exc.0)?;
+        let Value::Array(sent) = &body else { unreachable!() };
+        for message in sent {
+            if let Some(Value::Array(calls)) = message.get("tool_calls") {
+                for call in calls {
+                    if let Some(Value::Str(arguments)) = call.get("function").and_then(|function| function.get("arguments")) {
+                        if arguments.contains('\\') {
+                            pyjson::parse(arguments).map_err(|exc| format!("{exc:?}"))?;
+                        }
+                    }
+                }
+            }
+        }
+        let decode = started.elapsed().as_secs_f64() * 1e3;
+        let started = Instant::now();
+        let prompt = template.render_with(&defused, &defused_tools, &variables).map_err(|exc| exc.0)?;
         let render = started.elapsed().as_secs_f64() * 1e3;
         let started = Instant::now();
         let ids = text.encode(&prompt).map_err(|exc| exc.0)?;
@@ -80,7 +103,7 @@ fn main() -> Result<(), String> {
             continue;
         }
         target += 1;
-        println!("{:>7}  {:>8}  {defuse:>9.1}  {render:>9.1}  {first:>9.1} {second:>9.1}", ids.len(), messages.len());
+        println!("{:>7}  {:>8}  {defuse:>9.1} ({decode:.1})  {render:>9.1}  {first:>9.1} {second:>9.1}", ids.len(), messages.len());
     }
     // A request's bytes beside the text: 26 screenshots of a few sizes as base64 data URLs, as an agent's page checks send them with every
     // request. What each step costs: parsing the body, writing it, cloning it, the images' digests.

@@ -133,6 +133,26 @@ __global__ void op_half_rows(const float* input, size_t stride, size_t cols, siz
     const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index < steps * cols) out[index] = __float2half(input[(index / cols) * stride + index % cols]);
 }
+__global__ void op_half_rows_vec4(const float* input, size_t stride, size_t cols, __half* out) {
+    const size_t col4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col4 * 4 >= cols) return;
+    const size_t row = blockIdx.y;
+    const float4 v = reinterpret_cast<const float4*>(input + row * stride)[col4];
+    const __half2 h0 = __halves2half2(__float2half(v.x), __float2half(v.y));
+    const __half2 h1 = __halves2half2(__float2half(v.z), __float2half(v.w));
+    uint32_t u0, u1;
+    memcpy(&u0, &h0, 4); memcpy(&u1, &h1, 4);
+    reinterpret_cast<uint2*>(out + row * cols)[col4] = uint2{u0, u1};
+}
+inline void launch_half_rows(hipStream_t stream, const float* input, size_t stride, size_t cols, size_t steps, __half* out) {
+    if (cols % 4 == 0 && stride >= cols && stride % 4 == 0 && steps <= 65535 &&
+        (reinterpret_cast<uintptr_t>(input) & 15u) == 0 && (reinterpret_cast<uintptr_t>(out) & 7u) == 0) {
+        const dim3 grid(unsigned((cols / 4 + 255) / 256), unsigned(steps));
+        op_half_rows_vec4<<<grid, 256, 0, stream>>>(input, stride, cols, out);
+    } else {
+        op_half_rows<<<unsigned((steps * cols + 255) / 256), 256, 0, stream>>>(input, stride, cols, steps, out);
+    }
+}
 
 // Quality-only observers of the actual cast operands; never launched unless explicitly enabled.
 __global__ void op_half_input_checks(const float* input, size_t stride, size_t cols, size_t steps,
@@ -255,7 +275,7 @@ inline StagedHalfInput stage_half_gemm_input(Device& d, const float* input, size
     const size_t input_bytes = (steps * cols * 2 + 255) & ~size_t(255);
     if (scratch_bytes <= input_bytes) throw std::runtime_error("Straydog op: GEMM scratch holds no row");
     auto* half_input = reinterpret_cast<__half*>(reinterpret_cast<uint8_t*>(scratch) + scratch_bytes - input_bytes);
-    op_half_rows<<<unsigned((steps * cols + 255) / 256), 256, 0, d.stream>>>(input, input_stride, cols, steps, half_input);
+    launch_half_rows(d.stream, input, input_stride, cols, steps, half_input);
     if (d.gemm_checks)
         op_half_input_checks<<<unsigned((steps * cols + 255) / 256), 256, 0, d.stream>>>(
             input, input_stride, cols, steps, half_input, d.gemm_checks);
@@ -267,7 +287,7 @@ void op_linear(Device& d, const uint8_t* weights, int kind, size_t rows, size_t 
                float* scratch, size_t scratch_bytes, int precision = -1) {
     const size_t row_bytes = matrix_row_bytes(kind, cols);
     const Matrix matrix{weights + first * row_bytes, row_bytes, rows, cols, 0, 0, 0, kind};
-    if (steps <= size_t(gemv_max_vectors)) {
+    if (steps <= size_t(gemv_verify_vectors)) {
         if (steps == 1) gemv(d, &matrix, 1, input, output, 1, 0, 0, {}, op_lanes);
         else gemv(d, &matrix, 1, input, output, steps, input_stride, output_stride, {}, op_lanes);   // strides in values
         return;
@@ -1199,11 +1219,11 @@ __global__ void gemv_routed_kind(FixedGemv list, const float* input, float* outp
 #endif
     }
 }
-// gemv() of one matrix (an F32, F16 or BF16 router) for 1-4 vectors with the rows' routes in its
+// gemv() of one matrix (an F32, F16 or BF16 router) for 1..=gemv_verify_vectors vectors with the rows' routes in its
 // last block, on the kernel and lanes gemv() would take; false (nothing launched) otherwise.
 bool gemv_route_launch(Device& d, const Matrix& matrix, const float* input, float* output, size_t vectors, size_t input_stride,
                        size_t output_stride, RouteTail tail, unsigned min_lanes) {
-    if ((matrix.kind != 0 && matrix.kind != 1 && matrix.kind != 30) || vectors < 1 || vectors > 4) return false;
+    if ((matrix.kind != 0 && matrix.kind != 1 && matrix.kind != 30) || vectors < 1 || vectors > size_t(gemv_verify_vectors)) return false;
     unsigned lanes = gemv_lanes(matrix, input);
     size_t alignment = 0;
     if (lanes == 2 && min_lanes > 2 && matrix.cols / gemv_unit(matrix.kind, alignment) >= 32) lanes = std::min(32u, min_lanes);
@@ -1216,13 +1236,13 @@ bool gemv_route_launch(Device& d, const Matrix& matrix, const float* input, floa
     const unsigned blocks = unsigned((gemv_waves(matrix, lanes) + 7) / 8);
     const size_t shared = route_scratch_bytes(vectors, tail.experts, tail.k, tail.gating);
     #define SD_ROUTED(format, v) gemv_routed_kind<format, v><<<blocks, 256, shared, d.stream>>>(list, input, output, tail)
-    if (matrix.kind == 0) {
-        switch (vectors) { case 1: SD_ROUTED(0, 1); break; case 2: SD_ROUTED(0, 2); break; case 3: SD_ROUTED(0, 3); break; default: SD_ROUTED(0, 4); }
-    } else if (matrix.kind == 30) {
-        switch (vectors) { case 1: SD_ROUTED(30, 1); break; case 2: SD_ROUTED(30, 2); break; case 3: SD_ROUTED(30, 3); break; default: SD_ROUTED(30, 4); }
-    } else {
-        switch (vectors) { case 1: SD_ROUTED(1, 1); break; case 2: SD_ROUTED(1, 2); break; case 3: SD_ROUTED(1, 3); break; default: SD_ROUTED(1, 4); }
-    }
+    #define SD_ROUTED_SWITCH(format) \
+        switch (vectors) { case 1: SD_ROUTED(format, 1); break; case 2: SD_ROUTED(format, 2); break; case 3: SD_ROUTED(format, 3); break; \
+                           case 4: SD_ROUTED(format, 4); break; case 5: SD_ROUTED(format, 5); break; default: SD_ROUTED(format, 6); }
+    if (matrix.kind == 0) { SD_ROUTED_SWITCH(0) }
+    else if (matrix.kind == 30) { SD_ROUTED_SWITCH(30) }
+    else { SD_ROUTED_SWITCH(1) }
+    #undef SD_ROUTED_SWITCH
     #undef SD_ROUTED
     return true;
 }
@@ -1275,6 +1295,34 @@ __global__ void op_scatter_rows_kernel(const float* x, size_t x_rows, const int3
         if (route < x_rows) v += x[size_t(route) * stride + col];
     }
     *at = v;
+}
+__global__ void op_scatter_rows_vec4(const float* x, size_t x_rows, const int32_t* offsets, const int32_t* table, size_t table_values,
+                                     size_t cols, size_t stride, float* out) {
+    const size_t col4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col4 * 4 >= cols) return;
+    const size_t row = blockIdx.y;
+    const int32_t begin = offsets[row], end = offsets[row + 1];
+    if (begin < 0 || begin >= end || size_t(end) > table_values) return;
+    float4* at = reinterpret_cast<float4*>(out + row * stride) + col4;
+    float4 v = *at;
+    for (int32_t i = begin; i < end; ++i) {
+        const uint32_t route = uint32_t(table[i]);
+        if (route < x_rows) {
+            const float4 xv = reinterpret_cast<const float4*>(x + size_t(route) * stride)[col4];
+            v.x += xv.x; v.y += xv.y; v.z += xv.z; v.w += xv.w;
+        }
+    }
+    *at = v;
+}
+inline void launch_scatter_rows(hipStream_t stream, const float* x, size_t x_rows, const int32_t* offsets, const int32_t* table,
+                                size_t table_values, size_t rows, size_t cols, size_t stride, float* out) {
+    if (cols % 4 == 0 && stride % 4 == 0 && rows <= 65535 &&
+        (reinterpret_cast<uintptr_t>(x) & 15u) == 0 && (reinterpret_cast<uintptr_t>(out) & 15u) == 0) {
+        const dim3 grid(unsigned((cols / 4 + 255) / 256), unsigned(rows));
+        op_scatter_rows_vec4<<<grid, 256, 0, stream>>>(x, x_rows, offsets, table, table_values, cols, stride, out);
+    } else {
+        op_scatter_rows_kernel<<<unsigned((rows * cols + 255) / 256), 256, 0, stream>>>(x, x_rows, offsets, table, table_values, rows, cols, stride, out);
+    }
 }
 
 // ---- Latent attention over a sliding window and selected compressed rows ----

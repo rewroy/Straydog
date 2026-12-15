@@ -154,11 +154,11 @@ fn generate(engines: &mut [Engine<'_, files::Files>], files: &files::Files, draf
         engines.iter().map(Engine::cache_counts).fold(straydog_engine::experts::Counts::default(), |a, b| a + b)
     };
     let (mut all_hash, mut all_seconds, mut all_tokens, mut all_passes) = (0xcbf2_9ce4_8422_2325u64, 0.0, 0, 0);
-    // rounds, rounds drafted, verified widths 0..=3, verified drafts accepted, seconds drafting
-    let (mut all_rounds, mut all_drafted, mut all_widths, mut all_accepted, mut all_drafting) = (0, 0, [0usize; 4], 0, 0.0);
+    // rounds, rounds drafted, verified widths 0..MAX_SLOTS, verified drafts accepted, seconds drafting
+    let (mut all_rounds, mut all_drafted, mut all_widths, mut all_accepted, mut all_drafting) = (0, 0, [0usize; MAX_SLOTS], 0, 0.0);
     // passes by rows (seconds, count), 1-row passes after a verify pass, seconds injecting, drafts
     // after a full history (seconds, count: they replay graphs)
-    let (mut by_rows, mut after_verify, mut injecting, mut full) = ([(0.0, 0usize); 4], (0.0, 0usize), 0.0, (0.0, 0usize));
+    let (mut by_rows, mut after_verify, mut injecting, mut full) = ([(0.0, 0usize); MAX_SLOTS], (0.0, 0usize), 0.0, (0.0, 0usize));
     let mut decode = straydog_engine::experts::Counts::default();
     // the decode's counters a device's each (the devices of every engine in order)
     let devices = |engines: &[Engine<'_, files::Files>]| engines.iter().flat_map(Engine::device_cache_counts).collect::<Vec<_>>();
@@ -179,7 +179,7 @@ fn generate(engines: &mut [Engine<'_, files::Files>], files: &files::Files, draf
         println!("prefill prompt {index} run {}: {} tokens in {seconds:.3} s, {:.0} tokens a second", settings.run, prompt.len(),
                  prompt.len() as f64 / seconds);
         let mut emitted = vec![argmax(&logits) as u32];
-        let (mut passes, mut rounds, mut drafted, mut widths, mut accepted_all, mut drafting) = (0, 0, 0, [0usize; 4], 0, 0.0);
+        let (mut passes, mut rounds, mut drafted, mut widths, mut accepted_all, mut drafting) = (0, 0, 0, [0usize; MAX_SLOTS], 0, 0.0);
         let mut verified = false;
         let before = counted(engines);
         let device_before = devices(engines);
@@ -199,7 +199,11 @@ fn generate(engines: &mut [Engine<'_, files::Files>], files: &files::Files, draf
                 // (a width given drafts every round: no pause)
                 if settings.drafts && room > 1 && (settings.width.is_some() || policy.drafting()) {
                     let timed = std::time::Instant::now();
-                    let draft = drafter.draft(&mut engines[0].beside()?, files, next, position, MAX_SLOTS - 1)?;
+                    let req_slots = match settings.width {
+                        Some(width) => width.min(MAX_SLOTS - 1),
+                        None => policy.draft_slots((room - 1).min(MAX_SLOTS - 1)),
+                    };
+                    let draft = drafter.draft(&mut engines[0].beside()?, files, next, position, req_slots)?;
                     let ms = 1e3 * timed.elapsed().as_secs_f64();
                     policy.drafted(ms);
                     if position >= straydog_engine::arch::deepseek41::drafter::RING {
@@ -212,8 +216,7 @@ fn generate(engines: &mut [Engine<'_, files::Files>], files: &files::Files, draf
                     let width = width.min(room - 1).min(draft.tokens.len());
                     drafts = draft.tokens[..width].to_vec();
                     if let Some(text) = dump.as_mut() {
-                        let slots = MAX_SLOTS - 1;
-                        dump_routes(text, settings.run, index, rounds, position, slots, &drafter.routes(&mut engines[0].beside()?, slots)?);
+                        dump_routes(text, settings.run, index, rounds, position, req_slots, &drafter.routes(&mut engines[0].beside()?, req_slots)?);
                     }
                     (drafted, drafting) = (drafted + 1, drafting + ms / 1e3);
                     if settings.show {
@@ -421,7 +424,8 @@ fn main() -> Result<(), String> {
             let loading = std::time::Instant::now();
             // (the counts served on these devices: each engine's budget here is 31 GiB a device)
             let counts = straydog_engine::arch::deepseek41::drafter::resident_counts((31u64 << 30) * tp as u64)?;
-            let drafter = Drafter::load(&mut engines[0].beside()?, draft, &files, vocabulary, counts)?;
+            let ranking = straydog_engine::arch::deepseek41::drafter::ranking_for(&draft.header);
+            let drafter = Drafter::load(&mut engines[0].beside()?, draft, &files, vocabulary, counts, ranking)?;
             println!("dspark: loaded in {:.1} s", loading.elapsed().as_secs_f64());
             Some(drafter)
         }

@@ -39,7 +39,7 @@ const POINTS: usize = 12;
 
 #[test]
 fn passes_of_sixteen_rows_in_fp16_are_as_near_f32_as_passes_of_sixty_four() {
-    let Some(root) = common::model_env("STRAYDOG_DS41", "the DeepSeek-V4.1 GSQ-RCO IQ2_XS bundle directory") else { return };
+    let Some(root) = common::model_env("STRAYDOG_DS41", "a pinned DeepSeek-V4.1 bundle directory (1214's UD-IQ1_M, or STRAYDOG_DS41_QUANT's)") else { return };
     let root = PathBuf::from(root);
     let document: String = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/DESIGN.md")).unwrap()
         .chars().skip(2000).take(9000).collect();

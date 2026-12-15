@@ -1882,7 +1882,7 @@ template<class M>
 void mtp_prologue_device(Device& d, void* const* pointers, const int* kinds, size_t steps, bool exact = false) {
     mtp_prologue_check<M>(d, pointers, kinds, steps);
     float* h = mtp_prologue_hidden<M>(d, steps);
-    const bool rows_exact = exact || steps <= size_t(gemv_max_vectors);
+    const bool rows_exact = exact || steps <= size_t(gemv_verify_vectors);
     auto launches = [&]() { mtp_prologue_launches<M>(d, pointers, kinds, steps, rows_exact, h, h); };
     // (a drafting step's rows: one graph. A prompt's rows keep their launches: their count varies and they are not a pass's.)
     if (rows_exact) {

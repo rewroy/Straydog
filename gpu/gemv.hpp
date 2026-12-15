@@ -242,6 +242,9 @@ template<int V>
 bool gemv_launch_wide(Device& d, const FixedGemv& list, bool uniform, const float* input, float* output) {
     if (d.q8_wide && ((uniform && gemv_q8_launch<V>(d, list, input, output, nullptr)) || gemv_q8_mixed_launch<V>(d, list, input, output))) return true;
 #if defined(__HIPCC__)
+    // A decode device's kinds (Q6_K, Q5_K, Q8_0, etc.), as gemv_launch takes them for <= 4 vectors:
+    // weights read once for a 5..6-row verify pass, each vector bitwise identical to 1 vector alone.
+    if (uniform && (gemv_q8_launch<V>(d, list, input, output, nullptr) || gemv_q8_mixed_launch<V>(d, list, input, output, true))) return true;
     if (d.rdna4 && uniform && list.items[0].matrix.kind == 30) {
         const GemvItem& last = list.items[list.count - 1];
         const unsigned blocks = unsigned((last.first_wave + gemv_waves(last.matrix, last.lanes) + 7) / 8);

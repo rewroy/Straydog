@@ -393,10 +393,12 @@ const PREDICTED: usize = 8;
 const AHEAD: usize = 4;
 /// Passes of up to this many rows run the routed experts over their slots (decode); longer ones
 /// expert by expert.
-const SLOT_ROWS: usize = 4;
+const SLOT_ROWS: usize = 6;
 /// Most tokens a pass that can be taken back takes, a verify pass among them: its experts run over
 /// their slots, and every op of it computes each row as it would alone.
 pub const VERIFY_ROWS: usize = SLOT_ROWS;
+/// Rows the fused router (the router's GEMV and its routes in one launch) takes at once, and publishes to the route mailbox.
+const ROUTER_ROWS: usize = SLOT_ROWS;
 
 /// One device's share of the engine: its weights (its parts of the split ones), its copy of the
 /// sequence state and work buffers, and its expert store.

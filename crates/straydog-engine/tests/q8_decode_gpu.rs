@@ -49,10 +49,16 @@ impl Random {
             19 => (256, 50),
             22 => (256, 82),
             29 => (256, 56),
+            39 => (32, 17),
             _ => panic!("no format {kind}"),
         };
         let mut out: Vec<u8> = (0..values / per * bytes).map(|_| self.next() as u8).collect();
         for block in out.chunks_exact_mut(bytes) {
+            if kind == 39 {
+                // (MXFP4's E8M0 scale exponent is its first byte; keep small finite exponents)
+                block[0] = 120 + (block[0] & 7);
+                continue;
+            }
             if kind == 29 {
                 // (IQ1_M's FP16 scale is spread over the top nibbles of four of its scale words)
                 block[49] &= 0x0f;
@@ -177,18 +183,18 @@ fn a_q8_gemv_of_several_vectors_gives_each_one_alones_bits() {
     let mut random = Random(0x2f0b_7f1e_33aa_91c5);
     let scratch = gpu.buffer(1 << 20).unwrap();
     gpu.configure_decode(true).unwrap();
-    // (q_b's 16384 rows: four a wave for one or two vectors, eight for three or four; and a count that leaves the last waves part empty)
-    for (kind, rows, cols) in [(13u32, 1280usize, 5120usize), (8, 1792, 5120), (13, 300, 4096), (13, 2048, 1280), (13, 16384, 1280), (13, 16301, 1280)] {
+    // (q_b's 16384 rows: four a wave for one or two vectors, eight for three or four; and Q6_K up to 6 verify vectors)
+    for (kind, rows, cols) in [(13u32, 1280usize, 5120usize), (8, 1792, 5120), (14, 1792, 5120), (14, 5120, 4096), (13, 300, 4096), (13, 2048, 1280), (13, 16384, 1280), (13, 16301, 1280)] {
         let matrix = gpu.upload_bytes(&random.blocks(kind, rows * cols)).unwrap();
-        let x = random.floats(4 * cols, 2.0);
+        let x = random.floats(6 * cols, 2.0);
         let input = upload(&mut gpu, &x);
-        let output = gpu.buffer((4 * rows * 4) as u64).unwrap();
+        let output = gpu.buffer((6 * rows * 4) as u64).unwrap();
         let mut alone = Vec::new();
-        for v in 0..4 {
+        for v in 0..6 {
             gpu.linear(&matrix, kind, rows as u64, cols as u64, 0, input.at(v * cols), 0, 1, output.base(), 0, &scratch).unwrap();
             alone.push(read(&mut gpu, &output, rows).iter().map(|value| value.to_bits()).collect::<Vec<_>>());
         }
-        for vectors in 2..=4usize {
+        for vectors in 2..=6usize {
             gpu.linear(&matrix, kind, rows as u64, cols as u64, 0, input.base(), cols as u64, vectors as u64, output.base(), rows as u64,
                        &scratch).unwrap();
             let got = read(&mut gpu, &output, vectors * rows);
@@ -216,11 +222,11 @@ fn a_list_whose_matrices_read_different_inputs_gives_each_row_the_same_bits_what
         let bytes = random.blocks(kind, groups * rows * cols);
         let matrix = gpu.upload_bytes(&bytes).unwrap();
         let row_bytes = bytes.len() / (groups * rows);
-        let x = random.floats(4 * width, 2.0);
+        let x = random.floats(6 * width, 2.0);
         let input = upload(&mut gpu, &x);
-        let (listed, alone) = (gpu.buffer((4 * outputs * 4) as u64).unwrap(), gpu.buffer((4 * outputs * 4) as u64).unwrap());
+        let (listed, alone) = (gpu.buffer((6 * outputs * 4) as u64).unwrap(), gpu.buffer((6 * outputs * 4) as u64).unwrap());
         let mut one = Vec::new();
-        for vectors in 1..=4usize {
+        for vectors in 1..=6usize {
             let items: Vec<Linear> = (0..groups).map(|g| Linear {
                 weights: matrix, kind, rows: rows as u64, cols: cols as u64, first_row: (g * rows) as u64, input: input.at(g * cols) as *const _,
                 output: listed.at(g * rows),
@@ -233,14 +239,14 @@ fn a_list_whose_matrices_read_different_inputs_gives_each_row_the_same_bits_what
             let (got, own) = (read(&mut gpu, &listed, vectors * outputs), read(&mut gpu, &alone, vectors * outputs));
             if vectors == 1 {
                 // (each vector alone through the list: what every launch of more must give it)
-                for v in 0..4 {
+                for v in 0..6 {
                     let items: Vec<Linear> = (0..groups).map(|g| Linear {
                         weights: matrix, kind, rows: rows as u64, cols: cols as u64, first_row: (g * rows) as u64,
                         input: input.at(v * width + g * cols) as *const _, output: listed.at(v * outputs + g * rows),
                     }).collect();
                     gpu.linears(&items, 1, width as u64, outputs as u64, &scratch).unwrap();
                 }
-                one = read(&mut gpu, &listed, 4 * outputs);
+                one = read(&mut gpu, &listed, 6 * outputs);
             }
             for v in 0..vectors {
                 for g in 0..groups {
@@ -297,7 +303,7 @@ fn q8_expert_gate_up_matches_the_quantized_input_on_the_host() {
     let mut gpu = Backend::new(0, 1 << 30).unwrap();
     let mut random = Random(0x5be0_cd19_137e_2179);
     let (hidden, ffn, routes, clamp) = (2048usize, 512usize, 2usize, 10.0f32);
-    for kind in [16u32, 17, 22, 13] {
+    for kind in [16u32, 17, 22, 13, 39] {
         // two experts, each its gate, up and down (down unused: the gate/up stage alone)
         let gate_bytes = random.blocks(kind, ffn * hidden).len();
         let down_bytes = random.blocks(16, hidden * ffn).len();
@@ -351,7 +357,7 @@ fn q8_expert_down_matches_the_quantized_product_on_the_host() {
     let mut random = Random(0x3c6e_f372_fe94_f82b);
     let (hidden, ffn, routes, tokens, experts) = (1536usize, 768usize, 3usize, 3usize, 4usize);
     // (IQ2_S's down stays on the F32 kernels; IQ1_M's takes the Q8 ones since eb4c279, IQ1_S's since 5e0fe12)
-    for kind in [16u32, 17, 22, 13, 29, 19] {
+    for kind in [16u32, 17, 22, 13, 29, 19, 39] {
         // an expert's slot: gate and up (IQ2_XXS, unused: the down stage alone), then its down matrix
         let gate_bytes = random.blocks(16, ffn * hidden).len();
         let down_bytes = random.blocks(kind, hidden * ffn).len();

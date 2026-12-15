@@ -1102,3 +1102,33 @@ fn passes_count_their_experts_but_a_prefills_streamed_layers_do_not() {
     drop(store);
     std::fs::remove_file(path).unwrap();
 }
+
+/// Prefetching the next wave of a streaming layer before acquiring the current wave must not
+/// cancel or double-read the next wave's experts.
+#[test]
+fn streaming_prefetch_wave_is_not_cancelled_by_current_wave_acquire() {
+    let layers = roles();
+    let (path, mut gpu, mut store, _reads) = open(&layers, 16, 48);
+    store.set_streaming(&mut gpu, true).unwrap();
+    let experts: Vec<usize> = (0..18).collect();
+    let waves: Vec<&[usize]> = experts.chunks(6).collect();
+    store.request_bulk(&mut gpu, 0, waves[0]).unwrap();
+    for (index, wave) in waves.iter().enumerate() {
+        if index > 0 {
+            store.request_bulk(&mut gpu, 0, wave).unwrap();
+        }
+        if let Some(next) = waves.get(index + 1) {
+            store.prefetch_wave(&mut gpu, 0, next, true).unwrap();
+        }
+        let slots = store.acquire(&mut gpu, 0, wave).unwrap();
+        check_slots(&mut gpu, layers[0].as_ref().unwrap(), wave, &slots, &format!("wave {index}"));
+        store.release(&mut gpu).unwrap();
+    }
+    store.set_streaming(&mut gpu, false).unwrap();
+    let counts = store.counts();
+    assert_eq!(counts.drive_reads, 18, "each expert must be read from the drive once, got {counts:?}");
+    assert_eq!(counts.prefetch_unused, 0, "known next-wave prefetches must not be cancelled as unused");
+    store.settle(&mut gpu).unwrap();
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}

@@ -218,18 +218,28 @@ __global__ void __launch_bounds__(256) gemv_q8_mixed(FixedGemv list, const float
 #endif
     const size_t cols = item.matrix.cols, groups = cols / 32, stride = gemv_q8_vector_words(cols, kind);
     float* xd = reinterpret_cast<float*>(gemv_lds + gemv_q8_value_words(cols, kind));
+    const bool need_sum = gemv_q8_needs_sum(kind);
     if (kind != 30) {
+#if defined(__HIPCC__)
+        for (size_t at = threadIdx.x; at < V * groups; at += blockDim.x) {
+            const size_t v = at / groups, group = at % groups;
+            const float* from = input + item.matrix.input_offset + v * list.input_stride;
+            gemv_q8_group(from + group * 32, gemv_lds + v * stride + gemv_q8_group_word_of(kind, group), xd + v * stride + group,
+                          need_sum ? xd + v * stride + groups + group : nullptr);
+        }
+#else
         #pragma unroll
         for (int v = 0; v < V; ++v) {
             const float* from = input + item.matrix.input_offset + v * list.input_stride;
             for (size_t group = threadIdx.x; group < groups; group += blockDim.x)
                 gemv_q8_group(from + group * 32, gemv_lds + v * stride + gemv_q8_group_word_of(kind, group), xd + v * stride + group,
-                              xd + v * stride + groups + group);
+                              need_sum ? xd + v * stride + groups + group : nullptr);
         }
+#endif
     }
     __syncthreads();
     Matrix matrix = item.matrix;
-    const GemvQ8Input in{gemv_lds, xd, xd + groups, stride};
+    const GemvQ8Input in{gemv_lds, xd, need_sum ? xd + groups : nullptr, stride};
     const size_t row = (first_wave - item.first_wave + threadIdx.x / 32) * (32 / item.lanes);
     #define SD_Q8_MIXED(format) case format: \
         matrix.input_offset = 0; \

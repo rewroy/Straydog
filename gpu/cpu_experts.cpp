@@ -133,6 +133,7 @@ float row_avx512(const uint8_t* row, const float* x, size_t blocks) {
     return _mm512_reduce_add_ps(total);
 }
 
+// A name it does not know is false, so a misspelt feature never picks a kernel the CPU cannot run.
 bool cpu_has(const char* feature) {
 #if defined(_MSC_VER) && !defined(__clang__)
     int info[4];
@@ -147,7 +148,8 @@ bool cpu_has(const char* feature) {
     if (!std::strcmp(feature, "gfni")) { int leaf[4]; __cpuidex(leaf, 7, 0); return (leaf[2] & (1 << 8)) && zmm; }
     if (!std::strcmp(feature, "avx512vnni")) { int leaf[4]; __cpuidex(leaf, 7, 0); return (leaf[2] & (1 << 11)) && zmm; }
     if (!std::strcmp(feature, "avxvnni")) { int leaf[4]; __cpuidex(leaf, 7, 1); return (leaf[0] & (1 << 4)) && avx2 && ymm; }
-    return avx2 && fma && f16c && ymm;
+    if (!std::strcmp(feature, "avx2")) return avx2 && fma && f16c && ymm;
+    return false;
 #else
     __builtin_cpu_init();
     if (!std::strcmp(feature, "avx512")) return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("f16c");
@@ -155,7 +157,8 @@ bool cpu_has(const char* feature) {
     if (!std::strcmp(feature, "gfni")) return __builtin_cpu_supports("gfni");
     if (!std::strcmp(feature, "avx512vnni")) return __builtin_cpu_supports("avx512vnni");
     if (!std::strcmp(feature, "avxvnni")) return __builtin_cpu_supports("avxvnni") && __builtin_cpu_supports("avx2");
-    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
+    if (!std::strcmp(feature, "avx2")) return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
+    return false;
 #endif
 }
 #endif
@@ -1610,7 +1613,7 @@ extern "C" void sd_cpu_stream_copy(void* dst, const void* src, size_t bytes) {
     if (!bytes) return;
 #ifdef SD_X86
     static void (*const fn)(void*, const void*, size_t) = []() -> void (*)(void*, const void*, size_t) {
-        if (cpu_has("avx512f")) return stream_copy_avx512;
+        if (cpu_has("avx512")) return stream_copy_avx512;
         if (cpu_has("avx2")) return stream_copy_avx2;
         return nullptr;
     }();

@@ -43,7 +43,7 @@ enum Command {
         /// The bundle directory
         #[arg(short = 'm', long, value_name = "DIR")]
         model: PathBuf,
-        /// The bundle's model, as `straydog setup` lists it: Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash-1017, Qwen4-35B-A3B or Inkling-2-Mini (needed where another model has a bundle of the provider and quantization given)
+        /// The bundle's model, as `straydog setup` lists it: Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash-1214, Qwen4-35B-A3B or Inkling-2-Mini, or DeepSeek-V4.1-Flash-1017 where it is installed (needed where another model has a bundle of the provider and quantization given)
         #[arg(long = "model-name", value_name = "NAME")]
         model_name: Option<String>,
         /// The bundle's provider: ISTA-DASLab or Unsloth (needed where another provider has a bundle of the model and quantization given)

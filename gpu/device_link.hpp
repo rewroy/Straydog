@@ -86,7 +86,7 @@ __global__ void link_sum_kernel(const float* part, size_t count, uint32_t* state
 // than the three kernels below (a 3-row DeepSeek-V4.1 pass has 126 sums: 27.41 -> 27.11 ms, and a draft 2.50 -> 2.42). A
 // waiting block holds its unit and the last block must still start, so the grid stays within half the device's units.
 constexpr size_t link_grid_blocks = 32;
-constexpr size_t link_grid_floats = 64 * 1024;
+constexpr size_t link_grid_floats = 128 * 1024;
 __global__ void link_sum_grid_kernel(const float* part, size_t count, uint32_t* state, uint32_t* peer_flag, float* peer_inbox,
                                      const float* inbox, size_t capacity, uint64_t timeout, int accumulate, float* out) {
     __shared__ uint32_t sent;
@@ -336,7 +336,7 @@ int sd_op_linear_send(void* handle, int channel, const void* weights, int kind, 
                       uint64_t steps, float* output) {
     SD_OP_BEGIN
     const LinkTail tail = part_send_tail(value, channel);
-    if (!rows || !cols || cols > (uint64_t(1) << 24) || !steps || steps > uint64_t(gemv_max_vectors) || rows > tail.capacity / steps)
+    if (!rows || !cols || cols > (uint64_t(1) << 24) || !steps || steps > uint64_t(gemv_verify_vectors) || rows > tail.capacity / steps)
         throw std::runtime_error("invalid Straydog sent linear");
     const size_t row_bytes = matrix_row_bytes(kind, cols);
     op_span(value, weights, checked_product({rows, row_bytes}), "a weight matrix");

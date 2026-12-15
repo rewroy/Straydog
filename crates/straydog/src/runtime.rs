@@ -599,7 +599,7 @@ fn exit_status(status: &std::process::ExitStatus) -> String {
 /// request whose reset failed too keeps its original failure here: the request's own error says only that the reset failed (a GPU fault is
 /// found at the reset's wait), and the operation that faulted, with its file and line, was otherwise only in a --verbose log; and so does the
 /// line that says where in the request a fatal failure came (the prompt's read or the reply, the banks locked, the GPUs' budgets). A K/V
-/// grown ahead between requests is a line a growth, a few a conversation.
+/// grown ahead between requests is a line a growth, a few a conversation; a reply's loop let go (crate::loop_guard), a line a loop.
 fn stays_in_the_log(line: &str) -> bool {
     ["Straydog warm", "Straydog filled", "Straydog stopped warming", "Straydog cannot warm", "Straydog host banks", "Straydog speed first",
      "Straydog prefix", "Straydog conversation", "Straydog layer trace:", "Straydog CPU experts", "Straydog GPU read-only host registration:",
@@ -607,7 +607,8 @@ fn stays_in_the_log(line: &str) -> bool {
      "Straydog copies:", "Straydog row proofs:", "Straydog layer split", "Straydog expert slots by device", "Straydog pipelined",
      "Straydog state digest", "Straydog pass:", "Straydog assist profile:", "Straydog expert reuse", "Straydog vision", "Straydog row cache:",
      "Straydog DSpark calibration", "Straydog memory at the start", "PHASES ", "Straydog could not reset after a failed generation",
-     "Straydog failure place: ", "Straydog gather ahead", "Straydog host tier", "Straydog trees:", "Straydog K/V:", "WARN Straydog K/V:"]
+     "Straydog failure place: ", "Straydog gather ahead", "Straydog host tier", "Straydog trees:", "Straydog K/V:", "WARN Straydog K/V:",
+     "Straydog loop guard:"]
         .iter().any(|start| line.starts_with(start))
 }
 
@@ -2554,6 +2555,7 @@ mod tests {
     fn the_drafts_a_pass_offers_are_said_in_the_log() {
         assert!(stays_in_the_log("Straydog drafts: 0 18.2 ms/token, 1 16.9, 2 17.4 (accepted 0.93, 0.71); keeping 1"));
         assert!(stays_in_the_log("Straydog K/V: grown ahead between requests, 40960 -> 57344 positions in 0.28 s"));
+        assert!(stays_in_the_log("Straydog loop guard: a loop of 1-token blocks from token 1654 of the reply; 4 tokens let go"));
         assert!(stays_in_the_log("Straydog drafts: 0 41.0 ms/token, 1 23.8, 2 18.5, 3 16.5 (accepted 0.77, 0.56, 0.33); now 3 (was 1)"));
         assert!(stays_in_the_log("Straydog copies: 1 draft 5.9 ms/token, 3 drafts 4.8 (a pass of 2 rows 11.7, 4 rows 19.0 ms; kept 0.99); taking 3"));
         assert!(stays_in_the_log("Straydog host banks: 14 of 48 layers page-locked"));
