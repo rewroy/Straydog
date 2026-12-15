@@ -21,7 +21,7 @@ pub use settings::{write_settings, Settings, Written};
 /// The options of `straydog setup`.
 #[derive(Args, Debug, Clone, Default)]
 pub struct SetupArgs {
-    /// The model to set up (Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash-1214, DeepSeek-V4.1-Flash-1017, Qwen4-35B-A3B or Inkling-2-Mini): alone, its best bundle for this machine
+    /// The model to set up (Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash-1214, Qwen4-35B-A3B or Inkling-2-Mini; DeepSeek-V4.1-Flash-1017, offered no more, to set up an installation of it again): alone, its best bundle for this machine
     #[arg(long, value_name = "NAME")]
     pub model_name: Option<String>,
     /// The provider whose bundle to set up (ISTA-DASLab or Unsloth)
@@ -241,7 +241,10 @@ fn named(args: &SetupArgs, entries: &[Entry], fits: &[(u64, Fit)]) -> Result<Opt
     // (earlier releases' names name their bundles: DeepSeek-V4.1's GSQ-RCO-IQ2_XS is ISTA-DASLab's IQ2_XS)
     let pinned = straydog_engine::bundle::matching(model, provider, args.quant.as_deref());
     let label = |given: Option<&str>, label: &str| given.is_none_or(|given| label.eq_ignore_ascii_case(given));
+    // (a retired model's bundle where the labels name its model, or its bundle by an earlier release's name: an installation's own)
+    let retired_named = model.is_some() || args.quant.as_deref().is_some_and(straydog_engine::bundle::is_former_quant);
     let fitting: Vec<usize> = (0..entries.len())
+        .filter(|&index| entries[index].offered() || retired_named)
         .filter(|&index| {
             let id = entries[index].id;
             pinned.contains(&id) || label(model, id.model) && label(provider, id.provider) && args.quant.as_deref().is_none_or(|quant| quant == id.quant)
@@ -274,12 +277,12 @@ fn named(args: &SetupArgs, entries: &[Entry], fits: &[(u64, Fit)]) -> Result<Opt
     }
     let subset: Vec<Entry> = runs.iter().map(|&index| entries[index].clone()).collect();
     let subset_fits: Vec<Fit> = runs.iter().map(|&index| fits[index].1.clone()).collect();
-    Ok(catalog::recommend(&subset, &subset_fits).map(|index| runs[index]))
+    Ok(catalog::recommend_named(&subset, &subset_fits).map(|index| runs[index]))
 }
 
 /// Show the models that run here and let the person choose one.
 fn menu(talk: &mut Talk, entries: &[Entry], fits: &[(u64, Fit)], gpus: usize, recommended: usize) -> Result<usize, String> {
-    let offered: Vec<usize> = (0..entries.len()).filter(|&index| fits[index].1.runs()).collect();
+    let offered: Vec<usize> = (0..entries.len()).filter(|&index| entries[index].offered() && fits[index].1.runs()).collect();
     talk.say("Models that can run here (download size; what each needs):");
     for (number, &index) in offered.iter().enumerate() {
         let entry = &entries[index];
@@ -290,7 +293,7 @@ fn menu(talk: &mut Talk, entries: &[Entry], fits: &[(u64, Fit)], gpus: usize, re
         talk.say(&format!("       needs {} of VRAM at the least{limited}; {}", catalog::tenths(catalog::min_vram(entry, gpus, *context)), fit.note(entry)));
     }
     let left: Vec<String> = (0..entries.len())
-        .filter(|&index| !fits[index].1.runs())
+        .filter(|&index| entries[index].offered() && !fits[index].1.runs())
         .map(|index| format!("{} ({})", entries[index].name(), fits[index].1.note(&entries[index])))
         .collect();
     if !left.is_empty() {
@@ -473,7 +476,8 @@ fn listing(entries: &[Entry], machine: &Machine) -> serde_json::Value {
     let fits: Vec<(u64, Fit)> = entries.iter().map(|entry| catalog::fit_at_best_context(entry, machine)).collect();
     let verdicts: Vec<Fit> = fits.iter().map(|(_, fit)| fit.clone()).collect();
     let recommended = catalog::recommend(entries, &verdicts);
-    let bundles: Vec<serde_json::Value> = entries.iter().zip(&fits).enumerate().map(|(index, (entry, (context, fit)))| {
+    // (a retired model's bundles are no choice to list: bundle::RETIRED)
+    let bundles: Vec<serde_json::Value> = entries.iter().zip(&fits).enumerate().filter(|(_, (entry, _))| entry.offered()).map(|(index, (entry, (context, fit)))| {
         let extras = entry.default_extras();
         serde_json::json!({
             "model": entry.id.model,
@@ -726,7 +730,7 @@ mod tests {
         assert!(said.contains("2 x GPU (31.9 GiB each)") || said.contains("GPUs (ROCm/HIP)"), "{said}");
         let first = said.lines().find(|line| line.contains("1) ")).unwrap_or_default();
         assert!(first.contains("DeepSeek-V4.1-Flash-1214") && first.contains("Unsloth") && first.contains("UD-IQ1_M") && first.contains("recommended"), "{said}");
-        assert!(said.contains("Please give a number from 1 to 16."), "{said}");
+        assert!(said.contains("Please give a number from 1 to 12."), "{said}");
         assert_eq!(outcome.bundle, straydog_engine::bundle::Id { model: straydog_engine::bundle::DEEPSEEK_1214, provider: straydog_engine::bundle::UNSLOTH, quant: "UD-IQ1_M" });
         assert_eq!(outcome.extras, [Extra::Vision]);
         assert_eq!(outcome.place.bundle, root.join("models").join("DeepSeek-V4.1-Flash-1214").join("Unsloth-UD-IQ1_M"));
@@ -765,6 +769,7 @@ mod tests {
         // by model name, in any case: its best bundle for the machine
         let outcome = ask(SetupArgs { model_name: Some("qwen3.8-flash-next".into()), ..SetupArgs::default() }, &small).unwrap();
         assert_eq!(outcome.bundle, catalog::tests::unsloth("UD-IQ1_S"));
+        // (a retired model's bundle where its model is named, by an earlier release's name too: an installation set up again)
         let outcome = ask(SetupArgs { model_name: Some("DeepSeek-V4.1-Flash".into()), ..SetupArgs::default() }, &two_r9700s()).unwrap();
         assert_eq!(outcome.bundle, straydog_engine::bundle::Id { model: straydog_engine::bundle::DEEPSEEK, provider: straydog_engine::bundle::UNSLOTH, quant: "UD-IQ1_M" });
         // a bundle by its labels: UD-IQ1_M is a bundle of both models, so it needs the model named; a provider alone takes its best
@@ -816,7 +821,10 @@ mod tests {
         let entries = catalog::pinned().unwrap();
         let listed = listing(&entries, &two_r9700s());
         let bundles = listed["bundles"].as_array().unwrap();
-        assert_eq!(bundles.len(), entries.len());
+        // (all but a retired model's: DeepSeek-V4.1-Flash-1017's four)
+        assert_eq!(bundles.len(), entries.iter().filter(|entry| entry.offered()).count());
+        assert_eq!(bundles.len(), entries.len() - 4);
+        assert!(bundles.iter().all(|bundle| bundle["model"] != "DeepSeek-V4.1-Flash-1017"));
         let recommended: Vec<_> = bundles.iter().filter(|bundle| bundle["recommended"] == true).collect();
         assert_eq!(recommended.len(), 1);
         assert_eq!((recommended[0]["provider"].as_str(), recommended[0]["quant"].as_str()), (Some("Unsloth"), Some("UD-IQ1_M")));
@@ -834,7 +842,7 @@ mod tests {
         assert_eq!((q38["provider"].as_str(), q38["creator"].as_str()), (Some("ISTA-DASLab"), Some("Qwen")));
         // each bundle's most context: its model's, whatever this machine is recommended
         for bundle in bundles {
-            let most = if bundle["model"] == "DeepSeek-V4.1-Flash-1214" || bundle["model"] == "DeepSeek-V4.1-Flash-1017" || bundle["model"] == "Inkling-2-Mini" { 1_048_576 } else { 262_144 };
+            let most = if bundle["model"] == "DeepSeek-V4.1-Flash-1214" || bundle["model"] == "Inkling-2-Mini" { 1_048_576 } else { 262_144 };
             assert_eq!(bundle["context_max"].as_u64(), Some(most), "{bundle}");
             assert!(bundle["context"].as_u64().unwrap() <= most);
         }

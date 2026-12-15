@@ -17,10 +17,14 @@ pub const VERITY: &str = include_str!("asset_verity.json");
 pub const MODEL: &str = "Qwen3.8-Flash-Next";
 /// Qwen4-35B-A3B: Qwen3.8-Flash-Next's architecture at a smaller size ([`crate::shape`]).
 pub const QWEN4: &str = "Qwen4-35B-A3B";
-/// The model of the bundles read on demand (1017 release).
+/// DeepSeek-V4.1-Flash-1017: pinned for the installations that have it, set up no more ([`RETIRED`]).
 pub const DEEPSEEK: &str = "DeepSeek-V4.1-Flash-1017";
-/// DeepSeek-V4.1-Flash-1214: upgraded release on the same `deepseek41` architecture.
+/// DeepSeek-V4.1-Flash-1214: the DeepSeek-V4.1 that setup offers, on the same `deepseek41` architecture.
 pub const DEEPSEEK_1214: &str = "DeepSeek-V4.1-Flash-1214";
+/// Models whose bundles stay pinned, so that an installation that has one starts checked as before (its DSpark drafter and
+/// vision encoder too), but that setup no longer offers or recommends, nor sets up unless the model is named: a later release
+/// replaced them, and they are tested and measured no more.
+pub const RETIRED: [&str; 1] = [DEEPSEEK];
 /// Inkling-2-Mini, read on demand from its one GGUF (crate::arch::inkling2).
 pub const INKLING: &str = "Inkling-2-Mini";
 /// The bundles' providers: who quantized the model.
@@ -242,6 +246,11 @@ const FORMER_QUANTS: [(&str, Id); 2] = [
     ("GSQ-RCO-IQ2_XXS", Id { model: DEEPSEEK, provider: ISTA, quant: "IQ2_XXS" }),
 ];
 const FORMER_MODELS: [(&str, &str); 1] = [("DeepSeek-V4.1-Flash", DEEPSEEK)];
+
+/// Whether `quant` is a name an earlier release gave a bundle ([`FORMER_QUANTS`]): it names its bundle's model too.
+pub fn is_former_quant(quant: &str) -> bool {
+    FORMER_QUANTS.iter().any(|(former, _)| *former == quant)
+}
 
 /// A model with pinned bundles: who made it and the license its weights are under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

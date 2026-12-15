@@ -9,7 +9,7 @@
 
 A local inference engine with an OpenAI-compatible server, packaged as one executable per GPU
 backend. It serves pinned GGUF bundles of **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash-1214**,
-**DeepSeek-V4.1-Flash-1017**, **Qwen4-35B-A3B** and **Inkling-2-Mini**.
+**Qwen4-35B-A3B** and **Inkling-2-Mini**.
 
 Supported platforms:
 - **Linux + AMD GPUs (ROCm)** — primary ROCm/HIP target (RDNA4 by default).
@@ -117,10 +117,6 @@ recommended ahead of ISTA-DASLab bundles by `straydog setup`.
 | Model | Provider | Quantization | Size | Notes |
 | --- | --- | --- | ---: | --- |
 | DeepSeek-V4.1-Flash-1214 | Unsloth | `UD-IQ1_M` | 250.4 GB | recommended |
-| DeepSeek-V4.1-Flash-1017 | Unsloth | `UD-IQ1_M` | 250.4 GB | |
-| | Unsloth | `UD-IQ2_XXS` | 300.5 GB | |
-| | ISTA-DASLab | `IQ2_XXS` | 248.8 GB | GSQ-RCO; faster when VRAM is short |
-| | ISTA-DASLab | `IQ2_XS` | 265.8 GB | GSQ-RCO |
 | Qwen3.8-Flash-Next | Unsloth | `UD-IQ3_XXS` | 83.6 GB | Dynamic V3.1 |
 | | Unsloth | `UD-IQ2_XS` | 75.8 GB | |
 | | Unsloth | `UD-IQ1_M` | 68.0 GB | |
@@ -133,8 +129,11 @@ recommended ahead of ISTA-DASLab bundles by `straydog setup`.
 | Inkling-2-Mini | Unsloth | `UD-Q4_K_XL` | 17.6 GB | Apache-2.0; whole in VRAM |
 | | Unsloth | `UD-Q8_K_XL` | 22.9 GB | |
 
-Settings written by `0.1.3` and earlier (`GSQ-RCO-IQ2_XXS`, `GSQ-RCO-IQ2_XS`, `DeepSeek-V4.1-Flash`)
-continue to map to the corresponding ISTA-DASLab bundles automatically.
+DeepSeek-V4.1-Flash-1017's bundles (Unsloth `UD-IQ1_M` and `UD-IQ2_XXS`, ISTA-DASLab `IQ2_XXS` and
+`IQ2_XS`) stay pinned: an installation that has one starts checked as before, with its DSpark drafter
+and vision encoder. `straydog setup` no longer offers or recommends them, and sets one up only when
+its model is named. Settings written by `0.1.3` and earlier (`GSQ-RCO-IQ2_XXS`, `GSQ-RCO-IQ2_XS`,
+`DeepSeek-V4.1-Flash`) continue to map to the corresponding ISTA-DASLab bundles automatically.
 
 GGUF files of these models that no release pins (another quantization, a file you made) start too:
 give their directory (or one of their files) as `-m`. They must be the model's architecture at a size

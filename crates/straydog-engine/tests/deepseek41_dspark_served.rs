@@ -3,7 +3,7 @@
 //! verify passes and rewinds, resets and checkpoints, so that a draft never reads another sequence's.
 //!
 //! cargo test -p straydog-engine --features hip --test deepseek41_dspark_served, with STRAYDOG_DS41 (the
-//! GSQ-RCO IQ2_XS bundle directory (STRAYDOG_DS41_QUANT=GSQ-RCO-IQ2_XXS for the IQ2_XXS one), its verity trees in .straydog there, DSpark's file in its dspark
+//! pinned bundle directory (DeepSeek-V4.1-Flash-1214's UD-IQ1_M, or STRAYDOG_DS41_QUANT's), its verity trees in .straydog there, DSpark's file in its dspark
 //! directory or beside it); under the GPU lock.
 #![cfg(any(feature = "hip", feature = "cuda"))]
 
@@ -64,7 +64,7 @@ fn assert_alike(a: &Draft, b: &Draft, what: &str) {
 
 #[test]
 fn greedy_tokens_are_those_without_the_drafter_and_its_history_follows_the_sequence() {
-    let Some(root) = common::model_env("STRAYDOG_DS41", "the DeepSeek-V4.1 GSQ-RCO IQ2_XS bundle directory") else { return };
+    let Some(root) = common::model_env("STRAYDOG_DS41", "a pinned DeepSeek-V4.1 bundle directory (1214's UD-IQ1_M, or STRAYDOG_DS41_QUANT's)") else { return };
     let root = PathBuf::from(root);
     let settings = Settings {
         devices: vec![0, 1], split_mode: SplitMode::Experts, vram_bytes: vec![28 << 30; 2], context: 16384, batch: 2048,

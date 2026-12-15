@@ -20,7 +20,7 @@
 //! KLs' 0.53, 1.09, 1.39, 2.60, 1.15 and 1.23; these three hold the two that failed alone (1.91 and 1.67): together 1.38 and 1.44.
 //!
 //! About 14 minutes (nine placements of the model). cargo test -p straydog-engine --features hip --test deepseek41_slot_wmma, with STRAYDOG_DS41 (the
-//! GSQ-RCO IQ2_XS bundle directory (STRAYDOG_DS41_QUANT=GSQ-RCO-IQ2_XXS for the IQ2_XXS one), its verity trees in .straydog there); under the GPU lock.
+//! pinned bundle directory (DeepSeek-V4.1-Flash-1214's UD-IQ1_M, or STRAYDOG_DS41_QUANT's), its verity trees in .straydog there); under the GPU lock.
 #![cfg(any(feature = "hip", feature = "cuda"))]
 
 mod common;
@@ -61,7 +61,7 @@ fn best(logits: &[f32]) -> usize {
 
 #[test]
 fn an_fp16_pass_through_the_grouped_kernels_is_as_accurate_as_the_expanded_gemms() {
-    let Some(root) = common::model_env("STRAYDOG_DS41", "the DeepSeek-V4.1 GSQ-RCO IQ2_XS bundle directory") else { return };
+    let Some(root) = common::model_env("STRAYDOG_DS41", "a pinned DeepSeek-V4.1 bundle directory (1214's UD-IQ1_M, or STRAYDOG_DS41_QUANT's)") else { return };
     let root = PathBuf::from(root);
     let documents = [include_str!("data/ds41_slot_wmma/a.txt"), include_str!("data/ds41_slot_wmma/b.txt"), include_str!("data/ds41_slot_wmma/c.txt")];
     // A run's prompt logits and its first layers' window rings (device 0's), in F32 or FP16, through
