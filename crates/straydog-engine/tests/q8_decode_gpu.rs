@@ -49,10 +49,16 @@ impl Random {
             19 => (256, 50),
             22 => (256, 82),
             29 => (256, 56),
+            39 => (32, 17),
             _ => panic!("no format {kind}"),
         };
         let mut out: Vec<u8> = (0..values / per * bytes).map(|_| self.next() as u8).collect();
         for block in out.chunks_exact_mut(bytes) {
+            if kind == 39 {
+                // (MXFP4's E8M0 scale exponent is its first byte; keep small finite exponents)
+                block[0] = 120 + (block[0] & 7);
+                continue;
+            }
             if kind == 29 {
                 // (IQ1_M's FP16 scale is spread over the top nibbles of four of its scale words)
                 block[49] &= 0x0f;
@@ -297,7 +303,7 @@ fn q8_expert_gate_up_matches_the_quantized_input_on_the_host() {
     let mut gpu = Backend::new(0, 1 << 30).unwrap();
     let mut random = Random(0x5be0_cd19_137e_2179);
     let (hidden, ffn, routes, clamp) = (2048usize, 512usize, 2usize, 10.0f32);
-    for kind in [16u32, 17, 22, 13] {
+    for kind in [16u32, 17, 22, 13, 39] {
         // two experts, each its gate, up and down (down unused: the gate/up stage alone)
         let gate_bytes = random.blocks(kind, ffn * hidden).len();
         let down_bytes = random.blocks(16, hidden * ffn).len();
@@ -351,7 +357,7 @@ fn q8_expert_down_matches_the_quantized_product_on_the_host() {
     let mut random = Random(0x3c6e_f372_fe94_f82b);
     let (hidden, ffn, routes, tokens, experts) = (1536usize, 768usize, 3usize, 3usize, 4usize);
     // (IQ2_S's down stays on the F32 kernels; IQ1_M's takes the Q8 ones since eb4c279, IQ1_S's since 5e0fe12)
-    for kind in [16u32, 17, 22, 13, 29, 19] {
+    for kind in [16u32, 17, 22, 13, 29, 19, 39] {
         // an expert's slot: gate and up (IQ2_XXS, unused: the down stage alone), then its down matrix
         let gate_bytes = random.blocks(16, ffn * hidden).len();
         let down_bytes = random.blocks(kind, hidden * ffn).len();

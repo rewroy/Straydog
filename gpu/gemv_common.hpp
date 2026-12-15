@@ -788,6 +788,14 @@ __device__ __forceinline__ uint32_t gemv_fp4(uint32_t nibbles) {
     const uint32_t mask = ((nibbles >> 3) & 0x01010101u) * 0xFFu;
     return (low & ~mask) | (high & mask);
 }
+// MXFP4 doubled E2M1 values as signed INT8 ({0, +-1, +-2, +-3, +-4, +-6, +-8, +-12}) for INT8 dot4.
+__device__ __forceinline__ uint32_t gemv_fp4_signed(uint32_t nibbles) {
+    const uint32_t select = nibbles & 0x07070707u;
+    const uint32_t low = gemv_perm(0x0C080604u, 0x03020100u, select);
+    const uint32_t high = gemv_perm(0xF4F8FAFCu, 0xFDFEFF00u, select);
+    const uint32_t mask = ((nibbles >> 3) & 0x01010101u) * 0xFFu;
+    return (low & ~mask) | (high & mask);
+}
 // A 17-byte block starts at any byte: its codes are read as four realigned words.
 template<> struct GemvFormat<39> {
     static constexpr size_t elements = 32, alignment = 1;
