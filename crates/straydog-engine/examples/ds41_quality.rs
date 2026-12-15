@@ -421,7 +421,8 @@ fn main() -> Result<(), String> {
             let loading = std::time::Instant::now();
             // (the counts served on these devices: each engine's budget here is 31 GiB a device)
             let counts = straydog_engine::arch::deepseek41::drafter::resident_counts((31u64 << 30) * tp as u64)?;
-            let drafter = Drafter::load(&mut engines[0].beside()?, draft, &files, vocabulary, counts)?;
+            let ranking = straydog_engine::arch::deepseek41::drafter::ranking_for(&draft.header);
+            let drafter = Drafter::load(&mut engines[0].beside()?, draft, &files, vocabulary, counts, ranking)?;
             println!("dspark: loaded in {:.1} s", loading.elapsed().as_secs_f64());
             Some(drafter)
         }

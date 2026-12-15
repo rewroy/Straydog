@@ -47,12 +47,32 @@ const SINKHORN: u64 = 20;
 const CLAMP: f32 = 10.0;
 /// Each stage's routed experts by how often DSpark's drafts routed to them, most first: route dumps
 /// of nine prompts (six probes, an essay, a tool call, code), generated and teacher forced, 26K
-/// routes a stage (2026-10-25). A stage uses few: 98% of its routes go to its first 87, 50 and 29.
+/// routes a stage (2026-10-25, DeepSeek-V4.1-Flash-1017). A stage uses few: 98% of its routes go to its first 87, 50 and 29.
 const RANKING: [[u8; EXPERTS]; 3] = [
     [97, 43, 36, 85, 8, 121, 92, 19, 93, 95, 109, 33, 61, 17, 72, 45, 73, 5, 101, 3, 110, 47, 71, 24, 124, 27, 67, 69, 117, 42, 68, 96, 14, 59, 87, 23, 39, 65, 113, 77, 115, 26, 15, 76, 51, 34, 58, 6, 13, 75, 123, 100, 31, 63, 62, 120, 57, 83, 49, 46, 35, 60, 21, 119, 66, 112, 64, 125, 70, 4, 99, 108, 50, 111, 53, 118, 89, 82, 98, 122, 20, 22, 79, 48, 28, 114, 106, 78, 90, 11, 102, 107, 54, 74, 86, 7, 38, 105, 104, 2, 88, 41, 52, 126, 84, 16, 30, 56, 81, 80, 32, 37, 29, 0, 1, 9, 10, 12, 18, 25, 40, 44, 55, 91, 94, 103, 116, 127],
     [121, 109, 61, 98, 78, 113, 126, 56, 58, 82, 71, 26, 29, 114, 5, 49, 24, 32, 10, 35, 79, 45, 100, 77, 53, 122, 66, 52, 74, 42, 76, 90, 97, 111, 39, 123, 63, 27, 21, 89, 28, 3, 62, 36, 22, 1, 18, 102, 115, 31, 25, 60, 116, 55, 73, 37, 7, 11, 125, 101, 68, 64, 118, 107, 110, 41, 19, 46, 95, 80, 96, 23, 47, 120, 30, 6, 124, 57, 51, 65, 43, 0, 2, 4, 8, 9, 12, 13, 14, 15, 16, 17, 20, 33, 34, 38, 40, 44, 48, 50, 54, 59, 67, 69, 70, 72, 75, 81, 83, 84, 85, 86, 87, 88, 91, 92, 93, 94, 99, 103, 104, 105, 106, 108, 112, 117, 119, 127],
     [19, 58, 97, 98, 81, 127, 103, 16, 9, 17, 78, 38, 102, 12, 116, 6, 52, 101, 39, 83, 53, 27, 118, 45, 122, 88, 21, 120, 84, 67, 96, 93, 47, 110, 14, 51, 111, 61, 13, 80, 54, 85, 40, 15, 82, 49, 59, 77, 11, 66, 79, 94, 5, 91, 119, 112, 0, 1, 2, 3, 4, 7, 8, 10, 18, 20, 22, 23, 24, 25, 26, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 41, 42, 43, 44, 46, 48, 50, 55, 56, 57, 60, 62, 63, 64, 65, 68, 69, 70, 71, 72, 73, 74, 75, 76, 86, 87, 89, 90, 92, 95, 99, 100, 104, 105, 106, 107, 108, 109, 113, 114, 115, 117, 121, 123, 124, 125, 126]
 ];
+
+/// DeepSeek-V4.1-Flash-1214 DSpark routed expert ranking by frequency (code, prose, reasoning, tool, Japanese, agent; 2026-12-15).
+/// The 1017 ranking covered only 85.6/86.0/85.8% of 1214 routes at 87/50/29 (masking top experts like stage-0 #37 and stage-1 #108/#70);
+/// this ranking covers 96.8/95.4/93.3% at 87/50/29 and 98.0% per stage at 93/60/39.
+const RANKING_1214: [[u8; EXPERTS]; 3] = [
+    [42, 45, 37, 120, 36, 97, 85, 69, 87, 109, 43, 92, 61, 95, 72, 125, 41, 8, 3, 123, 93, 78, 126, 49, 4, 24, 13, 63, 47, 5, 64, 124, 15, 101, 53, 110, 96, 2, 29, 35, 27, 71, 57, 62, 19, 56, 17, 28, 33, 23, 58, 59, 83, 6, 20, 88, 113, 60, 14, 34, 77, 82, 26, 105, 106, 118, 119, 21, 65, 73, 99, 0, 31, 100, 117, 68, 70, 46, 48, 51, 67, 111, 30, 50, 75, 79, 98, 108, 11, 54, 115, 122, 7, 9, 66, 76, 22, 39, 80, 89, 121, 74, 114, 52, 86, 90, 107, 112, 55, 84, 104, 1, 10, 12, 16, 18, 25, 32, 38, 40, 44, 81, 91, 94, 102, 103, 116, 127],
+    [121, 98, 71, 58, 82, 109, 56, 61, 108, 53, 18, 78, 24, 70, 77, 115, 113, 114, 74, 66, 7, 45, 26, 125, 27, 79, 32, 21, 49, 46, 60, 90, 76, 94, 111, 39, 52, 5, 62, 126, 29, 28, 35, 55, 97, 10, 41, 68, 123, 22, 95, 36, 19, 31, 116, 3, 25, 80, 12, 100, 101, 47, 89, 122, 124, 11, 50, 63, 1, 73, 107, 102, 120, 23, 37, 44, 64, 75, 96, 110, 0, 2, 4, 6, 8, 9, 13, 14, 15, 16, 17, 20, 30, 33, 34, 38, 40, 42, 43, 48, 51, 54, 57, 59, 65, 67, 69, 72, 81, 83, 84, 85, 86, 87, 88, 91, 92, 93, 99, 103, 104, 105, 106, 112, 117, 118, 119, 127],
+    [19, 97, 9, 58, 81, 116, 103, 101, 6, 127, 12, 78, 52, 83, 84, 94, 98, 40, 96, 17, 85, 88, 93, 120, 27, 14, 109, 21, 10, 13, 118, 39, 38, 51, 53, 80, 69, 122, 20, 110, 45, 49, 61, 16, 67, 15, 43, 47, 111, 1, 112, 46, 59, 91, 119, 0, 2, 3, 4, 5, 7, 8, 11, 18, 22, 23, 24, 25, 26, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 41, 42, 44, 48, 50, 54, 55, 56, 57, 60, 62, 63, 64, 65, 66, 68, 70, 71, 72, 73, 74, 75, 76, 77, 79, 82, 86, 87, 89, 90, 92, 95, 99, 100, 102, 104, 105, 106, 107, 108, 113, 114, 115, 117, 121, 123, 124, 125, 126],
+];
+
+/// The per-stage routed expert frequency ranking matching this DSpark GGUF header (`1214` vs `1017`).
+pub fn ranking_for(header: &straydog_gguf::ModelHeader) -> &'static [[u8; EXPERTS]; 3] {
+    let text = |key: &str| match header.metadata.get(key) {
+        Some(straydog_gguf::Metadata::Text(value)) => Some(value.as_str()),
+        _ => None,
+    };
+    let is_1214 = text("general.version") == Some("1214")
+        || text("general.name").is_some_and(|name| name.contains("1214"));
+    if is_1214 { &RANKING_1214 } else { &RANKING }
+}
 
 /// The routed experts each stage keeps resident unless told otherwise: their first 48, 28 and 16 of
 /// [`RANKING`], 1.7 of the 7.2 GB of routed experts. The first 87, 50 and 29 (98% of its routes, 3.1 GB)
@@ -94,10 +114,10 @@ fn parse_counts(setting: Option<&str>, engine_vram: u64) -> Result<[usize; 3]> {
 }
 
 /// The routed experts a stage keeps resident (`count` of them), in slot order: its first `count` of
-/// [`RANKING`]. A draft routes among those alone (the router's bias keeps the others out of its
+/// `ranking`. A draft routes among those alone (the router's bias keeps the others out of its
 /// top 3), so the drafter takes the target's expert store only their bytes.
-fn resident(stage: usize, count: usize) -> Vec<usize> {
-    RANKING[stage][..count].iter().map(|&expert| expert as usize).collect()
+fn resident(ranking: &[[u8; EXPERTS]; 3], stage: usize, count: usize) -> Vec<usize> {
+    ranking[stage][..count].iter().map(|&expert| expert as usize).collect()
 }
 const SCALE: f32 = 1.5;
 const FEATURES: usize = 3 * WIDTH;
@@ -335,7 +355,8 @@ fn replay(gpu: &mut Backend, key: Option<u64>, ran: bool, ops: impl FnOnce(&mut 
 
 impl Part {
     /// Load this device's (`index` of `count`) part of DSpark.
-    fn load(gpu: &mut Backend, draft: &impl Tensors, index: usize, count: usize, head_rows: usize, counts: [usize; 3]) -> Result<Part> {
+    fn load(gpu: &mut Backend, draft: &impl Tensors, index: usize, count: usize, head_rows: usize, counts: [usize; 3],
+            ranking: &[[u8; EXPERTS]; 3]) -> Result<Part> {
         let (heads, groups, ffn) = (HEADS / count, GROUPS / count, FFN / count);
         let mut stages = Vec::new();
         let (mut experts, mut shared_expert) = (None, None);
@@ -345,7 +366,7 @@ impl Part {
             let whole = |gpu: &mut Backend, suffix: &str, kind: u32, dims: &[usize]| upload(gpu, draft, &name(suffix), kind, dims);
             let routed = [t("ffn_gate_exps.weight", 39, &[WIDTH, FFN, EXPERTS])?, t("ffn_up_exps.weight", 39, &[WIDTH, FFN, EXPERTS])?,
                           t("ffn_down_exps.weight", 39, &[FFN, WIDTH, EXPERTS])?];
-            let kept = resident(stage, resident_count);
+            let kept = resident(ranking, stage, resident_count);
             let (slots, slot) = expert_slots(gpu, &routed, &kept, index * ffn, ffn)?;
             let table = gpu.buffer(EXPERTS as u64 * 8)?;
             // (an expert not kept is never routed to: its entry is the first slot's)
@@ -566,8 +587,9 @@ pub fn footprint(index: usize, devices: usize, vocabulary: usize, resident: [usi
 
 impl Drafter {
     /// Load DSpark (`draft`, checked by [`super::dspark::Dspark`]) onto a target engine's devices,
-    /// split among them, keeping `counts` of each stage's routed experts ([`resident_counts`]); its head is theirs ([`Beside`]).
-    pub fn load(devices: &mut [Beside<'_>], draft: &impl Tensors, target: &impl Tensors, vocabulary: usize, counts: [usize; 3]) -> Result<Drafter> {
+    /// split among them, keeping `counts` of each stage's routed experts ([`resident_counts`]) in `ranking` order ([`ranking_for`]); its head is theirs ([`Beside`]).
+    pub fn load(devices: &mut [Beside<'_>], draft: &impl Tensors, target: &impl Tensors, vocabulary: usize, counts: [usize; 3],
+                ranking: &[[u8; EXPERTS]; 3]) -> Result<Drafter> {
         let count = devices.len();
         if count == 0 || !HEADS.is_multiple_of(count) || !GROUPS.is_multiple_of(count) || !FFN.is_multiple_of(32 * count) {
             return Err(format!("DSpark does not split among {count} devices"));
@@ -584,7 +606,7 @@ impl Drafter {
         }
         let mut parts = Vec::new();
         for (index, device) in devices.iter_mut().enumerate() {
-            parts.push(Part::load(device.gpu, draft, index, count, device.head_rows, counts)?);
+            parts.push(Part::load(device.gpu, draft, index, count, device.head_rows, counts, ranking)?);
         }
         let gpu = &mut *devices[0].gpu;
         let head_rows = devices[0].head_rows;
@@ -950,8 +972,13 @@ pub struct Stats {
 /// The run's passes scale the whole shape, so no width's cost is left to go stale.
 const EXTRA_COST: [f64; MAX_SLOTS - 1] = [0.6, 1.1, 1.8];
 /// The scale of [`EXTRA_COST`] a run may show (clamped, so one pass that waited on the drive does
-/// not make a width look too dear ever to be tried again).
-const EXTRA_RANGE: (f64, f64) = (0.4, 2.0);
+/// not make a width look too dear ever to be tried again). Lower bound 0.15 lets warm multi-row
+/// passes (e.g. UD-IQ1_M on two R9700s at ~1.18/1.36/1.49x a 1-row pass) price width 3 accurately.
+const EXTRA_RANGE: (f64, f64) = (0.15, 2.0);
+/// Initial running mean of milliseconds saved on a new context: tolerates a single missed 2-row
+/// verify pass at the start of a response without triggering an immediate 16-round pause, while
+/// still pausing within a few rounds when drafts do not pay.
+const INITIAL_SAVED_MS: f64 = 1.8;
 
 /// Where a [`Policy`] starts before it has seen the passes of the run: a one-row pass's
 /// milliseconds and a draft's.
@@ -989,7 +1016,7 @@ impl Default for Policy {
 impl Policy {
     /// With a first guess at a one-row pass's and a draft's milliseconds.
     pub fn new(pass_ms: f64, draft_ms: f64) -> Policy {
-        Policy { unit_ms: pass_ms, extra: 1.0, draft_ms, skill: 1.0, chosen: (0, 0.0), saved: 1.0, pass_ms, paused: 0, stats: Stats::default(),
+        Policy { unit_ms: pass_ms, extra: 1.0, draft_ms, skill: 1.0, chosen: (0, 0.0), saved: INITIAL_SAVED_MS, pass_ms, paused: 0, stats: Stats::default(),
                  last: Vec::new(), seen: [[(0, 0); 11]; MAX_SLOTS - 1], since_line: 0 }
     }
 
@@ -1088,7 +1115,7 @@ impl Policy {
 
     /// A new context: no pause, no verdict on the drafter.
     pub fn reset(&mut self) {
-        (self.paused, self.skill, self.chosen, self.saved) = (0, 1.0, (0, 0.0), 1.0);
+        (self.paused, self.skill, self.chosen, self.saved) = (0, 1.0, (0, 0.0), INITIAL_SAVED_MS);
     }
 
     /// The draft's tokens to verify (0 to `most`, at most a pass's rows less one): the width with
@@ -1218,14 +1245,35 @@ mod tests {
             assert!(parse_counts(Some(wrong), 60 << 30).is_err(), "{wrong}");
         }
         // every stage ranks each of its experts once, and the default keeps the ones most used
-        for ranking in RANKING {
-            let mut seen = [false; EXPERTS];
-            ranking.iter().for_each(|&expert| seen[expert as usize] = true);
-            assert!(seen.iter().all(|&expert| expert));
+        for ranking in [&RANKING, &RANKING_1214] {
+            for stage in ranking {
+                let mut seen = [false; EXPERTS];
+                stage.iter().for_each(|&expert| seen[expert as usize] = true);
+                assert!(seen.iter().all(|&expert| expert));
+            }
         }
-        assert_eq!(resident(2, 29).len(), 29);
-        assert_eq!(resident(0, 128).len(), EXPERTS);
-        assert_eq!(&resident(1, 3), &[121, 109, 61]);
+        assert_eq!(resident(&RANKING, 2, 29).len(), 29);
+        assert_eq!(resident(&RANKING, 0, 128).len(), EXPERTS);
+        assert_eq!(&resident(&RANKING, 1, 3), &[121, 109, 61]);
+        assert_eq!(&resident(&RANKING_1214, 0, 3), &[42, 45, 37]);
+        let header = |version: &str, name: &str| straydog_gguf::ModelHeader {
+            architecture: "deepseek41".into(),
+            declared_context: None,
+            alignment: 32,
+            data_offset: 0,
+            file_bytes: 0,
+            shard_index: 0,
+            shard_count: 1,
+            tensors: Vec::new(),
+            integer_arrays: std::collections::BTreeMap::new(),
+            metadata: std::collections::BTreeMap::from([
+                ("general.version".into(), straydog_gguf::Metadata::Text(version.into())),
+                ("general.name".into(), straydog_gguf::Metadata::Text(name.into())),
+            ]),
+        };
+        assert_eq!(ranking_for(&header("1017", "DeepSeek-V4.1-Flash-1017-DSpark")), &RANKING);
+        assert_eq!(ranking_for(&header("1214", "DeepSeek-V4.1-Flash-1214-DSpark")), &RANKING_1214);
+        assert_eq!(ranking_for(&header("", "DeepSeek-V4.1-Flash-1214")), &RANKING_1214);
     }
 
     /// The VRAM placement counts for DSpark: all its experts and one device is the file's size and
