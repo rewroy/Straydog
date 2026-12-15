@@ -21,7 +21,7 @@ pub use settings::{write_settings, Settings, Written};
 /// The options of `straydog setup`.
 #[derive(Args, Debug, Clone, Default)]
 pub struct SetupArgs {
-    /// The model to set up (Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash-1017, Qwen4-35B-A3B or Inkling-2-Mini): alone, its best bundle for this machine
+    /// The model to set up (Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash-1214, DeepSeek-V4.1-Flash-1017, Qwen4-35B-A3B or Inkling-2-Mini): alone, its best bundle for this machine
     #[arg(long, value_name = "NAME")]
     pub model_name: Option<String>,
     /// The provider whose bundle to set up (ISTA-DASLab or Unsloth)
@@ -725,16 +725,16 @@ mod tests {
         println!("{said}");
         assert!(said.contains("2 x GPU (31.9 GiB each)") || said.contains("GPUs (ROCm/HIP)"), "{said}");
         let first = said.lines().find(|line| line.contains("1) ")).unwrap_or_default();
-        assert!(first.contains("DeepSeek-V4.1-Flash-1017") && first.contains("Unsloth") && first.contains("UD-IQ1_M") && first.contains("recommended"), "{said}");
-        assert!(said.contains("Please give a number from 1 to 15."), "{said}");
-        assert_eq!(outcome.bundle, straydog_engine::bundle::Id { model: straydog_engine::bundle::DEEPSEEK, provider: straydog_engine::bundle::UNSLOTH, quant: "UD-IQ1_M" });
+        assert!(first.contains("DeepSeek-V4.1-Flash-1214") && first.contains("Unsloth") && first.contains("UD-IQ1_M") && first.contains("recommended"), "{said}");
+        assert!(said.contains("Please give a number from 1 to 16."), "{said}");
+        assert_eq!(outcome.bundle, straydog_engine::bundle::Id { model: straydog_engine::bundle::DEEPSEEK_1214, provider: straydog_engine::bundle::UNSLOTH, quant: "UD-IQ1_M" });
         assert_eq!(outcome.extras, [Extra::Vision]);
-        assert_eq!(outcome.place.bundle, root.join("models").join("DeepSeek-V4.1-Flash-1017").join("Unsloth-UD-IQ1_M"));
+        assert_eq!(outcome.place.bundle, root.join("models").join("DeepSeek-V4.1-Flash-1214").join("Unsloth-UD-IQ1_M"));
         let calls = recorder.0.lock().unwrap();
         assert_eq!(*calls, [(outcome.place.bundle.clone(), vec![Extra::Vision], false)]);
         let read: Options = toml::from_str(&std::fs::read_to_string(&outcome.written.path).unwrap()).unwrap();
         assert_eq!((read.model_name.as_deref(), read.provider.as_deref(), read.quant.as_deref(), read.model_draft, read.gpu),
-                   (Some("DeepSeek-V4.1-Flash-1017"), Some("Unsloth"), Some("UD-IQ1_M"), None, Some(vec![0, 1])));
+                   (Some("DeepSeek-V4.1-Flash-1214"), Some("Unsloth"), Some("UD-IQ1_M"), None, Some(vec![0, 1])));
     }
 
     /// The input ending (Ctrl-D, a closed pipe), a "no" at the last question and no terminal without --yes all
@@ -834,7 +834,7 @@ mod tests {
         assert_eq!((q38["provider"].as_str(), q38["creator"].as_str()), (Some("ISTA-DASLab"), Some("Qwen")));
         // each bundle's most context: its model's, whatever this machine is recommended
         for bundle in bundles {
-            let most = if bundle["model"] == "DeepSeek-V4.1-Flash-1017" || bundle["model"] == "Inkling-2-Mini" { 1_048_576 } else { 262_144 };
+            let most = if bundle["model"] == "DeepSeek-V4.1-Flash-1214" || bundle["model"] == "DeepSeek-V4.1-Flash-1017" || bundle["model"] == "Inkling-2-Mini" { 1_048_576 } else { 262_144 };
             assert_eq!(bundle["context_max"].as_u64(), Some(most), "{bundle}");
             assert!(bundle["context"].as_u64().unwrap() <= most);
         }

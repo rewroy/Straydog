@@ -98,13 +98,13 @@ pub struct Options {
     /// Model bundle: its directory (the pinned GGUF shards and tokenizer files of one quantization) or one of its shards
     #[arg(short = 'm', long, env = "STRAYDOG_MODEL", value_name = "PATH")]
     pub model: Option<PathBuf>,
-    /// The bundle's model: Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash-1017 or Qwen4-35B-A3B [default: detected from its files]
+    /// The bundle's model: Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash-1214, DeepSeek-V4.1-Flash-1017, Qwen4-35B-A3B or Inkling-2-Mini [default: detected from its files]
     #[arg(long = "model-name", env = "STRAYDOG_MODEL_NAME", value_name = "NAME")]
     pub model_name: Option<String>,
     /// The bundle's provider, who quantized the model: ISTA-DASLab or Unsloth [default: detected from its files]
     #[arg(long, env = "STRAYDOG_PROVIDER", value_name = "NAME")]
     pub provider: Option<String>,
-    /// The bundle's quantization: Qwen3.8-Flash-Next's Q2_0, IQ2_XS, IQ3_XXS, IQ3_S (ISTA-DASLab) and UD-IQ1_M (Unsloth), DeepSeek-V4.1-Flash-1017's IQ2_XS, IQ2_XXS (ISTA-DASLab), UD-IQ2_XXS and UD-IQ1_M (Unsloth), Qwen4-35B-A3B's UD-Q4_K_XL (Unsloth) [default: detected from its files]
+    /// The bundle's quantization: Qwen3.8-Flash-Next's Q2_0, IQ2_XS, IQ3_XXS, IQ3_S (ISTA-DASLab) and UD-IQ1_M (Unsloth), DeepSeek-V4.1-Flash-1214's UD-IQ1_M (Unsloth), DeepSeek-V4.1-Flash-1017's IQ2_XS, IQ2_XXS (ISTA-DASLab), UD-IQ2_XXS and UD-IQ1_M (Unsloth), Qwen4-35B-A3B's UD-Q4_K_XL (Unsloth) [default: detected from its files]
     #[arg(long, env = "STRAYDOG_QUANT", value_name = "NAME")]
     pub quant: Option<String>,
     /// Unsloth's Qwen3.8 bundles: the engram table to read, BF16, Q8_0, Q5_1 or IQ4_NL (the bundle's own), from the bundle's folder or an engram folder beside it [default: the bundle's own, else the most exact there]
@@ -122,7 +122,7 @@ pub struct Options {
     /// Speculative drafts per pass, 0 turns speculation off (DeepSeek-V4.1's and Inkling-2-Mini's DSpark drafter too) [default: 7 with DFlash2, 3 with MTP]
     #[arg(long, env = "STRAYDOG_DRAFT_MAX", value_name = "N", value_parser = clap::value_parser!(u8).range(0..=7))]
     pub draft_max: Option<u8>,
-    /// Context in tokens, at most the model's own: Qwen3.8-Flash-Next's and Qwen4-35B-A3B's 262144, DeepSeek-V4.1-Flash-1017's 1048576 [default: 262144]
+    /// Context in tokens, at most the model's own: Qwen3.8-Flash-Next's and Qwen4-35B-A3B's 262144, DeepSeek-V4.1-Flash's and Inkling-2-Mini's 1048576 [default: 262144]
     #[arg(short = 'c', long, env = "STRAYDOG_CTX_SIZE", value_name = "N")]
     pub ctx_size: Option<u32>,
     /// Prefill batch [default: 1024, 4096 with 48 GiB or more of GPU budget, Qwen4-35B-A3B alone on one RDNA4 GPU of 24 GiB or more 2048; DeepSeek-V4.1: the largest whose pass buffers take at most an eighth of a GPU's budget, 8192 down to 256, or on a card of 24 GiB or more a third of it, 32768 or 16384]

@@ -55,7 +55,9 @@ mod tests {
     #[ignore]
     fn build_the_vision_file() {
         let directory = PathBuf::from(std::env::var("STRAYDOG_VISION_DIR").expect("STRAYDOG_VISION_DIR"));
-        let pins = bundle::vision_source(bundle::Id::find(Some(bundle::DEEPSEEK), None, "IQ2_XS").unwrap()).unwrap().expect("a pinned vision encoder");
+        let model = std::env::var("STRAYDOG_VISION_MODEL").unwrap_or_else(|_| bundle::DEEPSEEK_1214.to_string());
+        let id = bundle::matching(Some(&model), None, None).into_iter().next().expect("a DeepSeek-V4.1 bundle");
+        let pins = bundle::vision_source(id).unwrap().expect("a pinned vision encoder");
         let source = directory.join(SOURCE_FILE);
         if !source.is_file() {
             let base = crate::hf_base(&pins.repository, &pins.revision);

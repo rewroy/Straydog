@@ -55,6 +55,16 @@
         }
       }
     },
+    "DeepSeek-V4.1-Flash-1214": {
+      "Unsloth": {
+        "UD-IQ1_M": {
+          "dense": 7588260288,
+          "experts": 132214947840,
+          "tables": 110595290400,
+          "state_per_token": 3200
+        }
+      }
+    },
     "DeepSeek-V4.1-Flash-1017": {
       "ISTA-DASLab": {
         "IQ2_XS": {

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use straydog_engine::arch::deepseek41::serve::CHECKPOINT_BYTES;
 use straydog_engine::arch::served::{HOST_OTHER, HOST_SHARE, RESERVE};
-use straydog_engine::bundle::{self, Asset, Footprint, Id, DEEPSEEK, INKLING, ISTA, MODEL, QWEN4, UNSLOTH};
+use straydog_engine::bundle::{self, Asset, Footprint, Id, DEEPSEEK, DEEPSEEK_1214, INKLING, ISTA, MODEL, QWEN4, UNSLOTH};
 use straydog_engine::model::{checkpoint_bytes, partial_slot_bytes, SCARCE_ROW_CACHE, STARTING_KV};
 use straydog_engine::rows::{auto_budget as row_cache_budget, DEFAULT_CACHE_BYTES};
 use straydog_engine::shape::Shape;
@@ -22,10 +22,11 @@ pub const GIB: u64 = 1 << 30;
 pub const DEFAULT_CONTEXT: u64 = 262_144;
 
 /// The bundles in the order they are offered and recommended from, Unsloth's first (the owner's choice, 2026-11-05):
-/// DeepSeek-V4.1-Flash-1017's UD-IQ1_M (the size of ISTA-DASLab's IQ2_XXS) and UD-IQ2_XXS, then ISTA-DASLab's two; then
-/// Qwen3.8-Flash-Next's, Unsloth's and then ISTA-DASLab's, each from the most exact quantization to the smallest; then Qwen4-35B-A3B's
-/// ([`RECOMMENDED_LAST`]).
-pub const ORDER: [Id; 15] = [
+/// DeepSeek-V4.1-Flash-1214's UD-IQ1_M first, then DeepSeek-V4.1-Flash-1017's UD-IQ1_M (the size of ISTA-DASLab's IQ2_XXS)
+/// and UD-IQ2_XXS, then ISTA-DASLab's two; then Qwen3.8-Flash-Next's, Unsloth's and then ISTA-DASLab's, each from the most
+/// exact quantization to the smallest; then Qwen4-35B-A3B's ([`RECOMMENDED_LAST`]).
+pub const ORDER: [Id; 16] = [
+    Id { model: DEEPSEEK_1214, provider: UNSLOTH, quant: "UD-IQ1_M" },
     Id { model: DEEPSEEK, provider: UNSLOTH, quant: "UD-IQ1_M" },
     Id { model: DEEPSEEK, provider: UNSLOTH, quant: "UD-IQ2_XXS" },
     Id { model: DEEPSEEK, provider: ISTA, quant: "IQ2_XXS" },
@@ -721,7 +722,7 @@ pub(crate) mod tests {
         assert_eq!(ORDER.len(), bundle::BUNDLES.len());
         assert!(bundle::BUNDLES.iter().all(|pinned| ORDER.iter().filter(|offered| *offered == pinned).count() == 1));
         let entries = pinned_entries();
-        assert_eq!(models(&entries), ["DeepSeek-V4.1-Flash-1017", "Qwen3.8-Flash-Next", "Qwen4-35B-A3B", "Inkling-2-Mini"]);
+        assert_eq!(models(&entries), ["DeepSeek-V4.1-Flash-1214", "DeepSeek-V4.1-Flash-1017", "Qwen3.8-Flash-Next", "Qwen4-35B-A3B", "Inkling-2-Mini"]);
     }
 
     fn pinned_entries() -> Vec<Entry> {
@@ -833,8 +834,8 @@ pub(crate) mod tests {
         }
         let entries = pinned_entries();
         let fits: Vec<Fit> = entries.iter().map(|entry| fit_on(false, entry, &machine, DEFAULT_CONTEXT)).collect();
-        // (Unsloth's first: UD-IQ1_M, as large as ISTA-DASLab's IQ2_XXS, fits as it does)
-        assert_eq!(recommend(&entries, &fits).map(|index| entries[index].id), Some(Id { model: DEEPSEEK, provider: UNSLOTH, quant: "UD-IQ1_M" }));
+        // (DeepSeek-V4.1-Flash-1214 first: UD-IQ1_M fits as 1017's does)
+        assert_eq!(recommend(&entries, &fits).map(|index| entries[index].id), Some(Id { model: DEEPSEEK_1214, provider: UNSLOTH, quant: "UD-IQ1_M" }));
     }
 
     #[test]
@@ -1098,43 +1099,42 @@ pub(crate) mod tests {
     fn the_recommendation_is_the_best_class_of_the_first_model_that_runs_well() {
         let entries = pinned_entries();
         // all DeepSeek on the drive, Qwen3.8 in RAM for one bundle and in VRAM for another: Qwen3.8's in VRAM
-        // (Qwen3.8's: Unsloth's UD-IQ3_XXS, UD-IQ2_XS, UD-IQ1_M and UD-IQ1_S, ISTA-DASLab's IQ3_S, IQ3_XXS, IQ2_XS and Q2_0)
-        // (Qwen4's UD-Q4_K_XL last, on the drive)
-        let mut fits: Vec<Fit> = vec![Fit::Drive(5), Fit::Drive(5), Fit::Drive(4), Fit::Drive(3), Fit::Ram(9), Fit::Ram(8), Fit::Vram, Fit::Vram,
+        // (1214: 0; 1017: 1..5; Qwen3.8: 5..13; Qwen4: 13; Inkling: 14..16)
+        let mut fits: Vec<Fit> = vec![Fit::Drive(5), Fit::Drive(5), Fit::Drive(5), Fit::Drive(4), Fit::Drive(3), Fit::Ram(9), Fit::Ram(8), Fit::Vram, Fit::Vram,
                                       Fit::Ram(9), Fit::Ram(8), Fit::Vram, Fit::Vram, Fit::Drive(5), Fit::Drive(5), Fit::Drive(5)];
-        assert_eq!(recommend(&entries, &fits), Some(6));
+        assert_eq!(recommend(&entries, &fits), Some(7));
         // DeepSeek in RAM wins over Qwen3.8 in VRAM: the first model that runs well, its first bundle of the best class
-        fits[2] = Fit::Ram(1);
-        fits[0] = Fit::Ram(2);
-        assert_eq!(recommend(&entries, &fits), Some(0));
+        fits[3] = Fit::Ram(1);
+        fits[1] = Fit::Ram(2);
+        assert_eq!(recommend(&entries, &fits), Some(1));
         // DeepSeek in VRAM for a later bundle only
-        fits[0] = Fit::Drive(1);
-        fits[3] = Fit::Vram;
-        assert_eq!(recommend(&entries, &fits), Some(3));
+        fits[1] = Fit::Drive(1);
+        fits[4] = Fit::Vram;
+        assert_eq!(recommend(&entries, &fits), Some(4));
         // nothing runs well: of the model reading least from the drive, the first bundle within a twentieth of its experts of that
         let bytes = |gib: u64| gib * GIB;
-        let slow: Vec<Fit> = vec![Fit::Drive(bytes(20)), Fit::Drive(bytes(20)), Fit::Drive(bytes(19)), Fit::NoGpu, Fit::Drive(bytes(30)), Fit::Drive(bytes(18)), Fit::Drive(bytes(11)), Fit::Drive(bytes(11)),
+        let slow: Vec<Fit> = vec![Fit::Drive(bytes(20)), Fit::Drive(bytes(20)), Fit::Drive(bytes(20)), Fit::Drive(bytes(19)), Fit::NoGpu, Fit::Drive(bytes(30)), Fit::Drive(bytes(18)), Fit::Drive(bytes(11)), Fit::Drive(bytes(11)),
                                   Fit::Drive(bytes(30)), Fit::Drive(bytes(18)), Fit::Drive(bytes(11)), Fit::Drive(bytes(10)), Fit::Drive(0), Fit::NoGpu, Fit::NoGpu];
-        assert_eq!(recommend(&entries, &slow), Some(6));
+        assert_eq!(recommend(&entries, &slow), Some(7));
         // ... or the one reading least, past that
-        let wide: Vec<Fit> = vec![Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(16)), Fit::Drive(bytes(16)),
+        let wide: Vec<Fit> = vec![Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(16)), Fit::Drive(bytes(16)),
                                   Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(16)), Fit::Drive(bytes(10)), Fit::Ram(bytes(20)), Fit::NoGpu, Fit::NoGpu];
-        assert_eq!(recommend(&entries, &wide), Some(11));
+        assert_eq!(recommend(&entries, &wide), Some(12));
         // a model that reads least is chosen over the bundles of another, however near
-        let other: Vec<Fit> = vec![Fit::Drive(bytes(11)), Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(11)), Fit::Drive(bytes(11)),
+        let other: Vec<Fit> = vec![Fit::NoGpu, Fit::Drive(bytes(11)), Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(11)), Fit::Drive(bytes(11)),
                                   Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(11)), Fit::Drive(bytes(10)), Fit::NoGpu, Fit::NoGpu, Fit::NoGpu];
-        assert_eq!(recommend(&entries, &other), Some(6));
+        assert_eq!(recommend(&entries, &other), Some(7));
         // Qwen4 (RECOMMENDED_LAST), in RAM or reading nothing from the drive, only where no other model runs
-        let mut alone: Vec<Fit> = vec![Fit::NoGpu; 12];
+        let mut alone: Vec<Fit> = vec![Fit::NoGpu; 13];
         alone.push(Fit::Drive(0));
         alone.extend([Fit::NoGpu, Fit::NoGpu]);
+        assert_eq!(recommend(&entries, &alone), Some(13));
+        alone[12] = Fit::Drive(bytes(40));
         assert_eq!(recommend(&entries, &alone), Some(12));
-        alone[11] = Fit::Drive(bytes(40));
-        assert_eq!(recommend(&entries, &alone), Some(11));
         // Inkling-2-Mini (RECOMMENDED_LAST) in VRAM, where nothing else runs
-        let mut inkling: Vec<Fit> = vec![Fit::NoGpu; 13];
+        let mut inkling: Vec<Fit> = vec![Fit::NoGpu; 14];
         inkling.extend([Fit::Vram, Fit::Vram]);
-        assert_eq!(recommend(&entries, &inkling), Some(13));
+        assert_eq!(recommend(&entries, &inkling), Some(14));
     }
 
     /// Inkling-2-Mini runs whole in VRAM: a 16 GiB GPU under Windows is told what it needs for UD-Q4_K_XL (17 to 22 GiB with what

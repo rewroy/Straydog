@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "provider": "Unsloth",
+  "architecture": "deepseek41",
+  "repository": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+  "revision": "b2c616c4982785309538f17e1e2a4b22bc99b625",
+  "bundles": {
+    "UD-IQ1_M": {
+      "assets": [
+        {
+          "name": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf",
+          "source_path": "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf",
+          "bytes": 5782365,
+          "sha256": "0043c09c0d63783321477d5fafd0193f005630fb1c57e949b491e33548cbb183",
+          "verity": "1bae260b9d7c9ca636969200ac24e926a6b7e81b92352ef60bbbff1a32172dbb"
+        },
+        {
+          "name": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00002-of-00005.gguf",
+          "source_path": "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00002-of-00005.gguf",
+          "bytes": 49707334240,
+          "sha256": "36bc7270971093bad1e2300ef99302121973e85c5b124c96bbc5608fa4f406eb",
+          "verity": "c4cb851926853e748526b1afa649d0a18ef9ed87a979df4eb22045485345b901"
+        },
+        {
+          "name": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00003-of-00005.gguf",
+          "source_path": "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00003-of-00005.gguf",
+          "bytes": 49292779104,
+          "sha256": "630f1151db692d98b0f40d3c24c780233f741e5de2be0379454b51c57e3e3dc4",
+          "verity": "f87f92625507946a47da673e4a575131c233b176bb0c66e4a7de9e4c946f1770"
+        },
+        {
+          "name": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00004-of-00005.gguf",
+          "source_path": "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00004-of-00005.gguf",
+          "bytes": 40803169120,
+          "sha256": "0d67a5048cb6c18923149553d6690c5baf0b7fa4870aaf356b88d43ffd06e751",
+          "verity": "35fb56fdecac64eba54206bf683332c1edcb0ca456ec3a20144aa42afc460baa"
+        },
+        {
+          "name": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00005-of-00005.gguf",
+          "source_path": "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00005-of-00005.gguf",
+          "bytes": 110595290592,
+          "sha256": "64315411878314acf0910127e2c8693ad854d37517953218bf9570ac8bff5371",
+          "verity": "c54ba2d115f99757693e451e1bc47c15bfd63cd696bdb755848653816e913a56"
+        }
+      ]
+    }
+  }
+}

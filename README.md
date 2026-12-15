@@ -8,8 +8,8 @@
 # Straydog
 
 A local inference engine with an OpenAI-compatible server, packaged as one executable per GPU
-backend. It serves pinned GGUF bundles of **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash-1017**,
-**Qwen4-35B-A3B** and **Inkling-2-Mini**.
+backend. It serves pinned GGUF bundles of **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash-1214**,
+**DeepSeek-V4.1-Flash-1017**, **Qwen4-35B-A3B** and **Inkling-2-Mini**.
 
 Supported platforms:
 - **Linux + AMD GPUs (ROCm)** — primary ROCm/HIP target (RDNA4 by default).
@@ -53,7 +53,7 @@ Every interactive prompt also has a CLI flag for scripting:
 
 ```bash
 # Non-interactive setup for DeepSeek-V4.1
-straydog setup --yes --model-name DeepSeek-V4.1-Flash-1017 --provider ISTA-DASLab --quant IQ2_XXS --dir ~/models
+straydog setup --yes --model-name DeepSeek-V4.1-Flash-1214 --provider Unsloth --quant UD-IQ1_M --dir ~/models
 
 # Non-interactive setup for Qwen3.8 with the DFlash2 drafter (~1.2 GB download)
 straydog setup --yes --model-name Qwen3.8-Flash-Next --dflash --dir ~/models
@@ -70,8 +70,8 @@ straydog setup --yes --model-name Qwen3.8-Flash-Next --dflash --dir ~/models
 ### Manual Fetch and Serve
 
 ```bash
-# DeepSeek-V4.1-Flash-1017 (fetches bundle, DSpark drafter, and vision encoder)
-straydog fetch -m ~/models/ds41 --model-name DeepSeek-V4.1-Flash-1017 --provider ISTA-DASLab --quant IQ2_XXS
+# DeepSeek-V4.1-Flash-1214 (fetches bundle, DSpark drafter, and vision encoder)
+straydog fetch -m ~/models/ds41 --model-name DeepSeek-V4.1-Flash-1214 --provider Unsloth --quant UD-IQ1_M
 straydog -m ~/models/ds41 -gpu 0,1 --api-key-file ~/.straydog-key
 
 # Qwen3.8-Flash-Next with an optional drafter (MTP or DFlash2)
@@ -116,7 +116,8 @@ recommended ahead of ISTA-DASLab bundles by `straydog setup`.
 
 | Model | Provider | Quantization | Size | Notes |
 | --- | --- | --- | ---: | --- |
-| DeepSeek-V4.1-Flash-1017 | Unsloth | `UD-IQ1_M` | 250.4 GB | recommended |
+| DeepSeek-V4.1-Flash-1214 | Unsloth | `UD-IQ1_M` | 250.4 GB | recommended |
+| DeepSeek-V4.1-Flash-1017 | Unsloth | `UD-IQ1_M` | 250.4 GB | |
 | | Unsloth | `UD-IQ2_XXS` | 300.5 GB | |
 | | ISTA-DASLab | `IQ2_XXS` | 248.8 GB | GSQ-RCO; faster when VRAM is short |
 | | ISTA-DASLab | `IQ2_XS` | 265.8 GB | GSQ-RCO |
