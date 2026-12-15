@@ -402,7 +402,11 @@ impl served::Engines for Engines {
         drafting.deciding = true;
         let engine = &mut self.engines[drafting.engine];
         let position = engine.position();
-        let slots = max.min(MAX_SLOTS - 1);
+        let max_slots = max.min(MAX_SLOTS - 1);
+        let slots = match drafting.fixed_width {
+            Some(width) => width.min(max_slots),
+            None => drafting.policy.draft_slots(max_slots),
+        };
         if slots == 0 || (drafting.fixed_width.is_none() && !drafting.policy.drafting()) || !drafting.drafter.has_history(position) {
             return Ok(None);
         }

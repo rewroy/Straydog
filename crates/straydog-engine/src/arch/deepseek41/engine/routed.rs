@@ -144,7 +144,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let mut experts: Vec<usize> = routes.iter().map(|&expert| expert as usize).collect();
         experts.sort_unstable();
         experts.dedup();
-        let wave = self.shards.iter().map(|shard| shard.experts.wave_limit()).fold(WAVE, usize::min);
+        // (a verify pass takes all its experts in one wave where slots allow so each row's sums match 1-row decode)
+        let wave = self.shards.iter().map(|shard| shard.experts.wave_limit()).fold(WAVE.max(routed_rows), usize::min);
         let waves: Vec<&[usize]> = experts.chunks(wave).collect();
         if let Some(stamps) = self.stamps.as_mut().filter(|_| rows <= VERIFY_ROWS) {
             let store = &self.shards[0].experts;

@@ -147,7 +147,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
     pub fn verify_rows(&self) -> usize {
         let split = self.shards.len() > 1;
         let experts = self.shards.iter()
-            .map(|shard| if split { shard.experts.wave_limit().min(WAVE) } else { shard.experts.pass_limit() }).min().unwrap_or(0);
+            .map(|shard| if split { shard.experts.wave_limit().min(WAVE.max(VERIFY_ROWS * self.hp.experts_used)) } else { shard.experts.pass_limit() })
+            .min().unwrap_or(0);
         VERIFY_ROWS.min(self.settings.batch).min(experts / self.hp.experts_used).max(1)
     }
 
@@ -591,7 +592,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
     /// Whether a pass of `n` rows has the first device's router publish its routes (see `mailbox`):
     /// a fused router's, of a few rows, with no prediction behind them.
     pub(super) fn publishes(&self, layer: usize, n: usize, predict: bool) -> bool {
-        !predict && n <= SLOT_ROWS && self.image_rows.is_empty()
+        !predict && n <= ROUTER_ROWS && self.image_rows.is_empty()
             && self.shards[0].dense.get(&name(layer, "ffn_gate_inp")).is_some_and(|router| router.kind == 0 || router.kind == 1 || router.kind == 30)
     }
 

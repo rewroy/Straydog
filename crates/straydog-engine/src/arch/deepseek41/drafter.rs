@@ -25,8 +25,10 @@ use crate::ops::{self, Buffer, DsparkInjectStage, Linear};
 
 /// The rows of history a block attends to (and each ring's rows).
 pub const RING: usize = 128;
-/// The most rows a draft block takes here (the target's GEMV takes up to four vectors).
-pub const MAX_SLOTS: usize = 4;
+/// The most verify rows DSpark plans for (1 anchor + up to 5 drafted tokens, matching `dflash.block_size = 5`).
+pub const MAX_SLOTS: usize = 6;
+/// The most draft tokens one DSpark block produces (`sd_op_dspark_attention` and `sd_op_dspark_head` support 1..=5).
+const MAX_DRAFT_SLOTS: usize = 5;
 const WIDTH: usize = 5120;
 const HC: usize = 4;
 const HEADS: usize = 64;
@@ -777,7 +779,7 @@ impl Drafter {
     /// [`Draft::probabilities`] has the probabilities of the draws and [`Drafter::drawn_row`] the logits they were from.
     pub fn draft_drawn(&mut self, devices: &mut [Beside<'_>], embed: &impl Tensors, anchor: u32, position: usize, slots: usize,
                        draw: Option<Draw>) -> Result<Draft> {
-        if slots == 0 || slots > MAX_SLOTS || anchor as usize >= self.vocabulary || devices.len() != self.parts.len() {
+        if slots == 0 || slots > MAX_DRAFT_SLOTS || anchor as usize >= self.vocabulary || devices.len() != self.parts.len() {
             return Err(format!("a DSpark draft of {slots} slots after token {anchor}"));
         }
         let history = position.min(RING);
@@ -965,12 +967,10 @@ pub struct Stats {
     pub draft_ms: f64,
 }
 
-/// What a pass of 2, 3 and 4 rows costs over one of a single row, in one-row passes, before the
-/// run's own measure ([`Policy::extra`]). Served on two R9700s a verify pass cost 1.45 / 1.8 / 2.7
-/// one-row passes on code (30.2 / 37.1 / 56.4 ms over 20.9) and 1.7 / 2.2 / 2.8 on prose (29.9 /
-/// 39.0 / 49.8 over 17.8): the fourth row costs most, the second and third less than a row each.
-/// The run's passes scale the whole shape, so no width's cost is left to go stale.
-const EXTRA_COST: [f64; MAX_SLOTS - 1] = [0.6, 1.1, 1.8];
+/// What a pass of 2..=6 rows costs over one of a single row, in one-row passes, before the
+/// run's own measure ([`Policy::extra`]). The run's passes scale the whole shape, so no width's
+/// cost is left to go stale.
+const EXTRA_COST: [f64; MAX_SLOTS - 1] = [0.6, 1.1, 1.8, 2.5, 3.2];
 /// The scale of [`EXTRA_COST`] a run may show (clamped, so one pass that waited on the drive does
 /// not make a width look too dear ever to be tried again). Lower bound 0.15 lets warm multi-row
 /// passes (e.g. UD-IQ1_M on two R9700s at ~1.18/1.36/1.49x a 1-row pass) price width 3 accurately.
@@ -996,6 +996,8 @@ pub const PAUSE_ROUNDS: usize = 16;
 const CALIBRATION: [[f64; 11]; MAX_SLOTS] = [
     [0.0, 0.0, 0.001, 0.25, 0.344, 0.533, 0.562, 0.672, 0.755, 0.951, 1.0],
     [0.0, 0.0, 0.072, 0.227, 0.394, 0.51, 0.605, 0.758, 0.808, 0.967, 1.0],
+    [0.0, 0.0, 0.06, 0.303, 0.414, 0.54, 0.708, 0.8, 0.856, 1.0, 1.0],
+    [0.0, 0.0, 0.06, 0.303, 0.414, 0.54, 0.708, 0.8, 0.856, 1.0, 1.0],
     [0.0, 0.0, 0.06, 0.303, 0.414, 0.54, 0.708, 0.8, 0.856, 1.0, 1.0],
     [0.0, 0.0, 0.06, 0.303, 0.414, 0.54, 0.708, 0.8, 0.856, 1.0, 1.0],
 ];
@@ -1116,6 +1118,18 @@ impl Policy {
     /// A new context: no pause, no verdict on the drafter.
     pub fn reset(&mut self) {
         (self.paused, self.skill, self.chosen, self.saved) = (0, 1.0, (0, 0.0), INITIAL_SAVED_MS);
+    }
+
+    /// How many draft slots DSpark should generate this round (3 or `most`): avoids paying the 5-slot
+    /// drafter cost when the store is cold (`extra` high) or acceptance is low (`skill` low), using
+    /// only two block sizes so DSpark's recorded HIP graphs stay hot without re-recording.
+    pub fn draft_slots(&self, most: usize) -> usize {
+        let cap = most.min(MAX_DRAFT_SLOTS);
+        if cap <= 3 || self.extra > 1.0 || self.skill < 0.80 {
+            cap.min(3)
+        } else {
+            cap
+        }
     }
 
     /// The draft's tokens to verify (0 to `most`, at most a pass's rows less one): the width with
@@ -1370,7 +1384,7 @@ mod tests {
         assert_eq!(round(&mut policy, 1.0), 3);
         assert_eq!(round(&mut policy, 0.1), 0);
         assert_eq!(policy.width(&[1.0; 3], 2), 2);
-        assert_eq!(policy.take_stats(), Stats { runs: 3, widths: [1, 0, 1, 1], draft_ms: 0.0 });
+        assert_eq!(policy.take_stats(), Stats { runs: 3, widths: [1, 0, 1, 1, 0, 0], draft_ms: 0.0 });
         assert_eq!(policy.take_stats(), Stats::default());
         // (and the time the drafts took, summed, for the request's line)
         policy.drafted(2.5);
@@ -1402,7 +1416,7 @@ mod tests {
         }
         assert!((policy.extra - 0.5).abs() < 0.01, "{}", policy.extra);
         let extra = policy.extra;
-        for rows in [0, 5, 9] {
+        for rows in [0, 7, 9] {
             policy.passed(rows, 1.0);
         }
         assert_eq!((policy.unit_ms, policy.extra), (20.0, extra));
@@ -1503,5 +1517,19 @@ mod tests {
         assert!((calibrated(0, 0.25) - (0.001 + 0.5 * (0.25 - 0.001))).abs() < 1e-9);
         assert_eq!(calibrated(1, 2.0), 1.0, "past 1 is 1");
         assert_eq!(calibrated(9, 0.5), calibrated(3, 0.5), "a slot past the table takes the last");
+    }
+
+    #[test]
+    fn draft_slots_uses_five_when_warm_and_three_when_cold_or_low_skill() {
+        let mut policy = Policy::default();
+        assert_eq!(policy.draft_slots(5), 5);
+        policy.extra = 1.25;
+        assert_eq!(policy.draft_slots(5), 3);
+        policy.extra = 0.4;
+        policy.skill = 0.70;
+        assert_eq!(policy.draft_slots(5), 3);
+        policy.skill = 1.0;
+        assert_eq!(policy.draft_slots(5), 5);
+        assert_eq!(policy.draft_slots(2), 2);
     }
 }
