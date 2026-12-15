@@ -27,6 +27,13 @@ fn gguf_pre_tokenizer(name: &str) -> Option<serde_json::Value> {
 /// ([`Text::defuse`]): [`Text::encode`] takes it as ordinary text, never as that token.
 pub const DEFUSED: char = '\u{e001}';
 
+/// The grounding markers DeepSeek-V4.1's replies write (a reference, a box, a point, a polygon): its
+/// reference encoder (encoding.py's `tokenize_prompt`, from DeepSeek-V4.1-Flash-1214) keeps them as
+/// the tokens in an assistant's content, reasoning and tool arguments, and takes every other added
+/// token's text in a message as ordinary text. No other model has them as added tokens.
+pub const ASSISTANT_MARKERS: [&str; 8] =
+    ["<｜/polygon｜>", "<｜polygon｜>", "<｜/point｜>", "<｜point｜>", "<｜/box｜>", "<｜box｜>", "<｜/ref｜>", "<｜ref｜>"];
+
 /// Segments (the text between two added tokens) of at least this many bytes are kept by their digest once encoded ([`Text::encode`]). An agent's
 /// conversation is mostly short ones (a reasoning, a tool call, a small tool result): kept from 4096 bytes on, a 192,496-token one was encoded
 /// in 43 ms each turn, from 64 in 2.4 ms (DeepSeek-V4.1's tokenizer, Ryzen 5 7500F).
@@ -132,8 +139,17 @@ impl Text {
     /// chat template writes those tokens. A tool's output quoting `</think>` was the token itself
     /// to the model, which then wrote it in its reasoning, and the reply ended its reasoning there.
     pub fn defuse<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        self.defuse_own(text, false)
+    }
+
+    /// [`Text::defuse`] for a message's own text, where an assistant's (its content, reasoning and tool
+    /// arguments) keeps the markers a reply writes ([`ASSISTANT_MARKERS`]) as the tokens.
+    pub fn defuse_own<'a>(&self, text: &'a str, assistant: bool) -> std::borrow::Cow<'a, str> {
         match &self.added {
-            Some((anywhere, _)) => anywhere.replace_all(text, |found: &regex::Captures<'_>| format!("{DEFUSED}{}", &found[0])),
+            Some((anywhere, _)) => anywhere.replace_all(text, |found: &regex::Captures<'_>| match &found[0] {
+                marker if assistant && ASSISTANT_MARKERS.contains(&marker) => marker.to_string(),
+                tag => format!("{DEFUSED}{tag}"),
+            }),
             None => std::borrow::Cow::Borrowed(text),
         }
     }

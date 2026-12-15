@@ -59,29 +59,79 @@ fn generation_blocks(source: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// `messages` with each message's own text through `defuse` (the worker's
-/// [`crate::text::Text::defuse`]): its content, a string or text parts, and its reasoning, which
-/// templates write as they are. Roles, names and tool calls stay as they were (a template writes
-/// arguments through `tojson`, which would spell the mark out).
-pub fn defuse_messages(messages: &Value, defuse: &dyn Fn(&str) -> String) -> Value {
+/// [`crate::text::Text::defuse_own`], told whether the text is an assistant's): its content, a
+/// string or text parts, its reasoning, and its tool calls' arguments, every key and string in
+/// them, and a message's own tools and response format. DeepSeek-V4.1-Flash-1214's reference encoder
+/// takes all of these as ordinary text; written as tokens, a file an agent wrote that holds `</think>`
+/// was a different prompt from the reply the model had written, once encoded again. Roles stay as they
+/// were. Arguments the client sent as JSON text go on as JSON text (`tojson` keeps the mark: `ensure_ascii=False`).
+pub fn defuse_messages(messages: &Value, defuse: &dyn Fn(&str, bool) -> String) -> Value {
     let Value::Array(items) = messages else { return messages.clone() };
-    let part = |part: &Value| match part {
-        Value::Object(fields) => Value::Object(fields.iter().map(|(key, value)| match (key.as_str(), value) {
-            ("text", Value::Str(text)) => (key.clone(), Value::Str(defuse(text))),
-            _ => (key.clone(), value.clone()),
-        }).collect()),
-        _ => part.clone(),
-    };
-    Value::Array(items.iter().map(|message| match message {
-        Value::Object(fields) => Value::Object(fields.iter().map(|(key, value)| {
+    Value::Array(items.iter().map(|message| {
+        let Value::Object(fields) = message else { return message.clone() };
+        let assistant = matches!(message.get("role"), Some(Value::Str(role)) if role == "assistant");
+        let own = |text: &str| defuse(text, assistant);
+        let part = |part: &Value| match part {
+            Value::Object(fields) => Value::Object(fields.iter().map(|(key, value)| match (key.as_str(), value) {
+                ("text", Value::Str(text)) => (key.clone(), Value::Str(own(text))),
+                _ => (key.clone(), value.clone()),
+            }).collect()),
+            _ => part.clone(),
+        };
+        Value::Object(fields.iter().map(|(key, value)| {
             let value = match (key.as_str(), value) {
-                ("content" | "reasoning_content", Value::Str(text)) => Value::Str(defuse(text)),
+                ("content" | "reasoning_content" | "thinking", Value::Str(text)) => Value::Str(own(text)),
                 ("content", Value::Array(parts)) => Value::Array(parts.iter().map(part).collect()),
+                ("tool_calls", Value::Array(calls)) => Value::Array(calls.iter().map(|call| defuse_call(call, &own)).collect()),
+                // (a message's own tools and response format, which a template writes into a system message: as the request's tools)
+                ("tools" | "response_format", _) => defuse_strings(value, &|text| defuse(text, false)),
                 _ => value.clone(),
             };
             (key.clone(), value)
-        }).collect()),
-        _ => message.clone(),
+        }).collect())
     }).collect())
+}
+
+/// `tools` with every key and string in it through `defuse` as a message's own text (not an
+/// assistant's): their names and descriptions are ordinary text to the reference encoder too.
+pub fn defuse_tools(tools: &Value, defuse: &dyn Fn(&str, bool) -> String) -> Value {
+    defuse_strings(tools, &|text| defuse(text, false))
+}
+
+/// A tool call with its arguments through `defuse`, whether OpenAI's JSON text (`function.arguments`,
+/// decoded and written again only where it held a tag) or already an object. Text that is no JSON
+/// stays as it was, for the template to refuse.
+fn defuse_call(call: &Value, defuse: &dyn Fn(&str) -> String) -> Value {
+    let Value::Object(fields) = call else { return call.clone() };
+    Value::Object(fields.iter().map(|(key, value)| {
+        let value = match (key.as_str(), value) {
+            ("function", Value::Object(_)) => defuse_call(value, defuse),
+            ("name", Value::Str(name)) => Value::Str(defuse(name)),
+            // (decoded only where its text, or an escape in it (`\\u003c`, `<\\/think>`), may hold a tag: an agent's conversation sends all
+            // its calls with every turn)
+            ("arguments", Value::Str(text)) if defuse(text) == *text && !text.contains('\\') => value.clone(),
+            ("arguments", Value::Str(text)) => match pyjson::parse(text) {
+                Ok(arguments) => {
+                    let defused = defuse_strings(&arguments, defuse);
+                    if defused == arguments { value.clone() } else { Value::Str(pyjson::dumps(&defused)) }
+                }
+                Err(_) => value.clone(),
+            },
+            ("arguments", Value::Object(_)) => defuse_strings(value, defuse),
+            _ => value.clone(),
+        };
+        (key.clone(), value)
+    }).collect())
+}
+
+/// `value` with every string and key in it through `defuse`.
+fn defuse_strings(value: &Value, defuse: &dyn Fn(&str) -> String) -> Value {
+    match value {
+        Value::Str(text) => Value::Str(defuse(text)),
+        Value::Array(items) => Value::Array(items.iter().map(|item| defuse_strings(item, defuse)).collect()),
+        Value::Object(fields) => Value::Object(fields.iter().map(|(key, item)| (defuse(key), defuse_strings(item, defuse))).collect()),
+        _ => value.clone(),
+    }
 }
 
 impl ChatTemplate {
@@ -293,7 +343,7 @@ fn from_jinja(value: &JinjaValue) -> Result<Value, minijinja::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::ChatTemplate;
+    use super::{defuse_messages, defuse_tools, ChatTemplate};
 
     /// Decides: `tojson` takes Python's separators and sort_keys (Inkling-2-Mini's template writes its tools and calls so).
     #[test]
@@ -330,6 +380,54 @@ mod tests {
         assert!(template.takes_system_after_first());
         // (a template with no levels of its own takes every one)
         assert_eq!(ChatTemplate::new("{% for message in messages %}{{ message.content }}{% endfor %}").unwrap().efforts.len(), 5);
+    }
+
+    /// Decides: a message's own text is defused everywhere the reference encoder takes it as text: content, reasoning, a call's name and
+    /// every key and string of its arguments (JSON text, escaped or not, or an object), the tools and response format, the request's or a
+    /// message's; an assistant's text is told so; JSON text with no tag in it, and text that is no JSON, go on as they were sent.
+    #[test]
+    fn a_message_s_own_text_is_defused_wherever_the_template_writes_it() {
+        use crate::pyjson::{self, Value};
+        let defuse = |text: &str, assistant: bool| text.replace("<t>", if assistant { "[A]<t>" } else { "[U]<t>" });
+        let messages = pyjson::parse(r#"[
+            {"role": "user", "content": [{"type": "text", "text": "a <t>"}, {"type": "image_url", "image_url": {"url": "<t>"}}]},
+            {"role": "assistant", "content": "c <t>", "reasoning_content": "r <t>", "tool_calls": [
+                {"id": "1", "type": "function", "function": {"name": "f<t>", "arguments": "{\"<t>k\": \"v <t>\", \"n\": [1, {\"m\": \"<t>\"}], \"b\": true}"}},
+                {"id": "2", "type": "function", "function": {"name": "g", "arguments": "{\"x\": \"\\uff5c <\\u0074>\"}"}},
+                {"id": "3", "type": "function", "function": {"name": "h", "arguments": "{\"plain\": \"no tag\",  \"spaced\" : 1}"}},
+                {"id": "4", "type": "function", "function": {"name": "i", "arguments": "not json <t>"}},
+                {"name": "j", "arguments": {"o": "<t>"}}]},
+            {"role": "tool", "tool_call_id": "1", "content": "t <t>"}]"#).unwrap();
+        let defused = defuse_messages(&messages, &defuse);
+        let message = |index: usize| match &defused { Value::Array(items) => items[index].clone(), _ => unreachable!() };
+        let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_string);
+        let Some(Value::Array(parts)) = message(0).get("content").cloned() else { panic!() };
+        assert_eq!(text(parts[0].get("text")).as_deref(), Some("a [U]<t>"));
+        assert_eq!(pyjson::dumps(parts[1].get("image_url").unwrap()), r#"{"url": "<t>"}"#, "an image's url is no text the template writes");
+        let assistant = message(1);
+        assert_eq!((text(assistant.get("content")), text(assistant.get("reasoning_content"))), (Some("c [A]<t>".into()), Some("r [A]<t>".into())));
+        let Some(Value::Array(calls)) = assistant.get("tool_calls").cloned() else { panic!() };
+        let arguments = |index: usize| {
+            let call = &calls[index];
+            call.get("function").unwrap_or(call).get("arguments").cloned().unwrap()
+        };
+        assert_eq!(text(calls[0].get("function").unwrap().get("name")).as_deref(), Some("f[A]<t>"));
+        assert_eq!(text(Some(&arguments(0))).as_deref(), Some(r#"{"[A]<t>k": "v [A]<t>", "n": [1, {"m": "[A]<t>"}], "b": true}"#));
+        assert_eq!(text(Some(&arguments(1))).as_deref(), Some("{\"x\": \"｜ [A]<t>\"}"), "an escaped tag is a tag");
+        assert_eq!(text(Some(&arguments(2))).as_deref(), Some("{\"plain\": \"no tag\",  \"spaced\" : 1}"), "as it was sent");
+        assert_eq!(text(Some(&arguments(3))).as_deref(), Some("not json <t>"), "for the template to refuse");
+        assert_eq!(pyjson::dumps(&arguments(4)), r#"{"o": "[A]<t>"}"#);
+        // (a tag behind any escape is a tag: an escaped solidus too)
+        let slash = |text: &str, _: bool| text.replace("</t>", "[D]</t>");
+        let call = pyjson::parse(r#"[{"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "f", "arguments": "{\"x\": \"<\\/t>\"}"}}]}]"#).unwrap();
+        assert_eq!(pyjson::dumps(&defuse_messages(&call, &slash)), r#"[{"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "f", "arguments": "{\"x\": \"[D]</t>\"}"}}]}]"#);
+        assert_eq!(text(message(2).get("content")).as_deref(), Some("t [U]<t>"));
+        let system = pyjson::parse(r#"[{"role": "system", "content": "s", "tools": [{"type": "function", "function": {"name": "f", "description": "<t>"}}],
+            "response_format": {"type": "json_schema", "json_schema": {"schema": {"description": "<t>"}}}}]"#).unwrap();
+        assert_eq!(pyjson::dumps(&defuse_messages(&system, &defuse)), r#"[{"role": "system", "content": "s", "tools": [{"type": "function", "function": {"name": "f", "description": "[U]<t>"}}], "response_format": {"type": "json_schema", "json_schema": {"schema": {"description": "[U]<t>"}}}}]"#);
+        let tools = pyjson::parse(r#"[{"type": "function", "function": {"name": "f", "description": "d <t>", "parameters": {"properties": {"<t>": {"type": "string"}}}}}]"#).unwrap();
+        assert_eq!(pyjson::dumps(&defuse_tools(&tools, &defuse)),
+                   r#"[{"type": "function", "function": {"name": "f", "description": "d [U]<t>", "parameters": {"properties": {"[U]<t>": {"type": "string"}}}}}]"#);
     }
 
     /// DeepSeek-V4.1's own template places a system message where the conversation has it.

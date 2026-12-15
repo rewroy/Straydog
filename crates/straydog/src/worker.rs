@@ -2168,7 +2168,8 @@ fn run(engine: &mut Engine, text: &Text, output: &Output, id: &str, body: &pyjso
         Some(_) => return Err(refused("invalid Straydog reasoning effort")),
     };
     // (a message's own text never writes the template's tokens: see Text::defuse)
-    let messages = &chat::defuse_messages(messages, &|own| text.defuse(own).into_owned());
+    let defuse = |own: &str, assistant: bool| text.defuse_own(own, assistant).into_owned();
+    let (messages, tools) = (&chat::defuse_messages(messages, &defuse), chat::defuse_tools(&tools, &defuse));
     let prompt = if images.is_empty() { engine.template.render(messages, &tools, thinking, effort) } else { engine.template.render_parts(messages, &tools, thinking, effort) }
         .map_err(|exc| refused(exc.0))?;
     // A reply asked with no reasoning in a conversation that thinks (`"reasoning": false`): the prompt as it is, its reasoning closed empty where the

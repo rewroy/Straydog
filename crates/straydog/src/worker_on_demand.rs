@@ -490,7 +490,8 @@ impl<E: Engines> Loaded<E> {
             }
         }
         // (a message's own text never writes the template's tokens: see Text::defuse)
-        let messages = &chat::defuse_messages(messages, &|own| text.defuse(own).into_owned());
+        let defuse = |own: &str, assistant: bool| text.defuse_own(own, assistant).into_owned();
+        let (messages, tools) = (&chat::defuse_messages(messages, &defuse), chat::defuse_tools(&tools, &defuse));
         let prompt = self.template.render_with(messages, &tools, &variables).map_err(|exc| refused(exc.0))?;
         // A reply asked with no reasoning in a conversation that thinks (`"reasoning": false`): the prompt as it is, its reasoning
         // closed where it opens. That is how the template writes back a reply that had none, so the next request goes on from it.

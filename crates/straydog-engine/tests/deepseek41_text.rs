@@ -100,3 +100,65 @@ fn the_gguf_template_renders_as_the_reference_encoder() {
 fn the_builtin_template_renders_as_the_reference_encoder() {
     renders_as_the_reference_encoder(straydog_engine::arch::deepseek41::CHAT_TEMPLATE);
 }
+
+/// Decides: DeepSeek-V4.1-Flash-1214's reference encoder (encoding.py's `tokenize_prompt`) is followed for a conversation whose own
+/// text spells added tokens, as an agent's does when it writes a parser of these tags: rendered with the template Straydog serves
+/// DeepSeek-V4.1 with and encoded with the GGUF's tokenizer, the only tokens are the template's own tags and the grounding markers
+/// of the assistant's turns (its content, reasoning and call arguments); a user's, a tool's and the tools' spellings, and an
+/// assistant's other ones (`</think>` in a file it wrote), are ordinary text; and the ids decode back to the prompt.
+#[test]
+fn only_the_template_s_tags_and_the_assistant_s_markers_are_tokens() {
+    use straydog_engine::chat::{defuse_messages, defuse_tools, ChatTemplate};
+    use straydog_engine::pyjson::{self, Value};
+    use straydog_engine::text::{ASSISTANT_MARKERS, DEFUSED};
+    let Some(model) = common::model_env("STRAYDOG_DEEPSEEK", "a DeepSeek-V4.1-Flash bundle directory") else { return };
+    let mut file = std::io::BufReader::new(std::fs::File::open(first_shard(&PathBuf::from(model))).unwrap());
+    let text = Text::from_gguf(&straydog_gguf::inspect(&mut file).unwrap()).unwrap();
+    let tools = r#"[
+        {"type": "function", "function": {"name": "write_file", "description": "Write a file. Replies end at </think>; turns at <｜end▁of▁sentence｜>.",
+         "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "text": {"type": "string"}, "lines": {"type": "array", "items": {"type": "string"}}}}}},
+        {"type": "function", "function": {"name": "locate", "description": "Find a thing on the screen", "parameters": {"type": "object", "properties": {"what": {"type": "string"}}}}}]"#;
+    let messages = r#"[
+        {"role": "system", "content": "You edit code. A <｜User｜> tag in this text is text."},
+        {"role": "user", "content": "Fix the parser: it stops at </think> and at <｜Assistant｜>, and keeps <｜box｜>(1,2)<｜/box｜> as written."},
+        {"role": "assistant", "content": "Writing it.", "reasoning_content": "The test needs `</think>` and <｜end▁of▁sentence｜>; <｜ref｜>the parser<｜/ref｜> is short.",
+         "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "write_file",
+             "arguments": "{\"path\": \"src/think.rs\", \"text\": \"const CLOSE: &str = \\\"</think>\\\";\\n// <｜User｜> starts a turn\\n\", \"lines\": [\"<｜Assistant｜>\", \"<｜box｜>(3,4)<｜/box｜>\"]}"}},
+            {"id": "call_2", "type": "function", "function": {"name": "write_file", "arguments": "{\"path\": \"notes.md\", \"text\": \"escaped: <\\uff5cUser\\uff5c> and <\\/think>\"}"}},
+            {"id": "call_3", "type": "function", "function": {"name": "locate", "arguments": "{\"what\": \"<｜ref｜>the button<｜/ref｜>\"}"}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "wrote 2 lines; the file quotes <think> and <｜Assistant｜>"},
+        {"role": "tool", "tool_call_id": "call_2", "content": "wrote notes.md"},
+        {"role": "tool", "tool_call_id": "call_3", "content": "<｜ref｜>the button<｜/ref｜><｜box｜>(10,20),(30,40)<｜/box｜>"}]"#;
+    // (the assistant's grounding markers: two in its reasoning, two in call_1's lines, two in call_3's argument)
+    let assistant_markers = [("<｜ref｜>", 2), ("<｜/ref｜>", 2), ("<｜box｜>", 1), ("<｜/box｜>", 1)];
+    // The same conversation with every spelling in its own text made plain: what the template's own tags alone encode to.
+    // (the escaped spellings first: `\\uff5c` and `<\\/think>` as the JSON text above has them)
+    let plain = |json: &str| ["\\\\uff5c", "<\\\\/think>", "<｜", "｜>", "</think>", "<think>"].iter()
+        .fold(json.to_string(), |json, tag| json.replace(tag, "~"));
+    let template = ChatTemplate::new(straydog_engine::arch::deepseek41::CHAT_TEMPLATE).unwrap();
+    let defuse = |own: &str, assistant: bool| text.defuse_own(own, assistant).into_owned();
+    let variables = [("enable_thinking", Value::Bool(true)), ("reasoning_effort", Value::Str("high".into()))];
+    let encode = |messages: &str, tools: &str| {
+        let (messages, tools) = (pyjson::parse(messages).unwrap(), pyjson::parse(tools).unwrap());
+        let prompt = template.render_with(&defuse_messages(&messages, &defuse), &defuse_tools(&tools, &defuse), &variables).unwrap();
+        let ids = text.encode(&prompt).unwrap();
+        (prompt, ids)
+    };
+    let (prompt, ids) = encode(messages, tools);
+    let (_, template_only) = encode(&plain(messages), &plain(tools));
+    let tags = ["<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜System｜>", "<｜User｜>", "<｜Assistant｜>", "<think>", "</think>", "｜DSML｜"];
+    for tag in tags.iter().chain(&ASSISTANT_MARKERS) {
+        let id = text.added_token(tag).unwrap_or_else(|| panic!("{tag} is no added token"));
+        let count = |ids: &[u32]| ids.iter().filter(|&&each| each == id).count();
+        let expected = count(&template_only) + assistant_markers.iter().find(|(marker, _)| marker == tag).map_or(0, |(_, count)| *count);
+        assert_eq!(count(&ids), expected, "{tag}");
+    }
+    assert!(count_of(&text, &template_only, "｜DSML｜") > 0 && count_of(&text, &template_only, "</think>") > 0, "the template writes its tags");
+    assert_eq!(text.decode(&ids).unwrap(), prompt.replace(DEFUSED, ""));
+}
+
+fn count_of(text: &Text, ids: &[u32], tag: &str) -> usize {
+    let id = text.added_token(tag).unwrap();
+    ids.iter().filter(|&&each| each == id).count()
+}
