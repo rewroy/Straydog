@@ -44,6 +44,52 @@
           "verity": "c54ba2d115f99757693e451e1bc47c15bfd63cd696bdb755848653816e913a56"
         }
       ]
+    },
+    "UD-IQ2_XXS": {
+      "assets": [
+        {
+          "name": "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+          "source_path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+          "bytes": 5782365,
+          "sha256": "a8c9b1b8f47f2fbc3075988a8018fc18a65bb927c86aad9315143db7c36544d0",
+          "verity": "8dfc532a90df29f43c961db6b0144e61d6bc487e2ae8d0d8f0800275f1cfb67c"
+        },
+        {
+          "name": "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00006.gguf",
+          "source_path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00006.gguf",
+          "bytes": 49955898528,
+          "sha256": "65de4f0f898ee8068f0817e8114f999dea63f4e06d51438632f0251a0f5627b0",
+          "verity": "f6ba603c925f99d49acbbe0148c02c09c385b004343b4ef7d49353c29ef3f9cd"
+        },
+        {
+          "name": "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00003-of-00006.gguf",
+          "source_path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00003-of-00006.gguf",
+          "bytes": 49950677152,
+          "sha256": "bc677326ac1815424a424648bba16b00c9af13b1282c3ba9f45067f1265dd993",
+          "verity": "865f109e18bb52a49875b559e1c2f355aeeef03b22ee48d3fb1a21a2ae7ffc2d"
+        },
+        {
+          "name": "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00004-of-00006.gguf",
+          "source_path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00004-of-00006.gguf",
+          "bytes": 48971472032,
+          "sha256": "0ecbbb359fd4a513054055601ecd1b10b45d4fd8919960495f9aadeb7aafedb0",
+          "verity": "16a3b398a3e3cb2bab932033993783966949720712ca6e9fd7a804dcdf4c1e50"
+        },
+        {
+          "name": "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00005-of-00006.gguf",
+          "source_path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00005-of-00006.gguf",
+          "bytes": 16419623840,
+          "sha256": "0ad37bcc349a6b025b689431a88cf6c90e60b2e7aa1649ba186225444c588773",
+          "verity": "d02685065b93f113d90d35732068dac20dad9544e26611a6a22d7467311a4c85"
+        },
+        {
+          "name": "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf",
+          "source_path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf",
+          "bytes": 135172021792,
+          "sha256": "f3bc6fdadc2a644899973fe3360753b521cf709faf2cf3b3d6ab8aea2efdc78e",
+          "verity": "3c9d80ffbecd2f544ce432b782ecaebb42ecba2e409e26edaafbfa8935d9e675"
+        }
+      ]
     }
   }
 }

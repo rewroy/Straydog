@@ -117,6 +117,7 @@ recommended ahead of ISTA-DASLab bundles by `straydog setup`.
 | Model | Provider | Quantization | Size | Notes |
 | --- | --- | --- | ---: | --- |
 | DeepSeek-V4.1-Flash-1214 | Unsloth | `UD-IQ1_M` | 250.4 GB | recommended |
+| | Unsloth | `UD-IQ2_XXS` | 300.5 GB | |
 | Qwen3.8-Flash-Next | Unsloth | `UD-IQ3_XXS` | 83.6 GB | Dynamic V3.1 |
 | | Unsloth | `UD-IQ2_XS` | 75.8 GB | |
 | | Unsloth | `UD-IQ1_M` | 68.0 GB | |

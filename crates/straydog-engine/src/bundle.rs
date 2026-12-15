@@ -32,7 +32,7 @@ pub const ISTA: &str = "ISTA-DASLab";
 pub const UNSLOTH: &str = "Unsloth";
 
 /// Every pinned bundle: Qwen3.8's, DeepSeek-V4.1's, Qwen4's, then Inkling-2-Mini's.
-pub const BUNDLES: [Id; 16] = [
+pub const BUNDLES: [Id; 17] = [
     Id { model: MODEL, provider: ISTA, quant: "Q2_0" },
     Id { model: MODEL, provider: ISTA, quant: "IQ2_XS" },
     Id { model: MODEL, provider: ISTA, quant: "IQ3_XXS" },
@@ -42,6 +42,7 @@ pub const BUNDLES: [Id; 16] = [
     Id { model: MODEL, provider: UNSLOTH, quant: "UD-IQ2_XS" },
     Id { model: MODEL, provider: UNSLOTH, quant: "UD-IQ3_XXS" },
     Id { model: DEEPSEEK_1214, provider: UNSLOTH, quant: "UD-IQ1_M" },
+    Id { model: DEEPSEEK_1214, provider: UNSLOTH, quant: "UD-IQ2_XXS" },
     Id { model: DEEPSEEK, provider: UNSLOTH, quant: "UD-IQ2_XXS" },
     Id { model: DEEPSEEK, provider: ISTA, quant: "IQ2_XS" },
     Id { model: DEEPSEEK, provider: ISTA, quant: "IQ2_XXS" },
@@ -1550,7 +1551,9 @@ mod tests {
             let both = Id::find(None, provider, quant).unwrap_err();
             assert!(both.contains("Qwen3.8-Flash-Next") && both.contains("DeepSeek-V4.1-Flash-1017") && both.contains("give the model"), "{both}");
         }
-        assert_eq!(Id::find(None, None, "UD-IQ2_XXS"), Ok(Id { model: DEEPSEEK, provider: UNSLOTH, quant: "UD-IQ2_XXS" }));
+        // (UD-IQ2_XXS: Unsloth's, of both DeepSeek-V4.1 releases)
+        assert!(Id::find(None, None, "UD-IQ2_XXS").unwrap_err().contains("give the model"));
+        assert_eq!(Id::find(Some(DEEPSEEK_1214), None, "UD-IQ2_XXS"), Ok(Id { model: DEEPSEEK_1214, provider: UNSLOTH, quant: "UD-IQ2_XXS" }));
         assert!(Id::find(Some("Qwen3.8-Flash-Next"), Some("ISTA-DASLab"), "UD-IQ1_M").unwrap_err().contains("unknown bundle UD-IQ1_M"));
         assert!(Id::find(Some("Qwen3.6-35B-A3B"), None, "Q4_K_M").unwrap_err().contains("unknown model"));
         // 0.1.3's names: the GSQ-RCO files' quantizations, the model without its release

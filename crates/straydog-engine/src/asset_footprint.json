@@ -62,6 +62,12 @@
           "experts": 132214947840,
           "tables": 110595290400,
           "state_per_token": 3200
+        },
+        "UD-IQ2_XXS": {
+          "dense": 8416207296,
+          "experts": 156881387520,
+          "tables": 135172021600,
+          "state_per_token": 3200
         }
       }
     },
