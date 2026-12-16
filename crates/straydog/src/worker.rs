@@ -1137,7 +1137,7 @@ fn adjust_windows_vram(model: &mut Model, limits: &mut Vec<Option<VramLimit>>, g
                 Ok(items) => for (what, bytes, count) in items {
                     eprintln!("Straydog VRAM: item phase={phase} GPU={ordinal} {:.2} MiB x{count} {what}", bytes as f64 / (1u64 << 20) as f64);
                 },
-                Err(error) => eprintln!("WARN Straydog VRAM diagnostic: GPU {ordinal} items: {error}"),
+                Err(error) => eprintln!("WARN Straydog VRAM: diagnostic GPU {ordinal} items: {error}"),
             }
         }
     }
@@ -1389,7 +1389,7 @@ fn memory_diagnostic(devices: &[usize], ready: bool) {
     for &ordinal in devices {
         if let Err(error) = straydog_gpu::memory_diagnostic(ordinal, ready) {
             let phase = if ready { "ready" } else { "startup" };
-            eprintln!("WARN Straydog VRAM diagnostic: GPU {ordinal} {phase}: {error}");
+            eprintln!("WARN Straydog VRAM: diagnostic GPU {ordinal} {phase}: {error}");
         }
     }
 }

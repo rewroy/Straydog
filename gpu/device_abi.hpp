@@ -317,7 +317,7 @@ int sd_device_memory_diagnostic(int ordinal, int ready) {
                          "\"dxgi_available_for_reservation_bytes\":null,\"dxgi_current_reservation_bytes\":null");
         LUID luid{};
         std::memcpy(&luid, prop.luid, sizeof(luid));
-        std::fprintf(stderr, "Straydog VRAM diagnostic: {\"stage\":\"%s\",\"pid\":%lu,\"gpu\":%d,"
+        std::fprintf(stderr, "Straydog VRAM: diagnostic {\"stage\":\"%s\",\"pid\":%lu,\"gpu\":%d,"
                      "\"cuda_status\":%d,\"cuda_free_bytes\":%s,\"device_info_status\":%d,"
                      "\"device_info_free_bytes\":%s,\"dxgi_status\":\"0x%08lx\",\"dxgi_reason\":\"%s\","
                      "\"dxgi_budget_bytes\":%s,\"luid\":\"%08lx%08lx\",\"node_mask\":%u,\"node\":%u}\n",
@@ -600,7 +600,7 @@ uint64_t sd_memory_items(void* handle, char* out, uint64_t capacity) {
     try {
         auto& d = device(handle);
         std::map<std::string, std::pair<unsigned long long, unsigned long long>> items;
-        unsigned long long traced = 0;
+        unsigned long long traced = 0, rounded = 0;
 #if !defined(__HIPCC__)
         {
             std::lock_guard<std::mutex> lock(sd_traced_mutex);
@@ -610,6 +610,9 @@ uint64_t sd_memory_items(void* handle, char* out, uint64_t capacity) {
                 item.first += entry.second.bytes;
                 item.second += 1;
                 traced += entry.second.bytes;
+                // (what the allocations would take in whole 2 MiB pages: compared with DXGI's usage, how much the driver's rounding adds)
+                const unsigned long long page = 2ull << 20;
+                rounded += (entry.second.bytes + page - 1) / page * page;
             }
         }
 #endif
@@ -626,10 +629,10 @@ uint64_t sd_memory_items(void* handle, char* out, uint64_t capacity) {
             text += line;
         }
         std::snprintf(line, sizeof line, "#used\t%llu\n#budget\t%llu\n#retained_reserve\t%llu\n#allocate_tracked\t%llu\n#traced\t%llu\n"
-                      "#device_free\t%llu\n#device_total\t%llu\n",
+                      "#device_free\t%llu\n#device_total\t%llu\n#traced_in_2mib_pages\t%llu\n",
                       static_cast<unsigned long long>(d.used), static_cast<unsigned long long>(d.budget),
                       static_cast<unsigned long long>(d.retained_reserve), budgeted, traced,
-                      static_cast<unsigned long long>(free_bytes), static_cast<unsigned long long>(total_bytes));
+                      static_cast<unsigned long long>(free_bytes), static_cast<unsigned long long>(total_bytes), rounded);
         text += line;
 #if defined(_WIN32) && !defined(__HIPCC__)
         // (what Windows gives this process of the GPU's own memory: DXGI's LOCAL segment group, whose budget the worker's VRAM budget follows)
