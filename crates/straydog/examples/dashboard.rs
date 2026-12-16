@@ -47,6 +47,7 @@ fn main() {
         bundle: straydog_engine::bundle::Id::find(Some(if deepseek() { straydog_engine::bundle::DEEPSEEK } else { straydog_engine::bundle::MODEL }), None, quant).unwrap(),
         engram: None,
         expert_floor: None,
+        expert_keep: None,
         model_draft,
         model_vision: None,
         draft_max,

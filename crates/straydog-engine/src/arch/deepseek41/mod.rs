@@ -5,6 +5,7 @@
 pub mod drafter;
 pub mod dspark;
 pub mod engine;
+pub mod ranking_1214;
 pub mod serve;
 
 /// DeepSeek-V4.1's chat template: Unsloth's port of the model's encoding.py (the UD GGUFs'),

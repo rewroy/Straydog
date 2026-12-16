@@ -215,6 +215,8 @@ pub struct Counts {
     pub pin_seconds: f64,
     /// Seconds inside acquire and prefetch, all told.
     pub store_seconds: f64,
+    /// Requests or prefetches targeting an expert excluded by the active keep mask (must remain 0).
+    pub pruned_accesses: u64,
 }
 
 impl std::ops::Add for Counts {
@@ -237,6 +239,7 @@ impl std::ops::Add for Counts {
             slot_wait_seconds: self.slot_wait_seconds + other.slot_wait_seconds,
             pin_seconds: self.pin_seconds + other.pin_seconds,
             store_seconds: self.store_seconds + other.store_seconds,
+            pruned_accesses: self.pruned_accesses + other.pruned_accesses,
         }
     }
 }
@@ -316,6 +319,10 @@ pub struct DeviceExperts {
     /// scores that halve every H times the class's slots of its uses, the experts' scores (log2, as crate::reuse::lrfu_raise keeps
     /// them) kept after they go, and each class's uses counted once an expert a release.
     lrfu: Option<Lrfu>,
+    /// Optional keep-mask predicate for verifying pruned experts are never requested or prefetched.
+    allowed: Option<Arc<dyn Fn(usize, usize) -> bool + Send + Sync>>,
+    /// Fail immediately on any pruned-expert access when true (e.g. under DS41_CHECK_SLOTS).
+    strict_allowed: bool,
 }
 
 /// [`DeviceExperts::lrfu`]'s state.
@@ -407,7 +414,7 @@ impl DeviceExperts {
         let layers = class_of.iter().flatten().count() as u64;
         let shares: Vec<u64> = (0..distinct.len()).map(|index| class_of.iter().filter(|class| **class == Some(index)).count() as u64).collect();
         let counts: Vec<usize> = distinct.iter().zip(&shares).map(|(&(vram_bytes, _), &share)| count(share, layers, vram_bytes)).collect();
-        let budgets = host_shares(&distinct, &shares, &counts, layout.experts as u64, host_budget, staging);
+        let budgets = host_shares(&distinct, &shares, &counts, layout.capacity_experts() as u64, host_budget, staging);
         let mut classes = Vec::new();
         let mut all_slots = Vec::new();
         let allocated = Allocated::new(distinct.len());
@@ -445,12 +452,32 @@ impl DeviceExperts {
             counts: Counts::default(), settled: false, vram_changes: 0, lent: Vec::new(), regions: 0, rest: Vec::new(),
             uses: HashMap::new(), warm_ranks: HashMap::new(), warm_origin: None, reuse: None,
             lrfu: Some(Lrfu { times: LRFU_HALF_LIFE, scores: HashMap::new(), uses: vec![0; distinct.len()] }),
+            allowed: None,
+            strict_allowed: false,
         })
     }
 
     /// From here on, log every [`crate::reuse::WINDOW`] uses by passes of a few rows (decode and verify) the share VRAM
     /// missed beside the shares a least-recently-used store and the best possible one of the same slots would have
     /// missed, by class (a diagnostic: counts alone are kept).
+    /// Attach a keep-mask predicate to count (and, when `strict`, reject) pruned-expert accesses.
+    pub fn set_allowed(&mut self, allowed: Arc<dyn Fn(usize, usize) -> bool + Send + Sync>, strict: bool) {
+        self.allowed = Some(allowed);
+        self.strict_allowed = strict;
+    }
+
+    pub(super) fn check_allowed(&mut self, layer: usize, expert: usize) -> Result<()> {
+        if let Some(allowed) = &self.allowed {
+            if !allowed(layer, expert) {
+                self.counts.pruned_accesses += 1;
+                if self.strict_allowed {
+                    return Err(format!("pruned expert ({layer}, {expert}) was requested by the store").into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn observe_reuse(&mut self) {
         self.reuse = Some(crate::reuse::Reuse::new(self.classes.len()));
     }
@@ -719,9 +746,10 @@ impl DeviceExperts {
         let started = std::time::Instant::now();
         self.unfilled.clear();
         self.unfilled_chunk = chunk;
-        let result = self.pump(gpu, false).map(|()| {
+        let result = self.pump(gpu, false).and_then(|()| {
             // Hits first, as in acquire; all kept from eviction until the acquire's release.
             for &expert in experts {
+                self.check_allowed(layer, expert)?;
                 let key = (layer as u32, expert as u32);
                 if let Some(&slot) = self.map.get(&key) {
                     self.counts.hits += 1;
@@ -736,6 +764,7 @@ impl DeviceExperts {
             // The misses' gates and ups go up first, then their downs: a pass waits for every
             // miss's gate and up before its downs, and one expert's down would hold the next's back.
             self.deferring = true;
+            Ok(())
         });
         self.counts.store_seconds += started.elapsed().as_secs_f64();
         result
@@ -773,6 +802,9 @@ impl DeviceExperts {
     }
 
     fn acquire_slots(&mut self, gpu: &mut Backend, layer: usize, experts: &[usize], first: bool) -> Result<Vec<Buffer>> {
+        for &expert in experts {
+            self.check_allowed(layer, expert)?;
+        }
         if !self.streaming {
             for &expert in experts {
                 let uses = self.uses.entry((layer as u32, expert as u32)).or_insert(0);
@@ -938,6 +970,7 @@ impl DeviceExperts {
         self.settled = false;
         let class = self.class_of.get(layer).copied().flatten().ok_or_else(|| format!("layer {layer} has no routed experts"))?;
         for &expert in experts {
+            self.check_allowed(layer, expert)?;
             let key = (layer as u32, expert as u32);
             if !self.map.contains_key(&key) && (drive || self.host_map.contains_key(&key)) {
                 // A guess never takes a slot a pass holds or waits for: with none left, stop.

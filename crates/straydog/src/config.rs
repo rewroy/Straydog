@@ -113,6 +113,10 @@ pub struct Options {
     /// Speed first for a partially resident model: a router weight from 0 to 1 below which a route the CPU would run is left out of its token (Qwen3.8 UD-IQ2_XS: 0.04 keeps the replies close, KL 0.002 against every route; 0.06 does not) [default: 0, every route]
     #[arg(long, env = "STRAYDOG_EXPERT_FLOOR", value_name = "WEIGHT")]
     pub expert_floor: Option<f32>,
+    /// Opt-in routed-expert cap for DeepSeek-V4.1-Flash-1214 (256..384, or `all`; masks low-frequency experts via router bias to cut SSD/PCIe traffic and expand effective cache residency) [default: all]
+    #[arg(long, env = "STRAYDOG_EXPERT_KEEP", value_name = "EXPERTS")]
+    #[serde(default, deserialize_with = "deserialize_expert_keep")]
+    pub expert_keep: Option<String>,
     /// Qwen3.8-Flash-Next's MTP or DFlash2 drafter: its directory or its GGUF file (also -md). Qwen4-35B-A3B drafts with the MTP layer its own GGUF holds, without this option (--draft-max 0 turns it off). DeepSeek-V4.1's DSpark drafter takes no option: it drafts when its files sit beside the bundle (`straydog setup` puts them there; DS41_DSPARK=0 leaves it out)
     #[arg(long = "model-draft", env = "STRAYDOG_MODEL_DRAFT", value_name = "PATH")]
     pub model_draft: Option<PathBuf>,
@@ -230,6 +234,8 @@ pub struct Settings {
     pub engram: Option<String>,
     /// Speed first: the router weight below which the CPU's routes are left out, which the worker reads (none: every route).
     pub expert_floor: Option<f32>,
+    /// Opt-in routed-expert cap per layer for DeepSeek-V4.1-Flash-1214 (256..384; None: all 384 experts).
+    pub expert_keep: Option<usize>,
     pub model_draft: Option<PathBuf>,
     /// Qwen3.8's projector, given or found: the worker checks it, and images are refused with the reason if it is not the pinned file.
     pub model_vision: Option<PathBuf>,
@@ -390,11 +396,27 @@ pub fn load(matches: &ArgMatches, config: Option<&Path>) -> Result<(Options, Sou
             options
         }};
     }
-    let options = merge!(model, model_name, provider, quant, engram, expert_floor, model_draft, model_vision, draft_max, ctx_size, batch_size, gpu, split_mode, vram,
+    let options = merge!(model, model_name, provider, quant, engram, expert_floor, expert_keep, model_draft, model_vision, draft_max, ctx_size, batch_size, gpu, split_mode, vram,
                          state_ram, row_cache, gemm, gemm_min_batch, host, port, api_key, api_key_file, alias, temp, top_k,
                          top_p, min_p, presence_penalty, seed, reasoning_effort, startup_timeout, log_file, verbose,
                          data_dir, expert_ram, prefix_cache, no_prefix_cache, keep_conversation, stop_on_stdin);
     Ok((options, sources))
+}
+
+fn deserialize_expert_keep<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Int(u64),
+        Text(String),
+    }
+    Ok(Option::<Value>::deserialize(deserializer)?.map(|v| match v {
+        Value::Int(n) => n.to_string(),
+        Value::Text(s) => s,
+    }))
 }
 
 trait Unset {
@@ -515,6 +537,28 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
         Some(floor) if !(0.0..1.0).contains(&floor) => return Err(format!("expert floor {floor}: a router weight from 0 to 1")),
         Some(floor) if floor > 0.0 => Some(floor),
         _ => None,
+    };
+    let expert_keep = match options.expert_keep.as_deref().filter(|value| !value.trim().is_empty()) {
+        Some(raw) => {
+            let parsed = straydog_engine::arch::deepseek41::ranking_1214::parse_expert_keep(raw)?;
+            if parsed.is_some() {
+                if bundle::architecture_of(id)? != "deepseek41" {
+                    return Err(format!("--expert-keep is supported only on DeepSeek-V4.1-Flash-1214 (found {id})"));
+                }
+                if id.is_local() {
+                    let shards = bundle::shards(id)?;
+                    let first = shards.first().ok_or_else(|| format!("{id} has no shards"))?;
+                    let path = model.join(&first.name);
+                    if !straydog_engine::arch::deepseek41::ranking_1214::is_1214_file(&path)? {
+                        return Err(format!("--expert-keep is supported only on DeepSeek-V4.1-Flash-1214 ({})", path.display()));
+                    }
+                } else if !id.model.contains("1214") {
+                    return Err(format!("--expert-keep is supported only on DeepSeek-V4.1-Flash-1214 (found {id})"));
+                }
+            }
+            parsed
+        }
+        None => None,
     };
     let data_dir = match options.data_dir {
         Some(dir) => dir.canonicalize().map_err(|exc| format!("data directory {}: {exc}", dir.display()))?,
@@ -654,6 +698,7 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
         bundle: id,
         engram,
         expert_floor,
+        expert_keep,
         model_draft,
         model_vision,
         draft_max,
@@ -704,6 +749,7 @@ pub fn describe(settings: &Settings, sources: &Sources) -> Vec<String> {
         ("quant", settings.bundle.quant.to_string()),
         ("engram", settings.engram.clone().unwrap_or_else(|| "(the bundle's own)".into())),
         ("expert_floor", settings.expert_floor.map_or_else(|| "0 (every route)".into(), |floor| floor.to_string())),
+        ("expert_keep", settings.expert_keep.map_or_else(|| "all (384)".into(), |keep| format!("{keep} (1214 ranking {})", straydog_engine::arch::deepseek41::ranking_1214::RANKING_1214_ID))),
         ("model_draft", path(&settings.model_draft)),
         ("model_vision", path(&settings.model_vision)),
         ("draft_max", settings.draft_max.to_string()),
@@ -1312,5 +1358,34 @@ stop_on_stdin = true
         }
         let exposure = crate::runtime::exposure(&by_dir).unwrap();
         assert!(exposure.files.contains(&dflash_file.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn expert_keep_accepts_1214_normalizes_all_and_rejects_others() {
+        let ds1214 = bundle_directory(id("DeepSeek-V4.1-Flash-1214", "UD-IQ2_XXS"));
+        let ds1017 = bundle_directory(id("DeepSeek-V4.1-Flash-1017", "UD-IQ2_XXS"));
+        let qwen38 = bundle_directory(qwen("IQ3_XXS"));
+        let parse = |dir: &Scratch, args: &[&str]| {
+            let mut all = vec!["-m", dir.to_str().unwrap()];
+            all.extend_from_slice(args);
+            let matches = command().try_get_matches_from(all).map_err(|exc| exc.to_string())?;
+            resolve(Options::from_arg_matches(&matches).map_err(|exc| exc.to_string())?)
+        };
+        assert_eq!(parse(&ds1214, &[]).unwrap().expert_keep, None);
+        assert_eq!(parse(&ds1214, &["--expert-keep", "320"]).unwrap().expert_keep, Some(320));
+        assert_eq!(parse(&ds1214, &["--expert-keep", "256"]).unwrap().expert_keep, Some(256));
+        assert_eq!(parse(&ds1214, &["--expert-keep", "384"]).unwrap().expert_keep, None);
+        assert_eq!(parse(&ds1214, &["--expert-keep", "all"]).unwrap().expert_keep, None);
+        assert!(parse(&ds1214, &["--expert-keep", "0"]).is_err());
+        assert!(parse(&ds1214, &["--expert-keep", "255"]).is_err());
+        assert!(parse(&ds1214, &["--expert-keep", "385"]).is_err());
+        // Early rejection on 1017 and Qwen models
+        assert!(parse(&ds1017, &["--expert-keep", "320"]).is_err());
+        assert!(parse(&qwen38, &["--expert-keep", "320"]).is_err());
+        // TOML integer and string both parse cleanly
+        let int_file: Options = toml::from_str("expert_keep = 320\n").unwrap();
+        assert_eq!(int_file.expert_keep.as_deref(), Some("320"));
+        let str_file: Options = toml::from_str("expert_keep = \"all\"\n").unwrap();
+        assert_eq!(str_file.expert_keep.as_deref(), Some("all"));
     }
 }

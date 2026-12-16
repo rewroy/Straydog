@@ -67,8 +67,16 @@ fn facts<'a>(settings: &Settings, ready: &'a Value, build: &'a str) -> Option<Fa
                            placement["prefill_batch_size"]),
         devices: format!("{} split {}", settings.gpu.iter().map(usize::to_string).collect::<Vec<_>>().join(","), placement["split_mode"]),
         drafts: ready["speculative_drafts"].to_string(),
-        // (these change the numbers a state holds, not its layout)
-        numerics: format!("gemm {:?} min-batch {} expert-floor {:?} engram {:?}", settings.gemm, settings.gemm_min_batch, settings.expert_floor, settings.engram),
+        // (these change the numbers a state holds, not its layout; append expert-keep only when
+        // active so existing kept conversations for default None keep identical keys)
+        numerics: match settings.expert_keep {
+            Some(keep) => format!(
+                "gemm {:?} min-batch {} expert-floor {:?} engram {:?} expert-keep {}@{}",
+                settings.gemm, settings.gemm_min_batch, settings.expert_floor, settings.engram,
+                keep, straydog_engine::arch::deepseek41::ranking_1214::RANKING_1214_ID,
+            ),
+            None => format!("gemm {:?} min-batch {} expert-floor {:?} engram {:?}", settings.gemm, settings.gemm_min_batch, settings.expert_floor, settings.engram),
+        },
     })
 }
 
@@ -359,6 +367,7 @@ mod tests {
             },
             engram: None,
             expert_floor: None,
+            expert_keep: None,
             model_draft: None,
             model_vision: None,
             draft_max: 0,
@@ -410,5 +419,66 @@ mod tests {
         let e = description(&settings, &ready_at("qwen4exp", 262_144, "qwen4exp layout"), "b").unwrap();
         let f = description(&settings, &ready_at("qwen4exp", 131_072, "qwen4exp layout"), "b").unwrap();
         assert_eq!(e, f, "Qwen key must also stay identical across context shifts");
+    }
+
+    #[test]
+    fn expert_keep_appends_to_numerics_only_when_active() {
+        let mut settings = Settings {
+            model: std::path::PathBuf::from("."),
+            bundle: straydog_engine::bundle::BUNDLES[0],
+            engram: None,
+            expert_floor: None,
+            expert_keep: None,
+            model_draft: None,
+            model_vision: None,
+            draft_max: 0,
+            no_drafts: false,
+            ctx_size: 262_144,
+            batch_size: None,
+            batch_derived: true,
+            gpu: vec![0, 1],
+            split_mode: crate::config::SplitMode::Experts,
+            vram: crate::config::Vram::Auto,
+            state_ram: 0.0,
+            row_cache: None,
+            gemm: crate::config::Gemm::Fp16,
+            gemm_min_batch: 2,
+            host: "127.0.0.1".into(),
+            port: 8080,
+            api_key: None,
+            api_key_file: None,
+            alias: "DS".into(),
+            temp: None,
+            top_k: None,
+            top_p: None,
+            min_p: None,
+            presence_penalty: None,
+            seed: None,
+            reasoning_effort: crate::config::Effort::High,
+            startup_timeout: 180.0,
+            log_file: None,
+            verbose: false,
+            data_dir: std::path::PathBuf::from("."),
+            expert_ram: None,
+            prefix_cache: true,
+            keep_conversation: false,
+            stop_on_stdin: false,
+        };
+        let ready = json!({
+            "architecture": "deepseek41",
+            "context": 262_144,
+            "speculative_drafts": 3,
+            "prefix": {"version": 1, "layout": "deepseek41 checkpoint 1"},
+            "placement": {"resident": false, "partial": true, "host_kv": false, "prefill_batch_size": 32768, "split_mode": "experts"},
+        });
+        let base = lasting_description(&settings, &ready).unwrap();
+        assert!(!base.contains("expert-keep"), "default None must not alter existing lasting keys: {base}");
+        settings.expert_keep = Some(320);
+        let kept320 = lasting_description(&settings, &ready).unwrap();
+        assert!(kept320.contains(&format!("expert-keep 320@{}", straydog_engine::arch::deepseek41::ranking_1214::RANKING_1214_ID)), "{kept320}");
+        assert_ne!(base, kept320);
+        settings.expert_keep = Some(256);
+        let kept256 = lasting_description(&settings, &ready).unwrap();
+        assert_ne!(kept320, kept256);
     }
 }

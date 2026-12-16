@@ -1036,7 +1036,17 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
     }
     files.cache_tables(settings.row_cache_bytes)?;
     let open_seconds = started.elapsed().as_secs_f64();
+    let expert_keep = match super::ranking_1214::expert_keep_env()? {
+        Some(count) => {
+            if !super::ranking_1214::is_1214_header(&files.header) {
+                return Err("STRAYDOG_EXPERT_KEEP is supported only on DeepSeek-V4.1-Flash-1214".into());
+            }
+            Some(std::sync::Arc::new(super::ranking_1214::ExpertKeep::new(count)?))
+        }
+        None => None,
+    };
     let hp = Hparams::from_model(&files.header, &files)?;
+    let active_experts = expert_keep.as_ref().map_or(hp.experts, |keep| keep.keep());
     let checkpoints = checkpoint_budget(&hp, settings.context);
     let layers = hp.layers.len();
     // Per layer: the routed experts' bytes, and the resident bytes kept whole on every device
@@ -1101,7 +1111,12 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
         let staging = if sources.is_empty() { 0 } else { (batch.min(ATTENTION_ROWS) + 2) * (hp.head_dim + hp.index_dim) * 4 };
         (ring + sources.iter().sum::<usize>() + staging) as u64
     };
-    let total_experts: u64 = expert_bytes.iter().sum();
+    // Capacity-planning bytes per layer: keep `slot_bytes` (per-expert size) divided by full `hp.experts`,
+    // while scaling total/group budgets and VRAM caps by `active_experts`.
+    let active_expert_bytes: Vec<u64> = expert_bytes.iter()
+        .map(|&bytes| (bytes as u128 * active_experts as u128 / hp.experts.max(1) as u128) as u64)
+        .collect();
+    let total_experts: u64 = active_expert_bytes.iter().sum();
     // Per engine: the experts its devices hold in VRAM together (each device its rows of every
     // one), from what each device has left after its resident share, state and work buffers.
     // An engine's budget: the least of its devices' (its devices hold equal shares).
@@ -1153,7 +1168,7 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
             .ok_or_else(|| format!("DeepSeek-V4.1 layers {range:?} need more than {:.1} GiB of VRAM on GPU {devices:?}", vram as f64 / (1u64 << 30) as f64))?;
         // Each device's share of an expert is 1/parts of a slot: free / share experts.
         let held = (free / (slot_bytes(group) / parts)) as usize;
-        slots.push(held.min(range.len() * hp.experts) / devices.len() * devices.len());
+        slots.push(held.min(range.len() * active_experts) / devices.len() * devices.len());
     }
     let in_vram: u64 = groups.iter().zip(&slots).map(|(group, &slots)| slots as u64 * slot_bytes(group)).sum();
     // (planned, the tier leaves the checkpoints their host memory; it may hold more than the
@@ -1173,10 +1188,13 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
     let state_bytes = groups.iter().map(|(devices, range)| state(range) * devices.len() as u64).sum();
     // The page-locked host tier is shared out by the engines' expert bytes, then among an
     // engine's devices (each keeps its rows).
-    let group_experts: Vec<u64> = groups.iter().map(|(_, range)| expert_bytes[range.clone()].iter().sum()).collect();
+    let group_experts: Vec<u64> = groups.iter().map(|(_, range)| active_expert_bytes[range.clone()].iter().sum()).collect();
     let loading = std::sync::atomic::AtomicBool::new(true);
     eprintln!("Straydog DeepSeek prompt-pass products: {}; passes below 8 rows F32, up to four rows GEMV",
               if settings.half_gemm { "FP16 inputs/weights, F32 sums/output" } else { "FP32" });
+    if let Some(keep) = &expert_keep {
+        eprintln!("Straydog DeepSeek expert keep: {}/{} per layer (1214 ranking {})", keep.keep(), hp.experts, keep.table_id());
+    }
     let (engines, drafter) = std::thread::scope(|scope| {
         // The dense weights verify as the engines take them: their bytes are the progress.
         scope.spawn(|| {
@@ -1203,6 +1221,7 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
                     scratch_bytes: SCRATCH,
                     half_gemm: settings.half_gemm,
                     layers: range.clone(),
+                    expert_keep: expert_keep.clone(),
                 };
                 engines.push(Engine::new(hp.clone(), files, devices, budget(devices), engine_settings)?);
             }
@@ -1250,6 +1269,7 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
         "expert_bytes": total_experts,
         "prefill_batch_size": batch,
         "dspark": drafting.as_ref().map(|drafting| json!({"engine": drafting.engine, "resident": drafting.resident})),
+        "expert_keep": expert_keep.as_ref().map(|keep| json!({"keep": keep.keep(), "table": keep.table_id()})),
     });
     // (where a reply's generation prompt begins, and a user message: the states before them, and
     // before a prompt's first user message, are checkpointed)

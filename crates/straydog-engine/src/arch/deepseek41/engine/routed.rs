@@ -465,7 +465,15 @@ impl<'a, T: Tensors> Engine<'a, T> {
         // When the next layer's rows route to nearly every expert, its first wave (its first experts)
         // starts its reads behind this layer's last wave, through the next layer's attention.
         let next_rows = if self.settings.layers.contains(&(layer + 1)) { n - self.rows_of(layer + 1, n).2 } else { 0 };
-        let ahead: Vec<usize> = if next_rows * k >= AHEAD * hp.experts { (0..limit.min(hp.experts)).collect() } else { Vec::new() };
+        let active_experts = self.settings.expert_keep.as_ref().map_or(hp.experts, |keep| keep.keep());
+        let ahead: Vec<usize> = if next_rows * k >= AHEAD * active_experts {
+            match &self.settings.expert_keep {
+                Some(keep) => keep.kept_sorted(layer + 1).iter().copied().take(limit).collect(),
+                None => (0..limit.min(hp.experts)).collect(),
+            }
+        } else {
+            Vec::new()
+        };
         // An FP16 pass on RDNA4 runs a wave's experts in one grouped launch a stage, decoding their
         // slots' quantized weights straight into WMMA fragments. Each expert's weights expanded
         // into VRAM for a GEMM of its own held a GPU ~4.6 s of a 10.7K-token prompt.

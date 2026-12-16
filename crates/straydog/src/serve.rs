@@ -69,6 +69,10 @@ pub fn main(matches: &ArgMatches, config_file: Option<&Path>, print_config: bool
         Some(floor) => std::env::set_var("STRAYDOG_EXPERT_FLOOR", floor.to_string()),
         None => std::env::remove_var("STRAYDOG_EXPERT_FLOOR"),
     }
+    match settings.expert_keep {
+        Some(keep) => std::env::set_var("STRAYDOG_EXPERT_KEEP", keep.to_string()),
+        None => std::env::remove_var("STRAYDOG_EXPERT_KEEP"),
+    }
     if print_config {
         for line in config::describe(&settings, &sources) {
             println!("{line}");
@@ -94,7 +98,7 @@ pub fn main(matches: &ArgMatches, config_file: Option<&Path>, print_config: bool
                            settings.model.display());
         }
         tracing::info!(
-            "Straydog starting: {} {} ({}), {} from {}, GPU {}, VRAM {}, context {}, prefill batch {}{}",
+            "Straydog starting: {} {} ({}), {} from {}, GPU {}, VRAM {}, context {}, prefill batch {}{}{}",
             if cfg!(feature = "cuda") { "CUDA" } else { "HIP" },
             env!("CARGO_PKG_VERSION"),
             env!("STRAYDOG_COMMIT"),
@@ -105,6 +109,7 @@ pub fn main(matches: &ArgMatches, config_file: Option<&Path>, print_config: bool
             settings.ctx_size,
             settings.batch_size.map_or_else(|| "auto".into(), |batch| batch.to_string()),
             drafter_clause(&settings),
+            settings.expert_keep.map_or_else(String::new, |keep| format!(", expert keep {keep}/384")),
         );
         // The port before the worker: a server that cannot listen must not load a model beside the one that does.
         // (an IPv6 host as given, `::1` or `[::1]`, binds as itself and shows in brackets: `::1:8080` named no address)

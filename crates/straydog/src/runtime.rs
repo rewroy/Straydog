@@ -466,8 +466,12 @@ pub fn ready_summary(ready: &Value) -> String {
             Some(kept) => format!(", DSpark drafter with {} experts a stage", kept.iter().map(Value::to_string).collect::<Vec<_>>().join("/")),
             None => String::new(),
         };
+        let expert_keep = match (placement["expert_keep"]["keep"].as_u64(), placement["expert_keep"]["table"].as_str()) {
+            (Some(keep), Some(table)) => format!(", expert keep {keep}/384 ({table})"),
+            _ => String::new(),
+        };
         return format!(
-            "Straydog ready: {} {}, context {}, layers {} with {} expert slots, {:.1} GiB host tier, prefill batch {}{dspark}; {} using {:.1} of {:.1} GiB",
+            "Straydog ready: {} {}, context {}, layers {} with {} expert slots, {:.1} GiB host tier, prefill batch {}{dspark}{expert_keep}; {} using {:.1} of {:.1} GiB",
             ready["model"].as_str().unwrap_or("-"), ready["quantization"].as_str().unwrap_or("-"), ready["context"],
             layers.join(" | "), slots.join(" | "), gib(&placement["host_expert_bytes"]), placement["prefill_batch_size"],
             ready["gpu"]["name"].as_str().unwrap_or("GPU"), gib(&ready["gpu"]["allocated_bytes"]), gib(&ready["gpu"]["budget_bytes"]),

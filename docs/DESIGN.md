@@ -878,6 +878,32 @@ beyond 768 MiB (§5). Example: two R9700s with GSQ-RCO-IQ2_XXS at 262144 tokens 
 per device with their prefill batch of 16384 (the arena for a pass's rows is lent between passes)
 and a 102.2 GiB host tier (12,629 experts' worth, of 15,360).
 
+**Dynamic routed-expert masking (`--expert-keep`, DeepSeek-V4.1-Flash-1214).** Opt-in (`256..=384`,
+default off / `all`). Rather than redistributing pruned GGUFs, Straydog masks the `384 - N`
+lowest-frequency routed experts per layer at runtime using an embedded 40 × 384 per-layer ranking
+(`arch/deepseek41/ranking_1214.rs`, table ID `40a903ea`) derived from empirical routing counts on
+DeepSeek-V4.1-Flash-1214:
+- **Fail-closed model guard.** Before masking, the engine hashes all 40 layers' raw F32
+  `blk.{l}.exp_probs_b.bias` tensors and verifies the SHA-256 against the pinned 1214 fingerprint,
+  rejecting non-1214 models or mismatched checkpoints.
+- **Masking and residency.** Masked entries are set to `-1e30f32` in both text (`exp_probs_b.bias`)
+  and vision (`exp_probs_b_vl.bias`) router bias uploads (the GPU router computes `scores + bias`
+  in F32 with SqrtSoftplus gating and top-8 selection, so `-1e30` never produces NaN and prevents
+  selection). Physical expert IDs (`0..384`) stay untouched; `active_experts = N` scopes VRAM/host
+  residency planning, warm-fill ordering, next-layer prefetching, and runtime slot assertions
+  (`pruned_accesses == 0`). When unset, router biases use the unchanged zero-copy path and prefix/
+  kept-conversation cache keys remain byte-for-byte identical; when set, `expert-keep N@40a903ea` is
+  appended to cache keys so masked and unmasked states never mix.
+- **Measurements (two R9700 32 GiB GPUs + 128 GiB host RAM, single NVMe SSD, DSpark enabled).**
+  On `UD-IQ2_XXS`, `--expert-keep 320` keeps teacher-forced KL(384 ‖ 320) mean at `0.0931`
+  (top-1 agreement `84.85%`, PPL `47.53 → 47.69`, `+0.3%`) while preserving speculative bit-exactness
+  (DSpark on/off identical tokens hash). Cold 30K prefill improves `34.8 s → 31.1 s (+12%)`, warm
+  30K prefill `12.3 s → 9.9 s (+24%)`, and warm decode `45.9 → 69.7 tok/s (+52%)` as the active
+  working set (12,800 vs. 15,360 experts) fits inside VRAM + host RAM with zero host-tier drops.
+  Lower cutoffs degrade quality more steeply (`288`: PPL `+6.9%`; `256`: PPL `+23.1%`), making `320`
+  the recommended setting. On `UD-IQ1_M`, `--expert-keep 320` raises warm decode from `72.4` to
+  `84.3 tok/s (+16.4%)` and warm 2K/12K prefill by `+26%` / `+14%`.
+
 ### 7.2 Passes
 
 - **One pass over all its rows.** A pass runs layer by layer over all its tokens: a layer's
