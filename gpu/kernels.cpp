@@ -460,6 +460,7 @@ void* expert_cache_kv_allocate(Device& d,size_t bytes) {
     const size_t total=checked_sum({uint64_t(bytes),allocation_tail});
     d.retained_kv_allocations.reserve(d.retained_kv_allocations.size()+1);
     uint8_t* pointer=expert_cache_allocate(d,total,d.slots.untracked_kv_reserve);
+    vram_tag(pointer,"K/V (retained beside the expert slots)");
     d.slots.untracked_kv=pointer; d.slots.untracked_kv_bytes=total;
     bool tracked=false;
     try {

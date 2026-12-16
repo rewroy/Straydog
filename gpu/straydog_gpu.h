@@ -45,6 +45,12 @@ void* sd_upload(void* handle, const void* data, uint64_t bytes);
  * device's stream, from any thread that owns a filler of the device, while nothing else uses
  * the device. */
 void* sd_allocate(void* handle, uint64_t bytes);
+/* Under STRAYDOG_VRAM_DIAGNOSTIC=1: name what an allocation of this device holds (an address that is not one is left alone). */
+int sd_label_allocation(void* handle, void* pointer, const char* label);
+/* Under STRAYDOG_VRAM_DIAGNOSTIC=1: the device's live allocations summed by label, one "label<TAB>bytes<TAB>count" line each, then
+ * "#used", "#budget", "#retained_reserve" and "#tracked" lines, into `out` (at most `capacity` bytes, no terminator); returns the
+ * length the whole report needs. */
+uint64_t sd_memory_items(void* handle, char* out, uint64_t capacity);
 /* Keep the FP16 expansions of uploaded weights (sd_upload's: never written after) that a prompt
  * pass's GEMMs take, in a ring of `bytes` (an allocation within the budget; 0 keeps none), for the
  * pass's next batches. Once only. */

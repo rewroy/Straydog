@@ -198,6 +198,37 @@ impl<'a> Operand<'a> {
 /// A vector's bytes decoded to `count` finite F32 values.
 /// Whether F32 bytes hold only BF16 values (each value's low 16 bits zero): an F32 tensor of a bundle converted from BF16 weights, as
 /// Unsloth's Qwen3.8 routers and shared-expert mixes are.
+/// Whether STRAYDOG_VRAM_DIAGNOSTIC=1: every device allocation then keeps what holds it ([`Backend::memory_items`]).
+pub(crate) fn vram_diagnostic() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("STRAYDOG_VRAM_DIAGNOSTIC").as_deref() == Ok("1"))
+}
+
+/// Names what a device allocation holds, under [`vram_diagnostic`].
+pub(crate) fn vram_tag(handle: *mut c_void, pointer: *const c_void, what: &str) {
+    if !vram_diagnostic() || pointer.is_null() {
+        return;
+    }
+    if let Ok(text) = std::ffi::CString::new(what) {
+        // SAFETY: a live handle; the library copies the text and leaves an address it does not hold alone.
+        unsafe { ffi::sd_label_allocation(handle, pointer.cast_mut(), text.as_ptr()) };
+    }
+}
+
+/// Names a buffer by the line that asked for it, under [`vram_diagnostic`].
+pub(crate) fn vram_tag_caller(handle: *mut c_void, pointer: *const c_void, at: &std::panic::Location<'_>) {
+    if vram_diagnostic() {
+        let file = at.file().rsplit(['/', '\\']).next().unwrap_or(at.file());
+        vram_tag(handle, pointer, &format!("buffer {file}:{}", at.line()));
+    }
+}
+
+/// A weight's key with its layer numbers taken out, so that one role of every layer sums to one line: `blk.12.attn_qkv` -> `blk.*.attn_qkv`.
+fn weight_role(key: &str) -> String {
+    key.split('.').map(|part| if !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()) { "*" } else { part })
+        .collect::<Vec<_>>().join(".")
+}
+
 pub fn bf16_exact(bytes: &[u8]) -> bool {
     bytes.len().is_multiple_of(4) && bytes.chunks_exact(4).all(|value| value[0] == 0 && value[1] == 0)
 }
@@ -539,6 +570,38 @@ impl Backend {
         // SAFETY: a live handle and two out-parameters.
         check(unsafe { ffi::sd_memory(self.handle, &mut used, &mut budget) })?;
         Ok((used, budget))
+    }
+
+    /// Under STRAYDOG_VRAM_DIAGNOSTIC=1: the device's allocations summed by what holds them, `(what, bytes, count)`, largest first, then the
+    /// totals the library keeps as `(#name, bytes, 0)` (`#used`, `#budget`, `#retained_reserve`, `#allocate_tracked`, `#traced`,
+    /// `#device_free`, `#device_total`). The weights are named by their keys with the layer numbers taken out (`weight blk.*.attn_qkv`),
+    /// the buffers by the line that asked for them ([`vram_tag_caller`]), the rest by the library's own names or the line of its allocation.
+    pub fn memory_items(&self) -> Result<Vec<(String, u64, u64)>> {
+        for (key, entry) in &self.cache {
+            vram_tag(self.handle, entry.pointer, &format!("weight {}", weight_role(key)));
+        }
+        // SAFETY: a live handle; a null buffer of no capacity asks only for the length.
+        let needed = unsafe { ffi::sd_memory_items(self.handle, std::ptr::null_mut(), 0) };
+        if needed == 0 {
+            return Err(straydog_gpu::last_error().to_string());
+        }
+        let mut text = vec![0u8; needed as usize + 4096];
+        // SAFETY: a live handle and a buffer of the capacity given.
+        let got = unsafe { ffi::sd_memory_items(self.handle, text.as_mut_ptr().cast(), text.len() as u64) };
+        text.truncate((got as usize).min(text.len()));
+        let text = String::from_utf8_lossy(&text);
+        let (mut items, mut totals) = (Vec::new(), Vec::new());
+        for line in text.lines() {
+            let mut fields = line.rsplitn(3, '\t');
+            let (Some(last), Some(middle)) = (fields.next(), fields.next()) else { continue };
+            match fields.next() {
+                Some(what) => items.push((what.to_string(), middle.parse().unwrap_or(0), last.parse().unwrap_or(0))),
+                None => totals.push((middle.to_string(), last.parse().unwrap_or(0), 0)),
+            }
+        }
+        items.sort_by(|a: &(String, u64, u64), b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        items.extend(totals);
+        Ok(items)
     }
 
     /// Requested bytes plus live allocator reserve for admission; raw memory telemetry is unchanged.

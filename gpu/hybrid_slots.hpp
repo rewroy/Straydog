@@ -402,19 +402,20 @@ void expert_cache_make_segmented(Device& d, size_t arena, size_t extra) {
     d.slots.owner.assign(layout.at.size(),{nullptr,-1});
     d.slots.segmented=true;
     try {
-        d.slots.base=expert_cache_allocate(d,stage+allocation_tail,d.slots.base_reserve); d.slots.stage_bytes=stage+allocation_tail;
+        d.slots.base=expert_cache_allocate(d,stage+allocation_tail,d.slots.base_reserve); d.slots.stage_bytes=stage+allocation_tail; vram_tag(d.slots.base,"expert slots: staging");
         check(hipMemsetAsync(d.slots.base+stage,0,allocation_tail,d.stream));
         if (layout.scratch) {
-            d.slots.scratch=expert_cache_allocate(d,layout.scratch+allocation_tail,d.slots.scratch_reserve); d.slots.scratch_bytes=layout.scratch+allocation_tail;
+            d.slots.scratch=expert_cache_allocate(d,layout.scratch+allocation_tail,d.slots.scratch_reserve); d.slots.scratch_bytes=layout.scratch+allocation_tail; vram_tag(d.slots.scratch,"expert slots: scratch");
             check(hipMemsetAsync(d.slots.scratch+layout.scratch,0,allocation_tail,d.stream));
         }
-        if (padding) { d.slots.padding=expert_cache_allocate(d,padding,d.slots.padding_reserve); d.slots.padding_bytes=padding; }
+        if (padding) { d.slots.padding=expert_cache_allocate(d,padding,d.slots.padding_reserve); d.slots.padding_bytes=padding; vram_tag(d.slots.padding,"expert slots: padding"); }
         for (size_t g=0;g<layout.counts.size();++g) {
             const size_t step=expert_cache_chunk_slots(layout.stride[g]);
             for (size_t first=0;first<layout.counts[g];first+=step) {
                 const size_t count=std::min(step,layout.counts[g]-first),bytes=count*layout.stride[g]+allocation_tail;
                 size_t reserve=0;
                 uint8_t* pointer=expert_cache_allocate(d,bytes,reserve);
+                vram_tag(pointer,"expert slots");
                 d.slots.chunks.push_back({pointer,bytes,layout.stride[g],count,uint8_t(g),reserve});
                 ++d.slots.retained_stats[13];
                 check(hipMemsetAsync(pointer+bytes-allocation_tail,0,allocation_tail,d.stream));
@@ -496,6 +497,7 @@ void create_expert_slots(Device& d, size_t cache, size_t stage, size_t slot_byte
         if (!d.slots.segmented) {
             if (d.slots.retained_requested) d.slots.base=expert_cache_allocate(d,bytes,d.slots.base_reserve);
             else { check(hipMalloc(reinterpret_cast<void**>(&d.slots.base), bytes)); d.used+=bytes; added+=bytes; }
+            vram_tag(d.slots.base,"expert slots (one block with the staging)");
             d.slots.stage_bytes=bytes;
             expert_slots_carve(d, cache * slot_bytes);
         }
@@ -504,6 +506,7 @@ void create_expert_slots(Device& d, size_t cache, size_t stage, size_t slot_byte
         if (d.slots.retained_requested)
             d.cpu_partial=reinterpret_cast<float*>(expert_cache_allocate(d,extra,d.cpu_partial_reserve));
         else { check(hipMalloc(reinterpret_cast<void**>(&d.cpu_partial), extra)); if (d.slots.segmented) { d.used+=extra; added+=extra; } }
+        vram_tag(d.cpu_partial,"expert CPU partial sums");
 #if !defined(__HIPCC__)
         check(hipMemset(d.cpu_partial, 0, extra));   // (the counts of a layer's missed experts live here and are added to on every pass: they start at 0)
 #else
@@ -1149,7 +1152,7 @@ void restore_expert_slots(Device& d, size_t cache) {
             try { d.slots.base=expert_cache_allocate(d,bytes,d.slots.base_reserve); }
             catch (const ExpertCacheOOM&) { error=hipErrorOutOfMemory; }
         } else error=hipMalloc(reinterpret_cast<void**>(&d.slots.base),bytes);
-        if (error == hipSuccess) break;
+        if (error == hipSuccess) { vram_tag(d.slots.base,"expert slots (one block with the staging)"); break; }
         if (error != hipErrorOutOfMemory) check(error);
         (void)hipGetLastError();
         d.slots.base = nullptr;
@@ -1613,6 +1616,7 @@ void expert_cache_resize(Device& d,const std::vector<size_t>& stride,const std::
                     const size_t bytes=checked_sum({uint64_t(checked_product({uint64_t(count),uint64_t(stride[g])})),allocation_tail});
                     size_t reserve=0;
                     uint8_t* pointer=expert_cache_allocate(d,bytes,reserve);
+                    vram_tag(pointer,"expert slots");
                     ExpertCacheChunk chunk{pointer,bytes,stride[g],count,uint8_t(g),reserve};
                     d.slots.chunks.push_back(chunk); desired.push_back(chunk); ++d.slots.retained_stats[13];
                     check(hipMemsetAsync(pointer+bytes-allocation_tail,0,allocation_tail,d.copy_stream));

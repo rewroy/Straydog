@@ -177,6 +177,11 @@ impl Model {
         self.group.backends.get(index).ok_or("no such Straydog GPU")?.free_bytes()
     }
 
+    /// Under STRAYDOG_VRAM_DIAGNOSTIC=1: the group's `index`th GPU's allocations by what holds them ([`crate::gpu::Backend::memory_items`]).
+    pub fn vram_items(&self, index: usize) -> Result<Vec<(String, u64, u64)>> {
+        self.group.backends.get(index).ok_or("no such Straydog GPU")?.memory_items()
+    }
+
     /// The free memory or signed Windows process-budget headroom of this GPU.
     pub fn vram_headroom(&self, index: usize) -> Result<(i64, bool)> {
         self.group.backends.get(index).ok_or("no such Straydog GPU")?.headroom()

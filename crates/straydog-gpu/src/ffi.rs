@@ -96,6 +96,20 @@ unsafe extern "C" {
     ) -> *mut ::std::os::raw::c_void;
 }
 unsafe extern "C" {
+    pub fn sd_label_allocation(
+        handle: *mut ::std::os::raw::c_void,
+        pointer: *mut ::std::os::raw::c_void,
+        label: *const ::std::os::raw::c_char,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_memory_items(
+        handle: *mut ::std::os::raw::c_void,
+        out: *mut ::std::os::raw::c_char,
+        capacity: u64,
+    ) -> u64;
+}
+unsafe extern "C" {
     pub fn sd_expansions(handle: *mut ::std::os::raw::c_void, bytes: u64) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
