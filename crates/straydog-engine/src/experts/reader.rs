@@ -604,6 +604,40 @@ fn wait_pin_hold(stop: &AtomicBool) {
     }
 }
 
+/// Minimum available physical RAM left untouched while `Pinner` allocates/zeroes host arenas, so
+/// concurrent pinner threads stop safely instead of pushing an occupied desktop host into OOM.
+const PIN_ALLOC_FLOOR: u64 = 4 << 30;
+/// Minimum available physical RAM required to continue page-locking already-allocated arenas.
+const PIN_LOCK_FLOOR: u64 = 3 << 30;
+/// Bytes currently being allocated and zero-touched by host-tier pinner threads across all classes,
+/// subtracted from `available_bytes()` so concurrent threads do not overshoot [`PIN_ALLOC_FLOOR`] together.
+static PIN_IN_FLIGHT: Mutex<u64> = Mutex::new(0);
+
+fn has_room_to_allocate(available: u64, in_flight: u64, arena_bytes: u64, floor: u64) -> bool {
+    available == 0 || available.saturating_sub(in_flight) >= arena_bytes.saturating_add(floor)
+}
+
+struct PinReservation {
+    bytes: u64,
+}
+
+impl Drop for PinReservation {
+    fn drop(&mut self) {
+        let mut in_flight = PIN_IN_FLIGHT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *in_flight = in_flight.saturating_sub(self.bytes);
+    }
+}
+
+fn reserve_arena_room(arena_bytes: u64, floor: u64) -> std::result::Result<PinReservation, u64> {
+    let mut in_flight = PIN_IN_FLIGHT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let available = crate::host::available_bytes();
+    if !has_room_to_allocate(available, *in_flight, arena_bytes, floor) {
+        return Err(available);
+    }
+    *in_flight = in_flight.saturating_add(arena_bytes);
+    Ok(PinReservation { bytes: arena_bytes })
+}
+
 impl Pinner {
     pub(super) fn new(count: usize, bytes: usize, allocated: Arc<Allocated>) -> Pinner {
         let (tx, arenas) = channel();
@@ -613,12 +647,13 @@ impl Pinner {
         let pinned = pinned_bytes.clone();
         let thread = std::thread::spawn(move || {
             let mut once = AllocatedOnce(Some(allocated.clone()));
+            let planned_total = count as u64 * bytes as u64;
             // Page-locks an arena and hands it over; false when the pin failed or no one takes it any more.
             let hand_over = |mut arena: storage::Buffer| -> bool {
                 // SAFETY: the arena is handed over pinned; whoever holds it unpins it before freeing.
                 if let Err(error) = unsafe { transfer::pin_host(arena.as_mut_slice().as_mut_ptr(), arena.capacity()) } {
                     let kept = pinned.load(Ordering::Relaxed);
-                    eprintln!("WARN Straydog expert host pin stopped: {error}; keeping {kept} of {} planned bytes", count as u64 * bytes as u64);
+                    eprintln!("WARN Straydog expert host pin stopped: {error}; keeping {kept} of {planned_total} planned bytes");
                     let _ = tx.send(Err(error));
                     return false;
                 }
@@ -633,24 +668,81 @@ impl Pinner {
                 }
                 true
             };
-            if count == 0 || stopped.load(Ordering::Relaxed) || !hand_over(storage::Buffer::new(bytes)) {
+            if count == 0 || stopped.load(Ordering::Relaxed) {
+                return;
+            }
+            let Some(first) = storage::Buffer::try_new(bytes) else {
+                let error = format!("could not allocate {bytes}-byte expert host staging arena");
+                eprintln!("WARN Straydog expert host pin stopped: {error}; keeping 0 of {planned_total} planned bytes");
+                let _ = tx.send(Err(error));
+                return;
+            };
+            if !hand_over(first) {
                 return;
             }
             wait_pin_hold(&stopped);
             let mut rest = Vec::with_capacity(count - 1);
+            let mut stop_reason: Option<String> = None;
+            let arena_bytes = bytes as u64;
             for _ in 1..count {
                 if stopped.load(Ordering::Relaxed) {
                     return;
                 }
-                rest.push(storage::Buffer::new(bytes));
+                let reservation = match reserve_arena_room(arena_bytes, PIN_ALLOC_FLOOR) {
+                    Ok(reservation) => reservation,
+                    Err(available) => {
+                        let kept_planned = (1 + rest.len()) as u64 * arena_bytes;
+                        let error = format!(
+                            "available host memory ({:.1} GiB) reached safety floor ({:.1} GiB) before allocating another {:.1} GiB arena",
+                            available as f64 / (1u64 << 30) as f64,
+                            PIN_ALLOC_FLOOR as f64 / (1u64 << 30) as f64,
+                            arena_bytes as f64 / (1u64 << 30) as f64,
+                        );
+                        eprintln!("WARN Straydog expert host pin stopped: {error}; keeping {kept_planned} of {planned_total} planned bytes");
+                        stop_reason = Some(error);
+                        break;
+                    }
+                };
+                match storage::Buffer::try_new(bytes) {
+                    Some(arena) => {
+                        drop(reservation);
+                        rest.push(arena);
+                    }
+                    None => {
+                        drop(reservation);
+                        let kept_planned = (1 + rest.len()) as u64 * arena_bytes;
+                        let error = format!("host allocation failed for {bytes}-byte expert arena");
+                        eprintln!("WARN Straydog expert host pin stopped: {error}; keeping {kept_planned} of {planned_total} planned bytes");
+                        stop_reason = Some(error);
+                        break;
+                    }
+                }
             }
             once.done();
             allocated.wait(&stopped);
             for arena in rest {
-                // (one not locked yet is only freed)
-                if stopped.load(Ordering::Relaxed) || !hand_over(arena) {
+                if stopped.load(Ordering::Relaxed) {
                     return;
                 }
+                let available = crate::host::available_bytes();
+                if available > 0 && available < PIN_LOCK_FLOOR {
+                    let kept = pinned.load(Ordering::Relaxed);
+                    let error = format!(
+                        "available host memory ({:.1} GiB) dropped below lock floor ({:.1} GiB)",
+                        available as f64 / (1u64 << 30) as f64,
+                        PIN_LOCK_FLOOR as f64 / (1u64 << 30) as f64,
+                    );
+                    eprintln!("WARN Straydog expert host pin stopped: {error}; keeping {kept} of {planned_total} planned bytes");
+                    stop_reason = Some(error);
+                    break;
+                }
+                // (one not locked yet is only freed)
+                if !hand_over(arena) {
+                    return;
+                }
+            }
+            if let Some(reason) = stop_reason {
+                let _ = tx.send(Err(reason));
             }
         });
         Pinner { arenas, thread: Some(thread), stop, planned_bytes: count as u64 * bytes as u64, pinned_bytes,
@@ -722,6 +814,21 @@ mod pin_failure_tests {
         assert!(pool.exhausted);
         assert_eq!(pool.planned_bytes, 0);
         assert!(pool.failure.is_some());
+    }
+
+    #[test]
+    fn allocation_room_check_accounts_for_in_flight_and_floor() {
+        let gib = |n: u64| n << 30;
+        // Unknown available memory (0): allowed (falls back to OS allocator / try_new).
+        assert!(has_room_to_allocate(0, gib(10), gib(1), PIN_ALLOC_FLOOR));
+        // Plenty of free RAM: allowed.
+        assert!(has_room_to_allocate(gib(20), gib(2), gib(1), PIN_ALLOC_FLOOR));
+        // Exactly at boundary: 5 GiB available, 0 in flight, 1 GiB arena + 4 GiB floor -> allowed.
+        assert!(has_room_to_allocate(gib(5), 0, gib(1), PIN_ALLOC_FLOOR));
+        // Concurrent in-flight allocations push remaining room below floor -> refused.
+        assert!(!has_room_to_allocate(gib(6), gib(2), gib(1), PIN_ALLOC_FLOOR));
+        // Underflow on in_flight > available -> refused safely.
+        assert!(!has_room_to_allocate(gib(3), gib(5), gib(1), PIN_ALLOC_FLOOR));
     }
 }
 

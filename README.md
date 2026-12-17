@@ -295,7 +295,7 @@ Full KL-divergence and accuracy measurements for each row are recorded in
 | Qwen3.8 K/V cache | Q8_0 (int8 per 32 values + FP16 scale), dequantized into F32 sums | `STRAYDOG_KV=f16` |
 | Qwen3.8 partial residency (CPU experts) | INT8 activations on AVX-512 VBMI / AVX2 (F32 elsewhere); slot residency depends on timing | Full residency |
 | DeepSeek-V4.1 prompt GEMM (≥8 rows) & decode attention/indexer | FP16 operands, F32 sums and outputs | `--gemm fp32` |
-| DeepSeek-V4.1 decode/verify (`Q8_0`/`Q5_K` & IQ2 gate/up) | Per-32 INT8 inputs, exact INT32 dots, F32 scale | `DS41_Q8=0` (examples only) |
+| DeepSeek-V4.1 decode/verify (`Q8_0`/`Q5_K`, `IQ2`/`IQ3_XXS` gate/up, `IQ2_S`/`IQ3_XXS`/`Q8_0` down) | Per-32 INT8 inputs, exact INT32 dots, F32 scale | `DS41_Q8=0` (examples only) |
 | DeepSeek-V4.1 compressed K/V, index keys, device HC weights | BF16 on device (window rows stay F32) | none |
 | Inkling-2-Mini prompt products (dense, router, loop controllers, attention) | FP16 operands on the matrix cores (Q8_0 matrices expanded, F32 router and controllers cast), F32 sums | none |
 | Inkling-2-Mini prompt experts | FP16 activations; NVFP4 weights exact in FP16 times their scale; F32 sums | none |

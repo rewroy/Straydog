@@ -272,12 +272,29 @@ pub const HOST_SHARE: f64 = 0.85;
 /// The worker's host memory beside the tier and the row cache: the GPU runtime, the verity
 /// trees' level-0 caches, read buffers and the passes' host copies.
 pub const HOST_OTHER: u64 = 2 << 30;
+/// Available physical RAM left free to the OS and other processes when automatically sizing the
+/// host tier (matching DeepSeek-V4.1's `HOST_FLOOR + HOST_MARGIN` target of 7 GiB).
+pub const HOST_KEEP_FREE: u64 = 7 << 30;
 
 /// The experts' host tier: as given, else what Straydog's other host memory (the row cache and
-/// the rest) leaves of its share of the host memory; never more than the experts VRAM lacks.
+/// the rest) leaves of its share of the host memory and of what is currently available on the
+/// machine; never more than the experts VRAM lacks.
 pub fn host_tier(settings: &Settings, beyond_vram: u64) -> u64 {
+    host_tier_with_available(settings, beyond_vram, crate::host::available_bytes())
+}
+
+/// [`host_tier`] with the machine's currently available physical memory passed in directly (0 when unknown).
+pub(crate) fn host_tier_with_available(settings: &Settings, beyond_vram: u64, available: u64) -> u64 {
     settings.host_expert_bytes.unwrap_or_else(|| {
-        ((settings.host_memory_bytes as f64 * HOST_SHARE) as u64).saturating_sub(settings.row_cache_bytes + HOST_OTHER).min(beyond_vram)
+        let overhead = settings.row_cache_bytes.saturating_add(HOST_OTHER);
+        let by_total = ((settings.host_memory_bytes as f64 * HOST_SHARE) as u64).saturating_sub(overhead);
+        let capped = if available > 0 {
+            let by_available = available.saturating_sub(HOST_KEEP_FREE.saturating_add(overhead));
+            by_total.min(by_available)
+        } else {
+            by_total
+        };
+        capped.min(beyond_vram)
     })
 }
 
@@ -2035,5 +2052,32 @@ mod tests {
                 assert!((a - b).abs() < 0.03, "position {position}, token {token}: {a:.3} vs {b:.3}");
             }
         }
+    }
+
+    #[test]
+    fn host_tier_caps_by_available_memory_without_shrinking_dedicated_hosts() {
+        let gib = |n: u64| n << 30;
+        let settings = Settings {
+            host_memory_bytes: gib(125),
+            row_cache_bytes: gib(1),
+            host_expert_bytes: None,
+            devices: vec![0, 1],
+            vram_bytes: vec![gib(30), gib(30)],
+            context: 262_144,
+            batch: 0,
+            split_mode: SplitMode::Experts,
+            half_gemm: true,
+            drafts: true,
+        };
+        let by_total = ((gib(125) as f64 * HOST_SHARE) as u64) - (gib(1) + HOST_OTHER);
+        // Dedicated 125 GiB host with ~122 GiB available: unchanged from HOST_SHARE.
+        assert_eq!(host_tier_with_available(&settings, gib(240), gib(122)), by_total);
+        // Desktop 125 GiB host with 30 GiB used by other apps (~95 GiB available): capped to keep HOST_KEEP_FREE.
+        assert_eq!(host_tier_with_available(&settings, gib(240), gib(95)), gib(95) - HOST_KEEP_FREE - gib(1) - HOST_OTHER);
+        // Unknown available memory (0): falls back to HOST_SHARE.
+        assert_eq!(host_tier_with_available(&settings, gib(240), 0), by_total);
+        // Explicit --host-experts always wins.
+        let explicit = Settings { host_expert_bytes: Some(gib(90)), ..settings };
+        assert_eq!(host_tier_with_available(&explicit, gib(240), gib(50)), gib(90));
     }
 }
