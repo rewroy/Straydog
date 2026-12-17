@@ -1330,27 +1330,60 @@ int sd_devices_settle(void* const* handles, uint64_t devices) {
 // FP16) at that device's columns `firsts[d]`.., the other devices' read over the peer link at system
 // scope as sd_op_sum_devices reads them; their bits copied, nothing summed (the columns are disjoint).
 struct DeviceHalves { const uint32_t* parts[sum_devices_max]; uint64_t firsts[sum_devices_max]; };
-__global__ void gather_columns_kernel(DeviceHalves list, unsigned devices, size_t rows, size_t share, size_t full, uint32_t* out) {
+__global__ void gather_columns_kernel(DeviceHalves list, unsigned devices, unsigned self, size_t rows, size_t share, size_t full, uint32_t* out) {
     const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x, pairs = full / 2;
     if (index >= rows * pairs) return;
     const size_t row = index / pairs, column = (index % pairs) * 2;
-    // (the first device whose columns hold this one, its part and first column picked at constant indices, the loop unrolled to its most)
     const uint32_t* part = nullptr;
     uint64_t first = 0;
+    unsigned owner = 0;
     bool found = false;
     #pragma unroll
     for (unsigned d = 0; d < sum_devices_max; ++d) {
         const bool take = !found && d < devices && column >= list.firsts[d] && column < list.firsts[d] + share;
         part = take ? list.parts[d] : part;
         first = take ? list.firsts[d] : first;
+        owner = take ? d : owner;
         found |= take;
     }
     if (!found) { out[index] = 0; return; }
     const uint32_t* at = part + (row * share + column - first) / 2;
+    if (owner == self) { out[index] = *at; return; }
 #if defined(__HIPCC__)
     out[index] = __hip_atomic_load(at, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 #else
     out[index] = *static_cast<const volatile uint32_t*>(at);
+#endif
+}
+// 16-byte vectorized gather_columns (8 FP16 values/thread) when share, full, firsts are multiples of 8:
+// local device uses cached 128-bit load, peer uses 64-bit system-scope loads (halves PCIe TLP overhead).
+__global__ void gather_columns_vec4_kernel(DeviceHalves list, unsigned devices, unsigned self, size_t rows, size_t share, size_t full, uint4* out) {
+    const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x, chunks = full / 8;
+    if (index >= rows * chunks) return;
+    const size_t row = index / chunks, column = (index % chunks) * 8;
+    const uint32_t* part = nullptr;
+    uint64_t first = 0;
+    unsigned owner = 0;
+    bool found = false;
+    #pragma unroll
+    for (unsigned d = 0; d < sum_devices_max; ++d) {
+        const bool take = !found && d < devices && column >= list.firsts[d] && column < list.firsts[d] + share;
+        part = take ? list.parts[d] : part;
+        first = take ? list.firsts[d] : first;
+        owner = take ? d : owner;
+        found |= take;
+    }
+    if (!found) { out[index] = make_uint4(0, 0, 0, 0); return; }
+    const uint32_t* at = part + (row * share + column - first) / 2;
+    if (owner == self) { out[index] = *reinterpret_cast<const uint4*>(at); return; }
+#if defined(__HIPCC__)
+    const uint64_t* p64 = reinterpret_cast<const uint64_t*>(at);
+    const uint64_t lo = __hip_atomic_load(p64, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    const uint64_t hi = __hip_atomic_load(p64 + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    out[index] = make_uint4(uint32_t(lo), uint32_t(lo >> 32), uint32_t(hi), uint32_t(hi >> 32));
+#else
+    const volatile uint32_t* p32 = static_cast<const volatile uint32_t*>(at);
+    out[index] = make_uint4(p32[0], p32[1], p32[2], p32[3]);
 #endif
 }
 
@@ -1391,8 +1424,16 @@ int sd_op_gather_columns(void* const* handles, void* const* outs, const void* co
             on_device(list[i]->ordinal, [&]() {
                 for (size_t j = 0; j < devices; ++j)
                     if (j != i) check(hipStreamWaitEvent(list[i]->stream, list[j]->parts_ready, 0));
-                gather_columns_kernel<<<unsigned((rows * full / 2 + 255) / 256), 256, 0, list[i]->stream>>>(
-                    all, unsigned(devices), size_t(rows), size_t(share), size_t(full), static_cast<uint32_t*>(outs[i]));
+                bool vec4 = (share % 8 == 0) && (full % 8 == 0) && (reinterpret_cast<uintptr_t>(outs[i]) % 16 == 0);
+                for (size_t d = 0; vec4 && d < devices; ++d)
+                    vec4 = (firsts[d] % 8 == 0) && (reinterpret_cast<uintptr_t>(parts[d]) % 16 == 0);
+                if (vec4) {
+                    gather_columns_vec4_kernel<<<unsigned((rows * full / 8 + 255) / 256), 256, 0, list[i]->stream>>>(
+                        all, unsigned(devices), unsigned(i), size_t(rows), size_t(share), size_t(full), static_cast<uint4*>(outs[i]));
+                } else {
+                    gather_columns_kernel<<<unsigned((rows * full / 2 + 255) / 256), 256, 0, list[i]->stream>>>(
+                        all, unsigned(devices), unsigned(i), size_t(rows), size_t(share), size_t(full), static_cast<uint32_t*>(outs[i]));
+                }
                 check(hipGetLastError());
                 if (!list[i]->parts_read) check(hipEventCreateWithFlags(&list[i]->parts_read, hipEventDisableTiming));
                 check(hipEventRecord(list[i]->parts_read, list[i]->stream));
@@ -1415,19 +1456,46 @@ __global__ void gather_owned_kernel(DeviceColumns list, unsigned devices, unsign
     const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index >= count) return;
     const size_t column = index % full;
-    // (as gather_columns_kernel: the first device whose columns hold this one, found at constant indices, then read from)
     const float* part = nullptr;
     unsigned owner = 0;
     bool found = false;
     #pragma unroll
     for (unsigned d = 0; d < sum_devices_max; ++d) {
-        const bool take = !found && d < devices && column - list.firsts[d] < share;   // (unsigned: a column before firsts[d] too)
+        const bool take = !found && d < devices && column - list.firsts[d] < share;
         part = take ? list.parts[d] : part;
         owner = take ? d : owner;
         found |= take;
     }
     if (!found) { out[index] = 0; return; }
     out[index] = owner == self ? part[index] : link_load(part + index);
+}
+__global__ void gather_owned_vec4_kernel(DeviceColumns list, unsigned devices, unsigned self, size_t quads, size_t share, size_t full,
+                                         uint4* out) {
+    const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= quads) return;
+    const size_t column = (index % (full / 4)) * 4;
+    const float* part = nullptr;
+    unsigned owner = 0;
+    bool found = false;
+    #pragma unroll
+    for (unsigned d = 0; d < sum_devices_max; ++d) {
+        const bool take = !found && d < devices && column - list.firsts[d] < share;
+        part = take ? list.parts[d] : part;
+        owner = take ? d : owner;
+        found |= take;
+    }
+    if (!found) { out[index] = make_uint4(0, 0, 0, 0); return; }
+    const uint32_t* at = reinterpret_cast<const uint32_t*>(part) + index * 4;
+    if (owner == self) { out[index] = *reinterpret_cast<const uint4*>(at); return; }
+#if defined(__HIPCC__)
+    const uint64_t* p64 = reinterpret_cast<const uint64_t*>(at);
+    const uint64_t lo = __hip_atomic_load(p64, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    const uint64_t hi = __hip_atomic_load(p64 + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    out[index] = make_uint4(uint32_t(lo), uint32_t(lo >> 32), uint32_t(hi), uint32_t(hi >> 32));
+#else
+    const volatile uint32_t* p32 = static_cast<const volatile uint32_t*>(at);
+    out[index] = make_uint4(p32[0], p32[1], p32[2], p32[3]);
+#endif
 }
 
 int sd_op_gather_owned(void* const* handles, float* const* outs, const float* const* parts, const uint64_t* firsts, uint64_t devices,
@@ -1471,8 +1539,16 @@ int sd_op_gather_owned(void* const* handles, float* const* outs, const float* co
             on_device(list[i]->ordinal, [&]() {
                 for (size_t j = 0; j < devices; ++j)
                     if (j != i) check(hipStreamWaitEvent(list[i]->stream, list[j]->parts_ready, 0));
-                gather_owned_kernel<<<unsigned((count + 255) / 256), 256, 0, list[i]->stream>>>(all, unsigned(devices), unsigned(i), count,
-                                                                                                size_t(share), size_t(full), outs[i]);
+                bool vec4 = (share % 4 == 0) && (full % 4 == 0) && (reinterpret_cast<uintptr_t>(outs[i]) % 16 == 0);
+                for (size_t d = 0; vec4 && d < devices; ++d)
+                    vec4 = (firsts[d] % 4 == 0) && (reinterpret_cast<uintptr_t>(parts[d]) % 16 == 0);
+                if (vec4) {
+                    gather_owned_vec4_kernel<<<unsigned((count / 4 + 255) / 256), 256, 0, list[i]->stream>>>(
+                        all, unsigned(devices), unsigned(i), count / 4, size_t(share), size_t(full), reinterpret_cast<uint4*>(outs[i]));
+                } else {
+                    gather_owned_kernel<<<unsigned((count + 255) / 256), 256, 0, list[i]->stream>>>(all, unsigned(devices), unsigned(i), count,
+                                                                                                    size_t(share), size_t(full), outs[i]);
+                }
                 check(hipGetLastError());
                 if (!list[i]->parts_read) check(hipEventCreateWithFlags(&list[i]->parts_read, hipEventDisableTiming));
                 check(hipEventRecord(list[i]->parts_read, list[i]->stream));

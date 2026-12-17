@@ -146,6 +146,8 @@ struct Class {
     vram: Buffer,
     first: usize,
     count: usize,
+    /// Currently active (not taken_back) lent slots belonging to this class.
+    lent_active: usize,
     /// Free slots, the longest free first: a fill takes the slot whose write-back (an evicted
     /// expert's, to the host tier) had the longest to finish, so its upload seldom waits for one.
     free: VecDeque<usize>,
@@ -215,6 +217,8 @@ pub struct Counts {
     pub pin_seconds: f64,
     /// Seconds inside acquire and prefetch, all told.
     pub store_seconds: f64,
+    /// Requests or prefetches targeting an expert excluded by the active keep mask (must remain 0).
+    pub pruned_accesses: u64,
 }
 
 impl std::ops::Add for Counts {
@@ -237,6 +241,7 @@ impl std::ops::Add for Counts {
             slot_wait_seconds: self.slot_wait_seconds + other.slot_wait_seconds,
             pin_seconds: self.pin_seconds + other.pin_seconds,
             store_seconds: self.store_seconds + other.store_seconds,
+            pruned_accesses: self.pruned_accesses + other.pruned_accesses,
         }
     }
 }
@@ -316,6 +321,10 @@ pub struct DeviceExperts {
     /// scores that halve every H times the class's slots of its uses, the experts' scores (log2, as crate::reuse::lrfu_raise keeps
     /// them) kept after they go, and each class's uses counted once an expert a release.
     lrfu: Option<Lrfu>,
+    /// Optional keep-mask predicate for verifying pruned experts are never requested or prefetched.
+    allowed: Option<Arc<dyn Fn(usize, usize) -> bool + Send + Sync>>,
+    /// Fail immediately on any pruned-expert access when true (e.g. under DS41_CHECK_SLOTS).
+    strict_allowed: bool,
 }
 
 /// [`DeviceExperts::lrfu`]'s state.
@@ -407,7 +416,7 @@ impl DeviceExperts {
         let layers = class_of.iter().flatten().count() as u64;
         let shares: Vec<u64> = (0..distinct.len()).map(|index| class_of.iter().filter(|class| **class == Some(index)).count() as u64).collect();
         let counts: Vec<usize> = distinct.iter().zip(&shares).map(|(&(vram_bytes, _), &share)| count(share, layers, vram_bytes)).collect();
-        let budgets = host_shares(&distinct, &shares, &counts, layout.experts as u64, host_budget, staging);
+        let budgets = host_shares(&distinct, &shares, &counts, layout.capacity_experts() as u64, host_budget, staging);
         let mut classes = Vec::new();
         let mut all_slots = Vec::new();
         let allocated = Allocated::new(distinct.len());
@@ -424,7 +433,7 @@ impl DeviceExperts {
                 taken_back: false,
             }));
             classes.push(Class {
-                vram_bytes, host_bytes, vram: gpu.buffer(vram_bytes * count as u64)?, first, count, free: (first..first + count).collect(),
+                vram_bytes, host_bytes, vram: gpu.buffer(vram_bytes * count as u64)?, first, count, lent_active: 0, free: (first..first + count).collect(),
                 lru: BTreeSet::new(), reserve, host_capacity, per_arena, arenas: Vec::new(), pinner: Some(pinner), hosts: 0,
                 host_free: VecDeque::new(), host_lru: BTreeSet::new(), copies: BTreeSet::new(), spare: Vec::new(), spare_at: 0,
             });
@@ -445,12 +454,32 @@ impl DeviceExperts {
             counts: Counts::default(), settled: false, vram_changes: 0, lent: Vec::new(), regions: 0, rest: Vec::new(),
             uses: HashMap::new(), warm_ranks: HashMap::new(), warm_origin: None, reuse: None,
             lrfu: Some(Lrfu { times: LRFU_HALF_LIFE, scores: HashMap::new(), uses: vec![0; distinct.len()] }),
+            allowed: None,
+            strict_allowed: false,
         })
     }
 
     /// From here on, log every [`crate::reuse::WINDOW`] uses by passes of a few rows (decode and verify) the share VRAM
     /// missed beside the shares a least-recently-used store and the best possible one of the same slots would have
     /// missed, by class (a diagnostic: counts alone are kept).
+    /// Attach a keep-mask predicate to count (and, when `strict`, reject) pruned-expert accesses.
+    pub fn set_allowed(&mut self, allowed: Arc<dyn Fn(usize, usize) -> bool + Send + Sync>, strict: bool) {
+        self.allowed = Some(allowed);
+        self.strict_allowed = strict;
+    }
+
+    pub(super) fn check_allowed(&mut self, layer: usize, expert: usize) -> Result<()> {
+        if let Some(allowed) = &self.allowed {
+            if !allowed(layer, expert) {
+                self.counts.pruned_accesses += 1;
+                if self.strict_allowed {
+                    return Err(format!("pruned expert ({layer}, {expert}) was requested by the store").into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn observe_reuse(&mut self) {
         self.reuse = Some(crate::reuse::Reuse::new(self.classes.len()));
     }
@@ -473,16 +502,25 @@ impl DeviceExperts {
         self.counts
     }
 
+    /// Total usable VRAM slots in `class` (base allocation plus currently active lent slots).
+    pub(super) fn active_slots(&self, class: usize) -> usize {
+        self.classes[class].count + self.classes[class].lent_active
+    }
+
     /// The most experts of one layer a pass should acquire at a time: half of the smallest
     /// class's slots beyond its reserve, so the next wave's prefetch fits beside it.
     pub fn wave_limit(&self) -> usize {
-        self.classes.iter().map(|class| class.count.saturating_sub(class.reserve) / 2).min().unwrap_or(0).max(1)
+        (0..self.classes.len())
+            .map(|class| self.active_slots(class).saturating_sub(self.classes[class].reserve) / 2)
+            .min().unwrap_or(0).max(1)
     }
 
     /// The most experts of one layer a pass can hold at once (acquired together, no prefetch
     /// beside them): the smallest class's slots beyond its reserve.
     pub fn pass_limit(&self) -> usize {
-        self.classes.iter().map(|class| class.count.saturating_sub(class.reserve)).min().unwrap_or(0)
+        (0..self.classes.len())
+            .map(|class| self.active_slots(class).saturating_sub(self.classes[class].reserve))
+            .min().unwrap_or(0)
     }
 
     /// When each of `layer`'s `experts` is in a VRAM slot with no fill pending: their slots'
@@ -665,6 +703,28 @@ impl DeviceExperts {
         Ok(true)
     }
 
+    /// Between-request room preparation for DeepSeek-V4.1: slots whose experts already have a host
+    /// copy (`copies`) evict with zero write-back on demand, so pre-purging them only destroys hot
+    /// decode VRAM cache. Also cap pre-eviction per class at 1/8 of its active slots so single-layer
+    /// classes (e.g. layer 0) are never half-emptied between turns.
+    pub fn make_room_for_pass(&mut self, gpu: &mut Backend, slots: usize, budget: usize) -> Result<bool> {
+        let mut budget = budget;
+        for class in 0..self.classes.len() {
+            let active = self.active_slots(class);
+            let want = (slots.min(active / 8) + self.classes[class].reserve).min(active);
+            while self.classes[class].free.len() + self.classes[class].copies.len() < want {
+                if budget == 0 {
+                    return Ok(false);
+                }
+                let Ok(victim) = self.victim(class) else { break };
+                self.settled = false;
+                self.evict(gpu, victim)?;
+                budget -= 1;
+            }
+        }
+        Ok(true)
+    }
+
     fn acquire_with(&mut self, gpu: &mut Backend, layer: usize, experts: &[usize], first: bool) -> Result<Vec<Buffer>> {
         self.settled = false;
         if self.streaming {
@@ -719,9 +779,10 @@ impl DeviceExperts {
         let started = std::time::Instant::now();
         self.unfilled.clear();
         self.unfilled_chunk = chunk;
-        let result = self.pump(gpu, false).map(|()| {
+        let result = self.pump(gpu, false).and_then(|()| {
             // Hits first, as in acquire; all kept from eviction until the acquire's release.
             for &expert in experts {
+                self.check_allowed(layer, expert)?;
                 let key = (layer as u32, expert as u32);
                 if let Some(&slot) = self.map.get(&key) {
                     self.counts.hits += 1;
@@ -736,6 +797,7 @@ impl DeviceExperts {
             // The misses' gates and ups go up first, then their downs: a pass waits for every
             // miss's gate and up before its downs, and one expert's down would hold the next's back.
             self.deferring = true;
+            Ok(())
         });
         self.counts.store_seconds += started.elapsed().as_secs_f64();
         result
@@ -773,6 +835,9 @@ impl DeviceExperts {
     }
 
     fn acquire_slots(&mut self, gpu: &mut Backend, layer: usize, experts: &[usize], first: bool) -> Result<Vec<Buffer>> {
+        for &expert in experts {
+            self.check_allowed(layer, expert)?;
+        }
         if !self.streaming {
             for &expert in experts {
                 let uses = self.uses.entry((layer as u32, expert as u32)).or_insert(0);
@@ -938,6 +1003,7 @@ impl DeviceExperts {
         self.settled = false;
         let class = self.class_of.get(layer).copied().flatten().ok_or_else(|| format!("layer {layer} has no routed experts"))?;
         for &expert in experts {
+            self.check_allowed(layer, expert)?;
             let key = (layer as u32, expert as u32);
             if !self.map.contains_key(&key) && (drive || self.host_map.contains_key(&key)) {
                 // A guess never takes a slot a pass holds or waits for: with none left, stop.
@@ -1029,6 +1095,7 @@ impl DeviceExperts {
                 held: false, fresh: false, streamed: false, class, place: Some(region.slice(start, bytes)), taken_back: false,
             });
             self.classes[class].free.push_back(slot);
+            self.classes[class].lent_active += 1;
             self.lent.push(LentSlot { slot, region: number, offset: start, out: false });
             taken[class] += 1;
             at = start + bytes;
@@ -1073,6 +1140,7 @@ impl DeviceExperts {
             waits.extend(entry.ready.take().map(|(_, mark)| mark));
             waits.extend(std::mem::take(&mut entry.guards).into_iter().flatten());
             self.classes[entry.class].free.retain(|&free| free != slot);
+            self.classes[entry.class].lent_active = self.classes[entry.class].lent_active.saturating_sub(1);
             entry.taken_back = true;
             self.lent[index].out = true;
             taken.push(slot);
@@ -1100,6 +1168,7 @@ impl DeviceExperts {
             lent.out = false;
             let entry = &mut self.slots[lent.slot];
             entry.taken_back = false;
+            self.classes[entry.class].lent_active += 1;
             entry.guards[0] = Some(after);
             self.classes[entry.class].free.push_back(lent.slot);
         }

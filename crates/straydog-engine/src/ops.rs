@@ -192,32 +192,38 @@ pub fn devices_settle(devices: &[&Backend]) -> Result<()> {
 
 impl Backend {
     /// A zeroed device buffer.
+    #[track_caller]
     pub fn buffer(&mut self, bytes: u64) -> Result<Buffer> {
         // SAFETY: a live handle.
         let pointer = unsafe { ffi::sd_buffer(self.handle(), bytes) };
         if pointer.is_null() {
             return Err(straydog_gpu::last_error().to_string());
         }
+        crate::gpu::vram_tag_caller(self.handle(), pointer, std::panic::Location::caller());
         Ok(Buffer { pointer, bytes })
     }
 
     /// A device buffer whose contents are undefined until written.
+    #[track_caller]
     pub fn buffer_unset(&mut self, bytes: u64) -> Result<Buffer> {
         // SAFETY: a live handle.
         let pointer = unsafe { ffi::sd_allocate(self.handle(), bytes) };
         if pointer.is_null() {
             return Err(straydog_gpu::last_error().to_string());
         }
+        crate::gpu::vram_tag_caller(self.handle(), pointer, std::panic::Location::caller());
         Ok(Buffer { pointer, bytes })
     }
 
     /// A device copy of `data` (weights).
+    #[track_caller]
     pub fn upload_bytes(&mut self, data: &[u8]) -> Result<Buffer> {
         // SAFETY: a live handle; `data` outlives the call, which copies it.
         let pointer = unsafe { ffi::sd_upload(self.handle(), data.as_ptr().cast(), data.len() as u64) };
         if pointer.is_null() {
             return Err(straydog_gpu::last_error().to_string());
         }
+        crate::gpu::vram_tag_caller(self.handle(), pointer, std::panic::Location::caller());
         Ok(Buffer { pointer, bytes: data.len() as u64 })
     }
 

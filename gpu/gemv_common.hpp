@@ -1440,7 +1440,10 @@ __host__ __device__ constexpr size_t gemv_q8_vector_words(size_t cols, int kind)
 template<int kind, int V>
 __device__ __forceinline__ GemvQ8Input gemv_q8_stage_list(const FixedGemv& list, const float* input) {
     extern __shared__ __align__(16) uint32_t gemv_lds[];
-    const Matrix& first = list.items[0].matrix;
+    const size_t first_wave = size_t(blockIdx.x) * (blockDim.x / 32);
+    unsigned selected = 0;
+    for (unsigned i = 1; i < list.count; ++i) if (list.items[i].first_wave <= first_wave) selected = i;
+    const Matrix& first = list.items[selected].matrix;
     const size_t cols = first.cols, groups = cols / 32, stride = gemv_q8_vector_words(cols, kind);
     float* xd = reinterpret_cast<float*>(gemv_lds + gemv_q8_value_words(cols, kind));
 #if defined(__HIPCC__)

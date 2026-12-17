@@ -19,6 +19,7 @@ fn settings() -> Settings {
         bundle: straydog_engine::bundle::Id::find(Some(straydog_engine::bundle::MODEL), None, "IQ3_S").unwrap(),
         engram: None,
         expert_floor: None,
+        expert_keep: None,
         model_draft: None,
         model_vision: None,
         draft_max: 0,

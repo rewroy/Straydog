@@ -491,9 +491,10 @@ void linears_norm_rows(Device& value, const sd_linear* items, uint64_t count, ui
     if (uniform && kind != 30) {
         const unsigned blocks = unsigned((waves + 7) / 8);
 #if defined(__HIPCC__)
-        // Q6_K (kind 14) with 2..=6 rows avoids inlining norm_tail_rows (double sin/cos + sums[256] register bloat)
-        // by launching clean gemv_q8_kind<14, V> + parallel V-block op_norm_tail_parallel_kernel.
-        if (const size_t lds = kind == 13 || kind == 8 ? gemv_q8_input(value, list, input, size_t(rows)) : 0) {
+        // Q6_K (kind 14) and Q8_0 (kind 8) with 2..=6 rows avoid inlining norm_tail_rows (double sin/cos +
+        // sums[256] register bloat + serialized multi-row tail) by launching clean gemv_q8_kind<kind, V> +
+        // parallel V-block op_norm_tail_parallel_kernel.
+        if (const size_t lds = kind == 13 ? gemv_q8_input(value, list, input, size_t(rows)) : 0) {
             #define SD_NORM_TAIL_Q8(format, V) gemv_norm_tail_q8<format, V><<<blocks, 256, lds, value.stream>>>(list, input, output, tail)
             #define SD_NORM_TAIL_Q8_DISPATCH(format) \
                 if (rows == 2) SD_NORM_TAIL_Q8(format, 2); \
@@ -513,7 +514,7 @@ void linears_norm_rows(Device& value, const sd_linear* items, uint64_t count, ui
             else if (rows == 3) gemv_norm_tail_kind<format, 3><<<blocks, 256, 0, value.stream>>>(list, input, output, tail); \
             else gemv_norm_tail_kind<format, 4><<<blocks, 256, 0, value.stream>>>(list, input, output, tail); \
             launched = true; break;
-        if (!launched && rows <= 4 && !(value.q8_decode && kind == 14)) switch (kind) { SD_FAST_FORMATS(SD_NORM_TAIL_ROWS) }
+        if (!launched && rows <= 4 && !(value.q8_decode && (kind == 14 || kind == 8))) switch (kind) { SD_FAST_FORMATS(SD_NORM_TAIL_ROWS) }
         #undef SD_NORM_TAIL_ROWS
     }
     if (!launched) {

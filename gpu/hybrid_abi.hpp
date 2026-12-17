@@ -275,7 +275,7 @@ int sd_expert_slots_retain_finish(void* handle,int* retained) {
             const size_t physical=expert_cache_physical(d);
             if (physical>wanted) throw std::runtime_error("retained expert cache exceeds legacy arena");
             const size_t padding=wanted-physical;
-            if (padding) { d.slots.padding=expert_cache_allocate(d,padding,d.slots.padding_reserve); d.slots.padding_bytes=padding; }
+            if (padding) { d.slots.padding=expert_cache_allocate(d,padding,d.slots.padding_reserve); d.slots.padding_bytes=padding;  vram_tag(d.slots.padding,"expert slots: padding"); }
             expert_cache_account(d);
         } catch (const ExpertCacheOOM&) {
             ++d.slots.retained_stats[2]; d.slots.retained_disabled=true; d.slots.retained_why=11; return 0;
@@ -447,7 +447,7 @@ int sd_expert_slots_lend_back(void* handle,int* back) {
             const size_t wanted=checked_sum({uint64_t(saved->arena),uint64_t(d.slots.stage*d.slots.bytes)});
             const size_t physical=expert_cache_physical(d);
             if (physical>wanted) throw std::runtime_error("lent expert cache exceeds its arena");
-            if (wanted>physical) { d.slots.padding=expert_cache_allocate(d,wanted-physical,d.slots.padding_reserve); d.slots.padding_bytes=wanted-physical; }
+            if (wanted>physical) { d.slots.padding=expert_cache_allocate(d,wanted-physical,d.slots.padding_reserve); d.slots.padding_bytes=wanted-physical;  vram_tag(d.slots.padding,"expert slots: padding"); }
             expert_cache_account(d);
         } catch (const ExpertCacheOOM&) { ++d.slots.retained_stats[2]; kv_clear_graphs(d); return 0; }
         kv_clear_graphs(d);
@@ -532,7 +532,7 @@ int sd_expert_slots_grow(void* handle,uint64_t cache,int* grown) {
             expert_cache_resize(d,layout.stride,layout.counts);
             const size_t wanted=checked_sum({uint64_t(layout.arena),uint64_t(d.slots.stage*d.slots.bytes)});
             const size_t physical=expert_cache_physical(d);
-            if (wanted>physical) { d.slots.padding=expert_cache_allocate(d,wanted-physical,d.slots.padding_reserve); d.slots.padding_bytes=wanted-physical; }
+            if (wanted>physical) { d.slots.padding=expert_cache_allocate(d,wanted-physical,d.slots.padding_reserve); d.slots.padding_bytes=wanted-physical;  vram_tag(d.slots.padding,"expert slots: padding"); }
             expert_cache_account(d);
         } catch (const ExpertCacheOOM&) { ++d.slots.retained_stats[2]; kv_clear_graphs(d); *grown=-6; return 0; }
         kv_clear_graphs(d);

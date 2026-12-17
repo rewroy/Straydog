@@ -2259,6 +2259,14 @@ impl Model {
                 model.pin_drafts(Some(drafts.min(most)));
             }
         }
+        // (diagnostic: STRAYDOG_DRAFT_PIN=N holds every pass of a partially resident model at N drafts, nothing else changed, so that the
+        // request lines' costs a token are those of passes that wide)
+        if let Some(drafts) = std::env::var("STRAYDOG_DRAFT_PIN").ok().and_then(|value| value.parse::<usize>().ok()) {
+            if model.partial && most > 0 && drafts > 0 {
+                model.pin_drafts(Some(drafts.min(most)));
+                eprintln!("Straydog drafts: held at {} by STRAYDOG_DRAFT_PIN", model.drafts);
+            }
+        }
         model.refresh_kv_ahead();
         // A read of wide batches grows the rows' stagings as its batches ask (0.4 s of pinning, and a growth waits for the batch queued on its device):
         // they are page-locked from here on a thread of each device, at the size that read would pin them at, which stay pinned after it all the same

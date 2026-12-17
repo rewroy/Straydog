@@ -704,13 +704,61 @@ template<> struct SlotQ8<39> {   // MXFP4: two 17-byte blocks (64 values) per pa
         return d * scale * float(sum);
     }
 };
-__host__ __device__ constexpr bool slot_q8_kind(int kind) { return kind == 16 || kind == 17 || kind == 19 || kind == 22 || kind == 29 || kind == 39; }
+template<> struct SlotQ8<18> {   // IQ3_XXS: 98-byte blocks; a unit's four 8-bit grid pairs and its sign/scale word
+    static constexpr int sign_entries = 128;
+    moe_word4 q;
+    uint2 aux;
+    uint32_t d;
+    __device__ void load(const uint8_t* row, size_t pair) {
+        const uint8_t* b = row + (pair / 4) * 98;
+        const unsigned j = unsigned(pair % 4);
+        q = moe_u128(b + 2 + 16 * j);
+        aux = moe_u64(b + 66 + 8 * j);
+        d = moe_u16(b);
+    }
+    __device__ float dot(int h, const uint2* masks, const uint32_t* x, float scale) const {
+        const uint32_t* grid = reinterpret_cast<const uint32_t*>(iq_grid3xxs);
+        const uint32_t a = h ? aux.y : aux.x;
+        int pos = 0, neg = 0;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const unsigned pair = (q[2 * h + l / 2] >> (16 * (l & 1))) & 0xffffu;
+            const uint2 g = uint2{grid[pair & 255], grid[(pair >> 8) & 255]};
+            slot_q8_dot8(g, masks[(a >> (7 * l)) & 127], x[2 * l], x[2 * l + 1], pos, neg);
+        }
+        return gemv_half(d) * (0.5f + float(a >> 28)) * 0.5f * scale * float(pos - 2 * neg);
+    }
+};
+template<> struct SlotQ8<8> {    // Q8_0: two 34-byte blocks (64 values) per pair
+    static constexpr int sign_entries = 0;
+    const uint8_t* ptr;
+    __device__ void load(const uint8_t* row, size_t pair) {
+        ptr = row + pair * 68;
+    }
+    __device__ float dot(int h, const uint2*, const uint32_t* x, float scale) const {
+        const uint8_t* b = ptr + h * 34;
+        const gemv_word4 q0 = *reinterpret_cast<const gemv_word4_u*>(b + 2);
+        const gemv_word4 q1 = *reinterpret_cast<const gemv_word4_u*>(b + 18);
+        const float d = gemv_half(*reinterpret_cast<const uint16_t*>(b));
+        int s = 0;
+        s = __builtin_amdgcn_sudot4(true, int(q0[0]), true, int(x[0]), s, false);
+        s = __builtin_amdgcn_sudot4(true, int(q0[1]), true, int(x[1]), s, false);
+        s = __builtin_amdgcn_sudot4(true, int(q0[2]), true, int(x[2]), s, false);
+        s = __builtin_amdgcn_sudot4(true, int(q0[3]), true, int(x[3]), s, false);
+        s = __builtin_amdgcn_sudot4(true, int(q1[0]), true, int(x[4]), s, false);
+        s = __builtin_amdgcn_sudot4(true, int(q1[1]), true, int(x[5]), s, false);
+        s = __builtin_amdgcn_sudot4(true, int(q1[2]), true, int(x[6]), s, false);
+        s = __builtin_amdgcn_sudot4(true, int(q1[3]), true, int(x[7]), s, false);
+        return d * scale * float(s);
+    }
+};
+__host__ __device__ constexpr bool slot_q8_kind(int kind) { return kind == 8 || kind == 16 || kind == 17 || kind == 18 || kind == 19 || kind == 22 || kind == 29 || kind == 39; }
 // Q5_K (DeepSeek-V4.1's shared expert) runs gemv.hpp's GemvQ8<13> units: no sign masks, and the activations staged with the group sums its
 // mins take.
 __host__ __device__ constexpr bool slot_q5k_kind(int kind) { return kind == 13; }
 // LDS bytes of a kind's launch: its sign masks, then the activations of `vectors` rows of `cols` (INT8, a scale every 32; Q5_K's a sum too).
 __host__ __device__ constexpr size_t slot_q8_lds(int kind, size_t cols, size_t vectors = 1) {
-    return (kind == 13 || kind == 29 || kind == 19 || kind == 39 ? 0 : kind == 22 ? 256 : 128) * 8 + vectors * (cols + cols / 32 * (kind == 13 ? 8 : 4));
+    return (kind == 8 || kind == 13 || kind == 29 || kind == 19 || kind == 39 ? 0 : kind == 22 ? 256 : 128) * 8 + vectors * (cols + cols / 32 * (kind == 13 ? 8 : 4));
 }
 // Byte j of mask x (y) is 0xff when sign bit j (4 + j) of a sign index's eight is set.
 __device__ __forceinline__ uint32_t slot_spread4(uint32_t bits) { return ((bits * 0x00204081u) & 0x01010101u) * 0xffu; }
@@ -976,12 +1024,12 @@ bool slot_experts(Device& d, SlotExperts plan, int stages, const uint64_t* bases
     size_t gate_lds = 0, down_lds = 0;
 #if defined(__HIPCC__)
     gate_lds = slot_q8_lds(gate_kind, gate.cols);
-    q8_gate = d.q8_decode && gate_kind >= 0 && (slot_q8_kind(gate_kind) || slot_q5k_kind(gate_kind)) &&
+    q8_gate = d.q8_decode && gate_kind >= 0 && gate_kind != 8 && (slot_q8_kind(gate_kind) || slot_q5k_kind(gate_kind)) &&
               (gate_kind == 39 ? gate.cols % 64 == 0 : gate.cols % 256 == 0) &&
               reinterpret_cast<uintptr_t>(input) % 16 == 0 && input_stride % 4 == 0 && gate_lds <= 65536;
     down_lds = slot_q8_lds(down_kind, down.cols, plan.top_k);
     q8_down = d.q8_decode && down_kind >= 0 &&
-              (down_kind == 16 || down_kind == 17 || down_kind == 19 || down_kind == 29 || down_kind == 39 || slot_q5k_kind(down_kind)) &&
+              (slot_q8_kind(down_kind) || slot_q5k_kind(down_kind)) &&
               (down_kind == 39 ? down.cols % 64 == 0 : down.cols % 256 == 0) &&
               plan.top_k <= 16 && reinterpret_cast<uintptr_t>(product) % 16 == 0 && plan.product_stride % 4 == 0 &&
               down_lds <= 65536;
@@ -990,7 +1038,7 @@ bool slot_experts(Device& d, SlotExperts plan, int stages, const uint64_t* bases
     // 53.1 -> 47.8); two lanes or sixteen lose. Decided by the matrix and the device alone (a row's sum is the same whatever shares its launch).
     // (IQ1_M's blocks are shorter: 2 lanes 26.42, 4 25.99, 8 25.80, 16 25.87 ms a DeepSeek-V4.1 3-row pass)
     if (q8_gate && slot_q8_kind(gate_kind) && gate.cols >= 4096 && gate.cols < 8192)
-        gate_lanes = std::min(gate_lanes, gate_kind == 29 || gate_kind == 19 || gate_kind == 39 ? 8u : 4u);
+        gate_lanes = std::min(gate_lanes, gate_kind == 8 || gate_kind == 29 || gate_kind == 19 || gate_kind == 39 ? 8u : 4u);
     if (q8_down && down_kind == 39 && down.cols < 2048) down_lanes = std::min(down_lanes, 4u);
 #endif
     plan.lanes[0] = gate_kind < 0 ? 32 : gate_lanes;
@@ -1014,7 +1062,7 @@ bool slot_experts(Device& d, SlotExperts plan, int stages, const uint64_t* bases
                 if (tokens <= 4) slot_gate_up_q8_groups<format, 4><<<blocks, threads, lds, d.stream>>>(plan, input, input_stride, weights, product, uint32_t(tokens)); \
                 else slot_gate_up_q8_groups<format, 6><<<blocks, threads, lds, d.stream>>>(plan, input, input_stride, weights, product, uint32_t(tokens)); \
                 break;
-            switch (gate_kind) { SD_SLOT_GROUPS(16) SD_SLOT_GROUPS(17) SD_SLOT_GROUPS(19) SD_SLOT_GROUPS(22) SD_SLOT_GROUPS(29) SD_SLOT_GROUPS(39) }
+            switch (gate_kind) { SD_SLOT_GROUPS(8) SD_SLOT_GROUPS(16) SD_SLOT_GROUPS(17) SD_SLOT_GROUPS(18) SD_SLOT_GROUPS(19) SD_SLOT_GROUPS(22) SD_SLOT_GROUPS(29) SD_SLOT_GROUPS(39) }
             #undef SD_SLOT_GROUPS
             check(hipGetLastError());
             return;
@@ -1030,7 +1078,7 @@ bool slot_experts(Device& d, SlotExperts plan, int stages, const uint64_t* bases
                                                                                        product, LinkTail{}, 0, 0); \
             break;
         switch (gate_kind) {
-            SD_SLOT_GATE_Q8(16) SD_SLOT_GATE_Q8(17) SD_SLOT_GATE_Q8(19) SD_SLOT_GATE_Q8(22) SD_SLOT_GATE_Q8(29) SD_SLOT_GATE_Q8(39)
+            SD_SLOT_GATE_Q8(8) SD_SLOT_GATE_Q8(16) SD_SLOT_GATE_Q8(17) SD_SLOT_GATE_Q8(18) SD_SLOT_GATE_Q8(19) SD_SLOT_GATE_Q8(22) SD_SLOT_GATE_Q8(29) SD_SLOT_GATE_Q8(39)
             case 13:
                 if (sent) slot_gate_up_q5k<true><<<blocks, threads, gate_lds, d.stream>>>(plan, bases, input, input_stride, weights, product, *tail,
                                                                                          send_at, raise);
@@ -1054,7 +1102,7 @@ bool slot_experts(Device& d, SlotExperts plan, int stages, const uint64_t* bases
             else slot_down_q8<format, false><<<blocks, threads, down_lds, d.stream>>>(plan, bases, product, out, out_stride, LinkTail{}); \
             break;
         switch (down_kind) {
-            SD_SLOT_DOWN_Q8(16) SD_SLOT_DOWN_Q8(17) SD_SLOT_DOWN_Q8(19) SD_SLOT_DOWN_Q8(29) SD_SLOT_DOWN_Q8(39)
+            SD_SLOT_DOWN_Q8(8) SD_SLOT_DOWN_Q8(16) SD_SLOT_DOWN_Q8(17) SD_SLOT_DOWN_Q8(18) SD_SLOT_DOWN_Q8(19) SD_SLOT_DOWN_Q8(22) SD_SLOT_DOWN_Q8(29) SD_SLOT_DOWN_Q8(39)
             case 13:
                 if (linked) slot_down_q5k<true><<<blocks, threads, down_lds, d.stream>>>(plan, bases, product, out, out_stride, *tail);
                 else slot_down_q5k<false><<<blocks, threads, down_lds, d.stream>>>(plan, bases, product, out, out_stride, LinkTail{});

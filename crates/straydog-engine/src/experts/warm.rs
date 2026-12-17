@@ -168,6 +168,7 @@ impl DeviceExperts {
         self.settled = false;
         let mut hosted = 0;
         for &(layer, expert) in host {
+            self.check_allowed(layer, expert)?;
             if let Some(class) = self.class_of.get(layer).copied().flatten() {
                 let key = (layer as u32, expert as u32);
                 if self.classes[class].host_capacity > 0 && !self.map.contains_key(&key) && !self.host_map.contains_key(&key) {
@@ -183,6 +184,7 @@ impl DeviceExperts {
         }
         let mut placed = 0;
         for &(layer, expert) in vram {
+            self.check_allowed(layer, expert)?;
             if let Some(class) = self.class_of.get(layer).copied().flatten() {
                 let key = (layer as u32, expert as u32);
                 if !self.map.contains_key(&key) {

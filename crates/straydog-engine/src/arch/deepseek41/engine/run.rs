@@ -145,9 +145,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
     /// wave, or a row's down would be summed otherwise than decode sums it. One device acquires
     /// them all together (routed).
     pub fn verify_rows(&self) -> usize {
-        let split = self.shards.len() > 1;
+        // A verify pass fits all of a layer's routes in one wave (no same-layer second wave), so
+        // every class only needs pass_limit() >= VERIFY_ROWS * experts_used rather than half-class wave_limit().
         let experts = self.shards.iter()
-            .map(|shard| if split { shard.experts.wave_limit().min(WAVE.max(VERIFY_ROWS * self.hp.experts_used)) } else { shard.experts.pass_limit() })
+            .map(|shard| shard.experts.pass_limit().min(WAVE.max(VERIFY_ROWS * self.hp.experts_used)))
             .min().unwrap_or(0);
         VERIFY_ROWS.min(self.settings.batch).min(experts / self.hp.experts_used).max(1)
     }

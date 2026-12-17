@@ -1130,6 +1130,17 @@ fn vram_refused(ordinal: usize, why: &str) -> String {
 fn adjust_windows_vram(model: &mut Model, limits: &mut Vec<Option<VramLimit>>, growth_holds: &mut Vec<Option<VramGrowthHold>>,
                        timed_out: &[Option<u64>], caps: Option<&[u64]>, requests: u64, allow_grow: bool, phase: &str) -> Result<(), String> {
     let devices = model.vram_budgets()?;
+    if std::env::var("STRAYDOG_VRAM_DIAGNOSTIC").as_deref() == Ok("1") {
+        // (each GPU's allocations by what holds them, as this phase finds them: sizes in MiB, then how many allocations)
+        for (index, (ordinal, _, _)) in devices.iter().enumerate() {
+            match model.vram_items(index) {
+                Ok(items) => for (what, bytes, count) in items {
+                    eprintln!("Straydog VRAM: item phase={phase} GPU={ordinal} {:.2} MiB x{count} {what}", bytes as f64 / (1u64 << 20) as f64);
+                },
+                Err(error) => eprintln!("WARN Straydog VRAM: diagnostic GPU {ordinal} items: {error}"),
+            }
+        }
+    }
     validate_vram_caps(caps, devices.len())?;
     limits.resize(devices.len(), None);
     growth_holds.resize(devices.len(), None);
@@ -1148,7 +1159,7 @@ fn adjust_windows_vram(model: &mut Model, limits: &mut Vec<Option<VramLimit>>, g
             }
             target = held_growth(budget, target, timed_out.get(index).copied().flatten());
             if std::env::var("STRAYDOG_VRAM_DIAGNOSTIC").as_deref() == Ok("1") {
-                eprintln!("Straydog VRAM diagnostic: phase={phase} GPU={ordinal} used={used} budget={budget} headroom={headroom} \
+                eprintln!("Straydog VRAM: diagnostic phase={phase} GPU={ordinal} used={used} budget={budget} headroom={headroom} \
                            process_budget={} wanted={wanted} target={target}", u8::from(process_budget));
             }
             if target == budget { break; }
@@ -1378,7 +1389,7 @@ fn memory_diagnostic(devices: &[usize], ready: bool) {
     for &ordinal in devices {
         if let Err(error) = straydog_gpu::memory_diagnostic(ordinal, ready) {
             let phase = if ready { "ready" } else { "startup" };
-            eprintln!("WARN Straydog VRAM diagnostic: GPU {ordinal} {phase}: {error}");
+            eprintln!("WARN Straydog VRAM: diagnostic GPU {ordinal} {phase}: {error}");
         }
     }
 }

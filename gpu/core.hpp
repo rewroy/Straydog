@@ -168,7 +168,57 @@
 #include <unordered_map>
 #include <vector>
 
+#if !defined(__HIPCC__)
+// Under STRAYDOG_VRAM_DIAGNOSTIC=1 every device allocation of this library is kept with what made it (the file and line of its cudaMalloc,
+// or the name sdgpu::vram_tag gave it), so that sd_memory_items can itemize the VRAM: the budget's `used` counts only some of them.
+struct SdTracedAllocation { size_t bytes; int device; std::string what; };
+inline bool sd_vram_trace_on() {
+    static const bool on = [] { const char* value = std::getenv("STRAYDOG_VRAM_DIAGNOSTIC"); return value && std::string(value) == "1"; }();
+    return on;
+}
+inline std::mutex sd_traced_mutex;
+inline std::unordered_map<void*, SdTracedAllocation> sd_traced;
+inline cudaError_t sd_traced_malloc(void** pointer, size_t bytes, const char* file, int line) {
+    const cudaError_t status = cudaMalloc(pointer, bytes);
+    if (status == cudaSuccess && sd_vram_trace_on() && pointer && *pointer) {
+        int device = -1;
+        cudaGetDevice(&device);
+        const char* base = file;
+        for (const char* at = file; *at; ++at) if (*at == '/' || *at == '\\') base = at + 1;
+        try {
+            std::lock_guard<std::mutex> lock(sd_traced_mutex);
+            sd_traced[*pointer] = SdTracedAllocation{bytes, device, std::string(base) + ":" + std::to_string(line)};
+        } catch (...) {}
+    }
+    return status;
+}
+inline cudaError_t sd_traced_free(void* pointer) {
+    if (pointer && sd_vram_trace_on()) {
+        std::lock_guard<std::mutex> lock(sd_traced_mutex);
+        sd_traced.erase(pointer);
+    }
+    return cudaFree(pointer);
+}
+#undef hipMalloc
+#undef hipFree
+#define hipMalloc(pointer, bytes) sd_traced_malloc(reinterpret_cast<void**>(pointer), (bytes), __FILE__, __LINE__)
+#define hipFree(pointer) sd_traced_free(pointer)
+#endif
+
 namespace sdgpu {
+#if !defined(__HIPCC__)
+// Names what a device allocation holds, in place of the file and line of its cudaMalloc (under STRAYDOG_VRAM_DIAGNOSTIC=1).
+inline void vram_tag(const void* pointer, const char* what) {
+    if (!pointer || !what || !sd_vram_trace_on()) return;
+    try {
+        std::lock_guard<std::mutex> lock(sd_traced_mutex);
+        const auto found = sd_traced.find(const_cast<void*>(pointer));
+        if (found != sd_traced.end()) found->second.what = what;
+    } catch (...) {}
+}
+#else
+inline void vram_tag(const void*, const char*) {}
+#endif
 inline thread_local std::string last_error;
 #if !defined(__HIPCC__)
 inline std::mutex registered_host_allocations_mutex;

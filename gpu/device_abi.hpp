@@ -317,7 +317,7 @@ int sd_device_memory_diagnostic(int ordinal, int ready) {
                          "\"dxgi_available_for_reservation_bytes\":null,\"dxgi_current_reservation_bytes\":null");
         LUID luid{};
         std::memcpy(&luid, prop.luid, sizeof(luid));
-        std::fprintf(stderr, "Straydog VRAM diagnostic: {\"stage\":\"%s\",\"pid\":%lu,\"gpu\":%d,"
+        std::fprintf(stderr, "Straydog VRAM: diagnostic {\"stage\":\"%s\",\"pid\":%lu,\"gpu\":%d,"
                      "\"cuda_status\":%d,\"cuda_free_bytes\":%s,\"device_info_status\":%d,"
                      "\"device_info_free_bytes\":%s,\"dxgi_status\":\"0x%08lx\",\"dxgi_reason\":\"%s\","
                      "\"dxgi_budget_bytes\":%s,\"luid\":\"%08lx%08lx\",\"node_mask\":%u,\"node\":%u}\n",
@@ -589,6 +589,69 @@ int sd_expansions(void* handle, uint64_t bytes) {
 void* sd_allocate(void* handle, uint64_t bytes) {
     try { return allocate(device(handle), bytes); }
     catch (const std::exception& e) { last_error = e.what(); return nullptr; }
+}
+
+int sd_label_allocation(void* handle, void* pointer, const char* label) {
+    try { (void)device(handle); vram_tag(pointer, label); return 0; }
+    catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+uint64_t sd_memory_items(void* handle, char* out, uint64_t capacity) {
+    try {
+        auto& d = device(handle);
+        std::map<std::string, std::pair<unsigned long long, unsigned long long>> items;
+        unsigned long long traced = 0, rounded = 0;
+#if !defined(__HIPCC__)
+        {
+            std::lock_guard<std::mutex> lock(sd_traced_mutex);
+            for (const auto& entry : sd_traced) {
+                if (entry.second.device != d.ordinal) continue;
+                auto& item = items[entry.second.what];
+                item.first += entry.second.bytes;
+                item.second += 1;
+                traced += entry.second.bytes;
+                // (what the allocations would take in whole 2 MiB pages: compared with DXGI's usage, how much the driver's rounding adds)
+                const unsigned long long page = 2ull << 20;
+                rounded += (entry.second.bytes + page - 1) / page * page;
+            }
+        }
+#endif
+        unsigned long long budgeted = 0;
+        for (const auto& entry : d.allocations) budgeted += entry.second + allocation_tail;
+        size_t free_bytes = 0, total_bytes = 0;
+        check(hipSetDevice(d.ordinal));
+        check(hipMemGetInfo(&free_bytes, &total_bytes));
+        std::string text;
+        char line[256];
+        for (const auto& [what, item] : items) {
+            std::snprintf(line, sizeof line, "\t%llu\t%llu\n", item.first, item.second);
+            text += what;
+            text += line;
+        }
+        std::snprintf(line, sizeof line, "#used\t%llu\n#budget\t%llu\n#retained_reserve\t%llu\n#allocate_tracked\t%llu\n#traced\t%llu\n"
+                      "#device_free\t%llu\n#device_total\t%llu\n#traced_in_2mib_pages\t%llu\n",
+                      static_cast<unsigned long long>(d.used), static_cast<unsigned long long>(d.budget),
+                      static_cast<unsigned long long>(d.retained_reserve), budgeted, traced,
+                      static_cast<unsigned long long>(free_bytes), static_cast<unsigned long long>(total_bytes), rounded);
+        text += line;
+#if defined(_WIN32) && !defined(__HIPCC__)
+        // (what Windows gives this process of the GPU's own memory: DXGI's LOCAL segment group, whose budget the worker's VRAM budget follows)
+        {
+            hipDeviceProp_t prop{};
+            check(hipGetDeviceProperties(&prop, d.ordinal));
+            const DxgiMemoryInfo dxgi = dxgi_memory_info(prop);
+            if (SUCCEEDED(dxgi.status)) {
+                std::snprintf(line, sizeof line, "#dxgi_budget\t%llu\n#dxgi_usage\t%llu\n#dxgi_reservable\t%llu\n#dxgi_reserved\t%llu\n",
+                              static_cast<unsigned long long>(dxgi.memory.Budget), static_cast<unsigned long long>(dxgi.memory.CurrentUsage),
+                              static_cast<unsigned long long>(dxgi.memory.AvailableForReservation),
+                              static_cast<unsigned long long>(dxgi.memory.CurrentReservation));
+                text += line;
+            }
+        }
+#endif
+        if (out && capacity) std::memcpy(out, text.data(), std::min<size_t>(size_t(capacity), text.size()));
+        return text.size();
+    } catch (const std::exception& e) { last_error = e.what(); return 0; }
 }
 
 int sd_write(void* handle, void* pointer, const void* data, uint64_t bytes) {
