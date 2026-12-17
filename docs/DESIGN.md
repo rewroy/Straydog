@@ -905,8 +905,13 @@ DeepSeek-V4.1-Flash-1214:
   30K prefill `12.3 s → 9.9 s (+24%)`, and warm decode `45.9 → 69.7 tok/s (+52%)` as the active
   working set (12,800 vs. 15,360 experts) fits inside VRAM + host RAM with zero host-tier drops.
   Lower cutoffs degrade quality more steeply (`288`: PPL `+6.9%`; `256`: PPL `+23.1%`), making `320`
-  the recommended setting. On `UD-IQ1_M`, `--expert-keep 320` raises warm decode from `72.4` to
-  `84.3 tok/s (+16.4%)` and warm 2K/12K prefill by `+26%` / `+14%`.
+  the recommended setting. With 6-row verify and RDNA4 `Q8_0`/`IQ2_S`/`IQ3_XXS` kernels (v0.1.29),
+  warm 30K prefill reaches `9.77 s` (`3,072 tok/s`), and a 60-request coding-agent session on
+  `UD-IQ2_XXS` (`14,174`–`166,821` tokens, `135,774` generated tokens) achieves median decode
+  `73.0 tok/s` (`63.8`–`96.8` middle 80%, peak `101.3 tok/s`, `68.9 tok/s` above 150K), median
+  TTFT `1.27 s`, and median prefill `969 tok/s` (`2,204 tok/s` on a 20K prompt) with `0 MB`
+  routed-expert disk reads and `0` host-tier drops. On `UD-IQ1_M`, `--expert-keep 320` raises
+  warm decode from `72.4` to `84.3 tok/s (+16.4%)` and warm 2K/12K prefill by `+26%` / `+14%`.
 
 ### 7.2 Passes
 
@@ -1011,6 +1016,8 @@ Two R9700s, 125 GiB of RAM, with DSpark:
 | First token, a fresh 20K prompt (2026-11-02/03; it varies between sessions) | 11.9-20.8 s |
 | First token, a fresh 45K prompt (2026-11-02, before the 2026-11-03 prefill kernels) | 27.5 s |
 | A 3-row decode pass on fixed tokens (2026-11-02) | 27.4 ms |
+| DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS (`--expert-keep 320`, 60-req agent session, 14–167K, 2026-12-17) | median 73.0 tokens/s (P10–P90 63.8–96.8, peak 101.3; TTFT 1.27 s; 0 MB expert disk reads) |
+| Warm 30K prefill, DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS (`--expert-keep 320`, 2026-12-17) | 9.77 s (3,072 tokens/s) |
 
 ### 7.4 DSpark
 
@@ -1063,13 +1070,13 @@ UD-IQ1_M the same within its spread). Where the engine DSpark sits beside has 40
 48/28/16 gave 2.13 and 1.83, a token's decode 10-24% quicker on all scenes but prose, a prompt's reading
 0-5% slower. `DS41_DSPARK_RESIDENT=A,B,C`, or `all`, changes them.
 
-**The width policy** (`drafter::Policy`). After each sampled token the drafter drafts three tokens
-(~2.3 ms), and the policy picks how many a verify pass checks. It picks the width with the most
+**The width policy** (`drafter::Policy`). After each sampled token the drafter drafts up to five
+tokens (matching `dflash.block_size = 5`, ~2.8–3.0 ms), and the policy picks how many a verify
+pass checks (up to 6 verify rows: 1 anchor + 5 drafts). It picks the width with the most
 expected tokens a millisecond:
 - the expected tokens come from the drafter's confidences, calibrated against teacher-forced
   match rates and then against the run's own drafts;
-- a pass's cost by its rows is 1, 1.6, 2.1 and 2.8 one-row passes. One-row passes measure the
-  unit, and the 2-4-row passes seen scale the shape.
+- one-row passes measure the unit cost, and the observed 2–6-row passes scale the cost curve.
 
 A draft costs its milliseconds whatever the round makes of it, so the policy also keeps a running
 mean of what its rounds saved. When that mean falls below nothing, drafting pauses for 16 rounds.
