@@ -344,6 +344,9 @@ impl served::Engines for Engines {
                 Err(error) => eprintln!("Straydog could not lend its spare VRAM: {error}"),
             }
         }
+        if self.verify_rows > 1 {
+            self.verify_rows = self.engines.iter().map(Engine::verify_rows).min().unwrap_or(1);
+        }
         Ok(self.engines.iter().map(|engine| engine.expert_capacity().0).collect())
     }
 

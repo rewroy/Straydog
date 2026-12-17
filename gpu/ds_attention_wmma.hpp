@@ -308,6 +308,36 @@ __global__ void __launch_bounds__(256) ds_attention_query_rows(const float* q, s
 #if defined(__gfx1200__) || defined(__gfx1201__)
     const size_t row = blockIdx.x, rotated = dim - 2 * pairs;
     const float* row_q = q + row * heads * dim;
+    _Float16* row_out = out + row * heads * dim;
+    __shared__ double2 turns[64];
+    for (size_t pair = threadIdx.x; pair < pairs; pair += blockDim.x)
+        turns[pair] = forward[row * pairs + pair];
+    __syncthreads();
+    if (dim % 8 == 0 && rotated % 8 == 0 && pairs <= 64) {
+        const size_t chunks = dim / 8, total = heads * chunks;
+        for (size_t idx = threadIdx.x; idx < total; idx += blockDim.x) {
+            const size_t h = idx / chunks, c = (idx % chunks) * 8;
+            const float* src = row_q + h * dim + c;
+            const float4 a = *reinterpret_cast<const float4*>(src);
+            const float4 b = *reinterpret_cast<const float4*>(src + 4);
+            moe_half8 packed;
+            if (c < rotated) {
+                packed[0] = _Float16(a.x); packed[1] = _Float16(a.y); packed[2] = _Float16(a.z); packed[3] = _Float16(a.w);
+                packed[4] = _Float16(b.x); packed[5] = _Float16(b.y); packed[6] = _Float16(b.z); packed[7] = _Float16(b.w);
+            } else {
+                const float vals[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const double2 g = turns[(c - rotated) / 2 + k];
+                    const double u = vals[2 * k], v = vals[2 * k + 1];
+                    packed[2 * k]     = _Float16(float(u * g.x - v * g.y));
+                    packed[2 * k + 1] = _Float16(float(u * g.y + v * g.x));
+                }
+            }
+            *reinterpret_cast<moe_half8*>(row_out + h * dim + c) = packed;
+        }
+        return;
+    }
     for (size_t at = threadIdx.x; at < heads * dim; at += blockDim.x) {
         const size_t h = at / dim, c = at % dim;
         float x;
@@ -316,11 +346,11 @@ __global__ void __launch_bounds__(256) ds_attention_query_rows(const float* q, s
         } else {
             const size_t pair = (c - rotated) / 2;
             const double a = row_q[h * dim + rotated + 2 * pair], b = row_q[h * dim + rotated + 2 * pair + 1];
-            const double2 g = forward[row * pairs + pair];
+            const double2 g = pair < 64 ? turns[pair] : forward[row * pairs + pair];
             const double cs = g.x, sn = g.y;
             x = (c - rotated) % 2 == 0 ? float(a * cs - b * sn) : float(a * sn + b * cs);
         }
-        out[row * heads * dim + at] = _Float16(x);
+        row_out[at] = _Float16(x);
     }
 #endif
 }

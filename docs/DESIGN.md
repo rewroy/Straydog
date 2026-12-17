@@ -390,6 +390,10 @@ The expert store (`experts.rs`) has three tiers:
     driver counts used that the runtime's free does not show, and 46 MiB for what a session's
     first use of every feature took after the first passes (a 144K-token prompt, an image, a
     JSON schema, a required tool call, thinking, sampling).
+  - Each class tracks its active slot count (permanent plus currently lent slots) for LRFU
+    halving intervals, single-wave pass limits (`pass_limit`), and between-request room
+    preparation (`make_room_for_pass`, which counts host-backed copies toward writeback-free
+    room and caps pre-eviction at an eighth of active slots so small classes stay warm).
 - **A page-locked host tier.** By default it gets what Straydog's other host memory leaves of 85%
   of host memory (as the server measures it, cgroup limits included).
   - The other host memory is the row cache, 2 GiB for the rest, and the checkpoints.
@@ -946,7 +950,8 @@ DeepSeek-V4.1-Flash-1214:
   copies the other device's part into an inbox on a stream of its own, and the batch's FFN step and
   router follow the next batch's attention, after a local add in device order (the same bits;
   234 to 25 us a batch of 256 rows on an R9700, 2026-11-21).
-- **The WMMA attention's queries** are made in FP16 once a row (`ds_attention_query_rows`), not in
+- **The WMMA attention's queries** are made in FP16 once a row (`ds_attention_query_rows`, using
+  `float4` loads, coalesced `half8` stores, and LDS-cached RoPE turns), not in
   each of a row's ten scores blocks from F32 with the rotation in double; its scores and output
   blocks hold one LDS stage (15 and 19 KiB), eight and six blocks a WGP where two stages allowed four
   and three. A 16,384-row pass's scores and output took 1.94 s of each GPU's kernels before, 1.26 s
@@ -955,13 +960,21 @@ DeepSeek-V4.1-Flash-1214:
   showed nothing for the first pass, 38 s of a 79K-token prompt in passes of 32768).
 - **What a long pass's kernels share.** The attention's output kernel splits a row into dim / 64
   blocks: a kernel before them forms each row's softmax weights and denominators once, in place. The
-  HC step takes 16 rows a block, each thread holding its column's mixing weights, and forms its 26
-  wave sums a step of all at a time. A wave's routed outputs go to their rows in one launch, each
+  HC step takes 32 rows a block (`op_hc_step_rows`), each thread holding its column's mixing
+  weights, and forms its 26 wave sums a step of all at a time. Cross-device column gathers use
+  vectorized 128-bit cached local loads (`gather_columns_vec4_kernel`, `gather_owned_vec4_kernel`)
+  and 64-bit system-scope peer loads. A wave's routed outputs go to their rows in one launch, each
   row's routes added in the wave's order (`Grouped::by_row`), only this device's columns. All of it
   bit for bit; on a 45K prompt each GPU's kernels took 17.65 s before the gathers, the one launch a
   wave and the interleaved sums, and 16.88 s after.
 - **A decode step.**
-  - Each device runs the step as recorded graphs, replayed while their launches stay the same.
+  - Each device runs the step as recorded graphs (engaged after 16 steps), replayed while their
+    launches stay the same.
+  - On RDNA4, multi-row `Q8_0` `q_a+kv` projections dispatch `gemv_q8_kind` followed by
+    `op_norm_tail_parallel_kernel`; uniform-kind `wo_a` groups with per-group input offsets
+    dispatch padded single-kind `gemv_q8_kind` (each block reading its own `GemvItem`); `Q8_0`
+    `q_b` uses 8 lanes; and `v_dot4` `SlotQ8` covers `IQ3_XXS` (`gate/up` and `down`), `IQ2_S`
+    (`down`), and `Q8_0` (`down`).
   - The router writes its routes into page-locked memory, which the host polls.
   - Then, layer by layer:
     1. The misses are requested on every device before any device waits, filled one expert at a
@@ -971,16 +984,19 @@ DeepSeek-V4.1-Flash-1214:
     3. The misses' gate and up run, then every expert's down.
   - An evicted slot whose expert the host tier still holds is dropped; any other is written back
     to the host tier after the compute stream passes the point where the slot was last read. Each
-    size class keeps up to 32 slots free during passes, and 64 more between requests, for a
-    prefill's first waves.
+    size class keeps up to 32 slots free during passes; between requests `make_room_for_pass`
+    counts host-backed copies toward writeback-free room and caps pre-eviction at an eighth of
+    active slots so small classes are not half-emptied.
 - **What a miss costs.** On two R9700s (PCIe 5.0 x8 each) a decode pass took 22.3 ms + 0.003 ms a
   distinct expert + 0.125 ms a miss (served stamps, 2026-11-02).
 - **Engram rows** for a pass's tokens are prefetched before it (§4.2) and gathered at the layers
   that hold a module.
 - **Verify passes.** A pass of up to the verify rows can be taken back but for its first few
   (`Engine::rewind`): it keeps the sequence state's counters from before it, and each ratio-2 kv
-  source's compressor rows of its tokens. A verify pass computes every row in every layer, with
-  every token's logits.
+  source's compressor rows of its tokens. `Engine::verify_rows()` sizes the limit from each
+  class's single-wave `pass_limit()` over active slots, and the server refreshes `verify_rows`
+  after `lend_spare()` so 6-row verify passes unlock once spare VRAM is lent. A verify pass
+  computes every row in every layer, with every token's logits.
 
 ### 7.3 Speed
 

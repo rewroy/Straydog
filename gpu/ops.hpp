@@ -725,7 +725,7 @@ __global__ void __launch_bounds__(hc_step_threads) op_hc_step_kernel(const float
 // op_hc_step_kernel over a long pass's rows, for the same values: every row read the same `fn` again (a row's 983 KB, 250 MB for a batch of 256
 // rows against 21 MB of stream), so a block takes op_hc_step_rows rows and each thread loads its column's weights once. The rows' last
 // steps follow in op_hc_step_finish_kernel. No link: a long pass's sums come first. Grid (blocks, rows / op_hc_step_rows, rounded up).
-constexpr size_t op_hc_step_rows = 16;
+constexpr size_t op_hc_step_rows = 32;
 // A row's inputs are loaded while the row before it is summed, the stream values and the waves' sums are kept in two buffers that the
 // rows take in turn (two barriers a row), and the waves' sums are reduce-scattered (wave_scatter_sums: lane m stores sum m) where they
 // are at most 32. (Each row's loads waited behind the last row's three barriers and every wave summed its 26 values with 130

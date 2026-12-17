@@ -458,7 +458,7 @@ struct Shard {
 /// layer); the next layer starts over the ring.
 pub const EXPANSIONS: u64 = 512 << 20;
 /// Passes of a width before its layers' graphs start to be recorded, one layer a pass.
-const GRAPHS_AFTER: usize = 64;
+const GRAPHS_AFTER: usize = 16;
 
 /// The target layers whose input streams DSpark reads (the mean of their hc copies), in order.
 pub const TAP_LAYERS: [usize; 3] = [37, 38, 39];
@@ -1325,7 +1325,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let mut done = true;
         for shard in &mut self.shards {
             let slots = 2 * shard.experts.wave_limit().min(WAVE);
-            done &= shard.experts.make_room(&mut shard.gpu, slots, budget)?;
+            done &= shard.experts.make_room_for_pass(&mut shard.gpu, slots, budget)?;
         }
         Ok(done)
     }

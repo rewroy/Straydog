@@ -144,8 +144,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let mut experts: Vec<usize> = routes.iter().map(|&expert| expert as usize).collect();
         experts.sort_unstable();
         experts.dedup();
-        // (a verify pass takes all its experts in one wave where slots allow so each row's sums match 1-row decode)
-        let wave = self.shards.iter().map(|shard| shard.experts.wave_limit()).fold(WAVE.max(routed_rows), usize::min);
+        // (a verify pass takes all its experts in one wave where slots allow so each row's sums match 1-row decode;
+        // single-wave decode/verify needs pass_limit, not half-class prefill wave_limit)
+        let wave = self.shards.iter()
+            .map(|shard| if rows <= VERIFY_ROWS { shard.experts.pass_limit() } else { shard.experts.wave_limit() })
+            .fold(WAVE.max(routed_rows), usize::min);
         let waves: Vec<&[usize]> = experts.chunks(wave).collect();
         if let Some(stamps) = self.stamps.as_mut().filter(|_| rows <= VERIFY_ROWS) {
             let store = &self.shards[0].experts;
@@ -286,12 +289,12 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let routed_rows = rows * k;
         let (gate_bytes, down_bytes, kinds) = self.expert_kinds(layer, self.shards[0].rows)?;
         let (offsets, expert_bytes) = ([0, gate_bytes, 2 * gate_bytes], 2 * gate_bytes + down_bytes);
-        self.request_experts(layer, misses)?;
-        self.mark("misses requested")?;
         // A route to an expert of the other list has no slot here (a zero base: skipped).
         let bases = |list: &[usize], slots: &[Buffer]| -> Vec<u64> {
             routes.iter().map(|&expert| list.binary_search(&(expert as usize)).map_or(0, |at| slots[at].base() as u64)).collect()
         };
+        self.request_experts(layer, misses)?;
+        self.mark("misses requested")?;
         let mut held = Vec::with_capacity(self.shards.len());
         self.stamp(layer, rows, Stamp::ExpertsStart)?;
         for shard in &mut self.shards {
