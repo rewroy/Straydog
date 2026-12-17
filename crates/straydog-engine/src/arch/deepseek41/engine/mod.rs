@@ -151,6 +151,8 @@ pub struct Settings {
     /// The layers this engine runs: the first embeds the tokens, the last has the head, and an
     /// engine between takes the stream the one before hands over (see [`forward_split`]).
     pub layers: std::ops::Range<usize>,
+    /// Optional routed-expert keep table for DeepSeek-V4.1-Flash-1214 (None: all experts exact).
+    pub expert_keep: Option<Arc<super::ranking_1214::ExpertKeep>>,
 }
 
 #[derive(Clone)]
@@ -456,7 +458,7 @@ struct Shard {
 /// layer); the next layer starts over the ring.
 pub const EXPANSIONS: u64 = 512 << 20;
 /// Passes of a width before its layers' graphs start to be recorded, one layer a pass.
-const GRAPHS_AFTER: usize = 64;
+const GRAPHS_AFTER: usize = 16;
 
 /// The target layers whose input streams DSpark reads (the mean of their hc copies), in order.
 pub const TAP_LAYERS: [usize; 3] = [37, 38, 39];
@@ -781,7 +783,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 roles[layer] = Some(layer_roles);
             }
             let laying = std::time::Instant::now();
-            let layout = Arc::new(Layout::new(&files, roles, tensors.verifier())?.with_experts(hp.experts));
+            let mut layout = Layout::new(&files, roles, tensors.verifier())?.with_experts(hp.experts);
+            if let Some(keep) = &settings.expert_keep {
+                layout = layout.with_active_experts(keep.keep());
+            }
+            let layout = Arc::new(layout);
             let laid = laying.elapsed().as_secs_f64();
             let vision_arena = if part == 0 && range.start == 0 && tensors.tensor("vision.patch_embed.proj.weight").is_ok() {
                 VISION_ARENA_MIN
@@ -789,6 +795,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 0
             };
             let mut shard = Shard::new(&hp, &settings, device, budget, layout, rows, parts, vision_arena)?;
+            if let Some(keep) = &settings.expert_keep {
+                let strict = std::env::var_os("DS41_CHECK_SLOTS").is_some();
+                shard.experts.set_allowed(keep.filter(), strict);
+            }
             if part == 0 {
                 // (how far the store's evictions are from an LRU's and the best possible ones, on the uses it sees: a log line every
                 // window of uses)
@@ -922,9 +932,32 @@ impl<'a, T: Tensors> Engine<'a, T> {
         for layer in range.clone() {
             authentication.extend(["ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp"].map(|role| name(layer, role)));
         }
+        // When expert_keep is active, authenticate all 40 layers' router biases to verify the 1214 fingerprint
+        // even under SplitMode::Layer (fail-closed against 1017 or router-modified checkpoints).
+        if self.settings.expert_keep.is_some() {
+            for layer in 0..hp.layers.len() {
+                let bias_name = format!("blk.{layer}.exp_probs_b.bias");
+                if !authentication.contains(&bias_name) {
+                    authentication.push(bias_name);
+                }
+            }
+        }
+        let expert_keep = self.settings.expert_keep.clone();
         // Include planning/worker setup in dense read, rather than hiding work before its timer.
         let preparing = std::time::Instant::now();
-        tensors.with_authentication(&authentication, |tensors| std::thread::scope(|scope| {
+        tensors.with_authentication(&authentication, |tensors| {
+            if expert_keep.is_some() {
+                let mut all_biases = Vec::with_capacity(hp.layers.len());
+                for layer in 0..hp.layers.len() {
+                    let tensor = tensors.tensor(&format!("blk.{layer}.exp_probs_b.bias"))?;
+                    if tensor.kind != 0 {
+                        return Err(format!("expert_keep: blk.{layer}.exp_probs_b.bias is not F32 (kind {})", tensor.kind).into());
+                    }
+                    all_biases.push(tensor.data);
+                }
+                super::ranking_1214::verify_1214_biases(all_biases)?;
+            }
+            std::thread::scope(|scope| {
             let prepared = preparing.elapsed().as_secs_f64();
             let (mut senders, mut threads) = (Vec::new(), Vec::new());
             for (part, shard) in self.shards.iter_mut().enumerate() {
@@ -962,6 +995,23 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     }
                     continue;
                 }
+                if let (Some(keep), Some(layer)) = (
+                    &expert_keep,
+                    placed.strip_prefix("blk.").and_then(|s| s.strip_suffix(".exp_probs_b.bias")).and_then(|s| s.parse::<usize>().ok()),
+                ) {
+                    if tensor.kind != 0 {
+                        taken = Err(format!("expert_keep: {placed} is not F32 (kind {})", tensor.kind).into());
+                        break;
+                    }
+                    let masked = match keep.mask_bias(layer, tensor.data) {
+                        Ok(masked) => masked,
+                        Err(err) => { taken = Err(err.into()); break; }
+                    };
+                    if !send(&|| Resident::Made(placed.clone(), 0, tensor.dims.clone(), masked.clone())) {
+                        break;
+                    }
+                    continue;
+                }
                 if !send(&|| Resident::Tensor(placed.clone(), copy(&tensor))) {
                     break;
                 }
@@ -992,7 +1042,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 thread.join().unwrap_or_else(|_| Err("a device's upload thread panicked".into()))?;
             }
             taken.map(|()| (reading, waiting.elapsed().as_secs_f64()))
-        }))
+        })
+        })
     }
 
     /// Attribute the time since the last mark to `phase` (profiling only: waits for the GPUs, but
@@ -1208,8 +1259,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
     /// Of a warm-up's lists, this engine's experts that its stores' slots hold (every device's
     /// store has the same slots).
     pub fn fit_warm(&self, vram: &[(usize, usize)], host: &[(usize, usize)]) -> crate::experts::Contents {
-        let (layers, count) = (self.settings.layers.clone(), self.hp.experts);
-        let mine = |layer: usize, expert: usize| layers.contains(&layer) && expert < count;
+        let (layers, count, keep) = (self.settings.layers.clone(), self.hp.experts, self.settings.expert_keep.as_deref());
+        let mine = |layer: usize, expert: usize| layers.contains(&layer) && expert < count && keep.is_none_or(|k| k.allows(layer, expert));
         let ((vram, _), (host, _)) = (select(vram, mine), select(host, mine));
         self.shards.first().map_or((Vec::new(), Vec::new()), |shard| shard.experts.fit_warm(&vram, &host))
     }
@@ -1217,8 +1268,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
     /// Give the experts of this engine's layers among `ranks` the places in the stores' LRU orders
     /// that their warm-up placements take (see `DeviceExperts::rank_warm`), on every device.
     pub fn rank_experts(&mut self, ranks: &[((usize, usize), u64)]) {
-        let (layers, count) = (self.settings.layers.clone(), self.hp.experts);
-        let mine: Vec<((usize, usize), u64)> = ranks.iter().filter(|((layer, expert), _)| layers.contains(layer) && *expert < count).copied().collect();
+        let (layers, count, keep) = (self.settings.layers.clone(), self.hp.experts, self.settings.expert_keep.as_deref());
+        let mine: Vec<((usize, usize), u64)> = ranks.iter()
+            .filter(|((layer, expert), _)| layers.contains(layer) && *expert < count && keep.is_none_or(|k| k.allows(*layer, *expert)))
+            .copied().collect();
         for shard in &mut self.shards {
             shard.experts.rank_warm(&mine);
         }
@@ -1240,8 +1293,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
     /// Of `window` (likeliest first), this engine's experts that its stores' free slots take now
     /// (see `DeviceExperts::fill_plan`; every device has the same slots).
     pub fn fill_experts(&self, window: &[(usize, usize)]) -> crate::experts::Contents {
-        let (layers, count) = (self.settings.layers.clone(), self.hp.experts);
-        let mine: Vec<(usize, usize)> = window.iter().filter(|(layer, expert)| layers.contains(layer) && *expert < count).copied().collect();
+        let (layers, count, keep) = (self.settings.layers.clone(), self.hp.experts, self.settings.expert_keep.as_deref());
+        let mine: Vec<(usize, usize)> = window.iter()
+            .filter(|(layer, expert)| layers.contains(layer) && *expert < count && keep.is_none_or(|k| k.allows(*layer, *expert)))
+            .copied().collect();
         self.shards.first().map_or((Vec::new(), Vec::new()), |shard| shard.experts.fill_plan(&mine))
     }
 
@@ -1270,7 +1325,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let mut done = true;
         for shard in &mut self.shards {
             let slots = 2 * shard.experts.wave_limit().min(WAVE);
-            done &= shard.experts.make_room(&mut shard.gpu, slots, budget)?;
+            done &= shard.experts.make_room_for_pass(&mut shard.gpu, slots, budget)?;
         }
         Ok(done)
     }

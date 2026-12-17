@@ -55,7 +55,7 @@ fn attention(heads: usize) {
     gpu.attention_turns_reserve(rows as u64, rope_dims as u64).unwrap();
     let scratch = gpu.buffer(256 << 20).unwrap();
     let run = |gpu: &mut Backend, half: bool| -> Vec<f32> {
-        gpu.configure_gemm(8, half).unwrap();
+        gpu.decode_options(false, half).unwrap();
         let out = gpu.buffer((rows * heads * dim * 4) as u64).unwrap();
         gpu.sparse_attention(q_buffer.base(), raw_buffer.base(), raw_rows as u64, positions_buffer.base(), window as u64,
                              Some((compressed_buffer.base(), compressed_rows as u64)), Some((selected_buffer.base(), selections as u64)),

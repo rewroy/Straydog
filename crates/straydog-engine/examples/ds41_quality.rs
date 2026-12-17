@@ -384,12 +384,32 @@ fn main() -> Result<(), String> {
         args.drain(at..at + 2);
         value
     });
+    let expert_keep_arg = args.iter().position(|arg| arg == "--expert-keep").map(|at| {
+        let value = args[at + 1].clone();
+        args.drain(at..at + 2);
+        value
+    });
     let [dir, tokens_files] = &args[..] else {
         return Err("usage: ds41_quality SHARD_DIR TOKENS[,TOKENS...] [--chunk N] [--batch N] [--slots N] [--spare MIB] [--split L] [--tp N] [--host-gb N] \
                     [--row-cache MIB] [--steps N] [--context N] [--verify N[,N...]] [--accept-all] \
                     [--dspark DIR [--draft-slots N[,N...]] [--show-drafts]] [--generate N [--runs R] [--width W]] [--dump-routes FILE] [--draft-bench K]".into());
     };
     let mut files = files::Files::open(Path::new(dir))?;
+    let expert_keep_count = match expert_keep_arg.as_deref() {
+        Some(raw) => straydog_engine::arch::deepseek41::ranking_1214::parse_expert_keep(raw)?,
+        None => straydog_engine::arch::deepseek41::ranking_1214::expert_keep_env()?,
+    };
+    let expert_keep = match expert_keep_count {
+        Some(count) => {
+            if !straydog_engine::arch::deepseek41::ranking_1214::is_1214_header(&files.header) {
+                return Err("--expert-keep / STRAYDOG_EXPERT_KEEP is supported only on DeepSeek-V4.1-Flash-1214".into());
+            }
+            let keep = std::sync::Arc::new(straydog_engine::arch::deepseek41::ranking_1214::ExpertKeep::new(count)?);
+            println!("expert_keep: {}/{} (1214 ranking {})", keep.keep(), straydog_engine::arch::deepseek41::ranking_1214::EXPERTS, keep.table_id());
+            Some(keep)
+        }
+        None => None,
+    };
     let hp = Hparams::from_model(&files.header, &files)?;
     // Engram's tables (one, or one a module) read through row caches sharing the budget
     let mut tables = hp.engram.as_ref().map_or(Vec::new(), |engram| engram.tables.clone());
@@ -409,7 +429,7 @@ fn main() -> Result<(), String> {
     let mut engines = Vec::new();
     for (index, part) in parts.into_iter().enumerate() {
         let settings = Settings { context, rows: chunk.max(batch), batch, expert_slots: slots, host_expert_bytes: ((host_gb as u64) << 30) / devices,
-                                  scratch_bytes: 512 << 20, half_gemm, layers: part };
+                                  scratch_bytes: 512 << 20, half_gemm, layers: part, expert_keep: expert_keep.clone() };
         let devices: Vec<usize> = (index * tp..(index + 1) * tp).collect();
         engines.push(Engine::new(hp.clone(), &files, &devices, 31 << 30, settings)?);
     }
@@ -663,8 +683,19 @@ fn main() -> Result<(), String> {
         }
     }
     let counts = engines.iter().map(|engine| engine.cache_counts()).fold(straydog_engine::experts::Counts::default(), |a, b| a + b);
-    println!("experts: {} VRAM hits, {} host-tier fills, {} drive reads, {} write-backs", counts.hits, counts.host_hits,
-             counts.drive_reads, counts.writebacks);
+    println!("experts: {} VRAM hits, {} host-tier fills, {} drive reads, {} write-backs, {} pruned accesses", counts.hits, counts.host_hits,
+             counts.drive_reads, counts.writebacks, counts.pruned_accesses);
+    let (r_reads, r_bytes, r_read_ns, r_verify_ns) = straydog_engine::experts::reader_totals();
+    if r_reads > 0 {
+        let read_s = r_read_ns as f64 / 1e9;
+        let verify_s = r_verify_ns as f64 / 1e9;
+        let gb = r_bytes as f64 / 1e9;
+        println!("drive reader: {r_reads} chunks, {gb:.3} GB, read_sum={read_s:.2} s, verify_sum={verify_s:.2} s (verify_share={:.1}%)",
+                 100.0 * verify_s / (read_s + verify_s).max(1e-9));
+    }
+    if counts.pruned_accesses > 0 {
+        return Err(format!("pruned_accesses must be 0, observed {}", counts.pruned_accesses));
+    }
     for engine in &mut engines {
         engine.settle()?;
     }

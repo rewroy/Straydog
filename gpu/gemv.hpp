@@ -56,7 +56,11 @@ unsigned gemv_q8_lanes(const Device& d, const Matrix& m, unsigned lanes) {
     // 45 to 40 microseconds on an RTX 5070 Ti, a floor of 38.
     if (lanes && d.q8_wide && (m.kind == 8 || m.kind == 12 || m.kind == 13 || m.kind == 14 || m.kind == 23) && m.cols % 256 == 0) lanes = std::min(32u, 2 * lanes);
 #endif
-    return lanes && d.q8_decode && m.kind == 13 && m.cols >= 1024 && m.cols < 2048 && m.cols % 256 == 0 ? 32 : lanes;
+    if (lanes && d.q8_decode && m.cols >= 1024 && m.cols < 2048 && m.cols % 256 == 0) {
+        if (m.kind == 13) return 32;
+        if (m.kind == 8) return 8;
+    }
+    return lanes;
 }
 #if !defined(__HIPCC__)
 // Which of gemv_mixed_shared's lists this is: 0 none, 1 compact, 2 Q3_K. Multiple tall projections amortize staging. Keep QSA,
@@ -81,34 +85,50 @@ int gemv_mixed_shared_list(const FixedGemv& list, bool uniform) {
 #endif
 // Whether a list of `vectors` takes the Q8 kernels: one kind they take, every matrix the same input
 // (offset and width: staged once), 16-byte aligned vectors; its LDS bytes, else 0.
-size_t gemv_q8_input(const Device& d, const FixedGemv& list, const float* input, size_t vectors) {
+size_t gemv_q8_input(const Device& d, const FixedGemv& list, const float* input, size_t vectors, bool* per_block = nullptr) {
     const Matrix& first = list.items[0].matrix;
     const size_t bytes = vectors * gemv_q8_vector_words(first.cols, first.kind) * 4;
     const bool taken = (d.q8_decode && gemv_q8_kind_taken(first.kind)) || (d.q8_wide && gemv_q8_wide_kind(first.kind));
     if (!taken || !list.count || first.cols % 256 || bytes > gemv_q8_lds_limit ||
         reinterpret_cast<uintptr_t>(input + first.input_offset) % 16 || (vectors > 1 && list.input_stride % 4))
         return 0;
+    bool diff_input = false;
     for (unsigned i = 0; i < list.count; ++i) {
         const Matrix& m = list.items[i].matrix;
-        if (!list.items[i].lanes || m.kind != first.kind || m.cols != first.cols || m.input_offset != first.input_offset) return 0;
+        if (!list.items[i].lanes || m.kind != first.kind || m.cols != first.cols) return 0;
+        if (m.input_offset != first.input_offset) {
+            if (!per_block || reinterpret_cast<uintptr_t>(input + m.input_offset) % 16) return 0;
+            diff_input = true;
+        }
     }
+    if (per_block) *per_block = diff_input;
     return bytes;
 }
 // The Q8 kernel for V vectors through a list's matrices of a kind it takes (with a tail: one vector
 // through one matrix); false (nothing launched) otherwise. (A list's waves: its last item's first
 // wave and waves.)
 template<int V>
-bool gemv_q8_launch(Device& d, const FixedGemv& list, const float* input, float* output, const LinkTail* tail) {
-    const size_t lds = gemv_q8_input(d, list, input, V);
-    if (!lds || (tail && (V != 1 || list.count != 1))) return false;
-    const GemvItem& last = list.items[list.count - 1];
-    const size_t waves = last.first_wave + gemv_waves(last.matrix, last.lanes);
+bool gemv_q8_launch(Device& d, const FixedGemv& list_in, const float* input, float* output, const LinkTail* tail) {
+    bool diff_input = false;
+    const size_t lds = gemv_q8_input(d, list_in, input, V, tail ? nullptr : &diff_input);
+    if (!lds || (tail && (V != 1 || list_in.count != 1))) return false;
+    FixedGemv list = list_in;
+    size_t waves = 0;
+    if (diff_input) {
+        for (unsigned i = 0; i < list.count; ++i) {
+            list.items[i].first_wave = uint32_t(waves);
+            waves += (gemv_waves(list.items[i].matrix, list.items[i].lanes) + 7) / 8 * 8;
+        }
+    } else {
+        const GemvItem& last = list.items[list.count - 1];
+        waves = last.first_wave + gemv_waves(last.matrix, last.lanes);
+    }
     const unsigned blocks = unsigned((waves + 7) / 8);
 #if defined(__HIPCC__)
     // A Q5_K row of one unit a lane (q_b: 16384 rows of 20 units) takes four rows to a wave (eight for three or four vectors) when that leaves every CU
     // four blocks or more
     constexpr size_t rows_per_wave = V >= 3 ? 8 : 4;
-    bool lone = V <= 4 && !tail && list.items[0].matrix.kind == 13 && list.items[0].matrix.cols / 64 <= 32 && waves >= 8 * rows_per_wave * 4 * d.compute_units;
+    bool lone = V <= 4 && !tail && !diff_input && list.items[0].matrix.kind == 13 && list.items[0].matrix.cols / 64 <= 32 && waves >= 8 * rows_per_wave * 4 * d.compute_units;
     for (unsigned i = 0; i < list.count; ++i) lone &= list.items[i].lanes == 32;
     if constexpr (V <= 4) {
         if (lone) {
@@ -144,7 +164,7 @@ size_t gemv_q8_mixed_input(const Device& d, const FixedGemv& list, const float* 
         const Matrix& m = list.items[i].matrix;
         // (decode: not Q8_0, whose F32 rows, a value's decode a byte, took 35.7 / 36.5 us for wo_a's one and two rows against 37.4 / 38.7 here;
         //  Q6_K's took 38.2 / 55.6 against 32.6 / 34.9: 4 x 1024 x 4096 on an R9700, 2026-11-20)
-        if (!list.items[i].lanes || (decode ? !gemv_q8_kind_taken(m.kind) || m.kind == 8 : (!gemv_q8_wide_kind(m.kind) && m.kind != 30))) return 0;
+        if (!list.items[i].lanes || (decode ? !gemv_q8_kind_taken(m.kind) : (!gemv_q8_wide_kind(m.kind) && m.kind != 30))) return 0;
         if (m.kind != 30) {
             if (m.cols % 256 || reinterpret_cast<uintptr_t>(input + m.input_offset) % 16) return 0;
             words = std::max(words, gemv_q8_vector_words(m.cols, m.kind));

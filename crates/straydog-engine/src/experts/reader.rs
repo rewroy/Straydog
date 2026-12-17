@@ -63,9 +63,11 @@ pub struct Layout {
     /// The roles (layer, role) whose slots keep some columns ([`keep_columns`](Self::keep_columns)).
     pub(super) columns: HashMap<(usize, usize), Columns>,
     pub(super) verifier: Option<Verifier>,
-    /// The experts of a layer, when known ([`with_experts`](Self::with_experts)): the host tier then
-    /// gives each size class first what its VRAM slots leave of its experts.
+    /// The experts of a layer (ID space), when known ([`with_experts`](Self::with_experts)).
     pub(super) experts: usize,
+    /// Active experts per layer for capacity planning when a subset is retained
+    /// ([`with_active_experts`](Self::with_active_experts)); 0 falls back to `experts`.
+    pub(super) active_experts: usize,
 }
 
 impl Layout {
@@ -83,13 +85,23 @@ impl Layout {
                 return Err("an expert role's bytes exceed its stride".into());
             }
         }
-        Ok(Layout { files, layers, columns: HashMap::new(), verifier, experts: 0 })
+        Ok(Layout { files, layers, columns: HashMap::new(), verifier, experts: 0, active_experts: 0 })
     }
 
-    /// Each layer has `experts` experts (see the host tier's shares: DeviceExperts::new).
+    /// Each layer has `experts` experts in its ID space (see the host tier's shares: DeviceExperts::new).
     pub fn with_experts(mut self, experts: usize) -> Layout {
         self.experts = experts;
         self
+    }
+
+    /// Capacity-planning count of active experts per layer (leaving the ID space `experts` unchanged).
+    pub fn with_active_experts(mut self, active: usize) -> Layout {
+        self.active_experts = active;
+        self
+    }
+
+    pub(super) fn capacity_experts(&self) -> usize {
+        if self.active_experts > 0 { self.active_experts } else { self.experts }
     }
 
     /// VRAM slots keep only `columns` of `layer`'s role `role` (a resident store's: see [`Columns`]).

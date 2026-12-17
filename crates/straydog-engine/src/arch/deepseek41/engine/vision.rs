@@ -93,7 +93,9 @@ impl<T: Tensors> Engine<'_, T> {
             if tensor.kind != 0 || tensor.dims != [experts] {
                 return Err(format!("{name} is not {experts} F32 values"));
             }
-            values.extend(tensor.data.chunks_exact(4).map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap())));
+            let masked = self.settings.expert_keep.as_ref().map(|keep| keep.mask_bias(layer, tensor.data)).transpose()?;
+            let bytes = masked.as_deref().unwrap_or(tensor.data);
+            values.extend(bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())));
         }
         for shard in &mut self.shards {
             if shard.image_bias.is_none() {
