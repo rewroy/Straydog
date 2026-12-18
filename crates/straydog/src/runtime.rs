@@ -1404,7 +1404,9 @@ fn keep_masked(keep: usize, warm: &Path) -> Result<String, String> {
             }
             let ranking = ranking_1214::ranking_from_counts(&counts);
             let saved = json!({"ranking": ranking, "uses": uses, "id": ranking_1214::ranking_id(&ranking)});
-            if let Err(exc) = std::fs::write(&ranked, saved.to_string()) {
+            // (written whole, then renamed: a start stopped midway leaves no half a ranking)
+            let part = ranked.with_extension("json.part");
+            if let Err(exc) = std::fs::write(&part, saved.to_string()).and_then(|()| std::fs::rename(&part, &ranked)) {
                 tracing::warn!("Straydog could not keep its expert ranking at {}: {exc}", ranked.display());
             }
             tracing::info!("Straydog expert keep {keep}: ranked by {uses} expert uses this server counted with every expert ({})",
@@ -1841,7 +1843,8 @@ impl Driver {
         }
         let prefix = format!("{}-", self.expected.1.quant);
         std::fs::read_dir(path.parent()?).ok()?.flatten()
-            .filter(|entry| entry.file_name().to_str().is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".json")))
+            .filter(|entry| entry.file_name().to_str()
+                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".json") && !name.ends_with(".keep.json")))
             .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
             .max()
             .map(|(_, path)| path)

@@ -968,7 +968,8 @@ pub struct ExpertKeep {
     keep: usize,
     allowed: Box<[[bool; EXPERTS]; LAYERS]>,
     kept_sorted: Box<[Vec<usize>; LAYERS]>,
-    /// The ranking's identifier ([`ranking_id`]): [`RANKING_1214_ID`] for the built-in table.
+    /// The table's identifier: [`RANKING_1214_ID`] for the built-in ranking, [`ranking_id`] for another ranking
+    /// ([`ExpertKeep::with_ranking`]), and a hash of the experts left out for a server's own ([`ExpertKeep::with_masked`]).
     id: String,
 }
 
