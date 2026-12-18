@@ -953,8 +953,8 @@ the first start:
   better (0.6: `0.913 / 0.007` on the same end, 0.7: `0.072` on another).
   Served with sampling (2x R9700, `UD-IQ2_XXS`, an agent's own requests, a reply ended at a second
   `</think>`): to a "reconsider your answer" request at 173K tokens, a reply wrote its answer again in
-  other words (beyond the loop guard, which catches exact copies) 1 of 10 times at 0.5 and 1 of 17 at
-  0.6 (once more ended at a second `</think>`), 0 of 8 each at 0.4 and 0.3, against 0 of 16 with every
+  other words (beyond the loop guard, which catches exact copies) 3 of 25 times at 0.5 and 1 of 17 at
+  0.6 (once more ended at a second `</think>`), 0 of 8 each at 0.4 and 0.3, against 0 of 19 with every
   expert and about 1 in 4 excluded outright (a lower penalty reads the drive more: 0.3–0.9 times a token
   after the first turn at 0.3, decode 78–81 tok/s on the 90K–115K-token requests); number-heavy code written by the agent carried no stray characters (0 of 6, against
   2 of 6 excluded outright: '四肢?', '谓语?'); general chat and code requests in Japanese and English and
@@ -963,6 +963,14 @@ the first start:
   reads a token after the first turn; the first reply after a 173K-token prompt ran 42–54 tok/s (the
   server's own ranking 52–57, every expert 33). Prefill of 102K tokens took 44–47 s with idle cold slots
   taken first in five of six runs and 141 s in one (141 s every time before).
+  With the host tier held to 40 GiB (`--expert-ram 40`, a machine of about 64 GB RAM, where the kept
+  experts do not fit), 320 decoded 26.7–48.8 tok/s against 19.9–38.9 with every expert, faster in 4 of
+  5 requests (the canvas request slower, 26.7 against 34.7), reading the drive 7.4–12.2 times a token
+  against 10.1–17.1. On one R9700 at `--vram 14` (as a 16 GB card) `UD-IQ1_M` does not start with or
+  without `--expert-keep`: its dense part, 15.6 GB, leaves no VRAM for the experts' store.
+  A cold pool sized from what the host tier holds beyond the kept experts (about 32 a layer while
+  decoding on 128 GiB, 16 after a long prompt) read the drive about 10% less than 16 a layer but wrote
+  back more and decoded no faster (2026-12-19); it is not in this version.
 
 ### 7.2 Passes
 

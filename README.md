@@ -214,11 +214,13 @@ eighth of a small card + 256 MiB, or 2 GiB on 16 GB+ cards, on Windows). Overrid
     residency, and their router bias is lowered by 0.5 (`STRAYDOG_EXPERT_KEEP_PENALTY`, or `hard` to
     exclude them outright): the router still takes one where it wants it by more than that, read from
     the drive and cached apart from the kept experts. No GGUF is modified; standard exact routing when
-    unset. Measured on 2x R9700 with 128 GiB RAM only (`UD-IQ2_XXS`, context 262,144): agent requests
+    unset. Measured on 2x R9700 with 128 GiB RAM (`UD-IQ2_XXS`, context 262,144): agent requests
     decoded 83–95 tok/s at 320 against 72 with every expert and written code stayed clean, but a reply
-    asked to reconsider its answer wrote that answer again in other words about 1 in 10 times, never in
-    16 with every expert (see `docs/DESIGN.md`). Rejected on other models and on GGUFs whose router
-    biases do not match the 1214 fingerprint.
+    asked to reconsider its answer wrote that answer again in other words 3 times in 25, never in 19
+    with every expert. With the host tier held to 40 GiB, as on a machine of about 64 GB RAM, 320 still
+    decoded faster than every expert in 4 of 5 requests. Not measured on a single GPU of 16 GB or less
+    (see `docs/DESIGN.md`). Rejected on other models and on GGUFs whose router biases do not match the
+    1214 fingerprint.
 
 ### Keeping a Conversation Across Starts
 
