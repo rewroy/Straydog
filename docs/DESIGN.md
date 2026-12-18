@@ -613,6 +613,19 @@ token) and past a forced call's opening (§6.3).
     distribution without the refused tokens. A point proposal it refuses is not verified at all.
   - Qwen3.8's head otherwise gives a verification's rows as an argmax or a top k picked on the GPU, which cannot be masked:
     a request that suppresses reads the rows' whole logits instead. No `suppress`, nothing changes.
+- **Single-close `</think>`** (`constraint.rs`, `worker_on_demand.rs`). Once a reply's reasoning closes (or from the start
+  when `thinking` is false), `Constraint::closing_once` masks the template's `</think>` added token while keeping DSpark
+  and lookup drafts active (`takes_drafts` stays true). Without it, pruned DeepSeek-V4.1-Flash-1214 runs (`--expert-keep`)
+  could emit a second `</think>` at answer end instead of EOS (teacher-forced `P(</think>)` 0.15–0.52 vs. 0.001–0.007 with
+  all 384 experts); because the worker strips `</think>` from deltas, the model restarted its answer from token 0.
+- **Loop guard** (`loop_guard.rs`, `worker.rs`, `worker_on_demand.rs`). Watches reply tokens for back-to-back repeating
+  blocks (answer: 4 copies under 32 tokens or 3 longer, at least 64 tokens, or 6 identical Latin word tokens; reasoning:
+  5 / 4 copies, at least 128 tokens) and holds candidate copies back so they never reach the client. When a loop triggers,
+  generation stops, unsent copies are dropped, the sequence rewinds to the kept prefix with constraints replayed
+  (preserving `Constraint::closing_once` and request constraints) and the loop-opening token banned for
+  `max(2 × period, 32)` tokens; a third loop ends the reply (`STRAYDOG_LOOP_GUARD=0` turns it off). Tool-call spans
+  (`<tool_call>…</tool_call>`, DSML `<｜DSML｜ calls>\n…</｜DSML｜ calls>`, and Inkling
+  `<|content_invoke_tool_json|>…<|end_message|>`) are exempt so repetitive file contents in tool arguments are not cut.
 
 ### 6.4 The system block's state across starts (Windows and Linux)
 
@@ -892,7 +905,7 @@ DeepSeek-V4.1-Flash-1214:
   rejecting non-1214 models or mismatched checkpoints.
 - **Masking and residency.** Masked entries are set to `-1e30f32` in both text (`exp_probs_b.bias`)
   and vision (`exp_probs_b_vl.bias`) router bias uploads (the GPU router computes `scores + bias`
-  in F32 with SqrtSoftplus gating and top-8 selection, so `-1e30` never produces NaN and prevents
+  in F32 with SqrtSoftplus gating and top-6 selection, so `-1e30` never produces NaN and prevents
   selection). Physical expert IDs (`0..384`) stay untouched; `active_experts = N` scopes VRAM/host
   residency planning, warm-fill ordering, next-layer prefetching, and runtime slot assertions
   (`pruned_accesses == 0`). When unset, router biases use the unchanged zero-copy path and prefix/

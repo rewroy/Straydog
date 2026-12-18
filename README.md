@@ -204,6 +204,9 @@ eighth of a small card + 256 MiB, or 2 GiB on 16 GB+ cards, on Windows). Overrid
     when host lock budgets are tight.
   - `STRAYDOG_CHECKPOINTS` / `STRAYDOG_CHECKPOINT_GIB` — increase DeepSeek-V4.1's in-memory
     conversation checkpoint pool (default: 4 conversations in 2 GiB).
+  - `STRAYDOG_LOOP_GUARD=0` — disable the automatic repetition loop guard (enabled by default across
+    all workers; holds repeating runs before streaming, rewinds with the loop-opening token banned,
+    and exempts tool-call bodies).
   - `--expert-keep N` (`STRAYDOG_EXPERT_KEEP` / `expert_keep` in `config.toml`; default `all` / `384`) —
     opt-in dynamic routed-expert masking for **DeepSeek-V4.1-Flash-1214** (`256..=384`, recommended
     `320`). Masks the lowest-frequency routed experts per layer at runtime via router bias (`-1e30`)

@@ -39,10 +39,10 @@ use straydog_engine::weights::Weights;
 const TOOL_OPEN: &str = "<tool_call>";
 const TOOL_CLOSE: &str = "</tool_call>";
 /// The loop that ends a reply: the third.
-const LOOPS_ENDING: usize = 3;
+pub(crate) const LOOPS_ENDING: usize = 3;
 
 /// Whether the loop guard reads the replies: STRAYDOG_LOOP_GUARD=0 turns it off (a measurement's other side).
-fn loop_guarding() -> bool {
+pub(crate) fn loop_guarding() -> bool {
     std::env::var("STRAYDOG_LOOP_GUARD").map_or(true, |value| value != "0")
 }
 

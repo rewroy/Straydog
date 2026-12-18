@@ -13,14 +13,15 @@ use straydog_engine::arch::served::{Engines, Session, Settings, Warmed};
 use straydog_engine::arch::deepseek41;
 use straydog_engine::bundle;
 use straydog_engine::chat::{self, ChatTemplate};
-use straydog_engine::constraint::Constraint;
+use straydog_engine::constraint::{Constraint, TokenBytes};
 use straydog_engine::reply::THINK_CLOSE;
 use straydog_engine::pyjson;
 use straydog_engine::sampling::Sampling;
 use straydog_engine::text::Text;
 
 use crate::images;
-use crate::worker::{engine_failed, gpu_info_or_null, refused, serve, Failure, Output, Plan, Served, WorkerArgs};
+use crate::loop_guard::{self, LoopGuard, Seen};
+use crate::worker::{engine_failed, gpu_info_or_null, loop_guarding, refused, serve, Failure, Output, Plan, Served, WorkerArgs, LOOPS_ENDING};
 
 /// The model and its template, on the thread that made them: the engines hold device state that
 /// stays on one thread.
@@ -619,22 +620,86 @@ impl<E: Engines> Loaded<E> {
         let mut first_text: Option<f64> = None;
         let mut decode_error: Option<Failure> = None;
         let cancelled = || cancel.load(Ordering::SeqCst);
-        let constraint = Constraint::from_request(body.get("constraint").unwrap_or(&Py::Null), text.token_bytes(),
-                                                  self.model.end_tokens(), thinking).map_err(refused)?;
-        let constraint = Constraint::suppressing(constraint, body.get("suppress").unwrap_or(&Py::Null), text.token_bytes()).map_err(refused)?;
-        // (the template's `</think>` refused where the reply no longer reasons: written after an answer it was dropped from the text
-        //  and the answer came again from its first token, 21,676 characters of it, DeepSeek-V4.1 with --expert-keep 320. Here
-        //  alone: Qwen's own loop (crate::worker) keeps its pipelined and chained passes for requests with no constraint)
-        let mut constraint = Constraint::closing_once(constraint, text.token_bytes(), thinking);
+        let token_bytes = text.token_bytes();
+        let end_tokens = self.model.end_tokens().to_vec();
+        let build_constraint = || -> Result<Option<Constraint>, String> {
+            let constraint = Constraint::from_request(body.get("constraint").unwrap_or(&Py::Null), Arc::clone(&token_bytes),
+                                                      &end_tokens, thinking)?;
+            let constraint = Constraint::suppressing(constraint, body.get("suppress").unwrap_or(&Py::Null), Arc::clone(&token_bytes))?;
+            // (the template's `</think>` refused where the reply no longer reasons: written after an answer it was dropped from the text
+            //  and the answer came again from its first token, 21,676 characters of it, DeepSeek-V4.1 with --expert-keep 320. Here
+            //  alone: Qwen's own loop (crate::worker) keeps its pipelined and chained passes for requests with no constraint)
+            Ok(Constraint::closing_once(constraint, Arc::clone(&token_bytes), thinking))
+        };
+        let initial_constraint = build_constraint().map_err(refused)?;
         // A reply that reasons ends it with the template's `</think>`, its one added token: the deltas
         // go without it and a reasoning_end event marks the place. The same text otherwise written (the
         // reasoning quoting a tag) stays the reasoning's.
         let mut think_close = if thinking { text.added_token(THINK_CLOSE) } else { None };
         let any_close = text.added_token(THINK_CLOSE);
-        let result = self.model.generate_constrained(
-            &ids, max_new, &sampling, seed, &cancelled,
-            &mut |done, total| output.send(&json!({"id": id, "event": "progress", "done": done, "total": total})),
-            &mut |token| {
+        let places_kind = if self.inkling {
+            PlacesKind::Inkling {
+                think_open: text.added_token(INKLING_THINK_OPEN),
+                tool_open: text.added_token(INKLING_TOOL_OPEN),
+                text_open: text.added_token(INKLING_TEXT_OPEN),
+                end_message: text.added_token(INKLING_END_MESSAGE),
+            }
+        } else {
+            PlacesKind::DeepSeek { reasoning_close: think_close }
+        };
+        let mut first_metrics: Option<serde_json::Map<String, Value>> = None;
+        let mut total_decode_seconds = 0.0f64;
+        let mut total_decode_forward = 0u64;
+        let mut total_decode_passes = 0u64;
+        let mut total_draft = 0u64;
+        let mut total_accepted = 0u64;
+        let mut total_engine_draft = 0u64;
+        let mut total_engine_accepted = 0u64;
+        let mut total_marks = 0u64;
+        let mut total_mark_seconds = 0.0f64;
+        let outcome = generate_guarded(
+            &ids,
+            max_new,
+            loop_guarding(),
+            &token_bytes,
+            places_kind,
+            &cancelled,
+            initial_constraint,
+            build_constraint,
+            |prompt, remaining, going_on, stop, on_token, constraint| {
+                let attempt_seed = seed.wrapping_add((prompt.len() - ids.len()) as u64);
+                let result = self.model.generate_constrained(
+                    prompt,
+                    remaining,
+                    &sampling,
+                    attempt_seed,
+                    stop,
+                    &mut |done, total| {
+                        if !going_on {
+                            output.send(&json!({"id": id, "event": "progress", "done": done, "total": total}));
+                        }
+                    },
+                    on_token,
+                    constraint,
+                );
+                if result.is_ok() {
+                    let metrics = &self.model.last_metrics;
+                    total_decode_seconds += metrics.get("decode_seconds").and_then(Value::as_f64).unwrap_or(0.0);
+                    total_decode_forward += metrics.get("decode_forward_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    total_decode_passes += metrics.get("decode_passes").and_then(Value::as_u64).unwrap_or(0);
+                    total_draft += metrics.get("draft_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    total_accepted += metrics.get("accepted_drafts").and_then(Value::as_u64).unwrap_or(0);
+                    total_engine_draft += metrics.get("engine_draft_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    total_engine_accepted += metrics.get("accepted_engine_drafts").and_then(Value::as_u64).unwrap_or(0);
+                    total_marks += metrics.get("marks").and_then(Value::as_u64).unwrap_or(0);
+                    total_mark_seconds += metrics.get("mark_seconds").and_then(Value::as_f64).unwrap_or(0.0);
+                    if first_metrics.is_none() {
+                        first_metrics = Some(metrics.clone());
+                    }
+                }
+                result
+            },
+            |token| {
                 generated += 1;
                 match stream.push(token) {
                     Ok(delta) => {
@@ -654,9 +719,8 @@ impl<E: Engines> Loaded<E> {
                     }
                 }
             },
-            constraint.as_mut(),
-        );
-        result.map_err(|message| engine_failed(message, concat!(file!(), ":", line!(), " model.generate")))?;
+        )
+        .map_err(|message| engine_failed(message, concat!(file!(), ":", line!(), " model.generate")))?;
         if let Some(failure) = decode_error {
             return Err(failure);
         }
@@ -671,7 +735,24 @@ impl<E: Engines> Loaded<E> {
         } else {
             "stop"
         };
-        let mut timings = self.model.last_metrics.clone();
+        let mut timings = first_metrics.unwrap_or_else(|| self.model.last_metrics.clone());
+        if outcome.loops > 0 {
+            let steps = generated.saturating_sub(1);
+            timings.insert("generated_tokens".into(), json!(generated));
+            timings.insert("decode_seconds".into(), json!(total_decode_seconds));
+            timings.insert("decode_forward_tokens".into(), json!(total_decode_forward));
+            timings.insert("decode_passes".into(), json!(total_decode_passes));
+            timings.insert("draft_tokens".into(), json!(total_draft));
+            timings.insert("accepted_drafts".into(), json!(total_accepted));
+            timings.insert("engine_draft_tokens".into(), json!(total_engine_draft));
+            timings.insert("accepted_engine_drafts".into(), json!(total_engine_accepted));
+            timings.insert("marks".into(), json!(total_marks));
+            timings.insert("mark_seconds".into(), json!(total_mark_seconds));
+            timings.insert("decode_tokens_per_second".into(),
+                           if steps > 0 && total_decode_seconds > 0.0 { json!(steps as f64 / total_decode_seconds) } else { Value::Null });
+            timings.insert("loops".into(), json!(outcome.loops));
+            timings.insert("loop_dropped_tokens".into(), json!(outcome.loop_dropped));
+        }
         timings.insert("encode_seconds".into(), json!(encode_seconds));
         if !spans.is_empty() {
             timings.insert("images".into(), json!(spans.len()));
@@ -790,8 +871,649 @@ fn passed(start: usize, tokens: usize, held: usize) -> bool {
     start + tokens < held
 }
 
+/// DSML tool-call block markers in DeepSeek-V4.1 replies (the loop guard reads none of what is between them, as a tool
+/// call writing a file may repeat itself; requiring a newline after `>` avoids matching inline prose quoting the tag).
+const DSML_CALLS_OPEN_LF: &[u8] = "<｜DSML｜ calls>\n".as_bytes();
+const DSML_CALLS_OPEN_CRLF: &[u8] = "<｜DSML｜ calls>\r\n".as_bytes();
+const DSML_CALLS_CLOSE: &[u8] = "</｜DSML｜ calls>".as_bytes();
+const DSML_MAX_MARKER: usize = DSML_CALLS_OPEN_CRLF.len();
+
+/// Inkling-2-Mini segment markers (added tokens in its tokenizer).
+const INKLING_THINK_OPEN: &str = "<|content_thinking|>";
+const INKLING_TOOL_OPEN: &str = "<|content_invoke_tool_json|>";
+const INKLING_TEXT_OPEN: &str = "<|content_text|>";
+const INKLING_END_MESSAGE: &str = "<|end_message|>";
+
+/// How an on-demand model's reply marks reasoning and tool-call spans for [`LoopGuard`].
+#[derive(Clone, Copy)]
+enum PlacesKind {
+    DeepSeek { reasoning_close: Option<u32> },
+    Inkling { think_open: Option<u32>, tool_open: Option<u32>, text_open: Option<u32>, end_message: Option<u32> },
+}
+
+/// Tracks whether the reply so far is still reasoning and whether it is inside a tool call.
+struct ReplyPlaces {
+    kind: PlacesKind,
+    reasoning: bool,
+    in_tool: bool,
+    tail: Vec<u8>,
+}
+
+impl ReplyPlaces {
+    fn new(kind: PlacesKind) -> ReplyPlaces {
+        let reasoning = match kind {
+            PlacesKind::DeepSeek { reasoning_close } => reasoning_close.is_some(),
+            PlacesKind::Inkling { .. } => false,
+        };
+        ReplyPlaces { kind, reasoning, in_tool: false, tail: Vec::new() }
+    }
+
+    fn from_reply(kind: PlacesKind, reply: &[u32], token_bytes: &TokenBytes) -> ReplyPlaces {
+        let mut places = ReplyPlaces::new(kind);
+        for &token in reply {
+            places.push(token, token_bytes);
+        }
+        places
+    }
+
+    fn push(&mut self, token: u32, token_bytes: &TokenBytes) {
+        match self.kind {
+            PlacesKind::DeepSeek { reasoning_close } => {
+                if Some(token) == reasoning_close {
+                    self.reasoning = false;
+                }
+                self.push_dsml(token_bytes.bytes_of(token));
+            }
+            PlacesKind::Inkling { think_open, tool_open, text_open, end_message } => {
+                if Some(token) == think_open {
+                    self.reasoning = true;
+                    self.in_tool = false;
+                } else if Some(token) == tool_open {
+                    self.in_tool = true;
+                    self.reasoning = false;
+                } else if Some(token) == text_open || Some(token) == end_message {
+                    self.reasoning = false;
+                    self.in_tool = false;
+                }
+            }
+        }
+    }
+
+    fn push_dsml(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.tail.extend_from_slice(bytes);
+        let mut at = 0usize;
+        loop {
+            if !self.in_tool {
+                let found = find_bytes(&self.tail[at..], DSML_CALLS_OPEN_LF)
+                    .map(|pos| (pos, DSML_CALLS_OPEN_LF.len()))
+                    .into_iter()
+                    .chain(find_bytes(&self.tail[at..], DSML_CALLS_OPEN_CRLF).map(|pos| (pos, DSML_CALLS_OPEN_CRLF.len())))
+                    .min_by_key(|&(pos, _)| pos);
+                let Some((rel, len)) = found else { break };
+                self.in_tool = true;
+                at += rel + len;
+            } else {
+                let Some(rel) = find_bytes(&self.tail[at..], DSML_CALLS_CLOSE) else { break };
+                self.in_tool = false;
+                at += rel + DSML_CALLS_CLOSE.len();
+            }
+        }
+        let keep = DSML_MAX_MARKER - 1;
+        let remaining = self.tail.len() - at;
+        if remaining > keep {
+            self.tail.drain(..self.tail.len() - keep);
+        } else if at > 0 {
+            self.tail.drain(..at);
+        }
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct GuardedOutcome {
+    loops: usize,
+    loop_dropped: usize,
+}
+
+/// Drive generation under [`LoopGuard`]: tokens of a repeating run wait here so that a loop's extra copies never reach the
+/// client. Once a loop is seen, generation stops, the unsent copies are dropped, the constraint is rebuilt and replayed over
+/// the kept prefix (preserving `Constraint::closing_once` and request constraints), the loop-opening token is banned, and
+/// generation resumes from `prompt_ids + reply[..cut]`. A third loop ends the reply.
+#[allow(clippy::too_many_arguments)]
+fn generate_guarded(
+    prompt_ids: &[u32],
+    max_new: usize,
+    guarding: bool,
+    token_bytes: &Arc<TokenBytes>,
+    places_kind: PlacesKind,
+    cancelled: &dyn Fn() -> bool,
+    mut constraint: Option<Constraint>,
+    mut build_constraint: impl FnMut() -> Result<Option<Constraint>, String>,
+    mut generate_attempt: impl FnMut(&[u32], usize, bool, &dyn Fn() -> bool, &mut dyn FnMut(u32), Option<&mut Constraint>) -> Result<(), String>,
+    mut emit_token: impl FnMut(u32),
+) -> Result<GuardedOutcome, String> {
+    let mut guard = LoopGuard::new();
+    let (mut reply, mut waiting, mut sent): (Vec<u32>, Vec<u32>, usize) = (Vec::new(), Vec::new(), 0);
+    let (mut prompt, mut going_on) = (prompt_ids.to_vec(), false);
+    let looped = AtomicBool::new(false);
+    let (mut loops, mut loop_dropped) = (0usize, 0usize);
+    loop {
+        let stop = || cancelled() || looped.load(Ordering::SeqCst);
+        let mut places = ReplyPlaces::from_reply(places_kind, &reply, token_bytes);
+        let mut found: Option<(usize, usize)> = None;
+        let attempt = generate_attempt(
+            &prompt,
+            max_new - reply.len(),
+            going_on,
+            &stop,
+            &mut |token| {
+                // (a pass's tokens after a loop's last: let go with it)
+                if found.is_some() {
+                    return;
+                }
+                reply.push(token);
+                let bounds = if places.reasoning { loop_guard::REASONING } else { loop_guard::ANSWER };
+                let seen = guard.push(token, bounds, loop_guard::word(token_bytes.bytes_of(token)));
+                places.push(token, token_bytes);
+                match seen {
+                    Seen::Loop { keep, period } if guarding && !places.in_tool => {
+                        found = Some((keep, period));
+                        looped.store(true, Ordering::SeqCst);
+                    }
+                    Seen::Repeating if guarding && !places.in_tool => waiting.push(token),
+                    _ => {
+                        for waited in waiting.drain(..).chain([token]) {
+                            emit_token(waited);
+                            sent += 1;
+                        }
+                    }
+                }
+            },
+            constraint.as_mut(),
+        );
+        let Some((keep, period)) = found.filter(|_| attempt.is_ok()) else {
+            if attempt.is_ok() {
+                for waited in waiting.drain(..) {
+                    emit_token(waited);
+                }
+            }
+            attempt?;
+            return Ok(GuardedOutcome { loops, loop_dropped });
+        };
+        // The copies the reader has not had go; the reply goes on after what it has, the token they began with refused.
+        let cut = keep.max(sent);
+        let refused = reply.get(cut).copied();
+        loops += 1;
+        loop_dropped += reply.len() - cut;
+        eprintln!(
+            "Straydog loop guard: a loop of {period}-token blocks from token {} of the reply; {} tokens let go{}",
+            keep - period,
+            reply.len() - cut,
+            if loops == LOOPS_ENDING { ", the reply ends" } else { "" }
+        );
+        reply.truncate(cut);
+        waiting.clear();
+        guard.truncate(cut);
+        looped.store(false, Ordering::SeqCst);
+        if loops == LOOPS_ENDING || cut >= max_new || cancelled() {
+            return Ok(GuardedOutcome { loops, loop_dropped });
+        }
+        constraint = build_constraint()?;
+        if let Some(held) = constraint.as_mut() {
+            for &token in &reply {
+                held.advance(token);
+            }
+        }
+        if let Some(refused) = refused {
+            let steps = (2 * period).max(32) as u32;
+            match constraint.as_mut() {
+                Some(held) => held.ban(refused, steps),
+                None => constraint = Some(Constraint::banning(Arc::clone(token_bytes), refused, steps)),
+            }
+        }
+        prompt = prompt_ids.iter().chain(&reply).copied().collect();
+        going_on = true;
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use straydog_engine::constraint::{Constraint, TokenBytes};
+    use super::{generate_guarded, GuardedOutcome, PlacesKind};
+
+    fn vocab(pieces: &[&str], think_close: Option<u32>) -> Arc<TokenBytes> {
+        let bytes = pieces.iter().map(|s| s.as_bytes().to_vec()).collect();
+        let mut special = vec![false; pieces.len()];
+        if let Some(close) = think_close {
+            special[close as usize] = true;
+        }
+        Arc::new(TokenBytes::new(bytes, special).with_think_close(think_close))
+    }
+
+    /// Repeating answer block (like a post-`</think>` monologue loop): copies are dropped before reaching the client,
+    /// the loop-opening token is banned on rewind, and the reply resumes cleanly from the kept prefix.
+    #[test]
+    fn loop_guard_breaks_repeating_answer_and_resumes_without_sending_copies() {
+        // 0..20: distinct tokens; block = [10, 11, ..., 25] (16 tokens)
+        let pieces: Vec<String> = (0..40).map(|i| format!("t{i} ")).collect();
+        let refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
+        let tokens = vocab(&refs, None);
+        let prompt = [1u32, 2, 3];
+        let block: Vec<u32> = (10..26).collect();
+        let mut attempts = 0usize;
+        let mut emitted = Vec::new();
+        let mut seen_prompts = Vec::new();
+        let mut banned_at_retry = false;
+        let outcome = generate_guarded(
+            &prompt,
+            300,
+            true,
+            &tokens,
+            PlacesKind::DeepSeek { reasoning_close: None },
+            &|| false,
+            None,
+            || Ok(None),
+            |cur_prompt, _remaining, going_on, stop, on_token, mut constraint| {
+                attempts += 1;
+                seen_prompts.push(cur_prompt.to_vec());
+                if !going_on {
+                    // Prefix [4, 5], then 4 copies of 16-token block (64 tokens) plus 2 extra speculative tokens after stop.
+                    for &tok in &[4u32, 5] {
+                        on_token(tok);
+                    }
+                    for _ in 0..4 {
+                        for &tok in &block {
+                            on_token(tok);
+                        }
+                    }
+                    assert!(stop(), "loop guard should trigger stop after 4 copies of 16-token block");
+                    // Extra tokens in the same verify pass after loop detection must be ignored.
+                    on_token(35);
+                    on_token(36);
+                } else {
+                    // Attempt 2: the loop-opening token at cut must be banned.
+                    let held = constraint.as_deref_mut().expect("ban constraint present on retry");
+                    let cut_idx = cur_prompt.len() - prompt.len();
+                    let expected_refused = block[(cut_idx - 2) % block.len()];
+                    banned_at_retry = !held.allows(expected_refused);
+                    // Resume with a non-repeating closing token.
+                    assert!(held.allows(39));
+                    held.advance(39);
+                    on_token(39);
+                }
+                Ok(())
+            },
+            |tok| emitted.push(tok),
+        )
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert!(banned_at_retry, "first dropped token must be banned on retry");
+        assert_eq!(outcome.loops, 1);
+        assert!(outcome.loop_dropped > 0);
+        // No extra speculative tokens (35, 36) and no 3rd/4th copies reached the client.
+        assert!(!emitted.contains(&35));
+        assert!(!emitted.contains(&36));
+        assert_eq!(*emitted.last().unwrap(), 39);
+        assert_eq!(seen_prompts[1].len(), prompt.len() + emitted.len() - 1);
+    }
+
+    /// A reply that falls into three consecutive loops ends cleanly without hitting max_new.
+    #[test]
+    fn loop_guard_ends_reply_on_third_loop() {
+        let mut pieces: Vec<String> = (0..20).map(|i| format!("w{i}")).collect();
+        pieces[5] = " here".into();
+        pieces[6] = " there".into();
+        pieces[7] = " again".into();
+        let refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
+        let tokens = vocab(&refs, None);
+        let mut attempts = 0usize;
+        let mut emitted = Vec::new();
+        let outcome = generate_guarded(
+            &[1, 2],
+            500,
+            true,
+            &tokens,
+            PlacesKind::DeepSeek { reasoning_close: None },
+            &|| false,
+            None,
+            || Ok(None),
+            |_prompt, _remaining, _going_on, stop, on_token, _constraint| {
+                attempts += 1;
+                let word_tok = (4 + attempts) as u32;
+                for _ in 0..10 {
+                    if stop() {
+                        break;
+                    }
+                    on_token(word_tok);
+                }
+                Ok(())
+            },
+            |tok| emitted.push(tok),
+        )
+        .unwrap();
+        assert_eq!(attempts, 3);
+        assert_eq!(outcome.loops, 3);
+        // Each word token was emitted once (copies 2..6 held and dropped).
+        assert_eq!(emitted, vec![5, 6, 7]);
+        assert_eq!(outcome.loop_dropped, 15);
+    }
+
+    /// `Constraint::closing_once` state is preserved across LoopGuard restarts:
+    /// - After `</think>` was already emitted, a second `</think>` remains refused after restart.
+    /// - Before `</think>` (loop inside reasoning), `</think>` remains allowed after restart.
+    #[test]
+    fn loop_guard_preserves_closing_once_across_restart_after_and_before_think_close() {
+        let pieces = ["<e>", "</think>", " here", " think", " ok", " end"];
+        let think_close = 1u32;
+        let tokens = vocab(&pieces, Some(think_close));
+        let build = || Ok(Constraint::closing_once(None, Arc::clone(&tokens), true));
+
+        // Case 1: loop in answer AFTER `</think>` -> `</think>` must stay refused on retry.
+        let mut allows_close_after_answer_loop = None;
+        let outcome = generate_guarded(
+            &[0],
+            200,
+            true,
+            &tokens,
+            PlacesKind::DeepSeek { reasoning_close: Some(think_close) },
+            &|| false,
+            build().unwrap(),
+            build,
+            |_prompt, _remaining, going_on, stop, on_token, constraint| {
+                let held = constraint.expect("closing_once constraint must exist");
+                if !going_on {
+                    assert!(held.allows(think_close));
+                    held.advance(3);
+                    on_token(3);
+                    held.advance(think_close);
+                    on_token(think_close);
+                    assert!(!held.allows(think_close));
+                    for _ in 0..8 {
+                        if stop() {
+                            break;
+                        }
+                        held.advance(2);
+                        on_token(2);
+                    }
+                } else {
+                    allows_close_after_answer_loop = Some(held.allows(think_close));
+                    assert!(!held.allows(2), "loop token ' here' must be banned");
+                    held.advance(4);
+                    on_token(4);
+                }
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(outcome.loops, 1);
+        assert_eq!(allows_close_after_answer_loop, Some(false), "second </think> must stay refused after rewind");
+
+        // Case 2: loop inside reasoning BEFORE `</think>` -> `</think>` must stay allowed on retry.
+        let mut allows_close_after_reasoning_loop = None;
+        let outcome2 = generate_guarded(
+            &[0],
+            200,
+            true,
+            &tokens,
+            PlacesKind::DeepSeek { reasoning_close: Some(think_close) },
+            &|| false,
+            build().unwrap(),
+            build,
+            |_prompt, _remaining, going_on, stop, on_token, constraint| {
+                let held = constraint.expect("closing_once constraint must exist");
+                if !going_on {
+                    for _ in 0..8 {
+                        if stop() {
+                            break;
+                        }
+                        held.advance(2);
+                        on_token(2);
+                    }
+                } else {
+                    allows_close_after_reasoning_loop = Some(held.allows(think_close));
+                    held.advance(think_close);
+                    on_token(think_close);
+                    held.advance(4);
+                    on_token(4);
+                }
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(outcome2.loops, 1);
+        assert_eq!(allows_close_after_reasoning_loop, Some(true), "first </think> must still be allowed after reasoning rewind");
+    }
+
+    /// With guarding disabled (`STRAYDOG_LOOP_GUARD=0`), all repeating tokens go through untouched.
+    #[test]
+    fn loop_guard_off_emits_all_tokens_untouched() {
+        let tokens = vocab(&["a", " here"], None);
+        let mut emitted = Vec::new();
+        let outcome = generate_guarded(
+            &[0],
+            100,
+            false,
+            &tokens,
+            PlacesKind::DeepSeek { reasoning_close: None },
+            &|| false,
+            None,
+            || Ok(None),
+            |_prompt, _remaining, _going_on, stop, on_token, _constraint| {
+                for _ in 0..10 {
+                    assert!(!stop());
+                    on_token(1);
+                }
+                Ok(())
+            },
+            |tok| emitted.push(tok),
+        )
+        .unwrap();
+        assert_eq!(outcome, GuardedOutcome { loops: 0, loop_dropped: 0 });
+        assert_eq!(emitted, vec![1; 10]);
+    }
+
+    /// DSML tool calls (`<｜DSML｜ calls>\n ... </｜DSML｜ calls>`) suppress loop detection even when the
+    /// opening tag is split across tokens, while inline prose quoting `<｜DSML｜ calls>` without a newline
+    /// does not disable the guard.
+    #[test]
+    fn loop_guard_ignores_repetition_inside_dsml_tool_calls_but_guards_prose() {
+        let pieces = [
+            "a",
+            "<｜DSML｜",
+            " calls>",
+            "\n",
+            " here",
+            "</｜DSML｜",
+            " calls>",
+            " done",
+            "\"<｜DSML｜ calls>\" ",
+        ];
+        let tokens = vocab(&pieces, None);
+
+        // Inside a split DSML tool call: 10 copies of " here" are NOT interrupted.
+        let mut emitted = Vec::new();
+        let outcome = generate_guarded(
+            &[0],
+            100,
+            true,
+            &tokens,
+            PlacesKind::DeepSeek { reasoning_close: None },
+            &|| false,
+            None,
+            || Ok(None),
+            |_prompt, _remaining, _going_on, stop, on_token, _constraint| {
+                for &tok in &[1u32, 2, 3] {
+                    on_token(tok);
+                }
+                for _ in 0..10 {
+                    assert!(!stop(), "repetition inside DSML tool call must not trigger loop guard");
+                    on_token(4);
+                }
+                for &tok in &[5u32, 6, 7] {
+                    on_token(tok);
+                }
+                Ok(())
+            },
+            |tok| emitted.push(tok),
+        )
+        .unwrap();
+        assert_eq!(outcome, GuardedOutcome { loops: 0, loop_dropped: 0 });
+        assert_eq!(emitted.len(), 16);
+
+        // Inline quote `"<｜DSML｜ calls>" ` (no newline after `>`): guard stays active and catches the loop.
+        let mut prose_emitted = Vec::new();
+        let outcome_prose = generate_guarded(
+            &[0],
+            100,
+            true,
+            &tokens,
+            PlacesKind::DeepSeek { reasoning_close: None },
+            &|| false,
+            None,
+            || Ok(None),
+            |_prompt, _remaining, going_on, stop, on_token, _constraint| {
+                if !going_on {
+                    on_token(8);
+                    for _ in 0..8 {
+                        if stop() {
+                            break;
+                        }
+                        on_token(4);
+                    }
+                } else {
+                    on_token(7);
+                }
+                Ok(())
+            },
+            |tok| prose_emitted.push(tok),
+        )
+        .unwrap();
+        assert_eq!(outcome_prose.loops, 1);
+        assert_eq!(prose_emitted, vec![8, 4, 7]);
+    }
+
+    /// Inkling-2-Mini segments: tool JSON calls suppress LoopGuard, thinking uses REASONING bounds (4 copies of a
+    /// 40-token block), and text uses ANSWER bounds (3 copies of a 40-token block).
+    #[test]
+    fn loop_guard_tracks_inkling_thinking_and_tool_segments() {
+        let mut pieces: Vec<String> = (0..50).map(|i| format!("k{i}")).collect();
+        pieces[1] = "<|content_thinking|>".into();
+        pieces[2] = "<|content_invoke_tool_json|>".into();
+        pieces[3] = "<|content_text|>".into();
+        pieces[4] = "<|end_message|>".into();
+        pieces[5] = " here".into();
+        let refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
+        let tokens = vocab(&refs, None);
+        let kind = PlacesKind::Inkling {
+            think_open: Some(1),
+            tool_open: Some(2),
+            text_open: Some(3),
+            end_message: Some(4),
+        };
+        let block: Vec<u32> = (10..50).collect(); // 40 tokens: 3 copies = 120 (answer loop, not reasoning loop)
+
+        // Thinking with 3 copies + tool call with 10x " here": neither triggers a loop.
+        let mut emitted = Vec::new();
+        let outcome = generate_guarded(
+            &[0],
+            300,
+            true,
+            &tokens,
+            kind,
+            &|| false,
+            None,
+            || Ok(None),
+            |_prompt, _remaining, _going_on, stop, on_token, _constraint| {
+                on_token(1); // <|content_thinking|>
+                for _ in 0..3 {
+                    for &tok in &block {
+                        assert!(!stop(), "3 copies of 40 tokens inside thinking must stay below REASONING bounds");
+                        on_token(tok);
+                    }
+                }
+                on_token(4); // <|end_message|>
+                on_token(2); // <|content_invoke_tool_json|>
+                for _ in 0..10 {
+                    assert!(!stop(), "repetition inside Inkling tool call must not trigger loop guard");
+                    on_token(5);
+                }
+                on_token(4); // <|end_message|>
+                Ok(())
+            },
+            |tok| emitted.push(tok),
+        )
+        .unwrap();
+        assert_eq!(outcome, GuardedOutcome { loops: 0, loop_dropped: 0 });
+        assert_eq!(emitted.len(), 1 + 120 + 1 + 1 + 10 + 1);
+
+        // Text segment with 3 copies of the same 40-token block DOES trigger ANSWER loop guard.
+        let outcome_text = generate_guarded(
+            &[0],
+            300,
+            true,
+            &tokens,
+            kind,
+            &|| false,
+            None,
+            || Ok(None),
+            |_prompt, _remaining, going_on, stop, on_token, _constraint| {
+                if !going_on {
+                    on_token(3); // <|content_text|>
+                    for _ in 0..3 {
+                        for &tok in &block {
+                            if stop() {
+                                break;
+                            }
+                            on_token(tok);
+                        }
+                    }
+                } else {
+                    on_token(4);
+                }
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(outcome_text.loops, 1);
+    }
+
+    /// If a reply ends naturally while holding `Seen::Repeating` tokens, every waited token is flushed to the client.
+    #[test]
+    fn loop_guard_flushes_waiting_tokens_when_reply_ends_normally() {
+        let tokens = vocab(&["a", " here"], None);
+        let mut emitted = Vec::new();
+        let outcome = generate_guarded(
+            &[0],
+            100,
+            true,
+            &tokens,
+            PlacesKind::DeepSeek { reasoning_close: None },
+            &|| false,
+            None,
+            || Ok(None),
+            |_prompt, _remaining, _going_on, _stop, on_token, _constraint| {
+                // 3 copies of " here": copies 2 and 3 are held in `waiting` (WORD_COPIES = 6), then EOS.
+                on_token(1);
+                on_token(1);
+                on_token(1);
+                Ok(())
+            },
+            |tok| emitted.push(tok),
+        )
+        .unwrap();
+        assert_eq!(outcome, GuardedOutcome { loops: 0, loop_dropped: 0 });
+        assert_eq!(emitted, vec![1, 1, 1]);
+    }
     /// The replies held are kept as written across the pictures: each text the held ids spell keeps them, each picture whose ids
     /// they are keeps its place; from where they part, texts are encoded and pictures are as given, and every picture's start
     /// follows its text.
