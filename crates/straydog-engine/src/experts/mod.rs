@@ -172,6 +172,10 @@ struct Class {
     cold_capacity: usize,
     /// Number of routed layers sharing this size class (used to size `cold_capacity`).
     layers: usize,
+    /// Total active (allowed) experts across `layers` for capacity planning (0 when unknown).
+    active_experts: usize,
+    /// Upper bound on cold (`!allowed`) experts across `layers` (`usize::MAX` when unknown).
+    max_cold_experts: usize,
     /// Those of `host_lru` whose expert a VRAM slot holds too: its eviction writes nothing back,
     /// and a host slot needed comes from here first (the tier then still holds what it alone holds).
     copies: BTreeSet<(u64, usize)>,
@@ -181,13 +185,34 @@ struct Class {
     spare_at: u64,
 }
 
-/// Cap on cold (`!allowed`) experts cached in a class's host tier: up to 16 per layer
-/// (640 experts ≈ 6.5 GiB across 40 layers of UD-IQ2_XXS), bounded to 1/8 of `host_capacity`.
-pub(super) fn cold_capacity(host_capacity: usize, layers: usize) -> usize {
-    if host_capacity == 0 {
+/// Adaptive cap on cold (`!allowed`) experts cached inside a class's existing host tier
+/// (zero extra RAM allocation):
+/// - Tight RAM (`vram_slots + host_capacity <= active_experts`): modest baseline
+///   `min(16/layer, host_capacity / 8)` (reclaimed before hot `host_lru` whenever hot needs room).
+/// - Surplus RAM (`vram_slots + host_capacity > active_experts`): expands into half of the pure
+///   surplus beyond all active hot experts (preserving the other half for hot VRAM copies), capped
+///   at `host_capacity / 4` and at `max_cold_experts`.
+/// - Returns 0 when `host_capacity == 0` or `max_cold_experts == 0` (e.g. `--expert-keep` off).
+pub(super) fn cold_capacity(
+    host_capacity: usize,
+    vram_slots: usize,
+    layers: usize,
+    active_experts: usize,
+    max_cold_experts: usize,
+) -> usize {
+    if host_capacity == 0 || max_cold_experts == 0 {
         return 0;
     }
-    layers.saturating_mul(16).min(host_capacity / 8)
+    let base_cap = layers.saturating_mul(16).min(host_capacity / 8);
+    let surplus = if active_experts > 0 {
+        vram_slots.saturating_add(host_capacity).saturating_sub(active_experts)
+    } else {
+        0
+    };
+    base_cap
+        .max(surplus / 2)
+        .min(host_capacity / 4)
+        .min(max_cold_experts)
 }
 
 /// How deep from the cold end of a class's LRU order a newly filled expert goes in, in thousandths of the class's slots (0: as just
@@ -450,11 +475,21 @@ impl DeviceExperts {
                 taken_back: false,
             }));
             let class_layers = shares[index] as usize;
-            let cold_cap = cold_capacity(host_capacity, class_layers);
+            let (active_experts, max_cold_experts) = if layout.experts > 0 {
+                let active_per_layer = layout.capacity_experts();
+                (
+                    class_layers.saturating_mul(active_per_layer),
+                    class_layers.saturating_mul(layout.experts.saturating_sub(active_per_layer)),
+                )
+            } else {
+                (0, usize::MAX)
+            };
+            let cold_cap = cold_capacity(host_capacity, count, class_layers, active_experts, max_cold_experts);
             classes.push(Class {
                 vram_bytes, host_bytes, vram: gpu.buffer(vram_bytes * count as u64)?, first, count, lent_active: 0, free: (first..first + count).collect(),
                 lru: BTreeSet::new(), reserve, host_capacity, per_arena, arenas: Vec::new(), pinner: Some(pinner), hosts: 0,
-                host_free: VecDeque::new(), host_lru: BTreeSet::new(), cold_lru: BTreeSet::new(), cold_capacity: cold_cap, layers: class_layers,
+                host_free: VecDeque::new(), host_lru: BTreeSet::new(), cold_lru: BTreeSet::new(), cold_capacity: cold_cap,
+                layers: class_layers, active_experts, max_cold_experts,
                 copies: BTreeSet::new(), spare: Vec::new(), spare_at: 0,
             });
         }
@@ -486,6 +521,49 @@ impl DeviceExperts {
     pub fn set_allowed(&mut self, allowed: Arc<dyn Fn(usize, usize) -> bool + Send + Sync>, strict: bool) {
         self.allowed = Some(allowed);
         self.strict_allowed = strict;
+    }
+
+    /// Current total cold-cache slot cap across all size classes.
+    pub fn cold_capacity(&self) -> usize {
+        self.classes.iter().map(|class| class.cold_capacity).sum()
+    }
+
+    /// Recompute `class_idx`'s adaptive `cold_capacity` for the given `vram_slots` and immediately
+    /// release any excess `cold_lru` entries onto `host_free` (preserving in-flight GPU busy marks).
+    pub(super) fn update_cold_capacity_with_vram(&mut self, class_idx: usize, vram_slots: usize) {
+        let class = &mut self.classes[class_idx];
+        class.cold_capacity = cold_capacity(
+            class.host_capacity,
+            vram_slots,
+            class.layers,
+            class.active_experts,
+            class.max_cold_experts,
+        );
+        self.trim_cold_lru(class_idx);
+    }
+
+    pub(super) fn refresh_cold_capacity(&mut self, class_idx: usize) {
+        let vram_slots = self.classes[class_idx].count + self.classes[class_idx].lent_active;
+        self.update_cold_capacity_with_vram(class_idx, vram_slots);
+    }
+
+    pub(super) fn refresh_all_cold_capacities(&mut self) {
+        for class_idx in 0..self.classes.len() {
+            self.refresh_cold_capacity(class_idx);
+        }
+    }
+
+    pub(super) fn trim_cold_lru(&mut self, class_idx: usize) {
+        let cap = self.classes[class_idx].cold_capacity;
+        while self.classes[class_idx].cold_lru.len() > cap {
+            let Some(&oldest) = self.classes[class_idx].cold_lru.iter().next() else { break };
+            self.classes[class_idx].cold_lru.remove(&oldest);
+            let old_host = oldest.1;
+            if let Some(old_key) = self.host[old_host].key.take() {
+                self.host_map.remove(&old_key);
+                self.classes[class_idx].host_free.push_back(old_host);
+            }
+        }
     }
 
     #[inline]
@@ -1130,6 +1208,7 @@ impl DeviceExperts {
             taken[class] += 1;
             at = start + bytes;
         }
+        self.refresh_all_cold_capacities();
         Ok((number, self.lent.len() - made))
     }
 
@@ -1143,6 +1222,21 @@ impl DeviceExperts {
 
     /// [`reclaim`](Self::reclaim) of the lent region `region` (none lent yet: nothing).
     pub fn reclaim_region(&mut self, gpu: &mut Backend, region: usize, bytes: u64) -> Result<()> {
+        // Shrink cold_lru ahead of evicting reclaimed VRAM slots so hot write-backs can immediately
+        // reuse the freed cold slots without dropping hot residents.
+        let mut reclaiming = vec![0usize; self.classes.len()];
+        for &LentSlot { slot, region: lent_region, offset, out } in &self.lent {
+            if !out && lent_region == region && offset < bytes {
+                reclaiming[self.slots[slot].class] += 1;
+            }
+        }
+        for (class_idx, &count) in reclaiming.iter().enumerate() {
+            if count > 0 {
+                let target_vram = self.classes[class_idx].count
+                    + self.classes[class_idx].lent_active.saturating_sub(count);
+                self.update_cold_capacity_with_vram(class_idx, target_vram);
+            }
+        }
         let mut waits = Vec::new();
         let mut taken = Vec::new();
         for index in 0..self.lent.len() {
@@ -1181,6 +1275,7 @@ impl DeviceExperts {
         for mark in waits {
             gpu.wait_mark(Stream::Compute, mark)?;
         }
+        self.refresh_all_cold_capacities();
         Ok(())
     }
 
@@ -1202,6 +1297,7 @@ impl DeviceExperts {
             entry.guards[0] = Some(after);
             self.classes[entry.class].free.push_back(lent.slot);
         }
+        self.refresh_all_cold_capacities();
     }
 
     /// The lent slots the store has (not taken back), and all of them.
@@ -1245,5 +1341,32 @@ impl Drop for DeviceExperts {
                 let _ = unsafe { transfer::unpin_host(arena.as_mut_slice().as_mut_ptr()) };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod cold_capacity_tests {
+    use super::cold_capacity;
+
+    #[test]
+    fn adaptive_cold_capacity_scales_across_ram_and_vram_tiers() {
+        // No host tier or no left-out experts (--expert-keep off): always 0.
+        assert_eq!(cold_capacity(0, 120, 1, 320, 64), 0);
+        assert_eq!(cold_capacity(262, 121, 1, 384, 0), 0);
+
+        // Tight 64 GiB RAM (100 host/layer + 121 VRAM/layer < 320 active): surplus = 0 -> min(16, 100/8) = 12/layer.
+        assert_eq!(cold_capacity(4000, 4855, 40, 40 * 320, 40 * 64), 500);
+        // 16 GiB VRAM + 64 GiB RAM (UD-IQ1_M: 122 host/layer + 20 VRAM/layer < 320): surplus = 0 -> 15/layer.
+        assert_eq!(cold_capacity(4900, 800, 40, 40 * 320, 40 * 64), 612);
+
+        // 128 GiB RAM + 2x30 GiB VRAM during decode (lent slots active): surplus = 4855 + 10487 - 12800 = 2542 -> 1271 (~31.8/layer).
+        assert_eq!(cold_capacity(10487, 4855, 40, 40 * 320, 40 * 64), 1271);
+        // Same 128 GiB machine during streaming prefill (lent slots reclaimed -> 1887 VRAM): surplus = 0 -> shrinks to 16/layer (640).
+        assert_eq!(cold_capacity(10487, 1887, 40, 40 * 320, 40 * 64), 640);
+
+        // 256 GiB RAM (host capped at 12800 + 4855 VRAM): surplus = 4855 -> 2427 (~60.7/layer), bounded by max_cold (2560) and host/4 (3200).
+        assert_eq!(cold_capacity(12800, 4855, 40, 40 * 320, 40 * 64), 2427);
+        // Keep 352 (only 32 cold experts/layer = 1280 total): never exceeds max_cold_experts.
+        assert_eq!(cold_capacity(14080, 4855, 40, 40 * 352, 40 * 32), 1280);
     }
 }

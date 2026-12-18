@@ -115,11 +115,11 @@ impl DeviceExperts {
             let mut arena = class_entry.arenas.pop().expect("an arena past the class's first");
             class_entry.hosts = class_entry.hosts.min(last * class_entry.per_arena);
             class_entry.host_capacity = class_entry.host_capacity.min(last * class_entry.per_arena);
-            class_entry.cold_capacity = cold_capacity(class_entry.host_capacity, class_entry.layers);
             // SAFETY: pinned before use; the settle saw every read into it land and every copy from it finish, and no slot points into it.
             let _ = unsafe { transfer::unpin_host(arena.as_mut_slice().as_mut_ptr()) };
             freed += arena.capacity() as u64;
             drop(arena);
+            self.refresh_cold_capacity(class);
         }
         Ok(freed)
     }

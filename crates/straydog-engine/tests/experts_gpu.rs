@@ -1260,3 +1260,79 @@ fn cold_experts_during_streaming_prefill_do_not_drop_hot_tier() {
     drop(store);
     std::fs::remove_file(path).unwrap();
 }
+
+/// Adaptive `cold_capacity` expands into surplus host slots when VRAM is lent for decode,
+/// shrinks immediately and trims `cold_lru` when lent VRAM is reclaimed (so evicted hot experts
+/// reuse those host slots with zero hot drops), and expands again on `restore`.
+#[test]
+fn adaptive_cold_capacity_expands_on_lend_and_shrinks_on_reclaim() {
+    let layers = roles();
+    // Single-layer expert budget check: 40 total experts, 24 active, 16 cold; 16 base VRAM + 24 host = 40.
+    let single = vec![layers[0].clone()];
+    let end = single[0].as_ref().unwrap().iter().map(|role| role.base + role.stride * EXPERTS as u64).max().unwrap();
+    let path = std::env::temp_dir().join(format!("straydog-experts-adaptive-{}", std::process::id()));
+    {
+        let mut file = File::create(&path).unwrap();
+        let bytes: Vec<u8> = (0..end + 333).map(byte).collect();
+        file.write_all(&bytes).unwrap();
+    }
+    let file = File::open(&path).unwrap();
+    let layout = Arc::new(
+        Layout::new(&[file], single.clone(), None).unwrap()
+            .with_experts(EXPERTS)
+            .with_active_experts(24),
+    );
+    let slot_bytes = (STRIDES.iter().sum::<u64>() + 4 * 4096).next_multiple_of(4096);
+    let host_budget = 24 * slot_bytes;
+    let mut gpu = Backend::new(0, 1 << 30).unwrap();
+    let mut store = DeviceExperts::new(&mut gpu, layout, Arc::new(Reader::new(4)), 16, host_budget).unwrap();
+    store.set_allowed(Arc::new(|_layer, expert| expert < 24), false);
+
+    // Base: 16 VRAM + 24 host = 40, active = 24 -> surplus = 16 -> min(max(3, 8), 24/4=6) = 6 (wait: host_plan may round).
+    let base_cap = store.cold_capacity();
+    assert!(base_cap > 0, "base adaptive cold_capacity must be positive, got {base_cap}");
+
+    // Start from tight base (16 VRAM + 8 host = 24 == active -> surplus 0), then lend 16 VRAM slots!
+    store.settle(&mut gpu).unwrap();
+    drop(store);
+    let file = File::open(&path).unwrap();
+    let layout = Arc::new(
+        Layout::new(&[file], single.clone(), None).unwrap()
+            .with_experts(EXPERTS)
+            .with_active_experts(32),
+    );
+    let host_budget = 24 * slot_bytes;
+    let mut store = DeviceExperts::new(&mut gpu, layout, Arc::new(Reader::new(4)), 16, host_budget).unwrap();
+    store.set_allowed(Arc::new(|_layer, expert| expert < 32), false);
+    // 16 VRAM + 24 host = 40 vs 32 active -> surplus = 8 -> surplus/2 = 4 (vs base_cap = 3).
+    // Now lend 16 more VRAM slots -> 32 VRAM + 24 host = 56 vs 32 active -> surplus = 24 -> min(12, host/4=6) = 6!
+    let before_lend = store.cold_capacity();
+    let region_bytes = 16 * (STRIDES.iter().sum::<u64>().next_multiple_of(256));
+    let region = gpu.buffer(region_bytes).unwrap();
+    let lent = store.lend(region).unwrap();
+    assert!(lent > 0);
+    let after_lend = store.cold_capacity();
+    assert!(after_lend > before_lend, "lending VRAM must expand cold_capacity ({before_lend} -> {after_lend})");
+
+    // Fill cold_lru up to after_lend by recalling cold experts 32..40.
+    let layer0 = single[0].as_ref().unwrap();
+    for cold in 32..40usize {
+        let slots = store.acquire(&mut gpu, 0, &[cold]).unwrap();
+        check_slots(&mut gpu, layer0, &[cold], &slots, &format!("lend cold {cold}"));
+        store.release(&mut gpu).unwrap();
+    }
+    // Reclaim all lent VRAM slots: cold_capacity must shrink back to before_lend and trim cold_lru immediately.
+    store.reclaim(&mut gpu, region_bytes).unwrap();
+    assert_eq!(store.cold_capacity(), before_lend, "reclaim must shrink cold_capacity back to {before_lend}");
+    let cold_cached = (32..40usize).filter(|&e| store.in_host(0, e)).count();
+    assert!(cold_cached <= before_lend, "reclaim must trim cold_lru to <= {before_lend}, got {cold_cached}");
+
+    // Restoring lent VRAM expands cold_capacity back to after_lend.
+    let mark = gpu.mark(straydog_engine::transfer::Stream::Compute).unwrap();
+    store.restore(mark);
+    assert_eq!(store.cold_capacity(), after_lend, "restore must re-expand cold_capacity to {after_lend}");
+
+    store.settle(&mut gpu).unwrap();
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}

@@ -334,15 +334,7 @@ impl DeviceExperts {
                 entry.waiter = None;
                 entry.used = self.clock;
                 self.classes[class_idx].cold_lru.insert((entry.used, host));
-                while self.classes[class_idx].cold_lru.len() > cap {
-                    let Some(&oldest) = self.classes[class_idx].cold_lru.iter().next() else { break };
-                    self.classes[class_idx].cold_lru.remove(&oldest);
-                    let old_host = oldest.1;
-                    if let Some(old_key) = self.host[old_host].key.take() {
-                        self.host_map.remove(&old_key);
-                        self.classes[class_idx].host_free.push_back(old_host);
-                    }
-                }
+                self.trim_cold_lru(class_idx);
                 return;
             }
         }
