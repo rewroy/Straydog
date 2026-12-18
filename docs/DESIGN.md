@@ -613,11 +613,14 @@ token) and past a forced call's opening (§6.3).
     distribution without the refused tokens. A point proposal it refuses is not verified at all.
   - Qwen3.8's head otherwise gives a verification's rows as an argmax or a top k picked on the GPU, which cannot be masked:
     a request that suppresses reads the rows' whole logits instead. No `suppress`, nothing changes.
-- **Single-close `</think>`** (`constraint.rs`, `worker_on_demand.rs`). Once a reply's reasoning closes (or from the start
-  when `thinking` is false), `Constraint::closing_once` masks the template's `</think>` added token while keeping DSpark
-  and lookup drafts active (`takes_drafts` stays true). Without it, pruned DeepSeek-V4.1-Flash-1214 runs (`--expert-keep`)
-  could emit a second `</think>` at answer end instead of EOS (teacher-forced `P(</think>)` 0.15–0.58 vs. 0.001–0.007 with
-  all 384 experts); because the worker strips `</think>` from deltas, the model restarted its answer from token 0.
+- **A second `</think>` ends the reply** (`constraint.rs`, `worker_on_demand.rs`). A reply that does not reason refuses
+  the template's `</think>` added token (`Constraint::closing_once`). In a reply that reasons, a second `</think>` written
+  after the answer's first word, outside a tool call, ends the reply unsent, as an end of sentence would; before that word
+  (line breaks before a tool call's opening are none) or inside a call it is let go and the reply goes on. DeepSeek-V4.1-Flash-1214
+  with experts left out (`--expert-keep`) put it where an answer should end (teacher forced `P(</think>)` 0.15–0.58 against
+  0.001–0.007 with all 384 experts; the end of sentence and it together 0.81–0.98). The worker strips `</think>` from deltas,
+  so the model restarted its answer from token 0 when it went unseen, and when it was refused the model, still believing it
+  reasoned, restated its answer until `max_tokens` (5 of 11 replies at keep 320); ending there, 11 of 11 ended.
 - **Loop guard** (`loop_guard.rs`, `worker.rs`, `worker_on_demand.rs`). Watches reply tokens for back-to-back repeating
   blocks (answer: 4 copies under 32 tokens or 3 longer, at least 64 tokens, or 6 identical Latin word tokens; reasoning:
   5 / 4 copies, at least 128 tokens) and holds candidate copies back so they never reach the client. When a loop triggers,

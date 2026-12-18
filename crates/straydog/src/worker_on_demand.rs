@@ -1018,8 +1018,11 @@ fn generate_guarded(
     loop {
         let stop = || cancelled() || looped.load(Ordering::SeqCst) || closed_again.load(Ordering::SeqCst);
         let mut places = ReplyPlaces::from_reply(places_kind, &reply, token_bytes);
-        // (the answer's tokens so far: those after the reply's first `close_ends`)
-        let mut answered = close_ends.and_then(|close| reply.iter().position(|&token| token == close)).map_or(0, |at| reply.len() - at - 1);
+        // (the answer's tokens so far that are not whitespace alone: those after the reply's first `close_ends`; the line breaks
+        //  before a tool call's opening are none)
+        let worded = |token: u32| !token_bytes.bytes_of(token).iter().all(u8::is_ascii_whitespace);
+        let mut answered = close_ends.and_then(|close| reply.iter().position(|&token| token == close))
+            .map_or(0, |at| reply[at + 1..].iter().filter(|&&token| worded(token)).count());
         let mut found: Option<(usize, usize)> = None;
         let attempt = generate_attempt(
             &prompt,
@@ -1032,14 +1035,15 @@ fn generate_guarded(
                     return;
                 }
                 if close_ends == Some(token) && !places.reasoning {
-                    // (it ends an answer the reply has written, outside a tool call; before the answer's first token, or inside
-                    //  a call, it is let go unsent and the reply goes on, as the worker would drop it from the text anyway)
+                    // (it ends an answer the reply has written, outside a tool call; before the answer's first word (line breaks
+                    //  before a tool call's opening are none), or inside a call, it is let go unsent and the reply goes on, as the
+                    //  worker would drop it from the text anyway)
                     if answered > 0 && !places.in_tool {
                         closed_again.store(true, Ordering::SeqCst);
                     }
                     return;
                 }
-                if !places.reasoning {
+                if !places.reasoning && worded(token) {
                     answered += 1;
                 }
                 reply.push(token);
@@ -1637,6 +1641,17 @@ mod tests {
                                        }, |token| early.push(token)).unwrap();
         assert!(outcome.closed_again);
         assert_eq!(early, vec![2, 1, 3], "an empty answer does not end at once");
+        // (nor one of line breaks alone, as before a tool call's opening)
+        let pieces = ["<e>", "</think>", " plan", "\n\n", "<call>"];
+        let tokens = vocab(&pieces, Some(1));
+        let mut lines = Vec::new();
+        let outcome = generate_guarded(&[0], 100, true, &tokens, PlacesKind::DeepSeek { reasoning_close: Some(1) }, Some(1), &|| false, None,
+                                       || Ok(None), |_p, _r, _g, stop, on_token, _c| {
+                                           for token in [2u32, 1, 3, 1, 4] { on_token(token); if stop() { break; } }
+                                           Ok(())
+                                       }, |token| lines.push(token)).unwrap();
+        assert!(!outcome.closed_again);
+        assert_eq!(lines, vec![2, 1, 3, 4], "a second close after line breaks alone is let go and the call follows");
         assert_eq!(stopped_after, Some(4), "generation stops at the second close");
         // (without `close_ends`, as for a reply that does not reason, nothing ends there)
         let mut all = Vec::new();
