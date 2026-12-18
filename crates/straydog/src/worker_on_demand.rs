@@ -621,7 +621,11 @@ impl<E: Engines> Loaded<E> {
         let cancelled = || cancel.load(Ordering::SeqCst);
         let constraint = Constraint::from_request(body.get("constraint").unwrap_or(&Py::Null), text.token_bytes(),
                                                   self.model.end_tokens(), thinking).map_err(refused)?;
-        let mut constraint = Constraint::suppressing(constraint, body.get("suppress").unwrap_or(&Py::Null), text.token_bytes()).map_err(refused)?;
+        let constraint = Constraint::suppressing(constraint, body.get("suppress").unwrap_or(&Py::Null), text.token_bytes()).map_err(refused)?;
+        // (the template's `</think>` refused where the reply no longer reasons: written after an answer it was dropped from the text
+        //  and the answer came again from its first token, 21,676 characters of it, DeepSeek-V4.1 with --expert-keep 320. Here
+        //  alone: Qwen's own loop (crate::worker) keeps its pipelined and chained passes for requests with no constraint)
+        let mut constraint = Constraint::closing_once(constraint, text.token_bytes(), thinking);
         // A reply that reasons ends it with the template's `</think>`, its one added token: the deltas
         // go without it and a reasoning_end event marks the place. The same text otherwise written (the
         // reasoning quoting a tag) stays the reasoning's.

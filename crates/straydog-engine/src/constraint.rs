@@ -920,12 +920,16 @@ pub struct Constraint {
     /// (token, tokens left): a token refused for the reply's next few tokens, as a reply that looped goes on
     /// (crates/straydog/src/loop_guard.rs): the token its copies began with.
     bans: Vec<(u32, u32)>,
+    /// The template's `</think>` token and whether the reply still reasons: once it does not, the token is refused
+    /// ([`Constraint::closing_once`]).
+    close_after: Option<(u32, bool)>,
 }
 
 impl Constraint {
     /// `thinking`: the reply starts as reasoning, held to nothing but going on until `</think>`.
     pub fn new(tokens: Arc<TokenBytes>, end: &[u32], thinking: bool, alternatives: Vec<Alternative>) -> Constraint {
-        Constraint { tokens, end: end.to_vec(), thinking: thinking.then(Vec::new), alternatives, suppression: None, bans: Vec::new() }
+        Constraint { tokens, end: end.to_vec(), thinking: thinking.then(Vec::new), alternatives, suppression: None, bans: Vec::new(),
+                     close_after: None }
     }
 
     /// Whether the reply, as it stands, takes drafts ([`Constraint::allowed_prefix`], [`Constraint::mask_rows`]): held by a
@@ -984,11 +988,13 @@ impl Constraint {
 
     /// A reply held to nothing but `token` refused for its next `tokens` tokens.
     pub fn banning(vocabulary: Arc<TokenBytes>, token: u32, tokens: u32) -> Constraint {
-        Constraint { tokens: vocabulary, end: Vec::new(), thinking: None, alternatives: Vec::new(), suppression: None, bans: vec![(token, tokens)] }
+        Constraint { tokens: vocabulary, end: Vec::new(), thinking: None, alternatives: Vec::new(), suppression: None, bans: vec![(token, tokens)],
+                     close_after: None }
     }
 
     fn banned(&self, token: u32) -> bool {
         self.bans.iter().any(|&(banned, left)| banned == token && left > 0)
+            || matches!(self.close_after, Some((close, false)) if close == token)
     }
 
     /// Take `token` (one [`Constraint::allows`] accepted).
@@ -999,6 +1005,11 @@ impl Constraint {
         self.bans.retain(|&(_, left)| left > 0);
         if let Some(suppression) = &mut self.suppression {
             suppression.advance(token);
+        }
+        if let Some((close, true)) = self.close_after {
+            if token == close {
+                self.close_after = Some((close, false));
+            }
         }
         if self.alternatives.is_empty() {
             return;
@@ -1038,7 +1049,7 @@ impl Constraint {
     /// probability 0 under its row, so the rule rejects it; the token is drawn from the row without it. The row after a draft
     /// with which the reply stops taking drafts, the last ([`Constraint::allowed_prefix`]), is left to [`Constraint::settle`].
     pub fn mask_rows(&self, rows: &mut [f32], vocabulary: usize, drafts: &[u32]) {
-        if self.suppression.is_none() && self.alternatives.is_empty() && self.bans.is_empty() {
+        if self.suppression.is_none() && self.alternatives.is_empty() && self.bans.is_empty() && self.close_after.is_none() {
             return;
         }
         let mut held = self.clone();
@@ -1048,6 +1059,11 @@ impl Constraint {
             }
             for &(token, _) in &held.bans {
                 if let Some(logit) = row.get_mut(token as usize) {
+                    *logit = f32::NEG_INFINITY;
+                }
+            }
+            if let Some((close, false)) = held.close_after {
+                if let Some(logit) = row.get_mut(close as usize) {
                     *logit = f32::NEG_INFINITY;
                 }
             }
@@ -1215,6 +1231,20 @@ impl Constraint {
         Ok(Some(Constraint::new(tokens, end, thinking, alternatives)))
     }
 
+    /// `constraint` (if any), refusing the template's `</think>` token where the reply does not reason: from the start
+    /// (`thinking` false), or once it has closed the reasoning. There the token is no reply's text (the worker drops it from
+    /// the deltas), and a model that writes it there writes its answer again: DeepSeek-V4.1-Flash-1214 with --expert-keep put
+    /// the token in place of the end of sentence at an answer's end (teacher forced on two Dogmind replies, P 0.15 and 0.52
+    /// against 0.001 and 0.007 with every expert; 2026-12-18), and the reply went on with its answer from its first token, over
+    /// and over, to 21,676 characters. None when the vocabulary has no such token.
+    pub fn closing_once(constraint: Option<Constraint>, tokens: Arc<TokenBytes>, thinking: bool) -> Option<Constraint> {
+        let Some(close) = tokens.think_close else { return constraint };
+        let mut held = constraint.unwrap_or_else(|| Constraint { tokens, end: Vec::new(), thinking: None, alternatives: Vec::new(),
+                                                                  suppression: None, bans: Vec::new(), close_after: None });
+        held.close_after = Some((close, thinking));
+        Some(held)
+    }
+
     /// `constraint` (if any) and what a worker request's `suppress` asks for: [`NOT_CP932_HAN`]; null asks nothing.
     pub fn suppressing(constraint: Option<Constraint>, spec: &Value, tokens: Arc<TokenBytes>) -> Result<Option<Constraint>, String> {
         match spec {
@@ -1224,7 +1254,8 @@ impl Constraint {
                 let suppression = Some(Suppression::new(Arc::clone(&tokens)));
                 Ok(Some(match constraint {
                     Some(constraint) => Constraint { suppression, ..constraint },
-                    None => Constraint { tokens, end: Vec::new(), thinking: None, alternatives: Vec::new(), suppression, bans: Vec::new() },
+                    None => Constraint { tokens, end: Vec::new(), thinking: None, alternatives: Vec::new(), suppression, bans: Vec::new(),
+                                         close_after: None },
                 }))
             }
             _ => Err(format!("a Straydog suppress must be {NOT_CP932_HAN}")),
@@ -1352,6 +1383,41 @@ mod tests {
         constraint.advance(1);
         // the answer is held to JSON
         assert!(!constraint.allows(5) && constraint.allows(4));
+    }
+
+    /// Where a reply no longer reasons, the template's `</think>` token is refused ([`Constraint::closing_once`]): once a reasoning
+    /// has closed (its verification rows too, from the row after the draft that closes it), and from the start in a reply that
+    /// does not reason; the request's own constraint holds beside it, and a vocabulary with no such token holds nothing.
+    #[test]
+    fn a_think_close_after_the_reasoning_is_refused() {
+        // 0 end, 1 "</think>", 2 "a", 3 "b"
+        let pieces = ["<|end|>", "</think>", "a", "b"];
+        let bytes = || pieces.iter().map(|piece| piece.as_bytes().to_vec()).collect::<Vec<_>>();
+        let tokens = Arc::new(TokenBytes::new(bytes(), vec![false; pieces.len()]).with_think_close(Some(1)));
+        let masked = |held: &Constraint, drafts: &[u32]| {
+            let mut rows = vec![0.0f32; pieces.len() * (drafts.len() + 1)];
+            held.mask_rows(&mut rows, pieces.len(), drafts);
+            rows.chunks_exact(pieces.len()).map(|row| (0..pieces.len()).filter(|&token| row[token] == f32::NEG_INFINITY).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        };
+        let mut held = Constraint::closing_once(None, Arc::clone(&tokens), true).unwrap();
+        assert!(held.takes_drafts());
+        assert!((0..4).all(|token| held.allows(token)), "a reasoning may close, end or go on");
+        assert_eq!(held.allowed_prefix(&[2, 1, 3, 1, 2]), 3, "the second close is the first draft refused");
+        assert_eq!(masked(&held, &[2, 1, 3]), vec![vec![], vec![], vec![1], vec![1]]);
+        held.advance(2);
+        held.advance(1);
+        assert!(!held.allows(1) && held.allows(0) && held.allows(2) && held.allows(3));
+        let chat = Constraint::closing_once(None, Arc::clone(&tokens), false).unwrap();
+        assert!(!chat.allows(1) && chat.allows(0) && chat.allows(2));
+        assert_eq!(masked(&chat, &[2]), vec![vec![1], vec![1]]);
+        // (beside a request's own constraint: its forced call's opening still holds)
+        let call = Constraint::new(Arc::clone(&tokens), &[0], true, vec![Alternative::prefix("ab", 0)]);
+        let mut held = Constraint::closing_once(Some(call), Arc::clone(&tokens), true).unwrap();
+        held.advance(1);
+        assert!(!held.allows(1) && !held.allows(3) && held.allows(2));
+        // (no `</think>` token: nothing to hold)
+        assert!(Constraint::closing_once(None, Arc::new(TokenBytes::new(bytes(), vec![false; pieces.len()])), true).is_none());
     }
 
     /// A reply takes drafts while it reasons to the `</think>` token and once a forced call's opening is written, not in the
