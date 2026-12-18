@@ -616,7 +616,7 @@ token) and past a forced call's opening (§6.3).
 - **Single-close `</think>`** (`constraint.rs`, `worker_on_demand.rs`). Once a reply's reasoning closes (or from the start
   when `thinking` is false), `Constraint::closing_once` masks the template's `</think>` added token while keeping DSpark
   and lookup drafts active (`takes_drafts` stays true). Without it, pruned DeepSeek-V4.1-Flash-1214 runs (`--expert-keep`)
-  could emit a second `</think>` at answer end instead of EOS (teacher-forced `P(</think>)` 0.15–0.52 vs. 0.001–0.007 with
+  could emit a second `</think>` at answer end instead of EOS (teacher-forced `P(</think>)` 0.15–0.58 vs. 0.001–0.007 with
   all 384 experts); because the worker strips `</think>` from deltas, the model restarted its answer from token 0.
 - **Loop guard** (`loop_guard.rs`, `worker.rs`, `worker_on_demand.rs`). Watches reply tokens for back-to-back repeating
   blocks (answer: 4 copies under 32 tokens or 3 longer, at least 64 tokens, or 6 identical Latin word tokens; reasoning:
