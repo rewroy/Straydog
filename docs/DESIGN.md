@@ -899,26 +899,22 @@ per device with their prefill batch of 16384 (the arena for a pass's rows is len
 and a 102.2 GiB host tier (12,629 experts' worth, of 15,360).
 
 **Dynamic routed-expert masking (`--expert-keep`, DeepSeek-V4.1-Flash-1214).** Opt-in (`256..=384`,
-default off / `all`). Rather than redistributing pruned GGUFs, Straydog masks the `384 - N`
-least-used routed experts per layer at runtime, ranked by the server's own use:
-- **The server's own ranking.** The warm-up state keeps `full_counts` beside `counts`: the same aged
-  pass counts, added to only by runs that route over every expert (a run with experts left out never
-  uses them). With `--expert-keep N`, once there are `5,000,000` counted uses, the server ranks each
-  layer by them (ties in the built-in order), keeps the ranking beside the state (`<state>.keep.json`,
-  written whole; a later start leaves out the same experts, delete it to rank again), and passes the
-  worker the experts left out in `STRAYDOG_EXPERT_KEEP_MASKED` (three hex digits each, 7,680 characters
-  at 320: a whole ranking is past what one Windows variable holds). Until then it runs every expert,
-  counts, and logs so. The table's id is a hash of the experts left out, and a prefix's and a kept
-  conversation's key take the table the worker reports. The embedded 40 × 384 ranking
-  (`arch/deepseek41/ranking_1214.rs`, table ID `40a903ea`, counted on other text) is only the tie order:
-  on Japanese agent sessions it left out experts their replies use, and at 320 a file the agent wrote
-  drew a near-flat distribution where every expert writes a number (teacher forced: `'旬' 0.016`,
-  `'般若' 0.014` against `'8' 0.572 / '9' 0.329`; ranked by another session's counts, `'8' 0.480 /
-  '9' 0.367` again).
+default off / `all`). Rather than redistributing pruned GGUFs, Straydog leaves the `384 - N`
+lowest-ranked routed experts per layer out of residency at runtime and lowers their router bias, from
+the first start:
+- **Ranking.** The embedded 40 × 384 ranking (`arch/deepseek41/ranking_1214.rs`, table ID
+  `40a903ea`, counted on other text). Excluded outright, it left out experts Japanese agent replies use:
+  at 320 a file the agent wrote drew a near-flat distribution where every expert writes a number
+  (teacher forced: `'旬' 0.016`, `'般若' 0.014` against `'8' 0.572 / '9' 0.329`). Under the penalty
+  (below) a reply still takes such an expert where it wants it, so the ranking mostly decides how often
+  one is read from the drive. A ranking counted by the server itself while it ran every expert, applied
+  at the next start once 5,000,000 uses were counted (2026-12-18), did no better under the penalty
+  (same endings, same clean code, same decode and drive reads per token) while it made `--expert-keep`
+  wait for a run with every expert and a restart; it was removed.
 - **Fail-closed model guard.** Before masking, the engine hashes all 40 layers' raw F32
   `blk.{l}.exp_probs_b.bias` tensors and verifies the SHA-256 against the pinned 1214 fingerprint,
   rejecting non-1214 models or mismatched checkpoints.
-- **Masking and residency.** Left-out entries are lowered by 0.6 (`STRAYDOG_EXPERT_KEEP_PENALTY`;
+- **Masking and residency.** Left-out entries are lowered by 0.5 (`STRAYDOG_EXPERT_KEEP_PENALTY`;
   `hard` sets `-1e30f32`) in both text (`exp_probs_b.bias`) and vision (`exp_probs_b_vl.bias`) router
   bias uploads. The GPU router computes `scores + bias` in F32 with SqrtSoftplus gating and top-6
   selection, the weights from the unbiased scores, so a left-out expert is taken only where its score
@@ -926,9 +922,10 @@ least-used routed experts per layer at runtime, ranked by the server's own use:
   a bounded cold pool inside the host tier (`cold_lru`, at most 16 a layer), never written back over the
   kept experts nor listed in the warm-up state. Physical expert IDs (`0..384`) stay untouched; `active_experts = N` scopes VRAM/host
   residency planning, warm-fill ordering, next-layer prefetching, and runtime slot assertions
-  (`pruned_accesses == 0`). When unset, router biases use the unchanged zero-copy path and prefix/
-  kept-conversation cache keys remain byte-for-byte identical; when set, `expert-keep N@40a903ea` is
-  appended to cache keys so masked and unmasked states never mix.
+  (`pruned_accesses == 0` when excluded outright). When unset, router biases use the unchanged
+  zero-copy path and prefix/kept-conversation cache keys remain byte-for-byte identical; when set, the
+  table the worker reports (`expert-keep 320@40a903ea-p0.5`) is appended to cache keys so states made
+  under different masks or penalties never mix.
 - **Measurements (two R9700 32 GiB GPUs + 128 GiB host RAM, single NVMe SSD, DSpark enabled).**
   On `UD-IQ2_XXS`, `--expert-keep 320` keeps teacher-forced KL(384 ‖ 320) mean at `0.0931`
   (top-1 agreement `84.85%`, PPL `47.53 → 47.69`, `+0.3%`) while preserving speculative bit-exactness
@@ -947,15 +944,24 @@ least-used routed experts per layer at runtime, ranked by the server's own use:
   second `</think>`: `P(</think>)` `0.15`–`0.58` at 320–368 (16 experts a layer are enough), against
   `0.001`–`0.007` with every expert, whichever ranking, whether or not BOS's own experts are kept, and
   whether layers 0–7 are kept whole with the rest at 304 (each 8-layer band alone was harmless: the
-  drift adds up). A finite penalty restores it: at 320, `P(eos) / P(</think>)` on one reply's end is
-  `0.913 / 0.007` at 0.6 (with every expert `0.915 / 0.007`; 0.13% of decode routes to left-out experts),
-  `0.910 / 0.020` at 0.7 and `0.417 / 0.324` at 0.8. Served with sampling on the agent's own requests
-  (2x R9700, `UD-IQ2_XXS`, the server's own ranking, a reply ended at a second `</think>`): every reply
-  to a "reconsider your answer" request ended at its end of sentence (0 of 5 wrote `</think>` there,
-  against 3 of 5 excluded outright), number-heavy canvas code written by the agent carried no stray
-  characters (0 of 6, against 2 of 6: '四肢?', '谓语?'), and decode ran 88–99 tok/s on a 115K-token
-  request (excluded outright 86–89, every expert 72). Another agent harness wrote its files clean
-  at 320. Prefill of 102K tokens took 45 s with idle cold slots taken first (141 s before).
+  drift adds up). A finite penalty mostly restores it. At 320 on the built-in ranking, teacher forced
+  on four cut replies (three answers' ends and a row where a file gets a digit), KL to every expert is
+  `0.0029`–`0.0230` at 0.5, `0.0036`–`0.0249` at 0.6 and `0.0049`–`0.0282` at 0.7, the ends'
+  `P(</think>)` at most `0.009`, `0.013` and `0.089` (every expert `0.007`), and the digit stays 1.000;
+  left-out experts are taken 74,376, 63,100 and 53,396 times, the drive read 38,664, 37,058 and 35,392
+  times. Hence the default 0.5, a step below the edge. A ranking counted by the server itself did no
+  better (0.6: `0.913 / 0.007` on the same end, 0.7: `0.072` on another).
+  Served with sampling (2x R9700, `UD-IQ2_XXS`, an agent's own requests, a reply ended at a second
+  `</think>`): to a "reconsider your answer" request at 173K tokens, a reply wrote its answer again in
+  other words (beyond the loop guard, which catches exact copies) 1 of 10 times at 0.5 and 1 of 17 at
+  0.6 (once more ended at a second `</think>`), against 0 of 16 with every expert and about 1 in 4
+  excluded outright; number-heavy code written by the agent carried no stray characters (0 of 6, against
+  2 of 6 excluded outright: '四肢?', '谓语?'); general chat and code requests in Japanese and English and
+  another agent harness's file writing came out clean. Decode ran 83–95 tok/s on 90K–115K-token requests
+  at 0.5 and at 0.6 (a 711-token reply 68; excluded outright 86–89, every expert 72), 0.1–0.4 drive
+  reads a token after the first turn; the first reply after a 173K-token prompt ran 42–54 tok/s (the
+  server's own ranking 52–57, every expert 33). Prefill of 102K tokens took 44–47 s with idle cold slots
+  taken first in five of six runs and 141 s in one (141 s every time before).
 
 ### 7.2 Passes
 
