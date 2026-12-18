@@ -122,6 +122,10 @@ impl DeviceExperts {
                 self.clock += 1;
                 entry.used = self.clock;
                 class.host_lru.insert((entry.used, host));
+            } else if class.cold_lru.remove(&(entry.used, host)) {
+                self.clock += 1;
+                entry.used = self.clock;
+                class.cold_lru.insert((entry.used, host));
             }
         }
         Some(key)
@@ -222,7 +226,9 @@ impl DeviceExperts {
         self.slots[slot].ready_first = if mark { Some((stream, gpu.mark(stream)?)) } else { None };
         // Out of the host tier's LRU until the tail: no read or write-back takes the slot meanwhile.
         let entry = &self.host[host];
-        self.classes[entry.class].host_lru.remove(&(entry.used, host));
+        let class = &mut self.classes[entry.class];
+        class.host_lru.remove(&(entry.used, host));
+        class.cold_lru.remove(&(entry.used, host));
         Ok(Tail { slot, host, stream, at })
     }
 
@@ -317,7 +323,30 @@ impl DeviceExperts {
         self.slots[slot].ready = Some((stream, mark));
         self.vram_changes += 1;
         self.slots[slot].waiting = None;
-        let keeps = self.classes[self.host[host].class].host_capacity > 0 || self.slots[slot].streamed;
+        let cold = self.host[host].key.is_some_and(|key| !self.is_allowed(key));
+        if cold {
+            let class_idx = self.host[host].class;
+            let cap = self.classes[class_idx].cold_capacity;
+            if cap > 0 && self.host[host].key.is_some() {
+                self.clock += 1;
+                let entry = &mut self.host[host];
+                entry.busy = Some(mark);
+                entry.waiter = None;
+                entry.used = self.clock;
+                self.classes[class_idx].cold_lru.insert((entry.used, host));
+                while self.classes[class_idx].cold_lru.len() > cap {
+                    let Some(&oldest) = self.classes[class_idx].cold_lru.iter().next() else { break };
+                    self.classes[class_idx].cold_lru.remove(&oldest);
+                    let old_host = oldest.1;
+                    if let Some(old_key) = self.host[old_host].key.take() {
+                        self.host_map.remove(&old_key);
+                        self.classes[class_idx].host_free.push_back(old_host);
+                    }
+                }
+                return;
+            }
+        }
+        let keeps = !cold && (self.classes[self.host[host].class].host_capacity > 0 || self.slots[slot].streamed);
         if keeps && self.host[host].key.is_some() {
             // (back in its LRU as just used)
             self.clock += 1;
@@ -340,6 +369,7 @@ impl DeviceExperts {
             self.host_map.remove(&key);
             let class = &mut self.classes[entry.class];
             class.host_lru.remove(&(entry.used, host));
+            class.cold_lru.remove(&(entry.used, host));
             class.host_free.push_back(host);
         }
     }
@@ -393,7 +423,8 @@ impl DeviceExperts {
     /// columns), so that only the last chunk's copy follows the last read.
     pub(super) fn read(&mut self, gpu: &mut Backend, key: Key, urgent: bool, streamed: bool, chunk_bytes: u64) -> Result<usize> {
         let class = self.class_of[key.0 as usize].ok_or("a read for a layer without routed experts")?;
-        let host = self.free_host(gpu, class)?;
+        let cold = !self.is_allowed(key);
+        let host = self.free_host(gpu, class, cold)?;
         let plan = self.layout.read_plan(key.0 as usize, key.1 as usize)?;
         self.counts.drive_bytes += plan.iter().map(|span| span.len).sum::<u64>();
         let base = self.host_pointer(host);
@@ -537,8 +568,13 @@ impl DeviceExperts {
                     }
                 }
                 None => {
-                    // Read for nothing that still waits: the host tier keeps it (a warm-up's read
-                    // in the place its earlier run had it).
+                    // Read for nothing that still waits: a cold (soft-penalized) expert never enters the host tier
+                    // without a completed upload (avoids caching cancelled speculative cold reads).
+                    if self.host[host].key.is_some_and(|key| !self.is_allowed(key)) {
+                        self.discard(host, None);
+                        continue;
+                    }
+                    // The host tier keeps it (a warm-up's read in the place its earlier run had it).
                     let entry = &mut self.host[host];
                     entry.used = match entry.rank.take() {
                         Some(rank) => rank,
@@ -562,6 +598,7 @@ impl DeviceExperts {
             self.host_map.remove(&key);
             let class = &mut self.classes[entry.class];
             class.host_lru.remove(&(entry.used, host));
+            class.cold_lru.remove(&(entry.used, host));
             class.copies.remove(&(entry.used, host));
             class.host_free.push_back(host);
         }
@@ -616,8 +653,8 @@ impl DeviceExperts {
         for class in 0..self.classes.len() {
             while self.classes[class].free.len() < self.classes[class].reserve {
                 let victim = self.victim(class)?;
-                let copied = self.slots[victim].key.is_some_and(|key| self.host_map.contains_key(&key));
-                if !waited && !copied {
+                let no_writeback = self.slots[victim].key.is_some_and(|key| self.host_map.contains_key(&key) || !self.is_allowed(key));
+                if !waited && !no_writeback {
                     gpu.wait_mark(Stream::Download, after)?;
                     waited = true;
                 }
@@ -632,9 +669,9 @@ impl DeviceExperts {
     pub(super) fn evict(&mut self, gpu: &mut Backend, slot: usize) -> Result<()> {
         let Some(key) = self.empty_slot(slot) else { return Ok(()) };
         let class = self.slots[slot].class;
-        if self.classes[class].host_capacity == 0 || self.host_map.contains_key(&key) {
-            // Nothing to write back, but the slot's upload may still run (a guess's, on its own
-            // stream): its next fill waits for it. (A download from the slot waited for it too.)
+        if self.classes[class].host_capacity == 0 || self.host_map.contains_key(&key) || !self.is_allowed(key) {
+            // Nothing to write back (a cold/penalized expert skips write-back so it never evicts a
+            // resident hot expert), but the slot's upload may still run: its next fill waits for it.
             if let Some((_, ready)) = self.slots[slot].ready.take() {
                 self.slots[slot].guards[1].get_or_insert(ready);
             }
@@ -654,7 +691,7 @@ impl DeviceExperts {
             self.counts.host_drops += 1;
             return Ok(());
         }
-        let host = self.free_host(gpu, class)?;
+        let host = self.free_host(gpu, class, false)?;
         let bytes: u64 = self.layout.roles(key.0 as usize)?.iter().map(|role| role.bytes).sum();
         if let Some((_, ready)) = self.slots[slot].ready.take() {
             gpu.wait_mark(Stream::Download, ready)?;
@@ -675,19 +712,40 @@ impl DeviceExperts {
         Ok(())
     }
 
+    /// Whether host slot `host`'s pending upload/write-back GPU marks have already finished (non-blocking).
+    fn host_slot_idle(&self, gpu: &mut Backend, host: usize) -> Result<bool> {
+        let copies = [
+            self.host[host].busy,
+            match self.host[host].content { Content::Packed(mark) => Some(mark), _ => None },
+        ];
+        for mark in copies.into_iter().flatten() {
+            if !gpu.mark_done(mark, false)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Oldest idle slot in `cold_lru` (already clear of GPU transfers), avoiding synchronous slot stalls
+    /// during streaming prefill waves.
+    fn idle_cold_victim(&self, gpu: &mut Backend, class: usize) -> Result<Option<usize>> {
+        for &(_, host) in &self.classes[class].cold_lru {
+            if self.host_slot_idle(gpu, host)? {
+                return Ok(Some(host));
+            }
+        }
+        Ok(None)
+    }
+
     /// A host slot of `class` to fill: an emptied one whose upload finished, a new one while the
-    /// budget allows, else the least recently used expert's (after any copy still using it).
-    /// Once the bounded arenas are all taken, wait for a slot instead of pinning more.
-    pub(super) fn free_host(&mut self, gpu: &mut Backend, class: usize) -> Result<usize> {
+    /// budget allows, else the least recently used victim according to hot (`cold = false`) vs
+    /// cold (`cold = true`) isolation policy. Once the bounded arenas are all taken, wait for a
+    /// slot instead of pinning more.
+    pub(super) fn free_host(&mut self, gpu: &mut Backend, class: usize, cold: bool) -> Result<usize> {
         loop {
             // Emptied slots' uploads finish in order: the oldest is the one to check.
             if let Some(&host) = self.classes[class].host_free.front() {
-                let copies = [self.host[host].busy, match self.host[host].content { Content::Packed(mark) => Some(mark), _ => None }];
-                let mut reusable = true;
-                for mark in copies.into_iter().flatten() {
-                    reusable &= gpu.mark_done(mark, false)?;
-                }
-                if reusable {
+                if self.host_slot_idle(gpu, host)? {
                     self.classes[class].host_free.pop_front();
                     self.host[host].busy = None;
                     return Ok(host);
@@ -698,15 +756,60 @@ impl DeviceExperts {
             if room || self.take_arena(class, false)? {
                 return Ok(self.new_host_slot(class));
             }
-            // The least recently used expert's slot (its copies long done), before an emptied slot
-            // whose upload is still running.
-            // (while streaming, not the copy of an expert a streamed slot holds, and next an expert of a layer the pass has done: see evict)
-            let spare = if self.spare_copies && !self.streaming { self.spare_copy(class) } else { None };
-            let copy = spare.or_else(|| self.classes[class].copies.iter().map(|&(_, host)| host).find(|&host| !self.streaming || !self.streamed_copy(host)));
-            let done = if copy.is_none() && self.streaming { self.done_layer_host(gpu, class)? } else { None };
-            let candidate = copy.or(done)
-                .or_else(|| self.classes[class].host_lru.iter().map(|&(_, host)| host).next())
-                .or_else(|| self.classes[class].host_free.front().copied());
+            let idle_cold = self.idle_cold_victim(gpu, class)?;
+            let any_cold = self.classes[class].cold_lru.iter().map(|&(_, host)| host).next();
+            let candidate = if cold {
+                let at_cap = self.classes[class].cold_capacity > 0
+                    && self.classes[class].cold_lru.len() >= self.classes[class].cold_capacity;
+                let preferred = if at_cap {
+                    // Cold cache at cap: recycle oldest idle cold entry without touching hot slots or copies.
+                    idle_cold.or(any_cold)
+                } else if self.classes[class].cold_capacity > 0 && !self.streaming {
+                    // Below cap outside streaming prefill: borrow a redundant hot VRAM copy first
+                    // (zero hot drop), then oldest idle/busy cold entry or an in-flight emptied slot.
+                    let spare = if self.spare_copies { self.spare_copy(class) } else { None };
+                    let copy = spare.or_else(|| self.classes[class].copies.iter().map(|&(_, host)| host).next());
+                    copy.or(idle_cold)
+                        .or(any_cold)
+                        .or_else(|| self.classes[class].host_free.front().copied())
+                } else {
+                    // Streaming prefill or cold_capacity == 0: prefer already-idle cold/copy/done slots
+                    // to avoid blocking on in-flight uploads, and avoid displacing hot-only host_lru.
+                    let copy = self.classes[class].copies.iter().map(|&(_, host)| host)
+                        .find(|&host| !self.streaming || !self.streamed_copy(host));
+                    let done = if idle_cold.is_none() && copy.is_none() && self.streaming {
+                        self.done_layer_host(gpu, class)?
+                    } else {
+                        None
+                    };
+                    idle_cold
+                        .or(copy)
+                        .or(done)
+                        .or(any_cold)
+                        .or_else(|| self.classes[class].host_free.front().copied())
+                };
+                // If concurrent reads/uploads are in flight, pump them to recycle their cold/free slots
+                // instead of displacing a hot-only host_lru expert; fall back to host_lru only when idle.
+                if preferred.is_some() || self.reading > 0 || !self.tails.is_empty() {
+                    preferred
+                } else {
+                    self.classes[class].host_free.front().copied()
+                        .or_else(|| self.classes[class].host_lru.iter().map(|&(_, host)| host).next())
+                }
+            } else {
+                // The least recently used expert's slot (its copies long done), before an emptied slot
+                // whose upload is still running. Reclaim idle cold_lru (and done-layer slots when
+                // streaming) before blocking on busy cold_lru or dropping hot-only host_lru.
+                // (while streaming, not the copy of an expert a streamed slot holds, and next an expert of a layer the pass has done: see evict)
+                let spare = if self.spare_copies && !self.streaming { self.spare_copy(class) } else { None };
+                let copy = spare.or_else(|| self.classes[class].copies.iter().map(|&(_, host)| host).find(|&host| !self.streaming || !self.streamed_copy(host)));
+                let done = if copy.is_none() && idle_cold.is_none() && self.streaming { self.done_layer_host(gpu, class)? } else { None };
+                copy.or(idle_cold)
+                    .or(done)
+                    .or(any_cold)
+                    .or_else(|| self.classes[class].host_lru.iter().map(|&(_, host)| host).next())
+                    .or_else(|| self.classes[class].host_free.front().copied())
+            };
             let Some(host) = candidate else {
                 if self.take_arena(class, true)? {
                     return Ok(self.new_host_slot(class));
@@ -733,9 +836,10 @@ impl DeviceExperts {
             match entry.key.take() {
                 Some(key) => {
                     self.host_map.remove(&key);
+                    let was_cold = self.classes[class].cold_lru.remove(&(entry.used, host));
                     self.classes[class].host_lru.remove(&(entry.used, host));
-                    // (a VRAM slot still holds a copy's expert)
-                    if !self.classes[class].copies.remove(&(entry.used, host)) {
+                    // (a VRAM slot still holds a copy's expert; evicting a cold slot is not a hot drop)
+                    if !was_cold && !self.classes[class].copies.remove(&(entry.used, host)) {
                         self.counts.host_drops += 1;
                         self.counts.host_drops_short += u64::from(short);
                     }

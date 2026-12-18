@@ -1045,10 +1045,12 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
                 return Err("STRAYDOG_EXPERT_KEEP is supported only on DeepSeek-V4.1-Flash-1214".into());
             }
             // (the experts the server's own ranking leaves out where it passed them, else the built-in table's)
-            Some(std::sync::Arc::new(match super::ranking_1214::expert_keep_masked_env()? {
+            let table = match super::ranking_1214::expert_keep_masked_env()? {
                 Some(masked) => super::ranking_1214::ExpertKeep::with_masked(count, &masked)?,
                 None => super::ranking_1214::ExpertKeep::new(count)?,
-            }))
+            };
+            let table = table.with_penalty(super::ranking_1214::expert_keep_penalty_env()?)?;
+            Some(std::sync::Arc::new(table))
         }
         None => None,
     };
@@ -1200,7 +1202,11 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
     eprintln!("Straydog DeepSeek prompt-pass products: {}; passes below 8 rows F32, up to four rows GEMV",
               if settings.half_gemm { "FP16 inputs/weights, F32 sums/output" } else { "FP32" });
     if let Some(keep) = &expert_keep {
-        eprintln!("Straydog DeepSeek expert keep: {}/{} per layer (ranking {})", keep.keep(), hp.experts, keep.table_id());
+        let mode = match keep.penalty() {
+            Some(delta) => format!(", soft penalty -{delta}"),
+            None => ", hard mask".to_string(),
+        };
+        eprintln!("Straydog DeepSeek expert keep: {}/{} per layer (ranking {}{mode})", keep.keep(), hp.experts, keep.table_id());
     }
     let (engines, drafter) = std::thread::scope(|scope| {
         // The dense weights verify as the engines take them: their bytes are the progress.

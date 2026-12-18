@@ -404,7 +404,9 @@ fn main() -> Result<(), String> {
             if !straydog_engine::arch::deepseek41::ranking_1214::is_1214_header(&files.header) {
                 return Err("--expert-keep / STRAYDOG_EXPERT_KEEP is supported only on DeepSeek-V4.1-Flash-1214".into());
             }
-            let keep = std::sync::Arc::new(straydog_engine::arch::deepseek41::ranking_1214::ExpertKeep::new(count)?);
+            let keep = straydog_engine::arch::deepseek41::ranking_1214::ExpertKeep::new(count)?
+                .with_penalty(straydog_engine::arch::deepseek41::ranking_1214::expert_keep_penalty_env()?)?;
+            let keep = std::sync::Arc::new(keep);
             println!("expert_keep: {}/{} (1214 ranking {})", keep.keep(), straydog_engine::arch::deepseek41::ranking_1214::EXPERTS, keep.table_id());
             Some(keep)
         }

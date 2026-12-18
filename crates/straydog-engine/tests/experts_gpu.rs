@@ -1132,3 +1132,131 @@ fn streaming_prefetch_wave_is_not_cancelled_by_current_wave_acquire() {
     drop(store);
     std::fs::remove_file(path).unwrap();
 }
+
+/// Soft-penalized (`!allowed`) experts recalled from the drive on critical tokens must compute with exact bytes,
+/// count under `pruned_accesses`, reuse a bounded cold host sub-LRU so repeated recalls hit host RAM instead of
+/// the drive after VRAM eviction, never evict resident hot experts, and never appear in saved warm-up `contents()`.
+#[test]
+fn cold_penalized_experts_never_pollute_host_tier_or_warm_contents() {
+    let layers = roles();
+    // 16 VRAM slots + 24 host slots hold all 20 hot experts (0..20) of layer 0 across VRAM + host RAM,
+    // leaving surplus host copy room for a bounded cold_lru (host_capacity / 8 = 3 slots).
+    let (path, mut gpu, mut store, _reads) = open(&layers, 16, 24);
+    store.set_allowed(Arc::new(|_layer, expert| expert < 20), false);
+    let layer0 = layers[0].as_ref().unwrap();
+    let touch_hot = |store: &mut DeviceExperts, gpu: &mut Backend, label: &str| {
+        for batch in (0..20usize).collect::<Vec<_>>().chunks(4) {
+            let slots = store.acquire(gpu, 0, batch).unwrap();
+            check_slots(gpu, layer0, batch, &slots, label);
+            store.release(gpu).unwrap();
+        }
+    };
+    // Warm all 20 hot experts into VRAM + host tier.
+    touch_hot(&mut store, &mut gpu, "warm hot set");
+    let reads_after_warm = store.counts().drive_reads;
+    touch_hot(&mut store, &mut gpu, "confirm hot set resident");
+    assert_eq!(store.counts().drive_reads, reads_after_warm, "hot set must be 100% VRAM+host resident");
+
+    // Recall 18 cold (!allowed) experts (more than total VRAM slots and far more than cold_capacity).
+    for cold in 22..40usize {
+        let slots = store.acquire(&mut gpu, 0, &[cold]).unwrap();
+        check_slots(&mut gpu, layer0, &[cold], &slots, &format!("cold {cold}"));
+        store.release(&mut gpu).unwrap();
+    }
+    let after_cold = store.counts();
+    assert_eq!(after_cold.pruned_accesses, 18, "each cold recall must be counted under pruned_accesses");
+    assert_eq!(after_cold.drive_reads, reads_after_warm + 18);
+    let (vram_mid, host_mid) = store.contents();
+    assert!(vram_mid.iter().all(|&(_, e)| e < 20), "contents() VRAM list must exclude cold experts: {vram_mid:?}");
+    assert!(host_mid.iter().all(|&(_, e)| e < 20), "contents() host list must exclude cold experts: {host_mid:?}");
+
+    // Every one of the 20 hot experts must still be resident in VRAM or host RAM (zero drive reads),
+    // and touching all 20 hot experts flushes cold experts out of VRAM while leaving the bounded
+    // cold_lru entries (<= 3) cached in host RAM.
+    let reads_before_recheck = store.counts().drive_reads;
+    touch_hot(&mut store, &mut gpu, "hot set after cold recalls");
+    assert_eq!(
+        store.counts().drive_reads,
+        reads_before_recheck,
+        "cold recalls must not evict any hot resident expert to disk"
+    );
+    let cold_in_host: Vec<usize> = (22..40usize).filter(|&e| store.in_host(0, e)).collect();
+    assert!(
+        !cold_in_host.is_empty() && cold_in_host.len() <= 3,
+        "cold host cache must stay bounded by cold_capacity (<= 3), got {cold_in_host:?}"
+    );
+    assert!(!store.in_vram(0, 39), "cold expert 39 should have been evicted from VRAM by the 20 hot experts");
+    assert!(cold_in_host.contains(&39), "most recently recalled cold expert must remain in cold_lru: {cold_in_host:?}");
+    let (vram_after, host_after) = store.contents();
+    assert!(vram_after.iter().all(|&(_, e)| e < 20), "contents() VRAM list must exclude cold experts: {vram_after:?}");
+    assert!(host_after.iter().all(|&(_, e)| e < 20), "contents() host list must exclude cold experts: {host_after:?}");
+
+    // Re-acquiring cold expert 39 must now hit host RAM (zero drive read, +1 host_hit, exact bytes).
+    let before_reacquire = store.counts();
+    let slots = store.acquire(&mut gpu, 0, &[39]).unwrap();
+    check_slots(&mut gpu, layer0, &[39], &slots, "reacquire cold 39 from cold_lru");
+    store.release(&mut gpu).unwrap();
+    let after_reacquire = store.counts();
+    assert_eq!(after_reacquire.drive_reads, before_reacquire.drive_reads, "cached cold expert must hit host RAM, not drive");
+    assert_eq!(after_reacquire.host_hits, before_reacquire.host_hits + 1, "cached cold expert must record a host hit");
+
+    // Hot set remains 100% resident with zero drive reads even after repeated cold recall.
+    let reads_final = store.counts().drive_reads;
+    touch_hot(&mut store, &mut gpu, "hot set final check");
+    assert_eq!(store.counts().drive_reads, reads_final, "hot set must stay 100% resident");
+
+    store.settle(&mut gpu).unwrap();
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
+
+/// During a streaming prefill, concurrent cold (`!allowed`) expert waves must recycle `cold_lru` /
+/// emptied bounce slots instead of evicting hot-only `host_lru` residents, and hot writes must
+/// reclaim `cold_lru` before dropping any hot expert.
+#[test]
+fn cold_experts_during_streaming_prefill_do_not_drop_hot_tier() {
+    let layers = roles();
+    // 16 VRAM + 24 host slots hold all 20 hot experts (0..20) with room for cold_lru (cap 3).
+    let (path, mut gpu, mut store, _reads) = open(&layers, 16, 24);
+    store.set_allowed(Arc::new(|_layer, expert| expert < 20), false);
+    let layer0 = layers[0].as_ref().unwrap();
+    for batch in (0..20usize).collect::<Vec<_>>().chunks(4) {
+        let slots = store.acquire(&mut gpu, 0, batch).unwrap();
+        check_slots(&mut gpu, layer0, batch, &slots, "warm hot");
+        store.release(&mut gpu).unwrap();
+    }
+    let drops_before = store.counts().host_drops;
+    store.set_streaming(&mut gpu, true).unwrap();
+    // Stream waves mixing hot and cold experts (each wave up to 6 experts, more than cold_capacity=3).
+    let stream_experts: Vec<usize> = (0..20usize).chain(22..38usize).collect();
+    let waves: Vec<&[usize]> = stream_experts.chunks(6).collect();
+    for (index, wave) in waves.iter().enumerate() {
+        store.request_bulk(&mut gpu, 0, wave).unwrap();
+        if let Some(next) = waves.get(index + 1) {
+            store.prefetch_wave(&mut gpu, 0, next, true).unwrap();
+        }
+        let slots = store.acquire(&mut gpu, 0, wave).unwrap();
+        check_slots(&mut gpu, layer0, wave, &slots, &format!("stream wave {index}"));
+        store.release(&mut gpu).unwrap();
+    }
+    store.set_streaming(&mut gpu, false).unwrap();
+    assert_eq!(
+        store.counts().host_drops,
+        drops_before,
+        "streaming prefill with cold experts must not drop hot host-tier residents"
+    );
+    let reads_after_stream = store.counts().drive_reads;
+    for batch in (0..20usize).collect::<Vec<_>>().chunks(4) {
+        let slots = store.acquire(&mut gpu, 0, batch).unwrap();
+        check_slots(&mut gpu, layer0, batch, &slots, "hot after stream");
+        store.release(&mut gpu).unwrap();
+    }
+    assert_eq!(
+        store.counts().drive_reads,
+        reads_after_stream,
+        "all 20 hot experts must remain resident after streaming prefill with cold experts"
+    );
+    store.settle(&mut gpu).unwrap();
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}

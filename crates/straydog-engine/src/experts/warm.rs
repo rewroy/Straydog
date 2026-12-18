@@ -102,6 +102,7 @@ impl DeviceExperts {
                 entry.arena = usize::MAX;
                 let class_entry = &mut self.classes[class];
                 class_entry.host_lru.remove(&(used, host));
+                class_entry.cold_lru.remove(&(used, host));
                 class_entry.copies.remove(&(used, host));
                 emptied.push(host);
             }
@@ -114,6 +115,7 @@ impl DeviceExperts {
             let mut arena = class_entry.arenas.pop().expect("an arena past the class's first");
             class_entry.hosts = class_entry.hosts.min(last * class_entry.per_arena);
             class_entry.host_capacity = class_entry.host_capacity.min(last * class_entry.per_arena);
+            class_entry.cold_capacity = cold_capacity(class_entry.host_capacity, class_entry.layers);
             // SAFETY: pinned before use; the settle saw every read into it land and every copy from it finish, and no slot points into it.
             let _ = unsafe { transfer::unpin_host(arena.as_mut_slice().as_mut_ptr()) };
             freed += arena.capacity() as u64;
@@ -132,13 +134,13 @@ impl DeviceExperts {
     /// A later run warms up with them ([`warm`](Self::warm)).
     pub fn contents(&self) -> Contents {
         let mut vram: Vec<(u64, Key)> = self.classes.iter().flat_map(|class| class.lru.iter())
-            .filter_map(|&(used, slot)| self.slots[slot].key.map(|key| (used, key)))
+            .filter_map(|&(used, slot)| self.slots[slot].key.filter(|key| self.is_allowed(*key)).map(|key| (used, key)))
             .collect();
         let mut host: Vec<(u64, Key)> = self.classes.iter().flat_map(|class| class.host_lru.iter())
-            .filter_map(|&(used, slot)| self.host[slot].key.filter(|key| !self.map.contains_key(key)).map(|key| (used, key)))
+            .filter_map(|&(used, slot)| self.host[slot].key.filter(|key| !self.map.contains_key(key) && self.is_allowed(*key)).map(|key| (used, key)))
             .collect();
         host.extend(self.host.iter().filter(|entry| matches!(entry.content, Content::Reading(_)) && entry.failed.is_none())
-            .filter_map(|entry| entry.key.filter(|key| !self.map.contains_key(key)).map(|key| (entry.rank.unwrap_or(self.clock), key))));
+            .filter_map(|entry| entry.key.filter(|key| !self.map.contains_key(key) && self.is_allowed(*key)).map(|key| (entry.rank.unwrap_or(self.clock), key))));
         vram.sort_unstable();
         host.sort_unstable();
         let keys = |list: Vec<(u64, Key)>| list.into_iter().map(|(_, (layer, expert))| (layer as usize, expert as usize)).collect();
@@ -169,8 +171,12 @@ impl DeviceExperts {
         let mut hosted = 0;
         for &(layer, expert) in host {
             self.check_allowed(layer, expert)?;
+            let key = (layer as u32, expert as u32);
+            if !self.is_allowed(key) {
+                hosted += 1;
+                continue;
+            }
             if let Some(class) = self.class_of.get(layer).copied().flatten() {
-                let key = (layer as u32, expert as u32);
                 if self.classes[class].host_capacity > 0 && !self.map.contains_key(&key) && !self.host_map.contains_key(&key) {
                     if !self.host_room(class)? {
                         break;
@@ -185,8 +191,12 @@ impl DeviceExperts {
         let mut placed = 0;
         for &(layer, expert) in vram {
             self.check_allowed(layer, expert)?;
+            let key = (layer as u32, expert as u32);
+            if !self.is_allowed(key) {
+                placed += 1;
+                continue;
+            }
             if let Some(class) = self.class_of.get(layer).copied().flatten() {
-                let key = (layer as u32, expert as u32);
                 if !self.map.contains_key(&key) {
                     if !self.host_room(class)? {
                         break;
@@ -254,7 +264,7 @@ impl DeviceExperts {
     pub fn fill_plan(&self, window: &[(usize, usize)]) -> Contents {
         let mut room: Vec<(usize, usize)> = self.classes.iter().map(|class| {
             let free = class.free.iter().filter(|&&slot| !self.slots[slot].taken_back).count();
-            let hosted = class.hosts.saturating_sub(class.host_free.len() + class.copies.len());
+            let hosted = class.hosts.saturating_sub(class.host_free.len() + class.copies.len() + class.cold_lru.len());
             let host = if class.host_capacity == 0 { 0 } else { class.host_capacity.saturating_sub(hosted).saturating_sub(class.reserve) };
             (free.saturating_sub(class.reserve + PASS_FREE), host)
         }).collect();
@@ -262,7 +272,7 @@ impl DeviceExperts {
         for &(layer, expert) in window {
             let Some(class) = self.class_of.get(layer).copied().flatten() else { continue };
             let key = (layer as u32, expert as u32);
-            if self.map.contains_key(&key) || self.host_map.contains_key(&key) {
+            if !self.is_allowed(key) || self.map.contains_key(&key) || self.host_map.contains_key(&key) {
                 continue;
             }
             if room[class].0 > 0 {
@@ -284,7 +294,7 @@ impl DeviceExperts {
         if !entry.host_free.is_empty() || entry.hosts < entry.arenas.len() * entry.per_arena || self.take_arena(class, false)? {
             return Ok(true);
         }
-        Ok(!self.classes[class].copies.is_empty())
+        Ok(!self.classes[class].copies.is_empty() || !self.classes[class].cold_lru.is_empty())
     }
 
     /// A streaming prefill takes experts for `layer`: a layer below the last one taken begins another pass of the prompt.
@@ -343,7 +353,8 @@ impl DeviceExperts {
         if entry.hosts < entry.arenas.len() * entry.per_arena || self.take_arena(class, false)? {
             return Ok(true);
         }
-        Ok(self.classes[class].copies.iter().any(|&(_, host)| !self.streamed_copy(host)))
+        Ok(self.classes[class].copies.iter().any(|&(_, host)| !self.streamed_copy(host))
+            || !self.classes[class].cold_lru.is_empty())
     }
 
     /// Of a warm-up's lists (least recently used first), what this store's slots hold (see
