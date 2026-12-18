@@ -817,82 +817,6 @@ pub fn parse_expert_keep(raw: &str) -> Result<Option<usize>, String> {
     Ok(Some(count))
 }
 
-/// A ranking's identifier, as [`RANKING_1214_ID`] is the built-in table's: the first 8 hex digits of SHA-256 over every layer's
-/// expert ids in order, little-endian u16 (in a prefix's and a kept conversation's key: states made under one never mix with another's).
-pub fn ranking_id(ranking: &[Vec<usize>]) -> String {
-    let mut hasher = Sha256::new();
-    for order in ranking {
-        for &expert in order {
-            hasher.update((expert as u16).to_le_bytes());
-        }
-    }
-    format!("{:x}", hasher.finalize())[..8].to_string()
-}
-
-fn check_ranking(ranking: &[Vec<usize>]) -> Result<(), String> {
-    if ranking.len() != LAYERS {
-        return Err(format!("expert_keep ranking: {} layers, expected {LAYERS}", ranking.len()));
-    }
-    for (layer, order) in ranking.iter().enumerate() {
-        let mut seen = [false; EXPERTS];
-        if order.len() != EXPERTS || order.iter().any(|&expert| expert >= EXPERTS || std::mem::replace(&mut seen[expert], true)) {
-            return Err(format!("expert_keep ranking: layer {layer} is not an order of the {EXPERTS} experts"));
-        }
-    }
-    Ok(())
-}
-
-/// Every layer's experts, most used first by `counts` ((layer, expert, uses); an expert not listed has none), ties in
-/// [`RANKING_1214`]'s order: the server's own ranking, from the uses it counted while it ran every expert.
-pub fn ranking_from_counts(counts: &[(usize, usize, u64)]) -> Vec<Vec<usize>> {
-    let mut uses = vec![[0u64; EXPERTS]; LAYERS];
-    for &(layer, expert, count) in counts {
-        if layer < LAYERS && expert < EXPERTS {
-            uses[layer][expert] = uses[layer][expert].saturating_add(count);
-        }
-    }
-    (0..LAYERS).map(|layer| {
-        let mut order: Vec<usize> = RANKING_1214[layer].iter().map(|&expert| expert as usize).collect();
-        // (a stable sort: equal uses keep the built-in order)
-        order.sort_by_key(|&expert| std::cmp::Reverse(uses[layer][expert]));
-        order
-    }).collect()
-}
-
-/// Every layer's experts a keep of `keep` leaves out of `ranking` (its last `EXPERTS - keep`), in id order.
-pub fn masked_of(ranking: &[Vec<usize>], keep: usize) -> Vec<Vec<usize>> {
-    ranking.iter().map(|order| {
-        let mut masked = order[keep.min(order.len())..].to_vec();
-        masked.sort_unstable();
-        masked
-    }).collect()
-}
-
-/// The experts left out, as a server passes them its worker in `STRAYDOG_EXPERT_KEEP_MASKED` (an environment variable: a whole
-/// ranking, ~61,000 characters, is past what Windows lets one hold): layers in order, separated by `,`, each expert three hex digits.
-pub fn encode_masked(masked: &[Vec<usize>]) -> String {
-    masked.iter().map(|layer| layer.iter().map(|expert| format!("{expert:03x}")).collect::<String>()).collect::<Vec<_>>().join(",")
-}
-
-pub fn decode_masked(text: &str) -> Result<Vec<Vec<usize>>, String> {
-    text.split(',').map(|layer| {
-        if layer.len() % 3 != 0 || !layer.is_ascii() {
-            return Err("expert_keep masked: a layer's experts are three hex digits each".to_string());
-        }
-        (0..layer.len()).step_by(3).map(|at| usize::from_str_radix(&layer[at..at + 3], 16)
-            .map_err(|_| "expert_keep masked: an expert is not hex".to_string())).collect()
-    }).collect()
-}
-
-/// The masked experts the server passed its worker (`STRAYDOG_EXPERT_KEEP_MASKED`, see [`encode_masked`]); None when unset.
-pub fn expert_keep_masked_env() -> Result<Option<Vec<Vec<usize>>>, String> {
-    match std::env::var("STRAYDOG_EXPERT_KEEP_MASKED") {
-        Ok(value) if !value.trim().is_empty() => decode_masked(value.trim()).map(Some),
-        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err("STRAYDOG_EXPERT_KEEP_MASKED is not valid UTF-8".into()),
-    }
-}
-
 /// Default finite router-bias penalty subtracted from left-out experts (`bias - delta`).
 /// DeepSeek-V4.1 routes by `sqrt(softplus(x)) + bias` and weights by unbiased `sqrt(softplus(x))`,
 /// so a finite penalty suppresses marginal routes while letting strong specialist activations jump
@@ -1004,9 +928,7 @@ pub struct ExpertKeep {
     keep: usize,
     allowed: Box<[[bool; EXPERTS]; LAYERS]>,
     kept_sorted: Box<[Vec<usize>; LAYERS]>,
-    /// Base table identifier before any soft-penalty suffix: [`RANKING_1214_ID`] for the built-in
-    /// ranking, [`ranking_id`] for another ranking ([`ExpertKeep::with_ranking`]), and a hash of
-    /// the experts left out for a server's own ([`ExpertKeep::with_masked`]).
+    /// Base table identifier before any soft-penalty suffix: [`RANKING_1214_ID`].
     base_id: String,
     /// Full cache-separating identifier (includes `-p{delta}` when soft penalty is active).
     id: String,
@@ -1051,51 +973,6 @@ impl ExpertKeep {
         let base_id = RANKING_1214_ID.to_string();
         let id = format_table_id(&base_id, penalty);
         Ok(Self { keep, allowed, kept_sorted, base_id, id, penalty })
-    }
-
-    /// A keep of `keep` that leaves out `masked` (every layer's `EXPERTS - keep` experts: [`masked_of`] a server's own ranking).
-    /// Its identifier is the first 8 hex digits of SHA-256 over the masked experts, layer by layer in id order, little-endian u16.
-    pub fn with_masked(keep: usize, masked: &[Vec<usize>]) -> Result<Self, String> {
-        let mut table = Self::new(keep)?;
-        if masked.len() != LAYERS {
-            return Err(format!("expert_keep masked: {} layers, expected {LAYERS}", masked.len()));
-        }
-        let mut hasher = Sha256::new();
-        for (layer, out) in masked.iter().enumerate() {
-            let mut allowed = [true; EXPERTS];
-            for &expert in out {
-                if expert >= EXPERTS || !std::mem::replace(&mut allowed[expert], false) {
-                    return Err(format!("expert_keep masked: layer {layer} names expert {expert} twice or past {EXPERTS}"));
-                }
-                hasher.update((expert as u16).to_le_bytes());
-            }
-            if out.len() != EXPERTS - keep {
-                return Err(format!("expert_keep masked: layer {layer} leaves out {} experts, a keep of {keep} {}", out.len(), EXPERTS - keep));
-            }
-            table.allowed[layer] = allowed;
-            table.kept_sorted[layer] = (0..EXPERTS).filter(|&expert| allowed[expert]).collect();
-        }
-        table.base_id = format!("{:x}", hasher.finalize())[..8].to_string();
-        table.id = format_table_id(&table.base_id, table.penalty);
-        Ok(table)
-    }
-
-    /// The first `keep` of another ranking of every layer's experts, most kept first ([`ranking_from_counts`]: the server's own).
-    pub fn with_ranking(keep: usize, ranking: &[Vec<usize>]) -> Result<Self, String> {
-        check_ranking(ranking)?;
-        let mut table = Self::new(keep)?;
-        for (layer, order) in ranking.iter().enumerate() {
-            table.allowed[layer] = [false; EXPERTS];
-            let mut ids = order[..keep].to_vec();
-            for &expert in &ids {
-                table.allowed[layer][expert] = true;
-            }
-            ids.sort_unstable();
-            table.kept_sorted[layer] = ids;
-        }
-        table.base_id = ranking_id(ranking);
-        table.id = format_table_id(&table.base_id, table.penalty);
-        Ok(table)
     }
 
     /// Override the soft bias penalty (`Some(delta)` subtracts `delta`, `None` applies hard `-1e30` exclusion).
@@ -1278,36 +1155,5 @@ mod tests {
         let zeros = vec![0u8; EXPERTS * 4];
         let err = verify_1214_biases((0..LAYERS).map(|_| zeros.as_slice())).unwrap_err();
         assert!(err.contains("does not match DeepSeek-V4.1-Flash-1214"), "{err}");
-    }
-
-    /// Decides: a server's own ranking orders each layer by its counts (ties in the built-in order), the experts a keep leaves out
-    /// travel to the worker and back as they were, and the table built from them keeps the rest, with an identifier of its own.
-    #[test]
-    fn an_own_ranking_travels_as_its_masked_experts() {
-        let counts = vec![(0, 7, 9), (0, 5, 9), (0, 2, 1), (39, 383, 4)];
-        let ranking = ranking_from_counts(&counts);
-        let first = |layer: usize, expert: u16| RANKING_1214[layer].iter().position(|&e| e == expert).unwrap();
-        let (a, b) = if first(0, 7) < first(0, 5) { (7, 5) } else { (5, 7) };
-        assert_eq!(&ranking[0][..3], &[a, b, 2], "the most used first, equal counts in the built-in order");
-        assert_eq!(ranking[39][0], 383);
-        assert_eq!(ranking[1], RANKING_1214[1].iter().map(|&e| e as usize).collect::<Vec<_>>(), "no counts: the built-in order");
-        assert_eq!(ranking_id(&RANKING_1214.iter().map(|layer| layer.iter().map(|&e| e as usize).collect()).collect::<Vec<_>>()),
-                   RANKING_1214_ID);
-        let masked = masked_of(&ranking, 320);
-        assert!(masked.iter().all(|layer| layer.len() == 64 && layer.windows(2).all(|pair| pair[0] < pair[1])));
-        let text = encode_masked(&masked);
-        assert!(text.len() < 32_767, "within what Windows lets one variable hold: {}", text.len());
-        assert_eq!(decode_masked(&text).unwrap(), masked);
-        let table = ExpertKeep::with_masked(320, &masked).unwrap();
-        assert_ne!(table.table_id(), RANKING_1214_ID);
-        assert!(table.allows(0, 7) && table.allows(0, 5) && table.allows(39, 383));
-        assert!(masked[0].iter().all(|&expert| !table.allows(0, expert)));
-        assert_eq!(table.kept_sorted(0).len(), 320);
-        // (the wrong count a layer, or an expert twice, is refused)
-        assert!(ExpertKeep::with_masked(336, &masked).is_err());
-        let mut twice = masked.clone();
-        twice[3][1] = twice[3][0];
-        assert!(ExpertKeep::with_masked(320, &twice).is_err());
-        assert!(decode_masked("01g").is_err() && decode_masked("0102").is_err());
     }
 }

@@ -810,9 +810,7 @@ impl<E: Engines> Session<E> {
             capture_turns: true,
             root_end: placed.root_end, checkpoints: Vec::new(), marks: Vec::new(), agreed: 0, card: placed.card,
             placement: placed.placement, state_bytes: placed.state_bytes, load_seconds: placed.load_seconds,
-            last_metrics: Map::new(), prompt_logits: None, warmth: Warm::new(placed.layers, placed.experts)
-                // (a run with experts left out adds nothing to the counts --expert-keep ranks by)
-                .counting_all(!matches!(crate::arch::deepseek41::ranking_1214::expert_keep_env(), Ok(Some(_)))),
+            last_metrics: Map::new(), prompt_logits: None, warmth: Warm::new(placed.layers, placed.experts),
         }
     }
 

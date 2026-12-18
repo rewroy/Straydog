@@ -53,11 +53,6 @@ pub struct Warm {
     listed: bool,
     /// How many passes the earlier run used each expert, layer-major (empty without a state).
     prior: Vec<u32>,
-    /// The same counted only by runs that route over every expert (`full_counts`): what --expert-keep ranks the experts by. A
-    /// run with experts left out adds nothing to them (it never uses those), and keeps the earlier counts as they were.
-    full_prior: Vec<u32>,
-    /// Whether this run routes over every expert (no --expert-keep).
-    counting_all: bool,
     /// The experts the free slots are offered, likeliest first, and how many were weighed so far;
     /// none when no fill is to come.
     fill: Option<(Vec<(usize, usize)>, usize)>,
@@ -72,14 +67,8 @@ impl Warm {
     pub fn new(layers: usize, experts: usize) -> Warm {
         Warm {
             layers, experts, pending: Default::default(), stalled: 0, base: RANK_LISTS, listed: false, prior: Vec::new(), fill: None,
-            filled: (0, 0, 0), waits: (0, 0, 0), full_prior: Vec::new(), counting_all: true,
+            filled: (0, 0, 0), waits: (0, 0, 0),
         }
-    }
-
-    /// Whether this run routes over every expert: only such a run adds to the state's `full_counts`.
-    pub fn counting_all(mut self, all: bool) -> Warm {
-        self.counting_all = all;
-        self
     }
 
     /// What a later start warms up with: the experts the engines hold, least recently used first,
@@ -96,9 +85,7 @@ impl Warm {
         let (mut vram, mut host) = (older(&self.pending.0), older(&self.pending.1));
         vram.extend(held_vram);
         host.extend(held_host);
-        let uses = engines.uses();
-        let full = if self.counting_all { self.aged(&self.full_prior, &uses) } else { self.aged(&self.full_prior, &[]) };
-        json!({"vram": vram, "host": host, "counts": self.aged(&self.prior, &uses), "full_counts": full})
+        json!({"vram": vram, "host": host, "counts": self.aged(&self.prior, &engines.uses())})
     }
 
     /// Route counts as a state keeps them, [layer, expert, passes] for each expert counted: `prior` (layer-major) aged by what
@@ -147,8 +134,6 @@ impl Warm {
             counts
         };
         self.prior = read("counts");
-        // (a state saved before these were kept has none: its counts may hold runs with experts left out)
-        self.full_prior = read("full_counts");
         // (the passes of the start-up's own prompt say nothing of a later run's)
         engines.clear_uses();
         self.pending = (vram.into(), host.into());
@@ -520,26 +505,5 @@ mod tests {
         assert_eq!(warm.state(&stores)["counts"], json!([[0, 3, 6], [1, 0, 1], [1, 2, 3]]));
         stores.uses = vec![(0, 3, 20), (1, 0, 1)];
         assert_eq!(warm.state(&stores)["counts"], json!([[0, 3, 23], [1, 0, 1], [1, 2, 2]]));
-    }
-
-    /// Decides: the counts --expert-keep ranks by (`full_counts`) take only a run with every expert's uses, aged as `counts` are;
-    /// a run with experts left out keeps them as they were (it never uses those), and a state without them starts none.
-    #[test]
-    fn the_counts_with_every_expert_take_only_such_runs() {
-        let given = json!({"vram": [], "host": [], "counts": [[0, 3, 5], [1, 2, 4]], "full_counts": [[0, 1, 6]]});
-        let mut stores = Stores::new(3, 0);
-        let mut all = Warm::new(2, 4);
-        all.start(&mut stores, &given).unwrap();
-        stores.uses = vec![(0, 3, 2)];
-        assert_eq!(all.state(&stores)["full_counts"], json!([[0, 1, 5], [0, 3, 2]]), "aged by 6 of 8, then the run's");
-        let mut kept = Warm::new(2, 4).counting_all(false);
-        kept.start(&mut stores, &given).unwrap();
-        stores.uses = vec![(0, 3, 2)];
-        assert_eq!(kept.state(&stores)["full_counts"], json!([[0, 1, 6]]), "a run with experts left out adds nothing");
-        assert_eq!(kept.state(&stores)["counts"], json!([[0, 3, 6], [1, 2, 3]]), "its own counts still go on");
-        let mut old = Warm::new(2, 4);
-        old.start(&mut stores, &json!({"vram": [], "host": [], "counts": [[0, 3, 5]]})).unwrap();
-        stores.uses = Vec::new();
-        assert_eq!(old.state(&stores)["full_counts"], json!([]), "an earlier state's counts may hold runs with experts left out");
     }
 }

@@ -695,7 +695,8 @@ fn main() -> Result<(), String> {
         println!("drive reader: {r_reads} chunks, {gb:.3} GB, read_sum={read_s:.2} s, verify_sum={verify_s:.2} s (verify_share={:.1}%)",
                  100.0 * verify_s / (read_s + verify_s).max(1e-9));
     }
-    if counts.pruned_accesses > 0 {
+    // (excluded outright, a left-out expert is never taken; under the penalty the router takes one where it wants it by more)
+    if counts.pruned_accesses > 0 && expert_keep.as_ref().is_none_or(|keep| keep.penalty().is_none()) {
         return Err(format!("pruned_accesses must be 0, observed {}", counts.pruned_accesses));
     }
     for engine in &mut engines {

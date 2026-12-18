@@ -1044,12 +1044,8 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
             if !super::ranking_1214::is_1214_header(&files.header) {
                 return Err("STRAYDOG_EXPERT_KEEP is supported only on DeepSeek-V4.1-Flash-1214".into());
             }
-            // (the experts the server's own ranking leaves out where it passed them, else the built-in table's)
-            let table = match super::ranking_1214::expert_keep_masked_env()? {
-                Some(masked) => super::ranking_1214::ExpertKeep::with_masked(count, &masked)?,
-                None => super::ranking_1214::ExpertKeep::new(count)?,
-            };
-            let table = table.with_penalty(super::ranking_1214::expert_keep_penalty_env()?)?;
+            let table = super::ranking_1214::ExpertKeep::new(count)?
+                .with_penalty(super::ranking_1214::expert_keep_penalty_env()?)?;
             Some(std::sync::Arc::new(table))
         }
         None => None,

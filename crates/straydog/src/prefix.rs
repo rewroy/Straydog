@@ -68,8 +68,7 @@ fn facts<'a>(settings: &Settings, ready: &'a Value, build: &'a str) -> Option<Fa
         devices: format!("{} split {}", settings.gpu.iter().map(usize::to_string).collect::<Vec<_>>().join(","), placement["split_mode"]),
         drafts: ready["speculative_drafts"].to_string(),
         // (these change the numbers a state holds, not its layout; expert-keep appended only where the worker left experts out,
-        // with the table it left out (the server's own ranking, or the built-in one): a start asked for a keep that ran every
-        // expert, while its counts were too few, keeps the keys of one never asked)
+        // with the table it reports, the penalty included: states made under one table and penalty never mix with another's)
         numerics: match (placement["expert_keep"]["keep"].as_u64(), placement["expert_keep"]["table"].as_str()) {
             (Some(keep), Some(table)) => format!(
                 "gemm {:?} min-batch {} expert-floor {:?} engram {:?} expert-keep {keep}@{table}",
