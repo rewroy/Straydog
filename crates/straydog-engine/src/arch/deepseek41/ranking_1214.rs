@@ -817,6 +817,44 @@ pub fn parse_expert_keep(raw: &str) -> Result<Option<usize>, String> {
     Ok(Some(count))
 }
 
+/// Default finite router-bias penalty subtracted from left-out experts (`bias - delta`).
+/// DeepSeek-V4.1 routes by `sqrt(softplus(x)) + bias` and weights by unbiased `sqrt(softplus(x))`,
+/// so a finite penalty suppresses marginal routes while letting strong specialist activations jump
+/// the threshold with zero routing-weight distortion. 0.5, a step below where answers begin to end at
+/// a second `</think>` (teacher forced at keep 320 on the built-in ranking, 2x R9700, UD-IQ2_XXS: one
+/// reply's end P(</think>) 0.002 at 0.6 and 0.5, 0.089 at 0.7; every expert 0.001).
+pub const DEFAULT_SOFT_PENALTY: f32 = 0.5;
+
+/// Parse `STRAYDOG_EXPERT_KEEP_PENALTY`: finite positive float (`bias - delta` soft penalty),
+/// or `hard` / `none` / `inf` for `-1e30` hard exclusion.
+pub fn parse_expert_keep_penalty(raw: &str) -> Result<Option<f32>, String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("hard")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("inf")
+    {
+        return Ok(None);
+    }
+    let delta: f32 = trimmed.parse().map_err(|_| {
+        format!("expert_keep penalty {raw:?}: expected a positive float (e.g. 0.6) or `hard`")
+    })?;
+    if !delta.is_finite() || delta <= 0.0 {
+        return Err(format!("expert_keep penalty {raw:?}: expected a finite positive float or `hard`"));
+    }
+    Ok(Some(delta))
+}
+
+/// Read `STRAYDOG_EXPERT_KEEP_PENALTY` from the environment; defaults to [`DEFAULT_SOFT_PENALTY`] (`0.5`).
+pub fn expert_keep_penalty_env() -> Result<Option<f32>, String> {
+    match std::env::var("STRAYDOG_EXPERT_KEEP_PENALTY") {
+        Ok(value) if !value.trim().is_empty() => parse_expert_keep_penalty(&value),
+        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(Some(DEFAULT_SOFT_PENALTY)),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("STRAYDOG_EXPERT_KEEP_PENALTY is not valid UTF-8".into())
+        }
+    }
+}
+
 /// Read `STRAYDOG_EXPERT_KEEP` from the environment, if set and non-empty.
 pub fn expert_keep_env() -> Result<Option<usize>, String> {
     match std::env::var("STRAYDOG_EXPERT_KEEP") {
@@ -892,6 +930,20 @@ pub struct ExpertKeep {
     keep: usize,
     allowed: Box<[[bool; EXPERTS]; LAYERS]>,
     kept_sorted: Box<[Vec<usize>; LAYERS]>,
+    /// Base table identifier before any soft-penalty suffix: [`RANKING_1214_ID`].
+    base_id: String,
+    /// Full cache-separating identifier (includes `-p{delta}` when soft penalty is active).
+    id: String,
+    /// Optional finite penalty subtracted from left-out experts' router biases (`orig - delta`);
+    /// `None` applies hard [`MASK_BIAS`] (`-1e30`) exclusion.
+    penalty: Option<f32>,
+}
+
+fn format_table_id(base_id: &str, penalty: Option<f32>) -> String {
+    match penalty {
+        Some(delta) => format!("{base_id}-p{delta}"),
+        None => base_id.to_string(),
+    }
 }
 
 impl ExpertKeep {
@@ -919,15 +971,34 @@ impl ExpertKeep {
             .into_boxed_slice()
             .try_into()
             .expect("LAYERS elements");
-        Ok(Self { keep, allowed, kept_sorted })
+        let penalty = Some(DEFAULT_SOFT_PENALTY);
+        let base_id = RANKING_1214_ID.to_string();
+        let id = format_table_id(&base_id, penalty);
+        Ok(Self { keep, allowed, kept_sorted, base_id, id, penalty })
+    }
+
+    /// Override the soft bias penalty (`Some(delta)` subtracts `delta`, `None` applies hard `-1e30` exclusion).
+    pub fn with_penalty(mut self, penalty: Option<f32>) -> Result<Self, String> {
+        if let Some(delta) = penalty {
+            if !delta.is_finite() || delta <= 0.0 {
+                return Err(format!("expert_keep penalty {delta}: expected a finite positive float"));
+            }
+        }
+        self.penalty = penalty;
+        self.id = format_table_id(&self.base_id, self.penalty);
+        Ok(self)
+    }
+
+    pub fn penalty(&self) -> Option<f32> {
+        self.penalty
     }
 
     pub fn keep(&self) -> usize {
         self.keep
     }
 
-    pub fn table_id(&self) -> &'static str {
-        RANKING_1214_ID
+    pub fn table_id(&self) -> &str {
+        &self.id
     }
 
     /// Whether `(layer, expert)` is retained (always indexed by global layer 0..40 and expert 0..384).
@@ -943,7 +1014,8 @@ impl ExpertKeep {
     }
 
     /// Single canonical bias masking helper for text (`exp_probs_b.bias`) and vision (`exp_probs_b_vl.bias`).
-    /// Overwrites pruned experts with `MASK_BIAS` (-1e30) while preserving retained entries bit-for-bit.
+    /// Subtracts the finite soft penalty from left-out experts (or overwrites with `MASK_BIAS` `-1e30`
+    /// when `penalty` is `None`) while preserving retained entries bit-for-bit.
     pub fn mask_bias(&self, layer: usize, data: &[u8]) -> Result<Vec<u8>, String> {
         if layer >= LAYERS {
             return Err(format!("expert_keep: layer {layer} out of range 0..{LAYERS}"));
@@ -959,7 +1031,14 @@ impl ExpertKeep {
         let mut out = data.to_vec();
         for expert in 0..EXPERTS {
             if !self.allowed[layer][expert] {
-                out[expert * 4..expert * 4 + 4].copy_from_slice(&mask_bytes);
+                let slot = &mut out[expert * 4..expert * 4 + 4];
+                match self.penalty {
+                    Some(delta) => {
+                        let orig = f32::from_le_bytes(slot.try_into().unwrap());
+                        slot.copy_from_slice(&(orig - delta).to_le_bytes());
+                    }
+                    None => slot.copy_from_slice(&mask_bytes),
+                }
             }
         }
         Ok(out)
@@ -1021,27 +1100,57 @@ mod tests {
     #[test]
     fn mask_bias_overwrites_only_pruned_experts_bit_for_bit() {
         let keep = ExpertKeep::new(320).unwrap();
+        assert_eq!(keep.penalty(), Some(DEFAULT_SOFT_PENALTY));
+        assert_eq!(keep.table_id(), format!("{RANKING_1214_ID}-p{DEFAULT_SOFT_PENALTY}"));
         let original: Vec<u8> = (0..EXPERTS as u32)
             .flat_map(|i| ((i as f32) * 0.125 - 10.0).to_le_bytes())
             .collect();
-        let masked = keep.mask_bias(7, &original).unwrap();
-        assert_eq!(masked.len(), original.len());
+        let soft = keep.mask_bias(7, &original).unwrap();
+        assert_eq!(soft.len(), original.len());
+        let hard_keep = keep.clone().with_penalty(None).unwrap();
+        assert_eq!(hard_keep.table_id(), RANKING_1214_ID);
+        let hard = hard_keep.mask_bias(7, &original).unwrap();
         let mut kept_count = 0;
         let mut pruned_count = 0;
         for e in 0..EXPERTS {
             let orig = &original[e * 4..e * 4 + 4];
-            let got = &masked[e * 4..e * 4 + 4];
+            let orig_val = f32::from_le_bytes(orig.try_into().unwrap());
+            let got_soft = &soft[e * 4..e * 4 + 4];
+            let got_hard = &hard[e * 4..e * 4 + 4];
             if keep.allows(7, e) {
-                assert_eq!(got, orig);
+                assert_eq!(got_soft, orig);
+                assert_eq!(got_hard, orig);
                 kept_count += 1;
             } else {
-                assert_eq!(f32::from_le_bytes(got.try_into().unwrap()), MASK_BIAS);
+                assert_eq!(f32::from_le_bytes(got_soft.try_into().unwrap()), orig_val - DEFAULT_SOFT_PENALTY);
+                assert_eq!(f32::from_le_bytes(got_hard.try_into().unwrap()), MASK_BIAS);
                 pruned_count += 1;
             }
         }
         assert_eq!((kept_count, pruned_count), (320, 64));
         assert_eq!(keep.kept_sorted(7).len(), 320);
         assert!(keep.kept_sorted(7).windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn parse_expert_keep_penalty_handles_floats_hard_and_invalid() {
+        assert_eq!(parse_expert_keep_penalty("0.6").unwrap(), Some(0.6));
+        assert_eq!(parse_expert_keep_penalty(" 0.5 ").unwrap(), Some(0.5));
+        assert_eq!(parse_expert_keep_penalty("hard").unwrap(), None);
+        assert_eq!(parse_expert_keep_penalty("HARD").unwrap(), None);
+        assert_eq!(parse_expert_keep_penalty("none").unwrap(), None);
+        assert_eq!(parse_expert_keep_penalty("inf").unwrap(), None);
+        assert!(parse_expert_keep_penalty("0").is_err());
+        assert!(parse_expert_keep_penalty("-0.5").is_err());
+        assert!(parse_expert_keep_penalty("NaN").is_err());
+        assert!(parse_expert_keep_penalty("abc").is_err());
+        let p05 = ExpertKeep::new(320).unwrap().with_penalty(Some(0.5)).unwrap();
+        let p06 = ExpertKeep::new(320).unwrap().with_penalty(Some(0.6)).unwrap();
+        let hard = ExpertKeep::new(320).unwrap().with_penalty(None).unwrap();
+        assert_ne!(p05.table_id(), p06.table_id());
+        assert_ne!(p06.table_id(), hard.table_id());
+        assert_eq!(p05.table_id(), format!("{RANKING_1214_ID}-p0.5"));
+        assert_eq!(ExpertKeep::new(320).unwrap().table_id(), p05.table_id(), "the default is 0.5");
     }
 
     #[test]

@@ -85,20 +85,20 @@ impl Warm {
         let (mut vram, mut host) = (older(&self.pending.0), older(&self.pending.1));
         vram.extend(held_vram);
         host.extend(held_host);
-        json!({"vram": vram, "host": host, "counts": self.counts_to_save(engines)})
+        json!({"vram": vram, "host": host, "counts": self.aged(&self.prior, &engines.uses())})
     }
 
-    /// The route counts a state keeps, as [layer, expert, passes] for each expert counted.
-    fn counts_to_save<E: Engines>(&self, engines: &E) -> Vec<[u64; 3]> {
+    /// Route counts as a state keeps them, [layer, expert, passes] for each expert counted: `prior` (layer-major) aged by what
+    /// `uses` adds to them, plus `uses`.
+    fn aged(&self, prior: &[u32], uses: &[(usize, usize, u32)]) -> Vec<[u64; 3]> {
         let (layers, experts) = (self.layers, self.experts);
-        let uses = engines.uses();
-        let (had, ran) = (self.prior.iter().map(|&count| u64::from(count)).sum::<u64>(), uses.iter().map(|use_| u64::from(use_.2)).sum::<u64>());
+        let (had, ran) = (prior.iter().map(|&count| u64::from(count)).sum::<u64>(), uses.iter().map(|use_| u64::from(use_.2)).sum::<u64>());
         let keep = kept_share(had, ran);
         let mut counts = vec![0u32; layers * experts];
-        for (count, &before) in counts.iter_mut().zip(&self.prior) {
+        for (count, &before) in counts.iter_mut().zip(prior) {
             *count = (f64::from(before) * keep).round() as u32;
         }
-        for (layer, expert, passes) in uses {
+        for &(layer, expert, passes) in uses {
             if layer < layers && expert < experts {
                 let count = &mut counts[layer * experts + expert];
                 *count = count.saturating_add(passes);
@@ -122,14 +122,18 @@ impl Warm {
                 .collect())
         };
         let (vram, host) = engines.fit_warm(pairs("vram")?.into(), pairs("host")?.into());
-        self.prior = vec![0; layers * experts];
-        for count in state.get("counts").and_then(Value::as_array).into_iter().flatten() {
-            let (Some(layer), Some(expert), Some(passes)) = (count.get(0).and_then(Value::as_u64), count.get(1).and_then(Value::as_u64),
-                                                              count.get(2).and_then(Value::as_u64)) else { continue };
-            if (layer as usize) < layers && (expert as usize) < experts {
-                self.prior[layer as usize * experts + expert as usize] = passes.min(u64::from(u32::MAX)) as u32;
+        let read = |key: &str| {
+            let mut counts = vec![0u32; layers * experts];
+            for count in state.get(key).and_then(Value::as_array).into_iter().flatten() {
+                let (Some(layer), Some(expert), Some(passes)) = (count.get(0).and_then(Value::as_u64), count.get(1).and_then(Value::as_u64),
+                                                                  count.get(2).and_then(Value::as_u64)) else { continue };
+                if (layer as usize) < layers && (expert as usize) < experts {
+                    counts[layer as usize * experts + expert as usize] = passes.min(u64::from(u32::MAX)) as u32;
+                }
             }
-        }
+            counts
+        };
+        self.prior = read("counts");
         // (the passes of the start-up's own prompt say nothing of a later run's)
         engines.clear_uses();
         self.pending = (vram.into(), host.into());

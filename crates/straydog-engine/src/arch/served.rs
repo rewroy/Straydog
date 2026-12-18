@@ -674,7 +674,7 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
         generated.insert(next);
         emit(next);
         done.emitted += 1;
-        if done.emitted == max_new {
+        if done.emitted == max_new || cancelled() {
             break;
         }
         let mut probabilities = Vec::new();
@@ -762,7 +762,7 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
             }
             emit(draft);
             done.emitted += 1;
-            if done.emitted == max_new {
+            if done.emitted == max_new || cancelled() {
                 (kept, stop) = (index, true);
                 break;
             }

@@ -162,8 +162,16 @@ struct Class {
     hosts: usize,
     /// Emptied host slots, oldest first (their uploads finish in that order).
     host_free: VecDeque<usize>,
-    /// Host slots holding an expert (read or written back), by last use.
+    /// Host slots holding a hot (allowed) expert (read or written back), by last use.
     host_lru: BTreeSet<(u64, usize)>,
+    /// Host slots holding a cold (soft-penalized, `!allowed`) expert, by last use, strictly
+    /// disjoint from `host_lru` / `copies` and capped at `cold_capacity` so repeated topic-local
+    /// cold recalls hit host RAM without ever evicting the resident hot working set.
+    cold_lru: BTreeSet<(u64, usize)>,
+    /// Maximum host slots `cold_lru` may retain in this class (0 when `host_capacity == 0`).
+    cold_capacity: usize,
+    /// Number of routed layers sharing this size class (used to size `cold_capacity`).
+    layers: usize,
     /// Those of `host_lru` whose expert a VRAM slot holds too: its eviction writes nothing back,
     /// and a host slot needed comes from here first (the tier then still holds what it alone holds).
     copies: BTreeSet<(u64, usize)>,
@@ -171,6 +179,15 @@ struct Class {
     /// changes from which they may be looked for again.
     spare: Vec<usize>,
     spare_at: u64,
+}
+
+/// Cap on cold (`!allowed`) experts cached in a class's host tier: up to 16 per layer
+/// (640 experts ≈ 6.5 GiB across 40 layers of UD-IQ2_XXS), bounded to 1/8 of `host_capacity`.
+pub(super) fn cold_capacity(host_capacity: usize, layers: usize) -> usize {
+    if host_capacity == 0 {
+        return 0;
+    }
+    layers.saturating_mul(16).min(host_capacity / 8)
 }
 
 /// How deep from the cold end of a class's LRU order a newly filled expert goes in, in thousandths of the class's slots (0: as just
@@ -432,10 +449,13 @@ impl DeviceExperts {
                 place: None,
                 taken_back: false,
             }));
+            let class_layers = shares[index] as usize;
+            let cold_cap = cold_capacity(host_capacity, class_layers);
             classes.push(Class {
                 vram_bytes, host_bytes, vram: gpu.buffer(vram_bytes * count as u64)?, first, count, lent_active: 0, free: (first..first + count).collect(),
                 lru: BTreeSet::new(), reserve, host_capacity, per_arena, arenas: Vec::new(), pinner: Some(pinner), hosts: 0,
-                host_free: VecDeque::new(), host_lru: BTreeSet::new(), copies: BTreeSet::new(), spare: Vec::new(), spare_at: 0,
+                host_free: VecDeque::new(), host_lru: BTreeSet::new(), cold_lru: BTreeSet::new(), cold_capacity: cold_cap, layers: class_layers,
+                copies: BTreeSet::new(), spare: Vec::new(), spare_at: 0,
             });
         }
         let (done_tx, done_rx) = channel();
@@ -466,6 +486,11 @@ impl DeviceExperts {
     pub fn set_allowed(&mut self, allowed: Arc<dyn Fn(usize, usize) -> bool + Send + Sync>, strict: bool) {
         self.allowed = Some(allowed);
         self.strict_allowed = strict;
+    }
+
+    #[inline]
+    pub(super) fn is_allowed(&self, key: Key) -> bool {
+        self.allowed.as_ref().is_none_or(|allowed| allowed(key.0 as usize, key.1 as usize))
     }
 
     pub(super) fn check_allowed(&mut self, layer: usize, expert: usize) -> Result<()> {
@@ -578,9 +603,14 @@ impl DeviceExperts {
         self.clock += 1;
         let entry = &mut self.host[host];
         let class = &mut self.classes[entry.class];
-        class.host_lru.remove(&(entry.used, host));
-        entry.used = self.clock;
-        class.host_lru.insert((entry.used, host));
+        if class.cold_lru.remove(&(entry.used, host)) {
+            entry.used = self.clock;
+            class.cold_lru.insert((entry.used, host));
+        } else {
+            class.host_lru.remove(&(entry.used, host));
+            entry.used = self.clock;
+            class.host_lru.insert((entry.used, host));
+        }
         Ok(Some(roles))
     }
 

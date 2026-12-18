@@ -67,15 +67,14 @@ fn facts<'a>(settings: &Settings, ready: &'a Value, build: &'a str) -> Option<Fa
                            placement["prefill_batch_size"]),
         devices: format!("{} split {}", settings.gpu.iter().map(usize::to_string).collect::<Vec<_>>().join(","), placement["split_mode"]),
         drafts: ready["speculative_drafts"].to_string(),
-        // (these change the numbers a state holds, not its layout; append expert-keep only when
-        // active so existing kept conversations for default None keep identical keys)
-        numerics: match settings.expert_keep {
-            Some(keep) => format!(
-                "gemm {:?} min-batch {} expert-floor {:?} engram {:?} expert-keep {}@{}",
+        // (these change the numbers a state holds, not its layout; expert-keep appended only where the worker left experts out,
+        // with the table it reports, the penalty included: states made under one table and penalty never mix with another's)
+        numerics: match (placement["expert_keep"]["keep"].as_u64(), placement["expert_keep"]["table"].as_str()) {
+            (Some(keep), Some(table)) => format!(
+                "gemm {:?} min-batch {} expert-floor {:?} engram {:?} expert-keep {keep}@{table}",
                 settings.gemm, settings.gemm_min_batch, settings.expert_floor, settings.engram,
-                keep, straydog_engine::arch::deepseek41::ranking_1214::RANKING_1214_ID,
             ),
-            None => format!("gemm {:?} min-batch {} expert-floor {:?} engram {:?}", settings.gemm, settings.gemm_min_batch, settings.expert_floor, settings.engram),
+            _ => format!("gemm {:?} min-batch {} expert-floor {:?} engram {:?}", settings.gemm, settings.gemm_min_batch, settings.expert_floor, settings.engram),
         },
     })
 }
@@ -473,12 +472,18 @@ mod tests {
         });
         let base = lasting_description(&settings, &ready).unwrap();
         assert!(!base.contains("expert-keep"), "default None must not alter existing lasting keys: {base}");
+        // (asked for, but the worker ran every expert: the keys of a start never asked)
         settings.expert_keep = Some(320);
-        let kept320 = lasting_description(&settings, &ready).unwrap();
+        assert_eq!(lasting_description(&settings, &ready).unwrap(), base);
+        let left_out = |keep: u64, table: &str| {
+            let mut ready = ready.clone();
+            ready["placement"]["expert_keep"] = json!({"keep": keep, "table": table});
+            lasting_description(&settings, &ready).unwrap()
+        };
+        let kept320 = left_out(320, straydog_engine::arch::deepseek41::ranking_1214::RANKING_1214_ID);
         assert!(kept320.contains(&format!("expert-keep 320@{}", straydog_engine::arch::deepseek41::ranking_1214::RANKING_1214_ID)), "{kept320}");
         assert_ne!(base, kept320);
-        settings.expert_keep = Some(256);
-        let kept256 = lasting_description(&settings, &ready).unwrap();
-        assert_ne!(kept320, kept256);
+        assert_ne!(kept320, left_out(256, straydog_engine::arch::deepseek41::ranking_1214::RANKING_1214_ID));
+        assert_ne!(kept320, left_out(320, "0badc0de"), "another table, other states");
     }
 }

@@ -613,6 +613,22 @@ token) and past a forced call's opening (§6.3).
     distribution without the refused tokens. A point proposal it refuses is not verified at all.
   - Qwen3.8's head otherwise gives a verification's rows as an argmax or a top k picked on the GPU, which cannot be masked:
     a request that suppresses reads the rows' whole logits instead. No `suppress`, nothing changes.
+- **A second `</think>` ends the reply** (`constraint.rs`, `worker_on_demand.rs`). A reply that does not reason refuses
+  the template's `</think>` added token (`Constraint::closing_once`). In a reply that reasons, a second `</think>` written
+  after the answer's first word, outside a tool call, ends the reply unsent, as an end of sentence would; before that word
+  (line breaks before a tool call's opening are none) or inside a call it is let go and the reply goes on. DeepSeek-V4.1-Flash-1214
+  with experts left out (`--expert-keep`) put it where an answer should end (teacher forced `P(</think>)` 0.15–0.58 against
+  0.001–0.007 with all 384 experts; the end of sentence and it together 0.81–0.98). The worker strips `</think>` from deltas,
+  so the model restarted its answer from token 0 when it went unseen, and when it was refused the model, still believing it
+  reasoned, restated its answer until `max_tokens` (5 of 11 replies at keep 320); ending there, 11 of 11 ended.
+- **Loop guard** (`loop_guard.rs`, `worker.rs`, `worker_on_demand.rs`). Watches reply tokens for back-to-back repeating
+  blocks (answer: 4 copies under 32 tokens or 3 longer, at least 64 tokens, or 6 identical Latin word tokens; reasoning:
+  5 / 4 copies, at least 128 tokens) and holds candidate copies back so they never reach the client. When a loop triggers,
+  generation stops, unsent copies are dropped, the sequence rewinds to the kept prefix with constraints replayed
+  (preserving `Constraint::closing_once` and request constraints) and the loop-opening token banned for
+  `max(2 × period, 32)` tokens; a third loop ends the reply (`STRAYDOG_LOOP_GUARD=0` turns it off). Tool-call spans
+  (`<tool_call>…</tool_call>`, DSML `<｜DSML｜ calls>\n…</｜DSML｜ calls>`, and Inkling
+  `<|content_invoke_tool_json|>…<|end_message|>`) are exempt so repetitive file contents in tool arguments are not cut.
 
 ### 6.4 The system block's state across starts (Windows and Linux)
 
@@ -883,35 +899,78 @@ per device with their prefill batch of 16384 (the arena for a pass's rows is len
 and a 102.2 GiB host tier (12,629 experts' worth, of 15,360).
 
 **Dynamic routed-expert masking (`--expert-keep`, DeepSeek-V4.1-Flash-1214).** Opt-in (`256..=384`,
-default off / `all`). Rather than redistributing pruned GGUFs, Straydog masks the `384 - N`
-lowest-frequency routed experts per layer at runtime using an embedded 40 × 384 per-layer ranking
-(`arch/deepseek41/ranking_1214.rs`, table ID `40a903ea`) derived from empirical routing counts on
-DeepSeek-V4.1-Flash-1214:
+default off / `all`). Rather than redistributing pruned GGUFs, Straydog leaves the `384 - N`
+lowest-ranked routed experts per layer out of residency at runtime and lowers their router bias, from
+the first start:
+- **Ranking.** The embedded 40 × 384 ranking (`arch/deepseek41/ranking_1214.rs`, table ID
+  `40a903ea`, counted on other text). Excluded outright, it left out experts Japanese agent replies use:
+  at 320 a file the agent wrote drew a near-flat distribution where every expert writes a number
+  (teacher forced: `'旬' 0.016`, `'般若' 0.014` against `'8' 0.572 / '9' 0.329`). Under the penalty
+  (below) a reply still takes such an expert where it wants it, so the ranking mostly decides how often
+  one is read from the drive. A ranking counted by the server itself while it ran every expert, applied
+  at the next start once 5,000,000 uses were counted (2026-12-18), did no better under the penalty
+  (same endings, same clean code, same decode and drive reads per token) while it made `--expert-keep`
+  wait for a run with every expert and a restart; it was removed.
 - **Fail-closed model guard.** Before masking, the engine hashes all 40 layers' raw F32
   `blk.{l}.exp_probs_b.bias` tensors and verifies the SHA-256 against the pinned 1214 fingerprint,
   rejecting non-1214 models or mismatched checkpoints.
-- **Masking and residency.** Masked entries are set to `-1e30f32` in both text (`exp_probs_b.bias`)
-  and vision (`exp_probs_b_vl.bias`) router bias uploads (the GPU router computes `scores + bias`
-  in F32 with SqrtSoftplus gating and top-8 selection, so `-1e30` never produces NaN and prevents
-  selection). Physical expert IDs (`0..384`) stay untouched; `active_experts = N` scopes VRAM/host
+- **Masking and residency.** Left-out entries are lowered by 0.5 (`STRAYDOG_EXPERT_KEEP_PENALTY`;
+  `hard` sets `-1e30f32`) in both text (`exp_probs_b.bias`) and vision (`exp_probs_b_vl.bias`) router
+  bias uploads. The GPU router computes `scores + bias` in F32 with SqrtSoftplus gating and top-6
+  selection, the weights from the unbiased scores, so a left-out expert is taken only where its score
+  beats the sixth by more than the penalty, at its own weight. One so taken is read from the drive into
+  a bounded cold pool inside the host tier (`cold_lru`, at most 16 a layer), never written back over the
+  kept experts nor listed in the warm-up state. Physical expert IDs (`0..384`) stay untouched; `active_experts = N` scopes VRAM/host
   residency planning, warm-fill ordering, next-layer prefetching, and runtime slot assertions
-  (`pruned_accesses == 0`). When unset, router biases use the unchanged zero-copy path and prefix/
-  kept-conversation cache keys remain byte-for-byte identical; when set, `expert-keep N@40a903ea` is
-  appended to cache keys so masked and unmasked states never mix.
+  (`pruned_accesses == 0` when excluded outright). When unset, router biases use the unchanged
+  zero-copy path and prefix/kept-conversation cache keys remain byte-for-byte identical; when set, the
+  table the worker reports (`expert-keep 320@40a903ea-p0.5`) is appended to cache keys so states made
+  under different masks or penalties never mix.
 - **Measurements (two R9700 32 GiB GPUs + 128 GiB host RAM, single NVMe SSD, DSpark enabled).**
   On `UD-IQ2_XXS`, `--expert-keep 320` keeps teacher-forced KL(384 ‖ 320) mean at `0.0931`
   (top-1 agreement `84.85%`, PPL `47.53 → 47.69`, `+0.3%`) while preserving speculative bit-exactness
   (DSpark on/off identical tokens hash). Cold 30K prefill improves `34.8 s → 31.1 s (+12%)`, warm
   30K prefill `12.3 s → 9.9 s (+24%)`, and warm decode `45.9 → 69.7 tok/s (+52%)` as the active
   working set (12,800 vs. 15,360 experts) fits inside VRAM + host RAM with zero host-tier drops.
-  Lower cutoffs degrade quality more steeply (`288`: PPL `+6.9%`; `256`: PPL `+23.1%`), making `320`
-  the recommended setting. With 6-row verify and RDNA4 `Q8_0`/`IQ2_S`/`IQ3_XXS` kernels (v0.1.29),
+  Lower cutoffs degrade quality more steeply (`288`: PPL `+6.9%`; `256`: PPL `+23.1%`). With 6-row verify and RDNA4 `Q8_0`/`IQ2_S`/`IQ3_XXS` kernels (v0.1.29),
   warm 30K prefill reaches `9.77 s` (`3,072 tok/s`), and a 60-request coding-agent session on
   `UD-IQ2_XXS` (`14,174`–`166,821` tokens, `135,774` generated tokens) achieves median decode
   `73.0 tok/s` (`63.8`–`96.8` middle 80%, peak `101.3 tok/s`, `68.9 tok/s` above 150K), median
   TTFT `1.27 s`, and median prefill `969 tok/s` (`2,204 tok/s` on a 20K prompt) with `0 MB`
   routed-expert disk reads and `0` host-tier drops. On `UD-IQ1_M`, `--expert-keep 320` raises
   warm decode from `72.4` to `84.3 tok/s (+16.4%)` and warm 2K/12K prefill by `+26%` / `+14%`.
+- **Where an answer should end** (2026-12-18, Japanese agent replies of 29K–185K tokens of context,
+  teacher forced). Excluding any experts outright moves an answer's end from the end of sentence to a
+  second `</think>`: `P(</think>)` `0.15`–`0.58` at 320–368 (16 experts a layer are enough), against
+  `0.001`–`0.007` with every expert, whichever ranking, whether or not BOS's own experts are kept, and
+  whether layers 0–7 are kept whole with the rest at 304 (each 8-layer band alone was harmless: the
+  drift adds up). A finite penalty mostly restores it. At 320 on the built-in ranking, teacher forced
+  on four cut replies (three answers' ends and a row where a file gets a digit), KL to every expert is
+  `0.0029`–`0.0230` at 0.5, `0.0036`–`0.0249` at 0.6 and `0.0049`–`0.0282` at 0.7, the ends'
+  `P(</think>)` at most `0.009`, `0.013` and `0.089` (every expert `0.007`), and the digit stays 1.000;
+  left-out experts are taken 74,376, 63,100 and 53,396 times, the drive read 38,664, 37,058 and 35,392
+  times. Hence the default 0.5, a step below the edge. A ranking counted by the server itself did no
+  better (0.6: `0.913 / 0.007` on the same end, 0.7: `0.072` on another).
+  Served with sampling (2x R9700, `UD-IQ2_XXS`, an agent's own requests, a reply ended at a second
+  `</think>`): to a "reconsider your answer" request at 173K tokens, a reply wrote its answer again in
+  other words (beyond the loop guard, which catches exact copies) 3 of 25 times at 0.5 and 1 of 17 at
+  0.6 (once more ended at a second `</think>`), 0 of 8 each at 0.4 and 0.3, against 0 of 19 with every
+  expert and about 1 in 4 excluded outright (a lower penalty reads the drive more: 0.3–0.9 times a token
+  after the first turn at 0.3, decode 78–81 tok/s on the 90K–115K-token requests); number-heavy code written by the agent carried no stray characters (0 of 6, against
+  2 of 6 excluded outright: '四肢?', '谓语?'); general chat and code requests in Japanese and English and
+  another agent harness's file writing came out clean. Decode ran 83–95 tok/s on 90K–115K-token requests
+  at 0.5 and at 0.6 (a 711-token reply 68; excluded outright 86–89, every expert 72), 0.1–0.4 drive
+  reads a token after the first turn; the first reply after a 173K-token prompt ran 42–54 tok/s (the
+  server's own ranking 52–57, every expert 33). Prefill of 102K tokens took 44–47 s with idle cold slots
+  taken first in five of six runs and 141 s in one (141 s every time before).
+  With the host tier held to 40 GiB (`--expert-ram 40`, a machine of about 64 GB RAM, where the kept
+  experts do not fit), 320 decoded 26.7–48.8 tok/s against 19.9–38.9 with every expert, faster in 4 of
+  5 requests (the canvas request slower, 26.7 against 34.7), reading the drive 7.4–12.2 times a token
+  against 10.1–17.1. On one R9700 at `--vram 14` (as a 16 GB card) `UD-IQ1_M` does not start with or
+  without `--expert-keep`: its dense part, 15.6 GB, leaves no VRAM for the experts' store.
+  A cold pool sized from what the host tier holds beyond the kept experts (about 32 a layer while
+  decoding on 128 GiB, 16 after a long prompt) read the drive about 10% less than 16 a layer but wrote
+  back more and decoded no faster (2026-12-19); it is not in this version.
 
 ### 7.2 Passes
 

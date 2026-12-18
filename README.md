@@ -204,12 +204,23 @@ eighth of a small card + 256 MiB, or 2 GiB on 16 GB+ cards, on Windows). Overrid
     when host lock budgets are tight.
   - `STRAYDOG_CHECKPOINTS` / `STRAYDOG_CHECKPOINT_GIB` — increase DeepSeek-V4.1's in-memory
     conversation checkpoint pool (default: 4 conversations in 2 GiB).
+  - `STRAYDOG_LOOP_GUARD=0` — disable the automatic repetition loop guard (enabled by default across
+    all workers; holds repeating runs before streaming, rewinds with the loop-opening token banned,
+    and exempts tool-call bodies).
   - `--expert-keep N` (`STRAYDOG_EXPERT_KEEP` / `expert_keep` in `config.toml`; default `all` / `384`) —
-    opt-in dynamic routed-expert masking for **DeepSeek-V4.1-Flash-1214** (`256..=384`, recommended
-    `320`). Masks the lowest-frequency routed experts per layer at runtime via router bias (`-1e30`)
-    without modifying GGUF files, reducing SSD reads and host-tier evictions while keeping standard
-    exact routing when unset. Rejected on other models and on GGUFs whose router biases do not match
-    the 1214 fingerprint.
+    opt-in routed-expert pruning for **DeepSeek-V4.1-Flash-1214** (`256..=384`; `320` is the setting
+    measured, the one whose 12,800 experts fit 2x 32 GiB VRAM and 128 GiB RAM together), in effect from
+    the first start. In every layer the `384 - N` experts lowest in the built-in ranking are left out of
+    residency, and their router bias is lowered by 0.5 (`STRAYDOG_EXPERT_KEEP_PENALTY`, or `hard` to
+    exclude them outright): the router still takes one where it wants it by more than that, read from
+    the drive and cached apart from the kept experts. No GGUF is modified; standard exact routing when
+    unset. Measured on 2x R9700 with 128 GiB RAM (`UD-IQ2_XXS`, context 262,144): agent requests
+    decoded 83–95 tok/s at 320 against 72 with every expert and written code stayed clean, but a reply
+    asked to reconsider its answer wrote that answer again in other words 3 times in 25, never in 19
+    with every expert. With the host tier held to 40 GiB, as on a machine of about 64 GB RAM, 320 still
+    decoded faster than every expert in 4 of 5 requests. Not measured on a single GPU of 16 GB or less
+    (see `docs/DESIGN.md`). Rejected on other models and on GGUFs whose router biases do not match the
+    1214 fingerprint.
 
 ### Keeping a Conversation Across Starts
 
@@ -301,7 +312,7 @@ Full KL-divergence and accuracy measurements for each row are recorded in
 | Inkling-2-Mini prompt experts | FP16 activations; NVFP4 weights exact in FP16 times their scale; F32 sums | none |
 | Inkling-2-Mini decode activations | Q8_0 (int8 per 32 values + F32 scale) into exact INT32 dots with the NVFP4 experts and Q8_0 projections, F32 sums | none |
 | Inkling-2-Mini K/V cache | FP16 | none |
-| DeepSeek-V4.1-Flash-1214 dynamic expert masking (`--expert-keep N`) | Off (`all` / `384`, exact routing) | Opt-in (`--expert-keep 320` masks the 64 least-used experts/layer via F32 `-1e30` bias; `--expert-keep all` or unset restores exact routing) |
+| DeepSeek-V4.1-Flash-1214 expert pruning (`--expert-keep N`) | Off (`all` / `384`, exact routing) | Opt-in (`--expert-keep 320` keeps 320 experts a layer resident and lowers the other 64's router bias by 0.5, `STRAYDOG_EXPERT_KEEP_PENALTY=hard` excludes them; `--expert-keep all` or unset restores exact routing) |
 | Speculative drafters (MTP Q2_0, DFlash2 Q8_0, DSpark expert cap) | Proposals only — affects acceptance rate, never model output | Run without `-md` / `DS41_DSPARK=0` / `DS41_DSPARK_RESIDENT=all` |
 
 Numerical verification: Qwen3.8 GPU tests pin greedy tokens, logits, and final hidden states

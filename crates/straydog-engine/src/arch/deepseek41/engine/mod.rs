@@ -796,7 +796,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             };
             let mut shard = Shard::new(&hp, &settings, device, budget, layout, rows, parts, vision_arena)?;
             if let Some(keep) = &settings.expert_keep {
-                let strict = std::env::var_os("DS41_CHECK_SLOTS").is_some();
+                let strict = keep.penalty().is_none() && std::env::var_os("DS41_CHECK_SLOTS").is_some();
                 shard.experts.set_allowed(keep.filter(), strict);
             }
             if part == 0 {

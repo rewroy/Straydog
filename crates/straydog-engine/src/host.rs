@@ -135,11 +135,14 @@ impl Drop for Lowered {
     }
 }
 
-/// The physical memory available on the machine now (what other programs leave), 0 where unknown.
+/// The physical memory available on the machine now (what other programs leave), 0 where unknown. On Windows, no more than the
+/// commit the system has left: Windows charges page-locked memory to commit, so a host tier sized by the physical memory alone could
+/// take the commit other programs need (a PC with 34.5 GiB physical free had 23.1 GiB of commit left, 2026-12-19).
 pub fn available_bytes() -> u64 {
     #[cfg(windows)]
     {
-        windows_available().0
+        let (physical, commit) = windows_available();
+        within_commit(physical, commit)
     }
     #[cfg(target_os = "linux")]
     {
@@ -988,6 +991,17 @@ mod priority_tests {
 mod prefetch_tests {
     /// Decides: the read-ahead's room is the commit left less a GiB where that is smaller than the physical memory available (the PC's
     /// first batch above), and the physical memory elsewhere.
+    /// Decides: on Windows the memory the engine sizes its host tier and page-locked arenas by is no more than the commit left,
+    /// which page-locked memory is charged to; a commit used up reads as almost nothing, never as the "unknown" 0.
+    #[test]
+    fn the_available_memory_is_no_more_than_the_commit_left() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(super::within_commit(34 * GIB, 23 * GIB), 23 * GIB);
+        assert_eq!(super::within_commit(20 * GIB, 40 * GIB), 20 * GIB);
+        assert_eq!(super::within_commit(20 * GIB, 0), 1, "commit used up: almost nothing, not unknown");
+        assert_eq!(super::within_commit(0, 0), 0, "the system did not say: unknown");
+    }
+
     #[test]
     fn the_read_ahead_takes_no_more_than_the_commit_left() {
         const GIB: u64 = 1 << 30;
@@ -1218,6 +1232,13 @@ mod tests {
         assert_eq!(super::linux_available(100 * GIB, &files), GIB);
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+/// What [`available_bytes`] gives on Windows: the physical memory available, no more than the commit left. 0 stays "unknown" (the
+/// system did not say: its callers then apply no limit), so a commit used up gives 1, not 0, and their guards hold.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn within_commit(physical: u64, commit: u64) -> u64 {
+    if physical == 0 { 0 } else { physical.min(commit).max(1) }
 }
 
 #[cfg(windows)]
