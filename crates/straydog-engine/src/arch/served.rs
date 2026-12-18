@@ -134,6 +134,16 @@ pub trait Engines {
     fn lend_spare(&mut self) -> Result<Vec<usize>, String> {
         Ok(Vec::new())
     }
+    /// Adaptive cold-expert host pool cap `(current_decode_cap, prefill_base_cap)`, if active.
+    fn expert_cold_capacity(&self) -> Option<(usize, usize)> {
+        None
+    }
+    /// Reset tracked minimum cold-pool cap ahead of a request's prefill.
+    fn reset_cold_capacity_min(&mut self) {}
+    /// Minimum cold-pool cap observed during the current request's prefill, if active.
+    fn expert_cold_capacity_min(&self) -> Option<usize> {
+        None
+    }
     /// Between requests: a few of the stores' write-backs that make room for the next prefill's
     /// experts; whether the room is made.
     fn make_room(&mut self) -> Result<bool, String> {
@@ -947,6 +957,7 @@ impl<E: Engines> Session<E> {
         drop(self.engines.take_profile());
         let drive_bytes0 = self.engines.drive_bytes();
         let store0 = self.engines.store_counts();
+        self.engines.reset_cold_capacity_min();
         // The state where this reply's generation prompt begins is saved on the way: the next
         // turn's prompt keeps what precedes it even where the template renders this reply
         // otherwise than it was generated (a past turn's thinking dropped).
@@ -1027,16 +1038,25 @@ impl<E: Engines> Session<E> {
         // (what else the prefill's experts cost: write-backs to the host tier, prefetches it did not
         // use, and the seconds the stores waited for reads, for free slots and for pinning)
         let prefill_store = match (store0, self.engines.store_counts()) {
-            (Some(before), Some(after)) => json!({
-                "writebacks": after.writebacks - before.writebacks,
-                "host_drops": after.host_drops - before.host_drops,
-                "host_drops_short": after.host_drops_short - before.host_drops_short,
-                "prefetched": after.prefetched - before.prefetched,
-                "prefetch_unused": after.prefetch_unused - before.prefetch_unused,
-                "wait_seconds": after.wait_seconds - before.wait_seconds,
-                "slot_wait_seconds": after.slot_wait_seconds - before.slot_wait_seconds,
-                "pin_seconds": after.pin_seconds - before.pin_seconds,
-            }),
+            (Some(before), Some(after)) => {
+                let mut obj = json!({
+                    "writebacks": after.writebacks - before.writebacks,
+                    "host_drops": after.host_drops - before.host_drops,
+                    "host_drops_short": after.host_drops_short - before.host_drops_short,
+                    "prefetched": after.prefetched - before.prefetched,
+                    "prefetch_unused": after.prefetch_unused - before.prefetch_unused,
+                    "wait_seconds": after.wait_seconds - before.wait_seconds,
+                    "slot_wait_seconds": after.slot_wait_seconds - before.slot_wait_seconds,
+                    "pin_seconds": after.pin_seconds - before.pin_seconds,
+                });
+                if let Some((cold_pool, _)) = self.engines.expert_cold_capacity() {
+                    obj["cold_pool"] = json!(cold_pool);
+                    if let Some(min_cap) = self.engines.expert_cold_capacity_min() {
+                        obj["cold_pool_min"] = json!(min_cap);
+                    }
+                }
+                obj
+            }
             _ => Value::Null,
         };
         let prefill_profile: Map<String, Value> = self.engines.take_profile().into_iter()
@@ -1404,6 +1424,12 @@ impl<E: Engines> Session<E> {
         let slots = self.engines.lend_spare()?;
         if !slots.is_empty() {
             self.placement["expert_slots"] = json!(slots);
+        }
+        if let Some((cold_pool, cold_pool_floor)) = self.engines.expert_cold_capacity() {
+            if let Some(keep) = self.placement["expert_keep"].as_object_mut() {
+                keep.insert("cold_pool".into(), json!(cold_pool));
+                keep.insert("cold_pool_floor".into(), json!(cold_pool_floor));
+            }
         }
         Ok(())
     }

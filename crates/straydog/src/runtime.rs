@@ -467,7 +467,14 @@ pub fn ready_summary(ready: &Value) -> String {
             None => String::new(),
         };
         let expert_keep = match (placement["expert_keep"]["keep"].as_u64(), placement["expert_keep"]["table"].as_str()) {
-            (Some(keep), Some(table)) => format!(", expert keep {keep}/384 ({table})"),
+            (Some(keep), Some(table)) => {
+                let cold = match (placement["expert_keep"]["cold_pool"].as_u64(), placement["expert_keep"]["cold_pool_floor"].as_u64()) {
+                    (Some(decode), Some(floor)) if decode > 0 && decode != floor => format!(", cold pool {decode} (floor {floor})"),
+                    (Some(decode), _) if decode > 0 => format!(", cold pool {decode}"),
+                    _ => String::new(),
+                };
+                format!(", expert keep {keep}/384 ({table}{cold})")
+            }
             _ => String::new(),
         };
         return format!(
@@ -874,11 +881,18 @@ pub fn request_summary(event: &Value, id: Option<&str>) -> String {
         },
         // (the experts' other costs in the prefill)
         match &timings["prefill_store"] {
-            store if store.is_object() => format!("; prefill store: {} write-backs, {} host-tier drops ({} while it was still filling), {} of {} prefetched unused, waits {:.3} s for reads, {:.3} s for slots, {:.3} s pinning",
-                                                  count(&store["writebacks"]), count(&store["host_drops"]), count(&store["host_drops_short"]),
-                                                  count(&store["prefetch_unused"]), count(&store["prefetched"]),
-                                                  store["wait_seconds"].as_f64().unwrap_or(0.0), store["slot_wait_seconds"].as_f64().unwrap_or(0.0),
-                                                  store["pin_seconds"].as_f64().unwrap_or(0.0)),
+            store if store.is_object() => {
+                let cold = match (store["cold_pool"].as_u64(), store["cold_pool_min"].as_u64()) {
+                    (Some(pool), Some(min_cap)) if pool > 0 && min_cap < pool => format!(", cold pool {pool} (min {min_cap} in prefill)"),
+                    (Some(pool), _) if pool > 0 => format!(", cold pool {pool}"),
+                    _ => String::new(),
+                };
+                format!("; prefill store: {} write-backs, {} host-tier drops ({} while it was still filling), {} of {} prefetched unused, waits {:.3} s for reads, {:.3} s for slots, {:.3} s pinning{cold}",
+                        count(&store["writebacks"]), count(&store["host_drops"]), count(&store["host_drops_short"]),
+                        count(&store["prefetch_unused"]), count(&store["prefetched"]),
+                        store["wait_seconds"].as_f64().unwrap_or(0.0), store["slot_wait_seconds"].as_f64().unwrap_or(0.0),
+                        store["pin_seconds"].as_f64().unwrap_or(0.0))
+            }
             _ => String::new(),
         },
         // (with DS41_PROFILE: the prefill's phases, longest first; a "… (count)" phase counts
@@ -2414,6 +2428,57 @@ mod tests {
         assert!(summary.contains("decode phases (ms a token): step: layers 26.500, step: head 1.250, hybrid: CPU routes (count) 307.0"), "{summary}");
         assert!(summary.contains("prefill phases: shared expert 0.545 s, attention 0.021 s, fills: waves (count) 1420"),
                 "{summary}");
+    }
+
+    #[test]
+    fn cold_pool_cap_appears_in_ready_and_request_summaries_only_when_active() {
+        let ready = json!({
+            "context_length": 262144,
+            "placement": {
+                "gpus": ["GPU0"],
+                "expert_slots": [3600],
+                "host_tier_bytes": 80u64 << 30,
+                "expert_keep": {"keep": 320, "table": "40a903ea", "cold_pool": 1271, "cold_pool_floor": 640}
+            }
+        });
+        let line = ready_summary(&ready);
+        assert!(line.contains("expert keep 320/384 (40a903ea, cold pool 1271 (floor 640))"), "{line}");
+
+        let ready_equal = json!({
+            "context_length": 262144,
+            "placement": {
+                "gpus": ["GPU0"],
+                "expert_slots": [1000],
+                "host_tier_bytes": 40u64 << 30,
+                "expert_keep": {"keep": 320, "table": "40a903ea", "cold_pool": 520, "cold_pool_floor": 520}
+            }
+        });
+        assert!(ready_summary(&ready_equal).contains("expert keep 320/384 (40a903ea, cold pool 520)"));
+
+        let req_shrunk = json!({
+            "event": "done",
+            "timings": {
+                "prefill_store": {
+                    "writebacks": 10, "host_drops": 0, "host_drops_short": 0,
+                    "prefetched": 100, "prefetch_unused": 5,
+                    "wait_seconds": 0.1, "slot_wait_seconds": 0.02, "pin_seconds": 0.0,
+                    "cold_pool": 1271, "cold_pool_min": 640
+                }
+            }
+        });
+        assert!(request_summary(&req_shrunk, None).contains("cold pool 1271 (min 640 in prefill)"));
+
+        let req_off = json!({
+            "event": "done",
+            "timings": {
+                "prefill_store": {
+                    "writebacks": 0, "host_drops": 0, "host_drops_short": 0,
+                    "prefetched": 0, "prefetch_unused": 0,
+                    "wait_seconds": 0.0, "slot_wait_seconds": 0.0, "pin_seconds": 0.0
+                }
+            }
+        });
+        assert!(!request_summary(&req_off, None).contains("cold pool"));
     }
 
     /// Decides: a log alone tells a prompt's batches, the time beside its reading, a layer order not taken and an assist round (the questions

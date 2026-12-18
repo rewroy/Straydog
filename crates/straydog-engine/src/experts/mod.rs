@@ -367,6 +367,8 @@ pub struct DeviceExperts {
     allowed: Option<Arc<dyn Fn(usize, usize) -> bool + Send + Sync>>,
     /// Fail immediately on any pruned-expert access when true (e.g. under DS41_CHECK_SLOTS).
     strict_allowed: bool,
+    /// Minimum total `cold_capacity` observed since last `reset_cold_capacity_min` (for prefill logging).
+    cold_capacity_min: usize,
 }
 
 /// [`DeviceExperts::lrfu`]'s state.
@@ -494,6 +496,7 @@ impl DeviceExperts {
             });
         }
         let (done_tx, done_rx) = channel();
+        let cold_capacity_min = classes.iter().map(|class| class.cold_capacity).sum();
         Ok(DeviceExperts {
             deferring: false,
             streaming: false,
@@ -511,6 +514,7 @@ impl DeviceExperts {
             lrfu: Some(Lrfu { times: LRFU_HALF_LIFE, scores: HashMap::new(), uses: vec![0; distinct.len()] }),
             allowed: None,
             strict_allowed: false,
+            cold_capacity_min,
         })
     }
 
@@ -528,6 +532,23 @@ impl DeviceExperts {
         self.classes.iter().map(|class| class.cold_capacity).sum()
     }
 
+    /// Cold-cache slot cap when all lent VRAM slots are reclaimed (prefill worst-case floor).
+    pub fn cold_capacity_base(&self) -> usize {
+        self.classes.iter().map(|class| {
+            cold_capacity(class.host_capacity, class.count, class.layers, class.active_experts, class.max_cold_experts)
+        }).sum()
+    }
+
+    /// Minimum total cold-cache slot cap observed since [`reset_cold_capacity_min`](Self::reset_cold_capacity_min).
+    pub fn cold_capacity_min(&self) -> usize {
+        self.cold_capacity_min
+    }
+
+    /// Reset the tracked minimum cold-cache slot cap to the current total.
+    pub fn reset_cold_capacity_min(&mut self) {
+        self.cold_capacity_min = self.cold_capacity();
+    }
+
     /// Recompute `class_idx`'s adaptive `cold_capacity` for the given `vram_slots` and immediately
     /// release any excess `cold_lru` entries onto `host_free` (preserving in-flight GPU busy marks).
     pub(super) fn update_cold_capacity_with_vram(&mut self, class_idx: usize, vram_slots: usize) {
@@ -540,6 +561,10 @@ impl DeviceExperts {
             class.max_cold_experts,
         );
         self.trim_cold_lru(class_idx);
+        let now = self.cold_capacity();
+        if now < self.cold_capacity_min {
+            self.cold_capacity_min = now;
+        }
     }
 
     pub(super) fn refresh_cold_capacity(&mut self, class_idx: usize) {

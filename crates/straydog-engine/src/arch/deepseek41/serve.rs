@@ -350,6 +350,24 @@ impl served::Engines for Engines {
         Ok(self.engines.iter().map(|engine| engine.expert_capacity().0).collect())
     }
 
+    fn expert_cold_capacity(&self) -> Option<(usize, usize)> {
+        let (decode, base) = self.engines.iter().map(Engine::expert_cold_capacity)
+            .fold((0, 0), |sum, value| (sum.0 + value.0, sum.1 + value.1));
+        (decode > 0 || base > 0).then_some((decode, base))
+    }
+
+    fn reset_cold_capacity_min(&mut self) {
+        for engine in &mut self.engines {
+            engine.reset_cold_capacity_min();
+        }
+    }
+
+    fn expert_cold_capacity_min(&self) -> Option<usize> {
+        let min_cap: usize = self.engines.iter().map(Engine::expert_cold_capacity_min).sum();
+        let (decode, _) = self.expert_cold_capacity()?;
+        Some(min_cap.min(decode))
+    }
+
     /// The checkpoints' copies a step at a time, then each store's room.
     fn make_room(&mut self) -> Result<bool, String> {
         let copied = self.finish_checkpoints(self.step);
@@ -1278,7 +1296,16 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
         "expert_bytes": total_experts,
         "prefill_batch_size": batch,
         "dspark": drafting.as_ref().map(|drafting| json!({"engine": drafting.engine, "resident": drafting.resident})),
-        "expert_keep": expert_keep.as_ref().map(|keep| json!({"keep": keep.keep(), "table": keep.table_id()})),
+        "expert_keep": expert_keep.as_ref().map(|keep| {
+            let (cold_pool, cold_pool_floor) = engines.iter().map(Engine::expert_cold_capacity)
+                .fold((0, 0), |sum, value| (sum.0 + value.0, sum.1 + value.1));
+            json!({
+                "keep": keep.keep(),
+                "table": keep.table_id(),
+                "cold_pool": cold_pool,
+                "cold_pool_floor": cold_pool_floor,
+            })
+        }),
     });
     // (where a reply's generation prompt begins, and a user message: the states before them, and
     // before a prompt's first user message, are checkpointed)

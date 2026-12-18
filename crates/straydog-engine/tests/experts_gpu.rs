@@ -1322,15 +1322,20 @@ fn adaptive_cold_capacity_expands_on_lend_and_shrinks_on_reclaim() {
         store.release(&mut gpu).unwrap();
     }
     // Reclaim all lent VRAM slots: cold_capacity must shrink back to before_lend and trim cold_lru immediately.
+    store.reset_cold_capacity_min();
+    assert_eq!(store.cold_capacity_min(), after_lend);
     store.reclaim(&mut gpu, region_bytes).unwrap();
     assert_eq!(store.cold_capacity(), before_lend, "reclaim must shrink cold_capacity back to {before_lend}");
+    assert_eq!(store.cold_capacity_min(), before_lend, "cold_capacity_min must record the reclaimed floor");
     let cold_cached = (32..40usize).filter(|&e| store.in_host(0, e)).count();
     assert!(cold_cached <= before_lend, "reclaim must trim cold_lru to <= {before_lend}, got {cold_cached}");
 
-    // Restoring lent VRAM expands cold_capacity back to after_lend.
+    // Restoring lent VRAM expands cold_capacity back to after_lend while preserving cold_capacity_min.
     let mark = gpu.mark(straydog_engine::transfer::Stream::Compute).unwrap();
     store.restore(mark);
     assert_eq!(store.cold_capacity(), after_lend, "restore must re-expand cold_capacity to {after_lend}");
+    assert_eq!(store.cold_capacity_min(), before_lend, "cold_capacity_min stays at prefill floor until reset");
+    assert_eq!(store.cold_capacity_base(), before_lend);
 
     store.settle(&mut gpu).unwrap();
     drop(store);

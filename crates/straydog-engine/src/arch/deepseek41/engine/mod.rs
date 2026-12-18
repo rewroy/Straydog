@@ -1204,6 +1204,21 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.shards.first().map_or((0, 0), |shard| shard.experts.capacity())
     }
 
+    /// Cold-pool slot cap across this engine's classes: `(current_decode_cap, prefill_base_cap)`.
+    pub fn expert_cold_capacity(&self) -> (usize, usize) {
+        self.shards.first().map_or((0, 0), |shard| (shard.experts.cold_capacity(), shard.experts.cold_capacity_base()))
+    }
+
+    pub fn reset_cold_capacity_min(&mut self) {
+        for shard in &mut self.shards {
+            shard.experts.reset_cold_capacity_min();
+        }
+    }
+
+    pub fn expert_cold_capacity_min(&self) -> usize {
+        self.shards.first().map_or(0, |shard| shard.experts.cold_capacity_min())
+    }
+
     /// Lend each device's expert store, for good, the VRAM its card has free beyond `keep` and its
     /// budget still allows, once the first passes have taken what the runtime keeps beside the
     /// counted buffers (kernels, handles, graphs): the placement's reserve and the budget's margin
