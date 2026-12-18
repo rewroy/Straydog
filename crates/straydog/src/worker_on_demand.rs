@@ -626,10 +626,11 @@ impl<E: Engines> Loaded<E> {
             let constraint = Constraint::from_request(body.get("constraint").unwrap_or(&Py::Null), Arc::clone(&token_bytes),
                                                       &end_tokens, thinking)?;
             let constraint = Constraint::suppressing(constraint, body.get("suppress").unwrap_or(&Py::Null), Arc::clone(&token_bytes))?;
-            // (the template's `</think>` refused where the reply no longer reasons: written after an answer it was dropped from the text
-            //  and the answer came again from its first token, 21,676 characters of it, DeepSeek-V4.1 with --expert-keep 320. Here
-            //  alone: Qwen's own loop (crate::worker) keeps its pipelined and chained passes for requests with no constraint)
-            Ok(Constraint::closing_once(constraint, Arc::clone(&token_bytes), thinking))
+            // (a reply that does not reason: the template's `</think>` refused, as no text of it. One that reasons may write it again
+            //  after its answer, and that ends the reply (generate_guarded's `close_ends`): refused there, the model that believed it
+            //  still reasoned had no way out and wrote its answer again and again, DeepSeek-V4.1 with --expert-keep 320. Here alone:
+            //  Qwen's own loop (crate::worker) keeps its pipelined and chained passes for requests with no constraint)
+            Ok(if thinking { constraint } else { Constraint::closing_once(constraint, Arc::clone(&token_bytes), false) })
         };
         let initial_constraint = build_constraint().map_err(refused)?;
         // A reply that reasons ends it with the template's `</think>`, its one added token: the deltas
@@ -663,6 +664,8 @@ impl<E: Engines> Loaded<E> {
             loop_guarding(),
             &token_bytes,
             places_kind,
+            // (a reply that reasons ends at a second `</think>`; Inkling's template has none of it)
+            if thinking && !self.inkling { any_close } else { None },
             &cancelled,
             initial_constraint,
             build_constraint,
@@ -979,12 +982,19 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 struct GuardedOutcome {
     loops: usize,
     loop_dropped: usize,
+    /// The reply ended at a second `close_ends` (written after its reasoning had closed).
+    closed_again: bool,
 }
 
 /// Drive generation under [`LoopGuard`]: tokens of a repeating run wait here so that a loop's extra copies never reach the
 /// client. Once a loop is seen, generation stops, the unsent copies are dropped, the constraint is rebuilt and replayed over
 /// the kept prefix (preserving `Constraint::closing_once` and request constraints), the loop-opening token is banned, and
 /// generation resumes from `prompt_ids + reply[..cut]`. A third loop ends the reply.
+///
+/// `close_ends`: the template's `</think>` of a reply that reasons. Written again once the reasoning has closed, it ends the
+/// reply there, unsent, as an end of sentence would: DeepSeek-V4.1-Flash-1214 with experts left out (--expert-keep) put it
+/// where its answer should end (teacher forced, P 0.15-0.58 against 0.001-0.007 with every expert), and the end of sentence
+/// and it together held 0.81-0.98 of the probability there, near the 0.92-1.00 of the end of sentence with every expert.
 #[allow(clippy::too_many_arguments)]
 fn generate_guarded(
     prompt_ids: &[u32],
@@ -992,6 +1002,7 @@ fn generate_guarded(
     guarding: bool,
     token_bytes: &Arc<TokenBytes>,
     places_kind: PlacesKind,
+    close_ends: Option<u32>,
     cancelled: &dyn Fn() -> bool,
     mut constraint: Option<Constraint>,
     mut build_constraint: impl FnMut() -> Result<Option<Constraint>, String>,
@@ -1002,10 +1013,13 @@ fn generate_guarded(
     let (mut reply, mut waiting, mut sent): (Vec<u32>, Vec<u32>, usize) = (Vec::new(), Vec::new(), 0);
     let (mut prompt, mut going_on) = (prompt_ids.to_vec(), false);
     let looped = AtomicBool::new(false);
+    let closed_again = AtomicBool::new(false);
     let (mut loops, mut loop_dropped) = (0usize, 0usize);
     loop {
-        let stop = || cancelled() || looped.load(Ordering::SeqCst);
+        let stop = || cancelled() || looped.load(Ordering::SeqCst) || closed_again.load(Ordering::SeqCst);
         let mut places = ReplyPlaces::from_reply(places_kind, &reply, token_bytes);
+        // (the answer's tokens so far: those after the reply's first `close_ends`)
+        let mut answered = close_ends.and_then(|close| reply.iter().position(|&token| token == close)).map_or(0, |at| reply.len() - at - 1);
         let mut found: Option<(usize, usize)> = None;
         let attempt = generate_attempt(
             &prompt,
@@ -1013,9 +1027,20 @@ fn generate_guarded(
             going_on,
             &stop,
             &mut |token| {
-                // (a pass's tokens after a loop's last: let go with it)
-                if found.is_some() {
+                // (a pass's tokens after a loop's last, or after the reply's end: let go with it)
+                if found.is_some() || closed_again.load(Ordering::SeqCst) {
                     return;
+                }
+                if close_ends == Some(token) && !places.reasoning {
+                    // (it ends an answer the reply has written, outside a tool call; before the answer's first token, or inside
+                    //  a call, it is let go unsent and the reply goes on, as the worker would drop it from the text anyway)
+                    if answered > 0 && !places.in_tool {
+                        closed_again.store(true, Ordering::SeqCst);
+                    }
+                    return;
+                }
+                if !places.reasoning {
+                    answered += 1;
                 }
                 reply.push(token);
                 let bounds = if places.reasoning { loop_guard::REASONING } else { loop_guard::ANSWER };
@@ -1044,7 +1069,11 @@ fn generate_guarded(
                 }
             }
             attempt?;
-            return Ok(GuardedOutcome { loops, loop_dropped });
+            let closed_again = closed_again.load(Ordering::SeqCst);
+            if closed_again {
+                eprintln!("Straydog reply ended at a second </think> after {} tokens", reply.len());
+            }
+            return Ok(GuardedOutcome { loops, loop_dropped, closed_again });
         };
         // The copies the reader has not had go; the reply goes on after what it has, the token they began with refused.
         let cut = keep.max(sent);
@@ -1062,7 +1091,7 @@ fn generate_guarded(
         guard.truncate(cut);
         looped.store(false, Ordering::SeqCst);
         if loops == LOOPS_ENDING || cut >= max_new || cancelled() {
-            return Ok(GuardedOutcome { loops, loop_dropped });
+            return Ok(GuardedOutcome { loops, loop_dropped, closed_again: false });
         }
         constraint = build_constraint()?;
         if let Some(held) = constraint.as_mut() {
@@ -1117,6 +1146,7 @@ mod tests {
             true,
             &tokens,
             PlacesKind::DeepSeek { reasoning_close: None },
+            None,
             &|| false,
             None,
             || Ok(None),
@@ -1181,6 +1211,7 @@ mod tests {
             true,
             &tokens,
             PlacesKind::DeepSeek { reasoning_close: None },
+            None,
             &|| false,
             None,
             || Ok(None),
@@ -1223,6 +1254,7 @@ mod tests {
             true,
             &tokens,
             PlacesKind::DeepSeek { reasoning_close: Some(think_close) },
+            None,
             &|| false,
             build().unwrap(),
             build,
@@ -1264,6 +1296,7 @@ mod tests {
             true,
             &tokens,
             PlacesKind::DeepSeek { reasoning_close: Some(think_close) },
+            None,
             &|| false,
             build().unwrap(),
             build,
@@ -1304,6 +1337,7 @@ mod tests {
             false,
             &tokens,
             PlacesKind::DeepSeek { reasoning_close: None },
+            None,
             &|| false,
             None,
             || Ok(None),
@@ -1317,7 +1351,7 @@ mod tests {
             |tok| emitted.push(tok),
         )
         .unwrap();
-        assert_eq!(outcome, GuardedOutcome { loops: 0, loop_dropped: 0 });
+        assert_eq!(outcome, GuardedOutcome { loops: 0, loop_dropped: 0, closed_again: false });
         assert_eq!(emitted, vec![1; 10]);
     }
 
@@ -1347,6 +1381,7 @@ mod tests {
             true,
             &tokens,
             PlacesKind::DeepSeek { reasoning_close: None },
+            None,
             &|| false,
             None,
             || Ok(None),
@@ -1366,7 +1401,7 @@ mod tests {
             |tok| emitted.push(tok),
         )
         .unwrap();
-        assert_eq!(outcome, GuardedOutcome { loops: 0, loop_dropped: 0 });
+        assert_eq!(outcome, GuardedOutcome { loops: 0, loop_dropped: 0, closed_again: false });
         assert_eq!(emitted.len(), 16);
 
         // Inline quote `"<｜DSML｜ calls>" ` (no newline after `>`): guard stays active and catches the loop.
@@ -1377,6 +1412,7 @@ mod tests {
             true,
             &tokens,
             PlacesKind::DeepSeek { reasoning_close: None },
+            None,
             &|| false,
             None,
             || Ok(None),
@@ -1429,6 +1465,7 @@ mod tests {
             true,
             &tokens,
             kind,
+            None,
             &|| false,
             None,
             || Ok(None),
@@ -1452,7 +1489,7 @@ mod tests {
             |tok| emitted.push(tok),
         )
         .unwrap();
-        assert_eq!(outcome, GuardedOutcome { loops: 0, loop_dropped: 0 });
+        assert_eq!(outcome, GuardedOutcome { loops: 0, loop_dropped: 0, closed_again: false });
         assert_eq!(emitted.len(), 1 + 120 + 1 + 1 + 10 + 1);
 
         // Text segment with 3 copies of the same 40-token block DOES trigger ANSWER loop guard.
@@ -1462,6 +1499,7 @@ mod tests {
             true,
             &tokens,
             kind,
+            None,
             &|| false,
             None,
             || Ok(None),
@@ -1498,6 +1536,7 @@ mod tests {
             true,
             &tokens,
             PlacesKind::DeepSeek { reasoning_close: None },
+            None,
             &|| false,
             None,
             || Ok(None),
@@ -1511,7 +1550,7 @@ mod tests {
             |tok| emitted.push(tok),
         )
         .unwrap();
-        assert_eq!(outcome, GuardedOutcome { loops: 0, loop_dropped: 0 });
+        assert_eq!(outcome, GuardedOutcome { loops: 0, loop_dropped: 0, closed_again: false });
         assert_eq!(emitted, vec![1, 1, 1]);
     }
     /// The replies held are kept as written across the pictures: each text the held ids spell keeps them, each picture whose ids
@@ -1553,6 +1592,59 @@ mod tests {
         assert!(!super::passed(100, 50, 150), "its last position is the held prefix's last");
         assert!(!super::passed(100, 50, 120), "half of it is new");
         assert!(!super::passed(100, 50, 0), "nothing held");
+    }
+
+    /// A reply that reasons ends at a second `</think>` (written once its reasoning has closed): the token and any after it in
+    /// the same pass go unsent, and generation stops there. The first `</think>`, which closes the reasoning, goes out as before.
+    #[test]
+    fn a_second_think_close_ends_the_reply_unsent() {
+        // 0 end, 1 "</think>", 2.. words
+        let pieces = ["<e>", "</think>", " plan", " answer", " again", " more"];
+        let tokens = vocab(&pieces, Some(1));
+        let mut emitted = Vec::new();
+        let mut stopped_after = None;
+        let outcome = generate_guarded(
+            &[0],
+            100,
+            true,
+            &tokens,
+            PlacesKind::DeepSeek { reasoning_close: Some(1) },
+            Some(1),
+            &|| false,
+            None,
+            || Ok(None),
+            |_prompt, _remaining, _going_on, stop, on_token, _constraint| {
+                for (at, &token) in [2u32, 1, 3, 3, 1, 4, 5].iter().enumerate() {
+                    on_token(token);
+                    if stop() {
+                        stopped_after = Some(at);
+                        break;
+                    }
+                }
+                Ok(())
+            },
+            |token| emitted.push(token),
+        )
+        .unwrap();
+        assert!(outcome.closed_again);
+        assert_eq!(emitted, vec![2, 1, 3, 3], "the reasoning's close goes out, the second does not, nor what follows");
+        // (a second close before the answer's first token is let go, and the reply goes on)
+        let mut early = Vec::new();
+        let outcome = generate_guarded(&[0], 100, true, &tokens, PlacesKind::DeepSeek { reasoning_close: Some(1) }, Some(1), &|| false, None,
+                                       || Ok(None), |_p, _r, _g, stop, on_token, _c| {
+                                           for token in [2u32, 1, 1, 3, 1, 4] { on_token(token); if stop() { break; } }
+                                           Ok(())
+                                       }, |token| early.push(token)).unwrap();
+        assert!(outcome.closed_again);
+        assert_eq!(early, vec![2, 1, 3], "an empty answer does not end at once");
+        assert_eq!(stopped_after, Some(4), "generation stops at the second close");
+        // (without `close_ends`, as for a reply that does not reason, nothing ends there)
+        let mut all = Vec::new();
+        let outcome = generate_guarded(&[0], 100, true, &tokens, PlacesKind::DeepSeek { reasoning_close: Some(1) }, None, &|| false, None,
+                                       || Ok(None), |_p, _r, _g, _s, on_token, _c| { for token in [2u32, 1, 3, 1, 4] { on_token(token); } Ok(()) },
+                                       |token| all.push(token)).unwrap();
+        assert!(!outcome.closed_again);
+        assert_eq!(all, vec![2, 1, 3, 1, 4]);
     }
 }
 
