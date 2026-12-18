@@ -917,9 +917,21 @@ pub fn request_summary(event: &Value, id: Option<&str>) -> String {
         },
         // (an engine that streams experts says where a decoded token's came from)
         match &timings["experts_per_token"] {
-            experts if experts["vram"].is_number() => format!("; decode expert reads a token: VRAM {}, host {}, drive {}",
-                                                              number(&experts["vram"], 1), number(&experts["host"], 2),
-                                                              number(&experts["drive"], 2)),
+            experts if experts["vram"].is_number() => {
+                let cold_drive = if experts["drive_cold"].is_number() {
+                    format!(" (cold {})", number(&experts["drive_cold"], 2))
+                } else {
+                    String::new()
+                };
+                let writebacks = if experts["writebacks"].is_number() {
+                    format!(", write-backs {}", number(&experts["writebacks"], 2))
+                } else {
+                    String::new()
+                };
+                format!("; decode expert reads a token: VRAM {}, host {}, drive {}{cold_drive}{writebacks}",
+                        number(&experts["vram"], 1), number(&experts["host"], 2),
+                        number(&experts["drive"], 2))
+            }
             _ => String::new(),
         },
         // (with DS41_PROFILE: the decode's phases, longest first; a "… (count)" phase has no unit
@@ -2463,10 +2475,15 @@ mod tests {
                     "prefetched": 100, "prefetch_unused": 5,
                     "wait_seconds": 0.1, "slot_wait_seconds": 0.02, "pin_seconds": 0.0,
                     "cold_pool": 1271, "cold_pool_min": 640
+                },
+                "experts_per_token": {
+                    "vram": 280.1, "host": 39.6, "drive": 0.28, "drive_cold": 0.28, "writebacks": 0.42
                 }
             }
         });
-        assert!(request_summary(&req_shrunk, None).contains("cold pool 1271 (min 640 in prefill)"));
+        let req_line = request_summary(&req_shrunk, None);
+        assert!(req_line.contains("cold pool 1271 (min 640 in prefill)"), "{req_line}");
+        assert!(req_line.contains("drive 0.28 (cold 0.28), write-backs 0.42"), "{req_line}");
 
         let req_off = json!({
             "event": "done",
@@ -2475,10 +2492,16 @@ mod tests {
                     "writebacks": 0, "host_drops": 0, "host_drops_short": 0,
                     "prefetched": 0, "prefetch_unused": 0,
                     "wait_seconds": 0.0, "slot_wait_seconds": 0.0, "pin_seconds": 0.0
+                },
+                "experts_per_token": {
+                    "vram": 280.0, "host": 40.0, "drive": 0.10
                 }
             }
         });
-        assert!(!request_summary(&req_off, None).contains("cold pool"));
+        let off_line = request_summary(&req_off, None);
+        assert!(!off_line.contains("cold pool"), "{off_line}");
+        assert!(!off_line.contains("(cold "), "{off_line}");
+        assert!(!off_line.contains("write-backs "), "{off_line}");
     }
 
     /// Decides: a log alone tells a prompt's batches, the time beside its reading, a layer order not taken and an assist round (the questions

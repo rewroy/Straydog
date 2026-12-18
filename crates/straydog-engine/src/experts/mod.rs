@@ -238,6 +238,8 @@ pub struct Counts {
     pub hits: u64,
     pub host_hits: u64,
     pub drive_reads: u64,
+    /// Subset of `drive_reads` for soft-penalized (cold) experts.
+    pub cold_drive_reads: u64,
     /// Bytes queued for drive reads (whole blocks), a pass's and a prefetch's alike.
     pub drive_bytes: u64,
     pub writebacks: u64,
@@ -272,6 +274,7 @@ impl std::ops::Add for Counts {
             hits: self.hits + other.hits,
             host_hits: self.host_hits + other.host_hits,
             drive_reads: self.drive_reads + other.drive_reads,
+            cold_drive_reads: self.cold_drive_reads + other.cold_drive_reads,
             drive_bytes: self.drive_bytes + other.drive_bytes,
             writebacks: self.writebacks + other.writebacks,
             host_drops: self.host_drops + other.host_drops,
@@ -1379,19 +1382,16 @@ mod cold_capacity_tests {
         assert_eq!(cold_capacity(0, 120, 1, 320, 64), 0);
         assert_eq!(cold_capacity(262, 121, 1, 384, 0), 0);
 
-        // Tight 64 GiB RAM (100 host/layer + 121 VRAM/layer < 320 active): surplus = 0 -> min(16, 100/8) = 12/layer.
+        // Zero surplus (vram + host <= active): falls back to min(16 * layers, host / 8).
         assert_eq!(cold_capacity(4000, 4855, 40, 40 * 320, 40 * 64), 500);
-        // 16 GiB VRAM + 64 GiB RAM (UD-IQ1_M: 122 host/layer + 20 VRAM/layer < 320): surplus = 0 -> 15/layer.
         assert_eq!(cold_capacity(4900, 800, 40, 40 * 320, 40 * 64), 612);
 
-        // 128 GiB RAM + 2x30 GiB VRAM during decode (lent slots active): surplus = 4855 + 10487 - 12800 = 2542 -> 1271 (~31.8/layer).
+        // Positive surplus (vram + host > active): expands to surplus / 2; shrinks to base_cap when reclaimed.
         assert_eq!(cold_capacity(10487, 4855, 40, 40 * 320, 40 * 64), 1271);
-        // Same 128 GiB machine during streaming prefill (lent slots reclaimed -> 1887 VRAM): surplus = 0 -> shrinks to 16/layer (640).
         assert_eq!(cold_capacity(10487, 1887, 40, 40 * 320, 40 * 64), 640);
 
-        // 256 GiB RAM (host capped at 12800 + 4855 VRAM): surplus = 4855 -> 2427 (~60.7/layer), bounded by max_cold (2560) and host/4 (3200).
+        // Large surplus: capped by host / 4 and by max_cold_experts.
         assert_eq!(cold_capacity(12800, 4855, 40, 40 * 320, 40 * 64), 2427);
-        // Keep 352 (only 32 cold experts/layer = 1280 total): never exceeds max_cold_experts.
         assert_eq!(cold_capacity(14080, 4855, 40, 40 * 352, 40 * 32), 1280);
     }
 }

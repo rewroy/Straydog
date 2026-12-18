@@ -36,6 +36,7 @@ impl DeviceExperts {
         // stores had taken one arena a class of a 101.2 GiB tier.)
         let mut freed = 0u64;
         for class in 0..self.classes.len() {
+            let before_cap = self.classes[class].host_capacity;
             let entry = &mut self.classes[class];
             let Some(pinner) = entry.pinner.as_mut() else { continue };
             let mut stop = false;
@@ -76,6 +77,9 @@ impl DeviceExperts {
                 }
                 freed += pinner.planned_bytes.saturating_sub(taken);
                 entry.host_capacity = entry.host_capacity.min(entry.arenas.len() * entry.per_arena);
+            }
+            if self.classes[class].host_capacity < before_cap {
+                self.refresh_cold_capacity(class);
             }
         }
         while freed < bytes {
@@ -511,6 +515,9 @@ impl DeviceExperts {
         }
         self.settled = false;
         self.counts.drive_reads += 1;
+        if !self.is_allowed(key) {
+            self.counts.cold_drive_reads += 1;
+        }
         if !urgent {
             self.counts.prefetched += 1;
         }

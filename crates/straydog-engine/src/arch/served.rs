@@ -1037,7 +1037,8 @@ impl<E: Engines> Session<E> {
         let prefill_drive_bytes = self.engines.drive_bytes() - drive_bytes0;
         // (what else the prefill's experts cost: write-backs to the host tier, prefetches it did not
         // use, and the seconds the stores waited for reads, for free slots and for pinning)
-        let prefill_store = match (store0, self.engines.store_counts()) {
+        let store1 = self.engines.store_counts();
+        let prefill_store = match (store0, store1) {
             (Some(before), Some(after)) => {
                 let mut obj = json!({
                     "writebacks": after.writebacks - before.writebacks,
@@ -1088,8 +1089,16 @@ impl<E: Engines> Session<E> {
         let decode_profile: Map<String, Value> = self.engines.take_profile().into_iter()
             .map(|(phase, seconds)| (phase.to_string(), json!(1e3 * seconds / steps.max(1) as f64))).collect();
         let (hits2, host2, drive2) = self.engines.counts();
+        let store2 = self.engines.store_counts();
         let cpu2 = self.engines.cpu_routes();
         let per = |value: u64| if steps > 0 { json!(value as f64 / steps as f64) } else { Value::Null };
+        let mut experts_per_token = json!({"vram": per(hits2 - hits), "host": per(host2 - host), "drive": per(drive2 - drive), "cpu": per(cpu2 - cpu)});
+        if self.engines.expert_cold_capacity().is_some() {
+            if let (Some(before), Some(after)) = (store1, store2) {
+                experts_per_token["drive_cold"] = per(after.cold_drive_reads - before.cold_drive_reads);
+                experts_per_token["writebacks"] = per(after.writebacks - before.writebacks);
+            }
+        }
         let draft_stats = self.engines.take_draft_stats();
         self.last_metrics = json!({
             "cached_tokens": reused, "resumed_from": resumed_from, "agreed_tokens": agreed,
@@ -1110,7 +1119,7 @@ impl<E: Engines> Session<E> {
             "wide_lookup": [decoded.wide.0, decoded.wide.1, decoded.wide.2],
             "wide_lookup_runs": decoded.wide_runs,
             "decode_tokens_per_second": if steps > 0 { json!(steps as f64 / decode_seconds) } else { Value::Null },
-            "experts_per_token": {"vram": per(hits2 - hits), "host": per(host2 - host), "drive": per(drive2 - drive), "cpu": per(cpu2 - cpu)},
+            "experts_per_token": experts_per_token,
             "decode_profile": decode_profile,
             "marks": decoded.marks, "mark_seconds": decoded.mark_seconds, "marked_tokens": decoded.marked,
         })

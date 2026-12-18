@@ -160,6 +160,9 @@ impl DeviceExperts {
             }
             None => {
                 self.counts.drive_reads += 1;
+                if !self.is_allowed(key) {
+                    self.counts.cold_drive_reads += 1;
+                }
                 // A pass's fill uploads each chunk as it lands (prefetches, and a layer whose slots
                 // keep some columns, upload once every chunk is in).
                 let streamed = urgent && !self.layout.columns.keys().any(|&(layer, _)| layer == key.0 as usize);
@@ -885,10 +888,15 @@ impl DeviceExperts {
         let started = std::time::Instant::now();
         let entry = &mut self.classes[class];
         let arena = entry.pinner.as_mut().and_then(|pinner| pinner.take(wait));
+        let mut shrunk = false;
         if let Some(pinner) = &entry.pinner {
             if pinner.exhausted {
                 if entry.host_capacity > 0 {
-                    entry.host_capacity = entry.host_capacity.min(entry.arenas.len() * entry.per_arena);
+                    let capped = entry.host_capacity.min(entry.arenas.len() * entry.per_arena);
+                    if capped < entry.host_capacity {
+                        entry.host_capacity = capped;
+                        shrunk = true;
+                    }
                 }
                 if entry.arenas.is_empty() {
                     return Err(format!("no pinned expert staging is available: {}",
@@ -896,8 +904,16 @@ impl DeviceExperts {
                 }
             }
         }
-        let Some(arena) = arena else { return Ok(false) };
+        let Some(arena) = arena else {
+            if shrunk {
+                self.refresh_cold_capacity(class);
+            }
+            return Ok(false);
+        };
         entry.arenas.push(arena);
+        if shrunk {
+            self.refresh_cold_capacity(class);
+        }
         self.counts.pin_seconds += started.elapsed().as_secs_f64();
         Ok(true)
     }

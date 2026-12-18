@@ -1261,74 +1261,124 @@ fn cold_experts_during_streaming_prefill_do_not_drop_hot_tier() {
     std::fs::remove_file(path).unwrap();
 }
 
-/// Adaptive `cold_capacity` expands into surplus host slots when VRAM is lent for decode,
-/// shrinks immediately and trims `cold_lru` when lent VRAM is reclaimed (so evicted hot experts
-/// reuse those host slots with zero hot drops), and expands again on `restore`.
+/// Adaptive `cold_capacity` expands when spare VRAM is lent, actually populates and trims `cold_lru`
+/// when lent VRAM is reclaimed (with zero hot host-tier drops and zero hot drive re-reads), serves
+/// surviving cold entries from host and trimmed cold entries from drive with exact bytes, and
+/// expands again on `restore`.
 #[test]
 fn adaptive_cold_capacity_expands_on_lend_and_shrinks_on_reclaim() {
     let layers = roles();
-    // Single-layer expert budget check: 40 total experts, 24 active, 16 cold; 16 base VRAM + 24 host = 40.
-    let single = vec![layers[0].clone()];
-    let end = single[0].as_ref().unwrap().iter().map(|role| role.base + role.stride * EXPERTS as u64).max().unwrap();
+    // Two expert layers (0 and 2): 80 total experts, 60 active hot (0..30/layer), 20 cold (30..40/layer).
+    // Base: 16 VRAM + 80 host -> surplus = 36 -> before_lend = 18.
+    // Lent: +48 VRAM (64 total, 60 usable after reserve=4) -> surplus = 84 -> after_lend = min(42, 80/4=20) = 20.
+    // Post-reclaim: 60 hot + 18 surviving cold = 78 <= 80 host slots (zero hot drops or re-reads).
+    let end = layers.iter().flatten().flatten().map(|role| role.base + role.stride * EXPERTS as u64).max().unwrap();
     let path = std::env::temp_dir().join(format!("straydog-experts-adaptive-{}", std::process::id()));
-    {
-        let mut file = File::create(&path).unwrap();
-        let bytes: Vec<u8> = (0..end + 333).map(byte).collect();
-        file.write_all(&bytes).unwrap();
-    }
-    let file = File::open(&path).unwrap();
+    std::fs::write(&path, (0..end + 333).map(byte).collect::<Vec<u8>>()).unwrap();
+
     let layout = Arc::new(
-        Layout::new(&[file], single.clone(), None).unwrap()
+        Layout::new(&[File::open(&path).unwrap()], layers.clone(), None).unwrap()
             .with_experts(EXPERTS)
-            .with_active_experts(24),
+            .with_active_experts(30),
     );
-    let slot_bytes = (STRIDES.iter().sum::<u64>() + 4 * 4096).next_multiple_of(4096);
-    let host_budget = 24 * slot_bytes;
+    let host_slot = (STRIDES.iter().sum::<u64>() + 6 * 4096).next_multiple_of(4096);
     let mut gpu = Backend::new(0, 1 << 30).unwrap();
-    let mut store = DeviceExperts::new(&mut gpu, layout, Arc::new(Reader::new(4)), 16, host_budget).unwrap();
-    store.set_allowed(Arc::new(|_layer, expert| expert < 24), false);
+    let mut store = DeviceExperts::new(&mut gpu, layout, Arc::new(Reader::new(4)), 16, 80 * host_slot).unwrap();
+    store.set_allowed(Arc::new(|_layer, expert| expert < 30), false);
 
-    // Base: 16 VRAM + 24 host = 40, active = 24 -> surplus = 16 -> min(max(3, 8), 24/4=6) = 6 (wait: host_plan may round).
-    let base_cap = store.cold_capacity();
-    assert!(base_cap > 0, "base adaptive cold_capacity must be positive, got {base_cap}");
-
-    // Start from tight base (16 VRAM + 8 host = 24 == active -> surplus 0), then lend 16 VRAM slots!
-    store.settle(&mut gpu).unwrap();
-    drop(store);
-    let file = File::open(&path).unwrap();
-    let layout = Arc::new(
-        Layout::new(&[file], single.clone(), None).unwrap()
-            .with_experts(EXPERTS)
-            .with_active_experts(32),
-    );
-    let host_budget = 24 * slot_bytes;
-    let mut store = DeviceExperts::new(&mut gpu, layout, Arc::new(Reader::new(4)), 16, host_budget).unwrap();
-    store.set_allowed(Arc::new(|_layer, expert| expert < 32), false);
-    // 16 VRAM + 24 host = 40 vs 32 active -> surplus = 8 -> surplus/2 = 4 (vs base_cap = 3).
-    // Now lend 16 more VRAM slots -> 32 VRAM + 24 host = 56 vs 32 active -> surplus = 24 -> min(12, host/4=6) = 6!
     let before_lend = store.cold_capacity();
-    let region_bytes = 16 * (STRIDES.iter().sum::<u64>().next_multiple_of(256));
-    let region = gpu.buffer(region_bytes).unwrap();
-    let lent = store.lend(region).unwrap();
-    assert!(lent > 0);
+    let region_bytes = 48 * (STRIDES.iter().sum::<u64>().next_multiple_of(256));
+    let lent = store.lend(gpu.buffer(region_bytes).unwrap()).unwrap();
+    assert_eq!(lent, 48);
     let after_lend = store.cold_capacity();
     assert!(after_lend > before_lend, "lending VRAM must expand cold_capacity ({before_lend} -> {after_lend})");
 
-    // Fill cold_lru up to after_lend by recalling cold experts 32..40.
-    let layer0 = single[0].as_ref().unwrap();
-    for cold in 32..40usize {
-        let slots = store.acquire(&mut gpu, 0, &[cold]).unwrap();
-        check_slots(&mut gpu, layer0, &[cold], &slots, &format!("lend cold {cold}"));
-        store.release(&mut gpu).unwrap();
+    // Populate cold_lru up to after_lend by acquiring all 20 cold experts across both layers.
+    for layer in [0usize, 2] {
+        let layer_roles = layers[layer].as_ref().unwrap();
+        for cold in 30..40usize {
+            let slots = store.acquire(&mut gpu, layer, &[cold]).unwrap();
+            check_slots(&mut gpu, layer_roles, &[cold], &slots, &format!("fill cold ({layer}, {cold})"));
+            store.release(&mut gpu).unwrap();
+        }
     }
-    // Reclaim all lent VRAM slots: cold_capacity must shrink back to before_lend and trim cold_lru immediately.
+    // Load all 60 active hot experts into the 60 usable VRAM slots (base + lent), evicting all cold
+    // experts out of VRAM so all after_lend cold entries actually reside in cold_lru (host-only).
+    for layer in [0usize, 2] {
+        let layer_roles = layers[layer].as_ref().unwrap();
+        for hot in 0..30usize {
+            let slots = store.acquire(&mut gpu, layer, &[hot]).unwrap();
+            check_slots(&mut gpu, layer_roles, &[hot], &slots, &format!("fill hot ({layer}, {hot})"));
+            store.release(&mut gpu).unwrap();
+        }
+    }
+    let cold_before: Vec<(usize, usize)> = [0usize, 2].into_iter()
+        .flat_map(|layer| (30..40usize).map(move |e| (layer, e)))
+        .filter(|&(layer, e)| store.in_host(layer, e))
+        .collect();
+    assert_eq!(
+        cold_before.len(), after_lend,
+        "cold_lru must actually hold {after_lend} host-only cold experts before reclaim, got {}", cold_before.len()
+    );
+
+    // Reclaim all lent VRAM slots: cold_capacity must shrink to before_lend, trim cold_lru immediately,
+    // and write back reclaimed hot experts with zero hot host-tier drops.
+    let counts_before = store.counts();
     store.reset_cold_capacity_min();
     assert_eq!(store.cold_capacity_min(), after_lend);
     store.reclaim(&mut gpu, region_bytes).unwrap();
     assert_eq!(store.cold_capacity(), before_lend, "reclaim must shrink cold_capacity back to {before_lend}");
     assert_eq!(store.cold_capacity_min(), before_lend, "cold_capacity_min must record the reclaimed floor");
-    let cold_cached = (32..40usize).filter(|&e| store.in_host(0, e)).count();
-    assert!(cold_cached <= before_lend, "reclaim must trim cold_lru to <= {before_lend}, got {cold_cached}");
+    assert_eq!(
+        store.counts().host_drops, counts_before.host_drops,
+        "reclaim must not drop hot experts from the host tier"
+    );
+    let cold_after: Vec<(usize, usize)> = [0usize, 2].into_iter()
+        .flat_map(|layer| (30..40usize).map(move |e| (layer, e)))
+        .filter(|&(layer, e)| store.in_host(layer, e))
+        .collect();
+    assert_eq!(
+        cold_after.len(), before_lend,
+        "reclaim must trim cold_lru from {after_lend} down to {before_lend}, got {}", cold_after.len()
+    );
+    let trimmed_cold: Vec<(usize, usize)> = cold_before.iter().copied().filter(|k| !cold_after.contains(k)).collect();
+    assert_eq!(trimmed_cold.len(), after_lend - before_lend);
+
+    // All 60 hot experts must re-acquire from VRAM/host with zero drive reads and exact bytes.
+    let hot_reads_before = store.counts().drive_reads;
+    let hot_bytes_before = store.counts().drive_bytes;
+    for layer in [0usize, 2] {
+        let layer_roles = layers[layer].as_ref().unwrap();
+        for hot in 0..30usize {
+            let slots = store.acquire(&mut gpu, layer, &[hot]).unwrap();
+            check_slots(&mut gpu, layer_roles, &[hot], &slots, &format!("post-reclaim hot ({layer}, {hot})"));
+            store.release(&mut gpu).unwrap();
+        }
+    }
+    assert_eq!(store.counts().drive_reads, hot_reads_before, "reclaimed hot experts must not re-read from drive");
+    assert_eq!(store.counts().drive_bytes, hot_bytes_before);
+
+    // Surviving cold entries must serve from host with zero drive reads and exact bytes.
+    let surviving_reads_before = store.counts().drive_reads;
+    for &(layer, cold) in &cold_after {
+        let layer_roles = layers[layer].as_ref().unwrap();
+        let slots = store.acquire(&mut gpu, layer, &[cold]).unwrap();
+        check_slots(&mut gpu, layer_roles, &[cold], &slots, &format!("surviving cold ({layer}, {cold})"));
+        store.release(&mut gpu).unwrap();
+    }
+    assert_eq!(store.counts().drive_reads, surviving_reads_before, "surviving cold entries must hit host tier");
+
+    // Trimmed cold entries must re-read cleanly from drive with exact bytes (counted as cold_drive_reads).
+    let trimmed_reads_before = store.counts().drive_reads;
+    let trimmed_cold_reads_before = store.counts().cold_drive_reads;
+    for &(layer, cold) in &trimmed_cold {
+        let layer_roles = layers[layer].as_ref().unwrap();
+        let slots = store.acquire(&mut gpu, layer, &[cold]).unwrap();
+        check_slots(&mut gpu, layer_roles, &[cold], &slots, &format!("trimmed cold ({layer}, {cold})"));
+        store.release(&mut gpu).unwrap();
+    }
+    assert_eq!(store.counts().drive_reads, trimmed_reads_before + trimmed_cold.len() as u64);
+    assert_eq!(store.counts().cold_drive_reads, trimmed_cold_reads_before + trimmed_cold.len() as u64);
 
     // Restoring lent VRAM expands cold_capacity back to after_lend while preserving cold_capacity_min.
     let mark = gpu.mark(straydog_engine::transfer::Stream::Compute).unwrap();
@@ -1337,6 +1387,157 @@ fn adaptive_cold_capacity_expands_on_lend_and_shrinks_on_reclaim() {
     assert_eq!(store.cold_capacity_min(), before_lend, "cold_capacity_min stays at prefill floor until reset");
     assert_eq!(store.cold_capacity_base(), before_lend);
 
+    store.settle(&mut gpu).unwrap();
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
+
+/// Reclaiming lent VRAM immediately after a cold prefetch (while reads and GPU uploads are still
+/// in flight) trims `cold_lru` safely without overwriting live transfers: subsequent reads that
+/// reuse the freed host slots verify byte-for-byte against the file.
+#[test]
+fn reclaim_after_inflight_cold_prefetch_preserves_host_slot_bytes() {
+    let layers = roles();
+    let end = layers.iter().flatten().flatten().map(|role| role.base + role.stride * EXPERTS as u64).max().unwrap();
+    let path = std::env::temp_dir().join(format!("straydog-experts-cold-prefetch-reclaim-{}", std::process::id()));
+    std::fs::write(&path, (0..end + 333).map(byte).collect::<Vec<u8>>()).unwrap();
+
+    // Slow verifier on a single reader thread keeps cold prefetch reads in flight when reclaim runs.
+    let verifier: Verifier = Arc::new(|_, _, _: &[u8]| {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        Ok(())
+    });
+    // 29 active/layer (58 total hot) + 11 cold/layer (22 total cold).
+    // Base 16 VRAM + 80 host -> surplus 38 -> before_lend = 19; lent +48 -> after_lend = 20.
+    let layout = Arc::new(
+        Layout::new(&[File::open(&path).unwrap()], layers.clone(), Some(verifier)).unwrap()
+            .with_experts(EXPERTS)
+            .with_active_experts(29),
+    );
+    let host_slot = (STRIDES.iter().sum::<u64>() + 6 * 4096).next_multiple_of(4096);
+    let mut gpu = Backend::new(0, 1 << 30).unwrap();
+    let mut store = DeviceExperts::new(&mut gpu, layout, Arc::new(Reader::new(1)), 16, 80 * host_slot).unwrap();
+    store.set_allowed(Arc::new(|_layer, expert| expert < 29), false);
+
+    let before_lend = store.cold_capacity();
+    let region_bytes = 46 * (STRIDES.iter().sum::<u64>().next_multiple_of(256));
+    let lent = store.lend(gpu.buffer(region_bytes).unwrap()).unwrap();
+    assert_eq!(lent, 46);
+    let after_lend = store.cold_capacity();
+    assert!(after_lend > before_lend);
+
+    // Fill cold_lru up to after_lend (20: layer 0 has 11, layer 2 has 9), leaving (2, 38) and (2, 39) on drive.
+    for cold in 29..40usize {
+        let slots = store.acquire(&mut gpu, 0, &[cold]).unwrap();
+        check_slots(&mut gpu, layers[0].as_ref().unwrap(), &[cold], &slots, &format!("seed cold (0, {cold})"));
+        store.release(&mut gpu).unwrap();
+    }
+    for cold in 29..38usize {
+        let slots = store.acquire(&mut gpu, 2, &[cold]).unwrap();
+        check_slots(&mut gpu, layers[2].as_ref().unwrap(), &[cold], &slots, &format!("seed cold (2, {cold})"));
+        store.release(&mut gpu).unwrap();
+    }
+    for layer in [0usize, 2] {
+        let layer_roles = layers[layer].as_ref().unwrap();
+        for hot in 0..29usize {
+            let slots = store.acquire(&mut gpu, layer, &[hot]).unwrap();
+            check_slots(&mut gpu, layer_roles, &[hot], &slots, &format!("seed hot ({layer}, {hot})"));
+            store.release(&mut gpu).unwrap();
+        }
+    }
+    let cold_before = [0usize, 2].into_iter()
+        .flat_map(|layer| (29..40usize).map(move |e| (layer, e)))
+        .filter(|&(layer, e)| store.in_host(layer, e))
+        .count();
+    assert_eq!(cold_before, after_lend);
+
+    // Launch speculative cold prefetches (drive reads + H2D upload in flight), then immediately reclaim.
+    store.prefetch(&mut gpu, 2, &[38, 39], true).unwrap();
+    store.reclaim(&mut gpu, region_bytes).unwrap();
+    assert_eq!(store.cold_capacity(), before_lend);
+
+    // Immediately acquire experts that reuse the host slots freed by trim_cold_lru and verify every byte.
+    for (layer, expert) in [(2, 38), (2, 39), (0, 29), (0, 30), (0, 0), (2, 0), (2, 28)] {
+        let slots = store.acquire(&mut gpu, layer, &[expert]).unwrap();
+        check_slots(&mut gpu, layers[layer].as_ref().unwrap(), &[expert], &slots, &format!("after inflight reclaim ({layer}, {expert})"));
+        store.release(&mut gpu).unwrap();
+    }
+
+    store.settle(&mut gpu).unwrap();
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
+
+/// Calling [`DeviceExperts::give_back`] on a class with `cold_lru` entries (both while the pinner
+/// still holds untaken arenas and after arenas holding `cold_lru` entries are dropped) shrinks
+/// `cold_capacity` immediately and preserves exact bytes on subsequent reads.
+#[test]
+fn give_back_with_cold_lru_updates_cold_capacity_and_preserves_bytes() {
+    let layers = roles();
+    let single = vec![layers[0].clone()];
+    let layer0 = single[0].as_ref().unwrap();
+    let end = layer0.iter().map(|role| role.base + role.stride * EXPERTS as u64).max().unwrap();
+    let path = std::env::temp_dir().join(format!("straydog-experts-cold-giveback-{}", std::process::id()));
+    std::fs::write(&path, (0..end + 333).map(byte).collect::<Vec<u8>>()).unwrap();
+
+    // Small arenas of 8 host slots each -> 4 arenas (32 host slots total).
+    let slot_bytes = (STRIDES.iter().sum::<u64>() + 6 * 4096).next_multiple_of(4096);
+    straydog_engine::experts::set_arena_limit((8 * slot_bytes) as usize);
+    let layout = Arc::new(
+        Layout::new(&[File::open(&path).unwrap()], single.clone(), None).unwrap()
+            .with_experts(EXPERTS)
+            .with_active_experts(24),
+    );
+    let mut gpu = Backend::new(0, 1 << 30).unwrap();
+    let mut store = DeviceExperts::new(&mut gpu, layout, Arc::new(Reader::new(4)), 16, 32 * slot_bytes).unwrap();
+    store.set_allowed(Arc::new(|_layer, expert| expert < 24), false);
+
+    // Give the pinner a moment to prepare untaken arenas, then give back one untaken arena.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let cap_initial = store.cold_capacity();
+    assert!(cap_initial >= 6, "initial cold_capacity should be >= 6, got {cap_initial}");
+    let freed_untaken = store.give_back(&mut gpu, 1).unwrap();
+    assert!(freed_untaken > 0);
+    let cap_after_untaken = store.cold_capacity();
+    assert!(
+        cap_after_untaken < cap_initial,
+        "give_back of untaken pinner arena must shrink cold_capacity immediately ({cap_initial} -> {cap_after_untaken})"
+    );
+
+    // Populate cold_lru and all hot experts across the remaining taken arenas.
+    for cold in 24..34usize {
+        let slots = store.acquire(&mut gpu, 0, &[cold]).unwrap();
+        check_slots(&mut gpu, layer0, &[cold], &slots, &format!("give_back cold {cold}"));
+        store.release(&mut gpu).unwrap();
+    }
+    for hot in 0..24usize {
+        let slots = store.acquire(&mut gpu, 0, &[hot]).unwrap();
+        check_slots(&mut gpu, layer0, &[hot], &slots, &format!("give_back hot {hot}"));
+        store.release(&mut gpu).unwrap();
+    }
+    let cold_before = (24..34usize).filter(|&e| store.in_host(0, e)).count();
+    assert!(cold_before > 0, "cold_lru must hold cold entries before arena give_back");
+
+    // Give back all arenas past the first one (including arenas holding cold_lru entries).
+    let freed_taken = store.give_back(&mut gpu, u64::MAX).unwrap();
+    assert!(freed_taken > 0);
+    let cap_final = store.cold_capacity();
+    assert!(
+        cap_final < cap_after_untaken,
+        "dropping host arenas must shrink cold_capacity further ({cap_after_untaken} -> {cap_final})"
+    );
+    let cold_after = (24..34usize).filter(|&e| store.in_host(0, e)).count();
+    assert!(cold_after <= cap_final, "cold_lru must stay within shrunk cap {cap_final}, got {cold_after}");
+
+    // Every hot and cold expert must still read back byte-for-byte intact with one arena left.
+    for expert in 0..EXPERTS {
+        let slots = store.acquire(&mut gpu, 0, &[expert]).unwrap();
+        check_slots(&mut gpu, layer0, &[expert], &slots, &format!("post-give_back expert {expert}"));
+        store.release(&mut gpu).unwrap();
+    }
+
+    // Restore default arena limit for any subsequent tests on this thread.
+    straydog_engine::experts::set_arena_limit(256 << 20);
     store.settle(&mut gpu).unwrap();
     drop(store);
     std::fs::remove_file(path).unwrap();
