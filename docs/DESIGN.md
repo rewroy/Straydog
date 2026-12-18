@@ -918,10 +918,13 @@ least-used routed experts per layer at runtime, ranked by the server's own use:
 - **Fail-closed model guard.** Before masking, the engine hashes all 40 layers' raw F32
   `blk.{l}.exp_probs_b.bias` tensors and verifies the SHA-256 against the pinned 1214 fingerprint,
   rejecting non-1214 models or mismatched checkpoints.
-- **Masking and residency.** Masked entries are set to `-1e30f32` in both text (`exp_probs_b.bias`)
-  and vision (`exp_probs_b_vl.bias`) router bias uploads (the GPU router computes `scores + bias`
-  in F32 with SqrtSoftplus gating and top-6 selection, so `-1e30` never produces NaN and prevents
-  selection). Physical expert IDs (`0..384`) stay untouched; `active_experts = N` scopes VRAM/host
+- **Masking and residency.** Left-out entries are lowered by 0.6 (`STRAYDOG_EXPERT_KEEP_PENALTY`;
+  `hard` sets `-1e30f32`) in both text (`exp_probs_b.bias`) and vision (`exp_probs_b_vl.bias`) router
+  bias uploads. The GPU router computes `scores + bias` in F32 with SqrtSoftplus gating and top-6
+  selection, the weights from the unbiased scores, so a left-out expert is taken only where its score
+  beats the sixth by more than the penalty, at its own weight. One so taken is read from the drive into
+  a bounded cold pool inside the host tier (`cold_lru`, at most 16 a layer), never written back over the
+  kept experts nor listed in the warm-up state. Physical expert IDs (`0..384`) stay untouched; `active_experts = N` scopes VRAM/host
   residency planning, warm-fill ordering, next-layer prefetching, and runtime slot assertions
   (`pruned_accesses == 0`). When unset, router biases use the unchanged zero-copy path and prefix/
   kept-conversation cache keys remain byte-for-byte identical; when set, `expert-keep N@40a903ea` is
@@ -940,17 +943,19 @@ least-used routed experts per layer at runtime, ranked by the server's own use:
   routed-expert disk reads and `0` host-tier drops. On `UD-IQ1_M`, `--expert-keep 320` raises
   warm decode from `72.4` to `84.3 tok/s (+16.4%)` and warm 2K/12K prefill by `+26%` / `+14%`.
 - **Where an answer should end** (2026-12-18, Japanese agent replies of 29K–185K tokens of context,
-  teacher forced). Leaving out any experts moves an answer's end from the end of sentence to a
+  teacher forced). Excluding any experts outright moves an answer's end from the end of sentence to a
   second `</think>`: `P(</think>)` `0.15`–`0.58` at 320–368 (16 experts a layer are enough), against
-  `0.001`–`0.007` with every expert, whichever ranking, and whether or not BOS's own experts are kept.
-  The worker dropped that token from the text and the model wrote its answer again; it is now refused
-  (single-close `</think>`, §6.3). Served with sampling on the agent's own requests (cap 2,500 tokens),
-  replies still ran on or started their answer over without it in 2 of 16 at 352 and 5 of 22 at 320
-  (own ranking), against 0 of 8 with every expert, and stray characters came into a written file in
-  2 of 3 at 320, 0 of 2 at 352: for such work, `--expert-keep` is not recommended yet. The loop guard
-  holds back repeats that are exact copies; at 320 many were not (with a cap of 8,000 tokens one reply
-  wrote its answer 18 times, each copy with small changes of wording and markup, 0.925 alike, and
-  went on after the guard had cut the one exact run), and those it does not catch.
+  `0.001`–`0.007` with every expert, whichever ranking, whether or not BOS's own experts are kept, and
+  whether layers 0–7 are kept whole with the rest at 304 (each 8-layer band alone was harmless: the
+  drift adds up). A finite penalty restores it: at 320, `P(eos) / P(</think>)` on one reply's end is
+  `0.913 / 0.007` at 0.6 (with every expert `0.915 / 0.007`; 0.13% of decode routes to left-out experts),
+  `0.910 / 0.020` at 0.7 and `0.417 / 0.324` at 0.8. Served with sampling on the agent's own requests
+  (2x R9700, `UD-IQ2_XXS`, the server's own ranking, a reply ended at a second `</think>`): every reply
+  to a "reconsider your answer" request ended at its end of sentence (0 of 5 wrote `</think>` there,
+  against 3 of 5 excluded outright), number-heavy canvas code written by the agent carried no stray
+  characters (0 of 6, against 2 of 6: '四肢?', '谓语?'), and decode ran 88–99 tok/s on a 115K-token
+  request (excluded outright 86–89, every expert 72). Another agent harness wrote its files clean
+  at 320. Prefill of 102K tokens took 45 s with idle cold slots taken first (141 s before).
 
 ### 7.2 Passes
 
