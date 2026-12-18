@@ -208,11 +208,15 @@ eighth of a small card + 256 MiB, or 2 GiB on 16 GB+ cards, on Windows). Overrid
     all workers; holds repeating runs before streaming, rewinds with the loop-opening token banned,
     and exempts tool-call bodies).
   - `--expert-keep N` (`STRAYDOG_EXPERT_KEEP` / `expert_keep` in `config.toml`; default `all` / `384`) —
-    opt-in dynamic routed-expert masking for **DeepSeek-V4.1-Flash-1214** (`256..=384`, recommended
-    `320`). Masks the lowest-frequency routed experts per layer at runtime via router bias (`-1e30`)
-    without modifying GGUF files, reducing SSD reads and host-tier evictions while keeping standard
-    exact routing when unset. Rejected on other models and on GGUFs whose router biases do not match
-    the 1214 fingerprint.
+    opt-in dynamic routed-expert masking for **DeepSeek-V4.1-Flash-1214** (`256..=384`). Masks, in
+    every layer, the `384 - N` experts this server itself used least while it ran all of them, via
+    router bias (`-1e30`) without modifying GGUF files, reducing SSD reads and host-tier evictions;
+    standard exact routing when unset. The ranking is made once 5,000,000 expert uses are counted and
+    kept beside the warm-up state (`<state>.keep.json`; delete it to rank again); until then the server
+    runs every expert and says so. Any masking changes the output: on Japanese agent work, replies at
+    352 and 320 still ran on or repeated their answer more often than with every expert (see
+    `docs/DESIGN.md`), so it is not recommended there yet. Rejected on other models and on GGUFs whose
+    router biases do not match the 1214 fingerprint.
 
 ### Keeping a Conversation Across Starts
 

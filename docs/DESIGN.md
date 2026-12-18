@@ -897,9 +897,21 @@ and a 102.2 GiB host tier (12,629 experts' worth, of 15,360).
 
 **Dynamic routed-expert masking (`--expert-keep`, DeepSeek-V4.1-Flash-1214).** Opt-in (`256..=384`,
 default off / `all`). Rather than redistributing pruned GGUFs, Straydog masks the `384 - N`
-lowest-frequency routed experts per layer at runtime using an embedded 40 × 384 per-layer ranking
-(`arch/deepseek41/ranking_1214.rs`, table ID `40a903ea`) derived from empirical routing counts on
-DeepSeek-V4.1-Flash-1214:
+least-used routed experts per layer at runtime, ranked by the server's own use:
+- **The server's own ranking.** The warm-up state keeps `full_counts` beside `counts`: the same aged
+  pass counts, added to only by runs that route over every expert (a run with experts left out never
+  uses them). With `--expert-keep N`, once there are `5,000,000` counted uses, the server ranks each
+  layer by them (ties in the built-in order), keeps the ranking beside the state (`<state>.keep.json`,
+  written whole; a later start leaves out the same experts, delete it to rank again), and passes the
+  worker the experts left out in `STRAYDOG_EXPERT_KEEP_MASKED` (three hex digits each, 7,680 characters
+  at 320: a whole ranking is past what one Windows variable holds). Until then it runs every expert,
+  counts, and logs so. The table's id is a hash of the experts left out, and a prefix's and a kept
+  conversation's key take the table the worker reports. The embedded 40 × 384 ranking
+  (`arch/deepseek41/ranking_1214.rs`, table ID `40a903ea`, counted on other text) is only the tie order:
+  on Japanese agent sessions it left out experts their replies use, and at 320 a file the agent wrote
+  drew a near-flat distribution where every expert writes a number (teacher forced: `'旬' 0.016`,
+  `'般若' 0.014` against `'8' 0.572 / '9' 0.329`; ranked by another session's counts, `'8' 0.480 /
+  '9' 0.367` again).
 - **Fail-closed model guard.** Before masking, the engine hashes all 40 layers' raw F32
   `blk.{l}.exp_probs_b.bias` tensors and verifies the SHA-256 against the pinned 1214 fingerprint,
   rejecting non-1214 models or mismatched checkpoints.
@@ -917,14 +929,22 @@ DeepSeek-V4.1-Flash-1214:
   (DSpark on/off identical tokens hash). Cold 30K prefill improves `34.8 s → 31.1 s (+12%)`, warm
   30K prefill `12.3 s → 9.9 s (+24%)`, and warm decode `45.9 → 69.7 tok/s (+52%)` as the active
   working set (12,800 vs. 15,360 experts) fits inside VRAM + host RAM with zero host-tier drops.
-  Lower cutoffs degrade quality more steeply (`288`: PPL `+6.9%`; `256`: PPL `+23.1%`), making `320`
-  the recommended setting. With 6-row verify and RDNA4 `Q8_0`/`IQ2_S`/`IQ3_XXS` kernels (v0.1.29),
+  Lower cutoffs degrade quality more steeply (`288`: PPL `+6.9%`; `256`: PPL `+23.1%`). With 6-row verify and RDNA4 `Q8_0`/`IQ2_S`/`IQ3_XXS` kernels (v0.1.29),
   warm 30K prefill reaches `9.77 s` (`3,072 tok/s`), and a 60-request coding-agent session on
   `UD-IQ2_XXS` (`14,174`–`166,821` tokens, `135,774` generated tokens) achieves median decode
   `73.0 tok/s` (`63.8`–`96.8` middle 80%, peak `101.3 tok/s`, `68.9 tok/s` above 150K), median
   TTFT `1.27 s`, and median prefill `969 tok/s` (`2,204 tok/s` on a 20K prompt) with `0 MB`
   routed-expert disk reads and `0` host-tier drops. On `UD-IQ1_M`, `--expert-keep 320` raises
   warm decode from `72.4` to `84.3 tok/s (+16.4%)` and warm 2K/12K prefill by `+26%` / `+14%`.
+- **Where an answer should end** (2026-12-18, Japanese agent replies of 29K–185K tokens of context,
+  teacher forced). Leaving out any experts moves an answer's end from the end of sentence to a
+  second `</think>`: `P(</think>)` `0.15`–`0.58` at 320–368 (16 experts a layer are enough), against
+  `0.001`–`0.007` with every expert, whichever ranking, and whether or not BOS's own experts are kept.
+  The worker dropped that token from the text and the model wrote its answer again; it is now refused
+  (single-close `</think>`, §6.3). Served with sampling on the agent's own requests (cap 2,500 tokens),
+  replies still ran on or started their answer over without it in 2 of 16 at 352 and 5 of 22 at 320
+  (own ranking), against 0 of 8 with every expert, and stray characters came into a written file in
+  2 of 3 at 320, 0 of 2 at 352: for such work, `--expert-keep` is not recommended yet.
 
 ### 7.2 Passes
 
