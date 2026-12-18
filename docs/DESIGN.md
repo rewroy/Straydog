@@ -944,7 +944,10 @@ least-used routed experts per layer at runtime, ranked by the server's own use:
   (single-close `</think>`, §6.3). Served with sampling on the agent's own requests (cap 2,500 tokens),
   replies still ran on or started their answer over without it in 2 of 16 at 352 and 5 of 22 at 320
   (own ranking), against 0 of 8 with every expert, and stray characters came into a written file in
-  2 of 3 at 320, 0 of 2 at 352: for such work, `--expert-keep` is not recommended yet.
+  2 of 3 at 320, 0 of 2 at 352: for such work, `--expert-keep` is not recommended yet. The loop guard
+  holds back repeats that are exact copies; at 320 many were not (with a cap of 8,000 tokens one reply
+  wrote its answer 18 times, each copy with small changes of wording and markup, 0.925 alike, and
+  went on after the guard had cut the one exact run), and those it does not catch.
 
 ### 7.2 Passes
 
