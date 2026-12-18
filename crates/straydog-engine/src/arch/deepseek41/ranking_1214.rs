@@ -820,8 +820,10 @@ pub fn parse_expert_keep(raw: &str) -> Result<Option<usize>, String> {
 /// Default finite router-bias penalty subtracted from left-out experts (`bias - delta`).
 /// DeepSeek-V4.1 routes by `sqrt(softplus(x)) + bias` and weights by unbiased `sqrt(softplus(x))`,
 /// so a finite penalty suppresses marginal routes while letting strong specialist activations jump
-/// the threshold with zero routing-weight distortion.
-pub const DEFAULT_SOFT_PENALTY: f32 = 0.6;
+/// the threshold with zero routing-weight distortion. 0.5, a step below where answers begin to end at
+/// a second `</think>` (teacher forced at keep 320 on the built-in ranking, 2x R9700, UD-IQ2_XXS: one
+/// reply's end P(</think>) 0.002 at 0.6 and 0.5, 0.089 at 0.7; every expert 0.001).
+pub const DEFAULT_SOFT_PENALTY: f32 = 0.5;
 
 /// Parse `STRAYDOG_EXPERT_KEEP_PENALTY`: finite positive float (`bias - delta` soft penalty),
 /// or `hard` / `none` / `inf` for `-1e30` hard exclusion.
@@ -842,7 +844,7 @@ pub fn parse_expert_keep_penalty(raw: &str) -> Result<Option<f32>, String> {
     Ok(Some(delta))
 }
 
-/// Read `STRAYDOG_EXPERT_KEEP_PENALTY` from the environment; defaults to [`DEFAULT_SOFT_PENALTY`] (`0.6`).
+/// Read `STRAYDOG_EXPERT_KEEP_PENALTY` from the environment; defaults to [`DEFAULT_SOFT_PENALTY`] (`0.5`).
 pub fn expert_keep_penalty_env() -> Result<Option<f32>, String> {
     match std::env::var("STRAYDOG_EXPERT_KEEP_PENALTY") {
         Ok(value) if !value.trim().is_empty() => parse_expert_keep_penalty(&value),
@@ -1143,11 +1145,12 @@ mod tests {
         assert!(parse_expert_keep_penalty("NaN").is_err());
         assert!(parse_expert_keep_penalty("abc").is_err());
         let p05 = ExpertKeep::new(320).unwrap().with_penalty(Some(0.5)).unwrap();
-        let p06 = ExpertKeep::new(320).unwrap();
+        let p06 = ExpertKeep::new(320).unwrap().with_penalty(Some(0.6)).unwrap();
         let hard = ExpertKeep::new(320).unwrap().with_penalty(None).unwrap();
         assert_ne!(p05.table_id(), p06.table_id());
         assert_ne!(p06.table_id(), hard.table_id());
         assert_eq!(p05.table_id(), format!("{RANKING_1214_ID}-p0.5"));
+        assert_eq!(ExpertKeep::new(320).unwrap().table_id(), p05.table_id(), "the default is 0.5");
     }
 
     #[test]
