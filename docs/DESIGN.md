@@ -954,8 +954,9 @@ the first start:
   Served with sampling (2x R9700, `UD-IQ2_XXS`, an agent's own requests, a reply ended at a second
   `</think>`): to a "reconsider your answer" request at 173K tokens, a reply wrote its answer again in
   other words (beyond the loop guard, which catches exact copies) 1 of 10 times at 0.5 and 1 of 17 at
-  0.6 (once more ended at a second `</think>`), against 0 of 16 with every expert and about 1 in 4
-  excluded outright; number-heavy code written by the agent carried no stray characters (0 of 6, against
+  0.6 (once more ended at a second `</think>`), 0 of 8 each at 0.4 and 0.3, against 0 of 16 with every
+  expert and about 1 in 4 excluded outright (a lower penalty reads the drive more: 0.3–0.9 times a token
+  after the first turn at 0.3, decode 78–81 tok/s on the 90K–115K-token requests); number-heavy code written by the agent carried no stray characters (0 of 6, against
   2 of 6 excluded outright: '四肢?', '谓语?'); general chat and code requests in Japanese and English and
   another agent harness's file writing came out clean. Decode ran 83–95 tok/s on 90K–115K-token requests
   at 0.5 and at 0.6 (a 711-token reply 68; excluded outright 86–89, every expert 72), 0.1–0.4 drive
