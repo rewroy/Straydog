@@ -1372,6 +1372,51 @@ const WARM_SAVE: Duration = Duration::from_secs(120);
 /// The largest warm-up state read back.
 const WARM_BYTES: u64 = 8 << 20;
 
+/// The fewest uses a server must have counted with every expert (its warm-up state's `full_counts`) before --expert-keep ranks
+/// the experts by them: ~20,000 decode passes of DeepSeek-V4.1 (40 layers, 6 routes a row and more in a verification).
+const KEEP_USES: u64 = 5_000_000;
+
+/// What --expert-keep `keep` gives a worker about to start, by the server's warm-up state `warm`: the experts its own ranking
+/// leaves out ([`ranking_1214::encode_masked`]), or the line to log where it runs every expert instead. The ranking is made once,
+/// from the uses the server counted while it ran every expert, and kept beside the state (`.keep.json`): a later start leaves out
+/// the same experts, and the conversations it kept stay its own. Until there are [`KEEP_USES`] uses, none: the built-in table's
+/// ranking, counted on other text, left out experts Japanese replies and code use (DeepSeek-V4.1-Flash-1214 at 320 wrote
+/// "box 鹿?" where 384 wrote a number, 2026-12-18), and the run with every expert counts the uses.
+fn keep_masked(keep: usize, warm: &Path) -> Result<String, String> {
+    use straydog_engine::arch::deepseek41::ranking_1214;
+    let ranked = warm.with_extension("keep.json");
+    let ranking = std::fs::read_to_string(&ranked).ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|saved| serde_json::from_value::<Vec<Vec<usize>>>(saved.get("ranking")?.clone()).ok());
+    let ranking = match ranking {
+        Some(ranking) => ranking,
+        None => {
+            let state = std::fs::read(warm).ok().filter(|bytes| bytes.len() as u64 <= WARM_BYTES)
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            let counts: Vec<(usize, usize, u64)> = state.as_ref().and_then(|saved| saved["state"]["full_counts"].as_array())
+                .into_iter().flatten()
+                .filter_map(|count| Some((count.get(0)?.as_u64()? as usize, count.get(1)?.as_u64()? as usize, count.get(2)?.as_u64()?)))
+                .collect();
+            let uses: u64 = counts.iter().map(|count| count.2).sum();
+            if uses < KEEP_USES {
+                return Err(format!("Straydog expert keep {keep}: this server has counted {uses} expert uses with every expert, \
+                                    {KEEP_USES} wanted; it runs every expert and counts them until then"));
+            }
+            let ranking = ranking_1214::ranking_from_counts(&counts);
+            let saved = json!({"ranking": ranking, "uses": uses, "id": ranking_1214::ranking_id(&ranking)});
+            if let Err(exc) = std::fs::write(&ranked, saved.to_string()) {
+                tracing::warn!("Straydog could not keep its expert ranking at {}: {exc}", ranked.display());
+            }
+            tracing::info!("Straydog expert keep {keep}: ranked by {uses} expert uses this server counted with every expert ({})",
+                           ranked.display());
+            ranking
+        }
+    };
+    let masked = ranking_1214::masked_of(&ranking, keep);
+    ranking_1214::ExpertKeep::with_masked(keep, &masked)?;
+    Ok(ranking_1214::encode_masked(&masked))
+}
+
 impl Driver {
     fn set(&self, phase: Phase) {
         *self.shared.phase.lock().unwrap() = phase;
@@ -1904,9 +1949,23 @@ impl Driver {
             .env_clear()
             .envs(worker_environment())
             .envs(start_variables(*self.fallback.lock().unwrap(), unlocked_from_start(), |name| std::env::var_os(name).is_some()))
+            .env_remove("STRAYDOG_EXPERT_KEEP_MASKED")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // (--expert-keep: the experts this server's own ranking leaves out; else every expert, counted)
+        if let Ok(Some(keep)) = straydog_engine::arch::deepseek41::ranking_1214::expert_keep_env() {
+            match self.warm_path().ok_or_else(|| format!("Straydog expert keep {keep}: no warm-up state to rank by; it runs every expert"))
+                .and_then(|warm| keep_masked(keep, &warm)) {
+                Ok(masked) => {
+                    command.env("STRAYDOG_EXPERT_KEEP_MASKED", masked);
+                }
+                Err(message) => {
+                    tracing::warn!("{message}");
+                    command.env_remove("STRAYDOG_EXPERT_KEEP");
+                }
+            }
+        }
         // Its own session (Linux) or console group (Windows), ended with the server. Spawned
         // here, on a runtime thread that lives as long as the worker.
         straydog_isolation::prepare(&mut command);
@@ -2875,5 +2934,28 @@ mod tests {
         worker.write_all(br#"{"id":"a""#).await.unwrap();
         drop(worker);
         assert_eq!(frames.read().await.unwrap_err(), "Straydog worker sent an invalid frame");
+    }
+
+    /// Decides: --expert-keep runs every expert until the server has counted enough uses with every expert; then it ranks them
+    /// once, keeps the ranking beside the warm-up state, and a later start leaves out the same experts whatever the counts became.
+    #[test]
+    fn an_expert_keep_ranks_once_by_the_servers_own_counts() {
+        use straydog_engine::arch::deepseek41::ranking_1214;
+        let dir = std::env::temp_dir().join(format!("straydog-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let warm = dir.join("UD-IQ2_XXS-test.json");
+        std::fs::write(&warm, json!({"state": {"full_counts": [[0, 7, 1000]]}}).to_string()).unwrap();
+        let few = keep_masked(320, &warm).unwrap_err();
+        assert!(few.contains("1000 expert uses") && few.contains("runs every expert"), "{few}");
+        assert!(keep_masked(320, &dir.join("none.json")).is_err(), "no state, no ranking");
+        std::fs::write(&warm, json!({"state": {"full_counts": [[0, 7, KEEP_USES]]}}).to_string()).unwrap();
+        let masked = ranking_1214::decode_masked(&keep_masked(320, &warm).unwrap()).unwrap();
+        assert!(!masked[0].contains(&7) && masked.iter().all(|layer| layer.len() == 64));
+        assert!(warm.with_extension("keep.json").is_file());
+        // (the counts go on; the ranking kept stays)
+        std::fs::write(&warm, json!({"state": {"full_counts": [[0, 9, 2 * KEEP_USES]]}}).to_string()).unwrap();
+        assert_eq!(ranking_1214::decode_masked(&keep_masked(320, &warm).unwrap()).unwrap(), masked);
+        assert_eq!(ranking_1214::decode_masked(&keep_masked(352, &warm).unwrap()).unwrap()[0].len(), 32);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
