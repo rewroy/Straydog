@@ -22,7 +22,7 @@ use crate::arch::{Tensor, Tensors};
 use crate::experts::{Columns, Contents, Counts, DeviceExperts, Layout, Reader, Role};
 use crate::formats;
 use crate::gpu::{Backend, Result};
-use crate::ops::{self, Buffer};
+use crate::ops::{self, Buffer, Linear};
 
 type P = *const c_void;
 type M = *mut c_void;
@@ -412,6 +412,37 @@ pub struct Engine<'a, T: Tensors> {
     history: Vec<u32>,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn linear_opt(
+    gpu: &mut Backend,
+    w: &Dense,
+    input: P,
+    input_stride: u64,
+    steps: u64,
+    output: M,
+    output_stride: u64,
+    scratch: &Buffer,
+    half: bool,
+) -> Result<()> {
+    if steps >= 32 && half {
+        gpu.linear_gemm(&w.buffer, w.kind, w.rows, w.cols, 0, input, input_stride, steps, output, output_stride, scratch, true)
+    } else {
+        gpu.linear(&w.buffer, w.kind, w.rows, w.cols, 0, input, input_stride, steps, output, output_stride, scratch)
+    }
+}
+
+fn as_linear(w: &Dense, input: P, output: M) -> Linear {
+    Linear {
+        weights: w.buffer,
+        kind: w.kind,
+        rows: w.rows,
+        cols: w.cols,
+        first_row: 0,
+        input,
+        output,
+    }
+}
+
 fn row_bytes(kind: u32, cols: usize) -> Result<usize> {
     formats::matrix_bytes(kind, 1, cols)
         .ok_or_else(|| format!("unsupported GGUF format {kind} for width {cols}"))
@@ -779,7 +810,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let total_layers = settings.layers.len() as u64;
         for (part, &(ordinal, budget)) in devices.iter().enumerate() {
             let mut gpu = Backend::new(ordinal, budget)?;
-            gpu.decode_options(false, settings.half_gemm)?;
+            gpu.decode_options(true, settings.half_gemm)?;
 
             let h_share = hp.ssm_groups / parts;
             let q_share = hp.heads / parts;
@@ -1255,8 +1286,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
     }
 
     fn run_layer(&mut self, l: usize, n: usize, pos0: usize) -> Result<()> {
-        let hp = self.hp.clone();
+        let hp = &self.hp;
         let w = hp.width as u64;
+        let half = self.settings.half_gemm;
         let is_moe = matches!(hp.layers[l].ffn, FfnKind::Moe { .. });
         let is_decode = n <= DECODE_ROWS;
         let streaming_decode = is_moe && is_decode && !self.shards[0].resident_experts;
@@ -1369,18 +1401,16 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     )?;
                 }
                 // Project shortcut -> latent [n, 768] while router runs/finishes.
-                shard.gpu.linear(
-                    &lat_dn.buffer,
-                    lat_dn.kind,
-                    lat_dn.rows,
-                    lat_dn.cols,
-                    0,
+                linear_opt(
+                    &mut shard.gpu,
+                    lat_dn,
                     shard.work.shortcut.base(),
                     w,
                     n as u64,
                     shard.work.latent.base(),
                     hp.latent_size as u64,
                     &shard.work.scratch,
+                    half,
                 )?;
             }
 
@@ -1410,40 +1440,28 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     let ch = shard.channels_share as u64;
                     let q_cols = (shard.h_share * hp.ssm_state_size) as u64;
                     let k_cols = (hp.ssm_householder * shard.h_share * hp.ssm_state_size) as u64;
-                    // Write Q, K, V directly into their contiguous column slices of gdp_qkv!
-                    shard.gpu.linear(
-                        &lw.attn_q.buffer, lw.attn_q.kind, lw.attn_q.rows, lw.attn_q.cols, 0,
-                        shard.work.attn_in.base(), w, n as u64,
-                        shard.work.gdp_qkv.at(0), ch, &shard.work.scratch,
-                    )?;
-                    shard.gpu.linear(
-                        &lw.attn_k.buffer, lw.attn_k.kind, lw.attn_k.rows, lw.attn_k.cols, 0,
-                        shard.work.attn_in.base(), w, n as u64,
-                        shard.work.gdp_qkv.at(q_cols as usize), ch, &shard.work.scratch,
-                    )?;
-                    shard.gpu.linear(
-                        &lw.attn_v.buffer, lw.attn_v.kind, lw.attn_v.rows, lw.attn_v.cols, 0,
-                        shard.work.attn_in.base(), w, n as u64,
-                        shard.work.gdp_qkv.at((q_cols + k_cols) as usize), ch, &shard.work.scratch,
-                    )?;
                     let gate = lw.attn_gate.as_ref().unwrap();
                     let alpha = lw.ssm_alpha.as_ref().unwrap();
                     let beta = lw.ssm_beta.as_ref().unwrap();
-                    shard.gpu.linear(
-                        &gate.buffer, gate.kind, gate.rows, gate.cols, 0,
-                        shard.work.attn_in.base(), w, n as u64,
-                        shard.work.gdp_gate.base(), gate.rows, &shard.work.scratch,
-                    )?;
-                    shard.gpu.linear(
-                        &alpha.buffer, alpha.kind, alpha.rows, alpha.cols, 0,
-                        shard.work.attn_in.base(), w, n as u64,
-                        shard.work.gdp_alpha.base(), alpha.rows, &shard.work.scratch,
-                    )?;
-                    shard.gpu.linear(
-                        &beta.buffer, beta.kind, beta.rows, beta.cols, 0,
-                        shard.work.attn_in.base(), w, n as u64,
-                        shard.work.gdp_beta.base(), beta.rows, &shard.work.scratch,
-                    )?;
+                    if n == 1 {
+                        let items = [
+                            as_linear(&lw.attn_q, shard.work.attn_in.base(), shard.work.gdp_qkv.at(0)),
+                            as_linear(&lw.attn_k, shard.work.attn_in.base(), shard.work.gdp_qkv.at(q_cols as usize)),
+                            as_linear(&lw.attn_v, shard.work.attn_in.base(), shard.work.gdp_qkv.at((q_cols + k_cols) as usize)),
+                            as_linear(gate, shard.work.attn_in.base(), shard.work.gdp_gate.base()),
+                            as_linear(alpha, shard.work.attn_in.base(), shard.work.gdp_alpha.base()),
+                            as_linear(beta, shard.work.attn_in.base(), shard.work.gdp_beta.base()),
+                        ];
+                        shard.gpu.linears(&items, 1, w, 0, &shard.work.scratch)?;
+                    } else {
+                        // Write Q, K, V directly into their contiguous column slices of gdp_qkv!
+                        linear_opt(&mut shard.gpu, &lw.attn_q, shard.work.attn_in.base(), w, n as u64, shard.work.gdp_qkv.at(0), ch, &shard.work.scratch, half)?;
+                        linear_opt(&mut shard.gpu, &lw.attn_k, shard.work.attn_in.base(), w, n as u64, shard.work.gdp_qkv.at(q_cols as usize), ch, &shard.work.scratch, half)?;
+                        linear_opt(&mut shard.gpu, &lw.attn_v, shard.work.attn_in.base(), w, n as u64, shard.work.gdp_qkv.at((q_cols + k_cols) as usize), ch, &shard.work.scratch, half)?;
+                        linear_opt(&mut shard.gpu, gate, shard.work.attn_in.base(), w, n as u64, shard.work.gdp_gate.base(), gate.rows, &shard.work.scratch, half)?;
+                        linear_opt(&mut shard.gpu, alpha, shard.work.attn_in.base(), w, n as u64, shard.work.gdp_alpha.base(), alpha.rows, &shard.work.scratch, half)?;
+                        linear_opt(&mut shard.gpu, beta, shard.work.attn_in.base(), w, n as u64, shard.work.gdp_beta.base(), beta.rows, &shard.work.scratch, half)?;
+                    }
                     let gdp = &shard.gdp[&l];
                     let scratch = (n > 8).then_some(&shard.work.gdp_scratch);
                     shard.gpu.nemo_gdp(
@@ -1466,11 +1484,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         shard.work.gdp_out.base(),
                     )?;
                     let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
-                    shard.gpu.linear(
-                        &lw.attn_output.buffer, lw.attn_output.kind, lw.attn_output.rows, lw.attn_output.cols, 0,
-                        shard.work.gdp_out.base(), lw.attn_output.cols, n as u64,
-                        dst, w, &shard.work.scratch,
-                    )?;
+                    linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.gdp_out.base(), lw.attn_output.cols, n as u64, dst, w, &shard.work.scratch, half)?;
                 }
             }
             AttentionKind::Mqa => {
@@ -1481,28 +1495,33 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
                 for shard in &mut self.shards {
                     let lw = &shard.layers[&l];
-                    shard.gpu.linear(
-                        &lw.attn_q.buffer, lw.attn_q.kind, lw.attn_q.rows, lw.attn_q.cols, 0,
-                        shard.work.attn_in.base(), w, n as u64,
-                        shard.work.mqa_q.base(), lw.attn_q.rows, &shard.work.scratch,
-                    )?;
-                    shard.gpu.linear(
-                        &lw.attn_k.buffer, lw.attn_k.kind, lw.attn_k.rows, lw.attn_k.cols, 0,
-                        shard.work.attn_in.base(), w, n as u64,
-                        shard.work.mqa_k.base(), hp.head_dim as u64, &shard.work.scratch,
-                    )?;
-                    shard.gpu.linear(
-                        &lw.attn_v.buffer, lw.attn_v.kind, lw.attn_v.rows, lw.attn_v.cols, 0,
-                        shard.work.attn_in.base(), w, n as u64,
-                        shard.work.mqa_v.base(), hp.head_dim as u64, &shard.work.scratch,
-                    )?;
-                    // Indexer K = LayerNorm(indexer.attn_k @ x, k_norm, k_norm_b, norm_eps)
                     let ik = lw.idx_attn_k.as_ref().unwrap();
-                    shard.gpu.linear(
-                        &ik.buffer, ik.kind, ik.rows, ik.cols, 0,
-                        shard.work.attn_in.base(), w, n as u64,
-                        shard.work.idx_k.base(), hp.index_dim as u64, &shard.work.scratch,
-                    )?;
+                    if n == 1 {
+                        if use_indexer {
+                            let ip = lw.idx_proj.as_ref().unwrap();
+                            let items = [
+                                as_linear(&lw.attn_q, shard.work.attn_in.base(), shard.work.mqa_q.base()),
+                                as_linear(&lw.attn_k, shard.work.attn_in.base(), shard.work.mqa_k.base()),
+                                as_linear(&lw.attn_v, shard.work.attn_in.base(), shard.work.mqa_v.base()),
+                                as_linear(ik, shard.work.attn_in.base(), shard.work.idx_k.base()),
+                                as_linear(ip, shard.work.attn_in.base(), shard.work.idx_w.base()),
+                            ];
+                            shard.gpu.linears(&items, 1, w, 0, &shard.work.scratch)?;
+                        } else {
+                            let items = [
+                                as_linear(&lw.attn_q, shard.work.attn_in.base(), shard.work.mqa_q.base()),
+                                as_linear(&lw.attn_k, shard.work.attn_in.base(), shard.work.mqa_k.base()),
+                                as_linear(&lw.attn_v, shard.work.attn_in.base(), shard.work.mqa_v.base()),
+                                as_linear(ik, shard.work.attn_in.base(), shard.work.idx_k.base()),
+                            ];
+                            shard.gpu.linears(&items, 1, w, 0, &shard.work.scratch)?;
+                        }
+                    } else {
+                        linear_opt(&mut shard.gpu, &lw.attn_q, shard.work.attn_in.base(), w, n as u64, shard.work.mqa_q.base(), lw.attn_q.rows, &shard.work.scratch, half)?;
+                        linear_opt(&mut shard.gpu, &lw.attn_k, shard.work.attn_in.base(), w, n as u64, shard.work.mqa_k.base(), hp.head_dim as u64, &shard.work.scratch, half)?;
+                        linear_opt(&mut shard.gpu, &lw.attn_v, shard.work.attn_in.base(), w, n as u64, shard.work.mqa_v.base(), hp.head_dim as u64, &shard.work.scratch, half)?;
+                        linear_opt(&mut shard.gpu, ik, shard.work.attn_in.base(), w, n as u64, shard.work.idx_k.base(), hp.index_dim as u64, &shard.work.scratch, half)?;
+                    }
                     shard.gpu.nemo_layernorm(
                         shard.work.idx_k.base(),
                         Some(lw.idx_k_norm.as_ref().unwrap().base()),
@@ -1539,16 +1558,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         )?;
                         let iqb = lw.idx_attn_q_b.as_ref().unwrap();
                         let ip = lw.idx_proj.as_ref().unwrap();
-                        shard.gpu.linear(
-                            &iqb.buffer, iqb.kind, iqb.rows, iqb.cols, 0,
-                            shard.work.idx_q_in.base(), w, n as u64,
-                            shard.work.idx_q.base(), iqb.rows, &shard.work.scratch,
-                        )?;
-                        shard.gpu.linear(
-                            &ip.buffer, ip.kind, ip.rows, ip.cols, 0,
-                            shard.work.attn_in.base(), w, n as u64,
-                            shard.work.idx_w.base(), ip.rows, &shard.work.scratch,
-                        )?;
+                        linear_opt(&mut shard.gpu, iqb, shard.work.idx_q_in.base(), w, n as u64, shard.work.idx_q.base(), iqb.rows, &shard.work.scratch, half)?;
+                        if n > 1 {
+                            linear_opt(&mut shard.gpu, ip, shard.work.attn_in.base(), w, n as u64, shard.work.idx_w.base(), ip.rows, &shard.work.scratch, half)?;
+                        }
                         // BF16-tagged pointer (bit 0 set) matches sd_op_index_select's state_bf16 reader.
                         let tagged_ik = (mqa.idx_k_cache.base() as usize | 1) as P;
                         let step_rows = shard.idx_score_rows;
@@ -1592,11 +1605,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         shard.work.mqa_out.base(),
                     )?;
                     let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
-                    shard.gpu.linear(
-                        &lw.attn_output.buffer, lw.attn_output.kind, lw.attn_output.rows, lw.attn_output.cols, 0,
-                        shard.work.mqa_out.base(), lw.attn_output.cols, n as u64,
-                        dst, w, &shard.work.scratch,
-                    )?;
+                    linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.mqa_out.base(), lw.attn_output.cols, n as u64, dst, w, &shard.work.scratch, half)?;
                 }
             }
         }
@@ -1639,11 +1648,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     )?;
                     let up = lw.ffn_up.as_ref().unwrap();
                     let dn = lw.ffn_down.as_ref().unwrap();
-                    shard.gpu.linear(
-                        &up.buffer, up.kind, up.rows, up.cols, 0,
-                        shard.work.ffn_in.base(), w, n as u64,
-                        shard.work.ffn_hidden.base(), up.rows, &shard.work.scratch,
-                    )?;
+                    linear_opt(&mut shard.gpu, up, shard.work.ffn_in.base(), w, n as u64, shard.work.ffn_hidden.base(), up.rows, &shard.work.scratch, half)?;
                     shard.gpu.nemo_clamped_relu2(
                         shard.work.ffn_hidden.base(),
                         n as u64 * up.rows,
@@ -1651,11 +1656,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         shard.work.ffn_hidden.base(),
                     )?;
                     let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
-                    shard.gpu.linear(
-                        &dn.buffer, dn.kind, dn.rows, dn.cols, 0,
-                        shard.work.ffn_hidden.base(), dn.cols, n as u64,
-                        dst, w, &shard.work.scratch,
-                    )?;
+                    linear_opt(&mut shard.gpu, dn, shard.work.ffn_hidden.base(), dn.cols, n as u64, dst, w, &shard.work.scratch, half)?;
                 }
                 if multi {
                     let devs: Vec<&Backend> = self.shards.iter().map(|s| &s.gpu).collect();
@@ -1692,22 +1693,14 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     )?;
                     let up_sh = lw.ffn_up_shexp.as_ref().unwrap();
                     let dn_sh = lw.ffn_down_shexp.as_ref().unwrap();
-                    shard.gpu.linear(
-                        &up_sh.buffer, up_sh.kind, up_sh.rows, up_sh.cols, 0,
-                        shard.work.ffn_in.base(), w, n as u64,
-                        shard.work.ffn_hidden.base(), up_sh.rows, &shard.work.scratch,
-                    )?;
+                    linear_opt(&mut shard.gpu, up_sh, shard.work.ffn_in.base(), w, n as u64, shard.work.ffn_hidden.base(), up_sh.rows, &shard.work.scratch, half)?;
                     shard.gpu.nemo_clamped_relu2(
                         shard.work.ffn_hidden.base(),
                         n as u64 * up_sh.rows,
                         hp.relu_clamp,
                         shard.work.ffn_hidden.base(),
                     )?;
-                    shard.gpu.linear(
-                        &dn_sh.buffer, dn_sh.kind, dn_sh.rows, dn_sh.cols, 0,
-                        shard.work.ffn_hidden.base(), dn_sh.cols, n as u64,
-                        shard.work.shared_out.base(), w, &shard.work.scratch,
-                    )?;
+                    linear_opt(&mut shard.gpu, dn_sh, shard.work.ffn_hidden.base(), dn_sh.cols, n as u64, shard.work.shared_out.base(), w, &shard.work.scratch, half)?;
                 }
 
                 // 5b. Routed experts in 768-dim latent space.
@@ -1910,11 +1903,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             shard.work.routed_normed.base(),
                         )?;
                         let lat_up = lw.ffn_latent_up.as_ref().unwrap();
-                        shard.gpu.linear(
-                            &lat_up.buffer, lat_up.kind, lat_up.rows, lat_up.cols, 0,
-                            shard.work.routed_normed.base(), hp.latent_size as u64, n as u64,
-                            shard.work.routed_up.base(), w, &shard.work.scratch,
-                        )?;
+                        linear_opt(&mut shard.gpu, lat_up, shard.work.routed_normed.base(), hp.latent_size as u64, n as u64, shard.work.routed_up.base(), w, &shard.work.scratch, half)?;
                         // Add routed_up into shared_out on shard 0 so one sum_devices combines
                         // every shard's partial shared_out + routed_up into sub_out!
                         shard.gpu.add(shard.work.routed_up.base(), n as u64 * w, shard.work.shared_out.base())?;

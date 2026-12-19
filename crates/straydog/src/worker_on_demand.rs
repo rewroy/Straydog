@@ -665,6 +665,17 @@ impl<E: Engines> Loaded<E> {
         let close_tag = if self.nemochonk { "[/THINK]" } else { THINK_CLOSE };
         let mut think_close = if thinking { text.added_token(close_tag) } else { None };
         let any_close = text.added_token(close_tag);
+        let nemo_controls: [(Option<u32>, &str, &str); 5] = if self.nemochonk {
+            [
+                (text.added_token("[THINK]"), "[THINK]", "think_open"),
+                (any_close, "[/THINK]", "think_close"),
+                (text.added_token("[TOOL_CALLS]"), "[TOOL_CALLS]", "tool_calls"),
+                (text.added_token("[CALL_ID]"), "[CALL_ID]", "call_id"),
+                (text.added_token("[ARGS]"), "[ARGS]", "args"),
+            ]
+        } else {
+            [(None, "", ""); 5]
+        };
         let places_kind = if self.inkling {
             PlacesKind::Inkling {
                 think_open: text.added_token(INKLING_THINK_OPEN),
@@ -740,16 +751,32 @@ impl<E: Engines> Loaded<E> {
                 generated += 1;
                 match stream.push(token) {
                     Ok(delta) => {
-                        let ended = !self.nemochonk && think_close == Some(token);
-                        let strip_close = if self.nemochonk { None } else { any_close };
-                        let delta = crate::worker::reply_text(delta, token, strip_close);
-                        if !delta.is_empty() {
-                            first_text.get_or_insert_with(|| started.elapsed().as_secs_f64());
-                            output.send(&json!({"id": id, "event": "delta", "content": delta, "tokens": generated}));
-                        }
-                        if ended {
-                            think_close = None;
-                            output.send(&json!({"id": id, "event": "reasoning_end", "tokens": generated}));
+                        if self.nemochonk {
+                            if let Some(&(_, tag, kind)) = nemo_controls.iter().find(|&&(id, _, _)| id == Some(token)) {
+                                let before = delta.strip_suffix(tag).unwrap_or(&delta);
+                                if !before.is_empty() {
+                                    first_text.get_or_insert_with(|| started.elapsed().as_secs_f64());
+                                    output.send(&json!({"id": id, "event": "delta", "content": before, "tokens": generated}));
+                                }
+                                if kind == "think_close" {
+                                    think_close = None;
+                                }
+                                output.send(&json!({"id": id, "event": "nemo_control", "kind": kind, "tokens": generated}));
+                            } else if !delta.is_empty() {
+                                first_text.get_or_insert_with(|| started.elapsed().as_secs_f64());
+                                output.send(&json!({"id": id, "event": "delta", "content": delta, "tokens": generated}));
+                            }
+                        } else {
+                            let ended = think_close == Some(token);
+                            let delta = crate::worker::reply_text(delta, token, any_close);
+                            if !delta.is_empty() {
+                                first_text.get_or_insert_with(|| started.elapsed().as_secs_f64());
+                                output.send(&json!({"id": id, "event": "delta", "content": delta, "tokens": generated}));
+                            }
+                            if ended {
+                                think_close = None;
+                                output.send(&json!({"id": id, "event": "reasoning_end", "tokens": generated}));
+                            }
                         }
                     }
                     Err(exc) => {
