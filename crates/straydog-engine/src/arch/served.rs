@@ -162,6 +162,10 @@ pub trait Engines {
     fn encode_prepared(&mut self, _images: &[&crate::inkling_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
         Err("this model reads no images".into())
     }
+    /// Each Muse-Glimmer image's rows ([`crate::muse_vision::ROW`] values a token, in reading order).
+    fn encode_muse(&mut self, _images: &[&crate::muse_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
+        Err("this model reads no images".into())
+    }
     /// The rows the next passes embed at image positions: each span's first position and its rows.
     fn set_images(&mut self, _spans: Vec<(usize, std::sync::Arc<Vec<f32>>)>) {}
     /// Copies of the sequence state the engines keep ([`Engines::checkpoint`]); none: a session
@@ -365,6 +369,8 @@ pub struct Settings {
     pub draft_max: usize,
     /// Optional explicit companion drafter path (`--model-draft` / `-md`); `None` auto-discovers beside the model.
     pub drafter: Option<std::path::PathBuf>,
+    /// Optional explicit vision projector path (`--mmproj`); `None` auto-discovers beside the model where supported.
+    pub mmproj: Option<std::path::PathBuf>,
 }
 
 /// The sequence state saved where a prompt's reply began (or, the root, where its system prompt
@@ -2074,6 +2080,7 @@ mod tests {
             drafts: true,
             draft_max: 0,
             drafter: None,
+            mmproj: None,
         };
         let by_total = ((gib(125) as f64 * HOST_SHARE) as u64) - (gib(1) + HOST_OTHER);
         // Dedicated 125 GiB host with ~122 GiB available: unchanged from HOST_SHARE.

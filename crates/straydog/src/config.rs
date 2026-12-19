@@ -615,11 +615,12 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
             if is_dflash2 { "" } else { " (up to 7 with a DFlash2 drafter)" }
         ));
     }
-    if on_demand && options.model_vision.is_some() {
+    if on_demand && !muse && options.model_vision.is_some() {
         return Err(format!("the {id} bundle keeps its own vision encoder beside its shards: it takes no --mmproj"));
     }
     let model_vision = match options.model_vision {
         Some(path) => Some(path.canonicalize().map_err(|exc| format!("vision encoder {}: {exc}", path.display()))?),
+        None if muse => straydog_engine::muse_vision::find_mmproj(&model),
         None if on_demand => None,
         None => bundle::qwen_vision_in(&model, id.model),
     };

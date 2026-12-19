@@ -106,7 +106,7 @@ size_t gemv_q8_input(const Device& d, const FixedGemv& list, const float* input,
 }
 // Whether a uniform, shared-input list can stage its V quantized vectors once in d.q8_stage (L2-resident, 0 LDS).
 size_t gemv_q8_global_bytes(const Device& d, const FixedGemv& list, const float* input, size_t vectors) {
-    if (!d.q8_stage || !list.count) return 0;
+    if (!d.q8_stage || !list.count || d.stream == d.side_stream || d.stream == d.helper_stream) return 0;
     const Matrix& first = list.items[0].matrix;
     const bool taken = (d.q8_decode && gemv_q8_kind_taken(first.kind)) || (d.q8_wide && gemv_q8_wide_kind(first.kind));
     if (!taken || first.cols % 256 || reinterpret_cast<uintptr_t>(input + first.input_offset) % 16 ||

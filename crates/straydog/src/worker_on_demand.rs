@@ -187,6 +187,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
         drafts: !args.no_drafts,
         draft_max: args.speculative,
         drafter: args.drafter.clone(),
+        mmproj: args.mmproj.clone(),
     };
     let (jobs, queue) = mpsc::channel::<Job>();
     let (loaded, ready) = mpsc::channel::<Result<(Value, Arc<Text>), String>>();
@@ -569,8 +570,14 @@ impl<E: Engines> Loaded<E> {
         let unreasoned = thinking && matches!(body.get("reasoning"), Some(Py::Bool(false)));
         let prompt = if unreasoned && prompt.ends_with(THINK_OPEN) { prompt + THINK_CLOSE } else { prompt };
         let thinking = thinking && !unreasoned;
-        // (Inkling-2-Mini's image parts are opened as images: its template wrote each marker's part as a text part)
-        let prompt = if self.inkling && !images.is_empty() { images::inkling_prompt(&prompt).map_err(refused)? } else { prompt };
+        // (Inkling-2-Mini's image parts are opened as images; Muse-Glimmer wraps each image marker in <|image_start|>...<|image_end|>)
+        let prompt = if self.inkling && !images.is_empty() {
+            images::inkling_prompt(&prompt).map_err(refused)?
+        } else if self.muse && !images.is_empty() {
+            images::muse_prompt(&prompt)
+        } else {
+            prompt
+        };
         let pieces = images::pieces(&prompt, images.len()).map_err(refused)?;
         // (one whose rows are kept is not decoded again: its plan says how long its span is)
         // (one named by its digest is one whose rows are kept, or the request is sent again with its bytes: refused before any is decoded)
@@ -591,6 +598,7 @@ impl<E: Engines> Loaded<E> {
                     match kept_plan(&digest) {
                         Some(plan) => Ok(images::known(digest, plan)),
                         None if self.inkling => images::prepare_inkling(bytes),
+                        None if self.muse => images::prepare_muse(bytes),
                         None => images::prepare(bytes),
                     }
                 }
@@ -640,7 +648,7 @@ impl<E: Engines> Loaded<E> {
         let image_started = Instant::now();
         // (an image covered by a checkpoint needs no rows, as even a VOID_PASS retry from checkpoints skips past it;
         //  for Inkling, which never retries a void pass, the live held prefix is also safe to skip)
-        let held = if self.inkling { self.model.held_prefix(&ids) } else { self.model.checkpointed_prefix(&ids) };
+        let held = if self.inkling || self.muse { self.model.held_prefix(&ids) } else { self.model.checkpointed_prefix(&ids) };
         let rows = self.image_rows(&images, &spans, held)?;
         self.model.engines.set_images(spans.iter().map(|&(index, start)| (start, rows[index].clone().unwrap_or_default())).collect());
         let image_seconds = image_started.elapsed().as_secs_f64();
@@ -945,6 +953,12 @@ impl<E: Engines> Loaded<E> {
                 _ => Err(gone()),
             }).collect::<Result<_, _>>()?;
             self.model.engines.encode_prepared(&prepared).map_err(failed)?
+        } else if self.muse {
+            let prepared: Vec<_> = missing.iter().map(|&index| match &images[index].input {
+                Some(images::Input::Muse(prepared)) => Ok(prepared),
+                _ => Err(gone()),
+            }).collect::<Result<_, _>>()?;
+            self.model.engines.encode_muse(&prepared).map_err(failed)?
         } else {
             let patches: Vec<_> = missing.iter().map(|&index| match &images[index].input {
                 Some(images::Input::DeepSeek(patches)) => Ok(patches.clone()),

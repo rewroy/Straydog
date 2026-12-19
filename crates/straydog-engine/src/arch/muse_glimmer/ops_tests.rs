@@ -757,3 +757,147 @@ fn muse_wide_q8_global_stage_matches_single_vector_bitwise() {
         }
     }
 }
+
+#[test]
+fn muse_vision_kernels_match_cpu() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("open GPU 0 for Muse-Glimmer vision op test");
+    let rows = 8usize;
+    let heads = 4usize;
+    let head_dim = 16usize;
+    let width = heads * head_dim; // 64
+    let eps = 1e-5f32;
+
+    // 1. LayerNorm
+    let x = det_vec(201, rows * width, 1.0);
+    let w = det_vec(202, width, 1.2);
+    let b = det_vec(203, width, 0.5);
+    let d_x = upload_f32(&mut gpu, &x);
+    let d_w = upload_f32(&mut gpu, &w);
+    let d_b = upload_f32(&mut gpu, &b);
+    let d_ln = gpu.buffer((rows * width * 4) as u64).unwrap();
+    gpu.muse_vision_layer_norm(d_x.base(), d_w.base(), d_b.base(), rows as u64, width as u64, eps, d_ln.base()).unwrap();
+    let got_ln = read_f32(&mut gpu, &d_ln, rows * width);
+    let mut ref_ln = vec![0.0f32; rows * width];
+    for r in 0..rows {
+        let row = &x[r * width..(r + 1) * width];
+        let mean: f32 = row.iter().sum::<f32>() / width as f32;
+        let var: f32 = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / width as f32;
+        let inv = 1.0 / (var + eps).sqrt();
+        for c in 0..width {
+            ref_ln[r * width + c] = (row[c] - mean) * inv * w[c] + b[c];
+        }
+    }
+    assert!(max_abs_diff(&got_ln, &ref_ln) < 1e-5, "vision ln err={}", max_abs_diff(&got_ln, &ref_ln));
+
+    // 2. Bias + 2D RoPE + 2-window sparse attention
+    let q = det_vec(204, rows * width, 0.5);
+    let k = det_vec(205, rows * width, 0.5);
+    let v = det_vec(206, rows * width, 0.5);
+    let bq = det_vec(207, width, 0.2);
+    let bk = det_vec(208, width, 0.2);
+    let bv = det_vec(209, width, 0.2);
+    let pos_w: Vec<i32> = (1..=rows as i32).collect();
+    let pos_h: Vec<i32> = (0..rows as i32).map(|i| (i / 4) + 1).collect();
+    let d_q = upload_f32(&mut gpu, &q);
+    let d_k = upload_f32(&mut gpu, &k);
+    let d_v = upload_f32(&mut gpu, &v);
+    let d_bq = upload_f32(&mut gpu, &bq);
+    let d_bk = upload_f32(&mut gpu, &bk);
+    let d_bv = upload_f32(&mut gpu, &bv);
+    let d_pw = upload_i32(&mut gpu, &pos_w);
+    let d_ph = upload_i32(&mut gpu, &pos_h);
+    let d_qh = gpu.buffer((rows * width * 2) as u64).unwrap();
+    let d_kh = gpu.buffer((rows * width * 2) as u64).unwrap();
+    let d_vh = gpu.buffer((rows * width * 2) as u64).unwrap();
+    let d_scratch = gpu.buffer(4 << 20).unwrap();
+    let d_out = gpu.buffer((rows * width * 4) as u64).unwrap();
+
+    gpu.muse_vision_bias_rope_qkv(
+        d_q.base(), d_k.base(), d_v.base(),
+        d_bq.base(), d_bk.base(), d_bv.base(),
+        d_pw.base(), d_ph.base(),
+        rows as u64, heads as u64, head_dim as u64, 10_000.0,
+        d_qh.base(), d_kh.base(), d_vh.base(),
+    ).unwrap();
+    gpu.muse_vision_attn(
+        d_qh.base(), d_kh.base(), d_vh.base(),
+        &[0, 4], &[4, 4],
+        rows as u64, heads as u64, head_dim as u64,
+        &d_scratch, d_out.base(),
+    ).unwrap();
+    let got_attn = read_f32(&mut gpu, &d_out, rows * width);
+
+    // CPU reference for 2D RoPE + 2-window attention
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    let mut qr = vec![0.0f32; rows * width];
+    let mut kr = vec![0.0f32; rows * width];
+    let mut vr = vec![0.0f32; rows * width];
+    let pairs = head_dim / 2;
+    let half_pairs = pairs / 2;
+    for r in 0..rows {
+        for h in 0..heads {
+            for p in 0..pairs {
+                let is_h = p >= half_pairs;
+                let pidx = if is_h { p - half_pairs } else { p };
+                let freq = 1.0f64 / 10_000.0f64.powf((2 * pidx) as f64 / (head_dim / 2) as f64);
+                let ang = (if is_h { pos_h[r] } else { pos_w[r] }) as f64 * freq;
+                let (s, c) = (ang.sin() as f32, ang.cos() as f32);
+                let col = h * head_dim + 2 * p;
+                let at = r * width + col;
+                let (qa, qb) = (q[at] + bq[col], q[at + 1] + bq[col + 1]);
+                qr[at] = (qa * c - qb * s) * scale;
+                qr[at + 1] = (qb * c + qa * s) * scale;
+                let (ka, kb) = (k[at] + bk[col], k[at + 1] + bk[col + 1]);
+                kr[at] = ka * c - kb * s;
+                kr[at + 1] = kb * c + ka * s;
+                vr[at] = v[at] + bv[col];
+                vr[at + 1] = v[at + 1] + bv[col + 1];
+            }
+        }
+    }
+    let mut ref_attn = vec![0.0f32; rows * width];
+    for &(off, len) in &[(0usize, 4usize), (4, 4)] {
+        for r in off..off + len {
+            for h in 0..heads {
+                let mut scores = vec![0.0f32; len];
+                let mut m = f32::NEG_INFINITY;
+                for j in 0..len {
+                    let mut dot = 0.0f32;
+                    for d in 0..head_dim {
+                        dot += qr[r * width + h * head_dim + d] * kr[(off + j) * width + h * head_dim + d];
+                    }
+                    m = m.max(dot);
+                    scores[j] = dot;
+                }
+                let mut denom = 0.0f32;
+                for s in &mut scores {
+                    *s = (*s - m).exp();
+                    denom += *s;
+                }
+                for d in 0..head_dim {
+                    let mut acc = 0.0f32;
+                    for j in 0..len {
+                        acc += scores[j] * vr[(off + j) * width + h * head_dim + d];
+                    }
+                    ref_attn[r * width + h * head_dim + d] = acc / denom;
+                }
+            }
+        }
+    }
+    assert!(max_abs_diff(&got_attn, &ref_attn) < 2e-3, "vision attn err={}", max_abs_diff(&got_attn, &ref_attn));
+
+    // 3. Channel-outer 2x2 pixel shuffle
+    let gather: Vec<i32> = vec![3, 1, 2, 0, 7, 5, 6, 4];
+    let d_g = upload_i32(&mut gpu, &gather);
+    let d_ps = gpu.buffer((2 * width * 4 * 4) as u64).unwrap();
+    gpu.muse_vision_pixel_shuffle(d_x.base(), d_g.base(), 2, width as u64, d_ps.base()).unwrap();
+    let got_ps = read_f32(&mut gpu, &d_ps, 2 * width * 4);
+    for o in 0..2usize {
+        for c in 0..width {
+            for s in 0..4usize {
+                let src = gather[o * 4 + s] as usize;
+                assert_eq!(got_ps[o * (4 * width) + c * 4 + s], x[src * width + c]);
+            }
+        }
+    }
+}

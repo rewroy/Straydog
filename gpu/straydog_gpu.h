@@ -1254,6 +1254,23 @@ int sd_op_muse_dma_prefetch(void* handle, void* dst_vram, const void* src_host_s
                             uint64_t bytes, uint32_t slot);
 int sd_op_muse_dma_wait(void* handle, uint32_t slot);
 int sd_op_muse_dma_release(void* handle, uint32_t slot);
+int sd_op_muse_vision_layer_norm(void* handle, const float* x, const float* weight, const float* bias,
+                                 uint64_t rows, uint64_t width, float eps, float* out);
+int sd_op_muse_vision_bias_rope_qkv(void* handle, const float* q, const float* k, const float* v,
+                                    const float* bq, const float* bk, const float* bv,
+                                    const int32_t* pos_w, const int32_t* pos_h,
+                                    uint64_t rows, uint64_t heads, uint64_t head_dim, float theta,
+                                    void* q_out, void* k_out, void* v_out);
+int sd_op_muse_vision_attn(void* handle, const void* q, const void* k, const void* v,
+                           const uint64_t* win_offsets, const uint64_t* win_lens, uint64_t n_windows,
+                           uint64_t rows, uint64_t heads, uint64_t head_dim,
+                           void* scratch, uint64_t scratch_bytes, float* out);
+int sd_op_muse_vision_bias_gelu(void* handle, const float* x, const float* bias,
+                                uint64_t rows, uint64_t width, float* out);
+int sd_op_muse_vision_res_add_bias(void* handle, float* x, const float* y, const float* bias,
+                                   uint64_t rows, uint64_t width);
+int sd_op_muse_vision_pixel_shuffle(void* handle, const float* x, const int32_t* gather,
+                                    uint64_t n_out, uint64_t width, float* out);
 
 #ifdef __cplusplus
 }

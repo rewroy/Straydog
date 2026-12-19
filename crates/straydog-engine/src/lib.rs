@@ -22,6 +22,7 @@ mod layer_trace;
 pub mod load;
 pub mod model;
 pub mod moe;
+pub mod muse_vision;
 pub mod ops;
 pub mod pinned;
 pub mod pins;

@@ -342,21 +342,30 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
         files.extend(bundle::dspark_in(&settings.model, settings.bundle)?.map(|(_, path)| path));
         files.extend(bundle::mmproj_in(&settings.model, settings.bundle)?.map(|(_, path)| path));
         let mut directories: Vec<PathBuf> = [settings.model.clone()].into_iter().chain(tree_directory).collect();
-        if !settings.no_drafts
-            && bundle::architecture_of(settings.bundle).ok().as_deref()
-                == Some(straydog_engine::arch::muse_glimmer::ARCHITECTURE)
+        if bundle::architecture_of(settings.bundle).ok().as_deref()
+            == Some(straydog_engine::arch::muse_glimmer::ARCHITECTURE)
         {
-            let found = match settings.model_draft.as_deref() {
-                Some(explicit) => straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(explicit, None),
-                None => straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(&settings.model, None),
-            };
-            if let Some(path) = found {
-                if let Some(parent) = path.parent() {
+            if !settings.no_drafts {
+                let found = match settings.model_draft.as_deref() {
+                    Some(explicit) => straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(explicit, None),
+                    None => straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(&settings.model, None),
+                };
+                if let Some(path) = found {
+                    if let Some(parent) = path.parent() {
+                        if !directories.iter().any(|dir| dir == parent) {
+                            directories.push(parent.to_path_buf());
+                        }
+                    }
+                    files.push(path);
+                }
+            }
+            if let Some(vision) = settings.model_vision.as_deref() {
+                if let Some(parent) = vision.parent() {
                     if !directories.iter().any(|dir| dir == parent) {
                         directories.push(parent.to_path_buf());
                     }
                 }
-                files.push(path);
+                files.push(vision.to_path_buf());
             }
         }
         files.extend(trees);

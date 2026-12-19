@@ -4190,3 +4190,82 @@ unsafe extern "C" {
         slot: u32,
     ) -> ::std::os::raw::c_int;
 }
+unsafe extern "C" {
+    pub fn sd_op_muse_vision_layer_norm(
+        handle: *mut ::std::os::raw::c_void,
+        x: *const f32,
+        weight: *const f32,
+        bias: *const f32,
+        rows: u64,
+        width: u64,
+        eps: f32,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_vision_bias_rope_qkv(
+        handle: *mut ::std::os::raw::c_void,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        bq: *const f32,
+        bk: *const f32,
+        bv: *const f32,
+        pos_w: *const i32,
+        pos_h: *const i32,
+        rows: u64,
+        heads: u64,
+        head_dim: u64,
+        theta: f32,
+        q_out: *mut ::std::os::raw::c_void,
+        k_out: *mut ::std::os::raw::c_void,
+        v_out: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_vision_attn(
+        handle: *mut ::std::os::raw::c_void,
+        q: *const ::std::os::raw::c_void,
+        k: *const ::std::os::raw::c_void,
+        v: *const ::std::os::raw::c_void,
+        win_offsets: *const u64,
+        win_lens: *const u64,
+        n_windows: u64,
+        rows: u64,
+        heads: u64,
+        head_dim: u64,
+        scratch: *mut ::std::os::raw::c_void,
+        scratch_bytes: u64,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_vision_bias_gelu(
+        handle: *mut ::std::os::raw::c_void,
+        x: *const f32,
+        bias: *const f32,
+        rows: u64,
+        width: u64,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_vision_res_add_bias(
+        handle: *mut ::std::os::raw::c_void,
+        x: *mut f32,
+        y: *const f32,
+        bias: *const f32,
+        rows: u64,
+        width: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_vision_pixel_shuffle(
+        handle: *mut ::std::os::raw::c_void,
+        x: *const f32,
+        gather: *const i32,
+        n_out: u64,
+        width: u64,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}

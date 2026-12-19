@@ -1541,3 +1541,365 @@ int sd_op_muse_dma_release(void* handle, uint32_t slot) {
 }
 
 } // extern "C"
+
+namespace sdgpu {
+
+// -----------------------------------------------------------------------------
+// 8. Muse-Glimmer 1.5 Vision Encoder (50-layer ViT, 2D RoPE, window/global attn)
+// -----------------------------------------------------------------------------
+__global__ void __launch_bounds__(256) muse_vision_layer_norm_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    size_t width,
+    float eps,
+    float* __restrict__ out) {
+    SD_KERNEL_ACQUIRE;
+    const size_t row = blockIdx.x;
+    const float* xr = x + row * width;
+    float* yr = out + row * width;
+    __shared__ float smem[256];
+    float sum = 0.0f;
+    for (size_t c = threadIdx.x; c < width; c += 256) sum += xr[c];
+    smem[threadIdx.x] = sum;
+    __syncthreads();
+    for (unsigned s = 128; s > 0; s >>= 1) {
+        if (threadIdx.x < s) smem[threadIdx.x] += smem[threadIdx.x + s];
+        __syncthreads();
+    }
+    const float mean = smem[0] / float(width);
+    __syncthreads();
+    float var = 0.0f;
+    for (size_t c = threadIdx.x; c < width; c += 256) {
+        const float d = xr[c] - mean;
+        var += d * d;
+    }
+    smem[threadIdx.x] = var;
+    __syncthreads();
+    for (unsigned s = 128; s > 0; s >>= 1) {
+        if (threadIdx.x < s) smem[threadIdx.x] += smem[threadIdx.x + s];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(smem[0] / float(width) + eps);
+    for (size_t c = threadIdx.x; c < width; c += 256) {
+        yr[c] = (xr[c] - mean) * inv * weight[c] + bias[c];
+    }
+}
+
+__global__ void __launch_bounds__(256) muse_vision_bias_rope_qkv_kernel(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const float* __restrict__ bq,
+    const float* __restrict__ bk,
+    const float* __restrict__ bv,
+    const int32_t* __restrict__ pos_w,
+    const int32_t* __restrict__ pos_h,
+    size_t rows,
+    size_t heads,
+    size_t head_dim,
+    float theta,
+    __half* __restrict__ q_out,
+    __half* __restrict__ k_out,
+    __half* __restrict__ v_out) {
+    SD_KERNEL_ACQUIRE;
+    const size_t pairs = head_dim / 2;
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= rows * heads * pairs) return;
+    const size_t pair = idx % pairs;
+    const size_t head = (idx / pairs) % heads;
+    const size_t row = idx / (pairs * heads);
+    const size_t width = heads * head_dim;
+    const size_t in_col = head * head_dim + 2 * pair;
+    const size_t in_at = row * width + in_col;
+    const size_t out_at = (head * rows + row) * head_dim + 2 * pair;
+
+    const size_t half_pairs = pairs / 2;
+    const bool is_h = pair >= half_pairs;
+    const size_t p_idx = is_h ? (pair - half_pairs) : pair;
+    const double inv_freq = 1.0 / pow(double(theta), double(2 * p_idx) / double(head_dim / 2));
+    const double angle = double(is_h ? pos_h[row] : pos_w[row]) * inv_freq;
+    double ds, dc;
+    sincos(angle, &ds, &dc);
+    const float s = float(ds), c = float(dc);
+    const float q_scale = rsqrtf(float(head_dim));
+
+    const float qa = q[in_at] + bq[in_col];
+    const float qb = q[in_at + 1] + bq[in_col + 1];
+    q_out[out_at]     = __float2half((qa * c - qb * s) * q_scale);
+    q_out[out_at + 1] = __float2half((qb * c + qa * s) * q_scale);
+
+    const float ka = k[in_at] + bk[in_col];
+    const float kb = k[in_at + 1] + bk[in_col + 1];
+    k_out[out_at]     = __float2half(ka * c - kb * s);
+    k_out[out_at + 1] = __float2half(kb * c + ka * s);
+
+    v_out[out_at]     = __float2half(v[in_at] + bv[in_col]);
+    v_out[out_at + 1] = __float2half(v[in_at + 1] + bv[in_col + 1]);
+}
+
+__global__ void __launch_bounds__(256) muse_vision_softmax_half_kernel(
+    const float* __restrict__ scores,
+    size_t total_rows,
+    size_t cols,
+    __half* __restrict__ probs) {
+    SD_KERNEL_ACQUIRE;
+    const size_t row = blockIdx.x;
+    if (row >= total_rows) return;
+    const float* sr = scores + row * cols;
+    __half* pr = probs + row * cols;
+    __shared__ float smem[256];
+    float m = -INFINITY;
+    for (size_t c = threadIdx.x; c < cols; c += 256) m = fmaxf(m, sr[c]);
+    smem[threadIdx.x] = m;
+    __syncthreads();
+    for (unsigned s = 128; s > 0; s >>= 1) {
+        if (threadIdx.x < s) smem[threadIdx.x] = fmaxf(smem[threadIdx.x], smem[threadIdx.x + s]);
+        __syncthreads();
+    }
+    const float row_max = smem[0];
+    __syncthreads();
+    float sum = 0.0f;
+    for (size_t c = threadIdx.x; c < cols; c += 256) sum += expf(sr[c] - row_max);
+    smem[threadIdx.x] = sum;
+    __syncthreads();
+    for (unsigned s = 128; s > 0; s >>= 1) {
+        if (threadIdx.x < s) smem[threadIdx.x] += smem[threadIdx.x + s];
+        __syncthreads();
+    }
+    const float inv = 1.0f / smem[0];
+    for (size_t c = threadIdx.x; c < cols; c += 256) {
+        pr[c] = __float2half(expf(sr[c] - row_max) * inv);
+    }
+}
+
+__global__ void __launch_bounds__(256) muse_vision_transpose_out_kernel(
+    const float* __restrict__ head_out,
+    size_t heads,
+    size_t m,
+    size_t head_dim,
+    size_t row_offset,
+    float* __restrict__ out) {
+    SD_KERNEL_ACQUIRE;
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = heads * m * head_dim;
+    if (idx >= total) return;
+    const size_t d = idx % head_dim;
+    const size_t r = (idx / head_dim) % m;
+    const size_t h = idx / (m * head_dim);
+    out[((row_offset + r) * heads + h) * head_dim + d] = head_out[idx];
+}
+
+__global__ void __launch_bounds__(256) muse_vision_bias_gelu_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ bias,
+    size_t rows,
+    size_t width,
+    float* __restrict__ out) {
+    SD_KERNEL_ACQUIRE;
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= rows * width) return;
+    const float v = x[i] + (bias ? bias[i % width] : 0.0f);
+    out[i] = 0.5f * v * (1.0f + erff(v * 0.70710678118654752f));
+}
+
+__global__ void __launch_bounds__(256) muse_vision_res_add_bias_kernel(
+    float* __restrict__ x,
+    const float* __restrict__ y,
+    const float* __restrict__ bias,
+    size_t rows,
+    size_t width) {
+    SD_KERNEL_ACQUIRE;
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= rows * width) return;
+    x[i] += y[i] + (bias ? bias[i % width] : 0.0f);
+}
+
+__global__ void __launch_bounds__(256) muse_vision_pixel_shuffle_kernel(
+    const float* __restrict__ x,
+    const int32_t* __restrict__ gather,
+    size_t n_out,
+    size_t width,
+    float* __restrict__ out) {
+    SD_KERNEL_ACQUIRE;
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t out_width = width * 4;
+    if (idx >= n_out * out_width) return;
+    const size_t o = idx / out_width;
+    const size_t rem = idx % out_width;
+    const size_t c = rem >> 2;
+    const size_t s = rem & 3u;
+    const size_t src_row = size_t(gather[o * 4 + s]);
+    out[idx] = x[src_row * width + c];
+}
+
+} // namespace sdgpu
+
+extern "C" {
+
+int sd_op_muse_vision_layer_norm(void* handle, const float* x, const float* weight, const float* bias,
+                                 uint64_t rows, uint64_t width, float eps, float* out) {
+    try {
+        auto& d = device(handle);
+        if (!rows || !width) return 0;
+        op_span(d, x, checked_floats({rows, width}), "muse_vision_ln x");
+        op_span(d, weight, checked_floats({width}), "muse_vision_ln weight");
+        op_span(d, bias, checked_floats({width}), "muse_vision_ln bias");
+        op_span(d, out, checked_floats({rows, width}), "muse_vision_ln out");
+        muse_vision_layer_norm_kernel<<<checked_dim(rows), 256, 0, d.stream>>>(
+            x, weight, bias, size_t(width), eps, out);
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_muse_vision_bias_rope_qkv(void* handle, const float* q, const float* k, const float* v,
+                                    const float* bq, const float* bk, const float* bv,
+                                    const int32_t* pos_w, const int32_t* pos_h,
+                                    uint64_t rows, uint64_t heads, uint64_t head_dim, float theta,
+                                    void* q_out, void* k_out, void* v_out) {
+    try {
+        auto& d = device(handle);
+        if (!rows || !heads || !head_dim) return 0;
+        if (head_dim % 4 != 0) throw std::runtime_error("muse_vision_bias_rope_qkv head_dim must be a multiple of 4");
+        const size_t width = size_t(heads * head_dim);
+        op_span(d, q, checked_floats({rows, uint64_t(width)}), "muse_vision q");
+        op_span(d, k, checked_floats({rows, uint64_t(width)}), "muse_vision k");
+        op_span(d, v, checked_floats({rows, uint64_t(width)}), "muse_vision v");
+        op_span(d, bq, checked_floats({uint64_t(width)}), "muse_vision bq");
+        op_span(d, bk, checked_floats({uint64_t(width)}), "muse_vision bk");
+        op_span(d, bv, checked_floats({uint64_t(width)}), "muse_vision bv");
+        op_span(d, pos_w, checked_floats({rows}), "muse_vision pos_w");
+        op_span(d, pos_h, checked_floats({rows}), "muse_vision pos_h");
+        const size_t half_bytes = checked_product({rows, heads, head_dim, 2});
+        op_span(d, q_out, half_bytes, "muse_vision q_out");
+        op_span(d, k_out, half_bytes, "muse_vision k_out");
+        op_span(d, v_out, half_bytes, "muse_vision v_out");
+        const size_t total = size_t(rows) * size_t(heads) * size_t(head_dim / 2);
+        const unsigned grid = unsigned((total + 255) / 256);
+        muse_vision_bias_rope_qkv_kernel<<<grid, 256, 0, d.stream>>>(
+            q, k, v, bq, bk, bv, pos_w, pos_h, size_t(rows), size_t(heads), size_t(head_dim), theta,
+            reinterpret_cast<__half*>(q_out), reinterpret_cast<__half*>(k_out), reinterpret_cast<__half*>(v_out));
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_muse_vision_attn(void* handle, const void* q, const void* k, const void* v,
+                           const uint64_t* win_offsets, const uint64_t* win_lens, uint64_t n_windows,
+                           uint64_t rows, uint64_t heads, uint64_t head_dim,
+                           void* scratch, uint64_t scratch_bytes, float* out) {
+    try {
+        auto& d = device(handle);
+        if (!rows || !heads || !head_dim || !n_windows) return 0;
+        if (!d.blas) throw std::runtime_error("muse_vision_attn requires BLAS handle");
+        const size_t half_bytes = checked_product({rows, heads, head_dim, 2});
+        op_span(d, q, half_bytes, "muse_vision_attn q");
+        op_span(d, k, half_bytes, "muse_vision_attn k");
+        op_span(d, v, half_bytes, "muse_vision_attn v");
+        op_span(d, scratch, size_t(scratch_bytes), "muse_vision_attn scratch");
+        op_span(d, out, checked_floats({rows, heads, head_dim}), "muse_vision_attn out");
+
+        const auto* qh = reinterpret_cast<const __half*>(q);
+        const auto* kh = reinterpret_cast<const __half*>(k);
+        const auto* vh = reinterpret_cast<const __half*>(v);
+        const size_t head_stride = size_t(rows) * size_t(head_dim);
+        const float alpha = 1.0f, beta = 0.0f;
+
+        for (uint64_t w = 0; w < n_windows; ++w) {
+            const size_t off = size_t(win_offsets[w]);
+            const size_t len = size_t(win_lens[w]);
+            if (len == 0 || off + len > size_t(rows)) throw std::runtime_error("muse_vision_attn invalid window");
+            const size_t per_q_scores = size_t(heads) * std::max(len, size_t(head_dim)) * 4;
+            const size_t per_q_probs = size_t(heads) * len * 2;
+            const size_t q_chunk = std::min(len, (size_t(scratch_bytes) - 256) / (per_q_scores + per_q_probs));
+            if (q_chunk == 0) throw std::runtime_error("muse_vision_attn scratch too small");
+            const size_t scores_bytes = ((size_t(heads) * q_chunk * std::max(len, size_t(head_dim)) * 4 + 255) / 256) * 256;
+            float* scores = reinterpret_cast<float*>(scratch);
+            __half* probs = reinterpret_cast<__half*>(reinterpret_cast<uint8_t*>(scratch) + scores_bytes);
+
+            for (size_t q0 = 0; q0 < len; q0 += q_chunk) {
+                const size_t m = std::min(q_chunk, len - q0);
+                // S[h, m, len] = Q[h, off+q0..+m, d] @ K[h, off..+len, d]^T
+                blas_check(hipblasGemmStridedBatchedEx(
+                    d.blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                    int(len), int(m), int(head_dim), &alpha,
+                    kh + off * size_t(head_dim), HIP_R_16F, int(head_dim), (long long)head_stride,
+                    qh + (off + q0) * size_t(head_dim), HIP_R_16F, int(head_dim), (long long)head_stride,
+                    &beta, scores, HIP_R_32F, int(len), (long long)(m * len),
+                    int(heads), HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+
+                muse_vision_softmax_half_kernel<<<checked_dim(size_t(heads) * m), 256, 0, d.stream>>>(
+                    scores, size_t(heads) * m, len, probs);
+                check(hipGetLastError());
+
+                // O_tmp[h, m, d] = P[h, m, len] @ V[h, off..+len, d] (reuse `scores` buffer!)
+                blas_check(hipblasGemmStridedBatchedEx(
+                    d.blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
+                    int(head_dim), int(m), int(len), &alpha,
+                    vh + off * size_t(head_dim), HIP_R_16F, int(head_dim), (long long)head_stride,
+                    probs, HIP_R_16F, int(len), (long long)(m * len),
+                    &beta, scores, HIP_R_32F, int(head_dim), (long long)(m * size_t(head_dim)),
+                    int(heads), HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+
+                const size_t total = size_t(heads) * m * size_t(head_dim);
+                muse_vision_transpose_out_kernel<<<unsigned((total + 255) / 256), 256, 0, d.stream>>>(
+                    scores, size_t(heads), m, size_t(head_dim), off + q0, out);
+                check(hipGetLastError());
+            }
+        }
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_muse_vision_bias_gelu(void* handle, const float* x, const float* bias,
+                                uint64_t rows, uint64_t width, float* out) {
+    try {
+        auto& d = device(handle);
+        if (!rows || !width) return 0;
+        const size_t bytes = checked_floats({rows, width});
+        op_span(d, x, bytes, "muse_vision_bias_gelu x");
+        if (bias) op_span(d, bias, checked_floats({width}), "muse_vision_bias_gelu bias");
+        op_span(d, out, bytes, "muse_vision_bias_gelu out");
+        const size_t total = size_t(rows) * size_t(width);
+        muse_vision_bias_gelu_kernel<<<unsigned((total + 255) / 256), 256, 0, d.stream>>>(
+            x, bias, size_t(rows), size_t(width), out);
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_muse_vision_res_add_bias(void* handle, float* x, const float* y, const float* bias,
+                                   uint64_t rows, uint64_t width) {
+    try {
+        auto& d = device(handle);
+        if (!rows || !width) return 0;
+        const size_t bytes = checked_floats({rows, width});
+        op_span(d, x, bytes, "muse_vision_res_add_bias x");
+        op_span(d, y, bytes, "muse_vision_res_add_bias y");
+        if (bias) op_span(d, bias, checked_floats({width}), "muse_vision_res_add_bias bias");
+        const size_t total = size_t(rows) * size_t(width);
+        muse_vision_res_add_bias_kernel<<<unsigned((total + 255) / 256), 256, 0, d.stream>>>(
+            x, y, bias, size_t(rows), size_t(width));
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_muse_vision_pixel_shuffle(void* handle, const float* x, const int32_t* gather,
+                                    uint64_t n_out, uint64_t width, float* out) {
+    try {
+        auto& d = device(handle);
+        if (!n_out || !width) return 0;
+        op_span(d, x, checked_floats({n_out * 4, width}), "muse_vision_pixel_shuffle x");
+        op_span(d, gather, checked_floats({n_out * 4}), "muse_vision_pixel_shuffle gather");
+        op_span(d, out, checked_floats({n_out, width * 4}), "muse_vision_pixel_shuffle out");
+        const size_t total = size_t(n_out) * size_t(width) * 4;
+        muse_vision_pixel_shuffle_kernel<<<unsigned((total + 255) / 256), 256, 0, d.stream>>>(
+            x, gather, size_t(n_out), size_t(width), out);
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+} // extern "C"

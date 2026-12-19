@@ -1955,4 +1955,170 @@ impl Backend {
     pub fn muse_dma_release(&mut self, slot: u32) -> Result<()> {
         check(unsafe { ffi::sd_op_muse_dma_release(self.handle(), slot) })
     }
+
+    /// Muse-Glimmer vision LayerNorm with weight and bias (in-place or out-of-place).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_vision_layer_norm(
+        &mut self,
+        x: P,
+        weight: P,
+        bias: P,
+        rows: u64,
+        width: u64,
+        eps: f32,
+        out: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_vision_layer_norm(
+                self.handle(),
+                x.cast(),
+                weight.cast(),
+                bias.cast(),
+                rows,
+                width,
+                eps,
+                out.cast(),
+            )
+        })
+    }
+
+    /// Muse-Glimmer vision Q/K/V bias add + 2D interleaved RoPE + Q scale -> FP16 `[heads, rows, head_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_vision_bias_rope_qkv(
+        &mut self,
+        q: P,
+        k: P,
+        v: P,
+        bq: P,
+        bk: P,
+        bv: P,
+        pos_w: P,
+        pos_h: P,
+        rows: u64,
+        heads: u64,
+        head_dim: u64,
+        theta: f32,
+        q_out: M,
+        k_out: M,
+        v_out: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_vision_bias_rope_qkv(
+                self.handle(),
+                q.cast(),
+                k.cast(),
+                v.cast(),
+                bq.cast(),
+                bk.cast(),
+                bv.cast(),
+                pos_w.cast(),
+                pos_h.cast(),
+                rows,
+                heads,
+                head_dim,
+                theta,
+                q_out,
+                k_out,
+                v_out,
+            )
+        })
+    }
+
+    /// Muse-Glimmer vision bidirectional attention over one global or multiple contiguous window slices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_vision_attn(
+        &mut self,
+        q: P,
+        k: P,
+        v: P,
+        win_offsets: &[u64],
+        win_lens: &[u64],
+        rows: u64,
+        heads: u64,
+        head_dim: u64,
+        scratch: &Buffer,
+        out: M,
+    ) -> Result<()> {
+        debug_assert_eq!(win_offsets.len(), win_lens.len());
+        check(unsafe {
+            ffi::sd_op_muse_vision_attn(
+                self.handle(),
+                q,
+                k,
+                v,
+                win_offsets.as_ptr(),
+                win_lens.as_ptr(),
+                win_offsets.len() as u64,
+                rows,
+                heads,
+                head_dim,
+                scratch.pointer,
+                scratch.bytes,
+                out.cast(),
+            )
+        })
+    }
+
+    /// Muse-Glimmer vision optional bias add + exact erf GELU.
+    pub fn muse_vision_bias_gelu(
+        &mut self,
+        x: P,
+        bias: Option<P>,
+        rows: u64,
+        width: u64,
+        out: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_vision_bias_gelu(
+                self.handle(),
+                x.cast(),
+                bias.map_or(std::ptr::null(), |b| b.cast()),
+                rows,
+                width,
+                out.cast(),
+            )
+        })
+    }
+
+    /// Muse-Glimmer vision residual add with optional bias: `x += y + bias`.
+    pub fn muse_vision_res_add_bias(
+        &mut self,
+        x: M,
+        y: P,
+        bias: Option<P>,
+        rows: u64,
+        width: u64,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_vision_res_add_bias(
+                self.handle(),
+                x.cast(),
+                y.cast(),
+                bias.map_or(std::ptr::null(), |b| b.cast()),
+                rows,
+                width,
+            )
+        })
+    }
+
+    /// Muse-Glimmer vision inverse window unpermute + 2x2 channel-outer pixel shuffle.
+    pub fn muse_vision_pixel_shuffle(
+        &mut self,
+        x: P,
+        gather: P,
+        n_out: u64,
+        width: u64,
+        out: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_vision_pixel_shuffle(
+                self.handle(),
+                x.cast(),
+                gather.cast(),
+                n_out,
+                width,
+                out.cast(),
+            )
+        })
+    }
 }

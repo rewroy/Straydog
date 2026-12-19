@@ -11,6 +11,7 @@
 
 use std::ffi::c_void;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::arch::{Tensor, Tensors};
@@ -244,6 +245,8 @@ pub struct Engine<'a, T: Tensors> {
     draft_calls: usize,
     draft_accepted: Vec<usize>,
     draft_seconds: f64,
+    /// Image token spans for the current prompt: `(start_pos, flat_rows [tokens * width])`.
+    images: Vec<(usize, Arc<Vec<f32>>)>,
 }
 
 fn row_bytes(kind: u32, cols: usize) -> Result<usize> {
@@ -768,6 +771,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             draft_calls: 0,
             draft_accepted: Vec::new(),
             draft_seconds: 0.0,
+            images: Vec::new(),
         })
     }
 
@@ -785,6 +789,15 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
     pub fn gpus(&self) -> impl Iterator<Item = &Backend> {
         self.shards.iter().map(|s| &s.gpu)
+    }
+
+    pub fn gpu0_mut(&mut self) -> &mut Backend {
+        &mut self.shards[0].gpu
+    }
+
+    /// Set the encoded image spans (`(start_pos, flat_rows)`) to splice into token embeddings during prefill.
+    pub fn set_images(&mut self, spans: Vec<(usize, Arc<Vec<f32>>)>) {
+        self.images = spans;
     }
 
     /// Attach a companion DFlash2 GGUF drafter onto the same GPU(s). Returns `(block_size, max_drafts)`.
@@ -887,6 +900,41 @@ impl<'a, T: Tensors> Engine<'a, T> {
         decode_embeddings_from(self.tensors, self.hp.width, tokens)
     }
 
+    /// Decode token embeddings starting at sequence position `pos0`, splicing any encoded image
+    /// span rows at their matching sequence positions (without indexing `token_embd` by synthetic image IDs).
+    fn decode_embeddings_at(&self, tokens: &[u32], pos0: usize) -> Result<Vec<f32>> {
+        if self.images.is_empty() {
+            return decode_embeddings_from(self.tensors, self.hp.width, tokens);
+        }
+        let embed = self.tensors.tensor("token_embd.weight")?;
+        let w = self.hp.width;
+        let rb = row_bytes(embed.kind, w)?;
+        let mut out = vec![0.0f32; tokens.len() * w];
+        for (i, &tok) in tokens.iter().enumerate() {
+            let pos = pos0 + i;
+            let dst = &mut out[i * w..(i + 1) * w];
+            let mut spliced = false;
+            for (start, rows) in &self.images {
+                let count = rows.len() / w;
+                if pos >= *start && pos < start + count {
+                    let row_idx = pos - *start;
+                    dst.copy_from_slice(&rows[row_idx * w..(row_idx + 1) * w]);
+                    spliced = true;
+                    break;
+                }
+            }
+            if !spliced {
+                let start = tok as usize * rb;
+                let row_data = embed
+                    .data
+                    .get(start..start + rb)
+                    .ok_or_else(|| format!("token id {tok} out of vocabulary range"))?;
+                formats::decode_slice(embed.kind, row_data, dst)?;
+            }
+        }
+        Ok(out)
+    }
+
     /// Forward pass returning logits for the last token of `tokens`.
     pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         self.forward_rows_flat(tokens, false)
@@ -928,7 +976,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
         let pos0 = self.position;
         let positions: Vec<i32> = (0..n).map(|i| (pos0 + i) as i32).collect();
-        let decoded = self.decode_embeddings(tokens)?;
+        let decoded = self.decode_embeddings_at(tokens, pos0)?;
         for shard in &mut self.shards {
             shard.gpu.write_buffer(&shard.work.embed_in, 0, &decoded)?;
             shard.gpu.write_buffer(&shard.work.positions, 0, &positions)?;

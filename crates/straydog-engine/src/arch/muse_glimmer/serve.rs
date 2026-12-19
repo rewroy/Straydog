@@ -1,6 +1,7 @@
 //! Served Muse-Glimmer placement, TP=2 / single-GPU / 16GB host-spill orchestration, and checkpoints.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::json;
@@ -12,6 +13,7 @@ use crate::arch::served::{self, Draw, Placed, Proposal, Session, Settings, RESER
 use crate::bundle;
 use crate::experts::{Contents, Counts};
 use crate::gpu::Backend;
+use crate::muse_vision;
 use crate::pinned::Pinned;
 
 /// Served Muse-Glimmer session.
@@ -70,6 +72,7 @@ fn evictions(held: &[(usize, u64)], required: u64, cap: u64) -> Option<Vec<usize
 
 pub struct Engines {
     engine: Engine<'static, Pinned>,
+    vision: Option<muse_vision::Encoder>,
     hp: Hparams,
     batch: usize,
     saved: Vec<Option<Snapshot>>,
@@ -149,6 +152,19 @@ impl served::Engines for Engines {
 
     fn tend_memory(&mut self) -> Result<(), String> {
         Ok(())
+    }
+
+    fn vision(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    fn encode_muse(&mut self, images: &[&muse_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
+        let encoder = self.vision.as_ref().ok_or("Muse-Glimmer vision encoder (mmproj) is not loaded")?;
+        encoder.encode_all_on(self.engine.gpu0_mut(), images)
+    }
+
+    fn set_images(&mut self, spans: Vec<(usize, Arc<Vec<f32>>)>) {
+        self.engine.set_images(spans);
     }
 
     fn checkpoints(&self) -> usize {
@@ -384,6 +400,32 @@ pub fn place(
     };
     let load_seconds = load_started.elapsed().as_secs_f64();
 
+    let mmproj_path = match settings.mmproj.as_deref() {
+        Some(explicit) => Some(muse_vision::find_mmproj_in(explicit).ok_or_else(|| {
+            format!("no compatible Muse-Glimmer vision projector (mmproj) found at {}", explicit.display())
+        })?),
+        None => muse_vision::find_mmproj(root),
+    };
+    let vision = match &mmproj_path {
+        Some(path) => match muse_vision::Encoder::open(path) {
+            Ok(enc) => {
+                eprintln!(
+                    "Straydog Muse-Glimmer: vision projector attached from {} (0 permanent VRAM, layer-streamed)",
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or("mmproj.gguf")
+                );
+                Some(enc)
+            }
+            Err(e) => {
+                if settings.mmproj.is_some() {
+                    return Err(e);
+                }
+                eprintln!("WARN Straydog Muse-Glimmer: skipping vision projector ({e})");
+                None
+            }
+        },
+        None => None,
+    };
+
     let is_resident = eng_settings.host_ffn_layers == 0;
     let mode_label = match (parts > 1, is_resident, eng_settings.host_kv) {
         (true, true, false) => "tp-resident",
@@ -417,10 +459,14 @@ pub fn place(
     if let Some((bs, max_drafts)) = dflash_info {
         placement["dflash2"] = json!({"block_size": bs, "max_drafts": max_drafts});
     }
+    if vision.is_some() {
+        placement["vision"] = json!(true);
+    }
 
     let placed = Placed {
         engines: Engines {
             engine,
+            vision,
             hp: hp.clone(),
             batch,
             saved: (0..slots).map(|_| None).collect(),
