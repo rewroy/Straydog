@@ -4340,3 +4340,14 @@ unsafe extern "C" {
         out: *mut f32,
     ) -> ::std::os::raw::c_int;
 }
+unsafe extern "C" {
+    pub fn sd_op_muse_kv_transfer_batch(
+        handle: *mut ::std::os::raw::c_void,
+        dev_ptrs: *const *const ::std::os::raw::c_void,
+        host_ptrs: *const *mut ::std::os::raw::c_void,
+        bytes: *const u64,
+        count: u64,
+        to_host: ::std::os::raw::c_int,
+        sync: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}

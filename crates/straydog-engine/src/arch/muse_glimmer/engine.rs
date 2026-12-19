@@ -566,7 +566,7 @@ pub fn estimate_vram_bytes(
     let w = hp.width as u64;
     let vocab_rows = (hp.vocabulary as u64).div_ceil(p);
     let work = b * (5 * w + 3 * q_share * hp.head_dim as u64 + 2 * kv_share * hp.head_dim as u64 + 3 * ffn_share + 1) * 4
-        + MAX_VERIFY_ROWS as u64 * (q_share * 16 * (hp.head_dim as u64 + 2) + w + vocab_rows) * 4
+        + MAX_VERIFY_ROWS as u64 * (q_share * 64 * (hp.head_dim as u64 + 2) + w + vocab_rows) * 4
         + settings.scratch_bytes
         + dma_stage_bytes
         + (32 << 20);
@@ -721,7 +721,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 v: floats(&mut gpu, b * kv_share * hp.head_dim)?,
                 attn_gate: floats(&mut gpu, b * q_share * hp.head_dim)?,
                 attn_out: floats(&mut gpu, b * q_share * hp.head_dim)?,
-                attn_scratch: floats(&mut gpu, MAX_VERIFY_ROWS * q_share * 16 * (hp.head_dim + 2))?,
+                attn_scratch: floats(&mut gpu, MAX_VERIFY_ROWS * q_share * 64 * (hp.head_dim + 2))?,
                 sub_part: floats(&mut gpu, b * w)?,
                 sub_out: floats(&mut gpu, b * w)?,
                 ffn_gate: floats(&mut gpu, b * ffn_share)?,
@@ -1156,11 +1156,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
             shard.gpu.write_buffer(&shard.work.positions, 0, &positions)?;
         }
 
-        // Graph capture for single-token base decode (Key 1) AND multi-row DFlash2 verify (Key 100 + n).
+        // Graph capture for single-token decode (Key 1 without drafter, Key 101 shared with verify n=1
+        // when DFlash2 is attached) AND multi-row DFlash2 verify (Key 100 + n).
         // Because positions live in device memory, ONE graph per row-count covers ALL positions 0..context!
         let can_graph_decode = n == 1
             && !all_logits
-            && self.dflash.is_none()
             && self.settings.host_ffn_layers == 0
             && (self.shards.len() == 1 || self.linked || self.part_linked);
         let can_graph_verify = all_logits
@@ -1170,14 +1170,15 @@ impl<'a, T: Tensors> Engine<'a, T> {
             && (self.shards.len() == 1 || self.linked || self.part_linked);
 
         if can_graph_decode || can_graph_verify {
-            let (key, warm) = if can_graph_decode {
+            let use_base_key = can_graph_decode && self.dflash.is_none();
+            let (key, warm) = if use_base_key {
                 (1u64, self.graph_warm)
             } else {
                 (100u64 + n as u64, self.verify_graph_warm[n])
             };
             if !warm {
                 self.run_body(pos0, n, all_logits)?;
-                if can_graph_decode {
+                if use_base_key {
                     self.graph_warm = true;
                 } else {
                     self.verify_graph_warm[n] = true;
@@ -1681,27 +1682,79 @@ impl<'a, T: Tensors> Engine<'a, T> {
     }
 
     pub fn snapshot(&mut self) -> Result<Snapshot> {
-        let pos = self.position;
-        let mut kv = Vec::with_capacity(self.shards.len());
-        for shard in &mut self.shards {
+        self.snapshot_at(self.position)
+    }
+
+    /// Snapshot the exact KV state at `capture_pos <= self.position`.
+    /// Requires `self.position - capture_pos <= self.settings.batch` so SWA ring slots needed by
+    /// `capture_pos` remain untouched; only copies `capture_pos.min(cache.rows)` valid rows per
+    /// SWA ring (avoiding copying 164 MB of empty ring slots on short prompts!).
+    pub fn snapshot_at(&mut self, capture_pos: usize) -> Result<Snapshot> {
+        if capture_pos > self.position {
+            return Err(format!("muse-glimmer snapshot_at {capture_pos} exceeds position {}", self.position));
+        }
+        if self.position - capture_pos > self.settings.batch {
+            return Err(format!(
+                "muse-glimmer snapshot_at lag {} exceeds batch {}",
+                self.position - capture_pos,
+                self.settings.batch
+            ));
+        }
+        let mut kv: Vec<Vec<(Vec<u8>, Vec<u8>)>> = Vec::with_capacity(self.shards.len());
+        for shard in &self.shards {
             let mut per_layer = Vec::with_capacity(self.hp.layers);
             let row_b = shard.kv_share * self.hp.head_dim * 2;
             for l in 0..self.hp.layers {
                 let cache = &shard.kv[l];
-                let bytes = if cache.is_ring { cache.rows * row_b } else { pos * row_b };
-                let mut kb = vec![0u8; bytes];
-                let mut vb = vec![0u8; bytes];
-                if bytes > 0 {
-                    shard.gpu.read_buffer(&cache.k, 0, &mut kb)?;
-                    shard.gpu.read_buffer(&cache.v, 0, &mut vb)?;
-                }
-                per_layer.push((kb, vb));
+                let saved_rows = if cache.is_ring { capture_pos.min(cache.rows) } else { capture_pos };
+                let bytes = saved_rows * row_b;
+                per_layer.push((vec![0u8; bytes], vec![0u8; bytes]));
             }
             kv.push(per_layer);
         }
+        // Queue async D2H transfers across ALL layers and ALL shards first, then sync every shard
+        // unconditionally before returning so no in-flight DMA can outlive `kv` even on error.
+        let mut queue_res: Result<()> = Ok(());
+        for (si, shard) in self.shards.iter_mut().enumerate() {
+            let mut dev_ptrs = Vec::with_capacity(self.hp.layers * 2);
+            let mut host_ptrs = Vec::with_capacity(self.hp.layers * 2);
+            let mut sizes = Vec::with_capacity(self.hp.layers * 2);
+            for l in 0..self.hp.layers {
+                let (kb, vb) = &mut kv[si][l];
+                if !kb.is_empty() {
+                    let cache = &shard.kv[l];
+                    dev_ptrs.push(cache.k.base() as *const std::ffi::c_void);
+                    host_ptrs.push(kb.as_mut_ptr() as *mut std::ffi::c_void);
+                    sizes.push(kb.len() as u64);
+                    dev_ptrs.push(cache.v.base() as *const std::ffi::c_void);
+                    host_ptrs.push(vb.as_mut_ptr() as *mut std::ffi::c_void);
+                    sizes.push(vb.len() as u64);
+                }
+            }
+            if !sizes.is_empty() {
+                // SAFETY: `kv` stays allocated and unaliased until all shard syncs complete below.
+                if let Err(err) = unsafe {
+                    shard.gpu.muse_kv_transfer_batch(&dev_ptrs, &host_ptrs, &sizes, true, false)
+                } {
+                    queue_res = Err(err);
+                    break;
+                }
+            }
+        }
+        let mut sync_res: Result<()> = Ok(());
+        for shard in &mut self.shards {
+            // SAFETY: empty batch sync only waits for previously queued transfers.
+            if let Err(err) = unsafe { shard.gpu.muse_kv_transfer_batch(&[], &[], &[], true, true) } {
+                if sync_res.is_ok() {
+                    sync_res = Err(err);
+                }
+            }
+        }
+        queue_res?;
+        sync_res?;
         Ok(Snapshot {
-            position: pos,
-            history: self.history.clone(),
+            position: capture_pos,
+            history: self.history[..capture_pos].to_vec(),
             kv,
         })
     }
@@ -1713,18 +1766,49 @@ impl<'a, T: Tensors> Engine<'a, T> {
         if snap.position > self.settings.context {
             return Err("muse-glimmer snapshot position exceeds context".into());
         }
-        for (si, shard) in self.shards.iter_mut().enumerate() {
-            if snap.kv[si].len() != self.hp.layers {
+        for shard_kv in &snap.kv {
+            if shard_kv.len() != self.hp.layers {
                 return Err("muse-glimmer snapshot layer count mismatch".into());
             }
+        }
+        let mut queue_res: Result<()> = Ok(());
+        for (si, shard) in self.shards.iter_mut().enumerate() {
+            let mut dev_ptrs = Vec::with_capacity(self.hp.layers * 2);
+            let mut host_ptrs = Vec::with_capacity(self.hp.layers * 2);
+            let mut sizes = Vec::with_capacity(self.hp.layers * 2);
             for l in 0..self.hp.layers {
                 let (kb, vb) = &snap.kv[si][l];
                 if !kb.is_empty() {
-                    shard.gpu.write_buffer(&shard.kv[l].k, 0, kb)?;
-                    shard.gpu.write_buffer(&shard.kv[l].v, 0, vb)?;
+                    let cache = &shard.kv[l];
+                    dev_ptrs.push(cache.k.base() as *const std::ffi::c_void);
+                    host_ptrs.push(kb.as_ptr() as *mut std::ffi::c_void);
+                    sizes.push(kb.len() as u64);
+                    dev_ptrs.push(cache.v.base() as *const std::ffi::c_void);
+                    host_ptrs.push(vb.as_ptr() as *mut std::ffi::c_void);
+                    sizes.push(vb.len() as u64);
+                }
+            }
+            if !sizes.is_empty() {
+                // SAFETY: `snap.kv` stays borrowed until all shard syncs complete below.
+                if let Err(err) = unsafe {
+                    shard.gpu.muse_kv_transfer_batch(&dev_ptrs, &host_ptrs, &sizes, false, false)
+                } {
+                    queue_res = Err(err);
+                    break;
                 }
             }
         }
+        let mut sync_res: Result<()> = Ok(());
+        for shard in &mut self.shards {
+            // SAFETY: empty batch sync only waits for previously queued H2D transfers.
+            if let Err(err) = unsafe { shard.gpu.muse_kv_transfer_batch(&[], &[], &[], false, true) } {
+                if sync_res.is_ok() {
+                    sync_res = Err(err);
+                }
+            }
+        }
+        queue_res?;
+        sync_res?;
         self.position = snap.position;
         self.history = snap.history.clone();
         self.last_verify_base = None;

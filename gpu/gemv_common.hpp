@@ -1348,7 +1348,7 @@ template<> struct GemvQ8<14> {   // Q6_K: GemvFormat<14>'s unit, half of a 210-b
             }
         }
         #pragma unroll
-        for (int v = 0; v < V; ++v) r[v] = d * result[v];
+        for (int v = 0; v < V; ++v) r[v] = __fmul_rn(d, result[v]);
 #endif
     }
 };
@@ -1384,7 +1384,11 @@ template<> struct GemvQ8<23> {   // IQ4_XS: GemvFormat<23>'s unit, two groups of
         #pragma unroll
         for (int v = 0; v < V; ++v) {
             const float* xd = in.xd + v * in.stride + 2 * unit;
+#if defined(__HIPCC__)
             r[v] = gemv_half(header.x) * (float(scale0) * xd[0] * float(s0[v]) + float(scale1) * xd[1] * float(s1[v]));
+#else
+            r[v] = __fmul_rn(gemv_half(header.x), float(scale0) * xd[0] * float(s0[v]) + float(scale1) * xd[1] * float(s1[v]));
+#endif
         }
     }
 };

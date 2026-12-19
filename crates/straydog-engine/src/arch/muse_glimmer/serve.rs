@@ -31,7 +31,7 @@ fn checkpoint_slots() -> usize {
 }
 
 fn snapshot_bytes_at(hp: &Hparams, batch: usize, pos: usize) -> u64 {
-    let swa_ring = (hp.sliding_window + batch) as u64;
+    let swa_ring = pos.min(hp.sliding_window + batch) as u64;
     let swa = hp.swa_layers() as u64 * 2 * swa_ring * hp.kv_heads as u64 * hp.head_dim as u64 * 2;
     let full = hp.full_layers() as u64 * 2 * pos as u64 * hp.kv_heads as u64 * hp.head_dim as u64 * 2;
     swa + full
@@ -78,6 +78,7 @@ pub struct Engines {
     saved: Vec<Option<Snapshot>>,
     order: Vec<usize>,
     kept: Option<usize>,
+    captured_pos: Option<usize>,
     budget: u64,
 }
 
@@ -87,6 +88,7 @@ impl served::Engines for Engines {
     }
 
     fn reset(&mut self) {
+        self.captured_pos = None;
         self.engine.reset();
     }
 
@@ -219,6 +221,42 @@ impl served::Engines for Engines {
             .get(slot)
             .and_then(Option::as_ref)
             .map_or(0, Snapshot::bytes)
+    }
+
+    fn capture_at(&mut self, position: Option<usize>) -> bool {
+        if let Some(pos) = position {
+            self.captured_pos = Some(pos);
+        }
+        true
+    }
+
+    fn checkpoint_captured(&mut self, slot: usize) -> Result<(), String> {
+        let pos = self.captured_pos.take().ok_or("no captured Muse-Glimmer checkpoint position")?;
+        if slot >= self.saved.len() {
+            return Err("no such Straydog checkpoint".into());
+        }
+        let snap = self.engine.snapshot_at(pos)?;
+        let required = snap.bytes();
+        let kept = self.kept.filter(|&k| k != slot);
+        let held: Vec<(usize, u64)> = self
+            .order
+            .iter()
+            .filter(|&&h| h != slot && Some(h) != kept)
+            .chain(kept.iter().filter(|k| self.order.contains(k)))
+            .map(|&h| (h, self.checkpoint_bytes(h)))
+            .collect();
+        let Some(given_up) = evictions(&held, required, self.budget) else {
+            return Ok(());
+        };
+        self.saved[slot] = None;
+        self.order.retain(|&h| h != slot);
+        for old in given_up {
+            self.saved[old] = None;
+            self.order.retain(|&h| h != old);
+        }
+        self.saved[slot] = Some(snap);
+        self.order.push(slot);
+        Ok(())
     }
 
     fn checkpoint(&mut self, slot: usize, save: bool) -> Result<(), String> {
@@ -435,10 +473,23 @@ pub fn place(
     };
     let vision = match &mmproj_path {
         Some(path) => match muse_vision::Encoder::open(path) {
-            Ok(enc) => {
+            Ok(mut enc) => {
+                let free0 = engine
+                    .gpu0_mut()
+                    .memory()
+                    .map(|(used, budget)| budget.saturating_sub(used))
+                    .unwrap_or(0);
+                let wbytes = enc.weight_bytes();
+                let resident_ok = free0 >= wbytes.saturating_add(4 << 30)
+                    && enc.preload_on(engine.gpu0_mut()).is_ok();
                 eprintln!(
-                    "Straydog Muse-Glimmer: vision projector attached from {} (0 permanent VRAM, layer-streamed)",
-                    path.file_name().and_then(|n| n.to_str()).unwrap_or("mmproj.gguf")
+                    "Straydog Muse-Glimmer: vision projector attached from {} ({})",
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or("mmproj.gguf"),
+                    if resident_ok {
+                        format!("{:.2} GiB VRAM resident", wbytes as f64 / (1u64 << 30) as f64)
+                    } else {
+                        "0 permanent VRAM, layer-streamed".to_string()
+                    }
                 );
                 Some(enc)
             }
@@ -499,6 +550,7 @@ pub fn place(
             saved: (0..slots).map(|_| None).collect(),
             order: Vec::new(),
             kept: None,
+            captured_pos: None,
             budget: ckpt_budget,
         },
         files,

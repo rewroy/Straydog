@@ -1187,3 +1187,94 @@ fn muse_argmax_and_topk_fast_paths_match_cpu() {
         }
     }
 }
+
+#[test]
+fn muse_gqa_long_context_dynamic_splitk_matches_cpu_and_parity() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    let heads = 16usize;
+    let kv_heads = 2usize;
+    let q_per_kv = heads / kv_heads;
+    let dim = 128usize;
+    let ctx_len = 8208usize; // exercises dynamic split-K across active=1 (pos 120), active=8 (SWA 2048), active=33 (pos 8192)
+    let window = 2048usize;
+    let ring_rows = window + 32;
+    let scale = 1.0f32 / (dim as f32).sqrt();
+
+    let k_f32 = det_vec(1201, ctx_len * kv_heads * dim, 0.35);
+    let v_f32 = det_vec(1202, ctx_len * kv_heads * dim, 0.35);
+    let d_k_full = gpu.buffer((ctx_len * kv_heads * dim * 2) as u64).unwrap();
+    let d_v_full = gpu.buffer((ctx_len * kv_heads * dim * 2) as u64).unwrap();
+    let d_k_swa = gpu.buffer((ring_rows * kv_heads * dim * 2) as u64).unwrap();
+    let d_v_swa = gpu.buffer((ring_rows * kv_heads * dim * 2) as u64).unwrap();
+    let d_kf = upload_f32(&mut gpu, &k_f32);
+    let d_vf = upload_f32(&mut gpu, &v_f32);
+    let all_pos: Vec<i32> = (0..ctx_len as i32).collect();
+    let d_all_pos = upload_i32(&mut gpu, &all_pos);
+    gpu.muse_kv_append(d_kf.base(), d_vf.base(), d_all_pos.base(), ctx_len as u64, kv_heads as u64, dim as u64, d_k_full.base(), d_v_full.base(), ctx_len as u64, false).unwrap();
+    gpu.muse_kv_append(d_kf.base(), d_vf.base(), d_all_pos.base(), ctx_len as u64, kv_heads as u64, dim as u64, d_k_swa.base(), d_v_swa.base(), ring_rows as u64, true).unwrap();
+
+    // 64-split scratch sized for 16 verify rows (matches engine.rs::Work::attn_scratch).
+    let d_scratch = gpu.buffer((16 * heads * 64 * (dim + 2) * 4) as u64).unwrap();
+    let d_out_v = gpu.buffer((16 * heads * dim * 4) as u64).unwrap();
+    let d_out_1 = gpu.buffer((heads * dim * 4) as u64).unwrap();
+
+    for (tag, base_pos, win, k_buf, v_buf, cache_rows) in [
+        ("short_full", 120usize, 0usize, &d_k_full, &d_v_full, ctx_len),
+        ("long_full", 8192usize, 0usize, &d_k_full, &d_v_full, ctx_len),
+        ("long_swa", 8192usize, window, &d_k_swa, &d_v_swa, ring_rows),
+    ] {
+        let q = det_vec(1300 + base_pos as u64 + win as u64, 16 * heads * dim, 0.5);
+        let gate = det_vec(1400 + base_pos as u64 + win as u64, 16 * heads * dim, 0.7);
+        let qpos: Vec<i32> = (0..16).map(|r| (base_pos + r) as i32).collect();
+        let d_q = upload_f32(&mut gpu, &q);
+        let d_g = upload_f32(&mut gpu, &gate);
+        let d_qp = upload_i32(&mut gpu, &qpos);
+
+        // Bitwise parity: rows=6 and rows=16 must match rows=1 bit-for-bit!
+        let mut ref_1 = Vec::with_capacity(16 * heads * dim);
+        for r in 0..16usize {
+            gpu.muse_gqa_attention(d_q.at(r * heads * dim), k_buf.base(), v_buf.base(), cache_rows as u64, d_qp.at(r), win as u64, Some(d_g.at(r * heads * dim)), 1, heads as u64, kv_heads as u64, dim as u64, scale, Some(&d_scratch), d_out_1.base()).unwrap();
+            ref_1.extend_from_slice(&read_f32(&mut gpu, &d_out_1, heads * dim));
+        }
+        for verify_n in [6usize, 16usize] {
+            gpu.muse_gqa_attention(d_q.base(), k_buf.base(), v_buf.base(), cache_rows as u64, d_qp.base(), win as u64, Some(d_g.base()), verify_n as u64, heads as u64, kv_heads as u64, dim as u64, scale, Some(&d_scratch), d_out_v.base()).unwrap();
+            let got = read_f32(&mut gpu, &d_out_v, verify_n * heads * dim);
+            assert_eq!(&got[..], &ref_1[..verify_n * heads * dim], "{tag} verify_n={verify_n} differed bitwise from n=1");
+        }
+
+        // Spot-check row 0 head 0 against exact CPU f64 softmax reference.
+        let nk = base_pos + 1;
+        let sp = if win > 0 && nk > win { nk - win } else { 0 };
+        let mut scores = Vec::with_capacity(nk - sp);
+        let mut max_s = f64::NEG_INFINITY;
+        for t in sp..nk {
+            let mut dot = 0.0f64;
+            for d in 0..dim {
+                let qv = f64::from(q[d]) * f64::from(scale);
+                let kv = f64::from(crate::formats::f16_to_f32(crate::formats::f32_to_f16(k_f32[(t * kv_heads) * dim + d])));
+                dot += qv * kv;
+            }
+            max_s = max_s.max(dot);
+            scores.push(dot);
+        }
+        let mut denom = 0.0f64;
+        for s in &mut scores {
+            *s = (*s - max_s).exp();
+            denom += *s;
+        }
+        let mut max_err = 0.0f32;
+        for d in 0..dim {
+            let mut acc = 0.0f64;
+            for (idx, &w) in scores.iter().enumerate() {
+                let t = sp + idx;
+                let vv = f64::from(crate::formats::f16_to_f32(crate::formats::f32_to_f16(v_f32[(t * kv_heads) * dim + d])));
+                acc += w * vv;
+            }
+            let sig = 1.0f64 / (1.0 + (-f64::from(gate[d])).exp());
+            let exp_v = (acc / denom * sig) as f32;
+            max_err = max_err.max((ref_1[d] - exp_v).abs());
+        }
+        assert!(max_err < 2e-3, "{tag} long-context GQA CPU err={max_err}");
+        let _ = q_per_kv;
+    }
+}

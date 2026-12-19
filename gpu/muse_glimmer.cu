@@ -471,11 +471,19 @@ __global__ void __launch_bounds__(256) muse_tap_copy_kernel(
     tap[(r * t_cnt + slot) * width + c] = x[r * width + c];
 }
 
+// Dynamic per-row split-K count computed purely from the row's own KV span so rows=1 decode and
+// rows=2..=16 verify always execute identical split boundaries inside captured graphs (100% parity).
+__device__ __forceinline__ size_t muse_gqa_active_splits(size_t span, size_t max_splits) {
+    if (max_splits <= 1 || span <= 256) return 1;
+    const size_t want = (span + 255) >> 8; // 1 split per 256 KV positions
+    return want < max_splits ? want : max_splits;
+}
+
 // -----------------------------------------------------------------------------
 // 2. Warp-parallel Tiled Flash-GQA FP16 Attention (SWA ring or Full causal) + fused sigmoid gate
 //    head_dim == 128, blockDim.x == 128 (4 warps of 32 lanes, 4 dims per lane).
-//    Stages TILE_K=32 K/V rows once in shared memory (16 KB) -> ZERO inner-loop __syncthreads(),
-//    16x-32x KV reuse across Q heads & TILE_Q query rows, and 16-way split-K on decode/verify!
+//    Stages TILE_K=32 K/V rows once in shared memory (16 KB), runs 32-lane tile-wise softmax
+//    (2 expf per 32 keys instead of 64, 1 rescale per tile), and uses per-row dynamic split-K up to 64!
 // -----------------------------------------------------------------------------
 template <int TILE_Q, int G_PER_WARP>
 __global__ void __launch_bounds__(128) muse_gqa_flash_kernel(
@@ -531,13 +539,33 @@ __global__ void __launch_bounds__(128) muse_gqa_flash_kernel(
     if (min_start == SIZE_MAX) min_start = 0;
 
     const size_t span = max_n_kv > min_start ? (max_n_kv - min_start) : 0;
-    const size_t per_split = (span + splits - 1) / splits;
+    const size_t active = (TILE_Q == 1) ? muse_gqa_active_splits(span, splits) : splits;
+    const size_t h0 = kvh * q_per_kv;
+
+    if (split >= active) {
+        if (splits > 1 && lane == 0) {
+            #pragma unroll
+            for (int qi = 0; qi < TILE_Q; ++qi) {
+                const size_t r = row_base + qi;
+                if (r >= rows) continue;
+                #pragma unroll
+                for (int gi = 0; gi < G_PER_WARP; ++gi) {
+                    const size_t g = warp + size_t(gi) * 4;
+                    if (g >= q_per_kv) continue;
+                    const size_t p_idx = (r * heads + h0 + g) * splits + split;
+                    partial_ml[p_idx * 2 + 0] = -INFINITY;
+                    partial_ml[p_idx * 2 + 1] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
+    const size_t per_split = (span + active - 1) / active;
     const size_t t_beg = min_start + split * per_split;
     const size_t t_end = min(max_n_kv, t_beg + per_split);
 
-    const size_t h0 = kvh * q_per_kv;
-
-    // Each warp owns G_PER_WARP Q heads (warp + w_idx*4) across all TILE_Q query rows.
+    // Each warp owns G_PER_WARP Q heads (warp + gi*4) across all TILE_Q query rows.
     float qv[TILE_Q][G_PER_WARP][4];
     float acc[TILE_Q][G_PER_WARP][4];
     float m[TILE_Q][G_PER_WARP];
@@ -567,11 +595,9 @@ __global__ void __launch_bounds__(128) muse_gqa_flash_kernel(
     __shared__ __half smem_k[TILE_K][128];
     __shared__ __half smem_v[TILE_K][128];
 
-    // Cooperative tiled loop: 128 threads load 32x128 halfs (32 halfs/thread) per tile!
+    // Cooperative tiled loop: 128 threads load 32x128 halfs (4 halfs/thread x 8 iters) per tile.
     for (size_t k_base = t_beg; k_base < t_end; k_base += TILE_K) {
         const size_t tile_len = min(size_t(TILE_K), t_end - k_base);
-        // 128 threads -> 4 threads per KV row? Better: 128 threads = 1 dim/thread, loop over tile_len?
-        // Actually 32 threads load 1 KV row via float2 (4 halfs/thread): 4 rows per iteration x 8 iters = 32 rows!
         for (size_t row_off = warp; row_off < tile_len; row_off += 4) {
             const size_t t = k_base + row_off;
             const size_t slot = (window > 0) ? (t % cache_rows) : t;
@@ -581,21 +607,25 @@ __global__ void __launch_bounds__(128) muse_gqa_flash_kernel(
         }
         __syncthreads();
 
-        for (size_t j = 0; j < tile_len; ++j) {
-            const size_t t = k_base + j;
-            const __half2 kh0 = *reinterpret_cast<const __half2*>(&smem_k[j][d0]);
-            const __half2 kh1 = *reinterpret_cast<const __half2*>(&smem_k[j][d0 + 2]);
-            const float2 kf0 = __half22float2(kh0);
-            const float2 kf1 = __half22float2(kh1);
+        #pragma unroll
+        for (int qi = 0; qi < TILE_Q; ++qi) {
+            if (k_base + tile_len <= row_start[qi] || k_base >= row_n_kv[qi]) continue;
 
-            const __half2 vh0 = *reinterpret_cast<const __half2*>(&smem_v[j][d0]);
-            const __half2 vh1 = *reinterpret_cast<const __half2*>(&smem_v[j][d0 + 2]);
-            const float2 vf0 = __half22float2(vh0);
-            const float2 vf1 = __half22float2(vh1);
-
+            // Phase 1: Q.K scores across tile_len keys, loading each smem_k[j] once for all G_PER_WARP heads.
+            float s_lane[G_PER_WARP];
             #pragma unroll
-            for (int qi = 0; qi < TILE_Q; ++qi) {
+            for (int gi = 0; gi < G_PER_WARP; ++gi) s_lane[gi] = -INFINITY;
+
+            for (size_t j = 0; j < tile_len; ++j) {
+                const size_t t = k_base + j;
                 if (t < row_start[qi] || t >= row_n_kv[qi]) continue;
+                const uint2 kh = *reinterpret_cast<const uint2*>(&smem_k[j][d0]);
+                __half2 kh0, kh1;
+                std::memcpy(&kh0, &kh.x, 4);
+                std::memcpy(&kh1, &kh.y, 4);
+                const float2 kf0 = __half22float2(kh0);
+                const float2 kf1 = __half22float2(kh1);
+
                 #pragma unroll
                 for (int gi = 0; gi < G_PER_WARP; ++gi) {
                     const size_t g = warp + size_t(gi) * 4;
@@ -608,15 +638,69 @@ __global__ void __launch_bounds__(128) muse_gqa_flash_kernel(
                     for (unsigned off = 16; off > 0; off >>= 1) {
                         dot += __shfl_xor(dot, off, 32);
                     }
-                    const float mn = fmaxf(m[qi][gi], dot);
-                    const float alpha = (m[qi][gi] == -INFINITY) ? 0.0f : expf(m[qi][gi] - mn);
-                    const float beta = expf(dot - mn);
-                    acc[qi][gi][0] = fmaf(acc[qi][gi][0], alpha, vf0.x * beta);
-                    acc[qi][gi][1] = fmaf(acc[qi][gi][1], alpha, vf0.y * beta);
-                    acc[qi][gi][2] = fmaf(acc[qi][gi][2], alpha, vf1.x * beta);
-                    acc[qi][gi][3] = fmaf(acc[qi][gi][3], alpha, vf1.y * beta);
-                    l[qi][gi] = fmaf(l[qi][gi], alpha, beta);
-                    m[qi][gi] = mn;
+                    if (lane == j) s_lane[gi] = dot;
+                }
+            }
+
+            // Phase 2: 32-lane parallel online softmax (2 expf + 1 rescale per 32 keys!).
+            float p_lane[G_PER_WARP];
+            bool any_valid = false;
+            #pragma unroll
+            for (int gi = 0; gi < G_PER_WARP; ++gi) {
+                const size_t g = warp + size_t(gi) * 4;
+                if (g >= q_per_kv) {
+                    p_lane[gi] = 0.0f;
+                    continue;
+                }
+                float tmax = s_lane[gi];
+                #pragma unroll
+                for (unsigned off = 16; off > 0; off >>= 1) {
+                    tmax = fmaxf(tmax, __shfl_xor(tmax, off, 32));
+                }
+                if (tmax == -INFINITY) {
+                    p_lane[gi] = 0.0f;
+                    continue;
+                }
+                any_valid = true;
+                const float m_old = m[qi][gi];
+                const float m_new = fmaxf(m_old, tmax);
+                const float alpha = (m_old == -INFINITY) ? 0.0f : expf(m_old - m_new);
+                const float p = (s_lane[gi] == -INFINITY) ? 0.0f : expf(s_lane[gi] - m_new);
+                p_lane[gi] = p;
+                float tile_l = p;
+                #pragma unroll
+                for (unsigned off = 16; off > 0; off >>= 1) {
+                    tile_l += __shfl_xor(tile_l, off, 32);
+                }
+                acc[qi][gi][0] *= alpha;
+                acc[qi][gi][1] *= alpha;
+                acc[qi][gi][2] *= alpha;
+                acc[qi][gi][3] *= alpha;
+                l[qi][gi] = fmaf(l[qi][gi], alpha, tile_l);
+                m[qi][gi] = m_new;
+            }
+            if (!any_valid) continue;
+
+            // Phase 3: V accumulation loading each smem_v[j] once for all G_PER_WARP heads.
+            for (size_t j = 0; j < tile_len; ++j) {
+                const uint2 vh = *reinterpret_cast<const uint2*>(&smem_v[j][d0]);
+                __half2 vh0, vh1;
+                std::memcpy(&vh0, &vh.x, 4);
+                std::memcpy(&vh1, &vh.y, 4);
+                const float2 vf0 = __half22float2(vh0);
+                const float2 vf1 = __half22float2(vh1);
+
+                #pragma unroll
+                for (int gi = 0; gi < G_PER_WARP; ++gi) {
+                    const size_t g = warp + size_t(gi) * 4;
+                    if (g >= q_per_kv) continue;
+                    const float pj = __shfl(p_lane[gi], int(j), 32);
+                    if (pj != 0.0f) {
+                        acc[qi][gi][0] = fmaf(vf0.x, pj, acc[qi][gi][0]);
+                        acc[qi][gi][1] = fmaf(vf0.y, pj, acc[qi][gi][1]);
+                        acc[qi][gi][2] = fmaf(vf1.x, pj, acc[qi][gi][2]);
+                        acc[qi][gi][3] = fmaf(vf1.y, pj, acc[qi][gi][3]);
+                    }
                 }
             }
         }
@@ -674,6 +758,8 @@ __global__ void __launch_bounds__(128) muse_gqa_flash_kernel(
 __global__ void __launch_bounds__(128) muse_gqa_reduce_kernel(
     const float* __restrict__ partial_out,
     const float* __restrict__ partial_ml,
+    const int32_t* __restrict__ positions,
+    size_t window,
     const float* __restrict__ gate,
     size_t rows,
     size_t heads,
@@ -685,20 +771,30 @@ __global__ void __launch_bounds__(128) muse_gqa_reduce_kernel(
     const unsigned tid = threadIdx.x; // 0..127
     if (row >= rows || h >= heads) return;
 
+    const int32_t pos_i = positions[row];
+    const size_t nk = pos_i >= 0 ? size_t(pos_i) + 1 : 0;
+    const size_t sp = (window > 0 && nk > window) ? (nk - window) : 0;
+    const size_t active = muse_gqa_active_splits(nk > sp ? (nk - sp) : 0, splits);
+
     const size_t base = (row * heads + h) * splits;
-    float m = -INFINITY;
-    for (size_t s = 0; s < splits; ++s) {
-        m = fmaxf(m, partial_ml[(base + s) * 2 + 0]);
-    }
     float acc = 0.0f;
     float l = 0.0f;
-    for (size_t s = 0; s < splits; ++s) {
-        const float ms = partial_ml[(base + s) * 2 + 0];
-        const float ls = partial_ml[(base + s) * 2 + 1];
-        if (ls > 0.0f) {
-            const float w = expf(ms - m);
-            acc = fmaf(partial_out[(base + s) * 128 + tid], w, acc);
-            l += ls * w;
+    if (active == 1) {
+        l = partial_ml[base * 2 + 1];
+        if (l > 0.0f) acc = partial_out[base * 128 + tid];
+    } else {
+        float m = -INFINITY;
+        for (size_t s = 0; s < active; ++s) {
+            m = fmaxf(m, partial_ml[(base + s) * 2 + 0]);
+        }
+        for (size_t s = 0; s < active; ++s) {
+            const float ms = partial_ml[(base + s) * 2 + 0];
+            const float ls = partial_ml[(base + s) * 2 + 1];
+            if (ls > 0.0f) {
+                const float w = expf(ms - m);
+                acc = fmaf(partial_out[(base + s) * 128 + tid], w, acc);
+                l += ls * w;
+            }
         }
     }
     const size_t out_idx = (row * heads + h) * 128 + tid;
@@ -1104,7 +1200,7 @@ __global__ void __launch_bounds__(128) muse_dflash_attn_kernel(
     __shared__ __half smem_k[TILE_K][128];
     __shared__ __half smem_v[TILE_K][128];
 
-    // 1. Committed target FP16 KV ring (tiled)
+    // 1. Committed target FP16 KV ring (32-key tile-wise softmax: 2 expf/tile vs 64!)
     for (size_t k_base = valid_begin; k_base < valid_end; k_base += TILE_K) {
         const size_t tile_len = min(size_t(TILE_K), valid_end - k_base);
         for (size_t row_off = warp; row_off < tile_len; row_off += 4) {
@@ -1115,11 +1211,17 @@ __global__ void __launch_bounds__(128) muse_dflash_attn_kernel(
         }
         __syncthreads();
 
+        float s_lane[G_PER_WARP];
+        #pragma unroll
+        for (int gi = 0; gi < G_PER_WARP; ++gi) s_lane[gi] = -INFINITY;
+
         for (size_t j = 0; j < tile_len; ++j) {
-            const float2 kf0 = __half22float2(*reinterpret_cast<const __half2*>(&smem_k[j][d0]));
-            const float2 kf1 = __half22float2(*reinterpret_cast<const __half2*>(&smem_k[j][d0 + 2]));
-            const float2 vf0 = __half22float2(*reinterpret_cast<const __half2*>(&smem_v[j][d0]));
-            const float2 vf1 = __half22float2(*reinterpret_cast<const __half2*>(&smem_v[j][d0 + 2]));
+            const uint2 kh = *reinterpret_cast<const uint2*>(&smem_k[j][d0]);
+            __half2 kh0, kh1;
+            std::memcpy(&kh0, &kh.x, 4);
+            std::memcpy(&kh1, &kh.y, 4);
+            const float2 kf0 = __half22float2(kh0);
+            const float2 kf1 = __half22float2(kh1);
 
             #pragma unroll
             for (int gi = 0; gi < G_PER_WARP; ++gi) {
@@ -1128,15 +1230,56 @@ __global__ void __launch_bounds__(128) muse_dflash_attn_kernel(
                 float dot = fmaf(qv[gi][0], kf0.x, fmaf(qv[gi][1], kf0.y, fmaf(qv[gi][2], kf1.x, qv[gi][3] * kf1.y)));
                 #pragma unroll
                 for (unsigned off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
-                const float mn = fmaxf(m[gi], dot);
-                const float alpha = (m[gi] == -INFINITY) ? 0.0f : expf(m[gi] - mn);
-                const float beta = expf(dot - mn);
-                acc[gi][0] = fmaf(acc[gi][0], alpha, vf0.x * beta);
-                acc[gi][1] = fmaf(acc[gi][1], alpha, vf0.y * beta);
-                acc[gi][2] = fmaf(acc[gi][2], alpha, vf1.x * beta);
-                acc[gi][3] = fmaf(acc[gi][3], alpha, vf1.y * beta);
-                l[gi] = fmaf(l[gi], alpha, beta);
-                m[gi] = mn;
+                if (lane == j) s_lane[gi] = dot;
+            }
+        }
+
+        float p_lane[G_PER_WARP];
+        #pragma unroll
+        for (int gi = 0; gi < G_PER_WARP; ++gi) {
+            const size_t g = warp + size_t(gi) * 4;
+            if (g >= q_per_kv) {
+                p_lane[gi] = 0.0f;
+                continue;
+            }
+            float tmax = s_lane[gi];
+            #pragma unroll
+            for (unsigned off = 16; off > 0; off >>= 1) tmax = fmaxf(tmax, __shfl_xor(tmax, off, 32));
+            const float m_old = m[gi];
+            const float m_new = fmaxf(m_old, tmax);
+            const float alpha = (m_old == -INFINITY) ? 0.0f : expf(m_old - m_new);
+            const float p = (s_lane[gi] == -INFINITY) ? 0.0f : expf(s_lane[gi] - m_new);
+            p_lane[gi] = p;
+            float tile_l = p;
+            #pragma unroll
+            for (unsigned off = 16; off > 0; off >>= 1) tile_l += __shfl_xor(tile_l, off, 32);
+            acc[gi][0] *= alpha;
+            acc[gi][1] *= alpha;
+            acc[gi][2] *= alpha;
+            acc[gi][3] *= alpha;
+            l[gi] = fmaf(l[gi], alpha, tile_l);
+            m[gi] = m_new;
+        }
+
+        for (size_t j = 0; j < tile_len; ++j) {
+            const uint2 vh = *reinterpret_cast<const uint2*>(&smem_v[j][d0]);
+            __half2 vh0, vh1;
+            std::memcpy(&vh0, &vh.x, 4);
+            std::memcpy(&vh1, &vh.y, 4);
+            const float2 vf0 = __half22float2(vh0);
+            const float2 vf1 = __half22float2(vh1);
+
+            #pragma unroll
+            for (int gi = 0; gi < G_PER_WARP; ++gi) {
+                const size_t g = warp + size_t(gi) * 4;
+                if (g >= q_per_kv) continue;
+                const float pj = __shfl(p_lane[gi], int(j), 32);
+                if (pj != 0.0f) {
+                    acc[gi][0] = fmaf(vf0.x, pj, acc[gi][0]);
+                    acc[gi][1] = fmaf(vf0.y, pj, acc[gi][1]);
+                    acc[gi][2] = fmaf(vf1.x, pj, acc[gi][2]);
+                    acc[gi][3] = fmaf(vf1.y, pj, acc[gi][3]);
+                }
             }
         }
         __syncthreads();
@@ -2331,9 +2474,21 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
 
         size_t splits = 1;
         if (rows <= 16 && scratch) {
-            const size_t cand = 16;
-            const size_t need = checked_floats({rows, heads, uint64_t(cand), head_dim + 2});
-            if (scratch_bytes >= need) splits = cand;
+            // Size split cap against 16 rows so rows=1 decode and rows=2..=16 verify always choose
+            // the exact same split-K ceiling for bitwise greedy parity across all draft widths.
+            const uint64_t cap_rows = 16;
+            for (size_t cand : {size_t(64), size_t(32), size_t(16)}) {
+                const size_t need = checked_floats({cap_rows, heads, uint64_t(cand), head_dim + 2});
+                if (scratch_bytes >= need) {
+                    splits = cand;
+                    break;
+                }
+            }
+            if (splits == 1) {
+                const size_t cand = 16;
+                const size_t need = checked_floats({rows, heads, uint64_t(cand), head_dim + 2});
+                if (scratch_bytes >= need) splits = cand;
+            }
         }
         float* partial_out = splits > 1 ? scratch : nullptr;
         float* partial_ml = splits > 1 ? (scratch + rows * heads * splits * head_dim) : nullptr;
@@ -2511,7 +2666,7 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
         if (splits > 1) {
             const dim3 rgrid(checked_dim(heads), checked_dim(rows));
             muse_gqa_reduce_kernel<<<rgrid, 128, 0, d.stream>>>(
-                partial_out, partial_ml, gate, size_t(rows), size_t(heads), splits, out);
+                partial_out, partial_ml, positions, size_t(window), gate, size_t(rows), size_t(heads), splits, out);
             check(hipGetLastError());
         }
         return 0;
@@ -3224,6 +3379,30 @@ int sd_op_muse_vision_pixel_shuffle(void* handle, const float* x, const int32_t*
         muse_vision_pixel_shuffle_kernel<<<unsigned((total + 255) / 256), 256, 0, d.stream>>>(
             x, gather, size_t(n_out), size_t(width), out);
         check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_muse_kv_transfer_batch(void* handle, const void* const* dev_ptrs, void* const* host_ptrs,
+                                 const uint64_t* bytes, uint64_t count, int to_host, int sync) {
+    try {
+        auto& d = device(handle);
+        for (uint64_t i = 0; i < count; ++i) {
+            const size_t nbytes = size_t(bytes[i]);
+            if (nbytes == 0) continue;
+            if (!dev_ptrs || !dev_ptrs[i] || !host_ptrs || !host_ptrs[i]) {
+                throw std::runtime_error("muse_kv_transfer_batch: null pointer");
+            }
+            op_span(d, dev_ptrs[i], nbytes, to_host ? "muse_kv_snapshot" : "muse_kv_restore");
+            if (to_host) {
+                check(hipMemcpyAsync(host_ptrs[i], dev_ptrs[i], nbytes, hipMemcpyDeviceToHost, d.stream));
+            } else {
+                check(hipMemcpyAsync(const_cast<void*>(dev_ptrs[i]), host_ptrs[i], nbytes, hipMemcpyHostToDevice, d.stream));
+            }
+        }
+        if (sync) {
+            check(hipStreamSynchronize(d.stream));
+        }
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }

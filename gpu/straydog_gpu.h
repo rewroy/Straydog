@@ -1288,6 +1288,8 @@ int sd_op_muse_vision_res_add_bias(void* handle, float* x, const float* y, const
                                    uint64_t rows, uint64_t width);
 int sd_op_muse_vision_pixel_shuffle(void* handle, const float* x, const int32_t* gather,
                                     uint64_t n_out, uint64_t width, float* out);
+int sd_op_muse_kv_transfer_batch(void* handle, const void* const* dev_ptrs, void* const* host_ptrs,
+                                 const uint64_t* bytes, uint64_t count, int to_host, int sync);
 
 #ifdef __cplusplus
 }

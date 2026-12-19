@@ -2289,4 +2289,33 @@ impl Backend {
             )
         })
     }
+
+    /// Batch stream-ordered KV snapshot/restore transfer for Muse-Glimmer with optional single-sync
+    /// barrier (eliminates 208 per-layer synchronous transfers on checkpoint save/restore).
+    ///
+    /// # Safety
+    /// Every `(dev, host, len)` entry must stay valid and unaliased until a subsequent call with `sync == true` completes.
+    pub unsafe fn muse_kv_transfer_batch(
+        &mut self,
+        dev_ptrs: &[*const c_void],
+        host_ptrs: &[*mut c_void],
+        bytes: &[u64],
+        to_host: bool,
+        sync: bool,
+    ) -> Result<()> {
+        if dev_ptrs.len() != host_ptrs.len() || dev_ptrs.len() != bytes.len() {
+            return Err("muse_kv_transfer_batch length mismatch".into());
+        }
+        check(unsafe {
+            ffi::sd_op_muse_kv_transfer_batch(
+                self.handle(),
+                dev_ptrs.as_ptr(),
+                host_ptrs.as_ptr(),
+                bytes.as_ptr(),
+                dev_ptrs.len() as u64,
+                i32::from(to_host),
+                i32::from(sync),
+            )
+        })
+    }
 }

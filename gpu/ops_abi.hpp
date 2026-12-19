@@ -160,7 +160,7 @@ static int op_linear_checked(void* handle, const void* weights, int kind, uint64
         op_span(value, weights, size_t(first_row + rows) * row_bytes, "a weight matrix");
         op_span(value, input, size_t((steps - 1) * input_stride + cols) * 4, "a linear input");
         op_span(value, output, size_t((steps - 1) * output_stride + rows) * 4, "a linear output");
-        const uint64_t gemv_limit = (value.q8_wide && kind != 1) ? uint64_t(gemv_wide_vectors) : uint64_t(gemv_verify_vectors);
+        const uint64_t gemv_limit = (value.q8_wide && gemv_q8_wide_kind(kind)) ? uint64_t(gemv_wide_vectors) : uint64_t(gemv_verify_vectors);
         if (steps > gemv_limit) op_span(value, scratch, size_t(scratch_bytes), "a linear scratch");
         op_linear(value, static_cast<const uint8_t*>(weights), kind, size_t(rows), size_t(cols), size_t(first_row), input,
                   size_t(input_stride), size_t(steps), output, size_t(output_stride), scratch, size_t(scratch_bytes), precision);
