@@ -2090,6 +2090,17 @@ impl Default for NemoChonkSplitter {
     }
 }
 
+/// NemoChonk control tokens resolved by token ID in the worker so literal `[THINK]` or
+/// `[TOOL_CALLS]` text in ordinary prose or code can never trigger false segment transitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NemoControl {
+    ThinkOpen,
+    ThinkClose,
+    ToolCalls,
+    CallId,
+    Args,
+}
+
 impl NemoChonkSplitter {
     const TAGS: [&'static str; 5] = ["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[CALL_ID]", "[ARGS]"];
 
@@ -2103,6 +2114,27 @@ impl NemoChonkSplitter {
             calls: Vec::new(),
             dropped: 0,
         }
+    }
+
+    /// Feed ordinary decoded text directly into the current segment without scanning for tag strings.
+    pub fn feed_text(&mut self, text: &str) -> (String, String) {
+        let (mut content, mut thought) = (String::new(), String::new());
+        self.push_text(text, &mut content, &mut thought);
+        (content, thought)
+    }
+
+    /// Apply a control token transition identified by exact Tekken control token ID.
+    pub fn control(&mut self, ctrl: NemoControl) -> (String, String) {
+        let (mut content, mut thought) = (String::new(), String::new());
+        let tag = match ctrl {
+            NemoControl::ThinkOpen => "[THINK]",
+            NemoControl::ThinkClose => "[/THINK]",
+            NemoControl::ToolCalls => "[TOOL_CALLS]",
+            NemoControl::CallId => "[CALL_ID]",
+            NemoControl::Args => "[ARGS]",
+        };
+        self.handle_tag(tag, &mut content, &mut thought);
+        (content, thought)
     }
 
     pub fn feed(&mut self, text: &str) -> (String, String) {
@@ -2261,6 +2293,32 @@ mod nemochonk_tests {
             assert_eq!(calls[1].id, "cid_42");
             assert_eq!(calls[1].arguments, "{\"cmd\": \"ls\"}");
         }
+    }
+
+    #[test]
+    fn literal_tags_in_text_do_not_trigger_control_transitions() {
+        let mut s = NemoChonkSplitter::new();
+        let (mut content, mut thought) = (String::new(), String::new());
+        let mut push = |(c, t): (String, String)| {
+            content.push_str(&c);
+            thought.push_str(&t);
+        };
+        push(s.control(NemoControl::ThinkOpen));
+        push(s.feed_text("Docs mention [/THINK] and [TOOL_CALLS] literally."));
+        push(s.control(NemoControl::ThinkClose));
+        push(s.feed_text("Use [THINK] and [TOOL_CALLS]fn[ARGS]{} in Mistral format."));
+        push(s.control(NemoControl::ToolCalls));
+        push(s.feed_text("write_doc"));
+        push(s.control(NemoControl::Args));
+        push(s.feed_text(r#"{"body":"example [THINK]x[/THINK] [TOOL_CALLS]y"}"#));
+        let (c, t, calls) = s.finish();
+        content.push_str(&c);
+        thought.push_str(&t);
+        assert_eq!(thought, "Docs mention [/THINK] and [TOOL_CALLS] literally.");
+        assert_eq!(content, "Use [THINK] and [TOOL_CALLS]fn[ARGS]{} in Mistral format.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "write_doc");
+        assert_eq!(calls[0].arguments, r#"{"body": "example [THINK]x[/THINK] [TOOL_CALLS]y"}"#);
     }
 }
 

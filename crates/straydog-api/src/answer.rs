@@ -15,7 +15,7 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use futures::stream::{self, StreamExt};
 use serde_json::{json, Map, Value};
-use straydog_engine::reply::{dsml_calls_at_end, InklingSplitter, Markup, NemoChonkSplitter, ReasoningSplitter, StopMatcher, ToolCall, ToolCallSplitter, ToolPiece};
+use straydog_engine::reply::{dsml_calls_at_end, InklingSplitter, Markup, NemoChonkSplitter, NemoControl, ReasoningSplitter, StopMatcher, ToolCall, ToolCallSplitter, ToolPiece};
 
 use crate::request::Shape;
 use crate::{ApiError, Generation};
@@ -114,7 +114,7 @@ impl Reply {
             return deltas;
         }
         if let Some(nemo) = self.nemochonk.as_mut() {
-            let (content, thought) = nemo.feed(text);
+            let (content, thought) = nemo.feed_text(text);
             let mut deltas = Vec::new();
             if !thought.is_empty() {
                 deltas.push(Delta::Reasoning(thought));
@@ -152,6 +152,21 @@ impl Reply {
         let thought = self.reasoning.end();
         if !thought.is_empty() {
             deltas.push(Delta::Reasoning(thought));
+        }
+        deltas
+    }
+
+    fn nemo_control(&mut self, ctrl: NemoControl) -> Vec<Delta> {
+        let held = self.stop.finish();
+        let mut deltas = self.split(&held);
+        if let Some(nemo) = self.nemochonk.as_mut() {
+            let (content, thought) = nemo.control(ctrl);
+            if !thought.is_empty() {
+                deltas.push(Delta::Reasoning(thought));
+            }
+            if !content.is_empty() {
+                deltas.push(Delta::Content(content));
+            }
         }
         deltas
     }
@@ -294,6 +309,22 @@ impl Completion {
                     let deltas = self.reply.end_reasoning();
                     if !deltas.is_empty() {
                         return Ok(Step::Deltas(deltas));
+                    }
+                }
+                Some("nemo_control") => {
+                    let ctrl = match event["kind"].as_str() {
+                        Some("think_open") => Some(NemoControl::ThinkOpen),
+                        Some("think_close") => Some(NemoControl::ThinkClose),
+                        Some("tool_calls") => Some(NemoControl::ToolCalls),
+                        Some("call_id") => Some(NemoControl::CallId),
+                        Some("args") => Some(NemoControl::Args),
+                        _ => None,
+                    };
+                    if let Some(ctrl) = ctrl {
+                        let deltas = self.reply.nemo_control(ctrl);
+                        if !deltas.is_empty() {
+                            return Ok(Step::Deltas(deltas));
+                        }
                     }
                 }
                 Some("progress") => {

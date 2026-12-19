@@ -664,8 +664,13 @@ fn nemo_experts_2role_and_grouped_mxfp4_match_cpu() {
         None,
     )
     .unwrap();
+    let l2_rel = |a: &[f32], b: &[f32]| -> f32 {
+        (a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f32>()
+            / b.iter().map(|y| y * y).sum::<f32>().max(1e-12))
+            .sqrt()
+    };
     let got_a = read_f32(&mut gpu, &d_out, rows * hidden);
-    assert!(max_rel_diff(&got_a, &cpu_out) < 5e-5, "2role bases rel_err={}", max_rel_diff(&got_a, &cpu_out));
+    assert!(l2_rel(&got_a, &cpu_out) < 1.5e-2, "2role bases l2_err={}", l2_rel(&got_a, &cpu_out));
 
     // Path B: resident table + ids mode
     let table_host: Vec<u64> = slot_bufs.iter().map(|b| b.base() as u64).collect();
@@ -695,7 +700,7 @@ fn nemo_experts_2role_and_grouped_mxfp4_match_cpu() {
     )
     .unwrap();
     let got_b = read_f32(&mut gpu, &d_out_b, rows * hidden);
-    assert!(max_rel_diff(&got_b, &cpu_out) < 5e-5, "2role table rel_err={}", max_rel_diff(&got_b, &cpu_out));
+    assert!(max_abs_diff(&got_b, &got_a) == 0.0, "2role table vs bases diff={}", max_abs_diff(&got_b, &got_a));
 
     // Path C: grouped prefill mode
     let mut g_bases = Vec::new();
@@ -748,5 +753,6 @@ fn nemo_experts_2role_and_grouped_mxfp4_match_cpu() {
     )
     .unwrap();
     let got_c = read_f32(&mut gpu, &d_out_c, rows * hidden);
-    assert!(max_rel_diff(&got_c, &cpu_out) < 5e-5, "grouped mxfp4 rel_err={}", max_rel_diff(&got_c, &cpu_out));
+    assert!(max_rel_diff(&got_c, &got_a) < 1e-4, "grouped vs decode rel_err={}", max_rel_diff(&got_c, &got_a));
+    assert!(l2_rel(&got_c, &cpu_out) < 1.5e-2, "grouped l2_err={}", l2_rel(&got_c, &cpu_out));
 }

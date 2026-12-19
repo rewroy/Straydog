@@ -22,9 +22,10 @@ use crate::bundle::{self, OnDemand};
 use crate::rows::{ReadPool, RowTable};
 use crate::verity::{Verifier, BLOCK};
 
-/// A shard's header lies in its first bytes: verified and parsed from at most this many
-/// (32 MiB accommodates large BPE vocabularies and merge tables such as tekken-num3).
-const HEADER_BYTES: u64 = 32 << 20;
+/// A shard's header lies in its first bytes: verified and parsed from 16 MiB first, growing up to
+/// `HEADER_BYTES_MAX` when a shard carries a large BPE vocabulary and merge table (such as tekken-num3).
+const HEADER_BYTES: u64 = 16 << 20;
+const HEADER_BYTES_MAX: u64 = 32 << 20;
 /// Checked level-0 tree blocks kept per shard.
 const TREE_CACHE_BYTES: usize = 32 << 20;
 /// A whole tensor is verified by this many threads when it is large.
@@ -105,12 +106,22 @@ impl Pinned {
             // SAFETY: a read-only mapping; every byte used is verified first and the file is
             // checked unchanged before each generation.
             let map = unsafe { Mmap::map(&file) }.map_err(|exc| exc.to_string())?;
-            let length = asset.bytes.min(HEADER_BYTES) as usize;
+            let mut length = asset.bytes.min(HEADER_BYTES) as usize;
             let mut head = vec![0u8; length.next_multiple_of(BLOCK)];
             head[..length].copy_from_slice(&map[..length]);
             verifier.verify(0, &head).map_err(|exc| format!("Straydog asset {}: {exc}", asset.name))?;
-            let header = straydog_gguf::inspect_header(&head[..length], asset.bytes)
-                .map_err(|exc| format!("Straydog GGUF preflight of {}: {exc}", asset.name))?;
+            let header = match straydog_gguf::inspect_header(&head[..length], asset.bytes) {
+                Ok(header) => header,
+                Err(_) if (length as u64) < asset.bytes.min(HEADER_BYTES_MAX) => {
+                    length = asset.bytes.min(HEADER_BYTES_MAX) as usize;
+                    head.resize(length.next_multiple_of(BLOCK), 0);
+                    head[..length].copy_from_slice(&map[..length]);
+                    verifier.verify(0, &head).map_err(|exc| format!("Straydog asset {}: {exc}", asset.name))?;
+                    straydog_gguf::inspect_header(&head[..length], asset.bytes)
+                        .map_err(|exc| format!("Straydog GGUF preflight of {}: {exc}", asset.name))?
+                }
+                Err(exc) => return Err(format!("Straydog GGUF preflight of {}: {exc}", asset.name)),
+            };
             if let Some(sidecar) = index.checked_sub(count).map(|at| &pins.sidecars[at]) {
                 // a file of its own, of its architecture, made from the model it is beside
                 if header.shard_index != 0 || header.shard_count != 1 || header.architecture != sidecar.architecture {
