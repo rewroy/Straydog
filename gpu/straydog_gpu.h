@@ -1227,6 +1227,10 @@ int sd_op_muse_qk_norm_rope_kv(void* handle, float* q, const float* k, const flo
 int sd_op_muse_post_add_pre_norm(void* handle, const float* sub_out, const float* post_w, float post_eps,
                                  float* x, const float* pre_w, float pre_eps, float* out_normed,
                                  uint64_t rows, uint64_t width);
+int sd_op_muse_post_add_pre_norm_part(void* handle, int channel, const float* sub_part,
+                                      const float* post_w, float post_eps, float* x,
+                                      const float* pre_w, float pre_eps, float* out_normed,
+                                      uint64_t rows, uint64_t width);
 int sd_op_muse_tap_copy(void* handle, const float* x, float* tap,
                         uint64_t rows, uint64_t width, uint64_t t_cnt, uint64_t slot);
 int sd_op_muse_gqa_attention(void* handle, const float* q, const void* k_cache, const void* v_cache,
@@ -1243,6 +1247,9 @@ int sd_op_muse_logit_softcap(void* handle, float* logits, uint64_t count, float 
 int sd_op_muse_dflash_conv(void* handle, const float* x, const float* dyn, const float* base_kernel,
                            uint64_t rows, uint64_t width, uint64_t group_size,
                            int stage, int accumulate, float* out);
+int sd_op_muse_dflash_conv_part(void* handle, int channel, const float* x_part, const float* dyn,
+                                const float* base_kernel, uint64_t rows, uint64_t width,
+                                uint64_t group_size, int stage, int accumulate, float* out);
 int sd_op_muse_dflash_attn(void* handle, const float* q, const float* k_block, const float* v_block,
                            const void* k_ring, const void* v_ring, const uint64_t* params,
                            uint64_t window, uint64_t rows, uint64_t heads, uint64_t kv_heads,

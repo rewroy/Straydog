@@ -379,20 +379,29 @@ int sd_op_linear_send(void* handle, int channel, const void* weights, int kind, 
                       uint64_t steps, float* output) {
     SD_OP_BEGIN
     const LinkTail tail = part_send_tail(value, channel);
-    if (!rows || !cols || cols > (uint64_t(1) << 24) || !steps || steps > uint64_t(gemv_verify_vectors) || rows > tail.capacity / steps)
+    const uint64_t gemv_limit = (value.q8_wide && kind != 1) ? uint64_t(gemv_wide_vectors) : uint64_t(gemv_verify_vectors);
+    if (!rows || !cols || cols > (uint64_t(1) << 24) || !steps || steps > 16 || rows > tail.capacity / steps)
         throw std::runtime_error("invalid Straydog sent linear");
     const size_t row_bytes = matrix_row_bytes(kind, cols);
     op_span(value, weights, checked_product({rows, row_bytes}), "a weight matrix");
     op_span(value, input, checked_floats({steps, cols}), "a linear input");
     op_span(value, output, checked_floats({steps, rows}), "a sum's part");
     const Matrix matrix{static_cast<const uint8_t*>(weights), row_bytes, size_t(rows), size_t(cols), 0, 0, 0, kind};
-    // (several vectors: their GEMV, then the part sent in one copy; each value stored on its own across the bus cost
-    // more than the sum it saves)
-    if (steps != 1 || !gemv_linked_launch(value, matrix, input, output, tail, op_lanes)) {
-        op_linear(value, static_cast<const uint8_t*>(weights), kind, size_t(rows), size_t(cols), 0, input, size_t(cols), size_t(steps),
-                  output, size_t(rows), nullptr, 0);
-        part_send(value, channel, output, size_t(steps), size_t(rows), 0, size_t(rows));
+    if (steps == 1 && gemv_linked_launch(value, matrix, input, output, tail, op_lanes)) {
+        check(hipGetLastError());
+        return 0;
     }
+    if (value.half_gemm && !value.gemm_checks && steps >= dense_q_wmma_min_steps() && steps <= 16 &&
+        launch_dense_q_wmma(value, matrix, input, size_t(cols), size_t(steps), output, size_t(rows), &tail)) {
+        check(hipGetLastError());
+        return 0;
+    }
+    for (size_t done = 0; done < size_t(steps); done += size_t(gemv_limit)) {
+        const size_t chunk = std::min(size_t(gemv_limit), size_t(steps) - done);
+        op_linear(value, static_cast<const uint8_t*>(weights), kind, size_t(rows), size_t(cols), 0,
+                  input + done * size_t(cols), size_t(cols), chunk, output + done * size_t(rows), size_t(rows), nullptr, 0);
+    }
+    part_send(value, channel, output, size_t(steps), size_t(rows), 0, size_t(rows));
     SD_OP_END
 }
 

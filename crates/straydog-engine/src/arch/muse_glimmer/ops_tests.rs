@@ -901,3 +901,150 @@ fn muse_vision_kernels_match_cpu() {
         }
     }
 }
+
+#[test]
+fn muse_dense_q_wmma_all_formats_match_f32() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    let rows = 96usize;
+    let cols = 512usize;
+    let scratch = gpu.buffer(16 << 20).unwrap();
+
+    // Deterministic quantized weight bytes with small finite FP16 scales for Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS.
+    let make_weights = |kind: u32| -> Vec<u8> {
+        let rb = crate::formats::matrix_bytes(kind, 1, cols).unwrap();
+        let mut bytes = vec![0u8; rows * rb];
+        let mut state: u64 = 0x517cc1b727220a95 ^ u64::from(kind) * 0x9e3779b97f4a7c15;
+        let mut next_byte = || -> u8 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u8
+        };
+        let scale_f16: [u16; 4] = [0x2400, 0x2600, 0x2800, 0x2a00]; // 0.015625 .. 0.0390625
+        for r in 0..rows {
+            let row = &mut bytes[r * rb..(r + 1) * rb];
+            for b in row.iter_mut() {
+                *b = next_byte();
+            }
+            match kind {
+                8 => {
+                    for blk in 0..(cols / 32) {
+                        let d = scale_f16[(r + blk) & 3].to_le_bytes();
+                        row[blk * 34] = d[0];
+                        row[blk * 34 + 1] = d[1];
+                    }
+                }
+                12 | 13 => {
+                    let stride = if kind == 12 { 144 } else { 176 };
+                    for blk in 0..(cols / 256) {
+                        let d = scale_f16[(r + blk) & 3].to_le_bytes();
+                        let dm = scale_f16[(r + blk + 1) & 3].to_le_bytes();
+                        let off = blk * stride;
+                        row[off] = d[0];
+                        row[off + 1] = d[1];
+                        row[off + 2] = dm[0];
+                        row[off + 3] = dm[1];
+                    }
+                }
+                14 => {
+                    for blk in 0..(cols / 256) {
+                        let d = scale_f16[(r + blk) & 3].to_le_bytes();
+                        let off = blk * 210 + 208;
+                        row[off] = d[0];
+                        row[off + 1] = d[1];
+                    }
+                }
+                23 => {
+                    for blk in 0..(cols / 256) {
+                        let d = scale_f16[(r + blk) & 3].to_le_bytes();
+                        let off = blk * 136;
+                        row[off] = d[0];
+                        row[off + 1] = d[1];
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        bytes
+    };
+
+    for &kind in &[8u32, 12, 13, 14, 23] {
+        let w_bytes = make_weights(kind);
+        let d_w = gpu.upload_bytes(&w_bytes).unwrap();
+        for &steps in &[9usize, 12, 16] {
+            let x = det_vec(100 + u64::from(kind) * 31 + steps as u64, steps * cols, 0.5);
+            let d_x = upload_f32(&mut gpu, &x);
+            let d_x_h = gpu.buffer((steps * cols * 2) as u64).unwrap();
+            let d_out_wmma = gpu.buffer((steps * rows * 4) as u64).unwrap();
+            let d_out_f16 = gpu.buffer((steps * rows * 4) as u64).unwrap();
+            let d_out_f32 = gpu.buffer((steps * rows * 4) as u64).unwrap();
+
+            gpu.half_rows(d_x.base(), cols as u64, cols as u64, steps as u64, d_x_h.base()).unwrap();
+            gpu.linear_gemm(&d_w, kind, rows as u64, cols as u64, 0, d_x.base(), cols as u64, steps as u64, d_out_wmma.base(), rows as u64, &scratch, true).unwrap();
+            gpu.linear_gemm_half(&d_w, kind, rows as u64, cols as u64, 0, d_x_h.base(), steps as u64, d_out_f16.base(), rows as u64, &scratch).unwrap();
+            gpu.linear_gemm(&d_w, kind, rows as u64, cols as u64, 0, d_x.base(), cols as u64, steps as u64, d_out_f32.base(), rows as u64, &scratch, false).unwrap();
+
+            let got = read_f32(&mut gpu, &d_out_wmma, steps * rows);
+            let exp_f16 = read_f32(&mut gpu, &d_out_f16, steps * rows);
+            let exp_f32 = read_f32(&mut gpu, &d_out_f32, steps * rows);
+            let rms_f32 = (exp_f32.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / exp_f32.len() as f64).sqrt() as f32;
+            let mut max_vs_f16 = 0.0f32;
+            let mut max_vs_f32 = 0.0f32;
+            for ((&a, &b16), &b32) in got.iter().zip(&exp_f16).zip(&exp_f32) {
+                assert!(a.is_finite(), "kind={kind} steps={steps} non-finite {a}");
+                max_vs_f16 = max_vs_f16.max((a - b16).abs());
+                max_vs_f32 = max_vs_f32.max((a - b32).abs());
+            }
+            let rel_f16 = max_vs_f16 / rms_f32.max(1.0);
+            let rel_f32 = max_vs_f32 / rms_f32.max(1.0);
+            assert!(
+                rel_f16 < 1e-4 && rel_f32 < 2e-3,
+                "dense_q_wmma mismatch kind={kind} steps={steps}: max_vs_f16={max_vs_f16} (rel={rel_f16}), max_vs_f32={max_vs_f32} (rel={rel_f32}), rms={rms_f32}"
+            );
+        }
+    }
+}
+
+#[test]
+fn muse_argmax_and_topk_fast_paths_match_cpu() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    let rows = 6usize;
+    let cols = 10_003usize;
+    let offset = 50_000u32;
+    let mut logits = det_vec(901, rows * cols, 8.0);
+    // Inject exact tie in row 0 to verify lowest-token-id tie-breaking.
+    logits[1234] = 99.5;
+    logits[5678] = 99.5;
+    let d_logits = upload_f32(&mut gpu, &logits);
+    let d_scratch = gpu.buffer((rows * 1024 * 8) as u64).unwrap();
+
+    for &k in &[1usize, 16, 20, 64] {
+        let d_vals = gpu.buffer((rows * k * 4) as u64).unwrap();
+        let d_ids = gpu.buffer((rows * k * 4) as u64).unwrap();
+        gpu.muse_topk_rows(
+            d_logits.base(),
+            rows as u64,
+            cols as u64,
+            k as u64,
+            offset,
+            &d_scratch,
+            d_vals.base(),
+            d_ids.base(),
+        )
+        .unwrap();
+        let got_vals = read_f32(&mut gpu, &d_vals, rows * k);
+        let mut got_ids = vec![0u32; rows * k];
+        gpu.read_buffer(&d_ids, 0, &mut got_ids).unwrap();
+        for r in 0..rows {
+            let mut pairs: Vec<(f32, u32)> = logits[r * cols..(r + 1) * cols]
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (v, offset + i as u32))
+                .collect();
+            pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            pairs.truncate(k);
+            for j in 0..k {
+                assert_eq!(got_ids[r * k + j], pairs[j].1, "k={k} row={r} rank={j} id mismatch");
+                assert_eq!(got_vals[r * k + j], pairs[j].0, "k={k} row={r} rank={j} val mismatch");
+            }
+        }
+    }
+}

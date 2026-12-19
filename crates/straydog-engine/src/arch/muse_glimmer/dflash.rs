@@ -340,18 +340,12 @@ impl DFlashDrafter {
             )?;
             let rope_freqs = gpu.upload_bytes(freqs_bytes)?;
 
-            // When the GPU has ample spare VRAM (>= exact F16 size + 2 GiB headroom, e.g. 2xR9700
-            // with ~18 GiB free), pre-expand DFlash2's 5-layer block_size=16 projection matrices to
-            // native F16 once at load time so drafting skips weight expansion on every speculative step.
-            let f16_bytes = (hp.layers
-                * (q_share * hp.head_dim * hp.width * 2 + ffn_share * hp.width * 3)
-                * 2) as u64;
-            let pre_expand_f16 = gpu
-                .memory()
-                .ok()
-                .is_some_and(|(used, budget)| budget.saturating_sub(used) >= f16_bytes + (2u64 << 30));
-            let maybe_f16 = |gpu: &mut Backend, m: Dense| -> Result<Dense> {
-                if pre_expand_f16 { promote_dense_f16(gpu, m) } else { Ok(m) }
+            // Keep quantized weights (Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS) compact in VRAM so direct quantized
+            // WMMA (dense_q_wmma on RDNA4 & CUDA sm_80+) reads 2-3.5x fewer bytes than F16 without
+            // bloating VRAM. Only promote BF16 (kind 30, e.g. conv_proj) -> F16 once at load time
+            // (0 extra bytes of VRAM, eliminating 10x expand_matrix_eights<30> per draft pass).
+            let maybe_bf16_to_f16 = |gpu: &mut Backend, m: Dense| -> Result<Dense> {
+                if m.kind == 30 { promote_dense_f16(gpu, m) } else { Ok(m) }
             };
 
             let mut layers = Vec::with_capacity(hp.layers);
@@ -364,23 +358,20 @@ impl DFlashDrafter {
                 let attn_norm = load_f32(gpu, "attn_norm.weight")?;
                 let attn_conv_base = load_f32(gpu, "attn_conv_base")?;
                 let attn_conv_proj = upload_dense_rows(gpu, &get(&pfx("attn_conv_proj.weight"))?, &pfx("attn_conv_proj.weight"), 0, hp.conv_proj_dim(), false)?;
+                let attn_conv_proj = maybe_bf16_to_f16(gpu, attn_conv_proj)?;
                 let attn_q = upload_dense_rows(gpu, &get(&pfx("attn_q.weight"))?, &pfx("attn_q.weight"), q_first * hp.head_dim, q_share * hp.head_dim, false)?;
-                let attn_q = maybe_f16(gpu, attn_q)?;
                 let attn_k = upload_dense_rows(gpu, &get(&pfx("attn_k.weight"))?, &pfx("attn_k.weight"), kv_first * hp.head_dim, kv_share * hp.head_dim, false)?;
                 let attn_v = upload_dense_rows(gpu, &get(&pfx("attn_v.weight"))?, &pfx("attn_v.weight"), kv_first * hp.head_dim, kv_share * hp.head_dim, false)?;
                 let attn_q_norm = load_f32(gpu, "attn_q_norm.weight")?;
                 let attn_k_norm = load_f32(gpu, "attn_k_norm.weight")?;
                 let attn_output = upload_dense_cols(gpu, &get(&pfx("attn_output.weight"))?, &pfx("attn_output.weight"), q_first * hp.head_dim, q_share * hp.head_dim, false)?;
-                let attn_output = maybe_f16(gpu, attn_output)?;
                 let ffn_norm = load_f32(gpu, "ffn_norm.weight")?;
                 let ffn_conv_base = load_f32(gpu, "ffn_conv_base")?;
                 let ffn_conv_proj = upload_dense_rows(gpu, &get(&pfx("ffn_conv_proj.weight"))?, &pfx("ffn_conv_proj.weight"), 0, hp.conv_proj_dim(), false)?;
+                let ffn_conv_proj = maybe_bf16_to_f16(gpu, ffn_conv_proj)?;
                 let ffn_gate = upload_dense_rows(gpu, &get(&pfx("ffn_gate.weight"))?, &pfx("ffn_gate.weight"), ffn_first, ffn_share, false)?;
-                let ffn_gate = maybe_f16(gpu, ffn_gate)?;
                 let ffn_up = upload_dense_rows(gpu, &get(&pfx("ffn_up.weight"))?, &pfx("ffn_up.weight"), ffn_first, ffn_share, false)?;
-                let ffn_up = maybe_f16(gpu, ffn_up)?;
                 let ffn_down = upload_dense_cols(gpu, &get(&pfx("ffn_down.weight"))?, &pfx("ffn_down.weight"), ffn_first, ffn_share, false)?;
-                let ffn_down = maybe_f16(gpu, ffn_down)?;
 
                 let ring_bytes = (hp.sliding_window * kv_share * hp.head_dim * 2) as u64;
                 let k_ring = gpu.buffer(ring_bytes)?;
@@ -447,7 +438,7 @@ impl DFlashDrafter {
                 params: gpu.buffer(24)?,
                 out_pack: gpu.buffer((pack_words * 4) as u64)?,
                 out_pack_host: vec![0u32; pack_words],
-                topk_scratch: gpu.buffer((bs * 16 * top_k * 8) as u64)?,
+                topk_scratch: gpu.buffer((bs * 32 * top_k * 8) as u64)?,
             });
         }
 
@@ -635,6 +626,7 @@ impl DFlashDrafter {
         &mut self,
         shards: &mut [Shard],
         linked: bool,
+        part_linked: bool,
         target_hp: &Hparams,
         embeddings: &[f32],
         anchor: u32,
@@ -660,11 +652,11 @@ impl DFlashDrafter {
         }
 
         let top_k = self.hp.selector_top_k.max(1);
-        let can_graph = gamma <= MAX_VERIFY_ROWS && (shards.len() == 1 || linked);
+        let can_graph = gamma <= MAX_VERIFY_ROWS && (shards.len() == 1 || linked || part_linked);
         if can_graph {
             let key = 200u64 + gamma as u64;
             if !self.graph_warm[gamma] {
-                self.run_draft_body(shards, linked, block_size, gamma, top_k, half)?;
+                self.run_draft_body(shards, linked, part_linked, block_size, gamma, top_k, half)?;
                 self.graph_warm[gamma] = true;
             } else {
                 let mut gpus: Vec<&mut Backend> = shards.iter_mut().map(|s| &mut s.gpu).collect();
@@ -687,7 +679,7 @@ impl DFlashDrafter {
                         }
                         return Err(err);
                     }
-                    let recorded = self.run_draft_body(shards, linked, block_size, gamma, top_k, half);
+                    let recorded = self.run_draft_body(shards, linked, part_linked, block_size, gamma, top_k, half);
                     let keep = recorded.is_ok();
                     for shard in shards.iter_mut() {
                         shard.gpu.graph_end(key, keep)?;
@@ -700,7 +692,7 @@ impl DFlashDrafter {
                 }
             }
         } else {
-            self.run_draft_body(shards, linked, block_size, gamma, top_k, half)?;
+            self.run_draft_body(shards, linked, part_linked, block_size, gamma, top_k, half)?;
         }
 
         // Read packed [topk_vals, topk_ids, h_proj(shard 0)] via one parallel page-locked DMA per shard!
@@ -765,6 +757,7 @@ impl DFlashDrafter {
         &mut self,
         shards: &mut [Shard],
         linked: bool,
+        part_linked: bool,
         block_size: usize,
         gamma: usize,
         top_k: usize,
@@ -775,6 +768,7 @@ impl DFlashDrafter {
         let scale = 1.0f32 / (self.hp.head_dim as f32).sqrt();
         let multi = shards.len() > 1;
         let link_cap = 16 * self.hp.width;
+        let use_part = multi && part_linked && block_size * self.hp.width <= link_cap;
 
         // Fill rows 1..block_size from VRAM-resident mask_token template inside the captured graph (0.6 us on GPU).
         let mask_bytes = ((block_size - 1) * self.hp.width * 4) as u64;
@@ -825,10 +819,26 @@ impl DFlashDrafter {
                     self.hp.causal,
                     df.attn_out.base(),
                 )?;
-                let dst = if multi { df.sub_part.base() } else { df.sub_out.base() };
-                linear_opt(&mut shard.gpu, &ly.attn_output, df.attn_out.base(), ly.attn_output.cols, block_size as u64, dst, w, &shard.work.scratch, half)?;
+                if use_part && (block_size <= 8 || (half && matches!(ly.attn_output.kind, 8 | 12 | 13 | 14 | 23) && ly.attn_output.cols % 256 == 0)) {
+                    shard.gpu.linear_send(
+                        0,
+                        &ly.attn_output.buffer,
+                        ly.attn_output.kind,
+                        ly.attn_output.rows,
+                        ly.attn_output.cols,
+                        df.attn_out.base(),
+                        block_size as u64,
+                        df.sub_part.base(),
+                    )?;
+                } else {
+                    let dst = if multi { df.sub_part.base() } else { df.sub_out.base() };
+                    linear_opt(&mut shard.gpu, &ly.attn_output, df.attn_out.base(), ly.attn_output.cols, block_size as u64, dst, w, &shard.work.scratch, half)?;
+                    if use_part {
+                        shard.gpu.part_send(0, df.sub_part.base() as P, block_size as u64, w, 0, w)?;
+                    }
+                }
             }
-            if multi {
+            if multi && !use_part {
                 let count = (block_size * self.hp.width) as u64;
                 if linked && count <= link_cap as u64 {
                     for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
@@ -843,17 +853,32 @@ impl DFlashDrafter {
             }
             for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
                 let ly = &df.layers[l];
-                shard.gpu.muse_dflash_conv(
-                    df.sub_out.base(),
-                    df.dyn_w.base(),
-                    ly.attn_conv_base.base(),
-                    block_size as u64,
-                    w,
-                    self.hp.conv_group as u64,
-                    1,
-                    true,
-                    df.h.base(),
-                )?;
+                if use_part {
+                    shard.gpu.muse_dflash_conv_part(
+                        0,
+                        df.sub_part.base(),
+                        df.dyn_w.base(),
+                        ly.attn_conv_base.base(),
+                        block_size as u64,
+                        w,
+                        self.hp.conv_group as u64,
+                        1,
+                        true,
+                        df.h.base(),
+                    )?;
+                } else {
+                    shard.gpu.muse_dflash_conv(
+                        df.sub_out.base(),
+                        df.dyn_w.base(),
+                        ly.attn_conv_base.base(),
+                        block_size as u64,
+                        w,
+                        self.hp.conv_group as u64,
+                        1,
+                        true,
+                        df.h.base(),
+                    )?;
+                }
             }
 
             // FFN block
@@ -878,10 +903,26 @@ impl DFlashDrafter {
                 ];
                 shard.gpu.linears(&ffn_items, block_size as u64, w, 0, &shard.work.scratch)?;
                 shard.gpu.swiglu(df.ffn_gate.base(), df.ffn_up.base(), block_size as u64, df.ffn_share as u64, 0.0, None, df.ffn_hidden.base())?;
-                let dst = if multi { df.sub_part.base() } else { df.sub_out.base() };
-                linear_opt(&mut shard.gpu, &ly.ffn_down, df.ffn_hidden.base(), ly.ffn_down.cols, block_size as u64, dst, w, &shard.work.scratch, half)?;
+                if use_part && (block_size <= 8 || (half && matches!(ly.ffn_down.kind, 8 | 12 | 13 | 14 | 23) && ly.ffn_down.cols % 256 == 0)) {
+                    shard.gpu.linear_send(
+                        0,
+                        &ly.ffn_down.buffer,
+                        ly.ffn_down.kind,
+                        ly.ffn_down.rows,
+                        ly.ffn_down.cols,
+                        df.ffn_hidden.base(),
+                        block_size as u64,
+                        df.sub_part.base(),
+                    )?;
+                } else {
+                    let dst = if multi { df.sub_part.base() } else { df.sub_out.base() };
+                    linear_opt(&mut shard.gpu, &ly.ffn_down, df.ffn_hidden.base(), ly.ffn_down.cols, block_size as u64, dst, w, &shard.work.scratch, half)?;
+                    if use_part {
+                        shard.gpu.part_send(0, df.sub_part.base() as P, block_size as u64, w, 0, w)?;
+                    }
+                }
             }
-            if multi {
+            if multi && !use_part {
                 let count = (block_size * self.hp.width) as u64;
                 if linked && count <= link_cap as u64 {
                     for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
@@ -896,17 +937,32 @@ impl DFlashDrafter {
             }
             for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
                 let ly = &df.layers[l];
-                shard.gpu.muse_dflash_conv(
-                    df.sub_out.base(),
-                    df.dyn_w.base(),
-                    ly.ffn_conv_base.base(),
-                    block_size as u64,
-                    w,
-                    self.hp.conv_group as u64,
-                    1,
-                    true,
-                    df.h.base(),
-                )?;
+                if use_part {
+                    shard.gpu.muse_dflash_conv_part(
+                        0,
+                        df.sub_part.base(),
+                        df.dyn_w.base(),
+                        ly.ffn_conv_base.base(),
+                        block_size as u64,
+                        w,
+                        self.hp.conv_group as u64,
+                        1,
+                        true,
+                        df.h.base(),
+                    )?;
+                } else {
+                    shard.gpu.muse_dflash_conv(
+                        df.sub_out.base(),
+                        df.dyn_w.base(),
+                        ly.ffn_conv_base.base(),
+                        block_size as u64,
+                        w,
+                        self.hp.conv_group as u64,
+                        1,
+                        true,
+                        df.h.base(),
+                    )?;
+                }
             }
         }
 

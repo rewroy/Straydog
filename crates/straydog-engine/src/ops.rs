@@ -1773,6 +1773,39 @@ impl Backend {
         })
     }
 
+    /// PartLink consumer variant of [`muse_dflash_conv`](Self::muse_dflash_conv): waits on peer's
+    /// PartLink inbox and sums `x_part + peer_inbox` directly in registers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_dflash_conv_part(
+        &mut self,
+        channel: u32,
+        x_part: P,
+        dyn_w: P,
+        base_kernel: P,
+        rows: u64,
+        width: u64,
+        group_size: u64,
+        stage: i32,
+        accumulate: bool,
+        out: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_dflash_conv_part(
+                self.handle(),
+                channel as c_int,
+                x_part.cast(),
+                dyn_w.cast(),
+                base_kernel.cast(),
+                rows,
+                width,
+                group_size,
+                stage as c_int,
+                c_int::from(accumulate),
+                out.cast(),
+            )
+        })
+    }
+
     /// Muse-Glimmer DFlash2 sliding-window GQA over FP16 target KV ring + ephemeral noise block.
     #[allow(clippy::too_many_arguments)]
     pub fn muse_dflash_attn(
@@ -1882,6 +1915,42 @@ impl Backend {
             ffi::sd_op_muse_post_add_pre_norm(
                 self.handle(),
                 sub_out.cast(),
+                post_w.pointer.cast_const().cast(),
+                post_eps,
+                x.cast(),
+                pre_w,
+                pre_eps,
+                out_normed,
+                rows,
+                width,
+            )
+        })
+    }
+
+    /// PartLink consumer variant of [`muse_post_add_pre_norm`](Self::muse_post_add_pre_norm):
+    /// waits on peer's PartLink inbox, adds `sub_part + peer` directly in registers, and releases
+    /// peer's inbox slot immediately after reading (zero `sub_out` roundtrip).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_post_add_pre_norm_part(
+        &mut self,
+        channel: u32,
+        sub_part: P,
+        post_w: &Buffer,
+        post_eps: f32,
+        x: M,
+        pre_norm: Option<(&Buffer, f32, M)>,
+        rows: u64,
+        width: u64,
+    ) -> Result<()> {
+        let (pre_w, pre_eps, out_normed) = match pre_norm {
+            Some((w, eps, out)) => (w.pointer.cast_const().cast(), eps, out.cast()),
+            None => (std::ptr::null(), 0.0f32, std::ptr::null_mut()),
+        };
+        check(unsafe {
+            ffi::sd_op_muse_post_add_pre_norm_part(
+                self.handle(),
+                channel as c_int,
+                sub_part.cast(),
                 post_w.pointer.cast_const().cast(),
                 post_eps,
                 x.cast(),

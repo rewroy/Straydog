@@ -290,11 +290,18 @@ inline StagedHalfInput stage_half_gemm_input(Device& d, const float* input, size
     return {half_input, scratch_bytes - input_bytes};
 }
 
+#include "dense_wmma.hpp"
+
 void op_linear(Device& d, const uint8_t* weights, int kind, size_t rows, size_t cols, size_t first,
                const float* input, size_t input_stride, size_t steps, float* output, size_t output_stride,
                float* scratch, size_t scratch_bytes, int precision = -1) {
     const size_t row_bytes = matrix_row_bytes(kind, cols);
     const Matrix matrix{weights + first * row_bytes, row_bytes, rows, cols, 0, 0, 0, kind};
+    const bool use_half = precision < 0 ? d.half_gemm : precision != 0;
+    if (use_half && !d.gemm_checks && steps >= dense_q_wmma_min_steps() && steps <= 16 &&
+        launch_dense_q_wmma(d, matrix, input, input_stride, steps, output, output_stride, nullptr)) {
+        return;
+    }
     const size_t gemv_limit = (d.q8_wide && kind != 1) ? size_t(gemv_wide_vectors) : size_t(gemv_verify_vectors);
     if (steps <= gemv_limit) {
         if (steps == 1) gemv(d, &matrix, 1, input, output, 1, 0, 0, {}, op_lanes);
@@ -304,7 +311,7 @@ void op_linear(Device& d, const uint8_t* weights, int kind, size_t rows, size_t 
     if (!d.blas) throw std::runtime_error("Straydog op: GEMM needs a BLAS handle");
     // -1 retains the device policy; explicit 0/1 selects one op without changing the device
     // or its graph cache. Small-row GEMV above is identical for every policy.
-    if (precision < 0 ? d.half_gemm : precision != 0) {
+    if (use_half) {
         const StagedHalfInput half = stage_half_gemm_input(d, input, input_stride, cols, steps, scratch, scratch_bytes);
         op_linear_half(d, matrix, half.rows, steps, output, output_stride, scratch, half.scratch_bytes);
         return;

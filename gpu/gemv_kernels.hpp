@@ -387,6 +387,11 @@ template<int kind, int V> void launch_gemv_q8_global_kind(unsigned blocks, hipSt
     const size_t min_tile = size_t(max_lanes) * GemvQ8<kind>::elements;
     size_t tile_cols = 1024;
     while (tile_cols < min_tile) tile_cols *= 2;
+    // Widen tile up to 2048 cols when LDS stays <= 24 KiB (halves __syncthreads() barriers on 6656/10240/33280 cols).
+    if (tile_cols < 2048 && first.cols >= 2048) {
+        const size_t wider_lds = size_t(V) * gemv_q8_vector_words(2048, kind) * 4;
+        if (wider_lds <= 24576) tile_cols = 2048;
+    }
     const size_t tile_lds = size_t(V) * gemv_q8_vector_words(tile_cols, kind) * 4;
     if (tile_cols % 256 == 0 && tile_lds <= 24576) {
         gemv_q8_global_tiled<kind, V><<<blocks, 256, tile_lds, stream>>>(list, stage, tile_cols, output);

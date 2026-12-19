@@ -4062,6 +4062,21 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_op_muse_post_add_pre_norm_part(
+        handle: *mut ::std::os::raw::c_void,
+        channel: ::std::os::raw::c_int,
+        sub_part: *const f32,
+        post_w: *const f32,
+        post_eps: f32,
+        x: *mut f32,
+        pre_w: *const f32,
+        pre_eps: f32,
+        out_normed: *mut f32,
+        rows: u64,
+        width: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_op_muse_tap_copy(
         handle: *mut ::std::os::raw::c_void,
         x: *const f32,
@@ -4126,6 +4141,21 @@ unsafe extern "C" {
     pub fn sd_op_muse_dflash_conv(
         handle: *mut ::std::os::raw::c_void,
         x: *const f32,
+        dyn_: *const f32,
+        base_kernel: *const f32,
+        rows: u64,
+        width: u64,
+        group_size: u64,
+        stage: ::std::os::raw::c_int,
+        accumulate: ::std::os::raw::c_int,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_dflash_conv_part(
+        handle: *mut ::std::os::raw::c_void,
+        channel: ::std::os::raw::c_int,
+        x_part: *const f32,
         dyn_: *const f32,
         base_kernel: *const f32,
         rows: u64,

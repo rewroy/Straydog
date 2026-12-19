@@ -252,6 +252,23 @@ pub trait Engines {
     fn verify(&mut self, _tokens: &[u32]) -> Result<Vec<f32>, String> {
         Err("these engines verify no drafts".into())
     }
+    /// Like [`Engines::verify`], writing flat `[tokens.len() * vocab]` logits into a reusable
+    /// buffer `into` to avoid per-pass multi-megabyte allocation and zero-fill.
+    fn verify_into(&mut self, tokens: &[u32], into: &mut Vec<f32>) -> Result<(), String> {
+        *into = self.verify(tokens)?;
+        Ok(())
+    }
+    /// Optional fast-path verify returning sorted raw top-`top_k` `(logit, token_id)` per row
+    /// computed on GPU (avoiding full-vocabulary D2H readback). Returning `Ok(None)` falls back
+    /// to [`Engines::verify_into`]. When `Some` is returned, full logits remain readable via
+    /// [`Engines::last_verify_logits`] if a presence-penalty proof requires fallback.
+    fn verify_top(&mut self, _tokens: &[u32], _top_k: usize) -> Result<Option<Vec<Vec<(f32, u32)>>>, String> {
+        Ok(None)
+    }
+    /// Read the full flat logits retained from the last [`Engines::verify_top`] call.
+    fn last_verify_logits(&mut self) -> Result<Vec<f32>, String> {
+        Err("these engines do not retain last verify logits".into())
+    }
     /// After a verify: keep the first `keep` of its tokens, the state as though only they had been
     /// fed.
     fn rewind(&mut self, _keep: usize) -> Result<(), String> {
@@ -663,6 +680,7 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                       mut constraint: Option<&mut Constraint>) -> Result<Decoded, String> {
     let mut rng = Rng::new(seed);
     let mut row = Vec::new();
+    let mut verify_buf = Vec::new();
     // (the seeds of a drafter's draws come from a generator of their own, so that the choices of this one are those of a
     // drafter that draws nothing)
     let mut draws = Rng::new(seed ^ 0x6472_6177_5eed_d5a2);
@@ -743,23 +761,88 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
             continue;
         }
         let fed: Vec<u32> = std::iter::once(next).chain(drafts.iter().copied()).collect();
-        let mut rows_logits = engines.verify(&fed)?;
-        if rows_logits.len() != fed.len() * vocabulary {
-            return Err("Straydog engines verified the wrong number of logits".into());
-        }
-        (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
-        if engine_draft { done.engine_drafted += drafts.len(); }
-        if let Some(held) = constraint.as_deref() {
-            held.mask_rows(&mut rows_logits, vocabulary, &drafts);
-        }
-        let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
-        let (accepted, token) = sampling::accept_drawn(&drafts, &mut drawn, &rows_logits, vocabulary, sampling, &mut generated, &mut rng);
-        if let Some(error) = drawn.failure {
-            return Err(error);
-        }
-        let token = match constraint.as_deref_mut() {
-            Some(held) => held.settle(&drafts[..accepted], token, &rows_logits[accepted * vocabulary..(accepted + 1) * vocabulary], sampling, &generated, &mut rng)?,
-            None => token,
+        let fast_top_k = if probabilities.is_empty() && constraint.is_none() {
+            if !sampling.needs_logits() {
+                Some(1usize)
+            } else {
+                sampling.target_read_top()
+            }
+        } else {
+            None
+        };
+        let (accepted, token) = if let Some(read_k) = fast_top_k {
+            if let Some(top) = engines.verify_top(&fed, read_k)? {
+                (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
+                if engine_draft { done.engine_drafted += drafts.len(); }
+                let resolved = if !sampling.needs_logits() {
+                    if top.len() == fed.len()
+                        && top.iter().all(|r| !r.is_empty() && r[0].0.is_finite() && (r[0].1 as usize) < vocabulary)
+                    {
+                        let mut acc = drafts.len();
+                        let mut tok = top[drafts.len()][0].1;
+                        for (index, draft) in drafts.iter().enumerate() {
+                            if *draft != top[index][0].1 {
+                                acc = index;
+                                tok = top[index][0].1;
+                                break;
+                            }
+                            generated.insert(*draft);
+                        }
+                        Some((acc, tok))
+                    } else {
+                        None
+                    }
+                } else {
+                    sampling::try_accept_top(&drafts, &top, vocabulary, sampling, &mut generated, &mut rng)
+                };
+                if let Some(pair) = resolved {
+                    pair
+                } else {
+                    let rows_logits = engines.last_verify_logits()?;
+                    if rows_logits.len() != fed.len() * vocabulary {
+                        return Err("Straydog engines verified the wrong number of logits".into());
+                    }
+                    let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
+                    let pair = sampling::accept_drawn(&drafts, &mut drawn, &rows_logits, vocabulary, sampling, &mut generated, &mut rng);
+                    if let Some(error) = drawn.failure {
+                        return Err(error);
+                    }
+                    pair
+                }
+            } else {
+                engines.verify_into(&fed, &mut verify_buf)?;
+                if verify_buf.len() != fed.len() * vocabulary {
+                    return Err("Straydog engines verified the wrong number of logits".into());
+                }
+                (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
+                if engine_draft { done.engine_drafted += drafts.len(); }
+                let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
+                let pair = sampling::accept_drawn(&drafts, &mut drawn, &verify_buf, vocabulary, sampling, &mut generated, &mut rng);
+                if let Some(error) = drawn.failure {
+                    return Err(error);
+                }
+                pair
+            }
+        } else {
+            engines.verify_into(&fed, &mut verify_buf)?;
+            if verify_buf.len() != fed.len() * vocabulary {
+                return Err("Straydog engines verified the wrong number of logits".into());
+            }
+            (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
+            if engine_draft { done.engine_drafted += drafts.len(); }
+            if let Some(held) = constraint.as_deref() {
+                held.mask_rows(&mut verify_buf, vocabulary, &drafts);
+            }
+            let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
+            let (accepted, token) = sampling::accept_drawn(&drafts, &mut drawn, &verify_buf, vocabulary, sampling, &mut generated, &mut rng);
+            if let Some(error) = drawn.failure {
+                return Err(error);
+            }
+            let token = match constraint.as_deref_mut() {
+                Some(held) => held.settle(&drafts[..accepted], token, &verify_buf[accepted * vocabulary..(accepted + 1) * vocabulary], sampling, &generated, &mut rng)?,
+                None => token,
+            };
+            (accepted, token)
         };
         if !engine_draft { policy.record(drafts.len(), accepted); }
         // The accepted drafts go out in order: an end token among them ends the reply unsent, the

@@ -117,6 +117,8 @@ pub(super) struct Work {
     positions: Buffer,     // [batch] i32
     pub(super) head_in: Buffer,       // [MAX_VERIFY_ROWS, width]
     pub(super) logits: Buffer,        // [MAX_VERIFY_ROWS, vocab_rows]
+    topk_scratch: Buffer,             // [MAX_VERIFY_ROWS, 1024] * 8 bytes (argmax/top-k stage1)
+    topk_out: Buffer,                 // [MAX_VERIFY_ROWS, 64 * 2] u32 packed [vals, ids]
     pub(super) scratch: Buffer,
 }
 
@@ -136,6 +138,7 @@ pub(super) struct Shard {
     ffn_stage: Option<[Buffer; 2]>,
     pub(super) work: Work,
     logits_host: Vec<f32>,
+    topk_host: Vec<u32>,
 }
 
 /// Whole-sequence state snapshot of one Muse-Glimmer [`Engine`].
@@ -234,6 +237,7 @@ pub struct Engine<'a, T: Tensors> {
     tensors: &'a T,
     shards: Vec<Shard>,
     linked: bool,
+    part_linked: bool,
     graph_warm: bool,
     verify_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
     position: usize,
@@ -726,6 +730,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 positions: floats(&mut gpu, b)?,
                 head_in: floats(&mut gpu, MAX_VERIFY_ROWS * w)?,
                 logits: floats(&mut gpu, MAX_VERIFY_ROWS * vocab_rows)?,
+                topk_scratch: gpu.buffer((MAX_VERIFY_ROWS * 1024 * 8) as u64)?,
+                topk_out: gpu.buffer((MAX_VERIFY_ROWS * 64 * 2 * 4) as u64)?,
                 scratch: gpu.buffer(settings.scratch_bytes)?,
             };
 
@@ -745,12 +751,18 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 ffn_stage,
                 work,
                 logits_host: vec![0.0f32; MAX_VERIFY_ROWS * vocab_rows],
+                topk_host: vec![0u32; MAX_VERIFY_ROWS * 64 * 2],
             });
         }
         progress("weights", hp.layers as u64, hp.layers as u64);
 
         let linked = if let [first, second] = &mut shards[..] {
             Backend::link_sums(&mut first.gpu, &mut second.gpu, (16 * hp.width) as u64).is_ok()
+        } else {
+            false
+        };
+        let part_linked = if let [first, second] = &mut shards[..] {
+            Backend::link_parts(&mut first.gpu, &mut second.gpu, (16 * hp.width) as u64).is_ok()
         } else {
             false
         };
@@ -761,6 +773,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             tensors,
             shards,
             linked,
+            part_linked,
             graph_warm: false,
             verify_graph_warm: [false; MAX_VERIFY_ROWS + 1],
             position: 0,
@@ -852,10 +865,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let t0 = Instant::now();
         let half = self.settings.half_gemm;
         let linked = self.linked;
+        let part_linked = self.part_linked;
         let pos = self.position;
         let df = self.dflash.as_mut().unwrap();
         df.flush_pending(&mut self.shards, half)?;
-        let drafted = df.draft(&mut self.shards, linked, &self.hp, &anchor_emb, anchor, block_size, emit_drafts, pos, half)?;
+        let drafted = df.draft(&mut self.shards, linked, part_linked, &self.hp, &anchor_emb, anchor, block_size, emit_drafts, pos, half)?;
         self.draft_calls += 1;
         self.draft_seconds += t0.elapsed().as_secs_f64();
         Ok(drafted)
@@ -937,15 +951,90 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
     /// Forward pass returning logits for the last token of `tokens`.
     pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        self.forward_rows_flat(tokens, false)
+        let mut out = Vec::new();
+        self.forward_rows_into(tokens, false, &mut out)?;
+        Ok(out)
     }
 
     /// Speculative verify forward pass (`1..=MAX_VERIFY_ROWS`) returning flat `[tokens.len() * vocab]` logits.
     pub fn forward_verify_flat(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let mut out = Vec::new();
+        self.forward_verify_into(tokens, &mut out)?;
+        Ok(out)
+    }
+
+    /// Speculative verify forward pass (`1..=MAX_VERIFY_ROWS`) writing flat `[tokens.len() * vocab]`
+    /// logits into a reusable buffer `into` (avoiding per-pass 4.85 MB zero-init allocation).
+    pub fn forward_verify_into(&mut self, tokens: &[u32], into: &mut Vec<f32>) -> Result<()> {
         if tokens.is_empty() || tokens.len() > MAX_VERIFY_ROWS {
             return Err(format!("Muse-Glimmer verify expects 1..={MAX_VERIFY_ROWS} tokens, got {}", tokens.len()));
         }
-        self.forward_rows_flat(tokens, true)
+        self.forward_rows_into(tokens, true, into)
+    }
+
+    /// Fast speculative verify returning exact raw top-`top_k` `(logit, token_id)` per row
+    /// computed on GPU (reading 48..3,072 bytes instead of 4.85 MB). Full logits remain in VRAM
+    /// for [`read_last_logits`](Self::read_last_logits) if a presence-penalty proof needs fallback.
+    pub fn forward_verify_top(&mut self, tokens: &[u32], top_k: usize) -> Result<Vec<Vec<(f32, u32)>>> {
+        let n = tokens.len();
+        if n == 0 || n > MAX_VERIFY_ROWS {
+            return Err(format!("Muse-Glimmer verify expects 1..={MAX_VERIFY_ROWS} tokens, got {n}"));
+        }
+        if top_k == 0 || top_k > 64 {
+            return Err(format!("Muse-Glimmer verify_top expects 1..=64, got {top_k}"));
+        }
+        self.forward_rows_run(tokens, true)?;
+
+        let vals_words = n * top_k;
+        let pack_words = vals_words * 2;
+        for shard in &mut self.shards {
+            let k_shard = top_k.min(shard.vocab_rows);
+            shard.gpu.muse_topk_rows(
+                shard.work.logits.base(),
+                n as u64,
+                shard.vocab_rows as u64,
+                k_shard as u64,
+                shard.vocab_first as u32,
+                &shard.work.topk_scratch,
+                shard.work.topk_out.base(),
+                shard.work.topk_out.at(n * k_shard),
+            )?;
+            shard.gpu.read_start(&shard.work.topk_out, 0, (n * k_shard * 2 * 4) as u64)?;
+        }
+
+        let mut rows: Vec<Vec<(f32, u32)>> = vec![Vec::with_capacity(top_k * self.shards.len()); n];
+        for shard in &mut self.shards {
+            let k_shard = top_k.min(shard.vocab_rows);
+            let words = n * k_shard * 2;
+            let pack = &mut shard.topk_host[..words];
+            shard.gpu.read_finish(pack)?;
+            let ids_off = n * k_shard;
+            for r in 0..n {
+                for j in 0..k_shard {
+                    let id = pack[ids_off + r * k_shard + j];
+                    if id != u32::MAX {
+                        rows[r].push((f32::from_bits(pack[r * k_shard + j]), id));
+                    }
+                }
+            }
+        }
+        let _ = pack_words;
+        for row in &mut rows {
+            row.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            row.truncate(top_k);
+        }
+        Ok(rows)
+    }
+
+    /// Read the full `[last_verify_len * vocab]` logits retained in VRAM from the last verify pass.
+    pub fn read_last_logits(&mut self) -> Result<Vec<f32>> {
+        let out_rows = self.last_verify_len;
+        if out_rows == 0 {
+            return Err("no Muse-Glimmer verify logits available".into());
+        }
+        let mut results = Vec::new();
+        self.read_logits_into(out_rows, &mut results)?;
+        Ok(results)
     }
 
     /// Speculative verify forward pass (`1..=MAX_VERIFY_ROWS`) returning logits for EVERY row.
@@ -955,7 +1044,12 @@ impl<'a, T: Tensors> Engine<'a, T> {
         Ok(flat.chunks_exact(vocab).map(|row| row.to_vec()).collect())
     }
 
-    fn forward_rows_flat(&mut self, tokens: &[u32], all_logits: bool) -> Result<Vec<f32>> {
+    fn forward_rows_into(&mut self, tokens: &[u32], all_logits: bool, into: &mut Vec<f32>) -> Result<()> {
+        let out_rows = self.forward_rows_run(tokens, all_logits)?;
+        self.read_logits_into(out_rows, into)
+    }
+
+    fn forward_rows_run(&mut self, tokens: &[u32], all_logits: bool) -> Result<usize> {
         let n = tokens.len();
         if n == 0 {
             return Err("Muse-Glimmer forward called with 0 tokens".into());
@@ -988,12 +1082,12 @@ impl<'a, T: Tensors> Engine<'a, T> {
             && !all_logits
             && self.dflash.is_none()
             && self.settings.host_ffn_layers == 0
-            && (self.shards.len() == 1 || self.linked);
+            && (self.shards.len() == 1 || self.linked || self.part_linked);
         let can_graph_verify = all_logits
             && n >= 1
             && n <= MAX_VERIFY_ROWS
             && self.settings.host_ffn_layers == 0
-            && (self.shards.len() == 1 || self.linked);
+            && (self.shards.len() == 1 || self.linked || self.part_linked);
 
         if can_graph_decode || can_graph_verify {
             let (key, warm) = if can_graph_decode {
@@ -1059,9 +1153,15 @@ impl<'a, T: Tensors> Engine<'a, T> {
             }
         }
 
-        let out_rows = if all_logits { n } else { 1 };
+        Ok(if all_logits { n } else { 1 })
+    }
+
+    fn read_logits_into(&mut self, out_rows: usize, results: &mut Vec<f32>) -> Result<()> {
         let vocab = self.hp.vocabulary;
-        let mut results = vec![0.0f32; out_rows * vocab];
+        let total = out_rows * vocab;
+        if results.len() != total {
+            results.resize(total, 0.0f32);
+        }
         const MAX_ASYNC_READBACK: u64 = 8 << 20;
         let can_async = self
             .shards
@@ -1094,7 +1194,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 }
             }
         }
-        Ok(results)
+        Ok(())
     }
 
     fn run_body(&mut self, pos0: usize, n: usize, all_logits: bool) -> Result<()> {
@@ -1105,6 +1205,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let multi = self.shards.len() > 1;
         let linked = self.linked;
         let link_cap = MAX_VERIFY_ROWS * self.hp.width;
+        let use_part = multi && self.part_linked && n <= MAX_VERIFY_ROWS && n * self.hp.width <= link_cap;
 
         // 0. Unweighted embedding RMSNorm (`eps = rms_eps`) + layer 0 pre-attn RMSNorm.
         for shard in &mut self.shards {
@@ -1253,39 +1354,71 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     )?;
                 }
 
-                let fused_o_sum = n == 1 && multi && linked && self.hp.width <= 8192;
-                if fused_o_sum {
-                    shard.gpu.linear_link_sum_set(
-                        &lw.attn_output.buffer,
-                        lw.attn_output.kind,
-                        lw.attn_output.rows,
-                        lw.attn_output.cols,
-                        shard.work.attn_out.base(),
-                        shard.work.sub_part.base(),
-                        shard.work.sub_out.base(),
-                    )?;
+                if use_part {
+                    let fused_send = n <= 8 || (half && matches!(lw.attn_output.kind, 8 | 12 | 13 | 14 | 23) && lw.attn_output.cols % 256 == 0);
+                    if fused_send {
+                        shard.gpu.linear_send(
+                            0,
+                            &lw.attn_output.buffer,
+                            lw.attn_output.kind,
+                            lw.attn_output.rows,
+                            lw.attn_output.cols,
+                            shard.work.attn_out.base(),
+                            n as u64,
+                            shard.work.sub_part.base(),
+                        )?;
+                    } else {
+                        linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.attn_out.base(), lw.attn_output.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
+                        shard.gpu.part_send(0, shard.work.sub_part.base() as P, n as u64, w, 0, w)?;
+                    }
                 } else {
-                    let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
-                    linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.attn_out.base(), lw.attn_output.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                    let fused_o_sum = n == 1 && multi && linked && self.hp.width <= 8192;
+                    if fused_o_sum {
+                        shard.gpu.linear_link_sum_set(
+                            &lw.attn_output.buffer,
+                            lw.attn_output.kind,
+                            lw.attn_output.rows,
+                            lw.attn_output.cols,
+                            shard.work.attn_out.base(),
+                            shard.work.sub_part.base(),
+                            shard.work.sub_out.base(),
+                        )?;
+                    } else {
+                        let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
+                        linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.attn_out.base(), lw.attn_output.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                    }
                 }
             }
 
-            if multi && !(n == 1 && linked && self.hp.width <= 8192) {
+            if multi && !use_part && !(n == 1 && linked && self.hp.width <= 8192) {
                 sum_shards(&mut self.shards, linked, link_cap, n, self.hp.width, half, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
             }
 
             // 1b. Fused Post-attn RMSNorm (`1e-8`) + residual add + Pre-FFN RMSNorm (`1e-5`) -> SwiGLU FFN.
             for shard in &mut self.shards {
                 let lw = &shard.layers[l];
-                shard.gpu.muse_post_add_pre_norm(
-                    shard.work.sub_out.base(),
-                    &lw.post_attn_norm,
-                    self.hp.post_norm_eps,
-                    shard.work.x.base(),
-                    Some((&lw.ffn_norm, self.hp.rms_eps, shard.work.normed.base())),
-                    n as u64,
-                    w,
-                )?;
+                if use_part {
+                    shard.gpu.muse_post_add_pre_norm_part(
+                        0,
+                        shard.work.sub_part.base(),
+                        &lw.post_attn_norm,
+                        self.hp.post_norm_eps,
+                        shard.work.x.base(),
+                        Some((&lw.ffn_norm, self.hp.rms_eps, shard.work.normed.base())),
+                        n as u64,
+                        w,
+                    )?;
+                } else {
+                    shard.gpu.muse_post_add_pre_norm(
+                        shard.work.sub_out.base(),
+                        &lw.post_attn_norm,
+                        self.hp.post_norm_eps,
+                        shard.work.x.base(),
+                        Some((&lw.ffn_norm, self.hp.rms_eps, shard.work.normed.base())),
+                        n as u64,
+                        w,
+                    )?;
+                }
                 let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
                 match &shard.layers[l].ffn {
                     LayerFfn::Resident { gate, up, down } => {
@@ -1303,7 +1436,24 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             None,
                             shard.work.ffn_hidden.base(),
                         )?;
-                        if n == 1 && multi && linked && self.hp.width <= 8192 {
+                        if use_part {
+                            let fused_send = n <= 8 || (half && matches!(down.kind, 8 | 12 | 13 | 14 | 23) && down.cols % 256 == 0);
+                            if fused_send {
+                                shard.gpu.linear_send(
+                                    0,
+                                    &down.buffer,
+                                    down.kind,
+                                    down.rows,
+                                    down.cols,
+                                    shard.work.ffn_hidden.base(),
+                                    n as u64,
+                                    shard.work.sub_part.base(),
+                                )?;
+                            } else {
+                                linear_opt(&mut shard.gpu, down, shard.work.ffn_hidden.base(), down.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
+                                shard.gpu.part_send(0, shard.work.sub_part.base() as P, n as u64, w, 0, w)?;
+                            }
+                        } else if n == 1 && multi && linked && self.hp.width <= 8192 {
                             shard.gpu.linear_link_sum_set(
                                 &down.buffer,
                                 down.kind,
@@ -1362,7 +1512,24 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             None,
                             shard.work.ffn_hidden.base(),
                         )?;
-                        if n == 1 && multi && linked && self.hp.width <= 8192 {
+                        if use_part {
+                            let fused_send = n <= 8 || (half && matches!(down.kind, 8 | 12 | 13 | 14 | 23) && down.cols % 256 == 0);
+                            if fused_send {
+                                shard.gpu.linear_send(
+                                    0,
+                                    &down.buffer,
+                                    down.kind,
+                                    down.rows,
+                                    down.cols,
+                                    shard.work.ffn_hidden.base(),
+                                    n as u64,
+                                    shard.work.sub_part.base(),
+                                )?;
+                            } else {
+                                linear_opt(&mut shard.gpu, &down, shard.work.ffn_hidden.base(), down.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
+                                shard.gpu.part_send(0, shard.work.sub_part.base() as P, n as u64, w, 0, w)?;
+                            }
+                        } else if n == 1 && multi && linked && self.hp.width <= 8192 {
                             shard.gpu.linear_link_sum_set(
                                 &down.buffer,
                                 down.kind,
@@ -1380,7 +1547,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 }
             }
 
-            if multi && !(n == 1 && linked && self.hp.width <= 8192) {
+            if multi && !use_part && !(n == 1 && linked && self.hp.width <= 8192) {
                 sum_shards(&mut self.shards, linked, link_cap, n, self.hp.width, half, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
             }
 
@@ -1389,15 +1556,28 @@ impl<'a, T: Tensors> Engine<'a, T> {
             for shard in &mut self.shards {
                 let post_w = &shard.layers[l].post_ffw_norm;
                 let pre = has_next.then(|| (&shard.layers[l + 1].attn_norm, self.hp.rms_eps, shard.work.normed.base()));
-                shard.gpu.muse_post_add_pre_norm(
-                    shard.work.sub_out.base(),
-                    post_w,
-                    self.hp.post_norm_eps,
-                    shard.work.x.base(),
-                    pre,
-                    n as u64,
-                    w,
-                )?;
+                if use_part {
+                    shard.gpu.muse_post_add_pre_norm_part(
+                        0,
+                        shard.work.sub_part.base(),
+                        post_w,
+                        self.hp.post_norm_eps,
+                        shard.work.x.base(),
+                        pre,
+                        n as u64,
+                        w,
+                    )?;
+                } else {
+                    shard.gpu.muse_post_add_pre_norm(
+                        shard.work.sub_out.base(),
+                        post_w,
+                        self.hp.post_norm_eps,
+                        shard.work.x.base(),
+                        pre,
+                        n as u64,
+                        w,
+                    )?;
+                }
             }
         }
 

@@ -110,6 +110,21 @@ impl served::Engines for Engines {
         self.engine.forward_verify_flat(tokens)
     }
 
+    fn verify_into(&mut self, tokens: &[u32], into: &mut Vec<f32>) -> Result<(), String> {
+        self.engine.forward_verify_into(tokens, into)
+    }
+
+    fn verify_top(&mut self, tokens: &[u32], top_k: usize) -> Result<Option<Vec<Vec<(f32, u32)>>>, String> {
+        if top_k == 0 || top_k > 64 {
+            return Ok(None);
+        }
+        self.engine.forward_verify_top(tokens, top_k).map(Some)
+    }
+
+    fn last_verify_logits(&mut self) -> Result<Vec<f32>, String> {
+        self.engine.read_last_logits()
+    }
+
     fn rewind(&mut self, keep: usize) -> Result<(), String> {
         self.engine.rewind_verify(keep)
     }
