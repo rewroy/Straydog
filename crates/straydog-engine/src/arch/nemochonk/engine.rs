@@ -64,90 +64,40 @@ struct Dense {
     cols: u64,
 }
 
-/// Optional host-pinned (device-mapped) or VRAM-resident KV buffer for one MQA layer.
-struct KvStorage {
-    /// Device-accessible pointer (VRAM buffer or mapped pinned host allocation).
-    ptr: *mut c_void,
-    bytes: u64,
-    /// Present when resident in VRAM; `None` when backed by `host_alloc`.
-    vram: Option<Buffer>,
-    /// Tiny 4-byte device buffer used to synchronize the device stream before host access.
-    sync_buf: Option<Buffer>,
-    /// Device ordinal that owns the pinned host allocation when `vram.is_none()`.
-    host_ordinal: Option<usize>,
-}
-
-unsafe impl Send for KvStorage {}
+/// Mapped pinned host (`sd_host_state`) or VRAM-resident KV buffer for one MQA layer.
+struct KvStorage(Buffer);
 
 impl KvStorage {
-    fn alloc(gpu: &mut Backend, ordinal: usize, bytes: u64, host: bool) -> Result<Self> {
-        if host {
-            let ptr = crate::gpu::host_alloc(ordinal, bytes)?;
-            // Zero-initialize host memory cleanly.
-            unsafe { std::ptr::write_bytes(ptr, 0, bytes as usize) };
-            let sync_buf = gpu.buffer(4)?;
-            Ok(KvStorage { ptr: ptr.cast::<c_void>(), bytes, vram: None, sync_buf: Some(sync_buf), host_ordinal: Some(ordinal) })
+    fn alloc(gpu: &mut Backend, _ordinal: usize, bytes: u64, host: bool) -> Result<Self> {
+        let buf = if host {
+            gpu.host_buffer(bytes)?
         } else {
-            let buf = gpu.buffer(bytes)?;
-            Ok(KvStorage { ptr: buf.base(), bytes, vram: Some(buf), sync_buf: None, host_ordinal: None })
-        }
+            gpu.buffer(bytes)?
+        };
+        Ok(KvStorage(buf))
     }
 
     fn base(&self) -> *mut c_void {
-        self.ptr
-    }
-
-    fn sync_host(&self, gpu: &mut Backend) -> Result<()> {
-        if let Some(sb) = &self.sync_buf {
-            let mut b = [0u8; 4];
-            gpu.read_buffer(sb, 0, &mut b)?;
-        }
-        Ok(())
+        self.0.base()
     }
 
     fn zero(&self, gpu: &mut Backend) -> Result<()> {
-        if let Some(buf) = &self.vram {
-            gpu.zero(buf)
-        } else {
-            self.sync_host(gpu)?;
-            unsafe { std::ptr::write_bytes(self.ptr.cast::<u8>(), 0, self.bytes as usize) };
-            Ok(())
-        }
+        gpu.zero(&self.0)
     }
 
     fn read_prefix(&self, gpu: &mut Backend, bytes: usize) -> Result<Vec<u8>> {
         let mut out = vec![0u8; bytes];
-        if bytes == 0 {
-            return Ok(out);
-        }
-        if let Some(buf) = &self.vram {
-            gpu.read_buffer(buf, 0, &mut out)?;
-        } else {
-            self.sync_host(gpu)?;
-            unsafe { std::ptr::copy_nonoverlapping(self.ptr.cast::<u8>(), out.as_mut_ptr(), bytes) };
+        if bytes > 0 {
+            gpu.read_buffer(&self.0, 0, &mut out)?;
         }
         Ok(out)
     }
 
     fn write_prefix(&self, gpu: &mut Backend, data: &[u8]) -> Result<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        if let Some(buf) = &self.vram {
-            gpu.write_buffer(buf, 0, data)?;
-        } else {
-            self.sync_host(gpu)?;
-            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.cast::<u8>(), data.len()) };
+        if !data.is_empty() {
+            gpu.write_buffer(&self.0, 0, data)?;
         }
         Ok(())
-    }
-}
-
-impl Drop for KvStorage {
-    fn drop(&mut self) {
-        if let Some(ordinal) = self.host_ordinal {
-            unsafe { crate::gpu::host_free(ordinal, self.ptr.cast::<u8>()) };
-        }
     }
 }
 
@@ -699,10 +649,12 @@ pub fn fixed_vram_bytes(
     }
 
     let gdp_states = gdp_count * (h_share * 128 * 64 * 4 + 3 * ch_share * 4);
+    // Indexer keys stay in VRAM (only 256 MiB/layer even at 1M ctx) so `index_select` validates
+    // inside device allocations and scans at full VRAM bandwidth; K/V spills to mapped host memory.
     let kv_bytes = if kv_in_vram {
         mqa_count * settings.context as u64 * (2 * hp.head_dim as u64 + hp.index_dim as u64) * 2
     } else {
-        0
+        mqa_count * settings.context as u64 * hp.index_dim as u64 * 2
     };
     let idx_rows = idx_score_rows_for(settings.context, settings.batch) as u64;
     let work = b * (3 * w + 6 * w + ch_share + h_share * 128 + q_share * 512 + 4096 / p + 768 * 4 + hp.experts as u64) * 4
@@ -940,7 +892,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         let ik_bytes = (settings.context * hp.index_dim * 2) as u64;
                         let k_cache = KvStorage::alloc(&mut gpu, ordinal, kv_bytes, settings.host_kv)?;
                         let v_cache = KvStorage::alloc(&mut gpu, ordinal, kv_bytes, settings.host_kv)?;
-                        let idx_k_cache = KvStorage::alloc(&mut gpu, ordinal, ik_bytes, settings.host_kv)?;
+                        // Keep indexer keys in VRAM so `index_select` validates inside device
+                        // allocations and scans at full VRAM bandwidth even in host-KV mode.
+                        let idx_k_cache = KvStorage::alloc(&mut gpu, ordinal, ik_bytes, false)?;
                         mqa_map.insert(l, MqaState { k_cache, v_cache, idx_k_cache });
                         (q, k, v, out, None, None, None, None, None, None, None,
                          Some(qn), Some(qnb), Some(kn), Some(knb), Some(iqb), Some(ik), Some(ip))

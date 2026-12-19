@@ -215,6 +215,17 @@ impl Backend {
         Ok(Buffer { pointer, bytes })
     }
 
+    /// Zeroed mapped page-locked host memory (`sd_host_state`), registered in this device's
+    /// allocations and freed when the backend drops.
+    pub fn host_buffer(&mut self, bytes: u64) -> Result<Buffer> {
+        // SAFETY: a live handle; the library returns null on error and sets last_error.
+        let pointer = unsafe { ffi::sd_host_state(self.handle(), bytes) };
+        if pointer.is_null() {
+            return Err(straydog_gpu::last_error().to_string());
+        }
+        Ok(Buffer { pointer, bytes })
+    }
+
     /// A device copy of `data` (weights).
     #[track_caller]
     pub fn upload_bytes(&mut self, data: &[u8]) -> Result<Buffer> {

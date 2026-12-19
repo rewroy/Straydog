@@ -575,6 +575,66 @@ fn nemo_mqa_dense_and_sparse_match_cpu() {
         }
     }
     assert!(max_abs_diff(&got_o2, &ref_o2) < 3e-3, "sparse MQA err={}", max_abs_diff(&got_o2, &ref_o2));
+
+    // Test 3: Mapped pinned host K/V cache (`sd_host_state`) + VRAM indexer keys (the 1M-context host-KV path).
+    let kv_bytes = (seq * dim * 2) as u64;
+    let h_k_cache = gpu.host_buffer(kv_bytes).expect("host_buffer K");
+    let h_v_cache = gpu.host_buffer(kv_bytes).expect("host_buffer V");
+    let d_ik_vram = gpu.buffer((seq * idx_dim * 2) as u64).unwrap();
+    gpu.nemo_kv_append(
+        d_all_k.base(),
+        d_all_v.base(),
+        Some(d_all_ik.base()),
+        d_all_pos.base(),
+        seq as u64,
+        dim as u64,
+        idx_dim as u64,
+        h_k_cache.base(),
+        h_v_cache.base(),
+        Some(d_ik_vram.base()),
+        seq as u64,
+    )
+    .unwrap();
+    let tagged_ik_vram = (d_ik_vram.base() as usize | 1) as *const c_void;
+    gpu.index_select(
+        d_iq.base(),
+        tagged_ik_vram,
+        d_iw.base(),
+        d_vis.base(),
+        1,
+        seq as u64,
+        idx_heads as u64,
+        idx_dim as u64,
+        idx_scale,
+        (0, &d_dummy, &d_dummy),
+        d_scores.base(),
+        top_k as u64,
+        d_sel.base(),
+        None,
+    )
+    .unwrap();
+    let d_o3 = gpu.buffer((heads * dim * 4) as u64).unwrap();
+    gpu.nemo_mqa_attention(
+        d_q1.base(),
+        h_k_cache.base(),
+        h_v_cache.base(),
+        seq as u64,
+        d_p2.base(),
+        Some((d_sel.base(), top_k as u64)),
+        1,
+        heads as u64,
+        dim as u64,
+        scale,
+        Some(&d_scratch),
+        d_o3.base(),
+    )
+    .unwrap();
+    let got_o3 = read_f32(&mut gpu, &d_o3, heads * dim);
+    assert!(
+        max_abs_diff(&got_o3, &got_o2) < 1e-6,
+        "host-KV sparse MQA mismatch vs VRAM: {}",
+        max_abs_diff(&got_o3, &got_o2)
+    );
 }
 
 #[test]
