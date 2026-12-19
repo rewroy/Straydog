@@ -1225,6 +1225,170 @@ fn proven_top_p_row(row: &[(f32, u32)], total: f64, vocabulary: usize, sampling:
     ))
 }
 
+/// Sample one draft token from a drafter's small candidate list `(logit, token_id)` under `sampling`,
+/// returning `(drawn_token, normalized_sparse_distribution)` for exact Leviathan speculative sampling
+/// (`try_accept_top_sparse` / `try_accept_top_p_sparse` / `accept_sparse`).
+pub fn draw_sparse_proposal(row: &[(f32, u32)], sampling: &Sampling, rng: &mut Rng) -> Option<(u32, Vec<(u32, f64)>)> {
+    if row.is_empty() {
+        return None;
+    }
+    let proposal = cut(row.iter().map(|&(logit, token)| (f64::from(logit), token)).collect(), sampling);
+    let token = proposal.draw(rng);
+    let pairs = match proposal {
+        Distribution::Sparse(pairs) => {
+            let total: f64 = pairs.iter().map(|&(_, w)| w).sum();
+            if total.is_finite() && total > 0.0 {
+                pairs.into_iter().map(|(t, w)| (t, w / total)).collect()
+            } else {
+                vec![(token, 1.0)]
+            }
+        }
+        _ => vec![(token, 1.0)],
+    };
+    Some((token, pairs))
+}
+
+/// One exact Leviathan speculative sampling step against a sparse proposal distribution `q_pairs`
+/// (`sum == 1.0`). Returns `None` when `draft` is accepted, or `Some(replacement)` drawn from
+/// `norm(max(0, target - q))` when rejected.
+fn accept_sparse_step(
+    draft: u32,
+    q_pairs: &[(u32, f64)],
+    target: Distribution,
+    vocabulary: usize,
+    rng: &mut Rng,
+) -> Option<u32> {
+    let p_d = target.probability(draft);
+    let q_d = q_pairs.iter().find(|&&(t, _)| t == draft).map_or(0.0, |&(_, p)| p);
+    if q_d > 0.0 {
+        if rng.random() < (p_d / q_d).min(1.0) {
+            return None;
+        }
+        let q = Distribution::Sparse(q_pairs.to_vec());
+        let instead = residual(&target, &q, vocabulary);
+        Some(instead.unwrap_or_else(|| target.without(draft)).draw(rng))
+    } else if rng.random() < p_d {
+        None
+    } else {
+        Some(target.without(draft).draw(rng))
+    }
+}
+
+/// Exact sparse speculative sampling from GPU-computed top-K rows and partition sums `totals`
+/// (`top_k == 0`, `top_p < 1.0` or `min_p > 0.0`, no presence penalty). Returns `None` without
+/// mutating `generated` or `rng` if any row fails the cutoff proof.
+#[allow(clippy::too_many_arguments)]
+pub fn try_accept_top_p_sparse(
+    drafts: &[u32],
+    sparse: &[Vec<(u32, f64)>],
+    top: &[Vec<(f32, u32)>],
+    totals: &[f64],
+    vocabulary: usize,
+    sampling: &Sampling,
+    generated: &mut Generated,
+    rng: &mut Rng,
+) -> Option<(usize, u32)> {
+    let need = drafts.len().checked_add(1)?;
+    if top.len() != need || totals.len() != need || sparse.len() != drafts.len() {
+        return None;
+    }
+    let mut distributions = Vec::with_capacity(need);
+    for (row, &total) in top.iter().zip(totals) {
+        distributions.push(proven_top_p_row(row, total, vocabulary, sampling)?);
+    }
+    let bonus = distributions.pop()?;
+    for (index, ((&draft, q_pairs), target)) in drafts.iter().zip(sparse).zip(distributions).enumerate() {
+        if let Some(replacement) = accept_sparse_step(draft, q_pairs, target, vocabulary, rng) {
+            return Some((index, replacement));
+        }
+        generated.insert(draft);
+    }
+    Some((drafts.len(), bonus.draw(rng)))
+}
+
+/// Exact sparse speculative sampling from GPU-computed raw top-K rows (`top_k > 0`, with or
+/// without presence penalty). Returns `None` without mutating `generated` or `rng` if any row
+/// fails the top-K proof.
+#[allow(clippy::too_many_arguments)]
+pub fn try_accept_top_sparse(
+    drafts: &[u32],
+    sparse: &[Vec<(u32, f64)>],
+    top: &[Vec<(f32, u32)>],
+    vocabulary: usize,
+    sampling: &Sampling,
+    generated: &mut Generated,
+    rng: &mut Rng,
+) -> Option<(usize, u32)> {
+    if sampling.temperature == 0.0 {
+        let tokens = proven_greedy(drafts, top, vocabulary, sampling, generated)?;
+        return Some(accept_greedy(drafts, &tokens, generated));
+    }
+    if sparse.len() != drafts.len() {
+        return None;
+    }
+    let mut distributions = proven_top(drafts, top, vocabulary, sampling, generated)?;
+    let bonus = distributions.pop()?;
+    for (index, ((&draft, q_pairs), target)) in drafts.iter().zip(sparse).zip(distributions).enumerate() {
+        if let Some(replacement) = accept_sparse_step(draft, q_pairs, target, vocabulary, rng) {
+            return Some((index, replacement));
+        }
+        generated.insert(draft);
+    }
+    Some((drafts.len(), bonus.draw(rng)))
+}
+
+/// Exact sparse speculative sampling over full target logits rows (`vocabulary` wide), supporting
+/// any `Sampling` (plain temperature, `top_p`, `top_k`, `min_p`, `presence_penalty`).
+#[allow(clippy::too_many_arguments)]
+pub fn accept_sparse(
+    drafts: &[u32],
+    sparse: &[Vec<(u32, f64)>],
+    logits: &[f32],
+    vocabulary: usize,
+    sampling: &Sampling,
+    generated: &mut Generated,
+    rng: &mut Rng,
+) -> (usize, u32) {
+    let row = |index: usize| &logits[index * vocabulary..(index + 1) * vocabulary];
+    let wide = sampling.plain() && vocabulary >= DENSE_WEIGHTS_MIN;
+    for (index, (&draft, q_pairs)) in drafts.iter().zip(sparse).enumerate() {
+        if sampling.temperature == 0.0 {
+            let target = choose(row(index), sampling, generated, rng);
+            if target != draft {
+                return (index, target);
+            }
+        } else if wide {
+            if let Some(sums) = Partition::of(row(index), sampling.temperature) {
+                let p_d = sums.probability(row(index)[draft as usize]);
+                let q_d = q_pairs.iter().find(|&&(t, _)| t == draft).map_or(0.0, |&(_, p)| p);
+                let accept_p = if q_d > 0.0 { (p_d / q_d).min(1.0) } else { p_d };
+                if rng.random() >= accept_p {
+                    let target = distribution(row(index), sampling, generated);
+                    let q = Distribution::Sparse(q_pairs.clone());
+                    let instead = if q_d > 0.0 { residual(&target, &q, vocabulary) } else { None };
+                    return (index, instead.unwrap_or_else(|| target.without(draft)).draw(rng));
+                }
+            } else {
+                let target = distribution(row(index), sampling, generated);
+                if let Some(replacement) = accept_sparse_step(draft, q_pairs, target, vocabulary, rng) {
+                    return (index, replacement);
+                }
+            }
+        } else {
+            let target = distribution(row(index), sampling, generated);
+            if let Some(replacement) = accept_sparse_step(draft, q_pairs, target, vocabulary, rng) {
+                return (index, replacement);
+            }
+        }
+        generated.insert(draft);
+    }
+    let last = row(drafts.len());
+    if let Some(sums) = wide.then(|| Partition::of(last, sampling.temperature)).flatten() {
+        return (drafts.len(), sums.draw(last, rng));
+    }
+    (drafts.len(), choose(last, sampling, generated, rng))
+}
+
 /// Exact speculative point-draft acceptance from GPU-computed top-K rows and per-row partition sums
 /// `totals[i] = sum_j exp((logit_{i,j} - max_i) / temperature)` for `top_k == 0` (`top_p < 1.0` or
 /// `min_p > 0.0`, no presence penalty). Returns `None` without mutating `generated` or `rng` if any
@@ -1531,6 +1695,27 @@ fn residual(p: &Distribution, q: &Distribution, vocabulary: usize) -> Option<Dis
                     Distribution::DenseWeights { weights: of_p, normalizer: total_p, .. },
                     Distribution::DenseWeights { weights: of_q, normalizer: total_q, .. },
                 ) => of_p.iter().zip(of_q).map(|(p, q)| (p / total_p - q / total_q).max(0.0)).collect(),
+                (
+                    Distribution::DenseWeights { weights: of_p, normalizer: total_p, .. },
+                    Distribution::Sparse(qs),
+                ) => {
+                    let mut left: Vec<f64> = of_p.iter().map(|&p| p / total_p).collect();
+                    for &(tok, qp) in qs {
+                        if let Some(slot) = left.get_mut(tok as usize) {
+                            *slot = (*slot - qp).max(0.0);
+                        }
+                    }
+                    left
+                }
+                (Distribution::Dense(of_p), Distribution::Sparse(qs)) => {
+                    let mut left = of_p.clone();
+                    for &(tok, qp) in qs {
+                        if let Some(slot) = left.get_mut(tok as usize) {
+                            *slot = (*slot - qp).max(0.0);
+                        }
+                    }
+                    left
+                }
                 _ => (0..vocabulary as u32).map(|token| (p.probability(token) - q.probability(token)).max(0.0)).collect(),
             };
             (left.iter().any(|&weight| weight > 0.0)).then_some(Distribution::Dense(left))
@@ -3113,5 +3298,97 @@ mod tests {
         );
         assert!(g_untouched.0.iter().all(|&w| w == 0));
         assert_eq!(r_before.random().to_bits(), r_ref.random().to_bits());
+    }
+
+    #[test]
+    fn sparse_speculative_sampling_matches_target_distribution_exactly() {
+        // Analytically verify Leviathan Theorem 1: for any sparse 4-token proposal q over vocab=32,
+        // sum_d q(d) * [alpha(d)*1_{x=d} + (1 - alpha(d))*residual(x)] == p(x) to < 1e-12 across
+        // plain temperature, top_p, top_k, min_p, and presence_penalty.
+        let vocab = 32usize;
+        let logits: Vec<f32> = (0..vocab)
+            .map(|i| match i {
+                0 => 4.2,
+                1 => 3.9,
+                2 => 3.5,
+                3 => 3.1,
+                4 => 2.4,
+                5 => 1.8,
+                _ => -1.0 - 0.1 * i as f32,
+            })
+            .collect();
+        let draft_cands: Vec<(f32, u32)> = vec![(4.0, 1), (3.8, 0), (3.4, 2), (2.9, 6)];
+        let mut generated = Generated::new(vocab);
+        generated.insert(0);
+        for sampling in [
+            Sampling { temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 },
+            Sampling { temperature: 0.8, top_k: 0, top_p: 0.9, min_p: 0.02, presence_penalty: 0.0 },
+            Sampling { temperature: 0.9, top_k: 5, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 },
+            Sampling { temperature: 0.9, top_k: 5, top_p: 0.95, min_p: 0.0, presence_penalty: 0.6 },
+        ] {
+            let target = distribution(&logits, &sampling, &generated);
+            let mut rng = Rng::new(7);
+            let (_, q_pairs) = draw_sparse_proposal(&draft_cands, &sampling, &mut rng).unwrap();
+            let q = Distribution::Sparse(q_pairs.clone());
+            let res = residual(&target, &q, vocab);
+            let res_total: f64 = res
+                .as_ref()
+                .map_or(0.0, |d| (0..vocab as u32).map(|t| d.probability(t)).sum());
+            let mut induced = vec![0.0f64; vocab];
+            for &(d, qd) in &q_pairs {
+                let pd = target.probability(d);
+                let alpha = (pd / qd).min(1.0);
+                induced[d as usize] += qd * alpha;
+                if let Some(ref rd) = res {
+                    let rej = qd * (1.0 - alpha);
+                    for x in 0..vocab {
+                        induced[x] += rej * (rd.probability(x as u32) / res_total);
+                    }
+                }
+            }
+            for x in 0..vocab {
+                let px = target.probability(x as u32);
+                assert!(
+                    (induced[x] - px).abs() < 1e-12,
+                    "sampling={sampling:?} tok={x}: induced={} target={px}",
+                    induced[x]
+                );
+            }
+        }
+        // Also verify try_accept_top_p_sparse agrees with accept_sparse on identical RNG stream.
+        let sampling = Sampling { temperature: 0.85, top_k: 0, top_p: 0.95, min_p: 0.02, presence_penalty: 0.0 };
+        let top_k = sampling.target_read_top_p().unwrap().min(vocab);
+        let rows = 3usize;
+        let mut flat = Vec::with_capacity(rows * vocab);
+        let mut top = Vec::with_capacity(rows);
+        let mut totals = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let mut row = logits.clone();
+            row[r] += 0.3;
+            let mut pairs: Vec<(f32, u32)> = row.iter().enumerate().map(|(i, &v)| (v, i as u32)).collect();
+            pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let peak = f64::from(pairs[0].0);
+            let z: f64 = row.iter().map(|&v| ((f64::from(v) - peak) / sampling.temperature).exp()).sum();
+            pairs.truncate(top_k);
+            flat.extend_from_slice(&row);
+            top.push(pairs);
+            totals.push(z);
+        }
+        let mut drng = Rng::new(42);
+        let (d0, q0) = draw_sparse_proposal(&draft_cands, &sampling, &mut drng).unwrap();
+        let (d1, q1) = draw_sparse_proposal(&draft_cands, &sampling, &mut drng).unwrap();
+        let drafts = [d0, d1];
+        let sparse = vec![q0, q1];
+        for seed in 1..=20u64 {
+            let mut g1 = Generated::new(vocab);
+            let mut g2 = Generated::new(vocab);
+            let mut r1 = Rng::new(seed);
+            let mut r2 = Rng::new(seed);
+            let fast = try_accept_top_p_sparse(&drafts, &sparse, &top, &totals, vocab, &sampling, &mut g1, &mut r1).unwrap();
+            let full = accept_sparse(&drafts, &sparse, &flat, vocab, &sampling, &mut g2, &mut r2);
+            assert_eq!(fast, full, "seed={seed}");
+            assert_eq!(g1.0, g2.0, "generated mismatch seed={seed}");
+            assert_eq!(r1.random().to_bits(), r2.random().to_bits(), "rng desync seed={seed}");
+        }
     }
 }

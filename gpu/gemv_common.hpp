@@ -896,13 +896,7 @@ __device__ void gemv_rows(const Matrix& m, size_t first_row, unsigned lanes, con
             float r[V];
             GemvFormat<kind>::template dots<V>(m.data + row * m.row_bytes, unit, x + unit * input_padding, input_stride, r);
             #pragma unroll
-            for (int v = 0; v < V; ++v) {
-#if defined(__HIPCC__)
-                sum[v] += r[v];
-#else
-                sum[v] = __fadd_rn(sum[v], r[v]);
-#endif
-            }
+            for (int v = 0; v < V; ++v) sum[v] += r[v];
         }
     }
     #pragma unroll
@@ -1527,6 +1521,7 @@ void launch_gemv_list(unsigned blocks, hipStream_t stream, const GemvItem* items
 template<int kind, int V, bool LINKED> void launch_gemv_q8_kind(unsigned blocks, size_t lds, hipStream_t stream, const FixedGemv& list, const float* input, float* output, const LinkTail& tail);
 template<int kind, int V> void launch_gemv_q8_global_kind(unsigned blocks, hipStream_t stream, const FixedGemv& list, const float* input, uint32_t* stage, float* output, const LinkTail* tail = nullptr);
 template<int kind> void launch_gemv_q8_global_wide(unsigned blocks, hipStream_t stream, const FixedGemv& list, const float* input, size_t vectors, uint32_t* stage, float* output, const LinkTail* tail = nullptr);
+template<int kind> void launch_gemv_q8_wmma(hipStream_t stream, const FixedGemv& list, const float* input, size_t vectors, uint32_t* stage, float* output, const LinkTail* tail = nullptr);
 template<int V> void launch_gemv_q8_mixed(unsigned blocks, size_t lds, hipStream_t stream, const FixedGemv& list, const float* input, float* output);
 #if !defined(__HIPCC__)
 template<bool compact, int V> void launch_gemv_mixed_shared(unsigned blocks, hipStream_t stream, const FixedGemv& list, const float* input, float* output);

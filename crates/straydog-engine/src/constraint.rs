@@ -166,7 +166,11 @@ impl Suppression {
     }
 }
 
+/// Close tag of a thinking block (Qwen, DeepSeek-V4.1, and compatible templates).
 const THINK_CLOSE: &[u8] = b"</think>";
+/// Muse-Glimmer thinking segment header after `<|start|>assistant` and post-`<|eom|>` restart prefix.
+const MUSE_THINK_OPEN: &[u8] = b" to=self<|message|>";
+const MUSE_AFTER_EOM: &[u8] = b"<|start|>assistant";
 /// Whitespace in a row the JSON may hold: a pretty-printed line's indentation fits, a model
 /// stuck emitting newlines does not.
 const WHITESPACE_RUN: usize = 64;
@@ -841,6 +845,11 @@ impl Alternative {
         Alternative::Prefix { rest: text.as_bytes().to_vec(), whitespace, then: Box::new(Alternative::Free) }
     }
 
+    /// The answer starts with `text`, then follows `then` (e.g. a segment header followed by JSON).
+    pub fn prefix_then(text: &str, whitespace: usize, then: Alternative) -> Alternative {
+        Alternative::Prefix { rest: text.as_bytes().to_vec(), whitespace, then: Box::new(then) }
+    }
+
     /// One call: the answer starts with `text`, goes on to `marker` (the call's close), then is
     /// exactly `close` and ends.
     pub fn single_call(text: &str, whitespace: usize, marker: &str, close: &str) -> Alternative {
@@ -907,6 +916,18 @@ impl Alternative {
     }
 }
 
+/// Optional Muse-Glimmer thinking phase (` to=self<|message|>...<|eom|><|start|>assistant`)
+/// before the reply's constrained segment (` to=user<|message|>{json}` or ` to={tool}<|message|>...`).
+#[derive(Clone)]
+enum MuseThink {
+    /// At `<|start|>assistant`: may enter thinking (` to=self<|message|>`) or go directly to `alternatives`.
+    Opening { index: usize, eom: u32, saved: Vec<Alternative> },
+    /// Inside ` to=self<|message|>...` reasoning body: all non-end tokens allowed (drafting stays enabled) until `<|eom|>`.
+    Body { eom: u32 },
+    /// Immediately after `<|eom|>`: must emit `<|start|>assistant` before enforcing `alternatives`.
+    AfterEom { index: usize },
+}
+
 /// A reply held to its [`Alternative`]s after its reasoning, and (or only) to a [`Suppression`].
 #[derive(Clone)]
 pub struct Constraint {
@@ -914,6 +935,8 @@ pub struct Constraint {
     end: Vec<u32>,
     /// While the reply reasons: its last bytes, to see `</think>` across tokens.
     thinking: Option<Vec<u8>>,
+    /// Muse-Glimmer optional thinking phase (` to=self<|message|>...<|eom|><|start|>assistant`).
+    muse_think: Option<MuseThink>,
     /// None: only the suppression holds the reply.
     alternatives: Vec<Alternative>,
     suppression: Option<Suppression>,
@@ -928,8 +951,22 @@ pub struct Constraint {
 impl Constraint {
     /// `thinking`: the reply starts as reasoning, held to nothing but going on until `</think>`.
     pub fn new(tokens: Arc<TokenBytes>, end: &[u32], thinking: bool, alternatives: Vec<Alternative>) -> Constraint {
-        Constraint { tokens, end: end.to_vec(), thinking: thinking.then(Vec::new), alternatives, suppression: None, bans: Vec::new(),
-                     close_after: None }
+        Constraint { tokens, end: end.to_vec(), thinking: thinking.then(Vec::new), muse_think: None, alternatives,
+                     suppression: None, bans: Vec::new(), close_after: None }
+    }
+
+    /// Allow an optional Muse-Glimmer thinking segment (` to=self<|message|>...<|eom|><|start|>assistant`)
+    /// before enforcing the constraint's alternatives, keeping speculative drafting active during reasoning.
+    pub fn with_muse_thinking(mut self, eom: u32) -> Constraint {
+        if !self.alternatives.is_empty() {
+            self.thinking = None;
+            self.muse_think = Some(MuseThink::Opening { index: 0, eom, saved: self.alternatives.clone() });
+        }
+        self
+    }
+
+    fn has_alternatives(&self) -> bool {
+        !self.alternatives.is_empty() || self.muse_think.is_some()
     }
 
     /// Whether the reply, as it stands, takes drafts ([`Constraint::allowed_prefix`], [`Constraint::mask_rows`]): held by a
@@ -945,8 +982,14 @@ impl Constraint {
 
     /// Where the reply takes drafts ([`Constraint::takes_drafts`]), whether an end token may come; None elsewhere.
     fn open(&self) -> Option<bool> {
-        if self.alternatives.is_empty() {
+        if !self.has_alternatives() {
             return Some(true);
+        }
+        if let Some(mt) = &self.muse_think {
+            return match mt {
+                MuseThink::Body { .. } => Some(false),
+                MuseThink::Opening { .. } | MuseThink::AfterEom { .. } => None,
+            };
         }
         if self.thinking.is_some() {
             // (a `</think>` written as text can end the reasoning in the middle of a token: each is chosen against the alternatives)
@@ -978,7 +1021,7 @@ impl Constraint {
     pub fn allows(&self, token: u32) -> bool {
         !self.banned(token)
             && self.suppression.as_ref().is_none_or(|suppression| suppression.allows(token))
-            && (self.alternatives.is_empty() || self.after(token).is_some())
+            && (!self.has_alternatives() || self.after(token).is_some())
     }
 
     /// `token` refused for the reply's next `tokens` tokens.
@@ -988,8 +1031,8 @@ impl Constraint {
 
     /// A reply held to nothing but `token` refused for its next `tokens` tokens.
     pub fn banning(vocabulary: Arc<TokenBytes>, token: u32, tokens: u32) -> Constraint {
-        Constraint { tokens: vocabulary, end: Vec::new(), thinking: None, alternatives: Vec::new(), suppression: None, bans: vec![(token, tokens)],
-                     close_after: None }
+        Constraint { tokens: vocabulary, end: Vec::new(), thinking: None, muse_think: None, alternatives: Vec::new(),
+                     suppression: None, bans: vec![(token, tokens)], close_after: None }
     }
 
     fn banned(&self, token: u32) -> bool {
@@ -1011,7 +1054,7 @@ impl Constraint {
                 self.close_after = Some((close, false));
             }
         }
-        if self.alternatives.is_empty() {
+        if !self.has_alternatives() {
             return;
         }
         if let Some(next) = self.after(token) {
@@ -1049,7 +1092,7 @@ impl Constraint {
     /// probability 0 under its row, so the rule rejects it; the token is drawn from the row without it. The row after a draft
     /// with which the reply stops taking drafts, the last ([`Constraint::allowed_prefix`]), is left to [`Constraint::settle`].
     pub fn mask_rows(&self, rows: &mut [f32], vocabulary: usize, drafts: &[u32]) {
-        if self.suppression.is_none() && self.alternatives.is_empty() && self.bans.is_empty() && self.close_after.is_none() {
+        if self.suppression.is_none() && !self.has_alternatives() && self.bans.is_empty() && self.close_after.is_none() {
             return;
         }
         let mut held = self.clone();
@@ -1067,7 +1110,7 @@ impl Constraint {
                     *logit = f32::NEG_INFINITY;
                 }
             }
-            if let (false, Some(ends)) = (held.alternatives.is_empty(), held.open()) {
+            if let (true, Some(ends)) = (held.has_alternatives(), held.open()) {
                 held.mask_open(row, ends);
             }
             if let Some(&draft) = drafts.get(index) {
@@ -1161,6 +1204,81 @@ impl Constraint {
     fn after(&self, token: u32) -> Option<Constraint> {
         let end = self.end.contains(&token);
         let (bytes, special) = self.tokens.get(token)?;
+        if let Some(mt) = &self.muse_think {
+            match mt {
+                MuseThink::Body { eom } => {
+                    if end {
+                        return None;
+                    }
+                    if token == *eom {
+                        return Some(Constraint { muse_think: Some(MuseThink::AfterEom { index: 0 }), ..self.clone() });
+                    }
+                    return Some(self.clone());
+                }
+                MuseThink::AfterEom { index } => {
+                    if end || bytes.is_empty() {
+                        return None;
+                    }
+                    let mut i = *index;
+                    let mut pos = 0usize;
+                    while pos < bytes.len() && i < MUSE_AFTER_EOM.len() {
+                        if bytes[pos] != MUSE_AFTER_EOM[i] {
+                            return None;
+                        }
+                        i += 1;
+                        pos += 1;
+                    }
+                    if i < MUSE_AFTER_EOM.len() {
+                        return Some(Constraint { muse_think: Some(MuseThink::AfterEom { index: i }), ..self.clone() });
+                    }
+                    let rest = &bytes[pos..];
+                    if rest.is_empty() {
+                        return Some(Constraint { muse_think: None, ..self.clone() });
+                    }
+                    let alternatives: Vec<Alternative> = self.alternatives.iter().cloned()
+                        .filter_map(|mut alternative| alternative.take(rest, special && !rest.is_empty()).then_some(alternative))
+                        .collect();
+                    return (!alternatives.is_empty()).then(|| Constraint { muse_think: None, alternatives, ..self.clone() });
+                }
+                MuseThink::Opening { index, eom, saved } => {
+                    if end {
+                        return self.alternatives.iter().any(Alternative::can_end)
+                            .then(|| Constraint { muse_think: None, ..self.clone() });
+                    }
+                    let mut next_opening = None;
+                    if !bytes.is_empty() {
+                        let mut i = *index;
+                        let mut pos = 0usize;
+                        let mut ok = true;
+                        while pos < bytes.len() && i < MUSE_THINK_OPEN.len() {
+                            if bytes[pos] != MUSE_THINK_OPEN[i] {
+                                ok = false;
+                                break;
+                            }
+                            i += 1;
+                            pos += 1;
+                        }
+                        if ok {
+                            if i == MUSE_THINK_OPEN.len() {
+                                return Some(Constraint {
+                                    muse_think: Some(MuseThink::Body { eom: *eom }),
+                                    alternatives: saved.clone(),
+                                    ..self.clone()
+                                });
+                            }
+                            next_opening = Some(MuseThink::Opening { index: i, eom: *eom, saved: saved.clone() });
+                        }
+                    }
+                    let next_alts: Vec<Alternative> = self.alternatives.iter().cloned()
+                        .filter_map(|mut alternative| alternative.take(bytes, special && !bytes.is_empty()).then_some(alternative))
+                        .collect();
+                    if next_opening.is_none() && next_alts.is_empty() {
+                        return None;
+                    }
+                    return Some(Constraint { muse_think: next_opening, alternatives: next_alts, ..self.clone() });
+                }
+            }
+        }
         let mut answer = bytes;
         if let Some(tail) = &self.thinking {
             if end {
@@ -1207,7 +1325,16 @@ impl Constraint {
         for alternative in list {
             if let Some(json) = alternative.get("json") {
                 let schema = if matches!(json, Value::Bool(true)) { Schema::any_object() } else { Schema::compile(json)? };
-                alternatives.push(Alternative::json(schema));
+                if let Some(Value::Str(prefix)) = alternative.get("prefix") {
+                    let whitespace = match alternative.get("whitespace") {
+                        None => 0,
+                        Some(Value::Int(count)) => usize::try_from(*count).map_err(|_| "a Straydog constraint's whitespace must be a count")?,
+                        Some(_) => return Err("a Straydog constraint's whitespace must be a count".into()),
+                    };
+                    alternatives.push(Alternative::prefix_then(prefix, whitespace, Alternative::json(schema)));
+                } else {
+                    alternatives.push(Alternative::json(schema));
+                }
             } else if let Some(Value::Str(prefix)) = alternative.get("prefix") {
                 let whitespace = match alternative.get("whitespace") {
                     None => 0,
@@ -1239,8 +1366,9 @@ impl Constraint {
     /// and over, to 21,676 characters. None when the vocabulary has no such token.
     pub fn closing_once(constraint: Option<Constraint>, tokens: Arc<TokenBytes>, thinking: bool) -> Option<Constraint> {
         let Some(close) = tokens.think_close else { return constraint };
-        let mut held = constraint.unwrap_or_else(|| Constraint { tokens, end: Vec::new(), thinking: None, alternatives: Vec::new(),
-                                                                  suppression: None, bans: Vec::new(), close_after: None });
+        let mut held = constraint.unwrap_or_else(|| Constraint { tokens, end: Vec::new(), thinking: None, muse_think: None,
+                                                                  alternatives: Vec::new(), suppression: None, bans: Vec::new(),
+                                                                  close_after: None });
         held.close_after = Some((close, thinking));
         Some(held)
     }
@@ -1254,8 +1382,8 @@ impl Constraint {
                 let suppression = Some(Suppression::new(Arc::clone(&tokens)));
                 Ok(Some(match constraint {
                     Some(constraint) => Constraint { suppression, ..constraint },
-                    None => Constraint { tokens, end: Vec::new(), thinking: None, alternatives: Vec::new(), suppression, bans: Vec::new(),
-                                         close_after: None },
+                    None => Constraint { tokens, end: Vec::new(), thinking: None, muse_think: None, alternatives: Vec::new(),
+                                         suppression, bans: Vec::new(), close_after: None },
                 }))
             }
             _ => Err(format!("a Straydog suppress must be {NOT_CP932_HAN}")),
@@ -1901,5 +2029,90 @@ mod tests {
         assert!(held3.try_accept_top(&[1], &[], &two_tops, size, &samp, &mut gen, &mut rng3).is_none());
         assert!(held3.takes_drafts(), "constraint state untouched on fallback");
         assert_eq!(rng3.random().to_bits(), Rng::new(77).random().to_bits(), "rng untouched on fallback");
+    }
+
+    #[test]
+    fn muse_thinking_and_prefixed_json_or_forced_tool() {
+        // Minimal Muse-Glimmer token vocabulary covering headers, control tokens, JSON, and ATEM calls.
+        let pieces: Vec<Vec<u8>> = vec![
+            b"<|eot|>".to_vec(),                                 // 0 (end)
+            b"<|eom|>".to_vec(),                                 // 1 (eom)
+            b"<|start|>".to_vec(),                               // 2 (special)
+            b"<|message|>".to_vec(),                             // 3 (special)
+            b"assistant".to_vec(),                               // 4
+            b" to=".to_vec(),                                    // 5
+            b"self".to_vec(),                                    // 6
+            b"user".to_vec(),                                    // 7
+            b"ping".to_vec(),                                    // 8
+            b"thinking...".to_vec(),                             // 9
+            b"{\"ok\":true}".to_vec(),                           // 10
+            b"<atem:function_calls>\n<atem:invoke name=\"ping\">\n".to_vec(), // 11
+            b"body".to_vec(),                                    // 12
+            b"</atem:invoke>".to_vec(),                          // 13
+            b"\n</atem:function_calls>".to_vec(),                // 14
+        ];
+        let mut special = vec![false; pieces.len()];
+        special[0] = true;
+        special[1] = true;
+        special[2] = true;
+        special[3] = true;
+        let tokens = Arc::new(TokenBytes::new(pieces, special));
+
+        // 1. response_format JSON with Muse thinking: think first -> <|eom|><|start|>assistant -> to=user<|message|>{"ok":true}<|eot|>
+        let spec_json = crate::pyjson::parse(
+            r#"{"alternatives":[{"prefix":" to=user<|message|>","json":true}]}"#
+        ).unwrap();
+        let mut c = Constraint::from_request(&spec_json, Arc::clone(&tokens), &[0], false)
+            .unwrap().unwrap().with_muse_thinking(1);
+        assert!(c.allows(5)); // " to="
+        assert!(!c.allows(0)); // <|eot|> refused
+        c.advance(5);
+        assert!(c.allows(6)); // "self" (thinking branch)
+        assert!(c.allows(7)); // "user" (direct JSON branch)
+        c.advance(6);
+        assert!(c.allows(3)); // <|message|>
+        c.advance(3);
+        assert!(c.takes_drafts(), "drafting must stay enabled during Muse reasoning");
+        assert!(c.allows(9)); // "thinking..."
+        assert!(!c.allows(0)); // <|eot|> refused while thinking
+        c.advance(9);
+        assert!(c.allows(1)); // <|eom|>
+        c.advance(1);
+        assert!(!c.takes_drafts());
+        assert!(c.allows(2)); // <|start|>
+        c.advance(2);
+        assert!(c.allows(4)); // assistant
+        c.advance(4);
+        assert!(c.allows(5)); // " to="
+        c.advance(5);
+        assert!(!c.allows(6), "cannot re-enter thinking after <|eom|>");
+        assert!(c.allows(7)); // "user"
+        c.advance(7);
+        assert!(c.allows(3)); // <|message|>
+        c.advance(3);
+        assert!(!c.allows(0)); // JSON not started yet
+        assert!(c.allows(10)); // {"ok":true}
+        c.advance(10);
+        assert!(c.allows(0)); // <|eot|> now allowed!
+
+        // 2. Direct JSON without thinking (`reasoning_effort: none`).
+        let mut c_none = Constraint::from_request(&spec_json, Arc::clone(&tokens), &[0], false).unwrap().unwrap();
+        for tok in [5, 7, 3, 10] {
+            assert!(c_none.allows(tok), "direct JSON should allow token {tok}");
+            c_none.advance(tok);
+        }
+        assert!(c_none.allows(0));
+
+        // 3. Forced named tool call with Muse thinking -> single ATEM call -> clean <|eot|>.
+        let spec_tool = crate::pyjson::parse(
+            r#"{"alternatives":[{"prefix":" to=ping<|message|><atem:function_calls>\n<atem:invoke name=\"ping\">\n","whitespace":0,"until":"</atem:invoke>","close":"\n</atem:function_calls>"}]}"#
+        ).unwrap();
+        let mut c_tool = Constraint::from_request(&spec_tool, Arc::clone(&tokens), &[0], false)
+            .unwrap().unwrap().with_muse_thinking(1);
+        for tok in [5, 6, 3, 9, 1, 2, 4, 5, 8, 3, 11, 12, 13, 14] {
+            assert!(c_tool.allows(tok), "forced tool should allow token {tok}");
+            c_tool.advance(tok);
+        }
+        assert!(c_tool.allows(0), "<|eot|> must be allowed right after </atem:function_calls>");
     }
 }

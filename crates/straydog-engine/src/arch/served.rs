@@ -241,6 +241,13 @@ pub trait Engines {
     fn draft(&mut self, _anchor: u32, _max: usize, _draw: Option<Draw>) -> Result<Option<Proposal>, String> {
         Ok(None)
     }
+    /// Optional sparse-distribution drafter for any non-greedy `Sampling` (including `top_p`, `top_k`,
+    /// `min_p`): returns `(tokens, sparse_distributions)` where each `sparse_distributions[i]` is the
+    /// normalized small support `Vec<(u32, f64)>` (`sum == 1.0`) from which `tokens[i]` was drawn.
+    /// Returning `Ok(None)` delegates to [`Engines::draft`].
+    fn draft_sparse(&mut self, _anchor: u32, _max: usize, _sampling: &Sampling, _seed: u64) -> Result<Option<(Vec<u32>, Vec<Vec<(u32, f64)>>)>, String> {
+        Ok(None)
+    }
     /// Read into `into` the logits row (the vocabulary wide) that the draft in `slot` of the last [`Engines::draft`] was drawn from
     /// the softmax of ([`Proposal::probabilities`]); asked for only when the target rejects that draft, before the next draft.
     fn drawn_row(&mut self, _slot: usize, _into: &mut Vec<f32>) -> Result<(), String> {
@@ -696,6 +703,7 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
     // (the seeds of a drafter's draws come from a generator of their own, so that the choices of this one are those of a
     // drafter that draws nothing)
     let mut draws = Rng::new(seed ^ 0x6472_6177_5eed_d5a2);
+    let mut sparse_seeds = Rng::new(seed ^ 0x7370_6172_7365_d5a2);
     let mut generated = Generated::new(vocabulary);
     let rows = engines.verify_rows();
     let mut ngrams = Ngrams::new();
@@ -718,6 +726,7 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
             break;
         }
         let mut probabilities = Vec::new();
+        let mut sparse_proposals: Vec<Vec<(u32, f64)>> = Vec::new();
         if rows > 1 {
             ngrams.push(next);
         }
@@ -735,22 +744,43 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
             }
             match lookup.filter(|&width| width > 0) {
                 Some(width) => (proposal[..width.min(max_new - done.emitted)].to_vec(), false),
-                None => match engines.draft(next, rows - 1, draw_for(sampling, &mut draws))? {
-                    Some(mut proposal) => {
+                None => {
+                    let sparse = if sampling.temperature > 0.0 && constraint.is_none() {
+                        let round_seed = (sparse_seeds.random() * (1u64 << 53) as f64) as u64;
+                        engines.draft_sparse(next, rows - 1, sampling, round_seed)?
+                    } else {
+                        None
+                    };
+                    if let Some((mut tokens, mut dists)) = sparse {
                         let most = (rows - 1).min(max_new - done.emitted);
-                        proposal.tokens.truncate(most);
-                        proposal.probabilities.truncate(most);
-                        if proposal.tokens.iter().any(|&token| token as usize >= vocabulary) {
+                        tokens.truncate(most);
+                        dists.truncate(most);
+                        if tokens.iter().any(|&token| token as usize >= vocabulary) {
                             return Err("Straydog engine drafted a token out of range".into());
                         }
-                        probabilities = proposal.probabilities;
-                        (proposal.tokens, true)
+                        if dists.len() == tokens.len() {
+                            sparse_proposals = dists;
+                        }
+                        (tokens, true)
+                    } else {
+                        match engines.draft(next, rows - 1, draw_for(sampling, &mut draws))? {
+                            Some(mut proposal) => {
+                                let most = (rows - 1).min(max_new - done.emitted);
+                                proposal.tokens.truncate(most);
+                                proposal.probabilities.truncate(most);
+                                if proposal.tokens.iter().any(|&token| token as usize >= vocabulary) {
+                                    return Err("Straydog engine drafted a token out of range".into());
+                                }
+                                probabilities = proposal.probabilities;
+                                (proposal.tokens, true)
+                            }
+                            None => {
+                                let width = lookup.unwrap_or_else(|| policy.width(matched)).min(proposal.len()).min(max_new - done.emitted);
+                                (proposal[..width].to_vec(), false)
+                            }
+                        }
                     }
-                    None => {
-                        let width = lookup.unwrap_or_else(|| policy.width(matched)).min(proposal.len()).min(max_new - done.emitted);
-                        (proposal[..width].to_vec(), false)
-                    }
-                },
+                }
             }
         } else {
             (Vec::new(), false)
@@ -809,6 +839,8 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                     } else {
                         None
                     }
+                } else if !sparse_proposals.is_empty() {
+                    sampling::try_accept_top_sparse(&drafts, &sparse_proposals, &top, vocabulary, sampling, &mut generated, &mut rng)
                 } else {
                     sampling::try_accept_top(&drafts, &top, vocabulary, sampling, &mut generated, &mut rng)
                 };
@@ -819,12 +851,16 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                     if rows_logits.len() != fed.len() * vocabulary {
                         return Err("Straydog engines verified the wrong number of logits".into());
                     }
-                    let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
-                    let pair = sampling::accept_drawn(&drafts, &mut drawn, &rows_logits, vocabulary, sampling, &mut generated, &mut rng);
-                    if let Some(error) = drawn.failure {
-                        return Err(error);
+                    if !sparse_proposals.is_empty() {
+                        sampling::accept_sparse(&drafts, &sparse_proposals, &rows_logits, vocabulary, sampling, &mut generated, &mut rng)
+                    } else {
+                        let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
+                        let pair = sampling::accept_drawn(&drafts, &mut drawn, &rows_logits, vocabulary, sampling, &mut generated, &mut rng);
+                        if let Some(error) = drawn.failure {
+                            return Err(error);
+                        }
+                        pair
                     }
-                    pair
                 }
             } else {
                 engines.verify_into(&fed, &mut verify_buf)?;
@@ -833,30 +869,43 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                 }
                 (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
                 if engine_draft { done.engine_drafted += drafts.len(); }
-                let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
-                let pair = sampling::accept_drawn(&drafts, &mut drawn, &verify_buf, vocabulary, sampling, &mut generated, &mut rng);
-                if let Some(error) = drawn.failure {
-                    return Err(error);
+                if !sparse_proposals.is_empty() {
+                    sampling::accept_sparse(&drafts, &sparse_proposals, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+                } else {
+                    let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
+                    let pair = sampling::accept_drawn(&drafts, &mut drawn, &verify_buf, vocabulary, sampling, &mut generated, &mut rng);
+                    if let Some(error) = drawn.failure {
+                        return Err(error);
+                    }
+                    pair
                 }
-                pair
             }
         } else if let Some(read_k) = fast_top_p_k {
             if let Some((top, totals)) = engines.verify_top_p(&fed, read_k, sampling.temperature)? {
                 (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
                 if engine_draft { done.engine_drafted += drafts.len(); }
-                if let Some(pair) = sampling::try_accept_top_p(&drafts, &top, &totals, vocabulary, sampling, &mut generated, &mut rng) {
+                let resolved = if !sparse_proposals.is_empty() {
+                    sampling::try_accept_top_p_sparse(&drafts, &sparse_proposals, &top, &totals, vocabulary, sampling, &mut generated, &mut rng)
+                } else {
+                    sampling::try_accept_top_p(&drafts, &top, &totals, vocabulary, sampling, &mut generated, &mut rng)
+                };
+                if let Some(pair) = resolved {
                     pair
                 } else {
                     let rows_logits = engines.last_verify_logits()?;
                     if rows_logits.len() != fed.len() * vocabulary {
                         return Err("Straydog engines verified the wrong number of logits".into());
                     }
-                    let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
-                    let pair = sampling::accept_drawn(&drafts, &mut drawn, &rows_logits, vocabulary, sampling, &mut generated, &mut rng);
-                    if let Some(error) = drawn.failure {
-                        return Err(error);
+                    if !sparse_proposals.is_empty() {
+                        sampling::accept_sparse(&drafts, &sparse_proposals, &rows_logits, vocabulary, sampling, &mut generated, &mut rng)
+                    } else {
+                        let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
+                        let pair = sampling::accept_drawn(&drafts, &mut drawn, &rows_logits, vocabulary, sampling, &mut generated, &mut rng);
+                        if let Some(error) = drawn.failure {
+                            return Err(error);
+                        }
+                        pair
                     }
-                    pair
                 }
             } else {
                 engines.verify_into(&fed, &mut verify_buf)?;
@@ -865,12 +914,16 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                 }
                 (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
                 if engine_draft { done.engine_drafted += drafts.len(); }
-                let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
-                let pair = sampling::accept_drawn(&drafts, &mut drawn, &verify_buf, vocabulary, sampling, &mut generated, &mut rng);
-                if let Some(error) = drawn.failure {
-                    return Err(error);
+                if !sparse_proposals.is_empty() {
+                    sampling::accept_sparse(&drafts, &sparse_proposals, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+                } else {
+                    let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
+                    let pair = sampling::accept_drawn(&drafts, &mut drawn, &verify_buf, vocabulary, sampling, &mut generated, &mut rng);
+                    if let Some(error) = drawn.failure {
+                        return Err(error);
+                    }
+                    pair
                 }
-                pair
             }
         } else {
             engines.verify_into(&fed, &mut verify_buf)?;
@@ -882,11 +935,16 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
             if let Some(held) = constraint.as_deref() {
                 held.mask_rows(&mut verify_buf, vocabulary, &drafts);
             }
-            let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
-            let (accepted, token) = sampling::accept_drawn(&drafts, &mut drawn, &verify_buf, vocabulary, sampling, &mut generated, &mut rng);
-            if let Some(error) = drawn.failure {
-                return Err(error);
-            }
+            let (accepted, token) = if !sparse_proposals.is_empty() {
+                sampling::accept_sparse(&drafts, &sparse_proposals, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+            } else {
+                let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
+                let pair = sampling::accept_drawn(&drafts, &mut drawn, &verify_buf, vocabulary, sampling, &mut generated, &mut rng);
+                if let Some(error) = drawn.failure {
+                    return Err(error);
+                }
+                pair
+            };
             let token = match constraint.as_deref_mut() {
                 Some(held) => held.settle(&drafts[..accepted], token, &verify_buf[accepted * vocabulary..(accepted + 1) * vocabulary], sampling, &generated, &mut rng)?,
                 None => token,

@@ -796,6 +796,13 @@ impl Backend {
         check(unsafe { ffi::sd_decode_options(self.handle, 4) }).map(drop)
     }
 
+    /// Like [`Backend::wide_q8_decode`], additionally enabling bitwise-exact lanes-wave INT8 WMMA
+    /// for 5..=16-vector Q8 GEMVs on RDNA4 (`gfx12 iu8`) and CUDA (`sm_80+ mma.m16n8k32`).
+    pub fn wide_q8_wmma_decode(&self) -> Result<()> {
+        // SAFETY: a live handle.
+        check(unsafe { ffi::sd_decode_options(self.handle, 4 | 8) }).map(drop)
+    }
+
     /// Upload an operand once; later uses of its key reuse the device copy. While uploads are
     /// deferred, mapped bytes are only allocated for (see [`Backend::defer_uploads`]).
     pub fn prepare(&mut self, operand: &Operand) -> Result<Entry> {

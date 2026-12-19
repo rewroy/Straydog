@@ -1373,7 +1373,7 @@ int sd_gemm_options(void* handle, uint64_t minimum_batch, int half_precision) {
 int sd_decode_options(void* handle, int flags) {
     try {
         auto& value = device(handle);
-        if (flags & ~7) throw std::runtime_error("invalid Straydog decode options");
+        if (flags & ~15) throw std::runtime_error("invalid Straydog decode options");
         value.q8_decode = (flags & 1) && value.rdna4;
 #if defined(__HIPCC__)
         value.q8_wide = (flags & 4) && value.rdna4;
@@ -1381,6 +1381,15 @@ int sd_decode_options(void* handle, int flags) {
         // (dp4a, sm_61 and later: every architecture this is built for)
         value.q8_wide = (flags & 4) != 0;
 #endif
+        {
+            const char* wm = std::getenv("STRAYDOG_Q8_WMMA");
+            const bool allow_wmma = !(wm && wm[0] == '0' && !wm[1]);
+#if defined(__HIPCC__)
+            value.q8_wmma = (flags & 8) && value.rdna4 && allow_wmma;
+#else
+            value.q8_wmma = (flags & 8) && value.mma_f16 && allow_wmma;
+#endif
+        }
         value.half_decode = (flags & 2) && value.rdna4;
         expert_q8_scratch_make(value);
         return 0;

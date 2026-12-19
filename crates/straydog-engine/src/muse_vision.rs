@@ -284,7 +284,7 @@ fn build_layout(patch_h: usize, patch_w: usize, pgrid: usize) -> ImageLayout {
     ImageLayout { n_tok, n_out, sp_perm, win_offsets, win_lens, pos_w, pos_h, gather }
 }
 
-/// Bilinear taps (`align_corners = false`, border clamp) matching `ggml_interpolate(BILINEAR)`.
+/// Bilinear interpolation taps (`align_corners = false`, border clamp).
 fn bilinear_taps(index: usize, dst_len: usize, src_len: usize) -> [(usize, f32); 2] {
     let src = (index as f32 + 0.5) * src_len as f32 / dst_len as f32 - 0.5;
     let floor = src.floor();

@@ -175,6 +175,9 @@ pub struct DFlashHparams {
     pub selector_top_k: usize,
     pub target_layers: Vec<usize>,
     pub mask_token_id: u32,
+    pub embedding_scale: f32,
+    pub logit_scale: f32,
+    pub final_logit_softcap: f32,
 }
 
 impl DFlashHparams {
@@ -220,6 +223,9 @@ impl DFlashHparams {
             .and_then(Metadata::integer)
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(DEFAULT_DFLASH_MASK);
+        let embedding_scale = keys.float("embedding_scale").unwrap_or(1.0) as f32;
+        let logit_scale = keys.float("logit_scale").unwrap_or(1.0) as f32;
+        let final_logit_softcap = keys.float("final_logit_softcapping").unwrap_or(0.0) as f32;
 
         Ok(Self {
             layers,
@@ -239,6 +245,9 @@ impl DFlashHparams {
             selector_top_k,
             target_layers,
             mask_token_id,
+            embedding_scale,
+            logit_scale,
+            final_logit_softcap,
         })
     }
 

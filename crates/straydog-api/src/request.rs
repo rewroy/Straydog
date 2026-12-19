@@ -387,7 +387,7 @@ fn constraint(markup: Markup, json: Option<Value>, names: &[String], forced: Opt
             // (the reply opens its own segment: a call's header names the tool, its JSON follows)
             Markup::Inkling => (format!("<|message_model|>{name}<|content_invoke_tool_json|>"), 0, "<|end_message|>", "<|content_model_end_sampling|>"),
             Markup::NemoChonk => (format!("[TOOL_CALLS]{name}[ARGS]"), 0, "</s>", "</s>"),
-            Markup::MuseGlimmer => (format!(" to={name}<|message|><atem:function_calls>\n<atem:invoke name=\"{name}\">\n"), 0, "</atem:invoke>", "\n</atem:function_calls><|eot|>"),
+            Markup::MuseGlimmer => (format!(" to={name}<|message|><atem:function_calls>\n<atem:invoke name=\"{name}\">\n"), 0, "</atem:invoke>", "\n</atem:function_calls>"),
         };
         let mut fields = vec![("prefix".into(), Value::Str(open)), ("whitespace".into(), Value::Int(whitespace))];
         if once {
@@ -402,7 +402,17 @@ fn constraint(markup: Markup, json: Option<Value>, names: &[String], forced: Opt
     let alternatives = match (forced, json) {
         (Some(Some(name)), _) => vec![call(&name, true)],
         (Some(None), _) => any_of(),
-        (None, Some(schema)) => std::iter::once(Value::Object(vec![("json".into(), schema)])).chain(any_of()).collect(),
+        (None, Some(schema)) => {
+            let json_alt = if markup == Markup::MuseGlimmer {
+                Value::Object(vec![
+                    ("prefix".into(), Value::Str(" to=user<|message|>".into())),
+                    ("json".into(), schema),
+                ])
+            } else {
+                Value::Object(vec![("json".into(), schema)])
+            };
+            std::iter::once(json_alt).chain(any_of()).collect()
+        }
         (None, None) => return Value::Null,
     };
     Value::Object(vec![("alternatives".into(), Value::Array(alternatives))])

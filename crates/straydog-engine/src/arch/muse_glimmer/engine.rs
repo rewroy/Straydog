@@ -121,7 +121,6 @@ pub(super) struct Work {
     pub(super) logits: Buffer,        // [MAX_VERIFY_ROWS, vocab_rows]
     topk_scratch: Buffer,             // [MAX_VERIFY_ROWS, 1024] * 8 bytes (argmax/top-k stage1)
     topk_out: Buffer,                 // [MAX_VERIFY_ROWS, 64 * 2] u32 packed [vals, ids]
-    sum_half: Option<Buffer>,         // [2, ceil(batch/2) * width] FP16 (self + peer inbox for staggered TP=2 prefill)
     pub(super) scratch: Buffer,
 }
 
@@ -241,6 +240,10 @@ pub struct Engine<'a, T: Tensors> {
     shards: Vec<Shard>,
     linked: bool,
     part_linked: bool,
+    link_dirty: bool,
+    part_dirty: bool,
+    last_used_link: bool,
+    last_used_part: bool,
     graph_warm: bool,
     verify_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
     position: usize,
@@ -568,16 +571,10 @@ pub fn estimate_vram_bytes(
     let b = settings.batch as u64;
     let w = hp.width as u64;
     let vocab_rows = (hp.vocabulary as u64).div_ceil(p);
-    let sum_half_bytes = if parts == 2 && settings.half_gemm && settings.host_ffn_layers == 0 && settings.expansion_bytes > 0 {
-        b.div_ceil(2) * w * 4
-    } else {
-        0
-    };
     let work = b * (5 * w + 3 * q_share * hp.head_dim as u64 + 2 * kv_share * hp.head_dim as u64 + 3 * ffn_share + 1) * 4
         + MAX_VERIFY_ROWS as u64 * (q_share * 64 * (hp.head_dim as u64 + 2) + w + vocab_rows) * 4
         + settings.scratch_bytes
         + settings.expansion_bytes
-        + sum_half_bytes
         + dma_stage_bytes
         + (32 << 20);
     (weights + swa_kv + full_kv + work, max_layer_ffn)
@@ -623,7 +620,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             // Enable wide Q8 GEMV kernels for Q4_K / Q5_K / Q6_K / IQ4_XS / Q8_0 (1..=6 rows)
             // so both base decode and speculative verification stay on fast INT8 dot-product kernels
             // with bitwise-identical logits between n=1 and n=2..=6.
-            gpu.wide_q8_decode()?;
+            gpu.wide_q8_wmma_decode()?;
             gpu.configure_gemm(2, settings.half_gemm)?;
             if settings.expansion_bytes > 0 {
                 gpu.keep_expansions(settings.expansion_bytes)?;
@@ -725,11 +722,6 @@ impl<'a, T: Tensors> Engine<'a, T> {
             let b = settings.batch;
             let w = hp.width;
             let floats = |gpu: &mut Backend, n: usize| gpu.buffer((n * 4) as u64);
-            let sum_half = if parts == 2 && settings.half_gemm && settings.host_ffn_layers == 0 && settings.expansion_bytes > 0 {
-                Some(gpu.buffer((b.div_ceil(2) * w * 4) as u64)?)
-            } else {
-                None
-            };
             let work = Work {
                 embed_in: floats(&mut gpu, b * w)?,
                 x: floats(&mut gpu, b * w)?,
@@ -750,7 +742,6 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 logits: floats(&mut gpu, MAX_VERIFY_ROWS * vocab_rows)?,
                 topk_scratch: gpu.buffer((MAX_VERIFY_ROWS * (1024 + 64) * 8) as u64)?,
                 topk_out: gpu.buffer((MAX_VERIFY_ROWS * (64 * 2 + 1) * 4) as u64)?,
-                sum_half,
                 scratch: gpu.buffer(settings.scratch_bytes)?,
             };
 
@@ -793,6 +784,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
             shards,
             linked,
             part_linked,
+            link_dirty: false,
+            part_dirty: false,
+            last_used_link: false,
+            last_used_part: false,
             graph_warm: false,
             verify_graph_warm: [false; MAX_VERIFY_ROWS + 1],
             position: 0,
@@ -837,14 +832,86 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.attach_dflash_with(path, None)
     }
 
+    /// Whether every target projection uses a Q8-wide format (`Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS` with
+    /// `cols % 256 == 0`) that supports bitwise-identical verify widths up to `MAX_VERIFY_ROWS = 16`.
+    fn all_q8_wide_projections(&self) -> bool {
+        let ok_mat = |kind: u32, cols: u64| matches!(kind, 8 | 12 | 13 | 14 | 23) && cols % 256 == 0;
+        self.shards.iter().all(|s| {
+            ok_mat(s.output.kind, s.output.cols)
+                && s.layers.iter().all(|lw| {
+                    ok_mat(lw.attn_q.kind, lw.attn_q.cols)
+                        && ok_mat(lw.attn_k.kind, lw.attn_k.cols)
+                        && ok_mat(lw.attn_v.kind, lw.attn_v.cols)
+                        && ok_mat(lw.attn_gate.kind, lw.attn_gate.cols)
+                        && ok_mat(lw.attn_output.kind, lw.attn_output.cols)
+                        && match &lw.ffn {
+                            LayerFfn::Resident { gate, up, down } => {
+                                ok_mat(gate.kind, gate.cols)
+                                    && ok_mat(up.kind, up.cols)
+                                    && ok_mat(down.kind, down.cols)
+                            }
+                            LayerFfn::HostStaged {
+                                gate_kind, gate_cols, up_kind, up_cols, down_kind, down_cols, ..
+                            } => {
+                                ok_mat(*gate_kind, *gate_cols)
+                                    && ok_mat(*up_kind, *up_cols)
+                                    && ok_mat(*down_kind, *down_cols)
+                            }
+                        }
+                })
+        })
+    }
+
+    fn reset_links_if_dirty(&mut self) -> Result<()> {
+        if self.shards.len() < 2 {
+            return Ok(());
+        }
+        if self.part_linked && self.part_dirty {
+            self.shards[0].gpu.part_reset()?;
+            self.part_dirty = false;
+        }
+        if self.linked && self.link_dirty {
+            self.shards[0].gpu.link_reset()?;
+            self.link_dirty = false;
+        }
+        Ok(())
+    }
+
+    fn check_links(&mut self, used_part: bool, used_link: bool) -> Result<()> {
+        if self.shards.len() < 2 {
+            return Ok(());
+        }
+        if used_part {
+            for shard in &mut self.shards {
+                if shard.gpu.part_failed()? {
+                    self.part_dirty = true;
+                    return Err("Muse-Glimmer two-GPU part link timed out".into());
+                }
+            }
+        }
+        if used_link {
+            for shard in &mut self.shards {
+                if shard.gpu.link_failed()? {
+                    self.link_dirty = true;
+                    return Err("Muse-Glimmer two-GPU sum link timed out".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Attach a companion DFlash2 GGUF drafter with an optional explicit draft count override.
     pub fn attach_dflash_with(&mut self, path: &Path, emit_override: Option<usize>) -> Result<(usize, usize)> {
         let tap_cap = self.settings.batch.min(1024).max(MAX_VERIFY_ROWS);
         let tensors = self.tensors;
         let width = self.hp.width;
-        let drafter = DFlashDrafter::load(path, &self.hp, &mut self.shards, tap_cap, emit_override, |tok| {
+        let mut drafter = DFlashDrafter::load(path, &self.hp, &mut self.shards, tap_cap, emit_override, |tok| {
             decode_embeddings_from(tensors, width, &[tok])
         })?;
+        // Non-Q8-wide target models (e.g. Q3_K/IQ3) only keep bitwise greedy parity up to 6 verify rows (5 drafts).
+        if !self.all_q8_wide_projections() && drafter.emit_drafts > 5 {
+            drafter.emit_drafts = 5;
+        }
         let bs = drafter.hp.block_size;
         let emit = drafter.emit_drafts;
         self.draft_accepted = vec![0; emit + 1];
@@ -880,18 +947,102 @@ impl<'a, T: Tensors> Engine<'a, T> {
             return Ok(Vec::new());
         }
         let anchor_emb = self.decode_embeddings(&[anchor])?;
+        self.reset_links_if_dirty()?;
 
         let t0 = Instant::now();
         let half = self.settings.half_gemm;
         let linked = self.linked;
         let part_linked = self.part_linked;
         let pos = self.position;
-        let df = self.dflash.as_mut().unwrap();
-        df.flush_pending(&mut self.shards, half)?;
-        let drafted = df.draft(&mut self.shards, linked, part_linked, &self.hp, &anchor_emb, anchor, block_size, emit_drafts, pos, half)?;
+        let used_part = self.shards.len() > 1 && part_linked && block_size <= 16;
+        let used_link = self.shards.len() > 1 && !used_part && linked && block_size <= 16;
+        let drafted = {
+            let df = self.dflash.as_mut().unwrap();
+            df.flush_pending(&mut self.shards, half)?;
+            df.draft(&mut self.shards, linked, part_linked, &self.hp, &anchor_emb, anchor, block_size, emit_drafts, pos, half)
+        };
+        let drafted = match drafted {
+            Ok(v) => {
+                self.check_links(used_part, used_link)?;
+                v
+            }
+            Err(e) => {
+                if used_part {
+                    self.part_dirty = true;
+                }
+                if used_link {
+                    self.link_dirty = true;
+                }
+                return Err(e);
+            }
+        };
         self.draft_calls += 1;
         self.draft_seconds += t0.elapsed().as_secs_f64();
         Ok(drafted)
+    }
+
+    /// Propose up to `max_drafts` speculative tokens drawn from DFlash2's calibrated sparse
+    /// candidate distributions for exact Leviathan speculative sampling (`min(1, p/q)` + residual).
+    pub fn draft_sampled(
+        &mut self,
+        anchor: u32,
+        max_drafts: usize,
+        sampling: &crate::sampling::Sampling,
+        seed: u64,
+    ) -> Result<(Vec<u32>, Vec<Vec<(u32, f64)>>)> {
+        let Some(df) = self.dflash.as_ref() else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let block_size = df.hp.block_size;
+        let emit_drafts = max_drafts.min(df.emit_drafts);
+        if emit_drafts == 0 || self.position + emit_drafts + 1 > self.settings.context {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let anchor_emb = self.decode_embeddings(&[anchor])?;
+        self.reset_links_if_dirty()?;
+
+        let t0 = Instant::now();
+        let half = self.settings.half_gemm;
+        let linked = self.linked;
+        let part_linked = self.part_linked;
+        let pos = self.position;
+        let used_part = self.shards.len() > 1 && part_linked && block_size <= 16;
+        let used_link = self.shards.len() > 1 && !used_part && linked && block_size <= 16;
+        let out = {
+            let df = self.dflash.as_mut().unwrap();
+            df.flush_pending(&mut self.shards, half)?;
+            df.draft_with_sampling(
+                &mut self.shards,
+                linked,
+                part_linked,
+                &self.hp,
+                &anchor_emb,
+                anchor,
+                block_size,
+                emit_drafts,
+                pos,
+                half,
+                Some((sampling, seed)),
+            )
+        };
+        let out = match out {
+            Ok(v) => {
+                self.check_links(used_part, used_link)?;
+                v
+            }
+            Err(e) => {
+                if used_part {
+                    self.part_dirty = true;
+                }
+                if used_link {
+                    self.link_dirty = true;
+                }
+                return Err(e);
+            }
+        };
+        self.draft_calls += 1;
+        self.draft_seconds += t0.elapsed().as_secs_f64();
+        Ok(out)
     }
 
     /// Rewind after `forward_verify`, keeping the first `keep` tokens and ingesting their target taps into DFlash2.
@@ -1038,6 +1189,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             }
         }
         let _ = pack_words;
+        self.check_links(self.last_used_part, self.last_used_link)?;
         for row in &mut rows {
             row.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             row.truncate(top_k);
@@ -1107,6 +1259,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 }
             }
         }
+        self.check_links(self.last_used_part, self.last_used_link)?;
         let mut totals = vec![0.0f64; n];
         for (r, row) in rows.iter_mut().enumerate() {
             row.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -1168,6 +1321,12 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
 
         let pos0 = self.position;
+        self.reset_links_if_dirty()?;
+        let multi = self.shards.len() > 1;
+        let use_part = multi && self.part_linked && n <= MAX_VERIFY_ROWS;
+        let use_link = multi && !use_part && self.linked && n <= MAX_VERIFY_ROWS;
+        self.last_used_part = use_part;
+        self.last_used_link = use_link;
         let positions: Vec<i32> = (0..n).map(|i| (pos0 + i) as i32).collect();
         let decoded = self.decode_embeddings_at(tokens, pos0)?;
         for shard in &mut self.shards {
@@ -1294,6 +1453,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 }
             }
         }
+        self.check_links(self.last_used_part, self.last_used_link)?;
         Ok(())
     }
 
@@ -1325,15 +1485,6 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 self.hp.rms_eps,
                 shard.work.normed.base(),
             )?;
-        }
-
-        if self.shards.len() == 2
-            && half
-            && self.settings.host_ffn_layers == 0
-            && n >= 256
-            && self.shards.iter().all(|s| s.work.sum_half.is_some())
-        {
-            return self.run_body_staggered_tp2(pos0, n, all_logits);
         }
 
         // Kick off async PCIe DMA prefetch for the first host-spilled FFN layer into slot 0
@@ -1721,256 +1872,6 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
 
         // 2. Final output_norm (`1e-5`) -> lm_head -> logit_scale + tanh softcap.
-        self.run_head(n, all_logits)
-    }
-
-    /// TP=2 staggered half-batch FP16 prefill (`n >= 256`, resident weights, expansion ring active).
-    /// Splits `n` into `n0 = n / 2` and `n1 = n - n0` so 207 out of 208 FP16 P2P all-reduces run
-    /// asynchronously on `sum_stream` behind the sibling half's GEMMs while Half B reuses Half A's
-    /// FP16 weight expansions from `sd_expansions` with zero duplicate dequantization.
-    fn run_body_staggered_tp2(&mut self, pos0: usize, n: usize, all_logits: bool) -> Result<()> {
-        let w = self.hp.width;
-        let w64 = w as u64;
-        let head_dim = self.hp.head_dim as u64;
-        let attn_scale = 1.0f32 / (self.hp.head_dim as f32).sqrt();
-        let n0 = n / 2;
-        let n1 = n - n0;
-        let half_cap_bytes = self.settings.batch.div_ceil(2) * w * 2;
-
-        let sum_start = |shards: &[Shard], row_off: usize, rows: usize| -> Result<()> {
-            let count = (rows * w) as u64;
-            let devs: [&Backend; 2] = [&shards[0].gpu, &shards[1].gpu];
-            let parts: [P; 2] = [
-                shards[0].work.sub_part.at(row_off * w) as P,
-                shards[1].work.sub_part.at(row_off * w) as P,
-            ];
-            let s0 = shards[0].work.sum_half.as_ref().unwrap();
-            let s1 = shards[1].work.sum_half.as_ref().unwrap();
-            let half_self: [M; 2] = [s0.base(), s1.base()];
-            let half_inbox: [M; 2] = [
-                s0.base().wrapping_byte_add(half_cap_bytes),
-                s1.base().wrapping_byte_add(half_cap_bytes),
-            ];
-            ops::muse_sum_half_start(&devs, &parts, &half_self, &half_inbox, count)
-        };
-        let sum_finish = |shards: &[Shard], row_off: usize, rows: usize| -> Result<()> {
-            let count = (rows * w) as u64;
-            let devs: [&Backend; 2] = [&shards[0].gpu, &shards[1].gpu];
-            let outs: [M; 2] = [
-                shards[0].work.sub_out.at(row_off * w),
-                shards[1].work.sub_out.at(row_off * w),
-            ];
-            let s0 = shards[0].work.sum_half.as_ref().unwrap();
-            let s1 = shards[1].work.sum_half.as_ref().unwrap();
-            let half_self: [P; 2] = [s0.base() as P, s1.base() as P];
-            let half_inbox: [P; 2] = [
-                s0.base().wrapping_byte_add(half_cap_bytes) as P,
-                s1.base().wrapping_byte_add(half_cap_bytes) as P,
-            ];
-            ops::muse_sum_half_finish(&devs, &outs, &half_self, &half_inbox, count)
-        };
-
-        let copy_tap_slice = |dflash: &Option<DFlashDrafter>, shards: &mut [Shard], l: usize, row_off: usize, rows: usize| -> Result<()> {
-            let Some(df) = dflash else { return Ok(()) };
-            let Some(slot) = df.hp.target_layers.iter().position(|&tl| tl == l) else { return Ok(()) };
-            let copy_rows = n.min(df.tap_cap);
-            let tap_src_start = n - copy_rows;
-            let seg_beg = row_off.max(tap_src_start);
-            let seg_end = (row_off + rows).min(n);
-            if seg_beg >= seg_end {
-                return Ok(());
-            }
-            let seg_len = seg_end - seg_beg;
-            let dst_row = seg_beg - tap_src_start;
-            let t_cnt = df.hp.target_layers.len();
-            for (shard, df_shard) in shards.iter_mut().zip(&df.shards) {
-                shard.gpu.muse_tap_copy(
-                    shard.work.x.at(seg_beg * w) as P,
-                    df_shard.tap.at(dst_row * t_cnt * w),
-                    seg_len as u64,
-                    w64,
-                    t_cnt as u64,
-                    slot as u64,
-                )?;
-            }
-            Ok(())
-        };
-
-        let run_attn_half = |shards: &mut [Shard], l: usize, is_swa: bool, window: u64, pos_half: usize, row_off: usize, rows: usize| -> Result<()> {
-            for shard in shards.iter_mut() {
-                let lw = &shard.layers[l];
-                let q_off = row_off * shard.q_share * self.hp.head_dim;
-                let kv_off = row_off * shard.kv_share * self.hp.head_dim;
-                let items = [
-                    as_linear(&lw.attn_q, shard.work.normed.at(row_off * w), shard.work.q.at(q_off)),
-                    as_linear(&lw.attn_k, shard.work.normed.at(row_off * w), shard.work.k.at(kv_off)),
-                    as_linear(&lw.attn_v, shard.work.normed.at(row_off * w), shard.work.v.at(kv_off)),
-                    as_linear(&lw.attn_gate, shard.work.normed.at(row_off * w), shard.work.attn_gate.at(q_off)),
-                ];
-                shard.gpu.linears(&items, rows as u64, w64, 0, &shard.work.scratch)?;
-
-                let kv = &shard.kv[l];
-                shard.gpu.muse_qk_norm_rope_kv(
-                    shard.work.q.at(q_off),
-                    shard.work.k.at(kv_off),
-                    shard.work.v.at(kv_off),
-                    &lw.attn_q_norm,
-                    &lw.attn_k_norm,
-                    shard.work.positions.at(row_off),
-                    is_swa.then_some(&shard.rope_freqs),
-                    rows as u64,
-                    shard.q_share as u64,
-                    shard.kv_share as u64,
-                    head_dim,
-                    self.hp.rms_eps,
-                    kv.k.base(),
-                    kv.v.base(),
-                    kv.rows as u64,
-                    kv.is_ring,
-                )?;
-            }
-            for shard in shards.iter_mut() {
-                let lw = &shard.layers[l];
-                let kv = &shard.kv[l];
-                let q_off = row_off * shard.q_share * self.hp.head_dim;
-                shard.gpu.muse_gqa_attention_prefill(
-                    shard.work.q.at(q_off),
-                    kv.k.base(),
-                    kv.v.base(),
-                    kv.rows as u64,
-                    shard.work.positions.at(row_off),
-                    pos_half as u64,
-                    window,
-                    Some(shard.work.attn_gate.at(q_off)),
-                    rows as u64,
-                    shard.q_share as u64,
-                    shard.kv_share as u64,
-                    head_dim,
-                    attn_scale,
-                    Some(&shard.work.scratch),
-                    shard.work.attn_out.at(q_off),
-                )?;
-                linear_opt(
-                    &mut shard.gpu,
-                    &lw.attn_output,
-                    shard.work.attn_out.at(q_off),
-                    lw.attn_output.cols,
-                    rows as u64,
-                    shard.work.sub_part.at(row_off * w),
-                    w64,
-                    &shard.work.scratch,
-                    true,
-                )?;
-            }
-            Ok(())
-        };
-
-        let run_ffn_half = |shards: &mut [Shard], l: usize, row_off: usize, rows: usize| -> Result<()> {
-            for shard in shards.iter_mut() {
-                let lw = &shard.layers[l];
-                shard.gpu.muse_post_add_pre_norm(
-                    shard.work.sub_out.at(row_off * w),
-                    &lw.post_attn_norm,
-                    self.hp.post_norm_eps,
-                    shard.work.x.at(row_off * w),
-                    Some((&lw.ffn_norm, self.hp.rms_eps, shard.work.normed.at(row_off * w))),
-                    rows as u64,
-                    w64,
-                )?;
-                let LayerFfn::Resident { gate, up, down } = &shard.layers[l].ffn else {
-                    return Err("staggered TP=2 prefill requires resident FFN weights".into());
-                };
-                let ffn_off = row_off * shard.ffn_share;
-                let items = [
-                    as_linear(gate, shard.work.normed.at(row_off * w), shard.work.ffn_gate.at(ffn_off)),
-                    as_linear(up, shard.work.normed.at(row_off * w), shard.work.ffn_up.at(ffn_off)),
-                ];
-                shard.gpu.linears(&items, rows as u64, w64, shard.ffn_share as u64, &shard.work.scratch)?;
-                shard.gpu.muse_swiglu_half(
-                    shard.work.ffn_gate.at(ffn_off),
-                    shard.work.ffn_up.at(ffn_off),
-                    rows as u64,
-                    shard.ffn_share as u64,
-                    shard.work.ffn_hidden.base(),
-                )?;
-                shard.gpu.linear_gemm_half(
-                    &down.buffer,
-                    down.kind,
-                    down.rows,
-                    down.cols,
-                    0,
-                    shard.work.ffn_hidden.base(),
-                    rows as u64,
-                    shard.work.sub_part.at(row_off * w),
-                    w64,
-                    &shard.work.scratch,
-                )?;
-            }
-            Ok(())
-        };
-
-        let run_post_ffn_half = |shards: &mut [Shard], l: usize, row_off: usize, rows: usize, has_next: bool| -> Result<()> {
-            for shard in shards.iter_mut() {
-                let post_w = &shard.layers[l].post_ffw_norm;
-                let pre = has_next.then(|| (&shard.layers[l + 1].attn_norm, self.hp.rms_eps, shard.work.normed.at(row_off * w)));
-                shard.gpu.muse_post_add_pre_norm(
-                    shard.work.sub_out.at(row_off * w),
-                    post_w,
-                    self.hp.post_norm_eps,
-                    shard.work.x.at(row_off * w),
-                    pre,
-                    rows as u64,
-                    w64,
-                )?;
-            }
-            Ok(())
-        };
-
-        for l in 0..self.hp.layers {
-            let is_swa = self.hp.swa[l];
-            let window = if is_swa { self.hp.sliding_window as u64 } else { 0 };
-
-            // Reset ring cursor before Half A Attention so Q/K/V/Gate/O (85.3 MB) stay pinned for Half B.
-            for shard in &mut self.shards {
-                shard.gpu.forget_expansions()?;
-            }
-            copy_tap_slice(&self.dflash, &mut self.shards, l, 0, n0)?;
-            run_attn_half(&mut self.shards, l, is_swa, window, pos0, 0, n0)?;
-
-            // Finish previous layer's Half B FFN all-reduce (overlapped behind Half A Attention above!).
-            if l > 0 {
-                sum_finish(&self.shards, n0, n1)?;
-                run_post_ffn_half(&mut self.shards, l - 1, n0, n1, true)?;
-            }
-
-            // Start Half A Attention async P2P copy -> run Half B Attention (100% expansion ring hits!).
-            sum_start(&self.shards, 0, n0)?;
-            copy_tap_slice(&self.dflash, &mut self.shards, l, n0, n1)?;
-            run_attn_half(&mut self.shards, l, is_swa, window, pos0 + n0, n0, n1)?;
-
-            // Finish Half A Attention -> start Half B Attention async P2P copy -> run Half A FFN.
-            sum_finish(&self.shards, 0, n0)?;
-            sum_start(&self.shards, n0, n1)?;
-            for shard in &mut self.shards {
-                shard.gpu.forget_expansions()?;
-            }
-            run_ffn_half(&mut self.shards, l, 0, n0)?;
-
-            // Finish Half B Attention -> start Half A FFN async P2P copy -> run Half B FFN (100% ring hits!).
-            sum_finish(&self.shards, n0, n1)?;
-            sum_start(&self.shards, 0, n0)?;
-            run_ffn_half(&mut self.shards, l, n0, n1)?;
-
-            // Finish Half A FFN -> start Half B FFN async P2P copy -> run Half A Post-FFN norm.
-            sum_finish(&self.shards, 0, n0)?;
-            sum_start(&self.shards, n0, n1)?;
-            run_post_ffn_half(&mut self.shards, l, 0, n0, l + 1 < self.hp.layers)?;
-        }
-
-        // Finish the last layer's Half B FFN all-reduce and post-FFN norm.
-        sum_finish(&self.shards, n0, n1)?;
-        run_post_ffn_half(&mut self.shards, self.hp.layers - 1, n0, n1, false)?;
-
         self.run_head(n, all_logits)
     }
 

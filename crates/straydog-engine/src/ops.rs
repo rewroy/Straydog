@@ -498,28 +498,39 @@ impl Backend {
             req_gen: AtomicU64,
             done_gen: AtomicU64,
             sleeping: AtomicBool,
+            dead: AtomicBool,
             task: Mutex<(usize, u64)>,
             result: Mutex<Result<bool>>,
             wake: Condvar,
+        }
+        struct DeathGuard {
+            slot: Arc<WorkerSlot>,
+        }
+        impl Drop for DeathGuard {
+            fn drop(&mut self) {
+                self.slot.dead.store(true, Ordering::Release);
+            }
         }
         struct GraphWorker {
             slot: Arc<WorkerSlot>,
             gen: u64,
         }
         impl GraphWorker {
-            fn spawn() -> Self {
+            fn spawn() -> Result<Self> {
                 let slot = Arc::new(WorkerSlot {
                     req_gen: AtomicU64::new(0),
                     done_gen: AtomicU64::new(0),
                     sleeping: AtomicBool::new(false),
+                    dead: AtomicBool::new(false),
                     task: Mutex::new((0, 0)),
                     result: Mutex::new(Ok(false)),
                     wake: Condvar::new(),
                 });
                 let worker_slot = Arc::clone(&slot);
-                let _ = std::thread::Builder::new()
+                std::thread::Builder::new()
                     .name("straydog-graph-run".into())
                     .spawn(move || {
+                        let _guard = DeathGuard { slot: Arc::clone(&worker_slot) };
                         let mut seen = 0u64;
                         loop {
                             let mut cur = worker_slot.req_gen.load(Ordering::Acquire);
@@ -549,8 +560,12 @@ impl Backend {
                             *worker_slot.result.lock().unwrap_or_else(|e| e.into_inner()) = outcome;
                             worker_slot.done_gen.store(seen, Ordering::Release);
                         }
-                    });
-                Self { slot, gen: 0 }
+                    })
+                    .map_err(|error| format!("graph worker spawn failed: {error}"))?;
+                Ok(Self { slot, gen: 0 })
+            }
+            fn is_dead(&self) -> bool {
+                self.slot.dead.load(Ordering::Acquire)
             }
             fn dispatch(&mut self, handle: usize, key: u64) {
                 self.gen += 1;
@@ -564,8 +579,17 @@ impl Backend {
                 }
             }
             fn wait(&self) -> Result<bool> {
+                let mut spins = 0u32;
                 while self.slot.done_gen.load(Ordering::Acquire) != self.gen {
-                    std::hint::spin_loop();
+                    if self.slot.dead.load(Ordering::Acquire) {
+                        return Err("a graph launch panicked".into());
+                    }
+                    if spins < 4096 {
+                        spins += 1;
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::yield_now();
+                    }
                 }
                 self.slot.result.lock().unwrap_or_else(|e| e.into_inner()).clone()
             }
@@ -573,8 +597,9 @@ impl Backend {
         static POOL: OnceLock<Mutex<Vec<GraphWorker>>> = OnceLock::new();
         let pool_lock = POOL.get_or_init(|| Mutex::new(Vec::new()));
         let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+        pool.retain(|worker| !worker.is_dead());
         while pool.len() < rest.len() {
-            pool.push(GraphWorker::spawn());
+            pool.push(GraphWorker::spawn()?);
         }
         for (worker, gpu) in pool.iter_mut().zip(rest.iter()) {
             worker.dispatch(gpu.handle() as usize, key);
@@ -587,6 +612,7 @@ impl Backend {
                 (Err(error), _) | (_, Err(error)) => Err(error),
             };
         }
+        pool.retain(|worker| !worker.is_dead());
         all
     }
 

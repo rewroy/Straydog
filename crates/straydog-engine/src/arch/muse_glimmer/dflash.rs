@@ -312,7 +312,12 @@ impl DFlashDrafter {
             .collect();
         let freqs_bytes: &[u8] = unsafe { std::slice::from_raw_parts(freqs_host.as_ptr().cast(), freqs_host.len() * 4) };
 
-        let mask_row = decode_token(hp.mask_token_id)?;
+        let mut mask_row = decode_token(hp.mask_token_id)?;
+        if (hp.embedding_scale - 1.0).abs() > 1e-7 {
+            for v in &mut mask_row {
+                *v *= hp.embedding_scale;
+            }
+        }
         let mut mask_template = Vec::with_capacity((hp.block_size - 1) * hp.width);
         for _ in 1..hp.block_size {
             mask_template.extend_from_slice(&mask_row);
@@ -609,7 +614,7 @@ impl DFlashDrafter {
                     shard.gpu.linears(&kv_items, keep as u64, w, kv_stride, &shard.work.scratch)?;
                 }
                 shard.gpu.rms_norm(df.ctx_k.base(), &ly.attn_k_norm, (keep * df.kv_share) as u64, head_dim, self.hp.rms_eps, df.ctx_k.base())?;
-                // DFlash backbone uses NeoX split-half RoPE (`LLAMA_ROPE_TYPE_NEOX`).
+                // DFlash backbone uses split-half RoPE (first half paired with second half).
                 shard.gpu.rope_halves(df.ctx_k.base(), keep as u64, df.kv_share as u64, head_dim, head_dim, &df.ingest_pos, &df.rope_freqs)?;
                 shard.gpu.muse_kv_append(
                     df.ctx_k.base(),
@@ -644,9 +649,33 @@ impl DFlashDrafter {
         start_pos: usize,
         half: bool,
     ) -> Result<Vec<u32>> {
+        let (tokens, _) = self.draft_with_sampling(
+            shards, linked, part_linked, target_hp, embeddings, anchor, block_size, emit_drafts, start_pos, half, None,
+        )?;
+        Ok(tokens)
+    }
+
+    /// Run one 5-layer DFlash2 block-diffusion pass, optionally drawing each speculative token from
+    /// the calibrated sparse candidate distribution (`sample = Some((sampling, seed))`) for exact
+    /// Leviathan speculative sampling (`min(1, p/q)` + residual).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_with_sampling(
+        &mut self,
+        shards: &mut [Shard],
+        linked: bool,
+        part_linked: bool,
+        target_hp: &Hparams,
+        embeddings: &[f32],
+        anchor: u32,
+        block_size: usize,
+        emit_drafts: usize,
+        start_pos: usize,
+        half: bool,
+        sample: Option<(&crate::sampling::Sampling, u64)>,
+    ) -> Result<(Vec<u32>, Vec<Vec<(u32, f64)>>)> {
         let gamma = emit_drafts.min(block_size.saturating_sub(1));
         if gamma == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
 
         let eff_end = self.ring_end.min(start_pos);
@@ -654,8 +683,15 @@ impl DFlashDrafter {
         let params_host = [start_pos as u64, eff_begin as u64, eff_end as u64];
         let pos_host: Vec<i32> = (0..block_size).map(|i| (start_pos + i) as i32).collect();
 
+        let scaled_emb;
+        let emb_slice = if (self.hp.embedding_scale - 1.0).abs() > 1e-7 {
+            scaled_emb = embeddings.iter().map(|&v| v * self.hp.embedding_scale).collect::<Vec<f32>>();
+            scaled_emb.as_slice()
+        } else {
+            embeddings
+        };
         for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
-            shard.gpu.write_buffer(&df.h, 0, embeddings)?;
+            shard.gpu.write_buffer(&df.h, 0, emb_slice)?;
             shard.gpu.write_buffer(&df.draft_pos, 0, &pos_host)?;
             shard.gpu.write_buffer(&df.params, 0, &params_host)?;
         }
@@ -743,33 +779,45 @@ impl DFlashDrafter {
             self.hp.selector_rank,
         )?;
 
-        let logit_scale = target_hp.logit_scale;
-        let softcap = target_hp.final_logit_softcap;
+        let logit_scale = self.hp.logit_scale;
+        let softcap = self.hp.final_logit_softcap;
+        let apply_logit_transform = (logit_scale - 1.0).abs() > 1e-7 || softcap > 0.0;
         let mut pred = anchor;
         let mut drafted = Vec::with_capacity(gamma);
+        let mut sparse = Vec::with_capacity(if sample.is_some() { gamma } else { 0 });
+        let mut rng = sample.map(|(_, seed)| crate::model::Rng::new(seed));
         for r in 0..gamma {
             let cands = &mut per_row_top[r];
             cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             cands.truncate(top_k);
-            // Match the target model's output_multiplier + tanh softcap before bilinear candidate
-            // selection (monotone transform preserves the top-K order with zero extra GPU work).
-            for (logit, _) in cands.iter_mut() {
-                let mut v = *logit * logit_scale;
-                if softcap > 0.0 {
-                    v = softcap * (v / softcap).tanh();
+            // Apply optional drafter-declared output scale and softcap (default: 1.0 / none).
+            if apply_logit_transform {
+                for (logit, _) in cands.iter_mut() {
+                    let mut v = *logit * logit_scale;
+                    if softcap > 0.0 {
+                        v = softcap * (v / softcap).tanh();
+                    }
+                    *logit = v;
                 }
-                *logit = v;
             }
             let h_row = &h_proj[r * self.hp.selector_rank..(r + 1) * self.hp.selector_rank];
             let scored = selector.score_candidates(pred, h_row, cands);
-            if let Some(&(_, tok)) = scored.first() {
+            if let (Some((sampling, _)), Some(rng)) = (sample, rng.as_mut()) {
+                if let Some((tok, q_pairs)) = crate::sampling::draw_sparse_proposal(&scored, sampling, rng) {
+                    drafted.push(tok);
+                    sparse.push(q_pairs);
+                    pred = tok;
+                } else {
+                    break;
+                }
+            } else if let Some(&(_, tok)) = scored.first() {
                 drafted.push(tok);
                 pred = tok;
             } else {
                 break;
             }
         }
-        Ok(drafted)
+        Ok((drafted, sparse))
     }
 
     #[allow(clippy::too_many_arguments)]

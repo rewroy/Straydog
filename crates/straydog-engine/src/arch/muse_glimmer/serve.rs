@@ -108,6 +108,22 @@ impl served::Engines for Engines {
         Ok(Some(Proposal { tokens, probabilities: Vec::new() }))
     }
 
+    fn draft_sparse(
+        &mut self,
+        anchor: u32,
+        max: usize,
+        sampling: &crate::sampling::Sampling,
+        seed: u64,
+    ) -> Result<Option<(Vec<u32>, Vec<Vec<(u32, f64)>>)>, String> {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ENABLED.get_or_init(|| std::env::var("STRAYDOG_MUSE_SPARSE_SPEC").ok().as_deref() == Some("1"));
+        if !enabled || !self.engine.has_dflash() || sampling.temperature <= 0.0 {
+            return Ok(None);
+        }
+        let (tokens, dists) = self.engine.draft_sampled(anchor, max, sampling, seed)?;
+        Ok(Some((tokens, dists)))
+    }
+
     fn verify(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
         self.engine.forward_verify_flat(tokens)
     }
@@ -235,8 +251,11 @@ impl served::Engines for Engines {
         if slot >= self.saved.len() {
             return Err("no such Straydog checkpoint".into());
         }
-        let snap = self.engine.snapshot_at(pos)?;
-        let required = snap.bytes();
+        // Always clear the target slot first so an over-budget snapshot can never leave a stale
+        // earlier conversation's K/V state behind under the new slot metadata.
+        self.saved[slot] = None;
+        self.order.retain(|&h| h != slot);
+        let required = snapshot_bytes_at(&self.hp, self.batch, pos);
         let kept = self.kept.filter(|&k| k != slot);
         let held: Vec<(usize, u64)> = self
             .order
@@ -248,12 +267,11 @@ impl served::Engines for Engines {
         let Some(given_up) = evictions(&held, required, self.budget) else {
             return Ok(());
         };
-        self.saved[slot] = None;
-        self.order.retain(|&h| h != slot);
         for old in given_up {
             self.saved[old] = None;
             self.order.retain(|&h| h != old);
         }
+        let snap = self.engine.snapshot_at(pos)?;
         self.saved[slot] = Some(snap);
         self.order.push(slot);
         Ok(())
@@ -267,8 +285,11 @@ impl served::Engines for Engines {
             let snap = self.saved[slot].as_ref().ok_or("the Straydog checkpoint was given up")?;
             return self.engine.restore(snap);
         }
-        let snap = self.engine.snapshot()?;
-        let required = snap.bytes();
+        // Always clear the target slot first so an over-budget snapshot can never leave a stale
+        // earlier conversation's K/V state behind under the new slot metadata.
+        self.saved[slot] = None;
+        self.order.retain(|&h| h != slot);
+        let required = snapshot_bytes_at(&self.hp, self.batch, self.engine.position());
         let kept = self.kept.filter(|&k| k != slot);
         let held: Vec<(usize, u64)> = self
             .order
@@ -280,12 +301,11 @@ impl served::Engines for Engines {
         let Some(given_up) = evictions(&held, required, self.budget) else {
             return Ok(());
         };
-        self.saved[slot] = None;
-        self.order.retain(|&h| h != slot);
         for old in given_up {
             self.saved[old] = None;
             self.order.retain(|&h| h != old);
         }
+        let snap = self.engine.snapshot()?;
         self.saved[slot] = Some(snap);
         self.order.push(slot);
         Ok(())
@@ -433,14 +453,6 @@ pub fn place(
             usable_min = usable_for(smaller);
         }
         batch = eng_settings.batch;
-    } else if parts == 2 && settings.half_gemm && min_vram >= (24 << 30) {
-        // Enable a 416 MiB FP16 weight expansion ring when VRAM headroom permits so TP=2 staggered
-        // half-batch prefill shares gate/up/down (398.7 MB) and Q/K/V/Gate/O (85.3 MB) expansions
-        // across both halves with zero duplicate expansion work.
-        eng_settings.expansion_bytes = 416 << 20;
-        if estimate_vram_bytes(&hp, &files, &eng_settings, parts).0 > usable_min {
-            eng_settings.expansion_bytes = 0;
-        }
     }
 
     let files: &'static Pinned = Box::leak(Box::new(files));
@@ -466,6 +478,9 @@ pub fn place(
                 Some((bs, max_drafts))
             }
             Err(e) => {
+                if settings.drafter.is_some() {
+                    return Err(format!("failed to attach explicit DFlash2 drafter: {e}"));
+                }
                 eprintln!("WARN Straydog Muse-Glimmer: skipping DFlash2 drafter ({e})");
                 None
             }

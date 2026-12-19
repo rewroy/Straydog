@@ -700,8 +700,25 @@ impl<E: Engines> Loaded<E> {
         let token_bytes = text.token_bytes();
         let end_tokens = self.model.end_tokens().to_vec();
         let build_constraint = || -> Result<Option<Constraint>, String> {
-            let constraint = Constraint::from_request(body.get("constraint").unwrap_or(&Py::Null), Arc::clone(&token_bytes),
-                                                      &end_tokens, thinking)?;
+            let constraint = if self.muse {
+                let held = Constraint::from_request(
+                    body.get("constraint").unwrap_or(&Py::Null),
+                    Arc::clone(&token_bytes),
+                    &end_tokens,
+                    false,
+                )?;
+                match (held, thinking, text.added_token("<|eom|>")) {
+                    (Some(held), true, Some(eom)) => Some(held.with_muse_thinking(eom)),
+                    (held, _, _) => held,
+                }
+            } else {
+                Constraint::from_request(
+                    body.get("constraint").unwrap_or(&Py::Null),
+                    Arc::clone(&token_bytes),
+                    &end_tokens,
+                    thinking,
+                )?
+            };
             let constraint = Constraint::suppressing(constraint, body.get("suppress").unwrap_or(&Py::Null), Arc::clone(&token_bytes))?;
             // (a reply that does not reason: the template's `</think>` refused, as no text of it. One that reasons may write it again
             //  after its answer, and that ends the reply (generate_guarded's `close_ends`): refused there, the model that believed it

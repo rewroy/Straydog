@@ -122,11 +122,46 @@ size_t gemv_q8_global_bytes(const Device& d, const FixedGemv& list, const float*
     }
     return bytes;
 }
+// Bitwise-exact lanes-wave INT8 WMMA path for 5..16 vectors over Q8 formats (gemv_q8_wmma.hpp).
+bool gemv_q8_wmma_try(Device& d, const FixedGemv& list, const float* input, size_t vectors,
+                      float* output, const LinkTail* tail) {
+    if (!d.q8_wmma || vectors < 5 || vectors > 16 || !d.q8_stage || !list.count ||
+        d.stream == d.side_stream || d.stream == d.helper_stream || (tail && list.count != 1))
+        return false;
+    const Matrix& first = list.items[0].matrix;
+    const bool taken = (d.q8_decode && gemv_q8_kind_taken(first.kind)) || (d.q8_wide && gemv_q8_wide_kind(first.kind));
+    if (!taken || first.cols % 256 || reinterpret_cast<uintptr_t>(input + first.input_offset) % 16 ||
+        (vectors > 1 && list.input_stride % 4))
+        return false;
+    const size_t stride = first.cols / 4 + first.cols / 32 * (gemv_q8_needs_sum(first.kind) ? 2 : 1);
+    if (size_t(16) * stride * 4 > d.q8_stage_bytes) return false;
+    for (unsigned i = 0; i < list.count; ++i) {
+        const Matrix& m = list.items[i].matrix;
+        const unsigned l = list.items[i].lanes;
+        if ((l != 2u && l != 4u && l != 8u && l != 16u && l != 32u) ||
+            m.kind != first.kind || m.cols != first.cols || m.input_offset != first.input_offset)
+            return false;
+    }
+    #define SD_Q8_WMMA(format) launch_gemv_q8_wmma<format>(d.stream, list, input, vectors, d.q8_stage, output, tail);
+    switch (first.kind) {
+        case 13: SD_Q8_WMMA(13) break;
+        case 12: SD_Q8_WMMA(12) break;
+        case 14: SD_Q8_WMMA(14) break;
+        case 23: SD_Q8_WMMA(23) break;
+        default: SD_Q8_WMMA(8) break;
+    }
+    #undef SD_Q8_WMMA
+    check(hipGetLastError());
+    return true;
+}
 // The Q8 kernel for V vectors through a list's matrices of a kind it takes (with a tail: one vector
 // through one matrix); false (nothing launched) otherwise. (A list's waves: its last item's first
 // wave and waves.)
 template<int V>
 bool gemv_q8_launch(Device& d, const FixedGemv& list_in, const float* input, float* output, const LinkTail* tail) {
+    if constexpr (V >= 5) {
+        if (gemv_q8_wmma_try(d, list_in, input, size_t(V), output, tail)) return true;
+    }
     bool diff_input = false;
     const size_t lds = gemv_q8_input(d, list_in, input, V, tail ? nullptr : &diff_input);
     // Prefer K-tiled L2-staged Q8 GEMV when LDS overflows, when wide V >= 2 exceeds 24 KiB LDS,
@@ -212,7 +247,7 @@ size_t gemv_q8_mixed_input(const Device& d, const FixedGemv& list, const float* 
         }
     }
     const size_t lds = vectors * words * 4;
-    if (!has_bf16 && vectors >= 5 && lds > 32768 && d.q8_stage) return 0;
+    if (!has_bf16 && vectors >= 5 && d.q8_stage && (d.q8_wmma || lds > 32768)) return 0;
     return wide && lds <= gemv_q8_lds_limit ? lds : 0;
 }
 template<int V>
@@ -407,6 +442,7 @@ bool gemv_q8_wide_try(Device& d, const Matrix* matrices, size_t count, const flo
     list.count = uint32_t(count);
     list.input_stride = uint32_t(input_stride);
     list.output_stride = uint32_t(output_stride);
+    if (gemv_q8_wmma_try(d, list, input, vectors, output, tail)) return true;
     if (gemv_q8_global_bytes(d, list, input, vectors) == 0) return false;
     const unsigned blocks = unsigned((waves + 7) / 8);
     #define SD_Q8_WIDE(format) launch_gemv_q8_global_wide<format>(blocks, d.stream, list, input, vectors, d.q8_stage, output, tail);

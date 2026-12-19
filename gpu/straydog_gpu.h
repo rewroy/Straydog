@@ -156,8 +156,9 @@ int sd_transfer_counts(void* handle, uint64_t* counts);
 
 /* Matrix products */
 int sd_gemm_options(void* handle, uint64_t minimum_batch, int half_precision);
-// Decode options (RDNA4 only), flags: 1 a decode row's Q5_K/Q8_0 GEMVs and IQ2 experts' gate/up on the Q8
-// kernels; 2 a decode or verify pass's index scores and attention scores through WMMA (FP16 operands, F32 sums).
+// Decode options, flags: 1 a decode row's Q5_K/Q8_0 GEMVs and IQ2 experts' gate/up on the Q8
+// kernels (RDNA4); 2 a decode or verify pass's index and attention scores through WMMA (RDNA4);
+// 4 wide Q8 GEMV kernels; 8 bitwise-exact lanes-wave INT8 WMMA for 5..16-vector Q8 GEMV (RDNA4 / CUDA sm_80+).
 int sd_decode_options(void* handle, int flags);
 // Prompt-read options (RDNA4 only), flags: 1 a prompt pass's DeltaNet layers scan in chunks of 16 tokens (the same recurrence, its sums
 // in another order, the products against the state on the matrix cores in bf16 pieces that carry F32's bits), for a read long enough
