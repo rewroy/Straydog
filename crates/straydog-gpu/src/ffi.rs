@@ -3820,3 +3820,171 @@ unsafe extern "C" {
         drafter: *mut ::std::os::raw::c_void,
     ) -> ::std::os::raw::c_int;
 }
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sd_nemo_moe_split {
+    pub ffn_first: u64,
+    pub ffn_rows: u64,
+    pub hidden_first: u64,
+    pub hidden_rows: u64,
+    pub stages: ::std::os::raw::c_int,
+}
+unsafe extern "C" {
+    pub fn sd_op_nemo_hc_read(
+        handle: *mut ::std::os::raw::c_void,
+        streams: *const f32,
+        rows: u64,
+        width: u64,
+        w0: *const f32,
+        norm0: *const f32,
+        out0: *mut f32,
+        w1: *const f32,
+        norm1: *const f32,
+        out1: *mut f32,
+        eps: f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_nemo_hc_write(
+        handle: *mut ::std::os::raw::c_void,
+        streams: *mut f32,
+        rows: u64,
+        width: u64,
+        mix: *const f32,
+        w: *const f32,
+        update: *const f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_nemo_layernorm(
+        handle: *mut ::std::os::raw::c_void,
+        input: *const f32,
+        weight: *const f32,
+        bias: *const f32,
+        rows: u64,
+        width: u64,
+        eps: f32,
+        output: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_nemo_clamped_relu2(
+        handle: *mut ::std::os::raw::c_void,
+        input: *const f32,
+        count: u64,
+        clamp: f32,
+        output: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_nemo_gdp_scratch_bytes(heads: u64, steps: u64) -> u64;
+}
+unsafe extern "C" {
+    pub fn sd_op_nemo_gdp(
+        handle: *mut ::std::os::raw::c_void,
+        qkv: *mut f32,
+        conv_history: *mut f32,
+        conv_taps: *const f32,
+        gate: *const f32,
+        alpha: *const f32,
+        beta: *const f32,
+        dt_bias: *const f32,
+        ssm_a: *const f32,
+        ssm_norm: *const f32,
+        state: *mut f32,
+        heads: u64,
+        steps: u64,
+        decay_min: f32,
+        l2_eps: f32,
+        rms_eps: f32,
+        scratch: *mut f32,
+        scratch_bytes: u64,
+        output: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_nemo_kv_append(
+        handle: *mut ::std::os::raw::c_void,
+        k: *const f32,
+        v: *const f32,
+        idx_k: *const f32,
+        positions: *const i32,
+        rows: u64,
+        kv_dim: u64,
+        idx_dim: u64,
+        k_cache: *mut ::std::os::raw::c_void,
+        v_cache: *mut ::std::os::raw::c_void,
+        idx_k_cache: *mut ::std::os::raw::c_void,
+        cache_rows: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_nemo_mqa_attention(
+        handle: *mut ::std::os::raw::c_void,
+        q: *const f32,
+        k_cache: *const ::std::os::raw::c_void,
+        v_cache: *const ::std::os::raw::c_void,
+        cache_rows: u64,
+        positions: *const i32,
+        selected: *const i32,
+        top_k: u64,
+        rows: u64,
+        heads: u64,
+        dim: u64,
+        scale: f32,
+        scratch: *mut f32,
+        scratch_bytes: u64,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_nemo_experts_2role(
+        handle: *mut ::std::os::raw::c_void,
+        bases: *const u64,
+        table: *const u64,
+        table_count: u64,
+        ids: *const i32,
+        slot_bytes: u64,
+        offsets: *const u64,
+        kinds: *const ::std::os::raw::c_int,
+        hidden: u64,
+        ffn: u64,
+        rows: u64,
+        top_k: u64,
+        input: *const f32,
+        input_stride: u64,
+        weights: *const f32,
+        clamp: f32,
+        accumulate: ::std::os::raw::c_int,
+        product: *mut f32,
+        out: *mut f32,
+        out_stride: u64,
+        split: *const sd_nemo_moe_split,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_nemo_experts_grouped(
+        handle: *mut ::std::os::raw::c_void,
+        bases: *const u64,
+        firsts: *const u32,
+        counts: *const u32,
+        num_experts: u64,
+        slot_bytes: u64,
+        offsets: *const u64,
+        kinds: *const ::std::os::raw::c_int,
+        hidden: u64,
+        ffn: u64,
+        total_routes: u64,
+        route_tokens: *const i32,
+        route_weights: *const f32,
+        input: *const f32,
+        input_stride: u64,
+        clamp: f32,
+        product: *mut f32,
+        out: *mut f32,
+        out_stride: u64,
+        tables: *mut ::std::os::raw::c_void,
+        table_bytes: u64,
+        split: *const sd_nemo_moe_split,
+    ) -> ::std::os::raw::c_int;
+}

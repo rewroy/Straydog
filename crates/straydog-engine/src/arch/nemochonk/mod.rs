@@ -259,6 +259,9 @@ impl Hparams {
     }
 }
 
+#[cfg(all(test, any(feature = "cuda", feature = "hip")))]
+mod ops_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
