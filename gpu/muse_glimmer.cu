@@ -50,10 +50,36 @@ __global__ void __launch_bounds__(256) muse_kv_append_kernel(
 }
 
 // -----------------------------------------------------------------------------
-// 1b. Fused QK-RMSNorm + optional interleaved RoPE (adjacent pairs) + FP16 KV append
-//     head_dim == 128, blockDim.x == 128 (4 warps of 32 lanes).
+// 1b. Fused QK-RMSNorm + optional interleaved RoPE (adjacent pairs) + FP16 / Q8_0 KV append
+//     head_dim == 128, blockDim.x == 128 (4 warps of 32 lanes = 4 Q8_0 groups of 32).
 //     Grid: (q_heads + kv_heads, rows). Eliminates 4 kernels + 3x Q/K VRAM roundtrips/layer!
 // -----------------------------------------------------------------------------
+constexpr size_t MUSE_KV_Q8_HEAD_BYTES = 144; // 128 int8 + 4 __half group-32 scales + 8B pad (16B aligned)
+
+__device__ __forceinline__ uint2 muse_q8_unpack4_bits(uint32_t w, float sc) {
+    const float f0 = float(int8_t(w & 0xFFu)) * sc;
+    const float f1 = float(int8_t((w >> 8) & 0xFFu)) * sc;
+    const float f2 = float(int8_t((w >> 16) & 0xFFu)) * sc;
+    const float f3 = float(int8_t(w >> 24)) * sc;
+    const __half2 h01 = __floats2half2_rn(f0, f1);
+    const __half2 h23 = __floats2half2_rn(f2, f3);
+    uint2 out;
+    std::memcpy(&out.x, &h01, 4);
+    std::memcpy(&out.y, &h23, 4);
+    return out;
+}
+
+__device__ __forceinline__ void muse_q8_unpack16_to_half(const uint8_t* head_ptr, unsigned c8, __half* dst) {
+    const uint4 q16 = *reinterpret_cast<const uint4*>(head_ptr + c8 * 16u);
+    const float sc = __half2float(reinterpret_cast<const __half*>(head_ptr + 128)[c8 >> 1]);
+    uint2* dst2 = reinterpret_cast<uint2*>(dst);
+    dst2[0] = muse_q8_unpack4_bits(q16.x, sc);
+    dst2[1] = muse_q8_unpack4_bits(q16.y, sc);
+    dst2[2] = muse_q8_unpack4_bits(q16.z, sc);
+    dst2[3] = muse_q8_unpack4_bits(q16.w, sc);
+}
+
+template <bool KV_Q8>
 __global__ void __launch_bounds__(128) muse_qk_norm_rope_kv_kernel(
     float* __restrict__ q,
     const float* __restrict__ k,
@@ -67,8 +93,8 @@ __global__ void __launch_bounds__(128) muse_qk_norm_rope_kv_kernel(
     size_t kv_heads,
     float eps,
     int apply_rope,
-    __half* __restrict__ k_cache,
-    __half* __restrict__ v_cache,
+    void* __restrict__ k_cache,
+    void* __restrict__ v_cache,
     size_t cache_rows,
     int is_ring) {
     SD_KERNEL_ACQUIRE;
@@ -125,9 +151,40 @@ __global__ void __launch_bounds__(128) muse_qk_norm_rope_kv_kernel(
             const size_t slot = is_ring ? (size_t(pos) % cache_rows) : size_t(pos);
             if (slot < cache_rows) {
                 const size_t kvh = blk - q_heads;
-                const size_t dst = (slot * kv_heads + kvh) * 128 + tid;
-                k_cache[dst] = __float2half_rn(val);
-                v_cache[dst] = __float2half_rn(v[kv_off]);
+                if constexpr (KV_Q8) {
+                    const float vv = v[kv_off];
+                    float k_top = fabsf(val);
+                    float v_top = fabsf(vv);
+                    #pragma unroll
+                    for (unsigned off = 16; off > 0; off >>= 1) {
+                        k_top = fmaxf(k_top, __shfl_xor(k_top, off, 32));
+                        v_top = fmaxf(v_top, __shfl_xor(v_top, off, 32));
+                    }
+                    const __half k_h = __float2half_rn(k_top * (1.0f / 127.0f));
+                    const __half v_h = __float2half_rn(v_top * (1.0f / 127.0f));
+                    const float k_sc = __half2float(k_h);
+                    const float v_sc = __half2float(v_h);
+                    const float k_inv = (k_sc > 0.0f) ? (1.0f / k_sc) : 0.0f;
+                    const float v_inv = (v_sc > 0.0f) ? (1.0f / v_sc) : 0.0f;
+                    const int kq_i = max(-127, min(127, int(rintf(val * k_inv))));
+                    const int vq_i = max(-127, min(127, int(rintf(vv * v_inv))));
+                    uint8_t* k_dst = static_cast<uint8_t*>(k_cache) + (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
+                    uint8_t* v_dst = static_cast<uint8_t*>(v_cache) + (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
+                    reinterpret_cast<int8_t*>(k_dst)[tid] = int8_t(kq_i);
+                    reinterpret_cast<int8_t*>(v_dst)[tid] = int8_t(vq_i);
+                    if (lane == 0u) {
+                        reinterpret_cast<__half*>(k_dst + 128)[warp] = k_h;
+                        reinterpret_cast<__half*>(v_dst + 128)[warp] = v_h;
+                    }
+                    if (tid == 0u) {
+                        *reinterpret_cast<uint64_t*>(k_dst + 136) = 0ull;
+                        *reinterpret_cast<uint64_t*>(v_dst + 136) = 0ull;
+                    }
+                } else {
+                    const size_t dst = (slot * kv_heads + kvh) * 128 + tid;
+                    static_cast<__half*>(k_cache)[dst] = __float2half_rn(val);
+                    static_cast<__half*>(v_cache)[dst] = __float2half_rn(v[kv_off]);
+                }
             }
         }
     }
@@ -481,11 +538,11 @@ __global__ void __launch_bounds__(256) muse_tap_copy_kernel(
 //    greedy parity across all draft widths!) while sharing one K/V VRAM load across TILE_Q rows,
 //    keeping all 64 CUs busy from SWA 2048 through 262K, and exiting idle splits with 0 global writes.
 // -----------------------------------------------------------------------------
-template <int TILE_Q, int G_PER_WARP>
+template <int TILE_Q, int G_PER_WARP, bool KV_Q8>
 __global__ void __launch_bounds__(256) muse_gqa_flash_kernel(
     const float* __restrict__ q,
-    const __half* __restrict__ k_cache,
-    const __half* __restrict__ v_cache,
+    const void* __restrict__ k_cache,
+    const void* __restrict__ v_cache,
     size_t cache_rows,
     const int32_t* __restrict__ positions,
     size_t window,
@@ -607,9 +664,21 @@ __global__ void __launch_bounds__(256) muse_gqa_flash_kernel(
             const size_t t = k_base + row_off;
             if (t >= min_start) {
                 const size_t slot = (window > 0) ? (t % cache_rows) : t;
-                const size_t kv_off = (slot * kv_heads + kvh) * 128 + d0;
-                *reinterpret_cast<uint2*>(&smem_k[row_off][d0]) = *reinterpret_cast<const uint2*>(k_cache + kv_off);
-                *reinterpret_cast<uint2*>(&smem_v[row_off][d0]) = *reinterpret_cast<const uint2*>(v_cache + kv_off);
+                if constexpr (KV_Q8) {
+                    const size_t head_off = (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
+                    const uint8_t* kp = static_cast<const uint8_t*>(k_cache) + head_off;
+                    const uint8_t* vp = static_cast<const uint8_t*>(v_cache) + head_off;
+                    const uint32_t kw = *reinterpret_cast<const uint32_t*>(kp + d0);
+                    const uint32_t vw = *reinterpret_cast<const uint32_t*>(vp + d0);
+                    const float ks = __half2float(reinterpret_cast<const __half*>(kp + 128)[lane >> 3]);
+                    const float vs = __half2float(reinterpret_cast<const __half*>(vp + 128)[lane >> 3]);
+                    *reinterpret_cast<uint2*>(&smem_k[row_off][d0]) = muse_q8_unpack4_bits(kw, ks);
+                    *reinterpret_cast<uint2*>(&smem_v[row_off][d0]) = muse_q8_unpack4_bits(vw, vs);
+                } else {
+                    const size_t kv_off = (slot * kv_heads + kvh) * 128 + d0;
+                    *reinterpret_cast<uint2*>(&smem_k[row_off][d0]) = *reinterpret_cast<const uint2*>(static_cast<const __half*>(k_cache) + kv_off);
+                    *reinterpret_cast<uint2*>(&smem_v[row_off][d0]) = *reinterpret_cast<const uint2*>(static_cast<const __half*>(v_cache) + kv_off);
+                }
             }
         }
         __syncthreads();
@@ -836,11 +905,11 @@ __device__ __forceinline__ void gqa_wmma_mma16(float (&c)[4], uint32_t a0, uint3
 }
 #endif
 
-template<int TILE_Q>
+template<int TILE_Q, bool KV_Q8>
 __global__ void __launch_bounds__(128) muse_gqa_wmma_kernel(
     const float* __restrict__ q,
-    const __half* __restrict__ k_cache,
-    const __half* __restrict__ v_cache,
+    const void* __restrict__ k_cache,
+    const void* __restrict__ v_cache,
     size_t cache_rows,
     const int32_t* __restrict__ positions,
     size_t window,
@@ -955,19 +1024,36 @@ __global__ void __launch_bounds__(128) muse_gqa_wmma_kernel(
         const size_t k_base = tile << 5;
         const size_t tile_len = min(size_t(TILE_K), max_n_kv - k_base);
 
-        // Cooperative 128-bit K load into smem_kv (32 x 128 halfs = 512 uint4s -> 4 iters/thread).
-        for (unsigned idx = tid; idx < 32u * 16u; idx += 128u) {
-            const unsigned j = idx >> 4;
-            const unsigned d8 = (idx & 15u) << 3;
-            uint4 kv = make_uint4(0u, 0u, 0u, 0u);
-            if (j < tile_len) {
-                const size_t t = k_base + j;
-                if (t >= min_start) {
+        // Cooperative K load into smem_kv (FP16: 512 uint4s; Q8_0: 256 uint4s -> 1.78x less bandwidth!).
+        if constexpr (KV_Q8) {
+            for (unsigned idx = tid; idx < 32u * 8u; idx += 128u) {
+                const unsigned j = idx >> 3;
+                const unsigned c8 = idx & 7u;
+                __half* dst = &smem_kv[j][c8 * 16u];
+                if (j < tile_len && (k_base + j) >= min_start) {
+                    const size_t t = k_base + j;
                     const size_t slot = (window > 0) ? (t % cache_rows) : t;
-                    kv = *reinterpret_cast<const uint4*>(k_cache + (slot * kv_heads + kvh) * 128 + d8);
+                    const uint8_t* kp = static_cast<const uint8_t*>(k_cache) + (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
+                    muse_q8_unpack16_to_half(kp, c8, dst);
+                } else {
+                    *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+                    *reinterpret_cast<uint4*>(dst + 8) = make_uint4(0u, 0u, 0u, 0u);
                 }
             }
-            *reinterpret_cast<uint4*>(&smem_kv[j][d8]) = kv;
+        } else {
+            for (unsigned idx = tid; idx < 32u * 16u; idx += 128u) {
+                const unsigned j = idx >> 4;
+                const unsigned d8 = (idx & 15u) << 3;
+                uint4 kv = make_uint4(0u, 0u, 0u, 0u);
+                if (j < tile_len) {
+                    const size_t t = k_base + j;
+                    if (t >= min_start) {
+                        const size_t slot = (window > 0) ? (t % cache_rows) : t;
+                        kv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(k_cache) + (slot * kv_heads + kvh) * 128 + d8);
+                    }
+                }
+                *reinterpret_cast<uint4*>(&smem_kv[j][d8]) = kv;
+            }
         }
         __syncthreads();
 
@@ -1062,19 +1148,36 @@ __global__ void __launch_bounds__(128) muse_gqa_wmma_kernel(
         }
 
         if (any_active) {
-            // Cooperative 128-bit V load into smem_kv (reusing K's LDS buffer!).
-            for (unsigned idx = tid; idx < 32u * 16u; idx += 128u) {
-                const unsigned j = idx >> 4;
-                const unsigned d8 = (idx & 15u) << 3;
-                uint4 vv = make_uint4(0u, 0u, 0u, 0u);
-                if (j < tile_len) {
-                    const size_t t = k_base + j;
-                    if (t >= min_start) {
+            // Cooperative V load into smem_kv (reusing K's LDS buffer!).
+            if constexpr (KV_Q8) {
+                for (unsigned idx = tid; idx < 32u * 8u; idx += 128u) {
+                    const unsigned j = idx >> 3;
+                    const unsigned c8 = idx & 7u;
+                    __half* dst = &smem_kv[j][c8 * 16u];
+                    if (j < tile_len && (k_base + j) >= min_start) {
+                        const size_t t = k_base + j;
                         const size_t slot = (window > 0) ? (t % cache_rows) : t;
-                        vv = *reinterpret_cast<const uint4*>(v_cache + (slot * kv_heads + kvh) * 128 + d8);
+                        const uint8_t* vp = static_cast<const uint8_t*>(v_cache) + (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
+                        muse_q8_unpack16_to_half(vp, c8, dst);
+                    } else {
+                        *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+                        *reinterpret_cast<uint4*>(dst + 8) = make_uint4(0u, 0u, 0u, 0u);
                     }
                 }
-                *reinterpret_cast<uint4*>(&smem_kv[j][d8]) = vv;
+            } else {
+                for (unsigned idx = tid; idx < 32u * 16u; idx += 128u) {
+                    const unsigned j = idx >> 4;
+                    const unsigned d8 = (idx & 15u) << 3;
+                    uint4 vv = make_uint4(0u, 0u, 0u, 0u);
+                    if (j < tile_len) {
+                        const size_t t = k_base + j;
+                        if (t >= min_start) {
+                            const size_t slot = (window > 0) ? (t % cache_rows) : t;
+                            vv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(v_cache) + (slot * kv_heads + kvh) * 128 + d8);
+                        }
+                    }
+                    *reinterpret_cast<uint4*>(&smem_kv[j][d8]) = vv;
+                }
             }
             __syncthreads();
 
@@ -1191,15 +1294,15 @@ __global__ void __launch_bounds__(128) muse_gqa_wmma_kernel(
     }
 }
 
-// Low-LDS register-Q/S packed-GQA-16 FP16 WMMA verify kernel (`TILE_Q = 2..8`, 1 warp per query row).
+// Low-LDS register-Q/S packed-GQA-16 FP16 WMMA verify kernel (`TILE_Q = 2..16`, 1 warp per query row).
 // Keeps Q*scale, S (exact two-half sum s_lo + s_hi), softmax state, and O_acc in registers:
-// LDS drops from 45.5 KiB (1 CTA/CU) to 11..18.5 KiB (3..4 CTAs/CU), barriers drop from 15 to 4/tile,
-// and TILE_Q=8 cuts d15 (16 rows) from 3 KV passes to 2 while remaining 100% bitwise identical to TILE_Q=1.
-template<int TILE_Q>
+// LDS stays at 8.5 KiB CUDA / 11..28.5 KiB RDNA4, barriers drop to 4/tile, and TILE_Q=16 reads the
+// entire KV cache in ONE single pass for d15 while remaining 100% bitwise identical to TILE_Q=1.
+template<int TILE_Q, bool KV_Q8>
 __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
     const float* __restrict__ q,
-    const __half* __restrict__ k_cache,
-    const __half* __restrict__ v_cache,
+    const void* __restrict__ k_cache,
+    const void* __restrict__ v_cache,
     size_t cache_rows,
     const int32_t* __restrict__ positions,
     size_t window,
@@ -1324,19 +1427,36 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
         const size_t k_base = tile << 5;
         const size_t tile_len = min(size_t(32), max_n_kv - k_base);
 
-        // Cooperative 128-bit K load into smem_kv.
-        for (unsigned idx = tid; idx < 32u * 16u; idx += THREADS) {
-            const unsigned j = idx >> 4;
-            const unsigned d8 = (idx & 15u) << 3;
-            uint4 kv = make_uint4(0u, 0u, 0u, 0u);
-            if (j < tile_len) {
-                const size_t t = k_base + j;
-                if (t >= min_start) {
+        // Cooperative K load into smem_kv (FP16: 512 uint4s; Q8_0: 256 uint4s -> 1.78x less bandwidth!).
+        if constexpr (KV_Q8) {
+            for (unsigned idx = tid; idx < 32u * 8u; idx += THREADS) {
+                const unsigned j = idx >> 3;
+                const unsigned c8 = idx & 7u;
+                __half* dst = &smem_kv[j][c8 * 16u];
+                if (j < tile_len && (k_base + j) >= min_start) {
+                    const size_t t = k_base + j;
                     const size_t slot = (window > 0) ? (t % cache_rows) : t;
-                    kv = *reinterpret_cast<const uint4*>(k_cache + (slot * kv_heads + kvh) * 128 + d8);
+                    const uint8_t* kp = static_cast<const uint8_t*>(k_cache) + (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
+                    muse_q8_unpack16_to_half(kp, c8, dst);
+                } else {
+                    *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+                    *reinterpret_cast<uint4*>(dst + 8) = make_uint4(0u, 0u, 0u, 0u);
                 }
             }
-            *reinterpret_cast<uint4*>(&smem_kv[j][d8]) = kv;
+        } else {
+            for (unsigned idx = tid; idx < 32u * 16u; idx += THREADS) {
+                const unsigned j = idx >> 4;
+                const unsigned d8 = (idx & 15u) << 3;
+                uint4 kv = make_uint4(0u, 0u, 0u, 0u);
+                if (j < tile_len) {
+                    const size_t t = k_base + j;
+                    if (t >= min_start) {
+                        const size_t slot = (window > 0) ? (t % cache_rows) : t;
+                        kv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(k_cache) + (slot * kv_heads + kvh) * 128 + d8);
+                    }
+                }
+                *reinterpret_cast<uint4*>(&smem_kv[j][d8]) = kv;
+            }
         }
         __syncthreads();
 
@@ -1516,19 +1636,36 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
         __syncthreads();
 #endif
 
-        // Cooperative 128-bit V load into smem_kv (reusing K's LDS buffer).
-        for (unsigned idx = tid; idx < 32u * 16u; idx += THREADS) {
-            const unsigned j = idx >> 4;
-            const unsigned d8 = (idx & 15u) << 3;
-            uint4 vv = make_uint4(0u, 0u, 0u, 0u);
-            if (j < tile_len) {
-                const size_t t = k_base + j;
-                if (t >= min_start) {
+        // Cooperative V load into smem_kv (reusing K's LDS buffer).
+        if constexpr (KV_Q8) {
+            for (unsigned idx = tid; idx < 32u * 8u; idx += THREADS) {
+                const unsigned j = idx >> 3;
+                const unsigned c8 = idx & 7u;
+                __half* dst = &smem_kv[j][c8 * 16u];
+                if (j < tile_len && (k_base + j) >= min_start) {
+                    const size_t t = k_base + j;
                     const size_t slot = (window > 0) ? (t % cache_rows) : t;
-                    vv = *reinterpret_cast<const uint4*>(v_cache + (slot * kv_heads + kvh) * 128 + d8);
+                    const uint8_t* vp = static_cast<const uint8_t*>(v_cache) + (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
+                    muse_q8_unpack16_to_half(vp, c8, dst);
+                } else {
+                    *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+                    *reinterpret_cast<uint4*>(dst + 8) = make_uint4(0u, 0u, 0u, 0u);
                 }
             }
-            *reinterpret_cast<uint4*>(&smem_kv[j][d8]) = vv;
+        } else {
+            for (unsigned idx = tid; idx < 32u * 16u; idx += THREADS) {
+                const unsigned j = idx >> 4;
+                const unsigned d8 = (idx & 15u) << 3;
+                uint4 vv = make_uint4(0u, 0u, 0u, 0u);
+                if (j < tile_len) {
+                    const size_t t = k_base + j;
+                    if (t >= min_start) {
+                        const size_t slot = (window > 0) ? (t % cache_rows) : t;
+                        vv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(v_cache) + (slot * kv_heads + kvh) * 128 + d8);
+                    }
+                }
+                *reinterpret_cast<uint4*>(&smem_kv[j][d8]) = vv;
+            }
         }
         __syncthreads();
 
@@ -1630,10 +1767,11 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
 // 256 threads = 8 warps = 8 query rows per CTA (1 warp owns all 16 Q heads of one query row,
 // sharing 32-key K/V LDS loads across 128 query vectors). Scaled Q (FP16) and O_acc (FP32) stay
 // in registers (17 KiB CUDA / 27 KiB RDNA4), with zero scratch traffic and batch-invariant tiles.
+template<bool KV_Q8>
 __global__ void __launch_bounds__(256) muse_gqa_prefill_wmma_kernel(
     const float* __restrict__ q,
-    const __half* __restrict__ k_cache,
-    const __half* __restrict__ v_cache,
+    const void* __restrict__ k_cache,
+    const void* __restrict__ v_cache,
     size_t cache_rows,
     const int32_t* __restrict__ positions,
     size_t window,
@@ -1744,23 +1882,42 @@ __global__ void __launch_bounds__(256) muse_gqa_prefill_wmma_kernel(
         const size_t k_base = tile << 5;
         const size_t tile_len = min(size_t(32), max_n_kv - k_base);
 
-        // Cooperative 128-bit K & V load into smem_k / smem_v (2 K + 2 V uint4s per thread).
-        for (unsigned idx = tid; idx < 32u * 16u; idx += 256u) {
-            const unsigned j = idx >> 4;
-            const unsigned d8 = (idx & 15u) << 3;
-            uint4 kv = make_uint4(0u, 0u, 0u, 0u);
-            uint4 vv = make_uint4(0u, 0u, 0u, 0u);
-            if (j < tile_len) {
+        // Cooperative K & V load into smem_k / smem_v (Q8_0: 1 K + 1 V uint4/thread; FP16: 2 K + 2 V).
+        if constexpr (KV_Q8) {
+            const unsigned j = tid >> 3;
+            const unsigned c8 = tid & 7u;
+            __half* dst_k = &smem_k[j][c8 * 16u];
+            __half* dst_v = &smem_v[j][c8 * 16u];
+            if (j < tile_len && (k_base + j) >= min_start) {
                 const size_t t = k_base + j;
-                if (t >= min_start) {
-                    const size_t slot = (window > 0) ? (t % cache_rows) : t;
-                    const size_t base = (slot * kv_heads + kvh) * 128 + d8;
-                    kv = *reinterpret_cast<const uint4*>(k_cache + base);
-                    vv = *reinterpret_cast<const uint4*>(v_cache + base);
-                }
+                const size_t slot = (window > 0) ? (t % cache_rows) : t;
+                const size_t off = (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
+                muse_q8_unpack16_to_half(static_cast<const uint8_t*>(k_cache) + off, c8, dst_k);
+                muse_q8_unpack16_to_half(static_cast<const uint8_t*>(v_cache) + off, c8, dst_v);
+            } else {
+                *reinterpret_cast<uint4*>(dst_k) = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(dst_k + 8) = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(dst_v) = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(dst_v + 8) = make_uint4(0u, 0u, 0u, 0u);
             }
-            *reinterpret_cast<uint4*>(&smem_k[j][d8]) = kv;
-            *reinterpret_cast<uint4*>(&smem_v[j][d8]) = vv;
+        } else {
+            for (unsigned idx = tid; idx < 32u * 16u; idx += 256u) {
+                const unsigned j = idx >> 4;
+                const unsigned d8 = (idx & 15u) << 3;
+                uint4 kv = make_uint4(0u, 0u, 0u, 0u);
+                uint4 vv = make_uint4(0u, 0u, 0u, 0u);
+                if (j < tile_len) {
+                    const size_t t = k_base + j;
+                    if (t >= min_start) {
+                        const size_t slot = (window > 0) ? (t % cache_rows) : t;
+                        const size_t base = (slot * kv_heads + kvh) * 128 + d8;
+                        kv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(k_cache) + base);
+                        vv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(v_cache) + base);
+                    }
+                }
+                *reinterpret_cast<uint4*>(&smem_k[j][d8]) = kv;
+                *reinterpret_cast<uint4*>(&smem_v[j][d8]) = vv;
+            }
         }
         __syncthreads();
 
@@ -2082,9 +2239,10 @@ __global__ void __launch_bounds__(128) muse_flash_pack_q_init_kernel(
     }
 }
 
+template<bool KV_Q8>
 __global__ void __launch_bounds__(32) muse_flash_gather_kv_kernel(
-    const __half* __restrict__ k_cache,
-    const __half* __restrict__ v_cache,
+    const void* __restrict__ k_cache,
+    const void* __restrict__ v_cache,
     size_t cache_rows,
     size_t kv_heads,
     size_t window,
@@ -2095,14 +2253,27 @@ __global__ void __launch_bounds__(32) muse_flash_gather_kv_kernel(
     SD_KERNEL_ACQUIRE;
     const size_t j = blockIdx.x;
     const size_t kvh = blockIdx.y;
-    const unsigned d0 = threadIdx.x * 4; // 32 lanes * 4 halfs = 128
+    const unsigned lane = threadIdx.x; // 0..31
+    const unsigned d0 = lane * 4;      // 32 lanes * 4 = 128
     if (j >= tile_len || kvh >= kv_heads) return;
     const size_t t = k_base + j;
     const size_t slot = (window > 0) ? (t % cache_rows) : t;
-    const size_t src = (slot * kv_heads + kvh) * 128 + d0;
     const size_t dst = (kvh * tile_len + j) * 128 + d0;
-    *reinterpret_cast<uint2*>(k_t + dst) = *reinterpret_cast<const uint2*>(k_cache + src);
-    *reinterpret_cast<uint2*>(v_t + dst) = *reinterpret_cast<const uint2*>(v_cache + src);
+    if constexpr (KV_Q8) {
+        const size_t head_off = (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
+        const uint8_t* kp = static_cast<const uint8_t*>(k_cache) + head_off;
+        const uint8_t* vp = static_cast<const uint8_t*>(v_cache) + head_off;
+        const uint32_t kw = *reinterpret_cast<const uint32_t*>(kp + d0);
+        const uint32_t vw = *reinterpret_cast<const uint32_t*>(vp + d0);
+        const float ks = __half2float(reinterpret_cast<const __half*>(kp + 128)[lane >> 3]);
+        const float vs = __half2float(reinterpret_cast<const __half*>(vp + 128)[lane >> 3]);
+        *reinterpret_cast<uint2*>(k_t + dst) = muse_q8_unpack4_bits(kw, ks);
+        *reinterpret_cast<uint2*>(v_t + dst) = muse_q8_unpack4_bits(vw, vs);
+    } else {
+        const size_t src = (slot * kv_heads + kvh) * 128 + d0;
+        *reinterpret_cast<uint2*>(k_t + dst) = *reinterpret_cast<const uint2*>(static_cast<const __half*>(k_cache) + src);
+        *reinterpret_cast<uint2*>(v_t + dst) = *reinterpret_cast<const uint2*>(static_cast<const __half*>(v_cache) + src);
+    }
 }
 
 __global__ void __launch_bounds__(128) muse_flash_softmax_rescale_kernel(
@@ -3945,12 +4116,15 @@ int sd_op_muse_qk_norm_rope_kv(void* handle, float* q, const float* k, const flo
                                const int32_t* positions, const float* rope_freqs,
                                uint64_t rows, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim,
                                float eps, int apply_rope,
-                               void* k_cache, void* v_cache, uint64_t cache_rows, int is_ring) {
+                               void* k_cache, void* v_cache, uint64_t cache_rows, int is_ring, int kv_q8) {
     try {
         auto& d = device(handle);
         if (!rows || !q_heads || !kv_heads) return 0;
         if (head_dim != 128) throw std::runtime_error("muse_qk_norm_rope_kv requires head_dim == 128");
         const uint64_t kv_dim = kv_heads * head_dim;
+        const uint64_t kv_bytes = kv_q8
+            ? checked_product({cache_rows, kv_heads, uint64_t(MUSE_KV_Q8_HEAD_BYTES)})
+            : checked_product({cache_rows, kv_dim, uint64_t(2)});
         op_span(d, q, checked_floats({rows, q_heads, head_dim}), "muse_qk_norm_rope_kv q");
         op_span(d, k, checked_floats({rows, kv_dim}), "muse_qk_norm_rope_kv k");
         op_span(d, v, checked_floats({rows, kv_dim}), "muse_qk_norm_rope_kv v");
@@ -3958,14 +4132,20 @@ int sd_op_muse_qk_norm_rope_kv(void* handle, float* q, const float* k, const flo
         op_span(d, k_norm_w, checked_floats({head_dim}), "muse_qk_norm_rope_kv k_norm_w");
         op_span(d, positions, checked_floats({rows}), "muse_qk_norm_rope_kv positions");
         if (apply_rope) op_span(d, rope_freqs, checked_floats({head_dim / 2}), "muse_qk_norm_rope_kv rope_freqs");
-        op_span(d, k_cache, checked_product({cache_rows, kv_dim, uint64_t(2)}), "muse_qk_norm_rope_kv k_cache");
-        op_span(d, v_cache, checked_product({cache_rows, kv_dim, uint64_t(2)}), "muse_qk_norm_rope_kv v_cache");
+        op_span(d, k_cache, kv_bytes, "muse_qk_norm_rope_kv k_cache");
+        op_span(d, v_cache, kv_bytes, "muse_qk_norm_rope_kv v_cache");
         const dim3 grid(checked_dim(q_heads + kv_heads), checked_dim(rows));
-        muse_qk_norm_rope_kv_kernel<<<grid, 128, 0, d.stream>>>(
-            q, k, v, q_norm_w, k_norm_w, positions, rope_freqs,
-            size_t(rows), size_t(q_heads), size_t(kv_heads), eps, apply_rope,
-            static_cast<__half*>(k_cache), static_cast<__half*>(v_cache),
-            size_t(cache_rows), is_ring);
+        if (kv_q8) {
+            muse_qk_norm_rope_kv_kernel<true><<<grid, 128, 0, d.stream>>>(
+                q, k, v, q_norm_w, k_norm_w, positions, rope_freqs,
+                size_t(rows), size_t(q_heads), size_t(kv_heads), eps, apply_rope,
+                k_cache, v_cache, size_t(cache_rows), is_ring);
+        } else {
+            muse_qk_norm_rope_kv_kernel<false><<<grid, 128, 0, d.stream>>>(
+                q, k, v, q_norm_w, k_norm_w, positions, rope_freqs,
+                size_t(rows), size_t(q_heads), size_t(kv_heads), eps, apply_rope,
+                k_cache, v_cache, size_t(cache_rows), is_ring);
+        }
         check(hipGetLastError());
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -4010,7 +4190,7 @@ int sd_op_muse_tap_copy(void* handle, const float* x, float* tap,
 static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_cache, const void* v_cache,
                                    uint64_t cache_rows, const int32_t* positions, int64_t pos0_hint, uint64_t window,
                                    const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
-                                   uint64_t head_dim, float scale, float* scratch, uint64_t scratch_bytes,
+                                   uint64_t head_dim, float scale, int kv_q8, float* scratch, uint64_t scratch_bytes,
                                    float* out) {
     try {
         auto& d = device(handle);
@@ -4020,9 +4200,12 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
         const uint64_t q_per_kv = heads / kv_heads;
         if (q_per_kv > 16) throw std::runtime_error("muse_gqa_attention supports q_per_kv <= 16");
         const uint64_t kv_dim = kv_heads * head_dim;
+        const uint64_t kv_bytes = kv_q8
+            ? checked_product({cache_rows, kv_heads, uint64_t(MUSE_KV_Q8_HEAD_BYTES)})
+            : checked_product({cache_rows, kv_dim, uint64_t(2)});
         op_span(d, q, checked_floats({rows, heads, head_dim}), "muse_gqa_attention q");
-        op_span(d, k_cache, checked_product({cache_rows, kv_dim, uint64_t(2)}), "muse_gqa_attention k_cache");
-        op_span(d, v_cache, checked_product({cache_rows, kv_dim, uint64_t(2)}), "muse_gqa_attention v_cache");
+        op_span(d, k_cache, kv_bytes, "muse_gqa_attention k_cache");
+        op_span(d, v_cache, kv_bytes, "muse_gqa_attention v_cache");
         op_span(d, positions, checked_floats({rows}), "muse_gqa_attention positions");
         if (gate) op_span(d, gate, checked_floats({rows, heads, head_dim}), "muse_gqa_attention gate");
         op_span(d, out, checked_floats({rows, heads, head_dim}), "muse_gqa_attention out");
@@ -4069,10 +4252,17 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
 #endif
         if (use_prefill_fa2) {
             const dim3 grid(checked_dim((rows + 7) / 8), checked_dim(kv_heads));
-            muse_gqa_prefill_wmma_kernel<<<grid, 256, 0, d.stream>>>(
-                q, static_cast<const __half*>(k_cache), static_cast<const __half*>(v_cache),
-                size_t(cache_rows), positions, size_t(window), gate,
-                size_t(rows), size_t(heads), size_t(kv_heads), scale, out);
+            if (kv_q8) {
+                muse_gqa_prefill_wmma_kernel<true><<<grid, 256, 0, d.stream>>>(
+                    q, k_cache, v_cache,
+                    size_t(cache_rows), positions, size_t(window), gate,
+                    size_t(rows), size_t(heads), size_t(kv_heads), scale, out);
+            } else {
+                muse_gqa_prefill_wmma_kernel<false><<<grid, 256, 0, d.stream>>>(
+                    q, k_cache, v_cache,
+                    size_t(cache_rows), positions, size_t(window), gate,
+                    size_t(rows), size_t(heads), size_t(kv_heads), scale, out);
+            }
             check(hipGetLastError());
             return 0;
         }
@@ -4166,12 +4356,19 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
                         const size_t tile_len = std::min<size_t>(tk_chosen, max_n_kv - k_base);
                         // 8-element (16-byte) aligned leading dimension for Tensor Core / WMMA GEMMs.
                         const size_t ld_tile = (tile_len + 7) & ~size_t(7);
-                        // Gather contiguous FP16 K/V tile [kv_heads, tile_len, 128] (handling SWA ring wrap).
+                        // Gather contiguous FP16 K/V tile [kv_heads, tile_len, 128] (handling SWA ring wrap & Q8_0 KV).
                         const dim3 g_kv(checked_dim(tile_len), checked_dim(kv_heads));
-                        muse_flash_gather_kv_kernel<<<g_kv, 32, 0, d.stream>>>(
-                            static_cast<const __half*>(k_cache), static_cast<const __half*>(v_cache),
-                            size_t(cache_rows), size_t(kv_heads), size_t(window), k_base, tile_len,
-                            k_t, v_t);
+                        if (kv_q8) {
+                            muse_flash_gather_kv_kernel<true><<<g_kv, 32, 0, d.stream>>>(
+                                k_cache, v_cache,
+                                size_t(cache_rows), size_t(kv_heads), size_t(window), k_base, tile_len,
+                                k_t, v_t);
+                        } else {
+                            muse_flash_gather_kv_kernel<false><<<g_kv, 32, 0, d.stream>>>(
+                                k_cache, v_cache,
+                                size_t(cache_rows), size_t(kv_heads), size_t(window), k_base, tile_len,
+                                k_t, v_t);
+                        }
                         check(hipGetLastError());
 
                         // S[kvh, mq, ld_tile] = q_h[kvh, mq, 128] * k_t[kvh, tile_len, 128]^T
@@ -4228,31 +4425,63 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
             const dim3 grid(checked_dim(splits), checked_dim(kv_heads), checked_dim((rows + TQ - 1) / TQ));
             if (use_gqa_wmma) {
                 if constexpr (TQ == 1) {
-                    muse_gqa_wmma_kernel<1><<<grid, 128, 0, d.stream>>>(
-                        q, static_cast<const __half*>(k_cache), static_cast<const __half*>(v_cache),
-                        size_t(cache_rows), positions, size_t(window), gate,
-                        size_t(rows), size_t(heads), size_t(kv_heads),
-                        scale, splits, partial_out, partial_ml, out);
+                    if (kv_q8) {
+                        muse_gqa_wmma_kernel<1, true><<<grid, 128, 0, d.stream>>>(
+                            q, k_cache, v_cache,
+                            size_t(cache_rows), positions, size_t(window), gate,
+                            size_t(rows), size_t(heads), size_t(kv_heads),
+                            scale, splits, partial_out, partial_ml, out);
+                    } else {
+                        muse_gqa_wmma_kernel<1, false><<<grid, 128, 0, d.stream>>>(
+                            q, k_cache, v_cache,
+                            size_t(cache_rows), positions, size_t(window), gate,
+                            size_t(rows), size_t(heads), size_t(kv_heads),
+                            scale, splits, partial_out, partial_ml, out);
+                    }
                 } else {
-                    muse_gqa_wmma_verify_kernel<TQ><<<grid, 32 * TQ, 0, d.stream>>>(
-                        q, static_cast<const __half*>(k_cache), static_cast<const __half*>(v_cache),
-                        size_t(cache_rows), positions, size_t(window), gate,
-                        size_t(rows), size_t(heads), size_t(kv_heads),
-                        scale, splits, partial_out, partial_ml, out);
+                    if (kv_q8) {
+                        muse_gqa_wmma_verify_kernel<TQ, true><<<grid, 32 * TQ, 0, d.stream>>>(
+                            q, k_cache, v_cache,
+                            size_t(cache_rows), positions, size_t(window), gate,
+                            size_t(rows), size_t(heads), size_t(kv_heads),
+                            scale, splits, partial_out, partial_ml, out);
+                    } else {
+                        muse_gqa_wmma_verify_kernel<TQ, false><<<grid, 32 * TQ, 0, d.stream>>>(
+                            q, k_cache, v_cache,
+                            size_t(cache_rows), positions, size_t(window), gate,
+                            size_t(rows), size_t(heads), size_t(kv_heads),
+                            scale, splits, partial_out, partial_ml, out);
+                    }
                 }
             } else if constexpr (TQ <= 6) {
                 if (q_per_kv <= 8) {
-                    muse_gqa_flash_kernel<TQ, 1><<<grid, 256, 0, d.stream>>>(
-                        q, static_cast<const __half*>(k_cache), static_cast<const __half*>(v_cache),
-                        size_t(cache_rows), positions, size_t(window), gate,
-                        size_t(rows), size_t(heads), size_t(kv_heads), size_t(q_per_kv),
-                        scale, splits, partial_out, partial_ml, out);
+                    if (kv_q8) {
+                        muse_gqa_flash_kernel<TQ, 1, true><<<grid, 256, 0, d.stream>>>(
+                            q, k_cache, v_cache,
+                            size_t(cache_rows), positions, size_t(window), gate,
+                            size_t(rows), size_t(heads), size_t(kv_heads), size_t(q_per_kv),
+                            scale, splits, partial_out, partial_ml, out);
+                    } else {
+                        muse_gqa_flash_kernel<TQ, 1, false><<<grid, 256, 0, d.stream>>>(
+                            q, k_cache, v_cache,
+                            size_t(cache_rows), positions, size_t(window), gate,
+                            size_t(rows), size_t(heads), size_t(kv_heads), size_t(q_per_kv),
+                            scale, splits, partial_out, partial_ml, out);
+                    }
                 } else {
-                    muse_gqa_flash_kernel<TQ, 2><<<grid, 256, 0, d.stream>>>(
-                        q, static_cast<const __half*>(k_cache), static_cast<const __half*>(v_cache),
-                        size_t(cache_rows), positions, size_t(window), gate,
-                        size_t(rows), size_t(heads), size_t(kv_heads), size_t(q_per_kv),
-                        scale, splits, partial_out, partial_ml, out);
+                    if (kv_q8) {
+                        muse_gqa_flash_kernel<TQ, 2, true><<<grid, 256, 0, d.stream>>>(
+                            q, k_cache, v_cache,
+                            size_t(cache_rows), positions, size_t(window), gate,
+                            size_t(rows), size_t(heads), size_t(kv_heads), size_t(q_per_kv),
+                            scale, splits, partial_out, partial_ml, out);
+                    } else {
+                        muse_gqa_flash_kernel<TQ, 2, false><<<grid, 256, 0, d.stream>>>(
+                            q, k_cache, v_cache,
+                            size_t(cache_rows), positions, size_t(window), gate,
+                            size_t(rows), size_t(heads), size_t(kv_heads), size_t(q_per_kv),
+                            scale, splits, partial_out, partial_ml, out);
+                    }
                 }
             }
         };
@@ -4266,8 +4495,10 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
             launch_flash(std::integral_constant<int, 4>{});
         } else if (rows <= 6) {
             launch_flash(std::integral_constant<int, 6>{});
-        } else if (use_gqa_wmma) {
+        } else if (use_gqa_wmma && rows <= 8) {
             launch_flash(std::integral_constant<int, 8>{});
+        } else if (use_gqa_wmma) {
+            launch_flash(std::integral_constant<int, 16>{});
         } else {
             launch_flash(std::integral_constant<int, 6>{});
         }
@@ -4285,19 +4516,19 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
 int sd_op_muse_gqa_attention(void* handle, const float* q, const void* k_cache, const void* v_cache,
                              uint64_t cache_rows, const int32_t* positions, uint64_t window,
                              const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
-                             uint64_t head_dim, float scale, float* scratch, uint64_t scratch_bytes,
+                             uint64_t head_dim, float scale, int kv_q8, float* scratch, uint64_t scratch_bytes,
                              float* out) {
     return muse_gqa_attention_impl(handle, q, k_cache, v_cache, cache_rows, positions, -1, window, gate,
-                                   rows, heads, kv_heads, head_dim, scale, scratch, scratch_bytes, out);
+                                   rows, heads, kv_heads, head_dim, scale, kv_q8, scratch, scratch_bytes, out);
 }
 
 int sd_op_muse_gqa_attention_prefill(void* handle, const float* q, const void* k_cache, const void* v_cache,
                                      uint64_t cache_rows, const int32_t* positions, uint64_t pos0, uint64_t window,
                                      const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
-                                     uint64_t head_dim, float scale, float* scratch, uint64_t scratch_bytes,
+                                     uint64_t head_dim, float scale, int kv_q8, float* scratch, uint64_t scratch_bytes,
                                      float* out) {
     return muse_gqa_attention_impl(handle, q, k_cache, v_cache, cache_rows, positions, int64_t(pos0), window, gate,
-                                   rows, heads, kv_heads, head_dim, scale, scratch, scratch_bytes, out);
+                                   rows, heads, kv_heads, head_dim, scale, kv_q8, scratch, scratch_bytes, out);
 }
 
 int sd_op_muse_logit_softcap(void* handle, float* logits, uint64_t count, float scale, float softcap) {

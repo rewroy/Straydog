@@ -4045,6 +4045,7 @@ unsafe extern "C" {
         v_cache: *mut ::std::os::raw::c_void,
         cache_rows: u64,
         is_ring: ::std::os::raw::c_int,
+        kv_q8: ::std::os::raw::c_int,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
@@ -4102,6 +4103,7 @@ unsafe extern "C" {
         kv_heads: u64,
         head_dim: u64,
         scale: f32,
+        kv_q8: ::std::os::raw::c_int,
         scratch: *mut f32,
         scratch_bytes: u64,
         out: *mut f32,
@@ -4123,6 +4125,7 @@ unsafe extern "C" {
         kv_heads: u64,
         head_dim: u64,
         scale: f32,
+        kv_q8: ::std::os::raw::c_int,
         scratch: *mut f32,
         scratch_bytes: u64,
         out: *mut f32,

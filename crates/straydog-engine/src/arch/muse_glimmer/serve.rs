@@ -7,7 +7,10 @@ use std::time::Instant;
 use serde_json::json;
 
 use super::dflash::{estimate_dflash_vram_bytes, find_dflash_gguf, find_dflash_gguf_in};
-use super::engine::{estimate_vram_bytes, Engine, Settings as EngineSettings, Snapshot, DEFAULT_SCRATCH_BYTES, MAX_VERIFY_ROWS};
+use super::engine::{
+    estimate_vram_bytes, kv_int8_enabled, Engine, Settings as EngineSettings, Snapshot,
+    DEFAULT_SCRATCH_BYTES, KV_Q8_HEAD_BYTES, MAX_VERIFY_ROWS,
+};
 use super::{Hparams, EOS, EOT, START};
 use crate::arch::served::{self, Draw, Placed, Proposal, Session, Settings, RESERVE};
 use crate::bundle;
@@ -30,14 +33,15 @@ fn checkpoint_slots() -> usize {
         .unwrap_or(CHECKPOINTS)
 }
 
-fn snapshot_bytes_at(hp: &Hparams, batch: usize, pos: usize) -> u64 {
+fn snapshot_bytes_at(hp: &Hparams, batch: usize, pos: usize, kv_q8: bool) -> u64 {
     let swa_ring = pos.min(hp.sliding_window + batch) as u64;
     let swa = hp.swa_layers() as u64 * 2 * swa_ring * hp.kv_heads as u64 * hp.head_dim as u64 * 2;
-    let full = hp.full_layers() as u64 * 2 * pos as u64 * hp.kv_heads as u64 * hp.head_dim as u64 * 2;
+    let full_head_bytes = if kv_q8 { KV_Q8_HEAD_BYTES as u64 } else { hp.head_dim as u64 * 2 };
+    let full = hp.full_layers() as u64 * 2 * pos as u64 * hp.kv_heads as u64 * full_head_bytes;
     swa + full
 }
 
-fn checkpoint_budget(hp: &Hparams, batch: usize, context: usize, host_memory_bytes: u64) -> u64 {
+fn checkpoint_budget(hp: &Hparams, batch: usize, context: usize, host_memory_bytes: u64, kv_q8: bool) -> u64 {
     if let Some(gib) = std::env::var("STRAYDOG_CHECKPOINT_GIB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -45,7 +49,7 @@ fn checkpoint_budget(hp: &Hparams, batch: usize, context: usize, host_memory_byt
     {
         return gib << 30;
     }
-    let full = snapshot_bytes_at(hp, batch, context);
+    let full = snapshot_bytes_at(hp, batch, context, kv_q8);
     let cap = if host_memory_bytes > 0 {
         (host_memory_bytes / 4).max(512 << 20)
     } else {
@@ -75,6 +79,7 @@ pub struct Engines {
     vision: Option<muse_vision::Encoder>,
     hp: Hparams,
     batch: usize,
+    kv_q8: bool,
     saved: Vec<Option<Snapshot>>,
     order: Vec<usize>,
     kept: Option<usize>,
@@ -229,7 +234,7 @@ impl served::Engines for Engines {
     }
 
     fn state_bytes(&self, tokens: usize) -> u64 {
-        snapshot_bytes_at(&self.hp, self.batch, tokens)
+        snapshot_bytes_at(&self.hp, self.batch, tokens, self.kv_q8)
     }
 
     fn checkpoint_bytes(&self, slot: usize) -> u64 {
@@ -255,7 +260,7 @@ impl served::Engines for Engines {
         // earlier conversation's K/V state behind under the new slot metadata.
         self.saved[slot] = None;
         self.order.retain(|&h| h != slot);
-        let required = snapshot_bytes_at(&self.hp, self.batch, pos);
+        let required = snapshot_bytes_at(&self.hp, self.batch, pos, self.kv_q8);
         let kept = self.kept.filter(|&k| k != slot);
         let held: Vec<(usize, u64)> = self
             .order
@@ -289,7 +294,7 @@ impl served::Engines for Engines {
         // earlier conversation's K/V state behind under the new slot metadata.
         self.saved[slot] = None;
         self.order.retain(|&h| h != slot);
-        let required = snapshot_bytes_at(&self.hp, self.batch, self.engine.position());
+        let required = snapshot_bytes_at(&self.hp, self.batch, self.engine.position(), self.kv_q8);
         let kept = self.kept.filter(|&k| k != slot);
         let held: Vec<(usize, u64)> = self
             .order
@@ -420,10 +425,12 @@ pub fn place(
     } else {
         DEFAULT_SCRATCH_BYTES
     };
+    let kv_q8 = kv_int8_enabled();
     let mut eng_settings = EngineSettings {
         context: settings.context,
         batch,
         host_kv: false,
+        kv_q8,
         host_ffn_layers: 0,
         scratch_bytes,
         expansion_bytes: 0,
@@ -540,8 +547,8 @@ pub fn place(
     };
 
     let slots = checkpoint_slots();
-    let ckpt_budget = checkpoint_budget(&hp, batch, settings.context, settings.host_memory_bytes);
-    let state_bytes = snapshot_bytes_at(&hp, batch, settings.context);
+    let ckpt_budget = checkpoint_budget(&hp, batch, settings.context, settings.host_memory_bytes, kv_q8);
+    let state_bytes = snapshot_bytes_at(&hp, batch, settings.context, kv_q8);
     let card = served::card(&files.header)?;
 
     let mut placement = json!({
@@ -550,6 +557,7 @@ pub fn place(
         "resident": is_resident,
         "partial": !is_resident,
         "host_kv": eng_settings.host_kv,
+        "kv_q8": eng_settings.kv_q8,
         "host_ffn_layers": eng_settings.host_ffn_layers,
         "prefill_batch_size": batch,
         "devices": settings.devices,
@@ -572,6 +580,7 @@ pub fn place(
             vision,
             hp: hp.clone(),
             batch,
+            kv_q8,
             saved: (0..slots).map(|_| None).collect(),
             order: Vec::new(),
             kept: None,

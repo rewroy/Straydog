@@ -1224,7 +1224,7 @@ int sd_op_muse_qk_norm_rope_kv(void* handle, float* q, const float* k, const flo
                                const int32_t* positions, const float* rope_freqs,
                                uint64_t rows, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim,
                                float eps, int apply_rope,
-                               void* k_cache, void* v_cache, uint64_t cache_rows, int is_ring);
+                               void* k_cache, void* v_cache, uint64_t cache_rows, int is_ring, int kv_q8);
 int sd_op_muse_post_add_pre_norm(void* handle, const float* sub_out, const float* post_w, float post_eps,
                                  float* x, const float* pre_w, float pre_eps, float* out_normed,
                                  uint64_t rows, uint64_t width);
@@ -1237,12 +1237,12 @@ int sd_op_muse_tap_copy(void* handle, const float* x, float* tap,
 int sd_op_muse_gqa_attention(void* handle, const float* q, const void* k_cache, const void* v_cache,
                              uint64_t cache_rows, const int32_t* positions, uint64_t window,
                              const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
-                             uint64_t head_dim, float scale, float* scratch, uint64_t scratch_bytes,
+                             uint64_t head_dim, float scale, int kv_q8, float* scratch, uint64_t scratch_bytes,
                              float* out);
 int sd_op_muse_gqa_attention_prefill(void* handle, const float* q, const void* k_cache, const void* v_cache,
                                      uint64_t cache_rows, const int32_t* positions, uint64_t pos0, uint64_t window,
                                      const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
-                                     uint64_t head_dim, float scale, float* scratch, uint64_t scratch_bytes,
+                                     uint64_t head_dim, float scale, int kv_q8, float* scratch, uint64_t scratch_bytes,
                                      float* out);
 int sd_op_muse_logit_softcap(void* handle, float* logits, uint64_t count, float scale, float softcap);
 int sd_op_muse_dflash_conv(void* handle, const float* x, const float* dyn, const float* base_kernel,

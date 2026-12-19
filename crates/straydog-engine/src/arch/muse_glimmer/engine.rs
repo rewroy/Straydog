@@ -29,12 +29,24 @@ type M = *mut c_void;
 pub const DEFAULT_SCRATCH_BYTES: u64 = 64 << 20;
 /// Maximum rows verified in one speculative verify pass (matches DFlash2 `block_size = 16`).
 pub const MAX_VERIFY_ROWS: usize = 16;
+/// Bytes per KV head for symmetric per-group-32 INT8 Full-layer KV cache
+/// (`128` int8 values + `4` FP16 scales + `8` zero pad bytes = 16-byte aligned).
+pub const KV_Q8_HEAD_BYTES: usize = 144;
+
+/// Whether Full-attention KV caches use Q8_0 (144 B/head) instead of FP16 (256 B/head).
+/// SWA ring layers always remain FP16. Opt out with `STRAYDOG_MUSE_KV_INT8=0`.
+pub fn kv_int8_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("STRAYDOG_MUSE_KV_INT8").map(|v| v != "0").unwrap_or(true))
+}
 
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub context: usize,
     pub batch: usize,
     pub host_kv: bool,
+    /// Store Full-attention KV caches in per-group-32 INT8 (144 B/head) while keeping SWA rings FP16.
+    pub kv_q8: bool,
     /// Number of trailing layers whose FFN matrices (`gate`/`up`/`down`) are placed in mapped pinned host memory.
     pub host_ffn_layers: usize,
     pub scratch_bytes: u64,
@@ -56,6 +68,7 @@ struct KvCache {
     /// Capacity in rows (`window + batch` for SWA ring; `context` for Full layers).
     rows: usize,
     is_ring: bool,
+    kv_q8: bool,
 }
 
 enum LayerFfn {
@@ -568,10 +581,11 @@ pub fn estimate_vram_bytes(
     let ffn_share = (hp.ffn / parts.max(1)) as u64;
     let swa_ring = (hp.sliding_window + settings.batch) as u64;
     let swa_kv = hp.swa_layers() as u64 * 2 * swa_ring * kv_share * hp.head_dim as u64 * 2;
+    let full_head_bytes = if settings.kv_q8 { KV_Q8_HEAD_BYTES as u64 } else { hp.head_dim as u64 * 2 };
     let full_kv = if settings.host_kv {
         0
     } else {
-        hp.full_layers() as u64 * 2 * settings.context as u64 * kv_share * hp.head_dim as u64 * 2
+        hp.full_layers() as u64 * 2 * settings.context as u64 * kv_share * full_head_bytes
     };
     let b = settings.batch as u64;
     let w = hp.width as u64;
@@ -708,12 +722,14 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 });
 
                 let is_swa = hp.swa[l];
+                let kv_q8 = !is_swa && settings.kv_q8;
                 let cache_rows = if is_swa { hp.sliding_window + settings.batch } else { settings.context };
-                let kv_bytes = (cache_rows * kv_share * hp.head_dim * 2) as u64;
+                let head_bytes = if kv_q8 { KV_Q8_HEAD_BYTES } else { hp.head_dim * 2 };
+                let kv_bytes = (cache_rows * kv_share * head_bytes) as u64;
                 let use_host_kv = !is_swa && settings.host_kv;
                 let k_buf = if use_host_kv { gpu.host_buffer(kv_bytes)? } else { gpu.buffer(kv_bytes)? };
                 let v_buf = if use_host_kv { gpu.host_buffer(kv_bytes)? } else { gpu.buffer(kv_bytes)? };
-                kv.push(KvCache { k: k_buf, v: v_buf, rows: cache_rows, is_ring: is_swa });
+                kv.push(KvCache { k: k_buf, v: v_buf, rows: cache_rows, is_ring: is_swa, kv_q8 });
             }
 
             let output_norm = upload_f32_tensor(&mut gpu, &tensors.tensor("output_norm.weight")?, "output_norm.weight")?;
@@ -1563,6 +1579,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     kv.v.base(),
                     kv.rows as u64,
                     kv.is_ring,
+                    kv.kv_q8,
                 )?;
             }
 
@@ -1583,6 +1600,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         shard.kv_share as u64,
                         head_dim,
                         attn_scale,
+                        kv.kv_q8,
                         Some(&shard.work.attn_scratch),
                         shard.work.attn_out.base(),
                     )?;
@@ -1601,6 +1619,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         shard.kv_share as u64,
                         head_dim,
                         attn_scale,
+                        kv.kv_q8,
                         Some(&shard.work.scratch),
                         shard.work.attn_out.base(),
                     )?;
@@ -1967,9 +1986,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let mut kv: Vec<Vec<(Vec<u8>, Vec<u8>)>> = Vec::with_capacity(self.shards.len());
         for shard in &self.shards {
             let mut per_layer = Vec::with_capacity(self.hp.layers);
-            let row_b = shard.kv_share * self.hp.head_dim * 2;
             for l in 0..self.hp.layers {
                 let cache = &shard.kv[l];
+                let row_b = shard.kv_share * if cache.kv_q8 { KV_Q8_HEAD_BYTES } else { self.hp.head_dim * 2 };
                 let saved_rows = if cache.is_ring { capture_pos.min(cache.rows) } else { capture_pos };
                 let bytes = saved_rows * row_b;
                 per_layer.push((vec![0u8; bytes], vec![0u8; bytes]));
@@ -2030,9 +2049,23 @@ impl<'a, T: Tensors> Engine<'a, T> {
         if snap.position > self.settings.context {
             return Err("muse-glimmer snapshot position exceeds context".into());
         }
-        for shard_kv in &snap.kv {
+        for (si, shard_kv) in snap.kv.iter().enumerate() {
             if shard_kv.len() != self.hp.layers {
                 return Err("muse-glimmer snapshot layer count mismatch".into());
+            }
+            let shard = &self.shards[si];
+            for (l, (kb, vb)) in shard_kv.iter().enumerate() {
+                let cache = &shard.kv[l];
+                let row_b = shard.kv_share * if cache.kv_q8 { KV_Q8_HEAD_BYTES } else { self.hp.head_dim * 2 };
+                let saved_rows = if cache.is_ring { snap.position.min(cache.rows) } else { snap.position };
+                let expected = saved_rows * row_b;
+                if kb.len() != expected || vb.len() != expected {
+                    return Err(format!(
+                        "muse-glimmer snapshot layer {l} byte mismatch: got ({}, {}), expected {expected}",
+                        kb.len(),
+                        vb.len()
+                    ));
+                }
             }
         }
         let mut queue_res: Result<()> = Ok(());

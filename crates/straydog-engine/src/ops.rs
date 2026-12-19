@@ -1831,6 +1831,7 @@ impl Backend {
         kv_heads: u64,
         head_dim: u64,
         scale: f32,
+        kv_q8: bool,
         scratch: Option<&Buffer>,
         out: M,
     ) -> Result<()> {
@@ -1850,6 +1851,7 @@ impl Backend {
                 kv_heads,
                 head_dim,
                 scale,
+                c_int::from(kv_q8),
                 sp,
                 sb,
                 out.cast(),
@@ -1875,6 +1877,7 @@ impl Backend {
         kv_heads: u64,
         head_dim: u64,
         scale: f32,
+        kv_q8: bool,
         scratch: Option<&Buffer>,
         out: M,
     ) -> Result<()> {
@@ -1895,6 +1898,7 @@ impl Backend {
                 kv_heads,
                 head_dim,
                 scale,
+                c_int::from(kv_q8),
                 sp,
                 sb,
                 out.cast(),
@@ -2010,7 +2014,7 @@ impl Backend {
         })
     }
 
-    /// Fused Muse-Glimmer QK-RMSNorm + optional interleaved RoPE + FP16 KV append.
+    /// Fused Muse-Glimmer QK-RMSNorm + optional interleaved RoPE + FP16 or Q8_0 KV append.
     #[allow(clippy::too_many_arguments)]
     pub fn muse_qk_norm_rope_kv(
         &mut self,
@@ -2030,6 +2034,7 @@ impl Backend {
         v_cache: M,
         cache_rows: u64,
         is_ring: bool,
+        kv_q8: bool,
     ) -> Result<()> {
         let (apply_rope, freqs_ptr) = match rope_freqs {
             Some(buf) => (1, buf.pointer.cast_const().cast()),
@@ -2055,6 +2060,7 @@ impl Backend {
                 v_cache,
                 cache_rows,
                 c_int::from(is_ring),
+                c_int::from(kv_q8),
             )
         })
     }

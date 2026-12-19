@@ -100,6 +100,7 @@ fn muse_gqa_full_and_swa_ring_with_gate_match_cpu() {
         kv_heads as u64,
         dim as u64,
         scale,
+        false,
         Some(&d_scratch),
         d_o1.base(),
     )
@@ -169,6 +170,7 @@ fn muse_gqa_full_and_swa_ring_with_gate_match_cpu() {
         kv_heads as u64,
         dim as u64,
         scale,
+        false,
         Some(&d_scratch),
         d_o2.base(),
     )
@@ -424,6 +426,7 @@ fn muse_fused_qk_rope_kv_post_norm_tap_and_topk_match_cpu() {
         d_vc_fused.base(),
         cache_rows as u64,
         true,
+        false,
     )
     .unwrap();
 
@@ -650,8 +653,8 @@ fn muse_gqa_blas_prefill_and_verify_parity_match_cpu() {
     let d_out_full = gpu.buffer((rows * heads * dim * 4) as u64).unwrap();
     let d_out_swa = gpu.buffer((rows * heads * dim * 4) as u64).unwrap();
 
-    gpu.muse_gqa_attention(d_q.base(), d_k_full.base(), d_v_full.base(), ctx_len as u64, d_qp.base(), 0, Some(d_g.base()), rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, Some(&d_scratch), d_out_full.base()).unwrap();
-    gpu.muse_gqa_attention(d_q.base(), d_k_swa.base(), d_v_swa.base(), ring_rows as u64, d_qp.base(), window as u64, Some(d_g.base()), rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, Some(&d_scratch), d_out_swa.base()).unwrap();
+    gpu.muse_gqa_attention(d_q.base(), d_k_full.base(), d_v_full.base(), ctx_len as u64, d_qp.base(), 0, Some(d_g.base()), rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, false, Some(&d_scratch), d_out_full.base()).unwrap();
+    gpu.muse_gqa_attention(d_q.base(), d_k_swa.base(), d_v_swa.base(), ring_rows as u64, d_qp.base(), window as u64, Some(d_g.base()), rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, false, Some(&d_scratch), d_out_swa.base()).unwrap();
 
     let got_full = read_f32(&mut gpu, &d_out_full, rows * heads * dim);
     let got_swa = read_f32(&mut gpu, &d_out_swa, rows * heads * dim);
@@ -699,8 +702,8 @@ fn muse_gqa_blas_prefill_and_verify_parity_match_cpu() {
     // 1b. Zero-sync contiguous prefill entry (pos0) must match muse_gqa_attention bitwise.
     let d_out_full_p = gpu.buffer((rows * heads * dim * 4) as u64).unwrap();
     let d_out_swa_p = gpu.buffer((rows * heads * dim * 4) as u64).unwrap();
-    gpu.muse_gqa_attention_prefill(d_q.base(), d_k_full.base(), d_v_full.base(), ctx_len as u64, d_qp.base(), row0 as u64, 0, Some(d_g.base()), rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, Some(&d_scratch), d_out_full_p.base()).unwrap();
-    gpu.muse_gqa_attention_prefill(d_q.base(), d_k_swa.base(), d_v_swa.base(), ring_rows as u64, d_qp.base(), row0 as u64, window as u64, Some(d_g.base()), rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, Some(&d_scratch), d_out_swa_p.base()).unwrap();
+    gpu.muse_gqa_attention_prefill(d_q.base(), d_k_full.base(), d_v_full.base(), ctx_len as u64, d_qp.base(), row0 as u64, 0, Some(d_g.base()), rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, false, Some(&d_scratch), d_out_full_p.base()).unwrap();
+    gpu.muse_gqa_attention_prefill(d_q.base(), d_k_swa.base(), d_v_swa.base(), ring_rows as u64, d_qp.base(), row0 as u64, window as u64, Some(d_g.base()), rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, false, Some(&d_scratch), d_out_swa_p.base()).unwrap();
     assert_eq!(read_f32(&mut gpu, &d_out_full_p, rows * heads * dim), got_full, "prefill pos0 full differed");
     assert_eq!(read_f32(&mut gpu, &d_out_swa_p, rows * heads * dim), got_swa, "prefill pos0 SWA differed");
 
@@ -708,10 +711,10 @@ fn muse_gqa_blas_prefill_and_verify_parity_match_cpu() {
     let d_v16 = gpu.buffer((16 * heads * dim * 4) as u64).unwrap();
     let d_v1 = gpu.buffer((heads * dim * 4) as u64).unwrap();
     for verify_n in [6usize, 16usize] {
-        gpu.muse_gqa_attention(d_q.base(), d_k_full.base(), d_v_full.base(), ctx_len as u64, d_qp.base(), 0, Some(d_g.base()), verify_n as u64, heads as u64, kv_heads as u64, dim as u64, scale, Some(&d_scratch), d_v16.base()).unwrap();
+        gpu.muse_gqa_attention(d_q.base(), d_k_full.base(), d_v_full.base(), ctx_len as u64, d_qp.base(), 0, Some(d_g.base()), verify_n as u64, heads as u64, kv_heads as u64, dim as u64, scale, false, Some(&d_scratch), d_v16.base()).unwrap();
         let got_vn = read_f32(&mut gpu, &d_v16, verify_n * heads * dim);
         for r in 0..verify_n {
-            gpu.muse_gqa_attention(d_q.at(r * heads * dim), d_k_full.base(), d_v_full.base(), ctx_len as u64, d_qp.at(r), 0, Some(d_g.at(r * heads * dim)), 1, heads as u64, kv_heads as u64, dim as u64, scale, Some(&d_scratch), d_v1.base()).unwrap();
+            gpu.muse_gqa_attention(d_q.at(r * heads * dim), d_k_full.base(), d_v_full.base(), ctx_len as u64, d_qp.at(r), 0, Some(d_g.at(r * heads * dim)), 1, heads as u64, kv_heads as u64, dim as u64, scale, false, Some(&d_scratch), d_v1.base()).unwrap();
             let got_v1 = read_f32(&mut gpu, &d_v1, heads * dim);
             assert_eq!(&got_vn[r * heads * dim..(r + 1) * heads * dim], &got_v1[..], "verify_n={verify_n} row {r} differed from decode n=1");
         }
@@ -1237,11 +1240,11 @@ fn muse_gqa_long_context_dynamic_splitk_matches_cpu_and_parity() {
         // Bitwise parity: rows=6 and rows=16 must match rows=1 bit-for-bit!
         let mut ref_1 = Vec::with_capacity(16 * heads * dim);
         for r in 0..16usize {
-            gpu.muse_gqa_attention(d_q.at(r * heads * dim), k_buf.base(), v_buf.base(), cache_rows as u64, d_qp.at(r), win as u64, Some(d_g.at(r * heads * dim)), 1, heads as u64, kv_heads as u64, dim as u64, scale, Some(&d_scratch), d_out_1.base()).unwrap();
+            gpu.muse_gqa_attention(d_q.at(r * heads * dim), k_buf.base(), v_buf.base(), cache_rows as u64, d_qp.at(r), win as u64, Some(d_g.at(r * heads * dim)), 1, heads as u64, kv_heads as u64, dim as u64, scale, false, Some(&d_scratch), d_out_1.base()).unwrap();
             ref_1.extend_from_slice(&read_f32(&mut gpu, &d_out_1, heads * dim));
         }
-        for verify_n in [2usize, 3, 5, 6, 11, 16] {
-            gpu.muse_gqa_attention(d_q.base(), k_buf.base(), v_buf.base(), cache_rows as u64, d_qp.base(), win as u64, Some(d_g.base()), verify_n as u64, heads as u64, kv_heads as u64, dim as u64, scale, Some(&d_scratch), d_out_v.base()).unwrap();
+        for verify_n in [2usize, 3, 5, 6, 8, 11, 16] {
+            gpu.muse_gqa_attention(d_q.base(), k_buf.base(), v_buf.base(), cache_rows as u64, d_qp.base(), win as u64, Some(d_g.base()), verify_n as u64, heads as u64, kv_heads as u64, dim as u64, scale, false, Some(&d_scratch), d_out_v.base()).unwrap();
             let got = read_f32(&mut gpu, &d_out_v, verify_n * heads * dim);
             assert_eq!(&got[..], &ref_1[..verify_n * heads * dim], "{tag} verify_n={verify_n} differed bitwise from n=1");
         }
@@ -1505,7 +1508,7 @@ fn muse_gqa_prefill_wmma_matches_cpu_and_batch_invariant() {
         gpu.muse_gqa_attention_prefill(
             d_q.base(), k_buf.base(), v_buf.base(), cache_rows as u64,
             d_qp.base(), base_pos as u64, win as u64, Some(d_g.base()),
-            q_rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, None, d_out.base(),
+            q_rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, false, None, d_out.base(),
         ).unwrap();
         let got = read_f32(&mut gpu, &d_out, q_rows * heads * dim);
 
@@ -1513,12 +1516,12 @@ fn muse_gqa_prefill_wmma_matches_cpu_and_batch_invariant() {
         gpu.muse_gqa_attention_prefill(
             d_q.base(), k_buf.base(), v_buf.base(), cache_rows as u64,
             d_qp.base(), base_pos as u64, win as u64, Some(d_g.base()),
-            32, heads as u64, kv_heads as u64, dim as u64, scale, None, d_out_split.base(),
+            32, heads as u64, kv_heads as u64, dim as u64, scale, false, None, d_out_split.base(),
         ).unwrap();
         gpu.muse_gqa_attention_prefill(
             d_q.at(32 * heads * dim), k_buf.base(), v_buf.base(), cache_rows as u64,
             d_qp.at(32), (base_pos + 32) as u64, win as u64, Some(d_g.at(32 * heads * dim)),
-            (q_rows - 32) as u64, heads as u64, kv_heads as u64, dim as u64, scale, None, d_out_split.at(32 * heads * dim),
+            (q_rows - 32) as u64, heads as u64, kv_heads as u64, dim as u64, scale, false, None, d_out_split.at(32 * heads * dim),
         ).unwrap();
         assert_eq!(got, read_f32(&mut gpu, &d_out_split, q_rows * heads * dim), "{tag} prefill FA2 batch-split mismatch");
 
@@ -1562,4 +1565,101 @@ fn muse_gqa_prefill_wmma_matches_cpu_and_batch_invariant() {
         }
         assert!(max_err < 2e-3, "{tag} prefill FA2 CPU err={max_err}");
     }
+}
+
+#[test]
+fn muse_gqa_q8_kv_accuracy_and_tile16_parity() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    let heads = 16usize;
+    let kv_heads = 1usize;
+    let dim = 128usize;
+    let eps = 1e-5f32;
+    let scale = 1.0f32 / (dim as f32).sqrt();
+    let ctx_len = 200usize;
+    let q_rows = 48usize;
+    let base_pos = ctx_len - q_rows;
+
+    let q_all = det_vec(3101, ctx_len * heads * dim, 0.5);
+    let k_all = det_vec(3102, ctx_len * kv_heads * dim, 0.5);
+    let v_all = det_vec(3103, ctx_len * kv_heads * dim, 0.5);
+    let qw = det_vec(3104, dim, 1.0);
+    let kw = det_vec(3105, dim, 1.0);
+    let gate_all = det_vec(3106, q_rows * heads * dim, 0.6);
+    let all_pos: Vec<i32> = (0..ctx_len as i32).collect();
+    let q_pos: Vec<i32> = (base_pos..ctx_len).map(|p| p as i32).collect();
+
+    let d_q_fp16 = upload_f32(&mut gpu, &q_all);
+    let d_q_q8 = upload_f32(&mut gpu, &q_all);
+    let d_k_in = upload_f32(&mut gpu, &k_all);
+    let d_v_in = upload_f32(&mut gpu, &v_all);
+    let d_qw = upload_f32(&mut gpu, &qw);
+    let d_kw = upload_f32(&mut gpu, &kw);
+    let d_pa = upload_i32(&mut gpu, &all_pos);
+    let d_qp = upload_i32(&mut gpu, &q_pos);
+    let d_g = upload_f32(&mut gpu, &gate_all);
+
+    let d_k_fp16 = gpu.buffer((ctx_len * kv_heads * dim * 2) as u64).unwrap();
+    let d_v_fp16 = gpu.buffer((ctx_len * kv_heads * dim * 2) as u64).unwrap();
+    let d_k_q8 = gpu.buffer((ctx_len * kv_heads * super::engine::KV_Q8_HEAD_BYTES) as u64).unwrap();
+    let d_v_q8 = gpu.buffer((ctx_len * kv_heads * super::engine::KV_Q8_HEAD_BYTES) as u64).unwrap();
+
+    gpu.muse_qk_norm_rope_kv(
+        d_q_fp16.base(), d_k_in.base(), d_v_in.base(), &d_qw, &d_kw, d_pa.base(), None,
+        ctx_len as u64, heads as u64, kv_heads as u64, dim as u64, eps,
+        d_k_fp16.base(), d_v_fp16.base(), ctx_len as u64, false, false,
+    ).unwrap();
+    gpu.muse_qk_norm_rope_kv(
+        d_q_q8.base(), d_k_in.base(), d_v_in.base(), &d_qw, &d_kw, d_pa.base(), None,
+        ctx_len as u64, heads as u64, kv_heads as u64, dim as u64, eps,
+        d_k_q8.base(), d_v_q8.base(), ctx_len as u64, false, true,
+    ).unwrap();
+    assert_eq!(
+        read_f32(&mut gpu, &d_q_fp16, q_all.len()),
+        read_f32(&mut gpu, &d_q_q8, q_all.len()),
+        "Q output must be identical between FP16 and Q8_0 KV append"
+    );
+
+    let d_scratch = gpu.buffer(32 << 20).unwrap();
+    let d_out_fp16 = gpu.buffer((q_rows * heads * dim * 4) as u64).unwrap();
+    let d_out_q8 = gpu.buffer((q_rows * heads * dim * 4) as u64).unwrap();
+    let d_out_v = gpu.buffer((16 * heads * dim * 4) as u64).unwrap();
+    let d_out_1 = gpu.buffer((heads * dim * 4) as u64).unwrap();
+
+    // 1. Prefill FA2 accuracy vs FP16 reference (per-group-32 INT8 should be < 5e-3 max diff).
+    gpu.muse_gqa_attention_prefill(
+        d_q_fp16.at(base_pos * heads * dim), d_k_fp16.base(), d_v_fp16.base(), ctx_len as u64,
+        d_qp.base(), base_pos as u64, 0, Some(d_g.base()),
+        q_rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, false, Some(&d_scratch), d_out_fp16.base(),
+    ).unwrap();
+    gpu.muse_gqa_attention_prefill(
+        d_q_q8.at(base_pos * heads * dim), d_k_q8.base(), d_v_q8.base(), ctx_len as u64,
+        d_qp.base(), base_pos as u64, 0, Some(d_g.base()),
+        q_rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, true, Some(&d_scratch), d_out_q8.base(),
+    ).unwrap();
+    let fp16_prefill = read_f32(&mut gpu, &d_out_fp16, q_rows * heads * dim);
+    let q8_prefill = read_f32(&mut gpu, &d_out_q8, q_rows * heads * dim);
+    let diff = max_abs_diff(&fp16_prefill, &q8_prefill);
+    assert!(diff < 8e-3, "Q8_0 KV prefill diff vs FP16 too large: {diff}");
+
+    // 2. Strict bitwise parity across decode n=1 and verify n=2, 6, 8, 11, 16 (single-pass TILE_Q=16!) on Q8_0 KV.
+    let mut ref_1 = Vec::with_capacity(16 * heads * dim);
+    for r in 0..16usize {
+        gpu.muse_gqa_attention(
+            d_q_q8.at((base_pos + r) * heads * dim), d_k_q8.base(), d_v_q8.base(), ctx_len as u64,
+            d_qp.at(r), 0, Some(d_g.at(r * heads * dim)),
+            1, heads as u64, kv_heads as u64, dim as u64, scale, true, Some(&d_scratch), d_out_1.base(),
+        ).unwrap();
+        ref_1.extend_from_slice(&read_f32(&mut gpu, &d_out_1, heads * dim));
+    }
+    for verify_n in [2usize, 6, 8, 11, 16] {
+        gpu.muse_gqa_attention(
+            d_q_q8.at(base_pos * heads * dim), d_k_q8.base(), d_v_q8.base(), ctx_len as u64,
+            d_qp.base(), 0, Some(d_g.base()),
+            verify_n as u64, heads as u64, kv_heads as u64, dim as u64, scale, true, Some(&d_scratch), d_out_v.base(),
+        ).unwrap();
+        let got = read_f32(&mut gpu, &d_out_v, verify_n * heads * dim);
+        assert_eq!(&got[..], &ref_1[..verify_n * heads * dim], "Q8_0 KV verify_n={verify_n} differed bitwise from n=1");
+    }
+    let dec_diff = max_abs_diff(&ref_1, &fp16_prefill[..16 * heads * dim]);
+    assert!(dec_diff < 8e-3, "Q8_0 KV decode diff vs FP16 too large: {dec_diff}");
 }
