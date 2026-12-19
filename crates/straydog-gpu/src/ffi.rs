@@ -4004,6 +4004,53 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_op_muse_qk_norm_rope_kv(
+        handle: *mut ::std::os::raw::c_void,
+        q: *mut f32,
+        k: *const f32,
+        v: *const f32,
+        q_norm_w: *const f32,
+        k_norm_w: *const f32,
+        positions: *const i32,
+        rope_freqs: *const f32,
+        rows: u64,
+        q_heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        eps: f32,
+        apply_rope: ::std::os::raw::c_int,
+        k_cache: *mut ::std::os::raw::c_void,
+        v_cache: *mut ::std::os::raw::c_void,
+        cache_rows: u64,
+        is_ring: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_post_add_pre_norm(
+        handle: *mut ::std::os::raw::c_void,
+        sub_out: *const f32,
+        post_w: *const f32,
+        post_eps: f32,
+        x: *mut f32,
+        pre_w: *const f32,
+        pre_eps: f32,
+        out_normed: *mut f32,
+        rows: u64,
+        width: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_tap_copy(
+        handle: *mut ::std::os::raw::c_void,
+        x: *const f32,
+        tap: *mut f32,
+        rows: u64,
+        width: u64,
+        t_cnt: u64,
+        slot: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_op_muse_gqa_attention(
         handle: *mut ::std::os::raw::c_void,
         q: *const f32,
@@ -4063,5 +4110,19 @@ unsafe extern "C" {
         scale: f32,
         causal: ::std::os::raw::c_int,
         out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_topk_rows(
+        handle: *mut ::std::os::raw::c_void,
+        logits: *const f32,
+        rows: u64,
+        cols: u64,
+        k: u64,
+        col_offset: u32,
+        scratch: *mut f32,
+        scratch_bytes: u64,
+        out_vals: *mut f32,
+        out_ids: *mut u32,
     ) -> ::std::os::raw::c_int;
 }

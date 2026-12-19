@@ -507,6 +507,12 @@ void* sd_create(int ordinal, uint64_t budget) {
                 blas_check(hipblasSetMathMode(handle, HIPBLAS_DEFAULT_MATH));
             }
         }
+        // Pre-allocate route_counter outside stream capture so multi-GPU sd_graph_begin on dense
+        // architectures never invokes hipMalloc while a sibling GPU stream is already capturing.
+        if (budget_available(*value) >= 4 + allocation_tail) {
+            value->route_counter = static_cast<unsigned*>(allocate(*value, 4));
+            check(hipMemsetAsync(value->route_counter, 0, 4, value->stream));
+        }
         return value.release();
     } catch (const std::exception& e) { last_error = e.what(); return nullptr; }
 }

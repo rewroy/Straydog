@@ -84,7 +84,6 @@ pub(super) struct Work {
     attn_scratch: Buffer,  // [MAX_VERIFY_ROWS, q_share, 16, head_dim + 2]
     sub_part: Buffer,      // [batch, width]
     sub_out: Buffer,       // [batch, width]
-    sub_norm: Buffer,      // [batch, width]
     ffn_gate: Buffer,      // [batch, ffn_share]
     ffn_up: Buffer,        // [batch, ffn_share]
     ffn_hidden: Buffer,    // [batch, ffn_share]
@@ -207,6 +206,7 @@ pub struct Engine<'a, T: Tensors> {
     shards: Vec<Shard>,
     linked: bool,
     graph_warm: bool,
+    verify_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
     position: usize,
     history: Vec<u32>,
     /// Optional companion DFlash2 block-diffusion speculative drafter sharing these GPUs & lm_head.
@@ -417,7 +417,7 @@ pub fn estimate_vram_bytes(
     let b = settings.batch as u64;
     let w = hp.width as u64;
     let vocab_rows = (hp.vocabulary as u64).div_ceil(p);
-    let work = b * (6 * w + 3 * q_share * hp.head_dim as u64 + 2 * kv_share * hp.head_dim as u64 + 3 * ffn_share + 1) * 4
+    let work = b * (5 * w + 3 * q_share * hp.head_dim as u64 + 2 * kv_share * hp.head_dim as u64 + 3 * ffn_share + 1) * 4
         + MAX_VERIFY_ROWS as u64 * (q_share * 16 * (hp.head_dim as u64 + 2) + w + vocab_rows) * 4
         + settings.scratch_bytes
         + (32 << 20);
@@ -462,6 +462,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         for (part, &(ordinal, budget)) in devices.iter().enumerate() {
             let mut gpu = Backend::new(ordinal, budget)?;
             gpu.decode_options(true, settings.half_gemm)?;
+            gpu.configure_gemm(2, settings.half_gemm)?;
 
             let q_first = part * q_share;
             let kv_first = part * kv_share;
@@ -548,7 +549,6 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 attn_scratch: floats(&mut gpu, MAX_VERIFY_ROWS * q_share * 16 * (hp.head_dim + 2))?,
                 sub_part: floats(&mut gpu, b * w)?,
                 sub_out: floats(&mut gpu, b * w)?,
-                sub_norm: floats(&mut gpu, b * w)?,
                 ffn_gate: floats(&mut gpu, b * ffn_share)?,
                 ffn_up: floats(&mut gpu, b * ffn_share)?,
                 ffn_hidden: floats(&mut gpu, b * ffn_share)?,
@@ -589,6 +589,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             shards,
             linked,
             graph_warm: false,
+            verify_graph_warm: [false; MAX_VERIFY_ROWS + 1],
             position: 0,
             history: Vec::new(),
             dflash: None,
@@ -618,16 +619,22 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
     /// Attach a companion DFlash2 GGUF drafter onto the same GPU(s). Returns `(block_size, max_drafts)`.
     pub fn attach_dflash(&mut self, path: &Path) -> Result<(usize, usize)> {
+        self.attach_dflash_with(path, None)
+    }
+
+    /// Attach a companion DFlash2 GGUF drafter with an optional explicit draft count override.
+    pub fn attach_dflash_with(&mut self, path: &Path, emit_override: Option<usize>) -> Result<(usize, usize)> {
         let tap_cap = self.settings.batch.max(MAX_VERIFY_ROWS);
-        let drafter = DFlashDrafter::load(path, &self.hp, &mut self.shards, tap_cap)?;
+        let drafter = DFlashDrafter::load(path, &self.hp, &mut self.shards, tap_cap, emit_override)?;
         let bs = drafter.hp.block_size;
-        self.draft_accepted = vec![0; bs];
+        let emit = drafter.emit_drafts;
+        self.draft_accepted = vec![0; emit + 1];
         self.dflash = Some(drafter);
-        Ok((bs, bs - 1))
+        Ok((bs, emit))
     }
 
     pub fn verify_rows(&self) -> usize {
-        self.dflash.as_ref().map_or(1, |d| d.hp.block_size)
+        self.dflash.as_ref().map_or(1, |d| d.emit_drafts + 1)
     }
 
     pub fn has_dflash(&self) -> bool {
@@ -648,8 +655,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let Some(df) = self.dflash.as_ref() else {
             return Ok(Vec::new());
         };
-        let block_size = (max_drafts + 1).min(df.hp.block_size);
-        if block_size < 2 || self.position + block_size > self.settings.context {
+        let block_size = df.hp.block_size;
+        let emit_drafts = max_drafts.min(df.emit_drafts);
+        if emit_drafts == 0 || self.position + emit_drafts + 1 > self.settings.context {
             return Ok(Vec::new());
         }
         let mut block_ids = Vec::with_capacity(block_size);
@@ -662,7 +670,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let linked = self.linked;
         let pos = self.position;
         let df = self.dflash.as_mut().unwrap();
-        let drafted = df.draft(&mut self.shards, linked, &self.hp, &embs, anchor, block_size, pos, half)?;
+        let drafted = df.draft(&mut self.shards, linked, &self.hp, &embs, anchor, block_size, emit_drafts, pos, half)?;
         self.draft_calls += 1;
         self.draft_seconds += t0.elapsed().as_secs_f64();
         Ok(drafted)
@@ -756,32 +764,61 @@ impl<'a, T: Tensors> Engine<'a, T> {
             shard.gpu.write_buffer(&shard.work.positions, 0, &positions)?;
         }
 
-        // Single-token decode graph capture (covers ALL positions 0..context in ONE graph!).
-        let can_graph = n == 1
+        // Graph capture for single-token base decode (Key 1) AND multi-row DFlash2 verify (Key 100 + n).
+        // Because positions live in device memory, ONE graph per row-count covers ALL positions 0..context!
+        let can_graph_decode = n == 1
+            && !all_logits
             && self.dflash.is_none()
             && (self.shards.len() == 1 || self.linked);
+        let can_graph_verify = all_logits
+            && n >= 1
+            && n <= MAX_VERIFY_ROWS
+            && self.settings.host_ffn_layers == 0
+            && (self.shards.len() == 1 || self.linked);
 
-        if can_graph {
-            const KEY_DECODE: u64 = 1;
-            if !self.graph_warm {
-                self.run_body(1, false)?;
-                self.graph_warm = true;
+        if can_graph_decode || can_graph_verify {
+            let (key, warm) = if can_graph_decode {
+                (1u64, self.graph_warm)
+            } else {
+                (100u64 + n as u64, self.verify_graph_warm[n])
+            };
+            if !warm {
+                self.run_body(n, all_logits)?;
+                if can_graph_decode {
+                    self.graph_warm = true;
+                } else {
+                    self.verify_graph_warm[n] = true;
+                }
             } else {
                 let mut gpus: Vec<&mut Backend> = self.shards.iter_mut().map(|s| &mut s.gpu).collect();
-                let replayed = Backend::graph_run_all(&mut gpus, KEY_DECODE)?;
+                let replayed = Backend::graph_run_all(&mut gpus, key)?;
                 if !replayed {
+                    let mut begun = 0usize;
+                    let mut begin_err = None;
                     for shard in &mut self.shards {
-                        shard.gpu.graph_begin()?;
+                        match shard.gpu.graph_begin() {
+                            Ok(()) => begun += 1,
+                            Err(err) => {
+                                begin_err = Some(err);
+                                break;
+                            }
+                        }
                     }
-                    let recorded = self.run_body(1, false);
+                    if let Some(err) = begin_err {
+                        for shard in &mut self.shards[..begun] {
+                            let _ = shard.gpu.graph_end(key, false);
+                        }
+                        return Err(err);
+                    }
+                    let recorded = self.run_body(n, all_logits);
                     let keep = recorded.is_ok();
                     for shard in &mut self.shards {
-                        shard.gpu.graph_end(KEY_DECODE, keep)?;
+                        shard.gpu.graph_end(key, keep)?;
                     }
                     recorded?;
                     let mut gpus: Vec<&mut Backend> = self.shards.iter_mut().map(|s| &mut s.gpu).collect();
-                    if !Backend::graph_run_all(&mut gpus, KEY_DECODE)? {
-                        return Err("recorded Muse-Glimmer decode graph went missing".into());
+                    if !Backend::graph_run_all(&mut gpus, key)? {
+                        return Err("recorded Muse-Glimmer graph went missing".into());
                     }
                 }
             }
@@ -821,7 +858,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let linked = self.linked;
         let link_cap = MAX_VERIFY_ROWS * self.hp.width;
 
-        // 0. Unweighted embedding RMSNorm (`eps = rms_eps`).
+        // 0. Unweighted embedding RMSNorm (`eps = rms_eps`) + layer 0 pre-attn RMSNorm.
         for shard in &mut self.shards {
             shard.gpu.rms_norm(
                 shard.work.embed_in.base(),
@@ -831,24 +868,31 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 self.hp.rms_eps,
                 shard.work.x.base(),
             )?;
+            shard.gpu.rms_norm(
+                shard.work.x.base(),
+                &shard.layers[0].attn_norm,
+                n as u64,
+                w,
+                self.hp.rms_eps,
+                shard.work.normed.base(),
+            )?;
         }
 
         // 1. All 52 layers.
         for l in 0..self.hp.layers {
-            // Optional DFlash2 target-layer input tap (`inpL` before layer `l`) on every shard.
+            // Optional DFlash2 target-layer input tap (`inpL` before layer `l`) in 1 fused kernel launch.
             if let Some(df) = &self.dflash {
                 if let Some(slot) = df.hp.target_layers.iter().position(|&tl| tl == l) {
-                    let t_cnt = df.hp.target_layers.len();
-                    let row_bytes_w = (self.hp.width * 4) as u64;
+                    let t_cnt = df.hp.target_layers.len() as u64;
                     for (shard, df_shard) in self.shards.iter_mut().zip(&df.shards) {
-                        for r in 0..n {
-                            let dst_off = ((r * t_cnt + slot) * self.hp.width * 4) as u64;
-                            if dst_off + row_bytes_w <= df_shard.tap.bytes {
-                                let src_ptr = shard.work.x.at(r * self.hp.width) as P;
-                                let dst_ptr = unsafe { df_shard.tap.base().cast::<u8>().add(dst_off as usize).cast::<c_void>() };
-                                shard.gpu.copy(src_ptr, dst_ptr, row_bytes_w)?;
-                            }
-                        }
+                        shard.gpu.muse_tap_copy(
+                            shard.work.x.base(),
+                            df_shard.tap.base(),
+                            n as u64,
+                            w,
+                            t_cnt,
+                            slot as u64,
+                        )?;
                     }
                 }
             }
@@ -856,50 +900,44 @@ impl<'a, T: Tensors> Engine<'a, T> {
             let is_swa = self.hp.swa[l];
             let window = if is_swa { self.hp.sliding_window as u64 } else { 0 };
 
-            // 1a. Pre-attn RMSNorm -> Q, K, V, Gate -> QK-norm -> RoPE (SWA only) -> KV append -> Shared-KV GQA + sigmoid(gate) -> O proj.
+            // 1a. Q, K, V, Gate (1 fused FP16 input rounding) -> fused QK-norm + RoPE (SWA) + KV append -> Flash-GQA + sigmoid(gate) -> O proj.
             for shard in &mut self.shards {
                 let lw = &shard.layers[l];
-                shard.gpu.rms_norm(
-                    shard.work.x.base(),
-                    &lw.attn_norm,
-                    n as u64,
-                    w,
-                    self.hp.rms_eps,
-                    shard.work.normed.base(),
-                )?;
-                if n == 1 {
+                if n == 1 || n > 6 {
                     let items = [
                         as_linear(&lw.attn_q, shard.work.normed.base(), shard.work.q.base()),
                         as_linear(&lw.attn_k, shard.work.normed.base(), shard.work.k.base()),
                         as_linear(&lw.attn_v, shard.work.normed.base(), shard.work.v.base()),
                         as_linear(&lw.attn_gate, shard.work.normed.base(), shard.work.attn_gate.base()),
                     ];
-                    shard.gpu.linears(&items, 1, w, 0, &shard.work.scratch)?;
+                    shard.gpu.linears(&items, n as u64, w, 0, &shard.work.scratch)?;
                 } else {
-                    linear_opt(&mut shard.gpu, &lw.attn_q, shard.work.normed.base(), w, n as u64, shard.work.q.base(), lw.attn_q.rows, &shard.work.scratch, half)?;
-                    linear_opt(&mut shard.gpu, &lw.attn_k, shard.work.normed.base(), w, n as u64, shard.work.k.base(), lw.attn_k.rows, &shard.work.scratch, half)?;
-                    linear_opt(&mut shard.gpu, &lw.attn_v, shard.work.normed.base(), w, n as u64, shard.work.v.base(), lw.attn_v.rows, &shard.work.scratch, half)?;
-                    linear_opt(&mut shard.gpu, &lw.attn_gate, shard.work.normed.base(), w, n as u64, shard.work.attn_gate.base(), lw.attn_gate.rows, &shard.work.scratch, half)?;
-                }
-
-                // QK-norm (`eps = rms_eps`).
-                shard.gpu.rms_norm(shard.work.q.base(), &lw.attn_q_norm, (n * shard.q_share) as u64, head_dim, self.hp.rms_eps, shard.work.q.base())?;
-                shard.gpu.rms_norm(shard.work.k.base(), &lw.attn_k_norm, (n * shard.kv_share) as u64, head_dim, self.hp.rms_eps, shard.work.k.base())?;
-
-                // RoPE (LLAMA_ROPE_TYPE_NORM interleaved pairs) on SWA layers ONLY (Full layers are NoPE!).
-                if is_swa {
-                    shard.gpu.rope(shard.work.q.base(), n as u64, shard.q_share as u64, head_dim, head_dim, &shard.work.positions, &shard.rope_freqs, false)?;
-                    shard.gpu.rope(shard.work.k.base(), n as u64, shard.kv_share as u64, head_dim, head_dim, &shard.work.positions, &shard.rope_freqs, false)?;
+                    let qg = [
+                        as_linear(&lw.attn_q, shard.work.normed.base(), shard.work.q.base()),
+                        as_linear(&lw.attn_gate, shard.work.normed.base(), shard.work.attn_gate.base()),
+                    ];
+                    shard.gpu.linears(&qg, n as u64, w, lw.attn_q.rows, &shard.work.scratch)?;
+                    let kv_lin = [
+                        as_linear(&lw.attn_k, shard.work.normed.base(), shard.work.k.base()),
+                        as_linear(&lw.attn_v, shard.work.normed.base(), shard.work.v.base()),
+                    ];
+                    shard.gpu.linears(&kv_lin, n as u64, w, lw.attn_k.rows, &shard.work.scratch)?;
                 }
 
                 let kv = &shard.kv[l];
-                shard.gpu.muse_kv_append(
+                shard.gpu.muse_qk_norm_rope_kv(
+                    shard.work.q.base(),
                     shard.work.k.base(),
                     shard.work.v.base(),
+                    &lw.attn_q_norm,
+                    &lw.attn_k_norm,
                     shard.work.positions.base(),
+                    is_swa.then_some(&shard.rope_freqs),
                     n as u64,
+                    shard.q_share as u64,
                     shard.kv_share as u64,
                     head_dim,
+                    self.hp.rms_eps,
                     kv.k.base(),
                     kv.v.base(),
                     kv.rows as u64,
@@ -932,37 +970,23 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 sum_shards(&mut self.shards, linked, link_cap, n, self.hp.width, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
             }
 
-            // 1b. Post-attention RMSNorm (`eps = 1e-8`) + residual add + Pre-FFN RMSNorm (`1e-5`) + SwiGLU FFN.
+            // 1b. Fused Post-attn RMSNorm (`1e-8`) + residual add + Pre-FFN RMSNorm (`1e-5`) -> SwiGLU FFN.
             for shard in &mut self.shards {
                 let lw = &shard.layers[l];
-                shard.gpu.rms_norm(
+                shard.gpu.muse_post_add_pre_norm(
                     shard.work.sub_out.base(),
                     &lw.post_attn_norm,
-                    n as u64,
-                    w,
                     self.hp.post_norm_eps,
-                    shard.work.sub_norm.base(),
-                )?;
-                shard.gpu.add(shard.work.sub_norm.base(), n as u64 * w, shard.work.x.base())?;
-
-                shard.gpu.rms_norm(
                     shard.work.x.base(),
-                    &lw.ffn_norm,
+                    Some((&lw.ffn_norm, self.hp.rms_eps, shard.work.normed.base())),
                     n as u64,
                     w,
-                    self.hp.rms_eps,
-                    shard.work.normed.base(),
                 )?;
-                if n == 1 {
-                    let items = [
-                        as_linear(&lw.ffn_gate, shard.work.normed.base(), shard.work.ffn_gate.base()),
-                        as_linear(&lw.ffn_up, shard.work.normed.base(), shard.work.ffn_up.base()),
-                    ];
-                    shard.gpu.linears(&items, 1, w, 0, &shard.work.scratch)?;
-                } else {
-                    linear_opt(&mut shard.gpu, &lw.ffn_gate, shard.work.normed.base(), w, n as u64, shard.work.ffn_gate.base(), lw.ffn_gate.rows, &shard.work.scratch, half)?;
-                    linear_opt(&mut shard.gpu, &lw.ffn_up, shard.work.normed.base(), w, n as u64, shard.work.ffn_up.base(), lw.ffn_up.rows, &shard.work.scratch, half)?;
-                }
+                let items = [
+                    as_linear(&lw.ffn_gate, shard.work.normed.base(), shard.work.ffn_gate.base()),
+                    as_linear(&lw.ffn_up, shard.work.normed.base(), shard.work.ffn_up.base()),
+                ];
+                shard.gpu.linears(&items, n as u64, w, shard.ffn_share as u64, &shard.work.scratch)?;
                 shard.gpu.swiglu(
                     shard.work.ffn_gate.base(),
                     shard.work.ffn_up.base(),
@@ -980,18 +1004,20 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 sum_shards(&mut self.shards, linked, link_cap, n, self.hp.width, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
             }
 
-            // 1c. Post-FFN RMSNorm (`eps = 1e-8`) + residual add.
+            // 1c. Fused Post-FFN RMSNorm (`1e-8`) + residual add (+ next layer's Pre-attn RMSNorm!).
+            let has_next = l + 1 < self.hp.layers;
             for shard in &mut self.shards {
-                let lw = &shard.layers[l];
-                shard.gpu.rms_norm(
+                let post_w = &shard.layers[l].post_ffw_norm;
+                let pre = has_next.then(|| (&shard.layers[l + 1].attn_norm, self.hp.rms_eps, shard.work.normed.base()));
+                shard.gpu.muse_post_add_pre_norm(
                     shard.work.sub_out.base(),
-                    &lw.post_ffw_norm,
+                    post_w,
+                    self.hp.post_norm_eps,
+                    shard.work.x.base(),
+                    pre,
                     n as u64,
                     w,
-                    self.hp.post_norm_eps,
-                    shard.work.sub_norm.base(),
                 )?;
-                shard.gpu.add(shard.work.sub_norm.base(), n as u64 * w, shard.work.x.base())?;
             }
         }
 

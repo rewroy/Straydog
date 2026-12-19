@@ -375,3 +375,182 @@ fn muse_logit_softcap_and_dflash_conv_and_attn_match_cpu() {
     }
     assert!(max_abs_diff(&got_da, &ref_da) < 3e-3, "dflash attn err={}", max_abs_diff(&got_da, &ref_da));
 }
+
+#[test]
+fn muse_fused_qk_rope_kv_post_norm_tap_and_topk_match_cpu() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+
+    // 1. Fused QK-RMSNorm + interleaved RoPE + FP16 KV append vs separate ops.
+    let rows = 6usize;
+    let q_heads = 16usize;
+    let kv_heads = 1usize;
+    let dim = 128usize;
+    let cache_rows = 32usize;
+    let eps = 1e-5f32;
+    let q_init = det_vec(40, rows * q_heads * dim, 1.0);
+    let k_init = det_vec(41, rows * kv_heads * dim, 1.0);
+    let v_init = det_vec(42, rows * kv_heads * dim, 1.0);
+    let qw = det_vec(43, dim, 1.5);
+    let kw = det_vec(44, dim, 1.5);
+    let pos: Vec<i32> = (10..10 + rows as i32).collect();
+    let freqs: Vec<f32> = (0..dim / 2).map(|i| 1.0f32 / 500_000.0f32.powf((2 * i) as f32 / dim as f32)).collect();
+
+    let d_q_fused = upload_f32(&mut gpu, &q_init);
+    let d_k_in = upload_f32(&mut gpu, &k_init);
+    let d_v_in = upload_f32(&mut gpu, &v_init);
+    let d_qw = upload_f32(&mut gpu, &qw);
+    let d_kw = upload_f32(&mut gpu, &kw);
+    let d_pos = upload_i32(&mut gpu, &pos);
+    let d_freqs = upload_f32(&mut gpu, &freqs);
+    let d_kc_fused = gpu.buffer((cache_rows * kv_heads * dim * 2) as u64).unwrap();
+    let d_vc_fused = gpu.buffer((cache_rows * kv_heads * dim * 2) as u64).unwrap();
+    gpu.zero(&d_kc_fused).unwrap();
+    gpu.zero(&d_vc_fused).unwrap();
+
+    gpu.muse_qk_norm_rope_kv(
+        d_q_fused.base(),
+        d_k_in.base(),
+        d_v_in.base(),
+        &d_qw,
+        &d_kw,
+        d_pos.base(),
+        Some(&d_freqs),
+        rows as u64,
+        q_heads as u64,
+        kv_heads as u64,
+        dim as u64,
+        eps,
+        d_kc_fused.base(),
+        d_vc_fused.base(),
+        cache_rows as u64,
+        true,
+    )
+    .unwrap();
+
+    // Reference using separate rms_norm + rope + muse_kv_append.
+    let d_q_ref = upload_f32(&mut gpu, &q_init);
+    let d_k_ref = upload_f32(&mut gpu, &k_init);
+    let d_kc_ref = gpu.buffer((cache_rows * kv_heads * dim * 2) as u64).unwrap();
+    let d_vc_ref = gpu.buffer((cache_rows * kv_heads * dim * 2) as u64).unwrap();
+    gpu.zero(&d_kc_ref).unwrap();
+    gpu.zero(&d_vc_ref).unwrap();
+    gpu.rms_norm(d_q_ref.base(), &d_qw, (rows * q_heads) as u64, dim as u64, eps, d_q_ref.base()).unwrap();
+    gpu.rms_norm(d_k_ref.base(), &d_kw, (rows * kv_heads) as u64, dim as u64, eps, d_k_ref.base()).unwrap();
+    gpu.rope(d_q_ref.base(), rows as u64, q_heads as u64, dim as u64, dim as u64, &d_pos, &d_freqs, false).unwrap();
+    gpu.rope(d_k_ref.base(), rows as u64, kv_heads as u64, dim as u64, dim as u64, &d_pos, &d_freqs, false).unwrap();
+    gpu.muse_kv_append(
+        d_k_ref.base(),
+        d_v_in.base(),
+        d_pos.base(),
+        rows as u64,
+        kv_heads as u64,
+        dim as u64,
+        d_kc_ref.base(),
+        d_vc_ref.base(),
+        cache_rows as u64,
+        true,
+    )
+    .unwrap();
+
+    let got_q = read_f32(&mut gpu, &d_q_fused, q_init.len());
+    let ref_q = read_f32(&mut gpu, &d_q_ref, q_init.len());
+    assert!(max_abs_diff(&got_q, &ref_q) < 1e-5, "fused Q err={}", max_abs_diff(&got_q, &ref_q));
+    let mut got_kc = vec![0u8; cache_rows * kv_heads * dim * 2];
+    let mut ref_kc = vec![0u8; cache_rows * kv_heads * dim * 2];
+    gpu.read_buffer(&d_kc_fused, 0, &mut got_kc).unwrap();
+    gpu.read_buffer(&d_kc_ref, 0, &mut ref_kc).unwrap();
+    assert_eq!(got_kc, ref_kc, "fused K cache mismatch");
+
+    // 2. Fused post_norm(1e-8) + residual add + pre_norm(1e-5)
+    let p_rows = 4usize;
+    let width = 6656usize;
+    let sub = det_vec(50, p_rows * width, 1.0);
+    let x0 = det_vec(51, p_rows * width, 1.0);
+    let pw = det_vec(52, width, 1.2);
+    let prew = det_vec(53, width, 0.9);
+    let d_sub = upload_f32(&mut gpu, &sub);
+    let d_x = upload_f32(&mut gpu, &x0);
+    let d_pw = upload_f32(&mut gpu, &pw);
+    let d_prew = upload_f32(&mut gpu, &prew);
+    let d_normed = gpu.buffer((p_rows * width * 4) as u64).unwrap();
+    gpu.muse_post_add_pre_norm(
+        d_sub.base(),
+        &d_pw,
+        1e-8,
+        d_x.base(),
+        Some((&d_prew, 1e-5, d_normed.base())),
+        p_rows as u64,
+        width as u64,
+    )
+    .unwrap();
+    let got_x = read_f32(&mut gpu, &d_x, p_rows * width);
+    let got_n = read_f32(&mut gpu, &d_normed, p_rows * width);
+    let mut ref_x = vec![0.0f32; p_rows * width];
+    let mut ref_n = vec![0.0f32; p_rows * width];
+    for r in 0..p_rows {
+        let ss: f32 = sub[r * width..(r + 1) * width].iter().map(|v| v * v).sum();
+        let inv_p = 1.0f32 / (ss / width as f32 + 1e-8).sqrt();
+        let mut ss_x = 0.0f32;
+        for c in 0..width {
+            let nx = x0[r * width + c] + sub[r * width + c] * inv_p * pw[c];
+            ref_x[r * width + c] = nx;
+            ss_x += nx * nx;
+        }
+        let inv_pre = 1.0f32 / (ss_x / width as f32 + 1e-5).sqrt();
+        for c in 0..width {
+            ref_n[r * width + c] = ref_x[r * width + c] * inv_pre * prew[c];
+        }
+    }
+    assert!(max_abs_diff(&got_x, &ref_x) < 2e-5, "fused x err={}", max_abs_diff(&got_x, &ref_x));
+    assert!(max_abs_diff(&got_n, &ref_n) < 2e-5, "fused normed err={}", max_abs_diff(&got_n, &ref_n));
+
+    // 3. Fused tap copy
+    let t_cnt = 5usize;
+    let slot = 3usize;
+    let d_tap = gpu.buffer((p_rows * t_cnt * width * 4) as u64).unwrap();
+    gpu.zero(&d_tap).unwrap();
+    gpu.muse_tap_copy(d_x.base(), d_tap.base(), p_rows as u64, width as u64, t_cnt as u64, slot as u64).unwrap();
+    let got_tap = read_f32(&mut gpu, &d_tap, p_rows * t_cnt * width);
+    for r in 0..p_rows {
+        let slice = &got_tap[(r * t_cnt + slot) * width..(r * t_cnt + slot + 1) * width];
+        assert_eq!(slice, &got_x[r * width..(r + 1) * width]);
+    }
+
+    // 4. GPU Top-K rows (k = 64 over cols = 101_024 with col_offset = 101_024)
+    let tk_rows = 4usize;
+    let tk_cols = 101_024usize;
+    let k = 64usize;
+    let offset = 101_024u32;
+    let logits = det_vec(60, tk_rows * tk_cols, 50.0);
+    let d_logits = upload_f32(&mut gpu, &logits);
+    let d_tk_scratch = gpu.buffer((tk_rows * 16 * k * 8) as u64).unwrap();
+    let d_tk_vals = gpu.buffer((tk_rows * k * 4) as u64).unwrap();
+    let d_tk_ids = gpu.buffer((tk_rows * k * 4) as u64).unwrap();
+    gpu.muse_topk_rows(
+        d_logits.base(),
+        tk_rows as u64,
+        tk_cols as u64,
+        k as u64,
+        offset,
+        &d_tk_scratch,
+        d_tk_vals.base(),
+        d_tk_ids.base(),
+    )
+    .unwrap();
+    let got_vals = read_f32(&mut gpu, &d_tk_vals, tk_rows * k);
+    let mut got_ids = vec![0u32; tk_rows * k];
+    gpu.read_buffer(&d_tk_ids, 0, &mut got_ids).unwrap();
+    for r in 0..tk_rows {
+        let mut expected: Vec<(f32, u32)> = logits[r * tk_cols..(r + 1) * tk_cols]
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v, offset + i as u32))
+            .collect();
+        expected.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        expected.truncate(k);
+        for j in 0..k {
+            assert_eq!(got_ids[r * k + j], expected[j].1, "row {r} rank {j} id mismatch");
+            assert_eq!(got_vals[r * k + j], expected[j].0, "row {r} rank {j} val mismatch");
+        }
+    }
+}

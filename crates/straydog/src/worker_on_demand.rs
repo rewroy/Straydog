@@ -168,18 +168,25 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                              place: Place<E>) -> Result<(), String> {
     let data_dir = args.data_dir.as_deref().ok_or("a bundle read on demand needs its data directory (the verity trees)")?;
     let host_memory_bytes = if args.host_memory_bytes > 0 { args.host_memory_bytes } else { straydog_engine::host::host_memory_bytes() };
+    let arch = bundle::architecture_of(args.bundle()?)?;
     let settings = Settings {
         devices: args.devices.clone(),
         split_mode: plan.split,
         vram_bytes: plan.budgets.clone(),
         context: args.context,
-        // (0: the architecture's own choice, from the memory it has: DeepSeek-V4.1's)
-        batch: if args.prefill_batch_size == "auto" && bundle::architecture_of(args.bundle()?)? == "deepseek41" { 0 } else { plan.batch },
+        // (0: the architecture's own choice, from the memory it has)
+        batch: if args.prefill_batch_size == "auto" && matches!(arch.as_str(), "deepseek41" | "nemochonk" | "muse-glimmer") {
+            0
+        } else {
+            plan.batch
+        },
         host_expert_bytes: args.host_expert_bytes,
         host_memory_bytes,
         row_cache_bytes: args.row_cache_bytes.unwrap_or(straydog_engine::rows::DEFAULT_CACHE_BYTES),
         half_gemm: args.gemm == "fp16",
         drafts: !args.no_drafts,
+        draft_max: args.speculative,
+        drafter: args.drafter.clone(),
     };
     let (jobs, queue) = mpsc::channel::<Job>();
     let (loaded, ready) = mpsc::channel::<Result<(Value, Arc<Text>), String>>();

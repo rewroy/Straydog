@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use serde_json::json;
 
-use super::dflash::{estimate_dflash_vram_bytes, find_dflash_gguf};
+use super::dflash::{estimate_dflash_vram_bytes, find_dflash_gguf, find_dflash_gguf_in};
 use super::engine::{estimate_vram_bytes, Engine, Settings as EngineSettings, Snapshot, DEFAULT_SCRATCH_BYTES, MAX_VERIFY_ROWS};
 use super::{Hparams, EOS, EOT, START};
 use crate::arch::served::{self, Draw, Placed, Proposal, Session, Settings, RESERVE};
@@ -253,7 +253,9 @@ impl served::Engines for Engines {
 }
 
 fn pick_batch(settings: &Settings, min_budget: u64) -> usize {
-    let max_for_vram = if min_budget >= (24 << 30) {
+    let max_for_vram = if min_budget >= (28 << 30) {
+        2048
+    } else if min_budget >= (24 << 30) {
         1024
     } else if min_budget >= (12 << 30) {
         512
@@ -294,7 +296,18 @@ pub fn place(
     let min_vram = settings.vram_bytes.iter().copied().min().unwrap_or(0);
     let batch = pick_batch(settings, min_vram);
     let parts = settings.devices.len();
-    let dflash_path = if settings.drafts { find_dflash_gguf(root, &hp) } else { None };
+    let dflash_path = if settings.drafts {
+        if let Some(explicit) = settings.drafter.as_deref() {
+            let found = find_dflash_gguf_in(explicit, Some(hp.width)).ok_or_else(|| {
+                format!("no compatible Muse-Glimmer DFlash2 GGUF found at {}", explicit.display())
+            })?;
+            Some(found)
+        } else {
+            find_dflash_gguf(root, &hp)
+        }
+    } else {
+        None
+    };
     let dflash_vram = match &dflash_path {
         Some(p) => estimate_dflash_vram_bytes(p, parts, batch.max(MAX_VERIFY_ROWS)).unwrap_or(0),
         None => 0,
@@ -302,12 +315,19 @@ pub fn place(
     let usable_min = min_vram.saturating_sub(RESERVE).saturating_sub(dflash_vram);
 
     // 1. Check full-VRAM residency first.
+    // On >= 24 GiB GPUs (e.g. 2x32 GiB), allocate 160 MiB GEMM scratch so the largest FFN matrix
+    // (9984 x 6656 FP16 = 127 MiB) expands in ONE single BLAS GEMM tile instead of 3 tiles!
+    let scratch_bytes = if min_vram >= (24 << 30) {
+        160 << 20
+    } else {
+        DEFAULT_SCRATCH_BYTES
+    };
     let mut eng_settings = EngineSettings {
         context: settings.context,
         batch,
         host_kv: false,
         host_ffn_layers: 0,
-        scratch_bytes: DEFAULT_SCRATCH_BYTES,
+        scratch_bytes,
         half_gemm: settings.half_gemm,
     };
     let (need_full, per_layer_ffn) = estimate_vram_bytes(&hp, &files, &eng_settings, parts);
@@ -333,8 +353,9 @@ pub fn place(
 
     let load_started = Instant::now();
     let mut engine = Engine::new(hp.clone(), files, &devs, eng_settings.clone(), progress)?;
+    let emit_override = (settings.draft_max > 0).then_some(settings.draft_max);
     let dflash_info = if let Some(path) = &dflash_path {
-        match engine.attach_dflash(path) {
+        match engine.attach_dflash_with(path, emit_override) {
             Ok((bs, max_drafts)) => {
                 eprintln!(
                     "Straydog Muse-Glimmer: DFlash2 drafter attached from {} (block {}, max {} draft tokens)",

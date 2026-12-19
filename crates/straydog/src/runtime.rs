@@ -196,9 +196,22 @@ pub fn worker_args(settings: &Settings) -> Vec<OsString> {
     push("model-name", settings.bundle.model.to_string());
     push("provider", settings.bundle.provider.to_string());
     push("quant", settings.bundle.quant.to_string());
-    if let (Some(drafter), true) = (&settings.model_draft, settings.draft_max > 0) {
-        push("drafter", drafter.display().to_string());
-        push("speculative", settings.draft_max.to_string());
+    if settings.draft_max > 0 {
+        if let Some(drafter) = &settings.model_draft {
+            push("drafter", drafter.display().to_string());
+        } else if !settings.no_drafts
+            && straydog_engine::bundle::architecture_of(settings.bundle).ok().as_deref()
+                == Some(straydog_engine::arch::muse_glimmer::ARCHITECTURE)
+        {
+            // Resolve companion DFlash2 path outside the worker sandbox so sibling `dflash*`
+            // folders (e.g. `../dflash-Q8_0`) remain accessible when the worker cannot list `..`.
+            if let Some(path) = straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(&settings.model, None) {
+                push("drafter", path.display().to_string());
+            }
+        }
+        if settings.model_draft.is_some() || settings.bundle.is_on_demand() {
+            push("speculative", settings.draft_max.to_string());
+        }
     }
     if let Some(vision) = &settings.model_vision {
         push("mmproj", vision.display().to_string());
@@ -333,7 +346,11 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
             && bundle::architecture_of(settings.bundle).ok().as_deref()
                 == Some(straydog_engine::arch::muse_glimmer::ARCHITECTURE)
         {
-            if let Some(path) = straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(&settings.model, None) {
+            let found = match settings.model_draft.as_deref() {
+                Some(explicit) => straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(explicit, None),
+                None => straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(&settings.model, None),
+            };
+            if let Some(path) = found {
                 if let Some(parent) = path.parent() {
                     if !directories.iter().any(|dir| dir == parent) {
                         directories.push(parent.to_path_buf());

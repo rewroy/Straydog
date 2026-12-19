@@ -1216,6 +1216,17 @@ int sd_op_nemo_experts_grouped(void* handle, const uint64_t* bases, const uint32
 int sd_op_muse_kv_append(void* handle, const float* k, const float* v, const int32_t* positions,
                          uint64_t rows, uint64_t kv_heads, uint64_t head_dim,
                          void* k_cache, void* v_cache, uint64_t cache_rows, int is_ring);
+int sd_op_muse_qk_norm_rope_kv(void* handle, float* q, const float* k, const float* v,
+                               const float* q_norm_w, const float* k_norm_w,
+                               const int32_t* positions, const float* rope_freqs,
+                               uint64_t rows, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim,
+                               float eps, int apply_rope,
+                               void* k_cache, void* v_cache, uint64_t cache_rows, int is_ring);
+int sd_op_muse_post_add_pre_norm(void* handle, const float* sub_out, const float* post_w, float post_eps,
+                                 float* x, const float* pre_w, float pre_eps, float* out_normed,
+                                 uint64_t rows, uint64_t width);
+int sd_op_muse_tap_copy(void* handle, const float* x, float* tap,
+                        uint64_t rows, uint64_t width, uint64_t t_cnt, uint64_t slot);
 int sd_op_muse_gqa_attention(void* handle, const float* q, const void* k_cache, const void* v_cache,
                              uint64_t cache_rows, const int32_t* positions, uint64_t window,
                              const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
@@ -1229,6 +1240,9 @@ int sd_op_muse_dflash_attn(void* handle, const float* q, const float* k_block, c
                            const void* k_ring, const void* v_ring, const uint64_t* params,
                            uint64_t window, uint64_t rows, uint64_t heads, uint64_t kv_heads,
                            uint64_t head_dim, float scale, int causal, float* out);
+int sd_op_muse_topk_rows(void* handle, const float* logits, uint64_t rows, uint64_t cols,
+                         uint64_t k, uint32_t col_offset, float* scratch, uint64_t scratch_bytes,
+                         float* out_vals, uint32_t* out_ids);
 
 #ifdef __cplusplus
 }

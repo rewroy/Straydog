@@ -361,6 +361,10 @@ pub struct Settings {
     pub half_gemm: bool,
     /// Whether the model drafts with its bundle's DSpark drafter where the file is there: false with `draft_max = 0` given.
     pub drafts: bool,
+    /// Explicit speculative draft count (`--draft-max`), or 0 for the architecture's default.
+    pub draft_max: usize,
+    /// Optional explicit companion drafter path (`--model-draft` / `-md`); `None` auto-discovers beside the model.
+    pub drafter: Option<std::path::PathBuf>,
 }
 
 /// The sequence state saved where a prompt's reply began (or, the root, where its system prompt
@@ -2068,6 +2072,8 @@ mod tests {
             split_mode: SplitMode::Experts,
             half_gemm: true,
             drafts: true,
+            draft_max: 0,
+            drafter: None,
         };
         let by_total = ((gib(125) as f64 * HOST_SHARE) as u64) - (gib(1) + HOST_OTHER);
         // Dedicated 125 GiB host with ~122 GiB available: unchanged from HOST_SHARE.

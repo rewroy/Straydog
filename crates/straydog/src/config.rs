@@ -565,7 +565,11 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
         Some(dir) => dir.canonicalize().map_err(|exc| format!("data directory {}: {exc}", dir.display()))?,
         None => bundle::default_data_dir(&model),
     };
-    if on_demand && options.model_draft.is_some() {
+    let arch = if on_demand { bundle::architecture_of(id)? } else { String::new() };
+    let deepseek = arch == "deepseek41";
+    let nemochonk = arch == "nemochonk";
+    let muse = arch == "muse-glimmer";
+    if on_demand && !muse && options.model_draft.is_some() {
         return Err(format!("the {id} bundle has no MTP drafter"));
     }
     if options.expert_ram.is_some_and(|gib| !(0.0..=4096.0).contains(&gib)) {
@@ -574,7 +578,11 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     let model_draft = match options.model_draft {
         Some(path) => {
             let path = path.canonicalize().map_err(|exc| format!("drafter {}: {exc}", path.display()))?;
-            Some(if path.is_file() { drafter_directory(&path)? } else { path })
+            if muse {
+                Some(path)
+            } else {
+                Some(if path.is_file() { drafter_directory(&path)? } else { path })
+            }
         }
         // (a model whose own GGUF holds its MTP layer, Qwen4's, drafts with it unless --draft-max 0: the drafter is the model's
         // folder, as `straydog setup` writes it)
@@ -583,12 +591,24 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
         }
         None => None,
     };
-    // (the bundle's model's DFlash2 drafter in the drafter's directory: Qwen3.8-Flash-Next's or Qwen4-35B-A3B's)
-    let is_dflash2 = model_draft.as_deref().is_some_and(|dir| {
+    // (the bundle's model's DFlash2 drafter in the drafter's directory: Qwen3.8-Flash-Next's, Qwen4-35B-A3B's, or Muse-Glimmer's)
+    let is_dflash2 = muse || model_draft.as_deref().is_some_and(|dir| {
         straydog_engine::dflash2::for_model(id.model).is_some_and(|drafter| dir.join(drafter.file_name).is_file())
     });
-    let max_drafts = if is_dflash2 { straydog_engine::dflash2::MAX_DRAFTS as u8 } else { 3 };
-    let draft_max = options.draft_max.unwrap_or(if model_draft.is_some() { max_drafts } else { 0 });
+    let max_drafts = if muse {
+        (straydog_engine::arch::muse_glimmer::engine::MAX_VERIFY_ROWS - 1) as u8
+    } else if is_dflash2 {
+        straydog_engine::dflash2::MAX_DRAFTS as u8
+    } else {
+        3
+    };
+    let draft_max = options.draft_max.unwrap_or(if muse {
+        straydog_engine::arch::muse_glimmer::dflash::DEFAULT_MUSE_DRAFTS as u8
+    } else if model_draft.is_some() {
+        max_drafts
+    } else {
+        0
+    });
     if draft_max > max_drafts {
         return Err(format!(
             "--draft-max must be at most {max_drafts}{}",
@@ -619,10 +639,6 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
             return Err(format!("--vram gives {} budgets for {} GPUs: give one, or one per GPU", gib.len(), gpu.len()));
         }
     }
-    let arch = if on_demand { bundle::architecture_of(id)? } else { String::new() };
-    let deepseek = arch == "deepseek41";
-    let nemochonk = arch == "nemochonk";
-    let muse = arch == "muse-glimmer";
     if options.batch_size.is_some_and(|batch| batch > 4096) && !deepseek {
         return Err("--batch-size above 4096 is for DeepSeek-V4.1 alone".into());
     }

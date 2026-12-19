@@ -1743,4 +1743,129 @@ impl Backend {
             )
         })
     }
+
+    /// Fused Muse-Glimmer QK-RMSNorm + optional interleaved RoPE + FP16 KV append.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_qk_norm_rope_kv(
+        &mut self,
+        q: M,
+        k: P,
+        v: P,
+        q_norm_w: &Buffer,
+        k_norm_w: &Buffer,
+        positions: P,
+        rope_freqs: Option<&Buffer>,
+        rows: u64,
+        q_heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        eps: f32,
+        k_cache: M,
+        v_cache: M,
+        cache_rows: u64,
+        is_ring: bool,
+    ) -> Result<()> {
+        let (apply_rope, freqs_ptr) = match rope_freqs {
+            Some(buf) => (1, buf.pointer.cast_const().cast()),
+            None => (0, std::ptr::null()),
+        };
+        check(unsafe {
+            ffi::sd_op_muse_qk_norm_rope_kv(
+                self.handle(),
+                q.cast(),
+                k.cast(),
+                v.cast(),
+                q_norm_w.pointer.cast_const().cast(),
+                k_norm_w.pointer.cast_const().cast(),
+                positions.cast(),
+                freqs_ptr,
+                rows,
+                q_heads,
+                kv_heads,
+                head_dim,
+                eps,
+                apply_rope,
+                k_cache,
+                v_cache,
+                cache_rows,
+                c_int::from(is_ring),
+            )
+        })
+    }
+
+    /// Fused Muse-Glimmer post-RMSNorm + residual add into `x` + optional pre-RMSNorm into `out_normed`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_post_add_pre_norm(
+        &mut self,
+        sub_out: P,
+        post_w: &Buffer,
+        post_eps: f32,
+        x: M,
+        pre_norm: Option<(&Buffer, f32, M)>,
+        rows: u64,
+        width: u64,
+    ) -> Result<()> {
+        let (pre_w, pre_eps, out_normed) = match pre_norm {
+            Some((w, eps, out)) => (w.pointer.cast_const().cast(), eps, out.cast()),
+            None => (std::ptr::null(), 0.0f32, std::ptr::null_mut()),
+        };
+        check(unsafe {
+            ffi::sd_op_muse_post_add_pre_norm(
+                self.handle(),
+                sub_out.cast(),
+                post_w.pointer.cast_const().cast(),
+                post_eps,
+                x.cast(),
+                pre_w,
+                pre_eps,
+                out_normed,
+                rows,
+                width,
+            )
+        })
+    }
+
+    /// Copy `x[rows, width]` into `tap[(r * t_cnt + slot) * width]` in one graph-capturable launch.
+    pub fn muse_tap_copy(
+        &mut self,
+        x: P,
+        tap: M,
+        rows: u64,
+        width: u64,
+        t_cnt: u64,
+        slot: u64,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_tap_copy(self.handle(), x.cast(), tap.cast(), rows, width, t_cnt, slot)
+        })
+    }
+
+    /// Per-row GPU top-K (`k <= 64`) over `logits[rows, cols]` writing `(out_vals, out_ids)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_topk_rows(
+        &mut self,
+        logits: P,
+        rows: u64,
+        cols: u64,
+        k: u64,
+        col_offset: u32,
+        scratch: &Buffer,
+        out_vals: M,
+        out_ids: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_topk_rows(
+                self.handle(),
+                logits.cast(),
+                rows,
+                cols,
+                k,
+                col_offset,
+                scratch.pointer.cast(),
+                scratch.bytes,
+                out_vals.cast(),
+                out_ids.cast(),
+            )
+        })
+    }
 }
