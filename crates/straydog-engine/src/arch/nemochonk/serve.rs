@@ -10,8 +10,9 @@ use super::engine::{
     expert_layout, fixed_vram_bytes, snapshot_bytes_at, Engine, Settings as EngineSettings, Snapshot,
     DEFAULT_SCRATCH_BYTES,
 };
+use super::mtp::{estimate_mtp_vram_bytes, find_mtp_gguf};
 use super::{FfnKind, Hparams, EOS, INST_OPEN};
-use crate::arch::served::{self, Placed, Session, Settings, RESERVE};
+use crate::arch::served::{self, Draw, Placed, Proposal, Session, Settings, RESERVE};
 use crate::bundle;
 use crate::experts::{Contents, Counts, Reader};
 use crate::gpu::Backend;
@@ -100,6 +101,57 @@ impl served::Engines for Engines {
         for engine in &mut self.engines {
             engine.reset();
         }
+    }
+
+    fn verify_rows(&self) -> usize {
+        if self.engines.len() == 1 {
+            self.engines[0].verify_rows()
+        } else {
+            1
+        }
+    }
+
+    fn take_draft_stats(&mut self) -> Option<(usize, Vec<usize>, f64)> {
+        if self.engines.len() == 1 {
+            self.engines[0].take_draft_stats()
+        } else {
+            None
+        }
+    }
+
+    fn draft(&mut self, anchor: u32, max: usize, draw: Option<Draw>) -> Result<Option<Proposal>, String> {
+        if self.engines.len() == 1 {
+            self.engines[0].draft(anchor, max, draw)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn drawn_row(&mut self, slot: usize, into: &mut Vec<f32>) -> Result<(), String> {
+        if self.engines.len() == 1 {
+            self.engines[0].drawn_row(slot, into)
+        } else {
+            Err("layer-split NemoChonk has no MTP drafter".into())
+        }
+    }
+
+    fn verify(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        if self.engines.len() != 1 {
+            return Err("layer-split NemoChonk cannot verify speculative drafts".into());
+        }
+        let rows = self.engines[0].forward_verify(tokens)?;
+        let mut flat = Vec::with_capacity(rows.len() * self.hp.vocabulary);
+        for row in rows {
+            flat.extend_from_slice(&row);
+        }
+        Ok(flat)
+    }
+
+    fn rewind(&mut self, keep: usize) -> Result<(), String> {
+        if self.engines.len() != 1 {
+            return Err("layer-split NemoChonk cannot rewind speculative drafts".into());
+        }
+        self.engines[0].rewind_verify(keep)
     }
 
     fn counts(&self) -> (u64, u64, u64) {
@@ -361,93 +413,120 @@ pub fn place(
         host_kv: false,
         scratch_bytes: DEFAULT_SCRATCH_BYTES,
         half_gemm: settings.half_gemm,
+        mtp_reserve_bytes: 0,
     };
 
-    let (tp_resident_kv_mode, slot_bytes_single) = {
+    let mtp_path = if settings.drafts { find_mtp_gguf(root, &hp) } else { None };
+    let mtp_vram_vram_kv = match &mtp_path {
+        Some(p) => estimate_mtp_vram_bytes(p, &hp, settings.context, batch, parts, false, false).unwrap_or(0),
+        None => 0,
+    };
+    let mtp_vram_host_kv = match &mtp_path {
+        Some(p) => estimate_mtp_vram_bytes(p, &hp, settings.context, batch, parts, true, false).unwrap_or(0),
+        None => 0,
+    };
+    let mtp_vram_host_exp = match &mtp_path {
+        Some(p) => estimate_mtp_vram_bytes(p, &hp, settings.context, batch, parts, true, true).unwrap_or(0),
+        None => 0,
+    };
+
+    // `(host_kv, attach_mtp, mtp_host_experts)` for TP-resident mode.
+    let (tp_resident_plan, slot_bytes_single) = {
         let (lay1, _) = expert_layout(&hp, &files, 0..layers, 0, 1, false)?;
         let sb1 = lay1.slot_bytes().max(1);
-        let mode = if tp_divisible {
+        let plan = if tp_divisible {
             let (lay_tp, _) = expert_layout(&hp, &files, 0..layers, 0, parts, true)?;
             let res_exp_bytes = lay_tp.slot_bytes() * (hp.moe_layers() * hp.experts + 32) as u64;
             let fixed_vram_kv = fixed_vram_bytes(&hp, &files, &probe_settings, parts, true);
-            let fits_vram_kv = settings
-                .vram_bytes
-                .iter()
-                .all(|&b| b.saturating_sub(RESERVE) >= fixed_vram_kv.saturating_add(res_exp_bytes));
-            if fits_vram_kv {
-                Some(false) // resident TP with KV in VRAM
+            let fixed_host_kv = fixed_vram_bytes(&hp, &files, &probe_settings, parts, false);
+            let fits = |need: u64| settings.vram_bytes.iter().all(|&b| b.saturating_sub(RESERVE) >= need);
+            if mtp_path.is_some() && fits(fixed_vram_kv.saturating_add(res_exp_bytes).saturating_add(mtp_vram_vram_kv)) {
+                Some((false, true, false))
+            } else if mtp_path.is_some() && fits(fixed_host_kv.saturating_add(res_exp_bytes).saturating_add(mtp_vram_host_kv)) {
+                Some((true, true, false))
+            } else if mtp_path.is_some() && fits(fixed_host_kv.saturating_add(res_exp_bytes).saturating_add(mtp_vram_host_exp)) {
+                Some((true, true, true))
+            } else if fits(fixed_vram_kv.saturating_add(res_exp_bytes)) {
+                Some((false, false, false))
+            } else if fits(fixed_host_kv.saturating_add(res_exp_bytes)) {
+                Some((true, false, false))
             } else {
-                let fixed_host_kv = fixed_vram_bytes(&hp, &files, &probe_settings, parts, false);
-                let fits_host_kv = settings
-                    .vram_bytes
-                    .iter()
-                    .all(|&b| b.saturating_sub(RESERVE) >= fixed_host_kv.saturating_add(res_exp_bytes));
-                if fits_host_kv {
-                    Some(true) // resident TP with mapped pinned host KV (e.g. 1M context on 2x32 GiB)
-                } else {
-                    None
-                }
+                None
             }
         } else {
             None
         };
-        (mode, sb1)
+        (plan, sb1)
     };
 
     let files: &'static Pinned = Box::leak(Box::new(files));
     let reader = Arc::new(Reader::new(8));
     let load_started = Instant::now();
 
-    let (engines, devices_per_expert, mode_label, is_resident, uses_host_kv) = if let Some(host_kv) = tp_resident_kv_mode
-        .filter(|_| parts == 1 || settings.split_mode == SplitMode::Experts)
-    {
-        let devs: Vec<(usize, u64)> = settings
-            .devices
-            .iter()
-            .zip(&settings.vram_bytes)
-            .map(|(&d, &b)| (d, b))
-            .collect();
-        let mut res_settings = probe_settings;
-        res_settings.host_kv = host_kv;
-        let eng = Engine::new(hp.clone(), files, &devs, res_settings, reader, progress)?;
-        let label = match (parts > 1, host_kv) {
-            (true, false) => "tp-resident",
-            (true, true) => "tp-resident-host-kv",
-            (false, false) => "single-resident",
-            (false, true) => "single-resident-host-kv",
-        };
-        (vec![eng], parts, label, true, host_kv)
-    } else if parts == 1 {
-        let raw_budget = settings.vram_bytes[0];
-        let usable = raw_budget.saturating_sub(RESERVE);
-        let fixed_vram_kv = fixed_vram_bytes(&hp, files, &probe_settings, 1, true);
-        let min_slots_bytes = slot_bytes_single * 64;
-        let host_kv = fixed_vram_kv.saturating_add(min_slots_bytes) > usable;
-        let fixed = fixed_vram_bytes(&hp, files, &probe_settings, 1, !host_kv);
-        let free_for_experts = usable.saturating_sub(fixed);
-        let expert_slots = (free_for_experts / slot_bytes_single) as usize;
-        let total_experts = hp.moe_layers() * hp.experts;
-        let beyond_vram = total_experts.saturating_sub(expert_slots) as u64 * slot_bytes_single;
-        let host_kv_bytes = if host_kv {
-            hp.kv_bytes_per_token() * settings.context as u64
+    let (mut engines, devices_per_expert, mode_label, is_resident, uses_host_kv, want_mtp) =
+        if let Some((host_kv, use_mtp, mtp_host_exp)) = tp_resident_plan
+            .filter(|_| parts == 1 || settings.split_mode == SplitMode::Experts)
+        {
+            let devs: Vec<(usize, u64)> = settings
+                .devices
+                .iter()
+                .zip(&settings.vram_bytes)
+                .map(|(&d, &b)| (d, b))
+                .collect();
+            let mut res_settings = probe_settings;
+            res_settings.host_kv = host_kv;
+            let eng = Engine::new(hp.clone(), files, &devs, res_settings, reader, progress)?;
+            let label = match (parts > 1, host_kv) {
+                (true, false) => "tp-resident",
+                (true, true) => "tp-resident-host-kv",
+                (false, false) => "single-resident",
+                (false, true) => "single-resident-host-kv",
+            };
+            (vec![eng], parts, label, true, host_kv, use_mtp.then_some(mtp_host_exp))
+        } else if parts == 1 {
+            let raw_budget = settings.vram_bytes[0];
+            let usable = raw_budget.saturating_sub(RESERVE);
+            let fixed_vram_kv = fixed_vram_bytes(&hp, files, &probe_settings, 1, true);
+            let min_slots_bytes = slot_bytes_single * 64;
+            let mtp_single_reserve = if mtp_path.is_some() {
+                estimate_mtp_vram_bytes(mtp_path.as_ref().unwrap(), &hp, settings.context, batch, 1, true, true).unwrap_or(0)
+            } else {
+                0
+            };
+            let host_kv = fixed_vram_kv.saturating_add(min_slots_bytes).saturating_add(mtp_single_reserve) > usable;
+            let fixed = fixed_vram_bytes(&hp, files, &probe_settings, 1, !host_kv);
+            let can_mtp_single = mtp_path.is_some()
+                && fixed.saturating_add(min_slots_bytes).saturating_add(mtp_single_reserve) <= usable;
+            let free_for_experts = usable
+                .saturating_sub(fixed)
+                .saturating_sub(if can_mtp_single { mtp_single_reserve } else { 0 });
+            let expert_slots = (free_for_experts / slot_bytes_single) as usize;
+            let total_experts = hp.moe_layers() * hp.experts;
+            let beyond_vram = total_experts.saturating_sub(expert_slots) as u64 * slot_bytes_single;
+            let host_kv_bytes = if host_kv {
+                hp.kv_bytes_per_token() * settings.context as u64
+            } else {
+                0
+            };
+            let mtp_host_ram = if can_mtp_single { 2u64 << 30 } else { 0 };
+            let host_expert_bytes = served::host_tier(settings, beyond_vram)
+                .saturating_sub(host_kv_bytes)
+                .saturating_sub(mtp_host_ram);
+            let eng_settings = EngineSettings {
+                context: settings.context,
+                batch,
+                layers: 0..layers,
+                resident_experts: false,
+                expert_slots: 0, // let Engine::new fill exact remaining VRAM after dense weights + work
+                host_expert_bytes,
+                host_kv,
+                scratch_bytes: DEFAULT_SCRATCH_BYTES,
+                half_gemm: settings.half_gemm,
+                mtp_reserve_bytes: if can_mtp_single { mtp_single_reserve } else { 0 },
+            };
+            let eng = Engine::new(hp.clone(), files, &[(settings.devices[0], raw_budget)], eng_settings, reader, progress)?;
+            (vec![eng], 1, if host_kv { "single-streaming-host-kv" } else { "single-streaming" }, false, host_kv, can_mtp_single.then_some(true))
         } else {
-            0
-        };
-        let host_expert_bytes = served::host_tier(settings, beyond_vram).saturating_sub(host_kv_bytes);
-        let eng_settings = EngineSettings {
-            context: settings.context,
-            batch,
-            layers: 0..layers,
-            resident_experts: false,
-            expert_slots: 0, // let Engine::new fill exact remaining VRAM after dense weights + work
-            host_expert_bytes,
-            host_kv,
-            scratch_bytes: DEFAULT_SCRATCH_BYTES,
-            half_gemm: settings.half_gemm,
-        };
-        let eng = Engine::new(hp.clone(), files, &[(settings.devices[0], raw_budget)], eng_settings, reader, progress)?;
-        (vec![eng], 1, if host_kv { "single-streaming-host-kv" } else { "single-streaming" }, false, host_kv)
-    } else {
         // Multi-GPU layer split (when experts exceed VRAM or SplitMode::Layer is requested).
         let cuts: Vec<usize> = (1..layers).collect();
         let load = |range: std::ops::Range<usize>| {
@@ -486,6 +565,7 @@ pub fn place(
                 host_kv: false,
                 scratch_bytes: DEFAULT_SCRATCH_BYTES,
                 half_gemm: settings.half_gemm,
+                mtp_reserve_bytes: 0,
             };
             let res_bytes = (sub_moe * hp.experts + 32) as u64 * slot_bytes_single;
             let fixed_vram_kv = fixed_vram_bytes(&hp, files, &sub_probe, 1, true);
@@ -510,6 +590,7 @@ pub fn place(
                 host_kv,
                 scratch_bytes: DEFAULT_SCRATCH_BYTES,
                 half_gemm: settings.half_gemm,
+                mtp_reserve_bytes: 0,
             };
             let eng = Engine::new(
                 hp.clone(),
@@ -521,7 +602,31 @@ pub fn place(
             )?;
             list.push(eng);
         }
-        (list, 1, "layer-split", all_resident, any_host_kv)
+        (list, 1, "layer-split", all_resident, any_host_kv, None)
+    };
+
+    let mtp_info = if let (Some(path), Some(host_exp)) = (&mtp_path, want_mtp) {
+        if engines.len() == 1 {
+            match engines[0].attach_mtp(path, host_exp) {
+                Ok((max_drafts, host_experts)) => {
+                    eprintln!(
+                        "Straydog NemoChonk: MTP drafter attached from {} (max {} draft tokens, experts in {})",
+                        path.file_name().and_then(|n| n.to_str()).unwrap_or("mtp.gguf"),
+                        max_drafts,
+                        if host_experts { "host memory" } else { "VRAM" }
+                    );
+                    Some((max_drafts, host_experts))
+                }
+                Err(e) => {
+                    eprintln!("WARN Straydog NemoChonk: skipping MTP drafter ({e})");
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
     };
 
     let load_seconds = load_started.elapsed().as_secs_f64();
@@ -530,7 +635,7 @@ pub fn place(
     let state_bytes = snapshot_bytes_at(&hp, 0..layers, settings.context);
     let card = served::card(&files.header)?;
 
-    let placement = json!({
+    let mut placement = json!({
         "architecture": super::ARCHITECTURE,
         "mode": mode_label,
         "resident": is_resident,
@@ -546,6 +651,9 @@ pub fn place(
         "experts": hp.experts,
         "experts_used": hp.experts_used,
     });
+    if let Some((drafts, host_experts)) = mtp_info {
+        placement["mtp"] = json!({"drafts": drafts, "host_experts": host_experts});
+    }
 
     let placed = Placed {
         engines: Engines {

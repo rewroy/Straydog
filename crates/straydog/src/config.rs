@@ -480,7 +480,7 @@ fn find_bundle_or_local(model: &Path, model_name: Option<&str>, provider: Option
     let pinned = if local_named { Err(String::new()) } else { find_bundle(model, model_name, provider, quant) };
     match pinned {
         Ok(id) => Ok(id),
-        Err(pinned_error) if provider.is_none() || local_named => bundle::register_local(model).map_err(|local_error| {
+        Err(pinned_error) if provider.is_none() || local_named => bundle::register_local_selected(model, None, quant).map_err(|local_error| {
             if pinned_error.is_empty() { local_error } else { format!("{pinned_error}; as a bundle no release pins: {local_error}") }
         }),
         Err(pinned_error) => Err(pinned_error),
@@ -505,6 +505,9 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     // A shard of a bundle, as llama.cpp takes a model, names its directory (and bundle); a file no release pins, its directory's files as a
     // bundle of their own (never another bundle beside it there).
     let named_file = model.is_file();
+    let named_file_name = named_file
+        .then(|| model.file_name().and_then(|name| name.to_str()).map(str::to_string))
+        .flatten();
     let (model, shard_bundle) = if named_file { bundle_of_shard(&model)? } else { (model, None) };
     if !model.is_dir() {
         return Err(format!("model directory not found: {}", model.display()));
@@ -519,7 +522,7 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
             if provider.is_some_and(|provider| !provider.eq_ignore_ascii_case(bundle::LOCAL)) {
                 return Err(format!("{} holds no shard of a pinned bundle the options name", model.display()));
             }
-            bundle::register_local(&model)?
+            bundle::register_local_selected(&model, named_file_name.as_deref(), quant)?
         }
         None => find_bundle_or_local(&model, model_name, provider, quant)?,
     };

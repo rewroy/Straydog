@@ -9,6 +9,7 @@
 #include <unordered_map>
 
 namespace sdgpu {
+#include "gemv_common.hpp"
 
 void op_span(Device& d, const void* pointer, size_t bytes, const char* what);
 
@@ -1398,6 +1399,239 @@ __global__ void __launch_bounds__(256) nemo_moe_grouped_down_kernel(
     }
 }
 
+template<int kind>
+__device__ __forceinline__ float nemo_row_dot_fast(const uint8_t* row_ptr, size_t cols, const float* x, unsigned sub, unsigned lanes) {
+    constexpr size_t elem = GemvFormat<kind>::elements;
+    if ((cols % elem) != 0 || (reinterpret_cast<uintptr_t>(row_ptr) % GemvFormat<kind>::alignment) != 0 ||
+        (reinterpret_cast<uintptr_t>(x) & 15u) != 0) {
+        return nemo_row_dot_generic<kind>(row_ptr, cols, x, sub, lanes);
+    }
+    const size_t units = cols / elem;
+    float sum = 0.0f;
+    for (size_t u = sub; u < units; u += lanes) {
+        float r[1];
+        GemvFormat<kind>::template dots<1>(row_ptr, u, x, 0, r);
+        sum += r[0];
+    }
+    return sum;
+}
+
+template<int kind>
+__global__ void __launch_bounds__(256) nemo_moe_up_fast_kernel(
+    NemoInlineBases inl, const uint64_t* table, uint64_t table_count, const int32_t* ids,
+    uint64_t up_offset, size_t up_row_bytes,
+    size_t hidden, size_t ffn, size_t ffn_first, size_t ffn_rows,
+    size_t top_k, const float* input, size_t input_stride, float clamp, float* product) {
+    SD_KERNEL_ACQUIRE;
+    const size_t route_idx = blockIdx.y;
+    const uint64_t base = nemo_route_base(inl, table, table_count, ids, route_idx);
+    if (!base) return;
+    const size_t token = route_idx / top_k;
+    const float* x = input + token * input_stride;
+
+    extern __shared__ __align__(16) float sx[];
+    for (size_t c = threadIdx.x; c < hidden; c += blockDim.x) sx[c] = x[c];
+    __syncthreads();
+
+    constexpr unsigned LANES = 8;
+    const unsigned lane = threadIdx.x % 32, wave = threadIdx.x / 32;
+    const unsigned sub = lane % LANES;
+    const size_t local_row = size_t(blockIdx.x) * 32 + wave * 4 + (lane / LANES);
+    if (local_row >= ffn_rows) return;
+
+    const uint8_t* row_ptr = reinterpret_cast<const uint8_t*>(base) + up_offset + local_row * up_row_bytes;
+    float acc = nemo_row_dot_fast<kind>(row_ptr, hidden, sx, sub, LANES);
+    for (unsigned off = LANES / 2; off; off /= 2) acc += __shfl_xor(acc, off, 32);
+    if (sub == 0) {
+        product[route_idx * ffn + ffn_first + local_row] = nemo_clamped_relu2_val(acc, clamp);
+    }
+}
+
+template<int kind>
+__global__ void __launch_bounds__(256) nemo_moe_down_fast_kernel(
+    NemoInlineBases inl, const uint64_t* table, uint64_t table_count, const int32_t* ids,
+    uint64_t down_offset, size_t down_row_bytes,
+    size_t hidden_first, size_t hidden_rows, size_t ffn,
+    size_t top_k, const float* product, const float* weights,
+    int accumulate, float* out, size_t out_stride) {
+    SD_KERNEL_ACQUIRE;
+    const size_t token = blockIdx.y;
+    constexpr unsigned LANES = 16;
+    const unsigned lane = threadIdx.x % 32, wave = threadIdx.x / 32;
+    const unsigned sub = lane % LANES;
+    const size_t local_row = size_t(blockIdx.x) * 16 + wave * 2 + (lane / LANES);
+
+    extern __shared__ __align__(16) float sp[];
+    float total = 0.0f;
+    for (size_t k = 0; k < top_k; ++k) {
+        const size_t route_idx = token * top_k + k;
+        const uint64_t base = nemo_route_base(inl, table, table_count, ids, route_idx);
+        if (!base) continue;
+        const float* p = product + route_idx * ffn;
+        for (size_t c = threadIdx.x; c < ffn; c += blockDim.x) sp[c] = p[c];
+        __syncthreads();
+        if (local_row < hidden_rows) {
+            const uint8_t* row_ptr = reinterpret_cast<const uint8_t*>(base) + down_offset + local_row * down_row_bytes;
+            float acc = nemo_row_dot_fast<kind>(row_ptr, ffn, sp, sub, LANES);
+            for (unsigned off = LANES / 2; off; off /= 2) acc += __shfl_xor(acc, off, 32);
+            if (sub == 0) {
+                const float w = weights ? weights[route_idx] : 1.0f;
+                total = fmaf(acc, w, total);
+            }
+        }
+        __syncthreads();
+    }
+    if (local_row < hidden_rows && sub == 0) {
+        float* dst = out + token * out_stride + hidden_first + local_row;
+        if (accumulate) *dst += total;
+        else *dst = total;
+    }
+}
+
+template<int kind>
+__global__ void __launch_bounds__(256) nemo_moe_grouped_up_fast_kernel(
+    const uint64_t* bases, const uint32_t* firsts, const uint32_t* counts,
+    uint64_t up_offset, size_t up_row_bytes,
+    size_t hidden, size_t ffn, size_t ffn_first, size_t ffn_rows,
+    const int32_t* route_tokens, const float* input, size_t input_stride,
+    float clamp, float* product) {
+    SD_KERNEL_ACQUIRE;
+    const size_t e = blockIdx.y;
+    const uint64_t base = bases[e];
+    const uint32_t first = firsts[e], count = counts[e];
+    if (!base || count == 0) return;
+
+    constexpr unsigned LANES = 8;
+    const unsigned lane = threadIdx.x % 32, wave = threadIdx.x / 32;
+    const unsigned sub = lane % LANES;
+    const size_t local_row = size_t(blockIdx.x) * 32 + wave * 4 + (lane / LANES);
+    const uint8_t* row_ptr = (local_row < ffn_rows)
+        ? (reinterpret_cast<const uint8_t*>(base) + up_offset + local_row * up_row_bytes)
+        : nullptr;
+    constexpr size_t elem = GemvFormat<kind>::elements;
+    const bool vec_ok = row_ptr && (hidden % elem == 0) && (hidden % 4 == 0) &&
+                        (reinterpret_cast<uintptr_t>(row_ptr) % GemvFormat<kind>::alignment == 0);
+    const size_t units = hidden / elem;
+
+    extern __shared__ __align__(16) float sx[];
+    for (uint32_t offset = 0; offset < count; offset += nemo_group_tile) {
+        const unsigned tile = min(nemo_group_tile, count - offset);
+        for (unsigned m = 0; m < tile; ++m) {
+            const float* src = input + size_t(route_tokens[first + offset + m]) * input_stride;
+            float* dst = sx + size_t(m) * hidden;
+            for (size_t c = threadIdx.x; c < hidden; c += blockDim.x) dst[c] = src[c];
+        }
+        __syncthreads();
+
+        if (row_ptr) {
+            float acc[nemo_group_tile] = {};
+            if (vec_ok) {
+                unsigned m = 0;
+                for (; m + 4 <= tile; m += 4) {
+                    float sum4[4] = {};
+                    const float* x4 = sx + size_t(m) * hidden;
+                    for (size_t u = sub; u < units; u += LANES) {
+                        float r[4];
+                        GemvFormat<kind>::template dots<4>(row_ptr, u, x4, uint32_t(hidden), r);
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) sum4[k] += r[k];
+                    }
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) acc[m + k] = sum4[k];
+                }
+                for (; m < tile; ++m) {
+                    acc[m] = nemo_row_dot_fast<kind>(row_ptr, hidden, sx + size_t(m) * hidden, sub, LANES);
+                }
+            } else {
+                for (unsigned m = 0; m < tile; ++m) {
+                    acc[m] = nemo_row_dot_generic<kind>(row_ptr, hidden, sx + size_t(m) * hidden, sub, LANES);
+                }
+            }
+            for (unsigned m = 0; m < tile; ++m) {
+                float v = acc[m];
+                for (unsigned off = LANES / 2; off; off /= 2) v += __shfl_xor(v, off, 32);
+                if (sub == 0) {
+                    product[size_t(first + offset + m) * ffn + ffn_first + local_row] = nemo_clamped_relu2_val(v, clamp);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template<int kind>
+__global__ void __launch_bounds__(256) nemo_moe_grouped_down_fast_kernel(
+    const uint64_t* bases, const uint32_t* firsts, const uint32_t* counts,
+    uint64_t down_offset, size_t down_row_bytes,
+    size_t hidden_first, size_t hidden_rows, size_t ffn,
+    const int32_t* route_tokens, const float* route_weights,
+    const float* product, float* out, size_t out_stride) {
+    SD_KERNEL_ACQUIRE;
+    const size_t e = blockIdx.y;
+    const uint64_t base = bases[e];
+    const uint32_t first = firsts[e], count = counts[e];
+    if (!base || count == 0) return;
+
+    constexpr unsigned LANES = 16;
+    const unsigned lane = threadIdx.x % 32, wave = threadIdx.x / 32;
+    const unsigned sub = lane % LANES;
+    const size_t local_row = size_t(blockIdx.x) * 16 + wave * 2 + (lane / LANES);
+    const uint8_t* row_ptr = (local_row < hidden_rows)
+        ? (reinterpret_cast<const uint8_t*>(base) + down_offset + local_row * down_row_bytes)
+        : nullptr;
+    constexpr size_t elem = GemvFormat<kind>::elements;
+    const bool vec_ok = row_ptr && (ffn % elem == 0) && (ffn % 4 == 0) &&
+                        (reinterpret_cast<uintptr_t>(row_ptr) % GemvFormat<kind>::alignment == 0);
+    const size_t units = ffn / elem;
+
+    extern __shared__ __align__(16) float sp[];
+    for (uint32_t offset = 0; offset < count; offset += nemo_down_tile) {
+        const unsigned tile = min(nemo_down_tile, count - offset);
+        for (unsigned m = 0; m < tile; ++m) {
+            const float* src = product + size_t(first + offset + m) * ffn;
+            float* dst = sp + size_t(m) * ffn;
+            for (size_t c = threadIdx.x; c < ffn; c += blockDim.x) dst[c] = src[c];
+        }
+        __syncthreads();
+
+        if (row_ptr) {
+            float acc[nemo_down_tile] = {};
+            if (vec_ok && tile == 2) {
+                float sum2[2] = {};
+                for (size_t u = sub; u < units; u += LANES) {
+                    float r[2];
+                    GemvFormat<kind>::template dots<2>(row_ptr, u, sp, uint32_t(ffn), r);
+                    sum2[0] += r[0];
+                    sum2[1] += r[1];
+                }
+                acc[0] = sum2[0];
+                acc[1] = sum2[1];
+            } else if (vec_ok) {
+                for (unsigned m = 0; m < tile; ++m) {
+                    acc[m] = nemo_row_dot_fast<kind>(row_ptr, ffn, sp + size_t(m) * ffn, sub, LANES);
+                }
+            } else {
+                for (unsigned m = 0; m < tile; ++m) {
+                    acc[m] = nemo_row_dot_generic<kind>(row_ptr, ffn, sp + size_t(m) * ffn, sub, LANES);
+                }
+            }
+            for (unsigned m = 0; m < tile; ++m) {
+                float v = acc[m];
+                for (unsigned off = LANES / 2; off; off /= 2) v += __shfl_xor(v, off, 32);
+                if (sub == 0) {
+                    const size_t g = first + offset + m;
+                    const float w = route_weights ? route_weights[g] : 1.0f;
+                    const size_t tok = size_t(route_tokens[g]);
+                    atomicAdd(out + tok * out_stride + hidden_first + local_row, v * w);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+#define SD_NEMO_FAST_KINDS(X) X(8) X(10) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29)
+
 // Fast Q8_1 DP4A decode Stage 1 (MXFP4 kind 39): stages x[hidden] as Q8_1 once (864 B for 768).
 __global__ void __launch_bounds__(256) nemo_moe_up_q8_kernel(
     NemoInlineBases inl, const uint64_t* table, uint64_t table_count, const int32_t* ids,
@@ -1928,11 +2162,25 @@ int sd_op_nemo_experts_2role(void* handle, const uint64_t* bases, const uint64_t
                     size_t(top_k), input, size_t(in_stride), clamp, product);
             } else {
                 const size_t lds = size_t(hidden) * sizeof(float);
-                nemo_moe_up_kernel<<<grid, 256, lds, d.stream>>>(
-                    inl, table, table_count, ids,
-                    offsets[0], kinds[0], up_rb,
-                    size_t(hidden), size_t(ffn), size_t(ffn_first), size_t(ffn_rows),
-                    size_t(top_k), input, size_t(in_stride), clamp, product);
+                bool launched = false;
+                #define SD_NEMO_UP_FAST(fmt) case fmt: \
+                    nemo_moe_up_fast_kernel<fmt><<<grid, 256, lds, d.stream>>>( \
+                        inl, table, table_count, ids, offsets[0], up_rb, \
+                        size_t(hidden), size_t(ffn), size_t(ffn_first), size_t(ffn_rows), \
+                        size_t(top_k), input, size_t(in_stride), clamp, product); \
+                    launched = true; break;
+                switch (kinds[0]) {
+                    SD_NEMO_FAST_KINDS(SD_NEMO_UP_FAST)
+                    default: break;
+                }
+                #undef SD_NEMO_UP_FAST
+                if (!launched) {
+                    nemo_moe_up_kernel<<<grid, 256, lds, d.stream>>>(
+                        inl, table, table_count, ids,
+                        offsets[0], kinds[0], up_rb,
+                        size_t(hidden), size_t(ffn), size_t(ffn_first), size_t(ffn_rows),
+                        size_t(top_k), input, size_t(in_stride), clamp, product);
+                }
             }
             check(hipGetLastError());
         }
@@ -1954,11 +2202,25 @@ int sd_op_nemo_experts_2role(void* handle, const uint64_t* bases, const uint64_t
             } else {
                 const dim3 grid(checked_dim((hidden_rows + 15) / 16, INT32_MAX), checked_dim(rows));
                 const size_t lds = size_t(ffn) * sizeof(float);
-                nemo_moe_down_kernel<<<grid, 256, lds, d.stream>>>(
-                    inl, table, table_count, ids,
-                    offsets[1], kinds[1], down_rb,
-                    size_t(hidden_first), size_t(hidden_rows), size_t(ffn),
-                    size_t(top_k), product, weights, accumulate, out, size_t(o_stride));
+                bool launched = false;
+                #define SD_NEMO_DOWN_FAST(fmt) case fmt: \
+                    nemo_moe_down_fast_kernel<fmt><<<grid, 256, lds, d.stream>>>( \
+                        inl, table, table_count, ids, offsets[1], down_rb, \
+                        size_t(hidden_first), size_t(hidden_rows), size_t(ffn), \
+                        size_t(top_k), product, weights, accumulate, out, size_t(o_stride)); \
+                    launched = true; break;
+                switch (kinds[1]) {
+                    SD_NEMO_FAST_KINDS(SD_NEMO_DOWN_FAST)
+                    default: break;
+                }
+                #undef SD_NEMO_DOWN_FAST
+                if (!launched) {
+                    nemo_moe_down_kernel<<<grid, 256, lds, d.stream>>>(
+                        inl, table, table_count, ids,
+                        offsets[1], kinds[1], down_rb,
+                        size_t(hidden_first), size_t(hidden_rows), size_t(ffn),
+                        size_t(top_k), product, weights, accumulate, out, size_t(o_stride));
+                }
             }
             check(hipGetLastError());
         }
@@ -2019,10 +2281,24 @@ int sd_op_nemo_experts_grouped(void* handle, const uint64_t* bases, const uint32
                     route_tokens, input, size_t(in_stride), clamp, product);
             } else {
                 const size_t lds = size_t(nemo_group_tile) * size_t(hidden) * sizeof(float);
-                nemo_moe_grouped_up_kernel<<<grid, 256, lds, d.stream>>>(
-                    d_bases, d_firsts, d_counts, offsets[0], kinds[0], up_rb,
-                    size_t(hidden), size_t(ffn), size_t(ffn_first), size_t(ffn_rows),
-                    route_tokens, input, size_t(in_stride), clamp, product);
+                bool launched = false;
+                #define SD_NEMO_GUP_FAST(fmt) case fmt: \
+                    nemo_moe_grouped_up_fast_kernel<fmt><<<grid, 256, lds, d.stream>>>( \
+                        d_bases, d_firsts, d_counts, offsets[0], up_rb, \
+                        size_t(hidden), size_t(ffn), size_t(ffn_first), size_t(ffn_rows), \
+                        route_tokens, input, size_t(in_stride), clamp, product); \
+                    launched = true; break;
+                switch (kinds[0]) {
+                    SD_NEMO_FAST_KINDS(SD_NEMO_GUP_FAST)
+                    default: break;
+                }
+                #undef SD_NEMO_GUP_FAST
+                if (!launched) {
+                    nemo_moe_grouped_up_kernel<<<grid, 256, lds, d.stream>>>(
+                        d_bases, d_firsts, d_counts, offsets[0], kinds[0], up_rb,
+                        size_t(hidden), size_t(ffn), size_t(ffn_first), size_t(ffn_rows),
+                        route_tokens, input, size_t(in_stride), clamp, product);
+                }
             }
             check(hipGetLastError());
         }
@@ -2050,10 +2326,24 @@ int sd_op_nemo_experts_grouped(void* handle, const uint64_t* bases, const uint32
                     route_tokens, route_weights, product, out, size_t(o_stride));
             } else {
                 const size_t lds = size_t(nemo_down_tile) * size_t(ffn) * sizeof(float);
-                nemo_moe_grouped_down_kernel<<<grid, 256, lds, d.stream>>>(
-                    d_bases, d_firsts, d_counts, offsets[1], kinds[1], down_rb,
-                    size_t(hidden_first), size_t(hidden_rows), size_t(ffn),
-                    route_tokens, route_weights, product, out, size_t(o_stride));
+                bool launched = false;
+                #define SD_NEMO_GDOWN_FAST(fmt) case fmt: \
+                    nemo_moe_grouped_down_fast_kernel<fmt><<<grid, 256, lds, d.stream>>>( \
+                        d_bases, d_firsts, d_counts, offsets[1], down_rb, \
+                        size_t(hidden_first), size_t(hidden_rows), size_t(ffn), \
+                        route_tokens, route_weights, product, out, size_t(o_stride)); \
+                    launched = true; break;
+                switch (kinds[1]) {
+                    SD_NEMO_FAST_KINDS(SD_NEMO_GDOWN_FAST)
+                    default: break;
+                }
+                #undef SD_NEMO_GDOWN_FAST
+                if (!launched) {
+                    nemo_moe_grouped_down_kernel<<<grid, 256, lds, d.stream>>>(
+                        d_bases, d_firsts, d_counts, offsets[1], kinds[1], down_rb,
+                        size_t(hidden_first), size_t(hidden_rows), size_t(ffn),
+                        route_tokens, route_weights, product, out, size_t(o_stride));
+                }
             }
             check(hipGetLastError());
         }

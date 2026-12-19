@@ -7,6 +7,7 @@ use straydog_gguf::{Metadata, ModelHeader};
 use super::Keys;
 
 pub mod engine;
+pub mod mtp;
 pub mod serve;
 
 /// GGUF architecture name.
@@ -101,7 +102,9 @@ impl Hparams {
             return Err(format!("expected {ARCHITECTURE} GGUF, got {}", header.architecture));
         }
         let keys = Keys::new(header);
-        let layer_count = keys.count("block_count")?;
+        let raw_blocks = keys.count("block_count")?;
+        let nextn = keys.count("nextn_predict_layers").unwrap_or(0);
+        let layer_count = raw_blocks.saturating_sub(nextn);
         if layer_count == 0 {
             return Err("nemochonk block_count is zero".into());
         }
@@ -335,6 +338,16 @@ mod tests {
             assert!(rendered.starts_with("<s>"), "effort={effort}: {rendered}");
             assert!(rendered.contains(&format!(r#""reasoning_effort": "{effort}""#)), "effort={effort}: {rendered}");
             assert!(rendered.ends_with("[INST]Hi[/INST]"), "effort={effort}: {rendered}");
+        }
+
+        // Verify companion MTP discovery and VRAM estimation when mtp-*.gguf sits beside the model.
+        if let Some(mtp_path) = mtp::find_mtp_gguf(dir, &hp) {
+            let tp2_vram = mtp::estimate_mtp_vram_bytes(&mtp_path, &hp, DEFAULT_CONTEXT, 1024, 2, false, false).unwrap();
+            let tp2_host_kv = mtp::estimate_mtp_vram_bytes(&mtp_path, &hp, DEFAULT_CONTEXT, 1024, 2, true, false).unwrap();
+            let s1_host_exp = mtp::estimate_mtp_vram_bytes(&mtp_path, &hp, DEFAULT_CONTEXT, 256, 1, true, true).unwrap();
+            assert!(tp2_vram > (1u64 << 30) && tp2_vram < (2u64 << 30), "tp2_vram={tp2_vram}");
+            assert!(tp2_host_kv < tp2_vram, "tp2_host_kv={tp2_host_kv} >= tp2_vram={tp2_vram}");
+            assert!(s1_host_exp < (512u64 << 20), "s1_host_exp={s1_host_exp}");
         }
     }
 }

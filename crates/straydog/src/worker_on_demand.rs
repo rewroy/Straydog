@@ -396,8 +396,8 @@ fn load<E: Engines>(args: &WorkerArgs, data_dir: &Path, settings: &Settings, rep
         )
     } else if architecture == straydog_engine::arch::nemochonk::ARCHITECTURE {
         format!(
-            "nemochonk checkpoint 1 mode {} devices {}",
-            model.placement["mode"], model.placement["devices"]
+            "nemochonk checkpoint 2 mode {} devices {} mtp {}",
+            model.placement["mode"], model.placement["devices"], model.placement["mtp"]["drafts"]
         )
     } else {
         format!("{KEPT_LAYOUT} layers {}", model.placement["layers"])
@@ -405,7 +405,8 @@ fn load<E: Engines>(args: &WorkerArgs, data_dir: &Path, settings: &Settings, rep
     let frame = json!({
         "event": "ready", "protocol": 1, "engine": "Straydog",
         "model": id.model, "provider": id.provider, "architecture": architecture,
-        "quantization": id.quant, "context": model.context, "state_bytes": model.state_bytes, "speculative_drafts": 0,
+        "quantization": id.quant, "context": model.context, "state_bytes": model.state_bytes,
+        "speculative_drafts": model.placement["mtp"]["drafts"].as_u64().unwrap_or(0),
         "speculation": speculation(&model.placement),
         "placement": model.placement,
         "sampling": {"temperature": card.temperature, "top_k": card.top_k, "top_p": card.top_p, "min_p": card.min_p,
@@ -431,6 +432,9 @@ fn speculation(placement: &Value) -> Value {
     if let Some(kept) = placement["dspark"]["resident"].as_array() {
         let drafts = straydog_engine::arch::deepseek41::drafter::MAX_SLOTS - 1;
         kinds.push(json!({"kind": "dspark", "drafts": drafts, "resident": kept}));
+    }
+    if let Some(drafts) = placement["mtp"]["drafts"].as_u64() {
+        kinds.push(json!({"kind": "mtp", "drafts": drafts}));
     }
     kinds.push(json!({"kind": "lookup"}));
     Value::Array(kinds)

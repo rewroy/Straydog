@@ -86,9 +86,57 @@ pub fn local(id: Id) -> Option<Local> {
 /// quantization. The files of the model's architecture are its shards (one file, or the parts of a split one, in their order); a
 /// DeepSeek-V4.1 bundle's Engram files there are its sidecars; other GGUFs there (a projector, a drafter) are not its files. A Qwen
 /// model's resources the engine reads beside it (tokenizer.json, chat_template.jinja, config.json) must be there too, read as they are.
+fn local_quant_stem(name: &str, shard_count: u64) -> String {
+    if shard_count > 1 {
+        let suffix = format!("-00001-of-{shard_count:05}.gguf");
+        if let Some(stem) = name.strip_suffix(&suffix) {
+            return stem.to_string();
+        }
+    }
+    name.strip_suffix(".gguf").unwrap_or(name).to_string()
+}
+
+fn quant_matches_stem(stem: &str, quant: &str) -> bool {
+    if stem.eq_ignore_ascii_case(quant) {
+        return true;
+    }
+    let s = stem.to_ascii_lowercase();
+    let q = quant.to_ascii_lowercase();
+    s.ends_with(&format!("-{q}")) || s.ends_with(&format!("_{q}"))
+}
+
 pub fn register_local(root: &std::path::Path) -> Result<Id, String> {
+    register_local_selected(root, None, None)
+}
+
+/// Like [`register_local`], allowing a directory that holds multiple unpinned models to be
+/// disambiguated by an explicitly named GGUF shard (`named_file`, e.g. from `-m path/to/file.gguf`)
+/// or a quantization label (`quant`, e.g. from `--quant` or the worker's `self.quant`).
+pub fn register_local_selected(
+    root: &std::path::Path,
+    named_file: Option<&str>,
+    quant: Option<&str>,
+) -> Result<Id, String> {
     let root = root.canonicalize().map_err(|exc| format!("model {}: {exc}", root.display()))?;
-    if let Some(found) = LOCALS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().find(|local| local.root == root) {
+    if let Some(found) = LOCALS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .find(|local| {
+            local.root == root
+                && match (named_file, quant) {
+                    (Some(file), _) => local.bundle.shards.iter().any(|s| s.name == file),
+                    (None, Some(q)) => {
+                        local.id.quant.eq_ignore_ascii_case(q)
+                            || local.bundle.shards.first().is_some_and(|s| {
+                                let stem = local_quant_stem(&s.name, local.bundle.shards.len() as u64);
+                                quant_matches_stem(&stem, q)
+                            })
+                    }
+                    (None, None) => true,
+                }
+        })
+    {
         return Ok(found.id);
     }
     let mut names: Vec<String> = std::fs::read_dir(&root).map_err(|exc| format!("model {}: {exc}", root.display()))?
@@ -99,7 +147,11 @@ pub fn register_local(root: &std::path::Path) -> Result<Id, String> {
     // a split missing a part) is a damaged or partial download of it, to fetch again.
     for id in bundles() {
         let pinned: Vec<String> = shards(id).unwrap_or_default().into_iter().map(|asset| asset.name).collect();
-        if let Some(name) = names.iter().find(|name| pinned.contains(name)) {
+        let hit = match named_file {
+            Some(file) => pinned.iter().find(|p| p.as_str() == file).cloned(),
+            None => names.iter().find(|name| pinned.contains(name)).cloned(),
+        };
+        if let Some(name) = hit {
             return Err(format!("{}: {name} is a file of the pinned bundle {id} that does not match its pins: fetch it again                                 (`straydog fetch`); a file of one's own runs unchecked under another name", root.display()));
         }
     }
@@ -121,8 +173,61 @@ pub fn register_local(root: &std::path::Path) -> Result<Id, String> {
         crate::arch::inkling2::ARCHITECTURE,
         crate::arch::nemochonk::ARCHITECTURE,
     ];
-    let firsts: Vec<usize> = (0..headers.len())
-        .filter(|&at| COMPUTED.contains(&headers[at].1.architecture.as_str()) && headers[at].1.shard_index == 0).collect();
+    let is_mtp_sidecar = |header: &straydog_gguf::ModelHeader| {
+        !header.tensors.iter().any(|t| t.name.starts_with("blk.0."))
+            && header
+                .tensors
+                .iter()
+                .any(|t| t.name.starts_with("mtp.") || t.name.contains(".nextn."))
+    };
+    let all_firsts: Vec<usize> = (0..headers.len())
+        .filter(|&at| {
+            COMPUTED.contains(&headers[at].1.architecture.as_str())
+                && headers[at].1.shard_index == 0
+                && !is_mtp_sidecar(&headers[at].1)
+        })
+        .collect();
+    let multiple_models = all_firsts.len() > 1;
+    let firsts: Vec<usize> = if let Some(file) = named_file {
+        let selected_first = headers.iter().position(|(a, _)| a.name == file).and_then(|pos| {
+            let h = &headers[pos].1;
+            if h.shard_index == 0 {
+                Some(pos)
+            } else if h.shard_count > 1 {
+                let suffix = format!("-{:05}-of-{:05}.gguf", h.shard_index + 1, h.shard_count);
+                let stem = headers[pos].0.name.strip_suffix(&suffix)?;
+                let first_name = format!("{stem}-00001-of-{:05}.gguf", h.shard_count);
+                headers.iter().position(|(a, _)| a.name == first_name)
+            } else {
+                None
+            }
+        });
+        match selected_first {
+            Some(pos) if all_firsts.contains(&pos) => vec![pos],
+            _ => {
+                return Err(format!(
+                    "{} is not a shard of a model Straydog computes (Qwen3.8's or Qwen4's, qwen4exp; DeepSeek-V4.1's, deepseek41; \
+                     Inkling-2-Mini's, inkling2_loop; NemoChonk's, nemochonk)",
+                    root.join(file).display()
+                ));
+            }
+        }
+    } else if multiple_models {
+        if let Some(q) = quant {
+            all_firsts
+                .iter()
+                .copied()
+                .filter(|&at| {
+                    let stem = local_quant_stem(&headers[at].0.name, headers[at].1.shard_count);
+                    quant_matches_stem(&stem, q)
+                })
+                .collect()
+        } else {
+            all_firsts
+        }
+    } else {
+        all_firsts
+    };
     let first = match firsts[..] {
         [at] => at,
         [] => return Err(format!("{} holds no GGUF of a model Straydog computes (Qwen3.8's or Qwen4's, qwen4exp; DeepSeek-V4.1's, deepseek41; \
@@ -227,8 +332,16 @@ pub fn register_local(root: &std::path::Path) -> Result<Id, String> {
     let drafter = if on_demand_arch { None } else {
         BUNDLES.into_iter().find(|id| id.model == model && !id.is_on_demand()).map(bundle).transpose()?.and_then(|pinned| pinned.drafter)
     };
-    let label = root.file_name().and_then(|name| name.to_str()).filter(|name| !name.is_empty()).unwrap_or("unpinned");
-    let id = Id { model, provider: LOCAL, quant: Box::leak(label.to_string().into_boxed_str()) };
+    let label = if multiple_models {
+        local_quant_stem(&shards[0].0.name, count)
+    } else {
+        root.file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("unpinned")
+            .to_string()
+    };
+    let id = Id { model, provider: LOCAL, quant: Box::leak(label.into_boxed_str()) };
     let shard_assets: Vec<Asset> = shards.into_iter().map(|(asset, _)| asset).collect();
     let on_demand = on_demand_arch.then(|| OnDemand {
         model: model.to_string(), architecture: architecture.clone(), quantization: id.quant.to_string(), shards: shard_assets.clone(),
@@ -1731,5 +1844,22 @@ mod tests {
         assert_eq!(vision_1214.repository, "deepseek-ai/DeepSeek-V4.1-Flash-1214");
         assert_eq!(vision_1214.tensors.len(), 306);
         assert_ne!(vision_1214.asset.sha256, vision_1017.asset.sha256);
+    }
+
+    #[test]
+    fn local_quant_stem_and_matching_disambiguate_shared_directories() {
+        assert_eq!(
+            local_quant_stem("NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf", 1),
+            "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS"
+        );
+        assert_eq!(
+            local_quant_stem("NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf", 2),
+            "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL"
+        );
+        let stem = "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS";
+        assert!(quant_matches_stem(stem, stem));
+        assert!(quant_matches_stem(stem, "UD-IQ2_XXS"));
+        assert!(quant_matches_stem(stem, "ud-iq2_xxs"));
+        assert!(!quant_matches_stem(stem, "UD-Q4_K_XL"));
     }
 }

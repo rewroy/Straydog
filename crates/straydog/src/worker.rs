@@ -1351,7 +1351,7 @@ impl WorkerArgs {
     /// the worker registers from the directory as the server did).
     pub fn bundle(&self) -> Result<straydog_engine::bundle::Id, String> {
         if self.provider.eq_ignore_ascii_case(straydog_engine::bundle::LOCAL) {
-            let id = straydog_engine::bundle::register_local(&self.model)?;
+            let id = straydog_engine::bundle::register_local_selected(&self.model, None, Some(&self.quant))?;
             if id.quant != self.quant || !id.model.eq_ignore_ascii_case(&self.model_name) {
                 return Err(format!("{} holds {id}, not the {} / local / {} the server named", self.model.display(), self.model_name, self.quant));
             }
