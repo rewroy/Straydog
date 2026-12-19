@@ -57,6 +57,12 @@ impl ReasoningEffort {
             (Markup::NemoChonk, ReasoningEffort::Minimal | ReasoningEffort::Low) => (true, "low"),
             (Markup::NemoChonk, ReasoningEffort::Medium | ReasoningEffort::High) => (true, "high"),
             (Markup::NemoChonk, ReasoningEffort::Xhigh) => (true, "max"),
+            // (Muse-Glimmer's template takes reasoning_effort in ["low", "medium", "high", "xhigh"])
+            (Markup::MuseGlimmer, ReasoningEffort::None) => (false, "low"),
+            (Markup::MuseGlimmer, ReasoningEffort::Minimal | ReasoningEffort::Low) => (true, "low"),
+            (Markup::MuseGlimmer, ReasoningEffort::Medium) => (true, "medium"),
+            (Markup::MuseGlimmer, ReasoningEffort::High) => (true, "high"),
+            (Markup::MuseGlimmer, ReasoningEffort::Xhigh) => (true, "xhigh"),
         }
     }
 
@@ -68,6 +74,7 @@ impl ReasoningEffort {
             Markup::Dsml => &["low", "medium", "high", "max"],
             Markup::Inkling => &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
             Markup::NemoChonk => &["low", "high", "max"],
+            Markup::MuseGlimmer => &["low", "medium", "high", "xhigh"],
         }
     }
 }
@@ -327,7 +334,7 @@ pub(crate) fn translate(payload: &Value, config: &ApiConfig, vision: bool, remin
              Value::Float(top_p.unwrap_or(defaults.top_p)), Value::Float(min_p.unwrap_or(defaults.min_p)),
              Value::Float(presence_penalty.unwrap_or(defaults.presence_penalty)))
         }
-        Markup::Dsml | Markup::Inkling | Markup::NemoChonk => {
+        Markup::Dsml | Markup::Inkling | Markup::NemoChonk | Markup::MuseGlimmer => {
             let set = &config.sampling;
             let float = |value: Option<f64>| value.map_or(Value::Null, Value::Float);
             (float(temperature.or(set.temperature)), top_k.or(set.top_k).map_or(Value::Null, |k| Value::Int(k as i128)),
@@ -380,6 +387,7 @@ fn constraint(markup: Markup, json: Option<Value>, names: &[String], forced: Opt
             // (the reply opens its own segment: a call's header names the tool, its JSON follows)
             Markup::Inkling => (format!("<|message_model|>{name}<|content_invoke_tool_json|>"), 0, "<|end_message|>", "<|content_model_end_sampling|>"),
             Markup::NemoChonk => (format!("[TOOL_CALLS]{name}[ARGS]"), 0, "</s>", "</s>"),
+            Markup::MuseGlimmer => (format!(" to={name}<|message|><atem:function_calls>\n<atem:invoke name=\"{name}\">\n"), 0, "</atem:invoke>", "\n</atem:function_calls><|eot|>"),
         };
         let mut fields = vec![("prefix".into(), Value::Str(open)), ("whitespace".into(), Value::Int(whitespace))];
         if once {

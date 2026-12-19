@@ -11,6 +11,9 @@ use straydog_gguf::{Metadata, ModelHeader};
 
 use crate::arch::Keys;
 
+pub mod engine;
+pub mod serve;
+
 #[cfg(test)]
 mod ops_tests;
 

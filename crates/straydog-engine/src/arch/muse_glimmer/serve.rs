@@ -1,0 +1,361 @@
+//! Served Muse-Glimmer placement, TP=2 / single-GPU / 16GB host-spill orchestration, and checkpoints.
+
+use std::path::Path;
+use std::time::Instant;
+
+use serde_json::json;
+
+use super::engine::{estimate_vram_bytes, Engine, Settings as EngineSettings, Snapshot, DEFAULT_SCRATCH_BYTES};
+use super::{Hparams, EOS, EOT, START};
+use crate::arch::served::{self, Placed, Session, Settings, RESERVE};
+use crate::bundle;
+use crate::experts::{Contents, Counts};
+use crate::gpu::Backend;
+use crate::pinned::Pinned;
+
+/// Served Muse-Glimmer session.
+pub type Model = Session<Engines>;
+
+pub const CHECKPOINTS: usize = 4;
+pub const CHECKPOINT_BYTES: u64 = 2 << 30;
+
+fn checkpoint_slots() -> usize {
+    std::env::var("STRAYDOG_CHECKPOINTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|s| (2..=32).contains(s))
+        .unwrap_or(CHECKPOINTS)
+}
+
+fn snapshot_bytes_at(hp: &Hparams, batch: usize, pos: usize) -> u64 {
+    let swa_ring = (hp.sliding_window + batch) as u64;
+    let swa = hp.swa_layers() as u64 * 2 * swa_ring * hp.kv_heads as u64 * hp.head_dim as u64 * 2;
+    let full = hp.full_layers() as u64 * 2 * pos as u64 * hp.kv_heads as u64 * hp.head_dim as u64 * 2;
+    swa + full
+}
+
+fn checkpoint_budget(hp: &Hparams, batch: usize, context: usize, host_memory_bytes: u64) -> u64 {
+    if let Some(gib) = std::env::var("STRAYDOG_CHECKPOINT_GIB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|g| (1..=64).contains(g))
+    {
+        return gib << 30;
+    }
+    let full = snapshot_bytes_at(hp, batch, context);
+    let cap = if host_memory_bytes > 0 {
+        (host_memory_bytes / 4).max(512 << 20)
+    } else {
+        CHECKPOINT_BYTES
+    };
+    CHECKPOINT_BYTES.max(full).min(cap)
+}
+
+fn evictions(held: &[(usize, u64)], required: u64, cap: u64) -> Option<Vec<usize>> {
+    if required > cap {
+        return None;
+    }
+    let mut total = required + held.iter().map(|(_, b)| *b).sum::<u64>();
+    let mut out = Vec::new();
+    for &(slot, bytes) in held {
+        if total <= cap {
+            break;
+        }
+        total -= bytes;
+        out.push(slot);
+    }
+    Some(out)
+}
+
+pub struct Engines {
+    engine: Engine<'static, Pinned>,
+    hp: Hparams,
+    batch: usize,
+    saved: Vec<Option<Snapshot>>,
+    order: Vec<usize>,
+    kept: Option<usize>,
+    budget: u64,
+}
+
+impl served::Engines for Engines {
+    fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        self.engine.forward(tokens)
+    }
+
+    fn reset(&mut self) {
+        self.engine.reset();
+    }
+
+    fn counts(&self) -> (u64, u64, u64) {
+        (0, 0, 0)
+    }
+
+    fn store_counts(&self) -> Option<Counts> {
+        None
+    }
+
+    fn contents(&self) -> Contents {
+        (Vec::new(), Vec::new())
+    }
+
+    fn warm(&mut self, vram: &[(usize, usize)], host: &[(usize, usize)]) -> Result<(usize, usize, usize), String> {
+        Ok((0, vram.len(), host.len()))
+    }
+
+    fn poll(&mut self) -> Result<usize, String> {
+        Ok(0)
+    }
+
+    fn devices_per_expert(&self) -> usize {
+        1
+    }
+
+    fn gpus(&self) -> Vec<&Backend> {
+        self.engine.gpus().collect()
+    }
+
+    fn settle(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn make_room(&mut self) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    fn tend_memory(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn checkpoints(&self) -> usize {
+        self.saved.len()
+    }
+
+    fn whole_checkpoints(&self) -> bool {
+        true
+    }
+
+    fn keep_checkpoint(&mut self, slot: Option<usize>) {
+        self.kept = slot;
+    }
+
+    fn holds(&self, slot: usize) -> bool {
+        self.saved.get(slot).is_some_and(Option::is_some)
+    }
+
+    fn state_bytes(&self, tokens: usize) -> u64 {
+        snapshot_bytes_at(&self.hp, self.batch, tokens)
+    }
+
+    fn checkpoint_bytes(&self, slot: usize) -> u64 {
+        self.saved
+            .get(slot)
+            .and_then(Option::as_ref)
+            .map_or(0, Snapshot::bytes)
+    }
+
+    fn checkpoint(&mut self, slot: usize, save: bool) -> Result<(), String> {
+        if slot >= self.saved.len() {
+            return Err("no such Straydog checkpoint".into());
+        }
+        if !save {
+            let snap = self.saved[slot].as_ref().ok_or("the Straydog checkpoint was given up")?;
+            return self.engine.restore(snap);
+        }
+        let snap = self.engine.snapshot()?;
+        let required = snap.bytes();
+        let kept = self.kept.filter(|&k| k != slot);
+        let held: Vec<(usize, u64)> = self
+            .order
+            .iter()
+            .filter(|&&h| h != slot && Some(h) != kept)
+            .chain(kept.iter().filter(|k| self.order.contains(k)))
+            .map(|&h| (h, self.checkpoint_bytes(h)))
+            .collect();
+        let Some(given_up) = evictions(&held, required, self.budget) else {
+            return Ok(());
+        };
+        self.saved[slot] = None;
+        self.order.retain(|&h| h != slot);
+        for old in given_up {
+            self.saved[old] = None;
+            self.order.retain(|&h| h != old);
+        }
+        self.saved[slot] = Some(snap);
+        self.order.push(slot);
+        Ok(())
+    }
+
+    fn export_checkpoint(&mut self, slot: usize) -> Result<Vec<u8>, String> {
+        let snap = self.saved.get(slot).and_then(Option::as_ref).ok_or("the Straydog checkpoint was given up")?;
+        snap.to_bytes()
+    }
+
+    fn import_checkpoint(&mut self, slot: usize, bytes: &[u8], tokens: &[u32]) -> Result<usize, String> {
+        if slot >= self.saved.len() {
+            return Err("no such Straydog checkpoint".into());
+        }
+        let snap = Snapshot::from_bytes(bytes)?;
+        let pos = snap.position();
+        if snap.history() != tokens {
+            return Err("a kept conversation whose state does not match its tokens".into());
+        }
+        let required = snap.bytes();
+        let kept = self.kept.filter(|&k| k != slot);
+        let held: Vec<(usize, u64)> = self
+            .order
+            .iter()
+            .filter(|&&h| h != slot && Some(h) != kept)
+            .chain(kept.iter().filter(|k| self.order.contains(k)))
+            .map(|&h| (h, self.checkpoint_bytes(h)))
+            .collect();
+        let given_up = evictions(&held, required, self.budget)
+            .ok_or("a kept conversation larger than the checkpoints' budget")?;
+        self.saved[slot] = None;
+        self.order.retain(|&h| h != slot);
+        for old in given_up {
+            self.saved[old] = None;
+            self.order.retain(|&h| h != old);
+        }
+        self.saved[slot] = Some(snap);
+        self.order.push(slot);
+        Ok(pos)
+    }
+}
+
+fn pick_batch(settings: &Settings, min_budget: u64) -> usize {
+    let max_for_vram = if min_budget >= (24 << 30) {
+        1024
+    } else if min_budget >= (12 << 30) {
+        512
+    } else {
+        256
+    };
+    if settings.batch > 0 {
+        settings.batch.clamp(16, max_for_vram)
+    } else {
+        max_for_vram
+    }
+}
+
+/// Open the Muse-Glimmer GGUF in `root` and place it across the selected GPUs.
+pub fn place(
+    root: &Path,
+    id: bundle::Id,
+    data_dir: &Path,
+    settings: &Settings,
+    progress: &(dyn Fn(&str, u64, u64) + Sync),
+) -> Result<Model, String> {
+    let started = Instant::now();
+    let pins = bundle::on_demand(id)?;
+    let files = Pinned::open(root, data_dir, &pins)?;
+    let open_seconds = started.elapsed().as_secs_f64();
+
+    let hp = Hparams::from_header(&files.header)?;
+    if !(1..=hp.context_length).contains(&settings.context) {
+        return Err(format!(
+            "Straydog context {} must be between 1 and {} tokens for Muse-Glimmer",
+            settings.context, hp.context_length
+        ));
+    }
+    if settings.devices.is_empty() || settings.devices.len() != settings.vram_bytes.len() {
+        return Err("Muse-Glimmer placement requires matching devices and VRAM budgets".into());
+    }
+
+    let min_vram = settings.vram_bytes.iter().copied().min().unwrap_or(0);
+    let batch = pick_batch(settings, min_vram);
+    let parts = settings.devices.len();
+    let usable_min = min_vram.saturating_sub(RESERVE);
+
+    // 1. Check full-VRAM residency first.
+    let mut eng_settings = EngineSettings {
+        context: settings.context,
+        batch,
+        host_kv: false,
+        host_ffn_layers: 0,
+        scratch_bytes: DEFAULT_SCRATCH_BYTES,
+        half_gemm: settings.half_gemm,
+    };
+    let (need_full, per_layer_ffn) = estimate_vram_bytes(&hp, &files, &eng_settings, parts);
+    if need_full > usable_min {
+        // 2. Spill Full-attention KV cache to mapped pinned host memory first.
+        eng_settings.host_kv = true;
+        let (need_host_kv, _) = estimate_vram_bytes(&hp, &files, &eng_settings, parts);
+        if need_host_kv > usable_min && per_layer_ffn > 0 {
+            // 3. Spill trailing layers' dense FFN matrices into mapped pinned host memory (e.g. 16 GB GPUs).
+            let deficit = need_host_kv - usable_min;
+            let spill = (deficit.div_ceil(per_layer_ffn) as usize + 1).min(hp.layers);
+            eng_settings.host_ffn_layers = spill;
+        }
+    }
+
+    let files: &'static Pinned = Box::leak(Box::new(files));
+    let devs: Vec<(usize, u64)> = settings
+        .devices
+        .iter()
+        .zip(&settings.vram_bytes)
+        .map(|(&d, &b)| (d, b))
+        .collect();
+
+    let load_started = Instant::now();
+    let engine = Engine::new(hp.clone(), files, &devs, eng_settings.clone(), progress)?;
+    let load_seconds = load_started.elapsed().as_secs_f64();
+
+    let is_resident = eng_settings.host_ffn_layers == 0;
+    let mode_label = match (parts > 1, is_resident, eng_settings.host_kv) {
+        (true, true, false) => "tp-resident",
+        (true, true, true) => "tp-resident-host-kv",
+        (true, false, _) => "tp-host-spill",
+        (false, true, false) => "single-resident",
+        (false, true, true) => "single-resident-host-kv",
+        (false, false, _) => "single-host-spill",
+    };
+
+    let slots = checkpoint_slots();
+    let ckpt_budget = checkpoint_budget(&hp, batch, settings.context, settings.host_memory_bytes);
+    let state_bytes = snapshot_bytes_at(&hp, batch, settings.context);
+    let card = served::card(&files.header)?;
+
+    let placement = json!({
+        "architecture": super::ARCHITECTURE,
+        "mode": mode_label,
+        "resident": is_resident,
+        "host_kv": eng_settings.host_kv,
+        "host_ffn_layers": eng_settings.host_ffn_layers,
+        "prefill_batch_size": batch,
+        "devices": settings.devices,
+        "context": settings.context,
+        "batch": batch,
+        "layers": hp.layers,
+        "swa_layers": hp.swa_layers(),
+        "full_layers": hp.full_layers(),
+    });
+
+    let placed = Placed {
+        engines: Engines {
+            engine,
+            hp: hp.clone(),
+            batch,
+            saved: (0..slots).map(|_| None).collect(),
+            order: Vec::new(),
+            kept: None,
+            budget: ckpt_budget,
+        },
+        files,
+        vocabulary: hp.vocabulary,
+        layers: hp.layers,
+        experts: 0,
+        context: settings.context,
+        batch,
+        end: vec![EOS, EOT],
+        turn_start: Some(START),
+        root_end: None,
+        card,
+        placement,
+        state_bytes,
+        load_seconds: vec![
+            ("open".into(), open_seconds),
+            ("load".into(), load_seconds),
+        ],
+    };
+    Ok(Session::new(placed))
+}

@@ -1,0 +1,1022 @@
+//! 52-layer Dense SwiGLU Transformer engine for Muse-Glimmer-1.5-30B (`arch = "muse-glimmer"`).
+//!
+//! Supports:
+//! - Single-GPU and 2-GPU tensor parallelism (`32Q/2KV -> 16Q/1KV`, `19968 -> 9984` FFN, sharded `lm_head`)
+//! - 3:1 hybrid Sliding-Window Attention (39 SWA layers, window 2048, NeoX RoPE) + Full NoPE (13 layers)
+//! - Unweighted embedding RMSNorm (`1e-5`), QK-norm (`1e-5`), fused sigmoid attention output gating,
+//!   pre-norm (`1e-5`), post-norm (`1e-8`), `logit_scale`, and `final_logit_softcapping`
+//! - Zero-host-event 2-GPU P2P `link_sum` and full 52-layer + head HIP/CUDA graph capture
+//! - Mapped pinned host K/V spill (`sd_host_state`) and automatic trailing-layer FFN host spill on tight 16 GB GPUs
+//! - Multi-row verify forward pass and target-layer hidden taps (`[2, 14, 26, 38, 50]`) for companion DFlash2 drafting.
+
+use std::ffi::c_void;
+
+use crate::arch::{Tensor, Tensors};
+use crate::formats;
+use crate::gpu::{Backend, Result};
+use crate::ops::{self, Buffer, Linear};
+
+use super::Hparams;
+
+type P = *const c_void;
+type M = *mut c_void;
+
+/// Default GEMM scratch bytes per GPU (64 MiB).
+pub const DEFAULT_SCRATCH_BYTES: u64 = 64 << 20;
+/// Maximum rows verified in one speculative verify pass (matches DFlash2 `block_size = 16`).
+pub const MAX_VERIFY_ROWS: usize = 16;
+
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub context: usize,
+    pub batch: usize,
+    pub host_kv: bool,
+    /// Number of trailing layers whose FFN matrices (`gate`/`up`/`down`) are placed in mapped pinned host memory.
+    pub host_ffn_layers: usize,
+    pub scratch_bytes: u64,
+    pub half_gemm: bool,
+}
+
+struct Dense {
+    buffer: Buffer,
+    kind: u32,
+    rows: u64,
+    cols: u64,
+}
+
+struct KvCache {
+    k: Buffer,
+    v: Buffer,
+    /// Capacity in rows (`window + batch` for SWA ring; `context` for Full layers).
+    rows: usize,
+    is_ring: bool,
+}
+
+struct LayerWeights {
+    attn_norm: Buffer,
+    post_attn_norm: Buffer,
+    attn_q: Dense,
+    attn_k: Dense,
+    attn_v: Dense,
+    attn_gate: Dense,
+    attn_q_norm: Buffer,
+    attn_k_norm: Buffer,
+    attn_output: Dense,
+    ffn_norm: Buffer,
+    post_ffw_norm: Buffer,
+    ffn_gate: Dense,
+    ffn_up: Dense,
+    ffn_down: Dense,
+}
+
+struct Work {
+    embed_in: Buffer,      // [batch, width]
+    x: Buffer,             // [batch, width]
+    normed: Buffer,        // [batch, width]
+    q: Buffer,             // [batch, q_share * head_dim]
+    k: Buffer,             // [batch, kv_share * head_dim]
+    v: Buffer,             // [batch, kv_share * head_dim]
+    attn_gate: Buffer,     // [batch, q_share * head_dim]
+    attn_out: Buffer,      // [batch, q_share * head_dim]
+    attn_scratch: Buffer,  // [MAX_VERIFY_ROWS, q_share, 16, head_dim + 2]
+    sub_part: Buffer,      // [batch, width]
+    sub_out: Buffer,       // [batch, width]
+    sub_norm: Buffer,      // [batch, width]
+    ffn_gate: Buffer,      // [batch, ffn_share]
+    ffn_up: Buffer,        // [batch, ffn_share]
+    ffn_hidden: Buffer,    // [batch, ffn_share]
+    positions: Buffer,     // [batch] i32
+    head_in: Buffer,       // [MAX_VERIFY_ROWS, width]
+    logits: Buffer,        // [MAX_VERIFY_ROWS, vocab_rows]
+    scratch: Buffer,
+}
+
+struct Shard {
+    gpu: Backend,
+    q_share: usize,
+    kv_share: usize,
+    ffn_share: usize,
+    vocab_first: usize,
+    vocab_rows: usize,
+    ones: Buffer,        // [width] all 1.0f32 for unweighted embedding RMSNorm
+    rope_freqs: Buffer,  // [head_dim / 2] f32 inverse frequencies
+    layers: Vec<LayerWeights>,
+    kv: Vec<KvCache>,
+    output_norm: Buffer,
+    output: Dense,
+    work: Work,
+}
+
+/// Whole-sequence state snapshot of one Muse-Glimmer [`Engine`].
+#[derive(Default, Clone)]
+pub struct Snapshot {
+    position: usize,
+    history: Vec<u32>,
+    /// Per shard (TP shards hold distinct KV heads), per layer: `(k_bytes, v_bytes)`.
+    /// SWA layers store the full ring; Full layers store the active prefix `[0..position)`.
+    kv: Vec<Vec<(Vec<u8>, Vec<u8>)>>,
+}
+
+impl Snapshot {
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    pub fn history(&self) -> &[u32] {
+        &self.history
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.kv
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|(k, v)| (k.len() + v.len()) as u64)
+            .sum()
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(32 + self.history.len() * 4 + self.bytes() as usize);
+        out.extend_from_slice(&(self.position as u64).to_le_bytes());
+        out.extend_from_slice(&(self.history.len() as u64).to_le_bytes());
+        for &t in &self.history {
+            out.extend_from_slice(&t.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.kv.len() as u64).to_le_bytes());
+        for shard in &self.kv {
+            out.extend_from_slice(&(shard.len() as u64).to_le_bytes());
+            for (k, v) in shard {
+                out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+                out.extend_from_slice(k);
+                out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                out.extend_from_slice(v);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        let mut at = 0usize;
+        let cut = || "muse-glimmer snapshot truncated".to_string();
+        let take_u64 = |at: &mut usize| -> Result<u64> {
+            let s = data.get(*at..*at + 8).ok_or_else(cut)?;
+            *at += 8;
+            Ok(u64::from_le_bytes(s.try_into().unwrap()))
+        };
+        let take_bytes = |at: &mut usize, n: usize| -> Result<Vec<u8>> {
+            let end = at.checked_add(n).ok_or_else(cut)?;
+            let s = data.get(*at..end).ok_or_else(cut)?;
+            *at = end;
+            Ok(s.to_vec())
+        };
+        let position = take_u64(&mut at)? as usize;
+        let hist_len = take_u64(&mut at)? as usize;
+        let mut history = Vec::with_capacity(hist_len);
+        for _ in 0..hist_len {
+            let s = data.get(at..at + 4).ok_or_else(cut)?;
+            at += 4;
+            history.push(u32::from_le_bytes(s.try_into().unwrap()));
+        }
+        let shard_count = take_u64(&mut at)? as usize;
+        let mut kv = Vec::with_capacity(shard_count);
+        for _ in 0..shard_count {
+            let layer_count = take_u64(&mut at)? as usize;
+            let mut layers = Vec::with_capacity(layer_count);
+            for _ in 0..layer_count {
+                let kl = take_u64(&mut at)? as usize;
+                let k = take_bytes(&mut at, kl)?;
+                let vl = take_u64(&mut at)? as usize;
+                let v = take_bytes(&mut at, vl)?;
+                layers.push((k, v));
+            }
+            kv.push(layers);
+        }
+        if at != data.len() {
+            return Err("muse-glimmer snapshot has trailing bytes".into());
+        }
+        Ok(Snapshot { position, history, kv })
+    }
+}
+
+pub struct Engine<'a, T: Tensors> {
+    hp: Hparams,
+    settings: Settings,
+    tensors: &'a T,
+    shards: Vec<Shard>,
+    linked: bool,
+    graph_warm: bool,
+    position: usize,
+    history: Vec<u32>,
+    /// Optional target-layer feature tap on shard 0 for companion DFlash2 drafting:
+    /// `(target_layers, tap_f32_buf_rows_x_5_x_width)`.
+    dflash_tap: Option<(Vec<usize>, Buffer)>,
+}
+
+fn row_bytes(kind: u32, cols: usize) -> Result<usize> {
+    formats::matrix_bytes(kind, 1, cols)
+        .ok_or_else(|| format!("unsupported GGML quant kind {kind} for cols {cols}"))
+}
+
+fn dims_2d(tensor: &Tensor<'_>, name: &str) -> Result<(usize, usize)> {
+    match tensor.dims[..] {
+        [cols, rows] | [cols, rows, 1, 1] => Ok((cols, rows)),
+        _ => Err(format!("{name}: expected 2D matrix, got {:?}", tensor.dims)),
+    }
+}
+
+fn upload_bytes_opt_host(gpu: &mut Backend, data: &[u8], host: bool) -> Result<Buffer> {
+    if host {
+        let buf = gpu.host_buffer(data.len() as u64)?;
+        gpu.write_buffer(&buf, 0, data)?;
+        Ok(buf)
+    } else {
+        gpu.upload_bytes(data)
+    }
+}
+
+fn upload_f32_tensor(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str) -> Result<Buffer> {
+    if tensor.kind == 0 {
+        return gpu.upload_bytes(tensor.data);
+    }
+    let mut vals = Vec::new();
+    formats::decode_into(tensor.kind, tensor.data, &mut vals)
+        .map_err(|e| format!("{name}: {e}"))?;
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(vals.as_ptr().cast(), vals.len() * 4) };
+    gpu.upload_bytes(bytes)
+}
+
+fn upload_dense_rows(
+    gpu: &mut Backend,
+    tensor: &Tensor<'_>,
+    name: &str,
+    row_first: usize,
+    row_count: usize,
+    host: bool,
+) -> Result<Dense> {
+    let (cols, total_rows) = dims_2d(tensor, name)?;
+    if row_first + row_count > total_rows {
+        return Err(format!("{name}: row slice {row_first}..+{row_count} exceeds {total_rows}"));
+    }
+    let rb = row_bytes(tensor.kind, cols)?;
+    let start = row_first * rb;
+    let end = (row_first + row_count) * rb;
+    let buffer = upload_bytes_opt_host(gpu, &tensor.data[start..end], host)?;
+    Ok(Dense { buffer, kind: tensor.kind, rows: row_count as u64, cols: cols as u64 })
+}
+
+fn upload_dense_cols(
+    gpu: &mut Backend,
+    tensor: &Tensor<'_>,
+    name: &str,
+    col_first: usize,
+    col_count: usize,
+    host: bool,
+) -> Result<Dense> {
+    let (total_cols, rows) = dims_2d(tensor, name)?;
+    if col_first + col_count > total_cols {
+        return Err(format!("{name}: col slice {col_first}..+{col_count} exceeds {total_cols}"));
+    }
+    if col_first == 0 && col_count == total_cols {
+        let buffer = upload_bytes_opt_host(gpu, tensor.data, host)?;
+        return Ok(Dense { buffer, kind: tensor.kind, rows: rows as u64, cols: total_cols as u64 });
+    }
+    let full_rb = row_bytes(tensor.kind, total_cols)?;
+    let skip = row_bytes(tensor.kind, col_first)?;
+    let take = row_bytes(tensor.kind, col_count)?;
+    let mut packed = Vec::with_capacity(rows * take);
+    for r in 0..rows {
+        let base = r * full_rb + skip;
+        packed.extend_from_slice(&tensor.data[base..base + take]);
+    }
+    let buffer = upload_bytes_opt_host(gpu, &packed, host)?;
+    Ok(Dense { buffer, kind: tensor.kind, rows: rows as u64, cols: col_count as u64 })
+}
+
+fn as_linear(m: &Dense, input: P, output: M) -> Linear {
+    Linear {
+        weights: m.buffer,
+        kind: m.kind,
+        rows: m.rows,
+        cols: m.cols,
+        first_row: 0,
+        input,
+        output,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn linear_opt(
+    gpu: &mut Backend,
+    m: &Dense,
+    input: P,
+    in_stride: u64,
+    steps: u64,
+    output: M,
+    out_stride: u64,
+    scratch: &Buffer,
+    half: bool,
+) -> Result<()> {
+    if steps >= 32 {
+        gpu.linear_gemm(&m.buffer, m.kind, m.rows, m.cols, 0, input, in_stride, steps, output, out_stride, scratch, half)
+    } else {
+        gpu.linear(&m.buffer, m.kind, m.rows, m.cols, 0, input, in_stride, steps, output, out_stride, scratch)
+    }
+}
+
+fn sum_shards(
+    shards: &mut [Shard],
+    linked: bool,
+    link_cap: usize,
+    n: usize,
+    cols: usize,
+    bufs: impl Fn(&Shard) -> (P, M),
+) -> Result<()> {
+    let count = (n * cols) as u64;
+    if linked && n <= MAX_VERIFY_ROWS && count <= link_cap as u64 {
+        for shard in shards.iter_mut() {
+            let (part, out) = bufs(shard);
+            shard.gpu.link_sum(part, count, out, false)?;
+        }
+        Ok(())
+    } else {
+        let devs: Vec<&Backend> = shards.iter().map(|s| &s.gpu).collect();
+        let parts: Vec<P> = shards.iter().map(|s| bufs(s).0).collect();
+        let outs: Vec<M> = shards.iter().map(|s| bufs(s).1).collect();
+        ops::sum_devices(&devs, &outs, &parts, count)
+    }
+}
+
+fn is_tp_divided_tensor(name: &str) -> bool {
+    if name == "output.weight" {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix("blk.") else {
+        return false;
+    };
+    let Some(dot) = rest.find('.') else {
+        return false;
+    };
+    matches!(
+        &rest[dot + 1..],
+        "attn_q.weight"
+            | "attn_k.weight"
+            | "attn_v.weight"
+            | "attn_gate.weight"
+            | "attn_output.weight"
+            | "ffn_gate.weight"
+            | "ffn_up.weight"
+            | "ffn_down.weight"
+    )
+}
+
+/// Estimate exact per-GPU VRAM bytes for Muse-Glimmer (weights + KV + work buffers).
+pub fn estimate_vram_bytes(
+    hp: &Hparams,
+    files: &crate::pinned::Pinned,
+    settings: &Settings,
+    parts: usize,
+) -> (u64, u64) {
+    let p = parts.max(1) as u64;
+    let host_ffn_start = hp.layers.saturating_sub(settings.host_ffn_layers);
+    let mut weights = 0u64;
+    let mut per_layer_ffn = 0u64;
+    for (name, bytes) in files.tensor_bytes() {
+        if name == "token_embd.weight" {
+            continue;
+        }
+        let shard_bytes = if is_tp_divided_tensor(name) { bytes.div_ceil(p) } else { bytes };
+        if let Some(rest) = name.strip_prefix("blk.") {
+            if let Some(dot) = rest.find('.') {
+                if let Ok(l) = rest[..dot].parse::<usize>() {
+                    let suf = &rest[dot + 1..];
+                    let is_ffn = matches!(suf, "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight");
+                    if is_ffn && l == 0 {
+                        per_layer_ffn += shard_bytes;
+                    }
+                    if is_ffn && l >= host_ffn_start {
+                        continue;
+                    }
+                }
+            }
+        }
+        weights += shard_bytes;
+    }
+
+    let kv_share = (hp.kv_heads / parts.max(1)) as u64;
+    let q_share = (hp.heads / parts.max(1)) as u64;
+    let ffn_share = (hp.ffn / parts.max(1)) as u64;
+    let swa_ring = (hp.sliding_window + settings.batch) as u64;
+    let swa_kv = hp.swa_layers() as u64 * 2 * swa_ring * kv_share * hp.head_dim as u64 * 2;
+    let full_kv = if settings.host_kv {
+        0
+    } else {
+        hp.full_layers() as u64 * 2 * settings.context as u64 * kv_share * hp.head_dim as u64 * 2
+    };
+    let b = settings.batch as u64;
+    let w = hp.width as u64;
+    let vocab_rows = (hp.vocabulary as u64).div_ceil(p);
+    let work = b * (6 * w + 3 * q_share * hp.head_dim as u64 + 2 * kv_share * hp.head_dim as u64 + 3 * ffn_share + 1) * 4
+        + MAX_VERIFY_ROWS as u64 * (q_share * 16 * (hp.head_dim as u64 + 2) + w + vocab_rows) * 4
+        + settings.scratch_bytes
+        + (32 << 20);
+    (weights + swa_kv + full_kv + work, per_layer_ffn)
+}
+
+impl<'a, T: Tensors> Engine<'a, T> {
+    pub fn new(
+        hp: Hparams,
+        tensors: &'a T,
+        devices: &[(usize, u64)],
+        settings: Settings,
+        progress: &(dyn Fn(&str, u64, u64) + Sync),
+    ) -> Result<Self> {
+        let parts = devices.len();
+        if parts == 0 {
+            return Err("Muse-Glimmer engine requires at least one GPU".into());
+        }
+        if hp.heads % parts != 0 || hp.kv_heads % parts != 0 || hp.ffn % parts != 0 {
+            return Err(format!(
+                "Muse-Glimmer cannot tensor-split heads={}/kv={}/ffn={} across {parts} GPUs",
+                hp.heads, hp.kv_heads, hp.ffn
+            ));
+        }
+        let q_share = hp.heads / parts;
+        let kv_share = hp.kv_heads / parts;
+        let ffn_share = hp.ffn / parts;
+        if ffn_share % 256 != 0 && ffn_share % 32 != 0 {
+            return Err(format!("Muse-Glimmer ffn_share={ffn_share} is not block-aligned"));
+        }
+
+        let host_ffn_start = hp.layers.saturating_sub(settings.host_ffn_layers);
+        let mut shards = Vec::with_capacity(parts);
+
+        let freqs_host: Vec<f32> = (0..hp.head_dim / 2)
+            .map(|i| 1.0f32 / hp.rope_base.powf((2 * i) as f32 / hp.head_dim as f32))
+            .collect();
+        let ones_host = vec![1.0f32; hp.width];
+        let ones_bytes: &[u8] = unsafe { std::slice::from_raw_parts(ones_host.as_ptr().cast(), ones_host.len() * 4) };
+        let freqs_bytes: &[u8] = unsafe { std::slice::from_raw_parts(freqs_host.as_ptr().cast(), freqs_host.len() * 4) };
+
+        for (part, &(ordinal, budget)) in devices.iter().enumerate() {
+            let mut gpu = Backend::new(ordinal, budget)?;
+            gpu.decode_options(true, settings.half_gemm)?;
+
+            let q_first = part * q_share;
+            let kv_first = part * kv_share;
+            let ffn_first = part * ffn_share;
+            let vocab_base = hp.vocabulary / parts;
+            let vocab_rem = hp.vocabulary % parts;
+            let vocab_first = part * vocab_base + part.min(vocab_rem);
+            let vocab_rows = vocab_base + usize::from(part < vocab_rem);
+
+            let ones = gpu.upload_bytes(ones_bytes)?;
+            let rope_freqs = gpu.upload_bytes(freqs_bytes)?;
+
+            let mut layers = Vec::with_capacity(hp.layers);
+            let mut kv = Vec::with_capacity(hp.layers);
+
+            for l in 0..hp.layers {
+                if part == 0 {
+                    progress("weights", l as u64, hp.layers as u64);
+                }
+                let pfx = |s: &str| format!("blk.{l}.{s}");
+                let load_f32 = |gpu: &mut Backend, s: &str| -> Result<Buffer> {
+                    let name = pfx(s);
+                    upload_f32_tensor(gpu, &tensors.tensor(&name)?, &name)
+                };
+                let ffn_host = l >= host_ffn_start;
+
+                let attn_norm = load_f32(&mut gpu, "attn_norm.weight")?;
+                let post_attn_norm = load_f32(&mut gpu, "post_attention_norm.weight")?;
+                let attn_q = upload_dense_rows(&mut gpu, &tensors.tensor(&pfx("attn_q.weight"))?, &pfx("attn_q.weight"), q_first * hp.head_dim, q_share * hp.head_dim, false)?;
+                let attn_k = upload_dense_rows(&mut gpu, &tensors.tensor(&pfx("attn_k.weight"))?, &pfx("attn_k.weight"), kv_first * hp.head_dim, kv_share * hp.head_dim, false)?;
+                let attn_v = upload_dense_rows(&mut gpu, &tensors.tensor(&pfx("attn_v.weight"))?, &pfx("attn_v.weight"), kv_first * hp.head_dim, kv_share * hp.head_dim, false)?;
+                let attn_gate = upload_dense_rows(&mut gpu, &tensors.tensor(&pfx("attn_gate.weight"))?, &pfx("attn_gate.weight"), q_first * hp.head_dim, q_share * hp.head_dim, false)?;
+                let attn_q_norm = load_f32(&mut gpu, "attn_q_norm.weight")?;
+                let attn_k_norm = load_f32(&mut gpu, "attn_k_norm.weight")?;
+                let attn_output = upload_dense_cols(&mut gpu, &tensors.tensor(&pfx("attn_output.weight"))?, &pfx("attn_output.weight"), q_first * hp.head_dim, q_share * hp.head_dim, false)?;
+
+                let ffn_norm = load_f32(&mut gpu, "ffn_norm.weight")?;
+                let post_ffw_norm = load_f32(&mut gpu, "post_ffw_norm.weight")?;
+                let ffn_gate = upload_dense_rows(&mut gpu, &tensors.tensor(&pfx("ffn_gate.weight"))?, &pfx("ffn_gate.weight"), ffn_first, ffn_share, ffn_host)?;
+                let ffn_up = upload_dense_rows(&mut gpu, &tensors.tensor(&pfx("ffn_up.weight"))?, &pfx("ffn_up.weight"), ffn_first, ffn_share, ffn_host)?;
+                let ffn_down = upload_dense_cols(&mut gpu, &tensors.tensor(&pfx("ffn_down.weight"))?, &pfx("ffn_down.weight"), ffn_first, ffn_share, ffn_host)?;
+
+                layers.push(LayerWeights {
+                    attn_norm,
+                    post_attn_norm,
+                    attn_q,
+                    attn_k,
+                    attn_v,
+                    attn_gate,
+                    attn_q_norm,
+                    attn_k_norm,
+                    attn_output,
+                    ffn_norm,
+                    post_ffw_norm,
+                    ffn_gate,
+                    ffn_up,
+                    ffn_down,
+                });
+
+                let is_swa = hp.swa[l];
+                let cache_rows = if is_swa { hp.sliding_window + settings.batch } else { settings.context };
+                let kv_bytes = (cache_rows * kv_share * hp.head_dim * 2) as u64;
+                let use_host_kv = !is_swa && settings.host_kv;
+                let k_buf = if use_host_kv { gpu.host_buffer(kv_bytes)? } else { gpu.buffer(kv_bytes)? };
+                let v_buf = if use_host_kv { gpu.host_buffer(kv_bytes)? } else { gpu.buffer(kv_bytes)? };
+                kv.push(KvCache { k: k_buf, v: v_buf, rows: cache_rows, is_ring: is_swa });
+            }
+
+            let output_norm = upload_f32_tensor(&mut gpu, &tensors.tensor("output_norm.weight")?, "output_norm.weight")?;
+            let output = upload_dense_rows(&mut gpu, &tensors.tensor("output.weight")?, "output.weight", vocab_first, vocab_rows, false)?;
+
+            let b = settings.batch;
+            let w = hp.width;
+            let floats = |gpu: &mut Backend, n: usize| gpu.buffer((n * 4) as u64);
+            let work = Work {
+                embed_in: floats(&mut gpu, b * w)?,
+                x: floats(&mut gpu, b * w)?,
+                normed: floats(&mut gpu, b * w)?,
+                q: floats(&mut gpu, b * q_share * hp.head_dim)?,
+                k: floats(&mut gpu, b * kv_share * hp.head_dim)?,
+                v: floats(&mut gpu, b * kv_share * hp.head_dim)?,
+                attn_gate: floats(&mut gpu, b * q_share * hp.head_dim)?,
+                attn_out: floats(&mut gpu, b * q_share * hp.head_dim)?,
+                attn_scratch: floats(&mut gpu, MAX_VERIFY_ROWS * q_share * 16 * (hp.head_dim + 2))?,
+                sub_part: floats(&mut gpu, b * w)?,
+                sub_out: floats(&mut gpu, b * w)?,
+                sub_norm: floats(&mut gpu, b * w)?,
+                ffn_gate: floats(&mut gpu, b * ffn_share)?,
+                ffn_up: floats(&mut gpu, b * ffn_share)?,
+                ffn_hidden: floats(&mut gpu, b * ffn_share)?,
+                positions: floats(&mut gpu, b)?,
+                head_in: floats(&mut gpu, MAX_VERIFY_ROWS * w)?,
+                logits: floats(&mut gpu, MAX_VERIFY_ROWS * vocab_rows)?,
+                scratch: gpu.buffer(settings.scratch_bytes)?,
+            };
+
+            shards.push(Shard {
+                gpu,
+                q_share,
+                kv_share,
+                ffn_share,
+                vocab_first,
+                vocab_rows,
+                ones,
+                rope_freqs,
+                layers,
+                kv,
+                output_norm,
+                output,
+                work,
+            });
+        }
+        progress("weights", hp.layers as u64, hp.layers as u64);
+
+        let linked = if let [first, second] = &mut shards[..] {
+            Backend::link_sums(&mut first.gpu, &mut second.gpu, (MAX_VERIFY_ROWS * hp.width) as u64).is_ok()
+        } else {
+            false
+        };
+
+        Ok(Engine {
+            hp,
+            settings,
+            tensors,
+            shards,
+            linked,
+            graph_warm: false,
+            position: 0,
+            history: Vec::new(),
+            dflash_tap: None,
+        })
+    }
+
+    pub fn hparams(&self) -> &Hparams {
+        &self.hp
+    }
+
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    pub fn batch_size(&self) -> usize {
+        self.settings.batch
+    }
+
+    pub fn gpus(&self) -> impl Iterator<Item = &Backend> {
+        self.shards.iter().map(|s| &s.gpu)
+    }
+
+    /// Enable target-layer hidden-state tapping on shard 0 for companion DFlash2 drafting.
+    pub fn enable_dflash_tap(&mut self, target_layers: Vec<usize>, max_rows: usize) -> Result<()> {
+        let cap = (max_rows.max(MAX_VERIFY_ROWS) * target_layers.len() * self.hp.width * 4) as u64;
+        let buf = self.shards[0].gpu.buffer(cap)?;
+        self.dflash_tap = Some((target_layers, buf));
+        Ok(())
+    }
+
+    /// Read the tapped `[rows, target_layers.len(), width]` F32 features from the last forward pass.
+    pub fn read_dflash_tap(&mut self, rows: usize) -> Result<Vec<f32>> {
+        let Some((layers, buf)) = &self.dflash_tap else {
+            return Err("DFlash tap is not enabled".into());
+        };
+        let n = rows * layers.len() * self.hp.width;
+        let mut out = vec![0.0f32; n];
+        self.shards[0].gpu.read_buffer(buf, 0, &mut out)?;
+        Ok(out)
+    }
+
+    /// Rewind logical position & history (used after speculative verify rejects trailing draft tokens).
+    /// Note: Full KV rows beyond `pos` are overwritten on subsequent steps; SWA rings retain recent valid history
+    /// as long as rewind <= `batch` (always <= 15).
+    pub fn rewind(&mut self, pos: usize) -> Result<()> {
+        if pos > self.position {
+            return Err(format!("Muse-Glimmer rewind {pos} exceeds position {}", self.position));
+        }
+        self.position = pos;
+        self.history.truncate(pos);
+        Ok(())
+    }
+
+    pub fn reset(&mut self) {
+        self.position = 0;
+        self.history.clear();
+        for shard in &mut self.shards {
+            for kv in &shard.kv {
+                let _ = shard.gpu.zero(&kv.k);
+                let _ = shard.gpu.zero(&kv.v);
+            }
+        }
+    }
+
+    /// Decode token embeddings (`token_embd.weight`) on host and return `[tokens.len(), width]`.
+    pub fn decode_embeddings(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let embed = self.tensors.tensor("token_embd.weight")?;
+        let w = self.hp.width;
+        let rb = row_bytes(embed.kind, w)?;
+        let mut out = vec![0.0f32; tokens.len() * w];
+        for (i, &tok) in tokens.iter().enumerate() {
+            let start = tok as usize * rb;
+            let row_data = embed
+                .data
+                .get(start..start + rb)
+                .ok_or_else(|| format!("token id {tok} out of vocabulary range"))?;
+            formats::decode_slice(embed.kind, row_data, &mut out[i * w..(i + 1) * w])?;
+        }
+        Ok(out)
+    }
+
+    /// Forward pass returning logits for the last token of `tokens`.
+    pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let all = self.forward_rows(tokens, false)?;
+        Ok(all.into_iter().next().unwrap())
+    }
+
+    /// Speculative verify forward pass (`1..=MAX_VERIFY_ROWS`) returning logits for EVERY row.
+    pub fn forward_verify(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
+        if tokens.is_empty() || tokens.len() > MAX_VERIFY_ROWS {
+            return Err(format!("Muse-Glimmer verify expects 1..={MAX_VERIFY_ROWS} tokens, got {}", tokens.len()));
+        }
+        self.forward_rows(tokens, true)
+    }
+
+    fn forward_rows(&mut self, tokens: &[u32], all_logits: bool) -> Result<Vec<Vec<f32>>> {
+        let n = tokens.len();
+        if n == 0 {
+            return Err("Muse-Glimmer forward called with 0 tokens".into());
+        }
+        if n > self.settings.batch {
+            return Err(format!("Muse-Glimmer batch {n} exceeds configured batch {}", self.settings.batch));
+        }
+        if self.position + n > self.settings.context {
+            return Err(format!(
+                "Muse-Glimmer context overflow: {} + {n} > {}",
+                self.position, self.settings.context
+            ));
+        }
+
+        let pos0 = self.position;
+        let positions: Vec<i32> = (0..n).map(|i| (pos0 + i) as i32).collect();
+        let decoded = self.decode_embeddings(tokens)?;
+        for shard in &mut self.shards {
+            shard.gpu.write_buffer(&shard.work.embed_in, 0, &decoded)?;
+            shard.gpu.write_buffer(&shard.work.positions, 0, &positions)?;
+        }
+
+        // Single-token decode graph capture (covers ALL positions 0..context in ONE graph!).
+        let can_graph = n == 1
+            && self.dflash_tap.is_none()
+            && (self.shards.len() == 1 || self.linked);
+
+        if can_graph {
+            const KEY_DECODE: u64 = 1;
+            if !self.graph_warm {
+                self.run_body(1, false)?;
+                self.graph_warm = true;
+            } else {
+                let mut gpus: Vec<&mut Backend> = self.shards.iter_mut().map(|s| &mut s.gpu).collect();
+                let replayed = Backend::graph_run_all(&mut gpus, KEY_DECODE)?;
+                if !replayed {
+                    for shard in &mut self.shards {
+                        shard.gpu.graph_begin()?;
+                    }
+                    let recorded = self.run_body(1, false);
+                    let keep = recorded.is_ok();
+                    for shard in &mut self.shards {
+                        shard.gpu.graph_end(KEY_DECODE, keep)?;
+                    }
+                    recorded?;
+                    let mut gpus: Vec<&mut Backend> = self.shards.iter_mut().map(|s| &mut s.gpu).collect();
+                    if !Backend::graph_run_all(&mut gpus, KEY_DECODE)? {
+                        return Err("recorded Muse-Glimmer decode graph went missing".into());
+                    }
+                }
+            }
+        } else {
+            self.run_body(n, all_logits)?;
+        }
+
+        self.position += n;
+        self.history.extend_from_slice(tokens);
+
+        let out_rows = if all_logits { n } else { 1 };
+        let mut results = vec![vec![0.0f32; self.hp.vocabulary]; out_rows];
+        for shard in &mut self.shards {
+            let mut buf = vec![0.0f32; out_rows * shard.vocab_rows];
+            shard.gpu.read_buffer(&shard.work.logits, 0, &mut buf)?;
+            for r in 0..out_rows {
+                let src = &buf[r * shard.vocab_rows..(r + 1) * shard.vocab_rows];
+                results[r][shard.vocab_first..shard.vocab_first + shard.vocab_rows].copy_from_slice(src);
+            }
+        }
+        Ok(results)
+    }
+
+    fn run_body(&mut self, n: usize, all_logits: bool) -> Result<()> {
+        let w = self.hp.width as u64;
+        let head_dim = self.hp.head_dim as u64;
+        let attn_scale = 1.0f32 / (self.hp.head_dim as f32).sqrt();
+        let half = self.settings.half_gemm;
+        let multi = self.shards.len() > 1;
+        let linked = self.linked;
+        let link_cap = MAX_VERIFY_ROWS * self.hp.width;
+
+        // 0. Unweighted embedding RMSNorm (`eps = rms_eps`).
+        for shard in &mut self.shards {
+            shard.gpu.rms_norm(
+                shard.work.embed_in.base(),
+                &shard.ones,
+                n as u64,
+                w,
+                self.hp.rms_eps,
+                shard.work.x.base(),
+            )?;
+        }
+
+        // 1. All 52 layers.
+        for l in 0..self.hp.layers {
+            // Optional DFlash2 target-layer input tap (`inpL` before layer `l`).
+            if let Some((target_layers, tap_buf)) = &self.dflash_tap {
+                if let Some(slot) = target_layers.iter().position(|&tl| tl == l) {
+                    let t_cnt = target_layers.len();
+                    let row_bytes_w = (self.hp.width * 4) as u64;
+                    let s0 = &mut self.shards[0];
+                    for r in 0..n {
+                        let dst_off = ((r * t_cnt + slot) * self.hp.width * 4) as u64;
+                        if dst_off + row_bytes_w <= tap_buf.bytes {
+                            let src_ptr = s0.work.x.at(r * self.hp.width) as P;
+                            let dst_ptr = unsafe { tap_buf.base().cast::<u8>().add(dst_off as usize).cast::<c_void>() };
+                            s0.gpu.copy(src_ptr, dst_ptr, row_bytes_w)?;
+                        }
+                    }
+                }
+            }
+
+            let is_swa = self.hp.swa[l];
+            let window = if is_swa { self.hp.sliding_window as u64 } else { 0 };
+
+            // 1a. Pre-attn RMSNorm -> Q, K, V, Gate -> QK-norm -> RoPE (SWA only) -> KV append -> Shared-KV GQA + sigmoid(gate) -> O proj.
+            for shard in &mut self.shards {
+                let lw = &shard.layers[l];
+                shard.gpu.rms_norm(
+                    shard.work.x.base(),
+                    &lw.attn_norm,
+                    n as u64,
+                    w,
+                    self.hp.rms_eps,
+                    shard.work.normed.base(),
+                )?;
+                if n == 1 {
+                    let items = [
+                        as_linear(&lw.attn_q, shard.work.normed.base(), shard.work.q.base()),
+                        as_linear(&lw.attn_k, shard.work.normed.base(), shard.work.k.base()),
+                        as_linear(&lw.attn_v, shard.work.normed.base(), shard.work.v.base()),
+                        as_linear(&lw.attn_gate, shard.work.normed.base(), shard.work.attn_gate.base()),
+                    ];
+                    shard.gpu.linears(&items, 1, w, 0, &shard.work.scratch)?;
+                } else {
+                    linear_opt(&mut shard.gpu, &lw.attn_q, shard.work.normed.base(), w, n as u64, shard.work.q.base(), lw.attn_q.rows, &shard.work.scratch, half)?;
+                    linear_opt(&mut shard.gpu, &lw.attn_k, shard.work.normed.base(), w, n as u64, shard.work.k.base(), lw.attn_k.rows, &shard.work.scratch, half)?;
+                    linear_opt(&mut shard.gpu, &lw.attn_v, shard.work.normed.base(), w, n as u64, shard.work.v.base(), lw.attn_v.rows, &shard.work.scratch, half)?;
+                    linear_opt(&mut shard.gpu, &lw.attn_gate, shard.work.normed.base(), w, n as u64, shard.work.attn_gate.base(), lw.attn_gate.rows, &shard.work.scratch, half)?;
+                }
+
+                // QK-norm (`eps = rms_eps`).
+                shard.gpu.rms_norm(shard.work.q.base(), &lw.attn_q_norm, (n * shard.q_share) as u64, head_dim, self.hp.rms_eps, shard.work.q.base())?;
+                shard.gpu.rms_norm(shard.work.k.base(), &lw.attn_k_norm, (n * shard.kv_share) as u64, head_dim, self.hp.rms_eps, shard.work.k.base())?;
+
+                // RoPE (LLAMA_ROPE_TYPE_NORM interleaved pairs) on SWA layers ONLY (Full layers are NoPE!).
+                if is_swa {
+                    shard.gpu.rope(shard.work.q.base(), n as u64, shard.q_share as u64, head_dim, head_dim, &shard.work.positions, &shard.rope_freqs, false)?;
+                    shard.gpu.rope(shard.work.k.base(), n as u64, shard.kv_share as u64, head_dim, head_dim, &shard.work.positions, &shard.rope_freqs, false)?;
+                }
+
+                let kv = &shard.kv[l];
+                shard.gpu.muse_kv_append(
+                    shard.work.k.base(),
+                    shard.work.v.base(),
+                    shard.work.positions.base(),
+                    n as u64,
+                    shard.kv_share as u64,
+                    head_dim,
+                    kv.k.base(),
+                    kv.v.base(),
+                    kv.rows as u64,
+                    kv.is_ring,
+                )?;
+
+                let scratch = (n <= MAX_VERIFY_ROWS).then_some(&shard.work.attn_scratch);
+                shard.gpu.muse_gqa_attention(
+                    shard.work.q.base(),
+                    kv.k.base(),
+                    kv.v.base(),
+                    kv.rows as u64,
+                    shard.work.positions.base(),
+                    window,
+                    Some(shard.work.attn_gate.base()),
+                    n as u64,
+                    shard.q_share as u64,
+                    shard.kv_share as u64,
+                    head_dim,
+                    attn_scale,
+                    scratch,
+                    shard.work.attn_out.base(),
+                )?;
+
+                let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
+                linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.attn_out.base(), lw.attn_output.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+            }
+
+            if multi {
+                sum_shards(&mut self.shards, linked, link_cap, n, self.hp.width, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
+            }
+
+            // 1b. Post-attention RMSNorm (`eps = 1e-8`) + residual add + Pre-FFN RMSNorm (`1e-5`) + SwiGLU FFN.
+            for shard in &mut self.shards {
+                let lw = &shard.layers[l];
+                shard.gpu.rms_norm(
+                    shard.work.sub_out.base(),
+                    &lw.post_attn_norm,
+                    n as u64,
+                    w,
+                    self.hp.post_norm_eps,
+                    shard.work.sub_norm.base(),
+                )?;
+                shard.gpu.add(shard.work.sub_norm.base(), n as u64 * w, shard.work.x.base())?;
+
+                shard.gpu.rms_norm(
+                    shard.work.x.base(),
+                    &lw.ffn_norm,
+                    n as u64,
+                    w,
+                    self.hp.rms_eps,
+                    shard.work.normed.base(),
+                )?;
+                if n == 1 {
+                    let items = [
+                        as_linear(&lw.ffn_gate, shard.work.normed.base(), shard.work.ffn_gate.base()),
+                        as_linear(&lw.ffn_up, shard.work.normed.base(), shard.work.ffn_up.base()),
+                    ];
+                    shard.gpu.linears(&items, 1, w, 0, &shard.work.scratch)?;
+                } else {
+                    linear_opt(&mut shard.gpu, &lw.ffn_gate, shard.work.normed.base(), w, n as u64, shard.work.ffn_gate.base(), lw.ffn_gate.rows, &shard.work.scratch, half)?;
+                    linear_opt(&mut shard.gpu, &lw.ffn_up, shard.work.normed.base(), w, n as u64, shard.work.ffn_up.base(), lw.ffn_up.rows, &shard.work.scratch, half)?;
+                }
+                shard.gpu.swiglu(
+                    shard.work.ffn_gate.base(),
+                    shard.work.ffn_up.base(),
+                    n as u64,
+                    shard.ffn_share as u64,
+                    0.0,
+                    None,
+                    shard.work.ffn_hidden.base(),
+                )?;
+                let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
+                linear_opt(&mut shard.gpu, &lw.ffn_down, shard.work.ffn_hidden.base(), lw.ffn_down.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+            }
+
+            if multi {
+                sum_shards(&mut self.shards, linked, link_cap, n, self.hp.width, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
+            }
+
+            // 1c. Post-FFN RMSNorm (`eps = 1e-8`) + residual add.
+            for shard in &mut self.shards {
+                let lw = &shard.layers[l];
+                shard.gpu.rms_norm(
+                    shard.work.sub_out.base(),
+                    &lw.post_ffw_norm,
+                    n as u64,
+                    w,
+                    self.hp.post_norm_eps,
+                    shard.work.sub_norm.base(),
+                )?;
+                shard.gpu.add(shard.work.sub_norm.base(), n as u64 * w, shard.work.x.base())?;
+            }
+        }
+
+        // 2. Final output_norm (`1e-5`) -> lm_head -> logit_scale + tanh softcap.
+        let (out_first, out_rows) = if all_logits { (0usize, n) } else { (n - 1, 1usize) };
+        for shard in &mut self.shards {
+            let x_slice = shard.work.x.at(out_first * self.hp.width);
+            shard.gpu.rms_norm(
+                x_slice,
+                &shard.output_norm,
+                out_rows as u64,
+                w,
+                self.hp.rms_eps,
+                shard.work.head_in.base(),
+            )?;
+            shard.gpu.linear(
+                &shard.output.buffer,
+                shard.output.kind,
+                shard.output.rows,
+                shard.output.cols,
+                0,
+                shard.work.head_in.base(),
+                w,
+                out_rows as u64,
+                shard.work.logits.base(),
+                shard.output.rows,
+                &shard.work.scratch,
+            )?;
+            shard.gpu.muse_logit_softcap(
+                shard.work.logits.base(),
+                (out_rows * shard.vocab_rows) as u64,
+                self.hp.logit_scale,
+                self.hp.final_logit_softcap,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn snapshot(&mut self) -> Result<Snapshot> {
+        let pos = self.position;
+        let mut kv = Vec::with_capacity(self.shards.len());
+        for shard in &mut self.shards {
+            let mut per_layer = Vec::with_capacity(self.hp.layers);
+            let row_b = shard.kv_share * self.hp.head_dim * 2;
+            for l in 0..self.hp.layers {
+                let cache = &shard.kv[l];
+                let bytes = if cache.is_ring { cache.rows * row_b } else { pos * row_b };
+                let mut kb = vec![0u8; bytes];
+                let mut vb = vec![0u8; bytes];
+                if bytes > 0 {
+                    shard.gpu.read_buffer(&cache.k, 0, &mut kb)?;
+                    shard.gpu.read_buffer(&cache.v, 0, &mut vb)?;
+                }
+                per_layer.push((kb, vb));
+            }
+            kv.push(per_layer);
+        }
+        Ok(Snapshot {
+            position: pos,
+            history: self.history.clone(),
+            kv,
+        })
+    }
+
+    pub fn restore(&mut self, snap: &Snapshot) -> Result<()> {
+        if snap.kv.len() != self.shards.len() {
+            return Err("muse-glimmer snapshot shard count mismatch".into());
+        }
+        if snap.position > self.settings.context {
+            return Err("muse-glimmer snapshot position exceeds context".into());
+        }
+        for (si, shard) in self.shards.iter_mut().enumerate() {
+            if snap.kv[si].len() != self.hp.layers {
+                return Err("muse-glimmer snapshot layer count mismatch".into());
+            }
+            for l in 0..self.hp.layers {
+                let (kb, vb) = &snap.kv[si][l];
+                if !kb.is_empty() {
+                    shard.gpu.write_buffer(&shard.kv[l].k, 0, kb)?;
+                    shard.gpu.write_buffer(&shard.kv[l].v, 0, vb)?;
+                }
+            }
+        }
+        self.position = snap.position;
+        self.history = snap.history.clone();
+        Ok(())
+    }
+}

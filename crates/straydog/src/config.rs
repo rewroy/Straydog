@@ -622,6 +622,7 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     let arch = if on_demand { bundle::architecture_of(id)? } else { String::new() };
     let deepseek = arch == "deepseek41";
     let nemochonk = arch == "nemochonk";
+    let muse = arch == "muse-glimmer";
     if options.batch_size.is_some_and(|batch| batch > 4096) && !deepseek {
         return Err("--batch-size above 4096 is for DeepSeek-V4.1 alone".into());
     }
@@ -638,8 +639,8 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     let total = vram.bytes(gpu.len()).map(|bytes| bytes.iter().sum::<u64>());
     let batch_derived = options.batch_size.is_none();
     let batch_size = options.batch_size.or(match total {
-        // (DeepSeek-V4.1 and NemoChonk choose their own batch from what the GPUs' memory holds)
-        _ if deepseek || nemochonk => None,
+        // (DeepSeek-V4.1, NemoChonk, and Muse-Glimmer choose their own batch from what the GPUs' memory holds)
+        _ if deepseek || nemochonk || muse => None,
         _ if on_demand => Some(4096),
         // (Qwen3.8 on two R9700s: 4096 rows a batch read a 20K or 60K prompt 7-12% slower than 2048 on 2026-10-29; on 2026-11-12, served,
         // one run each, 4096 against 2048: 8K 1.95 -> 1.75 s, 32K 7.10 -> 6.81 s, 95K 22.83 -> 21.63 s, 242K 66.1 -> 62.6 s, decode the same)
