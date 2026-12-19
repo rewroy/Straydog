@@ -896,7 +896,13 @@ __device__ void gemv_rows(const Matrix& m, size_t first_row, unsigned lanes, con
             float r[V];
             GemvFormat<kind>::template dots<V>(m.data + row * m.row_bytes, unit, x + unit * input_padding, input_stride, r);
             #pragma unroll
-            for (int v = 0; v < V; ++v) sum[v] += r[v];
+            for (int v = 0; v < V; ++v) {
+#if defined(__HIPCC__)
+                sum[v] += r[v];
+#else
+                sum[v] = __fadd_rn(sum[v], r[v]);
+#endif
+            }
         }
     }
     #pragma unroll
@@ -1100,9 +1106,19 @@ template<> struct GemvQ8<13> {   // Q5_K: a unit is two 32-value groups of a 176
         acc_quad(0, 2, 4, s1);
         acc_quad(4, 3, 4, s1);
         #pragma unroll
-        for (int v = 0; v < V; ++v)
+        for (int v = 0; v < V; ++v) {
+#if defined(__HIPCC__)
             r[v] = gemv_half(header.x) * (float(scale0) * x.scale(v, 0) * float(s0[v]) + float(scale1) * x.scale(v, 1) * float(s1[v]))
                  - gemv_half(header.x >> 16) * (float(min0) * x.sum(v, 0) + float(min1) * x.sum(v, 1));
+#else
+            const float p0 = __fmul_rn(__fmul_rn(float(scale0), x.scale(v, 0)), float(s0[v]));
+            const float p1 = __fmul_rn(__fmul_rn(float(scale1), x.scale(v, 1)), float(s1[v]));
+            const float m0 = __fmul_rn(float(min0), x.sum(v, 0));
+            const float m1 = __fmul_rn(float(min1), x.sum(v, 1));
+            r[v] = __fsub_rn(__fmul_rn(gemv_half(header.x), __fadd_rn(p0, p1)),
+                             __fmul_rn(gemv_half(header.x >> 16), __fadd_rn(m0, m1)));
+#endif
+        }
     }
 };
 #if defined(__HIPCC__)
@@ -1217,8 +1233,17 @@ template<> struct GemvQ8<12> {   // Q4_K: GemvQ8<13>'s unit without the high bit
         for (int v = 0; v < V; ++v) {
             const float* xd = in.xd + v * in.stride + 2 * unit;
             const float* xs = in.xs + v * in.stride + 2 * unit;
+#if defined(__HIPCC__)
             r[v] = gemv_half(header.x) * (float(scale0) * xd[0] * float(s0[v]) + float(scale1) * xd[1] * float(s1[v]))
                  - gemv_half(header.x >> 16) * (float(min0) * xs[0] + float(min1) * xs[1]);
+#else
+            const float p0 = __fmul_rn(__fmul_rn(float(scale0), xd[0]), float(s0[v]));
+            const float p1 = __fmul_rn(__fmul_rn(float(scale1), xd[1]), float(s1[v]));
+            const float m0 = __fmul_rn(float(min0), xs[0]);
+            const float m1 = __fmul_rn(float(min1), xs[1]);
+            r[v] = __fsub_rn(__fmul_rn(gemv_half(header.x), __fadd_rn(p0, p1)),
+                             __fmul_rn(gemv_half(header.x >> 16), __fadd_rn(m0, m1)));
+#endif
         }
     }
 };
@@ -1387,7 +1412,9 @@ template<> struct GemvQ8<23> {   // IQ4_XS: GemvFormat<23>'s unit, two groups of
 #if defined(__HIPCC__)
             r[v] = gemv_half(header.x) * (float(scale0) * xd[0] * float(s0[v]) + float(scale1) * xd[1] * float(s1[v]));
 #else
-            r[v] = __fmul_rn(gemv_half(header.x), float(scale0) * xd[0] * float(s0[v]) + float(scale1) * xd[1] * float(s1[v]));
+            const float p0 = __fmul_rn(__fmul_rn(float(scale0), xd[0]), float(s0[v]));
+            const float p1 = __fmul_rn(__fmul_rn(float(scale1), xd[1]), float(s1[v]));
+            r[v] = __fmul_rn(gemv_half(header.x), __fadd_rn(p0, p1));
 #endif
         }
     }
@@ -1410,7 +1437,13 @@ __device__ __forceinline__ void gemv_q8_rows(const Matrix& m, size_t first_row, 
             float r[V];
             GemvQ8<kind>::template dots<V, PAD>(data, unit, in, r);
             #pragma unroll
-            for (int v = 0; v < V; ++v) sum[v] += r[v];
+            for (int v = 0; v < V; ++v) {
+#if defined(__HIPCC__)
+                sum[v] += r[v];
+#else
+                sum[v] = __fadd_rn(sum[v], r[v]);
+#endif
+            }
         }
     }
     #pragma unroll

@@ -256,7 +256,8 @@ void op_linear_half(Device& d, const Matrix& matrix, const __half* half_input, s
                                  HIPBLAS_GEMM_DEFAULT));
         return;
     }
-    const size_t piece = std::min(rows, scratch_bytes / (cols * 2));
+    size_t piece = std::min(rows, scratch_bytes / (cols * 2));
+    if (piece < rows && piece >= 64) piece &= ~size_t(63);
     if (!piece) throw std::runtime_error("Straydog op: GEMM scratch holds no row");
     const float alpha = 1, beta = 0;
     for (size_t done = 0; done < rows; done += piece) {
@@ -316,7 +317,8 @@ void op_linear(Device& d, const uint8_t* weights, int kind, size_t rows, size_t 
         op_linear_half(d, matrix, half.rows, steps, output, output_stride, scratch, half.scratch_bytes);
         return;
     }
-    const size_t piece = std::min(rows, scratch_bytes / (cols * 4));
+    size_t piece = std::min(rows, scratch_bytes / (cols * 4));
+    if (piece < rows && piece >= 64) piece &= ~size_t(63);
     if (!piece) throw std::runtime_error("Straydog op: GEMM scratch holds no row");
     const float alpha = 1, beta = 0;
     for (size_t done = 0; done < rows; done += piece) {

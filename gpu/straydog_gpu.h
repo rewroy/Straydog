@@ -1290,6 +1290,14 @@ int sd_op_muse_vision_pixel_shuffle(void* handle, const float* x, const int32_t*
                                     uint64_t n_out, uint64_t width, float* out);
 int sd_op_muse_kv_transfer_batch(void* handle, const void* const* dev_ptrs, void* const* host_ptrs,
                                  const uint64_t* bytes, uint64_t count, int to_host, int sync);
+int sd_op_muse_swiglu_half(void* handle, const float* gate, const float* up,
+                           uint64_t rows, uint64_t width, void* out_half);
+int sd_op_muse_sum_half_start(void* const* handles, const float* const* parts,
+                              void* const* half_self, void* const* half_inbox,
+                              uint64_t devices, uint64_t count);
+int sd_op_muse_sum_half_finish(void* const* handles, float* const* outs,
+                               const void* const* half_self, const void* const* half_inbox,
+                               uint64_t devices, uint64_t count);
 
 #ifdef __cplusplus
 }

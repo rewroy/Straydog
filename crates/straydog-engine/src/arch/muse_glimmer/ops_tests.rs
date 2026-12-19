@@ -773,48 +773,53 @@ fn muse_wide_q8_global_stage_matches_single_vector_bitwise() {
         bytes
     };
 
-    // Test ALL 5 Q8-dot quant formats (Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS) at Muse hidden cols=6656
+    // Test ALL 5 Q8-dot quant formats (Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS) at both Muse hidden cols=6656
+    // (tiled global stage) and single-GPU ffn_down cols=19968 (lanes=32 non-tiled global_kind_wide)
     // across V = 6, 8, 9, 11, 16 (plus fused mixed-row [q, k, v, gate] with output_stride == 0)
     // to prove 100% bitwise parity with single-token decode (V = 1).
     let rows = 64usize;
-    let cols = 6656usize;
-    let x = det_vec(91 + cols as u64, 16 * cols, 0.7);
-    let d_x = upload_f32(&mut gpu, &x);
     let d_scratch = gpu.buffer(16 << 20).unwrap();
     let d_out_v = gpu.buffer((16 * rows * 4) as u64).unwrap();
     let d_out1 = gpu.buffer((rows * 4) as u64).unwrap();
 
-    for &kind in &[8u32, 12, 13, 14, 23] {
-        let w = make_weights(kind, rows, cols);
-        let d_w = gpu.upload_bytes(&w).unwrap();
-        let mut ref_rows = Vec::with_capacity(16 * rows);
-        for v in 0..16usize {
-            gpu.linear(&d_w, kind, rows as u64, cols as u64, 0, d_x.at(v * cols), cols as u64, 1, d_out1.base(), rows as u64, &d_scratch).unwrap();
-            ref_rows.extend_from_slice(&read_f32(&mut gpu, &d_out1, rows));
-        }
-        for vecs in [6usize, 8, 9, 11, 16] {
-            gpu.linear(&d_w, kind, rows as u64, cols as u64, 0, d_x.base(), cols as u64, vecs as u64, d_out_v.base(), rows as u64, &d_scratch).unwrap();
-            let got = read_f32(&mut gpu, &d_out_v, vecs * rows);
-            assert_eq!(&got[..], &ref_rows[..vecs * rows], "kind={kind} cols={cols} V={vecs} differed from n=1");
-        }
+    for cols in [6656usize, 19968usize] {
+        let x = det_vec(91 + cols as u64, 16 * cols, 0.7);
+        let d_x = upload_f32(&mut gpu, &x);
 
-        // Mixed-row multi-matrix fusion with output_stride = 0 (like [q, k, v, gate]).
-        let rows_b = 32usize;
-        let rb = crate::formats::matrix_bytes(kind, 1, cols).unwrap();
-        let d_wb = gpu.upload_bytes(&w[..rows_b * rb]).unwrap();
-        let d_oa = gpu.buffer((16 * rows * 4) as u64).unwrap();
-        let d_ob = gpu.buffer((16 * rows_b * 4) as u64).unwrap();
-        for vecs in [6usize, 11, 16] {
-            let items = [
-                crate::ops::Linear { weights: d_w, kind, rows: rows as u64, cols: cols as u64, first_row: 0, input: d_x.base(), output: d_oa.base() },
-                crate::ops::Linear { weights: d_wb, kind, rows: rows_b as u64, cols: cols as u64, first_row: 0, input: d_x.base(), output: d_ob.base() },
-            ];
-            gpu.linears(&items, vecs as u64, cols as u64, 0, &d_scratch).unwrap();
-            let got_a = read_f32(&mut gpu, &d_oa, vecs * rows);
-            let got_b = read_f32(&mut gpu, &d_ob, vecs * rows_b);
-            assert_eq!(&got_a[..], &ref_rows[..vecs * rows], "fused A kind={kind} V={vecs} differed");
-            for v in 0..vecs {
-                assert_eq!(&got_b[v * rows_b..(v + 1) * rows_b], &ref_rows[v * rows..v * rows + rows_b], "fused B kind={kind} V={vecs} v={v} differed");
+        for &kind in &[8u32, 12, 13, 14, 23] {
+            let w = make_weights(kind, rows, cols);
+            let d_w = gpu.upload_bytes(&w).unwrap();
+            let mut ref_rows = Vec::with_capacity(16 * rows);
+            for v in 0..16usize {
+                gpu.linear(&d_w, kind, rows as u64, cols as u64, 0, d_x.at(v * cols), cols as u64, 1, d_out1.base(), rows as u64, &d_scratch).unwrap();
+                ref_rows.extend_from_slice(&read_f32(&mut gpu, &d_out1, rows));
+            }
+            for vecs in [6usize, 8, 9, 11, 16] {
+                gpu.linear(&d_w, kind, rows as u64, cols as u64, 0, d_x.base(), cols as u64, vecs as u64, d_out_v.base(), rows as u64, &d_scratch).unwrap();
+                let got = read_f32(&mut gpu, &d_out_v, vecs * rows);
+                assert_eq!(&got[..], &ref_rows[..vecs * rows], "kind={kind} cols={cols} V={vecs} differed from n=1");
+            }
+
+            if cols == 6656 {
+                // Mixed-row multi-matrix fusion with output_stride = 0 (like [q, k, v, gate]).
+                let rows_b = 32usize;
+                let rb = crate::formats::matrix_bytes(kind, 1, cols).unwrap();
+                let d_wb = gpu.upload_bytes(&w[..rows_b * rb]).unwrap();
+                let d_oa = gpu.buffer((16 * rows * 4) as u64).unwrap();
+                let d_ob = gpu.buffer((16 * rows_b * 4) as u64).unwrap();
+                for vecs in [6usize, 11, 16] {
+                    let items = [
+                        crate::ops::Linear { weights: d_w, kind, rows: rows as u64, cols: cols as u64, first_row: 0, input: d_x.base(), output: d_oa.base() },
+                        crate::ops::Linear { weights: d_wb, kind, rows: rows_b as u64, cols: cols as u64, first_row: 0, input: d_x.base(), output: d_ob.base() },
+                    ];
+                    gpu.linears(&items, vecs as u64, cols as u64, 0, &d_scratch).unwrap();
+                    let got_a = read_f32(&mut gpu, &d_oa, vecs * rows);
+                    let got_b = read_f32(&mut gpu, &d_ob, vecs * rows_b);
+                    assert_eq!(&got_a[..], &ref_rows[..vecs * rows], "fused A kind={kind} V={vecs} differed");
+                    for v in 0..vecs {
+                        assert_eq!(&got_b[v * rows_b..(v + 1) * rows_b], &ref_rows[v * rows..v * rows + rows_b], "fused B kind={kind} V={vecs} v={v} differed");
+                    }
+                }
             }
         }
     }
@@ -1192,7 +1197,7 @@ fn muse_argmax_and_topk_fast_paths_match_cpu() {
 fn muse_gqa_long_context_dynamic_splitk_matches_cpu_and_parity() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
     let heads = 16usize;
-    let kv_heads = 2usize;
+    let kv_heads = 1usize; // q_per_kv = 16 (G_PER_WARP = 2, matching real Muse-Glimmer 32Q/2KV and 16Q/1KV!)
     let q_per_kv = heads / kv_heads;
     let dim = 128usize;
     let ctx_len = 8208usize; // exercises dynamic split-K across active=1 (pos 120), active=8 (SWA 2048), active=33 (pos 8192)
@@ -1236,7 +1241,7 @@ fn muse_gqa_long_context_dynamic_splitk_matches_cpu_and_parity() {
             gpu.muse_gqa_attention(d_q.at(r * heads * dim), k_buf.base(), v_buf.base(), cache_rows as u64, d_qp.at(r), win as u64, Some(d_g.at(r * heads * dim)), 1, heads as u64, kv_heads as u64, dim as u64, scale, Some(&d_scratch), d_out_1.base()).unwrap();
             ref_1.extend_from_slice(&read_f32(&mut gpu, &d_out_1, heads * dim));
         }
-        for verify_n in [6usize, 16usize] {
+        for verify_n in [2usize, 3, 5, 6, 11, 16] {
             gpu.muse_gqa_attention(d_q.base(), k_buf.base(), v_buf.base(), cache_rows as u64, d_qp.base(), win as u64, Some(d_g.base()), verify_n as u64, heads as u64, kv_heads as u64, dim as u64, scale, Some(&d_scratch), d_out_v.base()).unwrap();
             let got = read_f32(&mut gpu, &d_out_v, verify_n * heads * dim);
             assert_eq!(&got[..], &ref_1[..verify_n * heads * dim], "{tag} verify_n={verify_n} differed bitwise from n=1");
@@ -1276,5 +1281,29 @@ fn muse_gqa_long_context_dynamic_splitk_matches_cpu_and_parity() {
         }
         assert!(max_err < 2e-3, "{tag} long-context GQA CPU err={max_err}");
         let _ = q_per_kv;
+    }
+}
+
+#[test]
+fn muse_swiglu_half_matches_cpu_f16() {
+    let mut gpu = Backend::new(0, 64 << 20).expect("GPU device 0 required");
+    for (rows, width) in [(17usize, 259usize), (64usize, 1024usize)] {
+        let count = rows * width;
+        let gate = det_vec(1501 + rows as u64, count, 1.2);
+        let up = det_vec(1601 + width as u64, count, 1.1);
+        let d_g = upload_f32(&mut gpu, &gate);
+        let d_u = upload_f32(&mut gpu, &up);
+        let d_out = gpu.buffer((count * 2) as u64).unwrap();
+        gpu.muse_swiglu_half(d_g.base(), d_u.base(), rows as u64, width as u64, d_out.base()).unwrap();
+        let mut got_h = vec![0u16; count];
+        gpu.read_buffer(&d_out, 0, &mut got_h).unwrap();
+        let mut max_err = 0.0f32;
+        for i in 0..count {
+            let g = gate[i];
+            let expected = crate::formats::f16_to_f32(crate::formats::f32_to_f16((g / (1.0 + (-g).exp())) * up[i]));
+            let got = crate::formats::f16_to_f32(got_h[i]);
+            max_err = max_err.max((got - expected).abs());
+        }
+        assert!(max_err <= 2e-3, "rows={rows} width={width} max_err={max_err}");
     }
 }

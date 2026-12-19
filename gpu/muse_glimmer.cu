@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -471,22 +472,16 @@ __global__ void __launch_bounds__(256) muse_tap_copy_kernel(
     tap[(r * t_cnt + slot) * width + c] = x[r * width + c];
 }
 
-// Dynamic per-row split-K count computed purely from the row's own KV span so rows=1 decode and
-// rows=2..=16 verify always execute identical split boundaries inside captured graphs (100% parity).
-__device__ __forceinline__ size_t muse_gqa_active_splits(size_t span, size_t max_splits) {
-    if (max_splits <= 1 || span <= 256) return 1;
-    const size_t want = (span + 255) >> 8; // 1 split per 256 KV positions
-    return want < max_splits ? want : max_splits;
-}
-
 // -----------------------------------------------------------------------------
-// 2. Warp-parallel Tiled Flash-GQA FP16 Attention (SWA ring or Full causal) + fused sigmoid gate
-//    head_dim == 128, blockDim.x == 128 (4 warps of 32 lanes, 4 dims per lane).
-//    Stages TILE_K=32 K/V rows once in shared memory (16 KB), runs 32-lane tile-wise softmax
-//    (2 expf per 32 keys instead of 64, 1 rescale per tile), and uses per-row dynamic split-K up to 64!
+// 2. 8-Warp (256-thread) Striped-Tile Flash-GQA FP16 Attention (SWA ring or Full causal)
+//    head_dim == 128, blockDim.x == 256 (8 warps of 32 lanes, 4 dims per lane, G_PER_WARP <= 2).
+//    Assigns global 32-key tiles by `tile_idx % splits == split` so rows=1 decode and multi-row
+//    TILE_Q=2..6 verify execute the EXACT same tile sequence & reduction order per row (100% bitwise
+//    greedy parity across all draft widths!) while sharing one K/V VRAM load across TILE_Q rows,
+//    keeping all 64 CUs busy from SWA 2048 through 262K, and exiting idle splits with 0 global writes.
 // -----------------------------------------------------------------------------
 template <int TILE_Q, int G_PER_WARP>
-__global__ void __launch_bounds__(128) muse_gqa_flash_kernel(
+__global__ void __launch_bounds__(256) muse_gqa_flash_kernel(
     const float* __restrict__ q,
     const __half* __restrict__ k_cache,
     const __half* __restrict__ v_cache,
@@ -510,8 +505,8 @@ __global__ void __launch_bounds__(128) muse_gqa_flash_kernel(
     const size_t row_base = size_t(blockIdx.z) * TILE_Q;
     if (row_base >= rows || kvh >= kv_heads || split >= splits) return;
 
-    const unsigned tid = threadIdx.x; // 0..127
-    const unsigned warp = tid >> 5;   // 0..3
+    const unsigned tid = threadIdx.x; // 0..255
+    const unsigned warp = tid >> 5;   // 0..7
     const unsigned lane = tid & 31u;  // 0..31
     const unsigned d0 = lane * 4;     // 4 consecutive head_dim lanes
 
@@ -529,43 +524,43 @@ __global__ void __launch_bounds__(128) muse_gqa_flash_kernel(
             const size_t sp = (window > 0 && nk > window) ? (nk - window) : 0;
             row_start[qi] = sp;
             row_n_kv[qi] = nk;
-            if (sp < min_start) min_start = sp;
-            if (nk > max_n_kv) max_n_kv = nk;
+            if (nk > sp) {
+                if (sp < min_start) min_start = sp;
+                if (nk > max_n_kv) max_n_kv = nk;
+            }
         } else {
             row_start[qi] = 0;
             row_n_kv[qi] = 0;
         }
     }
-    if (min_start == SIZE_MAX) min_start = 0;
-
-    const size_t span = max_n_kv > min_start ? (max_n_kv - min_start) : 0;
-    const size_t active = (TILE_Q == 1) ? muse_gqa_active_splits(span, splits) : splits;
     const size_t h0 = kvh * q_per_kv;
-
-    if (split >= active) {
-        if (splits > 1 && lane == 0) {
+    if (max_n_kv == 0) {
+        if (splits == 1) {
             #pragma unroll
             for (int qi = 0; qi < TILE_Q; ++qi) {
                 const size_t r = row_base + qi;
                 if (r >= rows) continue;
                 #pragma unroll
                 for (int gi = 0; gi < G_PER_WARP; ++gi) {
-                    const size_t g = warp + size_t(gi) * 4;
+                    const size_t g = warp + size_t(gi) * 8;
                     if (g >= q_per_kv) continue;
-                    const size_t p_idx = (r * heads + h0 + g) * splits + split;
-                    partial_ml[p_idx * 2 + 0] = -INFINITY;
-                    partial_ml[p_idx * 2 + 1] = 0.0f;
+                    *reinterpret_cast<float4*>(out + (r * heads + h0 + g) * 128 + d0) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 }
             }
         }
         return;
     }
 
-    const size_t per_split = (span + active - 1) / active;
-    const size_t t_beg = min_start + split * per_split;
-    const size_t t_end = min(max_n_kv, t_beg + per_split);
+    const size_t min_tile = min_start >> 5;
+    const size_t max_tile = (max_n_kv - 1) >> 5;
+    const size_t split_mask = splits - 1;
+    const size_t first_tile = min_tile + ((split - (min_tile & split_mask)) & split_mask);
+    if (first_tile > max_tile) {
+        // Idle split: muse_gqa_reduce_kernel skips inactive splits via the same tile bitmask (0 writes!).
+        return;
+    }
 
-    // Each warp owns G_PER_WARP Q heads (warp + gi*4) across all TILE_Q query rows.
+    // Each warp owns G_PER_WARP Q heads (warp + gi*8) across all TILE_Q query rows.
     float qv[TILE_Q][G_PER_WARP][4];
     float acc[TILE_Q][G_PER_WARP][4];
     float m[TILE_Q][G_PER_WARP];
@@ -576,7 +571,7 @@ __global__ void __launch_bounds__(128) muse_gqa_flash_kernel(
         const size_t r = row_base + qi;
         #pragma unroll
         for (int gi = 0; gi < G_PER_WARP; ++gi) {
-            const size_t g = warp + size_t(gi) * 4;
+            const size_t g = warp + size_t(gi) * 8;
             if (r < rows && g < q_per_kv) {
                 const float4 q4 = *reinterpret_cast<const float4*>(q + (r * heads + h0 + g) * 128 + d0);
                 qv[qi][gi][0] = q4.x * scale;
@@ -595,15 +590,18 @@ __global__ void __launch_bounds__(128) muse_gqa_flash_kernel(
     __shared__ __half smem_k[TILE_K][128];
     __shared__ __half smem_v[TILE_K][128];
 
-    // Cooperative tiled loop: 128 threads load 32x128 halfs (4 halfs/thread x 8 iters) per tile.
-    for (size_t k_base = t_beg; k_base < t_end; k_base += TILE_K) {
-        const size_t tile_len = min(size_t(TILE_K), t_end - k_base);
-        for (size_t row_off = warp; row_off < tile_len; row_off += 4) {
+    // Cooperative striped 32-key tile loop: 8 warps load 32x128 halfs (4 halfs/thread x 4 iters).
+    for (size_t tile = first_tile; tile <= max_tile; tile += splits) {
+        const size_t k_base = tile << 5;
+        const size_t tile_len = min(size_t(TILE_K), max_n_kv - k_base);
+        for (size_t row_off = warp; row_off < tile_len; row_off += 8) {
             const size_t t = k_base + row_off;
-            const size_t slot = (window > 0) ? (t % cache_rows) : t;
-            const size_t kv_off = (slot * kv_heads + kvh) * 128 + d0;
-            *reinterpret_cast<uint2*>(&smem_k[row_off][d0]) = *reinterpret_cast<const uint2*>(k_cache + kv_off);
-            *reinterpret_cast<uint2*>(&smem_v[row_off][d0]) = *reinterpret_cast<const uint2*>(v_cache + kv_off);
+            if (t >= min_start) {
+                const size_t slot = (window > 0) ? (t % cache_rows) : t;
+                const size_t kv_off = (slot * kv_heads + kvh) * 128 + d0;
+                *reinterpret_cast<uint2*>(&smem_k[row_off][d0]) = *reinterpret_cast<const uint2*>(k_cache + kv_off);
+                *reinterpret_cast<uint2*>(&smem_v[row_off][d0]) = *reinterpret_cast<const uint2*>(v_cache + kv_off);
+            }
         }
         __syncthreads();
 
@@ -628,7 +626,7 @@ __global__ void __launch_bounds__(128) muse_gqa_flash_kernel(
 
                 #pragma unroll
                 for (int gi = 0; gi < G_PER_WARP; ++gi) {
-                    const size_t g = warp + size_t(gi) * 4;
+                    const size_t g = warp + size_t(gi) * 8;
                     if (g >= q_per_kv) continue;
                     float dot = fmaf(qv[qi][gi][0], kf0.x,
                                 fmaf(qv[qi][gi][1], kf0.y,
@@ -647,7 +645,7 @@ __global__ void __launch_bounds__(128) muse_gqa_flash_kernel(
             bool any_valid = false;
             #pragma unroll
             for (int gi = 0; gi < G_PER_WARP; ++gi) {
-                const size_t g = warp + size_t(gi) * 4;
+                const size_t g = warp + size_t(gi) * 8;
                 if (g >= q_per_kv) {
                     p_lane[gi] = 0.0f;
                     continue;
@@ -692,7 +690,7 @@ __global__ void __launch_bounds__(128) muse_gqa_flash_kernel(
 
                 #pragma unroll
                 for (int gi = 0; gi < G_PER_WARP; ++gi) {
-                    const size_t g = warp + size_t(gi) * 4;
+                    const size_t g = warp + size_t(gi) * 8;
                     if (g >= q_per_kv) continue;
                     const float pj = __shfl(p_lane[gi], int(j), 32);
                     if (pj != 0.0f) {
@@ -714,7 +712,7 @@ __global__ void __launch_bounds__(128) muse_gqa_flash_kernel(
             if (r >= rows) continue;
             #pragma unroll
             for (int gi = 0; gi < G_PER_WARP; ++gi) {
-                const size_t g = warp + size_t(gi) * 4;
+                const size_t g = warp + size_t(gi) * 8;
                 if (g >= q_per_kv) continue;
                 const size_t out_idx = (r * heads + h0 + g) * 128 + d0;
                 const float inv_l = (l[qi][gi] > 0.0f) ? (1.0f / l[qi][gi]) : 0.0f;
@@ -740,7 +738,7 @@ __global__ void __launch_bounds__(128) muse_gqa_flash_kernel(
             if (r >= rows) continue;
             #pragma unroll
             for (int gi = 0; gi < G_PER_WARP; ++gi) {
-                const size_t g = warp + size_t(gi) * 4;
+                const size_t g = warp + size_t(gi) * 8;
                 if (g >= q_per_kv) continue;
                 const size_t h = h0 + g;
                 const size_t p_idx = ((r * heads + h) * splits + split);
@@ -774,20 +772,31 @@ __global__ void __launch_bounds__(128) muse_gqa_reduce_kernel(
     const int32_t pos_i = positions[row];
     const size_t nk = pos_i >= 0 ? size_t(pos_i) + 1 : 0;
     const size_t sp = (window > 0 && nk > window) ? (nk - window) : 0;
-    const size_t active = muse_gqa_active_splits(nk > sp ? (nk - sp) : 0, splits);
+    const size_t out_idx = (row * heads + h) * 128 + tid;
+    if (nk <= sp) {
+        out[out_idx] = 0.0f;
+        return;
+    }
 
+    const size_t t0 = sp >> 5;
+    const size_t t1 = (nk - 1) >> 5;
+    const size_t num_tiles = t1 - t0 + 1;
+    const size_t mask = splits - 1;
+    const size_t t0_mod = t0 & mask;
     const size_t base = (row * heads + h) * splits;
     float acc = 0.0f;
     float l = 0.0f;
-    if (active == 1) {
-        l = partial_ml[base * 2 + 1];
-        if (l > 0.0f) acc = partial_out[base * 128 + tid];
+    if (num_tiles == 1) {
+        l = partial_ml[(base + t0_mod) * 2 + 1];
+        if (l > 0.0f) acc = partial_out[(base + t0_mod) * 128 + tid];
     } else {
         float m = -INFINITY;
-        for (size_t s = 0; s < active; ++s) {
+        for (size_t s = 0; s < splits; ++s) {
+            if (num_tiles < splits && ((s - t0_mod) & mask) >= num_tiles) continue;
             m = fmaxf(m, partial_ml[(base + s) * 2 + 0]);
         }
-        for (size_t s = 0; s < active; ++s) {
+        for (size_t s = 0; s < splits; ++s) {
+            if (num_tiles < splits && ((s - t0_mod) & mask) >= num_tiles) continue;
             const float ms = partial_ml[(base + s) * 2 + 0];
             const float ls = partial_ml[(base + s) * 2 + 1];
             if (ls > 0.0f) {
@@ -797,7 +806,6 @@ __global__ void __launch_bounds__(128) muse_gqa_reduce_kernel(
             }
         }
     }
-    const size_t out_idx = (row * heads + h) * 128 + tid;
     float val = (l > 0.0f) ? (acc / l) : 0.0f;
     if (gate) {
         const float gv = gate[out_idx];
@@ -2629,38 +2637,35 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
             }
         }
 
-        // Always use TILE_Q = 1 for decode / verify (rows <= 16 or splits > 1) so every row uses
-        // the exact same split-K boundaries and reduction order as single-row decode (greedy parity!).
-        if (rows <= 16 || splits > 1) {
-            const dim3 grid(checked_dim(splits), checked_dim(kv_heads), checked_dim(rows));
+        // Share K/V loads across TILE_Q query rows while maintaining 100% bitwise parity with rows=1
+        // via fixed global 32-key striped tiles (`tile_idx % splits == split`).
+        auto launch_flash = [&](auto tq_tag) {
+            constexpr int TQ = decltype(tq_tag)::value;
+            const dim3 grid(checked_dim(splits), checked_dim(kv_heads), checked_dim((rows + TQ - 1) / TQ));
             if (q_per_kv <= 8) {
-                muse_gqa_flash_kernel<1, 2><<<grid, 128, 0, d.stream>>>(
+                muse_gqa_flash_kernel<TQ, 1><<<grid, 256, 0, d.stream>>>(
                     q, static_cast<const __half*>(k_cache), static_cast<const __half*>(v_cache),
                     size_t(cache_rows), positions, size_t(window), gate,
                     size_t(rows), size_t(heads), size_t(kv_heads), size_t(q_per_kv),
                     scale, splits, partial_out, partial_ml, out);
             } else {
-                muse_gqa_flash_kernel<1, 4><<<grid, 128, 0, d.stream>>>(
+                muse_gqa_flash_kernel<TQ, 2><<<grid, 256, 0, d.stream>>>(
                     q, static_cast<const __half*>(k_cache), static_cast<const __half*>(v_cache),
                     size_t(cache_rows), positions, size_t(window), gate,
                     size_t(rows), size_t(heads), size_t(kv_heads), size_t(q_per_kv),
                     scale, splits, partial_out, partial_ml, out);
             }
+        };
+        if (rows == 1) {
+            launch_flash(std::integral_constant<int, 1>{});
+        } else if (rows == 2) {
+            launch_flash(std::integral_constant<int, 2>{});
+        } else if (rows == 3) {
+            launch_flash(std::integral_constant<int, 3>{});
+        } else if (rows == 5 || rows == 6) {
+            launch_flash(std::integral_constant<int, 6>{});
         } else {
-            const dim3 grid(checked_dim(splits), checked_dim(kv_heads), checked_dim((rows + 1) / 2));
-            if (q_per_kv <= 8) {
-                muse_gqa_flash_kernel<2, 2><<<grid, 128, 0, d.stream>>>(
-                    q, static_cast<const __half*>(k_cache), static_cast<const __half*>(v_cache),
-                    size_t(cache_rows), positions, size_t(window), gate,
-                    size_t(rows), size_t(heads), size_t(kv_heads), size_t(q_per_kv),
-                    scale, splits, partial_out, partial_ml, out);
-            } else {
-                muse_gqa_flash_kernel<2, 4><<<grid, 128, 0, d.stream>>>(
-                    q, static_cast<const __half*>(k_cache), static_cast<const __half*>(v_cache),
-                    size_t(cache_rows), positions, size_t(window), gate,
-                    size_t(rows), size_t(heads), size_t(kv_heads), size_t(q_per_kv),
-                    scale, splits, partial_out, partial_ml, out);
-            }
+            launch_flash(std::integral_constant<int, 4>{});
         }
         check(hipGetLastError());
         if (splits > 1) {
@@ -3403,6 +3408,218 @@ int sd_op_muse_kv_transfer_batch(void* handle, const void* const* dev_ptrs, void
         if (sync) {
             check(hipStreamSynchronize(d.stream));
         }
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+} // extern "C"
+
+namespace sdgpu {
+namespace {
+
+__global__ void __launch_bounds__(256) muse_swiglu_half_kernel(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    size_t count,
+    __half* __restrict__ out) {
+    SD_KERNEL_ACQUIRE;
+    const size_t i4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t base = i4 * 4;
+    if (base >= count) return;
+    const auto silu = [](float g) { return g / (1.0f + expf(-g)); };
+    if (base + 4 <= count) {
+        const float4 gv = *reinterpret_cast<const float4*>(gate + base);
+        const float4 uv = *reinterpret_cast<const float4*>(up + base);
+        const __half2 h0 = __floats2half2_rn(silu(gv.x) * uv.x, silu(gv.y) * uv.y);
+        const __half2 h1 = __floats2half2_rn(silu(gv.z) * uv.z, silu(gv.w) * uv.w);
+        uint2 packed;
+        std::memcpy(&packed.x, &h0, 4);
+        std::memcpy(&packed.y, &h1, 4);
+        *reinterpret_cast<uint2*>(out + base) = packed;
+    } else {
+        for (size_t j = base; j < count; ++j) {
+            out[j] = __float2half_rn(silu(gate[j]) * up[j]);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) muse_f32_to_half_kernel(
+    const float* __restrict__ src,
+    __half* __restrict__ dst,
+    size_t count) {
+    SD_KERNEL_ACQUIRE;
+    const size_t i4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t base = i4 * 4;
+    if (base >= count) return;
+    if (base + 4 <= count) {
+        const float4 v = *reinterpret_cast<const float4*>(src + base);
+        const __half2 h0 = __floats2half2_rn(v.x, v.y);
+        const __half2 h1 = __floats2half2_rn(v.z, v.w);
+        uint2 packed;
+        std::memcpy(&packed.x, &h0, 4);
+        std::memcpy(&packed.y, &h1, 4);
+        *reinterpret_cast<uint2*>(dst + base) = packed;
+    } else {
+        for (size_t j = base; j < count; ++j) {
+            dst[j] = __float2half_rn(src[j]);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) muse_sum_two_halves_kernel(
+    const __half* __restrict__ a,
+    const __half* __restrict__ b,
+    size_t count,
+    float* __restrict__ out) {
+    SD_KERNEL_ACQUIRE;
+    const size_t i4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t base = i4 * 4;
+    if (base >= count) return;
+    if (base + 4 <= count) {
+        const uint2 pa = *reinterpret_cast<const uint2*>(a + base);
+        const uint2 pb = *reinterpret_cast<const uint2*>(b + base);
+        __half2 ha0, ha1, hb0, hb1;
+        std::memcpy(&ha0, &pa.x, 4);
+        std::memcpy(&ha1, &pa.y, 4);
+        std::memcpy(&hb0, &pb.x, 4);
+        std::memcpy(&hb1, &pb.y, 4);
+        const float2 fa0 = __half22float2(ha0), fa1 = __half22float2(ha1);
+        const float2 fb0 = __half22float2(hb0), fb1 = __half22float2(hb1);
+        *reinterpret_cast<float4*>(out + base) = make_float4(
+            fa0.x + fb0.x, fa0.y + fb0.y, fa1.x + fb1.x, fa1.y + fb1.y);
+    } else {
+        for (size_t j = base; j < count; ++j) {
+            out[j] = __half2float(a[j]) + __half2float(b[j]);
+        }
+    }
+}
+
+void muse_enable_peer_pair(Device& a, Device& b) {
+    static std::mutex mu;
+    static std::vector<std::pair<int, int>> done;
+    std::lock_guard<std::mutex> lock(mu);
+    const std::pair<int, int> key{a.ordinal, b.ordinal};
+    if (std::find(done.begin(), done.end(), key) != done.end()) return;
+    auto try_enable = [](int from, int to) {
+        int can = 0;
+        if (hipDeviceCanAccessPeer(&can, from, to) == hipSuccess && can) {
+            on_device(from, [&]() {
+                const hipError_t st = hipDeviceEnablePeerAccess(to, 0);
+                if (st != hipSuccess && st != hipErrorPeerAccessAlreadyEnabled) {
+                    (void)hipGetLastError();
+                } else if (st == hipErrorPeerAccessAlreadyEnabled) {
+                    (void)hipGetLastError();
+                }
+            });
+        }
+    };
+    try_enable(a.ordinal, b.ordinal);
+    try_enable(b.ordinal, a.ordinal);
+    done.push_back(key);
+    done.push_back({b.ordinal, a.ordinal});
+}
+
+} // namespace
+} // namespace sdgpu
+
+extern "C" {
+
+int sd_op_muse_swiglu_half(void* handle, const float* gate, const float* up,
+                           uint64_t rows, uint64_t width, void* out_half) {
+    try {
+        auto& d = device(handle);
+        if (!rows || !width) return 0;
+        const size_t count = size_t(checked_product({rows, width}));
+        op_span(d, gate, count * 4, "muse_swiglu_half gate");
+        op_span(d, up, count * 4, "muse_swiglu_half up");
+        op_span(d, out_half, count * 2, "muse_swiglu_half out");
+        const unsigned blocks = unsigned(((count + 3) / 4 + 255) / 256);
+        muse_swiglu_half_kernel<<<blocks, 256, 0, d.stream>>>(
+            gate, up, count, static_cast<__half*>(out_half));
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_muse_sum_half_start(void* const* handles, const float* const* parts,
+                              void* const* half_self, void* const* half_inbox,
+                              uint64_t devices, uint64_t count) {
+    try {
+        if (!handles || !parts || !half_self || !half_inbox || devices != 2 || !count)
+            throw std::runtime_error("invalid muse_sum_half_start");
+        Device* list[2] = {&device(handles[0]), &device(handles[1])};
+        if (list[0] == list[1]) throw std::runtime_error("duplicate device in muse_sum_half_start");
+        for (size_t i = 0; i < 2; ++i) {
+            op_span(*list[i], parts[i], size_t(count) * 4, "muse_sum_half part");
+            op_span(*list[i], half_self[i], size_t(count) * 2, "muse_sum_half self");
+            op_span(*list[i], half_inbox[i], size_t(count) * 2, "muse_sum_half inbox");
+        }
+        muse_enable_peer_pair(*list[0], *list[1]);
+        const unsigned blocks = unsigned(((count + 3) / 4 + 255) / 256);
+        for (size_t i = 0; i < 2; ++i) {
+            on_device(list[i]->ordinal, [&]() {
+                Device& d = *list[i];
+                if (!d.sum_stream) {
+                    check(hipStreamCreateWithFlags(&d.sum_stream, hipStreamNonBlocking));
+                    check(hipEventCreateWithFlags(&d.sum_queued, hipEventDisableTiming));
+                    check(hipEventCreateWithFlags(&d.sum_copied, hipEventDisableTiming));
+                }
+                muse_f32_to_half_kernel<<<blocks, 256, 0, d.stream>>>(
+                    parts[i], static_cast<__half*>(half_self[i]), size_t(count));
+                check(hipGetLastError());
+                check(hipEventRecord(d.sum_queued, d.stream));
+            });
+        }
+#if !defined(__HIPCC__)
+        for (Device* d : list) on_device(d->ordinal, [&]() { (void)hipStreamQuery(d->stream); });
+#endif
+        for (size_t i = 0; i < 2; ++i) {
+            on_device(list[i]->ordinal, [&]() {
+                Device& d = *list[i];
+                const size_t j = 1 - i;
+                check(hipStreamWaitEvent(d.sum_stream, d.sum_queued, 0));
+                check(hipStreamWaitEvent(d.sum_stream, list[j]->sum_queued, 0));
+                check(hipMemcpyPeerAsync(half_inbox[i], d.ordinal, half_self[j], list[j]->ordinal,
+                                         size_t(count) * 2, d.sum_stream));
+                check(hipEventRecord(d.sum_copied, d.sum_stream));
+            });
+        }
+#if !defined(__HIPCC__)
+        for (Device* d : list) on_device(d->ordinal, [&]() { (void)hipStreamQuery(d->sum_stream); });
+#endif
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_muse_sum_half_finish(void* const* handles, float* const* outs,
+                               const void* const* half_self, const void* const* half_inbox,
+                               uint64_t devices, uint64_t count) {
+    try {
+        if (!handles || !outs || !half_self || !half_inbox || devices != 2 || !count)
+            throw std::runtime_error("invalid muse_sum_half_finish");
+        Device* list[2] = {&device(handles[0]), &device(handles[1])};
+        if (list[0] == list[1] || !list[0]->sum_copied || !list[1]->sum_copied)
+            throw std::runtime_error("muse_sum_half_finish called without start");
+        for (size_t i = 0; i < 2; ++i) {
+            op_span(*list[i], half_self[i], size_t(count) * 2, "muse_sum_half self");
+            op_span(*list[i], half_inbox[i], size_t(count) * 2, "muse_sum_half inbox");
+            op_span(*list[i], outs[i], size_t(count) * 4, "muse_sum_half out");
+        }
+        const unsigned blocks = unsigned(((count + 3) / 4 + 255) / 256);
+        for (size_t i = 0; i < 2; ++i) {
+            on_device(list[i]->ordinal, [&]() {
+                Device& d = *list[i];
+                check(hipStreamWaitEvent(d.stream, list[0]->sum_copied, 0));
+                check(hipStreamWaitEvent(d.stream, list[1]->sum_copied, 0));
+                const auto* a = static_cast<const __half*>(i == 0 ? half_self[0] : half_inbox[1]);
+                const auto* b = static_cast<const __half*>(i == 0 ? half_inbox[0] : half_self[1]);
+                muse_sum_two_halves_kernel<<<blocks, 256, 0, d.stream>>>(a, b, size_t(count), outs[i]);
+                check(hipGetLastError());
+            });
+        }
+#if !defined(__HIPCC__)
+        for (Device* d : list) on_device(d->ordinal, [&]() { (void)hipStreamQuery(d->stream); });
+#endif
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }

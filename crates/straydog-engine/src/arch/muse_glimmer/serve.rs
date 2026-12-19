@@ -392,10 +392,11 @@ pub fn place(
     let mut usable_min = usable_for(batch);
 
     // 1. Check full-VRAM residency first.
-    // On >= 24 GiB GPUs (e.g. 2x32 GiB), allocate 160 MiB GEMM scratch so the largest FFN matrix
-    // (9984 x 6656 FP16 = 127 MiB) expands in ONE single BLAS GEMM tile instead of 3 tiles!
+    // On >= 24 GiB GPUs (e.g. 2x32 GiB), allocate 176 MiB GEMM scratch so the largest FFN matrix
+    // (ffn_down 6656 x 9984 FP16 = 126.75 MiB + 39 MiB staged FP16 input at batch=2048 = 165.75 MiB)
+    // expands in ONE single aligned BLAS GEMM tile (avoiding VWA2 fallback) instead of splitting!
     let scratch_bytes = if min_vram >= (24 << 30) {
-        160 << 20
+        176 << 20
     } else {
         DEFAULT_SCRATCH_BYTES
     };
@@ -405,6 +406,7 @@ pub fn place(
         host_kv: false,
         host_ffn_layers: 0,
         scratch_bytes,
+        expansion_bytes: 0,
         half_gemm: settings.half_gemm,
     };
     let (need_full, _) = estimate_vram_bytes(&hp, &files, &eng_settings, parts);
@@ -431,6 +433,14 @@ pub fn place(
             usable_min = usable_for(smaller);
         }
         batch = eng_settings.batch;
+    } else if parts == 2 && settings.half_gemm && min_vram >= (24 << 30) {
+        // Enable a 416 MiB FP16 weight expansion ring when VRAM headroom permits so TP=2 staggered
+        // half-batch prefill shares gate/up/down (398.7 MB) and Q/K/V/Gate/O (85.3 MB) expansions
+        // across both halves with zero duplicate expansion work.
+        eng_settings.expansion_bytes = 416 << 20;
+        if estimate_vram_bytes(&hp, &files, &eng_settings, parts).0 > usable_min {
+            eng_settings.expansion_bytes = 0;
+        }
     }
 
     let files: &'static Pinned = Box::leak(Box::new(files));

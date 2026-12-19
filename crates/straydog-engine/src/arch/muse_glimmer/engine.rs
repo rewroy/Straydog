@@ -38,6 +38,8 @@ pub struct Settings {
     /// Number of trailing layers whose FFN matrices (`gate`/`up`/`down`) are placed in mapped pinned host memory.
     pub host_ffn_layers: usize,
     pub scratch_bytes: u64,
+    /// Optional FP16 weight expansion ring bytes per GPU (`sd_expansions`) for TP=2 staggered prefill.
+    pub expansion_bytes: u64,
     pub half_gemm: bool,
 }
 
@@ -119,6 +121,7 @@ pub(super) struct Work {
     pub(super) logits: Buffer,        // [MAX_VERIFY_ROWS, vocab_rows]
     topk_scratch: Buffer,             // [MAX_VERIFY_ROWS, 1024] * 8 bytes (argmax/top-k stage1)
     topk_out: Buffer,                 // [MAX_VERIFY_ROWS, 64 * 2] u32 packed [vals, ids]
+    sum_half: Option<Buffer>,         // [2, ceil(batch/2) * width] FP16 (self + peer inbox for staggered TP=2 prefill)
     pub(super) scratch: Buffer,
 }
 
@@ -565,9 +568,16 @@ pub fn estimate_vram_bytes(
     let b = settings.batch as u64;
     let w = hp.width as u64;
     let vocab_rows = (hp.vocabulary as u64).div_ceil(p);
+    let sum_half_bytes = if parts == 2 && settings.half_gemm && settings.host_ffn_layers == 0 && settings.expansion_bytes > 0 {
+        b.div_ceil(2) * w * 4
+    } else {
+        0
+    };
     let work = b * (5 * w + 3 * q_share * hp.head_dim as u64 + 2 * kv_share * hp.head_dim as u64 + 3 * ffn_share + 1) * 4
         + MAX_VERIFY_ROWS as u64 * (q_share * 64 * (hp.head_dim as u64 + 2) + w + vocab_rows) * 4
         + settings.scratch_bytes
+        + settings.expansion_bytes
+        + sum_half_bytes
         + dma_stage_bytes
         + (32 << 20);
     (weights + swa_kv + full_kv + work, max_layer_ffn)
@@ -615,6 +625,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
             // with bitwise-identical logits between n=1 and n=2..=6.
             gpu.wide_q8_decode()?;
             gpu.configure_gemm(2, settings.half_gemm)?;
+            if settings.expansion_bytes > 0 {
+                gpu.keep_expansions(settings.expansion_bytes)?;
+            }
 
             let q_first = part * q_share;
             let kv_first = part * kv_share;
@@ -712,6 +725,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
             let b = settings.batch;
             let w = hp.width;
             let floats = |gpu: &mut Backend, n: usize| gpu.buffer((n * 4) as u64);
+            let sum_half = if parts == 2 && settings.half_gemm && settings.host_ffn_layers == 0 && settings.expansion_bytes > 0 {
+                Some(gpu.buffer((b.div_ceil(2) * w * 4) as u64)?)
+            } else {
+                None
+            };
             let work = Work {
                 embed_in: floats(&mut gpu, b * w)?,
                 x: floats(&mut gpu, b * w)?,
@@ -732,6 +750,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 logits: floats(&mut gpu, MAX_VERIFY_ROWS * vocab_rows)?,
                 topk_scratch: gpu.buffer((MAX_VERIFY_ROWS * (1024 + 64) * 8) as u64)?,
                 topk_out: gpu.buffer((MAX_VERIFY_ROWS * (64 * 2 + 1) * 4) as u64)?,
+                sum_half,
                 scratch: gpu.buffer(settings.scratch_bytes)?,
             };
 
@@ -1308,6 +1327,15 @@ impl<'a, T: Tensors> Engine<'a, T> {
             )?;
         }
 
+        if self.shards.len() == 2
+            && half
+            && self.settings.host_ffn_layers == 0
+            && n >= 256
+            && self.shards.iter().all(|s| s.work.sum_half.is_some())
+        {
+            return self.run_body_staggered_tp2(pos0, n, all_logits);
+        }
+
         // Kick off async PCIe DMA prefetch for the first host-spilled FFN layer into slot 0
         // right away so it lands in VRAM completely overlapped with earlier layers & Attention.
         let host_ffn_start = self.hp.layers.saturating_sub(self.settings.host_ffn_layers);
@@ -1494,44 +1522,66 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             as_linear(up, shard.work.normed.base(), shard.work.ffn_up.base()),
                         ];
                         shard.gpu.linears(&items, n as u64, w, shard.ffn_share as u64, &shard.work.scratch)?;
-                        shard.gpu.swiglu(
-                            shard.work.ffn_gate.base(),
-                            shard.work.ffn_up.base(),
-                            n as u64,
-                            shard.ffn_share as u64,
-                            0.0,
-                            None,
-                            shard.work.ffn_hidden.base(),
-                        )?;
-                        if use_part {
-                            let fused_send = n <= 8 || (matches!(down.kind, 8 | 12 | 13 | 14 | 23) && down.cols % 256 == 0);
-                            if fused_send {
-                                shard.gpu.linear_send(
-                                    0,
+                        if n > MAX_VERIFY_ROWS && half {
+                            shard.gpu.muse_swiglu_half(
+                                shard.work.ffn_gate.base(),
+                                shard.work.ffn_up.base(),
+                                n as u64,
+                                shard.ffn_share as u64,
+                                shard.work.ffn_hidden.base(),
+                            )?;
+                            shard.gpu.linear_gemm_half(
+                                &down.buffer,
+                                down.kind,
+                                down.rows,
+                                down.cols,
+                                0,
+                                shard.work.ffn_hidden.base(),
+                                n as u64,
+                                dst,
+                                w,
+                                &shard.work.scratch,
+                            )?;
+                        } else {
+                            shard.gpu.swiglu(
+                                shard.work.ffn_gate.base(),
+                                shard.work.ffn_up.base(),
+                                n as u64,
+                                shard.ffn_share as u64,
+                                0.0,
+                                None,
+                                shard.work.ffn_hidden.base(),
+                            )?;
+                            if use_part {
+                                let fused_send = n <= 8 || (matches!(down.kind, 8 | 12 | 13 | 14 | 23) && down.cols % 256 == 0);
+                                if fused_send {
+                                    shard.gpu.linear_send(
+                                        0,
+                                        &down.buffer,
+                                        down.kind,
+                                        down.rows,
+                                        down.cols,
+                                        shard.work.ffn_hidden.base(),
+                                        n as u64,
+                                        shard.work.sub_part.base(),
+                                    )?;
+                                } else {
+                                    linear_opt(&mut shard.gpu, down, shard.work.ffn_hidden.base(), down.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
+                                    shard.gpu.part_send(0, shard.work.sub_part.base() as P, n as u64, w, 0, w)?;
+                                }
+                            } else if n == 1 && multi && linked && self.hp.width <= 8192 {
+                                shard.gpu.linear_link_sum_set(
                                     &down.buffer,
                                     down.kind,
                                     down.rows,
                                     down.cols,
                                     shard.work.ffn_hidden.base(),
-                                    n as u64,
                                     shard.work.sub_part.base(),
+                                    shard.work.sub_out.base(),
                                 )?;
                             } else {
-                                linear_opt(&mut shard.gpu, down, shard.work.ffn_hidden.base(), down.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
-                                shard.gpu.part_send(0, shard.work.sub_part.base() as P, n as u64, w, 0, w)?;
+                                linear_opt(&mut shard.gpu, down, shard.work.ffn_hidden.base(), down.cols, n as u64, dst, w, &shard.work.scratch, half)?;
                             }
-                        } else if n == 1 && multi && linked && self.hp.width <= 8192 {
-                            shard.gpu.linear_link_sum_set(
-                                &down.buffer,
-                                down.kind,
-                                down.rows,
-                                down.cols,
-                                shard.work.ffn_hidden.base(),
-                                shard.work.sub_part.base(),
-                                shard.work.sub_out.base(),
-                            )?;
-                        } else {
-                            linear_opt(&mut shard.gpu, down, shard.work.ffn_hidden.base(), down.cols, n as u64, dst, w, &shard.work.scratch, half)?;
                         }
                     }
                     LayerFfn::HostStaged {
@@ -1570,44 +1620,66 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             as_linear(&up, shard.work.normed.base(), shard.work.ffn_up.base()),
                         ];
                         shard.gpu.linears(&items, n as u64, w, shard.ffn_share as u64, &shard.work.scratch)?;
-                        shard.gpu.swiglu(
-                            shard.work.ffn_gate.base(),
-                            shard.work.ffn_up.base(),
-                            n as u64,
-                            shard.ffn_share as u64,
-                            0.0,
-                            None,
-                            shard.work.ffn_hidden.base(),
-                        )?;
-                        if use_part {
-                            let fused_send = n <= 8 || (matches!(down.kind, 8 | 12 | 13 | 14 | 23) && down.cols % 256 == 0);
-                            if fused_send {
-                                shard.gpu.linear_send(
-                                    0,
+                        if n > MAX_VERIFY_ROWS && half {
+                            shard.gpu.muse_swiglu_half(
+                                shard.work.ffn_gate.base(),
+                                shard.work.ffn_up.base(),
+                                n as u64,
+                                shard.ffn_share as u64,
+                                shard.work.ffn_hidden.base(),
+                            )?;
+                            shard.gpu.linear_gemm_half(
+                                &down.buffer,
+                                down.kind,
+                                down.rows,
+                                down.cols,
+                                0,
+                                shard.work.ffn_hidden.base(),
+                                n as u64,
+                                dst,
+                                w,
+                                &shard.work.scratch,
+                            )?;
+                        } else {
+                            shard.gpu.swiglu(
+                                shard.work.ffn_gate.base(),
+                                shard.work.ffn_up.base(),
+                                n as u64,
+                                shard.ffn_share as u64,
+                                0.0,
+                                None,
+                                shard.work.ffn_hidden.base(),
+                            )?;
+                            if use_part {
+                                let fused_send = n <= 8 || (matches!(down.kind, 8 | 12 | 13 | 14 | 23) && down.cols % 256 == 0);
+                                if fused_send {
+                                    shard.gpu.linear_send(
+                                        0,
+                                        &down.buffer,
+                                        down.kind,
+                                        down.rows,
+                                        down.cols,
+                                        shard.work.ffn_hidden.base(),
+                                        n as u64,
+                                        shard.work.sub_part.base(),
+                                    )?;
+                                } else {
+                                    linear_opt(&mut shard.gpu, &down, shard.work.ffn_hidden.base(), down.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
+                                    shard.gpu.part_send(0, shard.work.sub_part.base() as P, n as u64, w, 0, w)?;
+                                }
+                            } else if n == 1 && multi && linked && self.hp.width <= 8192 {
+                                shard.gpu.linear_link_sum_set(
                                     &down.buffer,
                                     down.kind,
                                     down.rows,
                                     down.cols,
                                     shard.work.ffn_hidden.base(),
-                                    n as u64,
                                     shard.work.sub_part.base(),
+                                    shard.work.sub_out.base(),
                                 )?;
                             } else {
-                                linear_opt(&mut shard.gpu, &down, shard.work.ffn_hidden.base(), down.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
-                                shard.gpu.part_send(0, shard.work.sub_part.base() as P, n as u64, w, 0, w)?;
+                                linear_opt(&mut shard.gpu, &down, shard.work.ffn_hidden.base(), down.cols, n as u64, dst, w, &shard.work.scratch, half)?;
                             }
-                        } else if n == 1 && multi && linked && self.hp.width <= 8192 {
-                            shard.gpu.linear_link_sum_set(
-                                &down.buffer,
-                                down.kind,
-                                down.rows,
-                                down.cols,
-                                shard.work.ffn_hidden.base(),
-                                shard.work.sub_part.base(),
-                                shard.work.sub_out.base(),
-                            )?;
-                        } else {
-                            linear_opt(&mut shard.gpu, &down, shard.work.ffn_hidden.base(), down.cols, n as u64, dst, w, &shard.work.scratch, half)?;
                         }
                         shard.gpu.muse_dma_release(slot)?;
                     }
@@ -1649,6 +1721,262 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
 
         // 2. Final output_norm (`1e-5`) -> lm_head -> logit_scale + tanh softcap.
+        self.run_head(n, all_logits)
+    }
+
+    /// TP=2 staggered half-batch FP16 prefill (`n >= 256`, resident weights, expansion ring active).
+    /// Splits `n` into `n0 = n / 2` and `n1 = n - n0` so 207 out of 208 FP16 P2P all-reduces run
+    /// asynchronously on `sum_stream` behind the sibling half's GEMMs while Half B reuses Half A's
+    /// FP16 weight expansions from `sd_expansions` with zero duplicate dequantization.
+    fn run_body_staggered_tp2(&mut self, pos0: usize, n: usize, all_logits: bool) -> Result<()> {
+        let w = self.hp.width;
+        let w64 = w as u64;
+        let head_dim = self.hp.head_dim as u64;
+        let attn_scale = 1.0f32 / (self.hp.head_dim as f32).sqrt();
+        let n0 = n / 2;
+        let n1 = n - n0;
+        let half_cap_bytes = self.settings.batch.div_ceil(2) * w * 2;
+
+        let sum_start = |shards: &[Shard], row_off: usize, rows: usize| -> Result<()> {
+            let count = (rows * w) as u64;
+            let devs: [&Backend; 2] = [&shards[0].gpu, &shards[1].gpu];
+            let parts: [P; 2] = [
+                shards[0].work.sub_part.at(row_off * w) as P,
+                shards[1].work.sub_part.at(row_off * w) as P,
+            ];
+            let s0 = shards[0].work.sum_half.as_ref().unwrap();
+            let s1 = shards[1].work.sum_half.as_ref().unwrap();
+            let half_self: [M; 2] = [s0.base(), s1.base()];
+            let half_inbox: [M; 2] = [
+                s0.base().wrapping_byte_add(half_cap_bytes),
+                s1.base().wrapping_byte_add(half_cap_bytes),
+            ];
+            ops::muse_sum_half_start(&devs, &parts, &half_self, &half_inbox, count)
+        };
+        let sum_finish = |shards: &[Shard], row_off: usize, rows: usize| -> Result<()> {
+            let count = (rows * w) as u64;
+            let devs: [&Backend; 2] = [&shards[0].gpu, &shards[1].gpu];
+            let outs: [M; 2] = [
+                shards[0].work.sub_out.at(row_off * w),
+                shards[1].work.sub_out.at(row_off * w),
+            ];
+            let s0 = shards[0].work.sum_half.as_ref().unwrap();
+            let s1 = shards[1].work.sum_half.as_ref().unwrap();
+            let half_self: [P; 2] = [s0.base() as P, s1.base() as P];
+            let half_inbox: [P; 2] = [
+                s0.base().wrapping_byte_add(half_cap_bytes) as P,
+                s1.base().wrapping_byte_add(half_cap_bytes) as P,
+            ];
+            ops::muse_sum_half_finish(&devs, &outs, &half_self, &half_inbox, count)
+        };
+
+        let copy_tap_slice = |dflash: &Option<DFlashDrafter>, shards: &mut [Shard], l: usize, row_off: usize, rows: usize| -> Result<()> {
+            let Some(df) = dflash else { return Ok(()) };
+            let Some(slot) = df.hp.target_layers.iter().position(|&tl| tl == l) else { return Ok(()) };
+            let copy_rows = n.min(df.tap_cap);
+            let tap_src_start = n - copy_rows;
+            let seg_beg = row_off.max(tap_src_start);
+            let seg_end = (row_off + rows).min(n);
+            if seg_beg >= seg_end {
+                return Ok(());
+            }
+            let seg_len = seg_end - seg_beg;
+            let dst_row = seg_beg - tap_src_start;
+            let t_cnt = df.hp.target_layers.len();
+            for (shard, df_shard) in shards.iter_mut().zip(&df.shards) {
+                shard.gpu.muse_tap_copy(
+                    shard.work.x.at(seg_beg * w) as P,
+                    df_shard.tap.at(dst_row * t_cnt * w),
+                    seg_len as u64,
+                    w64,
+                    t_cnt as u64,
+                    slot as u64,
+                )?;
+            }
+            Ok(())
+        };
+
+        let run_attn_half = |shards: &mut [Shard], l: usize, is_swa: bool, window: u64, pos_half: usize, row_off: usize, rows: usize| -> Result<()> {
+            for shard in shards.iter_mut() {
+                let lw = &shard.layers[l];
+                let q_off = row_off * shard.q_share * self.hp.head_dim;
+                let kv_off = row_off * shard.kv_share * self.hp.head_dim;
+                let items = [
+                    as_linear(&lw.attn_q, shard.work.normed.at(row_off * w), shard.work.q.at(q_off)),
+                    as_linear(&lw.attn_k, shard.work.normed.at(row_off * w), shard.work.k.at(kv_off)),
+                    as_linear(&lw.attn_v, shard.work.normed.at(row_off * w), shard.work.v.at(kv_off)),
+                    as_linear(&lw.attn_gate, shard.work.normed.at(row_off * w), shard.work.attn_gate.at(q_off)),
+                ];
+                shard.gpu.linears(&items, rows as u64, w64, 0, &shard.work.scratch)?;
+
+                let kv = &shard.kv[l];
+                shard.gpu.muse_qk_norm_rope_kv(
+                    shard.work.q.at(q_off),
+                    shard.work.k.at(kv_off),
+                    shard.work.v.at(kv_off),
+                    &lw.attn_q_norm,
+                    &lw.attn_k_norm,
+                    shard.work.positions.at(row_off),
+                    is_swa.then_some(&shard.rope_freqs),
+                    rows as u64,
+                    shard.q_share as u64,
+                    shard.kv_share as u64,
+                    head_dim,
+                    self.hp.rms_eps,
+                    kv.k.base(),
+                    kv.v.base(),
+                    kv.rows as u64,
+                    kv.is_ring,
+                )?;
+            }
+            for shard in shards.iter_mut() {
+                let lw = &shard.layers[l];
+                let kv = &shard.kv[l];
+                let q_off = row_off * shard.q_share * self.hp.head_dim;
+                shard.gpu.muse_gqa_attention_prefill(
+                    shard.work.q.at(q_off),
+                    kv.k.base(),
+                    kv.v.base(),
+                    kv.rows as u64,
+                    shard.work.positions.at(row_off),
+                    pos_half as u64,
+                    window,
+                    Some(shard.work.attn_gate.at(q_off)),
+                    rows as u64,
+                    shard.q_share as u64,
+                    shard.kv_share as u64,
+                    head_dim,
+                    attn_scale,
+                    Some(&shard.work.scratch),
+                    shard.work.attn_out.at(q_off),
+                )?;
+                linear_opt(
+                    &mut shard.gpu,
+                    &lw.attn_output,
+                    shard.work.attn_out.at(q_off),
+                    lw.attn_output.cols,
+                    rows as u64,
+                    shard.work.sub_part.at(row_off * w),
+                    w64,
+                    &shard.work.scratch,
+                    true,
+                )?;
+            }
+            Ok(())
+        };
+
+        let run_ffn_half = |shards: &mut [Shard], l: usize, row_off: usize, rows: usize| -> Result<()> {
+            for shard in shards.iter_mut() {
+                let lw = &shard.layers[l];
+                shard.gpu.muse_post_add_pre_norm(
+                    shard.work.sub_out.at(row_off * w),
+                    &lw.post_attn_norm,
+                    self.hp.post_norm_eps,
+                    shard.work.x.at(row_off * w),
+                    Some((&lw.ffn_norm, self.hp.rms_eps, shard.work.normed.at(row_off * w))),
+                    rows as u64,
+                    w64,
+                )?;
+                let LayerFfn::Resident { gate, up, down } = &shard.layers[l].ffn else {
+                    return Err("staggered TP=2 prefill requires resident FFN weights".into());
+                };
+                let ffn_off = row_off * shard.ffn_share;
+                let items = [
+                    as_linear(gate, shard.work.normed.at(row_off * w), shard.work.ffn_gate.at(ffn_off)),
+                    as_linear(up, shard.work.normed.at(row_off * w), shard.work.ffn_up.at(ffn_off)),
+                ];
+                shard.gpu.linears(&items, rows as u64, w64, shard.ffn_share as u64, &shard.work.scratch)?;
+                shard.gpu.muse_swiglu_half(
+                    shard.work.ffn_gate.at(ffn_off),
+                    shard.work.ffn_up.at(ffn_off),
+                    rows as u64,
+                    shard.ffn_share as u64,
+                    shard.work.ffn_hidden.base(),
+                )?;
+                shard.gpu.linear_gemm_half(
+                    &down.buffer,
+                    down.kind,
+                    down.rows,
+                    down.cols,
+                    0,
+                    shard.work.ffn_hidden.base(),
+                    rows as u64,
+                    shard.work.sub_part.at(row_off * w),
+                    w64,
+                    &shard.work.scratch,
+                )?;
+            }
+            Ok(())
+        };
+
+        let run_post_ffn_half = |shards: &mut [Shard], l: usize, row_off: usize, rows: usize, has_next: bool| -> Result<()> {
+            for shard in shards.iter_mut() {
+                let post_w = &shard.layers[l].post_ffw_norm;
+                let pre = has_next.then(|| (&shard.layers[l + 1].attn_norm, self.hp.rms_eps, shard.work.normed.at(row_off * w)));
+                shard.gpu.muse_post_add_pre_norm(
+                    shard.work.sub_out.at(row_off * w),
+                    post_w,
+                    self.hp.post_norm_eps,
+                    shard.work.x.at(row_off * w),
+                    pre,
+                    rows as u64,
+                    w64,
+                )?;
+            }
+            Ok(())
+        };
+
+        for l in 0..self.hp.layers {
+            let is_swa = self.hp.swa[l];
+            let window = if is_swa { self.hp.sliding_window as u64 } else { 0 };
+
+            // Reset ring cursor before Half A Attention so Q/K/V/Gate/O (85.3 MB) stay pinned for Half B.
+            for shard in &mut self.shards {
+                shard.gpu.forget_expansions()?;
+            }
+            copy_tap_slice(&self.dflash, &mut self.shards, l, 0, n0)?;
+            run_attn_half(&mut self.shards, l, is_swa, window, pos0, 0, n0)?;
+
+            // Finish previous layer's Half B FFN all-reduce (overlapped behind Half A Attention above!).
+            if l > 0 {
+                sum_finish(&self.shards, n0, n1)?;
+                run_post_ffn_half(&mut self.shards, l - 1, n0, n1, true)?;
+            }
+
+            // Start Half A Attention async P2P copy -> run Half B Attention (100% expansion ring hits!).
+            sum_start(&self.shards, 0, n0)?;
+            copy_tap_slice(&self.dflash, &mut self.shards, l, n0, n1)?;
+            run_attn_half(&mut self.shards, l, is_swa, window, pos0 + n0, n0, n1)?;
+
+            // Finish Half A Attention -> start Half B Attention async P2P copy -> run Half A FFN.
+            sum_finish(&self.shards, 0, n0)?;
+            sum_start(&self.shards, n0, n1)?;
+            for shard in &mut self.shards {
+                shard.gpu.forget_expansions()?;
+            }
+            run_ffn_half(&mut self.shards, l, 0, n0)?;
+
+            // Finish Half B Attention -> start Half A FFN async P2P copy -> run Half B FFN (100% ring hits!).
+            sum_finish(&self.shards, n0, n1)?;
+            sum_start(&self.shards, 0, n0)?;
+            run_ffn_half(&mut self.shards, l, n0, n1)?;
+
+            // Finish Half A FFN -> start Half B FFN async P2P copy -> run Half A Post-FFN norm.
+            sum_finish(&self.shards, 0, n0)?;
+            sum_start(&self.shards, n0, n1)?;
+            run_post_ffn_half(&mut self.shards, l, 0, n0, l + 1 < self.hp.layers)?;
+        }
+
+        // Finish the last layer's Half B FFN all-reduce and post-FFN norm.
+        sum_finish(&self.shards, n0, n1)?;
+        run_post_ffn_half(&mut self.shards, self.hp.layers - 1, n0, n1, false)?;
+
+        self.run_head(n, all_logits)
+    }
+
+    fn run_head(&mut self, n: usize, all_logits: bool) -> Result<()> {
+        let w = self.hp.width as u64;
+        let half = self.settings.half_gemm;
         let (out_first, out_rows) = if all_logits { (0usize, n) } else { (n - 1, 1usize) };
         for shard in &mut self.shards {
             let x_slice = shard.work.x.at(out_first * self.hp.width);

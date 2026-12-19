@@ -4351,3 +4351,33 @@ unsafe extern "C" {
         sync: ::std::os::raw::c_int,
     ) -> ::std::os::raw::c_int;
 }
+unsafe extern "C" {
+    pub fn sd_op_muse_swiglu_half(
+        handle: *mut ::std::os::raw::c_void,
+        gate: *const f32,
+        up: *const f32,
+        rows: u64,
+        width: u64,
+        out_half: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_sum_half_start(
+        handles: *const *mut ::std::os::raw::c_void,
+        parts: *const *const f32,
+        half_self: *const *mut ::std::os::raw::c_void,
+        half_inbox: *const *mut ::std::os::raw::c_void,
+        devices: u64,
+        count: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_sum_half_finish(
+        handles: *const *mut ::std::os::raw::c_void,
+        outs: *const *mut f32,
+        half_self: *const *const ::std::os::raw::c_void,
+        half_inbox: *const *const ::std::os::raw::c_void,
+        devices: u64,
+        count: u64,
+    ) -> ::std::os::raw::c_int;
+}

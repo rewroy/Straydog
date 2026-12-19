@@ -208,7 +208,13 @@ __global__ void __launch_bounds__(256) gemv_q8_global_tiled(
                 float r[V];
                 GemvQ8<kind>::template dots<V, pad>(data_tile, lu, tile_in, r);
                 #pragma unroll
-                for (int v = 0; v < V; ++v) sum[v] += r[v];
+                for (int v = 0; v < V; ++v) {
+#if defined(__HIPCC__)
+                    sum[v] += r[v];
+#else
+                    sum[v] = __fadd_rn(sum[v], r[v]);
+#endif
+                }
             }
         }
         __syncthreads();
@@ -337,9 +343,21 @@ __global__ void __launch_bounds__(256) gemv_q8_global_tiled_wide(
                 GemvQ8<kind>::template dots<8, pad>(data_tile, lu, tile_lo, r0);
                 GemvQ8<kind>::template dots<8, pad>(data_tile, lu, tile_hi, r1);
                 #pragma unroll
-                for (int v = 0; v < 8; ++v) sum[v] += r0[v];
+                for (int v = 0; v < 8; ++v) {
+#if defined(__HIPCC__)
+                    sum[v] += r0[v];
+#else
+                    sum[v] = __fadd_rn(sum[v], r0[v]);
+#endif
+                }
                 #pragma unroll
-                for (int v = 0; v < 8; ++v) sum[8 + v] += r1[v];
+                for (int v = 0; v < 8; ++v) {
+#if defined(__HIPCC__)
+                    sum[8 + v] += r1[v];
+#else
+                    sum[8 + v] = __fadd_rn(sum[8 + v], r1[v]);
+#endif
+                }
             }
         }
         __syncthreads();
@@ -383,9 +401,21 @@ __global__ void __launch_bounds__(256) gemv_q8_global_kind_wide(
             GemvQ8<kind>::template dots<8, 0>(row_base, u, in_lo, r0);
             GemvQ8<kind>::template dots<8, 0>(row_base, u, in_hi, r1);
             #pragma unroll
-            for (int v = 0; v < 8; ++v) sum[v] += r0[v];
+            for (int v = 0; v < 8; ++v) {
+#if defined(__HIPCC__)
+                sum[v] += r0[v];
+#else
+                sum[v] = __fadd_rn(sum[v], r0[v]);
+#endif
+            }
             #pragma unroll
-            for (int v = 0; v < 8; ++v) sum[8 + v] += r1[v];
+            for (int v = 0; v < 8; ++v) {
+#if defined(__HIPCC__)
+                sum[8 + v] += r1[v];
+#else
+                sum[8 + v] = __fadd_rn(sum[8 + v], r1[v]);
+#endif
+            }
         }
     }
     GemvResidual res = list.residual;

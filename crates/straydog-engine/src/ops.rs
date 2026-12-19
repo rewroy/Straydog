@@ -159,6 +159,59 @@ pub fn sum_devices_finish(devices: &[&Backend], outs: &[M], parts: &[P], inboxes
     check(unsafe { ffi::sd_op_sum_devices_finish(handles.as_ptr(), outs.as_ptr(), parts.as_ptr(), inboxes.as_ptr(), 2, count) })
 }
 
+/// Two-device async FP16 all-reduce start for Muse-Glimmer staggered half-batch prefill:
+/// casts each device's F32 `parts[i]` to FP16 in `half_self[i]` on its compute stream, then
+/// copies `half_self[1 - i]` -> `half_inbox[i]` asynchronously on the copy engine (`sum_stream`).
+pub fn muse_sum_half_start(
+    devices: &[&Backend],
+    parts: &[P],
+    half_self: &[M],
+    half_inbox: &[M],
+    count: u64,
+) -> Result<()> {
+    if devices.len() != 2 || parts.len() != 2 || half_self.len() != 2 || half_inbox.len() != 2 {
+        return Err("muse_sum_half_start takes two devices, parts, half_self, and half_inbox".into());
+    }
+    let handles: Vec<*mut c_void> = devices.iter().map(|d| d.handle()).collect();
+    let parts: Vec<*const f32> = parts.iter().map(|p| p.cast()).collect();
+    check(unsafe {
+        ffi::sd_op_muse_sum_half_start(
+            handles.as_ptr(),
+            parts.as_ptr(),
+            half_self.as_ptr(),
+            half_inbox.as_ptr(),
+            2,
+            count,
+        )
+    })
+}
+
+/// Finish [`muse_sum_half_start`]: waits for both P2P copies and sums local `half_self` + `half_inbox`
+/// in deterministic device order (`gpu0 + gpu1`) into F32 `outs[i]`.
+pub fn muse_sum_half_finish(
+    devices: &[&Backend],
+    outs: &[M],
+    half_self: &[P],
+    half_inbox: &[P],
+    count: u64,
+) -> Result<()> {
+    if devices.len() != 2 || outs.len() != 2 || half_self.len() != 2 || half_inbox.len() != 2 {
+        return Err("muse_sum_half_finish takes two devices, outs, half_self, and half_inbox".into());
+    }
+    let handles: Vec<*mut c_void> = devices.iter().map(|d| d.handle()).collect();
+    let outs: Vec<*mut f32> = outs.iter().map(|o| o.cast()).collect();
+    check(unsafe {
+        ffi::sd_op_muse_sum_half_finish(
+            handles.as_ptr(),
+            outs.as_ptr(),
+            half_self.as_ptr(),
+            half_inbox.as_ptr(),
+            2,
+            count,
+        )
+    })
+}
+
 /// Submit each device's queued work after both sides of a peer wait have been queued.
 pub fn flush_devices(devices: &[&Backend]) -> Result<()> {
     let handles: Vec<*mut c_void> = devices.iter().map(|device| device.handle()).collect();
@@ -422,34 +475,119 @@ impl Backend {
         check(unsafe { ffi::sd_graph_end(self.handle(), key, i32::from(keep)) })
     }
 
-    /// Queue the graph stored under `key` on every one of `gpus` at once (a thread for each past the
-    /// first): a launch takes host time for every op it holds, so devices that wait on each other
-    /// start together. False when one has none.
+    /// Queue the graph stored under `key` on every one of `gpus` at once using persistent worker
+    /// threads (zero per-launch OS thread spawns): a launch takes host time for every op it holds,
+    /// so devices that wait on each other start together. False when one has none.
     pub fn graph_run_all(gpus: &mut [&mut Backend], key: u64) -> Result<bool> {
-        struct Handle(*mut c_void);
-        // SAFETY: a device handle is used on one thread at a time: each launch's own thread, while
-        // the caller holds every Backend mutably.
-        unsafe impl Send for Handle {}
-        let run = |handle: Handle| -> Result<bool> {
-            // SAFETY: a live handle.
-            let state = unsafe { ffi::sd_graph_run(handle.0, key) };
+        let run = |handle: usize| -> Result<bool> {
+            // SAFETY: a live handle; caller holds every Backend mutably for the duration of this call.
+            let state = unsafe { ffi::sd_graph_run(handle as *mut c_void, key) };
             check(state.min(0))?;
             Ok(state == 0)
         };
-        let mut handles = gpus.iter().map(|gpu| Handle(gpu.handle()));
-        let Some(first) = handles.next() else { return Ok(true) };
-        std::thread::scope(|scope| {
-            let others: Vec<_> = handles.map(|handle| scope.spawn(move || run(handle))).collect();
-            let mut all = run(first);
-            for other in others {
-                let ran = other.join().map_err(|_| "a graph launch panicked".to_string())?;
-                all = match (all, ran) {
-                    (Ok(a), Ok(b)) => Ok(a && b),
-                    (Err(error), _) | (_, Err(error)) => Err(error),
-                };
+        let Some((first, rest)) = gpus.split_first() else { return Ok(true) };
+        let first_handle = first.handle() as usize;
+        if rest.is_empty() {
+            return run(first_handle);
+        }
+        use std::sync::{
+            atomic::{AtomicBool, AtomicU64, Ordering},
+            Arc, Condvar, Mutex, OnceLock,
+        };
+        struct WorkerSlot {
+            req_gen: AtomicU64,
+            done_gen: AtomicU64,
+            sleeping: AtomicBool,
+            task: Mutex<(usize, u64)>,
+            result: Mutex<Result<bool>>,
+            wake: Condvar,
+        }
+        struct GraphWorker {
+            slot: Arc<WorkerSlot>,
+            gen: u64,
+        }
+        impl GraphWorker {
+            fn spawn() -> Self {
+                let slot = Arc::new(WorkerSlot {
+                    req_gen: AtomicU64::new(0),
+                    done_gen: AtomicU64::new(0),
+                    sleeping: AtomicBool::new(false),
+                    task: Mutex::new((0, 0)),
+                    result: Mutex::new(Ok(false)),
+                    wake: Condvar::new(),
+                });
+                let worker_slot = Arc::clone(&slot);
+                let _ = std::thread::Builder::new()
+                    .name("straydog-graph-run".into())
+                    .spawn(move || {
+                        let mut seen = 0u64;
+                        loop {
+                            let mut cur = worker_slot.req_gen.load(Ordering::Acquire);
+                            if cur == seen {
+                                for _ in 0..4096 {
+                                    std::hint::spin_loop();
+                                    cur = worker_slot.req_gen.load(Ordering::Acquire);
+                                    if cur != seen {
+                                        break;
+                                    }
+                                }
+                            }
+                            if cur == seen {
+                                let mut guard = worker_slot.task.lock().unwrap_or_else(|e| e.into_inner());
+                                worker_slot.sleeping.store(true, Ordering::Release);
+                                while worker_slot.req_gen.load(Ordering::Acquire) == seen {
+                                    guard = worker_slot.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                                }
+                                worker_slot.sleeping.store(false, Ordering::Release);
+                                cur = worker_slot.req_gen.load(Ordering::Acquire);
+                            }
+                            seen = cur;
+                            let (handle, k) = *worker_slot.task.lock().unwrap_or_else(|e| e.into_inner());
+                            // SAFETY: live device handle owned exclusively by graph_run_all until done_gen is observed.
+                            let state = unsafe { ffi::sd_graph_run(handle as *mut c_void, k) };
+                            let outcome = check(state.min(0)).map(|()| state == 0);
+                            *worker_slot.result.lock().unwrap_or_else(|e| e.into_inner()) = outcome;
+                            worker_slot.done_gen.store(seen, Ordering::Release);
+                        }
+                    });
+                Self { slot, gen: 0 }
             }
-            all
-        })
+            fn dispatch(&mut self, handle: usize, key: u64) {
+                self.gen += 1;
+                {
+                    let mut guard = self.slot.task.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = (handle, key);
+                    self.slot.req_gen.store(self.gen, Ordering::Release);
+                    if self.slot.sleeping.load(Ordering::Acquire) {
+                        self.slot.wake.notify_one();
+                    }
+                }
+            }
+            fn wait(&self) -> Result<bool> {
+                while self.slot.done_gen.load(Ordering::Acquire) != self.gen {
+                    std::hint::spin_loop();
+                }
+                self.slot.result.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            }
+        }
+        static POOL: OnceLock<Mutex<Vec<GraphWorker>>> = OnceLock::new();
+        let pool_lock = POOL.get_or_init(|| Mutex::new(Vec::new()));
+        let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while pool.len() < rest.len() {
+            pool.push(GraphWorker::spawn());
+        }
+        for (worker, gpu) in pool.iter_mut().zip(rest.iter()) {
+            worker.dispatch(gpu.handle() as usize, key);
+        }
+        let mut all = run(first_handle);
+        for worker in pool.iter().take(rest.len()) {
+            let ran = worker.wait();
+            all = match (all, ran) {
+                (Ok(a), Ok(b)) => Ok(a && b),
+                (Err(error), _) | (_, Err(error)) => Err(error),
+            };
+        }
+        all
     }
 
     /// Queue the graph stored under `key`; false when there is none.
@@ -2287,6 +2425,21 @@ impl Backend {
                 width,
                 out.cast(),
             )
+        })
+    }
+
+    /// Fused SwiGLU (`silu(gate) * up`) directly rounded to packed FP16 (`out_half`), eliminating
+    /// the intermediate F32 write/read and separate `half_rows` cast before FP16 `ffn_down` GEMM.
+    pub fn muse_swiglu_half(
+        &mut self,
+        gate: P,
+        up: P,
+        rows: u64,
+        width: u64,
+        out_half: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_swiglu_half(self.handle(), gate.cast(), up.cast(), rows, width, out_half)
         })
     }
 

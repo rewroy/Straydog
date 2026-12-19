@@ -578,17 +578,22 @@ impl DFlashDrafter {
                 let c = (keep - off).min(FC_CHUNK);
                 let tap_ptr = df.tap.at((skip + off) * feat_dim as usize) as P;
                 let ctx_ptr = df.ctx.at(off * self.hp.width);
-                linear_opt(
-                    &mut shard.gpu,
-                    &df.fc,
-                    tap_ptr,
-                    feat_dim,
-                    c as u64,
-                    ctx_ptr,
-                    w,
-                    &shard.work.scratch,
-                    half,
-                )?;
+                if half && (4..=16).contains(&c) {
+                    let fc_item = [as_linear(&df.fc, tap_ptr, ctx_ptr)];
+                    shard.gpu.muse_wmma_linears(&fc_item, c as u64, feat_dim, w, &shard.work.scratch)?;
+                } else {
+                    linear_opt(
+                        &mut shard.gpu,
+                        &df.fc,
+                        tap_ptr,
+                        feat_dim,
+                        c as u64,
+                        ctx_ptr,
+                        w,
+                        &shard.work.scratch,
+                        half,
+                    )?;
+                }
             }
             shard.gpu.rms_norm(df.ctx.base(), &df.enc_norm, keep as u64, w, self.hp.rms_eps, df.ctx.base())?;
 
@@ -598,7 +603,11 @@ impl DFlashDrafter {
                     as_linear(&ly.attn_k, df.ctx.base(), df.ctx_k.base()),
                     as_linear(&ly.attn_v, df.ctx.base(), df.ctx_v.base()),
                 ];
-                shard.gpu.linears(&kv_items, keep as u64, w, kv_stride, &shard.work.scratch)?;
+                if half && (4..=16).contains(&keep) {
+                    shard.gpu.muse_wmma_linears(&kv_items, keep as u64, w, kv_stride, &shard.work.scratch)?;
+                } else {
+                    shard.gpu.linears(&kv_items, keep as u64, w, kv_stride, &shard.work.scratch)?;
+                }
                 shard.gpu.rms_norm(df.ctx_k.base(), &ly.attn_k_norm, (keep * df.kv_share) as u64, head_dim, self.hp.rms_eps, df.ctx_k.base())?;
                 // DFlash backbone uses NeoX split-half RoPE (`LLAMA_ROPE_TYPE_NEOX`).
                 shard.gpu.rope_halves(df.ctx_k.base(), keep as u64, df.kv_share as u64, head_dim, head_dim, &df.ingest_pos, &df.rope_freqs)?;
@@ -734,12 +743,23 @@ impl DFlashDrafter {
             self.hp.selector_rank,
         )?;
 
+        let logit_scale = target_hp.logit_scale;
+        let softcap = target_hp.final_logit_softcap;
         let mut pred = anchor;
         let mut drafted = Vec::with_capacity(gamma);
         for r in 0..gamma {
             let cands = &mut per_row_top[r];
             cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             cands.truncate(top_k);
+            // Match the target model's output_multiplier + tanh softcap before bilinear candidate
+            // selection (monotone transform preserves the top-K order with zero extra GPU work).
+            for (logit, _) in cands.iter_mut() {
+                let mut v = *logit * logit_scale;
+                if softcap > 0.0 {
+                    v = softcap * (v / softcap).tanh();
+                }
+                *logit = v;
+            }
             let h_row = &h_proj[r * self.hp.selector_rank..(r + 1) * self.hp.selector_rank];
             let scored = selector.score_candidates(pred, h_row, cands);
             if let Some(&(_, tok)) = scored.first() {
@@ -1021,17 +1041,22 @@ impl DFlashDrafter {
         for (idx, (shard, df)) in shards.iter_mut().zip(&mut self.shards).enumerate() {
             let h_tail = df.h.at(self.hp.width);
             shard.gpu.rms_norm(h_tail, &df.output_norm, gamma as u64, w, self.hp.rms_eps, shard.work.head_in.base())?;
-            linear_opt(
-                &mut shard.gpu,
-                &shard.output,
-                shard.work.head_in.base(),
-                w,
-                gamma as u64,
-                shard.work.logits.base(),
-                shard.output.rows,
-                &shard.work.scratch,
-                half,
-            )?;
+            if half && (4..=16).contains(&gamma) {
+                let lm_item = [as_linear(&shard.output, shard.work.head_in.base(), shard.work.logits.base())];
+                shard.gpu.muse_wmma_linears(&lm_item, gamma as u64, w, shard.output.rows, &shard.work.scratch)?;
+            } else {
+                linear_opt(
+                    &mut shard.gpu,
+                    &shard.output,
+                    shard.work.head_in.base(),
+                    w,
+                    gamma as u64,
+                    shard.work.logits.base(),
+                    shard.output.rows,
+                    &shard.work.scratch,
+                    half,
+                )?;
+            }
             shard.gpu.muse_topk_rows(
                 shard.work.logits.base(),
                 gamma as u64,
