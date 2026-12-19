@@ -3820,15 +3820,6 @@ unsafe extern "C" {
         drafter: *mut ::std::os::raw::c_void,
     ) -> ::std::os::raw::c_int;
 }
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct sd_nemo_moe_split {
-    pub ffn_first: u64,
-    pub ffn_rows: u64,
-    pub hidden_first: u64,
-    pub hidden_rows: u64,
-    pub stages: ::std::os::raw::c_int,
-}
 unsafe extern "C" {
     pub fn sd_op_nemo_hc_read(
         handle: *mut ::std::os::raw::c_void,
@@ -3936,6 +3927,15 @@ unsafe extern "C" {
         scratch_bytes: u64,
         out: *mut f32,
     ) -> ::std::os::raw::c_int;
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sd_nemo_moe_split {
+    pub ffn_first: u64,
+    pub ffn_rows: u64,
+    pub hidden_first: u64,
+    pub hidden_rows: u64,
+    pub stages: ::std::os::raw::c_int,
 }
 unsafe extern "C" {
     pub fn sd_op_nemo_experts_2role(
