@@ -4384,3 +4384,84 @@ unsafe extern "C" {
         count: u64,
     ) -> ::std::os::raw::c_int;
 }
+unsafe extern "C" {
+    pub fn sd_op_muse_qk_norm_rope_kv_tree(
+        handle: *mut ::std::os::raw::c_void,
+        q: *mut f32,
+        k: *const f32,
+        v: *const f32,
+        q_norm_w: *const f32,
+        k_norm_w: *const f32,
+        positions: *const i32,
+        rope_positions: *const i32,
+        rope_freqs: *const f32,
+        rows: u64,
+        q_heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        eps: f32,
+        apply_rope: ::std::os::raw::c_int,
+        k_cache: *mut ::std::os::raw::c_void,
+        v_cache: *mut ::std::os::raw::c_void,
+        cache_rows: u64,
+        is_ring: ::std::os::raw::c_int,
+        kv_q8: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_gqa_attention_tree(
+        handle: *mut ::std::os::raw::c_void,
+        q: *const f32,
+        k_cache: *const ::std::os::raw::c_void,
+        v_cache: *const ::std::os::raw::c_void,
+        cache_rows: u64,
+        positions: *const i32,
+        rope_positions: *const i32,
+        tree_ancestors: *const u8,
+        window: u64,
+        gate: *const f32,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        kv_q8: ::std::os::raw::c_int,
+        scratch: *mut f32,
+        scratch_bytes: u64,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_muse_kv_table_init(
+        handle: *mut ::std::os::raw::c_void,
+        table_buf: *mut ::std::os::raw::c_void,
+        k_caches: *const *const ::std::os::raw::c_void,
+        v_caches: *const *const ::std::os::raw::c_void,
+        cache_rows: *const u64,
+        is_ring: *const ::std::os::raw::c_int,
+        kv_q8: *const ::std::os::raw::c_int,
+        layers: u64,
+        kv_heads: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_kv_compact_batch(
+        handle: *mut ::std::os::raw::c_void,
+        table_buf: *const ::std::os::raw::c_void,
+        layers: u64,
+        kv_heads: u64,
+        pos0: u64,
+        path: *const u32,
+        keep: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_tap_compact(
+        handle: *mut ::std::os::raw::c_void,
+        tap: *mut f32,
+        max_rows: u64,
+        feat_dim: u64,
+        path: *const u32,
+        keep: u64,
+    ) -> ::std::os::raw::c_int;
+}

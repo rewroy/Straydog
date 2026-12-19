@@ -1440,6 +1440,207 @@ pub fn try_accept_top(drafts: &[u32], top: &[Vec<(f32, u32)>], vocabulary: usize
     Some((drafts.len(), bonus.draw(rng)))
 }
 
+fn valid_top_row(row: &[(f32, u32)], read: usize, vocabulary: usize) -> bool {
+    row.len() == read
+        && !row.iter().enumerate().any(|(at, &(logit, token))| {
+            !logit.is_finite() || token as usize >= vocabulary || row[..at].iter().any(|&(_, other)| token == other)
+        })
+        && !row.windows(2).any(|pair| pair[0].0 < pair[1].0 || (pair[0].0 == pair[1].0 && pair[0].1 > pair[1].1))
+}
+
+/// Exact speculative tree verification over GPU-computed raw top-K rows (greedy or `top_k > 0`,
+/// with or without `presence_penalty`). Because the draft tree is deterministic and independent of
+/// `rng`, drawing `t ~ target(cur)` at each visited node and descending to any child matching `t`
+/// preserves the target distribution identically. Only visited nodes are proven; on any proof failure
+/// `generated` and `rng` remain completely unchanged and `None` requests full-logits fallback.
+pub fn try_accept_tree_top(
+    tree_tokens: &[u32],
+    children: &[Vec<usize>],
+    top: &[Vec<(f32, u32)>],
+    vocabulary: usize,
+    sampling: &Sampling,
+    generated: &mut Generated,
+    rng: &mut Rng,
+) -> Option<(Vec<usize>, Vec<u32>, u32)> {
+    let n = tree_tokens.len();
+    if n == 0 || children.len() != n || top.len() != n {
+        return None;
+    }
+    let mut local_gen = generated.clone();
+    let mut local_rng = rng.clone();
+    let mut path = Vec::with_capacity(n);
+    let mut accepted = Vec::with_capacity(n.saturating_sub(1));
+    let mut cur = 0usize;
+    path.push(0);
+
+    if sampling.temperature == 0.0 {
+        if sampling.presence_penalty == 0.0 {
+            loop {
+                let row = &top[cur];
+                let &(logit, tok) = row.first()?;
+                if !logit.is_finite() || (tok as usize) >= vocabulary {
+                    return None;
+                }
+                if let Some(&child) = children[cur].iter().find(|&&c| tree_tokens[c] == tok) {
+                    local_gen.insert(tok);
+                    path.push(child);
+                    accepted.push(tok);
+                    cur = child;
+                } else {
+                    *generated = local_gen;
+                    return Some((path, accepted, tok));
+                }
+            }
+        } else {
+            let read = sampling.target_read_top()?.min(vocabulary);
+            if read == 0 {
+                return None;
+            }
+            loop {
+                let row = &top[cur];
+                if !valid_top_row(row, read, vocabulary) {
+                    return None;
+                }
+                let mut best: Option<(f64, u32)> = None;
+                for &(logit, token) in row {
+                    let value = penalized_logit(logit, token, sampling, &local_gen);
+                    if best.is_none_or(|(greatest, chosen)| value > greatest || (value == greatest && token < chosen)) {
+                        best = Some((value, token));
+                    }
+                }
+                let (value, tok) = best?;
+                if read < vocabulary && !(value > f64::from(row[read - 1].0) + (-sampling.presence_penalty).max(0.0)) {
+                    return None;
+                }
+                if let Some(&child) = children[cur].iter().find(|&&c| tree_tokens[c] == tok) {
+                    local_gen.insert(tok);
+                    path.push(child);
+                    accepted.push(tok);
+                    cur = child;
+                } else {
+                    *generated = local_gen;
+                    return Some((path, accepted, tok));
+                }
+            }
+        }
+    }
+
+    let read = sampling.target_read_top()?.min(vocabulary);
+    if read == 0 {
+        return None;
+    }
+    let keep = sampling.top_k.min(vocabulary);
+    if keep == 0 {
+        return None;
+    }
+    loop {
+        let row = &top[cur];
+        if !valid_top_row(row, read, vocabulary) {
+            return None;
+        }
+        let mut candidates: Vec<(f64, u32)> = row
+            .iter()
+            .map(|&(logit, token)| (penalized_logit(logit, token, sampling, &local_gen), token))
+            .collect();
+        candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
+        if sampling.presence_penalty != 0.0 && read < vocabulary {
+            let outside = f64::from(row[read - 1].0) + (-sampling.presence_penalty).max(0.0);
+            if !(candidates[keep - 1].0 > outside) {
+                return None;
+            }
+        }
+        candidates.truncate(keep);
+        let tok = cut(candidates, sampling).draw(&mut local_rng);
+        if let Some(&child) = children[cur].iter().find(|&&c| tree_tokens[c] == tok) {
+            local_gen.insert(tok);
+            path.push(child);
+            accepted.push(tok);
+            cur = child;
+        } else {
+            *generated = local_gen;
+            *rng = local_rng;
+            return Some((path, accepted, tok));
+        }
+    }
+}
+
+/// Exact speculative tree verification over GPU-computed top-K rows and partition sums `totals`
+/// (`top_k == 0`, `top_p < 1.0` or `min_p > 0.0`, no presence penalty). Proves only visited nodes
+/// along the walked path; on any proof failure `generated` and `rng` stay unchanged.
+pub fn try_accept_tree_top_p(
+    tree_tokens: &[u32],
+    children: &[Vec<usize>],
+    top: &[Vec<(f32, u32)>],
+    totals: &[f64],
+    vocabulary: usize,
+    sampling: &Sampling,
+    generated: &mut Generated,
+    rng: &mut Rng,
+) -> Option<(Vec<usize>, Vec<u32>, u32)> {
+    let n = tree_tokens.len();
+    if n == 0 || children.len() != n || top.len() != n || totals.len() != n || sampling.presence_penalty != 0.0 {
+        return None;
+    }
+    let mut local_gen = generated.clone();
+    let mut local_rng = rng.clone();
+    let mut path = Vec::with_capacity(n);
+    let mut accepted = Vec::with_capacity(n.saturating_sub(1));
+    let mut cur = 0usize;
+    path.push(0);
+    loop {
+        let dist = proven_top_p_row(&top[cur], totals[cur], vocabulary, sampling)?;
+        let tok = dist.draw(&mut local_rng);
+        if let Some(&child) = children[cur].iter().find(|&&c| tree_tokens[c] == tok) {
+            local_gen.insert(tok);
+            path.push(child);
+            accepted.push(tok);
+            cur = child;
+        } else {
+            *generated = local_gen;
+            *rng = local_rng;
+            return Some((path, accepted, tok));
+        }
+    }
+}
+
+/// Exact speculative tree verification over full target logits rows (`n * vocabulary` floats),
+/// supporting any [`Sampling`] (greedy, plain temperature, `top_k`, `top_p`, `min_p`, `presence_penalty`).
+pub fn accept_tree(
+    tree_tokens: &[u32],
+    children: &[Vec<usize>],
+    logits: &[f32],
+    vocabulary: usize,
+    sampling: &Sampling,
+    generated: &mut Generated,
+    rng: &mut Rng,
+) -> (Vec<usize>, Vec<u32>, u32) {
+    let n = tree_tokens.len();
+    let wide = sampling.plain() && vocabulary >= DENSE_WEIGHTS_MIN;
+    let mut path = Vec::with_capacity(n);
+    let mut accepted = Vec::with_capacity(n.saturating_sub(1));
+    let mut cur = 0usize;
+    path.push(0);
+    loop {
+        let row = &logits[cur * vocabulary..(cur + 1) * vocabulary];
+        let tok = if wide {
+            match Partition::of(row, sampling.temperature) {
+                Some(sums) => sums.draw(row, rng),
+                None => choose(row, sampling, generated, rng),
+            }
+        } else {
+            choose(row, sampling, generated, rng)
+        };
+        if let Some(&child) = children[cur].iter().find(|&&c| tree_tokens[c] == tok) {
+            generated.insert(tok);
+            path.push(child);
+            accepted.push(tok);
+            cur = child;
+        } else {
+            return (path, accepted, tok);
+        }
+    }
+}
+
 /// [`accept_keyed`] from proven top rows. None leaves `generated` unchanged and never calls
 /// `key`, so falling back to full logits preserves every position's random stream.
 pub fn try_accept_top_keyed(drafts: &[u32], top: &[Vec<(f32, u32)>], vocabulary: usize, sampling: &Sampling,
@@ -3390,5 +3591,100 @@ mod tests {
             assert_eq!(g1.0, g2.0, "generated mismatch seed={seed}");
             assert_eq!(r1.random().to_bits(), r2.random().to_bits(), "rng desync seed={seed}");
         }
+    }
+
+    #[test]
+    fn tree_accept_matches_sequential_greedy_and_stochastic() {
+        let vocab = 32usize;
+        // Tree: 0(anchor=1) -> {1(tok=5), 2(tok=7)}; 1 -> {3(tok=9)}; 2 -> {4(tok=11), 5(tok=13)}
+        let tokens = [1u32, 5, 7, 9, 11, 13];
+        let children = vec![vec![1, 2], vec![3], vec![4, 5], vec![], vec![], vec![]];
+        let n = tokens.len();
+        let mut flat = vec![-2.0f32; n * vocab];
+        // Node 0 favors tok 7 (child 2); Node 2 favors tok 11 (child 4); Node 4 favors tok 20 (reject -> bonus 20)
+        flat[0 * vocab + 7] = 6.0;
+        flat[0 * vocab + 5] = 4.5;
+        flat[0 * vocab + 3] = 3.0;
+        flat[1 * vocab + 9] = 5.0;
+        flat[2 * vocab + 11] = 5.5;
+        flat[2 * vocab + 13] = 4.0;
+        flat[4 * vocab + 20] = 7.0;
+        flat[4 * vocab + 21] = 4.0;
+
+        let build_top = |read_k: usize, temp: f64| -> (Vec<Vec<(f32, u32)>>, Vec<f64>) {
+            let mut top = Vec::with_capacity(n);
+            let mut totals = Vec::with_capacity(n);
+            for r in 0..n {
+                let row = &flat[r * vocab..(r + 1) * vocab];
+                let mut pairs: Vec<(f32, u32)> = row.iter().enumerate().map(|(i, &v)| (v, i as u32)).collect();
+                pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let peak = f64::from(pairs[0].0);
+                let z: f64 = if temp > 0.0 {
+                    row.iter().map(|&v| ((f64::from(v) - peak) / temp).exp()).sum()
+                } else {
+                    1.0
+                };
+                pairs.truncate(read_k.min(vocab));
+                top.push(pairs);
+                totals.push(z);
+            }
+            (top, totals)
+        };
+
+        // 1. Greedy follows non-linear branch [0, 2, 4] -> accepted [7, 11], next 20.
+        let (top1, _) = build_top(1, 0.0);
+        let mut g1 = Generated::new(vocab);
+        let mut g2 = Generated::new(vocab);
+        let mut r1 = Rng::new(7);
+        let mut r2 = Rng::new(7);
+        let fast = try_accept_tree_top(&tokens, &children, &top1, vocab, &Sampling::GREEDY, &mut g1, &mut r1).unwrap();
+        let full = accept_tree(&tokens, &children, &flat, vocab, &Sampling::GREEDY, &mut g2, &mut r2);
+        assert_eq!(fast, (vec![0, 2, 4], vec![7, 11], 20));
+        assert_eq!(fast, full);
+        assert_eq!(g1.0, g2.0);
+
+        // 2. Stochastic top_k + presence_penalty: fast top-K matches full logits identically.
+        let samp_k = Sampling { temperature: 0.9, top_k: 4, top_p: 0.95, min_p: 0.0, presence_penalty: 0.5 };
+        let read_k = samp_k.target_read_top().unwrap().min(vocab);
+        let (topk, _) = build_top(read_k, samp_k.temperature);
+        for seed in 1..=25u64 {
+            let mut g1 = Generated::new(vocab);
+            let mut g2 = Generated::new(vocab);
+            let mut r1 = Rng::new(seed);
+            let mut r2 = Rng::new(seed);
+            let fast = try_accept_tree_top(&tokens, &children, &topk, vocab, &samp_k, &mut g1, &mut r1).unwrap();
+            let full = accept_tree(&tokens, &children, &flat, vocab, &samp_k, &mut g2, &mut r2);
+            assert_eq!(fast, full, "top_k tree mismatch seed={seed}");
+            assert_eq!(g1.0, g2.0);
+            assert_eq!(r1.random().to_bits(), r2.random().to_bits());
+        }
+
+        // 3. Stochastic top_p (top_k = 0): try_accept_tree_top_p matches full logits identically.
+        let samp_p = Sampling { temperature: 0.9, top_k: 0, top_p: 0.95, min_p: 0.01, presence_penalty: 0.0 };
+        let read_p = samp_p.target_read_top_p().unwrap().min(vocab);
+        let (topp, totals) = build_top(read_p, samp_p.temperature);
+        for seed in 1..=25u64 {
+            let mut g1 = Generated::new(vocab);
+            let mut g2 = Generated::new(vocab);
+            let mut r1 = Rng::new(seed);
+            let mut r2 = Rng::new(seed);
+            let fast = try_accept_tree_top_p(&tokens, &children, &topp, &totals, vocab, &samp_p, &mut g1, &mut r1).unwrap();
+            let full = accept_tree(&tokens, &children, &flat, vocab, &samp_p, &mut g2, &mut r2);
+            assert_eq!(fast, full, "top_p tree mismatch seed={seed}");
+            assert_eq!(g1.0, g2.0);
+            assert_eq!(r1.random().to_bits(), r2.random().to_bits());
+        }
+
+        // 4. Proof failure on node 2 leaves rng and generated completely untouched.
+        let mut bad_totals = totals.clone();
+        bad_totals[2] = f64::NAN;
+        let mut g_before = Generated::new(vocab);
+        g_before.insert(1);
+        let mut g_test = g_before.clone();
+        let mut r_ref = Rng::new(99);
+        let mut r_test = r_ref.clone();
+        assert!(try_accept_tree_top_p(&tokens, &children, &topp, &bad_totals, vocab, &samp_p, &mut g_test, &mut r_test).is_none());
+        assert_eq!(g_test.0, g_before.0);
+        assert_eq!(r_test.random().to_bits(), r_ref.random().to_bits());
     }
 }

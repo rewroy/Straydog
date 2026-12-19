@@ -1859,6 +1859,57 @@ impl Backend {
         })
     }
 
+    /// Speculative-tree variant of [`muse_gqa_attention`](Self::muse_gqa_attention) (`rows <= 16`):
+    /// uses `positions` for KV cache slot addresses (`pos0 + i`), `rope_positions` (`pos0 + depth[i]`)
+    /// for logical causal/SWA bounds, and `tree_ancestors[i * 16 + d]` (depth-`d` ancestor node index)
+    /// so every ancestor enters attention at its exact logical tile & lane (100% bitwise parity with `d0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_gqa_attention_tree(
+        &mut self,
+        q: P,
+        k_cache: P,
+        v_cache: P,
+        cache_rows: u64,
+        positions: P,
+        rope_positions: P,
+        tree_ancestors: P,
+        window: u64,
+        gate: Option<P>,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        kv_q8: bool,
+        scratch: Option<&Buffer>,
+        out: M,
+    ) -> Result<()> {
+        let (sp, sb) = scratch.map_or((std::ptr::null_mut(), 0), |b| (b.pointer.cast(), b.bytes));
+        check(unsafe {
+            ffi::sd_op_muse_gqa_attention_tree(
+                self.handle(),
+                q.cast(),
+                k_cache,
+                v_cache,
+                cache_rows,
+                positions.cast(),
+                rope_positions.cast(),
+                tree_ancestors.cast(),
+                window,
+                gate.map_or(std::ptr::null(), |p| p.cast()),
+                rows,
+                heads,
+                kv_heads,
+                head_dim,
+                scale,
+                c_int::from(kv_q8),
+                sp,
+                sb,
+                out.cast(),
+            )
+        })
+    }
+
     /// Async sequential-position variant of [`muse_gqa_attention`](Self::muse_gqa_attention) for
     /// prefill (`positions[i] == pos0 + i`): avoids any host readback or stream synchronization.
     #[allow(clippy::too_many_arguments)]
@@ -2061,6 +2112,134 @@ impl Backend {
                 cache_rows,
                 c_int::from(is_ring),
                 c_int::from(kv_q8),
+            )
+        })
+    }
+
+    /// Tree-verify variant of [`muse_qk_norm_rope_kv`](Self::muse_qk_norm_rope_kv): rotates Q/K by
+    /// `rope_positions` (`pos0 + depth[row]`) while storing K/V at collision-free `positions` (`pos0 + row`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_qk_norm_rope_kv_tree(
+        &mut self,
+        q: M,
+        k: P,
+        v: P,
+        q_norm_w: &Buffer,
+        k_norm_w: &Buffer,
+        positions: P,
+        rope_positions: P,
+        rope_freqs: Option<&Buffer>,
+        rows: u64,
+        q_heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        eps: f32,
+        k_cache: M,
+        v_cache: M,
+        cache_rows: u64,
+        is_ring: bool,
+        kv_q8: bool,
+    ) -> Result<()> {
+        let (apply_rope, freqs_ptr) = match rope_freqs {
+            Some(buf) => (1, buf.pointer.cast_const().cast()),
+            None => (0, std::ptr::null()),
+        };
+        check(unsafe {
+            ffi::sd_op_muse_qk_norm_rope_kv_tree(
+                self.handle(),
+                q.cast(),
+                k.cast(),
+                v.cast(),
+                q_norm_w.pointer.cast_const().cast(),
+                k_norm_w.pointer.cast_const().cast(),
+                positions.cast(),
+                rope_positions.cast(),
+                freqs_ptr,
+                rows,
+                q_heads,
+                kv_heads,
+                head_dim,
+                eps,
+                apply_rope,
+                k_cache,
+                v_cache,
+                cache_rows,
+                c_int::from(is_ring),
+                c_int::from(kv_q8),
+            )
+        })
+    }
+
+    /// Initialize validated per-layer KV descriptor table on device for [`muse_kv_compact_batch`](Self::muse_kv_compact_batch).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_kv_table_init(
+        &mut self,
+        table_buf: &Buffer,
+        k_caches: &[P],
+        v_caches: &[P],
+        cache_rows: &[u64],
+        is_ring: &[c_int],
+        kv_q8: &[c_int],
+        kv_heads: u64,
+    ) -> Result<()> {
+        let layers = k_caches.len();
+        if v_caches.len() != layers || cache_rows.len() != layers || is_ring.len() != layers || kv_q8.len() != layers {
+            return Err("muse_kv_table_init: layer metadata length mismatch".into());
+        }
+        check(unsafe {
+            ffi::sd_muse_kv_table_init(
+                self.handle(),
+                table_buf.pointer,
+                k_caches.as_ptr(),
+                v_caches.as_ptr(),
+                cache_rows.as_ptr(),
+                is_ring.as_ptr(),
+                kv_q8.as_ptr(),
+                layers as u64,
+                kv_heads,
+            )
+        })
+    }
+
+    /// Compact winning tree path `path[0..keep]` (`0 == path[0] < path[1] < ... < 16`) across all
+    /// layers' FP16 SWA rings and Q8_0 Full KV caches in a single GPU launch.
+    pub fn muse_kv_compact_batch(
+        &mut self,
+        table_buf: &Buffer,
+        layers: u64,
+        kv_heads: u64,
+        pos0: u64,
+        path: &[u32],
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_kv_compact_batch(
+                self.handle(),
+                table_buf.pointer.cast_const(),
+                layers,
+                kv_heads,
+                pos0,
+                path.as_ptr(),
+                path.len() as u64,
+            )
+        })
+    }
+
+    /// Compact winning tree path `path[0..keep]` inside DFlash2 target-layer tap buffer in-place.
+    pub fn muse_tap_compact(
+        &mut self,
+        tap: M,
+        max_rows: u64,
+        feat_dim: u64,
+        path: &[u32],
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_tap_compact(
+                self.handle(),
+                tap.cast(),
+                max_rows,
+                feat_dim,
+                path.as_ptr(),
+                path.len() as u64,
             )
         })
     }

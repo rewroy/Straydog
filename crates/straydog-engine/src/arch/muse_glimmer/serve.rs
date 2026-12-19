@@ -8,11 +8,11 @@ use serde_json::json;
 
 use super::dflash::{estimate_dflash_vram_bytes, find_dflash_gguf, find_dflash_gguf_in};
 use super::engine::{
-    estimate_vram_bytes, kv_int8_enabled, Engine, Settings as EngineSettings, Snapshot,
+    estimate_vram_bytes, kv_int8_enabled, tree_enabled, Engine, Settings as EngineSettings, Snapshot,
     DEFAULT_SCRATCH_BYTES, KV_Q8_HEAD_BYTES, MAX_VERIFY_ROWS,
 };
 use super::{Hparams, EOS, EOT, START};
-use crate::arch::served::{self, Draw, Placed, Proposal, Session, Settings, RESERVE};
+use crate::arch::served::{self, DraftTree, Draw, Placed, Proposal, Session, Settings, RESERVE};
 use crate::bundle;
 use crate::experts::{Contents, Counts};
 use crate::gpu::Backend;
@@ -162,6 +162,53 @@ impl served::Engines for Engines {
 
     fn rewind(&mut self, keep: usize) -> Result<(), String> {
         self.engine.rewind_verify(keep)
+    }
+
+    fn draft_tree(
+        &mut self,
+        anchor: u32,
+        max_nodes: usize,
+        max_depth: usize,
+        sampling: &crate::sampling::Sampling,
+    ) -> Result<Option<DraftTree>, String> {
+        if !tree_enabled() || !self.engine.has_dflash() {
+            return Ok(None);
+        }
+        static SPARSE_EXPLICIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let sparse_explicit = *SPARSE_EXPLICIT.get_or_init(|| {
+            std::env::var("STRAYDOG_MUSE_SPARSE_SPEC").ok().as_deref() == Some("1")
+        });
+        if sparse_explicit && sampling.temperature > 0.0 {
+            return Ok(None);
+        }
+        self.engine.draft_tree(anchor, max_nodes, max_depth, sampling.temperature)
+    }
+
+    fn verify_tree_into(&mut self, tree: &DraftTree, into: &mut Vec<f32>) -> Result<(), String> {
+        self.engine.forward_verify_tree_into(tree, into)
+    }
+
+    fn verify_tree_top(&mut self, tree: &DraftTree, top_k: usize) -> Result<Option<Vec<Vec<(f32, u32)>>>, String> {
+        if top_k == 0 || top_k > 64 {
+            return Ok(None);
+        }
+        self.engine.forward_verify_tree_top(tree, top_k).map(Some)
+    }
+
+    fn verify_tree_top_p(
+        &mut self,
+        tree: &DraftTree,
+        top_k: usize,
+        temperature: f64,
+    ) -> Result<Option<(Vec<Vec<(f32, u32)>>, Vec<f64>)>, String> {
+        if top_k == 0 || top_k > 64 || !(temperature.is_finite() && temperature > 0.0) {
+            return Ok(None);
+        }
+        self.engine.forward_verify_tree_top_z(tree, top_k, temperature).map(Some)
+    }
+
+    fn rewind_tree(&mut self, path: &[usize]) -> Result<(), String> {
+        self.engine.rewind_verify_tree(path)
     }
 
     fn counts(&self) -> (u64, u64, u64) {

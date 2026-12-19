@@ -14,6 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::arch::served::DraftTree;
 use crate::arch::{Tensor, Tensors};
 use crate::formats;
 use crate::gpu::{Backend, Result};
@@ -38,6 +39,13 @@ pub const KV_Q8_HEAD_BYTES: usize = 144;
 pub fn kv_int8_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("STRAYDOG_MUSE_KV_INT8").map(|v| v != "0").unwrap_or(true))
+}
+
+/// Whether DFlash2 builds a best-first speculative draft tree verified in one pass (default on;
+/// opt out with `STRAYDOG_MUSE_TREE=0`).
+pub fn tree_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("STRAYDOG_MUSE_TREE").map(|v| v != "0").unwrap_or(true))
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +138,8 @@ pub(super) struct Work {
     ffn_up: Buffer,        // [batch, ffn_share]
     ffn_hidden: Buffer,    // [batch, ffn_share]
     positions: Buffer,     // [batch] i32
+    rope_positions: Buffer, // [MAX_VERIFY_ROWS] i32 (logical pos0 + depth[i] for tree verify)
+    tree_ancestors: Buffer, // [MAX_VERIFY_ROWS * MAX_VERIFY_ROWS] u8 (depth -> ancestor node index)
     pub(super) head_in: Buffer,       // [MAX_VERIFY_ROWS, width]
     pub(super) logits: Buffer,        // [MAX_VERIFY_ROWS, vocab_rows]
     topk_scratch: Buffer,             // [MAX_VERIFY_ROWS, 1024] * 8 bytes (argmax/top-k stage1)
@@ -148,6 +158,7 @@ pub(super) struct Shard {
     rope_freqs: Buffer,  // [head_dim / 2] f32 inverse frequencies
     layers: Vec<LayerWeights>,
     kv: Vec<KvCache>,
+    kv_compact_table: Buffer,
     output_norm: Buffer,
     pub(super) output: Dense,
     ffn_stage: Option<[Buffer; 2]>,
@@ -259,12 +270,14 @@ pub struct Engine<'a, T: Tensors> {
     last_used_part: bool,
     graph_warm: bool,
     verify_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
+    verify_tree_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
     position: usize,
     history: Vec<u32>,
     /// Optional companion DFlash2 block-diffusion speculative drafter sharing these GPUs & lm_head.
     dflash: Option<DFlashDrafter>,
     last_verify_base: Option<usize>,
     last_verify_len: usize,
+    last_verify_tree: Option<Vec<u32>>,
     draft_calls: usize,
     draft_accepted: Vec<usize>,
     draft_seconds: f64,
@@ -759,12 +772,30 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 ffn_up: floats(&mut gpu, b * ffn_share)?,
                 ffn_hidden: floats(&mut gpu, b * ffn_share)?,
                 positions: floats(&mut gpu, b)?,
+                rope_positions: floats(&mut gpu, MAX_VERIFY_ROWS)?,
+                tree_ancestors: gpu.buffer((MAX_VERIFY_ROWS * MAX_VERIFY_ROWS) as u64)?,
                 head_in: floats(&mut gpu, MAX_VERIFY_ROWS * w)?,
                 logits: floats(&mut gpu, MAX_VERIFY_ROWS * vocab_rows)?,
                 topk_scratch: gpu.buffer((MAX_VERIFY_ROWS * (1024 + 64) * 8) as u64)?,
                 topk_out: gpu.buffer((MAX_VERIFY_ROWS * (64 * 2 + 1) * 4) as u64)?,
                 scratch: gpu.buffer(settings.scratch_bytes)?,
             };
+
+            let kv_compact_table = gpu.buffer((hp.layers * 32) as u64)?;
+            let k_ptrs: Vec<P> = kv.iter().map(|c| c.k.base() as P).collect();
+            let v_ptrs: Vec<P> = kv.iter().map(|c| c.v.base() as P).collect();
+            let c_rows: Vec<u64> = kv.iter().map(|c| c.rows as u64).collect();
+            let c_ring: Vec<std::ffi::c_int> = kv.iter().map(|c| std::ffi::c_int::from(c.is_ring)).collect();
+            let c_q8: Vec<std::ffi::c_int> = kv.iter().map(|c| std::ffi::c_int::from(c.kv_q8)).collect();
+            gpu.muse_kv_table_init(
+                &kv_compact_table,
+                &k_ptrs,
+                &v_ptrs,
+                &c_rows,
+                &c_ring,
+                &c_q8,
+                kv_share as u64,
+            )?;
 
             shards.push(Shard {
                 gpu,
@@ -777,6 +808,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 rope_freqs,
                 layers,
                 kv,
+                kv_compact_table,
                 output_norm,
                 output,
                 ffn_stage,
@@ -811,11 +843,13 @@ impl<'a, T: Tensors> Engine<'a, T> {
             last_used_part: false,
             graph_warm: false,
             verify_graph_warm: [false; MAX_VERIFY_ROWS + 1],
+            verify_tree_graph_warm: [false; MAX_VERIFY_ROWS + 1],
             position: 0,
             history: Vec::new(),
             dflash: None,
             last_verify_base: None,
             last_verify_len: 0,
+            last_verify_tree: None,
             draft_calls: 0,
             draft_accepted: Vec::new(),
             draft_seconds: 0.0,
@@ -1063,9 +1097,76 @@ impl<'a, T: Tensors> Engine<'a, T> {
         Ok(out)
     }
 
+    /// Propose a deterministic best-first speculative draft tree rooted at `anchor` using DFlash2's
+    /// single-pass hidden states + host bilinear `CandidateSelector` (zero extra GPU drafter passes).
+    pub fn draft_tree(
+        &mut self,
+        anchor: u32,
+        max_nodes: usize,
+        max_depth: usize,
+        temperature: f64,
+    ) -> Result<Option<DraftTree>> {
+        let Some(df) = self.dflash.as_ref() else {
+            return Ok(None);
+        };
+        let block_size = df.hp.block_size;
+        let emit_drafts = df.emit_drafts;
+        let avail = self.settings.context.saturating_sub(self.position);
+        let cap_nodes = max_nodes.min(emit_drafts + 1).min(MAX_VERIFY_ROWS).min(avail);
+        let cap_depth = max_depth.min(emit_drafts);
+        if cap_nodes < 2 || cap_depth == 0 {
+            return Ok(None);
+        }
+        let anchor_emb = self.decode_embeddings(&[anchor])?;
+        self.reset_links_if_dirty()?;
+
+        let t0 = Instant::now();
+        let half = self.settings.half_gemm;
+        let linked = self.linked;
+        let part_linked = self.part_linked;
+        let pos = self.position;
+        let used_part = self.shards.len() > 1 && part_linked && block_size <= 16;
+        let used_link = self.shards.len() > 1 && !used_part && linked && block_size <= 16;
+        let tree = {
+            let df = self.dflash.as_mut().unwrap();
+            df.flush_pending(&mut self.shards, half)?;
+            df.draft_tree(
+                &mut self.shards,
+                linked,
+                part_linked,
+                &self.hp,
+                &anchor_emb,
+                anchor,
+                block_size,
+                emit_drafts,
+                cap_nodes,
+                cap_depth,
+                pos,
+                half,
+                temperature,
+            )
+        };
+        let tree = match tree {
+            Ok(v) => v,
+            Err(e) => {
+                if used_part {
+                    self.part_dirty = true;
+                }
+                if used_link {
+                    self.link_dirty = true;
+                }
+                return Err(e);
+            }
+        };
+        self.draft_calls += 1;
+        self.draft_seconds += t0.elapsed().as_secs_f64();
+        Ok((tree.tokens.len() >= 2).then_some(tree))
+    }
+
     /// Rewind after `forward_verify`, keeping the first `keep` tokens and ingesting their target taps into DFlash2.
     pub fn rewind_verify(&mut self, keep: usize) -> Result<()> {
         let base = self.last_verify_base.take().ok_or("no Muse-Glimmer verify to rewind")?;
+        self.last_verify_tree = None;
         if keep == 0 || keep > self.last_verify_len {
             return Err(format!("Muse-Glimmer rewind keep {keep} out of 1..={}", self.last_verify_len));
         }
@@ -1081,11 +1182,58 @@ impl<'a, T: Tensors> Engine<'a, T> {
         Ok(())
     }
 
+    /// Compact KV caches and DFlash2 target taps along the winning tree node path `path`
+    /// (`0 == path[0] < path[1] < ... < last_verify_len`) and ingest their target taps into DFlash2.
+    pub fn rewind_verify_tree(&mut self, path: &[usize]) -> Result<()> {
+        let base = self.last_verify_base.take().ok_or("no Muse-Glimmer tree verify to rewind")?;
+        let tree_tokens = self.last_verify_tree.take().ok_or("no Muse-Glimmer tree tokens to rewind")?;
+        let keep = path.len();
+        if keep == 0 || keep > self.last_verify_len || path[0] != 0 {
+            return Err(format!("Muse-Glimmer invalid tree rewind path {:?}", path));
+        }
+        for w in path.windows(2) {
+            if w[1] <= w[0] || w[1] >= self.last_verify_len {
+                return Err(format!("Muse-Glimmer non-monotonic tree rewind path {:?}", path));
+            }
+        }
+        let non_contiguous = path.iter().enumerate().any(|(m, &p)| m != p);
+        if non_contiguous {
+            let path_u32: Vec<u32> = path.iter().map(|&p| p as u32).collect();
+            let layers = self.hp.layers as u64;
+            for shard in &mut self.shards {
+                shard.gpu.muse_kv_compact_batch(
+                    &shard.kv_compact_table,
+                    layers,
+                    shard.kv_share as u64,
+                    base as u64,
+                    &path_u32,
+                )?;
+            }
+            if let Some(df) = self.dflash.as_mut() {
+                df.compact_tap(&mut self.shards, path)?;
+            }
+        }
+        self.position = base + keep;
+        self.history.truncate(base);
+        for &node_idx in path {
+            self.history.push(tree_tokens[node_idx]);
+        }
+        let accepted = keep - 1;
+        if let Some(slot) = self.draft_accepted.get_mut(accepted) {
+            *slot += 1;
+        }
+        if let Some(df) = self.dflash.as_mut() {
+            df.ingest(&mut self.shards, base, keep, self.settings.half_gemm)?;
+        }
+        Ok(())
+    }
+
     pub fn reset(&mut self) {
         self.position = 0;
         self.history.clear();
         self.last_verify_base = None;
         self.last_verify_len = 0;
+        self.last_verify_tree = None;
         for shard in &mut self.shards {
             for kv in &shard.kv {
                 let _ = shard.gpu.zero(&kv.k);
@@ -1160,6 +1308,57 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.forward_rows_into(tokens, true, into)
     }
 
+    /// Speculative tree verify writing flat `[tree.tokens.len() * vocab]` logits into `into`.
+    pub fn forward_verify_tree_into(&mut self, tree: &DraftTree, into: &mut Vec<f32>) -> Result<()> {
+        let n = tree.tokens.len();
+        if n == 0 || n > MAX_VERIFY_ROWS {
+            return Err(format!("Muse-Glimmer tree verify expects 1..={MAX_VERIFY_ROWS} tokens, got {n}"));
+        }
+        let pos0 = self.position;
+        let rope_pos: Vec<i32> = tree.depths.iter().map(|&d| (pos0 + d as usize) as i32).collect();
+        let out_rows = self.forward_rows_run_tree(&tree.tokens, true, Some((&rope_pos, &tree.ancestors)))?;
+        self.read_logits_into(out_rows, into)
+    }
+
+    /// Fast speculative tree verify returning exact raw top-`top_k` `(logit, token_id)` per node.
+    pub fn forward_verify_tree_top(&mut self, tree: &DraftTree, top_k: usize) -> Result<Vec<Vec<(f32, u32)>>> {
+        let n = tree.tokens.len();
+        if n == 0 || n > MAX_VERIFY_ROWS {
+            return Err(format!("Muse-Glimmer tree verify expects 1..={MAX_VERIFY_ROWS} tokens, got {n}"));
+        }
+        if top_k == 0 || top_k > 64 {
+            return Err(format!("Muse-Glimmer verify_top expects 1..=64, got {top_k}"));
+        }
+        let pos0 = self.position;
+        let rope_pos: Vec<i32> = tree.depths.iter().map(|&d| (pos0 + d as usize) as i32).collect();
+        self.forward_rows_run_tree(&tree.tokens, true, Some((&rope_pos, &tree.ancestors)))?;
+        self.read_verify_top(n, top_k)
+    }
+
+    /// Fast speculative tree verify returning exact raw top-`top_k` `(logit, token_id)` and softmax
+    /// partition sums `Z` per node.
+    pub fn forward_verify_tree_top_z(
+        &mut self,
+        tree: &DraftTree,
+        top_k: usize,
+        temperature: f64,
+    ) -> Result<(Vec<Vec<(f32, u32)>>, Vec<f64>)> {
+        let n = tree.tokens.len();
+        if n == 0 || n > MAX_VERIFY_ROWS {
+            return Err(format!("Muse-Glimmer tree verify expects 1..={MAX_VERIFY_ROWS} tokens, got {n}"));
+        }
+        if top_k == 0 || top_k > 64 {
+            return Err(format!("Muse-Glimmer verify_top_z expects 1..=64, got {top_k}"));
+        }
+        if !(temperature.is_finite() && temperature > 0.0) {
+            return Err(format!("Muse-Glimmer verify_top_z invalid temperature {temperature}"));
+        }
+        let pos0 = self.position;
+        let rope_pos: Vec<i32> = tree.depths.iter().map(|&d| (pos0 + d as usize) as i32).collect();
+        self.forward_rows_run_tree(&tree.tokens, true, Some((&rope_pos, &tree.ancestors)))?;
+        self.read_verify_top_z(n, top_k, temperature)
+    }
+
     /// Fast speculative verify returning exact raw top-`top_k` `(logit, token_id)` per row
     /// computed on GPU (reading 48..3,072 bytes instead of 4.85 MB). Full logits remain in VRAM
     /// for [`read_last_logits`](Self::read_last_logits) if a presence-penalty proof needs fallback.
@@ -1172,9 +1371,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
             return Err(format!("Muse-Glimmer verify_top expects 1..=64, got {top_k}"));
         }
         self.forward_rows_run(tokens, true)?;
+        self.read_verify_top(n, top_k)
+    }
 
-        let vals_words = n * top_k;
-        let pack_words = vals_words * 2;
+    fn read_verify_top(&mut self, n: usize, top_k: usize) -> Result<Vec<Vec<(f32, u32)>>> {
         for shard in &mut self.shards {
             let k_shard = top_k.min(shard.vocab_rows);
             shard.gpu.muse_topk_rows(
@@ -1206,7 +1406,6 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 }
             }
         }
-        let _ = pack_words;
         self.check_links(self.last_used_part, self.last_used_link)?;
         for row in &mut rows {
             row.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -1234,9 +1433,12 @@ impl<'a, T: Tensors> Engine<'a, T> {
         if !(temperature.is_finite() && temperature > 0.0) {
             return Err(format!("Muse-Glimmer verify_top_z invalid temperature {temperature}"));
         }
-        let inv_temp = (1.0 / temperature) as f32;
         self.forward_rows_run(tokens, true)?;
+        self.read_verify_top_z(n, top_k, temperature)
+    }
 
+    fn read_verify_top_z(&mut self, n: usize, top_k: usize, temperature: f64) -> Result<(Vec<Vec<(f32, u32)>>, Vec<f64>)> {
+        let inv_temp = (1.0 / temperature) as f32;
         for shard in &mut self.shards {
             let k_shard = top_k.min(shard.vocab_rows);
             let ids_off = n * k_shard;
@@ -1320,6 +1522,15 @@ impl<'a, T: Tensors> Engine<'a, T> {
     }
 
     fn forward_rows_run(&mut self, tokens: &[u32], all_logits: bool) -> Result<usize> {
+        self.forward_rows_run_tree(tokens, all_logits, None)
+    }
+
+    fn forward_rows_run_tree(
+        &mut self,
+        tokens: &[u32],
+        all_logits: bool,
+        tree: Option<(&[i32], &[u8])>,
+    ) -> Result<usize> {
         let n = tokens.len();
         if n == 0 {
             return Err("Muse-Glimmer forward called with 0 tokens".into());
@@ -1333,6 +1544,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 self.position, self.settings.context
             ));
         }
+        let is_tree = tree.is_some();
 
         if let Some(df) = self.dflash.as_mut() {
             df.prepare_for_tap(&mut self.shards, n, self.settings.half_gemm)?;
@@ -1350,13 +1562,18 @@ impl<'a, T: Tensors> Engine<'a, T> {
         for shard in &mut self.shards {
             shard.gpu.write_buffer(&shard.work.embed_in, 0, &decoded)?;
             shard.gpu.write_buffer(&shard.work.positions, 0, &positions)?;
+            if let Some((rope_pos, ancestors)) = tree {
+                shard.gpu.write_buffer(&shard.work.rope_positions, 0, rope_pos)?;
+                shard.gpu.write_buffer(&shard.work.tree_ancestors, 0, ancestors)?;
+            }
         }
 
         // Graph capture for single-token decode (Key 1 without drafter, Key 101 shared with verify n=1
-        // when DFlash2 is attached) AND multi-row DFlash2 verify (Key 100 + n).
-        // Because positions live in device memory, ONE graph per row-count covers ALL positions 0..context!
+        // when DFlash2 is attached), linear multi-row verify (Key 100 + n), and tree verify (Key 150 + n).
+        // Because positions, rope_positions, and tree_ancestors live in device memory, ONE graph per row-count covers ALL shapes!
         let can_graph_decode = n == 1
             && !all_logits
+            && !is_tree
             && self.settings.host_ffn_layers == 0
             && (self.shards.len() == 1 || self.linked || self.part_linked);
         let can_graph_verify = all_logits
@@ -1369,13 +1586,17 @@ impl<'a, T: Tensors> Engine<'a, T> {
             let use_base_key = can_graph_decode && self.dflash.is_none();
             let (key, warm) = if use_base_key {
                 (1u64, self.graph_warm)
+            } else if is_tree {
+                (150u64 + n as u64, self.verify_tree_graph_warm[n])
             } else {
                 (100u64 + n as u64, self.verify_graph_warm[n])
             };
             if !warm {
-                self.run_body(pos0, n, all_logits)?;
+                self.run_body(pos0, n, all_logits, is_tree)?;
                 if use_base_key {
                     self.graph_warm = true;
+                } else if is_tree {
+                    self.verify_tree_graph_warm[n] = true;
                 } else {
                     self.verify_graph_warm[n] = true;
                 }
@@ -1400,7 +1621,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         }
                         return Err(err);
                     }
-                    let recorded = self.run_body(pos0, n, all_logits);
+                    let recorded = self.run_body(pos0, n, all_logits, is_tree);
                     let keep = recorded.is_ok();
                     for shard in &mut self.shards {
                         shard.gpu.graph_end(key, keep)?;
@@ -1413,20 +1634,26 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 }
             }
         } else {
-            self.run_body(pos0, n, all_logits)?;
+            self.run_body(pos0, n, all_logits, is_tree)?;
         }
 
         self.position += n;
-        self.history.extend_from_slice(tokens);
-
-        if all_logits {
+        if is_tree {
             self.last_verify_base = Some(pos0);
             self.last_verify_len = n;
-        } else if let Some(df) = self.dflash.as_mut() {
-            if n >= df.hp.sliding_window {
-                df.defer_tap(pos0, n);
-            } else {
-                df.ingest(&mut self.shards, pos0, n, self.settings.half_gemm)?;
+            self.last_verify_tree = Some(tokens.to_vec());
+        } else {
+            self.history.extend_from_slice(tokens);
+            self.last_verify_tree = None;
+            if all_logits {
+                self.last_verify_base = Some(pos0);
+                self.last_verify_len = n;
+            } else if let Some(df) = self.dflash.as_mut() {
+                if n >= df.hp.sliding_window {
+                    df.defer_tap(pos0, n);
+                } else {
+                    df.ingest(&mut self.shards, pos0, n, self.settings.half_gemm)?;
+                }
             }
         }
 
@@ -1475,7 +1702,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         Ok(())
     }
 
-    fn run_body(&mut self, pos0: usize, n: usize, all_logits: bool) -> Result<()> {
+    fn run_body(&mut self, pos0: usize, n: usize, all_logits: bool, is_tree: bool) -> Result<()> {
         let w = self.hp.width as u64;
         let head_dim = self.hp.head_dim as u64;
         let attn_scale = 1.0f32 / (self.hp.head_dim as f32).sqrt();
@@ -1562,31 +1789,74 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 }
 
                 let kv = &shard.kv[l];
-                shard.gpu.muse_qk_norm_rope_kv(
-                    shard.work.q.base(),
-                    shard.work.k.base(),
-                    shard.work.v.base(),
-                    &lw.attn_q_norm,
-                    &lw.attn_k_norm,
-                    shard.work.positions.base(),
-                    is_swa.then_some(&shard.rope_freqs),
-                    n as u64,
-                    shard.q_share as u64,
-                    shard.kv_share as u64,
-                    head_dim,
-                    self.hp.rms_eps,
-                    kv.k.base(),
-                    kv.v.base(),
-                    kv.rows as u64,
-                    kv.is_ring,
-                    kv.kv_q8,
-                )?;
+                if is_tree {
+                    shard.gpu.muse_qk_norm_rope_kv_tree(
+                        shard.work.q.base(),
+                        shard.work.k.base(),
+                        shard.work.v.base(),
+                        &lw.attn_q_norm,
+                        &lw.attn_k_norm,
+                        shard.work.positions.base(),
+                        shard.work.rope_positions.base(),
+                        is_swa.then_some(&shard.rope_freqs),
+                        n as u64,
+                        shard.q_share as u64,
+                        shard.kv_share as u64,
+                        head_dim,
+                        self.hp.rms_eps,
+                        kv.k.base(),
+                        kv.v.base(),
+                        kv.rows as u64,
+                        kv.is_ring,
+                        kv.kv_q8,
+                    )?;
+                } else {
+                    shard.gpu.muse_qk_norm_rope_kv(
+                        shard.work.q.base(),
+                        shard.work.k.base(),
+                        shard.work.v.base(),
+                        &lw.attn_q_norm,
+                        &lw.attn_k_norm,
+                        shard.work.positions.base(),
+                        is_swa.then_some(&shard.rope_freqs),
+                        n as u64,
+                        shard.q_share as u64,
+                        shard.kv_share as u64,
+                        head_dim,
+                        self.hp.rms_eps,
+                        kv.k.base(),
+                        kv.v.base(),
+                        kv.rows as u64,
+                        kv.is_ring,
+                        kv.kv_q8,
+                    )?;
+                }
             }
 
             for shard in &mut self.shards {
                 let lw = &shard.layers[l];
                 let kv = &shard.kv[l];
-                if n <= MAX_VERIFY_ROWS {
+                if is_tree {
+                    shard.gpu.muse_gqa_attention_tree(
+                        shard.work.q.base(),
+                        kv.k.base(),
+                        kv.v.base(),
+                        kv.rows as u64,
+                        shard.work.positions.base(),
+                        shard.work.rope_positions.base(),
+                        shard.work.tree_ancestors.base(),
+                        window,
+                        Some(shard.work.attn_gate.base()),
+                        n as u64,
+                        shard.q_share as u64,
+                        shard.kv_share as u64,
+                        head_dim,
+                        attn_scale,
+                        kv.kv_q8,
+                        Some(&shard.work.attn_scratch),
+                        shard.work.attn_out.base(),
+                    )?;
+                } else if n <= MAX_VERIFY_ROWS {
                     shard.gpu.muse_gqa_attention(
                         shard.work.q.base(),
                         kv.k.base(),
@@ -2110,6 +2380,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.history = snap.history.clone();
         self.last_verify_base = None;
         self.last_verify_len = 0;
+        self.last_verify_tree = None;
         if let Some(df) = self.dflash.as_mut() {
             df.reset(self.position);
         }

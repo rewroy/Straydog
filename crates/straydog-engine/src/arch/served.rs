@@ -36,6 +36,19 @@ pub struct Proposal {
     pub probabilities: Vec<f32>,
 }
 
+/// A deterministic speculative draft tree rooted at `anchor` (`tokens[0]`), ordered topologically
+/// (`0 <= parents[i] < i` for `i >= 1`, `len <= 16`). Verified in one single-pass GPU forward call
+/// using `depths` for RoPE/logical causal bounds and `ancestors` (`len * 16`, row-major depth -> node index)
+/// so each branch attends in the exact logical tile & lane order of sequential decode.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DraftTree {
+    pub tokens: Vec<u32>,
+    pub parents: Vec<i32>,
+    pub depths: Vec<u32>,
+    pub ancestors: Vec<u8>,
+    pub children: Vec<Vec<usize>>,
+}
+
 /// An engine's drawn drafts as [`sampling::accept_drawn`] asks about them: their probabilities came with the proposal, and the
 /// logits row of a rejected one is read from the engine then, for that one alone.
 struct Drawn<'a, E: Engines> {
@@ -292,6 +305,39 @@ pub trait Engines {
     /// fed.
     fn rewind(&mut self, _keep: usize) -> Result<(), String> {
         Err("these engines verify no drafts".into())
+    }
+    /// Optional deterministic speculative draft tree rooted at `anchor` (up to `max_nodes` nodes,
+    /// max depth `max_depth`). Returning `Ok(None)` uses linear drafting.
+    fn draft_tree(
+        &mut self,
+        _anchor: u32,
+        _max_nodes: usize,
+        _max_depth: usize,
+        _sampling: &Sampling,
+    ) -> Result<Option<DraftTree>, String> {
+        Ok(None)
+    }
+    /// Verify a [`DraftTree`] writing flat `[tree.tokens.len() * vocab]` logits into `into`.
+    fn verify_tree_into(&mut self, _tree: &DraftTree, _into: &mut Vec<f32>) -> Result<(), String> {
+        Err("these engines verify no draft trees".into())
+    }
+    /// Optional GPU top-K fast path for [`DraftTree`] verification.
+    fn verify_tree_top(&mut self, _tree: &DraftTree, _top_k: usize) -> Result<Option<Vec<Vec<(f32, u32)>>>, String> {
+        Ok(None)
+    }
+    /// Optional GPU top-K + softmax partition sum fast path for [`DraftTree`] verification.
+    fn verify_tree_top_p(
+        &mut self,
+        _tree: &DraftTree,
+        _top_k: usize,
+        _temperature: f64,
+    ) -> Result<Option<(Vec<Vec<(f32, u32)>>, Vec<f64>)>, String> {
+        Ok(None)
+    }
+    /// Compact and rewind state after verifying a [`DraftTree`], keeping the winning node path
+    /// `path` (`path[0] == 0`, strictly increasing) as contiguous positions `[pos0..pos0 + path.len())`.
+    fn rewind_tree(&mut self, _path: &[usize]) -> Result<(), String> {
+        Err("these engines verify no draft trees".into())
     }
 }
 
@@ -745,6 +791,106 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
             match lookup.filter(|&width| width > 0) {
                 Some(width) => (proposal[..width.min(max_new - done.emitted)].to_vec(), false),
                 None => {
+                    if constraint.is_none() {
+                        let max_depth = (rows - 1).min(max_new - done.emitted);
+                        if let Some(tree) = engines.draft_tree(next, rows, max_depth, sampling)? {
+                            if tree.tokens.len() >= 2 {
+                                if tree.tokens.iter().any(|&tok| tok as usize >= vocabulary) {
+                                    return Err("Straydog engine drafted a tree token out of range".into());
+                                }
+                                let tree_drafts = tree.tokens.len() - 1;
+                                let fast_top_k = if !sampling.needs_logits() {
+                                    Some(1usize)
+                                } else {
+                                    sampling.target_read_top()
+                                };
+                                let fast_top_p_k = if fast_top_k.is_none() {
+                                    sampling.target_read_top_p()
+                                } else {
+                                    None
+                                };
+                                let (path, accepted_tokens, token) = if let Some(read_k) = fast_top_k {
+                                    if let Some(top) = engines.verify_tree_top(&tree, read_k)? {
+                                        (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + tree.tokens.len(), done.drafted + tree_drafts);
+                                        done.engine_drafted += tree_drafts;
+                                        if let Some(res) = sampling::try_accept_tree_top(&tree.tokens, &tree.children, &top, vocabulary, sampling, &mut generated, &mut rng) {
+                                            res
+                                        } else {
+                                            let rows_logits = engines.last_verify_logits()?;
+                                            if rows_logits.len() != tree.tokens.len() * vocabulary {
+                                                return Err("Straydog engines verified the wrong number of tree logits".into());
+                                            }
+                                            sampling::accept_tree(&tree.tokens, &tree.children, &rows_logits, vocabulary, sampling, &mut generated, &mut rng)
+                                        }
+                                    } else {
+                                        engines.verify_tree_into(&tree, &mut verify_buf)?;
+                                        if verify_buf.len() != tree.tokens.len() * vocabulary {
+                                            return Err("Straydog engines verified the wrong number of tree logits".into());
+                                        }
+                                        (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + tree.tokens.len(), done.drafted + tree_drafts);
+                                        done.engine_drafted += tree_drafts;
+                                        sampling::accept_tree(&tree.tokens, &tree.children, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+                                    }
+                                } else if let Some(read_k) = fast_top_p_k {
+                                    if let Some((top, totals)) = engines.verify_tree_top_p(&tree, read_k, sampling.temperature)? {
+                                        (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + tree.tokens.len(), done.drafted + tree_drafts);
+                                        done.engine_drafted += tree_drafts;
+                                        if let Some(res) = sampling::try_accept_tree_top_p(&tree.tokens, &tree.children, &top, &totals, vocabulary, sampling, &mut generated, &mut rng) {
+                                            res
+                                        } else {
+                                            let rows_logits = engines.last_verify_logits()?;
+                                            if rows_logits.len() != tree.tokens.len() * vocabulary {
+                                                return Err("Straydog engines verified the wrong number of tree logits".into());
+                                            }
+                                            sampling::accept_tree(&tree.tokens, &tree.children, &rows_logits, vocabulary, sampling, &mut generated, &mut rng)
+                                        }
+                                    } else {
+                                        engines.verify_tree_into(&tree, &mut verify_buf)?;
+                                        if verify_buf.len() != tree.tokens.len() * vocabulary {
+                                            return Err("Straydog engines verified the wrong number of tree logits".into());
+                                        }
+                                        (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + tree.tokens.len(), done.drafted + tree_drafts);
+                                        done.engine_drafted += tree_drafts;
+                                        sampling::accept_tree(&tree.tokens, &tree.children, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+                                    }
+                                } else {
+                                    engines.verify_tree_into(&tree, &mut verify_buf)?;
+                                    if verify_buf.len() != tree.tokens.len() * vocabulary {
+                                        return Err("Straydog engines verified the wrong number of tree logits".into());
+                                    }
+                                    (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + tree.tokens.len(), done.drafted + tree_drafts);
+                                    done.engine_drafted += tree_drafts;
+                                    sampling::accept_tree(&tree.tokens, &tree.children, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+                                };
+                                let (mut kept, mut stop) = (accepted_tokens.len(), false);
+                                for (index, &draft) in accepted_tokens.iter().enumerate() {
+                                    if end.contains(&draft) {
+                                        (kept, stop) = (index, true);
+                                        break;
+                                    }
+                                    emit(draft);
+                                    done.emitted += 1;
+                                    if done.emitted == max_new || cancelled() {
+                                        (kept, stop) = (index, true);
+                                        break;
+                                    }
+                                }
+                                engines.rewind_tree(&path[..1 + kept])?;
+                                done.accepted += kept;
+                                done.engine_accepted += kept;
+                                history.push(next);
+                                history.extend_from_slice(&accepted_tokens[..kept]);
+                                ngrams.extend(&accepted_tokens[..kept]);
+                                Probe::passed(&mut probe, &accepted_tokens[..kept].iter().copied().chain([token]).collect::<Vec<_>>(), &mut done);
+                                if stop {
+                                    break;
+                                }
+                                mark(engines, history, &mut mark_at, &mut done)?;
+                                next = token;
+                                continue;
+                            }
+                        }
+                    }
                     let sparse = if sampling.temperature > 0.0 && constraint.is_none() {
                         let round_seed = (sparse_seeds.random() * (1u64 << 53) as f64) as u64;
                         engines.draft_sparse(next, rows - 1, sampling, round_seed)?

@@ -1663,3 +1663,282 @@ fn muse_gqa_q8_kv_accuracy_and_tile16_parity() {
     let dec_diff = max_abs_diff(&ref_1, &fp16_prefill[..16 * heads * dim]);
     assert!(dec_diff < 8e-3, "Q8_0 KV decode diff vs FP16 too large: {dec_diff}");
 }
+
+#[test]
+fn muse_gqa_tree_attention_and_kv_compact_match_sequential() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    let heads = 16usize;
+    let kv_heads = 1usize;
+    let dim = 128usize;
+    let eps = 1e-5f32;
+    let scale = 1.0f32 / (dim as f32).sqrt();
+    let base_pos = 125usize; // 125 % 32 = 29 -> tree crosses 32-key tile boundary [96..127] -> [128..159]!
+    let window = 64usize;
+    let ring_cap = 96usize;
+    let full_cap = 200usize;
+    let n_tree = 16usize;
+
+    // Non-linear 16-node tree (3 branches at depth 1, depths up to 4):
+    // 0 -> {1, 2, 3}; 1 -> {4, 5}; 2 -> {6, 7}; 3 -> {8}; 4 -> {9, 10}; 6 -> {11}; 7 -> {12}; 9 -> {13}; 11 -> {14}; 12 -> {15}
+    let parents: [i32; 16] = [-1, 0, 0, 0, 1, 1, 2, 2, 3, 4, 4, 6, 7, 9, 11, 12];
+    let mut depths = [0usize; 16];
+    let mut ancestors = vec![0u8; n_tree * 16];
+    ancestors[0] = 0;
+    for i in 1..n_tree {
+        let p = parents[i] as usize;
+        depths[i] = depths[p] + 1;
+        for d in 0..depths[i] {
+            ancestors[i * 16 + d] = ancestors[p * 16 + d];
+        }
+        ancestors[i * 16 + depths[i]] = i as u8;
+    }
+
+    let hist_q = det_vec(4101, base_pos * heads * dim, 0.5);
+    let hist_k = det_vec(4102, base_pos * kv_heads * dim, 0.5);
+    let hist_v = det_vec(4103, base_pos * kv_heads * dim, 0.5);
+    let tree_q = det_vec(4104, n_tree * heads * dim, 0.5);
+    let tree_k = det_vec(4105, n_tree * kv_heads * dim, 0.5);
+    let tree_v = det_vec(4106, n_tree * kv_heads * dim, 0.5);
+    let tree_g = det_vec(4107, n_tree * heads * dim, 0.6);
+    let next_q = det_vec(4108, heads * dim, 0.5);
+    let next_k = det_vec(4109, kv_heads * dim, 0.5);
+    let next_v = det_vec(4110, kv_heads * dim, 0.5);
+    let next_g = det_vec(4111, heads * dim, 0.6);
+    let qw = det_vec(4112, dim, 1.0);
+    let kw = det_vec(4113, dim, 1.0);
+    let freqs: Vec<f32> = (0..dim / 2).map(|i| 1.0f32 / 10_000.0f32.powf((2 * i) as f32 / dim as f32)).collect();
+
+    let d_qw = upload_f32(&mut gpu, &qw);
+    let d_kw = upload_f32(&mut gpu, &kw);
+    let d_freqs = upload_f32(&mut gpu, &freqs);
+    let d_scratch = gpu.buffer(32 << 20).unwrap();
+
+    // Populate history into Layer 0 (FP16 SWA ring + RoPE) and Layer 1 (Q8_0 Full NoPE).
+    let d_k_swa = gpu.buffer((ring_cap * kv_heads * dim * 2) as u64).unwrap();
+    let d_v_swa = gpu.buffer((ring_cap * kv_heads * dim * 2) as u64).unwrap();
+    let d_k_full = gpu.buffer((full_cap * kv_heads * super::engine::KV_Q8_HEAD_BYTES) as u64).unwrap();
+    let d_v_full = gpu.buffer((full_cap * kv_heads * super::engine::KV_Q8_HEAD_BYTES) as u64).unwrap();
+
+    let d_hq_swa = upload_f32(&mut gpu, &hist_q);
+    let d_hq_full = upload_f32(&mut gpu, &hist_q);
+    let d_hk = upload_f32(&mut gpu, &hist_k);
+    let d_hv = upload_f32(&mut gpu, &hist_v);
+    let hist_pos: Vec<i32> = (0..base_pos as i32).collect();
+    let d_hpos = upload_i32(&mut gpu, &hist_pos);
+    for (r0, rc) in [(0usize, 80usize), (80usize, base_pos - 80)] {
+        gpu.muse_qk_norm_rope_kv(
+            d_hq_swa.at(r0 * heads * dim), d_hk.at(r0 * kv_heads * dim), d_hv.at(r0 * kv_heads * dim),
+            &d_qw, &d_kw, d_hpos.at(r0), Some(&d_freqs), rc as u64, heads as u64, kv_heads as u64, dim as u64, eps,
+            d_k_swa.base(), d_v_swa.base(), ring_cap as u64, true, false,
+        ).unwrap();
+    }
+    gpu.muse_qk_norm_rope_kv(
+        d_hq_full.base(), d_hk.base(), d_hv.base(), &d_qw, &d_kw, d_hpos.base(), None,
+        base_pos as u64, heads as u64, kv_heads as u64, dim as u64, eps,
+        d_k_full.base(), d_v_full.base(), full_cap as u64, false, true,
+    ).unwrap();
+
+    // Run 16-node tree pass on both layers.
+    let slot_pos: Vec<i32> = (0..n_tree).map(|i| (base_pos + i) as i32).collect();
+    let rope_pos: Vec<i32> = (0..n_tree).map(|i| (base_pos + depths[i]) as i32).collect();
+    let d_spos = upload_i32(&mut gpu, &slot_pos);
+    let d_rpos = upload_i32(&mut gpu, &rope_pos);
+    let d_anc = gpu.buffer((n_tree * 16) as u64).unwrap();
+    gpu.write_buffer(&d_anc, 0, &ancestors).unwrap();
+    let d_tg = upload_f32(&mut gpu, &tree_g);
+
+    let d_tq_swa = upload_f32(&mut gpu, &tree_q);
+    let d_tq_full = upload_f32(&mut gpu, &tree_q);
+    let d_tk = upload_f32(&mut gpu, &tree_k);
+    let d_tv = upload_f32(&mut gpu, &tree_v);
+    let d_out_swa = gpu.buffer((n_tree * heads * dim * 4) as u64).unwrap();
+    let d_out_full = gpu.buffer((n_tree * heads * dim * 4) as u64).unwrap();
+
+    gpu.muse_qk_norm_rope_kv_tree(
+        d_tq_swa.base(), d_tk.base(), d_tv.base(), &d_qw, &d_kw, d_spos.base(), d_rpos.base(), Some(&d_freqs),
+        n_tree as u64, heads as u64, kv_heads as u64, dim as u64, eps,
+        d_k_swa.base(), d_v_swa.base(), ring_cap as u64, true, false,
+    ).unwrap();
+    gpu.muse_gqa_attention_tree(
+        d_tq_swa.base(), d_k_swa.base(), d_v_swa.base(), ring_cap as u64,
+        d_spos.base(), d_rpos.base(), d_anc.base(), window as u64, Some(d_tg.base()),
+        n_tree as u64, heads as u64, kv_heads as u64, dim as u64, scale, false, Some(&d_scratch), d_out_swa.base(),
+    ).unwrap();
+
+    gpu.muse_qk_norm_rope_kv_tree(
+        d_tq_full.base(), d_tk.base(), d_tv.base(), &d_qw, &d_kw, d_spos.base(), d_rpos.base(), None,
+        n_tree as u64, heads as u64, kv_heads as u64, dim as u64, eps,
+        d_k_full.base(), d_v_full.base(), full_cap as u64, false, true,
+    ).unwrap();
+    gpu.muse_gqa_attention_tree(
+        d_tq_full.base(), d_k_full.base(), d_v_full.base(), full_cap as u64,
+        d_spos.base(), d_rpos.base(), d_anc.base(), 0, Some(d_tg.base()),
+        n_tree as u64, heads as u64, kv_heads as u64, dim as u64, scale, true, Some(&d_scratch), d_out_full.base(),
+    ).unwrap();
+
+    let got_swa = read_f32(&mut gpu, &d_out_swa, n_tree * heads * dim);
+    let got_full = read_f32(&mut gpu, &d_out_full, n_tree * heads * dim);
+
+    // Compare multiple non-linear branches against fresh sequential single-token reference!
+    let win_path: [usize; 5] = [0, 2, 7, 12, 15];
+    let mut ref_next_swa = Vec::new();
+    let mut ref_next_full = Vec::new();
+    for branch in [
+        vec![0usize, 1, 4, 9, 13],
+        win_path.to_vec(),
+        vec![0usize, 2, 6, 11, 14],
+        vec![0usize, 3, 8],
+    ] {
+        let rk_swa = gpu.buffer((ring_cap * kv_heads * dim * 2) as u64).unwrap();
+        let rv_swa = gpu.buffer((ring_cap * kv_heads * dim * 2) as u64).unwrap();
+        let rk_full = gpu.buffer((full_cap * kv_heads * super::engine::KV_Q8_HEAD_BYTES) as u64).unwrap();
+        let rv_full = gpu.buffer((full_cap * kv_heads * super::engine::KV_Q8_HEAD_BYTES) as u64).unwrap();
+        let rhq_swa = upload_f32(&mut gpu, &hist_q);
+        let rhq_full = upload_f32(&mut gpu, &hist_q);
+        for (r0, rc) in [(0usize, 80usize), (80usize, base_pos - 80)] {
+            gpu.muse_qk_norm_rope_kv(
+                rhq_swa.at(r0 * heads * dim), d_hk.at(r0 * kv_heads * dim), d_hv.at(r0 * kv_heads * dim),
+                &d_qw, &d_kw, d_hpos.at(r0), Some(&d_freqs), rc as u64, heads as u64, kv_heads as u64, dim as u64, eps,
+                rk_swa.base(), rv_swa.base(), ring_cap as u64, true, false,
+            ).unwrap();
+        }
+        gpu.muse_qk_norm_rope_kv(
+            rhq_full.base(), d_hk.base(), d_hv.base(), &d_qw, &d_kw, d_hpos.base(), None,
+            base_pos as u64, heads as u64, kv_heads as u64, dim as u64, eps,
+            rk_full.base(), rv_full.base(), full_cap as u64, false, true,
+        ).unwrap();
+
+        let d_o1 = gpu.buffer((heads * dim * 4) as u64).unwrap();
+        for (step, &node) in branch.iter().enumerate() {
+            let pos = (base_pos + step) as i32;
+            let dp = upload_i32(&mut gpu, &[pos]);
+            let dq_s = upload_f32(&mut gpu, &tree_q[node * heads * dim..(node + 1) * heads * dim]);
+            let dq_f = upload_f32(&mut gpu, &tree_q[node * heads * dim..(node + 1) * heads * dim]);
+            let dk_1 = upload_f32(&mut gpu, &tree_k[node * kv_heads * dim..(node + 1) * kv_heads * dim]);
+            let dv_1 = upload_f32(&mut gpu, &tree_v[node * kv_heads * dim..(node + 1) * kv_heads * dim]);
+            let dg_1 = upload_f32(&mut gpu, &tree_g[node * heads * dim..(node + 1) * heads * dim]);
+            gpu.muse_qk_norm_rope_kv(
+                dq_s.base(), dk_1.base(), dv_1.base(), &d_qw, &d_kw, dp.base(), Some(&d_freqs),
+                1, heads as u64, kv_heads as u64, dim as u64, eps, rk_swa.base(), rv_swa.base(), ring_cap as u64, true, false,
+            ).unwrap();
+            gpu.muse_gqa_attention(
+                dq_s.base(), rk_swa.base(), rv_swa.base(), ring_cap as u64,
+                dp.base(), window as u64, Some(dg_1.base()), 1, heads as u64, kv_heads as u64, dim as u64, scale, false,
+                Some(&d_scratch), d_o1.base(),
+            ).unwrap();
+            let ref_s = read_f32(&mut gpu, &d_o1, heads * dim);
+            assert_eq!(
+                &got_swa[node * heads * dim..(node + 1) * heads * dim],
+                &ref_s[..],
+                "SWA tree node {node} (depth {step}) differed bitwise from sequential d0"
+            );
+
+            gpu.muse_qk_norm_rope_kv(
+                dq_f.base(), dk_1.base(), dv_1.base(), &d_qw, &d_kw, dp.base(), None,
+                1, heads as u64, kv_heads as u64, dim as u64, eps, rk_full.base(), rv_full.base(), full_cap as u64, false, true,
+            ).unwrap();
+            gpu.muse_gqa_attention(
+                dq_f.base(), rk_full.base(), rv_full.base(), full_cap as u64,
+                dp.base(), 0, Some(dg_1.base()), 1, heads as u64, kv_heads as u64, dim as u64, scale, true,
+                Some(&d_scratch), d_o1.base(),
+            ).unwrap();
+            let ref_f = read_f32(&mut gpu, &d_o1, heads * dim);
+            assert_eq!(
+                &got_full[node * heads * dim..(node + 1) * heads * dim],
+                &ref_f[..],
+                "Q8_0 Full tree node {node} (depth {step}) differed bitwise from sequential d0"
+            );
+        }
+
+        if branch == win_path {
+            let dp = upload_i32(&mut gpu, &[(base_pos + win_path.len()) as i32]);
+            let dq_s = upload_f32(&mut gpu, &next_q);
+            let dq_f = upload_f32(&mut gpu, &next_q);
+            let dk_n = upload_f32(&mut gpu, &next_k);
+            let dv_n = upload_f32(&mut gpu, &next_v);
+            let dg_n = upload_f32(&mut gpu, &next_g);
+            gpu.muse_qk_norm_rope_kv(
+                dq_s.base(), dk_n.base(), dv_n.base(), &d_qw, &d_kw, dp.base(), Some(&d_freqs),
+                1, heads as u64, kv_heads as u64, dim as u64, eps, rk_swa.base(), rv_swa.base(), ring_cap as u64, true, false,
+            ).unwrap();
+            gpu.muse_gqa_attention(
+                dq_s.base(), rk_swa.base(), rv_swa.base(), ring_cap as u64,
+                dp.base(), window as u64, Some(dg_n.base()), 1, heads as u64, kv_heads as u64, dim as u64, scale, false,
+                Some(&d_scratch), d_o1.base(),
+            ).unwrap();
+            ref_next_swa = read_f32(&mut gpu, &d_o1, heads * dim);
+
+            gpu.muse_qk_norm_rope_kv(
+                dq_f.base(), dk_n.base(), dv_n.base(), &d_qw, &d_kw, dp.base(), None,
+                1, heads as u64, kv_heads as u64, dim as u64, eps, rk_full.base(), rv_full.base(), full_cap as u64, false, true,
+            ).unwrap();
+            gpu.muse_gqa_attention(
+                dq_f.base(), rk_full.base(), rv_full.base(), full_cap as u64,
+                dp.base(), 0, Some(dg_n.base()), 1, heads as u64, kv_heads as u64, dim as u64, scale, true,
+                Some(&d_scratch), d_o1.base(),
+            ).unwrap();
+            ref_next_full = read_f32(&mut gpu, &d_o1, heads * dim);
+        }
+    }
+
+    // Compact winning non-contiguous path [0, 2, 7, 12, 15] across BOTH layers in ONE launch!
+    let table = gpu.buffer(2 * 32).unwrap();
+    let k_ptrs = [d_k_swa.base() as *const std::ffi::c_void, d_k_full.base() as *const std::ffi::c_void];
+    let v_ptrs = [d_v_swa.base() as *const std::ffi::c_void, d_v_full.base() as *const std::ffi::c_void];
+    gpu.muse_kv_table_init(
+        &table,
+        &k_ptrs,
+        &v_ptrs,
+        &[ring_cap as u64, full_cap as u64],
+        &[1, 0],
+        &[0, 1],
+        kv_heads as u64,
+    ).unwrap();
+    let path_u32: Vec<u32> = win_path.iter().map(|&p| p as u32).collect();
+    gpu.muse_kv_compact_batch(&table, 2, kv_heads as u64, base_pos as u64, &path_u32).unwrap();
+
+    // Next token at base_pos + 5 MUST match sequential decode 100% bitwise identically!
+    let dp = upload_i32(&mut gpu, &[(base_pos + win_path.len()) as i32]);
+    let dq_s = upload_f32(&mut gpu, &next_q);
+    let dq_f = upload_f32(&mut gpu, &next_q);
+    let dk_n = upload_f32(&mut gpu, &next_k);
+    let dv_n = upload_f32(&mut gpu, &next_v);
+    let dg_n = upload_f32(&mut gpu, &next_g);
+    let d_o1 = gpu.buffer((heads * dim * 4) as u64).unwrap();
+
+    gpu.muse_qk_norm_rope_kv(
+        dq_s.base(), dk_n.base(), dv_n.base(), &d_qw, &d_kw, dp.base(), Some(&d_freqs),
+        1, heads as u64, kv_heads as u64, dim as u64, eps, d_k_swa.base(), d_v_swa.base(), ring_cap as u64, true, false,
+    ).unwrap();
+    gpu.muse_gqa_attention(
+        dq_s.base(), d_k_swa.base(), d_v_swa.base(), ring_cap as u64,
+        dp.base(), window as u64, Some(dg_n.base()), 1, heads as u64, kv_heads as u64, dim as u64, scale, false,
+        Some(&d_scratch), d_o1.base(),
+    ).unwrap();
+    assert_eq!(read_f32(&mut gpu, &d_o1, heads * dim), ref_next_swa, "compacted SWA KV must match sequential bitwise");
+
+    gpu.muse_qk_norm_rope_kv(
+        dq_f.base(), dk_n.base(), dv_n.base(), &d_qw, &d_kw, dp.base(), None,
+        1, heads as u64, kv_heads as u64, dim as u64, eps, d_k_full.base(), d_v_full.base(), full_cap as u64, false, true,
+    ).unwrap();
+    gpu.muse_gqa_attention(
+        dq_f.base(), d_k_full.base(), d_v_full.base(), full_cap as u64,
+        dp.base(), 0, Some(dg_n.base()), 1, heads as u64, kv_heads as u64, dim as u64, scale, true,
+        Some(&d_scratch), d_o1.base(),
+    ).unwrap();
+    assert_eq!(read_f32(&mut gpu, &d_o1, heads * dim), ref_next_full, "compacted Q8_0 Full KV must match sequential bitwise");
+
+    // Also verify muse_tap_compact compacts non-contiguous rows bitwise!
+    let feat_dim = 512usize;
+    let tap_host = det_vec(4199, n_tree * feat_dim, 1.0);
+    let d_tap = upload_f32(&mut gpu, &tap_host);
+    gpu.muse_tap_compact(d_tap.base(), n_tree as u64, feat_dim as u64, &path_u32).unwrap();
+    let got_tap = read_f32(&mut gpu, &d_tap, win_path.len() * feat_dim);
+    for (m, &src) in win_path.iter().enumerate() {
+        assert_eq!(
+            &got_tap[m * feat_dim..(m + 1) * feat_dim],
+            &tap_host[src * feat_dim..(src + 1) * feat_dim],
+            "tap compact row {m} <- {src} mismatch"
+        );
+    }
+}

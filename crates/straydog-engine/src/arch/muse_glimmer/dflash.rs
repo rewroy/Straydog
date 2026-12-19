@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use memmap2::Mmap;
 use straydog_gguf::{ModelHeader, TensorInfo};
 
+use crate::arch::served::DraftTree;
 use crate::arch::Tensor;
 use crate::dflash2::CandidateSelector;
 use crate::gpu::{Backend, Result};
@@ -655,29 +656,33 @@ impl DFlashDrafter {
         Ok(tokens)
     }
 
-    /// Run one 5-layer DFlash2 block-diffusion pass, optionally drawing each speculative token from
-    /// the calibrated sparse candidate distribution (`sample = Some((sampling, seed))`) for exact
-    /// Leviathan speculative sampling (`min(1, p/q)` + residual).
+    /// Compact the winning tree path `path[0..keep]` (`0 == path[0] < path[1] < ... < tap_cap`)
+    /// in-place inside every shard's `df.tap` buffer before calling [`ingest`](Self::ingest).
+    pub fn compact_tap(&mut self, shards: &mut [Shard], path: &[usize]) -> Result<()> {
+        if path.len() <= 1 || path.iter().enumerate().all(|(m, &p)| m == p) {
+            return Ok(());
+        }
+        let path_u32: Vec<u32> = path.iter().map(|&p| p as u32).collect();
+        let feat_dim = (self.hp.target_layers.len() * self.hp.width) as u64;
+        for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
+            shard.gpu.muse_tap_compact(df.tap.base(), self.tap_cap as u64, feat_dim, &path_u32)?;
+        }
+        Ok(())
+    }
+
+    /// Run one 5-layer DFlash2 block-diffusion pass and read back sorted top-K logits + `h_proj`.
     #[allow(clippy::too_many_arguments)]
-    pub fn draft_with_sampling(
+    fn run_draft_readback(
         &mut self,
         shards: &mut [Shard],
         linked: bool,
         part_linked: bool,
-        target_hp: &Hparams,
         embeddings: &[f32],
-        anchor: u32,
         block_size: usize,
-        emit_drafts: usize,
+        gamma: usize,
         start_pos: usize,
         half: bool,
-        sample: Option<(&crate::sampling::Sampling, u64)>,
-    ) -> Result<(Vec<u32>, Vec<Vec<(u32, f64)>>)> {
-        let gamma = emit_drafts.min(block_size.saturating_sub(1));
-        if gamma == 0 {
-            return Ok((Vec::new(), Vec::new()));
-        }
-
+    ) -> Result<(Vec<Vec<(f32, u32)>>, Vec<f32>)> {
         let eff_end = self.ring_end.min(start_pos);
         let eff_begin = self.ring_begin.min(eff_end);
         let params_host = [start_pos as u64, eff_begin as u64, eff_end as u64];
@@ -770,27 +775,12 @@ impl DFlashDrafter {
             }
         }
 
-        let selector = CandidateSelector::with_kinds(
-            &self._mmap[self.pred_range.0..self.pred_range.1],
-            self.pred_kind,
-            &self._mmap[self.succ_range.0..self.succ_range.1],
-            self.succ_kind,
-            target_hp.vocabulary,
-            self.hp.selector_rank,
-        )?;
-
         let logit_scale = self.hp.logit_scale;
         let softcap = self.hp.final_logit_softcap;
         let apply_logit_transform = (logit_scale - 1.0).abs() > 1e-7 || softcap > 0.0;
-        let mut pred = anchor;
-        let mut drafted = Vec::with_capacity(gamma);
-        let mut sparse = Vec::with_capacity(if sample.is_some() { gamma } else { 0 });
-        let mut rng = sample.map(|(_, seed)| crate::model::Rng::new(seed));
-        for r in 0..gamma {
-            let cands = &mut per_row_top[r];
+        for cands in &mut per_row_top {
             cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             cands.truncate(top_k);
-            // Apply optional drafter-declared output scale and softcap (default: 1.0 / none).
             if apply_logit_transform {
                 for (logit, _) in cands.iter_mut() {
                     let mut v = *logit * logit_scale;
@@ -800,8 +790,52 @@ impl DFlashDrafter {
                     *logit = v;
                 }
             }
+        }
+        Ok((per_row_top, h_proj))
+    }
+
+    /// Run one 5-layer DFlash2 block-diffusion pass, optionally drawing each speculative token from
+    /// the calibrated sparse candidate distribution (`sample = Some((sampling, seed))`) for exact
+    /// Leviathan speculative sampling (`min(1, p/q)` + residual).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_with_sampling(
+        &mut self,
+        shards: &mut [Shard],
+        linked: bool,
+        part_linked: bool,
+        target_hp: &Hparams,
+        embeddings: &[f32],
+        anchor: u32,
+        block_size: usize,
+        emit_drafts: usize,
+        start_pos: usize,
+        half: bool,
+        sample: Option<(&crate::sampling::Sampling, u64)>,
+    ) -> Result<(Vec<u32>, Vec<Vec<(u32, f64)>>)> {
+        let gamma = emit_drafts.min(block_size.saturating_sub(1));
+        if gamma == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let (per_row_top, h_proj) =
+            self.run_draft_readback(shards, linked, part_linked, embeddings, block_size, gamma, start_pos, half)?;
+
+        let selector = CandidateSelector::with_kinds(
+            &self._mmap[self.pred_range.0..self.pred_range.1],
+            self.pred_kind,
+            &self._mmap[self.succ_range.0..self.succ_range.1],
+            self.succ_kind,
+            target_hp.vocabulary,
+            self.hp.selector_rank,
+        )?;
+
+        let mut pred = anchor;
+        let mut drafted = Vec::with_capacity(gamma);
+        let mut sparse = Vec::with_capacity(if sample.is_some() { gamma } else { 0 });
+        let mut rng = sample.map(|(_, seed)| crate::model::Rng::new(seed));
+        for r in 0..gamma {
             let h_row = &h_proj[r * self.hp.selector_rank..(r + 1) * self.hp.selector_rank];
-            let scored = selector.score_candidates(pred, h_row, cands);
+            let scored = selector.score_candidates(pred, h_row, &per_row_top[r]);
             if let (Some((sampling, _)), Some(rng)) = (sample, rng.as_mut()) {
                 if let Some((tok, q_pairs)) = crate::sampling::draw_sparse_proposal(&scored, sampling, rng) {
                     drafted.push(tok);
@@ -818,6 +852,156 @@ impl DFlashDrafter {
             }
         }
         Ok((drafted, sparse))
+    }
+
+    /// Run one 5-layer DFlash2 block-diffusion pass and expand a best-first probability-ranked
+    /// speculative draft tree of up to `max_nodes` nodes (`<= MAX_VERIFY_ROWS = 16`) using
+    /// `CandidateSelector` on CPU (zero extra GPU drafter passes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_tree(
+        &mut self,
+        shards: &mut [Shard],
+        linked: bool,
+        part_linked: bool,
+        target_hp: &Hparams,
+        embeddings: &[f32],
+        anchor: u32,
+        block_size: usize,
+        emit_drafts: usize,
+        max_nodes: usize,
+        max_depth: usize,
+        start_pos: usize,
+        half: bool,
+        temperature: f64,
+    ) -> Result<DraftTree> {
+        let gamma = emit_drafts.min(block_size.saturating_sub(1));
+        let cap_nodes = max_nodes.min(MAX_VERIFY_ROWS).min(gamma + 1);
+        let cap_depth = max_depth.min(gamma);
+        if gamma == 0 || cap_nodes < 2 || cap_depth == 0 {
+            let mut ancestors = vec![0u8; MAX_VERIFY_ROWS];
+            ancestors[0] = 0;
+            return Ok(DraftTree {
+                tokens: vec![anchor],
+                parents: vec![-1],
+                depths: vec![0],
+                ancestors,
+                children: vec![Vec::new()],
+            });
+        }
+
+        let (per_row_top, h_proj) =
+            self.run_draft_readback(shards, linked, part_linked, embeddings, block_size, gamma, start_pos, half)?;
+
+        let selector = CandidateSelector::with_kinds(
+            &self._mmap[self.pred_range.0..self.pred_range.1],
+            self.pred_kind,
+            &self._mmap[self.succ_range.0..self.succ_range.1],
+            self.succ_kind,
+            target_hp.vocabulary,
+            self.hp.selector_rank,
+        )?;
+
+        let tree_temp = if temperature > 0.0 {
+            temperature.clamp(0.5, 2.0) as f32
+        } else {
+            1.0f32
+        };
+        let rank = self.hp.selector_rank;
+
+        let mut tokens = Vec::with_capacity(cap_nodes);
+        let mut parents = Vec::with_capacity(cap_nodes);
+        let mut depths = Vec::with_capacity(cap_nodes);
+        let mut ancestors = vec![0u8; cap_nodes * MAX_VERIFY_ROWS];
+        let mut children: Vec<Vec<usize>> = Vec::with_capacity(cap_nodes);
+        tokens.push(anchor);
+        parents.push(-1);
+        depths.push(0);
+        ancestors[0] = 0;
+        children.push(Vec::new());
+
+        // Frontier of candidate edges `(path_prob, parent_idx, token)` ordered deterministically.
+        let mut frontier: Vec<(f32, usize, u32)> = Vec::with_capacity(cap_nodes * 6);
+        let push_children = |frontier: &mut Vec<(f32, usize, u32)>,
+                             parent_idx: usize,
+                             parent_tok: u32,
+                             parent_depth: usize,
+                             parent_prob: f32| {
+            if parent_depth >= cap_depth {
+                return;
+            }
+            let r = parent_depth;
+            let h_row = &h_proj[r * rank..(r + 1) * rank];
+            let scored = selector.score_candidates(parent_tok, h_row, &per_row_top[r]);
+            let Some(&(max_s, _)) = scored.first() else {
+                return;
+            };
+            if !max_s.is_finite() {
+                return;
+            }
+            let inv_t = 1.0f32 / tree_temp;
+            let mut weights = [0.0f32; 16];
+            let count = scored.len().min(weights.len());
+            let mut sum = 0.0f32;
+            for i in 0..count {
+                let w = ((scored[i].0 - max_s) * inv_t).exp();
+                weights[i] = w;
+                sum += w;
+            }
+            if !(sum.is_finite() && sum > 0.0) {
+                return;
+            }
+            let inv_sum = 1.0f32 / sum;
+            const MAX_BRANCH: usize = 6;
+            for i in 0..count.min(MAX_BRANCH) {
+                let prob = parent_prob * (weights[i] * inv_sum);
+                if prob > 0.0 {
+                    frontier.push((prob, parent_idx, scored[i].1));
+                }
+            }
+        };
+
+        push_children(&mut frontier, 0, anchor, 0, 1.0);
+        while tokens.len() < cap_nodes {
+            let best_pos = frontier
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    a.0.total_cmp(&b.0)
+                        .then_with(|| b.1.cmp(&a.1))
+                        .then_with(|| b.2.cmp(&a.2))
+                })
+                .map(|(i, _)| i);
+            let Some(pos) = best_pos else {
+                break;
+            };
+            let (prob, parent_idx, tok) = frontier.swap_remove(pos);
+            if children[parent_idx].iter().any(|&c| tokens[c] == tok) {
+                continue;
+            }
+            let idx = tokens.len();
+            let depth = depths[parent_idx] + 1;
+            let p_off = parent_idx * MAX_VERIFY_ROWS;
+            let c_off = idx * MAX_VERIFY_ROWS;
+            for d in 0..depth as usize {
+                ancestors[c_off + d] = ancestors[p_off + d];
+            }
+            ancestors[c_off + depth as usize] = idx as u8;
+            tokens.push(tok);
+            parents.push(parent_idx as i32);
+            depths.push(depth);
+            children.push(Vec::new());
+            children[parent_idx].push(idx);
+            push_children(&mut frontier, idx, tok, depth as usize, prob);
+        }
+        ancestors.truncate(tokens.len() * MAX_VERIFY_ROWS);
+
+        Ok(DraftTree {
+            tokens,
+            parents,
+            depths,
+            ancestors,
+            children,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
