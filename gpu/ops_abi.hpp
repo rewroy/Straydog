@@ -64,7 +64,7 @@ int sd_buffer_read(void* handle, const void* buffer, uint64_t offset, void* outp
 // An asynchronous read of up to readback_capacity bytes: the copy is queued behind the work queued so
 // far and lands in page-locked memory; finish waits for that copy alone (work queued after the start
 // keeps the device busy meanwhile) and returns the bytes. One read is outstanding at a time.
-constexpr size_t readback_capacity = size_t(1) << 20;
+constexpr size_t readback_capacity = size_t(8) << 20;
 int sd_buffer_read_start(void* handle, const void* buffer, uint64_t offset, uint64_t bytes) {
     try {
         auto& value = device(handle);
@@ -160,7 +160,8 @@ static int op_linear_checked(void* handle, const void* weights, int kind, uint64
         op_span(value, weights, size_t(first_row + rows) * row_bytes, "a weight matrix");
         op_span(value, input, size_t((steps - 1) * input_stride + cols) * 4, "a linear input");
         op_span(value, output, size_t((steps - 1) * output_stride + rows) * 4, "a linear output");
-        if (steps > uint64_t(gemv_verify_vectors)) op_span(value, scratch, size_t(scratch_bytes), "a linear scratch");
+        const uint64_t gemv_limit = (value.q8_wide && kind != 1) ? uint64_t(gemv_wide_vectors) : uint64_t(gemv_verify_vectors);
+        if (steps > gemv_limit) op_span(value, scratch, size_t(scratch_bytes), "a linear scratch");
         op_linear(value, static_cast<const uint8_t*>(weights), kind, size_t(rows), size_t(cols), size_t(first_row), input,
                   size_t(input_stride), size_t(steps), output, size_t(output_stride), scratch, size_t(scratch_bytes), precision);
         check(hipGetLastError());
@@ -322,7 +323,10 @@ int sd_op_linears(void* handle, const sd_linear* items, uint64_t count, uint64_t
             output = !output || item.output < output ? item.output : output;
             shared &= steps == 1 || (input_stride && output_stride);
         }
-        if (steps <= uint64_t(gemv_verify_vectors) && shared) {
+        bool any_f16 = false;
+        for (size_t i = 0; i < count; ++i) any_f16 |= items[i].kind == 1;
+        const uint64_t gemv_limit = (value.q8_wide && !any_f16) ? uint64_t(gemv_wide_vectors) : uint64_t(gemv_verify_vectors);
+        if (steps <= gemv_limit && shared) {
             // One launch: every item addressed from the lowest input and output.
             for (size_t i = 0; i < count; ++i) {
                 matrices[i].input_offset = size_t(items[i].input - input);
@@ -330,7 +334,7 @@ int sd_op_linears(void* handle, const sd_linear* items, uint64_t count, uint64_t
             }
             gemv(value, matrices, size_t(count), input, output, size_t(steps), size_t(input_stride), size_t(output_stride), {},
                  op_lanes);
-        } else if (steps > uint64_t(gemv_verify_vectors)) {
+        } else if (steps > gemv_limit) {
             op_span(value, scratch, size_t(scratch_bytes), "a linear scratch");
             // Several half GEMMs of one row range used to round those rows once per matrix. Round once
             // when every item reads the same rows (same pointer, width and stride); each product is then

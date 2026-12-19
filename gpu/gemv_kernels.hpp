@@ -123,6 +123,38 @@ __global__ void __launch_bounds__(256) gemv_q8_kind(FixedGemv list, const float*
                                              residual);
     if (LINKED) link_tail(tail);
 }
+
+// Quantize V shared input vectors once into L2-resident device staging (PAD = 0, zero LDS) so large cols
+// (e.g. 10240/20480/33280) and wide verify passes (V = 2..8) never overflow LDS or lose CU occupancy.
+template<int kind, int V>
+__global__ void __launch_bounds__(256) gemv_q8_quantize_global(
+    const float* input, size_t input_offset, size_t input_stride, size_t cols, uint32_t* stage) {
+    const size_t groups = cols / 32;
+    const size_t value_words = cols / 4;
+    const size_t stride = value_words + groups * (gemv_q8_needs_sum(kind) ? 2 : 1);
+    const size_t at = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (at >= size_t(V) * groups) return;
+    const size_t v = at / groups, group = at % groups;
+    uint32_t* values = stage + v * stride;
+    float* scales = reinterpret_cast<float*>(values + value_words);
+    gemv_q8_group(input + input_offset + v * input_stride + group * 32,
+                  values + group * 8,
+                  scales + group,
+                  gemv_q8_needs_sum(kind) ? scales + groups + group : nullptr);
+}
+
+template<int kind, int V>
+__global__ void __launch_bounds__(256) gemv_q8_global_kind(FixedGemv list, const uint32_t* stage, float* output) { SD_KERNEL_ACQUIRE;
+    const size_t cols = list.items[0].matrix.cols;
+    const size_t groups = cols / 32;
+    const size_t value_words = cols / 4;
+    const size_t stride = value_words + groups * (gemv_q8_needs_sum(kind) ? 2 : 1);
+    const float* xd = reinterpret_cast<const float*>(stage + value_words);
+    const GemvQ8Input in{stage, xd, gemv_q8_needs_sum(kind) ? xd + groups : nullptr, stride};
+    const size_t wave = size_t(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
+    const GemvItem& item = gemv_q8_item(list, wave);
+    gemv_q8_rows<kind, V, 0>(item.matrix, (wave - item.first_wave) * (32 / item.lanes), item.lanes, in, output, list.output_stride, list.residual);
+}
 #if defined(__HIPCC__)
 // (DeepSeek-V4.1's q_b rows: HIP only)
 // The 32-lane butterfly sums of gemv_q8_rows (total += __shfl_xor(total, offset, 32), offsets 16, 8, 4, 2, 1) of four rows' partial sums at
@@ -263,6 +295,13 @@ template<int kind> void launch_gemv_linked_kind(unsigned blocks, hipStream_t str
 }
 template<int kind, int V, bool LINKED> void launch_gemv_q8_kind(unsigned blocks, size_t lds, hipStream_t stream, const FixedGemv& list, const float* input, float* output, const LinkTail& tail) {
     gemv_q8_kind<kind, V, LINKED><<<blocks, 256, lds, stream>>>(list, input, output, tail);
+}
+template<int kind, int V> void launch_gemv_q8_global_kind(unsigned blocks, hipStream_t stream, const FixedGemv& list, const float* input, uint32_t* stage, float* output) {
+    const Matrix& first = list.items[0].matrix;
+    const size_t total = size_t(V) * (first.cols / 32);
+    const unsigned qblocks = unsigned((total + 255) / 256);
+    gemv_q8_quantize_global<kind, V><<<qblocks, 256, 0, stream>>>(input, first.input_offset, list.input_stride, first.cols, stage);
+    gemv_q8_global_kind<kind, V><<<blocks, 256, 0, stream>>>(list, stage, output);
 }
 template<int V> void launch_gemv_q8_mixed(unsigned blocks, size_t lds, hipStream_t stream, const FixedGemv& list, const float* input, float* output) {
     gemv_q8_mixed<V><<<blocks, 256, lds, stream>>>(list, input, output);

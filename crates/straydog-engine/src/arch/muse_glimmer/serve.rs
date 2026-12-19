@@ -104,12 +104,7 @@ impl served::Engines for Engines {
     }
 
     fn verify(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
-        let rows = self.engine.forward_verify(tokens)?;
-        let mut flat = Vec::with_capacity(rows.len() * self.hp.vocabulary);
-        for row in rows {
-            flat.extend_from_slice(&row);
-        }
-        Ok(flat)
+        self.engine.forward_verify_flat(tokens)
     }
 
     fn rewind(&mut self, keep: usize) -> Result<(), String> {
@@ -292,7 +287,7 @@ pub fn place(
     }
 
     let min_vram = settings.vram_bytes.iter().copied().min().unwrap_or(0);
-    let batch = pick_batch(settings, min_vram);
+    let mut batch = pick_batch(settings, min_vram);
     let parts = settings.devices.len();
     let dflash_path = if settings.drafts {
         if let Some(explicit) = settings.drafter.as_deref() {
@@ -306,11 +301,14 @@ pub fn place(
     } else {
         None
     };
-    let dflash_vram = match &dflash_path {
-        Some(p) => estimate_dflash_vram_bytes(p, parts, batch.min(1024).max(MAX_VERIFY_ROWS)).unwrap_or(0),
-        None => 0,
+    let usable_for = |b: usize| -> u64 {
+        let dflash_vram = match &dflash_path {
+            Some(p) => estimate_dflash_vram_bytes(p, parts, b.min(1024).max(MAX_VERIFY_ROWS)).unwrap_or(0),
+            None => 0,
+        };
+        min_vram.saturating_sub(RESERVE).saturating_sub(dflash_vram)
     };
-    let usable_min = min_vram.saturating_sub(RESERVE).saturating_sub(dflash_vram);
+    let mut usable_min = usable_for(batch);
 
     // 1. Check full-VRAM residency first.
     // On >= 24 GiB GPUs (e.g. 2x32 GiB), allocate 160 MiB GEMM scratch so the largest FFN matrix
@@ -339,12 +337,19 @@ pub fn place(
         {
             eng_settings.host_ffn_layers += 1;
         }
-        if eng_settings.host_ffn_layers == hp.layers
-            && estimate_vram_bytes(&hp, &files, &eng_settings, parts).0 > usable_min
-            && eng_settings.batch > 256
-        {
-            eng_settings.batch = 256;
+        // 4. If all FFN layers are host-staged and VRAM is still tight, step down the prefill batch
+        //    (updating both engine settings and outer `batch` used by Session / checkpoints / placement).
+        for smaller in [512usize, 256, 128] {
+            if eng_settings.batch <= smaller {
+                continue;
+            }
+            if estimate_vram_bytes(&hp, &files, &eng_settings, parts).0 <= usable_min {
+                break;
+            }
+            eng_settings.batch = smaller;
+            usable_min = usable_for(smaller);
         }
+        batch = eng_settings.batch;
     }
 
     let files: &'static Pinned = Box::leak(Box::new(files));

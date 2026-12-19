@@ -64,6 +64,7 @@ pub(super) struct DFlashShard {
     ctx_v: Buffer,      // [ingest_cap, kv_share * head_dim] F32
     ingest_pos: Buffer, // [ingest_cap] i32
     // Draft-block work buffers ([block_size, ...])
+    h_template: Buffer, // [block_size - 1, width] pre-filled mask_token embeddings in VRAM
     h: Buffer,          // [block_size, width]
     normed: Buffer,     // [block_size, width]
     dyn_w: Buffer,      // [block_size, conv_proj_dim]
@@ -79,9 +80,8 @@ pub(super) struct DFlashShard {
     ffn_hidden: Buffer, // [block_size, ffn_share]
     draft_pos: Buffer,  // [block_size] i32
     params: Buffer,     // [3] u64: {start_pos, ring_begin, ring_end}
-    h_proj: Buffer,     // [block_size, selector_rank]
-    topk_vals: Buffer,  // [block_size, top_k] f32
-    topk_ids: Buffer,   // [block_size, top_k] u32
+    out_pack: Buffer,   // packed [topk_vals, topk_ids, h_proj] for one parallel D2H DMA per shard
+    out_pack_host: Vec<u32>,
     topk_scratch: Buffer, // [block_size, 16, top_k] * 8 bytes
 }
 
@@ -266,6 +266,7 @@ impl DFlashDrafter {
         shards: &mut [Shard],
         tap_cap: usize,
         emit_override: Option<usize>,
+        decode_token: impl Fn(u32) -> Result<Vec<f32>>,
     ) -> Result<Self> {
         let mut file = File::open(path).map_err(|e| format!("open DFlash GGUF {}: {e}", path.display()))?;
         let header: ModelHeader = straydog_gguf::inspect(&mut file).map_err(|e| format!("inspect DFlash GGUF: {e}"))?;
@@ -311,6 +312,11 @@ impl DFlashDrafter {
             .collect();
         let freqs_bytes: &[u8] = unsafe { std::slice::from_raw_parts(freqs_host.as_ptr().cast(), freqs_host.len() * 4) };
 
+        let mask_row = decode_token(hp.mask_token_id)?;
+        let mut mask_template = Vec::with_capacity((hp.block_size - 1) * hp.width);
+        for _ in 1..hp.block_size {
+            mask_template.extend_from_slice(&mask_row);
+        }
         let ingest_cap = tap_cap.max(hp.block_size);
         let mut df_shards = Vec::with_capacity(parts);
 
@@ -404,6 +410,10 @@ impl DFlashDrafter {
             let floats = |gpu: &mut Backend, n: usize| gpu.buffer((n * 4) as u64);
             let bs = hp.block_size;
             let w = hp.width;
+            let h_template = floats(gpu, (bs - 1) * w)?;
+            gpu.write_buffer(&h_template, 0, &mask_template)?;
+            let top_k = hp.selector_top_k.max(1);
+            let pack_words = bs * (2 * top_k + hp.selector_rank);
             df_shards.push(DFlashShard {
                 q_share,
                 kv_share,
@@ -419,6 +429,7 @@ impl DFlashDrafter {
                 ctx_k: floats(gpu, ingest_cap * kv_share * hp.head_dim)?,
                 ctx_v: floats(gpu, ingest_cap * kv_share * hp.head_dim)?,
                 ingest_pos: floats(gpu, ingest_cap)?,
+                h_template,
                 h: floats(gpu, bs * w)?,
                 normed: floats(gpu, bs * w)?,
                 dyn_w: floats(gpu, bs * hp.conv_proj_dim())?,
@@ -434,10 +445,9 @@ impl DFlashDrafter {
                 ffn_hidden: floats(gpu, bs * ffn_share)?,
                 draft_pos: floats(gpu, bs)?,
                 params: gpu.buffer(24)?,
-                h_proj: floats(gpu, bs * hp.selector_rank)?,
-                topk_vals: floats(gpu, bs * hp.selector_top_k.max(1))?,
-                topk_ids: floats(gpu, bs * hp.selector_top_k.max(1))?,
-                topk_scratch: gpu.buffer((bs * 16 * hp.selector_top_k.max(1) * 8) as u64)?,
+                out_pack: gpu.buffer((pack_words * 4) as u64)?,
+                out_pack_host: vec![0u32; pack_words],
+                topk_scratch: gpu.buffer((bs * 16 * top_k * 8) as u64)?,
             });
         }
 
@@ -693,22 +703,32 @@ impl DFlashDrafter {
             self.run_draft_body(shards, linked, block_size, gamma, top_k, half)?;
         }
 
-        // Read `h_proj` [gamma, 256] (15 KB) and GPU-selected top-K (7.6 KB/shard instead of 12.1 MB!).
-        let mut h_proj = vec![0.0f32; gamma * self.hp.selector_rank];
-        shards[0].gpu.read_buffer(&self.shards[0].h_proj, 0, &mut h_proj)?;
-
+        // Read packed [topk_vals, topk_ids, h_proj(shard 0)] via one parallel page-locked DMA per shard!
+        let vals_words = gamma * top_k;
+        let ids_off = vals_words;
+        let hproj_off = vals_words * 2;
+        let hproj_words = gamma * self.hp.selector_rank;
+        for (idx, (shard, df)) in shards.iter_mut().zip(&mut self.shards).enumerate() {
+            let words = if idx == 0 { hproj_off + hproj_words } else { hproj_off };
+            shard.gpu.read_start(&df.out_pack, 0, (words * 4) as u64)?;
+        }
         let mut per_row_top: Vec<Vec<(f32, u32)>> = vec![Vec::with_capacity(top_k * shards.len()); gamma];
-        let mut vals_buf = vec![0.0f32; gamma * top_k];
-        let mut ids_buf = vec![0u32; gamma * top_k];
-        for (shard, df) in shards.iter_mut().zip(&self.shards) {
-            shard.gpu.read_buffer(&df.topk_vals, 0, &mut vals_buf)?;
-            shard.gpu.read_buffer(&df.topk_ids, 0, &mut ids_buf)?;
+        let mut h_proj = vec![0.0f32; hproj_words];
+        for (idx, (shard, df)) in shards.iter_mut().zip(&mut self.shards).enumerate() {
+            let words = if idx == 0 { hproj_off + hproj_words } else { hproj_off };
+            let pack = &mut df.out_pack_host[..words];
+            shard.gpu.read_finish(pack)?;
             for r in 0..gamma {
                 for j in 0..top_k {
-                    let id = ids_buf[r * top_k + j];
+                    let id = pack[ids_off + r * top_k + j];
                     if id != u32::MAX {
-                        per_row_top[r].push((vals_buf[r * top_k + j], id));
+                        per_row_top[r].push((f32::from_bits(pack[r * top_k + j]), id));
                     }
+                }
+            }
+            if idx == 0 {
+                for (dst, &bits) in h_proj.iter_mut().zip(&pack[hproj_off..hproj_off + hproj_words]) {
+                    *dst = f32::from_bits(bits);
                 }
             }
         }
@@ -754,7 +774,13 @@ impl DFlashDrafter {
         let head_dim = self.hp.head_dim as u64;
         let scale = 1.0f32 / (self.hp.head_dim as f32).sqrt();
         let multi = shards.len() > 1;
-        let link_cap = MAX_VERIFY_ROWS * self.hp.width;
+        let link_cap = 16 * self.hp.width;
+
+        // Fill rows 1..block_size from VRAM-resident mask_token template inside the captured graph (0.6 us on GPU).
+        let mask_bytes = ((block_size - 1) * self.hp.width * 4) as u64;
+        for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
+            shard.gpu.copy(df.h_template.base() as P, df.h.at(self.hp.width), mask_bytes)?;
+        }
 
         for l in 0..self.hp.layers {
             // Attention block
@@ -885,6 +911,7 @@ impl DFlashDrafter {
         }
 
         // Final norm on trailing `gamma` (1..=block_size - 1) rows -> shared target lm_head + selector_hidden + GPU top-K.
+        let vals_words = gamma * top_k;
         for (idx, (shard, df)) in shards.iter_mut().zip(&mut self.shards).enumerate() {
             let h_tail = df.h.at(self.hp.width);
             shard.gpu.rms_norm(h_tail, &df.output_norm, gamma as u64, w, self.hp.rms_eps, shard.work.head_in.base())?;
@@ -906,8 +933,8 @@ impl DFlashDrafter {
                 top_k as u64,
                 shard.vocab_first as u32,
                 &df.topk_scratch,
-                df.topk_vals.base(),
-                df.topk_ids.base(),
+                df.out_pack.base(),
+                df.out_pack.at(vals_words),
             )?;
             if idx == 0 {
                 linear_opt(
@@ -916,7 +943,7 @@ impl DFlashDrafter {
                     shard.work.head_in.base(),
                     w,
                     gamma as u64,
-                    df.h_proj.base(),
+                    df.out_pack.at(vals_words * 2),
                     df.selector_hidden.rows,
                     &shard.work.scratch,
                     half,

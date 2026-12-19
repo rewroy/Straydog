@@ -977,6 +977,9 @@ struct Device {
     // page-locked landing of an asynchronous read (sd_buffer_read_start) with its copy's event.
     uint64_t* slot_routes = nullptr;
     unsigned* route_counter = nullptr;   // sd_op_linear_route's (zero between launches)
+    // Pre-quantized Q8 GEMV input staging in L2-resident device memory (zero LDS overhead for wide V / large cols).
+    uint32_t* q8_stage = nullptr;
+    size_t q8_stage_bytes = 0;
     // sd_op_linear_route_published's mailbox, coherent page-locked memory: its flag, then from byte
     // 64 the routes.
     uint8_t* route_mailbox = nullptr;

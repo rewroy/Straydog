@@ -715,3 +715,45 @@ fn muse_gqa_blas_prefill_and_verify_parity_match_cpu() {
         assert_eq!(&got_v6[r * heads * dim..(r + 1) * heads * dim], &got_v1[..], "verify row {r} differed from decode n=1");
     }
 }
+
+#[test]
+fn muse_wide_q8_global_stage_matches_single_vector_bitwise() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("open GPU 0 for wide Q8 global stage test");
+    gpu.wide_q8_decode().unwrap();
+    // cols = 10240 (TP=2 ffn_down) and 20480 (1-GPU ffn_down): V = 6 and V = 8 exceed LDS on both
+    // HIP and CUDA, exercising the L2-resident 0-LDS pre-quantized Q8 path.
+    for cols in [10240usize, 20480usize] {
+        let rows = 64usize;
+        let blocks = cols / 32;
+        let row_bytes = blocks * 34; // Q8_0 (kind 8)
+        let mut q8 = vec![0u8; rows * row_bytes];
+        for r in 0..rows {
+            for b in 0..blocks {
+                let off = r * row_bytes + b * 34;
+                let d_bits = crate::formats::f32_to_f16(((r * 7 + b * 3) % 19 + 1) as f32 * 0.01);
+                q8[off..off + 2].copy_from_slice(&d_bits.to_le_bytes());
+                for i in 0..32 {
+                    q8[off + 2 + i] = (((r * 13 + b * 5 + i * 11) % 251) as i32 - 125) as i8 as u8;
+                }
+            }
+        }
+        let d_w = gpu.buffer(q8.len() as u64).unwrap();
+        gpu.write_buffer(&d_w, 0, &q8).unwrap();
+        let x = det_vec(91 + cols as u64, 8 * cols, 0.7);
+        let d_x = upload_f32(&mut gpu, &x);
+        let d_scratch = gpu.buffer(8 << 20).unwrap();
+        let d_out_v = gpu.buffer((8 * rows * 4) as u64).unwrap();
+        let d_out1 = gpu.buffer((rows * 4) as u64).unwrap();
+
+        let mut ref_rows = Vec::with_capacity(8 * rows);
+        for v in 0..8usize {
+            gpu.linear(&d_w, 8, rows as u64, cols as u64, 0, d_x.at(v * cols), cols as u64, 1, d_out1.base(), rows as u64, &d_scratch).unwrap();
+            ref_rows.extend_from_slice(&read_f32(&mut gpu, &d_out1, rows));
+        }
+        for vecs in [6usize, 8usize] {
+            gpu.linear(&d_w, 8, rows as u64, cols as u64, 0, d_x.base(), cols as u64, vecs as u64, d_out_v.base(), rows as u64, &d_scratch).unwrap();
+            let got = read_f32(&mut gpu, &d_out_v, vecs * rows);
+            assert_eq!(&got[..], &ref_rows[..vecs * rows], "cols={cols} V={vecs} differed from n=1");
+        }
+    }
+}

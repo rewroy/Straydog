@@ -1486,6 +1486,7 @@ template<int kind, int V> void launch_gemv_fixed_kind(unsigned blocks, unsigned 
 template<int kind> void launch_gemv_linked_kind(unsigned blocks, hipStream_t stream, const FixedGemv& list, const float* input, float* output, const LinkTail& tail);
 void launch_gemv_list(unsigned blocks, hipStream_t stream, const GemvItem* items, size_t count, const float* input, float* output);
 template<int kind, int V, bool LINKED> void launch_gemv_q8_kind(unsigned blocks, size_t lds, hipStream_t stream, const FixedGemv& list, const float* input, float* output, const LinkTail& tail);
+template<int kind, int V> void launch_gemv_q8_global_kind(unsigned blocks, hipStream_t stream, const FixedGemv& list, const float* input, uint32_t* stage, float* output);
 template<int V> void launch_gemv_q8_mixed(unsigned blocks, size_t lds, hipStream_t stream, const FixedGemv& list, const float* input, float* output);
 #if !defined(__HIPCC__)
 template<bool compact, int V> void launch_gemv_mixed_shared(unsigned blocks, hipStream_t stream, const FixedGemv& list, const float* input, float* output);

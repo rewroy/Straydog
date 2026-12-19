@@ -241,10 +241,10 @@ const __half* kept_expansion(Device& d, const Matrix& matrix) {
 void op_linear_half(Device& d, const Matrix& matrix, const __half* half_input, size_t steps, float* output, size_t output_stride,
                     float* scratch, size_t scratch_bytes) {
     const size_t rows = matrix.rows, cols = matrix.cols, row_bytes = matrix.row_bytes;
-    if (matrix.kind == 1) {
+    if (matrix.kind == 1 && (row_bytes & 1u) == 0 && row_bytes >= cols * 2) {
         const float alpha = 1, beta = 0;
         blas_check(hipblasGemmEx(d.blas, HIPBLAS_OP_T, HIPBLAS_OP_N, int(rows), int(steps), int(cols), &alpha,
-                                 reinterpret_cast<const __half*>(matrix.data), HIP_R_16F, int(cols),
+                                 reinterpret_cast<const __half*>(matrix.data), HIP_R_16F, int(row_bytes / 2),
                                  half_input, HIP_R_16F, int(cols), &beta, output, HIP_R_32F, int(output_stride),
                                  HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
         return;
@@ -295,7 +295,8 @@ void op_linear(Device& d, const uint8_t* weights, int kind, size_t rows, size_t 
                float* scratch, size_t scratch_bytes, int precision = -1) {
     const size_t row_bytes = matrix_row_bytes(kind, cols);
     const Matrix matrix{weights + first * row_bytes, row_bytes, rows, cols, 0, 0, 0, kind};
-    if (steps <= size_t(gemv_verify_vectors)) {
+    const size_t gemv_limit = (d.q8_wide && kind != 1) ? size_t(gemv_wide_vectors) : size_t(gemv_verify_vectors);
+    if (steps <= gemv_limit) {
         if (steps == 1) gemv(d, &matrix, 1, input, output, 1, 0, 0, {}, op_lanes);
         else gemv(d, &matrix, 1, input, output, steps, input_stride, output_stride, {}, op_lanes);   // strides in values
         return;

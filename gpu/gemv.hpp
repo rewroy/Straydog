@@ -104,6 +104,23 @@ size_t gemv_q8_input(const Device& d, const FixedGemv& list, const float* input,
     if (per_block) *per_block = diff_input;
     return bytes;
 }
+// Whether a uniform, shared-input list can stage its V quantized vectors once in d.q8_stage (L2-resident, 0 LDS).
+size_t gemv_q8_global_bytes(const Device& d, const FixedGemv& list, const float* input, size_t vectors) {
+    if (!d.q8_stage || !list.count) return 0;
+    const Matrix& first = list.items[0].matrix;
+    const bool taken = (d.q8_decode && gemv_q8_kind_taken(first.kind)) || (d.q8_wide && gemv_q8_wide_kind(first.kind));
+    if (!taken || first.cols % 256 || reinterpret_cast<uintptr_t>(input + first.input_offset) % 16 ||
+        (vectors > 1 && list.input_stride % 4))
+        return 0;
+    const size_t stride = first.cols / 4 + first.cols / 32 * (gemv_q8_needs_sum(first.kind) ? 2 : 1);
+    const size_t bytes = vectors * stride * 4;
+    if (bytes > d.q8_stage_bytes) return 0;
+    for (unsigned i = 0; i < list.count; ++i) {
+        const Matrix& m = list.items[i].matrix;
+        if (!list.items[i].lanes || m.kind != first.kind || m.cols != first.cols || m.input_offset != first.input_offset) return 0;
+    }
+    return bytes;
+}
 // The Q8 kernel for V vectors through a list's matrices of a kind it takes (with a tail: one vector
 // through one matrix); false (nothing launched) otherwise. (A list's waves: its last item's first
 // wave and waves.)
@@ -111,6 +128,24 @@ template<int V>
 bool gemv_q8_launch(Device& d, const FixedGemv& list_in, const float* input, float* output, const LinkTail* tail) {
     bool diff_input = false;
     const size_t lds = gemv_q8_input(d, list_in, input, V, tail ? nullptr : &diff_input);
+    // Prefer L2-resident pre-quantized staging (0 bytes LDS) when LDS overflows or when wide V >= 2
+    // would exceed 24 KiB LDS (cutting CU/SM occupancy and repeating input quantization across hundreds of blocks).
+    if (!tail && (lds == 0 || (V >= 2 && lds > 24576)) && gemv_q8_global_bytes(d, list_in, input, V) > 0) {
+        const GemvItem& last = list_in.items[list_in.count - 1];
+        const size_t waves = last.first_wave + gemv_waves(last.matrix, last.lanes);
+        const unsigned blocks = unsigned((waves + 7) / 8);
+        #define SD_Q8_GLOBAL(format) launch_gemv_q8_global_kind<format, V>(blocks, d.stream, list_in, input, d.q8_stage, output);
+        switch (list_in.items[0].matrix.kind) {
+            case 13: SD_Q8_GLOBAL(13) break;
+            case 12: SD_Q8_GLOBAL(12) break;
+            case 14: SD_Q8_GLOBAL(14) break;
+            case 23: SD_Q8_GLOBAL(23) break;
+            default: SD_Q8_GLOBAL(8) break;
+        }
+        #undef SD_Q8_GLOBAL
+        check(hipGetLastError());
+        return true;
+    }
     if (!lds || (tail && (V != 1 || list_in.count != 1))) return false;
     FixedGemv list = list_in;
     size_t waves = 0;
@@ -158,7 +193,7 @@ bool gemv_q8_launch(Device& d, const FixedGemv& list_in, const float* input, flo
 // Its LDS bytes for `vectors`, else 0. With `decode`, a list of Device::q8_decode's kinds alone (no BF16 rows), on such a device.
 size_t gemv_q8_mixed_input(const Device& d, const FixedGemv& list, const float* input, size_t vectors, bool decode = false) {
     if (!(decode ? d.q8_decode : d.q8_wide) || !list.count || (vectors > 1 && list.input_stride % 4)) return 0;
-    bool wide = false;
+    bool wide = false, has_bf16 = false;
     size_t words = 0;
     for (unsigned i = 0; i < list.count; ++i) {
         const Matrix& m = list.items[i].matrix;
@@ -169,9 +204,12 @@ size_t gemv_q8_mixed_input(const Device& d, const FixedGemv& list, const float* 
             if (m.cols % 256 || reinterpret_cast<uintptr_t>(input + m.input_offset) % 16) return 0;
             words = std::max(words, gemv_q8_vector_words(m.cols, m.kind));
             wide = true;
+        } else {
+            has_bf16 = true;
         }
     }
     const size_t lds = vectors * words * 4;
+    if (!has_bf16 && vectors >= 5 && lds > 32768 && d.q8_stage) return 0;
     return wide && lds <= gemv_q8_lds_limit ? lds : 0;
 }
 template<int V>

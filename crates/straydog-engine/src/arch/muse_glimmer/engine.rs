@@ -134,6 +134,7 @@ pub(super) struct Shard {
     pub(super) output: Dense,
     ffn_stage: Option<[Buffer; 2]>,
     pub(super) work: Work,
+    logits_host: Vec<f32>,
 }
 
 /// Whole-sequence state snapshot of one Muse-Glimmer [`Engine`].
@@ -248,6 +249,21 @@ pub struct Engine<'a, T: Tensors> {
 fn row_bytes(kind: u32, cols: usize) -> Result<usize> {
     formats::matrix_bytes(kind, 1, cols)
         .ok_or_else(|| format!("unsupported GGML quant kind {kind} for cols {cols}"))
+}
+
+fn decode_embeddings_from<T: Tensors>(tensors: &T, width: usize, tokens: &[u32]) -> Result<Vec<f32>> {
+    let embed = tensors.tensor("token_embd.weight")?;
+    let rb = row_bytes(embed.kind, width)?;
+    let mut out = vec![0.0f32; tokens.len() * width];
+    for (i, &tok) in tokens.iter().enumerate() {
+        let start = tok as usize * rb;
+        let row_data = embed
+            .data
+            .get(start..start + rb)
+            .ok_or_else(|| format!("token id {tok} out of vocabulary range"))?;
+        formats::decode_slice(embed.kind, row_data, &mut out[i * width..(i + 1) * width])?;
+    }
+    Ok(out)
 }
 
 fn dims_2d(tensor: &Tensor<'_>, name: &str) -> Result<(usize, usize)> {
@@ -725,12 +741,13 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 output,
                 ffn_stage,
                 work,
+                logits_host: vec![0.0f32; MAX_VERIFY_ROWS * vocab_rows],
             });
         }
         progress("weights", hp.layers as u64, hp.layers as u64);
 
         let linked = if let [first, second] = &mut shards[..] {
-            Backend::link_sums(&mut first.gpu, &mut second.gpu, (MAX_VERIFY_ROWS * hp.width) as u64).is_ok()
+            Backend::link_sums(&mut first.gpu, &mut second.gpu, (16 * hp.width) as u64).is_ok()
         } else {
             false
         };
@@ -778,7 +795,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
     /// Attach a companion DFlash2 GGUF drafter with an optional explicit draft count override.
     pub fn attach_dflash_with(&mut self, path: &Path, emit_override: Option<usize>) -> Result<(usize, usize)> {
         let tap_cap = self.settings.batch.min(1024).max(MAX_VERIFY_ROWS);
-        let drafter = DFlashDrafter::load(path, &self.hp, &mut self.shards, tap_cap, emit_override)?;
+        let tensors = self.tensors;
+        let width = self.hp.width;
+        let drafter = DFlashDrafter::load(path, &self.hp, &mut self.shards, tap_cap, emit_override, |tok| {
+            decode_embeddings_from(tensors, width, &[tok])
+        })?;
         let bs = drafter.hp.block_size;
         let emit = drafter.emit_drafts;
         self.draft_accepted = vec![0; emit + 1];
@@ -813,10 +834,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         if emit_drafts == 0 || self.position + emit_drafts + 1 > self.settings.context {
             return Ok(Vec::new());
         }
-        let mut block_ids = Vec::with_capacity(block_size);
-        block_ids.push(anchor);
-        block_ids.resize(block_size, df.hp.mask_token_id);
-        let embs = self.decode_embeddings(&block_ids)?;
+        let anchor_emb = self.decode_embeddings(&[anchor])?;
 
         let t0 = Instant::now();
         let half = self.settings.half_gemm;
@@ -824,7 +842,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let pos = self.position;
         let df = self.dflash.as_mut().unwrap();
         df.flush_pending(&mut self.shards, half)?;
-        let drafted = df.draft(&mut self.shards, linked, &self.hp, &embs, anchor, block_size, emit_drafts, pos, half)?;
+        let drafted = df.draft(&mut self.shards, linked, &self.hp, &anchor_emb, anchor, block_size, emit_drafts, pos, half)?;
         self.draft_calls += 1;
         self.draft_seconds += t0.elapsed().as_secs_f64();
         Ok(drafted)
@@ -866,36 +884,30 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
     /// Decode token embeddings (`token_embd.weight`) on host and return `[tokens.len(), width]`.
     pub fn decode_embeddings(&self, tokens: &[u32]) -> Result<Vec<f32>> {
-        let embed = self.tensors.tensor("token_embd.weight")?;
-        let w = self.hp.width;
-        let rb = row_bytes(embed.kind, w)?;
-        let mut out = vec![0.0f32; tokens.len() * w];
-        for (i, &tok) in tokens.iter().enumerate() {
-            let start = tok as usize * rb;
-            let row_data = embed
-                .data
-                .get(start..start + rb)
-                .ok_or_else(|| format!("token id {tok} out of vocabulary range"))?;
-            formats::decode_slice(embed.kind, row_data, &mut out[i * w..(i + 1) * w])?;
-        }
-        Ok(out)
+        decode_embeddings_from(self.tensors, self.hp.width, tokens)
     }
 
     /// Forward pass returning logits for the last token of `tokens`.
     pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        let all = self.forward_rows(tokens, false)?;
-        Ok(all.into_iter().next().unwrap())
+        self.forward_rows_flat(tokens, false)
+    }
+
+    /// Speculative verify forward pass (`1..=MAX_VERIFY_ROWS`) returning flat `[tokens.len() * vocab]` logits.
+    pub fn forward_verify_flat(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        if tokens.is_empty() || tokens.len() > MAX_VERIFY_ROWS {
+            return Err(format!("Muse-Glimmer verify expects 1..={MAX_VERIFY_ROWS} tokens, got {}", tokens.len()));
+        }
+        self.forward_rows_flat(tokens, true)
     }
 
     /// Speculative verify forward pass (`1..=MAX_VERIFY_ROWS`) returning logits for EVERY row.
     pub fn forward_verify(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
-        if tokens.is_empty() || tokens.len() > MAX_VERIFY_ROWS {
-            return Err(format!("Muse-Glimmer verify expects 1..={MAX_VERIFY_ROWS} tokens, got {}", tokens.len()));
-        }
-        self.forward_rows(tokens, true)
+        let flat = self.forward_verify_flat(tokens)?;
+        let vocab = self.hp.vocabulary;
+        Ok(flat.chunks_exact(vocab).map(|row| row.to_vec()).collect())
     }
 
-    fn forward_rows(&mut self, tokens: &[u32], all_logits: bool) -> Result<Vec<Vec<f32>>> {
+    fn forward_rows_flat(&mut self, tokens: &[u32], all_logits: bool) -> Result<Vec<f32>> {
         let n = tokens.len();
         if n == 0 {
             return Err("Muse-Glimmer forward called with 0 tokens".into());
@@ -1000,13 +1012,38 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
 
         let out_rows = if all_logits { n } else { 1 };
-        let mut results = vec![vec![0.0f32; self.hp.vocabulary]; out_rows];
-        for shard in &mut self.shards {
-            let mut buf = vec![0.0f32; out_rows * shard.vocab_rows];
-            shard.gpu.read_buffer(&shard.work.logits, 0, &mut buf)?;
-            for r in 0..out_rows {
-                let src = &buf[r * shard.vocab_rows..(r + 1) * shard.vocab_rows];
-                results[r][shard.vocab_first..shard.vocab_first + shard.vocab_rows].copy_from_slice(src);
+        let vocab = self.hp.vocabulary;
+        let mut results = vec![0.0f32; out_rows * vocab];
+        const MAX_ASYNC_READBACK: u64 = 8 << 20;
+        let can_async = self
+            .shards
+            .iter()
+            .all(|s| ((out_rows * s.vocab_rows * 4) as u64) <= MAX_ASYNC_READBACK);
+        if can_async {
+            for shard in &mut self.shards {
+                let bytes = (out_rows * shard.vocab_rows * 4) as u64;
+                shard.gpu.read_start(&shard.work.logits, 0, bytes)?;
+            }
+            for shard in &mut self.shards {
+                let len = out_rows * shard.vocab_rows;
+                let dst = &mut shard.logits_host[..len];
+                shard.gpu.read_finish(dst)?;
+                for r in 0..out_rows {
+                    let src = &dst[r * shard.vocab_rows..(r + 1) * shard.vocab_rows];
+                    let off = r * vocab + shard.vocab_first;
+                    results[off..off + shard.vocab_rows].copy_from_slice(src);
+                }
+            }
+        } else {
+            for shard in &mut self.shards {
+                let len = out_rows * shard.vocab_rows;
+                let dst = &mut shard.logits_host[..len];
+                shard.gpu.read_buffer(&shard.work.logits, 0, dst)?;
+                for r in 0..out_rows {
+                    let src = &dst[r * shard.vocab_rows..(r + 1) * shard.vocab_rows];
+                    let off = r * vocab + shard.vocab_first;
+                    results[off..off + shard.vocab_rows].copy_from_slice(src);
+                }
             }
         }
         Ok(results)
@@ -1083,10 +1120,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
             // keeping multi-GPU prefill streams tightly synchronized with zero host-submission skew!
             for shard in &mut self.shards {
                 let lw = &shard.layers[l];
-                // For n <= 6, use identical [q, gate] + [k, v] launches across n = 1..=6 so decode (n = 1)
-                // and speculative verify (n = 2..=6) produce bitwise-identical projections;
-                // for prefill (n > 6), fuse all 4 into one FP16 input staging pass.
-                if n > 6 {
+                // For n <= 8, use identical [q, gate] + [k, v] launches across n = 1..=8 so decode (n = 1)
+                // and speculative verify (n = 2..=8) produce bitwise-identical projections;
+                // for prefill (n > 8), fuse all 4 into one FP16 input staging pass.
+                if n > 8 {
                     let items = [
                         as_linear(&lw.attn_q, shard.work.normed.base(), shard.work.q.base()),
                         as_linear(&lw.attn_k, shard.work.normed.base(), shard.work.k.base()),
