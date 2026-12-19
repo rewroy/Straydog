@@ -10,12 +10,15 @@
 //! - Multi-row verify forward pass and target-layer hidden taps (`[2, 14, 26, 38, 50]`) for companion DFlash2 drafting.
 
 use std::ffi::c_void;
+use std::path::Path;
+use std::time::Instant;
 
 use crate::arch::{Tensor, Tensors};
 use crate::formats;
 use crate::gpu::{Backend, Result};
 use crate::ops::{self, Buffer, Linear};
 
+use super::dflash::DFlashDrafter;
 use super::Hparams;
 
 type P = *const c_void;
@@ -37,11 +40,11 @@ pub struct Settings {
     pub half_gemm: bool,
 }
 
-struct Dense {
-    buffer: Buffer,
-    kind: u32,
-    rows: u64,
-    cols: u64,
+pub(super) struct Dense {
+    pub(super) buffer: Buffer,
+    pub(super) kind: u32,
+    pub(super) rows: u64,
+    pub(super) cols: u64,
 }
 
 struct KvCache {
@@ -69,7 +72,7 @@ struct LayerWeights {
     ffn_down: Dense,
 }
 
-struct Work {
+pub(super) struct Work {
     embed_in: Buffer,      // [batch, width]
     x: Buffer,             // [batch, width]
     normed: Buffer,        // [batch, width]
@@ -86,25 +89,25 @@ struct Work {
     ffn_up: Buffer,        // [batch, ffn_share]
     ffn_hidden: Buffer,    // [batch, ffn_share]
     positions: Buffer,     // [batch] i32
-    head_in: Buffer,       // [MAX_VERIFY_ROWS, width]
-    logits: Buffer,        // [MAX_VERIFY_ROWS, vocab_rows]
-    scratch: Buffer,
+    pub(super) head_in: Buffer,       // [MAX_VERIFY_ROWS, width]
+    pub(super) logits: Buffer,        // [MAX_VERIFY_ROWS, vocab_rows]
+    pub(super) scratch: Buffer,
 }
 
-struct Shard {
-    gpu: Backend,
+pub(super) struct Shard {
+    pub(super) gpu: Backend,
     q_share: usize,
     kv_share: usize,
     ffn_share: usize,
-    vocab_first: usize,
-    vocab_rows: usize,
+    pub(super) vocab_first: usize,
+    pub(super) vocab_rows: usize,
     ones: Buffer,        // [width] all 1.0f32 for unweighted embedding RMSNorm
     rope_freqs: Buffer,  // [head_dim / 2] f32 inverse frequencies
     layers: Vec<LayerWeights>,
     kv: Vec<KvCache>,
     output_norm: Buffer,
-    output: Dense,
-    work: Work,
+    pub(super) output: Dense,
+    pub(super) work: Work,
 }
 
 /// Whole-sequence state snapshot of one Muse-Glimmer [`Engine`].
@@ -206,9 +209,13 @@ pub struct Engine<'a, T: Tensors> {
     graph_warm: bool,
     position: usize,
     history: Vec<u32>,
-    /// Optional target-layer feature tap on shard 0 for companion DFlash2 drafting:
-    /// `(target_layers, tap_f32_buf_rows_x_5_x_width)`.
-    dflash_tap: Option<(Vec<usize>, Buffer)>,
+    /// Optional companion DFlash2 block-diffusion speculative drafter sharing these GPUs & lm_head.
+    dflash: Option<DFlashDrafter>,
+    last_verify_base: Option<usize>,
+    last_verify_len: usize,
+    draft_calls: usize,
+    draft_accepted: Vec<usize>,
+    draft_seconds: f64,
 }
 
 fn row_bytes(kind: u32, cols: usize) -> Result<usize> {
@@ -233,7 +240,7 @@ fn upload_bytes_opt_host(gpu: &mut Backend, data: &[u8], host: bool) -> Result<B
     }
 }
 
-fn upload_f32_tensor(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str) -> Result<Buffer> {
+pub(super) fn upload_f32_tensor(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str) -> Result<Buffer> {
     if tensor.kind == 0 {
         return gpu.upload_bytes(tensor.data);
     }
@@ -244,7 +251,7 @@ fn upload_f32_tensor(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str) -> Resu
     gpu.upload_bytes(bytes)
 }
 
-fn upload_dense_rows(
+pub(super) fn upload_dense_rows(
     gpu: &mut Backend,
     tensor: &Tensor<'_>,
     name: &str,
@@ -263,7 +270,7 @@ fn upload_dense_rows(
     Ok(Dense { buffer, kind: tensor.kind, rows: row_count as u64, cols: cols as u64 })
 }
 
-fn upload_dense_cols(
+pub(super) fn upload_dense_cols(
     gpu: &mut Backend,
     tensor: &Tensor<'_>,
     name: &str,
@@ -291,7 +298,7 @@ fn upload_dense_cols(
     Ok(Dense { buffer, kind: tensor.kind, rows: rows as u64, cols: col_count as u64 })
 }
 
-fn as_linear(m: &Dense, input: P, output: M) -> Linear {
+pub(super) fn as_linear(m: &Dense, input: P, output: M) -> Linear {
     Linear {
         weights: m.buffer,
         kind: m.kind,
@@ -304,7 +311,7 @@ fn as_linear(m: &Dense, input: P, output: M) -> Linear {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn linear_opt(
+pub(super) fn linear_opt(
     gpu: &mut Backend,
     m: &Dense,
     input: P,
@@ -315,14 +322,10 @@ fn linear_opt(
     scratch: &Buffer,
     half: bool,
 ) -> Result<()> {
-    if steps >= 32 {
-        gpu.linear_gemm(&m.buffer, m.kind, m.rows, m.cols, 0, input, in_stride, steps, output, out_stride, scratch, half)
-    } else {
-        gpu.linear(&m.buffer, m.kind, m.rows, m.cols, 0, input, in_stride, steps, output, out_stride, scratch)
-    }
+    gpu.linear_gemm(&m.buffer, m.kind, m.rows, m.cols, 0, input, in_stride, steps, output, out_stride, scratch, half)
 }
 
-fn sum_shards(
+pub(super) fn sum_shards(
     shards: &mut [Shard],
     linked: bool,
     link_cap: usize,
@@ -588,7 +591,12 @@ impl<'a, T: Tensors> Engine<'a, T> {
             graph_warm: false,
             position: 0,
             history: Vec::new(),
-            dflash_tap: None,
+            dflash: None,
+            last_verify_base: None,
+            last_verify_len: 0,
+            draft_calls: 0,
+            draft_accepted: Vec::new(),
+            draft_seconds: 0.0,
         })
     }
 
@@ -608,45 +616,89 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.shards.iter().map(|s| &s.gpu)
     }
 
-    /// Enable target-layer hidden-state tapping on shard 0 for companion DFlash2 drafting.
-    pub fn enable_dflash_tap(&mut self, target_layers: Vec<usize>, max_rows: usize) -> Result<()> {
-        let cap = (max_rows.max(MAX_VERIFY_ROWS) * target_layers.len() * self.hp.width * 4) as u64;
-        let buf = self.shards[0].gpu.buffer(cap)?;
-        self.dflash_tap = Some((target_layers, buf));
-        Ok(())
+    /// Attach a companion DFlash2 GGUF drafter onto the same GPU(s). Returns `(block_size, max_drafts)`.
+    pub fn attach_dflash(&mut self, path: &Path) -> Result<(usize, usize)> {
+        let tap_cap = self.settings.batch.max(MAX_VERIFY_ROWS);
+        let drafter = DFlashDrafter::load(path, &self.hp, &mut self.shards, tap_cap)?;
+        let bs = drafter.hp.block_size;
+        self.draft_accepted = vec![0; bs];
+        self.dflash = Some(drafter);
+        Ok((bs, bs - 1))
     }
 
-    /// Read the tapped `[rows, target_layers.len(), width]` F32 features from the last forward pass.
-    pub fn read_dflash_tap(&mut self, rows: usize) -> Result<Vec<f32>> {
-        let Some((layers, buf)) = &self.dflash_tap else {
-            return Err("DFlash tap is not enabled".into());
+    pub fn verify_rows(&self) -> usize {
+        self.dflash.as_ref().map_or(1, |d| d.hp.block_size)
+    }
+
+    pub fn has_dflash(&self) -> bool {
+        self.dflash.is_some()
+    }
+
+    pub fn take_draft_stats(&mut self) -> Option<(usize, Vec<usize>, f64)> {
+        self.dflash.as_ref()?;
+        let rows = self.verify_rows();
+        let calls = std::mem::take(&mut self.draft_calls);
+        let accepted = std::mem::replace(&mut self.draft_accepted, vec![0; rows]);
+        let seconds = std::mem::take(&mut self.draft_seconds);
+        Some((calls, accepted, seconds))
+    }
+
+    /// Propose up to `max_drafts` speculative tokens after `anchor` without advancing target state.
+    pub fn draft(&mut self, anchor: u32, max_drafts: usize) -> Result<Vec<u32>> {
+        let Some(df) = self.dflash.as_ref() else {
+            return Ok(Vec::new());
         };
-        let n = rows * layers.len() * self.hp.width;
-        let mut out = vec![0.0f32; n];
-        self.shards[0].gpu.read_buffer(buf, 0, &mut out)?;
-        Ok(out)
+        let block_size = (max_drafts + 1).min(df.hp.block_size);
+        if block_size < 2 || self.position + block_size > self.settings.context {
+            return Ok(Vec::new());
+        }
+        let mut block_ids = Vec::with_capacity(block_size);
+        block_ids.push(anchor);
+        block_ids.resize(block_size, df.hp.mask_token_id);
+        let embs = self.decode_embeddings(&block_ids)?;
+
+        let t0 = Instant::now();
+        let half = self.settings.half_gemm;
+        let linked = self.linked;
+        let pos = self.position;
+        let df = self.dflash.as_mut().unwrap();
+        let drafted = df.draft(&mut self.shards, linked, &self.hp, &embs, anchor, block_size, pos, half)?;
+        self.draft_calls += 1;
+        self.draft_seconds += t0.elapsed().as_secs_f64();
+        Ok(drafted)
     }
 
-    /// Rewind logical position & history (used after speculative verify rejects trailing draft tokens).
-    /// Note: Full KV rows beyond `pos` are overwritten on subsequent steps; SWA rings retain recent valid history
-    /// as long as rewind <= `batch` (always <= 15).
-    pub fn rewind(&mut self, pos: usize) -> Result<()> {
-        if pos > self.position {
-            return Err(format!("Muse-Glimmer rewind {pos} exceeds position {}", self.position));
+    /// Rewind after `forward_verify`, keeping the first `keep` tokens and ingesting their target taps into DFlash2.
+    pub fn rewind_verify(&mut self, keep: usize) -> Result<()> {
+        let base = self.last_verify_base.take().ok_or("no Muse-Glimmer verify to rewind")?;
+        if keep == 0 || keep > self.last_verify_len {
+            return Err(format!("Muse-Glimmer rewind keep {keep} out of 1..={}", self.last_verify_len));
         }
-        self.position = pos;
-        self.history.truncate(pos);
+        self.position = base + keep;
+        self.history.truncate(self.position);
+        let accepted = keep - 1;
+        if let Some(slot) = self.draft_accepted.get_mut(accepted) {
+            *slot += 1;
+        }
+        if let Some(df) = self.dflash.as_mut() {
+            df.ingest(&mut self.shards, base, keep, self.settings.half_gemm)?;
+        }
         Ok(())
     }
 
     pub fn reset(&mut self) {
         self.position = 0;
         self.history.clear();
+        self.last_verify_base = None;
+        self.last_verify_len = 0;
         for shard in &mut self.shards {
             for kv in &shard.kv {
                 let _ = shard.gpu.zero(&kv.k);
                 let _ = shard.gpu.zero(&kv.v);
             }
+        }
+        if let Some(df) = self.dflash.as_mut() {
+            df.reset(0);
         }
     }
 
@@ -706,7 +758,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
         // Single-token decode graph capture (covers ALL positions 0..context in ONE graph!).
         let can_graph = n == 1
-            && self.dflash_tap.is_none()
+            && self.dflash.is_none()
             && (self.shards.len() == 1 || self.linked);
 
         if can_graph {
@@ -739,6 +791,13 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
         self.position += n;
         self.history.extend_from_slice(tokens);
+
+        if all_logits {
+            self.last_verify_base = Some(pos0);
+            self.last_verify_len = n;
+        } else if let Some(df) = self.dflash.as_mut() {
+            df.ingest(&mut self.shards, pos0, n, self.settings.half_gemm)?;
+        }
 
         let out_rows = if all_logits { n } else { 1 };
         let mut results = vec![vec![0.0f32; self.hp.vocabulary]; out_rows];
@@ -776,18 +835,19 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
         // 1. All 52 layers.
         for l in 0..self.hp.layers {
-            // Optional DFlash2 target-layer input tap (`inpL` before layer `l`).
-            if let Some((target_layers, tap_buf)) = &self.dflash_tap {
-                if let Some(slot) = target_layers.iter().position(|&tl| tl == l) {
-                    let t_cnt = target_layers.len();
+            // Optional DFlash2 target-layer input tap (`inpL` before layer `l`) on every shard.
+            if let Some(df) = &self.dflash {
+                if let Some(slot) = df.hp.target_layers.iter().position(|&tl| tl == l) {
+                    let t_cnt = df.hp.target_layers.len();
                     let row_bytes_w = (self.hp.width * 4) as u64;
-                    let s0 = &mut self.shards[0];
-                    for r in 0..n {
-                        let dst_off = ((r * t_cnt + slot) * self.hp.width * 4) as u64;
-                        if dst_off + row_bytes_w <= tap_buf.bytes {
-                            let src_ptr = s0.work.x.at(r * self.hp.width) as P;
-                            let dst_ptr = unsafe { tap_buf.base().cast::<u8>().add(dst_off as usize).cast::<c_void>() };
-                            s0.gpu.copy(src_ptr, dst_ptr, row_bytes_w)?;
+                    for (shard, df_shard) in self.shards.iter_mut().zip(&df.shards) {
+                        for r in 0..n {
+                            let dst_off = ((r * t_cnt + slot) * self.hp.width * 4) as u64;
+                            if dst_off + row_bytes_w <= df_shard.tap.bytes {
+                                let src_ptr = shard.work.x.at(r * self.hp.width) as P;
+                                let dst_ptr = unsafe { df_shard.tap.base().cast::<u8>().add(dst_off as usize).cast::<c_void>() };
+                                shard.gpu.copy(src_ptr, dst_ptr, row_bytes_w)?;
+                            }
                         }
                     }
                 }
@@ -947,18 +1007,16 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 self.hp.rms_eps,
                 shard.work.head_in.base(),
             )?;
-            shard.gpu.linear(
-                &shard.output.buffer,
-                shard.output.kind,
-                shard.output.rows,
-                shard.output.cols,
-                0,
+            linear_opt(
+                &mut shard.gpu,
+                &shard.output,
                 shard.work.head_in.base(),
                 w,
                 out_rows as u64,
                 shard.work.logits.base(),
                 shard.output.rows,
                 &shard.work.scratch,
+                half,
             )?;
             shard.gpu.muse_logit_softcap(
                 shard.work.logits.base(),
@@ -1017,6 +1075,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
         self.position = snap.position;
         self.history = snap.history.clone();
+        self.last_verify_base = None;
+        self.last_verify_len = 0;
+        if let Some(df) = self.dflash.as_mut() {
+            df.reset(self.position);
+        }
         Ok(())
     }
 }

@@ -11,6 +11,7 @@ use straydog_gguf::{Metadata, ModelHeader};
 
 use crate::arch::Keys;
 
+pub mod dflash;
 pub mod engine;
 pub mod serve;
 

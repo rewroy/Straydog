@@ -5,9 +5,10 @@ use std::time::Instant;
 
 use serde_json::json;
 
-use super::engine::{estimate_vram_bytes, Engine, Settings as EngineSettings, Snapshot, DEFAULT_SCRATCH_BYTES};
+use super::dflash::{estimate_dflash_vram_bytes, find_dflash_gguf};
+use super::engine::{estimate_vram_bytes, Engine, Settings as EngineSettings, Snapshot, DEFAULT_SCRATCH_BYTES, MAX_VERIFY_ROWS};
 use super::{Hparams, EOS, EOT, START};
-use crate::arch::served::{self, Placed, Session, Settings, RESERVE};
+use crate::arch::served::{self, Draw, Placed, Proposal, Session, Settings, RESERVE};
 use crate::bundle;
 use crate::experts::{Contents, Counts};
 use crate::gpu::Backend;
@@ -84,6 +85,35 @@ impl served::Engines for Engines {
 
     fn reset(&mut self) {
         self.engine.reset();
+    }
+
+    fn verify_rows(&self) -> usize {
+        self.engine.verify_rows()
+    }
+
+    fn take_draft_stats(&mut self) -> Option<(usize, Vec<usize>, f64)> {
+        self.engine.take_draft_stats()
+    }
+
+    fn draft(&mut self, anchor: u32, max: usize, _draw: Option<Draw>) -> Result<Option<Proposal>, String> {
+        if !self.engine.has_dflash() {
+            return Ok(None);
+        }
+        let tokens = self.engine.draft(anchor, max)?;
+        Ok(Some(Proposal { tokens, probabilities: Vec::new() }))
+    }
+
+    fn verify(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        let rows = self.engine.forward_verify(tokens)?;
+        let mut flat = Vec::with_capacity(rows.len() * self.hp.vocabulary);
+        for row in rows {
+            flat.extend_from_slice(&row);
+        }
+        Ok(flat)
+    }
+
+    fn rewind(&mut self, keep: usize) -> Result<(), String> {
+        self.engine.rewind_verify(keep)
     }
 
     fn counts(&self) -> (u64, u64, u64) {
@@ -264,7 +294,12 @@ pub fn place(
     let min_vram = settings.vram_bytes.iter().copied().min().unwrap_or(0);
     let batch = pick_batch(settings, min_vram);
     let parts = settings.devices.len();
-    let usable_min = min_vram.saturating_sub(RESERVE);
+    let dflash_path = if settings.drafts { find_dflash_gguf(root, &hp) } else { None };
+    let dflash_vram = match &dflash_path {
+        Some(p) => estimate_dflash_vram_bytes(p, parts, batch.max(MAX_VERIFY_ROWS)).unwrap_or(0),
+        None => 0,
+    };
+    let usable_min = min_vram.saturating_sub(RESERVE).saturating_sub(dflash_vram);
 
     // 1. Check full-VRAM residency first.
     let mut eng_settings = EngineSettings {
@@ -297,7 +332,26 @@ pub fn place(
         .collect();
 
     let load_started = Instant::now();
-    let engine = Engine::new(hp.clone(), files, &devs, eng_settings.clone(), progress)?;
+    let mut engine = Engine::new(hp.clone(), files, &devs, eng_settings.clone(), progress)?;
+    let dflash_info = if let Some(path) = &dflash_path {
+        match engine.attach_dflash(path) {
+            Ok((bs, max_drafts)) => {
+                eprintln!(
+                    "Straydog Muse-Glimmer: DFlash2 drafter attached from {} (block {}, max {} draft tokens)",
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or("dflash.gguf"),
+                    bs,
+                    max_drafts
+                );
+                Some((bs, max_drafts))
+            }
+            Err(e) => {
+                eprintln!("WARN Straydog Muse-Glimmer: skipping DFlash2 drafter ({e})");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let load_seconds = load_started.elapsed().as_secs_f64();
 
     let is_resident = eng_settings.host_ffn_layers == 0;
@@ -315,10 +369,11 @@ pub fn place(
     let state_bytes = snapshot_bytes_at(&hp, batch, settings.context);
     let card = served::card(&files.header)?;
 
-    let placement = json!({
+    let mut placement = json!({
         "architecture": super::ARCHITECTURE,
         "mode": mode_label,
         "resident": is_resident,
+        "partial": !is_resident,
         "host_kv": eng_settings.host_kv,
         "host_ffn_layers": eng_settings.host_ffn_layers,
         "prefill_batch_size": batch,
@@ -329,6 +384,9 @@ pub fn place(
         "swa_layers": hp.swa_layers(),
         "full_layers": hp.full_layers(),
     });
+    if let Some((bs, max_drafts)) = dflash_info {
+        placement["dflash2"] = json!({"block_size": bs, "max_drafts": max_drafts});
+    }
 
     let placed = Placed {
         engines: Engines {
