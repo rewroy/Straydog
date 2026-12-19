@@ -57,6 +57,8 @@ pub enum Markup {
     Inkling,
     /// NemoChonk (Mistral v15): `[THINK]`…`[/THINK]` reasoning, verbatim answer, and `[TOOL_CALLS]NAME[ARGS]{json}` calls ([`NemoChonkSplitter`]).
     NemoChonk,
+    /// Muse-Glimmer: `<|start|>assistant to=self|user|commentary|<tool><|message|>…<|eom|>/<|eot|>` with ATEM XML tool calls ([`MuseGlimmerSplitter`]).
+    MuseGlimmer,
 }
 
 impl Markup {
@@ -69,6 +71,7 @@ impl Markup {
             "deepseek41" => Some(Markup::Dsml),
             "inkling2_loop" => Some(Markup::Inkling),
             "nemochonk" => Some(Markup::NemoChonk),
+            "muse-glimmer" => Some(Markup::MuseGlimmer),
             _ => None,
         }
     }
@@ -165,7 +168,7 @@ impl ReasoningSplitter {
         let close = match self.markup {
             Markup::Qwen => line_tag(&buffer, THINK_CLOSE, self.line_start),
             // (Inkling-2-Mini's replies go to InklingSplitter: none reaches here)
-            Markup::Qwen4 | Markup::Dsml | Markup::Inkling | Markup::NemoChonk => buffer.find(THINK_CLOSE),
+            Markup::Qwen4 | Markup::Dsml | Markup::Inkling | Markup::NemoChonk | Markup::MuseGlimmer => buffer.find(THINK_CLOSE),
         };
         if let Some(end) = close {
             self.reasoning = false;
@@ -389,7 +392,7 @@ impl ToolCallSplitter {
         }
         let (open, start) = match self.format {
             Markup::Qwen => (TOOL_CALL_OPEN, line_tag(&buffer, TOOL_CALL_OPEN, self.line_start)),
-            Markup::Qwen4 | Markup::Inkling | Markup::NemoChonk => (TOOL_CALL_OPEN, buffer.find(TOOL_CALL_OPEN)),
+            Markup::Qwen4 | Markup::Inkling | Markup::NemoChonk | Markup::MuseGlimmer => (TOOL_CALL_OPEN, buffer.find(TOOL_CALL_OPEN)),
             Markup::Dsml => (DSML_CALLS_OPEN, buffer.find(DSML_CALLS_OPEN)),
         };
         if let Some(start) = start {
@@ -419,7 +422,7 @@ impl ToolCallSplitter {
         let carry = std::mem::take(&mut self.carry);
         let Some(markup) = self.markup.take() else { return (carry, Vec::new()) };
         let parsed = match self.format {
-            Markup::Qwen | Markup::Qwen4 | Markup::Inkling | Markup::NemoChonk => match self.parse(&markup) {
+            Markup::Qwen | Markup::Qwen4 | Markup::Inkling | Markup::NemoChonk | Markup::MuseGlimmer => match self.parse(&markup) {
                 Some(calls) => Some((calls, 0, String::new())),
                 None => {
                     let repaired = self.repair(&markup);
@@ -2393,5 +2396,304 @@ mod inkling_tests {
         assert_eq!(calls[1].name, "read");
         assert_eq!(calls[1].arguments, "{\"path\": \"b.rs\"}");
         assert!(!late.contains("<tool_call>"), "raw markup leaked: {late:?}");
+    }
+}
+
+/// Control-token events for [`MuseGlimmerSplitter`] (dispatched by exact token ID so literal
+/// `<|start|>` / `<|message|>` / `<atem:function_calls>` in ordinary text never trigger splits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MuseControl {
+    Start,
+    Message,
+    Eom,
+    Eot,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MuseSegment {
+    /// Reading header text after `<|start|>` (e.g. `assistant to=self`) until `<|message|>`.
+    Header,
+    /// Between `<|eom|>` and the next `<|start|>`.
+    Between,
+    /// `to=self` private reasoning.
+    Thinking,
+    /// `to=user` or `to=commentary` user-visible answer.
+    Answer,
+    /// `to=<tool_name>` ATEM XML tool invocation.
+    Call,
+    /// After `<|eot|>`.
+    Done,
+}
+
+/// Splits Muse-Glimmer's recipient-routed reply segments (`to=self`, `to=user`, `to=commentary`,
+/// `to=<tool>`) into reasoning, answer content, and OpenAI-structured [`ToolCall`]s.
+pub struct MuseGlimmerSplitter {
+    parameters: Vec<(String, Kinds)>,
+    carry: String,
+    state: MuseSegment,
+    header: String,
+    call_recipient: String,
+    call_body: String,
+    calls: Vec<ToolCall>,
+    pub dropped: usize,
+}
+
+static ATEM_INVOKE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?s)<atem:invoke\s+name="([^"]+)">(.*?)</atem:invoke>"#).unwrap());
+static ATEM_PARAM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?s)<atem:parameter\s+name="([^"]+)">(.*?)</atem:parameter>"#).unwrap());
+
+fn unescape_xml_attr(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+impl MuseGlimmerSplitter {
+    const TAGS: [&'static str; 4] = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"];
+
+    pub fn new(tools: Option<&Value>) -> Self {
+        let mut parameters = Vec::new();
+        if let Some(Value::Array(list)) = tools {
+            for tool in list {
+                let Some(function @ Value::Object(_)) = tool.get("function") else { continue };
+                let Some(name) = function.get("name").and_then(Value::as_str) else { continue };
+                let mut kinds = Kinds::default();
+                if let Some(Value::Object(props)) = function.get("parameters").and_then(|p| p.get("properties")) {
+                    for (key, schema) in props {
+                        if is_string_schema(Some(schema)) {
+                            kinds.strings.push(key.clone());
+                        } else if is_boolean_schema(schema) {
+                            kinds.booleans.push(key.clone());
+                        }
+                    }
+                }
+                parameters.push((name.to_string(), kinds));
+            }
+        }
+        Self {
+            parameters,
+            carry: String::new(),
+            // Prompt ends with `<|start|>assistant`, so generation starts directly in the header!
+            state: MuseSegment::Header,
+            header: String::new(),
+            call_recipient: String::new(),
+            call_body: String::new(),
+            calls: Vec::new(),
+            dropped: 0,
+        }
+    }
+
+    pub fn in_call(&self) -> bool {
+        self.state == MuseSegment::Call
+    }
+
+    /// Feed plain (non-control) decoded text verbatim into the active segment.
+    pub fn feed_text(&mut self, text: &str) -> (String, String) {
+        let (mut content, mut thought) = (String::new(), String::new());
+        self.push_text(text, &mut content, &mut thought);
+        (content, thought)
+    }
+
+    /// Handle an exact Muse-Glimmer control token (`<|start|>`, `<|message|>`, `<|eom|>`, `<|eot|>`).
+    pub fn control(&mut self, ctrl: MuseControl) -> (String, String) {
+        let (mut content, thought) = (String::new(), String::new());
+        match ctrl {
+            MuseControl::Start => {
+                if self.state == MuseSegment::Call {
+                    self.close_call(&mut content);
+                }
+                self.header.clear();
+                self.state = MuseSegment::Header;
+            }
+            MuseControl::Message => {
+                if self.state == MuseSegment::Call {
+                    self.close_call(&mut content);
+                }
+                let hdr = std::mem::take(&mut self.header);
+                let recipient = hdr
+                    .find("to=")
+                    .map(|at| hdr[at + 3..].trim())
+                    .unwrap_or("");
+                match recipient {
+                    "self" => self.state = MuseSegment::Thinking,
+                    "user" | "commentary" | "" => self.state = MuseSegment::Answer,
+                    other => {
+                        self.call_recipient = other.to_string();
+                        self.call_body.clear();
+                        self.state = MuseSegment::Call;
+                    }
+                }
+            }
+            MuseControl::Eom => {
+                if self.state == MuseSegment::Call {
+                    self.close_call(&mut content);
+                }
+                self.header.clear();
+                self.state = MuseSegment::Between;
+            }
+            MuseControl::Eot => {
+                if self.state == MuseSegment::Call {
+                    self.close_call(&mut content);
+                }
+                self.header.clear();
+                self.state = MuseSegment::Done;
+            }
+        }
+        (content, thought)
+    }
+
+    /// Text-based fallback splitter (useful for offline tests and non-control-event streams).
+    pub fn feed(&mut self, text: &str) -> (String, String) {
+        self.carry.push_str(text);
+        let (mut content, mut thought) = (String::new(), String::new());
+        loop {
+            let next_tag = Self::TAGS.iter().filter_map(|&tag| self.carry.find(tag).map(|at| (at, tag))).min_by_key(|&(at, _)| at);
+            match next_tag {
+                Some((at, tag)) => {
+                    let before = self.carry[..at].to_string();
+                    self.push_text(&before, &mut content, &mut thought);
+                    self.carry.drain(..at + tag.len());
+                    let ctrl = match tag {
+                        "<|start|>" => MuseControl::Start,
+                        "<|message|>" => MuseControl::Message,
+                        "<|eom|>" => MuseControl::Eom,
+                        _ => MuseControl::Eot,
+                    };
+                    let (c, t) = self.control(ctrl);
+                    content.push_str(&c);
+                    thought.push_str(&t);
+                }
+                None => {
+                    let keep = Self::TAGS.iter().map(|tag| split_tail(&self.carry, tag)).max().unwrap_or(0);
+                    let emit_len = self.carry.len() - keep;
+                    if emit_len > 0 {
+                        let ready: String = self.carry.drain(..emit_len).collect();
+                        self.push_text(&ready, &mut content, &mut thought);
+                    }
+                    break;
+                }
+            }
+        }
+        (content, thought)
+    }
+
+    fn push_text(&mut self, text: &str, content: &mut String, thought: &mut String) {
+        if text.is_empty() {
+            return;
+        }
+        match self.state {
+            MuseSegment::Header => self.header.push_str(text),
+            MuseSegment::Thinking => thought.push_str(text),
+            MuseSegment::Answer => content.push_str(text),
+            MuseSegment::Call => self.call_body.push_str(text),
+            MuseSegment::Between | MuseSegment::Done => {}
+        }
+    }
+
+    fn close_call(&mut self, content: &mut String) {
+        let recipient = std::mem::take(&mut self.call_recipient);
+        let raw_body = std::mem::take(&mut self.call_body);
+        let mut parsed_any = false;
+        for cap in ATEM_INVOKE.captures_iter(&raw_body) {
+            let invoke_name = unescape_xml_attr(&cap[1]);
+            let name = if invoke_name.is_empty() { recipient.clone() } else { invoke_name };
+            let kinds = self.parameters.iter().find(|(n, _)| n == &name).map(|(_, k)| k);
+            let mut entries = Vec::new();
+            for pcap in ATEM_PARAM.captures_iter(&cap[2]) {
+                let p_name = unescape_xml_attr(&pcap[1]);
+                let p_val = qwen_value(&pcap[2], kinds, &p_name);
+                entries.push((p_name, p_val));
+            }
+            self.calls.push(ToolCall {
+                index: self.calls.len(),
+                id: format!("call_{}", random_hex(24)),
+                name,
+                arguments: pyjson::dumps(&Value::Object(entries)),
+                namespace: None,
+            });
+            parsed_any = true;
+        }
+        if !parsed_any && !raw_body.trim().is_empty() {
+            self.dropped += 1;
+            content.push_str(&raw_body);
+        }
+    }
+
+    pub fn finish(&mut self) -> (String, String, Vec<ToolCall>) {
+        let (mut content, mut thought) = (String::new(), String::new());
+        let held = std::mem::take(&mut self.carry);
+        self.push_text(&held, &mut content, &mut thought);
+        if self.state == MuseSegment::Call {
+            self.close_call(&mut content);
+        }
+        (content, thought, std::mem::take(&mut self.calls))
+    }
+}
+
+#[cfg(test)]
+mod muse_glimmer_tests {
+    use super::*;
+
+    #[test]
+    fn splits_reasoning_commentary_parallel_atem_calls_and_final_answer() {
+        let tools = pyjson::parse(
+            r#"[
+              {"type":"function","function":{"name":"read_file","parameters":{"properties":{"path":{"type":"string"},"lines":{"type":"array"}}}}},
+              {"type":"function","function":{"name":"run","parameters":{"properties":{"cmd":{"type":"string"},"bg":{"type":"boolean"}}}}}
+            ]"#,
+        )
+        .unwrap();
+        let sample = " to=self<|message|>Plan first.<|eom|>\
+<|start|>assistant to=commentary<|message|>Checking files.<|eom|>\
+<|start|>assistant to=read_file<|message|><atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">src/main.rs</atem:parameter>\n<atem:parameter name=\"lines\">[1, 20]</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>\
+<|start|>assistant to=run<|message|><atem:function_calls>\n<atem:invoke name=\"run\">\n<atem:parameter name=\"cmd\">echo \"hi\"\nline2</atem:parameter>\n<atem:parameter name=\"bg\">true</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+        for size in [1, 3, 11, sample.len()] {
+            let mut s = MuseGlimmerSplitter::new(Some(&tools));
+            let (mut content, mut thought) = (String::new(), String::new());
+            let chars: Vec<char> = sample.chars().collect();
+            for chunk in chars.chunks(size) {
+                let (c, t) = s.feed(&chunk.iter().collect::<String>());
+                content.push_str(&c);
+                thought.push_str(&t);
+            }
+            let (c, t, calls) = s.finish();
+            content.push_str(&c);
+            thought.push_str(&t);
+            assert_eq!(thought, "Plan first.", "size {size}");
+            assert_eq!(content, "Checking files.", "size {size}");
+            assert_eq!(calls.len(), 2, "size {size}");
+            assert_eq!(calls[0].name, "read_file");
+            assert_eq!(calls[0].arguments, r#"{"path": "src/main.rs", "lines": [1, 20]}"#);
+            assert_eq!(calls[1].name, "run");
+            assert_eq!(calls[1].arguments, "{\"cmd\": \"echo \\\"hi\\\"\\nline2\", \"bg\": true}");
+        }
+    }
+
+    #[test]
+    fn literal_control_tags_in_text_do_not_split_muse_segments() {
+        let mut s = MuseGlimmerSplitter::new(None);
+        let (mut content, mut thought) = (String::new(), String::new());
+        let mut push = |(c, t): (String, String)| {
+            content.push_str(&c);
+            thought.push_str(&t);
+        };
+        push(s.feed_text(" to=self"));
+        push(s.control(MuseControl::Message));
+        push(s.feed_text("Mentioning <|eom|> and <|start|> literally."));
+        push(s.control(MuseControl::Eom));
+        push(s.control(MuseControl::Start));
+        push(s.feed_text("assistant to=user"));
+        push(s.control(MuseControl::Message));
+        push(s.feed_text("Literal <atem:function_calls> and <|eot|> in code."));
+        push(s.control(MuseControl::Eot));
+        let (c, t, calls) = s.finish();
+        content.push_str(&c);
+        thought.push_str(&t);
+        assert_eq!(thought, "Mentioning <|eom|> and <|start|> literally.");
+        assert_eq!(content, "Literal <atem:function_calls> and <|eot|> in code.");
+        assert!(calls.is_empty());
     }
 }

@@ -3,6 +3,7 @@
 
 pub mod deepseek41;
 pub mod inkling2;
+pub mod muse_glimmer;
 pub mod nemochonk;
 pub mod served;
 pub(crate) mod warm;
