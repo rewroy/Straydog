@@ -1274,4 +1274,312 @@ impl Backend {
         // SAFETY: as above.
         check(unsafe { ffi::sd_op_top_k(self.handle(), scores.cast(), rows, groups, k, out.cast()) })
     }
+
+    /// NemoChonk 3-stream scalar HC read + RMSNorm (with optional second shortcut branch in the same launch).
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemo_hc_read(
+        &mut self,
+        streams: P,
+        rows: u64,
+        width: u64,
+        w0: P,
+        norm0: P,
+        out0: M,
+        second: Option<(P, P, M)>,
+        eps: f32,
+    ) -> Result<()> {
+        let (w1, norm1, out1) = second.unwrap_or((std::ptr::null(), std::ptr::null(), std::ptr::null_mut()));
+        check(unsafe {
+            ffi::sd_op_nemo_hc_read(
+                self.handle(),
+                streams.cast(),
+                rows,
+                width,
+                w0.cast(),
+                norm0.cast(),
+                out0.cast(),
+                w1.cast(),
+                norm1.cast(),
+                out1.cast(),
+                eps,
+            )
+        })
+    }
+
+    /// NemoChonk in-place 3-stream scalar HC 3x3 mix + write.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemo_hc_write(&mut self, streams: M, rows: u64, width: u64, mix: P, w: P, update: P) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_nemo_hc_write(self.handle(), streams.cast(), rows, width, mix.cast(), w.cast(), update.cast())
+        })
+    }
+
+    /// NemoChonk LayerNorm with mean subtraction, optional weight, and optional bias.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemo_layernorm(
+        &mut self,
+        input: P,
+        weight: Option<P>,
+        bias: Option<P>,
+        rows: u64,
+        width: u64,
+        eps: f32,
+        output: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_nemo_layernorm(
+                self.handle(),
+                input.cast(),
+                weight.map_or(std::ptr::null(), |p| p.cast()),
+                bias.map_or(std::ptr::null(), |p| p.cast()),
+                rows,
+                width,
+                eps,
+                output.cast(),
+            )
+        })
+    }
+
+    /// NemoChonk clamped squared-ReLU: `x > 0 ? (clamp * tanh(x / clamp))^2 : 0`.
+    pub fn nemo_clamped_relu2(&mut self, input: P, count: u64, clamp: f32, output: M) -> Result<()> {
+        check(unsafe { ffi::sd_op_nemo_clamped_relu2(self.handle(), input.cast(), count, clamp, output.cast()) })
+    }
+
+    /// Scratch bytes needed by [`Backend::nemo_gdp`] for prefill (`steps > 8`).
+    pub fn nemo_gdp_scratch_bytes(heads: u64, steps: u64) -> u64 {
+        unsafe { ffi::sd_nemo_gdp_scratch_bytes(heads, steps) }
+    }
+
+    /// NemoChonk Gated DeltaProduct (r=3, d=128, v=64, conv_kernel=4).
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemo_gdp(
+        &mut self,
+        qkv: M,
+        conv_history: M,
+        conv_taps: P,
+        gate: P,
+        alpha: P,
+        beta: P,
+        dt_bias: P,
+        ssm_a: P,
+        ssm_norm: P,
+        state: M,
+        heads: u64,
+        steps: u64,
+        decay_min: f32,
+        l2_eps: f32,
+        rms_eps: f32,
+        scratch: Option<&Buffer>,
+        output: M,
+    ) -> Result<()> {
+        let (scratch_ptr, scratch_bytes) = scratch.map_or((std::ptr::null_mut(), 0), |b| (b.pointer, b.bytes));
+        check(unsafe {
+            ffi::sd_op_nemo_gdp(
+                self.handle(),
+                qkv.cast(),
+                conv_history.cast(),
+                conv_taps.cast(),
+                gate.cast(),
+                alpha.cast(),
+                beta.cast(),
+                dt_bias.cast(),
+                ssm_a.cast(),
+                ssm_norm.cast(),
+                state.cast(),
+                heads,
+                steps,
+                decay_min,
+                l2_eps,
+                rms_eps,
+                scratch_ptr.cast(),
+                scratch_bytes,
+                output.cast(),
+            )
+        })
+    }
+
+    /// NemoChonk append FP16 K/V and optional BF16 indexer K at `positions`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemo_kv_append(
+        &mut self,
+        k: P,
+        v: P,
+        idx_k: Option<P>,
+        positions: P,
+        rows: u64,
+        kv_dim: u64,
+        idx_dim: u64,
+        k_cache: M,
+        v_cache: M,
+        idx_k_cache: Option<M>,
+        cache_rows: u64,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_nemo_kv_append(
+                self.handle(),
+                k.cast(),
+                v.cast(),
+                idx_k.map_or(std::ptr::null(), |p| p.cast()),
+                positions.cast(),
+                rows,
+                kv_dim,
+                idx_dim,
+                k_cache,
+                v_cache,
+                idx_k_cache.unwrap_or(std::ptr::null_mut()),
+                cache_rows,
+            )
+        })
+    }
+
+    /// NemoChonk NoPE MQA attention (dense causal when `selected` is `None`, sparse top-k otherwise).
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemo_mqa_attention(
+        &mut self,
+        q: P,
+        k_cache: P,
+        v_cache: P,
+        cache_rows: u64,
+        positions: P,
+        selected: Option<(P, u64)>,
+        rows: u64,
+        heads: u64,
+        dim: u64,
+        scale: f32,
+        scratch: Option<&Buffer>,
+        out: M,
+    ) -> Result<()> {
+        let (sel_ptr, top_k) = selected.unwrap_or((std::ptr::null(), 0));
+        let (scratch_ptr, scratch_bytes) = scratch.map_or((std::ptr::null_mut(), 0), |b| (b.pointer, b.bytes));
+        check(unsafe {
+            ffi::sd_op_nemo_mqa_attention(
+                self.handle(),
+                q.cast(),
+                k_cache,
+                v_cache,
+                cache_rows,
+                positions.cast(),
+                sel_ptr.cast(),
+                top_k,
+                rows,
+                heads,
+                dim,
+                scale,
+                scratch_ptr.cast(),
+                scratch_bytes,
+                out.cast(),
+            )
+        })
+    }
+
+    /// NemoChonk 2-role routed MoE (decode / few rows): either `bases` (host slice <= 64 routes)
+    /// or `table` (`(table_ptr, table_count, ids_ptr)` resident graph-capturable mode).
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemo_experts_2role(
+        &mut self,
+        bases: Option<&[u64]>,
+        table: Option<(P, u64, P)>,
+        slot_bytes: u64,
+        offsets: [u64; 2],
+        kinds: [u32; 2],
+        hidden: u64,
+        ffn: u64,
+        rows: u64,
+        top_k: u64,
+        input: P,
+        input_stride: u64,
+        weights: Option<P>,
+        clamp: f32,
+        accumulate: bool,
+        product: M,
+        out: M,
+        out_stride: u64,
+        split: Option<ffi::sd_nemo_moe_split>,
+    ) -> Result<()> {
+        let bases_ptr = bases.map_or(std::ptr::null(), <[u64]>::as_ptr);
+        let (table_ptr, table_count, ids_ptr) =
+            table.unwrap_or((std::ptr::null(), 0, std::ptr::null()));
+        let kinds = [kinds[0] as c_int, kinds[1] as c_int];
+        check(unsafe {
+            ffi::sd_op_nemo_experts_2role(
+                self.handle(),
+                bases_ptr,
+                table_ptr.cast(),
+                table_count,
+                ids_ptr.cast(),
+                slot_bytes,
+                offsets.as_ptr(),
+                kinds.as_ptr(),
+                hidden,
+                ffn,
+                rows,
+                top_k,
+                input.cast(),
+                input_stride,
+                weights.map_or(std::ptr::null(), |p| p.cast()),
+                clamp,
+                c_int::from(accumulate),
+                product.cast(),
+                out.cast(),
+                out_stride,
+                split.as_ref().map_or(std::ptr::null(), |s| s),
+            )
+        })
+    }
+
+    /// NemoChonk grouped prefill 2-role routed MoE (accumulates weighted outputs into `out`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemo_experts_grouped(
+        &mut self,
+        bases: &[u64],
+        firsts: &[u32],
+        counts: &[u32],
+        slot_bytes: u64,
+        offsets: [u64; 2],
+        kinds: [u32; 2],
+        hidden: u64,
+        ffn: u64,
+        total_routes: u64,
+        route_tokens: P,
+        route_weights: Option<P>,
+        input: P,
+        input_stride: u64,
+        clamp: f32,
+        product: M,
+        out: M,
+        out_stride: u64,
+        tables: &Buffer,
+        split: Option<ffi::sd_nemo_moe_split>,
+    ) -> Result<()> {
+        if bases.len() != firsts.len() || bases.len() != counts.len() {
+            return Err("nemo_experts_grouped: bases/firsts/counts length mismatch".into());
+        }
+        let kinds = [kinds[0] as c_int, kinds[1] as c_int];
+        check(unsafe {
+            ffi::sd_op_nemo_experts_grouped(
+                self.handle(),
+                bases.as_ptr(),
+                firsts.as_ptr(),
+                counts.as_ptr(),
+                bases.len() as u64,
+                slot_bytes,
+                offsets.as_ptr(),
+                kinds.as_ptr(),
+                hidden,
+                ffn,
+                total_routes,
+                route_tokens.cast(),
+                route_weights.map_or(std::ptr::null(), |p| p.cast()),
+                input.cast(),
+                input_stride,
+                clamp,
+                product.cast(),
+                out.cast(),
+                out_stride,
+                tables.pointer,
+                tables.bytes,
+                split.as_ref().map_or(std::ptr::null(), |s| s),
+            )
+        })
+    }
 }

@@ -1167,6 +1167,51 @@ int sd_ink_dspark_snapshot_save(void* handle, void* drafter, uint64_t position, 
 int sd_ink_dspark_snapshot_restore(void* handle, void* drafter, uint64_t position, const void* data, uint64_t bytes);
 int sd_ink_dspark_destroy(void* handle, void* drafter);
 
+/* NemoChonk architecture ops (gpu/nemochonk.cu): 3-stream scalar hyper-connections,
+   LayerNorm with bias, clamped squared-ReLU, Gated DeltaProduct (r=3), FP16 MQA + BF16
+   indexer KV append, dense/sparse NoPE MQA attention, and 2-role (up + down) routed MoE. */
+int sd_op_nemo_hc_read(void* handle, const float* streams, uint64_t rows, uint64_t width,
+                       const float* w0, const float* norm0, float* out0,
+                       const float* w1, const float* norm1, float* out1, float eps);
+int sd_op_nemo_hc_write(void* handle, float* streams, uint64_t rows, uint64_t width,
+                        const float* mix, const float* w, const float* update);
+int sd_op_nemo_layernorm(void* handle, const float* input, const float* weight, const float* bias,
+                         uint64_t rows, uint64_t width, float eps, float* output);
+int sd_op_nemo_clamped_relu2(void* handle, const float* input, uint64_t count, float clamp, float* output);
+uint64_t sd_nemo_gdp_scratch_bytes(uint64_t heads, uint64_t steps);
+int sd_op_nemo_gdp(void* handle, float* qkv, float* conv_history, const float* conv_taps,
+                   const float* gate, const float* alpha, const float* beta,
+                   const float* dt_bias, const float* ssm_a, const float* ssm_norm,
+                   float* state, uint64_t heads, uint64_t steps,
+                   float decay_min, float l2_eps, float rms_eps,
+                   float* scratch, uint64_t scratch_bytes, float* output);
+int sd_op_nemo_kv_append(void* handle, const float* k, const float* v, const float* idx_k,
+                         const int32_t* positions, uint64_t rows, uint64_t kv_dim, uint64_t idx_dim,
+                         void* k_cache, void* v_cache, void* idx_k_cache, uint64_t cache_rows);
+int sd_op_nemo_mqa_attention(void* handle, const float* q, const void* k_cache, const void* v_cache,
+                             uint64_t cache_rows, const int32_t* positions,
+                             const int32_t* selected, uint64_t top_k,
+                             uint64_t rows, uint64_t heads, uint64_t dim, float scale,
+                             float* scratch, uint64_t scratch_bytes, float* out);
+typedef struct sd_nemo_moe_split {
+    uint64_t ffn_first, ffn_rows, hidden_first, hidden_rows;
+    int stages;
+} sd_nemo_moe_split;
+int sd_op_nemo_experts_2role(void* handle, const uint64_t* bases, const uint64_t* table, uint64_t table_count,
+                             const int32_t* ids, uint64_t slot_bytes, const uint64_t* offsets, const int* kinds,
+                             uint64_t hidden, uint64_t ffn, uint64_t rows, uint64_t top_k,
+                             const float* input, uint64_t input_stride, const float* weights, float clamp,
+                             int accumulate, float* product, float* out, uint64_t out_stride,
+                             const sd_nemo_moe_split* split);
+int sd_op_nemo_experts_grouped(void* handle, const uint64_t* bases, const uint32_t* firsts, const uint32_t* counts,
+                               uint64_t num_experts, uint64_t slot_bytes, const uint64_t* offsets, const int* kinds,
+                               uint64_t hidden, uint64_t ffn, uint64_t total_routes,
+                               const int32_t* route_tokens, const float* route_weights,
+                               const float* input, uint64_t input_stride, float clamp,
+                               float* product, float* out, uint64_t out_stride,
+                               void* tables, uint64_t table_bytes,
+                               const sd_nemo_moe_split* split);
+
 #ifdef __cplusplus
 }
 #endif
