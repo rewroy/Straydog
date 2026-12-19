@@ -143,6 +143,85 @@ __global__ void __launch_bounds__(256) gemv_q8_quantize_global(
                   gemv_q8_needs_sum(kind) ? scales + groups + group : nullptr);
 }
 
+__host__ __device__ constexpr size_t gemv_q8_bytes_per_256(int kind) {
+    return kind == 8 ? 272 : kind == 12 ? 144 : kind == 13 ? 176 : kind == 14 ? 210 : 136;
+}
+
+// K-tiled LDS consumer over pre-quantized `stage`: keeps LDS tiny (7-12 KiB -> full CU/SM occupancy)
+// while moving the 48-instruction/unit `x` reads off the VMEM pipe onto LDS (ds_read_b128) with
+// zero redundant float->int8 quantization and exact bitwise parity with V = 1.
+template<int kind, int V>
+__global__ void __launch_bounds__(256) gemv_q8_global_tiled(
+    FixedGemv list, const uint32_t* stage, size_t tile_cols, float* output) { SD_KERNEL_ACQUIRE;
+    extern __shared__ __align__(16) uint32_t tile_lds[];
+    constexpr size_t unit_elems = GemvQ8<kind>::elements;
+    constexpr size_t unit_groups = gemv_q8_unit_groups(kind);
+    constexpr uint32_t pad = gemv_q8_pad(kind);
+    constexpr bool needs_sum = gemv_q8_needs_sum(kind);
+    constexpr size_t bytes_256 = gemv_q8_bytes_per_256(kind);
+
+    const size_t wave = size_t(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
+    const GemvItem& item = gemv_q8_item(list, wave);
+    const Matrix& m = item.matrix;
+    const unsigned lanes = item.lanes;
+    const unsigned lane = threadIdx.x % 32, sub = lane % lanes;
+    const size_t first_row = (wave - item.first_wave) * (32 / lanes);
+    const size_t row = first_row + lane / lanes;
+
+    const size_t cols = m.cols;
+    const size_t units = cols / unit_elems;
+    const size_t global_groups = cols / 32;
+    const size_t global_vwords = cols / 4;
+    const size_t global_stride = global_vwords + global_groups * (needs_sum ? 2 : 1);
+    const float* global_xd = reinterpret_cast<const float*>(stage + global_vwords);
+
+    const size_t tile_units = tile_cols / unit_elems;
+    const size_t tile_groups = tile_cols / 32;
+    const size_t tile_vwords = gemv_q8_value_words(tile_cols, kind);
+    const size_t tile_stride = gemv_q8_vector_words(tile_cols, kind);
+    float* tile_xd = reinterpret_cast<float*>(tile_lds + tile_vwords);
+    const GemvQ8Input tile_in{tile_lds, tile_xd, needs_sum ? tile_xd + tile_groups : nullptr, tile_stride};
+
+    const uint8_t* row_base = row < m.rows ? m.data + row * m.row_bytes : nullptr;
+    float sum[V] = {};
+
+    for (size_t u0 = 0; u0 < units; u0 += tile_units) {
+        const size_t u_cnt = (units - u0 < tile_units) ? (units - u0) : tile_units;
+        const size_t g0 = u0 * unit_groups;
+        const size_t g_cnt = u_cnt * unit_groups;
+        for (size_t at = threadIdx.x; at < size_t(V) * g_cnt; at += blockDim.x) {
+            const size_t v = at / g_cnt;
+            const size_t g = at % g_cnt;
+            const uint4* src4 = reinterpret_cast<const uint4*>(stage + v * global_stride + (g0 + g) * 8);
+            uint4* dst4 = reinterpret_cast<uint4*>(tile_lds + v * tile_stride + gemv_q8_group_word<kind>(g));
+            dst4[0] = src4[0];
+            dst4[1] = src4[1];
+            const float* g_sc = global_xd + v * global_stride;
+            float* t_sc = tile_xd + v * tile_stride;
+            t_sc[g] = g_sc[g0 + g];
+            if constexpr (needs_sum) t_sc[tile_groups + g] = g_sc[global_groups + g0 + g];
+        }
+        __syncthreads();
+        if (row_base) {
+            const uint8_t* data_tile = row_base + ((u0 * unit_elems) / 256) * bytes_256;
+            for (size_t lu = sub; lu < u_cnt; lu += lanes) {
+                float r[V];
+                GemvQ8<kind>::template dots<V, pad>(data_tile, lu, tile_in, r);
+                #pragma unroll
+                for (int v = 0; v < V; ++v) sum[v] += r[v];
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        float total = sum[v];
+        for (unsigned offset = lanes / 2; offset; offset /= 2) total += __shfl_xor(total, offset, 32);
+        if (sub == 0 && row < m.rows) gemv_store(m, row, v, total, output, list.output_stride, list.residual);
+    }
+}
+
 template<int kind, int V>
 __global__ void __launch_bounds__(256) gemv_q8_global_kind(FixedGemv list, const uint32_t* stage, float* output) { SD_KERNEL_ACQUIRE;
     const size_t cols = list.items[0].matrix.cols;
@@ -301,7 +380,19 @@ template<int kind, int V> void launch_gemv_q8_global_kind(unsigned blocks, hipSt
     const size_t total = size_t(V) * (first.cols / 32);
     const unsigned qblocks = unsigned((total + 255) / 256);
     gemv_q8_quantize_global<kind, V><<<qblocks, 256, 0, stream>>>(input, first.input_offset, list.input_stride, first.cols, stage);
-    gemv_q8_global_kind<kind, V><<<blocks, 256, 0, stream>>>(list, stage, output);
+    unsigned max_lanes = 1;
+    for (unsigned i = 0; i < list.count; ++i) {
+        if (list.items[i].lanes > max_lanes) max_lanes = list.items[i].lanes;
+    }
+    const size_t min_tile = size_t(max_lanes) * GemvQ8<kind>::elements;
+    size_t tile_cols = 1024;
+    while (tile_cols < min_tile) tile_cols *= 2;
+    const size_t tile_lds = size_t(V) * gemv_q8_vector_words(tile_cols, kind) * 4;
+    if (tile_cols % 256 == 0 && tile_lds <= 24576) {
+        gemv_q8_global_tiled<kind, V><<<blocks, 256, tile_lds, stream>>>(list, stage, tile_cols, output);
+    } else {
+        gemv_q8_global_kind<kind, V><<<blocks, 256, 0, stream>>>(list, stage, output);
+    }
 }
 template<int V> void launch_gemv_q8_mixed(unsigned blocks, size_t lds, hipStream_t stream, const FixedGemv& list, const float* input, float* output) {
     gemv_q8_mixed<V><<<blocks, 256, lds, stream>>>(list, input, output);
