@@ -113,7 +113,21 @@ pub(super) struct DFlashDrafter {
     pub ring_begin: usize,
     pub ring_end: usize,
     pub tap_cap: usize,
+    /// Deferred prefill tap `(base_pos, rows)` still sitting in `df_shard.tap` not yet ingested into
+    /// the DFlash2 KV ring; discarded for free if a subsequent `>= sliding_window` prefill batch arrives.
+    pending_tap: Option<(usize, usize)>,
     graph_warm: [bool; MAX_VERIFY_ROWS + 1],
+    ingest_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
+}
+
+fn promote_dense_f16(gpu: &mut Backend, m: Dense) -> Result<Dense> {
+    if m.kind == 1 {
+        return Ok(m);
+    }
+    let f16_buf = gpu.buffer(m.rows * m.cols * 2)?;
+    gpu.test_expand(&m.buffer, m.kind, m.rows, m.cols, &f16_buf, false)?;
+    gpu.release_buffer(m.buffer)?;
+    Ok(Dense { buffer: f16_buf, kind: 1, rows: m.rows, cols: m.cols })
 }
 
 fn validate_dflash_file(path: &Path, expected_width: Option<usize>) -> bool {
@@ -320,6 +334,20 @@ impl DFlashDrafter {
             )?;
             let rope_freqs = gpu.upload_bytes(freqs_bytes)?;
 
+            // When the GPU has ample spare VRAM (>= exact F16 size + 2 GiB headroom, e.g. 2xR9700
+            // with ~18 GiB free), pre-expand DFlash2's 5-layer block_size=16 projection matrices to
+            // native F16 once at load time so drafting skips weight expansion on every speculative step.
+            let f16_bytes = (hp.layers
+                * (q_share * hp.head_dim * hp.width * 2 + ffn_share * hp.width * 3)
+                * 2) as u64;
+            let pre_expand_f16 = gpu
+                .memory()
+                .ok()
+                .is_some_and(|(used, budget)| budget.saturating_sub(used) >= f16_bytes + (2u64 << 30));
+            let maybe_f16 = |gpu: &mut Backend, m: Dense| -> Result<Dense> {
+                if pre_expand_f16 { promote_dense_f16(gpu, m) } else { Ok(m) }
+            };
+
             let mut layers = Vec::with_capacity(hp.layers);
             for l in 0..hp.layers {
                 let pfx = |s: &str| format!("blk.{l}.{s}");
@@ -331,17 +359,22 @@ impl DFlashDrafter {
                 let attn_conv_base = load_f32(gpu, "attn_conv_base")?;
                 let attn_conv_proj = upload_dense_rows(gpu, &get(&pfx("attn_conv_proj.weight"))?, &pfx("attn_conv_proj.weight"), 0, hp.conv_proj_dim(), false)?;
                 let attn_q = upload_dense_rows(gpu, &get(&pfx("attn_q.weight"))?, &pfx("attn_q.weight"), q_first * hp.head_dim, q_share * hp.head_dim, false)?;
+                let attn_q = maybe_f16(gpu, attn_q)?;
                 let attn_k = upload_dense_rows(gpu, &get(&pfx("attn_k.weight"))?, &pfx("attn_k.weight"), kv_first * hp.head_dim, kv_share * hp.head_dim, false)?;
                 let attn_v = upload_dense_rows(gpu, &get(&pfx("attn_v.weight"))?, &pfx("attn_v.weight"), kv_first * hp.head_dim, kv_share * hp.head_dim, false)?;
                 let attn_q_norm = load_f32(gpu, "attn_q_norm.weight")?;
                 let attn_k_norm = load_f32(gpu, "attn_k_norm.weight")?;
                 let attn_output = upload_dense_cols(gpu, &get(&pfx("attn_output.weight"))?, &pfx("attn_output.weight"), q_first * hp.head_dim, q_share * hp.head_dim, false)?;
+                let attn_output = maybe_f16(gpu, attn_output)?;
                 let ffn_norm = load_f32(gpu, "ffn_norm.weight")?;
                 let ffn_conv_base = load_f32(gpu, "ffn_conv_base")?;
                 let ffn_conv_proj = upload_dense_rows(gpu, &get(&pfx("ffn_conv_proj.weight"))?, &pfx("ffn_conv_proj.weight"), 0, hp.conv_proj_dim(), false)?;
                 let ffn_gate = upload_dense_rows(gpu, &get(&pfx("ffn_gate.weight"))?, &pfx("ffn_gate.weight"), ffn_first, ffn_share, false)?;
+                let ffn_gate = maybe_f16(gpu, ffn_gate)?;
                 let ffn_up = upload_dense_rows(gpu, &get(&pfx("ffn_up.weight"))?, &pfx("ffn_up.weight"), ffn_first, ffn_share, false)?;
+                let ffn_up = maybe_f16(gpu, ffn_up)?;
                 let ffn_down = upload_dense_cols(gpu, &get(&pfx("ffn_down.weight"))?, &pfx("ffn_down.weight"), ffn_first, ffn_share, false)?;
+                let ffn_down = maybe_f16(gpu, ffn_down)?;
 
                 let ring_bytes = (hp.sliding_window * kv_share * hp.head_dim * 2) as u64;
                 let k_ring = gpu.buffer(ring_bytes)?;
@@ -421,26 +454,119 @@ impl DFlashDrafter {
             ring_begin: 0,
             ring_end: 0,
             tap_cap,
+            pending_tap: None,
             graph_warm: [false; MAX_VERIFY_ROWS + 1],
+            ingest_graph_warm: [false; MAX_VERIFY_ROWS + 1],
         })
     }
 
     pub fn reset(&mut self, floor_pos: usize) {
         self.ring_begin = floor_pos;
         self.ring_end = floor_pos;
+        self.pending_tap = None;
+    }
+
+    /// Record a completed `forward` batch's tap as pending without immediately running `df.fc` + K/V
+    /// projection; if another full-window batch follows immediately (multi-batch prefill), it skips
+    /// projecting discarded intermediate tokens altogether.
+    pub fn defer_tap(&mut self, base_pos: usize, rows: usize) {
+        self.pending_tap = Some((base_pos, rows));
+    }
+
+    /// Before overwriting `df_shard.tap` with a new batch of `next_rows`: discard any pending tap
+    /// if `next_rows >= sliding_window`, otherwise flush it into the KV ring first.
+    pub fn prepare_for_tap(&mut self, shards: &mut [Shard], next_rows: usize, half: bool) -> Result<()> {
+        if let Some((base_pos, rows)) = self.pending_tap.take() {
+            if next_rows < self.hp.sliding_window {
+                self.ingest(shards, base_pos, rows, half)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Flush any deferred tap into the DFlash2 KV ring (called before drafting).
+    pub fn flush_pending(&mut self, shards: &mut [Shard], half: bool) -> Result<()> {
+        if let Some((base_pos, rows)) = self.pending_tap.take() {
+            self.ingest(shards, base_pos, rows, half)?;
+        }
+        Ok(())
     }
 
     /// Ingest the trailing `min(rows, sliding_window)` tapped target-layer features
     /// (written at positions `base_pos..base_pos + rows`) into every DFlash2 layer's FP16 KV ring.
-    /// Chunks `fc` into slices of at most 256 rows so `feat_dim = 33,280` never exceeds 64 MiB scratch.
+    /// Chunks `fc` into slices of at most 256 rows so `feat_dim = 33,280` never exceeds 64 MiB scratch,
+    /// and graph-captures small decode/verify ingests (`keep <= MAX_VERIFY_ROWS`).
     pub fn ingest(&mut self, shards: &mut [Shard], base_pos: usize, rows: usize, half: bool) -> Result<()> {
         if rows == 0 {
             return Ok(());
         }
-        let n = rows.min(self.tap_cap);
-        let skip = n.saturating_sub(self.hp.sliding_window);
-        let keep = n - skip;
-        let start_pos = base_pos + skip;
+        let copy_rows = rows.min(self.tap_cap);
+        let tap_base_pos = base_pos + (rows - copy_rows);
+        let skip = copy_rows.saturating_sub(self.hp.sliding_window);
+        let keep = copy_rows - skip;
+        let start_pos = tap_base_pos + skip;
+
+        let positions: Vec<i32> = (0..keep).map(|i| (start_pos + i) as i32).collect();
+        for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
+            shard.gpu.write_buffer(&df.ingest_pos, 0, &positions)?;
+        }
+
+        let can_graph = skip == 0 && keep >= 1 && keep <= MAX_VERIFY_ROWS;
+        if can_graph {
+            let key = 300u64 + keep as u64;
+            if !self.ingest_graph_warm[keep] {
+                self.run_ingest_body(shards, skip, keep, half)?;
+                self.ingest_graph_warm[keep] = true;
+            } else {
+                let mut gpus: Vec<&mut Backend> = shards.iter_mut().map(|s| &mut s.gpu).collect();
+                let replayed = Backend::graph_run_all(&mut gpus, key)?;
+                if !replayed {
+                    let mut begun = 0usize;
+                    let mut begin_err = None;
+                    for shard in shards.iter_mut() {
+                        match shard.gpu.graph_begin() {
+                            Ok(()) => begun += 1,
+                            Err(err) => {
+                                begin_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(err) = begin_err {
+                        for shard in shards[..begun].iter_mut() {
+                            let _ = shard.gpu.graph_end(key, false);
+                        }
+                        return Err(err);
+                    }
+                    let recorded = self.run_ingest_body(shards, skip, keep, half);
+                    let keep_graph = recorded.is_ok();
+                    for shard in shards.iter_mut() {
+                        shard.gpu.graph_end(key, keep_graph)?;
+                    }
+                    recorded?;
+                    let mut gpus: Vec<&mut Backend> = shards.iter_mut().map(|s| &mut s.gpu).collect();
+                    if !Backend::graph_run_all(&mut gpus, key)? {
+                        return Err("recorded Muse-Glimmer DFlash2 ingest graph went missing".into());
+                    }
+                }
+            }
+        } else {
+            self.run_ingest_body(shards, skip, keep, half)?;
+        }
+
+        if self.ring_begin == self.ring_end || start_pos > self.ring_end {
+            self.ring_begin = start_pos;
+        } else {
+            self.ring_begin = self.ring_begin.min(start_pos);
+        }
+        self.ring_end = start_pos + keep;
+        if self.ring_end > self.ring_begin + self.hp.sliding_window {
+            self.ring_begin = self.ring_end - self.hp.sliding_window;
+        }
+        Ok(())
+    }
+
+    fn run_ingest_body(&mut self, shards: &mut [Shard], skip: usize, keep: usize, half: bool) -> Result<()> {
         let feat_dim = (self.hp.target_layers.len() * self.hp.width) as u64;
         let w = self.hp.width as u64;
         let head_dim = self.hp.head_dim as u64;
@@ -463,16 +589,15 @@ impl DFlashDrafter {
                     half,
                 )?;
             }
-            let positions: Vec<i32> = (0..keep).map(|i| (start_pos + i) as i32).collect();
-            shard.gpu.write_buffer(&df.ingest_pos, 0, &positions)?;
             shard.gpu.rms_norm(df.ctx.base(), &df.enc_norm, keep as u64, w, self.hp.rms_eps, df.ctx.base())?;
 
+            let kv_stride = (df.kv_share * self.hp.head_dim) as u64;
             for ly in &df.layers {
                 let kv_items = [
                     as_linear(&ly.attn_k, df.ctx.base(), df.ctx_k.base()),
                     as_linear(&ly.attn_v, df.ctx.base(), df.ctx_v.base()),
                 ];
-                shard.gpu.linears(&kv_items, keep as u64, w, 0, &shard.work.scratch)?;
+                shard.gpu.linears(&kv_items, keep as u64, w, kv_stride, &shard.work.scratch)?;
                 shard.gpu.rms_norm(df.ctx_k.base(), &ly.attn_k_norm, (keep * df.kv_share) as u64, head_dim, self.hp.rms_eps, df.ctx_k.base())?;
                 // DFlash backbone uses NeoX split-half RoPE (`LLAMA_ROPE_TYPE_NEOX`).
                 shard.gpu.rope_halves(df.ctx_k.base(), keep as u64, df.kv_share as u64, head_dim, head_dim, &df.ingest_pos, &df.rope_freqs)?;
@@ -489,16 +614,6 @@ impl DFlashDrafter {
                     true,
                 )?;
             }
-        }
-
-        if self.ring_begin == self.ring_end || start_pos > self.ring_end {
-            self.ring_begin = start_pos;
-        } else {
-            self.ring_begin = self.ring_begin.min(start_pos);
-        }
-        self.ring_end = start_pos + keep;
-        if self.ring_end > self.ring_begin + self.hp.sliding_window {
-            self.ring_begin = self.ring_end - self.hp.sliding_window;
         }
         Ok(())
     }

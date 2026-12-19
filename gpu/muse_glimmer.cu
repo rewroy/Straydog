@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace sdgpu {
@@ -153,6 +154,74 @@ __global__ void __launch_bounds__(256) muse_post_add_pre_norm_kernel(
     float* x_r = x + row * width;
 
     __shared__ float warp_ss[8];
+
+    // Vectorized float4 fast path (width % 4 == 0 && width <= 8192, e.g. Muse-Glimmer width=6656):
+    // 4x fewer load/store instructions and 128-bit coalesced accesses; keeps updated x in registers.
+    if ((width & 3u) == 0 && width <= 8192) {
+        const size_t w4 = width >> 2;
+        const float4* sub4 = reinterpret_cast<const float4*>(sub_r);
+        const float4* post4 = reinterpret_cast<const float4*>(post_w);
+        float4* x4 = reinterpret_cast<float4*>(x_r);
+
+        float ss = 0.0f;
+        for (size_t c = tid; c < w4; c += 256) {
+            const float4 v = sub4[c];
+            ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
+        }
+        #pragma unroll
+        for (unsigned off = 16; off > 0; off >>= 1) ss += __shfl_xor(ss, off, 32);
+        if (lane == 0) warp_ss[warp] = ss;
+        __syncthreads();
+        float total_ss = (tid < 8) ? warp_ss[tid] : 0.0f;
+        #pragma unroll
+        for (unsigned off = 4; off > 0; off >>= 1) total_ss += __shfl_xor(total_ss, off, 32);
+        if (tid == 0) warp_ss[0] = rsqrtf(total_ss / float(width) + post_eps);
+        __syncthreads();
+        const float inv_post = warp_ss[0];
+
+        float4 reg_x[8];
+        float ss_x = 0.0f;
+        int k = 0;
+        for (size_t c = tid; c < w4; c += 256, ++k) {
+            const float4 sv = sub4[c];
+            const float4 pw = post4[c];
+            const float4 xv = x4[c];
+            const float4 nx = make_float4(
+                fmaf(sv.x * inv_post, pw.x, xv.x),
+                fmaf(sv.y * inv_post, pw.y, xv.y),
+                fmaf(sv.z * inv_post, pw.z, xv.z),
+                fmaf(sv.w * inv_post, pw.w, xv.w));
+            x4[c] = nx;
+            reg_x[k] = nx;
+            ss_x = fmaf(nx.x, nx.x, fmaf(nx.y, nx.y, fmaf(nx.z, nx.z, fmaf(nx.w, nx.w, ss_x))));
+        }
+        if (!pre_w || !out_normed) return;
+
+        #pragma unroll
+        for (unsigned off = 16; off > 0; off >>= 1) ss_x += __shfl_xor(ss_x, off, 32);
+        if (lane == 0) warp_ss[warp] = ss_x;
+        __syncthreads();
+        float total_x = (tid < 8) ? warp_ss[tid] : 0.0f;
+        #pragma unroll
+        for (unsigned off = 4; off > 0; off >>= 1) total_x += __shfl_xor(total_x, off, 32);
+        if (tid == 0) warp_ss[0] = rsqrtf(total_x / float(width) + pre_eps);
+        __syncthreads();
+        const float inv_pre = warp_ss[0];
+
+        const float4* pre4 = reinterpret_cast<const float4*>(pre_w);
+        float4* out4 = reinterpret_cast<float4*>(out_normed + row * width);
+        k = 0;
+        for (size_t c = tid; c < w4; c += 256, ++k) {
+            const float4 pw = pre4[c];
+            const float4 nx = reg_x[k];
+            out4[c] = make_float4(
+                nx.x * inv_pre * pw.x,
+                nx.y * inv_pre * pw.y,
+                nx.z * inv_pre * pw.z,
+                nx.w * inv_pre * pw.w);
+        }
+        return;
+    }
 
     // Pass 1: sum of squares of sub_out[row]
     float ss = 0.0f;
@@ -1099,11 +1168,11 @@ int sd_op_muse_tap_copy(void* handle, const float* x, float* tap,
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
 
-int sd_op_muse_gqa_attention(void* handle, const float* q, const void* k_cache, const void* v_cache,
-                             uint64_t cache_rows, const int32_t* positions, uint64_t window,
-                             const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
-                             uint64_t head_dim, float scale, float* scratch, uint64_t scratch_bytes,
-                             float* out) {
+static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_cache, const void* v_cache,
+                                   uint64_t cache_rows, const int32_t* positions, int64_t pos0_hint, uint64_t window,
+                                   const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
+                                   uint64_t head_dim, float scale, float* scratch, uint64_t scratch_bytes,
+                                   float* out) {
     try {
         auto& d = device(handle);
         if (!rows || !heads || !kv_heads) return 0;
@@ -1133,24 +1202,34 @@ int sd_op_muse_gqa_attention(void* handle, const float* q, const void* k_cache, 
 
         // Prefill fast path (rows >= 16, outside graph capture): tiled online-softmax Flash-GQA
         // using FP16xFP16->FP32 hipblasGemmStridedBatchedEx (RDNA4 WMMA / CUDA Tensor Cores).
+        // Pick the largest (B_q, TILE_K) that fits inside scratch_bytes to maximize WMMA saturation
+        // and cut host launch overhead by up to 4x on 16K-71K contexts!
         if (!d.op_recording && d.blas && rows >= 16 && scratch) {
-            constexpr size_t TILE_K = 512;
             auto a256 = [](size_t v) { return (v + 255) & ~size_t(255); };
-            size_t bq_chosen = 0;
+            size_t bq_chosen = 0, tk_chosen = 0;
             size_t off_kt = 0, off_vt = 0, off_s = 0, off_p = 0, off_o = 0, off_ml = 0, total_need = 0;
-            for (size_t cand_bq : {size_t(256), size_t(128), size_t(64)}) {
-                const size_t bq = std::min<size_t>(cand_bq, size_t(rows));
+            const std::pair<size_t, size_t> configs[] = {
+                {512, 1024},
+                {256, 1024},
+                {256, 512},
+                {128, 512},
+                {64, 512},
+            };
+            for (const auto& cfg : configs) {
+                const size_t bq = std::min<size_t>(cfg.first, size_t(rows));
+                const size_t tk = cfg.second;
                 const size_t mq = bq * size_t(q_per_kv);
                 const size_t sz_qh = a256(size_t(kv_heads) * mq * 128 * sizeof(__half));
-                const size_t sz_kt = a256(size_t(kv_heads) * TILE_K * 128 * sizeof(__half));
-                const size_t sz_vt = a256(size_t(kv_heads) * TILE_K * 128 * sizeof(__half));
-                const size_t sz_s = a256(size_t(kv_heads) * mq * TILE_K * sizeof(float));
-                const size_t sz_p = a256(size_t(kv_heads) * mq * TILE_K * sizeof(__half));
+                const size_t sz_kt = a256(size_t(kv_heads) * tk * 128 * sizeof(__half));
+                const size_t sz_vt = a256(size_t(kv_heads) * tk * 128 * sizeof(__half));
+                const size_t sz_s = a256(size_t(kv_heads) * mq * tk * sizeof(float));
+                const size_t sz_p = a256(size_t(kv_heads) * mq * tk * sizeof(__half));
                 const size_t sz_o = a256(size_t(kv_heads) * mq * 128 * sizeof(float));
                 const size_t sz_ml = a256(size_t(kv_heads) * mq * 2 * sizeof(float));
                 const size_t need = sz_qh + sz_kt + sz_vt + sz_s + sz_p + sz_o + sz_ml;
                 if (need <= size_t(scratch_bytes)) {
                     bq_chosen = bq;
+                    tk_chosen = tk;
                     off_kt = sz_qh;
                     off_vt = off_kt + sz_kt;
                     off_s = off_vt + sz_vt;
@@ -1165,8 +1244,16 @@ int sd_op_muse_gqa_attention(void* handle, const float* q, const void* k_cache, 
                 op_span(d, scratch, total_need, "muse_gqa_attention blas scratch");
                 const size_t n_rows = size_t(rows);
                 std::vector<int32_t> h_pos(n_rows);
-                check(hipMemcpyAsync(h_pos.data(), positions, n_rows * sizeof(int32_t), hipMemcpyDeviceToHost, d.stream));
-                check(hipStreamSynchronize(d.stream));
+                if (pos0_hint >= 0) {
+                    // Sequential host-known positions [pos0, pos0 + rows): ZERO hipMemcpyAsync / hipStreamSynchronize,
+                    // keeping multi-GPU prefill 100% asynchronous across all layers!
+                    for (size_t i = 0; i < n_rows; ++i) {
+                        h_pos[i] = int32_t(pos0_hint + int64_t(i));
+                    }
+                } else {
+                    check(hipMemcpyAsync(h_pos.data(), positions, n_rows * sizeof(int32_t), hipMemcpyDeviceToHost, d.stream));
+                    check(hipStreamSynchronize(d.stream));
+                }
 
                 uint8_t* base = reinterpret_cast<uint8_t*>(scratch);
                 __half* q_h = reinterpret_cast<__half*>(base);
@@ -1199,8 +1286,8 @@ int sd_op_muse_gqa_attention(void* handle, const float* q, const void* k_cache, 
                         scale, q_h, o_acc, ml_buf);
                     check(hipGetLastError());
 
-                    for (size_t k_base = min_start; k_base < max_n_kv; k_base += TILE_K) {
-                        const size_t tile_len = std::min<size_t>(TILE_K, max_n_kv - k_base);
+                    for (size_t k_base = min_start; k_base < max_n_kv; k_base += tk_chosen) {
+                        const size_t tile_len = std::min<size_t>(tk_chosen, max_n_kv - k_base);
                         // 8-element (16-byte) aligned leading dimension for Tensor Core / WMMA GEMMs.
                         const size_t ld_tile = (tile_len + 7) & ~size_t(7);
                         // Gather contiguous FP16 K/V tile [kv_heads, tile_len, 128] (handling SWA ring wrap).
@@ -1289,6 +1376,24 @@ int sd_op_muse_gqa_attention(void* handle, const float* q, const void* k_cache, 
         }
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_muse_gqa_attention(void* handle, const float* q, const void* k_cache, const void* v_cache,
+                             uint64_t cache_rows, const int32_t* positions, uint64_t window,
+                             const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
+                             uint64_t head_dim, float scale, float* scratch, uint64_t scratch_bytes,
+                             float* out) {
+    return muse_gqa_attention_impl(handle, q, k_cache, v_cache, cache_rows, positions, -1, window, gate,
+                                   rows, heads, kv_heads, head_dim, scale, scratch, scratch_bytes, out);
+}
+
+int sd_op_muse_gqa_attention_prefill(void* handle, const float* q, const void* k_cache, const void* v_cache,
+                                     uint64_t cache_rows, const int32_t* positions, uint64_t pos0, uint64_t window,
+                                     const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
+                                     uint64_t head_dim, float scale, float* scratch, uint64_t scratch_bytes,
+                                     float* out) {
+    return muse_gqa_attention_impl(handle, q, k_cache, v_cache, cache_rows, positions, int64_t(pos0), window, gate,
+                                   rows, heads, kv_heads, head_dim, scale, scratch, scratch_bytes, out);
 }
 
 int sd_op_muse_logit_softcap(void* handle, float* logits, uint64_t count, float scale, float softcap) {

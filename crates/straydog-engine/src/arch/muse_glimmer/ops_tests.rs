@@ -696,6 +696,14 @@ fn muse_gqa_blas_prefill_and_verify_parity_match_cpu() {
     assert!(max_abs_diff(&got_full, &ref_full) < 2e-3, "BLAS-Flash-GQA full diff {}", max_abs_diff(&got_full, &ref_full));
     assert!(max_abs_diff(&got_swa, &ref_swa) < 2e-3, "BLAS-Flash-GQA SWA diff {}", max_abs_diff(&got_swa, &ref_swa));
 
+    // 1b. Zero-sync contiguous prefill entry (pos0) must match muse_gqa_attention bitwise.
+    let d_out_full_p = gpu.buffer((rows * heads * dim * 4) as u64).unwrap();
+    let d_out_swa_p = gpu.buffer((rows * heads * dim * 4) as u64).unwrap();
+    gpu.muse_gqa_attention_prefill(d_q.base(), d_k_full.base(), d_v_full.base(), ctx_len as u64, d_qp.base(), row0 as u64, 0, Some(d_g.base()), rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, Some(&d_scratch), d_out_full_p.base()).unwrap();
+    gpu.muse_gqa_attention_prefill(d_q.base(), d_k_swa.base(), d_v_swa.base(), ring_rows as u64, d_qp.base(), row0 as u64, window as u64, Some(d_g.base()), rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, Some(&d_scratch), d_out_swa_p.base()).unwrap();
+    assert_eq!(read_f32(&mut gpu, &d_out_full_p, rows * heads * dim), got_full, "prefill pos0 full differed");
+    assert_eq!(read_f32(&mut gpu, &d_out_swa_p, rows * heads * dim), got_swa, "prefill pos0 SWA differed");
+
     // 2. Bitwise parity between rows=6 split-K verify and rows=1 split-K decode
     let d_v6 = gpu.buffer((6 * heads * dim * 4) as u64).unwrap();
     let d_v1 = gpu.buffer((heads * dim * 4) as u64).unwrap();

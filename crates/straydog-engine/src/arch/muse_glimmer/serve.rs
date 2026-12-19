@@ -255,10 +255,8 @@ impl served::Engines for Engines {
 fn pick_batch(settings: &Settings, min_budget: u64) -> usize {
     let max_for_vram = if min_budget >= (28 << 30) {
         2048
-    } else if min_budget >= (12 << 30) {
-        1024
     } else if min_budget >= (8 << 30) {
-        512
+        1024
     } else {
         256
     };
@@ -309,7 +307,7 @@ pub fn place(
         None
     };
     let dflash_vram = match &dflash_path {
-        Some(p) => estimate_dflash_vram_bytes(p, parts, batch.max(MAX_VERIFY_ROWS)).unwrap_or(0),
+        Some(p) => estimate_dflash_vram_bytes(p, parts, batch.min(1024).max(MAX_VERIFY_ROWS)).unwrap_or(0),
         None => 0,
     };
     let usable_min = min_vram.saturating_sub(RESERVE).saturating_sub(dflash_vram);

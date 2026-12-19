@@ -241,6 +241,14 @@ const __half* kept_expansion(Device& d, const Matrix& matrix) {
 void op_linear_half(Device& d, const Matrix& matrix, const __half* half_input, size_t steps, float* output, size_t output_stride,
                     float* scratch, size_t scratch_bytes) {
     const size_t rows = matrix.rows, cols = matrix.cols, row_bytes = matrix.row_bytes;
+    if (matrix.kind == 1) {
+        const float alpha = 1, beta = 0;
+        blas_check(hipblasGemmEx(d.blas, HIPBLAS_OP_T, HIPBLAS_OP_N, int(rows), int(steps), int(cols), &alpha,
+                                 reinterpret_cast<const __half*>(matrix.data), HIP_R_16F, int(cols),
+                                 half_input, HIP_R_16F, int(cols), &beta, output, HIP_R_32F, int(output_stride),
+                                 HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+        return;
+    }
     if (const __half* kept = kept_expansion(d, matrix)) {
         const float alpha = 1, beta = 0;
         blas_check(hipblasGemmEx(d.blas, HIPBLAS_OP_T, HIPBLAS_OP_N, int(rows), int(steps), int(cols), &alpha, kept, HIP_R_16F, int(cols),

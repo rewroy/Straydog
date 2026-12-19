@@ -1273,6 +1273,16 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_op_sum_devices_half(
+        handles: *const *mut ::std::os::raw::c_void,
+        outs: *const *mut f32,
+        parts: *const *const f32,
+        halves: *const *mut ::std::os::raw::c_void,
+        devices: u64,
+        count: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_op_sum_devices_start(
         handles: *const *mut ::std::os::raw::c_void,
         parts: *const *const f32,
@@ -1619,6 +1629,18 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn sd_op_linear_link_sum(
+        handle: *mut ::std::os::raw::c_void,
+        weights: *const ::std::os::raw::c_void,
+        kind: ::std::os::raw::c_int,
+        rows: u64,
+        cols: u64,
+        input: *const f32,
+        part: *mut f32,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_linear_link_sum_set(
         handle: *mut ::std::os::raw::c_void,
         weights: *const ::std::os::raw::c_void,
         kind: ::std::os::raw::c_int,
@@ -4058,6 +4080,27 @@ unsafe extern "C" {
         v_cache: *const ::std::os::raw::c_void,
         cache_rows: u64,
         positions: *const i32,
+        window: u64,
+        gate: *const f32,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        scratch: *mut f32,
+        scratch_bytes: u64,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_gqa_attention_prefill(
+        handle: *mut ::std::os::raw::c_void,
+        q: *const f32,
+        k_cache: *const ::std::os::raw::c_void,
+        v_cache: *const ::std::os::raw::c_void,
+        cache_rows: u64,
+        positions: *const i32,
+        pos0: u64,
         window: u64,
         gate: *const f32,
         rows: u64,

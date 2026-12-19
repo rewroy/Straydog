@@ -391,6 +391,7 @@ int sd_op_experts_table(void* handle, const uint64_t* table, uint64_t count, con
    order), each device's stream waiting for the others' parts and reading them over peer access.
    A part must stay unchanged until every device's sum has run; an out is never a part. */
 int sd_op_sum_devices(void* const* handles, float* const* outs, const float* const* parts, uint64_t devices, uint64_t count);
+int sd_op_sum_devices_half(void* const* handles, float* const* outs, const float* const* parts, void* const* halves, uint64_t devices, uint64_t count);
 /* sd_op_sum_devices in two halves (two devices): start copies each other device's `count` values of its part into the device's inbox on a
    copy engine, behind the work queued so far on both; finish makes each device's stream wait for the copies and sums the parts in
    device order (sd_op_sum_devices's bits). A start is finished before the next one; inboxes are left alone in between. */
@@ -495,6 +496,7 @@ int sd_link_sums(void* first, void* second, uint64_t capacity);
    part + the other's): sd_op_linear_link_sum, one vector through rows x cols into part;
    sd_op_experts_table_link_sum, sd_op_experts_table of one row (clamp 0, accumulating into part). */
 int sd_op_linear_link_sum(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols, const float* input, float* part, float* out);
+int sd_op_linear_link_sum_set(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols, const float* input, float* part, float* out);
 int sd_op_experts_table_link_sum(void* handle, const uint64_t* table, uint64_t count, const int32_t* ids, uint64_t slot_bytes, const uint64_t* offsets, const int* kinds, uint64_t hidden, uint64_t ffn, uint64_t top_k, const float* input, const float* weights, float* product, float* part, float* out);
 int sd_op_link_sum(void* handle, const float* part, uint64_t count, float* out, int accumulate);
 int sd_link_failed(void* handle);
@@ -1232,6 +1234,11 @@ int sd_op_muse_gqa_attention(void* handle, const float* q, const void* k_cache, 
                              const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
                              uint64_t head_dim, float scale, float* scratch, uint64_t scratch_bytes,
                              float* out);
+int sd_op_muse_gqa_attention_prefill(void* handle, const float* q, const void* k_cache, const void* v_cache,
+                                     uint64_t cache_rows, const int32_t* positions, uint64_t pos0, uint64_t window,
+                                     const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
+                                     uint64_t head_dim, float scale, float* scratch, uint64_t scratch_bytes,
+                                     float* out);
 int sd_op_muse_logit_softcap(void* handle, float* logits, uint64_t count, float scale, float softcap);
 int sd_op_muse_dflash_conv(void* handle, const float* x, const float* dyn, const float* base_kernel,
                            uint64_t rows, uint64_t width, uint64_t group_size,

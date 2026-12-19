@@ -116,6 +116,21 @@ pub fn sum_devices(devices: &[&Backend], outs: &[M], parts: &[P], count: u64) ->
     check(unsafe { ffi::sd_op_sum_devices(handles.as_ptr(), outs.as_ptr(), parts.as_ptr(), handles.len() as u64, count) })
 }
 
+/// FP16-transport [`sum_devices`]: rounds each device's `parts[i]` to FP16 into `halves[i]`
+/// (halving inter-GPU PCIe bandwidth on prefill) and sums all devices' halves identically into `outs[i]`.
+pub fn sum_devices_half(devices: &[&Backend], outs: &[M], parts: &[P], halves: &[M], count: u64) -> Result<()> {
+    if outs.len() != devices.len() || parts.len() != devices.len() || halves.len() != devices.len() {
+        return Err("a half device sum takes one out, part, and half buffer per device".into());
+    }
+    let handles: Vec<*mut c_void> = devices.iter().map(|device| device.handle()).collect();
+    let outs: Vec<*mut f32> = outs.iter().map(|out| out.cast()).collect();
+    let parts: Vec<*const f32> = parts.iter().map(|part| part.cast()).collect();
+    let halves: Vec<*mut c_void> = halves.to_vec();
+    check(unsafe {
+        ffi::sd_op_sum_devices_half(handles.as_ptr(), outs.as_ptr(), parts.as_ptr(), halves.as_ptr(), handles.len() as u64, count)
+    })
+}
+
 /// [`sum_devices`] of two devices in two halves: the start copies each device's `parts` (`count` values) into the other's `inboxes`
 /// on a copy engine, behind the work queued so far on both, while the devices compute on; the finish makes each device wait for
 /// the copies and sums its part and its inbox in device order into `outs` (the same bits as [`sum_devices`]). A start is finished
@@ -954,6 +969,15 @@ impl Backend {
         })
     }
 
+    /// Like [`linear_link_sum`](Self::linear_link_sum), but overwrites `out` (`accumulate = 0`) instead of adding into it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_link_sum_set(&mut self, weights: &Buffer, kind: u32, rows: u64, cols: u64, input: P, part: M, out: M) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_linear_link_sum_set(self.handle(), weights.pointer.cast_const(), kind as i32, rows, cols, input.cast(), part.cast(),
+                                           out.cast())
+        })
+    }
+
     /// [`experts_table`](Self::experts_table) of one row (clamp 0, accumulating into `part`), then
     /// `part` added into `out` as [`link_sum`](Self::link_sum) adds it, the sum in the down
     /// stage's launch where it takes it: the same results.
@@ -1655,6 +1679,51 @@ impl Backend {
                 v_cache,
                 cache_rows,
                 positions.cast(),
+                window,
+                gate.map_or(std::ptr::null(), |p| p.cast()),
+                rows,
+                heads,
+                kv_heads,
+                head_dim,
+                scale,
+                sp,
+                sb,
+                out.cast(),
+            )
+        })
+    }
+
+    /// Async sequential-position variant of [`muse_gqa_attention`](Self::muse_gqa_attention) for
+    /// prefill (`positions[i] == pos0 + i`): avoids any host readback or stream synchronization.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_gqa_attention_prefill(
+        &mut self,
+        q: P,
+        k_cache: P,
+        v_cache: P,
+        cache_rows: u64,
+        positions: P,
+        pos0: u64,
+        window: u64,
+        gate: Option<P>,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        scratch: Option<&Buffer>,
+        out: M,
+    ) -> Result<()> {
+        let (sp, sb) = scratch.map_or((std::ptr::null_mut(), 0), |b| (b.pointer.cast(), b.bytes));
+        check(unsafe {
+            ffi::sd_op_muse_gqa_attention_prefill(
+                self.handle(),
+                q.cast(),
+                k_cache,
+                v_cache,
+                cache_rows,
+                positions.cast(),
+                pos0,
                 window,
                 gate.map_or(std::ptr::null(), |p| p.cast()),
                 rows,

@@ -447,6 +447,7 @@ pub(super) fn sum_shards(
     link_cap: usize,
     n: usize,
     cols: usize,
+    half: bool,
     bufs: impl Fn(&Shard) -> (P, M),
 ) -> Result<()> {
     let count = (n * cols) as u64;
@@ -456,6 +457,12 @@ pub(super) fn sum_shards(
             shard.gpu.link_sum(part, count, out, false)?;
         }
         Ok(())
+    } else if half && n > MAX_VERIFY_ROWS && shards.iter().all(|s| s.work.scratch.bytes >= count * 2) {
+        let devs: Vec<&Backend> = shards.iter().map(|s| &s.gpu).collect();
+        let parts: Vec<P> = shards.iter().map(|s| bufs(s).0).collect();
+        let outs: Vec<M> = shards.iter().map(|s| bufs(s).1).collect();
+        let halves: Vec<M> = shards.iter().map(|s| s.work.scratch.base()).collect();
+        ops::sum_devices_half(&devs, &outs, &parts, &halves, count)
     } else {
         let devs: Vec<&Backend> = shards.iter().map(|s| &s.gpu).collect();
         let parts: Vec<P> = shards.iter().map(|s| bufs(s).0).collect();
@@ -770,7 +777,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
     /// Attach a companion DFlash2 GGUF drafter with an optional explicit draft count override.
     pub fn attach_dflash_with(&mut self, path: &Path, emit_override: Option<usize>) -> Result<(usize, usize)> {
-        let tap_cap = self.settings.batch.max(MAX_VERIFY_ROWS);
+        let tap_cap = self.settings.batch.min(1024).max(MAX_VERIFY_ROWS);
         let drafter = DFlashDrafter::load(path, &self.hp, &mut self.shards, tap_cap, emit_override)?;
         let bs = drafter.hp.block_size;
         let emit = drafter.emit_drafts;
@@ -816,6 +823,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let linked = self.linked;
         let pos = self.position;
         let df = self.dflash.as_mut().unwrap();
+        df.flush_pending(&mut self.shards, half)?;
         let drafted = df.draft(&mut self.shards, linked, &self.hp, &embs, anchor, block_size, emit_drafts, pos, half)?;
         self.draft_calls += 1;
         self.draft_seconds += t0.elapsed().as_secs_f64();
@@ -902,6 +910,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
             ));
         }
 
+        if let Some(df) = self.dflash.as_mut() {
+            df.prepare_for_tap(&mut self.shards, n, self.settings.half_gemm)?;
+        }
+
         let pos0 = self.position;
         let positions: Vec<i32> = (0..n).map(|i| (pos0 + i) as i32).collect();
         let decoded = self.decode_embeddings(tokens)?;
@@ -930,7 +942,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 (100u64 + n as u64, self.verify_graph_warm[n])
             };
             if !warm {
-                self.run_body(n, all_logits)?;
+                self.run_body(pos0, n, all_logits)?;
                 if can_graph_decode {
                     self.graph_warm = true;
                 } else {
@@ -957,7 +969,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         }
                         return Err(err);
                     }
-                    let recorded = self.run_body(n, all_logits);
+                    let recorded = self.run_body(pos0, n, all_logits);
                     let keep = recorded.is_ok();
                     for shard in &mut self.shards {
                         shard.gpu.graph_end(key, keep)?;
@@ -970,7 +982,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 }
             }
         } else {
-            self.run_body(n, all_logits)?;
+            self.run_body(pos0, n, all_logits)?;
         }
 
         self.position += n;
@@ -980,7 +992,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
             self.last_verify_base = Some(pos0);
             self.last_verify_len = n;
         } else if let Some(df) = self.dflash.as_mut() {
-            df.ingest(&mut self.shards, pos0, n, self.settings.half_gemm)?;
+            if n >= df.hp.sliding_window {
+                df.defer_tap(pos0, n);
+            } else {
+                df.ingest(&mut self.shards, pos0, n, self.settings.half_gemm)?;
+            }
         }
 
         let out_rows = if all_logits { n } else { 1 };
@@ -996,7 +1012,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         Ok(results)
     }
 
-    fn run_body(&mut self, n: usize, all_logits: bool) -> Result<()> {
+    fn run_body(&mut self, pos0: usize, n: usize, all_logits: bool) -> Result<()> {
         let w = self.hp.width as u64;
         let head_dim = self.hp.head_dim as u64;
         let attn_scale = 1.0f32 / (self.hp.head_dim as f32).sqrt();
@@ -1041,14 +1057,17 @@ impl<'a, T: Tensors> Engine<'a, T> {
         // 1. All 52 layers.
         for l in 0..self.hp.layers {
             // Optional DFlash2 target-layer input tap (`inpL` before layer `l`) in 1 fused kernel launch.
+            // Copy only the trailing `min(n, tap_cap)` rows so large prefill batches skip older rows outside DFlash2's 1024 window.
             if let Some(df) = &self.dflash {
                 if let Some(slot) = df.hp.target_layers.iter().position(|&tl| tl == l) {
                     let t_cnt = df.hp.target_layers.len() as u64;
+                    let copy_rows = n.min(df.tap_cap);
+                    let x_off = (n - copy_rows) * self.hp.width;
                     for (shard, df_shard) in self.shards.iter_mut().zip(&df.shards) {
                         shard.gpu.muse_tap_copy(
-                            shard.work.x.base(),
+                            shard.work.x.at(x_off) as P,
                             df_shard.tap.base(),
-                            n as u64,
+                            copy_rows as u64,
                             w,
                             t_cnt,
                             slot as u64,
@@ -1060,11 +1079,12 @@ impl<'a, T: Tensors> Engine<'a, T> {
             let is_swa = self.hp.swa[l];
             let window = if is_swa { self.hp.sliding_window as u64 } else { 0 };
 
-            // 1a. Q, K, V, Gate (1 fused FP16 input rounding) -> fused QK-norm + RoPE (SWA) + KV append -> Flash-GQA + sigmoid(gate) -> O proj.
+            // 1a. Q, K, V, Gate + QK-norm/RoPE/KV append queued on ALL shards first, then Attention + O-proj,
+            // keeping multi-GPU prefill streams tightly synchronized with zero host-submission skew!
             for shard in &mut self.shards {
                 let lw = &shard.layers[l];
-                // 1a. Q, K, V, Gate: for n <= 6, use identical [q, gate] + [k, v] launches across n = 1..=6
-                // so decode (n = 1) and speculative verify (n = 2..=6) produce bitwise-identical projections;
+                // For n <= 6, use identical [q, gate] + [k, v] launches across n = 1..=6 so decode (n = 1)
+                // and speculative verify (n = 2..=6) produce bitwise-identical projections;
                 // for prefill (n > 6), fuse all 4 into one FP16 input staging pass.
                 if n > 6 {
                     let items = [
@@ -1106,35 +1126,67 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     kv.rows as u64,
                     kv.is_ring,
                 )?;
-
-                let scratch = if n <= MAX_VERIFY_ROWS {
-                    Some(&shard.work.attn_scratch)
-                } else {
-                    Some(&shard.work.scratch)
-                };
-                shard.gpu.muse_gqa_attention(
-                    shard.work.q.base(),
-                    kv.k.base(),
-                    kv.v.base(),
-                    kv.rows as u64,
-                    shard.work.positions.base(),
-                    window,
-                    Some(shard.work.attn_gate.base()),
-                    n as u64,
-                    shard.q_share as u64,
-                    shard.kv_share as u64,
-                    head_dim,
-                    attn_scale,
-                    scratch,
-                    shard.work.attn_out.base(),
-                )?;
-
-                let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
-                linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.attn_out.base(), lw.attn_output.cols, n as u64, dst, w, &shard.work.scratch, half)?;
             }
 
-            if multi {
-                sum_shards(&mut self.shards, linked, link_cap, n, self.hp.width, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
+            for shard in &mut self.shards {
+                let lw = &shard.layers[l];
+                let kv = &shard.kv[l];
+                if n <= MAX_VERIFY_ROWS {
+                    shard.gpu.muse_gqa_attention(
+                        shard.work.q.base(),
+                        kv.k.base(),
+                        kv.v.base(),
+                        kv.rows as u64,
+                        shard.work.positions.base(),
+                        window,
+                        Some(shard.work.attn_gate.base()),
+                        n as u64,
+                        shard.q_share as u64,
+                        shard.kv_share as u64,
+                        head_dim,
+                        attn_scale,
+                        Some(&shard.work.attn_scratch),
+                        shard.work.attn_out.base(),
+                    )?;
+                } else {
+                    shard.gpu.muse_gqa_attention_prefill(
+                        shard.work.q.base(),
+                        kv.k.base(),
+                        kv.v.base(),
+                        kv.rows as u64,
+                        shard.work.positions.base(),
+                        pos0 as u64,
+                        window,
+                        Some(shard.work.attn_gate.base()),
+                        n as u64,
+                        shard.q_share as u64,
+                        shard.kv_share as u64,
+                        head_dim,
+                        attn_scale,
+                        Some(&shard.work.scratch),
+                        shard.work.attn_out.base(),
+                    )?;
+                }
+
+                let fused_o_sum = n == 1 && multi && linked && self.hp.width <= 8192;
+                if fused_o_sum {
+                    shard.gpu.linear_link_sum_set(
+                        &lw.attn_output.buffer,
+                        lw.attn_output.kind,
+                        lw.attn_output.rows,
+                        lw.attn_output.cols,
+                        shard.work.attn_out.base(),
+                        shard.work.sub_part.base(),
+                        shard.work.sub_out.base(),
+                    )?;
+                } else {
+                    let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
+                    linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.attn_out.base(), lw.attn_output.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                }
+            }
+
+            if multi && !(n == 1 && linked && self.hp.width <= 8192) {
+                sum_shards(&mut self.shards, linked, link_cap, n, self.hp.width, half, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
             }
 
             // 1b. Fused Post-attn RMSNorm (`1e-8`) + residual add + Pre-FFN RMSNorm (`1e-5`) -> SwiGLU FFN.
@@ -1166,7 +1218,19 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             None,
                             shard.work.ffn_hidden.base(),
                         )?;
-                        linear_opt(&mut shard.gpu, down, shard.work.ffn_hidden.base(), down.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                        if n == 1 && multi && linked && self.hp.width <= 8192 {
+                            shard.gpu.linear_link_sum_set(
+                                &down.buffer,
+                                down.kind,
+                                down.rows,
+                                down.cols,
+                                shard.work.ffn_hidden.base(),
+                                shard.work.sub_part.base(),
+                                shard.work.sub_out.base(),
+                            )?;
+                        } else {
+                            linear_opt(&mut shard.gpu, down, shard.work.ffn_hidden.base(), down.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                        }
                     }
                     LayerFfn::HostStaged {
                         gate_bytes,
@@ -1213,14 +1277,26 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             None,
                             shard.work.ffn_hidden.base(),
                         )?;
-                        linear_opt(&mut shard.gpu, &down, shard.work.ffn_hidden.base(), down.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                        if n == 1 && multi && linked && self.hp.width <= 8192 {
+                            shard.gpu.linear_link_sum_set(
+                                &down.buffer,
+                                down.kind,
+                                down.rows,
+                                down.cols,
+                                shard.work.ffn_hidden.base(),
+                                shard.work.sub_part.base(),
+                                shard.work.sub_out.base(),
+                            )?;
+                        } else {
+                            linear_opt(&mut shard.gpu, &down, shard.work.ffn_hidden.base(), down.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                        }
                         shard.gpu.muse_dma_release(slot)?;
                     }
                 }
             }
 
-            if multi {
-                sum_shards(&mut self.shards, linked, link_cap, n, self.hp.width, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
+            if multi && !(n == 1 && linked && self.hp.width <= 8192) {
+                sum_shards(&mut self.shards, linked, link_cap, n, self.hp.width, half, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
             }
 
             // 1c. Fused Post-FFN RMSNorm (`1e-8`) + residual add (+ next layer's Pre-attn RMSNorm!).

@@ -1230,6 +1230,111 @@ int sd_op_sum_devices(void* const* handles, float* const* outs, const float* con
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
 
+struct DeviceHalfParts { const __half* parts[sum_devices_max]; };
+__global__ void sum_to_half_kernel(const float* __restrict__ src, __half* __restrict__ dst, size_t count) {
+    const size_t i4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t base = i4 * 4;
+    if (base + 4 <= count) {
+        const float4 v = *reinterpret_cast<const float4*>(src + base);
+        uint2 packed;
+        const __half2 h0 = __floats2half2_rn(v.x, v.y);
+        const __half2 h1 = __floats2half2_rn(v.z, v.w);
+        std::memcpy(&packed.x, &h0, 4);
+        std::memcpy(&packed.y, &h1, 4);
+        *reinterpret_cast<uint2*>(dst + base) = packed;
+    } else {
+        for (size_t j = base; j < count; ++j) dst[j] = __float2half_rn(src[j]);
+    }
+}
+
+__global__ void sum_devices_half_kernel(DeviceHalfParts list, unsigned devices, size_t count, float* __restrict__ out) {
+    const size_t i4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t base = i4 * 4;
+    if (base >= count) return;
+    if (base + 4 <= count) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        #pragma unroll
+        for (unsigned d = 0; d < sum_devices_max; ++d) {
+            if (d < devices) {
+                const uint64_t raw = link_load64(list.parts[d] + base);
+                uint32_t lo = uint32_t(raw), hi = uint32_t(raw >> 32);
+                __half2 h0, h1;
+                std::memcpy(&h0, &lo, 4);
+                std::memcpy(&h1, &hi, 4);
+                const float2 f0 = __half22float2(h0);
+                const float2 f1 = __half22float2(h1);
+                s0 += f0.x; s1 += f0.y; s2 += f1.x; s3 += f1.y;
+            }
+        }
+        *reinterpret_cast<float4*>(out + base) = make_float4(s0, s1, s2, s3);
+    } else {
+        for (size_t j = base; j < count; ++j) {
+            float sum = 0.0f;
+            for (unsigned d = 0; d < devices; ++d) {
+                const uint16_t bits = *reinterpret_cast<const volatile uint16_t*>(list.parts[d] + j);
+                __half h;
+                std::memcpy(&h, &bits, 2);
+                sum += __half2float(h);
+            }
+            out[j] = sum;
+        }
+    }
+}
+
+int sd_op_sum_devices_half(void* const* handles, float* const* outs, const float* const* parts, void* const* halves,
+                           uint64_t devices, uint64_t count) {
+    try {
+        if (!handles || !outs || !parts || !halves || devices < 1 || devices > sum_devices_max || !count)
+            throw std::runtime_error("invalid Straydog half device sum");
+        std::vector<Device*> list;
+        DeviceHalfParts all{};
+        for (size_t i = 0; i < devices; ++i) {
+            Device& d = device(handles[i]);
+            for (Device* other : list) if (other == &d) throw std::runtime_error("a device twice in a Straydog half device sum");
+            op_span(d, parts[i], size_t(count) * 4, "a device's part");
+            op_span(d, outs[i], size_t(count) * 4, "a device's sum");
+            op_span(d, halves[i], size_t(count) * 2, "a device's half part");
+            list.push_back(&d);
+            all.parts[i] = static_cast<const __half*>(halves[i]);
+        }
+        link_peers(list);
+        const unsigned blocks = unsigned(((count + 3) / 4 + 255) / 256);
+        for (size_t i = 0; i < devices; ++i) {
+            on_device(list[i]->ordinal, [&]() {
+                sum_to_half_kernel<<<blocks, 256, 0, list[i]->stream>>>(parts[i], static_cast<__half*>(halves[i]), size_t(count));
+                check(hipGetLastError());
+                if (!list[i]->parts_ready) check(hipEventCreateWithFlags(&list[i]->parts_ready, hipEventDisableTiming));
+                check(hipEventRecord(list[i]->parts_ready, list[i]->stream));
+            });
+        }
+#if !defined(__HIPCC__)
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+#endif
+        for (size_t i = 0; i < devices; ++i) {
+            on_device(list[i]->ordinal, [&]() {
+                for (size_t j = 0; j < devices; ++j)
+                    if (j != i) check(hipStreamWaitEvent(list[i]->stream, list[j]->parts_ready, 0));
+                sum_devices_half_kernel<<<blocks, 256, 0, list[i]->stream>>>(all, unsigned(devices), size_t(count), outs[i]);
+                check(hipGetLastError());
+                if (!list[i]->parts_read) check(hipEventCreateWithFlags(&list[i]->parts_read, hipEventDisableTiming));
+                check(hipEventRecord(list[i]->parts_read, list[i]->stream));
+            });
+        }
+        // Ensure every device's subsequent work waits until peers finish reading its `halves[i]` buffer
+        // (so callers may safely pass reusable scratch buffers as `halves`).
+        for (size_t i = 0; i < devices; ++i) {
+            on_device(list[i]->ordinal, [&]() {
+                for (size_t j = 0; j < devices; ++j)
+                    if (j != i) check(hipStreamWaitEvent(list[i]->stream, list[j]->parts_read, 0));
+            });
+        }
+#if !defined(__HIPCC__)
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+#endif
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
 // sd_op_sum_devices in two halves, for a prompt pass's batches: the other device's part comes over on a copy engine while the
 // device computes on, and the sum is then of local values. (sd_op_sum_devices's kernel read the other's part over PCIe on the
 // device's stream: 234 us of each batch of 256 rows on each R9700, 0.64 s of a 16,384-row pass's 10.1 s of kernels, 2026-11-21.)
