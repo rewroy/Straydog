@@ -1167,6 +1167,25 @@ How an image is read:
    FP16 products and F32 sums. The last few images' rows are kept for later turns.
 4. A pass routes the span's rows with the image routing bias and gathers no Engram rows there.
 
+## 7a. NemoChonk-Nano-95B-A7B-Preview
+
+The `nemochonk` architecture, served from its GGUF as an on-demand bundle:
+- 40 layers: 32 of Gated DeltaProduct linear attention (24 heads, three Householder steps a token, run
+  as three Gated DeltaNet steps) and 8 of MQA (16 query heads, one K/V head of 256) with the lightning
+  indexer's top-2,048 rows; dense FFNs in 4 layers, none in 8, the rest a latent MoE (512 experts,
+  10 used and one shared, `up` and `down` only, clamped squared ReLU) read before its layer's attention;
+  three scalar hyper-connection streams.
+- Tokenizer: byte-level BPE with the `tekken-num3` pre-tokenizer (numbers in right-aligned groups of
+  three) and whole-word lookup; the reply's `[THINK]`, `[/THINK]`, `[TOOL_CALLS]`, `[ARGS]` and
+  `[CALL_ID]` are split by their control-token ids, so the same text written as ordinary tokens stays text.
+- Placement: whole in VRAM where it fits, its layers split across two GPUs; above what VRAM holds for
+  K/V (`--ctx-size 1048576` on 2x 32 GiB) the K/V goes to mapped host memory and the indexer keys stay
+  in VRAM.
+- Measured on 2x R9700 (`UD-Q4_K_XL`, 2026-12-19): at context 262,144, 29.0 GiB of VRAM a GPU, decode
+  108 tok/s with the default sampling, prefill of 2K / 16K / 64K-token prompts 1,007 / 1,336 / 1,178
+  tok/s and decode after them 88 / 84 / 73 tok/s; at 1,048,576, 28.5 GiB a GPU, 2K / 16K prompts read at
+  921 / 1,273 tok/s and decoded at 82 / 78 tok/s. Greedy answers matched llama.cpp's on the prompts tried.
+
 ## 8. Qwen3.8-Flash-Next
 
 Qwen3.8-Flash-Next is served from eight pinned bundles: Unsloth's UD-IQ3_XXS, UD-IQ2_XS, UD-IQ1_M and
