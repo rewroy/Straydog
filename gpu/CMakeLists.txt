@@ -3,7 +3,7 @@ project(straydog_gpu LANGUAGES CXX)
 
 # The device code is compiled as several translation units, so that an edit recompiles one of them and the units compile side by side: kernels.cpp
 # (the rest and the extern "C" API) and the units that hold the kernels of gemv.hpp (gemv_a.cu, gemv_b.cu). Each is compiled as the backend's language.
-set(STRAYDOG_GPU_UNITS kernels.cpp gemv_a.cu gemv_b.cu moe.cu nemochonk.cu)
+set(STRAYDOG_GPU_UNITS kernels.cpp gemv_a.cu gemv_b.cu moe.cu nemochonk.cu muse_glimmer.cu)
 set(STRAYDOG_BACKEND "HIP" CACHE STRING "HIP or CUDA")
 set_property(CACHE STRAYDOG_BACKEND PROPERTY STRINGS HIP CUDA)
 if(STRAYDOG_BACKEND STREQUAL "HIP")

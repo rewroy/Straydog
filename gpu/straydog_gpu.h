@@ -1212,6 +1212,24 @@ int sd_op_nemo_experts_grouped(void* handle, const uint64_t* bases, const uint32
                                void* tables, uint64_t table_bytes,
                                const sd_nemo_moe_split* split);
 
+/* Muse-Glimmer architecture & companion DFlash2 ops (gpu/muse_glimmer.cu). */
+int sd_op_muse_kv_append(void* handle, const float* k, const float* v, const int32_t* positions,
+                         uint64_t rows, uint64_t kv_heads, uint64_t head_dim,
+                         void* k_cache, void* v_cache, uint64_t cache_rows, int is_ring);
+int sd_op_muse_gqa_attention(void* handle, const float* q, const void* k_cache, const void* v_cache,
+                             uint64_t cache_rows, const int32_t* positions, uint64_t window,
+                             const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
+                             uint64_t head_dim, float scale, float* scratch, uint64_t scratch_bytes,
+                             float* out);
+int sd_op_muse_logit_softcap(void* handle, float* logits, uint64_t count, float scale, float softcap);
+int sd_op_muse_dflash_conv(void* handle, const float* x, const float* dyn, const float* base_kernel,
+                           uint64_t rows, uint64_t width, uint64_t group_size,
+                           int stage, int accumulate, float* out);
+int sd_op_muse_dflash_attn(void* handle, const float* q, const float* k_block, const float* v_block,
+                           const void* k_ring, const void* v_ring, const uint64_t* params,
+                           uint64_t window, uint64_t rows, uint64_t heads, uint64_t kv_heads,
+                           uint64_t head_dim, float scale, int causal, float* out);
+
 #ifdef __cplusplus
 }
 #endif

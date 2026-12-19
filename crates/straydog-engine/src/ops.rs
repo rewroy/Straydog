@@ -1593,4 +1593,154 @@ impl Backend {
             )
         })
     }
+
+    /// Muse-Glimmer FP16 KV cache append (linear or SWA ring modulo `cache_rows`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_kv_append(
+        &mut self,
+        k: P,
+        v: P,
+        positions: P,
+        rows: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        k_cache: M,
+        v_cache: M,
+        cache_rows: u64,
+        is_ring: bool,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_kv_append(
+                self.handle(),
+                k.cast(),
+                v.cast(),
+                positions.cast(),
+                rows,
+                kv_heads,
+                head_dim,
+                k_cache,
+                v_cache,
+                cache_rows,
+                c_int::from(is_ring),
+            )
+        })
+    }
+
+    /// Muse-Glimmer Shared-KV FP16 GQA attention (SWA ring when `window > 0`, Full causal when `0`),
+    /// with optional fused `sigmoid(gate)` multiplication and split-K scratch on small batches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_gqa_attention(
+        &mut self,
+        q: P,
+        k_cache: P,
+        v_cache: P,
+        cache_rows: u64,
+        positions: P,
+        window: u64,
+        gate: Option<P>,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        scratch: Option<&Buffer>,
+        out: M,
+    ) -> Result<()> {
+        let (sp, sb) = scratch.map_or((std::ptr::null_mut(), 0), |b| (b.pointer.cast(), b.bytes));
+        check(unsafe {
+            ffi::sd_op_muse_gqa_attention(
+                self.handle(),
+                q.cast(),
+                k_cache,
+                v_cache,
+                cache_rows,
+                positions.cast(),
+                window,
+                gate.map_or(std::ptr::null(), |p| p.cast()),
+                rows,
+                heads,
+                kv_heads,
+                head_dim,
+                scale,
+                sp,
+                sb,
+                out.cast(),
+            )
+        })
+    }
+
+    /// Muse-Glimmer in-place logit scaling and tanh softcapping: `softcap * tanh((x * scale) / softcap)`.
+    pub fn muse_logit_softcap(&mut self, logits: M, count: u64, scale: f32, softcap: f32) -> Result<()> {
+        check(unsafe { ffi::sd_op_muse_logit_softcap(self.handle(), logits.cast(), count, scale, softcap) })
+    }
+
+    /// Muse-Glimmer DFlash2 2-tap grouped dynamic causal convolution (`stage = 0` or `1`, optional residual add).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_dflash_conv(
+        &mut self,
+        x: P,
+        dyn_w: P,
+        base_kernel: P,
+        rows: u64,
+        width: u64,
+        group_size: u64,
+        stage: i32,
+        accumulate: bool,
+        out: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_dflash_conv(
+                self.handle(),
+                x.cast(),
+                dyn_w.cast(),
+                base_kernel.cast(),
+                rows,
+                width,
+                group_size,
+                stage as c_int,
+                c_int::from(accumulate),
+                out.cast(),
+            )
+        })
+    }
+
+    /// Muse-Glimmer DFlash2 sliding-window GQA over FP16 target KV ring + ephemeral noise block.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_dflash_attn(
+        &mut self,
+        q: P,
+        k_block: P,
+        v_block: P,
+        k_ring: P,
+        v_ring: P,
+        params: P,
+        window: u64,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        causal: bool,
+        out: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_dflash_attn(
+                self.handle(),
+                q.cast(),
+                k_block.cast(),
+                v_block.cast(),
+                k_ring,
+                v_ring,
+                params.cast(),
+                window,
+                rows,
+                heads,
+                kv_heads,
+                head_dim,
+                scale,
+                c_int::from(causal),
+                out.cast(),
+            )
+        })
+    }
 }

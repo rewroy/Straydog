@@ -3988,3 +3988,80 @@ unsafe extern "C" {
         split: *const sd_nemo_moe_split,
     ) -> ::std::os::raw::c_int;
 }
+unsafe extern "C" {
+    pub fn sd_op_muse_kv_append(
+        handle: *mut ::std::os::raw::c_void,
+        k: *const f32,
+        v: *const f32,
+        positions: *const i32,
+        rows: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        k_cache: *mut ::std::os::raw::c_void,
+        v_cache: *mut ::std::os::raw::c_void,
+        cache_rows: u64,
+        is_ring: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_gqa_attention(
+        handle: *mut ::std::os::raw::c_void,
+        q: *const f32,
+        k_cache: *const ::std::os::raw::c_void,
+        v_cache: *const ::std::os::raw::c_void,
+        cache_rows: u64,
+        positions: *const i32,
+        window: u64,
+        gate: *const f32,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        scratch: *mut f32,
+        scratch_bytes: u64,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_logit_softcap(
+        handle: *mut ::std::os::raw::c_void,
+        logits: *mut f32,
+        count: u64,
+        scale: f32,
+        softcap: f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_dflash_conv(
+        handle: *mut ::std::os::raw::c_void,
+        x: *const f32,
+        dyn_: *const f32,
+        base_kernel: *const f32,
+        rows: u64,
+        width: u64,
+        group_size: u64,
+        stage: ::std::os::raw::c_int,
+        accumulate: ::std::os::raw::c_int,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_dflash_attn(
+        handle: *mut ::std::os::raw::c_void,
+        q: *const f32,
+        k_block: *const f32,
+        v_block: *const f32,
+        k_ring: *const ::std::os::raw::c_void,
+        v_ring: *const ::std::os::raw::c_void,
+        params: *const u64,
+        window: u64,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        causal: ::std::os::raw::c_int,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}

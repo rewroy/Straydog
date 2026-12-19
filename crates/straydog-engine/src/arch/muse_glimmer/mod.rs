@@ -11,6 +11,9 @@ use straydog_gguf::{Metadata, ModelHeader};
 
 use crate::arch::Keys;
 
+#[cfg(test)]
+mod ops_tests;
+
 /// GGUF `general.architecture` for Muse-Glimmer.
 pub const ARCHITECTURE: &str = "muse-glimmer";
 /// GGUF `general.architecture` for Muse-Glimmer's companion DFlash2 drafter.
