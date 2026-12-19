@@ -74,7 +74,7 @@ __device__ __forceinline__ wmma_q8_i32x8 wmma_q8_iu8(uint32_t a0, uint32_t a1, u
 
 template<int kind, bool TWO_HALVES>
 __device__ __forceinline__ void wmma_q8_unit_rdna4(
-    const uint8_t* wrow, size_t unit, const uint32_t* xq, const float* xd, const float* xs,
+    const uint8_t* wrow, size_t w_unit, size_t unit, const uint32_t* xq, const float* xd, const float* xs,
     unsigned g, unsigned r, float (&sum)[8]) {
     auto load_a = [&](size_t grp, uint2& a_lo, uint2& a_hi) {
         const uint32_t* p = xq + (grp * 16 + r) * 8 + g * 2;
@@ -90,7 +90,7 @@ __device__ __forceinline__ void wmma_q8_unit_rdna4(
     };
 
     if constexpr (kind == 8) {
-        const uint8_t* blk = wrow + unit * 34;
+        const uint8_t* blk = wrow + w_unit * 34;
         const wmma_q8_u32x2_u q_lo = *reinterpret_cast<const wmma_q8_u32x2_u*>(blk + 2 + g * 8);
         const wmma_q8_u32x2_u q_hi = *reinterpret_cast<const wmma_q8_u32x2_u*>(blk + 18 + g * 8);
         uint2 a_lo, a_hi;
@@ -106,8 +106,8 @@ __device__ __forceinline__ void wmma_q8_unit_rdna4(
             for (int i = 0; i < 8; ++i) sum[i] += d * xdv[i] * float(acc[i]);
         }
     } else if constexpr (kind == 12) {
-        const uint8_t* blk = wrow + (unit / 4) * 144;
-        const int pair = int(unit % 4);
+        const uint8_t* blk = wrow + (w_unit / 4) * 144;
+        const int pair = int(w_unit % 4);
         const uint4 header = *reinterpret_cast<const uint4*>(blk);
         const uint32_t* packed = reinterpret_cast<const uint32_t*>(blk + 16 + 32 * pair);
         const uint2 c_lo = *reinterpret_cast<const uint2*>(packed + g * 2);
@@ -140,8 +140,8 @@ __device__ __forceinline__ void wmma_q8_unit_rdna4(
             }
         }
     } else if constexpr (kind == 13) {
-        const uint8_t* blk = wrow + (unit / 4) * 176;
-        const int pair = int(unit % 4);
+        const uint8_t* blk = wrow + (w_unit / 4) * 176;
+        const int pair = int(w_unit % 4);
         const uint4 header = *reinterpret_cast<const uint4*>(blk);
         const uint32_t* high = reinterpret_cast<const uint32_t*>(blk + 16);
         const uint32_t* packed = reinterpret_cast<const uint32_t*>(blk + 48 + 32 * pair);
@@ -186,8 +186,8 @@ __device__ __forceinline__ void wmma_q8_unit_rdna4(
             }
         }
     } else if constexpr (kind == 23) {
-        const uint8_t* blk = wrow + (unit / 4) * 136;
-        const int pair = int(unit % 4);
+        const uint8_t* blk = wrow + (w_unit / 4) * 136;
+        const int pair = int(w_unit % 4);
         const uint2 header = *reinterpret_cast<const uint2*>(blk);
         const uint32_t* packed = reinterpret_cast<const uint32_t*>(blk + 8 + 32 * pair);
         const uint2 f2 = *reinterpret_cast<const uint2*>(packed + g * 2);
@@ -225,8 +225,8 @@ __device__ __forceinline__ void wmma_q8_unit_rdna4(
             }
         }
     } else if constexpr (kind == 14) {
-        const uint8_t* blk = wrow + (unit / 2) * 210;
-        const int half = int(unit % 2);
+        const uint8_t* blk = wrow + (w_unit / 2) * 210;
+        const int half = int(w_unit % 2);
         const uint8_t* ql_base = blk + 64 * half;
         const uint8_t* qh_base = blk + 128 + 32 * half;
         const wmma_q8_u32x2_u qh_lo = *reinterpret_cast<const wmma_q8_u32x2_u*>(qh_base + g * 8);
@@ -285,34 +285,52 @@ __device__ __forceinline__ void wmma_q8_mma16_s8(int (&c)[4], uint32_t a0, uint3
 #endif
 }
 
+template<bool SHARED_W, typename T>
+__device__ __forceinline__ T wmma_wload(const T* p) {
+    if constexpr (SHARED_W) return *p;
+    else return __ldg(p);
+}
+
+template<bool SHARED_W>
+__device__ __forceinline__ uint4 wmma_wload_u4(const uint4* p) {
+    if constexpr (SHARED_W) return *p;
+    else return gemv_ldg(p);
+}
+
 // Bounds-safe 2-byte-aligned 32-bit load (never reads past end of a 34-byte Q8_0 block).
+template<bool SHARED_W>
 __device__ __forceinline__ uint32_t wmma_ldg_u32_h2(const uint8_t* p) {
     const uint16_t* h = reinterpret_cast<const uint16_t*>(p);
-    return uint32_t(__ldg(h)) | (uint32_t(__ldg(h + 1)) << 16);
+    return uint32_t(wmma_wload<SHARED_W>(h)) | (uint32_t(wmma_wload<SHARED_W>(h + 1)) << 16);
 }
 
 // 2-byte-aligned 32-bit load when at least 2 bytes follow inside the block (Q6_K ql/qh).
+template<bool SHARED_W>
 __device__ __forceinline__ uint32_t wmma_ldg_u32_u2(const uint8_t* p) {
-    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
-    const uint32_t* w = reinterpret_cast<const uint32_t*>(a & ~uintptr_t(3));
-    return (a & 2u) ? __funnelshift_r(__ldg(w), __ldg(w + 1), 16) : __ldg(w);
+    if constexpr (SHARED_W) {
+        return wmma_ldg_u32_h2<true>(p);
+    } else {
+        const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+        const uint32_t* w = reinterpret_cast<const uint32_t*>(a & ~uintptr_t(3));
+        return (a & 2u) ? __funnelshift_r(__ldg(w), __ldg(w + 1), 16) : __ldg(w);
+    }
 }
 
-template<int kind, bool TWO_HALVES>
+template<int kind, bool TWO_HALVES, bool SHARED_W>
 __device__ __forceinline__ void wmma_q8_unit_cuda(
-    const uint8_t* wrow0, const uint8_t* wrow1, size_t unit, const uint32_t* xq, const float* xd, const float* xs,
+    const uint8_t* wrow0, const uint8_t* wrow1, size_t w_unit, size_t unit, const uint32_t* xq, const float* xd, const float* xs,
     unsigned g, unsigned t4, float (&sum)[2][TWO_HALVES ? 4 : 2]) {
     constexpr int HALVES = TWO_HALVES ? 2 : 1;
 
     if constexpr (kind == 8) {
-        const uint8_t* b0 = wrow0 + unit * 34;
-        const uint8_t* b1 = wrow1 + unit * 34;
-        const float d0 = gemv_half(__ldg(reinterpret_cast<const uint16_t*>(b0)));
-        const float d1 = gemv_half(__ldg(reinterpret_cast<const uint16_t*>(b1)));
-        const uint32_t a0 = wmma_ldg_u32_h2(b0 + 2 + 4 * t4);
-        const uint32_t a1 = wmma_ldg_u32_h2(b1 + 2 + 4 * t4);
-        const uint32_t a2 = wmma_ldg_u32_h2(b0 + 18 + 4 * t4);
-        const uint32_t a3 = wmma_ldg_u32_h2(b1 + 18 + 4 * t4);
+        const uint8_t* b0 = wrow0 + w_unit * 34;
+        const uint8_t* b1 = wrow1 + w_unit * 34;
+        const float d0 = gemv_half(wmma_wload<SHARED_W>(reinterpret_cast<const uint16_t*>(b0)));
+        const float d1 = gemv_half(wmma_wload<SHARED_W>(reinterpret_cast<const uint16_t*>(b1)));
+        const uint32_t a0 = wmma_ldg_u32_h2<SHARED_W>(b0 + 2 + 4 * t4);
+        const uint32_t a1 = wmma_ldg_u32_h2<SHARED_W>(b1 + 2 + 4 * t4);
+        const uint32_t a2 = wmma_ldg_u32_h2<SHARED_W>(b0 + 18 + 4 * t4);
+        const uint32_t a3 = wmma_ldg_u32_h2<SHARED_W>(b1 + 18 + 4 * t4);
         #pragma unroll
         for (int h = 0; h < HALVES; ++h) {
             const uint32_t* xp = xq + (unit * 16 + size_t(h * 8 + g)) * 8;
@@ -329,15 +347,15 @@ __device__ __forceinline__ void wmma_q8_unit_cuda(
     } else if constexpr (kind == 12 || kind == 13) {
         constexpr size_t block_bytes = kind == 13 ? 176 : 144;
         constexpr size_t pack_off = kind == 13 ? 48 : 16;
-        const uint8_t* blk0 = wrow0 + (unit / 4) * block_bytes;
-        const uint8_t* blk1 = wrow1 + (unit / 4) * block_bytes;
-        const int pair = int(unit % 4);
-        const uint4 hdr0 = gemv_ldg(reinterpret_cast<const uint4*>(blk0));
-        const uint4 hdr1 = gemv_ldg(reinterpret_cast<const uint4*>(blk1));
+        const uint8_t* blk0 = wrow0 + (w_unit / 4) * block_bytes;
+        const uint8_t* blk1 = wrow1 + (w_unit / 4) * block_bytes;
+        const int pair = int(w_unit % 4);
+        const uint4 hdr0 = wmma_wload_u4<SHARED_W>(reinterpret_cast<const uint4*>(blk0));
+        const uint4 hdr1 = wmma_wload_u4<SHARED_W>(reinterpret_cast<const uint4*>(blk1));
         const uint32_t* p0 = reinterpret_cast<const uint32_t*>(blk0 + pack_off + 32 * pair);
         const uint32_t* p1 = reinterpret_cast<const uint32_t*>(blk1 + pack_off + 32 * pair);
-        const uint32_t c0_lo = __ldg(p0 + t4), c0_hi = __ldg(p0 + 4 + t4);
-        const uint32_t c1_lo = __ldg(p1 + t4), c1_hi = __ldg(p1 + 4 + t4);
+        const uint32_t c0_lo = wmma_wload<SHARED_W>(p0 + t4), c0_hi = wmma_wload<SHARED_W>(p0 + 4 + t4);
+        const uint32_t c1_lo = wmma_wload<SHARED_W>(p1 + t4), c1_hi = wmma_wload<SHARED_W>(p1 + 4 + t4);
         uint32_t w0_a0 = c0_lo & 0x0F0F0F0Fu, w0_a1 = c1_lo & 0x0F0F0F0Fu;
         uint32_t w0_a2 = c0_hi & 0x0F0F0F0Fu, w0_a3 = c1_hi & 0x0F0F0F0Fu;
         uint32_t w1_a0 = (c0_lo >> 4) & 0x0F0F0F0Fu, w1_a1 = (c1_lo >> 4) & 0x0F0F0F0Fu;
@@ -345,8 +363,8 @@ __device__ __forceinline__ void wmma_q8_unit_cuda(
         if constexpr (kind == 13) {
             const uint32_t* hp0 = reinterpret_cast<const uint32_t*>(blk0 + 16);
             const uint32_t* hp1 = reinterpret_cast<const uint32_t*>(blk1 + 16);
-            const uint32_t h0_lo = __ldg(hp0 + t4), h0_hi = __ldg(hp0 + 4 + t4);
-            const uint32_t h1_lo = __ldg(hp1 + t4), h1_hi = __ldg(hp1 + 4 + t4);
+            const uint32_t h0_lo = wmma_wload<SHARED_W>(hp0 + t4), h0_hi = wmma_wload<SHARED_W>(hp0 + 4 + t4);
+            const uint32_t h1_lo = wmma_wload<SHARED_W>(hp1 + t4), h1_hi = wmma_wload<SHARED_W>(hp1 + 4 + t4);
             const unsigned sh0 = unsigned(2 * pair), sh1 = unsigned(2 * pair + 1);
             w0_a0 |= ((h0_lo >> sh0) & 0x01010101u) << 4;
             w0_a1 |= ((h1_lo >> sh0) & 0x01010101u) << 4;
@@ -391,15 +409,15 @@ __device__ __forceinline__ void wmma_q8_unit_cuda(
             sum[1][2 * h + 1] = __fadd_rn(sum[1][2 * h + 1], finish(d1, dm1, s0_r1, s1_r1, m0_r1, m1_r1, xd0.y, xd1.y, xs0.y, xs1.y, g0[3], g1[3]));
         }
     } else if constexpr (kind == 23) {
-        const uint8_t* blk0 = wrow0 + (unit / 4) * 136;
-        const uint8_t* blk1 = wrow1 + (unit / 4) * 136;
-        const int pair = int(unit % 4);
-        const uint2 hdr0 = __ldg(reinterpret_cast<const uint2*>(blk0));
-        const uint2 hdr1 = __ldg(reinterpret_cast<const uint2*>(blk1));
+        const uint8_t* blk0 = wrow0 + (w_unit / 4) * 136;
+        const uint8_t* blk1 = wrow1 + (w_unit / 4) * 136;
+        const int pair = int(w_unit % 4);
+        const uint2 hdr0 = wmma_wload<SHARED_W>(reinterpret_cast<const uint2*>(blk0));
+        const uint2 hdr1 = wmma_wload<SHARED_W>(reinterpret_cast<const uint2*>(blk1));
         const uint32_t* p0 = reinterpret_cast<const uint32_t*>(blk0 + 8 + 32 * pair);
         const uint32_t* p1 = reinterpret_cast<const uint32_t*>(blk1 + 8 + 32 * pair);
-        const uint32_t f0 = __ldg(p0 + t4), s0_w = __ldg(p0 + 4 + t4);
-        const uint32_t f1 = __ldg(p1 + t4), s1_w = __ldg(p1 + 4 + t4);
+        const uint32_t f0 = wmma_wload<SHARED_W>(p0 + t4), s0_w = wmma_wload<SHARED_W>(p0 + 4 + t4);
+        const uint32_t f1 = wmma_wload<SHARED_W>(p1 + t4), s1_w = wmma_wload<SHARED_W>(p1 + 4 + t4);
         const uint32_t w0_a0 = gemv_iq4(f0 & 0x0F0F0F0Fu) ^ 0x80808080u;
         const uint32_t w0_a1 = gemv_iq4(f1 & 0x0F0F0F0Fu) ^ 0x80808080u;
         const uint32_t w0_a2 = gemv_iq4((f0 >> 4) & 0x0F0F0F0Fu) ^ 0x80808080u;
@@ -435,24 +453,24 @@ __device__ __forceinline__ void wmma_q8_unit_cuda(
         }
     } else if constexpr (kind == 14) {
         // Exact CUDA GemvQ8<14> accumulation order: qtr = 0..1, pass = 0..1 -> k = 0, 2, 1, 3.
-        const uint8_t* blk0 = wrow0 + (unit / 2) * 210;
-        const uint8_t* blk1 = wrow1 + (unit / 2) * 210;
-        const int half = int(unit % 2);
-        const uint32_t qh0_lo = wmma_ldg_u32_u2(blk0 + 128 + 32 * half + 4 * t4);
-        const uint32_t qh0_hi = wmma_ldg_u32_u2(blk0 + 128 + 32 * half + 16 + 4 * t4);
-        const uint32_t qh1_lo = wmma_ldg_u32_u2(blk1 + 128 + 32 * half + 4 * t4);
-        const uint32_t qh1_hi = wmma_ldg_u32_u2(blk1 + 128 + 32 * half + 16 + 4 * t4);
+        const uint8_t* blk0 = wrow0 + (w_unit / 2) * 210;
+        const uint8_t* blk1 = wrow1 + (w_unit / 2) * 210;
+        const int half = int(w_unit % 2);
+        const uint32_t qh0_lo = wmma_ldg_u32_u2<SHARED_W>(blk0 + 128 + 32 * half + 4 * t4);
+        const uint32_t qh0_hi = wmma_ldg_u32_u2<SHARED_W>(blk0 + 128 + 32 * half + 16 + 4 * t4);
+        const uint32_t qh1_lo = wmma_ldg_u32_u2<SHARED_W>(blk1 + 128 + 32 * half + 4 * t4);
+        const uint32_t qh1_hi = wmma_ldg_u32_u2<SHARED_W>(blk1 + 128 + 32 * half + 16 + 4 * t4);
         const int8_t* sc0 = reinterpret_cast<const int8_t*>(blk0 + 192 + 8 * half);
         const int8_t* sc1 = reinterpret_cast<const int8_t*>(blk1 + 192 + 8 * half);
-        const float d0 = gemv_half(__ldg(reinterpret_cast<const uint16_t*>(blk0 + 208)));
-        const float d1 = gemv_half(__ldg(reinterpret_cast<const uint16_t*>(blk1 + 208)));
+        const float d0 = gemv_half(wmma_wload<SHARED_W>(reinterpret_cast<const uint16_t*>(blk0 + 208)));
+        const float d1 = gemv_half(wmma_wload<SHARED_W>(reinterpret_cast<const uint16_t*>(blk1 + 208)));
         float res[2][TWO_HALVES ? 4 : 2] = {};
         #pragma unroll
         for (int qtr = 0; qtr < 2; ++qtr) {
-            const uint32_t ql0_lo = wmma_ldg_u32_u2(blk0 + 64 * half + 32 * qtr + 4 * t4);
-            const uint32_t ql0_hi = wmma_ldg_u32_u2(blk0 + 64 * half + 32 * qtr + 16 + 4 * t4);
-            const uint32_t ql1_lo = wmma_ldg_u32_u2(blk1 + 64 * half + 32 * qtr + 4 * t4);
-            const uint32_t ql1_hi = wmma_ldg_u32_u2(blk1 + 64 * half + 32 * qtr + 16 + 4 * t4);
+            const uint32_t ql0_lo = wmma_ldg_u32_u2<SHARED_W>(blk0 + 64 * half + 32 * qtr + 4 * t4);
+            const uint32_t ql0_hi = wmma_ldg_u32_u2<SHARED_W>(blk0 + 64 * half + 32 * qtr + 16 + 4 * t4);
+            const uint32_t ql1_lo = wmma_ldg_u32_u2<SHARED_W>(blk1 + 64 * half + 32 * qtr + 4 * t4);
+            const uint32_t ql1_hi = wmma_ldg_u32_u2<SHARED_W>(blk1 + 64 * half + 32 * qtr + 16 + 4 * t4);
             #pragma unroll
             for (int pass = 0; pass < 2; ++pass) {
                 const int k = pass * 2 + qtr;
@@ -461,8 +479,8 @@ __device__ __forceinline__ void wmma_q8_unit_cuda(
                 const uint32_t a_lo1 = gemv_q6_signed(((ql1_lo >> lsh) & 0x0F0F0F0Fu) | (((qh1_lo >> hsh) & 0x03030303u) << 4));
                 const uint32_t a_hi0 = gemv_q6_signed(((ql0_hi >> lsh) & 0x0F0F0F0Fu) | (((qh0_hi >> hsh) & 0x03030303u) << 4));
                 const uint32_t a_hi1 = gemv_q6_signed(((ql1_hi >> lsh) & 0x0F0F0F0Fu) | (((qh1_hi >> hsh) & 0x03030303u) << 4));
-                const int sl0 = int(__ldg(sc0 + 2 * k)), sh0 = int(__ldg(sc0 + 2 * k + 1));
-                const int sl1 = int(__ldg(sc1 + 2 * k)), sh1 = int(__ldg(sc1 + 2 * k + 1));
+                const int sl0 = int(wmma_wload<SHARED_W>(sc0 + 2 * k)), sh0 = int(wmma_wload<SHARED_W>(sc0 + 2 * k + 1));
+                const int sl1 = int(wmma_wload<SHARED_W>(sc1 + 2 * k)), sh1 = int(wmma_wload<SHARED_W>(sc1 + 2 * k + 1));
                 const size_t grp = unit * 4 + size_t(k);
                 #pragma unroll
                 for (int h = 0; h < HALVES; ++h) {
@@ -488,13 +506,34 @@ __device__ __forceinline__ void wmma_q8_unit_cuda(
 
 #endif
 
+template<int kind, unsigned W>
+constexpr size_t wmma_stage_bytes() {
+    if constexpr (kind == 12) return size_t(W) * 36;
+    else if constexpr (kind == 13) return size_t(W) * 44;
+    else if constexpr (kind == 23) return size_t(W) * 34;
+    else if constexpr (kind == 8) return size_t(W) * 34;
+    else return size_t(W) * 105; // kind == 14 (Q6_K)
+}
+
+template<int kind, unsigned W>
+constexpr size_t wmma_stage_stride() {
+    constexpr size_t raw = (wmma_stage_bytes<kind, W>() + 15) & ~size_t(15);
+    return (raw % 32 == 0) ? (raw + 16) : raw;
+}
+
 template<int kind, unsigned LANES, bool TWO_HALVES>
 __global__ void __launch_bounds__((LANES == 32 ? 16 : LANES) * 32) gemv_q8_wmma_kernel(
     WmmaGemvList list, const uint32_t* stage, size_t vectors, float* output, LinkTail tail) {
     SD_KERNEL_ACQUIRE;
     constexpr unsigned W = LANES == 32 ? 16u : LANES;
     constexpr unsigned V_SLOTS = TWO_HALVES ? 16u : 8u;
-    __shared__ float red[W][16][V_SLOTS];
+    constexpr bool USE_STAGE = W >= 4u;
+    constexpr size_t STAGE_STRIDE = USE_STAGE ? wmma_stage_stride<kind, W>() : 16;
+    union SharedBuf {
+        float red[W][16][V_SLOTS];
+        uint8_t w_stage[16][STAGE_STRIDE];
+    };
+    __shared__ __align__(16) SharedBuf sh;
 
     const size_t tile = size_t(blockIdx.x);
     unsigned sel = 0;
@@ -512,63 +551,139 @@ __global__ void __launch_bounds__((LANES == 32 ? 16 : LANES) * 32) gemv_q8_wmma_
     const unsigned wave = threadIdx.x / 32;
     const unsigned lane = threadIdx.x % 32;
 
+    // Coalesced per-row HBM staging helper: 2*W consecutive threads load 128B-coalesced weight bursts
+    // for one of the 16 rows into sh.w_stage[load_row], eliminating 16-row strided sector amplification.
+    auto stage_weights = [&](size_t u_base) {
+        if constexpr (USE_STAGE) {
+            constexpr unsigned TPR = 2u * W;
+            const unsigned load_row = threadIdx.x / TPR;
+            const unsigned load_tid = threadIdx.x % TPR;
+            const size_t lr = (row0 + load_row < m.rows) ? (row0 + load_row) : row0;
+            const size_t u_rem = min(size_t(W), units - u_base);
+            if constexpr (kind == 12 || kind == 13) {
+                constexpr size_t sb_bytes = (kind == 13) ? 176 : 144;
+                const size_t src_off = (u_base / 4) * sb_bytes;
+                const size_t copy_bytes = ((u_rem + 3) / 4) * sb_bytes;
+                const uint4* src = reinterpret_cast<const uint4*>(m.data + lr * m.row_bytes + src_off);
+                uint4* dst = reinterpret_cast<uint4*>(sh.w_stage[load_row]);
+                const unsigned n_vec = unsigned(copy_bytes >> 4);
+                for (unsigned j = load_tid; j < n_vec; j += TPR) dst[j] = src[j];
+            } else if constexpr (kind == 23 || kind == 8) {
+                const size_t src_off = (kind == 23) ? ((u_base / 4) * 136) : (u_base * 34);
+                const size_t copy_bytes = (kind == 23) ? (((u_rem + 3) / 4) * 136) : (u_rem * 34);
+                const uint2* src = reinterpret_cast<const uint2*>(m.data + lr * m.row_bytes + src_off);
+                uint2* dst = reinterpret_cast<uint2*>(sh.w_stage[load_row]);
+                const unsigned n_vec = unsigned(copy_bytes >> 3);
+                for (unsigned j = load_tid; j < n_vec; j += TPR) dst[j] = src[j];
+            } else { // kind == 14 (Q6_K)
+                const size_t src_off = (u_base / 2) * 210;
+                const size_t copy_bytes = ((u_rem + 1) / 2) * 210;
+                if (((m.row_bytes | src_off | copy_bytes) & 3u) == 0) {
+                    const uint32_t* src = reinterpret_cast<const uint32_t*>(m.data + lr * m.row_bytes + src_off);
+                    uint32_t* dst = reinterpret_cast<uint32_t*>(sh.w_stage[load_row]);
+                    const unsigned n_vec = unsigned(copy_bytes >> 2);
+                    for (unsigned j = load_tid; j < n_vec; j += TPR) dst[j] = src[j];
+                } else {
+                    const uint16_t* src = reinterpret_cast<const uint16_t*>(m.data + lr * m.row_bytes + src_off);
+                    uint16_t* dst = reinterpret_cast<uint16_t*>(sh.w_stage[load_row]);
+                    const unsigned n_vec = unsigned(copy_bytes >> 1);
+                    for (unsigned j = load_tid; j < n_vec; j += TPR) dst[j] = src[j];
+                }
+            }
+        }
+    };
+
 #if defined(__HIPCC__)
     const unsigned g = lane / 16;
     const unsigned r = lane % 16;
-    const size_t my_row = row0 + r < m.rows ? row0 + r : row0;
-    const uint8_t* wrow = m.data + my_row * m.row_bytes;
     float sum_lo[8] = {};
-    for (size_t u = wave; u < units; u += LANES) {
-        wmma_q8_unit_rdna4<kind, TWO_HALVES>(wrow, u, stage, xd, xs, g, r, sum_lo);
-    }
-    if constexpr (LANES == 32) {
-        float sum_hi[8] = {};
-        for (size_t u = size_t(wave) + 16; u < units; u += 32) {
-            wmma_q8_unit_rdna4<kind, TWO_HALVES>(wrow, u, stage, xd, xs, g, r, sum_hi);
+    float sum_hi[8] = {};
+    if constexpr (USE_STAGE) {
+        size_t iter = 0;
+        for (size_t u_base = 0; u_base < units; u_base += W, ++iter) {
+            stage_weights(u_base);
+            __syncthreads();
+            const size_t u = u_base + wave;
+            if (u < units) {
+                if constexpr (LANES == 32) {
+                    if ((iter & 1u) == 0)
+                        wmma_q8_unit_rdna4<kind, TWO_HALVES>(sh.w_stage[r], wave, u, stage, xd, xs, g, r, sum_lo);
+                    else
+                        wmma_q8_unit_rdna4<kind, TWO_HALVES>(sh.w_stage[r], wave, u, stage, xd, xs, g, r, sum_hi);
+                } else {
+                    wmma_q8_unit_rdna4<kind, TWO_HALVES>(sh.w_stage[r], wave, u, stage, xd, xs, g, r, sum_lo);
+                }
+            }
+            __syncthreads();
         }
-        if (TWO_HALVES || g == 0) {
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) sum_lo[i] = sum_lo[i] + sum_hi[i];
+        if constexpr (LANES == 32) {
+            if (TWO_HALVES || g == 0) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) sum_lo[i] = sum_lo[i] + sum_hi[i];
+            }
+        }
+    } else {
+        const size_t my_row = row0 + r < m.rows ? row0 + r : row0;
+        const uint8_t* wrow = m.data + my_row * m.row_bytes;
+        for (size_t u = wave; u < units; u += LANES) {
+            wmma_q8_unit_rdna4<kind, TWO_HALVES>(wrow, u, u, stage, xd, xs, g, r, sum_lo);
         }
     }
     if constexpr (TWO_HALVES) {
         #pragma unroll
-        for (int i = 0; i < 8; ++i) red[wave][r][g * 8 + i] = sum_lo[i];
+        for (int i = 0; i < 8; ++i) sh.red[wave][r][g * 8 + i] = sum_lo[i];
     } else if (g == 0) {
         #pragma unroll
-        for (int i = 0; i < 8; ++i) red[wave][r][i] = sum_lo[i];
+        for (int i = 0; i < 8; ++i) sh.red[wave][r][i] = sum_lo[i];
     }
 #else
     const unsigned g = lane / 4;
     const unsigned t4 = lane % 4;
-    const size_t r_lo = row0 + g < m.rows ? row0 + g : row0;
-    const size_t r_hi = row0 + g + 8 < m.rows ? row0 + g + 8 : row0;
-    const uint8_t* wrow0 = m.data + r_lo * m.row_bytes;
-    const uint8_t* wrow1 = m.data + r_hi * m.row_bytes;
     constexpr int NV = TWO_HALVES ? 4 : 2;
     float sum_lo[2][NV] = {};
-    for (size_t u = wave; u < units; u += LANES) {
-        wmma_q8_unit_cuda<kind, TWO_HALVES>(wrow0, wrow1, u, stage, xd, xs, g, t4, sum_lo);
-    }
-    if constexpr (LANES == 32) {
-        float sum_hi[2][NV] = {};
-        for (size_t u = size_t(wave) + 16; u < units; u += 32) {
-            wmma_q8_unit_cuda<kind, TWO_HALVES>(wrow0, wrow1, u, stage, xd, xs, g, t4, sum_hi);
+    float sum_hi[2][NV] = {};
+    if constexpr (USE_STAGE) {
+        size_t iter = 0;
+        for (size_t u_base = 0; u_base < units; u_base += W, ++iter) {
+            stage_weights(u_base);
+            __syncthreads();
+            const size_t u = u_base + wave;
+            if (u < units) {
+                if constexpr (LANES == 32) {
+                    if ((iter & 1u) == 0)
+                        wmma_q8_unit_cuda<kind, TWO_HALVES, true>(sh.w_stage[g], sh.w_stage[g + 8], wave, u, stage, xd, xs, g, t4, sum_lo);
+                    else
+                        wmma_q8_unit_cuda<kind, TWO_HALVES, true>(sh.w_stage[g], sh.w_stage[g + 8], wave, u, stage, xd, xs, g, t4, sum_hi);
+                } else {
+                    wmma_q8_unit_cuda<kind, TWO_HALVES, true>(sh.w_stage[g], sh.w_stage[g + 8], wave, u, stage, xd, xs, g, t4, sum_lo);
+                }
+            }
+            __syncthreads();
         }
-        #pragma unroll
-        for (int rr = 0; rr < 2; ++rr)
+        if constexpr (LANES == 32) {
             #pragma unroll
-            for (int v = 0; v < NV; ++v) sum_lo[rr][v] = sum_lo[rr][v] + sum_hi[rr][v];
+            for (int rr = 0; rr < 2; ++rr)
+                #pragma unroll
+                for (int v = 0; v < NV; ++v) sum_lo[rr][v] = sum_lo[rr][v] + sum_hi[rr][v];
+        }
+    } else {
+        const size_t r_lo = row0 + g < m.rows ? row0 + g : row0;
+        const size_t r_hi = row0 + g + 8 < m.rows ? row0 + g + 8 : row0;
+        const uint8_t* wrow0 = m.data + r_lo * m.row_bytes;
+        const uint8_t* wrow1 = m.data + r_hi * m.row_bytes;
+        for (size_t u = wave; u < units; u += LANES) {
+            wmma_q8_unit_cuda<kind, TWO_HALVES, false>(wrow0, wrow1, u, u, stage, xd, xs, g, t4, sum_lo);
+        }
     }
-    red[wave][g][2 * t4] = sum_lo[0][0];
-    red[wave][g][2 * t4 + 1] = sum_lo[0][1];
-    red[wave][g + 8][2 * t4] = sum_lo[1][0];
-    red[wave][g + 8][2 * t4 + 1] = sum_lo[1][1];
+    sh.red[wave][g][2 * t4] = sum_lo[0][0];
+    sh.red[wave][g][2 * t4 + 1] = sum_lo[0][1];
+    sh.red[wave][g + 8][2 * t4] = sum_lo[1][0];
+    sh.red[wave][g + 8][2 * t4 + 1] = sum_lo[1][1];
     if constexpr (TWO_HALVES) {
-        red[wave][g][8 + 2 * t4] = sum_lo[0][2];
-        red[wave][g][8 + 2 * t4 + 1] = sum_lo[0][3];
-        red[wave][g + 8][8 + 2 * t4] = sum_lo[1][2];
-        red[wave][g + 8][8 + 2 * t4 + 1] = sum_lo[1][3];
+        sh.red[wave][g][8 + 2 * t4] = sum_lo[0][2];
+        sh.red[wave][g][8 + 2 * t4 + 1] = sum_lo[0][3];
+        sh.red[wave][g + 8][8 + 2 * t4] = sum_lo[1][2];
+        sh.red[wave][g + 8][8 + 2 * t4 + 1] = sum_lo[1][3];
     }
 #endif
 
@@ -584,7 +699,7 @@ __global__ void __launch_bounds__((LANES == 32 ? 16 : LANES) * 32) gemv_q8_wmma_
         if (row < m.rows && size_t(v_out) < vectors) {
             float p[W];
             #pragma unroll
-            for (unsigned s = 0; s < W; ++s) p[s] = red[s][r_out][v_out];
+            for (unsigned s = 0; s < W; ++s) p[s] = sh.red[s][r_out][v_out];
             #pragma unroll
             for (unsigned step = W / 2; step >= 1; step >>= 1) {
                 #pragma unroll

@@ -455,6 +455,11 @@ pub(super) fn as_linear(m: &Dense, input: P, output: M) -> Linear {
     }
 }
 
+fn prefill_q8_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("STRAYDOG_MUSE_PREFILL_Q8").map(|v| v != "0").unwrap_or(true))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn linear_opt(
     gpu: &mut Backend,
@@ -961,11 +966,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
             df.flush_pending(&mut self.shards, half)?;
             df.draft(&mut self.shards, linked, part_linked, &self.hp, &anchor_emb, anchor, block_size, emit_drafts, pos, half)
         };
+        // Link timeout flags (`part_links[0].state[2]` / `link.state`) are sticky, so verifying
+        // once at the end of `verify()` catches any timeout from either `draft()` or `verify()`
+        // without paying 8 blocking D2H hipMemcpy + 2 hipStreamSynchronize stalls per draft call.
         let drafted = match drafted {
-            Ok(v) => {
-                self.check_links(used_part, used_link)?;
-                v
-            }
+            Ok(v) => v,
             Err(e) => {
                 if used_part {
                     self.part_dirty = true;
@@ -1026,10 +1031,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             )
         };
         let out = match out {
-            Ok(v) => {
-                self.check_links(used_part, used_link)?;
-                v
-            }
+            Ok(v) => v,
             Err(e) => {
                 if used_part {
                     self.part_dirty = true;
@@ -1529,15 +1531,19 @@ impl<'a, T: Tensors> Engine<'a, T> {
             // keeping multi-GPU prefill streams tightly synchronized with zero host-submission skew!
             for shard in &mut self.shards {
                 let lw = &shard.layers[l];
-                // Fuse [q, k, v, gate] into one launch with per-matrix output stride (output_stride = 0)
-                // across ALL batch sizes (n = 1..=16 on bitwise-identical Q8 GEMV, n > 16 on FP16 GEMM).
+                // Fuse [q, k, v, gate] into one launch with per-matrix output stride (output_stride = 0):
+                // n <= 16 uses bitwise-identical Q8 GEMV/WMMA; n > 16 uses direct W4A8 INT8 WMMA prefill.
                 let items = [
                     as_linear(&lw.attn_q, shard.work.normed.base(), shard.work.q.base()),
                     as_linear(&lw.attn_k, shard.work.normed.base(), shard.work.k.base()),
                     as_linear(&lw.attn_v, shard.work.normed.base(), shard.work.v.base()),
                     as_linear(&lw.attn_gate, shard.work.normed.base(), shard.work.attn_gate.base()),
                 ];
-                shard.gpu.linears(&items, n as u64, w, 0, &shard.work.scratch)?;
+                if n > MAX_VERIFY_ROWS && half {
+                    shard.gpu.muse_wmma_linears(&items, n as u64, w, 0, &shard.work.scratch)?;
+                } else {
+                    shard.gpu.linears(&items, n as u64, w, 0, &shard.work.scratch)?;
+                }
 
                 let kv = &shard.kv[l];
                 shard.gpu.muse_qk_norm_rope_kv(
@@ -1631,7 +1637,12 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         )?;
                     } else {
                         let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
-                        linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.attn_out.base(), lw.attn_output.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                        if n > MAX_VERIFY_ROWS && half {
+                            let item = [as_linear(&lw.attn_output, shard.work.attn_out.base(), dst)];
+                            shard.gpu.muse_wmma_linears(&item, n as u64, lw.attn_output.cols, w, &shard.work.scratch)?;
+                        } else {
+                            linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.attn_out.base(), lw.attn_output.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                        }
                     }
                 }
             }
@@ -1672,8 +1683,17 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             as_linear(gate, shard.work.normed.base(), shard.work.ffn_gate.base()),
                             as_linear(up, shard.work.normed.base(), shard.work.ffn_up.base()),
                         ];
-                        shard.gpu.linears(&items, n as u64, w, shard.ffn_share as u64, &shard.work.scratch)?;
                         if n > MAX_VERIFY_ROWS && half {
+                            shard.gpu.muse_wmma_linears(&items, n as u64, w, shard.ffn_share as u64, &shard.work.scratch)?;
+                        } else {
+                            shard.gpu.linears(&items, n as u64, w, shard.ffn_share as u64, &shard.work.scratch)?;
+                        }
+                        let down_q8_prefill = n > MAX_VERIFY_ROWS
+                            && half
+                            && prefill_q8_enabled()
+                            && matches!(down.kind, 8 | 12 | 13 | 14 | 23)
+                            && down.cols % 256 == 0;
+                        if n > MAX_VERIFY_ROWS && half && !down_q8_prefill {
                             shard.gpu.muse_swiglu_half(
                                 shard.work.ffn_gate.base(),
                                 shard.work.ffn_up.base(),
@@ -1703,7 +1723,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                 None,
                                 shard.work.ffn_hidden.base(),
                             )?;
-                            if use_part {
+                            if down_q8_prefill {
+                                let item = [as_linear(down, shard.work.ffn_hidden.base(), dst)];
+                                shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
+                            } else if use_part {
                                 let fused_send = n <= 8 || (matches!(down.kind, 8 | 12 | 13 | 14 | 23) && down.cols % 256 == 0);
                                 if fused_send {
                                     shard.gpu.linear_send(
@@ -1770,8 +1793,17 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             as_linear(&gate, shard.work.normed.base(), shard.work.ffn_gate.base()),
                             as_linear(&up, shard.work.normed.base(), shard.work.ffn_up.base()),
                         ];
-                        shard.gpu.linears(&items, n as u64, w, shard.ffn_share as u64, &shard.work.scratch)?;
                         if n > MAX_VERIFY_ROWS && half {
+                            shard.gpu.muse_wmma_linears(&items, n as u64, w, shard.ffn_share as u64, &shard.work.scratch)?;
+                        } else {
+                            shard.gpu.linears(&items, n as u64, w, shard.ffn_share as u64, &shard.work.scratch)?;
+                        }
+                        let down_q8_prefill = n > MAX_VERIFY_ROWS
+                            && half
+                            && prefill_q8_enabled()
+                            && matches!(down.kind, 8 | 12 | 13 | 14 | 23)
+                            && down.cols % 256 == 0;
+                        if n > MAX_VERIFY_ROWS && half && !down_q8_prefill {
                             shard.gpu.muse_swiglu_half(
                                 shard.work.ffn_gate.base(),
                                 shard.work.ffn_up.base(),
@@ -1801,7 +1833,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                 None,
                                 shard.work.ffn_hidden.base(),
                             )?;
-                            if use_part {
+                            if down_q8_prefill {
+                                let item = [as_linear(&down, shard.work.ffn_hidden.base(), dst)];
+                                shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
+                            } else if use_part {
                                 let fused_send = n <= 8 || (matches!(down.kind, 8 | 12 | 13 | 14 | 23) && down.cols % 256 == 0);
                                 if fused_send {
                                     shard.gpu.linear_send(

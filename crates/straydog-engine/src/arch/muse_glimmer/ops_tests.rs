@@ -1306,3 +1306,260 @@ fn muse_swiglu_half_matches_cpu_f16() {
         assert!(max_err <= 2e-3, "rows={rows} width={width} max_err={max_err}");
     }
 }
+
+#[test]
+fn muse_prefill_q8_wmma_all_formats_match_f32() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    let rows = 131usize; // non-multiple of 64 to exercise N-tail masking
+    let cols = 512usize;
+    let steps = 73usize; // non-multiple of 64 to exercise M-tail masking (> 16 -> prefill path)
+    let scratch = gpu.buffer(16 << 20).unwrap();
+
+    let make_weights = |kind: u32, nrows: usize, ncols: usize| -> Vec<u8> {
+        let rb = crate::formats::matrix_bytes(kind, 1, ncols).unwrap();
+        let mut bytes = vec![0u8; nrows * rb];
+        let mut state: u64 = 0x517cc1b727220a95 ^ u64::from(kind) * 0x9e3779b97f4a7c15 ^ (ncols as u64);
+        let mut next_byte = || -> u8 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u8
+        };
+        let scale_f16: [u16; 4] = [0x2400, 0x2600, 0x2800, 0x2a00];
+        for r in 0..nrows {
+            let row = &mut bytes[r * rb..(r + 1) * rb];
+            for b in row.iter_mut() {
+                *b = next_byte();
+            }
+            match kind {
+                8 => {
+                    for blk in 0..(ncols / 32) {
+                        let d = scale_f16[(r + blk) & 3].to_le_bytes();
+                        row[blk * 34] = d[0];
+                        row[blk * 34 + 1] = d[1];
+                    }
+                }
+                12 | 13 => {
+                    let stride = if kind == 12 { 144 } else { 176 };
+                    for blk in 0..(ncols / 256) {
+                        let d = scale_f16[(r + blk) & 3].to_le_bytes();
+                        let dm = scale_f16[(r + blk + 1) & 3].to_le_bytes();
+                        let off = blk * stride;
+                        row[off] = d[0];
+                        row[off + 1] = d[1];
+                        row[off + 2] = dm[0];
+                        row[off + 3] = dm[1];
+                    }
+                }
+                14 => {
+                    for blk in 0..(ncols / 256) {
+                        let d = scale_f16[(r + blk) & 3].to_le_bytes();
+                        let off = blk * 210 + 208;
+                        row[off] = d[0];
+                        row[off + 1] = d[1];
+                    }
+                }
+                23 => {
+                    for blk in 0..(ncols / 256) {
+                        let d = scale_f16[(r + blk) & 3].to_le_bytes();
+                        let off = blk * 136;
+                        row[off] = d[0];
+                        row[off + 1] = d[1];
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        bytes
+    };
+
+    for &kind in &[8u32, 12, 13, 14, 23] {
+        let w_bytes = make_weights(kind, rows, cols);
+        let d_w = gpu.upload_bytes(&w_bytes).unwrap();
+        let x = det_vec(2100 + u64::from(kind) * 37, steps * cols, 0.5);
+        let d_x = upload_f32(&mut gpu, &x);
+        let d_out = gpu.buffer((steps * rows * 4) as u64).unwrap();
+        let d_ref = gpu.buffer((steps * rows * 4) as u64).unwrap();
+        let item = [crate::ops::Linear {
+            weights: d_w,
+            kind,
+            rows: rows as u64,
+            cols: cols as u64,
+            first_row: 0,
+            input: d_x.base(),
+            output: d_out.base(),
+        }];
+        gpu.muse_wmma_linears(&item, steps as u64, cols as u64, rows as u64, &scratch).unwrap();
+        gpu.linear_gemm(&d_w, kind, rows as u64, cols as u64, 0, d_x.base(), cols as u64, steps as u64, d_ref.base(), rows as u64, &scratch, false).unwrap();
+
+        let got = read_f32(&mut gpu, &d_out, steps * rows);
+        let exp = read_f32(&mut gpu, &d_ref, steps * rows);
+        let rms = (exp.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / exp.len() as f64).sqrt() as f32;
+        let diff = max_abs_diff(&got, &exp);
+        // Q8_1 activation quantization has ~1/127 per-32-group rounding, so relative max error stays well under 2.5%.
+        assert!(
+            diff / rms.max(1.0) < 3e-2,
+            "muse_prefill_q8_wmma kind={kind} mismatch: diff={diff} rms={rms} rel={}",
+            diff / rms.max(1.0)
+        );
+
+        // Batch-size invariance: 256 steps in one call must match 128 + 128 steps bit-for-bit!
+        let x256 = det_vec(2200 + u64::from(kind) * 41, 256 * cols, 0.5);
+        let d_x256 = upload_f32(&mut gpu, &x256);
+        let d_o256 = gpu.buffer((256 * rows * 4) as u64).unwrap();
+        let d_osplit = gpu.buffer((256 * rows * 4) as u64).unwrap();
+        let item256 = [crate::ops::Linear {
+            weights: d_w, kind, rows: rows as u64, cols: cols as u64, first_row: 0,
+            input: d_x256.base(), output: d_o256.base(),
+        }];
+        gpu.muse_wmma_linears(&item256, 256, cols as u64, rows as u64, &scratch).unwrap();
+        let item_a = [crate::ops::Linear {
+            weights: d_w, kind, rows: rows as u64, cols: cols as u64, first_row: 0,
+            input: d_x256.base(), output: d_osplit.base(),
+        }];
+        let item_b = [crate::ops::Linear {
+            weights: d_w, kind, rows: rows as u64, cols: cols as u64, first_row: 0,
+            input: d_x256.at(128 * cols), output: d_osplit.at(128 * rows),
+        }];
+        gpu.muse_wmma_linears(&item_a, 128, cols as u64, rows as u64, &scratch).unwrap();
+        gpu.muse_wmma_linears(&item_b, 128, cols as u64, rows as u64, &scratch).unwrap();
+        assert_eq!(
+            read_f32(&mut gpu, &d_o256, 256 * rows),
+            read_f32(&mut gpu, &d_osplit, 256 * rows),
+            "muse_prefill_q8_wmma kind={kind} was not bitwise invariant to batch splitting"
+        );
+    }
+
+    // Multi-matrix [q, k, v, gate] shared-input fusion with output_stride = 0 and mixed kinds.
+    let d_x = upload_f32(&mut gpu, &det_vec(2300, steps * cols, 0.5));
+    let d_wq = gpu.upload_bytes(&make_weights(12, 131, cols)).unwrap();
+    let d_wk = gpu.upload_bytes(&make_weights(13, 64, cols)).unwrap();
+    let d_wv = gpu.upload_bytes(&make_weights(14, 67, cols)).unwrap();
+    let d_wg = gpu.upload_bytes(&make_weights(23, 131, cols)).unwrap();
+    let d_oq = gpu.buffer((steps * 131 * 4) as u64).unwrap();
+    let d_ok = gpu.buffer((steps * 64 * 4) as u64).unwrap();
+    let d_ov = gpu.buffer((steps * 67 * 4) as u64).unwrap();
+    let d_og = gpu.buffer((steps * 131 * 4) as u64).unwrap();
+    let items = [
+        crate::ops::Linear { weights: d_wq, kind: 12, rows: 131, cols: cols as u64, first_row: 0, input: d_x.base(), output: d_oq.base() },
+        crate::ops::Linear { weights: d_wk, kind: 13, rows: 64, cols: cols as u64, first_row: 0, input: d_x.base(), output: d_ok.base() },
+        crate::ops::Linear { weights: d_wv, kind: 14, rows: 67, cols: cols as u64, first_row: 0, input: d_x.base(), output: d_ov.base() },
+        crate::ops::Linear { weights: d_wg, kind: 23, rows: 131, cols: cols as u64, first_row: 0, input: d_x.base(), output: d_og.base() },
+    ];
+    gpu.muse_wmma_linears(&items, steps as u64, cols as u64, 0, &scratch).unwrap();
+    for (w, kind, r, o) in [(&d_wq, 12u32, 131usize, &d_oq), (&d_wk, 13, 64, &d_ok), (&d_wv, 14, 67, &d_ov), (&d_wg, 23, 131, &d_og)] {
+        let d_ref = gpu.buffer((steps * r * 4) as u64).unwrap();
+        gpu.linear_gemm(w, kind, r as u64, cols as u64, 0, d_x.base(), cols as u64, steps as u64, d_ref.base(), r as u64, &scratch, false).unwrap();
+        let got = read_f32(&mut gpu, o, steps * r);
+        let exp = read_f32(&mut gpu, &d_ref, steps * r);
+        let rms = (exp.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / exp.len() as f64).sqrt() as f32;
+        let diff = max_abs_diff(&got, &exp);
+        assert!(diff / rms.max(1.0) < 3e-2, "fused prefill kind={kind} rows={r} diff={diff} rms={rms}");
+    }
+}
+
+#[test]
+fn muse_gqa_prefill_wmma_matches_cpu_and_batch_invariant() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    let heads = 16usize;
+    let kv_heads = 1usize; // q_per_kv = 16 -> exercises muse_gqa_prefill_wmma_kernel
+    let dim = 128usize;
+    let scale = 1.0f32 / (dim as f32).sqrt();
+    let ctx_len = 137usize;
+    let q_rows = 73usize; // non-multiple of 4 & 32
+    let base_pos = ctx_len - q_rows; // 64
+    let window = 48usize;
+    let ring_rows = window + q_rows; // 121 < 137 -> ring wrap-around without overwriting active batch window
+
+    let k_all = det_vec(2401, ctx_len * kv_heads * dim, 0.35);
+    let v_all = det_vec(2402, ctx_len * kv_heads * dim, 0.35);
+    let q_all = det_vec(2403, q_rows * heads * dim, 0.45);
+    let gate_all = det_vec(2404, q_rows * heads * dim, 0.65);
+    let all_pos: Vec<i32> = (0..ctx_len as i32).collect();
+    let q_pos: Vec<i32> = (base_pos..ctx_len).map(|p| p as i32).collect();
+
+    let d_ka = upload_f32(&mut gpu, &k_all);
+    let d_va = upload_f32(&mut gpu, &v_all);
+    let d_pa = upload_i32(&mut gpu, &all_pos);
+    let d_q = upload_f32(&mut gpu, &q_all);
+    let d_g = upload_f32(&mut gpu, &gate_all);
+    let d_qp = upload_i32(&mut gpu, &q_pos);
+
+    let d_k_full = gpu.buffer((ctx_len * kv_heads * dim * 2) as u64).unwrap();
+    let d_v_full = gpu.buffer((ctx_len * kv_heads * dim * 2) as u64).unwrap();
+    let d_k_swa = gpu.buffer((ring_rows * kv_heads * dim * 2) as u64).unwrap();
+    let d_v_swa = gpu.buffer((ring_rows * kv_heads * dim * 2) as u64).unwrap();
+    gpu.muse_kv_append(d_ka.base(), d_va.base(), d_pa.base(), ctx_len as u64, kv_heads as u64, dim as u64, d_k_full.base(), d_v_full.base(), ctx_len as u64, false).unwrap();
+    for (r0, rc) in [(0usize, ring_rows), (ring_rows, ctx_len - ring_rows)] {
+        gpu.muse_kv_append(
+            d_ka.at(r0 * kv_heads * dim), d_va.at(r0 * kv_heads * dim), d_pa.at(r0),
+            rc as u64, kv_heads as u64, dim as u64, d_k_swa.base(), d_v_swa.base(), ring_rows as u64, true,
+        ).unwrap();
+    }
+
+    let d_out = gpu.buffer((q_rows * heads * dim * 4) as u64).unwrap();
+    let d_out_split = gpu.buffer((q_rows * heads * dim * 4) as u64).unwrap();
+
+    for (tag, win, k_buf, v_buf, cache_rows) in [
+        ("full", 0usize, &d_k_full, &d_v_full, ctx_len),
+        ("swa", window, &d_k_swa, &d_v_swa, ring_rows),
+    ] {
+        gpu.muse_gqa_attention_prefill(
+            d_q.base(), k_buf.base(), v_buf.base(), cache_rows as u64,
+            d_qp.base(), base_pos as u64, win as u64, Some(d_g.base()),
+            q_rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, None, d_out.base(),
+        ).unwrap();
+        let got = read_f32(&mut gpu, &d_out, q_rows * heads * dim);
+
+        // Batch-split invariance: 73 rows == 32 rows + 41 rows bit-for-bit!
+        gpu.muse_gqa_attention_prefill(
+            d_q.base(), k_buf.base(), v_buf.base(), cache_rows as u64,
+            d_qp.base(), base_pos as u64, win as u64, Some(d_g.base()),
+            32, heads as u64, kv_heads as u64, dim as u64, scale, None, d_out_split.base(),
+        ).unwrap();
+        gpu.muse_gqa_attention_prefill(
+            d_q.at(32 * heads * dim), k_buf.base(), v_buf.base(), cache_rows as u64,
+            d_qp.at(32), (base_pos + 32) as u64, win as u64, Some(d_g.at(32 * heads * dim)),
+            (q_rows - 32) as u64, heads as u64, kv_heads as u64, dim as u64, scale, None, d_out_split.at(32 * heads * dim),
+        ).unwrap();
+        assert_eq!(got, read_f32(&mut gpu, &d_out_split, q_rows * heads * dim), "{tag} prefill FA2 batch-split mismatch");
+
+        // Exact CPU f64 reference across multiple rows and heads.
+        let mut max_err = 0.0f32;
+        for &r in &[0usize, 1, 3, 31, 32, 71, 72] {
+            let pos = base_pos + r;
+            let nk = pos + 1;
+            let sp = if win > 0 && nk > win { nk - win } else { 0 };
+            for h in 0..heads {
+                let mut scores = Vec::with_capacity(nk - sp);
+                let mut max_s = f64::NEG_INFINITY;
+                for t in sp..nk {
+                    let mut dot = 0.0f64;
+                    for d in 0..dim {
+                        let qv = f64::from(q_all[(r * heads + h) * dim + d]) * f64::from(scale);
+                        let kv = f64::from(crate::formats::f16_to_f32(crate::formats::f32_to_f16(k_all[t * dim + d])));
+                        dot += qv * kv;
+                    }
+                    max_s = max_s.max(dot);
+                    scores.push(dot);
+                }
+                let mut denom = 0.0f64;
+                for s in &mut scores {
+                    *s = (*s - max_s).exp();
+                    denom += *s;
+                }
+                for d in 0..dim {
+                    let mut acc = 0.0f64;
+                    for (idx, &w) in scores.iter().enumerate() {
+                        let t = sp + idx;
+                        let vv = f64::from(crate::formats::f16_to_f32(crate::formats::f32_to_f16(v_all[t * dim + d])));
+                        acc += w * vv;
+                    }
+                    let g_idx = (r * heads + h) * dim + d;
+                    let sig = 1.0f64 / (1.0 + (-f64::from(gate_all[g_idx])).exp());
+                    let exp_v = (acc / denom * sig) as f32;
+                    max_err = max_err.max((got[g_idx] - exp_v).abs());
+                }
+            }
+        }
+        assert!(max_err < 2e-3, "{tag} prefill FA2 CPU err={max_err}");
+    }
+}
