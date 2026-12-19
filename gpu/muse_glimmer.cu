@@ -958,6 +958,63 @@ __global__ void __launch_bounds__(256) muse_dflash_conv_part_kernel(
     const size_t base_stage = size_t(stage) * 2 * width;
     const size_t dyn_stage = (t * 2 + size_t(stage)) * 2 * groups;
 
+    if ((width & 3u) == 0 && (group_size & 3u) == 0 &&
+        (uintptr_t(peer) & 7u) == 0 && (uintptr_t(x_part) & 15u) == 0 &&
+        (uintptr_t(base_kernel) & 15u) == 0 && (uintptr_t(out) & 15u) == 0) {
+        const size_t w4 = width >> 2;
+        const size_t g4 = group_size >> 2;
+        const float4* x4_cur = reinterpret_cast<const float4*>(x_part + t * width);
+        const float* peer_cur = peer + t * width;
+        const float4* b0_4 = reinterpret_cast<const float4*>(base_kernel + base_stage);
+        float4* out4 = reinterpret_cast<float4*>(out + t * width);
+        const float4* x4_prv = (t > 0) ? reinterpret_cast<const float4*>(x_part + (t - 1) * width) : nullptr;
+        const float* peer_prv = (t > 0) ? (peer + (t - 1) * width) : nullptr;
+        const float4* b1_4 = (t > 0) ? reinterpret_cast<const float4*>(base_kernel + base_stage + width) : nullptr;
+
+        for (size_t c4 = tid; c4 < w4; c4 += 256) {
+            const size_t g = c4 / g4;
+            const float4 xc = x4_cur[c4];
+            const uint64_t r0 = link_load64(peer_cur + 4 * c4);
+            const uint64_t r1 = link_load64(peer_cur + 4 * c4 + 2);
+            float2 p0, p1;
+            std::memcpy(&p0, &r0, 8);
+            std::memcpy(&p1, &r1, 8);
+            const float4 cur = make_float4(xc.x + p0.x, xc.y + p0.y, xc.z + p1.x, xc.w + p1.y);
+            const float4 bk0 = b0_4[c4];
+            const float d0 = dyn[dyn_stage + g];
+            float4 val = make_float4(
+                (bk0.x + d0) * cur.x,
+                (bk0.y + d0) * cur.y,
+                (bk0.z + d0) * cur.z,
+                (bk0.w + d0) * cur.w);
+            if (t > 0) {
+                const float4 xp = x4_prv[c4];
+                const uint64_t q0 = link_load64(peer_prv + 4 * c4);
+                const uint64_t q1 = link_load64(peer_prv + 4 * c4 + 2);
+                float2 pp0, pp1;
+                std::memcpy(&pp0, &q0, 8);
+                std::memcpy(&pp1, &q1, 8);
+                const float4 prv = make_float4(xp.x + pp0.x, xp.y + pp0.y, xp.z + pp1.x, xp.w + pp1.y);
+                const float4 bk1 = b1_4[c4];
+                const float d1 = dyn[dyn_stage + groups + g];
+                val = make_float4(
+                    fmaf(bk1.x + d1, prv.x, val.x),
+                    fmaf(bk1.y + d1, prv.y, val.y),
+                    fmaf(bk1.z + d1, prv.z, val.z),
+                    fmaf(bk1.w + d1, prv.w, val.w));
+            }
+            if (accumulate) {
+                const float4 prev = out4[c4];
+                out4[c4] = make_float4(prev.x + val.x, prev.y + val.y, prev.z + val.z, prev.w + val.w);
+            } else {
+                out4[c4] = val;
+            }
+        }
+        __syncthreads();
+        if (tid == 0) part_read_done(link, sum_n);
+        return;
+    }
+
     for (size_t c = tid; c < width; c += 256) {
         const size_t g = c / group_size;
         const size_t idx = t * width + c;
@@ -1275,8 +1332,11 @@ __global__ void __launch_bounds__(256) muse_topk_stage1_kernel(
     size_t tiles,
     size_t k,
     uint32_t col_offset,
+    float inv_temp,
     float* __restrict__ tmp_vals,
-    uint32_t* __restrict__ tmp_ids) {
+    uint32_t* __restrict__ tmp_ids,
+    float* __restrict__ tmp_m,
+    float* __restrict__ tmp_s) {
     SD_KERNEL_ACQUIRE;
     const size_t tile = blockIdx.x;
     const size_t row = blockIdx.y;
@@ -1290,11 +1350,25 @@ __global__ void __launch_bounds__(256) muse_topk_stage1_kernel(
 
     float best_v = -INFINITY;
     uint32_t best_c = UINT32_MAX;
+    float local_m = -INFINITY;
+    float local_s = 0.0f;
+    const bool want_z = tmp_m && tmp_s && inv_temp > 0.0f;
     for (size_t c = c_beg + tid; c < c_end; c += 256) {
         const float v = src[c];
         if (v > best_v || (v == best_v && uint32_t(c) < best_c)) {
             best_v = v;
             best_c = uint32_t(c);
+        }
+        if (want_z) {
+            const float sv = v * inv_temp;
+            if (isfinite(sv)) {
+                if (sv > local_m) {
+                    local_s = (local_m == -INFINITY) ? 1.0f : fmaf(local_s, expf(local_m - sv), 1.0f);
+                    local_m = sv;
+                } else {
+                    local_s += expf(sv - local_m);
+                }
+            }
         }
     }
 
@@ -1302,8 +1376,36 @@ __global__ void __launch_bounds__(256) muse_topk_stage1_kernel(
     const unsigned lane = tid & 31u;
     __shared__ float w_val[8];
     __shared__ uint32_t w_col[8];
+    __shared__ float w_sum[8];
     __shared__ uint32_t s_win_tid;
     __shared__ uint32_t s_picked[64];
+
+    if (want_z) {
+        float wm = local_m;
+        #pragma unroll
+        for (unsigned off = 16; off > 0; off >>= 1) wm = fmaxf(wm, __shfl_xor(wm, off, 32));
+        float ws = (local_m == -INFINITY) ? 0.0f : (local_s * expf(local_m - wm));
+        #pragma unroll
+        for (unsigned off = 16; off > 0; off >>= 1) ws += __shfl_xor(ws, off, 32);
+        if (lane == 0) {
+            w_val[warp] = wm;
+            w_sum[warp] = ws;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float bm = -INFINITY;
+            for (int w = 0; w < 8; ++w) bm = fmaxf(bm, w_val[w]);
+            double bs = 0.0;
+            for (int w = 0; w < 8; ++w) {
+                if (w_sum[w] > 0.0f) {
+                    bs += double(w_sum[w]) * exp(double(w_val[w]) - double(bm));
+                }
+            }
+            tmp_m[row * tiles + tile] = bm;
+            tmp_s[row * tiles + tile] = float(bs);
+        }
+        __syncthreads();
+    }
 
     const size_t out_base = (row * tiles + tile) * k;
 
@@ -1371,11 +1473,15 @@ __global__ void __launch_bounds__(256) muse_topk_stage1_kernel(
 __global__ void __launch_bounds__(256) muse_topk_stage2_kernel(
     const float* __restrict__ tmp_vals,
     const uint32_t* __restrict__ tmp_ids,
+    const float* __restrict__ tmp_m,
+    const float* __restrict__ tmp_s,
     size_t rows,
     size_t tiles,
     size_t k,
+    float inv_temp,
     float* __restrict__ out_vals,
-    uint32_t* __restrict__ out_ids) {
+    uint32_t* __restrict__ out_ids,
+    float* __restrict__ out_z) {
     SD_KERNEL_ACQUIRE;
     const size_t row = blockIdx.x;
     const unsigned tid = threadIdx.x;
@@ -1451,13 +1557,46 @@ __global__ void __launch_bounds__(256) muse_topk_stage2_kernel(
         }
         if (iter + 1 < k) __syncthreads();
     }
+    if (tid == 0 && out_z && tmp_m && tmp_s && inv_temp > 0.0f) {
+        const float row_max = out_vals[out_base];
+        if (isfinite(row_max)) {
+            const double m_ref = double(row_max) * double(inv_temp);
+            double z_sum = 0.0;
+            const float* rm = tmp_m + row * tiles;
+            const float* rs = tmp_s + row * tiles;
+            for (size_t t = 0; t < tiles; ++t) {
+                if (rs[t] > 0.0f) {
+                    z_sum += double(rs[t]) * exp(double(rm[t]) - m_ref);
+                }
+            }
+            out_z[row] = float(z_sum);
+        } else {
+            out_z[row] = 0.0f;
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
-// 7. Direct Quantized FP16 WMMA / Tensor-Core Dense Linear (1 <= M <= 16)
-//    Supports Q8_0 (8), Q4_K (12), Q5_K (13), Q6_K (14), IQ4_XS (23) with
-//    optional fused PartLink send (LinkTail with out == nullptr).
+// 7. Direct FP16 / Quantized FP16 WMMA / Tensor-Core Dense Linear (1 <= M <= 16)
+//    Supports F16 (1), Q8_0 (8), Q4_K (12), Q5_K (13), Q6_K (14), IQ4_XS (23),
+//    multi-matrix fusion (up to 4 matrices sharing input), and optional fused
+//    PartLink send (LinkTail with out == nullptr).
 // -----------------------------------------------------------------------------
+struct DenseWmmaItem {
+    const uint8_t* data;
+    size_t row_bytes;
+    size_t rows;
+    float* output;
+    size_t output_stride;
+    unsigned block_start;
+    unsigned block_end;
+};
+
+struct DenseWmmaList {
+    DenseWmmaItem items[4];
+    int count;
+};
+
 #if defined(__HIPCC__)
 constexpr int DW_BLOCK_K = 64;
 constexpr int DW_LDS_K = DW_BLOCK_K + 8;
@@ -1479,6 +1618,9 @@ __device__ __forceinline__ uint32_t dw_hmul(uint32_t a, uint32_t b) {
 __device__ __forceinline__ uint32_t dw_hadd(uint32_t a, uint32_t b) {
     return __builtin_bit_cast(uint32_t, __builtin_bit_cast(moe_half2, a) + __builtin_bit_cast(moe_half2, b));
 }
+__device__ __forceinline__ uint32_t dw_hfma(uint32_t a, uint32_t b, uint32_t c) {
+    return __builtin_bit_cast(uint32_t, __builtin_bit_cast(moe_half2, a) * __builtin_bit_cast(moe_half2, b) + __builtin_bit_cast(moe_half2, c));
+}
 __device__ __forceinline__ uint32_t dw_byte_pair(uint32_t bytes, int high) {
     return __builtin_amdgcn_perm(0x64646464u, bytes, high ? 0x04030402u : 0x04010400u);
 }
@@ -1497,6 +1639,24 @@ __device__ __forceinline__ size_t dw_step_column(size_t step, int c) {
 }
 
 template <int kind> struct DenseUnit;
+
+template <> struct DenseUnit<1> { // F16
+    static constexpr int span = 64;
+    uint32_t h[16];
+    __device__ void load(const uint8_t* row, size_t unit, unsigned half) {
+        const uint8_t* b = row + (2 * unit + half) * 64;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const moe_word4 v = dw_u128(b + 16 * i);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) h[4 * i + j] = v[j];
+        }
+    }
+    __device__ void decode(int p, uint32_t (&out)[4]) const {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) out[i] = h[4 * p + i];
+    }
+};
 
 template <> struct DenseUnit<8> { // Q8_0
     static constexpr int span = 64;
@@ -1519,7 +1679,7 @@ template <> struct DenseUnit<8> { // Q8_0
     }
 };
 
-template <> struct DenseUnit<12> { // Q4_K
+template <> struct DenseUnit<12> { // Q4_K (packed FP16 decode)
     static constexpr int span = 256;
     uint32_t qs[16], d, scales, minimums;
     __device__ void load(const uint8_t* row, size_t unit, unsigned h) {
@@ -1539,14 +1699,15 @@ template <> struct DenseUnit<12> { // Q4_K
         const unsigned shift = 4 * ((p / 4) % 2);
         const float ds = dw_half_f32(d) * float((scales >> (8 * (p / 4))) & 255u);
         const float dm = dw_half_f32(d >> 16) * float((minimums >> (8 * (p / 4))) & 255u);
-        float v[8];
+        const uint32_t ds2 = dw_pack(ds, ds);
+        const uint32_t ndm2 = dw_pack(-dm, -dm);
+        const uint32_t bias = 0xE400E400u; // {-1024.0h, -1024.0h}
         #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const unsigned code = (qs[w + (j >> 2)] >> (8 * (j & 3) + shift)) & 15u;
-            v[j] = fmaf(ds, float(code), -dm);
+        for (int k = 0; k < 2; ++k) {
+            const uint32_t q = (qs[w + k] >> shift) & 0x0f0f0f0fu;
+            out[2 * k] = dw_hfma(dw_hadd(dw_byte_pair(q, 0), bias), ds2, ndm2);
+            out[2 * k + 1] = dw_hfma(dw_hadd(dw_byte_pair(q, 1), bias), ds2, ndm2);
         }
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) out[i] = dw_pack(v[2 * i], v[2 * i + 1]);
     }
 };
 
@@ -1658,45 +1819,57 @@ template <> struct DenseUnit<23> { // IQ4_XS
     }
 };
 
-// 64 threads = 2 waves of 32 lanes -> 32 output rows per block, M <= 16 vectors per launch.
+// WAVES == 1 (32 threads = 16 rows/block) for narrow matrices (conv_proj: 416 rows -> 26 blocks),
+// WAVES == 2 (64 threads = 32 rows/block) for wide / fused matrices ([q,k,v], [gate,up], o_proj, down).
 // Double-buffered 16 x 72 FP16 LDS (4.6 KiB) keeps full CU occupancy; weights stay compact in VRAM.
-template <int kind, bool LINKED>
-__global__ void __launch_bounds__(64) dense_q_wmma_rdna4_kernel(
-    const uint8_t* __restrict__ w_data,
-    size_t row_bytes,
-    size_t rows,
+template <int kind, bool LINKED, int WAVES>
+__global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_kernel(
+    DenseWmmaList list,
     size_t cols,
     const float* __restrict__ input,
     size_t input_stride,
     size_t steps,
-    float* __restrict__ output,
-    size_t output_stride,
     LinkTail tail) {
     SD_KERNEL_ACQUIRE;
 #if defined(__gfx1200__) || defined(__gfx1201__)
     using Unit = DenseUnit<kind>;
     constexpr int P = DW_BLOCK_K / 16; // 4
-    constexpr int per_unit = Unit::span / DW_BLOCK_K; // 1 for Q8_0, 4 for K-quants/IQ4_XS
+    constexpr int per_unit = Unit::span / DW_BLOCK_K; // 1 for F16/Q8_0, 4 for K-quants/IQ4_XS
+    constexpr int ROWS_PER_BLOCK = 16 * WAVES;
+    constexpr int A_CHUNKS = 2 * WAVES; // 2 for 1 wave, 4 for 2 waves
+    constexpr int A_ITERS = 4 / WAVES;  // 4 for 1 wave, 2 for 2 waves
+
+    const unsigned blk = blockIdx.x;
+    int mi = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (i < list.count && blk >= list.items[i].block_start && blk < list.items[i].block_end) {
+            mi = i;
+        }
+    }
+    const DenseWmmaItem it = list.items[mi];
+    const unsigned local_blk = blk - it.block_start;
+
     const int t = threadIdx.x;
     const int wave = t >> 5;
     const int lane = t & 31;
     const unsigned half = unsigned(lane >> 4);
-    const size_t n_row = size_t(blockIdx.x) * 32 + size_t(wave) * 16 + size_t(lane & 15);
-    const size_t safe_row = (n_row < rows) ? n_row : (rows - 1);
-    const uint8_t* w_row = w_data + safe_row * row_bytes;
+    const size_t n_row = size_t(local_blk) * ROWS_PER_BLOCK + size_t(wave) * 16 + size_t(lane & 15);
+    const size_t safe_row = (n_row < it.rows) ? n_row : (it.rows - 1);
+    const uint8_t* w_row = it.data + safe_row * it.row_bytes;
 
     __shared__ __attribute__((aligned(16))) _Float16 lds_a[2][16 * DW_LDS_K];
-    const int arow = t >> 2;  // 0..15
-    const int chunk = t & 3;  // 0..3
+    const int arow = t / A_CHUNKS;   // 0..15
+    const int chunk = t % A_CHUNKS;  // 0..A_CHUNKS-1
     const int aoff = arow * DW_LDS_K + 8 * chunk;
     const float* x_src = (size_t(arow) < steps) ? (input + size_t(arow) * input_stride) : nullptr;
 
-    uint4 a_buf[2];
+    uint4 a_buf[A_ITERS];
     auto load_a = [&](size_t step) {
         #pragma unroll
-        for (int j = 0; j < 2; ++j) {
+        for (int j = 0; j < A_ITERS; ++j) {
             if (x_src) {
-                const size_t col = dw_step_column<Unit::span>(step, chunk + 4 * j);
+                const size_t col = dw_step_column<Unit::span>(step, chunk + A_CHUNKS * j);
                 const float4 f0 = *reinterpret_cast<const float4*>(x_src + col);
                 const float4 f1 = *reinterpret_cast<const float4*>(x_src + col + 4);
                 a_buf[j] = make_uint4(dw_pack(f0.x, f0.y), dw_pack(f0.z, f0.w),
@@ -1708,8 +1881,8 @@ __global__ void __launch_bounds__(64) dense_q_wmma_rdna4_kernel(
     };
     auto store_a = [&](int buf) {
         #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            *reinterpret_cast<uint4*>(&lds_a[buf][aoff + 32 * j]) = a_buf[j];
+        for (int j = 0; j < A_ITERS; ++j) {
+            *reinterpret_cast<uint4*>(&lds_a[buf][aoff + 8 * A_CHUNKS * j]) = a_buf[j];
         }
     };
 
@@ -1744,22 +1917,21 @@ __global__ void __launch_bounds__(64) dense_q_wmma_rdna4_kernel(
     }
 
     float* peer_slot = LINKED ? link_tail_slot(tail) : nullptr;
-    if (n_row < rows) {
+    if (n_row < it.rows) {
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const size_t m_idx = size_t(half) * 8 + size_t(i);
             if (m_idx < steps) {
                 const float val = sum[i];
-                const size_t out_idx = m_idx * output_stride + n_row;
-                output[out_idx] = val;
+                const size_t out_idx = m_idx * it.output_stride + n_row;
+                it.output[out_idx] = val;
                 if constexpr (LINKED) link_send(peer_slot + out_idx, val);
             }
         }
     }
     if constexpr (LINKED) link_tail(tail);
 #else
-    (void)w_data; (void)row_bytes; (void)rows; (void)cols;
-    (void)input; (void)input_stride; (void)steps; (void)output; (void)output_stride; (void)tail;
+    (void)list; (void)cols; (void)input; (void)input_stride; (void)steps; (void)tail;
 #endif
 }
 #else
@@ -1780,7 +1952,10 @@ __device__ __forceinline__ void dw_cuda_decode4(const uint8_t* row, size_t k0, u
                                                 uint32_t& lo_pair, uint32_t& hi_pair) {
     const size_t c0 = k0 + 2 * t_in_grp;
     const size_t c1 = c0 + 8;
-    if constexpr (kind == 8) {
+    if constexpr (kind == 1) {
+        std::memcpy(&lo_pair, row + c0 * 2, 4);
+        std::memcpy(&hi_pair, row + c1 * 2, 4);
+    } else if constexpr (kind == 8) {
         const uint8_t* b = row + (k0 / 32) * 34;
         const float d = half_at(b);
         const int8_t* q = reinterpret_cast<const int8_t*>(b + 2);
@@ -1846,28 +2021,35 @@ __device__ __forceinline__ void dw_cuda_decode4(const uint8_t* row, size_t k0, u
 
 template <int kind, bool LINKED>
 __global__ void __launch_bounds__(128) dense_q_wmma_cuda_kernel(
-    const uint8_t* __restrict__ w_data,
-    size_t row_bytes,
-    size_t rows,
+    DenseWmmaList list,
     size_t cols,
     const float* __restrict__ input,
     size_t input_stride,
     size_t steps,
-    float* __restrict__ output,
-    size_t output_stride,
     LinkTail tail) {
 #if __CUDA_ARCH__ >= 800
+    const unsigned blk = blockIdx.x;
+    int mi = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (i < list.count && blk >= list.items[i].block_start && blk < list.items[i].block_end) {
+            mi = i;
+        }
+    }
+    const DenseWmmaItem it = list.items[mi];
+    const unsigned local_blk = blk - it.block_start;
+
     const unsigned tid = threadIdx.x;
     const unsigned warp = tid >> 5;
     const unsigned lane = tid & 31u;
     const unsigned grp = lane >> 2; // 0..7
     const unsigned tig = lane & 3u; // 0..3
 
-    const size_t n0 = size_t(blockIdx.x) * 64 + size_t(warp) * 16;
+    const size_t n0 = size_t(local_blk) * 64 + size_t(warp) * 16;
     const size_t r0 = n0 + grp;
     const size_t r1 = n0 + grp + 8;
-    const uint8_t* w0 = w_data + (r0 < rows ? r0 : rows - 1) * row_bytes;
-    const uint8_t* w1 = w_data + (r1 < rows ? r1 : rows - 1) * row_bytes;
+    const uint8_t* w0 = it.data + (r0 < it.rows ? r0 : it.rows - 1) * it.row_bytes;
+    const uint8_t* w1 = it.data + (r1 < it.rows ? r1 : it.rows - 1) * it.row_bytes;
 
     __shared__ __align__(16) __half lds_x[2][16 * DW_CUDA_LDS_K];
     const unsigned x_row = tid >> 3;      // 0..15
@@ -1936,9 +2118,9 @@ __global__ void __launch_bounds__(128) dense_q_wmma_cuda_kernel(
 
     float* peer_slot = LINKED ? link_tail_slot(tail) : nullptr;
     auto emit = [&](size_t m_idx, size_t n_idx, float v) {
-        if (m_idx < steps && n_idx < rows) {
-            const size_t idx = m_idx * output_stride + n_idx;
-            output[idx] = v;
+        if (m_idx < steps && n_idx < it.rows) {
+            const size_t idx = m_idx * it.output_stride + n_idx;
+            it.output[idx] = v;
             if constexpr (LINKED) link_send(peer_slot + idx, v);
         }
     };
@@ -1955,36 +2137,48 @@ __global__ void __launch_bounds__(128) dense_q_wmma_cuda_kernel(
     }
     if constexpr (LINKED) link_tail(tail);
 #else
-    (void)w_data; (void)row_bytes; (void)rows; (void)cols;
-    (void)input; (void)input_stride; (void)steps; (void)output; (void)output_stride; (void)tail;
+    (void)list; (void)cols; (void)input; (void)input_stride; (void)steps; (void)tail;
 #endif
 }
 #endif
 
-} // namespace
-
-bool launch_dense_q_wmma(Device& d, const Matrix& m, const float* input, size_t input_stride,
-                         size_t steps, float* output, size_t output_stride, const LinkTail* tail) {
+bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in, size_t cols,
+                               const float* input, size_t input_stride, size_t steps,
+                               const LinkTail* tail) {
 #if defined(__HIPCC__)
     if (!d.rdna4) return false;
 #else
     if (!d.mma_f16) return false;
 #endif
-    if (!dense_q_wmma_supported_kind(m.kind) || !steps || steps > 16 || !m.rows || !m.cols ||
-        (m.cols % 256) != 0 || (input_stride % 4) != 0 ||
-        (reinterpret_cast<uintptr_t>(input + m.input_offset) % 16) != 0 || m.output_offset != 0) {
+    if (!dense_q_wmma_supported_kind(kind) || !list_in.count || list_in.count > 4 ||
+        !steps || steps > 16 || !cols || (cols % dense_q_wmma_col_align(kind)) != 0 ||
+        (steps > 1 && (!input_stride || (input_stride % 4) != 0)) ||
+        (reinterpret_cast<uintptr_t>(input) % 16) != 0) {
         return false;
     }
-    const float* in_ptr = input + m.input_offset;
+    DenseWmmaList list = list_in;
     const LinkTail lt = tail ? *tail : LinkTail{};
 #if defined(__HIPCC__)
-    const unsigned blocks = unsigned((m.rows + 31) / 32);
+    size_t total_rows = 0;
+    for (int i = 0; i < list.count; ++i) total_rows += list.items[i].rows;
+    const bool one_wave = total_rows <= 1024;
+    const size_t rpb = one_wave ? 16 : 32;
+    unsigned total_blocks = 0;
+    for (int i = 0; i < list.count; ++i) {
+        list.items[i].block_start = total_blocks;
+        total_blocks += unsigned((list.items[i].rows + rpb - 1) / rpb);
+        list.items[i].block_end = total_blocks;
+    }
     #define SD_DW_HIP(fmt) \
-        if (tail) dense_q_wmma_rdna4_kernel<fmt, true><<<blocks, 64, 0, d.stream>>>( \
-            m.data, m.row_bytes, m.rows, m.cols, in_ptr, input_stride, steps, output, output_stride, lt); \
-        else dense_q_wmma_rdna4_kernel<fmt, false><<<blocks, 64, 0, d.stream>>>( \
-            m.data, m.row_bytes, m.rows, m.cols, in_ptr, input_stride, steps, output, output_stride, lt);
-    switch (m.kind) {
+        if (one_wave) { \
+            if (tail) dense_q_wmma_rdna4_kernel<fmt, true, 1><<<total_blocks, 32, 0, d.stream>>>(list, cols, input, input_stride, steps, lt); \
+            else dense_q_wmma_rdna4_kernel<fmt, false, 1><<<total_blocks, 32, 0, d.stream>>>(list, cols, input, input_stride, steps, lt); \
+        } else { \
+            if (tail) dense_q_wmma_rdna4_kernel<fmt, true, 2><<<total_blocks, 64, 0, d.stream>>>(list, cols, input, input_stride, steps, lt); \
+            else dense_q_wmma_rdna4_kernel<fmt, false, 2><<<total_blocks, 64, 0, d.stream>>>(list, cols, input, input_stride, steps, lt); \
+        }
+    switch (kind) {
+        case 1:  SD_DW_HIP(1)  break;
         case 8:  SD_DW_HIP(8)  break;
         case 12: SD_DW_HIP(12) break;
         case 13: SD_DW_HIP(13) break;
@@ -1994,13 +2188,17 @@ bool launch_dense_q_wmma(Device& d, const Matrix& m, const float* input, size_t 
     }
     #undef SD_DW_HIP
 #else
-    const unsigned blocks = unsigned((m.rows + 63) / 64);
+    unsigned total_blocks = 0;
+    for (int i = 0; i < list.count; ++i) {
+        list.items[i].block_start = total_blocks;
+        total_blocks += unsigned((list.items[i].rows + 63) / 64);
+        list.items[i].block_end = total_blocks;
+    }
     #define SD_DW_CUDA(fmt) \
-        if (tail) dense_q_wmma_cuda_kernel<fmt, true><<<blocks, 128, 0, d.stream>>>( \
-            m.data, m.row_bytes, m.rows, m.cols, in_ptr, input_stride, steps, output, output_stride, lt); \
-        else dense_q_wmma_cuda_kernel<fmt, false><<<blocks, 128, 0, d.stream>>>( \
-            m.data, m.row_bytes, m.rows, m.cols, in_ptr, input_stride, steps, output, output_stride, lt);
-    switch (m.kind) {
+        if (tail) dense_q_wmma_cuda_kernel<fmt, true><<<total_blocks, 128, 0, d.stream>>>(list, cols, input, input_stride, steps, lt); \
+        else dense_q_wmma_cuda_kernel<fmt, false><<<total_blocks, 128, 0, d.stream>>>(list, cols, input, input_stride, steps, lt);
+    switch (kind) {
+        case 1:  SD_DW_CUDA(1)  break;
         case 8:  SD_DW_CUDA(8)  break;
         case 12: SD_DW_CUDA(12) break;
         case 13: SD_DW_CUDA(13) break;
@@ -2013,6 +2211,8 @@ bool launch_dense_q_wmma(Device& d, const Matrix& m, const float* input, size_t 
     check(hipGetLastError());
     return true;
 }
+
+} // namespace
 
 } // namespace sdgpu
 
@@ -2141,11 +2341,10 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
             op_span(d, scratch, checked_floats({rows, heads, uint64_t(splits), head_dim + 2}), "muse_gqa_attention scratch");
         }
 
-        // Prefill fast path (rows >= 16, outside graph capture): tiled online-softmax Flash-GQA
+        // Prefill fast path (rows > 16, outside graph capture): tiled online-softmax Flash-GQA
         // using FP16xFP16->FP32 hipblasGemmStridedBatchedEx (RDNA4 WMMA / CUDA Tensor Cores).
-        // Pick the largest (B_q, TILE_K) that fits inside scratch_bytes to maximize WMMA saturation
-        // and cut host launch overhead by up to 4x on 16K-71K contexts!
-        if (!d.op_recording && d.blas && rows >= 16 && scratch) {
+        // Keep rows <= 16 (decode & DFlash2 verify up to d15) on split-K TILE_Q=1 for exact greedy parity!
+        if (!d.op_recording && d.blas && rows > 16 && scratch) {
             auto a256 = [](size_t v) { return (v + 255) & ~size_t(255); };
             size_t bq_chosen = 0, tk_chosen = 0;
             size_t off_kt = 0, off_vt = 0, off_s = 0, off_p = 0, off_o = 0, off_ml = 0, total_need = 0;
@@ -2455,29 +2654,36 @@ int sd_op_muse_dflash_attn(void* handle, const float* q, const float* k_block, c
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
 
-int sd_op_muse_topk_rows(void* handle, const float* logits, uint64_t rows, uint64_t cols,
-                         uint64_t k, uint32_t col_offset, float* scratch, uint64_t scratch_bytes,
-                         float* out_vals, uint32_t* out_ids) {
+int sd_op_muse_topk_rows_z(void* handle, const float* logits, uint64_t rows, uint64_t cols,
+                           uint64_t k, uint32_t col_offset, float inv_temp,
+                           float* scratch, uint64_t scratch_bytes,
+                           float* out_vals, uint32_t* out_ids, float* out_z) {
     try {
         auto& d = device(handle);
         if (!rows || !cols || !k) return 0;
         if (k > 64) throw std::runtime_error("muse_topk_rows supports k <= 64");
+        const bool want_z = out_z != nullptr && inv_temp > 0.0f;
+        const uint64_t extra_per_tile = want_z ? 8 : 0;
         uint64_t tiles = uint64_t(MUSE_TOPK_TILES);
-        if (k == 1 && scratch_bytes >= rows * 64 * 8) {
+        if (k == 1 && !want_z && scratch_bytes >= rows * 64 * 8) {
             tiles = 64;
-        } else if (k <= 32 && scratch_bytes >= rows * 32 * k * 8) {
+        } else if (k <= 32 && scratch_bytes >= rows * 32 * (k * 8 + extra_per_tile)) {
             tiles = 32;
         }
         const uint64_t n_tmp = rows * tiles * k;
-        const uint64_t need_bytes = n_tmp * 8; // float vals + uint32 ids
+        const uint64_t z_tmp = want_z ? (rows * tiles) : 0;
+        const uint64_t need_bytes = n_tmp * 8 + z_tmp * 8;
         if (scratch_bytes < need_bytes) throw std::runtime_error("muse_topk_rows scratch too small");
         op_span(d, logits, checked_floats({rows, cols}), "muse_topk_rows logits");
         op_span(d, scratch, size_t(need_bytes), "muse_topk_rows scratch");
         op_span(d, out_vals, checked_floats({rows, k}), "muse_topk_rows out_vals");
         op_span(d, out_ids, checked_floats({rows, k}), "muse_topk_rows out_ids");
+        if (want_z) op_span(d, out_z, checked_floats({rows}), "muse_topk_rows out_z");
         float* tmp_vals = scratch;
         uint32_t* tmp_ids = reinterpret_cast<uint32_t*>(scratch + n_tmp);
-        if (k == 1) {
+        float* tmp_m = want_z ? (scratch + 2 * n_tmp) : nullptr;
+        float* tmp_s = want_z ? (tmp_m + z_tmp) : nullptr;
+        if (k == 1 && !want_z) {
             const dim3 g1(unsigned(tiles), checked_dim(rows));
             muse_argmax_stage1_kernel<<<g1, 256, 0, d.stream>>>(
                 logits, size_t(rows), size_t(cols), size_t(tiles), col_offset, tmp_vals, tmp_ids);
@@ -2487,12 +2693,130 @@ int sd_op_muse_topk_rows(void* handle, const float* logits, uint64_t rows, uint6
         } else {
             const dim3 g1(unsigned(tiles), checked_dim(rows));
             muse_topk_stage1_kernel<<<g1, 256, 0, d.stream>>>(
-                logits, size_t(rows), size_t(cols), size_t(tiles), size_t(k), col_offset, tmp_vals, tmp_ids);
+                logits, size_t(rows), size_t(cols), size_t(tiles), size_t(k), col_offset,
+                want_z ? inv_temp : 0.0f, tmp_vals, tmp_ids, tmp_m, tmp_s);
             check(hipGetLastError());
             muse_topk_stage2_kernel<<<checked_dim(rows), 256, 0, d.stream>>>(
-                tmp_vals, tmp_ids, size_t(rows), size_t(tiles), size_t(k), out_vals, out_ids);
+                tmp_vals, tmp_ids, tmp_m, tmp_s, size_t(rows), size_t(tiles), size_t(k),
+                want_z ? inv_temp : 0.0f, out_vals, out_ids, want_z ? out_z : nullptr);
         }
         check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_muse_topk_rows(void* handle, const float* logits, uint64_t rows, uint64_t cols,
+                         uint64_t k, uint32_t col_offset, float* scratch, uint64_t scratch_bytes,
+                         float* out_vals, uint32_t* out_ids) {
+    return sd_op_muse_topk_rows_z(handle, logits, rows, cols, k, col_offset, 0.0f,
+                                  scratch, scratch_bytes, out_vals, out_ids, nullptr);
+}
+
+int sd_op_muse_wmma_linears(void* handle, const sd_linear* items, uint64_t count,
+                            uint64_t steps, uint64_t input_stride, uint64_t output_stride,
+                            float* scratch, uint64_t scratch_bytes) {
+    try {
+        auto& d = device(handle);
+        if (!count || !steps) return 0;
+        if (!items) throw std::runtime_error("muse_wmma_linears null items");
+        bool can_wmma = steps <= 16 && count <= 4 &&
+                        (steps == 1 || (input_stride && (input_stride % 4) == 0)) &&
+                        (reinterpret_cast<uintptr_t>(items[0].input) % 16) == 0;
+#if defined(__HIPCC__)
+        can_wmma &= d.rdna4;
+#else
+        can_wmma &= d.mma_f16;
+#endif
+        const float* shared_in = items[0].input;
+        const uint64_t shared_cols = items[0].cols;
+        if (can_wmma) {
+            for (uint64_t i = 0; i < count; ++i) {
+                const sd_linear& it = items[i];
+                if (!it.rows || !it.cols || it.first_row != 0 || it.input != shared_in ||
+                    it.cols != shared_cols || !dense_q_wmma_supported_kind(it.kind) ||
+                    (it.cols % dense_q_wmma_col_align(it.kind)) != 0) {
+                    can_wmma = false;
+                    break;
+                }
+            }
+        }
+        if (!can_wmma) {
+            return sd_op_linears(handle, items, count, steps, input_stride, output_stride, scratch, scratch_bytes);
+        }
+        const size_t in_stride = steps > 1 ? size_t(input_stride) : size_t(shared_cols);
+        op_span(d, shared_in,
+                steps == 1 ? checked_floats({shared_cols})
+                           : checked_sum({checked_floats({steps - 1, input_stride}), checked_floats({shared_cols})}),
+                "muse_wmma_linears input");
+        for (uint64_t i = 0; i < count; ++i) {
+            const sd_linear& it = items[i];
+            const size_t rb = matrix_row_bytes(it.kind, it.cols);
+            const uint64_t out_s = output_stride ? output_stride : it.rows;
+            op_span(d, it.weights, checked_product({it.rows, uint64_t(rb)}), "muse_wmma_linears weights");
+            op_span(d, it.output,
+                    steps == 1 ? checked_floats({it.rows})
+                               : checked_sum({checked_floats({steps - 1, out_s}), checked_floats({it.rows})}),
+                    "muse_wmma_linears output");
+        }
+        bool done[4] = {};
+        for (uint64_t i = 0; i < count; ++i) {
+            if (done[i]) continue;
+            DenseWmmaList grp{};
+            const int kind = items[i].kind;
+            for (uint64_t j = i; j < count; ++j) {
+                if (!done[j] && items[j].kind == kind) {
+                    const sd_linear& it = items[j];
+                    const size_t rb = matrix_row_bytes(it.kind, it.cols);
+                    const size_t out_s = output_stride ? size_t(output_stride) : size_t(it.rows);
+                    grp.items[grp.count++] = {
+                        static_cast<const uint8_t*>(it.weights),
+                        rb,
+                        size_t(it.rows),
+                        it.output,
+                        out_s,
+                        0,
+                        0,
+                    };
+                    done[j] = true;
+                }
+            }
+            if (!launch_dense_q_wmma_group(d, kind, grp, size_t(shared_cols), shared_in, in_stride, size_t(steps), nullptr)) {
+                return sd_op_linears(handle, items, count, steps, input_stride, output_stride, scratch, scratch_bytes);
+            }
+        }
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_muse_wmma_linear_send(void* handle, int channel, const void* weights, int kind,
+                                uint64_t rows, uint64_t cols, const float* input,
+                                uint64_t steps, float* output) {
+    try {
+        auto& d = device(handle);
+        if (!rows || !cols || !steps) return 0;
+        bool can_wmma = steps <= 16 && dense_q_wmma_supported_kind(kind) &&
+                        (cols % dense_q_wmma_col_align(kind)) == 0 && (cols % 4) == 0 &&
+                        (reinterpret_cast<uintptr_t>(input) % 16) == 0;
+#if defined(__HIPCC__)
+        can_wmma &= d.rdna4;
+#else
+        can_wmma &= d.mma_f16;
+#endif
+        if (!can_wmma) {
+            return sd_op_linear_send(handle, channel, weights, kind, rows, cols, input, steps, output);
+        }
+        const LinkTail tail = part_send_tail(d, channel);
+        if (rows > tail.capacity / steps) throw std::runtime_error("muse_wmma_linear_send exceeds part link capacity");
+        const size_t rb = matrix_row_bytes(kind, cols);
+        op_span(d, weights, checked_product({rows, uint64_t(rb)}), "muse_wmma_linear_send weights");
+        op_span(d, input, checked_floats({steps, cols}), "muse_wmma_linear_send input");
+        op_span(d, output, checked_floats({steps, rows}), "muse_wmma_linear_send output");
+        DenseWmmaList grp{};
+        grp.count = 1;
+        grp.items[0] = {static_cast<const uint8_t*>(weights), rb, size_t(rows), output, size_t(rows), 0, 0};
+        if (!launch_dense_q_wmma_group(d, kind, grp, size_t(cols), input, size_t(cols), size_t(steps), &tail)) {
+            return sd_op_linear_send(handle, channel, weights, kind, rows, cols, input, steps, output);
+        }
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }

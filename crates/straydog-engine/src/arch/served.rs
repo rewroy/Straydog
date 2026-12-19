@@ -265,6 +265,18 @@ pub trait Engines {
     fn verify_top(&mut self, _tokens: &[u32], _top_k: usize) -> Result<Option<Vec<Vec<(f32, u32)>>>, String> {
         Ok(None)
     }
+    /// Optional fast-path verify returning sorted raw top-`top_k` `(logit, token_id)` per row
+    /// together with each row's exact softmax partition sum `Z = sum_j exp((l_j - max) / temperature)`
+    /// computed on GPU for zero-copy `top_p` / `min_p` acceptance ([`sampling::try_accept_top_p`]).
+    /// Returning `Ok(None)` falls back to [`Engines::verify_into`].
+    fn verify_top_p(
+        &mut self,
+        _tokens: &[u32],
+        _top_k: usize,
+        _temperature: f64,
+    ) -> Result<Option<(Vec<Vec<(f32, u32)>>, Vec<f64>)>, String> {
+        Ok(None)
+    }
     /// Read the full flat logits retained from the last [`Engines::verify_top`] call.
     fn last_verify_logits(&mut self) -> Result<Vec<f32>, String> {
         Err("these engines do not retain last verify logits".into())
@@ -770,6 +782,11 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
         } else {
             None
         };
+        let fast_top_p_k = if fast_top_k.is_none() && probabilities.is_empty() && constraint.is_none() {
+            sampling.target_read_top_p()
+        } else {
+            None
+        };
         let (accepted, token) = if let Some(read_k) = fast_top_k {
             if let Some(top) = engines.verify_top(&fed, read_k)? {
                 (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
@@ -796,6 +813,38 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                     sampling::try_accept_top(&drafts, &top, vocabulary, sampling, &mut generated, &mut rng)
                 };
                 if let Some(pair) = resolved {
+                    pair
+                } else {
+                    let rows_logits = engines.last_verify_logits()?;
+                    if rows_logits.len() != fed.len() * vocabulary {
+                        return Err("Straydog engines verified the wrong number of logits".into());
+                    }
+                    let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
+                    let pair = sampling::accept_drawn(&drafts, &mut drawn, &rows_logits, vocabulary, sampling, &mut generated, &mut rng);
+                    if let Some(error) = drawn.failure {
+                        return Err(error);
+                    }
+                    pair
+                }
+            } else {
+                engines.verify_into(&fed, &mut verify_buf)?;
+                if verify_buf.len() != fed.len() * vocabulary {
+                    return Err("Straydog engines verified the wrong number of logits".into());
+                }
+                (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
+                if engine_draft { done.engine_drafted += drafts.len(); }
+                let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
+                let pair = sampling::accept_drawn(&drafts, &mut drawn, &verify_buf, vocabulary, sampling, &mut generated, &mut rng);
+                if let Some(error) = drawn.failure {
+                    return Err(error);
+                }
+                pair
+            }
+        } else if let Some(read_k) = fast_top_p_k {
+            if let Some((top, totals)) = engines.verify_top_p(&fed, read_k, sampling.temperature)? {
+                (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
+                if engine_draft { done.engine_drafted += drafts.len(); }
+                if let Some(pair) = sampling::try_accept_top_p(&drafts, &top, &totals, vocabulary, sampling, &mut generated, &mut rng) {
                     pair
                 } else {
                     let rows_logits = engines.last_verify_logits()?;

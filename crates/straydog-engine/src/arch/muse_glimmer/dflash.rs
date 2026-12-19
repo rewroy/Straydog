@@ -781,7 +781,12 @@ impl DFlashDrafter {
             for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
                 let ly = &df.layers[l];
                 shard.gpu.rms_norm(df.h.base(), &ly.attn_norm, block_size as u64, w, self.hp.rms_eps, df.normed.base())?;
-                linear_opt(&mut shard.gpu, &ly.attn_conv_proj, df.normed.base(), w, block_size as u64, df.dyn_w.base(), ly.attn_conv_proj.rows, &shard.work.scratch, half)?;
+                if half && block_size <= 16 {
+                    let conv_item = [as_linear(&ly.attn_conv_proj, df.normed.base(), df.dyn_w.base())];
+                    shard.gpu.muse_wmma_linears(&conv_item, block_size as u64, w, ly.attn_conv_proj.rows, &shard.work.scratch)?;
+                } else {
+                    linear_opt(&mut shard.gpu, &ly.attn_conv_proj, df.normed.base(), w, block_size as u64, df.dyn_w.base(), ly.attn_conv_proj.rows, &shard.work.scratch, half)?;
+                }
                 shard.gpu.muse_dflash_conv(
                     df.normed.base(),
                     df.dyn_w.base(),
@@ -798,7 +803,11 @@ impl DFlashDrafter {
                     as_linear(&ly.attn_k, df.conv_in.base(), df.k.base()),
                     as_linear(&ly.attn_v, df.conv_in.base(), df.v.base()),
                 ];
-                shard.gpu.linears(&qkv_items, block_size as u64, w, 0, &shard.work.scratch)?;
+                if half && block_size <= 16 {
+                    shard.gpu.muse_wmma_linears(&qkv_items, block_size as u64, w, 0, &shard.work.scratch)?;
+                } else {
+                    shard.gpu.linears(&qkv_items, block_size as u64, w, 0, &shard.work.scratch)?;
+                }
                 shard.gpu.rms_norm(df.q.base(), &ly.attn_q_norm, (block_size * df.q_share) as u64, head_dim, self.hp.rms_eps, df.q.base())?;
                 shard.gpu.rms_norm(df.k.base(), &ly.attn_k_norm, (block_size * df.kv_share) as u64, head_dim, self.hp.rms_eps, df.k.base())?;
                 shard.gpu.rope_halves(df.q.base(), block_size as u64, df.q_share as u64, head_dim, head_dim, &df.draft_pos, &df.rope_freqs)?;
@@ -819,7 +828,18 @@ impl DFlashDrafter {
                     self.hp.causal,
                     df.attn_out.base(),
                 )?;
-                if use_part && (block_size <= 8 || (half && matches!(ly.attn_output.kind, 8 | 12 | 13 | 14 | 23) && ly.attn_output.cols % 256 == 0)) {
+                if use_part && half && block_size <= 16 {
+                    shard.gpu.muse_wmma_linear_send(
+                        0,
+                        &ly.attn_output.buffer,
+                        ly.attn_output.kind,
+                        ly.attn_output.rows,
+                        ly.attn_output.cols,
+                        df.attn_out.base(),
+                        block_size as u64,
+                        df.sub_part.base(),
+                    )?;
+                } else if use_part && block_size <= 8 {
                     shard.gpu.linear_send(
                         0,
                         &ly.attn_output.buffer,
@@ -832,7 +852,12 @@ impl DFlashDrafter {
                     )?;
                 } else {
                     let dst = if multi { df.sub_part.base() } else { df.sub_out.base() };
-                    linear_opt(&mut shard.gpu, &ly.attn_output, df.attn_out.base(), ly.attn_output.cols, block_size as u64, dst, w, &shard.work.scratch, half)?;
+                    if half && block_size <= 16 {
+                        let out_item = [as_linear(&ly.attn_output, df.attn_out.base(), dst)];
+                        shard.gpu.muse_wmma_linears(&out_item, block_size as u64, ly.attn_output.cols, w, &shard.work.scratch)?;
+                    } else {
+                        linear_opt(&mut shard.gpu, &ly.attn_output, df.attn_out.base(), ly.attn_output.cols, block_size as u64, dst, w, &shard.work.scratch, half)?;
+                    }
                     if use_part {
                         shard.gpu.part_send(0, df.sub_part.base() as P, block_size as u64, w, 0, w)?;
                     }
@@ -885,7 +910,12 @@ impl DFlashDrafter {
             for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
                 let ly = &df.layers[l];
                 shard.gpu.rms_norm(df.h.base(), &ly.ffn_norm, block_size as u64, w, self.hp.rms_eps, df.normed.base())?;
-                linear_opt(&mut shard.gpu, &ly.ffn_conv_proj, df.normed.base(), w, block_size as u64, df.dyn_w.base(), ly.ffn_conv_proj.rows, &shard.work.scratch, half)?;
+                if half && block_size <= 16 {
+                    let conv_item = [as_linear(&ly.ffn_conv_proj, df.normed.base(), df.dyn_w.base())];
+                    shard.gpu.muse_wmma_linears(&conv_item, block_size as u64, w, ly.ffn_conv_proj.rows, &shard.work.scratch)?;
+                } else {
+                    linear_opt(&mut shard.gpu, &ly.ffn_conv_proj, df.normed.base(), w, block_size as u64, df.dyn_w.base(), ly.ffn_conv_proj.rows, &shard.work.scratch, half)?;
+                }
                 shard.gpu.muse_dflash_conv(
                     df.normed.base(),
                     df.dyn_w.base(),
@@ -901,9 +931,24 @@ impl DFlashDrafter {
                     as_linear(&ly.ffn_gate, df.conv_in.base(), df.ffn_gate.base()),
                     as_linear(&ly.ffn_up, df.conv_in.base(), df.ffn_up.base()),
                 ];
-                shard.gpu.linears(&ffn_items, block_size as u64, w, 0, &shard.work.scratch)?;
+                if half && block_size <= 16 {
+                    shard.gpu.muse_wmma_linears(&ffn_items, block_size as u64, w, 0, &shard.work.scratch)?;
+                } else {
+                    shard.gpu.linears(&ffn_items, block_size as u64, w, 0, &shard.work.scratch)?;
+                }
                 shard.gpu.swiglu(df.ffn_gate.base(), df.ffn_up.base(), block_size as u64, df.ffn_share as u64, 0.0, None, df.ffn_hidden.base())?;
-                if use_part && (block_size <= 8 || (half && matches!(ly.ffn_down.kind, 8 | 12 | 13 | 14 | 23) && ly.ffn_down.cols % 256 == 0)) {
+                if use_part && half && block_size <= 16 {
+                    shard.gpu.muse_wmma_linear_send(
+                        0,
+                        &ly.ffn_down.buffer,
+                        ly.ffn_down.kind,
+                        ly.ffn_down.rows,
+                        ly.ffn_down.cols,
+                        df.ffn_hidden.base(),
+                        block_size as u64,
+                        df.sub_part.base(),
+                    )?;
+                } else if use_part && block_size <= 8 {
                     shard.gpu.linear_send(
                         0,
                         &ly.ffn_down.buffer,
@@ -916,7 +961,12 @@ impl DFlashDrafter {
                     )?;
                 } else {
                     let dst = if multi { df.sub_part.base() } else { df.sub_out.base() };
-                    linear_opt(&mut shard.gpu, &ly.ffn_down, df.ffn_hidden.base(), ly.ffn_down.cols, block_size as u64, dst, w, &shard.work.scratch, half)?;
+                    if half && block_size <= 16 {
+                        let down_item = [as_linear(&ly.ffn_down, df.ffn_hidden.base(), dst)];
+                        shard.gpu.muse_wmma_linears(&down_item, block_size as u64, ly.ffn_down.cols, w, &shard.work.scratch)?;
+                    } else {
+                        linear_opt(&mut shard.gpu, &ly.ffn_down, df.ffn_hidden.base(), ly.ffn_down.cols, block_size as u64, dst, w, &shard.work.scratch, half)?;
+                    }
                     if use_part {
                         shard.gpu.part_send(0, df.sub_part.base() as P, block_size as u64, w, 0, w)?;
                     }
@@ -993,17 +1043,22 @@ impl DFlashDrafter {
                 df.out_pack.at(vals_words),
             )?;
             if idx == 0 {
-                linear_opt(
-                    &mut shard.gpu,
-                    &df.selector_hidden,
-                    shard.work.head_in.base(),
-                    w,
-                    gamma as u64,
-                    df.out_pack.at(vals_words * 2),
-                    df.selector_hidden.rows,
-                    &shard.work.scratch,
-                    half,
-                )?;
+                if half && gamma <= 16 {
+                    let sel_item = [as_linear(&df.selector_hidden, shard.work.head_in.base(), df.out_pack.at(vals_words * 2))];
+                    shard.gpu.muse_wmma_linears(&sel_item, gamma as u64, w, df.selector_hidden.rows, &shard.work.scratch)?;
+                } else {
+                    linear_opt(
+                        &mut shard.gpu,
+                        &df.selector_hidden,
+                        shard.work.head_in.base(),
+                        w,
+                        gamma as u64,
+                        df.out_pack.at(vals_words * 2),
+                        df.selector_hidden.rows,
+                        &shard.work.scratch,
+                        half,
+                    )?;
+                }
             }
         }
         Ok(())

@@ -290,7 +290,6 @@ inline StagedHalfInput stage_half_gemm_input(Device& d, const float* input, size
     return {half_input, scratch_bytes - input_bytes};
 }
 
-#include "dense_wmma.hpp"
 
 void op_linear(Device& d, const uint8_t* weights, int kind, size_t rows, size_t cols, size_t first,
                const float* input, size_t input_stride, size_t steps, float* output, size_t output_stride,
@@ -298,14 +297,15 @@ void op_linear(Device& d, const uint8_t* weights, int kind, size_t rows, size_t 
     const size_t row_bytes = matrix_row_bytes(kind, cols);
     const Matrix matrix{weights + first * row_bytes, row_bytes, rows, cols, 0, 0, 0, kind};
     const bool use_half = precision < 0 ? d.half_gemm : precision != 0;
-    if (use_half && !d.gemm_checks && steps >= dense_q_wmma_min_steps() && steps <= 16 &&
-        launch_dense_q_wmma(d, matrix, input, input_stride, steps, output, output_stride, nullptr)) {
-        return;
-    }
-    const size_t gemv_limit = (d.q8_wide && kind != 1) ? size_t(gemv_wide_vectors) : size_t(gemv_verify_vectors);
+    const bool q8_fast = d.q8_wide && gemv_q8_wide_kind(kind);
+    const size_t gemv_limit = q8_fast ? size_t(gemv_wide_vectors) : size_t(gemv_verify_vectors);
     if (steps <= gemv_limit) {
         if (steps == 1) gemv(d, &matrix, 1, input, output, 1, 0, 0, {}, op_lanes);
         else gemv(d, &matrix, 1, input, output, steps, input_stride, output_stride, {}, op_lanes);   // strides in values
+        return;
+    }
+    if (steps <= 16 && q8_fast &&
+        gemv_q8_wide_try(d, &matrix, 1, input, output, steps, input_stride, output_stride, nullptr, op_lanes)) {
         return;
     }
     if (!d.blas) throw std::runtime_error("Straydog op: GEMM needs a BLAS handle");

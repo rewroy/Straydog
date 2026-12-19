@@ -730,8 +730,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 positions: floats(&mut gpu, b)?,
                 head_in: floats(&mut gpu, MAX_VERIFY_ROWS * w)?,
                 logits: floats(&mut gpu, MAX_VERIFY_ROWS * vocab_rows)?,
-                topk_scratch: gpu.buffer((MAX_VERIFY_ROWS * 1024 * 8) as u64)?,
-                topk_out: gpu.buffer((MAX_VERIFY_ROWS * 64 * 2 * 4) as u64)?,
+                topk_scratch: gpu.buffer((MAX_VERIFY_ROWS * (1024 + 64) * 8) as u64)?,
+                topk_out: gpu.buffer((MAX_VERIFY_ROWS * (64 * 2 + 1) * 4) as u64)?,
                 scratch: gpu.buffer(settings.scratch_bytes)?,
             };
 
@@ -751,7 +751,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 ffn_stage,
                 work,
                 logits_host: vec![0.0f32; MAX_VERIFY_ROWS * vocab_rows],
-                topk_host: vec![0u32; MAX_VERIFY_ROWS * 64 * 2],
+                topk_host: vec![0u32; MAX_VERIFY_ROWS * (64 * 2 + 1)],
             });
         }
         progress("weights", hp.layers as u64, hp.layers as u64);
@@ -847,7 +847,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let calls = std::mem::take(&mut self.draft_calls);
         let accepted = std::mem::replace(&mut self.draft_accepted, vec![0; rows]);
         let seconds = std::mem::take(&mut self.draft_seconds);
-        Some((calls, accepted, seconds))
+        Some((calls, accepted, seconds * 1e3))
     }
 
     /// Propose up to `max_drafts` speculative tokens after `anchor` without advancing target state.
@@ -1024,6 +1024,86 @@ impl<'a, T: Tensors> Engine<'a, T> {
             row.truncate(top_k);
         }
         Ok(rows)
+    }
+
+    /// Fast speculative verify returning exact raw top-`top_k` `(logit, token_id)` per row
+    /// together with each row's exact softmax partition sum `Z = sum_j exp((l_j - max) / temperature)`
+    /// computed on GPU in a single pass. Full logits remain in VRAM for [`read_last_logits`](Self::read_last_logits).
+    pub fn forward_verify_top_z(
+        &mut self,
+        tokens: &[u32],
+        top_k: usize,
+        temperature: f64,
+    ) -> Result<(Vec<Vec<(f32, u32)>>, Vec<f64>)> {
+        let n = tokens.len();
+        if n == 0 || n > MAX_VERIFY_ROWS {
+            return Err(format!("Muse-Glimmer verify expects 1..={MAX_VERIFY_ROWS} tokens, got {n}"));
+        }
+        if top_k == 0 || top_k > 64 {
+            return Err(format!("Muse-Glimmer verify_top_z expects 1..=64, got {top_k}"));
+        }
+        if !(temperature.is_finite() && temperature > 0.0) {
+            return Err(format!("Muse-Glimmer verify_top_z invalid temperature {temperature}"));
+        }
+        let inv_temp = (1.0 / temperature) as f32;
+        self.forward_rows_run(tokens, true)?;
+
+        for shard in &mut self.shards {
+            let k_shard = top_k.min(shard.vocab_rows);
+            let ids_off = n * k_shard;
+            let z_off = ids_off * 2;
+            shard.gpu.muse_topk_rows_z(
+                shard.work.logits.base(),
+                n as u64,
+                shard.vocab_rows as u64,
+                k_shard as u64,
+                shard.vocab_first as u32,
+                inv_temp,
+                &shard.work.topk_scratch,
+                shard.work.topk_out.base(),
+                shard.work.topk_out.at(ids_off),
+                shard.work.topk_out.at(z_off),
+            )?;
+            shard.gpu.read_start(&shard.work.topk_out, 0, ((z_off + n) * 4) as u64)?;
+        }
+
+        let mut rows: Vec<Vec<(f32, u32)>> = vec![Vec::with_capacity(top_k * self.shards.len()); n];
+        let mut shard_mz: Vec<Vec<(f32, f32)>> = vec![Vec::with_capacity(self.shards.len()); n];
+        for shard in &mut self.shards {
+            let k_shard = top_k.min(shard.vocab_rows);
+            let ids_off = n * k_shard;
+            let z_off = ids_off * 2;
+            let words = z_off + n;
+            let pack = &mut shard.topk_host[..words];
+            shard.gpu.read_finish(pack)?;
+            for r in 0..n {
+                let m_s = f32::from_bits(pack[r * k_shard]);
+                let z_s = f32::from_bits(pack[z_off + r]);
+                shard_mz[r].push((m_s, z_s));
+                for j in 0..k_shard {
+                    let id = pack[ids_off + r * k_shard + j];
+                    if id != u32::MAX {
+                        rows[r].push((f32::from_bits(pack[r * k_shard + j]), id));
+                    }
+                }
+            }
+        }
+        let mut totals = vec![0.0f64; n];
+        for (r, row) in rows.iter_mut().enumerate() {
+            row.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            row.truncate(top_k);
+            if let Some(&(global_max, _)) = row.first() {
+                let gm = f64::from(global_max);
+                let mut sum = 0.0f64;
+                for &(m_s, z_s) in &shard_mz[r] {
+                    if z_s > 0.0 && m_s.is_finite() {
+                        sum += f64::from(z_s) * ((f64::from(m_s) - gm) / temperature).exp();
+                    }
+                }
+                totals[r] = sum;
+            }
+        }
+        Ok((rows, totals))
     }
 
     /// Read the full `[last_verify_len * vocab]` logits retained in VRAM from the last verify pass.
@@ -1269,29 +1349,15 @@ impl<'a, T: Tensors> Engine<'a, T> {
             // keeping multi-GPU prefill streams tightly synchronized with zero host-submission skew!
             for shard in &mut self.shards {
                 let lw = &shard.layers[l];
-                // For n <= 8, use identical [q, gate] + [k, v] launches across n = 1..=8 so decode (n = 1)
-                // and speculative verify (n = 2..=8) produce bitwise-identical projections;
-                // for prefill (n > 8), fuse all 4 into one FP16 input staging pass.
-                if n > 8 {
-                    let items = [
-                        as_linear(&lw.attn_q, shard.work.normed.base(), shard.work.q.base()),
-                        as_linear(&lw.attn_k, shard.work.normed.base(), shard.work.k.base()),
-                        as_linear(&lw.attn_v, shard.work.normed.base(), shard.work.v.base()),
-                        as_linear(&lw.attn_gate, shard.work.normed.base(), shard.work.attn_gate.base()),
-                    ];
-                    shard.gpu.linears(&items, n as u64, w, 0, &shard.work.scratch)?;
-                } else {
-                    let qg = [
-                        as_linear(&lw.attn_q, shard.work.normed.base(), shard.work.q.base()),
-                        as_linear(&lw.attn_gate, shard.work.normed.base(), shard.work.attn_gate.base()),
-                    ];
-                    shard.gpu.linears(&qg, n as u64, w, lw.attn_q.rows, &shard.work.scratch)?;
-                    let kv_lin = [
-                        as_linear(&lw.attn_k, shard.work.normed.base(), shard.work.k.base()),
-                        as_linear(&lw.attn_v, shard.work.normed.base(), shard.work.v.base()),
-                    ];
-                    shard.gpu.linears(&kv_lin, n as u64, w, lw.attn_k.rows, &shard.work.scratch)?;
-                }
+                // Fuse [q, k, v, gate] into one launch with per-matrix output stride (output_stride = 0)
+                // across ALL batch sizes (n = 1..=16 on bitwise-identical Q8 GEMV, n > 16 on FP16 GEMM).
+                let items = [
+                    as_linear(&lw.attn_q, shard.work.normed.base(), shard.work.q.base()),
+                    as_linear(&lw.attn_k, shard.work.normed.base(), shard.work.k.base()),
+                    as_linear(&lw.attn_v, shard.work.normed.base(), shard.work.v.base()),
+                    as_linear(&lw.attn_gate, shard.work.normed.base(), shard.work.attn_gate.base()),
+                ];
+                shard.gpu.linears(&items, n as u64, w, 0, &shard.work.scratch)?;
 
                 let kv = &shard.kv[l];
                 shard.gpu.muse_qk_norm_rope_kv(
@@ -1355,7 +1421,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 }
 
                 if use_part {
-                    let fused_send = n <= 8 || (half && matches!(lw.attn_output.kind, 8 | 12 | 13 | 14 | 23) && lw.attn_output.cols % 256 == 0);
+                    let fused_send = n <= 8 || (matches!(lw.attn_output.kind, 8 | 12 | 13 | 14 | 23) && lw.attn_output.cols % 256 == 0);
                     if fused_send {
                         shard.gpu.linear_send(
                             0,
@@ -1437,7 +1503,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             shard.work.ffn_hidden.base(),
                         )?;
                         if use_part {
-                            let fused_send = n <= 8 || (half && matches!(down.kind, 8 | 12 | 13 | 14 | 23) && down.cols % 256 == 0);
+                            let fused_send = n <= 8 || (matches!(down.kind, 8 | 12 | 13 | 14 | 23) && down.cols % 256 == 0);
                             if fused_send {
                                 shard.gpu.linear_send(
                                     0,
@@ -1513,7 +1579,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             shard.work.ffn_hidden.base(),
                         )?;
                         if use_part {
-                            let fused_send = n <= 8 || (half && matches!(down.kind, 8 | 12 | 13 | 14 | 23) && down.cols % 256 == 0);
+                            let fused_send = n <= 8 || (matches!(down.kind, 8 | 12 | 13 | 14 | 23) && down.cols % 256 == 0);
                             if fused_send {
                                 shard.gpu.linear_send(
                                     0,

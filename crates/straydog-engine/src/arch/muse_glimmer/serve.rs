@@ -121,6 +121,18 @@ impl served::Engines for Engines {
         self.engine.forward_verify_top(tokens, top_k).map(Some)
     }
 
+    fn verify_top_p(
+        &mut self,
+        tokens: &[u32],
+        top_k: usize,
+        temperature: f64,
+    ) -> Result<Option<(Vec<Vec<(f32, u32)>>, Vec<f64>)>, String> {
+        if top_k == 0 || top_k > 64 || !(temperature.is_finite() && temperature > 0.0) {
+            return Ok(None);
+        }
+        self.engine.forward_verify_top_z(tokens, top_k, temperature).map(Some)
+    }
+
     fn last_verify_logits(&mut self) -> Result<Vec<f32>, String> {
         self.engine.read_last_logits()
     }

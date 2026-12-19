@@ -513,7 +513,7 @@ void* sd_create(int ordinal, uint64_t budget) {
             value->route_counter = static_cast<unsigned*>(allocate(*value, 4));
             check(hipMemsetAsync(value->route_counter, 0, 4, value->stream));
         }
-        constexpr size_t q8_stage_cap = size_t(1) << 20; // 1 MiB: holds up to 8 x 40960 Q8 vectors
+        constexpr size_t q8_stage_cap = size_t(2) << 20; // 2 MiB: holds up to 16 x 32768 Q8 vectors
         if (budget_available(*value) >= q8_stage_cap + allocation_tail) {
             value->q8_stage = static_cast<uint32_t*>(allocate(*value, q8_stage_cap));
             value->q8_stage_bytes = q8_stage_cap;

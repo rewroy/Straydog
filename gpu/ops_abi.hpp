@@ -321,35 +321,12 @@ int sd_op_linears(void* handle, const sd_linear* items, uint64_t count, uint64_t
                            size_t(item.cols), 0, 0, 0, item.kind};
             input = !input || item.input < input ? item.input : input;
             output = !output || item.output < output ? item.output : output;
-            shared &= steps == 1 || (input_stride && output_stride);
+            shared &= steps == 1 || input_stride != 0;
         }
-        bool any_f16 = false;
-        for (size_t i = 0; i < count; ++i) any_f16 |= items[i].kind == 1;
-        const uint64_t gemv_limit = (value.q8_wide && !any_f16) ? uint64_t(gemv_wide_vectors) : uint64_t(gemv_verify_vectors);
-        if (value.half_gemm && !value.gemm_checks && steps >= dense_q_wmma_min_steps() && steps <= 16) {
-#if defined(__HIPCC__)
-            bool all_wmma = value.rdna4;
-#else
-            bool all_wmma = value.mma_f16;
-#endif
-            for (size_t i = 0; all_wmma && i < count; ++i) {
-                const size_t in_stride = input_stride ? size_t(input_stride) : size_t(items[i].cols);
-                all_wmma = dense_q_wmma_supported_kind(items[i].kind) && (items[i].cols % 256 == 0) &&
-                           (in_stride % 4 == 0) && (reinterpret_cast<uintptr_t>(items[i].input) % 16 == 0);
-            }
-            if (all_wmma) {
-                for (size_t i = 0; i < count; ++i) {
-                    const size_t in_stride = input_stride ? size_t(input_stride) : size_t(items[i].cols);
-                    const size_t out_stride = output_stride ? size_t(output_stride) : size_t(items[i].rows);
-                    if (!launch_dense_q_wmma(value, matrices[i], items[i].input, in_stride, size_t(steps),
-                                             items[i].output, out_stride, nullptr)) {
-                        throw std::runtime_error("dense_q_wmma launch rejected");
-                    }
-                }
-                check(hipGetLastError());
-                return 0;
-            }
-        }
+        bool all_q8_wide = true;
+        for (size_t i = 0; i < count; ++i) all_q8_wide &= gemv_q8_wide_kind(items[i].kind);
+        const bool q8_fast = value.q8_wide && all_q8_wide;
+        const uint64_t gemv_limit = q8_fast ? uint64_t(gemv_wide_vectors) : uint64_t(gemv_verify_vectors);
         if (steps <= gemv_limit && shared) {
             // One launch: every item addressed from the lowest input and output.
             for (size_t i = 0; i < count; ++i) {
@@ -358,6 +335,21 @@ int sd_op_linears(void* handle, const sd_linear* items, uint64_t count, uint64_t
             }
             gemv(value, matrices, size_t(count), input, output, size_t(steps), size_t(input_stride), size_t(output_stride), {},
                  op_lanes);
+        } else if (steps <= 16 && shared && q8_fast) {
+            for (size_t i = 0; i < count; ++i) {
+                matrices[i].input_offset = size_t(items[i].input - input);
+                matrices[i].output_offset = size_t(items[i].output - output);
+            }
+            if (!gemv_q8_wide_try(value, matrices, size_t(count), input, output, size_t(steps),
+                                  size_t(input_stride), size_t(output_stride), nullptr, op_lanes)) {
+                for (size_t i = 0; i < count; ++i) {
+                    const size_t in_stride = input_stride ? size_t(input_stride) : size_t(items[i].cols);
+                    const size_t out_stride = output_stride ? size_t(output_stride) : size_t(items[i].rows);
+                    op_linear(value, static_cast<const uint8_t*>(items[i].weights), items[i].kind, size_t(items[i].rows),
+                              size_t(items[i].cols), size_t(items[i].first_row), items[i].input, in_stride, size_t(steps),
+                              items[i].output, out_stride, scratch, size_t(scratch_bytes));
+                }
+            }
         } else if (steps > gemv_limit) {
             op_span(value, scratch, size_t(scratch_bytes), "a linear scratch");
             // Several half GEMMs of one row range used to round those rows once per matrix. Round once

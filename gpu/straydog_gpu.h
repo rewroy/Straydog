@@ -1257,6 +1257,16 @@ int sd_op_muse_dflash_attn(void* handle, const float* q, const float* k_block, c
 int sd_op_muse_topk_rows(void* handle, const float* logits, uint64_t rows, uint64_t cols,
                          uint64_t k, uint32_t col_offset, float* scratch, uint64_t scratch_bytes,
                          float* out_vals, uint32_t* out_ids);
+int sd_op_muse_topk_rows_z(void* handle, const float* logits, uint64_t rows, uint64_t cols,
+                           uint64_t k, uint32_t col_offset, float inv_temp,
+                           float* scratch, uint64_t scratch_bytes,
+                           float* out_vals, uint32_t* out_ids, float* out_z);
+int sd_op_muse_wmma_linears(void* handle, const sd_linear* items, uint64_t count,
+                            uint64_t steps, uint64_t input_stride, uint64_t output_stride,
+                            float* scratch, uint64_t scratch_bytes);
+int sd_op_muse_wmma_linear_send(void* handle, int channel, const void* weights, int kind,
+                                uint64_t rows, uint64_t cols, const float* input,
+                                uint64_t steps, float* output);
 int sd_op_muse_dma_prefetch(void* handle, void* dst_vram, const void* src_host_state,
                             uint64_t bytes, uint32_t slot);
 int sd_op_muse_dma_wait(void* handle, uint32_t slot);

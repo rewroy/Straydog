@@ -2007,6 +2007,105 @@ impl Backend {
         })
     }
 
+    /// Per-row GPU top-K (`k <= 64`) plus exact softmax partition sum `Z = sum_j exp((l_j - max) * inv_temp)`
+    /// written into `out_z[rows]` for exact zero-copy GPU `top_p` / `min_p` verification.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_topk_rows_z(
+        &mut self,
+        logits: P,
+        rows: u64,
+        cols: u64,
+        k: u64,
+        col_offset: u32,
+        inv_temp: f32,
+        scratch: &Buffer,
+        out_vals: M,
+        out_ids: M,
+        out_z: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_topk_rows_z(
+                self.handle(),
+                logits.cast(),
+                rows,
+                cols,
+                k,
+                col_offset,
+                inv_temp,
+                scratch.pointer.cast(),
+                scratch.bytes,
+                out_vals.cast(),
+                out_ids.cast(),
+                out_z.cast(),
+            )
+        })
+    }
+
+    /// Direct FP16 / quantized WMMA multi-matrix dense linear (`1 <= steps <= 16`, up to 4 matrices
+    /// sharing input) for DFlash2, falling back transparently to [`linears`](Self::linears).
+    pub fn muse_wmma_linears(
+        &mut self,
+        items: &[Linear],
+        steps: u64,
+        input_stride: u64,
+        output_stride: u64,
+        scratch: &Buffer,
+    ) -> Result<()> {
+        let raw: Vec<ffi::sd_linear> = items
+            .iter()
+            .map(|item| ffi::sd_linear {
+                weights: item.weights.pointer.cast_const(),
+                kind: item.kind as c_int,
+                rows: item.rows,
+                cols: item.cols,
+                first_row: item.first_row,
+                input: item.input.cast(),
+                output: item.output.cast(),
+            })
+            .collect();
+        check(unsafe {
+            ffi::sd_op_muse_wmma_linears(
+                self.handle(),
+                raw.as_ptr(),
+                raw.len() as u64,
+                steps,
+                input_stride,
+                output_stride,
+                scratch.pointer.cast(),
+                scratch.bytes,
+            )
+        })
+    }
+
+    /// Direct FP16 / quantized WMMA dense linear with fused PartLink send (`1 <= steps <= 16`) for
+    /// DFlash2, falling back transparently to [`linear_send`](Self::linear_send).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_wmma_linear_send(
+        &mut self,
+        channel: u32,
+        weights: &Buffer,
+        kind: u32,
+        rows: u64,
+        cols: u64,
+        input: P,
+        steps: u64,
+        output: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_wmma_linear_send(
+                self.handle(),
+                channel as c_int,
+                weights.pointer.cast_const(),
+                kind as c_int,
+                rows,
+                cols,
+                input.cast(),
+                steps,
+                output.cast(),
+            )
+        })
+    }
+
     /// Asynchronously DMA-prefetch `bytes` from pinned host state `src_host` into VRAM staging `dst_vram`
     /// on `helper_stream` (ping-pong `slot` 0 or 1), waiting for prior compute release of `slot`.
     pub fn muse_dma_prefetch(&mut self, dst_vram: &Buffer, src_host: &Buffer, bytes: u64, slot: u32) -> Result<()> {

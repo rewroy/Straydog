@@ -112,6 +112,19 @@ impl Sampling {
         (self.temperature == 0.0 || (1..=SCANNED_TOP_K).contains(&self.top_k)).then_some(SCANNED_TOP_K)
     }
 
+    /// Raw top candidates to read together with exact GPU softmax partition sums (`Z`) for
+    /// `top_k == 0` with `top_p < 1.0` or `min_p > 0.0` (no presence penalty).
+    pub fn target_read_top_p(&self) -> Option<usize> {
+        if self.check().is_err() {
+            return None;
+        }
+        (self.temperature > 0.0
+            && self.top_k == 0
+            && self.presence_penalty == 0.0
+            && (self.top_p < 1.0 || self.min_p > 0.0))
+            .then_some(SCANNED_TOP_K)
+    }
+
     /// Whether a draw is from the whole softmax of the logits at the temperature: above 0, with no
     /// cut and no penalty. Only then can a drafter draw from its own logits what the target
     /// draws from its own (see [`accept_drawn`]).
@@ -1143,6 +1156,104 @@ fn accept_greedy(drafts: &[u32], tokens: &[u32], generated: &mut Generated) -> (
         generated.insert(*draft);
     }
     (drafts.len(), tokens[drafts.len()])
+}
+
+/// Prove a single row's exact `top_p` / `min_p` sparse distribution from its raw top-K candidates
+/// and GPU-computed partition sum `total = sum_j exp((logit_j - peak) / temperature)`.
+/// Returns `None` if the cutoff is within `MARGIN` of `top_p`, exceeds `row.len()`, or fails validation.
+fn proven_top_p_row(row: &[(f32, u32)], total: f64, vocabulary: usize, sampling: &Sampling) -> Option<Distribution> {
+    let read = sampling.target_read_top_p()?.min(vocabulary);
+    if read == 0 || row.len() != read || !(total.is_finite() && total > 0.0) {
+        return None;
+    }
+    for (at, &(logit, token)) in row.iter().enumerate() {
+        if !logit.is_finite() || token as usize >= vocabulary {
+            return None;
+        }
+        if at > 0 {
+            let (prev_l, prev_t) = row[at - 1];
+            if logit > prev_l || (logit == prev_l && token <= prev_t) {
+                return None;
+            }
+        }
+    }
+    let peak = f64::from(row[0].0);
+    let mut weights: Vec<f64> = row
+        .iter()
+        .map(|&(logit, _)| ((f64::from(logit) - peak) / sampling.temperature).exp())
+        .collect();
+    // Margin well above GPU expf/sum relative error (~5e-6) so the cutoff index matches full f64 sort exactly.
+    const MARGIN: f64 = 1e-4;
+    let mut kept = 0usize;
+    let mut mass = 0.0f64;
+    let mut prev_mass = 0.0f64;
+    while kept < weights.len() && (kept == 0 || mass < sampling.top_p) {
+        prev_mass = mass;
+        mass += weights[kept] / total;
+        kept += 1;
+    }
+    if sampling.top_p < 1.0 {
+        if read < vocabulary {
+            if kept >= weights.len() {
+                return None;
+            }
+            if mass < sampling.top_p + MARGIN || (kept > 1 && prev_mass >= sampling.top_p - MARGIN) {
+                return None;
+            }
+        }
+    } else if sampling.min_p > 0.0 {
+        if read < vocabulary && *weights.last()? >= sampling.min_p {
+            return None;
+        }
+    } else {
+        return None;
+    }
+    while kept > 1 && weights[kept - 1] < sampling.min_p {
+        kept -= 1;
+    }
+    weights.truncate(kept);
+    let kept_total: f64 = weights.iter().sum();
+    if !(kept_total.is_finite() && kept_total > 0.0) {
+        return None;
+    }
+    Some(Distribution::Sparse(
+        row[..kept]
+            .iter()
+            .zip(weights)
+            .map(|(&(_, token), weight)| (token, weight / kept_total))
+            .collect(),
+    ))
+}
+
+/// Exact speculative point-draft acceptance from GPU-computed top-K rows and per-row partition sums
+/// `totals[i] = sum_j exp((logit_{i,j} - max_i) / temperature)` for `top_k == 0` (`top_p < 1.0` or
+/// `min_p > 0.0`, no presence penalty). Returns `None` without mutating `generated` or `rng` if any
+/// row fails the cutoff proof, requesting a full-logits fallback.
+pub fn try_accept_top_p(
+    drafts: &[u32],
+    top: &[Vec<(f32, u32)>],
+    totals: &[f64],
+    vocabulary: usize,
+    sampling: &Sampling,
+    generated: &mut Generated,
+    rng: &mut Rng,
+) -> Option<(usize, u32)> {
+    let need = drafts.len().checked_add(1)?;
+    if top.len() != need || totals.len() != need {
+        return None;
+    }
+    let mut distributions = Vec::with_capacity(need);
+    for (row, &total) in top.iter().zip(totals) {
+        distributions.push(proven_top_p_row(row, total, vocabulary, sampling)?);
+    }
+    let bonus = distributions.pop()?;
+    for (index, (draft, target)) in drafts.iter().zip(distributions).enumerate() {
+        if rng.random() >= target.probability(*draft) {
+            return Some((index, target.without(*draft).draw(rng)));
+        }
+        generated.insert(*draft);
+    }
+    Some((drafts.len(), bonus.draw(rng)))
 }
 
 /// [`accept_top`] after applying the presence penalty and proving that the candidates contain
@@ -2944,5 +3055,63 @@ mod tests {
                 _ => panic!("expected Sparse distributions"),
             }
         }
+    }
+
+    #[test]
+    fn try_accept_top_p_matches_full_accept_and_falls_back_cleanly() {
+        let vocab = 2048usize;
+        let rows = 4usize;
+        let mut flat = vec![-10.0f32; rows * vocab];
+        for r in 0..rows {
+            let row = &mut flat[r * vocab..(r + 1) * vocab];
+            for (i, v) in row.iter_mut().enumerate() {
+                *v = -10.0 + (((i + r * 37).wrapping_mul(2654435761) >> 24) as f32) * 0.01;
+            }
+            row[10 + r] = 14.0;
+            row[20 + r] = 13.1;
+            row[30 + r] = 12.2;
+            row[40 + r] = 11.0;
+        }
+        let sampling = Sampling { temperature: 0.85, top_k: 0, top_p: 0.95, min_p: 0.02, presence_penalty: 0.0 };
+        let top_k = sampling.target_read_top_p().expect("top_p fast read");
+        let mut top = Vec::with_capacity(rows);
+        let mut totals = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let slice = &flat[r * vocab..(r + 1) * vocab];
+            let mut pairs: Vec<(f32, u32)> = slice.iter().enumerate().map(|(i, &v)| (v, i as u32)).collect();
+            pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let peak = f64::from(pairs[0].0);
+            let z: f64 = slice.iter().map(|&v| ((f64::from(v) - peak) / sampling.temperature).exp()).sum();
+            pairs.truncate(top_k);
+            top.push(pairs);
+            totals.push(z);
+        }
+        let drafts = [10u32, 21, 12];
+        for seed in 1..=20u64 {
+            let mut g_fast = Generated::new(vocab);
+            let mut g_full = Generated::new(vocab);
+            let mut r_fast = Rng::new(seed);
+            let mut r_full = Rng::new(seed);
+            let got = try_accept_top_p(&drafts, &top, &totals, vocab, &sampling, &mut g_fast, &mut r_fast)
+                .expect("sharp rows should prove top_p");
+            let expected = accept(&drafts, &flat, vocab, &sampling, &mut g_full, &mut r_full);
+            assert_eq!(got, expected, "seed={seed}");
+            assert_eq!(g_fast.0, g_full.0, "generated state mismatch seed={seed}");
+            assert_eq!(r_fast.random().to_bits(), r_full.random().to_bits(), "rng desync seed={seed}");
+        }
+        // Flat row (entropy exceeds top-64) must return None without mutating generated or rng.
+        let mut flat_top = top.clone();
+        flat_top[2] = (0..top_k).map(|i| (1.0f32, i as u32)).collect();
+        let mut flat_totals = totals.clone();
+        flat_totals[2] = vocab as f64;
+        let mut g_untouched = Generated::new(vocab);
+        let mut r_before = Rng::new(99);
+        let mut r_ref = Rng::new(99);
+        assert_eq!(
+            try_accept_top_p(&drafts, &flat_top, &flat_totals, vocab, &sampling, &mut g_untouched, &mut r_before),
+            None
+        );
+        assert!(g_untouched.0.iter().all(|&w| w == 0));
+        assert_eq!(r_before.random().to_bits(), r_ref.random().to_bits());
     }
 }

@@ -30,14 +30,15 @@ template void launch_gemv_q8_mixed<8>(unsigned, size_t, hipStream_t, const Fixed
     template void launch_gemv_q8_kind<format, 2, true>(unsigned, size_t, hipStream_t, const FixedGemv&, const float*, float*, const LinkTail&); \
     template void launch_gemv_q8_kind<format, 3, true>(unsigned, size_t, hipStream_t, const FixedGemv&, const float*, float*, const LinkTail&); \
     template void launch_gemv_q8_kind<format, 4, true>(unsigned, size_t, hipStream_t, const FixedGemv&, const float*, float*, const LinkTail&); \
-    template void launch_gemv_q8_global_kind<format, 1>(unsigned, hipStream_t, const FixedGemv&, const float*, uint32_t*, float*); \
-    template void launch_gemv_q8_global_kind<format, 2>(unsigned, hipStream_t, const FixedGemv&, const float*, uint32_t*, float*); \
-    template void launch_gemv_q8_global_kind<format, 3>(unsigned, hipStream_t, const FixedGemv&, const float*, uint32_t*, float*); \
-    template void launch_gemv_q8_global_kind<format, 4>(unsigned, hipStream_t, const FixedGemv&, const float*, uint32_t*, float*); \
-    template void launch_gemv_q8_global_kind<format, 5>(unsigned, hipStream_t, const FixedGemv&, const float*, uint32_t*, float*); \
-    template void launch_gemv_q8_global_kind<format, 6>(unsigned, hipStream_t, const FixedGemv&, const float*, uint32_t*, float*); \
-    template void launch_gemv_q8_global_kind<format, 7>(unsigned, hipStream_t, const FixedGemv&, const float*, uint32_t*, float*); \
-    template void launch_gemv_q8_global_kind<format, 8>(unsigned, hipStream_t, const FixedGemv&, const float*, uint32_t*, float*);
+    template void launch_gemv_q8_global_kind<format, 1>(unsigned, hipStream_t, const FixedGemv&, const float*, uint32_t*, float*, const LinkTail*); \
+    template void launch_gemv_q8_global_kind<format, 2>(unsigned, hipStream_t, const FixedGemv&, const float*, uint32_t*, float*, const LinkTail*); \
+    template void launch_gemv_q8_global_kind<format, 3>(unsigned, hipStream_t, const FixedGemv&, const float*, uint32_t*, float*, const LinkTail*); \
+    template void launch_gemv_q8_global_kind<format, 4>(unsigned, hipStream_t, const FixedGemv&, const float*, uint32_t*, float*, const LinkTail*); \
+    template void launch_gemv_q8_global_kind<format, 5>(unsigned, hipStream_t, const FixedGemv&, const float*, uint32_t*, float*, const LinkTail*); \
+    template void launch_gemv_q8_global_kind<format, 6>(unsigned, hipStream_t, const FixedGemv&, const float*, uint32_t*, float*, const LinkTail*); \
+    template void launch_gemv_q8_global_kind<format, 7>(unsigned, hipStream_t, const FixedGemv&, const float*, uint32_t*, float*, const LinkTail*); \
+    template void launch_gemv_q8_global_kind<format, 8>(unsigned, hipStream_t, const FixedGemv&, const float*, uint32_t*, float*, const LinkTail*); \
+    template void launch_gemv_q8_global_wide<format>(unsigned, hipStream_t, const FixedGemv&, const float*, size_t, uint32_t*, float*, const LinkTail*);
 SD_INST_Q8_KIND(8)
 SD_INST_Q8_KIND(12)
 SD_INST_Q8_KIND(13)

@@ -866,8 +866,10 @@ __device__ __forceinline__ void gemv_store(const Matrix& m, size_t row, int v, f
                                            const GemvResidual& residual) {
     if (!residual.hidden) {
         const float value = residual.gate ? total * (1.0f / (1.0f + expf(-residual.gate[v]))) : total;
-        output[m.output_offset + row + v * output_stride] = value;
-        if (residual.peer) link_send(residual.peer + m.output_offset + row + v * output_stride, value);
+        const size_t stride = output_stride ? size_t(output_stride) : m.rows;
+        const size_t idx = m.output_offset + row + size_t(v) * stride;
+        output[idx] = value;
+        if (residual.peer) link_send(residual.peer + idx, value);
         return;
     }
     #pragma unroll
@@ -1486,7 +1488,8 @@ template<int kind, int V> void launch_gemv_fixed_kind(unsigned blocks, unsigned 
 template<int kind> void launch_gemv_linked_kind(unsigned blocks, hipStream_t stream, const FixedGemv& list, const float* input, float* output, const LinkTail& tail);
 void launch_gemv_list(unsigned blocks, hipStream_t stream, const GemvItem* items, size_t count, const float* input, float* output);
 template<int kind, int V, bool LINKED> void launch_gemv_q8_kind(unsigned blocks, size_t lds, hipStream_t stream, const FixedGemv& list, const float* input, float* output, const LinkTail& tail);
-template<int kind, int V> void launch_gemv_q8_global_kind(unsigned blocks, hipStream_t stream, const FixedGemv& list, const float* input, uint32_t* stage, float* output);
+template<int kind, int V> void launch_gemv_q8_global_kind(unsigned blocks, hipStream_t stream, const FixedGemv& list, const float* input, uint32_t* stage, float* output, const LinkTail* tail = nullptr);
+template<int kind> void launch_gemv_q8_global_wide(unsigned blocks, hipStream_t stream, const FixedGemv& list, const float* input, size_t vectors, uint32_t* stage, float* output, const LinkTail* tail = nullptr);
 template<int V> void launch_gemv_q8_mixed(unsigned blocks, size_t lds, hipStream_t stream, const FixedGemv& list, const float* input, float* output);
 #if !defined(__HIPCC__)
 template<bool compact, int V> void launch_gemv_mixed_shared(unsigned blocks, hipStream_t stream, const FixedGemv& list, const float* input, float* output);
@@ -1503,3 +1506,8 @@ size_t gemv_waves(const Matrix& m, unsigned lanes);
 void gemv(Device& d, const Matrix* matrices, size_t count, const float* input, float* output,
           size_t vectors=1, size_t input_stride=0, size_t output_stride=0, const GemvResidual& residual={},
           unsigned min_lanes=0);
+bool gemv_q8_wide_try(Device& d, const Matrix* matrices, size_t count, const float* input, float* output,
+                      size_t vectors, size_t input_stride, size_t output_stride, const LinkTail* tail,
+                      unsigned min_lanes = 0);
+bool gemv_linked_launch_multi(Device& d, const Matrix& matrix, const float* input, size_t steps, float* output,
+                              const LinkTail& tail, unsigned min_lanes = 0);
