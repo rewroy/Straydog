@@ -52,6 +52,11 @@ impl ReasoningEffort {
             (Markup::Inkling, ReasoningEffort::Medium) => (true, "medium"),
             (Markup::Inkling, ReasoningEffort::High) => (true, "high"),
             (Markup::Inkling, ReasoningEffort::Xhigh) => (true, "xhigh"),
+            // (NemoChonk's template takes reasoning_effort in ["low", "high", "max"])
+            (Markup::NemoChonk, ReasoningEffort::None) => (false, "low"),
+            (Markup::NemoChonk, ReasoningEffort::Minimal | ReasoningEffort::Low) => (true, "low"),
+            (Markup::NemoChonk, ReasoningEffort::Medium | ReasoningEffort::High) => (true, "high"),
+            (Markup::NemoChonk, ReasoningEffort::Xhigh) => (true, "max"),
         }
     }
 
@@ -62,6 +67,7 @@ impl ReasoningEffort {
             Markup::Qwen4 => &["low", "high", "xhigh", "off"],
             Markup::Dsml => &["low", "medium", "high", "max"],
             Markup::Inkling => &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+            Markup::NemoChonk => &["low", "high", "max"],
         }
     }
 }
@@ -76,7 +82,7 @@ impl FromStr for ReasoningEffort {
             "low" => ReasoningEffort::Low,
             "medium" => ReasoningEffort::Medium,
             "high" => ReasoningEffort::High,
-            "xhigh" => ReasoningEffort::Xhigh,
+            "xhigh" | "max" => ReasoningEffort::Xhigh,
             _ => return Err(EFFORTS.into()),
         })
     }
@@ -321,7 +327,7 @@ pub(crate) fn translate(payload: &Value, config: &ApiConfig, vision: bool, remin
              Value::Float(top_p.unwrap_or(defaults.top_p)), Value::Float(min_p.unwrap_or(defaults.min_p)),
              Value::Float(presence_penalty.unwrap_or(defaults.presence_penalty)))
         }
-        Markup::Dsml | Markup::Inkling => {
+        Markup::Dsml | Markup::Inkling | Markup::NemoChonk => {
             let set = &config.sampling;
             let float = |value: Option<f64>| value.map_or(Value::Null, Value::Float);
             (float(temperature.or(set.temperature)), top_k.or(set.top_k).map_or(Value::Null, |k| Value::Int(k as i128)),
@@ -373,6 +379,7 @@ fn constraint(markup: Markup, json: Option<Value>, names: &[String], forced: Opt
             Markup::Qwen | Markup::Qwen4 => (format!("<tool_call>\n<function={name}>\n"), 4, "</function>", "\n</tool_call>"),
             // (the reply opens its own segment: a call's header names the tool, its JSON follows)
             Markup::Inkling => (format!("<|message_model|>{name}<|content_invoke_tool_json|>"), 0, "<|end_message|>", "<|content_model_end_sampling|>"),
+            Markup::NemoChonk => (format!("[TOOL_CALLS]{name}[ARGS]"), 0, "</s>", "</s>"),
         };
         let mut fields = vec![("prefix".into(), Value::Str(open)), ("whitespace".into(), Value::Int(whitespace))];
         if once {

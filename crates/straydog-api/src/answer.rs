@@ -15,7 +15,7 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use futures::stream::{self, StreamExt};
 use serde_json::{json, Map, Value};
-use straydog_engine::reply::{dsml_calls_at_end, InklingSplitter, Markup, ReasoningSplitter, StopMatcher, ToolCall, ToolCallSplitter, ToolPiece};
+use straydog_engine::reply::{dsml_calls_at_end, InklingSplitter, Markup, NemoChonkSplitter, ReasoningSplitter, StopMatcher, ToolCall, ToolCallSplitter, ToolPiece};
 
 use crate::request::Shape;
 use crate::{ApiError, Generation};
@@ -35,10 +35,11 @@ pub(crate) async fn respond(generation: Generation, shape: Shape, model: &str) -
         // (DeepSeek-V4.1's, Qwen4's, and Qwen3.8's workers mark reasoning's end at the template's own `</think>` added token)
         reasoning: match shape.markup {
             Markup::Dsml | Markup::Qwen4 | Markup::Qwen => ReasoningSplitter::with_markup(shape.thinking, shape.markup).ending_by_token(),
-            // (Inkling-2-Mini's segments are split by `inkling`: no reasoning is held here)
-            Markup::Inkling => ReasoningSplitter::with_markup(false, Markup::Qwen),
+            // (Inkling-2-Mini's and NemoChonk's segments are split by their own splitters: no reasoning is held here)
+            Markup::Inkling | Markup::NemoChonk => ReasoningSplitter::with_markup(false, Markup::Qwen),
         },
         inkling: (shape.markup == Markup::Inkling).then(InklingSplitter::new),
+        nemochonk: (shape.markup == Markup::NemoChonk).then(NemoChonkSplitter::new),
         tools: {
             let tools = ToolCallSplitter::with_markup(shape.tools.as_ref(), shape.markup);
             if shape.tool_writing { tools.writing() } else { tools }
@@ -87,6 +88,8 @@ struct Reply {
     calls: Vec<ToolCall>,
     /// Inkling-2-Mini's reply, split by its own segment tokens in place of `reasoning` and `tools`.
     inkling: Option<InklingSplitter>,
+    /// NemoChonk's reply, split by `[THINK]`/`[/THINK]`/`[TOOL_CALLS]`/`[ARGS]` in place of `reasoning` and `tools`.
+    nemochonk: Option<NemoChonkSplitter>,
     /// A DSML reply's reasoning while it has not ended, where tools were offered: if the reply ends there on a whole block of tool calls
     /// (the model wrote its calls in its thinking and no `</think>` before them), those calls are taken as the reply's ([`dsml_calls_at_end`]).
     open_thought: Option<String>,
@@ -101,6 +104,17 @@ impl Reply {
     fn split(&mut self, text: &str) -> Vec<Delta> {
         if let Some(inkling) = self.inkling.as_mut() {
             let (content, thought) = inkling.feed(text);
+            let mut deltas = Vec::new();
+            if !thought.is_empty() {
+                deltas.push(Delta::Reasoning(thought));
+            }
+            if !content.is_empty() {
+                deltas.push(Delta::Content(content));
+            }
+            return deltas;
+        }
+        if let Some(nemo) = self.nemochonk.as_mut() {
+            let (content, thought) = nemo.feed(text);
             let mut deltas = Vec::new();
             if !thought.is_empty() {
                 deltas.push(Delta::Reasoning(thought));
@@ -151,6 +165,23 @@ impl Reply {
             let (content, thought, calls) = inkling.finish();
             if inkling.dropped > 0 {
                 eprintln!("WARN Straydog released {} tool call(s) of a reply as text: their JSON did not parse", inkling.dropped);
+            }
+            if !thought.is_empty() {
+                deltas.push(Delta::Reasoning(thought));
+            }
+            if !content.is_empty() {
+                deltas.push(Delta::Content(content));
+            }
+            if !calls.is_empty() {
+                self.calls = calls.clone();
+                deltas.push(Delta::Calls(calls));
+            }
+            return deltas;
+        }
+        if let Some(nemo) = self.nemochonk.as_mut() {
+            let (content, thought, calls) = nemo.finish();
+            if nemo.dropped > 0 {
+                eprintln!("WARN Straydog released {} tool call(s) of a reply as text: their JSON did not parse", nemo.dropped);
             }
             if !thought.is_empty() {
                 deltas.push(Delta::Reasoning(thought));

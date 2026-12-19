@@ -32,6 +32,8 @@ struct Loaded<E: Engines> {
     efforts: bool,
     /// Whether the model is Inkling-2-Mini, whose images are its own tower's ([`images::prepare_inkling`]).
     inkling: bool,
+    /// Whether the model is NemoChonk (Mistral Tekken v15 `[THINK]`/`[/THINK]`/`[TOOL_CALLS]` markup).
+    nemochonk: bool,
     /// The span rows of the images encoded last (by their bytes' digest), newest last, with each one's shape: a
     /// conversation sends its images again with every turn.
     encoded: Vec<([u8; 32], Arc<Vec<f32>>, images::Shape)>,
@@ -150,6 +152,9 @@ pub(crate) fn main(args: &WorkerArgs, plan: &Plan, output: Output, report: &(dyn
         "deepseek41" => run::<deepseek41::serve::Engines>(args, plan, output, report, deepseek41::serve::place),
         straydog_engine::arch::inkling2::ARCHITECTURE => run::<straydog_engine::arch::inkling2::Engines>(args, plan, output, report,
                                                                                                        straydog_engine::arch::inkling2::place),
+        straydog_engine::arch::nemochonk::ARCHITECTURE => run::<straydog_engine::arch::nemochonk::serve::Engines>(
+            args, plan, output, report, straydog_engine::arch::nemochonk::serve::place,
+        ),
         other => Err(format!("no engine for the {other} architecture")),
     }
 }
@@ -389,6 +394,11 @@ fn load<E: Engines>(args: &WorkerArgs, data_dir: &Path, settings: &Settings, rep
             "inkling2_loop checkpoint 1 devices {} tp {} dspark {}",
             model.placement["devices"], model.placement["tensor parallel"], model.placement["dspark"]
         )
+    } else if architecture == straydog_engine::arch::nemochonk::ARCHITECTURE {
+        format!(
+            "nemochonk checkpoint 1 mode {} devices {}",
+            model.placement["mode"], model.placement["devices"]
+        )
     } else {
         format!("{KEPT_LAYOUT} layers {}", model.placement["layers"])
     };
@@ -409,7 +419,8 @@ fn load<E: Engines>(args: &WorkerArgs, data_dir: &Path, settings: &Settings, rep
         "prefix": {"version": straydog_engine::prefix::VERSION, "layout": prefix_layout},
     });
     let inkling = architecture == straydog_engine::arch::inkling2::ARCHITECTURE;
-    Ok((Loaded { model, template, efforts, inkling, encoded: Vec::new() }, frame, Arc::new(text)))
+    let nemochonk = architecture == straydog_engine::arch::nemochonk::ARCHITECTURE;
+    Ok((Loaded { model, template, efforts, inkling, nemochonk, encoded: Vec::new() }, frame, Arc::new(text)))
 }
 
 /// The speculation a served model runs, as its ready frame says: DSpark when it is placed (the most
@@ -481,6 +492,21 @@ impl<E: Engines> Loaded<E> {
                 Some(_) => return Err(refused("invalid Straydog reasoning effort")),
             };
             variables.push(("reasoning_effort", effort));
+        } else if self.nemochonk {
+            // NemoChonk's chat template expects bos_token, eos_token, and reasoning_effort in ["low", "high", "max"].
+            variables.push(("bos_token", Py::Str("<s>".into())));
+            variables.push(("eos_token", Py::Str("</s>".into())));
+            let effort = match body.get("reasoning_effort") {
+                None | Some(Py::Null) => "high",
+                Some(Py::Str(level)) => match level.as_str() {
+                    "none" | "off" | "minimal" | "low" => "low",
+                    "medium" | "high" => "high",
+                    "max" | "xhigh" => "max",
+                    _ => return Err(refused("invalid Straydog reasoning effort")),
+                },
+                Some(_) => return Err(refused("invalid Straydog reasoning effort")),
+            };
+            variables.push(("reasoning_effort", Py::Str(effort.into())));
         } else {
             // Inkling-2-Mini's template takes the level by its own name (none, minimal, low, medium, high, xhigh) and writes it as the
             // thinking effort the model is told; the API has checked the name. Without one, the template's own default (0.9, high).
@@ -636,14 +662,22 @@ impl<E: Engines> Loaded<E> {
         // A reply that reasons ends it with the template's `</think>`, its one added token: the deltas
         // go without it and a reasoning_end event marks the place. The same text otherwise written (the
         // reasoning quoting a tag) stays the reasoning's.
-        let mut think_close = if thinking { text.added_token(THINK_CLOSE) } else { None };
-        let any_close = text.added_token(THINK_CLOSE);
+        let close_tag = if self.nemochonk { "[/THINK]" } else { THINK_CLOSE };
+        let mut think_close = if thinking { text.added_token(close_tag) } else { None };
+        let any_close = text.added_token(close_tag);
         let places_kind = if self.inkling {
             PlacesKind::Inkling {
                 think_open: text.added_token(INKLING_THINK_OPEN),
                 tool_open: text.added_token(INKLING_TOOL_OPEN),
                 text_open: text.added_token(INKLING_TEXT_OPEN),
                 end_message: text.added_token(INKLING_END_MESSAGE),
+            }
+        } else if self.nemochonk {
+            PlacesKind::NemoChonk {
+                think_open: text.added_token("[THINK]"),
+                think_close: any_close,
+                tool_open: text.added_token("[TOOL_CALLS]"),
+                eos: text.added_token("</s>"),
             }
         } else {
             PlacesKind::DeepSeek { reasoning_close: think_close }
@@ -706,8 +740,9 @@ impl<E: Engines> Loaded<E> {
                 generated += 1;
                 match stream.push(token) {
                     Ok(delta) => {
-                        let ended = think_close == Some(token);
-                        let delta = crate::worker::reply_text(delta, token, any_close);
+                        let ended = !self.nemochonk && think_close == Some(token);
+                        let strip_close = if self.nemochonk { None } else { any_close };
+                        let delta = crate::worker::reply_text(delta, token, strip_close);
                         if !delta.is_empty() {
                             first_text.get_or_insert_with(|| started.elapsed().as_secs_f64());
                             output.send(&json!({"id": id, "event": "delta", "content": delta, "tokens": generated}));
@@ -892,6 +927,7 @@ const INKLING_END_MESSAGE: &str = "<|end_message|>";
 enum PlacesKind {
     DeepSeek { reasoning_close: Option<u32> },
     Inkling { think_open: Option<u32>, tool_open: Option<u32>, text_open: Option<u32>, end_message: Option<u32> },
+    NemoChonk { think_open: Option<u32>, think_close: Option<u32>, tool_open: Option<u32>, eos: Option<u32> },
 }
 
 /// Tracks whether the reply so far is still reasoning and whether it is inside a tool call.
@@ -906,7 +942,7 @@ impl ReplyPlaces {
     fn new(kind: PlacesKind) -> ReplyPlaces {
         let reasoning = match kind {
             PlacesKind::DeepSeek { reasoning_close } => reasoning_close.is_some(),
-            PlacesKind::Inkling { .. } => false,
+            PlacesKind::Inkling { .. } | PlacesKind::NemoChonk { .. } => false,
         };
         ReplyPlaces { kind, reasoning, in_tool: false, tail: Vec::new() }
     }
@@ -935,6 +971,20 @@ impl ReplyPlaces {
                     self.in_tool = true;
                     self.reasoning = false;
                 } else if Some(token) == text_open || Some(token) == end_message {
+                    self.reasoning = false;
+                    self.in_tool = false;
+                }
+            }
+            PlacesKind::NemoChonk { think_open, think_close, tool_open, eos } => {
+                if Some(token) == think_open {
+                    self.reasoning = true;
+                    self.in_tool = false;
+                } else if Some(token) == think_close {
+                    self.reasoning = false;
+                } else if Some(token) == tool_open {
+                    self.in_tool = true;
+                    self.reasoning = false;
+                } else if Some(token) == eos {
                     self.reasoning = false;
                     self.in_tool = false;
                 }
