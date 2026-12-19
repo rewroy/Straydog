@@ -818,6 +818,11 @@ pub fn distribution(logits: &[f32], sampling: &Sampling, generated: &Generated) 
     }
     // The candidates by logit, most likely first (the lower token on a tie).
     let top_k = sampling.top_k.min(logits.len());
+    if top_k == 0 && logits.len() > SCANNED_TOP_K {
+        if let Some(fast) = fast_top_p_distribution(logits, sampling, generated) {
+            return fast;
+        }
+    }
     let candidates: Vec<(f64, u32)> = if (1..=SCANNED_TOP_K).contains(&top_k) {
         scanned_top(logits, top_k, sampling, generated)
     } else {
@@ -832,6 +837,72 @@ pub fn distribution(logits: &[f32], sampling: &Sampling, generated: &Generated) 
         all
     };
     cut(candidates, sampling)
+}
+
+/// Exact fast path for `top_k == 0` with `top_p < 1.0` or `min_p > 0.0` (e.g. NemoChonk's 262K vocab):
+/// avoids an O(V log V) full-vocabulary sort whenever the top 64 logits already determine the exact
+/// kept prefix with comfortable margin above `exp_sum_f32`'s rounding tolerance.
+fn fast_top_p_distribution(logits: &[f32], sampling: &Sampling, generated: &Generated) -> Option<Distribution> {
+    let mut candidates = scanned_top(logits, SCANNED_TOP_K, sampling, generated);
+    let peak = candidates.first()?.0;
+    if !peak.is_finite() {
+        return None;
+    }
+    let total = if sampling.presence_penalty == 0.0 {
+        (kernels().exp_sum_f32)(logits, peak as f32, (1.0 / sampling.temperature) as f32)
+    } else {
+        let mut sum = 0.0f64;
+        for index in 0..logits.len() {
+            sum += ((penalized(logits, index, sampling, generated) - peak) / sampling.temperature).exp();
+        }
+        sum
+    };
+    if !(total.is_finite() && total > 0.0) {
+        return None;
+    }
+    let mut weights: Vec<f64> = candidates
+        .iter()
+        .map(|(logit, _)| ((logit - peak) / sampling.temperature).exp())
+        .collect();
+    // Margin well above exp_sum_f32's ~2e-7 relative error so the cutoff index matches full f64 sort exactly.
+    const MARGIN: f64 = 1e-4;
+    let mut kept = 0usize;
+    let mut mass = 0.0f64;
+    let mut prev_mass = 0.0f64;
+    while kept < weights.len() && (kept == 0 || mass < sampling.top_p) {
+        prev_mass = mass;
+        mass += weights[kept] / total;
+        kept += 1;
+    }
+    if sampling.top_p < 1.0 {
+        // Must have reached top_p strictly inside the scanned prefix and clear of the rounding margin.
+        if kept >= weights.len() {
+            return None;
+        }
+        if mass < sampling.top_p + MARGIN || (kept > 1 && prev_mass >= sampling.top_p - MARGIN) {
+            return None;
+        }
+    } else if sampling.min_p > 0.0 {
+        // top_p == 1.0, min_p > 0: safe only when the 64th token is already strictly below min_p.
+        if *weights.last()? >= sampling.min_p {
+            return None;
+        }
+    } else {
+        return None;
+    }
+    while kept > 1 && weights[kept - 1] < sampling.min_p {
+        kept -= 1;
+    }
+    candidates.truncate(kept);
+    weights.truncate(kept);
+    let kept_total: f64 = weights.iter().sum();
+    Some(Distribution::Sparse(
+        candidates
+            .iter()
+            .zip(weights)
+            .map(|((_, token), weight)| (*token, weight / kept_total))
+            .collect(),
+    ))
 }
 
 /// The `top_k` (at most [`SCANNED_TOP_K`]) greatest logits after the penalty, most likely first, the lower token on a tie.
@@ -2837,5 +2908,41 @@ mod tests {
             concurrent[concurrent.len() / 2],
             concurrent[(concurrent.len() * 9).div_ceil(10) - 1]
         );
+    }
+
+    #[test]
+    fn fast_top_p_matches_full_sort_exactly() {
+        let mut logits = vec![-12.0f32; 262_144];
+        for (i, v) in logits.iter_mut().enumerate() {
+            *v = -10.0 + ((i.wrapping_mul(2654435761) >> 24) as f32) * 0.02;
+        }
+        // Sharp top logits typical of LLM outputs
+        logits[42] = 14.5;
+        logits[1337] = 13.8;
+        logits[99999] = 12.9;
+        logits[200000] = 12.1;
+        logits[7] = 11.4;
+        logits[12345] = 10.2;
+        let mut seen = Generated::new(logits.len());
+        seen.insert(42);
+        for (top_p, min_p, penalty) in [(0.95, 0.0, 0.0), (0.95, 0.05, 0.0), (0.95, 0.0, 1.5), (1.0, 0.05, 0.0)] {
+            let sampling = Sampling { temperature: 1.0, top_k: 0, top_p, min_p, presence_penalty: penalty };
+            let fast = fast_top_p_distribution(&logits, &sampling, &seen).expect("fast path should trigger");
+            let mut all: Vec<(f64, u32)> = (0..logits.len())
+                .map(|i| (penalized(&logits, i, &sampling, &seen), i as u32))
+                .collect();
+            all.sort_by(descending);
+            let exact = cut(all, &sampling);
+            match (fast, exact) {
+                (Distribution::Sparse(a), Distribution::Sparse(b)) => {
+                    assert_eq!(a.len(), b.len(), "len mismatch for ({top_p}, {min_p}, {penalty})");
+                    for ((ta, pa), (tb, pb)) in a.iter().zip(&b) {
+                        assert_eq!(ta, tb);
+                        assert!((pa - pb).abs() < 1e-12, "prob mismatch: {pa} vs {pb}");
+                    }
+                }
+                _ => panic!("expected Sparse distributions"),
+            }
+        }
     }
 }

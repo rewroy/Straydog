@@ -408,8 +408,37 @@ pub struct Engine<'a, T: Tensors> {
     settings: Settings,
     tensors: &'a T,
     shards: Vec<Shard>,
+    linked: bool,
+    graph_dense_warm: bool,
+    graph_sparse_warm: bool,
+    graph_sparse_bucket: Option<usize>,
     position: usize,
     history: Vec<u32>,
+}
+
+/// All-reduce `n * cols` floats across TP shards. Uses zero-host-event P2P `link_sum` on decode
+/// (required for HIP/CUDA graph capture) and falls back to `ops::sum_devices` on prefill or unlinked GPUs.
+fn sum_shards(
+    shards: &mut [Shard],
+    linked: bool,
+    link_cap: usize,
+    n: usize,
+    cols: usize,
+    bufs: impl Fn(&Shard) -> (P, M),
+) -> Result<()> {
+    let count = (n * cols) as u64;
+    if linked && n <= DECODE_ROWS && count <= link_cap as u64 {
+        for shard in shards.iter_mut() {
+            let (part, out) = bufs(shard);
+            shard.gpu.link_sum(part, count, out, false)?;
+        }
+        Ok(())
+    } else {
+        let devs: Vec<&Backend> = shards.iter().map(|s| &s.gpu).collect();
+        let parts: Vec<P> = shards.iter().map(|s| bufs(s).0).collect();
+        let outs: Vec<M> = shards.iter().map(|s| bufs(s).1).collect();
+        ops::sum_devices(&devs, &outs, &parts, count)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1128,11 +1157,22 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
         progress("weights", total_layers, total_layers);
 
+        // Link two TP shards for zero-host-event P2P all-reduce on decode (enables graph capture!).
+        let linked = if let [first, second] = &mut shards[..] {
+            Backend::link_sums(&mut first.gpu, &mut second.gpu, (DECODE_ROWS * hp.width) as u64).is_ok()
+        } else {
+            false
+        };
+
         Ok(Engine {
             hp,
             settings,
             tensors,
             shards,
+            linked,
+            graph_dense_warm: false,
+            graph_sparse_warm: false,
+            graph_sparse_bucket: None,
             position: 0,
             history: Vec::new(),
         })
@@ -1222,15 +1262,83 @@ impl<'a, T: Tensors> Engine<'a, T> {
             }
             for shard in &mut self.shards {
                 shard.gpu.write_buffer(&shard.work.embed_in, 0, &decoded)?;
-                shard.gpu.repeat_rows(shard.work.embed_in.base(), n as u64, 3, w as u64, shard.work.streams.base())?;
                 shard.gpu.write_buffer(&shard.work.positions, 0, &positions)?;
                 shard.gpu.write_buffer(&shard.work.visible, 0, &visible)?;
             }
         }
 
+        let can_graph = incoming_streams.is_none()
+            && n == 1
+            && self.shards[0].resident_experts
+            && self.shards[0].output.is_some()
+            && (self.shards.len() == 1 || self.linked);
+
+        if can_graph {
+            let n_kv = pos0 + 1;
+            let use_indexer = n_kv > self.hp.index_top_k;
+            let (key, idx_groups, warm, force_recapture) = if !use_indexer {
+                (1u64, n_kv, self.graph_dense_warm, false)
+            } else {
+                let bucket = n_kv.div_ceil(2048);
+                let groups = (bucket * 2048).min(self.settings.context);
+                let stale = self.graph_sparse_bucket != Some(bucket);
+                (2u64, groups, self.graph_sparse_warm, stale)
+            };
+
+            if !warm {
+                // First token in this mode runs uncaptured so lazy buffers (e.g. index_rows) allocate safely.
+                self.run_decode_body(pos0, idx_groups)?;
+                if use_indexer {
+                    self.graph_sparse_warm = true;
+                } else {
+                    self.graph_dense_warm = true;
+                }
+            } else {
+                let mut replayed = false;
+                if !force_recapture {
+                    let mut gpus: Vec<&mut Backend> = self.shards.iter_mut().map(|s| &mut s.gpu).collect();
+                    replayed = Backend::graph_run_all(&mut gpus, key)?;
+                }
+                if !replayed {
+                    for shard in &mut self.shards {
+                        shard.gpu.graph_begin()?;
+                    }
+                    let recorded = self.run_decode_body(pos0, idx_groups);
+                    let keep = recorded.is_ok();
+                    for shard in &mut self.shards {
+                        shard.gpu.graph_end(key, keep)?;
+                    }
+                    recorded?;
+                    if use_indexer {
+                        self.graph_sparse_bucket = Some(n_kv.div_ceil(2048));
+                    }
+                    let mut gpus: Vec<&mut Backend> = self.shards.iter_mut().map(|s| &mut s.gpu).collect();
+                    if !Backend::graph_run_all(&mut gpus, key)? {
+                        return Err("recorded NemoChonk decode graph went missing".into());
+                    }
+                }
+            }
+
+            self.position += 1;
+            self.history.push(tokens[0]);
+            let mut logits = vec![0.0f32; self.hp.vocabulary];
+            for shard in &mut self.shards {
+                let slice = &mut logits[shard.vocab_first..shard.vocab_first + shard.vocab_rows];
+                shard.gpu.read_buffer(&shard.work.logits, 0, slice)?;
+            }
+            return Ok(Some(logits));
+        }
+
+        if incoming_streams.is_none() {
+            for shard in &mut self.shards {
+                shard.gpu.repeat_rows(shard.work.embed_in.base(), n as u64, 3, w as u64, shard.work.streams.base())?;
+            }
+        }
+
         let layer_range = self.settings.layers.clone();
+        let idx_groups = pos0 + n;
         for l in layer_range {
-            self.run_layer(l, n, pos0)?;
+            self.run_layer(l, n, pos0, idx_groups)?;
         }
 
         self.position += n;
@@ -1241,6 +1349,29 @@ impl<'a, T: Tensors> Engine<'a, T> {
             return Ok(None);
         }
         let mut logits = vec![0.0f32; self.hp.vocabulary];
+        self.run_head(n)?;
+        for shard in &mut self.shards {
+            let slice = &mut logits[shard.vocab_first..shard.vocab_first + shard.vocab_rows];
+            shard.gpu.read_buffer(&shard.work.logits, 0, slice)?;
+        }
+        Ok(Some(logits))
+    }
+
+    /// Full 1-token decode body (repeat_rows + all layers + output head) — 100% graph-capturable.
+    fn run_decode_body(&mut self, pos0: usize, idx_groups: usize) -> Result<()> {
+        let w = self.hp.width as u64;
+        for shard in &mut self.shards {
+            shard.gpu.repeat_rows(shard.work.embed_in.base(), 1, 3, w, shard.work.streams.base())?;
+        }
+        let layer_range = self.settings.layers.clone();
+        for l in layer_range {
+            self.run_layer(l, 1, pos0, idx_groups)?;
+        }
+        self.run_head(1)
+    }
+
+    fn run_head(&mut self, n: usize) -> Result<()> {
+        let w = self.hp.width;
         for shard in &mut self.shards {
             let hr = shard.hc_head_read.as_ref().unwrap();
             let on = shard.output_norm.as_ref().unwrap();
@@ -1270,11 +1401,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 &shard.work.scratch,
             )?;
         }
-        for shard in &mut self.shards {
-            let slice = &mut logits[shard.vocab_first..shard.vocab_first + shard.vocab_rows];
-            shard.gpu.read_buffer(&shard.work.logits, 0, slice)?;
-        }
-        Ok(Some(logits))
+        Ok(())
     }
 
     /// Read the current 3-stream activations `[n, 3, width]` from shard 0 (for layer-split handoff).
@@ -1285,7 +1412,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         Ok(out)
     }
 
-    fn run_layer(&mut self, l: usize, n: usize, pos0: usize) -> Result<()> {
+    fn run_layer(&mut self, l: usize, n: usize, pos0: usize, idx_groups: usize) -> Result<()> {
         let hp = &self.hp;
         let w = hp.width as u64;
         let half = self.settings.half_gemm;
@@ -1573,7 +1700,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                 shard.work.idx_w.at(r0 * hp.index_heads),
                                 shard.work.visible.at(r0),
                                 rc as u64,
-                                n_kv as u64,
+                                idx_groups as u64,
                                 hp.index_heads as u64,
                                 hp.index_dim as u64,
                                 idx_scale,
@@ -1610,11 +1737,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
             }
         }
 
+        let linked = self.linked;
+        let link_cap = DECODE_ROWS * hp.width;
         if multi {
-            let devs: Vec<&Backend> = self.shards.iter().map(|s| &s.gpu).collect();
-            let outs: Vec<M> = self.shards.iter().map(|s| s.work.sub_out.base()).collect();
-            let parts: Vec<P> = self.shards.iter().map(|s| s.work.sub_part.base() as P).collect();
-            ops::sum_devices(&devs, &outs, &parts, n as u64 * w)?;
+            sum_shards(&mut self.shards, linked, link_cap, n, w as usize, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
         }
 
         // 4. Post-attention HC 3x3 mix + write.
@@ -1659,10 +1785,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     linear_opt(&mut shard.gpu, dn, shard.work.ffn_hidden.base(), dn.cols, n as u64, dst, w, &shard.work.scratch, half)?;
                 }
                 if multi {
-                    let devs: Vec<&Backend> = self.shards.iter().map(|s| &s.gpu).collect();
-                    let outs: Vec<M> = self.shards.iter().map(|s| s.work.sub_out.base()).collect();
-                    let parts: Vec<P> = self.shards.iter().map(|s| s.work.sub_part.base() as P).collect();
-                    ops::sum_devices(&devs, &outs, &parts, n as u64 * w)?;
+                    sum_shards(&mut self.shards, linked, link_cap, n, w as usize, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
                 }
                 for shard in &mut self.shards {
                     let lw = &shard.layers[&l];
@@ -1782,15 +1905,19 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         s0.gpu.read_buffer(&s0.work.route_weights, 0, &mut route_w)?;
                     }
 
-                    // Group routes by expert id.
-                    let mut by_expert: BTreeMap<usize, Vec<(i32, f32)>> = BTreeMap::new();
+                    // Group routes by expert id in a flat Vec (avoids BTreeMap overhead on 16K routes/layer).
+                    let mut by_expert: Vec<Vec<(i32, f32)>> = vec![Vec::new(); hp.experts];
                     for tok in 0..n {
                         for k in 0..hp.experts_used {
                             let idx = tok * hp.experts_used + k;
-                            by_expert.entry(route_ids[idx] as usize).or_default().push((tok as i32, route_w[idx]));
+                            by_expert[route_ids[idx] as usize].push((tok as i32, route_w[idx]));
                         }
                     }
-                    let active_experts: Vec<usize> = by_expert.keys().copied().collect();
+                    let active_experts: Vec<usize> = by_expert
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(e, list)| (!list.is_empty()).then_some(e))
+                        .collect();
 
                     for shard in &mut self.shards {
                         let dst_buf = if multi { &shard.work.routed_part } else { &shard.work.routed_sum };
@@ -1822,7 +1949,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                     .resident_bases(l, wave)
                                     .ok_or_else(|| format!("missing resident experts in layer {l}"))?;
                                 for (&e, base) in wave.iter().zip(bases) {
-                                    let list = &by_expert[&e];
+                                    let list = &by_expert[e];
                                     g_bases.push(base);
                                     g_firsts.push(g_toks.len() as u32);
                                     g_counts.push(list.len() as u32);
@@ -1835,7 +1962,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             } else {
                                 let acquired = store.acquire(&mut shard.gpu, l, wave)?;
                                 for (&e, slot) in wave.iter().zip(&acquired) {
-                                    let list = &by_expert[&e];
+                                    let list = &by_expert[e];
                                     g_bases.push(slot.base() as u64);
                                     g_firsts.push(g_toks.len() as u32);
                                     g_counts.push(list.len() as u32);
@@ -1884,10 +2011,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
                 // 5c. All-reduce routed [n, 768] across TP shards (only 3 KiB on decode!).
                 if multi {
-                    let devs: Vec<&Backend> = self.shards.iter().map(|s| &s.gpu).collect();
-                    let outs: Vec<M> = self.shards.iter().map(|s| s.work.routed_sum.base()).collect();
-                    let parts: Vec<P> = self.shards.iter().map(|s| s.work.routed_part.base() as P).collect();
-                    ops::sum_devices(&devs, &outs, &parts, (n * hp.latent_size) as u64)?;
+                    sum_shards(&mut self.shards, linked, link_cap, n, hp.latent_size, |s| (s.work.routed_part.base() as P, s.work.routed_sum.base()))?;
                 }
 
                 // 5d. routed_norm (768) -> latent_up (768 -> 3072) + shared_out -> HC write.
@@ -1910,10 +2034,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     }
                 }
                 if multi {
-                    let devs: Vec<&Backend> = self.shards.iter().map(|s| &s.gpu).collect();
-                    let outs: Vec<M> = self.shards.iter().map(|s| s.work.sub_out.base()).collect();
-                    let parts: Vec<P> = self.shards.iter().map(|s| s.work.shared_out.base() as P).collect();
-                    ops::sum_devices(&devs, &outs, &parts, n as u64 * w)?;
+                    sum_shards(&mut self.shards, linked, link_cap, n, w as usize, |s| (s.work.shared_out.base() as P, s.work.sub_out.base()))?;
                 }
                 for shard in &mut self.shards {
                     let lw = &shard.layers[&l];

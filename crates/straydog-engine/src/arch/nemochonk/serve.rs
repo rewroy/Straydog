@@ -363,29 +363,43 @@ pub fn place(
         half_gemm: settings.half_gemm,
     };
 
-    let (tp_fits_resident, slot_bytes_single) = {
+    let (tp_resident_kv_mode, slot_bytes_single) = {
         let (lay1, _) = expert_layout(&hp, &files, 0..layers, 0, 1, false)?;
         let sb1 = lay1.slot_bytes().max(1);
-        let fits = if tp_divisible {
+        let mode = if tp_divisible {
             let (lay_tp, _) = expert_layout(&hp, &files, 0..layers, 0, parts, true)?;
             let res_exp_bytes = lay_tp.slot_bytes() * (hp.moe_layers() * hp.experts + 32) as u64;
-            let fixed = fixed_vram_bytes(&hp, &files, &probe_settings, parts, false);
-            settings
+            let fixed_vram_kv = fixed_vram_bytes(&hp, &files, &probe_settings, parts, true);
+            let fits_vram_kv = settings
                 .vram_bytes
                 .iter()
-                .all(|&b| b.saturating_sub(RESERVE) >= fixed.saturating_add(res_exp_bytes))
+                .all(|&b| b.saturating_sub(RESERVE) >= fixed_vram_kv.saturating_add(res_exp_bytes));
+            if fits_vram_kv {
+                Some(false) // resident TP with KV in VRAM
+            } else {
+                let fixed_host_kv = fixed_vram_bytes(&hp, &files, &probe_settings, parts, false);
+                let fits_host_kv = settings
+                    .vram_bytes
+                    .iter()
+                    .all(|&b| b.saturating_sub(RESERVE) >= fixed_host_kv.saturating_add(res_exp_bytes));
+                if fits_host_kv {
+                    Some(true) // resident TP with mapped pinned host KV (e.g. 1M context on 2x32 GiB)
+                } else {
+                    None
+                }
+            }
         } else {
-            false
+            None
         };
-        (fits, sb1)
+        (mode, sb1)
     };
 
     let files: &'static Pinned = Box::leak(Box::new(files));
     let reader = Arc::new(Reader::new(8));
     let load_started = Instant::now();
 
-    let (engines, devices_per_expert, mode_label) = if tp_fits_resident
-        && (parts == 1 || settings.split_mode == SplitMode::Experts)
+    let (engines, devices_per_expert, mode_label, is_resident, uses_host_kv) = if let Some(host_kv) = tp_resident_kv_mode
+        .filter(|_| parts == 1 || settings.split_mode == SplitMode::Experts)
     {
         let devs: Vec<(usize, u64)> = settings
             .devices
@@ -393,12 +407,20 @@ pub fn place(
             .zip(&settings.vram_bytes)
             .map(|(&d, &b)| (d, b))
             .collect();
-        let eng = Engine::new(hp.clone(), files, &devs, probe_settings, reader, progress)?;
-        (vec![eng], parts, if parts > 1 { "tp-resident" } else { "single-resident" })
+        let mut res_settings = probe_settings;
+        res_settings.host_kv = host_kv;
+        let eng = Engine::new(hp.clone(), files, &devs, res_settings, reader, progress)?;
+        let label = match (parts > 1, host_kv) {
+            (true, false) => "tp-resident",
+            (true, true) => "tp-resident-host-kv",
+            (false, false) => "single-resident",
+            (false, true) => "single-resident-host-kv",
+        };
+        (vec![eng], parts, label, true, host_kv)
     } else if parts == 1 {
         let raw_budget = settings.vram_bytes[0];
         let usable = raw_budget.saturating_sub(RESERVE);
-        let fixed_vram_kv = fixed_vram_bytes(&hp, files, &probe_settings, 1, false);
+        let fixed_vram_kv = fixed_vram_bytes(&hp, files, &probe_settings, 1, true);
         let min_slots_bytes = slot_bytes_single * 64;
         let host_kv = fixed_vram_kv.saturating_add(min_slots_bytes) > usable;
         let fixed = fixed_vram_bytes(&hp, files, &probe_settings, 1, !host_kv);
@@ -424,7 +446,7 @@ pub fn place(
             half_gemm: settings.half_gemm,
         };
         let eng = Engine::new(hp.clone(), files, &[(settings.devices[0], raw_budget)], eng_settings, reader, progress)?;
-        (vec![eng], 1, if host_kv { "single-streaming-host-kv" } else { "single-streaming" })
+        (vec![eng], 1, if host_kv { "single-streaming-host-kv" } else { "single-streaming" }, false, host_kv)
     } else {
         // Multi-GPU layer split (when experts exceed VRAM or SplitMode::Layer is requested).
         let cuts: Vec<usize> = (1..layers).collect();
@@ -444,6 +466,8 @@ pub fn place(
         let total_beyond: u64 = hp.moe_layers() as u64 * hp.experts as u64 * slot_bytes_single;
         let host_total = served::host_tier(settings, total_beyond);
         let mut list = Vec::with_capacity(parts);
+        let mut all_resident = true;
+        let mut any_host_kv = false;
         for (i, (&dev, (&raw_budget, range))) in settings
             .devices
             .iter()
@@ -464,9 +488,17 @@ pub fn place(
                 half_gemm: settings.half_gemm,
             };
             let res_bytes = (sub_moe * hp.experts + 32) as u64 * slot_bytes_single;
-            let fixed_vram_kv = fixed_vram_bytes(&hp, files, &sub_probe, 1, false);
-            let resident = sub_moe == 0 || fixed_vram_kv.saturating_add(res_bytes) <= usable;
-            let host_kv = !resident && fixed_vram_kv.saturating_add(slot_bytes_single * 64) > usable;
+            let fixed_vram_kv = fixed_vram_bytes(&hp, files, &sub_probe, 1, true);
+            let fixed_host_kv = fixed_vram_bytes(&hp, files, &sub_probe, 1, false);
+            let (resident, host_kv) = if sub_moe == 0 || fixed_vram_kv.saturating_add(res_bytes) <= usable {
+                (true, false)
+            } else if fixed_host_kv.saturating_add(res_bytes) <= usable {
+                (true, true)
+            } else {
+                (false, fixed_vram_kv.saturating_add(slot_bytes_single * 64) > usable)
+            };
+            all_resident &= resident;
+            any_host_kv |= host_kv;
             let sub_host = if resident { 0 } else { host_total / parts as u64 };
             let eng_settings = EngineSettings {
                 context: settings.context,
@@ -489,7 +521,7 @@ pub fn place(
             )?;
             list.push(eng);
         }
-        (list, 1, "layer-split")
+        (list, 1, "layer-split", all_resident, any_host_kv)
     };
 
     let load_seconds = load_started.elapsed().as_secs_f64();
@@ -501,6 +533,9 @@ pub fn place(
     let placement = json!({
         "architecture": super::ARCHITECTURE,
         "mode": mode_label,
+        "resident": is_resident,
+        "host_kv": uses_host_kv,
+        "prefill_batch_size": batch,
         "devices": settings.devices,
         "context": settings.context,
         "batch": batch,
