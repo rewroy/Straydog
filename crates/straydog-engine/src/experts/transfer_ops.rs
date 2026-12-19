@@ -206,7 +206,9 @@ impl DeviceExperts {
         let mut at = 0;
         match self.host[host].content {
             Content::Read => {
-                for span in self.layout.read_plan(layer as usize, expert as usize)?.into_iter().take(2) {
+                let plan = self.layout.read_plan(layer as usize, expert as usize)?;
+                let head_roles = plan.len().saturating_sub(1).max(1);
+                for span in plan.into_iter().take(head_roles) {
                     // SAFETY: the host slot holds this expert as read, and gives it up in the tail
                     // (only a resident store keeps columns: no CPU reads its host slots).
                     let bytes = unsafe { span.keep_columns(base) };
@@ -217,7 +219,9 @@ impl DeviceExperts {
             }
             Content::Packed(written) => {
                 gpu.wait_mark(stream, written)?;
-                at = self.layout.roles(layer as usize)?.iter().take(2).map(|role| role.bytes).sum::<u64>();
+                let roles = self.layout.roles(layer as usize)?;
+                let head_roles = roles.len().saturating_sub(1).max(1);
+                at = roles.iter().take(head_roles).map(|role| role.bytes).sum::<u64>();
                 // SAFETY: as above.
                 unsafe { gpu.transfer(stream, &target, 0, base, at)? };
             }
@@ -240,7 +244,9 @@ impl DeviceExperts {
         let target = self.slot_buffer(slot);
         match self.host[host].content {
             Content::Read => {
-                for span in self.layout.read_plan(layer as usize, expert as usize)?.into_iter().skip(2) {
+                let plan = self.layout.read_plan(layer as usize, expert as usize)?;
+                let head_roles = plan.len().saturating_sub(1).max(1);
+                for span in plan.into_iter().skip(head_roles) {
                     // SAFETY: as in upload_head.
                     let bytes = unsafe { span.keep_columns(base) };
                     // SAFETY: the host slot holds this expert until the mark after the copies completes (busy).
@@ -431,6 +437,7 @@ impl DeviceExperts {
         let cancel = Arc::new(AtomicBool::new(false));
         let mut jobs = Vec::new();
         let (mut vram, mut head) = (0u64, 0u32);
+        let head_roles = plan.len().saturating_sub(1).max(1);
         for (role, span) in plan.into_iter().enumerate() {
             let handle = self.layout.files[span.file].0.clone();
             let mut done = 0;
@@ -438,7 +445,7 @@ impl DeviceExperts {
                 let piece = chunk_bytes.min(span.len - done);
                 // the role's bytes in this piece of the span, and where they go in the VRAM slot
                 let (from, to) = ((span.at + done).max(span.data), (span.at + done + piece).min(span.data + span.bytes));
-                let chunk = Chunk { host: from, vram: vram + from.saturating_sub(span.data), bytes: to.saturating_sub(from), head: role < 2 };
+                let chunk = Chunk { host: from, vram: vram + from.saturating_sub(span.data), bytes: to.saturating_sub(from), head: role < head_roles };
                 head += u32::from(chunk.head);
                 jobs.push(ReadJob {
                     file: handle.clone(), offset: span.offset + done, len: piece,

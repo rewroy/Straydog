@@ -55,6 +55,8 @@ pub enum Markup {
     /// Inkling-2-Mini: the reply is segments of its own tokens ([`InklingSplitter`]): `<|content_thinking|>` reasoning, `<|content_text|>`
     /// answer, `<|message_model|>NAME<|content_invoke_tool_json|>` a call's JSON, each up to `<|end_message|>`.
     Inkling,
+    /// NemoChonk (Mistral v15): `[THINK]`…`[/THINK]` reasoning, verbatim answer, and `[TOOL_CALLS]NAME[ARGS]{json}` calls ([`NemoChonkSplitter`]).
+    NemoChonk,
 }
 
 impl Markup {
@@ -66,6 +68,7 @@ impl Markup {
             "qwen4exp" => Some(Markup::Qwen),
             "deepseek41" => Some(Markup::Dsml),
             "inkling2_loop" => Some(Markup::Inkling),
+            "nemochonk" => Some(Markup::NemoChonk),
             _ => None,
         }
     }
@@ -162,7 +165,7 @@ impl ReasoningSplitter {
         let close = match self.markup {
             Markup::Qwen => line_tag(&buffer, THINK_CLOSE, self.line_start),
             // (Inkling-2-Mini's replies go to InklingSplitter: none reaches here)
-            Markup::Qwen4 | Markup::Dsml | Markup::Inkling => buffer.find(THINK_CLOSE),
+            Markup::Qwen4 | Markup::Dsml | Markup::Inkling | Markup::NemoChonk => buffer.find(THINK_CLOSE),
         };
         if let Some(end) = close {
             self.reasoning = false;
@@ -386,7 +389,7 @@ impl ToolCallSplitter {
         }
         let (open, start) = match self.format {
             Markup::Qwen => (TOOL_CALL_OPEN, line_tag(&buffer, TOOL_CALL_OPEN, self.line_start)),
-            Markup::Qwen4 | Markup::Inkling => (TOOL_CALL_OPEN, buffer.find(TOOL_CALL_OPEN)),
+            Markup::Qwen4 | Markup::Inkling | Markup::NemoChonk => (TOOL_CALL_OPEN, buffer.find(TOOL_CALL_OPEN)),
             Markup::Dsml => (DSML_CALLS_OPEN, buffer.find(DSML_CALLS_OPEN)),
         };
         if let Some(start) = start {
@@ -416,7 +419,7 @@ impl ToolCallSplitter {
         let carry = std::mem::take(&mut self.carry);
         let Some(markup) = self.markup.take() else { return (carry, Vec::new()) };
         let parsed = match self.format {
-            Markup::Qwen | Markup::Qwen4 | Markup::Inkling => match self.parse(&markup) {
+            Markup::Qwen | Markup::Qwen4 | Markup::Inkling | Markup::NemoChonk => match self.parse(&markup) {
                 Some(calls) => Some((calls, 0, String::new())),
                 None => {
                     let repaired = self.repair(&markup);
@@ -2055,6 +2058,209 @@ impl InklingSplitter {
             self.close_call(&mut content);
         }
         (content, thought, std::mem::take(&mut self.calls))
+    }
+}
+
+/// NemoChonk's reply ([`Markup::NemoChonk`]) as reasoning, answer and tool calls:
+/// `[THINK]`…`[/THINK]` reasoning, verbatim answer text, and one or more
+/// `[TOOL_CALLS]NAME[ARGS]{json}` (with optional `[CALL_ID]id` before `[ARGS]`).
+pub struct NemoChonkSplitter {
+    carry: String,
+    state: NemoChonkSegment,
+    call_name: String,
+    call_id: String,
+    call_args: String,
+    calls: Vec<ToolCall>,
+    /// Calls whose JSON did not parse (released as text).
+    pub dropped: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum NemoChonkSegment {
+    Answer,
+    Thinking,
+    CallName,
+    CallId,
+    CallArgs,
+}
+
+impl Default for NemoChonkSplitter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NemoChonkSplitter {
+    const TAGS: [&'static str; 5] = ["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[CALL_ID]", "[ARGS]"];
+
+    pub fn new() -> NemoChonkSplitter {
+        NemoChonkSplitter {
+            carry: String::new(),
+            state: NemoChonkSegment::Answer,
+            call_name: String::new(),
+            call_id: String::new(),
+            call_args: String::new(),
+            calls: Vec::new(),
+            dropped: 0,
+        }
+    }
+
+    pub fn feed(&mut self, text: &str) -> (String, String) {
+        self.carry.push_str(text);
+        let (mut content, mut thought) = (String::new(), String::new());
+        loop {
+            let next_tag = Self::TAGS.iter().filter_map(|&tag| self.carry.find(tag).map(|at| (at, tag))).min_by_key(|&(at, _)| at);
+            match next_tag {
+                Some((at, tag)) => {
+                    let before = self.carry[..at].to_string();
+                    self.push_text(&before, &mut content, &mut thought);
+                    self.carry.drain(..at + tag.len());
+                    self.handle_tag(tag, &mut content, &mut thought);
+                }
+                None => {
+                    let keep = Self::TAGS.iter().map(|tag| split_tail(&self.carry, tag)).max().unwrap_or(0);
+                    let emit_len = self.carry.len() - keep;
+                    if emit_len > 0 {
+                        let ready: String = self.carry.drain(..emit_len).collect();
+                        self.push_text(&ready, &mut content, &mut thought);
+                    }
+                    break;
+                }
+            }
+        }
+        (content, thought)
+    }
+
+    fn push_text(&mut self, text: &str, content: &mut String, thought: &mut String) {
+        if text.is_empty() {
+            return;
+        }
+        match self.state {
+            NemoChonkSegment::Answer => content.push_str(text),
+            NemoChonkSegment::Thinking => thought.push_str(text),
+            NemoChonkSegment::CallName => self.call_name.push_str(text),
+            NemoChonkSegment::CallId => self.call_id.push_str(text),
+            NemoChonkSegment::CallArgs => self.call_args.push_str(text),
+        }
+    }
+
+    fn handle_tag(&mut self, tag: &str, content: &mut String, thought: &mut String) {
+        match tag {
+            "[THINK]" => {
+                if self.state == NemoChonkSegment::CallArgs {
+                    self.close_call(content);
+                }
+                self.state = NemoChonkSegment::Thinking;
+            }
+            "[/THINK]" => {
+                if self.state == NemoChonkSegment::Thinking {
+                    self.state = NemoChonkSegment::Answer;
+                }
+            }
+            "[TOOL_CALLS]" => {
+                if self.state == NemoChonkSegment::CallArgs {
+                    self.close_call(content);
+                }
+                self.call_name.clear();
+                self.call_id.clear();
+                self.call_args.clear();
+                self.state = NemoChonkSegment::CallName;
+            }
+            "[CALL_ID]" => {
+                if self.state == NemoChonkSegment::CallName {
+                    self.state = NemoChonkSegment::CallId;
+                } else {
+                    self.push_text(tag, content, thought);
+                }
+            }
+            "[ARGS]" => {
+                if matches!(self.state, NemoChonkSegment::CallName | NemoChonkSegment::CallId) {
+                    self.state = NemoChonkSegment::CallArgs;
+                } else {
+                    self.push_text(tag, content, thought);
+                }
+            }
+            _ => self.push_text(tag, content, thought),
+        }
+    }
+
+    fn close_call(&mut self, content: &mut String) {
+        let name = std::mem::take(&mut self.call_name).trim().to_string();
+        let raw_id = std::mem::take(&mut self.call_id).trim().to_string();
+        let raw_args = std::mem::take(&mut self.call_args);
+        let trimmed = raw_args.trim();
+        let parsed = if trimmed.is_empty() {
+            Some(crate::pyjson::Value::Object(Vec::new()))
+        } else {
+            crate::pyjson::parse(trimmed).ok()
+        };
+        match parsed {
+            Some(value) if !name.is_empty() => {
+                let id = if raw_id.is_empty() { format!("call_{}", random_hex(24)) } else { raw_id };
+                self.calls.push(ToolCall {
+                    index: self.calls.len(),
+                    id,
+                    name,
+                    arguments: crate::pyjson::dumps(&value),
+                    namespace: None,
+                });
+            }
+            _ => {
+                self.dropped += 1;
+                content.push_str(&raw_args);
+            }
+        }
+    }
+
+    pub fn finish(&mut self) -> (String, String, Vec<ToolCall>) {
+        let (mut content, mut thought) = (String::new(), String::new());
+        let held = std::mem::take(&mut self.carry);
+        self.push_text(&held, &mut content, &mut thought);
+        if self.state == NemoChonkSegment::CallArgs {
+            self.close_call(&mut content);
+        } else if matches!(self.state, NemoChonkSegment::CallName | NemoChonkSegment::CallId) {
+            if !self.call_name.is_empty() {
+                self.dropped += 1;
+                content.push_str(&std::mem::take(&mut self.call_name));
+            }
+        }
+        (content, thought, std::mem::take(&mut self.calls))
+    }
+}
+
+#[cfg(test)]
+mod nemochonk_tests {
+    use super::*;
+
+    fn split_in_pieces(text: &str, size: usize) -> (String, String, Vec<ToolCall>) {
+        let mut splitter = NemoChonkSplitter::new();
+        let (mut content, mut thought) = (String::new(), String::new());
+        let chars: Vec<char> = text.chars().collect();
+        for piece in chars.chunks(size) {
+            let (c, t) = splitter.feed(&piece.iter().collect::<String>());
+            content.push_str(&c);
+            thought.push_str(&t);
+        }
+        let (c, t, calls) = splitter.finish();
+        content.push_str(&c);
+        thought.push_str(&t);
+        (content, thought, calls)
+    }
+
+    #[test]
+    fn splits_thinking_answer_and_multiple_tool_calls_across_arbitrary_chunks() {
+        let sample = "[THINK]plan step 1[/THINK]Checking files.[TOOL_CALLS]read_file[ARGS]{\"path\":\"a.rs\"}[TOOL_CALLS]run_cmd[CALL_ID]cid_42[ARGS]{\"cmd\":\"ls\"}";
+        for size in [1, 2, 3, 7, 19, sample.len()] {
+            let (content, thought, calls) = split_in_pieces(sample, size);
+            assert_eq!(thought, "plan step 1", "size {size}");
+            assert_eq!(content, "Checking files.", "size {size}");
+            assert_eq!(calls.len(), 2, "size {size}");
+            assert_eq!(calls[0].name, "read_file");
+            assert_eq!(calls[0].arguments, "{\"path\": \"a.rs\"}");
+            assert_eq!(calls[1].name, "run_cmd");
+            assert_eq!(calls[1].id, "cid_42");
+            assert_eq!(calls[1].arguments, "{\"cmd\": \"ls\"}");
+        }
     }
 }
 
