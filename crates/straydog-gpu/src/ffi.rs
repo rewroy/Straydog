@@ -4126,3 +4126,24 @@ unsafe extern "C" {
         out_ids: *mut u32,
     ) -> ::std::os::raw::c_int;
 }
+unsafe extern "C" {
+    pub fn sd_op_muse_dma_prefetch(
+        handle: *mut ::std::os::raw::c_void,
+        dst_vram: *mut ::std::os::raw::c_void,
+        src_host_state: *const ::std::os::raw::c_void,
+        bytes: u64,
+        slot: u32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_dma_wait(
+        handle: *mut ::std::os::raw::c_void,
+        slot: u32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_dma_release(
+        handle: *mut ::std::os::raw::c_void,
+        slot: u32,
+    ) -> ::std::os::raw::c_int;
+}

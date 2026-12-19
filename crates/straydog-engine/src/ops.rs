@@ -1868,4 +1868,22 @@ impl Backend {
             )
         })
     }
+
+    /// Asynchronously DMA-prefetch `bytes` from pinned host state `src_host` into VRAM staging `dst_vram`
+    /// on `helper_stream` (ping-pong `slot` 0 or 1), waiting for prior compute release of `slot`.
+    pub fn muse_dma_prefetch(&mut self, dst_vram: &Buffer, src_host: &Buffer, bytes: u64, slot: u32) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_dma_prefetch(self.handle(), dst_vram.pointer, src_host.pointer, bytes, slot)
+        })
+    }
+
+    /// Order the compute stream after `helper_stream`'s DMA prefetch into `slot` (0 or 1).
+    pub fn muse_dma_wait(&mut self, slot: u32) -> Result<()> {
+        check(unsafe { ffi::sd_op_muse_dma_wait(self.handle(), slot) })
+    }
+
+    /// Signal that the compute stream finished reading `slot` (0 or 1) so `helper_stream` may reuse it.
+    pub fn muse_dma_release(&mut self, slot: u32) -> Result<()> {
+        check(unsafe { ffi::sd_op_muse_dma_release(self.handle(), slot) })
+    }
 }

@@ -255,9 +255,9 @@ impl served::Engines for Engines {
 fn pick_batch(settings: &Settings, min_budget: u64) -> usize {
     let max_for_vram = if min_budget >= (28 << 30) {
         2048
-    } else if min_budget >= (24 << 30) {
-        1024
     } else if min_budget >= (12 << 30) {
+        1024
+    } else if min_budget >= (8 << 30) {
         512
     } else {
         256
@@ -330,16 +330,22 @@ pub fn place(
         scratch_bytes,
         half_gemm: settings.half_gemm,
     };
-    let (need_full, per_layer_ffn) = estimate_vram_bytes(&hp, &files, &eng_settings, parts);
+    let (need_full, _) = estimate_vram_bytes(&hp, &files, &eng_settings, parts);
     if need_full > usable_min {
         // 2. Spill Full-attention KV cache to mapped pinned host memory first.
         eng_settings.host_kv = true;
-        let (need_host_kv, _) = estimate_vram_bytes(&hp, &files, &eng_settings, parts);
-        if need_host_kv > usable_min && per_layer_ffn > 0 {
-            // 3. Spill trailing layers' dense FFN matrices into mapped pinned host memory (e.g. 16 GB GPUs).
-            let deficit = need_host_kv - usable_min;
-            let spill = (deficit.div_ceil(per_layer_ffn) as usize + 1).min(hp.layers);
-            eng_settings.host_ffn_layers = spill;
+        // 3. Spill trailing layers' dense FFN matrices into contiguous pinned host packs streamed via
+        //    double-buffered async PCIe DMA into two VRAM staging slots (exact fit including staging).
+        while eng_settings.host_ffn_layers < hp.layers
+            && estimate_vram_bytes(&hp, &files, &eng_settings, parts).0 > usable_min
+        {
+            eng_settings.host_ffn_layers += 1;
+        }
+        if eng_settings.host_ffn_layers == hp.layers
+            && estimate_vram_bytes(&hp, &files, &eng_settings, parts).0 > usable_min
+            && eng_settings.batch > 256
+        {
+            eng_settings.batch = 256;
         }
     }
 

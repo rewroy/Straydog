@@ -55,6 +55,34 @@ struct KvCache {
     is_ring: bool,
 }
 
+enum LayerFfn {
+    Resident {
+        gate: Dense,
+        up: Dense,
+        down: Dense,
+    },
+    /// All three FFN weight matrices packed contiguously (256-byte aligned) in one pinned host
+    /// allocation and streamed into a ping-pong VRAM staging slot via `helper_stream` PCIe DMA.
+    HostStaged {
+        pack: Buffer,
+        total_bytes: u64,
+        gate_bytes: u64,
+        up_off: u64,
+        up_bytes: u64,
+        down_off: u64,
+        down_bytes: u64,
+        gate_kind: u32,
+        gate_rows: u64,
+        gate_cols: u64,
+        up_kind: u32,
+        up_rows: u64,
+        up_cols: u64,
+        down_kind: u32,
+        down_rows: u64,
+        down_cols: u64,
+    },
+}
+
 struct LayerWeights {
     attn_norm: Buffer,
     post_attn_norm: Buffer,
@@ -67,9 +95,7 @@ struct LayerWeights {
     attn_output: Dense,
     ffn_norm: Buffer,
     post_ffw_norm: Buffer,
-    ffn_gate: Dense,
-    ffn_up: Dense,
-    ffn_down: Dense,
+    ffn: LayerFfn,
 }
 
 pub(super) struct Work {
@@ -106,6 +132,7 @@ pub(super) struct Shard {
     kv: Vec<KvCache>,
     output_norm: Buffer,
     pub(super) output: Dense,
+    ffn_stage: Option<[Buffer; 2]>,
     pub(super) work: Work,
 }
 
@@ -298,6 +325,95 @@ pub(super) fn upload_dense_cols(
     Ok(Dense { buffer, kind: tensor.kind, rows: rows as u64, cols: col_count as u64 })
 }
 
+fn align256(n: u64) -> u64 {
+    (n + 255) & !255
+}
+
+fn slice_dense_rows<'a>(
+    tensor: &'a Tensor<'a>,
+    name: &str,
+    row_first: usize,
+    row_count: usize,
+) -> Result<(&'a [u8], u32, u64, u64)> {
+    let (cols, total_rows) = dims_2d(tensor, name)?;
+    if row_first + row_count > total_rows {
+        return Err(format!("{name}: row slice {row_first}..+{row_count} exceeds {total_rows}"));
+    }
+    let rb = row_bytes(tensor.kind, cols)?;
+    let start = row_first * rb;
+    let end = (row_first + row_count) * rb;
+    Ok((&tensor.data[start..end], tensor.kind, row_count as u64, cols as u64))
+}
+
+fn slice_dense_cols(
+    tensor: &Tensor<'_>,
+    name: &str,
+    col_first: usize,
+    col_count: usize,
+) -> Result<(Vec<u8>, u32, u64, u64)> {
+    let (total_cols, rows) = dims_2d(tensor, name)?;
+    if col_first + col_count > total_cols {
+        return Err(format!("{name}: col slice {col_first}..+{col_count} exceeds {total_cols}"));
+    }
+    if col_first == 0 && col_count == total_cols {
+        return Ok((tensor.data.to_vec(), tensor.kind, rows as u64, total_cols as u64));
+    }
+    let full_rb = row_bytes(tensor.kind, total_cols)?;
+    let skip = row_bytes(tensor.kind, col_first)?;
+    let take = row_bytes(tensor.kind, col_count)?;
+    let mut packed = Vec::with_capacity(rows * take);
+    for r in 0..rows {
+        let base = r * full_rb + skip;
+        packed.extend_from_slice(&tensor.data[base..base + take]);
+    }
+    Ok((packed, tensor.kind, rows as u64, col_count as u64))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_host_ffn_pack(
+    gpu: &mut Backend,
+    gate_t: &Tensor<'_>,
+    gate_name: &str,
+    up_t: &Tensor<'_>,
+    up_name: &str,
+    down_t: &Tensor<'_>,
+    down_name: &str,
+    ffn_first: usize,
+    ffn_share: usize,
+) -> Result<LayerFfn> {
+    let (gate_data, gate_kind, gate_rows, gate_cols) = slice_dense_rows(gate_t, gate_name, ffn_first, ffn_share)?;
+    let (up_data, up_kind, up_rows, up_cols) = slice_dense_rows(up_t, up_name, ffn_first, ffn_share)?;
+    let (down_data, down_kind, down_rows, down_cols) = slice_dense_cols(down_t, down_name, ffn_first, ffn_share)?;
+    let gate_bytes = gate_data.len() as u64;
+    let up_bytes = up_data.len() as u64;
+    let down_bytes = down_data.len() as u64;
+    let up_off = align256(gate_bytes);
+    let down_off = align256(up_off + up_bytes);
+    let total_bytes = align256(down_off + down_bytes);
+    let pack = gpu.host_buffer(total_bytes)?;
+    gpu.write_buffer(&pack, 0, gate_data)?;
+    gpu.write_buffer(&pack, up_off, up_data)?;
+    gpu.write_buffer(&pack, down_off, &down_data)?;
+    Ok(LayerFfn::HostStaged {
+        pack,
+        total_bytes,
+        gate_bytes,
+        up_off,
+        up_bytes,
+        down_off,
+        down_bytes,
+        gate_kind,
+        gate_rows,
+        gate_cols,
+        up_kind,
+        up_rows,
+        up_cols,
+        down_kind,
+        down_rows,
+        down_cols,
+    })
+}
+
 pub(super) fn as_linear(m: &Dense, input: P, output: M) -> Linear {
     Linear {
         weights: m.buffer,
@@ -381,7 +497,7 @@ pub fn estimate_vram_bytes(
     let p = parts.max(1) as u64;
     let host_ffn_start = hp.layers.saturating_sub(settings.host_ffn_layers);
     let mut weights = 0u64;
-    let mut per_layer_ffn = 0u64;
+    let mut ffn_by_layer = vec![0u64; hp.layers];
     for (name, bytes) in files.tensor_bytes() {
         if name == "token_embd.weight" {
             continue;
@@ -392,8 +508,8 @@ pub fn estimate_vram_bytes(
                 if let Ok(l) = rest[..dot].parse::<usize>() {
                     let suf = &rest[dot + 1..];
                     let is_ffn = matches!(suf, "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight");
-                    if is_ffn && l == 0 {
-                        per_layer_ffn += shard_bytes;
+                    if is_ffn && l < hp.layers {
+                        ffn_by_layer[l] += shard_bytes;
                     }
                     if is_ffn && l >= host_ffn_start {
                         continue;
@@ -403,6 +519,8 @@ pub fn estimate_vram_bytes(
         }
         weights += shard_bytes;
     }
+    let max_layer_ffn = ffn_by_layer.iter().copied().max().unwrap_or(0);
+    let dma_stage_bytes = if settings.host_ffn_layers > 0 { 2 * (max_layer_ffn + 1024) } else { 0 };
 
     let kv_share = (hp.kv_heads / parts.max(1)) as u64;
     let q_share = (hp.heads / parts.max(1)) as u64;
@@ -420,8 +538,9 @@ pub fn estimate_vram_bytes(
     let work = b * (5 * w + 3 * q_share * hp.head_dim as u64 + 2 * kv_share * hp.head_dim as u64 + 3 * ffn_share + 1) * 4
         + MAX_VERIFY_ROWS as u64 * (q_share * 16 * (hp.head_dim as u64 + 2) + w + vocab_rows) * 4
         + settings.scratch_bytes
+        + dma_stage_bytes
         + (32 << 20);
-    (weights + swa_kv + full_kv + work, per_layer_ffn)
+    (weights + swa_kv + full_kv + work, max_layer_ffn)
 }
 
 impl<'a, T: Tensors> Engine<'a, T> {
@@ -461,7 +580,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
         for (part, &(ordinal, budget)) in devices.iter().enumerate() {
             let mut gpu = Backend::new(ordinal, budget)?;
-            gpu.decode_options(true, settings.half_gemm)?;
+            // Enable wide Q8 GEMV kernels for Q4_K / Q5_K / Q6_K / IQ4_XS / Q8_0 (1..=6 rows)
+            // so both base decode and speculative verification stay on fast INT8 dot-product kernels
+            // with bitwise-identical logits between n=1 and n=2..=6.
+            gpu.wide_q8_decode()?;
             gpu.configure_gemm(2, settings.half_gemm)?;
 
             let q_first = part * q_share;
@@ -477,6 +599,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
             let mut layers = Vec::with_capacity(hp.layers);
             let mut kv = Vec::with_capacity(hp.layers);
+            let mut max_host_ffn_bytes = 0u64;
 
             for l in 0..hp.layers {
                 if part == 0 {
@@ -501,9 +624,28 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
                 let ffn_norm = load_f32(&mut gpu, "ffn_norm.weight")?;
                 let post_ffw_norm = load_f32(&mut gpu, "post_ffw_norm.weight")?;
-                let ffn_gate = upload_dense_rows(&mut gpu, &tensors.tensor(&pfx("ffn_gate.weight"))?, &pfx("ffn_gate.weight"), ffn_first, ffn_share, ffn_host)?;
-                let ffn_up = upload_dense_rows(&mut gpu, &tensors.tensor(&pfx("ffn_up.weight"))?, &pfx("ffn_up.weight"), ffn_first, ffn_share, ffn_host)?;
-                let ffn_down = upload_dense_cols(&mut gpu, &tensors.tensor(&pfx("ffn_down.weight"))?, &pfx("ffn_down.weight"), ffn_first, ffn_share, ffn_host)?;
+                let ffn = if ffn_host {
+                    let packed = upload_host_ffn_pack(
+                        &mut gpu,
+                        &tensors.tensor(&pfx("ffn_gate.weight"))?,
+                        &pfx("ffn_gate.weight"),
+                        &tensors.tensor(&pfx("ffn_up.weight"))?,
+                        &pfx("ffn_up.weight"),
+                        &tensors.tensor(&pfx("ffn_down.weight"))?,
+                        &pfx("ffn_down.weight"),
+                        ffn_first,
+                        ffn_share,
+                    )?;
+                    if let LayerFfn::HostStaged { total_bytes, .. } = &packed {
+                        max_host_ffn_bytes = max_host_ffn_bytes.max(*total_bytes);
+                    }
+                    packed
+                } else {
+                    let gate = upload_dense_rows(&mut gpu, &tensors.tensor(&pfx("ffn_gate.weight"))?, &pfx("ffn_gate.weight"), ffn_first, ffn_share, false)?;
+                    let up = upload_dense_rows(&mut gpu, &tensors.tensor(&pfx("ffn_up.weight"))?, &pfx("ffn_up.weight"), ffn_first, ffn_share, false)?;
+                    let down = upload_dense_cols(&mut gpu, &tensors.tensor(&pfx("ffn_down.weight"))?, &pfx("ffn_down.weight"), ffn_first, ffn_share, false)?;
+                    LayerFfn::Resident { gate, up, down }
+                };
 
                 layers.push(LayerWeights {
                     attn_norm,
@@ -517,9 +659,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     attn_output,
                     ffn_norm,
                     post_ffw_norm,
-                    ffn_gate,
-                    ffn_up,
-                    ffn_down,
+                    ffn,
                 });
 
                 let is_swa = hp.swa[l];
@@ -533,6 +673,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
             let output_norm = upload_f32_tensor(&mut gpu, &tensors.tensor("output_norm.weight")?, "output_norm.weight")?;
             let output = upload_dense_rows(&mut gpu, &tensors.tensor("output.weight")?, "output.weight", vocab_first, vocab_rows, false)?;
+            let ffn_stage = if max_host_ffn_bytes > 0 {
+                Some([gpu.buffer(max_host_ffn_bytes)?, gpu.buffer(max_host_ffn_bytes)?])
+            } else {
+                None
+            };
 
             let b = settings.batch;
             let w = hp.width;
@@ -571,6 +716,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 kv,
                 output_norm,
                 output,
+                ffn_stage,
                 work,
             });
         }
@@ -769,6 +915,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let can_graph_decode = n == 1
             && !all_logits
             && self.dflash.is_none()
+            && self.settings.host_ffn_layers == 0
             && (self.shards.len() == 1 || self.linked);
         let can_graph_verify = all_logits
             && n >= 1
@@ -878,6 +1025,19 @@ impl<'a, T: Tensors> Engine<'a, T> {
             )?;
         }
 
+        // Kick off async PCIe DMA prefetch for the first host-spilled FFN layer into slot 0
+        // right away so it lands in VRAM completely overlapped with earlier layers & Attention.
+        let host_ffn_start = self.hp.layers.saturating_sub(self.settings.host_ffn_layers);
+        if host_ffn_start < self.hp.layers {
+            for shard in &mut self.shards {
+                if let (Some(stage), LayerFfn::HostStaged { pack, total_bytes, .. }) =
+                    (&shard.ffn_stage, &shard.layers[host_ffn_start].ffn)
+                {
+                    shard.gpu.muse_dma_prefetch(&stage[0], pack, *total_bytes, 0)?;
+                }
+            }
+        }
+
         // 1. All 52 layers.
         for l in 0..self.hp.layers {
             // Optional DFlash2 target-layer input tap (`inpL` before layer `l`) in 1 fused kernel launch.
@@ -903,7 +1063,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
             // 1a. Q, K, V, Gate (1 fused FP16 input rounding) -> fused QK-norm + RoPE (SWA) + KV append -> Flash-GQA + sigmoid(gate) -> O proj.
             for shard in &mut self.shards {
                 let lw = &shard.layers[l];
-                if n == 1 || n > 6 {
+                // 1a. Q, K, V, Gate: for n <= 6, use identical [q, gate] + [k, v] launches across n = 1..=6
+                // so decode (n = 1) and speculative verify (n = 2..=6) produce bitwise-identical projections;
+                // for prefill (n > 6), fuse all 4 into one FP16 input staging pass.
+                if n > 6 {
                     let items = [
                         as_linear(&lw.attn_q, shard.work.normed.base(), shard.work.q.base()),
                         as_linear(&lw.attn_k, shard.work.normed.base(), shard.work.k.base()),
@@ -944,7 +1107,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     kv.is_ring,
                 )?;
 
-                let scratch = (n <= MAX_VERIFY_ROWS).then_some(&shard.work.attn_scratch);
+                let scratch = if n <= MAX_VERIFY_ROWS {
+                    Some(&shard.work.attn_scratch)
+                } else {
+                    Some(&shard.work.scratch)
+                };
                 shard.gpu.muse_gqa_attention(
                     shard.work.q.base(),
                     kv.k.base(),
@@ -982,22 +1149,74 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     n as u64,
                     w,
                 )?;
-                let items = [
-                    as_linear(&lw.ffn_gate, shard.work.normed.base(), shard.work.ffn_gate.base()),
-                    as_linear(&lw.ffn_up, shard.work.normed.base(), shard.work.ffn_up.base()),
-                ];
-                shard.gpu.linears(&items, n as u64, w, shard.ffn_share as u64, &shard.work.scratch)?;
-                shard.gpu.swiglu(
-                    shard.work.ffn_gate.base(),
-                    shard.work.ffn_up.base(),
-                    n as u64,
-                    shard.ffn_share as u64,
-                    0.0,
-                    None,
-                    shard.work.ffn_hidden.base(),
-                )?;
                 let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
-                linear_opt(&mut shard.gpu, &lw.ffn_down, shard.work.ffn_hidden.base(), lw.ffn_down.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                match &shard.layers[l].ffn {
+                    LayerFfn::Resident { gate, up, down } => {
+                        let items = [
+                            as_linear(gate, shard.work.normed.base(), shard.work.ffn_gate.base()),
+                            as_linear(up, shard.work.normed.base(), shard.work.ffn_up.base()),
+                        ];
+                        shard.gpu.linears(&items, n as u64, w, shard.ffn_share as u64, &shard.work.scratch)?;
+                        shard.gpu.swiglu(
+                            shard.work.ffn_gate.base(),
+                            shard.work.ffn_up.base(),
+                            n as u64,
+                            shard.ffn_share as u64,
+                            0.0,
+                            None,
+                            shard.work.ffn_hidden.base(),
+                        )?;
+                        linear_opt(&mut shard.gpu, down, shard.work.ffn_hidden.base(), down.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                    }
+                    LayerFfn::HostStaged {
+                        gate_bytes,
+                        up_off,
+                        up_bytes,
+                        down_off,
+                        down_bytes,
+                        gate_kind,
+                        gate_rows,
+                        gate_cols,
+                        up_kind,
+                        up_rows,
+                        up_cols,
+                        down_kind,
+                        down_rows,
+                        down_cols,
+                        ..
+                    } => {
+                        let slot = ((l - host_ffn_start) & 1) as u32;
+                        let stage = shard.ffn_stage.as_ref().ok_or("missing Muse-Glimmer DMA stage buffers")?;
+                        shard.gpu.muse_dma_wait(slot)?;
+                        // Immediately kick off next layer's DMA into the sibling ping-pong slot so it overlaps with this FFN + next Attention!
+                        if l + 1 < self.hp.layers {
+                            if let LayerFfn::HostStaged { pack: next_pack, total_bytes: next_bytes, .. } = &shard.layers[l + 1].ffn {
+                                let next_slot = slot ^ 1;
+                                shard.gpu.muse_dma_prefetch(&stage[next_slot as usize], next_pack, *next_bytes, next_slot)?;
+                            }
+                        }
+                        let slot_buf = &stage[slot as usize];
+                        let gate = Dense { buffer: slot_buf.slice(0, *gate_bytes), kind: *gate_kind, rows: *gate_rows, cols: *gate_cols };
+                        let up = Dense { buffer: slot_buf.slice(*up_off, *up_bytes), kind: *up_kind, rows: *up_rows, cols: *up_cols };
+                        let down = Dense { buffer: slot_buf.slice(*down_off, *down_bytes), kind: *down_kind, rows: *down_rows, cols: *down_cols };
+                        let items = [
+                            as_linear(&gate, shard.work.normed.base(), shard.work.ffn_gate.base()),
+                            as_linear(&up, shard.work.normed.base(), shard.work.ffn_up.base()),
+                        ];
+                        shard.gpu.linears(&items, n as u64, w, shard.ffn_share as u64, &shard.work.scratch)?;
+                        shard.gpu.swiglu(
+                            shard.work.ffn_gate.base(),
+                            shard.work.ffn_up.base(),
+                            n as u64,
+                            shard.ffn_share as u64,
+                            0.0,
+                            None,
+                            shard.work.ffn_hidden.base(),
+                        )?;
+                        linear_opt(&mut shard.gpu, &down, shard.work.ffn_hidden.base(), down.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                        shard.gpu.muse_dma_release(slot)?;
+                    }
+                }
             }
 
             if multi {

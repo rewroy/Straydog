@@ -1004,6 +1004,9 @@ struct Device {
     hipStream_t sum_stream = nullptr;   // sd_op_sum_devices_start: the copies of the other devices' parts into this one's inbox
     hipEvent_t sum_queued = nullptr;    // sd_op_sum_devices_start: the work queued on the device's stream before the copies
     hipEvent_t sum_copied = nullptr;    // sd_op_sum_devices_start: the copies into this device's inbox
+    hipEvent_t muse_dma_ready[2] = {};  // sd_op_muse_dma_prefetch: helper_stream DMA into ping-pong VRAM slot landed
+    hipEvent_t muse_dma_free[2] = {};   // sd_op_muse_dma_release: compute stream finished reading ping-pong VRAM slot
+    bool muse_dma_free_recorded[2] = {};
     bool op_recording = false;   // between sd_graph_begin and sd_graph_end
     uint8_t* readback = nullptr;
     bool readback_pinned = true;   // false: pageable (the system refused to page-lock it), held in readback_pageable
@@ -1346,7 +1349,9 @@ struct Device {
         if (stage_stream) cleanup(hipStreamDestroy(stage_stream));
         if (send_stream) cleanup(hipStreamDestroy(send_stream));
         if (sum_stream) cleanup(hipStreamDestroy(sum_stream));
-        for (auto event : {kv_released, kv_prefetched, side_fork, side_join, stage_fork, stage_join, send_fork, send_done}) if (event) cleanup(hipEventDestroy(event));
+        for (auto event : {kv_released, kv_prefetched, side_fork, side_join, stage_fork, stage_join, send_fork, send_done,
+                           muse_dma_ready[0], muse_dma_ready[1], muse_dma_free[0], muse_dma_free[1]})
+            if (event) cleanup(hipEventDestroy(event));
     }
 };
 // Held while the CPU's workers read the bytes of a layer's banks (the CPU experts' routes, a gather into the staging mirror): the engine moves a layer's

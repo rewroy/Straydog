@@ -554,3 +554,156 @@ fn muse_fused_qk_rope_kv_post_norm_tap_and_topk_match_cpu() {
         }
     }
 }
+
+#[test]
+fn muse_dma_staging_roundtrip_matches_resident() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("open GPU 0 for Muse-Glimmer DMA staging test");
+    let rows = 64usize;
+    let cols = 128usize;
+    let bytes = (rows * cols * 4) as u64;
+    let w0 = det_vec(71, rows * cols, 0.5);
+    let w1 = det_vec(72, rows * cols, 0.5);
+    let x = det_vec(73, 4 * cols, 0.5);
+
+    let d_x = upload_f32(&mut gpu, &x);
+    let d_scratch = gpu.buffer(1 << 20).unwrap();
+    let d_res0 = upload_f32(&mut gpu, &w0);
+    let d_res1 = upload_f32(&mut gpu, &w1);
+    let h_pack0 = gpu.host_buffer(bytes).unwrap();
+    let h_pack1 = gpu.host_buffer(bytes).unwrap();
+    gpu.write_buffer(&h_pack0, 0, &w0).unwrap();
+    gpu.write_buffer(&h_pack1, 0, &w1).unwrap();
+    let stage = [gpu.buffer(bytes).unwrap(), gpu.buffer(bytes).unwrap()];
+    let d_ref = gpu.buffer((4 * rows * 4) as u64).unwrap();
+    let d_got = gpu.buffer((4 * rows * 4) as u64).unwrap();
+
+    // Ping-pong across both slots twice to verify cross-stream wait & release ordering.
+    gpu.muse_dma_prefetch(&stage[0], &h_pack0, bytes, 0).unwrap();
+    for iter in 0..4usize {
+        let slot = (iter & 1) as u32;
+        let next_slot = slot ^ 1;
+        let (res_w, next_pack) = if slot == 0 { (&d_res0, &h_pack1) } else { (&d_res1, &h_pack0) };
+        gpu.muse_dma_wait(slot).unwrap();
+        if iter + 1 < 4 {
+            gpu.muse_dma_prefetch(&stage[next_slot as usize], next_pack, bytes, next_slot).unwrap();
+        }
+        gpu.linear_gemm(res_w, 0, rows as u64, cols as u64, 0, d_x.base(), cols as u64, 4, d_ref.base(), rows as u64, &d_scratch, false).unwrap();
+        gpu.linear_gemm(&stage[slot as usize], 0, rows as u64, cols as u64, 0, d_x.base(), cols as u64, 4, d_got.base(), rows as u64, &d_scratch, false).unwrap();
+        gpu.muse_dma_release(slot).unwrap();
+        let r_out = read_f32(&mut gpu, &d_ref, 4 * rows);
+        let g_out = read_f32(&mut gpu, &d_got, 4 * rows);
+        assert_eq!(r_out, g_out, "DMA staged linear differed from resident at iter {iter}");
+    }
+}
+
+#[test]
+fn muse_gqa_blas_prefill_and_verify_parity_match_cpu() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("open GPU 0 for Muse-Glimmer BLAS-Flash-GQA test");
+    let heads = 16usize;
+    let kv_heads = 2usize;
+    let q_per_kv = heads / kv_heads;
+    let dim = 128usize;
+    let scale = 1.0f32 / (dim as f32).sqrt();
+
+    // 1. BLAS-Flash-GQA prefill (rows = 32 >= 16, Full causal + SWA ring wrap-around with gate)
+    let ctx_len = 72usize;
+    let window = 32usize;
+    let ring_rows = window + 32; // 64 < 72 -> wraps around!
+    let k_all = det_vec(81, ctx_len * kv_heads * dim, 0.35);
+    let v_all = det_vec(82, ctx_len * kv_heads * dim, 0.35);
+    let pos_all: Vec<i32> = (0..ctx_len as i32).collect();
+    let d_ka = upload_f32(&mut gpu, &k_all);
+    let d_va = upload_f32(&mut gpu, &v_all);
+    let d_pa = upload_i32(&mut gpu, &pos_all);
+
+    let d_k_full = gpu.buffer((ctx_len * kv_heads * dim * 2) as u64).unwrap();
+    let d_v_full = gpu.buffer((ctx_len * kv_heads * dim * 2) as u64).unwrap();
+    let d_k_swa = gpu.buffer((ring_rows * kv_heads * dim * 2) as u64).unwrap();
+    let d_v_swa = gpu.buffer((ring_rows * kv_heads * dim * 2) as u64).unwrap();
+    gpu.muse_kv_append(d_ka.base(), d_va.base(), d_pa.base(), ctx_len as u64, kv_heads as u64, dim as u64, d_k_full.base(), d_v_full.base(), ctx_len as u64, false).unwrap();
+    // Append SWA ring in two chunks (<= ring_rows each) so wrapped slots 0..8 do not race in one launch.
+    for (r0, rc) in [(0usize, 40usize), (40usize, ctx_len - 40)] {
+        gpu.muse_kv_append(
+            d_ka.at(r0 * kv_heads * dim),
+            d_va.at(r0 * kv_heads * dim),
+            d_pa.at(r0),
+            rc as u64,
+            kv_heads as u64,
+            dim as u64,
+            d_k_swa.base(),
+            d_v_swa.base(),
+            ring_rows as u64,
+            true,
+        )
+        .unwrap();
+    }
+
+    let rows = 32usize;
+    let row0 = ctx_len - rows; // 40..72
+    let q_host = det_vec(83, rows * heads * dim, 0.4);
+    let g_host = det_vec(84, rows * heads * dim, 1.0);
+    let q_pos: Vec<i32> = (row0 as i32..(row0 + rows) as i32).collect();
+    let d_q = upload_f32(&mut gpu, &q_host);
+    let d_g = upload_f32(&mut gpu, &g_host);
+    let d_qp = upload_i32(&mut gpu, &q_pos);
+    let d_scratch = gpu.buffer(32 << 20).unwrap();
+    let d_out_full = gpu.buffer((rows * heads * dim * 4) as u64).unwrap();
+    let d_out_swa = gpu.buffer((rows * heads * dim * 4) as u64).unwrap();
+
+    gpu.muse_gqa_attention(d_q.base(), d_k_full.base(), d_v_full.base(), ctx_len as u64, d_qp.base(), 0, Some(d_g.base()), rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, Some(&d_scratch), d_out_full.base()).unwrap();
+    gpu.muse_gqa_attention(d_q.base(), d_k_swa.base(), d_v_swa.base(), ring_rows as u64, d_qp.base(), window as u64, Some(d_g.base()), rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, Some(&d_scratch), d_out_swa.base()).unwrap();
+
+    let got_full = read_f32(&mut gpu, &d_out_full, rows * heads * dim);
+    let got_swa = read_f32(&mut gpu, &d_out_swa, rows * heads * dim);
+
+    let cpu_ref = |win: usize| {
+        let mut out = vec![0.0f32; rows * heads * dim];
+        for r in 0..rows {
+            let nk = row0 + r + 1;
+            let sp = if win > 0 && nk > win { nk - win } else { 0 };
+            for h in 0..heads {
+                let kvh = h / q_per_kv;
+                let mut scores = Vec::with_capacity(nk - sp);
+                let mut m = f32::NEG_INFINITY;
+                for t in sp..nk {
+                    let mut dot = 0.0f32;
+                    for d in 0..dim {
+                        dot += q_host[(r * heads + h) * dim + d] * k_all[(t * kv_heads + kvh) * dim + d];
+                    }
+                    let s = dot * scale;
+                    m = m.max(s);
+                    scores.push(s);
+                }
+                let mut denom = 0.0f32;
+                for s in &mut scores {
+                    *s = (*s - m).exp();
+                    denom += *s;
+                }
+                for d in 0..dim {
+                    let mut acc = 0.0f32;
+                    for (j, &p) in scores.iter().enumerate() {
+                        acc += p * v_all[((sp + j) * kv_heads + kvh) * dim + d];
+                    }
+                    let g = g_host[(r * heads + h) * dim + d];
+                    out[(r * heads + h) * dim + d] = (acc / denom) * (1.0f32 / (1.0f32 + (-g).exp()));
+                }
+            }
+        }
+        out
+    };
+    let ref_full = cpu_ref(0);
+    let ref_swa = cpu_ref(window);
+    assert!(max_abs_diff(&got_full, &ref_full) < 2e-3, "BLAS-Flash-GQA full diff {}", max_abs_diff(&got_full, &ref_full));
+    assert!(max_abs_diff(&got_swa, &ref_swa) < 2e-3, "BLAS-Flash-GQA SWA diff {}", max_abs_diff(&got_swa, &ref_swa));
+
+    // 2. Bitwise parity between rows=6 split-K verify and rows=1 split-K decode
+    let d_v6 = gpu.buffer((6 * heads * dim * 4) as u64).unwrap();
+    let d_v1 = gpu.buffer((heads * dim * 4) as u64).unwrap();
+    gpu.muse_gqa_attention(d_q.base(), d_k_full.base(), d_v_full.base(), ctx_len as u64, d_qp.base(), 0, Some(d_g.base()), 6, heads as u64, kv_heads as u64, dim as u64, scale, Some(&d_scratch), d_v6.base()).unwrap();
+    let got_v6 = read_f32(&mut gpu, &d_v6, 6 * heads * dim);
+    for r in 0..6usize {
+        gpu.muse_gqa_attention(d_q.at(r * heads * dim), d_k_full.base(), d_v_full.base(), ctx_len as u64, d_qp.at(r), 0, Some(d_g.at(r * heads * dim)), 1, heads as u64, kv_heads as u64, dim as u64, scale, Some(&d_scratch), d_v1.base()).unwrap();
+        let got_v1 = read_f32(&mut gpu, &d_v1, heads * dim);
+        assert_eq!(&got_v6[r * heads * dim..(r + 1) * heads * dim], &got_v1[..], "verify row {r} differed from decode n=1");
+    }
+}

@@ -391,7 +391,13 @@ fn load<E: Engines>(args: &WorkerArgs, data_dir: &Path, settings: &Settings, rep
     report("warm", 0, 0);
     let warming = Instant::now();
     // One short prompt and a token, so no request pays for the first passes' setup.
-    model.generate(&[0, 1000, 2000, 3000], 2, &Sampling::GREEDY, 0, &|| false, &mut |_, _| {}, &mut |_| {})?;
+    // For Muse-Glimmer, warm 16 tokens so BLAS GEMM and BLAS-Flash-GQA kernels compile at startup even with --draft-max 0.
+    let warm_prompt: &[u32] = if architecture == straydog_engine::arch::muse_glimmer::ARCHITECTURE {
+        &[0, 1000, 2000, 3000, 0, 1000, 2000, 3000, 0, 1000, 2000, 3000, 0, 1000, 2000, 3000]
+    } else {
+        &[0, 1000, 2000, 3000]
+    };
+    model.generate(warm_prompt, 2, &Sampling::GREEDY, 0, &|| false, &mut |_, _| {}, &mut |_| {})?;
     model.reset();
     // (the runtime has what it keeps beside the counted buffers now: the VRAM left over is slots)
     model.lend_spare()?;
