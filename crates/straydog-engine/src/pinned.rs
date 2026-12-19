@@ -22,8 +22,9 @@ use crate::bundle::{self, OnDemand};
 use crate::rows::{ReadPool, RowTable};
 use crate::verity::{Verifier, BLOCK};
 
-/// A shard's header lies in its first bytes: verified and parsed from at most this many.
-const HEADER_BYTES: u64 = 16 << 20;
+/// A shard's header lies in its first bytes: verified and parsed from at most this many
+/// (32 MiB accommodates large BPE vocabularies and merge tables such as tekken-num3).
+const HEADER_BYTES: u64 = 32 << 20;
 /// Checked level-0 tree blocks kept per shard.
 const TREE_CACHE_BYTES: usize = 32 << 20;
 /// A whole tensor is verified by this many threads when it is large.

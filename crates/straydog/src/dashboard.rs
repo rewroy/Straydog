@@ -213,6 +213,7 @@ fn describe(settings: &Settings) -> Value {
             Effort::Low => "low",
             Effort::Medium => "medium",
             Effort::High => "high",
+            Effort::Max => "max",
         },
         "startup_timeout": settings.startup_timeout,
     })

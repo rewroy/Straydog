@@ -6,6 +6,9 @@ use straydog_gguf::{Metadata, ModelHeader};
 
 use super::Keys;
 
+pub mod engine;
+pub mod serve;
+
 /// GGUF architecture name.
 pub const ARCHITECTURE: &str = "nemochonk";
 /// Maximum context declared by NemoChonk GGUFs (1,048,576 tokens).
