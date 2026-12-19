@@ -569,7 +569,7 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
         None => bundle::default_data_dir(&model),
     };
     if on_demand && options.model_draft.is_some() {
-        return Err(format!("the {id} bundle has no MTP drafter"));
+        return Err(format!("the {id} bundle discovers its companion drafter automatically beside the model; --model-draft is not used"));
     }
     if options.expert_ram.is_some_and(|gib| !(0.0..=4096.0).contains(&gib)) {
         return Err("--expert-ram must be between 0 and 4096 GiB".into());

@@ -214,14 +214,23 @@ pub fn register_local_selected(
         }
     } else if multiple_models {
         if let Some(q) = quant {
-            all_firsts
+            let exact: Vec<usize> = all_firsts
                 .iter()
                 .copied()
-                .filter(|&at| {
-                    let stem = local_quant_stem(&headers[at].0.name, headers[at].1.shard_count);
-                    quant_matches_stem(&stem, q)
-                })
-                .collect()
+                .filter(|&at| local_quant_stem(&headers[at].0.name, headers[at].1.shard_count).eq_ignore_ascii_case(q))
+                .collect();
+            if !exact.is_empty() {
+                exact
+            } else {
+                all_firsts
+                    .iter()
+                    .copied()
+                    .filter(|&at| {
+                        let stem = local_quant_stem(&headers[at].0.name, headers[at].1.shard_count);
+                        quant_matches_stem(&stem, q)
+                    })
+                    .collect()
+            }
         } else {
             all_firsts
         }
@@ -332,8 +341,9 @@ pub fn register_local_selected(
     let drafter = if on_demand_arch { None } else {
         BUNDLES.into_iter().find(|id| id.model == model && !id.is_on_demand()).map(bundle).transpose()?.and_then(|pinned| pinned.drafter)
     };
-    let label = if multiple_models {
-        local_quant_stem(&shards[0].0.name, count)
+    let stem = local_quant_stem(&shards[0].0.name, count);
+    let label = if multiple_models || quant.is_some_and(|q| stem.eq_ignore_ascii_case(q)) {
+        stem
     } else {
         root.file_name()
             .and_then(|name| name.to_str())

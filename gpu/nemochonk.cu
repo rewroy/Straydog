@@ -1411,7 +1411,11 @@ __device__ __forceinline__ float nemo_row_dot_fast(const uint8_t* row_ptr, size_
     for (size_t u = sub; u < units; u += lanes) {
         float r[1];
         GemvFormat<kind>::template dots<1>(row_ptr, u, x, 0, r);
+#if defined(__HIPCC__)
         sum += r[0];
+#else
+        sum = __fadd_rn(sum, r[0]);
+#endif
     }
     return sum;
 }
@@ -1534,7 +1538,13 @@ __global__ void __launch_bounds__(256) nemo_moe_grouped_up_fast_kernel(
                         float r[4];
                         GemvFormat<kind>::template dots<4>(row_ptr, u, x4, uint32_t(hidden), r);
                         #pragma unroll
-                        for (int k = 0; k < 4; ++k) sum4[k] += r[k];
+                        for (int k = 0; k < 4; ++k) {
+#if defined(__HIPCC__)
+                            sum4[k] += r[k];
+#else
+                            sum4[k] = __fadd_rn(sum4[k], r[k]);
+#endif
+                        }
                     }
                     #pragma unroll
                     for (int k = 0; k < 4; ++k) acc[m + k] = sum4[k];
@@ -1601,8 +1611,13 @@ __global__ void __launch_bounds__(256) nemo_moe_grouped_down_fast_kernel(
                 for (size_t u = sub; u < units; u += LANES) {
                     float r[2];
                     GemvFormat<kind>::template dots<2>(row_ptr, u, sp, uint32_t(ffn), r);
+#if defined(__HIPCC__)
                     sum2[0] += r[0];
                     sum2[1] += r[1];
+#else
+                    sum2[0] = __fadd_rn(sum2[0], r[0]);
+                    sum2[1] = __fadd_rn(sum2[1], r[1]);
+#endif
                 }
                 acc[0] = sum2[0];
                 acc[1] = sum2[1];

@@ -35,7 +35,11 @@ fn checkpoint_slots() -> usize {
         .unwrap_or(CHECKPOINTS)
 }
 
-fn checkpoint_budget(hp: &Hparams, context: usize, host_memory_bytes: u64) -> u64 {
+fn mtp_snapshot_bytes_at(hp: &Hparams, tokens: usize) -> u64 {
+    tokens as u64 * (2 * hp.head_dim + hp.index_dim) as u64 * 2 + (hp.width as u64 * 4)
+}
+
+fn checkpoint_budget(hp: &Hparams, context: usize, has_mtp: bool, host_memory_bytes: u64) -> u64 {
     if let Some(gib) = std::env::var("STRAYDOG_CHECKPOINT_GIB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -43,7 +47,8 @@ fn checkpoint_budget(hp: &Hparams, context: usize, host_memory_bytes: u64) -> u6
     {
         return gib << 30;
     }
-    let full = snapshot_bytes_at(hp, 0..hp.layers.len(), context);
+    let full = snapshot_bytes_at(hp, 0..hp.layers.len(), context)
+        + if has_mtp { mtp_snapshot_bytes_at(hp, context) } else { 0 };
     let cap = if host_memory_bytes > 0 {
         (host_memory_bytes / 4).max(512 << 20)
     } else {
@@ -243,7 +248,13 @@ impl served::Engines for Engines {
     }
 
     fn state_bytes(&self, tokens: usize) -> u64 {
-        snapshot_bytes_at(&self.hp, 0..self.hp.layers.len(), tokens)
+        let base = snapshot_bytes_at(&self.hp, 0..self.hp.layers.len(), tokens);
+        let mtp = if self.engines.first().is_some_and(Engine::has_mtp) {
+            mtp_snapshot_bytes_at(&self.hp, tokens)
+        } else {
+            0
+        };
+        base + mtp
     }
 
     fn checkpoint_bytes(&self, slot: usize) -> u64 {
@@ -267,6 +278,10 @@ impl served::Engines for Engines {
             }
             return Ok(());
         }
+        // Always clear the target slot first so an over-budget snapshot can never leave a stale
+        // earlier conversation's state behind under the new slot metadata.
+        self.saved[slot] = None;
+        self.order.retain(|&h| h != slot);
         let snaps: Vec<Snapshot> = self.engines.iter_mut().map(Engine::snapshot).collect::<Result<_, _>>()?;
         let required: u64 = snaps.iter().map(Snapshot::bytes).sum();
         let kept = self.kept.filter(|&k| k != slot);
@@ -280,8 +295,6 @@ impl served::Engines for Engines {
         let Some(given_up) = evictions(&held, required, self.budget) else {
             return Ok(());
         };
-        self.saved[slot] = None;
-        self.order.retain(|&h| h != slot);
         for old in given_up {
             self.saved[old] = None;
             self.order.retain(|&h| h != old);
@@ -421,6 +434,10 @@ pub fn place(
         Some(p) => estimate_mtp_vram_bytes(p, &hp, settings.context, batch, parts, false, false).unwrap_or(0),
         None => 0,
     };
+    let mtp_vram_vram_kv_host_exp = match &mtp_path {
+        Some(p) => estimate_mtp_vram_bytes(p, &hp, settings.context, batch, parts, false, true).unwrap_or(0),
+        None => 0,
+    };
     let mtp_vram_host_kv = match &mtp_path {
         Some(p) => estimate_mtp_vram_bytes(p, &hp, settings.context, batch, parts, true, false).unwrap_or(0),
         None => 0,
@@ -431,6 +448,8 @@ pub fn place(
     };
 
     // `(host_kv, attach_mtp, mtp_host_experts)` for TP-resident mode.
+    // Never spill the trunk's K/V cache to host memory solely to attach MTP: try VRAM K/V + VRAM MTP,
+    // then VRAM K/V + host-expert MTP, then VRAM K/V without MTP before falling back to host K/V.
     let (tp_resident_plan, slot_bytes_single) = {
         let (lay1, _) = expert_layout(&hp, &files, 0..layers, 0, 1, false)?;
         let sb1 = lay1.slot_bytes().max(1);
@@ -442,12 +461,14 @@ pub fn place(
             let fits = |need: u64| settings.vram_bytes.iter().all(|&b| b.saturating_sub(RESERVE) >= need);
             if mtp_path.is_some() && fits(fixed_vram_kv.saturating_add(res_exp_bytes).saturating_add(mtp_vram_vram_kv)) {
                 Some((false, true, false))
+            } else if mtp_path.is_some() && fits(fixed_vram_kv.saturating_add(res_exp_bytes).saturating_add(mtp_vram_vram_kv_host_exp)) {
+                Some((false, true, true))
+            } else if fits(fixed_vram_kv.saturating_add(res_exp_bytes)) {
+                Some((false, false, false))
             } else if mtp_path.is_some() && fits(fixed_host_kv.saturating_add(res_exp_bytes).saturating_add(mtp_vram_host_kv)) {
                 Some((true, true, false))
             } else if mtp_path.is_some() && fits(fixed_host_kv.saturating_add(res_exp_bytes).saturating_add(mtp_vram_host_exp)) {
                 Some((true, true, true))
-            } else if fits(fixed_vram_kv.saturating_add(res_exp_bytes)) {
-                Some((false, false, false))
             } else if fits(fixed_host_kv.saturating_add(res_exp_bytes)) {
                 Some((true, false, false))
             } else {
@@ -631,8 +652,10 @@ pub fn place(
 
     let load_seconds = load_started.elapsed().as_secs_f64();
     let slots = checkpoint_slots();
-    let ckpt_budget = checkpoint_budget(&hp, settings.context, settings.host_memory_bytes);
-    let state_bytes = snapshot_bytes_at(&hp, 0..layers, settings.context);
+    let has_mtp = mtp_info.is_some();
+    let ckpt_budget = checkpoint_budget(&hp, settings.context, has_mtp, settings.host_memory_bytes);
+    let state_bytes = snapshot_bytes_at(&hp, 0..layers, settings.context)
+        + if has_mtp { mtp_snapshot_bytes_at(&hp, settings.context) } else { 0 };
     let card = served::card(&files.header)?;
 
     let mut placement = json!({

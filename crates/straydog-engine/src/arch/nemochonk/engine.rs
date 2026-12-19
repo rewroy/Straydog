@@ -469,6 +469,36 @@ fn as_linear(w: &Dense, input: P, output: M) -> Linear {
     }
 }
 
+/// Dispatch a list of projections in uniform-kind batches so mixed BF16 + quantized lists
+/// stay on the exact same Q8/F32 kernels for `n == 1` as individual `linear_opt` calls do for `n >= 2`.
+fn linears_by_kind(
+    gpu: &mut Backend,
+    items: &[Linear],
+    steps: u64,
+    input_stride: u64,
+    output_stride: u64,
+    scratch: &Buffer,
+) -> Result<()> {
+    let mut done = [false; 8];
+    debug_assert!(items.len() <= done.len());
+    let mut group = Vec::with_capacity(items.len());
+    for i in 0..items.len() {
+        if done[i] {
+            continue;
+        }
+        group.clear();
+        let kind = items[i].kind;
+        for j in i..items.len() {
+            if !done[j] && items[j].kind == kind {
+                done[j] = true;
+                group.push(items[j]);
+            }
+        }
+        gpu.linears(&group, steps, input_stride, output_stride, scratch)?;
+    }
+    Ok(())
+}
+
 pub(super) fn row_bytes(kind: u32, cols: usize) -> Result<usize> {
     formats::matrix_bytes(kind, 1, cols)
         .ok_or_else(|| format!("unsupported GGUF format {kind} for width {cols}"))
@@ -1891,6 +1921,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     let alpha = lw.ssm_alpha.as_ref().unwrap();
                     let beta = lw.ssm_beta.as_ref().unwrap();
                     if n == 1 {
+                        // Split by quantization kind so mixed BF16 (alpha/beta) + quantized (q/k/v/gate)
+                        // launches keep each matrix on its exact same Q8/F32 kernel as n >= 2 (greedy parity).
                         let items = [
                             as_linear(&lw.attn_q, shard.work.attn_in.base(), shard.work.gdp_qkv.at(0)),
                             as_linear(&lw.attn_k, shard.work.attn_in.base(), shard.work.gdp_qkv.at(q_cols as usize)),
@@ -1899,7 +1931,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             as_linear(alpha, shard.work.attn_in.base(), shard.work.gdp_alpha.base()),
                             as_linear(beta, shard.work.attn_in.base(), shard.work.gdp_beta.base()),
                         ];
-                        shard.gpu.linears(&items, 1, w, 0, &shard.work.scratch)?;
+                        linears_by_kind(&mut shard.gpu, &items, 1, w, 0, &shard.work.scratch)?;
                     } else {
                         // Write Q, K, V directly into their contiguous column slices of gdp_qkv!
                         linear_opt(&mut shard.gpu, &lw.attn_q, shard.work.attn_in.base(), w, n as u64, shard.work.gdp_qkv.at(0), ch, &shard.work.scratch, half)?;
@@ -1974,24 +2006,18 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     let lw = &shard.layers[&l];
                     let ik = lw.idx_attn_k.as_ref().unwrap();
                     if n == 1 {
+                        // Keep uniform-kind groups and run idx_proj separately so n == 1 takes the exact
+                        // same GEMV kernels as multi-row MTP verification (n >= 2) on both RDNA4 and CUDA.
+                        let items = [
+                            as_linear(&lw.attn_q, shard.work.attn_in.base(), shard.work.mqa_q.base()),
+                            as_linear(&lw.attn_k, shard.work.attn_in.base(), shard.work.mqa_k.base()),
+                            as_linear(&lw.attn_v, shard.work.attn_in.base(), shard.work.mqa_v.base()),
+                            as_linear(ik, shard.work.attn_in.base(), shard.work.idx_k.base()),
+                        ];
+                        linears_by_kind(&mut shard.gpu, &items, 1, w, 0, &shard.work.scratch)?;
                         if use_indexer {
                             let ip = lw.idx_proj.as_ref().unwrap();
-                            let items = [
-                                as_linear(&lw.attn_q, shard.work.attn_in.base(), shard.work.mqa_q.base()),
-                                as_linear(&lw.attn_k, shard.work.attn_in.base(), shard.work.mqa_k.base()),
-                                as_linear(&lw.attn_v, shard.work.attn_in.base(), shard.work.mqa_v.base()),
-                                as_linear(ik, shard.work.attn_in.base(), shard.work.idx_k.base()),
-                                as_linear(ip, shard.work.attn_in.base(), shard.work.idx_w.base()),
-                            ];
-                            shard.gpu.linears(&items, 1, w, 0, &shard.work.scratch)?;
-                        } else {
-                            let items = [
-                                as_linear(&lw.attn_q, shard.work.attn_in.base(), shard.work.mqa_q.base()),
-                                as_linear(&lw.attn_k, shard.work.attn_in.base(), shard.work.mqa_k.base()),
-                                as_linear(&lw.attn_v, shard.work.attn_in.base(), shard.work.mqa_v.base()),
-                                as_linear(ik, shard.work.attn_in.base(), shard.work.idx_k.base()),
-                            ];
-                            shard.gpu.linears(&items, 1, w, 0, &shard.work.scratch)?;
+                            linear_opt(&mut shard.gpu, ip, shard.work.attn_in.base(), w, 1, shard.work.idx_w.base(), ip.rows, &shard.work.scratch, half)?;
                         }
                     } else {
                         linear_opt(&mut shard.gpu, &lw.attn_q, shard.work.attn_in.base(), w, n as u64, shard.work.mqa_q.base(), lw.attn_q.rows, &shard.work.scratch, half)?;
