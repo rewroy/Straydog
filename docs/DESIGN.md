@@ -1184,7 +1184,7 @@ The `nemochonk` architecture, served from its GGUF as an on-demand bundle:
 - Measured on 2x R9700 (`UD-Q4_K_XL`, 2026-12-19): at context 262,144, 29.0 GiB of VRAM a GPU, decode
   108 tok/s with the default sampling, prefill of 2K / 16K / 64K-token prompts 1,007 / 1,336 / 1,178
   tok/s and decode after them 88 / 84 / 73 tok/s; at 1,048,576, 28.5 GiB a GPU, 2K / 16K prompts read at
-  921 / 1,273 tok/s and decoded at 82 / 78 tok/s. Greedy answers matched llama.cpp's on the prompts tried.
+  921 / 1,273 tok/s and decoded at 82 / 78 tok/s.
 
 ## 8. Qwen3.8-Flash-Next
 
