@@ -1,0 +1,2164 @@
+//! NemoChonk-Nano-95B-A7B-Preview multi-GPU / single-GPU inference engine.
+//!
+//! Supports:
+//! - Tensor-parallel multi-GPU placement (1, 2, or 4 GPUs) with full-VRAM resident MXFP4 experts
+//!   (e.g. 2x32 GiB GPUs: ~28 GiB/GPU at 262K context, zero host readbacks on decode via device
+//!   expert tables).
+//! - Single-GPU 3-tier streaming placement (VRAM slots + pinned RAM host tier + direct SSD reads)
+//!   with Shortcut MoE prefetching: routing and expert DMA start BEFORE attention/GDP so PCIe
+//!   transfers overlap with the token-mixing sublayer and shared expert.
+//! - Layer-split placement (consecutive layer ranges across heterogeneous devices).
+//! - FP16 MQA KV + BF16 Lightning Indexer K caches in VRAM (2.5 GiB at 262K) or mapped pinned
+//!   host memory (up to 1M context on 16 GiB GPUs).
+//! - Whole-sequence state snapshots (GDP recurrent states + conv histories + MQA KV/indexer rows)
+//!   for multi-turn checkpoints and `--keep-conversation`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::c_void;
+use std::sync::Arc;
+
+use super::{AttentionKind, FfnKind, Hparams};
+use crate::arch::{Tensor, Tensors};
+use crate::experts::{Columns, Contents, Counts, DeviceExperts, Layout, Reader, Role};
+use crate::formats;
+use crate::gpu::{Backend, Result};
+use crate::ops::{self, Buffer, Linear};
+
+type P = *const c_void;
+type M = *mut c_void;
+
+/// Maximum rows run through the single-launch decode / inline-bases path.
+pub const DECODE_ROWS: usize = 4;
+
+/// Default GEMM scratch per device (64 MiB — holds large FP16 expansions and GDP prefill scratch).
+pub const DEFAULT_SCRATCH_BYTES: u64 = 64 << 20;
+
+/// Settings for creating one NemoChonk [`Engine`].
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// Maximum sequence length in tokens (up to `hp.context_length`, e.g. 262_144..=1_048_576).
+    pub context: usize,
+    /// Maximum tokens per forward pass (prefill batch size, e.g. 256..=2048).
+    pub batch: usize,
+    /// Layer range this engine runs (`0..40` for TP or single GPU; subrange for layer-split PP).
+    pub layers: std::ops::Range<usize>,
+    /// True when all routed experts of `layers` fit permanently in VRAM on each TP shard.
+    pub resident_experts: bool,
+    /// VRAM slots per device when streaming (`!resident_experts`).
+    pub expert_slots: usize,
+    /// Host-tier pinned RAM budget per device when streaming (`!resident_experts`).
+    pub host_expert_bytes: u64,
+    /// Place MQA KV + indexer K caches in pinned host memory (mapped to device) when VRAM is tight.
+    pub host_kv: bool,
+    /// GEMM scratch buffer size per device.
+    pub scratch_bytes: u64,
+    /// Enable FP16 GEMM operands (F32 accumulation) for prefill batches.
+    pub half_gemm: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Dense {
+    buffer: Buffer,
+    kind: u32,
+    rows: u64,
+    cols: u64,
+}
+
+/// Mapped pinned host (`sd_host_state`) or VRAM-resident KV buffer for one MQA layer.
+struct KvStorage(Buffer);
+
+impl KvStorage {
+    fn alloc(gpu: &mut Backend, _ordinal: usize, bytes: u64, host: bool) -> Result<Self> {
+        let buf = if host {
+            gpu.host_buffer(bytes)?
+        } else {
+            gpu.buffer(bytes)?
+        };
+        Ok(KvStorage(buf))
+    }
+
+    fn base(&self) -> *mut c_void {
+        self.0.base()
+    }
+
+    fn zero(&self, gpu: &mut Backend) -> Result<()> {
+        gpu.zero(&self.0)
+    }
+
+    fn read_prefix(&self, gpu: &mut Backend, bytes: usize) -> Result<Vec<u8>> {
+        let mut out = vec![0u8; bytes];
+        if bytes > 0 {
+            gpu.read_buffer(&self.0, 0, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn write_prefix(&self, gpu: &mut Backend, data: &[u8]) -> Result<()> {
+        if !data.is_empty() {
+            gpu.write_buffer(&self.0, 0, data)?;
+        }
+        Ok(())
+    }
+}
+
+struct MqaState {
+    k_cache: KvStorage,
+    v_cache: KvStorage,
+    idx_k_cache: KvStorage,
+}
+
+struct GdpState {
+    state: Buffer,        // [h_share, 128, 64] F32
+    conv_history: Buffer, // [3, channels_share] F32
+}
+
+struct LayerWeights {
+    hc_attn_read: Buffer,
+    hc_attn_write: Buffer,
+    hc_attn_mix: Buffer,
+    attn_norm: Buffer,
+    // Attention/GDP projections
+    attn_q: Dense,
+    attn_k: Dense,
+    attn_v: Dense,
+    attn_output: Dense,
+    // GDP-only
+    attn_gate: Option<Dense>,
+    ssm_conv1d: Option<Buffer>,
+    ssm_alpha: Option<Dense>,
+    ssm_beta: Option<Dense>,
+    ssm_a: Option<Buffer>,
+    ssm_dt_bias: Option<Buffer>,
+    ssm_norm: Option<Buffer>,
+    // MQA-only (Lightning Indexer)
+    idx_q_norm: Option<Buffer>,
+    idx_q_norm_b: Option<Buffer>,
+    idx_k_norm: Option<Buffer>,
+    idx_k_norm_b: Option<Buffer>,
+    idx_attn_q_b: Option<Dense>,
+    idx_attn_k: Option<Dense>,
+    idx_proj: Option<Dense>,
+    // FFN (None for FFN-less layers)
+    hc_ffn_read: Option<Buffer>,
+    hc_ffn_write: Option<Buffer>,
+    hc_ffn_mix: Option<Buffer>,
+    ffn_norm: Option<Buffer>,
+    // Dense FFN-only
+    ffn_up: Option<Dense>,
+    ffn_down: Option<Dense>,
+    // Shortcut Latent MoE-only
+    hc_moe_read: Option<Buffer>,
+    ffn_pre_exp_norm: Option<Buffer>,
+    ffn_gate_inp: Option<Dense>,
+    exp_probs_b: Option<Buffer>,
+    ffn_latent_down: Option<Dense>,
+    ffn_routed_norm: Option<Buffer>,
+    ffn_latent_up: Option<Dense>,
+    ffn_up_shexp: Option<Dense>,
+    ffn_down_shexp: Option<Dense>,
+    // Expert format metadata & optional resident device table
+    expert_kinds: [u32; 2],
+    expert_offsets: [u64; 2],
+    expert_slot_bytes: u64,
+    resident_table: Option<Buffer>,
+}
+
+struct Work {
+    streams: Buffer,      // [batch, 3, width]
+    embed_in: Buffer,     // [batch, width]
+    attn_in: Buffer,      // [batch, width]
+    shortcut: Buffer,     // [batch, width]
+    ffn_in: Buffer,       // [batch, width]
+    sub_out: Buffer,      // [batch, width]
+    sub_part: Buffer,     // [batch, width]
+    // GDP buffers
+    gdp_qkv: Buffer,      // [batch, channels_share]
+    gdp_gate: Buffer,     // [batch, h_share * 64]
+    gdp_alpha: Buffer,    // [batch, h_share]
+    gdp_beta: Buffer,     // [batch, 3 * h_share]
+    gdp_out: Buffer,      // [batch, h_share * 64]
+    gdp_scratch: Buffer,  // dynamic chunk prefill scratch
+    // MQA buffers
+    mqa_q: Buffer,        // [batch, q_share * 256]
+    mqa_k: Buffer,        // [batch, 256]
+    mqa_v: Buffer,        // [batch, 256]
+    mqa_out: Buffer,      // [batch, q_share * 256]
+    mqa_scratch: Buffer,  // split-K scratch for decode
+    idx_k: Buffer,        // [batch, 128]
+    idx_q_in: Buffer,     // [batch, width]
+    idx_q: Buffer,        // [batch, 4 * 128]
+    idx_w: Buffer,        // [batch, 4]
+    idx_scores: Buffer,   // [batch, context] (allocated lazily or capped to idx_batch * context)
+    idx_selected: Buffer, // [batch, 2048]
+    idx_dummy: Buffer,    // 64 bytes dummy for rope=0
+    positions: Buffer,    // [batch] i32
+    visible: Buffer,      // [batch] i32
+    // Dense FFN / Shared Expert intermediate
+    ffn_hidden: Buffer,   // [batch, max(dense_ff_share, expert_ff_share)]
+    shared_out: Buffer,   // [batch, width]
+    // MoE buffers
+    router_logits: Buffer,  // [batch, experts]
+    route_ids: Buffer,      // [batch, top_k] i32
+    route_weights: Buffer,  // [batch, top_k] f32
+    latent: Buffer,         // [batch, 768]
+    routed_part: Buffer,    // [batch, 768]
+    routed_sum: Buffer,     // [batch, 768]
+    routed_normed: Buffer,  // [batch, 768]
+    routed_up: Buffer,      // [batch, width]
+    moe_product: Buffer,    // [moe_routes_cap, expert_ff_share]
+    moe_tables: Buffer,     // metadata buffer for grouped MoE
+    moe_gtok: Buffer,       // [moe_routes_cap] i32
+    moe_gw: Buffer,         // [moe_routes_cap] f32
+    // Head
+    head_in: Buffer,      // [width]
+    logits: Buffer,       // [vocab_share]
+    scratch: Buffer,      // GEMM scratch
+}
+
+struct Shard {
+    gpu: Backend,
+    h_share: usize,
+    q_share: usize,
+    channels_share: usize,
+    expert_ff_share: usize,
+    vocab_first: usize,
+    vocab_rows: usize,
+    layers: BTreeMap<usize, LayerWeights>,
+    hc_head_read: Option<Buffer>,
+    output_norm: Option<Buffer>,
+    output: Option<Dense>,
+    gdp: BTreeMap<usize, GdpState>,
+    mqa: BTreeMap<usize, MqaState>,
+    experts: Option<DeviceExperts>,
+    resident_experts: bool,
+    /// Max rows scored simultaneously by Lightning Indexer (keeps `idx_scores` bounded).
+    idx_score_rows: usize,
+    work: Work,
+}
+
+/// Whole-sequence state snapshot of one NemoChonk [`Engine`].
+#[derive(Default, Clone)]
+pub struct Snapshot {
+    position: usize,
+    history: Vec<u32>,
+    /// Per GDP layer (in ascending layer order), per TP shard: (state_bytes, conv_history_bytes).
+    gdp: Vec<Vec<(Vec<u8>, Vec<u8>)>>,
+    /// Per MQA layer (in ascending layer order): (k_bytes, v_bytes, idx_k_bytes) from shard 0 (replicated across shards).
+    mqa: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+}
+
+impl Snapshot {
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    pub fn history(&self) -> &[u32] {
+        &self.history
+    }
+
+    pub fn bytes(&self) -> u64 {
+        let gdp: u64 = self
+            .gdp
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|(a, b)| (a.len() + b.len()) as u64)
+            .sum();
+        let mqa: u64 = self
+            .mqa
+            .iter()
+            .map(|(k, v, ik)| (k.len() + v.len() + ik.len()) as u64)
+            .sum();
+        gdp + mqa + (self.history.len() * 4) as u64
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(self.bytes() as usize + 1024);
+        out.extend_from_slice(b"NEMO1\0\0\0");
+        out.extend_from_slice(&(self.position as u64).to_le_bytes());
+        out.extend_from_slice(&(self.history.len() as u64).to_le_bytes());
+        for &tok in &self.history {
+            out.extend_from_slice(&tok.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.gdp.len() as u64).to_le_bytes());
+        for shards in &self.gdp {
+            out.extend_from_slice(&(shards.len() as u64).to_le_bytes());
+            for (st, cv) in shards {
+                out.extend_from_slice(&(st.len() as u64).to_le_bytes());
+                out.extend_from_slice(st);
+                out.extend_from_slice(&(cv.len() as u64).to_le_bytes());
+                out.extend_from_slice(cv);
+            }
+        }
+        out.extend_from_slice(&(self.mqa.len() as u64).to_le_bytes());
+        for (k, v, ik) in &self.mqa {
+            out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            out.extend_from_slice(k);
+            out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            out.extend_from_slice(v);
+            out.extend_from_slice(&(ik.len() as u64).to_le_bytes());
+            out.extend_from_slice(ik);
+        }
+        Ok(out)
+    }
+
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        let mut at = 0usize;
+        let take = |at: &mut usize, n: usize| -> Result<&[u8]> {
+            let end = at.checked_add(n).ok_or("nemochonk snapshot truncated")?;
+            let slice = data.get(*at..end).ok_or("nemochonk snapshot truncated")?;
+            *at = end;
+            Ok(slice)
+        };
+        let take_u64 = |at: &mut usize| -> Result<u64> {
+            Ok(u64::from_le_bytes(take(at, 8)?.try_into().unwrap()))
+        };
+        if take(&mut at, 8)? != b"NEMO1\0\0\0" {
+            return Err("invalid nemochonk snapshot header".into());
+        }
+        let position = take_u64(&mut at)? as usize;
+        let hlen = take_u64(&mut at)? as usize;
+        let mut history = Vec::with_capacity(hlen);
+        for _ in 0..hlen {
+            history.push(u32::from_le_bytes(take(&mut at, 4)?.try_into().unwrap()));
+        }
+        let gdp_layers = take_u64(&mut at)? as usize;
+        let mut gdp = Vec::with_capacity(gdp_layers);
+        for _ in 0..gdp_layers {
+            let n_shards = take_u64(&mut at)? as usize;
+            let mut shards = Vec::with_capacity(n_shards);
+            for _ in 0..n_shards {
+                let st_len = take_u64(&mut at)? as usize;
+                let st = take(&mut at, st_len)?.to_vec();
+                let cv_len = take_u64(&mut at)? as usize;
+                let cv = take(&mut at, cv_len)?.to_vec();
+                shards.push((st, cv));
+            }
+            gdp.push(shards);
+        }
+        let mqa_layers = take_u64(&mut at)? as usize;
+        let mut mqa = Vec::with_capacity(mqa_layers);
+        for _ in 0..mqa_layers {
+            let kl = take_u64(&mut at)? as usize;
+            let k = take(&mut at, kl)?.to_vec();
+            let vl = take_u64(&mut at)? as usize;
+            let v = take(&mut at, vl)?.to_vec();
+            let ikl = take_u64(&mut at)? as usize;
+            let ik = take(&mut at, ikl)?.to_vec();
+            mqa.push((k, v, ik));
+        }
+        if at != data.len() {
+            return Err("nemochonk snapshot has trailing bytes".into());
+        }
+        Ok(Snapshot { position, history, gdp, mqa })
+    }
+}
+
+pub struct Engine<'a, T: Tensors> {
+    hp: Hparams,
+    settings: Settings,
+    tensors: &'a T,
+    shards: Vec<Shard>,
+    linked: bool,
+    graph_dense_warm: bool,
+    graph_sparse_warm: bool,
+    graph_sparse_bucket: Option<usize>,
+    position: usize,
+    history: Vec<u32>,
+}
+
+/// All-reduce `n * cols` floats across TP shards. Uses zero-host-event P2P `link_sum` on decode
+/// (required for HIP/CUDA graph capture) and falls back to `ops::sum_devices` on prefill or unlinked GPUs.
+fn sum_shards(
+    shards: &mut [Shard],
+    linked: bool,
+    link_cap: usize,
+    n: usize,
+    cols: usize,
+    bufs: impl Fn(&Shard) -> (P, M),
+) -> Result<()> {
+    let count = (n * cols) as u64;
+    if linked && n <= DECODE_ROWS && count <= link_cap as u64 {
+        for shard in shards.iter_mut() {
+            let (part, out) = bufs(shard);
+            shard.gpu.link_sum(part, count, out, false)?;
+        }
+        Ok(())
+    } else {
+        let devs: Vec<&Backend> = shards.iter().map(|s| &s.gpu).collect();
+        let parts: Vec<P> = shards.iter().map(|s| bufs(s).0).collect();
+        let outs: Vec<M> = shards.iter().map(|s| bufs(s).1).collect();
+        ops::sum_devices(&devs, &outs, &parts, count)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn linear_opt(
+    gpu: &mut Backend,
+    w: &Dense,
+    input: P,
+    input_stride: u64,
+    steps: u64,
+    output: M,
+    output_stride: u64,
+    scratch: &Buffer,
+    half: bool,
+) -> Result<()> {
+    if steps >= 32 && half {
+        gpu.linear_gemm(&w.buffer, w.kind, w.rows, w.cols, 0, input, input_stride, steps, output, output_stride, scratch, true)
+    } else {
+        gpu.linear(&w.buffer, w.kind, w.rows, w.cols, 0, input, input_stride, steps, output, output_stride, scratch)
+    }
+}
+
+fn as_linear(w: &Dense, input: P, output: M) -> Linear {
+    Linear {
+        weights: w.buffer,
+        kind: w.kind,
+        rows: w.rows,
+        cols: w.cols,
+        first_row: 0,
+        input,
+        output,
+    }
+}
+
+fn row_bytes(kind: u32, cols: usize) -> Result<usize> {
+    formats::matrix_bytes(kind, 1, cols)
+        .ok_or_else(|| format!("unsupported GGUF format {kind} for width {cols}"))
+}
+
+fn upload_f32_tensor(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str) -> Result<Buffer> {
+    if tensor.kind == 0 {
+        return gpu.upload_bytes(tensor.data);
+    }
+    let mut vals = Vec::new();
+    formats::decode_into(tensor.kind, tensor.data, &mut vals)
+        .map_err(|e| format!("{name}: {e}"))?;
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(vals.as_ptr().cast(), vals.len() * 4) };
+    gpu.upload_bytes(bytes)
+}
+
+fn upload_f32_slice(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str, first: usize, count: usize) -> Result<Buffer> {
+    let mut vals = Vec::new();
+    if tensor.kind == 0 {
+        let start = first * 4;
+        let end = (first + count) * 4;
+        let slice = tensor.data.get(start..end).ok_or_else(|| format!("{name} slice out of range"))?;
+        return gpu.upload_bytes(slice);
+    }
+    formats::decode_into(tensor.kind, tensor.data, &mut vals)
+        .map_err(|e| format!("{name}: {e}"))?;
+    let slice = vals.get(first..first + count).ok_or_else(|| format!("{name} slice out of range"))?;
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast(), slice.len() * 4) };
+    gpu.upload_bytes(bytes)
+}
+
+fn dims_2d(tensor: &Tensor<'_>, name: &str) -> Result<(usize, usize)> {
+    match tensor.dims[..] {
+        [cols, rows] | [cols, rows, 1, 1] => Ok((cols, rows)),
+        _ => Err(format!("{name}: expected 2D matrix, got {:?}", tensor.dims)),
+    }
+}
+
+fn upload_dense_whole(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str) -> Result<Dense> {
+    let (cols, rows) = dims_2d(tensor, name)?;
+    let buffer = gpu.upload_bytes(tensor.data)?;
+    Ok(Dense { buffer, kind: tensor.kind, rows: rows as u64, cols: cols as u64 })
+}
+
+fn upload_dense_rows(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str, row_first: usize, row_count: usize) -> Result<Dense> {
+    let (cols, total_rows) = dims_2d(tensor, name)?;
+    if row_first + row_count > total_rows {
+        return Err(format!("{name}: row slice {row_first}..+{} exceeds {total_rows}", row_count));
+    }
+    let rb = row_bytes(tensor.kind, cols)?;
+    let start = row_first * rb;
+    let end = (row_first + row_count) * rb;
+    let buffer = gpu.upload_bytes(&tensor.data[start..end])?;
+    Ok(Dense { buffer, kind: tensor.kind, rows: row_count as u64, cols: cols as u64 })
+}
+
+fn upload_dense_cols(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str, col_first: usize, col_count: usize) -> Result<Dense> {
+    let (total_cols, rows) = dims_2d(tensor, name)?;
+    if col_first + col_count > total_cols {
+        return Err(format!("{name}: col slice {col_first}..+{} exceeds {total_cols}", col_count));
+    }
+    if col_first == 0 && col_count == total_cols {
+        return upload_dense_whole(gpu, tensor, name);
+    }
+    let full_rb = row_bytes(tensor.kind, total_cols)?;
+    let skip = row_bytes(tensor.kind, col_first)?;
+    let take = row_bytes(tensor.kind, col_count)?;
+    let mut packed = Vec::with_capacity(rows * take);
+    for r in 0..rows {
+        let base = r * full_rb + skip;
+        packed.extend_from_slice(&tensor.data[base..base + take]);
+    }
+    let buffer = gpu.upload_bytes(&packed)?;
+    Ok(Dense { buffer, kind: tensor.kind, rows: rows as u64, cols: col_count as u64 })
+}
+
+/// Gather rows for `r` substeps of heads `h_first..h_first+h_share` from a `[cols, width_per_head * total_h * r]` matrix.
+fn upload_gdp_r_rows(
+    gpu: &mut Backend,
+    tensor: &Tensor<'_>,
+    name: &str,
+    total_h: usize,
+    h_first: usize,
+    h_share: usize,
+    w_per_h: usize,
+    r: usize,
+) -> Result<Dense> {
+    let (cols, total_rows) = dims_2d(tensor, name)?;
+    if total_rows != total_h * w_per_h * r {
+        return Err(format!("{name}: expected {} rows, got {total_rows}", total_h * w_per_h * r));
+    }
+    if h_first == 0 && h_share == total_h {
+        return upload_dense_whole(gpu, tensor, name);
+    }
+    let rb = row_bytes(tensor.kind, cols)?;
+    let mut packed = Vec::with_capacity(r * h_share * w_per_h * rb);
+    for sub in 0..r {
+        let r0 = (sub * total_h + h_first) * w_per_h;
+        let r1 = r0 + h_share * w_per_h;
+        packed.extend_from_slice(&tensor.data[r0 * rb..r1 * rb]);
+    }
+    let buffer = gpu.upload_bytes(&packed)?;
+    Ok(Dense { buffer, kind: tensor.kind, rows: (r * h_share * w_per_h) as u64, cols: cols as u64 })
+}
+
+/// Gather conv1d taps `[4, channels]` for TP heads `h_first..h_first+h_share`.
+fn upload_gdp_conv1d(
+    gpu: &mut Backend,
+    tensor: &Tensor<'_>,
+    name: &str,
+    total_h: usize,
+    h_first: usize,
+    h_share: usize,
+    d: usize,
+    v: usize,
+    r: usize,
+) -> Result<Buffer> {
+    let mut vals = Vec::new();
+    if tensor.kind == 0 {
+        vals.resize(tensor.data.len() / 4, 0.0f32);
+        unsafe {
+            std::ptr::copy_nonoverlapping(tensor.data.as_ptr(), vals.as_mut_ptr().cast::<u8>(), tensor.data.len());
+        }
+    } else {
+        formats::decode_into(tensor.kind, tensor.data, &mut vals)
+            .map_err(|e| format!("{name}: {e}"))?;
+    }
+    if h_first == 0 && h_share == total_h {
+        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(vals.as_ptr().cast(), vals.len() * 4) };
+        return gpu.upload_bytes(bytes);
+    }
+    let channels_share = h_share * (d + r * (d + v));
+    let mut packed = Vec::with_capacity(channels_share * 4);
+    let mut push_range = |ch0: usize, count: usize| {
+        packed.extend_from_slice(&vals[ch0 * 4..(ch0 + count) * 4]);
+    };
+    // q
+    push_range(h_first * d, h_share * d);
+    // k (r substeps)
+    let k_base = total_h * d;
+    for sub in 0..r {
+        push_range(k_base + (sub * total_h + h_first) * d, h_share * d);
+    }
+    // v (r substeps)
+    let v_base = total_h * d * (1 + r);
+    for sub in 0..r {
+        push_range(v_base + (sub * total_h + h_first) * v, h_share * v);
+    }
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(packed.as_ptr().cast(), packed.len() * 4) };
+    gpu.upload_bytes(bytes)
+}
+
+fn layer_index(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("blk.")?;
+    let dot = rest.find('.')?;
+    rest[..dot].parse().ok()
+}
+
+fn is_tp_divided_tensor(hp: &Hparams, name: &str) -> bool {
+    if name == "output.weight" {
+        return true;
+    }
+    let Some(l) = layer_index(name) else {
+        return false;
+    };
+    let Some(plan) = hp.layers.get(l) else {
+        return false;
+    };
+    let suffix = name.split_once('.').and_then(|(_, r)| r.split_once('.')).map(|(_, s)| s).unwrap_or("");
+    match suffix {
+        "attn_q.weight" | "attn_output.weight" | "attn_gate.weight"
+        | "ssm_conv1d.weight" | "ssm_alpha.weight" | "ssm_beta.weight"
+        | "ssm_a.weight" | "ssm_dt.bias" | "ssm_norm.weight"
+        | "ffn_up.weight" | "ffn_down.weight"
+        | "ffn_up_shexp.weight" | "ffn_down_shexp.weight" => true,
+        "attn_k.weight" | "attn_v.weight" => plan.attention == AttentionKind::Gdp,
+        _ => false,
+    }
+}
+
+/// Exact fixed non-expert VRAM bytes per TP shard (dense weights + head + GDP states + work buffers + optional KV).
+pub fn fixed_vram_bytes(
+    hp: &Hparams,
+    files: &crate::pinned::Pinned,
+    settings: &Settings,
+    parts: usize,
+    kv_in_vram: bool,
+) -> u64 {
+    let p = parts.max(1) as u64;
+    let w = hp.width as u64;
+    let b = settings.batch as u64;
+    let h_share = (hp.ssm_groups / parts.max(1)) as u64;
+    let q_share = (hp.heads / parts.max(1)) as u64;
+    let ch_share = h_share * (hp.ssm_state_size + hp.ssm_householder * (hp.ssm_state_size + hp.ssm_value_dim)) as u64;
+
+    let mut gdp_count = 0u64;
+    let mut mqa_count = 0u64;
+    for l in settings.layers.clone() {
+        match hp.layers[l].attention {
+            AttentionKind::Gdp => gdp_count += 1,
+            AttentionKind::Mqa => mqa_count += 1,
+        }
+    }
+
+    let has_head = settings.layers.end == hp.layers.len();
+    let mut weights_bytes = 0u64;
+    for (name, bytes) in files.tensor_bytes() {
+        if name == "token_embd.weight" || name.ends_with("_exps.weight") {
+            continue;
+        }
+        let in_range = match layer_index(name) {
+            Some(l) => settings.layers.contains(&l),
+            None => has_head && (name == "hc_head_read.weight" || name == "output_norm.weight" || name == "output.weight"),
+        };
+        if !in_range {
+            continue;
+        }
+        let shard_bytes = if is_tp_divided_tensor(hp, name) {
+            bytes.div_ceil(p)
+        } else {
+            bytes
+        };
+        // Small non-F32 1D norms/biases expand to F32 on upload (at most 2x).
+        weights_bytes += shard_bytes;
+    }
+
+    let gdp_states = gdp_count * (h_share * 128 * 64 * 4 + 3 * ch_share * 4);
+    // Indexer keys stay in VRAM (only 256 MiB/layer even at 1M ctx) so `index_select` validates
+    // inside device allocations and scans at full VRAM bandwidth; K/V spills to mapped host memory.
+    let kv_bytes = if kv_in_vram {
+        mqa_count * settings.context as u64 * (2 * hp.head_dim as u64 + hp.index_dim as u64) * 2
+    } else {
+        mqa_count * settings.context as u64 * hp.index_dim as u64 * 2
+    };
+    let idx_rows = idx_score_rows_for(settings.context, settings.batch) as u64;
+    let work = b * (3 * w + 6 * w + ch_share + h_share * 128 + q_share * 512 + 4096 / p + 768 * 4 + hp.experts as u64) * 4
+        + b * hp.experts_used as u64 * (4096 / p) * 4
+        + idx_rows * settings.context as u64 * 4
+        + Backend::nemo_gdp_scratch_bytes(h_share, b)
+        + settings.scratch_bytes
+        + (96 << 20); // alignment, F32 norm expansion, and small buffers margin
+    weights_bytes + gdp_states + kv_bytes + work
+}
+
+/// Number of rows scored simultaneously by the Lightning Indexer (caps `idx_scores` to <= 64 MiB).
+fn idx_score_rows_for(context: usize, batch: usize) -> usize {
+    let max_floats = 16 * 1024 * 1024; // 64 MiB
+    (max_floats / context.max(1)).clamp(1, batch.max(1))
+}
+
+/// Total snapshot bytes at `position` tokens for this engine's layer range.
+pub fn snapshot_bytes_at(hp: &Hparams, layers: std::ops::Range<usize>, position: usize) -> u64 {
+    let mut gdp_layers = 0u64;
+    let mut mqa_layers = 0u64;
+    for l in layers {
+        match hp.layers[l].attention {
+            AttentionKind::Gdp => gdp_layers += 1,
+            AttentionKind::Mqa => mqa_layers += 1,
+        }
+    }
+    let gdp = gdp_layers * ((hp.ssm_groups * hp.ssm_state_size * hp.ssm_value_dim) as u64 * 4
+        + (3 * hp.gdp_channels()) as u64 * 4);
+    let mqa = mqa_layers * position as u64 * (2 * hp.head_dim + hp.index_dim) as u64 * 2;
+    gdp + mqa + position as u64 * 4
+}
+
+/// Build the 2-role `Layout` (`up_exps`, `down_exps`) for TP shard `part` of `parts`.
+pub fn expert_layout<T: Tensors>(
+    hp: &Hparams,
+    tensors: &T,
+    layers: std::ops::Range<usize>,
+    part: usize,
+    parts: usize,
+    resident: bool,
+) -> Result<(Layout, BTreeMap<usize, ([u32; 2], [u64; 2], u64)>)> {
+    let files = tensors.files()?;
+    let mut layer_roles: Vec<Option<Vec<Role>>> = vec![None; hp.layers.len()];
+    let mut down_cols: Vec<(usize, Columns)> = Vec::new();
+    let mut meta = BTreeMap::new();
+
+    for l in layers {
+        let FfnKind::Moe { expert_ff } = hp.layers[l].ffn else { continue };
+        let ff_share = expert_ff / parts;
+        let up_name = format!("blk.{l}.ffn_up_exps.weight");
+        let dn_name = format!("blk.{l}.ffn_down_exps.weight");
+        let up_t = tensors.tensor(&up_name)?;
+        let dn_t = tensors.tensor(&dn_name)?;
+        let (up_file, up_base) = tensors.location(&up_name).ok_or_else(|| format!("missing location for {up_name}"))?;
+        let (dn_file, dn_base) = tensors.location(&dn_name).ok_or_else(|| format!("missing location for {dn_name}"))?;
+
+        let up_rb = row_bytes(up_t.kind, hp.latent_size)?;
+        let up_stride = (expert_ff * up_rb) as u64;
+        let up_bytes = (ff_share * up_rb) as u64;
+        let up_role = Role {
+            file: up_file,
+            base: up_base + (part * ff_share * up_rb) as u64,
+            stride: up_stride,
+            bytes: up_bytes,
+        };
+
+        let dn_full_rb = row_bytes(dn_t.kind, expert_ff)?;
+        let dn_stride = (hp.latent_size * dn_full_rb) as u64;
+        let dn_role = Role {
+            file: dn_file,
+            base: dn_base,
+            stride: dn_stride,
+            bytes: dn_stride,
+        };
+        let dn_kept_bytes = if parts > 1 {
+            if !resident {
+                return Err("multi-GPU NemoChonk TP streaming requires full-VRAM resident experts; use --split-mode layer for streaming across GPUs".into());
+            }
+            let skip = row_bytes(dn_t.kind, part * ff_share)? as u64;
+            let take = row_bytes(dn_t.kind, ff_share)? as u64;
+            down_cols.push((l, Columns { row_bytes: dn_full_rb as u64, skip, take }));
+            hp.latent_size as u64 * take
+        } else {
+            dn_stride
+        };
+
+        layer_roles[l] = Some(vec![up_role, dn_role]);
+        meta.insert(l, ([up_t.kind, dn_t.kind], [0, up_bytes], up_bytes + dn_kept_bytes));
+    }
+
+    let mut layout = Layout::new(&files, layer_roles, tensors.verifier())?.with_experts(hp.experts);
+    for (l, cols) in down_cols {
+        layout.keep_columns(l, 1, cols)?;
+    }
+    Ok((layout, meta))
+}
+
+impl<'a, T: Tensors> Engine<'a, T> {
+    pub fn new(
+        hp: Hparams,
+        tensors: &'a T,
+        devices: &[(usize, u64)],
+        settings: Settings,
+        reader: Arc<Reader>,
+        progress: &(dyn Fn(&str, u64, u64) + Sync),
+    ) -> Result<Self> {
+        let parts = devices.len();
+        if parts == 0 {
+            return Err("NemoChonk engine requires at least one GPU".into());
+        }
+        if hp.ssm_groups % parts != 0 || hp.heads % parts != 0 {
+            return Err(format!("NemoChonk cannot tensor-split across {parts} GPUs"));
+        }
+        for l in settings.layers.clone() {
+            match hp.layers[l].ffn {
+                FfnKind::Dense { ff } if ff % parts != 0 || (ff / parts) % 32 != 0 => {
+                    return Err(format!("NemoChonk dense ff={ff} is not divisible into 32-aligned shares for {parts} GPUs"));
+                }
+                FfnKind::Moe { expert_ff } if expert_ff % parts != 0 || (expert_ff / parts) % 32 != 0 => {
+                    return Err(format!("NemoChonk expert_ff={expert_ff} is not divisible into 32-aligned shares for {parts} GPUs"));
+                }
+                _ => {}
+            }
+        }
+        if parts > 1 && !settings.resident_experts {
+            return Err("NemoChonk multi-GPU tensor parallel requires full-VRAM resident experts".into());
+        }
+
+        let has_moe = settings.layers.clone().any(|l| matches!(hp.layers[l].ffn, FfnKind::Moe { .. }));
+        let has_head = settings.layers.end == hp.layers.len();
+        let mut shards = Vec::with_capacity(parts);
+
+        let total_layers = settings.layers.len() as u64;
+        for (part, &(ordinal, budget)) in devices.iter().enumerate() {
+            let mut gpu = Backend::new(ordinal, budget)?;
+            gpu.decode_options(true, settings.half_gemm)?;
+
+            let h_share = hp.ssm_groups / parts;
+            let q_share = hp.heads / parts;
+            let channels_share = h_share * (hp.ssm_state_size + hp.ssm_householder * (hp.ssm_state_size + hp.ssm_value_dim));
+            let expert_ff_share = hp.layers.iter().find_map(|l| match l.ffn {
+                FfnKind::Moe { expert_ff } => Some(expert_ff / parts),
+                _ => None,
+            }).unwrap_or(4096 / parts);
+            let max_ff_share = hp.layers.iter().filter_map(|l| match l.ffn {
+                FfnKind::Dense { ff } => Some(ff / parts),
+                FfnKind::Moe { expert_ff } => Some(expert_ff / parts),
+                FfnKind::None => None,
+            }).max().unwrap_or(4096 / parts);
+
+            let vocab_base = hp.vocabulary / parts;
+            let vocab_rem = hp.vocabulary % parts;
+            let vocab_first = part * vocab_base + part.min(vocab_rem);
+            let vocab_rows = vocab_base + usize::from(part < vocab_rem);
+
+            let (exp_layout, exp_meta) = if has_moe {
+                let (layout, meta) = expert_layout(&hp, tensors, settings.layers.clone(), part, parts, settings.resident_experts)?;
+                (Some(Arc::new(layout)), meta)
+            } else {
+                (None, BTreeMap::new())
+            };
+
+            let mut layers_map = BTreeMap::new();
+            let mut gdp_map = BTreeMap::new();
+            let mut mqa_map = BTreeMap::new();
+
+            for (idx, l) in settings.layers.clone().enumerate() {
+                if part == 0 {
+                    progress("weights", idx as u64, total_layers);
+                }
+                let pfx = |s: &str| format!("blk.{l}.{s}");
+                let load_f32 = |gpu: &mut Backend, s: &str| -> Result<Buffer> {
+                    let n = pfx(s);
+                    upload_f32_tensor(gpu, &tensors.tensor(&n)?, &n)
+                };
+                let hc_attn_read = load_f32(&mut gpu, "hc_attn_read.weight")?;
+                let hc_attn_write = load_f32(&mut gpu, "hc_attn_write.weight")?;
+                let hc_attn_mix = load_f32(&mut gpu, "hc_attn_mix.weight")?;
+                let attn_norm = load_f32(&mut gpu, "attn_norm.weight")?;
+
+                let (attn_q, attn_k, attn_v, attn_output,
+                     attn_gate, ssm_conv1d, ssm_alpha, ssm_beta, ssm_a, ssm_dt_bias, ssm_norm,
+                     idx_q_norm, idx_q_norm_b, idx_k_norm, idx_k_norm_b, idx_attn_q_b, idx_attn_k, idx_proj) =
+                match hp.layers[l].attention {
+                    AttentionKind::Gdp => {
+                        let h_first = part * h_share;
+                        let q = upload_dense_rows(&mut gpu, &tensors.tensor(&pfx("attn_q.weight"))?, &pfx("attn_q.weight"),
+                            h_first * hp.ssm_state_size, h_share * hp.ssm_state_size)?;
+                        let k = upload_gdp_r_rows(&mut gpu, &tensors.tensor(&pfx("attn_k.weight"))?, &pfx("attn_k.weight"),
+                            hp.ssm_groups, h_first, h_share, hp.ssm_state_size, hp.ssm_householder)?;
+                        let v = upload_gdp_r_rows(&mut gpu, &tensors.tensor(&pfx("attn_v.weight"))?, &pfx("attn_v.weight"),
+                            hp.ssm_groups, h_first, h_share, hp.ssm_value_dim, hp.ssm_householder)?;
+                        let gate = upload_dense_rows(&mut gpu, &tensors.tensor(&pfx("attn_gate.weight"))?, &pfx("attn_gate.weight"),
+                            h_first * hp.ssm_value_dim, h_share * hp.ssm_value_dim)?;
+                        let out = upload_dense_cols(&mut gpu, &tensors.tensor(&pfx("attn_output.weight"))?, &pfx("attn_output.weight"),
+                            h_first * hp.ssm_value_dim, h_share * hp.ssm_value_dim)?;
+                        let conv = upload_gdp_conv1d(&mut gpu, &tensors.tensor(&pfx("ssm_conv1d.weight"))?, &pfx("ssm_conv1d.weight"),
+                            hp.ssm_groups, h_first, h_share, hp.ssm_state_size, hp.ssm_value_dim, hp.ssm_householder)?;
+                        let alpha = upload_dense_rows(&mut gpu, &tensors.tensor(&pfx("ssm_alpha.weight"))?, &pfx("ssm_alpha.weight"),
+                            h_first, h_share)?;
+                        let beta = upload_gdp_r_rows(&mut gpu, &tensors.tensor(&pfx("ssm_beta.weight"))?, &pfx("ssm_beta.weight"),
+                            hp.ssm_groups, h_first, h_share, 1, hp.ssm_householder)?;
+                        let s_a = upload_f32_slice(&mut gpu, &tensors.tensor(&pfx("ssm_a.weight"))?, &pfx("ssm_a.weight"),
+                            h_first, h_share)?;
+                        let dt = upload_f32_slice(&mut gpu, &tensors.tensor(&pfx("ssm_dt.bias"))?, &pfx("ssm_dt.bias"),
+                            h_first, h_share)?;
+                        let sn = upload_f32_slice(&mut gpu, &tensors.tensor(&pfx("ssm_norm.weight"))?, &pfx("ssm_norm.weight"),
+                            h_first * hp.ssm_value_dim, h_share * hp.ssm_value_dim)?;
+
+                        let st_buf = gpu.buffer((h_share * hp.ssm_state_size * hp.ssm_value_dim * 4) as u64)?;
+                        let cv_buf = gpu.buffer((3 * channels_share * 4) as u64)?;
+                        gdp_map.insert(l, GdpState { state: st_buf, conv_history: cv_buf });
+                        (q, k, v, out, Some(gate), Some(conv), Some(alpha), Some(beta), Some(s_a), Some(dt), Some(sn),
+                         None, None, None, None, None, None, None)
+                    }
+                    AttentionKind::Mqa => {
+                        let q_first = part * q_share;
+                        let q = upload_dense_rows(&mut gpu, &tensors.tensor(&pfx("attn_q.weight"))?, &pfx("attn_q.weight"),
+                            q_first * hp.head_dim, q_share * hp.head_dim)?;
+                        let k = upload_dense_whole(&mut gpu, &tensors.tensor(&pfx("attn_k.weight"))?, &pfx("attn_k.weight"))?;
+                        let v = upload_dense_whole(&mut gpu, &tensors.tensor(&pfx("attn_v.weight"))?, &pfx("attn_v.weight"))?;
+                        let out = upload_dense_cols(&mut gpu, &tensors.tensor(&pfx("attn_output.weight"))?, &pfx("attn_output.weight"),
+                            q_first * hp.head_dim, q_share * hp.head_dim)?;
+
+                        let qn = load_f32(&mut gpu, "indexer.q_norm.weight")?;
+                        let qnb = load_f32(&mut gpu, "indexer.q_norm.bias")?;
+                        let kn = load_f32(&mut gpu, "indexer.k_norm.weight")?;
+                        let knb = load_f32(&mut gpu, "indexer.k_norm.bias")?;
+                        let iqb = upload_dense_whole(&mut gpu, &tensors.tensor(&pfx("indexer.attn_q_b.weight"))?, &pfx("indexer.attn_q_b.weight"))?;
+                        let ik = upload_dense_whole(&mut gpu, &tensors.tensor(&pfx("indexer.attn_k.weight"))?, &pfx("indexer.attn_k.weight"))?;
+                        let ip = upload_dense_whole(&mut gpu, &tensors.tensor(&pfx("indexer.proj.weight"))?, &pfx("indexer.proj.weight"))?;
+
+                        let kv_bytes = (settings.context * hp.head_dim * 2) as u64;
+                        let ik_bytes = (settings.context * hp.index_dim * 2) as u64;
+                        let k_cache = KvStorage::alloc(&mut gpu, ordinal, kv_bytes, settings.host_kv)?;
+                        let v_cache = KvStorage::alloc(&mut gpu, ordinal, kv_bytes, settings.host_kv)?;
+                        // Keep indexer keys in VRAM so `index_select` validates inside device
+                        // allocations and scans at full VRAM bandwidth even in host-KV mode.
+                        let idx_k_cache = KvStorage::alloc(&mut gpu, ordinal, ik_bytes, false)?;
+                        mqa_map.insert(l, MqaState { k_cache, v_cache, idx_k_cache });
+                        (q, k, v, out, None, None, None, None, None, None, None,
+                         Some(qn), Some(qnb), Some(kn), Some(knb), Some(iqb), Some(ik), Some(ip))
+                    }
+                };
+
+                let (hc_ffn_read, hc_ffn_write, hc_ffn_mix, ffn_norm,
+                     ffn_up, ffn_down,
+                     hc_moe_read, ffn_pre_exp_norm, ffn_gate_inp, exp_probs_b,
+                     ffn_latent_down, ffn_routed_norm, ffn_latent_up, ffn_up_shexp, ffn_down_shexp,
+                     expert_kinds, expert_offsets, expert_slot_bytes, resident_table) =
+                match hp.layers[l].ffn {
+                    FfnKind::None => (
+                        None, None, None, None, None, None,
+                        None, None, None, None, None, None, None, None, None,
+                        [0, 0], [0, 0], 0, None,
+                    ),
+                    FfnKind::Dense { ff } => {
+                        let ff_s = ff / parts;
+                        let up = upload_dense_rows(&mut gpu, &tensors.tensor(&pfx("ffn_up.weight"))?, &pfx("ffn_up.weight"), part * ff_s, ff_s)?;
+                        let dn = upload_dense_cols(&mut gpu, &tensors.tensor(&pfx("ffn_down.weight"))?, &pfx("ffn_down.weight"), part * ff_s, ff_s)?;
+                        (
+                            Some(load_f32(&mut gpu, "hc_ffn_read.weight")?),
+                            Some(load_f32(&mut gpu, "hc_ffn_write.weight")?),
+                            Some(load_f32(&mut gpu, "hc_ffn_mix.weight")?),
+                            Some(load_f32(&mut gpu, "ffn_norm.weight")?),
+                            Some(up),
+                            Some(dn),
+                            None, None, None, None, None, None, None, None, None,
+                            [0, 0], [0, 0], 0, None,
+                        )
+                    }
+                    FfnKind::Moe { expert_ff } => {
+                        let ff_s = expert_ff / parts;
+                        let up_sh = upload_dense_rows(&mut gpu, &tensors.tensor(&pfx("ffn_up_shexp.weight"))?, &pfx("ffn_up_shexp.weight"), part * ff_s, ff_s)?;
+                        let dn_sh = upload_dense_cols(&mut gpu, &tensors.tensor(&pfx("ffn_down_shexp.weight"))?, &pfx("ffn_down_shexp.weight"), part * ff_s, ff_s)?;
+                        let gate_inp = upload_dense_whole(&mut gpu, &tensors.tensor(&pfx("ffn_gate_inp.weight"))?, &pfx("ffn_gate_inp.weight"))?;
+                        let lat_dn = upload_dense_whole(&mut gpu, &tensors.tensor(&pfx("ffn_latent_down.weight"))?, &pfx("ffn_latent_down.weight"))?;
+                        let lat_up = upload_dense_whole(&mut gpu, &tensors.tensor(&pfx("ffn_latent_up.weight"))?, &pfx("ffn_latent_up.weight"))?;
+                        let (kinds, offsets, slot_bytes) = exp_meta[&l];
+                        let res_table = None;
+                        (
+                            Some(load_f32(&mut gpu, "hc_ffn_read.weight")?),
+                            Some(load_f32(&mut gpu, "hc_ffn_write.weight")?),
+                            Some(load_f32(&mut gpu, "hc_ffn_mix.weight")?),
+                            Some(load_f32(&mut gpu, "ffn_norm.weight")?),
+                            None,
+                            None,
+                            Some(load_f32(&mut gpu, "hc_moe_read.weight")?),
+                            Some(load_f32(&mut gpu, "ffn_pre_exp_norm.weight")?),
+                            Some(gate_inp),
+                            Some(load_f32(&mut gpu, "exp_probs_b.bias")?),
+                            Some(lat_dn),
+                            Some(load_f32(&mut gpu, "ffn_routed_norm.weight")?),
+                            Some(lat_up),
+                            Some(up_sh),
+                            Some(dn_sh),
+                            kinds,
+                            offsets,
+                            slot_bytes,
+                            res_table,
+                        )
+                    }
+                };
+
+                layers_map.insert(l, LayerWeights {
+                    hc_attn_read, hc_attn_write, hc_attn_mix, attn_norm,
+                    attn_q, attn_k, attn_v, attn_output,
+                    attn_gate, ssm_conv1d, ssm_alpha, ssm_beta, ssm_a, ssm_dt_bias, ssm_norm,
+                    idx_q_norm, idx_q_norm_b, idx_k_norm, idx_k_norm_b, idx_attn_q_b, idx_attn_k, idx_proj,
+                    hc_ffn_read, hc_ffn_write, hc_ffn_mix, ffn_norm,
+                    ffn_up, ffn_down,
+                    hc_moe_read, ffn_pre_exp_norm, ffn_gate_inp, exp_probs_b,
+                    ffn_latent_down, ffn_routed_norm, ffn_latent_up, ffn_up_shexp, ffn_down_shexp,
+                    expert_kinds, expert_offsets, expert_slot_bytes, resident_table,
+                });
+            }
+
+            let (hc_head_read, output_norm, output) = if has_head {
+                let hr = upload_f32_tensor(&mut gpu, &tensors.tensor("hc_head_read.weight")?, "hc_head_read.weight")?;
+                let on = upload_f32_tensor(&mut gpu, &tensors.tensor("output_norm.weight")?, "output_norm.weight")?;
+                let out = upload_dense_rows(&mut gpu, &tensors.tensor("output.weight")?, "output.weight", vocab_first, vocab_rows)?;
+                (Some(hr), Some(on), Some(out))
+            } else {
+                (None, None, None)
+            };
+
+            let b = settings.batch;
+            let w = hp.width;
+            let idx_score_rows = idx_score_rows_for(settings.context, b);
+            let moe_routes_cap = (b * hp.experts_used).max(DECODE_ROWS * hp.experts_used);
+            let floats = |gpu: &mut Backend, n: usize| gpu.buffer((n.max(1) * 4) as u64);
+            let work = Work {
+                streams: floats(&mut gpu, b * 3 * w)?,
+                embed_in: floats(&mut gpu, b * w)?,
+                attn_in: floats(&mut gpu, b * w)?,
+                shortcut: floats(&mut gpu, b * w)?,
+                ffn_in: floats(&mut gpu, b * w)?,
+                sub_out: floats(&mut gpu, b * w)?,
+                sub_part: floats(&mut gpu, b * w)?,
+                gdp_qkv: floats(&mut gpu, b * channels_share)?,
+                gdp_gate: floats(&mut gpu, b * h_share * hp.ssm_value_dim)?,
+                gdp_alpha: floats(&mut gpu, b * h_share)?,
+                gdp_beta: floats(&mut gpu, b * hp.ssm_householder * h_share)?,
+                gdp_out: floats(&mut gpu, b * h_share * hp.ssm_value_dim)?,
+                gdp_scratch: gpu.buffer(Backend::nemo_gdp_scratch_bytes(h_share as u64, b as u64).max(64))?,
+                mqa_q: floats(&mut gpu, b * q_share * hp.head_dim)?,
+                mqa_k: floats(&mut gpu, b * hp.head_dim)?,
+                mqa_v: floats(&mut gpu, b * hp.head_dim)?,
+                mqa_out: floats(&mut gpu, b * q_share * hp.head_dim)?,
+                mqa_scratch: floats(&mut gpu, DECODE_ROWS * q_share * 16 * (hp.head_dim + 2))?,
+                idx_k: floats(&mut gpu, b * hp.index_dim)?,
+                idx_q_in: floats(&mut gpu, b * w)?,
+                idx_q: floats(&mut gpu, b * hp.index_heads * hp.index_dim)?,
+                idx_w: floats(&mut gpu, b * hp.index_heads)?,
+                idx_scores: floats(&mut gpu, idx_score_rows * settings.context)?,
+                idx_selected: floats(&mut gpu, b * hp.index_top_k)?,
+                idx_dummy: gpu.buffer(64)?,
+                positions: floats(&mut gpu, b)?,
+                visible: floats(&mut gpu, b)?,
+                ffn_hidden: floats(&mut gpu, b * max_ff_share)?,
+                shared_out: floats(&mut gpu, b * w)?,
+                router_logits: floats(&mut gpu, b * hp.experts)?,
+                route_ids: floats(&mut gpu, b * hp.experts_used)?,
+                route_weights: floats(&mut gpu, b * hp.experts_used)?,
+                latent: floats(&mut gpu, b * hp.latent_size)?,
+                routed_part: floats(&mut gpu, b * hp.latent_size)?,
+                routed_sum: floats(&mut gpu, b * hp.latent_size)?,
+                routed_normed: floats(&mut gpu, b * hp.latent_size)?,
+                routed_up: floats(&mut gpu, b * w)?,
+                moe_product: floats(&mut gpu, moe_routes_cap * expert_ff_share)?,
+                moe_tables: gpu.buffer((hp.experts * 16).max(4096) as u64)?,
+                moe_gtok: floats(&mut gpu, moe_routes_cap)?,
+                moe_gw: floats(&mut gpu, moe_routes_cap)?,
+                head_in: floats(&mut gpu, w)?,
+                logits: floats(&mut gpu, vocab_rows.max(1))?,
+                scratch: gpu.buffer(settings.scratch_bytes)?,
+            };
+
+            // Allocate expert store AFTER all dense weights, states, head, and work buffers so
+            // streaming slots use the exact remaining VRAM headroom without risking mid-load OOM.
+            let mut experts_store = if let Some(layout) = exp_layout {
+                let store = if settings.resident_experts {
+                    DeviceExperts::resident(&mut gpu, layout, reader.clone(), hp.experts)?
+                } else {
+                    let (used, total_budget) = gpu.memory()?;
+                    let avail = total_budget.saturating_sub(used).saturating_sub(256 << 20);
+                    let max_fit = (avail / layout.slot_bytes().max(1)) as usize;
+                    let slots = if settings.expert_slots > 0 {
+                        settings.expert_slots.min(max_fit)
+                    } else {
+                        max_fit
+                    };
+                    if slots < 16 {
+                        return Err(format!(
+                            "NemoChonk needs at least {} MiB free VRAM for expert slots (got {} MiB after dense/KV/work)",
+                            (layout.slot_bytes() * 16) >> 20,
+                            avail >> 20
+                        ));
+                    }
+                    DeviceExperts::new(&mut gpu, layout, reader.clone(), slots, settings.host_expert_bytes)?
+                };
+                Some(store)
+            } else {
+                None
+            };
+
+            if settings.resident_experts {
+                if let Some(store) = experts_store.as_mut() {
+                    let all_ids: Vec<usize> = (0..hp.experts).collect();
+                    let moe_layers_list: Vec<usize> = settings
+                        .layers
+                        .clone()
+                        .filter(|&l| matches!(hp.layers[l].ffn, FfnKind::Moe { .. }))
+                        .collect();
+                    let total_moe = moe_layers_list.len() as u64;
+                    for (mi, l) in moe_layers_list.into_iter().enumerate() {
+                        if part == 0 {
+                            progress("experts", mi as u64, total_moe);
+                        }
+                        for chunk in all_ids.chunks(64) {
+                            let _ = store.acquire(&mut gpu, l, chunk)?;
+                            store.release(&mut gpu)?;
+                        }
+                        let (bases, sb) = store
+                            .resident_bases(l, &all_ids)
+                            .ok_or_else(|| format!("resident expert table missing experts in layer {l}"))?;
+                        let tbl = gpu.buffer((hp.experts * 8) as u64)?;
+                        gpu.expert_table(&tbl, &bases, sb)?;
+                        layers_map.get_mut(&l).unwrap().resident_table = Some(tbl);
+                    }
+                }
+            }
+
+            shards.push(Shard {
+                gpu,
+                h_share,
+                q_share,
+                channels_share,
+                expert_ff_share,
+                vocab_first,
+                vocab_rows,
+                layers: layers_map,
+                hc_head_read,
+                output_norm,
+                output,
+                gdp: gdp_map,
+                mqa: mqa_map,
+                experts: experts_store,
+                resident_experts: settings.resident_experts,
+                idx_score_rows,
+                work,
+            });
+        }
+        progress("weights", total_layers, total_layers);
+
+        // Link two TP shards for zero-host-event P2P all-reduce on decode (enables graph capture!).
+        let linked = if let [first, second] = &mut shards[..] {
+            Backend::link_sums(&mut first.gpu, &mut second.gpu, (DECODE_ROWS * hp.width) as u64).is_ok()
+        } else {
+            false
+        };
+
+        Ok(Engine {
+            hp,
+            settings,
+            tensors,
+            shards,
+            linked,
+            graph_dense_warm: false,
+            graph_sparse_warm: false,
+            graph_sparse_bucket: None,
+            position: 0,
+            history: Vec::new(),
+        })
+    }
+
+    pub fn hparams(&self) -> &Hparams {
+        &self.hp
+    }
+
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    pub fn batch_size(&self) -> usize {
+        self.settings.batch
+    }
+
+    pub fn gpus(&self) -> impl Iterator<Item = &Backend> {
+        self.shards.iter().map(|s| &s.gpu)
+    }
+
+    pub fn reset(&mut self) {
+        self.position = 0;
+        self.history.clear();
+        for shard in &mut self.shards {
+            for gdp in shard.gdp.values() {
+                let _ = shard.gpu.zero(&gdp.state);
+                let _ = shard.gpu.zero(&gdp.conv_history);
+            }
+            for mqa in shard.mqa.values() {
+                let _ = mqa.k_cache.zero(&mut shard.gpu);
+                let _ = mqa.v_cache.zero(&mut shard.gpu);
+                let _ = mqa.idx_k_cache.zero(&mut shard.gpu);
+            }
+        }
+    }
+
+    /// Run a forward pass over `tokens` (at most `settings.batch`), advancing the held sequence,
+    /// and returning the vocabulary logits after the last token (when this engine holds the head).
+    pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.pass(tokens, None)?
+            .ok_or_else(|| "this NemoChonk engine runs only a subrange of layers (no head)".into())
+    }
+
+    /// Run this engine's layers over `tokens` (or continue from `incoming_streams` `[n, 3, width]`
+    /// handed over from an earlier layer-split engine). Returns `Some(logits)` if this engine
+    /// owns the output head, else `None` (call `read_streams` to hand off to the next engine).
+    pub fn pass(&mut self, tokens: &[u32], incoming_streams: Option<&[f32]>) -> Result<Option<Vec<f32>>> {
+        let n = tokens.len();
+        if n == 0 || n > self.settings.batch {
+            return Err(format!("NemoChonk pass expects 1..={} tokens, got {n}", self.settings.batch));
+        }
+        if self.position + n > self.settings.context {
+            return Err(format!(
+                "NemoChonk sequence length {} exceeds context {}",
+                self.position + n,
+                self.settings.context
+            ));
+        }
+
+        let w = self.hp.width;
+        let pos0 = self.position;
+        let positions: Vec<i32> = (0..n).map(|i| (pos0 + i) as i32).collect();
+        let visible: Vec<i32> = (0..n).map(|i| (pos0 + i + 1) as i32).collect();
+
+        // Stage embeddings or incoming 3-stream tensor onto every TP shard.
+        if let Some(streams) = incoming_streams {
+            if streams.len() != n * 3 * w {
+                return Err("NemoChonk incoming streams size mismatch".into());
+            }
+            for shard in &mut self.shards {
+                shard.gpu.write_buffer(&shard.work.streams, 0, streams)?;
+                shard.gpu.write_buffer(&shard.work.positions, 0, &positions)?;
+                shard.gpu.write_buffer(&shard.work.visible, 0, &visible)?;
+            }
+        } else {
+            let embed = self.tensors.tensor("token_embd.weight")?;
+            let rb = row_bytes(embed.kind, w)?;
+            let mut decoded = vec![0.0f32; n * w];
+            for (i, &tok) in tokens.iter().enumerate() {
+                let start = tok as usize * rb;
+                let row_data = embed
+                    .data
+                    .get(start..start + rb)
+                    .ok_or_else(|| format!("token id {tok} out of vocabulary range"))?;
+                formats::decode_slice(embed.kind, row_data, &mut decoded[i * w..(i + 1) * w])?;
+            }
+            for shard in &mut self.shards {
+                shard.gpu.write_buffer(&shard.work.embed_in, 0, &decoded)?;
+                shard.gpu.write_buffer(&shard.work.positions, 0, &positions)?;
+                shard.gpu.write_buffer(&shard.work.visible, 0, &visible)?;
+            }
+        }
+
+        let can_graph = incoming_streams.is_none()
+            && n == 1
+            && self.shards[0].resident_experts
+            && self.shards[0].output.is_some()
+            && (self.shards.len() == 1 || self.linked);
+
+        if can_graph {
+            let n_kv = pos0 + 1;
+            let use_indexer = n_kv > self.hp.index_top_k;
+            let (key, idx_groups, warm, force_recapture) = if !use_indexer {
+                (1u64, n_kv, self.graph_dense_warm, false)
+            } else {
+                let bucket = n_kv.div_ceil(2048);
+                let groups = (bucket * 2048).min(self.settings.context);
+                let stale = self.graph_sparse_bucket != Some(bucket);
+                (2u64, groups, self.graph_sparse_warm, stale)
+            };
+
+            if !warm {
+                // First token in this mode runs uncaptured so lazy buffers (e.g. index_rows) allocate safely.
+                self.run_decode_body(pos0, idx_groups)?;
+                if use_indexer {
+                    self.graph_sparse_warm = true;
+                } else {
+                    self.graph_dense_warm = true;
+                }
+            } else {
+                let mut replayed = false;
+                if !force_recapture {
+                    let mut gpus: Vec<&mut Backend> = self.shards.iter_mut().map(|s| &mut s.gpu).collect();
+                    replayed = Backend::graph_run_all(&mut gpus, key)?;
+                }
+                if !replayed {
+                    for shard in &mut self.shards {
+                        shard.gpu.graph_begin()?;
+                    }
+                    let recorded = self.run_decode_body(pos0, idx_groups);
+                    let keep = recorded.is_ok();
+                    for shard in &mut self.shards {
+                        shard.gpu.graph_end(key, keep)?;
+                    }
+                    recorded?;
+                    if use_indexer {
+                        self.graph_sparse_bucket = Some(n_kv.div_ceil(2048));
+                    }
+                    let mut gpus: Vec<&mut Backend> = self.shards.iter_mut().map(|s| &mut s.gpu).collect();
+                    if !Backend::graph_run_all(&mut gpus, key)? {
+                        return Err("recorded NemoChonk decode graph went missing".into());
+                    }
+                }
+            }
+
+            self.position += 1;
+            self.history.push(tokens[0]);
+            let mut logits = vec![0.0f32; self.hp.vocabulary];
+            for shard in &mut self.shards {
+                let slice = &mut logits[shard.vocab_first..shard.vocab_first + shard.vocab_rows];
+                shard.gpu.read_buffer(&shard.work.logits, 0, slice)?;
+            }
+            return Ok(Some(logits));
+        }
+
+        if incoming_streams.is_none() {
+            for shard in &mut self.shards {
+                shard.gpu.repeat_rows(shard.work.embed_in.base(), n as u64, 3, w as u64, shard.work.streams.base())?;
+            }
+        }
+
+        let layer_range = self.settings.layers.clone();
+        let idx_groups = pos0 + n;
+        for l in layer_range {
+            self.run_layer(l, n, pos0, idx_groups)?;
+        }
+
+        self.position += n;
+        self.history.extend_from_slice(tokens);
+
+        // Final head on last row if this engine holds the head.
+        if self.shards[0].output.is_none() {
+            return Ok(None);
+        }
+        let mut logits = vec![0.0f32; self.hp.vocabulary];
+        self.run_head(n)?;
+        for shard in &mut self.shards {
+            let slice = &mut logits[shard.vocab_first..shard.vocab_first + shard.vocab_rows];
+            shard.gpu.read_buffer(&shard.work.logits, 0, slice)?;
+        }
+        Ok(Some(logits))
+    }
+
+    /// Full 1-token decode body (repeat_rows + all layers + output head) — 100% graph-capturable.
+    fn run_decode_body(&mut self, pos0: usize, idx_groups: usize) -> Result<()> {
+        let w = self.hp.width as u64;
+        for shard in &mut self.shards {
+            shard.gpu.repeat_rows(shard.work.embed_in.base(), 1, 3, w, shard.work.streams.base())?;
+        }
+        let layer_range = self.settings.layers.clone();
+        for l in layer_range {
+            self.run_layer(l, 1, pos0, idx_groups)?;
+        }
+        self.run_head(1)
+    }
+
+    fn run_head(&mut self, n: usize) -> Result<()> {
+        let w = self.hp.width;
+        for shard in &mut self.shards {
+            let hr = shard.hc_head_read.as_ref().unwrap();
+            let on = shard.output_norm.as_ref().unwrap();
+            let head = shard.output.as_ref().unwrap();
+            let last_stream = shard.work.streams.at((n - 1) * 3 * w);
+            shard.gpu.nemo_hc_read(
+                last_stream,
+                1,
+                w as u64,
+                hr.base(),
+                on.base(),
+                shard.work.head_in.base(),
+                None,
+                self.hp.rms_eps,
+            )?;
+            shard.gpu.linear(
+                &head.buffer,
+                head.kind,
+                head.rows,
+                head.cols,
+                0,
+                shard.work.head_in.base(),
+                w as u64,
+                1,
+                shard.work.logits.base(),
+                head.rows,
+                &shard.work.scratch,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Read the current 3-stream activations `[n, 3, width]` from shard 0 (for layer-split handoff).
+    pub fn read_streams(&mut self, n: usize) -> Result<Vec<f32>> {
+        let mut out = vec![0.0f32; n * 3 * self.hp.width];
+        let shard = &mut self.shards[0];
+        shard.gpu.read_buffer(&shard.work.streams, 0, &mut out)?;
+        Ok(out)
+    }
+
+    fn run_layer(&mut self, l: usize, n: usize, pos0: usize, idx_groups: usize) -> Result<()> {
+        let hp = &self.hp;
+        let w = hp.width as u64;
+        let half = self.settings.half_gemm;
+        let is_moe = matches!(hp.layers[l].ffn, FfnKind::Moe { .. });
+        let is_decode = n <= DECODE_ROWS;
+        let streaming_decode = is_moe && is_decode && !self.shards[0].resident_experts;
+
+        // 1. Pre-attention HC read (+ Shortcut MoE HC read in the same launch!).
+        for shard in &mut self.shards {
+            let lw = &shard.layers[&l];
+            let second = if is_moe {
+                Some((
+                    lw.hc_moe_read.as_ref().unwrap().base() as P,
+                    lw.ffn_pre_exp_norm.as_ref().unwrap().base() as P,
+                    shard.work.shortcut.base(),
+                ))
+            } else {
+                None
+            };
+            shard.gpu.nemo_hc_read(
+                shard.work.streams.base(),
+                n as u64,
+                w,
+                lw.hc_attn_read.base(),
+                lw.attn_norm.base(),
+                shard.work.attn_in.base(),
+                second,
+                hp.rms_eps,
+            )?;
+        }
+
+        // 2. Shortcut MoE router + latent_down BEFORE attention/GDP!
+        //    When streaming on single GPU, prefetch the selected experts immediately so PCIe DMA
+        //    overlaps behind the entire GDP/MQA sublayer and shared expert!
+        let mut prefetched_routes: Option<Vec<i32>> = None;
+        if is_moe {
+            if streaming_decode && !hp.router_bias_on_logits {
+                self.shards[0].gpu.route_mailbox_clear()?;
+            }
+            for (idx, shard) in self.shards.iter_mut().enumerate() {
+                let lw = &shard.layers[&l];
+                let gate_inp = lw.ffn_gate_inp.as_ref().unwrap();
+                let bias = lw.exp_probs_b.as_ref().unwrap();
+                let lat_dn = lw.ffn_latent_down.as_ref().unwrap();
+                if hp.router_bias_on_logits {
+                    shard.gpu.linear(
+                        &gate_inp.buffer,
+                        gate_inp.kind,
+                        gate_inp.rows,
+                        gate_inp.cols,
+                        0,
+                        shard.work.shortcut.base(),
+                        w,
+                        n as u64,
+                        shard.work.router_logits.base(),
+                        hp.experts as u64,
+                        &shard.work.scratch,
+                    )?;
+                    for r in 0..n {
+                        shard.gpu.add(
+                            bias.base(),
+                            hp.experts as u64,
+                            shard.work.router_logits.at(r * hp.experts),
+                        )?;
+                    }
+                    shard.gpu.route(
+                        shard.work.router_logits.base(),
+                        None,
+                        n as u64,
+                        hp.experts as u64,
+                        hp.experts_used as u64,
+                        1,
+                        hp.route_normalize,
+                        hp.route_scale,
+                        shard.work.route_ids.base(),
+                        shard.work.route_weights.base(),
+                    )?;
+                } else if streaming_decode && idx == 0 {
+                    shard.gpu.linear_route_published(
+                        &gate_inp.buffer,
+                        gate_inp.kind,
+                        hp.experts as u64,
+                        w,
+                        shard.work.shortcut.base(),
+                        n as u64,
+                        shard.work.router_logits.base(),
+                        Some(bias.base()),
+                        hp.experts_used as u64,
+                        1,
+                        hp.route_normalize,
+                        hp.route_scale,
+                        shard.work.route_ids.base(),
+                        shard.work.route_weights.base(),
+                        &shard.work.scratch,
+                    )?;
+                } else {
+                    shard.gpu.linear_route(
+                        &gate_inp.buffer,
+                        gate_inp.kind,
+                        hp.experts as u64,
+                        w,
+                        shard.work.shortcut.base(),
+                        n as u64,
+                        shard.work.router_logits.base(),
+                        Some(bias.base()),
+                        hp.experts_used as u64,
+                        1,
+                        hp.route_normalize,
+                        hp.route_scale,
+                        shard.work.route_ids.base(),
+                        shard.work.route_weights.base(),
+                        &shard.work.scratch,
+                    )?;
+                }
+                // Project shortcut -> latent [n, 768] while router runs/finishes.
+                linear_opt(
+                    &mut shard.gpu,
+                    lat_dn,
+                    shard.work.shortcut.base(),
+                    w,
+                    n as u64,
+                    shard.work.latent.base(),
+                    hp.latent_size as u64,
+                    &shard.work.scratch,
+                    half,
+                )?;
+            }
+
+            if streaming_decode {
+                let mut routes = vec![0i32; n * hp.experts_used];
+                if hp.router_bias_on_logits {
+                    let s0 = &mut self.shards[0];
+                    s0.gpu.read_buffer(&s0.work.route_ids, 0, &mut routes)?;
+                } else {
+                    self.shards[0].gpu.route_mailbox_wait(&mut routes)?;
+                }
+                let unique: Vec<usize> = routes.iter().map(|&e| e as usize).collect::<BTreeSet<_>>().into_iter().collect();
+                let shard = &mut self.shards[0];
+                if let Some(store) = shard.experts.as_mut() {
+                    store.prefetch(&mut shard.gpu, l, &unique, true)?;
+                }
+                prefetched_routes = Some(routes);
+            }
+        }
+
+        // 3. Token mixer: GDP or MQA (+ Lightning Indexer when n_kv > 2048).
+        let multi = self.shards.len() > 1;
+        match hp.layers[l].attention {
+            AttentionKind::Gdp => {
+                for shard in &mut self.shards {
+                    let lw = &shard.layers[&l];
+                    let ch = shard.channels_share as u64;
+                    let q_cols = (shard.h_share * hp.ssm_state_size) as u64;
+                    let k_cols = (hp.ssm_householder * shard.h_share * hp.ssm_state_size) as u64;
+                    let gate = lw.attn_gate.as_ref().unwrap();
+                    let alpha = lw.ssm_alpha.as_ref().unwrap();
+                    let beta = lw.ssm_beta.as_ref().unwrap();
+                    if n == 1 {
+                        let items = [
+                            as_linear(&lw.attn_q, shard.work.attn_in.base(), shard.work.gdp_qkv.at(0)),
+                            as_linear(&lw.attn_k, shard.work.attn_in.base(), shard.work.gdp_qkv.at(q_cols as usize)),
+                            as_linear(&lw.attn_v, shard.work.attn_in.base(), shard.work.gdp_qkv.at((q_cols + k_cols) as usize)),
+                            as_linear(gate, shard.work.attn_in.base(), shard.work.gdp_gate.base()),
+                            as_linear(alpha, shard.work.attn_in.base(), shard.work.gdp_alpha.base()),
+                            as_linear(beta, shard.work.attn_in.base(), shard.work.gdp_beta.base()),
+                        ];
+                        shard.gpu.linears(&items, 1, w, 0, &shard.work.scratch)?;
+                    } else {
+                        // Write Q, K, V directly into their contiguous column slices of gdp_qkv!
+                        linear_opt(&mut shard.gpu, &lw.attn_q, shard.work.attn_in.base(), w, n as u64, shard.work.gdp_qkv.at(0), ch, &shard.work.scratch, half)?;
+                        linear_opt(&mut shard.gpu, &lw.attn_k, shard.work.attn_in.base(), w, n as u64, shard.work.gdp_qkv.at(q_cols as usize), ch, &shard.work.scratch, half)?;
+                        linear_opt(&mut shard.gpu, &lw.attn_v, shard.work.attn_in.base(), w, n as u64, shard.work.gdp_qkv.at((q_cols + k_cols) as usize), ch, &shard.work.scratch, half)?;
+                        linear_opt(&mut shard.gpu, gate, shard.work.attn_in.base(), w, n as u64, shard.work.gdp_gate.base(), gate.rows, &shard.work.scratch, half)?;
+                        linear_opt(&mut shard.gpu, alpha, shard.work.attn_in.base(), w, n as u64, shard.work.gdp_alpha.base(), alpha.rows, &shard.work.scratch, half)?;
+                        linear_opt(&mut shard.gpu, beta, shard.work.attn_in.base(), w, n as u64, shard.work.gdp_beta.base(), beta.rows, &shard.work.scratch, half)?;
+                    }
+                    let gdp = &shard.gdp[&l];
+                    let scratch = (n > 8).then_some(&shard.work.gdp_scratch);
+                    shard.gpu.nemo_gdp(
+                        shard.work.gdp_qkv.base(),
+                        gdp.conv_history.base(),
+                        lw.ssm_conv1d.as_ref().unwrap().base(),
+                        shard.work.gdp_gate.base(),
+                        shard.work.gdp_alpha.base(),
+                        shard.work.gdp_beta.base(),
+                        lw.ssm_dt_bias.as_ref().unwrap().base(),
+                        lw.ssm_a.as_ref().unwrap().base(),
+                        lw.ssm_norm.as_ref().unwrap().base(),
+                        gdp.state.base(),
+                        shard.h_share as u64,
+                        n as u64,
+                        hp.ssm_decay_min,
+                        hp.norm_eps,
+                        hp.rms_eps,
+                        scratch,
+                        shard.work.gdp_out.base(),
+                    )?;
+                    let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
+                    linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.gdp_out.base(), lw.attn_output.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                }
+            }
+            AttentionKind::Mqa => {
+                let n_kv = pos0 + n;
+                let use_indexer = n_kv > hp.index_top_k;
+                let idx_scale = 1.0f32 / ((hp.index_heads * hp.index_dim) as f32).sqrt();
+                let attn_scale = 1.0f32 / (hp.head_dim as f32).sqrt();
+
+                for shard in &mut self.shards {
+                    let lw = &shard.layers[&l];
+                    let ik = lw.idx_attn_k.as_ref().unwrap();
+                    if n == 1 {
+                        if use_indexer {
+                            let ip = lw.idx_proj.as_ref().unwrap();
+                            let items = [
+                                as_linear(&lw.attn_q, shard.work.attn_in.base(), shard.work.mqa_q.base()),
+                                as_linear(&lw.attn_k, shard.work.attn_in.base(), shard.work.mqa_k.base()),
+                                as_linear(&lw.attn_v, shard.work.attn_in.base(), shard.work.mqa_v.base()),
+                                as_linear(ik, shard.work.attn_in.base(), shard.work.idx_k.base()),
+                                as_linear(ip, shard.work.attn_in.base(), shard.work.idx_w.base()),
+                            ];
+                            shard.gpu.linears(&items, 1, w, 0, &shard.work.scratch)?;
+                        } else {
+                            let items = [
+                                as_linear(&lw.attn_q, shard.work.attn_in.base(), shard.work.mqa_q.base()),
+                                as_linear(&lw.attn_k, shard.work.attn_in.base(), shard.work.mqa_k.base()),
+                                as_linear(&lw.attn_v, shard.work.attn_in.base(), shard.work.mqa_v.base()),
+                                as_linear(ik, shard.work.attn_in.base(), shard.work.idx_k.base()),
+                            ];
+                            shard.gpu.linears(&items, 1, w, 0, &shard.work.scratch)?;
+                        }
+                    } else {
+                        linear_opt(&mut shard.gpu, &lw.attn_q, shard.work.attn_in.base(), w, n as u64, shard.work.mqa_q.base(), lw.attn_q.rows, &shard.work.scratch, half)?;
+                        linear_opt(&mut shard.gpu, &lw.attn_k, shard.work.attn_in.base(), w, n as u64, shard.work.mqa_k.base(), hp.head_dim as u64, &shard.work.scratch, half)?;
+                        linear_opt(&mut shard.gpu, &lw.attn_v, shard.work.attn_in.base(), w, n as u64, shard.work.mqa_v.base(), hp.head_dim as u64, &shard.work.scratch, half)?;
+                        linear_opt(&mut shard.gpu, ik, shard.work.attn_in.base(), w, n as u64, shard.work.idx_k.base(), hp.index_dim as u64, &shard.work.scratch, half)?;
+                    }
+                    shard.gpu.nemo_layernorm(
+                        shard.work.idx_k.base(),
+                        Some(lw.idx_k_norm.as_ref().unwrap().base()),
+                        Some(lw.idx_k_norm_b.as_ref().unwrap().base()),
+                        n as u64,
+                        hp.index_dim as u64,
+                        hp.norm_eps,
+                        shard.work.idx_k.base(),
+                    )?;
+                    let mqa = &shard.mqa[&l];
+                    shard.gpu.nemo_kv_append(
+                        shard.work.mqa_k.base(),
+                        shard.work.mqa_v.base(),
+                        Some(shard.work.idx_k.base()),
+                        shard.work.positions.base(),
+                        n as u64,
+                        hp.head_dim as u64,
+                        hp.index_dim as u64,
+                        mqa.k_cache.base(),
+                        mqa.v_cache.base(),
+                        Some(mqa.idx_k_cache.base()),
+                        self.settings.context as u64,
+                    )?;
+
+                    let selected = if use_indexer {
+                        shard.gpu.nemo_layernorm(
+                            shard.work.attn_in.base(),
+                            Some(lw.idx_q_norm.as_ref().unwrap().base()),
+                            Some(lw.idx_q_norm_b.as_ref().unwrap().base()),
+                            n as u64,
+                            w,
+                            hp.norm_eps,
+                            shard.work.idx_q_in.base(),
+                        )?;
+                        let iqb = lw.idx_attn_q_b.as_ref().unwrap();
+                        let ip = lw.idx_proj.as_ref().unwrap();
+                        linear_opt(&mut shard.gpu, iqb, shard.work.idx_q_in.base(), w, n as u64, shard.work.idx_q.base(), iqb.rows, &shard.work.scratch, half)?;
+                        if n > 1 {
+                            linear_opt(&mut shard.gpu, ip, shard.work.attn_in.base(), w, n as u64, shard.work.idx_w.base(), ip.rows, &shard.work.scratch, half)?;
+                        }
+                        // BF16-tagged pointer (bit 0 set) matches sd_op_index_select's state_bf16 reader.
+                        let tagged_ik = (mqa.idx_k_cache.base() as usize | 1) as P;
+                        let step_rows = shard.idx_score_rows;
+                        for r0 in (0..n).step_by(step_rows) {
+                            let rc = (n - r0).min(step_rows);
+                            shard.gpu.index_select(
+                                shard.work.idx_q.at(r0 * hp.index_heads * hp.index_dim),
+                                tagged_ik,
+                                shard.work.idx_w.at(r0 * hp.index_heads),
+                                shard.work.visible.at(r0),
+                                rc as u64,
+                                idx_groups as u64,
+                                hp.index_heads as u64,
+                                hp.index_dim as u64,
+                                idx_scale,
+                                (0, &shard.work.positions, &shard.work.idx_dummy),
+                                shard.work.idx_scores.base(),
+                                hp.index_top_k as u64,
+                                shard.work.idx_selected.at(r0 * hp.index_top_k),
+                                None,
+                            )?;
+                        }
+                        Some((shard.work.idx_selected.base() as P, hp.index_top_k as u64))
+                    } else {
+                        None
+                    };
+
+                    let scratch = (n <= DECODE_ROWS).then_some(&shard.work.mqa_scratch);
+                    shard.gpu.nemo_mqa_attention(
+                        shard.work.mqa_q.base(),
+                        mqa.k_cache.base(),
+                        mqa.v_cache.base(),
+                        self.settings.context as u64,
+                        shard.work.positions.base(),
+                        selected,
+                        n as u64,
+                        shard.q_share as u64,
+                        hp.head_dim as u64,
+                        attn_scale,
+                        scratch,
+                        shard.work.mqa_out.base(),
+                    )?;
+                    let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
+                    linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.mqa_out.base(), lw.attn_output.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                }
+            }
+        }
+
+        let linked = self.linked;
+        let link_cap = DECODE_ROWS * hp.width;
+        if multi {
+            sum_shards(&mut self.shards, linked, link_cap, n, w as usize, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
+        }
+
+        // 4. Post-attention HC 3x3 mix + write.
+        for shard in &mut self.shards {
+            let lw = &shard.layers[&l];
+            shard.gpu.nemo_hc_write(
+                shard.work.streams.base(),
+                n as u64,
+                w,
+                lw.hc_attn_mix.base(),
+                lw.hc_attn_write.base(),
+                shard.work.sub_out.base(),
+            )?;
+        }
+
+        // 5. FFN sublayer (None / Dense / Shortcut Latent MoE).
+        match hp.layers[l].ffn {
+            FfnKind::None => Ok(()),
+            FfnKind::Dense { .. } => {
+                for shard in &mut self.shards {
+                    let lw = &shard.layers[&l];
+                    shard.gpu.nemo_hc_read(
+                        shard.work.streams.base(),
+                        n as u64,
+                        w,
+                        lw.hc_ffn_read.as_ref().unwrap().base(),
+                        lw.ffn_norm.as_ref().unwrap().base(),
+                        shard.work.ffn_in.base(),
+                        None,
+                        hp.rms_eps,
+                    )?;
+                    let up = lw.ffn_up.as_ref().unwrap();
+                    let dn = lw.ffn_down.as_ref().unwrap();
+                    linear_opt(&mut shard.gpu, up, shard.work.ffn_in.base(), w, n as u64, shard.work.ffn_hidden.base(), up.rows, &shard.work.scratch, half)?;
+                    shard.gpu.nemo_clamped_relu2(
+                        shard.work.ffn_hidden.base(),
+                        n as u64 * up.rows,
+                        hp.relu_clamp,
+                        shard.work.ffn_hidden.base(),
+                    )?;
+                    let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
+                    linear_opt(&mut shard.gpu, dn, shard.work.ffn_hidden.base(), dn.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                }
+                if multi {
+                    sum_shards(&mut self.shards, linked, link_cap, n, w as usize, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
+                }
+                for shard in &mut self.shards {
+                    let lw = &shard.layers[&l];
+                    shard.gpu.nemo_hc_write(
+                        shard.work.streams.base(),
+                        n as u64,
+                        w,
+                        lw.hc_ffn_mix.as_ref().unwrap().base(),
+                        lw.hc_ffn_write.as_ref().unwrap().base(),
+                        shard.work.sub_out.base(),
+                    )?;
+                }
+                Ok(())
+            }
+            FfnKind::Moe { .. } => {
+                // 5a. Pre-FFN HC read + Shared expert (`up_shexp` -> clamped_relu2 -> `down_shexp`).
+                for shard in &mut self.shards {
+                    let lw = &shard.layers[&l];
+                    shard.gpu.nemo_hc_read(
+                        shard.work.streams.base(),
+                        n as u64,
+                        w,
+                        lw.hc_ffn_read.as_ref().unwrap().base(),
+                        lw.ffn_norm.as_ref().unwrap().base(),
+                        shard.work.ffn_in.base(),
+                        None,
+                        hp.rms_eps,
+                    )?;
+                    let up_sh = lw.ffn_up_shexp.as_ref().unwrap();
+                    let dn_sh = lw.ffn_down_shexp.as_ref().unwrap();
+                    linear_opt(&mut shard.gpu, up_sh, shard.work.ffn_in.base(), w, n as u64, shard.work.ffn_hidden.base(), up_sh.rows, &shard.work.scratch, half)?;
+                    shard.gpu.nemo_clamped_relu2(
+                        shard.work.ffn_hidden.base(),
+                        n as u64 * up_sh.rows,
+                        hp.relu_clamp,
+                        shard.work.ffn_hidden.base(),
+                    )?;
+                    linear_opt(&mut shard.gpu, dn_sh, shard.work.ffn_hidden.base(), dn_sh.cols, n as u64, shard.work.shared_out.base(), w, &shard.work.scratch, half)?;
+                }
+
+                // 5b. Routed experts in 768-dim latent space.
+                if self.shards[0].resident_experts && is_decode {
+                    // Full-VRAM resident decode: ZERO host readbacks!
+                    for shard in &mut self.shards {
+                        let lw = &shard.layers[&l];
+                        let tbl = lw.resident_table.as_ref().unwrap();
+                        let dst = if multi { shard.work.routed_part.base() } else { shard.work.routed_sum.base() };
+                        shard.gpu.nemo_experts_2role(
+                            None,
+                            Some((tbl.base(), hp.experts as u64, shard.work.route_ids.base())),
+                            lw.expert_slot_bytes,
+                            lw.expert_offsets,
+                            lw.expert_kinds,
+                            hp.latent_size as u64,
+                            shard.expert_ff_share as u64,
+                            n as u64,
+                            hp.experts_used as u64,
+                            shard.work.latent.base(),
+                            hp.latent_size as u64,
+                            Some(shard.work.route_weights.base()),
+                            hp.relu_clamp,
+                            false,
+                            shard.work.moe_product.base(),
+                            dst,
+                            hp.latent_size as u64,
+                            None,
+                        )?;
+                    }
+                } else if is_decode {
+                    // Single-GPU streaming decode: experts were prefetched BEFORE GDP/MQA!
+                    let routes = match prefetched_routes {
+                        Some(r) => r,
+                        None => {
+                            let mut r = vec![0i32; n * hp.experts_used];
+                            let s0 = &mut self.shards[0];
+                            s0.gpu.read_buffer(&s0.work.route_ids, 0, &mut r)?;
+                            r
+                        }
+                    };
+                    let unique: Vec<usize> = routes.iter().map(|&e| e as usize).collect::<BTreeSet<_>>().into_iter().collect();
+                    let shard = &mut self.shards[0];
+                    let lw = &shard.layers[&l];
+                    let store = shard.experts.as_mut().unwrap();
+                    let slots = store.acquire(&mut shard.gpu, l, &unique)?;
+                    let bases: Vec<u64> = routes
+                        .iter()
+                        .map(|&e| slots[unique.binary_search(&(e as usize)).unwrap()].base() as u64)
+                        .collect();
+                    shard.gpu.nemo_experts_2role(
+                        Some(&bases),
+                        None,
+                        lw.expert_slot_bytes,
+                        lw.expert_offsets,
+                        lw.expert_kinds,
+                        hp.latent_size as u64,
+                        shard.expert_ff_share as u64,
+                        n as u64,
+                        hp.experts_used as u64,
+                        shard.work.latent.base(),
+                        hp.latent_size as u64,
+                        Some(shard.work.route_weights.base()),
+                        hp.relu_clamp,
+                        false,
+                        shard.work.moe_product.base(),
+                        shard.work.routed_sum.base(),
+                        hp.latent_size as u64,
+                        None,
+                    )?;
+                    store.release(&mut shard.gpu)?;
+                } else {
+                    // Prefill (n > DECODE_ROWS): grouped execution (resident or wave-streamed).
+                    let mut route_ids = vec![0i32; n * hp.experts_used];
+                    let mut route_w = vec![0.0f32; n * hp.experts_used];
+                    {
+                        let s0 = &mut self.shards[0];
+                        s0.gpu.read_buffer(&s0.work.route_ids, 0, &mut route_ids)?;
+                        s0.gpu.read_buffer(&s0.work.route_weights, 0, &mut route_w)?;
+                    }
+
+                    // Group routes by expert id in a flat Vec (avoids BTreeMap overhead on 16K routes/layer).
+                    let mut by_expert: Vec<Vec<(i32, f32)>> = vec![Vec::new(); hp.experts];
+                    for tok in 0..n {
+                        for k in 0..hp.experts_used {
+                            let idx = tok * hp.experts_used + k;
+                            by_expert[route_ids[idx] as usize].push((tok as i32, route_w[idx]));
+                        }
+                    }
+                    let active_experts: Vec<usize> = by_expert
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(e, list)| (!list.is_empty()).then_some(e))
+                        .collect();
+
+                    for shard in &mut self.shards {
+                        let dst_buf = if multi { &shard.work.routed_part } else { &shard.work.routed_sum };
+                        shard.gpu.zero(dst_buf)?;
+                        let lw = &shard.layers[&l];
+                        let store = shard.experts.as_mut().unwrap();
+                        let wave_cap = if shard.resident_experts {
+                            active_experts.len().max(1)
+                        } else {
+                            store.capacity().0.clamp(16, 64)
+                        };
+                        let was_streaming = !shard.resident_experts;
+                        if was_streaming {
+                            store.set_streaming(&mut shard.gpu, true)?;
+                        }
+                        let waves: Vec<&[usize]> = active_experts.chunks(wave_cap).collect();
+                        for (wi, wave) in waves.iter().enumerate() {
+                            if was_streaming && wi + 1 < waves.len() {
+                                store.prefetch(&mut shard.gpu, l, waves[wi + 1], true)?;
+                            }
+                            let mut g_bases = Vec::with_capacity(wave.len());
+                            let mut g_firsts = Vec::with_capacity(wave.len());
+                            let mut g_counts = Vec::with_capacity(wave.len());
+                            let mut g_toks = Vec::new();
+                            let mut g_ws = Vec::new();
+
+                            let slots = if shard.resident_experts {
+                                let (bases, _) = store
+                                    .resident_bases(l, wave)
+                                    .ok_or_else(|| format!("missing resident experts in layer {l}"))?;
+                                for (&e, base) in wave.iter().zip(bases) {
+                                    let list = &by_expert[e];
+                                    g_bases.push(base);
+                                    g_firsts.push(g_toks.len() as u32);
+                                    g_counts.push(list.len() as u32);
+                                    for &(t, w_val) in list {
+                                        g_toks.push(t);
+                                        g_ws.push(w_val);
+                                    }
+                                }
+                                None
+                            } else {
+                                let acquired = store.acquire(&mut shard.gpu, l, wave)?;
+                                for (&e, slot) in wave.iter().zip(&acquired) {
+                                    let list = &by_expert[e];
+                                    g_bases.push(slot.base() as u64);
+                                    g_firsts.push(g_toks.len() as u32);
+                                    g_counts.push(list.len() as u32);
+                                    for &(t, w_val) in list {
+                                        g_toks.push(t);
+                                        g_ws.push(w_val);
+                                    }
+                                }
+                                Some(acquired)
+                            };
+
+                            let total_r = g_toks.len();
+                            shard.gpu.write_buffer(&shard.work.moe_gtok, 0, &g_toks)?;
+                            shard.gpu.write_buffer(&shard.work.moe_gw, 0, &g_ws)?;
+                            let dst_ptr = if multi { shard.work.routed_part.base() } else { shard.work.routed_sum.base() };
+                            shard.gpu.nemo_experts_grouped(
+                                &g_bases,
+                                &g_firsts,
+                                &g_counts,
+                                lw.expert_slot_bytes,
+                                lw.expert_offsets,
+                                lw.expert_kinds,
+                                hp.latent_size as u64,
+                                shard.expert_ff_share as u64,
+                                total_r as u64,
+                                shard.work.moe_gtok.base(),
+                                Some(shard.work.moe_gw.base()),
+                                shard.work.latent.base(),
+                                hp.latent_size as u64,
+                                hp.relu_clamp,
+                                shard.work.moe_product.base(),
+                                dst_ptr,
+                                hp.latent_size as u64,
+                                &shard.work.moe_tables,
+                                None,
+                            )?;
+                            if slots.is_some() {
+                                store.release(&mut shard.gpu)?;
+                            }
+                        }
+                        if was_streaming {
+                            store.set_streaming(&mut shard.gpu, false)?;
+                        }
+                    }
+                }
+
+                // 5c. All-reduce routed [n, 768] across TP shards (only 3 KiB on decode!).
+                if multi {
+                    sum_shards(&mut self.shards, linked, link_cap, n, hp.latent_size, |s| (s.work.routed_part.base() as P, s.work.routed_sum.base()))?;
+                }
+
+                // 5d. routed_norm (768) -> latent_up (768 -> 3072) + shared_out -> HC write.
+                for (idx, shard) in self.shards.iter_mut().enumerate() {
+                    let lw = &shard.layers[&l];
+                    if !multi || idx == 0 {
+                        shard.gpu.rms_norm(
+                            shard.work.routed_sum.base(),
+                            lw.ffn_routed_norm.as_ref().unwrap(),
+                            n as u64,
+                            hp.latent_size as u64,
+                            hp.rms_eps,
+                            shard.work.routed_normed.base(),
+                        )?;
+                        let lat_up = lw.ffn_latent_up.as_ref().unwrap();
+                        linear_opt(&mut shard.gpu, lat_up, shard.work.routed_normed.base(), hp.latent_size as u64, n as u64, shard.work.routed_up.base(), w, &shard.work.scratch, half)?;
+                        // Add routed_up into shared_out on shard 0 so one sum_devices combines
+                        // every shard's partial shared_out + routed_up into sub_out!
+                        shard.gpu.add(shard.work.routed_up.base(), n as u64 * w, shard.work.shared_out.base())?;
+                    }
+                }
+                if multi {
+                    sum_shards(&mut self.shards, linked, link_cap, n, w as usize, |s| (s.work.shared_out.base() as P, s.work.sub_out.base()))?;
+                }
+                for shard in &mut self.shards {
+                    let lw = &shard.layers[&l];
+                    let ffn_out = if multi { shard.work.sub_out.base() } else { shard.work.shared_out.base() };
+                    shard.gpu.nemo_hc_write(
+                        shard.work.streams.base(),
+                        n as u64,
+                        w,
+                        lw.hc_ffn_mix.as_ref().unwrap().base(),
+                        lw.hc_ffn_write.as_ref().unwrap().base(),
+                        ffn_out,
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn snapshot(&mut self) -> Result<Snapshot> {
+        let pos = self.position;
+        let gdp_layers: Vec<usize> = self.shards[0].gdp.keys().copied().collect();
+        let mqa_layers: Vec<usize> = self.shards[0].mqa.keys().copied().collect();
+
+        let mut gdp = Vec::with_capacity(gdp_layers.len());
+        for l in gdp_layers {
+            let mut per_shard = Vec::with_capacity(self.shards.len());
+            for shard in &mut self.shards {
+                let st = &shard.gdp[&l];
+                let mut sb = vec![0u8; st.state.bytes as usize];
+                let mut cb = vec![0u8; st.conv_history.bytes as usize];
+                shard.gpu.read_buffer(&st.state, 0, &mut sb)?;
+                shard.gpu.read_buffer(&st.conv_history, 0, &mut cb)?;
+                per_shard.push((sb, cb));
+            }
+            gdp.push(per_shard);
+        }
+
+        let kv_bytes = pos * self.hp.head_dim * 2;
+        let ik_bytes = pos * self.hp.index_dim * 2;
+        let mut mqa = Vec::with_capacity(mqa_layers.len());
+        let shard0 = &mut self.shards[0];
+        for l in mqa_layers {
+            let st = &shard0.mqa[&l];
+            let kb = st.k_cache.read_prefix(&mut shard0.gpu, kv_bytes)?;
+            let vb = st.v_cache.read_prefix(&mut shard0.gpu, kv_bytes)?;
+            let ikb = st.idx_k_cache.read_prefix(&mut shard0.gpu, ik_bytes)?;
+            mqa.push((kb, vb, ikb));
+        }
+
+        Ok(Snapshot {
+            position: pos,
+            history: self.history.clone(),
+            gdp,
+            mqa,
+        })
+    }
+
+    pub fn restore(&mut self, snap: &Snapshot) -> Result<()> {
+        let gdp_layers: Vec<usize> = self.shards[0].gdp.keys().copied().collect();
+        let mqa_layers: Vec<usize> = self.shards[0].mqa.keys().copied().collect();
+        if snap.gdp.len() != gdp_layers.len() || snap.mqa.len() != mqa_layers.len() {
+            return Err("nemochonk snapshot layer count mismatch".into());
+        }
+        if snap.position > self.settings.context {
+            return Err("nemochonk snapshot position exceeds context".into());
+        }
+        for (idx, l) in gdp_layers.into_iter().enumerate() {
+            if snap.gdp[idx].len() != self.shards.len() {
+                return Err("nemochonk snapshot TP shard count mismatch".into());
+            }
+            for (si, shard) in self.shards.iter_mut().enumerate() {
+                let st = &shard.gdp[&l];
+                let (sb, cb) = &snap.gdp[idx][si];
+                shard.gpu.write_buffer(&st.state, 0, sb)?;
+                shard.gpu.write_buffer(&st.conv_history, 0, cb)?;
+            }
+        }
+        for (idx, l) in mqa_layers.into_iter().enumerate() {
+            let (kb, vb, ikb) = &snap.mqa[idx];
+            for shard in &mut self.shards {
+                let st = &shard.mqa[&l];
+                st.k_cache.write_prefix(&mut shard.gpu, kb)?;
+                st.v_cache.write_prefix(&mut shard.gpu, vb)?;
+                st.idx_k_cache.write_prefix(&mut shard.gpu, ikb)?;
+            }
+        }
+        self.position = snap.position;
+        self.history = snap.history.clone();
+        Ok(())
+    }
+
+    pub fn counts(&self) -> (u64, u64, u64) {
+        self.shards
+            .iter()
+            .filter_map(|s| s.experts.as_ref().map(DeviceExperts::counts))
+            .fold((0, 0, 0), |a, c| (a.0 + c.hits, a.1 + c.host_hits, a.2 + c.drive_reads))
+    }
+
+    pub fn store_counts(&self) -> Option<Counts> {
+        self.shards
+            .iter()
+            .filter_map(|s| s.experts.as_ref().map(DeviceExperts::counts))
+            .reduce(|a, b| a + b)
+    }
+
+    pub fn contents(&self) -> Contents {
+        self.shards
+            .first()
+            .and_then(|s| s.experts.as_ref())
+            .map(DeviceExperts::contents)
+            .unwrap_or_default()
+    }
+
+    pub fn warm(&mut self, vram: &[(usize, usize)], host: &[(usize, usize)]) -> Result<(usize, usize, usize)> {
+        if self.shards.first().is_none_or(|s| s.resident_experts || s.experts.is_none()) {
+            return Ok((0, vram.len(), host.len()));
+        }
+        let shard = &mut self.shards[0];
+        let store = shard.experts.as_mut().unwrap();
+        store.warm(&mut shard.gpu, vram, host)
+    }
+
+    pub fn poll(&mut self) -> Result<usize> {
+        let mut inflight = 0usize;
+        for shard in &mut self.shards {
+            if let Some(store) = shard.experts.as_mut() {
+                inflight += store.poll(&mut shard.gpu)?;
+            }
+        }
+        Ok(inflight)
+    }
+
+    pub fn settle(&mut self) -> Result<()> {
+        for shard in &mut self.shards {
+            if let Some(store) = shard.experts.as_mut() {
+                store.settle(&mut shard.gpu)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn make_room(&mut self) -> Result<bool> {
+        let mut ready = true;
+        for shard in &mut self.shards {
+            if let Some(store) = shard.experts.as_mut() {
+                if !shard.resident_experts {
+                    ready &= store.make_room(&mut shard.gpu, 4, 4)?;
+                }
+            }
+        }
+        Ok(ready)
+    }
+
+    pub fn tend_memory(&mut self) -> Result<()> {
+        let avail = crate::host::available_bytes();
+        if avail >= (3 << 30) {
+            return Ok(());
+        }
+        let need = (4u64 << 30).saturating_sub(avail);
+        for shard in &mut self.shards {
+            if let Some(store) = shard.experts.as_mut() {
+                if !shard.resident_experts {
+                    let _ = store.give_back(&mut shard.gpu, need)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn devices_per_expert(&self) -> usize {
+        self.shards.len()
+    }
+}

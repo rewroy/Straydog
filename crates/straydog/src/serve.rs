@@ -159,6 +159,7 @@ pub fn main(matches: &ArgMatches, config_file: Option<&Path>, print_config: bool
                 Effort::Low => ReasoningEffort::Low,
                 Effort::Medium => ReasoningEffort::Medium,
                 Effort::High => ReasoningEffort::High,
+                Effort::Max => ReasoningEffort::Xhigh,
             },
             created: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs()),
             markup: straydog_engine::bundle::architecture_of(settings.bundle)

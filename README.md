@@ -9,7 +9,7 @@
 
 A local inference engine with an OpenAI-compatible server, packaged as one executable per GPU
 backend. It serves pinned GGUF bundles of **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash-1214**,
-**Qwen4-35B-A3B** and **Inkling-2-Mini**.
+**Qwen4-35B-A3B** and **Inkling-2-Mini**, and **NemoChonk-Nano-95B-A7B-Preview** from its GGUF files.
 
 Supported platforms:
 - **Linux + AMD GPUs (ROCm)** — primary ROCm/HIP target (RDNA4 by default).
@@ -130,6 +130,15 @@ recommended ahead of ISTA-DASLab bundles by `straydog setup`.
 | Inkling-2-Mini | Unsloth | `UD-Q4_K_XL` | 17.6 GB | Apache-2.0; whole in VRAM |
 | | Unsloth | `UD-Q8_K_XL` | 22.9 GB | |
 
+NemoChonk-Nano-95B-A7B-Preview is not pinned yet: give Unsloth's `UD-Q4_K_XL` files (53.4 GB, two
+shards) as `-m`, and it starts as a `local` bundle. Its reasoning (`[THINK]`) and tool calls come back
+as OpenAI reasoning and tool calls, `reasoning_effort` takes `low`, `high` (the default) or `max`, and
+`--ctx-size` goes up to 1,048,576 (K/V in host memory where VRAM cannot hold it).
+
+Muse-Glimmer-1.5-30B is not pinned either: give its `UD-Q4_K_XL` (15.7 GB) or `Q8_0` (29.6 GB) GGUF as `-m`. A
+DFlash2 drafter (`dflash-*.gguf`) and a vision projector (`mmproj-*.gguf`) in the same folder are picked up: it proposes up
+to 5 drafts a pass (`--draft-max`), reads images, and `--ctx-size` goes up to 1,048,576.
+
 DeepSeek-V4.1-Flash-1017's bundles (Unsloth `UD-IQ1_M` and `UD-IQ2_XXS`, ISTA-DASLab `IQ2_XXS` and
 `IQ2_XS`) stay pinned: an installation that has one starts checked as before, with its DSpark drafter
 and vision encoder. `straydog setup` no longer offers or recommends them, and sets one up only when
@@ -139,7 +148,7 @@ its model is named. Settings written by `0.1.3` and earlier (`GSQ-RCO-IQ2_XXS`, 
 GGUF files of these models that no release pins (another quantization, a file you made) start too:
 give their directory (or one of their files) as `-m`. They must be the model's architecture at a size
 Straydog computes (Qwen3.8-Flash-Next's or Qwen4-35B-A3B's `qwen4exp`, DeepSeek-V4.1's `deepseek41`, Inkling-2-Mini's
-`inkling2_loop`),
+`inkling2_loop`, NemoChonk-Nano-95B-A7B-Preview's `nemochonk`, Muse-Glimmer-1.5-30B's `muse-glimmer`),
 well-formed GGUFs with every part of a split there, and a Qwen model needs `tokenizer.json`,
 `chat_template.jinja` and `config.json` beside them. The bundle is named `local`, its quantization
 being the directory's name. Such files are read as they are: no SHA-256, no verity tree, and no check
@@ -384,6 +393,13 @@ cargo run --release --features hip --example dashboard
 ```
 
 ---
+
+## Acknowledgements
+
+Parts of Straydog were written with the implementations of these open-source projects as the reference:
+[ggml](https://github.com/ggml-org/ggml) and [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT),
+[Hugging Face Transformers](https://github.com/huggingface/transformers) (Apache-2.0) and
+[vLLM](https://github.com/vllm-project/vllm) (Apache-2.0).
 
 ## License
 

@@ -112,6 +112,19 @@ impl Sampling {
         (self.temperature == 0.0 || (1..=SCANNED_TOP_K).contains(&self.top_k)).then_some(SCANNED_TOP_K)
     }
 
+    /// Raw top candidates to read together with exact GPU softmax partition sums (`Z`) for
+    /// `top_k == 0` with `top_p < 1.0` or `min_p > 0.0` (no presence penalty).
+    pub fn target_read_top_p(&self) -> Option<usize> {
+        if self.check().is_err() {
+            return None;
+        }
+        (self.temperature > 0.0
+            && self.top_k == 0
+            && self.presence_penalty == 0.0
+            && (self.top_p < 1.0 || self.min_p > 0.0))
+            .then_some(SCANNED_TOP_K)
+    }
+
     /// Whether a draw is from the whole softmax of the logits at the temperature: above 0, with no
     /// cut and no penalty. Only then can a drafter draw from its own logits what the target
     /// draws from its own (see [`accept_drawn`]).
@@ -818,6 +831,11 @@ pub fn distribution(logits: &[f32], sampling: &Sampling, generated: &Generated) 
     }
     // The candidates by logit, most likely first (the lower token on a tie).
     let top_k = sampling.top_k.min(logits.len());
+    if top_k == 0 && logits.len() > SCANNED_TOP_K {
+        if let Some(fast) = fast_top_p_distribution(logits, sampling, generated) {
+            return fast;
+        }
+    }
     let candidates: Vec<(f64, u32)> = if (1..=SCANNED_TOP_K).contains(&top_k) {
         scanned_top(logits, top_k, sampling, generated)
     } else {
@@ -832,6 +850,72 @@ pub fn distribution(logits: &[f32], sampling: &Sampling, generated: &Generated) 
         all
     };
     cut(candidates, sampling)
+}
+
+/// Exact fast path for `top_k == 0` with `top_p < 1.0` or `min_p > 0.0` (e.g. NemoChonk's 262K vocab):
+/// avoids an O(V log V) full-vocabulary sort whenever the top 64 logits already determine the exact
+/// kept prefix with comfortable margin above `exp_sum_f32`'s rounding tolerance.
+fn fast_top_p_distribution(logits: &[f32], sampling: &Sampling, generated: &Generated) -> Option<Distribution> {
+    let mut candidates = scanned_top(logits, SCANNED_TOP_K, sampling, generated);
+    let peak = candidates.first()?.0;
+    if !peak.is_finite() {
+        return None;
+    }
+    let total = if sampling.presence_penalty == 0.0 {
+        (kernels().exp_sum_f32)(logits, peak as f32, (1.0 / sampling.temperature) as f32)
+    } else {
+        let mut sum = 0.0f64;
+        for index in 0..logits.len() {
+            sum += ((penalized(logits, index, sampling, generated) - peak) / sampling.temperature).exp();
+        }
+        sum
+    };
+    if !(total.is_finite() && total > 0.0) {
+        return None;
+    }
+    let mut weights: Vec<f64> = candidates
+        .iter()
+        .map(|(logit, _)| ((logit - peak) / sampling.temperature).exp())
+        .collect();
+    // Margin well above exp_sum_f32's ~2e-7 relative error so the cutoff index matches full f64 sort exactly.
+    const MARGIN: f64 = 1e-4;
+    let mut kept = 0usize;
+    let mut mass = 0.0f64;
+    let mut prev_mass = 0.0f64;
+    while kept < weights.len() && (kept == 0 || mass < sampling.top_p) {
+        prev_mass = mass;
+        mass += weights[kept] / total;
+        kept += 1;
+    }
+    if sampling.top_p < 1.0 {
+        // Must have reached top_p strictly inside the scanned prefix and clear of the rounding margin.
+        if kept >= weights.len() {
+            return None;
+        }
+        if mass < sampling.top_p + MARGIN || (kept > 1 && prev_mass >= sampling.top_p - MARGIN) {
+            return None;
+        }
+    } else if sampling.min_p > 0.0 {
+        // top_p == 1.0, min_p > 0: safe only when the 64th token is already strictly below min_p.
+        if *weights.last()? >= sampling.min_p {
+            return None;
+        }
+    } else {
+        return None;
+    }
+    while kept > 1 && weights[kept - 1] < sampling.min_p {
+        kept -= 1;
+    }
+    candidates.truncate(kept);
+    weights.truncate(kept);
+    let kept_total: f64 = weights.iter().sum();
+    Some(Distribution::Sparse(
+        candidates
+            .iter()
+            .zip(weights)
+            .map(|((_, token), weight)| (*token, weight / kept_total))
+            .collect(),
+    ))
 }
 
 /// The `top_k` (at most [`SCANNED_TOP_K`]) greatest logits after the penalty, most likely first, the lower token on a tie.
@@ -1074,6 +1158,268 @@ fn accept_greedy(drafts: &[u32], tokens: &[u32], generated: &mut Generated) -> (
     (drafts.len(), tokens[drafts.len()])
 }
 
+/// Prove a single row's exact `top_p` / `min_p` sparse distribution from its raw top-K candidates
+/// and GPU-computed partition sum `total = sum_j exp((logit_j - peak) / temperature)`.
+/// Returns `None` if the cutoff is within `MARGIN` of `top_p`, exceeds `row.len()`, or fails validation.
+fn proven_top_p_row(row: &[(f32, u32)], total: f64, vocabulary: usize, sampling: &Sampling) -> Option<Distribution> {
+    let read = sampling.target_read_top_p()?.min(vocabulary);
+    if read == 0 || row.len() != read || !(total.is_finite() && total > 0.0) {
+        return None;
+    }
+    for (at, &(logit, token)) in row.iter().enumerate() {
+        if !logit.is_finite() || token as usize >= vocabulary {
+            return None;
+        }
+        if at > 0 {
+            let (prev_l, prev_t) = row[at - 1];
+            if logit > prev_l || (logit == prev_l && token <= prev_t) {
+                return None;
+            }
+        }
+    }
+    let peak = f64::from(row[0].0);
+    let mut weights: Vec<f64> = row
+        .iter()
+        .map(|&(logit, _)| ((f64::from(logit) - peak) / sampling.temperature).exp())
+        .collect();
+    // Margin well above GPU expf/sum relative error (~5e-6) so the cutoff index matches full f64 sort exactly.
+    const MARGIN: f64 = 1e-4;
+    let mut kept = 0usize;
+    let mut mass = 0.0f64;
+    let mut prev_mass = 0.0f64;
+    while kept < weights.len() && (kept == 0 || mass < sampling.top_p) {
+        prev_mass = mass;
+        mass += weights[kept] / total;
+        kept += 1;
+    }
+    if sampling.top_p < 1.0 {
+        if read < vocabulary {
+            if kept >= weights.len() {
+                return None;
+            }
+            if mass < sampling.top_p + MARGIN || (kept > 1 && prev_mass >= sampling.top_p - MARGIN) {
+                return None;
+            }
+        }
+    } else if sampling.min_p > 0.0 {
+        if read < vocabulary && *weights.last()? >= sampling.min_p {
+            return None;
+        }
+    } else {
+        return None;
+    }
+    while kept > 1 && weights[kept - 1] < sampling.min_p {
+        kept -= 1;
+    }
+    weights.truncate(kept);
+    let kept_total: f64 = weights.iter().sum();
+    if !(kept_total.is_finite() && kept_total > 0.0) {
+        return None;
+    }
+    Some(Distribution::Sparse(
+        row[..kept]
+            .iter()
+            .zip(weights)
+            .map(|(&(_, token), weight)| (token, weight / kept_total))
+            .collect(),
+    ))
+}
+
+/// Sample one draft token from a drafter's small candidate list `(logit, token_id)` under `sampling`,
+/// returning `(drawn_token, normalized_sparse_distribution)` for exact Leviathan speculative sampling
+/// (`try_accept_top_sparse` / `try_accept_top_p_sparse` / `accept_sparse`).
+pub fn draw_sparse_proposal(row: &[(f32, u32)], sampling: &Sampling, rng: &mut Rng) -> Option<(u32, Vec<(u32, f64)>)> {
+    if row.is_empty() {
+        return None;
+    }
+    let proposal = cut(row.iter().map(|&(logit, token)| (f64::from(logit), token)).collect(), sampling);
+    let token = proposal.draw(rng);
+    let pairs = match proposal {
+        Distribution::Sparse(pairs) => {
+            let total: f64 = pairs.iter().map(|&(_, w)| w).sum();
+            if total.is_finite() && total > 0.0 {
+                pairs.into_iter().map(|(t, w)| (t, w / total)).collect()
+            } else {
+                vec![(token, 1.0)]
+            }
+        }
+        _ => vec![(token, 1.0)],
+    };
+    Some((token, pairs))
+}
+
+/// One exact Leviathan speculative sampling step against a sparse proposal distribution `q_pairs`
+/// (`sum == 1.0`). Returns `None` when `draft` is accepted, or `Some(replacement)` drawn from
+/// `norm(max(0, target - q))` when rejected.
+fn accept_sparse_step(
+    draft: u32,
+    q_pairs: &[(u32, f64)],
+    target: Distribution,
+    vocabulary: usize,
+    rng: &mut Rng,
+) -> Option<u32> {
+    let p_d = target.probability(draft);
+    let q_d = q_pairs.iter().find(|&&(t, _)| t == draft).map_or(0.0, |&(_, p)| p);
+    if q_d > 0.0 {
+        if rng.random() < (p_d / q_d).min(1.0) {
+            return None;
+        }
+        let q = Distribution::Sparse(q_pairs.to_vec());
+        let instead = residual(&target, &q, vocabulary);
+        Some(instead.unwrap_or_else(|| target.without(draft)).draw(rng))
+    } else if rng.random() < p_d {
+        None
+    } else {
+        Some(target.without(draft).draw(rng))
+    }
+}
+
+/// Exact sparse speculative sampling from GPU-computed top-K rows and partition sums `totals`
+/// (`top_k == 0`, `top_p < 1.0` or `min_p > 0.0`, no presence penalty). Returns `None` without
+/// mutating `generated` or `rng` if any row fails the cutoff proof.
+#[allow(clippy::too_many_arguments)]
+pub fn try_accept_top_p_sparse(
+    drafts: &[u32],
+    sparse: &[Vec<(u32, f64)>],
+    top: &[Vec<(f32, u32)>],
+    totals: &[f64],
+    vocabulary: usize,
+    sampling: &Sampling,
+    generated: &mut Generated,
+    rng: &mut Rng,
+) -> Option<(usize, u32)> {
+    let need = drafts.len().checked_add(1)?;
+    if top.len() != need || totals.len() != need || sparse.len() != drafts.len() {
+        return None;
+    }
+    let mut distributions = Vec::with_capacity(need);
+    for (row, &total) in top.iter().zip(totals) {
+        distributions.push(proven_top_p_row(row, total, vocabulary, sampling)?);
+    }
+    let bonus = distributions.pop()?;
+    for (index, ((&draft, q_pairs), target)) in drafts.iter().zip(sparse).zip(distributions).enumerate() {
+        if let Some(replacement) = accept_sparse_step(draft, q_pairs, target, vocabulary, rng) {
+            return Some((index, replacement));
+        }
+        generated.insert(draft);
+    }
+    Some((drafts.len(), bonus.draw(rng)))
+}
+
+/// Exact sparse speculative sampling from GPU-computed raw top-K rows (`top_k > 0`, with or
+/// without presence penalty). Returns `None` without mutating `generated` or `rng` if any row
+/// fails the top-K proof.
+#[allow(clippy::too_many_arguments)]
+pub fn try_accept_top_sparse(
+    drafts: &[u32],
+    sparse: &[Vec<(u32, f64)>],
+    top: &[Vec<(f32, u32)>],
+    vocabulary: usize,
+    sampling: &Sampling,
+    generated: &mut Generated,
+    rng: &mut Rng,
+) -> Option<(usize, u32)> {
+    if sampling.temperature == 0.0 {
+        let tokens = proven_greedy(drafts, top, vocabulary, sampling, generated)?;
+        return Some(accept_greedy(drafts, &tokens, generated));
+    }
+    if sparse.len() != drafts.len() {
+        return None;
+    }
+    let mut distributions = proven_top(drafts, top, vocabulary, sampling, generated)?;
+    let bonus = distributions.pop()?;
+    for (index, ((&draft, q_pairs), target)) in drafts.iter().zip(sparse).zip(distributions).enumerate() {
+        if let Some(replacement) = accept_sparse_step(draft, q_pairs, target, vocabulary, rng) {
+            return Some((index, replacement));
+        }
+        generated.insert(draft);
+    }
+    Some((drafts.len(), bonus.draw(rng)))
+}
+
+/// Exact sparse speculative sampling over full target logits rows (`vocabulary` wide), supporting
+/// any `Sampling` (plain temperature, `top_p`, `top_k`, `min_p`, `presence_penalty`).
+#[allow(clippy::too_many_arguments)]
+pub fn accept_sparse(
+    drafts: &[u32],
+    sparse: &[Vec<(u32, f64)>],
+    logits: &[f32],
+    vocabulary: usize,
+    sampling: &Sampling,
+    generated: &mut Generated,
+    rng: &mut Rng,
+) -> (usize, u32) {
+    let row = |index: usize| &logits[index * vocabulary..(index + 1) * vocabulary];
+    let wide = sampling.plain() && vocabulary >= DENSE_WEIGHTS_MIN;
+    for (index, (&draft, q_pairs)) in drafts.iter().zip(sparse).enumerate() {
+        if sampling.temperature == 0.0 {
+            let target = choose(row(index), sampling, generated, rng);
+            if target != draft {
+                return (index, target);
+            }
+        } else if wide {
+            if let Some(sums) = Partition::of(row(index), sampling.temperature) {
+                let p_d = sums.probability(row(index)[draft as usize]);
+                let q_d = q_pairs.iter().find(|&&(t, _)| t == draft).map_or(0.0, |&(_, p)| p);
+                let accept_p = if q_d > 0.0 { (p_d / q_d).min(1.0) } else { p_d };
+                if rng.random() >= accept_p {
+                    let target = distribution(row(index), sampling, generated);
+                    let q = Distribution::Sparse(q_pairs.clone());
+                    let instead = if q_d > 0.0 { residual(&target, &q, vocabulary) } else { None };
+                    return (index, instead.unwrap_or_else(|| target.without(draft)).draw(rng));
+                }
+            } else {
+                let target = distribution(row(index), sampling, generated);
+                if let Some(replacement) = accept_sparse_step(draft, q_pairs, target, vocabulary, rng) {
+                    return (index, replacement);
+                }
+            }
+        } else {
+            let target = distribution(row(index), sampling, generated);
+            if let Some(replacement) = accept_sparse_step(draft, q_pairs, target, vocabulary, rng) {
+                return (index, replacement);
+            }
+        }
+        generated.insert(draft);
+    }
+    let last = row(drafts.len());
+    if let Some(sums) = wide.then(|| Partition::of(last, sampling.temperature)).flatten() {
+        return (drafts.len(), sums.draw(last, rng));
+    }
+    (drafts.len(), choose(last, sampling, generated, rng))
+}
+
+/// Exact speculative point-draft acceptance from GPU-computed top-K rows and per-row partition sums
+/// `totals[i] = sum_j exp((logit_{i,j} - max_i) / temperature)` for `top_k == 0` (`top_p < 1.0` or
+/// `min_p > 0.0`, no presence penalty). Returns `None` without mutating `generated` or `rng` if any
+/// row fails the cutoff proof, requesting a full-logits fallback.
+pub fn try_accept_top_p(
+    drafts: &[u32],
+    top: &[Vec<(f32, u32)>],
+    totals: &[f64],
+    vocabulary: usize,
+    sampling: &Sampling,
+    generated: &mut Generated,
+    rng: &mut Rng,
+) -> Option<(usize, u32)> {
+    let need = drafts.len().checked_add(1)?;
+    if top.len() != need || totals.len() != need {
+        return None;
+    }
+    let mut distributions = Vec::with_capacity(need);
+    for (row, &total) in top.iter().zip(totals) {
+        distributions.push(proven_top_p_row(row, total, vocabulary, sampling)?);
+    }
+    let bonus = distributions.pop()?;
+    for (index, (draft, target)) in drafts.iter().zip(distributions).enumerate() {
+        if rng.random() >= target.probability(*draft) {
+            return Some((index, target.without(*draft).draw(rng)));
+        }
+        generated.insert(*draft);
+    }
+    Some((drafts.len(), bonus.draw(rng)))
+}
+
 /// [`accept_top`] after applying the presence penalty and proving that the candidates contain
 /// the full row's penalized top_k (at temperature 0, its penalized greatest: [`proven_greedy`]). None requests whole logits, with `generated` and `rng`
 /// unchanged, including when only a later row fails the proof. The drafts remain point proposals.
@@ -1092,6 +1438,207 @@ pub fn try_accept_top(drafts: &[u32], top: &[Vec<(f32, u32)>], vocabulary: usize
         generated.insert(*draft);
     }
     Some((drafts.len(), bonus.draw(rng)))
+}
+
+fn valid_top_row(row: &[(f32, u32)], read: usize, vocabulary: usize) -> bool {
+    row.len() == read
+        && !row.iter().enumerate().any(|(at, &(logit, token))| {
+            !logit.is_finite() || token as usize >= vocabulary || row[..at].iter().any(|&(_, other)| token == other)
+        })
+        && !row.windows(2).any(|pair| pair[0].0 < pair[1].0 || (pair[0].0 == pair[1].0 && pair[0].1 > pair[1].1))
+}
+
+/// Exact speculative tree verification over GPU-computed raw top-K rows (greedy or `top_k > 0`,
+/// with or without `presence_penalty`). Because the draft tree is deterministic and independent of
+/// `rng`, drawing `t ~ target(cur)` at each visited node and descending to any child matching `t`
+/// preserves the target distribution identically. Only visited nodes are proven; on any proof failure
+/// `generated` and `rng` remain completely unchanged and `None` requests full-logits fallback.
+pub fn try_accept_tree_top(
+    tree_tokens: &[u32],
+    children: &[Vec<usize>],
+    top: &[Vec<(f32, u32)>],
+    vocabulary: usize,
+    sampling: &Sampling,
+    generated: &mut Generated,
+    rng: &mut Rng,
+) -> Option<(Vec<usize>, Vec<u32>, u32)> {
+    let n = tree_tokens.len();
+    if n == 0 || children.len() != n || top.len() != n {
+        return None;
+    }
+    let mut local_gen = generated.clone();
+    let mut local_rng = rng.clone();
+    let mut path = Vec::with_capacity(n);
+    let mut accepted = Vec::with_capacity(n.saturating_sub(1));
+    let mut cur = 0usize;
+    path.push(0);
+
+    if sampling.temperature == 0.0 {
+        if sampling.presence_penalty == 0.0 {
+            loop {
+                let row = &top[cur];
+                let &(logit, tok) = row.first()?;
+                if !logit.is_finite() || (tok as usize) >= vocabulary {
+                    return None;
+                }
+                if let Some(&child) = children[cur].iter().find(|&&c| tree_tokens[c] == tok) {
+                    local_gen.insert(tok);
+                    path.push(child);
+                    accepted.push(tok);
+                    cur = child;
+                } else {
+                    *generated = local_gen;
+                    return Some((path, accepted, tok));
+                }
+            }
+        } else {
+            let read = sampling.target_read_top()?.min(vocabulary);
+            if read == 0 {
+                return None;
+            }
+            loop {
+                let row = &top[cur];
+                if !valid_top_row(row, read, vocabulary) {
+                    return None;
+                }
+                let mut best: Option<(f64, u32)> = None;
+                for &(logit, token) in row {
+                    let value = penalized_logit(logit, token, sampling, &local_gen);
+                    if best.is_none_or(|(greatest, chosen)| value > greatest || (value == greatest && token < chosen)) {
+                        best = Some((value, token));
+                    }
+                }
+                let (value, tok) = best?;
+                if read < vocabulary && !(value > f64::from(row[read - 1].0) + (-sampling.presence_penalty).max(0.0)) {
+                    return None;
+                }
+                if let Some(&child) = children[cur].iter().find(|&&c| tree_tokens[c] == tok) {
+                    local_gen.insert(tok);
+                    path.push(child);
+                    accepted.push(tok);
+                    cur = child;
+                } else {
+                    *generated = local_gen;
+                    return Some((path, accepted, tok));
+                }
+            }
+        }
+    }
+
+    let read = sampling.target_read_top()?.min(vocabulary);
+    if read == 0 {
+        return None;
+    }
+    let keep = sampling.top_k.min(vocabulary);
+    if keep == 0 {
+        return None;
+    }
+    loop {
+        let row = &top[cur];
+        if !valid_top_row(row, read, vocabulary) {
+            return None;
+        }
+        let mut candidates: Vec<(f64, u32)> = row
+            .iter()
+            .map(|&(logit, token)| (penalized_logit(logit, token, sampling, &local_gen), token))
+            .collect();
+        candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
+        if sampling.presence_penalty != 0.0 && read < vocabulary {
+            let outside = f64::from(row[read - 1].0) + (-sampling.presence_penalty).max(0.0);
+            if !(candidates[keep - 1].0 > outside) {
+                return None;
+            }
+        }
+        candidates.truncate(keep);
+        let tok = cut(candidates, sampling).draw(&mut local_rng);
+        if let Some(&child) = children[cur].iter().find(|&&c| tree_tokens[c] == tok) {
+            local_gen.insert(tok);
+            path.push(child);
+            accepted.push(tok);
+            cur = child;
+        } else {
+            *generated = local_gen;
+            *rng = local_rng;
+            return Some((path, accepted, tok));
+        }
+    }
+}
+
+/// Exact speculative tree verification over GPU-computed top-K rows and partition sums `totals`
+/// (`top_k == 0`, `top_p < 1.0` or `min_p > 0.0`, no presence penalty). Proves only visited nodes
+/// along the walked path; on any proof failure `generated` and `rng` stay unchanged.
+pub fn try_accept_tree_top_p(
+    tree_tokens: &[u32],
+    children: &[Vec<usize>],
+    top: &[Vec<(f32, u32)>],
+    totals: &[f64],
+    vocabulary: usize,
+    sampling: &Sampling,
+    generated: &mut Generated,
+    rng: &mut Rng,
+) -> Option<(Vec<usize>, Vec<u32>, u32)> {
+    let n = tree_tokens.len();
+    if n == 0 || children.len() != n || top.len() != n || totals.len() != n || sampling.presence_penalty != 0.0 {
+        return None;
+    }
+    let mut local_gen = generated.clone();
+    let mut local_rng = rng.clone();
+    let mut path = Vec::with_capacity(n);
+    let mut accepted = Vec::with_capacity(n.saturating_sub(1));
+    let mut cur = 0usize;
+    path.push(0);
+    loop {
+        let dist = proven_top_p_row(&top[cur], totals[cur], vocabulary, sampling)?;
+        let tok = dist.draw(&mut local_rng);
+        if let Some(&child) = children[cur].iter().find(|&&c| tree_tokens[c] == tok) {
+            local_gen.insert(tok);
+            path.push(child);
+            accepted.push(tok);
+            cur = child;
+        } else {
+            *generated = local_gen;
+            *rng = local_rng;
+            return Some((path, accepted, tok));
+        }
+    }
+}
+
+/// Exact speculative tree verification over full target logits rows (`n * vocabulary` floats),
+/// supporting any [`Sampling`] (greedy, plain temperature, `top_k`, `top_p`, `min_p`, `presence_penalty`).
+pub fn accept_tree(
+    tree_tokens: &[u32],
+    children: &[Vec<usize>],
+    logits: &[f32],
+    vocabulary: usize,
+    sampling: &Sampling,
+    generated: &mut Generated,
+    rng: &mut Rng,
+) -> (Vec<usize>, Vec<u32>, u32) {
+    let n = tree_tokens.len();
+    let wide = sampling.plain() && vocabulary >= DENSE_WEIGHTS_MIN;
+    let mut path = Vec::with_capacity(n);
+    let mut accepted = Vec::with_capacity(n.saturating_sub(1));
+    let mut cur = 0usize;
+    path.push(0);
+    loop {
+        let row = &logits[cur * vocabulary..(cur + 1) * vocabulary];
+        let tok = if wide {
+            match Partition::of(row, sampling.temperature) {
+                Some(sums) => sums.draw(row, rng),
+                None => choose(row, sampling, generated, rng),
+            }
+        } else {
+            choose(row, sampling, generated, rng)
+        };
+        if let Some(&child) = children[cur].iter().find(|&&c| tree_tokens[c] == tok) {
+            generated.insert(tok);
+            path.push(child);
+            accepted.push(tok);
+            cur = child;
+        } else {
+            return (path, accepted, tok);
+        }
+    }
 }
 
 /// [`accept_keyed`] from proven top rows. None leaves `generated` unchanged and never calls
@@ -1349,6 +1896,27 @@ fn residual(p: &Distribution, q: &Distribution, vocabulary: usize) -> Option<Dis
                     Distribution::DenseWeights { weights: of_p, normalizer: total_p, .. },
                     Distribution::DenseWeights { weights: of_q, normalizer: total_q, .. },
                 ) => of_p.iter().zip(of_q).map(|(p, q)| (p / total_p - q / total_q).max(0.0)).collect(),
+                (
+                    Distribution::DenseWeights { weights: of_p, normalizer: total_p, .. },
+                    Distribution::Sparse(qs),
+                ) => {
+                    let mut left: Vec<f64> = of_p.iter().map(|&p| p / total_p).collect();
+                    for &(tok, qp) in qs {
+                        if let Some(slot) = left.get_mut(tok as usize) {
+                            *slot = (*slot - qp).max(0.0);
+                        }
+                    }
+                    left
+                }
+                (Distribution::Dense(of_p), Distribution::Sparse(qs)) => {
+                    let mut left = of_p.clone();
+                    for &(tok, qp) in qs {
+                        if let Some(slot) = left.get_mut(tok as usize) {
+                            *slot = (*slot - qp).max(0.0);
+                        }
+                    }
+                    left
+                }
                 _ => (0..vocabulary as u32).map(|token| (p.probability(token) - q.probability(token)).max(0.0)).collect(),
             };
             (left.iter().any(|&weight| weight > 0.0)).then_some(Distribution::Dense(left))
@@ -2837,5 +3405,286 @@ mod tests {
             concurrent[concurrent.len() / 2],
             concurrent[(concurrent.len() * 9).div_ceil(10) - 1]
         );
+    }
+
+    #[test]
+    fn fast_top_p_matches_full_sort_exactly() {
+        let mut logits = vec![-12.0f32; 262_144];
+        for (i, v) in logits.iter_mut().enumerate() {
+            *v = -10.0 + ((i.wrapping_mul(2654435761) >> 24) as f32) * 0.02;
+        }
+        // Sharp top logits typical of LLM outputs
+        logits[42] = 14.5;
+        logits[1337] = 13.8;
+        logits[99999] = 12.9;
+        logits[200000] = 12.1;
+        logits[7] = 11.4;
+        logits[12345] = 10.2;
+        let mut seen = Generated::new(logits.len());
+        seen.insert(42);
+        for (top_p, min_p, penalty) in [(0.95, 0.0, 0.0), (0.95, 0.05, 0.0), (0.95, 0.0, 1.5), (1.0, 0.05, 0.0)] {
+            let sampling = Sampling { temperature: 1.0, top_k: 0, top_p, min_p, presence_penalty: penalty };
+            let fast = fast_top_p_distribution(&logits, &sampling, &seen).expect("fast path should trigger");
+            let mut all: Vec<(f64, u32)> = (0..logits.len())
+                .map(|i| (penalized(&logits, i, &sampling, &seen), i as u32))
+                .collect();
+            all.sort_by(descending);
+            let exact = cut(all, &sampling);
+            match (fast, exact) {
+                (Distribution::Sparse(a), Distribution::Sparse(b)) => {
+                    assert_eq!(a.len(), b.len(), "len mismatch for ({top_p}, {min_p}, {penalty})");
+                    for ((ta, pa), (tb, pb)) in a.iter().zip(&b) {
+                        assert_eq!(ta, tb);
+                        assert!((pa - pb).abs() < 1e-12, "prob mismatch: {pa} vs {pb}");
+                    }
+                }
+                _ => panic!("expected Sparse distributions"),
+            }
+        }
+    }
+
+    #[test]
+    fn try_accept_top_p_matches_full_accept_and_falls_back_cleanly() {
+        let vocab = 2048usize;
+        let rows = 4usize;
+        let mut flat = vec![-10.0f32; rows * vocab];
+        for r in 0..rows {
+            let row = &mut flat[r * vocab..(r + 1) * vocab];
+            for (i, v) in row.iter_mut().enumerate() {
+                *v = -10.0 + (((i + r * 37).wrapping_mul(2654435761) >> 24) as f32) * 0.01;
+            }
+            row[10 + r] = 14.0;
+            row[20 + r] = 13.1;
+            row[30 + r] = 12.2;
+            row[40 + r] = 11.0;
+        }
+        let sampling = Sampling { temperature: 0.85, top_k: 0, top_p: 0.95, min_p: 0.02, presence_penalty: 0.0 };
+        let top_k = sampling.target_read_top_p().expect("top_p fast read");
+        let mut top = Vec::with_capacity(rows);
+        let mut totals = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let slice = &flat[r * vocab..(r + 1) * vocab];
+            let mut pairs: Vec<(f32, u32)> = slice.iter().enumerate().map(|(i, &v)| (v, i as u32)).collect();
+            pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let peak = f64::from(pairs[0].0);
+            let z: f64 = slice.iter().map(|&v| ((f64::from(v) - peak) / sampling.temperature).exp()).sum();
+            pairs.truncate(top_k);
+            top.push(pairs);
+            totals.push(z);
+        }
+        let drafts = [10u32, 21, 12];
+        for seed in 1..=20u64 {
+            let mut g_fast = Generated::new(vocab);
+            let mut g_full = Generated::new(vocab);
+            let mut r_fast = Rng::new(seed);
+            let mut r_full = Rng::new(seed);
+            let got = try_accept_top_p(&drafts, &top, &totals, vocab, &sampling, &mut g_fast, &mut r_fast)
+                .expect("sharp rows should prove top_p");
+            let expected = accept(&drafts, &flat, vocab, &sampling, &mut g_full, &mut r_full);
+            assert_eq!(got, expected, "seed={seed}");
+            assert_eq!(g_fast.0, g_full.0, "generated state mismatch seed={seed}");
+            assert_eq!(r_fast.random().to_bits(), r_full.random().to_bits(), "rng desync seed={seed}");
+        }
+        // Flat row (entropy exceeds top-64) must return None without mutating generated or rng.
+        let mut flat_top = top.clone();
+        flat_top[2] = (0..top_k).map(|i| (1.0f32, i as u32)).collect();
+        let mut flat_totals = totals.clone();
+        flat_totals[2] = vocab as f64;
+        let mut g_untouched = Generated::new(vocab);
+        let mut r_before = Rng::new(99);
+        let mut r_ref = Rng::new(99);
+        assert_eq!(
+            try_accept_top_p(&drafts, &flat_top, &flat_totals, vocab, &sampling, &mut g_untouched, &mut r_before),
+            None
+        );
+        assert!(g_untouched.0.iter().all(|&w| w == 0));
+        assert_eq!(r_before.random().to_bits(), r_ref.random().to_bits());
+    }
+
+    #[test]
+    fn sparse_speculative_sampling_matches_target_distribution_exactly() {
+        // Analytically verify Leviathan Theorem 1: for any sparse 4-token proposal q over vocab=32,
+        // sum_d q(d) * [alpha(d)*1_{x=d} + (1 - alpha(d))*residual(x)] == p(x) to < 1e-12 across
+        // plain temperature, top_p, top_k, min_p, and presence_penalty.
+        let vocab = 32usize;
+        let logits: Vec<f32> = (0..vocab)
+            .map(|i| match i {
+                0 => 4.2,
+                1 => 3.9,
+                2 => 3.5,
+                3 => 3.1,
+                4 => 2.4,
+                5 => 1.8,
+                _ => -1.0 - 0.1 * i as f32,
+            })
+            .collect();
+        let draft_cands: Vec<(f32, u32)> = vec![(4.0, 1), (3.8, 0), (3.4, 2), (2.9, 6)];
+        let mut generated = Generated::new(vocab);
+        generated.insert(0);
+        for sampling in [
+            Sampling { temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 },
+            Sampling { temperature: 0.8, top_k: 0, top_p: 0.9, min_p: 0.02, presence_penalty: 0.0 },
+            Sampling { temperature: 0.9, top_k: 5, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 },
+            Sampling { temperature: 0.9, top_k: 5, top_p: 0.95, min_p: 0.0, presence_penalty: 0.6 },
+        ] {
+            let target = distribution(&logits, &sampling, &generated);
+            let mut rng = Rng::new(7);
+            let (_, q_pairs) = draw_sparse_proposal(&draft_cands, &sampling, &mut rng).unwrap();
+            let q = Distribution::Sparse(q_pairs.clone());
+            let res = residual(&target, &q, vocab);
+            let res_total: f64 = res
+                .as_ref()
+                .map_or(0.0, |d| (0..vocab as u32).map(|t| d.probability(t)).sum());
+            let mut induced = vec![0.0f64; vocab];
+            for &(d, qd) in &q_pairs {
+                let pd = target.probability(d);
+                let alpha = (pd / qd).min(1.0);
+                induced[d as usize] += qd * alpha;
+                if let Some(ref rd) = res {
+                    let rej = qd * (1.0 - alpha);
+                    for x in 0..vocab {
+                        induced[x] += rej * (rd.probability(x as u32) / res_total);
+                    }
+                }
+            }
+            for x in 0..vocab {
+                let px = target.probability(x as u32);
+                assert!(
+                    (induced[x] - px).abs() < 1e-12,
+                    "sampling={sampling:?} tok={x}: induced={} target={px}",
+                    induced[x]
+                );
+            }
+        }
+        // Also verify try_accept_top_p_sparse agrees with accept_sparse on identical RNG stream.
+        let sampling = Sampling { temperature: 0.85, top_k: 0, top_p: 0.95, min_p: 0.02, presence_penalty: 0.0 };
+        let top_k = sampling.target_read_top_p().unwrap().min(vocab);
+        let rows = 3usize;
+        let mut flat = Vec::with_capacity(rows * vocab);
+        let mut top = Vec::with_capacity(rows);
+        let mut totals = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let mut row = logits.clone();
+            row[r] += 0.3;
+            let mut pairs: Vec<(f32, u32)> = row.iter().enumerate().map(|(i, &v)| (v, i as u32)).collect();
+            pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let peak = f64::from(pairs[0].0);
+            let z: f64 = row.iter().map(|&v| ((f64::from(v) - peak) / sampling.temperature).exp()).sum();
+            pairs.truncate(top_k);
+            flat.extend_from_slice(&row);
+            top.push(pairs);
+            totals.push(z);
+        }
+        let mut drng = Rng::new(42);
+        let (d0, q0) = draw_sparse_proposal(&draft_cands, &sampling, &mut drng).unwrap();
+        let (d1, q1) = draw_sparse_proposal(&draft_cands, &sampling, &mut drng).unwrap();
+        let drafts = [d0, d1];
+        let sparse = vec![q0, q1];
+        for seed in 1..=20u64 {
+            let mut g1 = Generated::new(vocab);
+            let mut g2 = Generated::new(vocab);
+            let mut r1 = Rng::new(seed);
+            let mut r2 = Rng::new(seed);
+            let fast = try_accept_top_p_sparse(&drafts, &sparse, &top, &totals, vocab, &sampling, &mut g1, &mut r1).unwrap();
+            let full = accept_sparse(&drafts, &sparse, &flat, vocab, &sampling, &mut g2, &mut r2);
+            assert_eq!(fast, full, "seed={seed}");
+            assert_eq!(g1.0, g2.0, "generated mismatch seed={seed}");
+            assert_eq!(r1.random().to_bits(), r2.random().to_bits(), "rng desync seed={seed}");
+        }
+    }
+
+    #[test]
+    fn tree_accept_matches_sequential_greedy_and_stochastic() {
+        let vocab = 32usize;
+        // Tree: 0(anchor=1) -> {1(tok=5), 2(tok=7)}; 1 -> {3(tok=9)}; 2 -> {4(tok=11), 5(tok=13)}
+        let tokens = [1u32, 5, 7, 9, 11, 13];
+        let children = vec![vec![1, 2], vec![3], vec![4, 5], vec![], vec![], vec![]];
+        let n = tokens.len();
+        let mut flat = vec![-2.0f32; n * vocab];
+        // Node 0 favors tok 7 (child 2); Node 2 favors tok 11 (child 4); Node 4 favors tok 20 (reject -> bonus 20)
+        flat[0 * vocab + 7] = 6.0;
+        flat[0 * vocab + 5] = 4.5;
+        flat[0 * vocab + 3] = 3.0;
+        flat[1 * vocab + 9] = 5.0;
+        flat[2 * vocab + 11] = 5.5;
+        flat[2 * vocab + 13] = 4.0;
+        flat[4 * vocab + 20] = 7.0;
+        flat[4 * vocab + 21] = 4.0;
+
+        let build_top = |read_k: usize, temp: f64| -> (Vec<Vec<(f32, u32)>>, Vec<f64>) {
+            let mut top = Vec::with_capacity(n);
+            let mut totals = Vec::with_capacity(n);
+            for r in 0..n {
+                let row = &flat[r * vocab..(r + 1) * vocab];
+                let mut pairs: Vec<(f32, u32)> = row.iter().enumerate().map(|(i, &v)| (v, i as u32)).collect();
+                pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let peak = f64::from(pairs[0].0);
+                let z: f64 = if temp > 0.0 {
+                    row.iter().map(|&v| ((f64::from(v) - peak) / temp).exp()).sum()
+                } else {
+                    1.0
+                };
+                pairs.truncate(read_k.min(vocab));
+                top.push(pairs);
+                totals.push(z);
+            }
+            (top, totals)
+        };
+
+        // 1. Greedy follows non-linear branch [0, 2, 4] -> accepted [7, 11], next 20.
+        let (top1, _) = build_top(1, 0.0);
+        let mut g1 = Generated::new(vocab);
+        let mut g2 = Generated::new(vocab);
+        let mut r1 = Rng::new(7);
+        let mut r2 = Rng::new(7);
+        let fast = try_accept_tree_top(&tokens, &children, &top1, vocab, &Sampling::GREEDY, &mut g1, &mut r1).unwrap();
+        let full = accept_tree(&tokens, &children, &flat, vocab, &Sampling::GREEDY, &mut g2, &mut r2);
+        assert_eq!(fast, (vec![0, 2, 4], vec![7, 11], 20));
+        assert_eq!(fast, full);
+        assert_eq!(g1.0, g2.0);
+
+        // 2. Stochastic top_k + presence_penalty: fast top-K matches full logits identically.
+        let samp_k = Sampling { temperature: 0.9, top_k: 4, top_p: 0.95, min_p: 0.0, presence_penalty: 0.5 };
+        let read_k = samp_k.target_read_top().unwrap().min(vocab);
+        let (topk, _) = build_top(read_k, samp_k.temperature);
+        for seed in 1..=25u64 {
+            let mut g1 = Generated::new(vocab);
+            let mut g2 = Generated::new(vocab);
+            let mut r1 = Rng::new(seed);
+            let mut r2 = Rng::new(seed);
+            let fast = try_accept_tree_top(&tokens, &children, &topk, vocab, &samp_k, &mut g1, &mut r1).unwrap();
+            let full = accept_tree(&tokens, &children, &flat, vocab, &samp_k, &mut g2, &mut r2);
+            assert_eq!(fast, full, "top_k tree mismatch seed={seed}");
+            assert_eq!(g1.0, g2.0);
+            assert_eq!(r1.random().to_bits(), r2.random().to_bits());
+        }
+
+        // 3. Stochastic top_p (top_k = 0): try_accept_tree_top_p matches full logits identically.
+        let samp_p = Sampling { temperature: 0.9, top_k: 0, top_p: 0.95, min_p: 0.01, presence_penalty: 0.0 };
+        let read_p = samp_p.target_read_top_p().unwrap().min(vocab);
+        let (topp, totals) = build_top(read_p, samp_p.temperature);
+        for seed in 1..=25u64 {
+            let mut g1 = Generated::new(vocab);
+            let mut g2 = Generated::new(vocab);
+            let mut r1 = Rng::new(seed);
+            let mut r2 = Rng::new(seed);
+            let fast = try_accept_tree_top_p(&tokens, &children, &topp, &totals, vocab, &samp_p, &mut g1, &mut r1).unwrap();
+            let full = accept_tree(&tokens, &children, &flat, vocab, &samp_p, &mut g2, &mut r2);
+            assert_eq!(fast, full, "top_p tree mismatch seed={seed}");
+            assert_eq!(g1.0, g2.0);
+            assert_eq!(r1.random().to_bits(), r2.random().to_bits());
+        }
+
+        // 4. Proof failure on node 2 leaves rng and generated completely untouched.
+        let mut bad_totals = totals.clone();
+        bad_totals[2] = f64::NAN;
+        let mut g_before = Generated::new(vocab);
+        g_before.insert(1);
+        let mut g_test = g_before.clone();
+        let mut r_ref = Rng::new(99);
+        let mut r_test = r_ref.clone();
+        assert!(try_accept_tree_top_p(&tokens, &children, &topp, &bad_totals, vocab, &samp_p, &mut g_test, &mut r_test).is_none());
+        assert_eq!(g_test.0, g_before.0);
+        assert_eq!(r_test.random().to_bits(), r_ref.random().to_bits());
     }
 }

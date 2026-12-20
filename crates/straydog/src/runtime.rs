@@ -118,7 +118,8 @@ fn speculation(timings: &Value) -> (u64, u64, Value) {
     let (drafted, accepted) = if timings["draft_tokens"].is_u64() {
         let (drafted, accepted) = (count("draft_tokens"), count("accepted_drafts"));
         let (engine, kept) = (count("engine_draft_tokens").min(drafted), count("accepted_engine_drafts").min(accepted));
-        add("dspark", engine, kept);
+        let engine_kind = if timings["engine_drafter"].as_str() == Some("DFlash2") { "dflash2" } else { "dspark" };
+        add(engine_kind, engine, kept);
         add("lookup", drafted - engine, accepted - kept);
         (drafted, accepted)
     } else {
@@ -196,9 +197,22 @@ pub fn worker_args(settings: &Settings) -> Vec<OsString> {
     push("model-name", settings.bundle.model.to_string());
     push("provider", settings.bundle.provider.to_string());
     push("quant", settings.bundle.quant.to_string());
-    if let (Some(drafter), true) = (&settings.model_draft, settings.draft_max > 0) {
-        push("drafter", drafter.display().to_string());
-        push("speculative", settings.draft_max.to_string());
+    if settings.draft_max > 0 {
+        if let Some(drafter) = &settings.model_draft {
+            push("drafter", drafter.display().to_string());
+        } else if !settings.no_drafts
+            && straydog_engine::bundle::architecture_of(settings.bundle).ok().as_deref()
+                == Some(straydog_engine::arch::muse_glimmer::ARCHITECTURE)
+        {
+            // Resolve companion DFlash2 path outside the worker sandbox so sibling `dflash*`
+            // folders (e.g. `../dflash-Q8_0`) remain accessible when the worker cannot list `..`.
+            if let Some(path) = straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(&settings.model, None) {
+                push("drafter", path.display().to_string());
+            }
+        }
+        if settings.model_draft.is_some() || settings.bundle.is_on_demand() {
+            push("speculative", settings.draft_max.to_string());
+        }
     }
     if let Some(vision) = &settings.model_vision {
         push("mmproj", vision.display().to_string());
@@ -328,11 +342,38 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
         files.extend(bundle::vision_source(settings.bundle)?.map(|vision| settings.model.join(&vision.asset.name)).filter(|path| path.is_file()));
         files.extend(bundle::dspark_in(&settings.model, settings.bundle)?.map(|(_, path)| path));
         files.extend(bundle::mmproj_in(&settings.model, settings.bundle)?.map(|(_, path)| path));
+        let mut directories: Vec<PathBuf> = [settings.model.clone()].into_iter().chain(tree_directory).collect();
+        if bundle::architecture_of(settings.bundle).ok().as_deref()
+            == Some(straydog_engine::arch::muse_glimmer::ARCHITECTURE)
+        {
+            if !settings.no_drafts {
+                let found = match settings.model_draft.as_deref() {
+                    Some(explicit) => straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(explicit, None),
+                    None => straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(&settings.model, None),
+                };
+                if let Some(path) = found {
+                    if let Some(parent) = path.parent() {
+                        if !directories.iter().any(|dir| dir == parent) {
+                            directories.push(parent.to_path_buf());
+                        }
+                    }
+                    files.push(path);
+                }
+            }
+            if let Some(vision) = settings.model_vision.as_deref() {
+                if let Some(parent) = vision.parent() {
+                    if !directories.iter().any(|dir| dir == parent) {
+                        directories.push(parent.to_path_buf());
+                    }
+                }
+                files.push(vision.to_path_buf());
+            }
+        }
         files.extend(trees);
         return Ok(straydog_isolation::Exposure {
             executable: std::env::current_exe().map_err(|exc| exc.to_string())?,
             files,
-            directories: [settings.model.clone()].into_iter().chain(tree_directory).collect(),
+            directories,
             working_directory: settings.model.clone(),
             secrets: settings.api_key_file.iter().cloned().collect(),
         });
@@ -835,8 +876,9 @@ pub fn request_summary(event: &Value, id: Option<&str>) -> String {
         } +
         // (an engine that verifies drafts says how many it checked and kept, and of those the engine's own)
         &match timings["draft_tokens"].as_u64() {
-            Some(drafted) if drafted > 0 => format!(" ({} of {} drafts kept in {} passes; DSpark {} of {}{})", count(&timings["accepted_drafts"]), drafted,
-                                                   count(&timings["decode_passes"]), count(&timings["accepted_engine_drafts"]),
+            Some(drafted) if drafted > 0 => format!(" ({} of {} drafts kept in {} passes; {} {} of {}{})", count(&timings["accepted_drafts"]), drafted,
+                                                   count(&timings["decode_passes"]), timings["engine_drafter"].as_str().unwrap_or("DSpark"),
+                                                   count(&timings["accepted_engine_drafts"]),
                                                    count(&timings["engine_draft_tokens"]),
                                                    // (DSpark's drafts made, whatever was verified of them, and how wide)
                                                    match (timings["engine_draft_runs"].as_u64(), timings["engine_draft_widths"].as_array()) {

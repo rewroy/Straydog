@@ -156,8 +156,9 @@ int sd_transfer_counts(void* handle, uint64_t* counts);
 
 /* Matrix products */
 int sd_gemm_options(void* handle, uint64_t minimum_batch, int half_precision);
-// Decode options (RDNA4 only), flags: 1 a decode row's Q5_K/Q8_0 GEMVs and IQ2 experts' gate/up on the Q8
-// kernels; 2 a decode or verify pass's index scores and attention scores through WMMA (FP16 operands, F32 sums).
+// Decode options, flags: 1 a decode row's Q5_K/Q8_0 GEMVs and IQ2 experts' gate/up on the Q8
+// kernels (RDNA4); 2 a decode or verify pass's index and attention scores through WMMA (RDNA4);
+// 4 wide Q8 GEMV kernels; 8 bitwise-exact lanes-wave INT8 WMMA for 5..16-vector Q8 GEMV (RDNA4 / CUDA sm_80+).
 int sd_decode_options(void* handle, int flags);
 // Prompt-read options (RDNA4 only), flags: 1 a prompt pass's DeltaNet layers scan in chunks of 16 tokens (the same recurrence, its sums
 // in another order, the products against the state on the matrix cores in bf16 pieces that carry F32's bits), for a read long enough
@@ -391,6 +392,7 @@ int sd_op_experts_table(void* handle, const uint64_t* table, uint64_t count, con
    order), each device's stream waiting for the others' parts and reading them over peer access.
    A part must stay unchanged until every device's sum has run; an out is never a part. */
 int sd_op_sum_devices(void* const* handles, float* const* outs, const float* const* parts, uint64_t devices, uint64_t count);
+int sd_op_sum_devices_half(void* const* handles, float* const* outs, const float* const* parts, void* const* halves, uint64_t devices, uint64_t count);
 /* sd_op_sum_devices in two halves (two devices): start copies each other device's `count` values of its part into the device's inbox on a
    copy engine, behind the work queued so far on both; finish makes each device's stream wait for the copies and sums the parts in
    device order (sd_op_sum_devices's bits). A start is finished before the next one; inboxes are left alone in between. */
@@ -495,6 +497,7 @@ int sd_link_sums(void* first, void* second, uint64_t capacity);
    part + the other's): sd_op_linear_link_sum, one vector through rows x cols into part;
    sd_op_experts_table_link_sum, sd_op_experts_table of one row (clamp 0, accumulating into part). */
 int sd_op_linear_link_sum(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols, const float* input, float* part, float* out);
+int sd_op_linear_link_sum_set(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols, const float* input, float* part, float* out);
 int sd_op_experts_table_link_sum(void* handle, const uint64_t* table, uint64_t count, const int32_t* ids, uint64_t slot_bytes, const uint64_t* offsets, const int* kinds, uint64_t hidden, uint64_t ffn, uint64_t top_k, const float* input, const float* weights, float* product, float* part, float* out);
 int sd_op_link_sum(void* handle, const float* part, uint64_t count, float* out, int accumulate);
 int sd_link_failed(void* handle);
@@ -1166,6 +1169,161 @@ int sd_ink_dspark_snapshot_check(void* drafter, const void* data, uint64_t bytes
 int sd_ink_dspark_snapshot_save(void* handle, void* drafter, uint64_t position, void* out, uint64_t capacity);
 int sd_ink_dspark_snapshot_restore(void* handle, void* drafter, uint64_t position, const void* data, uint64_t bytes);
 int sd_ink_dspark_destroy(void* handle, void* drafter);
+
+/* NemoChonk architecture ops (gpu/nemochonk.cu): 3-stream scalar hyper-connections,
+   LayerNorm with bias, clamped squared-ReLU, Gated DeltaProduct (r=3), FP16 MQA + BF16
+   indexer KV append, dense/sparse NoPE MQA attention, and 2-role (up + down) routed MoE. */
+int sd_op_nemo_hc_read(void* handle, const float* streams, uint64_t rows, uint64_t width,
+                       const float* w0, const float* norm0, float* out0,
+                       const float* w1, const float* norm1, float* out1, float eps);
+int sd_op_nemo_hc_write(void* handle, float* streams, uint64_t rows, uint64_t width,
+                        const float* mix, const float* w, const float* update);
+int sd_op_nemo_layernorm(void* handle, const float* input, const float* weight, const float* bias,
+                         uint64_t rows, uint64_t width, float eps, float* output);
+int sd_op_nemo_clamped_relu2(void* handle, const float* input, uint64_t count, float clamp, float* output);
+uint64_t sd_nemo_gdp_scratch_bytes(uint64_t heads, uint64_t steps);
+int sd_op_nemo_gdp(void* handle, float* qkv, float* conv_history, const float* conv_taps,
+                   const float* gate, const float* alpha, const float* beta,
+                   const float* dt_bias, const float* ssm_a, const float* ssm_norm,
+                   float* state, uint64_t heads, uint64_t steps,
+                   float decay_min, float l2_eps, float rms_eps,
+                   float* scratch, uint64_t scratch_bytes, float* output);
+int sd_op_nemo_kv_append(void* handle, const float* k, const float* v, const float* idx_k,
+                         const int32_t* positions, uint64_t rows, uint64_t kv_dim, uint64_t idx_dim,
+                         void* k_cache, void* v_cache, void* idx_k_cache, uint64_t cache_rows);
+int sd_op_nemo_mqa_attention(void* handle, const float* q, const void* k_cache, const void* v_cache,
+                             uint64_t cache_rows, const int32_t* positions,
+                             const int32_t* selected, uint64_t top_k,
+                             uint64_t rows, uint64_t heads, uint64_t dim, float scale,
+                             float* scratch, uint64_t scratch_bytes, float* out);
+typedef struct sd_nemo_moe_split {
+    uint64_t ffn_first, ffn_rows, hidden_first, hidden_rows;
+    int stages;
+} sd_nemo_moe_split;
+int sd_op_nemo_experts_2role(void* handle, const uint64_t* bases, const uint64_t* table, uint64_t table_count,
+                             const int32_t* ids, uint64_t slot_bytes, const uint64_t* offsets, const int* kinds,
+                             uint64_t hidden, uint64_t ffn, uint64_t rows, uint64_t top_k,
+                             const float* input, uint64_t input_stride, const float* weights, float clamp,
+                             int accumulate, float* product, float* out, uint64_t out_stride,
+                             const sd_nemo_moe_split* split);
+int sd_op_nemo_experts_grouped(void* handle, const uint64_t* bases, const uint32_t* firsts, const uint32_t* counts,
+                               uint64_t num_experts, uint64_t slot_bytes, const uint64_t* offsets, const int* kinds,
+                               uint64_t hidden, uint64_t ffn, uint64_t total_routes,
+                               const int32_t* route_tokens, const float* route_weights,
+                               const float* input, uint64_t input_stride, float clamp,
+                               float* product, float* out, uint64_t out_stride,
+                               void* tables, uint64_t table_bytes,
+                               const sd_nemo_moe_split* split);
+
+/* Muse-Glimmer architecture & companion DFlash2 ops (gpu/muse_glimmer.cu). */
+int sd_op_muse_kv_append(void* handle, const float* k, const float* v, const int32_t* positions,
+                         uint64_t rows, uint64_t kv_heads, uint64_t head_dim,
+                         void* k_cache, void* v_cache, uint64_t cache_rows, int is_ring);
+int sd_op_muse_qk_norm_rope_kv(void* handle, float* q, const float* k, const float* v,
+                               const float* q_norm_w, const float* k_norm_w,
+                               const int32_t* positions, const float* rope_freqs,
+                               uint64_t rows, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim,
+                               float eps, int apply_rope,
+                               void* k_cache, void* v_cache, uint64_t cache_rows, int is_ring, int kv_q8);
+int sd_op_muse_qk_norm_rope_kv_tree(void* handle, float* q, const float* k, const float* v,
+                                    const float* q_norm_w, const float* k_norm_w,
+                                    const int32_t* positions, const int32_t* rope_positions, const float* rope_freqs,
+                                    uint64_t rows, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim,
+                                    float eps, int apply_rope,
+                                    void* k_cache, void* v_cache, uint64_t cache_rows, int is_ring, int kv_q8);
+int sd_op_muse_dflash_qk_norm_rope_kv(void* handle, float* q, float* k, const float* v,
+                                      const float* q_norm_w, const float* k_norm_w,
+                                      const int32_t* positions, const float* rope_freqs,
+                                      uint64_t rows, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim,
+                                      float eps, void* k_ring, void* v_ring, uint64_t window);
+int sd_op_muse_post_add_pre_norm(void* handle, const float* sub_out, const float* post_w, float post_eps,
+                                 float* x, const float* pre_w, float pre_eps, float* out_normed,
+                                 uint64_t rows, uint64_t width);
+int sd_op_muse_post_add_pre_norm_part(void* handle, int channel, const float* sub_part,
+                                      const float* post_w, float post_eps, float* x,
+                                      const float* pre_w, float pre_eps, float* out_normed,
+                                      uint64_t rows, uint64_t width);
+int sd_op_muse_tap_copy(void* handle, const float* x, float* tap,
+                        uint64_t rows, uint64_t width, uint64_t t_cnt, uint64_t slot);
+int sd_op_muse_tap_compact(void* handle, float* tap, uint64_t max_rows, uint64_t feat_dim,
+                           const uint32_t* path, uint64_t keep);
+int sd_muse_kv_table_init(void* handle, void* table_buf, const void* const* k_caches, const void* const* v_caches,
+                          const uint64_t* cache_rows, const int* is_ring, const int* kv_q8,
+                          uint64_t layers, uint64_t kv_heads);
+int sd_op_muse_kv_compact_batch(void* handle, const void* table_buf, uint64_t layers, uint64_t kv_heads,
+                                uint64_t pos0, const uint32_t* path, uint64_t keep);
+int sd_op_muse_gqa_attention(void* handle, const float* q, const void* k_cache, const void* v_cache,
+                             uint64_t cache_rows, const int32_t* positions, uint64_t window,
+                             const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
+                             uint64_t head_dim, float scale, int kv_q8, float* scratch, uint64_t scratch_bytes,
+                             float* out);
+int sd_op_muse_gqa_attention_tree(void* handle, const float* q, const void* k_cache, const void* v_cache,
+                                  uint64_t cache_rows, const int32_t* positions, const int32_t* rope_positions,
+                                  const uint8_t* tree_ancestors, uint64_t window,
+                                  const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
+                                  uint64_t head_dim, float scale, int kv_q8, float* scratch, uint64_t scratch_bytes,
+                                  float* out);
+int sd_op_muse_gqa_attention_prefill(void* handle, const float* q, const void* k_cache, const void* v_cache,
+                                     uint64_t cache_rows, const int32_t* positions, uint64_t pos0, uint64_t window,
+                                     const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
+                                     uint64_t head_dim, float scale, int kv_q8, float* scratch, uint64_t scratch_bytes,
+                                     float* out);
+int sd_op_muse_logit_softcap(void* handle, float* logits, uint64_t count, float scale, float softcap);
+int sd_op_muse_dflash_conv(void* handle, const float* x, const float* dyn, const float* base_kernel,
+                           uint64_t rows, uint64_t width, uint64_t group_size,
+                           int stage, int accumulate, float* out);
+int sd_op_muse_dflash_conv_part(void* handle, int channel, const float* x_part, const float* dyn,
+                                const float* base_kernel, uint64_t rows, uint64_t width,
+                                uint64_t group_size, int stage, int accumulate, float* out);
+int sd_op_muse_dflash_attn(void* handle, const float* q, const float* k_block, const float* v_block,
+                           const void* k_ring, const void* v_ring, const uint64_t* params,
+                           uint64_t window, uint64_t rows, uint64_t heads, uint64_t kv_heads,
+                           uint64_t head_dim, float scale, int causal,
+                           float* scratch, uint64_t scratch_bytes, float* out);
+int sd_op_muse_topk_rows(void* handle, const float* logits, uint64_t rows, uint64_t cols,
+                         uint64_t k, uint32_t col_offset, float* scratch, uint64_t scratch_bytes,
+                         float* out_vals, uint32_t* out_ids);
+int sd_op_muse_topk_rows_z(void* handle, const float* logits, uint64_t rows, uint64_t cols,
+                           uint64_t k, uint32_t col_offset, float inv_temp,
+                           float* scratch, uint64_t scratch_bytes,
+                           float* out_vals, uint32_t* out_ids, float* out_z);
+int sd_op_muse_wmma_linears(void* handle, const sd_linear* items, uint64_t count,
+                            uint64_t steps, uint64_t input_stride, uint64_t output_stride,
+                            float* scratch, uint64_t scratch_bytes);
+int sd_op_muse_wmma_linear_send(void* handle, int channel, const void* weights, int kind,
+                                uint64_t rows, uint64_t cols, const float* input,
+                                uint64_t steps, float* output);
+int sd_op_muse_dma_prefetch(void* handle, void* dst_vram, const void* src_host_state,
+                            uint64_t bytes, uint32_t slot);
+int sd_op_muse_dma_wait(void* handle, uint32_t slot);
+int sd_op_muse_dma_release(void* handle, uint32_t slot);
+int sd_op_muse_vision_layer_norm(void* handle, const float* x, const float* weight, const float* bias,
+                                 uint64_t rows, uint64_t width, float eps, float* out);
+int sd_op_muse_vision_bias_rope_qkv(void* handle, const float* q, const float* k, const float* v,
+                                    const float* bq, const float* bk, const float* bv,
+                                    const int32_t* pos_w, const int32_t* pos_h,
+                                    uint64_t rows, uint64_t heads, uint64_t head_dim, float theta,
+                                    void* q_out, void* k_out, void* v_out);
+int sd_op_muse_vision_attn(void* handle, const void* q, const void* k, const void* v,
+                           const uint64_t* win_offsets, const uint64_t* win_lens, uint64_t n_windows,
+                           uint64_t rows, uint64_t heads, uint64_t head_dim,
+                           void* scratch, uint64_t scratch_bytes, float* out);
+int sd_op_muse_vision_bias_gelu(void* handle, const float* x, const float* bias,
+                                uint64_t rows, uint64_t width, float* out);
+int sd_op_muse_vision_res_add_bias(void* handle, float* x, const float* y, const float* bias,
+                                   uint64_t rows, uint64_t width);
+int sd_op_muse_vision_pixel_shuffle(void* handle, const float* x, const int32_t* gather,
+                                    uint64_t n_out, uint64_t width, float* out);
+int sd_op_muse_kv_transfer_batch(void* handle, const void* const* dev_ptrs, void* const* host_ptrs,
+                                 const uint64_t* bytes, uint64_t count, int to_host, int sync);
+int sd_op_muse_swiglu_half(void* handle, const float* gate, const float* up,
+                           uint64_t rows, uint64_t width, void* out_half);
+int sd_op_muse_sum_half_start(void* const* handles, const float* const* parts,
+                              void* const* half_self, void* const* half_inbox,
+                              uint64_t devices, uint64_t count);
+int sd_op_muse_sum_half_finish(void* const* handles, float* const* outs,
+                               const void* const* half_self, const void* const* half_inbox,
+                               uint64_t devices, uint64_t count);
 
 #ifdef __cplusplus
 }

@@ -507,6 +507,17 @@ void* sd_create(int ordinal, uint64_t budget) {
                 blas_check(hipblasSetMathMode(handle, HIPBLAS_DEFAULT_MATH));
             }
         }
+        // Pre-allocate route_counter and q8_stage outside stream capture so multi-GPU sd_graph_begin
+        // never invokes hipMalloc while a sibling GPU stream is already capturing.
+        if (budget_available(*value) >= 4 + allocation_tail) {
+            value->route_counter = static_cast<unsigned*>(allocate(*value, 4));
+            check(hipMemsetAsync(value->route_counter, 0, 4, value->stream));
+        }
+        constexpr size_t q8_stage_cap = size_t(2) << 20; // 2 MiB: holds up to 16 x 32768 Q8 vectors
+        if (budget_available(*value) >= q8_stage_cap + allocation_tail) {
+            value->q8_stage = static_cast<uint32_t*>(allocate(*value, q8_stage_cap));
+            value->q8_stage_bytes = q8_stage_cap;
+        }
         return value.release();
     } catch (const std::exception& e) { last_error = e.what(); return nullptr; }
 }
@@ -1362,13 +1373,18 @@ int sd_gemm_options(void* handle, uint64_t minimum_batch, int half_precision) {
 int sd_decode_options(void* handle, int flags) {
     try {
         auto& value = device(handle);
-        if (flags & ~7) throw std::runtime_error("invalid Straydog decode options");
+        if (flags & ~15) throw std::runtime_error("invalid Straydog decode options");
         value.q8_decode = (flags & 1) && value.rdna4;
 #if defined(__HIPCC__)
         value.q8_wide = (flags & 4) && value.rdna4;
 #else
         // (dp4a, sm_61 and later: every architecture this is built for)
         value.q8_wide = (flags & 4) != 0;
+#endif
+#if defined(__HIPCC__)
+        value.q8_wmma = (flags & 8) && value.rdna4;
+#else
+        value.q8_wmma = (flags & 8) && value.mma_f16;
 #endif
         value.half_decode = (flags & 2) && value.rdna4;
         expert_q8_scratch_make(value);

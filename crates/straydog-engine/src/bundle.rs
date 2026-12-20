@@ -27,6 +27,10 @@ pub const DEEPSEEK_1214: &str = "DeepSeek-V4.1-Flash-1214";
 pub const RETIRED: [&str; 1] = [DEEPSEEK];
 /// Inkling-2-Mini, read on demand from its one GGUF (crate::arch::inkling2).
 pub const INKLING: &str = "Inkling-2-Mini";
+/// NemoChonk-Nano-95B-A7B-Preview, read on demand from its GGUF shards (crate::arch::nemochonk).
+pub const NEMOCHONK: &str = "NemoChonk-Nano-95B-A7B-Preview";
+/// Muse-Glimmer-1.5-30B, read on demand from its GGUF (crate::arch::muse_glimmer).
+pub const MUSE_GLIMMER: &str = "Muse-Glimmer-1.5-30B";
 /// The bundles' providers: who quantized the model.
 pub const ISTA: &str = "ISTA-DASLab";
 pub const UNSLOTH: &str = "Unsloth";
@@ -113,13 +117,19 @@ pub fn register_local(root: &std::path::Path) -> Result<Id, String> {
     }
     // The model: the first part of the one GGUF (or split GGUF) of an architecture the engine computes; its parts by their split
     // numbers, every one there.
-    const COMPUTED: [&str; 3] = ["qwen4exp", "deepseek41", crate::arch::inkling2::ARCHITECTURE];
+    const COMPUTED: [&str; 5] = [
+        "qwen4exp",
+        "deepseek41",
+        crate::arch::inkling2::ARCHITECTURE,
+        crate::arch::nemochonk::ARCHITECTURE,
+        crate::arch::muse_glimmer::ARCHITECTURE,
+    ];
     let firsts: Vec<usize> = (0..headers.len())
         .filter(|&at| COMPUTED.contains(&headers[at].1.architecture.as_str()) && headers[at].1.shard_index == 0).collect();
     let first = match firsts[..] {
         [at] => at,
         [] => return Err(format!("{} holds no GGUF of a model Straydog computes (Qwen3.8's or Qwen4's, qwen4exp; DeepSeek-V4.1's, deepseek41; \
-                                  Inkling-2-Mini's, inkling2_loop)",
+                                  Inkling-2-Mini's, inkling2_loop; NemoChonk's, nemochonk; Muse-Glimmer's, muse-glimmer)",
                                  root.display())),
         _ => return Err(format!("{} holds more than one model: {}", root.display(),
                                 firsts.iter().map(|&at| headers[at].0.name.as_str()).collect::<Vec<_>>().join(", "))),
@@ -150,15 +160,28 @@ pub fn register_local(root: &std::path::Path) -> Result<Id, String> {
     }
     let first = shards[0].1.clone();
     let deepseek = architecture == "deepseek41";
-    // (Inkling-2-Mini: read on demand from its GGUF alone, as DeepSeek-V4.1 is)
+    // (Inkling-2-Mini and NemoChonk: read on demand from their GGUFs alone, as DeepSeek-V4.1 is)
     let inkling = architecture == crate::arch::inkling2::ARCHITECTURE;
+    let nemochonk = architecture == crate::arch::nemochonk::ARCHITECTURE;
+    let muse = architecture == crate::arch::muse_glimmer::ARCHITECTURE;
+    let on_demand_arch = deepseek || inkling || nemochonk || muse;
     // (Qwen's shape by its declared sizes; DeepSeek-V4.1's hyperparameters are read again when the model is placed, where a bundle that keeps
     // Engram's in tensors gives them)
-    let shape = if deepseek || inkling { None } else { Some(crate::shape::Shape::of(&first)?) };
+    let shape = if on_demand_arch { None } else { Some(crate::shape::Shape::of(&first)?) };
     let is_1214 = deepseek
         && (first.metadata.get("general.version").and_then(|value| value.text()) == Some("1214")
             || first.metadata.get("general.name").and_then(|value| value.text()).is_some_and(|name| name.contains("1214")));
-    let model = if inkling { INKLING } else if is_1214 { DEEPSEEK_1214 } else { shape.map_or(DEEPSEEK, |shape| shape.model) };
+    let model = if muse {
+        MUSE_GLIMMER
+    } else if nemochonk {
+        NEMOCHONK
+    } else if inkling {
+        INKLING
+    } else if is_1214 {
+        DEEPSEEK_1214
+    } else {
+        shape.map_or(DEEPSEEK, |shape| shape.model)
+    };
     // A DeepSeek-V4.1 bundle's Engram files beside it, read on demand as its shards are.
     let sidecars: Vec<Sidecar> = if deepseek {
         headers.iter().filter(|(asset, header)| header.architecture == ENGRAM_ARCHITECTURE
@@ -167,7 +190,7 @@ pub fn register_local(root: &std::path::Path) -> Result<Id, String> {
     } else {
         Vec::new()
     };
-    let resources = if deepseek || inkling { Vec::new() } else {
+    let resources = if on_demand_arch { Vec::new() } else {
         ["tokenizer.json", "chat_template.jinja", "config.json"].map(|name| {
             let bytes = std::fs::metadata(root.join(name)).map_err(|exc| format!("{}: {name} is needed beside the model: {exc}", root.display()))?.len();
             Ok::<_, String>(Asset { name: name.to_string(), bytes, sha256: String::new() })
@@ -194,6 +217,12 @@ pub fn register_local(root: &std::path::Path) -> Result<Id, String> {
         // (Inkling-2-Mini: the K and V rows of its 8 full-attention layer slots in FP16; the 40 sliding-window slots keep rings of the
         // window and a batch whatever the context)
         None if inkling => 8 * 2 * 1024 * 2,
+        None if nemochonk => crate::arch::nemochonk::Hparams::from_header(&first)
+            .map(|hp| hp.kv_bytes_per_token())
+            .unwrap_or(10_240),
+        None if muse => crate::arch::muse_glimmer::Hparams::from_header(&first)
+            .map(|hp| hp.full_kv_bytes_per_position())
+            .unwrap_or(13 * 2 * 256 * 2),
         None => match crate::arch::deepseek41::Hparams::from_header(&first) {
             Ok(hp) => hp.layers.iter().enumerate()
                 .filter_map(|(layer, plan)| plan.compressed.filter(|compressed| compressed.kv_source == layer))
@@ -204,13 +233,13 @@ pub fn register_local(root: &std::path::Path) -> Result<Id, String> {
     };
     let footprint = Footprint { dense, experts, tables, state_per_token };
     // (Qwen3.8's MTP drafter is a file of its own, pinned: an unpinned bundle of it reads the pinned drafter as a pinned one does)
-    let drafter = if deepseek || inkling { None } else {
+    let drafter = if on_demand_arch { None } else {
         BUNDLES.into_iter().find(|id| id.model == model && !id.is_on_demand()).map(bundle).transpose()?.and_then(|pinned| pinned.drafter)
     };
     let label = root.file_name().and_then(|name| name.to_str()).filter(|name| !name.is_empty()).unwrap_or("unpinned");
     let id = Id { model, provider: LOCAL, quant: Box::leak(label.to_string().into_boxed_str()) };
     let shard_assets: Vec<Asset> = shards.into_iter().map(|(asset, _)| asset).collect();
-    let on_demand = (deepseek || inkling).then(|| OnDemand {
+    let on_demand = on_demand_arch.then(|| OnDemand {
         model: model.to_string(), architecture: architecture.clone(), quantization: id.quant.to_string(), shards: shard_assets.clone(),
         verity: vec![String::new(); shard_assets.len()], resources: Vec::new(), sidecars,
     });
@@ -318,7 +347,7 @@ impl Id {
 
     /// Whether its shards are read on demand (DeepSeek-V4.1's) rather than loaded whole (Qwen3.8's).
     pub fn is_on_demand(self) -> bool {
-        self.model == DEEPSEEK || self.model == DEEPSEEK_1214 || self.model == INKLING
+        self.model == DEEPSEEK || self.model == DEEPSEEK_1214 || self.model == INKLING || self.model == NEMOCHONK || self.model == MUSE_GLIMMER
     }
 
     /// Whether no release pins it ([`LOCAL`]): its files are read as they are.
@@ -1235,6 +1264,8 @@ pub fn context_limit(id: Id) -> Result<usize, String> {
     match architecture_of(id)?.as_str() {
         "deepseek41" => Ok(crate::arch::deepseek41::CONTEXT_LIMIT),
         crate::arch::inkling2::ARCHITECTURE => Ok(crate::arch::inkling2::CONTEXT_LIMIT),
+        crate::arch::nemochonk::ARCHITECTURE => Ok(crate::arch::nemochonk::CONTEXT_LIMIT),
+        crate::arch::muse_glimmer::ARCHITECTURE => Ok(crate::arch::muse_glimmer::CONTEXT_LIMIT),
         _ => crate::shape::of_model(id.model).map(|shape| shape.context).ok_or_else(|| format!("unsupported Straydog bundle: {id}")),
     }
 }

@@ -482,7 +482,7 @@ mod engine_variables_tests {
     use std::path::{Path, PathBuf};
 
     /// What the engine's code reads that no worker needs, and why: a test's own paths, set by hand where the test runs in-process.
-    const TEST_ONLY: [(&str, &str); 10] = [
+    const TEST_ONLY: [(&str, &str); 12] = [
         ("STRAYDOG_QWEN4_EARLIER", "the earlier-version test's copy of Qwen4-35B-A3B's 12-04 first shard (bundle.rs)"),
         ("STRAYDOG_UNLISTED_SOURCE", "the unpinned-bundle test's source of Qwen4 files to link (bundle.rs)"),
         ("STRAYDOG_UNLISTED_DS_SOURCE", "the unpinned-bundle test's source of DeepSeek-V4.1 shards to link (bundle.rs)"),
@@ -493,6 +493,8 @@ mod engine_variables_tests {
         ("STRAYDOG_DRAFTER", "the layer-order diagnostic test's drafter (layer_prefill_diagnostics.rs)"),
         ("STRAYDOG_LAYER_MODEL", "the layer-order diagnostic test's model directory (layer_prefill_diagnostics.rs)"),
         ("STRAYDOG_LAYER_DIAGNOSTIC_OUT", "the layer-order diagnostic test's output directory (layer_prefill_diagnostics.rs)"),
+        ("STRAYDOG_NEMOCHONK_DIR", "the real-GGUF metadata and template test's NemoChonk model directory (arch/nemochonk/mod.rs)"),
+        ("STRAYDOG_MUSE_GLIMMER_DIR", "the real-GGUF metadata test's Muse-Glimmer model directory (arch/muse_glimmer/mod.rs)"),
     ];
 
     /// What the worker's own code reads beside the engine's.

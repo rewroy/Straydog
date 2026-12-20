@@ -15,7 +15,7 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use futures::stream::{self, StreamExt};
 use serde_json::{json, Map, Value};
-use straydog_engine::reply::{dsml_calls_at_end, InklingSplitter, Markup, ReasoningSplitter, StopMatcher, ToolCall, ToolCallSplitter, ToolPiece};
+use straydog_engine::reply::{dsml_calls_at_end, InklingSplitter, Markup, MuseControl, MuseGlimmerSplitter, NemoChonkSplitter, NemoControl, ReasoningSplitter, StopMatcher, ToolCall, ToolCallSplitter, ToolPiece};
 
 use crate::request::Shape;
 use crate::{ApiError, Generation};
@@ -35,10 +35,12 @@ pub(crate) async fn respond(generation: Generation, shape: Shape, model: &str) -
         // (DeepSeek-V4.1's, Qwen4's, and Qwen3.8's workers mark reasoning's end at the template's own `</think>` added token)
         reasoning: match shape.markup {
             Markup::Dsml | Markup::Qwen4 | Markup::Qwen => ReasoningSplitter::with_markup(shape.thinking, shape.markup).ending_by_token(),
-            // (Inkling-2-Mini's segments are split by `inkling`: no reasoning is held here)
-            Markup::Inkling => ReasoningSplitter::with_markup(false, Markup::Qwen),
+            // (Inkling-2-Mini's, NemoChonk's, and Muse-Glimmer's segments are split by their own splitters)
+            Markup::Inkling | Markup::NemoChonk | Markup::MuseGlimmer => ReasoningSplitter::with_markup(false, Markup::Qwen),
         },
         inkling: (shape.markup == Markup::Inkling).then(InklingSplitter::new),
+        nemochonk: (shape.markup == Markup::NemoChonk).then(NemoChonkSplitter::new),
+        muse: (shape.markup == Markup::MuseGlimmer).then(|| MuseGlimmerSplitter::new(shape.tools.as_ref())),
         tools: {
             let tools = ToolCallSplitter::with_markup(shape.tools.as_ref(), shape.markup);
             if shape.tool_writing { tools.writing() } else { tools }
@@ -87,6 +89,10 @@ struct Reply {
     calls: Vec<ToolCall>,
     /// Inkling-2-Mini's reply, split by its own segment tokens in place of `reasoning` and `tools`.
     inkling: Option<InklingSplitter>,
+    /// NemoChonk's reply, split by `[THINK]`/`[/THINK]`/`[TOOL_CALLS]`/`[ARGS]` in place of `reasoning` and `tools`.
+    nemochonk: Option<NemoChonkSplitter>,
+    /// Muse-Glimmer's reply, split by `<|start|>`/`<|message|>`/`<|eom|>`/`<|eot|>` and ATEM XML.
+    muse: Option<MuseGlimmerSplitter>,
     /// A DSML reply's reasoning while it has not ended, where tools were offered: if the reply ends there on a whole block of tool calls
     /// (the model wrote its calls in its thinking and no `</think>` before them), those calls are taken as the reply's ([`dsml_calls_at_end`]).
     open_thought: Option<String>,
@@ -101,6 +107,28 @@ impl Reply {
     fn split(&mut self, text: &str) -> Vec<Delta> {
         if let Some(inkling) = self.inkling.as_mut() {
             let (content, thought) = inkling.feed(text);
+            let mut deltas = Vec::new();
+            if !thought.is_empty() {
+                deltas.push(Delta::Reasoning(thought));
+            }
+            if !content.is_empty() {
+                deltas.push(Delta::Content(content));
+            }
+            return deltas;
+        }
+        if let Some(nemo) = self.nemochonk.as_mut() {
+            let (content, thought) = nemo.feed_text(text);
+            let mut deltas = Vec::new();
+            if !thought.is_empty() {
+                deltas.push(Delta::Reasoning(thought));
+            }
+            if !content.is_empty() {
+                deltas.push(Delta::Content(content));
+            }
+            return deltas;
+        }
+        if let Some(muse) = self.muse.as_mut() {
+            let (content, thought) = muse.feed_text(text);
             let mut deltas = Vec::new();
             if !thought.is_empty() {
                 deltas.push(Delta::Reasoning(thought));
@@ -142,6 +170,36 @@ impl Reply {
         deltas
     }
 
+    fn nemo_control(&mut self, ctrl: NemoControl) -> Vec<Delta> {
+        let held = self.stop.finish();
+        let mut deltas = self.split(&held);
+        if let Some(nemo) = self.nemochonk.as_mut() {
+            let (content, thought) = nemo.control(ctrl);
+            if !thought.is_empty() {
+                deltas.push(Delta::Reasoning(thought));
+            }
+            if !content.is_empty() {
+                deltas.push(Delta::Content(content));
+            }
+        }
+        deltas
+    }
+
+    fn muse_control(&mut self, ctrl: MuseControl) -> Vec<Delta> {
+        let held = self.stop.finish();
+        let mut deltas = self.split(&held);
+        if let Some(muse) = self.muse.as_mut() {
+            let (content, thought) = muse.control(ctrl);
+            if !thought.is_empty() {
+                deltas.push(Delta::Reasoning(thought));
+            }
+            if !content.is_empty() {
+                deltas.push(Delta::Content(content));
+            }
+        }
+        deltas
+    }
+
     /// Everything still held back once the text has ended (`cut`: by a token limit, not the model).
     fn finish(&mut self, cut: bool) -> Vec<Delta> {
         self.tools.cut = cut || self.stop.stopped;
@@ -151,6 +209,40 @@ impl Reply {
             let (content, thought, calls) = inkling.finish();
             if inkling.dropped > 0 {
                 eprintln!("WARN Straydog released {} tool call(s) of a reply as text: their JSON did not parse", inkling.dropped);
+            }
+            if !thought.is_empty() {
+                deltas.push(Delta::Reasoning(thought));
+            }
+            if !content.is_empty() {
+                deltas.push(Delta::Content(content));
+            }
+            if !calls.is_empty() {
+                self.calls = calls.clone();
+                deltas.push(Delta::Calls(calls));
+            }
+            return deltas;
+        }
+        if let Some(nemo) = self.nemochonk.as_mut() {
+            let (content, thought, calls) = nemo.finish();
+            if nemo.dropped > 0 {
+                eprintln!("WARN Straydog released {} tool call(s) of a reply as text: their JSON did not parse", nemo.dropped);
+            }
+            if !thought.is_empty() {
+                deltas.push(Delta::Reasoning(thought));
+            }
+            if !content.is_empty() {
+                deltas.push(Delta::Content(content));
+            }
+            if !calls.is_empty() {
+                self.calls = calls.clone();
+                deltas.push(Delta::Calls(calls));
+            }
+            return deltas;
+        }
+        if let Some(muse) = self.muse.as_mut() {
+            let (content, thought, calls) = muse.finish();
+            if muse.dropped > 0 {
+                eprintln!("WARN Straydog released {} tool call(s) of a reply as text: their ATEM XML did not parse", muse.dropped);
             }
             if !thought.is_empty() {
                 deltas.push(Delta::Reasoning(thought));
@@ -263,6 +355,37 @@ impl Completion {
                     let deltas = self.reply.end_reasoning();
                     if !deltas.is_empty() {
                         return Ok(Step::Deltas(deltas));
+                    }
+                }
+                Some("nemo_control") => {
+                    let ctrl = match event["kind"].as_str() {
+                        Some("think_open") => Some(NemoControl::ThinkOpen),
+                        Some("think_close") => Some(NemoControl::ThinkClose),
+                        Some("tool_calls") => Some(NemoControl::ToolCalls),
+                        Some("call_id") => Some(NemoControl::CallId),
+                        Some("args") => Some(NemoControl::Args),
+                        _ => None,
+                    };
+                    if let Some(ctrl) = ctrl {
+                        let deltas = self.reply.nemo_control(ctrl);
+                        if !deltas.is_empty() {
+                            return Ok(Step::Deltas(deltas));
+                        }
+                    }
+                }
+                Some("muse_control") => {
+                    let ctrl = match event["kind"].as_str() {
+                        Some("start") => Some(MuseControl::Start),
+                        Some("message") => Some(MuseControl::Message),
+                        Some("eom") => Some(MuseControl::Eom),
+                        Some("eot") => Some(MuseControl::Eot),
+                        _ => None,
+                    };
+                    if let Some(ctrl) = ctrl {
+                        let deltas = self.reply.muse_control(ctrl);
+                        if !deltas.is_empty() {
+                            return Ok(Step::Deltas(deltas));
+                        }
                     }
                 }
                 Some("progress") => {

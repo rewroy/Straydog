@@ -588,11 +588,15 @@ impl Policy {
     }
 }
 
-/// Host-side rank-256 bilinear candidate selector over the BF16 predecessor/successor
-/// codebooks (`[VOCABULARY, SELECTOR_RANK]`, little-endian BF16).
+/// Host-side rank-256 bilinear candidate selector over the predecessor/successor
+/// codebooks (`[VOCABULARY, SELECTOR_RANK]`, BF16 or quantized e.g. Q8_0).
 pub struct CandidateSelector<'a> {
     predecessor: &'a [u8],
+    pred_kind: u32,
+    pred_row_bytes: usize,
     successor: &'a [u8],
+    succ_kind: u32,
+    succ_row_bytes: usize,
     vocab: usize,
     rank: usize,
 }
@@ -603,15 +607,41 @@ impl<'a> CandidateSelector<'a> {
     }
 
     pub fn with_dims(predecessor: &'a [u8], successor: &'a [u8], vocab: usize, rank: usize) -> Result<Self, String> {
-        let expected = vocab.checked_mul(rank).and_then(|n| n.checked_mul(2))
-            .ok_or_else(|| "DFlash2 codebook dimensions overflow".to_string())?;
-        if predecessor.len() != expected || successor.len() != expected {
+        Self::with_kinds(predecessor, 30, successor, 30, vocab, rank)
+    }
+
+    pub fn with_kinds(
+        predecessor: &'a [u8],
+        pred_kind: u32,
+        successor: &'a [u8],
+        succ_kind: u32,
+        vocab: usize,
+        rank: usize,
+    ) -> Result<Self, String> {
+        let pred_row_bytes = crate::formats::matrix_bytes(pred_kind, 1, rank)
+            .ok_or_else(|| format!("unsupported DFlash2 predecessor codebook format {pred_kind} for rank {rank}"))?;
+        let succ_row_bytes = crate::formats::matrix_bytes(succ_kind, 1, rank)
+            .ok_or_else(|| format!("unsupported DFlash2 successor codebook format {succ_kind} for rank {rank}"))?;
+        let exp_pred = vocab.checked_mul(pred_row_bytes)
+            .ok_or_else(|| "DFlash2 predecessor codebook dimensions overflow".to_string())?;
+        let exp_succ = vocab.checked_mul(succ_row_bytes)
+            .ok_or_else(|| "DFlash2 successor codebook dimensions overflow".to_string())?;
+        if predecessor.len() != exp_pred || successor.len() != exp_succ {
             return Err(format!(
-                "DFlash2 codebook size mismatch: predecessor={} successor={} expected={expected}",
+                "DFlash2 codebook size mismatch: predecessor={} (expected {exp_pred}, kind {pred_kind}) successor={} (expected {exp_succ}, kind {succ_kind})",
                 predecessor.len(), successor.len()
             ));
         }
-        Ok(Self { predecessor, successor, vocab, rank })
+        Ok(Self {
+            predecessor,
+            pred_kind,
+            pred_row_bytes,
+            successor,
+            succ_kind,
+            succ_row_bytes,
+            vocab,
+            rank,
+        })
     }
 
     #[inline]
@@ -620,24 +650,46 @@ impl<'a> CandidateSelector<'a> {
         f32::from_bits(u32::from(bits) << 16)
     }
 
+    #[inline]
+    fn decode_row(bytes: &[u8], kind: u32, row_bytes: usize, row: usize, out: &mut [f32]) {
+        if kind == 30 {
+            let base = row * out.len();
+            for (r, slot) in out.iter_mut().enumerate() {
+                *slot = Self::bf16_at(bytes, base + r);
+            }
+        } else {
+            let start = row * row_bytes;
+            let _ = crate::formats::decode_slice(kind, &bytes[start..start + row_bytes], out);
+        }
+    }
+
     /// Score `candidates` `(unary_logit, token_id)` for one block position given the
     /// previously chosen `pred_token` and the position's projected hidden vector
     /// `h_proj` (`len == rank`). Returns `(score, token_id)` sorted descending by score
     /// (ties broken by lower token id, matching `sampling`).
     pub fn score_candidates(&self, pred_token: u32, h_proj: &[f32], candidates: &[(f32, u32)]) -> Vec<(f32, u32)> {
         debug_assert_eq!(h_proj.len(), self.rank);
-        let pred_row = (pred_token as usize).min(self.vocab.saturating_sub(1)) * self.rank;
+        let pred_row = (pred_token as usize).min(self.vocab.saturating_sub(1));
         let mut weighted = vec![0.0f32; self.rank];
+        Self::decode_row(self.predecessor, self.pred_kind, self.pred_row_bytes, pred_row, &mut weighted);
         for r in 0..self.rank {
-            weighted[r] = Self::bf16_at(self.predecessor, pred_row + r) * h_proj[r];
+            weighted[r] *= h_proj[r];
         }
+        let mut succ_buf = if self.succ_kind == 30 { Vec::new() } else { vec![0.0f32; self.rank] };
         let mut scored = Vec::with_capacity(candidates.len());
         for &(unary, token) in candidates {
             let dot = if (token as usize) < self.vocab {
-                let succ_row = (token as usize) * self.rank;
                 let mut acc = 0.0f32;
-                for r in 0..self.rank {
-                    acc += weighted[r] * Self::bf16_at(self.successor, succ_row + r);
+                if self.succ_kind == 30 {
+                    let succ_row = (token as usize) * self.rank;
+                    for r in 0..self.rank {
+                        acc += weighted[r] * Self::bf16_at(self.successor, succ_row + r);
+                    }
+                } else {
+                    Self::decode_row(self.successor, self.succ_kind, self.succ_row_bytes, token as usize, &mut succ_buf);
+                    for r in 0..self.rank {
+                        acc += weighted[r] * succ_buf[r];
+                    }
                 }
                 acc
             } else {
@@ -882,5 +934,39 @@ mod tests {
         // Profitable probe (2 accepted tokens in 15ms vs 30ms without drafting) resumes immediately.
         policy.record_pass(2, 2, 15.0 / 1e3, 3.0 / 1e3);
         assert!(policy.should_draft());
+    }
+
+    #[test]
+    fn q8_0_codebook_selector_matches_bf16() {
+        let vocab = 8usize;
+        let rank = 64usize; // 2 Q8_0 blocks of 32
+        let mut pred_q8 = Vec::new();
+        let mut succ_q8 = Vec::new();
+        let mut pred_bf16 = Vec::new();
+        let mut succ_bf16 = Vec::new();
+        let f16_one: [u8; 2] = 0x3C00u16.to_le_bytes(); // 1.0f16
+        for v in 0..vocab {
+            for b in 0..(rank / 32) {
+                pred_q8.extend_from_slice(&f16_one);
+                succ_q8.extend_from_slice(&f16_one);
+                for j in 0..32 {
+                    let pv = (((v * 7 + b * 3 + j) % 11) as i8) - 5;
+                    let sv = (((v * 5 + b * 11 + j) % 9) as i8) - 4;
+                    pred_q8.push(pv as u8);
+                    succ_q8.push(sv as u8);
+                    let pbits = ((pv as f32).to_bits() >> 16) as u16;
+                    let sbits = ((sv as f32).to_bits() >> 16) as u16;
+                    pred_bf16.extend_from_slice(&pbits.to_le_bytes());
+                    succ_bf16.extend_from_slice(&sbits.to_le_bytes());
+                }
+            }
+        }
+        let h_proj: Vec<f32> = (0..rank).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
+        let cands: Vec<(f32, u32)> = (0..vocab).map(|v| (v as f32 * 0.5, v as u32)).collect();
+        let sel_bf16 = CandidateSelector::with_dims(&pred_bf16, &succ_bf16, vocab, rank).unwrap();
+        let sel_q8 = CandidateSelector::with_kinds(&pred_q8, 8, &succ_q8, 8, vocab, rank).unwrap();
+        for pred in 0..vocab as u32 {
+            assert_eq!(sel_q8.score_candidates(pred, &h_proj, &cands), sel_bf16.score_candidates(pred, &h_proj, &cands));
+        }
     }
 }

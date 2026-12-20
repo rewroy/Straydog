@@ -36,6 +36,19 @@ pub struct Proposal {
     pub probabilities: Vec<f32>,
 }
 
+/// A deterministic speculative draft tree rooted at `anchor` (`tokens[0]`), ordered topologically
+/// (`0 <= parents[i] < i` for `i >= 1`, `len <= 16`). Verified in one single-pass GPU forward call
+/// using `depths` for RoPE/logical causal bounds and `ancestors` (`len * 16`, row-major depth -> node index)
+/// so each branch attends in the exact logical tile & lane order of sequential decode.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DraftTree {
+    pub tokens: Vec<u32>,
+    pub parents: Vec<i32>,
+    pub depths: Vec<u32>,
+    pub ancestors: Vec<u8>,
+    pub children: Vec<Vec<usize>>,
+}
+
 /// An engine's drawn drafts as [`sampling::accept_drawn`] asks about them: their probabilities came with the proposal, and the
 /// logits row of a rejected one is read from the engine then, for that one alone.
 struct Drawn<'a, E: Engines> {
@@ -162,6 +175,10 @@ pub trait Engines {
     fn encode_prepared(&mut self, _images: &[&crate::inkling_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
         Err("this model reads no images".into())
     }
+    /// Each Muse-Glimmer image's rows ([`crate::muse_vision::ROW`] values a token, in reading order).
+    fn encode_muse(&mut self, _images: &[&crate::muse_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
+        Err("this model reads no images".into())
+    }
     /// The rows the next passes embed at image positions: each span's first position and its rows.
     fn set_images(&mut self, _spans: Vec<(usize, std::sync::Arc<Vec<f32>>)>) {}
     /// Copies of the sequence state the engines keep ([`Engines::checkpoint`]); none: a session
@@ -237,6 +254,13 @@ pub trait Engines {
     fn draft(&mut self, _anchor: u32, _max: usize, _draw: Option<Draw>) -> Result<Option<Proposal>, String> {
         Ok(None)
     }
+    /// Optional sparse-distribution drafter for any non-greedy `Sampling` (including `top_p`, `top_k`,
+    /// `min_p`): returns `(tokens, sparse_distributions)` where each `sparse_distributions[i]` is the
+    /// normalized small support `Vec<(u32, f64)>` (`sum == 1.0`) from which `tokens[i]` was drawn.
+    /// Returning `Ok(None)` delegates to [`Engines::draft`].
+    fn draft_sparse(&mut self, _anchor: u32, _max: usize, _sampling: &Sampling, _seed: u64) -> Result<Option<(Vec<u32>, Vec<Vec<(u32, f64)>>)>, String> {
+        Ok(None)
+    }
     /// Read into `into` the logits row (the vocabulary wide) that the draft in `slot` of the last [`Engines::draft`] was drawn from
     /// the softmax of ([`Proposal::probabilities`]); asked for only when the target rejects that draft, before the next draft.
     fn drawn_row(&mut self, _slot: usize, _into: &mut Vec<f32>) -> Result<(), String> {
@@ -248,10 +272,76 @@ pub trait Engines {
     fn verify(&mut self, _tokens: &[u32]) -> Result<Vec<f32>, String> {
         Err("these engines verify no drafts".into())
     }
+    /// Like [`Engines::verify`], writing flat `[tokens.len() * vocab]` logits into a reusable
+    /// buffer `into` to avoid per-pass multi-megabyte allocation and zero-fill.
+    fn verify_into(&mut self, tokens: &[u32], into: &mut Vec<f32>) -> Result<(), String> {
+        *into = self.verify(tokens)?;
+        Ok(())
+    }
+    /// Optional fast-path verify returning sorted raw top-`top_k` `(logit, token_id)` per row
+    /// computed on GPU (avoiding full-vocabulary D2H readback). Returning `Ok(None)` falls back
+    /// to [`Engines::verify_into`]. When `Some` is returned, full logits remain readable via
+    /// [`Engines::last_verify_logits`] if a presence-penalty proof requires fallback.
+    fn verify_top(&mut self, _tokens: &[u32], _top_k: usize) -> Result<Option<Vec<Vec<(f32, u32)>>>, String> {
+        Ok(None)
+    }
+    /// Optional fast-path verify returning sorted raw top-`top_k` `(logit, token_id)` per row
+    /// together with each row's exact softmax partition sum `Z = sum_j exp((l_j - max) / temperature)`
+    /// computed on GPU for zero-copy `top_p` / `min_p` acceptance ([`sampling::try_accept_top_p`]).
+    /// Returning `Ok(None)` falls back to [`Engines::verify_into`].
+    fn verify_top_p(
+        &mut self,
+        _tokens: &[u32],
+        _top_k: usize,
+        _temperature: f64,
+    ) -> Result<Option<(Vec<Vec<(f32, u32)>>, Vec<f64>)>, String> {
+        Ok(None)
+    }
+    /// Name of the engine's speculative drafter for logs and telemetry (`"DSpark"` by default).
+    fn drafter_name(&self) -> &'static str {
+        "DSpark"
+    }
+    /// Read the full flat logits retained from the last [`Engines::verify_top`] call.
+    fn last_verify_logits(&mut self) -> Result<Vec<f32>, String> {
+        Err("these engines do not retain last verify logits".into())
+    }
     /// After a verify: keep the first `keep` of its tokens, the state as though only they had been
     /// fed.
     fn rewind(&mut self, _keep: usize) -> Result<(), String> {
         Err("these engines verify no drafts".into())
+    }
+    /// Optional deterministic speculative draft tree rooted at `anchor` (up to `max_nodes` nodes,
+    /// max depth `max_depth`). Returning `Ok(None)` uses linear drafting.
+    fn draft_tree(
+        &mut self,
+        _anchor: u32,
+        _max_nodes: usize,
+        _max_depth: usize,
+        _sampling: &Sampling,
+    ) -> Result<Option<DraftTree>, String> {
+        Ok(None)
+    }
+    /// Verify a [`DraftTree`] writing flat `[tree.tokens.len() * vocab]` logits into `into`.
+    fn verify_tree_into(&mut self, _tree: &DraftTree, _into: &mut Vec<f32>) -> Result<(), String> {
+        Err("these engines verify no draft trees".into())
+    }
+    /// Optional GPU top-K fast path for [`DraftTree`] verification.
+    fn verify_tree_top(&mut self, _tree: &DraftTree, _top_k: usize) -> Result<Option<Vec<Vec<(f32, u32)>>>, String> {
+        Ok(None)
+    }
+    /// Optional GPU top-K + softmax partition sum fast path for [`DraftTree`] verification.
+    fn verify_tree_top_p(
+        &mut self,
+        _tree: &DraftTree,
+        _top_k: usize,
+        _temperature: f64,
+    ) -> Result<Option<(Vec<Vec<(f32, u32)>>, Vec<f64>)>, String> {
+        Ok(None)
+    }
+    /// Compact and rewind state after verifying a [`DraftTree`], keeping the winning node path
+    /// `path` (`path[0] == 0`, strictly increasing) as contiguous positions `[pos0..pos0 + path.len())`.
+    fn rewind_tree(&mut self, _path: &[usize]) -> Result<(), String> {
+        Err("these engines verify no draft trees".into())
     }
 }
 
@@ -361,6 +451,12 @@ pub struct Settings {
     pub half_gemm: bool,
     /// Whether the model drafts with its bundle's DSpark drafter where the file is there: false with `draft_max = 0` given.
     pub drafts: bool,
+    /// Explicit speculative draft count (`--draft-max`), or 0 for the architecture's default.
+    pub draft_max: usize,
+    /// Optional explicit companion drafter path (`--model-draft` / `-md`); `None` auto-discovers beside the model.
+    pub drafter: Option<std::path::PathBuf>,
+    /// Optional explicit vision projector path (`--mmproj`); `None` auto-discovers beside the model where supported.
+    pub mmproj: Option<std::path::PathBuf>,
 }
 
 /// The sequence state saved where a prompt's reply began (or, the root, where its system prompt
@@ -653,9 +749,11 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                       mut constraint: Option<&mut Constraint>) -> Result<Decoded, String> {
     let mut rng = Rng::new(seed);
     let mut row = Vec::new();
+    let mut verify_buf = Vec::new();
     // (the seeds of a drafter's draws come from a generator of their own, so that the choices of this one are those of a
     // drafter that draws nothing)
     let mut draws = Rng::new(seed ^ 0x6472_6177_5eed_d5a2);
+    let mut sparse_seeds = Rng::new(seed ^ 0x7370_6172_7365_d5a2);
     let mut generated = Generated::new(vocabulary);
     let rows = engines.verify_rows();
     let mut ngrams = Ngrams::new();
@@ -678,6 +776,7 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
             break;
         }
         let mut probabilities = Vec::new();
+        let mut sparse_proposals: Vec<Vec<(u32, f64)>> = Vec::new();
         if rows > 1 {
             ngrams.push(next);
         }
@@ -695,22 +794,143 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
             }
             match lookup.filter(|&width| width > 0) {
                 Some(width) => (proposal[..width.min(max_new - done.emitted)].to_vec(), false),
-                None => match engines.draft(next, rows - 1, draw_for(sampling, &mut draws))? {
-                    Some(mut proposal) => {
+                None => {
+                    if constraint.is_none() {
+                        let max_depth = (rows - 1).min(max_new - done.emitted);
+                        if let Some(tree) = engines.draft_tree(next, rows, max_depth, sampling)? {
+                            if tree.tokens.len() >= 2 {
+                                if tree.tokens.iter().any(|&tok| tok as usize >= vocabulary) {
+                                    return Err("Straydog engine drafted a tree token out of range".into());
+                                }
+                                let tree_drafts = tree.tokens.len() - 1;
+                                let fast_top_k = if !sampling.needs_logits() {
+                                    Some(1usize)
+                                } else {
+                                    sampling.target_read_top()
+                                };
+                                let fast_top_p_k = if fast_top_k.is_none() {
+                                    sampling.target_read_top_p()
+                                } else {
+                                    None
+                                };
+                                let (path, accepted_tokens, token) = if let Some(read_k) = fast_top_k {
+                                    if let Some(top) = engines.verify_tree_top(&tree, read_k)? {
+                                        (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + tree.tokens.len(), done.drafted + tree_drafts);
+                                        done.engine_drafted += tree_drafts;
+                                        if let Some(res) = sampling::try_accept_tree_top(&tree.tokens, &tree.children, &top, vocabulary, sampling, &mut generated, &mut rng) {
+                                            res
+                                        } else {
+                                            let rows_logits = engines.last_verify_logits()?;
+                                            if rows_logits.len() != tree.tokens.len() * vocabulary {
+                                                return Err("Straydog engines verified the wrong number of tree logits".into());
+                                            }
+                                            sampling::accept_tree(&tree.tokens, &tree.children, &rows_logits, vocabulary, sampling, &mut generated, &mut rng)
+                                        }
+                                    } else {
+                                        engines.verify_tree_into(&tree, &mut verify_buf)?;
+                                        if verify_buf.len() != tree.tokens.len() * vocabulary {
+                                            return Err("Straydog engines verified the wrong number of tree logits".into());
+                                        }
+                                        (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + tree.tokens.len(), done.drafted + tree_drafts);
+                                        done.engine_drafted += tree_drafts;
+                                        sampling::accept_tree(&tree.tokens, &tree.children, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+                                    }
+                                } else if let Some(read_k) = fast_top_p_k {
+                                    if let Some((top, totals)) = engines.verify_tree_top_p(&tree, read_k, sampling.temperature)? {
+                                        (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + tree.tokens.len(), done.drafted + tree_drafts);
+                                        done.engine_drafted += tree_drafts;
+                                        if let Some(res) = sampling::try_accept_tree_top_p(&tree.tokens, &tree.children, &top, &totals, vocabulary, sampling, &mut generated, &mut rng) {
+                                            res
+                                        } else {
+                                            let rows_logits = engines.last_verify_logits()?;
+                                            if rows_logits.len() != tree.tokens.len() * vocabulary {
+                                                return Err("Straydog engines verified the wrong number of tree logits".into());
+                                            }
+                                            sampling::accept_tree(&tree.tokens, &tree.children, &rows_logits, vocabulary, sampling, &mut generated, &mut rng)
+                                        }
+                                    } else {
+                                        engines.verify_tree_into(&tree, &mut verify_buf)?;
+                                        if verify_buf.len() != tree.tokens.len() * vocabulary {
+                                            return Err("Straydog engines verified the wrong number of tree logits".into());
+                                        }
+                                        (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + tree.tokens.len(), done.drafted + tree_drafts);
+                                        done.engine_drafted += tree_drafts;
+                                        sampling::accept_tree(&tree.tokens, &tree.children, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+                                    }
+                                } else {
+                                    engines.verify_tree_into(&tree, &mut verify_buf)?;
+                                    if verify_buf.len() != tree.tokens.len() * vocabulary {
+                                        return Err("Straydog engines verified the wrong number of tree logits".into());
+                                    }
+                                    (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + tree.tokens.len(), done.drafted + tree_drafts);
+                                    done.engine_drafted += tree_drafts;
+                                    sampling::accept_tree(&tree.tokens, &tree.children, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+                                };
+                                let (mut kept, mut stop) = (accepted_tokens.len(), false);
+                                for (index, &draft) in accepted_tokens.iter().enumerate() {
+                                    if end.contains(&draft) {
+                                        (kept, stop) = (index, true);
+                                        break;
+                                    }
+                                    emit(draft);
+                                    done.emitted += 1;
+                                    if done.emitted == max_new || cancelled() {
+                                        (kept, stop) = (index, true);
+                                        break;
+                                    }
+                                }
+                                engines.rewind_tree(&path[..1 + kept])?;
+                                done.accepted += kept;
+                                done.engine_accepted += kept;
+                                history.push(next);
+                                history.extend_from_slice(&accepted_tokens[..kept]);
+                                ngrams.extend(&accepted_tokens[..kept]);
+                                Probe::passed(&mut probe, &accepted_tokens[..kept].iter().copied().chain([token]).collect::<Vec<_>>(), &mut done);
+                                if stop {
+                                    break;
+                                }
+                                mark(engines, history, &mut mark_at, &mut done)?;
+                                next = token;
+                                continue;
+                            }
+                        }
+                    }
+                    let sparse = if sampling.temperature > 0.0 && constraint.is_none() {
+                        let round_seed = (sparse_seeds.random() * (1u64 << 53) as f64) as u64;
+                        engines.draft_sparse(next, rows - 1, sampling, round_seed)?
+                    } else {
+                        None
+                    };
+                    if let Some((mut tokens, mut dists)) = sparse {
                         let most = (rows - 1).min(max_new - done.emitted);
-                        proposal.tokens.truncate(most);
-                        proposal.probabilities.truncate(most);
-                        if proposal.tokens.iter().any(|&token| token as usize >= vocabulary) {
+                        tokens.truncate(most);
+                        dists.truncate(most);
+                        if tokens.iter().any(|&token| token as usize >= vocabulary) {
                             return Err("Straydog engine drafted a token out of range".into());
                         }
-                        probabilities = proposal.probabilities;
-                        (proposal.tokens, true)
+                        if dists.len() == tokens.len() {
+                            sparse_proposals = dists;
+                        }
+                        (tokens, true)
+                    } else {
+                        match engines.draft(next, rows - 1, draw_for(sampling, &mut draws))? {
+                            Some(mut proposal) => {
+                                let most = (rows - 1).min(max_new - done.emitted);
+                                proposal.tokens.truncate(most);
+                                proposal.probabilities.truncate(most);
+                                if proposal.tokens.iter().any(|&token| token as usize >= vocabulary) {
+                                    return Err("Straydog engine drafted a token out of range".into());
+                                }
+                                probabilities = proposal.probabilities;
+                                (proposal.tokens, true)
+                            }
+                            None => {
+                                let width = lookup.unwrap_or_else(|| policy.width(matched)).min(proposal.len()).min(max_new - done.emitted);
+                                (proposal[..width].to_vec(), false)
+                            }
+                        }
                     }
-                    None => {
-                        let width = lookup.unwrap_or_else(|| policy.width(matched)).min(proposal.len()).min(max_new - done.emitted);
-                        (proposal[..width].to_vec(), false)
-                    }
-                },
+                }
             }
         } else {
             (Vec::new(), false)
@@ -733,23 +953,153 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
             continue;
         }
         let fed: Vec<u32> = std::iter::once(next).chain(drafts.iter().copied()).collect();
-        let mut rows_logits = engines.verify(&fed)?;
-        if rows_logits.len() != fed.len() * vocabulary {
-            return Err("Straydog engines verified the wrong number of logits".into());
-        }
-        (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
-        if engine_draft { done.engine_drafted += drafts.len(); }
-        if let Some(held) = constraint.as_deref() {
-            held.mask_rows(&mut rows_logits, vocabulary, &drafts);
-        }
-        let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
-        let (accepted, token) = sampling::accept_drawn(&drafts, &mut drawn, &rows_logits, vocabulary, sampling, &mut generated, &mut rng);
-        if let Some(error) = drawn.failure {
-            return Err(error);
-        }
-        let token = match constraint.as_deref_mut() {
-            Some(held) => held.settle(&drafts[..accepted], token, &rows_logits[accepted * vocabulary..(accepted + 1) * vocabulary], sampling, &generated, &mut rng)?,
-            None => token,
+        let fast_top_k = if probabilities.is_empty() && constraint.is_none() {
+            if !sampling.needs_logits() {
+                Some(1usize)
+            } else {
+                sampling.target_read_top()
+            }
+        } else {
+            None
+        };
+        let fast_top_p_k = if fast_top_k.is_none() && probabilities.is_empty() && constraint.is_none() {
+            sampling.target_read_top_p()
+        } else {
+            None
+        };
+        let (accepted, token) = if let Some(read_k) = fast_top_k {
+            if let Some(top) = engines.verify_top(&fed, read_k)? {
+                (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
+                if engine_draft { done.engine_drafted += drafts.len(); }
+                let resolved = if !sampling.needs_logits() {
+                    if top.len() == fed.len()
+                        && top.iter().all(|r| !r.is_empty() && r[0].0.is_finite() && (r[0].1 as usize) < vocabulary)
+                    {
+                        let mut acc = drafts.len();
+                        let mut tok = top[drafts.len()][0].1;
+                        for (index, draft) in drafts.iter().enumerate() {
+                            if *draft != top[index][0].1 {
+                                acc = index;
+                                tok = top[index][0].1;
+                                break;
+                            }
+                            generated.insert(*draft);
+                        }
+                        Some((acc, tok))
+                    } else {
+                        None
+                    }
+                } else if !sparse_proposals.is_empty() {
+                    sampling::try_accept_top_sparse(&drafts, &sparse_proposals, &top, vocabulary, sampling, &mut generated, &mut rng)
+                } else {
+                    sampling::try_accept_top(&drafts, &top, vocabulary, sampling, &mut generated, &mut rng)
+                };
+                if let Some(pair) = resolved {
+                    pair
+                } else {
+                    let rows_logits = engines.last_verify_logits()?;
+                    if rows_logits.len() != fed.len() * vocabulary {
+                        return Err("Straydog engines verified the wrong number of logits".into());
+                    }
+                    if !sparse_proposals.is_empty() {
+                        sampling::accept_sparse(&drafts, &sparse_proposals, &rows_logits, vocabulary, sampling, &mut generated, &mut rng)
+                    } else {
+                        let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
+                        let pair = sampling::accept_drawn(&drafts, &mut drawn, &rows_logits, vocabulary, sampling, &mut generated, &mut rng);
+                        if let Some(error) = drawn.failure {
+                            return Err(error);
+                        }
+                        pair
+                    }
+                }
+            } else {
+                engines.verify_into(&fed, &mut verify_buf)?;
+                if verify_buf.len() != fed.len() * vocabulary {
+                    return Err("Straydog engines verified the wrong number of logits".into());
+                }
+                (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
+                if engine_draft { done.engine_drafted += drafts.len(); }
+                if !sparse_proposals.is_empty() {
+                    sampling::accept_sparse(&drafts, &sparse_proposals, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+                } else {
+                    let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
+                    let pair = sampling::accept_drawn(&drafts, &mut drawn, &verify_buf, vocabulary, sampling, &mut generated, &mut rng);
+                    if let Some(error) = drawn.failure {
+                        return Err(error);
+                    }
+                    pair
+                }
+            }
+        } else if let Some(read_k) = fast_top_p_k {
+            if let Some((top, totals)) = engines.verify_top_p(&fed, read_k, sampling.temperature)? {
+                (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
+                if engine_draft { done.engine_drafted += drafts.len(); }
+                let resolved = if !sparse_proposals.is_empty() {
+                    sampling::try_accept_top_p_sparse(&drafts, &sparse_proposals, &top, &totals, vocabulary, sampling, &mut generated, &mut rng)
+                } else {
+                    sampling::try_accept_top_p(&drafts, &top, &totals, vocabulary, sampling, &mut generated, &mut rng)
+                };
+                if let Some(pair) = resolved {
+                    pair
+                } else {
+                    let rows_logits = engines.last_verify_logits()?;
+                    if rows_logits.len() != fed.len() * vocabulary {
+                        return Err("Straydog engines verified the wrong number of logits".into());
+                    }
+                    if !sparse_proposals.is_empty() {
+                        sampling::accept_sparse(&drafts, &sparse_proposals, &rows_logits, vocabulary, sampling, &mut generated, &mut rng)
+                    } else {
+                        let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
+                        let pair = sampling::accept_drawn(&drafts, &mut drawn, &rows_logits, vocabulary, sampling, &mut generated, &mut rng);
+                        if let Some(error) = drawn.failure {
+                            return Err(error);
+                        }
+                        pair
+                    }
+                }
+            } else {
+                engines.verify_into(&fed, &mut verify_buf)?;
+                if verify_buf.len() != fed.len() * vocabulary {
+                    return Err("Straydog engines verified the wrong number of logits".into());
+                }
+                (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
+                if engine_draft { done.engine_drafted += drafts.len(); }
+                if !sparse_proposals.is_empty() {
+                    sampling::accept_sparse(&drafts, &sparse_proposals, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+                } else {
+                    let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
+                    let pair = sampling::accept_drawn(&drafts, &mut drawn, &verify_buf, vocabulary, sampling, &mut generated, &mut rng);
+                    if let Some(error) = drawn.failure {
+                        return Err(error);
+                    }
+                    pair
+                }
+            }
+        } else {
+            engines.verify_into(&fed, &mut verify_buf)?;
+            if verify_buf.len() != fed.len() * vocabulary {
+                return Err("Straydog engines verified the wrong number of logits".into());
+            }
+            (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
+            if engine_draft { done.engine_drafted += drafts.len(); }
+            if let Some(held) = constraint.as_deref() {
+                held.mask_rows(&mut verify_buf, vocabulary, &drafts);
+            }
+            let (accepted, token) = if !sparse_proposals.is_empty() {
+                sampling::accept_sparse(&drafts, &sparse_proposals, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+            } else {
+                let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
+                let pair = sampling::accept_drawn(&drafts, &mut drawn, &verify_buf, vocabulary, sampling, &mut generated, &mut rng);
+                if let Some(error) = drawn.failure {
+                    return Err(error);
+                }
+                pair
+            };
+            let token = match constraint.as_deref_mut() {
+                Some(held) => held.settle(&drafts[..accepted], token, &verify_buf[accepted * vocabulary..(accepted + 1) * vocabulary], sampling, &generated, &mut rng)?,
+                None => token,
+            };
+            (accepted, token)
         };
         if !engine_draft { policy.record(drafts.len(), accepted); }
         // The accepted drafts go out in order: an end token among them ends the reply unsent, the
@@ -1086,6 +1436,7 @@ impl<E: Engines> Session<E> {
             "prefill_store": prefill_store,
             "ttft_seconds": ttft, "generated_tokens": emitted, "decode_forward_tokens": decoded.fed, "decode_passes": decoded.passes,
             "draft_tokens": decoded.drafted, "accepted_drafts": decoded.accepted, "decode_seconds": decode_seconds,
+            "engine_drafter": self.engines.drafter_name(),
             "engine_draft_tokens": decoded.engine_drafted, "accepted_engine_drafts": decoded.engine_accepted,
             "wide_lookup": [decoded.wide.0, decoded.wide.1, decoded.wide.2],
             "wide_lookup_runs": decoded.wide_runs,
@@ -2068,6 +2419,9 @@ mod tests {
             split_mode: SplitMode::Experts,
             half_gemm: true,
             drafts: true,
+            draft_max: 0,
+            drafter: None,
+            mmproj: None,
         };
         let by_total = ((gib(125) as f64 * HOST_SHARE) as u64) - (gib(1) + HOST_OTHER);
         // Dedicated 125 GiB host with ~122 GiB available: unchanged from HOST_SHARE.

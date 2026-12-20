@@ -8,7 +8,8 @@ bundles of four models, and other GGUFs of their architectures as they are (§2)
 - **Qwen3.8-Flash-Next**, with its MTP or DFlash2 drafter, also the model for a small GPU (5-6 GB
   of VRAM) and 32 GB of RAM;
 - **Qwen4-35B-A3B**, the same architecture at smaller sizes, its MTP layer in its own GGUF (§8.2);
-- **Inkling-2-Mini**, whole in VRAM on one GPU or as tensor-parallel halves on two (§13).
+- **Inkling-2-Mini**, whole in VRAM on one GPU or as tensor-parallel halves on two (§13);
+- **Muse-Glimmer-1.5-30B**, dense 52-layer multimodal model with a DFlash2 block-diffusion drafter (§14).
 
 This document describes what the code does now. It does not keep the project's history; git
 does. The roundings are listed in the README's Numerics, which this document does not repeat.
@@ -1167,6 +1168,25 @@ How an image is read:
    FP16 products and F32 sums. The last few images' rows are kept for later turns.
 4. A pass routes the span's rows with the image routing bias and gathers no Engram rows there.
 
+## 7a. NemoChonk-Nano-95B-A7B-Preview
+
+The `nemochonk` architecture, served from its GGUF as an on-demand bundle:
+- 40 layers: 32 of Gated DeltaProduct linear attention (24 heads, three Householder steps a token, run
+  as three Gated DeltaNet steps) and 8 of MQA (16 query heads, one K/V head of 256) with the lightning
+  indexer's top-2,048 rows; dense FFNs in 4 layers, none in 8, the rest a latent MoE (512 experts,
+  10 used and one shared, `up` and `down` only, clamped squared ReLU) read before its layer's attention;
+  three scalar hyper-connection streams.
+- Tokenizer: byte-level BPE with the `tekken-num3` pre-tokenizer (numbers in right-aligned groups of
+  three) and whole-word lookup; the reply's `[THINK]`, `[/THINK]`, `[TOOL_CALLS]`, `[ARGS]` and
+  `[CALL_ID]` are split by their control-token ids, so the same text written as ordinary tokens stays text.
+- Placement: whole in VRAM where it fits, its layers split across two GPUs; above what VRAM holds for
+  K/V (`--ctx-size 1048576` on 2x 32 GiB) the K/V goes to mapped host memory and the indexer keys stay
+  in VRAM.
+- Measured on 2x R9700 (`UD-Q4_K_XL`, 2026-12-19): at context 262,144, 29.0 GiB of VRAM a GPU, decode
+  108 tok/s with the default sampling, prefill of 2K / 16K / 64K-token prompts 1,007 / 1,336 / 1,178
+  tok/s and decode after them 88 / 84 / 73 tok/s; at 1,048,576, 28.5 GiB a GPU, 2K / 16K prompts read at
+  921 / 1,273 tok/s and decoded at 82 / 78 tok/s.
+
 ## 8. Qwen3.8-Flash-Next
 
 Qwen3.8-Flash-Next is served from eight pinned bundles: Unsloth's UD-IQ3_XXS, UD-IQ2_XS, UD-IQ1_M and
@@ -2289,3 +2309,38 @@ from its one GGUF, read on demand as DeepSeek-V4.1's bundles are (`crates/strayd
 Measured on R9700 (UD-Q4_K_XL, 2026-12-10, an 8,509-token prompt): decode 92.1 tok/s on one GPU and 118.9 on two, 80.5 and
 103.5 after the prompt, read in 2.17 s and 1.56 s (3,921 and 5,454 tok/s). UD-Q8_K_XL on two: 96.1 and 85.1 tok/s, the prompt
 in 1.61 s.
+
+## 14. Muse-Glimmer-1.5-30B
+
+Muse-Glimmer-1.5-30B (GGUF architecture `muse-glimmer`, served unpinned from its `UD-Q4_K_XL` or `Q8_0` GGUF as a `local`
+bundle) runs in VRAM on two GPUs (tensor-parallel halves) or on a single GPU with automatic host-staged FFN spillover when VRAM
+is smaller than the model (`crates/straydog-engine/src/arch/muse_glimmer`, `gpu/muse_glimmer.cu`, `gpu/muse_prefill_q8_wmma.hpp`).
+
+- **Shape.** 52 dense layers (`width = 2,048`, `ffn = 24,576`, `head_dim = 128`, 16 query heads, 4 K/V heads), alternating
+  sliding-window attention (44 layers, window 1,024 with split-half RoPE) and global NoPE full attention (8 layers, no RoPE).
+  Each layer applies unweighted embedding RMSNorm once at input, gated attention (`sigmoid(attn_gate)`), SwiGLU FFN, and
+  post-sublayer RMSNorm (`eps = 1e-8`) fused with the residual add and the next sublayer's pre-norm (`eps = 1e-5`). The output
+  head applies `logit_scale` and `tanh` softcap before top-k / softmax sampling.
+- **State and 1M context.** The 44 SWA layers keep FP16 K/V in a fixed ring of `sliding_window + batch` slots independent of
+  context length. The 8 global full-attention layers store K/V in Q8_0 (or FP16 when requested), fitting up to 1,048,576 tokens
+  of K/V in VRAM on two R9700 GPUs (27.6 GiB total with `UD-Q4_K_XL` and DFlash2). On smaller single GPUs, full-layer K/V can
+  spill to page-locked host memory and trailing FFN layers stream asynchronously over PCIe via double-buffered VRAM staging
+  slots overlapped with attention and earlier FFN layers.
+- **Prompts and decode.** Prefill uses FlashAttention-2 tiles (with transposed V in LDS) and Q8/FP16 matrix-core GEMMs. Decode
+  and multi-row speculative verification (`1..=16` rows, linear and tree) capture one GPU graph per row count with device-resident
+  positions and tree ancestor tables, coalescing per-step metadata into one H2D upload per shard while keeping single-token
+  embedding writes within the 8 KiB inline transfer threshold. On RDNA4, dense quantized projections run
+  through `dense_q_wmma_rdna4_kernel` (and a bit-identical single-row `vec1` specialization with per-wave LDS activation staging)
+  so undrafted decode and DFlash2 verification produce identical greedy outputs. On CUDA `sm_80+`, dense projections run through
+  FP16 Tensor Core `mma.sync` kernels.
+- **Two GPUs.** Tensor-parallel halves of every layer's heads, FFN width, and vocabulary. Attention output and FFN down
+  projections send partial sums directly over the peer part link from the GEMV/WMMA epilogue (`muse_wmma_linear_send`), and the
+  fused `muse_post_add_pre_norm_part` kernel reads the peer inbox directly into registers without an intermediate sum launch.
+  Part-link health (`part_status`) is piggybacked onto the single async top-k / logits readback DMA per pass.
+- **DFlash2 drafter.** When `dflash-*.gguf` sits beside the model, the 5-layer block-diffusion drafter shares the target's GPUs
+  and `lm_head`, tapping 16 target layers into a 1,024-token FP16 K/V ring (`ingest` graph-captured for decode/verify) and running
+  a captured block-diffusion pass (5 drafts by default via `--draft-max`, up to 15; tree verification supported) with Split-K
+  matrix-core attention and fused dynamic-convolution residual blocks. Candidate selection runs on CPU over the packed GPU top-k
+  and `h_proj` readback.
+- **Images.** When `mmproj-*.gguf` sits beside the model, the vision projector encodes images on GPU 0 and splices visual
+  embeddings into the prompt's image token spans (`crates/straydog-engine/src/muse_vision.rs`).

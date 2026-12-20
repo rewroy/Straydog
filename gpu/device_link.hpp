@@ -96,8 +96,21 @@ __global__ void link_sum_grid_kernel(const float* part, size_t count, uint32_t* 
     const uint32_t next = sent;
     const size_t slot = size_t(next & 1) * capacity, step = size_t(gridDim.x) * blockDim.x;
     const size_t first = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    for (size_t i = first; i < count; i += step)
-        __hip_atomic_store(peer_inbox + slot + i, part[i], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    const bool wide64 = ((count & 1) == 0)
+        && ((uintptr_t(part) & 7) == 0)
+        && ((uintptr_t(out) & 7) == 0)
+        && ((uintptr_t(peer_inbox + slot) & 7) == 0)
+        && ((uintptr_t(inbox + slot) & 7) == 0);
+    if (wide64) {
+        const size_t pairs = count >> 1;
+        const uint64_t* part64 = reinterpret_cast<const uint64_t*>(part);
+        uint64_t* peer64 = reinterpret_cast<uint64_t*>(peer_inbox + slot);
+        for (size_t i = first; i < pairs; i += step)
+            link_send64(peer64 + i, part64[i]);
+    } else {
+        for (size_t i = first; i < count; i += step)
+            __hip_atomic_store(peer_inbox + slot + i, part[i], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     if (!threadIdx.x) {
@@ -116,10 +129,30 @@ __global__ void link_sum_grid_kernel(const float* part, size_t count, uint32_t* 
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     }
     __syncthreads();
-    for (size_t i = first; i < count; i += step) {
-        const float theirs = link_load(inbox + slot + i);
-        const float sum = part[i] + theirs;
-        out[i] = accumulate ? out[i] + sum : sum;
+    if (wide64) {
+        const size_t pairs = count >> 1;
+        const float2* part2 = reinterpret_cast<const float2*>(part);
+        const uint64_t* in64 = reinterpret_cast<const uint64_t*>(inbox + slot);
+        float2* out2 = reinterpret_cast<float2*>(out);
+        for (size_t i = first; i < pairs; i += step) {
+            const uint64_t raw = link_load64(in64 + i);
+            float2 theirs;
+            std::memcpy(&theirs, &raw, 8);
+            const float2 mine = part2[i];
+            float2 sum = make_float2(mine.x + theirs.x, mine.y + theirs.y);
+            if (accumulate) {
+                const float2 prev = out2[i];
+                sum.x += prev.x;
+                sum.y += prev.y;
+            }
+            out2[i] = sum;
+        }
+    } else {
+        for (size_t i = first; i < count; i += step) {
+            const float theirs = link_load(inbox + slot + i);
+            const float sum = part[i] + theirs;
+            out[i] = accumulate ? out[i] + sum : sum;
+        }
     }
 }
 #endif
@@ -244,8 +277,8 @@ int sd_link_reset(void* handle) {
 
 // A decode step's linked sums folded into the kernels forming their parts (link_tail.hpp): a
 // fallback runs the part's kernels and then sd_op_link_sum's.
-int sd_op_linear_link_sum(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols, const float* input, float* part,
-                          float* out) {
+static int linear_link_sum_impl(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols, const float* input, float* part,
+                                float* out, int accumulate) {
     SD_OP_BEGIN
     SumLink& link = value.sums;
     if (!link.peer || !rows || !cols || cols > (uint64_t(1) << 24) || rows > link.capacity)
@@ -256,13 +289,23 @@ int sd_op_linear_link_sum(void* handle, const void* weights, int kind, uint64_t 
     op_span(value, part, checked_floats({rows}), "a linked sum's part");
     op_span(value, out, checked_floats({rows}), "a linked sum");
     const Matrix matrix{static_cast<const uint8_t*>(weights), row_bytes, size_t(rows), size_t(cols), 0, 0, 0, kind};
-    const LinkTail tail{part, uint32_t(rows), link.state, link.peer_flag, link.peer_inbox, link.inbox, uint32_t(link.capacity), 1,
+    const LinkTail tail{part, uint32_t(rows), link.state, link.peer_flag, link.peer_inbox, link.inbox, uint32_t(link.capacity), accumulate,
                         value.await_timeout, out, link.skew};
     if (rows > link_single_floats || !gemv_linked_launch(value, matrix, input, part, tail, op_lanes)) {
         gemv(value, &matrix, 1, input, part, 1, 0, 0, {}, op_lanes);
-        if (sd_op_link_sum(handle, part, rows, out, 1)) throw std::runtime_error(last_error);
+        if (sd_op_link_sum(handle, part, rows, out, accumulate)) throw std::runtime_error(last_error);
     }
     SD_OP_END
+}
+
+int sd_op_linear_link_sum(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols, const float* input, float* part,
+                          float* out) {
+    return linear_link_sum_impl(handle, weights, kind, rows, cols, input, part, out, 1);
+}
+
+int sd_op_linear_link_sum_set(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols, const float* input, float* part,
+                              float* out) {
+    return linear_link_sum_impl(handle, weights, kind, rows, cols, input, part, out, 0);
 }
 
 int sd_op_experts_table_link_sum(void* handle, const uint64_t* table, uint64_t count, const int32_t* ids, uint64_t slot_bytes,
@@ -336,20 +379,24 @@ int sd_op_linear_send(void* handle, int channel, const void* weights, int kind, 
                       uint64_t steps, float* output) {
     SD_OP_BEGIN
     const LinkTail tail = part_send_tail(value, channel);
-    if (!rows || !cols || cols > (uint64_t(1) << 24) || !steps || steps > uint64_t(gemv_verify_vectors) || rows > tail.capacity / steps)
+    const uint64_t gemv_limit = (value.q8_wide && gemv_q8_wide_kind(kind)) ? uint64_t(gemv_wide_vectors) : uint64_t(gemv_verify_vectors);
+    if (!rows || !cols || cols > (uint64_t(1) << 24) || !steps || steps > 16 || rows > tail.capacity / steps)
         throw std::runtime_error("invalid Straydog sent linear");
     const size_t row_bytes = matrix_row_bytes(kind, cols);
     op_span(value, weights, checked_product({rows, row_bytes}), "a weight matrix");
     op_span(value, input, checked_floats({steps, cols}), "a linear input");
     op_span(value, output, checked_floats({steps, rows}), "a sum's part");
     const Matrix matrix{static_cast<const uint8_t*>(weights), row_bytes, size_t(rows), size_t(cols), 0, 0, 0, kind};
-    // (several vectors: their GEMV, then the part sent in one copy; each value stored on its own across the bus cost
-    // more than the sum it saves)
-    if (steps != 1 || !gemv_linked_launch(value, matrix, input, output, tail, op_lanes)) {
-        op_linear(value, static_cast<const uint8_t*>(weights), kind, size_t(rows), size_t(cols), 0, input, size_t(cols), size_t(steps),
-                  output, size_t(rows), nullptr, 0);
-        part_send(value, channel, output, size_t(steps), size_t(rows), 0, size_t(rows));
+    if (gemv_linked_launch_multi(value, matrix, input, size_t(steps), output, tail, op_lanes)) {
+        check(hipGetLastError());
+        return 0;
     }
+    for (size_t done = 0; done < size_t(steps); done += size_t(gemv_limit)) {
+        const size_t chunk = std::min(size_t(gemv_limit), size_t(steps) - done);
+        op_linear(value, static_cast<const uint8_t*>(weights), kind, size_t(rows), size_t(cols), 0,
+                  input + done * size_t(cols), size_t(cols), chunk, output + done * size_t(rows), size_t(rows), nullptr, 0);
+    }
+    part_send(value, channel, output, size_t(steps), size_t(rows), 0, size_t(rows));
     SD_OP_END
 }
 
