@@ -1634,10 +1634,11 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
     // Alias smem_p (<= 8 KiB, XOR-swizzled) into smem_kv (8.7 KiB) for linear verify (TILE_Q <= 8),
     // cutting total LDS from 26.6..29.2 KiB down to 18.9 KiB so RDNA4 fits 3 workgroups/CU (+50% occupancy).
     constexpr bool ALIAS_P = !IS_TREE && (TILE_Q <= 8);
-    union {
+    union SmemVerifyKvp {
         __half kv[32][GQA_WMMA_LD_D];
         __half p_alias[ALIAS_P ? TILE_Q : 1][ALIAS_P ? 16 : 1][ALIAS_P ? 32 : 1];
-    } __shared__ __align__(16) smem_kvp;
+    };
+    __shared__ __align__(16) SmemVerifyKvp smem_kvp;
     auto& smem_kv = smem_kvp.kv;
     __shared__ __align__(16) __half smem_p_sep[ALIAS_P ? 1 : TILE_Q][ALIAS_P ? 1 : 16][ALIAS_P ? 1 : GQA_WMMA_LD_K];
 #else
@@ -2250,10 +2251,11 @@ __global__ void __launch_bounds__(256) muse_gqa_prefill_wmma_kernel(
 #if defined(__HIPCC__)
     // Alias smem_p (8 KiB, XOR-swizzled) into smem_k (8.7 KiB), cutting total LDS from
     // 29.2 KiB down to 18.9 KiB so RDNA4 fits 3 workgroups/CU (24 waves/CU, +50% occupancy).
-    union {
+    union SmemPrefillKp {
         __half k[32][GQA_WMMA_LD_D];
         __half p[8][16][32];
-    } __shared__ __align__(16) smem_kp;
+    };
+    __shared__ __align__(16) SmemPrefillKp smem_kp;
     auto& smem_k = smem_kp.k;
     auto& smem_p = smem_kp.p;
 #else
@@ -3556,10 +3558,11 @@ __global__ void __launch_bounds__(128) muse_dflash_attn_wmma_kernel(
     // Alias smem_p (1.3 KiB) into smem_kv (8.7 KiB) and XOR-swizzle smem_v_t[128][32] (8 KiB).
     // Combined with register-resident q_reg[4] on RDNA4, cuts LDS from 29.0 KiB -> 21.3 KiB
     // so RDNA4 fits 3 workgroups/CU (12 waves/CU, +50% occupancy) with zero extra barriers.
-    union {
+    union SmemDflashKvp {
         __half kv[32][GQA_WMMA_LD_D];
         __half p[16][GQA_WMMA_LD_K];
-    } __shared__ __align__(16) smem_kvp;
+    };
+    __shared__ __align__(16) SmemDflashKvp smem_kvp;
     auto& smem_kv = smem_kvp.kv;
     auto& smem_p = smem_kvp.p;
     __shared__ __align__(16) __half smem_v_t[128][32];
