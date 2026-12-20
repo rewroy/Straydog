@@ -649,8 +649,8 @@ __global__ void __launch_bounds__(256) muse_gqa_flash_kernel(
     const unsigned d0 = lane * 4;     // 4 consecutive head_dim lanes
 
     const size_t tree_base = (IS_TREE && rows > 0 && positions[0] >= 0) ? size_t(positions[0]) : SIZE_MAX;
-    size_t row_start[TILE_Q];
-    size_t row_n_kv[TILE_Q];
+    uint32_t row_start[TILE_Q];
+    uint32_t row_n_kv[TILE_Q];
     size_t min_start = SIZE_MAX;
     size_t max_start = 0;
     size_t min_n_kv = SIZE_MAX;
@@ -665,8 +665,8 @@ __global__ void __launch_bounds__(256) muse_gqa_flash_kernel(
             const int32_t rope_i = (IS_TREE && rope_positions) ? rope_positions[r] : pos_i;
             const size_t nk = rope_i >= 0 ? size_t(rope_i) + 1 : 0;
             const size_t sp = (window > 0 && nk > window) ? (nk - window) : 0;
-            row_start[qi] = sp;
-            row_n_kv[qi] = nk;
+            row_start[qi] = uint32_t(sp);
+            row_n_kv[qi] = uint32_t(nk);
             if (nk > sp) {
                 if (sp < min_start) min_start = sp;
                 if (sp > max_start) max_start = sp;
@@ -3464,6 +3464,7 @@ __global__ void __launch_bounds__(256) muse_topk_stage1_kernel(
     __shared__ float w_sum[8];
     __shared__ uint32_t s_cut_bin;
     __shared__ uint32_t s_strict_cnt;
+    __shared__ uint32_t s_cut_cnt;
     __shared__ uint32_t s_total_valid;
     __shared__ uint32_t s_cand_cnt;
     __shared__ uint32_t s_eq_taken;
@@ -3555,13 +3556,14 @@ __global__ void __launch_bounds__(256) muse_topk_stage1_kernel(
         if (tid == 0u) {
             s_cut_bin = 0u;
             s_strict_cnt = 0u;
+            s_cut_cnt = 0u;
         }
         if (tid == 255u) s_total_valid = p3;
         __syncthreads();
-        if (base_excl < target_need && p0 >= target_need) { s_cut_bin = b0; s_strict_cnt = base_excl; }
-        else if (p0 < target_need && p1 >= target_need)   { s_cut_bin = b1; s_strict_cnt = p0; }
-        else if (p1 < target_need && p2 >= target_need)   { s_cut_bin = b2; s_strict_cnt = p1; }
-        else if (p2 < target_need && p3 >= target_need)   { s_cut_bin = b3; s_strict_cnt = p2; }
+        if (base_excl < target_need && p0 >= target_need)      { s_cut_bin = b0; s_strict_cnt = base_excl; s_cut_cnt = h0; }
+        else if (p0 < target_need && p1 >= target_need)        { s_cut_bin = b1; s_strict_cnt = p0;        s_cut_cnt = h1; }
+        else if (p1 < target_need && p2 >= target_need)        { s_cut_bin = b2; s_strict_cnt = p1;        s_cut_cnt = h2; }
+        else if (p2 < target_need && p3 >= target_need)        { s_cut_bin = b3; s_strict_cnt = p2;        s_cut_cnt = h3; }
         __syncthreads();
     };
 
@@ -3577,6 +3579,7 @@ __global__ void __launch_bounds__(256) muse_topk_stage1_kernel(
 
     for (int pass = 0; pass < 4; ++pass) {
         if (pass > 0) {
+            __syncthreads();
             #pragma unroll
             for (unsigned i = 0; i < 4; ++i) s_hist[tid + i * 256u] = 0u;
             __syncthreads();
@@ -3601,7 +3604,7 @@ __global__ void __launch_bounds__(256) muse_topk_stage1_kernel(
         }
         const uint32_t b_cut = s_cut_bin;
         const uint32_t above_in_pass = s_strict_cnt;
-        const uint32_t bin_cnt = s_hist[b_cut];
+        const uint32_t bin_cnt = s_cut_cnt;
         if (strict_total + above_in_pass + bin_cnt <= 256u) {
             thresh_ord = prefix_val | (b_cut << SHIFTS[pass]);
             exact_thresh = false;
@@ -3618,6 +3621,9 @@ __global__ void __launch_bounds__(256) muse_topk_stage1_kernel(
     }
 
     // 3. Gather <= 256 candidates into LDS (L1-hot re-read of tile).
+    s_cand_ord[tid] = 0u;
+    s_cand_val[tid] = -INFINITY;
+    s_cand_col[tid] = UINT32_MAX;
     if (tid == 0u) {
         s_cand_cnt = 0u;
         s_eq_taken = 0u;

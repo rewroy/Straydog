@@ -1221,6 +1221,15 @@ fn muse_argmax_and_topk_fast_paths_match_cpu() {
     for v in &mut stress[3 * stress_cols..4 * stress_cols] {
         *v = f32::NAN;
     }
+    // Row 4: 4,000 distinct values tightly clustered in [4.0, 4.1) sharing the exact same top-10-bit
+    // radix bin (forces pass 0 -> pass 1 -> pass 2 refinement across every tile).
+    for i in 0..stress_cols {
+        stress[4 * stress_cols + i] = if i % 16 == 0 {
+            4.0 + ((i / 16) as f32) * 2.0e-5
+        } else {
+            -2.0 - (i as f32) * 1.0e-5
+        };
+    }
     let d_stress = upload_f32(&mut gpu, &stress);
     let d_s_scratch = gpu.buffer((stress_rows * (1024 + 64) * 8) as u64).unwrap();
     for &sk in &[32usize, 64] {
