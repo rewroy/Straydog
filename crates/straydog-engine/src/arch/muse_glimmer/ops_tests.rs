@@ -1193,6 +1193,176 @@ fn muse_argmax_and_topk_fast_paths_match_cpu() {
             assert!(rel < 1e-5, "temp={temp} row={r} got_z={} ref_z={ref_z} rel={rel}", got_z[r]);
         }
     }
+
+    // Stress-test radix-threshold + bitonic-sort top-K on real 65,536-col vocab shape with heavy ties,
+    // all-equal row, cutoff tie across 500 elements, -INFINITY, and NaN entries.
+    let stress_rows = 6usize;
+    let stress_cols = 65_536usize;
+    let mut stress = det_vec(909, stress_rows * stress_cols, 6.0);
+    // Row 0: all elements identical 0.0f (forces all 4 radix passes + lockstep ascending sweep).
+    for v in &mut stress[0..stress_cols] {
+        *v = 0.0f32;
+    }
+    // Row 1: 20 elements strictly above 7.25, 500 elements tied at 7.25 (exact cutoff tie).
+    for i in 0..20usize {
+        stress[stress_cols + 5000 + i * 17] = 10.0 + i as f32 * 0.25;
+    }
+    for i in 0..500usize {
+        stress[stress_cols + 100 + i * 97] = 7.25;
+    }
+    // Row 2: NaNs interspersed with finite values and -INFINITY.
+    for i in (0..stress_cols).step_by(7) {
+        stress[2 * stress_cols + i] = f32::NAN;
+    }
+    for i in (1..stress_cols).step_by(11) {
+        stress[2 * stress_cols + i] = f32::NEG_INFINITY;
+    }
+    // Row 3: all NaNs (must output -INFINITY / u32::MAX cleanly).
+    for v in &mut stress[3 * stress_cols..4 * stress_cols] {
+        *v = f32::NAN;
+    }
+    let d_stress = upload_f32(&mut gpu, &stress);
+    let d_s_scratch = gpu.buffer((stress_rows * (1024 + 64) * 8) as u64).unwrap();
+    for &sk in &[32usize, 64] {
+        let d_sv = gpu.buffer((stress_rows * sk * 4) as u64).unwrap();
+        let d_si = gpu.buffer((stress_rows * sk * 4) as u64).unwrap();
+        let d_sz = gpu.buffer((stress_rows * 4) as u64).unwrap();
+        gpu.muse_topk_rows_z(
+            d_stress.base(),
+            stress_rows as u64,
+            stress_cols as u64,
+            sk as u64,
+            offset,
+            1.0,
+            &d_s_scratch,
+            d_sv.base(),
+            d_si.base(),
+            d_sz.base(),
+        )
+        .unwrap();
+        let got_v = read_f32(&mut gpu, &d_sv, stress_rows * sk);
+        let mut got_i = vec![0u32; stress_rows * sk];
+        gpu.read_buffer(&d_si, 0, &mut got_i).unwrap();
+        let got_z = read_f32(&mut gpu, &d_sz, stress_rows);
+        for r in 0..stress_rows {
+            let row = &stress[r * stress_cols..(r + 1) * stress_cols];
+            let mut pairs: Vec<(f32, u32)> = row
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| !v.is_nan())
+                .map(|(i, &v)| (if v == 0.0 { 0.0 } else { v }, offset + i as u32))
+                .collect();
+            pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            pairs.truncate(sk);
+            for j in 0..sk {
+                let (exp_v, exp_id) = pairs.get(j).copied().unwrap_or((f32::NEG_INFINITY, u32::MAX));
+                assert_eq!(got_i[r * sk + j], exp_id, "stress k={sk} row={r} rank={j} id mismatch");
+                assert_eq!(got_v[r * sk + j], exp_v, "stress k={sk} row={r} rank={j} val mismatch");
+            }
+            if r != 3 {
+                let peak = pairs[0].0;
+                let ref_z: f64 = row
+                    .iter()
+                    .filter(|v| v.is_finite())
+                    .map(|&v| (f64::from(v) - f64::from(peak)).exp())
+                    .sum();
+                let rel = (f64::from(got_z[r]) - ref_z).abs() / ref_z.max(1.0);
+                assert!(rel < 1e-5, "stress k={sk} row={r} got_z={} ref_z={ref_z} rel={rel}", got_z[r]);
+            } else {
+                assert_eq!(got_z[r], 0.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn muse_gemv_q8_wmma_bitwise_parity_all_formats() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.wide_q8_wmma_decode().unwrap();
+    let scratch = gpu.buffer(16 << 20).unwrap();
+
+    let make_weights = |kind: u32, nrows: usize, ncols: usize| -> Vec<u8> {
+        let rb = crate::formats::matrix_bytes(kind, 1, ncols).unwrap();
+        let mut bytes = vec![0u8; nrows * rb];
+        let mut state: u64 = 0x3141592653589793 ^ u64::from(kind) * 0x9e3779b97f4a7c15 ^ (ncols as u64);
+        let mut next_byte = || -> u8 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u8
+        };
+        let scale_f16: [u16; 4] = [0x2400, 0x2600, 0x2800, 0x2a00];
+        for r in 0..nrows {
+            let row = &mut bytes[r * rb..(r + 1) * rb];
+            for b in row.iter_mut() {
+                *b = next_byte();
+            }
+            match kind {
+                8 => {
+                    for blk in 0..(ncols / 32) {
+                        let d = scale_f16[(r + blk) & 3].to_le_bytes();
+                        row[blk * 34] = d[0];
+                        row[blk * 34 + 1] = d[1];
+                    }
+                }
+                12 | 13 => {
+                    let stride = if kind == 12 { 144 } else { 176 };
+                    for blk in 0..(ncols / 256) {
+                        let d = scale_f16[(r + blk) & 3].to_le_bytes();
+                        let dm = scale_f16[(r + blk + 1) & 3].to_le_bytes();
+                        let off = blk * stride;
+                        row[off] = d[0];
+                        row[off + 1] = d[1];
+                        row[off + 2] = dm[0];
+                        row[off + 3] = dm[1];
+                    }
+                }
+                14 => {
+                    for blk in 0..(ncols / 256) {
+                        let d = scale_f16[(r + blk) & 3].to_le_bytes();
+                        let off = blk * 210 + 208;
+                        row[off] = d[0];
+                        row[off + 1] = d[1];
+                    }
+                }
+                23 => {
+                    for blk in 0..(ncols / 256) {
+                        let d = scale_f16[(r + blk) & 3].to_le_bytes();
+                        let off = blk * 136;
+                        row[off] = d[0];
+                        row[off + 1] = d[1];
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        bytes
+    };
+
+    let rows = 80usize;
+    for &cols in &[4096usize, 8192usize] {
+        for &kind in &[8u32, 12, 13, 14, 23] {
+            let w_bytes = make_weights(kind, rows, cols);
+            let d_w = gpu.upload_bytes(&w_bytes).unwrap();
+            let x = det_vec(5100 + u64::from(kind) * 43 + cols as u64, 16 * cols, 0.5);
+            let d_x = upload_f32(&mut gpu, &x);
+            let d_out1 = gpu.buffer((rows * 4) as u64).unwrap();
+            let d_outv = gpu.buffer((16 * rows * 4) as u64).unwrap();
+
+            let mut ref_1 = Vec::with_capacity(16 * rows);
+            for t in 0..16usize {
+                gpu.linear_gemm(&d_w, kind, rows as u64, cols as u64, 0, d_x.at(t * cols), cols as u64, 1, d_out1.base(), rows as u64, &scratch, true).unwrap();
+                ref_1.extend_from_slice(&read_f32(&mut gpu, &d_out1, rows));
+            }
+            for &steps in &[5usize, 6, 8, 12, 16] {
+                gpu.linear_gemm(&d_w, kind, rows as u64, cols as u64, 0, d_x.base(), cols as u64, steps as u64, d_outv.base(), rows as u64, &scratch, true).unwrap();
+                let got = read_f32(&mut gpu, &d_outv, steps * rows);
+                assert_eq!(
+                    &got[..],
+                    &ref_1[..steps * rows],
+                    "gemv_q8_wmma kind={kind} cols={cols} steps={steps} differed bitwise from steps=1"
+                );
+            }
+        }
+    }
 }
 
 #[test]

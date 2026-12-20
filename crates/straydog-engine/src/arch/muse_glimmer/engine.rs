@@ -483,7 +483,10 @@ pub(super) fn as_linear(m: &Dense, input: P, output: M) -> Linear {
 
 fn prefill_q8_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("STRAYDOG_MUSE_PREFILL_Q8").map(|v| v != "0").unwrap_or(true))
+    *ENABLED.get_or_init(|| {
+        let default = !cfg!(feature = "hip");
+        std::env::var("STRAYDOG_MUSE_PREFILL_Q8").map(|v| v != "0").unwrap_or(default)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -616,7 +616,7 @@ __global__ void __launch_bounds__(128) muse_kv_compact_batch_kernel(
 //    greedy parity across all draft widths!) while sharing one K/V VRAM load across TILE_Q rows,
 //    keeping all 64 CUs busy from SWA 2048 through 262K, and exiting idle splits with 0 global writes.
 // -----------------------------------------------------------------------------
-template <int TILE_Q, int G_PER_WARP, bool KV_Q8>
+template <int TILE_Q, int G_PER_WARP, bool KV_Q8, bool IS_TREE = false>
 __global__ void __launch_bounds__(256) muse_gqa_flash_kernel(
     const float* __restrict__ q,
     const void* __restrict__ k_cache,
@@ -648,7 +648,7 @@ __global__ void __launch_bounds__(256) muse_gqa_flash_kernel(
     const unsigned lane = tid & 31u;  // 0..31
     const unsigned d0 = lane * 4;     // 4 consecutive head_dim lanes
 
-    const size_t tree_base = (tree_ancestors && rows > 0 && positions[0] >= 0) ? size_t(positions[0]) : SIZE_MAX;
+    const size_t tree_base = (IS_TREE && rows > 0 && positions[0] >= 0) ? size_t(positions[0]) : SIZE_MAX;
     size_t row_start[TILE_Q];
     size_t row_n_kv[TILE_Q];
     size_t min_start = SIZE_MAX;
@@ -662,7 +662,7 @@ __global__ void __launch_bounds__(256) muse_gqa_flash_kernel(
         const size_t r = row_base + qi;
         if (r < rows) {
             const int32_t pos_i = positions[r];
-            const int32_t rope_i = rope_positions ? rope_positions[r] : pos_i;
+            const int32_t rope_i = (IS_TREE && rope_positions) ? rope_positions[r] : pos_i;
             const size_t nk = rope_i >= 0 ? size_t(rope_i) + 1 : 0;
             const size_t sp = (window > 0 && nk > window) ? (nk - window) : 0;
             row_start[qi] = sp;
@@ -737,14 +737,14 @@ __global__ void __launch_bounds__(256) muse_gqa_flash_kernel(
 
     __shared__ __half smem_k[TILE_K][128];
     __shared__ __half smem_v[TILE_K][128];
-    __shared__ __half smem_tree_k[16][128];
-    __shared__ __half smem_tree_v[16][128];
+    __shared__ __half smem_tree_k[IS_TREE ? 16 : 1][IS_TREE ? 128 : 1];
+    __shared__ __half smem_tree_v[IS_TREE ? 16 : 1][IS_TREE ? 128 : 1];
 
     // Cooperative striped 32-key tile loop: 8 warps load 32x128 halfs (4 halfs/thread x 4 iters).
     for (size_t tile = first_tile; tile <= max_tile; tile += splits) {
         const size_t k_base = tile << 5;
         const size_t tile_len = min(size_t(TILE_K), max_n_kv - k_base);
-        const bool is_tree_tile = (tree_ancestors != nullptr) && (k_base + TILE_K > tree_base);
+        const bool is_tree_tile = IS_TREE && (k_base + TILE_K > tree_base);
         const size_t hist_len = is_tree_tile ? ((tree_base > k_base) ? min(tile_len, tree_base - k_base) : 0) : tile_len;
         for (size_t row_off = warp; row_off < hist_len; row_off += 8) {
             const size_t t = k_base + row_off;
@@ -767,24 +767,26 @@ __global__ void __launch_bounds__(256) muse_gqa_flash_kernel(
                 }
             }
         }
-        if (is_tree_tile) {
-            for (size_t m = warp; m < rows; m += 8) {
-                const size_t t = tree_base + m;
-                const size_t slot = (window > 0) ? (t % cache_rows) : t;
-                if constexpr (KV_Q8) {
-                    const size_t head_off = (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
-                    const uint8_t* kp = static_cast<const uint8_t*>(k_cache) + head_off;
-                    const uint8_t* vp = static_cast<const uint8_t*>(v_cache) + head_off;
-                    const uint32_t kw = *reinterpret_cast<const uint32_t*>(kp + d0);
-                    const uint32_t vw = *reinterpret_cast<const uint32_t*>(vp + d0);
-                    const float ks = __half2float(reinterpret_cast<const __half*>(kp + 128)[lane >> 3]);
-                    const float vs = __half2float(reinterpret_cast<const __half*>(vp + 128)[lane >> 3]);
-                    *reinterpret_cast<uint2*>(&smem_tree_k[m][d0]) = muse_q8_unpack4_bits(kw, ks);
-                    *reinterpret_cast<uint2*>(&smem_tree_v[m][d0]) = muse_q8_unpack4_bits(vw, vs);
-                } else {
-                    const size_t kv_off = (slot * kv_heads + kvh) * 128 + d0;
-                    *reinterpret_cast<uint2*>(&smem_tree_k[m][d0]) = *reinterpret_cast<const uint2*>(static_cast<const __half*>(k_cache) + kv_off);
-                    *reinterpret_cast<uint2*>(&smem_tree_v[m][d0]) = *reinterpret_cast<const uint2*>(static_cast<const __half*>(v_cache) + kv_off);
+        if constexpr (IS_TREE) {
+            if (is_tree_tile) {
+                for (size_t m = warp; m < rows; m += 8) {
+                    const size_t t = tree_base + m;
+                    const size_t slot = (window > 0) ? (t % cache_rows) : t;
+                    if constexpr (KV_Q8) {
+                        const size_t head_off = (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
+                        const uint8_t* kp = static_cast<const uint8_t*>(k_cache) + head_off;
+                        const uint8_t* vp = static_cast<const uint8_t*>(v_cache) + head_off;
+                        const uint32_t kw = *reinterpret_cast<const uint32_t*>(kp + d0);
+                        const uint32_t vw = *reinterpret_cast<const uint32_t*>(vp + d0);
+                        const float ks = __half2float(reinterpret_cast<const __half*>(kp + 128)[lane >> 3]);
+                        const float vs = __half2float(reinterpret_cast<const __half*>(vp + 128)[lane >> 3]);
+                        *reinterpret_cast<uint2*>(&smem_tree_k[m][d0]) = muse_q8_unpack4_bits(kw, ks);
+                        *reinterpret_cast<uint2*>(&smem_tree_v[m][d0]) = muse_q8_unpack4_bits(vw, vs);
+                    } else {
+                        const size_t kv_off = (slot * kv_heads + kvh) * 128 + d0;
+                        *reinterpret_cast<uint2*>(&smem_tree_k[m][d0]) = *reinterpret_cast<const uint2*>(static_cast<const __half*>(k_cache) + kv_off);
+                        *reinterpret_cast<uint2*>(&smem_tree_v[m][d0]) = *reinterpret_cast<const uint2*>(static_cast<const __half*>(v_cache) + kv_off);
+                    }
                 }
             }
         }
@@ -844,14 +846,16 @@ __global__ void __launch_bounds__(256) muse_gqa_flash_kernel(
                 #pragma unroll
                 for (int qi = 0; qi < TILE_Q; ++qi) {
                     if (t < row_start[qi] || t >= row_n_kv[qi]) continue;
-                    if (tree_slot) {
-                        const unsigned anc = unsigned(tree_ancestors[(row_base + size_t(qi)) * 16u + unsigned(t - tree_base)]);
-                        const uint2 kh = *reinterpret_cast<const uint2*>(&smem_tree_k[anc][d0]);
-                        __half2 kh0, kh1;
-                        std::memcpy(&kh0, &kh.x, 4);
-                        std::memcpy(&kh1, &kh.y, 4);
-                        kf0 = __half22float2(kh0);
-                        kf1 = __half22float2(kh1);
+                    if constexpr (IS_TREE) {
+                        if (tree_slot) {
+                            const unsigned anc = unsigned(tree_ancestors[(row_base + size_t(qi)) * 16u + unsigned(t - tree_base)]);
+                            const uint2 kh = *reinterpret_cast<const uint2*>(&smem_tree_k[anc][d0]);
+                            __half2 kh0, kh1;
+                            std::memcpy(&kh0, &kh.x, 4);
+                            std::memcpy(&kh1, &kh.y, 4);
+                            kf0 = __half22float2(kh0);
+                            kf1 = __half22float2(kh1);
+                        }
                     }
                     #pragma unroll
                     for (int gi = 0; gi < G_PER_WARP; ++gi) {
@@ -932,15 +936,17 @@ __global__ void __launch_bounds__(256) muse_gqa_flash_kernel(
                 }
                 #pragma unroll
                 for (int qi = 0; qi < TILE_Q; ++qi) {
-                    if (tree_slot) {
-                        if (t < row_start[qi] || t >= row_n_kv[qi]) continue;
-                        const unsigned anc = unsigned(tree_ancestors[(row_base + size_t(qi)) * 16u + unsigned(t - tree_base)]);
-                        const uint2 vh = *reinterpret_cast<const uint2*>(&smem_tree_v[anc][d0]);
-                        __half2 vh0, vh1;
-                        std::memcpy(&vh0, &vh.x, 4);
-                        std::memcpy(&vh1, &vh.y, 4);
-                        vf0 = __half22float2(vh0);
-                        vf1 = __half22float2(vh1);
+                    if constexpr (IS_TREE) {
+                        if (tree_slot) {
+                            if (t < row_start[qi] || t >= row_n_kv[qi]) continue;
+                            const unsigned anc = unsigned(tree_ancestors[(row_base + size_t(qi)) * 16u + unsigned(t - tree_base)]);
+                            const uint2 vh = *reinterpret_cast<const uint2*>(&smem_tree_v[anc][d0]);
+                            __half2 vh0, vh1;
+                            std::memcpy(&vh0, &vh.x, 4);
+                            std::memcpy(&vh1, &vh.y, 4);
+                            vf0 = __half22float2(vh0);
+                            vf1 = __half22float2(vh1);
+                        }
                     }
                     #pragma unroll
                     for (int gi = 0; gi < G_PER_WARP; ++gi) {
@@ -3410,6 +3416,18 @@ __global__ void __launch_bounds__(64) muse_argmax_stage2_kernel(
     }
 }
 
+__device__ __forceinline__ uint32_t muse_topk_ord(float v) {
+    uint32_t u = __float_as_uint(v);
+    if (u == 0x80000000u) u = 0u; // canonicalize -0.0f -> +0.0f so ties match IEEE-754 ==
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+__device__ __forceinline__ bool muse_topk_better(uint32_t oa, uint32_t ia, uint32_t ob, uint32_t ib) {
+    return (oa > ob) || (oa == ob && ia < ib);
+}
+
+// Fast 1024-bin LDS radix-threshold + parallel bitonic-sort top-K (k <= 64) with exact
+// lowest-id tie-breaking, NaN immunity, and optional FP64-accumulated softmax partition sum Z.
 __global__ void __launch_bounds__(256) muse_topk_stage1_kernel(
     const float* __restrict__ logits,
     size_t rows,
@@ -3433,37 +3451,49 @@ __global__ void __launch_bounds__(256) muse_topk_stage1_kernel(
     const size_t c_end = min(cols, c_beg + per_tile);
     const float* src = logits + row * cols;
 
-    float best_v = -INFINITY;
-    uint32_t best_c = UINT32_MAX;
+    const unsigned warp = tid >> 5;
+    const unsigned lane = tid & 31u;
+    const bool want_z = tmp_m && tmp_s && inv_temp > 0.0f;
+
+    __shared__ uint32_t s_hist[1024];
+    __shared__ uint32_t s_warp_sum[8];
+    __shared__ uint32_t s_cand_ord[256];
+    __shared__ float s_cand_val[256];
+    __shared__ uint32_t s_cand_col[256];
+    __shared__ float w_val[8];
+    __shared__ float w_sum[8];
+    __shared__ uint32_t s_cut_bin;
+    __shared__ uint32_t s_strict_cnt;
+    __shared__ uint32_t s_total_valid;
+    __shared__ uint32_t s_cand_cnt;
+    __shared__ uint32_t s_eq_taken;
+
+    // 1. Pass 0: top-10-bit radix histogram + optional online softmax (m, s) in one coalesced read.
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) s_hist[tid + i * 256u] = 0u;
+    __syncthreads();
+
     float local_m = -INFINITY;
     float local_s = 0.0f;
-    const bool want_z = tmp_m && tmp_s && inv_temp > 0.0f;
     for (size_t c = c_beg + tid; c < c_end; c += 256) {
         const float v = src[c];
-        if (v > best_v || (v == best_v && uint32_t(c) < best_c)) {
-            best_v = v;
-            best_c = uint32_t(c);
-        }
-        if (want_z) {
-            const float sv = v * inv_temp;
-            if (isfinite(sv)) {
-                if (sv > local_m) {
-                    local_s = (local_m == -INFINITY) ? 1.0f : fmaf(local_s, expf(local_m - sv), 1.0f);
-                    local_m = sv;
-                } else {
-                    local_s += expf(sv - local_m);
+        if (!isnan(v)) {
+            const uint32_t ord = muse_topk_ord(v);
+            atomicAdd(&s_hist[ord >> 22], 1u);
+            if (want_z) {
+                const float sv = v * inv_temp;
+                if (isfinite(sv)) {
+                    if (sv > local_m) {
+                        local_s = (local_m == -INFINITY) ? 1.0f : fmaf(local_s, expf(local_m - sv), 1.0f);
+                        local_m = sv;
+                    } else {
+                        local_s += expf(sv - local_m);
+                    }
                 }
             }
         }
     }
-
-    const unsigned warp = tid >> 5;
-    const unsigned lane = tid & 31u;
-    __shared__ float w_val[8];
-    __shared__ uint32_t w_col[8];
-    __shared__ float w_sum[8];
-    __shared__ uint32_t s_win_tid;
-    __shared__ uint32_t s_picked[64];
+    __syncthreads();
 
     if (want_z) {
         float wm = local_m;
@@ -3492,66 +3522,222 @@ __global__ void __launch_bounds__(256) muse_topk_stage1_kernel(
         __syncthreads();
     }
 
-    const size_t out_base = (row * tiles + tile) * k;
-
-    for (size_t iter = 0; iter < k; ++iter) {
-        float lv = best_v;
-        uint32_t lc = best_c;
+    // Parallel descending prefix scan over 1024 bins to locate the unique cutoff bin for `target_need`.
+    auto find_cut_bin = [&](uint32_t target_need) {
+        const unsigned j0 = tid * 4u;
+        const unsigned b0 = 1023u - j0;
+        const unsigned b1 = 1022u - j0;
+        const unsigned b2 = 1021u - j0;
+        const unsigned b3 = 1020u - j0;
+        const uint32_t h0 = s_hist[b0];
+        const uint32_t h1 = s_hist[b1];
+        const uint32_t h2 = s_hist[b2];
+        const uint32_t h3 = s_hist[b3];
+        const uint32_t s4 = h0 + h1 + h2 + h3;
+        uint32_t w_inc = s4;
         #pragma unroll
-        for (unsigned off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_xor(lv, off, 32);
-            const uint32_t oc = __shfl_xor(lc, off, 32);
-            if (ov > lv || (ov == lv && oc < lc)) {
-                lv = ov;
-                lc = oc;
-            }
+        for (unsigned off = 1u; off < 32u; off <<= 1) {
+            const uint32_t up = __shfl_up(w_inc, off, 32);
+            if (lane >= off) w_inc += up;
         }
-        if (lane == 0) {
-            w_val[warp] = lv;
-            w_col[warp] = lc;
-        }
+        if (lane == 31u) s_warp_sum[warp] = w_inc;
         __syncthreads();
+        uint32_t w_off = 0u;
+        #pragma unroll
+        for (unsigned w = 0u; w < 8u; ++w) {
+            if (w < warp) w_off += s_warp_sum[w];
+        }
+        const uint32_t base_excl = w_off + (w_inc - s4);
+        const uint32_t p0 = base_excl + h0;
+        const uint32_t p1 = p0 + h1;
+        const uint32_t p2 = p1 + h2;
+        const uint32_t p3 = p2 + h3;
+        if (tid == 0u) {
+            s_cut_bin = 0u;
+            s_strict_cnt = 0u;
+        }
+        if (tid == 255u) s_total_valid = p3;
+        __syncthreads();
+        if (base_excl < target_need && p0 >= target_need) { s_cut_bin = b0; s_strict_cnt = base_excl; }
+        else if (p0 < target_need && p1 >= target_need)   { s_cut_bin = b1; s_strict_cnt = p0; }
+        else if (p1 < target_need && p2 >= target_need)   { s_cut_bin = b2; s_strict_cnt = p1; }
+        else if (p2 < target_need && p3 >= target_need)   { s_cut_bin = b3; s_strict_cnt = p2; }
+        __syncthreads();
+    };
 
-        if (tid < 32) {
-            float bv = (tid < 8) ? w_val[tid] : -INFINITY;
-            uint32_t bc = (tid < 8) ? w_col[tid] : UINT32_MAX;
+    // 2. Find radix threshold narrowing candidates to <= 256 (1 pass on normal logits; up to 4 on heavy ties).
+    constexpr unsigned SHIFTS[4] = {22u, 12u, 2u, 0u};
+    constexpr uint32_t BMASKS[4] = {1023u, 1023u, 1023u, 3u};
+    uint32_t prefix_val = 0u;
+    uint32_t prefix_mask = 0u;
+    uint32_t need = uint32_t(k);
+    uint32_t strict_total = 0u;
+    uint32_t thresh_ord = 1u;
+    bool exact_thresh = false;
+
+    for (int pass = 0; pass < 4; ++pass) {
+        if (pass > 0) {
             #pragma unroll
-            for (unsigned off = 4; off > 0; off >>= 1) {
-                const float ov = __shfl_xor(bv, off, 32);
-                const uint32_t oc = __shfl_xor(bc, off, 32);
-                if (ov > bv || (ov == bv && oc < bc)) {
-                    bv = ov;
-                    bc = oc;
-                }
-            }
-            if (tid == 0) {
-                tmp_vals[out_base + iter] = bv;
-                tmp_ids[out_base + iter] = (bc == UINT32_MAX) ? UINT32_MAX : (col_offset + bc);
-                s_picked[iter] = bc;
-                s_win_tid = (bc == UINT32_MAX) ? 256u : ((bc - uint32_t(c_beg)) & 255u);
-            }
-        }
-        __syncthreads();
-
-        if (iter + 1 < k && tid == s_win_tid) {
-            float nv = -INFINITY;
-            uint32_t nc = UINT32_MAX;
+            for (unsigned i = 0; i < 4; ++i) s_hist[tid + i * 256u] = 0u;
+            __syncthreads();
+            const unsigned sh = SHIFTS[pass];
+            const uint32_t bm = BMASKS[pass];
             for (size_t c = c_beg + tid; c < c_end; c += 256) {
                 const float v = src[c];
-                if (v < nv) continue;
-                bool used = false;
-                for (size_t p = 0; p <= iter; ++p) {
-                    if (s_picked[p] == uint32_t(c)) { used = true; break; }
-                }
-                if (!used && (v > nv || (v == nv && uint32_t(c) < nc))) {
-                    nv = v;
-                    nc = uint32_t(c);
+                if (!isnan(v)) {
+                    const uint32_t ord = muse_topk_ord(v);
+                    if ((ord & prefix_mask) == prefix_val) {
+                        atomicAdd(&s_hist[(ord >> sh) & bm], 1u);
+                    }
                 }
             }
-            best_v = nv;
-            best_c = nc;
+            __syncthreads();
         }
-        if (iter + 1 < k) __syncthreads();
+        find_cut_bin(need);
+        if (pass == 0 && s_total_valid <= 256u) {
+            thresh_ord = 1u;
+            exact_thresh = false;
+            break;
+        }
+        const uint32_t b_cut = s_cut_bin;
+        const uint32_t above_in_pass = s_strict_cnt;
+        const uint32_t bin_cnt = s_hist[b_cut];
+        if (strict_total + above_in_pass + bin_cnt <= 256u) {
+            thresh_ord = prefix_val | (b_cut << SHIFTS[pass]);
+            exact_thresh = false;
+            break;
+        }
+        strict_total += above_in_pass;
+        need -= above_in_pass;
+        prefix_val |= (b_cut << SHIFTS[pass]);
+        prefix_mask |= (BMASKS[pass] << SHIFTS[pass]);
+        if (pass == 3) {
+            thresh_ord = prefix_val;
+            exact_thresh = true;
+        }
+    }
+
+    // 3. Gather <= 256 candidates into LDS (L1-hot re-read of tile).
+    if (tid == 0u) {
+        s_cand_cnt = 0u;
+        s_eq_taken = 0u;
+    }
+    __syncthreads();
+
+    if (!exact_thresh) {
+        for (size_t c = c_beg + tid; c < c_end; c += 256) {
+            const float v = src[c];
+            if (!isnan(v)) {
+                const uint32_t ord = muse_topk_ord(v);
+                if (ord >= thresh_ord) {
+                    const uint32_t slot = atomicAdd(&s_cand_cnt, 1u);
+                    if (slot < 256u) {
+                        s_cand_ord[slot] = ord;
+                        s_cand_val[slot] = v;
+                        s_cand_col[slot] = uint32_t(c);
+                    }
+                }
+            }
+        }
+    } else {
+        if (strict_total > 0u) {
+            for (size_t c = c_beg + tid; c < c_end; c += 256) {
+                const float v = src[c];
+                if (!isnan(v)) {
+                    const uint32_t ord = muse_topk_ord(v);
+                    if (ord > thresh_ord) {
+                        const uint32_t slot = atomicAdd(&s_cand_cnt, 1u);
+                        if (slot < 256u) {
+                            s_cand_ord[slot] = ord;
+                            s_cand_val[slot] = v;
+                            s_cand_col[slot] = uint32_t(c);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        // Heavy exact-value tie at cutoff: collect the `need` lowest-index columns in lockstep.
+        const uint32_t base_cnt = s_cand_cnt;
+        for (size_t base = c_beg; base < c_end; base += 256) {
+            if (s_eq_taken >= need) break;
+            const size_t c = base + tid;
+            float v = 0.0f;
+            bool eq = false;
+            if (c < c_end) {
+                v = src[c];
+                eq = !isnan(v) && (muse_topk_ord(v) == thresh_ord);
+            }
+            const uint32_t bit = eq ? 1u : 0u;
+            uint32_t w_inc = bit;
+            #pragma unroll
+            for (unsigned off = 1u; off < 32u; off <<= 1) {
+                const uint32_t up = __shfl_up(w_inc, off, 32);
+                if (lane >= off) w_inc += up;
+            }
+            if (lane == 31u) s_warp_sum[warp] = w_inc;
+            __syncthreads();
+            uint32_t w_off = 0u;
+            uint32_t chunk_tot = 0u;
+            #pragma unroll
+            for (unsigned w = 0u; w < 8u; ++w) {
+                if (w < warp) w_off += s_warp_sum[w];
+                chunk_tot += s_warp_sum[w];
+            }
+            const uint32_t rank = w_off + (w_inc - bit);
+            const uint32_t taken = s_eq_taken;
+            if (eq && taken + rank < need) {
+                const uint32_t slot = base_cnt + taken + rank;
+                if (slot < 256u) {
+                    s_cand_ord[slot] = thresh_ord;
+                    s_cand_val[slot] = v;
+                    s_cand_col[slot] = uint32_t(c);
+                }
+            }
+            __syncthreads();
+            if (tid == 0u) s_eq_taken = taken + chunk_tot;
+            __syncthreads();
+        }
+        if (tid == 0u) {
+            const uint32_t added = (s_eq_taken < need) ? s_eq_taken : need;
+            s_cand_cnt = base_cnt + added;
+        }
+    }
+    __syncthreads();
+
+    if (tid >= s_cand_cnt) {
+        s_cand_ord[tid] = 0u;
+        s_cand_val[tid] = -INFINITY;
+        s_cand_col[tid] = UINT32_MAX;
+    }
+    __syncthreads();
+
+    // 4. Parallel 256-element bitonic sort in LDS (128 disjoint pairs/step -> descending ord, ascending col).
+    for (unsigned size = 2u; size <= 256u; size <<= 1) {
+        for (unsigned stride = size >> 1; stride > 0u; stride >>= 1) {
+            if (tid < 128u) {
+                const unsigned low = tid & (stride - 1u);
+                const unsigned i = ((tid - low) << 1) | low;
+                const unsigned ixj = i | stride;
+                const bool desc = ((i & size) == 0u);
+                const uint32_t oa = s_cand_ord[i], ia = s_cand_col[i];
+                const uint32_t ob = s_cand_ord[ixj], ib = s_cand_col[ixj];
+                const bool a_better = muse_topk_better(oa, ia, ob, ib);
+                if (desc ? (!a_better && !(oa == ob && ia == ib)) : a_better) {
+                    const float va = s_cand_val[i], vb = s_cand_val[ixj];
+                    s_cand_ord[i] = ob; s_cand_val[i] = vb; s_cand_col[i] = ib;
+                    s_cand_ord[ixj] = oa; s_cand_val[ixj] = va; s_cand_col[ixj] = ia;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const size_t out_base = (row * tiles + tile) * k;
+    if (tid < k) {
+        const uint32_t col = s_cand_col[tid];
+        tmp_vals[out_base + tid] = (col == UINT32_MAX) ? -INFINITY : s_cand_val[tid];
+        tmp_ids[out_base + tid] = (col == UINT32_MAX) ? UINT32_MAX : (col_offset + col);
     }
 }
 
@@ -3572,78 +3758,65 @@ __global__ void __launch_bounds__(256) muse_topk_stage2_kernel(
     const unsigned tid = threadIdx.x;
     if (row >= rows) return;
 
-    const size_t n_cand = tiles * k; // <= 1024
-    const float* cv = tmp_vals + row * n_cand;
-    const uint32_t* ci = tmp_ids + row * n_cand;
+    const unsigned n_cand = unsigned(tiles * k); // <= 1024
+    unsigned sort_n = 2u;
+    while (sort_n < n_cand) sort_n <<= 1;
 
-    __shared__ float vals[1024];
-    __shared__ uint32_t ids[1024];
-    for (size_t i = tid; i < n_cand; i += 256) {
-        vals[i] = cv[i];
-        ids[i] = ci[i];
+    const float* cv = tmp_vals + row * size_t(n_cand);
+    const uint32_t* ci = tmp_ids + row * size_t(n_cand);
+
+    __shared__ uint32_t s_ord[1024];
+    __shared__ float s_val[1024];
+    __shared__ uint32_t s_id[1024];
+    for (unsigned i = tid; i < sort_n; i += 256u) {
+        if (i < n_cand) {
+            const uint32_t id = ci[i];
+            const float v = cv[i];
+            if (id != UINT32_MAX && !isnan(v)) {
+                s_ord[i] = muse_topk_ord(v);
+                s_val[i] = v;
+                s_id[i] = id;
+            } else {
+                s_ord[i] = 0u;
+                s_val[i] = -INFINITY;
+                s_id[i] = UINT32_MAX;
+            }
+        } else {
+            s_ord[i] = 0u;
+            s_val[i] = -INFINITY;
+            s_id[i] = UINT32_MAX;
+        }
     }
     __syncthreads();
 
-    const unsigned warp = tid >> 5;
-    const unsigned lane = tid & 31u;
-    __shared__ float w_val[8];
-    __shared__ uint32_t w_pos[8];
+    const unsigned half_n = sort_n >> 1;
+    for (unsigned size = 2u; size <= sort_n; size <<= 1) {
+        for (unsigned stride = size >> 1; stride > 0u; stride >>= 1) {
+            for (unsigned p = tid; p < half_n; p += 256u) {
+                const unsigned low = p & (stride - 1u);
+                const unsigned i = ((p - low) << 1) | low;
+                const unsigned ixj = i | stride;
+                const bool desc = ((i & size) == 0u);
+                const uint32_t oa = s_ord[i], ia = s_id[i];
+                const uint32_t ob = s_ord[ixj], ib = s_id[ixj];
+                const bool a_better = muse_topk_better(oa, ia, ob, ib);
+                if (desc ? (!a_better && !(oa == ob && ia == ib)) : a_better) {
+                    const float va = s_val[i], vb = s_val[ixj];
+                    s_ord[i] = ob; s_val[i] = vb; s_id[i] = ib;
+                    s_ord[ixj] = oa; s_val[ixj] = va; s_id[ixj] = ia;
+                }
+            }
+            __syncthreads();
+        }
+    }
 
     const size_t out_base = row * k;
-    for (size_t iter = 0; iter < k; ++iter) {
-        float bv = -INFINITY;
-        uint32_t bp = UINT32_MAX;
-        for (size_t i = tid; i < n_cand; i += 256) {
-            const float v = vals[i];
-            const uint32_t id = ids[i];
-            if (id != UINT32_MAX && (v > bv || (v == bv && (bp == UINT32_MAX || id < ids[bp])))) {
-                bv = v;
-                bp = uint32_t(i);
-            }
-        }
-        #pragma unroll
-        for (unsigned off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_xor(bv, off, 32);
-            const uint32_t op = __shfl_xor(bp, off, 32);
-            if (op != UINT32_MAX && (bp == UINT32_MAX || ov > bv || (ov == bv && ids[op] < ids[bp]))) {
-                bv = ov;
-                bp = op;
-            }
-        }
-        if (lane == 0) {
-            w_val[warp] = bv;
-            w_pos[warp] = bp;
-        }
-        __syncthreads();
-
-        if (tid < 32) {
-            float fv = (tid < 8) ? w_val[tid] : -INFINITY;
-            uint32_t fp = (tid < 8) ? w_pos[tid] : UINT32_MAX;
-            #pragma unroll
-            for (unsigned off = 4; off > 0; off >>= 1) {
-                const float ov = __shfl_xor(fv, off, 32);
-                const uint32_t op = __shfl_xor(fp, off, 32);
-                if (op != UINT32_MAX && (fp == UINT32_MAX || ov > fv || (ov == fv && ids[op] < ids[fp]))) {
-                    fv = ov;
-                    fp = op;
-                }
-            }
-            if (tid == 0) {
-                if (fp != UINT32_MAX) {
-                    out_vals[out_base + iter] = vals[fp];
-                    out_ids[out_base + iter] = ids[fp];
-                    vals[fp] = -INFINITY;
-                    ids[fp] = UINT32_MAX;
-                } else {
-                    out_vals[out_base + iter] = -INFINITY;
-                    out_ids[out_base + iter] = UINT32_MAX;
-                }
-            }
-        }
-        if (iter + 1 < k) __syncthreads();
+    if (tid < k) {
+        out_vals[out_base + tid] = s_val[tid];
+        out_ids[out_base + tid] = s_id[tid];
     }
-    if (tid == 0 && out_z && tmp_m && tmp_s && inv_temp > 0.0f) {
-        const float row_max = out_vals[out_base];
+    if (tid == 0u && out_z && tmp_m && tmp_s && inv_temp > 0.0f) {
+        const float row_max = s_val[0];
         if (isfinite(row_max)) {
             const double m_ref = double(row_max) * double(inv_temp);
             double z_sum = 0.0;
@@ -4798,35 +4971,39 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
                     }
                 }
             } else if constexpr (TQ <= 6) {
-                if (q_per_kv <= 8) {
-                    if (kv_q8) {
-                        muse_gqa_flash_kernel<TQ, 1, true><<<grid, 256, 0, d.stream>>>(
+                auto launch_scalar = [&](auto tq_inner, auto gpw_tag) {
+                    constexpr int TQI = decltype(tq_inner)::value;
+                    constexpr int GPW = decltype(gpw_tag)::value;
+                    if (tree_ancestors) {
+                        if (kv_q8) {
+                            muse_gqa_flash_kernel<TQI, GPW, true, true><<<grid, 256, 0, d.stream>>>(
+                                q, k_cache, v_cache,
+                                size_t(cache_rows), positions, rope_positions, tree_ancestors, size_t(window), gate,
+                                size_t(rows), size_t(heads), size_t(kv_heads), size_t(q_per_kv),
+                                scale, splits, partial_out, partial_ml, out);
+                        } else {
+                            muse_gqa_flash_kernel<TQI, GPW, false, true><<<grid, 256, 0, d.stream>>>(
+                                q, k_cache, v_cache,
+                                size_t(cache_rows), positions, rope_positions, tree_ancestors, size_t(window), gate,
+                                size_t(rows), size_t(heads), size_t(kv_heads), size_t(q_per_kv),
+                                scale, splits, partial_out, partial_ml, out);
+                        }
+                    } else if (kv_q8) {
+                        muse_gqa_flash_kernel<TQI, GPW, true, false><<<grid, 256, 0, d.stream>>>(
                             q, k_cache, v_cache,
-                            size_t(cache_rows), positions, rope_positions, tree_ancestors, size_t(window), gate,
+                            size_t(cache_rows), positions, nullptr, nullptr, size_t(window), gate,
                             size_t(rows), size_t(heads), size_t(kv_heads), size_t(q_per_kv),
                             scale, splits, partial_out, partial_ml, out);
                     } else {
-                        muse_gqa_flash_kernel<TQ, 1, false><<<grid, 256, 0, d.stream>>>(
+                        muse_gqa_flash_kernel<TQI, GPW, false, false><<<grid, 256, 0, d.stream>>>(
                             q, k_cache, v_cache,
-                            size_t(cache_rows), positions, rope_positions, tree_ancestors, size_t(window), gate,
+                            size_t(cache_rows), positions, nullptr, nullptr, size_t(window), gate,
                             size_t(rows), size_t(heads), size_t(kv_heads), size_t(q_per_kv),
                             scale, splits, partial_out, partial_ml, out);
                     }
-                } else {
-                    if (kv_q8) {
-                        muse_gqa_flash_kernel<TQ, 2, true><<<grid, 256, 0, d.stream>>>(
-                            q, k_cache, v_cache,
-                            size_t(cache_rows), positions, rope_positions, tree_ancestors, size_t(window), gate,
-                            size_t(rows), size_t(heads), size_t(kv_heads), size_t(q_per_kv),
-                            scale, splits, partial_out, partial_ml, out);
-                    } else {
-                        muse_gqa_flash_kernel<TQ, 2, false><<<grid, 256, 0, d.stream>>>(
-                            q, k_cache, v_cache,
-                            size_t(cache_rows), positions, rope_positions, tree_ancestors, size_t(window), gate,
-                            size_t(rows), size_t(heads), size_t(kv_heads), size_t(q_per_kv),
-                            scale, splits, partial_out, partial_ml, out);
-                    }
-                }
+                };
+                if (q_per_kv <= 8) launch_scalar(tq_tag, std::integral_constant<int, 1>{});
+                else launch_scalar(tq_tag, std::integral_constant<int, 2>{});
             }
         };
         if (rows == 1) {

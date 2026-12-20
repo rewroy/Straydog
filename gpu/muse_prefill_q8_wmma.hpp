@@ -150,11 +150,9 @@ __global__ void __launch_bounds__(256) muse_prefill_q8_quantize_kernel(
     }
 }
 
-// 128x128 tiled W4A8/W8A8 INT8 WMMA GEMM for Q8_0 (8), Q4_K (12), Q5_K (13), IQ4_XS (23):
-// 256 threads = 8 warps (4 M-warps x 2 N-warps, each warp owns 32x64 = 2x4 tiles on RDNA4 / 4x4 on CUDA),
-// coalesced wave-per-row super-block weight loads into LDS (`smem_w`), BK=32 single-group unpacked staging
-// (<= 30.7 KiB LDS on Q4_K/IQ4_XS -> 2 WG/CU), hoisted float4 activation scales reused 4x across N,
-// ping-pong dual INT32 WMMA accumulators overlapping matrix ops with FP32 scale VALU, and zero spills.
+// 128x64 tiled W4A8 INT8 WMMA GEMM for Q8_0 (8), Q4_K (12), Q5_K (13), IQ4_XS (23):
+// 256 threads = 8 warps (4 M-warps x 2 N-warps), coalesced wave-per-row super-block weight loads
+// into LDS (`smem_w`), M-inner/N-outer grid for L2 weight reuse, and zero VGPR/scratch spills.
 template<int kind>
 __global__ void __launch_bounds__(256) muse_prefill_q8_wmma_kernel(
     const uint8_t* __restrict__ weights,
@@ -170,50 +168,54 @@ __global__ void __launch_bounds__(256) muse_prefill_q8_wmma_kernel(
     SD_KERNEL_ACQUIRE;
     constexpr bool NEEDS_SUM = (kind == 12 || kind == 13);
     constexpr bool B_SIGN = (kind == 8 || kind == 23);
-    constexpr unsigned W_WORDS = (kind == 13) ? 44u : (kind == 12) ? 36u : (kind == 23) ? 34u : 9u;
+    constexpr unsigned W_WORDS = (kind == 13) ? 44u : (kind == 12) ? 36u : (kind == 23) ? 34u : 18u;
 
-    // Grid is (m_tiles, n_tiles) so all M-tiles sharing the same 128 weight rows hit L2 simultaneously.
+    // Grid is (m_tiles, n_tiles) so all M-tiles sharing the same 64 weight rows hit L2 simultaneously!
     const size_t mt = size_t(blockIdx.x);
-    const size_t n_base = size_t(blockIdx.y) * 128;
+    const size_t n_base = size_t(blockIdx.y) * 64;
     const size_t m_base = mt * 128;
     if (n_base >= rows || m_base >= steps) return;
 
     const unsigned tid = threadIdx.x; // 0..255
     const unsigned warp = tid >> 5;   // 0..7
     const unsigned lane = tid & 31u;  // 0..31
-    const unsigned wm = warp >> 1;    // 0..3 (32 M-rows each -> 128)
-    const unsigned wn = warp & 1u;    // 0..1 (64 N-rows each -> 128)
+    const unsigned wm = warp >> 1;    // 0..3
+    const unsigned wn = warp & 1u;    // 0..1
     const size_t groups = cols / 32;
     const size_t super_blocks = cols / 256;
 
-    __shared__ __align__(16) uint32_t smem_a[128][MUSE_PQ8_LD];
-    __shared__ __align__(16) uint32_t smem_b[128][MUSE_PQ8_LD];
-    __shared__ __align__(16) uint32_t smem_w[128][W_WORDS];
-    __shared__ __align__(16) float smem_ad[128];
-    __shared__ __align__(16) float smem_as[128];
-    __shared__ __align__(16) float smem_wd[128];
-    __shared__ __align__(16) float smem_wm[128];
+    __shared__ __align__(16) uint32_t smem_a[2][128][MUSE_PQ8_LD];
+    __shared__ __align__(16) uint32_t smem_b[2][64][MUSE_PQ8_LD];
+    __shared__ __align__(16) uint32_t smem_w[64][W_WORDS];
+    __shared__ float smem_ad[2][128];
+    __shared__ float smem_as[2][128];
+    __shared__ float smem_wd[2][64];
+    __shared__ float smem_wm[2][64];
 
 #if defined(__HIPCC__)
-    muse_pq8_f32x8 acc[2][4] = {};
+    muse_pq8_f32x8 acc[2][2] = {};
     const unsigned r = lane & 15u;
     const unsigned hg = lane >> 4;
 #else
-    float acc[4][4][4] = {};
+    float acc[2][4][4] = {};
     const unsigned g_idx = lane >> 2;
     const unsigned t4 = lane & 3u;
 #endif
 
-    // A loader & B unpacker: 256 threads -> 128 rows x 2 halves (1 uint4 / 4 words each).
-    const unsigned row128 = tid >> 1; // 0..127
-    const unsigned half2 = tid & 1u;  // 0..1
+    // A loader: 256 threads -> 128 token rows x 2 halves (1 uint4 each).
+    const unsigned am = tid >> 1;      // 0..127
+    const unsigned ahalf = tid & 1u;   // 0..1
+    // B unpacker (from LDS smem_w): 256 threads -> 64 weight rows x 4 threads/row.
+    const unsigned rn = tid >> 2;      // 0..63
+    const unsigned grp = (tid >> 1) & 1u;
+    const unsigned bh = tid & 1u;      // 0: words 0..3, 1: words 4..7
 
     for (size_t sb = 0; sb < super_blocks; ++sb) {
-        // Coalesced wave-per-row super-block weight load into smem_w (128B full-wave bursts).
+        // Coalesced wave-per-row super-block weight load into smem_w (128B full-wave bursts!).
         if constexpr (kind == 12 || kind == 13 || kind == 23) {
             constexpr size_t SB_BYTES = (kind == 13) ? 176 : (kind == 12) ? 144 : 136;
-            for (unsigned rr = 0; rr < 16u; ++rr) {
-                const unsigned row_loc = warp * 16u + rr;
+            for (unsigned rr = 0; rr < 8u; ++rr) {
+                const unsigned row_loc = warp * 8u + rr;
                 const size_t n_row = n_base + size_t(row_loc);
                 if (n_row < rows) {
                     const uint32_t* src = reinterpret_cast<const uint32_t*>(weights + n_row * row_bytes + sb * SB_BYTES);
@@ -231,94 +233,100 @@ __global__ void __launch_bounds__(256) muse_prefill_q8_wmma_kernel(
             __syncthreads();
         }
 
+#if defined(__HIPCC__)
         #pragma unroll 1
-        for (int g = 0; g < 8; ++g) {
-            const int pair = g >> 1;
-            const unsigned grp = unsigned(g & 1);
-            const size_t g_abs = sb * 8 + size_t(g);
+#else
+        #pragma unroll
+#endif
+        for (int pair = 0; pair < 4; ++pair) {
+            const size_t u = sb * 4 + size_t(pair);
 
-            // 1. Cooperative load of 1 group (32 cols) x 128 tokens of quantized activations into smem_a.
-            const size_t mg = mt * groups + g_abs;
-            const size_t a_idx = mg * 128 + row128;
-            const uint4 v4 = reinterpret_cast<const uint4*>(xq + a_idx * 8)[half2];
-            uint2* dst_a = reinterpret_cast<uint2*>(&smem_a[row128][half2 * 4u]);
-            dst_a[0] = make_uint2(v4.x, v4.y);
-            dst_a[1] = make_uint2(v4.z, v4.w);
-            if (tid < 128u) {
-                smem_ad[tid] = xd[mg * 128 + tid];
-                if constexpr (NEEDS_SUM) smem_as[tid] = xs[mg * 128 + tid];
+            // 1. Cooperative load of 2 groups (64 cols) x 128 tokens of quantized activations into smem_a.
+            #pragma unroll
+            for (unsigned g2 = 0; g2 < 2u; ++g2) {
+                const size_t mg = mt * groups + (2 * u + g2);
+                const size_t a_idx = mg * 128 + am;
+                const uint4 v4 = reinterpret_cast<const uint4*>(xq + a_idx * 8)[ahalf];
+                uint2* dst2 = reinterpret_cast<uint2*>(&smem_a[g2][am][ahalf * 4u]);
+                dst2[0] = make_uint2(v4.x, v4.y);
+                dst2[1] = make_uint2(v4.z, v4.w);
+                if (tid < 128u) {
+                    smem_ad[g2][tid] = xd[mg * 128 + tid];
+                    if constexpr (NEEDS_SUM) smem_as[g2][tid] = xs[mg * 128 + tid];
+                }
             }
 
-            // 2. Unpack 128 weight rows x 32 cols into smem_b from coalesced LDS smem_w.
+            // 2. Unpack 64 weight rows x 64 cols into smem_b from coalesced LDS smem_w.
             if constexpr (kind == 12) {
-                const uint32_t* w = smem_w[row128];
-                const uint4 qv = *reinterpret_cast<const uint4*>(&w[4u + 8u * unsigned(pair) + 4u * half2]);
+                const uint32_t* w = smem_w[rn];
+                const uint4 qv = *reinterpret_cast<const uint4*>(&w[4u + 8u * unsigned(pair) + 4u * bh]);
                 const unsigned sh = grp * 4u;
-                uint32_t* dst = &smem_b[row128][half2 * 4u];
+                uint32_t* dst = &smem_b[grp][rn][bh * 4u];
                 dst[0] = (qv.x >> sh) & 0x0F0F0F0Fu;
                 dst[1] = (qv.y >> sh) & 0x0F0F0F0Fu;
                 dst[2] = (qv.z >> sh) & 0x0F0F0F0Fu;
                 dst[3] = (qv.w >> sh) & 0x0F0F0F0Fu;
-                if (half2 == 0u) {
+                if (bh == 0u) {
                     uint32_t sc0, sc1, m0, m1;
                     muse_pq8_pair_scale_min(pair, w[1], w[2], w[3], sc0, sc1, m0, m1);
                     const uint32_t h0 = w[0];
-                    smem_wd[row128] = muse_pq8_half(h0) * float(grp == 0u ? sc0 : sc1);
-                    smem_wm[row128] = -muse_pq8_half(h0 >> 16) * float(grp == 0u ? m0 : m1);
+                    smem_wd[grp][rn] = muse_pq8_half(h0) * float(grp == 0u ? sc0 : sc1);
+                    smem_wm[grp][rn] = muse_pq8_half(h0 >> 16) * float(grp == 0u ? m0 : m1);
                 }
             } else if constexpr (kind == 13) {
-                const uint32_t* w = smem_w[row128];
-                const uint4 qv = *reinterpret_cast<const uint4*>(&w[12u + 8u * unsigned(pair) + 4u * half2]);
-                const uint4 q5_hi = *reinterpret_cast<const uint4*>(&w[4u + 4u * half2]);
+                const uint32_t* w = smem_w[rn];
+                const uint4 qv = *reinterpret_cast<const uint4*>(&w[12u + 8u * unsigned(pair) + 4u * bh]);
+                const uint4 q5_hi = *reinterpret_cast<const uint4*>(&w[4u + 4u * bh]);
                 const unsigned sh = grp * 4u;
                 const unsigned hsh = unsigned(2 * pair) + grp;
-                uint32_t* dst = &smem_b[row128][half2 * 4u];
+                uint32_t* dst = &smem_b[grp][rn][bh * 4u];
                 dst[0] = ((qv.x >> sh) & 0x0F0F0F0Fu) | (((q5_hi.x >> hsh) & 0x01010101u) << 4);
                 dst[1] = ((qv.y >> sh) & 0x0F0F0F0Fu) | (((q5_hi.y >> hsh) & 0x01010101u) << 4);
                 dst[2] = ((qv.z >> sh) & 0x0F0F0F0Fu) | (((q5_hi.z >> hsh) & 0x01010101u) << 4);
                 dst[3] = ((qv.w >> sh) & 0x0F0F0F0Fu) | (((q5_hi.w >> hsh) & 0x01010101u) << 4);
-                if (half2 == 0u) {
+                if (bh == 0u) {
                     uint32_t sc0, sc1, m0, m1;
                     muse_pq8_pair_scale_min(pair, w[1], w[2], w[3], sc0, sc1, m0, m1);
                     const uint32_t h0 = w[0];
-                    smem_wd[row128] = muse_pq8_half(h0) * float(grp == 0u ? sc0 : sc1);
-                    smem_wm[row128] = -muse_pq8_half(h0 >> 16) * float(grp == 0u ? m0 : m1);
+                    smem_wd[grp][rn] = muse_pq8_half(h0) * float(grp == 0u ? sc0 : sc1);
+                    smem_wm[grp][rn] = muse_pq8_half(h0 >> 16) * float(grp == 0u ? m0 : m1);
                 }
             } else if constexpr (kind == 23) {
-                const uint32_t* w = smem_w[row128];
+                const uint32_t* w = smem_w[rn];
                 const uint32_t* pk = &w[2u + 8u * unsigned(pair) + 4u * grp];
-                const unsigned sh = half2 * 4u;
-                uint32_t* dst = &smem_b[row128][half2 * 4u];
+                const unsigned sh = bh * 4u;
+                uint32_t* dst = &smem_b[grp][rn][bh * 4u];
                 #pragma unroll
                 for (int m = 0; m < 4; ++m) {
                     dst[m] = muse_pq8_iq4_lut((pk[m] >> sh) & 0x0F0F0F0Fu);
                 }
-                if (half2 == 0u) {
+                if (bh == 0u) {
                     const uint32_t w0 = w[0], w1 = w[1];
                     const uint32_t high = w0 >> 16;
-                    const int sc = int(((w1 >> (4 * g)) & 15u) | (((high >> (2 * g)) & 3u) << 4)) - 32;
-                    smem_wd[row128] = muse_pq8_half(w0) * float(sc);
+                    const int g_iq = 2 * pair + int(grp);
+                    const int sc = int(((w1 >> (4 * g_iq)) & 15u) | (((high >> (2 * g_iq)) & 3u) << 4)) - 32;
+                    smem_wd[grp][rn] = muse_pq8_half(w0) * float(sc);
                 }
             } else if constexpr (kind == 8) {
-                // Coalesced wave-per-row load of 1 Q8_0 block (34 bytes = 17 uint16s) per row into smem_w.
-                for (unsigned rr = 0; rr < 16u; ++rr) {
-                    const unsigned row_loc = warp * 16u + rr;
+                // Coalesced wave-per-row load of 2 Q8_0 blocks (68 bytes = 34 uint16s) per row into smem_w.
+                for (unsigned rr = 0; rr < 8u; ++rr) {
+                    const unsigned row_loc = warp * 8u + rr;
                     const size_t n_row = n_base + size_t(row_loc);
                     uint16_t* dst16 = reinterpret_cast<uint16_t*>(smem_w[row_loc]);
-                    if (lane < 17u) {
-                        if (n_row < rows) {
-                            const uint16_t* src16 = reinterpret_cast<const uint16_t*>(weights + n_row * row_bytes + g_abs * 34);
-                            dst16[lane] = src16[lane];
-                        } else {
-                            dst16[lane] = 0u;
-                        }
+                    if (n_row < rows) {
+                        const uint16_t* src16 = reinterpret_cast<const uint16_t*>(weights + n_row * row_bytes + (2 * u) * 34);
+                        dst16[lane] = src16[lane];
+                        if (lane < 2u) dst16[32u + lane] = src16[32u + lane];
+                    } else {
+                        dst16[lane] = 0u;
+                        if (lane < 2u) dst16[32u + lane] = 0u;
                     }
                 }
                 __syncthreads();
-                const uint16_t* blk16 = reinterpret_cast<const uint16_t*>(smem_w[row128]);
-                if (half2 == 0u) smem_wd[row128] = muse_pq8_half(uint32_t(blk16[0]));
-                uint32_t* dst = &smem_b[row128][half2 * 4u];
-                const uint16_t* q16 = blk16 + 1u + half2 * 8u;
+                const uint16_t* blk16 = reinterpret_cast<const uint16_t*>(smem_w[rn]) + grp * 17u;
+                if (bh == 0u) smem_wd[grp][rn] = muse_pq8_half(uint32_t(blk16[0]));
+                uint32_t* dst = &smem_b[grp][rn][bh * 4u];
+                const uint16_t* q16 = blk16 + 1u + bh * 8u;
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     dst[i] = uint32_t(q16[2 * i]) | (uint32_t(q16[2 * i + 1]) << 16);
@@ -326,107 +334,95 @@ __global__ void __launch_bounds__(256) muse_prefill_q8_wmma_kernel(
             }
             __syncthreads();
 
-            // 3. Matrix-core accumulate over the 32-element group.
+            // 3. Matrix-core accumulate across both 32-element groups.
 #if defined(__HIPCC__)
-            const unsigned n_base_w = wn * 64u;
-            #pragma unroll
-            for (unsigned mi = 0; mi < 2u; ++mi) {
-                const unsigned m0 = wm * 32u + mi * 16u;
-                const uint2 a_lo = *reinterpret_cast<const uint2*>(&smem_a[m0 + r][hg * 2u]);
-                const uint2 a_hi = *reinterpret_cast<const uint2*>(&smem_a[m0 + r][4u + hg * 2u]);
-                const float4 ad0 = *reinterpret_cast<const float4*>(&smem_ad[m0 + hg * 8u]);
-                const float4 ad1 = *reinterpret_cast<const float4*>(&smem_ad[m0 + hg * 8u + 4u]);
-                const float ad[8] = {ad0.x, ad0.y, ad0.z, ad0.w, ad1.x, ad1.y, ad1.z, ad1.w};
-                float as_v[8];
-                if constexpr (NEEDS_SUM) {
-                    const float4 as0 = *reinterpret_cast<const float4*>(&smem_as[m0 + hg * 8u]);
-                    const float4 as1 = *reinterpret_cast<const float4*>(&smem_as[m0 + hg * 8u + 4u]);
-                    as_v[0] = as0.x; as_v[1] = as0.y; as_v[2] = as0.z; as_v[3] = as0.w;
-                    as_v[4] = as1.x; as_v[5] = as1.y; as_v[6] = as1.z; as_v[7] = as1.w;
-                }
-                auto run_wmma = [&](unsigned ni) -> muse_pq8_i32x8 {
-                    const unsigned n0 = n_base_w + ni * 16u;
-                    const uint2 b_lo = *reinterpret_cast<const uint2*>(&smem_b[n0 + r][hg * 2u]);
-                    const uint2 b_hi = *reinterpret_cast<const uint2*>(&smem_b[n0 + r][4u + hg * 2u]);
-                    muse_pq8_i32x8 s = {};
-                    s = muse_pq8_iu8<true, B_SIGN>(a_lo.x, a_lo.y, b_lo.x, b_lo.y, s);
-                    s = muse_pq8_iu8<true, B_SIGN>(a_hi.x, a_hi.y, b_hi.x, b_hi.y, s);
-                    return s;
-                };
-                auto accum = [&](unsigned ni, const muse_pq8_i32x8& s) {
-                    const unsigned n0 = n_base_w + ni * 16u;
-                    const float wd = smem_wd[n0 + r];
-                    const float wm_neg = NEEDS_SUM ? smem_wm[n0 + r] : 0.0f;
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        if constexpr (NEEDS_SUM) {
-                            acc[mi][ni][i] = fmaf(wm_neg, as_v[i], fmaf(wd * ad[i], float(s[i]), acc[mi][ni][i]));
-                        } else {
-                            acc[mi][ni][i] = fmaf(wd * ad[i], float(s[i]), acc[mi][ni][i]);
-                        }
-                    }
-                };
-                // Ping-pong two INT32 accumulators across ni=0..3 so WMMA overlaps with FP32 scale VALU.
-                muse_pq8_i32x8 s0 = run_wmma(0u);
-                muse_pq8_i32x8 s1 = run_wmma(1u);
-                accum(0u, s0);
-                s0 = run_wmma(2u);
-                accum(1u, s1);
-                s1 = run_wmma(3u);
-                accum(2u, s0);
-                accum(3u, s1);
-            }
+            #pragma unroll 1
 #else
             #pragma unroll
-            for (unsigned ni = 0; ni < 4u; ++ni) {
-                const unsigned n0 = wn * 64u + ni * 16u;
-                const uint32_t a0 = smem_b[n0 + g_idx][t4];
-                const uint32_t a1 = smem_b[n0 + g_idx + 8u][t4];
-                const uint32_t a2 = smem_b[n0 + g_idx][4u + t4];
-                const uint32_t a3 = smem_b[n0 + g_idx + 8u][4u + t4];
-                const float wd0 = smem_wd[n0 + g_idx];
-                const float wd1 = smem_wd[n0 + g_idx + 8u];
-                const float wm0 = NEEDS_SUM ? smem_wm[n0 + g_idx] : 0.0f;
-                const float wm1 = NEEDS_SUM ? smem_wm[n0 + g_idx + 8u] : 0.0f;
+#endif
+            for (unsigned g2 = 0; g2 < 2u; ++g2) {
+#if defined(__HIPCC__)
                 #pragma unroll
-                for (unsigned mi = 0; mi < 4u; ++mi) {
-                    const unsigned m0 = wm * 32u + mi * 8u;
-                    const uint32_t b0 = smem_a[m0 + g_idx][t4];
-                    const uint32_t b1 = smem_a[m0 + g_idx][4u + t4];
-                    int s[4] = {0, 0, 0, 0};
-                    muse_pq8_mma32(s, a0, a1, a2, a3, b0, b1);
-                    const unsigned m_lo = m0 + 2u * t4;
-                    const unsigned m_hi = m_lo + 1u;
-                    const float ad_lo = smem_ad[m_lo];
-                    const float ad_hi = smem_ad[m_hi];
-                    if constexpr (NEEDS_SUM) {
-                        const float as_lo = smem_as[m_lo];
-                        const float as_hi = smem_as[m_hi];
-                        acc[ni][mi][0] = fmaf(wm0, as_lo, fmaf(wd0 * ad_lo, float(s[0]), acc[ni][mi][0]));
-                        acc[ni][mi][1] = fmaf(wm0, as_hi, fmaf(wd0 * ad_hi, float(s[1]), acc[ni][mi][1]));
-                        acc[ni][mi][2] = fmaf(wm1, as_lo, fmaf(wd1 * ad_lo, float(s[2]), acc[ni][mi][2]));
-                        acc[ni][mi][3] = fmaf(wm1, as_hi, fmaf(wd1 * ad_hi, float(s[3]), acc[ni][mi][3]));
-                    } else {
-                        acc[ni][mi][0] = fmaf(wd0 * ad_lo, float(s[0]), acc[ni][mi][0]);
-                        acc[ni][mi][1] = fmaf(wd0 * ad_hi, float(s[1]), acc[ni][mi][1]);
-                        acc[ni][mi][2] = fmaf(wd1 * ad_lo, float(s[2]), acc[ni][mi][2]);
-                        acc[ni][mi][3] = fmaf(wd1 * ad_hi, float(s[3]), acc[ni][mi][3]);
+                for (unsigned mi = 0; mi < 2u; ++mi) {
+                    const unsigned m0 = wm * 32u + mi * 16u;
+                    const uint2 a_lo = *reinterpret_cast<const uint2*>(&smem_a[g2][m0 + r][hg * 2u]);
+                    const uint2 a_hi = *reinterpret_cast<const uint2*>(&smem_a[g2][m0 + r][4u + hg * 2u]);
+                    #pragma unroll
+                    for (unsigned ni = 0; ni < 2u; ++ni) {
+                        const unsigned n0 = wn * 32u + ni * 16u;
+                        const uint2 b_lo = *reinterpret_cast<const uint2*>(&smem_b[g2][n0 + r][hg * 2u]);
+                        const uint2 b_hi = *reinterpret_cast<const uint2*>(&smem_b[g2][n0 + r][4u + hg * 2u]);
+                        muse_pq8_i32x8 s = {};
+                        s = muse_pq8_iu8<true, B_SIGN>(a_lo.x, a_lo.y, b_lo.x, b_lo.y, s);
+                        s = muse_pq8_iu8<true, B_SIGN>(a_hi.x, a_hi.y, b_hi.x, b_hi.y, s);
+                        const float wd = smem_wd[g2][n0 + r];
+                        const float wm_v = NEEDS_SUM ? smem_wm[g2][n0 + r] : 0.0f;
+                        // Direct LDS broadcast of smem_ad / smem_as + sched_barrier keeps only one `s`
+                        // live at a time on RDNA4 (zero VGPR spills, zero scratch memory).
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const float scaled = wd * smem_ad[g2][m0 + hg * 8u + i];
+                            if constexpr (NEEDS_SUM) {
+                                acc[mi][ni][i] = fmaf(-wm_v, smem_as[g2][m0 + hg * 8u + i], fmaf(scaled, float(s[i]), acc[mi][ni][i]));
+                            } else {
+                                acc[mi][ni][i] = fmaf(scaled, float(s[i]), acc[mi][ni][i]);
+                            }
+                        }
+                        __builtin_amdgcn_sched_barrier(0);
                     }
                 }
-            }
+#else
+                #pragma unroll
+                for (unsigned ni = 0; ni < 2u; ++ni) {
+                    const unsigned n0 = wn * 32u + ni * 16u;
+                    const uint32_t a0 = smem_b[g2][n0 + g_idx][t4];
+                    const uint32_t a1 = smem_b[g2][n0 + g_idx + 8u][t4];
+                    const uint32_t a2 = smem_b[g2][n0 + g_idx][4u + t4];
+                    const uint32_t a3 = smem_b[g2][n0 + g_idx + 8u][4u + t4];
+                    const float wd0 = smem_wd[g2][n0 + g_idx];
+                    const float wd1 = smem_wd[g2][n0 + g_idx + 8u];
+                    const float wm0 = NEEDS_SUM ? smem_wm[g2][n0 + g_idx] : 0.0f;
+                    const float wm1 = NEEDS_SUM ? smem_wm[g2][n0 + g_idx + 8u] : 0.0f;
+                    #pragma unroll
+                    for (unsigned mi = 0; mi < 4u; ++mi) {
+                        const unsigned m0 = wm * 32u + mi * 8u;
+                        const uint32_t b0 = smem_a[g2][m0 + g_idx][t4];
+                        const uint32_t b1 = smem_a[g2][m0 + g_idx][4u + t4];
+                        int s[4] = {0, 0, 0, 0};
+                        muse_pq8_mma32(s, a0, a1, a2, a3, b0, b1);
+                        const unsigned m_lo = m0 + 2u * t4;
+                        const unsigned m_hi = m_lo + 1u;
+                        const float ad_lo = smem_ad[g2][m_lo];
+                        const float ad_hi = smem_ad[g2][m_hi];
+                        if constexpr (NEEDS_SUM) {
+                            const float as_lo = smem_as[g2][m_lo];
+                            const float as_hi = smem_as[g2][m_hi];
+                            acc[ni][mi][0] = fmaf(-wm0, as_lo, fmaf(wd0 * ad_lo, float(s[0]), acc[ni][mi][0]));
+                            acc[ni][mi][1] = fmaf(-wm0, as_hi, fmaf(wd0 * ad_hi, float(s[1]), acc[ni][mi][1]));
+                            acc[ni][mi][2] = fmaf(-wm1, as_lo, fmaf(wd1 * ad_lo, float(s[2]), acc[ni][mi][2]));
+                            acc[ni][mi][3] = fmaf(-wm1, as_hi, fmaf(wd1 * ad_hi, float(s[3]), acc[ni][mi][3]));
+                        } else {
+                            acc[ni][mi][0] = fmaf(wd0 * ad_lo, float(s[0]), acc[ni][mi][0]);
+                            acc[ni][mi][1] = fmaf(wd0 * ad_hi, float(s[1]), acc[ni][mi][1]);
+                            acc[ni][mi][2] = fmaf(wd1 * ad_lo, float(s[2]), acc[ni][mi][2]);
+                            acc[ni][mi][3] = fmaf(wd1 * ad_hi, float(s[3]), acc[ni][mi][3]);
+                        }
+                    }
+                }
 #endif
+            }
             __syncthreads();
         }
     }
 
-    // Store 128x128 tile to global output [steps, output_stride].
+    // Store 128x64 tile to global output [steps, output_stride].
 #if defined(__HIPCC__)
     #pragma unroll
     for (unsigned mi = 0; mi < 2u; ++mi) {
         const size_t m0 = m_base + wm * 32u + mi * 16u + hg * 8u;
         #pragma unroll
-        for (unsigned ni = 0; ni < 4u; ++ni) {
-            const size_t n_col = n_base + wn * 64u + ni * 16u + r;
+        for (unsigned ni = 0; ni < 2u; ++ni) {
+            const size_t n_col = n_base + wn * 32u + ni * 16u + r;
             if (n_col < rows) {
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
@@ -438,8 +434,8 @@ __global__ void __launch_bounds__(256) muse_prefill_q8_wmma_kernel(
     }
 #else
     #pragma unroll
-    for (unsigned ni = 0; ni < 4u; ++ni) {
-        const size_t n_lo = n_base + wn * 64u + ni * 16u + g_idx;
+    for (unsigned ni = 0; ni < 2u; ++ni) {
+        const size_t n_lo = n_base + wn * 32u + ni * 16u + g_idx;
         const size_t n_hi = n_lo + 8u;
         #pragma unroll
         for (unsigned mi = 0; mi < 4u; ++mi) {
@@ -486,8 +482,8 @@ __global__ void __launch_bounds__(256) muse_prefill_q6k_wmma_kernel(
     __shared__ __align__(16) uint32_t smem_a[128][MUSE_PQ8_LD];
     __shared__ __align__(16) uint32_t smem_b[64][MUSE_PQ8_LD];
     __shared__ __align__(16) uint16_t smem_w[64][106]; // 105 uint16s = 210B Q6_K block + 1 pad
-    __shared__ __align__(16) float smem_ad[128];
-    __shared__ __align__(16) float smem_wd[2][64];
+    __shared__ float smem_ad[128];
+    __shared__ float smem_wd[2][64];
 
 #if defined(__HIPCC__)
     muse_pq8_f32x8 acc[2][2] = {};
@@ -568,32 +564,26 @@ __global__ void __launch_bounds__(256) muse_prefill_q6k_wmma_kernel(
                     const unsigned m0 = wm * 32u + mi * 16u;
                     const uint2 a_lo = *reinterpret_cast<const uint2*>(&smem_a[m0 + r][hg * 2u]);
                     const uint2 a_hi = *reinterpret_cast<const uint2*>(&smem_a[m0 + r][4u + hg * 2u]);
-                    const float4 ad0 = *reinterpret_cast<const float4*>(&smem_ad[m0 + hg * 8u]);
-                    const float4 ad1 = *reinterpret_cast<const float4*>(&smem_ad[m0 + hg * 8u + 4u]);
-                    const float ad[8] = {ad0.x, ad0.y, ad0.z, ad0.w, ad1.x, ad1.y, ad1.z, ad1.w};
-                    const unsigned n0_0 = wn * 32u;
-                    const unsigned n0_1 = wn * 32u + 16u;
-                    const uint2 b0_lo = *reinterpret_cast<const uint2*>(&smem_b[n0_0 + r][hg * 2u]);
-                    const uint2 b0_hi = *reinterpret_cast<const uint2*>(&smem_b[n0_0 + r][4u + hg * 2u]);
-                    const uint2 b1_lo = *reinterpret_cast<const uint2*>(&smem_b[n0_1 + r][hg * 2u]);
-                    const uint2 b1_hi = *reinterpret_cast<const uint2*>(&smem_b[n0_1 + r][4u + hg * 2u]);
-                    // Ping-pong two INT32 WMMA accumulators across (ni=0,1) x (lo,hi) with zero sched_barrier.
-                    muse_pq8_i32x8 s0 = muse_pq8_iu8<true, true>(a_lo.x, a_lo.y, b0_lo.x, b0_lo.y, muse_pq8_i32x8{});
-                    muse_pq8_i32x8 s1 = muse_pq8_iu8<true, true>(a_hi.x, a_hi.y, b0_hi.x, b0_hi.y, muse_pq8_i32x8{});
-                    const float wd0_lo = smem_wd[0][n0_0 + r];
-                    const float wd0_hi = smem_wd[1][n0_0 + r];
                     #pragma unroll
-                    for (int i = 0; i < 8; ++i) acc[mi][0][i] = fmaf(ad[i] * wd0_lo, float(s0[i]), acc[mi][0][i]);
-                    s0 = muse_pq8_iu8<true, true>(a_lo.x, a_lo.y, b1_lo.x, b1_lo.y, muse_pq8_i32x8{});
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) acc[mi][0][i] = fmaf(ad[i] * wd0_hi, float(s1[i]), acc[mi][0][i]);
-                    s1 = muse_pq8_iu8<true, true>(a_hi.x, a_hi.y, b1_hi.x, b1_hi.y, muse_pq8_i32x8{});
-                    const float wd1_lo = smem_wd[0][n0_1 + r];
-                    const float wd1_hi = smem_wd[1][n0_1 + r];
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) acc[mi][1][i] = fmaf(ad[i] * wd1_lo, float(s0[i]), acc[mi][1][i]);
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) acc[mi][1][i] = fmaf(ad[i] * wd1_hi, float(s1[i]), acc[mi][1][i]);
+                    for (unsigned ni = 0; ni < 2u; ++ni) {
+                        const unsigned n0 = wn * 32u + ni * 16u;
+                        const uint2 b_lo = *reinterpret_cast<const uint2*>(&smem_b[n0 + r][hg * 2u]);
+                        const muse_pq8_i32x8 slo = muse_pq8_iu8<true, true>(a_lo.x, a_lo.y, b_lo.x, b_lo.y, muse_pq8_i32x8{});
+                        const float wd_lo = smem_wd[0][n0 + r];
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            acc[mi][ni][i] = fmaf(smem_ad[m0 + hg * 8u + i] * wd_lo, float(slo[i]), acc[mi][ni][i]);
+                        }
+                        __builtin_amdgcn_sched_barrier(0);
+                        const uint2 b_hi = *reinterpret_cast<const uint2*>(&smem_b[n0 + r][4u + hg * 2u]);
+                        const muse_pq8_i32x8 shi = muse_pq8_iu8<true, true>(a_hi.x, a_hi.y, b_hi.x, b_hi.y, muse_pq8_i32x8{});
+                        const float wd_hi = smem_wd[1][n0 + r];
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            acc[mi][ni][i] = fmaf(smem_ad[m0 + hg * 8u + i] * wd_hi, float(shi[i]), acc[mi][ni][i]);
+                        }
+                        __builtin_amdgcn_sched_barrier(0);
+                    }
                 }
 #else
                 #pragma unroll
@@ -684,7 +674,13 @@ inline bool muse_prefill_q8_wmma_try(
     static int prefill_q8_env = -1;
     if (prefill_q8_env < 0) {
         const char* env = std::getenv("STRAYDOG_MUSE_PREFILL_Q8");
+#if defined(__HIPCC__)
+        // RDNA4 FP16 BLAS + expand beats direct INT8 WMMA prefill by ~1.4x; opt in via =1.
+        prefill_q8_env = (env && env[0] == '1' && !env[1]) ? 1 : 0;
+#else
+        // CUDA 128x64 double-buffered INT8 WMMA prefill beats FP16 BLAS by ~10%; opt out via =0.
         prefill_q8_env = (env && env[0] == '0' && !env[1]) ? 0 : 1;
+#endif
     }
     if (prefill_q8_env == 0 || steps <= 16 || !count || count > 4 || !scratch) return false;
 #if defined(__HIPCC__)
@@ -745,29 +741,28 @@ inline bool muse_prefill_q8_wmma_try(
         const sd_linear& it = items[i];
         const size_t rb = matrix_row_bytes(it.kind, it.cols);
         const size_t out_s = output_stride ? size_t(output_stride) : size_t(it.rows);
-        // M-inner / N-outer grid: keeps each 128-row (64-row for Q6_K) weight tile hot in L2 across all M-tiles.
-        const dim3 grid128(unsigned(m_tiles), unsigned((it.rows + 127) / 128));
-        const dim3 grid64(unsigned(m_tiles), unsigned((it.rows + 63) / 64));
+        // M-inner / N-outer grid: keeps each 64-row weight tile hot in L2 across all M-tiles!
+        const dim3 grid(unsigned(m_tiles), unsigned((it.rows + 63) / 64));
         const uint8_t* wptr = static_cast<const uint8_t*>(it.weights);
         switch (it.kind) {
             case 12:
-                muse_prefill_q8_wmma_kernel<12><<<grid128, 256, 0, d.stream>>>(
+                muse_prefill_q8_wmma_kernel<12><<<grid, 256, 0, d.stream>>>(
                     wptr, rb, size_t(it.rows), size_t(cols), size_t(steps), xq, xd, xs, it.output, out_s);
                 break;
             case 13:
-                muse_prefill_q8_wmma_kernel<13><<<grid128, 256, 0, d.stream>>>(
+                muse_prefill_q8_wmma_kernel<13><<<grid, 256, 0, d.stream>>>(
                     wptr, rb, size_t(it.rows), size_t(cols), size_t(steps), xq, xd, xs, it.output, out_s);
                 break;
             case 8:
-                muse_prefill_q8_wmma_kernel<8><<<grid128, 256, 0, d.stream>>>(
+                muse_prefill_q8_wmma_kernel<8><<<grid, 256, 0, d.stream>>>(
                     wptr, rb, size_t(it.rows), size_t(cols), size_t(steps), xq, xd, nullptr, it.output, out_s);
                 break;
             case 23:
-                muse_prefill_q8_wmma_kernel<23><<<grid128, 256, 0, d.stream>>>(
+                muse_prefill_q8_wmma_kernel<23><<<grid, 256, 0, d.stream>>>(
                     wptr, rb, size_t(it.rows), size_t(cols), size_t(steps), xq, xd, nullptr, it.output, out_s);
                 break;
             case 14:
-                muse_prefill_q6k_wmma_kernel<<<grid64, 256, 0, d.stream>>>(
+                muse_prefill_q6k_wmma_kernel<<<grid, 256, 0, d.stream>>>(
                     wptr, rb, size_t(it.rows), size_t(cols), size_t(steps), xq, xd, it.output, out_s);
                 break;
             default:
