@@ -34,18 +34,15 @@ pub const MAX_VERIFY_ROWS: usize = 16;
 /// (`128` int8 values + `4` FP16 scales + `8` zero pad bytes = 16-byte aligned).
 pub const KV_Q8_HEAD_BYTES: usize = 144;
 
-/// Whether Full-attention KV caches use Q8_0 (144 B/head) instead of FP16 (256 B/head).
-/// SWA ring layers always remain FP16. Opt out with `STRAYDOG_MUSE_KV_INT8=0`.
+/// Full-attention KV caches use Q8_0 (144 B/head) instead of FP16 (256 B/head);
+/// SWA ring layers always remain FP16.
 pub fn kv_int8_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("STRAYDOG_MUSE_KV_INT8").map(|v| v != "0").unwrap_or(true))
+    true
 }
 
-/// Whether DFlash2 builds a best-first speculative draft tree verified in one pass (default on;
-/// opt out with `STRAYDOG_MUSE_TREE=0`).
+/// DFlash2 builds a best-first speculative draft tree verified in one pass.
 pub fn tree_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("STRAYDOG_MUSE_TREE").map(|v| v != "0").unwrap_or(true))
+    true
 }
 
 #[derive(Debug, Clone)]
@@ -481,27 +478,12 @@ pub(super) fn as_linear(m: &Dense, input: P, output: M) -> Linear {
     }
 }
 
-fn prefill_q8_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let default = !cfg!(feature = "hip");
-        std::env::var("STRAYDOG_MUSE_PREFILL_Q8").map(|v| v != "0").unwrap_or(default)
-    })
+const fn prefill_q8_enabled() -> bool {
+    !cfg!(feature = "hip")
 }
 
-fn hip_target_wmma_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let default = cfg!(feature = "hip");
-        std::env::var("STRAYDOG_MUSE_HIP_WMMA").map(|v| v != "0").unwrap_or(default)
-    })
-}
-
-fn host_ffn_graph_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("STRAYDOG_MUSE_HOST_FFN_GRAPH").map(|v| v == "1").unwrap_or(false)
-    })
+const fn hip_target_wmma_enabled() -> bool {
+    cfg!(feature = "hip")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1589,8 +1571,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         // Graph capture for single-token decode (Key 1 without drafter, Key 101 shared with verify n=1
         // when DFlash2 is attached), linear multi-row verify (Key 100 + n), and tree verify (Key 150 + n).
         // Because positions, rope_positions, and tree_ancestors live in device memory, ONE graph per row-count covers ALL shapes!
-        let dma_graph_ok = self.settings.host_ffn_layers == 0
-            || (cfg!(feature = "cuda") && self.shards.len() == 1 && host_ffn_graph_enabled());
+        let dma_graph_ok = self.settings.host_ffn_layers == 0;
         let can_graph_decode = n == 1
             && !all_logits
             && !is_tree
@@ -1757,15 +1738,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
         // right away so it lands in VRAM completely overlapped with earlier layers & Attention.
         let host_ffn_start = self.hp.layers.saturating_sub(self.settings.host_ffn_layers);
         if host_ffn_start < self.hp.layers {
-            let need_graph_fork = cfg!(feature = "cuda") && self.shards.len() == 1 && host_ffn_graph_enabled();
             for shard in &mut self.shards {
                 if let (Some(stage), LayerFfn::HostStaged { pack, total_bytes, .. }) =
                     (&shard.ffn_stage, &shard.layers[host_ffn_start].ffn)
                 {
-                    if need_graph_fork {
-                        shard.gpu.muse_dma_release(0)?;
-                        shard.gpu.muse_dma_release(1)?;
-                    }
                     shard.gpu.muse_dma_prefetch(&stage[0], pack, *total_bytes, 0)?;
                 }
             }

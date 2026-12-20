@@ -873,7 +873,7 @@ struct Device {
     bool mma_f16 = false;   // sm_80+: mma.sync m16n8k16 with FP16 operands (qsa_flash_mma, hc_up_finish_mma)
     int moe_pipe = -1;   // sm_80+: a prompt batch's FP16 expert GEMMs in two stages on mma.sync (moe_gate_up_pipe, moe_down_pipe) unless STRAYDOG_MOE_PIPE=0 (read at the first)
     bool prompt_q8 = false;   // sm_80+ and STRAYDOG_PROMPT_Q8 not 0: a prompt batch's routed experts on INT8 operands (moe_gemm_cuda_q8.hpp)
-    bool q8_wmma = false;     // RDNA4 (gfx12 iu8 WMMA) / CUDA sm_80+ (mma.m16n8k32): bitwise-exact INT8 WMMA for 5..16-vector Q8 GEMV unless STRAYDOG_Q8_WMMA=0
+    bool q8_wmma = false;     // RDNA4 (gfx12 iu8 WMMA) / CUDA sm_80+ (mma.m16n8k32): bitwise-exact INT8 WMMA for 5..16-vector Q8 GEMV
     std::unordered_map<uint64_t,bool> direct_fenced;
     // Partially resident decode launches each layer's graph before the previous layer's
     // CPU result exists; the graph waits for it on the GPU (hybrid_await).

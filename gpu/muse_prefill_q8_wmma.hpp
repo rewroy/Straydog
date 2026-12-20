@@ -671,23 +671,12 @@ inline uintptr_t muse_prefill_q8_weight_align(int kind) {
 inline bool muse_prefill_q8_wmma_try(
     Device& d, const sd_linear* items, uint64_t count, uint64_t steps,
     uint64_t input_stride, uint64_t output_stride, float* scratch, uint64_t scratch_bytes) {
-    static int prefill_q8_env = -1;
-    if (prefill_q8_env < 0) {
-        const char* env = std::getenv("STRAYDOG_MUSE_PREFILL_Q8");
 #if defined(__HIPCC__)
-        // RDNA4 FP16 BLAS + expand beats direct INT8 WMMA prefill by ~1.4x; opt in via =1.
-        prefill_q8_env = (env && env[0] == '1' && !env[1]) ? 1 : 0;
+    // RDNA4 FP16 BLAS + expand beats direct INT8 WMMA prefill.
+    (void)d; (void)items; (void)count; (void)steps; (void)input_stride; (void)output_stride; (void)scratch; (void)scratch_bytes;
+    return false;
 #else
-        // CUDA 128x64 double-buffered INT8 WMMA prefill beats FP16 BLAS by ~10%; opt out via =0.
-        prefill_q8_env = (env && env[0] == '0' && !env[1]) ? 0 : 1;
-#endif
-    }
-    if (prefill_q8_env == 0 || steps <= 16 || !count || count > 4 || !scratch) return false;
-#if defined(__HIPCC__)
-    if (!d.rdna4) return false;
-#else
-    if (!d.mma_f16) return false;
-#endif
+    if (steps <= 16 || !count || count > 4 || !scratch || !d.mma_f16) return false;
     const float* shared_in = items[0].input;
     const uint64_t cols = items[0].cols;
     const uint64_t in_stride = input_stride ? input_stride : cols;
@@ -771,4 +760,5 @@ inline bool muse_prefill_q8_wmma_try(
         check(hipGetLastError());
     }
     return true;
+#endif
 }

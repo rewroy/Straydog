@@ -1381,15 +1381,11 @@ int sd_decode_options(void* handle, int flags) {
         // (dp4a, sm_61 and later: every architecture this is built for)
         value.q8_wide = (flags & 4) != 0;
 #endif
-        {
-            const char* wm = std::getenv("STRAYDOG_Q8_WMMA");
-            const bool allow_wmma = !(wm && wm[0] == '0' && !wm[1]);
 #if defined(__HIPCC__)
-            value.q8_wmma = (flags & 8) && value.rdna4 && allow_wmma;
+        value.q8_wmma = (flags & 8) && value.rdna4;
 #else
-            value.q8_wmma = (flags & 8) && value.mma_f16 && allow_wmma;
+        value.q8_wmma = (flags & 8) && value.mma_f16;
 #endif
-        }
         value.half_decode = (flags & 2) && value.rdna4;
         expert_q8_scratch_make(value);
         return 0;

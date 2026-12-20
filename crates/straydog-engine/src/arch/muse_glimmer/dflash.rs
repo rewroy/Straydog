@@ -92,11 +92,8 @@ pub const DEFAULT_MUSE_DRAFTS: usize = 5;
 
 fn configured_emit_drafts(block_size: usize, emit_override: Option<usize>) -> usize {
     let cap = block_size.saturating_sub(1).max(1);
-    std::env::var("STRAYDOG_MUSE_DRAFTS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
+    emit_override
         .filter(|&n| n >= 1)
-        .or_else(|| emit_override.filter(|&n| n >= 1))
         .unwrap_or(DEFAULT_MUSE_DRAFTS)
         .min(cap)
 }

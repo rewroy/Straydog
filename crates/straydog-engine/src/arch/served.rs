@@ -297,6 +297,10 @@ pub trait Engines {
     ) -> Result<Option<(Vec<Vec<(f32, u32)>>, Vec<f64>)>, String> {
         Ok(None)
     }
+    /// Name of the engine's speculative drafter for logs and telemetry (`"DSpark"` by default).
+    fn drafter_name(&self) -> &'static str {
+        "DSpark"
+    }
     /// Read the full flat logits retained from the last [`Engines::verify_top`] call.
     fn last_verify_logits(&mut self) -> Result<Vec<f32>, String> {
         Err("these engines do not retain last verify logits".into())
@@ -1432,6 +1436,7 @@ impl<E: Engines> Session<E> {
             "prefill_store": prefill_store,
             "ttft_seconds": ttft, "generated_tokens": emitted, "decode_forward_tokens": decoded.fed, "decode_passes": decoded.passes,
             "draft_tokens": decoded.drafted, "accepted_drafts": decoded.accepted, "decode_seconds": decode_seconds,
+            "engine_drafter": self.engines.drafter_name(),
             "engine_draft_tokens": decoded.engine_drafted, "accepted_engine_drafts": decoded.engine_accepted,
             "wide_lookup": [decoded.wide.0, decoded.wide.1, decoded.wide.2],
             "wide_lookup_runs": decoded.wide_runs,

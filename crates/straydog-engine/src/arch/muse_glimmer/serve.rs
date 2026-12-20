@@ -105,6 +105,10 @@ impl served::Engines for Engines {
         self.engine.take_draft_stats()
     }
 
+    fn drafter_name(&self) -> &'static str {
+        "DFlash2"
+    }
+
     fn draft(&mut self, anchor: u32, max: usize, _draw: Option<Draw>) -> Result<Option<Proposal>, String> {
         if !self.engine.has_dflash() {
             return Ok(None);
@@ -115,18 +119,12 @@ impl served::Engines for Engines {
 
     fn draft_sparse(
         &mut self,
-        anchor: u32,
-        max: usize,
-        sampling: &crate::sampling::Sampling,
-        seed: u64,
+        _anchor: u32,
+        _max: usize,
+        _sampling: &crate::sampling::Sampling,
+        _seed: u64,
     ) -> Result<Option<(Vec<u32>, Vec<Vec<(u32, f64)>>)>, String> {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled = *ENABLED.get_or_init(|| std::env::var("STRAYDOG_MUSE_SPARSE_SPEC").ok().as_deref() == Some("1"));
-        if !enabled || !self.engine.has_dflash() || sampling.temperature <= 0.0 {
-            return Ok(None);
-        }
-        let (tokens, dists) = self.engine.draft_sampled(anchor, max, sampling, seed)?;
-        Ok(Some((tokens, dists)))
+        Ok(None)
     }
 
     fn verify(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
@@ -172,13 +170,6 @@ impl served::Engines for Engines {
         sampling: &crate::sampling::Sampling,
     ) -> Result<Option<DraftTree>, String> {
         if !tree_enabled() || !self.engine.has_dflash() {
-            return Ok(None);
-        }
-        static SPARSE_EXPLICIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let sparse_explicit = *SPARSE_EXPLICIT.get_or_init(|| {
-            std::env::var("STRAYDOG_MUSE_SPARSE_SPEC").ok().as_deref() == Some("1")
-        });
-        if sparse_explicit && sampling.temperature > 0.0 {
             return Ok(None);
         }
         self.engine.draft_tree(anchor, max_nodes, max_depth, sampling.temperature)

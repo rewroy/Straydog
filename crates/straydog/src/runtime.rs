@@ -118,7 +118,8 @@ fn speculation(timings: &Value) -> (u64, u64, Value) {
     let (drafted, accepted) = if timings["draft_tokens"].is_u64() {
         let (drafted, accepted) = (count("draft_tokens"), count("accepted_drafts"));
         let (engine, kept) = (count("engine_draft_tokens").min(drafted), count("accepted_engine_drafts").min(accepted));
-        add("dspark", engine, kept);
+        let engine_kind = if timings["engine_drafter"].as_str() == Some("DFlash2") { "dflash2" } else { "dspark" };
+        add(engine_kind, engine, kept);
         add("lookup", drafted - engine, accepted - kept);
         (drafted, accepted)
     } else {
@@ -875,8 +876,9 @@ pub fn request_summary(event: &Value, id: Option<&str>) -> String {
         } +
         // (an engine that verifies drafts says how many it checked and kept, and of those the engine's own)
         &match timings["draft_tokens"].as_u64() {
-            Some(drafted) if drafted > 0 => format!(" ({} of {} drafts kept in {} passes; DSpark {} of {}{})", count(&timings["accepted_drafts"]), drafted,
-                                                   count(&timings["decode_passes"]), count(&timings["accepted_engine_drafts"]),
+            Some(drafted) if drafted > 0 => format!(" ({} of {} drafts kept in {} passes; {} {} of {}{})", count(&timings["accepted_drafts"]), drafted,
+                                                   count(&timings["decode_passes"]), timings["engine_drafter"].as_str().unwrap_or("DSpark"),
+                                                   count(&timings["accepted_engine_drafts"]),
                                                    count(&timings["engine_draft_tokens"]),
                                                    // (DSpark's drafts made, whatever was verified of them, and how wide)
                                                    match (timings["engine_draft_runs"].as_u64(), timings["engine_draft_widths"].as_array()) {

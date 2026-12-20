@@ -4551,6 +4551,83 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_kernel(
     (void)list; (void)cols; (void)input; (void)input_stride; (void)steps; (void)tail;
 #endif
 }
+
+// Single-row (steps == 1) zero-LDS, zero-barrier RDNA4 WMMA specialization:
+// executes the exact same wmma_f32_16x16x16_f16_w32_gfx12 sequence on row 0 (0 ULP identical
+// to multi-row dense_q_wmma_rdna4_kernel) while eliminating all 4.6 KiB LDS traffic and barriers.
+template <int kind, bool LINKED, int WAVES>
+__global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_vec1_kernel(
+    DenseWmmaList list,
+    size_t cols,
+    const float* __restrict__ input,
+    LinkTail tail) {
+    SD_KERNEL_ACQUIRE;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    using Unit = DenseUnit<kind>;
+    constexpr int N_P = Unit::span / 16; // 4 for F16/Q8_0, 16 for K-quants/IQ4_XS
+    constexpr int ROWS_PER_BLOCK = 16 * WAVES;
+
+    const unsigned blk = blockIdx.x;
+    int mi = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (i < list.count && blk >= list.items[i].block_start && blk < list.items[i].block_end) {
+            mi = i;
+        }
+    }
+    const DenseWmmaItem it = list.items[mi];
+    const unsigned local_blk = blk - it.block_start;
+
+    const int t = threadIdx.x;
+    const int wave = t >> 5;
+    const int lane = t & 31;
+    const unsigned half = unsigned(lane >> 4);
+    const bool active_x = (lane & 15) == 0;
+    const size_t n_row = size_t(local_blk) * ROWS_PER_BLOCK + size_t(wave) * 16 + size_t(lane & 15);
+    const size_t safe_row = (n_row < it.rows) ? n_row : (it.rows - 1);
+    const uint8_t* w_row = it.data + safe_row * it.row_bytes;
+    const size_t half_off = size_t(half) * (Unit::span / 2);
+
+    const int total_units = int(cols / Unit::span);
+    Unit next_u, cur_u;
+    next_u.load(w_row, 0, half);
+
+    moe_float8 sum = {};
+    for (int u = 0; u < total_units; ++u) {
+        cur_u = next_u;
+        if (u + 1 < total_units) next_u.load(w_row, size_t(u + 1), half);
+        const size_t base_col = size_t(u) * Unit::span + half_off;
+        #pragma unroll
+        for (int p = 0; p < N_P; ++p) {
+            float4 f0 = {}, f1 = {};
+            if (active_x) {
+                const size_t col = base_col + size_t(p) * 8;
+                f0 = *reinterpret_cast<const float4*>(input + col);
+                f1 = *reinterpret_cast<const float4*>(input + col + 4);
+            }
+            uint32_t w4[4];
+            cur_u.decode(p, w4);
+            const moe_half8 b = __builtin_bit_cast(moe_half8, moe_word4{w4[0], w4[1], w4[2], w4[3]});
+            const moe_half8 x = active_x
+                ? __builtin_bit_cast(moe_half8, moe_word4{
+                      dw_pack(f0.x, f0.y), dw_pack(f0.z, f0.w),
+                      dw_pack(f1.x, f1.y), dw_pack(f1.z, f1.w)})
+                : moe_half8{};
+            sum = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(x, b, sum);
+        }
+    }
+
+    float* peer_slot = LINKED ? link_tail_slot(tail) : nullptr;
+    if (n_row < it.rows && half == 0u) {
+        const float val = sum[0];
+        it.output[n_row] = val;
+        if constexpr (LINKED) link_send(peer_slot + n_row, val);
+    }
+    if constexpr (LINKED) link_tail(tail);
+#else
+    (void)list; (void)cols; (void)input; (void)tail;
+#endif
+}
 #else
 // CUDA sm_80+ Tensor Core FP16 mma.sync.aligned.m16n8k16 dense quantized linear (1 <= M <= 16).
 // 128 threads = 4 warps -> 64 output rows/block, 4.6 KiB double-buffered FP16 shared memory.
@@ -4787,7 +4864,18 @@ bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in
         list.items[i].block_end = total_blocks;
     }
     #define SD_DW_HIP(fmt) \
-        if (waves == 1) { \
+        if (steps == 1) { \
+            if (waves == 1) { \
+                if (tail) dense_q_wmma_rdna4_vec1_kernel<fmt, true, 1><<<total_blocks, 32, 0, d.stream>>>(list, cols, input, lt); \
+                else dense_q_wmma_rdna4_vec1_kernel<fmt, false, 1><<<total_blocks, 32, 0, d.stream>>>(list, cols, input, lt); \
+            } else if (waves == 2) { \
+                if (tail) dense_q_wmma_rdna4_vec1_kernel<fmt, true, 2><<<total_blocks, 64, 0, d.stream>>>(list, cols, input, lt); \
+                else dense_q_wmma_rdna4_vec1_kernel<fmt, false, 2><<<total_blocks, 64, 0, d.stream>>>(list, cols, input, lt); \
+            } else { \
+                if (tail) dense_q_wmma_rdna4_vec1_kernel<fmt, true, 4><<<total_blocks, 128, 0, d.stream>>>(list, cols, input, lt); \
+                else dense_q_wmma_rdna4_vec1_kernel<fmt, false, 4><<<total_blocks, 128, 0, d.stream>>>(list, cols, input, lt); \
+            } \
+        } else if (waves == 1) { \
             if (tail) dense_q_wmma_rdna4_kernel<fmt, true, 1><<<total_blocks, 32, 0, d.stream>>>(list, cols, input, input_stride, steps, lt); \
             else dense_q_wmma_rdna4_kernel<fmt, false, 1><<<total_blocks, 32, 0, d.stream>>>(list, cols, input, input_stride, steps, lt); \
         } else if (waves == 2) { \
@@ -5106,14 +5194,9 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
         // Fused FlashAttention-2 WMMA prefill fast path (rows > 16, q_per_kv == 16, VRAM-resident KV):
         // zero scratch traffic and batch-size-invariant 32-key tile order. When KV lives in host
         // memory (`host_kv`), BLAS-Flash-GQA's BQ=512 gathers KV once per 512 rows over PCIe.
-        static int prefill_fa2_env = -1;
-        if (prefill_fa2_env < 0) {
-            const char* env = std::getenv("STRAYDOG_MUSE_PREFILL_FA2");
-            prefill_fa2_env = (env && env[0] == '0' && !env[1]) ? 0 : 1;
-        }
         const bool kv_in_vram = d.host_states.find(const_cast<void*>(k_cache)) == d.host_states.end() &&
                                 d.host_states.find(const_cast<void*>(v_cache)) == d.host_states.end();
-        const bool use_prefill_fa2 = prefill_fa2_env != 0 && rows > 16 && q_per_kv == 16 && kv_in_vram &&
+        const bool use_prefill_fa2 = rows > 16 && q_per_kv == 16 && kv_in_vram &&
 #if defined(__HIPCC__)
             d.rdna4;
 #else
@@ -5278,12 +5361,7 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
 
         // Share K/V loads across TILE_Q query rows while maintaining 100% bitwise parity with rows=1
         // via fixed global 32-key striped tiles (`tile_idx % splits == split`).
-        static int gqa_wmma_env = -1;
-        if (gqa_wmma_env < 0) {
-            const char* env = std::getenv("STRAYDOG_MUSE_GQA_WMMA");
-            gqa_wmma_env = (env && env[0] == '0' && !env[1]) ? 0 : 1;
-        }
-        const bool use_gqa_wmma = gqa_wmma_env != 0 && q_per_kv == 16 &&
+        const bool use_gqa_wmma = q_per_kv == 16 &&
 #if defined(__HIPCC__)
             d.rdna4;
 #else
