@@ -457,6 +457,8 @@ pub struct Settings {
     pub drafter: Option<std::path::PathBuf>,
     /// Optional explicit vision projector path (`--mmproj`); `None` auto-discovers beside the model where supported.
     pub mmproj: Option<std::path::PathBuf>,
+    /// LoRA adapters (`--lora`, `--lora-scaled`) and their strengths, in order; an architecture that applies none refuses any.
+    pub lora: Vec<(std::path::PathBuf, f32)>,
 }
 
 /// The sequence state saved where a prompt's reply began (or, the root, where its system prompt
@@ -2421,7 +2423,7 @@ mod tests {
             drafts: true,
             draft_max: 0,
             drafter: None,
-            mmproj: None,
+            mmproj: None, lora: Vec::new(),
         };
         let by_total = ((gib(125) as f64 * HOST_SHARE) as u64) - (gib(1) + HOST_OTHER);
         // Dedicated 125 GiB host with ~122 GiB available: unchanged from HOST_SHARE.

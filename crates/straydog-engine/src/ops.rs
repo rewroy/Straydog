@@ -2693,6 +2693,40 @@ impl Backend {
         })
     }
 
+    /// A LoRA adapter's low-rank term added to a projection's output: `out[t, :] += scale * B (A x[t, :])` for each of `rows` rows,
+    /// the weights left as they are. `a` is the adapter's `lora_a`, `rank` rows of `cols` F32 (this device's column slice of
+    /// the projection's input); `b` its `lora_b`, `width` rows of `rank` F32; `x` is `rows x cols`, F32 or (`x_half`) FP16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_lora_add(
+        &mut self,
+        x: P,
+        x_half: bool,
+        rows: u64,
+        cols: u64,
+        a: P,
+        b: P,
+        rank: u64,
+        scale: f32,
+        width: u64,
+        out: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_lora_add(
+                self.handle(),
+                x.cast(),
+                i32::from(x_half),
+                rows,
+                cols,
+                a.cast(),
+                b.cast(),
+                rank,
+                scale,
+                width,
+                out.cast(),
+            )
+        })
+    }
+
     /// Fused SwiGLU (`silu(gate) * up`) directly rounded to packed FP16 (`out_half`), eliminating
     /// the intermediate F32 write/read and separate `half_rows` cast before FP16 `ffn_down` GEMM.
     pub fn muse_swiglu_half(

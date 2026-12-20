@@ -4458,6 +4458,21 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_op_muse_lora_add(
+        handle: *mut ::std::os::raw::c_void,
+        x: *const ::std::os::raw::c_void,
+        x_half: ::std::os::raw::c_int,
+        rows: u64,
+        cols: u64,
+        a: *const f32,
+        b: *const f32,
+        rank: u64,
+        scale: f32,
+        width: u64,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_op_muse_swiglu_half(
         handle: *mut ::std::os::raw::c_void,
         gate: *const f32,

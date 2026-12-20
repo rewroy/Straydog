@@ -21,6 +21,7 @@ use crate::gpu::{Backend, Result};
 use crate::ops::{self, Buffer, Linear};
 
 use super::dflash::DFlashDrafter;
+use super::lora;
 use super::Hparams;
 
 type P = *const c_void;
@@ -104,6 +105,41 @@ enum LayerFfn {
     },
 }
 
+/// One LoRA adapter's term at one projection on one device ([`Backend::muse_lora_add`]): its `lora_a` over this device's columns
+/// of the projection's input, its `lora_b`, and the scale ([`lora::Pair::scale`]).
+struct LoraSite {
+    a: Buffer,
+    b: Buffer,
+    rank: u64,
+    cols: u64,
+    scale: f32,
+}
+
+/// What [`Engine::attach_lora`] attached, for the server to report.
+#[derive(Debug, Clone)]
+pub struct AttachedLora {
+    pub name: String,
+    pub sha256: String,
+    pub strength: f32,
+    pub rank: usize,
+    /// The weights it changes (projections and the embedding).
+    pub sites: usize,
+}
+
+/// Each adapter's term (in attach order) added to the output `out` (`n` rows of `width`) of a projection whose input is `x`.
+fn add_lora(gpu: &mut Backend, sites: &[LoraSite], x: P, x_half: bool, n: usize, width: u64, out: M) -> Result<()> {
+    for site in sites {
+        gpu.muse_lora_add(x, x_half, n as u64, site.cols, site.a.base() as P, site.b.base() as P, site.rank, site.scale, width, out)?;
+    }
+    Ok(())
+}
+
+fn upload_f32s(gpu: &mut Backend, values: &[f32]) -> Result<Buffer> {
+    // SAFETY: f32 has no padding; the slice is read as its bytes.
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), values.len() * 4) };
+    gpu.upload_bytes(bytes)
+}
+
 struct LayerWeights {
     attn_norm: Buffer,
     post_attn_norm: Buffer,
@@ -117,6 +153,9 @@ struct LayerWeights {
     ffn_norm: Buffer,
     post_ffw_norm: Buffer,
     ffn: LayerFfn,
+    /// LoRA adapters' terms on `attn_output` and `ffn_down` ([`Engine::attach_lora`]); empty without adapters.
+    lora_attn_output: Vec<LoraSite>,
+    lora_ffn_down: Vec<LoraSite>,
 }
 
 const STEP_POS_WORDS: usize = 0;   // [MAX_VERIFY_ROWS] i32 (bytes 0..64)
@@ -286,6 +325,9 @@ pub struct Engine<'a, T: Tensors> {
     images: Vec<(usize, Arc<Vec<f32>>)>,
     /// Reusable packed host staging buffer for `Work::step_meta`.
     step_meta_host: [u32; STEP_META_WORDS],
+    /// LoRA adapters' terms on the token embedding (host side, as the embedding is), and what was attached.
+    lora_embedding: Vec<lora::Pair>,
+    adapters: Vec<AttachedLora>,
 }
 
 fn row_bytes(kind: u32, cols: usize) -> Result<usize> {
@@ -738,6 +780,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     ffn_norm,
                     post_ffw_norm,
                     ffn,
+                    lora_attn_output: Vec::new(),
+                    lora_ffn_down: Vec::new(),
                 });
 
                 let is_swa = hp.swa[l];
@@ -860,7 +904,62 @@ impl<'a, T: Tensors> Engine<'a, T> {
             draft_seconds: 0.0,
             images: Vec::new(),
             step_meta_host: [0u32; STEP_META_WORDS],
+            lora_embedding: Vec::new(),
+            adapters: Vec::new(),
         })
+    }
+
+    /// Add a LoRA adapter (a GGUF adapter file) at `strength` (`--lora` is 1): its terms on `attn_output`, `ffn_down` and the
+    /// token embedding are added where those are computed ([`lora`]), on every device its share. Only before the first pass, so
+    /// that no graph recorded without it is replayed; an adapter that changes any other weight, or does not fit, is refused.
+    pub fn attach_lora(&mut self, path: &Path, strength: f32) -> Result<AttachedLora> {
+        let adapter = lora::read(path, super::ARCHITECTURE, strength)?;
+        self.attach_adapter(&adapter)
+    }
+
+    /// [`Engine::attach_lora`] for an adapter already read.
+    pub fn attach_adapter(&mut self, adapter: &lora::Adapter) -> Result<AttachedLora> {
+        if self.position != 0
+            || self.graph_warm
+            || self.verify_graph_warm.iter().chain(&self.verify_tree_graph_warm).any(|warm| *warm)
+        {
+            return Err("a LoRA adapter is attached before the engine's first pass".into());
+        }
+        let attn_in = self.hp.heads * self.hp.head_dim;
+        lora::check(adapter, self.hp.layers, self.hp.width, attn_in, self.hp.ffn, self.hp.vocabulary)?;
+        for (part, shard) in self.shards.iter_mut().enumerate() {
+            let attn_share = shard.q_share * self.hp.head_dim;
+            let ffn_share = shard.ffn_share;
+            for (l, layer) in shard.layers.iter_mut().enumerate() {
+                for (site, first, share, sites) in [
+                    (lora::SITES[0], part * attn_share, attn_share, &mut layer.lora_attn_output),
+                    (lora::SITES[1], part * ffn_share, ffn_share, &mut layer.lora_ffn_down),
+                ] {
+                    if let Some(pair) = adapter.pairs.get(&format!("blk.{l}.{site}")) {
+                        let a = upload_f32s(&mut shard.gpu, &lora::a_columns(pair, first, share))?;
+                        let b = upload_f32s(&mut shard.gpu, &pair.b)?;
+                        sites.push(LoraSite { a, b, rank: pair.rank as u64, cols: share as u64, scale: pair.scale });
+                    }
+                }
+            }
+        }
+        if let Some(pair) = adapter.pairs.get(lora::EMBEDDING) {
+            self.lora_embedding.push(pair.clone());
+        }
+        let attached = AttachedLora {
+            name: adapter.name.clone(),
+            sha256: adapter.sha256.clone(),
+            strength: adapter.strength,
+            rank: adapter.rank(),
+            sites: adapter.pairs.len(),
+        };
+        self.adapters.push(attached.clone());
+        Ok(attached)
+    }
+
+    /// The LoRA adapters attached ([`Engine::attach_lora`]), in order.
+    pub fn adapters(&self) -> &[AttachedLora] {
+        &self.adapters
     }
 
     pub fn hparams(&self) -> &Hparams {
@@ -1259,6 +1358,23 @@ impl<'a, T: Tensors> Engine<'a, T> {
     /// Decode token embeddings starting at sequence position `pos0`, splicing any encoded image
     /// span rows at their matching sequence positions (without indexing `token_embd` by synthetic image IDs).
     fn decode_embeddings_at(&self, tokens: &[u32], pos0: usize) -> Result<Vec<f32>> {
+        let mut out = self.decode_embeddings_spliced(tokens, pos0)?;
+        if !self.lora_embedding.is_empty() {
+            let w = self.hp.width;
+            for (i, &tok) in tokens.iter().enumerate() {
+                let pos = pos0 + i;
+                if self.images.iter().any(|(start, rows)| pos >= *start && pos < start + rows.len() / w) {
+                    continue;
+                }
+                for pair in &self.lora_embedding {
+                    lora::add_embedding(pair, tok, &mut out[i * w..(i + 1) * w]);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn decode_embeddings_spliced(&self, tokens: &[u32], pos0: usize) -> Result<Vec<f32>> {
         if self.images.is_empty() {
             return decode_embeddings_from(self.tensors, self.hp.width, tokens);
         }
@@ -1831,6 +1947,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
         // 1. All 52 layers.
         for l in 0..self.hp.layers {
+            // (a LoRA adapter's term is added to each device's partial output before the partials are summed or sent, so the fused
+            // product-and-send and product-and-sum kernels give way to the product, the term, then the send or the sum)
+            let attn_lora = !self.shards[0].layers[l].lora_attn_output.is_empty();
+            let down_lora = !self.shards[0].layers[l].lora_ffn_down.is_empty();
             // Optional DFlash2 target-layer input tap (`inpL` before layer `l`) in 1 fused kernel launch.
             // Copy only the trailing `min(n, tap_cap)` rows so large prefill batches skip older rows outside DFlash2's 1024 window.
             if let Some(df) = &self.dflash {
@@ -1983,7 +2103,16 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
                 if use_part {
                     let fused_send = n <= 8 || (matches!(lw.attn_output.kind, 8 | 12 | 13 | 14 | 23) && lw.attn_output.cols % 256 == 0);
-                    if hip_wmma {
+                    if attn_lora {
+                        if hip_wmma {
+                            let item = [as_linear(&lw.attn_output, shard.work.attn_out.base(), shard.work.sub_part.base())];
+                            shard.gpu.muse_wmma_linears(&item, n as u64, lw.attn_output.cols, w, &shard.work.scratch)?;
+                        } else {
+                            linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.attn_out.base(), lw.attn_output.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
+                        }
+                        add_lora(&mut shard.gpu, &lw.lora_attn_output, shard.work.attn_out.base() as P, false, n, w, shard.work.sub_part.base())?;
+                        shard.gpu.part_send(0, shard.work.sub_part.base() as P, n as u64, w, 0, w)?;
+                    } else if hip_wmma {
                         shard.gpu.muse_wmma_linear_send(
                             0,
                             &lw.attn_output.buffer,
@@ -2010,7 +2139,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         shard.gpu.part_send(0, shard.work.sub_part.base() as P, n as u64, w, 0, w)?;
                     }
                 } else {
-                    let fused_o_sum = n == 1 && multi && linked && self.hp.width <= 8192;
+                    let fused_o_sum = n == 1 && multi && linked && self.hp.width <= 8192 && !attn_lora;
                     if fused_o_sum {
                         shard.gpu.linear_link_sum_set(
                             &lw.attn_output.buffer,
@@ -2029,11 +2158,12 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         } else {
                             linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.attn_out.base(), lw.attn_output.cols, n as u64, dst, w, &shard.work.scratch, half)?;
                         }
+                        add_lora(&mut shard.gpu, &lw.lora_attn_output, shard.work.attn_out.base() as P, false, n, w, dst)?;
                     }
                 }
             }
 
-            if multi && !use_part && !(n == 1 && linked && self.hp.width <= 8192) {
+            if multi && !use_part && !(n == 1 && linked && self.hp.width <= 8192 && !attn_lora) {
                 sum_shards(&mut self.shards, linked, link_cap, n, self.hp.width, half, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
             }
 
@@ -2099,6 +2229,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                 w,
                                 &shard.work.scratch,
                             )?;
+                            add_lora(&mut shard.gpu, &shard.layers[l].lora_ffn_down, shard.work.ffn_hidden.base() as P, true, n, w, dst)?;
                         } else {
                             shard.gpu.swiglu(
                                 shard.work.ffn_gate.base(),
@@ -2112,9 +2243,19 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             if down_q8_prefill {
                                 let item = [as_linear(down, shard.work.ffn_hidden.base(), dst)];
                                 shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
+                                add_lora(&mut shard.gpu, &shard.layers[l].lora_ffn_down, shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
                             } else if use_part {
                                 let fused_send = n <= 8 || (matches!(down.kind, 8 | 12 | 13 | 14 | 23) && down.cols % 256 == 0);
-                                if hip_wmma {
+                                if down_lora {
+                                    if hip_wmma {
+                                        let item = [as_linear(down, shard.work.ffn_hidden.base(), shard.work.sub_part.base())];
+                                        shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
+                                    } else {
+                                        linear_opt(&mut shard.gpu, down, shard.work.ffn_hidden.base(), down.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
+                                    }
+                                    add_lora(&mut shard.gpu, &shard.layers[l].lora_ffn_down, shard.work.ffn_hidden.base() as P, false, n, w, shard.work.sub_part.base())?;
+                                    shard.gpu.part_send(0, shard.work.sub_part.base() as P, n as u64, w, 0, w)?;
+                                } else if hip_wmma {
                                     shard.gpu.muse_wmma_linear_send(
                                         0,
                                         &down.buffer,
@@ -2140,7 +2281,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                     linear_opt(&mut shard.gpu, down, shard.work.ffn_hidden.base(), down.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
                                     shard.gpu.part_send(0, shard.work.sub_part.base() as P, n as u64, w, 0, w)?;
                                 }
-                            } else if n == 1 && multi && linked && self.hp.width <= 8192 {
+                            } else if n == 1 && multi && linked && self.hp.width <= 8192 && !down_lora {
                                 shard.gpu.linear_link_sum_set(
                                     &down.buffer,
                                     down.kind,
@@ -2153,8 +2294,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             } else if hip_wmma {
                                 let item = [as_linear(down, shard.work.ffn_hidden.base(), dst)];
                                 shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
+                                add_lora(&mut shard.gpu, &shard.layers[l].lora_ffn_down, shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
                             } else {
                                 linear_opt(&mut shard.gpu, down, shard.work.ffn_hidden.base(), down.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                                add_lora(&mut shard.gpu, &shard.layers[l].lora_ffn_down, shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
                             }
                         }
                     }
@@ -2223,6 +2366,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                 w,
                                 &shard.work.scratch,
                             )?;
+                            add_lora(&mut shard.gpu, &shard.layers[l].lora_ffn_down, shard.work.ffn_hidden.base() as P, true, n, w, dst)?;
                         } else {
                             shard.gpu.swiglu(
                                 shard.work.ffn_gate.base(),
@@ -2236,9 +2380,19 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             if down_q8_prefill {
                                 let item = [as_linear(&down, shard.work.ffn_hidden.base(), dst)];
                                 shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
+                                add_lora(&mut shard.gpu, &shard.layers[l].lora_ffn_down, shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
                             } else if use_part {
                                 let fused_send = n <= 8 || (matches!(down.kind, 8 | 12 | 13 | 14 | 23) && down.cols % 256 == 0);
-                                if hip_wmma {
+                                if down_lora {
+                                    if hip_wmma {
+                                        let item = [as_linear(&down, shard.work.ffn_hidden.base(), shard.work.sub_part.base())];
+                                        shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
+                                    } else {
+                                        linear_opt(&mut shard.gpu, &down, shard.work.ffn_hidden.base(), down.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
+                                    }
+                                    add_lora(&mut shard.gpu, &shard.layers[l].lora_ffn_down, shard.work.ffn_hidden.base() as P, false, n, w, shard.work.sub_part.base())?;
+                                    shard.gpu.part_send(0, shard.work.sub_part.base() as P, n as u64, w, 0, w)?;
+                                } else if hip_wmma {
                                     shard.gpu.muse_wmma_linear_send(
                                         0,
                                         &down.buffer,
@@ -2264,7 +2418,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                     linear_opt(&mut shard.gpu, &down, shard.work.ffn_hidden.base(), down.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
                                     shard.gpu.part_send(0, shard.work.sub_part.base() as P, n as u64, w, 0, w)?;
                                 }
-                            } else if n == 1 && multi && linked && self.hp.width <= 8192 {
+                            } else if n == 1 && multi && linked && self.hp.width <= 8192 && !down_lora {
                                 shard.gpu.linear_link_sum_set(
                                     &down.buffer,
                                     down.kind,
@@ -2277,8 +2431,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             } else if hip_wmma {
                                 let item = [as_linear(&down, shard.work.ffn_hidden.base(), dst)];
                                 shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
+                                add_lora(&mut shard.gpu, &shard.layers[l].lora_ffn_down, shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
                             } else {
                                 linear_opt(&mut shard.gpu, &down, shard.work.ffn_hidden.base(), down.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                                add_lora(&mut shard.gpu, &shard.layers[l].lora_ffn_down, shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
                             }
                         }
                         shard.gpu.muse_dma_release(slot)?;
@@ -2286,7 +2442,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 }
             }
 
-            if multi && !use_part && !(n == 1 && linked && self.hp.width <= 8192) {
+            if multi && !use_part && !(n == 1 && linked && self.hp.width <= 8192 && !down_lora) {
                 sum_shards(&mut self.shards, linked, link_cap, n, self.hp.width, half, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
             }
 

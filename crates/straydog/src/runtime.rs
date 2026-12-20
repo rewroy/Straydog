@@ -217,6 +217,10 @@ pub fn worker_args(settings: &Settings) -> Vec<OsString> {
     if let Some(vision) = &settings.model_vision {
         push("mmproj", vision.display().to_string());
     }
+    for (path, strength) in &settings.lora {
+        push("lora", path.display().to_string());
+        push("lora-strength", strength.to_string());
+    }
     push("devices", settings.gpu.iter().map(usize::to_string).collect::<Vec<_>>().join(","));
     push("split-mode", if settings.split_mode == SplitMode::Layer { "layer" } else { "experts" }.into());
     push("context", settings.ctx_size.to_string());
@@ -367,6 +371,15 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
                     }
                 }
                 files.push(vision.to_path_buf());
+            }
+            // (the LoRA adapters, read whole by the worker)
+            for (adapter, _) in &settings.lora {
+                if let Some(parent) = adapter.parent() {
+                    if !directories.iter().any(|dir| dir == parent) {
+                        directories.push(parent.to_path_buf());
+                    }
+                }
+                files.push(adapter.clone());
             }
         }
         files.extend(trees);
@@ -557,8 +570,15 @@ pub fn ready_summary(ready: &Value) -> String {
     } else {
         "no speculation".into()
     };
+    // (Muse-Glimmer's LoRA adapters, each with its strength)
+    let lora: String = placement["lora"]
+        .as_array()
+        .map(|adapters| {
+            adapters.iter().map(|adapter| format!(", LoRA {} x{}", adapter["file"].as_str().unwrap_or("-"), adapter["strength"])).collect()
+        })
+        .unwrap_or_default();
     format!(
-        "Straydog ready: {}{engram}, context {}, {residency}, {}, K/V in {}, prefill batch {}{wide}{note}; {devices} using {:.1} of {:.1} GiB",
+        "Straydog ready: {}{engram}, context {}, {residency}, {}{lora}, K/V in {}, prefill batch {}{wide}{note}; {devices} using {:.1} of {:.1} GiB",
         ready["quantization"].as_str().unwrap_or("-"),
         ready["context"],
         spec_label,

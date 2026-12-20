@@ -22,6 +22,7 @@ fn settings() -> Settings {
         expert_keep: None,
         model_draft: None,
         model_vision: None,
+        lora: Vec::new(),
         draft_max: 0,
         no_drafts: false,
         ctx_size: 8192,

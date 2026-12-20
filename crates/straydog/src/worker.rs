@@ -80,6 +80,11 @@ pub struct WorkerArgs {
     /// Qwen3.8's vision encoder and projector.
     #[arg(long)]
     pub mmproj: Option<PathBuf>,
+    /// LoRA adapters (Muse-Glimmer), each with its strength in `lora_strength` at the same place.
+    #[arg(long)]
+    pub lora: Vec<PathBuf>,
+    #[arg(long)]
+    pub lora_strength: Vec<f32>,
     #[arg(long, default_value_t = 0)]
     pub speculative: usize,
     /// No drafter of any kind (draft_max = 0 given): a bundle's DSpark drafter is left out too.
@@ -1447,6 +1452,9 @@ pub fn main(args: WorkerArgs) -> Result<(), String> {
     let id = args.bundle()?;
     if id.is_on_demand() {
         return crate::worker_on_demand::main(&args, &plan, output, &|stage, done, total| loading.report(stage, done, total));
+    }
+    if !args.lora.is_empty() {
+        return Err(format!("the {id} bundle's engine applies no LoRA adapter"));
     }
     // The first Qwen prefill GEMM otherwise loads the BLAS code while the ready-time warm-up holds
     // the engine. Prime each device beside the model's reading and placement, when FP16 GEMM is used.

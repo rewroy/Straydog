@@ -150,7 +150,15 @@ impl Served for Handle {
 }
 
 pub(crate) fn main(args: &WorkerArgs, plan: &Plan, output: Output, report: &(dyn Fn(&str, u64, u64) + Sync)) -> Result<(), String> {
-    match bundle::architecture_of(args.bundle()?)?.as_str() {
+    let architecture = bundle::architecture_of(args.bundle()?)?;
+    // (an adapter is never left out unsaid: only Muse-Glimmer's engine applies them, every other refuses one)
+    if args.lora.len() != args.lora_strength.len() {
+        return Err("each LoRA adapter takes one strength".into());
+    }
+    if !args.lora.is_empty() && architecture != straydog_engine::arch::muse_glimmer::ARCHITECTURE {
+        return Err(format!("the {architecture} engine applies no LoRA adapter"));
+    }
+    match architecture.as_str() {
         "deepseek41" => run::<deepseek41::serve::Engines>(args, plan, output, report, deepseek41::serve::place),
         straydog_engine::arch::inkling2::ARCHITECTURE => run::<straydog_engine::arch::inkling2::Engines>(args, plan, output, report,
                                                                                                        straydog_engine::arch::inkling2::place),
@@ -188,6 +196,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
         draft_max: args.speculative,
         drafter: args.drafter.clone(),
         mmproj: args.mmproj.clone(),
+        lora: args.lora.iter().cloned().zip(args.lora_strength.iter().copied()).collect(),
     };
     let (jobs, queue) = mpsc::channel::<Job>();
     let (loaded, ready) = mpsc::channel::<Result<(Value, Arc<Text>), String>>();

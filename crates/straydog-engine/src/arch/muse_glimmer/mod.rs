@@ -13,6 +13,7 @@ use crate::arch::Keys;
 
 pub mod dflash;
 pub mod engine;
+pub mod lora;
 pub mod serve;
 
 #[cfg(test)]

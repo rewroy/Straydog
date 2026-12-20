@@ -6329,6 +6329,55 @@ int sd_op_muse_kv_transfer_batch(void* handle, const void* const* dev_ptrs, void
 namespace sdgpu {
 namespace {
 
+// A LoRA adapter's low-rank term added to a projection's output: for each row t,
+// out[t, :] += scale * B (A x[t, :]), with A the adapter's `lora_a` (rank rows of `cols`, this device's column slice) and B its
+// `lora_b` (`width` rows of `rank`). One block a row: the rank dot products first (a tree sum in shared memory), then the width.
+template <typename In>
+__global__ void __launch_bounds__(256) muse_lora_add_kernel(
+    const In* __restrict__ x,
+    uint64_t cols,
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    uint32_t rank,
+    float scale,
+    uint64_t width,
+    float* __restrict__ out) {
+    SD_KERNEL_ACQUIRE;
+    extern __shared__ float lora_shared[];
+    float* partial = lora_shared;        // blockDim.x
+    float* t = lora_shared + blockDim.x; // rank
+    const uint64_t row = blockIdx.x;
+    const In* xr = x + row * cols;
+    for (uint32_t k = 0; k < rank; ++k) {
+        const float* ak = a + uint64_t(k) * cols;
+        float sum = 0.0f;
+        for (uint64_t c = threadIdx.x; c < cols; c += blockDim.x) {
+            float v;
+            if constexpr (std::is_same_v<In, __half>) {
+                v = __half2float(xr[c]);
+            } else {
+                v = xr[c];
+            }
+            sum += ak[c] * v;
+        }
+        partial[threadIdx.x] = sum;
+        __syncthreads();
+        for (unsigned stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+            if (threadIdx.x < stride) partial[threadIdx.x] += partial[threadIdx.x + stride];
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) t[k] = partial[0] * scale;
+        __syncthreads();
+    }
+    float* outr = out + row * width;
+    for (uint64_t e = threadIdx.x; e < width; e += blockDim.x) {
+        const float* be = b + e * rank;
+        float acc = 0.0f;
+        for (uint32_t k = 0; k < rank; ++k) acc += be[k] * t[k];
+        outr[e] += acc;
+    }
+}
+
 __global__ void __launch_bounds__(256) muse_swiglu_half_kernel(
     const float* __restrict__ gate,
     const float* __restrict__ up,
@@ -6435,6 +6484,30 @@ void muse_enable_peer_pair(Device& a, Device& b) {
 } // namespace sdgpu
 
 extern "C" {
+
+int sd_op_muse_lora_add(void* handle, const void* x, int x_half, uint64_t rows, uint64_t cols,
+                        const float* a, const float* b, uint64_t rank, float scale, uint64_t width, float* out) {
+    try {
+        auto& d = device(handle);
+        if (!rows || !width) return 0;
+        if (!cols || !rank || rank > 4096) throw std::runtime_error("invalid muse_lora_add rank or columns");
+        op_span(d, x, size_t(checked_product({rows, cols})) * (x_half ? 2 : 4), "muse_lora_add x");
+        op_span(d, a, size_t(checked_product({rank, cols})) * 4, "muse_lora_add a");
+        op_span(d, b, size_t(checked_product({width, rank})) * 4, "muse_lora_add b");
+        op_span(d, out, size_t(checked_product({rows, width})) * 4, "muse_lora_add out");
+        const unsigned threads = 256;
+        const size_t shared = (threads + size_t(rank)) * sizeof(float);
+        if (x_half) {
+            muse_lora_add_kernel<__half><<<unsigned(rows), threads, shared, d.stream>>>(
+                static_cast<const __half*>(x), cols, a, b, uint32_t(rank), scale, width, out);
+        } else {
+            muse_lora_add_kernel<float><<<unsigned(rows), threads, shared, d.stream>>>(
+                static_cast<const float*>(x), cols, a, b, uint32_t(rank), scale, width, out);
+        }
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
 
 int sd_op_muse_swiglu_half(void* handle, const float* gate, const float* up,
                            uint64_t rows, uint64_t width, void* out_half) {

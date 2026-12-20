@@ -1562,6 +1562,58 @@ fn muse_swiglu_half_matches_cpu_f16() {
     }
 }
 
+/// A LoRA adapter's term (`out += scale * B (A x)`) against an F64 sum on the host: F32 and FP16 inputs, ranks 1 and 3, one row and a
+/// prefill's rows, columns that are not a multiple of the block, and what `out` held before kept (the term is added, not written).
+#[test]
+fn muse_lora_add_matches_cpu() {
+    let mut gpu = Backend::new(0, 64 << 20).expect("GPU device 0 required");
+    for (rows, cols, rank, width, half) in [
+        (1usize, 2048usize, 1usize, 6656usize, false),
+        (16, 9984, 1, 6656, false),
+        (5, 4097, 3, 777, false),
+        (300, 9984, 1, 6656, true),
+        (33, 1000, 3, 513, true),
+    ] {
+        let x = det_vec(1701 + rows as u64, rows * cols, 1.0);
+        let a = det_vec(1801 + cols as u64, rank * cols, 0.05);
+        let b = det_vec(1901 + width as u64, width * rank, 0.5);
+        let before = det_vec(2001 + rank as u64, rows * width, 2.0);
+        let scale = 1.1f32;
+        let xs: Vec<f32> = if half {
+            x.iter().map(|&v| crate::formats::f16_to_f32(crate::formats::f32_to_f16(v))).collect()
+        } else {
+            x.clone()
+        };
+        let d_x = if half {
+            let bits: Vec<u16> = x.iter().map(|&v| crate::formats::f32_to_f16(v)).collect();
+            let buffer = gpu.buffer((bits.len() * 2) as u64).unwrap();
+            gpu.write_buffer(&buffer, 0, &bits).unwrap();
+            buffer
+        } else {
+            upload_f32(&mut gpu, &x)
+        };
+        let d_a = upload_f32(&mut gpu, &a);
+        let d_b = upload_f32(&mut gpu, &b);
+        let d_out = upload_f32(&mut gpu, &before);
+        gpu.muse_lora_add(d_x.base(), half, rows as u64, cols as u64, d_a.base(), d_b.base(), rank as u64, scale, width as u64, d_out.base())
+            .unwrap();
+        let got = read_f32(&mut gpu, &d_out, rows * width);
+        let mut max_rel = 0.0f64;
+        for t in 0..rows {
+            let ax: Vec<f64> = (0..rank)
+                .map(|k| (0..cols).map(|c| f64::from(a[k * cols + c]) * f64::from(xs[t * cols + c])).sum())
+                .collect();
+            for e in 0..width {
+                let term: f64 = (0..rank).map(|k| f64::from(b[e * rank + k]) * ax[k]).sum::<f64>() * f64::from(scale);
+                let expected = f64::from(before[t * width + e]) + term;
+                let error = (f64::from(got[t * width + e]) - expected).abs() / (1.0 + term.abs());
+                max_rel = max_rel.max(error);
+            }
+        }
+        assert!(max_rel <= 1e-4, "rows={rows} cols={cols} rank={rank} width={width} half={half}: {max_rel}");
+    }
+}
+
 #[test]
 fn muse_prefill_q8_wmma_all_formats_match_f32() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");

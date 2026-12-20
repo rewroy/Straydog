@@ -1316,6 +1316,10 @@ int sd_op_muse_vision_pixel_shuffle(void* handle, const float* x, const int32_t*
                                     uint64_t n_out, uint64_t width, float* out);
 int sd_op_muse_kv_transfer_batch(void* handle, const void* const* dev_ptrs, void* const* host_ptrs,
                                  const uint64_t* bytes, uint64_t count, int to_host, int sync);
+/* out[t, :] += scale * B (A x[t, :]) for rows t: a LoRA adapter's low-rank term (A: rank x cols F32, this device's column slice;
+   B: width x rank F32); x is F32, or FP16 where x_half. */
+int sd_op_muse_lora_add(void* handle, const void* x, int x_half, uint64_t rows, uint64_t cols,
+                        const float* a, const float* b, uint64_t rank, float scale, uint64_t width, float* out);
 int sd_op_muse_swiglu_half(void* handle, const float* gate, const float* up,
                            uint64_t rows, uint64_t width, void* out_half);
 int sd_op_muse_sum_half_start(void* const* handles, const float* const* parts,

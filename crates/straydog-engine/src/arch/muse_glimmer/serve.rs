@@ -7,6 +7,7 @@ use std::time::Instant;
 use serde_json::json;
 
 use super::dflash::{estimate_dflash_vram_bytes, find_dflash_gguf, find_dflash_gguf_in};
+use super::lora;
 use super::engine::{
     estimate_vram_bytes, kv_int8_enabled, tree_enabled, Engine, Settings as EngineSettings, Snapshot,
     DEFAULT_SCRATCH_BYTES, KV_Q8_HEAD_BYTES, MAX_VERIFY_ROWS,
@@ -445,12 +446,19 @@ pub fn place(
     } else {
         None
     };
+    // (LoRA adapters are read whole here, once: the bytes their SHA-256 is of are the bytes attached)
+    let adapters = settings
+        .lora
+        .iter()
+        .map(|(path, strength)| lora::read(path, super::ARCHITECTURE, *strength))
+        .collect::<Result<Vec<_>, String>>()?;
+    let lora_vram: u64 = adapters.iter().map(|adapter| lora::device_bytes(adapter, parts)).sum();
     let usable_for = |b: usize| -> u64 {
         let dflash_vram = match &dflash_path {
             Some(p) => estimate_dflash_vram_bytes(p, parts, b.min(1024).max(MAX_VERIFY_ROWS)).unwrap_or(0),
             None => 0,
         };
-        min_vram.saturating_sub(RESERVE).saturating_sub(dflash_vram)
+        min_vram.saturating_sub(RESERVE).saturating_sub(dflash_vram).saturating_sub(lora_vram)
     };
     let mut usable_min = usable_for(batch);
 
@@ -510,6 +518,21 @@ pub fn place(
 
     let load_started = Instant::now();
     let mut engine = Engine::new(hp.clone(), files, &devs, eng_settings.clone(), progress)?;
+    let mut lora_info = Vec::new();
+    for adapter in &adapters {
+        let attached = engine.attach_adapter(adapter)?;
+        eprintln!(
+            "Straydog Muse-Glimmer: LoRA adapter {} attached at strength {} (rank {}, {} weights, SHA-256 {})",
+            attached.name, attached.strength, attached.rank, attached.sites, attached.sha256
+        );
+        lora_info.push(json!({
+            "file": attached.name,
+            "sha256": attached.sha256,
+            "strength": attached.strength,
+            "rank": attached.rank,
+            "weights": attached.sites,
+        }));
+    }
     let emit_override = (settings.draft_max > 0).then_some(settings.draft_max);
     let dflash_info = if let Some(path) = &dflash_path {
         match engine.attach_dflash_with(path, emit_override) {
@@ -610,6 +633,9 @@ pub fn place(
     }
     if vision.is_some() {
         placement["vision"] = json!(true);
+    }
+    if !lora_info.is_empty() {
+        placement["lora"] = json!(lora_info);
     }
 
     let placed = Placed {
