@@ -131,7 +131,7 @@ pub(super) struct Work {
     v: Buffer,             // [batch, kv_share * head_dim]
     attn_gate: Buffer,     // [batch, q_share * head_dim]
     attn_out: Buffer,      // [batch, q_share * head_dim]
-    attn_scratch: Buffer,  // [MAX_VERIFY_ROWS, q_share, 16, head_dim + 2]
+    pub(super) attn_scratch: Buffer,  // [MAX_VERIFY_ROWS, q_share, 16, head_dim + 2]
     sub_part: Buffer,      // [batch, width]
     sub_out: Buffer,       // [batch, width]
     ffn_gate: Buffer,      // [batch, ffn_share]
@@ -486,6 +486,21 @@ fn prefill_q8_enabled() -> bool {
     *ENABLED.get_or_init(|| {
         let default = !cfg!(feature = "hip");
         std::env::var("STRAYDOG_MUSE_PREFILL_Q8").map(|v| v != "0").unwrap_or(default)
+    })
+}
+
+fn hip_target_wmma_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let default = cfg!(feature = "hip");
+        std::env::var("STRAYDOG_MUSE_HIP_WMMA").map(|v| v != "0").unwrap_or(default)
+    })
+}
+
+fn host_ffn_graph_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("STRAYDOG_MUSE_HOST_FFN_GRAPH").map(|v| v == "1").unwrap_or(false)
     })
 }
 
@@ -1575,7 +1590,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         // when DFlash2 is attached), linear multi-row verify (Key 100 + n), and tree verify (Key 150 + n).
         // Because positions, rope_positions, and tree_ancestors live in device memory, ONE graph per row-count covers ALL shapes!
         let dma_graph_ok = self.settings.host_ffn_layers == 0
-            || (cfg!(feature = "cuda") && self.shards.len() == 1);
+            || (cfg!(feature = "cuda") && self.shards.len() == 1 && host_ffn_graph_enabled());
         let can_graph_decode = n == 1
             && !all_logits
             && !is_tree
@@ -1716,6 +1731,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let linked = self.linked;
         let link_cap = MAX_VERIFY_ROWS * self.hp.width;
         let use_part = multi && self.part_linked && n <= MAX_VERIFY_ROWS && n * self.hp.width <= link_cap;
+        let hip_wmma = half && n <= MAX_VERIFY_ROWS && hip_target_wmma_enabled();
 
         // 0. Unweighted embedding RMSNorm (`eps = rms_eps`) + layer 0 pre-attn RMSNorm.
         for shard in &mut self.shards {
@@ -1739,16 +1755,17 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
         // Kick off async PCIe DMA prefetch for the first host-spilled FFN layer into slot 0
         // right away so it lands in VRAM completely overlapped with earlier layers & Attention.
-        // Recording release events on the primary stream first establishes a clean fork point so
-        // multi-stream CUDA graph capture forks `helper_stream` and joins cleanly on the last wait.
         let host_ffn_start = self.hp.layers.saturating_sub(self.settings.host_ffn_layers);
         if host_ffn_start < self.hp.layers {
+            let need_graph_fork = cfg!(feature = "cuda") && self.shards.len() == 1 && host_ffn_graph_enabled();
             for shard in &mut self.shards {
                 if let (Some(stage), LayerFfn::HostStaged { pack, total_bytes, .. }) =
                     (&shard.ffn_stage, &shard.layers[host_ffn_start].ffn)
                 {
-                    shard.gpu.muse_dma_release(0)?;
-                    shard.gpu.muse_dma_release(1)?;
+                    if need_graph_fork {
+                        shard.gpu.muse_dma_release(0)?;
+                        shard.gpu.muse_dma_release(1)?;
+                    }
                     shard.gpu.muse_dma_prefetch(&stage[0], pack, *total_bytes, 0)?;
                 }
             }
@@ -1791,7 +1808,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     as_linear(&lw.attn_v, shard.work.normed.base(), shard.work.v.base()),
                     as_linear(&lw.attn_gate, shard.work.normed.base(), shard.work.attn_gate.base()),
                 ];
-                if n > MAX_VERIFY_ROWS && half {
+                if hip_wmma || (n > MAX_VERIFY_ROWS && half) {
                     shard.gpu.muse_wmma_linears(&items, n as u64, w, 0, &shard.work.scratch)?;
                 } else {
                     shard.gpu.linears(&items, n as u64, w, 0, &shard.work.scratch)?;
@@ -1906,7 +1923,18 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
                 if use_part {
                     let fused_send = n <= 8 || (matches!(lw.attn_output.kind, 8 | 12 | 13 | 14 | 23) && lw.attn_output.cols % 256 == 0);
-                    if fused_send {
+                    if hip_wmma {
+                        shard.gpu.muse_wmma_linear_send(
+                            0,
+                            &lw.attn_output.buffer,
+                            lw.attn_output.kind,
+                            lw.attn_output.rows,
+                            lw.attn_output.cols,
+                            shard.work.attn_out.base(),
+                            n as u64,
+                            shard.work.sub_part.base(),
+                        )?;
+                    } else if fused_send {
                         shard.gpu.linear_send(
                             0,
                             &lw.attn_output.buffer,
@@ -1935,7 +1963,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         )?;
                     } else {
                         let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
-                        if n > MAX_VERIFY_ROWS && half {
+                        if hip_wmma || (n > MAX_VERIFY_ROWS && half) {
                             let item = [as_linear(&lw.attn_output, shard.work.attn_out.base(), dst)];
                             shard.gpu.muse_wmma_linears(&item, n as u64, lw.attn_output.cols, w, &shard.work.scratch)?;
                         } else {
@@ -1981,7 +2009,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             as_linear(gate, shard.work.normed.base(), shard.work.ffn_gate.base()),
                             as_linear(up, shard.work.normed.base(), shard.work.ffn_up.base()),
                         ];
-                        if n > MAX_VERIFY_ROWS && half {
+                        if hip_wmma || (n > MAX_VERIFY_ROWS && half) {
                             shard.gpu.muse_wmma_linears(&items, n as u64, w, shard.ffn_share as u64, &shard.work.scratch)?;
                         } else {
                             shard.gpu.linears(&items, n as u64, w, shard.ffn_share as u64, &shard.work.scratch)?;
@@ -2026,7 +2054,18 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                 shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
                             } else if use_part {
                                 let fused_send = n <= 8 || (matches!(down.kind, 8 | 12 | 13 | 14 | 23) && down.cols % 256 == 0);
-                                if fused_send {
+                                if hip_wmma {
+                                    shard.gpu.muse_wmma_linear_send(
+                                        0,
+                                        &down.buffer,
+                                        down.kind,
+                                        down.rows,
+                                        down.cols,
+                                        shard.work.ffn_hidden.base(),
+                                        n as u64,
+                                        shard.work.sub_part.base(),
+                                    )?;
+                                } else if fused_send {
                                     shard.gpu.linear_send(
                                         0,
                                         &down.buffer,
@@ -2051,6 +2090,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                     shard.work.sub_part.base(),
                                     shard.work.sub_out.base(),
                                 )?;
+                            } else if hip_wmma {
+                                let item = [as_linear(down, shard.work.ffn_hidden.base(), dst)];
+                                shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
                             } else {
                                 linear_opt(&mut shard.gpu, down, shard.work.ffn_hidden.base(), down.cols, n as u64, dst, w, &shard.work.scratch, half)?;
                             }
@@ -2091,7 +2133,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             as_linear(&gate, shard.work.normed.base(), shard.work.ffn_gate.base()),
                             as_linear(&up, shard.work.normed.base(), shard.work.ffn_up.base()),
                         ];
-                        if n > MAX_VERIFY_ROWS && half {
+                        if hip_wmma || (n > MAX_VERIFY_ROWS && half) {
                             shard.gpu.muse_wmma_linears(&items, n as u64, w, shard.ffn_share as u64, &shard.work.scratch)?;
                         } else {
                             shard.gpu.linears(&items, n as u64, w, shard.ffn_share as u64, &shard.work.scratch)?;
@@ -2136,7 +2178,18 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                 shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
                             } else if use_part {
                                 let fused_send = n <= 8 || (matches!(down.kind, 8 | 12 | 13 | 14 | 23) && down.cols % 256 == 0);
-                                if fused_send {
+                                if hip_wmma {
+                                    shard.gpu.muse_wmma_linear_send(
+                                        0,
+                                        &down.buffer,
+                                        down.kind,
+                                        down.rows,
+                                        down.cols,
+                                        shard.work.ffn_hidden.base(),
+                                        n as u64,
+                                        shard.work.sub_part.base(),
+                                    )?;
+                                } else if fused_send {
                                     shard.gpu.linear_send(
                                         0,
                                         &down.buffer,
@@ -2161,6 +2214,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                     shard.work.sub_part.base(),
                                     shard.work.sub_out.base(),
                                 )?;
+                            } else if hip_wmma {
+                                let item = [as_linear(&down, shard.work.ffn_hidden.base(), dst)];
+                                shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
                             } else {
                                 linear_opt(&mut shard.gpu, &down, shard.work.ffn_hidden.base(), down.cols, n as u64, dst, w, &shard.work.scratch, half)?;
                             }
@@ -2222,17 +2278,22 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 self.hp.rms_eps,
                 shard.work.head_in.base(),
             )?;
-            linear_opt(
-                &mut shard.gpu,
-                &shard.output,
-                shard.work.head_in.base(),
-                w,
-                out_rows as u64,
-                shard.work.logits.base(),
-                shard.output.rows,
-                &shard.work.scratch,
-                half,
-            )?;
+            if half && out_rows <= MAX_VERIFY_ROWS && hip_target_wmma_enabled() {
+                let lm_item = [as_linear(&shard.output, shard.work.head_in.base(), shard.work.logits.base())];
+                shard.gpu.muse_wmma_linears(&lm_item, out_rows as u64, w, shard.output.rows, &shard.work.scratch)?;
+            } else {
+                linear_opt(
+                    &mut shard.gpu,
+                    &shard.output,
+                    shard.work.head_in.base(),
+                    w,
+                    out_rows as u64,
+                    shard.work.logits.base(),
+                    shard.output.rows,
+                    &shard.work.scratch,
+                    half,
+                )?;
+            }
             shard.gpu.muse_logit_softcap(
                 shard.work.logits.base(),
                 (out_rows * shard.vocab_rows) as u64,

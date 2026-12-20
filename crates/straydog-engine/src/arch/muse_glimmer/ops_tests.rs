@@ -310,6 +310,7 @@ fn muse_logit_softcap_and_dflash_conv_and_attn_match_cpu() {
     let start_pos = ctx_len as u64;
     let d_params = upload_u64(&mut gpu, &[start_pos, ring_begin, ring_end]);
     let d_da_out = gpu.buffer((rows * heads * dim * 4) as u64).unwrap();
+    let d_da_scratch = gpu.buffer((heads * 4 * rows * (dim + 2) * 4) as u64).unwrap();
     gpu.muse_dflash_attn(
         d_qb.base(),
         d_kb.base(),
@@ -324,10 +325,31 @@ fn muse_logit_softcap_and_dflash_conv_and_attn_match_cpu() {
         dim as u64,
         scale,
         false,
+        None,
         d_da_out.base(),
     )
     .unwrap();
     let got_da = read_f32(&mut gpu, &d_da_out, rows * heads * dim);
+
+    gpu.muse_dflash_attn(
+        d_qb.base(),
+        d_kb.base(),
+        d_vb.base(),
+        d_k_ring.base(),
+        d_v_ring.base(),
+        d_params.base(),
+        window as u64,
+        rows as u64,
+        heads as u64,
+        kv_heads as u64,
+        dim as u64,
+        scale,
+        false,
+        Some(&d_da_scratch),
+        d_da_out.base(),
+    )
+    .unwrap();
+    let got_da_split = read_f32(&mut gpu, &d_da_out, rows * heads * dim);
 
     let mut ref_da = vec![0.0f32; rows * heads * dim];
     for r in 0..rows {
@@ -376,6 +398,57 @@ fn muse_logit_softcap_and_dflash_conv_and_attn_match_cpu() {
         }
     }
     assert!(max_abs_diff(&got_da, &ref_da) < 3e-3, "dflash attn err={}", max_abs_diff(&got_da, &ref_da));
+    assert!(
+        max_abs_diff(&got_da_split, &ref_da) < 3e-3,
+        "dflash attn split-K err={}",
+        max_abs_diff(&got_da_split, &ref_da)
+    );
+
+    // Also verify Split-K edge case when total_keys < 32 (only split 0 active; splits 1..3 idle).
+    let d_params_short = upload_u64(&mut gpu, &[0u64, 0u64, 0u64]);
+    gpu.muse_dflash_attn(
+        d_qb.base(),
+        d_kb.base(),
+        d_vb.base(),
+        d_k_ring.base(),
+        d_v_ring.base(),
+        d_params_short.base(),
+        window as u64,
+        rows as u64,
+        heads as u64,
+        kv_heads as u64,
+        dim as u64,
+        scale,
+        false,
+        None,
+        d_da_out.base(),
+    )
+    .unwrap();
+    let got_short = read_f32(&mut gpu, &d_da_out, rows * heads * dim);
+    gpu.muse_dflash_attn(
+        d_qb.base(),
+        d_kb.base(),
+        d_vb.base(),
+        d_k_ring.base(),
+        d_v_ring.base(),
+        d_params_short.base(),
+        window as u64,
+        rows as u64,
+        heads as u64,
+        kv_heads as u64,
+        dim as u64,
+        scale,
+        false,
+        Some(&d_da_scratch),
+        d_da_out.base(),
+    )
+    .unwrap();
+    let got_short_split = read_f32(&mut gpu, &d_da_out, rows * heads * dim);
+    assert!(
+        max_abs_diff(&got_short_split, &got_short) < 1e-5,
+        "dflash attn short split-K mismatch={}",
+        max_abs_diff(&got_short_split, &got_short)
+    );
 }
 
 #[test]

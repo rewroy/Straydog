@@ -2042,8 +2042,13 @@ impl Backend {
         head_dim: u64,
         scale: f32,
         causal: bool,
+        scratch: Option<&Buffer>,
         out: M,
     ) -> Result<()> {
+        let (scratch_ptr, scratch_bytes) = match scratch {
+            Some(buf) => (buf.base().cast(), buf.bytes),
+            None => (std::ptr::null_mut(), 0),
+        };
         check(unsafe {
             ffi::sd_op_muse_dflash_attn(
                 self.handle(),
@@ -2060,6 +2065,8 @@ impl Backend {
                 head_dim,
                 scale,
                 c_int::from(causal),
+                scratch_ptr,
+                scratch_bytes,
                 out.cast(),
             )
         })

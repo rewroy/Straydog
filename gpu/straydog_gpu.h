@@ -1278,7 +1278,8 @@ int sd_op_muse_dflash_conv_part(void* handle, int channel, const float* x_part, 
 int sd_op_muse_dflash_attn(void* handle, const float* q, const float* k_block, const float* v_block,
                            const void* k_ring, const void* v_ring, const uint64_t* params,
                            uint64_t window, uint64_t rows, uint64_t heads, uint64_t kv_heads,
-                           uint64_t head_dim, float scale, int causal, float* out);
+                           uint64_t head_dim, float scale, int causal,
+                           float* scratch, uint64_t scratch_bytes, float* out);
 int sd_op_muse_topk_rows(void* handle, const float* logits, uint64_t rows, uint64_t cols,
                          uint64_t k, uint32_t col_offset, float* scratch, uint64_t scratch_bytes,
                          float* out_vals, uint32_t* out_ids);

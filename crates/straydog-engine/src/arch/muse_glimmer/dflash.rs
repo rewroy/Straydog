@@ -340,6 +340,14 @@ impl DFlashDrafter {
             let kv_first = part * kv_share;
             let ffn_first = part * ffn_share;
 
+            // Keep quantized weights (Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS) compact in VRAM so direct quantized
+            // WMMA (dense_q_wmma on RDNA4 & CUDA sm_80+) reads 2-3.5x fewer bytes than F16 without
+            // bloating VRAM. Only promote BF16 (kind 30, e.g. conv_proj and selector_hidden) -> F16
+            // once at load time (0 extra bytes of VRAM, eliminating per-pass BF16 expand + BLAS launches).
+            let maybe_bf16_to_f16 = |gpu: &mut Backend, m: Dense| -> Result<Dense> {
+                if m.kind == 30 { promote_dense_f16(gpu, m) } else { Ok(m) }
+            };
+
             let get = |name: &str| tensor_from_mmap(&mmap, &tmap, name);
             let fc = upload_dense_rows(gpu, &get("fc.weight")?, "fc.weight", 0, hp.width, false)?;
             let enc_norm = upload_f32_tensor(gpu, &get("enc.output_norm.weight")?, "enc.output_norm.weight")?;
@@ -352,15 +360,8 @@ impl DFlashDrafter {
                 hp.selector_rank,
                 false,
             )?;
+            let selector_hidden = maybe_bf16_to_f16(gpu, selector_hidden)?;
             let rope_freqs = gpu.upload_bytes(freqs_bytes)?;
-
-            // Keep quantized weights (Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS) compact in VRAM so direct quantized
-            // WMMA (dense_q_wmma on RDNA4 & CUDA sm_80+) reads 2-3.5x fewer bytes than F16 without
-            // bloating VRAM. Only promote BF16 (kind 30, e.g. conv_proj) -> F16 once at load time
-            // (0 extra bytes of VRAM, eliminating 10x expand_matrix_eights<30> per draft pass).
-            let maybe_bf16_to_f16 = |gpu: &mut Backend, m: Dense| -> Result<Dense> {
-                if m.kind == 30 { promote_dense_f16(gpu, m) } else { Ok(m) }
-            };
 
             let mut layers = Vec::with_capacity(hp.layers);
             for l in 0..hp.layers {
@@ -1113,6 +1114,7 @@ impl DFlashDrafter {
                     head_dim,
                     scale,
                     self.hp.causal,
+                    Some(&shard.work.attn_scratch),
                     df.attn_out.base(),
                 )?;
                 let out_q8 = is_q8_wide_dense(&ly.attn_output);

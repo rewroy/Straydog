@@ -4185,6 +4185,8 @@ unsafe extern "C" {
         head_dim: u64,
         scale: f32,
         causal: ::std::os::raw::c_int,
+        scratch: *mut f32,
+        scratch_bytes: u64,
         out: *mut f32,
     ) -> ::std::os::raw::c_int;
 }
