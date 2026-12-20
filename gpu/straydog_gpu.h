@@ -1287,6 +1287,11 @@ int sd_op_muse_topk_rows_z(void* handle, const float* logits, uint64_t rows, uin
                            uint64_t k, uint32_t col_offset, float inv_temp,
                            float* scratch, uint64_t scratch_bytes,
                            float* out_vals, uint32_t* out_ids, float* out_z);
+int sd_op_muse_topk_rows_z_softcap(void* handle, const float* logits, uint64_t rows, uint64_t cols,
+                                   uint64_t k, uint32_t col_offset, float inv_temp,
+                                   float logit_scale, float softcap,
+                                   float* scratch, uint64_t scratch_bytes,
+                                   float* out_vals, uint32_t* out_ids, float* out_z);
 int sd_op_muse_wmma_linears(void* handle, const sd_linear* items, uint64_t count,
                             uint64_t steps, uint64_t input_stride, uint64_t output_stride,
                             float* scratch, uint64_t scratch_bytes);

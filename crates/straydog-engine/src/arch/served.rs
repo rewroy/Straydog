@@ -278,6 +278,22 @@ pub trait Engines {
         *into = self.verify(tokens)?;
         Ok(())
     }
+    /// Optional fast-path single-step decode returning sorted top-`top_k` `(logit, token_id)` for
+    /// the last token computed on GPU (avoiding full-vocabulary D2H transfer). Full logits remain
+    /// readable via [`Engines::last_verify_logits`] on fallback.
+    fn forward_top(&mut self, _tokens: &[u32], _top_k: usize) -> Result<Option<Vec<(f32, u32)>>, String> {
+        Ok(None)
+    }
+    /// Optional fast-path single-step decode returning sorted top-`top_k` `(logit, token_id)` and
+    /// exact softmax partition sum `Z` for the last token computed on GPU.
+    fn forward_top_p(
+        &mut self,
+        _tokens: &[u32],
+        _top_k: usize,
+        _temperature: f64,
+    ) -> Result<Option<(Vec<(f32, u32)>, f64)>, String> {
+        Ok(None)
+    }
     /// Optional fast-path verify returning sorted raw top-`top_k` `(logit, token_id)` per row
     /// computed on GPU (avoiding full-vocabulary D2H readback). Returning `Ok(None)` falls back
     /// to [`Engines::verify_into`]. When `Some` is returned, full logits remain readable via
@@ -946,11 +962,67 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
             probabilities.truncate(taken);
         }
         if drafts.is_empty() {
-            let logits = engines.forward(&[next])?;
-            history.push(next);
-            (done.passes, done.fed) = (done.passes + 1, done.fed + 1);
-            mark(engines, history, &mut mark_at, &mut done)?;
-            next = pick(&logits, sampling, &generated, &mut rng, &mut constraint)?;
+            let picked = if constraint.is_none() {
+                if !sampling.needs_logits() {
+                    if let Some(top) = engines.forward_top(&[next], 1)? {
+                        if let Some(&(logit, tok)) = top.first() {
+                            if logit.is_finite() && (tok as usize) < vocabulary {
+                                Some(tok)
+                            } else {
+                                let logits = engines.last_verify_logits()?;
+                                Some(pick(&logits, sampling, &generated, &mut rng, &mut constraint)?)
+                            }
+                        } else {
+                            let logits = engines.last_verify_logits()?;
+                            Some(pick(&logits, sampling, &generated, &mut rng, &mut constraint)?)
+                        }
+                    } else {
+                        None
+                    }
+                } else if let Some(read_k) = sampling.target_read_top() {
+                    if let Some(top) = engines.forward_top(&[next], read_k)? {
+                        if let Some((_, tok)) = sampling::try_accept_top(&[], &[top], vocabulary, sampling, &mut generated, &mut rng) {
+                            Some(tok)
+                        } else {
+                            let logits = engines.last_verify_logits()?;
+                            Some(pick(&logits, sampling, &generated, &mut rng, &mut constraint)?)
+                        }
+                    } else {
+                        None
+                    }
+                } else if let Some(read_k) = sampling.target_read_top_p() {
+                    if let Some((top, total)) = engines.forward_top_p(&[next], read_k, sampling.temperature)? {
+                        if let Some((_, tok)) = sampling::try_accept_top_p(&[], &[top], &[total], vocabulary, sampling, &mut generated, &mut rng) {
+                            Some(tok)
+                        } else {
+                            let logits = engines.last_verify_logits()?;
+                            Some(pick(&logits, sampling, &generated, &mut rng, &mut constraint)?)
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let chosen = match picked {
+                Some(tok) => {
+                    history.push(next);
+                    (done.passes, done.fed) = (done.passes + 1, done.fed + 1);
+                    mark(engines, history, &mut mark_at, &mut done)?;
+                    tok
+                }
+                None => {
+                    let logits = engines.forward(&[next])?;
+                    history.push(next);
+                    (done.passes, done.fed) = (done.passes + 1, done.fed + 1);
+                    mark(engines, history, &mut mark_at, &mut done)?;
+                    pick(&logits, sampling, &generated, &mut rng, &mut constraint)?
+                }
+            };
+            next = chosen;
             Probe::passed(&mut probe, &[next], &mut done);
             continue;
         }

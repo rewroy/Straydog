@@ -573,6 +573,7 @@ int sd_expansions_at(void* handle, void* pointer, uint64_t bytes) {
         value.expansions = static_cast<uint8_t*>(pointer);
         value.expansions_bytes = size_t(bytes);
         value.expansions_at = 0;
+        value.expansions_pin = false;
         value.expanded_weights.clear();
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -593,6 +594,8 @@ int sd_expansions(void* handle, uint64_t bytes) {
         if (value.expansions) throw std::runtime_error("Straydog expansions are kept already");
         if (bytes) value.expansions = static_cast<uint8_t*>(allocate(value, bytes));
         value.expansions_bytes = size_t(bytes);
+        value.expansions_at = 0;
+        value.expansions_pin = true;
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }

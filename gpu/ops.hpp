@@ -228,6 +228,9 @@ const __half* kept_expansion(Device& d, const Matrix& matrix) {
     for (const auto& kept : d.expanded_weights)
         if (kept.data == matrix.data && kept.rows == matrix.rows && kept.cols == matrix.cols && kept.kind == matrix.kind)
             return reinterpret_cast<const __half*>(d.expansions + kept.at);
+    // Pinned static cache (sd_expansions): freeze once full so multi-batch full-model passes get
+    // permanent hits on cached layers instead of FIFO-thrashing back to 0% hit rate.
+    if (d.expansions_pin && d.expansions_at + bytes > d.expansions_bytes) return nullptr;
     const size_t at = d.expansions_at + bytes > d.expansions_bytes ? 0 : d.expansions_at;
     auto& list = d.expanded_weights;
     list.erase(std::remove_if(list.begin(), list.end(), [&](const auto& kept) { return kept.at < at + bytes && at < kept.at + kept.bytes; }),

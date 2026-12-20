@@ -2531,3 +2531,91 @@ fn muse_dense_q_wmma_single_row_matches_multi_row_bitwise() {
         }
     }
 }
+
+#[test]
+fn muse_topk_rows_z_softcap_matches_unfused() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    let rows = 6usize;
+    let cols = 100_000usize;
+    let col_offset = 100_000u32;
+    let logit_scale = 0.19611613f32;
+    let softcap = 20.0f32;
+    let raw = det_vec(777, rows * cols, 80.0);
+
+    let d_raw = upload_f32(&mut gpu, &raw);
+    let d_capped = upload_f32(&mut gpu, &raw);
+    gpu.muse_logit_softcap(d_capped.base(), (rows * cols) as u64, logit_scale, softcap).unwrap();
+
+    let scratch = gpu.buffer((rows * (1024 + 64) * 8) as u64).unwrap();
+    let vals_a = gpu.buffer((rows * 64 * 4) as u64).unwrap();
+    let ids_a = gpu.buffer((rows * 64 * 4) as u64).unwrap();
+    let z_a = gpu.buffer((rows * 4) as u64).unwrap();
+    let vals_b = gpu.buffer((rows * 64 * 4) as u64).unwrap();
+    let ids_b = gpu.buffer((rows * 64 * 4) as u64).unwrap();
+    let z_b = gpu.buffer((rows * 4) as u64).unwrap();
+
+    for &(top_k, temp) in &[(1usize, 0.0f32), (16, 0.0), (64, 0.0), (16, 0.7), (64, 1.0)] {
+        let inv_temp = if temp > 0.0 { 1.0f32 / temp } else { 0.0f32 };
+        let z_ptr_a = if temp > 0.0 { z_a.base() } else { std::ptr::null_mut() };
+        let z_ptr_b = if temp > 0.0 { z_b.base() } else { std::ptr::null_mut() };
+        gpu.muse_topk_rows_z(
+            d_capped.base(),
+            rows as u64,
+            cols as u64,
+            top_k as u64,
+            col_offset,
+            inv_temp,
+            &scratch,
+            vals_a.base(),
+            ids_a.base(),
+            z_ptr_a,
+        )
+        .unwrap();
+        gpu.muse_topk_rows_z_softcap(
+            d_raw.base(),
+            rows as u64,
+            cols as u64,
+            top_k as u64,
+            col_offset,
+            inv_temp,
+            logit_scale,
+            softcap,
+            &scratch,
+            vals_b.base(),
+            ids_b.base(),
+            z_ptr_b,
+        )
+        .unwrap();
+
+        let va_all = read_f32(&mut gpu, &vals_a, rows * top_k);
+        let vb_all = read_f32(&mut gpu, &vals_b, rows * top_k);
+        let mut ia_all = vec![0u32; rows * top_k];
+        let mut ib_all = vec![0u32; rows * top_k];
+        gpu.read_buffer(&ids_a, 0, &mut ia_all).unwrap();
+        gpu.read_buffer(&ids_b, 0, &mut ib_all).unwrap();
+        for r in 0..rows {
+            for i in 0..top_k {
+                let idx = r * top_k + i;
+                assert_eq!(ia_all[idx], ib_all[idx], "top_k={top_k} temp={temp} row={r} rank={i}: id mismatch");
+                assert!(
+                    (va_all[idx] - vb_all[idx]).abs() <= 1e-5,
+                    "top_k={top_k} temp={temp} row={r} rank={i}: val mismatch {} vs {}",
+                    va_all[idx],
+                    vb_all[idx]
+                );
+            }
+        }
+        if temp > 0.0 {
+            let za = read_f32(&mut gpu, &z_a, rows);
+            let zb = read_f32(&mut gpu, &z_b, rows);
+            for r in 0..rows {
+                assert!(
+                    (za[r] - zb[r]).abs() <= 1e-4 * za[r].abs().max(1.0),
+                    "top_k={top_k} temp={temp} row={r}: Z mismatch {} vs {}",
+                    za[r],
+                    zb[r]
+                );
+            }
+        }
+    }
+}

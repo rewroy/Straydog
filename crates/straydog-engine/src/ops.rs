@@ -2444,6 +2444,44 @@ impl Backend {
         })
     }
 
+    /// GPU top-`k` per row plus exact softmax partition sum `Z`, fusing `logit_scale` and `tanh`
+    /// softcap inline during the single Stage-1 read pass (eliminating a full-vocab VRAM pass).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_topk_rows_z_softcap(
+        &mut self,
+        logits: P,
+        rows: u64,
+        cols: u64,
+        k: u64,
+        col_offset: u32,
+        inv_temp: f32,
+        logit_scale: f32,
+        softcap: f32,
+        scratch: &Buffer,
+        out_vals: M,
+        out_ids: M,
+        out_z: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_topk_rows_z_softcap(
+                self.handle(),
+                logits.cast(),
+                rows,
+                cols,
+                k,
+                col_offset,
+                inv_temp,
+                logit_scale,
+                softcap,
+                scratch.pointer.cast(),
+                scratch.bytes,
+                out_vals.cast(),
+                out_ids.cast(),
+                out_z.cast(),
+            )
+        })
+    }
+
     /// Direct FP16 / quantized WMMA multi-matrix dense linear (`1 <= steps <= 16`, up to 4 matrices
     /// sharing input) for DFlash2, falling back transparently to [`linears`](Self::linears).
     pub fn muse_wmma_linears(

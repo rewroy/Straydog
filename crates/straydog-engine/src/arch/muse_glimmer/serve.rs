@@ -34,6 +34,17 @@ fn checkpoint_slots() -> usize {
         .unwrap_or(CHECKPOINTS)
 }
 
+fn expansion_cache_enabled() -> bool {
+    !matches!(
+        std::env::var("STRAYDOG_MUSE_EXPANSION_CACHE")
+            .ok()
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
 fn snapshot_bytes_at(hp: &Hparams, batch: usize, pos: usize, kv_q8: bool) -> u64 {
     let swa_ring = pos.min(hp.sliding_window + batch) as u64;
     let swa = hp.swa_layers() as u64 * 2 * swa_ring * hp.kv_heads as u64 * hp.head_dim as u64 * 2;
@@ -91,6 +102,25 @@ pub struct Engines {
 impl served::Engines for Engines {
     fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
         self.engine.forward(tokens)
+    }
+
+    fn forward_top(&mut self, tokens: &[u32], top_k: usize) -> Result<Option<Vec<(f32, u32)>>, String> {
+        if top_k == 0 || top_k > 64 {
+            return Ok(None);
+        }
+        self.engine.forward_top(tokens, top_k).map(Some)
+    }
+
+    fn forward_top_p(
+        &mut self,
+        tokens: &[u32],
+        top_k: usize,
+        temperature: f64,
+    ) -> Result<Option<(Vec<(f32, u32)>, f64)>, String> {
+        if top_k == 0 || top_k > 64 || !(temperature.is_finite() && temperature > 0.0) {
+            return Ok(None);
+        }
+        self.engine.forward_top_p(tokens, top_k, temperature).map(Some)
     }
 
     fn reset(&mut self) {
@@ -597,6 +627,40 @@ pub fn place(
         None => None,
     };
 
+    let expansion_cache_bytes = if eng_settings.host_ffn_layers == 0
+        && settings.half_gemm
+        && expansion_cache_enabled()
+    {
+        let min_free = engine
+            .gpus()
+            .filter_map(|gpu| gpu.memory().ok().map(|(used, budget)| budget.saturating_sub(used)))
+            .min()
+            .unwrap_or(0);
+        let margin = if vision.is_some() { 3u64 << 30 } else { 2u64 << 30 };
+        let cap = engine.full_fp16_expansion_bytes().saturating_add(64 << 20);
+        let avail = min_free.saturating_sub(margin).min(cap) & !((256u64 << 20) - 1);
+        if avail >= (512 << 20) {
+            match engine.enable_expansion_cache(avail) {
+                Ok(()) => {
+                    eprintln!(
+                        "Straydog Muse-Glimmer: pinned FP16 prefill expansion cache {:.2} GiB/GPU (full model {:.2} GiB/GPU)",
+                        avail as f64 / (1u64 << 30) as f64,
+                        engine.full_fp16_expansion_bytes() as f64 / (1u64 << 30) as f64,
+                    );
+                    avail
+                }
+                Err(e) => {
+                    eprintln!("WARN Straydog Muse-Glimmer: skipping FP16 expansion cache ({e})");
+                    0
+                }
+            }
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
     let is_resident = eng_settings.host_ffn_layers == 0;
     let mode_label = match (parts > 1, is_resident, eng_settings.host_kv) {
         (true, true, false) => "tp-resident",
@@ -636,6 +700,9 @@ pub fn place(
     }
     if !lora_info.is_empty() {
         placement["lora"] = json!(lora_info);
+    }
+    if expansion_cache_bytes > 0 {
+        placement["expansion_cache_mib"] = json!(expansion_cache_bytes >> 20);
     }
 
     let placed = Placed {

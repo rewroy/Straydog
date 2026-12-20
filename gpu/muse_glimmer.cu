@@ -2157,7 +2157,9 @@ __global__ void __launch_bounds__(256) muse_gqa_prefill_wmma_kernel(
     float scale,
     float* __restrict__ out) {
     SD_KERNEL_ACQUIRE;
-    const size_t row_base = size_t(blockIdx.x) * 8;
+    // Reverse causal row-tile launch order so the heaviest trailing query tiles start first and
+    // light leading tiles backfill the tail across CUs/SMs.
+    const size_t row_base = size_t(gridDim.x - 1u - blockIdx.x) * 8;
     const size_t kvh = blockIdx.y;
     const size_t h0 = kvh * 16;
     const unsigned tid = threadIdx.x; // 0..255
@@ -3682,11 +3684,21 @@ __global__ void __launch_bounds__(256) muse_argmax_stage1_kernel(
     }
 }
 
+__device__ __forceinline__ float muse_apply_softcap(float x, float scale, float softcap) {
+    float v = x * scale;
+    if (softcap > 0.0f) {
+        v = softcap * tanhf(v / softcap);
+    }
+    return v;
+}
+
 __global__ void __launch_bounds__(64) muse_argmax_stage2_kernel(
     const float* __restrict__ tmp_vals,
     const uint32_t* __restrict__ tmp_ids,
     size_t rows,
     size_t tiles,
+    float logit_scale,
+    float softcap,
     float* __restrict__ out_vals,
     uint32_t* __restrict__ out_ids) {
     SD_KERNEL_ACQUIRE;
@@ -3731,6 +3743,9 @@ __global__ void __launch_bounds__(64) muse_argmax_stage2_kernel(
             v0 = v1;
             i0 = i1;
         }
+        if (i0 != UINT32_MAX && (logit_scale != 1.0f || softcap > 0.0f)) {
+            v0 = muse_apply_softcap(v0, logit_scale, softcap);
+        }
         out_vals[row] = v0;
         out_ids[row] = i0;
     }
@@ -3747,7 +3762,9 @@ __device__ __forceinline__ bool muse_topk_better(uint32_t oa, uint32_t ia, uint3
 }
 
 // Fast 1024-bin LDS radix-threshold + parallel bitonic-sort top-K (k <= 64) with exact
-// lowest-id tie-breaking, NaN immunity, and optional FP64-accumulated softmax partition sum Z.
+// lowest-id tie-breaking, NaN immunity, optional inline logit_scale + tanh softcap,
+// and optional FP64-accumulated softmax partition sum Z.
+template <bool SOFTCAP>
 __global__ void __launch_bounds__(256) muse_topk_stage1_kernel(
     const float* __restrict__ logits,
     size_t rows,
@@ -3756,6 +3773,8 @@ __global__ void __launch_bounds__(256) muse_topk_stage1_kernel(
     size_t k,
     uint32_t col_offset,
     float inv_temp,
+    float logit_scale,
+    float softcap,
     float* __restrict__ tmp_vals,
     uint32_t* __restrict__ tmp_ids,
     float* __restrict__ tmp_m,
@@ -3774,6 +3793,13 @@ __global__ void __launch_bounds__(256) muse_topk_stage1_kernel(
     const unsigned warp = tid >> 5;
     const unsigned lane = tid & 31u;
     const bool want_z = tmp_m && tmp_s && inv_temp > 0.0f;
+    auto xform = [&](float raw) -> float {
+        if constexpr (SOFTCAP) {
+            return muse_apply_softcap(raw, logit_scale, softcap);
+        } else {
+            return raw;
+        }
+    };
 
     __shared__ uint32_t s_hist[1024];
     __shared__ uint32_t s_warp_sum[8];
@@ -3796,7 +3822,8 @@ __global__ void __launch_bounds__(256) muse_topk_stage1_kernel(
 
     float local_m = -INFINITY;
     float local_s = 0.0f;
-    auto push_val = [&](float v) {
+    auto push_val = [&](float raw) {
+        const float v = xform(raw);
         if (!isnan(v)) {
             const uint32_t ord = muse_topk_ord(v);
             atomicAdd(&s_hist[ord >> 22], 1u);
@@ -3923,7 +3950,7 @@ __global__ void __launch_bounds__(256) muse_topk_stage1_kernel(
             const unsigned sh = SHIFTS[pass];
             const uint32_t bm = BMASKS[pass];
             for (size_t c = c_beg + tid; c < c_end; c += 256) {
-                const float v = src[c];
+                const float v = xform(src[c]);
                 if (!isnan(v)) {
                     const uint32_t ord = muse_topk_ord(v);
                     if ((ord & prefix_mask) == prefix_val) {
@@ -3969,7 +3996,7 @@ __global__ void __launch_bounds__(256) muse_topk_stage1_kernel(
 
     if (!exact_thresh) {
         for (size_t c = c_beg + tid; c < c_end; c += 256) {
-            const float v = src[c];
+            const float v = xform(src[c]);
             if (!isnan(v)) {
                 const uint32_t ord = muse_topk_ord(v);
                 if (ord >= thresh_ord) {
@@ -3985,7 +4012,7 @@ __global__ void __launch_bounds__(256) muse_topk_stage1_kernel(
     } else {
         if (strict_total > 0u) {
             for (size_t c = c_beg + tid; c < c_end; c += 256) {
-                const float v = src[c];
+                const float v = xform(src[c]);
                 if (!isnan(v)) {
                     const uint32_t ord = muse_topk_ord(v);
                     if (ord > thresh_ord) {
@@ -4008,7 +4035,7 @@ __global__ void __launch_bounds__(256) muse_topk_stage1_kernel(
             float v = 0.0f;
             bool eq = false;
             if (c < c_end) {
-                v = src[c];
+                v = xform(src[c]);
                 eq = !isnan(v) && (muse_topk_ord(v) == thresh_ord);
             }
             const uint32_t bit = eq ? 1u : 0u;
@@ -4198,6 +4225,8 @@ struct DenseWmmaList {
     int count;
 };
 
+// Optional LoRA epilogue fused into WMMA output write/send:
+// b is [rank, width] transposed and pre-scaled; t is [steps, rank] computed by muse_lora_proj_a / muse_swiglu_lora_a.
 struct LoraEpilogue {
     const float* b;
     const float* t;
@@ -4434,9 +4463,6 @@ template <> struct DenseUnit<23> { // IQ4_XS
 // WAVES == 2 (64 threads = 32 rows/block) for medium matrices (1025..12287 rows),
 // WAVES == 4 (128 threads = 64 rows/block, A_ITERS = 1, 2x less L2 input traffic) for wide matrices (>= 12288 rows).
 // Double-buffered 16 x 72 FP16 LDS (4.6 KiB) keeps full CU occupancy; weights stay compact in VRAM.
-// Optional LoRA epilogue fused into WMMA output write/send:
-// b is [rank, width] transposed and pre-scaled; t is [steps, rank] computed by muse_lora_proj_a / muse_swiglu_lora_a.
-
 template <int kind, bool LINKED, int WAVES>
 __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_kernel(
     DenseWmmaList list,
@@ -5765,15 +5791,17 @@ int sd_op_muse_dflash_attn(void* handle, const float* q, const float* k_block, c
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
 
-int sd_op_muse_topk_rows_z(void* handle, const float* logits, uint64_t rows, uint64_t cols,
-                           uint64_t k, uint32_t col_offset, float inv_temp,
-                           float* scratch, uint64_t scratch_bytes,
-                           float* out_vals, uint32_t* out_ids, float* out_z) {
+int sd_op_muse_topk_rows_z_softcap(void* handle, const float* logits, uint64_t rows, uint64_t cols,
+                                   uint64_t k, uint32_t col_offset, float inv_temp,
+                                   float logit_scale, float softcap,
+                                   float* scratch, uint64_t scratch_bytes,
+                                   float* out_vals, uint32_t* out_ids, float* out_z) {
     try {
         auto& d = device(handle);
         if (!rows || !cols || !k) return 0;
         if (k > 64) throw std::runtime_error("muse_topk_rows supports k <= 64");
         const bool want_z = out_z != nullptr && inv_temp > 0.0f;
+        const bool has_softcap = (logit_scale != 1.0f) || (softcap > 0.0f);
         const uint64_t extra_per_tile = want_z ? 8 : 0;
         uint64_t tiles = uint64_t(MUSE_TOPK_TILES);
         if (k == 1 && !want_z && scratch_bytes >= rows * 64 * 8) {
@@ -5794,18 +5822,24 @@ int sd_op_muse_topk_rows_z(void* handle, const float* logits, uint64_t rows, uin
         uint32_t* tmp_ids = reinterpret_cast<uint32_t*>(scratch + n_tmp);
         float* tmp_m = want_z ? (scratch + 2 * n_tmp) : nullptr;
         float* tmp_s = want_z ? (tmp_m + z_tmp) : nullptr;
-        if (k == 1 && !want_z) {
+        if (k == 1 && !want_z && (!has_softcap || logit_scale > 0.0f)) {
             const dim3 g1(unsigned(tiles), checked_dim(rows));
             muse_argmax_stage1_kernel<<<g1, 256, 0, d.stream>>>(
                 logits, size_t(rows), size_t(cols), size_t(tiles), col_offset, tmp_vals, tmp_ids);
             check(hipGetLastError());
             muse_argmax_stage2_kernel<<<checked_dim(rows), 64, 0, d.stream>>>(
-                tmp_vals, tmp_ids, size_t(rows), size_t(tiles), out_vals, out_ids);
+                tmp_vals, tmp_ids, size_t(rows), size_t(tiles), logit_scale, softcap, out_vals, out_ids);
         } else {
             const dim3 g1(unsigned(tiles), checked_dim(rows));
-            muse_topk_stage1_kernel<<<g1, 256, 0, d.stream>>>(
-                logits, size_t(rows), size_t(cols), size_t(tiles), size_t(k), col_offset,
-                want_z ? inv_temp : 0.0f, tmp_vals, tmp_ids, tmp_m, tmp_s);
+            if (has_softcap) {
+                muse_topk_stage1_kernel<true><<<g1, 256, 0, d.stream>>>(
+                    logits, size_t(rows), size_t(cols), size_t(tiles), size_t(k), col_offset,
+                    want_z ? inv_temp : 0.0f, logit_scale, softcap, tmp_vals, tmp_ids, tmp_m, tmp_s);
+            } else {
+                muse_topk_stage1_kernel<false><<<g1, 256, 0, d.stream>>>(
+                    logits, size_t(rows), size_t(cols), size_t(tiles), size_t(k), col_offset,
+                    want_z ? inv_temp : 0.0f, 1.0f, 0.0f, tmp_vals, tmp_ids, tmp_m, tmp_s);
+            }
             check(hipGetLastError());
             muse_topk_stage2_kernel<<<checked_dim(rows), 256, 0, d.stream>>>(
                 tmp_vals, tmp_ids, tmp_m, tmp_s, size_t(rows), size_t(tiles), size_t(k),
@@ -5814,6 +5848,14 @@ int sd_op_muse_topk_rows_z(void* handle, const float* logits, uint64_t rows, uin
         check(hipGetLastError());
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_muse_topk_rows_z(void* handle, const float* logits, uint64_t rows, uint64_t cols,
+                           uint64_t k, uint32_t col_offset, float inv_temp,
+                           float* scratch, uint64_t scratch_bytes,
+                           float* out_vals, uint32_t* out_ids, float* out_z) {
+    return sd_op_muse_topk_rows_z_softcap(handle, logits, rows, cols, k, col_offset, inv_temp,
+                                          1.0f, 0.0f, scratch, scratch_bytes, out_vals, out_ids, out_z);
 }
 
 int sd_op_muse_topk_rows(void* handle, const float* logits, uint64_t rows, uint64_t cols,

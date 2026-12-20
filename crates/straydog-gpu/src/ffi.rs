@@ -4322,6 +4322,24 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_op_muse_topk_rows_z_softcap(
+        handle: *mut ::std::os::raw::c_void,
+        logits: *const f32,
+        rows: u64,
+        cols: u64,
+        k: u64,
+        col_offset: u32,
+        inv_temp: f32,
+        logit_scale: f32,
+        softcap: f32,
+        scratch: *mut f32,
+        scratch_bytes: u64,
+        out_vals: *mut f32,
+        out_ids: *mut u32,
+        out_z: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_op_muse_wmma_linears(
         handle: *mut ::std::os::raw::c_void,
         items: *const sd_linear,

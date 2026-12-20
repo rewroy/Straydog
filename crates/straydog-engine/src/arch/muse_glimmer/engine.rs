@@ -376,6 +376,9 @@ pub struct Engine<'a, T: Tensors> {
     /// LoRA adapters' terms on the token embedding (host side, pre-transposed/scaled), and what was attached.
     lora_embedding: Vec<lora::EmbeddingLora>,
     adapters: Vec<AttachedLora>,
+    /// Whether `shard.work.logits` holds raw `lm_head` outputs awaiting lazy softcap before full D2H readback.
+    logits_need_softcap: bool,
+    logits_softcap_rows: usize,
 }
 
 fn row_bytes(kind: u32, cols: usize) -> Result<usize> {
@@ -955,7 +958,49 @@ impl<'a, T: Tensors> Engine<'a, T> {
             step_meta_host: [0u32; STEP_META_WORDS],
             lora_embedding: Vec::new(),
             adapters: Vec::new(),
+            logits_need_softcap: false,
+            logits_softcap_rows: 0,
         })
+    }
+
+    /// Total FP16 expansion bytes per shard for all resident quantized layer matrices (used to cap
+    /// the pinned FP16 weight-expansion cache for multi-batch prefill).
+    pub fn full_fp16_expansion_bytes(&self) -> u64 {
+        let Some(shard) = self.shards.first() else {
+            return 0;
+        };
+        let fp16_aligned = |m: &Dense| -> u64 {
+            if m.kind == 1 {
+                0
+            } else {
+                (m.rows * m.cols * 2 + 255) & !255
+            }
+        };
+        let mut total = 0u64;
+        for layer in &shard.layers {
+            total += fp16_aligned(&layer.attn_q)
+                + fp16_aligned(&layer.attn_k)
+                + fp16_aligned(&layer.attn_v)
+                + fp16_aligned(&layer.attn_gate)
+                + fp16_aligned(&layer.attn_output);
+            if let LayerFfn::Resident { gate, up, down } = &layer.ffn {
+                total += fp16_aligned(gate) + fp16_aligned(up) + fp16_aligned(down);
+            }
+        }
+        total
+    }
+
+    /// Allocate a pinned FP16 expansion cache of `bytes` per GPU after all model, adapter, drafter
+    /// and vision weights are placed. Safe to skip if `bytes == 0`.
+    pub fn enable_expansion_cache(&mut self, bytes: u64) -> Result<()> {
+        if bytes == 0 || self.settings.expansion_bytes > 0 {
+            return Ok(());
+        }
+        for shard in &self.shards {
+            shard.gpu.keep_expansions(bytes)?;
+        }
+        self.settings.expansion_bytes = bytes;
+        Ok(())
     }
 
     /// Add a LoRA adapter (a GGUF adapter file) at `strength` (`--lora` is 1): its terms on `attn_output`, `ffn_down` and the
@@ -1183,7 +1228,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let used_link = self.shards.len() > 1 && !used_part && linked && block_size <= 16;
         let drafted = {
             let df = self.dflash.as_mut().unwrap();
-            df.flush_pending(&mut self.shards, half)?;
+            df.flush_pending(&mut self.shards, linked, part_linked, half)?;
             df.draft(&mut self.shards, linked, part_linked, &self.hp, &anchor_emb, anchor, block_size, emit_drafts, pos, half)
         };
         // Link timeout flags (`part_links[0].state[2]` / `link.state`) are sticky, so verifying
@@ -1235,7 +1280,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let used_link = self.shards.len() > 1 && !used_part && linked && block_size <= 16;
         let out = {
             let df = self.dflash.as_mut().unwrap();
-            df.flush_pending(&mut self.shards, half)?;
+            df.flush_pending(&mut self.shards, linked, part_linked, half)?;
             df.draft_with_sampling(
                 &mut self.shards,
                 linked,
@@ -1299,7 +1344,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let used_link = self.shards.len() > 1 && !used_part && linked && block_size <= 16;
         let tree = {
             let df = self.dflash.as_mut().unwrap();
-            df.flush_pending(&mut self.shards, half)?;
+            df.flush_pending(&mut self.shards, linked, part_linked, half)?;
             df.draft_tree(
                 &mut self.shards,
                 linked,
@@ -1347,7 +1392,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             *slot += 1;
         }
         if let Some(df) = self.dflash.as_mut() {
-            df.ingest(&mut self.shards, base, keep, self.settings.half_gemm)?;
+            df.ingest(&mut self.shards, self.linked, self.part_linked, base, keep, self.settings.half_gemm)?;
         }
         Ok(())
     }
@@ -1393,7 +1438,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             *slot += 1;
         }
         if let Some(df) = self.dflash.as_mut() {
-            df.ingest(&mut self.shards, base, keep, self.settings.half_gemm)?;
+            df.ingest(&mut self.shards, self.linked, self.part_linked, base, keep, self.settings.half_gemm)?;
         }
         Ok(())
     }
@@ -1493,6 +1538,31 @@ impl<'a, T: Tensors> Engine<'a, T> {
         Ok(out)
     }
 
+    /// Single-step decode fast path returning sorted top-`top_k` `(logit, token_id)` for the last token
+    /// computed on GPU (reading 8..512 bytes instead of 1.05 MB); full logits stay in VRAM for fallback.
+    pub fn forward_top(&mut self, tokens: &[u32], top_k: usize) -> Result<Vec<(f32, u32)>> {
+        if top_k == 0 || top_k > 64 {
+            return Err(format!("Muse-Glimmer forward_top expects 1..=64, got {top_k}"));
+        }
+        self.forward_rows_run(tokens, false)?;
+        let mut rows = self.read_verify_top(1, top_k)?;
+        Ok(rows.pop().unwrap_or_default())
+    }
+
+    /// Single-step decode fast path returning sorted top-`top_k` `(logit, token_id)` and exact softmax
+    /// partition sum `Z` for the last token computed on GPU with fused inline softcap.
+    pub fn forward_top_p(&mut self, tokens: &[u32], top_k: usize, temperature: f64) -> Result<(Vec<(f32, u32)>, f64)> {
+        if top_k == 0 || top_k > 64 {
+            return Err(format!("Muse-Glimmer forward_top_p expects 1..=64, got {top_k}"));
+        }
+        if !(temperature.is_finite() && temperature > 0.0) {
+            return Err(format!("Muse-Glimmer forward_top_p invalid temperature {temperature}"));
+        }
+        self.forward_rows_run(tokens, false)?;
+        let (mut rows, mut totals) = self.read_verify_top_z(1, top_k, temperature)?;
+        Ok((rows.pop().unwrap_or_default(), totals.pop().unwrap_or(0.0)))
+    }
+
     /// Speculative verify forward pass (`1..=MAX_VERIFY_ROWS`) returning flat `[tokens.len() * vocab]` logits.
     pub fn forward_verify_flat(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         let mut out = Vec::new();
@@ -1576,6 +1646,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
     }
 
     fn read_verify_top(&mut self, n: usize, top_k: usize) -> Result<Vec<Vec<(f32, u32)>>> {
+        let apply_softcap = self.logits_need_softcap;
+        if apply_softcap && self.hp.logit_scale <= 0.0 {
+            self.ensure_logits_softcapped()?;
+        }
         let check_part = self.shards.len() >= 2 && self.last_used_part;
         for shard in &mut self.shards {
             let k_shard = top_k.min(shard.vocab_rows);
@@ -1625,9 +1699,20 @@ impl<'a, T: Tensors> Engine<'a, T> {
             return Err("Muse-Glimmer two-GPU part link timed out".into());
         }
         self.check_links(false, self.last_used_link)?;
+        let scale = self.hp.logit_scale;
+        let softcap = self.hp.final_logit_softcap;
         for row in &mut rows {
             row.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             row.truncate(top_k);
+            if self.logits_need_softcap {
+                for (logit, _) in row.iter_mut() {
+                    let mut v = *logit * scale;
+                    if softcap > 0.0 {
+                        v = softcap * (v / softcap).tanh();
+                    }
+                    *logit = v;
+                }
+            }
         }
         Ok(rows)
     }
@@ -1658,18 +1743,25 @@ impl<'a, T: Tensors> Engine<'a, T> {
     fn read_verify_top_z(&mut self, n: usize, top_k: usize, temperature: f64) -> Result<(Vec<Vec<(f32, u32)>>, Vec<f64>)> {
         let inv_temp = (1.0 / temperature) as f32;
         let check_part = self.shards.len() >= 2 && self.last_used_part;
+        let (logit_scale, softcap) = if self.logits_need_softcap {
+            (self.hp.logit_scale, self.hp.final_logit_softcap)
+        } else {
+            (1.0f32, 0.0f32)
+        };
         for shard in &mut self.shards {
             let k_shard = top_k.min(shard.vocab_rows);
             let ids_off = n * k_shard;
             let z_off = ids_off * 2;
             let status_off = z_off + n;
-            shard.gpu.muse_topk_rows_z(
+            shard.gpu.muse_topk_rows_z_softcap(
                 shard.work.logits.base(),
                 n as u64,
                 shard.vocab_rows as u64,
                 k_shard as u64,
                 shard.vocab_first as u32,
                 inv_temp,
+                logit_scale,
+                softcap,
                 &shard.work.topk_scratch,
                 shard.work.topk_out.base(),
                 shard.work.topk_out.at(ids_off),
@@ -1782,7 +1874,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let is_tree = tree.is_some();
 
         if let Some(df) = self.dflash.as_mut() {
-            df.prepare_for_tap(&mut self.shards, n, self.settings.half_gemm)?;
+            df.prepare_for_tap(&mut self.shards, self.linked, self.part_linked, n, self.settings.half_gemm)?;
         }
 
         let pos0 = self.position;
@@ -1897,6 +1989,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
             self.run_body(pos0, n, all_logits, is_tree)?;
         }
 
+        let out_rows = if all_logits { n } else { 1 };
+        self.logits_need_softcap = (self.hp.logit_scale - 1.0).abs() > 1e-7 || self.hp.final_logit_softcap > 0.0;
+        self.logits_softcap_rows = out_rows;
         self.position += n;
         if is_tree {
             self.last_verify_base = Some(pos0);
@@ -1908,19 +2003,40 @@ impl<'a, T: Tensors> Engine<'a, T> {
             if all_logits {
                 self.last_verify_base = Some(pos0);
                 self.last_verify_len = n;
-            } else if let Some(df) = self.dflash.as_mut() {
-                if n >= df.hp.sliding_window {
-                    df.defer_tap(pos0, n);
-                } else {
-                    df.ingest(&mut self.shards, pos0, n, self.settings.half_gemm)?;
+            } else {
+                self.last_verify_len = 1;
+                if let Some(df) = self.dflash.as_mut() {
+                    if n >= df.hp.sliding_window {
+                        df.defer_tap(pos0, n);
+                    } else {
+                        df.ingest(&mut self.shards, self.linked, self.part_linked, pos0, n, self.settings.half_gemm)?;
+                    }
                 }
             }
         }
 
-        Ok(if all_logits { n } else { 1 })
+        Ok(out_rows)
+    }
+
+    fn ensure_logits_softcapped(&mut self) -> Result<()> {
+        if !self.logits_need_softcap || self.logits_softcap_rows == 0 {
+            return Ok(());
+        }
+        let out_rows = self.logits_softcap_rows;
+        for shard in &mut self.shards {
+            shard.gpu.muse_logit_softcap(
+                shard.work.logits.base(),
+                (out_rows * shard.vocab_rows) as u64,
+                self.hp.logit_scale,
+                self.hp.final_logit_softcap,
+            )?;
+        }
+        self.logits_need_softcap = false;
+        Ok(())
     }
 
     fn read_logits_into(&mut self, out_rows: usize, results: &mut Vec<f32>) -> Result<()> {
+        self.ensure_logits_softcapped()?;
         let vocab = self.hp.vocabulary;
         let total = out_rows * vocab;
         if results.len() != total {
@@ -2032,18 +2148,19 @@ impl<'a, T: Tensors> Engine<'a, T> {
             // Copy only the trailing `min(n, tap_cap)` rows so large prefill batches skip older rows outside DFlash2's 1024 window.
             if let Some(df) = &self.dflash {
                 if let Some(slot) = df.hp.target_layers.iter().position(|&tl| tl == l) {
-                    let t_cnt = df.hp.target_layers.len() as u64;
                     let copy_rows = n.min(df.tap_cap);
                     let x_off = (n - copy_rows) * self.hp.width;
                     for (shard, df_shard) in self.shards.iter_mut().zip(&df.shards) {
-                        shard.gpu.muse_tap_copy(
-                            shard.work.x.at(x_off) as P,
-                            df_shard.tap.base(),
-                            copy_rows as u64,
-                            w,
-                            t_cnt,
-                            slot as u64,
-                        )?;
+                        if slot >= df_shard.tap_first && slot < df_shard.tap_first + df_shard.tap_share {
+                            shard.gpu.muse_tap_copy(
+                                shard.work.x.at(x_off) as P,
+                                df_shard.tap.base(),
+                                copy_rows as u64,
+                                w,
+                                df_shard.tap_share as u64,
+                                (slot - df_shard.tap_first) as u64,
+                            )?;
+                        }
                     }
                 }
             }
@@ -2744,12 +2861,6 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     half,
                 )?;
             }
-            shard.gpu.muse_logit_softcap(
-                shard.work.logits.base(),
-                (out_rows * shard.vocab_rows) as u64,
-                self.hp.logit_scale,
-                self.hp.final_logit_softcap,
-            )?;
         }
         Ok(())
     }
