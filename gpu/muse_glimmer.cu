@@ -4198,6 +4198,13 @@ struct DenseWmmaList {
     int count;
 };
 
+struct LoraEpilogue {
+    const float* b;
+    const float* t;
+    uint32_t rank;
+    uint32_t width;
+};
+
 #if defined(__HIPCC__)
 constexpr int DW_BLOCK_K = 64;
 constexpr int DW_LDS_K = DW_BLOCK_K + 8;
@@ -4429,12 +4436,6 @@ template <> struct DenseUnit<23> { // IQ4_XS
 // Double-buffered 16 x 72 FP16 LDS (4.6 KiB) keeps full CU occupancy; weights stay compact in VRAM.
 // Optional LoRA epilogue fused into WMMA output write/send:
 // b is [rank, width] transposed and pre-scaled; t is [steps, rank] computed by muse_lora_proj_a / muse_swiglu_lora_a.
-struct LoraEpilogue {
-    const float* b;
-    const float* t;
-    uint32_t rank;
-    uint32_t width;
-};
 
 template <int kind, bool LINKED, int WAVES>
 __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_kernel(
