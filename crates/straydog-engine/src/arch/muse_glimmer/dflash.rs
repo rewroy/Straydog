@@ -1138,17 +1138,18 @@ impl DFlashDrafter {
         let link_cap = 16 * self.hp.width;
         let use_part = multi && part_linked && block_size * self.hp.width <= link_cap;
 
-        // Fill rows 1..block_size from VRAM-resident mask_token template inside the captured graph (0.6 us on GPU).
+        // Fill rows 1..block_size from VRAM-resident mask_token template inside the captured graph (0.6 us on GPU),
+        // and pre-norm layer 0 attention input (subsequent norms are fused into stage-1 conv outputs).
         let mask_bytes = ((block_size - 1) * self.hp.width * 4) as u64;
         for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
             shard.gpu.copy(df.h_template.base() as P, df.h.at(self.hp.width), mask_bytes)?;
+            shard.gpu.rms_norm(df.h.base(), &df.layers[0].attn_norm, block_size as u64, w, self.hp.rms_eps, df.normed.base())?;
         }
 
         for l in 0..self.hp.layers {
-            // Attention block
+            // Attention block (`df.normed` already holds rms_norm(df.h, ly.attn_norm))
             for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
                 let ly = &df.layers[l];
-                shard.gpu.rms_norm(df.h.base(), &ly.attn_norm, block_size as u64, w, self.hp.rms_eps, df.normed.base())?;
                 if block_size <= 16 && is_q8_wide_dense(&ly.attn_conv_proj) {
                     let conv_item = [as_linear(&ly.attn_conv_proj, df.normed.base(), df.dyn_w.base())];
                     shard.gpu.linears(&conv_item, block_size as u64, w, ly.attn_conv_proj.rows, &shard.work.scratch)?;
@@ -1269,7 +1270,7 @@ impl DFlashDrafter {
             for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
                 let ly = &df.layers[l];
                 if use_part {
-                    shard.gpu.muse_dflash_conv_part(
+                    shard.gpu.muse_dflash_conv_part_norm(
                         0,
                         df.sub_part.base(),
                         df.dyn_w.base(),
@@ -1280,9 +1281,12 @@ impl DFlashDrafter {
                         1,
                         true,
                         df.h.base(),
+                        &ly.ffn_norm,
+                        self.hp.rms_eps,
+                        df.normed.base(),
                     )?;
                 } else {
-                    shard.gpu.muse_dflash_conv(
+                    shard.gpu.muse_dflash_conv_norm(
                         df.sub_out.base(),
                         df.dyn_w.base(),
                         ly.attn_conv_base.base(),
@@ -1292,14 +1296,16 @@ impl DFlashDrafter {
                         1,
                         true,
                         df.h.base(),
+                        &ly.ffn_norm,
+                        self.hp.rms_eps,
+                        df.normed.base(),
                     )?;
                 }
             }
 
-            // FFN block
+            // FFN block (`df.normed` already holds rms_norm(df.h, ly.ffn_norm))
             for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
                 let ly = &df.layers[l];
-                shard.gpu.rms_norm(df.h.base(), &ly.ffn_norm, block_size as u64, w, self.hp.rms_eps, df.normed.base())?;
                 if block_size <= 16 && is_q8_wide_dense(&ly.ffn_conv_proj) {
                     let conv_item = [as_linear(&ly.ffn_conv_proj, df.normed.base(), df.dyn_w.base())];
                     shard.gpu.linears(&conv_item, block_size as u64, w, ly.ffn_conv_proj.rows, &shard.work.scratch)?;
@@ -1387,8 +1393,13 @@ impl DFlashDrafter {
             }
             for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
                 let ly = &df.layers[l];
+                let next_norm = if l + 1 < self.hp.layers {
+                    &df.layers[l + 1].attn_norm
+                } else {
+                    &df.output_norm
+                };
                 if use_part {
-                    shard.gpu.muse_dflash_conv_part(
+                    shard.gpu.muse_dflash_conv_part_norm(
                         0,
                         df.sub_part.base(),
                         df.dyn_w.base(),
@@ -1399,9 +1410,12 @@ impl DFlashDrafter {
                         1,
                         true,
                         df.h.base(),
+                        next_norm,
+                        self.hp.rms_eps,
+                        df.normed.base(),
                     )?;
                 } else {
-                    shard.gpu.muse_dflash_conv(
+                    shard.gpu.muse_dflash_conv_norm(
                         df.sub_out.base(),
                         df.dyn_w.base(),
                         ly.ffn_conv_base.base(),
@@ -1411,28 +1425,31 @@ impl DFlashDrafter {
                         1,
                         true,
                         df.h.base(),
+                        next_norm,
+                        self.hp.rms_eps,
+                        df.normed.base(),
                     )?;
                 }
             }
         }
 
-        // Final norm on trailing `gamma` (1..=block_size - 1) rows -> shared target lm_head + selector_hidden + GPU top-K.
+        // Final norm was fused into layer `layers - 1`'s FFN conv output (`df.normed` rows 1..block_size).
+        // Feed `df.normed.at(width)` directly to shared target lm_head + selector_hidden + GPU top-K.
         let vals_words = gamma * top_k;
         for (idx, (shard, df)) in shards.iter_mut().zip(&mut self.shards).enumerate() {
-            let h_tail = df.h.at(self.hp.width);
-            shard.gpu.rms_norm(h_tail, &df.output_norm, gamma as u64, w, self.hp.rms_eps, shard.work.head_in.base())?;
+            let head_in = df.normed.at(self.hp.width) as P;
             let lm_q8 = is_q8_wide_dense(&shard.output);
             if gamma <= 16 && lm_q8 {
-                let lm_item = [as_linear(&shard.output, shard.work.head_in.base(), shard.work.logits.base())];
+                let lm_item = [as_linear(&shard.output, head_in, shard.work.logits.base())];
                 shard.gpu.linears(&lm_item, gamma as u64, w, shard.output.rows, &shard.work.scratch)?;
             } else if half && (1..=16).contains(&gamma) {
-                let lm_item = [as_linear(&shard.output, shard.work.head_in.base(), shard.work.logits.base())];
+                let lm_item = [as_linear(&shard.output, head_in, shard.work.logits.base())];
                 shard.gpu.muse_wmma_linears(&lm_item, gamma as u64, w, shard.output.rows, &shard.work.scratch)?;
             } else {
                 linear_opt(
                     &mut shard.gpu,
                     &shard.output,
-                    shard.work.head_in.base(),
+                    head_in,
                     w,
                     gamma as u64,
                     shard.work.logits.base(),
@@ -1454,16 +1471,16 @@ impl DFlashDrafter {
             if idx == 0 {
                 let sel_q8 = is_q8_wide_dense(&df.selector_hidden);
                 if gamma <= 16 && sel_q8 {
-                    let sel_item = [as_linear(&df.selector_hidden, shard.work.head_in.base(), df.out_pack.at(vals_words * 2))];
+                    let sel_item = [as_linear(&df.selector_hidden, head_in, df.out_pack.at(vals_words * 2))];
                     shard.gpu.linears(&sel_item, gamma as u64, w, df.selector_hidden.rows, &shard.work.scratch)?;
                 } else if half && gamma <= 16 {
-                    let sel_item = [as_linear(&df.selector_hidden, shard.work.head_in.base(), df.out_pack.at(vals_words * 2))];
+                    let sel_item = [as_linear(&df.selector_hidden, head_in, df.out_pack.at(vals_words * 2))];
                     shard.gpu.muse_wmma_linears(&sel_item, gamma as u64, w, df.selector_hidden.rows, &shard.work.scratch)?;
                 } else {
                     linear_opt(
                         &mut shard.gpu,
                         &df.selector_hidden,
-                        shard.work.head_in.base(),
+                        head_in,
                         w,
                         gamma as u64,
                         df.out_pack.at(vals_words * 2),

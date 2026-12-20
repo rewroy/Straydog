@@ -2619,3 +2619,67 @@ fn muse_topk_rows_z_softcap_matches_unfused() {
         }
     }
 }
+
+#[test]
+fn muse_dflash_conv_norm_matches_separate_ops() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    let rows = 16usize;
+    let width = 6656usize; // exact Muse-Glimmer width (tests register-cached 7x float4 path)
+    let group_size = 128usize;
+    let groups = width / group_size;
+    let eps = 1e-5f32;
+
+    let x = det_vec(901, rows * width, 0.8);
+    let dyn_w = det_vec(902, rows * 4 * groups, 0.25);
+    let base_k = det_vec(903, 4 * width, 0.4);
+    let init_h = det_vec(904, rows * width, 0.6);
+    let norm_w = det_vec(905, width, 1.2);
+
+    let d_x = upload_f32(&mut gpu, &x);
+    let d_dyn = upload_f32(&mut gpu, &dyn_w);
+    let d_bk = upload_f32(&mut gpu, &base_k);
+    let d_nw = upload_f32(&mut gpu, &norm_w);
+
+    let d_h_ref = upload_f32(&mut gpu, &init_h);
+    let d_norm_ref = gpu.buffer((rows * width * 4) as u64).unwrap();
+    gpu.muse_dflash_conv(
+        d_x.base(),
+        d_dyn.base(),
+        d_bk.base(),
+        rows as u64,
+        width as u64,
+        group_size as u64,
+        1,
+        true,
+        d_h_ref.base(),
+    )
+    .unwrap();
+    gpu.rms_norm(d_h_ref.base(), &d_nw, rows as u64, width as u64, eps, d_norm_ref.base())
+        .unwrap();
+
+    let d_h_fused = upload_f32(&mut gpu, &init_h);
+    let d_norm_fused = gpu.buffer((rows * width * 4) as u64).unwrap();
+    gpu.muse_dflash_conv_norm(
+        d_x.base(),
+        d_dyn.base(),
+        d_bk.base(),
+        rows as u64,
+        width as u64,
+        group_size as u64,
+        1,
+        true,
+        d_h_fused.base(),
+        &d_nw,
+        eps,
+        d_norm_fused.base(),
+    )
+    .unwrap();
+
+    let h_ref = read_f32(&mut gpu, &d_h_ref, rows * width);
+    let h_fused = read_f32(&mut gpu, &d_h_fused, rows * width);
+    let n_ref = read_f32(&mut gpu, &d_norm_ref, rows * width);
+    let n_fused = read_f32(&mut gpu, &d_norm_fused, rows * width);
+
+    assert!(max_abs_diff(&h_ref, &h_fused) <= 1e-6, "h diff={}", max_abs_diff(&h_ref, &h_fused));
+    assert!(max_abs_diff(&n_ref, &n_fused) <= 1e-5, "norm diff={}", max_abs_diff(&n_ref, &n_fused));
+}

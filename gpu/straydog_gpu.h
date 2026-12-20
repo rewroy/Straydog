@@ -1275,6 +1275,14 @@ int sd_op_muse_dflash_conv(void* handle, const float* x, const float* dyn, const
 int sd_op_muse_dflash_conv_part(void* handle, int channel, const float* x_part, const float* dyn,
                                 const float* base_kernel, uint64_t rows, uint64_t width,
                                 uint64_t group_size, int stage, int accumulate, float* out);
+int sd_op_muse_dflash_conv_norm(void* handle, const float* x, const float* dyn, const float* base_kernel,
+                                uint64_t rows, uint64_t width, uint64_t group_size,
+                                int stage, int accumulate, float* out,
+                                const float* norm_weight, float eps, float* normed);
+int sd_op_muse_dflash_conv_part_norm(void* handle, int channel, const float* x_part, const float* dyn,
+                                     const float* base_kernel, uint64_t rows, uint64_t width,
+                                     uint64_t group_size, int stage, int accumulate, float* out,
+                                     const float* norm_weight, float eps, float* normed);
 int sd_op_muse_dflash_attn(void* handle, const float* q, const float* k_block, const float* v_block,
                            const void* k_ring, const void* v_ring, const uint64_t* params,
                            uint64_t window, uint64_t rows, uint64_t heads, uint64_t kv_heads,

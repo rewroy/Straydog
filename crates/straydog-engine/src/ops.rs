@@ -2025,6 +2025,81 @@ impl Backend {
         })
     }
 
+    /// Fused DFlash2 2-tap grouped dynamic causal convolution + next RMSNorm in one pass
+    /// (keeping updated `out` in registers when `width <= 8192` to eliminate a full VRAM round-trip).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_dflash_conv_norm(
+        &mut self,
+        x: P,
+        dyn_w: P,
+        base_kernel: P,
+        rows: u64,
+        width: u64,
+        group_size: u64,
+        stage: i32,
+        accumulate: bool,
+        out: M,
+        norm_weight: &Buffer,
+        eps: f32,
+        normed: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_dflash_conv_norm(
+                self.handle(),
+                x.cast(),
+                dyn_w.cast(),
+                base_kernel.cast(),
+                rows,
+                width,
+                group_size,
+                stage as c_int,
+                c_int::from(accumulate),
+                out.cast(),
+                norm_weight.pointer.cast(),
+                eps,
+                normed.cast(),
+            )
+        })
+    }
+
+    /// PartLink consumer variant of [`muse_dflash_conv_norm`](Self::muse_dflash_conv_norm).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_dflash_conv_part_norm(
+        &mut self,
+        channel: u32,
+        x_part: P,
+        dyn_w: P,
+        base_kernel: P,
+        rows: u64,
+        width: u64,
+        group_size: u64,
+        stage: i32,
+        accumulate: bool,
+        out: M,
+        norm_weight: &Buffer,
+        eps: f32,
+        normed: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_dflash_conv_part_norm(
+                self.handle(),
+                channel as c_int,
+                x_part.cast(),
+                dyn_w.cast(),
+                base_kernel.cast(),
+                rows,
+                width,
+                group_size,
+                stage as c_int,
+                c_int::from(accumulate),
+                out.cast(),
+                norm_weight.pointer.cast(),
+                eps,
+                normed.cast(),
+            )
+        })
+    }
+
     /// Muse-Glimmer DFlash2 sliding-window GQA over FP16 target KV ring + ephemeral noise block.
     #[allow(clippy::too_many_arguments)]
     pub fn muse_dflash_attn(
