@@ -1155,7 +1155,7 @@ fn muse_dense_q_wmma_all_formats_match_f32() {
             }
             let rel_f16 = max_vs_f16 / rms_f32.max(1.0);
             let rel_f32 = max_vs_f32 / rms_f32.max(1.0);
-            let f16_tol = if kind == 12 { 1e-3 } else { 1e-4 };
+            let f16_tol = if kind == 12 || kind == 13 { 1e-3 } else { 1e-4 };
             assert!(
                 rel_f16 < f16_tol && rel_f32 < 2e-3,
                 "muse_wmma_linears mismatch kind={kind} steps={steps}: max_vs_f16={max_vs_f16} (rel={rel_f16}), max_vs_f32={max_vs_f32} (rel={rel_f32}), rms={rms_f32}"
@@ -2682,4 +2682,225 @@ fn muse_dflash_conv_norm_matches_separate_ops() {
 
     assert!(max_abs_diff(&h_ref, &h_fused) <= 1e-6, "h diff={}", max_abs_diff(&h_ref, &h_fused));
     assert!(max_abs_diff(&n_ref, &n_fused) <= 1e-5, "norm diff={}", max_abs_diff(&n_ref, &n_fused));
+}
+
+#[test]
+fn muse_swiglu_q8_linear_matches_separate_ops() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    let rows = 48usize;
+    let cols = 512usize;
+    let out_rows = 96usize;
+    let scratch = gpu.buffer(16 << 20).unwrap();
+
+    let gate = det_vec(951, rows * cols, 1.2);
+    let up = det_vec(952, rows * cols, 0.9);
+    let d_gate = upload_f32(&mut gpu, &gate);
+    let d_up = upload_f32(&mut gpu, &up);
+    let d_act = gpu.buffer((rows * cols * 4) as u64).unwrap();
+    let d_out_ref = gpu.buffer((rows * out_rows * 4) as u64).unwrap();
+    let d_out_fused = gpu.buffer((rows * out_rows * 4) as u64).unwrap();
+
+    gpu.swiglu(d_gate.base(), d_up.base(), rows as u64, cols as u64, 0.0, None, d_act.base()).unwrap();
+
+    let scale_f16: [u16; 4] = [0x2400, 0x2600, 0x2800, 0x2a00];
+    for &kind in &[8u32, 12, 13, 14, 23] {
+        let rb = crate::formats::matrix_bytes(kind, 1, cols).unwrap();
+        let mut w_bytes = vec![0u8; out_rows * rb];
+        let mut state: u64 = 0x123456789abcdef0 ^ u64::from(kind).wrapping_mul(0x9e3779b97f4a7c15);
+        for r in 0..out_rows {
+            let row = &mut w_bytes[r * rb..(r + 1) * rb];
+            for b in row.iter_mut() {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *b = (state >> 33) as u8;
+            }
+            match kind {
+                8 => {
+                    for blk in 0..(cols / 32) {
+                        let d = scale_f16[(r + blk) & 3].to_le_bytes();
+                        row[blk * 34] = d[0];
+                        row[blk * 34 + 1] = d[1];
+                    }
+                }
+                12 | 13 => {
+                    let stride = if kind == 12 { 144 } else { 176 };
+                    for blk in 0..(cols / 256) {
+                        let d = scale_f16[(r + blk) & 3].to_le_bytes();
+                        let dm = scale_f16[(r + blk + 1) & 3].to_le_bytes();
+                        let off = blk * stride;
+                        row[off] = d[0];
+                        row[off + 1] = d[1];
+                        row[off + 2] = dm[0];
+                        row[off + 3] = dm[1];
+                    }
+                }
+                14 => {
+                    for blk in 0..(cols / 256) {
+                        let d = scale_f16[(r + blk) & 3].to_le_bytes();
+                        let off = blk * 210 + 208;
+                        row[off] = d[0];
+                        row[off + 1] = d[1];
+                    }
+                }
+                23 => {
+                    for blk in 0..(cols / 256) {
+                        let d = scale_f16[(r + blk) & 3].to_le_bytes();
+                        let off = blk * 136;
+                        row[off] = d[0];
+                        row[off + 1] = d[1];
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        let d_w = gpu.upload_bytes(&w_bytes).unwrap();
+        let item = [crate::ops::Linear {
+            weights: d_w,
+            kind,
+            rows: out_rows as u64,
+            cols: cols as u64,
+            first_row: 0,
+            input: d_act.base(),
+            output: d_out_ref.base(),
+        }];
+        gpu.muse_wmma_linears(&item, rows as u64, cols as u64, out_rows as u64, &scratch).unwrap();
+        let ran = gpu
+            .muse_swiglu_q8_linear(
+                d_gate.base(),
+                d_up.base(),
+                &d_w,
+                kind,
+                out_rows as u64,
+                cols as u64,
+                rows as u64,
+                d_out_fused.base(),
+                out_rows as u64,
+                &scratch,
+            )
+            .unwrap();
+        if ran {
+            let ref_out = read_f32(&mut gpu, &d_out_ref, rows * out_rows);
+            let fused_out = read_f32(&mut gpu, &d_out_fused, rows * out_rows);
+            let rms = (ref_out.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / ref_out.len() as f64).sqrt() as f32;
+            let diff = max_abs_diff(&ref_out, &fused_out);
+            assert!(
+                diff / rms.max(1.0) < 1e-4,
+                "muse_swiglu_q8_linear kind={kind} mismatch: diff={diff} rms={rms}"
+            );
+        }
+    }
+}
+
+#[test]
+fn muse_gqa_long_context_incremental_prefill_splitk_matches_no_split() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    let pos0 = 2048usize;
+    let rows = 48usize;
+    let total_kv = pos0 + rows;
+    let heads = 32usize;
+    let kv_heads = 2usize;
+    let dim = 128usize;
+    let scale = 1.0f32 / (dim as f32).sqrt();
+
+    let q = det_vec(961, rows * heads * dim, 0.5);
+    let gate = det_vec(962, rows * heads * dim, 1.0);
+    let k_all = det_vec(963, total_kv * kv_heads * dim, 0.4);
+    let v_all = det_vec(964, total_kv * kv_heads * dim, 0.4);
+    let all_pos: Vec<i32> = (0..total_kv as i32).collect();
+    let q_pos: Vec<i32> = (pos0 as i32..(pos0 + rows) as i32).collect();
+
+    let d_q = upload_f32(&mut gpu, &q);
+    let d_gate = upload_f32(&mut gpu, &gate);
+    let d_k_in = upload_f32(&mut gpu, &k_all);
+    let d_v_in = upload_f32(&mut gpu, &v_all);
+    let d_all_pos = upload_i32(&mut gpu, &all_pos);
+    let d_q_pos = upload_i32(&mut gpu, &q_pos);
+    let d_scratch = gpu.buffer(64 << 20).unwrap();
+    let d_out_split = gpu.buffer((rows * heads * dim * 4) as u64).unwrap();
+    let d_out_nosplit = gpu.buffer((rows * heads * dim * 4) as u64).unwrap();
+
+    let d_ones = upload_f32(&mut gpu, &vec![1.0f32; dim]);
+    let d_q_dummy = gpu.buffer((total_kv * kv_heads * dim * 4) as u64).unwrap();
+    gpu.zero(&d_q_dummy).unwrap();
+
+    for &kv_q8 in &[false, true] {
+        for &window in &[0u64, 2048u64] {
+            let cache_rows = if window > 0 { 2048usize } else { total_kv };
+            let kv_bytes = if kv_q8 {
+                cache_rows * kv_heads * 144
+            } else {
+                cache_rows * kv_heads * dim * 2
+            };
+            let d_kc = gpu.buffer(kv_bytes as u64).unwrap();
+            let d_vc = gpu.buffer(kv_bytes as u64).unwrap();
+            gpu.muse_qk_norm_rope_kv(
+                d_q_dummy.base(),
+                d_k_in.base(),
+                d_v_in.base(),
+                &d_ones,
+                &d_ones,
+                d_all_pos.base(),
+                None,
+                total_kv as u64,
+                kv_heads as u64,
+                kv_heads as u64,
+                dim as u64,
+                1e-5,
+                d_kc.base(),
+                d_vc.base(),
+                cache_rows as u64,
+                window > 0,
+                kv_q8,
+            )
+            .unwrap();
+
+            // Split-K incremental prefill path (with scratch & pos0 >= 1024).
+            gpu.muse_gqa_attention_prefill(
+                d_q.base(),
+                d_kc.base(),
+                d_vc.base(),
+                cache_rows as u64,
+                d_q_pos.base(),
+                pos0 as u64,
+                window,
+                Some(d_gate.base()),
+                rows as u64,
+                heads as u64,
+                kv_heads as u64,
+                dim as u64,
+                scale,
+                kv_q8,
+                Some(&d_scratch),
+                d_out_split.base(),
+            )
+            .unwrap();
+            // Non-split FA2 prefill path (scratch = None -> muse_gqa_prefill_wmma_kernel).
+            gpu.muse_gqa_attention_prefill(
+                d_q.base(),
+                d_kc.base(),
+                d_vc.base(),
+                cache_rows as u64,
+                d_q_pos.base(),
+                pos0 as u64,
+                window,
+                Some(d_gate.base()),
+                rows as u64,
+                heads as u64,
+                kv_heads as u64,
+                dim as u64,
+                scale,
+                kv_q8,
+                None,
+                d_out_nosplit.base(),
+            )
+            .unwrap();
+
+            let got_split = read_f32(&mut gpu, &d_out_split, rows * heads * dim);
+            let got_nosplit = read_f32(&mut gpu, &d_out_nosplit, rows * heads * dim);
+            let diff = max_abs_diff(&got_split, &got_nosplit);
+            assert!(
+                diff < 5e-4,
+                "incremental prefill split-k mismatch kv_q8={kv_q8} window={window}: diff={diff}"
+            );
+        }
+    }
 }

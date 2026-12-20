@@ -3015,6 +3015,47 @@ impl Backend {
         })
     }
 
+    /// Fused SwiGLU + Q8_1 quantization + direct W4A8/W6A8 INT8 WMMA prefill linear (`steps > 16`).
+    /// Returns `Ok(true)` if executed directly (zero `ffn_hidden` VRAM traffic), `Ok(false)` to fall back.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_swiglu_q8_linear(
+        &mut self,
+        gate: P,
+        up: P,
+        weights: &Buffer,
+        kind: u32,
+        rows: u64,
+        cols: u64,
+        steps: u64,
+        output: M,
+        output_stride: u64,
+        scratch: &Buffer,
+    ) -> Result<bool> {
+        let rc = unsafe {
+            ffi::sd_op_muse_swiglu_q8_linear(
+                self.handle(),
+                gate.cast(),
+                up.cast(),
+                weights.pointer.cast(),
+                kind as c_int,
+                rows,
+                cols,
+                steps,
+                output.cast(),
+                output_stride,
+                scratch.pointer.cast(),
+                scratch.bytes,
+            )
+        };
+        if rc == 0 {
+            Ok(true)
+        } else if rc == 1 {
+            Ok(false)
+        } else {
+            check(rc).map(|()| false)
+        }
+    }
+
     /// Batch stream-ordered KV snapshot/restore transfer for Muse-Glimmer with optional single-sync
     /// barrier (eliminates 208 per-layer synchronous transfers on checkpoint save/restore).
     ///

@@ -2551,6 +2551,32 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                     &shard.work.scratch,
                                 )?;
                             }
+                        } else if down_q8_prefill && !down_lora {
+                            let fused_done = shard.gpu.muse_swiglu_q8_linear(
+                                shard.work.ffn_gate.base() as P,
+                                shard.work.ffn_up.base() as P,
+                                &down.buffer,
+                                down.kind,
+                                down.rows,
+                                down.cols,
+                                n as u64,
+                                dst,
+                                w,
+                                &shard.work.scratch,
+                            )?;
+                            if !fused_done {
+                                shard.gpu.swiglu(
+                                    shard.work.ffn_gate.base(),
+                                    shard.work.ffn_up.base(),
+                                    n as u64,
+                                    shard.ffn_share as u64,
+                                    0.0,
+                                    None,
+                                    shard.work.ffn_hidden.base(),
+                                )?;
+                                let item = [as_linear(down, shard.work.ffn_hidden.base(), dst)];
+                                shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
+                            }
                         } else {
                             shard.gpu.swiglu(
                                 shard.work.ffn_gate.base(),
@@ -2736,6 +2762,32 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                     site.rank,
                                     &shard.work.scratch,
                                 )?;
+                            }
+                        } else if down_q8_prefill && !down_lora {
+                            let fused_done = shard.gpu.muse_swiglu_q8_linear(
+                                shard.work.ffn_gate.base() as P,
+                                shard.work.ffn_up.base() as P,
+                                &down.buffer,
+                                down.kind,
+                                down.rows,
+                                down.cols,
+                                n as u64,
+                                dst,
+                                w,
+                                &shard.work.scratch,
+                            )?;
+                            if !fused_done {
+                                shard.gpu.swiglu(
+                                    shard.work.ffn_gate.base(),
+                                    shard.work.ffn_up.base(),
+                                    n as u64,
+                                    shard.ffn_share as u64,
+                                    0.0,
+                                    None,
+                                    shard.work.ffn_hidden.base(),
+                                )?;
+                                let item = [as_linear(&down, shard.work.ffn_hidden.base(), dst)];
+                                shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
                             }
                         } else {
                             shard.gpu.swiglu(

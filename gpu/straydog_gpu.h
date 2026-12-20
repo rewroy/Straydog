@@ -1351,6 +1351,10 @@ int sd_op_muse_wmma_linear_send_lora(void* handle, int channel, const void* weig
                                      void* scratch, uint64_t scratch_bytes);
 int sd_op_muse_swiglu_half(void* handle, const float* gate, const float* up,
                            uint64_t rows, uint64_t width, void* out_half);
+int sd_op_muse_swiglu_q8_linear(void* handle, const float* gate, const float* up,
+                                const void* weights, int kind, uint64_t rows, uint64_t cols,
+                                uint64_t steps, float* output, uint64_t output_stride,
+                                float* scratch, uint64_t scratch_bytes);
 int sd_op_muse_sum_half_start(void* const* handles, const float* const* parts,
                               void* const* half_self, void* const* half_inbox,
                               uint64_t devices, uint64_t count);
