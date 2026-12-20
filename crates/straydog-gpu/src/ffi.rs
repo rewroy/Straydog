@@ -4409,6 +4409,26 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_op_muse_dflash_qk_norm_rope_kv(
+        handle: *mut ::std::os::raw::c_void,
+        q: *mut f32,
+        k: *mut f32,
+        v: *const f32,
+        q_norm_w: *const f32,
+        k_norm_w: *const f32,
+        positions: *const i32,
+        rope_freqs: *const f32,
+        rows: u64,
+        q_heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        eps: f32,
+        k_ring: *mut ::std::os::raw::c_void,
+        v_ring: *mut ::std::os::raw::c_void,
+        window: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_op_muse_gqa_attention_tree(
         handle: *mut ::std::os::raw::c_void,
         q: *const f32,

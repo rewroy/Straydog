@@ -1231,6 +1231,11 @@ int sd_op_muse_qk_norm_rope_kv_tree(void* handle, float* q, const float* k, cons
                                     uint64_t rows, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim,
                                     float eps, int apply_rope,
                                     void* k_cache, void* v_cache, uint64_t cache_rows, int is_ring, int kv_q8);
+int sd_op_muse_dflash_qk_norm_rope_kv(void* handle, float* q, float* k, const float* v,
+                                      const float* q_norm_w, const float* k_norm_w,
+                                      const int32_t* positions, const float* rope_freqs,
+                                      uint64_t rows, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim,
+                                      float eps, void* k_ring, void* v_ring, uint64_t window);
 int sd_op_muse_post_add_pre_norm(void* handle, const float* sub_out, const float* post_w, float post_eps,
                                  float* x, const float* pre_w, float pre_eps, float* out_normed,
                                  uint64_t rows, uint64_t width);

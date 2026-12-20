@@ -2170,6 +2170,53 @@ impl Backend {
         })
     }
 
+    /// Fused DFlash2 QK-RMSNorm + split-half RoPE (+ optional FP16 ring KV append).
+    /// - Draft mode (`ring == None`): `q = Some((q_buf, q_norm_w, q_heads))`, updates Q and K in-place.
+    /// - Ingest mode (`ring == Some((v, k_ring, v_ring, window))`, `q == None`): updates K/V ring directly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_dflash_qk_norm_rope_kv(
+        &mut self,
+        q: Option<(M, &Buffer, u64)>,
+        k: M,
+        k_norm_w: &Buffer,
+        positions: P,
+        rope_freqs: &Buffer,
+        rows: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        eps: f32,
+        ring: Option<(P, M, M, u64)>,
+    ) -> Result<()> {
+        let (q_ptr, q_w_ptr, q_heads) = match q {
+            Some((qb, qw, qh)) => (qb.cast(), qw.pointer.cast_const().cast(), qh),
+            None => (std::ptr::null_mut(), std::ptr::null(), 0),
+        };
+        let (v_ptr, k_ring_ptr, v_ring_ptr, window) = match ring {
+            Some((vb, kr, vr, win)) => (vb.cast(), kr, vr, win),
+            None => (std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), 0),
+        };
+        check(unsafe {
+            ffi::sd_op_muse_dflash_qk_norm_rope_kv(
+                self.handle(),
+                q_ptr,
+                k.cast(),
+                v_ptr,
+                q_w_ptr,
+                k_norm_w.pointer.cast_const().cast(),
+                positions.cast(),
+                rope_freqs.pointer.cast_const().cast(),
+                rows,
+                q_heads,
+                kv_heads,
+                head_dim,
+                eps,
+                k_ring_ptr,
+                v_ring_ptr,
+                window,
+            )
+        })
+    }
+
     /// Initialize validated per-layer KV descriptor table on device for [`muse_kv_compact_batch`](Self::muse_kv_compact_batch).
     #[allow(clippy::too_many_arguments)]
     pub fn muse_kv_table_init(

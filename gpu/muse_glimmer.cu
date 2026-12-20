@@ -192,6 +192,88 @@ __global__ void __launch_bounds__(128) muse_qk_norm_rope_kv_kernel(
 }
 
 // -----------------------------------------------------------------------------
+// 1b-dflash. Fused DFlash2 QK-RMSNorm + Split-Half RoPE (+ optional FP16 ring KV append)
+//            Grid: (q_heads + kv_heads, rows), Block: 128 (head_dim == 128).
+//            - Draft mode (`k_ring == nullptr`): q_heads > 0, rotates Q and K in-place (4 -> 1 launch/layer).
+//            - Ingest mode (`k_ring != nullptr`, `q == nullptr`, `q_heads == 0`): norms+RoPEs K and writes
+//              FP16 (K, V) directly into (k_ring, v_ring) at `pos % window` (3 -> 1 launch/layer).
+// -----------------------------------------------------------------------------
+__global__ void __launch_bounds__(128) muse_dflash_qk_norm_rope_kv_kernel(
+    float* __restrict__ q,
+    float* __restrict__ k,
+    const float* __restrict__ v,
+    const float* __restrict__ q_norm_w,
+    const float* __restrict__ k_norm_w,
+    const int32_t* __restrict__ positions,
+    const float* __restrict__ rope_freqs,
+    size_t rows,
+    size_t q_heads,
+    size_t kv_heads,
+    float eps,
+    __half* __restrict__ k_ring,
+    __half* __restrict__ v_ring,
+    size_t window) {
+    SD_KERNEL_ACQUIRE;
+    const size_t blk = blockIdx.x;
+    const size_t row = blockIdx.y;
+    const unsigned tid = threadIdx.x; // 0..127
+    if (row >= rows || blk >= q_heads + kv_heads) return;
+
+    const unsigned warp = tid >> 5;
+    const unsigned lane = tid & 31u;
+    const bool is_q = (blk < q_heads);
+    size_t q_off = 0;
+    size_t kv_off = 0;
+    float val = 0.0f;
+    if (is_q) {
+        q_off = (row * q_heads + blk) * 128 + tid;
+        val = q[q_off];
+    } else {
+        const size_t kvh = blk - q_heads;
+        kv_off = (row * kv_heads + kvh) * 128 + tid;
+        val = k[kv_off];
+    }
+
+    float ss = val * val;
+    #pragma unroll
+    for (unsigned off = 16; off > 0; off >>= 1) {
+        ss += __shfl_xor(ss, off, 32);
+    }
+    __shared__ float warp_ss[4];
+    __shared__ float sh_v[128];
+    if (lane == 0) warp_ss[warp] = ss;
+    __syncthreads();
+    const float total_ss = warp_ss[0] + warp_ss[1] + warp_ss[2] + warp_ss[3];
+    const float inv_rms = rsqrtf(total_ss * (1.0f / 128.0f) + eps);
+    val *= inv_rms * (is_q ? q_norm_w[tid] : k_norm_w[tid]);
+
+    sh_v[tid] = val;
+    __syncthreads();
+    const unsigned pair = tid & 63u;
+    const double angle = double(positions[row]) * double(rope_freqs[pair]);
+    double ds, dc;
+    sincos(angle, &ds, &dc);
+    const double a = double(sh_v[pair]);
+    const double b = double(sh_v[pair + 64u]);
+    const float rot = (tid < 64u) ? float(a * dc - b * ds) : float(a * ds + b * dc);
+
+    if (is_q) {
+        q[q_off] = rot;
+    } else if (k_ring) {
+        const int32_t pos = positions[row];
+        if (pos >= 0 && window > 0) {
+            const size_t slot = size_t(pos) % window;
+            const size_t kvh = blk - q_heads;
+            const size_t dst = (slot * kv_heads + kvh) * 128 + tid;
+            k_ring[dst] = __float2half_rn(rot);
+            v_ring[dst] = __float2half_rn(v[kv_off]);
+        }
+    } else {
+        k[kv_off] = rot;
+    }
+}
+
+// -----------------------------------------------------------------------------
 // 1c. Fused Post-RMSNorm (eps=1e-8) + Residual Add (in-place x) + optional Pre-RMSNorm (eps=1e-5)
 //     Grid: (rows), Block: 256. Keeps updated x in registers when width <= 8192 (Muse: 6656!).
 // -----------------------------------------------------------------------------
@@ -655,8 +737,8 @@ __global__ void __launch_bounds__(256) muse_gqa_flash_kernel(
     const unsigned d0 = lane * 4;     // 4 consecutive head_dim lanes
 
     const size_t tree_base = (IS_TREE && rows > 0 && positions[0] >= 0) ? size_t(positions[0]) : SIZE_MAX;
-    uint32_t row_start[TILE_Q];
-    uint32_t row_n_kv[TILE_Q];
+    size_t row_start[TILE_Q];
+    size_t row_n_kv[TILE_Q];
     size_t min_start = SIZE_MAX;
     size_t max_start = 0;
     size_t min_n_kv = SIZE_MAX;
@@ -671,8 +753,8 @@ __global__ void __launch_bounds__(256) muse_gqa_flash_kernel(
             const int32_t rope_i = (IS_TREE && rope_positions) ? rope_positions[r] : pos_i;
             const size_t nk = rope_i >= 0 ? size_t(rope_i) + 1 : 0;
             const size_t sp = (window > 0 && nk > window) ? (nk - window) : 0;
-            row_start[qi] = uint32_t(sp);
-            row_n_kv[qi] = uint32_t(nk);
+            row_start[qi] = sp;
+            row_n_kv[qi] = nk;
             if (nk > sp) {
                 if (sp < min_start) min_start = sp;
                 if (sp > max_start) max_start = sp;
@@ -2378,6 +2460,9 @@ __global__ void __launch_bounds__(256) muse_gqa_prefill_wmma_kernel(
     }
 }
 
+// Vectorized warp-per-head split-K GQA reducer: 4 heads per 128-thread block (32 lanes x float4 = 128 dims).
+// Computes per-split expf(ms - m) once across the warp's 32 lanes (64x fewer expf calls) and loads
+// partial_out with coalesced 128-bit float4 bursts while keeping exact split accumulation order.
 __global__ void __launch_bounds__(128) muse_gqa_reduce_kernel(
     const float* __restrict__ partial_out,
     const float* __restrict__ partial_ml,
@@ -2390,69 +2475,121 @@ __global__ void __launch_bounds__(128) muse_gqa_reduce_kernel(
     size_t splits,
     float* __restrict__ out) {
     SD_KERNEL_ACQUIRE;
-    const size_t h = blockIdx.x;
-    const size_t row = blockIdx.y;
     const unsigned tid = threadIdx.x; // 0..127
-    if (row >= rows || h >= heads) return;
+    const unsigned warp = tid >> 5;   // 0..3
+    const unsigned lane = tid & 31u;  // 0..31
+    const unsigned d0 = lane * 4u;    // 0, 4, ..., 124
+    const size_t h = size_t(blockIdx.x) * 4u + warp;
+    const size_t row = blockIdx.y;
 
-    const int32_t pos_i = positions[row];
-    const int32_t rope_i = rope_positions ? rope_positions[row] : pos_i;
-    const size_t nk = rope_i >= 0 ? size_t(rope_i) + 1 : 0;
-    const size_t sp = (window > 0 && nk > window) ? (nk - window) : 0;
-    const size_t out_idx = (row * heads + h) * 128 + tid;
-    if (nk <= sp) {
-        out[out_idx] = 0.0f;
-        return;
-    }
+    __shared__ float smem_w[4][64];
+    __shared__ float smem_l[4];
 
-    const size_t t0 = sp >> 5;
-    const size_t t1 = (nk - 1) >> 5;
-    const size_t num_tiles = t1 - t0 + 1;
-    const size_t mask = splits - 1;
-    const size_t t0_mod = t0 & mask;
-    const size_t base = (row * heads + h) * splits;
-    float acc = 0.0f;
-    float l = 0.0f;
-    if (num_tiles == 1) {
-        l = partial_ml[(base + t0_mod) * 2 + 1];
-        if (l > 0.0f) acc = partial_out[(base + t0_mod) * 128 + tid];
-    } else if (num_tiles < splits) {
-        float m = -INFINITY;
-        for (size_t i = 0; i < num_tiles; ++i) {
-            const size_t s = (t0_mod + i) & mask;
-            m = fmaxf(m, partial_ml[(base + s) * 2 + 0]);
-        }
-        for (size_t i = 0; i < num_tiles; ++i) {
-            const size_t s = (t0_mod + i) & mask;
-            const float ms = partial_ml[(base + s) * 2 + 0];
-            const float ls = partial_ml[(base + s) * 2 + 1];
-            if (ls > 0.0f) {
-                const float w = expf(ms - m);
-                acc = fmaf(partial_out[(base + s) * 128 + tid], w, acc);
-                l += ls * w;
+    const bool valid_h = (row < rows) && (h < heads);
+    bool active_reduce = false;
+    bool partial = false;
+    size_t count = 0;
+    size_t t0_mod = 0;
+    size_t mask = splits - 1;
+    size_t base = 0;
+    size_t out_off = 0;
+
+    if (valid_h) {
+        const int32_t pos_i = positions[row];
+        const int32_t rope_i = rope_positions ? rope_positions[row] : pos_i;
+        const size_t nk = rope_i >= 0 ? size_t(rope_i) + 1 : 0;
+        const size_t sp = (window > 0 && nk > window) ? (nk - window) : 0;
+        out_off = (row * heads + h) * 128 + d0;
+        if (nk <= sp) {
+            *reinterpret_cast<float4*>(out + out_off) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        } else {
+            const size_t t0 = sp >> 5;
+            const size_t t1 = (nk - 1) >> 5;
+            const size_t num_tiles = t1 - t0 + 1;
+            t0_mod = t0 & mask;
+            base = (row * heads + h) * splits;
+            if (num_tiles == 1) {
+                const float l = partial_ml[(base + t0_mod) * 2 + 1];
+                float4 ov = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (l > 0.0f) {
+                    const float4 po = *reinterpret_cast<const float4*>(partial_out + (base + t0_mod) * 128 + d0);
+                    const float inv_l = 1.0f / l;
+                    ov = make_float4(po.x * inv_l, po.y * inv_l, po.z * inv_l, po.w * inv_l);
+                }
+                if (gate) {
+                    const float4 gv = *reinterpret_cast<const float4*>(gate + out_off);
+                    ov.x *= 1.0f / (1.0f + expf(-gv.x));
+                    ov.y *= 1.0f / (1.0f + expf(-gv.y));
+                    ov.z *= 1.0f / (1.0f + expf(-gv.z));
+                    ov.w *= 1.0f / (1.0f + expf(-gv.w));
+                }
+                *reinterpret_cast<float4*>(out + out_off) = ov;
+            } else {
+                active_reduce = true;
+                partial = (num_tiles < splits);
+                count = partial ? num_tiles : splits;
+                float lm = -INFINITY;
+                float ms0 = -INFINITY, ls0 = 0.0f;
+                float ms1 = -INFINITY, ls1 = 0.0f;
+                if (lane < count) {
+                    const size_t s0 = partial ? ((t0_mod + lane) & mask) : lane;
+                    const float2 ml0 = *reinterpret_cast<const float2*>(&partial_ml[(base + s0) * 2]);
+                    ms0 = ml0.x;
+                    ls0 = ml0.y;
+                    lm = fmaxf(lm, ms0);
+                }
+                if (lane + 32u < count) {
+                    const size_t s1 = partial ? ((t0_mod + lane + 32u) & mask) : (lane + 32u);
+                    const float2 ml1 = *reinterpret_cast<const float2*>(&partial_ml[(base + s1) * 2]);
+                    ms1 = ml1.x;
+                    ls1 = ml1.y;
+                    lm = fmaxf(lm, ms1);
+                }
+                #pragma unroll
+                for (unsigned off = 16; off > 0; off >>= 1) {
+                    lm = fmaxf(lm, __shfl_xor(lm, off, 32));
+                }
+                const float w0 = (lane < count && ls0 > 0.0f) ? expf(ms0 - lm) : 0.0f;
+                const float w1 = (lane + 32u < count && ls1 > 0.0f) ? expf(ms1 - lm) : 0.0f;
+                if (lane < count) smem_w[warp][lane] = w0;
+                if (lane + 32u < count) smem_w[warp][lane + 32u] = w1;
+                float l_part = (lane < count ? ls0 * w0 : 0.0f) + (lane + 32u < count ? ls1 * w1 : 0.0f);
+                #pragma unroll
+                for (unsigned off = 16; off > 0; off >>= 1) {
+                    l_part += __shfl_xor(l_part, off, 32);
+                }
+                if (lane == 0u) smem_l[warp] = l_part;
             }
         }
-    } else {
-        float m = -INFINITY;
-        for (size_t s = 0; s < splits; ++s) {
-            m = fmaxf(m, partial_ml[(base + s) * 2 + 0]);
-        }
-        for (size_t s = 0; s < splits; ++s) {
-            const float ms = partial_ml[(base + s) * 2 + 0];
-            const float ls = partial_ml[(base + s) * 2 + 1];
-            if (ls > 0.0f) {
-                const float w = expf(ms - m);
-                acc = fmaf(partial_out[(base + s) * 128 + tid], w, acc);
-                l += ls * w;
+    }
+    __syncthreads();
+
+    if (active_reduce) {
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (size_t i = 0; i < count; ++i) {
+            const float w = smem_w[warp][i];
+            if (w != 0.0f) {
+                const size_t s = partial ? ((t0_mod + i) & mask) : i;
+                const float4 po = *reinterpret_cast<const float4*>(partial_out + (base + s) * 128 + d0);
+                acc.x = fmaf(po.x, w, acc.x);
+                acc.y = fmaf(po.y, w, acc.y);
+                acc.z = fmaf(po.z, w, acc.z);
+                acc.w = fmaf(po.w, w, acc.w);
             }
         }
+        const float l = smem_l[warp];
+        float4 ov = (l > 0.0f)
+            ? make_float4(acc.x / l, acc.y / l, acc.z / l, acc.w / l)
+            : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (gate) {
+            const float4 gv = *reinterpret_cast<const float4*>(gate + out_off);
+            ov.x *= 1.0f / (1.0f + expf(-gv.x));
+            ov.y *= 1.0f / (1.0f + expf(-gv.y));
+            ov.z *= 1.0f / (1.0f + expf(-gv.z));
+            ov.w *= 1.0f / (1.0f + expf(-gv.w));
+        }
+        *reinterpret_cast<float4*>(out + out_off) = ov;
     }
-    float val = (l > 0.0f) ? (acc / l) : 0.0f;
-    if (gate) {
-        const float gv = gate[out_idx];
-        val *= 1.0f / (1.0f + expf(-gv));
-    }
-    out[out_idx] = val;
 }
 
 // -----------------------------------------------------------------------------
@@ -4759,8 +4896,12 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
         if (rows <= 16 && scratch) {
             // Size split cap against 16 rows so rows=1 decode and rows=2..=16 verify always choose
             // the exact same split-K ceiling for bitwise greedy parity across all draft widths.
+            // Cap SWA layers (window <= 2048 -> <= 64 tiles total) so blocks process 2-4 tiles each
+            // instead of 1 tile/block, cutting scratch traffic and reduce work 2-4x across 39/52 layers.
             const uint64_t cap_rows = 16;
+            const size_t swa_cap = (window > 0 && window <= 2048) ? ((kv_heads >= 4) ? size_t(16) : size_t(32)) : size_t(64);
             for (size_t cand : {size_t(64), size_t(32), size_t(16)}) {
+                if (cand > swa_cap) continue;
                 const size_t need = checked_floats({cap_rows, heads, uint64_t(cand), head_dim + 2});
                 if (scratch_bytes >= need) {
                     splits = cand;
@@ -5061,13 +5202,19 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
         } else if (use_gqa_wmma && rows <= 8) {
             launch_flash(std::integral_constant<int, 8>{});
         } else if (use_gqa_wmma) {
+#if defined(__HIPCC__)
+            // RDNA4: 8 waves/CTA (256 threads) avoids the 16-wave VGPR spill cliff and halves smem_p LDS
+            // while remaining 100% bitwise identical to TILE_Q=1.
+            launch_flash(std::integral_constant<int, 8>{});
+#else
             launch_flash(std::integral_constant<int, 16>{});
+#endif
         } else {
             launch_flash(std::integral_constant<int, 6>{});
         }
         check(hipGetLastError());
         if (splits > 1) {
-            const dim3 rgrid(checked_dim(heads), checked_dim(rows));
+            const dim3 rgrid(checked_dim((heads + 3) / 4), checked_dim(rows));
             muse_gqa_reduce_kernel<<<rgrid, 128, 0, d.stream>>>(
                 partial_out, partial_ml, positions, rope_positions, size_t(window), gate, size_t(rows), size_t(heads), splits, out);
             check(hipGetLastError());
@@ -5179,6 +5326,43 @@ int sd_op_muse_post_add_pre_norm_part(void* handle, int channel, const float* su
         }
         muse_post_add_pre_norm_part_kernel<<<checked_dim(rows), 256, 0, d.stream>>>(
             sub_part, link, post_w, post_eps, x, pre_w, pre_eps, out_normed, size_t(rows), size_t(width));
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_muse_dflash_qk_norm_rope_kv(void* handle, float* q, float* k, const float* v,
+                                      const float* q_norm_w, const float* k_norm_w,
+                                      const int32_t* positions, const float* rope_freqs,
+                                      uint64_t rows, uint64_t q_heads, uint64_t kv_heads, uint64_t head_dim,
+                                      float eps, void* k_ring, void* v_ring, uint64_t window) {
+    try {
+        auto& d = device(handle);
+        if (!rows || (!q_heads && !kv_heads)) return 0;
+        if (head_dim != 128) throw std::runtime_error("muse_dflash_qk_norm_rope_kv requires head_dim == 128");
+        if (q_heads > 0) {
+            op_span(d, q, checked_floats({rows, q_heads, head_dim}), "muse_dflash_qk_norm_rope_kv q");
+            op_span(d, q_norm_w, checked_floats({head_dim}), "muse_dflash_qk_norm_rope_kv q_norm_w");
+        }
+        if (kv_heads > 0) {
+            op_span(d, k, checked_floats({rows, kv_heads, head_dim}), "muse_dflash_qk_norm_rope_kv k");
+            op_span(d, k_norm_w, checked_floats({head_dim}), "muse_dflash_qk_norm_rope_kv k_norm_w");
+        }
+        op_span(d, positions, checked_floats({rows}), "muse_dflash_qk_norm_rope_kv positions");
+        op_span(d, rope_freqs, checked_floats({head_dim / 2}), "muse_dflash_qk_norm_rope_kv rope_freqs");
+        if (k_ring || v_ring) {
+            if (!k_ring || !v_ring || !v || !window)
+                throw std::runtime_error("muse_dflash_qk_norm_rope_kv: ring mode requires v, k_ring, v_ring, and window > 0");
+            op_span(d, v, checked_floats({rows, kv_heads, head_dim}), "muse_dflash_qk_norm_rope_kv v");
+            const uint64_t ring_bytes = checked_product({window, kv_heads, head_dim, uint64_t(2)});
+            op_span(d, k_ring, ring_bytes, "muse_dflash_qk_norm_rope_kv k_ring");
+            op_span(d, v_ring, ring_bytes, "muse_dflash_qk_norm_rope_kv v_ring");
+        }
+        const dim3 grid(checked_dim(q_heads + kv_heads), checked_dim(rows));
+        muse_dflash_qk_norm_rope_kv_kernel<<<grid, 128, 0, d.stream>>>(
+            q, k, v, q_norm_w, k_norm_w, positions, rope_freqs,
+            size_t(rows), size_t(q_heads), size_t(kv_heads), eps,
+            static_cast<__half*>(k_ring), static_cast<__half*>(v_ring), size_t(window));
         check(hipGetLastError());
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }

@@ -2121,3 +2121,105 @@ fn muse_gqa_tree_attention_and_kv_compact_match_sequential() {
         );
     }
 }
+
+#[test]
+fn muse_dflash_qk_norm_rope_kv_matches_separate_ops() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    let rows = 16usize;
+    let q_heads = 16usize;
+    let kv_heads = 4usize;
+    let dim = 128usize;
+    let window = 64usize;
+    let eps = 1e-5f32;
+
+    let q_init = det_vec(7101, rows * q_heads * dim, 1.0);
+    let k_init = det_vec(7102, rows * kv_heads * dim, 1.0);
+    let v_init = det_vec(7103, rows * kv_heads * dim, 1.0);
+    let qw = det_vec(7104, dim, 1.0);
+    let kw = det_vec(7105, dim, 1.0);
+    let freqs: Vec<f32> = (0..dim / 2).map(|i| 1.0f32 / 10000.0f32.powf((2 * i) as f32 / dim as f32)).collect();
+    let positions: Vec<i32> = (0..rows).map(|r| 89_995 + r as i32).collect();
+
+    let d_qw = upload_f32(&mut gpu, &qw);
+    let d_kw = upload_f32(&mut gpu, &kw);
+    let d_freqs = upload_f32(&mut gpu, &freqs);
+    let d_pos = upload_i32(&mut gpu, &positions);
+
+    // 1. Draft mode: fused Q+K RMSNorm + split-half RoPE vs separate rms_norm + rope_halves.
+    let d_q_ref = upload_f32(&mut gpu, &q_init);
+    let d_k_ref = upload_f32(&mut gpu, &k_init);
+    gpu.rms_norm(d_q_ref.base(), &d_qw, (rows * q_heads) as u64, dim as u64, eps, d_q_ref.base()).unwrap();
+    gpu.rms_norm(d_k_ref.base(), &d_kw, (rows * kv_heads) as u64, dim as u64, eps, d_k_ref.base()).unwrap();
+    gpu.rope_halves(d_q_ref.base(), rows as u64, q_heads as u64, dim as u64, dim as u64, &d_pos, &d_freqs).unwrap();
+    gpu.rope_halves(d_k_ref.base(), rows as u64, kv_heads as u64, dim as u64, dim as u64, &d_pos, &d_freqs).unwrap();
+    let ref_q = read_f32(&mut gpu, &d_q_ref, q_init.len());
+    let ref_k = read_f32(&mut gpu, &d_k_ref, k_init.len());
+
+    let d_q_got = upload_f32(&mut gpu, &q_init);
+    let d_k_got = upload_f32(&mut gpu, &k_init);
+    gpu.muse_dflash_qk_norm_rope_kv(
+        Some((d_q_got.base(), &d_qw, q_heads as u64)),
+        d_k_got.base(),
+        &d_kw,
+        d_pos.base(),
+        &d_freqs,
+        rows as u64,
+        kv_heads as u64,
+        dim as u64,
+        eps,
+        None,
+    ).unwrap();
+    let got_q = read_f32(&mut gpu, &d_q_got, q_init.len());
+    let got_k = read_f32(&mut gpu, &d_k_got, k_init.len());
+    assert!(max_abs_diff(&got_q, &ref_q) < 1e-5, "draft Q max diff {}", max_abs_diff(&got_q, &ref_q));
+    assert!(max_abs_diff(&got_k, &ref_k) < 1e-5, "draft K max diff {}", max_abs_diff(&got_k, &ref_k));
+
+    // 2. Ingest mode: fused K RMSNorm + split-half RoPE + FP16 ring KV append vs separate ops.
+    let ring_bytes = (window * kv_heads * dim * 2) as u64;
+    let d_kr_ref = gpu.buffer(ring_bytes).unwrap();
+    let d_vr_ref = gpu.buffer(ring_bytes).unwrap();
+    let d_kr_got = gpu.buffer(ring_bytes).unwrap();
+    let d_vr_got = gpu.buffer(ring_bytes).unwrap();
+    gpu.zero(&d_kr_ref).unwrap();
+    gpu.zero(&d_vr_ref).unwrap();
+    gpu.zero(&d_kr_got).unwrap();
+    gpu.zero(&d_vr_got).unwrap();
+
+    let d_v = upload_f32(&mut gpu, &v_init);
+    gpu.muse_kv_append(
+        d_k_ref.base(), d_v.base(), d_pos.base(), rows as u64, kv_heads as u64, dim as u64,
+        d_kr_ref.base(), d_vr_ref.base(), window as u64, true,
+    ).unwrap();
+
+    let d_k_ing = upload_f32(&mut gpu, &k_init);
+    gpu.muse_dflash_qk_norm_rope_kv(
+        None,
+        d_k_ing.base(),
+        &d_kw,
+        d_pos.base(),
+        &d_freqs,
+        rows as u64,
+        kv_heads as u64,
+        dim as u64,
+        eps,
+        Some((d_v.base() as *const std::ffi::c_void, d_kr_got.base(), d_vr_got.base(), window as u64)),
+    ).unwrap();
+
+    let mut kr_ref_u16 = vec![0u16; window * kv_heads * dim];
+    let mut vr_ref_u16 = vec![0u16; window * kv_heads * dim];
+    let mut kr_got_u16 = vec![0u16; window * kv_heads * dim];
+    let mut vr_got_u16 = vec![0u16; window * kv_heads * dim];
+    gpu.read_buffer(&d_kr_ref, 0, &mut kr_ref_u16).unwrap();
+    gpu.read_buffer(&d_vr_ref, 0, &mut vr_ref_u16).unwrap();
+    gpu.read_buffer(&d_kr_got, 0, &mut kr_got_u16).unwrap();
+    gpu.read_buffer(&d_vr_got, 0, &mut vr_got_u16).unwrap();
+    assert_eq!(vr_got_u16, vr_ref_u16, "ingest V ring must match bitwise");
+    let k_diffs = kr_got_u16.iter().zip(&kr_ref_u16).filter(|(a, b)| a != b).count();
+    let k_max_ulp = kr_got_u16
+        .iter()
+        .zip(&kr_ref_u16)
+        .map(|(&a, &b)| (a as i32 - b as i32).abs())
+        .max()
+        .unwrap_or(0);
+    assert!(k_max_ulp <= 1, "ingest K ring FP16 max ULP {k_max_ulp} (diffs {k_diffs})");
+}

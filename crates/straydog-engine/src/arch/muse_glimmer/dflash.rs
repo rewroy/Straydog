@@ -131,6 +131,10 @@ fn promote_dense_f16(gpu: &mut Backend, m: Dense) -> Result<Dense> {
     Ok(Dense { buffer: f16_buf, kind: 1, rows: m.rows, cols: m.cols })
 }
 
+fn is_q8_wide_dense(m: &Dense) -> bool {
+    matches!(m.kind, 8 | 12 | 13 | 14 | 23) && m.cols % 256 == 0
+}
+
 fn validate_dflash_file(path: &Path, expected_width: Option<usize>) -> bool {
     let Ok(mut f) = File::open(path) else { return false };
     let Ok(header) = straydog_gguf::inspect(&mut f) else { return false };
@@ -580,11 +584,15 @@ impl DFlashDrafter {
         const FC_CHUNK: usize = 256;
 
         for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
+            let fc_q8 = is_q8_wide_dense(&df.fc);
             for off in (0..keep).step_by(FC_CHUNK) {
                 let c = (keep - off).min(FC_CHUNK);
                 let tap_ptr = df.tap.at((skip + off) * feat_dim as usize) as P;
                 let ctx_ptr = df.ctx.at(off * self.hp.width);
-                if half && (4..=16).contains(&c) {
+                if c <= 16 && fc_q8 {
+                    let fc_item = [as_linear(&df.fc, tap_ptr, ctx_ptr)];
+                    shard.gpu.linears(&fc_item, c as u64, feat_dim, w, &shard.work.scratch)?;
+                } else if half && (4..=16).contains(&c) {
                     let fc_item = [as_linear(&df.fc, tap_ptr, ctx_ptr)];
                     shard.gpu.muse_wmma_linears(&fc_item, c as u64, feat_dim, w, &shard.work.scratch)?;
                 } else {
@@ -609,25 +617,31 @@ impl DFlashDrafter {
                     as_linear(&ly.attn_k, df.ctx.base(), df.ctx_k.base()),
                     as_linear(&ly.attn_v, df.ctx.base(), df.ctx_v.base()),
                 ];
-                if half && (4..=16).contains(&keep) {
+                let kv_q8 = is_q8_wide_dense(&ly.attn_k) && is_q8_wide_dense(&ly.attn_v);
+                if keep <= 16 && kv_q8 {
+                    shard.gpu.linears(&kv_items, keep as u64, w, kv_stride, &shard.work.scratch)?;
+                } else if half && (4..=16).contains(&keep) {
                     shard.gpu.muse_wmma_linears(&kv_items, keep as u64, w, kv_stride, &shard.work.scratch)?;
                 } else {
                     shard.gpu.linears(&kv_items, keep as u64, w, kv_stride, &shard.work.scratch)?;
                 }
-                shard.gpu.rms_norm(df.ctx_k.base(), &ly.attn_k_norm, (keep * df.kv_share) as u64, head_dim, self.hp.rms_eps, df.ctx_k.base())?;
-                // DFlash backbone uses split-half RoPE (first half paired with second half).
-                shard.gpu.rope_halves(df.ctx_k.base(), keep as u64, df.kv_share as u64, head_dim, head_dim, &df.ingest_pos, &df.rope_freqs)?;
-                shard.gpu.muse_kv_append(
+                // Fused K RMSNorm + split-half RoPE + FP16 ring KV append (3 -> 1 launch/layer).
+                shard.gpu.muse_dflash_qk_norm_rope_kv(
+                    None,
                     df.ctx_k.base(),
-                    df.ctx_v.base(),
+                    &ly.attn_k_norm,
                     df.ingest_pos.base(),
+                    &df.rope_freqs,
                     keep as u64,
                     df.kv_share as u64,
                     head_dim,
-                    ly.k_ring.base(),
-                    ly.v_ring.base(),
-                    self.hp.sliding_window as u64,
-                    true,
+                    self.hp.rms_eps,
+                    Some((
+                        df.ctx_v.base() as P,
+                        ly.k_ring.base(),
+                        ly.v_ring.base(),
+                        self.hp.sliding_window as u64,
+                    )),
                 )?;
             }
         }
@@ -1055,15 +1069,29 @@ impl DFlashDrafter {
                     as_linear(&ly.attn_k, df.conv_in.base(), df.k.base()),
                     as_linear(&ly.attn_v, df.conv_in.base(), df.v.base()),
                 ];
-                if half && block_size <= 16 {
+                let qkv_q8 = is_q8_wide_dense(&ly.attn_q)
+                    && is_q8_wide_dense(&ly.attn_k)
+                    && is_q8_wide_dense(&ly.attn_v);
+                if block_size <= 16 && qkv_q8 {
+                    shard.gpu.linears(&qkv_items, block_size as u64, w, 0, &shard.work.scratch)?;
+                } else if half && block_size <= 16 {
                     shard.gpu.muse_wmma_linears(&qkv_items, block_size as u64, w, 0, &shard.work.scratch)?;
                 } else {
                     shard.gpu.linears(&qkv_items, block_size as u64, w, 0, &shard.work.scratch)?;
                 }
-                shard.gpu.rms_norm(df.q.base(), &ly.attn_q_norm, (block_size * df.q_share) as u64, head_dim, self.hp.rms_eps, df.q.base())?;
-                shard.gpu.rms_norm(df.k.base(), &ly.attn_k_norm, (block_size * df.kv_share) as u64, head_dim, self.hp.rms_eps, df.k.base())?;
-                shard.gpu.rope_halves(df.q.base(), block_size as u64, df.q_share as u64, head_dim, head_dim, &df.draft_pos, &df.rope_freqs)?;
-                shard.gpu.rope_halves(df.k.base(), block_size as u64, df.kv_share as u64, head_dim, head_dim, &df.draft_pos, &df.rope_freqs)?;
+                // Fused Q+K RMSNorm + split-half RoPE (4 -> 1 launch/layer).
+                shard.gpu.muse_dflash_qk_norm_rope_kv(
+                    Some((df.q.base(), &ly.attn_q_norm, df.q_share as u64)),
+                    df.k.base(),
+                    &ly.attn_k_norm,
+                    df.draft_pos.base(),
+                    &df.rope_freqs,
+                    block_size as u64,
+                    df.kv_share as u64,
+                    head_dim,
+                    self.hp.rms_eps,
+                    None,
+                )?;
                 shard.gpu.muse_dflash_attn(
                     df.q.base(),
                     df.k.base(),
@@ -1080,8 +1108,9 @@ impl DFlashDrafter {
                     self.hp.causal,
                     df.attn_out.base(),
                 )?;
-                if use_part && half && block_size <= 16 {
-                    shard.gpu.muse_wmma_linear_send(
+                let out_q8 = is_q8_wide_dense(&ly.attn_output);
+                if use_part && (block_size <= 8 || (block_size <= 16 && out_q8)) {
+                    shard.gpu.linear_send(
                         0,
                         &ly.attn_output.buffer,
                         ly.attn_output.kind,
@@ -1091,8 +1120,8 @@ impl DFlashDrafter {
                         block_size as u64,
                         df.sub_part.base(),
                     )?;
-                } else if use_part && block_size <= 8 {
-                    shard.gpu.linear_send(
+                } else if use_part && half && block_size <= 16 {
+                    shard.gpu.muse_wmma_linear_send(
                         0,
                         &ly.attn_output.buffer,
                         ly.attn_output.kind,
@@ -1104,7 +1133,10 @@ impl DFlashDrafter {
                     )?;
                 } else {
                     let dst = if multi { df.sub_part.base() } else { df.sub_out.base() };
-                    if half && block_size <= 16 {
+                    if block_size <= 16 && out_q8 {
+                        let out_item = [as_linear(&ly.attn_output, df.attn_out.base(), dst)];
+                        shard.gpu.linears(&out_item, block_size as u64, ly.attn_output.cols, w, &shard.work.scratch)?;
+                    } else if half && block_size <= 16 {
                         let out_item = [as_linear(&ly.attn_output, df.attn_out.base(), dst)];
                         shard.gpu.muse_wmma_linears(&out_item, block_size as u64, ly.attn_output.cols, w, &shard.work.scratch)?;
                     } else {
@@ -1183,14 +1215,18 @@ impl DFlashDrafter {
                     as_linear(&ly.ffn_gate, df.conv_in.base(), df.ffn_gate.base()),
                     as_linear(&ly.ffn_up, df.conv_in.base(), df.ffn_up.base()),
                 ];
-                if half && block_size <= 16 {
+                let ffn_q8 = is_q8_wide_dense(&ly.ffn_gate) && is_q8_wide_dense(&ly.ffn_up);
+                if block_size <= 16 && ffn_q8 {
+                    shard.gpu.linears(&ffn_items, block_size as u64, w, 0, &shard.work.scratch)?;
+                } else if half && block_size <= 16 {
                     shard.gpu.muse_wmma_linears(&ffn_items, block_size as u64, w, 0, &shard.work.scratch)?;
                 } else {
                     shard.gpu.linears(&ffn_items, block_size as u64, w, 0, &shard.work.scratch)?;
                 }
                 shard.gpu.swiglu(df.ffn_gate.base(), df.ffn_up.base(), block_size as u64, df.ffn_share as u64, 0.0, None, df.ffn_hidden.base())?;
-                if use_part && half && block_size <= 16 {
-                    shard.gpu.muse_wmma_linear_send(
+                let down_q8 = is_q8_wide_dense(&ly.ffn_down);
+                if use_part && (block_size <= 8 || (block_size <= 16 && down_q8)) {
+                    shard.gpu.linear_send(
                         0,
                         &ly.ffn_down.buffer,
                         ly.ffn_down.kind,
@@ -1200,8 +1236,8 @@ impl DFlashDrafter {
                         block_size as u64,
                         df.sub_part.base(),
                     )?;
-                } else if use_part && block_size <= 8 {
-                    shard.gpu.linear_send(
+                } else if use_part && half && block_size <= 16 {
+                    shard.gpu.muse_wmma_linear_send(
                         0,
                         &ly.ffn_down.buffer,
                         ly.ffn_down.kind,
@@ -1213,7 +1249,10 @@ impl DFlashDrafter {
                     )?;
                 } else {
                     let dst = if multi { df.sub_part.base() } else { df.sub_out.base() };
-                    if half && block_size <= 16 {
+                    if block_size <= 16 && down_q8 {
+                        let down_item = [as_linear(&ly.ffn_down, df.ffn_hidden.base(), dst)];
+                        shard.gpu.linears(&down_item, block_size as u64, ly.ffn_down.cols, w, &shard.work.scratch)?;
+                    } else if half && block_size <= 16 {
                         let down_item = [as_linear(&ly.ffn_down, df.ffn_hidden.base(), dst)];
                         shard.gpu.muse_wmma_linears(&down_item, block_size as u64, ly.ffn_down.cols, w, &shard.work.scratch)?;
                     } else {
@@ -1273,7 +1312,11 @@ impl DFlashDrafter {
         for (idx, (shard, df)) in shards.iter_mut().zip(&mut self.shards).enumerate() {
             let h_tail = df.h.at(self.hp.width);
             shard.gpu.rms_norm(h_tail, &df.output_norm, gamma as u64, w, self.hp.rms_eps, shard.work.head_in.base())?;
-            if half && (4..=16).contains(&gamma) {
+            let lm_q8 = is_q8_wide_dense(&shard.output);
+            if gamma <= 16 && lm_q8 {
+                let lm_item = [as_linear(&shard.output, shard.work.head_in.base(), shard.work.logits.base())];
+                shard.gpu.linears(&lm_item, gamma as u64, w, shard.output.rows, &shard.work.scratch)?;
+            } else if half && (4..=16).contains(&gamma) {
                 let lm_item = [as_linear(&shard.output, shard.work.head_in.base(), shard.work.logits.base())];
                 shard.gpu.muse_wmma_linears(&lm_item, gamma as u64, w, shard.output.rows, &shard.work.scratch)?;
             } else {
@@ -1300,7 +1343,11 @@ impl DFlashDrafter {
                 df.out_pack.at(vals_words),
             )?;
             if idx == 0 {
-                if half && gamma <= 16 {
+                let sel_q8 = is_q8_wide_dense(&df.selector_hidden);
+                if gamma <= 16 && sel_q8 {
+                    let sel_item = [as_linear(&df.selector_hidden, shard.work.head_in.base(), df.out_pack.at(vals_words * 2))];
+                    shard.gpu.linears(&sel_item, gamma as u64, w, df.selector_hidden.rows, &shard.work.scratch)?;
+                } else if half && gamma <= 16 {
                     let sel_item = [as_linear(&df.selector_hidden, shard.work.head_in.base(), df.out_pack.at(vals_words * 2))];
                     shard.gpu.muse_wmma_linears(&sel_item, gamma as u64, w, df.selector_hidden.rows, &shard.work.scratch)?;
                 } else {
