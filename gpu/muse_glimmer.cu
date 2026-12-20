@@ -4586,35 +4586,56 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_vec1_kernel(
     const size_t n_row = size_t(local_blk) * ROWS_PER_BLOCK + size_t(wave) * 16 + size_t(lane & 15);
     const size_t safe_row = (n_row < it.rows) ? n_row : (it.rows - 1);
     const uint8_t* w_row = it.data + safe_row * it.row_bytes;
-    const size_t half_off = size_t(half) * (Unit::span / 2);
+    constexpr int SPAN = Unit::span;
+    constexpr int PER = SPAN / 32; // activation values each lane stages per unit: 8 (K-quants, IQ4_XS), 2 (F16, Q8_0)
+    // Each wave stages its unit's activations in its own LDS slice with coalesced loads (all 32 lanes), double-buffered, so the
+    // two lanes that feed row 0 read them from LDS instead of issuing 2 x N_P scattered global loads. The FP16 values and the WMMA
+    // sequence are the ones the per-p loads produced: only where the activations come from changes.
+    __shared__ __attribute__((aligned(16))) _Float16 xs[WAVES][2][SPAN];
+    float xv[PER];
+    auto load_x = [&](size_t unit) {
+        const float* src = input + unit * SPAN + size_t(lane) * PER;
+        if constexpr (PER == 8) {
+            const float4 a = *reinterpret_cast<const float4*>(src);
+            const float4 b = *reinterpret_cast<const float4*>(src + 4);
+            xv[0] = a.x; xv[1] = a.y; xv[2] = a.z; xv[3] = a.w; xv[4] = b.x; xv[5] = b.y; xv[6] = b.z; xv[7] = b.w;
+        } else {
+            const float2 a = *reinterpret_cast<const float2*>(src);
+            xv[0] = a.x; xv[1] = a.y;
+        }
+    };
+    auto store_x = [&](int buf) {
+        uint32_t* dst = reinterpret_cast<uint32_t*>(&xs[wave][buf][lane * PER]);
+        #pragma unroll
+        for (int i = 0; i < PER / 2; ++i) dst[i] = dw_pack(xv[2 * i], xv[2 * i + 1]);
+    };
 
-    const int total_units = int(cols / Unit::span);
+    const int total_units = int(cols / SPAN);
     Unit next_u, cur_u;
     next_u.load(w_row, 0, half);
+    load_x(0);
+    store_x(0);
+    __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "wavefront");
 
     moe_float8 sum = {};
     for (int u = 0; u < total_units; ++u) {
         cur_u = next_u;
-        if (u + 1 < total_units) next_u.load(w_row, size_t(u + 1), half);
-        const size_t base_col = size_t(u) * Unit::span + half_off;
+        const int buf = u & 1;
+        if (u + 1 < total_units) {
+            next_u.load(w_row, size_t(u + 1), half);
+            load_x(size_t(u + 1));
+        }
+        const _Float16* xrow = &xs[wave][buf][half * (SPAN / 2)];
         #pragma unroll
         for (int p = 0; p < N_P; ++p) {
-            float4 f0 = {}, f1 = {};
-            if (active_x) {
-                const size_t col = base_col + size_t(p) * 8;
-                f0 = *reinterpret_cast<const float4*>(input + col);
-                f1 = *reinterpret_cast<const float4*>(input + col + 4);
-            }
             uint32_t w4[4];
             cur_u.decode(p, w4);
             const moe_half8 b = __builtin_bit_cast(moe_half8, moe_word4{w4[0], w4[1], w4[2], w4[3]});
-            const moe_half8 x = active_x
-                ? __builtin_bit_cast(moe_half8, moe_word4{
-                      dw_pack(f0.x, f0.y), dw_pack(f0.z, f0.w),
-                      dw_pack(f1.x, f1.y), dw_pack(f1.z, f1.w)})
-                : moe_half8{};
+            const moe_half8 x = active_x ? *reinterpret_cast<const moe_half8*>(xrow + p * 8) : moe_half8{};
             sum = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(x, b, sum);
         }
+        if (u + 1 < total_units) store_x(buf ^ 1);
+        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "wavefront");
     }
 
     float* peer_slot = LINKED ? link_tail_slot(tail) : nullptr;

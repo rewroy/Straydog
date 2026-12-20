@@ -2296,3 +2296,82 @@ fn muse_dflash_qk_norm_rope_kv_matches_separate_ops() {
         .unwrap_or(0);
     assert!(k_max_ulp <= 1, "ingest K ring FP16 max ULP {k_max_ulp} (diffs {k_diffs})");
 }
+
+/// The single-row kernel (steps == 1) gives the multi-row kernel's row 0 bit for bit, for every format and for the narrow, medium and
+/// wide launches (1, 2 and 4 waves a block): the no-draft pass and a drafted pass must emit the same tokens.
+#[test]
+fn muse_dense_q_wmma_single_row_matches_multi_row_bitwise() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    let cols = 512usize;
+    let scratch = gpu.buffer(16 << 20).unwrap();
+    let make_weights = |kind: u32, nrows: usize| -> Vec<u8> {
+        let rb = crate::formats::matrix_bytes(kind, 1, cols).unwrap();
+        let mut bytes = vec![0u8; nrows * rb];
+        let mut state: u64 = 0x2545f4914f6cdd1d ^ u64::from(kind) * 0x9e3779b97f4a7c15;
+        for b in bytes.iter_mut() {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (state >> 33) as u8;
+        }
+        let scale_f16: [u16; 4] = [0x2400, 0x2600, 0x2800, 0x2a00];
+        for r in 0..nrows {
+            let row = &mut bytes[r * rb..(r + 1) * rb];
+            match kind {
+                1 => {
+                    for c in 0..cols {
+                        let v = (((r * 17 + c * 13) % 251) as f32 - 125.0) * 0.005;
+                        let bits = crate::formats::f32_to_f16(v).to_le_bytes();
+                        row[2 * c] = bits[0];
+                        row[2 * c + 1] = bits[1];
+                    }
+                }
+                8 => {
+                    for blk in 0..(cols / 32) {
+                        let d = scale_f16[(r + blk) & 3].to_le_bytes();
+                        row[blk * 34] = d[0];
+                        row[blk * 34 + 1] = d[1];
+                    }
+                }
+                12 | 13 => {
+                    let stride = if kind == 12 { 144 } else { 176 };
+                    for blk in 0..(cols / 256) {
+                        let d = scale_f16[(r + blk) & 3].to_le_bytes();
+                        let dm = scale_f16[(r + blk + 1) & 3].to_le_bytes();
+                        row[blk * stride..blk * stride + 4].copy_from_slice(&[d[0], d[1], dm[0], dm[1]]);
+                    }
+                }
+                14 => {
+                    for blk in 0..(cols / 256) {
+                        let d = scale_f16[(r + blk) & 3].to_le_bytes();
+                        row[blk * 210 + 208..blk * 210 + 210].copy_from_slice(&d);
+                    }
+                }
+                23 => {
+                    for blk in 0..(cols / 256) {
+                        let d = scale_f16[(r + blk) & 3].to_le_bytes();
+                        row[blk * 136..blk * 136 + 2].copy_from_slice(&d);
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        bytes
+    };
+    for &kind in &[1u32, 8, 12, 13, 14, 23] {
+        for &rows in &[96usize, 2048, 12352] {
+            let d_w = gpu.upload_bytes(&make_weights(kind, rows)).unwrap();
+            let steps = 6usize;
+            let x = det_vec(4242 + u64::from(kind) * 7 + rows as u64, steps * cols, 0.5);
+            let d_x = upload_f32(&mut gpu, &x);
+            let d_x1 = upload_f32(&mut gpu, &x[..cols]);
+            let d_multi = gpu.buffer((steps * rows * 4) as u64).unwrap();
+            let d_one = gpu.buffer((rows * 4) as u64).unwrap();
+            let linear = |input, output| crate::ops::Linear { weights: d_w, kind, rows: rows as u64, cols: cols as u64, first_row: 0, input, output };
+            gpu.muse_wmma_linears(&[linear(d_x.base(), d_multi.base())], steps as u64, cols as u64, rows as u64, &scratch).unwrap();
+            gpu.muse_wmma_linears(&[linear(d_x1.base(), d_one.base())], 1, cols as u64, rows as u64, &scratch).unwrap();
+            let multi = read_f32(&mut gpu, &d_multi, steps * rows);
+            let one = read_f32(&mut gpu, &d_one, rows);
+            let mismatches = (0..rows).filter(|&r| one[r].to_bits() != multi[r].to_bits()).count();
+            assert_eq!(mismatches, 0, "kind={kind} rows={rows}: {mismatches} of {rows} single-row outputs differ from the 6-row row 0");
+        }
+    }
+}
