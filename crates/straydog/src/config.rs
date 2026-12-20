@@ -128,7 +128,7 @@ pub struct Options {
     #[arg(long = "lora", value_name = "FILE", action = clap::ArgAction::Append)]
     pub lora: Option<Vec<PathBuf>>,
     /// Muse-Glimmer: a LoRA adapter as --lora, at a strength of its own (repeat for more than one)
-    #[arg(long = "lora-scaled", value_names = ["FILE", "SCALE"], num_args = 2, action = clap::ArgAction::Append)]
+    #[arg(long = "lora-scaled", value_names = ["FILE", "SCALE"], num_args = 2, allow_hyphen_values = true, action = clap::ArgAction::Append)]
     pub lora_scaled: Option<Vec<String>>,
     /// Speculative drafts per pass, 0 turns speculation off (DeepSeek-V4.1's and Inkling-2-Mini's DSpark drafter too) [default: 7 with DFlash2, 5 with Muse-Glimmer DFlash2, 3 with MTP]
     #[arg(long, env = "STRAYDOG_DRAFT_MAX", value_name = "N", value_parser = clap::value_parser!(u8).range(0..=15))]
@@ -848,7 +848,13 @@ pub fn describe(settings: &Settings, sources: &Sources) -> Vec<String> {
             let derived = ["model_name", "provider", "quant", "draft_max", "batch_size", "state_ram", "alias", "api_key"].contains(&name);
             let named = |wanted: &str| sources.iter().find(|(key, _)| *key == wanted);
             // (`--no-prefix-cache` is the option that sets prefix_cache, and it wins over the file)
-            let found = if name == "prefix_cache" { named("no_prefix_cache").or_else(|| named(name)) } else { named(name) };
+            let found = if name == "prefix_cache" {
+                named("no_prefix_cache").or_else(|| named(name))
+            } else if name == "lora" {
+                named("lora").or_else(|| named("lora_scaled"))
+            } else {
+                named(name)
+            };
             let source = found.map_or(if derived { "derived" } else { "default" }, |(_, source)| source.as_str());
             format!("{name:<16} {value}  [{source}]")
         })
@@ -1446,5 +1452,15 @@ stop_on_stdin = true
         assert_eq!(int_file.expert_keep.as_deref(), Some("320"));
         let str_file: Options = toml::from_str("expert_keep = \"all\"\n").unwrap();
         assert_eq!(str_file.expert_keep.as_deref(), Some("all"));
+    }
+
+    #[test]
+    fn lora_scaled_accepts_negative_strength_and_reports_source() {
+        let matches = command()
+            .try_get_matches_from(["-m", "model", "--lora-scaled", "adapter.gguf", "-0.5"])
+            .unwrap();
+        let (options, sources) = load(&matches, None).unwrap();
+        assert_eq!(options.lora_scaled.as_deref(), Some(&["adapter.gguf".to_string(), "-0.5".to_string()][..]));
+        assert!(sources.iter().any(|(key, src)| *key == "lora_scaled" && src == "option --lora-scaled"));
     }
 }

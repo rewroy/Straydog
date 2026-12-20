@@ -1316,10 +1316,26 @@ int sd_op_muse_vision_pixel_shuffle(void* handle, const float* x, const int32_t*
                                     uint64_t n_out, uint64_t width, float* out);
 int sd_op_muse_kv_transfer_batch(void* handle, const void* const* dev_ptrs, void* const* host_ptrs,
                                  const uint64_t* bytes, uint64_t count, int to_host, int sync);
-/* out[t, :] += scale * B (A x[t, :]) for rows t: a LoRA adapter's low-rank term (A: rank x cols F32, this device's column slice;
-   B: width x rank F32); x is F32, or FP16 where x_half. */
+/* LoRA adapter ops for Muse-Glimmer: A is [rank, cols] F32 (this device's input column slice), B is [rank, width] F32
+   transposed with each adapter's scale pre-multiplied (multiple adapters concatenated along rank). */
+int sd_op_muse_lora_proj_a(void* handle, const void* x, int x_half, uint64_t rows, uint64_t cols,
+                           const float* a, uint64_t rank, float* t_out);
+int sd_op_muse_swiglu_lora_a(void* handle, const float* gate, const float* up, uint64_t rows, uint64_t cols,
+                             const float* a, uint64_t rank, float* hidden_out, float* t_out);
 int sd_op_muse_lora_add(void* handle, const void* x, int x_half, uint64_t rows, uint64_t cols,
-                        const float* a, const float* b, uint64_t rank, float scale, uint64_t width, float* out);
+                        const float* a, const float* b, uint64_t rank, uint64_t width, float* out,
+                        float* t_scratch);
+int sd_op_muse_lora_add_send(void* handle, int channel, const void* x, int x_half, uint64_t rows, uint64_t cols,
+                             const float* a, const float* b, uint64_t rank, uint64_t width, float* out,
+                             float* t_scratch);
+int sd_op_muse_wmma_linear_lora(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols,
+                                const float* input, uint64_t steps, float* output,
+                                const float* lora_b, const float* lora_t, uint64_t lora_rank,
+                                void* scratch, uint64_t scratch_bytes);
+int sd_op_muse_wmma_linear_send_lora(void* handle, int channel, const void* weights, int kind, uint64_t rows,
+                                     uint64_t cols, const float* input, uint64_t steps, float* output,
+                                     const float* lora_b, const float* lora_t, uint64_t lora_rank,
+                                     void* scratch, uint64_t scratch_bytes);
 int sd_op_muse_swiglu_half(void* handle, const float* gate, const float* up,
                            uint64_t rows, uint64_t width, void* out_half);
 int sd_op_muse_sum_half_start(void* const* handles, const float* const* parts,

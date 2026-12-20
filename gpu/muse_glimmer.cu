@@ -4427,6 +4427,15 @@ template <> struct DenseUnit<23> { // IQ4_XS
 // WAVES == 2 (64 threads = 32 rows/block) for medium matrices (1025..12287 rows),
 // WAVES == 4 (128 threads = 64 rows/block, A_ITERS = 1, 2x less L2 input traffic) for wide matrices (>= 12288 rows).
 // Double-buffered 16 x 72 FP16 LDS (4.6 KiB) keeps full CU occupancy; weights stay compact in VRAM.
+// Optional LoRA epilogue fused into WMMA output write/send:
+// b is [rank, width] transposed and pre-scaled; t is [steps, rank] computed by muse_lora_proj_a / muse_swiglu_lora_a.
+struct LoraEpilogue {
+    const float* b;
+    const float* t;
+    uint32_t rank;
+    uint32_t width;
+};
+
 template <int kind, bool LINKED, int WAVES>
 __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_kernel(
     DenseWmmaList list,
@@ -4434,7 +4443,8 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_kernel(
     const float* __restrict__ input,
     size_t input_stride,
     size_t steps,
-    LinkTail tail) {
+    LinkTail tail,
+    LoraEpilogue lora) {
     SD_KERNEL_ACQUIRE;
 #if defined(__gfx1200__) || defined(__gfx1201__)
     using Unit = DenseUnit<kind>;
@@ -4535,11 +4545,22 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_kernel(
 
     float* peer_slot = LINKED ? link_tail_slot(tail) : nullptr;
     if (n_row < it.rows) {
+        const float b0 = (lora.b && lora.rank == 1u) ? lora.b[n_row] : 0.0f;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const size_t m_idx = size_t(half) * 8 + size_t(i);
             if (m_idx < steps) {
-                const float val = sum[i];
+                float val = sum[i];
+                if (lora.b) {
+                    if (lora.rank == 1u) {
+                        val = fmaf(b0, lora.t[m_idx], val);
+                    } else {
+                        const float* tm = lora.t + m_idx * lora.rank;
+                        for (uint32_t k = 0; k < lora.rank; ++k) {
+                            val = fmaf(lora.b[size_t(k) * lora.width + n_row], tm[k], val);
+                        }
+                    }
+                }
                 const size_t out_idx = m_idx * it.output_stride + n_row;
                 it.output[out_idx] = val;
                 if constexpr (LINKED) link_send(peer_slot + out_idx, val);
@@ -4548,7 +4569,7 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_kernel(
     }
     if constexpr (LINKED) link_tail(tail);
 #else
-    (void)list; (void)cols; (void)input; (void)input_stride; (void)steps; (void)tail;
+    (void)list; (void)cols; (void)input; (void)input_stride; (void)steps; (void)tail; (void)lora;
 #endif
 }
 
@@ -4560,7 +4581,8 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_vec1_kernel(
     DenseWmmaList list,
     size_t cols,
     const float* __restrict__ input,
-    LinkTail tail) {
+    LinkTail tail,
+    LoraEpilogue lora) {
     SD_KERNEL_ACQUIRE;
 #if defined(__gfx1200__) || defined(__gfx1201__)
     using Unit = DenseUnit<kind>;
@@ -4640,13 +4662,22 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_vec1_kernel(
 
     float* peer_slot = LINKED ? link_tail_slot(tail) : nullptr;
     if (n_row < it.rows && half == 0u) {
-        const float val = sum[0];
+        float val = sum[0];
+        if (lora.b) {
+            if (lora.rank == 1u) {
+                val = fmaf(lora.b[n_row], lora.t[0], val);
+            } else {
+                for (uint32_t k = 0; k < lora.rank; ++k) {
+                    val = fmaf(lora.b[size_t(k) * lora.width + n_row], lora.t[k], val);
+                }
+            }
+        }
         it.output[n_row] = val;
         if constexpr (LINKED) link_send(peer_slot + n_row, val);
     }
     if constexpr (LINKED) link_tail(tail);
 #else
-    (void)list; (void)cols; (void)input; (void)tail;
+    (void)list; (void)cols; (void)input; (void)tail; (void)lora;
 #endif
 }
 #else
@@ -4741,7 +4772,8 @@ __global__ void __launch_bounds__(128) dense_q_wmma_cuda_kernel(
     const float* __restrict__ input,
     size_t input_stride,
     size_t steps,
-    LinkTail tail) {
+    LinkTail tail,
+    LoraEpilogue lora) {
 #if __CUDA_ARCH__ >= 800
     const unsigned blk = blockIdx.x;
     int mi = 0;
@@ -4834,6 +4866,16 @@ __global__ void __launch_bounds__(128) dense_q_wmma_cuda_kernel(
     float* peer_slot = LINKED ? link_tail_slot(tail) : nullptr;
     auto emit = [&](size_t m_idx, size_t n_idx, float v) {
         if (m_idx < steps && n_idx < it.rows) {
+            if (lora.b) {
+                if (lora.rank == 1u) {
+                    v = fmaf(lora.b[n_idx], lora.t[m_idx], v);
+                } else {
+                    const float* tm = lora.t + m_idx * lora.rank;
+                    for (uint32_t k = 0; k < lora.rank; ++k) {
+                        v = fmaf(lora.b[size_t(k) * lora.width + n_idx], tm[k], v);
+                    }
+                }
+            }
             const size_t idx = m_idx * it.output_stride + n_idx;
             it.output[idx] = v;
             if constexpr (LINKED) link_send(peer_slot + idx, v);
@@ -4852,14 +4894,14 @@ __global__ void __launch_bounds__(128) dense_q_wmma_cuda_kernel(
     }
     if constexpr (LINKED) link_tail(tail);
 #else
-    (void)list; (void)cols; (void)input; (void)input_stride; (void)steps; (void)tail;
+    (void)list; (void)cols; (void)input; (void)input_stride; (void)steps; (void)tail; (void)lora;
 #endif
 }
 #endif
 
 bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in, size_t cols,
                                const float* input, size_t input_stride, size_t steps,
-                               const LinkTail* tail) {
+                               const LinkTail* tail, LoraEpilogue lora = LoraEpilogue{}) {
 #if defined(__HIPCC__)
     if (!d.rdna4) return false;
 #else
@@ -4887,24 +4929,24 @@ bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in
     #define SD_DW_HIP(fmt) \
         if (steps == 1) { \
             if (waves == 1) { \
-                if (tail) dense_q_wmma_rdna4_vec1_kernel<fmt, true, 1><<<total_blocks, 32, 0, d.stream>>>(list, cols, input, lt); \
-                else dense_q_wmma_rdna4_vec1_kernel<fmt, false, 1><<<total_blocks, 32, 0, d.stream>>>(list, cols, input, lt); \
+                if (tail) dense_q_wmma_rdna4_vec1_kernel<fmt, true, 1><<<total_blocks, 32, 0, d.stream>>>(list, cols, input, lt, lora); \
+                else dense_q_wmma_rdna4_vec1_kernel<fmt, false, 1><<<total_blocks, 32, 0, d.stream>>>(list, cols, input, lt, lora); \
             } else if (waves == 2) { \
-                if (tail) dense_q_wmma_rdna4_vec1_kernel<fmt, true, 2><<<total_blocks, 64, 0, d.stream>>>(list, cols, input, lt); \
-                else dense_q_wmma_rdna4_vec1_kernel<fmt, false, 2><<<total_blocks, 64, 0, d.stream>>>(list, cols, input, lt); \
+                if (tail) dense_q_wmma_rdna4_vec1_kernel<fmt, true, 2><<<total_blocks, 64, 0, d.stream>>>(list, cols, input, lt, lora); \
+                else dense_q_wmma_rdna4_vec1_kernel<fmt, false, 2><<<total_blocks, 64, 0, d.stream>>>(list, cols, input, lt, lora); \
             } else { \
-                if (tail) dense_q_wmma_rdna4_vec1_kernel<fmt, true, 4><<<total_blocks, 128, 0, d.stream>>>(list, cols, input, lt); \
-                else dense_q_wmma_rdna4_vec1_kernel<fmt, false, 4><<<total_blocks, 128, 0, d.stream>>>(list, cols, input, lt); \
+                if (tail) dense_q_wmma_rdna4_vec1_kernel<fmt, true, 4><<<total_blocks, 128, 0, d.stream>>>(list, cols, input, lt, lora); \
+                else dense_q_wmma_rdna4_vec1_kernel<fmt, false, 4><<<total_blocks, 128, 0, d.stream>>>(list, cols, input, lt, lora); \
             } \
         } else if (waves == 1) { \
-            if (tail) dense_q_wmma_rdna4_kernel<fmt, true, 1><<<total_blocks, 32, 0, d.stream>>>(list, cols, input, input_stride, steps, lt); \
-            else dense_q_wmma_rdna4_kernel<fmt, false, 1><<<total_blocks, 32, 0, d.stream>>>(list, cols, input, input_stride, steps, lt); \
+            if (tail) dense_q_wmma_rdna4_kernel<fmt, true, 1><<<total_blocks, 32, 0, d.stream>>>(list, cols, input, input_stride, steps, lt, lora); \
+            else dense_q_wmma_rdna4_kernel<fmt, false, 1><<<total_blocks, 32, 0, d.stream>>>(list, cols, input, input_stride, steps, lt, lora); \
         } else if (waves == 2) { \
-            if (tail) dense_q_wmma_rdna4_kernel<fmt, true, 2><<<total_blocks, 64, 0, d.stream>>>(list, cols, input, input_stride, steps, lt); \
-            else dense_q_wmma_rdna4_kernel<fmt, false, 2><<<total_blocks, 64, 0, d.stream>>>(list, cols, input, input_stride, steps, lt); \
+            if (tail) dense_q_wmma_rdna4_kernel<fmt, true, 2><<<total_blocks, 64, 0, d.stream>>>(list, cols, input, input_stride, steps, lt, lora); \
+            else dense_q_wmma_rdna4_kernel<fmt, false, 2><<<total_blocks, 64, 0, d.stream>>>(list, cols, input, input_stride, steps, lt, lora); \
         } else { \
-            if (tail) dense_q_wmma_rdna4_kernel<fmt, true, 4><<<total_blocks, 128, 0, d.stream>>>(list, cols, input, input_stride, steps, lt); \
-            else dense_q_wmma_rdna4_kernel<fmt, false, 4><<<total_blocks, 128, 0, d.stream>>>(list, cols, input, input_stride, steps, lt); \
+            if (tail) dense_q_wmma_rdna4_kernel<fmt, true, 4><<<total_blocks, 128, 0, d.stream>>>(list, cols, input, input_stride, steps, lt, lora); \
+            else dense_q_wmma_rdna4_kernel<fmt, false, 4><<<total_blocks, 128, 0, d.stream>>>(list, cols, input, input_stride, steps, lt, lora); \
         }
     switch (kind) {
         case 1:  SD_DW_HIP(1)  break;
@@ -4924,8 +4966,8 @@ bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in
         list.items[i].block_end = total_blocks;
     }
     #define SD_DW_CUDA(fmt) \
-        if (tail) dense_q_wmma_cuda_kernel<fmt, true><<<total_blocks, 128, 0, d.stream>>>(list, cols, input, input_stride, steps, lt); \
-        else dense_q_wmma_cuda_kernel<fmt, false><<<total_blocks, 128, 0, d.stream>>>(list, cols, input, input_stride, steps, lt);
+        if (tail) dense_q_wmma_cuda_kernel<fmt, true><<<total_blocks, 128, 0, d.stream>>>(list, cols, input, input_stride, steps, lt, lora); \
+        else dense_q_wmma_cuda_kernel<fmt, false><<<total_blocks, 128, 0, d.stream>>>(list, cols, input, input_stride, steps, lt, lora);
     switch (kind) {
         case 1:  SD_DW_CUDA(1)  break;
         case 8:  SD_DW_CUDA(8)  break;
@@ -6329,52 +6371,213 @@ int sd_op_muse_kv_transfer_batch(void* handle, const void* const* dev_ptrs, void
 namespace sdgpu {
 namespace {
 
-// A LoRA adapter's low-rank term added to a projection's output: for each row t,
-// out[t, :] += scale * B (A x[t, :]), with A the adapter's `lora_a` (rank rows of `cols`, this device's column slice) and B its
-// `lora_b` (`width` rows of `rank`). One block a row: the rank dot products first (a tree sum in shared memory), then the width.
+// Stage 1: t_out[row, k] = dot(A[k, :], x[row, :]) with one 256-thread block per (k, row).
+// Uses float4 / 4x-FP16 vectorized loads and warp/wave shuffle reduction (bit-exact across batch sizes).
 template <typename In>
-__global__ void __launch_bounds__(256) muse_lora_add_kernel(
+__global__ void __launch_bounds__(256) muse_lora_proj_a_kernel(
     const In* __restrict__ x,
-    uint64_t cols,
+    size_t cols,
     const float* __restrict__ a,
-    const float* __restrict__ b,
     uint32_t rank,
-    float scale,
-    uint64_t width,
-    float* __restrict__ out) {
+    float* __restrict__ t_out) {
     SD_KERNEL_ACQUIRE;
-    extern __shared__ float lora_shared[];
-    float* partial = lora_shared;        // blockDim.x
-    float* t = lora_shared + blockDim.x; // rank
-    const uint64_t row = blockIdx.x;
+    const uint32_t k = blockIdx.x;
+    const size_t row = blockIdx.y;
+    const unsigned tid = threadIdx.x;
+    const unsigned warp = tid >> 5;
+    const unsigned lane = tid & 31u;
+
     const In* xr = x + row * cols;
-    for (uint32_t k = 0; k < rank; ++k) {
-        const float* ak = a + uint64_t(k) * cols;
-        float sum = 0.0f;
-        for (uint64_t c = threadIdx.x; c < cols; c += blockDim.x) {
-            float v;
-            if constexpr (std::is_same_v<In, __half>) {
-                v = __half2float(xr[c]);
-            } else {
-                v = xr[c];
+    const float* ak = a + size_t(k) * cols;
+    float sum = 0.0f;
+
+    if constexpr (std::is_same_v<In, float>) {
+        if ((cols & 3u) == 0 && (uintptr_t(xr) & 15u) == 0 && (uintptr_t(ak) & 15u) == 0) {
+            const size_t c4 = cols >> 2;
+            const float4* x4 = reinterpret_cast<const float4*>(xr);
+            const float4* a4 = reinterpret_cast<const float4*>(ak);
+            for (size_t c = tid; c < c4; c += 256) {
+                const float4 xv = x4[c];
+                const float4 av = a4[c];
+                sum = fmaf(av.x, xv.x, fmaf(av.y, xv.y, fmaf(av.z, xv.z, fmaf(av.w, xv.w, sum))));
             }
-            sum += ak[c] * v;
+        } else {
+            for (size_t c = tid; c < cols; c += 256) {
+                sum = fmaf(ak[c], xr[c], sum);
+            }
         }
-        partial[threadIdx.x] = sum;
-        __syncthreads();
-        for (unsigned stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-            if (threadIdx.x < stride) partial[threadIdx.x] += partial[threadIdx.x + stride];
-            __syncthreads();
+    } else {
+        if ((cols & 3u) == 0 && (uintptr_t(xr) & 7u) == 0 && (uintptr_t(ak) & 15u) == 0) {
+            const size_t c4 = cols >> 2;
+            const uint2* x4 = reinterpret_cast<const uint2*>(xr);
+            const float4* a4 = reinterpret_cast<const float4*>(ak);
+            for (size_t c = tid; c < c4; c += 256) {
+                const uint2 raw = x4[c];
+                __half2 h0, h1;
+                std::memcpy(&h0, &raw.x, 4);
+                std::memcpy(&h1, &raw.y, 4);
+                const float2 f0 = __half22float2(h0);
+                const float2 f1 = __half22float2(h1);
+                const float4 av = a4[c];
+                sum = fmaf(av.x, f0.x, fmaf(av.y, f0.y, fmaf(av.z, f1.x, fmaf(av.w, f1.y, sum))));
+            }
+        } else {
+            for (size_t c = tid; c < cols; c += 256) {
+                sum = fmaf(ak[c], __half2float(xr[c]), sum);
+            }
         }
-        if (threadIdx.x == 0) t[k] = partial[0] * scale;
-        __syncthreads();
     }
-    float* outr = out + row * width;
-    for (uint64_t e = threadIdx.x; e < width; e += blockDim.x) {
-        const float* be = b + e * rank;
-        float acc = 0.0f;
-        for (uint32_t k = 0; k < rank; ++k) acc += be[k] * t[k];
-        outr[e] += acc;
+
+    #pragma unroll
+    for (unsigned off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 32);
+    __shared__ float ws[8];
+    if (lane == 0) ws[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        float total = (lane < 8) ? ws[lane] : 0.0f;
+        #pragma unroll
+        for (unsigned off = 4; off > 0; off >>= 1) total += __shfl_xor(total, off, 32);
+        if (lane == 0) t_out[row * size_t(rank) + size_t(k)] = total;
+    }
+}
+
+// Fused SwiGLU + LoRA A projection for ffn_down (rank <= 8, cols % 4 == 0):
+// writes hidden = silu(gate) * up and simultaneously accumulates t_out[row, k] = dot(A[k, :], hidden[row, :]).
+__global__ void __launch_bounds__(512) muse_swiglu_lora_a_kernel(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    size_t cols,
+    const float* __restrict__ a,
+    uint32_t rank,
+    float* __restrict__ hidden_out,
+    float* __restrict__ t_out) {
+    SD_KERNEL_ACQUIRE;
+    const size_t row = blockIdx.x;
+    const unsigned tid = threadIdx.x;
+    const unsigned warp = tid >> 5;
+    const unsigned lane = tid & 31u;
+
+    const size_t c4 = cols >> 2;
+    const float4* g4 = reinterpret_cast<const float4*>(gate + row * cols);
+    const float4* u4 = reinterpret_cast<const float4*>(up + row * cols);
+    float4* h4 = reinterpret_cast<float4*>(hidden_out + row * cols);
+    const float4* a4 = reinterpret_cast<const float4*>(a);
+    const auto silu = [](float v) { return v / (1.0f + expf(-v)); };
+
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (size_t c = tid; c < c4; c += 512) {
+        const float4 gv = g4[c];
+        const float4 uv = u4[c];
+        const float4 hv = make_float4(
+            silu(gv.x) * uv.x,
+            silu(gv.y) * uv.y,
+            silu(gv.z) * uv.z,
+            silu(gv.w) * uv.w);
+        h4[c] = hv;
+        if (rank == 1u) {
+            const float4 av = a4[c];
+            acc[0] = fmaf(av.x, hv.x, fmaf(av.y, hv.y, fmaf(av.z, hv.z, fmaf(av.w, hv.w, acc[0]))));
+        } else {
+            for (uint32_t k = 0; k < rank; ++k) {
+                const float4 av = a4[size_t(k) * c4 + c];
+                acc[k] = fmaf(av.x, hv.x, fmaf(av.y, hv.y, fmaf(av.z, hv.z, fmaf(av.w, hv.w, acc[k]))));
+            }
+        }
+    }
+
+    __shared__ float ws[8][16];
+    for (uint32_t k = 0; k < rank; ++k) {
+        float s = acc[k];
+        #pragma unroll
+        for (unsigned off = 16; off > 0; off >>= 1) s += __shfl_xor(s, off, 32);
+        if (lane == 0) ws[k][warp] = s;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        for (uint32_t k = 0; k < rank; ++k) {
+            float total = (lane < 16) ? ws[k][lane] : 0.0f;
+            #pragma unroll
+            for (unsigned off = 8; off > 0; off >>= 1) total += __shfl_xor(total, off, 32);
+            if (lane == 0) t_out[row * size_t(rank) + size_t(k)] = total;
+        }
+    }
+}
+
+// Stage 2: multi-block coalesced out[row, e] += sum_k B_t[k, e] * t[row, k], with optional fused PartLink send.
+template <bool LINKED, bool VEC4>
+__global__ void __launch_bounds__(128) muse_lora_add_b_kernel(
+    const float* __restrict__ b,
+    const float* __restrict__ t,
+    uint32_t rank,
+    size_t width,
+    float* __restrict__ out,
+    LinkTail tail) {
+    SD_KERNEL_ACQUIRE;
+    const size_t row = blockIdx.y;
+    const float* tr = t + row * size_t(rank);
+    float* peer_slot = LINKED ? link_tail_slot(tail) : nullptr;
+    if constexpr (VEC4) {
+        const size_t w4 = width >> 2;
+        const size_t e4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (e4 < w4) {
+            float4* out4 = reinterpret_cast<float4*>(out + row * width);
+            const float4* b4 = reinterpret_cast<const float4*>(b);
+            float4 acc = out4[e4];
+            if (rank == 1u) {
+                const float t0 = tr[0];
+                const float4 bv = b4[e4];
+                acc.x = fmaf(bv.x, t0, acc.x);
+                acc.y = fmaf(bv.y, t0, acc.y);
+                acc.z = fmaf(bv.z, t0, acc.z);
+                acc.w = fmaf(bv.w, t0, acc.w);
+            } else {
+                for (uint32_t k = 0; k < rank; ++k) {
+                    const float tk = tr[k];
+                    const float4 bv = b4[size_t(k) * w4 + e4];
+                    acc.x = fmaf(bv.x, tk, acc.x);
+                    acc.y = fmaf(bv.y, tk, acc.y);
+                    acc.z = fmaf(bv.z, tk, acc.z);
+                    acc.w = fmaf(bv.w, tk, acc.w);
+                }
+            }
+            out4[e4] = acc;
+            if constexpr (LINKED) {
+                const size_t base = row * width + (e4 << 2);
+                link_send(peer_slot + base,     acc.x);
+                link_send(peer_slot + base + 1, acc.y);
+                link_send(peer_slot + base + 2, acc.z);
+                link_send(peer_slot + base + 3, acc.w);
+            }
+        }
+    } else {
+        const size_t e = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (e < width) {
+            float* outr = out + row * width;
+            float acc = outr[e];
+            for (uint32_t k = 0; k < rank; ++k) {
+                acc = fmaf(b[size_t(k) * width + e], tr[k], acc);
+            }
+            outr[e] = acc;
+            if constexpr (LINKED) link_send(peer_slot + row * width + e, acc);
+        }
+    }
+    if constexpr (LINKED) link_tail(tail);
+}
+
+template <bool LINKED>
+void launch_muse_lora_add_b(Device& d, const float* b, const float* t, uint64_t rows, uint64_t rank,
+                            uint64_t width, float* out, const LinkTail* tail) {
+    const LinkTail lt = tail ? *tail : LinkTail{};
+    const bool vec4 = (width & 3u) == 0 && (uintptr_t(b) & 15u) == 0 && (uintptr_t(out) & 15u) == 0;
+    if (vec4) {
+        const uint64_t w4 = width >> 2;
+        const dim3 grid(checked_dim((w4 + 63) / 64), checked_dim(rows));
+        muse_lora_add_b_kernel<LINKED, true><<<grid, 64, 0, d.stream>>>(
+            b, t, uint32_t(rank), size_t(width), out, lt);
+    } else {
+        const dim3 grid(checked_dim((width + 127) / 128), checked_dim(rows));
+        muse_lora_add_b_kernel<LINKED, false><<<grid, 128, 0, d.stream>>>(
+            b, t, uint32_t(rank), size_t(width), out, lt);
     }
 }
 
@@ -6485,25 +6688,185 @@ void muse_enable_peer_pair(Device& a, Device& b) {
 
 extern "C" {
 
+int sd_op_muse_lora_proj_a(void* handle, const void* x, int x_half, uint64_t rows, uint64_t cols,
+                           const float* a, uint64_t rank, float* t_out) {
+    try {
+        auto& d = device(handle);
+        if (!rows || !rank) return 0;
+        if (!cols || rank > 4096) throw std::runtime_error("invalid muse_lora_proj_a rank or columns");
+        op_span(d, x, size_t(checked_product({rows, cols})) * (x_half ? 2 : 4), "muse_lora_proj_a x");
+        op_span(d, a, size_t(checked_product({rank, cols})) * 4, "muse_lora_proj_a a");
+        op_span(d, t_out, size_t(checked_product({rows, rank})) * 4, "muse_lora_proj_a t_out");
+        const dim3 grid(checked_dim(rank), checked_dim(rows));
+        if (x_half) {
+            muse_lora_proj_a_kernel<__half><<<grid, 256, 0, d.stream>>>(
+                static_cast<const __half*>(x), size_t(cols), a, uint32_t(rank), t_out);
+        } else {
+            muse_lora_proj_a_kernel<float><<<grid, 256, 0, d.stream>>>(
+                static_cast<const float*>(x), size_t(cols), a, uint32_t(rank), t_out);
+        }
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_muse_swiglu_lora_a(void* handle, const float* gate, const float* up, uint64_t rows, uint64_t cols,
+                             const float* a, uint64_t rank, float* hidden_out, float* t_out) {
+    try {
+        auto& d = device(handle);
+        if (!rows || !cols) return 0;
+        if (!rank || rank > 4096) throw std::runtime_error("invalid muse_swiglu_lora_a rank");
+        const bool can_fuse = rank <= 8 && (cols & 3u) == 0 &&
+                              (uintptr_t(gate) & 15u) == 0 && (uintptr_t(up) & 15u) == 0 &&
+                              (uintptr_t(a) & 15u) == 0 && (uintptr_t(hidden_out) & 15u) == 0;
+        if (!can_fuse) {
+            int rc = sd_op_swiglu(handle, gate, up, rows, cols, 0.0f, nullptr, hidden_out);
+            if (rc != 0) return rc;
+            return sd_op_muse_lora_proj_a(handle, hidden_out, 0, rows, cols, a, rank, t_out);
+        }
+        op_span(d, gate, size_t(checked_product({rows, cols})) * 4, "muse_swiglu_lora_a gate");
+        op_span(d, up, size_t(checked_product({rows, cols})) * 4, "muse_swiglu_lora_a up");
+        op_span(d, a, size_t(checked_product({rank, cols})) * 4, "muse_swiglu_lora_a a");
+        op_span(d, hidden_out, size_t(checked_product({rows, cols})) * 4, "muse_swiglu_lora_a hidden_out");
+        op_span(d, t_out, size_t(checked_product({rows, rank})) * 4, "muse_swiglu_lora_a t_out");
+        muse_swiglu_lora_a_kernel<<<checked_dim(rows), 512, 0, d.stream>>>(
+            gate, up, size_t(cols), a, uint32_t(rank), hidden_out, t_out);
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
 int sd_op_muse_lora_add(void* handle, const void* x, int x_half, uint64_t rows, uint64_t cols,
-                        const float* a, const float* b, uint64_t rank, float scale, uint64_t width, float* out) {
+                        const float* a, const float* b, uint64_t rank, uint64_t width, float* out,
+                        float* t_scratch) {
     try {
         auto& d = device(handle);
         if (!rows || !width) return 0;
         if (!cols || !rank || rank > 4096) throw std::runtime_error("invalid muse_lora_add rank or columns");
         op_span(d, x, size_t(checked_product({rows, cols})) * (x_half ? 2 : 4), "muse_lora_add x");
         op_span(d, a, size_t(checked_product({rank, cols})) * 4, "muse_lora_add a");
-        op_span(d, b, size_t(checked_product({width, rank})) * 4, "muse_lora_add b");
+        op_span(d, b, size_t(checked_product({rank, width})) * 4, "muse_lora_add b");
         op_span(d, out, size_t(checked_product({rows, width})) * 4, "muse_lora_add out");
-        const unsigned threads = 256;
-        const size_t shared = (threads + size_t(rank)) * sizeof(float);
+        op_span(d, t_scratch, size_t(checked_product({rows, rank})) * 4, "muse_lora_add t_scratch");
+        const dim3 grid_a(checked_dim(rank), checked_dim(rows));
         if (x_half) {
-            muse_lora_add_kernel<__half><<<unsigned(rows), threads, shared, d.stream>>>(
-                static_cast<const __half*>(x), cols, a, b, uint32_t(rank), scale, width, out);
+            muse_lora_proj_a_kernel<__half><<<grid_a, 256, 0, d.stream>>>(
+                static_cast<const __half*>(x), size_t(cols), a, uint32_t(rank), t_scratch);
         } else {
-            muse_lora_add_kernel<float><<<unsigned(rows), threads, shared, d.stream>>>(
-                static_cast<const float*>(x), cols, a, b, uint32_t(rank), scale, width, out);
+            muse_lora_proj_a_kernel<float><<<grid_a, 256, 0, d.stream>>>(
+                static_cast<const float*>(x), size_t(cols), a, uint32_t(rank), t_scratch);
         }
+        launch_muse_lora_add_b<false>(d, b, t_scratch, rows, rank, width, out, nullptr);
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_muse_lora_add_send(void* handle, int channel, const void* x, int x_half, uint64_t rows, uint64_t cols,
+                             const float* a, const float* b, uint64_t rank, uint64_t width, float* out,
+                             float* t_scratch) {
+    try {
+        auto& d = device(handle);
+        if (!rows || !width) return 0;
+        if (!cols || !rank || rank > 4096) throw std::runtime_error("invalid muse_lora_add_send rank or columns");
+        const LinkTail tail = part_send_tail(d, channel);
+        if (width > tail.capacity / rows) throw std::runtime_error("muse_lora_add_send exceeds part link capacity");
+        op_span(d, x, size_t(checked_product({rows, cols})) * (x_half ? 2 : 4), "muse_lora_add_send x");
+        op_span(d, a, size_t(checked_product({rank, cols})) * 4, "muse_lora_add_send a");
+        op_span(d, b, size_t(checked_product({rank, width})) * 4, "muse_lora_add_send b");
+        op_span(d, out, size_t(checked_product({rows, width})) * 4, "muse_lora_add_send out");
+        op_span(d, t_scratch, size_t(checked_product({rows, rank})) * 4, "muse_lora_add_send t_scratch");
+        const dim3 grid_a(checked_dim(rank), checked_dim(rows));
+        if (x_half) {
+            muse_lora_proj_a_kernel<__half><<<grid_a, 256, 0, d.stream>>>(
+                static_cast<const __half*>(x), size_t(cols), a, uint32_t(rank), t_scratch);
+        } else {
+            muse_lora_proj_a_kernel<float><<<grid_a, 256, 0, d.stream>>>(
+                static_cast<const float*>(x), size_t(cols), a, uint32_t(rank), t_scratch);
+        }
+        launch_muse_lora_add_b<true>(d, b, t_scratch, rows, rank, width, out, &tail);
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_muse_wmma_linear_lora(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols,
+                                const float* input, uint64_t steps, float* output,
+                                const float* lora_b, const float* lora_t, uint64_t lora_rank,
+                                void* scratch, uint64_t scratch_bytes) {
+    try {
+        auto& d = device(handle);
+        if (!rows || !cols || !steps) return 0;
+        if (!lora_rank || lora_rank > 4096) throw std::runtime_error("invalid muse_wmma_linear_lora rank");
+        op_span(d, lora_b, size_t(checked_product({lora_rank, rows})) * 4, "muse_wmma_linear_lora lora_b");
+        op_span(d, lora_t, size_t(checked_product({steps, lora_rank})) * 4, "muse_wmma_linear_lora lora_t");
+        bool can_wmma = steps <= 16 && dense_q_wmma_supported_kind(kind) &&
+                        (cols % dense_q_wmma_col_align(kind)) == 0 && (cols % 4) == 0 &&
+                        (reinterpret_cast<uintptr_t>(input) % 16) == 0;
+#if defined(__HIPCC__)
+        can_wmma &= d.rdna4;
+#else
+        can_wmma &= d.mma_f16;
+#endif
+        if (can_wmma) {
+            const size_t rb = matrix_row_bytes(kind, cols);
+            op_span(d, weights, checked_product({rows, uint64_t(rb)}), "muse_wmma_linear_lora weights");
+            op_span(d, input, checked_floats({steps, cols}), "muse_wmma_linear_lora input");
+            op_span(d, output, checked_floats({steps, rows}), "muse_wmma_linear_lora output");
+            DenseWmmaList grp{};
+            grp.count = 1;
+            grp.items[0] = {static_cast<const uint8_t*>(weights), rb, size_t(rows), output, size_t(rows), 0, 0};
+            const LoraEpilogue ep{lora_b, lora_t, uint32_t(lora_rank), uint32_t(rows)};
+            if (launch_dense_q_wmma_group(d, kind, grp, size_t(cols), input, size_t(cols), size_t(steps), nullptr, ep)) {
+                return 0;
+            }
+        }
+        int rc = sd_op_linear_gemm(handle, weights, kind, rows, cols, 0, input, cols, steps, output, rows,
+                                   static_cast<float*>(scratch), scratch_bytes, 1);
+        if (rc != 0) return rc;
+        launch_muse_lora_add_b<false>(d, lora_b, lora_t, steps, lora_rank, rows, output, nullptr);
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_muse_wmma_linear_send_lora(void* handle, int channel, const void* weights, int kind, uint64_t rows,
+                                     uint64_t cols, const float* input, uint64_t steps, float* output,
+                                     const float* lora_b, const float* lora_t, uint64_t lora_rank,
+                                     void* scratch, uint64_t scratch_bytes) {
+    try {
+        auto& d = device(handle);
+        if (!rows || !cols || !steps) return 0;
+        if (!lora_rank || lora_rank > 4096) throw std::runtime_error("invalid muse_wmma_linear_send_lora rank");
+        const LinkTail tail = part_send_tail(d, channel);
+        if (rows > tail.capacity / steps) throw std::runtime_error("muse_wmma_linear_send_lora exceeds part link capacity");
+        op_span(d, lora_b, size_t(checked_product({lora_rank, rows})) * 4, "muse_wmma_linear_send_lora lora_b");
+        op_span(d, lora_t, size_t(checked_product({steps, lora_rank})) * 4, "muse_wmma_linear_send_lora lora_t");
+        bool can_wmma = steps <= 16 && dense_q_wmma_supported_kind(kind) &&
+                        (cols % dense_q_wmma_col_align(kind)) == 0 && (cols % 4) == 0 &&
+                        (reinterpret_cast<uintptr_t>(input) % 16) == 0;
+#if defined(__HIPCC__)
+        can_wmma &= d.rdna4;
+#else
+        can_wmma &= d.mma_f16;
+#endif
+        if (can_wmma) {
+            const size_t rb = matrix_row_bytes(kind, cols);
+            op_span(d, weights, checked_product({rows, uint64_t(rb)}), "muse_wmma_linear_send_lora weights");
+            op_span(d, input, checked_floats({steps, cols}), "muse_wmma_linear_send_lora input");
+            op_span(d, output, checked_floats({steps, rows}), "muse_wmma_linear_send_lora output");
+            DenseWmmaList grp{};
+            grp.count = 1;
+            grp.items[0] = {static_cast<const uint8_t*>(weights), rb, size_t(rows), output, size_t(rows), 0, 0};
+            const LoraEpilogue ep{lora_b, lora_t, uint32_t(lora_rank), uint32_t(rows)};
+            if (launch_dense_q_wmma_group(d, kind, grp, size_t(cols), input, size_t(cols), size_t(steps), &tail, ep)) {
+                return 0;
+            }
+        }
+        int rc = sd_op_linear_gemm(handle, weights, kind, rows, cols, 0, input, cols, steps, output, rows,
+                                   static_cast<float*>(scratch), scratch_bytes, 1);
+        if (rc != 0) return rc;
+        launch_muse_lora_add_b<true>(d, lora_b, lora_t, steps, lora_rank, rows, output, &tail);
         check(hipGetLastError());
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }

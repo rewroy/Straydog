@@ -83,7 +83,7 @@ pub struct WorkerArgs {
     /// LoRA adapters (Muse-Glimmer), each with its strength in `lora_strength` at the same place.
     #[arg(long)]
     pub lora: Vec<PathBuf>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub lora_strength: Vec<f32>,
     #[arg(long, default_value_t = 0)]
     pub speculative: usize,

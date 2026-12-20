@@ -105,14 +105,13 @@ enum LayerFfn {
     },
 }
 
-/// One LoRA adapter's term at one projection on one device ([`Backend::muse_lora_add`]): its `lora_a` over this device's columns
-/// of the projection's input, its `lora_b`, and the scale ([`lora::Pair::scale`]).
+/// Merged LoRA adapter terms at one projection on one device:
+/// `a` is `[rank, cols]` F32 (this device's column slice); `b` is `[rank, width]` F32 transposed with each adapter's scale pre-multiplied.
 struct LoraSite {
     a: Buffer,
     b: Buffer,
     rank: u64,
     cols: u64,
-    scale: f32,
 }
 
 /// What [`Engine::attach_lora`] attached, for the server to report.
@@ -126,10 +125,20 @@ pub struct AttachedLora {
     pub sites: usize,
 }
 
-/// Each adapter's term (in attach order) added to the output `out` (`n` rows of `width`) of a projection whose input is `x`.
-fn add_lora(gpu: &mut Backend, sites: &[LoraSite], x: P, x_half: bool, n: usize, width: u64, out: M) -> Result<()> {
-    for site in sites {
-        gpu.muse_lora_add(x, x_half, n as u64, site.cols, site.a.base() as P, site.b.base() as P, site.rank, site.scale, width, out)?;
+/// Add the merged LoRA term (if any) to `out` (`n` rows of `width`) of a projection whose input is `x`.
+fn add_lora(
+    gpu: &mut Backend,
+    site: Option<&LoraSite>,
+    lora_t: Option<&Buffer>,
+    x: P,
+    x_half: bool,
+    n: usize,
+    width: u64,
+    out: M,
+) -> Result<()> {
+    if let Some(site) = site {
+        let t = lora_t.ok_or("missing LoRA projection buffer")?;
+        gpu.muse_lora_add(x, x_half, n as u64, site.cols, site.a.base() as P, site.b.base() as P, site.rank, width, out, t.base())?;
     }
     Ok(())
 }
@@ -138,6 +147,43 @@ fn upload_f32s(gpu: &mut Backend, values: &[f32]) -> Result<Buffer> {
     // SAFETY: f32 has no padding; the slice is read as its bytes.
     let bytes: &[u8] = unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), values.len() * 4) };
     gpu.upload_bytes(bytes)
+}
+
+fn merge_lora_site(
+    gpu: &mut Backend,
+    slot: &mut Option<LoraSite>,
+    new_a: &[f32],
+    new_b_t: &[f32],
+    add_rank: usize,
+    cols: usize,
+    width: usize,
+) -> Result<()> {
+    if let Some(prev) = slot.take() {
+        let total_rank = prev.rank as usize + add_rank;
+        if total_rank > 4096 {
+            return Err(format!("combined LoRA rank {total_rank} exceeds limit 4096"));
+        }
+        let mut a = vec![0.0f32; prev.rank as usize * cols];
+        gpu.read_buffer(&prev.a, 0, &mut a)?;
+        a.extend_from_slice(new_a);
+        let mut b = vec![0.0f32; prev.rank as usize * width];
+        gpu.read_buffer(&prev.b, 0, &mut b)?;
+        b.extend_from_slice(new_b_t);
+        *slot = Some(LoraSite {
+            a: upload_f32s(gpu, &a)?,
+            b: upload_f32s(gpu, &b)?,
+            rank: total_rank as u64,
+            cols: cols as u64,
+        });
+    } else {
+        *slot = Some(LoraSite {
+            a: upload_f32s(gpu, new_a)?,
+            b: upload_f32s(gpu, new_b_t)?,
+            rank: add_rank as u64,
+            cols: cols as u64,
+        });
+    }
+    Ok(())
 }
 
 struct LayerWeights {
@@ -153,9 +199,9 @@ struct LayerWeights {
     ffn_norm: Buffer,
     post_ffw_norm: Buffer,
     ffn: LayerFfn,
-    /// LoRA adapters' terms on `attn_output` and `ffn_down` ([`Engine::attach_lora`]); empty without adapters.
-    lora_attn_output: Vec<LoraSite>,
-    lora_ffn_down: Vec<LoraSite>,
+    /// Merged LoRA adapters' terms on `attn_output` and `ffn_down` ([`Engine::attach_lora`]); `None` without adapters.
+    lora_attn_output: Option<LoraSite>,
+    lora_ffn_down: Option<LoraSite>,
 }
 
 const STEP_POS_WORDS: usize = 0;   // [MAX_VERIFY_ROWS] i32 (bytes 0..64)
@@ -202,6 +248,8 @@ pub(super) struct Shard {
     output_norm: Buffer,
     pub(super) output: Dense,
     ffn_stage: Option<[Buffer; 2]>,
+    /// Intermediate `[batch, max_lora_rank]` F32 projection buffer allocated when LoRA adapters are attached.
+    lora_t: Option<Buffer>,
     pub(super) work: Work,
     logits_host: Vec<f32>,
     topk_host: Vec<u32>,
@@ -325,8 +373,8 @@ pub struct Engine<'a, T: Tensors> {
     images: Vec<(usize, Arc<Vec<f32>>)>,
     /// Reusable packed host staging buffer for `Work::step_meta`.
     step_meta_host: [u32; STEP_META_WORDS],
-    /// LoRA adapters' terms on the token embedding (host side, as the embedding is), and what was attached.
-    lora_embedding: Vec<lora::Pair>,
+    /// LoRA adapters' terms on the token embedding (host side, pre-transposed/scaled), and what was attached.
+    lora_embedding: Vec<lora::EmbeddingLora>,
     adapters: Vec<AttachedLora>,
 }
 
@@ -780,8 +828,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     ffn_norm,
                     post_ffw_norm,
                     ffn,
-                    lora_attn_output: Vec::new(),
-                    lora_ffn_down: Vec::new(),
+                    lora_attn_output: None,
+                    lora_ffn_down: None,
                 });
 
                 let is_swa = hp.swa[l];
@@ -861,6 +909,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 output_norm,
                 output,
                 ffn_stage,
+                lora_t: None,
                 work,
                 logits_host: vec![0.0f32; MAX_VERIFY_ROWS * vocab_rows + 1],
                 topk_host: vec![0u32; MAX_VERIFY_ROWS * (64 * 2 + 1) + 1],
@@ -926,25 +975,36 @@ impl<'a, T: Tensors> Engine<'a, T> {
             return Err("a LoRA adapter is attached before the engine's first pass".into());
         }
         let attn_in = self.hp.heads * self.hp.head_dim;
-        lora::check(adapter, self.hp.layers, self.hp.width, attn_in, self.hp.ffn, self.hp.vocabulary)?;
+        let width = self.hp.width;
+        lora::check(adapter, self.hp.layers, width, attn_in, self.hp.ffn, self.hp.vocabulary)?;
         for (part, shard) in self.shards.iter_mut().enumerate() {
             let attn_share = shard.q_share * self.hp.head_dim;
             let ffn_share = shard.ffn_share;
+            let mut max_rank = 0u64;
             for (l, layer) in shard.layers.iter_mut().enumerate() {
-                for (site, first, share, sites) in [
+                for (site, first, share, slot) in [
                     (lora::SITES[0], part * attn_share, attn_share, &mut layer.lora_attn_output),
                     (lora::SITES[1], part * ffn_share, ffn_share, &mut layer.lora_ffn_down),
                 ] {
                     if let Some(pair) = adapter.pairs.get(&format!("blk.{l}.{site}")) {
-                        let a = upload_f32s(&mut shard.gpu, &lora::a_columns(pair, first, share))?;
-                        let b = upload_f32s(&mut shard.gpu, &pair.b)?;
-                        sites.push(LoraSite { a, b, rank: pair.rank as u64, cols: share as u64, scale: pair.scale });
+                        let a_cols = lora::a_columns(pair, first, share);
+                        let b_t = lora::b_transposed_scaled(pair);
+                        merge_lora_site(&mut shard.gpu, slot, &a_cols, &b_t, pair.rank, share, width)?;
                     }
+                    if let Some(s) = slot.as_ref() {
+                        max_rank = max_rank.max(s.rank);
+                    }
+                }
+            }
+            if max_rank > 0 {
+                let need_bytes = (self.settings.batch as u64) * max_rank * 4;
+                if shard.lora_t.as_ref().is_none_or(|buf| buf.bytes < need_bytes) {
+                    shard.lora_t = Some(shard.gpu.buffer(need_bytes)?);
                 }
             }
         }
         if let Some(pair) = adapter.pairs.get(lora::EMBEDDING) {
-            self.lora_embedding.push(pair.clone());
+            self.lora_embedding.push(lora::EmbeddingLora::from_pair(pair));
         }
         let attached = AttachedLora {
             name: adapter.name.clone(),
@@ -1065,8 +1125,13 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let tap_cap = self.settings.batch.min(1024).max(MAX_VERIFY_ROWS);
         let tensors = self.tensors;
         let width = self.hp.width;
+        let lora_embedding = &self.lora_embedding;
         let mut drafter = DFlashDrafter::load(path, &self.hp, &mut self.shards, tap_cap, emit_override, |tok| {
-            decode_embeddings_from(tensors, width, &[tok])
+            let mut row = decode_embeddings_from(tensors, width, &[tok])?;
+            for emb in lora_embedding {
+                emb.add_row(tok, &mut row);
+            }
+            Ok(row)
         })?;
         // Non-Q8-wide target models (e.g. Q3_K/IQ3) only keep bitwise greedy parity up to 6 verify rows (5 drafts).
         if !self.all_q8_wide_projections() && drafter.emit_drafts > 5 {
@@ -1352,12 +1417,25 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
     /// Decode token embeddings (`token_embd.weight`) on host and return `[tokens.len(), width]`.
     pub fn decode_embeddings(&self, tokens: &[u32]) -> Result<Vec<f32>> {
-        decode_embeddings_from(self.tensors, self.hp.width, tokens)
+        let mut out = decode_embeddings_from(self.tensors, self.hp.width, tokens)?;
+        if !self.lora_embedding.is_empty() {
+            let w = self.hp.width;
+            for (i, &tok) in tokens.iter().enumerate() {
+                let row = &mut out[i * w..(i + 1) * w];
+                for emb in &self.lora_embedding {
+                    emb.add_row(tok, row);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Decode token embeddings starting at sequence position `pos0`, splicing any encoded image
     /// span rows at their matching sequence positions (without indexing `token_embd` by synthetic image IDs).
     fn decode_embeddings_at(&self, tokens: &[u32], pos0: usize) -> Result<Vec<f32>> {
+        if self.images.is_empty() {
+            return self.decode_embeddings(tokens);
+        }
         let mut out = self.decode_embeddings_spliced(tokens, pos0)?;
         if !self.lora_embedding.is_empty() {
             let w = self.hp.width;
@@ -1366,8 +1444,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 if self.images.iter().any(|(start, rows)| pos >= *start && pos < start + rows.len() / w) {
                     continue;
                 }
-                for pair in &self.lora_embedding {
-                    lora::add_embedding(pair, tok, &mut out[i * w..(i + 1) * w]);
+                let row = &mut out[i * w..(i + 1) * w];
+                for emb in &self.lora_embedding {
+                    emb.add_row(tok, row);
                 }
             }
         }
@@ -1947,10 +2026,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
         // 1. All 52 layers.
         for l in 0..self.hp.layers {
-            // (a LoRA adapter's term is added to each device's partial output before the partials are summed or sent, so the fused
-            // product-and-send and product-and-sum kernels give way to the product, the term, then the send or the sum)
-            let attn_lora = !self.shards[0].layers[l].lora_attn_output.is_empty();
-            let down_lora = !self.shards[0].layers[l].lora_ffn_down.is_empty();
+            let attn_lora = self.shards[0].layers[l].lora_attn_output.is_some();
+            let down_lora = self.shards[0].layers[l].lora_ffn_down.is_some();
             // Optional DFlash2 target-layer input tap (`inpL` before layer `l`) in 1 fused kernel launch.
             // Copy only the trailing `min(n, tap_cap)` rows so large prefill batches skip older rows outside DFlash2's 1024 window.
             if let Some(df) = &self.dflash {
@@ -2103,15 +2180,48 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
                 if use_part {
                     let fused_send = n <= 8 || (matches!(lw.attn_output.kind, 8 | 12 | 13 | 14 | 23) && lw.attn_output.cols % 256 == 0);
-                    if attn_lora {
+                    if let Some(site) = &lw.lora_attn_output {
+                        let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
                         if hip_wmma {
-                            let item = [as_linear(&lw.attn_output, shard.work.attn_out.base(), shard.work.sub_part.base())];
-                            shard.gpu.muse_wmma_linears(&item, n as u64, lw.attn_output.cols, w, &shard.work.scratch)?;
+                            shard.gpu.muse_lora_proj_a(
+                                shard.work.attn_out.base() as P,
+                                false,
+                                n as u64,
+                                site.cols,
+                                site.a.base() as P,
+                                site.rank,
+                                lora_t.base(),
+                            )?;
+                            shard.gpu.muse_wmma_linear_send_lora(
+                                0,
+                                &lw.attn_output.buffer,
+                                lw.attn_output.kind,
+                                lw.attn_output.rows,
+                                lw.attn_output.cols,
+                                shard.work.attn_out.base(),
+                                n as u64,
+                                shard.work.sub_part.base(),
+                                site.b.base() as P,
+                                lora_t.base() as P,
+                                site.rank,
+                                &shard.work.scratch,
+                            )?;
                         } else {
                             linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.attn_out.base(), lw.attn_output.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
+                            shard.gpu.muse_lora_add_send(
+                                0,
+                                shard.work.attn_out.base() as P,
+                                false,
+                                n as u64,
+                                site.cols,
+                                site.a.base() as P,
+                                site.b.base() as P,
+                                site.rank,
+                                w,
+                                shard.work.sub_part.base(),
+                                lora_t.base(),
+                            )?;
                         }
-                        add_lora(&mut shard.gpu, &lw.lora_attn_output, shard.work.attn_out.base() as P, false, n, w, shard.work.sub_part.base())?;
-                        shard.gpu.part_send(0, shard.work.sub_part.base() as P, n as u64, w, 0, w)?;
                     } else if hip_wmma {
                         shard.gpu.muse_wmma_linear_send(
                             0,
@@ -2152,13 +2262,39 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         )?;
                     } else {
                         let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
-                        if hip_wmma || (n > MAX_VERIFY_ROWS && half) {
-                            let item = [as_linear(&lw.attn_output, shard.work.attn_out.base(), dst)];
-                            shard.gpu.muse_wmma_linears(&item, n as u64, lw.attn_output.cols, w, &shard.work.scratch)?;
+                        if let (true, Some(site)) = (hip_wmma, &lw.lora_attn_output) {
+                            let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                            shard.gpu.muse_lora_proj_a(
+                                shard.work.attn_out.base() as P,
+                                false,
+                                n as u64,
+                                site.cols,
+                                site.a.base() as P,
+                                site.rank,
+                                lora_t.base(),
+                            )?;
+                            shard.gpu.muse_wmma_linear_lora(
+                                &lw.attn_output.buffer,
+                                lw.attn_output.kind,
+                                lw.attn_output.rows,
+                                lw.attn_output.cols,
+                                shard.work.attn_out.base(),
+                                n as u64,
+                                dst,
+                                site.b.base() as P,
+                                lora_t.base() as P,
+                                site.rank,
+                                &shard.work.scratch,
+                            )?;
                         } else {
-                            linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.attn_out.base(), lw.attn_output.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                            if hip_wmma || (n > MAX_VERIFY_ROWS && half) {
+                                let item = [as_linear(&lw.attn_output, shard.work.attn_out.base(), dst)];
+                                shard.gpu.muse_wmma_linears(&item, n as u64, lw.attn_output.cols, w, &shard.work.scratch)?;
+                            } else {
+                                linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.attn_out.base(), lw.attn_output.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                            }
+                            add_lora(&mut shard.gpu, lw.lora_attn_output.as_ref(), shard.lora_t.as_ref(), shard.work.attn_out.base() as P, false, n, w, dst)?;
                         }
-                        add_lora(&mut shard.gpu, &lw.lora_attn_output, shard.work.attn_out.base() as P, false, n, w, dst)?;
                     }
                 }
             }
@@ -2229,7 +2365,49 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                 w,
                                 &shard.work.scratch,
                             )?;
-                            add_lora(&mut shard.gpu, &shard.layers[l].lora_ffn_down, shard.work.ffn_hidden.base() as P, true, n, w, dst)?;
+                            add_lora(&mut shard.gpu, shard.layers[l].lora_ffn_down.as_ref(), shard.lora_t.as_ref(), shard.work.ffn_hidden.base() as P, true, n, w, dst)?;
+                        } else if let (true, false, Some(site)) = (hip_wmma, down_q8_prefill, shard.layers[l].lora_ffn_down.as_ref()) {
+                            let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                            shard.gpu.muse_swiglu_lora_a(
+                                shard.work.ffn_gate.base() as P,
+                                shard.work.ffn_up.base() as P,
+                                n as u64,
+                                shard.ffn_share as u64,
+                                site.a.base() as P,
+                                site.rank,
+                                shard.work.ffn_hidden.base(),
+                                lora_t.base(),
+                            )?;
+                            if use_part {
+                                shard.gpu.muse_wmma_linear_send_lora(
+                                    0,
+                                    &down.buffer,
+                                    down.kind,
+                                    down.rows,
+                                    down.cols,
+                                    shard.work.ffn_hidden.base(),
+                                    n as u64,
+                                    shard.work.sub_part.base(),
+                                    site.b.base() as P,
+                                    lora_t.base() as P,
+                                    site.rank,
+                                    &shard.work.scratch,
+                                )?;
+                            } else {
+                                shard.gpu.muse_wmma_linear_lora(
+                                    &down.buffer,
+                                    down.kind,
+                                    down.rows,
+                                    down.cols,
+                                    shard.work.ffn_hidden.base(),
+                                    n as u64,
+                                    dst,
+                                    site.b.base() as P,
+                                    lora_t.base() as P,
+                                    site.rank,
+                                    &shard.work.scratch,
+                                )?;
+                            }
                         } else {
                             shard.gpu.swiglu(
                                 shard.work.ffn_gate.base(),
@@ -2243,18 +2421,25 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             if down_q8_prefill {
                                 let item = [as_linear(down, shard.work.ffn_hidden.base(), dst)];
                                 shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
-                                add_lora(&mut shard.gpu, &shard.layers[l].lora_ffn_down, shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
+                                add_lora(&mut shard.gpu, shard.layers[l].lora_ffn_down.as_ref(), shard.lora_t.as_ref(), shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
                             } else if use_part {
                                 let fused_send = n <= 8 || (matches!(down.kind, 8 | 12 | 13 | 14 | 23) && down.cols % 256 == 0);
-                                if down_lora {
-                                    if hip_wmma {
-                                        let item = [as_linear(down, shard.work.ffn_hidden.base(), shard.work.sub_part.base())];
-                                        shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
-                                    } else {
-                                        linear_opt(&mut shard.gpu, down, shard.work.ffn_hidden.base(), down.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
-                                    }
-                                    add_lora(&mut shard.gpu, &shard.layers[l].lora_ffn_down, shard.work.ffn_hidden.base() as P, false, n, w, shard.work.sub_part.base())?;
-                                    shard.gpu.part_send(0, shard.work.sub_part.base() as P, n as u64, w, 0, w)?;
+                                if let Some(site) = shard.layers[l].lora_ffn_down.as_ref() {
+                                    let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                                    linear_opt(&mut shard.gpu, down, shard.work.ffn_hidden.base(), down.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
+                                    shard.gpu.muse_lora_add_send(
+                                        0,
+                                        shard.work.ffn_hidden.base() as P,
+                                        false,
+                                        n as u64,
+                                        site.cols,
+                                        site.a.base() as P,
+                                        site.b.base() as P,
+                                        site.rank,
+                                        w,
+                                        shard.work.sub_part.base(),
+                                        lora_t.base(),
+                                    )?;
                                 } else if hip_wmma {
                                     shard.gpu.muse_wmma_linear_send(
                                         0,
@@ -2294,10 +2479,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             } else if hip_wmma {
                                 let item = [as_linear(down, shard.work.ffn_hidden.base(), dst)];
                                 shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
-                                add_lora(&mut shard.gpu, &shard.layers[l].lora_ffn_down, shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
+                                add_lora(&mut shard.gpu, shard.layers[l].lora_ffn_down.as_ref(), shard.lora_t.as_ref(), shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
                             } else {
                                 linear_opt(&mut shard.gpu, down, shard.work.ffn_hidden.base(), down.cols, n as u64, dst, w, &shard.work.scratch, half)?;
-                                add_lora(&mut shard.gpu, &shard.layers[l].lora_ffn_down, shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
+                                add_lora(&mut shard.gpu, shard.layers[l].lora_ffn_down.as_ref(), shard.lora_t.as_ref(), shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
                             }
                         }
                     }
@@ -2366,7 +2551,49 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                 w,
                                 &shard.work.scratch,
                             )?;
-                            add_lora(&mut shard.gpu, &shard.layers[l].lora_ffn_down, shard.work.ffn_hidden.base() as P, true, n, w, dst)?;
+                            add_lora(&mut shard.gpu, shard.layers[l].lora_ffn_down.as_ref(), shard.lora_t.as_ref(), shard.work.ffn_hidden.base() as P, true, n, w, dst)?;
+                        } else if let (true, false, Some(site)) = (hip_wmma, down_q8_prefill, shard.layers[l].lora_ffn_down.as_ref()) {
+                            let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                            shard.gpu.muse_swiglu_lora_a(
+                                shard.work.ffn_gate.base() as P,
+                                shard.work.ffn_up.base() as P,
+                                n as u64,
+                                shard.ffn_share as u64,
+                                site.a.base() as P,
+                                site.rank,
+                                shard.work.ffn_hidden.base(),
+                                lora_t.base(),
+                            )?;
+                            if use_part {
+                                shard.gpu.muse_wmma_linear_send_lora(
+                                    0,
+                                    &down.buffer,
+                                    down.kind,
+                                    down.rows,
+                                    down.cols,
+                                    shard.work.ffn_hidden.base(),
+                                    n as u64,
+                                    shard.work.sub_part.base(),
+                                    site.b.base() as P,
+                                    lora_t.base() as P,
+                                    site.rank,
+                                    &shard.work.scratch,
+                                )?;
+                            } else {
+                                shard.gpu.muse_wmma_linear_lora(
+                                    &down.buffer,
+                                    down.kind,
+                                    down.rows,
+                                    down.cols,
+                                    shard.work.ffn_hidden.base(),
+                                    n as u64,
+                                    dst,
+                                    site.b.base() as P,
+                                    lora_t.base() as P,
+                                    site.rank,
+                                    &shard.work.scratch,
+                                )?;
+                            }
                         } else {
                             shard.gpu.swiglu(
                                 shard.work.ffn_gate.base(),
@@ -2380,18 +2607,25 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             if down_q8_prefill {
                                 let item = [as_linear(&down, shard.work.ffn_hidden.base(), dst)];
                                 shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
-                                add_lora(&mut shard.gpu, &shard.layers[l].lora_ffn_down, shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
+                                add_lora(&mut shard.gpu, shard.layers[l].lora_ffn_down.as_ref(), shard.lora_t.as_ref(), shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
                             } else if use_part {
                                 let fused_send = n <= 8 || (matches!(down.kind, 8 | 12 | 13 | 14 | 23) && down.cols % 256 == 0);
-                                if down_lora {
-                                    if hip_wmma {
-                                        let item = [as_linear(&down, shard.work.ffn_hidden.base(), shard.work.sub_part.base())];
-                                        shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
-                                    } else {
-                                        linear_opt(&mut shard.gpu, &down, shard.work.ffn_hidden.base(), down.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
-                                    }
-                                    add_lora(&mut shard.gpu, &shard.layers[l].lora_ffn_down, shard.work.ffn_hidden.base() as P, false, n, w, shard.work.sub_part.base())?;
-                                    shard.gpu.part_send(0, shard.work.sub_part.base() as P, n as u64, w, 0, w)?;
+                                if let Some(site) = shard.layers[l].lora_ffn_down.as_ref() {
+                                    let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                                    linear_opt(&mut shard.gpu, &down, shard.work.ffn_hidden.base(), down.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
+                                    shard.gpu.muse_lora_add_send(
+                                        0,
+                                        shard.work.ffn_hidden.base() as P,
+                                        false,
+                                        n as u64,
+                                        site.cols,
+                                        site.a.base() as P,
+                                        site.b.base() as P,
+                                        site.rank,
+                                        w,
+                                        shard.work.sub_part.base(),
+                                        lora_t.base(),
+                                    )?;
                                 } else if hip_wmma {
                                     shard.gpu.muse_wmma_linear_send(
                                         0,
@@ -2431,10 +2665,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             } else if hip_wmma {
                                 let item = [as_linear(&down, shard.work.ffn_hidden.base(), dst)];
                                 shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
-                                add_lora(&mut shard.gpu, &shard.layers[l].lora_ffn_down, shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
+                                add_lora(&mut shard.gpu, shard.layers[l].lora_ffn_down.as_ref(), shard.lora_t.as_ref(), shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
                             } else {
                                 linear_opt(&mut shard.gpu, &down, shard.work.ffn_hidden.base(), down.cols, n as u64, dst, w, &shard.work.scratch, half)?;
-                                add_lora(&mut shard.gpu, &shard.layers[l].lora_ffn_down, shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
+                                add_lora(&mut shard.gpu, shard.layers[l].lora_ffn_down.as_ref(), shard.lora_t.as_ref(), shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
                             }
                         }
                         shard.gpu.muse_dma_release(slot)?;

@@ -4458,6 +4458,31 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_op_muse_lora_proj_a(
+        handle: *mut ::std::os::raw::c_void,
+        x: *const ::std::os::raw::c_void,
+        x_half: ::std::os::raw::c_int,
+        rows: u64,
+        cols: u64,
+        a: *const f32,
+        rank: u64,
+        t_out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_swiglu_lora_a(
+        handle: *mut ::std::os::raw::c_void,
+        gate: *const f32,
+        up: *const f32,
+        rows: u64,
+        cols: u64,
+        a: *const f32,
+        rank: u64,
+        hidden_out: *mut f32,
+        t_out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_op_muse_lora_add(
         handle: *mut ::std::os::raw::c_void,
         x: *const ::std::os::raw::c_void,
@@ -4467,9 +4492,60 @@ unsafe extern "C" {
         a: *const f32,
         b: *const f32,
         rank: u64,
-        scale: f32,
         width: u64,
         out: *mut f32,
+        t_scratch: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_lora_add_send(
+        handle: *mut ::std::os::raw::c_void,
+        channel: ::std::os::raw::c_int,
+        x: *const ::std::os::raw::c_void,
+        x_half: ::std::os::raw::c_int,
+        rows: u64,
+        cols: u64,
+        a: *const f32,
+        b: *const f32,
+        rank: u64,
+        width: u64,
+        out: *mut f32,
+        t_scratch: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_wmma_linear_lora(
+        handle: *mut ::std::os::raw::c_void,
+        weights: *const ::std::os::raw::c_void,
+        kind: ::std::os::raw::c_int,
+        rows: u64,
+        cols: u64,
+        input: *const f32,
+        steps: u64,
+        output: *mut f32,
+        lora_b: *const f32,
+        lora_t: *const f32,
+        lora_rank: u64,
+        scratch: *mut ::std::os::raw::c_void,
+        scratch_bytes: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_wmma_linear_send_lora(
+        handle: *mut ::std::os::raw::c_void,
+        channel: ::std::os::raw::c_int,
+        weights: *const ::std::os::raw::c_void,
+        kind: ::std::os::raw::c_int,
+        rows: u64,
+        cols: u64,
+        input: *const f32,
+        steps: u64,
+        output: *mut f32,
+        lora_b: *const f32,
+        lora_t: *const f32,
+        lora_rank: u64,
+        scratch: *mut ::std::os::raw::c_void,
+        scratch_bytes: u64,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {

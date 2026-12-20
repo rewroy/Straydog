@@ -1562,8 +1562,8 @@ fn muse_swiglu_half_matches_cpu_f16() {
     }
 }
 
-/// A LoRA adapter's term (`out += scale * B (A x)`) against an F64 sum on the host: F32 and FP16 inputs, ranks 1 and 3, one row and a
-/// prefill's rows, columns that are not a multiple of the block, and what `out` held before kept (the term is added, not written).
+/// LoRA adapter kernels (`muse_lora_add`, `muse_swiglu_lora_a`, and fused `muse_wmma_linear_lora`) against F64 host references:
+/// F32 and FP16 inputs, ranks 1, 3, and 16, one row and prefill rows, unaligned dimensions, and additive semantics on `out`.
 #[test]
 fn muse_lora_add_matches_cpu() {
     let mut gpu = Backend::new(0, 64 << 20).expect("GPU device 0 required");
@@ -1571,14 +1571,22 @@ fn muse_lora_add_matches_cpu() {
         (1usize, 2048usize, 1usize, 6656usize, false),
         (16, 9984, 1, 6656, false),
         (5, 4097, 3, 777, false),
+        (6, 2048, 16, 6656, false),
         (300, 9984, 1, 6656, true),
         (33, 1000, 3, 513, true),
     ] {
         let x = det_vec(1701 + rows as u64, rows * cols, 1.0);
         let a = det_vec(1801 + cols as u64, rank * cols, 0.05);
-        let b = det_vec(1901 + width as u64, width * rank, 0.5);
+        let b_raw = det_vec(1901 + width as u64, width * rank, 0.5);
         let before = det_vec(2001 + rank as u64, rows * width, 2.0);
         let scale = 1.1f32;
+        // Transposed and pre-scaled B: [rank, width]
+        let mut b_t = vec![0.0f32; rank * width];
+        for e in 0..width {
+            for k in 0..rank {
+                b_t[k * width + e] = b_raw[e * rank + k] * scale;
+            }
+        }
         let xs: Vec<f32> = if half {
             x.iter().map(|&v| crate::formats::f16_to_f32(crate::formats::f32_to_f16(v))).collect()
         } else {
@@ -1593,10 +1601,22 @@ fn muse_lora_add_matches_cpu() {
             upload_f32(&mut gpu, &x)
         };
         let d_a = upload_f32(&mut gpu, &a);
-        let d_b = upload_f32(&mut gpu, &b);
+        let d_b = upload_f32(&mut gpu, &b_t);
         let d_out = upload_f32(&mut gpu, &before);
-        gpu.muse_lora_add(d_x.base(), half, rows as u64, cols as u64, d_a.base(), d_b.base(), rank as u64, scale, width as u64, d_out.base())
-            .unwrap();
+        let d_t = gpu.buffer((rows * rank * 4) as u64).unwrap();
+        gpu.muse_lora_add(
+            d_x.base(),
+            half,
+            rows as u64,
+            cols as u64,
+            d_a.base(),
+            d_b.base(),
+            rank as u64,
+            width as u64,
+            d_out.base(),
+            d_t.base(),
+        )
+        .unwrap();
         let got = read_f32(&mut gpu, &d_out, rows * width);
         let mut max_rel = 0.0f64;
         for t in 0..rows {
@@ -1604,13 +1624,97 @@ fn muse_lora_add_matches_cpu() {
                 .map(|k| (0..cols).map(|c| f64::from(a[k * cols + c]) * f64::from(xs[t * cols + c])).sum())
                 .collect();
             for e in 0..width {
-                let term: f64 = (0..rank).map(|k| f64::from(b[e * rank + k]) * ax[k]).sum::<f64>() * f64::from(scale);
+                let term: f64 = (0..rank).map(|k| f64::from(b_raw[e * rank + k]) * ax[k]).sum::<f64>() * f64::from(scale);
                 let expected = f64::from(before[t * width + e]) + term;
                 let error = (f64::from(got[t * width + e]) - expected).abs() / (1.0 + term.abs());
                 max_rel = max_rel.max(error);
             }
         }
         assert!(max_rel <= 1e-4, "rows={rows} cols={cols} rank={rank} width={width} half={half}: {max_rel}");
+    }
+
+    // Fused SwiGLU + LoRA A projection (both fused rank <= 8 and fallback rank > 8)
+    for (rows, cols, rank) in [(1usize, 9984usize, 1usize), (6, 9984, 4), (4, 1024, 12)] {
+        let gate = det_vec(2101 + rows as u64, rows * cols, 2.0);
+        let up = det_vec(2201 + rank as u64, rows * cols, 1.5);
+        let a = det_vec(2301 + cols as u64, rank * cols, 0.05);
+        let d_gate = upload_f32(&mut gpu, &gate);
+        let d_up = upload_f32(&mut gpu, &up);
+        let d_a = upload_f32(&mut gpu, &a);
+        let d_hidden = gpu.buffer((rows * cols * 4) as u64).unwrap();
+        let d_t = gpu.buffer((rows * rank * 4) as u64).unwrap();
+        gpu.muse_swiglu_lora_a(
+            d_gate.base(),
+            d_up.base(),
+            rows as u64,
+            cols as u64,
+            d_a.base(),
+            rank as u64,
+            d_hidden.base(),
+            d_t.base(),
+        )
+        .unwrap();
+        let got_h = read_f32(&mut gpu, &d_hidden, rows * cols);
+        let got_t = read_f32(&mut gpu, &d_t, rows * rank);
+        let mut max_h = 0.0f64;
+        let mut max_t = 0.0f64;
+        for r in 0..rows {
+            let mut h_ref = vec![0.0f64; cols];
+            for c in 0..cols {
+                let g = f64::from(gate[r * cols + c]);
+                let u = f64::from(up[r * cols + c]);
+                let hv = (g / (1.0 + (-g).exp())) * u;
+                h_ref[c] = hv;
+                let err = (f64::from(got_h[r * cols + c]) - hv).abs() / (1.0 + hv.abs());
+                max_h = max_h.max(err);
+            }
+            for k in 0..rank {
+                let tv: f64 = (0..cols).map(|c| f64::from(a[k * cols + c]) * h_ref[c]).sum();
+                let err = (f64::from(got_t[r * rank + k]) - tv).abs() / (1.0 + tv.abs());
+                max_t = max_t.max(err);
+            }
+        }
+        assert!(max_h <= 1e-5, "swiglu_lora_a hidden rows={rows} cols={cols} rank={rank}: {max_h}");
+        assert!(max_t <= 1e-4, "swiglu_lora_a t rows={rows} cols={cols} rank={rank}: {max_t}");
+    }
+
+    // Fused WMMA linear + LoRA epilogue matches separate linear + muse_lora_add
+    let scratch = gpu.buffer(16 << 20).unwrap();
+    for (rows, cols, width, rank) in [(1usize, 256usize, 128usize, 1usize), (6, 512, 256, 3)] {
+        let x = det_vec(2401 + rows as u64, rows * cols, 0.5);
+        let w_f32 = det_vec(2501 + width as u64, width * cols, 0.25);
+        let w_f16: Vec<u16> = w_f32.iter().map(|&v| crate::formats::f32_to_f16(v)).collect();
+        let a = det_vec(2601 + rank as u64, rank * cols, 0.1);
+        let b_t = det_vec(2701 + width as u64, rank * width, 0.3);
+        let d_w = gpu.buffer((w_f16.len() * 2) as u64).unwrap();
+        gpu.write_buffer(&d_w, 0, &w_f16).unwrap();
+        let d_x = upload_f32(&mut gpu, &x);
+        let d_a = upload_f32(&mut gpu, &a);
+        let d_b = upload_f32(&mut gpu, &b_t);
+        let d_t = gpu.buffer((rows * rank * 4) as u64).unwrap();
+        let d_ref = gpu.buffer((rows * width * 4) as u64).unwrap();
+        let d_fused = gpu.buffer((rows * width * 4) as u64).unwrap();
+        let item = [crate::ops::Linear {
+            weights: d_w.slice(0, d_w.bytes),
+            kind: 1,
+            rows: width as u64,
+            cols: cols as u64,
+            first_row: 0,
+            input: d_x.base(),
+            output: d_ref.base(),
+        }];
+        gpu.muse_wmma_linears(&item, rows as u64, cols as u64, width as u64, &scratch).unwrap();
+        gpu.muse_lora_add(d_x.base(), false, rows as u64, cols as u64, d_a.base(), d_b.base(), rank as u64, width as u64, d_ref.base(), d_t.base()).unwrap();
+        gpu.muse_lora_proj_a(d_x.base(), false, rows as u64, cols as u64, d_a.base(), rank as u64, d_t.base()).unwrap();
+        gpu.muse_wmma_linear_lora(&d_w, 1, width as u64, cols as u64, d_x.base(), rows as u64, d_fused.base(), d_b.base(), d_t.base(), rank as u64, &scratch).unwrap();
+        let ref_out = read_f32(&mut gpu, &d_ref, rows * width);
+        let fused_out = read_f32(&mut gpu, &d_fused, rows * width);
+        let max_diff = ref_out
+            .iter()
+            .zip(&fused_out)
+            .map(|(&r, &f)| (f64::from(r) - f64::from(f)).abs() / (1.0 + f64::from(r).abs()))
+            .fold(0.0f64, f64::max);
+        assert!(max_diff <= 1e-4, "wmma_linear_lora rows={rows} cols={cols} width={width} rank={rank}: {max_diff}");
     }
 }
 

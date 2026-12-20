@@ -50,6 +50,7 @@ fn main() {
         expert_keep: None,
         model_draft,
         model_vision: None,
+        lora: Vec::new(),
         draft_max,
         no_drafts: false,
         ctx_size: 262_144,

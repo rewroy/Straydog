@@ -2693,9 +2693,63 @@ impl Backend {
         })
     }
 
-    /// A LoRA adapter's low-rank term added to a projection's output: `out[t, :] += scale * B (A x[t, :])` for each of `rows` rows,
-    /// the weights left as they are. `a` is the adapter's `lora_a`, `rank` rows of `cols` F32 (this device's column slice of
-    /// the projection's input); `b` its `lora_b`, `width` rows of `rank` F32; `x` is `rows x cols`, F32 or (`x_half`) FP16.
+    /// Stage 1 of a LoRA adapter term: `t_out[row, k] = dot(A[k, :], x[row, :])`.
+    /// `a` is `[rank, cols]` F32 (this device's column slice); `x` is `[rows, cols]`, F32 or (`x_half`) FP16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_lora_proj_a(
+        &mut self,
+        x: P,
+        x_half: bool,
+        rows: u64,
+        cols: u64,
+        a: P,
+        rank: u64,
+        t_out: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_lora_proj_a(
+                self.handle(),
+                x.cast(),
+                i32::from(x_half),
+                rows,
+                cols,
+                a.cast(),
+                rank,
+                t_out.cast(),
+            )
+        })
+    }
+
+    /// Fused SwiGLU (`hidden_out = silu(gate) * up`) + LoRA `A` projection (`t_out[row, k] = dot(A[k, :], hidden_out[row, :])`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_swiglu_lora_a(
+        &mut self,
+        gate: P,
+        up: P,
+        rows: u64,
+        cols: u64,
+        a: P,
+        rank: u64,
+        hidden_out: M,
+        t_out: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_swiglu_lora_a(
+                self.handle(),
+                gate.cast(),
+                up.cast(),
+                rows,
+                cols,
+                a.cast(),
+                rank,
+                hidden_out.cast(),
+                t_out.cast(),
+            )
+        })
+    }
+
+    /// A LoRA adapter's low-rank term added to a projection's output: `out[t, :] += B_t^T (A x[t, :])` for each of `rows` rows.
+    /// `a` is `[rank, cols]` F32; `b` is `[rank, width]` F32 transposed with scale pre-multiplied; `t_scratch` holds `rows * rank` F32.
     #[allow(clippy::too_many_arguments)]
     pub fn muse_lora_add(
         &mut self,
@@ -2706,9 +2760,9 @@ impl Backend {
         a: P,
         b: P,
         rank: u64,
-        scale: f32,
         width: u64,
         out: M,
+        t_scratch: M,
     ) -> Result<()> {
         check(unsafe {
             ffi::sd_op_muse_lora_add(
@@ -2720,9 +2774,115 @@ impl Backend {
                 a.cast(),
                 b.cast(),
                 rank,
-                scale,
                 width,
                 out.cast(),
+                t_scratch.cast(),
+            )
+        })
+    }
+
+    /// Fused [`Backend::muse_lora_add`] + two-GPU PartLink send in one Stage-2 kernel launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_lora_add_send(
+        &mut self,
+        channel: i32,
+        x: P,
+        x_half: bool,
+        rows: u64,
+        cols: u64,
+        a: P,
+        b: P,
+        rank: u64,
+        width: u64,
+        out: M,
+        t_scratch: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_lora_add_send(
+                self.handle(),
+                channel,
+                x.cast(),
+                i32::from(x_half),
+                rows,
+                cols,
+                a.cast(),
+                b.cast(),
+                rank,
+                width,
+                out.cast(),
+                t_scratch.cast(),
+            )
+        })
+    }
+
+    /// Single-matrix quantized WMMA linear with fused LoRA epilogue (`out += B_t^T t`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_wmma_linear_lora(
+        &mut self,
+        weights: &Buffer,
+        kind: u32,
+        rows: u64,
+        cols: u64,
+        input: P,
+        steps: u64,
+        output: M,
+        lora_b: P,
+        lora_t: P,
+        lora_rank: u64,
+        scratch: &Buffer,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_wmma_linear_lora(
+                self.handle(),
+                weights.base() as P,
+                kind as i32,
+                rows,
+                cols,
+                input.cast(),
+                steps,
+                output.cast(),
+                lora_b.cast(),
+                lora_t.cast(),
+                lora_rank,
+                scratch.base(),
+                scratch.bytes,
+            )
+        })
+    }
+
+    /// Quantized WMMA linear with fused LoRA epilogue and two-GPU PartLink send in one launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_wmma_linear_send_lora(
+        &mut self,
+        channel: i32,
+        weights: &Buffer,
+        kind: u32,
+        rows: u64,
+        cols: u64,
+        input: P,
+        steps: u64,
+        output: M,
+        lora_b: P,
+        lora_t: P,
+        lora_rank: u64,
+        scratch: &Buffer,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_wmma_linear_send_lora(
+                self.handle(),
+                channel,
+                weights.base() as P,
+                kind as i32,
+                rows,
+                cols,
+                input.cast(),
+                steps,
+                output.cast(),
+                lora_b.cast(),
+                lora_t.cast(),
+                lora_rank,
+                scratch.base(),
+                scratch.bytes,
             )
         })
     }

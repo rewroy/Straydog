@@ -98,6 +98,9 @@ pub fn parse(bytes: &[u8], name: &str, architecture: &str, strength: f32) -> Res
         Some(value) => value.float().ok_or_else(|| format!("LoRA adapter {name}: adapter.lora.alpha is not a number"))? as f32,
         None => 0.0,
     };
+    if !alpha.is_finite() {
+        return Err(format!("LoRA adapter {name}: adapter.lora.alpha must be a finite number"));
+    }
     // (each weight's lora_a and lora_b as they are found: values and GGUF dimensions)
     type Half = Option<(Vec<f32>, [usize; 2])>;
     let mut halves: BTreeMap<String, (Half, Half)> = BTreeMap::new();
@@ -188,6 +191,45 @@ pub fn device_bytes(adapter: &Adapter, parts: usize) -> u64 {
         .sum()
 }
 
+/// Pre-transposed, pre-scaled embedding LoRA pair (`b_scaled_t` is `[rank, width]` F32) for vectorized CPU updates.
+#[derive(Debug, Clone)]
+pub struct EmbeddingLora {
+    pub rank: usize,
+    pub width: usize,
+    pub a: Vec<f32>,
+    pub b_scaled_t: Vec<f32>,
+}
+
+impl EmbeddingLora {
+    pub fn from_pair(pair: &Pair) -> Self {
+        Self {
+            rank: pair.rank,
+            width: pair.b_dims[1],
+            a: pair.a.clone(),
+            b_scaled_t: b_transposed_scaled(pair),
+        }
+    }
+
+    /// Add this adapter's term for `token` to `row` (`[width]`): `row += B_scaled_t^T A[token]`.
+    #[inline]
+    pub fn add_row(&self, token: u32, row: &mut [f32]) {
+        let rank = self.rank;
+        let at = token as usize * rank;
+        let Some(a) = self.a.get(at..at + rank) else { return };
+        let width = self.width.min(row.len());
+        let dst = &mut row[..width];
+        for (k, &ak) in a.iter().enumerate() {
+            if ak == 0.0 {
+                continue;
+            }
+            let bk = &self.b_scaled_t[k * self.width..k * self.width + width];
+            for (d, &b) in dst.iter_mut().zip(bk) {
+                *d += ak * b;
+            }
+        }
+    }
+}
+
 /// An adapter's term on one token's embedding row, added to `row`: `scale * B A[token]`.
 pub fn add_embedding(pair: &Pair, token: u32, row: &mut [f32]) {
     let rank = pair.rank;
@@ -204,6 +246,21 @@ pub fn add_embedding(pair: &Pair, token: u32, row: &mut [f32]) {
 pub fn a_columns(pair: &Pair, first: usize, count: usize) -> Vec<f32> {
     let cols = pair.a_dims[0];
     (0..pair.rank).flat_map(|k| pair.a[k * cols + first..k * cols + first + count].iter().copied()).collect()
+}
+
+/// `lora_b` transposed from `[width, rank]` to `[rank, width]` with `pair.scale` pre-multiplied
+/// so GPU kernels read `B` with coalesced stride-1 accesses across output elements for any rank.
+pub fn b_transposed_scaled(pair: &Pair) -> Vec<f32> {
+    let rank = pair.rank;
+    let width = pair.b_dims[1];
+    let mut out = vec![0.0f32; rank * width];
+    for e in 0..width {
+        let src = &pair.b[e * rank..(e + 1) * rank];
+        for k in 0..rank {
+            out[k * width + e] = src[k] * pair.scale;
+        }
+    }
+    out
 }
 
 /// GGUF adapter files for tests.
@@ -302,6 +359,8 @@ mod tests {
         let lonely = gguf(&META, None, &[("blk.0.ffn_down.weight.lora_a", [8, 1], vec![0.0; 8])]);
         assert!(parse(&lonely, "l.gguf", "muse-glimmer", 1.0).unwrap_err().contains("missing one"));
         assert!(parse(&rank1(None), "a.gguf", "muse-glimmer", f32::NAN).is_err());
+        assert!(parse(&rank1(Some(f32::NAN)), "a.gguf", "muse-glimmer", 1.0).is_err());
+        assert!(parse(&rank1(Some(f32::INFINITY)), "a.gguf", "muse-glimmer", 1.0).is_err());
     }
 
     #[test]
@@ -311,11 +370,18 @@ mod tests {
         let mut row = vec![1.0f32, 1.0, 1.0];
         add_embedding(&adapter.pairs["token_embd.weight"], 3, &mut row);
         assert_eq!(row, vec![7.0, 61.0, 601.0]);
+        let mut fast_row = vec![1.0f32, 1.0, 1.0];
+        EmbeddingLora::from_pair(&adapter.pairs["token_embd.weight"]).add_row(3, &mut fast_row);
+        assert_eq!(fast_row, row);
         let rank2 = gguf(&META, None, &[
             ("blk.0.ffn_down.weight.lora_a", [4, 2], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
-            ("blk.0.ffn_down.weight.lora_b", [2, 3], vec![0.0; 6]),
+            ("blk.0.ffn_down.weight.lora_b", [2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
         ]);
-        let adapter = parse(&rank2, "r.gguf", "muse-glimmer", 1.0).unwrap();
+        let adapter = parse(&rank2, "r.gguf", "muse-glimmer", 0.5).unwrap();
         assert_eq!(a_columns(&adapter.pairs["blk.0.ffn_down.weight"], 2, 2), vec![3.0, 4.0, 7.0, 8.0]);
+        assert_eq!(
+            b_transposed_scaled(&adapter.pairs["blk.0.ffn_down.weight"]),
+            vec![0.5, 1.5, 2.5, 1.0, 2.0, 3.0],
+        );
     }
 }
