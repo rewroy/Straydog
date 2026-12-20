@@ -119,8 +119,14 @@ struct LayerWeights {
     ffn: LayerFfn,
 }
 
+const STEP_POS_WORDS: usize = 0;   // [MAX_VERIFY_ROWS] i32 (bytes 0..64)
+const STEP_ROPE_WORDS: usize = 16; // [MAX_VERIFY_ROWS] i32 (bytes 64..128)
+const STEP_ANC_WORDS: usize = 32;  // [MAX_VERIFY_ROWS * MAX_VERIFY_ROWS] u8 (bytes 128..384)
+const STEP_META_WORDS: usize = 96; // 384 B total metadata (stays tiny; keeps embed_in at exact 8,192 B for d0!)
+
 pub(super) struct Work {
     embed_in: Buffer,      // [batch, width]
+    step_meta: Buffer,     // packed [pos, rope_pos, tree_ancestors] (384 B: 1 tiny H2D write on decode/verify)
     x: Buffer,             // [batch, width]
     normed: Buffer,        // [batch, width]
     q: Buffer,             // [batch, q_share * head_dim]
@@ -134,13 +140,11 @@ pub(super) struct Work {
     ffn_gate: Buffer,      // [batch, ffn_share]
     ffn_up: Buffer,        // [batch, ffn_share]
     ffn_hidden: Buffer,    // [batch, ffn_share]
-    positions: Buffer,     // [batch] i32
-    rope_positions: Buffer, // [MAX_VERIFY_ROWS] i32 (logical pos0 + depth[i] for tree verify)
-    tree_ancestors: Buffer, // [MAX_VERIFY_ROWS * MAX_VERIFY_ROWS] u8 (depth -> ancestor node index)
+    positions: Buffer,     // [batch] i32 (prefill batches > MAX_VERIFY_ROWS)
     pub(super) head_in: Buffer,       // [MAX_VERIFY_ROWS, width]
-    pub(super) logits: Buffer,        // [MAX_VERIFY_ROWS, vocab_rows]
+    pub(super) logits: Buffer,        // [MAX_VERIFY_ROWS * vocab_rows + 1] (+1 word for piggybacked part_status)
     topk_scratch: Buffer,             // [MAX_VERIFY_ROWS, 1024] * 8 bytes (argmax/top-k stage1)
-    topk_out: Buffer,                 // [MAX_VERIFY_ROWS, 64 * 2] u32 packed [vals, ids]
+    topk_out: Buffer,                 // [MAX_VERIFY_ROWS * (64 * 2 + 1) + 1] u32 packed [vals, ids, z, part_status]
     pub(super) scratch: Buffer,
 }
 
@@ -280,6 +284,8 @@ pub struct Engine<'a, T: Tensors> {
     draft_seconds: f64,
     /// Image token spans for the current prompt: `(start_pos, flat_rows [tokens * width])`.
     images: Vec<(usize, Arc<Vec<f32>>)>,
+    /// Reusable packed host staging buffer for `Work::step_meta`.
+    step_meta_host: [u32; STEP_META_WORDS],
 }
 
 fn row_bytes(kind: u32, cols: usize) -> Result<usize> {
@@ -758,6 +764,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             let floats = |gpu: &mut Backend, n: usize| gpu.buffer((n * 4) as u64);
             let work = Work {
                 embed_in: floats(&mut gpu, b * w)?,
+                step_meta: floats(&mut gpu, STEP_META_WORDS)?,
                 x: floats(&mut gpu, b * w)?,
                 normed: floats(&mut gpu, b * w)?,
                 q: floats(&mut gpu, b * q_share * hp.head_dim)?,
@@ -772,12 +779,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 ffn_up: floats(&mut gpu, b * ffn_share)?,
                 ffn_hidden: floats(&mut gpu, b * ffn_share)?,
                 positions: floats(&mut gpu, b)?,
-                rope_positions: floats(&mut gpu, MAX_VERIFY_ROWS)?,
-                tree_ancestors: gpu.buffer((MAX_VERIFY_ROWS * MAX_VERIFY_ROWS) as u64)?,
                 head_in: floats(&mut gpu, MAX_VERIFY_ROWS * w)?,
-                logits: floats(&mut gpu, MAX_VERIFY_ROWS * vocab_rows)?,
+                logits: floats(&mut gpu, MAX_VERIFY_ROWS * vocab_rows + 1)?,
                 topk_scratch: gpu.buffer((MAX_VERIFY_ROWS * (1024 + 64) * 8) as u64)?,
-                topk_out: gpu.buffer((MAX_VERIFY_ROWS * (64 * 2 + 1) * 4) as u64)?,
+                topk_out: gpu.buffer(((MAX_VERIFY_ROWS * (64 * 2 + 1) + 1) * 4) as u64)?,
                 scratch: gpu.buffer(settings.scratch_bytes)?,
             };
 
@@ -813,8 +818,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 output,
                 ffn_stage,
                 work,
-                logits_host: vec![0.0f32; MAX_VERIFY_ROWS * vocab_rows],
-                topk_host: vec![0u32; MAX_VERIFY_ROWS * (64 * 2 + 1)],
+                logits_host: vec![0.0f32; MAX_VERIFY_ROWS * vocab_rows + 1],
+                topk_host: vec![0u32; MAX_VERIFY_ROWS * (64 * 2 + 1) + 1],
             });
         }
         progress("weights", hp.layers as u64, hp.layers as u64);
@@ -854,6 +859,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             draft_accepted: Vec::new(),
             draft_seconds: 0.0,
             images: Vec::new(),
+            step_meta_host: [0u32; STEP_META_WORDS],
         })
     }
 
@@ -1375,8 +1381,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
     }
 
     fn read_verify_top(&mut self, n: usize, top_k: usize) -> Result<Vec<Vec<(f32, u32)>>> {
+        let check_part = self.shards.len() >= 2 && self.last_used_part;
         for shard in &mut self.shards {
             let k_shard = top_k.min(shard.vocab_rows);
+            let status_off = n * k_shard * 2;
             shard.gpu.muse_topk_rows(
                 shard.work.logits.base(),
                 n as u64,
@@ -1387,15 +1395,26 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 shard.work.topk_out.base(),
                 shard.work.topk_out.at(n * k_shard),
             )?;
-            shard.gpu.read_start(&shard.work.topk_out, 0, (n * k_shard * 2 * 4) as u64)?;
+            let read_words = if check_part {
+                shard.gpu.part_status(shard.work.topk_out.at(status_off))?;
+                status_off + 1
+            } else {
+                status_off
+            };
+            shard.gpu.read_start(&shard.work.topk_out, 0, (read_words * 4) as u64)?;
         }
 
         let mut rows: Vec<Vec<(f32, u32)>> = vec![Vec::with_capacity(top_k * self.shards.len()); n];
+        let mut part_failed = false;
         for shard in &mut self.shards {
             let k_shard = top_k.min(shard.vocab_rows);
-            let words = n * k_shard * 2;
+            let status_off = n * k_shard * 2;
+            let words = status_off + usize::from(check_part);
             let pack = &mut shard.topk_host[..words];
             shard.gpu.read_finish(pack)?;
+            if check_part && pack[status_off] != 0 {
+                part_failed = true;
+            }
             let ids_off = n * k_shard;
             for r in 0..n {
                 for j in 0..k_shard {
@@ -1406,7 +1425,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 }
             }
         }
-        self.check_links(self.last_used_part, self.last_used_link)?;
+        if part_failed {
+            self.part_dirty = true;
+            return Err("Muse-Glimmer two-GPU part link timed out".into());
+        }
+        self.check_links(false, self.last_used_link)?;
         for row in &mut rows {
             row.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             row.truncate(top_k);
@@ -1439,10 +1462,12 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
     fn read_verify_top_z(&mut self, n: usize, top_k: usize, temperature: f64) -> Result<(Vec<Vec<(f32, u32)>>, Vec<f64>)> {
         let inv_temp = (1.0 / temperature) as f32;
+        let check_part = self.shards.len() >= 2 && self.last_used_part;
         for shard in &mut self.shards {
             let k_shard = top_k.min(shard.vocab_rows);
             let ids_off = n * k_shard;
             let z_off = ids_off * 2;
+            let status_off = z_off + n;
             shard.gpu.muse_topk_rows_z(
                 shard.work.logits.base(),
                 n as u64,
@@ -1455,18 +1480,29 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 shard.work.topk_out.at(ids_off),
                 shard.work.topk_out.at(z_off),
             )?;
-            shard.gpu.read_start(&shard.work.topk_out, 0, ((z_off + n) * 4) as u64)?;
+            let read_words = if check_part {
+                shard.gpu.part_status(shard.work.topk_out.at(status_off))?;
+                status_off + 1
+            } else {
+                status_off
+            };
+            shard.gpu.read_start(&shard.work.topk_out, 0, (read_words * 4) as u64)?;
         }
 
         let mut rows: Vec<Vec<(f32, u32)>> = vec![Vec::with_capacity(top_k * self.shards.len()); n];
         let mut shard_mz: Vec<Vec<(f32, f32)>> = vec![Vec::with_capacity(self.shards.len()); n];
+        let mut part_failed = false;
         for shard in &mut self.shards {
             let k_shard = top_k.min(shard.vocab_rows);
             let ids_off = n * k_shard;
             let z_off = ids_off * 2;
-            let words = z_off + n;
+            let status_off = z_off + n;
+            let words = status_off + usize::from(check_part);
             let pack = &mut shard.topk_host[..words];
             shard.gpu.read_finish(pack)?;
+            if check_part && pack[status_off] != 0 {
+                part_failed = true;
+            }
             for r in 0..n {
                 let m_s = f32::from_bits(pack[r * k_shard]);
                 let z_s = f32::from_bits(pack[z_off + r]);
@@ -1479,7 +1515,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 }
             }
         }
-        self.check_links(self.last_used_part, self.last_used_link)?;
+        if part_failed {
+            self.part_dirty = true;
+            return Err("Muse-Glimmer two-GPU part link timed out".into());
+        }
+        self.check_links(false, self.last_used_link)?;
         let mut totals = vec![0.0f64; n];
         for (r, row) in rows.iter_mut().enumerate() {
             row.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -1557,14 +1597,38 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let use_link = multi && !use_part && self.linked && n <= MAX_VERIFY_ROWS;
         self.last_used_part = use_part;
         self.last_used_link = use_link;
-        let positions: Vec<i32> = (0..n).map(|i| (pos0 + i) as i32).collect();
         let decoded = self.decode_embeddings_at(tokens, pos0)?;
-        for shard in &mut self.shards {
-            shard.gpu.write_buffer(&shard.work.embed_in, 0, &decoded)?;
-            shard.gpu.write_buffer(&shard.work.positions, 0, &positions)?;
-            if let Some((rope_pos, ancestors)) = tree {
-                shard.gpu.write_buffer(&shard.work.rope_positions, 0, rope_pos)?;
-                shard.gpu.write_buffer(&shard.work.tree_ancestors, 0, ancestors)?;
+        if n <= MAX_VERIFY_ROWS {
+            let pack = &mut self.step_meta_host;
+            for i in 0..n {
+                pack[STEP_POS_WORDS + i] = ((pos0 + i) as i32) as u32;
+            }
+            let meta_words = if let Some((rope_pos, ancestors)) = tree {
+                for (i, &rp) in rope_pos.iter().enumerate() {
+                    pack[STEP_ROPE_WORDS + i] = rp as u32;
+                }
+                let anc_words = ancestors.len().div_ceil(4);
+                for w_idx in 0..anc_words {
+                    let base = w_idx * 4;
+                    let b0 = *ancestors.get(base).unwrap_or(&0);
+                    let b1 = *ancestors.get(base + 1).unwrap_or(&0);
+                    let b2 = *ancestors.get(base + 2).unwrap_or(&0);
+                    let b3 = *ancestors.get(base + 3).unwrap_or(&0);
+                    pack[STEP_ANC_WORDS + w_idx] = u32::from_ne_bytes([b0, b1, b2, b3]);
+                }
+                STEP_ANC_WORDS + anc_words
+            } else {
+                n
+            };
+            for shard in &mut self.shards {
+                shard.gpu.write_buffer(&shard.work.embed_in, 0, &decoded)?;
+                shard.gpu.write_buffer(&shard.work.step_meta, 0, &self.step_meta_host[..meta_words])?;
+            }
+        } else {
+            let positions: Vec<i32> = (0..n).map(|i| (pos0 + i) as i32).collect();
+            for shard in &mut self.shards {
+                shard.gpu.write_buffer(&shard.work.embed_in, 0, &decoded)?;
+                shard.gpu.write_buffer(&shard.work.positions, 0, &positions)?;
             }
         }
 
@@ -1671,22 +1735,39 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let can_async = self
             .shards
             .iter()
-            .all(|s| ((out_rows * s.vocab_rows * 4) as u64) <= MAX_ASYNC_READBACK);
+            .all(|s| (((out_rows * s.vocab_rows + 1) * 4) as u64) <= MAX_ASYNC_READBACK);
+        let check_part_inline = can_async && self.shards.len() >= 2 && self.last_used_part;
         if can_async {
             for shard in &mut self.shards {
-                let bytes = (out_rows * shard.vocab_rows * 4) as u64;
-                shard.gpu.read_start(&shard.work.logits, 0, bytes)?;
+                let len = out_rows * shard.vocab_rows;
+                let read_words = if check_part_inline {
+                    shard.gpu.part_status(shard.work.logits.at(len))?;
+                    len + 1
+                } else {
+                    len
+                };
+                shard.gpu.read_start(&shard.work.logits, 0, (read_words * 4) as u64)?;
             }
+            let mut part_failed = false;
             for shard in &mut self.shards {
                 let len = out_rows * shard.vocab_rows;
-                let dst = &mut shard.logits_host[..len];
+                let words = len + usize::from(check_part_inline);
+                let dst = &mut shard.logits_host[..words];
                 shard.gpu.read_finish(dst)?;
+                if check_part_inline && dst[len].to_bits() != 0 {
+                    part_failed = true;
+                }
                 for r in 0..out_rows {
                     let src = &dst[r * shard.vocab_rows..(r + 1) * shard.vocab_rows];
                     let off = r * vocab + shard.vocab_first;
                     results[off..off + shard.vocab_rows].copy_from_slice(src);
                 }
             }
+            if part_failed {
+                self.part_dirty = true;
+                return Err("Muse-Glimmer two-GPU part link timed out".into());
+            }
+            self.check_links(false, self.last_used_link)?;
         } else {
             for shard in &mut self.shards {
                 let len = out_rows * shard.vocab_rows;
@@ -1698,8 +1779,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     results[off..off + shard.vocab_rows].copy_from_slice(src);
                 }
             }
+            self.check_links(self.last_used_part, self.last_used_link)?;
         }
-        self.check_links(self.last_used_part, self.last_used_link)?;
         Ok(())
     }
 
@@ -1715,6 +1796,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let hip_wmma = half && n <= MAX_VERIFY_ROWS && hip_target_wmma_enabled();
 
         // 0. Unweighted embedding RMSNorm (`eps = rms_eps`) + layer 0 pre-attn RMSNorm.
+        let use_step = n <= MAX_VERIFY_ROWS;
         for shard in &mut self.shards {
             shard.gpu.rms_norm(
                 shard.work.embed_in.base(),
@@ -1791,6 +1873,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 }
 
                 let kv = &shard.kv[l];
+                let pos_ptr = if use_step { shard.work.step_meta.at(STEP_POS_WORDS) } else { shard.work.positions.base() };
                 if is_tree {
                     shard.gpu.muse_qk_norm_rope_kv_tree(
                         shard.work.q.base(),
@@ -1798,8 +1881,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         shard.work.v.base(),
                         &lw.attn_q_norm,
                         &lw.attn_k_norm,
-                        shard.work.positions.base(),
-                        shard.work.rope_positions.base(),
+                        pos_ptr,
+                        shard.work.step_meta.at(STEP_ROPE_WORDS),
                         is_swa.then_some(&shard.rope_freqs),
                         n as u64,
                         shard.q_share as u64,
@@ -1819,7 +1902,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         shard.work.v.base(),
                         &lw.attn_q_norm,
                         &lw.attn_k_norm,
-                        shard.work.positions.base(),
+                        pos_ptr,
                         is_swa.then_some(&shard.rope_freqs),
                         n as u64,
                         shard.q_share as u64,
@@ -1838,15 +1921,16 @@ impl<'a, T: Tensors> Engine<'a, T> {
             for shard in &mut self.shards {
                 let lw = &shard.layers[l];
                 let kv = &shard.kv[l];
+                let pos_ptr = if use_step { shard.work.step_meta.at(STEP_POS_WORDS) } else { shard.work.positions.base() };
                 if is_tree {
                     shard.gpu.muse_gqa_attention_tree(
                         shard.work.q.base(),
                         kv.k.base(),
                         kv.v.base(),
                         kv.rows as u64,
-                        shard.work.positions.base(),
-                        shard.work.rope_positions.base(),
-                        shard.work.tree_ancestors.base(),
+                        pos_ptr,
+                        shard.work.step_meta.at(STEP_ROPE_WORDS),
+                        shard.work.step_meta.at(STEP_ANC_WORDS),
                         window,
                         Some(shard.work.attn_gate.base()),
                         n as u64,
@@ -1864,7 +1948,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         kv.k.base(),
                         kv.v.base(),
                         kv.rows as u64,
-                        shard.work.positions.base(),
+                        pos_ptr,
                         window,
                         Some(shard.work.attn_gate.base()),
                         n as u64,
@@ -1882,7 +1966,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         kv.k.base(),
                         kv.v.base(),
                         kv.rows as u64,
-                        shard.work.positions.base(),
+                        pos_ptr,
                         pos0 as u64,
                         window,
                         Some(shard.work.attn_gate.base()),

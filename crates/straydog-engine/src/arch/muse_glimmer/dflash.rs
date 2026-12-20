@@ -48,6 +48,9 @@ struct DFlashLayer {
     v_ring: Buffer, // [window, kv_share, head_dim] FP16
 }
 
+const DRAFT_PARAMS_WORDS: usize = 0; // [3] u64 (6 u32, padded to 8 u32 = 32 bytes)
+const DRAFT_POS_WORDS: usize = 8;    // [block_size] i32
+
 pub(super) struct DFlashShard {
     q_share: usize,
     kv_share: usize,
@@ -66,7 +69,8 @@ pub(super) struct DFlashShard {
     ingest_pos: Buffer, // [ingest_cap] i32
     // Draft-block work buffers ([block_size, ...])
     h_template: Buffer, // [block_size - 1, width] pre-filled mask_token embeddings in VRAM
-    h: Buffer,          // [block_size, width]
+    h: Buffer,          // [block_size, width] (row 0 = 8,192 B, stays within 8 KiB inline H2D threshold)
+    draft_meta: Buffer, // packed [params(32B), draft_pos(bs*4B)] (96 B: 1 tiny H2D write)
     normed: Buffer,     // [block_size, width]
     dyn_w: Buffer,      // [block_size, conv_proj_dim]
     conv_in: Buffer,    // [block_size, width]
@@ -79,8 +83,6 @@ pub(super) struct DFlashShard {
     ffn_gate: Buffer,   // [block_size, ffn_share]
     ffn_up: Buffer,     // [block_size, ffn_share]
     ffn_hidden: Buffer, // [block_size, ffn_share]
-    draft_pos: Buffer,  // [block_size] i32
-    params: Buffer,     // [3] u64: {start_pos, ring_begin, ring_end}
     out_pack: Buffer,   // packed [topk_vals, topk_ids, h_proj] for one parallel D2H DMA per shard
     out_pack_host: Vec<u32>,
     topk_scratch: Buffer, // [block_size, 16, top_k] * 8 bytes
@@ -114,6 +116,7 @@ pub(super) struct DFlashDrafter {
     /// Deferred prefill tap `(base_pos, rows)` still sitting in `df_shard.tap` not yet ingested into
     /// the DFlash2 KV ring; discarded for free if a subsequent `>= sliding_window` prefill batch arrives.
     pending_tap: Option<(usize, usize)>,
+    draft_meta_host: Vec<u32>,
     graph_warm: [bool; MAX_VERIFY_ROWS + 1],
     ingest_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
 }
@@ -434,6 +437,7 @@ impl DFlashDrafter {
                 ingest_pos: floats(gpu, ingest_cap)?,
                 h_template,
                 h: floats(gpu, bs * w)?,
+                draft_meta: floats(gpu, DRAFT_POS_WORDS + bs)?,
                 normed: floats(gpu, bs * w)?,
                 dyn_w: floats(gpu, bs * hp.conv_proj_dim())?,
                 conv_in: floats(gpu, bs * w)?,
@@ -446,14 +450,13 @@ impl DFlashDrafter {
                 ffn_gate: floats(gpu, bs * ffn_share)?,
                 ffn_up: floats(gpu, bs * ffn_share)?,
                 ffn_hidden: floats(gpu, bs * ffn_share)?,
-                draft_pos: floats(gpu, bs)?,
-                params: gpu.buffer(24)?,
                 out_pack: gpu.buffer((pack_words * 4) as u64)?,
                 out_pack_host: vec![0u32; pack_words],
                 topk_scratch: gpu.buffer((bs * 32 * top_k * 8) as u64)?,
             });
         }
 
+        let draft_meta_host = vec![0u32; DRAFT_POS_WORDS + hp.block_size];
         let emit_drafts = configured_emit_drafts(hp.block_size, emit_override);
         Ok(Self {
             hp,
@@ -468,6 +471,7 @@ impl DFlashDrafter {
             ring_end: 0,
             tap_cap,
             pending_tap: None,
+            draft_meta_host,
             graph_warm: [false; MAX_VERIFY_ROWS + 1],
             ingest_graph_warm: [false; MAX_VERIFY_ROWS + 1],
         })
@@ -702,8 +706,14 @@ impl DFlashDrafter {
         let eff_end = self.ring_end.min(start_pos);
         let eff_begin = self.ring_begin.min(eff_end);
         let params_host = [start_pos as u64, eff_begin as u64, eff_end as u64];
-        let pos_host: Vec<i32> = (0..block_size).map(|i| (start_pos + i) as i32).collect();
-
+        let meta = &mut self.draft_meta_host;
+        for (i, &val) in params_host.iter().enumerate() {
+            meta[DRAFT_PARAMS_WORDS + 2 * i] = val as u32;
+            meta[DRAFT_PARAMS_WORDS + 2 * i + 1] = (val >> 32) as u32;
+        }
+        for i in 0..block_size {
+            meta[DRAFT_POS_WORDS + i] = ((start_pos + i) as i32) as u32;
+        }
         let scaled_emb;
         let emb_slice = if (self.hp.embedding_scale - 1.0).abs() > 1e-7 {
             scaled_emb = embeddings.iter().map(|&v| v * self.hp.embedding_scale).collect::<Vec<f32>>();
@@ -711,10 +721,10 @@ impl DFlashDrafter {
         } else {
             embeddings
         };
+        let meta_words = DRAFT_POS_WORDS + block_size;
         for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
             shard.gpu.write_buffer(&df.h, 0, emb_slice)?;
-            shard.gpu.write_buffer(&df.draft_pos, 0, &pos_host)?;
-            shard.gpu.write_buffer(&df.params, 0, &params_host)?;
+            shard.gpu.write_buffer(&df.draft_meta, 0, &self.draft_meta_host[..meta_words])?;
         }
 
         let top_k = self.hp.selector_top_k.max(1);
@@ -1089,7 +1099,7 @@ impl DFlashDrafter {
                     Some((df.q.base(), &ly.attn_q_norm, df.q_share as u64)),
                     df.k.base(),
                     &ly.attn_k_norm,
-                    df.draft_pos.base(),
+                    df.draft_meta.at(DRAFT_POS_WORDS),
                     &df.rope_freqs,
                     block_size as u64,
                     df.kv_share as u64,
@@ -1103,7 +1113,7 @@ impl DFlashDrafter {
                     df.v.base(),
                     ly.k_ring.base(),
                     ly.v_ring.base(),
-                    df.params.base(),
+                    df.draft_meta.at(DRAFT_PARAMS_WORDS),
                     self.hp.sliding_window as u64,
                     block_size as u64,
                     df.q_share as u64,
