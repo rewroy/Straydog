@@ -390,6 +390,13 @@ cargo run --release --features hip --example dashboard
 
 ---
 
+## Acknowledgements
+
+Parts of Straydog were written with the implementations of these open-source projects as the reference:
+[ggml](https://github.com/ggml-org/ggml) and [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT),
+[Hugging Face Transformers](https://github.com/huggingface/transformers) (Apache-2.0) and
+[vLLM](https://github.com/vllm-project/vllm) (Apache-2.0).
+
 ## License
 
 MIT. Third-party code, data, and licenses are listed in
