@@ -215,7 +215,10 @@ __global__ void __launch_bounds__(256) muse_post_add_pre_norm_kernel(
     const float* sub_r = sub_out + row * width;
     float* x_r = x + row * width;
 
-    __shared__ float warp_ss[8];
+    __shared__ float warp_ss_post[8];
+    __shared__ float s_inv_post;
+    __shared__ float warp_ss_pre[8];
+    __shared__ float s_inv_pre;
 
     // Vectorized float4 fast path (width % 4 == 0 && width <= 8192, e.g. Muse-Glimmer width=6656):
     // 4x fewer load/store instructions and 128-bit coalesced accesses; keeps updated x in registers.
@@ -232,14 +235,14 @@ __global__ void __launch_bounds__(256) muse_post_add_pre_norm_kernel(
         }
         #pragma unroll
         for (unsigned off = 16; off > 0; off >>= 1) ss += __shfl_xor(ss, off, 32);
-        if (lane == 0) warp_ss[warp] = ss;
+        if (lane == 0) warp_ss_post[warp] = ss;
         __syncthreads();
-        float total_ss = (tid < 8) ? warp_ss[tid] : 0.0f;
+        float total_ss = (tid < 8) ? warp_ss_post[tid] : 0.0f;
         #pragma unroll
         for (unsigned off = 4; off > 0; off >>= 1) total_ss += __shfl_xor(total_ss, off, 32);
-        if (tid == 0) warp_ss[0] = rsqrtf(total_ss / float(width) + post_eps);
+        if (tid == 0) s_inv_post = rsqrtf(total_ss / float(width) + post_eps);
         __syncthreads();
-        const float inv_post = warp_ss[0];
+        const float inv_post = s_inv_post;
 
         float4 reg_x[8];
         float ss_x = 0.0f;
@@ -261,14 +264,14 @@ __global__ void __launch_bounds__(256) muse_post_add_pre_norm_kernel(
 
         #pragma unroll
         for (unsigned off = 16; off > 0; off >>= 1) ss_x += __shfl_xor(ss_x, off, 32);
-        if (lane == 0) warp_ss[warp] = ss_x;
+        if (lane == 0) warp_ss_pre[warp] = ss_x;
         __syncthreads();
-        float total_x = (tid < 8) ? warp_ss[tid] : 0.0f;
+        float total_x = (tid < 8) ? warp_ss_pre[tid] : 0.0f;
         #pragma unroll
         for (unsigned off = 4; off > 0; off >>= 1) total_x += __shfl_xor(total_x, off, 32);
-        if (tid == 0) warp_ss[0] = rsqrtf(total_x / float(width) + pre_eps);
+        if (tid == 0) s_inv_pre = rsqrtf(total_x / float(width) + pre_eps);
         __syncthreads();
-        const float inv_pre = warp_ss[0];
+        const float inv_pre = s_inv_pre;
 
         const float4* pre4 = reinterpret_cast<const float4*>(pre_w);
         float4* out4 = reinterpret_cast<float4*>(out_normed + row * width);
@@ -293,15 +296,15 @@ __global__ void __launch_bounds__(256) muse_post_add_pre_norm_kernel(
     }
     #pragma unroll
     for (unsigned off = 16; off > 0; off >>= 1) ss += __shfl_xor(ss, off, 32);
-    if (lane == 0) warp_ss[warp] = ss;
+    if (lane == 0) warp_ss_post[warp] = ss;
     __syncthreads();
     float total_ss = 0.0f;
-    if (tid < 8) total_ss = warp_ss[tid];
+    if (tid < 8) total_ss = warp_ss_post[tid];
     #pragma unroll
     for (unsigned off = 4; off > 0; off >>= 1) total_ss += __shfl_xor(total_ss, off, 32);
-    if (tid == 0) warp_ss[0] = rsqrtf(total_ss / float(width) + post_eps);
+    if (tid == 0) s_inv_post = rsqrtf(total_ss / float(width) + post_eps);
     __syncthreads();
-    const float inv_post = warp_ss[0];
+    const float inv_post = s_inv_post;
 
     // Pass 2: x += sub_out * inv_post * post_w, keep in registers when width <= 8192
     float reg_x[32];
@@ -327,15 +330,15 @@ __global__ void __launch_bounds__(256) muse_post_add_pre_norm_kernel(
     // Pass 3: out_normed = rms_norm(new_x, pre_w, pre_eps)
     #pragma unroll
     for (unsigned off = 16; off > 0; off >>= 1) ss_x += __shfl_xor(ss_x, off, 32);
-    if (lane == 0) warp_ss[warp] = ss_x;
+    if (lane == 0) warp_ss_pre[warp] = ss_x;
     __syncthreads();
     float total_x = 0.0f;
-    if (tid < 8) total_x = warp_ss[tid];
+    if (tid < 8) total_x = warp_ss_pre[tid];
     #pragma unroll
     for (unsigned off = 4; off > 0; off >>= 1) total_x += __shfl_xor(total_x, off, 32);
-    if (tid == 0) warp_ss[0] = rsqrtf(total_x / float(width) + pre_eps);
+    if (tid == 0) s_inv_pre = rsqrtf(total_x / float(width) + pre_eps);
     __syncthreads();
-    const float inv_pre = warp_ss[0];
+    const float inv_pre = s_inv_pre;
 
     float* out_r = out_normed + row * width;
     if (width <= 8192) {
@@ -376,7 +379,10 @@ __global__ void __launch_bounds__(256) muse_post_add_pre_norm_part_kernel(
     const unsigned lane = tid & 31u;
 
     __shared__ uint32_t s_sum_n;
-    __shared__ float warp_ss[8];
+    __shared__ float warp_ss_post[8];
+    __shared__ float s_inv_post;
+    __shared__ float warp_ss_pre[8];
+    __shared__ float s_inv_pre;
     if (tid == 0) s_sum_n = part_wait(link);
     __syncthreads();
     const uint32_t sum_n = s_sum_n;
@@ -415,16 +421,16 @@ __global__ void __launch_bounds__(256) muse_post_add_pre_norm_part_kernel(
         // All reads from peer_r are complete: release peer's inbox slot immediately!
         #pragma unroll
         for (unsigned off = 16; off > 0; off >>= 1) ss += __shfl_xor(ss, off, 32);
-        if (lane == 0) warp_ss[warp] = ss;
+        if (lane == 0) warp_ss_post[warp] = ss;
         __syncthreads();
         if (tid == 0) part_read_done(link, sum_n);
 
-        float total_ss = (tid < 8) ? warp_ss[tid] : 0.0f;
+        float total_ss = (tid < 8) ? warp_ss_post[tid] : 0.0f;
         #pragma unroll
         for (unsigned off = 4; off > 0; off >>= 1) total_ss += __shfl_xor(total_ss, off, 32);
-        if (tid == 0) warp_ss[0] = rsqrtf(total_ss / float(width) + post_eps);
+        if (tid == 0) s_inv_post = rsqrtf(total_ss / float(width) + post_eps);
         __syncthreads();
-        const float inv_post = warp_ss[0];
+        const float inv_post = s_inv_post;
 
         float ss_x = 0.0f;
         k = 0;
@@ -445,14 +451,14 @@ __global__ void __launch_bounds__(256) muse_post_add_pre_norm_part_kernel(
 
         #pragma unroll
         for (unsigned off = 16; off > 0; off >>= 1) ss_x += __shfl_xor(ss_x, off, 32);
-        if (lane == 0) warp_ss[warp] = ss_x;
+        if (lane == 0) warp_ss_pre[warp] = ss_x;
         __syncthreads();
-        float total_x = (tid < 8) ? warp_ss[tid] : 0.0f;
+        float total_x = (tid < 8) ? warp_ss_pre[tid] : 0.0f;
         #pragma unroll
         for (unsigned off = 4; off > 0; off >>= 1) total_x += __shfl_xor(total_x, off, 32);
-        if (tid == 0) warp_ss[0] = rsqrtf(total_x / float(width) + pre_eps);
+        if (tid == 0) s_inv_pre = rsqrtf(total_x / float(width) + pre_eps);
         __syncthreads();
-        const float inv_pre = warp_ss[0];
+        const float inv_pre = s_inv_pre;
 
         const float4* pre4 = reinterpret_cast<const float4*>(pre_w);
         float4* out4 = reinterpret_cast<float4*>(out_normed + row * width);
@@ -477,14 +483,14 @@ __global__ void __launch_bounds__(256) muse_post_add_pre_norm_part_kernel(
     }
     #pragma unroll
     for (unsigned off = 16; off > 0; off >>= 1) ss += __shfl_xor(ss, off, 32);
-    if (lane == 0) warp_ss[warp] = ss;
+    if (lane == 0) warp_ss_post[warp] = ss;
     __syncthreads();
-    float total_ss = (tid < 8) ? warp_ss[tid] : 0.0f;
+    float total_ss = (tid < 8) ? warp_ss_post[tid] : 0.0f;
     #pragma unroll
     for (unsigned off = 4; off > 0; off >>= 1) total_ss += __shfl_xor(total_ss, off, 32);
-    if (tid == 0) warp_ss[0] = rsqrtf(total_ss / float(width) + post_eps);
+    if (tid == 0) s_inv_post = rsqrtf(total_ss / float(width) + post_eps);
     __syncthreads();
-    const float inv_post = warp_ss[0];
+    const float inv_post = s_inv_post;
 
     float ss_x = 0.0f;
     for (size_t c = tid; c < width; c += 256) {
@@ -499,14 +505,14 @@ __global__ void __launch_bounds__(256) muse_post_add_pre_norm_part_kernel(
 
     #pragma unroll
     for (unsigned off = 16; off > 0; off >>= 1) ss_x += __shfl_xor(ss_x, off, 32);
-    if (lane == 0) warp_ss[warp] = ss_x;
+    if (lane == 0) warp_ss_pre[warp] = ss_x;
     __syncthreads();
-    float total_x = (tid < 8) ? warp_ss[tid] : 0.0f;
+    float total_x = (tid < 8) ? warp_ss_pre[tid] : 0.0f;
     #pragma unroll
     for (unsigned off = 4; off > 0; off >>= 1) total_x += __shfl_xor(total_x, off, 32);
-    if (tid == 0) warp_ss[0] = rsqrtf(total_x / float(width) + pre_eps);
+    if (tid == 0) s_inv_pre = rsqrtf(total_x / float(width) + pre_eps);
     __syncthreads();
-    const float inv_pre = warp_ss[0];
+    const float inv_pre = s_inv_pre;
 
     float* out_r = out_normed + row * width;
     for (size_t c = tid; c < width; c += 256) {
@@ -1126,7 +1132,18 @@ __global__ void __launch_bounds__(128) muse_gqa_wmma_kernel(
     __shared__ float smem_alpha[TILE_Q][16];
     __shared__ float smem_ml[TILE_Q][16][2];
 
-    // Stage Q * scale as FP16 into smem_q (coalesced float4 loads) and init running (m, l).
+    float m_run[TILE_Q][4];
+    float l_run[TILE_Q][4];
+    #pragma unroll
+    for (int qi = 0; qi < TILE_Q; ++qi) {
+        #pragma unroll
+        for (unsigned hi = 0; hi < 4u; ++hi) {
+            m_run[qi][hi] = -INFINITY;
+            l_run[qi][hi] = 0.0f;
+        }
+    }
+
+    // Stage Q * scale as FP16 into smem_q (coalesced float4 loads).
     for (int qi = 0; qi < TILE_Q; ++qi) {
         const size_t r = row_base + qi;
         for (unsigned idx = tid; idx < 16u * 32u; idx += 128u) {
@@ -1141,10 +1158,6 @@ __global__ void __launch_bounds__(128) muse_gqa_wmma_kernel(
                 std::memcpy(&packed.y, &h23, 4);
             }
             *reinterpret_cast<uint2*>(&smem_q[qi][qh][d4]) = packed;
-        }
-        if (tid < 16u) {
-            smem_ml[qi][tid][0] = -INFINITY;
-            smem_ml[qi][tid][1] = 0.0f;
         }
     }
     __syncthreads();
@@ -1267,7 +1280,7 @@ __global__ void __launch_bounds__(128) muse_gqa_wmma_kernel(
                     smem_p[qi][qh][lane] = __float2half_rn(0.0f);
                     if (lane == 0) smem_alpha[qi][qh] = 1.0f;
                 } else {
-                    const float m_old = smem_ml[qi][qh][0];
+                    const float m_old = m_run[qi][hi];
                     const float m_new = fmaxf(m_old, tmax);
                     const float alpha = (m_old == -INFINITY) ? 0.0f : expf(m_old - m_new);
                     const float pv = valid_k ? expf(sv - m_new) : 0.0f;
@@ -1277,10 +1290,10 @@ __global__ void __launch_bounds__(128) muse_gqa_wmma_kernel(
                         tile_l += __shfl_xor(tile_l, off, 32);
                     }
                     smem_p[qi][qh][lane] = __float2half_rn(pv);
+                    m_run[qi][hi] = m_new;
+                    l_run[qi][hi] = fmaf(l_run[qi][hi], alpha, tile_l);
                     if (lane == 0) {
                         smem_alpha[qi][qh] = alpha;
-                        smem_ml[qi][qh][0] = m_new;
-                        smem_ml[qi][qh][1] = fmaf(smem_ml[qi][qh][1], alpha, tile_l);
                     }
                 }
             }
@@ -1386,6 +1399,20 @@ __global__ void __launch_bounds__(128) muse_gqa_wmma_kernel(
             __syncthreads();
         }
     }
+
+    // Flush register-resident (m, l) to smem_ml once after the tile loop (zero LDS traffic & zero intra-warp WAR).
+    if (lane == 0) {
+        #pragma unroll
+        for (int qi = 0; qi < TILE_Q; ++qi) {
+            #pragma unroll
+            for (unsigned hi = 0; hi < 4u; ++hi) {
+                const unsigned qh = warp * 4u + hi;
+                smem_ml[qi][qh][0] = m_run[qi][hi];
+                smem_ml[qi][qh][1] = l_run[qi][hi];
+            }
+        }
+    }
+    __syncthreads();
 
     // Store normalized output (splits == 1) or split partials (splits > 1, matching muse_gqa_reduce_kernel).
     auto store_elem = [&](size_t r, unsigned qh, unsigned d_col, float val) {
@@ -2997,15 +3024,16 @@ __global__ void __launch_bounds__(128) muse_dflash_attn_wmma_kernel(
     __shared__ __align__(16) float smem_s[16][64];
     __shared__ __align__(16) __half smem_p[16][DFLASH_WMMA_LD_K];
     __shared__ float smem_alpha[16];
-    __shared__ float smem_ml[16][2];
+    __shared__ float smem_l[16];
     __shared__ size_t smem_rbegin[16];
+
+    float m_run[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+    float l_run[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
     if (tid < 16u) {
         const size_t q_pos = start_pos + tid;
         const size_t mk = (q_pos >= window) ? (q_pos - window + 1) : 0;
         smem_rbegin[tid] = (ring_begin > mk) ? ring_begin : mk;
-        smem_ml[tid][0] = -INFINITY;
-        smem_ml[tid][1] = 0.0f;
         smem_alpha[tid] = 1.0f;
     }
     for (unsigned idx = tid; idx < 16u * 32u; idx += 128u) {
@@ -3142,7 +3170,7 @@ __global__ void __launch_bounds__(128) muse_dflash_attn_wmma_kernel(
                 smem_p[r][32u + lane] = __float2half_rn(0.0f);
                 if (lane == 0) smem_alpha[r] = 1.0f;
             } else {
-                const float m_old = smem_ml[r][0];
+                const float m_old = m_run[hi];
                 const float m_new = fmaxf(m_old, tmax);
                 const float alpha = (m_old == -INFINITY) ? 0.0f : expf(m_old - m_new);
                 const float p0 = v0 ? expf(sv0 - m_new) : 0.0f;
@@ -3154,10 +3182,10 @@ __global__ void __launch_bounds__(128) muse_dflash_attn_wmma_kernel(
                 }
                 smem_p[r][lane] = __float2half_rn(p0);
                 smem_p[r][32u + lane] = __float2half_rn(p1);
+                m_run[hi] = m_new;
+                l_run[hi] = fmaf(l_run[hi], alpha, tile_l);
                 if (lane == 0) {
                     smem_alpha[r] = alpha;
-                    smem_ml[r][0] = m_new;
-                    smem_ml[r][1] = fmaf(smem_ml[r][1], alpha, tile_l);
                 }
             }
         }
@@ -3242,9 +3270,17 @@ __global__ void __launch_bounds__(128) muse_dflash_attn_wmma_kernel(
         __syncthreads();
     }
 
+    if (lane == 0) {
+        #pragma unroll
+        for (unsigned hi = 0; hi < 4u; ++hi) {
+            smem_l[warp * 4u + hi] = l_run[hi];
+        }
+    }
+    __syncthreads();
+
     auto store_elem = [&](unsigned r, unsigned d_col, float val) {
         if (r < rows) {
-            const float lv = smem_ml[r][1];
+            const float lv = smem_l[r];
             out[(size_t(r) * heads + h) * 128 + d_col] = (lv > 0.0f) ? (val / lv) : 0.0f;
         }
     };
