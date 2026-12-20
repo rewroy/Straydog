@@ -116,6 +116,21 @@ pub fn sum_devices(devices: &[&Backend], outs: &[M], parts: &[P], count: u64) ->
     check(unsafe { ffi::sd_op_sum_devices(handles.as_ptr(), outs.as_ptr(), parts.as_ptr(), handles.len() as u64, count) })
 }
 
+/// FP16-transport [`sum_devices`]: rounds each device's `parts[i]` to FP16 into `halves[i]`
+/// (halving inter-GPU PCIe bandwidth on prefill) and sums all devices' halves identically into `outs[i]`.
+pub fn sum_devices_half(devices: &[&Backend], outs: &[M], parts: &[P], halves: &[M], count: u64) -> Result<()> {
+    if outs.len() != devices.len() || parts.len() != devices.len() || halves.len() != devices.len() {
+        return Err("a half device sum takes one out, part, and half buffer per device".into());
+    }
+    let handles: Vec<*mut c_void> = devices.iter().map(|device| device.handle()).collect();
+    let outs: Vec<*mut f32> = outs.iter().map(|out| out.cast()).collect();
+    let parts: Vec<*const f32> = parts.iter().map(|part| part.cast()).collect();
+    let halves: Vec<*mut c_void> = halves.to_vec();
+    check(unsafe {
+        ffi::sd_op_sum_devices_half(handles.as_ptr(), outs.as_ptr(), parts.as_ptr(), halves.as_ptr(), handles.len() as u64, count)
+    })
+}
+
 /// [`sum_devices`] of two devices in two halves: the start copies each device's `parts` (`count` values) into the other's `inboxes`
 /// on a copy engine, behind the work queued so far on both, while the devices compute on; the finish makes each device wait for
 /// the copies and sums its part and its inbox in device order into `outs` (the same bits as [`sum_devices`]). A start is finished
@@ -142,6 +157,59 @@ pub fn sum_devices_finish(devices: &[&Backend], outs: &[M], parts: &[P], inboxes
     let inboxes: Vec<*const f32> = inboxes.iter().map(|inbox| inbox.cast_const().cast()).collect();
     // SAFETY: live handles; the library checks every range against its device's allocations.
     check(unsafe { ffi::sd_op_sum_devices_finish(handles.as_ptr(), outs.as_ptr(), parts.as_ptr(), inboxes.as_ptr(), 2, count) })
+}
+
+/// Two-device async FP16 all-reduce start for Muse-Glimmer staggered half-batch prefill:
+/// casts each device's F32 `parts[i]` to FP16 in `half_self[i]` on its compute stream, then
+/// copies `half_self[1 - i]` -> `half_inbox[i]` asynchronously on the copy engine (`sum_stream`).
+pub fn muse_sum_half_start(
+    devices: &[&Backend],
+    parts: &[P],
+    half_self: &[M],
+    half_inbox: &[M],
+    count: u64,
+) -> Result<()> {
+    if devices.len() != 2 || parts.len() != 2 || half_self.len() != 2 || half_inbox.len() != 2 {
+        return Err("muse_sum_half_start takes two devices, parts, half_self, and half_inbox".into());
+    }
+    let handles: Vec<*mut c_void> = devices.iter().map(|d| d.handle()).collect();
+    let parts: Vec<*const f32> = parts.iter().map(|p| p.cast()).collect();
+    check(unsafe {
+        ffi::sd_op_muse_sum_half_start(
+            handles.as_ptr(),
+            parts.as_ptr(),
+            half_self.as_ptr(),
+            half_inbox.as_ptr(),
+            2,
+            count,
+        )
+    })
+}
+
+/// Finish [`muse_sum_half_start`]: waits for both P2P copies and sums local `half_self` + `half_inbox`
+/// in deterministic device order (`gpu0 + gpu1`) into F32 `outs[i]`.
+pub fn muse_sum_half_finish(
+    devices: &[&Backend],
+    outs: &[M],
+    half_self: &[P],
+    half_inbox: &[P],
+    count: u64,
+) -> Result<()> {
+    if devices.len() != 2 || outs.len() != 2 || half_self.len() != 2 || half_inbox.len() != 2 {
+        return Err("muse_sum_half_finish takes two devices, outs, half_self, and half_inbox".into());
+    }
+    let handles: Vec<*mut c_void> = devices.iter().map(|d| d.handle()).collect();
+    let outs: Vec<*mut f32> = outs.iter().map(|o| o.cast()).collect();
+    check(unsafe {
+        ffi::sd_op_muse_sum_half_finish(
+            handles.as_ptr(),
+            outs.as_ptr(),
+            half_self.as_ptr(),
+            half_inbox.as_ptr(),
+            2,
+            count,
+        )
+    })
 }
 
 /// Submit each device's queued work after both sides of a peer wait have been queued.
@@ -407,34 +475,145 @@ impl Backend {
         check(unsafe { ffi::sd_graph_end(self.handle(), key, i32::from(keep)) })
     }
 
-    /// Queue the graph stored under `key` on every one of `gpus` at once (a thread for each past the
-    /// first): a launch takes host time for every op it holds, so devices that wait on each other
-    /// start together. False when one has none.
+    /// Queue the graph stored under `key` on every one of `gpus` at once using persistent worker
+    /// threads (zero per-launch OS thread spawns): a launch takes host time for every op it holds,
+    /// so devices that wait on each other start together. False when one has none.
     pub fn graph_run_all(gpus: &mut [&mut Backend], key: u64) -> Result<bool> {
-        struct Handle(*mut c_void);
-        // SAFETY: a device handle is used on one thread at a time: each launch's own thread, while
-        // the caller holds every Backend mutably.
-        unsafe impl Send for Handle {}
-        let run = |handle: Handle| -> Result<bool> {
-            // SAFETY: a live handle.
-            let state = unsafe { ffi::sd_graph_run(handle.0, key) };
+        let run = |handle: usize| -> Result<bool> {
+            // SAFETY: a live handle; caller holds every Backend mutably for the duration of this call.
+            let state = unsafe { ffi::sd_graph_run(handle as *mut c_void, key) };
             check(state.min(0))?;
             Ok(state == 0)
         };
-        let mut handles = gpus.iter().map(|gpu| Handle(gpu.handle()));
-        let Some(first) = handles.next() else { return Ok(true) };
-        std::thread::scope(|scope| {
-            let others: Vec<_> = handles.map(|handle| scope.spawn(move || run(handle))).collect();
-            let mut all = run(first);
-            for other in others {
-                let ran = other.join().map_err(|_| "a graph launch panicked".to_string())?;
-                all = match (all, ran) {
-                    (Ok(a), Ok(b)) => Ok(a && b),
-                    (Err(error), _) | (_, Err(error)) => Err(error),
-                };
+        let Some((first, rest)) = gpus.split_first() else { return Ok(true) };
+        let first_handle = first.handle() as usize;
+        if rest.is_empty() {
+            return run(first_handle);
+        }
+        use std::sync::{
+            atomic::{AtomicBool, AtomicU64, Ordering},
+            Arc, Condvar, Mutex, OnceLock,
+        };
+        struct WorkerSlot {
+            req_gen: AtomicU64,
+            done_gen: AtomicU64,
+            sleeping: AtomicBool,
+            dead: AtomicBool,
+            task: Mutex<(usize, u64)>,
+            result: Mutex<Result<bool>>,
+            wake: Condvar,
+        }
+        struct DeathGuard {
+            slot: Arc<WorkerSlot>,
+        }
+        impl Drop for DeathGuard {
+            fn drop(&mut self) {
+                self.slot.dead.store(true, Ordering::Release);
             }
-            all
-        })
+        }
+        struct GraphWorker {
+            slot: Arc<WorkerSlot>,
+            gen: u64,
+        }
+        impl GraphWorker {
+            fn spawn() -> Result<Self> {
+                let slot = Arc::new(WorkerSlot {
+                    req_gen: AtomicU64::new(0),
+                    done_gen: AtomicU64::new(0),
+                    sleeping: AtomicBool::new(false),
+                    dead: AtomicBool::new(false),
+                    task: Mutex::new((0, 0)),
+                    result: Mutex::new(Ok(false)),
+                    wake: Condvar::new(),
+                });
+                let worker_slot = Arc::clone(&slot);
+                std::thread::Builder::new()
+                    .name("straydog-graph-run".into())
+                    .spawn(move || {
+                        let _guard = DeathGuard { slot: Arc::clone(&worker_slot) };
+                        let mut seen = 0u64;
+                        loop {
+                            let mut cur = worker_slot.req_gen.load(Ordering::Acquire);
+                            if cur == seen {
+                                for _ in 0..4096 {
+                                    std::hint::spin_loop();
+                                    cur = worker_slot.req_gen.load(Ordering::Acquire);
+                                    if cur != seen {
+                                        break;
+                                    }
+                                }
+                            }
+                            if cur == seen {
+                                let mut guard = worker_slot.task.lock().unwrap_or_else(|e| e.into_inner());
+                                worker_slot.sleeping.store(true, Ordering::Release);
+                                while worker_slot.req_gen.load(Ordering::Acquire) == seen {
+                                    guard = worker_slot.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                                }
+                                worker_slot.sleeping.store(false, Ordering::Release);
+                                cur = worker_slot.req_gen.load(Ordering::Acquire);
+                            }
+                            seen = cur;
+                            let (handle, k) = *worker_slot.task.lock().unwrap_or_else(|e| e.into_inner());
+                            // SAFETY: live device handle owned exclusively by graph_run_all until done_gen is observed.
+                            let state = unsafe { ffi::sd_graph_run(handle as *mut c_void, k) };
+                            let outcome = check(state.min(0)).map(|()| state == 0);
+                            *worker_slot.result.lock().unwrap_or_else(|e| e.into_inner()) = outcome;
+                            worker_slot.done_gen.store(seen, Ordering::Release);
+                        }
+                    })
+                    .map_err(|error| format!("graph worker spawn failed: {error}"))?;
+                Ok(Self { slot, gen: 0 })
+            }
+            fn is_dead(&self) -> bool {
+                self.slot.dead.load(Ordering::Acquire)
+            }
+            fn dispatch(&mut self, handle: usize, key: u64) {
+                self.gen += 1;
+                {
+                    let mut guard = self.slot.task.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = (handle, key);
+                    self.slot.req_gen.store(self.gen, Ordering::Release);
+                    if self.slot.sleeping.load(Ordering::Acquire) {
+                        self.slot.wake.notify_one();
+                    }
+                }
+            }
+            fn wait(&self) -> Result<bool> {
+                let mut spins = 0u32;
+                while self.slot.done_gen.load(Ordering::Acquire) != self.gen {
+                    if self.slot.dead.load(Ordering::Acquire) {
+                        return Err("a graph launch panicked".into());
+                    }
+                    if spins < 4096 {
+                        spins += 1;
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+                self.slot.result.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            }
+        }
+        static POOL: OnceLock<Mutex<Vec<GraphWorker>>> = OnceLock::new();
+        let pool_lock = POOL.get_or_init(|| Mutex::new(Vec::new()));
+        let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+        pool.retain(|worker| !worker.is_dead());
+        while pool.len() < rest.len() {
+            pool.push(GraphWorker::spawn()?);
+        }
+        for (worker, gpu) in pool.iter_mut().zip(rest.iter()) {
+            worker.dispatch(gpu.handle() as usize, key);
+        }
+        let mut all = run(first_handle);
+        for worker in pool.iter().take(rest.len()) {
+            let ran = worker.wait();
+            all = match (all, ran) {
+                (Ok(a), Ok(b)) => Ok(a && b),
+                (Err(error), _) | (_, Err(error)) => Err(error),
+            };
+        }
+        pool.retain(|worker| !worker.is_dead());
+        all
     }
 
     /// Queue the graph stored under `key`; false when there is none.
@@ -951,6 +1130,15 @@ impl Backend {
         check(unsafe {
             ffi::sd_op_linear_link_sum(self.handle(), weights.pointer.cast_const(), kind as i32, rows, cols, input.cast(), part.cast(),
                                        out.cast())
+        })
+    }
+
+    /// Like [`linear_link_sum`](Self::linear_link_sum), but overwrites `out` (`accumulate = 0`) instead of adding into it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_link_sum_set(&mut self, weights: &Buffer, kind: u32, rows: u64, cols: u64, input: P, part: M, out: M) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_linear_link_sum_set(self.handle(), weights.pointer.cast_const(), kind as i32, rows, cols, input.cast(), part.cast(),
+                                           out.cast())
         })
     }
 
@@ -1590,6 +1778,961 @@ impl Backend {
                 tables.pointer,
                 tables.bytes,
                 split.as_ref().map_or(std::ptr::null(), |s| s),
+            )
+        })
+    }
+
+    /// Muse-Glimmer FP16 KV cache append (linear or SWA ring modulo `cache_rows`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_kv_append(
+        &mut self,
+        k: P,
+        v: P,
+        positions: P,
+        rows: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        k_cache: M,
+        v_cache: M,
+        cache_rows: u64,
+        is_ring: bool,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_kv_append(
+                self.handle(),
+                k.cast(),
+                v.cast(),
+                positions.cast(),
+                rows,
+                kv_heads,
+                head_dim,
+                k_cache,
+                v_cache,
+                cache_rows,
+                c_int::from(is_ring),
+            )
+        })
+    }
+
+    /// Muse-Glimmer Shared-KV FP16 GQA attention (SWA ring when `window > 0`, Full causal when `0`),
+    /// with optional fused `sigmoid(gate)` multiplication and split-K scratch on small batches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_gqa_attention(
+        &mut self,
+        q: P,
+        k_cache: P,
+        v_cache: P,
+        cache_rows: u64,
+        positions: P,
+        window: u64,
+        gate: Option<P>,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        kv_q8: bool,
+        scratch: Option<&Buffer>,
+        out: M,
+    ) -> Result<()> {
+        let (sp, sb) = scratch.map_or((std::ptr::null_mut(), 0), |b| (b.pointer.cast(), b.bytes));
+        check(unsafe {
+            ffi::sd_op_muse_gqa_attention(
+                self.handle(),
+                q.cast(),
+                k_cache,
+                v_cache,
+                cache_rows,
+                positions.cast(),
+                window,
+                gate.map_or(std::ptr::null(), |p| p.cast()),
+                rows,
+                heads,
+                kv_heads,
+                head_dim,
+                scale,
+                c_int::from(kv_q8),
+                sp,
+                sb,
+                out.cast(),
+            )
+        })
+    }
+
+    /// Speculative-tree variant of [`muse_gqa_attention`](Self::muse_gqa_attention) (`rows <= 16`):
+    /// uses `positions` for KV cache slot addresses (`pos0 + i`), `rope_positions` (`pos0 + depth[i]`)
+    /// for logical causal/SWA bounds, and `tree_ancestors[i * 16 + d]` (depth-`d` ancestor node index)
+    /// so every ancestor enters attention at its exact logical tile & lane (100% bitwise parity with `d0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_gqa_attention_tree(
+        &mut self,
+        q: P,
+        k_cache: P,
+        v_cache: P,
+        cache_rows: u64,
+        positions: P,
+        rope_positions: P,
+        tree_ancestors: P,
+        window: u64,
+        gate: Option<P>,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        kv_q8: bool,
+        scratch: Option<&Buffer>,
+        out: M,
+    ) -> Result<()> {
+        let (sp, sb) = scratch.map_or((std::ptr::null_mut(), 0), |b| (b.pointer.cast(), b.bytes));
+        check(unsafe {
+            ffi::sd_op_muse_gqa_attention_tree(
+                self.handle(),
+                q.cast(),
+                k_cache,
+                v_cache,
+                cache_rows,
+                positions.cast(),
+                rope_positions.cast(),
+                tree_ancestors.cast(),
+                window,
+                gate.map_or(std::ptr::null(), |p| p.cast()),
+                rows,
+                heads,
+                kv_heads,
+                head_dim,
+                scale,
+                c_int::from(kv_q8),
+                sp,
+                sb,
+                out.cast(),
+            )
+        })
+    }
+
+    /// Async sequential-position variant of [`muse_gqa_attention`](Self::muse_gqa_attention) for
+    /// prefill (`positions[i] == pos0 + i`): avoids any host readback or stream synchronization.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_gqa_attention_prefill(
+        &mut self,
+        q: P,
+        k_cache: P,
+        v_cache: P,
+        cache_rows: u64,
+        positions: P,
+        pos0: u64,
+        window: u64,
+        gate: Option<P>,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        kv_q8: bool,
+        scratch: Option<&Buffer>,
+        out: M,
+    ) -> Result<()> {
+        let (sp, sb) = scratch.map_or((std::ptr::null_mut(), 0), |b| (b.pointer.cast(), b.bytes));
+        check(unsafe {
+            ffi::sd_op_muse_gqa_attention_prefill(
+                self.handle(),
+                q.cast(),
+                k_cache,
+                v_cache,
+                cache_rows,
+                positions.cast(),
+                pos0,
+                window,
+                gate.map_or(std::ptr::null(), |p| p.cast()),
+                rows,
+                heads,
+                kv_heads,
+                head_dim,
+                scale,
+                c_int::from(kv_q8),
+                sp,
+                sb,
+                out.cast(),
+            )
+        })
+    }
+
+    /// Muse-Glimmer in-place logit scaling and tanh softcapping: `softcap * tanh((x * scale) / softcap)`.
+    pub fn muse_logit_softcap(&mut self, logits: M, count: u64, scale: f32, softcap: f32) -> Result<()> {
+        check(unsafe { ffi::sd_op_muse_logit_softcap(self.handle(), logits.cast(), count, scale, softcap) })
+    }
+
+    /// Muse-Glimmer DFlash2 2-tap grouped dynamic causal convolution (`stage = 0` or `1`, optional residual add).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_dflash_conv(
+        &mut self,
+        x: P,
+        dyn_w: P,
+        base_kernel: P,
+        rows: u64,
+        width: u64,
+        group_size: u64,
+        stage: i32,
+        accumulate: bool,
+        out: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_dflash_conv(
+                self.handle(),
+                x.cast(),
+                dyn_w.cast(),
+                base_kernel.cast(),
+                rows,
+                width,
+                group_size,
+                stage as c_int,
+                c_int::from(accumulate),
+                out.cast(),
+            )
+        })
+    }
+
+    /// PartLink consumer variant of [`muse_dflash_conv`](Self::muse_dflash_conv): waits on peer's
+    /// PartLink inbox and sums `x_part + peer_inbox` directly in registers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_dflash_conv_part(
+        &mut self,
+        channel: u32,
+        x_part: P,
+        dyn_w: P,
+        base_kernel: P,
+        rows: u64,
+        width: u64,
+        group_size: u64,
+        stage: i32,
+        accumulate: bool,
+        out: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_dflash_conv_part(
+                self.handle(),
+                channel as c_int,
+                x_part.cast(),
+                dyn_w.cast(),
+                base_kernel.cast(),
+                rows,
+                width,
+                group_size,
+                stage as c_int,
+                c_int::from(accumulate),
+                out.cast(),
+            )
+        })
+    }
+
+    /// Muse-Glimmer DFlash2 sliding-window GQA over FP16 target KV ring + ephemeral noise block.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_dflash_attn(
+        &mut self,
+        q: P,
+        k_block: P,
+        v_block: P,
+        k_ring: P,
+        v_ring: P,
+        params: P,
+        window: u64,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        causal: bool,
+        scratch: Option<&Buffer>,
+        out: M,
+    ) -> Result<()> {
+        let (scratch_ptr, scratch_bytes) = match scratch {
+            Some(buf) => (buf.base().cast(), buf.bytes),
+            None => (std::ptr::null_mut(), 0),
+        };
+        check(unsafe {
+            ffi::sd_op_muse_dflash_attn(
+                self.handle(),
+                q.cast(),
+                k_block.cast(),
+                v_block.cast(),
+                k_ring,
+                v_ring,
+                params.cast(),
+                window,
+                rows,
+                heads,
+                kv_heads,
+                head_dim,
+                scale,
+                c_int::from(causal),
+                scratch_ptr,
+                scratch_bytes,
+                out.cast(),
+            )
+        })
+    }
+
+    /// Fused Muse-Glimmer QK-RMSNorm + optional interleaved RoPE + FP16 or Q8_0 KV append.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_qk_norm_rope_kv(
+        &mut self,
+        q: M,
+        k: P,
+        v: P,
+        q_norm_w: &Buffer,
+        k_norm_w: &Buffer,
+        positions: P,
+        rope_freqs: Option<&Buffer>,
+        rows: u64,
+        q_heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        eps: f32,
+        k_cache: M,
+        v_cache: M,
+        cache_rows: u64,
+        is_ring: bool,
+        kv_q8: bool,
+    ) -> Result<()> {
+        let (apply_rope, freqs_ptr) = match rope_freqs {
+            Some(buf) => (1, buf.pointer.cast_const().cast()),
+            None => (0, std::ptr::null()),
+        };
+        check(unsafe {
+            ffi::sd_op_muse_qk_norm_rope_kv(
+                self.handle(),
+                q.cast(),
+                k.cast(),
+                v.cast(),
+                q_norm_w.pointer.cast_const().cast(),
+                k_norm_w.pointer.cast_const().cast(),
+                positions.cast(),
+                freqs_ptr,
+                rows,
+                q_heads,
+                kv_heads,
+                head_dim,
+                eps,
+                apply_rope,
+                k_cache,
+                v_cache,
+                cache_rows,
+                c_int::from(is_ring),
+                c_int::from(kv_q8),
+            )
+        })
+    }
+
+    /// Tree-verify variant of [`muse_qk_norm_rope_kv`](Self::muse_qk_norm_rope_kv): rotates Q/K by
+    /// `rope_positions` (`pos0 + depth[row]`) while storing K/V at collision-free `positions` (`pos0 + row`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_qk_norm_rope_kv_tree(
+        &mut self,
+        q: M,
+        k: P,
+        v: P,
+        q_norm_w: &Buffer,
+        k_norm_w: &Buffer,
+        positions: P,
+        rope_positions: P,
+        rope_freqs: Option<&Buffer>,
+        rows: u64,
+        q_heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        eps: f32,
+        k_cache: M,
+        v_cache: M,
+        cache_rows: u64,
+        is_ring: bool,
+        kv_q8: bool,
+    ) -> Result<()> {
+        let (apply_rope, freqs_ptr) = match rope_freqs {
+            Some(buf) => (1, buf.pointer.cast_const().cast()),
+            None => (0, std::ptr::null()),
+        };
+        check(unsafe {
+            ffi::sd_op_muse_qk_norm_rope_kv_tree(
+                self.handle(),
+                q.cast(),
+                k.cast(),
+                v.cast(),
+                q_norm_w.pointer.cast_const().cast(),
+                k_norm_w.pointer.cast_const().cast(),
+                positions.cast(),
+                rope_positions.cast(),
+                freqs_ptr,
+                rows,
+                q_heads,
+                kv_heads,
+                head_dim,
+                eps,
+                apply_rope,
+                k_cache,
+                v_cache,
+                cache_rows,
+                c_int::from(is_ring),
+                c_int::from(kv_q8),
+            )
+        })
+    }
+
+    /// Fused DFlash2 QK-RMSNorm + split-half RoPE (+ optional FP16 ring KV append).
+    /// - Draft mode (`ring == None`): `q = Some((q_buf, q_norm_w, q_heads))`, updates Q and K in-place.
+    /// - Ingest mode (`ring == Some((v, k_ring, v_ring, window))`, `q == None`): updates K/V ring directly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_dflash_qk_norm_rope_kv(
+        &mut self,
+        q: Option<(M, &Buffer, u64)>,
+        k: M,
+        k_norm_w: &Buffer,
+        positions: P,
+        rope_freqs: &Buffer,
+        rows: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        eps: f32,
+        ring: Option<(P, M, M, u64)>,
+    ) -> Result<()> {
+        let (q_ptr, q_w_ptr, q_heads) = match q {
+            Some((qb, qw, qh)) => (qb.cast(), qw.pointer.cast_const().cast(), qh),
+            None => (std::ptr::null_mut(), std::ptr::null(), 0),
+        };
+        let (v_ptr, k_ring_ptr, v_ring_ptr, window) = match ring {
+            Some((vb, kr, vr, win)) => (vb.cast(), kr, vr, win),
+            None => (std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), 0),
+        };
+        check(unsafe {
+            ffi::sd_op_muse_dflash_qk_norm_rope_kv(
+                self.handle(),
+                q_ptr,
+                k.cast(),
+                v_ptr,
+                q_w_ptr,
+                k_norm_w.pointer.cast_const().cast(),
+                positions.cast(),
+                rope_freqs.pointer.cast_const().cast(),
+                rows,
+                q_heads,
+                kv_heads,
+                head_dim,
+                eps,
+                k_ring_ptr,
+                v_ring_ptr,
+                window,
+            )
+        })
+    }
+
+    /// Initialize validated per-layer KV descriptor table on device for [`muse_kv_compact_batch`](Self::muse_kv_compact_batch).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_kv_table_init(
+        &mut self,
+        table_buf: &Buffer,
+        k_caches: &[P],
+        v_caches: &[P],
+        cache_rows: &[u64],
+        is_ring: &[c_int],
+        kv_q8: &[c_int],
+        kv_heads: u64,
+    ) -> Result<()> {
+        let layers = k_caches.len();
+        if v_caches.len() != layers || cache_rows.len() != layers || is_ring.len() != layers || kv_q8.len() != layers {
+            return Err("muse_kv_table_init: layer metadata length mismatch".into());
+        }
+        check(unsafe {
+            ffi::sd_muse_kv_table_init(
+                self.handle(),
+                table_buf.pointer,
+                k_caches.as_ptr(),
+                v_caches.as_ptr(),
+                cache_rows.as_ptr(),
+                is_ring.as_ptr(),
+                kv_q8.as_ptr(),
+                layers as u64,
+                kv_heads,
+            )
+        })
+    }
+
+    /// Compact winning tree path `path[0..keep]` (`0 == path[0] < path[1] < ... < 16`) across all
+    /// layers' FP16 SWA rings and Q8_0 Full KV caches in a single GPU launch.
+    pub fn muse_kv_compact_batch(
+        &mut self,
+        table_buf: &Buffer,
+        layers: u64,
+        kv_heads: u64,
+        pos0: u64,
+        path: &[u32],
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_kv_compact_batch(
+                self.handle(),
+                table_buf.pointer.cast_const(),
+                layers,
+                kv_heads,
+                pos0,
+                path.as_ptr(),
+                path.len() as u64,
+            )
+        })
+    }
+
+    /// Compact winning tree path `path[0..keep]` inside DFlash2 target-layer tap buffer in-place.
+    pub fn muse_tap_compact(
+        &mut self,
+        tap: M,
+        max_rows: u64,
+        feat_dim: u64,
+        path: &[u32],
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_tap_compact(
+                self.handle(),
+                tap.cast(),
+                max_rows,
+                feat_dim,
+                path.as_ptr(),
+                path.len() as u64,
+            )
+        })
+    }
+
+    /// Fused Muse-Glimmer post-RMSNorm + residual add into `x` + optional pre-RMSNorm into `out_normed`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_post_add_pre_norm(
+        &mut self,
+        sub_out: P,
+        post_w: &Buffer,
+        post_eps: f32,
+        x: M,
+        pre_norm: Option<(&Buffer, f32, M)>,
+        rows: u64,
+        width: u64,
+    ) -> Result<()> {
+        let (pre_w, pre_eps, out_normed) = match pre_norm {
+            Some((w, eps, out)) => (w.pointer.cast_const().cast(), eps, out.cast()),
+            None => (std::ptr::null(), 0.0f32, std::ptr::null_mut()),
+        };
+        check(unsafe {
+            ffi::sd_op_muse_post_add_pre_norm(
+                self.handle(),
+                sub_out.cast(),
+                post_w.pointer.cast_const().cast(),
+                post_eps,
+                x.cast(),
+                pre_w,
+                pre_eps,
+                out_normed,
+                rows,
+                width,
+            )
+        })
+    }
+
+    /// PartLink consumer variant of [`muse_post_add_pre_norm`](Self::muse_post_add_pre_norm):
+    /// waits on peer's PartLink inbox, adds `sub_part + peer` directly in registers, and releases
+    /// peer's inbox slot immediately after reading (zero `sub_out` roundtrip).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_post_add_pre_norm_part(
+        &mut self,
+        channel: u32,
+        sub_part: P,
+        post_w: &Buffer,
+        post_eps: f32,
+        x: M,
+        pre_norm: Option<(&Buffer, f32, M)>,
+        rows: u64,
+        width: u64,
+    ) -> Result<()> {
+        let (pre_w, pre_eps, out_normed) = match pre_norm {
+            Some((w, eps, out)) => (w.pointer.cast_const().cast(), eps, out.cast()),
+            None => (std::ptr::null(), 0.0f32, std::ptr::null_mut()),
+        };
+        check(unsafe {
+            ffi::sd_op_muse_post_add_pre_norm_part(
+                self.handle(),
+                channel as c_int,
+                sub_part.cast(),
+                post_w.pointer.cast_const().cast(),
+                post_eps,
+                x.cast(),
+                pre_w,
+                pre_eps,
+                out_normed,
+                rows,
+                width,
+            )
+        })
+    }
+
+    /// Copy `x[rows, width]` into `tap[(r * t_cnt + slot) * width]` in one graph-capturable launch.
+    pub fn muse_tap_copy(
+        &mut self,
+        x: P,
+        tap: M,
+        rows: u64,
+        width: u64,
+        t_cnt: u64,
+        slot: u64,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_tap_copy(self.handle(), x.cast(), tap.cast(), rows, width, t_cnt, slot)
+        })
+    }
+
+    /// Per-row GPU top-K (`k <= 64`) over `logits[rows, cols]` writing `(out_vals, out_ids)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_topk_rows(
+        &mut self,
+        logits: P,
+        rows: u64,
+        cols: u64,
+        k: u64,
+        col_offset: u32,
+        scratch: &Buffer,
+        out_vals: M,
+        out_ids: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_topk_rows(
+                self.handle(),
+                logits.cast(),
+                rows,
+                cols,
+                k,
+                col_offset,
+                scratch.pointer.cast(),
+                scratch.bytes,
+                out_vals.cast(),
+                out_ids.cast(),
+            )
+        })
+    }
+
+    /// Per-row GPU top-K (`k <= 64`) plus exact softmax partition sum `Z = sum_j exp((l_j - max) * inv_temp)`
+    /// written into `out_z[rows]` for exact zero-copy GPU `top_p` / `min_p` verification.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_topk_rows_z(
+        &mut self,
+        logits: P,
+        rows: u64,
+        cols: u64,
+        k: u64,
+        col_offset: u32,
+        inv_temp: f32,
+        scratch: &Buffer,
+        out_vals: M,
+        out_ids: M,
+        out_z: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_topk_rows_z(
+                self.handle(),
+                logits.cast(),
+                rows,
+                cols,
+                k,
+                col_offset,
+                inv_temp,
+                scratch.pointer.cast(),
+                scratch.bytes,
+                out_vals.cast(),
+                out_ids.cast(),
+                out_z.cast(),
+            )
+        })
+    }
+
+    /// Direct FP16 / quantized WMMA multi-matrix dense linear (`1 <= steps <= 16`, up to 4 matrices
+    /// sharing input) for DFlash2, falling back transparently to [`linears`](Self::linears).
+    pub fn muse_wmma_linears(
+        &mut self,
+        items: &[Linear],
+        steps: u64,
+        input_stride: u64,
+        output_stride: u64,
+        scratch: &Buffer,
+    ) -> Result<()> {
+        let raw: Vec<ffi::sd_linear> = items
+            .iter()
+            .map(|item| ffi::sd_linear {
+                weights: item.weights.pointer.cast_const(),
+                kind: item.kind as c_int,
+                rows: item.rows,
+                cols: item.cols,
+                first_row: item.first_row,
+                input: item.input.cast(),
+                output: item.output.cast(),
+            })
+            .collect();
+        check(unsafe {
+            ffi::sd_op_muse_wmma_linears(
+                self.handle(),
+                raw.as_ptr(),
+                raw.len() as u64,
+                steps,
+                input_stride,
+                output_stride,
+                scratch.pointer.cast(),
+                scratch.bytes,
+            )
+        })
+    }
+
+    /// Direct FP16 / quantized WMMA dense linear with fused PartLink send (`1 <= steps <= 16`) for
+    /// DFlash2, falling back transparently to [`linear_send`](Self::linear_send).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_wmma_linear_send(
+        &mut self,
+        channel: u32,
+        weights: &Buffer,
+        kind: u32,
+        rows: u64,
+        cols: u64,
+        input: P,
+        steps: u64,
+        output: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_wmma_linear_send(
+                self.handle(),
+                channel as c_int,
+                weights.pointer.cast_const(),
+                kind as c_int,
+                rows,
+                cols,
+                input.cast(),
+                steps,
+                output.cast(),
+            )
+        })
+    }
+
+    /// Asynchronously DMA-prefetch `bytes` from pinned host state `src_host` into VRAM staging `dst_vram`
+    /// on `helper_stream` (ping-pong `slot` 0 or 1), waiting for prior compute release of `slot`.
+    pub fn muse_dma_prefetch(&mut self, dst_vram: &Buffer, src_host: &Buffer, bytes: u64, slot: u32) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_dma_prefetch(self.handle(), dst_vram.pointer, src_host.pointer, bytes, slot)
+        })
+    }
+
+    /// Order the compute stream after `helper_stream`'s DMA prefetch into `slot` (0 or 1).
+    pub fn muse_dma_wait(&mut self, slot: u32) -> Result<()> {
+        check(unsafe { ffi::sd_op_muse_dma_wait(self.handle(), slot) })
+    }
+
+    /// Signal that the compute stream finished reading `slot` (0 or 1) so `helper_stream` may reuse it.
+    pub fn muse_dma_release(&mut self, slot: u32) -> Result<()> {
+        check(unsafe { ffi::sd_op_muse_dma_release(self.handle(), slot) })
+    }
+
+    /// Muse-Glimmer vision LayerNorm with weight and bias (in-place or out-of-place).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_vision_layer_norm(
+        &mut self,
+        x: P,
+        weight: P,
+        bias: P,
+        rows: u64,
+        width: u64,
+        eps: f32,
+        out: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_vision_layer_norm(
+                self.handle(),
+                x.cast(),
+                weight.cast(),
+                bias.cast(),
+                rows,
+                width,
+                eps,
+                out.cast(),
+            )
+        })
+    }
+
+    /// Muse-Glimmer vision Q/K/V bias add + 2D interleaved RoPE + Q scale -> FP16 `[heads, rows, head_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_vision_bias_rope_qkv(
+        &mut self,
+        q: P,
+        k: P,
+        v: P,
+        bq: P,
+        bk: P,
+        bv: P,
+        pos_w: P,
+        pos_h: P,
+        rows: u64,
+        heads: u64,
+        head_dim: u64,
+        theta: f32,
+        q_out: M,
+        k_out: M,
+        v_out: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_vision_bias_rope_qkv(
+                self.handle(),
+                q.cast(),
+                k.cast(),
+                v.cast(),
+                bq.cast(),
+                bk.cast(),
+                bv.cast(),
+                pos_w.cast(),
+                pos_h.cast(),
+                rows,
+                heads,
+                head_dim,
+                theta,
+                q_out,
+                k_out,
+                v_out,
+            )
+        })
+    }
+
+    /// Muse-Glimmer vision bidirectional attention over one global or multiple contiguous window slices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_vision_attn(
+        &mut self,
+        q: P,
+        k: P,
+        v: P,
+        win_offsets: &[u64],
+        win_lens: &[u64],
+        rows: u64,
+        heads: u64,
+        head_dim: u64,
+        scratch: &Buffer,
+        out: M,
+    ) -> Result<()> {
+        debug_assert_eq!(win_offsets.len(), win_lens.len());
+        check(unsafe {
+            ffi::sd_op_muse_vision_attn(
+                self.handle(),
+                q,
+                k,
+                v,
+                win_offsets.as_ptr(),
+                win_lens.as_ptr(),
+                win_offsets.len() as u64,
+                rows,
+                heads,
+                head_dim,
+                scratch.pointer,
+                scratch.bytes,
+                out.cast(),
+            )
+        })
+    }
+
+    /// Muse-Glimmer vision optional bias add + exact erf GELU.
+    pub fn muse_vision_bias_gelu(
+        &mut self,
+        x: P,
+        bias: Option<P>,
+        rows: u64,
+        width: u64,
+        out: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_vision_bias_gelu(
+                self.handle(),
+                x.cast(),
+                bias.map_or(std::ptr::null(), |b| b.cast()),
+                rows,
+                width,
+                out.cast(),
+            )
+        })
+    }
+
+    /// Muse-Glimmer vision residual add with optional bias: `x += y + bias`.
+    pub fn muse_vision_res_add_bias(
+        &mut self,
+        x: M,
+        y: P,
+        bias: Option<P>,
+        rows: u64,
+        width: u64,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_vision_res_add_bias(
+                self.handle(),
+                x.cast(),
+                y.cast(),
+                bias.map_or(std::ptr::null(), |b| b.cast()),
+                rows,
+                width,
+            )
+        })
+    }
+
+    /// Muse-Glimmer vision inverse window unpermute + 2x2 channel-outer pixel shuffle.
+    pub fn muse_vision_pixel_shuffle(
+        &mut self,
+        x: P,
+        gather: P,
+        n_out: u64,
+        width: u64,
+        out: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_vision_pixel_shuffle(
+                self.handle(),
+                x.cast(),
+                gather.cast(),
+                n_out,
+                width,
+                out.cast(),
+            )
+        })
+    }
+
+    /// Fused SwiGLU (`silu(gate) * up`) directly rounded to packed FP16 (`out_half`), eliminating
+    /// the intermediate F32 write/read and separate `half_rows` cast before FP16 `ffn_down` GEMM.
+    pub fn muse_swiglu_half(
+        &mut self,
+        gate: P,
+        up: P,
+        rows: u64,
+        width: u64,
+        out_half: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_swiglu_half(self.handle(), gate.cast(), up.cast(), rows, width, out_half)
+        })
+    }
+
+    /// Batch stream-ordered KV snapshot/restore transfer for Muse-Glimmer with optional single-sync
+    /// barrier (eliminates 208 per-layer synchronous transfers on checkpoint save/restore).
+    ///
+    /// # Safety
+    /// Every `(dev, host, len)` entry must stay valid and unaliased until a subsequent call with `sync == true` completes.
+    pub unsafe fn muse_kv_transfer_batch(
+        &mut self,
+        dev_ptrs: &[*const c_void],
+        host_ptrs: &[*mut c_void],
+        bytes: &[u64],
+        to_host: bool,
+        sync: bool,
+    ) -> Result<()> {
+        if dev_ptrs.len() != host_ptrs.len() || dev_ptrs.len() != bytes.len() {
+            return Err("muse_kv_transfer_batch length mismatch".into());
+        }
+        check(unsafe {
+            ffi::sd_op_muse_kv_transfer_batch(
+                self.handle(),
+                dev_ptrs.as_ptr(),
+                host_ptrs.as_ptr(),
+                bytes.as_ptr(),
+                dev_ptrs.len() as u64,
+                i32::from(to_host),
+                i32::from(sync),
             )
         })
     }

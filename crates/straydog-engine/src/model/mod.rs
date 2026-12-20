@@ -1386,6 +1386,7 @@ pub struct Settings {
 }
 
 /// A small deterministic generator for sampling (xoshiro256**, seeded by SplitMix64).
+#[derive(Clone)]
 pub struct Rng([u64; 4]);
 
 impl Rng {

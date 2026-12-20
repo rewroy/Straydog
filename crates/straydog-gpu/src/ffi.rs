@@ -1273,6 +1273,16 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_op_sum_devices_half(
+        handles: *const *mut ::std::os::raw::c_void,
+        outs: *const *mut f32,
+        parts: *const *const f32,
+        halves: *const *mut ::std::os::raw::c_void,
+        devices: u64,
+        count: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_op_sum_devices_start(
         handles: *const *mut ::std::os::raw::c_void,
         parts: *const *const f32,
@@ -1619,6 +1629,18 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn sd_op_linear_link_sum(
+        handle: *mut ::std::os::raw::c_void,
+        weights: *const ::std::os::raw::c_void,
+        kind: ::std::os::raw::c_int,
+        rows: u64,
+        cols: u64,
+        input: *const f32,
+        part: *mut f32,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_linear_link_sum_set(
         handle: *mut ::std::os::raw::c_void,
         weights: *const ::std::os::raw::c_void,
         kind: ::std::os::raw::c_int,
@@ -3986,5 +4008,482 @@ unsafe extern "C" {
         tables: *mut ::std::os::raw::c_void,
         table_bytes: u64,
         split: *const sd_nemo_moe_split,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_kv_append(
+        handle: *mut ::std::os::raw::c_void,
+        k: *const f32,
+        v: *const f32,
+        positions: *const i32,
+        rows: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        k_cache: *mut ::std::os::raw::c_void,
+        v_cache: *mut ::std::os::raw::c_void,
+        cache_rows: u64,
+        is_ring: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_qk_norm_rope_kv(
+        handle: *mut ::std::os::raw::c_void,
+        q: *mut f32,
+        k: *const f32,
+        v: *const f32,
+        q_norm_w: *const f32,
+        k_norm_w: *const f32,
+        positions: *const i32,
+        rope_freqs: *const f32,
+        rows: u64,
+        q_heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        eps: f32,
+        apply_rope: ::std::os::raw::c_int,
+        k_cache: *mut ::std::os::raw::c_void,
+        v_cache: *mut ::std::os::raw::c_void,
+        cache_rows: u64,
+        is_ring: ::std::os::raw::c_int,
+        kv_q8: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_qk_norm_rope_kv_tree(
+        handle: *mut ::std::os::raw::c_void,
+        q: *mut f32,
+        k: *const f32,
+        v: *const f32,
+        q_norm_w: *const f32,
+        k_norm_w: *const f32,
+        positions: *const i32,
+        rope_positions: *const i32,
+        rope_freqs: *const f32,
+        rows: u64,
+        q_heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        eps: f32,
+        apply_rope: ::std::os::raw::c_int,
+        k_cache: *mut ::std::os::raw::c_void,
+        v_cache: *mut ::std::os::raw::c_void,
+        cache_rows: u64,
+        is_ring: ::std::os::raw::c_int,
+        kv_q8: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_dflash_qk_norm_rope_kv(
+        handle: *mut ::std::os::raw::c_void,
+        q: *mut f32,
+        k: *mut f32,
+        v: *const f32,
+        q_norm_w: *const f32,
+        k_norm_w: *const f32,
+        positions: *const i32,
+        rope_freqs: *const f32,
+        rows: u64,
+        q_heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        eps: f32,
+        k_ring: *mut ::std::os::raw::c_void,
+        v_ring: *mut ::std::os::raw::c_void,
+        window: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_post_add_pre_norm(
+        handle: *mut ::std::os::raw::c_void,
+        sub_out: *const f32,
+        post_w: *const f32,
+        post_eps: f32,
+        x: *mut f32,
+        pre_w: *const f32,
+        pre_eps: f32,
+        out_normed: *mut f32,
+        rows: u64,
+        width: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_post_add_pre_norm_part(
+        handle: *mut ::std::os::raw::c_void,
+        channel: ::std::os::raw::c_int,
+        sub_part: *const f32,
+        post_w: *const f32,
+        post_eps: f32,
+        x: *mut f32,
+        pre_w: *const f32,
+        pre_eps: f32,
+        out_normed: *mut f32,
+        rows: u64,
+        width: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_tap_copy(
+        handle: *mut ::std::os::raw::c_void,
+        x: *const f32,
+        tap: *mut f32,
+        rows: u64,
+        width: u64,
+        t_cnt: u64,
+        slot: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_tap_compact(
+        handle: *mut ::std::os::raw::c_void,
+        tap: *mut f32,
+        max_rows: u64,
+        feat_dim: u64,
+        path: *const u32,
+        keep: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_muse_kv_table_init(
+        handle: *mut ::std::os::raw::c_void,
+        table_buf: *mut ::std::os::raw::c_void,
+        k_caches: *const *const ::std::os::raw::c_void,
+        v_caches: *const *const ::std::os::raw::c_void,
+        cache_rows: *const u64,
+        is_ring: *const ::std::os::raw::c_int,
+        kv_q8: *const ::std::os::raw::c_int,
+        layers: u64,
+        kv_heads: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_kv_compact_batch(
+        handle: *mut ::std::os::raw::c_void,
+        table_buf: *const ::std::os::raw::c_void,
+        layers: u64,
+        kv_heads: u64,
+        pos0: u64,
+        path: *const u32,
+        keep: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_gqa_attention(
+        handle: *mut ::std::os::raw::c_void,
+        q: *const f32,
+        k_cache: *const ::std::os::raw::c_void,
+        v_cache: *const ::std::os::raw::c_void,
+        cache_rows: u64,
+        positions: *const i32,
+        window: u64,
+        gate: *const f32,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        kv_q8: ::std::os::raw::c_int,
+        scratch: *mut f32,
+        scratch_bytes: u64,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_gqa_attention_tree(
+        handle: *mut ::std::os::raw::c_void,
+        q: *const f32,
+        k_cache: *const ::std::os::raw::c_void,
+        v_cache: *const ::std::os::raw::c_void,
+        cache_rows: u64,
+        positions: *const i32,
+        rope_positions: *const i32,
+        tree_ancestors: *const u8,
+        window: u64,
+        gate: *const f32,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        kv_q8: ::std::os::raw::c_int,
+        scratch: *mut f32,
+        scratch_bytes: u64,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_gqa_attention_prefill(
+        handle: *mut ::std::os::raw::c_void,
+        q: *const f32,
+        k_cache: *const ::std::os::raw::c_void,
+        v_cache: *const ::std::os::raw::c_void,
+        cache_rows: u64,
+        positions: *const i32,
+        pos0: u64,
+        window: u64,
+        gate: *const f32,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        kv_q8: ::std::os::raw::c_int,
+        scratch: *mut f32,
+        scratch_bytes: u64,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_logit_softcap(
+        handle: *mut ::std::os::raw::c_void,
+        logits: *mut f32,
+        count: u64,
+        scale: f32,
+        softcap: f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_dflash_conv(
+        handle: *mut ::std::os::raw::c_void,
+        x: *const f32,
+        dyn_: *const f32,
+        base_kernel: *const f32,
+        rows: u64,
+        width: u64,
+        group_size: u64,
+        stage: ::std::os::raw::c_int,
+        accumulate: ::std::os::raw::c_int,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_dflash_conv_part(
+        handle: *mut ::std::os::raw::c_void,
+        channel: ::std::os::raw::c_int,
+        x_part: *const f32,
+        dyn_: *const f32,
+        base_kernel: *const f32,
+        rows: u64,
+        width: u64,
+        group_size: u64,
+        stage: ::std::os::raw::c_int,
+        accumulate: ::std::os::raw::c_int,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_dflash_attn(
+        handle: *mut ::std::os::raw::c_void,
+        q: *const f32,
+        k_block: *const f32,
+        v_block: *const f32,
+        k_ring: *const ::std::os::raw::c_void,
+        v_ring: *const ::std::os::raw::c_void,
+        params: *const u64,
+        window: u64,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        causal: ::std::os::raw::c_int,
+        scratch: *mut f32,
+        scratch_bytes: u64,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_topk_rows(
+        handle: *mut ::std::os::raw::c_void,
+        logits: *const f32,
+        rows: u64,
+        cols: u64,
+        k: u64,
+        col_offset: u32,
+        scratch: *mut f32,
+        scratch_bytes: u64,
+        out_vals: *mut f32,
+        out_ids: *mut u32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_topk_rows_z(
+        handle: *mut ::std::os::raw::c_void,
+        logits: *const f32,
+        rows: u64,
+        cols: u64,
+        k: u64,
+        col_offset: u32,
+        inv_temp: f32,
+        scratch: *mut f32,
+        scratch_bytes: u64,
+        out_vals: *mut f32,
+        out_ids: *mut u32,
+        out_z: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_wmma_linears(
+        handle: *mut ::std::os::raw::c_void,
+        items: *const sd_linear,
+        count: u64,
+        steps: u64,
+        input_stride: u64,
+        output_stride: u64,
+        scratch: *mut f32,
+        scratch_bytes: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_wmma_linear_send(
+        handle: *mut ::std::os::raw::c_void,
+        channel: ::std::os::raw::c_int,
+        weights: *const ::std::os::raw::c_void,
+        kind: ::std::os::raw::c_int,
+        rows: u64,
+        cols: u64,
+        input: *const f32,
+        steps: u64,
+        output: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_dma_prefetch(
+        handle: *mut ::std::os::raw::c_void,
+        dst_vram: *mut ::std::os::raw::c_void,
+        src_host_state: *const ::std::os::raw::c_void,
+        bytes: u64,
+        slot: u32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_dma_wait(
+        handle: *mut ::std::os::raw::c_void,
+        slot: u32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_dma_release(
+        handle: *mut ::std::os::raw::c_void,
+        slot: u32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_vision_layer_norm(
+        handle: *mut ::std::os::raw::c_void,
+        x: *const f32,
+        weight: *const f32,
+        bias: *const f32,
+        rows: u64,
+        width: u64,
+        eps: f32,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_vision_bias_rope_qkv(
+        handle: *mut ::std::os::raw::c_void,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        bq: *const f32,
+        bk: *const f32,
+        bv: *const f32,
+        pos_w: *const i32,
+        pos_h: *const i32,
+        rows: u64,
+        heads: u64,
+        head_dim: u64,
+        theta: f32,
+        q_out: *mut ::std::os::raw::c_void,
+        k_out: *mut ::std::os::raw::c_void,
+        v_out: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_vision_attn(
+        handle: *mut ::std::os::raw::c_void,
+        q: *const ::std::os::raw::c_void,
+        k: *const ::std::os::raw::c_void,
+        v: *const ::std::os::raw::c_void,
+        win_offsets: *const u64,
+        win_lens: *const u64,
+        n_windows: u64,
+        rows: u64,
+        heads: u64,
+        head_dim: u64,
+        scratch: *mut ::std::os::raw::c_void,
+        scratch_bytes: u64,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_vision_bias_gelu(
+        handle: *mut ::std::os::raw::c_void,
+        x: *const f32,
+        bias: *const f32,
+        rows: u64,
+        width: u64,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_vision_res_add_bias(
+        handle: *mut ::std::os::raw::c_void,
+        x: *mut f32,
+        y: *const f32,
+        bias: *const f32,
+        rows: u64,
+        width: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_vision_pixel_shuffle(
+        handle: *mut ::std::os::raw::c_void,
+        x: *const f32,
+        gather: *const i32,
+        n_out: u64,
+        width: u64,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_kv_transfer_batch(
+        handle: *mut ::std::os::raw::c_void,
+        dev_ptrs: *const *const ::std::os::raw::c_void,
+        host_ptrs: *const *mut ::std::os::raw::c_void,
+        bytes: *const u64,
+        count: u64,
+        to_host: ::std::os::raw::c_int,
+        sync: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_swiglu_half(
+        handle: *mut ::std::os::raw::c_void,
+        gate: *const f32,
+        up: *const f32,
+        rows: u64,
+        width: u64,
+        out_half: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_sum_half_start(
+        handles: *const *mut ::std::os::raw::c_void,
+        parts: *const *const f32,
+        half_self: *const *mut ::std::os::raw::c_void,
+        half_inbox: *const *mut ::std::os::raw::c_void,
+        devices: u64,
+        count: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_sum_half_finish(
+        handles: *const *mut ::std::os::raw::c_void,
+        outs: *const *mut f32,
+        half_self: *const *const ::std::os::raw::c_void,
+        half_inbox: *const *const ::std::os::raw::c_void,
+        devices: u64,
+        count: u64,
     ) -> ::std::os::raw::c_int;
 }

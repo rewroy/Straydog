@@ -141,3 +141,56 @@ __device__ inline void link_tail(const LinkTail& tail) {
         }
     }
 }
+
+// ---- Parts sent as they form (a part link: device_link.hpp, sd_link_parts) ----
+struct PartRead {
+    const float* inbox;     // this device's inbox: two slots of capacity floats, the other writes
+    uint32_t* state;        // [0] sums sent, [1] its flag, [2] a failed wait, [3] producer blocks in,
+                            // [4] the other's reads of its sums, [5] consumer blocks done reading
+    uint32_t* peer_reads;   // the other's state[4]
+    uint32_t capacity;
+    uint64_t timeout;
+};
+
+__device__ inline uint32_t part_wait(const PartRead& link) {
+    const uint32_t n = *static_cast<volatile uint32_t*>(link.state);
+    const uint64_t start = peer_clock();
+    for (;;) {
+        const uint32_t sent = peer_flag_load(link.state + 1), read = peer_flag_load(link.state + 4);
+        if (int32_t(sent - n) >= 0 && int32_t(read - (n - 1)) >= 0) break;
+        if (*static_cast<volatile uint32_t*>(link.state + 2) || peer_clock() - start > link.timeout) {
+            link.state[2] = n;
+            break;
+        }
+#if defined(__HIPCC__)
+        __builtin_amdgcn_s_sleep(1);
+#endif
+    }
+#if defined(__HIPCC__)
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+#else
+    __threadfence_system();
+#endif
+    return n;
+}
+
+__device__ inline void part_read_done(const PartRead& link, uint32_t n) {
+    if (atomicAdd(link.state + 5, 1u) != gridDim.x * gridDim.y - 1) return;
+    link.state[5] = 0;
+    peer_store(link.peer_reads, n);
+}
+
+inline PartLink& part_link(Device& d, int channel) {
+    if (!d.part_peer || channel < 0 || channel >= int(sizeof(d.part_links) / sizeof(d.part_links[0])))
+        throw std::runtime_error("no Straydog part link");
+    return d.part_links[channel];
+}
+inline LinkTail part_send_tail(Device& d, int channel) {
+    PartLink& link = part_link(d, channel);
+    return LinkTail{nullptr, 0, link.state, link.peer_state + 1, link.peer_inbox, link.inbox, uint32_t(link.capacity), 0,
+                    d.await_timeout, nullptr};
+}
+inline PartRead part_read(Device& d, int channel) {
+    PartLink& link = part_link(d, channel);
+    return PartRead{link.inbox, link.state, link.peer_state + 4, uint32_t(link.capacity), d.await_timeout};
+}

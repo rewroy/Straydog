@@ -124,8 +124,8 @@ pub struct Options {
     /// Qwen3.8-Flash-Next's vision encoder and projector, mmproj-Qwen3.8-Flash-Next-BF16.gguf: it reads images with it [default: a mmproj-*.gguf in the model's directory or the one above it]. DeepSeek-V4.1 keeps its own beside its shards
     #[arg(long = "mmproj", env = "STRAYDOG_MODEL_VISION", value_name = "FILE")]
     pub model_vision: Option<PathBuf>,
-    /// Speculative drafts per pass, 0 turns speculation off (DeepSeek-V4.1's and Inkling-2-Mini's DSpark drafter too) [default: 7 with DFlash2, 3 with MTP]
-    #[arg(long, env = "STRAYDOG_DRAFT_MAX", value_name = "N", value_parser = clap::value_parser!(u8).range(0..=7))]
+    /// Speculative drafts per pass, 0 turns speculation off (DeepSeek-V4.1's and Inkling-2-Mini's DSpark drafter too) [default: 7 with DFlash2, 5 with Muse-Glimmer DFlash2, 3 with MTP]
+    #[arg(long, env = "STRAYDOG_DRAFT_MAX", value_name = "N", value_parser = clap::value_parser!(u8).range(0..=15))]
     pub draft_max: Option<u8>,
     /// Context in tokens, at most the model's own: Qwen3.8-Flash-Next's and Qwen4-35B-A3B's 262144, DeepSeek-V4.1-Flash's and Inkling-2-Mini's 1048576 [default: 262144]
     #[arg(short = 'c', long, env = "STRAYDOG_CTX_SIZE", value_name = "N")]
@@ -565,7 +565,11 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
         Some(dir) => dir.canonicalize().map_err(|exc| format!("data directory {}: {exc}", dir.display()))?,
         None => bundle::default_data_dir(&model),
     };
-    if on_demand && options.model_draft.is_some() {
+    let arch = if on_demand { bundle::architecture_of(id)? } else { String::new() };
+    let deepseek = arch == "deepseek41";
+    let nemochonk = arch == "nemochonk";
+    let muse = arch == "muse-glimmer";
+    if on_demand && !muse && options.model_draft.is_some() {
         return Err(format!("the {id} bundle has no MTP drafter"));
     }
     if options.expert_ram.is_some_and(|gib| !(0.0..=4096.0).contains(&gib)) {
@@ -574,7 +578,11 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     let model_draft = match options.model_draft {
         Some(path) => {
             let path = path.canonicalize().map_err(|exc| format!("drafter {}: {exc}", path.display()))?;
-            Some(if path.is_file() { drafter_directory(&path)? } else { path })
+            if muse {
+                Some(path)
+            } else {
+                Some(if path.is_file() { drafter_directory(&path)? } else { path })
+            }
         }
         // (a model whose own GGUF holds its MTP layer, Qwen4's, drafts with it unless --draft-max 0: the drafter is the model's
         // folder, as `straydog setup` writes it)
@@ -583,23 +591,36 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
         }
         None => None,
     };
-    // (the bundle's model's DFlash2 drafter in the drafter's directory: Qwen3.8-Flash-Next's or Qwen4-35B-A3B's)
-    let is_dflash2 = model_draft.as_deref().is_some_and(|dir| {
+    // (the bundle's model's DFlash2 drafter in the drafter's directory: Qwen3.8-Flash-Next's, Qwen4-35B-A3B's, or Muse-Glimmer's)
+    let is_dflash2 = muse || model_draft.as_deref().is_some_and(|dir| {
         straydog_engine::dflash2::for_model(id.model).is_some_and(|drafter| dir.join(drafter.file_name).is_file())
     });
-    let max_drafts = if is_dflash2 { straydog_engine::dflash2::MAX_DRAFTS as u8 } else { 3 };
-    let draft_max = options.draft_max.unwrap_or(if model_draft.is_some() { max_drafts } else { 0 });
+    let max_drafts = if muse {
+        (straydog_engine::arch::muse_glimmer::engine::MAX_VERIFY_ROWS - 1) as u8
+    } else if is_dflash2 {
+        straydog_engine::dflash2::MAX_DRAFTS as u8
+    } else {
+        3
+    };
+    let draft_max = options.draft_max.unwrap_or(if muse {
+        straydog_engine::arch::muse_glimmer::dflash::DEFAULT_MUSE_DRAFTS as u8
+    } else if model_draft.is_some() {
+        max_drafts
+    } else {
+        0
+    });
     if draft_max > max_drafts {
         return Err(format!(
             "--draft-max must be at most {max_drafts}{}",
             if is_dflash2 { "" } else { " (up to 7 with a DFlash2 drafter)" }
         ));
     }
-    if on_demand && options.model_vision.is_some() {
+    if on_demand && !muse && options.model_vision.is_some() {
         return Err(format!("the {id} bundle keeps its own vision encoder beside its shards: it takes no --mmproj"));
     }
     let model_vision = match options.model_vision {
         Some(path) => Some(path.canonicalize().map_err(|exc| format!("vision encoder {}: {exc}", path.display()))?),
+        None if muse => straydog_engine::muse_vision::find_mmproj(&model),
         None if on_demand => None,
         None => bundle::qwen_vision_in(&model, id.model),
     };
@@ -619,9 +640,6 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
             return Err(format!("--vram gives {} budgets for {} GPUs: give one, or one per GPU", gib.len(), gpu.len()));
         }
     }
-    let arch = if on_demand { bundle::architecture_of(id)? } else { String::new() };
-    let deepseek = arch == "deepseek41";
-    let nemochonk = arch == "nemochonk";
     if options.batch_size.is_some_and(|batch| batch > 4096) && !deepseek {
         return Err("--batch-size above 4096 is for DeepSeek-V4.1 alone".into());
     }
@@ -638,8 +656,8 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     let total = vram.bytes(gpu.len()).map(|bytes| bytes.iter().sum::<u64>());
     let batch_derived = options.batch_size.is_none();
     let batch_size = options.batch_size.or(match total {
-        // (DeepSeek-V4.1 and NemoChonk choose their own batch from what the GPUs' memory holds)
-        _ if deepseek || nemochonk => None,
+        // (DeepSeek-V4.1, NemoChonk, and Muse-Glimmer choose their own batch from what the GPUs' memory holds)
+        _ if deepseek || nemochonk || muse => None,
         _ if on_demand => Some(4096),
         // (Qwen3.8 on two R9700s: 4096 rows a batch read a 20K or 60K prompt 7-12% slower than 2048 on 2026-10-29; on 2026-11-12, served,
         // one run each, 4096 against 2048: 8K 1.95 -> 1.75 s, 32K 7.10 -> 6.81 s, 95K 22.83 -> 21.63 s, 242K 66.1 -> 62.6 s, decode the same)

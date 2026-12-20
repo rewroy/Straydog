@@ -241,6 +241,14 @@ const __half* kept_expansion(Device& d, const Matrix& matrix) {
 void op_linear_half(Device& d, const Matrix& matrix, const __half* half_input, size_t steps, float* output, size_t output_stride,
                     float* scratch, size_t scratch_bytes) {
     const size_t rows = matrix.rows, cols = matrix.cols, row_bytes = matrix.row_bytes;
+    if (matrix.kind == 1 && (row_bytes & 1u) == 0 && row_bytes >= cols * 2) {
+        const float alpha = 1, beta = 0;
+        blas_check(hipblasGemmEx(d.blas, HIPBLAS_OP_T, HIPBLAS_OP_N, int(rows), int(steps), int(cols), &alpha,
+                                 reinterpret_cast<const __half*>(matrix.data), HIP_R_16F, int(row_bytes / 2),
+                                 half_input, HIP_R_16F, int(cols), &beta, output, HIP_R_32F, int(output_stride),
+                                 HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+        return;
+    }
     if (const __half* kept = kept_expansion(d, matrix)) {
         const float alpha = 1, beta = 0;
         blas_check(hipblasGemmEx(d.blas, HIPBLAS_OP_T, HIPBLAS_OP_N, int(rows), int(steps), int(cols), &alpha, kept, HIP_R_16F, int(cols),
@@ -248,7 +256,8 @@ void op_linear_half(Device& d, const Matrix& matrix, const __half* half_input, s
                                  HIPBLAS_GEMM_DEFAULT));
         return;
     }
-    const size_t piece = std::min(rows, scratch_bytes / (cols * 2));
+    size_t piece = std::min(rows, scratch_bytes / (cols * 2));
+    if (piece < rows && piece >= 64) piece &= ~size_t(63);
     if (!piece) throw std::runtime_error("Straydog op: GEMM scratch holds no row");
     const float alpha = 1, beta = 0;
     for (size_t done = 0; done < rows; done += piece) {
@@ -282,25 +291,34 @@ inline StagedHalfInput stage_half_gemm_input(Device& d, const float* input, size
     return {half_input, scratch_bytes - input_bytes};
 }
 
+
 void op_linear(Device& d, const uint8_t* weights, int kind, size_t rows, size_t cols, size_t first,
                const float* input, size_t input_stride, size_t steps, float* output, size_t output_stride,
                float* scratch, size_t scratch_bytes, int precision = -1) {
     const size_t row_bytes = matrix_row_bytes(kind, cols);
     const Matrix matrix{weights + first * row_bytes, row_bytes, rows, cols, 0, 0, 0, kind};
-    if (steps <= size_t(gemv_verify_vectors)) {
+    const bool use_half = precision < 0 ? d.half_gemm : precision != 0;
+    const bool q8_fast = d.q8_wide && gemv_q8_wide_kind(kind);
+    const size_t gemv_limit = q8_fast ? size_t(gemv_wide_vectors) : size_t(gemv_verify_vectors);
+    if (steps <= gemv_limit) {
         if (steps == 1) gemv(d, &matrix, 1, input, output, 1, 0, 0, {}, op_lanes);
         else gemv(d, &matrix, 1, input, output, steps, input_stride, output_stride, {}, op_lanes);   // strides in values
+        return;
+    }
+    if (steps <= 16 && q8_fast &&
+        gemv_q8_wide_try(d, &matrix, 1, input, output, steps, input_stride, output_stride, nullptr, op_lanes)) {
         return;
     }
     if (!d.blas) throw std::runtime_error("Straydog op: GEMM needs a BLAS handle");
     // -1 retains the device policy; explicit 0/1 selects one op without changing the device
     // or its graph cache. Small-row GEMV above is identical for every policy.
-    if (precision < 0 ? d.half_gemm : precision != 0) {
+    if (use_half) {
         const StagedHalfInput half = stage_half_gemm_input(d, input, input_stride, cols, steps, scratch, scratch_bytes);
         op_linear_half(d, matrix, half.rows, steps, output, output_stride, scratch, half.scratch_bytes);
         return;
     }
-    const size_t piece = std::min(rows, scratch_bytes / (cols * 4));
+    size_t piece = std::min(rows, scratch_bytes / (cols * 4));
+    if (piece < rows && piece >= 64) piece &= ~size_t(63);
     if (!piece) throw std::runtime_error("Straydog op: GEMM scratch holds no row");
     const float alpha = 1, beta = 0;
     for (size_t done = 0; done < rows; done += piece) {

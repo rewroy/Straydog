@@ -69,6 +69,9 @@ impl Metadata {
 /// outside the usual characters: DeepSeek-V4.1's separate Engram tables.
 pub const SIDECAR_ARCHITECTURES: [&str; 2] = ["deepseek41-engram", "deepseek41-vision"];
 
+/// Main model architectures whose GGUF `general.architecture` contains a hyphen.
+const HYPHENATED_ARCHITECTURES: [&str; 1] = ["muse-glimmer"];
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelHeader {
     /// `general.architecture`; which ones are supported is the engine's decision.
@@ -282,7 +285,8 @@ pub fn inspect<R: Read + Seek>(reader: &mut R) -> io::Result<ModelHeader> {
             if (!value.is_empty()
                 && value.len() <= 64
                 && value.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'))
-                || SIDECAR_ARCHITECTURES.contains(&value.as_str()) =>
+                || SIDECAR_ARCHITECTURES.contains(&value.as_str())
+                || HYPHENATED_ARCHITECTURES.contains(&value.as_str()) =>
         {
             value.clone()
         }

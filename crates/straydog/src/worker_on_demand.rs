@@ -34,6 +34,8 @@ struct Loaded<E: Engines> {
     inkling: bool,
     /// Whether the model is NemoChonk (Mistral Tekken v15 `[THINK]`/`[/THINK]`/`[TOOL_CALLS]` markup).
     nemochonk: bool,
+    /// Whether the model is Muse-Glimmer (`<|start|>assistant to=...<|message|>...<|eom|>/<|eot|>` markup).
+    muse: bool,
     /// The span rows of the images encoded last (by their bytes' digest), newest last, with each one's shape: a
     /// conversation sends its images again with every turn.
     encoded: Vec<([u8; 32], Arc<Vec<f32>>, images::Shape)>,
@@ -155,6 +157,9 @@ pub(crate) fn main(args: &WorkerArgs, plan: &Plan, output: Output, report: &(dyn
         straydog_engine::arch::nemochonk::ARCHITECTURE => run::<straydog_engine::arch::nemochonk::serve::Engines>(
             args, plan, output, report, straydog_engine::arch::nemochonk::serve::place,
         ),
+        straydog_engine::arch::muse_glimmer::ARCHITECTURE => run::<straydog_engine::arch::muse_glimmer::serve::Engines>(
+            args, plan, output, report, straydog_engine::arch::muse_glimmer::serve::place,
+        ),
         other => Err(format!("no engine for the {other} architecture")),
     }
 }
@@ -163,18 +168,26 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                              place: Place<E>) -> Result<(), String> {
     let data_dir = args.data_dir.as_deref().ok_or("a bundle read on demand needs its data directory (the verity trees)")?;
     let host_memory_bytes = if args.host_memory_bytes > 0 { args.host_memory_bytes } else { straydog_engine::host::host_memory_bytes() };
+    let arch = bundle::architecture_of(args.bundle()?)?;
     let settings = Settings {
         devices: args.devices.clone(),
         split_mode: plan.split,
         vram_bytes: plan.budgets.clone(),
         context: args.context,
-        // (0: the architecture's own choice, from the memory it has: DeepSeek-V4.1's)
-        batch: if args.prefill_batch_size == "auto" && bundle::architecture_of(args.bundle()?)? == "deepseek41" { 0 } else { plan.batch },
+        // (0: the architecture's own choice, from the memory it has)
+        batch: if args.prefill_batch_size == "auto" && matches!(arch.as_str(), "deepseek41" | "nemochonk" | "muse-glimmer") {
+            0
+        } else {
+            plan.batch
+        },
         host_expert_bytes: args.host_expert_bytes,
         host_memory_bytes,
         row_cache_bytes: args.row_cache_bytes.unwrap_or(straydog_engine::rows::DEFAULT_CACHE_BYTES),
         half_gemm: args.gemm == "fp16",
         drafts: !args.no_drafts,
+        draft_max: args.speculative,
+        drafter: args.drafter.clone(),
+        mmproj: args.mmproj.clone(),
     };
     let (jobs, queue) = mpsc::channel::<Job>();
     let (loaded, ready) = mpsc::channel::<Result<(Value, Arc<Text>), String>>();
@@ -379,7 +392,13 @@ fn load<E: Engines>(args: &WorkerArgs, data_dir: &Path, settings: &Settings, rep
     report("warm", 0, 0);
     let warming = Instant::now();
     // One short prompt and a token, so no request pays for the first passes' setup.
-    model.generate(&[0, 1000, 2000, 3000], 2, &Sampling::GREEDY, 0, &|| false, &mut |_, _| {}, &mut |_| {})?;
+    // For Muse-Glimmer, warm 16 tokens so BLAS GEMM and BLAS-Flash-GQA kernels compile at startup even with --draft-max 0.
+    let warm_prompt: &[u32] = if architecture == straydog_engine::arch::muse_glimmer::ARCHITECTURE {
+        &[0, 1000, 2000, 3000, 0, 1000, 2000, 3000, 0, 1000, 2000, 3000, 0, 1000, 2000, 3000]
+    } else {
+        &[0, 1000, 2000, 3000]
+    };
+    model.generate(warm_prompt, 2, &Sampling::GREEDY, 0, &|| false, &mut |_, _| {}, &mut |_| {})?;
     model.reset();
     // (the runtime has what it keeps beside the counted buffers now: the VRAM left over is slots)
     model.lend_spare()?;
@@ -399,13 +418,19 @@ fn load<E: Engines>(args: &WorkerArgs, data_dir: &Path, settings: &Settings, rep
             "nemochonk checkpoint 1 mode {} devices {}",
             model.placement["mode"], model.placement["devices"]
         )
+    } else if architecture == straydog_engine::arch::muse_glimmer::ARCHITECTURE {
+        format!(
+            "muse-glimmer checkpoint 1 mode {} devices {}",
+            model.placement["mode"], model.placement["devices"]
+        )
     } else {
         format!("{KEPT_LAYOUT} layers {}", model.placement["layers"])
     };
     let frame = json!({
         "event": "ready", "protocol": 1, "engine": "Straydog",
         "model": id.model, "provider": id.provider, "architecture": architecture,
-        "quantization": id.quant, "context": model.context, "state_bytes": model.state_bytes, "speculative_drafts": 0,
+        "quantization": id.quant, "context": model.context, "state_bytes": model.state_bytes,
+        "speculative_drafts": model.placement["dflash2"]["max_drafts"].as_u64().unwrap_or(0),
         "speculation": speculation(&model.placement),
         "placement": model.placement,
         "sampling": {"temperature": card.temperature, "top_k": card.top_k, "top_p": card.top_p, "min_p": card.min_p,
@@ -420,7 +445,8 @@ fn load<E: Engines>(args: &WorkerArgs, data_dir: &Path, settings: &Settings, rep
     });
     let inkling = architecture == straydog_engine::arch::inkling2::ARCHITECTURE;
     let nemochonk = architecture == straydog_engine::arch::nemochonk::ARCHITECTURE;
-    Ok((Loaded { model, template, efforts, inkling, nemochonk, encoded: Vec::new() }, frame, Arc::new(text)))
+    let muse = architecture == straydog_engine::arch::muse_glimmer::ARCHITECTURE;
+    Ok((Loaded { model, template, efforts, inkling, nemochonk, muse, encoded: Vec::new() }, frame, Arc::new(text)))
 }
 
 /// The speculation a served model runs, as its ready frame says: DSpark when it is placed (the most
@@ -431,6 +457,9 @@ fn speculation(placement: &Value) -> Value {
     if let Some(kept) = placement["dspark"]["resident"].as_array() {
         let drafts = straydog_engine::arch::deepseek41::drafter::MAX_SLOTS - 1;
         kinds.push(json!({"kind": "dspark", "drafts": drafts, "resident": kept}));
+    }
+    if let Some(drafts) = placement["dflash2"]["max_drafts"].as_u64() {
+        kinds.push(json!({"kind": "dflash2", "drafts": drafts}));
     }
     kinds.push(json!({"kind": "lookup"}));
     Value::Array(kinds)
@@ -507,6 +536,21 @@ impl<E: Engines> Loaded<E> {
                 Some(_) => return Err(refused("invalid Straydog reasoning effort")),
             };
             variables.push(("reasoning_effort", Py::Str(effort.into())));
+        } else if self.muse {
+            // Muse-Glimmer's chat template expects bos_token and reasoning_effort in ["low", "medium", "high", "xhigh"].
+            variables.push(("bos_token", Py::Str("<|begin_of_text|>".into())));
+            let effort = match body.get("reasoning_effort") {
+                None | Some(Py::Null) => "xhigh",
+                Some(Py::Str(level)) => match level.as_str() {
+                    "none" | "off" | "minimal" | "low" => "low",
+                    "medium" => "medium",
+                    "high" => "high",
+                    "max" | "xhigh" => "xhigh",
+                    _ => return Err(refused("invalid Straydog reasoning effort")),
+                },
+                Some(_) => return Err(refused("invalid Straydog reasoning effort")),
+            };
+            variables.push(("reasoning_effort", Py::Str(effort.into())));
         } else {
             // Inkling-2-Mini's template takes the level by its own name (none, minimal, low, medium, high, xhigh) and writes it as the
             // thinking effort the model is told; the API has checked the name. Without one, the template's own default (0.9, high).
@@ -526,8 +570,14 @@ impl<E: Engines> Loaded<E> {
         let unreasoned = thinking && matches!(body.get("reasoning"), Some(Py::Bool(false)));
         let prompt = if unreasoned && prompt.ends_with(THINK_OPEN) { prompt + THINK_CLOSE } else { prompt };
         let thinking = thinking && !unreasoned;
-        // (Inkling-2-Mini's image parts are opened as images: its template wrote each marker's part as a text part)
-        let prompt = if self.inkling && !images.is_empty() { images::inkling_prompt(&prompt).map_err(refused)? } else { prompt };
+        // (Inkling-2-Mini's image parts are opened as images; Muse-Glimmer wraps each image marker in <|image_start|>...<|image_end|>)
+        let prompt = if self.inkling && !images.is_empty() {
+            images::inkling_prompt(&prompt).map_err(refused)?
+        } else if self.muse && !images.is_empty() {
+            images::muse_prompt(&prompt)
+        } else {
+            prompt
+        };
         let pieces = images::pieces(&prompt, images.len()).map_err(refused)?;
         // (one whose rows are kept is not decoded again: its plan says how long its span is)
         // (one named by its digest is one whose rows are kept, or the request is sent again with its bytes: refused before any is decoded)
@@ -548,6 +598,7 @@ impl<E: Engines> Loaded<E> {
                     match kept_plan(&digest) {
                         Some(plan) => Ok(images::known(digest, plan)),
                         None if self.inkling => images::prepare_inkling(bytes),
+                        None if self.muse => images::prepare_muse(bytes),
                         None => images::prepare(bytes),
                     }
                 }
@@ -597,7 +648,7 @@ impl<E: Engines> Loaded<E> {
         let image_started = Instant::now();
         // (an image covered by a checkpoint needs no rows, as even a VOID_PASS retry from checkpoints skips past it;
         //  for Inkling, which never retries a void pass, the live held prefix is also safe to skip)
-        let held = if self.inkling { self.model.held_prefix(&ids) } else { self.model.checkpointed_prefix(&ids) };
+        let held = if self.inkling || self.muse { self.model.held_prefix(&ids) } else { self.model.checkpointed_prefix(&ids) };
         let rows = self.image_rows(&images, &spans, held)?;
         self.model.engines.set_images(spans.iter().map(|&(index, start)| (start, rows[index].clone().unwrap_or_default())).collect());
         let image_seconds = image_started.elapsed().as_secs_f64();
@@ -649,8 +700,25 @@ impl<E: Engines> Loaded<E> {
         let token_bytes = text.token_bytes();
         let end_tokens = self.model.end_tokens().to_vec();
         let build_constraint = || -> Result<Option<Constraint>, String> {
-            let constraint = Constraint::from_request(body.get("constraint").unwrap_or(&Py::Null), Arc::clone(&token_bytes),
-                                                      &end_tokens, thinking)?;
+            let constraint = if self.muse {
+                let held = Constraint::from_request(
+                    body.get("constraint").unwrap_or(&Py::Null),
+                    Arc::clone(&token_bytes),
+                    &end_tokens,
+                    false,
+                )?;
+                match (held, thinking, text.added_token("<|eom|>")) {
+                    (Some(held), true, Some(eom)) => Some(held.with_muse_thinking(eom)),
+                    (held, _, _) => held,
+                }
+            } else {
+                Constraint::from_request(
+                    body.get("constraint").unwrap_or(&Py::Null),
+                    Arc::clone(&token_bytes),
+                    &end_tokens,
+                    thinking,
+                )?
+            };
             let constraint = Constraint::suppressing(constraint, body.get("suppress").unwrap_or(&Py::Null), Arc::clone(&token_bytes))?;
             // (a reply that does not reason: the template's `</think>` refused, as no text of it. One that reasons may write it again
             //  after its answer, and that ends the reply (generate_guarded's `close_ends`): refused there, the model that believed it
@@ -676,6 +744,16 @@ impl<E: Engines> Loaded<E> {
         } else {
             [(None, "", ""); 5]
         };
+        let muse_controls: [(Option<u32>, &str, &str); 4] = if self.muse {
+            [
+                (text.added_token("<|start|>"), "<|start|>", "start"),
+                (text.added_token("<|message|>"), "<|message|>", "message"),
+                (text.added_token("<|eom|>"), "<|eom|>", "eom"),
+                (text.added_token("<|eot|>"), "<|eot|>", "eot"),
+            ]
+        } else {
+            [(None, "", ""); 4]
+        };
         let places_kind = if self.inkling {
             PlacesKind::Inkling {
                 think_open: text.added_token(INKLING_THINK_OPEN),
@@ -689,6 +767,13 @@ impl<E: Engines> Loaded<E> {
                 think_close: any_close,
                 tool_open: text.added_token("[TOOL_CALLS]"),
                 eos: text.added_token("</s>"),
+            }
+        } else if self.muse {
+            PlacesKind::MuseGlimmer {
+                start: text.added_token("<|start|>"),
+                message: text.added_token("<|message|>"),
+                eom: text.added_token("<|eom|>"),
+                eot: text.added_token("<|eot|>"),
             }
         } else {
             PlacesKind::DeepSeek { reasoning_close: think_close }
@@ -709,8 +794,8 @@ impl<E: Engines> Loaded<E> {
             loop_guarding(),
             &token_bytes,
             places_kind,
-            // (a reply that reasons ends at a second `</think>`; Inkling's template has none of it)
-            if thinking && !self.inkling { any_close } else { None },
+            // (a reply that reasons ends at a second `</think>`; Inkling's and Muse-Glimmer's templates have none of it)
+            if thinking && !self.inkling && !self.muse { any_close } else { None },
             &cancelled,
             initial_constraint,
             build_constraint,
@@ -762,6 +847,18 @@ impl<E: Engines> Loaded<E> {
                                     think_close = None;
                                 }
                                 output.send(&json!({"id": id, "event": "nemo_control", "kind": kind, "tokens": generated}));
+                            } else if !delta.is_empty() {
+                                first_text.get_or_insert_with(|| started.elapsed().as_secs_f64());
+                                output.send(&json!({"id": id, "event": "delta", "content": delta, "tokens": generated}));
+                            }
+                        } else if self.muse {
+                            if let Some(&(_, tag, kind)) = muse_controls.iter().find(|&&(id, _, _)| id == Some(token)) {
+                                let before = delta.strip_suffix(tag).unwrap_or(&delta);
+                                if !before.is_empty() {
+                                    first_text.get_or_insert_with(|| started.elapsed().as_secs_f64());
+                                    output.send(&json!({"id": id, "event": "delta", "content": before, "tokens": generated}));
+                                }
+                                output.send(&json!({"id": id, "event": "muse_control", "kind": kind, "tokens": generated}));
                             } else if !delta.is_empty() {
                                 first_text.get_or_insert_with(|| started.elapsed().as_secs_f64());
                                 output.send(&json!({"id": id, "event": "delta", "content": delta, "tokens": generated}));
@@ -873,6 +970,12 @@ impl<E: Engines> Loaded<E> {
                 _ => Err(gone()),
             }).collect::<Result<_, _>>()?;
             self.model.engines.encode_prepared(&prepared).map_err(failed)?
+        } else if self.muse {
+            let prepared: Vec<_> = missing.iter().map(|&index| match &images[index].input {
+                Some(images::Input::Muse(prepared)) => Ok(prepared),
+                _ => Err(gone()),
+            }).collect::<Result<_, _>>()?;
+            self.model.engines.encode_muse(&prepared).map_err(failed)?
         } else {
             let patches: Vec<_> = missing.iter().map(|&index| match &images[index].input {
                 Some(images::Input::DeepSeek(patches)) => Ok(patches.clone()),
@@ -955,6 +1058,7 @@ enum PlacesKind {
     DeepSeek { reasoning_close: Option<u32> },
     Inkling { think_open: Option<u32>, tool_open: Option<u32>, text_open: Option<u32>, end_message: Option<u32> },
     NemoChonk { think_open: Option<u32>, think_close: Option<u32>, tool_open: Option<u32>, eos: Option<u32> },
+    MuseGlimmer { start: Option<u32>, message: Option<u32>, eom: Option<u32>, eot: Option<u32> },
 }
 
 /// Tracks whether the reply so far is still reasoning and whether it is inside a tool call.
@@ -962,6 +1066,7 @@ struct ReplyPlaces {
     kind: PlacesKind,
     reasoning: bool,
     in_tool: bool,
+    muse_header: bool,
     tail: Vec<u8>,
 }
 
@@ -969,9 +1074,10 @@ impl ReplyPlaces {
     fn new(kind: PlacesKind) -> ReplyPlaces {
         let reasoning = match kind {
             PlacesKind::DeepSeek { reasoning_close } => reasoning_close.is_some(),
-            PlacesKind::Inkling { .. } | PlacesKind::NemoChonk { .. } => false,
+            PlacesKind::Inkling { .. } | PlacesKind::NemoChonk { .. } | PlacesKind::MuseGlimmer { .. } => false,
         };
-        ReplyPlaces { kind, reasoning, in_tool: false, tail: Vec::new() }
+        let muse_header = matches!(kind, PlacesKind::MuseGlimmer { .. });
+        ReplyPlaces { kind, reasoning, in_tool: false, muse_header, tail: Vec::new() }
     }
 
     fn from_reply(kind: PlacesKind, reply: &[u32], token_bytes: &TokenBytes) -> ReplyPlaces {
@@ -1014,6 +1120,28 @@ impl ReplyPlaces {
                 } else if Some(token) == eos {
                     self.reasoning = false;
                     self.in_tool = false;
+                }
+            }
+            PlacesKind::MuseGlimmer { start, message, eom, eot } => {
+                if Some(token) == start {
+                    self.muse_header = true;
+                    self.reasoning = false;
+                    self.in_tool = false;
+                    self.tail.clear();
+                } else if Some(token) == message {
+                    let hdr = String::from_utf8_lossy(&self.tail);
+                    let recipient = hdr.find("to=").map(|at| hdr[at + 3..].trim()).unwrap_or("");
+                    self.muse_header = false;
+                    self.reasoning = recipient == "self";
+                    self.in_tool = !recipient.is_empty() && !matches!(recipient, "self" | "user" | "commentary");
+                    self.tail.clear();
+                } else if Some(token) == eom || Some(token) == eot {
+                    self.muse_header = false;
+                    self.reasoning = false;
+                    self.in_tool = false;
+                    self.tail.clear();
+                } else if self.muse_header && self.tail.len() < 128 {
+                    self.tail.extend_from_slice(token_bytes.bytes_of(token));
                 }
             }
         }

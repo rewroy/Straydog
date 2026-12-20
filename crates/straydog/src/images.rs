@@ -39,6 +39,8 @@ pub enum Shape {
     DeepSeek(Plan),
     /// Inkling-2-Mini's token grid (40x40 pixels a token).
     Inkling { rows: usize, columns: usize },
+    /// Muse-Glimmer-1.5's merged token grid (28x28 pixels a token).
+    Muse { rows: usize, columns: usize },
 }
 
 impl Shape {
@@ -46,7 +48,7 @@ impl Shape {
     pub fn tokens(&self) -> usize {
         match self {
             Shape::DeepSeek(plan) => plan.tokens(),
-            Shape::Inkling { rows, columns } => rows * columns,
+            Shape::Inkling { rows, columns } | Shape::Muse { rows, columns } => rows * columns,
         }
     }
 }
@@ -55,6 +57,7 @@ impl Shape {
 pub enum Input {
     DeepSeek(Patches),
     Inkling(straydog_engine::inkling_vision::Prepared),
+    Muse(straydog_engine::muse_vision::Prepared),
 }
 
 impl Image {
@@ -255,6 +258,39 @@ pub fn prepare_inkling(bytes: &[u8]) -> Result<Image, String> {
     let prepared = straydog_engine::inkling_vision::prepare(vision::decode_composited(bytes)?)?;
     Ok(Image { digest: digest(bytes), shape: Shape::Inkling { rows: prepared.rows, columns: prepared.columns },
                input: Some(Input::Inkling(prepared)) })
+}
+
+/// A Muse-Glimmer-1.5 request's image: decoded upright and Lanczos-3 resized to a 28px cell grid (<= 1024 tokens).
+pub fn prepare_muse(bytes: &[u8]) -> Result<Image, String> {
+    let rgb = vision::decode_upright(bytes)?;
+    let prepared = straydog_engine::muse_vision::prepare(&rgb)?;
+    Ok(Image {
+        digest: digest(bytes),
+        shape: Shape::Muse { rows: prepared.rows, columns: prepared.columns },
+        input: Some(Input::Muse(prepared)),
+    })
+}
+
+/// Muse-Glimmer's rendered prompt with each image marker wrapped in `<|image_start|>` and `<|image_end|>`.
+pub fn muse_prompt(prompt: &str) -> String {
+    use straydog_engine::muse_vision::{IMAGE_END_STR, IMAGE_START_STR};
+    let mut out = String::with_capacity(prompt.len() + 64);
+    let mut rest = prompt;
+    while let Some(at) = rest.find(MARKER) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + MARKER.len()..];
+        let Some(end) = after.find(MARK) else {
+            out.push_str(&rest[at..]);
+            return out;
+        };
+        let marker_end = at + MARKER.len() + end + MARK.len_utf8();
+        out.push_str(IMAGE_START_STR);
+        out.push_str(&rest[at..marker_end]);
+        out.push_str(IMAGE_END_STR);
+        rest = &rest[marker_end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Inkling-2-Mini's rendered prompt with each image's part opened as an image: its template writes the text part an image's marker

@@ -1,0 +1,1392 @@
+//! Companion 5-layer DFlash2 block-diffusion speculative drafter for Muse-Glimmer-1.5-30B
+//! (`general.architecture = "dflash"`, `block_size = 16`, `target_layers = [2, 14, 26, 38, 50]`).
+//!
+//! Runs directly on the target engine's GPU(s) (single-GPU or TP=2), sharing the target's
+//! `token_embd` and sharded `output.weight` (`lm_head`), while keeping the two 103 MB BF16
+//! bilinear codebooks (`selector_predecessor.weight`, `selector_successor.weight`) in host mmap
+//! memory (0 VRAM) via [`crate::dflash2::CandidateSelector`].
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+use memmap2::Mmap;
+use straydog_gguf::{ModelHeader, TensorInfo};
+
+use crate::arch::served::DraftTree;
+use crate::arch::Tensor;
+use crate::dflash2::CandidateSelector;
+use crate::gpu::{Backend, Result};
+use crate::ops::Buffer;
+
+use super::engine::{
+    as_linear, linear_opt, upload_dense_cols, upload_dense_rows, upload_f32_tensor,
+    Dense, Shard, MAX_VERIFY_ROWS,
+};
+use super::{DFlashHparams, Hparams};
+
+type P = *const c_void;
+
+struct DFlashLayer {
+    attn_norm: Buffer,
+    attn_conv_base: Buffer,
+    attn_conv_proj: Dense,
+    attn_q: Dense,
+    attn_k: Dense,
+    attn_v: Dense,
+    attn_q_norm: Buffer,
+    attn_k_norm: Buffer,
+    attn_output: Dense,
+    ffn_norm: Buffer,
+    ffn_conv_base: Buffer,
+    ffn_conv_proj: Dense,
+    ffn_gate: Dense,
+    ffn_up: Dense,
+    ffn_down: Dense,
+    k_ring: Buffer, // [window, kv_share, head_dim] FP16
+    v_ring: Buffer, // [window, kv_share, head_dim] FP16
+}
+
+const DRAFT_PARAMS_WORDS: usize = 0; // [3] u64 (6 u32, padded to 8 u32 = 32 bytes)
+const DRAFT_POS_WORDS: usize = 8;    // [block_size] i32
+
+pub(super) struct DFlashShard {
+    q_share: usize,
+    kv_share: usize,
+    ffn_share: usize,
+    fc: Dense,
+    enc_norm: Buffer,
+    output_norm: Buffer,
+    selector_hidden: Dense,
+    rope_freqs: Buffer,
+    layers: Vec<DFlashLayer>,
+    // Work buffers (reused across ingest and draft; sized for max(batch, block_size))
+    pub(super) tap: Buffer,        // [tap_cap, target_layers * width] F32
+    ctx: Buffer,        // [ingest_cap, width] F32
+    ctx_k: Buffer,      // [ingest_cap, kv_share * head_dim] F32
+    ctx_v: Buffer,      // [ingest_cap, kv_share * head_dim] F32
+    ingest_pos: Buffer, // [ingest_cap] i32
+    // Draft-block work buffers ([block_size, ...])
+    h_template: Buffer, // [block_size - 1, width] pre-filled mask_token embeddings in VRAM
+    h: Buffer,          // [block_size, width] (row 0 = 8,192 B, stays within 8 KiB inline H2D threshold)
+    draft_meta: Buffer, // packed [params(32B), draft_pos(bs*4B)] (96 B: 1 tiny H2D write)
+    normed: Buffer,     // [block_size, width]
+    dyn_w: Buffer,      // [block_size, conv_proj_dim]
+    conv_in: Buffer,    // [block_size, width]
+    q: Buffer,          // [block_size, q_share * head_dim]
+    k: Buffer,          // [block_size, kv_share * head_dim]
+    v: Buffer,          // [block_size, kv_share * head_dim]
+    attn_out: Buffer,   // [block_size, q_share * head_dim]
+    sub_part: Buffer,   // [block_size, width]
+    sub_out: Buffer,    // [block_size, width]
+    ffn_gate: Buffer,   // [block_size, ffn_share]
+    ffn_up: Buffer,     // [block_size, ffn_share]
+    ffn_hidden: Buffer, // [block_size, ffn_share]
+    out_pack: Buffer,   // packed [topk_vals, topk_ids, h_proj] for one parallel D2H DMA per shard
+    out_pack_host: Vec<u32>,
+    topk_scratch: Buffer, // [block_size, 16, top_k] * 8 bytes
+}
+
+/// Default verified drafts per pass for Muse-Glimmer DFlash2 (1 anchor + 5 drafts = 6 verify rows,
+/// matching Straydog's `gemv_verify_vectors = 6` zero-expansion direct quantized GEMV fast path).
+pub const DEFAULT_MUSE_DRAFTS: usize = 5;
+
+fn configured_emit_drafts(block_size: usize, emit_override: Option<usize>) -> usize {
+    let cap = block_size.saturating_sub(1).max(1);
+    emit_override
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT_MUSE_DRAFTS)
+        .min(cap)
+}
+
+pub(super) struct DFlashDrafter {
+    pub hp: DFlashHparams,
+    pub emit_drafts: usize,
+    _mmap: Mmap,
+    /// Raw byte ranges and GGML tensor kinds inside `_mmap` for host-side `CandidateSelector`.
+    pred_range: (usize, usize),
+    pred_kind: u32,
+    succ_range: (usize, usize),
+    succ_kind: u32,
+    pub shards: Vec<DFlashShard>,
+    pub ring_begin: usize,
+    pub ring_end: usize,
+    pub tap_cap: usize,
+    /// Deferred prefill tap `(base_pos, rows)` still sitting in `df_shard.tap` not yet ingested into
+    /// the DFlash2 KV ring; discarded for free if a subsequent `>= sliding_window` prefill batch arrives.
+    pending_tap: Option<(usize, usize)>,
+    draft_meta_host: Vec<u32>,
+    graph_warm: [bool; MAX_VERIFY_ROWS + 1],
+    ingest_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
+}
+
+fn promote_dense_f16(gpu: &mut Backend, m: Dense) -> Result<Dense> {
+    if m.kind == 1 {
+        return Ok(m);
+    }
+    let f16_buf = gpu.buffer(m.rows * m.cols * 2)?;
+    gpu.test_expand(&m.buffer, m.kind, m.rows, m.cols, &f16_buf, false)?;
+    gpu.release_buffer(m.buffer)?;
+    Ok(Dense { buffer: f16_buf, kind: 1, rows: m.rows, cols: m.cols })
+}
+
+fn is_q8_wide_dense(m: &Dense) -> bool {
+    // On CUDA (`sm_80+`), `gemv_q8_wmma` (`mma.sync` INT8) is ~2.5x faster than `dense_q_wmma_cuda_kernel`
+    // (FP16-dequant MMA) on DFlash2's Q8_0 layers (21 ms -> 8.4 ms). On HIP RDNA4, `muse_wmma_linears`
+    // (`dense_q_wmma_rdna4_kernel`) batches Q/K/V and Gate/Up in 1 launch with LDS staging (~0.4-0.5 ms
+    // faster than `gemv_q8_wmma`'s lane-split + separate global Q8 quantize launches).
+    cfg!(feature = "cuda") && matches!(m.kind, 8 | 12 | 13 | 14 | 23) && m.cols % 256 == 0
+}
+
+fn validate_dflash_file(path: &Path, expected_width: Option<usize>) -> bool {
+    let Ok(mut f) = File::open(path) else { return false };
+    let Ok(header) = straydog_gguf::inspect(&mut f) else { return false };
+    if header.architecture != super::DFLASH_ARCHITECTURE {
+        return false;
+    }
+    let Ok(df) = DFlashHparams::from_header(&header) else { return false };
+    expected_width.is_none_or(|w| df.width == w) && df.block_size >= 2 && df.block_size <= MAX_VERIFY_ROWS
+}
+
+/// Resolve an explicit `-md` file or directory, or search `root`, `root/dflash*`, `root/../dflash*`, and `root/..`
+/// for a Muse-Glimmer DFlash2 GGUF.
+pub fn find_dflash_gguf_in(root: &Path, expected_width: Option<usize>) -> Option<PathBuf> {
+    if root.is_file() {
+        return validate_dflash_file(root, expected_width).then(|| root.to_path_buf());
+    }
+    let mut dirs = vec![root.to_path_buf()];
+    if let Ok(entries) = std::fs::read_dir(root) {
+        let mut sub: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.to_ascii_lowercase().starts_with("dflash"))
+            })
+            .collect();
+        sub.sort();
+        dirs.extend(sub);
+    }
+    if let Some(parent) = root.parent() {
+        let mut sib: Vec<PathBuf> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            sib.extend(
+                entries
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| {
+                        p.is_dir()
+                            && p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.to_ascii_lowercase().starts_with("dflash"))
+                    }),
+            );
+        }
+        // Always probe `../dflash` directly so sandboxed workers (without read_dir on `parent`) still find it.
+        let direct = parent.join("dflash");
+        if direct.is_dir() && !sib.contains(&direct) {
+            sib.push(direct);
+        }
+        sib.sort();
+        dirs.extend(sib);
+        dirs.push(parent.to_path_buf());
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for p in entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("gguf"))
+        {
+            if !candidates.contains(&p) {
+                candidates.push(p);
+            }
+        }
+    }
+    // Prefer larger (higher-precision, e.g. Q8_0 over Q4_K_M) drafter files when multiple exist.
+    candidates.sort_by(|a, b| {
+        let sa = std::fs::metadata(a).map(|m| m.len()).unwrap_or(0);
+        let sb = std::fs::metadata(b).map(|m| m.len()).unwrap_or(0);
+        sb.cmp(&sa).then_with(|| a.cmp(b))
+    });
+    for path in candidates {
+        if validate_dflash_file(&path, expected_width) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Search `root`, `root/dflash`, and `root/../dflash` for a compatible Muse-Glimmer DFlash2 GGUF.
+pub fn find_dflash_gguf(root: &Path, target: &Hparams) -> Option<PathBuf> {
+    find_dflash_gguf_in(root, Some(target.width))
+}
+
+/// Estimate per-GPU VRAM bytes required to host the companion DFlash2 drafter on `parts` GPUs.
+pub fn estimate_dflash_vram_bytes(path: &Path, parts: usize, tap_cap: usize) -> Result<u64> {
+    let mut f = File::open(path).map_err(|e| format!("open DFlash GGUF {}: {e}", path.display()))?;
+    let header = straydog_gguf::inspect(&mut f).map_err(|e| format!("inspect DFlash GGUF: {e}"))?;
+    let df = DFlashHparams::from_header(&header)?;
+    let p = parts.max(1) as u64;
+    let mut weights = 0u64;
+    for t in &header.tensors {
+        if t.name == "selector_predecessor.weight" || t.name == "selector_successor.weight" {
+            continue; // host-resident BF16 codebooks (0 VRAM)
+        }
+        let divided = t.name.ends_with(".attn_q.weight")
+            || t.name.ends_with(".attn_k.weight")
+            || t.name.ends_with(".attn_v.weight")
+            || t.name.ends_with(".attn_output.weight")
+            || t.name.ends_with(".ffn_gate.weight")
+            || t.name.ends_with(".ffn_up.weight")
+            || t.name.ends_with(".ffn_down.weight");
+        weights += if divided { t.bytes.div_ceil(p) } else { t.bytes };
+    }
+    let kv_share = (df.kv_heads / parts.max(1)) as u64;
+    let rings = df.layers as u64 * 2 * df.sliding_window as u64 * kv_share * df.head_dim as u64 * 2;
+    let tap = tap_cap as u64 * df.target_layers.len() as u64 * df.width as u64 * 4;
+    let work = (64 << 20) as u64;
+    Ok(weights + rings + tap + work)
+}
+
+fn tensor_from_mmap<'a>(mmap: &'a Mmap, map: &HashMap<&str, &TensorInfo>, name: &str) -> Result<Tensor<'a>> {
+    let info = map
+        .get(name)
+        .ok_or_else(|| format!("DFlash GGUF missing tensor '{name}'"))?;
+    let start = info.offset as usize;
+    let end = start
+        .checked_add(info.bytes as usize)
+        .ok_or_else(|| format!("DFlash tensor '{name}' range overflow"))?;
+    let data = mmap
+        .get(start..end)
+        .ok_or_else(|| format!("DFlash tensor '{name}' out of file bounds"))?;
+    Ok(Tensor {
+        kind: info.quant_type,
+        dims: info.dimensions.iter().map(|&d| d as usize).collect(),
+        data,
+    })
+}
+
+impl DFlashDrafter {
+    pub fn load(
+        path: &Path,
+        target: &Hparams,
+        shards: &mut [Shard],
+        tap_cap: usize,
+        emit_override: Option<usize>,
+        decode_token: impl Fn(u32) -> Result<Vec<f32>>,
+    ) -> Result<Self> {
+        let mut file = File::open(path).map_err(|e| format!("open DFlash GGUF {}: {e}", path.display()))?;
+        let header: ModelHeader = straydog_gguf::inspect(&mut file).map_err(|e| format!("inspect DFlash GGUF: {e}"))?;
+        let hp = DFlashHparams::from_header(&header)?;
+        if hp.width != target.width {
+            return Err(format!("DFlash width {} != target width {}", hp.width, target.width));
+        }
+        if hp.block_size < 2 || hp.block_size > MAX_VERIFY_ROWS {
+            return Err(format!("unsupported DFlash block_size {}", hp.block_size));
+        }
+        let parts = shards.len();
+        if hp.heads % parts != 0 || hp.kv_heads % parts != 0 || hp.ffn % parts != 0 {
+            return Err(format!(
+                "DFlash cannot TP-split heads={}/kv={}/ffn={} across {parts} GPUs",
+                hp.heads, hp.kv_heads, hp.ffn
+            ));
+        }
+        // SAFETY: read-only mapping of the DFlash GGUF file kept alive inside DFlashDrafter.
+        let mmap = unsafe { Mmap::map(&file).map_err(|e| format!("mmap DFlash GGUF: {e}"))? };
+        let tmap: HashMap<&str, &TensorInfo> = header.tensors.iter().map(|t| (t.name.as_str(), t)).collect();
+
+        let pred_info = tmap.get("selector_predecessor.weight").ok_or("DFlash missing selector_predecessor.weight")?;
+        let succ_info = tmap.get("selector_successor.weight").ok_or("DFlash missing selector_successor.weight")?;
+        let pred_range = (pred_info.offset as usize, (pred_info.offset + pred_info.bytes) as usize);
+        let pred_kind = pred_info.quant_type;
+        let succ_range = (succ_info.offset as usize, (succ_info.offset + succ_info.bytes) as usize);
+        let succ_kind = succ_info.quant_type;
+        // Validate codebook dimensions and formats (BF16, Q8_0, etc.) against target vocabulary upfront.
+        let _ = CandidateSelector::with_kinds(
+            mmap.get(pred_range.0..pred_range.1).ok_or("DFlash predecessor codebook out of bounds")?,
+            pred_kind,
+            mmap.get(succ_range.0..succ_range.1).ok_or("DFlash successor codebook out of bounds")?,
+            succ_kind,
+            target.vocabulary,
+            hp.selector_rank,
+        )?;
+
+        let q_share = hp.heads / parts;
+        let kv_share = hp.kv_heads / parts;
+        let ffn_share = hp.ffn / parts;
+        let freqs_host: Vec<f32> = (0..hp.head_dim / 2)
+            .map(|i| 1.0f32 / hp.rope_base.powf((2 * i) as f32 / hp.head_dim as f32))
+            .collect();
+        let freqs_bytes: &[u8] = unsafe { std::slice::from_raw_parts(freqs_host.as_ptr().cast(), freqs_host.len() * 4) };
+
+        let mut mask_row = decode_token(hp.mask_token_id)?;
+        if (hp.embedding_scale - 1.0).abs() > 1e-7 {
+            for v in &mut mask_row {
+                *v *= hp.embedding_scale;
+            }
+        }
+        let mut mask_template = Vec::with_capacity((hp.block_size - 1) * hp.width);
+        for _ in 1..hp.block_size {
+            mask_template.extend_from_slice(&mask_row);
+        }
+        let ingest_cap = tap_cap.max(hp.block_size);
+        let mut df_shards = Vec::with_capacity(parts);
+
+        for (part, shard) in shards.iter_mut().enumerate() {
+            let gpu = &mut shard.gpu;
+            let q_first = part * q_share;
+            let kv_first = part * kv_share;
+            let ffn_first = part * ffn_share;
+
+            // Keep quantized weights (Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS) compact in VRAM so direct quantized
+            // WMMA (dense_q_wmma on RDNA4 & CUDA sm_80+) reads 2-3.5x fewer bytes than F16 without
+            // bloating VRAM. Only promote BF16 (kind 30, e.g. conv_proj and selector_hidden) -> F16
+            // once at load time (0 extra bytes of VRAM, eliminating per-pass BF16 expand + BLAS launches).
+            let maybe_bf16_to_f16 = |gpu: &mut Backend, m: Dense| -> Result<Dense> {
+                if m.kind == 30 { promote_dense_f16(gpu, m) } else { Ok(m) }
+            };
+
+            let get = |name: &str| tensor_from_mmap(&mmap, &tmap, name);
+            let fc = upload_dense_rows(gpu, &get("fc.weight")?, "fc.weight", 0, hp.width, false)?;
+            let enc_norm = upload_f32_tensor(gpu, &get("enc.output_norm.weight")?, "enc.output_norm.weight")?;
+            let output_norm = upload_f32_tensor(gpu, &get("output_norm.weight")?, "output_norm.weight")?;
+            let selector_hidden = upload_dense_rows(
+                gpu,
+                &get("selector_hidden.weight")?,
+                "selector_hidden.weight",
+                0,
+                hp.selector_rank,
+                false,
+            )?;
+            let selector_hidden = maybe_bf16_to_f16(gpu, selector_hidden)?;
+            let rope_freqs = gpu.upload_bytes(freqs_bytes)?;
+
+            let mut layers = Vec::with_capacity(hp.layers);
+            for l in 0..hp.layers {
+                let pfx = |s: &str| format!("blk.{l}.{s}");
+                let load_f32 = |gpu: &mut Backend, s: &str| -> Result<Buffer> {
+                    let n = pfx(s);
+                    upload_f32_tensor(gpu, &get(&n)?, &n)
+                };
+                let attn_norm = load_f32(gpu, "attn_norm.weight")?;
+                let attn_conv_base = load_f32(gpu, "attn_conv_base")?;
+                let attn_conv_proj = upload_dense_rows(gpu, &get(&pfx("attn_conv_proj.weight"))?, &pfx("attn_conv_proj.weight"), 0, hp.conv_proj_dim(), false)?;
+                let attn_conv_proj = maybe_bf16_to_f16(gpu, attn_conv_proj)?;
+                let attn_q = upload_dense_rows(gpu, &get(&pfx("attn_q.weight"))?, &pfx("attn_q.weight"), q_first * hp.head_dim, q_share * hp.head_dim, false)?;
+                let attn_k = upload_dense_rows(gpu, &get(&pfx("attn_k.weight"))?, &pfx("attn_k.weight"), kv_first * hp.head_dim, kv_share * hp.head_dim, false)?;
+                let attn_v = upload_dense_rows(gpu, &get(&pfx("attn_v.weight"))?, &pfx("attn_v.weight"), kv_first * hp.head_dim, kv_share * hp.head_dim, false)?;
+                let attn_q_norm = load_f32(gpu, "attn_q_norm.weight")?;
+                let attn_k_norm = load_f32(gpu, "attn_k_norm.weight")?;
+                let attn_output = upload_dense_cols(gpu, &get(&pfx("attn_output.weight"))?, &pfx("attn_output.weight"), q_first * hp.head_dim, q_share * hp.head_dim, false)?;
+                let ffn_norm = load_f32(gpu, "ffn_norm.weight")?;
+                let ffn_conv_base = load_f32(gpu, "ffn_conv_base")?;
+                let ffn_conv_proj = upload_dense_rows(gpu, &get(&pfx("ffn_conv_proj.weight"))?, &pfx("ffn_conv_proj.weight"), 0, hp.conv_proj_dim(), false)?;
+                let ffn_conv_proj = maybe_bf16_to_f16(gpu, ffn_conv_proj)?;
+                let ffn_gate = upload_dense_rows(gpu, &get(&pfx("ffn_gate.weight"))?, &pfx("ffn_gate.weight"), ffn_first, ffn_share, false)?;
+                let ffn_up = upload_dense_rows(gpu, &get(&pfx("ffn_up.weight"))?, &pfx("ffn_up.weight"), ffn_first, ffn_share, false)?;
+                let ffn_down = upload_dense_cols(gpu, &get(&pfx("ffn_down.weight"))?, &pfx("ffn_down.weight"), ffn_first, ffn_share, false)?;
+
+                let ring_bytes = (hp.sliding_window * kv_share * hp.head_dim * 2) as u64;
+                let k_ring = gpu.buffer(ring_bytes)?;
+                let v_ring = gpu.buffer(ring_bytes)?;
+
+                layers.push(DFlashLayer {
+                    attn_norm,
+                    attn_conv_base,
+                    attn_conv_proj,
+                    attn_q,
+                    attn_k,
+                    attn_v,
+                    attn_q_norm,
+                    attn_k_norm,
+                    attn_output,
+                    ffn_norm,
+                    ffn_conv_base,
+                    ffn_conv_proj,
+                    ffn_gate,
+                    ffn_up,
+                    ffn_down,
+                    k_ring,
+                    v_ring,
+                });
+            }
+
+            let floats = |gpu: &mut Backend, n: usize| gpu.buffer((n * 4) as u64);
+            let bs = hp.block_size;
+            let w = hp.width;
+            let h_template = floats(gpu, (bs - 1) * w)?;
+            gpu.write_buffer(&h_template, 0, &mask_template)?;
+            let top_k = hp.selector_top_k.max(1);
+            let pack_words = bs * (2 * top_k + hp.selector_rank);
+            df_shards.push(DFlashShard {
+                q_share,
+                kv_share,
+                ffn_share,
+                fc,
+                enc_norm,
+                output_norm,
+                selector_hidden,
+                rope_freqs,
+                layers,
+                tap: floats(gpu, tap_cap * hp.target_layers.len() * w)?,
+                ctx: floats(gpu, ingest_cap * w)?,
+                ctx_k: floats(gpu, ingest_cap * kv_share * hp.head_dim)?,
+                ctx_v: floats(gpu, ingest_cap * kv_share * hp.head_dim)?,
+                ingest_pos: floats(gpu, ingest_cap)?,
+                h_template,
+                h: floats(gpu, bs * w)?,
+                draft_meta: floats(gpu, DRAFT_POS_WORDS + bs)?,
+                normed: floats(gpu, bs * w)?,
+                dyn_w: floats(gpu, bs * hp.conv_proj_dim())?,
+                conv_in: floats(gpu, bs * w)?,
+                q: floats(gpu, bs * q_share * hp.head_dim)?,
+                k: floats(gpu, bs * kv_share * hp.head_dim)?,
+                v: floats(gpu, bs * kv_share * hp.head_dim)?,
+                attn_out: floats(gpu, bs * q_share * hp.head_dim)?,
+                sub_part: floats(gpu, bs * w)?,
+                sub_out: floats(gpu, bs * w)?,
+                ffn_gate: floats(gpu, bs * ffn_share)?,
+                ffn_up: floats(gpu, bs * ffn_share)?,
+                ffn_hidden: floats(gpu, bs * ffn_share)?,
+                out_pack: gpu.buffer((pack_words * 4) as u64)?,
+                out_pack_host: vec![0u32; pack_words],
+                topk_scratch: gpu.buffer((bs * 32 * top_k * 8) as u64)?,
+            });
+        }
+
+        let draft_meta_host = vec![0u32; DRAFT_POS_WORDS + hp.block_size];
+        let emit_drafts = configured_emit_drafts(hp.block_size, emit_override);
+        Ok(Self {
+            hp,
+            emit_drafts,
+            _mmap: mmap,
+            pred_range,
+            pred_kind,
+            succ_range,
+            succ_kind,
+            shards: df_shards,
+            ring_begin: 0,
+            ring_end: 0,
+            tap_cap,
+            pending_tap: None,
+            draft_meta_host,
+            graph_warm: [false; MAX_VERIFY_ROWS + 1],
+            ingest_graph_warm: [false; MAX_VERIFY_ROWS + 1],
+        })
+    }
+
+    pub fn reset(&mut self, floor_pos: usize) {
+        self.ring_begin = floor_pos;
+        self.ring_end = floor_pos;
+        self.pending_tap = None;
+    }
+
+    /// Record a completed `forward` batch's tap as pending without immediately running `df.fc` + K/V
+    /// projection; if another full-window batch follows immediately (multi-batch prefill), it skips
+    /// projecting discarded intermediate tokens altogether.
+    pub fn defer_tap(&mut self, base_pos: usize, rows: usize) {
+        self.pending_tap = Some((base_pos, rows));
+    }
+
+    /// Before overwriting `df_shard.tap` with a new batch of `next_rows`: discard any pending tap
+    /// if `next_rows >= sliding_window`, otherwise flush it into the KV ring first.
+    pub fn prepare_for_tap(&mut self, shards: &mut [Shard], next_rows: usize, half: bool) -> Result<()> {
+        if let Some((base_pos, rows)) = self.pending_tap.take() {
+            if next_rows < self.hp.sliding_window {
+                self.ingest(shards, base_pos, rows, half)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Flush any deferred tap into the DFlash2 KV ring (called before drafting).
+    pub fn flush_pending(&mut self, shards: &mut [Shard], half: bool) -> Result<()> {
+        if let Some((base_pos, rows)) = self.pending_tap.take() {
+            self.ingest(shards, base_pos, rows, half)?;
+        }
+        Ok(())
+    }
+
+    /// Ingest the trailing `min(rows, sliding_window)` tapped target-layer features
+    /// (written at positions `base_pos..base_pos + rows`) into every DFlash2 layer's FP16 KV ring.
+    /// Chunks `fc` into slices of at most 256 rows so `feat_dim = 33,280` never exceeds 64 MiB scratch,
+    /// and graph-captures small decode/verify ingests (`keep <= MAX_VERIFY_ROWS`).
+    pub fn ingest(&mut self, shards: &mut [Shard], base_pos: usize, rows: usize, half: bool) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let copy_rows = rows.min(self.tap_cap);
+        let tap_base_pos = base_pos + (rows - copy_rows);
+        let skip = copy_rows.saturating_sub(self.hp.sliding_window);
+        let keep = copy_rows - skip;
+        let start_pos = tap_base_pos + skip;
+
+        let positions: Vec<i32> = (0..keep).map(|i| (start_pos + i) as i32).collect();
+        for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
+            shard.gpu.write_buffer(&df.ingest_pos, 0, &positions)?;
+        }
+
+        let can_graph = skip == 0 && keep >= 1 && keep <= MAX_VERIFY_ROWS;
+        if can_graph {
+            let key = 300u64 + keep as u64;
+            if !self.ingest_graph_warm[keep] {
+                self.run_ingest_body(shards, skip, keep, half)?;
+                self.ingest_graph_warm[keep] = true;
+            } else {
+                let mut gpus: Vec<&mut Backend> = shards.iter_mut().map(|s| &mut s.gpu).collect();
+                let replayed = Backend::graph_run_all(&mut gpus, key)?;
+                if !replayed {
+                    let mut begun = 0usize;
+                    let mut begin_err = None;
+                    for shard in shards.iter_mut() {
+                        match shard.gpu.graph_begin() {
+                            Ok(()) => begun += 1,
+                            Err(err) => {
+                                begin_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(err) = begin_err {
+                        for shard in shards[..begun].iter_mut() {
+                            let _ = shard.gpu.graph_end(key, false);
+                        }
+                        return Err(err);
+                    }
+                    let recorded = self.run_ingest_body(shards, skip, keep, half);
+                    let keep_graph = recorded.is_ok();
+                    for shard in shards.iter_mut() {
+                        shard.gpu.graph_end(key, keep_graph)?;
+                    }
+                    recorded?;
+                    let mut gpus: Vec<&mut Backend> = shards.iter_mut().map(|s| &mut s.gpu).collect();
+                    if !Backend::graph_run_all(&mut gpus, key)? {
+                        return Err("recorded Muse-Glimmer DFlash2 ingest graph went missing".into());
+                    }
+                }
+            }
+        } else {
+            self.run_ingest_body(shards, skip, keep, half)?;
+        }
+
+        if self.ring_begin == self.ring_end || start_pos > self.ring_end {
+            self.ring_begin = start_pos;
+        } else {
+            self.ring_begin = self.ring_begin.min(start_pos);
+        }
+        self.ring_end = start_pos + keep;
+        if self.ring_end > self.ring_begin + self.hp.sliding_window {
+            self.ring_begin = self.ring_end - self.hp.sliding_window;
+        }
+        Ok(())
+    }
+
+    fn run_ingest_body(&mut self, shards: &mut [Shard], skip: usize, keep: usize, half: bool) -> Result<()> {
+        let feat_dim = (self.hp.target_layers.len() * self.hp.width) as u64;
+        let w = self.hp.width as u64;
+        let head_dim = self.hp.head_dim as u64;
+        const FC_CHUNK: usize = 256;
+
+        for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
+            let fc_q8 = is_q8_wide_dense(&df.fc);
+            for off in (0..keep).step_by(FC_CHUNK) {
+                let c = (keep - off).min(FC_CHUNK);
+                let tap_ptr = df.tap.at((skip + off) * feat_dim as usize) as P;
+                let ctx_ptr = df.ctx.at(off * self.hp.width);
+                if c <= 16 && fc_q8 {
+                    let fc_item = [as_linear(&df.fc, tap_ptr, ctx_ptr)];
+                    shard.gpu.linears(&fc_item, c as u64, feat_dim, w, &shard.work.scratch)?;
+                } else if half && (4..=16).contains(&c) {
+                    let fc_item = [as_linear(&df.fc, tap_ptr, ctx_ptr)];
+                    shard.gpu.muse_wmma_linears(&fc_item, c as u64, feat_dim, w, &shard.work.scratch)?;
+                } else {
+                    linear_opt(
+                        &mut shard.gpu,
+                        &df.fc,
+                        tap_ptr,
+                        feat_dim,
+                        c as u64,
+                        ctx_ptr,
+                        w,
+                        &shard.work.scratch,
+                        half,
+                    )?;
+                }
+            }
+            shard.gpu.rms_norm(df.ctx.base(), &df.enc_norm, keep as u64, w, self.hp.rms_eps, df.ctx.base())?;
+
+            let kv_stride = (df.kv_share * self.hp.head_dim) as u64;
+            for ly in &df.layers {
+                let kv_items = [
+                    as_linear(&ly.attn_k, df.ctx.base(), df.ctx_k.base()),
+                    as_linear(&ly.attn_v, df.ctx.base(), df.ctx_v.base()),
+                ];
+                let kv_q8 = is_q8_wide_dense(&ly.attn_k) && is_q8_wide_dense(&ly.attn_v);
+                if keep <= 16 && kv_q8 {
+                    shard.gpu.linears(&kv_items, keep as u64, w, kv_stride, &shard.work.scratch)?;
+                } else if half && (4..=16).contains(&keep) {
+                    shard.gpu.muse_wmma_linears(&kv_items, keep as u64, w, kv_stride, &shard.work.scratch)?;
+                } else {
+                    shard.gpu.linears(&kv_items, keep as u64, w, kv_stride, &shard.work.scratch)?;
+                }
+                // Fused K RMSNorm + split-half RoPE + FP16 ring KV append (3 -> 1 launch/layer).
+                shard.gpu.muse_dflash_qk_norm_rope_kv(
+                    None,
+                    df.ctx_k.base(),
+                    &ly.attn_k_norm,
+                    df.ingest_pos.base(),
+                    &df.rope_freqs,
+                    keep as u64,
+                    df.kv_share as u64,
+                    head_dim,
+                    self.hp.rms_eps,
+                    Some((
+                        df.ctx_v.base() as P,
+                        ly.k_ring.base(),
+                        ly.v_ring.base(),
+                        self.hp.sliding_window as u64,
+                    )),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Run one 5-layer DFlash2 block-diffusion pass at full trained `block_size` from `anchor`
+    /// at `start_pos`, evaluating `lm_head` + GPU top-K only on the leading `emit_drafts` rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft(
+        &mut self,
+        shards: &mut [Shard],
+        linked: bool,
+        part_linked: bool,
+        target_hp: &Hparams,
+        embeddings: &[f32],
+        anchor: u32,
+        block_size: usize,
+        emit_drafts: usize,
+        start_pos: usize,
+        half: bool,
+    ) -> Result<Vec<u32>> {
+        let (tokens, _) = self.draft_with_sampling(
+            shards, linked, part_linked, target_hp, embeddings, anchor, block_size, emit_drafts, start_pos, half, None,
+        )?;
+        Ok(tokens)
+    }
+
+    /// Compact the winning tree path `path[0..keep]` (`0 == path[0] < path[1] < ... < tap_cap`)
+    /// in-place inside every shard's `df.tap` buffer before calling [`ingest`](Self::ingest).
+    pub fn compact_tap(&mut self, shards: &mut [Shard], path: &[usize]) -> Result<()> {
+        if path.len() <= 1 || path.iter().enumerate().all(|(m, &p)| m == p) {
+            return Ok(());
+        }
+        let path_u32: Vec<u32> = path.iter().map(|&p| p as u32).collect();
+        let feat_dim = (self.hp.target_layers.len() * self.hp.width) as u64;
+        for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
+            shard.gpu.muse_tap_compact(df.tap.base(), self.tap_cap as u64, feat_dim, &path_u32)?;
+        }
+        Ok(())
+    }
+
+    /// Run one 5-layer DFlash2 block-diffusion pass and read back sorted top-K logits + `h_proj`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_draft_readback(
+        &mut self,
+        shards: &mut [Shard],
+        linked: bool,
+        part_linked: bool,
+        embeddings: &[f32],
+        block_size: usize,
+        gamma: usize,
+        start_pos: usize,
+        half: bool,
+    ) -> Result<(Vec<Vec<(f32, u32)>>, Vec<f32>)> {
+        let eff_end = self.ring_end.min(start_pos);
+        let eff_begin = self.ring_begin.min(eff_end);
+        let params_host = [start_pos as u64, eff_begin as u64, eff_end as u64];
+        let meta = &mut self.draft_meta_host;
+        for (i, &val) in params_host.iter().enumerate() {
+            meta[DRAFT_PARAMS_WORDS + 2 * i] = val as u32;
+            meta[DRAFT_PARAMS_WORDS + 2 * i + 1] = (val >> 32) as u32;
+        }
+        for i in 0..block_size {
+            meta[DRAFT_POS_WORDS + i] = ((start_pos + i) as i32) as u32;
+        }
+        let scaled_emb;
+        let emb_slice = if (self.hp.embedding_scale - 1.0).abs() > 1e-7 {
+            scaled_emb = embeddings.iter().map(|&v| v * self.hp.embedding_scale).collect::<Vec<f32>>();
+            scaled_emb.as_slice()
+        } else {
+            embeddings
+        };
+        let meta_words = DRAFT_POS_WORDS + block_size;
+        for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
+            shard.gpu.write_buffer(&df.h, 0, emb_slice)?;
+            shard.gpu.write_buffer(&df.draft_meta, 0, &self.draft_meta_host[..meta_words])?;
+        }
+
+        let top_k = self.hp.selector_top_k.max(1);
+        let can_graph = gamma <= MAX_VERIFY_ROWS && (shards.len() == 1 || linked || part_linked);
+        if can_graph {
+            let key = 200u64 + gamma as u64;
+            if !self.graph_warm[gamma] {
+                self.run_draft_body(shards, linked, part_linked, block_size, gamma, top_k, half)?;
+                self.graph_warm[gamma] = true;
+            } else {
+                let mut gpus: Vec<&mut Backend> = shards.iter_mut().map(|s| &mut s.gpu).collect();
+                let replayed = Backend::graph_run_all(&mut gpus, key)?;
+                if !replayed {
+                    let mut begun = 0usize;
+                    let mut begin_err = None;
+                    for shard in shards.iter_mut() {
+                        match shard.gpu.graph_begin() {
+                            Ok(()) => begun += 1,
+                            Err(err) => {
+                                begin_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(err) = begin_err {
+                        for shard in shards[..begun].iter_mut() {
+                            let _ = shard.gpu.graph_end(key, false);
+                        }
+                        return Err(err);
+                    }
+                    let recorded = self.run_draft_body(shards, linked, part_linked, block_size, gamma, top_k, half);
+                    let keep = recorded.is_ok();
+                    for shard in shards.iter_mut() {
+                        shard.gpu.graph_end(key, keep)?;
+                    }
+                    recorded?;
+                    let mut gpus: Vec<&mut Backend> = shards.iter_mut().map(|s| &mut s.gpu).collect();
+                    if !Backend::graph_run_all(&mut gpus, key)? {
+                        return Err("recorded Muse-Glimmer DFlash2 graph went missing".into());
+                    }
+                }
+            }
+        } else {
+            self.run_draft_body(shards, linked, part_linked, block_size, gamma, top_k, half)?;
+        }
+
+        // Read packed [topk_vals, topk_ids, h_proj(shard 0)] via one parallel page-locked DMA per shard!
+        let vals_words = gamma * top_k;
+        let ids_off = vals_words;
+        let hproj_off = vals_words * 2;
+        let hproj_words = gamma * self.hp.selector_rank;
+        for (idx, (shard, df)) in shards.iter_mut().zip(&mut self.shards).enumerate() {
+            let words = if idx == 0 { hproj_off + hproj_words } else { hproj_off };
+            shard.gpu.read_start(&df.out_pack, 0, (words * 4) as u64)?;
+        }
+        let mut per_row_top: Vec<Vec<(f32, u32)>> = vec![Vec::with_capacity(top_k * shards.len()); gamma];
+        let mut h_proj = vec![0.0f32; hproj_words];
+        for (idx, (shard, df)) in shards.iter_mut().zip(&mut self.shards).enumerate() {
+            let words = if idx == 0 { hproj_off + hproj_words } else { hproj_off };
+            let pack = &mut df.out_pack_host[..words];
+            shard.gpu.read_finish(pack)?;
+            for r in 0..gamma {
+                for j in 0..top_k {
+                    let id = pack[ids_off + r * top_k + j];
+                    if id != u32::MAX {
+                        per_row_top[r].push((f32::from_bits(pack[r * top_k + j]), id));
+                    }
+                }
+            }
+            if idx == 0 {
+                for (dst, &bits) in h_proj.iter_mut().zip(&pack[hproj_off..hproj_off + hproj_words]) {
+                    *dst = f32::from_bits(bits);
+                }
+            }
+        }
+
+        let logit_scale = self.hp.logit_scale;
+        let softcap = self.hp.final_logit_softcap;
+        let apply_logit_transform = (logit_scale - 1.0).abs() > 1e-7 || softcap > 0.0;
+        for cands in &mut per_row_top {
+            cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            cands.truncate(top_k);
+            if apply_logit_transform {
+                for (logit, _) in cands.iter_mut() {
+                    let mut v = *logit * logit_scale;
+                    if softcap > 0.0 {
+                        v = softcap * (v / softcap).tanh();
+                    }
+                    *logit = v;
+                }
+            }
+        }
+        Ok((per_row_top, h_proj))
+    }
+
+    /// Run one 5-layer DFlash2 block-diffusion pass, optionally drawing each speculative token from
+    /// the calibrated sparse candidate distribution (`sample = Some((sampling, seed))`) for exact
+    /// Leviathan speculative sampling (`min(1, p/q)` + residual).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_with_sampling(
+        &mut self,
+        shards: &mut [Shard],
+        linked: bool,
+        part_linked: bool,
+        target_hp: &Hparams,
+        embeddings: &[f32],
+        anchor: u32,
+        block_size: usize,
+        emit_drafts: usize,
+        start_pos: usize,
+        half: bool,
+        sample: Option<(&crate::sampling::Sampling, u64)>,
+    ) -> Result<(Vec<u32>, Vec<Vec<(u32, f64)>>)> {
+        let gamma = emit_drafts.min(block_size.saturating_sub(1));
+        if gamma == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let (per_row_top, h_proj) =
+            self.run_draft_readback(shards, linked, part_linked, embeddings, block_size, gamma, start_pos, half)?;
+
+        let selector = CandidateSelector::with_kinds(
+            &self._mmap[self.pred_range.0..self.pred_range.1],
+            self.pred_kind,
+            &self._mmap[self.succ_range.0..self.succ_range.1],
+            self.succ_kind,
+            target_hp.vocabulary,
+            self.hp.selector_rank,
+        )?;
+
+        let mut pred = anchor;
+        let mut drafted = Vec::with_capacity(gamma);
+        let mut sparse = Vec::with_capacity(if sample.is_some() { gamma } else { 0 });
+        let mut rng = sample.map(|(_, seed)| crate::model::Rng::new(seed));
+        for r in 0..gamma {
+            let h_row = &h_proj[r * self.hp.selector_rank..(r + 1) * self.hp.selector_rank];
+            let scored = selector.score_candidates(pred, h_row, &per_row_top[r]);
+            if let (Some((sampling, _)), Some(rng)) = (sample, rng.as_mut()) {
+                if let Some((tok, q_pairs)) = crate::sampling::draw_sparse_proposal(&scored, sampling, rng) {
+                    drafted.push(tok);
+                    sparse.push(q_pairs);
+                    pred = tok;
+                } else {
+                    break;
+                }
+            } else if let Some(&(_, tok)) = scored.first() {
+                drafted.push(tok);
+                pred = tok;
+            } else {
+                break;
+            }
+        }
+        Ok((drafted, sparse))
+    }
+
+    /// Run one 5-layer DFlash2 block-diffusion pass and expand a best-first probability-ranked
+    /// speculative draft tree of up to `max_nodes` nodes (`<= MAX_VERIFY_ROWS = 16`) using
+    /// `CandidateSelector` on CPU (zero extra GPU drafter passes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_tree(
+        &mut self,
+        shards: &mut [Shard],
+        linked: bool,
+        part_linked: bool,
+        target_hp: &Hparams,
+        embeddings: &[f32],
+        anchor: u32,
+        block_size: usize,
+        emit_drafts: usize,
+        max_nodes: usize,
+        max_depth: usize,
+        start_pos: usize,
+        half: bool,
+        temperature: f64,
+    ) -> Result<DraftTree> {
+        let gamma = emit_drafts.min(block_size.saturating_sub(1));
+        let cap_nodes = max_nodes.min(MAX_VERIFY_ROWS).min(gamma + 1);
+        let cap_depth = max_depth.min(gamma);
+        if gamma == 0 || cap_nodes < 2 || cap_depth == 0 {
+            let mut ancestors = vec![0u8; MAX_VERIFY_ROWS];
+            ancestors[0] = 0;
+            return Ok(DraftTree {
+                tokens: vec![anchor],
+                parents: vec![-1],
+                depths: vec![0],
+                ancestors,
+                children: vec![Vec::new()],
+            });
+        }
+
+        let (per_row_top, h_proj) =
+            self.run_draft_readback(shards, linked, part_linked, embeddings, block_size, gamma, start_pos, half)?;
+
+        let selector = CandidateSelector::with_kinds(
+            &self._mmap[self.pred_range.0..self.pred_range.1],
+            self.pred_kind,
+            &self._mmap[self.succ_range.0..self.succ_range.1],
+            self.succ_kind,
+            target_hp.vocabulary,
+            self.hp.selector_rank,
+        )?;
+
+        let tree_temp = if temperature > 0.0 {
+            temperature.clamp(0.5, 2.0) as f32
+        } else {
+            1.0f32
+        };
+        let rank = self.hp.selector_rank;
+
+        let mut tokens = Vec::with_capacity(cap_nodes);
+        let mut parents = Vec::with_capacity(cap_nodes);
+        let mut depths = Vec::with_capacity(cap_nodes);
+        let mut ancestors = vec![0u8; cap_nodes * MAX_VERIFY_ROWS];
+        let mut children: Vec<Vec<usize>> = Vec::with_capacity(cap_nodes);
+        tokens.push(anchor);
+        parents.push(-1);
+        depths.push(0);
+        ancestors[0] = 0;
+        children.push(Vec::new());
+
+        // Frontier of candidate edges `(path_prob, parent_idx, token)` ordered deterministically.
+        let mut frontier: Vec<(f32, usize, u32)> = Vec::with_capacity(cap_nodes * 6);
+        let push_children = |frontier: &mut Vec<(f32, usize, u32)>,
+                             parent_idx: usize,
+                             parent_tok: u32,
+                             parent_depth: usize,
+                             parent_prob: f32| {
+            if parent_depth >= cap_depth {
+                return;
+            }
+            let r = parent_depth;
+            let h_row = &h_proj[r * rank..(r + 1) * rank];
+            let scored = selector.score_candidates(parent_tok, h_row, &per_row_top[r]);
+            let Some(&(max_s, _)) = scored.first() else {
+                return;
+            };
+            if !max_s.is_finite() {
+                return;
+            }
+            let inv_t = 1.0f32 / tree_temp;
+            let mut weights = [0.0f32; 16];
+            let count = scored.len().min(weights.len());
+            let mut sum = 0.0f32;
+            for i in 0..count {
+                let w = ((scored[i].0 - max_s) * inv_t).exp();
+                weights[i] = w;
+                sum += w;
+            }
+            if !(sum.is_finite() && sum > 0.0) {
+                return;
+            }
+            let inv_sum = 1.0f32 / sum;
+            const MAX_BRANCH: usize = 6;
+            for i in 0..count.min(MAX_BRANCH) {
+                let prob = parent_prob * (weights[i] * inv_sum);
+                if prob > 0.0 {
+                    frontier.push((prob, parent_idx, scored[i].1));
+                }
+            }
+        };
+
+        push_children(&mut frontier, 0, anchor, 0, 1.0);
+        while tokens.len() < cap_nodes {
+            let best_pos = frontier
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    a.0.total_cmp(&b.0)
+                        .then_with(|| b.1.cmp(&a.1))
+                        .then_with(|| b.2.cmp(&a.2))
+                })
+                .map(|(i, _)| i);
+            let Some(pos) = best_pos else {
+                break;
+            };
+            let (prob, parent_idx, tok) = frontier.swap_remove(pos);
+            if children[parent_idx].iter().any(|&c| tokens[c] == tok) {
+                continue;
+            }
+            let idx = tokens.len();
+            let depth = depths[parent_idx] + 1;
+            let p_off = parent_idx * MAX_VERIFY_ROWS;
+            let c_off = idx * MAX_VERIFY_ROWS;
+            for d in 0..depth as usize {
+                ancestors[c_off + d] = ancestors[p_off + d];
+            }
+            ancestors[c_off + depth as usize] = idx as u8;
+            tokens.push(tok);
+            parents.push(parent_idx as i32);
+            depths.push(depth);
+            children.push(Vec::new());
+            children[parent_idx].push(idx);
+            push_children(&mut frontier, idx, tok, depth as usize, prob);
+        }
+        ancestors.truncate(tokens.len() * MAX_VERIFY_ROWS);
+
+        Ok(DraftTree {
+            tokens,
+            parents,
+            depths,
+            ancestors,
+            children,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_draft_body(
+        &mut self,
+        shards: &mut [Shard],
+        linked: bool,
+        part_linked: bool,
+        block_size: usize,
+        gamma: usize,
+        top_k: usize,
+        half: bool,
+    ) -> Result<()> {
+        let w = self.hp.width as u64;
+        let head_dim = self.hp.head_dim as u64;
+        let scale = 1.0f32 / (self.hp.head_dim as f32).sqrt();
+        let multi = shards.len() > 1;
+        let link_cap = 16 * self.hp.width;
+        let use_part = multi && part_linked && block_size * self.hp.width <= link_cap;
+
+        // Fill rows 1..block_size from VRAM-resident mask_token template inside the captured graph (0.6 us on GPU).
+        let mask_bytes = ((block_size - 1) * self.hp.width * 4) as u64;
+        for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
+            shard.gpu.copy(df.h_template.base() as P, df.h.at(self.hp.width), mask_bytes)?;
+        }
+
+        for l in 0..self.hp.layers {
+            // Attention block
+            for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
+                let ly = &df.layers[l];
+                shard.gpu.rms_norm(df.h.base(), &ly.attn_norm, block_size as u64, w, self.hp.rms_eps, df.normed.base())?;
+                if block_size <= 16 && is_q8_wide_dense(&ly.attn_conv_proj) {
+                    let conv_item = [as_linear(&ly.attn_conv_proj, df.normed.base(), df.dyn_w.base())];
+                    shard.gpu.linears(&conv_item, block_size as u64, w, ly.attn_conv_proj.rows, &shard.work.scratch)?;
+                } else if half && block_size <= 16 {
+                    let conv_item = [as_linear(&ly.attn_conv_proj, df.normed.base(), df.dyn_w.base())];
+                    shard.gpu.muse_wmma_linears(&conv_item, block_size as u64, w, ly.attn_conv_proj.rows, &shard.work.scratch)?;
+                } else {
+                    linear_opt(&mut shard.gpu, &ly.attn_conv_proj, df.normed.base(), w, block_size as u64, df.dyn_w.base(), ly.attn_conv_proj.rows, &shard.work.scratch, half)?;
+                }
+                shard.gpu.muse_dflash_conv(
+                    df.normed.base(),
+                    df.dyn_w.base(),
+                    ly.attn_conv_base.base(),
+                    block_size as u64,
+                    w,
+                    self.hp.conv_group as u64,
+                    0,
+                    false,
+                    df.conv_in.base(),
+                )?;
+                let qkv_items = [
+                    as_linear(&ly.attn_q, df.conv_in.base(), df.q.base()),
+                    as_linear(&ly.attn_k, df.conv_in.base(), df.k.base()),
+                    as_linear(&ly.attn_v, df.conv_in.base(), df.v.base()),
+                ];
+                let qkv_q8 = is_q8_wide_dense(&ly.attn_q)
+                    && is_q8_wide_dense(&ly.attn_k)
+                    && is_q8_wide_dense(&ly.attn_v);
+                if block_size <= 16 && qkv_q8 {
+                    shard.gpu.linears(&qkv_items, block_size as u64, w, 0, &shard.work.scratch)?;
+                } else if half && block_size <= 16 {
+                    shard.gpu.muse_wmma_linears(&qkv_items, block_size as u64, w, 0, &shard.work.scratch)?;
+                } else {
+                    shard.gpu.linears(&qkv_items, block_size as u64, w, 0, &shard.work.scratch)?;
+                }
+                // Fused Q+K RMSNorm + split-half RoPE (4 -> 1 launch/layer).
+                shard.gpu.muse_dflash_qk_norm_rope_kv(
+                    Some((df.q.base(), &ly.attn_q_norm, df.q_share as u64)),
+                    df.k.base(),
+                    &ly.attn_k_norm,
+                    df.draft_meta.at(DRAFT_POS_WORDS),
+                    &df.rope_freqs,
+                    block_size as u64,
+                    df.kv_share as u64,
+                    head_dim,
+                    self.hp.rms_eps,
+                    None,
+                )?;
+                shard.gpu.muse_dflash_attn(
+                    df.q.base(),
+                    df.k.base(),
+                    df.v.base(),
+                    ly.k_ring.base(),
+                    ly.v_ring.base(),
+                    df.draft_meta.at(DRAFT_PARAMS_WORDS),
+                    self.hp.sliding_window as u64,
+                    block_size as u64,
+                    df.q_share as u64,
+                    df.kv_share as u64,
+                    head_dim,
+                    scale,
+                    self.hp.causal,
+                    Some(&shard.work.attn_scratch),
+                    df.attn_out.base(),
+                )?;
+                let out_q8 = is_q8_wide_dense(&ly.attn_output);
+                if use_part && (block_size <= 8 || (block_size <= 16 && out_q8)) {
+                    shard.gpu.linear_send(
+                        0,
+                        &ly.attn_output.buffer,
+                        ly.attn_output.kind,
+                        ly.attn_output.rows,
+                        ly.attn_output.cols,
+                        df.attn_out.base(),
+                        block_size as u64,
+                        df.sub_part.base(),
+                    )?;
+                } else if use_part && half && block_size <= 16 {
+                    shard.gpu.muse_wmma_linear_send(
+                        0,
+                        &ly.attn_output.buffer,
+                        ly.attn_output.kind,
+                        ly.attn_output.rows,
+                        ly.attn_output.cols,
+                        df.attn_out.base(),
+                        block_size as u64,
+                        df.sub_part.base(),
+                    )?;
+                } else {
+                    let dst = if multi { df.sub_part.base() } else { df.sub_out.base() };
+                    if block_size <= 16 && out_q8 {
+                        let out_item = [as_linear(&ly.attn_output, df.attn_out.base(), dst)];
+                        shard.gpu.linears(&out_item, block_size as u64, ly.attn_output.cols, w, &shard.work.scratch)?;
+                    } else if half && block_size <= 16 {
+                        let out_item = [as_linear(&ly.attn_output, df.attn_out.base(), dst)];
+                        shard.gpu.muse_wmma_linears(&out_item, block_size as u64, ly.attn_output.cols, w, &shard.work.scratch)?;
+                    } else {
+                        linear_opt(&mut shard.gpu, &ly.attn_output, df.attn_out.base(), ly.attn_output.cols, block_size as u64, dst, w, &shard.work.scratch, half)?;
+                    }
+                    if use_part {
+                        shard.gpu.part_send(0, df.sub_part.base() as P, block_size as u64, w, 0, w)?;
+                    }
+                }
+            }
+            if multi && !use_part {
+                let count = (block_size * self.hp.width) as u64;
+                if linked && count <= link_cap as u64 {
+                    for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
+                        shard.gpu.link_sum(df.sub_part.base() as P, count, df.sub_out.base(), false)?;
+                    }
+                } else {
+                    let devs: Vec<&Backend> = shards.iter().map(|s| &s.gpu).collect();
+                    let parts: Vec<P> = self.shards.iter().map(|df| df.sub_part.base() as P).collect();
+                    let outs: Vec<*mut c_void> = self.shards.iter().map(|df| df.sub_out.base()).collect();
+                    crate::ops::sum_devices(&devs, &outs, &parts, count)?;
+                }
+            }
+            for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
+                let ly = &df.layers[l];
+                if use_part {
+                    shard.gpu.muse_dflash_conv_part(
+                        0,
+                        df.sub_part.base(),
+                        df.dyn_w.base(),
+                        ly.attn_conv_base.base(),
+                        block_size as u64,
+                        w,
+                        self.hp.conv_group as u64,
+                        1,
+                        true,
+                        df.h.base(),
+                    )?;
+                } else {
+                    shard.gpu.muse_dflash_conv(
+                        df.sub_out.base(),
+                        df.dyn_w.base(),
+                        ly.attn_conv_base.base(),
+                        block_size as u64,
+                        w,
+                        self.hp.conv_group as u64,
+                        1,
+                        true,
+                        df.h.base(),
+                    )?;
+                }
+            }
+
+            // FFN block
+            for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
+                let ly = &df.layers[l];
+                shard.gpu.rms_norm(df.h.base(), &ly.ffn_norm, block_size as u64, w, self.hp.rms_eps, df.normed.base())?;
+                if block_size <= 16 && is_q8_wide_dense(&ly.ffn_conv_proj) {
+                    let conv_item = [as_linear(&ly.ffn_conv_proj, df.normed.base(), df.dyn_w.base())];
+                    shard.gpu.linears(&conv_item, block_size as u64, w, ly.ffn_conv_proj.rows, &shard.work.scratch)?;
+                } else if half && block_size <= 16 {
+                    let conv_item = [as_linear(&ly.ffn_conv_proj, df.normed.base(), df.dyn_w.base())];
+                    shard.gpu.muse_wmma_linears(&conv_item, block_size as u64, w, ly.ffn_conv_proj.rows, &shard.work.scratch)?;
+                } else {
+                    linear_opt(&mut shard.gpu, &ly.ffn_conv_proj, df.normed.base(), w, block_size as u64, df.dyn_w.base(), ly.ffn_conv_proj.rows, &shard.work.scratch, half)?;
+                }
+                shard.gpu.muse_dflash_conv(
+                    df.normed.base(),
+                    df.dyn_w.base(),
+                    ly.ffn_conv_base.base(),
+                    block_size as u64,
+                    w,
+                    self.hp.conv_group as u64,
+                    0,
+                    false,
+                    df.conv_in.base(),
+                )?;
+                let ffn_items = [
+                    as_linear(&ly.ffn_gate, df.conv_in.base(), df.ffn_gate.base()),
+                    as_linear(&ly.ffn_up, df.conv_in.base(), df.ffn_up.base()),
+                ];
+                let ffn_q8 = is_q8_wide_dense(&ly.ffn_gate) && is_q8_wide_dense(&ly.ffn_up);
+                if block_size <= 16 && ffn_q8 {
+                    shard.gpu.linears(&ffn_items, block_size as u64, w, 0, &shard.work.scratch)?;
+                } else if half && block_size <= 16 {
+                    shard.gpu.muse_wmma_linears(&ffn_items, block_size as u64, w, 0, &shard.work.scratch)?;
+                } else {
+                    shard.gpu.linears(&ffn_items, block_size as u64, w, 0, &shard.work.scratch)?;
+                }
+                shard.gpu.swiglu(df.ffn_gate.base(), df.ffn_up.base(), block_size as u64, df.ffn_share as u64, 0.0, None, df.ffn_hidden.base())?;
+                let down_q8 = is_q8_wide_dense(&ly.ffn_down);
+                if use_part && (block_size <= 8 || (block_size <= 16 && down_q8)) {
+                    shard.gpu.linear_send(
+                        0,
+                        &ly.ffn_down.buffer,
+                        ly.ffn_down.kind,
+                        ly.ffn_down.rows,
+                        ly.ffn_down.cols,
+                        df.ffn_hidden.base(),
+                        block_size as u64,
+                        df.sub_part.base(),
+                    )?;
+                } else if use_part && half && block_size <= 16 {
+                    shard.gpu.muse_wmma_linear_send(
+                        0,
+                        &ly.ffn_down.buffer,
+                        ly.ffn_down.kind,
+                        ly.ffn_down.rows,
+                        ly.ffn_down.cols,
+                        df.ffn_hidden.base(),
+                        block_size as u64,
+                        df.sub_part.base(),
+                    )?;
+                } else {
+                    let dst = if multi { df.sub_part.base() } else { df.sub_out.base() };
+                    if block_size <= 16 && down_q8 {
+                        let down_item = [as_linear(&ly.ffn_down, df.ffn_hidden.base(), dst)];
+                        shard.gpu.linears(&down_item, block_size as u64, ly.ffn_down.cols, w, &shard.work.scratch)?;
+                    } else if half && block_size <= 16 {
+                        let down_item = [as_linear(&ly.ffn_down, df.ffn_hidden.base(), dst)];
+                        shard.gpu.muse_wmma_linears(&down_item, block_size as u64, ly.ffn_down.cols, w, &shard.work.scratch)?;
+                    } else {
+                        linear_opt(&mut shard.gpu, &ly.ffn_down, df.ffn_hidden.base(), ly.ffn_down.cols, block_size as u64, dst, w, &shard.work.scratch, half)?;
+                    }
+                    if use_part {
+                        shard.gpu.part_send(0, df.sub_part.base() as P, block_size as u64, w, 0, w)?;
+                    }
+                }
+            }
+            if multi && !use_part {
+                let count = (block_size * self.hp.width) as u64;
+                if linked && count <= link_cap as u64 {
+                    for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
+                        shard.gpu.link_sum(df.sub_part.base() as P, count, df.sub_out.base(), false)?;
+                    }
+                } else {
+                    let devs: Vec<&Backend> = shards.iter().map(|s| &s.gpu).collect();
+                    let parts: Vec<P> = self.shards.iter().map(|df| df.sub_part.base() as P).collect();
+                    let outs: Vec<*mut c_void> = self.shards.iter().map(|df| df.sub_out.base()).collect();
+                    crate::ops::sum_devices(&devs, &outs, &parts, count)?;
+                }
+            }
+            for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
+                let ly = &df.layers[l];
+                if use_part {
+                    shard.gpu.muse_dflash_conv_part(
+                        0,
+                        df.sub_part.base(),
+                        df.dyn_w.base(),
+                        ly.ffn_conv_base.base(),
+                        block_size as u64,
+                        w,
+                        self.hp.conv_group as u64,
+                        1,
+                        true,
+                        df.h.base(),
+                    )?;
+                } else {
+                    shard.gpu.muse_dflash_conv(
+                        df.sub_out.base(),
+                        df.dyn_w.base(),
+                        ly.ffn_conv_base.base(),
+                        block_size as u64,
+                        w,
+                        self.hp.conv_group as u64,
+                        1,
+                        true,
+                        df.h.base(),
+                    )?;
+                }
+            }
+        }
+
+        // Final norm on trailing `gamma` (1..=block_size - 1) rows -> shared target lm_head + selector_hidden + GPU top-K.
+        let vals_words = gamma * top_k;
+        for (idx, (shard, df)) in shards.iter_mut().zip(&mut self.shards).enumerate() {
+            let h_tail = df.h.at(self.hp.width);
+            shard.gpu.rms_norm(h_tail, &df.output_norm, gamma as u64, w, self.hp.rms_eps, shard.work.head_in.base())?;
+            let lm_q8 = is_q8_wide_dense(&shard.output);
+            if gamma <= 16 && lm_q8 {
+                let lm_item = [as_linear(&shard.output, shard.work.head_in.base(), shard.work.logits.base())];
+                shard.gpu.linears(&lm_item, gamma as u64, w, shard.output.rows, &shard.work.scratch)?;
+            } else if half && (4..=16).contains(&gamma) {
+                let lm_item = [as_linear(&shard.output, shard.work.head_in.base(), shard.work.logits.base())];
+                shard.gpu.muse_wmma_linears(&lm_item, gamma as u64, w, shard.output.rows, &shard.work.scratch)?;
+            } else {
+                linear_opt(
+                    &mut shard.gpu,
+                    &shard.output,
+                    shard.work.head_in.base(),
+                    w,
+                    gamma as u64,
+                    shard.work.logits.base(),
+                    shard.output.rows,
+                    &shard.work.scratch,
+                    half,
+                )?;
+            }
+            shard.gpu.muse_topk_rows(
+                shard.work.logits.base(),
+                gamma as u64,
+                shard.vocab_rows as u64,
+                top_k as u64,
+                shard.vocab_first as u32,
+                &df.topk_scratch,
+                df.out_pack.base(),
+                df.out_pack.at(vals_words),
+            )?;
+            if idx == 0 {
+                let sel_q8 = is_q8_wide_dense(&df.selector_hidden);
+                if gamma <= 16 && sel_q8 {
+                    let sel_item = [as_linear(&df.selector_hidden, shard.work.head_in.base(), df.out_pack.at(vals_words * 2))];
+                    shard.gpu.linears(&sel_item, gamma as u64, w, df.selector_hidden.rows, &shard.work.scratch)?;
+                } else if half && gamma <= 16 {
+                    let sel_item = [as_linear(&df.selector_hidden, shard.work.head_in.base(), df.out_pack.at(vals_words * 2))];
+                    shard.gpu.muse_wmma_linears(&sel_item, gamma as u64, w, df.selector_hidden.rows, &shard.work.scratch)?;
+                } else {
+                    linear_opt(
+                        &mut shard.gpu,
+                        &df.selector_hidden,
+                        shard.work.head_in.base(),
+                        w,
+                        gamma as u64,
+                        df.out_pack.at(vals_words * 2),
+                        df.selector_hidden.rows,
+                        &shard.work.scratch,
+                        half,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[allow(unused_imports)]
+use super::engine::Engine as _;

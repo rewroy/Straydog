@@ -873,6 +873,7 @@ struct Device {
     bool mma_f16 = false;   // sm_80+: mma.sync m16n8k16 with FP16 operands (qsa_flash_mma, hc_up_finish_mma)
     int moe_pipe = -1;   // sm_80+: a prompt batch's FP16 expert GEMMs in two stages on mma.sync (moe_gate_up_pipe, moe_down_pipe) unless STRAYDOG_MOE_PIPE=0 (read at the first)
     bool prompt_q8 = false;   // sm_80+ and STRAYDOG_PROMPT_Q8 not 0: a prompt batch's routed experts on INT8 operands (moe_gemm_cuda_q8.hpp)
+    bool q8_wmma = false;     // RDNA4 (gfx12 iu8 WMMA) / CUDA sm_80+ (mma.m16n8k32): bitwise-exact INT8 WMMA for 5..16-vector Q8 GEMV
     std::unordered_map<uint64_t,bool> direct_fenced;
     // Partially resident decode launches each layer's graph before the previous layer's
     // CPU result exists; the graph waits for it on the GPU (hybrid_await).
@@ -977,6 +978,9 @@ struct Device {
     // page-locked landing of an asynchronous read (sd_buffer_read_start) with its copy's event.
     uint64_t* slot_routes = nullptr;
     unsigned* route_counter = nullptr;   // sd_op_linear_route's (zero between launches)
+    // Pre-quantized Q8 GEMV input staging in L2-resident device memory (zero LDS overhead for wide V / large cols).
+    uint32_t* q8_stage = nullptr;
+    size_t q8_stage_bytes = 0;
     // sd_op_linear_route_published's mailbox, coherent page-locked memory: its flag, then from byte
     // 64 the routes.
     uint8_t* route_mailbox = nullptr;
@@ -1004,6 +1008,9 @@ struct Device {
     hipStream_t sum_stream = nullptr;   // sd_op_sum_devices_start: the copies of the other devices' parts into this one's inbox
     hipEvent_t sum_queued = nullptr;    // sd_op_sum_devices_start: the work queued on the device's stream before the copies
     hipEvent_t sum_copied = nullptr;    // sd_op_sum_devices_start: the copies into this device's inbox
+    hipEvent_t muse_dma_ready[2] = {};  // sd_op_muse_dma_prefetch: helper_stream DMA into ping-pong VRAM slot landed
+    hipEvent_t muse_dma_free[2] = {};   // sd_op_muse_dma_release: compute stream finished reading ping-pong VRAM slot
+    bool muse_dma_free_recorded[2] = {};
     bool op_recording = false;   // between sd_graph_begin and sd_graph_end
     uint8_t* readback = nullptr;
     bool readback_pinned = true;   // false: pageable (the system refused to page-lock it), held in readback_pageable
@@ -1346,7 +1353,9 @@ struct Device {
         if (stage_stream) cleanup(hipStreamDestroy(stage_stream));
         if (send_stream) cleanup(hipStreamDestroy(send_stream));
         if (sum_stream) cleanup(hipStreamDestroy(sum_stream));
-        for (auto event : {kv_released, kv_prefetched, side_fork, side_join, stage_fork, stage_join, send_fork, send_done}) if (event) cleanup(hipEventDestroy(event));
+        for (auto event : {kv_released, kv_prefetched, side_fork, side_join, stage_fork, stage_join, send_fork, send_done,
+                           muse_dma_ready[0], muse_dma_ready[1], muse_dma_free[0], muse_dma_free[1]})
+            if (event) cleanup(hipEventDestroy(event));
     }
 };
 // Held while the CPU's workers read the bytes of a layer's banks (the CPU experts' routes, a gather into the staging mirror): the engine moves a layer's
