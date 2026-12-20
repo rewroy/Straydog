@@ -1921,20 +1921,27 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
         // Graph capture for single-token decode (Key 1 without drafter, Key 101 shared with verify n=1
         // when DFlash2 is attached), linear multi-row verify (Key 100 + n), and tree verify (Key 150 + n).
-        // Because positions, rope_positions, and tree_ancestors live in device memory, ONE graph per row-count covers ALL shapes!
-        let dma_graph_ok = self.settings.host_ffn_layers == 0;
+        // When `host_ffn_layers > 0`, capture the VRAM-resident prefix `0..host_ffn_start` as a partial
+        // graph while kicking off async PCIe DMA prefetch for layer `host_ffn_start` beforehand, then
+        // run the trailing host-staged layers and head eagerly.
+        let host_ffn_start = self.hp.layers.saturating_sub(self.settings.host_ffn_layers);
+        let full_graph = host_ffn_start == self.hp.layers;
+        let resident_graph_ok = host_ffn_start > 0;
         let can_graph_decode = n == 1
             && !all_logits
             && !is_tree
-            && dma_graph_ok
+            && resident_graph_ok
             && (self.shards.len() == 1 || self.linked || self.part_linked);
         let can_graph_verify = all_logits
             && n >= 1
             && n <= MAX_VERIFY_ROWS
-            && dma_graph_ok
+            && resident_graph_ok
             && (self.shards.len() == 1 || self.linked || self.part_linked);
 
         if can_graph_decode || can_graph_verify {
+            if !full_graph {
+                self.prefetch_first_host_ffn(host_ffn_start)?;
+            }
             let use_base_key = can_graph_decode && self.dflash.is_none();
             let (key, warm) = if use_base_key {
                 (1u64, self.graph_warm)
@@ -1944,7 +1951,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 (100u64 + n as u64, self.verify_graph_warm[n])
             };
             if !warm {
-                self.run_body(pos0, n, all_logits, is_tree)?;
+                self.run_body_range(pos0, n, all_logits, is_tree, 0, host_ffn_start, true, full_graph)?;
                 if use_base_key {
                     self.graph_warm = true;
                 } else if is_tree {
@@ -1973,7 +1980,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         }
                         return Err(err);
                     }
-                    let recorded = self.run_body(pos0, n, all_logits, is_tree);
+                    let recorded = self.run_body_range(pos0, n, all_logits, is_tree, 0, host_ffn_start, true, full_graph);
                     let keep = recorded.is_ok();
                     for shard in &mut self.shards {
                         shard.gpu.graph_end(key, keep)?;
@@ -1985,8 +1992,12 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     }
                 }
             }
+            if !full_graph {
+                self.run_body_range(pos0, n, all_logits, is_tree, host_ffn_start, self.hp.layers, false, true)?;
+            }
         } else {
-            self.run_body(pos0, n, all_logits, is_tree)?;
+            self.prefetch_first_host_ffn(host_ffn_start)?;
+            self.run_body_range(pos0, n, all_logits, is_tree, 0, self.hp.layers, true, true)?;
         }
 
         let out_rows = if all_logits { n } else { 1 };
@@ -2095,7 +2106,31 @@ impl<'a, T: Tensors> Engine<'a, T> {
         Ok(())
     }
 
-    fn run_body(&mut self, pos0: usize, n: usize, all_logits: bool, is_tree: bool) -> Result<()> {
+    fn prefetch_first_host_ffn(&mut self, host_ffn_start: usize) -> Result<()> {
+        if host_ffn_start < self.hp.layers {
+            for shard in &mut self.shards {
+                if let (Some(stage), LayerFfn::HostStaged { pack, total_bytes, .. }) =
+                    (&shard.ffn_stage, &shard.layers[host_ffn_start].ffn)
+                {
+                    shard.gpu.muse_dma_prefetch(&stage[0], pack, *total_bytes, 0)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_body_range(
+        &mut self,
+        pos0: usize,
+        n: usize,
+        all_logits: bool,
+        is_tree: bool,
+        start_layer: usize,
+        end_layer: usize,
+        do_embed: bool,
+        do_head: bool,
+    ) -> Result<()> {
         let w = self.hp.width as u64;
         let head_dim = self.hp.head_dim as u64;
         let attn_scale = 1.0f32 / (self.hp.head_dim as f32).sqrt();
@@ -2108,40 +2143,31 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
         // 0. Unweighted embedding RMSNorm (`eps = rms_eps`) + layer 0 pre-attn RMSNorm.
         let use_step = n <= MAX_VERIFY_ROWS;
-        for shard in &mut self.shards {
-            shard.gpu.rms_norm(
-                shard.work.embed_in.base(),
-                &shard.ones,
-                n as u64,
-                w,
-                self.hp.rms_eps,
-                shard.work.x.base(),
-            )?;
-            shard.gpu.rms_norm(
-                shard.work.x.base(),
-                &shard.layers[0].attn_norm,
-                n as u64,
-                w,
-                self.hp.rms_eps,
-                shard.work.normed.base(),
-            )?;
-        }
-
-        // Kick off async PCIe DMA prefetch for the first host-spilled FFN layer into slot 0
-        // right away so it lands in VRAM completely overlapped with earlier layers & Attention.
-        let host_ffn_start = self.hp.layers.saturating_sub(self.settings.host_ffn_layers);
-        if host_ffn_start < self.hp.layers {
+        if do_embed {
             for shard in &mut self.shards {
-                if let (Some(stage), LayerFfn::HostStaged { pack, total_bytes, .. }) =
-                    (&shard.ffn_stage, &shard.layers[host_ffn_start].ffn)
-                {
-                    shard.gpu.muse_dma_prefetch(&stage[0], pack, *total_bytes, 0)?;
-                }
+                shard.gpu.rms_norm(
+                    shard.work.embed_in.base(),
+                    &shard.ones,
+                    n as u64,
+                    w,
+                    self.hp.rms_eps,
+                    shard.work.x.base(),
+                )?;
+                shard.gpu.rms_norm(
+                    shard.work.x.base(),
+                    &shard.layers[0].attn_norm,
+                    n as u64,
+                    w,
+                    self.hp.rms_eps,
+                    shard.work.normed.base(),
+                )?;
             }
         }
 
-        // 1. All 52 layers.
-        for l in 0..self.hp.layers {
+        let host_ffn_start = self.hp.layers.saturating_sub(self.settings.host_ffn_layers);
+
+        // 1. Layers `start_layer..end_layer`.
+        for l in start_layer..end_layer {
             let attn_lora = self.shards[0].layers[l].lora_attn_output.is_some();
             let down_lora = self.shards[0].layers[l].lora_ffn_down.is_some();
             // Optional DFlash2 target-layer input tap (`inpL` before layer `l`) in 1 fused kernel launch.
@@ -2827,8 +2853,12 @@ impl<'a, T: Tensors> Engine<'a, T> {
             }
         }
 
-        // 2. Final output_norm (`1e-5`) -> lm_head -> logit_scale + tanh softcap.
-        self.run_head(n, all_logits)
+        // 2. Final output_norm (`1e-5`) -> lm_head.
+        if do_head {
+            self.run_head(n, all_logits)
+        } else {
+            Ok(())
+        }
     }
 
     fn run_head(&mut self, n: usize, all_logits: bool) -> Result<()> {
