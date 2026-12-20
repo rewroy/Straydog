@@ -1574,15 +1574,17 @@ impl<'a, T: Tensors> Engine<'a, T> {
         // Graph capture for single-token decode (Key 1 without drafter, Key 101 shared with verify n=1
         // when DFlash2 is attached), linear multi-row verify (Key 100 + n), and tree verify (Key 150 + n).
         // Because positions, rope_positions, and tree_ancestors live in device memory, ONE graph per row-count covers ALL shapes!
+        let dma_graph_ok = self.settings.host_ffn_layers == 0
+            || (cfg!(feature = "cuda") && self.shards.len() == 1);
         let can_graph_decode = n == 1
             && !all_logits
             && !is_tree
-            && self.settings.host_ffn_layers == 0
+            && dma_graph_ok
             && (self.shards.len() == 1 || self.linked || self.part_linked);
         let can_graph_verify = all_logits
             && n >= 1
             && n <= MAX_VERIFY_ROWS
-            && self.settings.host_ffn_layers == 0
+            && dma_graph_ok
             && (self.shards.len() == 1 || self.linked || self.part_linked);
 
         if can_graph_decode || can_graph_verify {
@@ -1737,12 +1739,16 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
         // Kick off async PCIe DMA prefetch for the first host-spilled FFN layer into slot 0
         // right away so it lands in VRAM completely overlapped with earlier layers & Attention.
+        // Recording release events on the primary stream first establishes a clean fork point so
+        // multi-stream CUDA graph capture forks `helper_stream` and joins cleanly on the last wait.
         let host_ffn_start = self.hp.layers.saturating_sub(self.settings.host_ffn_layers);
         if host_ffn_start < self.hp.layers {
             for shard in &mut self.shards {
                 if let (Some(stage), LayerFfn::HostStaged { pack, total_bytes, .. }) =
                     (&shard.ffn_stage, &shard.layers[host_ffn_start].ffn)
                 {
+                    shard.gpu.muse_dma_release(0)?;
+                    shard.gpu.muse_dma_release(1)?;
                     shard.gpu.muse_dma_prefetch(&stage[0], pack, *total_bytes, 0)?;
                 }
             }

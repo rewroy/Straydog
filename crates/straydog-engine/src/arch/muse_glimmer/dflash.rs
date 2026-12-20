@@ -132,7 +132,11 @@ fn promote_dense_f16(gpu: &mut Backend, m: Dense) -> Result<Dense> {
 }
 
 fn is_q8_wide_dense(m: &Dense) -> bool {
-    matches!(m.kind, 8 | 12 | 13 | 14 | 23) && m.cols % 256 == 0
+    // On CUDA (`sm_80+`), `gemv_q8_wmma` (`mma.sync` INT8) is ~2.5x faster than `dense_q_wmma_cuda_kernel`
+    // (FP16-dequant MMA) on DFlash2's Q8_0 layers (21 ms -> 8.4 ms). On HIP RDNA4, `muse_wmma_linears`
+    // (`dense_q_wmma_rdna4_kernel`) batches Q/K/V and Gate/Up in 1 launch with LDS staging (~0.4-0.5 ms
+    // faster than `gemv_q8_wmma`'s lane-split + separate global Q8 quantize launches).
+    cfg!(feature = "cuda") && matches!(m.kind, 8 | 12 | 13 | 14 | 23) && m.cols % 256 == 0
 }
 
 fn validate_dflash_file(path: &Path, expected_width: Option<usize>) -> bool {
@@ -1047,7 +1051,10 @@ impl DFlashDrafter {
             for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
                 let ly = &df.layers[l];
                 shard.gpu.rms_norm(df.h.base(), &ly.attn_norm, block_size as u64, w, self.hp.rms_eps, df.normed.base())?;
-                if half && block_size <= 16 {
+                if block_size <= 16 && is_q8_wide_dense(&ly.attn_conv_proj) {
+                    let conv_item = [as_linear(&ly.attn_conv_proj, df.normed.base(), df.dyn_w.base())];
+                    shard.gpu.linears(&conv_item, block_size as u64, w, ly.attn_conv_proj.rows, &shard.work.scratch)?;
+                } else if half && block_size <= 16 {
                     let conv_item = [as_linear(&ly.attn_conv_proj, df.normed.base(), df.dyn_w.base())];
                     shard.gpu.muse_wmma_linears(&conv_item, block_size as u64, w, ly.attn_conv_proj.rows, &shard.work.scratch)?;
                 } else {
@@ -1194,7 +1201,10 @@ impl DFlashDrafter {
             for (shard, df) in shards.iter_mut().zip(&mut self.shards) {
                 let ly = &df.layers[l];
                 shard.gpu.rms_norm(df.h.base(), &ly.ffn_norm, block_size as u64, w, self.hp.rms_eps, df.normed.base())?;
-                if half && block_size <= 16 {
+                if block_size <= 16 && is_q8_wide_dense(&ly.ffn_conv_proj) {
+                    let conv_item = [as_linear(&ly.ffn_conv_proj, df.normed.base(), df.dyn_w.base())];
+                    shard.gpu.linears(&conv_item, block_size as u64, w, ly.ffn_conv_proj.rows, &shard.work.scratch)?;
+                } else if half && block_size <= 16 {
                     let conv_item = [as_linear(&ly.ffn_conv_proj, df.normed.base(), df.dyn_w.base())];
                     shard.gpu.muse_wmma_linears(&conv_item, block_size as u64, w, ly.ffn_conv_proj.rows, &shard.work.scratch)?;
                 } else {

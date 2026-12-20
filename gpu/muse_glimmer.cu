@@ -79,6 +79,36 @@ __device__ __forceinline__ void muse_q8_unpack16_to_half(const uint8_t* head_ptr
     dst2[3] = muse_q8_unpack4_bits(q16.w, sc);
 }
 
+constexpr unsigned GQA_WMMA_LD_VT = 40u; // 128 x 40 halfs = 10 KiB; 16-byte aligned, optimal 32-bank LDS stride.
+
+__device__ __forceinline__ void muse_store_u4_to_vt(uint4 vv, unsigned d8, unsigned j, __half (&smem_v_t)[128][GQA_WMMA_LD_VT]) {
+    __half vh[8];
+    std::memcpy(vh, &vv, 16);
+    #pragma unroll
+    for (unsigned m = 0; m < 8u; ++m) {
+        smem_v_t[d8 + m][j] = vh[m];
+    }
+}
+
+__device__ __forceinline__ void muse_q8_unpack16_to_vt(const uint8_t* head_ptr, unsigned c8, unsigned j, __half (&smem_v_t)[128][GQA_WMMA_LD_VT]) {
+    const uint4 q16 = *reinterpret_cast<const uint4*>(head_ptr + c8 * 16u);
+    const float sc = __half2float(reinterpret_cast<const __half*>(head_ptr + 128)[c8 >> 1]);
+    const uint2 u0 = muse_q8_unpack4_bits(q16.x, sc);
+    const uint2 u1 = muse_q8_unpack4_bits(q16.y, sc);
+    const uint2 u2 = muse_q8_unpack4_bits(q16.z, sc);
+    const uint2 u3 = muse_q8_unpack4_bits(q16.w, sc);
+    __half vh[16];
+    std::memcpy(&vh[0],  &u0, 8);
+    std::memcpy(&vh[4],  &u1, 8);
+    std::memcpy(&vh[8],  &u2, 8);
+    std::memcpy(&vh[12], &u3, 8);
+    const unsigned d0 = c8 * 16u;
+    #pragma unroll
+    for (unsigned m = 0; m < 16u; ++m) {
+        smem_v_t[d0 + m][j] = vh[m];
+    }
+}
+
 template <bool KV_Q8>
 __global__ void __launch_bounds__(128) muse_qk_norm_rope_kv_kernel(
     float* __restrict__ q,
@@ -1621,6 +1651,7 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
     }
 
     __shared__ __align__(16) __half smem_kv[32][GQA_WMMA_LD_D];
+    __shared__ __align__(16) __half smem_v_t[IS_TREE ? 1 : 128][IS_TREE ? 1 : GQA_WMMA_LD_VT];
     __shared__ __align__(16) __half smem_tree_kv[IS_TREE ? 16 : 1][IS_TREE ? GQA_WMMA_LD_D : 1];
 #if defined(__HIPCC__)
     __shared__ __align__(16) __half smem_p[TILE_Q][16][GQA_WMMA_LD_K];
@@ -1684,7 +1715,9 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
         const bool is_tree_tile = IS_TREE && (k_base + 32 > tree_base);
         const size_t hist_len = is_tree_tile ? ((tree_base > k_base) ? min(tile_len, tree_base - k_base) : 0) : tile_len;
 
-        // Cooperative K load into smem_kv (FP16: 512 uint4s; Q8_0: 256 uint4s -> 1.78x less bandwidth!).
+        // Cooperative K load into smem_kv; for linear verify (!IS_TREE), load transposed V into smem_v_t
+        // in the same phase before a single barrier (2x HBM/PCIe MLP, 2 barriers/tile instead of 4,
+        // and vectorized 128-bit RDNA4 / 32-bit CUDA PV LDS loads).
         if constexpr (KV_Q8) {
             for (unsigned idx = tid; idx < 32u * 8u; idx += THREADS) {
                 const unsigned j = idx >> 3;
@@ -1693,11 +1726,20 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
                 if (j < hist_len && (k_base + j) >= min_start) {
                     const size_t t = k_base + j;
                     const size_t slot = (window > 0) ? (t % cache_rows) : t;
-                    const uint8_t* kp = static_cast<const uint8_t*>(k_cache) + (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
-                    muse_q8_unpack16_to_half(kp, c8, dst);
+                    const size_t off = (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
+                    muse_q8_unpack16_to_half(static_cast<const uint8_t*>(k_cache) + off, c8, dst);
+                    if constexpr (!IS_TREE) {
+                        muse_q8_unpack16_to_vt(static_cast<const uint8_t*>(v_cache) + off, c8, j, smem_v_t);
+                    }
                 } else {
                     *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
                     *reinterpret_cast<uint4*>(dst + 8) = make_uint4(0u, 0u, 0u, 0u);
+                    if constexpr (!IS_TREE) {
+                        const unsigned d0 = c8 * 16u;
+                        const __half zero_h = __float2half_rn(0.0f);
+                        #pragma unroll
+                        for (unsigned m = 0; m < 16u; ++m) smem_v_t[d0 + m][j] = zero_h;
+                    }
                 }
             }
             if constexpr (IS_TREE) {
@@ -1717,14 +1759,22 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
                 const unsigned j = idx >> 4;
                 const unsigned d8 = (idx & 15u) << 3;
                 uint4 kv = make_uint4(0u, 0u, 0u, 0u);
+                uint4 vv = make_uint4(0u, 0u, 0u, 0u);
                 if (j < hist_len) {
                     const size_t t = k_base + j;
                     if (t >= min_start) {
                         const size_t slot = (window > 0) ? (t % cache_rows) : t;
-                        kv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(k_cache) + (slot * kv_heads + kvh) * 128 + d8);
+                        const size_t off = (slot * kv_heads + kvh) * 128 + d8;
+                        kv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(k_cache) + off);
+                        if constexpr (!IS_TREE) {
+                            vv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(v_cache) + off);
+                        }
                     }
                 }
                 *reinterpret_cast<uint4*>(&smem_kv[j][d8]) = kv;
+                if constexpr (!IS_TREE) {
+                    muse_store_u4_to_vt(vv, d8, j, smem_v_t);
+                }
             }
             if constexpr (IS_TREE) {
                 if (is_tree_tile) {
@@ -1816,7 +1866,11 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
 #else
         (void)smem_p; (void)q_reg; (void)kv_row;
 #endif
-        __syncthreads();
+        if constexpr (IS_TREE) {
+            __syncthreads();
+        } else {
+            __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "wavefront");
+        }
 #else
         uint32_t p_reg[2][4] = {};
         if (active) {
@@ -1932,26 +1986,28 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
                 p_reg[ks][3] = gqa_pack_f16(p_hi[kn0 + 1u][0], p_hi[kn0 + 1u][1]);
             }
         }
-        __syncthreads();
+        if constexpr (IS_TREE) {
+            __syncthreads();
+        }
 #endif
 
-        // Cooperative V load into smem_kv (reusing K's LDS buffer).
-        if constexpr (KV_Q8) {
-            for (unsigned idx = tid; idx < 32u * 8u; idx += THREADS) {
-                const unsigned j = idx >> 3;
-                const unsigned c8 = idx & 7u;
-                __half* dst = &smem_kv[j][c8 * 16u];
-                if (j < hist_len && (k_base + j) >= min_start) {
-                    const size_t t = k_base + j;
-                    const size_t slot = (window > 0) ? (t % cache_rows) : t;
-                    const uint8_t* vp = static_cast<const uint8_t*>(v_cache) + (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
-                    muse_q8_unpack16_to_half(vp, c8, dst);
-                } else {
-                    *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
-                    *reinterpret_cast<uint4*>(dst + 8) = make_uint4(0u, 0u, 0u, 0u);
+        // Tree verify reuses smem_kv for V; linear verify already loaded transposed V into smem_v_t above.
+        if constexpr (IS_TREE) {
+            if constexpr (KV_Q8) {
+                for (unsigned idx = tid; idx < 32u * 8u; idx += THREADS) {
+                    const unsigned j = idx >> 3;
+                    const unsigned c8 = idx & 7u;
+                    __half* dst = &smem_kv[j][c8 * 16u];
+                    if (j < hist_len && (k_base + j) >= min_start) {
+                        const size_t t = k_base + j;
+                        const size_t slot = (window > 0) ? (t % cache_rows) : t;
+                        const uint8_t* vp = static_cast<const uint8_t*>(v_cache) + (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
+                        muse_q8_unpack16_to_half(vp, c8, dst);
+                    } else {
+                        *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+                        *reinterpret_cast<uint4*>(dst + 8) = make_uint4(0u, 0u, 0u, 0u);
+                    }
                 }
-            }
-            if constexpr (IS_TREE) {
                 if (is_tree_tile) {
                     for (unsigned idx = tid; idx < unsigned(rows) * 8u; idx += THREADS) {
                         const unsigned m = idx >> 3;
@@ -1962,22 +2018,20 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
                         muse_q8_unpack16_to_half(vp, c8, &smem_tree_kv[m][c8 * 16u]);
                     }
                 }
-            }
-        } else {
-            for (unsigned idx = tid; idx < 32u * 16u; idx += THREADS) {
-                const unsigned j = idx >> 4;
-                const unsigned d8 = (idx & 15u) << 3;
-                uint4 vv = make_uint4(0u, 0u, 0u, 0u);
-                if (j < hist_len) {
-                    const size_t t = k_base + j;
-                    if (t >= min_start) {
-                        const size_t slot = (window > 0) ? (t % cache_rows) : t;
-                        vv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(v_cache) + (slot * kv_heads + kvh) * 128 + d8);
+            } else {
+                for (unsigned idx = tid; idx < 32u * 16u; idx += THREADS) {
+                    const unsigned j = idx >> 4;
+                    const unsigned d8 = (idx & 15u) << 3;
+                    uint4 vv = make_uint4(0u, 0u, 0u, 0u);
+                    if (j < hist_len) {
+                        const size_t t = k_base + j;
+                        if (t >= min_start) {
+                            const size_t slot = (window > 0) ? (t % cache_rows) : t;
+                            vv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(v_cache) + (slot * kv_heads + kvh) * 128 + d8);
+                        }
                     }
+                    *reinterpret_cast<uint4*>(&smem_kv[j][d8]) = vv;
                 }
-                *reinterpret_cast<uint4*>(&smem_kv[j][d8]) = vv;
-            }
-            if constexpr (IS_TREE) {
                 if (is_tree_tile) {
                     for (unsigned idx = tid; idx < unsigned(rows) * 16u; idx += THREADS) {
                         const unsigned m = idx >> 4;
@@ -1989,8 +2043,8 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
                     }
                 }
             }
+            __syncthreads();
         }
-        __syncthreads();
 
         if (active) {
 #if defined(__HIPCC__)
@@ -2000,19 +2054,28 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
             for (unsigned ks = 0; ks < 2u; ++ks) {
                 const gqa_wmma_half8 a = *reinterpret_cast<const gqa_wmma_half8*>(p_f16 + ks * 16);
                 const unsigned k_lo = ks * 16u + hg * 8u;
-                const _Float16* vr[8];
-                #pragma unroll
-                for (unsigned vi = 0; vi < 8u; ++vi) {
-                    vr[vi] = reinterpret_cast<const _Float16*>(kv_row(k_lo + vi));
-                }
-                #pragma unroll
-                for (unsigned dt = 0; dt < 8u; ++dt) {
-                    const unsigned d_col = dt * 16u + c;
-                    const gqa_wmma_half8 b = {
-                        vr[0][d_col], vr[1][d_col], vr[2][d_col], vr[3][d_col],
-                        vr[4][d_col], vr[5][d_col], vr[6][d_col], vr[7][d_col],
-                    };
-                    o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, o_acc[dt]);
+                if constexpr (!IS_TREE) {
+                    #pragma unroll
+                    for (unsigned dt = 0; dt < 8u; ++dt) {
+                        const unsigned d_col = dt * 16u + c;
+                        const gqa_wmma_half8 b = *reinterpret_cast<const gqa_wmma_half8*>(&smem_v_t[d_col][k_lo]);
+                        o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, o_acc[dt]);
+                    }
+                } else {
+                    const _Float16* vr[8];
+                    #pragma unroll
+                    for (unsigned vi = 0; vi < 8u; ++vi) {
+                        vr[vi] = reinterpret_cast<const _Float16*>(kv_row(k_lo + vi));
+                    }
+                    #pragma unroll
+                    for (unsigned dt = 0; dt < 8u; ++dt) {
+                        const unsigned d_col = dt * 16u + c;
+                        const gqa_wmma_half8 b = {
+                            vr[0][d_col], vr[1][d_col], vr[2][d_col], vr[3][d_col],
+                            vr[4][d_col], vr[5][d_col], vr[6][d_col], vr[7][d_col],
+                        };
+                        o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, o_acc[dt]);
+                    }
                 }
             }
 #endif
@@ -2020,19 +2083,31 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
             #pragma unroll
             for (unsigned ks = 0; ks < 2u; ++ks) {
                 const unsigned k0 = ks * 16u;
-                const __half* vr0 = kv_row(k0 + 2u * t4);
-                const __half* vr1 = kv_row(k0 + 2u * t4 + 1u);
-                const __half* vr2 = kv_row(k0 + 8u + 2u * t4);
-                const __half* vr3 = kv_row(k0 + 9u + 2u * t4);
-                #pragma unroll
-                for (unsigned dt = 0; dt < 16u; ++dt) {
-                    const unsigned d_col = dt * 8u + g;
-                    const __half2 vh0 = __halves2half2(vr0[d_col], vr1[d_col]);
-                    const __half2 vh1 = __halves2half2(vr2[d_col], vr3[d_col]);
-                    uint32_t b0, b1;
-                    std::memcpy(&b0, &vh0, 4);
-                    std::memcpy(&b1, &vh1, 4);
-                    gqa_wmma_mma16(o_acc[dt], p_reg[ks][0], p_reg[ks][1], p_reg[ks][2], p_reg[ks][3], b0, b1);
+                if constexpr (!IS_TREE) {
+                    const unsigned ko0 = k0 + 2u * t4;
+                    const unsigned ko1 = k0 + 8u + 2u * t4;
+                    #pragma unroll
+                    for (unsigned dt = 0; dt < 16u; ++dt) {
+                        const unsigned d_col = dt * 8u + g;
+                        const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smem_v_t[d_col][ko0]);
+                        const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smem_v_t[d_col][ko1]);
+                        gqa_wmma_mma16(o_acc[dt], p_reg[ks][0], p_reg[ks][1], p_reg[ks][2], p_reg[ks][3], b0, b1);
+                    }
+                } else {
+                    const __half* vr0 = kv_row(k0 + 2u * t4);
+                    const __half* vr1 = kv_row(k0 + 2u * t4 + 1u);
+                    const __half* vr2 = kv_row(k0 + 8u + 2u * t4);
+                    const __half* vr3 = kv_row(k0 + 9u + 2u * t4);
+                    #pragma unroll
+                    for (unsigned dt = 0; dt < 16u; ++dt) {
+                        const unsigned d_col = dt * 8u + g;
+                        const __half2 vh0 = __halves2half2(vr0[d_col], vr1[d_col]);
+                        const __half2 vh1 = __halves2half2(vr2[d_col], vr3[d_col]);
+                        uint32_t b0, b1;
+                        std::memcpy(&b0, &vh0, 4);
+                        std::memcpy(&b1, &vh1, 4);
+                        gqa_wmma_mma16(o_acc[dt], p_reg[ks][0], p_reg[ks][1], p_reg[ks][2], p_reg[ks][3], b0, b1);
+                    }
                 }
             }
 #endif
@@ -2152,7 +2227,7 @@ __global__ void __launch_bounds__(256) muse_gqa_prefill_wmma_kernel(
     }
 
     __shared__ __align__(16) __half smem_k[32][GQA_WMMA_LD_D];
-    __shared__ __align__(16) __half smem_v[32][GQA_WMMA_LD_D];
+    __shared__ __align__(16) __half smem_v_t[128][GQA_WMMA_LD_VT];
 #if defined(__HIPCC__)
     __shared__ __align__(16) __half smem_p[8][16][GQA_WMMA_LD_K];
     const unsigned hg = lane >> 4; // 0..1
@@ -2211,23 +2286,24 @@ __global__ void __launch_bounds__(256) muse_gqa_prefill_wmma_kernel(
         const size_t k_base = tile << 5;
         const size_t tile_len = min(size_t(32), max_n_kv - k_base);
 
-        // Cooperative K & V load into smem_k / smem_v (Q8_0: 1 K + 1 V uint4/thread; FP16: 2 K + 2 V).
+        // Cooperative K & transposed V load into smem_k / smem_v_t (Q8_0: 1 K + 1 V uint4/thread; FP16: 2 K + 2 V).
         if constexpr (KV_Q8) {
             const unsigned j = tid >> 3;
             const unsigned c8 = tid & 7u;
             __half* dst_k = &smem_k[j][c8 * 16u];
-            __half* dst_v = &smem_v[j][c8 * 16u];
             if (j < tile_len && (k_base + j) >= min_start) {
                 const size_t t = k_base + j;
                 const size_t slot = (window > 0) ? (t % cache_rows) : t;
                 const size_t off = (slot * kv_heads + kvh) * MUSE_KV_Q8_HEAD_BYTES;
                 muse_q8_unpack16_to_half(static_cast<const uint8_t*>(k_cache) + off, c8, dst_k);
-                muse_q8_unpack16_to_half(static_cast<const uint8_t*>(v_cache) + off, c8, dst_v);
+                muse_q8_unpack16_to_vt(static_cast<const uint8_t*>(v_cache) + off, c8, j, smem_v_t);
             } else {
                 *reinterpret_cast<uint4*>(dst_k) = make_uint4(0u, 0u, 0u, 0u);
                 *reinterpret_cast<uint4*>(dst_k + 8) = make_uint4(0u, 0u, 0u, 0u);
-                *reinterpret_cast<uint4*>(dst_v) = make_uint4(0u, 0u, 0u, 0u);
-                *reinterpret_cast<uint4*>(dst_v + 8) = make_uint4(0u, 0u, 0u, 0u);
+                const unsigned d0 = c8 * 16u;
+                const __half zero_h = __float2half_rn(0.0f);
+                #pragma unroll
+                for (unsigned m = 0; m < 16u; ++m) smem_v_t[d0 + m][j] = zero_h;
             }
         } else {
             for (unsigned idx = tid; idx < 32u * 16u; idx += 256u) {
@@ -2245,7 +2321,7 @@ __global__ void __launch_bounds__(256) muse_gqa_prefill_wmma_kernel(
                     }
                 }
                 *reinterpret_cast<uint4*>(&smem_k[j][d8]) = kv;
-                *reinterpret_cast<uint4*>(&smem_v[j][d8]) = vv;
+                muse_store_u4_to_vt(vv, d8, j, smem_v_t);
             }
         }
         __syncthreads();
@@ -2300,10 +2376,9 @@ __global__ void __launch_bounds__(256) muse_gqa_prefill_wmma_kernel(
                 smem_p[warp][hg * 8u + i][16u + c] = __float2half_rn(p1);
             }
         }
-        __syncthreads();
+        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "wavefront");
         if (active) {
             const _Float16* p_f16 = reinterpret_cast<const _Float16*>(&smem_p[warp][c][hg * 8]);
-            const _Float16* v_f16 = reinterpret_cast<const _Float16*>(&smem_v[0][0]);
             #pragma unroll
             for (unsigned ks = 0; ks < 2u; ++ks) {
                 const gqa_wmma_half8 a = *reinterpret_cast<const gqa_wmma_half8*>(p_f16 + ks * 16);
@@ -2311,12 +2386,7 @@ __global__ void __launch_bounds__(256) muse_gqa_prefill_wmma_kernel(
                 #pragma unroll
                 for (unsigned dt = 0; dt < 8u; ++dt) {
                     const unsigned d_col = dt * 16u + c;
-                    const gqa_wmma_half8 b = {
-                        v_f16[(k_lo + 0) * GQA_WMMA_LD_D + d_col], v_f16[(k_lo + 1) * GQA_WMMA_LD_D + d_col],
-                        v_f16[(k_lo + 2) * GQA_WMMA_LD_D + d_col], v_f16[(k_lo + 3) * GQA_WMMA_LD_D + d_col],
-                        v_f16[(k_lo + 4) * GQA_WMMA_LD_D + d_col], v_f16[(k_lo + 5) * GQA_WMMA_LD_D + d_col],
-                        v_f16[(k_lo + 6) * GQA_WMMA_LD_D + d_col], v_f16[(k_lo + 7) * GQA_WMMA_LD_D + d_col],
-                    };
+                    const gqa_wmma_half8 b = *reinterpret_cast<const gqa_wmma_half8*>(&smem_v_t[d_col][k_lo]);
                     o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, o_acc[dt]);
                 }
             }
@@ -2410,14 +2480,13 @@ __global__ void __launch_bounds__(256) muse_gqa_prefill_wmma_kernel(
                 const uint32_t a1 = gqa_pack_f16(p_hi[kn0][0], p_hi[kn0][1]);
                 const uint32_t a2 = gqa_pack_f16(p_lo[kn0 + 1u][0], p_lo[kn0 + 1u][1]);
                 const uint32_t a3 = gqa_pack_f16(p_hi[kn0 + 1u][0], p_hi[kn0 + 1u][1]);
+                const unsigned ko0 = k0 + 2u * t4;
+                const unsigned ko1 = k0 + 8u + 2u * t4;
                 #pragma unroll
                 for (unsigned dt = 0; dt < 16u; ++dt) {
                     const unsigned d_col = dt * 8u + g;
-                    const __half2 vh0 = __halves2half2(smem_v[k0 + 2u * t4][d_col], smem_v[k0 + 2u * t4 + 1u][d_col]);
-                    const __half2 vh1 = __halves2half2(smem_v[k0 + 8u + 2u * t4][d_col], smem_v[k0 + 9u + 2u * t4][d_col]);
-                    uint32_t b0, b1;
-                    std::memcpy(&b0, &vh0, 4);
-                    std::memcpy(&b1, &vh1, 4);
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smem_v_t[d_col][ko0]);
+                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smem_v_t[d_col][ko1]);
                     gqa_wmma_mma16(o_acc[dt], a0, a1, a2, a3, b0, b1);
                 }
             }
@@ -2783,13 +2852,36 @@ __global__ void __launch_bounds__(256) muse_logit_softcap_kernel(
     float scale,
     float softcap) {
     SD_KERNEL_ACQUIRE;
-    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= count) return;
-    float v = logits[i] * scale;
-    if (softcap > 0.0f) {
-        v = softcap * tanhf(v / softcap);
+    auto apply = [&](float x) -> float {
+        float v = x * scale;
+        if (softcap > 0.0f) {
+            v = softcap * tanhf(v / softcap);
+        }
+        return v;
+    };
+    const size_t tid = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t vec_count = count >> 2;
+    if ((uintptr_t(logits) & 15u) == 0) {
+        if (tid < vec_count) {
+            float4* dst4 = reinterpret_cast<float4*>(logits);
+            float4 v = dst4[tid];
+            v.x = apply(v.x);
+            v.y = apply(v.y);
+            v.z = apply(v.z);
+            v.w = apply(v.w);
+            dst4[tid] = v;
+        }
+        if (tid == 0) {
+            for (size_t rem = vec_count << 2; rem < count; ++rem) {
+                logits[rem] = apply(logits[rem]);
+            }
+        }
+    } else {
+        const size_t base = tid << 2;
+        for (size_t k = 0; k < 4u && base + k < count; ++k) {
+            logits[base + k] = apply(logits[base + k]);
+        }
     }
-    logits[i] = v;
 }
 
 // -----------------------------------------------------------------------------
@@ -5256,7 +5348,7 @@ int sd_op_muse_logit_softcap(void* handle, float* logits, uint64_t count, float 
         auto& d = device(handle);
         if (!count) return 0;
         op_span(d, logits, checked_floats({count}), "muse_logit_softcap logits");
-        muse_logit_softcap_kernel<<<checked_blocks(size_t(count)), 256, 0, d.stream>>>(
+        muse_logit_softcap_kernel<<<checked_blocks((size_t(count) + 3) / 4), 256, 0, d.stream>>>(
             logits, size_t(count), scale, softcap);
         check(hipGetLastError());
         return 0;
