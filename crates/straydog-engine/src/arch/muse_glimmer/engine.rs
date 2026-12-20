@@ -2488,7 +2488,15 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             && prefill_q8_enabled()
                             && matches!(down.kind, 8 | 12 | 13 | 14 | 23)
                             && down.cols % 256 == 0;
-                        if n > MAX_VERIFY_ROWS && half && !down_q8_prefill {
+                        let down_small_hip_wmma = cfg!(feature = "hip")
+                            && n > MAX_VERIFY_ROWS
+                            && n <= 64
+                            && half
+                            && !down_q8_prefill
+                            && hip_target_wmma_enabled()
+                            && matches!(down.kind, 8 | 12 | 13 | 14 | 23)
+                            && down.cols % 256 == 0;
+                        if n > MAX_VERIFY_ROWS && half && !down_q8_prefill && !down_small_hip_wmma {
                             shard.gpu.muse_swiglu_half(
                                 shard.work.ffn_gate.base(),
                                 shard.work.ffn_up.base(),
@@ -2587,7 +2595,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                 None,
                                 shard.work.ffn_hidden.base(),
                             )?;
-                            if down_q8_prefill {
+                            if down_q8_prefill || down_small_hip_wmma {
                                 let item = [as_linear(down, shard.work.ffn_hidden.base(), dst)];
                                 shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
                                 add_lora(&mut shard.gpu, shard.layers[l].lora_ffn_down.as_ref(), shard.lora_t.as_ref(), shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
@@ -2700,7 +2708,15 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             && prefill_q8_enabled()
                             && matches!(down.kind, 8 | 12 | 13 | 14 | 23)
                             && down.cols % 256 == 0;
-                        if n > MAX_VERIFY_ROWS && half && !down_q8_prefill {
+                        let down_small_hip_wmma = cfg!(feature = "hip")
+                            && n > MAX_VERIFY_ROWS
+                            && n <= 64
+                            && half
+                            && !down_q8_prefill
+                            && hip_target_wmma_enabled()
+                            && matches!(down.kind, 8 | 12 | 13 | 14 | 23)
+                            && down.cols % 256 == 0;
+                        if n > MAX_VERIFY_ROWS && half && !down_q8_prefill && !down_small_hip_wmma {
                             shard.gpu.muse_swiglu_half(
                                 shard.work.ffn_gate.base(),
                                 shard.work.ffn_up.base(),
@@ -2799,7 +2815,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                 None,
                                 shard.work.ffn_hidden.base(),
                             )?;
-                            if down_q8_prefill {
+                            if down_q8_prefill || down_small_hip_wmma {
                                 let item = [as_linear(&down, shard.work.ffn_hidden.base(), dst)];
                                 shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
                                 add_lora(&mut shard.gpu, shard.layers[l].lora_ffn_down.as_ref(), shard.lora_t.as_ref(), shard.work.ffn_hidden.base() as P, false, n, w, dst)?;

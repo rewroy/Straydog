@@ -90,6 +90,16 @@ __device__ __forceinline__ void muse_store_u4_to_vt(uint4 vv, unsigned d8, unsig
     }
 }
 
+__device__ __forceinline__ void muse_store_u4_to_vt_swz(uint4 vv, unsigned d8, unsigned j, __half (&smem_v_t)[128][32]) {
+    __half vh[8];
+    std::memcpy(vh, &vv, 16);
+    #pragma unroll
+    for (unsigned m = 0; m < 8u; ++m) {
+        const unsigned d = d8 + m;
+        smem_v_t[d][j ^ ((d & 3u) << 3)] = vh[m];
+    }
+}
+
 __device__ __forceinline__ void muse_q8_unpack16_to_vt(const uint8_t* head_ptr, unsigned c8, unsigned j, __half (&smem_v_t)[128][GQA_WMMA_LD_VT]) {
     const uint4 q16 = *reinterpret_cast<const uint4*>(head_ptr + c8 * 16u);
     const float sc = __half2float(reinterpret_cast<const __half*>(head_ptr + 128)[c8 >> 1]);
@@ -660,20 +670,16 @@ struct MuseKvLayerDesc {
     uint32_t kv_q8;
 };
 
-struct MuseCompactPath {
-    uint32_t idx[16];
-};
-
 __global__ void __launch_bounds__(256) muse_tap_compact_kernel(
     float* __restrict__ tap,
     size_t feat_dim,
-    MuseCompactPath path,
+    uint64_t packed_path,
     size_t keep) {
     SD_KERNEL_ACQUIRE;
     const size_t c = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c >= feat_dim) return;
     for (size_t m = 1; m < keep; ++m) {
-        const size_t src = size_t(path.idx[m]);
+        const size_t src = size_t((packed_path >> (4u * unsigned(m))) & 0xFu);
         if (src != m) {
             tap[m * feat_dim + c] = tap[src * feat_dim + c];
         }
@@ -685,7 +691,7 @@ __global__ void __launch_bounds__(128) muse_kv_compact_batch_kernel(
     size_t layers,
     size_t kv_heads,
     size_t pos0,
-    MuseCompactPath path,
+    uint64_t packed_path,
     size_t keep) {
     SD_KERNEL_ACQUIRE;
     const size_t l = blockIdx.x;
@@ -700,7 +706,7 @@ __global__ void __launch_bounds__(128) muse_kv_compact_batch_kernel(
         uint8_t* kc = reinterpret_cast<uint8_t*>(uintptr_t(desc.k_ptr));
         uint8_t* vc = reinterpret_cast<uint8_t*>(uintptr_t(desc.v_ptr));
         for (size_t m = 1; m < keep; ++m) {
-            const size_t src_node = size_t(path.idx[m]);
+            const size_t src_node = size_t((packed_path >> (4u * unsigned(m))) & 0xFu);
             if (src_node == m) continue;
             const size_t src_pos = pos0 + src_node;
             const size_t dst_pos = pos0 + m;
@@ -715,7 +721,7 @@ __global__ void __launch_bounds__(128) muse_kv_compact_batch_kernel(
         __half* kc = reinterpret_cast<__half*>(uintptr_t(desc.k_ptr));
         __half* vc = reinterpret_cast<__half*>(uintptr_t(desc.v_ptr));
         for (size_t m = 1; m < keep; ++m) {
-            const size_t src_node = size_t(path.idx[m]);
+            const size_t src_node = size_t((packed_path >> (4u * unsigned(m))) & 0xFu);
             if (src_node == m) continue;
             const size_t src_pos = pos0 + src_node;
             const size_t dst_pos = pos0 + m;
@@ -1624,11 +1630,22 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
         return;
     }
 
+#if defined(__HIPCC__)
+    // Alias smem_p (<= 8 KiB, XOR-swizzled) into smem_kv (8.7 KiB) for linear verify (TILE_Q <= 8),
+    // cutting total LDS from 26.6..29.2 KiB down to 18.9 KiB so RDNA4 fits 3 workgroups/CU (+50% occupancy).
+    constexpr bool ALIAS_P = !IS_TREE && (TILE_Q <= 8);
+    union {
+        __half kv[32][GQA_WMMA_LD_D];
+        __half p_alias[ALIAS_P ? TILE_Q : 1][ALIAS_P ? 16 : 1][ALIAS_P ? 32 : 1];
+    } __shared__ __align__(16) smem_kvp;
+    auto& smem_kv = smem_kvp.kv;
+    __shared__ __align__(16) __half smem_p_sep[ALIAS_P ? 1 : TILE_Q][ALIAS_P ? 1 : 16][ALIAS_P ? 1 : GQA_WMMA_LD_K];
+#else
     __shared__ __align__(16) __half smem_kv[32][GQA_WMMA_LD_D];
+#endif
     __shared__ __align__(16) __half smem_v_t[IS_TREE ? 1 : 128][IS_TREE ? 1 : GQA_WMMA_LD_VT];
     __shared__ __align__(16) __half smem_tree_kv[IS_TREE ? 16 : 1][IS_TREE ? GQA_WMMA_LD_D : 1];
 #if defined(__HIPCC__)
-    __shared__ __align__(16) __half smem_p[TILE_Q][16][GQA_WMMA_LD_K];
     const unsigned hg = lane >> 4;
     const unsigned c = lane & 15u;
     gqa_wmma_half8 q_reg[8];
@@ -1781,10 +1798,10 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
         const bool active = (r < rows) && (k_base + tile_len > my_start) && (k_base < my_n_kv);
 #if defined(__HIPCC__)
 #if defined(__gfx1200__) || defined(__gfx1201__)
+        gqa_wmma_float8 s0 = {}, s1 = {};
         if (active) {
             // Two-half d=0..63 and d=64..127 accumulation matches TILE_Q=1 bit-for-bit,
             // accumulating half-0 then half-1 sequentially per key-tile to cut peak VGPRs by 16.
-            gqa_wmma_float8 s0 = {}, s1 = {};
             const _Float16* k0 = reinterpret_cast<const _Float16*>(kv_row(c) + hg * 8u);
             const _Float16* k1 = reinterpret_cast<const _Float16*>(kv_row(16u + c) + hg * 8u);
             {
@@ -1817,6 +1834,11 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) s1[i] = lo[i] + hi[i];
             }
+        }
+        if constexpr (ALIAS_P) {
+            __syncthreads();
+        }
+        if (active) {
             const size_t tk0 = k_base + c;
             const size_t tk1 = k_base + 16u + c;
             const bool vk0 = (c < tile_len) && (tk0 >= my_start) && (tk0 < my_n_kv);
@@ -1850,12 +1872,19 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
                     m_run[i] = m_new;
                     l_run[i] = fmaf(l_run[i], alpha, tile_l);
                 }
-                smem_p[warp][hg * 8u + i][c] = __float2half_rn(p0);
-                smem_p[warp][hg * 8u + i][16u + c] = __float2half_rn(p1);
+                if constexpr (ALIAS_P) {
+                    const unsigned row = hg * 8u + unsigned(i);
+                    const unsigned swz = (row & 3u) << 3;
+                    smem_kvp.p_alias[warp][row][c ^ swz] = __float2half_rn(p0);
+                    smem_kvp.p_alias[warp][row][(16u + c) ^ swz] = __float2half_rn(p1);
+                } else {
+                    smem_p_sep[warp][hg * 8u + i][c] = __float2half_rn(p0);
+                    smem_p_sep[warp][hg * 8u + i][16u + c] = __float2half_rn(p1);
+                }
             }
         }
 #else
-        (void)smem_p; (void)q_reg; (void)kv_row;
+        (void)smem_p_sep; (void)q_reg; (void)kv_row;
 #endif
         if constexpr (IS_TREE) {
             __syncthreads();
@@ -2037,10 +2066,12 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
         if (active) {
 #if defined(__HIPCC__)
 #if defined(__gfx1200__) || defined(__gfx1201__)
-            const _Float16* p_f16 = reinterpret_cast<const _Float16*>(&smem_p[warp][c][hg * 8]);
+            const unsigned swz_c = (c & 3u) << 3;
             #pragma unroll
             for (unsigned ks = 0; ks < 2u; ++ks) {
-                const gqa_wmma_half8 a = *reinterpret_cast<const gqa_wmma_half8*>(p_f16 + ks * 16);
+                const gqa_wmma_half8 a = ALIAS_P
+                    ? *reinterpret_cast<const gqa_wmma_half8*>(&smem_kvp.p_alias[warp][c][(ks * 16u + hg * 8u) ^ swz_c])
+                    : *reinterpret_cast<const gqa_wmma_half8*>(&smem_p_sep[warp][c][ks * 16u + hg * 8u]);
                 const unsigned k_lo = ks * 16u + hg * 8u;
                 if constexpr (!IS_TREE) {
                     #pragma unroll
@@ -2216,10 +2247,20 @@ __global__ void __launch_bounds__(256) muse_gqa_prefill_wmma_kernel(
         return;
     }
 
+#if defined(__HIPCC__)
+    // Alias smem_p (8 KiB, XOR-swizzled) into smem_k (8.7 KiB), cutting total LDS from
+    // 29.2 KiB down to 18.9 KiB so RDNA4 fits 3 workgroups/CU (24 waves/CU, +50% occupancy).
+    union {
+        __half k[32][GQA_WMMA_LD_D];
+        __half p[8][16][32];
+    } __shared__ __align__(16) smem_kp;
+    auto& smem_k = smem_kp.k;
+    auto& smem_p = smem_kp.p;
+#else
     __shared__ __align__(16) __half smem_k[32][GQA_WMMA_LD_D];
+#endif
     __shared__ __align__(16) __half smem_v_t[128][GQA_WMMA_LD_VT];
 #if defined(__HIPCC__)
-    __shared__ __align__(16) __half smem_p[8][16][GQA_WMMA_LD_K];
     const unsigned hg = lane >> 4; // 0..1
     const unsigned c = lane & 15u; // 0..15
     gqa_wmma_half8 q_reg[8];
@@ -2319,8 +2360,8 @@ __global__ void __launch_bounds__(256) muse_gqa_prefill_wmma_kernel(
         const bool active = (r < rows) && (k_base + tile_len > my_start) && (k_base < my_n_kv);
 #if defined(__HIPCC__)
 #if defined(__gfx1200__) || defined(__gfx1201__)
+        gqa_wmma_float8 s0 = {}, s1 = {};
         if (active) {
-            gqa_wmma_float8 s0 = {}, s1 = {};
             const _Float16* k0 = reinterpret_cast<const _Float16*>(&smem_k[c][hg * 8]);
             const _Float16* k1 = reinterpret_cast<const _Float16*>(&smem_k[16u + c][hg * 8]);
             #pragma unroll
@@ -2330,6 +2371,9 @@ __global__ void __launch_bounds__(256) muse_gqa_prefill_wmma_kernel(
                 s0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(q_reg[step], b0, s0);
                 s1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(q_reg[step], b1, s1);
             }
+        }
+        __syncthreads();
+        if (active) {
             const size_t tk0 = k_base + c;
             const size_t tk1 = k_base + 16u + c;
             const bool vk0 = (c < tile_len) && (tk0 >= my_start) && (tk0 < my_n_kv);
@@ -2362,16 +2406,18 @@ __global__ void __launch_bounds__(256) muse_gqa_prefill_wmma_kernel(
                     m_run[i] = m_new;
                     l_run[i] = fmaf(l_run[i], alpha, tile_l);
                 }
-                smem_p[warp][hg * 8u + i][c] = __float2half_rn(p0);
-                smem_p[warp][hg * 8u + i][16u + c] = __float2half_rn(p1);
+                const unsigned row = hg * 8u + unsigned(i);
+                const unsigned swz = (row & 3u) << 3;
+                smem_p[warp][row][c ^ swz] = __float2half_rn(p0);
+                smem_p[warp][row][(16u + c) ^ swz] = __float2half_rn(p1);
             }
         }
         __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "wavefront");
         if (active) {
-            const _Float16* p_f16 = reinterpret_cast<const _Float16*>(&smem_p[warp][c][hg * 8]);
+            const unsigned swz_c = (c & 3u) << 3;
             #pragma unroll
             for (unsigned ks = 0; ks < 2u; ++ks) {
-                const gqa_wmma_half8 a = *reinterpret_cast<const gqa_wmma_half8*>(p_f16 + ks * 16);
+                const gqa_wmma_half8 a = *reinterpret_cast<const gqa_wmma_half8*>(&smem_p[warp][c][(ks * 16u + hg * 8u) ^ swz_c]);
                 const unsigned k_lo = ks * 16u + hg * 8u;
                 #pragma unroll
                 for (unsigned dt = 0; dt < 8u; ++dt) {
@@ -3504,11 +3550,20 @@ __global__ void __launch_bounds__(128) muse_dflash_attn_wmma_kernel(
         return;
     }
 
+#if !defined(__HIPCC__)
     __shared__ __align__(16) __half smem_q[16][GQA_WMMA_LD_D];
-    __shared__ __align__(16) __half smem_kv[32][GQA_WMMA_LD_D];
-    __shared__ __align__(16) __half smem_v_t[128][GQA_WMMA_LD_VT];
+#endif
+    // Alias smem_p (1.3 KiB) into smem_kv (8.7 KiB) and XOR-swizzle smem_v_t[128][32] (8 KiB).
+    // Combined with register-resident q_reg[4] on RDNA4, cuts LDS from 29.0 KiB -> 21.3 KiB
+    // so RDNA4 fits 3 workgroups/CU (12 waves/CU, +50% occupancy) with zero extra barriers.
+    union {
+        __half kv[32][GQA_WMMA_LD_D];
+        __half p[16][GQA_WMMA_LD_K];
+    } __shared__ __align__(16) smem_kvp;
+    auto& smem_kv = smem_kvp.kv;
+    auto& smem_p = smem_kvp.p;
+    __shared__ __align__(16) __half smem_v_t[128][32];
     __shared__ __align__(16) float smem_s[2][16][32];
-    __shared__ __align__(16) __half smem_p[16][GQA_WMMA_LD_K];
     __shared__ float smem_alpha[16];
     __shared__ float smem_m[16];
     __shared__ float smem_l[16];
@@ -3523,6 +3578,31 @@ __global__ void __launch_bounds__(128) muse_dflash_attn_wmma_kernel(
         smem_rbegin[tid] = (ring_begin > mk) ? ring_begin : mk;
         smem_alpha[tid] = 1.0f;
     }
+#if defined(__HIPCC__)
+    gqa_wmma_float8 o_acc[2] = {};
+    const unsigned hg = lane >> 4;
+    const unsigned c = lane & 15u;
+    gqa_wmma_half8 q_reg[4] = {};
+    if (c < rows) {
+        const float* q_ptr = q + (size_t(c) * heads + h) * 128 + wg * 64u + hg * 8u;
+        #pragma unroll
+        for (unsigned step = 0; step < 4u; ++step) {
+            const float4 f0 = *reinterpret_cast<const float4*>(q_ptr + step * 16u);
+            const float4 f1 = *reinterpret_cast<const float4*>(q_ptr + step * 16u + 4u);
+            const __half2 h01 = __floats2half2_rn(f0.x * scale, f0.y * scale);
+            const __half2 h23 = __floats2half2_rn(f0.z * scale, f0.w * scale);
+            const __half2 h45 = __floats2half2_rn(f1.x * scale, f1.y * scale);
+            const __half2 h67 = __floats2half2_rn(f1.z * scale, f1.w * scale);
+            __half raw[8];
+            std::memcpy(&raw[0], &h01, 4);
+            std::memcpy(&raw[2], &h23, 4);
+            std::memcpy(&raw[4], &h45, 4);
+            std::memcpy(&raw[6], &h67, 4);
+            q_reg[step] = *reinterpret_cast<const gqa_wmma_half8*>(raw);
+        }
+    }
+    __syncthreads();
+#else
     for (unsigned idx = tid; idx < 16u * 32u; idx += 128u) {
         const unsigned r = idx >> 5;
         const unsigned d4 = (idx & 31u) << 2;
@@ -3538,11 +3618,6 @@ __global__ void __launch_bounds__(128) muse_dflash_attn_wmma_kernel(
     }
     __syncthreads();
 
-#if defined(__HIPCC__)
-    gqa_wmma_float8 o_acc[2] = {};
-    const unsigned hg = lane >> 4;
-    const unsigned c = lane & 15u;
-#else
     float o_acc[4][4] = {};
     const unsigned g = lane >> 2;
     const unsigned t4 = lane & 3u;
@@ -3588,7 +3663,7 @@ __global__ void __launch_bounds__(128) muse_dflash_attn_wmma_kernel(
                 }
             }
             *reinterpret_cast<uint4*>(&smem_kv[j][d8]) = kv;
-            muse_store_u4_to_vt(vv, d8, j, smem_v_t);
+            muse_store_u4_to_vt_swz(vv, d8, j, smem_v_t);
         }
         __syncthreads();
 
@@ -3596,20 +3671,18 @@ __global__ void __launch_bounds__(128) muse_dflash_attn_wmma_kernel(
 #if defined(__HIPCC__)
 #if defined(__gfx1200__) || defined(__gfx1201__)
         gqa_wmma_float8 s_acc = {};
-        const _Float16* q_f16 = reinterpret_cast<const _Float16*>(&smem_q[c][wg * 64u + hg * 8u]);
         const _Float16* k_f16 = reinterpret_cast<const _Float16*>(&smem_kv[wk * 16u + c][wg * 64u + hg * 8u]);
         #pragma unroll
         for (unsigned step = 0; step < 4u; ++step) {
-            const gqa_wmma_half8 a = *reinterpret_cast<const gqa_wmma_half8*>(q_f16 + step * 16);
             const gqa_wmma_half8 b = *reinterpret_cast<const gqa_wmma_half8*>(k_f16 + step * 16);
-            s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, s_acc);
+            s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(q_reg[step], b, s_acc);
         }
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             smem_s[wg][hg * 8u + i][wk * 16u + c] = s_acc[i];
         }
 #else
-        (void)smem_q; (void)smem_s;
+        (void)q_reg; (void)smem_s;
 #endif
 #else
         float s0[4] = {}, s1[4] = {};
@@ -3695,7 +3768,7 @@ __global__ void __launch_bounds__(128) muse_dflash_attn_wmma_kernel(
             #pragma unroll
             for (unsigned dt = 0; dt < 2u; ++dt) {
                 const unsigned d_col = warp * 32u + dt * 16u + c;
-                const gqa_wmma_half8 b = *reinterpret_cast<const gqa_wmma_half8*>(&smem_v_t[d_col][k_lo]);
+                const gqa_wmma_half8 b = *reinterpret_cast<const gqa_wmma_half8*>(&smem_v_t[d_col][k_lo ^ ((d_col & 3u) << 3)]);
                 o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, o_acc[dt]);
             }
         }
@@ -3722,8 +3795,9 @@ __global__ void __launch_bounds__(128) muse_dflash_attn_wmma_kernel(
             #pragma unroll
             for (unsigned dt = 0; dt < 4u; ++dt) {
                 const unsigned d_col = warp * 32u + dt * 8u + g;
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smem_v_t[d_col][ko0]);
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smem_v_t[d_col][ko1]);
+                const unsigned swz = (d_col & 3u) << 3;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smem_v_t[d_col][ko0 ^ swz]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smem_v_t[d_col][ko1 ^ swz]);
                 gqa_wmma_mma16(o_acc[dt], a0, a1, a2, a3, b0, b1);
             }
         }
@@ -5510,19 +5584,18 @@ int sd_op_muse_tap_compact(void* handle, float* tap, uint64_t max_rows, uint64_t
         if (keep <= 1 || !feat_dim) return 0;
         if (keep > 16 || !path || keep > max_rows) throw std::runtime_error("muse_tap_compact: invalid path");
         op_span(d, tap, checked_floats({max_rows, feat_dim}), "muse_tap_compact tap");
-        MuseCompactPath p{};
         if (path[0] != 0) throw std::runtime_error("muse_tap_compact: path[0] must be 0");
-        p.idx[0] = 0;
+        uint64_t packed_path = 0;
         bool need_work = false;
         for (uint64_t m = 1; m < keep; ++m) {
             if (path[m] <= path[m - 1] || path[m] >= max_rows || path[m] >= 16)
                 throw std::runtime_error("muse_tap_compact: path must be strictly increasing within max_rows");
-            p.idx[m] = path[m];
+            packed_path |= uint64_t(path[m] & 0xFu) << (4u * unsigned(m));
             if (path[m] != m) need_work = true;
         }
         if (!need_work) return 0;
         muse_tap_compact_kernel<<<checked_blocks(size_t(feat_dim)), 256, 0, d.stream>>>(
-            tap, size_t(feat_dim), p, size_t(keep));
+            tap, size_t(feat_dim), packed_path, size_t(keep));
         check(hipGetLastError());
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -5566,20 +5639,19 @@ int sd_op_muse_kv_compact_batch(void* handle, const void* table_buf, uint64_t la
         if (keep <= 1 || !layers || !kv_heads) return 0;
         if (keep > 16 || !path || !table_buf) throw std::runtime_error("muse_kv_compact_batch: invalid args");
         op_span(d, table_buf, checked_product({layers, uint64_t(sizeof(MuseKvLayerDesc))}), "muse_kv_compact_batch table");
-        MuseCompactPath p{};
         if (path[0] != 0) throw std::runtime_error("muse_kv_compact_batch: path[0] must be 0");
-        p.idx[0] = 0;
+        uint64_t packed_path = 0;
         bool need_work = false;
         for (uint64_t m = 1; m < keep; ++m) {
             if (path[m] <= path[m - 1] || path[m] >= 16)
                 throw std::runtime_error("muse_kv_compact_batch: path must be strictly increasing < 16");
-            p.idx[m] = path[m];
+            packed_path |= uint64_t(path[m] & 0xFu) << (4u * unsigned(m));
             if (path[m] != m) need_work = true;
         }
         if (!need_work) return 0;
         const dim3 grid(checked_dim(layers), checked_dim(kv_heads));
         muse_kv_compact_batch_kernel<<<grid, 128, 0, d.stream>>>(
-            static_cast<const MuseKvLayerDesc*>(table_buf), size_t(layers), size_t(kv_heads), size_t(pos0), p, size_t(keep));
+            static_cast<const MuseKvLayerDesc*>(table_buf), size_t(layers), size_t(kv_heads), size_t(pos0), packed_path, size_t(keep));
         check(hipGetLastError());
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -6327,6 +6399,18 @@ int sd_op_muse_topk_rows(void* handle, const float* logits, uint64_t rows, uint6
                                   scratch, scratch_bytes, out_vals, out_ids, nullptr);
 }
 
+#if defined(__HIPCC__)
+static bool muse_is_expansion_cached(const Device& d, const void* weights, uint64_t rows, uint64_t cols, int kind) {
+    if (!d.expansions || d.gemm_checks) return false;
+    for (const auto& kept : d.expanded_weights) {
+        if (kept.data == weights && kept.rows == rows && kept.cols == cols && kept.kind == kind) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
 int sd_op_muse_wmma_linears(void* handle, const sd_linear* items, uint64_t count,
                             uint64_t steps, uint64_t input_stride, uint64_t output_stride,
                             float* scratch, uint64_t scratch_bytes) {
@@ -6338,13 +6422,20 @@ int sd_op_muse_wmma_linears(void* handle, const sd_linear* items, uint64_t count
             muse_prefill_q8_wmma_try(d, items, count, steps, input_stride, output_stride, scratch, scratch_bytes)) {
             return 0;
         }
+        // On RDNA4, small incremental prefill batches (17..64 tokens, e.g. agent tool outputs)
+        // are 100% memory-bandwidth bound: chunking quantized weights in 16-row direct WMMA passes
+        // reads 1.1..2.3 B/param instead of 4.6 B/param for FP16 expansion + BLAS (while keeping
+        // already-cached FP16 expansions on BLAS for steps > 32).
+#if defined(__HIPCC__)
+        const bool chunked_small_prefill = d.rdna4 && steps > 16 && steps <= 64;
+        bool can_wmma = (steps <= 16 || chunked_small_prefill) && count <= 4 &&
+                        (steps == 1 || (input_stride && (input_stride % 4) == 0)) &&
+                        (reinterpret_cast<uintptr_t>(items[0].input) % 16) == 0 && d.rdna4;
+#else
+        constexpr bool chunked_small_prefill = false;
         bool can_wmma = steps <= 16 && count <= 4 &&
                         (steps == 1 || (input_stride && (input_stride % 4) == 0)) &&
-                        (reinterpret_cast<uintptr_t>(items[0].input) % 16) == 0;
-#if defined(__HIPCC__)
-        can_wmma &= d.rdna4;
-#else
-        can_wmma &= d.mma_f16;
+                        (reinterpret_cast<uintptr_t>(items[0].input) % 16) == 0 && d.mma_f16;
 #endif
         const float* shared_in = items[0].input;
         const uint64_t shared_cols = items[0].cols;
@@ -6353,10 +6444,18 @@ int sd_op_muse_wmma_linears(void* handle, const sd_linear* items, uint64_t count
                 const sd_linear& it = items[i];
                 if (!it.rows || !it.cols || it.first_row != 0 || it.input != shared_in ||
                     it.cols != shared_cols || !dense_q_wmma_supported_kind(it.kind) ||
-                    (it.cols % dense_q_wmma_col_align(it.kind)) != 0) {
+                    (it.cols % dense_q_wmma_col_align(it.kind)) != 0 ||
+                    (chunked_small_prefill && it.kind == 1)) {
                     can_wmma = false;
                     break;
                 }
+#if defined(__HIPCC__)
+                if (chunked_small_prefill && steps > 32 &&
+                    muse_is_expansion_cached(d, it.weights, it.rows, it.cols, it.kind)) {
+                    can_wmma = false;
+                    break;
+                }
+#endif
             }
         }
         if (!can_wmma) {
@@ -6399,8 +6498,18 @@ int sd_op_muse_wmma_linears(void* handle, const sd_linear* items, uint64_t count
                     done[j] = true;
                 }
             }
-            if (!launch_dense_q_wmma_group(d, kind, grp, size_t(shared_cols), shared_in, in_stride, size_t(steps), nullptr)) {
-                return sd_op_linears(handle, items, count, steps, input_stride, output_stride, scratch, scratch_bytes);
+            for (size_t off = 0; off < size_t(steps); off += 16) {
+                const size_t chunk = std::min<size_t>(16, size_t(steps) - off);
+                DenseWmmaList sub = grp;
+                if (off > 0) {
+                    for (int k = 0; k < sub.count; ++k) {
+                        sub.items[k].output += off * sub.items[k].output_stride;
+                    }
+                }
+                if (!launch_dense_q_wmma_group(d, kind, sub, size_t(shared_cols),
+                                               shared_in + off * in_stride, in_stride, chunk, nullptr)) {
+                    return sd_op_linears(handle, items, count, steps, input_stride, output_stride, scratch, scratch_bytes);
+                }
             }
         }
         return 0;

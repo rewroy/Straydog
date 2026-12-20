@@ -233,16 +233,19 @@ pub fn estimate_dflash_vram_bytes(path: &Path, parts: usize, tap_cap: usize) -> 
     let header = straydog_gguf::inspect(&mut f).map_err(|e| format!("inspect DFlash GGUF: {e}"))?;
     let df = DFlashHparams::from_header(&header)?;
     let p = parts.max(1) as u64;
-    let fc_split = parts > 1
-        && df.target_layers.len() % parts == 0
-        && ((df.target_layers.len() / parts) * df.width) % 256 == 0;
+    let n_taps = df.target_layers.len();
+    let fc_split = parts > 1 && n_taps >= parts && df.width % 256 == 0;
+    let max_tap_share = if fc_split { n_taps.div_ceil(parts) } else { n_taps };
     let mut weights = 0u64;
     for t in &header.tensors {
         if t.name == "selector_predecessor.weight" || t.name == "selector_successor.weight" {
             continue; // host-resident BF16 codebooks (0 VRAM)
         }
-        let divided = (fc_split && t.name == "fc.weight")
-            || t.name.ends_with(".attn_q.weight")
+        if fc_split && t.name == "fc.weight" {
+            weights += (t.bytes * max_tap_share as u64).div_ceil(n_taps as u64);
+            continue;
+        }
+        let divided = t.name.ends_with(".attn_q.weight")
             || t.name.ends_with(".attn_k.weight")
             || t.name.ends_with(".attn_v.weight")
             || t.name.ends_with(".attn_output.weight")
@@ -253,8 +256,7 @@ pub fn estimate_dflash_vram_bytes(path: &Path, parts: usize, tap_cap: usize) -> 
     }
     let kv_share = (df.kv_heads / parts.max(1)) as u64;
     let rings = df.layers as u64 * 2 * df.sliding_window as u64 * kv_share * df.head_dim as u64 * 2;
-    let tap_layers = if fc_split { df.target_layers.len() / parts } else { df.target_layers.len() };
-    let tap = tap_cap as u64 * tap_layers as u64 * df.width as u64 * 4;
+    let tap = tap_cap as u64 * max_tap_share as u64 * df.width as u64 * 4;
     let work = (64 << 20) as u64;
     Ok(weights + rings + tap + work)
 }
@@ -341,11 +343,10 @@ impl DFlashDrafter {
             mask_template.extend_from_slice(&mask_row);
         }
         let ingest_cap = tap_cap.max(hp.block_size);
-        let fc_split = parts > 1
-            && hp.target_layers.len() % parts == 0
-            && ((hp.target_layers.len() / parts) * hp.width) % 256 == 0;
-        let tap_share = if fc_split { hp.target_layers.len() / parts } else { hp.target_layers.len() };
-        let fc_col_share = tap_share * hp.width;
+        let n_taps = hp.target_layers.len();
+        // Column-split `fc.weight` and `tap` across TP shards even when `n_taps` is odd
+        // (e.g. 5 target layers -> 3 + 2 on TP=2, both exact multiples of 256 cols at width=6656).
+        let fc_split = parts > 1 && n_taps >= parts && hp.width % 256 == 0;
         let mut df_shards = Vec::with_capacity(parts);
 
         for (part, shard) in shards.iter_mut().enumerate() {
@@ -353,7 +354,15 @@ impl DFlashDrafter {
             let q_first = part * q_share;
             let kv_first = part * kv_share;
             let ffn_first = part * ffn_share;
-            let tap_first = if fc_split { part * tap_share } else { 0 };
+            let (tap_first, tap_share) = if fc_split {
+                let base = n_taps / parts;
+                let extra = n_taps % parts;
+                (part * base + part.min(extra), base + usize::from(part < extra))
+            } else {
+                (0, n_taps)
+            };
+            let fc_col_first = tap_first * hp.width;
+            let fc_col_share = tap_share * hp.width;
 
             // Keep quantized weights (Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS) compact in VRAM so direct quantized
             // WMMA (dense_q_wmma on RDNA4 & CUDA sm_80+) reads 2-3.5x fewer bytes than F16 without
@@ -365,7 +374,7 @@ impl DFlashDrafter {
 
             let get = |name: &str| tensor_from_mmap(&mmap, &tmap, name);
             let fc = if fc_split {
-                upload_dense_cols(gpu, &get("fc.weight")?, "fc.weight", part * fc_col_share, fc_col_share, false)?
+                upload_dense_cols(gpu, &get("fc.weight")?, "fc.weight", fc_col_first, fc_col_share, false)?
             } else {
                 upload_dense_rows(gpu, &get("fc.weight")?, "fc.weight", 0, hp.width, false)?
             };
@@ -643,7 +652,7 @@ impl DFlashDrafter {
                         if c <= 16 && fc_q8 {
                             let fc_item = [as_linear(&df.fc, tap_ptr, part_dst)];
                             shard.gpu.linears(&fc_item, c as u64, feat_dim, w, &shard.work.scratch)?;
-                        } else if half && (1..=16).contains(&c) {
+                        } else if half {
                             let fc_item = [as_linear(&df.fc, tap_ptr, part_dst)];
                             shard.gpu.muse_wmma_linears(&fc_item, c as u64, feat_dim, w, &shard.work.scratch)?;
                         } else {
@@ -684,7 +693,7 @@ impl DFlashDrafter {
                     if c <= 16 && fc_q8 {
                         let fc_item = [as_linear(&df.fc, tap_ptr, ctx_ptr)];
                         shard.gpu.linears(&fc_item, c as u64, feat_dim, w, &shard.work.scratch)?;
-                    } else if half && (1..=16).contains(&c) {
+                    } else if half {
                         let fc_item = [as_linear(&df.fc, tap_ptr, ctx_ptr)];
                         shard.gpu.muse_wmma_linears(&fc_item, c as u64, feat_dim, w, &shard.work.scratch)?;
                     } else {
@@ -716,7 +725,7 @@ impl DFlashDrafter {
                 let kv_q8 = is_q8_wide_dense(&ly.attn_k) && is_q8_wide_dense(&ly.attn_v);
                 if keep <= 16 && kv_q8 {
                     shard.gpu.linears(&kv_items, keep as u64, w, kv_stride, &shard.work.scratch)?;
-                } else if half && (1..=16).contains(&keep) {
+                } else if half {
                     shard.gpu.muse_wmma_linears(&kv_items, keep as u64, w, kv_stride, &shard.work.scratch)?;
                 } else {
                     shard.gpu.linears(&kv_items, keep as u64, w, kv_stride, &shard.work.scratch)?;
