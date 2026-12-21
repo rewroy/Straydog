@@ -515,6 +515,15 @@ impl DFlashDrafter {
         self.pending_tap = None;
     }
 
+    /// Rewind the DFlash2 KV ring to `new_pos` after a same-lineage target rewind,
+    /// keeping all ring entries not overwritten by positions in `new_pos..ring_end`.
+    pub fn rewind(&mut self, new_pos: usize) {
+        self.pending_tap = None;
+        let floor = self.ring_end.saturating_sub(self.hp.sliding_window);
+        self.ring_end = self.ring_end.min(new_pos);
+        self.ring_begin = self.ring_begin.max(floor).min(self.ring_end);
+    }
+
     /// Record a completed `forward` batch's tap as pending without immediately running `df.fc` + K/V
     /// projection; if another full-window batch follows immediately (multi-batch prefill), it skips
     /// projecting discarded intermediate tokens altogether.

@@ -45,9 +45,9 @@ fn expansion_cache_enabled() -> bool {
     )
 }
 
-fn snapshot_bytes_at(hp: &Hparams, batch: usize, pos: usize, kv_q8: bool) -> u64 {
-    let swa_ring = pos.min(hp.sliding_window + batch) as u64;
-    let swa = hp.swa_layers() as u64 * 2 * swa_ring * hp.kv_heads as u64 * hp.head_dim as u64 * 2;
+fn snapshot_bytes_at(hp: &Hparams, _batch: usize, pos: usize, kv_q8: bool) -> u64 {
+    let swa_active = pos.min(hp.sliding_window) as u64;
+    let swa = hp.swa_layers() as u64 * 2 * swa_active * hp.kv_heads as u64 * hp.head_dim as u64 * 2;
     let full_head_bytes = if kv_q8 { KV_Q8_HEAD_BYTES as u64 } else { hp.head_dim as u64 * 2 };
     let full = hp.full_layers() as u64 * 2 * pos as u64 * hp.kv_heads as u64 * full_head_bytes;
     swa + full
@@ -325,9 +325,9 @@ impl served::Engines for Engines {
         if slot >= self.saved.len() {
             return Err("no such Straydog checkpoint".into());
         }
-        // Always clear the target slot first so an over-budget snapshot can never leave a stale
-        // earlier conversation's K/V state behind under the new slot metadata.
-        self.saved[slot] = None;
+        // Take the existing slot snapshot (instead of dropping immediately) so an in-place
+        // conversation extension can incrementally reuse its Arc pages & SWA window rows.
+        let prev_slot = self.saved[slot].take();
         self.order.retain(|&h| h != slot);
         let required = snapshot_bytes_at(&self.hp, self.batch, pos, self.kv_q8);
         let kept = self.kept.filter(|&k| k != slot);
@@ -341,11 +341,22 @@ impl served::Engines for Engines {
         let Some(given_up) = evictions(&held, required, self.budget) else {
             return Ok(());
         };
+        let lineage = self.engine.lineage();
+        let target = self.engine.history().get(..pos);
+        let base_snap = target.and_then(|hist| {
+            self.saved
+                .iter()
+                .flatten()
+                .chain(prev_slot.iter())
+                .filter(|s| s.lineage() == lineage && s.position() <= pos && hist.starts_with(s.history()))
+                .max_by_key(|s| s.position())
+        });
+        let snap = self.engine.snapshot_at_with_base(pos, base_snap)?;
+        drop(prev_slot);
         for old in given_up {
             self.saved[old] = None;
             self.order.retain(|&h| h != old);
         }
-        let snap = self.engine.snapshot_at(pos)?;
         self.saved[slot] = Some(snap);
         self.order.push(slot);
         Ok(())
@@ -359,11 +370,10 @@ impl served::Engines for Engines {
             let snap = self.saved[slot].as_ref().ok_or("the Straydog checkpoint was given up")?;
             return self.engine.restore(snap);
         }
-        // Always clear the target slot first so an over-budget snapshot can never leave a stale
-        // earlier conversation's K/V state behind under the new slot metadata.
-        self.saved[slot] = None;
+        let pos = self.engine.position();
+        let prev_slot = self.saved[slot].take();
         self.order.retain(|&h| h != slot);
-        let required = snapshot_bytes_at(&self.hp, self.batch, self.engine.position(), self.kv_q8);
+        let required = snapshot_bytes_at(&self.hp, self.batch, pos, self.kv_q8);
         let kept = self.kept.filter(|&k| k != slot);
         let held: Vec<(usize, u64)> = self
             .order
@@ -375,11 +385,22 @@ impl served::Engines for Engines {
         let Some(given_up) = evictions(&held, required, self.budget) else {
             return Ok(());
         };
+        let lineage = self.engine.lineage();
+        let target = self.engine.history().get(..pos);
+        let base_snap = target.and_then(|hist| {
+            self.saved
+                .iter()
+                .flatten()
+                .chain(prev_slot.iter())
+                .filter(|s| s.lineage() == lineage && s.position() <= pos && hist.starts_with(s.history()))
+                .max_by_key(|s| s.position())
+        });
+        let snap = self.engine.snapshot_at_with_base(pos, base_snap)?;
+        drop(prev_slot);
         for old in given_up {
             self.saved[old] = None;
             self.order.retain(|&h| h != old);
         }
-        let snap = self.engine.snapshot()?;
         self.saved[slot] = Some(snap);
         self.order.push(slot);
         Ok(())

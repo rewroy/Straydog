@@ -11,6 +11,7 @@
 
 use std::ffi::c_void;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -255,17 +256,108 @@ pub(super) struct Shard {
     topk_host: Vec<u32>,
 }
 
+/// Number of full-attention rows per immutable shared snapshot page (4,096 rows = 576 KiB/layer at Q8_0).
+const FULL_PAGE_ROWS: usize = 4096;
+
+static NEXT_LINEAGE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_lineage_id() -> u64 {
+    NEXT_LINEAGE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn alloc_uninit_bytes(len: usize) -> Vec<u8> {
+    let mut v = Vec::with_capacity(len);
+    // SAFETY: `u8` has no drop glue; callers overwrite every byte in `0..len` via
+    // `ptr::copy_nonoverlapping` and/or `muse_kv_transfer_batch` D2H before reading.
+    unsafe {
+        v.set_len(len);
+    }
+    v
+}
+
+#[derive(Clone)]
+enum LayerKv {
+    /// Flat contiguous bytes (from disk `Snapshot::from_bytes` or empty layer).
+    Raw(Vec<u8>),
+    /// Active sliding-window slice `[start_pos, start_pos + rows)` stored in chronological order.
+    SwaWindow {
+        start_pos: usize,
+        rows: usize,
+        cache_rows: usize,
+        row_bytes: usize,
+        data: Vec<u8>,
+    },
+    /// Full-attention prefix `[0, position)` stored as immutable `FULL_PAGE_ROWS`-row `Arc<Vec<u8>>`
+    /// pages plus a trailing partial page (< `FULL_PAGE_ROWS` rows), enabling O(1) prefix sharing
+    /// across multi-turn agent checkpoints with zero PCIe re-reads of prior tokens.
+    Paged {
+        pages: Vec<Arc<Vec<u8>>>,
+        tail: Vec<u8>,
+        total_bytes: usize,
+    },
+}
+
+impl LayerKv {
+    fn len_bytes(&self) -> usize {
+        match self {
+            LayerKv::Raw(v) => v.len(),
+            LayerKv::SwaWindow { data, .. } => data.len(),
+            LayerKv::Paged { total_bytes, .. } => *total_bytes,
+        }
+    }
+
+    fn write_flat_to(&self, position: usize, out: &mut Vec<u8>) {
+        match self {
+            LayerKv::Raw(v) => {
+                out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                out.extend_from_slice(v);
+            }
+            LayerKv::SwaWindow { start_pos, rows, cache_rows, row_bytes, data } => {
+                let saved_rows = position.min(*cache_rows);
+                let flat_len = saved_rows * *row_bytes;
+                out.extend_from_slice(&(flat_len as u64).to_le_bytes());
+                if *rows == 0 || *cache_rows == 0 || *row_bytes == 0 {
+                    out.resize(out.len() + flat_len, 0u8);
+                    return;
+                }
+                let base = out.len();
+                out.resize(base + flat_len, 0u8);
+                let slot0 = *start_pos % *cache_rows;
+                let first_rows = (*cache_rows - slot0).min(*rows);
+                let first_bytes = first_rows * *row_bytes;
+                let dst0 = base + slot0 * *row_bytes;
+                out[dst0..dst0 + first_bytes].copy_from_slice(&data[..first_bytes]);
+                let rem_bytes = data.len() - first_bytes;
+                if rem_bytes > 0 {
+                    out[base..base + rem_bytes].copy_from_slice(&data[first_bytes..]);
+                }
+            }
+            LayerKv::Paged { pages, tail, total_bytes } => {
+                out.extend_from_slice(&(*total_bytes as u64).to_le_bytes());
+                for p in pages {
+                    out.extend_from_slice(p);
+                }
+                out.extend_from_slice(tail);
+            }
+        }
+    }
+}
+
 /// Whole-sequence state snapshot of one Muse-Glimmer [`Engine`].
 #[derive(Default, Clone)]
 pub struct Snapshot {
+    lineage: u64,
     position: usize,
     history: Vec<u32>,
-    /// Per shard (TP shards hold distinct KV heads), per layer: `(k_bytes, v_bytes)`.
-    /// SWA layers store the full ring; Full layers store the active prefix `[0..position)`.
-    kv: Vec<Vec<(Vec<u8>, Vec<u8>)>>,
+    /// Per shard (TP shards hold distinct KV heads), per layer: `(k_kv, v_kv)`.
+    kv: Vec<Vec<(LayerKv, LayerKv)>>,
 }
 
 impl Snapshot {
+    pub fn lineage(&self) -> u64 {
+        self.lineage
+    }
+
     pub fn position(&self) -> usize {
         self.position
     }
@@ -278,7 +370,7 @@ impl Snapshot {
         self.kv
             .iter()
             .flat_map(|s| s.iter())
-            .map(|(k, v)| (k.len() + v.len()) as u64)
+            .map(|(k, v)| (k.len_bytes() + v.len_bytes()) as u64)
             .sum()
     }
 
@@ -293,10 +385,8 @@ impl Snapshot {
         for shard in &self.kv {
             out.extend_from_slice(&(shard.len() as u64).to_le_bytes());
             for (k, v) in shard {
-                out.extend_from_slice(&(k.len() as u64).to_le_bytes());
-                out.extend_from_slice(k);
-                out.extend_from_slice(&(v.len() as u64).to_le_bytes());
-                out.extend_from_slice(v);
+                k.write_flat_to(self.position, &mut out);
+                v.write_flat_to(self.position, &mut out);
             }
         }
         Ok(out)
@@ -334,14 +424,14 @@ impl Snapshot {
                 let k = take_bytes(&mut at, kl)?;
                 let vl = take_u64(&mut at)? as usize;
                 let v = take_bytes(&mut at, vl)?;
-                layers.push((k, v));
+                layers.push((LayerKv::Raw(k), LayerKv::Raw(v)));
             }
             kv.push(layers);
         }
         if at != data.len() {
             return Err("muse-glimmer snapshot has trailing bytes".into());
         }
-        Ok(Snapshot { position, history, kv })
+        Ok(Snapshot { lineage: 0, position, history, kv })
     }
 }
 
@@ -359,6 +449,9 @@ pub struct Engine<'a, T: Tensors> {
     graph_warm: bool,
     verify_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
     verify_tree_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
+    lineage: u64,
+    /// Earliest sequence position guaranteed intact in every GPU SWA ring buffer.
+    swa_valid_from: usize,
     position: usize,
     history: Vec<u32>,
     /// Optional companion DFlash2 block-diffusion speculative drafter sharing these GPUs & lm_head.
@@ -945,6 +1038,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
             graph_warm: false,
             verify_graph_warm: [false; MAX_VERIFY_ROWS + 1],
             verify_tree_graph_warm: [false; MAX_VERIFY_ROWS + 1],
+            lineage: next_lineage_id(),
+            swa_valid_from: 0,
             position: 0,
             history: Vec::new(),
             dflash: None,
@@ -1444,6 +1539,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
     }
 
     pub fn reset(&mut self) {
+        self.lineage = next_lineage_id();
+        self.swa_valid_from = 0;
         self.position = 0;
         self.history.clear();
         self.last_verify_base = None;
@@ -2003,7 +2100,18 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let out_rows = if all_logits { n } else { 1 };
         self.logits_need_softcap = (self.hp.logit_scale - 1.0).abs() > 1e-7 || self.hp.final_logit_softcap > 0.0;
         self.logits_softcap_rows = out_rows;
+        if !self.images.is_empty() {
+            let w = self.hp.width;
+            if self.images.iter().any(|(start, rows)| {
+                let end = *start + rows.len() / w;
+                pos0 < end && pos0 + n > *start
+            }) {
+                self.lineage = next_lineage_id();
+            }
+        }
         self.position += n;
+        let swa_ring = self.hp.sliding_window + self.settings.batch;
+        self.swa_valid_from = self.swa_valid_from.max(self.position.saturating_sub(swa_ring));
         if is_tree {
             self.last_verify_base = Some(pos0);
             self.last_verify_len = n;
@@ -2963,15 +3071,28 @@ impl<'a, T: Tensors> Engine<'a, T> {
         Ok(())
     }
 
+    pub fn lineage(&self) -> u64 {
+        self.lineage
+    }
+
+    pub fn history(&self) -> &[u32] {
+        &self.history
+    }
+
     pub fn snapshot(&mut self) -> Result<Snapshot> {
-        self.snapshot_at(self.position)
+        self.snapshot_at_with_base(self.position, None)
     }
 
     /// Snapshot the exact KV state at `capture_pos <= self.position`.
-    /// Requires `self.position - capture_pos <= self.settings.batch` so SWA ring slots needed by
-    /// `capture_pos` remain untouched; only copies `capture_pos.min(cache.rows)` valid rows per
-    /// SWA ring (avoiding copying 164 MB of empty ring slots on short prompts!).
     pub fn snapshot_at(&mut self, capture_pos: usize) -> Result<Snapshot> {
+        self.snapshot_at_with_base(capture_pos, None)
+    }
+
+    /// Snapshot the exact KV state at `capture_pos <= self.position`, incrementally reusing
+    /// unchanged `Arc<Vec<u8>>` Full-layer pages and overlapping SWA window rows from `base`
+    /// whenever `base` is an exact same-lineage prefix of `self.history[..capture_pos]`.
+    /// Cuts multi-turn 65K-262K checkpoint PCIe D2H from hundreds of MB down to ~1 MB!
+    pub fn snapshot_at_with_base(&mut self, capture_pos: usize, base: Option<&Snapshot>) -> Result<Snapshot> {
         if capture_pos > self.position {
             return Err(format!("muse-glimmer snapshot_at {capture_pos} exceeds position {}", self.position));
         }
@@ -2982,39 +3103,264 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 self.settings.batch
             ));
         }
-        let mut kv: Vec<Vec<(Vec<u8>, Vec<u8>)>> = Vec::with_capacity(self.shards.len());
-        for shard in &self.shards {
+        let base = base.filter(|b| {
+            b.lineage != 0
+                && b.lineage == self.lineage
+                && b.position <= capture_pos
+                && b.kv.len() == self.shards.len()
+                && self.history.len() >= b.position
+                && self.history[..b.position] == b.history
+        });
+
+        enum StagedLayer {
+            Swa {
+                start_pos: usize,
+                rows: usize,
+                cache_rows: usize,
+                row_bytes: usize,
+                k: Vec<u8>,
+                v: Vec<u8>,
+                d2h_start_pos: usize,
+                d2h_rows: usize,
+                dst_off: usize,
+            },
+            Full {
+                reused_k: Vec<Arc<Vec<u8>>>,
+                reused_v: Vec<Arc<Vec<u8>>>,
+                /// `(page_index, buf, copy_start_row, copy_rows, dst_byte_off)`
+                new_pages_k: Vec<(usize, Vec<u8>, usize, usize, usize)>,
+                new_pages_v: Vec<(usize, Vec<u8>, usize, usize, usize)>,
+                tail_k: Vec<u8>,
+                tail_v: Vec<u8>,
+                tail_d2h_row: usize,
+                tail_d2h_rows: usize,
+                tail_dst_off: usize,
+                total_bytes: usize,
+            },
+        }
+
+        let mut staged: Vec<Vec<StagedLayer>> = Vec::with_capacity(self.shards.len());
+        for (si, shard) in self.shards.iter().enumerate() {
             let mut per_layer = Vec::with_capacity(self.hp.layers);
             for l in 0..self.hp.layers {
                 let cache = &shard.kv[l];
                 let row_b = shard.kv_share * if cache.kv_q8 { KV_Q8_HEAD_BYTES } else { self.hp.head_dim * 2 };
-                let saved_rows = if cache.is_ring { capture_pos.min(cache.rows) } else { capture_pos };
-                let bytes = saved_rows * row_b;
-                per_layer.push((vec![0u8; bytes], vec![0u8; bytes]));
+                if cache.is_ring {
+                    let win = self.hp.sliding_window.min(cache.rows);
+                    let rows = capture_pos.min(win);
+                    let start_pos = capture_pos - rows;
+                    let total = rows * row_b;
+                    let mut k = alloc_uninit_bytes(total);
+                    let mut v = alloc_uninit_bytes(total);
+                    let mut d2h_start_pos = start_pos;
+                    let mut d2h_rows = rows;
+                    let mut dst_off = 0usize;
+                    if let Some(b) = base {
+                        if let (
+                            LayerKv::SwaWindow { start_pos: bsp, rows: br, row_bytes: brb, data: bk, .. },
+                            LayerKv::SwaWindow { data: bv, .. },
+                        ) = (&b.kv[si][l].0, &b.kv[si][l].1)
+                        {
+                            let b_end = *bsp + *br;
+                            if *brb == row_b && b_end == b.position && start_pos >= *bsp && b_end > start_pos {
+                                let keep = b_end - start_pos;
+                                let src_off = (start_pos - *bsp) * row_b;
+                                let keep_bytes = keep * row_b;
+                                // SAFETY: both buffers are valid and non-overlapping for `keep_bytes`.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(bk.as_ptr().add(src_off), k.as_mut_ptr(), keep_bytes);
+                                    std::ptr::copy_nonoverlapping(bv.as_ptr().add(src_off), v.as_mut_ptr(), keep_bytes);
+                                }
+                                d2h_start_pos = b_end;
+                                d2h_rows = capture_pos - b_end;
+                                dst_off = keep_bytes;
+                            }
+                        }
+                    }
+                    per_layer.push(StagedLayer::Swa {
+                        start_pos,
+                        rows,
+                        cache_rows: cache.rows,
+                        row_bytes: row_b,
+                        k,
+                        v,
+                        d2h_start_pos,
+                        d2h_rows,
+                        dst_off,
+                    });
+                } else {
+                    let page_bytes = FULL_PAGE_ROWS * row_b;
+                    let full_pages = capture_pos / FULL_PAGE_ROWS;
+                    let tail_rows = capture_pos % FULL_PAGE_ROWS;
+                    let tail_bytes = tail_rows * row_b;
+                    let total_bytes = capture_pos * row_b;
+
+                    let base_paged = base.and_then(|b| match (&b.kv[si][l].0, &b.kv[si][l].1) {
+                        (
+                            LayerKv::Paged { pages: bpk, tail: btk, .. },
+                            LayerKv::Paged { pages: bpv, tail: btv, .. },
+                        ) if bpk.len() == bpv.len() && btk.len() == btv.len() => Some((b.position, bpk, btk, bpv, btv)),
+                        _ => None,
+                    });
+
+                    let mut reused_k = Vec::with_capacity(full_pages);
+                    let mut reused_v = Vec::with_capacity(full_pages);
+                    let prev_full = if let Some((_, bpk, _, bpv, _)) = base_paged {
+                        let keep = bpk.len().min(full_pages);
+                        for p in 0..keep {
+                            reused_k.push(Arc::clone(&bpk[p]));
+                            reused_v.push(Arc::clone(&bpv[p]));
+                        }
+                        keep
+                    } else {
+                        0
+                    };
+
+                    let mut new_pages_k = Vec::with_capacity(full_pages - prev_full);
+                    let mut new_pages_v = Vec::with_capacity(full_pages - prev_full);
+                    for p in prev_full..full_pages {
+                        let page_row0 = p * FULL_PAGE_ROWS;
+                        let mut pk = alloc_uninit_bytes(page_bytes);
+                        let mut pv = alloc_uninit_bytes(page_bytes);
+                        let (copy_row0, copy_rows, dst_off) = if let Some((_, bpk, btk, _, btv)) = base_paged {
+                            if p == bpk.len() && !btk.is_empty() && btk.len() <= page_bytes {
+                                let b_tail_rows = btk.len() / row_b;
+                                // SAFETY: `btk`/`btv` fit inside `pk`/`pv` and do not alias.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(btk.as_ptr(), pk.as_mut_ptr(), btk.len());
+                                    std::ptr::copy_nonoverlapping(btv.as_ptr(), pv.as_mut_ptr(), btv.len());
+                                }
+                                (page_row0 + b_tail_rows, FULL_PAGE_ROWS - b_tail_rows, btk.len())
+                            } else {
+                                (page_row0, FULL_PAGE_ROWS, 0)
+                            }
+                        } else {
+                            (page_row0, FULL_PAGE_ROWS, 0)
+                        };
+                        new_pages_k.push((p, pk, copy_row0, copy_rows, dst_off));
+                        new_pages_v.push((p, pv, copy_row0, copy_rows, dst_off));
+                    }
+
+                    let mut tail_k = alloc_uninit_bytes(tail_bytes);
+                    let mut tail_v = alloc_uninit_bytes(tail_bytes);
+                    let (tail_d2h_row, tail_d2h_rows, tail_dst_off) = if tail_rows == 0 {
+                        (capture_pos, 0, 0)
+                    } else if let Some((b_pos, bpk, btk, _, btv)) = base_paged {
+                        if bpk.len() == full_pages && !btk.is_empty() && btk.len() <= tail_bytes {
+                            // SAFETY: `btk`/`btv` fit inside `tail_k`/`tail_v` and do not alias.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(btk.as_ptr(), tail_k.as_mut_ptr(), btk.len());
+                                std::ptr::copy_nonoverlapping(btv.as_ptr(), tail_v.as_mut_ptr(), btv.len());
+                            }
+                            (b_pos, capture_pos - b_pos, btk.len())
+                        } else {
+                            (full_pages * FULL_PAGE_ROWS, tail_rows, 0)
+                        }
+                    } else {
+                        (full_pages * FULL_PAGE_ROWS, tail_rows, 0)
+                    };
+
+                    per_layer.push(StagedLayer::Full {
+                        reused_k,
+                        reused_v,
+                        new_pages_k,
+                        new_pages_v,
+                        tail_k,
+                        tail_v,
+                        tail_d2h_row,
+                        tail_d2h_rows,
+                        tail_dst_off,
+                        total_bytes,
+                    });
+                }
             }
-            kv.push(per_layer);
+            staged.push(per_layer);
         }
+
         // Queue async D2H transfers across ALL layers and ALL shards first, then sync every shard
-        // unconditionally before returning so no in-flight DMA can outlive `kv` even on error.
+        // unconditionally before returning so no in-flight DMA can outlive `staged` even on error.
         let mut queue_res: Result<()> = Ok(());
+        let mut any_queued = false;
         for (si, shard) in self.shards.iter_mut().enumerate() {
-            let mut dev_ptrs = Vec::with_capacity(self.hp.layers * 2);
-            let mut host_ptrs = Vec::with_capacity(self.hp.layers * 2);
-            let mut sizes = Vec::with_capacity(self.hp.layers * 2);
-            for l in 0..self.hp.layers {
-                let (kb, vb) = &mut kv[si][l];
-                if !kb.is_empty() {
-                    let cache = &shard.kv[l];
-                    dev_ptrs.push(cache.k.base() as *const std::ffi::c_void);
-                    host_ptrs.push(kb.as_mut_ptr() as *mut std::ffi::c_void);
-                    sizes.push(kb.len() as u64);
-                    dev_ptrs.push(cache.v.base() as *const std::ffi::c_void);
-                    host_ptrs.push(vb.as_mut_ptr() as *mut std::ffi::c_void);
-                    sizes.push(vb.len() as u64);
+            let mut dev_ptrs = Vec::with_capacity(self.hp.layers * 4);
+            let mut host_ptrs = Vec::with_capacity(self.hp.layers * 4);
+            let mut sizes = Vec::with_capacity(self.hp.layers * 4);
+            for (l, layer) in staged[si].iter_mut().enumerate() {
+                let cache = &shard.kv[l];
+                let row_b = shard.kv_share * if cache.kv_q8 { KV_Q8_HEAD_BYTES } else { self.hp.head_dim * 2 };
+                let k_base = cache.k.base() as *const u8;
+                let v_base = cache.v.base() as *const u8;
+                match layer {
+                    StagedLayer::Swa { k, v, d2h_start_pos, d2h_rows, dst_off, cache_rows, .. } => {
+                        if *d2h_rows > 0 {
+                            let slot0 = *d2h_start_pos % *cache_rows;
+                            let first_rows = (*cache_rows - slot0).min(*d2h_rows);
+                            let first_bytes = first_rows * row_b;
+                            let second_rows = *d2h_rows - first_rows;
+                            let second_bytes = second_rows * row_b;
+                            // SAFETY: byte offsets lie within allocated GPU ring and host `k`/`v`.
+                            unsafe {
+                                dev_ptrs.push(k_base.add(slot0 * row_b) as P);
+                                host_ptrs.push(k.as_mut_ptr().add(*dst_off) as M);
+                                sizes.push(first_bytes as u64);
+                                dev_ptrs.push(v_base.add(slot0 * row_b) as P);
+                                host_ptrs.push(v.as_mut_ptr().add(*dst_off) as M);
+                                sizes.push(first_bytes as u64);
+                                if second_bytes > 0 {
+                                    dev_ptrs.push(k_base as P);
+                                    host_ptrs.push(k.as_mut_ptr().add(*dst_off + first_bytes) as M);
+                                    sizes.push(second_bytes as u64);
+                                    dev_ptrs.push(v_base as P);
+                                    host_ptrs.push(v.as_mut_ptr().add(*dst_off + first_bytes) as M);
+                                    sizes.push(second_bytes as u64);
+                                }
+                            }
+                        }
+                    }
+                    StagedLayer::Full {
+                        new_pages_k,
+                        new_pages_v,
+                        tail_k,
+                        tail_v,
+                        tail_d2h_row,
+                        tail_d2h_rows,
+                        tail_dst_off,
+                        ..
+                    } => {
+                        for ((_, pk, row0, nrows, dst_off), (_, pv, _, _, _)) in
+                            new_pages_k.iter_mut().zip(new_pages_v.iter_mut())
+                        {
+                            if *nrows > 0 {
+                                let nbytes = *nrows * row_b;
+                                // SAFETY: byte offsets lie within GPU KV buffer and allocated page buffer.
+                                unsafe {
+                                    dev_ptrs.push(k_base.add(*row0 * row_b) as P);
+                                    host_ptrs.push(pk.as_mut_ptr().add(*dst_off) as M);
+                                    sizes.push(nbytes as u64);
+                                    dev_ptrs.push(v_base.add(*row0 * row_b) as P);
+                                    host_ptrs.push(pv.as_mut_ptr().add(*dst_off) as M);
+                                    sizes.push(nbytes as u64);
+                                }
+                            }
+                        }
+                        if *tail_d2h_rows > 0 {
+                            let nbytes = *tail_d2h_rows * row_b;
+                            // SAFETY: byte offsets lie within GPU KV buffer and allocated tail buffer.
+                            unsafe {
+                                dev_ptrs.push(k_base.add(*tail_d2h_row * row_b) as P);
+                                host_ptrs.push(tail_k.as_mut_ptr().add(*tail_dst_off) as M);
+                                sizes.push(nbytes as u64);
+                                dev_ptrs.push(v_base.add(*tail_d2h_row * row_b) as P);
+                                host_ptrs.push(tail_v.as_mut_ptr().add(*tail_dst_off) as M);
+                                sizes.push(nbytes as u64);
+                            }
+                        }
+                    }
                 }
             }
             if !sizes.is_empty() {
-                // SAFETY: `kv` stays allocated and unaliased until all shard syncs complete below.
+                any_queued = true;
+                // SAFETY: `staged` stays allocated and unaliased until all shard syncs complete below.
                 if let Err(err) = unsafe {
                     shard.gpu.muse_kv_transfer_batch(&dev_ptrs, &host_ptrs, &sizes, true, false)
                 } {
@@ -3024,17 +3370,57 @@ impl<'a, T: Tensors> Engine<'a, T> {
             }
         }
         let mut sync_res: Result<()> = Ok(());
-        for shard in &mut self.shards {
-            // SAFETY: empty batch sync only waits for previously queued transfers.
-            if let Err(err) = unsafe { shard.gpu.muse_kv_transfer_batch(&[], &[], &[], true, true) } {
-                if sync_res.is_ok() {
-                    sync_res = Err(err);
+        if any_queued {
+            for shard in &mut self.shards {
+                // SAFETY: empty batch sync only waits for previously queued transfers.
+                if let Err(err) = unsafe { shard.gpu.muse_kv_transfer_batch(&[], &[], &[], true, true) } {
+                    if sync_res.is_ok() {
+                        sync_res = Err(err);
+                    }
                 }
             }
         }
         queue_res?;
         sync_res?;
+
+        let mut kv: Vec<Vec<(LayerKv, LayerKv)>> = Vec::with_capacity(staged.len());
+        for shard_layers in staged {
+            let mut per_layer = Vec::with_capacity(shard_layers.len());
+            for layer in shard_layers {
+                match layer {
+                    StagedLayer::Swa { start_pos, rows, cache_rows, row_bytes, k, v, .. } => {
+                        per_layer.push((
+                            LayerKv::SwaWindow { start_pos, rows, cache_rows, row_bytes, data: k },
+                            LayerKv::SwaWindow { start_pos, rows, cache_rows, row_bytes, data: v },
+                        ));
+                    }
+                    StagedLayer::Full {
+                        mut reused_k,
+                        mut reused_v,
+                        new_pages_k,
+                        new_pages_v,
+                        tail_k,
+                        tail_v,
+                        total_bytes,
+                        ..
+                    } => {
+                        for (_, pk, _, _, _) in new_pages_k {
+                            reused_k.push(Arc::new(pk));
+                        }
+                        for (_, pv, _, _, _) in new_pages_v {
+                            reused_v.push(Arc::new(pv));
+                        }
+                        per_layer.push((
+                            LayerKv::Paged { pages: reused_k, tail: tail_k, total_bytes },
+                            LayerKv::Paged { pages: reused_v, tail: tail_v, total_bytes },
+                        ));
+                    }
+                }
+            }
+            kv.push(per_layer);
+        }
         Ok(Snapshot {
+            lineage: self.lineage,
             position: capture_pos,
             history: self.history[..capture_pos].to_vec(),
             kv,
@@ -3056,35 +3442,131 @@ impl<'a, T: Tensors> Engine<'a, T> {
             for (l, (kb, vb)) in shard_kv.iter().enumerate() {
                 let cache = &shard.kv[l];
                 let row_b = shard.kv_share * if cache.kv_q8 { KV_Q8_HEAD_BYTES } else { self.hp.head_dim * 2 };
-                let saved_rows = if cache.is_ring { snap.position.min(cache.rows) } else { snap.position };
-                let expected = saved_rows * row_b;
-                if kb.len() != expected || vb.len() != expected {
+                let expected = match kb {
+                    LayerKv::SwaWindow { .. } => snap.position.min(self.hp.sliding_window.min(cache.rows)) * row_b,
+                    LayerKv::Raw(_) | LayerKv::Paged { .. } => {
+                        let saved_rows = if cache.is_ring { snap.position.min(cache.rows) } else { snap.position };
+                        saved_rows * row_b
+                    }
+                };
+                if kb.len_bytes() != expected || vb.len_bytes() != expected {
                     return Err(format!(
                         "muse-glimmer snapshot layer {l} byte mismatch: got ({}, {}), expected {expected}",
-                        kb.len(),
-                        vb.len()
+                        kb.len_bytes(),
+                        vb.len_bytes()
                     ));
                 }
             }
         }
+
+        let same_lineage = snap.lineage != 0 && snap.lineage == self.lineage;
+        let prefix_intact = same_lineage
+            && self.position >= snap.position
+            && self.history.len() >= snap.position
+            && self.history[..snap.position] == snap.history;
+        let need_swa_from = snap.position.saturating_sub(self.hp.sliding_window);
+        let swa_intact = prefix_intact && self.swa_valid_from <= need_swa_from;
+        let mut restored_swa_from: Option<usize> = None;
+
         let mut queue_res: Result<()> = Ok(());
+        let mut any_queued = false;
         for (si, shard) in self.shards.iter_mut().enumerate() {
-            let mut dev_ptrs = Vec::with_capacity(self.hp.layers * 2);
-            let mut host_ptrs = Vec::with_capacity(self.hp.layers * 2);
-            let mut sizes = Vec::with_capacity(self.hp.layers * 2);
+            let mut dev_ptrs = Vec::with_capacity(self.hp.layers * 4);
+            let mut host_ptrs = Vec::with_capacity(self.hp.layers * 4);
+            let mut sizes = Vec::with_capacity(self.hp.layers * 4);
             for l in 0..self.hp.layers {
+                let cache = &shard.kv[l];
+                let row_b = shard.kv_share * if cache.kv_q8 { KV_Q8_HEAD_BYTES } else { self.hp.head_dim * 2 };
+                if prefix_intact {
+                    if !cache.is_ring {
+                        continue; // Full-layer rows [0..snap.position) remain 100% untouched in VRAM!
+                    }
+                    if swa_intact {
+                        continue; // Active SWA window [need_swa_from..snap.position) untouched in VRAM!
+                    }
+                }
                 let (kb, vb) = &snap.kv[si][l];
-                if !kb.is_empty() {
-                    let cache = &shard.kv[l];
-                    dev_ptrs.push(cache.k.base() as *const std::ffi::c_void);
-                    host_ptrs.push(kb.as_ptr() as *mut std::ffi::c_void);
-                    sizes.push(kb.len() as u64);
-                    dev_ptrs.push(cache.v.base() as *const std::ffi::c_void);
-                    host_ptrs.push(vb.as_ptr() as *mut std::ffi::c_void);
-                    sizes.push(vb.len() as u64);
+                if cache.is_ring {
+                    let from = match kb {
+                        LayerKv::SwaWindow { start_pos, .. } => *start_pos,
+                        _ => snap.position.saturating_sub(cache.rows),
+                    };
+                    restored_swa_from = Some(restored_swa_from.map_or(from, |cur| cur.max(from)));
+                }
+                if kb.len_bytes() == 0 {
+                    continue;
+                }
+                let k_base = cache.k.base() as *const u8;
+                let v_base = cache.v.base() as *const u8;
+                match (kb, vb) {
+                    (LayerKv::Raw(k), LayerKv::Raw(v)) => {
+                        dev_ptrs.push(k_base as P);
+                        host_ptrs.push(k.as_ptr() as M);
+                        sizes.push(k.len() as u64);
+                        dev_ptrs.push(v_base as P);
+                        host_ptrs.push(v.as_ptr() as M);
+                        sizes.push(v.len() as u64);
+                    }
+                    (
+                        LayerKv::SwaWindow { start_pos, rows, data: k, .. },
+                        LayerKv::SwaWindow { data: v, .. },
+                    ) => {
+                        let slot0 = *start_pos % cache.rows;
+                        let first_rows = (cache.rows - slot0).min(*rows);
+                        let first_bytes = first_rows * row_b;
+                        let second_bytes = k.len() - first_bytes;
+                        // SAFETY: byte offsets lie within allocated GPU ring and snapshot buffers.
+                        unsafe {
+                            dev_ptrs.push(k_base.add(slot0 * row_b) as P);
+                            host_ptrs.push(k.as_ptr() as M);
+                            sizes.push(first_bytes as u64);
+                            dev_ptrs.push(v_base.add(slot0 * row_b) as P);
+                            host_ptrs.push(v.as_ptr() as M);
+                            sizes.push(first_bytes as u64);
+                            if second_bytes > 0 {
+                                dev_ptrs.push(k_base as P);
+                                host_ptrs.push(k.as_ptr().add(first_bytes) as M);
+                                sizes.push(second_bytes as u64);
+                                dev_ptrs.push(v_base as P);
+                                host_ptrs.push(v.as_ptr().add(first_bytes) as M);
+                                sizes.push(second_bytes as u64);
+                            }
+                        }
+                    }
+                    (
+                        LayerKv::Paged { pages: pk, tail: tk, .. },
+                        LayerKv::Paged { pages: pv, tail: tv, .. },
+                    ) => {
+                        let mut byte_off = 0usize;
+                        for (page_k, page_v) in pk.iter().zip(pv.iter()) {
+                            // SAFETY: byte offsets lie within GPU Full KV buffer.
+                            unsafe {
+                                dev_ptrs.push(k_base.add(byte_off) as P);
+                                host_ptrs.push(page_k.as_ptr() as M);
+                                sizes.push(page_k.len() as u64);
+                                dev_ptrs.push(v_base.add(byte_off) as P);
+                                host_ptrs.push(page_v.as_ptr() as M);
+                                sizes.push(page_v.len() as u64);
+                            }
+                            byte_off += page_k.len();
+                        }
+                        if !tk.is_empty() {
+                            // SAFETY: byte offsets lie within GPU Full KV buffer.
+                            unsafe {
+                                dev_ptrs.push(k_base.add(byte_off) as P);
+                                host_ptrs.push(tk.as_ptr() as M);
+                                sizes.push(tk.len() as u64);
+                                dev_ptrs.push(v_base.add(byte_off) as P);
+                                host_ptrs.push(tv.as_ptr() as M);
+                                sizes.push(tv.len() as u64);
+                            }
+                        }
+                    }
+                    _ => return Err("muse-glimmer snapshot mismatched K/V storage variants".into()),
                 }
             }
             if !sizes.is_empty() {
+                any_queued = true;
                 // SAFETY: `snap.kv` stays borrowed until all shard syncs complete below.
                 if let Err(err) = unsafe {
                     shard.gpu.muse_kv_transfer_batch(&dev_ptrs, &host_ptrs, &sizes, false, false)
@@ -3095,11 +3577,13 @@ impl<'a, T: Tensors> Engine<'a, T> {
             }
         }
         let mut sync_res: Result<()> = Ok(());
-        for shard in &mut self.shards {
-            // SAFETY: empty batch sync only waits for previously queued H2D transfers.
-            if let Err(err) = unsafe { shard.gpu.muse_kv_transfer_batch(&[], &[], &[], false, true) } {
-                if sync_res.is_ok() {
-                    sync_res = Err(err);
+        if any_queued {
+            for shard in &mut self.shards {
+                // SAFETY: empty batch sync only waits for previously queued H2D transfers.
+                if let Err(err) = unsafe { shard.gpu.muse_kv_transfer_batch(&[], &[], &[], false, true) } {
+                    if sync_res.is_ok() {
+                        sync_res = Err(err);
+                    }
                 }
             }
         }
@@ -3110,9 +3594,109 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.last_verify_base = None;
         self.last_verify_len = 0;
         self.last_verify_tree = None;
-        if let Some(df) = self.dflash.as_mut() {
-            df.reset(self.position);
+        if prefix_intact {
+            if let Some(from) = restored_swa_from {
+                self.swa_valid_from = from;
+            }
+            if let Some(df) = self.dflash.as_mut() {
+                df.rewind(self.position);
+            }
+        } else {
+            self.lineage = if snap.lineage != 0 { snap.lineage } else { next_lineage_id() };
+            self.swa_valid_from = restored_swa_from.unwrap_or(need_swa_from);
+            if let Some(df) = self.dflash.as_mut() {
+                df.reset(self.position);
+            }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row_pattern(pos: usize, row_bytes: usize, salt: u8) -> Vec<u8> {
+        (0..row_bytes)
+            .map(|i| (((pos * 31 + i * 7) ^ (salt as usize)) & 0xff) as u8)
+            .collect()
+    }
+
+    #[test]
+    fn snapshot_swa_window_and_paged_flat_roundtrip() {
+        let cache_rows = 8usize;
+        let window = 4usize;
+        let row_bytes = 6usize;
+
+        for pos in [0usize, 3, 6, 10, 15] {
+            let swa_rows = pos.min(window);
+            let start_pos = pos - swa_rows;
+            let mut swa_k = Vec::new();
+            let mut swa_v = Vec::new();
+            for p in start_pos..pos {
+                swa_k.extend_from_slice(&row_pattern(p, row_bytes, 1));
+                swa_v.extend_from_slice(&row_pattern(p, row_bytes, 2));
+            }
+
+            let mut full_flat_k = Vec::new();
+            let mut full_flat_v = Vec::new();
+            for p in 0..pos {
+                full_flat_k.extend_from_slice(&row_pattern(p, row_bytes, 3));
+                full_flat_v.extend_from_slice(&row_pattern(p, row_bytes, 4));
+            }
+            // Split Full KV into 4-row pages + tail to exercise Paged concatenation.
+            let page_b = 4 * row_bytes;
+            let mut pages_k = Vec::new();
+            let mut pages_v = Vec::new();
+            let full_pages = full_flat_k.len() / page_b;
+            for pi in 0..full_pages {
+                pages_k.push(Arc::new(full_flat_k[pi * page_b..(pi + 1) * page_b].to_vec()));
+                pages_v.push(Arc::new(full_flat_v[pi * page_b..(pi + 1) * page_b].to_vec()));
+            }
+            let tail_k = full_flat_k[full_pages * page_b..].to_vec();
+            let tail_v = full_flat_v[full_pages * page_b..].to_vec();
+
+            let snap = Snapshot {
+                lineage: 42,
+                position: pos,
+                history: (0..pos as u32).collect(),
+                kv: vec![vec![
+                    (
+                        LayerKv::SwaWindow { start_pos, rows: swa_rows, cache_rows, row_bytes, data: swa_k },
+                        LayerKv::SwaWindow { start_pos, rows: swa_rows, cache_rows, row_bytes, data: swa_v },
+                    ),
+                    (
+                        LayerKv::Paged { pages: pages_k, tail: tail_k, total_bytes: full_flat_k.len() },
+                        LayerKv::Paged { pages: pages_v, tail: tail_v, total_bytes: full_flat_v.len() },
+                    ),
+                ]],
+            };
+
+            let encoded = snap.to_bytes().expect("encode");
+            let decoded = Snapshot::from_bytes(&encoded).expect("decode");
+            assert_eq!(decoded.position(), pos);
+            assert_eq!(decoded.lineage(), 0);
+            assert_eq!(decoded.history(), snap.history());
+
+            // Verify SWA layer flat ring slots match exact ring positions for `[start_pos..pos)`.
+            let saved_rows = pos.min(cache_rows);
+            let (LayerKv::Raw(dk), LayerKv::Raw(dv)) = &decoded.kv[0][0] else {
+                panic!("expected Raw after from_bytes");
+            };
+            assert_eq!(dk.len(), saved_rows * row_bytes);
+            assert_eq!(dv.len(), saved_rows * row_bytes);
+            for p in start_pos..pos {
+                let slot = p % cache_rows;
+                assert_eq!(&dk[slot * row_bytes..(slot + 1) * row_bytes], &row_pattern(p, row_bytes, 1));
+                assert_eq!(&dv[slot * row_bytes..(slot + 1) * row_bytes], &row_pattern(p, row_bytes, 2));
+            }
+
+            // Verify Full layer flat bytes match contiguous chronological `[0..pos)`.
+            let (LayerKv::Raw(fk), LayerKv::Raw(fv)) = &decoded.kv[0][1] else {
+                panic!("expected Raw after from_bytes");
+            };
+            assert_eq!(fk, &full_flat_k);
+            assert_eq!(fv, &full_flat_v);
+        }
     }
 }
