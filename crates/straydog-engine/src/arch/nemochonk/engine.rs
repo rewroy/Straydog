@@ -1408,6 +1408,20 @@ impl<'a, T: Tensors> Engine<'a, T> {
         Ok((out, total_z))
     }
 
+    /// Read back the full vocabulary logits produced by the immediately preceding `forward_top`
+    /// or `forward_top_p` pass (used when top-K / top-p proof falls back to full sampling).
+    pub fn last_verify_logits(&mut self) -> Result<Vec<f32>> {
+        if self.settings.layers.end != self.hp.layers.len() {
+            return Err("this NemoChonk engine runs only a subrange of layers (no head)".into());
+        }
+        let mut logits = vec![0.0f32; self.hp.vocabulary];
+        for shard in &mut self.shards {
+            let slice = &mut logits[shard.vocab_first..shard.vocab_first + shard.vocab_rows];
+            shard.gpu.read_buffer(&shard.work.logits, 0, slice)?;
+        }
+        Ok(logits)
+    }
+
     /// Run this engine's layers over `tokens` (or continue from `incoming_streams` `[n, 3, width]`
     /// handed over from an earlier layer-split engine). Returns `Some(logits)` if this engine
     /// owns the output head, else `None` (call `read_streams` to hand off to the next engine).

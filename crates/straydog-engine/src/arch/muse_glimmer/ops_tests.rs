@@ -3494,3 +3494,78 @@ fn muse_multirow_fused_gate_up_swiglu_and_gqa_lora_match_reference() {
     }
     assert_eq!(diff_bits, 0, "F16 16-row SoA vs row-major 0-ULP mismatch: {diff_bits} elems");
 }
+
+#[test]
+fn non_muse_q4k_wmma_preserves_row_major_and_captured_graph() {
+    // Without calling `muse_fast_vec1` (i.e. NemoChonk and other non-Muse architectures),
+    // calling `muse_wmma_linears` on an uploaded Q4_K weight matrix must NOT repack the buffer
+    // into 16-row SoA, so row-major GEMV and any captured decode graph remain bitwise intact.
+    let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    let rows = 128usize;
+    let cols = 512usize;
+    let units = cols / 256;
+    let mut s = 901u64.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let mut w_bytes = vec![0u8; rows * units * 144];
+    for r in 0..rows {
+        for u in 0..units {
+            let off = (r * units + u) * 144;
+            w_bytes[off] = 0x00;
+            w_bytes[off + 1] = 0x24;
+            w_bytes[off + 2] = 0x00;
+            w_bytes[off + 3] = 0x20;
+            for b in 4..144 {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                w_bytes[off + b] = (s >> 56) as u8;
+            }
+        }
+    }
+    let d_w = gpu.upload_bytes(&w_bytes).unwrap();
+    let x1 = det_vec(902, cols, 0.5);
+    let x4 = det_vec(903, 4 * cols, 0.5);
+    let d_x1 = upload_f32(&mut gpu, &x1);
+    let d_x4 = upload_f32(&mut gpu, &x4);
+    let d_y1_ref = gpu.buffer((rows * 4) as u64).unwrap();
+    let d_y1_after = gpu.buffer((rows * 4) as u64).unwrap();
+    let d_y4 = gpu.buffer((4 * rows * 4) as u64).unwrap();
+    let scratch = gpu.buffer(16 << 20).unwrap();
+
+    // 1. Capture & run a row-major decode graph on `d_w`.
+    gpu.graph_begin().unwrap();
+    gpu.linear(&d_w, 12, rows as u64, cols as u64, 0, d_x1.base(), cols as u64, 1, d_y1_ref.base(), rows as u64, &scratch).unwrap();
+    gpu.graph_end(77, true).unwrap();
+    assert!(Backend::graph_run_all(&mut [&mut gpu], 77).unwrap());
+    let y_before = read_f32(&mut gpu, &d_y1_ref, rows);
+
+    // 2. Run a 4-row `muse_wmma_linears` pass (the exact path NemoChonk uses on HIP).
+    let item = [crate::ops::Linear {
+        weights: d_w,
+        kind: 12,
+        rows: rows as u64,
+        cols: cols as u64,
+        first_row: 0,
+        input: d_x4.base(),
+        output: d_y4.base(),
+    }];
+    gpu.muse_wmma_linears(&item, 4, cols as u64, rows as u64, &scratch).unwrap();
+
+    // 3. Replaying the captured decode graph and running a fresh row-major `linear` must match 0-ULP,
+    //    and the raw weight bytes on GPU must remain unmodified row-major Q4_K.
+    gpu.zero(&d_y1_ref).unwrap();
+    assert!(Backend::graph_run_all(&mut [&mut gpu], 77).unwrap(), "captured graph should stay valid when no repack occurs");
+    let y_replayed = read_f32(&mut gpu, &d_y1_ref, rows);
+    assert_eq!(
+        y_before.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        y_replayed.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "replayed decode graph diverged after non-Muse muse_wmma_linears"
+    );
+    gpu.linear(&d_w, 12, rows as u64, cols as u64, 0, d_x1.base(), cols as u64, 1, d_y1_after.base(), rows as u64, &scratch).unwrap();
+    let y_after = read_f32(&mut gpu, &d_y1_after, rows);
+    assert_eq!(
+        y_before.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        y_after.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "fresh row-major linear diverged after non-Muse muse_wmma_linears"
+    );
+    let mut got_bytes = vec![0u8; w_bytes.len()];
+    gpu.read_buffer(&d_w, 0, &mut got_bytes).unwrap();
+    assert_eq!(got_bytes, w_bytes, "Q4_K weights were mutated without muse_q8_soa enabled");
+}

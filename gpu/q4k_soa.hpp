@@ -39,7 +39,7 @@ __global__ void __launch_bounds__(32) q4k_repack_soa_strip_kernel(
 
 // Check whether a static VRAM-resident uploaded Q4_K weight matrix is already SoA or can be repacked.
 inline bool q4k_can_repack_soa(const Device& d, const uint8_t* ptr, size_t rows, size_t cols) {
-    if (!d.rdna4 || !ptr || !rows || (rows % Q4K_SOA_TILE_ROWS) != 0 || !cols || (cols % 256) != 0) {
+    if (!d.rdna4 || !d.muse_q8_soa || !ptr || !rows || (rows % Q4K_SOA_TILE_ROWS) != 0 || !cols || (cols % 256) != 0) {
         return false;
     }
     if (q4k_is_soa_exact(d, ptr, rows, cols)) {
@@ -90,6 +90,7 @@ inline bool q4k_maybe_repack_soa(Device& d, const uint8_t* ptr, size_t rows, siz
         check(hipMemcpyAsync(dst_mut + off, tmp, cnt * tile_bytes, hipMemcpyDeviceToDevice, d.stream));
     }
     d.q4k_soa.emplace(ptr, Device::Q4kSoaMeta{rows, cols});
+    soa_invalidate_graphs(d);
     d.q4k_prepacked_input = nullptr;
     d.q4k_prepacked_cols = 0;
     return true;
@@ -1250,6 +1251,7 @@ inline bool f16_maybe_repack_soa(Device& d, const uint8_t* ptr, size_t rows, siz
         check(hipMemcpyAsync(dst_mut + off, tmp, cnt * tile_bytes, hipMemcpyDeviceToDevice, d.stream));
     }
     d.f16_soa.emplace(ptr, Device::Q4kSoaMeta{rows, cols});
+    soa_invalidate_graphs(d);
     return true;
 }
 
@@ -1445,7 +1447,7 @@ inline bool launch_dense_soa_fused_gate_up_swiglu(
     const float* lora_a,
     uint32_t lora_rank,
     float* lora_t_out) {
-    if (!d.rdna4 || (kind != 12 && kind != 8) || (kind == 8 && !d.muse_q8_soa) ||
+    if (!d.rdna4 || !d.muse_q8_soa || (kind != 12 && kind != 8) ||
         steps < 2 || steps > 12 || !rows || (rows % 16) != 0 || !cols || (cols % 256) != 0) {
         return false;
     }

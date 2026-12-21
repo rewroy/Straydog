@@ -115,6 +115,14 @@ impl served::Engines for Engines {
         self.engines[0].forward_top_p(tokens, top_k, temperature).map(Some)
     }
 
+    fn last_verify_logits(&mut self) -> Result<Vec<f32>, String> {
+        let last = self
+            .engines
+            .last_mut()
+            .ok_or_else(|| "no NemoChonk engines placed".to_string())?;
+        last.last_verify_logits()
+    }
+
     fn reset(&mut self) {
         for engine in &mut self.engines {
             engine.reset();
@@ -350,6 +358,25 @@ fn pick_batch(settings: &Settings, min_budget: u64, context: usize) -> usize {
     }
 }
 
+fn scratch_bytes_for(hp: &Hparams, parts: usize, batch: usize) -> u64 {
+    let p = parts.max(1);
+    let mut max_cols = hp
+        .width
+        .max(hp.ssm_inner_size / p)
+        .max((hp.heads / p) * hp.head_dim);
+    for l in &hp.layers {
+        match l.ffn {
+            FfnKind::Dense { ff } => max_cols = max_cols.max(ff / p),
+            FfnKind::Moe { expert_ff } => max_cols = max_cols.max(expert_ff / p),
+            FfnKind::None => {}
+        }
+    }
+    let in_fp16 = batch as u64 * max_cols as u64 * 2;
+    let min_need = in_fp16.saturating_add(16 << 20);
+    let aligned = (min_need + (16 << 20) - 1) & !((16u64 << 20) - 1);
+    aligned.max(DEFAULT_SCRATCH_BYTES)
+}
+
 /// Open the NemoChonk GGUF shards in `root` and place the model across the selected GPUs.
 pub fn place(
     root: &Path,
@@ -397,7 +424,7 @@ pub fn place(
         expert_slots: 0,
         host_expert_bytes: 0,
         host_kv: false,
-        scratch_bytes: DEFAULT_SCRATCH_BYTES,
+        scratch_bytes: scratch_bytes_for(&hp, parts, batch),
         half_gemm: settings.half_gemm,
     };
 
@@ -410,6 +437,7 @@ pub fn place(
             let try_fit = |b: usize, kv_in_vram: bool| -> bool {
                 let mut ps = probe_settings.clone();
                 ps.batch = b;
+                ps.scratch_bytes = scratch_bytes_for(&hp, parts, b);
                 let fixed = fixed_vram_bytes(&hp, &files, &ps, parts, kv_in_vram);
                 settings
                     .vram_bytes
@@ -449,6 +477,7 @@ pub fn place(
         (mode, sb1)
     };
     probe_settings.batch = batch;
+    probe_settings.scratch_bytes = scratch_bytes_for(&hp, parts, batch);
     if settings.batch > 0 && batch != requested_batch {
         eprintln!(
             "WARN Straydog NemoChonk: clamped requested --batch-size {requested_batch} to {batch} to fit resident VRAM"
@@ -481,10 +510,33 @@ pub fn place(
     } else if parts == 1 {
         let raw_budget = settings.vram_bytes[0];
         let usable = raw_budget.saturating_sub(RESERVE);
-        let fixed_vram_kv = fixed_vram_bytes(&hp, files, &probe_settings, 1, true);
         let min_slots_bytes = slot_bytes_single * 64;
+        // If an explicit large `--batch-size` leaves too little room for expert slots, step down.
+        let mut single_probe = probe_settings.clone();
+        single_probe.scratch_bytes = scratch_bytes_for(&hp, 1, single_probe.batch);
+        let mut fixed_host_kv = fixed_vram_bytes(&hp, files, &single_probe, 1, false);
+        if fixed_host_kv.saturating_add(min_slots_bytes) > usable {
+            for smaller in [2048usize, 1024, 512, 256] {
+                if single_probe.batch <= smaller {
+                    continue;
+                }
+                single_probe.batch = smaller;
+                single_probe.scratch_bytes = scratch_bytes_for(&hp, 1, smaller);
+                fixed_host_kv = fixed_vram_bytes(&hp, files, &single_probe, 1, false);
+                if fixed_host_kv.saturating_add(min_slots_bytes) <= usable {
+                    break;
+                }
+            }
+            batch = single_probe.batch;
+            if settings.batch > 0 && batch != requested_batch {
+                eprintln!(
+                    "WARN Straydog NemoChonk: clamped requested --batch-size {requested_batch} to {batch} to fit streaming VRAM"
+                );
+            }
+        }
+        let fixed_vram_kv = fixed_vram_bytes(&hp, files, &single_probe, 1, true);
         let host_kv = fixed_vram_kv.saturating_add(min_slots_bytes) > usable;
-        let fixed = fixed_vram_bytes(&hp, files, &probe_settings, 1, !host_kv);
+        let fixed = if host_kv { fixed_host_kv } else { fixed_vram_kv };
         let free_for_experts = usable.saturating_sub(fixed);
         let expert_slots = (free_for_experts / slot_bytes_single) as usize;
         let total_experts = hp.moe_layers() * hp.experts;
@@ -503,7 +555,7 @@ pub fn place(
             expert_slots: 0, // let Engine::new fill exact remaining VRAM after dense weights + work
             host_expert_bytes,
             host_kv,
-            scratch_bytes: DEFAULT_SCRATCH_BYTES,
+            scratch_bytes: single_probe.scratch_bytes,
             half_gemm: settings.half_gemm,
         };
         let eng = Engine::new(hp.clone(), files, &[(settings.devices[0], raw_budget)], eng_settings, reader, progress)?;
@@ -524,6 +576,48 @@ pub fn place(
         };
         let ranges = served::split_layers(layers, &cuts, &load, &settings.vram_bytes)
             .ok_or_else(|| format!("NemoChonk cannot split layers across {parts} GPUs"))?;
+        // Ensure `batch` fits across every layer-split device (keeping room for at least 64 expert slots where MoE layers live).
+        let split_fits = |b: usize| -> bool {
+            let sb = scratch_bytes_for(&hp, 1, b);
+            settings
+                .vram_bytes
+                .iter()
+                .zip(&ranges)
+                .all(|(&raw_budget, range)| {
+                    let usable = raw_budget.saturating_sub(RESERVE);
+                    let sub_moe = range.clone().filter(|&l| matches!(hp.layers[l].ffn, FfnKind::Moe { .. })).count();
+                    let min_exp = if sub_moe > 0 { slot_bytes_single * 64 } else { 0 };
+                    let sub_probe = EngineSettings {
+                        context: settings.context,
+                        batch: b,
+                        layers: range.clone(),
+                        resident_experts: false,
+                        expert_slots: 0,
+                        host_expert_bytes: 0,
+                        host_kv: true,
+                        scratch_bytes: sb,
+                        half_gemm: settings.half_gemm,
+                    };
+                    fixed_vram_bytes(&hp, files, &sub_probe, 1, false).saturating_add(min_exp) <= usable
+                })
+        };
+        if !split_fits(batch) {
+            for smaller in [2048usize, 1024, 512, 256] {
+                if batch <= smaller {
+                    continue;
+                }
+                batch = smaller;
+                if split_fits(smaller) {
+                    break;
+                }
+            }
+            if settings.batch > 0 && batch != requested_batch {
+                eprintln!(
+                    "WARN Straydog NemoChonk: clamped requested --batch-size {requested_batch} to {batch} to fit layer-split VRAM"
+                );
+            }
+        }
+        let split_scratch = scratch_bytes_for(&hp, 1, batch);
         let total_beyond: u64 = hp.moe_layers() as u64 * hp.experts as u64 * slot_bytes_single;
         let host_total = served::host_tier(settings, total_beyond);
         let mut list = Vec::with_capacity(parts);
@@ -545,7 +639,7 @@ pub fn place(
                 expert_slots: 0,
                 host_expert_bytes: 0,
                 host_kv: false,
-                scratch_bytes: DEFAULT_SCRATCH_BYTES,
+                scratch_bytes: split_scratch,
                 half_gemm: settings.half_gemm,
             };
             let res_bytes = (sub_moe * hp.experts + 32) as u64 * slot_bytes_single;
@@ -569,7 +663,7 @@ pub fn place(
                 expert_slots: 0,
                 host_expert_bytes: sub_host,
                 host_kv,
-                scratch_bytes: DEFAULT_SCRATCH_BYTES,
+                scratch_bytes: split_scratch,
                 half_gemm: settings.half_gemm,
             };
             let eng = Engine::new(
@@ -636,4 +730,49 @@ pub fn place(
         ],
     };
     Ok(Session::new(placed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::nemochonk::{AttentionKind, Layer};
+
+    #[test]
+    fn scratch_bytes_scales_with_explicit_batch() {
+        let hp = Hparams {
+            vocabulary: 131_072,
+            width: 3072,
+            context_length: 262_144,
+            streams: 3,
+            rms_eps: 1e-5,
+            norm_eps: 1e-5,
+            heads: 32,
+            head_dim: 256,
+            index_heads: 4,
+            index_dim: 128,
+            index_top_k: 2048,
+            ssm_conv_kernel: 4,
+            ssm_groups: 32,
+            ssm_state_size: 128,
+            ssm_inner_size: 8192,
+            ssm_value_dim: 64,
+            ssm_householder: 3,
+            ssm_decay_min: 0.0,
+            experts: 512,
+            experts_used: 8,
+            shared_experts: 1,
+            latent_size: 768,
+            route_scale: 1.0,
+            route_normalize: true,
+            router_bias_on_logits: false,
+            relu_clamp: 7.0,
+            layers: vec![Layer {
+                attention: AttentionKind::Gdp,
+                ffn: FfnKind::Dense { ff: 16_384 },
+            }],
+        };
+        assert_eq!(scratch_bytes_for(&hp, 1, 1024), DEFAULT_SCRATCH_BYTES);
+        let s4096 = scratch_bytes_for(&hp, 1, 4096);
+        assert!(s4096 >= 4096u64 * 16_384 * 2 + (16 << 20), "s4096={s4096}");
+    }
 }

@@ -671,6 +671,7 @@ bool q8_maybe_repack_soa(Device& d, const uint8_t* ptr, size_t rows, size_t cols
         check(hipMemcpyAsync(dst_mut + off, tmp, cnt * tile_bytes, hipMemcpyDeviceToDevice, d.stream));
     }
     d.q8_soa.emplace(ptr, Device::Q4kSoaMeta{rows, cols});
+    soa_invalidate_graphs(d);
     d.q4k_prepacked_input = nullptr;
     d.q4k_prepacked_cols = 0;
     return true;

@@ -93,6 +93,15 @@ inline bool q8_is_soa_range(const Device& d, const uint8_t* ptr, size_t rows, si
     return false;
 }
 
+inline void soa_invalidate_graphs(Device& d) {
+    if (d.graphs.empty()) return;
+    for (auto& entry : d.graphs) {
+        if (entry.second.executable) check(hipGraphExecDestroy(entry.second.executable));
+        if (entry.second.graph) check(hipGraphDestroy(entry.second.graph));
+    }
+    d.graphs.clear();
+}
+
 void launch_expand_q4k_soa(const Matrix& item, float* output, hipStream_t stream, bool half);
 void launch_expand_q8_soa(const Matrix& item, float* output, hipStream_t stream, bool half);
 void expand_device(const Device& d, const Matrix& item, float* output, hipStream_t stream, bool half);

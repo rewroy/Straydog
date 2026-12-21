@@ -5562,10 +5562,10 @@ bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in
     DenseWmmaList list = list_in;
     const LinkTail lt = tail ? *tail : LinkTail{};
 #if defined(__HIPCC__)
-    bool all_q4k_soa = (kind == 12);
+    bool all_q4k_soa = (kind == 12 && d.muse_q8_soa);
     bool all_q8_soa = (kind == 8 && d.muse_q8_soa);
     bool all_f16_soa = (kind == 1 && d.muse_q8_soa);
-    if (kind == 12) {
+    if (kind == 12 && d.muse_q8_soa) {
         bool can_all = true;
         bool any_existing_soa = false;
         for (int i = 0; i < list.count; ++i) {

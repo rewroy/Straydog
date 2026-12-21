@@ -460,14 +460,20 @@ fn pick_batch(settings: &Settings, min_budget: u64, context: usize) -> usize {
 }
 
 fn scratch_bytes_for(hp: &Hparams, parts: usize, batch: usize, min_vram: u64) -> u64 {
+    let ffn_share = (hp.ffn / parts.max(1)) as u64;
+    let max_cols = ffn_share
+        .max(hp.width as u64)
+        .max(((hp.heads / parts.max(1)) * hp.head_dim) as u64);
+    let in_fp16 = batch as u64 * max_cols * 2;
     if min_vram < (24 << 30) {
-        return DEFAULT_SCRATCH_BYTES;
+        // Ensure staged FP16 input + GEMM weight tiles always fit even with an explicit `--batch-size`.
+        let min_need = in_fp16.saturating_add(16 << 20);
+        let aligned = (min_need + (16 << 20) - 1) & !((16u64 << 20) - 1);
+        return aligned.max(DEFAULT_SCRATCH_BYTES);
     }
     // Keep the largest FFN matrix (`width x ffn_share` FP16) + staged FP16 input (`batch x ffn_share`)
     // fitting in ONE single aligned BLAS GEMM tile without splitting.
-    let ffn_share = (hp.ffn / parts.max(1)) as u64;
     let mat_fp16 = hp.width as u64 * ffn_share * 2;
-    let in_fp16 = batch as u64 * ffn_share * 2;
     let need = mat_fp16.saturating_add(in_fp16).saturating_add(16 << 20);
     let aligned = (need + (16 << 20) - 1) & !((16u64 << 20) - 1);
     aligned.max(176 << 20)
@@ -574,7 +580,7 @@ pub fn place(
         }
         // 4. If all FFN layers are host-staged and VRAM is still tight, step down the prefill batch
         //    (updating both engine settings and outer `batch` used by Session / checkpoints / placement).
-        for smaller in [1024usize, 512, 256, 128] {
+        for smaller in [2048usize, 1024, 512, 256, 128] {
             if eng_settings.batch <= smaller {
                 continue;
             }
@@ -791,4 +797,44 @@ pub fn place(
         ],
     };
     Ok(Session::new(placed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_hp() -> Hparams {
+        Hparams {
+            vocabulary: 131_072,
+            width: 3584,
+            layers: 52,
+            ffn: 19_968,
+            heads: 32,
+            kv_heads: 4,
+            head_dim: 256,
+            context_length: 262_144,
+            sliding_window: 2048,
+            rope_base: 1_000_000.0,
+            rms_eps: 1e-6,
+            post_norm_eps: 1e-6,
+            logit_scale: 1.0,
+            final_logit_softcap: 0.0,
+            swa: (0..52).map(|l| (l + 1) % 4 != 0).collect(),
+        }
+    }
+
+    #[test]
+    fn scratch_bytes_scales_with_explicit_batch_on_small_vram() {
+        let hp = sample_hp();
+        // Default 1024 on 16 GiB keeps DEFAULT_SCRATCH_BYTES (64 MiB).
+        assert_eq!(scratch_bytes_for(&hp, 1, 1024, 16 << 30), DEFAULT_SCRATCH_BYTES);
+        // Explicit 2048 or 4096 on 16 GiB must hold staged FP16 input (`batch * ffn * 2`) + GEMM tiles.
+        let s2048 = scratch_bytes_for(&hp, 1, 2048, 16 << 30);
+        assert!(s2048 >= 2048u64 * hp.ffn as u64 * 2 + (16 << 20), "s2048={s2048}");
+        let s4096 = scratch_bytes_for(&hp, 1, 4096, 16 << 30);
+        assert!(s4096 >= 4096u64 * hp.ffn as u64 * 2 + (16 << 20), "s4096={s4096}");
+        // 32 GiB keeps full single-tile GEMM budget unchanged.
+        let s32 = scratch_bytes_for(&hp, 2, 4096, 32 << 30);
+        assert!(s32 >= 176 << 20);
+    }
 }
