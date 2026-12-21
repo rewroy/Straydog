@@ -1929,24 +1929,24 @@ __global__ void __launch_bounds__(128) nemo_moe_grouped_up_wmma_rdna4_kernel(
             }
             __syncthreads();
 
-            if (row_ptr) {
-                const uint8_t* blk = row_ptr + (2 * ks + half) * 17;
-                const uint32_t exp_byte = blk[0];
-                uint32_t q[4];
-                nemo_mxfp4_load_words(blk + 1, q);
-                const unsigned a_col_base = half * 32;
-                #pragma unroll
-                for (unsigned p = 0; p < 4; ++p) {
+            const uint8_t* blk = row_ptr ? (row_ptr + (2 * ks + half) * 17) : nullptr;
+            const uint32_t exp_byte = blk ? blk[0] : 0u;
+            uint32_t q[4] = {};
+            if (blk) nemo_mxfp4_load_words(blk + 1, q);
+            const unsigned a_col_base = half * 32;
+            #pragma unroll
+            for (unsigned p = 0; p < 4; ++p) {
+                nemo_half8 b = {};
+                if (blk) {
                     const uint32_t q0 = (p < 2) ? (q[2 * p + 0] & 0x0F0F0F0Fu) : ((q[2 * (p - 2) + 0] >> 4) & 0x0F0F0F0Fu);
                     const uint32_t q1 = (p < 2) ? (q[2 * p + 1] & 0x0F0F0F0Fu) : ((q[2 * (p - 2) + 1] >> 4) & 0x0F0F0F0Fu);
-                    nemo_half8 b;
                     nemo_mxfp4_decode8_fp16(q0, q1, exp_byte, b);
-                    const nemo_half8 a0 = (n < tile) ? *reinterpret_cast<const nemo_half8*>(&sx[n][a_col_base + p * 8]) : nemo_half8{};
-                    acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b, acc0);
-                    if (two_m) {
-                        const nemo_half8 a1 = (16 + n < tile) ? *reinterpret_cast<const nemo_half8*>(&sx[16 + n][a_col_base + p * 8]) : nemo_half8{};
-                        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b, acc1);
-                    }
+                }
+                const nemo_half8 a0 = (n < tile) ? *reinterpret_cast<const nemo_half8*>(&sx[n][a_col_base + p * 8]) : nemo_half8{};
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b, acc0);
+                if (two_m) {
+                    const nemo_half8 a1 = (16 + n < tile) ? *reinterpret_cast<const nemo_half8*>(&sx[16 + n][a_col_base + p * 8]) : nemo_half8{};
+                    acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b, acc1);
                 }
             }
             __syncthreads();
@@ -1969,6 +1969,7 @@ __global__ void __launch_bounds__(128) nemo_moe_grouped_up_wmma_rdna4_kernel(
                 }
             }
         }
+        __syncthreads();
     }
 #else
     (void)bases; (void)firsts; (void)counts; (void)up_offset; (void)up_row_bytes;
@@ -2035,24 +2036,24 @@ __global__ void __launch_bounds__(128) nemo_moe_grouped_down_wmma_rdna4_kernel(
             }
             __syncthreads();
 
-            if (row_ptr) {
-                const uint8_t* blk = row_ptr + (2 * ks + half) * 17;
-                const uint32_t exp_byte = blk[0];
-                uint32_t q[4];
-                nemo_mxfp4_load_words(blk + 1, q);
-                const unsigned a_col_base = half * 32;
-                #pragma unroll
-                for (unsigned p = 0; p < 4; ++p) {
+            const uint8_t* blk = row_ptr ? (row_ptr + (2 * ks + half) * 17) : nullptr;
+            const uint32_t exp_byte = blk ? blk[0] : 0u;
+            uint32_t q[4] = {};
+            if (blk) nemo_mxfp4_load_words(blk + 1, q);
+            const unsigned a_col_base = half * 32;
+            #pragma unroll
+            for (unsigned p = 0; p < 4; ++p) {
+                nemo_half8 b = {};
+                if (blk) {
                     const uint32_t q0 = (p < 2) ? (q[2 * p + 0] & 0x0F0F0F0Fu) : ((q[2 * (p - 2) + 0] >> 4) & 0x0F0F0F0Fu);
                     const uint32_t q1 = (p < 2) ? (q[2 * p + 1] & 0x0F0F0F0Fu) : ((q[2 * (p - 2) + 1] >> 4) & 0x0F0F0F0Fu);
-                    nemo_half8 b;
                     nemo_mxfp4_decode8_fp16(q0, q1, exp_byte, b);
-                    const nemo_half8 a0 = (n < tile) ? *reinterpret_cast<const nemo_half8*>(&sp[n][a_col_base + p * 8]) : nemo_half8{};
-                    acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b, acc0);
-                    if (two_m) {
-                        const nemo_half8 a1 = (16 + n < tile) ? *reinterpret_cast<const nemo_half8*>(&sp[16 + n][a_col_base + p * 8]) : nemo_half8{};
-                        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b, acc1);
-                    }
+                }
+                const nemo_half8 a0 = (n < tile) ? *reinterpret_cast<const nemo_half8*>(&sp[n][a_col_base + p * 8]) : nemo_half8{};
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b, acc0);
+                if (two_m) {
+                    const nemo_half8 a1 = (16 + n < tile) ? *reinterpret_cast<const nemo_half8*>(&sp[16 + n][a_col_base + p * 8]) : nemo_half8{};
+                    acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b, acc1);
                 }
             }
             __syncthreads();
@@ -2073,6 +2074,7 @@ __global__ void __launch_bounds__(128) nemo_moe_grouped_down_wmma_rdna4_kernel(
                 }
             }
         }
+        __syncthreads();
     }
 #else
     (void)bases; (void)firsts; (void)counts; (void)down_offset; (void)down_row_bytes;
