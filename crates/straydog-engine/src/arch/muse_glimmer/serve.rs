@@ -445,7 +445,7 @@ impl served::Engines for Engines {
 
 fn pick_batch(settings: &Settings, min_budget: u64, context: usize) -> usize {
     let default_for_vram = if min_budget >= (28 << 30) {
-        2048
+        4096
     } else if min_budget >= (8 << 30) {
         1024
     } else {
