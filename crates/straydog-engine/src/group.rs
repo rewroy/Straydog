@@ -232,9 +232,10 @@ impl Group {
             backend.set_shape(shape)?;
         }
         // A decode row's projections take INT8 activations (STRAYDOG_Q8=0 keeps them F32)
+        // with bitwise-exact INT8 WMMA for 5..=16-vector speculative verify passes.
         if std::env::var("STRAYDOG_Q8").map_or(true, |value| value != "0") {
             for backend in &backends {
-                backend.wide_q8_decode()?;
+                backend.wide_q8_wmma_decode()?;
             }
         }
         let baseline = backends.iter().map(|backend| backend.memory().map(|(used, _)| used)).collect::<Result<_>>()?;
@@ -1466,6 +1467,19 @@ impl Group {
         }
         let last = self.backends.len() - 1;
         self.backends[last].dflash2_reset(floor_pos)
+    }
+
+    /// Rewind the DFlash2 sliding KV ring along the same sequence prefix to `pos`, preserving
+    /// valid `[ring_begin, pos)` entries across multi-turn checkpoint resumes.
+    pub fn dflash2_rewind(&self, pos: u64) -> Result<()> {
+        if self.dflash2_parts() {
+            for backend in &self.backends {
+                backend.dflash2_rewind(pos)?;
+            }
+            return Ok(());
+        }
+        let last = self.backends.len() - 1;
+        self.backends[last].dflash2_rewind(pos)
     }
 
     /// Ingest `rows` (`1..=8`) committed verify-pass target features into DFlash2's sliding KV ring.

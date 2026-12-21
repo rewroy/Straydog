@@ -164,6 +164,14 @@ impl Backend {
         Ok(())
     }
 
+    /// Rewind the DFlash2 sliding KV ring along the same sequence prefix to `pos`, preserving any
+    /// already-cached `[ring_begin, pos)` ring entries when `pos` falls inside `[ring_begin, ring_end]`.
+    pub fn dflash2_rewind(&self, pos: u64) -> Result<()> {
+        // SAFETY: live device handle; top bit signals same-sequence prefix rewind.
+        check(unsafe { ffi::sd_dflash2_reset(self.handle, pos | (1u64 << 63)) })?;
+        Ok(())
+    }
+
     /// Ingest `rows` (`1..=8`) committed verify-pass target features directly from this GPU's
     /// verify tap into the DFlash2 sliding KV ring at `[base_pos, base_pos + rows)`.
     pub fn dflash2_ingest_verify(&self, base_pos: u64, rows: usize) -> Result<()> {

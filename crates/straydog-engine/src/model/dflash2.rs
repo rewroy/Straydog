@@ -138,6 +138,15 @@ impl Model {
         Ok(())
     }
 
+    /// Rewind DFlash2's sliding KV ring along the same live sequence prefix to `pos`, preserving
+    /// any already-ingested `[ring_begin, pos)` context across turns.
+    pub(super) fn rewind_dflash2(&self, pos: usize) -> Result<()> {
+        if self.weights.dflash2 {
+            self.group.dflash2_rewind(pos as u64)?;
+        }
+        Ok(())
+    }
+
     /// Propose up to `limit` (`<= 7`) draft tokens in one block-diffusion pass from `anchor` at
     /// `position`, using the GPU 5-layer denoiser, shared target `lm_head` (top-16), and host
     /// CPU `CandidateSelector` (zero VRAM for the 254 MB BF16 codebooks).
