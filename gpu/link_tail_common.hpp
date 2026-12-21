@@ -62,8 +62,8 @@ __device__ __forceinline__ float* link_tail_slot(const LinkTail& tail) {
     return tail.peer_inbox + size_t((tail.state[0] + 1) & 1) * tail.capacity;
 }
 
-// Every thread of every block, after its stores of the part and their link_send.
-__device__ inline void link_tail(const LinkTail& tail) {
+// Every thread of every participating block (`expected_blocks` total), after its stores of the part and their link_send.
+__device__ inline void link_tail_blocks(const LinkTail& tail, uint32_t expected_blocks) {
     __shared__ uint32_t last, count;
 #if defined(__HIPCC__)
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
@@ -76,7 +76,7 @@ __device__ inline void link_tail(const LinkTail& tail) {
     // store would add the other's part of the sum before (waves of a block can run far apart on a
     // GPU another process loads).
     if (!threadIdx.x) {
-        last = atomicAdd(tail.state + 3, 1u) == gridDim.x * gridDim.y - 1;
+        last = atomicAdd(tail.state + 3, 1u) == expected_blocks - 1;
         count = tail.state[0];
     }
     __syncthreads();
@@ -140,6 +140,11 @@ __device__ inline void link_tail(const LinkTail& tail) {
             tail.out[i] = tail.accumulate ? old[j] + sum : sum;
         }
     }
+}
+
+// Every thread of every block, after its stores of the part and their link_send.
+__device__ inline void link_tail(const LinkTail& tail) {
+    link_tail_blocks(tail, gridDim.x * gridDim.y);
 }
 
 // ---- Parts sent as they form (a part link: device_link.hpp, sd_link_parts) ----

@@ -4628,6 +4628,28 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_muse_fast_vec1(
+        handle: *mut ::std::os::raw::c_void,
+        on: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_fused_gate_up_swiglu(
+        handle: *mut ::std::os::raw::c_void,
+        gate_weights: *const ::std::os::raw::c_void,
+        gate_kind: ::std::os::raw::c_int,
+        up_weights: *const ::std::os::raw::c_void,
+        up_kind: ::std::os::raw::c_int,
+        rows: u64,
+        cols: u64,
+        input: *const f32,
+        hidden_out: *mut f32,
+        lora_a: *const f32,
+        lora_rank: u64,
+        lora_t_out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_op_muse_sum_half_start(
         handles: *const *mut ::std::os::raw::c_void,
         parts: *const *const f32,

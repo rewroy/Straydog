@@ -211,6 +211,7 @@ void written(Device& d, const void* pointer) {
     if (next == d.uploaded.begin()) return;
     --next;
     if (size_t(at - next->first) < next->second) {
+        d.q4k_soa.erase(next->first);
         d.uploaded.erase(next);
         d.expanded_weights.clear();
     }
@@ -235,7 +236,11 @@ const __half* kept_expansion(Device& d, const Matrix& matrix) {
     auto& list = d.expanded_weights;
     list.erase(std::remove_if(list.begin(), list.end(), [&](const auto& kept) { return kept.at < at + bytes && at < kept.at + kept.bytes; }),
                list.end());
-    expand(matrix, reinterpret_cast<float*>(d.expansions + at), d.stream, true);
+    if (matrix.kind == 12 && q4k_is_soa_range(d, matrix.data, matrix.rows, matrix.cols)) {
+        launch_expand_q4k_soa(matrix, reinterpret_cast<float*>(d.expansions + at), d.stream, true);
+    } else {
+        expand(matrix, reinterpret_cast<float*>(d.expansions + at), d.stream, true);
+    }
     d.expanded_weights.push_back({matrix.data, matrix.rows, matrix.cols, matrix.kind, at, bytes});
     d.expansions_at = at + bytes;
     return reinterpret_cast<const __half*>(d.expansions + at);
@@ -259,14 +264,17 @@ void op_linear_half(Device& d, const Matrix& matrix, const __half* half_input, s
                                  HIPBLAS_GEMM_DEFAULT));
         return;
     }
+    const bool is_q4k_soa = matrix.kind == 12 && q4k_is_soa_range(d, matrix.data, rows, cols);
     size_t piece = std::min(rows, scratch_bytes / (cols * 2));
     if (piece < rows && piece >= 64) piece &= ~size_t(63);
-    if (!piece) throw std::runtime_error("Straydog op: GEMM scratch holds no row");
+    else if (is_q4k_soa && piece < rows && piece >= Q4K_SOA_TILE_ROWS) piece &= ~size_t(Q4K_SOA_TILE_ROWS - 1);
+    if (!piece || (is_q4k_soa && piece < Q4K_SOA_TILE_ROWS)) throw std::runtime_error("Straydog op: GEMM scratch holds no row");
     const float alpha = 1, beta = 0;
     for (size_t done = 0; done < rows; done += piece) {
         const size_t count = std::min(piece, rows - done);
         const Matrix part{matrix.data + done * row_bytes, row_bytes, count, cols, 0, 0, 0, matrix.kind};
-        expand(part, scratch, d.stream, true);
+        if (is_q4k_soa) launch_expand_q4k_soa(part, scratch, d.stream, true);
+        else expand(part, scratch, d.stream, true);
         if (d.gemm_checks)
             op_half_weight_checks<<<unsigned((count * cols + 255) / 256), 256, 0, d.stream>>>(
                 reinterpret_cast<const __half*>(scratch), count * cols, d.gemm_checks);
@@ -300,15 +308,16 @@ void op_linear(Device& d, const uint8_t* weights, int kind, size_t rows, size_t 
                float* scratch, size_t scratch_bytes, int precision = -1) {
     const size_t row_bytes = matrix_row_bytes(kind, cols);
     const Matrix matrix{weights + first * row_bytes, row_bytes, rows, cols, 0, 0, 0, kind};
+    const bool is_q4k_soa = kind == 12 && q4k_is_soa_range(d, matrix.data, rows, cols);
     const bool use_half = precision < 0 ? d.half_gemm : precision != 0;
     const bool q8_fast = d.q8_wide && gemv_q8_wide_kind(kind);
     const size_t gemv_limit = q8_fast ? size_t(gemv_wide_vectors) : size_t(gemv_verify_vectors);
-    if (steps <= gemv_limit) {
+    if (!is_q4k_soa && steps <= gemv_limit) {
         if (steps == 1) gemv(d, &matrix, 1, input, output, 1, 0, 0, {}, op_lanes);
         else gemv(d, &matrix, 1, input, output, steps, input_stride, output_stride, {}, op_lanes);   // strides in values
         return;
     }
-    if (steps <= 16 && q8_fast &&
+    if (!is_q4k_soa && steps <= 16 && q8_fast &&
         gemv_q8_wide_try(d, &matrix, 1, input, output, steps, input_stride, output_stride, nullptr, op_lanes)) {
         return;
     }
@@ -322,12 +331,14 @@ void op_linear(Device& d, const uint8_t* weights, int kind, size_t rows, size_t 
     }
     size_t piece = std::min(rows, scratch_bytes / (cols * 4));
     if (piece < rows && piece >= 64) piece &= ~size_t(63);
-    if (!piece) throw std::runtime_error("Straydog op: GEMM scratch holds no row");
+    else if (is_q4k_soa && piece < rows && piece >= Q4K_SOA_TILE_ROWS) piece &= ~size_t(Q4K_SOA_TILE_ROWS - 1);
+    if (!piece || (is_q4k_soa && piece < Q4K_SOA_TILE_ROWS)) throw std::runtime_error("Straydog op: GEMM scratch holds no row");
     const float alpha = 1, beta = 0;
     for (size_t done = 0; done < rows; done += piece) {
         const size_t count = std::min(piece, rows - done);
         const Matrix part{matrix.data + done * row_bytes, row_bytes, count, cols, 0, 0, 0, kind};
-        expand(part, scratch, d.stream, false);
+        if (is_q4k_soa) launch_expand_q4k_soa(part, scratch, d.stream, false);
+        else expand(part, scratch, d.stream, false);
         blas_check(hipblasSgemm(d.blas_f32, HIPBLAS_OP_T, HIPBLAS_OP_N, int(count), int(steps), int(cols), &alpha,
                                 scratch, int(cols), input, int(input_stride), &beta, output + done, int(output_stride)));
     }

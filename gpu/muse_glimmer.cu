@@ -4,6 +4,7 @@
 // Uses Straydog's shared device tracking and portable HIP/CUDA macros from core.hpp.
 
 #include "core.hpp"
+#include "q4k_soa_common.hpp"
 #include "straydog_gpu.h"
 
 #include <algorithm>
@@ -326,7 +327,9 @@ __global__ void __launch_bounds__(256) muse_post_add_pre_norm_kernel(
     float pre_eps,
     float* __restrict__ out_normed,
     size_t rows,
-    size_t width) {
+    size_t width,
+    uint32_t* __restrict__ xh_out = nullptr,
+    float* __restrict__ xsum_out = nullptr) {
     SD_KERNEL_ACQUIRE;
     const size_t row = blockIdx.x;
     if (row >= rows) return;
@@ -412,11 +415,23 @@ __global__ void __launch_bounds__(256) muse_post_add_pre_norm_kernel(
             if (c < w4) {
                 const float4 pw = pre4[c];
                 const float4 nx = reg_s[k];
-                out4[c] = make_float4(
+                const float4 ov = make_float4(
                     nx.x * inv_pre * pw.x,
                     nx.y * inv_pre * pw.y,
                     nx.z * inv_pre * pw.z,
                     nx.w * inv_pre * pw.w);
+                out4[c] = ov;
+                if (xh_out) {
+                    const __half h0 = __float2half(ov.x), h1 = __float2half(ov.y);
+                    const __half h2 = __float2half(ov.z), h3 = __float2half(ov.w);
+                    const uint32_t p0 = uint32_t(__half_as_ushort(h0)) | (uint32_t(__half_as_ushort(h1)) << 16);
+                    const uint32_t p1 = uint32_t(__half_as_ushort(h2)) | (uint32_t(__half_as_ushort(h3)) << 16);
+                    reinterpret_cast<uint2*>(xh_out)[c] = make_uint2(p0, p1);
+                    float s = (__half2float(h0) + __half2float(h1)) + (__half2float(h2) + __half2float(h3));
+                    #pragma unroll
+                    for (unsigned off = 4; off > 0; off >>= 1) s += __shfl_xor(s, off, 32);
+                    if ((tid & 7u) == 0u) xsum_out[c >> 3] = s;
+                }
             }
         }
         return;
@@ -485,7 +500,9 @@ __global__ void __launch_bounds__(256) muse_post_add_pre_norm_part_kernel(
     float pre_eps,
     float* __restrict__ out_normed,
     size_t rows,
-    size_t width) {
+    size_t width,
+    uint32_t* __restrict__ xh_out = nullptr,
+    float* __restrict__ xsum_out = nullptr) {
     SD_KERNEL_ACQUIRE;
     const size_t row = blockIdx.x;
     if (row >= rows) return;
@@ -590,11 +607,23 @@ __global__ void __launch_bounds__(256) muse_post_add_pre_norm_part_kernel(
             if (c < w4) {
                 const float4 pw = pre4[c];
                 const float4 nx = reg_s[k];
-                out4[c] = make_float4(
+                const float4 ov = make_float4(
                     nx.x * inv_pre * pw.x,
                     nx.y * inv_pre * pw.y,
                     nx.z * inv_pre * pw.z,
                     nx.w * inv_pre * pw.w);
+                out4[c] = ov;
+                if (xh_out) {
+                    const __half h0 = __float2half(ov.x), h1 = __float2half(ov.y);
+                    const __half h2 = __float2half(ov.z), h3 = __float2half(ov.w);
+                    const uint32_t p0 = uint32_t(__half_as_ushort(h0)) | (uint32_t(__half_as_ushort(h1)) << 16);
+                    const uint32_t p1 = uint32_t(__half_as_ushort(h2)) | (uint32_t(__half_as_ushort(h3)) << 16);
+                    reinterpret_cast<uint2*>(xh_out)[c] = make_uint2(p0, p1);
+                    float s = (__half2float(h0) + __half2float(h1)) + (__half2float(h2) + __half2float(h3));
+                    #pragma unroll
+                    for (unsigned off = 4; off > 0; off >>= 1) s += __shfl_xor(s, off, 32);
+                    if ((tid & 7u) == 0u) xsum_out[c >> 3] = s;
+                }
             }
         }
         return;
@@ -2570,6 +2599,19 @@ __global__ void __launch_bounds__(256) muse_gqa_prefill_wmma_kernel(
 // Vectorized warp-per-head split-K GQA reducer: 4 heads per 128-thread block (32 lanes x float4 = 128 dims).
 // Computes per-split expf(ms - m) once across the warp's 32 lanes (64x fewer expf calls) and loads
 // partial_out with coalesced 128-bit float4 bursts while keeping exact split accumulation order.
+__device__ __forceinline__ void q4k_store_prepack_f4(
+    float4 ov, size_t c4, unsigned lane, uint32_t* __restrict__ xh_out, float* __restrict__ xsum_out) {
+    const __half h0 = __float2half(ov.x), h1 = __float2half(ov.y);
+    const __half h2 = __float2half(ov.z), h3 = __float2half(ov.w);
+    const uint32_t p0 = uint32_t(__half_as_ushort(h0)) | (uint32_t(__half_as_ushort(h1)) << 16);
+    const uint32_t p1 = uint32_t(__half_as_ushort(h2)) | (uint32_t(__half_as_ushort(h3)) << 16);
+    reinterpret_cast<uint2*>(xh_out)[c4] = make_uint2(p0, p1);
+    float s = (__half2float(h0) + __half2float(h1)) + (__half2float(h2) + __half2float(h3));
+    #pragma unroll
+    for (unsigned off = 4; off > 0; off >>= 1) s += __shfl_xor(s, off, 32);
+    if ((lane & 7u) == 0u) xsum_out[c4 >> 3] = s;
+}
+
 __global__ void __launch_bounds__(128) muse_gqa_reduce_kernel(
     const float* __restrict__ partial_out,
     const float* __restrict__ partial_ml,
@@ -2580,7 +2622,9 @@ __global__ void __launch_bounds__(128) muse_gqa_reduce_kernel(
     size_t rows,
     size_t heads,
     size_t splits,
-    float* __restrict__ out) {
+    float* __restrict__ out,
+    uint32_t* __restrict__ xh_out = nullptr,
+    float* __restrict__ xsum_out = nullptr) {
     SD_KERNEL_ACQUIRE;
     const unsigned tid = threadIdx.x; // 0..127
     const unsigned warp = tid >> 5;   // 0..3
@@ -2608,7 +2652,9 @@ __global__ void __launch_bounds__(128) muse_gqa_reduce_kernel(
         const size_t sp = (window > 0 && nk > window) ? (nk - window) : 0;
         out_off = (row * heads + h) * 128 + d0;
         if (nk <= sp) {
-            *reinterpret_cast<float4*>(out + out_off) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const float4 zv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            *reinterpret_cast<float4*>(out + out_off) = zv;
+            if (xh_out) q4k_store_prepack_f4(zv, out_off >> 2, lane, xh_out, xsum_out);
         } else {
             const size_t t0 = sp >> 5;
             const size_t t1 = (nk - 1) >> 5;
@@ -2631,6 +2677,7 @@ __global__ void __launch_bounds__(128) muse_gqa_reduce_kernel(
                     ov.w *= 1.0f / (1.0f + expf(-gv.w));
                 }
                 *reinterpret_cast<float4*>(out + out_off) = ov;
+                if (xh_out) q4k_store_prepack_f4(ov, out_off >> 2, lane, xh_out, xsum_out);
             } else {
                 active_reduce = true;
                 partial = (num_tiles < splits);
@@ -2696,6 +2743,7 @@ __global__ void __launch_bounds__(128) muse_gqa_reduce_kernel(
             ov.w *= 1.0f / (1.0f + expf(-gv.w));
         }
         *reinterpret_cast<float4*>(out + out_off) = ov;
+        if (xh_out) q4k_store_prepack_f4(ov, out_off >> 2, lane, xh_out, xsum_out);
     }
 }
 
@@ -4637,6 +4685,20 @@ template <> struct DenseUnit<12> { // Q4_K (packed FP16 decode)
             for (int j = 0; j < 4; ++j) qs[4 * i + j] = q[j];
         }
     }
+    __device__ void load_soa(const uint8_t* data, size_t tile, size_t unit, size_t units, unsigned lane) {
+        const uint8_t* tb = data + (tile * units + unit) * Q4K_SOA_UNIT_BYTES;
+        const unsigned r = lane & 15u;
+        const unsigned h = lane >> 4;
+        const moe_word4 head = dw_u128(tb + size_t(r) * 16);
+        d = head[0];
+        scales = h ? (head[3] & 0x0f0f0f0fu) | ((head[1] >> 2) & 0x30303030u) : head[1] & 0x3f3f3f3fu;
+        minimums = h ? ((head[3] >> 4) & 0x0f0f0f0fu) | ((head[2] >> 2) & 0x30303030u) : head[2] & 0x3f3f3f3fu;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const moe_word4 q = dw_u128(tb + 256 + size_t(i) * 512 + size_t(lane) * 16);
+            for (int j = 0; j < 4; ++j) qs[4 * i + j] = q[j];
+        }
+    }
     __device__ void decode(int p, uint32_t (&out)[4]) const {
         const int w = 8 * (p / 8) + 2 * (p % 4);
         const unsigned shift = 4 * ((p / 4) % 2);
@@ -4768,7 +4830,7 @@ template <> struct DenseUnit<23> { // IQ4_XS
 // WAVES == 4 (128 threads = 64 rows/block, A_ITERS = 1, 2x less L2 input traffic) for wide matrices (>= 12288 rows).
 // STEPS_LE8 specializes 2 <= steps <= 8 (including default d5 = 6 rows): halves LDS to 2.3 KiB,
 // halves cooperative A-load iterations for WAVES=1,2, skips inactive (lane&15)>=8 LDS reads and half==1 epilogue.
-template <int kind, bool LINKED, int WAVES, bool STEPS_LE8>
+template <int kind, bool LINKED, int WAVES, bool STEPS_LE8, bool SOA = false>
 __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_kernel(
     DenseWmmaList list,
     size_t cols,
@@ -4805,6 +4867,9 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_kernel(
     const size_t n_row = size_t(local_blk) * ROWS_PER_BLOCK + size_t(wave) * 16 + size_t(lane & 15);
     const size_t safe_row = (n_row < it.rows) ? n_row : (it.rows - 1);
     const uint8_t* w_row = it.data + safe_row * it.row_bytes;
+    const size_t raw_tile = size_t(local_blk) * WAVES + size_t(wave);
+    const size_t num_tiles = (it.rows + 15) / 16;
+    const size_t safe_tile = (raw_tile < num_tiles) ? raw_tile : (num_tiles - 1);
 
     __shared__ __attribute__((aligned(16))) _Float16 lds_a[2][A_ROWS * DW_LDS_K];
     const int arow = t / A_CHUNKS;   // 0..A_ROWS-1 (or 0..15 for WAVES==4 && STEPS_LE8, masked by arow < A_ROWS)
@@ -4840,7 +4905,11 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_kernel(
     const int total_steps = int(cols / DW_BLOCK_K);
     const int total_units = total_steps / per_unit;
     Unit next_u, cur_u;
-    next_u.load(w_row, 0, half);
+    if constexpr (SOA && kind == 12) {
+        next_u.load_soa(it.data, safe_tile, 0, size_t(total_units), unsigned(lane));
+    } else {
+        next_u.load(w_row, 0, half);
+    }
     if (x_src) {
         load_a(0);
         store_a(0);
@@ -4857,7 +4926,13 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_kernel(
     moe_float8 sum = {};
     for (int u = 0; u < total_units; ++u) {
         cur_u = next_u;
-        if (u + 1 < total_units) next_u.load(w_row, size_t(u + 1), half);
+        if (u + 1 < total_units) {
+            if constexpr (SOA && kind == 12) {
+                next_u.load_soa(it.data, safe_tile, size_t(u + 1), size_t(total_units), unsigned(lane));
+            } else {
+                next_u.load(w_row, size_t(u + 1), half);
+            }
+        }
         #pragma unroll
         for (int s = 0; s < per_unit; ++s) {
             const int step = u * per_unit + s;
@@ -4911,7 +4986,7 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_kernel(
 // Single-row (steps == 1) zero-LDS, zero-barrier RDNA4 WMMA specialization:
 // executes the exact same wmma_f32_16x16x16_f16_w32_gfx12 sequence on row 0 (0 ULP identical
 // to multi-row dense_q_wmma_rdna4_kernel) while eliminating all 4.6 KiB LDS traffic and barriers.
-template <int kind, bool LINKED, int WAVES>
+template <int kind, bool LINKED, int WAVES, bool SOA = false>
 __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_vec1_kernel(
     DenseWmmaList list,
     size_t cols,
@@ -4943,6 +5018,9 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_vec1_kernel(
     const size_t n_row = size_t(local_blk) * ROWS_PER_BLOCK + size_t(wave) * 16 + size_t(lane & 15);
     const size_t safe_row = (n_row < it.rows) ? n_row : (it.rows - 1);
     const uint8_t* w_row = it.data + safe_row * it.row_bytes;
+    const size_t raw_tile = size_t(local_blk) * WAVES + size_t(wave);
+    const size_t num_tiles = (it.rows + 15) / 16;
+    const size_t safe_tile = (raw_tile < num_tiles) ? raw_tile : (num_tiles - 1);
     constexpr int SPAN = Unit::span;
     constexpr int PER = SPAN / 32; // activation values each lane stages per unit: 8 (K-quants, IQ4_XS), 2 (F16, Q8_0)
     // Each wave stages its unit's activations in its own LDS slice with coalesced loads (all 32 lanes), double-buffered, so the
@@ -4969,7 +5047,11 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_vec1_kernel(
 
     const int total_units = int(cols / SPAN);
     Unit next_u, cur_u;
-    next_u.load(w_row, 0, half);
+    if constexpr (SOA && kind == 12) {
+        next_u.load_soa(it.data, safe_tile, 0, size_t(total_units), unsigned(lane));
+    } else {
+        next_u.load(w_row, 0, half);
+    }
     load_x(0);
     store_x(0);
     __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "wavefront");
@@ -4979,7 +5061,11 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_vec1_kernel(
         cur_u = next_u;
         const int buf = u & 1;
         if (u + 1 < total_units) {
-            next_u.load(w_row, size_t(u + 1), half);
+            if constexpr (SOA && kind == 12) {
+                next_u.load_soa(it.data, safe_tile, size_t(u + 1), size_t(total_units), unsigned(lane));
+            } else {
+                next_u.load(w_row, size_t(u + 1), half);
+            }
             load_x(size_t(u + 1));
         }
         const _Float16* xrow = &xs[wave][buf][half * (SPAN / 2)];
@@ -5015,6 +5101,7 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_vec1_kernel(
     (void)list; (void)cols; (void)input; (void)tail; (void)lora;
 #endif
 }
+#include "q4k_soa.hpp"
 #else
 // CUDA sm_80+ Tensor Core FP16 mma.sync.aligned.m16n8k16 dense quantized linear (1 <= M <= 16).
 // 128 threads = 4 warps -> 64 output rows/block, 4.6 KiB double-buffered FP16 shared memory.
@@ -5372,6 +5459,38 @@ bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in
     DenseWmmaList list = list_in;
     const LinkTail lt = tail ? *tail : LinkTail{};
 #if defined(__HIPCC__)
+    bool all_q4k_soa = (kind == 12);
+    if (kind == 12) {
+        bool can_all = true;
+        bool any_existing_soa = false;
+        for (int i = 0; i < list.count; ++i) {
+            const bool already = q4k_is_soa_exact(d, list.items[i].data, list.items[i].rows, cols);
+            any_existing_soa |= already;
+            can_all &= already || q4k_can_repack_soa(d, list.items[i].data, list.items[i].rows, cols);
+        }
+        if (can_all) {
+            for (int i = 0; i < list.count; ++i) {
+                all_q4k_soa &= q4k_maybe_repack_soa(d, list.items[i].data, list.items[i].rows, cols);
+            }
+        } else {
+            all_q4k_soa = false;
+            if (any_existing_soa && list.count > 1 && !tail) {
+                for (int i = 0; i < list.count; ++i) {
+                    DenseWmmaList single{};
+                    single.count = 1;
+                    single.items[0] = list.items[i];
+                    if (!launch_dense_q_wmma_group(d, kind, single, cols, input, input_stride, steps, nullptr, lora)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if (any_existing_soa) return false;
+        }
+        if (all_q4k_soa && steps == 1 && d.q4k_fast_vec1 && launch_q4k_soa_fp16_vec1(d, list, cols, input, tail, lora)) {
+            return true;
+        }
+    }
     size_t total_rows = 0;
     for (int i = 0; i < list.count; ++i) total_rows += list.items[i].rows;
     const int waves = (total_rows <= 1024) ? 1 : (total_rows >= 12288 ? 4 : 2);
@@ -5382,26 +5501,29 @@ bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in
         total_blocks += unsigned((list.items[i].rows + rpb - 1) / rpb);
         list.items[i].block_end = total_blocks;
     }
-    #define SD_DW_HIP_W(fmt, w, thr) \
+    #define SD_DW_HIP_W_SOA(fmt, w, thr, soa_flag) \
         if (steps <= 8) { \
-            if (tail) dense_q_wmma_rdna4_kernel<fmt, true, w, true><<<total_blocks, thr, 0, d.stream>>>(list, cols, input, input_stride, steps, lt, lora); \
-            else dense_q_wmma_rdna4_kernel<fmt, false, w, true><<<total_blocks, thr, 0, d.stream>>>(list, cols, input, input_stride, steps, lt, lora); \
+            if (tail) dense_q_wmma_rdna4_kernel<fmt, true, w, true, soa_flag><<<total_blocks, thr, 0, d.stream>>>(list, cols, input, input_stride, steps, lt, lora); \
+            else dense_q_wmma_rdna4_kernel<fmt, false, w, true, soa_flag><<<total_blocks, thr, 0, d.stream>>>(list, cols, input, input_stride, steps, lt, lora); \
         } else { \
-            if (tail) dense_q_wmma_rdna4_kernel<fmt, true, w, false><<<total_blocks, thr, 0, d.stream>>>(list, cols, input, input_stride, steps, lt, lora); \
-            else dense_q_wmma_rdna4_kernel<fmt, false, w, false><<<total_blocks, thr, 0, d.stream>>>(list, cols, input, input_stride, steps, lt, lora); \
+            if (tail) dense_q_wmma_rdna4_kernel<fmt, true, w, false, soa_flag><<<total_blocks, thr, 0, d.stream>>>(list, cols, input, input_stride, steps, lt, lora); \
+            else dense_q_wmma_rdna4_kernel<fmt, false, w, false, soa_flag><<<total_blocks, thr, 0, d.stream>>>(list, cols, input, input_stride, steps, lt, lora); \
+        }
+    #define SD_DW_HIP_W(fmt, w, thr) SD_DW_HIP_W_SOA(fmt, w, thr, false)
+    #define SD_DW_HIP_VEC1(fmt, soa_flag) \
+        if (waves == 1) { \
+            if (tail) dense_q_wmma_rdna4_vec1_kernel<fmt, true, 1, soa_flag><<<total_blocks, 32, 0, d.stream>>>(list, cols, input, lt, lora); \
+            else dense_q_wmma_rdna4_vec1_kernel<fmt, false, 1, soa_flag><<<total_blocks, 32, 0, d.stream>>>(list, cols, input, lt, lora); \
+        } else if (waves == 2) { \
+            if (tail) dense_q_wmma_rdna4_vec1_kernel<fmt, true, 2, soa_flag><<<total_blocks, 64, 0, d.stream>>>(list, cols, input, lt, lora); \
+            else dense_q_wmma_rdna4_vec1_kernel<fmt, false, 2, soa_flag><<<total_blocks, 64, 0, d.stream>>>(list, cols, input, lt, lora); \
+        } else { \
+            if (tail) dense_q_wmma_rdna4_vec1_kernel<fmt, true, 4, soa_flag><<<total_blocks, 128, 0, d.stream>>>(list, cols, input, lt, lora); \
+            else dense_q_wmma_rdna4_vec1_kernel<fmt, false, 4, soa_flag><<<total_blocks, 128, 0, d.stream>>>(list, cols, input, lt, lora); \
         }
     #define SD_DW_HIP(fmt) \
         if (steps == 1) { \
-            if (waves == 1) { \
-                if (tail) dense_q_wmma_rdna4_vec1_kernel<fmt, true, 1><<<total_blocks, 32, 0, d.stream>>>(list, cols, input, lt, lora); \
-                else dense_q_wmma_rdna4_vec1_kernel<fmt, false, 1><<<total_blocks, 32, 0, d.stream>>>(list, cols, input, lt, lora); \
-            } else if (waves == 2) { \
-                if (tail) dense_q_wmma_rdna4_vec1_kernel<fmt, true, 2><<<total_blocks, 64, 0, d.stream>>>(list, cols, input, lt, lora); \
-                else dense_q_wmma_rdna4_vec1_kernel<fmt, false, 2><<<total_blocks, 64, 0, d.stream>>>(list, cols, input, lt, lora); \
-            } else { \
-                if (tail) dense_q_wmma_rdna4_vec1_kernel<fmt, true, 4><<<total_blocks, 128, 0, d.stream>>>(list, cols, input, lt, lora); \
-                else dense_q_wmma_rdna4_vec1_kernel<fmt, false, 4><<<total_blocks, 128, 0, d.stream>>>(list, cols, input, lt, lora); \
-            } \
+            SD_DW_HIP_VEC1(fmt, false) \
         } else if (waves == 1) { \
             SD_DW_HIP_W(fmt, 1, 32) \
         } else if (waves == 2) { \
@@ -5409,7 +5531,12 @@ bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in
         } else { \
             SD_DW_HIP_W(fmt, 4, 128) \
         }
-    switch (kind) {
+    if (kind == 12 && all_q4k_soa) {
+        if (steps == 1) { SD_DW_HIP_VEC1(12, true) }
+        else if (waves == 1) { SD_DW_HIP_W_SOA(12, 1, 32, true) }
+        else if (waves == 2) { SD_DW_HIP_W_SOA(12, 2, 64, true) }
+        else { SD_DW_HIP_W_SOA(12, 4, 128, true) }
+    } else switch (kind) {
         case 1:  SD_DW_HIP(1)  break;
         case 8:  SD_DW_HIP(8)  break;
         case 12: SD_DW_HIP(12) break;
@@ -5419,7 +5546,9 @@ bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in
         default: return false;
     }
     #undef SD_DW_HIP
+    #undef SD_DW_HIP_VEC1
     #undef SD_DW_HIP_W
+    #undef SD_DW_HIP_W_SOA
 #else
     unsigned total_blocks = 0;
     for (int i = 0; i < list.count; ++i) {
@@ -5557,9 +5686,25 @@ int sd_op_muse_post_add_pre_norm(void* handle, const float* sub_out, const float
             op_span(d, pre_w, checked_floats({width}), "muse_post_add_pre_norm pre_w");
             op_span(d, out_normed, checked_floats({rows, width}), "muse_post_add_pre_norm out_normed");
         }
+        uint32_t* xh_out = nullptr;
+        float* xsum_out = nullptr;
+#if defined(__HIPCC__)
+        if (rows == 1 && pre_w && out_normed && d.rdna4 && d.q4k_fast_vec1 && d.q8_stage &&
+            d.q8_stage_bytes >= Q4K_STAGE_PARTS_OFF && (width & 31u) == 0 && width <= 8192) {
+            uint8_t* stage_bytes = reinterpret_cast<uint8_t*>(d.q8_stage);
+            xh_out = reinterpret_cast<uint32_t*>(stage_bytes);
+            xsum_out = reinterpret_cast<float*>(stage_bytes + Q4K_STAGE_XSUM_OFF);
+        }
+#endif
         muse_post_add_pre_norm_kernel<<<checked_dim(rows), 256, 0, d.stream>>>(
-            sub_out, post_w, post_eps, x, pre_w, pre_eps, out_normed, size_t(rows), size_t(width));
+            sub_out, post_w, post_eps, x, pre_w, pre_eps, out_normed, size_t(rows), size_t(width),
+            xh_out, xsum_out);
         check(hipGetLastError());
+        if (xh_out) {
+            d.q4k_prepacked_input = out_normed;
+            d.q4k_prepacked_cols = size_t(width);
+            d.q4k_prepacked_slot = 0;
+        }
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
@@ -6051,10 +6196,27 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
         }
         check(hipGetLastError());
         if (splits > 1) {
+            uint32_t* xh_out = nullptr;
+            float* xsum_out = nullptr;
+#if defined(__HIPCC__)
+            const size_t attn_cols = size_t(heads) * 128;
+            if (rows == 1 && d.rdna4 && d.q4k_fast_vec1 && d.q8_stage &&
+                d.q8_stage_bytes >= Q4K_STAGE_PARTS_OFF && attn_cols <= 32768) {
+                uint8_t* stage_bytes = reinterpret_cast<uint8_t*>(d.q8_stage);
+                xh_out = reinterpret_cast<uint32_t*>(stage_bytes);
+                xsum_out = reinterpret_cast<float*>(stage_bytes + Q4K_STAGE_XSUM_OFF);
+            }
+#endif
             const dim3 rgrid(checked_dim((heads + 3) / 4), checked_dim(rows));
             muse_gqa_reduce_kernel<<<rgrid, 128, 0, d.stream>>>(
-                partial_out, partial_ml, positions, rope_positions, size_t(window), gate, size_t(rows), size_t(heads), splits, out);
+                partial_out, partial_ml, positions, rope_positions, size_t(window), gate, size_t(rows), size_t(heads), splits, out,
+                xh_out, xsum_out);
             check(hipGetLastError());
+            if (xh_out) {
+                d.q4k_prepacked_input = out;
+                d.q4k_prepacked_cols = size_t(heads) * 128;
+                d.q4k_prepacked_slot = 0;
+            }
         }
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -6215,9 +6377,25 @@ int sd_op_muse_post_add_pre_norm_part(void* handle, int channel, const float* su
             op_span(d, pre_w, checked_floats({width}), "muse_post_add_pre_norm_part pre_w");
             op_span(d, out_normed, checked_floats({rows, width}), "muse_post_add_pre_norm_part out_normed");
         }
+        uint32_t* xh_out = nullptr;
+        float* xsum_out = nullptr;
+#if defined(__HIPCC__)
+        if (rows == 1 && pre_w && out_normed && d.rdna4 && d.q4k_fast_vec1 && d.q8_stage &&
+            d.q8_stage_bytes >= Q4K_STAGE_PARTS_OFF && (width & 31u) == 0 && width <= 8192) {
+            uint8_t* stage_bytes = reinterpret_cast<uint8_t*>(d.q8_stage);
+            xh_out = reinterpret_cast<uint32_t*>(stage_bytes);
+            xsum_out = reinterpret_cast<float*>(stage_bytes + Q4K_STAGE_XSUM_OFF);
+        }
+#endif
         muse_post_add_pre_norm_part_kernel<<<checked_dim(rows), 256, 0, d.stream>>>(
-            sub_part, link, post_w, post_eps, x, pre_w, pre_eps, out_normed, size_t(rows), size_t(width));
+            sub_part, link, post_w, post_eps, x, pre_w, pre_eps, out_normed, size_t(rows), size_t(width),
+            xh_out, xsum_out);
         check(hipGetLastError());
+        if (xh_out) {
+            d.q4k_prepacked_input = out_normed;
+            d.q4k_prepacked_cols = size_t(width);
+            d.q4k_prepacked_slot = 0;
+        }
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
@@ -7518,6 +7696,55 @@ int sd_op_muse_swiglu_q8_linear(void* handle, const float* gate, const float* up
             return 0;
         }
         return 1; // caller falls back to separate swiglu + linear
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_muse_fast_vec1(void* handle, int on) {
+    try {
+        auto& d = device(handle);
+        d.q4k_fast_vec1 = (on != 0);
+        d.q4k_prepacked_input = nullptr;
+        d.q4k_prepacked_cols = 0;
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_muse_fused_gate_up_swiglu(void* handle,
+                                    const void* gate_weights, int gate_kind,
+                                    const void* up_weights, int up_kind,
+                                    uint64_t rows, uint64_t cols,
+                                    const float* input, float* hidden_out,
+                                    const float* lora_a, uint64_t lora_rank, float* lora_t_out) {
+    try {
+        auto& d = device(handle);
+        if (!rows || !cols) return 0;
+#if defined(__HIPCC__)
+        if (gate_kind != 12 || up_kind != 12 || !d.rdna4 || (rows % 32) != 0 || (cols % 256) != 0 ||
+            (reinterpret_cast<uintptr_t>(input) % 16) != 0) {
+            return 1;
+        }
+        const size_t rb = matrix_row_bytes(12, cols);
+        op_span(d, gate_weights, checked_product({rows, uint64_t(rb)}), "muse_fused_gate_up_swiglu gate");
+        op_span(d, up_weights, checked_product({rows, uint64_t(rb)}), "muse_fused_gate_up_swiglu up");
+        op_span(d, input, checked_floats({cols}), "muse_fused_gate_up_swiglu input");
+        op_span(d, hidden_out, checked_floats({rows}), "muse_fused_gate_up_swiglu hidden_out");
+        if (lora_a && lora_rank > 0) {
+            if (!lora_t_out || lora_rank > 4096) throw std::runtime_error("invalid muse_fused_gate_up_swiglu lora");
+            op_span(d, lora_a, size_t(checked_product({lora_rank, rows})) * 4, "muse_fused_gate_up_swiglu lora_a");
+            op_span(d, lora_t_out, size_t(lora_rank) * 4, "muse_fused_gate_up_swiglu lora_t_out");
+        }
+        if (launch_q4k_soa_fused_gate_up_swiglu(
+                d, static_cast<const uint8_t*>(gate_weights), static_cast<const uint8_t*>(up_weights),
+                size_t(rows), size_t(cols), input, hidden_out,
+                (lora_a && lora_rank > 0) ? lora_a : nullptr, uint32_t(lora_rank),
+                (lora_a && lora_rank > 0) ? lora_t_out : nullptr)) {
+            return 0;
+        }
+#else
+        (void)d; (void)gate_weights; (void)gate_kind; (void)up_weights; (void)up_kind;
+        (void)input; (void)hidden_out; (void)lora_a; (void)lora_rank; (void)lora_t_out;
+#endif
+        return 1;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
 

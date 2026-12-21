@@ -1355,6 +1355,13 @@ int sd_op_muse_swiglu_q8_linear(void* handle, const float* gate, const float* up
                                 const void* weights, int kind, uint64_t rows, uint64_t cols,
                                 uint64_t steps, float* output, uint64_t output_stride,
                                 float* scratch, uint64_t scratch_bytes);
+int sd_muse_fast_vec1(void* handle, int on);
+int sd_op_muse_fused_gate_up_swiglu(void* handle,
+                                    const void* gate_weights, int gate_kind,
+                                    const void* up_weights, int up_kind,
+                                    uint64_t rows, uint64_t cols,
+                                    const float* input, float* hidden_out,
+                                    const float* lora_a, uint64_t lora_rank, float* lora_t_out);
 int sd_op_muse_sum_half_start(void* const* handles, const float* const* parts,
                               void* const* half_self, void* const* half_inbox,
                               uint64_t devices, uint64_t count);

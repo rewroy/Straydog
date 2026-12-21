@@ -8,6 +8,7 @@
 // they share; each header that two of them read has a *_common.hpp part with the types, the device functions and the declarations of the other
 // unit's functions. A kernel is defined in one unit alone, and the dispatch here launches the others' through the launch_* functions.
 #include "core.hpp"
+#include "q4k_soa_common.hpp"
 
 namespace sdgpu {
 template<int kind, typename Output>
@@ -146,6 +147,101 @@ void expand_with(const Matrix& item, float* output, hipStream_t stream, bool hal
     #undef SD_EXPAND
     check(hipGetLastError());
 }
+// Q4_K 16-row SoA -> row-major FP16/F32 expansion: 1 wave (32 lanes) per (unit, 16-row tile),
+// 100% coalesced weight reads, 0-ULP bit-exact with row-major weight<12>.
+template<typename Output>
+__global__ void __launch_bounds__(32) expand_q4k_soa_kernel(
+    const uint8_t* __restrict__ data,
+    size_t units,
+    size_t cols,
+    Output* __restrict__ output) {
+    const size_t u = size_t(blockIdx.x);
+    const size_t tile = size_t(blockIdx.y);
+    const unsigned lane = threadIdx.x;
+    const unsigned r = lane & 15u;
+    const unsigned half = lane >> 4;
+
+    const uint8_t* tb = data + (tile * units + u) * Q4K_SOA_UNIT_BYTES;
+    const uint4 head = *reinterpret_cast<const uint4*>(tb + size_t(r) * 16);
+    const float d = half_at(reinterpret_cast<const uint8_t*>(&head.x));
+    const float dmin = half_at(reinterpret_cast<const uint8_t*>(&head.x) + 2);
+    const uint32_t sc_pack = half ? ((head.w & 0x0f0f0f0fu) | ((head.y >> 2) & 0x30303030u))
+                                  : (head.y & 0x3f3f3f3fu);
+    const uint32_t mn_pack = half ? (((head.w >> 4) & 0x0f0f0f0fu) | ((head.z >> 2) & 0x30303030u))
+                                  : (head.z & 0x3f3f3f3fu);
+
+    const size_t row = tile * Q4K_SOA_TILE_ROWS + size_t(r);
+    Output* out_base = output + row * cols + u * 256 + size_t(half) * 128;
+
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const uint4 q0 = *reinterpret_cast<const uint4*>(tb + 256 + size_t(2 * p) * 512 + size_t(lane) * 16);
+        const uint4 q1 = *reinterpret_cast<const uint4*>(tb + 256 + size_t(2 * p + 1) * 512 + size_t(lane) * 16);
+        const float ds0 = d * float((sc_pack >> (16 * p)) & 255u);
+        const float dm0 = dmin * float((mn_pack >> (16 * p)) & 255u);
+        const float ds1 = d * float((sc_pack >> (16 * p + 8)) & 255u);
+        const float dm1 = dmin * float((mn_pack >> (16 * p + 8)) & 255u);
+        const uint32_t words[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+        Output* dst_lo = out_base + size_t(p) * 64;
+        Output* dst_hi = dst_lo + 32;
+        if constexpr (std::is_same_v<Output, __half>) {
+            uint32_t plo[16], phi[16];
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const uint32_t v = words[w];
+                const __half l0 = ds0 * float(v & 15u) - dm0;
+                const __half l1 = ds0 * float((v >> 8) & 15u) - dm0;
+                const __half l2 = ds0 * float((v >> 16) & 15u) - dm0;
+                const __half l3 = ds0 * float((v >> 24) & 15u) - dm0;
+                plo[2 * w] = uint32_t(__half_as_ushort(l0)) | (uint32_t(__half_as_ushort(l1)) << 16);
+                plo[2 * w + 1] = uint32_t(__half_as_ushort(l2)) | (uint32_t(__half_as_ushort(l3)) << 16);
+
+                const __half h0 = ds1 * float((v >> 4) & 15u) - dm1;
+                const __half h1 = ds1 * float((v >> 12) & 15u) - dm1;
+                const __half h2 = ds1 * float((v >> 20) & 15u) - dm1;
+                const __half h3 = ds1 * float((v >> 28) & 15u) - dm1;
+                phi[2 * w] = uint32_t(__half_as_ushort(h0)) | (uint32_t(__half_as_ushort(h1)) << 16);
+                phi[2 * w + 1] = uint32_t(__half_as_ushort(h2)) | (uint32_t(__half_as_ushort(h3)) << 16);
+            }
+            uint4* out_lo = reinterpret_cast<uint4*>(dst_lo);
+            uint4* out_hi = reinterpret_cast<uint4*>(dst_hi);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                out_lo[k] = make_uint4(plo[4 * k], plo[4 * k + 1], plo[4 * k + 2], plo[4 * k + 3]);
+                out_hi[k] = make_uint4(phi[4 * k], phi[4 * k + 1], phi[4 * k + 2], phi[4 * k + 3]);
+            }
+        } else {
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const uint32_t v = words[w];
+                dst_lo[4 * w]     = ds0 * float(v & 15u) - dm0;
+                dst_lo[4 * w + 1] = ds0 * float((v >> 8) & 15u) - dm0;
+                dst_lo[4 * w + 2] = ds0 * float((v >> 16) & 15u) - dm0;
+                dst_lo[4 * w + 3] = ds0 * float((v >> 24) & 15u) - dm0;
+
+                dst_hi[4 * w]     = ds1 * float((v >> 4) & 15u) - dm1;
+                dst_hi[4 * w + 1] = ds1 * float((v >> 12) & 15u) - dm1;
+                dst_hi[4 * w + 2] = ds1 * float((v >> 20) & 15u) - dm1;
+                dst_hi[4 * w + 3] = ds1 * float((v >> 28) & 15u) - dm1;
+            }
+        }
+    }
+}
+
+void launch_expand_q4k_soa(const Matrix& item, float* output, hipStream_t stream, bool half) {
+    const size_t units = item.cols / 256;
+    const size_t tiles = item.rows / Q4K_SOA_TILE_ROWS;
+    const dim3 grid{unsigned(units), unsigned(tiles)};
+    if (half) {
+        expand_q4k_soa_kernel<__half><<<grid, 32, 0, stream>>>(
+            item.data, units, item.cols, reinterpret_cast<__half*>(output));
+    } else {
+        expand_q4k_soa_kernel<float><<<grid, 32, 0, stream>>>(
+            item.data, units, item.cols, output);
+    }
+    check(hipGetLastError());
+}
+
 // Q8_0 and Q6_K expand a block a thread; other formats to FP16 eight values a thread and F32 a value a thread.
 void expand(const Matrix& item, float* output, hipStream_t stream, bool half) {
     expand_with(item, output, stream, half, true);

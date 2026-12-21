@@ -1,0 +1,640 @@
+#pragma once
+// 16-row SoA Q4_K repacking, zero-LDS FP16 fdot2 split-K GEMV (n == 1), and fused
+// FFN Gate+Up+SwiGLU (+ direct next-stage FP16 packing + optional deterministic LoRA A)
+// for RDNA4 (gfx1200 / gfx1201).
+// Included inside `namespace sdgpu { namespace {` in gpu/muse_glimmer.cu.
+
+#if defined(__HIPCC__)
+
+constexpr size_t Q4K_STAGE_SLOT_BYTES = 128u * 1024u; // 64 KiB xh + 4 KiB xsum (up to cols = 32,768)
+constexpr size_t Q4K_STAGE_XSUM_OFF   = 64u * 1024u;
+constexpr size_t Q4K_STAGE_PARTS_OFF  = 256u * 1024u; // 1,792 KiB left in 2 MiB d.q8_stage for split-K partials
+
+// Repack `batch_tiles` contiguous 16-row tiles of native row-major Q4_K into 16-row SoA Q4_K.
+// Grid: batch_tiles * units blocks of 32 threads (1 wave per tile-superblock).
+__global__ void __launch_bounds__(32) q4k_repack_soa_strip_kernel(
+    const uint8_t* __restrict__ src,
+    uint8_t* __restrict__ dst,
+    size_t units) {
+    const size_t blk = size_t(blockIdx.x);
+    const size_t t_local = blk / units;
+    const size_t u = blk % units;
+    const unsigned lane = threadIdx.x;
+    const unsigned r = lane & 15u;
+    const unsigned half = lane >> 4;
+    const size_t row_bytes = units * 144;
+
+    const uint8_t* src_sb = src + (t_local * Q4K_SOA_TILE_ROWS + size_t(r)) * row_bytes + u * 144;
+    uint8_t* dst_tb = dst + (t_local * units + u) * Q4K_SOA_UNIT_BYTES;
+
+    if (half == 0u) {
+        *reinterpret_cast<uint4*>(dst_tb + size_t(r) * 16) = *reinterpret_cast<const uint4*>(src_sb);
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        *reinterpret_cast<uint4*>(dst_tb + 256 + size_t(i) * 512 + size_t(lane) * 16) =
+            *reinterpret_cast<const uint4*>(src_sb + 16 + size_t(half) * 64 + size_t(i) * 16);
+    }
+}
+
+// Check whether a static VRAM-resident uploaded Q4_K weight matrix is already SoA or can be repacked.
+inline bool q4k_can_repack_soa(const Device& d, const uint8_t* ptr, size_t rows, size_t cols) {
+    if (!d.rdna4 || !ptr || !rows || (rows % Q4K_SOA_TILE_ROWS) != 0 || !cols || (cols % 256) != 0) {
+        return false;
+    }
+    if (q4k_is_soa_exact(d, ptr, rows, cols)) {
+        return true;
+    }
+    if (d.op_recording || !d.q8_stage || d.q8_stage_bytes < 256u * 1024u) {
+        return false;
+    }
+    const size_t units = cols / 256;
+    const size_t num_tiles = rows / Q4K_SOA_TILE_ROWS;
+    const size_t tile_bytes = units * Q4K_SOA_UNIT_BYTES;
+    const size_t total_bytes = num_tiles * tile_bytes;
+    if (tile_bytes > d.q8_stage_bytes) {
+        return false;
+    }
+    if (d.host_states.find(const_cast<uint8_t*>(ptr)) != d.host_states.end()) {
+        return false;
+    }
+    const auto alloc = d.allocations.find(const_cast<uint8_t*>(ptr));
+    if (alloc == d.allocations.end() || alloc->second < total_bytes) {
+        return false;
+    }
+    const auto up = d.uploaded.find(ptr);
+    return up != d.uploaded.end() && up->second >= total_bytes;
+}
+
+// In-place repack of a static VRAM-resident uploaded Q4_K weight matrix into 16-row SoA on RDNA4.
+// Never repacks during HIP graph capture, host-staged buffers, or sub-slices.
+inline bool q4k_maybe_repack_soa(Device& d, const uint8_t* ptr, size_t rows, size_t cols) {
+    if (!q4k_can_repack_soa(d, ptr, rows, cols)) {
+        return false;
+    }
+    if (q4k_is_soa_exact(d, ptr, rows, cols)) {
+        return true;
+    }
+    const size_t units = cols / 256;
+    const size_t num_tiles = rows / Q4K_SOA_TILE_ROWS;
+    const size_t tile_bytes = units * Q4K_SOA_UNIT_BYTES;
+    uint8_t* dst_mut = const_cast<uint8_t*>(ptr);
+    uint8_t* tmp = reinterpret_cast<uint8_t*>(d.q8_stage);
+    const size_t batch_tiles = std::min(num_tiles, d.q8_stage_bytes / tile_bytes);
+    for (size_t t0 = 0; t0 < num_tiles; t0 += batch_tiles) {
+        const size_t cnt = std::min(batch_tiles, num_tiles - t0);
+        const size_t off = t0 * tile_bytes;
+        q4k_repack_soa_strip_kernel<<<unsigned(cnt * units), 32, 0, d.stream>>>(
+            dst_mut + off, tmp, units);
+        check(hipGetLastError());
+        check(hipMemcpyAsync(dst_mut + off, tmp, cnt * tile_bytes, hipMemcpyDeviceToDevice, d.stream));
+    }
+    d.q4k_soa.emplace(ptr, Device::Q4kSoaMeta{rows, cols});
+    d.q4k_prepacked_input = nullptr;
+    d.q4k_prepacked_cols = 0;
+    return true;
+}
+
+// Pack F32 activation vector [cols] into FP16 halves [groups * 32] + exact FP16-rounded group sums [groups].
+// 1 wave (32 lanes) per group of 32 floats; 4 waves (128 threads) per block.
+__global__ void __launch_bounds__(128) q4k_pack_fp16_g32_kernel(
+    const float* __restrict__ input,
+    uint32_t* __restrict__ xh_out,
+    float* __restrict__ xsum_out,
+    size_t groups) {
+    SD_KERNEL_ACQUIRE;
+    const size_t g = size_t(blockIdx.x) * 4 + size_t(threadIdx.x >> 5);
+    if (g >= groups) return;
+    const unsigned lane = threadIdx.x & 31u;
+    const __half hv = __float2half(input[g * 32 + size_t(lane)]);
+    reinterpret_cast<__half*>(xh_out)[g * 32 + size_t(lane)] = hv;
+    float s = __half2float(hv);
+    #pragma unroll
+    for (unsigned off = 16; off > 0; off >>= 1) s += __shfl_xor(s, off, 32);
+    if (lane == 0u) xsum_out[g] = s;
+}
+
+struct Q4kSoaSb {
+    uint4 head;
+    uint4 q[4];
+};
+
+__device__ __forceinline__ void q4k_soa_load_sb(
+    Q4kSoaSb& sb, const uint8_t* data, size_t tile, size_t u, size_t units, unsigned lane) {
+    const uint8_t* tb = data + (tile * units + u) * Q4K_SOA_UNIT_BYTES;
+    sb.head = *reinterpret_cast<const uint4*>(tb + size_t(lane & 15u) * 16);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        sb.q[i] = *reinterpret_cast<const uint4*>(tb + 256 + size_t(i) * 512 + size_t(lane) * 16);
+    }
+}
+
+__device__ __forceinline__ float q4k_soa_accum_sb(
+    const Q4kSoaSb& sb,
+    const uint32_t* __restrict__ xh,
+    const float* __restrict__ xsum,
+    size_t u,
+    unsigned half,
+    float acc) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const float d = dw_half_f32(sb.head.x);
+    const float dmin = dw_half_f32(sb.head.x >> 16);
+    const uint32_t sc_pack = half ? ((sb.head.w & 0x0f0f0f0fu) | ((sb.head.y >> 2) & 0x30303030u))
+                                  : (sb.head.y & 0x3f3f3f3fu);
+    const uint32_t mn_pack = half ? (((sb.head.w >> 4) & 0x0f0f0f0fu) | ((sb.head.z >> 2) & 0x30303030u))
+                                  : (sb.head.z & 0x3f3f3f3fu);
+    constexpr uint32_t BIAS = 0xE400E400u; // {-1024.0h, -1024.0h}
+    const size_t g_base = u * 8 + size_t(half) * 4;
+
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const size_t g0 = g_base + size_t(2 * p);
+        const size_t g1 = g0 + 1;
+        const uint4* x0 = reinterpret_cast<const uint4*>(xh + g0 * 16);
+        const uint4* x1 = reinterpret_cast<const uint4*>(xh + g1 * 16);
+        const float ds0 = d * float((sc_pack >> (16 * p)) & 255u);
+        const float dm0 = dmin * float((mn_pack >> (16 * p)) & 255u);
+        const float ds1 = d * float((sc_pack >> (16 * p + 8)) & 255u);
+        const float dm1 = dmin * float((mn_pack >> (16 * p + 8)) & 255u);
+
+        const uint4 qa = sb.q[2 * p];
+        const uint4 qb = sb.q[2 * p + 1];
+        const uint32_t ws[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
+
+        float dot0 = 0.0f;
+        float dot1 = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint4 xv0 = x0[k];
+            const uint4 xv1 = x1[k];
+            const uint32_t w0 = ws[2 * k];
+            const uint32_t w1 = ws[2 * k + 1];
+
+            const uint32_t lo0 = w0 & 0x0f0f0f0fu;
+            const uint32_t hi0 = (w0 >> 4) & 0x0f0f0f0fu;
+            const uint32_t lo1 = w1 & 0x0f0f0f0fu;
+            const uint32_t hi1 = (w1 >> 4) & 0x0f0f0f0fu;
+
+            dot0 = __builtin_amdgcn_fdot2(__builtin_bit_cast(moe_half2, dw_hadd(dw_byte_pair(lo0, 0), BIAS)),
+                                          __builtin_bit_cast(moe_half2, xv0.x), dot0, false);
+            dot0 = __builtin_amdgcn_fdot2(__builtin_bit_cast(moe_half2, dw_hadd(dw_byte_pair(lo0, 1), BIAS)),
+                                          __builtin_bit_cast(moe_half2, xv0.y), dot0, false);
+            dot0 = __builtin_amdgcn_fdot2(__builtin_bit_cast(moe_half2, dw_hadd(dw_byte_pair(lo1, 0), BIAS)),
+                                          __builtin_bit_cast(moe_half2, xv0.z), dot0, false);
+            dot0 = __builtin_amdgcn_fdot2(__builtin_bit_cast(moe_half2, dw_hadd(dw_byte_pair(lo1, 1), BIAS)),
+                                          __builtin_bit_cast(moe_half2, xv0.w), dot0, false);
+
+            dot1 = __builtin_amdgcn_fdot2(__builtin_bit_cast(moe_half2, dw_hadd(dw_byte_pair(hi0, 0), BIAS)),
+                                          __builtin_bit_cast(moe_half2, xv1.x), dot1, false);
+            dot1 = __builtin_amdgcn_fdot2(__builtin_bit_cast(moe_half2, dw_hadd(dw_byte_pair(hi0, 1), BIAS)),
+                                          __builtin_bit_cast(moe_half2, xv1.y), dot1, false);
+            dot1 = __builtin_amdgcn_fdot2(__builtin_bit_cast(moe_half2, dw_hadd(dw_byte_pair(hi1, 0), BIAS)),
+                                          __builtin_bit_cast(moe_half2, xv1.z), dot1, false);
+            dot1 = __builtin_amdgcn_fdot2(__builtin_bit_cast(moe_half2, dw_hadd(dw_byte_pair(hi1, 1), BIAS)),
+                                          __builtin_bit_cast(moe_half2, xv1.w), dot1, false);
+        }
+        acc = fmaf(ds0, dot0, fmaf(-dm0, xsum[g0], acc));
+        acc = fmaf(ds1, dot1, fmaf(-dm1, xsum[g1], acc));
+    }
+    return acc;
+#else
+    (void)sb; (void)xh; (void)xsum; (void)u; (void)half;
+    return acc;
+#endif
+}
+
+// Single-token (steps == 1) zero-LDS 16-row SoA Q4_K FP16 fdot2 GEMV with deterministic split-K,
+// multi-matrix DenseWmmaList support, fused LoraEpilogue, and fused LinkTail (part_send).
+template <int SPLIT, bool LINKED>
+__global__ void __launch_bounds__(32) q4k_soa_fp16_vec1_kernel(
+    DenseWmmaList list,
+    size_t units,
+    const uint32_t* __restrict__ xh,
+    const float* __restrict__ xsum,
+    float* __restrict__ part_buf,
+    uint32_t* __restrict__ tile_done,
+    LinkTail tail,
+    LoraEpilogue lora) {
+    SD_KERNEL_ACQUIRE;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const unsigned blk_tile = blockIdx.x;
+    const unsigned split = blockIdx.y;
+    int mi = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (i < list.count && blk_tile >= list.items[i].block_start && blk_tile < list.items[i].block_end) {
+            mi = i;
+        }
+    }
+    const DenseWmmaItem it = list.items[mi];
+    const size_t local_tile = size_t(blk_tile - it.block_start);
+    const unsigned lane = threadIdx.x;
+    const unsigned r = lane & 15u;
+    const unsigned half = lane >> 4;
+    const size_t row = local_tile * Q4K_SOA_TILE_ROWS + size_t(r);
+
+    const size_t u_start = (units * size_t(split)) / size_t(SPLIT);
+    const size_t u_end = (units * size_t(split + 1u)) / size_t(SPLIT);
+
+    Q4kSoaSb next_sb, cur_sb;
+    q4k_soa_load_sb(next_sb, it.data, local_tile, u_start, units, lane);
+    float acc = 0.0f;
+    for (size_t u = u_start; u < u_end; ++u) {
+        cur_sb = next_sb;
+        if (u + 1 < u_end) {
+            q4k_soa_load_sb(next_sb, it.data, local_tile, u + 1, units, lane);
+        }
+        acc = q4k_soa_accum_sb(cur_sb, xh, xsum, u, half, acc);
+    }
+
+    float val = acc + __shfl_xor(acc, 16, 32);
+    bool emit = true;
+    if constexpr (SPLIT > 1) {
+        if (half == 0u) {
+            part_buf[(size_t(blk_tile) * size_t(SPLIT) + size_t(split)) * 16 + size_t(r)] = val;
+        }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        uint32_t prev = 0u;
+        if (lane == 0u) {
+            prev = __hip_atomic_fetch_add(tile_done + blk_tile, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        prev = __shfl(prev, 0, 32);
+        emit = (prev == uint32_t(SPLIT - 1));
+        if (emit) {
+            if (lane == 0u) {
+                tile_done[blk_tile] = 0u;
+            }
+            if (half == 0u) {
+                float sum = 0.0f;
+                const float* pbase = part_buf + size_t(blk_tile) * size_t(SPLIT) * 16 + size_t(r);
+                #pragma unroll
+                for (int s = 0; s < SPLIT; ++s) {
+                    sum += pbase[size_t(s) * 16];
+                }
+                val = sum;
+            }
+        }
+    }
+
+    if (!emit) return;
+
+    float* peer_slot = LINKED ? link_tail_slot(tail) : nullptr;
+    if (half == 0u && row < it.rows) {
+        if (lora.b) {
+            if (lora.rank == 1u) {
+                val = fmaf(lora.b[row], lora.t[0], val);
+            } else {
+                for (uint32_t k = 0; k < lora.rank; ++k) {
+                    val = fmaf(lora.b[size_t(k) * lora.width + row], lora.t[k], val);
+                }
+            }
+        }
+        it.output[row] = val;
+    }
+    if constexpr (LINKED) {
+        // Pack adjacent even/odd rows (row is 16-row aligned) into 8-byte PCIe writes (2x fewer TLPs).
+        const float odd_val = __shfl_xor(val, 1, 32);
+        if (half == 0u && (r & 1u) == 0u && row + 1 < it.rows) {
+            const uint64_t packed = uint64_t(__float_as_uint(val)) | (uint64_t(__float_as_uint(odd_val)) << 32);
+            link_send64(peer_slot + row, packed);
+        }
+        // Only the `gridDim.x` emitting blocks touch peer_slot, cutting tail.state[3] atomic traffic by SPLITx!
+        link_tail_blocks(tail, gridDim.x);
+    }
+#else
+    (void)list; (void)units; (void)xh; (void)xsum; (void)part_buf; (void)tile_done; (void)tail; (void)lora;
+#endif
+}
+
+inline bool launch_q4k_soa_fp16_vec1(
+    Device& d,
+    const DenseWmmaList& list_in,
+    size_t cols,
+    const float* input,
+    const LinkTail* tail,
+    LoraEpilogue lora) {
+    if (!d.rdna4 || !d.q8_stage || d.q8_stage_bytes < Q4K_STAGE_PARTS_OFF || !cols || (cols % 256) != 0 || cols > 32768) {
+        return false;
+    }
+    const size_t units = cols / 256;
+    const size_t groups = cols / 32;
+    DenseWmmaList list = list_in;
+    unsigned total_tiles = 0;
+    for (int i = 0; i < list.count; ++i) {
+        if (!list.items[i].rows || (list.items[i].rows % Q4K_SOA_TILE_ROWS) != 0) return false;
+        list.items[i].block_start = total_tiles;
+        total_tiles += unsigned(list.items[i].rows / Q4K_SOA_TILE_ROWS);
+        list.items[i].block_end = total_tiles;
+    }
+    if (!total_tiles) return false;
+
+    int slot = 0;
+    uint8_t* stage_bytes = reinterpret_cast<uint8_t*>(d.q8_stage);
+    if (d.q4k_prepacked_input == input && d.q4k_prepacked_cols == cols) {
+        slot = d.q4k_prepacked_slot;
+        d.q4k_prepacked_input = nullptr;
+        d.q4k_prepacked_cols = 0;
+    } else {
+        slot = 0;
+        d.q4k_prepacked_input = nullptr;
+        d.q4k_prepacked_cols = 0;
+        uint32_t* xh = reinterpret_cast<uint32_t*>(stage_bytes);
+        float* xsum = reinterpret_cast<float*>(stage_bytes + Q4K_STAGE_XSUM_OFF);
+        q4k_pack_fp16_g32_kernel<<<unsigned((groups + 3) / 4), 128, 0, d.stream>>>(input, xh, xsum, groups);
+        check(hipGetLastError());
+    }
+    const uint32_t* xh = reinterpret_cast<const uint32_t*>(stage_bytes + size_t(slot) * Q4K_STAGE_SLOT_BYTES);
+    const float* xsum = reinterpret_cast<const float*>(stage_bytes + size_t(slot) * Q4K_STAGE_SLOT_BYTES + Q4K_STAGE_XSUM_OFF);
+    float* part_buf = reinterpret_cast<float*>(stage_bytes + Q4K_STAGE_PARTS_OFF);
+    const size_t part_cap_floats = (d.q8_stage_bytes - Q4K_STAGE_PARTS_OFF) / sizeof(float);
+
+    int split = 1;
+    if (d.q4k_tile_done && size_t(total_tiles) <= d.q4k_tile_done_count) {
+        if (total_tiles <= 384 && units >= 24 && size_t(total_tiles) * 4 * 16 <= part_cap_floats) {
+            split = 4;
+        } else if (total_tiles <= 1024 && units >= 8 && size_t(total_tiles) * 2 * 16 <= part_cap_floats) {
+            split = 2;
+        }
+    }
+
+    const LinkTail lt = tail ? *tail : LinkTail{};
+    const dim3 grid{total_tiles, unsigned(split)};
+    if (split == 4) {
+        if (tail) q4k_soa_fp16_vec1_kernel<4, true><<<grid, 32, 0, d.stream>>>(list, units, xh, xsum, part_buf, d.q4k_tile_done, lt, lora);
+        else      q4k_soa_fp16_vec1_kernel<4, false><<<grid, 32, 0, d.stream>>>(list, units, xh, xsum, part_buf, d.q4k_tile_done, lt, lora);
+    } else if (split == 2) {
+        if (tail) q4k_soa_fp16_vec1_kernel<2, true><<<grid, 32, 0, d.stream>>>(list, units, xh, xsum, part_buf, d.q4k_tile_done, lt, lora);
+        else      q4k_soa_fp16_vec1_kernel<2, false><<<grid, 32, 0, d.stream>>>(list, units, xh, xsum, part_buf, d.q4k_tile_done, lt, lora);
+    } else {
+        if (tail) q4k_soa_fp16_vec1_kernel<1, true><<<grid, 32, 0, d.stream>>>(list, units, xh, xsum, part_buf, d.q4k_tile_done, lt, lora);
+        else      q4k_soa_fp16_vec1_kernel<1, false><<<grid, 32, 0, d.stream>>>(list, units, xh, xsum, part_buf, d.q4k_tile_done, lt, lora);
+    }
+    check(hipGetLastError());
+    return true;
+}
+
+// Fused FFN Gate + Up + SwiGLU for single-token decode (steps == 1) on 16-row SoA Q4_K.
+// 2 waves (64 threads) per block = 32 contiguous output rows = 1 exact Fp16Group32 for ffn_down!
+// Reads xh_in/xsum_in once for both gate and up, writes hidden_out + pre-packed xh_next/xsum_next,
+// and optionally emits deterministic per-block LoRA A partials into tile_lora.
+template <int SPLIT, bool HAS_LORA>
+__global__ void __launch_bounds__(64) q4k_soa_fused_gate_up_swiglu_vec1_kernel(
+    const uint8_t* __restrict__ gate_ptr,
+    const uint8_t* __restrict__ up_ptr,
+    size_t rows,
+    size_t units,
+    const uint32_t* __restrict__ xh_in,
+    const float* __restrict__ xsum_in,
+    float* __restrict__ hidden_out,
+    uint32_t* __restrict__ xh_next,
+    float* __restrict__ xsum_next,
+    float* __restrict__ part_buf,
+    uint32_t* __restrict__ tile_done,
+    const float* __restrict__ lora_a,
+    uint32_t lora_rank,
+    float* __restrict__ tile_lora) {
+    SD_KERNEL_ACQUIRE;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const unsigned g_blk = blockIdx.x;
+    const unsigned split = blockIdx.y;
+    const unsigned tid = threadIdx.x;
+    const unsigned wave = tid >> 5;
+    const unsigned lane = tid & 31u;
+    const unsigned r = lane & 15u;
+    const unsigned half = lane >> 4;
+
+    const size_t tile = size_t(g_blk) * 2 + size_t(wave);
+    const size_t row = tile * Q4K_SOA_TILE_ROWS + size_t(r);
+    const size_t u_start = (units * size_t(split)) / size_t(SPLIT);
+    const size_t u_end = (units * size_t(split + 1u)) / size_t(SPLIT);
+
+    // Single live Q4kSoaSb + sched_barrier between gate and up prevents LLVM from overlapping
+    // their live ranges (keeps VGPR <= 96 and PRIV == 0 -> full CU wave occupancy).
+    Q4kSoaSb sb;
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    for (size_t u = u_start; u < u_end; ++u) {
+        q4k_soa_load_sb(sb, gate_ptr, tile, u, units, lane);
+        acc_g = q4k_soa_accum_sb(sb, xh_in, xsum_in, u, half, acc_g);
+        __builtin_amdgcn_sched_barrier(0);
+        q4k_soa_load_sb(sb, up_ptr, tile, u, units, lane);
+        acc_u = q4k_soa_accum_sb(sb, xh_in, xsum_in, u, half, acc_u);
+        __builtin_amdgcn_sched_barrier(0);
+    }
+
+    float gv = acc_g + __shfl_xor(acc_g, 16, 32);
+    float uv = acc_u + __shfl_xor(acc_u, 16, 32);
+
+    if constexpr (SPLIT > 1) {
+        if (half == 0u) {
+            float* pdst = part_buf + (tile * size_t(SPLIT) + size_t(split)) * 32;
+            pdst[r] = gv;
+            pdst[16 + r] = uv;
+        }
+        __syncthreads();
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        __shared__ uint32_t s_prev;
+        if (tid == 0u) {
+            s_prev = __hip_atomic_fetch_add(tile_done + g_blk, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        __syncthreads();
+        if (s_prev != uint32_t(SPLIT - 1)) return;
+        if (tid == 0u) {
+            tile_done[g_blk] = 0u;
+        }
+        if (half == 0u) {
+            float sg = 0.0f;
+            float su = 0.0f;
+            const float* pbase = part_buf + tile * size_t(SPLIT) * 32;
+            #pragma unroll
+            for (int s = 0; s < SPLIT; ++s) {
+                sg += pbase[size_t(s) * 32 + r];
+                su += pbase[size_t(s) * 32 + 16 + r];
+            }
+            gv = sg;
+            uv = su;
+        }
+    }
+
+    float h = 0.0f;
+    float hf = 0.0f;
+    if (half == 0u) {
+        h = (gv / (1.0f + expf(-gv))) * uv;
+        hidden_out[row] = h;
+        const __half hh = __float2half(h);
+        reinterpret_cast<__half*>(xh_next)[row] = hh;
+        hf = __half2float(hh);
+    }
+    #pragma unroll
+    for (unsigned off = 8; off > 0; off >>= 1) hf += __shfl_xor(hf, off, 32);
+    __shared__ float s_sum[2];
+    if (lane == 0u) s_sum[wave] = hf;
+    __syncthreads();
+    if (tid == 0u) {
+        xsum_next[g_blk] = s_sum[0] + s_sum[1];
+    }
+
+    if constexpr (HAS_LORA) {
+        const size_t num_g_blks = rows / 32;
+        __shared__ float s_lora[2];
+        for (uint32_t k = 0; k < lora_rank; ++k) {
+            float lp = (half == 0u) ? (h * lora_a[size_t(k) * rows + row]) : 0.0f;
+            #pragma unroll
+            for (unsigned off = 8; off > 0; off >>= 1) lp += __shfl_xor(lp, off, 32);
+            if (lane == 0u) s_lora[wave] = lp;
+            __syncthreads();
+            if (tid == 0u) {
+                tile_lora[size_t(k) * num_g_blks + size_t(g_blk)] = s_lora[0] + s_lora[1];
+            }
+            __syncthreads();
+        }
+    }
+#else
+    (void)gate_ptr; (void)up_ptr; (void)rows; (void)units; (void)xh_in; (void)xsum_in;
+    (void)hidden_out; (void)xh_next; (void)xsum_next; (void)part_buf; (void)tile_done;
+    (void)lora_a; (void)lora_rank; (void)tile_lora;
+#endif
+}
+
+// Deterministic reduction of tile_lora[rank, num_g_blks] -> lora_t_out[rank].
+__global__ void __launch_bounds__(256) q4k_soa_lora_reduce_kernel(
+    const float* __restrict__ tile_lora,
+    size_t num_g_blks,
+    float* __restrict__ lora_t_out) {
+    SD_KERNEL_ACQUIRE;
+    const uint32_t k = blockIdx.x;
+    const unsigned tid = threadIdx.x;
+    const unsigned warp = tid >> 5;
+    const unsigned lane = tid & 31u;
+    const float* src = tile_lora + size_t(k) * num_g_blks;
+    float sum = 0.0f;
+    for (size_t i = tid; i < num_g_blks; i += 256) {
+        sum += src[i];
+    }
+    #pragma unroll
+    for (unsigned off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 32);
+    __shared__ float ws[8];
+    if (lane == 0u) ws[warp] = sum;
+    __syncthreads();
+    if (warp == 0u) {
+        float total = (lane < 8u) ? ws[lane] : 0.0f;
+        #pragma unroll
+        for (unsigned off = 4; off > 0; off >>= 1) total += __shfl_xor(total, off, 32);
+        if (lane == 0u) lora_t_out[k] = total;
+    }
+}
+
+inline bool launch_q4k_soa_fused_gate_up_swiglu(
+    Device& d,
+    const uint8_t* gate_ptr,
+    const uint8_t* up_ptr,
+    size_t rows,
+    size_t cols,
+    const float* input,
+    float* hidden_out,
+    const float* lora_a,
+    uint32_t lora_rank,
+    float* lora_t_out) {
+    if (!d.rdna4 || !d.q8_stage || d.q8_stage_bytes < Q4K_STAGE_PARTS_OFF ||
+        !rows || (rows % 32) != 0 || rows > 32768 || !cols || (cols % 256) != 0 || cols > 32768) {
+        return false;
+    }
+    if (!q4k_can_repack_soa(d, gate_ptr, rows, cols) ||
+        !q4k_can_repack_soa(d, up_ptr, rows, cols)) {
+        return false;
+    }
+    if (!q4k_maybe_repack_soa(d, gate_ptr, rows, cols) ||
+        !q4k_maybe_repack_soa(d, up_ptr, rows, cols)) {
+        return false;
+    }
+    const size_t units = cols / 256;
+    const size_t groups_in = cols / 32;
+    const size_t num_g_blks = rows / 32;
+    const bool has_lora = (lora_a != nullptr && lora_rank > 0u && lora_t_out != nullptr);
+    if (has_lora && lora_rank > 64u) {
+        return false;
+    }
+
+    int in_slot = 0;
+    const bool already_packed = (d.q4k_prepacked_input == input && d.q4k_prepacked_cols == cols);
+    if (already_packed) {
+        in_slot = d.q4k_prepacked_slot;
+    }
+    const int out_slot = in_slot ^ 1;
+    uint8_t* stage_bytes = reinterpret_cast<uint8_t*>(d.q8_stage);
+    uint32_t* xh_in = reinterpret_cast<uint32_t*>(stage_bytes + size_t(in_slot) * Q4K_STAGE_SLOT_BYTES);
+    float* xsum_in = reinterpret_cast<float*>(stage_bytes + size_t(in_slot) * Q4K_STAGE_SLOT_BYTES + Q4K_STAGE_XSUM_OFF);
+    uint32_t* xh_next = reinterpret_cast<uint32_t*>(stage_bytes + size_t(out_slot) * Q4K_STAGE_SLOT_BYTES);
+    float* xsum_next = reinterpret_cast<float*>(stage_bytes + size_t(out_slot) * Q4K_STAGE_SLOT_BYTES + Q4K_STAGE_XSUM_OFF);
+    float* part_buf = reinterpret_cast<float*>(stage_bytes + Q4K_STAGE_PARTS_OFF);
+    const size_t part_cap_floats = (d.q8_stage_bytes - Q4K_STAGE_PARTS_OFF) / sizeof(float);
+    const size_t lora_floats = has_lora ? (size_t(lora_rank) * num_g_blks) : 0;
+
+    int split = 1;
+    if (d.q4k_tile_done && num_g_blks <= d.q4k_tile_done_count) {
+        const size_t f4 = rows * 2 * 4;
+        const size_t f2 = rows * 2 * 2;
+        if (num_g_blks <= 384 && units >= 24 && f4 + lora_floats <= part_cap_floats) {
+            split = 4;
+        } else if (num_g_blks <= 1024 && units >= 8 && f2 + lora_floats <= part_cap_floats) {
+            split = 2;
+        }
+    }
+    const size_t part_floats = (split > 1) ? (rows * 2 * size_t(split)) : 0;
+    if (part_floats + lora_floats > part_cap_floats) {
+        return false;
+    }
+    float* tile_lora = has_lora ? (part_buf + part_floats) : nullptr;
+
+    if (!already_packed) {
+        q4k_pack_fp16_g32_kernel<<<unsigned((groups_in + 3) / 4), 128, 0, d.stream>>>(
+            input, xh_in, xsum_in, groups_in);
+        check(hipGetLastError());
+    }
+
+    const dim3 grid{unsigned(num_g_blks), unsigned(split)};
+    if (has_lora) {
+        if (split == 4) {
+            q4k_soa_fused_gate_up_swiglu_vec1_kernel<4, true><<<grid, 64, 0, d.stream>>>(
+                gate_ptr, up_ptr, rows, units, xh_in, xsum_in, hidden_out, xh_next, xsum_next,
+                part_buf, d.q4k_tile_done, lora_a, lora_rank, tile_lora);
+        } else if (split == 2) {
+            q4k_soa_fused_gate_up_swiglu_vec1_kernel<2, true><<<grid, 64, 0, d.stream>>>(
+                gate_ptr, up_ptr, rows, units, xh_in, xsum_in, hidden_out, xh_next, xsum_next,
+                part_buf, d.q4k_tile_done, lora_a, lora_rank, tile_lora);
+        } else {
+            q4k_soa_fused_gate_up_swiglu_vec1_kernel<1, true><<<grid, 64, 0, d.stream>>>(
+                gate_ptr, up_ptr, rows, units, xh_in, xsum_in, hidden_out, xh_next, xsum_next,
+                part_buf, d.q4k_tile_done, lora_a, lora_rank, tile_lora);
+        }
+        check(hipGetLastError());
+        q4k_soa_lora_reduce_kernel<<<lora_rank, 256, 0, d.stream>>>(tile_lora, num_g_blks, lora_t_out);
+        check(hipGetLastError());
+    } else {
+        if (split == 4) {
+            q4k_soa_fused_gate_up_swiglu_vec1_kernel<4, false><<<grid, 64, 0, d.stream>>>(
+                gate_ptr, up_ptr, rows, units, xh_in, xsum_in, hidden_out, xh_next, xsum_next,
+                part_buf, d.q4k_tile_done, nullptr, 0u, nullptr);
+        } else if (split == 2) {
+            q4k_soa_fused_gate_up_swiglu_vec1_kernel<2, false><<<grid, 64, 0, d.stream>>>(
+                gate_ptr, up_ptr, rows, units, xh_in, xsum_in, hidden_out, xh_next, xsum_next,
+                part_buf, d.q4k_tile_done, nullptr, 0u, nullptr);
+        } else {
+            q4k_soa_fused_gate_up_swiglu_vec1_kernel<1, false><<<grid, 64, 0, d.stream>>>(
+                gate_ptr, up_ptr, rows, units, xh_in, xsum_in, hidden_out, xh_next, xsum_next,
+                part_buf, d.q4k_tile_done, nullptr, 0u, nullptr);
+        }
+        check(hipGetLastError());
+    }
+    // Publish out_slot pre-packed FP16 activations for the immediately following ffn_down projection.
+    d.q4k_prepacked_input = hidden_out;
+    d.q4k_prepacked_cols = rows;
+    d.q4k_prepacked_slot = out_slot;
+    return true;
+}
+
+#else
+
+inline bool q4k_maybe_repack_soa(Device&, const uint8_t*, size_t, size_t) { return false; }
+
+#endif

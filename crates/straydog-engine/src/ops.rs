@@ -3056,6 +3056,56 @@ impl Backend {
         }
     }
 
+    /// Enable or disable single-row Q4_K SoA FP16 fdot2 split-K decode on RDNA4 (used when no
+    /// speculative drafter is attached; disabled when DFlash2 requires 0-ULP parity with multi-row WMMA).
+    pub fn muse_fast_vec1(&mut self, on: bool) -> Result<()> {
+        check(unsafe { ffi::sd_muse_fast_vec1(self.handle(), i32::from(on)) })
+    }
+
+    /// Fused FFN Gate + Up + SwiGLU for single-row decode (`steps == 1`) on RDNA4 16-row SoA Q4_K,
+    /// with optional deterministic LoRA A projection. Returns `Ok(true)` if handled, `Ok(false)` to fall back.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_fused_gate_up_swiglu(
+        &mut self,
+        gate_weights: &Buffer,
+        gate_kind: u32,
+        up_weights: &Buffer,
+        up_kind: u32,
+        rows: u64,
+        cols: u64,
+        input: P,
+        hidden_out: M,
+        lora: Option<(P, u64, M)>,
+    ) -> Result<bool> {
+        let (lora_a, lora_rank, lora_t) = match lora {
+            Some((a, rank, t)) => (a.cast(), rank, t.cast()),
+            None => (std::ptr::null(), 0u64, std::ptr::null_mut()),
+        };
+        let rc = unsafe {
+            ffi::sd_op_muse_fused_gate_up_swiglu(
+                self.handle(),
+                gate_weights.pointer.cast(),
+                gate_kind as c_int,
+                up_weights.pointer.cast(),
+                up_kind as c_int,
+                rows,
+                cols,
+                input.cast(),
+                hidden_out.cast(),
+                lora_a,
+                lora_rank,
+                lora_t,
+            )
+        };
+        if rc == 0 {
+            Ok(true)
+        } else if rc == 1 {
+            Ok(false)
+        } else {
+            check(rc).map(|()| false)
+        }
+    }
+
     /// Batch stream-ordered KV snapshot/restore transfer for Muse-Glimmer with optional single-sync
     /// barrier (eliminates 208 per-layer synchronous transfers on checkpoint save/restore).
     ///

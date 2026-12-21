@@ -518,6 +518,12 @@ void* sd_create(int ordinal, uint64_t budget) {
             value->q8_stage = static_cast<uint32_t*>(allocate(*value, q8_stage_cap));
             value->q8_stage_bytes = q8_stage_cap;
         }
+        constexpr size_t q4k_tile_done_cap = 8192; // 32 KiB: self-resetting split-K completion counters (up to 131,072 rows)
+        if (budget_available(*value) >= q4k_tile_done_cap * sizeof(uint32_t) + allocation_tail) {
+            value->q4k_tile_done = static_cast<uint32_t*>(allocate(*value, q4k_tile_done_cap * sizeof(uint32_t)));
+            check(hipMemsetAsync(value->q4k_tile_done, 0, q4k_tile_done_cap * sizeof(uint32_t), value->stream));
+            value->q4k_tile_done_count = q4k_tile_done_cap;
+        }
         return value.release();
     } catch (const std::exception& e) { last_error = e.what(); return nullptr; }
 }
@@ -788,6 +794,11 @@ int sd_release(void* handle, void* pointer) {
             retained_tracked_free(value,pointer,found->second+allocation_tail);
         }
         value.expert_layouts.erase(static_cast<const uint8_t*>(pointer));
+        value.q4k_soa.erase(static_cast<const uint8_t*>(pointer));
+        if (value.q4k_prepacked_input == static_cast<const float*>(pointer)) {
+            value.q4k_prepacked_input = nullptr;
+            value.q4k_prepacked_cols = 0;
+        }
         value.allocations.erase(found);
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }

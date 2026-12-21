@@ -889,6 +889,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             // so both base decode and speculative verification stay on fast INT8 dot-product kernels
             // with bitwise-identical logits between n=1 and n=2..=6.
             gpu.wide_q8_wmma_decode()?;
+            gpu.muse_fast_vec1(true)?;
             gpu.configure_gemm(2, settings.half_gemm)?;
             if settings.expansion_bytes > 0 {
                 gpu.keep_expansions(settings.expansion_bytes)?;
@@ -1324,6 +1325,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let bs = drafter.hp.block_size;
         let emit = drafter.emit_drafts;
         self.draft_accepted = vec![0; emit + 1];
+        for shard in &mut self.shards {
+            shard.gpu.muse_fast_vec1(false)?;
+        }
         self.dflash = Some(drafter);
         Ok((bs, emit))
     }
@@ -2626,6 +2630,89 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
                 match &shard.layers[l].ffn {
                     LayerFfn::Resident { gate, up, down } => {
+                        let lora_ffn = shard.layers[l].lora_ffn_down.as_ref();
+                        let fused_gate_up_done = if n == 1 && hip_wmma && self.dflash.is_none() && gate.kind == 12 && up.kind == 12 {
+                            let lora_arg = match lora_ffn {
+                                Some(site) => {
+                                    let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                                    Some((site.a.base() as P, site.rank, lora_t.base()))
+                                }
+                                None => None,
+                            };
+                            shard.gpu.muse_fused_gate_up_swiglu(
+                                &gate.buffer,
+                                gate.kind,
+                                &up.buffer,
+                                up.kind,
+                                gate.rows,
+                                gate.cols,
+                                shard.work.normed.base() as P,
+                                shard.work.ffn_hidden.base(),
+                                lora_arg,
+                            )?
+                        } else {
+                            false
+                        };
+                        if fused_gate_up_done {
+                            if let Some(site) = lora_ffn {
+                                let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                                if use_part {
+                                    shard.gpu.muse_wmma_linear_send_lora(
+                                        0,
+                                        &down.buffer,
+                                        down.kind,
+                                        down.rows,
+                                        down.cols,
+                                        shard.work.ffn_hidden.base(),
+                                        1,
+                                        shard.work.sub_part.base(),
+                                        site.b.base() as P,
+                                        lora_t.base() as P,
+                                        site.rank,
+                                        &shard.work.scratch,
+                                    )?;
+                                } else {
+                                    shard.gpu.muse_wmma_linear_lora(
+                                        &down.buffer,
+                                        down.kind,
+                                        down.rows,
+                                        down.cols,
+                                        shard.work.ffn_hidden.base(),
+                                        1,
+                                        dst,
+                                        site.b.base() as P,
+                                        lora_t.base() as P,
+                                        site.rank,
+                                        &shard.work.scratch,
+                                    )?;
+                                }
+                            } else if use_part {
+                                shard.gpu.muse_wmma_linear_send(
+                                    0,
+                                    &down.buffer,
+                                    down.kind,
+                                    down.rows,
+                                    down.cols,
+                                    shard.work.ffn_hidden.base(),
+                                    1,
+                                    shard.work.sub_part.base(),
+                                )?;
+                            } else if multi && linked && self.hp.width <= 8192 {
+                                shard.gpu.linear_link_sum_set(
+                                    &down.buffer,
+                                    down.kind,
+                                    down.rows,
+                                    down.cols,
+                                    shard.work.ffn_hidden.base(),
+                                    shard.work.sub_part.base(),
+                                    shard.work.sub_out.base(),
+                                )?;
+                            } else {
+                                let item = [as_linear(down, shard.work.ffn_hidden.base(), dst)];
+                                shard.gpu.muse_wmma_linears(&item, 1, down.cols, w, &shard.work.scratch)?;
+                            }
+                            continue;
+                        }
                         let items = [
                             as_linear(gate, shard.work.normed.base(), shard.work.ffn_gate.base()),
                             as_linear(up, shard.work.normed.base(), shard.work.ffn_up.base()),

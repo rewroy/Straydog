@@ -981,6 +981,15 @@ struct Device {
     // Pre-quantized Q8 GEMV input staging in L2-resident device memory (zero LDS overhead for wide V / large cols).
     uint32_t* q8_stage = nullptr;
     size_t q8_stage_bytes = 0;
+    // 16-row SoA Q4_K weight registry (in-place repacked static uploads on RDNA4) and self-resetting split-K tile counters.
+    struct Q4kSoaMeta { size_t rows = 0; size_t cols = 0; };
+    std::unordered_map<const uint8_t*, Q4kSoaMeta> q4k_soa;
+    uint32_t* q4k_tile_done = nullptr;
+    size_t q4k_tile_done_count = 0;
+    const float* q4k_prepacked_input = nullptr;
+    size_t q4k_prepacked_cols = 0;
+    int q4k_prepacked_slot = 0;
+    bool q4k_fast_vec1 = false;
     // sd_op_linear_route_published's mailbox, coherent page-locked memory: its flag, then from byte
     // 64 the routes.
     uint8_t* route_mailbox = nullptr;
