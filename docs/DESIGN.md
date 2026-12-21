@@ -2322,24 +2322,26 @@ is smaller than the model (`crates/straydog-engine/src/arch/muse_glimmer`, `gpu/
   post-sublayer RMSNorm (`eps = 1e-8`) fused with the residual add and the next sublayer's pre-norm (`eps = 1e-5`). The output
   head applies `logit_scale` and `tanh` softcap before top-k / softmax sampling.
 - **State and 1M context.** The 44 SWA layers keep FP16 K/V in a fixed ring of `sliding_window + batch` slots independent of
-  context length. The 8 global full-attention layers store K/V in Q8_0 (or FP16 when requested), fitting up to 1,048,576 tokens
-  of K/V in VRAM on two R9700 GPUs (27.6 GiB total with `UD-Q4_K_XL` and DFlash2). On smaller single GPUs, full-layer K/V can
-  spill to page-locked host memory and trailing FFN layers stream asynchronously over PCIe via double-buffered VRAM staging
-  slots overlapped with attention and earlier FFN layers.
-- **Prompts and decode.** Prefill uses FlashAttention-2 tiles (with transposed V in LDS) and Q8/FP16 matrix-core GEMMs. Decode
-  and multi-row speculative verification (`1..=16` rows, linear and tree) capture one GPU graph per row count with device-resident
-  positions and tree ancestor tables, coalescing per-step metadata into one H2D upload per shard while keeping single-token
-  embedding writes within the 8 KiB inline transfer threshold. On RDNA4, dense quantized projections run
-  through `dense_q_wmma_rdna4_kernel` (and a bit-identical single-row `vec1` specialization with per-wave LDS activation staging)
-  so undrafted decode and DFlash2 verification produce identical greedy outputs. On CUDA `sm_80+`, dense projections run through
-  FP16 Tensor Core `mma.sync` kernels.
+  context length; checkpoints store and export only the active chronological sliding window via paged `Arc` sharing, and full-attention
+  checkpoints page prefixes for incremental multi-turn reuse and zero-copy same-lineage rewinds. The 8 global full-attention layers
+  store K/V in Q8_0 (or FP16 when requested), fitting up to 1,048,576 tokens of K/V in VRAM on two R9700 GPUs. On smaller single GPUs,
+  full-layer K/V can spill to page-locked host memory and trailing FFN layers stream asynchronously over PCIe via double-buffered VRAM
+  staging slots overlapped with attention and earlier FFN layers, with graph capture over the resident prefix.
+- **Prompts and decode.** Prefill uses FlashAttention-2 tiles (with transposed V in LDS), Q8/FP16 matrix-core GEMMs, and a default
+  batch size of 4,096 on 28+ GiB GPUs (explicit `--batch-size` scales scratch automatically). Decode and multi-row speculative
+  verification (`1..=16` rows, linear and tree) capture one GPU graph per row count with device-resident positions and tree ancestor
+  tables, coalescing per-step metadata into one H2D upload per shard while keeping single-token embedding writes within the 8 KiB
+  inline transfer threshold. On RDNA4, static Q4_K, Q8_0, and promoted F16 weights repack in-place (0 B extra VRAM) into 16-row SoA
+  layouts for coalesced single-row `vec1` and pipelined multi-row fused Gate+Up+SwiGLU WMMA kernels (`2..=12` rows, 0-ULP parity),
+  with optional LoRA adapters (`--lora`, `--lora-scaled`) fused into attention, FFN, and part-link reductions. On CUDA `sm_80+`, dense
+  projections run through FP16 Tensor Core `mma.sync` kernels.
 - **Two GPUs.** Tensor-parallel halves of every layer's heads, FFN width, and vocabulary. Attention output and FFN down
-  projections send partial sums directly over the peer part link from the GEMV/WMMA epilogue (`muse_wmma_linear_send`), and the
-  fused `muse_post_add_pre_norm_part` kernel reads the peer inbox directly into registers without an intermediate sum launch.
+  projections send 64-bit packed partial sums directly over the peer part link from the GEMV/WMMA epilogue (`muse_wmma_linear_send`),
+  and the fused `muse_post_add_pre_norm_part` kernel reads the peer inbox directly into registers without an intermediate sum launch.
   Part-link health (`part_status`) is piggybacked onto the single async top-k / logits readback DMA per pass.
 - **DFlash2 drafter.** When `dflash-*.gguf` sits beside the model, the 5-layer block-diffusion drafter shares the target's GPUs
   and `lm_head`, tapping 16 target layers into a 1,024-token FP16 K/V ring (`ingest` graph-captured for decode/verify) and running
-  a captured block-diffusion pass (5 drafts by default via `--draft-max`, up to 15; tree verification supported) with Split-K
+  a captured block-diffusion pass (11 drafts by default via `--draft-max`, up to 15; tree verification supported) with Split-K
   matrix-core attention and fused dynamic-convolution residual blocks. Candidate selection runs on CPU over the packed GPU top-k
   and `h_proj` readback.
 - **Images.** When `mmproj-*.gguf` sits beside the model, the vision projector encodes images on GPU 0 and splices visual

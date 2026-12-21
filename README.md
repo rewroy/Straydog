@@ -137,7 +137,7 @@ as OpenAI reasoning and tool calls, `reasoning_effort` takes `low`, `high` (the 
 
 Muse-Glimmer-1.5-30B is not pinned either: give its `UD-Q4_K_XL` (15.7 GB) or `Q8_0` (29.6 GB) GGUF as `-m`. A
 DFlash2 drafter (`dflash-*.gguf`) and a vision projector (`mmproj-*.gguf`) in the same folder are picked up: it proposes up
-to 5 drafts a pass (`--draft-max`), reads images, and `--ctx-size` goes up to 1,048,576.
+to 11 drafts a pass (`--draft-max`, up to 15), reads images, and `--ctx-size` goes up to 1,048,576.
 A LoRA adapter for it (a GGUF file of `general.type = adapter`) is added with `--lora FILE`, or `--lora-scaled FILE SCALE`
 at another strength; either can be repeated. Its terms on `attn_output`, `ffn_down` and the token embedding are added to those
 weights' outputs, and the model's own files are left as they are; an adapter that changes any other weight is refused. Saved
