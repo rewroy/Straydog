@@ -139,14 +139,14 @@ void hc_project(Device& d, const Matrix& matrix, size_t steps, const float* inpu
         if (d.half_gemm) {
             const size_t count = steps * matrix.cols;
             cast_half<<<unsigned((count+255)/256),256,0,d.stream>>>(input, d.half_input, count);
-            expand(matrix, d.expanded, d.stream, true);
+            expand_device(d, matrix, d.expanded, d.stream, true);
             blas_check(hipblasGemmEx(d.blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
                 int(matrix.rows), int(steps), int(matrix.cols), &alpha,
                 d.expanded, HIP_R_16F, int(matrix.cols), d.half_input, HIP_R_16F, int(matrix.cols), &beta,
                 output, HIP_R_32F, int(matrix.rows), HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
         } else {
             const float* weights = reinterpret_cast<const float*>(matrix.data);
-            if (matrix.kind != 0) { expand(matrix, d.expanded, d.stream, false); weights = d.expanded; }
+            if (matrix.kind != 0) { expand_device(d, matrix, d.expanded, d.stream, false); weights = d.expanded; }
             blas_check(hipblasSgemm(d.blas_f32, HIPBLAS_OP_T, HIPBLAS_OP_N,
                 int(matrix.rows), int(steps), int(matrix.cols), &alpha, weights, int(matrix.cols),
                 input, int(matrix.cols), &beta, output, int(matrix.rows)));

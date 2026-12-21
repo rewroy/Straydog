@@ -1161,6 +1161,8 @@ int sd_test_expand(void* handle, const void* weights, int kind, uint64_t rows, u
         const Matrix matrix{static_cast<const uint8_t*>(weights), matrix_row_bytes(kind, size_t(cols)), size_t(rows), size_t(cols), 0, 0, 0, kind};
         if (kind == 12 && q4k_is_soa_range(d, matrix.data, size_t(rows), size_t(cols))) {
             launch_expand_q4k_soa(matrix, static_cast<float*>(output), d.stream, true);
+        } else if (kind == 8 && q8_is_soa_range(d, matrix.data, size_t(rows), size_t(cols))) {
+            launch_expand_q8_soa(matrix, static_cast<float*>(output), d.stream, true);
         } else {
             expand_with(matrix, static_cast<float*>(output), d.stream, true, generic == 0);
         }

@@ -2631,7 +2631,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 match &shard.layers[l].ffn {
                     LayerFfn::Resident { gate, up, down } => {
                         let lora_ffn = shard.layers[l].lora_ffn_down.as_ref();
-                        let fused_gate_up_done = if n == 1 && hip_wmma && self.dflash.is_none() && gate.kind == 12 && up.kind == 12 {
+                        let fused_gate_up_done = if n == 1 && hip_wmma && self.dflash.is_none()
+                            && matches!(gate.kind, 8 | 12) && gate.kind == up.kind {
                             let lora_arg = match lora_ffn {
                                 Some(site) => {
                                     let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;

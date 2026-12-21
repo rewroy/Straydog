@@ -242,9 +242,86 @@ void launch_expand_q4k_soa(const Matrix& item, float* output, hipStream_t stream
     check(hipGetLastError());
 }
 
+// Q8_0 16-row SoA -> row-major FP16/F32 expansion: 1 wave (32 lanes) per (unit=64 cols, 16-row tile),
+// 100% coalesced 16-byte aligned weight reads, 0-ULP bit-exact with expand_q8_half and weight<8>.
+template<typename Output>
+__global__ void __launch_bounds__(32) expand_q8_soa_kernel(
+    const uint8_t* __restrict__ data,
+    size_t units,
+    size_t cols,
+    Output* __restrict__ output) {
+    const size_t u = size_t(blockIdx.x);
+    const size_t tile = size_t(blockIdx.y);
+    const unsigned lane = threadIdx.x;
+    const unsigned r = lane & 15u;
+    const unsigned half = lane >> 4;
+
+    const uint8_t* tb = data + (tile * units + u) * Q8_SOA_UNIT_BYTES;
+    const uint32_t d_pair = reinterpret_cast<const uint32_t*>(tb)[r];
+    const uint16_t d_bits = uint16_t(half ? (d_pair >> 16) : (d_pair & 0xffffu));
+    const float scale = half_at(reinterpret_cast<const uint8_t*>(&d_bits));
+    const uint4 q0 = *reinterpret_cast<const uint4*>(tb + 64 + size_t(lane) * 16);
+    const uint4 q1 = *reinterpret_cast<const uint4*>(tb + 576 + size_t(lane) * 16);
+    const uint32_t words[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+
+    const size_t row = tile * Q8_SOA_TILE_ROWS + size_t(r);
+    Output* dst = output + row * cols + u * 64 + size_t(half) * 32;
+    if constexpr (std::is_same_v<Output, __half>) {
+        uint32_t packed[16];
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const uint32_t v = words[w];
+            const __half a0 = scale * int(int8_t(v & 0xffu));
+            const __half a1 = scale * int(int8_t((v >> 8) & 0xffu));
+            const __half a2 = scale * int(int8_t((v >> 16) & 0xffu));
+            const __half a3 = scale * int(int8_t((v >> 24) & 0xffu));
+            packed[2 * w] = uint32_t(__half_as_ushort(a0)) | (uint32_t(__half_as_ushort(a1)) << 16);
+            packed[2 * w + 1] = uint32_t(__half_as_ushort(a2)) | (uint32_t(__half_as_ushort(a3)) << 16);
+        }
+        uint4* out = reinterpret_cast<uint4*>(dst);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            out[k] = make_uint4(packed[4 * k], packed[4 * k + 1], packed[4 * k + 2], packed[4 * k + 3]);
+        }
+    } else {
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const uint32_t v = words[w];
+            dst[4 * w]     = scale * int(int8_t(v & 0xffu));
+            dst[4 * w + 1] = scale * int(int8_t((v >> 8) & 0xffu));
+            dst[4 * w + 2] = scale * int(int8_t((v >> 16) & 0xffu));
+            dst[4 * w + 3] = scale * int(int8_t((v >> 24) & 0xffu));
+        }
+    }
+}
+
+void launch_expand_q8_soa(const Matrix& item, float* output, hipStream_t stream, bool half) {
+    const size_t units = item.cols / 64;
+    const size_t tiles = item.rows / Q8_SOA_TILE_ROWS;
+    const dim3 grid{unsigned(units), unsigned(tiles)};
+    if (half) {
+        expand_q8_soa_kernel<__half><<<grid, 32, 0, stream>>>(
+            item.data, units, item.cols, reinterpret_cast<__half*>(output));
+    } else {
+        expand_q8_soa_kernel<float><<<grid, 32, 0, stream>>>(
+            item.data, units, item.cols, output);
+    }
+    check(hipGetLastError());
+}
+
 // Q8_0 and Q6_K expand a block a thread; other formats to FP16 eight values a thread and F32 a value a thread.
 void expand(const Matrix& item, float* output, hipStream_t stream, bool half) {
     expand_with(item, output, stream, half, true);
+}
+
+void expand_device(const Device& d, const Matrix& item, float* output, hipStream_t stream, bool half) {
+    if (item.kind == 12 && q4k_is_soa_range(d, item.data, item.rows, item.cols)) {
+        launch_expand_q4k_soa(item, output, stream, half);
+    } else if (item.kind == 8 && q8_is_soa_range(d, item.data, item.rows, item.cols)) {
+        launch_expand_q8_soa(item, output, stream, half);
+    } else {
+        expand(item, output, stream, half);
+    }
 }
 
 __global__ void cast_half(const float* input, __half* output, size_t count) {

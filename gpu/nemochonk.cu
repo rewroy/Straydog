@@ -1686,6 +1686,137 @@ __global__ void __launch_bounds__(128) nemo_moe_down_q8_kernel(
     }
 }
 
+// Pre-quantize input rows [rows, hidden] into L2-resident Q8_1 stage once before nemo_moe_up_q8_fused_kernel.
+__global__ void __launch_bounds__(256) nemo_moe_quant_input_q8_kernel(
+    const float* __restrict__ input, size_t input_stride, size_t hidden, size_t rows,
+    size_t xin_stride_words, uint32_t* __restrict__ xin_stage) {
+    SD_KERNEL_ACQUIRE;
+    const size_t groups = hidden / 32;
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= rows * groups) return;
+    const size_t r = idx / groups;
+    const size_t g = idx % groups;
+    uint32_t* xq = xin_stage + r * xin_stride_words;
+    float* xd = reinterpret_cast<float*>(xq + groups * 8);
+    nemo_q8_group(input + r * input_stride + g * 32, xq + g * 8, xd + g);
+}
+
+// Fused Stage 1 (MXFP4 kind 39): reads pre-quantized input from L2 stage (0 input-quantize LDS),
+// computes 32 clamped-ReLU^2 outputs per block (= 1 exact Q8_1 group), and writes Q8_1 product
+// directly into L2-resident prod_stage so Stage 2 needs zero quantization, zero LDS, and zero barriers.
+__global__ void __launch_bounds__(256) nemo_moe_up_q8_fused_kernel(
+    NemoInlineBases inl, const uint64_t* table, uint64_t table_count, const int32_t* ids,
+    uint64_t up_offset, size_t up_row_bytes,
+    size_t hidden, size_t ffn, size_t top_k,
+    const uint32_t* __restrict__ xin_stage, size_t xin_stride_words,
+    float clamp, uint32_t* __restrict__ prod_stage) {
+    SD_KERNEL_ACQUIRE;
+    const size_t route_idx = blockIdx.y;
+    const uint64_t base = nemo_route_base(inl, table, table_count, ids, route_idx);
+    const size_t out_groups = ffn / 32;
+    const size_t prod_stride_words = out_groups * 9;
+    uint32_t* prod_xq = prod_stage + route_idx * prod_stride_words;
+    float* prod_xd = reinterpret_cast<float*>(prod_xq + out_groups * 8);
+
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned wave = threadIdx.x >> 5;
+    if (!base) {
+        if (wave == 0u) {
+            if (lane < 8u) prod_xq[size_t(blockIdx.x) * 8 + size_t(lane)] = 0u;
+            if (lane == 0u) prod_xd[blockIdx.x] = 0.0f;
+        }
+        return;
+    }
+
+    const size_t token = route_idx / top_k;
+    const size_t groups = hidden / 32;
+    const uint32_t* xq = xin_stage + token * xin_stride_words;
+    const float* xd = reinterpret_cast<const float*>(xq + groups * 8);
+
+    constexpr unsigned LANES = 8;
+    const unsigned sub = lane & 7u;
+    const unsigned local32 = wave * 4u + (lane >> 3);
+    const size_t local_row = size_t(blockIdx.x) * 32 + size_t(local32);
+
+    const uint8_t* row_ptr = reinterpret_cast<const uint8_t*>(base) + up_offset + local_row * up_row_bytes;
+    float acc = 0.0f;
+    for (size_t blk = sub; blk < groups; blk += LANES) {
+        acc += nemo_mxfp4_q8_block_dot(row_ptr + blk * 17, xq + blk * 8, xd[blk]);
+    }
+    acc += __shfl_xor(acc, 4, 32);
+    acc += __shfl_xor(acc, 2, 32);
+    acc += __shfl_xor(acc, 1, 32);
+
+    __shared__ float s_out[32];
+    if (sub == 0u) {
+        s_out[local32] = nemo_clamped_relu2_val(acc, clamp);
+    }
+    __syncthreads();
+
+    if (wave == 0u) {
+        const float v = s_out[lane];
+        float amax = fabsf(v);
+        #pragma unroll
+        for (unsigned off = 16; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+        }
+        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const uint32_t b0 = uint32_t(int(rintf(v * inv)) & 255);
+        const uint32_t b1 = __shfl_xor(b0, 1, 32);
+        const uint32_t b2 = __shfl_xor(b0, 2, 32);
+        const uint32_t b3 = __shfl_xor(b1, 2, 32);
+        if ((lane & 3u) == 0u) {
+            prod_xq[size_t(blockIdx.x) * 8 + size_t(lane >> 2)] =
+                b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        }
+        if (lane == 0u) {
+            prod_xd[blockIdx.x] = amax / 127.0f;
+        }
+    }
+}
+
+// Zero-LDS, zero-barrier Stage 2 (MXFP4 kind 39): reads pre-quantized Q8_1 product directly from L2 stage.
+// Identical 32-lane reduction tree and Q8_1 quantization to nemo_moe_down_q8_kernel (0-ULP bit-exact).
+__global__ void __launch_bounds__(128) nemo_moe_down_q8_l2_kernel(
+    NemoInlineBases inl, const uint64_t* table, uint64_t table_count, const int32_t* ids,
+    uint64_t down_offset, size_t down_row_bytes,
+    size_t hidden_first, size_t hidden_rows, size_t ffn,
+    size_t top_k, const uint32_t* __restrict__ prod_stage, const float* weights,
+    int accumulate, float* out, size_t out_stride) {
+    SD_KERNEL_ACQUIRE;
+    const size_t token = blockIdx.y;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned wave = threadIdx.x >> 5;
+    const size_t local_row = size_t(blockIdx.x) * 4 + size_t(wave);
+    if (local_row >= hidden_rows) return;
+
+    const size_t groups = ffn / 32;
+    const size_t vec_words = groups * 9;
+    float total = 0.0f;
+    for (size_t k = 0; k < top_k; ++k) {
+        const size_t route_idx = token * top_k + k;
+        const uint64_t base = nemo_route_base(inl, table, table_count, ids, route_idx);
+        if (!base) continue;
+        const uint32_t* xq = prod_stage + route_idx * vec_words;
+        const float* xd = reinterpret_cast<const float*>(xq + groups * 8);
+        const uint8_t* row_ptr = reinterpret_cast<const uint8_t*>(base) + down_offset + local_row * down_row_bytes;
+        float acc = 0.0f;
+        for (size_t blk = lane; blk < groups; blk += 32) {
+            acc += nemo_mxfp4_q8_block_dot(row_ptr + blk * 17, xq + blk * 8, xd[blk]);
+        }
+        for (unsigned off = 16; off; off >>= 1) acc += __shfl_xor(acc, off, 32);
+        if (lane == 0u) {
+            const float w = weights ? weights[route_idx] : 1.0f;
+            total = fmaf(acc, w, total);
+        }
+    }
+    if (lane == 0u) {
+        float* dst = out + token * out_stride + hidden_first + local_row;
+        if (accumulate) *dst += total;
+        else *dst = total;
+    }
+}
+
 // Fast Q8_1 DP4A grouped prefill Stage 1 (MXFP4 kind 39): tiles 32 tokens in Q8_1 LDS (27.6 KB for 768).
 constexpr unsigned nemo_gup_q8_tile = 32;
 
@@ -2351,6 +2482,54 @@ int sd_op_nemo_experts_2role(void* handle, const uint64_t* bases, const uint64_t
         } else {
             op_span(d, table, checked_product({table_count, sizeof(uint64_t)}), "nemo_experts_2role table");
             op_span(d, ids, checked_floats({rows, top_k}), "nemo_experts_2role ids");
+        }
+
+        // Fast fused L2 Q8_1 handoff when both MXFP4 stages run together: quantize input once,
+        // emit Q8_1 product directly in Stage 1 epilogue, and run zero-LDS zero-barrier Stage 2.
+        const size_t xin_groups = size_t(hidden) / 32;
+        const size_t prod_groups = size_t(ffn) / 32;
+        const size_t xin_stride_words = (xin_groups * 9 + 3) & ~size_t(3);
+        const size_t prod_stage_words = total_routes * prod_groups * 9;
+        const size_t fused_stage_bytes = (size_t(rows) * xin_stride_words + prod_stage_words) * sizeof(uint32_t);
+        const bool fused_l2_q8 = (stages == 3) && kinds[0] == 39 && kinds[1] == 39
+            && ffn_first == 0 && ffn_rows == ffn
+            && (hidden % 32 == 0) && (ffn % 32 == 0) && (in_stride % 4 == 0)
+            && (reinterpret_cast<uintptr_t>(input) % 16 == 0)
+            && d.q8_stage && d.stream != d.side_stream && d.stream != d.helper_stream
+            && fused_stage_bytes <= d.q8_stage_bytes;
+        if (fused_l2_q8) {
+            op_span(d, input, checked_floats({rows, in_stride}), "nemo_experts_2role input");
+            if (weights) op_span(d, weights, checked_floats({uint64_t(total_routes)}), "nemo_experts_2role weights");
+            op_span(d, out, checked_floats({rows, o_stride}), "nemo_experts_2role out");
+            const size_t up_rb = matrix_row_bytes(39, size_t(hidden));
+            const size_t down_rb = matrix_row_bytes(39, size_t(ffn));
+            uint32_t* xin_stage = d.q8_stage;
+            uint32_t* prod_stage = xin_stage + size_t(rows) * xin_stride_words;
+            d.q4k_prepacked_input = nullptr;
+            d.q4k_prepacked_cols = 0;
+
+            const size_t total_xin_g = size_t(rows) * xin_groups;
+            nemo_moe_quant_input_q8_kernel<<<unsigned((total_xin_g + 255) / 256), 256, 0, d.stream>>>(
+                input, size_t(in_stride), size_t(hidden), size_t(rows), xin_stride_words, xin_stage);
+            check(hipGetLastError());
+
+            const dim3 up_grid{checked_dim(ffn / 32, INT32_MAX), checked_dim(total_routes)};
+            nemo_moe_up_q8_fused_kernel<<<up_grid, 256, 0, d.stream>>>(
+                inl, table, table_count, ids,
+                offsets[0], up_rb,
+                size_t(hidden), size_t(ffn), size_t(top_k),
+                xin_stage, xin_stride_words, clamp, prod_stage);
+            check(hipGetLastError());
+
+            const dim3 dn_grid{checked_dim((hidden_rows + 3) / 4, INT32_MAX), checked_dim(rows)};
+            nemo_moe_down_q8_l2_kernel<<<dn_grid, 128, 0, d.stream>>>(
+                inl, table, table_count, ids,
+                offsets[1], down_rb,
+                size_t(hidden_first), size_t(hidden_rows), size_t(ffn),
+                size_t(top_k), prod_stage, weights, accumulate, out, size_t(o_stride));
+            check(hipGetLastError());
+            (void)slot_bytes;
+            return 0;
         }
 
         if (stages & 1) {

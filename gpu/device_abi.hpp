@@ -795,6 +795,8 @@ int sd_release(void* handle, void* pointer) {
         }
         value.expert_layouts.erase(static_cast<const uint8_t*>(pointer));
         value.q4k_soa.erase(static_cast<const uint8_t*>(pointer));
+        value.q8_soa.erase(static_cast<const uint8_t*>(pointer));
+        value.q8_no_repack.erase(static_cast<const uint8_t*>(pointer));
         if (value.q4k_prepacked_input == static_cast<const float*>(pointer)) {
             value.q4k_prepacked_input = nullptr;
             value.q4k_prepacked_cols = 0;
@@ -1492,14 +1494,14 @@ int sd_matvec_batch(void* handle, void* const* pointers, const int* kinds,
                         cast_half<<<unsigned((total_in+255)/256),256,0,value.stream>>>(value.input, value.half_input, total_in);
                         check(hipGetLastError()); half_inputs_ready = true;
                     }
-                    expand(item, value.expanded, value.stream, true);
+                    expand_device(value, item, value.expanded, value.stream, true);
                     blas_check(hipblasGemmEx(value.blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
                         int(item.rows), int(members), int(item.cols), &alpha, value.expanded, HIP_R_16F, int(item.cols),
                         value.half_input + item.input_offset, HIP_R_16F, int(item.cols), &beta,
                         value.output + item.output_offset, HIP_R_32F, int(item.rows), HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
                 } else {
                     const float* matrix = reinterpret_cast<const float*>(item.data);
-                    if (item.kind != 0) { expand(item, value.expanded, value.stream, false); matrix = value.expanded; }
+                    if (item.kind != 0) { expand_device(value, item, value.expanded, value.stream, false); matrix = value.expanded; }
                     blas_check(hipblasSgemm(value.blas_f32, HIPBLAS_OP_T, HIPBLAS_OP_N,
                         int(item.rows), int(members), int(item.cols), &alpha, matrix, int(item.cols),
                         value.input + item.input_offset, int(item.cols), &beta,

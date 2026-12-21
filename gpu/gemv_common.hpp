@@ -1543,3 +1543,5 @@ bool gemv_q8_wide_try(Device& d, const Matrix* matrices, size_t count, const flo
                       unsigned min_lanes = 0);
 bool gemv_linked_launch_multi(Device& d, const Matrix& matrix, const float* input, size_t steps, float* output,
                               const LinkTail& tail, unsigned min_lanes = 0);
+bool q8_gemv_soa_try(Device& d, const FixedGemv& list, const float* input, size_t vectors,
+                     float* output, const LinkTail* tail = nullptr);

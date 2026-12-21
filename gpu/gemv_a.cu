@@ -5,9 +5,11 @@
 // twice. The units are divided by family because a kernel's code depends on the kernels it is compiled with (the Q8 kernels of one format,
 // split from the other formats', came out with their address arithmetic ordered differently).
 #include "core.hpp"
+#include "q4k_soa_common.hpp"
 namespace sdgpu {
 #include "gemv_common.hpp"
 #include "gemv_kernels.hpp"
+#include "q8_soa.hpp"
 SD_IQ_GRIDS_UPLOAD(iq_grids_upload_gemv_a)
 
 __global__ void gemv_list(const GemvItem* items, size_t count, const float* input, float* output) {

@@ -3936,13 +3936,13 @@ inline void ink_linear(Device& d, const InkMatrix& m, const float* in, size_t in
         const bool use_fp16 = half != nullptr && (m.kind != 0 || d.rdna4);
         if (!use_fp16) {
             const float* weights = reinterpret_cast<const float*>(m.data);
-            if (m.kind != 0) { expand(matrix, d.expanded, d.stream, false); weights = d.expanded; }
+            if (m.kind != 0) { expand_device(d, matrix, d.expanded, d.stream, false); weights = d.expanded; }
             blas_check(hipblasSgemm(d.blas_f32, HIPBLAS_OP_T, HIPBLAS_OP_N, int(m.rows), int(rows), int(m.cols), &alpha, weights, int(m.cols),
                                     in, int(m.cols), &beta, out, int(m.rows)));
         } else {
             __half* weights = reinterpret_cast<__half*>(d.expanded);
             if (m.kind == 0) batch_cast(d, reinterpret_cast<const float*>(m.data), weights, m.rows * m.cols);
-            else expand(matrix, d.expanded, d.stream, true);
+            else expand_device(d, matrix, d.expanded, d.stream, true);
             if (!in_already_half) batch_cast(d, in, reinterpret_cast<__half*>(half), rows * m.cols);
             blas_check(hipblasGemmEx(d.blas, HIPBLAS_OP_T, HIPBLAS_OP_N, int(m.rows), int(rows), int(m.cols), &alpha, weights, HIP_R_16F,
                                      int(m.cols), half, HIP_R_16F, int(m.cols), &beta, out, HIP_R_32F, int(m.rows), HIPBLAS_COMPUTE_32F,

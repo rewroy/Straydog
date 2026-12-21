@@ -330,14 +330,16 @@ inline bool launch_q4k_soa_fp16_vec1(
 
     int slot = 0;
     uint8_t* stage_bytes = reinterpret_cast<uint8_t*>(d.q8_stage);
-    if (d.q4k_prepacked_input == input && d.q4k_prepacked_cols == cols) {
+    if (d.q4k_prepacked_input == input && d.q4k_prepacked_cols == cols && !d.q4k_prepacked_is_q8) {
         slot = d.q4k_prepacked_slot;
         d.q4k_prepacked_input = nullptr;
         d.q4k_prepacked_cols = 0;
+        d.q4k_prepacked_is_q8 = false;
     } else {
         slot = 0;
         d.q4k_prepacked_input = nullptr;
         d.q4k_prepacked_cols = 0;
+        d.q4k_prepacked_is_q8 = false;
         uint32_t* xh = reinterpret_cast<uint32_t*>(stage_bytes);
         float* xsum = reinterpret_cast<float*>(stage_bytes + Q4K_STAGE_XSUM_OFF);
         q4k_pack_fp16_g32_kernel<<<unsigned((groups + 3) / 4), 128, 0, d.stream>>>(input, xh, xsum, groups);
@@ -556,7 +558,7 @@ inline bool launch_q4k_soa_fused_gate_up_swiglu(
     }
 
     int in_slot = 0;
-    const bool already_packed = (d.q4k_prepacked_input == input && d.q4k_prepacked_cols == cols);
+    const bool already_packed = (d.q4k_prepacked_input == input && d.q4k_prepacked_cols == cols && !d.q4k_prepacked_is_q8);
     if (already_packed) {
         in_slot = d.q4k_prepacked_slot;
     }
@@ -630,6 +632,484 @@ inline bool launch_q4k_soa_fused_gate_up_swiglu(
     d.q4k_prepacked_input = hidden_out;
     d.q4k_prepacked_cols = rows;
     d.q4k_prepacked_slot = out_slot;
+    d.q4k_prepacked_is_q8 = false;
+    return true;
+}
+
+// ---- 16-row SoA Q8_0 single-token (n == 1) Split-K sdot4 GEMV + Fused Gate+Up+SwiGLU ----
+
+__global__ void __launch_bounds__(128) q8_muse_pack_q8_g32_kernel(
+    const float* __restrict__ input,
+    uint32_t* __restrict__ xq_out,
+    float* __restrict__ xd_out,
+    size_t groups) {
+    SD_KERNEL_ACQUIRE;
+    const size_t g = size_t(blockIdx.x) * 4 + size_t(threadIdx.x >> 5);
+    if (g >= groups) return;
+    const unsigned lane = threadIdx.x & 31u;
+    const float x = input[g * 32 + size_t(lane)];
+    float amax = fabsf(x);
+    #pragma unroll
+    for (unsigned off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+    }
+    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const uint32_t b0 = uint32_t(int(rintf(x * inv)) & 255);
+    const uint32_t b1 = __shfl_xor(b0, 1, 32);
+    const uint32_t b2 = __shfl_xor(b0, 2, 32);
+    const uint32_t b3 = __shfl_xor(b1, 2, 32);
+    if ((lane & 3u) == 0u) {
+        xq_out[g * 8 + size_t(lane >> 2)] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+    if (lane == 0u) {
+        xd_out[g] = amax / 127.0f;
+    }
+}
+
+struct Q8SoaUnit {
+    uint32_t d_pair;
+    uint4 q0;
+    uint4 q1;
+};
+
+__device__ __forceinline__ void q8_soa_load_unit(
+    Q8SoaUnit& dst, const uint8_t* data, size_t tile, size_t u, size_t units, unsigned lane) {
+    const uint8_t* tb = data + (tile * units + u) * Q8_SOA_UNIT_BYTES;
+    const unsigned r = lane & 15u;
+    dst.d_pair = *reinterpret_cast<const uint32_t*>(tb + size_t(r) * 4);
+    dst.q0 = *reinterpret_cast<const uint4*>(tb + 64 + size_t(lane) * 16);
+    dst.q1 = *reinterpret_cast<const uint4*>(tb + 576 + size_t(lane) * 16);
+}
+
+__device__ __forceinline__ float q8_soa_accum_unit(
+    const Q8SoaUnit& sb, const uint32_t* xq, const float* xd, size_t u, unsigned half, float acc) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const float dw = __half2float(__ushort_as_half(uint16_t(half ? (sb.d_pair >> 16) : (sb.d_pair & 0xffffu))));
+    const size_t g = 2 * u + size_t(half);
+    const uint4* xp = reinterpret_cast<const uint4*>(xq + g * 8);
+    const uint4 x0 = xp[0];
+    const uint4 x1 = xp[1];
+    int dot = __builtin_amdgcn_sudot4(true, int(sb.q0.x), true, int(x0.x), 0, false);
+    dot = __builtin_amdgcn_sudot4(true, int(sb.q0.y), true, int(x0.y), dot, false);
+    dot = __builtin_amdgcn_sudot4(true, int(sb.q0.z), true, int(x0.z), dot, false);
+    dot = __builtin_amdgcn_sudot4(true, int(sb.q0.w), true, int(x0.w), dot, false);
+    dot = __builtin_amdgcn_sudot4(true, int(sb.q1.x), true, int(x1.x), dot, false);
+    dot = __builtin_amdgcn_sudot4(true, int(sb.q1.y), true, int(x1.y), dot, false);
+    dot = __builtin_amdgcn_sudot4(true, int(sb.q1.z), true, int(x1.z), dot, false);
+    dot = __builtin_amdgcn_sudot4(true, int(sb.q1.w), true, int(x1.w), dot, false);
+    return fmaf(dw * xd[g], float(dot), acc);
+#else
+    (void)sb; (void)xq; (void)xd; (void)u; (void)half;
+    return acc;
+#endif
+}
+
+template <int SPLIT, bool LINKED>
+__global__ void __launch_bounds__(32) q8_soa_sdot4_vec1_kernel(
+    DenseWmmaList list,
+    size_t units,
+    const uint32_t* __restrict__ xq,
+    const float* __restrict__ xd,
+    float* __restrict__ part_buf,
+    uint32_t* __restrict__ tile_done,
+    LinkTail tail,
+    LoraEpilogue lora) {
+    SD_KERNEL_ACQUIRE;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const unsigned blk_tile = blockIdx.x;
+    const unsigned split = blockIdx.y;
+    int mi = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (i < list.count && blk_tile >= list.items[i].block_start && blk_tile < list.items[i].block_end) {
+            mi = i;
+        }
+    }
+    const DenseWmmaItem it = list.items[mi];
+    const size_t local_tile = size_t(blk_tile - it.block_start);
+    const unsigned lane = threadIdx.x;
+    const unsigned r = lane & 15u;
+    const unsigned half = lane >> 4;
+    const size_t row = local_tile * Q8_SOA_TILE_ROWS + size_t(r);
+
+    const size_t u_start = (units * size_t(split)) / size_t(SPLIT);
+    const size_t u_end = (units * size_t(split + 1u)) / size_t(SPLIT);
+
+    Q8SoaUnit next_u, cur_u;
+    q8_soa_load_unit(next_u, it.data, local_tile, u_start, units, lane);
+    float acc = 0.0f;
+    for (size_t u = u_start; u < u_end; ++u) {
+        cur_u = next_u;
+        if (u + 1 < u_end) {
+            q8_soa_load_unit(next_u, it.data, local_tile, u + 1, units, lane);
+        }
+        acc = q8_soa_accum_unit(cur_u, xq, xd, u, half, acc);
+    }
+
+    float val = acc + __shfl_xor(acc, 16, 32);
+    bool emit = true;
+    if constexpr (SPLIT > 1) {
+        if (half == 0u) {
+            part_buf[(size_t(blk_tile) * size_t(SPLIT) + size_t(split)) * 16 + size_t(r)] = val;
+        }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        uint32_t prev = 0u;
+        if (lane == 0u) {
+            prev = __hip_atomic_fetch_add(tile_done + blk_tile, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        prev = __shfl(prev, 0, 32);
+        emit = (prev == uint32_t(SPLIT - 1));
+        if (emit) {
+            if (lane == 0u) {
+                tile_done[blk_tile] = 0u;
+            }
+            if (half == 0u) {
+                float sum = 0.0f;
+                const float* pbase = part_buf + size_t(blk_tile) * size_t(SPLIT) * 16 + size_t(r);
+                #pragma unroll
+                for (int s = 0; s < SPLIT; ++s) {
+                    sum += pbase[size_t(s) * 16];
+                }
+                val = sum;
+            }
+        }
+    }
+
+    if (!emit) return;
+
+    float* peer_slot = LINKED ? link_tail_slot(tail) : nullptr;
+    if (half == 0u && row < it.rows) {
+        if (lora.b) {
+            if (lora.rank == 1u) {
+                val = fmaf(lora.b[row], lora.t[0], val);
+            } else {
+                for (uint32_t k = 0; k < lora.rank; ++k) {
+                    val = fmaf(lora.b[size_t(k) * lora.width + row], lora.t[k], val);
+                }
+            }
+        }
+        it.output[row] = val;
+    }
+    if constexpr (LINKED) {
+        const float odd_val = __shfl_xor(val, 1, 32);
+        if (half == 0u && (r & 1u) == 0u && row + 1 < it.rows) {
+            const uint64_t packed = uint64_t(__float_as_uint(val)) | (uint64_t(__float_as_uint(odd_val)) << 32);
+            link_send64(peer_slot + row, packed);
+        }
+        link_tail_blocks(tail, gridDim.x);
+    }
+#else
+    (void)list; (void)units; (void)xq; (void)xd; (void)part_buf; (void)tile_done; (void)tail; (void)lora;
+#endif
+}
+
+inline bool launch_q8_soa_sdot4_vec1(
+    Device& d,
+    const DenseWmmaList& list_in,
+    size_t cols,
+    const float* input,
+    const LinkTail* tail,
+    LoraEpilogue lora) {
+    if (!d.rdna4 || !d.q8_stage || d.q8_stage_bytes < Q4K_STAGE_PARTS_OFF || !cols || (cols % 256) != 0 || cols > 32768) {
+        return false;
+    }
+    const size_t units = cols / 64;
+    const size_t groups = cols / 32;
+    DenseWmmaList list = list_in;
+    unsigned total_tiles = 0;
+    for (int i = 0; i < list.count; ++i) {
+        if (!list.items[i].rows || (list.items[i].rows % Q8_SOA_TILE_ROWS) != 0) return false;
+        list.items[i].block_start = total_tiles;
+        total_tiles += unsigned(list.items[i].rows / Q8_SOA_TILE_ROWS);
+        list.items[i].block_end = total_tiles;
+    }
+    if (!total_tiles) return false;
+
+    int slot = 0;
+    uint8_t* stage_bytes = reinterpret_cast<uint8_t*>(d.q8_stage);
+    if (d.q4k_prepacked_input == input && d.q4k_prepacked_cols == cols && d.q4k_prepacked_is_q8) {
+        slot = d.q4k_prepacked_slot;
+        d.q4k_prepacked_input = nullptr;
+        d.q4k_prepacked_cols = 0;
+        d.q4k_prepacked_is_q8 = false;
+    } else {
+        slot = 0;
+        d.q4k_prepacked_input = nullptr;
+        d.q4k_prepacked_cols = 0;
+        d.q4k_prepacked_is_q8 = false;
+        uint32_t* xq = reinterpret_cast<uint32_t*>(stage_bytes);
+        float* xd = reinterpret_cast<float*>(stage_bytes + Q4K_STAGE_XSUM_OFF);
+        q8_muse_pack_q8_g32_kernel<<<unsigned((groups + 3) / 4), 128, 0, d.stream>>>(input, xq, xd, groups);
+        check(hipGetLastError());
+    }
+    const uint32_t* xq = reinterpret_cast<const uint32_t*>(stage_bytes + size_t(slot) * Q4K_STAGE_SLOT_BYTES);
+    const float* xd = reinterpret_cast<const float*>(stage_bytes + size_t(slot) * Q4K_STAGE_SLOT_BYTES + Q4K_STAGE_XSUM_OFF);
+    float* part_buf = reinterpret_cast<float*>(stage_bytes + Q4K_STAGE_PARTS_OFF);
+    const size_t part_cap_floats = (d.q8_stage_bytes - Q4K_STAGE_PARTS_OFF) / sizeof(float);
+
+    int split = 1;
+    if (d.q4k_tile_done && size_t(total_tiles) <= d.q4k_tile_done_count) {
+        if (total_tiles <= 384 && units >= 48 && size_t(total_tiles) * 4 * 16 <= part_cap_floats) {
+            split = 4;
+        } else if (total_tiles <= 1024 && units >= 16 && size_t(total_tiles) * 2 * 16 <= part_cap_floats) {
+            split = 2;
+        }
+    }
+
+    const LinkTail lt = tail ? *tail : LinkTail{};
+    const dim3 grid{total_tiles, unsigned(split)};
+    if (split == 4) {
+        if (tail) q8_soa_sdot4_vec1_kernel<4, true><<<grid, 32, 0, d.stream>>>(list, units, xq, xd, part_buf, d.q4k_tile_done, lt, lora);
+        else      q8_soa_sdot4_vec1_kernel<4, false><<<grid, 32, 0, d.stream>>>(list, units, xq, xd, part_buf, d.q4k_tile_done, lt, lora);
+    } else if (split == 2) {
+        if (tail) q8_soa_sdot4_vec1_kernel<2, true><<<grid, 32, 0, d.stream>>>(list, units, xq, xd, part_buf, d.q4k_tile_done, lt, lora);
+        else      q8_soa_sdot4_vec1_kernel<2, false><<<grid, 32, 0, d.stream>>>(list, units, xq, xd, part_buf, d.q4k_tile_done, lt, lora);
+    } else {
+        if (tail) q8_soa_sdot4_vec1_kernel<1, true><<<grid, 32, 0, d.stream>>>(list, units, xq, xd, part_buf, d.q4k_tile_done, lt, lora);
+        else      q8_soa_sdot4_vec1_kernel<1, false><<<grid, 32, 0, d.stream>>>(list, units, xq, xd, part_buf, d.q4k_tile_done, lt, lora);
+    }
+    check(hipGetLastError());
+    return true;
+}
+
+// Fused FFN Gate + Up + SwiGLU for single-token decode (steps == 1) on 16-row SoA Q8_0.
+// 2 waves (64 threads) per block = 32 contiguous output rows = 1 exact Q8_1 group for ffn_down!
+// Reads xq_in/xd_in once for both gate and up, writes hidden_out + pre-quantized xq_next/xd_next,
+// and optionally emits deterministic per-block LoRA A partials into tile_lora.
+template <int SPLIT, bool HAS_LORA>
+__global__ void __launch_bounds__(64) q8_soa_fused_gate_up_swiglu_vec1_kernel(
+    const uint8_t* __restrict__ gate_ptr,
+    const uint8_t* __restrict__ up_ptr,
+    size_t rows,
+    size_t units,
+    const uint32_t* __restrict__ xq_in,
+    const float* __restrict__ xd_in,
+    float* __restrict__ hidden_out,
+    uint32_t* __restrict__ xq_next,
+    float* __restrict__ xd_next,
+    float* __restrict__ part_buf,
+    uint32_t* __restrict__ tile_done,
+    const float* __restrict__ lora_a,
+    uint32_t lora_rank,
+    float* __restrict__ tile_lora) {
+    SD_KERNEL_ACQUIRE;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const unsigned g_blk = blockIdx.x;
+    const unsigned split = blockIdx.y;
+    const unsigned tid = threadIdx.x;
+    const unsigned wave = tid >> 5;
+    const unsigned lane = tid & 31u;
+    const unsigned r = lane & 15u;
+    const unsigned half = lane >> 4;
+
+    const size_t tile = size_t(g_blk) * 2 + size_t(wave);
+    const size_t row = tile * Q8_SOA_TILE_ROWS + size_t(r);
+    const size_t u_start = (units * size_t(split)) / size_t(SPLIT);
+    const size_t u_end = (units * size_t(split + 1u)) / size_t(SPLIT);
+
+    Q8SoaUnit sb;
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    for (size_t u = u_start; u < u_end; ++u) {
+        q8_soa_load_unit(sb, gate_ptr, tile, u, units, lane);
+        acc_g = q8_soa_accum_unit(sb, xq_in, xd_in, u, half, acc_g);
+        __builtin_amdgcn_sched_barrier(0);
+        q8_soa_load_unit(sb, up_ptr, tile, u, units, lane);
+        acc_u = q8_soa_accum_unit(sb, xq_in, xd_in, u, half, acc_u);
+        __builtin_amdgcn_sched_barrier(0);
+    }
+
+    float gv = acc_g + __shfl_xor(acc_g, 16, 32);
+    float uv = acc_u + __shfl_xor(acc_u, 16, 32);
+
+    if constexpr (SPLIT > 1) {
+        if (half == 0u) {
+            float* pdst = part_buf + (tile * size_t(SPLIT) + size_t(split)) * 32;
+            pdst[r] = gv;
+            pdst[16 + r] = uv;
+        }
+        __syncthreads();
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        __shared__ uint32_t s_prev;
+        if (tid == 0u) {
+            s_prev = __hip_atomic_fetch_add(tile_done + g_blk, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        __syncthreads();
+        if (s_prev != uint32_t(SPLIT - 1)) return;
+        if (tid == 0u) {
+            tile_done[g_blk] = 0u;
+        }
+        if (half == 0u) {
+            float sg = 0.0f;
+            float su = 0.0f;
+            const float* pbase = part_buf + tile * size_t(SPLIT) * 32;
+            #pragma unroll
+            for (int s = 0; s < SPLIT; ++s) {
+                sg += pbase[size_t(s) * 32 + r];
+                su += pbase[size_t(s) * 32 + 16 + r];
+            }
+            gv = sg;
+            uv = su;
+        }
+    }
+
+    float h = 0.0f;
+    float a = 0.0f;
+    if (half == 0u) {
+        h = (gv / (1.0f + expf(-gv))) * uv;
+        hidden_out[row] = h;
+        a = fabsf(h);
+    }
+    #pragma unroll
+    for (unsigned off = 8; off > 0; off >>= 1) {
+        a = fmaxf(a, __shfl_xor(a, off, 32));
+    }
+    __shared__ float s_amax[2];
+    if (lane == 0u) s_amax[wave] = a;
+    __syncthreads();
+    const float amax = fmaxf(s_amax[0], s_amax[1]);
+    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const uint32_t b0 = uint32_t(int(rintf(h * inv)) & 255);
+    const uint32_t b1 = __shfl_xor(b0, 1, 32);
+    const uint32_t b2 = __shfl_xor(b0, 2, 32);
+    const uint32_t b3 = __shfl_xor(b1, 2, 32);
+    if (half == 0u && (r & 3u) == 0u) {
+        xq_next[size_t(g_blk) * 8 + size_t(wave) * 4 + size_t(r >> 2)] =
+            b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+    if (tid == 0u) {
+        xd_next[g_blk] = amax / 127.0f;
+    }
+
+    if constexpr (HAS_LORA) {
+        const size_t num_g_blks = rows / 32;
+        __shared__ float s_lora[2];
+        for (uint32_t k = 0; k < lora_rank; ++k) {
+            float lp = (half == 0u) ? (h * lora_a[size_t(k) * rows + row]) : 0.0f;
+            #pragma unroll
+            for (unsigned off = 8; off > 0; off >>= 1) lp += __shfl_xor(lp, off, 32);
+            if (lane == 0u) s_lora[wave] = lp;
+            __syncthreads();
+            if (tid == 0u) {
+                tile_lora[size_t(k) * num_g_blks + size_t(g_blk)] = s_lora[0] + s_lora[1];
+            }
+            __syncthreads();
+        }
+    }
+#else
+    (void)gate_ptr; (void)up_ptr; (void)rows; (void)units; (void)xq_in; (void)xd_in;
+    (void)hidden_out; (void)xq_next; (void)xd_next; (void)part_buf; (void)tile_done;
+    (void)lora_a; (void)lora_rank; (void)tile_lora;
+#endif
+}
+
+inline bool launch_q8_soa_fused_gate_up_swiglu(
+    Device& d,
+    const uint8_t* gate_ptr,
+    const uint8_t* up_ptr,
+    size_t rows,
+    size_t cols,
+    const float* input,
+    float* hidden_out,
+    const float* lora_a,
+    uint32_t lora_rank,
+    float* lora_t_out) {
+    if (!d.rdna4 || !d.q8_stage || d.q8_stage_bytes < Q4K_STAGE_PARTS_OFF ||
+        !rows || (rows % 32) != 0 || rows > 32768 || !cols || (cols % 256) != 0 || cols > 32768) {
+        return false;
+    }
+    if (!q8_can_repack_soa(d, gate_ptr, rows, cols) ||
+        !q8_can_repack_soa(d, up_ptr, rows, cols)) {
+        return false;
+    }
+    if (!q8_maybe_repack_soa(d, gate_ptr, rows, cols) ||
+        !q8_maybe_repack_soa(d, up_ptr, rows, cols)) {
+        return false;
+    }
+    const size_t units = cols / 64;
+    const size_t groups_in = cols / 32;
+    const size_t num_g_blks = rows / 32;
+    const bool has_lora = (lora_a != nullptr && lora_rank > 0u && lora_t_out != nullptr);
+    if (has_lora && lora_rank > 64u) {
+        return false;
+    }
+
+    int in_slot = 0;
+    const bool already_packed = (d.q4k_prepacked_input == input && d.q4k_prepacked_cols == cols && d.q4k_prepacked_is_q8);
+    if (already_packed) {
+        in_slot = d.q4k_prepacked_slot;
+    }
+    const int out_slot = in_slot ^ 1;
+    uint8_t* stage_bytes = reinterpret_cast<uint8_t*>(d.q8_stage);
+    uint32_t* xq_in = reinterpret_cast<uint32_t*>(stage_bytes + size_t(in_slot) * Q4K_STAGE_SLOT_BYTES);
+    float* xd_in = reinterpret_cast<float*>(stage_bytes + size_t(in_slot) * Q4K_STAGE_SLOT_BYTES + Q4K_STAGE_XSUM_OFF);
+    uint32_t* xq_next = reinterpret_cast<uint32_t*>(stage_bytes + size_t(out_slot) * Q4K_STAGE_SLOT_BYTES);
+    float* xd_next = reinterpret_cast<float*>(stage_bytes + size_t(out_slot) * Q4K_STAGE_SLOT_BYTES + Q4K_STAGE_XSUM_OFF);
+    float* part_buf = reinterpret_cast<float*>(stage_bytes + Q4K_STAGE_PARTS_OFF);
+    const size_t part_cap_floats = (d.q8_stage_bytes - Q4K_STAGE_PARTS_OFF) / sizeof(float);
+    const size_t lora_floats = has_lora ? (size_t(lora_rank) * num_g_blks) : 0;
+
+    int split = 1;
+    if (d.q4k_tile_done && num_g_blks <= d.q4k_tile_done_count) {
+        const size_t f4 = rows * 2 * 4;
+        const size_t f2 = rows * 2 * 2;
+        if (num_g_blks <= 384 && units >= 48 && f4 + lora_floats <= part_cap_floats) {
+            split = 4;
+        } else if (num_g_blks <= 1024 && units >= 16 && f2 + lora_floats <= part_cap_floats) {
+            split = 2;
+        }
+    }
+    const size_t part_floats = (split > 1) ? (rows * 2 * size_t(split)) : 0;
+    if (part_floats + lora_floats > part_cap_floats) {
+        return false;
+    }
+    float* tile_lora = has_lora ? (part_buf + part_floats) : nullptr;
+
+    if (!already_packed) {
+        q8_muse_pack_q8_g32_kernel<<<unsigned((groups_in + 3) / 4), 128, 0, d.stream>>>(
+            input, xq_in, xd_in, groups_in);
+        check(hipGetLastError());
+    }
+
+    const dim3 grid{unsigned(num_g_blks), unsigned(split)};
+    if (has_lora) {
+        if (split == 4) {
+            q8_soa_fused_gate_up_swiglu_vec1_kernel<4, true><<<grid, 64, 0, d.stream>>>(
+                gate_ptr, up_ptr, rows, units, xq_in, xd_in, hidden_out, xq_next, xd_next,
+                part_buf, d.q4k_tile_done, lora_a, lora_rank, tile_lora);
+        } else if (split == 2) {
+            q8_soa_fused_gate_up_swiglu_vec1_kernel<2, true><<<grid, 64, 0, d.stream>>>(
+                gate_ptr, up_ptr, rows, units, xq_in, xd_in, hidden_out, xq_next, xd_next,
+                part_buf, d.q4k_tile_done, lora_a, lora_rank, tile_lora);
+        } else {
+            q8_soa_fused_gate_up_swiglu_vec1_kernel<1, true><<<grid, 64, 0, d.stream>>>(
+                gate_ptr, up_ptr, rows, units, xq_in, xd_in, hidden_out, xq_next, xd_next,
+                part_buf, d.q4k_tile_done, lora_a, lora_rank, tile_lora);
+        }
+        check(hipGetLastError());
+        q4k_soa_lora_reduce_kernel<<<lora_rank, 256, 0, d.stream>>>(tile_lora, num_g_blks, lora_t_out);
+        check(hipGetLastError());
+    } else {
+        if (split == 4) {
+            q8_soa_fused_gate_up_swiglu_vec1_kernel<4, false><<<grid, 64, 0, d.stream>>>(
+                gate_ptr, up_ptr, rows, units, xq_in, xd_in, hidden_out, xq_next, xd_next,
+                part_buf, d.q4k_tile_done, nullptr, 0u, nullptr);
+        } else if (split == 2) {
+            q8_soa_fused_gate_up_swiglu_vec1_kernel<2, false><<<grid, 64, 0, d.stream>>>(
+                gate_ptr, up_ptr, rows, units, xq_in, xd_in, hidden_out, xq_next, xd_next,
+                part_buf, d.q4k_tile_done, nullptr, 0u, nullptr);
+        } else {
+            q8_soa_fused_gate_up_swiglu_vec1_kernel<1, false><<<grid, 64, 0, d.stream>>>(
+                gate_ptr, up_ptr, rows, units, xq_in, xd_in, hidden_out, xq_next, xd_next,
+                part_buf, d.q4k_tile_done, nullptr, 0u, nullptr);
+        }
+        check(hipGetLastError());
+    }
+    // Publish out_slot pre-quantized Q8_1 activations for the immediately following ffn_down projection.
+    d.q4k_prepacked_input = hidden_out;
+    d.q4k_prepacked_cols = rows;
+    d.q4k_prepacked_slot = out_slot;
+    d.q4k_prepacked_is_q8 = true;
     return true;
 }
 

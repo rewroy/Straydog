@@ -161,8 +161,10 @@ static int op_linear_checked(void* handle, const void* weights, int kind, uint64
         op_span(value, input, size_t((steps - 1) * input_stride + cols) * 4, "a linear input");
         op_span(value, output, size_t((steps - 1) * output_stride + rows) * 4, "a linear output");
         const uint64_t gemv_limit = (value.q8_wide && gemv_q8_wide_kind(kind)) ? uint64_t(gemv_wide_vectors) : uint64_t(gemv_verify_vectors);
-        const bool is_q4k_soa = kind == 12 && q4k_is_soa_range(value, static_cast<const uint8_t*>(weights) + first_row * row_bytes, size_t(rows), size_t(cols));
-        if (steps > gemv_limit || is_q4k_soa) op_span(value, scratch, size_t(scratch_bytes), "a linear scratch");
+        const bool is_soa_no_gemv =
+            (kind == 12 && q4k_is_soa_range(value, static_cast<const uint8_t*>(weights) + first_row * row_bytes, size_t(rows), size_t(cols))) ||
+            (kind == 8 && !(value.q8_decode || value.q8_wide) && q8_is_soa_range(value, static_cast<const uint8_t*>(weights) + first_row * row_bytes, size_t(rows), size_t(cols)));
+        if (steps > gemv_limit || is_soa_no_gemv) op_span(value, scratch, size_t(scratch_bytes), "a linear scratch");
         op_linear(value, static_cast<const uint8_t*>(weights), kind, size_t(rows), size_t(cols), size_t(first_row), input,
                   size_t(input_stride), size_t(steps), output, size_t(output_stride), scratch, size_t(scratch_bytes), precision);
         check(hipGetLastError());
@@ -329,16 +331,17 @@ int sd_op_linears(void* handle, const sd_linear* items, uint64_t count, uint64_t
             shared &= steps == 1 || input_stride != 0;
         }
         bool all_q8_wide = true;
-        bool any_q4k_soa = false;
+        bool any_soa_no_gemv = false;
         for (size_t i = 0; i < count; ++i) {
             all_q8_wide &= gemv_q8_wide_kind(items[i].kind);
-            if (matrices[i].kind == 12 && q4k_is_soa_range(value, matrices[i].data, matrices[i].rows, matrices[i].cols)) {
-                any_q4k_soa = true;
+            if ((matrices[i].kind == 12 && q4k_is_soa_range(value, matrices[i].data, matrices[i].rows, matrices[i].cols)) ||
+                (matrices[i].kind == 8 && !(value.q8_decode || value.q8_wide) && q8_is_soa_range(value, matrices[i].data, matrices[i].rows, matrices[i].cols))) {
+                any_soa_no_gemv = true;
             }
         }
         const bool q8_fast = value.q8_wide && all_q8_wide;
         const uint64_t gemv_limit = q8_fast ? uint64_t(gemv_wide_vectors) : uint64_t(gemv_verify_vectors);
-        if (!any_q4k_soa && steps <= gemv_limit && shared) {
+        if (!any_soa_no_gemv && steps <= gemv_limit && shared) {
             // One launch: every item addressed from the lowest input and output.
             for (size_t i = 0; i < count; ++i) {
                 matrices[i].input_offset = size_t(items[i].input - input);
@@ -346,7 +349,7 @@ int sd_op_linears(void* handle, const sd_linear* items, uint64_t count, uint64_t
             }
             gemv(value, matrices, size_t(count), input, output, size_t(steps), size_t(input_stride), size_t(output_stride), {},
                  op_lanes);
-        } else if (!any_q4k_soa && steps <= 16 && shared && q8_fast) {
+        } else if (!any_soa_no_gemv && steps <= 16 && shared && q8_fast) {
             for (size_t i = 0; i < count; ++i) {
                 matrices[i].input_offset = size_t(items[i].input - input);
                 matrices[i].output_offset = size_t(items[i].output - output);
@@ -361,7 +364,7 @@ int sd_op_linears(void* handle, const sd_linear* items, uint64_t count, uint64_t
                               items[i].output, out_stride, scratch, size_t(scratch_bytes));
                 }
             }
-        } else if (steps > gemv_limit || any_q4k_soa) {
+        } else if (steps > gemv_limit || any_soa_no_gemv) {
             op_span(value, scratch, size_t(scratch_bytes), "a linear scratch");
             // Several half GEMMs of one row range used to round those rows once per matrix. Round once
             // when every item reads the same rows (same pointer, width and stride); each product is then

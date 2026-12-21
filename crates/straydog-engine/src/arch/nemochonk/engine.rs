@@ -298,6 +298,8 @@ struct Work {
     routed_sum: Buffer,     // [batch, 768]
     routed_normed: Buffer,  // [batch, 768]
     routed_up: Buffer,      // [batch, width]
+    moe_ar_part: Buffer,    // [width + 768]: packed [shared_out, routed_part] for single decode AllReduce
+    moe_ar_sum: Buffer,     // [width + 768]: reduced [shared_sum, routed_sum] for single decode AllReduce
     moe_product: Buffer,    // [moe_routes_cap, expert_ff_share]
     moe_tables: Buffer,     // metadata buffer for grouped MoE
     moe_gtok: Buffer,       // [moe_routes_cap] i32
@@ -1146,6 +1148,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 routed_sum: floats(&mut gpu, b * hp.latent_size)?,
                 routed_normed: floats(&mut gpu, b * hp.latent_size)?,
                 routed_up: floats(&mut gpu, b * w)?,
+                moe_ar_part: floats(&mut gpu, w + hp.latent_size)?,
+                moe_ar_sum: floats(&mut gpu, w + hp.latent_size)?,
                 moe_product: floats(&mut gpu, moe_routes_cap * expert_ff_share)?,
                 moe_tables: gpu.buffer((hp.experts * 16).max(4096) as u64)?,
                 moe_gtok: floats(&mut gpu, moe_routes_cap)?,
@@ -2027,6 +2031,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 Ok(())
             }
             FfnKind::Moe { .. } => {
+                // On 1-token multi-GPU decode, pack [shared_out (width), routed_part (768)] into
+                // one contiguous buffer so both reduce in ONE single PCIe AllReduce instead of two,
+                // then both shards compute routed_norm -> latent_up + shared_sum in parallel.
+                let combined_ar = multi && n == 1 && is_decode && (w as usize + hp.latent_size) <= link_cap;
+
                 // 5a. Pre-FFN HC read + Shared expert (`up_shexp` -> clamped_relu2 -> `down_shexp`).
                 for shard in &mut self.shards {
                     let lw = &shard.layers[&l];
@@ -2049,7 +2058,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         hp.relu_clamp,
                         shard.work.ffn_hidden.base(),
                     )?;
-                    linear_opt(&mut shard.gpu, dn_sh, shard.work.ffn_hidden.base(), dn_sh.cols, n as u64, shard.work.shared_out.base(), w, &shard.work.scratch, half)?;
+                    let shared_dst = if combined_ar { shard.work.moe_ar_part.base() } else { shard.work.shared_out.base() };
+                    linear_opt(&mut shard.gpu, dn_sh, shard.work.ffn_hidden.base(), dn_sh.cols, n as u64, shared_dst, w, &shard.work.scratch, half)?;
                 }
 
                 // 5b. Routed experts in 768-dim latent space.
@@ -2058,7 +2068,13 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     for shard in &mut self.shards {
                         let lw = &shard.layers[&l];
                         let tbl = lw.resident_table.as_ref().unwrap();
-                        let dst = if multi { shard.work.routed_part.base() } else { shard.work.routed_sum.base() };
+                        let dst = if combined_ar {
+                            shard.work.moe_ar_part.at(w as usize)
+                        } else if multi {
+                            shard.work.routed_part.base()
+                        } else {
+                            shard.work.routed_sum.base()
+                        };
                         shard.gpu.nemo_experts_2role(
                             None,
                             Some((tbl.base(), hp.experts as u64, shard.work.route_ids.base())),
@@ -2233,6 +2249,38 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             store.set_streaming(&mut shard.gpu, false)?;
                         }
                     }
+                }
+
+                if combined_ar {
+                    // Single combined PCIe AllReduce for [shared_out (width), routed_part (768)]!
+                    let total_w = w as usize + hp.latent_size;
+                    sum_shards(&mut self.shards, linked, link_cap, 1, total_w, half, |s| {
+                        (s.work.moe_ar_part.base() as P, s.work.moe_ar_sum.base())
+                    })?;
+                    // Both shards run routed_norm -> latent_up + shared_sum -> HC write in parallel.
+                    for shard in &mut self.shards {
+                        let lw = &shard.layers[&l];
+                        shard.gpu.rms_norm(
+                            shard.work.moe_ar_sum.at(w as usize) as P,
+                            lw.ffn_routed_norm.as_ref().unwrap(),
+                            1,
+                            hp.latent_size as u64,
+                            hp.rms_eps,
+                            shard.work.routed_normed.base(),
+                        )?;
+                        let lat_up = lw.ffn_latent_up.as_ref().unwrap();
+                        linear_opt(&mut shard.gpu, lat_up, shard.work.routed_normed.base(), hp.latent_size as u64, 1, shard.work.routed_up.base(), w, &shard.work.scratch, half)?;
+                        shard.gpu.add(shard.work.routed_up.base(), w, shard.work.moe_ar_sum.base())?;
+                        shard.gpu.nemo_hc_write(
+                            shard.work.streams.base(),
+                            1,
+                            w,
+                            lw.hc_ffn_mix.as_ref().unwrap().base(),
+                            lw.hc_ffn_write.as_ref().unwrap().base(),
+                            shard.work.moe_ar_sum.base(),
+                        )?;
+                    }
+                    return Ok(());
                 }
 
                 // 5c. All-reduce routed [n, 768] across TP shards (only 3 KiB on decode!).

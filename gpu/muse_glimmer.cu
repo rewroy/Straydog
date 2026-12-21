@@ -4659,6 +4659,17 @@ template <> struct DenseUnit<8> { // Q8_0
         for (int i = 0; i < 4; ++i) { qs[i] = q0[i]; qs[4 + i] = q1[i]; }
         d = dw_u16(b);
     }
+    __device__ void load_soa(const uint8_t* data, size_t tile, size_t unit, size_t units, unsigned lane) {
+        const uint8_t* tb = data + (tile * units + unit) * Q8_SOA_UNIT_BYTES;
+        const unsigned r = lane & 15u;
+        const unsigned half = lane >> 4;
+        const uint32_t d_pair = *reinterpret_cast<const uint32_t*>(tb + size_t(r) * 4);
+        d = half ? (d_pair >> 16) : (d_pair & 0xffffu);
+        const moe_word4 q0 = dw_u128(tb + 64 + size_t(lane) * 16);
+        const moe_word4 q1 = dw_u128(tb + 576 + size_t(lane) * 16);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) { qs[i] = q0[i]; qs[4 + i] = q1[i]; }
+    }
     __device__ void decode(int p, uint32_t (&out)[4]) const {
         const uint32_t scale = d | (d << 16), bias = 0xE480E480u;
         #pragma unroll
@@ -4905,7 +4916,7 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_kernel(
     const int total_steps = int(cols / DW_BLOCK_K);
     const int total_units = total_steps / per_unit;
     Unit next_u, cur_u;
-    if constexpr (SOA && kind == 12) {
+    if constexpr (SOA && (kind == 12 || kind == 8)) {
         next_u.load_soa(it.data, safe_tile, 0, size_t(total_units), unsigned(lane));
     } else {
         next_u.load(w_row, 0, half);
@@ -4927,7 +4938,7 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_kernel(
     for (int u = 0; u < total_units; ++u) {
         cur_u = next_u;
         if (u + 1 < total_units) {
-            if constexpr (SOA && kind == 12) {
+            if constexpr (SOA && (kind == 12 || kind == 8)) {
                 next_u.load_soa(it.data, safe_tile, size_t(u + 1), size_t(total_units), unsigned(lane));
             } else {
                 next_u.load(w_row, size_t(u + 1), half);
@@ -5047,7 +5058,7 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_vec1_kernel(
 
     const int total_units = int(cols / SPAN);
     Unit next_u, cur_u;
-    if constexpr (SOA && kind == 12) {
+    if constexpr (SOA && (kind == 12 || kind == 8)) {
         next_u.load_soa(it.data, safe_tile, 0, size_t(total_units), unsigned(lane));
     } else {
         next_u.load(w_row, 0, half);
@@ -5061,7 +5072,7 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_vec1_kernel(
         cur_u = next_u;
         const int buf = u & 1;
         if (u + 1 < total_units) {
-            if constexpr (SOA && kind == 12) {
+            if constexpr (SOA && (kind == 12 || kind == 8)) {
                 next_u.load_soa(it.data, safe_tile, size_t(u + 1), size_t(total_units), unsigned(lane));
             } else {
                 next_u.load(w_row, size_t(u + 1), half);
@@ -5460,6 +5471,7 @@ bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in
     const LinkTail lt = tail ? *tail : LinkTail{};
 #if defined(__HIPCC__)
     bool all_q4k_soa = (kind == 12);
+    bool all_q8_soa = (kind == 8 && d.muse_q8_soa);
     if (kind == 12) {
         bool can_all = true;
         bool any_existing_soa = false;
@@ -5488,6 +5500,38 @@ bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in
             if (any_existing_soa) return false;
         }
         if (all_q4k_soa && steps == 1 && d.q4k_fast_vec1 && launch_q4k_soa_fp16_vec1(d, list, cols, input, tail, lora)) {
+            return true;
+        }
+    } else if (kind == 8 && d.muse_q8_soa) {
+        bool can_all = true;
+        bool any_existing_soa = false;
+        for (int i = 0; i < list.count; ++i) {
+            const bool already = q8_is_soa_range(d, list.items[i].data, list.items[i].rows, cols);
+            any_existing_soa |= already;
+            can_all &= already || q8_can_repack_soa(d, list.items[i].data, list.items[i].rows, cols);
+        }
+        if (can_all) {
+            for (int i = 0; i < list.count; ++i) {
+                if (!q8_is_soa_range(d, list.items[i].data, list.items[i].rows, cols)) {
+                    all_q8_soa &= q8_maybe_repack_soa(d, list.items[i].data, list.items[i].rows, cols);
+                }
+            }
+        } else {
+            all_q8_soa = false;
+            if (any_existing_soa && list.count > 1 && !tail) {
+                for (int i = 0; i < list.count; ++i) {
+                    DenseWmmaList single{};
+                    single.count = 1;
+                    single.items[0] = list.items[i];
+                    if (!launch_dense_q_wmma_group(d, kind, single, cols, input, input_stride, steps, nullptr, lora)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if (any_existing_soa) return false;
+        }
+        if (all_q8_soa && steps == 1 && d.q4k_fast_vec1 && launch_q8_soa_sdot4_vec1(d, list, cols, input, tail, lora)) {
             return true;
         }
     }
@@ -5536,6 +5580,11 @@ bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in
         else if (waves == 1) { SD_DW_HIP_W_SOA(12, 1, 32, true) }
         else if (waves == 2) { SD_DW_HIP_W_SOA(12, 2, 64, true) }
         else { SD_DW_HIP_W_SOA(12, 4, 128, true) }
+    } else if (kind == 8 && all_q8_soa) {
+        if (steps == 1) { SD_DW_HIP_VEC1(8, true) }
+        else if (waves == 1) { SD_DW_HIP_W_SOA(8, 1, 32, true) }
+        else if (waves == 2) { SD_DW_HIP_W_SOA(8, 2, 64, true) }
+        else { SD_DW_HIP_W_SOA(8, 4, 128, true) }
     } else switch (kind) {
         case 1:  SD_DW_HIP(1)  break;
         case 8:  SD_DW_HIP(8)  break;
@@ -5704,6 +5753,7 @@ int sd_op_muse_post_add_pre_norm(void* handle, const float* sub_out, const float
             d.q4k_prepacked_input = out_normed;
             d.q4k_prepacked_cols = size_t(width);
             d.q4k_prepacked_slot = 0;
+            d.q4k_prepacked_is_q8 = false;
         }
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -6216,6 +6266,7 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
                 d.q4k_prepacked_input = out;
                 d.q4k_prepacked_cols = size_t(heads) * 128;
                 d.q4k_prepacked_slot = 0;
+                d.q4k_prepacked_is_q8 = false;
             }
         }
         return 0;
@@ -6395,6 +6446,7 @@ int sd_op_muse_post_add_pre_norm_part(void* handle, int channel, const float* su
             d.q4k_prepacked_input = out_normed;
             d.q4k_prepacked_cols = size_t(width);
             d.q4k_prepacked_slot = 0;
+            d.q4k_prepacked_is_q8 = false;
         }
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -7702,9 +7754,11 @@ int sd_op_muse_swiglu_q8_linear(void* handle, const float* gate, const float* up
 int sd_muse_fast_vec1(void* handle, int on) {
     try {
         auto& d = device(handle);
+        d.muse_q8_soa = true;
         d.q4k_fast_vec1 = (on != 0);
         d.q4k_prepacked_input = nullptr;
         d.q4k_prepacked_cols = 0;
+        d.q4k_prepacked_is_q8 = false;
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
@@ -7719,11 +7773,12 @@ int sd_op_muse_fused_gate_up_swiglu(void* handle,
         auto& d = device(handle);
         if (!rows || !cols) return 0;
 #if defined(__HIPCC__)
-        if (gate_kind != 12 || up_kind != 12 || !d.rdna4 || (rows % 32) != 0 || (cols % 256) != 0 ||
+        if (!((gate_kind == 12 && up_kind == 12) || (gate_kind == 8 && up_kind == 8)) ||
+            !d.rdna4 || (rows % 32) != 0 || (cols % 256) != 0 ||
             (reinterpret_cast<uintptr_t>(input) % 16) != 0) {
             return 1;
         }
-        const size_t rb = matrix_row_bytes(12, cols);
+        const size_t rb = matrix_row_bytes(gate_kind, cols);
         op_span(d, gate_weights, checked_product({rows, uint64_t(rb)}), "muse_fused_gate_up_swiglu gate");
         op_span(d, up_weights, checked_product({rows, uint64_t(rb)}), "muse_fused_gate_up_swiglu up");
         op_span(d, input, checked_floats({cols}), "muse_fused_gate_up_swiglu input");
@@ -7733,11 +7788,18 @@ int sd_op_muse_fused_gate_up_swiglu(void* handle,
             op_span(d, lora_a, size_t(checked_product({lora_rank, rows})) * 4, "muse_fused_gate_up_swiglu lora_a");
             op_span(d, lora_t_out, size_t(lora_rank) * 4, "muse_fused_gate_up_swiglu lora_t_out");
         }
-        if (launch_q4k_soa_fused_gate_up_swiglu(
+        const bool ok = (gate_kind == 12)
+            ? launch_q4k_soa_fused_gate_up_swiglu(
                 d, static_cast<const uint8_t*>(gate_weights), static_cast<const uint8_t*>(up_weights),
                 size_t(rows), size_t(cols), input, hidden_out,
                 (lora_a && lora_rank > 0) ? lora_a : nullptr, uint32_t(lora_rank),
-                (lora_a && lora_rank > 0) ? lora_t_out : nullptr)) {
+                (lora_a && lora_rank > 0) ? lora_t_out : nullptr)
+            : launch_q8_soa_fused_gate_up_swiglu(
+                d, static_cast<const uint8_t*>(gate_weights), static_cast<const uint8_t*>(up_weights),
+                size_t(rows), size_t(cols), input, hidden_out,
+                (lora_a && lora_rank > 0) ? lora_a : nullptr, uint32_t(lora_rank),
+                (lora_a && lora_rank > 0) ? lora_t_out : nullptr);
+        if (ok) {
             return 0;
         }
 #else

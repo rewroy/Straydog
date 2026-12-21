@@ -126,6 +126,7 @@ void* create_hybrid_moe(Device& d, void* const* pointers, const int* kinds, cons
         if (found == d.allocations.end() || found->second != rows[i + 3] * row_bytes)
             throw std::runtime_error("invalid hybrid MoE dense operand size");
         dense[i] = {static_cast<const uint8_t*>(pointers[i]), row_bytes, rows[i + 3], cols[i + 3], 0, 0, 0, kinds[i]};
+        if (i < 3 && kinds[i] == 8 && pointers[i]) d.q8_no_repack.insert(static_cast<const uint8_t*>(pointers[i]));
     }
     for (size_t expert = 0; expert < experts; ++expert)
         for (size_t role = 0; role < 3; ++role) plan->weights.push_back(routed[role]);
