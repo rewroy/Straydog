@@ -832,7 +832,8 @@ __global__ void __launch_bounds__(128) nemo_gdp_chunk_scan_kernel(
         __syncthreads();
 
         // 1. P[s, col] = K[s] . S[:, col] across 8 halves of 16 keys each.
-        #pragma unroll
+        // Keep the outer loop un-unrolled so LLVM does not hoist all 256 sK loads into VGPRs (eliminates 400B spill).
+        #pragma unroll 1
         for (unsigned s = 0; s < 16; ++s) {
             float acc = 0.0f;
             #pragma unroll
@@ -885,10 +886,10 @@ __global__ void __launch_bounds__(128) nemo_gdp_chunk_scan_kernel(
 
         // 4. State update: S = g_end * S + sum_s (e[s] * K[s]) (x) C[s]
         const float ghi = s_ghi, glo = s_glo;
-        #pragma unroll
+        #pragma unroll 1
         for (unsigned i = 0; i < 16; ++i) {
             float delta = 0.0f;
-            #pragma unroll
+            #pragma unroll 4
             for (unsigned s = 0; s < 16; ++s) {
                 delta = fmaf(se[s] * sK[s][key_base + i], sC[s][vc], delta);
             }
