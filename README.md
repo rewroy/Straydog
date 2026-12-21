@@ -8,8 +8,9 @@
 # Straydog
 
 A local inference engine with an OpenAI-compatible server, packaged as one executable per GPU
-backend. It serves pinned GGUF bundles of **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash-1214**,
-**Qwen4-35B-A3B** and **Inkling-2-Mini**, and **NemoChonk-Nano-95B-A7B-Preview** from its GGUF files.
+backend. It serves pinned GGUF bundles of **DeepSeek-V4.1-Flash-1214**, **Qwen3.8-Flash-Next**,
+**Qwen4-35B-A3B**, **Muse-Glimmer-1.5-30B**, and **NemoChonk-Nano-95B-A7B-Preview** (plus unpinned
+local GGUF files of those architectures).
 
 Supported platforms:
 - **Linux + AMD GPUs (ROCm)** — primary ROCm/HIP target (RDNA4 by default).
@@ -46,8 +47,8 @@ straydog
 
 `straydog setup` lists the pinned bundles that can run on your machine, recommends one, checks free
 disk space, resumes or verifies existing files, fetches optional extras (DSpark and vision for
-DeepSeek-V4.1; MTP or DFlash2 and vision for Qwen3.8; DFlash2 and vision for Qwen4), and writes `config.toml` in the platform's
-config directory.
+DeepSeek-V4.1; MTP or DFlash2 and vision for Qwen3.8; DFlash2 and vision for Qwen4 and
+Muse-Glimmer-1.5-30B), and writes `config.toml` in the platform's config directory.
 
 Every interactive prompt also has a CLI flag for scripting:
 
@@ -87,9 +88,13 @@ straydog -m ~/models/qwen4 -gpu 0,1 --api-key-file ~/.straydog-key
 straydog fetch-dflash --model-draft ~/models/qwen4-dflash2 --model-name Qwen4-35B-A3B
 straydog -m ~/models/qwen4 -md ~/models/qwen4-dflash2 -gpu 0,1 --api-key-file ~/.straydog-key
 
-# Inkling-2-Mini (whole in VRAM; with two GPUs each runs half of every layer)
-straydog fetch -m ~/models/inkling --model-name Inkling-2-Mini --quant UD-Q4_K_XL
-straydog -m ~/models/inkling -gpu 0,1 --api-key-file ~/.straydog-key
+# Muse-Glimmer-1.5-30B (fetches bundle, DFlash2 drafter, and vision projector)
+straydog fetch -m ~/models/muse --model-name Muse-Glimmer-1.5-30B --quant UD-Q4_K_XL
+straydog -m ~/models/muse -gpu 0,1 --api-key-file ~/.straydog-key
+
+# NemoChonk-Nano-95B-A7B-Preview (53.4 GB, two shards)
+straydog fetch -m ~/models/nemochonk --model-name NemoChonk-Nano-95B-A7B-Preview --quant UD-Q4_K_XL
+straydog -m ~/models/nemochonk -gpu 0,1 --api-key-file ~/.straydog-key
 ```
 
 Before they download, `straydog setup` and the `fetch` commands read one small file from this repository's
@@ -127,27 +132,29 @@ recommended ahead of ISTA-DASLab bundles by `straydog setup`.
 | | ISTA-DASLab | `IQ2_XS` | 68.0 GB | |
 | | ISTA-DASLab | `Q2_0` | 66.4 GB | fastest |
 | Qwen4-35B-A3B | Unsloth | `UD-Q4_K_XL` | 37.2 GB | Apache-2.0; MTP layer in the model's GGUF |
-| Inkling-2-Mini | Unsloth | `UD-Q4_K_XL` | 17.6 GB | Apache-2.0; whole in VRAM |
-| | Unsloth | `UD-Q8_K_XL` | 22.9 GB | |
+| Muse-Glimmer-1.5-30B | Unsloth | `UD-Q4_K_XL` | 15.7 GB | Apache-2.0; DFlash2 (11 drafts default) + Vision + LoRA |
+| | Unsloth | `Q8_0` | 29.6 GB | Apache-2.0; DFlash2 (`Q8_0`) + Vision + LoRA |
+| NemoChonk-Nano-95B-A7B-Preview | Unsloth | `UD-Q4_K_XL` | 53.4 GB | 2 shards; reasoning (`[THINK]`) + tool calls; up to 1M ctx |
 
-NemoChonk-Nano-95B-A7B-Preview is not pinned yet: give Unsloth's `UD-Q4_K_XL` files (53.4 GB, two
-shards) as `-m`, and it starts as a `local` bundle. Its reasoning (`[THINK]`) and tool calls come back
-as OpenAI reasoning and tool calls, `reasoning_effort` takes `low`, `high` (the default) or `max`, and
-`--ctx-size` goes up to 1,048,576 (K/V in host memory where VRAM cannot hold it).
-
-Muse-Glimmer-1.5-30B is not pinned either: give its `UD-Q4_K_XL` (15.7 GB) or `Q8_0` (29.6 GB) GGUF as `-m`. A
-DFlash2 drafter (`dflash-*.gguf`) and a vision projector (`mmproj-*.gguf`) in the same folder are picked up: it proposes up
-to 11 drafts a pass (`--draft-max`, up to 15), reads images, and `--ctx-size` goes up to 1,048,576.
+For **Muse-Glimmer-1.5-30B**, `straydog setup` and `straydog fetch` fetch the pinned companion
+DFlash2 drafter (`dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` or `Q8_0.gguf`, up to 11 drafts a pass by
+default via `--draft-max`, up to 15; `--no-dflash` to skip) and vision projector
+(`mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`) alongside the model (`--ctx-size` up to 1,048,576).
 A LoRA adapter for it (a GGUF file of `general.type = adapter`) is added with `--lora FILE`, or `--lora-scaled FILE SCALE`
 at another strength; either can be repeated. Its terms on `attn_output`, `ffn_down` and the token embedding are added to those
 weights' outputs, and the model's own files are left as they are; an adapter that changes any other weight is refused. Saved
 prompts and kept conversations of a start with adapters are kept apart from those without.
 
-DeepSeek-V4.1-Flash-1017's bundles (Unsloth `UD-IQ1_M` and `UD-IQ2_XXS`, ISTA-DASLab `IQ2_XXS` and
-`IQ2_XS`) stay pinned: an installation that has one starts checked as before, with its DSpark drafter
-and vision encoder. `straydog setup` no longer offers or recommends them, and sets one up only when
-its model is named. Settings written by `0.1.3` and earlier (`GSQ-RCO-IQ2_XXS`, `GSQ-RCO-IQ2_XS`,
-`DeepSeek-V4.1-Flash`) continue to map to the corresponding ISTA-DASLab bundles automatically.
+For **NemoChonk-Nano-95B-A7B-Preview**, reasoning (`[THINK]`) and tool calls come back as OpenAI
+reasoning and tool calls, `reasoning_effort` takes `low`, `high` (the default) or `max`, and
+`--ctx-size` goes up to 1,048,576 (K/V in host memory where VRAM cannot hold it).
+
+Retired models — **DeepSeek-V4.1-Flash-1017** (Unsloth `UD-IQ1_M` and `UD-IQ2_XXS`, ISTA-DASLab
+`IQ2_XXS` and `IQ2_XS`) and **Inkling-2-Mini** (Unsloth `UD-Q4_K_XL` 17.6 GB and `UD-Q8_K_XL`
+22.9 GB) — stay pinned so existing installations continue to start checked as before. `straydog setup`
+no longer offers or recommends them, and sets one up only when its model is named. Settings written
+by `0.1.3` and earlier (`GSQ-RCO-IQ2_XXS`, `GSQ-RCO-IQ2_XS`, `DeepSeek-V4.1-Flash`) continue to map
+to the corresponding ISTA-DASLab bundles automatically.
 
 GGUF files of these models that no release pins (another quantization, a file you made) start too:
 give their directory (or one of their files) as `-m`. They must be the model's architecture at a size
@@ -175,6 +182,11 @@ that they are unchanged while served.
   up to 7 drafts per pass. Served on two R9700 without a temperature it decodes code at 363 tok/s
   against MTP's 290 and math at 435 against 351, but agent sessions at 257 against 283 and Japanese at
   260 against 307, so MTP stays the default.
+- **Muse-Glimmer DFlash2 & Vision (`dflash/` and `mmproj/`)**: Prebuilt pinned GGUF companion
+  drafter (`dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` 1.88 GB for `UD-Q4_K_XL`, or `Q8_0.gguf`
+  2.96 GB for `Q8_0`; 11 drafts per pass by default via `--draft-max`, up to 15) and vision
+  projector (`mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`, 2.06 GB), fetched automatically by
+  `straydog setup` and `straydog fetch`.
 - **DeepSeek-V4.1 DSpark**: 8.0 GB three-stage block drafter downloaded into `dspark/` by `setup`
   and `fetch` and picked up automatically (`DS41_DSPARK=0` disables it).
 - **Vision**: `fetch` / `setup` builds DeepSeek-V4.1's vision encoder from the official checkpoint

@@ -21,7 +21,7 @@ pub use settings::{write_settings, Settings, Written};
 /// The options of `straydog setup`.
 #[derive(Args, Debug, Clone, Default)]
 pub struct SetupArgs {
-    /// The model to set up (Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash-1214, Qwen4-35B-A3B or Inkling-2-Mini; DeepSeek-V4.1-Flash-1017, offered no more, to set up an installation of it again): alone, its best bundle for this machine
+    /// The model to set up (DeepSeek-V4.1-Flash-1214, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Muse-Glimmer-1.5-30B or NemoChonk-Nano-95B-A7B-Preview; retired models DeepSeek-V4.1-Flash-1017 and Inkling-2-Mini when named): alone, its best bundle for this machine
     #[arg(long, value_name = "NAME")]
     pub model_name: Option<String>,
     /// The provider whose bundle to set up (ISTA-DASLab or Unsloth)
@@ -54,9 +54,12 @@ pub struct SetupArgs {
     /// Get the MTP drafter (Qwen3.8) even where this machine's VRAM would leave it out by default
     #[arg(long, conflicts_with = "no_mtp")]
     pub mtp: bool,
-    /// Get the DFlash2 block-diffusion drafter (Qwen3.8, ~1.2 GB, Apache-2.0) instead of MTP
+    /// Get the DFlash2 block-diffusion drafter (Qwen3.8 / Qwen4) instead of MTP
     #[arg(long, conflicts_with = "mtp")]
     pub dflash: bool,
+    /// Leave out the companion DFlash2 GGUF drafter (Muse-Glimmer-1.5-30B)
+    #[arg(long, conflicts_with = "dflash")]
+    pub no_dflash: bool,
     /// Unsloth's Qwen3.8 bundles: the engram table to read, BF16 (102.4 GB, lossless), Q8_0 (54.4 GB), Q5_1 (38.4 GB) or IQ4_NL
     /// (28.8 GB, the bundle's own), fetched into the model's engram folder, which its bundles share [default: the bundle's own]
     #[arg(long, value_name = "PRECISION")]
@@ -115,14 +118,21 @@ pub struct Pinned;
 
 impl Provision for Pinned {
     fn fetch(&self, place: &Place, entry: &Entry, extras: &[Extra], offline: bool, progress: straydog_provision::Progress) -> Result<(), String> {
-        let wanted = Extras { dspark: extras.contains(&Extra::Dspark), vision: extras.contains(&Extra::Vision), table: entry.table.clone() };
+        let wanted = Extras {
+            dspark: extras.contains(&Extra::Dspark),
+            dflash: extras.contains(&Extra::Dflash),
+            vision: extras.contains(&Extra::Vision),
+            table: entry.table.clone(),
+        };
         straydog_provision::fetch_extras(&place.bundle, entry.id, offline, Some(&place.data), wanted, progress)?;
         // (the drafter is built from tensors fetched for it: offline, only one already built is authenticated)
         if entry.sidecar(Extra::Mtp).is_some_and(|mtp| extras.contains(&Extra::Mtp) && (!offline || place.drafter.join(&mtp.file).is_file())) {
             let path = straydog_provision::fetch_drafter(&place.drafter, false, progress)?;
             println!("verified {}", path.display());
         }
-        if entry.sidecar(Extra::Dflash).is_some_and(|df| extras.contains(&Extra::Dflash) && (!offline || place.drafter.join(&df.file).is_file())) {
+        if !entry.id.is_on_demand()
+            && entry.sidecar(Extra::Dflash).is_some_and(|df| extras.contains(&Extra::Dflash) && (!offline || place.drafter.join(&df.file).is_file()))
+        {
             let path = straydog_provision::fetch_dflash(&place.drafter, entry.id.model, false, progress)?;
             println!("verified {}", path.display());
         }
@@ -356,10 +366,11 @@ pub fn run(args: &SetupArgs, machine: &Machine, entries: &[Entry], defaults: &De
             Extra::Dspark => args.no_dspark,
             Extra::Vision => args.no_vision,
             Extra::Mtp => args.no_mtp || args.dflash,
+            Extra::Dflash if entry.id.is_on_demand() => args.no_dflash,
             Extra::Dflash => !args.dflash,
         };
         // (a drafter only costs VRAM's slots where the budget is small: it is not offered as the default there)
-        let pays = !matches!(sidecar.kind, Extra::Mtp | Extra::Dflash) || catalog::drafter_pays(machine);
+        let pays = !matches!(sidecar.kind, Extra::Mtp | Extra::Dflash) || entry.id.is_on_demand() || catalog::drafter_pays(machine);
         let purpose = if pays { sidecar.purpose } else { "no faster at this VRAM" };
         let wanted = if left_out {
             false
@@ -429,7 +440,9 @@ pub fn run(args: &SetupArgs, machine: &Machine, entries: &[Entry], defaults: &De
         provision.fetch(&place, entry, &extras, args.offline, progress)?;
     }
 
-    let drafter_extra = [Extra::Dflash, Extra::Mtp].into_iter().find(|extra| extras.contains(extra));
+    let drafter_extra = (!entry.id.is_on_demand())
+        .then(|| [Extra::Dflash, Extra::Mtp].into_iter().find(|extra| extras.contains(extra)))
+        .flatten();
     // (a model whose GGUF holds its MTP layer drafts with it unless told not to: the drafter is the model's own folder)
     let model_draft = if entry.mtp_in_model() {
         (!args.no_mtp).then(|| place.bundle.clone())
@@ -730,7 +743,7 @@ mod tests {
         assert!(said.contains("2 x GPU (31.9 GiB each)") || said.contains("GPUs (ROCm/HIP)"), "{said}");
         let first = said.lines().find(|line| line.contains("1) ")).unwrap_or_default();
         assert!(first.contains("DeepSeek-V4.1-Flash-1214") && first.contains("Unsloth") && first.contains("UD-IQ1_M") && first.contains("recommended"), "{said}");
-        assert!(said.contains("Please give a number from 1 to 13."), "{said}");
+        assert!(said.contains("Please give a number from 1 to 14."), "{said}");
         assert_eq!(outcome.bundle, straydog_engine::bundle::Id { model: straydog_engine::bundle::DEEPSEEK_1214, provider: straydog_engine::bundle::UNSLOTH, quant: "UD-IQ1_M" });
         assert_eq!(outcome.extras, [Extra::Vision]);
         assert_eq!(outcome.place.bundle, root.join("models").join("DeepSeek-V4.1-Flash-1214").join("Unsloth-UD-IQ1_M"));
@@ -798,7 +811,7 @@ mod tests {
         // a bundle this machine cannot run, a bundle nobody pinned, a model and bundle that disagree, no machine at all
         let error = ask(SetupArgs { quant: Some("GSQ-RCO-IQ2_XXS".into()), ..SetupArgs::default() }, &small).unwrap_err();
         assert!(error.contains("cannot run") && error.contains("12 GiB"), "{error}");
-        assert!(ask(SetupArgs { quant: Some("Q8_0".into()), ..SetupArgs::default() }, &small).unwrap_err().contains("unknown bundle Q8_0"));
+        assert!(ask(SetupArgs { quant: Some("Q7_0".into()), ..SetupArgs::default() }, &small).unwrap_err().contains("unknown bundle Q7_0"));
         assert!(ask(SetupArgs { quant: Some("Q2_0".into()), model_name: Some("DeepSeek-V4.1-Flash".into()), ..SetupArgs::default() }, &small).is_err());
         // a model no longer supported
         assert!(ask(SetupArgs { model_name: Some("Qwen3.6-35B-A3B".into()), ..SetupArgs::default() }, &small).unwrap_err().contains("unknown model"));
@@ -821,10 +834,15 @@ mod tests {
         let entries = catalog::pinned().unwrap();
         let listed = listing(&entries, &two_r9700s());
         let bundles = listed["bundles"].as_array().unwrap();
-        // (all but a retired model's: DeepSeek-V4.1-Flash-1017's four)
+        // (all but retired models': DeepSeek-V4.1-Flash-1017's four and Inkling-2-Mini's two)
         assert_eq!(bundles.len(), entries.iter().filter(|entry| entry.offered()).count());
-        assert_eq!(bundles.len(), entries.len() - 4);
-        assert!(bundles.iter().all(|bundle| bundle["model"] != "DeepSeek-V4.1-Flash-1017"));
+        assert_eq!(bundles.len(), entries.len() - 6);
+        assert!(bundles.iter().all(|bundle| bundle["model"] != "DeepSeek-V4.1-Flash-1017" && bundle["model"] != "Inkling-2-Mini"));
+        let muse_q4 = bundles.iter().find(|bundle| bundle["model"] == "Muse-Glimmer-1.5-30B" && bundle["quant"] == "UD-Q4_K_XL")
+            .expect("Muse-Glimmer-1.5-30B UD-Q4_K_XL in listing");
+        assert!(muse_q4["extras"].as_array().unwrap().iter().any(|extra| extra["name"] == "dflash"));
+        assert!(muse_q4["extras"].as_array().unwrap().iter().any(|extra| extra["name"] == "vision"));
+        assert!(bundles.iter().any(|bundle| bundle["model"] == "NemoChonk-Nano-95B-A7B-Preview" && bundle["quant"] == "UD-Q4_K_XL"));
         let recommended: Vec<_> = bundles.iter().filter(|bundle| bundle["recommended"] == true).collect();
         assert_eq!(recommended.len(), 1);
         assert_eq!((recommended[0]["provider"].as_str(), recommended[0]["quant"].as_str()), (Some("Unsloth"), Some("UD-IQ1_M")));
@@ -842,7 +860,10 @@ mod tests {
         assert_eq!((q38["provider"].as_str(), q38["creator"].as_str()), (Some("ISTA-DASLab"), Some("Qwen")));
         // each bundle's most context: its model's, whatever this machine is recommended
         for bundle in bundles {
-            let most = if bundle["model"] == "DeepSeek-V4.1-Flash-1214" || bundle["model"] == "Inkling-2-Mini" { 1_048_576 } else { 262_144 };
+            let most = if matches!(
+                bundle["model"].as_str(),
+                Some("DeepSeek-V4.1-Flash-1214" | "Inkling-2-Mini" | "Muse-Glimmer-1.5-30B" | "NemoChonk-Nano-95B-A7B-Preview")
+            ) { 1_048_576 } else { 262_144 };
             assert_eq!(bundle["context_max"].as_u64(), Some(most), "{bundle}");
             assert!(bundle["context"].as_u64().unwrap() <= most);
         }

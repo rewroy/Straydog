@@ -24,7 +24,8 @@ pub const DEEPSEEK_1214: &str = "DeepSeek-V4.1-Flash-1214";
 /// Models whose bundles stay pinned, so that an installation that has one starts checked as before (its DSpark drafter and
 /// vision encoder too), but that setup no longer offers or recommends, nor sets up unless the model is named: a later release
 /// replaced them, and they are tested and measured no more.
-pub const RETIRED: [&str; 1] = [DEEPSEEK];
+/// Models whose bundles stay pinned for installations that have them, but which `straydog setup` no longer offers or recommends.
+pub const RETIRED: [&str; 2] = [DEEPSEEK, INKLING];
 /// Inkling-2-Mini, read on demand from its one GGUF (crate::arch::inkling2).
 pub const INKLING: &str = "Inkling-2-Mini";
 /// NemoChonk-Nano-95B-A7B-Preview, read on demand from its GGUF shards (crate::arch::nemochonk).
@@ -35,8 +36,8 @@ pub const MUSE_GLIMMER: &str = "Muse-Glimmer-1.5-30B";
 pub const ISTA: &str = "ISTA-DASLab";
 pub const UNSLOTH: &str = "Unsloth";
 
-/// Every pinned bundle: Qwen3.8's, DeepSeek-V4.1's, Qwen4's, then Inkling-2-Mini's.
-pub const BUNDLES: [Id; 17] = [
+/// Every pinned bundle: Qwen3.8's, DeepSeek-V4.1's, Qwen4's, Inkling-2-Mini's, Muse-Glimmer-1.5-30B's, and NemoChonk's.
+pub const BUNDLES: [Id; 20] = [
     Id { model: MODEL, provider: ISTA, quant: "Q2_0" },
     Id { model: MODEL, provider: ISTA, quant: "IQ2_XS" },
     Id { model: MODEL, provider: ISTA, quant: "IQ3_XXS" },
@@ -54,6 +55,9 @@ pub const BUNDLES: [Id; 17] = [
     Id { model: QWEN4, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
     Id { model: INKLING, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
     Id { model: INKLING, provider: UNSLOTH, quant: "UD-Q8_K_XL" },
+    Id { model: MUSE_GLIMMER, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
+    Id { model: MUSE_GLIMMER, provider: UNSLOTH, quant: "Q8_0" },
+    Id { model: NEMOCHONK, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
 ];
 
 /// The provider label of a bundle no release pins: the GGUF files of a directory given as the model, read as they are, with no pinned
@@ -294,7 +298,7 @@ pub struct Model {
     pub license_url: &'static str,
 }
 
-pub const MODELS: [Model; 5] = [
+pub const MODELS: [Model; 7] = [
     Model { name: MODEL, creator: "Qwen", license: "Qwen Community License 1.0",
             license_url: "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE" },
     Model { name: DEEPSEEK_1214, creator: "DeepSeek", license: "MIT",
@@ -305,6 +309,10 @@ pub const MODELS: [Model; 5] = [
             license_url: "https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/LICENSE" },
     Model { name: INKLING, creator: "Thinking Machines", license: "Apache-2.0",
             license_url: "https://huggingface.co/thinkingmachines/Inkling-2-Mini" },
+    Model { name: MUSE_GLIMMER, creator: "Meta", license: "Apache-2.0",
+            license_url: "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B" },
+    Model { name: NEMOCHONK, creator: "Mistral AI", license: "Mistral-5 Ecosystem Open-Weight License",
+            license_url: "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md" },
 ];
 
 /// The model `name` (as [`MODELS`] has it).
@@ -756,6 +764,9 @@ pub fn verity_files_in(root: &std::path::Path, id: Id) -> Result<Vec<(std::path:
     if let Some((dspark, path)) = dspark_in(root, id)? {
         files.push((path, dspark.asset, dspark.verity));
     }
+    if let Some((dflash, path)) = dflash_gguf_in(root, id)? {
+        files.push((path, dflash.asset, dflash.verity));
+    }
     if let Some((mmproj, path)) = mmproj_in(root, id)? {
         files.push((path, mmproj.asset, mmproj.verity));
     }
@@ -927,7 +938,10 @@ pub struct MmprojSource {
     pub path: String,
 }
 
-const MMPROJ_MANIFESTS: &[&str] = &[include_str!("assets_inkling2_mmproj.json")];
+const MMPROJ_MANIFESTS: &[&str] = &[
+    include_str!("assets_inkling2_mmproj.json"),
+    include_str!("assets_muse_glimmer_mmproj.json"),
+];
 
 impl MmprojSource {
     /// The projector as a bundle of one shard, to open ([`crate::pinned::Pinned::open`]) from the directory it lies in.
@@ -980,6 +994,70 @@ pub fn mmproj_directories(root: &std::path::Path) -> Vec<std::path::PathBuf> {
 pub fn mmproj_in(root: &std::path::Path, id: Id) -> Result<Option<(MmprojSource, std::path::PathBuf)>, String> {
     let Some(source) = mmproj_source(id)? else { return Ok(None) };
     let found = mmproj_directories(root).into_iter().map(|directory| directory.join(&source.asset.name)).find(|path| path.is_file());
+    Ok(found.map(|path| (source, path)))
+}
+
+/// The directory beside (or inside) a model's directory that holds its prebuilt DFlash2 GGUF drafter.
+pub const DFLASH_DIRECTORY: &str = "dflash";
+
+/// The pins of a prebuilt DFlash2 drafter GGUF fetched as it is from its repository (Muse-Glimmer-1.5-30B's).
+#[derive(Debug, Clone)]
+pub struct DflashGgufSource {
+    pub model: String,
+    pub asset: Asset,
+    pub verity: String,
+    pub repository: String,
+    pub revision: String,
+    /// The file's path in the repository.
+    pub path: String,
+}
+
+const DFLASH_GGUF_MANIFESTS: &[&str] = &[include_str!("assets_muse_glimmer_dflash.json")];
+
+/// The prebuilt DFlash2 GGUF drafter pinned for an on-demand bundle, if it has one.
+pub fn dflash_gguf_source(id: Id) -> Result<Option<DflashGgufSource>, String> {
+    if !id.is_on_demand() {
+        return Ok(None);
+    }
+    let pins = on_demand(id)?;
+    for raw in DFLASH_GGUF_MANIFESTS {
+        let manifest: Value = serde_json::from_str(raw).map_err(|exc| exc.to_string())?;
+        if manifest["model"] != pins.model.as_str() || manifest["architecture"] != pins.architecture.as_str() {
+            continue;
+        }
+        let item = &manifest["bundles"][id.quant];
+        if !item.is_object() {
+            continue;
+        }
+        let incomplete = "manifest DFlash2 GGUF source incomplete";
+        if manifest["schema"] != 1 || item["kind"] != "dflash" || item["architecture"] != DSPARK_ARCHITECTURE {
+            return Err("unsupported Straydog DFlash2 GGUF manifest".into());
+        }
+        let text = |value: &Value| value.as_str().map(str::to_string).ok_or(incomplete);
+        let repository = if item["repository"].is_string() { text(&item["repository"])? } else { text(&manifest["repository"])? };
+        let revision = if item["revision"].is_string() { text(&item["revision"])? } else { text(&manifest["revision"])? };
+        return Ok(Some(DflashGgufSource {
+            model: text(&manifest["model"])?,
+            asset: asset(item)?,
+            verity: verity_of(item)?,
+            repository,
+            revision,
+            path: text(&item["source_path"])?,
+        }));
+    }
+    Ok(None)
+}
+
+/// Where a model in `root` keeps its prebuilt DFlash2 GGUF drafter: `root/dflash`, beside `root`, or in `root` itself.
+pub fn dflash_gguf_directories(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    [Some(root.join(DFLASH_DIRECTORY)), root.parent().map(|parent| parent.join(DFLASH_DIRECTORY)), Some(root.to_path_buf()),
+     root.parent().map(std::path::Path::to_path_buf)].into_iter().flatten().collect()
+}
+
+/// The prebuilt DFlash2 GGUF drafter of the model in `root` and the file's path, when one is pinned and present.
+pub fn dflash_gguf_in(root: &std::path::Path, id: Id) -> Result<Option<(DflashGgufSource, std::path::PathBuf)>, String> {
+    let Some(source) = dflash_gguf_source(id)? else { return Ok(None) };
+    let found = dflash_gguf_directories(root).into_iter().map(|directory| directory.join(&source.asset.name)).find(|path| path.is_file());
     Ok(found.map(|path| (source, path)))
 }
 
@@ -1130,6 +1208,8 @@ fn on_demand_manifest_text(model: &str, provider: &str) -> Option<&'static str> 
         (DEEPSEEK, UNSLOTH) => Some(include_str!("assets_deepseek41.json")),
         (DEEPSEEK, ISTA) => Some(include_str!("assets_deepseek41_gsq.json")),
         (INKLING, UNSLOTH) => Some(include_str!("assets_inkling2.json")),
+        (MUSE_GLIMMER, UNSLOTH) => Some(include_str!("assets_muse_glimmer.json")),
+        (NEMOCHONK, UNSLOTH) => Some(include_str!("assets_nemochonk.json")),
         _ => None,
     }
 }
@@ -1556,7 +1636,11 @@ mod tests {
     #[test]
     fn a_bundles_context_limit_is_its_models() {
         for id in bundles() {
-            let expected = if id.model == DEEPSEEK || id.model == DEEPSEEK_1214 || id.model == INKLING { 1_048_576 } else { 262_144 };
+            let expected = if matches!(id.model, DEEPSEEK | DEEPSEEK_1214 | INKLING | MUSE_GLIMMER | NEMOCHONK) {
+                1_048_576
+            } else {
+                262_144
+            };
             assert_eq!(context_limit(id).unwrap(), expected, "{id}");
         }
         assert_eq!((context_limit(ds("IQ2_XS")).unwrap(), context_limit(qw("IQ3_S")).unwrap()), (1 << 20, 1 << 18));
@@ -1603,7 +1687,7 @@ mod tests {
         // 0.1.3's names: the GSQ-RCO files' quantizations, the model without its release
         assert_eq!(Id::find(None, None, "GSQ-RCO-IQ2_XXS"), Ok(Id { model: DEEPSEEK, provider: ISTA, quant: "IQ2_XXS" }));
         assert_eq!(Id::find(Some("DeepSeek-V4.1-Flash"), None, "UD-IQ1_M"), Id::find(Some(DEEPSEEK), None, "UD-IQ1_M"));
-        assert_eq!(models(), [MODEL, DEEPSEEK_1214, DEEPSEEK, QWEN4, INKLING]);
+        assert_eq!(models(), [MODEL, DEEPSEEK_1214, DEEPSEEK, QWEN4, INKLING, MUSE_GLIMMER, NEMOCHONK]);
         assert!(models().iter().all(|name| model(name).is_some()));
         assert_eq!(unsloth_qwen.to_string(), "Qwen3.8-Flash-Next / Unsloth / UD-IQ1_M");
         // a bundle's three labels name it alone
@@ -1660,7 +1744,11 @@ mod tests {
             }
             let tensors = footprint.dense + footprint.experts + footprint.tables;
             assert!(tensors <= files && files - tensors < files / 500, "{id}: {tensors} of {files}");
-            assert!(footprint.dense > 0 && footprint.experts > footprint.dense, "{id}");
+            if id.model == MUSE_GLIMMER {
+                assert!(footprint.dense > 0 && footprint.experts == 0, "{id}");
+            } else {
+                assert!(footprint.dense > 0 && footprint.experts > footprint.dense, "{id}");
+            }
         }
         // the state a token of context takes, which a model's bundles share: Qwen3.8's, the engine's own count (FP16 K/V and
         // the indexer keys of thirteen layers, 6.91 GiB at 262144, in host memory), DeepSeek-V4.1's compressed rows
@@ -1754,5 +1842,28 @@ mod tests {
         assert_eq!(vision_1214.repository, "deepseek-ai/DeepSeek-V4.1-Flash-1214");
         assert_eq!(vision_1214.tensors.len(), 306);
         assert_ne!(vision_1214.asset.sha256, vision_1017.asset.sha256);
+    }
+
+    #[test]
+    fn muse_glimmer_and_nemochonk_bundles_and_sidecars_are_pinned() {
+        let muse_q4 = Id { model: MUSE_GLIMMER, provider: UNSLOTH, quant: "UD-Q4_K_XL" };
+        let muse_q8 = Id { model: MUSE_GLIMMER, provider: UNSLOTH, quant: "Q8_0" };
+        let nemo_q4 = Id { model: NEMOCHONK, provider: UNSLOTH, quant: "UD-Q4_K_XL" };
+
+        assert_eq!(on_demand(muse_q4).unwrap().shards.len(), 1);
+        assert_eq!(on_demand(muse_q8).unwrap().shards.len(), 1);
+        assert_eq!(on_demand(nemo_q4).unwrap().shards.len(), 2);
+
+        let df_q4 = dflash_gguf_source(muse_q4).unwrap().expect("Muse UD-Q4_K_XL DFlash2");
+        let df_q8 = dflash_gguf_source(muse_q8).unwrap().expect("Muse Q8_0 DFlash2");
+        assert_eq!(df_q4.asset.name, "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf");
+        assert_eq!(df_q8.asset.name, "dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf");
+        assert!(dflash_gguf_source(nemo_q4).unwrap().is_none());
+
+        let mm = mmproj_source(muse_q4).unwrap().expect("Muse mmproj");
+        assert_eq!(mm.asset.name, "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf");
+        assert_eq!(mmproj_source(muse_q8).unwrap().unwrap().asset, mm.asset);
+        assert!(RETIRED.contains(&INKLING));
+        assert!(RETIRED.contains(&DEEPSEEK));
     }
 }

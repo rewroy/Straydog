@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "model": "Muse-Glimmer-1.5-30B",
+  "provider": "Unsloth",
+  "architecture": "muse-glimmer",
+  "repository": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+  "revision": "3fd47b689ebdc2e160b537717cae869a85e1811a",
+  "bundles": {
+    "UD-Q4_K_XL": {
+      "assets": [
+        {
+          "name": "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+          "source_path": "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+          "bytes": 15686273120,
+          "sha256": "638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa",
+          "verity": "583c7b0049dd5754fd336b28bc8ba59802bced16440005c9db21443f9e3cce70"
+        }
+      ]
+    },
+    "Q8_0": {
+      "assets": [
+        {
+          "name": "Muse-Glimmer-1.5-30B-Q8_0.gguf",
+          "source_path": "Muse-Glimmer-1.5-30B-Q8_0.gguf",
+          "bytes": 29612982336,
+          "sha256": "3ecb6a111c87cd1ebf51898b2f5472d2d4faeb639ca9dfa058d34fac19a3e77f",
+          "verity": "1041e6a571203b40b7c222b9047794cf9842a5541654d135a1d777bfbc77edb7"
+        }
+      ]
+    }
+  }
+}

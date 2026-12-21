@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "model": "NemoChonk-Nano-95B-A7B-Preview",
+  "provider": "Unsloth",
+  "architecture": "nemochonk",
+  "repository": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+  "revision": "230bd63684ec5070de38c6feecec8ce2767de429",
+  "bundles": {
+    "UD-Q4_K_XL": {
+      "assets": [
+        {
+          "name": "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+          "source_path": "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+          "bytes": 49524185280,
+          "sha256": "acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59dc0a594c8d",
+          "verity": "2cf55ca2cee6d45b4862d9d9203eacfe6d6a1c8afbfd6f7f29190b88fa9fea39"
+        },
+        {
+          "name": "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf",
+          "source_path": "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf",
+          "bytes": 3858659584,
+          "sha256": "c874ab8b2eac25887ac94889ef1bf966f91945e35f107f020d1f1b84b94ff5c4",
+          "verity": "e1ac66e213077c68f5ae4790a11a7f2224fc29e8860a5edc1d1bdb1d93057c7f"
+        }
+      ]
+    }
+  }
+}

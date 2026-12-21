@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "model": "Muse-Glimmer-1.5-30B",
+  "architecture": "muse-glimmer",
+  "repository": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+  "revision": "3fd47b689ebdc2e160b537717cae869a85e1811a",
+  "bundles": {
+    "UD-Q4_K_XL": {
+      "kind": "dflash",
+      "name": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+      "bytes": 1883987232,
+      "sha256": "06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9",
+      "verity": "3dbee93bd944d39164f857a4dc53c6e9f10ac541880d4cd240b6991d0f6ac350",
+      "architecture": "dflash",
+      "source_path": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
+    },
+    "Q8_0": {
+      "kind": "dflash",
+      "name": "dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+      "bytes": 2959526912,
+      "sha256": "39f9f578c3a57b6280387c65c9f7092ec25d9c72239a3656506bd666c2d2e164",
+      "verity": "72d12256e7a5292c4fc8bdb2bc71db020713ea585f043584879d91acf6d7bf28",
+      "architecture": "dflash",
+      "source_path": "dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf"
+    }
+  }
+}
