@@ -4188,6 +4188,30 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_op_muse_gqa_attention_lora(
+        handle: *mut ::std::os::raw::c_void,
+        q: *const f32,
+        k_cache: *const ::std::os::raw::c_void,
+        v_cache: *const ::std::os::raw::c_void,
+        cache_rows: u64,
+        positions: *const i32,
+        window: u64,
+        gate: *const f32,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        kv_q8: ::std::os::raw::c_int,
+        scratch: *mut f32,
+        scratch_bytes: u64,
+        out: *mut f32,
+        lora_a: *const f32,
+        lora_rank: u64,
+        lora_t_out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_op_muse_gqa_attention_tree(
         handle: *mut ::std::os::raw::c_void,
         q: *const f32,
@@ -4208,6 +4232,32 @@ unsafe extern "C" {
         scratch: *mut f32,
         scratch_bytes: u64,
         out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_gqa_attention_tree_lora(
+        handle: *mut ::std::os::raw::c_void,
+        q: *const f32,
+        k_cache: *const ::std::os::raw::c_void,
+        v_cache: *const ::std::os::raw::c_void,
+        cache_rows: u64,
+        positions: *const i32,
+        rope_positions: *const i32,
+        tree_ancestors: *const u8,
+        window: u64,
+        gate: *const f32,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        kv_q8: ::std::os::raw::c_int,
+        scratch: *mut f32,
+        scratch_bytes: u64,
+        out: *mut f32,
+        lora_a: *const f32,
+        lora_rank: u64,
+        lora_t_out: *mut f32,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
@@ -4271,6 +4321,41 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_op_muse_dflash_conv_norm(
+        handle: *mut ::std::os::raw::c_void,
+        x: *const f32,
+        dyn_: *const f32,
+        base_kernel: *const f32,
+        rows: u64,
+        width: u64,
+        group_size: u64,
+        stage: ::std::os::raw::c_int,
+        accumulate: ::std::os::raw::c_int,
+        out: *mut f32,
+        norm_weight: *const f32,
+        eps: f32,
+        normed: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_dflash_conv_part_norm(
+        handle: *mut ::std::os::raw::c_void,
+        channel: ::std::os::raw::c_int,
+        x_part: *const f32,
+        dyn_: *const f32,
+        base_kernel: *const f32,
+        rows: u64,
+        width: u64,
+        group_size: u64,
+        stage: ::std::os::raw::c_int,
+        accumulate: ::std::os::raw::c_int,
+        out: *mut f32,
+        norm_weight: *const f32,
+        eps: f32,
+        normed: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_op_muse_dflash_attn(
         handle: *mut ::std::os::raw::c_void,
         q: *const f32,
@@ -4314,6 +4399,24 @@ unsafe extern "C" {
         k: u64,
         col_offset: u32,
         inv_temp: f32,
+        scratch: *mut f32,
+        scratch_bytes: u64,
+        out_vals: *mut f32,
+        out_ids: *mut u32,
+        out_z: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_topk_rows_z_softcap(
+        handle: *mut ::std::os::raw::c_void,
+        logits: *const f32,
+        rows: u64,
+        cols: u64,
+        k: u64,
+        col_offset: u32,
+        inv_temp: f32,
+        logit_scale: f32,
+        softcap: f32,
         scratch: *mut f32,
         scratch_bytes: u64,
         out_vals: *mut f32,
@@ -4458,6 +4561,97 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_op_muse_lora_proj_a(
+        handle: *mut ::std::os::raw::c_void,
+        x: *const ::std::os::raw::c_void,
+        x_half: ::std::os::raw::c_int,
+        rows: u64,
+        cols: u64,
+        a: *const f32,
+        rank: u64,
+        t_out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_swiglu_lora_a(
+        handle: *mut ::std::os::raw::c_void,
+        gate: *const f32,
+        up: *const f32,
+        rows: u64,
+        cols: u64,
+        a: *const f32,
+        rank: u64,
+        hidden_out: *mut f32,
+        t_out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_lora_add(
+        handle: *mut ::std::os::raw::c_void,
+        x: *const ::std::os::raw::c_void,
+        x_half: ::std::os::raw::c_int,
+        rows: u64,
+        cols: u64,
+        a: *const f32,
+        b: *const f32,
+        rank: u64,
+        width: u64,
+        out: *mut f32,
+        t_scratch: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_lora_add_send(
+        handle: *mut ::std::os::raw::c_void,
+        channel: ::std::os::raw::c_int,
+        x: *const ::std::os::raw::c_void,
+        x_half: ::std::os::raw::c_int,
+        rows: u64,
+        cols: u64,
+        a: *const f32,
+        b: *const f32,
+        rank: u64,
+        width: u64,
+        out: *mut f32,
+        t_scratch: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_wmma_linear_lora(
+        handle: *mut ::std::os::raw::c_void,
+        weights: *const ::std::os::raw::c_void,
+        kind: ::std::os::raw::c_int,
+        rows: u64,
+        cols: u64,
+        input: *const f32,
+        steps: u64,
+        output: *mut f32,
+        lora_b: *const f32,
+        lora_t: *const f32,
+        lora_rank: u64,
+        scratch: *mut ::std::os::raw::c_void,
+        scratch_bytes: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_wmma_linear_send_lora(
+        handle: *mut ::std::os::raw::c_void,
+        channel: ::std::os::raw::c_int,
+        weights: *const ::std::os::raw::c_void,
+        kind: ::std::os::raw::c_int,
+        rows: u64,
+        cols: u64,
+        input: *const f32,
+        steps: u64,
+        output: *mut f32,
+        lora_b: *const f32,
+        lora_t: *const f32,
+        lora_rank: u64,
+        scratch: *mut ::std::os::raw::c_void,
+        scratch_bytes: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_op_muse_swiglu_half(
         handle: *mut ::std::os::raw::c_void,
         gate: *const f32,
@@ -4465,6 +4659,61 @@ unsafe extern "C" {
         rows: u64,
         width: u64,
         out_half: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_swiglu_q8_linear(
+        handle: *mut ::std::os::raw::c_void,
+        gate: *const f32,
+        up: *const f32,
+        weights: *const ::std::os::raw::c_void,
+        kind: ::std::os::raw::c_int,
+        rows: u64,
+        cols: u64,
+        steps: u64,
+        output: *mut f32,
+        output_stride: u64,
+        scratch: *mut f32,
+        scratch_bytes: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_muse_fast_vec1(
+        handle: *mut ::std::os::raw::c_void,
+        on: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_fused_gate_up_swiglu(
+        handle: *mut ::std::os::raw::c_void,
+        gate_weights: *const ::std::os::raw::c_void,
+        gate_kind: ::std::os::raw::c_int,
+        up_weights: *const ::std::os::raw::c_void,
+        up_kind: ::std::os::raw::c_int,
+        rows: u64,
+        cols: u64,
+        input: *const f32,
+        hidden_out: *mut f32,
+        lora_a: *const f32,
+        lora_rank: u64,
+        lora_t_out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_muse_fused_gate_up_swiglu_steps(
+        handle: *mut ::std::os::raw::c_void,
+        gate_weights: *const ::std::os::raw::c_void,
+        gate_kind: ::std::os::raw::c_int,
+        up_weights: *const ::std::os::raw::c_void,
+        up_kind: ::std::os::raw::c_int,
+        rows: u64,
+        cols: u64,
+        steps: u64,
+        input: *const f32,
+        hidden_out: *mut f32,
+        lora_a: *const f32,
+        lora_rank: u64,
+        lora_t_out: *mut f32,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {

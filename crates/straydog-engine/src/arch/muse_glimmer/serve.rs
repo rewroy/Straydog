@@ -7,6 +7,7 @@ use std::time::Instant;
 use serde_json::json;
 
 use super::dflash::{estimate_dflash_vram_bytes, find_dflash_gguf, find_dflash_gguf_in};
+use super::lora;
 use super::engine::{
     estimate_vram_bytes, kv_int8_enabled, tree_enabled, Engine, Settings as EngineSettings, Snapshot,
     DEFAULT_SCRATCH_BYTES, KV_Q8_HEAD_BYTES, MAX_VERIFY_ROWS,
@@ -33,9 +34,20 @@ fn checkpoint_slots() -> usize {
         .unwrap_or(CHECKPOINTS)
 }
 
-fn snapshot_bytes_at(hp: &Hparams, batch: usize, pos: usize, kv_q8: bool) -> u64 {
-    let swa_ring = pos.min(hp.sliding_window + batch) as u64;
-    let swa = hp.swa_layers() as u64 * 2 * swa_ring * hp.kv_heads as u64 * hp.head_dim as u64 * 2;
+fn expansion_cache_enabled() -> bool {
+    !matches!(
+        std::env::var("STRAYDOG_MUSE_EXPANSION_CACHE")
+            .ok()
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+fn snapshot_bytes_at(hp: &Hparams, _batch: usize, pos: usize, kv_q8: bool) -> u64 {
+    let swa_active = pos.min(hp.sliding_window) as u64;
+    let swa = hp.swa_layers() as u64 * 2 * swa_active * hp.kv_heads as u64 * hp.head_dim as u64 * 2;
     let full_head_bytes = if kv_q8 { KV_Q8_HEAD_BYTES as u64 } else { hp.head_dim as u64 * 2 };
     let full = hp.full_layers() as u64 * 2 * pos as u64 * hp.kv_heads as u64 * full_head_bytes;
     swa + full
@@ -90,6 +102,25 @@ pub struct Engines {
 impl served::Engines for Engines {
     fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
         self.engine.forward(tokens)
+    }
+
+    fn forward_top(&mut self, tokens: &[u32], top_k: usize) -> Result<Option<Vec<(f32, u32)>>, String> {
+        if top_k == 0 || top_k > 64 {
+            return Ok(None);
+        }
+        self.engine.forward_top(tokens, top_k).map(Some)
+    }
+
+    fn forward_top_p(
+        &mut self,
+        tokens: &[u32],
+        top_k: usize,
+        temperature: f64,
+    ) -> Result<Option<(Vec<(f32, u32)>, f64)>, String> {
+        if top_k == 0 || top_k > 64 || !(temperature.is_finite() && temperature > 0.0) {
+            return Ok(None);
+        }
+        self.engine.forward_top_p(tokens, top_k, temperature).map(Some)
     }
 
     fn reset(&mut self) {
@@ -294,9 +325,9 @@ impl served::Engines for Engines {
         if slot >= self.saved.len() {
             return Err("no such Straydog checkpoint".into());
         }
-        // Always clear the target slot first so an over-budget snapshot can never leave a stale
-        // earlier conversation's K/V state behind under the new slot metadata.
-        self.saved[slot] = None;
+        // Take the existing slot snapshot (instead of dropping immediately) so an in-place
+        // conversation extension can incrementally reuse its Arc pages & SWA window rows.
+        let prev_slot = self.saved[slot].take();
         self.order.retain(|&h| h != slot);
         let required = snapshot_bytes_at(&self.hp, self.batch, pos, self.kv_q8);
         let kept = self.kept.filter(|&k| k != slot);
@@ -310,11 +341,22 @@ impl served::Engines for Engines {
         let Some(given_up) = evictions(&held, required, self.budget) else {
             return Ok(());
         };
+        let lineage = self.engine.lineage();
+        let target = self.engine.history().get(..pos);
+        let base_snap = target.and_then(|hist| {
+            self.saved
+                .iter()
+                .flatten()
+                .chain(prev_slot.iter())
+                .filter(|s| s.lineage() == lineage && s.position() <= pos && hist.starts_with(s.history()))
+                .max_by_key(|s| s.position())
+        });
+        let snap = self.engine.snapshot_at_with_base(pos, base_snap)?;
+        drop(prev_slot);
         for old in given_up {
             self.saved[old] = None;
             self.order.retain(|&h| h != old);
         }
-        let snap = self.engine.snapshot_at(pos)?;
         self.saved[slot] = Some(snap);
         self.order.push(slot);
         Ok(())
@@ -328,11 +370,10 @@ impl served::Engines for Engines {
             let snap = self.saved[slot].as_ref().ok_or("the Straydog checkpoint was given up")?;
             return self.engine.restore(snap);
         }
-        // Always clear the target slot first so an over-budget snapshot can never leave a stale
-        // earlier conversation's K/V state behind under the new slot metadata.
-        self.saved[slot] = None;
+        let pos = self.engine.position();
+        let prev_slot = self.saved[slot].take();
         self.order.retain(|&h| h != slot);
-        let required = snapshot_bytes_at(&self.hp, self.batch, self.engine.position(), self.kv_q8);
+        let required = snapshot_bytes_at(&self.hp, self.batch, pos, self.kv_q8);
         let kept = self.kept.filter(|&k| k != slot);
         let held: Vec<(usize, u64)> = self
             .order
@@ -344,11 +385,22 @@ impl served::Engines for Engines {
         let Some(given_up) = evictions(&held, required, self.budget) else {
             return Ok(());
         };
+        let lineage = self.engine.lineage();
+        let target = self.engine.history().get(..pos);
+        let base_snap = target.and_then(|hist| {
+            self.saved
+                .iter()
+                .flatten()
+                .chain(prev_slot.iter())
+                .filter(|s| s.lineage() == lineage && s.position() <= pos && hist.starts_with(s.history()))
+                .max_by_key(|s| s.position())
+        });
+        let snap = self.engine.snapshot_at_with_base(pos, base_snap)?;
+        drop(prev_slot);
         for old in given_up {
             self.saved[old] = None;
             self.order.retain(|&h| h != old);
         }
-        let snap = self.engine.snapshot()?;
         self.saved[slot] = Some(snap);
         self.order.push(slot);
         Ok(())
@@ -391,19 +443,40 @@ impl served::Engines for Engines {
     }
 }
 
-fn pick_batch(settings: &Settings, min_budget: u64) -> usize {
-    let max_for_vram = if min_budget >= (28 << 30) {
-        2048
+fn pick_batch(settings: &Settings, min_budget: u64, context: usize) -> usize {
+    let default_for_vram = if min_budget >= (28 << 30) {
+        4096
     } else if min_budget >= (8 << 30) {
         1024
     } else {
         256
     };
+    let cap = context.clamp(16, 16384);
     if settings.batch > 0 {
-        settings.batch.clamp(16, max_for_vram)
+        settings.batch.clamp(16, cap)
     } else {
-        max_for_vram
+        default_for_vram.min(cap)
     }
+}
+
+fn scratch_bytes_for(hp: &Hparams, parts: usize, batch: usize, min_vram: u64) -> u64 {
+    let ffn_share = (hp.ffn / parts.max(1)) as u64;
+    let max_cols = ffn_share
+        .max(hp.width as u64)
+        .max(((hp.heads / parts.max(1)) * hp.head_dim) as u64);
+    let in_fp16 = batch as u64 * max_cols * 2;
+    if min_vram < (24 << 30) {
+        // Ensure staged FP16 input + GEMM weight tiles always fit even with an explicit `--batch-size`.
+        let min_need = in_fp16.saturating_add(16 << 20);
+        let aligned = (min_need + (16 << 20) - 1) & !((16u64 << 20) - 1);
+        return aligned.max(DEFAULT_SCRATCH_BYTES);
+    }
+    // Keep the largest FFN matrix (`width x ffn_share` FP16) + staged FP16 input (`batch x ffn_share`)
+    // fitting in ONE single aligned BLAS GEMM tile without splitting.
+    let mat_fp16 = hp.width as u64 * ffn_share * 2;
+    let need = mat_fp16.saturating_add(in_fp16).saturating_add(16 << 20);
+    let aligned = (need + (16 << 20) - 1) & !((16u64 << 20) - 1);
+    aligned.max(176 << 20)
 }
 
 /// Open the Muse-Glimmer GGUF in `root` and place it across the selected GPUs.
@@ -431,7 +504,8 @@ pub fn place(
     }
 
     let min_vram = settings.vram_bytes.iter().copied().min().unwrap_or(0);
-    let mut batch = pick_batch(settings, min_vram);
+    let requested_batch = pick_batch(settings, min_vram, settings.context);
+    let mut batch = requested_batch;
     let parts = settings.devices.len();
     let dflash_path = if settings.drafts {
         if let Some(explicit) = settings.drafter.as_deref() {
@@ -445,24 +519,24 @@ pub fn place(
     } else {
         None
     };
+    // (LoRA adapters are read whole here, once: the bytes their SHA-256 is of are the bytes attached)
+    let adapters = settings
+        .lora
+        .iter()
+        .map(|(path, strength)| lora::read(path, super::ARCHITECTURE, *strength))
+        .collect::<Result<Vec<_>, String>>()?;
+    let lora_vram: u64 = adapters.iter().map(|adapter| lora::device_bytes(adapter, parts)).sum();
     let usable_for = |b: usize| -> u64 {
         let dflash_vram = match &dflash_path {
             Some(p) => estimate_dflash_vram_bytes(p, parts, b.min(1024).max(MAX_VERIFY_ROWS)).unwrap_or(0),
             None => 0,
         };
-        min_vram.saturating_sub(RESERVE).saturating_sub(dflash_vram)
+        min_vram.saturating_sub(RESERVE).saturating_sub(dflash_vram).saturating_sub(lora_vram)
     };
     let mut usable_min = usable_for(batch);
 
     // 1. Check full-VRAM residency first.
-    // On >= 24 GiB GPUs (e.g. 2x32 GiB), allocate 176 MiB GEMM scratch so the largest FFN matrix
-    // (ffn_down 6656 x 9984 FP16 = 126.75 MiB + 39 MiB staged FP16 input at batch=2048 = 165.75 MiB)
-    // expands in ONE single aligned BLAS GEMM tile (avoiding VWA2 fallback) instead of splitting!
-    let scratch_bytes = if min_vram >= (24 << 30) {
-        176 << 20
-    } else {
-        DEFAULT_SCRATCH_BYTES
-    };
+    let scratch_bytes = scratch_bytes_for(&hp, parts, batch, min_vram);
     let kv_q8 = kv_int8_enabled();
     let mut eng_settings = EngineSettings {
         context: settings.context,
@@ -476,6 +550,25 @@ pub fn place(
     };
     let (need_full, _) = estimate_vram_bytes(&hp, &files, &eng_settings, parts);
     if need_full > usable_min {
+        // 1b. If an explicit large `--batch-size` pushed a resident model over VRAM, step down the
+        //     prefill batch before spilling KV/FFN weights to host memory.
+        if eng_settings.batch > 2048 {
+            for smaller in [8192usize, 4096, 2048] {
+                if eng_settings.batch <= smaller {
+                    continue;
+                }
+                eng_settings.batch = smaller;
+                eng_settings.scratch_bytes = scratch_bytes_for(&hp, parts, smaller, min_vram);
+                usable_min = usable_for(smaller);
+                if estimate_vram_bytes(&hp, &files, &eng_settings, parts).0 <= usable_min {
+                    break;
+                }
+            }
+            batch = eng_settings.batch;
+        }
+    }
+    let (need_full, _) = estimate_vram_bytes(&hp, &files, &eng_settings, parts);
+    if need_full > usable_min {
         // 2. Spill Full-attention KV cache to mapped pinned host memory first.
         eng_settings.host_kv = true;
         // 3. Spill trailing layers' dense FFN matrices into contiguous pinned host packs streamed via
@@ -487,7 +580,7 @@ pub fn place(
         }
         // 4. If all FFN layers are host-staged and VRAM is still tight, step down the prefill batch
         //    (updating both engine settings and outer `batch` used by Session / checkpoints / placement).
-        for smaller in [512usize, 256, 128] {
+        for smaller in [2048usize, 1024, 512, 256, 128] {
             if eng_settings.batch <= smaller {
                 continue;
             }
@@ -495,9 +588,15 @@ pub fn place(
                 break;
             }
             eng_settings.batch = smaller;
+            eng_settings.scratch_bytes = scratch_bytes_for(&hp, parts, smaller, min_vram);
             usable_min = usable_for(smaller);
         }
         batch = eng_settings.batch;
+    }
+    if settings.batch > 0 && batch != requested_batch {
+        eprintln!(
+            "WARN Straydog Muse-Glimmer: clamped requested --batch-size {requested_batch} to {batch} to fit VRAM budget"
+        );
     }
 
     let files: &'static Pinned = Box::leak(Box::new(files));
@@ -510,6 +609,21 @@ pub fn place(
 
     let load_started = Instant::now();
     let mut engine = Engine::new(hp.clone(), files, &devs, eng_settings.clone(), progress)?;
+    let mut lora_info = Vec::new();
+    for adapter in &adapters {
+        let attached = engine.attach_adapter(adapter)?;
+        eprintln!(
+            "Straydog Muse-Glimmer: LoRA adapter {} attached at strength {} (rank {}, {} weights, SHA-256 {})",
+            attached.name, attached.strength, attached.rank, attached.sites, attached.sha256
+        );
+        lora_info.push(json!({
+            "file": attached.name,
+            "sha256": attached.sha256,
+            "strength": attached.strength,
+            "rank": attached.rank,
+            "weights": attached.sites,
+        }));
+    }
     let emit_override = (settings.draft_max > 0).then_some(settings.draft_max);
     let dflash_info = if let Some(path) = &dflash_path {
         match engine.attach_dflash_with(path, emit_override) {
@@ -574,6 +688,40 @@ pub fn place(
         None => None,
     };
 
+    let expansion_cache_bytes = if eng_settings.host_ffn_layers == 0
+        && settings.half_gemm
+        && expansion_cache_enabled()
+    {
+        let min_free = engine
+            .gpus()
+            .filter_map(|gpu| gpu.memory().ok().map(|(used, budget)| budget.saturating_sub(used)))
+            .min()
+            .unwrap_or(0);
+        let margin = if vision.is_some() { 3u64 << 30 } else { 2u64 << 30 };
+        let cap = engine.full_fp16_expansion_bytes().saturating_add(64 << 20);
+        let avail = min_free.saturating_sub(margin).min(cap) & !((256u64 << 20) - 1);
+        if avail >= (512 << 20) {
+            match engine.enable_expansion_cache(avail) {
+                Ok(()) => {
+                    eprintln!(
+                        "Straydog Muse-Glimmer: pinned FP16 prefill expansion cache {:.2} GiB/GPU (full model {:.2} GiB/GPU)",
+                        avail as f64 / (1u64 << 30) as f64,
+                        engine.full_fp16_expansion_bytes() as f64 / (1u64 << 30) as f64,
+                    );
+                    avail
+                }
+                Err(e) => {
+                    eprintln!("WARN Straydog Muse-Glimmer: skipping FP16 expansion cache ({e})");
+                    0
+                }
+            }
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
     let is_resident = eng_settings.host_ffn_layers == 0;
     let mode_label = match (parts > 1, is_resident, eng_settings.host_kv) {
         (true, true, false) => "tp-resident",
@@ -611,6 +759,12 @@ pub fn place(
     if vision.is_some() {
         placement["vision"] = json!(true);
     }
+    if !lora_info.is_empty() {
+        placement["lora"] = json!(lora_info);
+    }
+    if expansion_cache_bytes > 0 {
+        placement["expansion_cache_mib"] = json!(expansion_cache_bytes >> 20);
+    }
 
     let placed = Placed {
         engines: Engines {
@@ -643,4 +797,44 @@ pub fn place(
         ],
     };
     Ok(Session::new(placed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_hp() -> Hparams {
+        Hparams {
+            vocabulary: 131_072,
+            width: 3584,
+            layers: 52,
+            ffn: 19_968,
+            heads: 32,
+            kv_heads: 4,
+            head_dim: 256,
+            context_length: 262_144,
+            sliding_window: 2048,
+            rope_base: 1_000_000.0,
+            rms_eps: 1e-6,
+            post_norm_eps: 1e-6,
+            logit_scale: 1.0,
+            final_logit_softcap: 0.0,
+            swa: (0..52).map(|l| (l + 1) % 4 != 0).collect(),
+        }
+    }
+
+    #[test]
+    fn scratch_bytes_scales_with_explicit_batch_on_small_vram() {
+        let hp = sample_hp();
+        // Default 1024 on 16 GiB keeps DEFAULT_SCRATCH_BYTES (64 MiB).
+        assert_eq!(scratch_bytes_for(&hp, 1, 1024, 16 << 30), DEFAULT_SCRATCH_BYTES);
+        // Explicit 2048 or 4096 on 16 GiB must hold staged FP16 input (`batch * ffn * 2`) + GEMM tiles.
+        let s2048 = scratch_bytes_for(&hp, 1, 2048, 16 << 30);
+        assert!(s2048 >= 2048u64 * hp.ffn as u64 * 2 + (16 << 20), "s2048={s2048}");
+        let s4096 = scratch_bytes_for(&hp, 1, 4096, 16 << 30);
+        assert!(s4096 >= 4096u64 * hp.ffn as u64 * 2 + (16 << 20), "s4096={s4096}");
+        // 32 GiB keeps full single-tile GEMM budget unchanged.
+        let s32 = scratch_bytes_for(&hp, 2, 4096, 32 << 30);
+        assert!(s32 >= 176 << 20);
+    }
 }

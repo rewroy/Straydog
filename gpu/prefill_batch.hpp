@@ -45,13 +45,13 @@ void batch_project(Device& d, const Matrix& m, size_t steps, const float* input,
         const float alpha = 1, beta = 0;
         if (d.half_gemm) {
             __half* weights = kept ? kept : reinterpret_cast<__half*>(d.expanded);
-            if (expand_again) expand(m, reinterpret_cast<float*>(weights), d.stream, true);
+            if (expand_again) expand_device(d, m, reinterpret_cast<float*>(weights), d.stream, true);
             blas_check(hipblasGemmEx(d.blas, HIPBLAS_OP_T, HIPBLAS_OP_N, int(m.rows), int(steps), int(m.cols), &alpha,
                 weights, HIP_R_16F, int(m.cols), half, HIP_R_16F, int(m.cols), &beta,
                 output, HIP_R_32F, int(m.rows), HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
         } else {
             const float* weights = reinterpret_cast<const float*>(m.data);
-            if (m.kind != 0) { expand(m, d.expanded, d.stream, false); weights = d.expanded; }
+            if (m.kind != 0) { expand_device(d, m, d.expanded, d.stream, false); weights = d.expanded; }
             blas_check(hipblasSgemm(d.blas_f32, HIPBLAS_OP_T, HIPBLAS_OP_N, int(m.rows), int(steps), int(m.cols), &alpha,
                 weights, int(m.cols), input, int(m.cols), &beta, output, int(m.rows)));
         }
@@ -115,7 +115,7 @@ void hc_prefill(Device& d, void* const* pointers, const int* kinds, size_t steps
         phase(d, "hc_down");
         // The up projection and the finish in one kernel (hc_fused.hpp: RDNA4 on a long read, CUDA from sm_80), the F32 projection never written.
         if (hc_fused_enabled(d)) {
-            expand(up, d.expanded, d.stream, true);
+            expand_device(d, up, d.expanded, d.stream, true);
             hc_up_finish_launch<M>(d, reinterpret_cast<const __half*>(d.expanded), half, hidden, norm, denominators, injection, steps, mixed);
             ++d.gemm_calls; d.gemm_vectors += steps;
             phase(d, "hc_up_finish");

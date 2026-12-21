@@ -1707,6 +1707,17 @@ int sd_dflash2_reset(void* handle, uint64_t floor_pos) {
     try {
         sdgpu::Device& d = sdgpu::device(handle);
         if (!d.dflash2) throw std::runtime_error("DFlash2 is not initialized on this device");
+        constexpr uint64_t rewind_flag = uint64_t(1) << 63;
+        if (floor_pos & rewind_flag) {
+            const size_t pos = size_t(floor_pos & ~rewind_flag);
+            if (pos >= d.dflash2->ring_begin && pos <= d.dflash2->ring_end) {
+                d.dflash2->ring_end = pos;
+                return 0;
+            }
+            d.dflash2->ring_begin = pos;
+            d.dflash2->ring_end = pos;
+            return 0;
+        }
         d.dflash2->ring_begin = size_t(floor_pos);
         d.dflash2->ring_end = size_t(floor_pos);
         return 0;

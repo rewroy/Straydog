@@ -233,6 +233,14 @@ bool gemv_prologue_plan(const Device& d, const Matrix* matrices, size_t count, c
     list = FixedGemv{};
     waves = 0;
     for (size_t i = 0; i < count; ++i) {
+#if defined(__HIPCC__)
+        // Route already-repacked 16-row SoA Q8_0 matrices through gemv()'s coalesced sdot4 kernel
+        // instead of row-major fused prologue/norm-tail kernels.
+        if (d.rdna4 && (d.q8_decode || d.q8_wide) && matrices[i].kind == 8 &&
+            q8_is_soa_range(d, matrices[i].data, matrices[i].rows, matrices[i].cols)) {
+            return false;
+        }
+#endif
         unsigned lanes = gemv_lanes(matrices[i], input);
         size_t alignment = 0;
         if (lanes == 2 && min_lanes > 2 && matrices[i].cols / gemv_unit(matrices[i].kind, alignment) >= 32)

@@ -1257,12 +1257,23 @@ int sd_op_muse_gqa_attention(void* handle, const float* q, const void* k_cache, 
                              const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
                              uint64_t head_dim, float scale, int kv_q8, float* scratch, uint64_t scratch_bytes,
                              float* out);
+int sd_op_muse_gqa_attention_lora(void* handle, const float* q, const void* k_cache, const void* v_cache,
+                                  uint64_t cache_rows, const int32_t* positions, uint64_t window,
+                                  const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
+                                  uint64_t head_dim, float scale, int kv_q8, float* scratch, uint64_t scratch_bytes,
+                                  float* out, const float* lora_a, uint64_t lora_rank, float* lora_t_out);
 int sd_op_muse_gqa_attention_tree(void* handle, const float* q, const void* k_cache, const void* v_cache,
                                   uint64_t cache_rows, const int32_t* positions, const int32_t* rope_positions,
                                   const uint8_t* tree_ancestors, uint64_t window,
                                   const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
                                   uint64_t head_dim, float scale, int kv_q8, float* scratch, uint64_t scratch_bytes,
                                   float* out);
+int sd_op_muse_gqa_attention_tree_lora(void* handle, const float* q, const void* k_cache, const void* v_cache,
+                                       uint64_t cache_rows, const int32_t* positions, const int32_t* rope_positions,
+                                       const uint8_t* tree_ancestors, uint64_t window,
+                                       const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
+                                       uint64_t head_dim, float scale, int kv_q8, float* scratch, uint64_t scratch_bytes,
+                                       float* out, const float* lora_a, uint64_t lora_rank, float* lora_t_out);
 int sd_op_muse_gqa_attention_prefill(void* handle, const float* q, const void* k_cache, const void* v_cache,
                                      uint64_t cache_rows, const int32_t* positions, uint64_t pos0, uint64_t window,
                                      const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
@@ -1275,6 +1286,14 @@ int sd_op_muse_dflash_conv(void* handle, const float* x, const float* dyn, const
 int sd_op_muse_dflash_conv_part(void* handle, int channel, const float* x_part, const float* dyn,
                                 const float* base_kernel, uint64_t rows, uint64_t width,
                                 uint64_t group_size, int stage, int accumulate, float* out);
+int sd_op_muse_dflash_conv_norm(void* handle, const float* x, const float* dyn, const float* base_kernel,
+                                uint64_t rows, uint64_t width, uint64_t group_size,
+                                int stage, int accumulate, float* out,
+                                const float* norm_weight, float eps, float* normed);
+int sd_op_muse_dflash_conv_part_norm(void* handle, int channel, const float* x_part, const float* dyn,
+                                     const float* base_kernel, uint64_t rows, uint64_t width,
+                                     uint64_t group_size, int stage, int accumulate, float* out,
+                                     const float* norm_weight, float eps, float* normed);
 int sd_op_muse_dflash_attn(void* handle, const float* q, const float* k_block, const float* v_block,
                            const void* k_ring, const void* v_ring, const uint64_t* params,
                            uint64_t window, uint64_t rows, uint64_t heads, uint64_t kv_heads,
@@ -1287,6 +1306,11 @@ int sd_op_muse_topk_rows_z(void* handle, const float* logits, uint64_t rows, uin
                            uint64_t k, uint32_t col_offset, float inv_temp,
                            float* scratch, uint64_t scratch_bytes,
                            float* out_vals, uint32_t* out_ids, float* out_z);
+int sd_op_muse_topk_rows_z_softcap(void* handle, const float* logits, uint64_t rows, uint64_t cols,
+                                   uint64_t k, uint32_t col_offset, float inv_temp,
+                                   float logit_scale, float softcap,
+                                   float* scratch, uint64_t scratch_bytes,
+                                   float* out_vals, uint32_t* out_ids, float* out_z);
 int sd_op_muse_wmma_linears(void* handle, const sd_linear* items, uint64_t count,
                             uint64_t steps, uint64_t input_stride, uint64_t output_stride,
                             float* scratch, uint64_t scratch_bytes);
@@ -1316,8 +1340,45 @@ int sd_op_muse_vision_pixel_shuffle(void* handle, const float* x, const int32_t*
                                     uint64_t n_out, uint64_t width, float* out);
 int sd_op_muse_kv_transfer_batch(void* handle, const void* const* dev_ptrs, void* const* host_ptrs,
                                  const uint64_t* bytes, uint64_t count, int to_host, int sync);
+/* LoRA adapter ops for Muse-Glimmer: A is [rank, cols] F32 (this device's input column slice), B is [rank, width] F32
+   transposed with each adapter's scale pre-multiplied (multiple adapters concatenated along rank). */
+int sd_op_muse_lora_proj_a(void* handle, const void* x, int x_half, uint64_t rows, uint64_t cols,
+                           const float* a, uint64_t rank, float* t_out);
+int sd_op_muse_swiglu_lora_a(void* handle, const float* gate, const float* up, uint64_t rows, uint64_t cols,
+                             const float* a, uint64_t rank, float* hidden_out, float* t_out);
+int sd_op_muse_lora_add(void* handle, const void* x, int x_half, uint64_t rows, uint64_t cols,
+                        const float* a, const float* b, uint64_t rank, uint64_t width, float* out,
+                        float* t_scratch);
+int sd_op_muse_lora_add_send(void* handle, int channel, const void* x, int x_half, uint64_t rows, uint64_t cols,
+                             const float* a, const float* b, uint64_t rank, uint64_t width, float* out,
+                             float* t_scratch);
+int sd_op_muse_wmma_linear_lora(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols,
+                                const float* input, uint64_t steps, float* output,
+                                const float* lora_b, const float* lora_t, uint64_t lora_rank,
+                                void* scratch, uint64_t scratch_bytes);
+int sd_op_muse_wmma_linear_send_lora(void* handle, int channel, const void* weights, int kind, uint64_t rows,
+                                     uint64_t cols, const float* input, uint64_t steps, float* output,
+                                     const float* lora_b, const float* lora_t, uint64_t lora_rank,
+                                     void* scratch, uint64_t scratch_bytes);
 int sd_op_muse_swiglu_half(void* handle, const float* gate, const float* up,
                            uint64_t rows, uint64_t width, void* out_half);
+int sd_op_muse_swiglu_q8_linear(void* handle, const float* gate, const float* up,
+                                const void* weights, int kind, uint64_t rows, uint64_t cols,
+                                uint64_t steps, float* output, uint64_t output_stride,
+                                float* scratch, uint64_t scratch_bytes);
+int sd_muse_fast_vec1(void* handle, int on);
+int sd_op_muse_fused_gate_up_swiglu(void* handle,
+                                    const void* gate_weights, int gate_kind,
+                                    const void* up_weights, int up_kind,
+                                    uint64_t rows, uint64_t cols,
+                                    const float* input, float* hidden_out,
+                                    const float* lora_a, uint64_t lora_rank, float* lora_t_out);
+int sd_op_muse_fused_gate_up_swiglu_steps(void* handle,
+                                          const void* gate_weights, int gate_kind,
+                                          const void* up_weights, int up_kind,
+                                          uint64_t rows, uint64_t cols, uint64_t steps,
+                                          const float* input, float* hidden_out,
+                                          const float* lora_a, uint64_t lora_rank, float* lora_t_out);
 int sd_op_muse_sum_half_start(void* const* handles, const float* const* parts,
                               void* const* half_self, void* const* half_inbox,
                               uint64_t devices, uint64_t count);

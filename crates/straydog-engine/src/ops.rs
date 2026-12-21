@@ -1859,6 +1859,58 @@ impl Backend {
         })
     }
 
+    /// Variant of [`muse_gqa_attention`](Self::muse_gqa_attention) that fuses deterministic
+    /// `attn_output` LoRA A projection (`t_out[row, k] = dot(lora_a[k], out[row])`) into the
+    /// split-K GQA reducer on RDNA4 (falling back to `muse_lora_proj_a` when `splits == 1` or on CUDA).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_gqa_attention_lora(
+        &mut self,
+        q: P,
+        k_cache: P,
+        v_cache: P,
+        cache_rows: u64,
+        positions: P,
+        window: u64,
+        gate: Option<P>,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        kv_q8: bool,
+        scratch: Option<&Buffer>,
+        out: M,
+        lora_a: P,
+        lora_rank: u64,
+        lora_t_out: M,
+    ) -> Result<()> {
+        let (sp, sb) = scratch.map_or((std::ptr::null_mut(), 0), |b| (b.pointer.cast(), b.bytes));
+        check(unsafe {
+            ffi::sd_op_muse_gqa_attention_lora(
+                self.handle(),
+                q.cast(),
+                k_cache,
+                v_cache,
+                cache_rows,
+                positions.cast(),
+                window,
+                gate.map_or(std::ptr::null(), |p| p.cast()),
+                rows,
+                heads,
+                kv_heads,
+                head_dim,
+                scale,
+                c_int::from(kv_q8),
+                sp,
+                sb,
+                out.cast(),
+                lora_a.cast(),
+                lora_rank,
+                lora_t_out.cast(),
+            )
+        })
+    }
+
     /// Speculative-tree variant of [`muse_gqa_attention`](Self::muse_gqa_attention) (`rows <= 16`):
     /// uses `positions` for KV cache slot addresses (`pos0 + i`), `rope_positions` (`pos0 + depth[i]`)
     /// for logical causal/SWA bounds, and `tree_ancestors[i * 16 + d]` (depth-`d` ancestor node index)
@@ -1906,6 +1958,61 @@ impl Backend {
                 sp,
                 sb,
                 out.cast(),
+            )
+        })
+    }
+
+    /// Variant of [`muse_gqa_attention_tree`](Self::muse_gqa_attention_tree) with fused deterministic
+    /// `attn_output` LoRA A projection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_gqa_attention_tree_lora(
+        &mut self,
+        q: P,
+        k_cache: P,
+        v_cache: P,
+        cache_rows: u64,
+        positions: P,
+        rope_positions: P,
+        tree_ancestors: P,
+        window: u64,
+        gate: Option<P>,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        kv_q8: bool,
+        scratch: Option<&Buffer>,
+        out: M,
+        lora_a: P,
+        lora_rank: u64,
+        lora_t_out: M,
+    ) -> Result<()> {
+        let (sp, sb) = scratch.map_or((std::ptr::null_mut(), 0), |b| (b.pointer.cast(), b.bytes));
+        check(unsafe {
+            ffi::sd_op_muse_gqa_attention_tree_lora(
+                self.handle(),
+                q.cast(),
+                k_cache,
+                v_cache,
+                cache_rows,
+                positions.cast(),
+                rope_positions.cast(),
+                tree_ancestors.cast(),
+                window,
+                gate.map_or(std::ptr::null(), |p| p.cast()),
+                rows,
+                heads,
+                kv_heads,
+                head_dim,
+                scale,
+                c_int::from(kv_q8),
+                sp,
+                sb,
+                out.cast(),
+                lora_a.cast(),
+                lora_rank,
+                lora_t_out.cast(),
             )
         })
     }
@@ -2021,6 +2128,81 @@ impl Backend {
                 stage as c_int,
                 c_int::from(accumulate),
                 out.cast(),
+            )
+        })
+    }
+
+    /// Fused DFlash2 2-tap grouped dynamic causal convolution + next RMSNorm in one pass
+    /// (keeping updated `out` in registers when `width <= 8192` to eliminate a full VRAM round-trip).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_dflash_conv_norm(
+        &mut self,
+        x: P,
+        dyn_w: P,
+        base_kernel: P,
+        rows: u64,
+        width: u64,
+        group_size: u64,
+        stage: i32,
+        accumulate: bool,
+        out: M,
+        norm_weight: &Buffer,
+        eps: f32,
+        normed: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_dflash_conv_norm(
+                self.handle(),
+                x.cast(),
+                dyn_w.cast(),
+                base_kernel.cast(),
+                rows,
+                width,
+                group_size,
+                stage as c_int,
+                c_int::from(accumulate),
+                out.cast(),
+                norm_weight.pointer.cast(),
+                eps,
+                normed.cast(),
+            )
+        })
+    }
+
+    /// PartLink consumer variant of [`muse_dflash_conv_norm`](Self::muse_dflash_conv_norm).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_dflash_conv_part_norm(
+        &mut self,
+        channel: u32,
+        x_part: P,
+        dyn_w: P,
+        base_kernel: P,
+        rows: u64,
+        width: u64,
+        group_size: u64,
+        stage: i32,
+        accumulate: bool,
+        out: M,
+        norm_weight: &Buffer,
+        eps: f32,
+        normed: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_dflash_conv_part_norm(
+                self.handle(),
+                channel as c_int,
+                x_part.cast(),
+                dyn_w.cast(),
+                base_kernel.cast(),
+                rows,
+                width,
+                group_size,
+                stage as c_int,
+                c_int::from(accumulate),
+                out.cast(),
+                norm_weight.pointer.cast(),
+                eps,
+                normed.cast(),
             )
         })
     }
@@ -2444,6 +2626,44 @@ impl Backend {
         })
     }
 
+    /// GPU top-`k` per row plus exact softmax partition sum `Z`, fusing `logit_scale` and `tanh`
+    /// softcap inline during the single Stage-1 read pass (eliminating a full-vocab VRAM pass).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_topk_rows_z_softcap(
+        &mut self,
+        logits: P,
+        rows: u64,
+        cols: u64,
+        k: u64,
+        col_offset: u32,
+        inv_temp: f32,
+        logit_scale: f32,
+        softcap: f32,
+        scratch: &Buffer,
+        out_vals: M,
+        out_ids: M,
+        out_z: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_topk_rows_z_softcap(
+                self.handle(),
+                logits.cast(),
+                rows,
+                cols,
+                k,
+                col_offset,
+                inv_temp,
+                logit_scale,
+                softcap,
+                scratch.pointer.cast(),
+                scratch.bytes,
+                out_vals.cast(),
+                out_ids.cast(),
+                out_z.cast(),
+            )
+        })
+    }
+
     /// Direct FP16 / quantized WMMA multi-matrix dense linear (`1 <= steps <= 16`, up to 4 matrices
     /// sharing input) for DFlash2, falling back transparently to [`linears`](Self::linears).
     pub fn muse_wmma_linears(
@@ -2693,6 +2913,200 @@ impl Backend {
         })
     }
 
+    /// Stage 1 of a LoRA adapter term: `t_out[row, k] = dot(A[k, :], x[row, :])`.
+    /// `a` is `[rank, cols]` F32 (this device's column slice); `x` is `[rows, cols]`, F32 or (`x_half`) FP16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_lora_proj_a(
+        &mut self,
+        x: P,
+        x_half: bool,
+        rows: u64,
+        cols: u64,
+        a: P,
+        rank: u64,
+        t_out: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_lora_proj_a(
+                self.handle(),
+                x.cast(),
+                i32::from(x_half),
+                rows,
+                cols,
+                a.cast(),
+                rank,
+                t_out.cast(),
+            )
+        })
+    }
+
+    /// Fused SwiGLU (`hidden_out = silu(gate) * up`) + LoRA `A` projection (`t_out[row, k] = dot(A[k, :], hidden_out[row, :])`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_swiglu_lora_a(
+        &mut self,
+        gate: P,
+        up: P,
+        rows: u64,
+        cols: u64,
+        a: P,
+        rank: u64,
+        hidden_out: M,
+        t_out: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_swiglu_lora_a(
+                self.handle(),
+                gate.cast(),
+                up.cast(),
+                rows,
+                cols,
+                a.cast(),
+                rank,
+                hidden_out.cast(),
+                t_out.cast(),
+            )
+        })
+    }
+
+    /// A LoRA adapter's low-rank term added to a projection's output: `out[t, :] += B_t^T (A x[t, :])` for each of `rows` rows.
+    /// `a` is `[rank, cols]` F32; `b` is `[rank, width]` F32 transposed with scale pre-multiplied; `t_scratch` holds `rows * rank` F32.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_lora_add(
+        &mut self,
+        x: P,
+        x_half: bool,
+        rows: u64,
+        cols: u64,
+        a: P,
+        b: P,
+        rank: u64,
+        width: u64,
+        out: M,
+        t_scratch: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_lora_add(
+                self.handle(),
+                x.cast(),
+                i32::from(x_half),
+                rows,
+                cols,
+                a.cast(),
+                b.cast(),
+                rank,
+                width,
+                out.cast(),
+                t_scratch.cast(),
+            )
+        })
+    }
+
+    /// Fused [`Backend::muse_lora_add`] + two-GPU PartLink send in one Stage-2 kernel launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_lora_add_send(
+        &mut self,
+        channel: i32,
+        x: P,
+        x_half: bool,
+        rows: u64,
+        cols: u64,
+        a: P,
+        b: P,
+        rank: u64,
+        width: u64,
+        out: M,
+        t_scratch: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_lora_add_send(
+                self.handle(),
+                channel,
+                x.cast(),
+                i32::from(x_half),
+                rows,
+                cols,
+                a.cast(),
+                b.cast(),
+                rank,
+                width,
+                out.cast(),
+                t_scratch.cast(),
+            )
+        })
+    }
+
+    /// Single-matrix quantized WMMA linear with fused LoRA epilogue (`out += B_t^T t`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_wmma_linear_lora(
+        &mut self,
+        weights: &Buffer,
+        kind: u32,
+        rows: u64,
+        cols: u64,
+        input: P,
+        steps: u64,
+        output: M,
+        lora_b: P,
+        lora_t: P,
+        lora_rank: u64,
+        scratch: &Buffer,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_wmma_linear_lora(
+                self.handle(),
+                weights.base() as P,
+                kind as i32,
+                rows,
+                cols,
+                input.cast(),
+                steps,
+                output.cast(),
+                lora_b.cast(),
+                lora_t.cast(),
+                lora_rank,
+                scratch.base(),
+                scratch.bytes,
+            )
+        })
+    }
+
+    /// Quantized WMMA linear with fused LoRA epilogue and two-GPU PartLink send in one launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_wmma_linear_send_lora(
+        &mut self,
+        channel: i32,
+        weights: &Buffer,
+        kind: u32,
+        rows: u64,
+        cols: u64,
+        input: P,
+        steps: u64,
+        output: M,
+        lora_b: P,
+        lora_t: P,
+        lora_rank: u64,
+        scratch: &Buffer,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_muse_wmma_linear_send_lora(
+                self.handle(),
+                channel,
+                weights.base() as P,
+                kind as i32,
+                rows,
+                cols,
+                input.cast(),
+                steps,
+                output.cast(),
+                lora_b.cast(),
+                lora_t.cast(),
+                lora_rank,
+                scratch.base(),
+                scratch.bytes,
+            )
+        })
+    }
+
     /// Fused SwiGLU (`silu(gate) * up`) directly rounded to packed FP16 (`out_half`), eliminating
     /// the intermediate F32 write/read and separate `half_rows` cast before FP16 `ffn_down` GEMM.
     pub fn muse_swiglu_half(
@@ -2706,6 +3120,128 @@ impl Backend {
         check(unsafe {
             ffi::sd_op_muse_swiglu_half(self.handle(), gate.cast(), up.cast(), rows, width, out_half)
         })
+    }
+
+    /// Fused SwiGLU + Q8_1 quantization + direct W4A8/W6A8 INT8 WMMA prefill linear (`steps > 16`).
+    /// Returns `Ok(true)` if executed directly (zero `ffn_hidden` VRAM traffic), `Ok(false)` to fall back.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_swiglu_q8_linear(
+        &mut self,
+        gate: P,
+        up: P,
+        weights: &Buffer,
+        kind: u32,
+        rows: u64,
+        cols: u64,
+        steps: u64,
+        output: M,
+        output_stride: u64,
+        scratch: &Buffer,
+    ) -> Result<bool> {
+        let rc = unsafe {
+            ffi::sd_op_muse_swiglu_q8_linear(
+                self.handle(),
+                gate.cast(),
+                up.cast(),
+                weights.pointer.cast(),
+                kind as c_int,
+                rows,
+                cols,
+                steps,
+                output.cast(),
+                output_stride,
+                scratch.pointer.cast(),
+                scratch.bytes,
+            )
+        };
+        if rc == 0 {
+            Ok(true)
+        } else if rc == 1 {
+            Ok(false)
+        } else {
+            check(rc).map(|()| false)
+        }
+    }
+
+    /// Enable or disable single-row Q4_K SoA FP16 fdot2 split-K decode on RDNA4 (used when no
+    /// speculative drafter is attached; disabled when DFlash2 requires 0-ULP parity with multi-row WMMA).
+    pub fn muse_fast_vec1(&mut self, on: bool) -> Result<()> {
+        check(unsafe { ffi::sd_muse_fast_vec1(self.handle(), i32::from(on)) })
+    }
+
+    /// Fused FFN Gate + Up + SwiGLU for single-row decode (`steps == 1`) on RDNA4 16-row SoA Q4_K,
+    /// with optional deterministic LoRA A projection. Returns `Ok(true)` if handled, `Ok(false)` to fall back.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_fused_gate_up_swiglu(
+        &mut self,
+        gate_weights: &Buffer,
+        gate_kind: u32,
+        up_weights: &Buffer,
+        up_kind: u32,
+        rows: u64,
+        cols: u64,
+        input: P,
+        hidden_out: M,
+        lora: Option<(P, u64, M)>,
+    ) -> Result<bool> {
+        self.muse_fused_gate_up_swiglu_steps(
+            gate_weights,
+            gate_kind,
+            up_weights,
+            up_kind,
+            rows,
+            cols,
+            1,
+            input,
+            hidden_out,
+            lora,
+        )
+    }
+
+    /// Fused FFN Gate + Up + SwiGLU for `1 <= steps <= 16` on RDNA4 16-row SoA Q4_K / Q8_0,
+    /// with optional deterministic LoRA A projection. Returns `Ok(true)` if handled, `Ok(false)` to fall back.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_fused_gate_up_swiglu_steps(
+        &mut self,
+        gate_weights: &Buffer,
+        gate_kind: u32,
+        up_weights: &Buffer,
+        up_kind: u32,
+        rows: u64,
+        cols: u64,
+        steps: u64,
+        input: P,
+        hidden_out: M,
+        lora: Option<(P, u64, M)>,
+    ) -> Result<bool> {
+        let (lora_a, lora_rank, lora_t) = match lora {
+            Some((a, rank, t)) => (a.cast(), rank, t.cast()),
+            None => (std::ptr::null(), 0u64, std::ptr::null_mut()),
+        };
+        let rc = unsafe {
+            ffi::sd_op_muse_fused_gate_up_swiglu_steps(
+                self.handle(),
+                gate_weights.pointer.cast(),
+                gate_kind as c_int,
+                up_weights.pointer.cast(),
+                up_kind as c_int,
+                rows,
+                cols,
+                steps,
+                input.cast(),
+                hidden_out.cast(),
+                lora_a,
+                lora_rank,
+                lora_t,
+            )
+        };
+        if rc == 0 {
+            Ok(true)
+        } else if rc == 1 {
+            Ok(false)
+        } else {
+            check(rc).map(|()| false)
+        }
     }
 
     /// Batch stream-ordered KV snapshot/restore transfer for Muse-Glimmer with optional single-sync

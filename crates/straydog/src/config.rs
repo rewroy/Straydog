@@ -124,7 +124,13 @@ pub struct Options {
     /// Qwen3.8-Flash-Next's vision encoder and projector, mmproj-Qwen3.8-Flash-Next-BF16.gguf: it reads images with it [default: a mmproj-*.gguf in the model's directory or the one above it]. DeepSeek-V4.1 keeps its own beside its shards
     #[arg(long = "mmproj", env = "STRAYDOG_MODEL_VISION", value_name = "FILE")]
     pub model_vision: Option<PathBuf>,
-    /// Speculative drafts per pass, 0 turns speculation off (DeepSeek-V4.1's and Inkling-2-Mini's DSpark drafter too) [default: 7 with DFlash2, 5 with Muse-Glimmer DFlash2, 3 with MTP]
+    /// Muse-Glimmer: a LoRA adapter, a GGUF file of `general.type = adapter`, added at strength 1 (repeat for more than one). Its terms on attn_output, ffn_down and the token embedding are added to those weights' outputs, the weights left as they are; an adapter that changes any other weight is refused
+    #[arg(long = "lora", value_name = "FILE", action = clap::ArgAction::Append)]
+    pub lora: Option<Vec<PathBuf>>,
+    /// Muse-Glimmer: a LoRA adapter as --lora, at a strength of its own (repeat for more than one)
+    #[arg(long = "lora-scaled", value_names = ["FILE", "SCALE"], num_args = 2, allow_hyphen_values = true, action = clap::ArgAction::Append)]
+    pub lora_scaled: Option<Vec<String>>,
+    /// Speculative drafts per pass, 0 turns speculation off (DeepSeek-V4.1's and Inkling-2-Mini's DSpark drafter too) [default: 7 with DFlash2, 11 with Muse-Glimmer DFlash2, 3 with MTP]
     #[arg(long, env = "STRAYDOG_DRAFT_MAX", value_name = "N", value_parser = clap::value_parser!(u8).range(0..=15))]
     pub draft_max: Option<u8>,
     /// Context in tokens, at most the model's own: Qwen3.8-Flash-Next's and Qwen4-35B-A3B's 262144, DeepSeek-V4.1-Flash's and Inkling-2-Mini's 1048576 [default: 262144]
@@ -240,6 +246,8 @@ pub struct Settings {
     pub model_draft: Option<PathBuf>,
     /// Qwen3.8's projector, given or found: the worker checks it, and images are refused with the reason if it is not the pinned file.
     pub model_vision: Option<PathBuf>,
+    /// LoRA adapters (`--lora`, `--lora-scaled`) and their strengths: Muse-Glimmer's alone.
+    pub lora: Vec<(PathBuf, f32)>,
     pub draft_max: u8,
     /// draft_max = 0 given (the settings file, the command line or STRAYDOG_DRAFT_MAX): no drafter of any kind, DSpark's left out too, which
     /// gives its VRAM to the context. Left unset, a model with no drafter named has a draft_max of 0 and DSpark drafts where its file is.
@@ -397,7 +405,7 @@ pub fn load(matches: &ArgMatches, config: Option<&Path>) -> Result<(Options, Sou
             options
         }};
     }
-    let options = merge!(model, model_name, provider, quant, engram, expert_floor, expert_keep, model_draft, model_vision, draft_max, ctx_size, batch_size, gpu, split_mode, vram,
+    let options = merge!(model, model_name, provider, quant, engram, expert_floor, expert_keep, model_draft, model_vision, lora, lora_scaled, draft_max, ctx_size, batch_size, gpu, split_mode, vram,
                          state_ram, row_cache, gemm, gemm_min_batch, host, port, api_key, api_key_file, alias, temp, top_k,
                          top_p, min_p, presence_penalty, seed, reasoning_effort, startup_timeout, log_file, verbose,
                          data_dir, expert_ram, prefix_cache, no_prefix_cache, keep_conversation, stop_on_stdin);
@@ -618,6 +626,34 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     if on_demand && !muse && options.model_vision.is_some() {
         return Err(format!("the {id} bundle keeps its own vision encoder beside its shards: it takes no --mmproj"));
     }
+    let mut lora = Vec::new();
+    for path in options.lora.unwrap_or_default() {
+        lora.push((path, 1.0f32));
+    }
+    let scaled = options.lora_scaled.unwrap_or_default();
+    if scaled.len() % 2 != 0 {
+        return Err("--lora-scaled takes a file and a strength".into());
+    }
+    for pair in scaled.chunks(2) {
+        let strength: f32 = pair[1].parse().map_err(|_| format!("--lora-scaled {}: the strength {:?} is not a number", pair[0], pair[1]))?;
+        if !strength.is_finite() {
+            return Err(format!("--lora-scaled {}: the strength must be a finite number", pair[0]));
+        }
+        lora.push((PathBuf::from(&pair[0]), strength));
+    }
+    if !lora.is_empty() && !muse {
+        return Err(format!("the {id} bundle takes no LoRA adapter: --lora and --lora-scaled are applied to Muse-Glimmer"));
+    }
+    let lora = lora
+        .into_iter()
+        .map(|(path, strength)| {
+            let path = path.canonicalize().map_err(|exc| format!("LoRA adapter {}: {exc}", path.display()))?;
+            if !path.is_file() {
+                return Err(format!("LoRA adapter {} is not a file", path.display()));
+            }
+            Ok((path, strength))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let model_vision = match options.model_vision {
         Some(path) => Some(path.canonicalize().map_err(|exc| format!("vision encoder {}: {exc}", path.display()))?),
         None if muse => straydog_engine::muse_vision::find_mmproj(&model),
@@ -722,6 +758,7 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
         expert_keep,
         model_draft,
         model_vision,
+        lora,
         draft_max,
         no_drafts: options.draft_max == Some(0),
         ctx_size,
@@ -773,6 +810,7 @@ pub fn describe(settings: &Settings, sources: &Sources) -> Vec<String> {
         ("expert_keep", settings.expert_keep.map_or_else(|| "all (384)".into(), |keep| format!("{keep} (1214 ranking {})", straydog_engine::arch::deepseek41::ranking_1214::RANKING_1214_ID))),
         ("model_draft", path(&settings.model_draft)),
         ("model_vision", path(&settings.model_vision)),
+        ("lora", settings.lora.iter().map(|(path, strength)| format!("{} x{strength}", path.display())).collect::<Vec<_>>().join(", ")),
         ("draft_max", settings.draft_max.to_string()),
         ("ctx_size", settings.ctx_size.to_string()),
         ("batch_size", settings.batch_size.map_or_else(|| "(from the GPUs' budgets)".into(), |batch| batch.to_string())),
@@ -810,7 +848,13 @@ pub fn describe(settings: &Settings, sources: &Sources) -> Vec<String> {
             let derived = ["model_name", "provider", "quant", "draft_max", "batch_size", "state_ram", "alias", "api_key"].contains(&name);
             let named = |wanted: &str| sources.iter().find(|(key, _)| *key == wanted);
             // (`--no-prefix-cache` is the option that sets prefix_cache, and it wins over the file)
-            let found = if name == "prefix_cache" { named("no_prefix_cache").or_else(|| named(name)) } else { named(name) };
+            let found = if name == "prefix_cache" {
+                named("no_prefix_cache").or_else(|| named(name))
+            } else if name == "lora" {
+                named("lora").or_else(|| named("lora_scaled"))
+            } else {
+                named(name)
+            };
             let source = found.map_or(if derived { "derived" } else { "default" }, |(_, source)| source.as_str());
             format!("{name:<16} {value}  [{source}]")
         })
@@ -1408,5 +1452,15 @@ stop_on_stdin = true
         assert_eq!(int_file.expert_keep.as_deref(), Some("320"));
         let str_file: Options = toml::from_str("expert_keep = \"all\"\n").unwrap();
         assert_eq!(str_file.expert_keep.as_deref(), Some("all"));
+    }
+
+    #[test]
+    fn lora_scaled_accepts_negative_strength_and_reports_source() {
+        let matches = command()
+            .try_get_matches_from(["-m", "model", "--lora-scaled", "adapter.gguf", "-0.5"])
+            .unwrap();
+        let (options, sources) = load(&matches, None).unwrap();
+        assert_eq!(options.lora_scaled.as_deref(), Some(&["adapter.gguf".to_string(), "-0.5".to_string()][..]));
+        assert!(sources.iter().any(|(key, src)| *key == "lora_scaled" && src == "option --lora-scaled"));
     }
 }

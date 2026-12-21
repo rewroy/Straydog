@@ -430,13 +430,26 @@ template<> struct MoeUnit<39> {
     }
     // Values 8p .. 8p + 7: low nibbles of code bytes 8 * (p % 2) .. for p < 2, high nibbles after.
     __device__ void decode(int p, const uint32_t*, uint32_t (&out)[4]) const {
+        const unsigned shift = 4u * unsigned(p / 2);
+        const uint32_t b0 = gemv_fp4((qs[2 * (p % 2)] >> shift) & 0x0F0F0F0Fu);
+        const uint32_t b1 = gemv_fp4((qs[2 * (p % 2) + 1] >> shift) & 0x0F0F0F0Fu);
+        if (e >= 114u && e <= 139u) {
+            const uint32_t h16 = (e - 113u) << 10;
+            const uint32_t sc = h16 | (h16 << 16);
+            constexpr uint32_t bias = 0xE40CE40Cu; // -1036.0f16 (1024 + biased - 1036 = biased - 12)
+            out[0] = moe_hmul(moe_hadd(moe_byte_pair(b0, 0), bias), sc);
+            out[1] = moe_hmul(moe_hadd(moe_byte_pair(b0, 1), bias), sc);
+            out[2] = moe_hmul(moe_hadd(moe_byte_pair(b1, 0), bias), sc);
+            out[3] = moe_hmul(moe_hadd(moe_byte_pair(b1, 1), bias), sc);
+            return;
+        }
         const float scale = __uint_as_float(e < 2 ? 0x00200000u << e : (e - 1) << 23);
+        const uint32_t bs[2] = {b0, b1};
         float v[8];
         #pragma unroll
         for (int w = 0; w < 2; ++w) {
-            const uint32_t biased = gemv_fp4((qs[2 * (p % 2) + w] >> (4 * (p / 2))) & 0x0F0F0F0Fu);
             #pragma unroll
-            for (int j = 0; j < 4; ++j) v[4 * w + j] = (float((biased >> (8 * j)) & 255u) - 12.0f) * scale;
+            for (int j = 0; j < 4; ++j) v[4 * w + j] = (float((bs[w] >> (8 * j)) & 255u) - 12.0f) * scale;
         }
         moe_store8(v, out);
     }

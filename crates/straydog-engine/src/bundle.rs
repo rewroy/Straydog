@@ -124,8 +124,11 @@ pub fn register_local(root: &std::path::Path) -> Result<Id, String> {
         crate::arch::nemochonk::ARCHITECTURE,
         crate::arch::muse_glimmer::ARCHITECTURE,
     ];
+    // (an adapter, `general.type = adapter`, names its model's architecture and is not a model: a LoRA beside the shards is not one)
+    let adapter = |header: &straydog_gguf::ModelHeader| header.metadata.get("general.type").and_then(|value| value.text()) == Some("adapter");
     let firsts: Vec<usize> = (0..headers.len())
-        .filter(|&at| COMPUTED.contains(&headers[at].1.architecture.as_str()) && headers[at].1.shard_index == 0).collect();
+        .filter(|&at| COMPUTED.contains(&headers[at].1.architecture.as_str()) && headers[at].1.shard_index == 0 && !adapter(&headers[at].1))
+        .collect();
     let first = match firsts[..] {
         [at] => at,
         [] => return Err(format!("{} holds no GGUF of a model Straydog computes (Qwen3.8's or Qwen4's, qwen4exp; DeepSeek-V4.1's, deepseek41; \
@@ -1373,6 +1376,16 @@ mod tests {
         let empty = temp.join("empty");
         std::fs::create_dir_all(&empty).unwrap();
         assert!(register_local(&empty).unwrap_err().contains("holds no GGUF of a model Straydog computes"));
+        // (a LoRA adapter names its model's architecture but is not a model: alone it is no model, and beside one it is not a second)
+        let adapter = temp.join("adapter");
+        std::fs::create_dir_all(&adapter).unwrap();
+        let bytes = crate::arch::muse_glimmer::lora::testing::gguf(
+            &[("general.architecture", "muse-glimmer"), ("general.type", "adapter"), ("adapter.type", "lora")],
+            Some(1.0),
+            &[("blk.0.ffn_down.weight.lora_a", [8, 1], vec![0.5; 8]), ("blk.0.ffn_down.weight.lora_b", [1, 4], vec![0.25; 4])],
+        );
+        std::fs::write(adapter.join("Muse-Glimmer-LoRA.gguf"), bytes).unwrap();
+        assert!(register_local(&adapter).unwrap_err().contains("holds no GGUF of a model Straydog computes"));
         let Some(source) = std::env::var_os("STRAYDOG_UNLISTED_SOURCE").map(std::path::PathBuf::from) else {
             std::fs::remove_dir_all(&temp).unwrap();
             return;

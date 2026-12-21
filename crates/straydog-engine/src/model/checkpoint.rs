@@ -394,9 +394,14 @@ impl Model {
             self.group.restore_positions(history)?;
         }
         self.final_hidden = hidden;
+        let same_prefix = saved.len() <= self.history.len() && self.history.starts_with(&saved);
         self.draft_note(&saved);
         self.history = saved;
-        self.reset_dflash2(self.history.len())?;
+        if same_prefix {
+            self.rewind_dflash2(self.history.len())?;
+        } else {
+            self.reset_dflash2(self.history.len())?;
+        }
         root_resumed(&mut self.checkpoints, kind);
         Ok(self.history.len())
     }

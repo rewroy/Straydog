@@ -518,6 +518,12 @@ void* sd_create(int ordinal, uint64_t budget) {
             value->q8_stage = static_cast<uint32_t*>(allocate(*value, q8_stage_cap));
             value->q8_stage_bytes = q8_stage_cap;
         }
+        constexpr size_t q4k_tile_done_cap = 8192; // 32 KiB: self-resetting split-K completion counters (up to 131,072 rows)
+        if (budget_available(*value) >= q4k_tile_done_cap * sizeof(uint32_t) + allocation_tail) {
+            value->q4k_tile_done = static_cast<uint32_t*>(allocate(*value, q4k_tile_done_cap * sizeof(uint32_t)));
+            check(hipMemsetAsync(value->q4k_tile_done, 0, q4k_tile_done_cap * sizeof(uint32_t), value->stream));
+            value->q4k_tile_done_count = q4k_tile_done_cap;
+        }
         return value.release();
     } catch (const std::exception& e) { last_error = e.what(); return nullptr; }
 }
@@ -573,6 +579,7 @@ int sd_expansions_at(void* handle, void* pointer, uint64_t bytes) {
         value.expansions = static_cast<uint8_t*>(pointer);
         value.expansions_bytes = size_t(bytes);
         value.expansions_at = 0;
+        value.expansions_pin = false;
         value.expanded_weights.clear();
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -593,6 +600,8 @@ int sd_expansions(void* handle, uint64_t bytes) {
         if (value.expansions) throw std::runtime_error("Straydog expansions are kept already");
         if (bytes) value.expansions = static_cast<uint8_t*>(allocate(value, bytes));
         value.expansions_bytes = size_t(bytes);
+        value.expansions_at = 0;
+        value.expansions_pin = true;
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
@@ -785,6 +794,15 @@ int sd_release(void* handle, void* pointer) {
             retained_tracked_free(value,pointer,found->second+allocation_tail);
         }
         value.expert_layouts.erase(static_cast<const uint8_t*>(pointer));
+        value.q4k_soa.erase(static_cast<const uint8_t*>(pointer));
+        value.q8_soa.erase(static_cast<const uint8_t*>(pointer));
+        value.f16_soa.erase(static_cast<const uint8_t*>(pointer));
+        value.f16_promoted.erase(static_cast<const uint8_t*>(pointer));
+        value.q8_no_repack.erase(static_cast<const uint8_t*>(pointer));
+        if (value.q4k_prepacked_input == static_cast<const float*>(pointer)) {
+            value.q4k_prepacked_input = nullptr;
+            value.q4k_prepacked_cols = 0;
+        }
         value.allocations.erase(found);
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -1478,14 +1496,14 @@ int sd_matvec_batch(void* handle, void* const* pointers, const int* kinds,
                         cast_half<<<unsigned((total_in+255)/256),256,0,value.stream>>>(value.input, value.half_input, total_in);
                         check(hipGetLastError()); half_inputs_ready = true;
                     }
-                    expand(item, value.expanded, value.stream, true);
+                    expand_device(value, item, value.expanded, value.stream, true);
                     blas_check(hipblasGemmEx(value.blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
                         int(item.rows), int(members), int(item.cols), &alpha, value.expanded, HIP_R_16F, int(item.cols),
                         value.half_input + item.input_offset, HIP_R_16F, int(item.cols), &beta,
                         value.output + item.output_offset, HIP_R_32F, int(item.rows), HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
                 } else {
                     const float* matrix = reinterpret_cast<const float*>(item.data);
-                    if (item.kind != 0) { expand(item, value.expanded, value.stream, false); matrix = value.expanded; }
+                    if (item.kind != 0) { expand_device(value, item, value.expanded, value.stream, false); matrix = value.expanded; }
                     blas_check(hipblasSgemm(value.blas_f32, HIPBLAS_OP_T, HIPBLAS_OP_N,
                         int(item.rows), int(members), int(item.cols), &alpha, matrix, int(item.cols),
                         value.input + item.input_offset, int(item.cols), &beta,

@@ -803,6 +803,13 @@ impl Backend {
         check(unsafe { ffi::sd_decode_options(self.handle, 4 | 8) }).map(drop)
     }
 
+    /// Like [`Backend::wide_q8_wmma_decode`], also setting the FP16 decode WMMA flag (for RDNA4
+    /// Lightning Indexer / attention score WMMA alongside wide Q8 GEMV + INT8 WMMA).
+    pub fn wide_q8_wmma_decode_half(&self, half: bool) -> Result<()> {
+        // SAFETY: a live handle.
+        check(unsafe { ffi::sd_decode_options(self.handle, 4 | 8 | (c_int::from(half) << 1)) }).map(drop)
+    }
+
     /// Upload an operand once; later uses of its key reuse the device copy. While uploads are
     /// deferred, mapped bytes are only allocated for (see [`Backend::defer_uploads`]).
     pub fn prepare(&mut self, operand: &Operand) -> Result<Entry> {

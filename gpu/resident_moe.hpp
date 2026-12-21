@@ -974,6 +974,7 @@ void* create_resident_moe(Device& d,void* const* pointers,const int* kinds,size_
             if (found==d.allocations.end() || found->second!=(i<3 ? count : 1)*rows[i]*row_bytes)
                 throw std::runtime_error("invalid resident MoE bank size");
             plan->dependencies.push_back(pointers[i]);
+            if (i < 6 && kinds[i] == 8 && pointers[i]) d.q8_no_repack.insert(static_cast<const uint8_t*>(pointers[i]));
         }
         matrices[i]={static_cast<const uint8_t*>(pointers[i]),row_bytes,rows[i],cols[i],0,0,0,kinds[i]};
     }

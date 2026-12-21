@@ -166,6 +166,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if !defined(__HIPCC__)
@@ -981,6 +982,21 @@ struct Device {
     // Pre-quantized Q8 GEMV input staging in L2-resident device memory (zero LDS overhead for wide V / large cols).
     uint32_t* q8_stage = nullptr;
     size_t q8_stage_bytes = 0;
+    // 16-row SoA Q4_K / Q8_0 weight registries (in-place repacked static uploads on RDNA4) and self-resetting split-K tile counters.
+    struct Q4kSoaMeta { size_t rows = 0; size_t cols = 0; };
+    std::unordered_map<const uint8_t*, Q4kSoaMeta> q4k_soa;
+    std::unordered_map<const uint8_t*, Q4kSoaMeta> q8_soa;
+    std::unordered_map<const uint8_t*, Q4kSoaMeta> f16_soa;
+    std::unordered_set<const uint8_t*> f16_promoted;
+    std::unordered_set<const uint8_t*> q8_no_repack;
+    uint32_t* q4k_tile_done = nullptr;
+    size_t q4k_tile_done_count = 0;
+    const float* q4k_prepacked_input = nullptr;
+    size_t q4k_prepacked_cols = 0;
+    int q4k_prepacked_slot = 0;
+    bool q4k_prepacked_is_q8 = false;
+    bool q4k_fast_vec1 = false;
+    bool muse_q8_soa = false;
     // sd_op_linear_route_published's mailbox, coherent page-locked memory: its flag, then from byte
     // 64 the routes.
     uint8_t* route_mailbox = nullptr;
@@ -1028,6 +1044,7 @@ struct Device {
     std::vector<Expansion> expanded_weights;
     uint8_t* expansions = nullptr;
     size_t expansions_bytes = 0, expansions_at = 0;
+    bool expansions_pin = false;
     // Page-locked host copies of recurrent sequence state (conversation checkpoints): pointer -> bytes.
     // Neither VRAM nor mapped state, so they take no budget and no K/V mirror rows.
     std::unordered_map<void*, size_t> checkpoints;

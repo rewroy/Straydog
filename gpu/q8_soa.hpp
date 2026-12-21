@@ -1,0 +1,742 @@
+#pragma once
+// Universal 16-row SoA Q8_0 repacking and coalesced INT8 sdot4 GEMV for RDNA4 (gfx1200/gfx1201).
+// Compiled into gemv_a.cu so both the main backend and standalone GPU tests link cleanly.
+//
+// Properties:
+// - 0 bytes extra VRAM (in-place chunked repack via d.q8_stage).
+// - 100% 16-byte aligned, coalesced 512 B wave reads (`qs_lo`, `qs_hi`) + 64 B `d_pair` reads.
+// - Single-launch in-kernel LDS quantization (<= 24 KiB) eliminates extra quantize kernel overhead;
+//   automatically spills to L2-resident d.q8_stage when V * cols exceeds 24 KiB.
+// - W = 8 wave K-split per 16-row tile for small/medium matrices (total_tiles <= 128, units >= 16)
+//   saturates all 64 RDNA4 CUs with zero atomics and deterministic LDS reduction; MT = 4 tiles/block
+//   for large matrices (total_tiles > 128).
+// - 0-ULP bitwise parity across V = 1..16 vectors (identical quantization, W-split, u-stride, and reduction).
+
+#if defined(__HIPCC__)
+
+namespace {
+
+constexpr size_t Q8_SOA_LDS_LIMIT = 24u * 1024u;
+
+// Repack `batch_tiles` contiguous 16-row tiles of native row-major Q8_0 into 16-row SoA Q8_0.
+// Grid: batch_tiles * units blocks of 32 threads (1 wave per tile-unit of 16 rows x 64 cols).
+__global__ void __launch_bounds__(32) q8_repack_soa_strip_kernel(
+    const uint8_t* __restrict__ src,
+    uint8_t* __restrict__ dst,
+    size_t units) {
+    const size_t blk = size_t(blockIdx.x);
+    const size_t t_local = blk / units;
+    const size_t u = blk % units;
+    const unsigned lane = threadIdx.x;
+    const unsigned r = lane & 15u;
+    const unsigned half = lane >> 4;
+    const size_t row_bytes = units * 68;
+
+    const uint8_t* src_blk = src + (t_local * Q8_SOA_TILE_ROWS + size_t(r)) * row_bytes + (2 * u + size_t(half)) * 34;
+    uint8_t* dst_tb = dst + (t_local * units + u) * Q8_SOA_UNIT_BYTES;
+
+    const uint32_t d_this = uint32_t(*reinterpret_cast<const uint16_t*>(src_blk));
+    const uint32_t d_other = __shfl_xor(d_this, 16, 32);
+    if (half == 0u) {
+        reinterpret_cast<uint32_t*>(dst_tb)[r] = d_this | (d_other << 16);
+    }
+
+    const gemv_word4 q0 = *reinterpret_cast<const gemv_word4_u*>(src_blk + 2);
+    const gemv_word4 q1 = *reinterpret_cast<const gemv_word4_u*>(src_blk + 18);
+    *reinterpret_cast<uint4*>(dst_tb + 64 + size_t(lane) * 16) = make_uint4(q0[0], q0[1], q0[2], q0[3]);
+    *reinterpret_cast<uint4*>(dst_tb + 576 + size_t(lane) * 16) = make_uint4(q1[0], q1[1], q1[2], q1[3]);
+}
+
+// 1-thread-per-group Q8_1 quantization (bit-identical to gemv_q8_group).
+__device__ __forceinline__ void q8_soa_quant_group_1t(
+    const float* __restrict__ src,
+    uint32_t* __restrict__ xq_dst,
+    float* __restrict__ xd_dst) {
+    float4 v[8];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        v[i] = *reinterpret_cast<const float4*>(src + 4 * i);
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v[i].x), fabsf(v[i].y)), fmaxf(fabsf(v[i].z), fabsf(v[i].w))));
+    }
+    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    uint32_t words[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const auto byte = [&](float f) { return uint32_t(int(rintf(f * inv)) & 255); };
+        words[i] = byte(v[i].x) | (byte(v[i].y) << 8) | (byte(v[i].z) << 16) | (byte(v[i].w) << 24);
+    }
+    uint4* dst = reinterpret_cast<uint4*>(xq_dst);
+    dst[0] = make_uint4(words[0], words[1], words[2], words[3]);
+    dst[1] = make_uint4(words[4], words[5], words[6], words[7]);
+    *xd_dst = amax / 127.0f;
+}
+
+// Global-stage quantizer (used only when V * lds_stride * 4 > Q8_SOA_LDS_LIMIT).
+// Uses exact same 1-thread-per-group quantization so LDS and global paths are 0-ULP bit-identical.
+__global__ void __launch_bounds__(256) q8_soa_quantize_kernel(
+    const float* __restrict__ input,
+    size_t input_offset,
+    size_t input_stride,
+    size_t groups,
+    size_t vectors,
+    size_t stride_words,
+    uint32_t* __restrict__ stage) {
+    SD_KERNEL_ACQUIRE;
+    const size_t vg = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (vg >= vectors * groups) return;
+    const size_t v = vg / groups;
+    const size_t g = vg % groups;
+    uint32_t* xq_v = stage + v * stride_words;
+    float* xd_v = reinterpret_cast<float*>(xq_v + groups * 8);
+    q8_soa_quant_group_1t(input + input_offset + v * input_stride + g * 32, xq_v + g * 8, xd_v + g);
+}
+
+struct Q8SoaGemvItem {
+    const uint8_t* data;
+    uint32_t rows;
+    uint32_t output_offset;
+    uint32_t tile_start;
+    uint32_t tile_end;
+};
+
+struct Q8SoaGemvList {
+    Q8SoaGemvItem items[gemv_fixed_items];
+    uint32_t count;
+    uint32_t output_stride;
+    GemvResidual residual;
+};
+
+__device__ __forceinline__ float q8_soa_half(uint32_t bits) {
+    return __half2float(__ushort_as_half(uint16_t(bits)));
+}
+
+__device__ __forceinline__ unsigned q8_soa_find_item(const Q8SoaGemvList& list, uint32_t blk_tile) {
+    unsigned low = 0u, high = list.count;
+    while (low + 1u < high) {
+        const unsigned mid = (low + high) >> 1;
+        if (list.items[mid].tile_start <= blk_tile) low = mid;
+        else high = mid;
+    }
+    return low;
+}
+
+__device__ __forceinline__ void q8_soa_store_vec(
+    const Q8SoaGemvItem& it,
+    size_t row,
+    int v,
+    float total,
+    float* output,
+    uint32_t output_stride,
+    const GemvResidual& residual) {
+    if (!residual.hidden) {
+        const float value = residual.gate ? total * (1.0f / (1.0f + expf(-residual.gate[v]))) : total;
+        const size_t stride = output_stride ? size_t(output_stride) : size_t(it.rows);
+        const size_t idx = size_t(it.output_offset) + row + size_t(v) * stride;
+        output[idx] = value;
+        if (residual.peer) link_send(residual.peer + idx, value);
+        return;
+    }
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        residual.hidden[size_t(v) * residual.hidden_stride + size_t(s) * size_t(it.rows) + row] +=
+            residual.mix[size_t(v) * residual.mix_stride + size_t(it.rows) + size_t(s)] * total;
+    }
+}
+
+__device__ __forceinline__ int q8_soa_dot8(uint4 q0, uint4 q1, uint4 x0, uint4 x1) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    int dot = __builtin_amdgcn_sudot4(true, int(q0.x), true, int(x0.x), 0, false);
+    dot = __builtin_amdgcn_sudot4(true, int(q0.y), true, int(x0.y), dot, false);
+    dot = __builtin_amdgcn_sudot4(true, int(q0.z), true, int(x0.z), dot, false);
+    dot = __builtin_amdgcn_sudot4(true, int(q0.w), true, int(x0.w), dot, false);
+    dot = __builtin_amdgcn_sudot4(true, int(q1.x), true, int(x1.x), dot, false);
+    dot = __builtin_amdgcn_sudot4(true, int(q1.y), true, int(x1.y), dot, false);
+    dot = __builtin_amdgcn_sudot4(true, int(q1.z), true, int(x1.z), dot, false);
+    dot = __builtin_amdgcn_sudot4(true, int(q1.w), true, int(x1.w), dot, false);
+    return dot;
+#else
+    (void)q0; (void)q1; (void)x0; (void)x1;
+    return 0;
+#endif
+}
+
+template <int V>
+__device__ __forceinline__ void q8_soa_stage_lds(
+    const float* __restrict__ input,
+    size_t input_offset,
+    size_t input_stride,
+    size_t groups,
+    size_t stride_words,
+    uint32_t* lds) {
+    const size_t total = size_t(V) * groups;
+    for (size_t at = threadIdx.x; at < total; at += blockDim.x) {
+        const size_t v = at / groups;
+        const size_t g = at % groups;
+        uint32_t* xq_v = lds + v * stride_words;
+        float* xd_v = reinterpret_cast<float*>(xq_v + groups * 8);
+        q8_soa_quant_group_1t(input + input_offset + v * input_stride + g * 32, xq_v + g * 8, xd_v + g);
+    }
+    __syncthreads();
+}
+
+// ---- K-split W = 8 waves (256 threads) per 16-row tile (small/medium matrices: total_tiles <= 128) ----
+// USE_LDS == true: single-launch in-kernel LDS quantization; USE_LDS == false: reads global stage.
+// Identical u-stride (u = wave; u < units; u += 8) and deterministic s_red[0..7] order -> 0-ULP parity across V = 1..16.
+template <int V, bool LINKED, bool USE_LDS>
+__global__ void __launch_bounds__(256) q8_soa_sdot4_kwave8_kernel(
+    Q8SoaGemvList list,
+    size_t units,
+    const float* __restrict__ input,
+    size_t input_offset,
+    size_t input_stride,
+    const uint32_t* __restrict__ global_stage,
+    size_t stride_words,
+    float* __restrict__ output,
+    LinkTail tail) {
+    SD_KERNEL_ACQUIRE;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const size_t groups = units * 2;
+    const uint32_t* stage = global_stage;
+    if constexpr (USE_LDS) {
+        extern __shared__ __align__(16) uint32_t lds[];
+        q8_soa_stage_lds<V>(input, input_offset, input_stride, groups, stride_words, lds);
+        stage = lds;
+    }
+
+    const uint32_t blk_tile = blockIdx.x;
+    const Q8SoaGemvItem it = list.items[q8_soa_find_item(list, blk_tile)];
+    const size_t local_tile = size_t(blk_tile - it.tile_start);
+    const unsigned wave = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned r = lane & 15u;
+    const unsigned half = lane >> 4;
+    const size_t row = local_tile * Q8_SOA_TILE_ROWS + size_t(r);
+
+    float acc[V];
+    #pragma unroll
+    for (int v = 0; v < V; ++v) acc[v] = 0.0f;
+
+    const uint8_t* tb = it.data + (local_tile * units) * Q8_SOA_UNIT_BYTES;
+    for (size_t u = size_t(wave); u < units; u += 8) {
+        const uint8_t* utb = tb + u * Q8_SOA_UNIT_BYTES;
+        const uint32_t dp = *reinterpret_cast<const uint32_t*>(utb + size_t(r) * 4);
+        const uint4 q0 = *reinterpret_cast<const uint4*>(utb + 64 + size_t(lane) * 16);
+        const uint4 q1 = *reinterpret_cast<const uint4*>(utb + 576 + size_t(lane) * 16);
+        const float dw = q8_soa_half(half ? (dp >> 16) : (dp & 0xffffu));
+        const size_t g = 2 * u + size_t(half);
+        #pragma unroll
+        for (int v = 0; v < V; ++v) {
+            const uint32_t* xq_v = stage + size_t(v) * stride_words;
+            const float* xd_v = reinterpret_cast<const float*>(xq_v + groups * 8);
+            const uint4* xp = reinterpret_cast<const uint4*>(xq_v + g * 8);
+            const int dot = q8_soa_dot8(q0, q1, xp[0], xp[1]);
+            acc[v] = fmaf(dw * xd_v[g], float(dot), acc[v]);
+        }
+    }
+
+    __shared__ float s_red[8][16];
+    GemvResidual res = list.residual;
+    float* peer_slot = LINKED ? link_tail_slot(tail) : nullptr;
+    if constexpr (LINKED && V == 1) {
+        if (!res.hidden && !res.gate) {
+            const float partial = acc[0] + __shfl_xor(acc[0], 16, 32);
+            if (half == 0u) s_red[wave][r] = partial;
+            __syncthreads();
+            if (wave == 0u) {
+                float val = 0.0f;
+                if (half == 0u) {
+                    val = s_red[0][r];
+                    #pragma unroll
+                    for (int k = 1; k < 8; ++k) val += s_red[k][r];
+                    output[size_t(it.output_offset) + row] = val;
+                }
+                const float odd_val = __shfl_xor(val, 1, 32);
+                if (half == 0u && (r & 1u) == 0u) {
+                    const uint64_t packed = uint64_t(__float_as_uint(val)) | (uint64_t(__float_as_uint(odd_val)) << 32);
+                    link_send64(peer_slot + size_t(it.output_offset) + row, packed);
+                }
+            }
+            link_tail(tail);
+            return;
+        }
+    }
+    if constexpr (LINKED) res.peer = peer_slot;
+
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        const float partial = acc[v] + __shfl_xor(acc[v], 16, 32);
+        if (half == 0u) s_red[wave][r] = partial;
+        __syncthreads();
+        if (wave == 0u && half == 0u) {
+            float total = s_red[0][r];
+            #pragma unroll
+            for (int k = 1; k < 8; ++k) total += s_red[k][r];
+            q8_soa_store_vec(it, row, v, total, output, list.output_stride, res);
+        }
+        if (v + 1 < V) __syncthreads();
+    }
+    if constexpr (LINKED) link_tail(tail);
+#else
+    (void)list; (void)units; (void)input; (void)input_offset; (void)input_stride;
+    (void)global_stage; (void)stride_words; (void)output; (void)tail;
+#endif
+}
+
+// Runtime-V (9 <= vectors <= 16) W = 8 wave K-split kernel (global stage, 1x weight read, 0-ULP parity with V = 1..8).
+template <bool LINKED>
+__global__ void __launch_bounds__(256) q8_soa_sdot4_kwave8_wide_kernel(
+    Q8SoaGemvList list,
+    size_t units,
+    int vectors,
+    const uint32_t* __restrict__ stage,
+    size_t stride_words,
+    float* __restrict__ output,
+    LinkTail tail) {
+    SD_KERNEL_ACQUIRE;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const size_t groups = units * 2;
+    const uint32_t blk_tile = blockIdx.x;
+    const Q8SoaGemvItem it = list.items[q8_soa_find_item(list, blk_tile)];
+    const size_t local_tile = size_t(blk_tile - it.tile_start);
+    const unsigned wave = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned r = lane & 15u;
+    const unsigned half = lane >> 4;
+    const size_t row = local_tile * Q8_SOA_TILE_ROWS + size_t(r);
+
+    float acc[16];
+    #pragma unroll
+    for (int v = 0; v < 16; ++v) acc[v] = 0.0f;
+
+    const uint8_t* tb = it.data + (local_tile * units) * Q8_SOA_UNIT_BYTES;
+    for (size_t u = size_t(wave); u < units; u += 8) {
+        const uint8_t* utb = tb + u * Q8_SOA_UNIT_BYTES;
+        const uint32_t dp = *reinterpret_cast<const uint32_t*>(utb + size_t(r) * 4);
+        const uint4 q0 = *reinterpret_cast<const uint4*>(utb + 64 + size_t(lane) * 16);
+        const uint4 q1 = *reinterpret_cast<const uint4*>(utb + 576 + size_t(lane) * 16);
+        const float dw = q8_soa_half(half ? (dp >> 16) : (dp & 0xffffu));
+        const size_t g = 2 * u + size_t(half);
+        #pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const uint32_t* xq_v = stage + size_t(v) * stride_words;
+            const float* xd_v = reinterpret_cast<const float*>(xq_v + groups * 8);
+            const uint4* xp = reinterpret_cast<const uint4*>(xq_v + g * 8);
+            const int dot = q8_soa_dot8(q0, q1, xp[0], xp[1]);
+            acc[v] = fmaf(dw * xd_v[g], float(dot), acc[v]);
+        }
+        #pragma unroll
+        for (int v = 8; v < 16; ++v) {
+            if (v < vectors) {
+                const uint32_t* xq_v = stage + size_t(v) * stride_words;
+                const float* xd_v = reinterpret_cast<const float*>(xq_v + groups * 8);
+                const uint4* xp = reinterpret_cast<const uint4*>(xq_v + g * 8);
+                const int dot = q8_soa_dot8(q0, q1, xp[0], xp[1]);
+                acc[v] = fmaf(dw * xd_v[g], float(dot), acc[v]);
+            }
+        }
+    }
+
+    __shared__ float s_red[8][16];
+    GemvResidual res = list.residual;
+    if constexpr (LINKED) res.peer = link_tail_slot(tail);
+    for (int v = 0; v < vectors; ++v) {
+        const float partial = acc[v] + __shfl_xor(acc[v], 16, 32);
+        if (half == 0u) s_red[wave][r] = partial;
+        __syncthreads();
+        if (wave == 0u && half == 0u) {
+            float total = s_red[0][r];
+            #pragma unroll
+            for (int k = 1; k < 8; ++k) total += s_red[k][r];
+            q8_soa_store_vec(it, row, v, total, output, list.output_stride, res);
+        }
+        if (v + 1 < vectors) __syncthreads();
+    }
+    if constexpr (LINKED) link_tail(tail);
+#else
+    (void)list; (void)units; (void)vectors; (void)stage; (void)stride_words; (void)output; (void)tail;
+#endif
+}
+
+// ---- Multi-tile T = 4 tiles (128 threads = 64 rows/block) for large matrices (total_tiles > 128) ----
+// USE_LDS == true: single-launch in-kernel LDS quantization; USE_LDS == false: global stage (1 tile/wave).
+template <int V, bool LINKED, bool USE_LDS>
+__global__ void __launch_bounds__(USE_LDS ? 128 : 32) q8_soa_sdot4_mtile_kernel(
+    Q8SoaGemvList list,
+    uint32_t total_tiles,
+    size_t units,
+    const float* __restrict__ input,
+    size_t input_offset,
+    size_t input_stride,
+    const uint32_t* __restrict__ global_stage,
+    size_t stride_words,
+    float* __restrict__ output,
+    LinkTail tail) {
+    SD_KERNEL_ACQUIRE;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const size_t groups = units * 2;
+    const uint32_t* stage = global_stage;
+    if constexpr (USE_LDS) {
+        extern __shared__ __align__(16) uint32_t lds[];
+        q8_soa_stage_lds<V>(input, input_offset, input_stride, groups, stride_words, lds);
+        stage = lds;
+    }
+
+    const unsigned wave = USE_LDS ? (threadIdx.x >> 5) : 0u;
+    const unsigned lane = threadIdx.x & 31u;
+    const uint32_t blk_tile = USE_LDS ? (blockIdx.x * 4u + wave) : blockIdx.x;
+    if (blk_tile < total_tiles) {
+        const Q8SoaGemvItem it = list.items[q8_soa_find_item(list, blk_tile)];
+        const size_t local_tile = size_t(blk_tile - it.tile_start);
+        const unsigned r = lane & 15u;
+        const unsigned half = lane >> 4;
+        const size_t row = local_tile * Q8_SOA_TILE_ROWS + size_t(r);
+
+        float acc[V];
+        #pragma unroll
+        for (int v = 0; v < V; ++v) acc[v] = 0.0f;
+
+        const uint8_t* tb = it.data + (local_tile * units) * Q8_SOA_UNIT_BYTES;
+        for (size_t u = 0; u < units; ++u) {
+            const uint8_t* utb = tb + u * Q8_SOA_UNIT_BYTES;
+            const uint32_t dp = *reinterpret_cast<const uint32_t*>(utb + size_t(r) * 4);
+            const uint4 q0 = *reinterpret_cast<const uint4*>(utb + 64 + size_t(lane) * 16);
+            const uint4 q1 = *reinterpret_cast<const uint4*>(utb + 576 + size_t(lane) * 16);
+            const float dw = q8_soa_half(half ? (dp >> 16) : (dp & 0xffffu));
+            const size_t g = 2 * u + size_t(half);
+            #pragma unroll
+            for (int v = 0; v < V; ++v) {
+                const uint32_t* xq_v = stage + size_t(v) * stride_words;
+                const float* xd_v = reinterpret_cast<const float*>(xq_v + groups * 8);
+                const uint4* xp = reinterpret_cast<const uint4*>(xq_v + g * 8);
+                const int dot = q8_soa_dot8(q0, q1, xp[0], xp[1]);
+                acc[v] = fmaf(dw * xd_v[g], float(dot), acc[v]);
+            }
+        }
+
+        GemvResidual res = list.residual;
+        float* peer_slot = LINKED ? link_tail_slot(tail) : nullptr;
+        bool sent64 = false;
+        if constexpr (LINKED && V == 1) {
+            if (!res.hidden && !res.gate) {
+                const float val = acc[0] + __shfl_xor(acc[0], 16, 32);
+                const size_t idx = size_t(it.output_offset) + row;
+                if (half == 0u) output[idx] = val;
+                const float odd_val = __shfl_xor(val, 1, 32);
+                if (half == 0u && (r & 1u) == 0u) {
+                    const uint64_t packed = uint64_t(__float_as_uint(val)) | (uint64_t(__float_as_uint(odd_val)) << 32);
+                    link_send64(peer_slot + idx, packed);
+                }
+                sent64 = true;
+            }
+        }
+        if (!sent64) {
+            if constexpr (LINKED) res.peer = peer_slot;
+            #pragma unroll
+            for (int v = 0; v < V; ++v) {
+                const float total = acc[v] + __shfl_xor(acc[v], 16, 32);
+                if (half == 0u) {
+                    q8_soa_store_vec(it, row, v, total, output, list.output_stride, res);
+                }
+            }
+        }
+    }
+    if constexpr (LINKED) link_tail(tail);
+#else
+    (void)list; (void)total_tiles; (void)units; (void)input; (void)input_offset; (void)input_stride;
+    (void)global_stage; (void)stride_words; (void)output; (void)tail;
+#endif
+}
+
+// Runtime-V (9 <= vectors <= 16) W = 1 wide kernel (global stage, 1x weight read, 0-ULP parity with mtile).
+template <bool LINKED>
+__global__ void __launch_bounds__(32) q8_soa_sdot4_mtile_wide_kernel(
+    Q8SoaGemvList list,
+    size_t units,
+    int vectors,
+    const uint32_t* __restrict__ stage,
+    size_t stride_words,
+    float* __restrict__ output,
+    LinkTail tail) {
+    SD_KERNEL_ACQUIRE;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const size_t groups = units * 2;
+    const uint32_t blk_tile = blockIdx.x;
+    const Q8SoaGemvItem it = list.items[q8_soa_find_item(list, blk_tile)];
+    const size_t local_tile = size_t(blk_tile - it.tile_start);
+    const unsigned lane = threadIdx.x;
+    const unsigned r = lane & 15u;
+    const unsigned half = lane >> 4;
+    const size_t row = local_tile * Q8_SOA_TILE_ROWS + size_t(r);
+
+    float acc[16];
+    #pragma unroll
+    for (int v = 0; v < 16; ++v) acc[v] = 0.0f;
+
+    const uint8_t* tb = it.data + (local_tile * units) * Q8_SOA_UNIT_BYTES;
+    for (size_t u = 0; u < units; ++u) {
+        const uint8_t* utb = tb + u * Q8_SOA_UNIT_BYTES;
+        const uint32_t dp = *reinterpret_cast<const uint32_t*>(utb + size_t(r) * 4);
+        const uint4 q0 = *reinterpret_cast<const uint4*>(utb + 64 + size_t(lane) * 16);
+        const uint4 q1 = *reinterpret_cast<const uint4*>(utb + 576 + size_t(lane) * 16);
+        const float dw = q8_soa_half(half ? (dp >> 16) : (dp & 0xffffu));
+        const size_t g = 2 * u + size_t(half);
+        #pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const uint32_t* xq_v = stage + size_t(v) * stride_words;
+            const float* xd_v = reinterpret_cast<const float*>(xq_v + groups * 8);
+            const uint4* xp = reinterpret_cast<const uint4*>(xq_v + g * 8);
+            const int dot = q8_soa_dot8(q0, q1, xp[0], xp[1]);
+            acc[v] = fmaf(dw * xd_v[g], float(dot), acc[v]);
+        }
+        #pragma unroll
+        for (int v = 8; v < 16; ++v) {
+            if (v < vectors) {
+                const uint32_t* xq_v = stage + size_t(v) * stride_words;
+                const float* xd_v = reinterpret_cast<const float*>(xq_v + groups * 8);
+                const uint4* xp = reinterpret_cast<const uint4*>(xq_v + g * 8);
+                const int dot = q8_soa_dot8(q0, q1, xp[0], xp[1]);
+                acc[v] = fmaf(dw * xd_v[g], float(dot), acc[v]);
+            }
+        }
+    }
+
+    GemvResidual res = list.residual;
+    if constexpr (LINKED) res.peer = link_tail_slot(tail);
+    #pragma unroll
+    for (int v = 0; v < 16; ++v) {
+        if (v < vectors) {
+            const float total = acc[v] + __shfl_xor(acc[v], 16, 32);
+            if (half == 0u) {
+                q8_soa_store_vec(it, row, v, total, output, list.output_stride, res);
+            }
+        }
+    }
+    if constexpr (LINKED) link_tail(tail);
+#else
+    (void)list; (void)units; (void)vectors; (void)stage; (void)stride_words; (void)output; (void)tail;
+#endif
+}
+
+template <bool LINKED>
+inline void launch_q8_soa_group(
+    Device& d,
+    const Q8SoaGemvList& glist,
+    unsigned total_tiles,
+    size_t cols,
+    const float* input,
+    size_t input_offset,
+    size_t input_stride,
+    size_t vectors,
+    float* output,
+    const LinkTail& lt) {
+    const size_t groups = cols / 32;
+    const size_t units = cols / 64;
+    const size_t stride_words = (groups * 9 + 3) & ~size_t(3);
+    const size_t stage_bytes = vectors * stride_words * sizeof(uint32_t);
+    const bool use_kwave8 = (total_tiles <= 128u && units >= 16);
+    const bool use_lds = (vectors <= 8 && stage_bytes <= Q8_SOA_LDS_LIMIT);
+
+    const uint32_t* stage = nullptr;
+    if (!use_lds) {
+        const size_t total_g = vectors * groups;
+        q8_soa_quantize_kernel<<<unsigned((total_g + 255) / 256), 256, 0, d.stream>>>(
+            input, input_offset, input_stride, groups, vectors, stride_words, d.q8_stage);
+        check(hipGetLastError());
+        stage = d.q8_stage;
+        d.q4k_prepacked_input = nullptr;
+        d.q4k_prepacked_cols = 0;
+    }
+
+    if (use_kwave8) {
+        if (use_lds) {
+            #define SD_Q8_KW_LDS(NV) q8_soa_sdot4_kwave8_kernel<NV, LINKED, true><<<total_tiles, 256, stage_bytes, d.stream>>>(glist, units, input, input_offset, input_stride, nullptr, stride_words, output, lt)
+            switch (vectors) {
+                case 1: SD_Q8_KW_LDS(1); break;
+                case 2: SD_Q8_KW_LDS(2); break;
+                case 3: SD_Q8_KW_LDS(3); break;
+                case 4: SD_Q8_KW_LDS(4); break;
+                case 5: SD_Q8_KW_LDS(5); break;
+                case 6: SD_Q8_KW_LDS(6); break;
+                case 7: SD_Q8_KW_LDS(7); break;
+                default: SD_Q8_KW_LDS(8); break;
+            }
+            #undef SD_Q8_KW_LDS
+        } else if (vectors <= 8) {
+            #define SD_Q8_KW_GLB(NV) q8_soa_sdot4_kwave8_kernel<NV, LINKED, false><<<total_tiles, 256, 0, d.stream>>>(glist, units, nullptr, 0, 0, stage, stride_words, output, lt)
+            switch (vectors) {
+                case 1: SD_Q8_KW_GLB(1); break;
+                case 2: SD_Q8_KW_GLB(2); break;
+                case 3: SD_Q8_KW_GLB(3); break;
+                case 4: SD_Q8_KW_GLB(4); break;
+                case 5: SD_Q8_KW_GLB(5); break;
+                case 6: SD_Q8_KW_GLB(6); break;
+                case 7: SD_Q8_KW_GLB(7); break;
+                default: SD_Q8_KW_GLB(8); break;
+            }
+            #undef SD_Q8_KW_GLB
+        } else {
+            q8_soa_sdot4_kwave8_wide_kernel<LINKED><<<total_tiles, 256, 0, d.stream>>>(
+                glist, units, int(vectors), stage, stride_words, output, lt);
+        }
+    } else {
+        if (use_lds) {
+            const unsigned blocks = (total_tiles + 3u) / 4u;
+            #define SD_Q8_MT_LDS(NV) q8_soa_sdot4_mtile_kernel<NV, LINKED, true><<<blocks, 128, stage_bytes, d.stream>>>(glist, total_tiles, units, input, input_offset, input_stride, nullptr, stride_words, output, lt)
+            switch (vectors) {
+                case 1: SD_Q8_MT_LDS(1); break;
+                case 2: SD_Q8_MT_LDS(2); break;
+                case 3: SD_Q8_MT_LDS(3); break;
+                case 4: SD_Q8_MT_LDS(4); break;
+                case 5: SD_Q8_MT_LDS(5); break;
+                case 6: SD_Q8_MT_LDS(6); break;
+                case 7: SD_Q8_MT_LDS(7); break;
+                default: SD_Q8_MT_LDS(8); break;
+            }
+            #undef SD_Q8_MT_LDS
+        } else if (vectors <= 8) {
+            #define SD_Q8_MT_GLB(NV) q8_soa_sdot4_mtile_kernel<NV, LINKED, false><<<total_tiles, 32, 0, d.stream>>>(glist, total_tiles, units, nullptr, 0, 0, stage, stride_words, output, lt)
+            switch (vectors) {
+                case 1: SD_Q8_MT_GLB(1); break;
+                case 2: SD_Q8_MT_GLB(2); break;
+                case 3: SD_Q8_MT_GLB(3); break;
+                case 4: SD_Q8_MT_GLB(4); break;
+                case 5: SD_Q8_MT_GLB(5); break;
+                case 6: SD_Q8_MT_GLB(6); break;
+                case 7: SD_Q8_MT_GLB(7); break;
+                default: SD_Q8_MT_GLB(8); break;
+            }
+            #undef SD_Q8_MT_GLB
+        } else {
+            q8_soa_sdot4_mtile_wide_kernel<LINKED><<<total_tiles, 32, 0, d.stream>>>(
+                glist, units, int(vectors), stage, stride_words, output, lt);
+        }
+    }
+    check(hipGetLastError());
+}
+
+} // namespace
+
+bool q8_can_repack_soa(const Device& d, const uint8_t* ptr, size_t rows, size_t cols) {
+    if (!d.rdna4 || !ptr || rows < 512 || (rows % Q8_SOA_TILE_ROWS) != 0 || !cols || (cols % 256) != 0) {
+        return false;
+    }
+    if (q8_is_soa_exact(d, ptr, rows, cols)) {
+        return true;
+    }
+    if (d.op_recording || !d.q8_stage || d.q8_stage_bytes < 256u * 1024u ||
+        d.stream == d.side_stream || d.stream == d.helper_stream) {
+        return false;
+    }
+    if (d.q8_no_repack.find(ptr) != d.q8_no_repack.end()) {
+        return false;
+    }
+    const size_t units = cols / 64;
+    const size_t num_tiles = rows / Q8_SOA_TILE_ROWS;
+    const size_t tile_bytes = units * Q8_SOA_UNIT_BYTES;
+    const size_t total_bytes = num_tiles * tile_bytes;
+    if (tile_bytes > d.q8_stage_bytes) {
+        return false;
+    }
+    if (d.host_states.find(const_cast<uint8_t*>(ptr)) != d.host_states.end()) {
+        return false;
+    }
+    const auto alloc = d.allocations.find(const_cast<uint8_t*>(ptr));
+    if (alloc == d.allocations.end() || alloc->second < total_bytes) {
+        return false;
+    }
+    const auto up = d.uploaded.find(ptr);
+    return up != d.uploaded.end() && up->second >= total_bytes;
+}
+
+bool q8_maybe_repack_soa(Device& d, const uint8_t* ptr, size_t rows, size_t cols) {
+    if (!q8_can_repack_soa(d, ptr, rows, cols)) {
+        return false;
+    }
+    if (q8_is_soa_exact(d, ptr, rows, cols)) {
+        return true;
+    }
+    const size_t units = cols / 64;
+    const size_t num_tiles = rows / Q8_SOA_TILE_ROWS;
+    const size_t tile_bytes = units * Q8_SOA_UNIT_BYTES;
+    uint8_t* dst_mut = const_cast<uint8_t*>(ptr);
+    uint8_t* tmp = reinterpret_cast<uint8_t*>(d.q8_stage);
+    const size_t batch_tiles = std::min(num_tiles, d.q8_stage_bytes / tile_bytes);
+    for (size_t t0 = 0; t0 < num_tiles; t0 += batch_tiles) {
+        const size_t cnt = std::min(batch_tiles, num_tiles - t0);
+        const size_t off = t0 * tile_bytes;
+        q8_repack_soa_strip_kernel<<<unsigned(cnt * units), 32, 0, d.stream>>>(
+            dst_mut + off, tmp, units);
+        check(hipGetLastError());
+        check(hipMemcpyAsync(dst_mut + off, tmp, cnt * tile_bytes, hipMemcpyDeviceToDevice, d.stream));
+    }
+    d.q8_soa.emplace(ptr, Device::Q4kSoaMeta{rows, cols});
+    soa_invalidate_graphs(d);
+    d.q4k_prepacked_input = nullptr;
+    d.q4k_prepacked_cols = 0;
+    return true;
+}
+
+bool q8_gemv_soa_try(Device& d, const FixedGemv& list, const float* input, size_t vectors,
+                     float* output, const LinkTail* tail) {
+    if (!d.rdna4 || !d.q8_stage || d.q8_soa.empty() || !list.count || !vectors || vectors > 16 ||
+        d.stream == d.side_stream || d.stream == d.helper_stream || (tail && list.count != 1)) {
+        return false;
+    }
+    if (list.items[0].matrix.kind != 8) return false;
+    if (vectors > 1 && (list.input_stride % 4) != 0) return false;
+
+    for (unsigned i = 0; i < list.count; ++i) {
+        const Matrix& m = list.items[i].matrix;
+        if (m.kind != 8 || !m.rows || (m.rows % Q8_SOA_TILE_ROWS) != 0 || !m.cols || (m.cols % 256) != 0) {
+            return false;
+        }
+        if ((reinterpret_cast<uintptr_t>(input + m.input_offset) % 16) != 0) {
+            return false;
+        }
+        const size_t groups = m.cols / 32;
+        const size_t stride_words = (groups * 9 + 3) & ~size_t(3);
+        const size_t stage_bytes = vectors * stride_words * sizeof(uint32_t);
+        if (stage_bytes > d.q8_stage_bytes) return false;
+        if (!q8_is_soa_range(d, m.data, m.rows, m.cols)) {
+            return false;
+        }
+    }
+
+    bool done[gemv_fixed_items]{};
+    const LinkTail lt = tail ? *tail : LinkTail{};
+    for (unsigned i = 0; i < list.count; ++i) {
+        if (done[i]) continue;
+        const size_t in_off = list.items[i].matrix.input_offset;
+        const size_t cols = list.items[i].matrix.cols;
+        Q8SoaGemvList glist{};
+        glist.output_stride = list.output_stride;
+        glist.residual = list.residual;
+        unsigned total_tiles = 0;
+        for (unsigned j = i; j < list.count; ++j) {
+            const Matrix& mj = list.items[j].matrix;
+            if (!done[j] && mj.input_offset == in_off && mj.cols == cols) {
+                const unsigned t_cnt = unsigned(mj.rows / Q8_SOA_TILE_ROWS);
+                glist.items[glist.count++] = {
+                    mj.data, uint32_t(mj.rows), uint32_t(mj.output_offset), total_tiles, total_tiles + t_cnt
+                };
+                total_tiles += t_cnt;
+                done[j] = true;
+            }
+        }
+        if (tail) {
+            launch_q8_soa_group<true>(d, glist, total_tiles, cols, input, in_off, list.input_stride, vectors, output, lt);
+        } else {
+            launch_q8_soa_group<false>(d, glist, total_tiles, cols, input, in_off, list.input_stride, vectors, output, lt);
+        }
+    }
+    return true;
+}
+
+#else
+
+bool q8_can_repack_soa(const Device&, const uint8_t*, size_t, size_t) { return false; }
+bool q8_maybe_repack_soa(Device&, const uint8_t*, size_t, size_t) { return false; }
+bool q8_gemv_soa_try(Device&, const FixedGemv&, const float*, size_t, float*, const LinkTail*) { return false; }
+
+#endif

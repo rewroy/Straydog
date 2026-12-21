@@ -1468,6 +1468,19 @@ impl Group {
         self.backends[last].dflash2_reset(floor_pos)
     }
 
+    /// Rewind the DFlash2 sliding KV ring along the same sequence prefix to `pos`, preserving
+    /// valid `[ring_begin, pos)` entries across multi-turn checkpoint resumes.
+    pub fn dflash2_rewind(&self, pos: u64) -> Result<()> {
+        if self.dflash2_parts() {
+            for backend in &self.backends {
+                backend.dflash2_rewind(pos)?;
+            }
+            return Ok(());
+        }
+        let last = self.backends.len() - 1;
+        self.backends[last].dflash2_rewind(pos)
+    }
+
     /// Ingest `rows` (`1..=8`) committed verify-pass target features into DFlash2's sliding KV ring.
     pub fn dflash2_ingest_verify(&self, base_pos: u64, rows: usize) -> Result<()> {
         if rows == 0 {

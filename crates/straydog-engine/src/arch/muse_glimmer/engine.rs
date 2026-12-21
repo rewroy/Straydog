@@ -11,6 +11,7 @@
 
 use std::ffi::c_void;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -21,6 +22,7 @@ use crate::gpu::{Backend, Result};
 use crate::ops::{self, Buffer, Linear};
 
 use super::dflash::DFlashDrafter;
+use super::lora;
 use super::Hparams;
 
 type P = *const c_void;
@@ -104,6 +106,107 @@ enum LayerFfn {
     },
 }
 
+/// Merged LoRA adapter terms at one projection on one device:
+/// `a` is `[rank, cols]` F32 (this device's column slice); `b` is `[rank, width]` F32 transposed with each adapter's scale pre-multiplied.
+struct LoraSite {
+    a: Buffer,
+    b: Buffer,
+    rank: u64,
+    cols: u64,
+}
+
+/// What [`Engine::attach_lora`] attached, for the server to report.
+#[derive(Debug, Clone)]
+pub struct AttachedLora {
+    pub name: String,
+    pub sha256: String,
+    pub strength: f32,
+    pub rank: usize,
+    /// The weights it changes (projections and the embedding).
+    pub sites: usize,
+}
+
+/// Add the merged LoRA term (if any) to `out` (`n` rows of `width`) of a projection whose input is `x`.
+fn add_lora(
+    gpu: &mut Backend,
+    site: Option<&LoraSite>,
+    lora_t: Option<&Buffer>,
+    x: P,
+    x_half: bool,
+    n: usize,
+    width: u64,
+    out: M,
+) -> Result<()> {
+    if let Some(site) = site {
+        let t = lora_t.ok_or("missing LoRA projection buffer")?;
+        gpu.muse_lora_add(x, x_half, n as u64, site.cols, site.a.base() as P, site.b.base() as P, site.rank, width, out, t.base())?;
+    }
+    Ok(())
+}
+
+fn upload_f32s(gpu: &mut Backend, values: &[f32]) -> Result<Buffer> {
+    // SAFETY: f32 has no padding; the slice is read as its bytes.
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), values.len() * 4) };
+    gpu.upload_bytes(bytes)
+}
+
+fn merge_lora_site(
+    gpu: &mut Backend,
+    slot: &mut Option<LoraSite>,
+    new_a: &[f32],
+    new_b_t: &[f32],
+    add_rank: usize,
+    cols: usize,
+    width: usize,
+) -> Result<()> {
+    if let Some(prev) = slot.take() {
+        let total_rank = prev.rank as usize + add_rank;
+        if total_rank > 4096 {
+            *slot = Some(prev);
+            return Err(format!("combined LoRA rank {total_rank} exceeds limit 4096"));
+        }
+        let mut a = vec![0.0f32; prev.rank as usize * cols];
+        gpu.read_buffer(&prev.a, 0, &mut a)?;
+        a.extend_from_slice(new_a);
+        let mut b = vec![0.0f32; prev.rank as usize * width];
+        gpu.read_buffer(&prev.b, 0, &mut b)?;
+        b.extend_from_slice(new_b_t);
+        let a_buf = upload_f32s(gpu, &a)?;
+        let b_buf = match upload_f32s(gpu, &b) {
+            Ok(buf) => buf,
+            Err(err) => {
+                let _ = gpu.release_buffer(a_buf);
+                *slot = Some(prev);
+                return Err(err);
+            }
+        };
+        gpu.release_buffer(prev.a)?;
+        gpu.release_buffer(prev.b)?;
+        *slot = Some(LoraSite {
+            a: a_buf,
+            b: b_buf,
+            rank: total_rank as u64,
+            cols: cols as u64,
+        });
+    } else {
+        let a_buf = upload_f32s(gpu, new_a)?;
+        let b_buf = match upload_f32s(gpu, new_b_t) {
+            Ok(buf) => buf,
+            Err(err) => {
+                let _ = gpu.release_buffer(a_buf);
+                return Err(err);
+            }
+        };
+        *slot = Some(LoraSite {
+            a: a_buf,
+            b: b_buf,
+            rank: add_rank as u64,
+            cols: cols as u64,
+        });
+    }
+    Ok(())
+}
+
 struct LayerWeights {
     attn_norm: Buffer,
     post_attn_norm: Buffer,
@@ -117,6 +220,9 @@ struct LayerWeights {
     ffn_norm: Buffer,
     post_ffw_norm: Buffer,
     ffn: LayerFfn,
+    /// Merged LoRA adapters' terms on `attn_output` and `ffn_down` ([`Engine::attach_lora`]); `None` without adapters.
+    lora_attn_output: Option<LoraSite>,
+    lora_ffn_down: Option<LoraSite>,
 }
 
 const STEP_POS_WORDS: usize = 0;   // [MAX_VERIFY_ROWS] i32 (bytes 0..64)
@@ -163,22 +269,145 @@ pub(super) struct Shard {
     output_norm: Buffer,
     pub(super) output: Dense,
     ffn_stage: Option<[Buffer; 2]>,
+    /// Intermediate `[batch, max_lora_rank]` F32 projection buffer allocated when LoRA adapters are attached.
+    lora_t: Option<Buffer>,
     pub(super) work: Work,
     logits_host: Vec<f32>,
     topk_host: Vec<u32>,
 }
 
+/// Number of full-attention rows per immutable shared snapshot page (4,096 rows = 576 KiB/layer at Q8_0).
+const FULL_PAGE_ROWS: usize = 4096;
+/// Number of SWA rows per immutable shared snapshot page (256 rows = 64 KiB/layer at FP16).
+const SWA_PAGE_ROWS: usize = 256;
+
+static NEXT_LINEAGE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_lineage_id() -> u64 {
+    NEXT_LINEAGE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn alloc_uninit_bytes(len: usize) -> Vec<u8> {
+    let mut v = Vec::with_capacity(len);
+    // SAFETY: `u8` has no drop glue; callers overwrite every byte in `0..len` via
+    // `ptr::copy_nonoverlapping` and/or `muse_kv_transfer_batch` D2H before reading.
+    unsafe {
+        v.set_len(len);
+    }
+    v
+}
+
+#[derive(Clone)]
+enum LayerKv {
+    /// Flat contiguous bytes (from disk `Snapshot::from_bytes` or empty layer).
+    Raw(Vec<u8>),
+    /// Active sliding-window slice `[start_pos, start_pos + rows)` stored as immutable
+    /// `SWA_PAGE_ROWS`-row `Arc<Vec<u8>>` pages covering `[first_page * SWA_PAGE_ROWS, end_page * SWA_PAGE_ROWS)`
+    /// plus a trailing partial page `[end_page * SWA_PAGE_ROWS, start_pos + rows)`, so multi-turn
+    /// incremental checkpoints share 7/8 of the SWA window via O(1) `Arc::clone` with zero memcpy/page-faults.
+    SwaPaged {
+        start_pos: usize,
+        rows: usize,
+        row_bytes: usize,
+        first_page: usize,
+        pages: Vec<Arc<Vec<u8>>>,
+        tail: Vec<u8>,
+    },
+    /// Full-attention prefix `[0, position)` stored as immutable `FULL_PAGE_ROWS`-row `Arc<Vec<u8>>`
+    /// pages plus a trailing partial page (< `FULL_PAGE_ROWS` rows), enabling O(1) prefix sharing
+    /// across multi-turn agent checkpoints with zero PCIe re-reads of prior tokens.
+    Paged {
+        pages: Vec<Arc<Vec<u8>>>,
+        tail: Vec<u8>,
+        total_bytes: usize,
+    },
+}
+
+impl LayerKv {
+    fn len_bytes(&self) -> usize {
+        match self {
+            LayerKv::Raw(v) => v.len(),
+            LayerKv::SwaPaged { rows, row_bytes, .. } => rows * row_bytes,
+            LayerKv::Paged { total_bytes, .. } => *total_bytes,
+        }
+    }
+
+    /// Iterate contiguous chronological slices `(seq_pos, bytes)` covering `[start_pos, start_pos + rows)`.
+    fn for_each_swa_slice<'a>(&'a self, mut f: impl FnMut(usize, &'a [u8])) {
+        let LayerKv::SwaPaged { start_pos, rows, row_bytes, first_page, pages, tail, .. } = self else {
+            return;
+        };
+        if *rows == 0 || *row_bytes == 0 {
+            return;
+        }
+        let end_pos = *start_pos + *rows;
+        for (idx, page) in pages.iter().enumerate() {
+            let p_start = (*first_page + idx) * SWA_PAGE_ROWS;
+            let p_end = p_start + SWA_PAGE_ROWS;
+            let lo = (*start_pos).max(p_start);
+            let hi = end_pos.min(p_end);
+            if lo < hi {
+                let off = (lo - p_start) * *row_bytes;
+                let len = (hi - lo) * *row_bytes;
+                f(lo, &page[off..off + len]);
+            }
+        }
+        if !tail.is_empty() {
+            let tail_base = (*first_page + pages.len()) * SWA_PAGE_ROWS;
+            let lo = (*start_pos).max(tail_base);
+            let hi = end_pos;
+            if lo < hi {
+                let off = (lo - tail_base) * *row_bytes;
+                let len = (hi - lo) * *row_bytes;
+                f(lo, &tail[off..off + len]);
+            }
+        }
+    }
+
+    fn write_flat_to(&self, out: &mut Vec<u8>) {
+        match self {
+            LayerKv::Raw(v) => {
+                out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                out.extend_from_slice(v);
+            }
+            LayerKv::SwaPaged { rows, row_bytes, .. } => {
+                // Export only the active chronological sliding window `[start_pos, start_pos + rows)`
+                // so serialized bytes match `snapshot_bytes_at` and stay independent of `cache_rows` / `batch`.
+                let flat_len = *rows * *row_bytes;
+                out.extend_from_slice(&(flat_len as u64).to_le_bytes());
+                if flat_len == 0 {
+                    return;
+                }
+                let before = out.len();
+                self.for_each_swa_slice(|_, slice| out.extend_from_slice(slice));
+                debug_assert_eq!(out.len() - before, flat_len);
+            }
+            LayerKv::Paged { pages, tail, total_bytes } => {
+                out.extend_from_slice(&(*total_bytes as u64).to_le_bytes());
+                for p in pages {
+                    out.extend_from_slice(p);
+                }
+                out.extend_from_slice(tail);
+            }
+        }
+    }
+}
+
 /// Whole-sequence state snapshot of one Muse-Glimmer [`Engine`].
 #[derive(Default, Clone)]
 pub struct Snapshot {
+    lineage: u64,
     position: usize,
     history: Vec<u32>,
-    /// Per shard (TP shards hold distinct KV heads), per layer: `(k_bytes, v_bytes)`.
-    /// SWA layers store the full ring; Full layers store the active prefix `[0..position)`.
-    kv: Vec<Vec<(Vec<u8>, Vec<u8>)>>,
+    /// Per shard (TP shards hold distinct KV heads), per layer: `(k_kv, v_kv)`.
+    kv: Vec<Vec<(LayerKv, LayerKv)>>,
 }
 
 impl Snapshot {
+    pub fn lineage(&self) -> u64 {
+        self.lineage
+    }
+
     pub fn position(&self) -> usize {
         self.position
     }
@@ -191,7 +420,7 @@ impl Snapshot {
         self.kv
             .iter()
             .flat_map(|s| s.iter())
-            .map(|(k, v)| (k.len() + v.len()) as u64)
+            .map(|(k, v)| (k.len_bytes() + v.len_bytes()) as u64)
             .sum()
     }
 
@@ -206,10 +435,8 @@ impl Snapshot {
         for shard in &self.kv {
             out.extend_from_slice(&(shard.len() as u64).to_le_bytes());
             for (k, v) in shard {
-                out.extend_from_slice(&(k.len() as u64).to_le_bytes());
-                out.extend_from_slice(k);
-                out.extend_from_slice(&(v.len() as u64).to_le_bytes());
-                out.extend_from_slice(v);
+                k.write_flat_to(&mut out);
+                v.write_flat_to(&mut out);
             }
         }
         Ok(out)
@@ -247,14 +474,14 @@ impl Snapshot {
                 let k = take_bytes(&mut at, kl)?;
                 let vl = take_u64(&mut at)? as usize;
                 let v = take_bytes(&mut at, vl)?;
-                layers.push((k, v));
+                layers.push((LayerKv::Raw(k), LayerKv::Raw(v)));
             }
             kv.push(layers);
         }
         if at != data.len() {
             return Err("muse-glimmer snapshot has trailing bytes".into());
         }
-        Ok(Snapshot { position, history, kv })
+        Ok(Snapshot { lineage: 0, position, history, kv })
     }
 }
 
@@ -272,6 +499,9 @@ pub struct Engine<'a, T: Tensors> {
     graph_warm: bool,
     verify_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
     verify_tree_graph_warm: [bool; MAX_VERIFY_ROWS + 1],
+    lineage: u64,
+    /// Earliest sequence position guaranteed intact in every GPU SWA ring buffer.
+    swa_valid_from: usize,
     position: usize,
     history: Vec<u32>,
     /// Optional companion DFlash2 block-diffusion speculative drafter sharing these GPUs & lm_head.
@@ -286,6 +516,12 @@ pub struct Engine<'a, T: Tensors> {
     images: Vec<(usize, Arc<Vec<f32>>)>,
     /// Reusable packed host staging buffer for `Work::step_meta`.
     step_meta_host: [u32; STEP_META_WORDS],
+    /// LoRA adapters' terms on the token embedding (host side, pre-transposed/scaled), and what was attached.
+    lora_embedding: Vec<lora::EmbeddingLora>,
+    adapters: Vec<AttachedLora>,
+    /// Whether `shard.work.logits` holds raw `lm_head` outputs awaiting lazy softcap before full D2H readback.
+    logits_need_softcap: bool,
+    logits_softcap_rows: usize,
 }
 
 fn row_bytes(kind: u32, cols: usize) -> Result<usize> {
@@ -659,6 +895,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             // so both base decode and speculative verification stay on fast INT8 dot-product kernels
             // with bitwise-identical logits between n=1 and n=2..=6.
             gpu.wide_q8_wmma_decode()?;
+            gpu.muse_fast_vec1(true)?;
             gpu.configure_gemm(2, settings.half_gemm)?;
             if settings.expansion_bytes > 0 {
                 gpu.keep_expansions(settings.expansion_bytes)?;
@@ -738,6 +975,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     ffn_norm,
                     post_ffw_norm,
                     ffn,
+                    lora_attn_output: None,
+                    lora_ffn_down: None,
                 });
 
                 let is_swa = hp.swa[l];
@@ -817,6 +1056,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 output_norm,
                 output,
                 ffn_stage,
+                lora_t: None,
                 work,
                 logits_host: vec![0.0f32; MAX_VERIFY_ROWS * vocab_rows + 1],
                 topk_host: vec![0u32; MAX_VERIFY_ROWS * (64 * 2 + 1) + 1],
@@ -849,6 +1089,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
             graph_warm: false,
             verify_graph_warm: [false; MAX_VERIFY_ROWS + 1],
             verify_tree_graph_warm: [false; MAX_VERIFY_ROWS + 1],
+            lineage: next_lineage_id(),
+            swa_valid_from: 0,
             position: 0,
             history: Vec::new(),
             dflash: None,
@@ -860,7 +1102,118 @@ impl<'a, T: Tensors> Engine<'a, T> {
             draft_seconds: 0.0,
             images: Vec::new(),
             step_meta_host: [0u32; STEP_META_WORDS],
+            lora_embedding: Vec::new(),
+            adapters: Vec::new(),
+            logits_need_softcap: false,
+            logits_softcap_rows: 0,
         })
+    }
+
+    /// Total FP16 expansion bytes per shard for all resident quantized layer matrices (used to cap
+    /// the pinned FP16 weight-expansion cache for multi-batch prefill).
+    pub fn full_fp16_expansion_bytes(&self) -> u64 {
+        let Some(shard) = self.shards.first() else {
+            return 0;
+        };
+        let fp16_aligned = |m: &Dense| -> u64 {
+            if m.kind == 1 {
+                0
+            } else {
+                (m.rows * m.cols * 2 + 255) & !255
+            }
+        };
+        let mut total = 0u64;
+        for layer in &shard.layers {
+            total += fp16_aligned(&layer.attn_q)
+                + fp16_aligned(&layer.attn_k)
+                + fp16_aligned(&layer.attn_v)
+                + fp16_aligned(&layer.attn_gate)
+                + fp16_aligned(&layer.attn_output);
+            if let LayerFfn::Resident { gate, up, down } = &layer.ffn {
+                total += fp16_aligned(gate) + fp16_aligned(up) + fp16_aligned(down);
+            }
+        }
+        total
+    }
+
+    /// Allocate a pinned FP16 expansion cache of `bytes` per GPU after all model, adapter, drafter
+    /// and vision weights are placed. Safe to skip if `bytes == 0`.
+    pub fn enable_expansion_cache(&mut self, bytes: u64) -> Result<()> {
+        if bytes == 0 || self.settings.expansion_bytes > 0 {
+            return Ok(());
+        }
+        for shard in &self.shards {
+            shard.gpu.keep_expansions(bytes)?;
+        }
+        self.settings.expansion_bytes = bytes;
+        Ok(())
+    }
+
+    /// Add a LoRA adapter (a GGUF adapter file) at `strength` (`--lora` is 1): its terms on `attn_output`, `ffn_down` and the
+    /// token embedding are added where those are computed ([`lora`]), on every device its share. Only before the first pass, so
+    /// that no graph recorded without it is replayed; an adapter that changes any other weight, or does not fit, is refused.
+    pub fn attach_lora(&mut self, path: &Path, strength: f32) -> Result<AttachedLora> {
+        let adapter = lora::read(path, super::ARCHITECTURE, strength)?;
+        self.attach_adapter(&adapter)
+    }
+
+    /// [`Engine::attach_lora`] for an adapter already read.
+    pub fn attach_adapter(&mut self, adapter: &lora::Adapter) -> Result<AttachedLora> {
+        if self.position != 0
+            || self.graph_warm
+            || self.verify_graph_warm.iter().chain(&self.verify_tree_graph_warm).any(|warm| *warm)
+        {
+            return Err("a LoRA adapter is attached before the engine's first pass".into());
+        }
+        let attn_in = self.hp.heads * self.hp.head_dim;
+        let width = self.hp.width;
+        lora::check(adapter, self.hp.layers, width, attn_in, self.hp.ffn, self.hp.vocabulary)?;
+        for (part, shard) in self.shards.iter_mut().enumerate() {
+            let attn_share = shard.q_share * self.hp.head_dim;
+            let ffn_share = shard.ffn_share;
+            let mut max_rank = 0u64;
+            for (l, layer) in shard.layers.iter_mut().enumerate() {
+                for (site, first, share, slot) in [
+                    (lora::SITES[0], part * attn_share, attn_share, &mut layer.lora_attn_output),
+                    (lora::SITES[1], part * ffn_share, ffn_share, &mut layer.lora_ffn_down),
+                ] {
+                    if let Some(pair) = adapter.pairs.get(&format!("blk.{l}.{site}")) {
+                        let a_cols = lora::a_columns(pair, first, share);
+                        let b_t = lora::b_transposed_scaled(pair);
+                        merge_lora_site(&mut shard.gpu, slot, &a_cols, &b_t, pair.rank, share, width)?;
+                    }
+                    if let Some(s) = slot.as_ref() {
+                        max_rank = max_rank.max(s.rank);
+                    }
+                }
+            }
+            if max_rank > 0 {
+                let need_bytes = (self.settings.batch as u64) * max_rank * 4;
+                if shard.lora_t.as_ref().is_none_or(|buf| buf.bytes < need_bytes) {
+                    let new_buf = shard.gpu.buffer(need_bytes)?;
+                    if let Some(old) = shard.lora_t.replace(new_buf) {
+                        shard.gpu.release_buffer(old)?;
+                    }
+                }
+            }
+        }
+        if let Some(pair) = adapter.pairs.get(lora::EMBEDDING) {
+            self.lora_embedding.push(lora::EmbeddingLora::from_pair(pair));
+        }
+        let attached = AttachedLora {
+            name: adapter.name.clone(),
+            sha256: adapter.sha256.clone(),
+            strength: adapter.strength,
+            rank: adapter.rank(),
+            sites: adapter.pairs.len(),
+        };
+        self.adapters.push(attached.clone());
+        Ok(attached)
+    }
+
+    /// The LoRA adapters attached ([`Engine::attach_lora`]), in order.
+    pub fn adapters(&self) -> &[AttachedLora] {
+        &self.adapters
     }
 
     pub fn hparams(&self) -> &Hparams {
@@ -966,8 +1319,13 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let tap_cap = self.settings.batch.min(1024).max(MAX_VERIFY_ROWS);
         let tensors = self.tensors;
         let width = self.hp.width;
+        let lora_embedding = &self.lora_embedding;
         let mut drafter = DFlashDrafter::load(path, &self.hp, &mut self.shards, tap_cap, emit_override, |tok| {
-            decode_embeddings_from(tensors, width, &[tok])
+            let mut row = decode_embeddings_from(tensors, width, &[tok])?;
+            for emb in lora_embedding {
+                emb.add_row(tok, &mut row);
+            }
+            Ok(row)
         })?;
         // Non-Q8-wide target models (e.g. Q3_K/IQ3) only keep bitwise greedy parity up to 6 verify rows (5 drafts).
         if !self.all_q8_wide_projections() && drafter.emit_drafts > 5 {
@@ -976,6 +1334,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let bs = drafter.hp.block_size;
         let emit = drafter.emit_drafts;
         self.draft_accepted = vec![0; emit + 1];
+        for shard in &mut self.shards {
+            shard.gpu.muse_fast_vec1(false)?;
+        }
         self.dflash = Some(drafter);
         Ok((bs, emit))
     }
@@ -1019,7 +1380,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let used_link = self.shards.len() > 1 && !used_part && linked && block_size <= 16;
         let drafted = {
             let df = self.dflash.as_mut().unwrap();
-            df.flush_pending(&mut self.shards, half)?;
+            df.flush_pending(&mut self.shards, linked, part_linked, half)?;
             df.draft(&mut self.shards, linked, part_linked, &self.hp, &anchor_emb, anchor, block_size, emit_drafts, pos, half)
         };
         // Link timeout flags (`part_links[0].state[2]` / `link.state`) are sticky, so verifying
@@ -1071,7 +1432,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let used_link = self.shards.len() > 1 && !used_part && linked && block_size <= 16;
         let out = {
             let df = self.dflash.as_mut().unwrap();
-            df.flush_pending(&mut self.shards, half)?;
+            df.flush_pending(&mut self.shards, linked, part_linked, half)?;
             df.draft_with_sampling(
                 &mut self.shards,
                 linked,
@@ -1135,7 +1496,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let used_link = self.shards.len() > 1 && !used_part && linked && block_size <= 16;
         let tree = {
             let df = self.dflash.as_mut().unwrap();
-            df.flush_pending(&mut self.shards, half)?;
+            df.flush_pending(&mut self.shards, linked, part_linked, half)?;
             df.draft_tree(
                 &mut self.shards,
                 linked,
@@ -1183,7 +1544,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             *slot += 1;
         }
         if let Some(df) = self.dflash.as_mut() {
-            df.ingest(&mut self.shards, base, keep, self.settings.half_gemm)?;
+            df.ingest(&mut self.shards, self.linked, self.part_linked, base, keep, self.settings.half_gemm)?;
         }
         Ok(())
     }
@@ -1229,12 +1590,14 @@ impl<'a, T: Tensors> Engine<'a, T> {
             *slot += 1;
         }
         if let Some(df) = self.dflash.as_mut() {
-            df.ingest(&mut self.shards, base, keep, self.settings.half_gemm)?;
+            df.ingest(&mut self.shards, self.linked, self.part_linked, base, keep, self.settings.half_gemm)?;
         }
         Ok(())
     }
 
     pub fn reset(&mut self) {
+        self.lineage = next_lineage_id();
+        self.swa_valid_from = 0;
         self.position = 0;
         self.history.clear();
         self.last_verify_base = None;
@@ -1253,12 +1616,43 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
     /// Decode token embeddings (`token_embd.weight`) on host and return `[tokens.len(), width]`.
     pub fn decode_embeddings(&self, tokens: &[u32]) -> Result<Vec<f32>> {
-        decode_embeddings_from(self.tensors, self.hp.width, tokens)
+        let mut out = decode_embeddings_from(self.tensors, self.hp.width, tokens)?;
+        if !self.lora_embedding.is_empty() {
+            let w = self.hp.width;
+            for (i, &tok) in tokens.iter().enumerate() {
+                let row = &mut out[i * w..(i + 1) * w];
+                for emb in &self.lora_embedding {
+                    emb.add_row(tok, row);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Decode token embeddings starting at sequence position `pos0`, splicing any encoded image
     /// span rows at their matching sequence positions (without indexing `token_embd` by synthetic image IDs).
     fn decode_embeddings_at(&self, tokens: &[u32], pos0: usize) -> Result<Vec<f32>> {
+        if self.images.is_empty() {
+            return self.decode_embeddings(tokens);
+        }
+        let mut out = self.decode_embeddings_spliced(tokens, pos0)?;
+        if !self.lora_embedding.is_empty() {
+            let w = self.hp.width;
+            for (i, &tok) in tokens.iter().enumerate() {
+                let pos = pos0 + i;
+                if self.images.iter().any(|(start, rows)| pos >= *start && pos < start + rows.len() / w) {
+                    continue;
+                }
+                let row = &mut out[i * w..(i + 1) * w];
+                for emb in &self.lora_embedding {
+                    emb.add_row(tok, row);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn decode_embeddings_spliced(&self, tokens: &[u32], pos0: usize) -> Result<Vec<f32>> {
         if self.images.is_empty() {
             return decode_embeddings_from(self.tensors, self.hp.width, tokens);
         }
@@ -1296,6 +1690,31 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let mut out = Vec::new();
         self.forward_rows_into(tokens, false, &mut out)?;
         Ok(out)
+    }
+
+    /// Single-step decode fast path returning sorted top-`top_k` `(logit, token_id)` for the last token
+    /// computed on GPU (reading 8..512 bytes instead of 1.05 MB); full logits stay in VRAM for fallback.
+    pub fn forward_top(&mut self, tokens: &[u32], top_k: usize) -> Result<Vec<(f32, u32)>> {
+        if top_k == 0 || top_k > 64 {
+            return Err(format!("Muse-Glimmer forward_top expects 1..=64, got {top_k}"));
+        }
+        self.forward_rows_run(tokens, false)?;
+        let mut rows = self.read_verify_top(1, top_k)?;
+        Ok(rows.pop().unwrap_or_default())
+    }
+
+    /// Single-step decode fast path returning sorted top-`top_k` `(logit, token_id)` and exact softmax
+    /// partition sum `Z` for the last token computed on GPU with fused inline softcap.
+    pub fn forward_top_p(&mut self, tokens: &[u32], top_k: usize, temperature: f64) -> Result<(Vec<(f32, u32)>, f64)> {
+        if top_k == 0 || top_k > 64 {
+            return Err(format!("Muse-Glimmer forward_top_p expects 1..=64, got {top_k}"));
+        }
+        if !(temperature.is_finite() && temperature > 0.0) {
+            return Err(format!("Muse-Glimmer forward_top_p invalid temperature {temperature}"));
+        }
+        self.forward_rows_run(tokens, false)?;
+        let (mut rows, mut totals) = self.read_verify_top_z(1, top_k, temperature)?;
+        Ok((rows.pop().unwrap_or_default(), totals.pop().unwrap_or(0.0)))
     }
 
     /// Speculative verify forward pass (`1..=MAX_VERIFY_ROWS`) returning flat `[tokens.len() * vocab]` logits.
@@ -1381,6 +1800,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
     }
 
     fn read_verify_top(&mut self, n: usize, top_k: usize) -> Result<Vec<Vec<(f32, u32)>>> {
+        let apply_softcap = self.logits_need_softcap;
+        if apply_softcap && self.hp.logit_scale <= 0.0 {
+            self.ensure_logits_softcapped()?;
+        }
         let check_part = self.shards.len() >= 2 && self.last_used_part;
         for shard in &mut self.shards {
             let k_shard = top_k.min(shard.vocab_rows);
@@ -1430,9 +1853,20 @@ impl<'a, T: Tensors> Engine<'a, T> {
             return Err("Muse-Glimmer two-GPU part link timed out".into());
         }
         self.check_links(false, self.last_used_link)?;
+        let scale = self.hp.logit_scale;
+        let softcap = self.hp.final_logit_softcap;
         for row in &mut rows {
             row.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             row.truncate(top_k);
+            if self.logits_need_softcap {
+                for (logit, _) in row.iter_mut() {
+                    let mut v = *logit * scale;
+                    if softcap > 0.0 {
+                        v = softcap * (v / softcap).tanh();
+                    }
+                    *logit = v;
+                }
+            }
         }
         Ok(rows)
     }
@@ -1463,18 +1897,25 @@ impl<'a, T: Tensors> Engine<'a, T> {
     fn read_verify_top_z(&mut self, n: usize, top_k: usize, temperature: f64) -> Result<(Vec<Vec<(f32, u32)>>, Vec<f64>)> {
         let inv_temp = (1.0 / temperature) as f32;
         let check_part = self.shards.len() >= 2 && self.last_used_part;
+        let (logit_scale, softcap) = if self.logits_need_softcap {
+            (self.hp.logit_scale, self.hp.final_logit_softcap)
+        } else {
+            (1.0f32, 0.0f32)
+        };
         for shard in &mut self.shards {
             let k_shard = top_k.min(shard.vocab_rows);
             let ids_off = n * k_shard;
             let z_off = ids_off * 2;
             let status_off = z_off + n;
-            shard.gpu.muse_topk_rows_z(
+            shard.gpu.muse_topk_rows_z_softcap(
                 shard.work.logits.base(),
                 n as u64,
                 shard.vocab_rows as u64,
                 k_shard as u64,
                 shard.vocab_first as u32,
                 inv_temp,
+                logit_scale,
+                softcap,
                 &shard.work.topk_scratch,
                 shard.work.topk_out.base(),
                 shard.work.topk_out.at(ids_off),
@@ -1587,7 +2028,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let is_tree = tree.is_some();
 
         if let Some(df) = self.dflash.as_mut() {
-            df.prepare_for_tap(&mut self.shards, n, self.settings.half_gemm)?;
+            df.prepare_for_tap(&mut self.shards, self.linked, self.part_linked, n, self.settings.half_gemm)?;
         }
 
         let pos0 = self.position;
@@ -1634,20 +2075,27 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
         // Graph capture for single-token decode (Key 1 without drafter, Key 101 shared with verify n=1
         // when DFlash2 is attached), linear multi-row verify (Key 100 + n), and tree verify (Key 150 + n).
-        // Because positions, rope_positions, and tree_ancestors live in device memory, ONE graph per row-count covers ALL shapes!
-        let dma_graph_ok = self.settings.host_ffn_layers == 0;
+        // When `host_ffn_layers > 0`, capture the VRAM-resident prefix `0..host_ffn_start` as a partial
+        // graph while kicking off async PCIe DMA prefetch for layer `host_ffn_start` beforehand, then
+        // run the trailing host-staged layers and head eagerly.
+        let host_ffn_start = self.hp.layers.saturating_sub(self.settings.host_ffn_layers);
+        let full_graph = host_ffn_start == self.hp.layers;
+        let resident_graph_ok = host_ffn_start > 0;
         let can_graph_decode = n == 1
             && !all_logits
             && !is_tree
-            && dma_graph_ok
+            && resident_graph_ok
             && (self.shards.len() == 1 || self.linked || self.part_linked);
         let can_graph_verify = all_logits
             && n >= 1
             && n <= MAX_VERIFY_ROWS
-            && dma_graph_ok
+            && resident_graph_ok
             && (self.shards.len() == 1 || self.linked || self.part_linked);
 
         if can_graph_decode || can_graph_verify {
+            if !full_graph {
+                self.prefetch_first_host_ffn(host_ffn_start)?;
+            }
             let use_base_key = can_graph_decode && self.dflash.is_none();
             let (key, warm) = if use_base_key {
                 (1u64, self.graph_warm)
@@ -1657,7 +2105,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 (100u64 + n as u64, self.verify_graph_warm[n])
             };
             if !warm {
-                self.run_body(pos0, n, all_logits, is_tree)?;
+                self.run_body_range(pos0, n, all_logits, is_tree, 0, host_ffn_start, true, full_graph)?;
                 if use_base_key {
                     self.graph_warm = true;
                 } else if is_tree {
@@ -1686,7 +2134,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         }
                         return Err(err);
                     }
-                    let recorded = self.run_body(pos0, n, all_logits, is_tree);
+                    let recorded = self.run_body_range(pos0, n, all_logits, is_tree, 0, host_ffn_start, true, full_graph);
                     let keep = recorded.is_ok();
                     for shard in &mut self.shards {
                         shard.gpu.graph_end(key, keep)?;
@@ -1698,11 +2146,29 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     }
                 }
             }
+            if !full_graph {
+                self.run_body_range(pos0, n, all_logits, is_tree, host_ffn_start, self.hp.layers, false, true)?;
+            }
         } else {
-            self.run_body(pos0, n, all_logits, is_tree)?;
+            self.prefetch_first_host_ffn(host_ffn_start)?;
+            self.run_body_range(pos0, n, all_logits, is_tree, 0, self.hp.layers, true, true)?;
         }
 
+        let out_rows = if all_logits { n } else { 1 };
+        self.logits_need_softcap = (self.hp.logit_scale - 1.0).abs() > 1e-7 || self.hp.final_logit_softcap > 0.0;
+        self.logits_softcap_rows = out_rows;
+        if !self.images.is_empty() {
+            let w = self.hp.width;
+            if self.images.iter().any(|(start, rows)| {
+                let end = *start + rows.len() / w;
+                pos0 < end && pos0 + n > *start
+            }) {
+                self.lineage = next_lineage_id();
+            }
+        }
         self.position += n;
+        let swa_ring = self.hp.sliding_window + self.settings.batch;
+        self.swa_valid_from = self.swa_valid_from.max(self.position.saturating_sub(swa_ring));
         if is_tree {
             self.last_verify_base = Some(pos0);
             self.last_verify_len = n;
@@ -1713,19 +2179,40 @@ impl<'a, T: Tensors> Engine<'a, T> {
             if all_logits {
                 self.last_verify_base = Some(pos0);
                 self.last_verify_len = n;
-            } else if let Some(df) = self.dflash.as_mut() {
-                if n >= df.hp.sliding_window {
-                    df.defer_tap(pos0, n);
-                } else {
-                    df.ingest(&mut self.shards, pos0, n, self.settings.half_gemm)?;
+            } else {
+                self.last_verify_len = 1;
+                if let Some(df) = self.dflash.as_mut() {
+                    if n >= df.hp.sliding_window {
+                        df.defer_tap(pos0, n);
+                    } else {
+                        df.ingest(&mut self.shards, self.linked, self.part_linked, pos0, n, self.settings.half_gemm)?;
+                    }
                 }
             }
         }
 
-        Ok(if all_logits { n } else { 1 })
+        Ok(out_rows)
+    }
+
+    fn ensure_logits_softcapped(&mut self) -> Result<()> {
+        if !self.logits_need_softcap || self.logits_softcap_rows == 0 {
+            return Ok(());
+        }
+        let out_rows = self.logits_softcap_rows;
+        for shard in &mut self.shards {
+            shard.gpu.muse_logit_softcap(
+                shard.work.logits.base(),
+                (out_rows * shard.vocab_rows) as u64,
+                self.hp.logit_scale,
+                self.hp.final_logit_softcap,
+            )?;
+        }
+        self.logits_need_softcap = false;
+        Ok(())
     }
 
     fn read_logits_into(&mut self, out_rows: usize, results: &mut Vec<f32>) -> Result<()> {
+        self.ensure_logits_softcapped()?;
         let vocab = self.hp.vocabulary;
         let total = out_rows * vocab;
         if results.len() != total {
@@ -1784,7 +2271,31 @@ impl<'a, T: Tensors> Engine<'a, T> {
         Ok(())
     }
 
-    fn run_body(&mut self, pos0: usize, n: usize, all_logits: bool, is_tree: bool) -> Result<()> {
+    fn prefetch_first_host_ffn(&mut self, host_ffn_start: usize) -> Result<()> {
+        if host_ffn_start < self.hp.layers {
+            for shard in &mut self.shards {
+                if let (Some(stage), LayerFfn::HostStaged { pack, total_bytes, .. }) =
+                    (&shard.ffn_stage, &shard.layers[host_ffn_start].ffn)
+                {
+                    shard.gpu.muse_dma_prefetch(&stage[0], pack, *total_bytes, 0)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_body_range(
+        &mut self,
+        pos0: usize,
+        n: usize,
+        all_logits: bool,
+        is_tree: bool,
+        start_layer: usize,
+        end_layer: usize,
+        do_embed: bool,
+        do_head: bool,
+    ) -> Result<()> {
         let w = self.hp.width as u64;
         let head_dim = self.hp.head_dim as u64;
         let attn_scale = 1.0f32 / (self.hp.head_dim as f32).sqrt();
@@ -1797,56 +2308,50 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
         // 0. Unweighted embedding RMSNorm (`eps = rms_eps`) + layer 0 pre-attn RMSNorm.
         let use_step = n <= MAX_VERIFY_ROWS;
-        for shard in &mut self.shards {
-            shard.gpu.rms_norm(
-                shard.work.embed_in.base(),
-                &shard.ones,
-                n as u64,
-                w,
-                self.hp.rms_eps,
-                shard.work.x.base(),
-            )?;
-            shard.gpu.rms_norm(
-                shard.work.x.base(),
-                &shard.layers[0].attn_norm,
-                n as u64,
-                w,
-                self.hp.rms_eps,
-                shard.work.normed.base(),
-            )?;
-        }
-
-        // Kick off async PCIe DMA prefetch for the first host-spilled FFN layer into slot 0
-        // right away so it lands in VRAM completely overlapped with earlier layers & Attention.
-        let host_ffn_start = self.hp.layers.saturating_sub(self.settings.host_ffn_layers);
-        if host_ffn_start < self.hp.layers {
+        if do_embed {
             for shard in &mut self.shards {
-                if let (Some(stage), LayerFfn::HostStaged { pack, total_bytes, .. }) =
-                    (&shard.ffn_stage, &shard.layers[host_ffn_start].ffn)
-                {
-                    shard.gpu.muse_dma_prefetch(&stage[0], pack, *total_bytes, 0)?;
-                }
+                shard.gpu.rms_norm(
+                    shard.work.embed_in.base(),
+                    &shard.ones,
+                    n as u64,
+                    w,
+                    self.hp.rms_eps,
+                    shard.work.x.base(),
+                )?;
+                shard.gpu.rms_norm(
+                    shard.work.x.base(),
+                    &shard.layers[0].attn_norm,
+                    n as u64,
+                    w,
+                    self.hp.rms_eps,
+                    shard.work.normed.base(),
+                )?;
             }
         }
 
-        // 1. All 52 layers.
-        for l in 0..self.hp.layers {
+        let host_ffn_start = self.hp.layers.saturating_sub(self.settings.host_ffn_layers);
+
+        // 1. Layers `start_layer..end_layer`.
+        for l in start_layer..end_layer {
+            let attn_lora = self.shards[0].layers[l].lora_attn_output.is_some();
+            let down_lora = self.shards[0].layers[l].lora_ffn_down.is_some();
             // Optional DFlash2 target-layer input tap (`inpL` before layer `l`) in 1 fused kernel launch.
             // Copy only the trailing `min(n, tap_cap)` rows so large prefill batches skip older rows outside DFlash2's 1024 window.
             if let Some(df) = &self.dflash {
                 if let Some(slot) = df.hp.target_layers.iter().position(|&tl| tl == l) {
-                    let t_cnt = df.hp.target_layers.len() as u64;
                     let copy_rows = n.min(df.tap_cap);
                     let x_off = (n - copy_rows) * self.hp.width;
                     for (shard, df_shard) in self.shards.iter_mut().zip(&df.shards) {
-                        shard.gpu.muse_tap_copy(
-                            shard.work.x.at(x_off) as P,
-                            df_shard.tap.base(),
-                            copy_rows as u64,
-                            w,
-                            t_cnt,
-                            slot as u64,
-                        )?;
+                        if slot >= df_shard.tap_first && slot < df_shard.tap_first + df_shard.tap_share {
+                            shard.gpu.muse_tap_copy(
+                                shard.work.x.at(x_off) as P,
+                                df_shard.tap.base(),
+                                copy_rows as u64,
+                                w,
+                                df_shard.tap_share as u64,
+                                (slot - df_shard.tap_first) as u64,
+                            )?;
+                        }
                     }
                 }
             }
@@ -1922,44 +2427,95 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 let lw = &shard.layers[l];
                 let kv = &shard.kv[l];
                 let pos_ptr = if use_step { shard.work.step_meta.at(STEP_POS_WORDS) } else { shard.work.positions.base() };
+                let fuse_attn_lora = hip_wmma && n <= MAX_VERIFY_ROWS && lw.lora_attn_output.is_some();
                 if is_tree {
-                    shard.gpu.muse_gqa_attention_tree(
-                        shard.work.q.base(),
-                        kv.k.base(),
-                        kv.v.base(),
-                        kv.rows as u64,
-                        pos_ptr,
-                        shard.work.step_meta.at(STEP_ROPE_WORDS),
-                        shard.work.step_meta.at(STEP_ANC_WORDS),
-                        window,
-                        Some(shard.work.attn_gate.base()),
-                        n as u64,
-                        shard.q_share as u64,
-                        shard.kv_share as u64,
-                        head_dim,
-                        attn_scale,
-                        kv.kv_q8,
-                        Some(&shard.work.attn_scratch),
-                        shard.work.attn_out.base(),
-                    )?;
+                    if let (true, Some(site)) = (fuse_attn_lora, &lw.lora_attn_output) {
+                        let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                        shard.gpu.muse_gqa_attention_tree_lora(
+                            shard.work.q.base(),
+                            kv.k.base(),
+                            kv.v.base(),
+                            kv.rows as u64,
+                            pos_ptr,
+                            shard.work.step_meta.at(STEP_ROPE_WORDS),
+                            shard.work.step_meta.at(STEP_ANC_WORDS),
+                            window,
+                            Some(shard.work.attn_gate.base()),
+                            n as u64,
+                            shard.q_share as u64,
+                            shard.kv_share as u64,
+                            head_dim,
+                            attn_scale,
+                            kv.kv_q8,
+                            Some(&shard.work.attn_scratch),
+                            shard.work.attn_out.base(),
+                            site.a.base() as P,
+                            site.rank,
+                            lora_t.base(),
+                        )?;
+                    } else {
+                        shard.gpu.muse_gqa_attention_tree(
+                            shard.work.q.base(),
+                            kv.k.base(),
+                            kv.v.base(),
+                            kv.rows as u64,
+                            pos_ptr,
+                            shard.work.step_meta.at(STEP_ROPE_WORDS),
+                            shard.work.step_meta.at(STEP_ANC_WORDS),
+                            window,
+                            Some(shard.work.attn_gate.base()),
+                            n as u64,
+                            shard.q_share as u64,
+                            shard.kv_share as u64,
+                            head_dim,
+                            attn_scale,
+                            kv.kv_q8,
+                            Some(&shard.work.attn_scratch),
+                            shard.work.attn_out.base(),
+                        )?;
+                    }
                 } else if n <= MAX_VERIFY_ROWS {
-                    shard.gpu.muse_gqa_attention(
-                        shard.work.q.base(),
-                        kv.k.base(),
-                        kv.v.base(),
-                        kv.rows as u64,
-                        pos_ptr,
-                        window,
-                        Some(shard.work.attn_gate.base()),
-                        n as u64,
-                        shard.q_share as u64,
-                        shard.kv_share as u64,
-                        head_dim,
-                        attn_scale,
-                        kv.kv_q8,
-                        Some(&shard.work.attn_scratch),
-                        shard.work.attn_out.base(),
-                    )?;
+                    if let (true, Some(site)) = (fuse_attn_lora, &lw.lora_attn_output) {
+                        let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                        shard.gpu.muse_gqa_attention_lora(
+                            shard.work.q.base(),
+                            kv.k.base(),
+                            kv.v.base(),
+                            kv.rows as u64,
+                            pos_ptr,
+                            window,
+                            Some(shard.work.attn_gate.base()),
+                            n as u64,
+                            shard.q_share as u64,
+                            shard.kv_share as u64,
+                            head_dim,
+                            attn_scale,
+                            kv.kv_q8,
+                            Some(&shard.work.attn_scratch),
+                            shard.work.attn_out.base(),
+                            site.a.base() as P,
+                            site.rank,
+                            lora_t.base(),
+                        )?;
+                    } else {
+                        shard.gpu.muse_gqa_attention(
+                            shard.work.q.base(),
+                            kv.k.base(),
+                            kv.v.base(),
+                            kv.rows as u64,
+                            pos_ptr,
+                            window,
+                            Some(shard.work.attn_gate.base()),
+                            n as u64,
+                            shard.q_share as u64,
+                            shard.kv_share as u64,
+                            head_dim,
+                            attn_scale,
+                            kv.kv_q8,
+                            Some(&shard.work.attn_scratch),
+                            shard.work.attn_out.base(),
+                        )?;
+                    }
                 } else {
                     shard.gpu.muse_gqa_attention_prefill(
                         shard.work.q.base(),
@@ -1983,7 +2539,51 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
                 if use_part {
                     let fused_send = n <= 8 || (matches!(lw.attn_output.kind, 8 | 12 | 13 | 14 | 23) && lw.attn_output.cols % 256 == 0);
-                    if hip_wmma {
+                    if let Some(site) = &lw.lora_attn_output {
+                        let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                        if hip_wmma {
+                            if !fuse_attn_lora {
+                                shard.gpu.muse_lora_proj_a(
+                                    shard.work.attn_out.base() as P,
+                                    false,
+                                    n as u64,
+                                    site.cols,
+                                    site.a.base() as P,
+                                    site.rank,
+                                    lora_t.base(),
+                                )?;
+                            }
+                            shard.gpu.muse_wmma_linear_send_lora(
+                                0,
+                                &lw.attn_output.buffer,
+                                lw.attn_output.kind,
+                                lw.attn_output.rows,
+                                lw.attn_output.cols,
+                                shard.work.attn_out.base(),
+                                n as u64,
+                                shard.work.sub_part.base(),
+                                site.b.base() as P,
+                                lora_t.base() as P,
+                                site.rank,
+                                &shard.work.scratch,
+                            )?;
+                        } else {
+                            linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.attn_out.base(), lw.attn_output.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
+                            shard.gpu.muse_lora_add_send(
+                                0,
+                                shard.work.attn_out.base() as P,
+                                false,
+                                n as u64,
+                                site.cols,
+                                site.a.base() as P,
+                                site.b.base() as P,
+                                site.rank,
+                                w,
+                                shard.work.sub_part.base(),
+                                lora_t.base(),
+                            )?;
+                        }
+                    } else if hip_wmma {
                         shard.gpu.muse_wmma_linear_send(
                             0,
                             &lw.attn_output.buffer,
@@ -2010,7 +2610,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         shard.gpu.part_send(0, shard.work.sub_part.base() as P, n as u64, w, 0, w)?;
                     }
                 } else {
-                    let fused_o_sum = n == 1 && multi && linked && self.hp.width <= 8192;
+                    let fused_o_sum = n == 1 && multi && linked && self.hp.width <= 8192 && !attn_lora;
                     if fused_o_sum {
                         shard.gpu.linear_link_sum_set(
                             &lw.attn_output.buffer,
@@ -2023,17 +2623,46 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         )?;
                     } else {
                         let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
-                        if hip_wmma || (n > MAX_VERIFY_ROWS && half) {
-                            let item = [as_linear(&lw.attn_output, shard.work.attn_out.base(), dst)];
-                            shard.gpu.muse_wmma_linears(&item, n as u64, lw.attn_output.cols, w, &shard.work.scratch)?;
+                        if let (true, Some(site)) = (hip_wmma, &lw.lora_attn_output) {
+                            let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                            if !fuse_attn_lora {
+                                shard.gpu.muse_lora_proj_a(
+                                    shard.work.attn_out.base() as P,
+                                    false,
+                                    n as u64,
+                                    site.cols,
+                                    site.a.base() as P,
+                                    site.rank,
+                                    lora_t.base(),
+                                )?;
+                            }
+                            shard.gpu.muse_wmma_linear_lora(
+                                &lw.attn_output.buffer,
+                                lw.attn_output.kind,
+                                lw.attn_output.rows,
+                                lw.attn_output.cols,
+                                shard.work.attn_out.base(),
+                                n as u64,
+                                dst,
+                                site.b.base() as P,
+                                lora_t.base() as P,
+                                site.rank,
+                                &shard.work.scratch,
+                            )?;
                         } else {
-                            linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.attn_out.base(), lw.attn_output.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                            if hip_wmma || (n > MAX_VERIFY_ROWS && half) {
+                                let item = [as_linear(&lw.attn_output, shard.work.attn_out.base(), dst)];
+                                shard.gpu.muse_wmma_linears(&item, n as u64, lw.attn_output.cols, w, &shard.work.scratch)?;
+                            } else {
+                                linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.attn_out.base(), lw.attn_output.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                            }
+                            add_lora(&mut shard.gpu, lw.lora_attn_output.as_ref(), shard.lora_t.as_ref(), shard.work.attn_out.base() as P, false, n, w, dst)?;
                         }
                     }
                 }
             }
 
-            if multi && !use_part && !(n == 1 && linked && self.hp.width <= 8192) {
+            if multi && !use_part && !(n == 1 && linked && self.hp.width <= 8192 && !attn_lora) {
                 sum_shards(&mut self.shards, linked, link_cap, n, self.hp.width, half, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
             }
 
@@ -2065,6 +2694,94 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
                 match &shard.layers[l].ffn {
                     LayerFfn::Resident { gate, up, down } => {
+                        let lora_ffn = shard.layers[l].lora_ffn_down.as_ref();
+                        let fused_gate_up_done = if ((n == 1 && self.dflash.is_none()) || (n >= 2 && n <= MAX_VERIFY_ROWS))
+                            && hip_wmma
+                            && matches!(gate.kind, 8 | 12)
+                            && gate.kind == up.kind
+                        {
+                            let lora_arg = match lora_ffn {
+                                Some(site) => {
+                                    let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                                    Some((site.a.base() as P, site.rank, lora_t.base()))
+                                }
+                                None => None,
+                            };
+                            shard.gpu.muse_fused_gate_up_swiglu_steps(
+                                &gate.buffer,
+                                gate.kind,
+                                &up.buffer,
+                                up.kind,
+                                gate.rows,
+                                gate.cols,
+                                n as u64,
+                                shard.work.normed.base() as P,
+                                shard.work.ffn_hidden.base(),
+                                lora_arg,
+                            )?
+                        } else {
+                            false
+                        };
+                        if fused_gate_up_done {
+                            if let Some(site) = lora_ffn {
+                                let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                                if use_part {
+                                    shard.gpu.muse_wmma_linear_send_lora(
+                                        0,
+                                        &down.buffer,
+                                        down.kind,
+                                        down.rows,
+                                        down.cols,
+                                        shard.work.ffn_hidden.base(),
+                                        n as u64,
+                                        shard.work.sub_part.base(),
+                                        site.b.base() as P,
+                                        lora_t.base() as P,
+                                        site.rank,
+                                        &shard.work.scratch,
+                                    )?;
+                                } else {
+                                    shard.gpu.muse_wmma_linear_lora(
+                                        &down.buffer,
+                                        down.kind,
+                                        down.rows,
+                                        down.cols,
+                                        shard.work.ffn_hidden.base(),
+                                        n as u64,
+                                        dst,
+                                        site.b.base() as P,
+                                        lora_t.base() as P,
+                                        site.rank,
+                                        &shard.work.scratch,
+                                    )?;
+                                }
+                            } else if use_part {
+                                shard.gpu.muse_wmma_linear_send(
+                                    0,
+                                    &down.buffer,
+                                    down.kind,
+                                    down.rows,
+                                    down.cols,
+                                    shard.work.ffn_hidden.base(),
+                                    n as u64,
+                                    shard.work.sub_part.base(),
+                                )?;
+                            } else if n == 1 && multi && linked && self.hp.width <= 8192 {
+                                shard.gpu.linear_link_sum_set(
+                                    &down.buffer,
+                                    down.kind,
+                                    down.rows,
+                                    down.cols,
+                                    shard.work.ffn_hidden.base(),
+                                    shard.work.sub_part.base(),
+                                    shard.work.sub_out.base(),
+                                )?;
+                            } else {
+                                let item = [as_linear(down, shard.work.ffn_hidden.base(), dst)];
+                                shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
+                            }
+                            continue;
+                        }
                         let items = [
                             as_linear(gate, shard.work.normed.base(), shard.work.ffn_gate.base()),
                             as_linear(up, shard.work.normed.base(), shard.work.ffn_up.base()),
@@ -2079,7 +2796,15 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             && prefill_q8_enabled()
                             && matches!(down.kind, 8 | 12 | 13 | 14 | 23)
                             && down.cols % 256 == 0;
-                        if n > MAX_VERIFY_ROWS && half && !down_q8_prefill {
+                        let down_small_hip_wmma = cfg!(feature = "hip")
+                            && n > MAX_VERIFY_ROWS
+                            && n <= 64
+                            && half
+                            && !down_q8_prefill
+                            && hip_target_wmma_enabled()
+                            && matches!(down.kind, 8 | 12 | 13 | 14 | 23)
+                            && down.cols % 256 == 0;
+                        if n > MAX_VERIFY_ROWS && half && !down_q8_prefill && !down_small_hip_wmma {
                             shard.gpu.muse_swiglu_half(
                                 shard.work.ffn_gate.base(),
                                 shard.work.ffn_up.base(),
@@ -2099,6 +2824,75 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                 w,
                                 &shard.work.scratch,
                             )?;
+                            add_lora(&mut shard.gpu, shard.layers[l].lora_ffn_down.as_ref(), shard.lora_t.as_ref(), shard.work.ffn_hidden.base() as P, true, n, w, dst)?;
+                        } else if let (true, false, Some(site)) = (hip_wmma, down_q8_prefill, shard.layers[l].lora_ffn_down.as_ref()) {
+                            let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                            shard.gpu.muse_swiglu_lora_a(
+                                shard.work.ffn_gate.base() as P,
+                                shard.work.ffn_up.base() as P,
+                                n as u64,
+                                shard.ffn_share as u64,
+                                site.a.base() as P,
+                                site.rank,
+                                shard.work.ffn_hidden.base(),
+                                lora_t.base(),
+                            )?;
+                            if use_part {
+                                shard.gpu.muse_wmma_linear_send_lora(
+                                    0,
+                                    &down.buffer,
+                                    down.kind,
+                                    down.rows,
+                                    down.cols,
+                                    shard.work.ffn_hidden.base(),
+                                    n as u64,
+                                    shard.work.sub_part.base(),
+                                    site.b.base() as P,
+                                    lora_t.base() as P,
+                                    site.rank,
+                                    &shard.work.scratch,
+                                )?;
+                            } else {
+                                shard.gpu.muse_wmma_linear_lora(
+                                    &down.buffer,
+                                    down.kind,
+                                    down.rows,
+                                    down.cols,
+                                    shard.work.ffn_hidden.base(),
+                                    n as u64,
+                                    dst,
+                                    site.b.base() as P,
+                                    lora_t.base() as P,
+                                    site.rank,
+                                    &shard.work.scratch,
+                                )?;
+                            }
+                        } else if down_q8_prefill && !down_lora {
+                            let fused_done = shard.gpu.muse_swiglu_q8_linear(
+                                shard.work.ffn_gate.base() as P,
+                                shard.work.ffn_up.base() as P,
+                                &down.buffer,
+                                down.kind,
+                                down.rows,
+                                down.cols,
+                                n as u64,
+                                dst,
+                                w,
+                                &shard.work.scratch,
+                            )?;
+                            if !fused_done {
+                                shard.gpu.swiglu(
+                                    shard.work.ffn_gate.base(),
+                                    shard.work.ffn_up.base(),
+                                    n as u64,
+                                    shard.ffn_share as u64,
+                                    0.0,
+                                    None,
+                                    shard.work.ffn_hidden.base(),
+                                )?;
+                                let item = [as_linear(down, shard.work.ffn_hidden.base(), dst)];
+                                shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
+                            }
                         } else {
                             shard.gpu.swiglu(
                                 shard.work.ffn_gate.base(),
@@ -2109,12 +2903,29 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                 None,
                                 shard.work.ffn_hidden.base(),
                             )?;
-                            if down_q8_prefill {
+                            if down_q8_prefill || down_small_hip_wmma {
                                 let item = [as_linear(down, shard.work.ffn_hidden.base(), dst)];
                                 shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
+                                add_lora(&mut shard.gpu, shard.layers[l].lora_ffn_down.as_ref(), shard.lora_t.as_ref(), shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
                             } else if use_part {
                                 let fused_send = n <= 8 || (matches!(down.kind, 8 | 12 | 13 | 14 | 23) && down.cols % 256 == 0);
-                                if hip_wmma {
+                                if let Some(site) = shard.layers[l].lora_ffn_down.as_ref() {
+                                    let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                                    linear_opt(&mut shard.gpu, down, shard.work.ffn_hidden.base(), down.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
+                                    shard.gpu.muse_lora_add_send(
+                                        0,
+                                        shard.work.ffn_hidden.base() as P,
+                                        false,
+                                        n as u64,
+                                        site.cols,
+                                        site.a.base() as P,
+                                        site.b.base() as P,
+                                        site.rank,
+                                        w,
+                                        shard.work.sub_part.base(),
+                                        lora_t.base(),
+                                    )?;
+                                } else if hip_wmma {
                                     shard.gpu.muse_wmma_linear_send(
                                         0,
                                         &down.buffer,
@@ -2140,7 +2951,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                     linear_opt(&mut shard.gpu, down, shard.work.ffn_hidden.base(), down.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
                                     shard.gpu.part_send(0, shard.work.sub_part.base() as P, n as u64, w, 0, w)?;
                                 }
-                            } else if n == 1 && multi && linked && self.hp.width <= 8192 {
+                            } else if n == 1 && multi && linked && self.hp.width <= 8192 && !down_lora {
                                 shard.gpu.linear_link_sum_set(
                                     &down.buffer,
                                     down.kind,
@@ -2153,8 +2964,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             } else if hip_wmma {
                                 let item = [as_linear(down, shard.work.ffn_hidden.base(), dst)];
                                 shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
+                                add_lora(&mut shard.gpu, shard.layers[l].lora_ffn_down.as_ref(), shard.lora_t.as_ref(), shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
                             } else {
                                 linear_opt(&mut shard.gpu, down, shard.work.ffn_hidden.base(), down.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                                add_lora(&mut shard.gpu, shard.layers[l].lora_ffn_down.as_ref(), shard.lora_t.as_ref(), shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
                             }
                         }
                     }
@@ -2203,7 +3016,15 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             && prefill_q8_enabled()
                             && matches!(down.kind, 8 | 12 | 13 | 14 | 23)
                             && down.cols % 256 == 0;
-                        if n > MAX_VERIFY_ROWS && half && !down_q8_prefill {
+                        let down_small_hip_wmma = cfg!(feature = "hip")
+                            && n > MAX_VERIFY_ROWS
+                            && n <= 64
+                            && half
+                            && !down_q8_prefill
+                            && hip_target_wmma_enabled()
+                            && matches!(down.kind, 8 | 12 | 13 | 14 | 23)
+                            && down.cols % 256 == 0;
+                        if n > MAX_VERIFY_ROWS && half && !down_q8_prefill && !down_small_hip_wmma {
                             shard.gpu.muse_swiglu_half(
                                 shard.work.ffn_gate.base(),
                                 shard.work.ffn_up.base(),
@@ -2223,6 +3044,75 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                 w,
                                 &shard.work.scratch,
                             )?;
+                            add_lora(&mut shard.gpu, shard.layers[l].lora_ffn_down.as_ref(), shard.lora_t.as_ref(), shard.work.ffn_hidden.base() as P, true, n, w, dst)?;
+                        } else if let (true, false, Some(site)) = (hip_wmma, down_q8_prefill, shard.layers[l].lora_ffn_down.as_ref()) {
+                            let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                            shard.gpu.muse_swiglu_lora_a(
+                                shard.work.ffn_gate.base() as P,
+                                shard.work.ffn_up.base() as P,
+                                n as u64,
+                                shard.ffn_share as u64,
+                                site.a.base() as P,
+                                site.rank,
+                                shard.work.ffn_hidden.base(),
+                                lora_t.base(),
+                            )?;
+                            if use_part {
+                                shard.gpu.muse_wmma_linear_send_lora(
+                                    0,
+                                    &down.buffer,
+                                    down.kind,
+                                    down.rows,
+                                    down.cols,
+                                    shard.work.ffn_hidden.base(),
+                                    n as u64,
+                                    shard.work.sub_part.base(),
+                                    site.b.base() as P,
+                                    lora_t.base() as P,
+                                    site.rank,
+                                    &shard.work.scratch,
+                                )?;
+                            } else {
+                                shard.gpu.muse_wmma_linear_lora(
+                                    &down.buffer,
+                                    down.kind,
+                                    down.rows,
+                                    down.cols,
+                                    shard.work.ffn_hidden.base(),
+                                    n as u64,
+                                    dst,
+                                    site.b.base() as P,
+                                    lora_t.base() as P,
+                                    site.rank,
+                                    &shard.work.scratch,
+                                )?;
+                            }
+                        } else if down_q8_prefill && !down_lora {
+                            let fused_done = shard.gpu.muse_swiglu_q8_linear(
+                                shard.work.ffn_gate.base() as P,
+                                shard.work.ffn_up.base() as P,
+                                &down.buffer,
+                                down.kind,
+                                down.rows,
+                                down.cols,
+                                n as u64,
+                                dst,
+                                w,
+                                &shard.work.scratch,
+                            )?;
+                            if !fused_done {
+                                shard.gpu.swiglu(
+                                    shard.work.ffn_gate.base(),
+                                    shard.work.ffn_up.base(),
+                                    n as u64,
+                                    shard.ffn_share as u64,
+                                    0.0,
+                                    None,
+                                    shard.work.ffn_hidden.base(),
+                                )?;
+                                let item = [as_linear(&down, shard.work.ffn_hidden.base(), dst)];
+                                shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
+                            }
                         } else {
                             shard.gpu.swiglu(
                                 shard.work.ffn_gate.base(),
@@ -2233,12 +3123,29 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                 None,
                                 shard.work.ffn_hidden.base(),
                             )?;
-                            if down_q8_prefill {
+                            if down_q8_prefill || down_small_hip_wmma {
                                 let item = [as_linear(&down, shard.work.ffn_hidden.base(), dst)];
                                 shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
+                                add_lora(&mut shard.gpu, shard.layers[l].lora_ffn_down.as_ref(), shard.lora_t.as_ref(), shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
                             } else if use_part {
                                 let fused_send = n <= 8 || (matches!(down.kind, 8 | 12 | 13 | 14 | 23) && down.cols % 256 == 0);
-                                if hip_wmma {
+                                if let Some(site) = shard.layers[l].lora_ffn_down.as_ref() {
+                                    let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                                    linear_opt(&mut shard.gpu, &down, shard.work.ffn_hidden.base(), down.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
+                                    shard.gpu.muse_lora_add_send(
+                                        0,
+                                        shard.work.ffn_hidden.base() as P,
+                                        false,
+                                        n as u64,
+                                        site.cols,
+                                        site.a.base() as P,
+                                        site.b.base() as P,
+                                        site.rank,
+                                        w,
+                                        shard.work.sub_part.base(),
+                                        lora_t.base(),
+                                    )?;
+                                } else if hip_wmma {
                                     shard.gpu.muse_wmma_linear_send(
                                         0,
                                         &down.buffer,
@@ -2264,7 +3171,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                     linear_opt(&mut shard.gpu, &down, shard.work.ffn_hidden.base(), down.cols, n as u64, shard.work.sub_part.base(), w, &shard.work.scratch, half)?;
                                     shard.gpu.part_send(0, shard.work.sub_part.base() as P, n as u64, w, 0, w)?;
                                 }
-                            } else if n == 1 && multi && linked && self.hp.width <= 8192 {
+                            } else if n == 1 && multi && linked && self.hp.width <= 8192 && !down_lora {
                                 shard.gpu.linear_link_sum_set(
                                     &down.buffer,
                                     down.kind,
@@ -2277,8 +3184,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             } else if hip_wmma {
                                 let item = [as_linear(&down, shard.work.ffn_hidden.base(), dst)];
                                 shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
+                                add_lora(&mut shard.gpu, shard.layers[l].lora_ffn_down.as_ref(), shard.lora_t.as_ref(), shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
                             } else {
                                 linear_opt(&mut shard.gpu, &down, shard.work.ffn_hidden.base(), down.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                                add_lora(&mut shard.gpu, shard.layers[l].lora_ffn_down.as_ref(), shard.lora_t.as_ref(), shard.work.ffn_hidden.base() as P, false, n, w, dst)?;
                             }
                         }
                         shard.gpu.muse_dma_release(slot)?;
@@ -2286,15 +3195,23 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 }
             }
 
-            if multi && !use_part && !(n == 1 && linked && self.hp.width <= 8192) {
+            if multi && !use_part && !(n == 1 && linked && self.hp.width <= 8192 && !down_lora) {
                 sum_shards(&mut self.shards, linked, link_cap, n, self.hp.width, half, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
             }
 
-            // 1c. Fused Post-FFN RMSNorm (`1e-8`) + residual add (+ next layer's Pre-attn RMSNorm!).
+            // 1c. Fused Post-FFN RMSNorm (`1e-8`) + residual add (+ next layer's Pre-attn RMSNorm,
+            //     or final output_norm directly into head_in when decoding/verifying all rows).
             let has_next = l + 1 < self.hp.layers;
+            let fuse_head_norm = !has_next && do_head && n <= MAX_VERIFY_ROWS && (all_logits || n == 1);
             for shard in &mut self.shards {
                 let post_w = &shard.layers[l].post_ffw_norm;
-                let pre = has_next.then(|| (&shard.layers[l + 1].attn_norm, self.hp.rms_eps, shard.work.normed.base()));
+                let pre = if has_next {
+                    Some((&shard.layers[l + 1].attn_norm, self.hp.rms_eps, shard.work.normed.base()))
+                } else if fuse_head_norm {
+                    Some((&shard.output_norm, self.hp.rms_eps, shard.work.head_in.base()))
+                } else {
+                    None
+                };
                 if use_part {
                     shard.gpu.muse_post_add_pre_norm_part(
                         0,
@@ -2320,24 +3237,31 @@ impl<'a, T: Tensors> Engine<'a, T> {
             }
         }
 
-        // 2. Final output_norm (`1e-5`) -> lm_head -> logit_scale + tanh softcap.
-        self.run_head(n, all_logits)
+        // 2. Final output_norm (`1e-5`) -> lm_head.
+        if do_head {
+            let head_norm_fused = end_layer == self.hp.layers && n <= MAX_VERIFY_ROWS && (all_logits || n == 1);
+            self.run_head(n, all_logits, head_norm_fused)
+        } else {
+            Ok(())
+        }
     }
 
-    fn run_head(&mut self, n: usize, all_logits: bool) -> Result<()> {
+    fn run_head(&mut self, n: usize, all_logits: bool, head_norm_fused: bool) -> Result<()> {
         let w = self.hp.width as u64;
         let half = self.settings.half_gemm;
         let (out_first, out_rows) = if all_logits { (0usize, n) } else { (n - 1, 1usize) };
         for shard in &mut self.shards {
-            let x_slice = shard.work.x.at(out_first * self.hp.width);
-            shard.gpu.rms_norm(
-                x_slice,
-                &shard.output_norm,
-                out_rows as u64,
-                w,
-                self.hp.rms_eps,
-                shard.work.head_in.base(),
-            )?;
+            if !head_norm_fused {
+                let x_slice = shard.work.x.at(out_first * self.hp.width);
+                shard.gpu.rms_norm(
+                    x_slice,
+                    &shard.output_norm,
+                    out_rows as u64,
+                    w,
+                    self.hp.rms_eps,
+                    shard.work.head_in.base(),
+                )?;
+            }
             if half && out_rows <= MAX_VERIFY_ROWS && hip_target_wmma_enabled() {
                 let lm_item = [as_linear(&shard.output, shard.work.head_in.base(), shard.work.logits.base())];
                 shard.gpu.muse_wmma_linears(&lm_item, out_rows as u64, w, shard.output.rows, &shard.work.scratch)?;
@@ -2354,25 +3278,32 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     half,
                 )?;
             }
-            shard.gpu.muse_logit_softcap(
-                shard.work.logits.base(),
-                (out_rows * shard.vocab_rows) as u64,
-                self.hp.logit_scale,
-                self.hp.final_logit_softcap,
-            )?;
         }
         Ok(())
     }
 
+    pub fn lineage(&self) -> u64 {
+        self.lineage
+    }
+
+    pub fn history(&self) -> &[u32] {
+        &self.history
+    }
+
     pub fn snapshot(&mut self) -> Result<Snapshot> {
-        self.snapshot_at(self.position)
+        self.snapshot_at_with_base(self.position, None)
     }
 
     /// Snapshot the exact KV state at `capture_pos <= self.position`.
-    /// Requires `self.position - capture_pos <= self.settings.batch` so SWA ring slots needed by
-    /// `capture_pos` remain untouched; only copies `capture_pos.min(cache.rows)` valid rows per
-    /// SWA ring (avoiding copying 164 MB of empty ring slots on short prompts!).
     pub fn snapshot_at(&mut self, capture_pos: usize) -> Result<Snapshot> {
+        self.snapshot_at_with_base(capture_pos, None)
+    }
+
+    /// Snapshot the exact KV state at `capture_pos <= self.position`, incrementally reusing
+    /// unchanged `Arc<Vec<u8>>` Full-layer pages and overlapping SWA window rows from `base`
+    /// whenever `base` is an exact same-lineage prefix of `self.history[..capture_pos]`.
+    /// Cuts multi-turn 65K-262K checkpoint PCIe D2H from hundreds of MB down to ~1 MB!
+    pub fn snapshot_at_with_base(&mut self, capture_pos: usize, base: Option<&Snapshot>) -> Result<Snapshot> {
         if capture_pos > self.position {
             return Err(format!("muse-glimmer snapshot_at {capture_pos} exceeds position {}", self.position));
         }
@@ -2383,39 +3314,380 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 self.settings.batch
             ));
         }
-        let mut kv: Vec<Vec<(Vec<u8>, Vec<u8>)>> = Vec::with_capacity(self.shards.len());
-        for shard in &self.shards {
+        let base = base.filter(|b| {
+            b.lineage != 0
+                && b.lineage == self.lineage
+                && b.position <= capture_pos
+                && b.kv.len() == self.shards.len()
+                && self.history.len() >= b.position
+                && self.history[..b.position] == b.history
+        });
+
+        enum StagedLayer {
+            Swa {
+                start_pos: usize,
+                rows: usize,
+                cache_rows: usize,
+                row_bytes: usize,
+                first_page: usize,
+                reused_k: Vec<Arc<Vec<u8>>>,
+                reused_v: Vec<Arc<Vec<u8>>>,
+                /// `(page_buf, d2h_seq_pos, d2h_rows, dst_byte_off)`
+                new_pages_k: Vec<(Vec<u8>, usize, usize, usize)>,
+                new_pages_v: Vec<(Vec<u8>, usize, usize, usize)>,
+                tail_k: Vec<u8>,
+                tail_v: Vec<u8>,
+                tail_d2h_pos: usize,
+                tail_d2h_rows: usize,
+                tail_dst_off: usize,
+            },
+            Full {
+                reused_k: Vec<Arc<Vec<u8>>>,
+                reused_v: Vec<Arc<Vec<u8>>>,
+                /// `(page_index, buf, copy_start_row, copy_rows, dst_byte_off)`
+                new_pages_k: Vec<(usize, Vec<u8>, usize, usize, usize)>,
+                new_pages_v: Vec<(usize, Vec<u8>, usize, usize, usize)>,
+                tail_k: Vec<u8>,
+                tail_v: Vec<u8>,
+                tail_d2h_row: usize,
+                tail_d2h_rows: usize,
+                tail_dst_off: usize,
+                total_bytes: usize,
+            },
+        }
+
+        let mut staged: Vec<Vec<StagedLayer>> = Vec::with_capacity(self.shards.len());
+        for (si, shard) in self.shards.iter().enumerate() {
             let mut per_layer = Vec::with_capacity(self.hp.layers);
             for l in 0..self.hp.layers {
                 let cache = &shard.kv[l];
                 let row_b = shard.kv_share * if cache.kv_q8 { KV_Q8_HEAD_BYTES } else { self.hp.head_dim * 2 };
-                let saved_rows = if cache.is_ring { capture_pos.min(cache.rows) } else { capture_pos };
-                let bytes = saved_rows * row_b;
-                per_layer.push((vec![0u8; bytes], vec![0u8; bytes]));
+                if cache.is_ring {
+                    let win = self.hp.sliding_window.min(cache.rows);
+                    let rows = capture_pos.min(win);
+                    let start_pos = capture_pos - rows;
+                    let page_bytes = SWA_PAGE_ROWS * row_b;
+                    let first_page = start_pos / SWA_PAGE_ROWS;
+                    let end_page = capture_pos / SWA_PAGE_ROWS;
+                    let tail_rows = capture_pos % SWA_PAGE_ROWS;
+                    let tail_bytes = tail_rows * row_b;
+
+                    let base_swa = base.and_then(|b| match (&b.kv[si][l].0, &b.kv[si][l].1) {
+                        (
+                            LayerKv::SwaPaged {
+                                start_pos: bsp,
+                                row_bytes: brb,
+                                first_page: bfp,
+                                pages: bpk,
+                                tail: btk,
+                                ..
+                            },
+                            LayerKv::SwaPaged { pages: bpv, tail: btv, .. },
+                        ) if *brb == row_b && *bsp <= start_pos && bpk.len() == bpv.len() && btk.len() == btv.len() => {
+                            Some((b.position, *bfp, bpk, btk, bpv, btv))
+                        }
+                        _ => None,
+                    });
+
+                    let mut reused_k = Vec::with_capacity(end_page.saturating_sub(first_page));
+                    let mut reused_v = Vec::with_capacity(end_page.saturating_sub(first_page));
+                    let mut next_page = first_page;
+                    if let Some((_, bfp, bpk, _, bpv, _)) = base_swa {
+                        let b_end_page = bfp + bpk.len();
+                        if first_page >= bfp && first_page <= b_end_page {
+                            let reuse_end = end_page.min(b_end_page);
+                            for p in first_page..reuse_end {
+                                reused_k.push(Arc::clone(&bpk[p - bfp]));
+                                reused_v.push(Arc::clone(&bpv[p - bfp]));
+                            }
+                            next_page = reuse_end;
+                        }
+                    }
+
+                    let mut new_pages_k = Vec::with_capacity(end_page.saturating_sub(next_page));
+                    let mut new_pages_v = Vec::with_capacity(end_page.saturating_sub(next_page));
+                    for p in next_page..end_page {
+                        let p_start = p * SWA_PAGE_ROWS;
+                        let p_end = p_start + SWA_PAGE_ROWS;
+                        let need_lo = start_pos.max(p_start);
+                        let mut pk = alloc_uninit_bytes(page_bytes);
+                        let mut pv = alloc_uninit_bytes(page_bytes);
+                        // Zero any unused leading rows `< start_pos` in the first partial page so no uninit bytes leak.
+                        if need_lo > p_start {
+                            let pad = (need_lo - p_start) * row_b;
+                            pk[..pad].fill(0);
+                            pv[..pad].fill(0);
+                        }
+                        let (d2h_pos, d2h_rows, dst_off) = if let Some((b_pos, bfp, bpk, btk, _, btv)) = base_swa {
+                            let b_end_page = bfp + bpk.len();
+                            if p == b_end_page && !btk.is_empty() && b_pos > need_lo && btk.len() <= page_bytes {
+                                let copy_lo = need_lo - p_start;
+                                let copy_hi = (b_pos - p_start).min(btk.len() / row_b);
+                                let off = copy_lo * row_b;
+                                let len = copy_hi.saturating_sub(copy_lo) * row_b;
+                                if len > 0 {
+                                    // SAFETY: `btk`/`btv` and `pk`/`pv` are non-overlapping and in bounds.
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(btk.as_ptr().add(off), pk.as_mut_ptr().add(off), len);
+                                        std::ptr::copy_nonoverlapping(btv.as_ptr().add(off), pv.as_mut_ptr().add(off), len);
+                                    }
+                                }
+                                let rem_start = p_start + copy_hi;
+                                (rem_start, p_end - rem_start, copy_hi * row_b)
+                            } else {
+                                (need_lo, p_end - need_lo, (need_lo - p_start) * row_b)
+                            }
+                        } else {
+                            (need_lo, p_end - need_lo, (need_lo - p_start) * row_b)
+                        };
+                        new_pages_k.push((pk, d2h_pos, d2h_rows, dst_off));
+                        new_pages_v.push((pv, d2h_pos, d2h_rows, dst_off));
+                    }
+
+                    let mut tail_k = alloc_uninit_bytes(tail_bytes);
+                    let mut tail_v = alloc_uninit_bytes(tail_bytes);
+                    let tail_base = end_page * SWA_PAGE_ROWS;
+                    let (tail_d2h_pos, tail_d2h_rows, tail_dst_off) = if tail_rows == 0 || rows == 0 {
+                        (capture_pos, 0, 0)
+                    } else {
+                        let need_lo = start_pos.max(tail_base);
+                        if need_lo > tail_base {
+                            let pad = (need_lo - tail_base) * row_b;
+                            tail_k[..pad].fill(0);
+                            tail_v[..pad].fill(0);
+                        }
+                        if let Some((b_pos, bfp, bpk, btk, _, btv)) = base_swa {
+                            let b_end_page = bfp + bpk.len();
+                            if b_end_page == end_page && !btk.is_empty() && b_pos > need_lo && btk.len() <= tail_bytes {
+                                let copy_lo = need_lo - tail_base;
+                                let copy_hi = (b_pos - tail_base).min(btk.len() / row_b);
+                                let off = copy_lo * row_b;
+                                let len = copy_hi.saturating_sub(copy_lo) * row_b;
+                                if len > 0 {
+                                    // SAFETY: `btk`/`btv` and `tail_k`/`tail_v` are non-overlapping and in bounds.
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(btk.as_ptr().add(off), tail_k.as_mut_ptr().add(off), len);
+                                        std::ptr::copy_nonoverlapping(btv.as_ptr().add(off), tail_v.as_mut_ptr().add(off), len);
+                                    }
+                                }
+                                let rem_start = tail_base + copy_hi;
+                                (rem_start, capture_pos - rem_start, copy_hi * row_b)
+                            } else {
+                                (need_lo, capture_pos - need_lo, (need_lo - tail_base) * row_b)
+                            }
+                        } else {
+                            (need_lo, capture_pos - need_lo, (need_lo - tail_base) * row_b)
+                        }
+                    };
+                    per_layer.push(StagedLayer::Swa {
+                        start_pos,
+                        rows,
+                        cache_rows: cache.rows,
+                        row_bytes: row_b,
+                        first_page,
+                        reused_k,
+                        reused_v,
+                        new_pages_k,
+                        new_pages_v,
+                        tail_k,
+                        tail_v,
+                        tail_d2h_pos,
+                        tail_d2h_rows,
+                        tail_dst_off,
+                    });
+                } else {
+                    let page_bytes = FULL_PAGE_ROWS * row_b;
+                    let full_pages = capture_pos / FULL_PAGE_ROWS;
+                    let tail_rows = capture_pos % FULL_PAGE_ROWS;
+                    let tail_bytes = tail_rows * row_b;
+                    let total_bytes = capture_pos * row_b;
+
+                    let base_paged = base.and_then(|b| match (&b.kv[si][l].0, &b.kv[si][l].1) {
+                        (
+                            LayerKv::Paged { pages: bpk, tail: btk, .. },
+                            LayerKv::Paged { pages: bpv, tail: btv, .. },
+                        ) if bpk.len() == bpv.len() && btk.len() == btv.len() => Some((b.position, bpk, btk, bpv, btv)),
+                        _ => None,
+                    });
+
+                    let mut reused_k = Vec::with_capacity(full_pages);
+                    let mut reused_v = Vec::with_capacity(full_pages);
+                    let prev_full = if let Some((_, bpk, _, bpv, _)) = base_paged {
+                        let keep = bpk.len().min(full_pages);
+                        for p in 0..keep {
+                            reused_k.push(Arc::clone(&bpk[p]));
+                            reused_v.push(Arc::clone(&bpv[p]));
+                        }
+                        keep
+                    } else {
+                        0
+                    };
+
+                    let mut new_pages_k = Vec::with_capacity(full_pages - prev_full);
+                    let mut new_pages_v = Vec::with_capacity(full_pages - prev_full);
+                    for p in prev_full..full_pages {
+                        let page_row0 = p * FULL_PAGE_ROWS;
+                        let mut pk = alloc_uninit_bytes(page_bytes);
+                        let mut pv = alloc_uninit_bytes(page_bytes);
+                        let (copy_row0, copy_rows, dst_off) = if let Some((_, bpk, btk, _, btv)) = base_paged {
+                            if p == bpk.len() && !btk.is_empty() && btk.len() <= page_bytes {
+                                let b_tail_rows = btk.len() / row_b;
+                                // SAFETY: `btk`/`btv` fit inside `pk`/`pv` and do not alias.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(btk.as_ptr(), pk.as_mut_ptr(), btk.len());
+                                    std::ptr::copy_nonoverlapping(btv.as_ptr(), pv.as_mut_ptr(), btv.len());
+                                }
+                                (page_row0 + b_tail_rows, FULL_PAGE_ROWS - b_tail_rows, btk.len())
+                            } else {
+                                (page_row0, FULL_PAGE_ROWS, 0)
+                            }
+                        } else {
+                            (page_row0, FULL_PAGE_ROWS, 0)
+                        };
+                        new_pages_k.push((p, pk, copy_row0, copy_rows, dst_off));
+                        new_pages_v.push((p, pv, copy_row0, copy_rows, dst_off));
+                    }
+
+                    let mut tail_k = alloc_uninit_bytes(tail_bytes);
+                    let mut tail_v = alloc_uninit_bytes(tail_bytes);
+                    let (tail_d2h_row, tail_d2h_rows, tail_dst_off) = if tail_rows == 0 {
+                        (capture_pos, 0, 0)
+                    } else if let Some((b_pos, bpk, btk, _, btv)) = base_paged {
+                        if bpk.len() == full_pages && !btk.is_empty() && btk.len() <= tail_bytes {
+                            // SAFETY: `btk`/`btv` fit inside `tail_k`/`tail_v` and do not alias.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(btk.as_ptr(), tail_k.as_mut_ptr(), btk.len());
+                                std::ptr::copy_nonoverlapping(btv.as_ptr(), tail_v.as_mut_ptr(), btv.len());
+                            }
+                            (b_pos, capture_pos - b_pos, btk.len())
+                        } else {
+                            (full_pages * FULL_PAGE_ROWS, tail_rows, 0)
+                        }
+                    } else {
+                        (full_pages * FULL_PAGE_ROWS, tail_rows, 0)
+                    };
+
+                    per_layer.push(StagedLayer::Full {
+                        reused_k,
+                        reused_v,
+                        new_pages_k,
+                        new_pages_v,
+                        tail_k,
+                        tail_v,
+                        tail_d2h_row,
+                        tail_d2h_rows,
+                        tail_dst_off,
+                        total_bytes,
+                    });
+                }
             }
-            kv.push(per_layer);
+            staged.push(per_layer);
         }
+
         // Queue async D2H transfers across ALL layers and ALL shards first, then sync every shard
-        // unconditionally before returning so no in-flight DMA can outlive `kv` even on error.
+        // unconditionally before returning so no in-flight DMA can outlive `staged` even on error.
         let mut queue_res: Result<()> = Ok(());
+        let mut any_queued = false;
         for (si, shard) in self.shards.iter_mut().enumerate() {
-            let mut dev_ptrs = Vec::with_capacity(self.hp.layers * 2);
-            let mut host_ptrs = Vec::with_capacity(self.hp.layers * 2);
-            let mut sizes = Vec::with_capacity(self.hp.layers * 2);
-            for l in 0..self.hp.layers {
-                let (kb, vb) = &mut kv[si][l];
-                if !kb.is_empty() {
-                    let cache = &shard.kv[l];
-                    dev_ptrs.push(cache.k.base() as *const std::ffi::c_void);
-                    host_ptrs.push(kb.as_mut_ptr() as *mut std::ffi::c_void);
-                    sizes.push(kb.len() as u64);
-                    dev_ptrs.push(cache.v.base() as *const std::ffi::c_void);
-                    host_ptrs.push(vb.as_mut_ptr() as *mut std::ffi::c_void);
-                    sizes.push(vb.len() as u64);
+            let mut dev_ptrs = Vec::with_capacity(self.hp.layers * 4);
+            let mut host_ptrs = Vec::with_capacity(self.hp.layers * 4);
+            let mut sizes = Vec::with_capacity(self.hp.layers * 4);
+            for (l, layer) in staged[si].iter_mut().enumerate() {
+                let cache = &shard.kv[l];
+                let row_b = shard.kv_share * if cache.kv_q8 { KV_Q8_HEAD_BYTES } else { self.hp.head_dim * 2 };
+                let k_base = cache.k.base() as *const u8;
+                let v_base = cache.v.base() as *const u8;
+                match layer {
+                    StagedLayer::Swa {
+                        new_pages_k,
+                        new_pages_v,
+                        tail_k,
+                        tail_v,
+                        tail_d2h_pos,
+                        tail_d2h_rows,
+                        tail_dst_off,
+                        cache_rows,
+                        ..
+                    } => {
+                        let cr = *cache_rows;
+                        let mut queue_ring = |seq_pos: usize, nrows: usize, dst_off: usize, kd: &mut [u8], vd: &mut [u8]| {
+                            if nrows == 0 {
+                                return;
+                            }
+                            let slot0 = seq_pos % cr;
+                            let first_rows = (cr - slot0).min(nrows);
+                            let first_bytes = first_rows * row_b;
+                            let second_rows = nrows - first_rows;
+                            let second_bytes = second_rows * row_b;
+                            // SAFETY: byte offsets lie within allocated GPU ring and host page/tail buffers.
+                            unsafe {
+                                dev_ptrs.push(k_base.add(slot0 * row_b) as P);
+                                host_ptrs.push(kd.as_mut_ptr().add(dst_off) as M);
+                                sizes.push(first_bytes as u64);
+                                dev_ptrs.push(v_base.add(slot0 * row_b) as P);
+                                host_ptrs.push(vd.as_mut_ptr().add(dst_off) as M);
+                                sizes.push(first_bytes as u64);
+                                if second_bytes > 0 {
+                                    dev_ptrs.push(k_base as P);
+                                    host_ptrs.push(kd.as_mut_ptr().add(dst_off + first_bytes) as M);
+                                    sizes.push(second_bytes as u64);
+                                    dev_ptrs.push(v_base as P);
+                                    host_ptrs.push(vd.as_mut_ptr().add(dst_off + first_bytes) as M);
+                                    sizes.push(second_bytes as u64);
+                                }
+                            }
+                        };
+                        for ((pk, pos, nrows, dst_off), (pv, _, _, _)) in
+                            new_pages_k.iter_mut().zip(new_pages_v.iter_mut())
+                        {
+                            queue_ring(*pos, *nrows, *dst_off, pk, pv);
+                        }
+                        queue_ring(*tail_d2h_pos, *tail_d2h_rows, *tail_dst_off, tail_k, tail_v);
+                    }
+                    StagedLayer::Full {
+                        new_pages_k,
+                        new_pages_v,
+                        tail_k,
+                        tail_v,
+                        tail_d2h_row,
+                        tail_d2h_rows,
+                        tail_dst_off,
+                        ..
+                    } => {
+                        for ((_, pk, row0, nrows, dst_off), (_, pv, _, _, _)) in
+                            new_pages_k.iter_mut().zip(new_pages_v.iter_mut())
+                        {
+                            if *nrows > 0 {
+                                let nbytes = *nrows * row_b;
+                                // SAFETY: byte offsets lie within GPU KV buffer and allocated page buffer.
+                                unsafe {
+                                    dev_ptrs.push(k_base.add(*row0 * row_b) as P);
+                                    host_ptrs.push(pk.as_mut_ptr().add(*dst_off) as M);
+                                    sizes.push(nbytes as u64);
+                                    dev_ptrs.push(v_base.add(*row0 * row_b) as P);
+                                    host_ptrs.push(pv.as_mut_ptr().add(*dst_off) as M);
+                                    sizes.push(nbytes as u64);
+                                }
+                            }
+                        }
+                        if *tail_d2h_rows > 0 {
+                            let nbytes = *tail_d2h_rows * row_b;
+                            // SAFETY: byte offsets lie within GPU KV buffer and allocated tail buffer.
+                            unsafe {
+                                dev_ptrs.push(k_base.add(*tail_d2h_row * row_b) as P);
+                                host_ptrs.push(tail_k.as_mut_ptr().add(*tail_dst_off) as M);
+                                sizes.push(nbytes as u64);
+                                dev_ptrs.push(v_base.add(*tail_d2h_row * row_b) as P);
+                                host_ptrs.push(tail_v.as_mut_ptr().add(*tail_dst_off) as M);
+                                sizes.push(nbytes as u64);
+                            }
+                        }
+                    }
                 }
             }
             if !sizes.is_empty() {
-                // SAFETY: `kv` stays allocated and unaliased until all shard syncs complete below.
+                any_queued = true;
+                // SAFETY: `staged` stays allocated and unaliased until all shard syncs complete below.
                 if let Err(err) = unsafe {
                     shard.gpu.muse_kv_transfer_batch(&dev_ptrs, &host_ptrs, &sizes, true, false)
                 } {
@@ -2425,17 +3697,89 @@ impl<'a, T: Tensors> Engine<'a, T> {
             }
         }
         let mut sync_res: Result<()> = Ok(());
-        for shard in &mut self.shards {
-            // SAFETY: empty batch sync only waits for previously queued transfers.
-            if let Err(err) = unsafe { shard.gpu.muse_kv_transfer_batch(&[], &[], &[], true, true) } {
-                if sync_res.is_ok() {
-                    sync_res = Err(err);
+        if any_queued {
+            for shard in &mut self.shards {
+                // SAFETY: empty batch sync only waits for previously queued transfers.
+                if let Err(err) = unsafe { shard.gpu.muse_kv_transfer_batch(&[], &[], &[], true, true) } {
+                    if sync_res.is_ok() {
+                        sync_res = Err(err);
+                    }
                 }
             }
         }
         queue_res?;
         sync_res?;
+
+        let mut kv: Vec<Vec<(LayerKv, LayerKv)>> = Vec::with_capacity(staged.len());
+        for shard_layers in staged {
+            let mut per_layer = Vec::with_capacity(shard_layers.len());
+            for layer in shard_layers {
+                match layer {
+                    StagedLayer::Swa {
+                        start_pos,
+                        rows,
+                        row_bytes,
+                        first_page,
+                        mut reused_k,
+                        mut reused_v,
+                        new_pages_k,
+                        new_pages_v,
+                        tail_k,
+                        tail_v,
+                        ..
+                    } => {
+                        for (pk, _, _, _) in new_pages_k {
+                            reused_k.push(Arc::new(pk));
+                        }
+                        for (pv, _, _, _) in new_pages_v {
+                            reused_v.push(Arc::new(pv));
+                        }
+                        per_layer.push((
+                            LayerKv::SwaPaged {
+                                start_pos,
+                                rows,
+                                row_bytes,
+                                first_page,
+                                pages: reused_k,
+                                tail: tail_k,
+                            },
+                            LayerKv::SwaPaged {
+                                start_pos,
+                                rows,
+                                row_bytes,
+                                first_page,
+                                pages: reused_v,
+                                tail: tail_v,
+                            },
+                        ));
+                    }
+                    StagedLayer::Full {
+                        mut reused_k,
+                        mut reused_v,
+                        new_pages_k,
+                        new_pages_v,
+                        tail_k,
+                        tail_v,
+                        total_bytes,
+                        ..
+                    } => {
+                        for (_, pk, _, _, _) in new_pages_k {
+                            reused_k.push(Arc::new(pk));
+                        }
+                        for (_, pv, _, _, _) in new_pages_v {
+                            reused_v.push(Arc::new(pv));
+                        }
+                        per_layer.push((
+                            LayerKv::Paged { pages: reused_k, tail: tail_k, total_bytes },
+                            LayerKv::Paged { pages: reused_v, tail: tail_v, total_bytes },
+                        ));
+                    }
+                }
+            }
+            kv.push(per_layer);
+        }
         Ok(Snapshot {
+            lineage: self.lineage,
             position: capture_pos,
             history: self.history[..capture_pos].to_vec(),
             kv,
@@ -2457,35 +3801,176 @@ impl<'a, T: Tensors> Engine<'a, T> {
             for (l, (kb, vb)) in shard_kv.iter().enumerate() {
                 let cache = &shard.kv[l];
                 let row_b = shard.kv_share * if cache.kv_q8 { KV_Q8_HEAD_BYTES } else { self.hp.head_dim * 2 };
-                let saved_rows = if cache.is_ring { snap.position.min(cache.rows) } else { snap.position };
-                let expected = saved_rows * row_b;
-                if kb.len() != expected || vb.len() != expected {
+                let compact_expected = snap.position.min(self.hp.sliding_window.min(cache.rows)) * row_b;
+                let legacy_expected = if cache.is_ring {
+                    snap.position.min(cache.rows) * row_b
+                } else {
+                    snap.position * row_b
+                };
+                let ok = match kb {
+                    LayerKv::SwaPaged { .. } => {
+                        kb.len_bytes() == compact_expected && vb.len_bytes() == compact_expected
+                    }
+                    LayerKv::Raw(_) if cache.is_ring => {
+                        (kb.len_bytes() == compact_expected || kb.len_bytes() == legacy_expected)
+                            && vb.len_bytes() == kb.len_bytes()
+                    }
+                    LayerKv::Raw(_) | LayerKv::Paged { .. } => {
+                        kb.len_bytes() == legacy_expected && vb.len_bytes() == legacy_expected
+                    }
+                };
+                if !ok {
+                    let expected = if cache.is_ring { compact_expected } else { legacy_expected };
                     return Err(format!(
                         "muse-glimmer snapshot layer {l} byte mismatch: got ({}, {}), expected {expected}",
-                        kb.len(),
-                        vb.len()
+                        kb.len_bytes(),
+                        vb.len_bytes()
                     ));
                 }
             }
         }
+
+        let same_lineage = snap.lineage != 0 && snap.lineage == self.lineage;
+        let prefix_intact = same_lineage
+            && self.position >= snap.position
+            && self.history.len() >= snap.position
+            && self.history[..snap.position] == snap.history;
+        let need_swa_from = snap.position.saturating_sub(self.hp.sliding_window);
+        let swa_intact = prefix_intact && self.swa_valid_from <= need_swa_from;
+        let mut restored_swa_from: Option<usize> = None;
+
         let mut queue_res: Result<()> = Ok(());
+        let mut any_queued = false;
         for (si, shard) in self.shards.iter_mut().enumerate() {
-            let mut dev_ptrs = Vec::with_capacity(self.hp.layers * 2);
-            let mut host_ptrs = Vec::with_capacity(self.hp.layers * 2);
-            let mut sizes = Vec::with_capacity(self.hp.layers * 2);
+            let mut dev_ptrs = Vec::with_capacity(self.hp.layers * 4);
+            let mut host_ptrs = Vec::with_capacity(self.hp.layers * 4);
+            let mut sizes = Vec::with_capacity(self.hp.layers * 4);
             for l in 0..self.hp.layers {
+                let cache = &shard.kv[l];
+                let row_b = shard.kv_share * if cache.kv_q8 { KV_Q8_HEAD_BYTES } else { self.hp.head_dim * 2 };
+                if prefix_intact {
+                    if !cache.is_ring {
+                        continue; // Full-layer rows [0..snap.position) remain 100% untouched in VRAM!
+                    }
+                    if swa_intact {
+                        continue; // Active SWA window [need_swa_from..snap.position) untouched in VRAM!
+                    }
+                }
                 let (kb, vb) = &snap.kv[si][l];
-                if !kb.is_empty() {
-                    let cache = &shard.kv[l];
-                    dev_ptrs.push(cache.k.base() as *const std::ffi::c_void);
-                    host_ptrs.push(kb.as_ptr() as *mut std::ffi::c_void);
-                    sizes.push(kb.len() as u64);
-                    dev_ptrs.push(cache.v.base() as *const std::ffi::c_void);
-                    host_ptrs.push(vb.as_ptr() as *mut std::ffi::c_void);
-                    sizes.push(vb.len() as u64);
+                let compact_swa_rows = snap.position.min(self.hp.sliding_window.min(cache.rows));
+                let compact_swa_raw = cache.is_ring
+                    && snap.position > self.hp.sliding_window
+                    && matches!(kb, LayerKv::Raw(k) if k.len() == compact_swa_rows * row_b);
+                if cache.is_ring {
+                    let from = match kb {
+                        LayerKv::SwaPaged { start_pos, .. } => *start_pos,
+                        LayerKv::Raw(_) if compact_swa_raw => snap.position - compact_swa_rows,
+                        _ => snap.position.saturating_sub(cache.rows),
+                    };
+                    restored_swa_from = Some(restored_swa_from.map_or(from, |cur| cur.max(from)));
+                }
+                if kb.len_bytes() == 0 {
+                    continue;
+                }
+                let k_base = cache.k.base() as *const u8;
+                let v_base = cache.v.base() as *const u8;
+                match (kb, vb) {
+                    (LayerKv::Raw(k), LayerKv::Raw(v)) if compact_swa_raw => {
+                        let start_pos = snap.position - compact_swa_rows;
+                        let slot0 = start_pos % cache.rows;
+                        let first_rows = (cache.rows - slot0).min(compact_swa_rows);
+                        let first_bytes = first_rows * row_b;
+                        let second_bytes = k.len() - first_bytes;
+                        // SAFETY: byte offsets lie within allocated GPU ring and compact chronological slice.
+                        unsafe {
+                            dev_ptrs.push(k_base.add(slot0 * row_b) as P);
+                            host_ptrs.push(k.as_ptr() as M);
+                            sizes.push(first_bytes as u64);
+                            dev_ptrs.push(v_base.add(slot0 * row_b) as P);
+                            host_ptrs.push(v.as_ptr() as M);
+                            sizes.push(first_bytes as u64);
+                            if second_bytes > 0 {
+                                dev_ptrs.push(k_base as P);
+                                host_ptrs.push(k.as_ptr().add(first_bytes) as M);
+                                sizes.push(second_bytes as u64);
+                                dev_ptrs.push(v_base as P);
+                                host_ptrs.push(v.as_ptr().add(first_bytes) as M);
+                                sizes.push(second_bytes as u64);
+                            }
+                        }
+                    }
+                    (LayerKv::Raw(k), LayerKv::Raw(v)) => {
+                        dev_ptrs.push(k_base as P);
+                        host_ptrs.push(k.as_ptr() as M);
+                        sizes.push(k.len() as u64);
+                        dev_ptrs.push(v_base as P);
+                        host_ptrs.push(v.as_ptr() as M);
+                        sizes.push(v.len() as u64);
+                    }
+                    (LayerKv::SwaPaged { .. }, LayerKv::SwaPaged { .. }) => {
+                        let mut k_slices = Vec::with_capacity(10);
+                        let mut v_slices = Vec::with_capacity(10);
+                        kb.for_each_swa_slice(|pos, s| k_slices.push((pos, s)));
+                        vb.for_each_swa_slice(|pos, s| v_slices.push((pos, s)));
+                        for ((seq_pos, ks), (_, vs)) in k_slices.into_iter().zip(v_slices.into_iter()) {
+                            let n_rows = ks.len() / row_b;
+                            let slot0 = seq_pos % cache.rows;
+                            let first_rows = (cache.rows - slot0).min(n_rows);
+                            let first_bytes = first_rows * row_b;
+                            let second_bytes = ks.len() - first_bytes;
+                            // SAFETY: byte offsets lie within allocated GPU ring and snapshot pages/tail.
+                            unsafe {
+                                dev_ptrs.push(k_base.add(slot0 * row_b) as P);
+                                host_ptrs.push(ks.as_ptr() as M);
+                                sizes.push(first_bytes as u64);
+                                dev_ptrs.push(v_base.add(slot0 * row_b) as P);
+                                host_ptrs.push(vs.as_ptr() as M);
+                                sizes.push(first_bytes as u64);
+                                if second_bytes > 0 {
+                                    dev_ptrs.push(k_base as P);
+                                    host_ptrs.push(ks.as_ptr().add(first_bytes) as M);
+                                    sizes.push(second_bytes as u64);
+                                    dev_ptrs.push(v_base as P);
+                                    host_ptrs.push(vs.as_ptr().add(first_bytes) as M);
+                                    sizes.push(second_bytes as u64);
+                                }
+                            }
+                        }
+                    }
+                    (
+                        LayerKv::Paged { pages: pk, tail: tk, .. },
+                        LayerKv::Paged { pages: pv, tail: tv, .. },
+                    ) => {
+                        let mut byte_off = 0usize;
+                        for (page_k, page_v) in pk.iter().zip(pv.iter()) {
+                            // SAFETY: byte offsets lie within GPU Full KV buffer.
+                            unsafe {
+                                dev_ptrs.push(k_base.add(byte_off) as P);
+                                host_ptrs.push(page_k.as_ptr() as M);
+                                sizes.push(page_k.len() as u64);
+                                dev_ptrs.push(v_base.add(byte_off) as P);
+                                host_ptrs.push(page_v.as_ptr() as M);
+                                sizes.push(page_v.len() as u64);
+                            }
+                            byte_off += page_k.len();
+                        }
+                        if !tk.is_empty() {
+                            // SAFETY: byte offsets lie within GPU Full KV buffer.
+                            unsafe {
+                                dev_ptrs.push(k_base.add(byte_off) as P);
+                                host_ptrs.push(tk.as_ptr() as M);
+                                sizes.push(tk.len() as u64);
+                                dev_ptrs.push(v_base.add(byte_off) as P);
+                                host_ptrs.push(tv.as_ptr() as M);
+                                sizes.push(tv.len() as u64);
+                            }
+                        }
+                    }
+                    _ => return Err("muse-glimmer snapshot mismatched K/V storage variants".into()),
                 }
             }
             if !sizes.is_empty() {
+                any_queued = true;
                 // SAFETY: `snap.kv` stays borrowed until all shard syncs complete below.
                 if let Err(err) = unsafe {
                     shard.gpu.muse_kv_transfer_batch(&dev_ptrs, &host_ptrs, &sizes, false, false)
@@ -2496,11 +3981,13 @@ impl<'a, T: Tensors> Engine<'a, T> {
             }
         }
         let mut sync_res: Result<()> = Ok(());
-        for shard in &mut self.shards {
-            // SAFETY: empty batch sync only waits for previously queued H2D transfers.
-            if let Err(err) = unsafe { shard.gpu.muse_kv_transfer_batch(&[], &[], &[], false, true) } {
-                if sync_res.is_ok() {
-                    sync_res = Err(err);
+        if any_queued {
+            for shard in &mut self.shards {
+                // SAFETY: empty batch sync only waits for previously queued H2D transfers.
+                if let Err(err) = unsafe { shard.gpu.muse_kv_transfer_batch(&[], &[], &[], false, true) } {
+                    if sync_res.is_ok() {
+                        sync_res = Err(err);
+                    }
                 }
             }
         }
@@ -2511,9 +3998,139 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.last_verify_base = None;
         self.last_verify_len = 0;
         self.last_verify_tree = None;
-        if let Some(df) = self.dflash.as_mut() {
-            df.reset(self.position);
+        if prefix_intact {
+            if let Some(from) = restored_swa_from {
+                self.swa_valid_from = from;
+            }
+            if let Some(df) = self.dflash.as_mut() {
+                df.rewind(self.position);
+            }
+        } else {
+            self.lineage = if snap.lineage != 0 { snap.lineage } else { next_lineage_id() };
+            self.swa_valid_from = restored_swa_from.unwrap_or(need_swa_from);
+            if let Some(df) = self.dflash.as_mut() {
+                df.reset(self.position);
+            }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row_pattern(pos: usize, row_bytes: usize, salt: u8) -> Vec<u8> {
+        (0..row_bytes)
+            .map(|i| (((pos * 31 + i * 7) ^ (salt as usize)) & 0xff) as u8)
+            .collect()
+    }
+
+    #[test]
+    fn snapshot_swa_paged_and_full_paged_flat_roundtrip() {
+        let window = 320usize;
+        let row_bytes = 6usize;
+
+        for pos in [0usize, 3, 255, 256, 257, 400, 600, 777, 1300] {
+            let swa_rows = pos.min(window);
+            let start_pos = pos - swa_rows;
+            let first_page = start_pos / SWA_PAGE_ROWS;
+            let end_page = pos / SWA_PAGE_ROWS;
+            let mut swa_pages_k = Vec::new();
+            let mut swa_pages_v = Vec::new();
+            for p in first_page..end_page {
+                let mut pk = vec![0u8; SWA_PAGE_ROWS * row_bytes];
+                let mut pv = vec![0u8; SWA_PAGE_ROWS * row_bytes];
+                for r in 0..SWA_PAGE_ROWS {
+                    let seq = p * SWA_PAGE_ROWS + r;
+                    if seq >= start_pos && seq < pos {
+                        pk[r * row_bytes..(r + 1) * row_bytes].copy_from_slice(&row_pattern(seq, row_bytes, 1));
+                        pv[r * row_bytes..(r + 1) * row_bytes].copy_from_slice(&row_pattern(seq, row_bytes, 2));
+                    }
+                }
+                swa_pages_k.push(Arc::new(pk));
+                swa_pages_v.push(Arc::new(pv));
+            }
+            let tail_rows = pos % SWA_PAGE_ROWS;
+            let mut swa_tail_k = vec![0u8; tail_rows * row_bytes];
+            let mut swa_tail_v = vec![0u8; tail_rows * row_bytes];
+            for r in 0..tail_rows {
+                let seq = end_page * SWA_PAGE_ROWS + r;
+                if seq >= start_pos && seq < pos {
+                    swa_tail_k[r * row_bytes..(r + 1) * row_bytes].copy_from_slice(&row_pattern(seq, row_bytes, 1));
+                    swa_tail_v[r * row_bytes..(r + 1) * row_bytes].copy_from_slice(&row_pattern(seq, row_bytes, 2));
+                }
+            }
+
+            let mut full_flat_k = Vec::new();
+            let mut full_flat_v = Vec::new();
+            for p in 0..pos {
+                full_flat_k.extend_from_slice(&row_pattern(p, row_bytes, 3));
+                full_flat_v.extend_from_slice(&row_pattern(p, row_bytes, 4));
+            }
+            let page_b = 4 * row_bytes;
+            let mut pages_k = Vec::new();
+            let mut pages_v = Vec::new();
+            let full_pages = full_flat_k.len() / page_b;
+            for pi in 0..full_pages {
+                pages_k.push(Arc::new(full_flat_k[pi * page_b..(pi + 1) * page_b].to_vec()));
+                pages_v.push(Arc::new(full_flat_v[pi * page_b..(pi + 1) * page_b].to_vec()));
+            }
+            let tail_k = full_flat_k[full_pages * page_b..].to_vec();
+            let tail_v = full_flat_v[full_pages * page_b..].to_vec();
+
+            let snap = Snapshot {
+                lineage: 42,
+                position: pos,
+                history: (0..pos as u32).collect(),
+                kv: vec![vec![
+                    (
+                        LayerKv::SwaPaged {
+                            start_pos,
+                            rows: swa_rows,
+                            row_bytes,
+                            first_page,
+                            pages: swa_pages_k,
+                            tail: swa_tail_k,
+                        },
+                        LayerKv::SwaPaged {
+                            start_pos,
+                            rows: swa_rows,
+                            row_bytes,
+                            first_page,
+                            pages: swa_pages_v,
+                            tail: swa_tail_v,
+                        },
+                    ),
+                    (
+                        LayerKv::Paged { pages: pages_k, tail: tail_k, total_bytes: full_flat_k.len() },
+                        LayerKv::Paged { pages: pages_v, tail: tail_v, total_bytes: full_flat_v.len() },
+                    ),
+                ]],
+            };
+
+            let encoded = snap.to_bytes().expect("encode");
+            let decoded = Snapshot::from_bytes(&encoded).expect("decode");
+            assert_eq!(decoded.position(), pos);
+            assert_eq!(decoded.lineage(), 0);
+            assert_eq!(decoded.history(), snap.history());
+            assert_eq!(decoded.bytes(), snap.bytes());
+
+            let (LayerKv::Raw(dk), LayerKv::Raw(dv)) = &decoded.kv[0][0] else {
+                panic!("expected Raw after from_bytes");
+            };
+            assert_eq!(dk.len(), swa_rows * row_bytes);
+            assert_eq!(dv.len(), swa_rows * row_bytes);
+            for (idx, p) in (start_pos..pos).enumerate() {
+                assert_eq!(&dk[idx * row_bytes..(idx + 1) * row_bytes], &row_pattern(p, row_bytes, 1));
+                assert_eq!(&dv[idx * row_bytes..(idx + 1) * row_bytes], &row_pattern(p, row_bytes, 2));
+            }
+
+            let (LayerKv::Raw(fk), LayerKv::Raw(fv)) = &decoded.kv[0][1] else {
+                panic!("expected Raw after from_bytes");
+            };
+            assert_eq!(fk, &full_flat_k);
+            assert_eq!(fv, &full_flat_v);
+        }
     }
 }

@@ -958,6 +958,7 @@ int sd_moe_shared_half(void* handle, void* plan, void* const* pointers, const in
                 throw std::runtime_error("invalid Straydog shared expert half");
             moe.half[i] = {static_cast<const uint8_t*>(pointers[i]), row_bytes, rows[i], cols[i], 0, 0, 0, kinds[i]};
             moe.dependencies.push_back(pointers[i]);
+            if (kinds[i] == 8 && pointers[i]) d.q8_no_repack.insert(static_cast<const uint8_t*>(pointers[i]));
         }
         // The table as it is (no shared expert) for prompts; the half as the shared expert for decode.
         const size_t bytes = (moe.experts + 1) * sizeof(MoeGroup);

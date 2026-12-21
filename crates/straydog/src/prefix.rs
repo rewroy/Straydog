@@ -47,6 +47,18 @@ impl Facts<'_> {
     }
 }
 
+/// The LoRA adapters the worker attached, as the states they change depend on them: each one's SHA-256 and strength, in order; nothing
+/// where there are none, so that a start without adapters keys its states as before.
+#[cfg(any(windows, target_os = "linux", test))]
+fn lora_facts(placement: &Value) -> String {
+    placement["lora"]
+        .as_array()
+        .map(|adapters| {
+            adapters.iter().map(|adapter| format!(" lora {}@{}", adapter["sha256"].as_str().unwrap_or("?"), adapter["strength"])).collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The facts of this start: the settings it was given and what its worker said it placed (`ready`).
 #[cfg(any(windows, target_os = "linux", test))]
 fn facts<'a>(settings: &Settings, ready: &'a Value, build: &'a str) -> Option<Facts<'a>> {
@@ -75,7 +87,7 @@ fn facts<'a>(settings: &Settings, ready: &'a Value, build: &'a str) -> Option<Fa
                 settings.gemm, settings.gemm_min_batch, settings.expert_floor, settings.engram,
             ),
             _ => format!("gemm {:?} min-batch {} expert-floor {:?} engram {:?}", settings.gemm, settings.gemm_min_batch, settings.expert_floor, settings.engram),
-        },
+        } + &lora_facts(placement),
     })
 }
 
@@ -369,6 +381,7 @@ mod tests {
             expert_keep: None,
             model_draft: None,
             model_vision: None,
+            lora: Vec::new(),
             draft_max: 0,
             no_drafts: false,
             ctx_size: 262_144,
@@ -430,6 +443,7 @@ mod tests {
             expert_keep: None,
             model_draft: None,
             model_vision: None,
+            lora: Vec::new(),
             draft_max: 0,
             no_drafts: false,
             ctx_size: 262_144,
@@ -485,5 +499,17 @@ mod tests {
         assert_ne!(base, kept320);
         assert_ne!(kept320, left_out(256, straydog_engine::arch::deepseek41::ranking_1214::RANKING_1214_ID));
         assert_ne!(kept320, left_out(320, "0badc0de"), "another table, other states");
+        // (a start with LoRA adapters keys its states apart, by each adapter's file and strength; one without keeps its keys as before)
+        let adapted = |adapters: Value| {
+            let mut ready = ready.clone();
+            ready["placement"]["lora"] = adapters;
+            lasting_description(&settings, &ready).unwrap()
+        };
+        assert_eq!(adapted(json!([])), base);
+        let one = adapted(json!([{"file": "a.gguf", "sha256": "1afe", "strength": 1.0, "rank": 1, "weights": 105}]));
+        assert!(one.contains(" lora 1afe@1.0"), "{one}");
+        assert_ne!(one, base);
+        assert_ne!(one, adapted(json!([{"file": "a.gguf", "sha256": "1afe", "strength": 1.1, "rank": 1, "weights": 105}])), "another strength");
+        assert_ne!(one, adapted(json!([{"file": "a.gguf", "sha256": "2bcd", "strength": 1.0, "rank": 1, "weights": 105}])), "another file");
     }
 }

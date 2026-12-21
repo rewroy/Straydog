@@ -150,6 +150,68 @@ __global__ void __launch_bounds__(256) muse_prefill_q8_quantize_kernel(
     }
 }
 
+// Fused SwiGLU + 128-token tile-major Q8_1 quantization directly from (ffn_gate, ffn_up) into scratch:
+// eliminates both the 81.8 MB FP32 write and 81.8 MB FP32 read of ffn_hidden per layer during prefill.
+template<bool NEEDS_SUM>
+__global__ void __launch_bounds__(256) muse_prefill_swiglu_q8_quantize_kernel(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    size_t cols,
+    size_t steps,
+    uint32_t* __restrict__ xq,
+    float* __restrict__ xd,
+    float* __restrict__ xs) {
+    SD_KERNEL_ACQUIRE;
+    const size_t groups = cols / 32;
+    const size_t m_tiles = (steps + 127) / 128;
+    const size_t total = m_tiles * groups * 128;
+    const size_t at = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (at >= total) return;
+
+    const size_t tm = at & 127u;
+    const size_t mg = at >> 7;
+    const size_t mt = mg / groups;
+    const size_t g = mg % groups;
+    const size_t m = mt * 128 + tm;
+
+    uint32_t* dst_q = xq + at * 8;
+    if (m < steps) {
+        const size_t off = m * cols + g * 32;
+        const float* gp = gate + off;
+        const float* up_p = up + off;
+        float4 v[8];
+        float top = 0.0f;
+        float sum = 0.0f;
+        auto silu = [](float x) -> float { return x / (1.0f + expf(-x)); };
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float4 gv = *reinterpret_cast<const float4*>(gp + 4 * i);
+            const float4 uv = *reinterpret_cast<const float4*>(up_p + 4 * i);
+            v[i] = make_float4(silu(gv.x) * uv.x, silu(gv.y) * uv.y, silu(gv.z) * uv.z, silu(gv.w) * uv.w);
+            top = fmaxf(top, fmaxf(fmaxf(fabsf(v[i].x), fabsf(v[i].y)), fmaxf(fabsf(v[i].z), fabsf(v[i].w))));
+            if constexpr (NEEDS_SUM) sum += (v[i].x + v[i].y) + (v[i].z + v[i].w);
+        }
+        const float inv = top > 0.0f ? (127.0f / top) : 0.0f;
+        uint32_t w[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const auto qbyte = [&](float x) -> uint32_t { return uint32_t(int(rintf(x * inv)) & 255); };
+            w[i] = qbyte(v[i].x) | (qbyte(v[i].y) << 8) | (qbyte(v[i].z) << 16) | (qbyte(v[i].w) << 24);
+        }
+        uint4* dst4 = reinterpret_cast<uint4*>(dst_q);
+        dst4[0] = make_uint4(w[0], w[1], w[2], w[3]);
+        dst4[1] = make_uint4(w[4], w[5], w[6], w[7]);
+        xd[at] = top / 127.0f;
+        if constexpr (NEEDS_SUM) xs[at] = sum;
+    } else {
+        uint4* dst4 = reinterpret_cast<uint4*>(dst_q);
+        dst4[0] = make_uint4(0u, 0u, 0u, 0u);
+        dst4[1] = make_uint4(0u, 0u, 0u, 0u);
+        xd[at] = 0.0f;
+        if constexpr (NEEDS_SUM) xs[at] = 0.0f;
+    }
+}
+
 // 128x64 tiled W4A8 INT8 WMMA GEMM for Q8_0 (8), Q4_K (12), Q5_K (13), IQ4_XS (23):
 // 256 threads = 8 warps (4 M-warps x 2 N-warps), coalesced wave-per-row super-block weight loads
 // into LDS (`smem_w`), M-inner/N-outer grid for L2 weight reuse, and zero VGPR/scratch spills.
@@ -372,41 +434,55 @@ __global__ void __launch_bounds__(256) muse_prefill_q8_wmma_kernel(
                     }
                 }
 #else
+                // Load both N-tiles' weight fragments & scales once per group, then loop M-tiles outer
+                // so activation fragments (b0, b1) and scales (ad, as) are read ONCE and reused across ni=0..1.
+                uint32_t wa0[2], wa1[2], wa2[2], wa3[2];
+                float wd0[2], wd1[2], wm0[2], wm1[2];
                 #pragma unroll
                 for (unsigned ni = 0; ni < 2u; ++ni) {
                     const unsigned n0 = wn * 32u + ni * 16u;
-                    const uint32_t a0 = smem_b[g2][n0 + g_idx][t4];
-                    const uint32_t a1 = smem_b[g2][n0 + g_idx + 8u][t4];
-                    const uint32_t a2 = smem_b[g2][n0 + g_idx][4u + t4];
-                    const uint32_t a3 = smem_b[g2][n0 + g_idx + 8u][4u + t4];
-                    const float wd0 = smem_wd[g2][n0 + g_idx];
-                    const float wd1 = smem_wd[g2][n0 + g_idx + 8u];
-                    const float wm0 = NEEDS_SUM ? smem_wm[g2][n0 + g_idx] : 0.0f;
-                    const float wm1 = NEEDS_SUM ? smem_wm[g2][n0 + g_idx + 8u] : 0.0f;
-                    #pragma unroll
-                    for (unsigned mi = 0; mi < 4u; ++mi) {
-                        const unsigned m0 = wm * 32u + mi * 8u;
-                        const uint32_t b0 = smem_a[g2][m0 + g_idx][t4];
-                        const uint32_t b1 = smem_a[g2][m0 + g_idx][4u + t4];
-                        int s[4] = {0, 0, 0, 0};
-                        muse_pq8_mma32(s, a0, a1, a2, a3, b0, b1);
-                        const unsigned m_lo = m0 + 2u * t4;
-                        const unsigned m_hi = m_lo + 1u;
-                        const float ad_lo = smem_ad[g2][m_lo];
-                        const float ad_hi = smem_ad[g2][m_hi];
-                        if constexpr (NEEDS_SUM) {
-                            const float as_lo = smem_as[g2][m_lo];
-                            const float as_hi = smem_as[g2][m_hi];
-                            acc[ni][mi][0] = fmaf(-wm0, as_lo, fmaf(wd0 * ad_lo, float(s[0]), acc[ni][mi][0]));
-                            acc[ni][mi][1] = fmaf(-wm0, as_hi, fmaf(wd0 * ad_hi, float(s[1]), acc[ni][mi][1]));
-                            acc[ni][mi][2] = fmaf(-wm1, as_lo, fmaf(wd1 * ad_lo, float(s[2]), acc[ni][mi][2]));
-                            acc[ni][mi][3] = fmaf(-wm1, as_hi, fmaf(wd1 * ad_hi, float(s[3]), acc[ni][mi][3]));
-                        } else {
-                            acc[ni][mi][0] = fmaf(wd0 * ad_lo, float(s[0]), acc[ni][mi][0]);
-                            acc[ni][mi][1] = fmaf(wd0 * ad_hi, float(s[1]), acc[ni][mi][1]);
-                            acc[ni][mi][2] = fmaf(wd1 * ad_lo, float(s[2]), acc[ni][mi][2]);
-                            acc[ni][mi][3] = fmaf(wd1 * ad_hi, float(s[3]), acc[ni][mi][3]);
-                        }
+                    wa0[ni] = smem_b[g2][n0 + g_idx][t4];
+                    wa1[ni] = smem_b[g2][n0 + g_idx + 8u][t4];
+                    wa2[ni] = smem_b[g2][n0 + g_idx][4u + t4];
+                    wa3[ni] = smem_b[g2][n0 + g_idx + 8u][4u + t4];
+                    wd0[ni] = smem_wd[g2][n0 + g_idx];
+                    wd1[ni] = smem_wd[g2][n0 + g_idx + 8u];
+                    wm0[ni] = NEEDS_SUM ? smem_wm[g2][n0 + g_idx] : 0.0f;
+                    wm1[ni] = NEEDS_SUM ? smem_wm[g2][n0 + g_idx + 8u] : 0.0f;
+                }
+                #pragma unroll
+                for (unsigned mi = 0; mi < 4u; ++mi) {
+                    const unsigned m0 = wm * 32u + mi * 8u;
+                    const uint32_t b0 = smem_a[g2][m0 + g_idx][t4];
+                    const uint32_t b1 = smem_a[g2][m0 + g_idx][4u + t4];
+                    int s0[4] = {0, 0, 0, 0};
+                    int s1[4] = {0, 0, 0, 0};
+                    muse_pq8_mma32(s0, wa0[0], wa1[0], wa2[0], wa3[0], b0, b1);
+                    muse_pq8_mma32(s1, wa0[1], wa1[1], wa2[1], wa3[1], b0, b1);
+                    const unsigned m_lo = m0 + 2u * t4;
+                    const unsigned m_hi = m_lo + 1u;
+                    const float ad_lo = smem_ad[g2][m_lo];
+                    const float ad_hi = smem_ad[g2][m_hi];
+                    if constexpr (NEEDS_SUM) {
+                        const float as_lo = smem_as[g2][m_lo];
+                        const float as_hi = smem_as[g2][m_hi];
+                        acc[0][mi][0] = fmaf(-wm0[0], as_lo, fmaf(wd0[0] * ad_lo, float(s0[0]), acc[0][mi][0]));
+                        acc[0][mi][1] = fmaf(-wm0[0], as_hi, fmaf(wd0[0] * ad_hi, float(s0[1]), acc[0][mi][1]));
+                        acc[0][mi][2] = fmaf(-wm1[0], as_lo, fmaf(wd1[0] * ad_lo, float(s0[2]), acc[0][mi][2]));
+                        acc[0][mi][3] = fmaf(-wm1[0], as_hi, fmaf(wd1[0] * ad_hi, float(s0[3]), acc[0][mi][3]));
+                        acc[1][mi][0] = fmaf(-wm0[1], as_lo, fmaf(wd0[1] * ad_lo, float(s1[0]), acc[1][mi][0]));
+                        acc[1][mi][1] = fmaf(-wm0[1], as_hi, fmaf(wd0[1] * ad_hi, float(s1[1]), acc[1][mi][1]));
+                        acc[1][mi][2] = fmaf(-wm1[1], as_lo, fmaf(wd1[1] * ad_lo, float(s1[2]), acc[1][mi][2]));
+                        acc[1][mi][3] = fmaf(-wm1[1], as_hi, fmaf(wd1[1] * ad_hi, float(s1[3]), acc[1][mi][3]));
+                    } else {
+                        acc[0][mi][0] = fmaf(wd0[0] * ad_lo, float(s0[0]), acc[0][mi][0]);
+                        acc[0][mi][1] = fmaf(wd0[0] * ad_hi, float(s0[1]), acc[0][mi][1]);
+                        acc[0][mi][2] = fmaf(wd1[0] * ad_lo, float(s0[2]), acc[0][mi][2]);
+                        acc[0][mi][3] = fmaf(wd1[0] * ad_hi, float(s0[3]), acc[0][mi][3]);
+                        acc[1][mi][0] = fmaf(wd0[1] * ad_lo, float(s1[0]), acc[1][mi][0]);
+                        acc[1][mi][1] = fmaf(wd0[1] * ad_hi, float(s1[1]), acc[1][mi][1]);
+                        acc[1][mi][2] = fmaf(wd1[1] * ad_lo, float(s1[2]), acc[1][mi][2]);
+                        acc[1][mi][3] = fmaf(wd1[1] * ad_hi, float(s1[3]), acc[1][mi][3]);
                     }
                 }
 #endif
@@ -759,6 +835,86 @@ inline bool muse_prefill_q8_wmma_try(
         }
         check(hipGetLastError());
     }
+    return true;
+#endif
+}
+
+// Launch fused SwiGLU + Q8_1 quantization + direct W4A8/W6A8 INT8 WMMA prefill for ffn_down (`steps > 16`).
+// Returns true if handled, false if caller should fall back to separate swiglu + linear.
+inline bool muse_prefill_swiglu_q8_wmma_try(
+    Device& d, const float* gate, const float* up, const void* weights, int kind,
+    uint64_t rows, uint64_t cols, uint64_t steps, float* output, uint64_t output_stride,
+    float* scratch, uint64_t scratch_bytes) {
+#if defined(__HIPCC__)
+    (void)d; (void)gate; (void)up; (void)weights; (void)kind; (void)rows; (void)cols;
+    (void)steps; (void)output; (void)output_stride; (void)scratch; (void)scratch_bytes;
+    return false;
+#else
+    if (steps <= 16 || !rows || !cols || (cols % 256) != 0 || !scratch || !d.mma_f16 ||
+        !muse_prefill_q8_supported_kind(kind) ||
+        (reinterpret_cast<uintptr_t>(gate) % 16) != 0 ||
+        (reinterpret_cast<uintptr_t>(up) % 16) != 0 ||
+        (reinterpret_cast<uintptr_t>(scratch) % 16) != 0 ||
+        (reinterpret_cast<uintptr_t>(weights) % muse_prefill_q8_weight_align(kind)) != 0) {
+        return false;
+    }
+    const bool needs_sum = (kind == 12 || kind == 13);
+    const size_t m_tiles = (size_t(steps) + 127) / 128;
+    const size_t groups = size_t(cols) / 32;
+    const size_t q_words = m_tiles * groups * 128 * 8;
+    const size_t s_words = m_tiles * groups * 128;
+    const size_t total_words = q_words + s_words * (needs_sum ? 2 : 1);
+    const size_t need_bytes = total_words * 4;
+    if (need_bytes > size_t(scratch_bytes)) return false;
+
+    const size_t rb = matrix_row_bytes(kind, cols);
+    const uint64_t out_s = output_stride ? output_stride : rows;
+    op_span(d, gate, checked_floats({steps, cols}), "muse_swiglu_q8_linear gate");
+    op_span(d, up, checked_floats({steps, cols}), "muse_swiglu_q8_linear up");
+    op_span(d, weights, checked_product({rows, uint64_t(rb)}), "muse_swiglu_q8_linear weights");
+    op_span(d, output, checked_sum({checked_floats({steps - 1, out_s}), checked_floats({rows})}), "muse_swiglu_q8_linear output");
+    op_span(d, scratch, need_bytes, "muse_swiglu_q8_linear scratch");
+
+    uint32_t* xq = reinterpret_cast<uint32_t*>(scratch);
+    float* xd = reinterpret_cast<float*>(xq + q_words);
+    float* xs = needs_sum ? (xd + s_words) : nullptr;
+    const unsigned qblocks = unsigned((s_words + 255) / 256);
+    if (needs_sum) {
+        muse_prefill_swiglu_q8_quantize_kernel<true><<<qblocks, 256, 0, d.stream>>>(
+            gate, up, size_t(cols), size_t(steps), xq, xd, xs);
+    } else {
+        muse_prefill_swiglu_q8_quantize_kernel<false><<<qblocks, 256, 0, d.stream>>>(
+            gate, up, size_t(cols), size_t(steps), xq, xd, nullptr);
+    }
+    check(hipGetLastError());
+
+    const dim3 grid(unsigned(m_tiles), unsigned((rows + 63) / 64));
+    const uint8_t* wptr = static_cast<const uint8_t*>(weights);
+    switch (kind) {
+        case 12:
+            muse_prefill_q8_wmma_kernel<12><<<grid, 256, 0, d.stream>>>(
+                wptr, rb, size_t(rows), size_t(cols), size_t(steps), xq, xd, xs, output, size_t(out_s));
+            break;
+        case 13:
+            muse_prefill_q8_wmma_kernel<13><<<grid, 256, 0, d.stream>>>(
+                wptr, rb, size_t(rows), size_t(cols), size_t(steps), xq, xd, xs, output, size_t(out_s));
+            break;
+        case 8:
+            muse_prefill_q8_wmma_kernel<8><<<grid, 256, 0, d.stream>>>(
+                wptr, rb, size_t(rows), size_t(cols), size_t(steps), xq, xd, nullptr, output, size_t(out_s));
+            break;
+        case 23:
+            muse_prefill_q8_wmma_kernel<23><<<grid, 256, 0, d.stream>>>(
+                wptr, rb, size_t(rows), size_t(cols), size_t(steps), xq, xd, nullptr, output, size_t(out_s));
+            break;
+        case 14:
+            muse_prefill_q6k_wmma_kernel<<<grid, 256, 0, d.stream>>>(
+                wptr, rb, size_t(rows), size_t(cols), size_t(steps), xq, xd, output, size_t(out_s));
+            break;
+        default:
+            return false;
+    }
+    check(hipGetLastError());
     return true;
 #endif
 }

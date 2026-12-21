@@ -813,6 +813,11 @@ fn nemo_experts_2role_and_grouped_mxfp4_match_cpu() {
     )
     .unwrap();
     let got_c = read_f32(&mut gpu, &d_out_c, rows * hidden);
-    assert!(max_rel_diff(&got_c, &got_a) < 1e-4, "grouped vs decode rel_err={}", max_rel_diff(&got_c, &got_a));
     assert!(l2_rel(&got_c, &cpu_out) < 1.5e-2, "grouped l2_err={}", l2_rel(&got_c, &cpu_out));
+    // On RDNA4, grouped prefill uses FP16 WMMA (more accurate than Q8_1 DP4A decode); on CUDA both use Q8_1.
+    if cfg!(feature = "hip") {
+        assert!(l2_rel(&got_c, &cpu_out) < 3e-3, "grouped wmma l2_err={}", l2_rel(&got_c, &cpu_out));
+    } else {
+        assert!(max_rel_diff(&got_c, &got_a) < 1e-4, "grouped vs decode rel_err={}", max_rel_diff(&got_c, &got_a));
+    }
 }
