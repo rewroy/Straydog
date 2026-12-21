@@ -986,6 +986,8 @@ struct Device {
     struct Q4kSoaMeta { size_t rows = 0; size_t cols = 0; };
     std::unordered_map<const uint8_t*, Q4kSoaMeta> q4k_soa;
     std::unordered_map<const uint8_t*, Q4kSoaMeta> q8_soa;
+    std::unordered_map<const uint8_t*, Q4kSoaMeta> f16_soa;
+    std::unordered_set<const uint8_t*> f16_promoted;
     std::unordered_set<const uint8_t*> q8_no_repack;
     uint32_t* q4k_tile_done = nullptr;
     size_t q4k_tile_done_count = 0;

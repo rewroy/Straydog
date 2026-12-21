@@ -130,7 +130,7 @@ pub struct Options {
     /// Muse-Glimmer: a LoRA adapter as --lora, at a strength of its own (repeat for more than one)
     #[arg(long = "lora-scaled", value_names = ["FILE", "SCALE"], num_args = 2, allow_hyphen_values = true, action = clap::ArgAction::Append)]
     pub lora_scaled: Option<Vec<String>>,
-    /// Speculative drafts per pass, 0 turns speculation off (DeepSeek-V4.1's and Inkling-2-Mini's DSpark drafter too) [default: 7 with DFlash2, 5 with Muse-Glimmer DFlash2, 3 with MTP]
+    /// Speculative drafts per pass, 0 turns speculation off (DeepSeek-V4.1's and Inkling-2-Mini's DSpark drafter too) [default: 7 with DFlash2, 11 with Muse-Glimmer DFlash2, 3 with MTP]
     #[arg(long, env = "STRAYDOG_DRAFT_MAX", value_name = "N", value_parser = clap::value_parser!(u8).range(0..=15))]
     pub draft_max: Option<u8>,
     /// Context in tokens, at most the model's own: Qwen3.8-Flash-Next's and Qwen4-35B-A3B's 262144, DeepSeek-V4.1-Flash's and Inkling-2-Mini's 1048576 [default: 262144]

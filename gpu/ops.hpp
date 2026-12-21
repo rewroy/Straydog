@@ -213,6 +213,8 @@ void written(Device& d, const void* pointer) {
     if (size_t(at - next->first) < next->second) {
         d.q4k_soa.erase(next->first);
         d.q8_soa.erase(next->first);
+        d.f16_soa.erase(next->first);
+        d.f16_promoted.erase(next->first);
         d.uploaded.erase(next);
         d.expanded_weights.clear();
     }

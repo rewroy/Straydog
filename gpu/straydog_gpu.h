@@ -1257,12 +1257,23 @@ int sd_op_muse_gqa_attention(void* handle, const float* q, const void* k_cache, 
                              const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
                              uint64_t head_dim, float scale, int kv_q8, float* scratch, uint64_t scratch_bytes,
                              float* out);
+int sd_op_muse_gqa_attention_lora(void* handle, const float* q, const void* k_cache, const void* v_cache,
+                                  uint64_t cache_rows, const int32_t* positions, uint64_t window,
+                                  const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
+                                  uint64_t head_dim, float scale, int kv_q8, float* scratch, uint64_t scratch_bytes,
+                                  float* out, const float* lora_a, uint64_t lora_rank, float* lora_t_out);
 int sd_op_muse_gqa_attention_tree(void* handle, const float* q, const void* k_cache, const void* v_cache,
                                   uint64_t cache_rows, const int32_t* positions, const int32_t* rope_positions,
                                   const uint8_t* tree_ancestors, uint64_t window,
                                   const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
                                   uint64_t head_dim, float scale, int kv_q8, float* scratch, uint64_t scratch_bytes,
                                   float* out);
+int sd_op_muse_gqa_attention_tree_lora(void* handle, const float* q, const void* k_cache, const void* v_cache,
+                                       uint64_t cache_rows, const int32_t* positions, const int32_t* rope_positions,
+                                       const uint8_t* tree_ancestors, uint64_t window,
+                                       const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
+                                       uint64_t head_dim, float scale, int kv_q8, float* scratch, uint64_t scratch_bytes,
+                                       float* out, const float* lora_a, uint64_t lora_rank, float* lora_t_out);
 int sd_op_muse_gqa_attention_prefill(void* handle, const float* q, const void* k_cache, const void* v_cache,
                                      uint64_t cache_rows, const int32_t* positions, uint64_t pos0, uint64_t window,
                                      const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
@@ -1362,6 +1373,12 @@ int sd_op_muse_fused_gate_up_swiglu(void* handle,
                                     uint64_t rows, uint64_t cols,
                                     const float* input, float* hidden_out,
                                     const float* lora_a, uint64_t lora_rank, float* lora_t_out);
+int sd_op_muse_fused_gate_up_swiglu_steps(void* handle,
+                                          const void* gate_weights, int gate_kind,
+                                          const void* up_weights, int up_kind,
+                                          uint64_t rows, uint64_t cols, uint64_t steps,
+                                          const float* input, float* hidden_out,
+                                          const float* lora_a, uint64_t lora_rank, float* lora_t_out);
 int sd_op_muse_sum_half_start(void* const* handles, const float* const* parts,
                               void* const* half_self, void* const* half_inbox,
                               uint64_t devices, uint64_t count);

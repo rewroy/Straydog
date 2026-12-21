@@ -2418,44 +2418,95 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 let lw = &shard.layers[l];
                 let kv = &shard.kv[l];
                 let pos_ptr = if use_step { shard.work.step_meta.at(STEP_POS_WORDS) } else { shard.work.positions.base() };
+                let fuse_attn_lora = hip_wmma && n <= MAX_VERIFY_ROWS && lw.lora_attn_output.is_some();
                 if is_tree {
-                    shard.gpu.muse_gqa_attention_tree(
-                        shard.work.q.base(),
-                        kv.k.base(),
-                        kv.v.base(),
-                        kv.rows as u64,
-                        pos_ptr,
-                        shard.work.step_meta.at(STEP_ROPE_WORDS),
-                        shard.work.step_meta.at(STEP_ANC_WORDS),
-                        window,
-                        Some(shard.work.attn_gate.base()),
-                        n as u64,
-                        shard.q_share as u64,
-                        shard.kv_share as u64,
-                        head_dim,
-                        attn_scale,
-                        kv.kv_q8,
-                        Some(&shard.work.attn_scratch),
-                        shard.work.attn_out.base(),
-                    )?;
+                    if let (true, Some(site)) = (fuse_attn_lora, &lw.lora_attn_output) {
+                        let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                        shard.gpu.muse_gqa_attention_tree_lora(
+                            shard.work.q.base(),
+                            kv.k.base(),
+                            kv.v.base(),
+                            kv.rows as u64,
+                            pos_ptr,
+                            shard.work.step_meta.at(STEP_ROPE_WORDS),
+                            shard.work.step_meta.at(STEP_ANC_WORDS),
+                            window,
+                            Some(shard.work.attn_gate.base()),
+                            n as u64,
+                            shard.q_share as u64,
+                            shard.kv_share as u64,
+                            head_dim,
+                            attn_scale,
+                            kv.kv_q8,
+                            Some(&shard.work.attn_scratch),
+                            shard.work.attn_out.base(),
+                            site.a.base() as P,
+                            site.rank,
+                            lora_t.base(),
+                        )?;
+                    } else {
+                        shard.gpu.muse_gqa_attention_tree(
+                            shard.work.q.base(),
+                            kv.k.base(),
+                            kv.v.base(),
+                            kv.rows as u64,
+                            pos_ptr,
+                            shard.work.step_meta.at(STEP_ROPE_WORDS),
+                            shard.work.step_meta.at(STEP_ANC_WORDS),
+                            window,
+                            Some(shard.work.attn_gate.base()),
+                            n as u64,
+                            shard.q_share as u64,
+                            shard.kv_share as u64,
+                            head_dim,
+                            attn_scale,
+                            kv.kv_q8,
+                            Some(&shard.work.attn_scratch),
+                            shard.work.attn_out.base(),
+                        )?;
+                    }
                 } else if n <= MAX_VERIFY_ROWS {
-                    shard.gpu.muse_gqa_attention(
-                        shard.work.q.base(),
-                        kv.k.base(),
-                        kv.v.base(),
-                        kv.rows as u64,
-                        pos_ptr,
-                        window,
-                        Some(shard.work.attn_gate.base()),
-                        n as u64,
-                        shard.q_share as u64,
-                        shard.kv_share as u64,
-                        head_dim,
-                        attn_scale,
-                        kv.kv_q8,
-                        Some(&shard.work.attn_scratch),
-                        shard.work.attn_out.base(),
-                    )?;
+                    if let (true, Some(site)) = (fuse_attn_lora, &lw.lora_attn_output) {
+                        let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
+                        shard.gpu.muse_gqa_attention_lora(
+                            shard.work.q.base(),
+                            kv.k.base(),
+                            kv.v.base(),
+                            kv.rows as u64,
+                            pos_ptr,
+                            window,
+                            Some(shard.work.attn_gate.base()),
+                            n as u64,
+                            shard.q_share as u64,
+                            shard.kv_share as u64,
+                            head_dim,
+                            attn_scale,
+                            kv.kv_q8,
+                            Some(&shard.work.attn_scratch),
+                            shard.work.attn_out.base(),
+                            site.a.base() as P,
+                            site.rank,
+                            lora_t.base(),
+                        )?;
+                    } else {
+                        shard.gpu.muse_gqa_attention(
+                            shard.work.q.base(),
+                            kv.k.base(),
+                            kv.v.base(),
+                            kv.rows as u64,
+                            pos_ptr,
+                            window,
+                            Some(shard.work.attn_gate.base()),
+                            n as u64,
+                            shard.q_share as u64,
+                            shard.kv_share as u64,
+                            head_dim,
+                            attn_scale,
+                            kv.kv_q8,
+                            Some(&shard.work.attn_scratch),
+                            shard.work.attn_out.base(),
+                        )?;
+                    }
                 } else {
                     shard.gpu.muse_gqa_attention_prefill(
                         shard.work.q.base(),
@@ -2482,15 +2533,17 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     if let Some(site) = &lw.lora_attn_output {
                         let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
                         if hip_wmma {
-                            shard.gpu.muse_lora_proj_a(
-                                shard.work.attn_out.base() as P,
-                                false,
-                                n as u64,
-                                site.cols,
-                                site.a.base() as P,
-                                site.rank,
-                                lora_t.base(),
-                            )?;
+                            if !fuse_attn_lora {
+                                shard.gpu.muse_lora_proj_a(
+                                    shard.work.attn_out.base() as P,
+                                    false,
+                                    n as u64,
+                                    site.cols,
+                                    site.a.base() as P,
+                                    site.rank,
+                                    lora_t.base(),
+                                )?;
+                            }
                             shard.gpu.muse_wmma_linear_send_lora(
                                 0,
                                 &lw.attn_output.buffer,
@@ -2563,15 +2616,17 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
                         if let (true, Some(site)) = (hip_wmma, &lw.lora_attn_output) {
                             let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
-                            shard.gpu.muse_lora_proj_a(
-                                shard.work.attn_out.base() as P,
-                                false,
-                                n as u64,
-                                site.cols,
-                                site.a.base() as P,
-                                site.rank,
-                                lora_t.base(),
-                            )?;
+                            if !fuse_attn_lora {
+                                shard.gpu.muse_lora_proj_a(
+                                    shard.work.attn_out.base() as P,
+                                    false,
+                                    n as u64,
+                                    site.cols,
+                                    site.a.base() as P,
+                                    site.rank,
+                                    lora_t.base(),
+                                )?;
+                            }
                             shard.gpu.muse_wmma_linear_lora(
                                 &lw.attn_output.buffer,
                                 lw.attn_output.kind,
@@ -2631,8 +2686,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 match &shard.layers[l].ffn {
                     LayerFfn::Resident { gate, up, down } => {
                         let lora_ffn = shard.layers[l].lora_ffn_down.as_ref();
-                        let fused_gate_up_done = if n == 1 && hip_wmma && self.dflash.is_none()
-                            && matches!(gate.kind, 8 | 12) && gate.kind == up.kind {
+                        let fused_gate_up_done = if ((n == 1 && self.dflash.is_none()) || (n >= 2 && n <= MAX_VERIFY_ROWS))
+                            && hip_wmma
+                            && matches!(gate.kind, 8 | 12)
+                            && gate.kind == up.kind
+                        {
                             let lora_arg = match lora_ffn {
                                 Some(site) => {
                                     let lora_t = shard.lora_t.as_ref().ok_or("missing LoRA projection buffer")?;
@@ -2640,13 +2698,14 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                 }
                                 None => None,
                             };
-                            shard.gpu.muse_fused_gate_up_swiglu(
+                            shard.gpu.muse_fused_gate_up_swiglu_steps(
                                 &gate.buffer,
                                 gate.kind,
                                 &up.buffer,
                                 up.kind,
                                 gate.rows,
                                 gate.cols,
+                                n as u64,
                                 shard.work.normed.base() as P,
                                 shard.work.ffn_hidden.base(),
                                 lora_arg,
@@ -2665,7 +2724,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                         down.rows,
                                         down.cols,
                                         shard.work.ffn_hidden.base(),
-                                        1,
+                                        n as u64,
                                         shard.work.sub_part.base(),
                                         site.b.base() as P,
                                         lora_t.base() as P,
@@ -2679,7 +2738,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                         down.rows,
                                         down.cols,
                                         shard.work.ffn_hidden.base(),
-                                        1,
+                                        n as u64,
                                         dst,
                                         site.b.base() as P,
                                         lora_t.base() as P,
@@ -2695,10 +2754,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                     down.rows,
                                     down.cols,
                                     shard.work.ffn_hidden.base(),
-                                    1,
+                                    n as u64,
                                     shard.work.sub_part.base(),
                                 )?;
-                            } else if multi && linked && self.hp.width <= 8192 {
+                            } else if n == 1 && multi && linked && self.hp.width <= 8192 {
                                 shard.gpu.linear_link_sum_set(
                                     &down.buffer,
                                     down.kind,
@@ -2710,7 +2769,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                 )?;
                             } else {
                                 let item = [as_linear(down, shard.work.ffn_hidden.base(), dst)];
-                                shard.gpu.muse_wmma_linears(&item, 1, down.cols, w, &shard.work.scratch)?;
+                                shard.gpu.muse_wmma_linears(&item, n as u64, down.cols, w, &shard.work.scratch)?;
                             }
                             continue;
                         }
@@ -3131,11 +3190,19 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 sum_shards(&mut self.shards, linked, link_cap, n, self.hp.width, half, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
             }
 
-            // 1c. Fused Post-FFN RMSNorm (`1e-8`) + residual add (+ next layer's Pre-attn RMSNorm!).
+            // 1c. Fused Post-FFN RMSNorm (`1e-8`) + residual add (+ next layer's Pre-attn RMSNorm,
+            //     or final output_norm directly into head_in when decoding/verifying all rows).
             let has_next = l + 1 < self.hp.layers;
+            let fuse_head_norm = !has_next && do_head && n <= MAX_VERIFY_ROWS && (all_logits || n == 1);
             for shard in &mut self.shards {
                 let post_w = &shard.layers[l].post_ffw_norm;
-                let pre = has_next.then(|| (&shard.layers[l + 1].attn_norm, self.hp.rms_eps, shard.work.normed.base()));
+                let pre = if has_next {
+                    Some((&shard.layers[l + 1].attn_norm, self.hp.rms_eps, shard.work.normed.base()))
+                } else if fuse_head_norm {
+                    Some((&shard.output_norm, self.hp.rms_eps, shard.work.head_in.base()))
+                } else {
+                    None
+                };
                 if use_part {
                     shard.gpu.muse_post_add_pre_norm_part(
                         0,
@@ -3163,26 +3230,29 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
         // 2. Final output_norm (`1e-5`) -> lm_head.
         if do_head {
-            self.run_head(n, all_logits)
+            let head_norm_fused = end_layer == self.hp.layers && n <= MAX_VERIFY_ROWS && (all_logits || n == 1);
+            self.run_head(n, all_logits, head_norm_fused)
         } else {
             Ok(())
         }
     }
 
-    fn run_head(&mut self, n: usize, all_logits: bool) -> Result<()> {
+    fn run_head(&mut self, n: usize, all_logits: bool, head_norm_fused: bool) -> Result<()> {
         let w = self.hp.width as u64;
         let half = self.settings.half_gemm;
         let (out_first, out_rows) = if all_logits { (0usize, n) } else { (n - 1, 1usize) };
         for shard in &mut self.shards {
-            let x_slice = shard.work.x.at(out_first * self.hp.width);
-            shard.gpu.rms_norm(
-                x_slice,
-                &shard.output_norm,
-                out_rows as u64,
-                w,
-                self.hp.rms_eps,
-                shard.work.head_in.base(),
-            )?;
+            if !head_norm_fused {
+                let x_slice = shard.work.x.at(out_first * self.hp.width);
+                shard.gpu.rms_norm(
+                    x_slice,
+                    &shard.output_norm,
+                    out_rows as u64,
+                    w,
+                    self.hp.rms_eps,
+                    shard.work.head_in.base(),
+                )?;
+            }
             if half && out_rows <= MAX_VERIFY_ROWS && hip_target_wmma_enabled() {
                 let lm_item = [as_linear(&shard.output, shard.work.head_in.base(), shard.work.logits.base())];
                 shard.gpu.muse_wmma_linears(&lm_item, out_rows as u64, w, shard.output.rows, &shard.work.scratch)?;

@@ -3276,3 +3276,221 @@ fn q8_0_soa_gemv_and_muse_fusion_match_reference() {
         assert!(diff_dl <= (rms_dl * 8e-3).max(5e-3), "q8_0 fused down+lora mismatch: diff={diff_dl} rms={rms_dl}");
     }
 }
+
+#[test]
+fn muse_multirow_fused_gate_up_swiglu_and_gqa_lora_match_reference() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.muse_fast_vec1(false).unwrap(); // sets muse_q8_soa = true, keeps WMMA parity
+    let scratch = gpu.buffer(32 << 20).unwrap();
+
+    // Helper: pack Q4_K / Q8_0 matrices for multi-row fused Gate+Up+SwiGLU tests.
+    let make_q4k = |seed: u64, rows: usize, cols: usize| -> Vec<u8> {
+        let units = cols / 256;
+        let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let mut out = vec![0u8; rows * units * 144];
+        for r in 0..rows {
+            for u in 0..units {
+                let off = (r * units + u) * 144;
+                // d = 0.015625 (0x2400), dmin = 0.0078125 (0x2000)
+                out[off] = 0x00;
+                out[off + 1] = 0x24;
+                out[off + 2] = 0x00;
+                out[off + 3] = 0x20;
+                for b in 4..144 {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    out[off + b] = (s >> 56) as u8;
+                }
+            }
+        }
+        out
+    };
+    let make_q8 = |seed: u64, rows: usize, cols: usize| -> Vec<u8> {
+        let blocks = cols / 32;
+        let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let mut out = vec![0u8; rows * blocks * 34];
+        for r in 0..rows {
+            for b in 0..blocks {
+                let off = (r * blocks + b) * 34;
+                out[off] = 0x00;
+                out[off + 1] = 0x24;
+                for i in 2..34 {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    out[off + i] = ((s >> 56) as i8).clamp(-60, 60) as u8;
+                }
+            }
+        }
+        out
+    };
+
+    // 1. Multi-row (steps = 2, 6, 8, 12) fused Gate+Up+SwiGLU (+ LoRA rank=1 and rank=4)
+    //    must match unfused muse_wmma_linears + swiglu 0-ULP bitwise on hidden_out.
+    for &(kind, ffn_rows, cols) in &[(12u32, 256usize, 512usize), (12, 1280, 512), (8, 1280, 512)] {
+        let g_bytes = if kind == 12 { make_q4k(701 + ffn_rows as u64, ffn_rows, cols) } else { make_q8(702, ffn_rows, cols) };
+        let u_bytes = if kind == 12 { make_q4k(703 + ffn_rows as u64, ffn_rows, cols) } else { make_q8(704, ffn_rows, cols) };
+        let d_gate = gpu.upload_bytes(&g_bytes).unwrap();
+        let d_up = gpu.upload_bytes(&u_bytes).unwrap();
+
+        for &(steps, rank) in &[(2usize, 0usize), (6, 1), (8, 4), (12, 1)] {
+            let x = det_vec(710 + steps as u64, steps * cols, 0.4);
+            let d_x = upload_f32(&mut gpu, &x);
+            let d_ref_g = gpu.buffer((steps * ffn_rows * 4) as u64).unwrap();
+            let d_ref_u = gpu.buffer((steps * ffn_rows * 4) as u64).unwrap();
+            let d_ref_h = gpu.buffer((steps * ffn_rows * 4) as u64).unwrap();
+            let items = [
+                crate::ops::Linear {
+                    weights: d_gate,
+                    kind,
+                    rows: ffn_rows as u64,
+                    cols: cols as u64,
+                    first_row: 0,
+                    input: d_x.base(),
+                    output: d_ref_g.base(),
+                },
+                crate::ops::Linear {
+                    weights: d_up,
+                    kind,
+                    rows: ffn_rows as u64,
+                    cols: cols as u64,
+                    first_row: 0,
+                    input: d_x.base(),
+                    output: d_ref_u.base(),
+                },
+            ];
+            gpu.muse_wmma_linears(&items, steps as u64, cols as u64, ffn_rows as u64, &scratch).unwrap();
+            gpu.swiglu(d_ref_g.base(), d_ref_u.base(), steps as u64, ffn_rows as u64, 0.0, None, d_ref_h.base()).unwrap();
+            let ref_h = read_f32(&mut gpu, &d_ref_h, steps * ffn_rows);
+
+            let d_got_h = gpu.buffer((steps * ffn_rows * 4) as u64).unwrap();
+            let lora_a = if rank > 0 { det_vec(720 + rank as u64, rank * ffn_rows, 0.1) } else { Vec::new() };
+            let d_lora_a = if rank > 0 { Some(upload_f32(&mut gpu, &lora_a)) } else { None };
+            let d_lora_t = if rank > 0 { Some(gpu.buffer((steps * rank * 4) as u64).unwrap()) } else { None };
+            let lora_arg = match (&d_lora_a, &d_lora_t) {
+                (Some(a), Some(t)) => Some((a.base() as *const std::ffi::c_void, rank as u64, t.base())),
+                _ => None,
+            };
+            let handled = gpu
+                .muse_fused_gate_up_swiglu_steps(
+                    &d_gate, kind, &d_up, kind, ffn_rows as u64, cols as u64, steps as u64,
+                    d_x.base() as *const std::ffi::c_void, d_got_h.base(), lora_arg,
+                )
+                .unwrap();
+            if handled {
+                let got_h = read_f32(&mut gpu, &d_got_h, steps * ffn_rows);
+                let mut diff_bits = 0usize;
+                for i in 0..ref_h.len() {
+                    if got_h[i].to_bits() != ref_h[i].to_bits() {
+                        diff_bits += 1;
+                    }
+                }
+                assert_eq!(
+                    diff_bits, 0,
+                    "kind={kind} rows={ffn_rows} steps={steps} rank={rank} fused hidden 0-ULP mismatch: {diff_bits} elems"
+                );
+                if let Some(t_buf) = &d_lora_t {
+                    let got_t = read_f32(&mut gpu, t_buf, steps * rank);
+                    let mut ref_t = vec![0.0f32; steps * rank];
+                    for m in 0..steps {
+                        for k in 0..rank {
+                            ref_t[m * rank + k] = (0..ffn_rows)
+                                .map(|c| lora_a[k * ffn_rows + c] * ref_h[m * ffn_rows + c])
+                                .sum();
+                        }
+                    }
+                    let err_t = max_abs_diff(&got_t, &ref_t);
+                    let max_t = ref_t.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+                    assert!(
+                        err_t <= (max_t * 1e-5).max(1e-4),
+                        "kind={kind} rows={ffn_rows} steps={steps} rank={rank} fused lora_t mismatch: err={err_t} max={max_t}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Fused GQA attention + attn_output LoRA A (rows=1 and rows=6, both splits > 1 and tree).
+    let heads = 16usize;
+    let kv_heads = 1usize;
+    let dim = 128usize;
+    let scale = 1.0f32 / (dim as f32).sqrt();
+    let seq = 140usize;
+    let all_k = det_vec(740, seq * kv_heads * dim, 0.5);
+    let all_v = det_vec(741, seq * kv_heads * dim, 0.5);
+    let all_pos: Vec<i32> = (0..seq as i32).collect();
+    let d_k = gpu.buffer((seq * kv_heads * dim * 2) as u64).unwrap();
+    let d_v = gpu.buffer((seq * kv_heads * dim * 2) as u64).unwrap();
+    let d_ak = upload_f32(&mut gpu, &all_k);
+    let d_av = upload_f32(&mut gpu, &all_v);
+    let d_ap = upload_i32(&mut gpu, &all_pos);
+    gpu.muse_kv_append(d_ak.base(), d_av.base(), d_ap.base(), seq as u64, kv_heads as u64, dim as u64, d_k.base(), d_v.base(), seq as u64, false).unwrap();
+
+    let attn_scratch = gpu.buffer((16 * heads * 64 * (dim + 2) * 4) as u64).unwrap();
+    for &(rows, rank) in &[(1usize, 1usize), (6, 4)] {
+        let q = det_vec(750 + rows as u64, rows * heads * dim, 0.5);
+        let g = det_vec(760 + rows as u64, rows * heads * dim, 0.8);
+        let pos: Vec<i32> = (0..rows).map(|i| (seq - rows + i) as i32).collect();
+        let lora_a = det_vec(770 + rows as u64, rank * heads * dim, 0.1);
+        let d_q = upload_f32(&mut gpu, &q);
+        let d_g = upload_f32(&mut gpu, &g);
+        let d_p = upload_i32(&mut gpu, &pos);
+        let d_la = upload_f32(&mut gpu, &lora_a);
+
+        let d_out_ref = gpu.buffer((rows * heads * dim * 4) as u64).unwrap();
+        let d_t_ref = gpu.buffer((rows * rank * 4) as u64).unwrap();
+        gpu.muse_gqa_attention(
+            d_q.base(), d_k.base(), d_v.base(), seq as u64, d_p.base(), 0, Some(d_g.base()),
+            rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, false, Some(&attn_scratch), d_out_ref.base(),
+        ).unwrap();
+        gpu.muse_lora_proj_a(
+            d_out_ref.base() as *const std::ffi::c_void, false, rows as u64, (heads * dim) as u64,
+            d_la.base() as *const std::ffi::c_void, rank as u64, d_t_ref.base(),
+        ).unwrap();
+
+        let d_out_got = gpu.buffer((rows * heads * dim * 4) as u64).unwrap();
+        let d_t_got = gpu.buffer((rows * rank * 4) as u64).unwrap();
+        gpu.muse_gqa_attention_lora(
+            d_q.base(), d_k.base(), d_v.base(), seq as u64, d_p.base(), 0, Some(d_g.base()),
+            rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, false, Some(&attn_scratch), d_out_got.base(),
+            d_la.base() as *const std::ffi::c_void, rank as u64, d_t_got.base(),
+        ).unwrap();
+
+        let out_ref = read_f32(&mut gpu, &d_out_ref, rows * heads * dim);
+        let out_got = read_f32(&mut gpu, &d_out_got, rows * heads * dim);
+        let t_ref = read_f32(&mut gpu, &d_t_ref, rows * rank);
+        let t_got = read_f32(&mut gpu, &d_t_got, rows * rank);
+        assert_eq!(out_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), out_got.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        let err_t = max_abs_diff(&t_got, &t_ref);
+        assert!(err_t < 1e-4, "muse_gqa_attention_lora rows={rows} rank={rank} err={err_t}");
+    }
+
+    // 3. F16 16-row SoA (promoted BF16 -> F16) must match row-major F16 0-ULP bitwise at steps=16.
+    let f_rows = 256usize;
+    let f_cols = 512usize;
+    let bf16_f32 = det_vec(780, f_rows * f_cols, 0.5);
+    let mut bf16_bytes = Vec::with_capacity(f_rows * f_cols * 2);
+    for &v in &bf16_f32 {
+        let bits = (v.to_bits() >> 16) as u16;
+        bf16_bytes.extend_from_slice(&bits.to_le_bytes());
+    }
+    let d_bf16 = gpu.upload_bytes(&bf16_bytes).unwrap();
+    let d_f16_ref = gpu.buffer((f_rows * f_cols * 2) as u64).unwrap();
+    let d_f16_soa = gpu.buffer((f_rows * f_cols * 2) as u64).unwrap();
+    gpu.test_expand(&d_bf16, 30, f_rows as u64, f_cols as u64, &d_f16_ref, true).unwrap();  // generic=1 -> NOT tagged f16_promoted
+    gpu.test_expand(&d_bf16, 30, f_rows as u64, f_cols as u64, &d_f16_soa, false).unwrap(); // generic=0 -> tagged f16_promoted -> SoA!
+    let x16 = det_vec(781, 16 * f_cols, 0.4);
+    let d_x16 = upload_f32(&mut gpu, &x16);
+    let d_y_ref = gpu.buffer((16 * f_rows * 4) as u64).unwrap();
+    let d_y_soa = gpu.buffer((16 * f_rows * 4) as u64).unwrap();
+    let item_ref = [crate::ops::Linear { weights: d_f16_ref, kind: 1, rows: f_rows as u64, cols: f_cols as u64, first_row: 0, input: d_x16.base(), output: d_y_ref.base() }];
+    let item_soa = [crate::ops::Linear { weights: d_f16_soa, kind: 1, rows: f_rows as u64, cols: f_cols as u64, first_row: 0, input: d_x16.base(), output: d_y_soa.base() }];
+    gpu.muse_wmma_linears(&item_ref, 16, f_cols as u64, f_rows as u64, &scratch).unwrap();
+    gpu.muse_wmma_linears(&item_soa, 16, f_cols as u64, f_rows as u64, &scratch).unwrap();
+    let y_ref = read_f32(&mut gpu, &d_y_ref, 16 * f_rows);
+    let y_soa = read_f32(&mut gpu, &d_y_soa, 16 * f_rows);
+    let mut diff_bits = 0usize;
+    for i in 0..y_ref.len() {
+        if y_ref[i].to_bits() != y_soa[i].to_bits() {
+            diff_bits += 1;
+        }
+    }
+    assert_eq!(diff_bits, 0, "F16 16-row SoA vs row-major 0-ULP mismatch: {diff_bits} elems");
+}

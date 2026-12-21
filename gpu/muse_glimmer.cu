@@ -2624,7 +2624,12 @@ __global__ void __launch_bounds__(128) muse_gqa_reduce_kernel(
     size_t splits,
     float* __restrict__ out,
     uint32_t* __restrict__ xh_out = nullptr,
-    float* __restrict__ xsum_out = nullptr) {
+    float* __restrict__ xsum_out = nullptr,
+    const float* __restrict__ lora_a = nullptr,
+    uint32_t lora_rank = 0u,
+    float* __restrict__ tile_lora = nullptr,
+    uint32_t* __restrict__ lora_done = nullptr,
+    float* __restrict__ lora_t_out = nullptr) {
     SD_KERNEL_ACQUIRE;
     const unsigned tid = threadIdx.x; // 0..127
     const unsigned warp = tid >> 5;   // 0..3
@@ -2644,6 +2649,7 @@ __global__ void __launch_bounds__(128) muse_gqa_reduce_kernel(
     size_t mask = splits - 1;
     size_t base = 0;
     size_t out_off = 0;
+    float4 ov = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
     if (valid_h) {
         const int32_t pos_i = positions[row];
@@ -2652,9 +2658,8 @@ __global__ void __launch_bounds__(128) muse_gqa_reduce_kernel(
         const size_t sp = (window > 0 && nk > window) ? (nk - window) : 0;
         out_off = (row * heads + h) * 128 + d0;
         if (nk <= sp) {
-            const float4 zv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            *reinterpret_cast<float4*>(out + out_off) = zv;
-            if (xh_out) q4k_store_prepack_f4(zv, out_off >> 2, lane, xh_out, xsum_out);
+            *reinterpret_cast<float4*>(out + out_off) = ov;
+            if (xh_out) q4k_store_prepack_f4(ov, out_off >> 2, lane, xh_out, xsum_out);
         } else {
             const size_t t0 = sp >> 5;
             const size_t t1 = (nk - 1) >> 5;
@@ -2663,7 +2668,6 @@ __global__ void __launch_bounds__(128) muse_gqa_reduce_kernel(
             base = (row * heads + h) * splits;
             if (num_tiles == 1) {
                 const float l = partial_ml[(base + t0_mod) * 2 + 1];
-                float4 ov = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 if (l > 0.0f) {
                     const float4 po = *reinterpret_cast<const float4*>(partial_out + (base + t0_mod) * 128 + d0);
                     const float inv_l = 1.0f / l;
@@ -2732,7 +2736,7 @@ __global__ void __launch_bounds__(128) muse_gqa_reduce_kernel(
             }
         }
         const float l = smem_l[warp];
-        float4 ov = (l > 0.0f)
+        ov = (l > 0.0f)
             ? make_float4(acc.x / l, acc.y / l, acc.z / l, acc.w / l)
             : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (gate) {
@@ -2745,6 +2749,53 @@ __global__ void __launch_bounds__(128) muse_gqa_reduce_kernel(
         *reinterpret_cast<float4*>(out + out_off) = ov;
         if (xh_out) q4k_store_prepack_f4(ov, out_off >> 2, lane, xh_out, xsum_out);
     }
+
+#if defined(__HIPCC__)
+    if (lora_a && row < rows) {
+        const size_t cols = heads * 128;
+        const size_t col_off = h * 128 + d0;
+        const unsigned n_blks = gridDim.x;
+        __shared__ float s_lora[4];
+        for (uint32_t k = 0; k < lora_rank; ++k) {
+            float lp = 0.0f;
+            if (valid_h) {
+                const float4 av = *reinterpret_cast<const float4*>(lora_a + size_t(k) * cols + col_off);
+                lp = fmaf(av.x, ov.x, fmaf(av.y, ov.y, fmaf(av.z, ov.z, av.w * ov.w)));
+            }
+            #pragma unroll
+            for (unsigned off = 16; off > 0; off >>= 1) lp += __shfl_xor(lp, off, 32);
+            if (lane == 0u) s_lora[warp] = lp;
+            __syncthreads();
+            if (tid == 0u) {
+                tile_lora[(row * size_t(lora_rank) + size_t(k)) * size_t(n_blks) + size_t(blockIdx.x)] =
+                    (s_lora[0] + s_lora[1]) + (s_lora[2] + s_lora[3]);
+            }
+            __syncthreads();
+        }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        __shared__ uint32_t s_last;
+        if (tid == 0u) {
+            s_last = (__hip_atomic_fetch_add(lora_done + row, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT)
+                      == n_blks - 1u) ? 1u : 0u;
+        }
+        __syncthreads();
+        if (s_last) {
+            if (tid == 0u) lora_done[row] = 0u;
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+            if (warp == 0u) {
+                for (uint32_t k = 0; k < lora_rank; ++k) {
+                    const float* src = tile_lora + (row * size_t(lora_rank) + size_t(k)) * size_t(n_blks);
+                    float s = (lane < n_blks) ? src[lane] : 0.0f;
+                    #pragma unroll
+                    for (unsigned off = 16; off > 0; off >>= 1) s += __shfl_xor(s, off, 32);
+                    if (lane == 0u) lora_t_out[row * size_t(lora_rank) + size_t(k)] = s;
+                }
+            }
+        }
+    }
+#else
+    (void)lora_a; (void)lora_rank; (void)tile_lora; (void)lora_done; (void)lora_t_out;
+#endif
 }
 
 // -----------------------------------------------------------------------------
@@ -4643,6 +4694,15 @@ template <> struct DenseUnit<1> { // F16
             for (int j = 0; j < 4; ++j) h[4 * i + j] = v[j];
         }
     }
+    __device__ void load_soa(const uint8_t* data, size_t tile, size_t unit, size_t units, unsigned lane) {
+        const uint8_t* tb = data + (tile * units + unit) * F16_SOA_UNIT_BYTES;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const moe_word4 v = dw_u128(tb + size_t(i) * 512 + size_t(lane) * 16);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) h[4 * i + j] = v[j];
+        }
+    }
     __device__ void decode(int p, uint32_t (&out)[4]) const {
         #pragma unroll
         for (int i = 0; i < 4; ++i) out[i] = h[4 * p + i];
@@ -4916,7 +4976,7 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_kernel(
     const int total_steps = int(cols / DW_BLOCK_K);
     const int total_units = total_steps / per_unit;
     Unit next_u, cur_u;
-    if constexpr (SOA && (kind == 12 || kind == 8)) {
+    if constexpr (SOA && (kind == 12 || kind == 8 || kind == 1)) {
         next_u.load_soa(it.data, safe_tile, 0, size_t(total_units), unsigned(lane));
     } else {
         next_u.load(w_row, 0, half);
@@ -4938,7 +4998,7 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_kernel(
     for (int u = 0; u < total_units; ++u) {
         cur_u = next_u;
         if (u + 1 < total_units) {
-            if constexpr (SOA && (kind == 12 || kind == 8)) {
+            if constexpr (SOA && (kind == 12 || kind == 8 || kind == 1)) {
                 next_u.load_soa(it.data, safe_tile, size_t(u + 1), size_t(total_units), unsigned(lane));
             } else {
                 next_u.load(w_row, size_t(u + 1), half);
@@ -4965,26 +5025,42 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_kernel(
     }
 
     float* peer_slot = LINKED ? link_tail_slot(tail) : nullptr;
-    if (n_row < it.rows && (!STEPS_LE8 || half == 0u)) {
-        const float b0 = (lora.b && lora.rank == 1u) ? lora.b[n_row] : 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const size_t m_idx = STEPS_LE8 ? size_t(i) : (size_t(half) * 8 + size_t(i));
-            if (m_idx < steps) {
-                float val = sum[i];
-                if (lora.b) {
-                    if (lora.rank == 1u) {
-                        val = fmaf(b0, lora.t[m_idx], val);
-                    } else {
-                        const float* tm = lora.t + m_idx * lora.rank;
-                        for (uint32_t k = 0; k < lora.rank; ++k) {
-                            val = fmaf(lora.b[size_t(k) * lora.width + n_row], tm[k], val);
-                        }
+    const bool row_ok = (n_row < it.rows) && (!STEPS_LE8 || half == 0u);
+    const float b0 = (row_ok && lora.b && lora.rank == 1u) ? lora.b[n_row] : 0.0f;
+    const bool can_send64 = LINKED && ((it.rows & 1u) == 0u) && ((it.output_stride & 1u) == 0u) &&
+                            ((uintptr_t(peer_slot) & 7u) == 0u);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const size_t m_idx = STEPS_LE8 ? size_t(i) : (size_t(half) * 8 + size_t(i));
+        const bool active = row_ok && (m_idx < steps);
+        float val = 0.0f;
+        if (active) {
+            val = sum[i];
+            if (lora.b) {
+                if (lora.rank == 1u) {
+                    val = fmaf(b0, lora.t[m_idx], val);
+                } else {
+                    const float* tm = lora.t + m_idx * lora.rank;
+                    for (uint32_t k = 0; k < lora.rank; ++k) {
+                        val = fmaf(lora.b[size_t(k) * lora.width + n_row], tm[k], val);
                     }
                 }
+            }
+            it.output[m_idx * it.output_stride + n_row] = val;
+        }
+        if constexpr (LINKED) {
+            const float odd_val = __shfl_xor(val, 1, 32);
+            if (active) {
                 const size_t out_idx = m_idx * it.output_stride + n_row;
-                it.output[out_idx] = val;
-                if constexpr (LINKED) link_send(peer_slot + out_idx, val);
+                if (can_send64) {
+                    if ((lane & 1) == 0) {
+                        const uint64_t packed = uint64_t(__float_as_uint(val)) |
+                                                (uint64_t(__float_as_uint(odd_val)) << 32);
+                        link_send64(peer_slot + out_idx, packed);
+                    }
+                } else {
+                    link_send(peer_slot + out_idx, val);
+                }
             }
         }
     }
@@ -5058,7 +5134,7 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_vec1_kernel(
 
     const int total_units = int(cols / SPAN);
     Unit next_u, cur_u;
-    if constexpr (SOA && (kind == 12 || kind == 8)) {
+    if constexpr (SOA && (kind == 12 || kind == 8 || kind == 1)) {
         next_u.load_soa(it.data, safe_tile, 0, size_t(total_units), unsigned(lane));
     } else {
         next_u.load(w_row, 0, half);
@@ -5072,7 +5148,7 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_vec1_kernel(
         cur_u = next_u;
         const int buf = u & 1;
         if (u + 1 < total_units) {
-            if constexpr (SOA && (kind == 12 || kind == 8)) {
+            if constexpr (SOA && (kind == 12 || kind == 8 || kind == 1)) {
                 next_u.load_soa(it.data, safe_tile, size_t(u + 1), size_t(total_units), unsigned(lane));
             } else {
                 next_u.load(w_row, size_t(u + 1), half);
@@ -5093,8 +5169,10 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_vec1_kernel(
     }
 
     float* peer_slot = LINKED ? link_tail_slot(tail) : nullptr;
-    if (n_row < it.rows && half == 0u) {
-        float val = sum[0];
+    const bool active = (n_row < it.rows) && (half == 0u);
+    float val = 0.0f;
+    if (active) {
+        val = sum[0];
         if (lora.b) {
             if (lora.rank == 1u) {
                 val = fmaf(lora.b[n_row], lora.t[0], val);
@@ -5105,9 +5183,23 @@ __global__ void __launch_bounds__(32 * WAVES) dense_q_wmma_rdna4_vec1_kernel(
             }
         }
         it.output[n_row] = val;
-        if constexpr (LINKED) link_send(peer_slot + n_row, val);
     }
-    if constexpr (LINKED) link_tail(tail);
+    if constexpr (LINKED) {
+        const float odd_val = __shfl_xor(val, 1, 32);
+        const bool can_send64 = ((it.rows & 1u) == 0u) && ((uintptr_t(peer_slot) & 7u) == 0u);
+        if (active) {
+            if (can_send64) {
+                if ((lane & 1) == 0) {
+                    const uint64_t packed = uint64_t(__float_as_uint(val)) |
+                                            (uint64_t(__float_as_uint(odd_val)) << 32);
+                    link_send64(peer_slot + n_row, packed);
+                }
+            } else {
+                link_send(peer_slot + n_row, val);
+            }
+        }
+        link_tail(tail);
+    }
 #else
     (void)list; (void)cols; (void)input; (void)tail; (void)lora;
 #endif
@@ -5472,6 +5564,7 @@ bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in
 #if defined(__HIPCC__)
     bool all_q4k_soa = (kind == 12);
     bool all_q8_soa = (kind == 8 && d.muse_q8_soa);
+    bool all_f16_soa = (kind == 1 && d.muse_q8_soa);
     if (kind == 12) {
         bool can_all = true;
         bool any_existing_soa = false;
@@ -5534,6 +5627,33 @@ bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in
         if (all_q8_soa && steps == 1 && d.q4k_fast_vec1 && launch_q8_soa_sdot4_vec1(d, list, cols, input, tail, lora)) {
             return true;
         }
+    } else if (kind == 1 && d.muse_q8_soa) {
+        bool can_all = true;
+        bool any_existing_soa = false;
+        for (int i = 0; i < list.count; ++i) {
+            const bool already = f16_is_soa_exact(d, list.items[i].data, list.items[i].rows, cols);
+            any_existing_soa |= already;
+            can_all &= already || f16_can_repack_soa(d, list.items[i].data, list.items[i].rows, cols);
+        }
+        if (can_all) {
+            for (int i = 0; i < list.count; ++i) {
+                all_f16_soa &= f16_maybe_repack_soa(d, list.items[i].data, list.items[i].rows, cols);
+            }
+        } else {
+            all_f16_soa = false;
+            if (any_existing_soa && list.count > 1 && !tail) {
+                for (int i = 0; i < list.count; ++i) {
+                    DenseWmmaList single{};
+                    single.count = 1;
+                    single.items[0] = list.items[i];
+                    if (!launch_dense_q_wmma_group(d, kind, single, cols, input, input_stride, steps, nullptr, lora)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if (any_existing_soa) return false;
+        }
     }
     size_t total_rows = 0;
     for (int i = 0; i < list.count; ++i) total_rows += list.items[i].rows;
@@ -5585,6 +5705,11 @@ bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in
         else if (waves == 1) { SD_DW_HIP_W_SOA(8, 1, 32, true) }
         else if (waves == 2) { SD_DW_HIP_W_SOA(8, 2, 64, true) }
         else { SD_DW_HIP_W_SOA(8, 4, 128, true) }
+    } else if (kind == 1 && all_f16_soa) {
+        if (steps == 1) { SD_DW_HIP_VEC1(1, true) }
+        else if (waves == 1) { SD_DW_HIP_W_SOA(1, 1, 32, true) }
+        else if (waves == 2) { SD_DW_HIP_W_SOA(1, 2, 64, true) }
+        else { SD_DW_HIP_W_SOA(1, 4, 128, true) }
     } else switch (kind) {
         case 1:  SD_DW_HIP(1)  break;
         case 8:  SD_DW_HIP(8)  break;
@@ -5860,7 +5985,8 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
                                    const uint8_t* tree_ancestors, int64_t pos0_hint, uint64_t window,
                                    const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
                                    uint64_t head_dim, float scale, int kv_q8, float* scratch, uint64_t scratch_bytes,
-                                   float* out) {
+                                   float* out,
+                                   const float* lora_a = nullptr, uint64_t lora_rank = 0, float* lora_t_out = nullptr) {
     try {
         auto& d = device(handle);
         if (!rows || !heads || !kv_heads) return 0;
@@ -6245,9 +6371,16 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
             launch_flash(std::integral_constant<int, 6>{});
         }
         check(hipGetLastError());
+        bool lora_fused = false;
         if (splits > 1) {
             uint32_t* xh_out = nullptr;
             float* xsum_out = nullptr;
+            const float* red_lora_a = nullptr;
+            uint32_t red_lora_rank = 0u;
+            float* red_tile_lora = nullptr;
+            uint32_t* red_lora_done = nullptr;
+            float* red_lora_t = nullptr;
+            const size_t n_blks = size_t((heads + 3) / 4);
 #if defined(__HIPCC__)
             const size_t attn_cols = size_t(heads) * 128;
             if (rows == 1 && d.rdna4 && d.q4k_fast_vec1 && d.q8_stage &&
@@ -6256,11 +6389,28 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
                 xh_out = reinterpret_cast<uint32_t*>(stage_bytes);
                 xsum_out = reinterpret_cast<float*>(stage_bytes + Q4K_STAGE_XSUM_OFF);
             }
+            if (lora_a && lora_rank > 0 && lora_rank <= 8 && lora_t_out && rows <= 16 && n_blks <= 32 &&
+                d.rdna4 && d.q8_stage && d.q8_stage_bytes >= Q4K_STAGE_PARTS_OFF &&
+                d.q4k_tile_done && d.q4k_tile_done_count >= 16 &&
+                (reinterpret_cast<uintptr_t>(lora_a) & 15u) == 0u) {
+                const size_t need_floats = size_t(rows) * size_t(lora_rank) * n_blks;
+                const size_t cap_floats = (d.q8_stage_bytes - Q4K_STAGE_PARTS_OFF) / sizeof(float);
+                if (need_floats <= cap_floats) {
+                    op_span(d, lora_a, size_t(checked_product({lora_rank, uint64_t(attn_cols)})) * 4, "muse_gqa_attention lora_a");
+                    op_span(d, lora_t_out, size_t(checked_product({rows, lora_rank})) * 4, "muse_gqa_attention lora_t_out");
+                    red_lora_a = lora_a;
+                    red_lora_rank = uint32_t(lora_rank);
+                    red_tile_lora = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d.q8_stage) + Q4K_STAGE_PARTS_OFF);
+                    red_lora_done = d.q4k_tile_done + (d.q4k_tile_done_count - 16);
+                    red_lora_t = lora_t_out;
+                    lora_fused = true;
+                }
+            }
 #endif
-            const dim3 rgrid(checked_dim((heads + 3) / 4), checked_dim(rows));
+            const dim3 rgrid(checked_dim(n_blks), checked_dim(rows));
             muse_gqa_reduce_kernel<<<rgrid, 128, 0, d.stream>>>(
                 partial_out, partial_ml, positions, rope_positions, size_t(window), gate, size_t(rows), size_t(heads), splits, out,
-                xh_out, xsum_out);
+                xh_out, xsum_out, red_lora_a, red_lora_rank, red_tile_lora, red_lora_done, red_lora_t);
             check(hipGetLastError());
             if (xh_out) {
                 d.q4k_prepacked_input = out;
@@ -6268,6 +6418,9 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
                 d.q4k_prepacked_slot = 0;
                 d.q4k_prepacked_is_q8 = false;
             }
+        }
+        if (lora_a && lora_rank > 0 && lora_t_out && !lora_fused) {
+            return sd_op_muse_lora_proj_a(handle, out, 0, rows, heads * head_dim, lora_a, lora_rank, lora_t_out);
         }
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -6282,6 +6435,16 @@ int sd_op_muse_gqa_attention(void* handle, const float* q, const void* k_cache, 
                                    rows, heads, kv_heads, head_dim, scale, kv_q8, scratch, scratch_bytes, out);
 }
 
+int sd_op_muse_gqa_attention_lora(void* handle, const float* q, const void* k_cache, const void* v_cache,
+                                  uint64_t cache_rows, const int32_t* positions, uint64_t window,
+                                  const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
+                                  uint64_t head_dim, float scale, int kv_q8, float* scratch, uint64_t scratch_bytes,
+                                  float* out, const float* lora_a, uint64_t lora_rank, float* lora_t_out) {
+    return muse_gqa_attention_impl(handle, q, k_cache, v_cache, cache_rows, positions, nullptr, nullptr, -1, window, gate,
+                                   rows, heads, kv_heads, head_dim, scale, kv_q8, scratch, scratch_bytes, out,
+                                   lora_a, lora_rank, lora_t_out);
+}
+
 int sd_op_muse_gqa_attention_tree(void* handle, const float* q, const void* k_cache, const void* v_cache,
                                   uint64_t cache_rows, const int32_t* positions, const int32_t* rope_positions,
                                   const uint8_t* tree_ancestors, uint64_t window,
@@ -6290,6 +6453,17 @@ int sd_op_muse_gqa_attention_tree(void* handle, const float* q, const void* k_ca
                                   float* out) {
     return muse_gqa_attention_impl(handle, q, k_cache, v_cache, cache_rows, positions, rope_positions, tree_ancestors, -1, window, gate,
                                    rows, heads, kv_heads, head_dim, scale, kv_q8, scratch, scratch_bytes, out);
+}
+
+int sd_op_muse_gqa_attention_tree_lora(void* handle, const float* q, const void* k_cache, const void* v_cache,
+                                       uint64_t cache_rows, const int32_t* positions, const int32_t* rope_positions,
+                                       const uint8_t* tree_ancestors, uint64_t window,
+                                       const float* gate, uint64_t rows, uint64_t heads, uint64_t kv_heads,
+                                       uint64_t head_dim, float scale, int kv_q8, float* scratch, uint64_t scratch_bytes,
+                                       float* out, const float* lora_a, uint64_t lora_rank, float* lora_t_out) {
+    return muse_gqa_attention_impl(handle, q, k_cache, v_cache, cache_rows, positions, rope_positions, tree_ancestors, -1, window, gate,
+                                   rows, heads, kv_heads, head_dim, scale, kv_q8, scratch, scratch_bytes, out,
+                                   lora_a, lora_rank, lora_t_out);
 }
 
 int sd_op_muse_gqa_attention_prefill(void* handle, const float* q, const void* k_cache, const void* v_cache,
@@ -7390,10 +7564,17 @@ __global__ void __launch_bounds__(128) muse_lora_add_b_kernel(
             out4[e4] = acc;
             if constexpr (LINKED) {
                 const size_t base = row * width + (e4 << 2);
-                link_send(peer_slot + base,     acc.x);
-                link_send(peer_slot + base + 1, acc.y);
-                link_send(peer_slot + base + 2, acc.z);
-                link_send(peer_slot + base + 3, acc.w);
+                if ((uintptr_t(peer_slot + base) & 7u) == 0u) {
+                    const uint64_t p0 = uint64_t(__float_as_uint(acc.x)) | (uint64_t(__float_as_uint(acc.y)) << 32);
+                    const uint64_t p1 = uint64_t(__float_as_uint(acc.z)) | (uint64_t(__float_as_uint(acc.w)) << 32);
+                    link_send64(peer_slot + base,     p0);
+                    link_send64(peer_slot + base + 2, p1);
+                } else {
+                    link_send(peer_slot + base,     acc.x);
+                    link_send(peer_slot + base + 1, acc.y);
+                    link_send(peer_slot + base + 2, acc.z);
+                    link_send(peer_slot + base + 3, acc.w);
+                }
             }
         }
     } else {
@@ -7769,36 +7950,57 @@ int sd_op_muse_fused_gate_up_swiglu(void* handle,
                                     uint64_t rows, uint64_t cols,
                                     const float* input, float* hidden_out,
                                     const float* lora_a, uint64_t lora_rank, float* lora_t_out) {
+    return sd_op_muse_fused_gate_up_swiglu_steps(
+        handle, gate_weights, gate_kind, up_weights, up_kind,
+        rows, cols, 1, input, hidden_out, lora_a, lora_rank, lora_t_out);
+}
+
+int sd_op_muse_fused_gate_up_swiglu_steps(void* handle,
+                                          const void* gate_weights, int gate_kind,
+                                          const void* up_weights, int up_kind,
+                                          uint64_t rows, uint64_t cols, uint64_t steps,
+                                          const float* input, float* hidden_out,
+                                          const float* lora_a, uint64_t lora_rank, float* lora_t_out) {
     try {
         auto& d = device(handle);
-        if (!rows || !cols) return 0;
+        if (!rows || !cols || !steps) return 0;
 #if defined(__HIPCC__)
         if (!((gate_kind == 12 && up_kind == 12) || (gate_kind == 8 && up_kind == 8)) ||
-            !d.rdna4 || (rows % 32) != 0 || (cols % 256) != 0 ||
-            (reinterpret_cast<uintptr_t>(input) % 16) != 0) {
+            !d.rdna4 || (cols % 256) != 0 || (reinterpret_cast<uintptr_t>(input) % 16) != 0 ||
+            steps > 16) {
             return 1;
         }
         const size_t rb = matrix_row_bytes(gate_kind, cols);
         op_span(d, gate_weights, checked_product({rows, uint64_t(rb)}), "muse_fused_gate_up_swiglu gate");
         op_span(d, up_weights, checked_product({rows, uint64_t(rb)}), "muse_fused_gate_up_swiglu up");
-        op_span(d, input, checked_floats({cols}), "muse_fused_gate_up_swiglu input");
-        op_span(d, hidden_out, checked_floats({rows}), "muse_fused_gate_up_swiglu hidden_out");
+        op_span(d, input, checked_floats({steps, cols}), "muse_fused_gate_up_swiglu input");
+        op_span(d, hidden_out, checked_floats({steps, rows}), "muse_fused_gate_up_swiglu hidden_out");
         if (lora_a && lora_rank > 0) {
             if (!lora_t_out || lora_rank > 4096) throw std::runtime_error("invalid muse_fused_gate_up_swiglu lora");
             op_span(d, lora_a, size_t(checked_product({lora_rank, rows})) * 4, "muse_fused_gate_up_swiglu lora_a");
-            op_span(d, lora_t_out, size_t(lora_rank) * 4, "muse_fused_gate_up_swiglu lora_t_out");
+            op_span(d, lora_t_out, size_t(checked_product({steps, lora_rank})) * 4, "muse_fused_gate_up_swiglu lora_t_out");
         }
-        const bool ok = (gate_kind == 12)
-            ? launch_q4k_soa_fused_gate_up_swiglu(
-                d, static_cast<const uint8_t*>(gate_weights), static_cast<const uint8_t*>(up_weights),
-                size_t(rows), size_t(cols), input, hidden_out,
-                (lora_a && lora_rank > 0) ? lora_a : nullptr, uint32_t(lora_rank),
-                (lora_a && lora_rank > 0) ? lora_t_out : nullptr)
-            : launch_q8_soa_fused_gate_up_swiglu(
-                d, static_cast<const uint8_t*>(gate_weights), static_cast<const uint8_t*>(up_weights),
-                size_t(rows), size_t(cols), input, hidden_out,
-                (lora_a && lora_rank > 0) ? lora_a : nullptr, uint32_t(lora_rank),
-                (lora_a && lora_rank > 0) ? lora_t_out : nullptr);
+        if (steps == 1) {
+            if ((rows % 32) != 0) return 1;
+            const bool ok = (gate_kind == 12)
+                ? launch_q4k_soa_fused_gate_up_swiglu(
+                    d, static_cast<const uint8_t*>(gate_weights), static_cast<const uint8_t*>(up_weights),
+                    size_t(rows), size_t(cols), input, hidden_out,
+                    (lora_a && lora_rank > 0) ? lora_a : nullptr, uint32_t(lora_rank),
+                    (lora_a && lora_rank > 0) ? lora_t_out : nullptr)
+                : launch_q8_soa_fused_gate_up_swiglu(
+                    d, static_cast<const uint8_t*>(gate_weights), static_cast<const uint8_t*>(up_weights),
+                    size_t(rows), size_t(cols), input, hidden_out,
+                    (lora_a && lora_rank > 0) ? lora_a : nullptr, uint32_t(lora_rank),
+                    (lora_a && lora_rank > 0) ? lora_t_out : nullptr);
+            return ok ? 0 : 1;
+        }
+        if ((rows % 16) != 0) return 1;
+        const bool ok = launch_dense_soa_fused_gate_up_swiglu(
+            d, gate_kind, static_cast<const uint8_t*>(gate_weights), static_cast<const uint8_t*>(up_weights),
+            size_t(rows), size_t(cols), size_t(steps), input, hidden_out,
+            (lora_a && lora_rank > 0) ? lora_a : nullptr, uint32_t(lora_rank),
+            (lora_a && lora_rank > 0) ? lora_t_out : nullptr);
         if (ok) {
             return 0;
         }

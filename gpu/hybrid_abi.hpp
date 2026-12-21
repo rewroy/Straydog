@@ -1167,6 +1167,9 @@ int sd_test_expand(void* handle, const void* weights, int kind, uint64_t rows, u
             expand_with(matrix, static_cast<float*>(output), d.stream, true, generic == 0);
         }
         check(hipStreamSynchronize(d.stream));
+        if (kind == 30 && generic == 0 && d.muse_q8_soa) {
+            d.f16_promoted.insert(static_cast<const uint8_t*>(output));
+        }
         return 0;
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }

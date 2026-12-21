@@ -1859,6 +1859,58 @@ impl Backend {
         })
     }
 
+    /// Variant of [`muse_gqa_attention`](Self::muse_gqa_attention) that fuses deterministic
+    /// `attn_output` LoRA A projection (`t_out[row, k] = dot(lora_a[k], out[row])`) into the
+    /// split-K GQA reducer on RDNA4 (falling back to `muse_lora_proj_a` when `splits == 1` or on CUDA).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_gqa_attention_lora(
+        &mut self,
+        q: P,
+        k_cache: P,
+        v_cache: P,
+        cache_rows: u64,
+        positions: P,
+        window: u64,
+        gate: Option<P>,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        kv_q8: bool,
+        scratch: Option<&Buffer>,
+        out: M,
+        lora_a: P,
+        lora_rank: u64,
+        lora_t_out: M,
+    ) -> Result<()> {
+        let (sp, sb) = scratch.map_or((std::ptr::null_mut(), 0), |b| (b.pointer.cast(), b.bytes));
+        check(unsafe {
+            ffi::sd_op_muse_gqa_attention_lora(
+                self.handle(),
+                q.cast(),
+                k_cache,
+                v_cache,
+                cache_rows,
+                positions.cast(),
+                window,
+                gate.map_or(std::ptr::null(), |p| p.cast()),
+                rows,
+                heads,
+                kv_heads,
+                head_dim,
+                scale,
+                c_int::from(kv_q8),
+                sp,
+                sb,
+                out.cast(),
+                lora_a.cast(),
+                lora_rank,
+                lora_t_out.cast(),
+            )
+        })
+    }
+
     /// Speculative-tree variant of [`muse_gqa_attention`](Self::muse_gqa_attention) (`rows <= 16`):
     /// uses `positions` for KV cache slot addresses (`pos0 + i`), `rope_positions` (`pos0 + depth[i]`)
     /// for logical causal/SWA bounds, and `tree_ancestors[i * 16 + d]` (depth-`d` ancestor node index)
@@ -1906,6 +1958,61 @@ impl Backend {
                 sp,
                 sb,
                 out.cast(),
+            )
+        })
+    }
+
+    /// Variant of [`muse_gqa_attention_tree`](Self::muse_gqa_attention_tree) with fused deterministic
+    /// `attn_output` LoRA A projection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_gqa_attention_tree_lora(
+        &mut self,
+        q: P,
+        k_cache: P,
+        v_cache: P,
+        cache_rows: u64,
+        positions: P,
+        rope_positions: P,
+        tree_ancestors: P,
+        window: u64,
+        gate: Option<P>,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        scale: f32,
+        kv_q8: bool,
+        scratch: Option<&Buffer>,
+        out: M,
+        lora_a: P,
+        lora_rank: u64,
+        lora_t_out: M,
+    ) -> Result<()> {
+        let (sp, sb) = scratch.map_or((std::ptr::null_mut(), 0), |b| (b.pointer.cast(), b.bytes));
+        check(unsafe {
+            ffi::sd_op_muse_gqa_attention_tree_lora(
+                self.handle(),
+                q.cast(),
+                k_cache,
+                v_cache,
+                cache_rows,
+                positions.cast(),
+                rope_positions.cast(),
+                tree_ancestors.cast(),
+                window,
+                gate.map_or(std::ptr::null(), |p| p.cast()),
+                rows,
+                heads,
+                kv_heads,
+                head_dim,
+                scale,
+                c_int::from(kv_q8),
+                sp,
+                sb,
+                out.cast(),
+                lora_a.cast(),
+                lora_rank,
+                lora_t_out.cast(),
             )
         })
     }
@@ -3077,12 +3184,42 @@ impl Backend {
         hidden_out: M,
         lora: Option<(P, u64, M)>,
     ) -> Result<bool> {
+        self.muse_fused_gate_up_swiglu_steps(
+            gate_weights,
+            gate_kind,
+            up_weights,
+            up_kind,
+            rows,
+            cols,
+            1,
+            input,
+            hidden_out,
+            lora,
+        )
+    }
+
+    /// Fused FFN Gate + Up + SwiGLU for `1 <= steps <= 16` on RDNA4 16-row SoA Q4_K / Q8_0,
+    /// with optional deterministic LoRA A projection. Returns `Ok(true)` if handled, `Ok(false)` to fall back.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_fused_gate_up_swiglu_steps(
+        &mut self,
+        gate_weights: &Buffer,
+        gate_kind: u32,
+        up_weights: &Buffer,
+        up_kind: u32,
+        rows: u64,
+        cols: u64,
+        steps: u64,
+        input: P,
+        hidden_out: M,
+        lora: Option<(P, u64, M)>,
+    ) -> Result<bool> {
         let (lora_a, lora_rank, lora_t) = match lora {
             Some((a, rank, t)) => (a.cast(), rank, t.cast()),
             None => (std::ptr::null(), 0u64, std::ptr::null_mut()),
         };
         let rc = unsafe {
-            ffi::sd_op_muse_fused_gate_up_swiglu(
+            ffi::sd_op_muse_fused_gate_up_swiglu_steps(
                 self.handle(),
                 gate_weights.pointer.cast(),
                 gate_kind as c_int,
@@ -3090,6 +3227,7 @@ impl Backend {
                 up_kind as c_int,
                 rows,
                 cols,
+                steps,
                 input.cast(),
                 hidden_out.cast(),
                 lora_a,

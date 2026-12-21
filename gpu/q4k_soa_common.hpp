@@ -26,6 +26,14 @@ constexpr size_t Q4K_SOA_TILE_ROWS = 16;
 constexpr size_t Q4K_SOA_UNIT_BYTES = 16 * 144; // 2,304 B = 18 x 128 B cachelines
 constexpr size_t Q8_SOA_TILE_ROWS = 16;
 constexpr size_t Q8_SOA_UNIT_BYTES = 16 * 68;   // 1,088 B = 68 x 16 B (100% 16B aligned)
+constexpr size_t F16_SOA_TILE_ROWS = 16;
+constexpr size_t F16_SOA_UNIT_BYTES = 16 * 128; // 2,048 B = 16 x 128 B cachelines
+
+inline bool f16_is_soa_exact(const Device& d, const uint8_t* ptr, size_t rows, size_t cols) {
+    if (!ptr || d.f16_soa.empty()) return false;
+    const auto it = d.f16_soa.find(ptr);
+    return it != d.f16_soa.end() && it->second.rows == rows && it->second.cols == cols;
+}
 
 inline bool q4k_is_soa_exact(const Device& d, const uint8_t* ptr, size_t rows, size_t cols) {
     if (!ptr || d.q4k_soa.empty()) return false;

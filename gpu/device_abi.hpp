@@ -796,6 +796,8 @@ int sd_release(void* handle, void* pointer) {
         value.expert_layouts.erase(static_cast<const uint8_t*>(pointer));
         value.q4k_soa.erase(static_cast<const uint8_t*>(pointer));
         value.q8_soa.erase(static_cast<const uint8_t*>(pointer));
+        value.f16_soa.erase(static_cast<const uint8_t*>(pointer));
+        value.f16_promoted.erase(static_cast<const uint8_t*>(pointer));
         value.q8_no_repack.erase(static_cast<const uint8_t*>(pointer));
         if (value.q4k_prepacked_input == static_cast<const float*>(pointer)) {
             value.q4k_prepacked_input = nullptr;

@@ -91,9 +91,9 @@ pub(super) struct DFlashShard {
     topk_scratch: Buffer, // [block_size, 16, top_k] * 8 bytes
 }
 
-/// Default verified drafts per pass for Muse-Glimmer DFlash2 (1 anchor + 5 drafts = 6 verify rows,
-/// matching Straydog's `gemv_verify_vectors = 6` zero-expansion direct quantized GEMV fast path).
-pub const DEFAULT_MUSE_DRAFTS: usize = 5;
+/// Default verified drafts per pass for Muse-Glimmer DFlash2 (1 anchor + 11 drafts = 12 verify rows,
+/// matching the pipelined fused Gate+Up+SwiGLU WMMA sweet spot for lossless tree speculation).
+pub const DEFAULT_MUSE_DRAFTS: usize = 11;
 
 fn configured_emit_drafts(block_size: usize, emit_override: Option<usize>) -> usize {
     let cap = block_size.saturating_sub(1).max(1);
