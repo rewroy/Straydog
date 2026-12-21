@@ -15,7 +15,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+static NEXT_LINEAGE: AtomicU64 = AtomicU64::new(1);
+
+const MQA_PAGE_ROWS: usize = 4096;
 
 use super::{AttentionKind, FfnKind, Hparams};
 use crate::arch::{Tensor, Tensors};
@@ -85,19 +90,107 @@ impl KvStorage {
         gpu.zero(&self.0)
     }
 
-    fn read_prefix(&self, gpu: &mut Backend, bytes: usize) -> Result<Vec<u8>> {
+    fn read_range(&self, gpu: &mut Backend, byte_offset: u64, bytes: usize) -> Result<Vec<u8>> {
         let mut out = vec![0u8; bytes];
         if bytes > 0 {
-            gpu.read_buffer(&self.0, 0, &mut out)?;
+            gpu.read_buffer(&self.0, byte_offset as usize, &mut out)?;
         }
         Ok(out)
     }
 
-    fn write_prefix(&self, gpu: &mut Backend, data: &[u8]) -> Result<()> {
+    fn write_range(&self, gpu: &mut Backend, byte_offset: u64, data: &[u8]) -> Result<()> {
         if !data.is_empty() {
-            gpu.write_buffer(&self.0, 0, data)?;
+            gpu.write_buffer(&self.0, byte_offset, data)?;
         }
         Ok(())
+    }
+}
+
+/// Paged byte buffer for MQA KV / Lightning Indexer snapshots (`MQA_PAGE_ROWS`-row `Arc` pages + tail)
+/// enabling incremental snapshots that copy only new tokens and share immutable prefix pages.
+#[derive(Default, Clone)]
+struct MqaBuf {
+    pages: Vec<Arc<Vec<u8>>>,
+    tail: Vec<u8>,
+    rows: usize,
+    row_bytes: usize,
+}
+
+impl MqaBuf {
+    fn len(&self) -> usize {
+        self.pages.iter().map(|p| p.len()).sum::<usize>() + self.tail.len()
+    }
+
+    fn extend_into(&self, out: &mut Vec<u8>) {
+        for page in &self.pages {
+            out.extend_from_slice(page);
+        }
+        out.extend_from_slice(&self.tail);
+    }
+
+    fn for_each_chunk(&self, mut f: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
+        let mut off = 0u64;
+        for page in &self.pages {
+            f(off, page)?;
+            off += page.len() as u64;
+        }
+        if !self.tail.is_empty() {
+            f(off, &self.tail)?;
+        }
+        Ok(())
+    }
+
+    fn from_flat(data: Vec<u8>, rows: usize, row_bytes: usize) -> Self {
+        if rows == 0 || row_bytes == 0 || data.is_empty() {
+            return MqaBuf { pages: Vec::new(), tail: data, rows, row_bytes };
+        }
+        let page_bytes = MQA_PAGE_ROWS * row_bytes;
+        if data.len() < page_bytes {
+            return MqaBuf { pages: Vec::new(), tail: data, rows, row_bytes };
+        }
+        let mut pages = Vec::with_capacity(data.len() / page_bytes);
+        let mut at = 0usize;
+        while at + page_bytes <= data.len() {
+            pages.push(Arc::new(data[at..at + page_bytes].to_vec()));
+            at += page_bytes;
+        }
+        let tail = data[at..].to_vec();
+        MqaBuf { pages, tail, rows, row_bytes }
+    }
+
+    fn capture_incremental(
+        kv: &KvStorage,
+        gpu: &mut Backend,
+        pos: usize,
+        row_bytes: usize,
+        base: Option<&MqaBuf>,
+    ) -> Result<Self> {
+        if pos == 0 || row_bytes == 0 {
+            return Ok(MqaBuf { pages: Vec::new(), tail: Vec::new(), rows: pos, row_bytes });
+        }
+        let page_bytes = MQA_PAGE_ROWS * row_bytes;
+        if let Some(b) = base {
+            if b.row_bytes == row_bytes && b.rows <= pos {
+                let mut pages = b.pages.clone();
+                if b.rows == pos {
+                    return Ok(MqaBuf { pages, tail: b.tail.clone(), rows: pos, row_bytes });
+                }
+                let delta_bytes = (pos - b.rows) * row_bytes;
+                let delta = kv.read_range(gpu, (b.rows * row_bytes) as u64, delta_bytes)?;
+                let mut combined = Vec::with_capacity(b.tail.len() + delta.len());
+                combined.extend_from_slice(&b.tail);
+                combined.extend_from_slice(&delta);
+                let mut at = 0usize;
+                while at + page_bytes <= combined.len() {
+                    pages.push(Arc::new(combined[at..at + page_bytes].to_vec()));
+                    at += page_bytes;
+                }
+                let tail = combined[at..].to_vec();
+                return Ok(MqaBuf { pages, tail, rows: pos, row_bytes });
+            }
+        }
+        let raw = kv.read_range(gpu, 0, pos * row_bytes)?;
+        Ok(Self::from_flat(raw, pos, row_bytes))
     }
 }
 
@@ -212,6 +305,8 @@ struct Work {
     // Head
     head_in: Buffer,      // [width]
     logits: Buffer,       // [vocab_share]
+    topk_scratch: Buffer, // GPU top-K stage-1 scratch
+    topk_out: Buffer,     // GPU top-K vals + ids + Z
     scratch: Buffer,      // GEMM scratch
 }
 
@@ -234,20 +329,26 @@ struct Shard {
     /// Max rows scored simultaneously by Lightning Indexer (keeps `idx_scores` bounded).
     idx_score_rows: usize,
     work: Work,
+    topk_host: Vec<u32>,
 }
 
 /// Whole-sequence state snapshot of one NemoChonk [`Engine`].
 #[derive(Default, Clone)]
 pub struct Snapshot {
+    lineage: u64,
     position: usize,
     history: Vec<u32>,
     /// Per GDP layer (in ascending layer order), per TP shard: (state_bytes, conv_history_bytes).
     gdp: Vec<Vec<(Vec<u8>, Vec<u8>)>>,
-    /// Per MQA layer (in ascending layer order): (k_bytes, v_bytes, idx_k_bytes) from shard 0 (replicated across shards).
-    mqa: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+    /// Per MQA layer (in ascending layer order): (k_buf, v_buf, idx_k_buf) from shard 0 (replicated across shards).
+    mqa: Vec<(MqaBuf, MqaBuf, MqaBuf)>,
 }
 
 impl Snapshot {
+    pub fn lineage(&self) -> u64 {
+        self.lineage
+    }
+
     pub fn position(&self) -> usize {
         self.position
     }
@@ -292,11 +393,11 @@ impl Snapshot {
         out.extend_from_slice(&(self.mqa.len() as u64).to_le_bytes());
         for (k, v, ik) in &self.mqa {
             out.extend_from_slice(&(k.len() as u64).to_le_bytes());
-            out.extend_from_slice(k);
+            k.extend_into(&mut out);
             out.extend_from_slice(&(v.len() as u64).to_le_bytes());
-            out.extend_from_slice(v);
+            v.extend_into(&mut out);
             out.extend_from_slice(&(ik.len() as u64).to_le_bytes());
-            out.extend_from_slice(ik);
+            ik.extend_into(&mut out);
         }
         Ok(out)
     }
@@ -339,17 +440,24 @@ impl Snapshot {
         let mut mqa = Vec::with_capacity(mqa_layers);
         for _ in 0..mqa_layers {
             let kl = take_u64(&mut at)? as usize;
-            let k = take(&mut at, kl)?.to_vec();
+            let k_raw = take(&mut at, kl)?.to_vec();
             let vl = take_u64(&mut at)? as usize;
-            let v = take(&mut at, vl)?.to_vec();
+            let v_raw = take(&mut at, vl)?.to_vec();
             let ikl = take_u64(&mut at)? as usize;
-            let ik = take(&mut at, ikl)?.to_vec();
-            mqa.push((k, v, ik));
+            let ik_raw = take(&mut at, ikl)?.to_vec();
+            let k_rb = if position > 0 { kl / position } else { 0 };
+            let v_rb = if position > 0 { vl / position } else { 0 };
+            let ik_rb = if position > 0 { ikl / position } else { 0 };
+            mqa.push((
+                MqaBuf::from_flat(k_raw, position, k_rb),
+                MqaBuf::from_flat(v_raw, position, v_rb),
+                MqaBuf::from_flat(ik_raw, position, ik_rb),
+            ));
         }
         if at != data.len() {
             return Err("nemochonk snapshot has trailing bytes".into());
         }
-        Ok(Snapshot { position, history, gdp, mqa })
+        Ok(Snapshot { lineage: 0, position, history, gdp, mqa })
     }
 }
 
@@ -362,18 +470,21 @@ pub struct Engine<'a, T: Tensors> {
     graph_dense_warm: bool,
     graph_sparse_warm: bool,
     graph_sparse_bucket: Option<usize>,
+    lineage: u64,
     position: usize,
     history: Vec<u32>,
 }
 
 /// All-reduce `n * cols` floats across TP shards. Uses zero-host-event P2P `link_sum` on decode
-/// (required for HIP/CUDA graph capture) and falls back to `ops::sum_devices` on prefill or unlinked GPUs.
+/// (required for HIP/CUDA graph capture), FP16-packed `sum_devices_half` on prefill when `half`,
+/// and falls back to `ops::sum_devices` otherwise.
 fn sum_shards(
     shards: &mut [Shard],
     linked: bool,
     link_cap: usize,
     n: usize,
     cols: usize,
+    half: bool,
     bufs: impl Fn(&Shard) -> (P, M),
 ) -> Result<()> {
     let count = (n * cols) as u64;
@@ -383,6 +494,12 @@ fn sum_shards(
             shard.gpu.link_sum(part, count, out, false)?;
         }
         Ok(())
+    } else if half && n > DECODE_ROWS && shards.iter().all(|s| s.work.scratch.bytes >= count * 2) {
+        let devs: Vec<&Backend> = shards.iter().map(|s| &s.gpu).collect();
+        let parts: Vec<P> = shards.iter().map(|s| bufs(s).0).collect();
+        let outs: Vec<M> = shards.iter().map(|s| bufs(s).1).collect();
+        let halves: Vec<M> = shards.iter().map(|s| s.work.scratch.base()).collect();
+        ops::sum_devices_half(&devs, &outs, &parts, &halves, count)
     } else {
         let devs: Vec<&Backend> = shards.iter().map(|s| &s.gpu).collect();
         let parts: Vec<P> = shards.iter().map(|s| bufs(s).0).collect();
@@ -403,7 +520,10 @@ fn linear_opt(
     scratch: &Buffer,
     half: bool,
 ) -> Result<()> {
-    if steps >= 32 && half {
+    if cfg!(feature = "hip") && half && steps > 1 && steps <= 64 {
+        let item = [as_linear(w, input, output)];
+        gpu.muse_wmma_linears(&item, steps, input_stride, output_stride, scratch)
+    } else if steps >= 32 && half {
         gpu.linear_gemm(&w.buffer, w.kind, w.rows, w.cols, 0, input, input_stride, steps, output, output_stride, scratch, true)
     } else {
         gpu.linear(&w.buffer, w.kind, w.rows, w.cols, 0, input, input_stride, steps, output, output_stride, scratch)
@@ -791,7 +911,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let total_layers = settings.layers.len() as u64;
         for (part, &(ordinal, budget)) in devices.iter().enumerate() {
             let mut gpu = Backend::new(ordinal, budget)?;
-            gpu.decode_options(true, settings.half_gemm)?;
+            gpu.wide_q8_wmma_decode_half(settings.half_gemm)?;
+            gpu.configure_gemm(2, settings.half_gemm)?;
 
             let h_share = hp.ssm_groups / parts;
             let q_share = hp.heads / parts;
@@ -1031,6 +1152,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 moe_gw: floats(&mut gpu, moe_routes_cap)?,
                 head_in: floats(&mut gpu, w)?,
                 logits: floats(&mut gpu, vocab_rows.max(1))?,
+                topk_scratch: gpu.buffer(((1024 + 64) * 8) as u64)?,
+                topk_out: gpu.buffer(((64 * 2 + 1) * 4) as u64)?,
                 scratch: gpu.buffer(settings.scratch_bytes)?,
             };
 
@@ -1107,6 +1230,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 resident_experts: settings.resident_experts,
                 idx_score_rows,
                 work,
+                topk_host: vec![0u32; 64 * 2 + 1],
             });
         }
         progress("weights", total_layers, total_layers);
@@ -1127,6 +1251,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             graph_dense_warm: false,
             graph_sparse_warm: false,
             graph_sparse_bucket: None,
+            lineage: NEXT_LINEAGE.fetch_add(1, Ordering::Relaxed),
             position: 0,
             history: Vec::new(),
         })
@@ -1134,6 +1259,14 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
     pub fn hparams(&self) -> &Hparams {
         &self.hp
+    }
+
+    pub fn lineage(&self) -> u64 {
+        self.lineage
+    }
+
+    pub fn history(&self) -> &[u32] {
+        &self.history
     }
 
     pub fn position(&self) -> usize {
@@ -1149,6 +1282,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
     }
 
     pub fn reset(&mut self) {
+        self.lineage = NEXT_LINEAGE.fetch_add(1, Ordering::Relaxed);
         self.position = 0;
         self.history.clear();
         for shard in &mut self.shards {
@@ -1171,10 +1305,121 @@ impl<'a, T: Tensors> Engine<'a, T> {
             .ok_or_else(|| "this NemoChonk engine runs only a subrange of layers (no head)".into())
     }
 
+    /// Single-step / prefill decode fast path returning sorted top-`top_k` `(logit, token_id)` for
+    /// the last token computed on GPU (reading 8..512 bytes instead of 512 KiB of full logits).
+    pub fn forward_top(&mut self, tokens: &[u32], top_k: usize) -> Result<Vec<(f32, u32)>> {
+        if top_k == 0 || top_k > 64 {
+            return Err(format!("NemoChonk forward_top expects 1..=64, got {top_k}"));
+        }
+        if !self.pass_run(tokens, None)? {
+            return Err("this NemoChonk engine runs only a subrange of layers (no head)".into());
+        }
+        for shard in &mut self.shards {
+            let k_shard = top_k.min(shard.vocab_rows);
+            shard.gpu.muse_topk_rows(
+                shard.work.logits.base(),
+                1,
+                shard.vocab_rows as u64,
+                k_shard as u64,
+                shard.vocab_first as u32,
+                &shard.work.topk_scratch,
+                shard.work.topk_out.base(),
+                shard.work.topk_out.at(k_shard),
+            )?;
+            shard.gpu.read_start(&shard.work.topk_out, 0, (k_shard * 2 * 4) as u64)?;
+        }
+        let mut out = Vec::with_capacity(top_k * self.shards.len());
+        for shard in &mut self.shards {
+            let k_shard = top_k.min(shard.vocab_rows);
+            let pack = &mut shard.topk_host[..k_shard * 2];
+            shard.gpu.read_finish(pack)?;
+            for j in 0..k_shard {
+                let id = pack[k_shard + j];
+                if id != u32::MAX {
+                    out.push((f32::from_bits(pack[j]), id));
+                }
+            }
+        }
+        out.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        out.truncate(top_k);
+        Ok(out)
+    }
+
+    /// Single-step / prefill decode fast path returning sorted top-`top_k` `(logit, token_id)` and
+    /// exact softmax partition sum `Z` for the last token computed on GPU.
+    pub fn forward_top_p(&mut self, tokens: &[u32], top_k: usize, temperature: f64) -> Result<(Vec<(f32, u32)>, f64)> {
+        if top_k == 0 || top_k > 64 {
+            return Err(format!("NemoChonk forward_top_p expects 1..=64, got {top_k}"));
+        }
+        if !(temperature.is_finite() && temperature > 0.0) {
+            return Err(format!("NemoChonk forward_top_p invalid temperature {temperature}"));
+        }
+        if !self.pass_run(tokens, None)? {
+            return Err("this NemoChonk engine runs only a subrange of layers (no head)".into());
+        }
+        let inv_temp = (1.0 / temperature) as f32;
+        for shard in &mut self.shards {
+            let k_shard = top_k.min(shard.vocab_rows);
+            let z_off = k_shard * 2;
+            shard.gpu.muse_topk_rows_z(
+                shard.work.logits.base(),
+                1,
+                shard.vocab_rows as u64,
+                k_shard as u64,
+                shard.vocab_first as u32,
+                inv_temp,
+                &shard.work.topk_scratch,
+                shard.work.topk_out.base(),
+                shard.work.topk_out.at(k_shard),
+                shard.work.topk_out.at(z_off),
+            )?;
+            shard.gpu.read_start(&shard.work.topk_out, 0, ((z_off + 1) * 4) as u64)?;
+        }
+        let mut out = Vec::with_capacity(top_k * self.shards.len());
+        let mut shard_mz = Vec::with_capacity(self.shards.len());
+        for shard in &mut self.shards {
+            let k_shard = top_k.min(shard.vocab_rows);
+            let z_off = k_shard * 2;
+            let pack = &mut shard.topk_host[..z_off + 1];
+            shard.gpu.read_finish(pack)?;
+            shard_mz.push((f32::from_bits(pack[0]), f32::from_bits(pack[z_off])));
+            for j in 0..k_shard {
+                let id = pack[k_shard + j];
+                if id != u32::MAX {
+                    out.push((f32::from_bits(pack[j]), id));
+                }
+            }
+        }
+        out.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        out.truncate(top_k);
+        let mut total_z = 0.0f64;
+        if let Some(&(global_max, _)) = out.first() {
+            let gm = f64::from(global_max);
+            for &(m_s, z_s) in &shard_mz {
+                if z_s > 0.0 && m_s.is_finite() {
+                    total_z += f64::from(z_s) * ((f64::from(m_s) - gm) / temperature).exp();
+                }
+            }
+        }
+        Ok((out, total_z))
+    }
+
     /// Run this engine's layers over `tokens` (or continue from `incoming_streams` `[n, 3, width]`
     /// handed over from an earlier layer-split engine). Returns `Some(logits)` if this engine
     /// owns the output head, else `None` (call `read_streams` to hand off to the next engine).
     pub fn pass(&mut self, tokens: &[u32], incoming_streams: Option<&[f32]>) -> Result<Option<Vec<f32>>> {
+        if !self.pass_run(tokens, incoming_streams)? {
+            return Ok(None);
+        }
+        let mut logits = vec![0.0f32; self.hp.vocabulary];
+        for shard in &mut self.shards {
+            let slice = &mut logits[shard.vocab_first..shard.vocab_first + shard.vocab_rows];
+            shard.gpu.read_buffer(&shard.work.logits, 0, slice)?;
+        }
+        Ok(Some(logits))
+    }
+
+    fn pass_run(&mut self, tokens: &[u32], incoming_streams: Option<&[f32]>) -> Result<bool> {
         let n = tokens.len();
         if n == 0 || n > self.settings.batch {
             return Err(format!("NemoChonk pass expects 1..={} tokens, got {n}", self.settings.batch));
@@ -1275,12 +1520,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
             self.position += 1;
             self.history.push(tokens[0]);
-            let mut logits = vec![0.0f32; self.hp.vocabulary];
-            for shard in &mut self.shards {
-                let slice = &mut logits[shard.vocab_first..shard.vocab_first + shard.vocab_rows];
-                shard.gpu.read_buffer(&shard.work.logits, 0, slice)?;
-            }
-            return Ok(Some(logits));
+            return Ok(true);
         }
 
         if incoming_streams.is_none() {
@@ -1300,15 +1540,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
         // Final head on last row if this engine holds the head.
         if self.shards[0].output.is_none() {
-            return Ok(None);
+            return Ok(false);
         }
-        let mut logits = vec![0.0f32; self.hp.vocabulary];
         self.run_head(n)?;
-        for shard in &mut self.shards {
-            let slice = &mut logits[shard.vocab_first..shard.vocab_first + shard.vocab_rows];
-            shard.gpu.read_buffer(&shard.work.logits, 0, slice)?;
-        }
-        Ok(Some(logits))
+        Ok(true)
     }
 
     /// Full 1-token decode body (repeat_rows + all layers + output head) — 100% graph-capturable.
@@ -1514,6 +1749,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
         // 3. Token mixer: GDP or MQA (+ Lightning Indexer when n_kv > 2048).
         let multi = self.shards.len() > 1;
+        let linked = self.linked;
+        let fused_out_sum = n == 1 && multi && linked && hp.width <= 8192;
         match hp.layers[l].attention {
             AttentionKind::Gdp => {
                 for shard in &mut self.shards {
@@ -1564,8 +1801,20 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         scratch,
                         shard.work.gdp_out.base(),
                     )?;
-                    let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
-                    linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.gdp_out.base(), lw.attn_output.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                    if fused_out_sum {
+                        shard.gpu.linear_link_sum_set(
+                            &lw.attn_output.buffer,
+                            lw.attn_output.kind,
+                            lw.attn_output.rows,
+                            lw.attn_output.cols,
+                            shard.work.gdp_out.base(),
+                            shard.work.sub_part.base(),
+                            shard.work.sub_out.base(),
+                        )?;
+                    } else {
+                        let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
+                        linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.gdp_out.base(), lw.attn_output.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                    }
                 }
             }
             AttentionKind::Mqa => {
@@ -1685,16 +1934,27 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         scratch,
                         shard.work.mqa_out.base(),
                     )?;
-                    let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
-                    linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.mqa_out.base(), lw.attn_output.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                    if fused_out_sum {
+                        shard.gpu.linear_link_sum_set(
+                            &lw.attn_output.buffer,
+                            lw.attn_output.kind,
+                            lw.attn_output.rows,
+                            lw.attn_output.cols,
+                            shard.work.mqa_out.base(),
+                            shard.work.sub_part.base(),
+                            shard.work.sub_out.base(),
+                        )?;
+                    } else {
+                        let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
+                        linear_opt(&mut shard.gpu, &lw.attn_output, shard.work.mqa_out.base(), lw.attn_output.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                    }
                 }
             }
         }
 
-        let linked = self.linked;
         let link_cap = DECODE_ROWS * hp.width;
-        if multi {
-            sum_shards(&mut self.shards, linked, link_cap, n, w as usize, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
+        if multi && !fused_out_sum {
+            sum_shards(&mut self.shards, linked, link_cap, n, w as usize, half, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
         }
 
         // 4. Post-attention HC 3x3 mix + write.
@@ -1735,11 +1995,23 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         hp.relu_clamp,
                         shard.work.ffn_hidden.base(),
                     )?;
-                    let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
-                    linear_opt(&mut shard.gpu, dn, shard.work.ffn_hidden.base(), dn.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                    if fused_out_sum {
+                        shard.gpu.linear_link_sum_set(
+                            &dn.buffer,
+                            dn.kind,
+                            dn.rows,
+                            dn.cols,
+                            shard.work.ffn_hidden.base(),
+                            shard.work.sub_part.base(),
+                            shard.work.sub_out.base(),
+                        )?;
+                    } else {
+                        let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
+                        linear_opt(&mut shard.gpu, dn, shard.work.ffn_hidden.base(), dn.cols, n as u64, dst, w, &shard.work.scratch, half)?;
+                    }
                 }
-                if multi {
-                    sum_shards(&mut self.shards, linked, link_cap, n, w as usize, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
+                if multi && !fused_out_sum {
+                    sum_shards(&mut self.shards, linked, link_cap, n, w as usize, half, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
                 }
                 for shard in &mut self.shards {
                     let lw = &shard.layers[&l];
@@ -1965,7 +2237,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
                 // 5c. All-reduce routed [n, 768] across TP shards (only 3 KiB on decode!).
                 if multi {
-                    sum_shards(&mut self.shards, linked, link_cap, n, hp.latent_size, |s| (s.work.routed_part.base() as P, s.work.routed_sum.base()))?;
+                    sum_shards(&mut self.shards, linked, link_cap, n, hp.latent_size, half, |s| (s.work.routed_part.base() as P, s.work.routed_sum.base()))?;
                 }
 
                 // 5d. routed_norm (768) -> latent_up (768 -> 3072) + shared_out -> HC write.
@@ -1988,7 +2260,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     }
                 }
                 if multi {
-                    sum_shards(&mut self.shards, linked, link_cap, n, w as usize, |s| (s.work.shared_out.base() as P, s.work.sub_out.base()))?;
+                    sum_shards(&mut self.shards, linked, link_cap, n, w as usize, half, |s| (s.work.shared_out.base() as P, s.work.sub_out.base()))?;
                 }
                 for shard in &mut self.shards {
                     let lw = &shard.layers[&l];
@@ -2008,6 +2280,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
     }
 
     pub fn snapshot(&mut self) -> Result<Snapshot> {
+        self.snapshot_with_base(None)
+    }
+
+    pub fn snapshot_with_base(&mut self, base: Option<&Snapshot>) -> Result<Snapshot> {
         let pos = self.position;
         let gdp_layers: Vec<usize> = self.shards[0].gdp.keys().copied().collect();
         let mqa_layers: Vec<usize> = self.shards[0].mqa.keys().copied().collect();
@@ -2026,19 +2302,28 @@ impl<'a, T: Tensors> Engine<'a, T> {
             gdp.push(per_shard);
         }
 
-        let kv_bytes = pos * self.hp.head_dim * 2;
-        let ik_bytes = pos * self.hp.index_dim * 2;
+        let base_ok = base.filter(|b| {
+            b.lineage != 0
+                && b.lineage == self.lineage
+                && b.position <= pos
+                && b.mqa.len() == mqa_layers.len()
+                && self.history.starts_with(&b.history)
+        });
+        let kv_rb = self.hp.head_dim * 2;
+        let ik_rb = self.hp.index_dim * 2;
         let mut mqa = Vec::with_capacity(mqa_layers.len());
         let shard0 = &mut self.shards[0];
-        for l in mqa_layers {
+        for (mi, l) in mqa_layers.into_iter().enumerate() {
             let st = &shard0.mqa[&l];
-            let kb = st.k_cache.read_prefix(&mut shard0.gpu, kv_bytes)?;
-            let vb = st.v_cache.read_prefix(&mut shard0.gpu, kv_bytes)?;
-            let ikb = st.idx_k_cache.read_prefix(&mut shard0.gpu, ik_bytes)?;
+            let base_mqa = base_ok.map(|b| &b.mqa[mi]);
+            let kb = MqaBuf::capture_incremental(&st.k_cache, &mut shard0.gpu, pos, kv_rb, base_mqa.map(|m| &m.0))?;
+            let vb = MqaBuf::capture_incremental(&st.v_cache, &mut shard0.gpu, pos, kv_rb, base_mqa.map(|m| &m.1))?;
+            let ikb = MqaBuf::capture_incremental(&st.idx_k_cache, &mut shard0.gpu, pos, ik_rb, base_mqa.map(|m| &m.2))?;
             mqa.push((kb, vb, ikb));
         }
 
         Ok(Snapshot {
+            lineage: self.lineage,
             position: pos,
             history: self.history.clone(),
             gdp,
@@ -2055,6 +2340,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
         if snap.position > self.settings.context {
             return Err("nemochonk snapshot position exceeds context".into());
         }
+        let same_lineage_rewind = snap.lineage != 0
+            && snap.lineage == self.lineage
+            && snap.position <= self.position
+            && self.history.starts_with(&snap.history);
         for (idx, l) in gdp_layers.into_iter().enumerate() {
             if snap.gdp[idx].len() != self.shards.len() {
                 return Err("nemochonk snapshot TP shard count mismatch".into());
@@ -2066,14 +2355,21 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 shard.gpu.write_buffer(&st.conv_history, 0, cb)?;
             }
         }
-        for (idx, l) in mqa_layers.into_iter().enumerate() {
-            let (kb, vb, ikb) = &snap.mqa[idx];
-            for shard in &mut self.shards {
-                let st = &shard.mqa[&l];
-                st.k_cache.write_prefix(&mut shard.gpu, kb)?;
-                st.v_cache.write_prefix(&mut shard.gpu, vb)?;
-                st.idx_k_cache.write_prefix(&mut shard.gpu, ikb)?;
+        if !same_lineage_rewind {
+            for (idx, l) in mqa_layers.into_iter().enumerate() {
+                let (kb, vb, ikb) = &snap.mqa[idx];
+                for shard in &mut self.shards {
+                    let st = &shard.mqa[&l];
+                    kb.for_each_chunk(|off, data| st.k_cache.write_range(&mut shard.gpu, off, data))?;
+                    vb.for_each_chunk(|off, data| st.v_cache.write_range(&mut shard.gpu, off, data))?;
+                    ikb.for_each_chunk(|off, data| st.idx_k_cache.write_range(&mut shard.gpu, off, data))?;
+                }
             }
+            self.lineage = if snap.lineage != 0 {
+                snap.lineage
+            } else {
+                NEXT_LINEAGE.fetch_add(1, Ordering::Relaxed)
+            };
         }
         self.position = snap.position;
         self.history = snap.history.clone();
@@ -2160,5 +2456,49 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
     pub fn devices_per_expert(&self) -> usize {
         self.shards.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paged_mqa_snapshot_wire_roundtrip() {
+        let rows = MQA_PAGE_ROWS + 37;
+        let kv_rb = 16usize;
+        let ik_rb = 8usize;
+        let k_data: Vec<u8> = (0..rows * kv_rb).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+        let v_data: Vec<u8> = (0..rows * kv_rb).map(|i| (i.wrapping_mul(17) & 0xff) as u8).collect();
+        let ik_data: Vec<u8> = (0..rows * ik_rb).map(|i| (i.wrapping_mul(13) & 0xff) as u8).collect();
+        let snap = Snapshot {
+            lineage: 7,
+            position: rows,
+            history: (0..rows as u32).collect(),
+            gdp: vec![vec![(vec![1u8, 2, 3, 4], vec![5u8, 6, 7, 8])]],
+            mqa: vec![(
+                MqaBuf::from_flat(k_data.clone(), rows, kv_rb),
+                MqaBuf::from_flat(v_data.clone(), rows, kv_rb),
+                MqaBuf::from_flat(ik_data.clone(), rows, ik_rb),
+            )],
+        };
+        assert_eq!(snap.mqa[0].0.pages.len(), 1);
+        assert_eq!(snap.mqa[0].0.tail.len(), 37 * kv_rb);
+        let wire = snap.to_bytes().expect("serialize");
+        let back = Snapshot::from_bytes(&wire).expect("deserialize");
+        assert_eq!(back.position, rows);
+        assert_eq!(back.lineage, 0);
+        assert_eq!(back.history, snap.history);
+        assert_eq!(back.gdp, snap.gdp);
+        assert_eq!(back.mqa[0].0.pages.len(), 1);
+        let mut flat_k = Vec::new();
+        back.mqa[0].0.extend_into(&mut flat_k);
+        assert_eq!(flat_k, k_data);
+        let mut flat_v = Vec::new();
+        back.mqa[0].1.extend_into(&mut flat_v);
+        assert_eq!(flat_v, v_data);
+        let mut flat_ik = Vec::new();
+        back.mqa[0].2.extend_into(&mut flat_ik);
+        assert_eq!(flat_ik, ik_data);
     }
 }

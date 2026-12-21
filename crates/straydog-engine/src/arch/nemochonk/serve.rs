@@ -96,6 +96,25 @@ impl served::Engines for Engines {
         Err("no NemoChonk engines placed".into())
     }
 
+    fn forward_top(&mut self, tokens: &[u32], top_k: usize) -> Result<Option<Vec<(f32, u32)>>, String> {
+        if self.engines.len() != 1 || top_k == 0 || top_k > 64 {
+            return Ok(None);
+        }
+        self.engines[0].forward_top(tokens, top_k).map(Some)
+    }
+
+    fn forward_top_p(
+        &mut self,
+        tokens: &[u32],
+        top_k: usize,
+        temperature: f64,
+    ) -> Result<Option<(Vec<(f32, u32)>, f64)>, String> {
+        if self.engines.len() != 1 || top_k == 0 || top_k > 64 || !(temperature.is_finite() && temperature > 0.0) {
+            return Ok(None);
+        }
+        self.engines[0].forward_top_p(tokens, top_k, temperature).map(Some)
+    }
+
     fn reset(&mut self) {
         for engine in &mut self.engines {
             engine.reset();
@@ -215,8 +234,10 @@ impl served::Engines for Engines {
             }
             return Ok(());
         }
-        let snaps: Vec<Snapshot> = self.engines.iter_mut().map(Engine::snapshot).collect::<Result<_, _>>()?;
-        let required: u64 = snaps.iter().map(Snapshot::bytes).sum();
+        let prev_slot = self.saved[slot].take();
+        self.order.retain(|&h| h != slot);
+        let pos = self.engines[0].position();
+        let required = snapshot_bytes_at(&self.hp, 0..self.hp.layers.len(), pos);
         let kept = self.kept.filter(|&k| k != slot);
         let held: Vec<(usize, u64)> = self
             .order
@@ -228,8 +249,21 @@ impl served::Engines for Engines {
         let Some(given_up) = evictions(&held, required, self.budget) else {
             return Ok(());
         };
-        self.saved[slot] = None;
-        self.order.retain(|&h| h != slot);
+        let mut snaps = Vec::with_capacity(self.engines.len());
+        for (ei, engine) in self.engines.iter_mut().enumerate() {
+            let lin = engine.lineage();
+            let hist = engine.history();
+            let base = self
+                .saved
+                .iter()
+                .flatten()
+                .chain(prev_slot.iter())
+                .filter_map(|v| v.get(ei))
+                .filter(|s| s.lineage() == lin && s.position() <= pos && hist.starts_with(s.history()))
+                .max_by_key(|s| s.position());
+            snaps.push(engine.snapshot_with_base(base)?);
+        }
+        drop(prev_slot);
         for old in given_up {
             self.saved[old] = None;
             self.order.retain(|&h| h != old);
@@ -298,18 +332,19 @@ impl served::Engines for Engines {
     }
 }
 
-fn pick_batch(settings: &Settings, min_budget: u64) -> usize {
-    let max_for_vram = if min_budget >= (24 << 30) {
+fn pick_batch(settings: &Settings, min_budget: u64, context: usize) -> usize {
+    let default_for_vram = if min_budget >= (24 << 30) {
         1024
     } else if min_budget >= (12 << 30) {
         512
     } else {
         256
     };
+    let cap = context.clamp(16, 4096);
     if settings.batch > 0 {
-        settings.batch.clamp(16, max_for_vram)
+        settings.batch.clamp(16, cap)
     } else {
-        max_for_vram
+        default_for_vram.min(cap)
     }
 }
 
@@ -338,7 +373,8 @@ pub fn place(
     }
 
     let min_vram = settings.vram_bytes.iter().copied().min().unwrap_or(0);
-    let batch = pick_batch(settings, min_vram);
+    let requested_batch = pick_batch(settings, min_vram, settings.context);
+    let mut batch = requested_batch;
     let layers = hp.layers.len();
     let parts = settings.devices.len();
 
@@ -351,7 +387,7 @@ pub fn place(
             FfnKind::None => true,
         });
 
-    let probe_settings = EngineSettings {
+    let mut probe_settings = EngineSettings {
         context: settings.context,
         batch,
         layers: 0..layers,
@@ -369,30 +405,53 @@ pub fn place(
         let mode = if tp_divisible {
             let (lay_tp, _) = expert_layout(&hp, &files, 0..layers, 0, parts, true)?;
             let res_exp_bytes = lay_tp.slot_bytes() * (hp.moe_layers() * hp.experts + 32) as u64;
-            let fixed_vram_kv = fixed_vram_bytes(&hp, &files, &probe_settings, parts, true);
-            let fits_vram_kv = settings
-                .vram_bytes
-                .iter()
-                .all(|&b| b.saturating_sub(RESERVE) >= fixed_vram_kv.saturating_add(res_exp_bytes));
-            if fits_vram_kv {
-                Some(false) // resident TP with KV in VRAM
-            } else {
-                let fixed_host_kv = fixed_vram_bytes(&hp, &files, &probe_settings, parts, false);
-                let fits_host_kv = settings
+            let try_fit = |b: usize, kv_in_vram: bool| -> bool {
+                let mut ps = probe_settings.clone();
+                ps.batch = b;
+                let fixed = fixed_vram_bytes(&hp, &files, &ps, parts, kv_in_vram);
+                settings
                     .vram_bytes
                     .iter()
-                    .all(|&b| b.saturating_sub(RESERVE) >= fixed_host_kv.saturating_add(res_exp_bytes));
-                if fits_host_kv {
-                    Some(true) // resident TP with mapped pinned host KV (e.g. 1M context on 2x32 GiB)
-                } else {
-                    None
+                    .all(|&v| v.saturating_sub(RESERVE) >= fixed.saturating_add(res_exp_bytes))
+            };
+            // If an explicit large `--batch-size` (> 1024) overflows resident VRAM, step down before spilling KV.
+            let mut picked_mode = None;
+            if try_fit(batch, true) {
+                picked_mode = Some(false);
+            } else if batch > 1024 {
+                for smaller in [2048usize, 1024] {
+                    if batch > smaller && try_fit(smaller, true) {
+                        batch = smaller;
+                        picked_mode = Some(false);
+                        break;
+                    }
                 }
             }
+            if picked_mode.is_none() {
+                if try_fit(batch, false) {
+                    picked_mode = Some(true);
+                } else if batch > 1024 {
+                    for smaller in [2048usize, 1024] {
+                        if batch > smaller && try_fit(smaller, false) {
+                            batch = smaller;
+                            picked_mode = Some(true);
+                            break;
+                        }
+                    }
+                }
+            }
+            picked_mode
         } else {
             None
         };
         (mode, sb1)
     };
+    probe_settings.batch = batch;
+    if settings.batch > 0 && batch != requested_batch {
+        eprintln!(
+            "WARN Straydog NemoChonk: clamped requested --batch-size {requested_batch} to {batch} to fit resident VRAM"
+        );
+    }
 
     let files: &'static Pinned = Box::leak(Box::new(files));
     let reader = Arc::new(Reader::new(8));
