@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use straydog_engine::arch::deepseek41::serve::CHECKPOINT_BYTES;
 use straydog_engine::arch::served::{HOST_OTHER, HOST_SHARE, RESERVE};
-use straydog_engine::bundle::{self, Asset, Footprint, Id, DEEPSEEK, DEEPSEEK_1214, INKLING, ISTA, MODEL, QWEN4, UNSLOTH};
+use straydog_engine::bundle::{self, Asset, Footprint, Id, DEEPSEEK, DEEPSEEK_1214, INKLING, ISTA, MODEL, MUSE_GLIMMER, NEMOCHONK, QWEN4, UNSLOTH};
 use straydog_engine::model::{checkpoint_bytes, partial_slot_bytes, SCARCE_ROW_CACHE, STARTING_KV};
 use straydog_engine::rows::{auto_budget as row_cache_budget, DEFAULT_CACHE_BYTES};
 use straydog_engine::shape::Shape;
@@ -25,7 +25,7 @@ pub const DEFAULT_CONTEXT: u64 = 262_144;
 /// DeepSeek-V4.1-Flash-1214's UD-IQ1_M and UD-IQ2_XXS first, then DeepSeek-V4.1-Flash-1017's (retired, [`bundle::RETIRED`]: UD-IQ1_M,
 /// the size of ISTA-DASLab's IQ2_XXS, and UD-IQ2_XXS, then ISTA-DASLab's two); then Qwen3.8-Flash-Next's, Unsloth's and then
 /// ISTA-DASLab's, each from the most exact quantization to the smallest; then Qwen4-35B-A3B's ([`RECOMMENDED_LAST`]).
-pub const ORDER: [Id; 17] = [
+pub const ORDER: [Id; 20] = [
     Id { model: DEEPSEEK_1214, provider: UNSLOTH, quant: "UD-IQ1_M" },
     Id { model: DEEPSEEK_1214, provider: UNSLOTH, quant: "UD-IQ2_XXS" },
     Id { model: DEEPSEEK, provider: UNSLOTH, quant: "UD-IQ1_M" },
@@ -43,6 +43,9 @@ pub const ORDER: [Id; 17] = [
     Id { model: QWEN4, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
     Id { model: INKLING, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
     Id { model: INKLING, provider: UNSLOTH, quant: "UD-Q8_K_XL" },
+    Id { model: MUSE_GLIMMER, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
+    Id { model: MUSE_GLIMMER, provider: UNSLOTH, quant: "Q8_0" },
+    Id { model: NEMOCHONK, provider: UNSLOTH, quant: "UD-Q4_K_XL" },
 ];
 
 /// A file a model can do without, which `setup` offers to add.
@@ -138,6 +141,11 @@ impl Entry {
             sidecars.push(Sidecar { kind: Extra::Dspark, label: "DSpark drafter", purpose: "faster replies", file: source.asset.name,
                                     download: bytes, kept: bytes, tree: tree(bytes), scratch: 0 });
         }
+        if let Some(source) = bundle::dflash_gguf_source(id)? {
+            let bytes = source.asset.bytes;
+            sidecars.push(Sidecar { kind: Extra::Dflash, label: "DFlash2 drafter", purpose: "faster replies", file: source.asset.name,
+                                    download: bytes, kept: bytes, tree: tree(bytes), scratch: 0 });
+        }
         if let Some(source) = bundle::mmproj_source(id)? {
             let bytes = source.asset.bytes;
             sidecars.push(Sidecar { kind: Extra::Vision, label: "vision encoder", purpose: "image input", file: source.asset.name,
@@ -198,10 +206,14 @@ impl Entry {
         self.sidecars.iter().filter(|sidecar| chosen.contains(&sidecar.kind))
     }
 
-    /// The sidecars worth adding unless the person says no: all of them except `Extra::Dflash`,
-    /// which is an alternative Qwen3.8 drafter chosen with `--dflash` instead of `Extra::Mtp`.
+    /// The sidecars worth adding unless the person says no: all of them except Qwen's opt-in `Extra::Dflash`
+    /// (chosen with `--dflash` instead of `Extra::Mtp`). On-demand prebuilt DFlash2 GGUFs (Muse-Glimmer) are on by default.
     pub fn default_extras(&self) -> Vec<Extra> {
-        self.sidecars.iter().map(|sidecar| sidecar.kind).filter(|&kind| kind != Extra::Dflash).collect()
+        self.sidecars
+            .iter()
+            .map(|sidecar| sidecar.kind)
+            .filter(|&kind| kind != Extra::Dflash || self.id.is_on_demand())
+            .collect()
     }
 
     /// Whether setup offers it: in its menu and list, and as its recommendation. A retired model's bundle ([`bundle::RETIRED`])
@@ -266,9 +278,10 @@ impl Entry {
             let places = match sidecar.kind {
                 Extra::Dspark => bundle::dspark_directories(&place.bundle),
                 // (Qwen3.8's serves every quantization, from the folder above theirs)
-                // (Inkling-2-Mini's projector: in the bundle's mmproj folder or beside it)
+                // (Inkling-2-Mini's / Muse-Glimmer's projector: in the bundle's mmproj folder or beside it)
                 Extra::Vision => [Some(place.bundle.clone()), place.bundle.parent().map(Path::to_path_buf)].into_iter().flatten()
                     .chain(bundle::mmproj_directories(&place.bundle)).collect(),
+                Extra::Dflash if self.id.is_on_demand() => bundle::dflash_gguf_directories(&place.bundle),
                 Extra::Mtp | Extra::Dflash => vec![place.drafter.clone()],
             };
             present += places.iter().map(|directory| on_disk(&directory.join(&sidecar.file), sidecar.kept)).max().unwrap_or(0);
@@ -507,6 +520,34 @@ fn partial_room(entry: &Entry, budgets: &[u64], context: u64) -> Option<u64> {
 /// it. Qwen3.8: what a partial placement takes, its slots few. Its K/V, in host memory, costs VRAM only for
 /// the indexers, whose whole context a smaller budget cannot grow to: at 16384 tokens the least is 0.4 GiB
 /// under 262144's.
+/// Muse-Glimmer-1.5-30B per-GPU working memory (SWA rings + work/scratch + DFlash2 overhead, no RESERVE).
+fn muse_per_gpu(entry: &Entry, parts: u64, context: u64) -> u64 {
+    let dflash = entry.sidecar(Extra::Dflash).map_or(0, |s| s.kept.saturating_sub(210 << 20)) / parts;
+    let swa_and_work = gib_hundredths(220);
+    entry.footprint.dense / parts + entry.footprint.state_per_token * context / parts + dflash + swa_and_work + RESERVE
+}
+
+/// Minimum single-GPU VRAM floor for Muse-Glimmer-1.5-30B with host-staged FFN spillover (non-FFN weights +
+/// two FFN staging slots + SWA rings + work buffers + RESERVE).
+fn muse_spill_floor(entry: &Entry) -> u64 {
+    // Non-FFN weights (embeddings + 52x attn + lm_head) are ~19% of dense; two FFN staging slots are ~3.5%.
+    let resident_weights = entry.footprint.dense / 4;
+    resident_weights + gib_hundredths(200) + RESERVE
+}
+
+/// NemoChonk-Nano-95B-A7B-Preview per-GPU full-resident VRAM (weights + state + GDP recurrent + work + RESERVE).
+fn nemochonk_resident_per_gpu(entry: &Entry, parts: u64, context: u64, host_kv: bool) -> u64 {
+    let state = if host_kv { 0 } else { entry.footprint.state_per_token * context };
+    (entry.footprint.dense + entry.footprint.experts) / parts + state + gib_hundredths(180) + RESERVE
+}
+
+/// Minimum VRAM floor for NemoChonk-Nano-95B-A7B-Preview single-GPU / layer-split streaming (dense + 64 expert slots + work + RESERVE).
+fn nemochonk_stream_floor(entry: &Entry, gpus: usize) -> u64 {
+    let parts = gpus.max(1) as u64;
+    let min_slots = entry.footprint.experts / (28 * 512) * 64;
+    entry.footprint.dense / parts + min_slots + gib_hundredths(180) + RESERVE
+}
+
 pub fn min_vram(entry: &Entry, gpus: usize, context: u64) -> u64 {
     if entry.architecture == "deepseek41" {
         return counted(entry, gpus, context) + gpus as u64 * working(&entry.architecture).arena;
@@ -515,6 +556,14 @@ pub fn min_vram(entry: &Entry, gpus: usize, context: u64) -> u64 {
         // (whole on one or two GPUs, or partially resident on the first: the less of the two)
         let parts = inkling_gpus(gpus);
         return (inkling_per_gpu(entry, parts, context) * parts).min(inkling_partial_floor(entry, context) + INKLING_MIN_EXPERTS);
+    }
+    if entry.architecture == straydog_engine::arch::muse_glimmer::ARCHITECTURE {
+        let parts = gpus.clamp(1, 2) as u64;
+        return (muse_per_gpu(entry, parts, context) * parts).min(muse_spill_floor(entry));
+    }
+    if entry.architecture == straydog_engine::arch::nemochonk::ARCHITECTURE {
+        let parts = gpus.clamp(1, 2) as u64;
+        return (nemochonk_resident_per_gpu(entry, parts, context, true) * parts).min(nemochonk_stream_floor(entry, gpus) * gpus.max(1) as u64);
     }
     const STEP: u64 = 16 << 20;
     let least = (1..(1 << 16)).map(|steps| steps * STEP).find(|&budget| partial_room(entry, &vec![budget; gpus], context).is_some());
@@ -581,6 +630,52 @@ fn fit_on(windows: bool, entry: &Entry, machine: &Machine, context: u64) -> Fit 
             }
         }
         return Fit::TooLittleVram { needs: (floor + machine.gpus.first().map_or(0, |gpu| margin_on(windows, gpu.total))).min(per_gpu * parts + margins), has };
+    }
+    if entry.architecture == straydog_engine::arch::muse_glimmer::ARCHITECTURE {
+        let parts = gpus.clamp(1, 2) as u64;
+        let per_gpu = muse_per_gpu(entry, parts, context);
+        let margins: u64 = machine.gpus.iter().take(parts as usize).map(|gpu| margin_on(windows, gpu.total)).sum();
+        let has: u64 = machine.gpus.iter().take(parts as usize).map(free_for_auto).sum();
+        if budgets.iter().take(parts as usize).all(|&b| b >= per_gpu) {
+            return Fit::Vram;
+        }
+        // Single-GPU host-staged FFN spillover (full KV + trailing FFN layers in host RAM).
+        let floor = muse_spill_floor(entry);
+        let first = budgets[0];
+        if first >= floor {
+            let room = first - floor;
+            let ffn_total = entry.footprint.dense.saturating_sub(entry.footprint.dense / 4);
+            let beyond = ffn_total.saturating_sub(room);
+            let host_need = beyond.saturating_add(state).saturating_add(2 << 30);
+            if host_need <= share.saturating_sub(HOST_OTHER) {
+                return if beyond == 0 { Fit::Vram } else { Fit::Ram(beyond) };
+            }
+        }
+        return Fit::TooLittleVram {
+            needs: (floor + machine.gpus.first().map_or(0, |gpu| margin_on(windows, gpu.total))).min(per_gpu * parts + margins),
+            has,
+        };
+    }
+    if entry.architecture == straydog_engine::arch::nemochonk::ARCHITECTURE {
+        let parts = gpus.clamp(1, 2) as u64;
+        let per_gpu_vram_kv = nemochonk_resident_per_gpu(entry, parts, context, false);
+        let per_gpu_host_kv = nemochonk_resident_per_gpu(entry, parts, context, true);
+        if budgets.iter().take(parts as usize).all(|&b| b >= per_gpu_vram_kv) {
+            return Fit::Vram;
+        }
+        if budgets.iter().take(parts as usize).all(|&b| b >= per_gpu_host_kv)
+            && state.saturating_add(CHECKPOINT_BYTES) <= share.saturating_sub(HOST_OTHER)
+        {
+            return Fit::Vram;
+        }
+        let floor = nemochonk_stream_floor(entry, gpus);
+        if budgets.iter().all(|&b| b >= floor) {
+            let room: u64 = budgets.iter().map(|&b| b.saturating_sub(floor)).sum();
+            let beyond = entry.footprint.experts.saturating_sub(room);
+            let host = share.saturating_sub(HOST_OTHER + CHECKPOINT_BYTES + state);
+            return if beyond <= host { Fit::Ram(beyond) } else { Fit::Drive(beyond - host) };
+        }
+        return Fit::TooLittleVram { needs, has };
     }
     if entry.architecture == "deepseek41" {
         if budget < min_vram(entry, gpus, context) {
@@ -679,10 +774,9 @@ pub fn recommend_named(entries: &[Entry], fits: &[Fit]) -> Option<usize> {
     recommend_among(entries, fits, &|model| !RECOMMENDED_LAST.contains(&model)).or_else(|| recommend_among(entries, fits, &|_| true))
 }
 
-/// Models offered but recommended only where no other runs: Qwen4-35B-A3B and Inkling-2-Mini, not yet weighed against Qwen3.8 on the
-/// machines the recommendations were chosen for (on 6 GB of VRAM and 32 GB of RAM Qwen4 runs from RAM where Qwen3.8 reads from the
-/// drive; Inkling-2-Mini runs whole in VRAM only).
-const RECOMMENDED_LAST: [&str; 2] = [bundle::QWEN4, bundle::INKLING];
+/// Models offered but recommended only where no earlier model runs: Qwen4-35B-A3B, Inkling-2-Mini (retired),
+/// Muse-Glimmer-1.5-30B, and NemoChonk-Nano-95B-A7B-Preview.
+const RECOMMENDED_LAST: [&str; 4] = [bundle::QWEN4, bundle::INKLING, bundle::MUSE_GLIMMER, bundle::NEMOCHONK];
 
 /// [`recommend`]'s rule over the bundles of the models `taken` says.
 fn recommend_among(entries: &[Entry], fits: &[Fit], taken: &dyn Fn(&str) -> bool) -> Option<usize> {
@@ -738,9 +832,29 @@ pub(crate) mod tests {
         assert_eq!(ORDER.len(), bundle::BUNDLES.len());
         assert!(bundle::BUNDLES.iter().all(|pinned| ORDER.iter().filter(|offered| *offered == pinned).count() == 1));
         let entries = pinned_entries();
-        assert_eq!(models(&entries), ["DeepSeek-V4.1-Flash-1214", "DeepSeek-V4.1-Flash-1017", "Qwen3.8-Flash-Next", "Qwen4-35B-A3B", "Inkling-2-Mini"]);
+        assert_eq!(
+            models(&entries),
+            [
+                "DeepSeek-V4.1-Flash-1214",
+                "DeepSeek-V4.1-Flash-1017",
+                "Qwen3.8-Flash-Next",
+                "Qwen4-35B-A3B",
+                "Inkling-2-Mini",
+                "Muse-Glimmer-1.5-30B",
+                "NemoChonk-Nano-95B-A7B-Preview",
+            ]
+        );
         let offered: Vec<Entry> = entries.into_iter().filter(Entry::offered).collect();
-        assert_eq!(models(&offered), ["DeepSeek-V4.1-Flash-1214", "Qwen3.8-Flash-Next", "Qwen4-35B-A3B", "Inkling-2-Mini"]);
+        assert_eq!(
+            models(&offered),
+            [
+                "DeepSeek-V4.1-Flash-1214",
+                "Qwen3.8-Flash-Next",
+                "Qwen4-35B-A3B",
+                "Muse-Glimmer-1.5-30B",
+                "NemoChonk-Nano-95B-A7B-Preview",
+            ]
+        );
     }
 
     fn pinned_entries() -> Vec<Entry> {
@@ -1117,16 +1231,18 @@ pub(crate) mod tests {
     fn the_recommendation_is_the_best_class_of_the_first_model_that_runs_well() {
         let entries = pinned_entries();
         // all DeepSeek on the drive, Qwen3.8 in RAM for one bundle and in VRAM for another: Qwen3.8's in VRAM
-        // (1214: 0..2; 1017: 2..6; Qwen3.8: 6..14; Qwen4: 14; Inkling: 15..17)
+        // (1214: 0..2; 1017: 2..6; Qwen3.8: 6..14; Qwen4: 14; Inkling: 15..17; Muse-Glimmer: 17..19; NemoChonk: 19)
         let mut fits: Vec<Fit> = vec![Fit::Drive(5), Fit::Drive(5), Fit::Drive(5), Fit::Drive(5), Fit::Drive(4), Fit::Drive(3), Fit::Ram(9), Fit::Ram(8), Fit::Vram, Fit::Vram,
-                                      Fit::Ram(9), Fit::Ram(8), Fit::Vram, Fit::Vram, Fit::Drive(5), Fit::Drive(5), Fit::Drive(5)];
+                                      Fit::Ram(9), Fit::Ram(8), Fit::Vram, Fit::Vram, Fit::Drive(5), Fit::Drive(5), Fit::Drive(5), Fit::Drive(5), Fit::Drive(5), Fit::Drive(5)];
         assert_eq!(recommend(&entries, &fits), Some(8));
-        // a retired model's bundles (DeepSeek-V4.1-Flash-1017's) never, however well they run
+        // a retired model's bundles (DeepSeek-V4.1-Flash-1017's, Inkling-2-Mini's) never, however well they run
         fits[2] = Fit::Ram(1);
         fits[5] = Fit::Vram;
+        fits[15] = Fit::Vram;
         assert_eq!(recommend(&entries, &fits), Some(8));
         let mut retired = vec![Fit::NoGpu; entries.len()];
         retired[2] = Fit::Vram;
+        retired[15] = Fit::Vram;
         assert_eq!(recommend(&entries, &retired), None);
         // DeepSeek in RAM wins over Qwen3.8 in VRAM: the first model that runs well, its first bundle of the best class
         fits[0] = Fit::Ram(2);
@@ -1138,27 +1254,27 @@ pub(crate) mod tests {
         // nothing runs well: of the model reading least from the drive, the first bundle within a twentieth of its experts of that
         let bytes = |gib: u64| gib * GIB;
         let slow: Vec<Fit> = vec![Fit::Drive(bytes(20)), Fit::Drive(bytes(20)), Fit::Drive(bytes(20)), Fit::Drive(bytes(20)), Fit::Drive(bytes(19)), Fit::NoGpu, Fit::Drive(bytes(30)), Fit::Drive(bytes(18)), Fit::Drive(bytes(11)), Fit::Drive(bytes(11)),
-                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(18)), Fit::Drive(bytes(11)), Fit::Drive(bytes(10)), Fit::Drive(0), Fit::NoGpu, Fit::NoGpu];
+                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(18)), Fit::Drive(bytes(11)), Fit::Drive(bytes(10)), Fit::Drive(0), Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu];
         assert_eq!(recommend(&entries, &slow), Some(8));
         // ... or the one reading least, past that
         let wide: Vec<Fit> = vec![Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(16)), Fit::Drive(bytes(16)),
-                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(16)), Fit::Drive(bytes(10)), Fit::Ram(bytes(20)), Fit::NoGpu, Fit::NoGpu];
+                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(16)), Fit::Drive(bytes(10)), Fit::Ram(bytes(20)), Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu];
         assert_eq!(recommend(&entries, &wide), Some(13));
         // a model that reads least is chosen over the bundles of another, however near
         let other: Vec<Fit> = vec![Fit::Drive(bytes(11)), Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(11)), Fit::Drive(bytes(11)),
-                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(11)), Fit::Drive(bytes(10)), Fit::NoGpu, Fit::NoGpu, Fit::NoGpu];
+                                  Fit::Drive(bytes(30)), Fit::Drive(bytes(20)), Fit::Drive(bytes(11)), Fit::Drive(bytes(10)), Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu, Fit::NoGpu];
         assert_eq!(recommend(&entries, &other), Some(8));
         // Qwen4 (RECOMMENDED_LAST), in RAM or reading nothing from the drive, only where no other model runs
         let mut alone: Vec<Fit> = vec![Fit::NoGpu; 14];
         alone.push(Fit::Drive(0));
-        alone.extend([Fit::NoGpu, Fit::NoGpu]);
+        alone.extend(vec![Fit::NoGpu; 5]);
         assert_eq!(recommend(&entries, &alone), Some(14));
         alone[13] = Fit::Drive(bytes(40));
         assert_eq!(recommend(&entries, &alone), Some(13));
-        // Inkling-2-Mini (RECOMMENDED_LAST) in VRAM, where nothing else runs
-        let mut inkling: Vec<Fit> = vec![Fit::NoGpu; 15];
-        inkling.extend([Fit::Vram, Fit::Vram]);
-        assert_eq!(recommend(&entries, &inkling), Some(15));
+        // Muse-Glimmer-1.5-30B (RECOMMENDED_LAST) in VRAM, where nothing else runs
+        let mut muse: Vec<Fit> = vec![Fit::NoGpu; 17];
+        muse.extend([Fit::Vram, Fit::Vram, Fit::NoGpu]);
+        assert_eq!(recommend(&entries, &muse), Some(17));
     }
 
     /// Inkling-2-Mini runs whole in VRAM: a 16 GiB GPU under Windows is told what it needs for UD-Q4_K_XL (17 to 22 GiB with what
@@ -1201,5 +1317,27 @@ pub(crate) mod tests {
         assert!(min_vram(&q4, 1, 16_384) < 6 * GIB);
         assert_eq!(fit_on(false, &q8, &machine(2, 32 * GIB, 128 * GIB), 262_144), Fit::Vram);
         assert_eq!(fit_on(false, &q4, &machine(1, 32 * GIB, 128 * GIB), 131_072), Fit::Vram);
+    }
+
+    #[test]
+    fn muse_glimmer_and_nemochonk_fit_and_defaults() {
+        let muse_q4 = Entry::of(Id { model: bundle::MUSE_GLIMMER, provider: UNSLOTH, quant: "UD-Q4_K_XL" }).unwrap();
+        let muse_q8 = Entry::of(Id { model: bundle::MUSE_GLIMMER, provider: UNSLOTH, quant: "Q8_0" }).unwrap();
+        let nemo_q4 = Entry::of(Id { model: bundle::NEMOCHONK, provider: UNSLOTH, quant: "UD-Q4_K_XL" }).unwrap();
+
+        assert_eq!(muse_q4.default_extras(), [Extra::Dflash, Extra::Vision]);
+        assert_eq!(muse_q8.default_extras(), [Extra::Dflash, Extra::Vision]);
+        assert!(nemo_q4.default_extras().is_empty());
+
+        // Muse-Glimmer UD-Q4_K_XL: fits whole in VRAM on one 24 GiB GPU, spills to RAM on 12 GiB, refuses 4 GiB.
+        assert_eq!(fit_on(false, &muse_q4, &machine(1, 24 * GIB, 64 * GIB), 262_144), Fit::Vram);
+        assert!(matches!(fit_on(true, &muse_q4, &machine(1, 12 * GIB, 64 * GIB), 32_768), Fit::Ram(_)));
+        assert!(matches!(fit_on(true, &muse_q4, &machine(1, 4 * GIB, 64 * GIB), 16_384), Fit::TooLittleVram { .. }));
+        // Muse-Glimmer Q8_0: fits whole in VRAM on two 32 GiB GPUs.
+        assert_eq!(fit_on(false, &muse_q8, &machine(2, 32 * GIB, 128 * GIB), 262_144), Fit::Vram);
+
+        // NemoChonk UD-Q4_K_XL: fits whole in VRAM on two 32 GiB GPUs, streams from RAM on one 16 GiB GPU with 64 GiB RAM.
+        assert_eq!(fit_on(false, &nemo_q4, &machine(2, 32 * GIB, 128 * GIB), 262_144), Fit::Vram);
+        assert!(matches!(fit_on(false, &nemo_q4, &machine(1, 16 * GIB, 64 * GIB), 32_768), Fit::Ram(_)));
     }
 }

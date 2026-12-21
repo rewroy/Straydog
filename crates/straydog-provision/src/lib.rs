@@ -83,10 +83,11 @@ fn keep_pins_if_newer(bytes: &[u8], path: &Path, key: &[u8; 32]) -> Result<Optio
 }
 
 /// The optional files of a bundle read on demand that a fetch adds to its shards: DeepSeek-V4.1's
-/// DSpark drafter and its vision encoder (a model without either pinned has nothing to add).
+/// DSpark drafter, Muse-Glimmer's DFlash2 GGUF drafter, and vision encoders (a model without one pinned has nothing to add).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Extras {
     pub dspark: bool,
+    pub dflash: bool,
     pub vision: bool,
     /// An engram table to fetch instead of the bundle's own (its precision: Unsloth's Qwen3.8), into the model's `engram`
     /// directory beside the bundle's, where the model's bundles share it; the bundle's own table shard is then not fetched.
@@ -94,7 +95,7 @@ pub struct Extras {
 }
 
 impl Extras {
-    pub const ALL: Extras = Extras { dspark: true, vision: true, table: None };
+    pub const ALL: Extras = Extras { dspark: true, dflash: true, vision: true, table: None };
 }
 
 /// The engram table of `precision` a bundle may read instead of its own; none for its own table's precision.
@@ -134,6 +135,7 @@ pub fn fetch_extras(root: &Path, id: bundle::Id, offline: bool, data_dir: Option
         assets::fetch_with(&agent, root, &entries, offline, false, progress).map_err(|error| error.to_string())?;
         build_vision(root, id, offline || !extras.vision, progress).map_err(|error| error.to_string())?;
         fetch_dspark(root, id, offline || !extras.dspark, progress).map_err(|error| error.to_string())?;
+        fetch_dflash_gguf(root, id, offline || !extras.dflash, progress).map_err(|error| error.to_string())?;
         fetch_mmproj(root, id, offline || !extras.vision, progress).map_err(|error| error.to_string())?;
         return print_trees(root, id, &data_dir, false, progress);
     }
@@ -399,7 +401,18 @@ fn fetch_dspark(root: &Path, id: bundle::Id, offline: bool, progress: Progress) 
     assets::fetch_with(&agent, &root.join(bundle::DSPARK_DIRECTORY), &[dspark_entry(&source)], false, false, progress)
 }
 
-/// Download a model's vision projector (Inkling-2-Mini's mmproj) into `root/mmproj` when the bundle's model has one pinned and it is in
+/// Download a prebuilt DFlash2 GGUF drafter (Muse-Glimmer's) into `root/dflash` when pinned and not yet present.
+fn fetch_dflash_gguf(root: &Path, id: bundle::Id, offline: bool, progress: Progress) -> io::Result<()> {
+    let Some(source) = bundle::dflash_gguf_source(id).map_err(invalid)? else { return Ok(()) };
+    if offline || bundle::dflash_gguf_in(root, id).map_err(invalid)?.is_some() {
+        return Ok(());
+    }
+    let agent = http::agent(assets::TIMEOUT);
+    let entry = (source.asset.clone(), hf_url(&source.repository, &source.revision, &source.path));
+    assets::fetch_with(&agent, &root.join(bundle::DFLASH_DIRECTORY), &[entry], false, false, progress)
+}
+
+/// Download a model's vision projector (Inkling-2-Mini's or Muse-Glimmer's mmproj) into `root/mmproj` when the bundle's model has one pinned and it is in
 /// neither of its directories ([`bundle::mmproj_in`]) yet; with `offline`, leave it missing (the model then reads no images).
 /// Authenticated by its SHA-256 before it is published; its verity tree then authenticates it for good.
 fn fetch_mmproj(root: &Path, id: bundle::Id, offline: bool, progress: Progress) -> io::Result<()> {

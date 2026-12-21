@@ -126,6 +126,32 @@
           "state_per_token": 32768
         }
       }
+    },
+    "Muse-Glimmer-1.5-30B": {
+      "Unsloth": {
+        "UD-Q4_K_XL": {
+          "dense": 15673149440,
+          "experts": 0,
+          "tables": 0,
+          "state_per_token": 7488
+        },
+        "Q8_0": {
+          "dense": 29599844352,
+          "experts": 0,
+          "tables": 0,
+          "state_per_token": 7488
+        }
+      }
+    },
+    "NemoChonk-Nano-95B-A7B-Preview": {
+      "Unsloth": {
+        "UD-Q4_K_XL": {
+          "dense": 5447838268,
+          "experts": 47915728896,
+          "tables": 0,
+          "state_per_token": 10240
+        }
+      }
     }
   }
 }

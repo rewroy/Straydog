@@ -206,7 +206,12 @@ pub fn worker_args(settings: &Settings) -> Vec<OsString> {
         {
             // Resolve companion DFlash2 path outside the worker sandbox so sibling `dflash*`
             // folders (e.g. `../dflash-Q8_0`) remain accessible when the worker cannot list `..`.
-            if let Some(path) = straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(&settings.model, None) {
+            let found = straydog_engine::bundle::dflash_gguf_in(&settings.model, settings.bundle)
+                .ok()
+                .flatten()
+                .map(|(_, path)| path)
+                .or_else(|| straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(&settings.model, None));
+            if let Some(path) = found {
                 push("drafter", path.display().to_string());
             }
         }
@@ -216,6 +221,12 @@ pub fn worker_args(settings: &Settings) -> Vec<OsString> {
     }
     if let Some(vision) = &settings.model_vision {
         push("mmproj", vision.display().to_string());
+    } else if straydog_engine::bundle::architecture_of(settings.bundle).ok().as_deref()
+        == Some(straydog_engine::arch::muse_glimmer::ARCHITECTURE)
+    {
+        if let Ok(Some((_, path))) = straydog_engine::bundle::mmproj_in(&settings.model, settings.bundle) {
+            push("mmproj", path.display().to_string());
+        }
     }
     for (path, strength) in &settings.lora {
         push("lora", path.display().to_string());
@@ -345,15 +356,24 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
         // (the vision encoder and DSpark's drafter when they are there: their trees are among the trees then)
         files.extend(bundle::vision_source(settings.bundle)?.map(|vision| settings.model.join(&vision.asset.name)).filter(|path| path.is_file()));
         files.extend(bundle::dspark_in(&settings.model, settings.bundle)?.map(|(_, path)| path));
-        files.extend(bundle::mmproj_in(&settings.model, settings.bundle)?.map(|(_, path)| path));
         let mut directories: Vec<PathBuf> = [settings.model.clone()].into_iter().chain(tree_directory).collect();
+        if let Some((_, path)) = bundle::mmproj_in(&settings.model, settings.bundle)? {
+            if let Some(parent) = path.parent() {
+                if !directories.iter().any(|dir| dir == parent) {
+                    directories.push(parent.to_path_buf());
+                }
+            }
+            files.push(path);
+        }
         if bundle::architecture_of(settings.bundle).ok().as_deref()
             == Some(straydog_engine::arch::muse_glimmer::ARCHITECTURE)
         {
             if !settings.no_drafts {
                 let found = match settings.model_draft.as_deref() {
                     Some(explicit) => straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(explicit, None),
-                    None => straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(&settings.model, None),
+                    None => bundle::dflash_gguf_in(&settings.model, settings.bundle)?
+                        .map(|(_, path)| path)
+                        .or_else(|| straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(&settings.model, None)),
                 };
                 if let Some(path) = found {
                     if let Some(parent) = path.parent() {
