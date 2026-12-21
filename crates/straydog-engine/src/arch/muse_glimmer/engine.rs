@@ -258,6 +258,8 @@ pub(super) struct Shard {
 
 /// Number of full-attention rows per immutable shared snapshot page (4,096 rows = 576 KiB/layer at Q8_0).
 const FULL_PAGE_ROWS: usize = 4096;
+/// Number of SWA rows per immutable shared snapshot page (256 rows = 64 KiB/layer at FP16).
+const SWA_PAGE_ROWS: usize = 256;
 
 static NEXT_LINEAGE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -279,13 +281,18 @@ fn alloc_uninit_bytes(len: usize) -> Vec<u8> {
 enum LayerKv {
     /// Flat contiguous bytes (from disk `Snapshot::from_bytes` or empty layer).
     Raw(Vec<u8>),
-    /// Active sliding-window slice `[start_pos, start_pos + rows)` stored in chronological order.
-    SwaWindow {
+    /// Active sliding-window slice `[start_pos, start_pos + rows)` stored as immutable
+    /// `SWA_PAGE_ROWS`-row `Arc<Vec<u8>>` pages covering `[first_page * SWA_PAGE_ROWS, end_page * SWA_PAGE_ROWS)`
+    /// plus a trailing partial page `[end_page * SWA_PAGE_ROWS, start_pos + rows)`, so multi-turn
+    /// incremental checkpoints share 7/8 of the SWA window via O(1) `Arc::clone` with zero memcpy/page-faults.
+    SwaPaged {
         start_pos: usize,
         rows: usize,
         cache_rows: usize,
         row_bytes: usize,
-        data: Vec<u8>,
+        first_page: usize,
+        pages: Vec<Arc<Vec<u8>>>,
+        tail: Vec<u8>,
     },
     /// Full-attention prefix `[0, position)` stored as immutable `FULL_PAGE_ROWS`-row `Arc<Vec<u8>>`
     /// pages plus a trailing partial page (< `FULL_PAGE_ROWS` rows), enabling O(1) prefix sharing
@@ -301,8 +308,40 @@ impl LayerKv {
     fn len_bytes(&self) -> usize {
         match self {
             LayerKv::Raw(v) => v.len(),
-            LayerKv::SwaWindow { data, .. } => data.len(),
+            LayerKv::SwaPaged { rows, row_bytes, .. } => rows * row_bytes,
             LayerKv::Paged { total_bytes, .. } => *total_bytes,
+        }
+    }
+
+    /// Iterate contiguous chronological slices `(seq_pos, bytes)` covering `[start_pos, start_pos + rows)`.
+    fn for_each_swa_slice<'a>(&'a self, mut f: impl FnMut(usize, &'a [u8])) {
+        let LayerKv::SwaPaged { start_pos, rows, row_bytes, first_page, pages, tail, .. } = self else {
+            return;
+        };
+        if *rows == 0 || *row_bytes == 0 {
+            return;
+        }
+        let end_pos = *start_pos + *rows;
+        for (idx, page) in pages.iter().enumerate() {
+            let p_start = (*first_page + idx) * SWA_PAGE_ROWS;
+            let p_end = p_start + SWA_PAGE_ROWS;
+            let lo = (*start_pos).max(p_start);
+            let hi = end_pos.min(p_end);
+            if lo < hi {
+                let off = (lo - p_start) * *row_bytes;
+                let len = (hi - lo) * *row_bytes;
+                f(lo, &page[off..off + len]);
+            }
+        }
+        if !tail.is_empty() {
+            let tail_base = (*first_page + pages.len()) * SWA_PAGE_ROWS;
+            let lo = (*start_pos).max(tail_base);
+            let hi = end_pos;
+            if lo < hi {
+                let off = (lo - tail_base) * *row_bytes;
+                let len = (hi - lo) * *row_bytes;
+                f(lo, &tail[off..off + len]);
+            }
         }
     }
 
@@ -312,7 +351,7 @@ impl LayerKv {
                 out.extend_from_slice(&(v.len() as u64).to_le_bytes());
                 out.extend_from_slice(v);
             }
-            LayerKv::SwaWindow { start_pos, rows, cache_rows, row_bytes, data } => {
+            LayerKv::SwaPaged { rows, cache_rows, row_bytes, .. } => {
                 let saved_rows = position.min(*cache_rows);
                 let flat_len = saved_rows * *row_bytes;
                 out.extend_from_slice(&(flat_len as u64).to_le_bytes());
@@ -322,15 +361,20 @@ impl LayerKv {
                 }
                 let base = out.len();
                 out.resize(base + flat_len, 0u8);
-                let slot0 = *start_pos % *cache_rows;
-                let first_rows = (*cache_rows - slot0).min(*rows);
-                let first_bytes = first_rows * *row_bytes;
-                let dst0 = base + slot0 * *row_bytes;
-                out[dst0..dst0 + first_bytes].copy_from_slice(&data[..first_bytes]);
-                let rem_bytes = data.len() - first_bytes;
-                if rem_bytes > 0 {
-                    out[base..base + rem_bytes].copy_from_slice(&data[first_bytes..]);
-                }
+                let cr = *cache_rows;
+                let rb = *row_bytes;
+                self.for_each_swa_slice(|seq_pos, slice| {
+                    let n_rows = slice.len() / rb;
+                    let slot0 = seq_pos % cr;
+                    let first_rows = (cr - slot0).min(n_rows);
+                    let first_bytes = first_rows * rb;
+                    let dst0 = base + slot0 * rb;
+                    out[dst0..dst0 + first_bytes].copy_from_slice(&slice[..first_bytes]);
+                    let rem_bytes = slice.len() - first_bytes;
+                    if rem_bytes > 0 {
+                        out[base..base + rem_bytes].copy_from_slice(&slice[first_bytes..]);
+                    }
+                });
             }
             LayerKv::Paged { pages, tail, total_bytes } => {
                 out.extend_from_slice(&(*total_bytes as u64).to_le_bytes());
@@ -3118,11 +3162,17 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 rows: usize,
                 cache_rows: usize,
                 row_bytes: usize,
-                k: Vec<u8>,
-                v: Vec<u8>,
-                d2h_start_pos: usize,
-                d2h_rows: usize,
-                dst_off: usize,
+                first_page: usize,
+                reused_k: Vec<Arc<Vec<u8>>>,
+                reused_v: Vec<Arc<Vec<u8>>>,
+                /// `(page_buf, d2h_seq_pos, d2h_rows, dst_byte_off)`
+                new_pages_k: Vec<(Vec<u8>, usize, usize, usize)>,
+                new_pages_v: Vec<(Vec<u8>, usize, usize, usize)>,
+                tail_k: Vec<u8>,
+                tail_v: Vec<u8>,
+                tail_d2h_pos: usize,
+                tail_d2h_rows: usize,
+                tail_dst_off: usize,
             },
             Full {
                 reused_k: Vec<Arc<Vec<u8>>>,
@@ -3149,44 +3199,134 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     let win = self.hp.sliding_window.min(cache.rows);
                     let rows = capture_pos.min(win);
                     let start_pos = capture_pos - rows;
-                    let total = rows * row_b;
-                    let mut k = alloc_uninit_bytes(total);
-                    let mut v = alloc_uninit_bytes(total);
-                    let mut d2h_start_pos = start_pos;
-                    let mut d2h_rows = rows;
-                    let mut dst_off = 0usize;
-                    if let Some(b) = base {
-                        if let (
-                            LayerKv::SwaWindow { start_pos: bsp, rows: br, row_bytes: brb, data: bk, .. },
-                            LayerKv::SwaWindow { data: bv, .. },
-                        ) = (&b.kv[si][l].0, &b.kv[si][l].1)
-                        {
-                            let b_end = *bsp + *br;
-                            if *brb == row_b && b_end == b.position && start_pos >= *bsp && b_end > start_pos {
-                                let keep = b_end - start_pos;
-                                let src_off = (start_pos - *bsp) * row_b;
-                                let keep_bytes = keep * row_b;
-                                // SAFETY: both buffers are valid and non-overlapping for `keep_bytes`.
-                                unsafe {
-                                    std::ptr::copy_nonoverlapping(bk.as_ptr().add(src_off), k.as_mut_ptr(), keep_bytes);
-                                    std::ptr::copy_nonoverlapping(bv.as_ptr().add(src_off), v.as_mut_ptr(), keep_bytes);
-                                }
-                                d2h_start_pos = b_end;
-                                d2h_rows = capture_pos - b_end;
-                                dst_off = keep_bytes;
+                    let page_bytes = SWA_PAGE_ROWS * row_b;
+                    let first_page = start_pos / SWA_PAGE_ROWS;
+                    let end_page = capture_pos / SWA_PAGE_ROWS;
+                    let tail_rows = capture_pos % SWA_PAGE_ROWS;
+                    let tail_bytes = tail_rows * row_b;
+
+                    let base_swa = base.and_then(|b| match (&b.kv[si][l].0, &b.kv[si][l].1) {
+                        (
+                            LayerKv::SwaPaged {
+                                start_pos: bsp,
+                                row_bytes: brb,
+                                first_page: bfp,
+                                pages: bpk,
+                                tail: btk,
+                                ..
+                            },
+                            LayerKv::SwaPaged { pages: bpv, tail: btv, .. },
+                        ) if *brb == row_b && *bsp <= start_pos && bpk.len() == bpv.len() && btk.len() == btv.len() => {
+                            Some((b.position, *bfp, bpk, btk, bpv, btv))
+                        }
+                        _ => None,
+                    });
+
+                    let mut reused_k = Vec::with_capacity(end_page.saturating_sub(first_page));
+                    let mut reused_v = Vec::with_capacity(end_page.saturating_sub(first_page));
+                    let mut next_page = first_page;
+                    if let Some((_, bfp, bpk, _, bpv, _)) = base_swa {
+                        let b_end_page = bfp + bpk.len();
+                        if first_page >= bfp && first_page <= b_end_page {
+                            let reuse_end = end_page.min(b_end_page);
+                            for p in first_page..reuse_end {
+                                reused_k.push(Arc::clone(&bpk[p - bfp]));
+                                reused_v.push(Arc::clone(&bpv[p - bfp]));
                             }
+                            next_page = reuse_end;
                         }
                     }
+
+                    let mut new_pages_k = Vec::with_capacity(end_page.saturating_sub(next_page));
+                    let mut new_pages_v = Vec::with_capacity(end_page.saturating_sub(next_page));
+                    for p in next_page..end_page {
+                        let p_start = p * SWA_PAGE_ROWS;
+                        let p_end = p_start + SWA_PAGE_ROWS;
+                        let need_lo = start_pos.max(p_start);
+                        let mut pk = alloc_uninit_bytes(page_bytes);
+                        let mut pv = alloc_uninit_bytes(page_bytes);
+                        // Zero any unused leading rows `< start_pos` in the first partial page so no uninit bytes leak.
+                        if need_lo > p_start {
+                            let pad = (need_lo - p_start) * row_b;
+                            pk[..pad].fill(0);
+                            pv[..pad].fill(0);
+                        }
+                        let (d2h_pos, d2h_rows, dst_off) = if let Some((b_pos, bfp, bpk, btk, _, btv)) = base_swa {
+                            let b_end_page = bfp + bpk.len();
+                            if p == b_end_page && !btk.is_empty() && b_pos > need_lo && btk.len() <= page_bytes {
+                                let copy_lo = need_lo - p_start;
+                                let copy_hi = (b_pos - p_start).min(btk.len() / row_b);
+                                let off = copy_lo * row_b;
+                                let len = copy_hi.saturating_sub(copy_lo) * row_b;
+                                if len > 0 {
+                                    // SAFETY: `btk`/`btv` and `pk`/`pv` are non-overlapping and in bounds.
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(btk.as_ptr().add(off), pk.as_mut_ptr().add(off), len);
+                                        std::ptr::copy_nonoverlapping(btv.as_ptr().add(off), pv.as_mut_ptr().add(off), len);
+                                    }
+                                }
+                                let rem_start = p_start + copy_hi;
+                                (rem_start, p_end - rem_start, copy_hi * row_b)
+                            } else {
+                                (need_lo, p_end - need_lo, (need_lo - p_start) * row_b)
+                            }
+                        } else {
+                            (need_lo, p_end - need_lo, (need_lo - p_start) * row_b)
+                        };
+                        new_pages_k.push((pk, d2h_pos, d2h_rows, dst_off));
+                        new_pages_v.push((pv, d2h_pos, d2h_rows, dst_off));
+                    }
+
+                    let mut tail_k = alloc_uninit_bytes(tail_bytes);
+                    let mut tail_v = alloc_uninit_bytes(tail_bytes);
+                    let tail_base = end_page * SWA_PAGE_ROWS;
+                    let (tail_d2h_pos, tail_d2h_rows, tail_dst_off) = if tail_rows == 0 || rows == 0 {
+                        (capture_pos, 0, 0)
+                    } else {
+                        let need_lo = start_pos.max(tail_base);
+                        if need_lo > tail_base {
+                            let pad = (need_lo - tail_base) * row_b;
+                            tail_k[..pad].fill(0);
+                            tail_v[..pad].fill(0);
+                        }
+                        if let Some((b_pos, bfp, bpk, btk, _, btv)) = base_swa {
+                            let b_end_page = bfp + bpk.len();
+                            if b_end_page == end_page && !btk.is_empty() && b_pos > need_lo && btk.len() <= tail_bytes {
+                                let copy_lo = need_lo - tail_base;
+                                let copy_hi = (b_pos - tail_base).min(btk.len() / row_b);
+                                let off = copy_lo * row_b;
+                                let len = copy_hi.saturating_sub(copy_lo) * row_b;
+                                if len > 0 {
+                                    // SAFETY: `btk`/`btv` and `tail_k`/`tail_v` are non-overlapping and in bounds.
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(btk.as_ptr().add(off), tail_k.as_mut_ptr().add(off), len);
+                                        std::ptr::copy_nonoverlapping(btv.as_ptr().add(off), tail_v.as_mut_ptr().add(off), len);
+                                    }
+                                }
+                                let rem_start = tail_base + copy_hi;
+                                (rem_start, capture_pos - rem_start, copy_hi * row_b)
+                            } else {
+                                (need_lo, capture_pos - need_lo, (need_lo - tail_base) * row_b)
+                            }
+                        } else {
+                            (need_lo, capture_pos - need_lo, (need_lo - tail_base) * row_b)
+                        }
+                    };
                     per_layer.push(StagedLayer::Swa {
                         start_pos,
                         rows,
                         cache_rows: cache.rows,
                         row_bytes: row_b,
-                        k,
-                        v,
-                        d2h_start_pos,
-                        d2h_rows,
-                        dst_off,
+                        first_page,
+                        reused_k,
+                        reused_v,
+                        new_pages_k,
+                        new_pages_v,
+                        tail_k,
+                        tail_v,
+                        tail_d2h_pos,
+                        tail_d2h_rows,
+                        tail_dst_off,
                     });
                 } else {
                     let page_bytes = FULL_PAGE_ROWS * row_b;
@@ -3291,31 +3431,51 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 let k_base = cache.k.base() as *const u8;
                 let v_base = cache.v.base() as *const u8;
                 match layer {
-                    StagedLayer::Swa { k, v, d2h_start_pos, d2h_rows, dst_off, cache_rows, .. } => {
-                        if *d2h_rows > 0 {
-                            let slot0 = *d2h_start_pos % *cache_rows;
-                            let first_rows = (*cache_rows - slot0).min(*d2h_rows);
+                    StagedLayer::Swa {
+                        new_pages_k,
+                        new_pages_v,
+                        tail_k,
+                        tail_v,
+                        tail_d2h_pos,
+                        tail_d2h_rows,
+                        tail_dst_off,
+                        cache_rows,
+                        ..
+                    } => {
+                        let cr = *cache_rows;
+                        let mut queue_ring = |seq_pos: usize, nrows: usize, dst_off: usize, kd: &mut [u8], vd: &mut [u8]| {
+                            if nrows == 0 {
+                                return;
+                            }
+                            let slot0 = seq_pos % cr;
+                            let first_rows = (cr - slot0).min(nrows);
                             let first_bytes = first_rows * row_b;
-                            let second_rows = *d2h_rows - first_rows;
+                            let second_rows = nrows - first_rows;
                             let second_bytes = second_rows * row_b;
-                            // SAFETY: byte offsets lie within allocated GPU ring and host `k`/`v`.
+                            // SAFETY: byte offsets lie within allocated GPU ring and host page/tail buffers.
                             unsafe {
                                 dev_ptrs.push(k_base.add(slot0 * row_b) as P);
-                                host_ptrs.push(k.as_mut_ptr().add(*dst_off) as M);
+                                host_ptrs.push(kd.as_mut_ptr().add(dst_off) as M);
                                 sizes.push(first_bytes as u64);
                                 dev_ptrs.push(v_base.add(slot0 * row_b) as P);
-                                host_ptrs.push(v.as_mut_ptr().add(*dst_off) as M);
+                                host_ptrs.push(vd.as_mut_ptr().add(dst_off) as M);
                                 sizes.push(first_bytes as u64);
                                 if second_bytes > 0 {
                                     dev_ptrs.push(k_base as P);
-                                    host_ptrs.push(k.as_mut_ptr().add(*dst_off + first_bytes) as M);
+                                    host_ptrs.push(kd.as_mut_ptr().add(dst_off + first_bytes) as M);
                                     sizes.push(second_bytes as u64);
                                     dev_ptrs.push(v_base as P);
-                                    host_ptrs.push(v.as_mut_ptr().add(*dst_off + first_bytes) as M);
+                                    host_ptrs.push(vd.as_mut_ptr().add(dst_off + first_bytes) as M);
                                     sizes.push(second_bytes as u64);
                                 }
                             }
+                        };
+                        for ((pk, pos, nrows, dst_off), (pv, _, _, _)) in
+                            new_pages_k.iter_mut().zip(new_pages_v.iter_mut())
+                        {
+                            queue_ring(*pos, *nrows, *dst_off, pk, pv);
                         }
+                        queue_ring(*tail_d2h_pos, *tail_d2h_rows, *tail_dst_off, tail_k, tail_v);
                     }
                     StagedLayer::Full {
                         new_pages_k,
@@ -3388,10 +3548,45 @@ impl<'a, T: Tensors> Engine<'a, T> {
             let mut per_layer = Vec::with_capacity(shard_layers.len());
             for layer in shard_layers {
                 match layer {
-                    StagedLayer::Swa { start_pos, rows, cache_rows, row_bytes, k, v, .. } => {
+                    StagedLayer::Swa {
+                        start_pos,
+                        rows,
+                        cache_rows,
+                        row_bytes,
+                        first_page,
+                        mut reused_k,
+                        mut reused_v,
+                        new_pages_k,
+                        new_pages_v,
+                        tail_k,
+                        tail_v,
+                        ..
+                    } => {
+                        for (pk, _, _, _) in new_pages_k {
+                            reused_k.push(Arc::new(pk));
+                        }
+                        for (pv, _, _, _) in new_pages_v {
+                            reused_v.push(Arc::new(pv));
+                        }
                         per_layer.push((
-                            LayerKv::SwaWindow { start_pos, rows, cache_rows, row_bytes, data: k },
-                            LayerKv::SwaWindow { start_pos, rows, cache_rows, row_bytes, data: v },
+                            LayerKv::SwaPaged {
+                                start_pos,
+                                rows,
+                                cache_rows,
+                                row_bytes,
+                                first_page,
+                                pages: reused_k,
+                                tail: tail_k,
+                            },
+                            LayerKv::SwaPaged {
+                                start_pos,
+                                rows,
+                                cache_rows,
+                                row_bytes,
+                                first_page,
+                                pages: reused_v,
+                                tail: tail_v,
+                            },
                         ));
                     }
                     StagedLayer::Full {
@@ -3443,7 +3638,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 let cache = &shard.kv[l];
                 let row_b = shard.kv_share * if cache.kv_q8 { KV_Q8_HEAD_BYTES } else { self.hp.head_dim * 2 };
                 let expected = match kb {
-                    LayerKv::SwaWindow { .. } => snap.position.min(self.hp.sliding_window.min(cache.rows)) * row_b,
+                    LayerKv::SwaPaged { .. } => snap.position.min(self.hp.sliding_window.min(cache.rows)) * row_b,
                     LayerKv::Raw(_) | LayerKv::Paged { .. } => {
                         let saved_rows = if cache.is_ring { snap.position.min(cache.rows) } else { snap.position };
                         saved_rows * row_b
@@ -3488,7 +3683,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 let (kb, vb) = &snap.kv[si][l];
                 if cache.is_ring {
                     let from = match kb {
-                        LayerKv::SwaWindow { start_pos, .. } => *start_pos,
+                        LayerKv::SwaPaged { start_pos, .. } => *start_pos,
                         _ => snap.position.saturating_sub(cache.rows),
                     };
                     restored_swa_from = Some(restored_swa_from.map_or(from, |cur| cur.max(from)));
@@ -3507,29 +3702,33 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         host_ptrs.push(v.as_ptr() as M);
                         sizes.push(v.len() as u64);
                     }
-                    (
-                        LayerKv::SwaWindow { start_pos, rows, data: k, .. },
-                        LayerKv::SwaWindow { data: v, .. },
-                    ) => {
-                        let slot0 = *start_pos % cache.rows;
-                        let first_rows = (cache.rows - slot0).min(*rows);
-                        let first_bytes = first_rows * row_b;
-                        let second_bytes = k.len() - first_bytes;
-                        // SAFETY: byte offsets lie within allocated GPU ring and snapshot buffers.
-                        unsafe {
-                            dev_ptrs.push(k_base.add(slot0 * row_b) as P);
-                            host_ptrs.push(k.as_ptr() as M);
-                            sizes.push(first_bytes as u64);
-                            dev_ptrs.push(v_base.add(slot0 * row_b) as P);
-                            host_ptrs.push(v.as_ptr() as M);
-                            sizes.push(first_bytes as u64);
-                            if second_bytes > 0 {
-                                dev_ptrs.push(k_base as P);
-                                host_ptrs.push(k.as_ptr().add(first_bytes) as M);
-                                sizes.push(second_bytes as u64);
-                                dev_ptrs.push(v_base as P);
-                                host_ptrs.push(v.as_ptr().add(first_bytes) as M);
-                                sizes.push(second_bytes as u64);
+                    (LayerKv::SwaPaged { .. }, LayerKv::SwaPaged { .. }) => {
+                        let mut k_slices = Vec::with_capacity(10);
+                        let mut v_slices = Vec::with_capacity(10);
+                        kb.for_each_swa_slice(|pos, s| k_slices.push((pos, s)));
+                        vb.for_each_swa_slice(|pos, s| v_slices.push((pos, s)));
+                        for ((seq_pos, ks), (_, vs)) in k_slices.into_iter().zip(v_slices.into_iter()) {
+                            let n_rows = ks.len() / row_b;
+                            let slot0 = seq_pos % cache.rows;
+                            let first_rows = (cache.rows - slot0).min(n_rows);
+                            let first_bytes = first_rows * row_b;
+                            let second_bytes = ks.len() - first_bytes;
+                            // SAFETY: byte offsets lie within allocated GPU ring and snapshot pages/tail.
+                            unsafe {
+                                dev_ptrs.push(k_base.add(slot0 * row_b) as P);
+                                host_ptrs.push(ks.as_ptr() as M);
+                                sizes.push(first_bytes as u64);
+                                dev_ptrs.push(v_base.add(slot0 * row_b) as P);
+                                host_ptrs.push(vs.as_ptr() as M);
+                                sizes.push(first_bytes as u64);
+                                if second_bytes > 0 {
+                                    dev_ptrs.push(k_base as P);
+                                    host_ptrs.push(ks.as_ptr().add(first_bytes) as M);
+                                    sizes.push(second_bytes as u64);
+                                    dev_ptrs.push(v_base as P);
+                                    host_ptrs.push(vs.as_ptr().add(first_bytes) as M);
+                                    sizes.push(second_bytes as u64);
+                                }
                             }
                         }
                     }
@@ -3623,19 +3822,40 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_swa_window_and_paged_flat_roundtrip() {
-        let cache_rows = 8usize;
-        let window = 4usize;
+    fn snapshot_swa_paged_and_full_paged_flat_roundtrip() {
+        let cache_rows = 600usize;
+        let window = 320usize;
         let row_bytes = 6usize;
 
-        for pos in [0usize, 3, 6, 10, 15] {
+        for pos in [0usize, 3, 255, 256, 257, 400, 600, 777, 1300] {
             let swa_rows = pos.min(window);
             let start_pos = pos - swa_rows;
-            let mut swa_k = Vec::new();
-            let mut swa_v = Vec::new();
-            for p in start_pos..pos {
-                swa_k.extend_from_slice(&row_pattern(p, row_bytes, 1));
-                swa_v.extend_from_slice(&row_pattern(p, row_bytes, 2));
+            let first_page = start_pos / SWA_PAGE_ROWS;
+            let end_page = pos / SWA_PAGE_ROWS;
+            let mut swa_pages_k = Vec::new();
+            let mut swa_pages_v = Vec::new();
+            for p in first_page..end_page {
+                let mut pk = vec![0u8; SWA_PAGE_ROWS * row_bytes];
+                let mut pv = vec![0u8; SWA_PAGE_ROWS * row_bytes];
+                for r in 0..SWA_PAGE_ROWS {
+                    let seq = p * SWA_PAGE_ROWS + r;
+                    if seq >= start_pos && seq < pos {
+                        pk[r * row_bytes..(r + 1) * row_bytes].copy_from_slice(&row_pattern(seq, row_bytes, 1));
+                        pv[r * row_bytes..(r + 1) * row_bytes].copy_from_slice(&row_pattern(seq, row_bytes, 2));
+                    }
+                }
+                swa_pages_k.push(Arc::new(pk));
+                swa_pages_v.push(Arc::new(pv));
+            }
+            let tail_rows = pos % SWA_PAGE_ROWS;
+            let mut swa_tail_k = vec![0u8; tail_rows * row_bytes];
+            let mut swa_tail_v = vec![0u8; tail_rows * row_bytes];
+            for r in 0..tail_rows {
+                let seq = end_page * SWA_PAGE_ROWS + r;
+                if seq >= start_pos && seq < pos {
+                    swa_tail_k[r * row_bytes..(r + 1) * row_bytes].copy_from_slice(&row_pattern(seq, row_bytes, 1));
+                    swa_tail_v[r * row_bytes..(r + 1) * row_bytes].copy_from_slice(&row_pattern(seq, row_bytes, 2));
+                }
             }
 
             let mut full_flat_k = Vec::new();
@@ -3644,7 +3864,6 @@ mod tests {
                 full_flat_k.extend_from_slice(&row_pattern(p, row_bytes, 3));
                 full_flat_v.extend_from_slice(&row_pattern(p, row_bytes, 4));
             }
-            // Split Full KV into 4-row pages + tail to exercise Paged concatenation.
             let page_b = 4 * row_bytes;
             let mut pages_k = Vec::new();
             let mut pages_v = Vec::new();
@@ -3662,8 +3881,24 @@ mod tests {
                 history: (0..pos as u32).collect(),
                 kv: vec![vec![
                     (
-                        LayerKv::SwaWindow { start_pos, rows: swa_rows, cache_rows, row_bytes, data: swa_k },
-                        LayerKv::SwaWindow { start_pos, rows: swa_rows, cache_rows, row_bytes, data: swa_v },
+                        LayerKv::SwaPaged {
+                            start_pos,
+                            rows: swa_rows,
+                            cache_rows,
+                            row_bytes,
+                            first_page,
+                            pages: swa_pages_k,
+                            tail: swa_tail_k,
+                        },
+                        LayerKv::SwaPaged {
+                            start_pos,
+                            rows: swa_rows,
+                            cache_rows,
+                            row_bytes,
+                            first_page,
+                            pages: swa_pages_v,
+                            tail: swa_tail_v,
+                        },
                     ),
                     (
                         LayerKv::Paged { pages: pages_k, tail: tail_k, total_bytes: full_flat_k.len() },
@@ -3678,7 +3913,6 @@ mod tests {
             assert_eq!(decoded.lineage(), 0);
             assert_eq!(decoded.history(), snap.history());
 
-            // Verify SWA layer flat ring slots match exact ring positions for `[start_pos..pos)`.
             let saved_rows = pos.min(cache_rows);
             let (LayerKv::Raw(dk), LayerKv::Raw(dv)) = &decoded.kv[0][0] else {
                 panic!("expected Raw after from_bytes");
@@ -3691,7 +3925,6 @@ mod tests {
                 assert_eq!(&dv[slot * row_bytes..(slot + 1) * row_bytes], &row_pattern(p, row_bytes, 2));
             }
 
-            // Verify Full layer flat bytes match contiguous chronological `[0..pos)`.
             let (LayerKv::Raw(fk), LayerKv::Raw(fv)) = &decoded.kv[0][1] else {
                 panic!("expected Raw after from_bytes");
             };

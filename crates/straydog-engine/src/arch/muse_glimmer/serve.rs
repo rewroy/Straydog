@@ -443,19 +443,34 @@ impl served::Engines for Engines {
     }
 }
 
-fn pick_batch(settings: &Settings, min_budget: u64) -> usize {
-    let max_for_vram = if min_budget >= (28 << 30) {
+fn pick_batch(settings: &Settings, min_budget: u64, context: usize) -> usize {
+    let default_for_vram = if min_budget >= (28 << 30) {
         2048
     } else if min_budget >= (8 << 30) {
         1024
     } else {
         256
     };
+    let cap = context.clamp(16, 16384);
     if settings.batch > 0 {
-        settings.batch.clamp(16, max_for_vram)
+        settings.batch.clamp(16, cap)
     } else {
-        max_for_vram
+        default_for_vram.min(cap)
     }
+}
+
+fn scratch_bytes_for(hp: &Hparams, parts: usize, batch: usize, min_vram: u64) -> u64 {
+    if min_vram < (24 << 30) {
+        return DEFAULT_SCRATCH_BYTES;
+    }
+    // Keep the largest FFN matrix (`width x ffn_share` FP16) + staged FP16 input (`batch x ffn_share`)
+    // fitting in ONE single aligned BLAS GEMM tile without splitting.
+    let ffn_share = (hp.ffn / parts.max(1)) as u64;
+    let mat_fp16 = hp.width as u64 * ffn_share * 2;
+    let in_fp16 = batch as u64 * ffn_share * 2;
+    let need = mat_fp16.saturating_add(in_fp16).saturating_add(16 << 20);
+    let aligned = (need + (16 << 20) - 1) & !((16u64 << 20) - 1);
+    aligned.max(176 << 20)
 }
 
 /// Open the Muse-Glimmer GGUF in `root` and place it across the selected GPUs.
@@ -483,7 +498,8 @@ pub fn place(
     }
 
     let min_vram = settings.vram_bytes.iter().copied().min().unwrap_or(0);
-    let mut batch = pick_batch(settings, min_vram);
+    let requested_batch = pick_batch(settings, min_vram, settings.context);
+    let mut batch = requested_batch;
     let parts = settings.devices.len();
     let dflash_path = if settings.drafts {
         if let Some(explicit) = settings.drafter.as_deref() {
@@ -514,14 +530,7 @@ pub fn place(
     let mut usable_min = usable_for(batch);
 
     // 1. Check full-VRAM residency first.
-    // On >= 24 GiB GPUs (e.g. 2x32 GiB), allocate 176 MiB GEMM scratch so the largest FFN matrix
-    // (ffn_down 6656 x 9984 FP16 = 126.75 MiB + 39 MiB staged FP16 input at batch=2048 = 165.75 MiB)
-    // expands in ONE single aligned BLAS GEMM tile (avoiding VWA2 fallback) instead of splitting!
-    let scratch_bytes = if min_vram >= (24 << 30) {
-        176 << 20
-    } else {
-        DEFAULT_SCRATCH_BYTES
-    };
+    let scratch_bytes = scratch_bytes_for(&hp, parts, batch, min_vram);
     let kv_q8 = kv_int8_enabled();
     let mut eng_settings = EngineSettings {
         context: settings.context,
@@ -535,6 +544,25 @@ pub fn place(
     };
     let (need_full, _) = estimate_vram_bytes(&hp, &files, &eng_settings, parts);
     if need_full > usable_min {
+        // 1b. If an explicit large `--batch-size` pushed a resident model over VRAM, step down the
+        //     prefill batch before spilling KV/FFN weights to host memory.
+        if eng_settings.batch > 2048 {
+            for smaller in [8192usize, 4096, 2048] {
+                if eng_settings.batch <= smaller {
+                    continue;
+                }
+                eng_settings.batch = smaller;
+                eng_settings.scratch_bytes = scratch_bytes_for(&hp, parts, smaller, min_vram);
+                usable_min = usable_for(smaller);
+                if estimate_vram_bytes(&hp, &files, &eng_settings, parts).0 <= usable_min {
+                    break;
+                }
+            }
+            batch = eng_settings.batch;
+        }
+    }
+    let (need_full, _) = estimate_vram_bytes(&hp, &files, &eng_settings, parts);
+    if need_full > usable_min {
         // 2. Spill Full-attention KV cache to mapped pinned host memory first.
         eng_settings.host_kv = true;
         // 3. Spill trailing layers' dense FFN matrices into contiguous pinned host packs streamed via
@@ -546,7 +574,7 @@ pub fn place(
         }
         // 4. If all FFN layers are host-staged and VRAM is still tight, step down the prefill batch
         //    (updating both engine settings and outer `batch` used by Session / checkpoints / placement).
-        for smaller in [512usize, 256, 128] {
+        for smaller in [1024usize, 512, 256, 128] {
             if eng_settings.batch <= smaller {
                 continue;
             }
@@ -554,9 +582,15 @@ pub fn place(
                 break;
             }
             eng_settings.batch = smaller;
+            eng_settings.scratch_bytes = scratch_bytes_for(&hp, parts, smaller, min_vram);
             usable_min = usable_for(smaller);
         }
         batch = eng_settings.batch;
+    }
+    if settings.batch > 0 && batch != requested_batch {
+        eprintln!(
+            "WARN Straydog Muse-Glimmer: clamped requested --batch-size {requested_batch} to {batch} to fit VRAM budget"
+        );
     }
 
     let files: &'static Pinned = Box::leak(Box::new(files));
