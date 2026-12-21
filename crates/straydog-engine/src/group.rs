@@ -232,10 +232,9 @@ impl Group {
             backend.set_shape(shape)?;
         }
         // A decode row's projections take INT8 activations (STRAYDOG_Q8=0 keeps them F32)
-        // with bitwise-exact INT8 WMMA for 5..=16-vector speculative verify passes.
         if std::env::var("STRAYDOG_Q8").map_or(true, |value| value != "0") {
             for backend in &backends {
-                backend.wide_q8_wmma_decode()?;
+                backend.wide_q8_decode()?;
             }
         }
         let baseline = backends.iter().map(|backend| backend.memory().map(|(used, _)| used)).collect::<Result<_>>()?;
