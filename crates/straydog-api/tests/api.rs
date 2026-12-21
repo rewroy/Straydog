@@ -1252,3 +1252,105 @@ async fn the_option_is_ignored_without_a_stream_or_tools() {
     assert!(!body.contains("straydog_tool_writing"));
     assert_eq!(body, streamed_body(events(), no_think).await);
 }
+
+/// Muse-Glimmer and NemoChonk advertise `tool_writing: true` and stream `straydog_tool_writing`
+/// pieces as tool calls are written, whereas retired Inkling advertises `tool_writing: false`.
+#[tokio::test]
+async fn muse_glimmer_and_nemochonk_stream_tool_writing_and_models_meta_matches() {
+    for (markup, expected) in [
+        (Markup::MuseGlimmer, true),
+        (Markup::NemoChonk, true),
+        (Markup::Inkling, false),
+    ] {
+        let mock = Mock::new(vec![]);
+        let mut cfg = config();
+        cfg.markup = markup;
+        let app = router(mock, cfg);
+        let (status, _, body) = send(app.clone(), Request::builder().uri("/v1/models").body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["data"][0]["meta"]["tool_writing"], json!(expected), "{markup:?} /v1/models");
+        let (status, _, body) = send(app, Request::builder().uri("/props").body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["tool_writing"], json!(expected), "{markup:?} /props");
+    }
+
+    // Muse-Glimmer SSE stream with tool_writing: true
+    let muse_events = vec![
+        delta(" to=self"),
+        json!({"event": "muse_control", "kind": "message"}),
+        delta("Plan."),
+        json!({"event": "muse_control", "kind": "eom"}),
+        json!({"event": "muse_control", "kind": "start"}),
+        delta("assistant to=user"),
+        json!({"event": "muse_control", "kind": "message"}),
+        delta("Making file."),
+        json!({"event": "muse_control", "kind": "eom"}),
+        json!({"event": "muse_control", "kind": "start"}),
+        delta("assistant to=read_file"),
+        json!({"event": "muse_control", "kind": "message"}),
+        delta("<atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">src/"),
+        delta("main.rs</atem:parameter>\n<atem:parameter name=\"limit\">50</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"),
+        json!({"event": "muse_control", "kind": "eot"}),
+        done("stop"),
+    ];
+    let mock = Mock::new(vec![Script::Events(muse_events)]);
+    let mut cfg = config();
+    cfg.markup = Markup::MuseGlimmer;
+    let app = router(mock, cfg);
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(ask(json!({"stream": true, "tools": read_file(), "straydog": {"tool_writing": true}})).to_string()))
+        .unwrap();
+    let (status, _, raw) = send(app, request).await;
+    assert_eq!(status, StatusCode::OK);
+    let events = parse_sse(&raw);
+    let ds = deltas(&events);
+    let writing_positions: Vec<usize> = ds.iter().enumerate().filter_map(|(i, d)| d.get("straydog_tool_writing").map(|_| i)).collect();
+    let calls_at = ds.iter().position(|d| d.get("tool_calls").is_some()).expect("final tool_calls");
+    assert!(!writing_positions.is_empty(), "Muse-Glimmer must emit straydog_tool_writing");
+    assert!(writing_positions.iter().all(|&p| p < calls_at));
+    let joined: String = ds.iter().filter_map(|d| d.get("straydog_tool_writing").and_then(Value::as_array)).flatten()
+        .map(|p| p["arguments"].as_str().unwrap_or("")).collect();
+    assert_eq!(joined, ds[calls_at]["tool_calls"][0]["function"]["arguments"].as_str().unwrap());
+
+    // NemoChonk SSE stream with tool_writing: true
+    let nemo_events = vec![
+        json!({"event": "nemo_control", "kind": "think_open"}),
+        delta("Plan."),
+        json!({"event": "nemo_control", "kind": "think_close"}),
+        delta("Reading."),
+        json!({"event": "nemo_control", "kind": "tool_calls"}),
+        delta("read_file"),
+        json!({"event": "nemo_control", "kind": "args"}),
+        delta("{\"path\":\"src/"),
+        delta("main.rs\"}"),
+        done("stop"),
+    ];
+    let mock = Mock::new(vec![Script::Events(nemo_events)]);
+    let mut cfg = config();
+    cfg.markup = Markup::NemoChonk;
+    let app = router(mock, cfg);
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(ask(json!({"stream": true, "tools": read_file(), "straydog": {"tool_writing": true}})).to_string()))
+        .unwrap();
+    let (status, _, raw) = send(app, request).await;
+    assert_eq!(status, StatusCode::OK);
+    let events = parse_sse(&raw);
+    let ds = deltas(&events);
+    let writing_positions: Vec<usize> = ds.iter().enumerate().filter_map(|(i, d)| d.get("straydog_tool_writing").map(|_| i)).collect();
+    let calls_at = ds.iter().position(|d| d.get("tool_calls").is_some()).expect("final tool_calls");
+    assert!(writing_positions.len() >= 2, "NemoChonk must stream tool name and argument pieces");
+    assert!(writing_positions.iter().all(|&p| p < calls_at));
+    let first_piece = &ds[writing_positions[0]]["straydog_tool_writing"][0];
+    assert_eq!(first_piece["name"], json!("read_file"));
+    let joined: String = ds.iter().filter_map(|d| d.get("straydog_tool_writing").and_then(Value::as_array)).flatten()
+        .map(|p| p["arguments"].as_str().unwrap_or("")).collect();
+    assert_eq!(joined, "{\"path\":\"src/main.rs\"}");
+}

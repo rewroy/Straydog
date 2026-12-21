@@ -39,8 +39,14 @@ pub(crate) async fn respond(generation: Generation, shape: Shape, model: &str) -
             Markup::Inkling | Markup::NemoChonk | Markup::MuseGlimmer => ReasoningSplitter::with_markup(false, Markup::Qwen),
         },
         inkling: (shape.markup == Markup::Inkling).then(InklingSplitter::new),
-        nemochonk: (shape.markup == Markup::NemoChonk).then(NemoChonkSplitter::new),
-        muse: (shape.markup == Markup::MuseGlimmer).then(|| MuseGlimmerSplitter::new(shape.tools.as_ref())),
+        nemochonk: (shape.markup == Markup::NemoChonk).then(|| {
+            let splitter = NemoChonkSplitter::new();
+            if shape.tool_writing { splitter.writing() } else { splitter }
+        }),
+        muse: (shape.markup == Markup::MuseGlimmer).then(|| {
+            let splitter = MuseGlimmerSplitter::new(shape.tools.as_ref());
+            if shape.tool_writing { splitter.writing() } else { splitter }
+        }),
         tools: {
             let tools = ToolCallSplitter::with_markup(shape.tools.as_ref(), shape.markup);
             if shape.tool_writing { tools.writing() } else { tools }
@@ -125,6 +131,10 @@ impl Reply {
             if !content.is_empty() {
                 deltas.push(Delta::Content(content));
             }
+            let writing = nemo.take_pieces();
+            if !writing.is_empty() {
+                deltas.push(Delta::Writing(writing));
+            }
             return deltas;
         }
         if let Some(muse) = self.muse.as_mut() {
@@ -135,6 +145,10 @@ impl Reply {
             }
             if !content.is_empty() {
                 deltas.push(Delta::Content(content));
+            }
+            let writing = muse.take_pieces();
+            if !writing.is_empty() {
+                deltas.push(Delta::Writing(writing));
             }
             return deltas;
         }
@@ -181,6 +195,10 @@ impl Reply {
             if !content.is_empty() {
                 deltas.push(Delta::Content(content));
             }
+            let writing = nemo.take_pieces();
+            if !writing.is_empty() {
+                deltas.push(Delta::Writing(writing));
+            }
         }
         deltas
     }
@@ -195,6 +213,10 @@ impl Reply {
             }
             if !content.is_empty() {
                 deltas.push(Delta::Content(content));
+            }
+            let writing = muse.take_pieces();
+            if !writing.is_empty() {
+                deltas.push(Delta::Writing(writing));
             }
         }
         deltas
@@ -369,6 +391,7 @@ impl Completion {
                     if let Some(ctrl) = ctrl {
                         let deltas = self.reply.nemo_control(ctrl);
                         if !deltas.is_empty() {
+                            self.said = tokio::time::Instant::now();
                             return Ok(Step::Deltas(deltas));
                         }
                     }
@@ -384,6 +407,7 @@ impl Completion {
                     if let Some(ctrl) = ctrl {
                         let deltas = self.reply.muse_control(ctrl);
                         if !deltas.is_empty() {
+                            self.said = tokio::time::Instant::now();
                             return Ok(Step::Deltas(deltas));
                         }
                     }

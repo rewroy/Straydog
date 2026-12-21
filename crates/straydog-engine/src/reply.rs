@@ -80,6 +80,11 @@ impl Markup {
     pub fn qwen_calls(self) -> bool {
         matches!(self, Markup::Qwen | Markup::Qwen4)
     }
+
+    /// Whether this markup's splitter streams in-progress tool-call pieces (`straydog.tool_writing`).
+    pub fn supports_tool_writing(self) -> bool {
+        matches!(self, Markup::Qwen | Markup::Qwen4 | Markup::Dsml | Markup::MuseGlimmer | Markup::NemoChonk)
+    }
 }
 // Python's \s: Unicode whitespace and the separators U+001C-U+001F.
 static TOOL_CALL_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
@@ -2074,6 +2079,10 @@ pub struct NemoChonkSplitter {
     call_id: String,
     call_args: String,
     calls: Vec<ToolCall>,
+    writing: bool,
+    started: usize,
+    call_open: bool,
+    pieces: Vec<ToolPiece>,
     /// Calls whose JSON did not parse (released as text).
     pub dropped: usize,
 }
@@ -2115,8 +2124,23 @@ impl NemoChonkSplitter {
             call_id: String::new(),
             call_args: String::new(),
             calls: Vec::new(),
+            writing: false,
+            started: 0,
+            call_open: false,
+            pieces: Vec::new(),
             dropped: 0,
         }
+    }
+
+    /// Emit in-progress tool-call pieces (`straydog.tool_writing`) as `[ARGS]` and JSON text arrive.
+    pub fn writing(mut self) -> Self {
+        self.writing = true;
+        self
+    }
+
+    /// Pieces of tool calls produced since the last call.
+    pub fn take_pieces(&mut self) -> Vec<ToolPiece> {
+        std::mem::take(&mut self.pieces)
     }
 
     /// Feed ordinary decoded text directly into the current segment without scanning for tag strings.
@@ -2175,7 +2199,16 @@ impl NemoChonkSplitter {
             NemoChonkSegment::Thinking => thought.push_str(text),
             NemoChonkSegment::CallName => self.call_name.push_str(text),
             NemoChonkSegment::CallId => self.call_id.push_str(text),
-            NemoChonkSegment::CallArgs => self.call_args.push_str(text),
+            NemoChonkSegment::CallArgs => {
+                self.call_args.push_str(text);
+                if self.writing && self.call_open {
+                    let index = self.started - 1;
+                    match self.pieces.last_mut() {
+                        Some(last) if last.index == index && last.name.is_none() => last.arguments.push_str(text),
+                        _ => self.pieces.push(ToolPiece { index, name: None, arguments: text.to_string() }),
+                    }
+                }
+            }
         }
     }
 
@@ -2211,6 +2244,18 @@ impl NemoChonkSplitter {
             "[ARGS]" => {
                 if matches!(self.state, NemoChonkSegment::CallName | NemoChonkSegment::CallId) {
                     self.state = NemoChonkSegment::CallArgs;
+                    if self.writing {
+                        let name = self.call_name.trim();
+                        if !name.is_empty() {
+                            self.pieces.push(ToolPiece {
+                                index: self.started,
+                                name: Some(name.to_string()),
+                                arguments: String::new(),
+                            });
+                            self.started += 1;
+                            self.call_open = true;
+                        }
+                    }
                 } else {
                     self.push_text(tag, content, thought);
                 }
@@ -2220,6 +2265,7 @@ impl NemoChonkSplitter {
     }
 
     fn close_call(&mut self, content: &mut String) {
+        self.call_open = false;
         let name = std::mem::take(&mut self.call_name).trim().to_string();
         let raw_id = std::mem::take(&mut self.call_id).trim().to_string();
         let raw_args = std::mem::take(&mut self.call_args);
@@ -2296,6 +2342,39 @@ mod nemochonk_tests {
             assert_eq!(calls[1].id, "cid_42");
             assert_eq!(calls[1].arguments, "{\"cmd\": \"ls\"}");
         }
+    }
+
+    #[test]
+    fn nemochonk_streams_tool_writing_pieces_on_args_and_text() {
+        let mut s = NemoChonkSplitter::new().writing();
+        let mut pieces = Vec::new();
+        let _ = s.control(NemoControl::ThinkOpen);
+        let _ = s.feed_text("plan");
+        let _ = s.control(NemoControl::ThinkClose);
+        let (c, _) = s.feed_text("Opening file.");
+        assert_eq!(c, "Opening file.");
+        assert!(s.take_pieces().is_empty());
+
+        let _ = s.control(NemoControl::ToolCalls);
+        let _ = s.feed_text("create_file");
+        let _ = s.control(NemoControl::CallId);
+        let _ = s.feed_text("cid_1");
+        assert!(s.take_pieces().is_empty());
+
+        let _ = s.control(NemoControl::Args);
+        let opened = s.take_pieces();
+        assert_eq!(opened, [ToolPiece { index: 0, name: Some("create_file".into()), arguments: String::new() }]);
+        pieces.extend(opened);
+
+        for chunk in ["{\"path\":\"a.html\",", "\"content\":\"hello\"}"] {
+            let _ = s.feed_text(chunk);
+            pieces.extend(s.take_pieces());
+        }
+        let (_, _, calls) = s.finish();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "create_file");
+        let joined: String = pieces.iter().filter(|p| p.index == 0).map(|p| p.arguments.as_str()).collect();
+        assert_eq!(joined, "{\"path\":\"a.html\",\"content\":\"hello\"}");
     }
 
     #[test]
@@ -2435,7 +2514,232 @@ pub struct MuseGlimmerSplitter {
     call_recipient: String,
     call_body: String,
     calls: Vec<ToolCall>,
+    writer: Option<AtemWriter>,
     pub dropped: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtemPart {
+    Invoke,
+    Body,
+    Text,
+    Whole,
+    Skip,
+}
+
+/// Streams ATEM XML tool calls (`<atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke>`)
+/// into JSON [`ToolPiece`]s as tokens arrive, matching [`MuseGlimmerSplitter::close_call`].
+struct AtemWriter {
+    part: AtemPart,
+    pending: String,
+    started: usize,
+    parameters: usize,
+    tool: String,
+    param_name: String,
+    key: String,
+    checked: usize,
+    pieces: Vec<ToolPiece>,
+}
+
+impl AtemWriter {
+    fn new() -> Self {
+        Self {
+            part: AtemPart::Invoke,
+            pending: String::new(),
+            started: 0,
+            parameters: 0,
+            tool: String::new(),
+            param_name: String::new(),
+            key: String::new(),
+            checked: 0,
+            pieces: Vec::new(),
+        }
+    }
+
+    fn reset_segment(&mut self) {
+        self.part = AtemPart::Invoke;
+        self.pending.clear();
+        self.parameters = 0;
+        self.tool.clear();
+        self.param_name.clear();
+        self.key.clear();
+        self.checked = 0;
+    }
+
+    fn show(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let index = self.started - 1;
+        match self.pieces.last_mut() {
+            Some(last) if last.index == index && last.name.is_none() => last.arguments.push_str(text),
+            _ => self.pieces.push(ToolPiece { index, name: None, arguments: text.to_string() }),
+        }
+    }
+
+    fn open(&mut self, name: &str) {
+        self.pieces.push(ToolPiece { index: self.started, name: Some(name.to_string()), arguments: String::new() });
+        self.started += 1;
+        self.parameters = 0;
+        self.tool = name.to_string();
+        self.show("{");
+    }
+
+    fn feed(&mut self, text: &str, tools: &[(String, Kinds)], recipient: &str) {
+        self.pending.push_str(text);
+        while self.step(tools, recipient) {}
+    }
+
+    fn step(&mut self, tools: &[(String, Kinds)], recipient: &str) -> bool {
+        match self.part {
+            AtemPart::Invoke => self.invoke(recipient),
+            AtemPart::Body => self.body(tools),
+            AtemPart::Text => self.text(),
+            AtemPart::Whole => self.whole(tools),
+            AtemPart::Skip => self.skip(),
+        }
+    }
+
+    fn invoke(&mut self, recipient: &str) -> bool {
+        const OPEN: &str = "<atem:invoke";
+        let Some(at) = self.pending.find(OPEN) else {
+            let keep = split_tail(&self.pending, OPEN);
+            let drop = self.pending.len() - keep;
+            self.pending.drain(..drop);
+            return false;
+        };
+        self.pending.drain(..at);
+        let after = &self.pending[OPEN.len()..];
+        let Some(end) = after.find('>') else {
+            if after.len() > 4096 {
+                self.pending.drain(..OPEN.len());
+                self.part = AtemPart::Skip;
+                return true;
+            }
+            return false;
+        };
+        let attrs = &after[..end];
+        let name = python_strip_start(attrs)
+            .strip_prefix("name=\"")
+            .and_then(|s| s.strip_suffix('"'))
+            .map(unescape_xml_attr);
+        self.pending.drain(..OPEN.len() + end + 1);
+        match name {
+            Some(parsed) => {
+                let final_name = if parsed.is_empty() { recipient.to_string() } else { parsed };
+                if final_name.is_empty() {
+                    self.part = AtemPart::Skip;
+                } else {
+                    self.open(&final_name);
+                    self.part = AtemPart::Body;
+                }
+            }
+            None => self.part = AtemPart::Skip,
+        }
+        true
+    }
+
+    fn body(&mut self, tools: &[(String, Kinds)]) -> bool {
+        const END: &str = "</atem:invoke>";
+        const PARAM: &str = "<atem:parameter";
+        let rest = python_strip_start(&self.pending);
+        let skipped = self.pending.len() - rest.len();
+        if rest.starts_with(END) {
+            self.pending.drain(..skipped + END.len());
+            self.show("}");
+            self.part = AtemPart::Invoke;
+            return true;
+        }
+        let Some(after) = rest.strip_prefix(PARAM) else {
+            if rest.is_empty() || END.starts_with(rest) || PARAM.starts_with(rest) {
+                self.pending.drain(..skipped);
+                return false;
+            }
+            self.part = AtemPart::Skip;
+            return true;
+        };
+        let Some(stop) = after.find('>') else {
+            if after.len() > 4096 {
+                self.part = AtemPart::Skip;
+                return true;
+            }
+            self.pending.drain(..skipped);
+            return false;
+        };
+        let attrs = &after[..stop];
+        let Some(key) = python_strip_start(attrs)
+            .strip_prefix("name=\"")
+            .and_then(|s| s.strip_suffix('"'))
+            .map(unescape_xml_attr)
+        else {
+            self.part = AtemPart::Skip;
+            return true;
+        };
+        let kinds = tools.iter().find(|(n, _)| n == &self.tool).map(|(_, k)| k);
+        let is_string = kinds.is_some_and(|k| k.string(&key));
+        self.key = format!("{}{}: ", if self.parameters > 0 { ", " } else { "" }, pyjson::dumps(&Value::Str(key.clone())));
+        self.param_name = key;
+        self.pending.drain(..skipped + PARAM.len() + stop + 1);
+        self.parameters += 1;
+        self.checked = 0;
+        if is_string {
+            let key = std::mem::take(&mut self.key);
+            self.show(&format!("{key}\""));
+            self.part = AtemPart::Text;
+        } else {
+            self.part = AtemPart::Whole;
+        }
+        true
+    }
+
+    fn text(&mut self) -> bool {
+        const CLOSE: &str = "</atem:parameter>";
+        if let Some(at) = self.pending.find(CLOSE) {
+            let shown = escaped(&self.pending[..at]);
+            self.pending.drain(..at + CLOSE.len());
+            self.show(&(shown + "\""));
+            self.part = AtemPart::Body;
+            return true;
+        }
+        let sure = self.pending.len() - split_tail(&self.pending, CLOSE);
+        if sure > 0 {
+            let text = escaped(&self.pending[..sure]);
+            self.pending.drain(..sure);
+            self.show(&text);
+        }
+        false
+    }
+
+    fn whole(&mut self, tools: &[(String, Kinds)]) -> bool {
+        const CLOSE: &str = "</atem:parameter>";
+        if let Some(rel) = self.pending[self.checked..].find(CLOSE) {
+            let value_end = self.checked + rel;
+            let raw = &self.pending[..value_end];
+            let kinds = tools.iter().find(|(n, _)| n == &self.tool).map(|(_, k)| k);
+            let parsed = qwen_value(raw, kinds, &self.param_name);
+            let shown = pyjson::dumps(&parsed);
+            self.pending.drain(..value_end + CLOSE.len());
+            let key = std::mem::take(&mut self.key);
+            self.show(&(key + &shown));
+            self.part = AtemPart::Body;
+            return true;
+        }
+        self.checked = self.pending.len() - split_tail(&self.pending, CLOSE);
+        false
+    }
+
+    fn skip(&mut self) -> bool {
+        const END: &str = "</atem:invoke>";
+        if let Some(at) = self.pending.find(END) {
+            self.pending.drain(..at + END.len());
+            self.part = AtemPart::Invoke;
+            return true;
+        }
+        let keep = split_tail(&self.pending, END);
+        let drop = self.pending.len() - keep;
+        self.pending.drain(..drop);
+        false
+    }
 }
 
 static ATEM_INVOKE: LazyLock<Regex> =
@@ -2482,8 +2786,20 @@ impl MuseGlimmerSplitter {
             call_recipient: String::new(),
             call_body: String::new(),
             calls: Vec::new(),
+            writer: None,
             dropped: 0,
         }
+    }
+
+    /// Emit in-progress tool-call pieces (`straydog.tool_writing`) as ATEM XML arrives.
+    pub fn writing(mut self) -> Self {
+        self.writer = Some(AtemWriter::new());
+        self
+    }
+
+    /// Pieces of tool calls produced since the last call.
+    pub fn take_pieces(&mut self) -> Vec<ToolPiece> {
+        self.writer.as_mut().map_or_else(Vec::new, |w| std::mem::take(&mut w.pieces))
     }
 
     pub fn in_call(&self) -> bool {
@@ -2523,6 +2839,9 @@ impl MuseGlimmerSplitter {
                     other => {
                         self.call_recipient = other.to_string();
                         self.call_body.clear();
+                        if let Some(writer) = self.writer.as_mut() {
+                            writer.reset_segment();
+                        }
                         self.state = MuseSegment::Call;
                     }
                 }
@@ -2588,12 +2907,20 @@ impl MuseGlimmerSplitter {
             MuseSegment::Header => self.header.push_str(text),
             MuseSegment::Thinking => thought.push_str(text),
             MuseSegment::Answer => content.push_str(text),
-            MuseSegment::Call => self.call_body.push_str(text),
+            MuseSegment::Call => {
+                self.call_body.push_str(text);
+                if let Some(writer) = self.writer.as_mut() {
+                    writer.feed(text, &self.parameters, &self.call_recipient);
+                }
+            }
             MuseSegment::Between | MuseSegment::Done => {}
         }
     }
 
     fn close_call(&mut self, content: &mut String) {
+        if let Some(writer) = self.writer.as_mut() {
+            writer.reset_segment();
+        }
         let recipient = std::mem::take(&mut self.call_recipient);
         let raw_body = std::mem::take(&mut self.call_body);
         let mut parsed_any = false;
@@ -2695,5 +3022,51 @@ mod muse_glimmer_tests {
         assert_eq!(thought, "Mentioning <|eom|> and <|start|> literally.");
         assert_eq!(content, "Literal <atem:function_calls> and <|eot|> in code.");
         assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn muse_glimmer_streams_tool_writing_pieces_matching_final_calls() {
+        let tools = pyjson::parse(
+            r#"[
+              {"type":"function","function":{"name":"read_file","parameters":{"properties":{"path":{"type":"string"},"lines":{"type":"array"}}}}},
+              {"type":"function","function":{"name":"run","parameters":{"properties":{"cmd":{"type":"string"},"bg":{"type":"boolean"}}}}}
+            ]"#,
+        )
+        .unwrap();
+        let sample = " to=self<|message|>Plan.<|eom|>\
+<|start|>assistant to=user<|message|>Working.<|eom|>\
+<|start|>assistant to=read_file<|message|><atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">src/a \"b\".rs</atem:parameter>\n<atem:parameter name=\"lines\">[1, 20]</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>\
+<|start|>assistant to=run<|message|><atem:function_calls>\n<atem:invoke name=\"run\">\n<atem:parameter name=\"cmd\">echo \"hi\"\nline2</atem:parameter>\n<atem:parameter name=\"bg\">true</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+        for size in [1, 3, 11, sample.len()] {
+            let mut s = MuseGlimmerSplitter::new(Some(&tools)).writing();
+            let mut pieces = Vec::new();
+            let (mut content, mut thought) = (String::new(), String::new());
+            let chars: Vec<char> = sample.chars().collect();
+            for chunk in chars.chunks(size) {
+                let (c, t) = s.feed(&chunk.iter().collect::<String>());
+                content.push_str(&c);
+                thought.push_str(&t);
+                pieces.extend(s.take_pieces());
+            }
+            let (c, t, calls) = s.finish();
+            content.push_str(&c);
+            thought.push_str(&t);
+            pieces.extend(s.take_pieces());
+            assert_eq!(thought, "Plan.", "size {size}");
+            assert_eq!(content, "Working.", "size {size}");
+            assert_eq!(calls.len(), 2, "size {size}");
+            let names: Vec<(usize, &str)> = pieces
+                .iter()
+                .filter_map(|p| p.name.as_deref().map(|n| (p.index, n)))
+                .collect();
+            assert_eq!(names, [(0, "read_file"), (1, "run")], "size {size}");
+            for (idx, call) in calls.iter().enumerate() {
+                let joined: String = pieces.iter().filter(|p| p.index == idx).map(|p| p.arguments.as_str()).collect();
+                assert_eq!(joined, call.arguments, "size {size} call {idx}");
+            }
+        }
+        assert!(Markup::MuseGlimmer.supports_tool_writing());
+        assert!(Markup::NemoChonk.supports_tool_writing());
+        assert!(!Markup::Inkling.supports_tool_writing());
     }
 }
