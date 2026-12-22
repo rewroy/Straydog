@@ -1,0 +1,57 @@
+# What can be checked without a GPU or its toolkit: hosted runners have neither.
+# GPU tests, and tests that link the GPU library, run on machines with the hardware.
+name: CI
+
+on:
+  push:
+    branches: [main, "dev/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cpu:
+    name: CPU checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+
+      # Ubuntu 24.04 lets no unprivileged program make a user namespace, which the worker's sandbox needs.
+      - name: Install bubblewrap
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Test the crates that link no GPU library
+        run: cargo test --locked --no-fail-fast -p straydog-gguf -p straydog-isolation
+
+      # `gpu` alone names no backend: the targets that need one are type-checked, and nothing is linked.
+      - name: Type-check every library, its tests and the engine's examples
+        if: ${{ !cancelled() }}
+        run: cargo check --locked --workspace --lib --tests --examples --features straydog-engine/gpu
+
+      # Without --tests: those build the executable, which refuses to compile with no backend.
+      - name: Type-check the server's examples
+        if: ${{ !cancelled() }}
+        run: cargo check --locked -p straydog --lib --examples --features gpu
