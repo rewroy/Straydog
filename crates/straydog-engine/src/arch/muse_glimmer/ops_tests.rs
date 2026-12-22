@@ -801,7 +801,7 @@ fn muse_wide_q8_global_stage_matches_single_vector_bitwise() {
     let make_weights = |kind: u32, rows: usize, cols: usize| -> Vec<u8> {
         let rb = crate::formats::matrix_bytes(kind, 1, cols).unwrap();
         let mut bytes = vec![0u8; rows * rb];
-        let mut state: u64 = 0x517cc1b727220a95 ^ u64::from(kind) * 0x9e3779b97f4a7c15 ^ cols as u64;
+        let mut state: u64 = 0x517cc1b727220a95 ^ u64::from(kind).wrapping_mul(0x9e3779b97f4a7c15) ^ cols as u64;
         let mut next_byte = || -> u8 {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (state >> 33) as u8
@@ -1055,7 +1055,7 @@ fn muse_dense_q_wmma_all_formats_match_f32() {
     let make_weights = |kind: u32, nrows: usize| -> Vec<u8> {
         let rb = crate::formats::matrix_bytes(kind, 1, cols).unwrap();
         let mut bytes = vec![0u8; nrows * rb];
-        let mut state: u64 = 0x517cc1b727220a95 ^ u64::from(kind) * 0x9e3779b97f4a7c15;
+        let mut state: u64 = 0x517cc1b727220a95 ^ u64::from(kind).wrapping_mul(0x9e3779b97f4a7c15);
         let mut next_byte = || -> u8 {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (state >> 33) as u8
@@ -1366,7 +1366,7 @@ fn muse_gemv_q8_wmma_bitwise_parity_all_formats() {
     let make_weights = |kind: u32, nrows: usize, ncols: usize| -> Vec<u8> {
         let rb = crate::formats::matrix_bytes(kind, 1, ncols).unwrap();
         let mut bytes = vec![0u8; nrows * rb];
-        let mut state: u64 = 0x3141592653589793 ^ u64::from(kind) * 0x9e3779b97f4a7c15 ^ (ncols as u64);
+        let mut state: u64 = 0x3141592653589793 ^ u64::from(kind).wrapping_mul(0x9e3779b97f4a7c15) ^ (ncols as u64);
         let mut next_byte = || -> u8 {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (state >> 33) as u8
@@ -1729,7 +1729,7 @@ fn muse_prefill_q8_wmma_all_formats_match_f32() {
     let make_weights = |kind: u32, nrows: usize, ncols: usize| -> Vec<u8> {
         let rb = crate::formats::matrix_bytes(kind, 1, ncols).unwrap();
         let mut bytes = vec![0u8; nrows * rb];
-        let mut state: u64 = 0x517cc1b727220a95 ^ u64::from(kind) * 0x9e3779b97f4a7c15 ^ (ncols as u64);
+        let mut state: u64 = 0x517cc1b727220a95 ^ u64::from(kind).wrapping_mul(0x9e3779b97f4a7c15) ^ (ncols as u64);
         let mut next_byte = || -> u8 {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (state >> 33) as u8
@@ -2463,7 +2463,7 @@ fn muse_dense_q_wmma_single_row_matches_multi_row_bitwise() {
     let make_weights = |kind: u32, nrows: usize| -> Vec<u8> {
         let rb = crate::formats::matrix_bytes(kind, 1, cols).unwrap();
         let mut bytes = vec![0u8; nrows * rb];
-        let mut state: u64 = 0x2545f4914f6cdd1d ^ u64::from(kind) * 0x9e3779b97f4a7c15;
+        let mut state: u64 = 0x2545f4914f6cdd1d ^ u64::from(kind).wrapping_mul(0x9e3779b97f4a7c15);
         for b in bytes.iter_mut() {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             *b = (state >> 33) as u8;
