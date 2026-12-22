@@ -34,17 +34,6 @@ fn checkpoint_slots() -> usize {
         .unwrap_or(CHECKPOINTS)
 }
 
-fn expansion_cache_enabled() -> bool {
-    !matches!(
-        std::env::var("STRAYDOG_MUSE_EXPANSION_CACHE")
-            .ok()
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref(),
-        Some("0" | "false" | "off" | "no")
-    )
-}
-
 fn snapshot_bytes_at(hp: &Hparams, _batch: usize, pos: usize, kv_q8: bool) -> u64 {
     let swa_active = pos.min(hp.sliding_window) as u64;
     let swa = hp.swa_layers() as u64 * 2 * swa_active * hp.kv_heads as u64 * hp.head_dim as u64 * 2;
@@ -688,10 +677,7 @@ pub fn place(
         None => None,
     };
 
-    let expansion_cache_bytes = if eng_settings.host_ffn_layers == 0
-        && settings.half_gemm
-        && expansion_cache_enabled()
-    {
+    let expansion_cache_bytes = if eng_settings.host_ffn_layers == 0 && settings.half_gemm {
         let min_free = engine
             .gpus()
             .filter_map(|gpu| gpu.memory().ok().map(|(used, budget)| budget.saturating_sub(used)))
