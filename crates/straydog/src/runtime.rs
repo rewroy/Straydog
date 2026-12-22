@@ -402,6 +402,19 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
                 files.push(adapter.clone());
             }
         }
+        if !settings.no_drafts
+            && bundle::architecture_of(settings.bundle).ok().as_deref()
+                == Some(straydog_engine::arch::nemochonk::ARCHITECTURE)
+        {
+            if let Some(path) = straydog_engine::arch::nemochonk::mtp::find_mtp_gguf_in(&settings.model, None) {
+                if let Some(parent) = path.parent() {
+                    if !directories.iter().any(|dir| dir == parent) {
+                        directories.push(parent.to_path_buf());
+                    }
+                }
+                files.push(path);
+            }
+        }
         files.extend(trees);
         return Ok(straydog_isolation::Exposure {
             executable: std::env::current_exe().map_err(|exc| exc.to_string())?,

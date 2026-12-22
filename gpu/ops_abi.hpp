@@ -1072,20 +1072,29 @@ int sd_op_index_select(void* handle, const float* q, const float* keys, const fl
 #if defined(__HIPCC__)
     // An FP16 prompt pass on RDNA4: the scores through WMMA (ds_index_scores_wmma_rows), every index head
     // of 32 rows and 256 groups a block, then each row's top groups. Decode and verify passes keep the kernel below.
-    if (value.rdna4 && value.half_gemm && rows > uint64_t(gemv_verify_vectors) && dim == 128 && (heads == 32 || heads == 64)) {
+    if (value.rdna4 && value.half_gemm && rows > uint64_t(gemv_verify_vectors) && dim == 128 && (heads == 4 || heads == 32 || heads == 64)) {
         // The queries FP16 and rotated once a row (ds_index_query_rows), then the scores, ds_index_query_capacity rows at a time.
         _Float16* queries = ds_index_queries(value);
         for (uint64_t first = 0; first < rows; first += ds_index_query_capacity) {
             const uint64_t count = std::min<uint64_t>(ds_index_query_capacity, rows - first);
-            const dim3 grid{unsigned((groups + ds_index_wide_groups - 1) / ds_index_wide_groups), unsigned((count + ds_index_rows - 1) / ds_index_rows)};
             const float* chunk_q = q + first * heads * dim;
-            if (heads == 32) {
+            if (heads == 4) {
+                const dim3 grid{unsigned((groups + ds_index_wide_groups - 1) / ds_index_wide_groups),
+                                unsigned((count + ds_index_h4_rows - 1) / ds_index_h4_rows)};
+                ds_index_query_rows<4, 128><<<unsigned(count), 256, 0, value.stream>>>(chunk_q, size_t(heads), size_t(rope_dims / 2),
+                                                                                       positions + first, frequencies, queries);
+                ds_index_scores_wmma_rows_h4<128><<<grid, 256, 0, value.stream>>>(queries, keys, weights + first * heads, visible + first,
+                                                                                  size_t(count), size_t(groups), scale,
+                                                                                  scores + first * groups);
+            } else if (heads == 32) {
+                const dim3 grid{unsigned((groups + ds_index_wide_groups - 1) / ds_index_wide_groups), unsigned((count + ds_index_rows - 1) / ds_index_rows)};
                 ds_index_query_rows<32, 128><<<unsigned(count), 256, 0, value.stream>>>(chunk_q, size_t(heads), size_t(rope_dims / 2),
                                                                                        positions + first, frequencies, queries);
                 ds_index_scores_wmma_rows<2, 128><<<grid, 256, 0, value.stream>>>(queries, keys, weights + first * heads, visible + first,
                                                                                size_t(count), size_t(groups), size_t(heads), scale,
                                                                                scores + first * groups);
             } else {
+                const dim3 grid{unsigned((groups + ds_index_wide_groups - 1) / ds_index_wide_groups), unsigned((count + ds_index_rows - 1) / ds_index_rows)};
                 ds_index_query_rows<64, 128><<<unsigned(count), 256, 0, value.stream>>>(chunk_q, size_t(heads), size_t(rope_dims / 2),
                                                                                        positions + first, frequencies, queries);
                 ds_index_scores_wmma_rows<4, 128><<<grid, 256, 0, value.stream>>>(queries, keys, weights + first * heads, visible + first,

@@ -212,6 +212,27 @@ pub fn muse_sum_half_finish(
     })
 }
 
+/// Bidirectional simultaneous P2P exchange of two disjoint halves between two peer GPUs.
+pub fn nemo_exchange_halves(
+    d0: &Backend,
+    d1: &Backend,
+    buf0: M,
+    buf1: M,
+    first_bytes: u64,
+    second_bytes: u64,
+) -> Result<()> {
+    check(unsafe {
+        ffi::sd_op_nemo_exchange_halves(
+            d0.handle(),
+            d1.handle(),
+            buf0.cast(),
+            buf1.cast(),
+            first_bytes,
+            second_bytes,
+        )
+    })
+}
+
 /// Submit each device's queued work after both sides of a peer wait have been queued.
 pub fn flush_devices(devices: &[&Backend]) -> Result<()> {
     let handles: Vec<*mut c_void> = devices.iter().map(|device| device.handle()).collect();
@@ -1513,6 +1534,46 @@ impl Backend {
         })
     }
 
+    /// Fused NemoChonk 3-stream HC mix + write followed immediately by 1 or 2 HC reads + RMSNorm.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemo_hc_write_read(
+        &mut self,
+        streams: M,
+        rows: u64,
+        width: u64,
+        mix: P,
+        w_write: P,
+        update: P,
+        r0: P,
+        norm0: P,
+        out0: M,
+        second: Option<(P, P, M)>,
+        eps: f32,
+    ) -> Result<()> {
+        let (r1, norm1, out1) = match second {
+            Some((r, n, o)) => (r.cast(), n.cast(), o.cast()),
+            None => (std::ptr::null(), std::ptr::null(), std::ptr::null_mut()),
+        };
+        check(unsafe {
+            ffi::sd_op_nemo_hc_write_read(
+                self.handle(),
+                streams.cast(),
+                rows,
+                width,
+                mix.cast(),
+                w_write.cast(),
+                update.cast(),
+                r0.cast(),
+                norm0.cast(),
+                out0.cast(),
+                r1,
+                norm1,
+                out1,
+                eps,
+            )
+        })
+    }
+
     /// NemoChonk LayerNorm with mean subtraction, optional weight, and optional bias.
     #[allow(clippy::too_many_arguments)]
     pub fn nemo_layernorm(
@@ -1592,6 +1653,61 @@ impl Backend {
                 rms_eps,
                 scratch_ptr.cast(),
                 scratch_bytes,
+                output.cast(),
+            )
+        })
+    }
+
+    /// Fused multi-step NemoChonk GDP decode (`1..=8` steps) writing register-resident backup
+    /// snapshots directly to `backup_states[0..k]` and `backup_convs[0..k]` (`k <= steps`) in one launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemo_gdp_backup(
+        &mut self,
+        qkv: M,
+        conv_history: M,
+        conv_taps: P,
+        gate: P,
+        alpha: P,
+        beta: P,
+        dt_bias: P,
+        ssm_a: P,
+        ssm_norm: P,
+        state: M,
+        heads: u64,
+        steps: u64,
+        decay_min: f32,
+        l2_eps: f32,
+        rms_eps: f32,
+        backup_states: &[M],
+        backup_convs: &[M],
+        output: M,
+    ) -> Result<()> {
+        if backup_states.len() != backup_convs.len() {
+            return Err("nemo_gdp_backup: backup_states/backup_convs length mismatch".into());
+        }
+        let st_ptrs: Vec<*mut f32> = backup_states.iter().map(|&p| p.cast()).collect();
+        let cv_ptrs: Vec<*mut f32> = backup_convs.iter().map(|&p| p.cast()).collect();
+        check(unsafe {
+            ffi::sd_op_nemo_gdp_backup(
+                self.handle(),
+                qkv.cast(),
+                conv_history.cast(),
+                conv_taps.cast(),
+                gate.cast(),
+                alpha.cast(),
+                beta.cast(),
+                dt_bias.cast(),
+                ssm_a.cast(),
+                ssm_norm.cast(),
+                state.cast(),
+                heads,
+                steps,
+                decay_min,
+                l2_eps,
+                rms_eps,
+                st_ptrs.as_ptr(),
+                cv_ptrs.as_ptr(),
+                st_ptrs.len() as u64,
                 output.cast(),
             )
         })
@@ -1778,6 +1894,61 @@ impl Backend {
                 tables.pointer,
                 tables.bytes,
                 split.as_ref().map_or(std::ptr::null(), |s| s),
+            )
+        })
+    }
+
+    /// NemoChonk resident device-grouped prefill 2-role routed MoE: groups `route_ids` on GPU
+    /// (zero host sync / D2H / H2D) and writes deterministic weighted sums into `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemo_experts_grouped_device(
+        &mut self,
+        expert_table: P,
+        num_experts: u64,
+        slot_bytes: u64,
+        offsets: [u64; 2],
+        kinds: [u32; 2],
+        hidden: u64,
+        ffn: u64,
+        rows: u64,
+        top_k: u64,
+        route_ids: P,
+        route_weights: Option<P>,
+        input: P,
+        input_stride: u64,
+        clamp: f32,
+        product: M,
+        out: M,
+        out_stride: u64,
+        tables: &Buffer,
+        g_tok_slot: M,
+        g_weights: M,
+    ) -> Result<()> {
+        let kinds = [kinds[0] as c_int, kinds[1] as c_int];
+        check(unsafe {
+            ffi::sd_op_nemo_experts_grouped_device(
+                self.handle(),
+                expert_table.cast(),
+                num_experts,
+                slot_bytes,
+                offsets.as_ptr(),
+                kinds.as_ptr(),
+                hidden,
+                ffn,
+                rows,
+                top_k,
+                route_ids.cast(),
+                route_weights.map_or(std::ptr::null(), |p| p.cast()),
+                input.cast(),
+                input_stride,
+                clamp,
+                product.cast(),
+                out.cast(),
+                out_stride,
+                tables.pointer,
+                tables.bytes,
+                g_tok_slot.cast(),
+                g_weights.cast(),
             )
         })
     }

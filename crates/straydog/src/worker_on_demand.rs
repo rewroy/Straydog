@@ -424,8 +424,8 @@ fn load<E: Engines>(args: &WorkerArgs, data_dir: &Path, settings: &Settings, rep
         )
     } else if architecture == straydog_engine::arch::nemochonk::ARCHITECTURE {
         format!(
-            "nemochonk checkpoint 1 mode {} devices {}",
-            model.placement["mode"], model.placement["devices"]
+            "nemochonk checkpoint 2 mode {} devices {} mtp {}",
+            model.placement["mode"], model.placement["devices"], model.placement["mtp"]["drafts"]
         )
     } else if architecture == straydog_engine::arch::muse_glimmer::ARCHITECTURE {
         format!(
@@ -439,7 +439,9 @@ fn load<E: Engines>(args: &WorkerArgs, data_dir: &Path, settings: &Settings, rep
         "event": "ready", "protocol": 1, "engine": "Straydog",
         "model": id.model, "provider": id.provider, "architecture": architecture,
         "quantization": id.quant, "context": model.context, "state_bytes": model.state_bytes,
-        "speculative_drafts": model.placement["dflash2"]["max_drafts"].as_u64().unwrap_or(0),
+        "speculative_drafts": model.placement["dflash2"]["max_drafts"].as_u64()
+            .or_else(|| model.placement["mtp"]["drafts"].as_u64())
+            .unwrap_or(0),
         "speculation": speculation(&model.placement),
         "placement": model.placement,
         "sampling": {"temperature": card.temperature, "top_k": card.top_k, "top_p": card.top_p, "min_p": card.min_p,
@@ -469,6 +471,9 @@ fn speculation(placement: &Value) -> Value {
     }
     if let Some(drafts) = placement["dflash2"]["max_drafts"].as_u64() {
         kinds.push(json!({"kind": "dflash2", "drafts": drafts}));
+    }
+    if let Some(drafts) = placement["mtp"]["drafts"].as_u64() {
+        kinds.push(json!({"kind": "mtp", "drafts": drafts}));
     }
     kinds.push(json!({"kind": "lookup"}));
     Value::Array(kinds)

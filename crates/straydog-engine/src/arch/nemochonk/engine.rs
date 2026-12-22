@@ -15,14 +15,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 static NEXT_LINEAGE: AtomicU64 = AtomicU64::new(1);
 
 const MQA_PAGE_ROWS: usize = 4096;
 
+use super::mtp::{MtpDrafter, MtpSnapshot};
 use super::{AttentionKind, FfnKind, Hparams};
+use crate::arch::served::{Draw, Proposal};
 use crate::arch::{Tensor, Tensors};
 use crate::experts::{Columns, Contents, Counts, DeviceExperts, Layout, Reader, Role};
 use crate::formats;
@@ -32,8 +36,8 @@ use crate::ops::{self, Buffer, Linear};
 type P = *const c_void;
 type M = *mut c_void;
 
-/// Maximum rows run through the single-launch decode / inline-bases path.
-pub const DECODE_ROWS: usize = 4;
+/// Maximum rows run through the single-launch decode / speculative verify / inline-bases path.
+pub const DECODE_ROWS: usize = 6;
 
 /// Default GEMM scratch per device (64 MiB — holds large FP16 expansions and GDP prefill scratch).
 pub const DEFAULT_SCRATCH_BYTES: u64 = 64 << 20;
@@ -59,21 +63,23 @@ pub struct Settings {
     pub scratch_bytes: u64,
     /// Enable FP16 GEMM operands (F32 accumulation) for prefill batches.
     pub half_gemm: bool,
+    /// Extra VRAM bytes to hold back when sizing single-GPU streaming expert slots (e.g. for MTP).
+    pub mtp_reserve_bytes: u64,
 }
 
 #[derive(Clone, Copy)]
-struct Dense {
-    buffer: Buffer,
-    kind: u32,
-    rows: u64,
-    cols: u64,
+pub(super) struct Dense {
+    pub(super) buffer: Buffer,
+    pub(super) kind: u32,
+    pub(super) rows: u64,
+    pub(super) cols: u64,
 }
 
 /// Mapped pinned host (`sd_host_state`) or VRAM-resident KV buffer for one MQA layer.
-struct KvStorage(Buffer);
+pub(super) struct KvStorage(Buffer);
 
 impl KvStorage {
-    fn alloc(gpu: &mut Backend, _ordinal: usize, bytes: u64, host: bool) -> Result<Self> {
+    pub(super) fn alloc(gpu: &mut Backend, _ordinal: usize, bytes: u64, host: bool) -> Result<Self> {
         let buf = if host {
             gpu.host_buffer(bytes)?
         } else {
@@ -82,12 +88,20 @@ impl KvStorage {
         Ok(KvStorage(buf))
     }
 
-    fn base(&self) -> *mut c_void {
+    pub(super) fn base(&self) -> *mut c_void {
         self.0.base()
     }
 
-    fn zero(&self, gpu: &mut Backend) -> Result<()> {
+    pub(super) fn zero(&self, gpu: &mut Backend) -> Result<()> {
         gpu.zero(&self.0)
+    }
+
+    pub(super) fn read_prefix(&self, gpu: &mut Backend, bytes: usize) -> Result<Vec<u8>> {
+        self.read_range(gpu, 0, bytes)
+    }
+
+    pub(super) fn write_prefix(&self, gpu: &mut Backend, data: &[u8]) -> Result<()> {
+        self.write_range(gpu, 0, data)
     }
 
     fn read_range(&self, gpu: &mut Backend, byte_offset: u64, bytes: usize) -> Result<Vec<u8>> {
@@ -194,10 +208,10 @@ impl MqaBuf {
     }
 }
 
-struct MqaState {
-    k_cache: KvStorage,
-    v_cache: KvStorage,
-    idx_k_cache: KvStorage,
+pub(super) struct MqaState {
+    pub(super) k_cache: KvStorage,
+    pub(super) v_cache: KvStorage,
+    pub(super) idx_k_cache: KvStorage,
 }
 
 struct GdpState {
@@ -256,14 +270,14 @@ struct LayerWeights {
     resident_table: Option<Buffer>,
 }
 
-struct Work {
+pub(super) struct Work {
     streams: Buffer,      // [batch, 3, width]
     embed_in: Buffer,     // [batch, width]
-    attn_in: Buffer,      // [batch, width]
-    shortcut: Buffer,     // [batch, width]
-    ffn_in: Buffer,       // [batch, width]
-    sub_out: Buffer,      // [batch, width]
-    sub_part: Buffer,     // [batch, width]
+    pub(super) attn_in: Buffer,      // [batch, width]
+    pub(super) shortcut: Buffer,     // [batch, width]
+    pub(super) ffn_in: Buffer,       // [batch, width]
+    pub(super) sub_out: Buffer,      // [batch, width]
+    pub(super) sub_part: Buffer,     // [batch, width]
     // GDP buffers
     gdp_qkv: Buffer,      // [batch, channels_share]
     gdp_gate: Buffer,     // [batch, h_share * 64]
@@ -272,66 +286,68 @@ struct Work {
     gdp_out: Buffer,      // [batch, h_share * 64]
     gdp_scratch: Buffer,  // dynamic chunk prefill scratch
     // MQA buffers
-    mqa_q: Buffer,        // [batch, q_share * 256]
-    mqa_k: Buffer,        // [batch, 256]
-    mqa_v: Buffer,        // [batch, 256]
-    mqa_out: Buffer,      // [batch, q_share * 256]
-    mqa_scratch: Buffer,  // split-K scratch for decode
-    idx_k: Buffer,        // [batch, 128]
-    idx_q_in: Buffer,     // [batch, width]
-    idx_q: Buffer,        // [batch, 4 * 128]
-    idx_w: Buffer,        // [batch, 4]
-    idx_scores: Buffer,   // [batch, context] (allocated lazily or capped to idx_batch * context)
-    idx_selected: Buffer, // [batch, 2048]
-    idx_dummy: Buffer,    // 64 bytes dummy for rope=0
+    pub(super) mqa_q: Buffer,        // [batch, q_share * 256]
+    pub(super) mqa_k: Buffer,        // [batch, 256]
+    pub(super) mqa_v: Buffer,        // [batch, 256]
+    pub(super) mqa_out: Buffer,      // [batch, q_share * 256]
+    pub(super) mqa_scratch: Buffer,  // split-K scratch for decode
+    pub(super) idx_k: Buffer,        // [batch, 128]
+    pub(super) idx_q_in: Buffer,     // [batch, width]
+    pub(super) idx_q: Buffer,        // [batch, 4 * 128]
+    pub(super) idx_w: Buffer,        // [batch, 4]
+    pub(super) idx_scores: Buffer,   // [batch, context] (allocated lazily or capped to idx_batch * context)
+    pub(super) idx_selected: Buffer, // [batch, 2048]
+    pub(super) idx_dummy: Buffer,    // 64 bytes dummy for rope=0
     positions: Buffer,    // [batch] i32
     visible: Buffer,      // [batch] i32
     // Dense FFN / Shared Expert intermediate
-    ffn_hidden: Buffer,   // [batch, max(dense_ff_share, expert_ff_share)]
-    shared_out: Buffer,   // [batch, width]
+    pub(super) ffn_hidden: Buffer,   // [batch, max(dense_ff_share, expert_ff_share)]
+    pub(super) shared_out: Buffer,   // [batch, width]
     // MoE buffers
-    router_logits: Buffer,  // [batch, experts]
-    route_ids: Buffer,      // [batch, top_k] i32
-    route_weights: Buffer,  // [batch, top_k] f32
-    latent: Buffer,         // [batch, 768]
-    routed_part: Buffer,    // [batch, 768]
-    routed_sum: Buffer,     // [batch, 768]
-    routed_normed: Buffer,  // [batch, 768]
-    routed_up: Buffer,      // [batch, width]
-    moe_ar_part: Buffer,    // [width + 768]: packed [shared_out, routed_part] for single decode AllReduce
-    moe_ar_sum: Buffer,     // [width + 768]: reduced [shared_sum, routed_sum] for single decode AllReduce
-    moe_product: Buffer,    // [moe_routes_cap, expert_ff_share]
-    moe_tables: Buffer,     // metadata buffer for grouped MoE
-    moe_gtok: Buffer,       // [moe_routes_cap] i32
-    moe_gw: Buffer,         // [moe_routes_cap] f32
+    pub(super) router_logits: Buffer,  // [batch, experts]
+    pub(super) route_ids: Buffer,      // [batch, top_k] i32
+    pub(super) route_weights: Buffer,  // [batch, top_k] f32
+    pub(super) latent: Buffer,         // [batch, 768]
+    pub(super) routed_part: Buffer,    // [batch, 768]
+    pub(super) routed_sum: Buffer,     // [batch, 768]
+    pub(super) routed_normed: Buffer,  // [batch, 768]
+    pub(super) routed_up: Buffer,      // [batch, width]
+    pub(super) moe_ar_part: Buffer,    // [batch, width + 768]: packed [shared_out, routed_part] for single AllReduce
+    pub(super) moe_ar_sum: Buffer,     // [batch, width + 768]: reduced [shared_sum, routed_sum] for single AllReduce
+    pub(super) moe_product: Buffer,    // [moe_routes_cap, expert_ff_share]
+    pub(super) moe_tables: Buffer,     // metadata buffer for grouped MoE
+    pub(super) moe_gtok: Buffer,       // [moe_routes_cap * 2] i32
+    pub(super) moe_gw: Buffer,         // [moe_routes_cap] f32
     // Head
-    head_in: Buffer,      // [width]
-    logits: Buffer,       // [vocab_share]
-    topk_scratch: Buffer, // GPU top-K stage-1 scratch
-    topk_out: Buffer,     // GPU top-K vals + ids + Z
-    scratch: Buffer,      // GEMM scratch
+    pub(super) head_in: Buffer,      // [batch, width]
+    pub(super) logits: Buffer,       // [DECODE_ROWS, vocab_share]
+    pub(super) topk_scratch: Buffer, // GPU top-K stage-1 scratch
+    pub(super) topk_out: Buffer,     // GPU top-K vals + ids + Z
+    pub(super) scratch: Buffer,      // GEMM scratch
 }
 
-struct Shard {
-    gpu: Backend,
+pub(super) struct Shard {
+    pub(super) gpu: Backend,
     h_share: usize,
-    q_share: usize,
+    pub(super) q_share: usize,
     channels_share: usize,
-    expert_ff_share: usize,
-    vocab_first: usize,
-    vocab_rows: usize,
+    pub(super) expert_ff_share: usize,
+    pub(super) vocab_first: usize,
+    pub(super) vocab_rows: usize,
     layers: BTreeMap<usize, LayerWeights>,
     hc_head_read: Option<Buffer>,
     output_norm: Option<Buffer>,
-    output: Option<Dense>,
+    pub(super) output: Option<Dense>,
     gdp: BTreeMap<usize, GdpState>,
+    /// Per GDP layer verify backups (`DECODE_ROWS` slots of `(state, conv)`), allocated on demand when MTP attaches.
+    gdp_backup: BTreeMap<usize, Vec<(Buffer, Buffer)>>,
     mqa: BTreeMap<usize, MqaState>,
     experts: Option<DeviceExperts>,
     resident_experts: bool,
     /// Max rows scored simultaneously by Lightning Indexer (keeps `idx_scores` bounded).
-    idx_score_rows: usize,
-    work: Work,
-    topk_host: Vec<u32>,
+    pub(super) idx_score_rows: usize,
+    pub(super) work: Work,
+    pub(super) topk_host: Vec<u32>,
 }
 
 /// Whole-sequence state snapshot of one NemoChonk [`Engine`].
@@ -344,6 +360,8 @@ pub struct Snapshot {
     gdp: Vec<Vec<(Vec<u8>, Vec<u8>)>>,
     /// Per MQA layer (in ascending layer order): (k_buf, v_buf, idx_k_buf) from shard 0 (replicated across shards).
     mqa: Vec<(MqaBuf, MqaBuf, MqaBuf)>,
+    /// Optional companion MTP layer 40 state when an MTP drafter is attached.
+    mtp: Option<MtpSnapshot>,
 }
 
 impl Snapshot {
@@ -371,12 +389,13 @@ impl Snapshot {
             .iter()
             .map(|(k, v, ik)| (k.len() + v.len() + ik.len()) as u64)
             .sum();
-        gdp + mqa + (self.history.len() * 4) as u64
+        let mtp = self.mtp.as_ref().map_or(0, MtpSnapshot::bytes);
+        gdp + mqa + mtp + (self.history.len() * 4) as u64
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(self.bytes() as usize + 1024);
-        out.extend_from_slice(b"NEMO1\0\0\0");
+        out.extend_from_slice(if self.mtp.is_some() { b"NEMO2\0\0\0" } else { b"NEMO1\0\0\0" });
         out.extend_from_slice(&(self.position as u64).to_le_bytes());
         out.extend_from_slice(&(self.history.len() as u64).to_le_bytes());
         for &tok in &self.history {
@@ -401,6 +420,18 @@ impl Snapshot {
             out.extend_from_slice(&(ik.len() as u64).to_le_bytes());
             ik.extend_into(&mut out);
         }
+        if let Some(m) = &self.mtp {
+            out.extend_from_slice(&(m.mtp_pos as u64).to_le_bytes());
+            out.extend_from_slice(&(u64::from(m.has_pending_h)).to_le_bytes());
+            out.extend_from_slice(&(m.pending_h.len() as u64).to_le_bytes());
+            out.extend_from_slice(&m.pending_h);
+            out.extend_from_slice(&(m.k_bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(&m.k_bytes);
+            out.extend_from_slice(&(m.v_bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(&m.v_bytes);
+            out.extend_from_slice(&(m.idx_k_bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(&m.idx_k_bytes);
+        }
         Ok(out)
     }
 
@@ -415,9 +446,12 @@ impl Snapshot {
         let take_u64 = |at: &mut usize| -> Result<u64> {
             Ok(u64::from_le_bytes(take(at, 8)?.try_into().unwrap()))
         };
-        if take(&mut at, 8)? != b"NEMO1\0\0\0" {
-            return Err("invalid nemochonk snapshot header".into());
-        }
+        let magic = take(&mut at, 8)?;
+        let has_mtp = match magic {
+            b"NEMO1\0\0\0" => false,
+            b"NEMO2\0\0\0" => true,
+            _ => return Err("invalid nemochonk snapshot header".into()),
+        };
         let position = take_u64(&mut at)? as usize;
         let hlen = take_u64(&mut at)? as usize;
         let mut history = Vec::with_capacity(hlen);
@@ -456,10 +490,25 @@ impl Snapshot {
                 MqaBuf::from_flat(ik_raw, position, ik_rb),
             ));
         }
+        let mtp = if has_mtp {
+            let mtp_pos = take_u64(&mut at)? as usize;
+            let has_pending_h = take_u64(&mut at)? != 0;
+            let pl = take_u64(&mut at)? as usize;
+            let pending_h = take(&mut at, pl)?.to_vec();
+            let kl = take_u64(&mut at)? as usize;
+            let k_bytes = take(&mut at, kl)?.to_vec();
+            let vl = take_u64(&mut at)? as usize;
+            let v_bytes = take(&mut at, vl)?.to_vec();
+            let ikl = take_u64(&mut at)? as usize;
+            let idx_k_bytes = take(&mut at, ikl)?.to_vec();
+            Some(MtpSnapshot { mtp_pos, has_pending_h, pending_h, k_bytes, v_bytes, idx_k_bytes })
+        } else {
+            None
+        };
         if at != data.len() {
             return Err("nemochonk snapshot has trailing bytes".into());
         }
-        Ok(Snapshot { lineage: 0, position, history, gdp, mqa })
+        Ok(Snapshot { lineage: 0, position, history, gdp, mqa, mtp })
     }
 }
 
@@ -472,15 +521,25 @@ pub struct Engine<'a, T: Tensors> {
     graph_dense_warm: bool,
     graph_sparse_warm: bool,
     graph_sparse_bucket: Option<usize>,
+    verify_dense_warm: [bool; DECODE_ROWS + 1],
+    verify_sparse_warm: [bool; DECODE_ROWS + 1],
+    verify_sparse_bucket: [Option<usize>; DECODE_ROWS + 1],
     lineage: u64,
     position: usize,
     history: Vec<u32>,
+    /// Optional companion single-layer MTP drafter (layer 40).
+    mtp: Option<MtpDrafter>,
+    last_verify_base: Option<usize>,
+    last_verify_tokens: Vec<u32>,
+    draft_calls: usize,
+    draft_accepted: Vec<usize>,
+    draft_seconds: f64,
 }
 
 /// All-reduce `n * cols` floats across TP shards. Uses zero-host-event P2P `link_sum` on decode
 /// (required for HIP/CUDA graph capture), FP16-packed `sum_devices_half` on prefill when `half`,
 /// and falls back to `ops::sum_devices` otherwise.
-fn sum_shards(
+pub(super) fn sum_shards(
     shards: &mut [Shard],
     linked: bool,
     link_cap: usize,
@@ -511,7 +570,7 @@ fn sum_shards(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn linear_opt(
+pub(super) fn linear_opt(
     gpu: &mut Backend,
     w: &Dense,
     input: P,
@@ -522,7 +581,7 @@ fn linear_opt(
     scratch: &Buffer,
     half: bool,
 ) -> Result<()> {
-    if cfg!(feature = "hip") && half && steps > 1 && steps <= 64 {
+    if cfg!(feature = "hip") && half && steps > DECODE_ROWS as u64 && steps <= 64 {
         let item = [as_linear(w, input, output)];
         gpu.muse_wmma_linears(&item, steps, input_stride, output_stride, scratch)
     } else if steps >= 32 && half {
@@ -532,7 +591,7 @@ fn linear_opt(
     }
 }
 
-fn as_linear(w: &Dense, input: P, output: M) -> Linear {
+pub(super) fn as_linear(w: &Dense, input: P, output: M) -> Linear {
     Linear {
         weights: w.buffer,
         kind: w.kind,
@@ -544,12 +603,42 @@ fn as_linear(w: &Dense, input: P, output: M) -> Linear {
     }
 }
 
-fn row_bytes(kind: u32, cols: usize) -> Result<usize> {
+/// Dispatch a list of projections in uniform-kind batches so mixed BF16 + quantized lists
+/// stay on the exact same Q8/F32 kernels for `n == 1` as individual `linear_opt` calls do for `n >= 2`.
+pub(super) fn linears_by_kind(
+    gpu: &mut Backend,
+    items: &[Linear],
+    steps: u64,
+    input_stride: u64,
+    output_stride: u64,
+    scratch: &Buffer,
+) -> Result<()> {
+    let mut done = [false; 8];
+    debug_assert!(items.len() <= done.len());
+    let mut group = Vec::with_capacity(items.len());
+    for i in 0..items.len() {
+        if done[i] {
+            continue;
+        }
+        group.clear();
+        let kind = items[i].kind;
+        for j in i..items.len() {
+            if !done[j] && items[j].kind == kind {
+                done[j] = true;
+                group.push(items[j]);
+            }
+        }
+        gpu.linears(&group, steps, input_stride, output_stride, scratch)?;
+    }
+    Ok(())
+}
+
+pub(super) fn row_bytes(kind: u32, cols: usize) -> Result<usize> {
     formats::matrix_bytes(kind, 1, cols)
         .ok_or_else(|| format!("unsupported GGUF format {kind} for width {cols}"))
 }
 
-fn upload_f32_tensor(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str) -> Result<Buffer> {
+pub(super) fn upload_f32_tensor(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str) -> Result<Buffer> {
     if tensor.kind == 0 {
         return gpu.upload_bytes(tensor.data);
     }
@@ -575,20 +664,20 @@ fn upload_f32_slice(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str, first: u
     gpu.upload_bytes(bytes)
 }
 
-fn dims_2d(tensor: &Tensor<'_>, name: &str) -> Result<(usize, usize)> {
+pub(super) fn dims_2d(tensor: &Tensor<'_>, name: &str) -> Result<(usize, usize)> {
     match tensor.dims[..] {
         [cols, rows] | [cols, rows, 1, 1] => Ok((cols, rows)),
         _ => Err(format!("{name}: expected 2D matrix, got {:?}", tensor.dims)),
     }
 }
 
-fn upload_dense_whole(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str) -> Result<Dense> {
+pub(super) fn upload_dense_whole(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str) -> Result<Dense> {
     let (cols, rows) = dims_2d(tensor, name)?;
     let buffer = gpu.upload_bytes(tensor.data)?;
     Ok(Dense { buffer, kind: tensor.kind, rows: rows as u64, cols: cols as u64 })
 }
 
-fn upload_dense_rows(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str, row_first: usize, row_count: usize) -> Result<Dense> {
+pub(super) fn upload_dense_rows(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str, row_first: usize, row_count: usize) -> Result<Dense> {
     let (cols, total_rows) = dims_2d(tensor, name)?;
     if row_first + row_count > total_rows {
         return Err(format!("{name}: row slice {row_first}..+{} exceeds {total_rows}", row_count));
@@ -600,7 +689,7 @@ fn upload_dense_rows(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str, row_fir
     Ok(Dense { buffer, kind: tensor.kind, rows: row_count as u64, cols: cols as u64 })
 }
 
-fn upload_dense_cols(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str, col_first: usize, col_count: usize) -> Result<Dense> {
+pub(super) fn upload_dense_cols(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str, col_first: usize, col_count: usize) -> Result<Dense> {
     let (total_cols, rows) = dims_2d(tensor, name)?;
     if col_first + col_count > total_cols {
         return Err(format!("{name}: col slice {col_first}..+{} exceeds {total_cols}", col_count));
@@ -779,12 +868,12 @@ pub fn fixed_vram_bytes(
         mqa_count * settings.context as u64 * hp.index_dim as u64 * 2
     };
     let idx_rows = idx_score_rows_for(settings.context, settings.batch) as u64;
-    let work = b * (3 * w + 6 * w + ch_share + h_share * 128 + q_share * 512 + 4096 / p + 768 * 4 + hp.experts as u64) * 4
+    let work = b * (3 * w + 8 * w + ch_share + h_share * 128 + q_share * 512 + 4096 / p + 768 * 6 + hp.experts as u64) * 4
         + b * hp.experts_used as u64 * (4096 / p) * 4
         + idx_rows * settings.context as u64 * 4
         + Backend::nemo_gdp_scratch_bytes(h_share, b)
         + settings.scratch_bytes
-        + (96 << 20); // alignment, F32 norm expansion, and small buffers margin
+        + (48 << 20); // alignment, F32 norm expansion, and small buffers margin
     weights_bytes + gdp_states + kv_bytes + work
 }
 
@@ -1148,14 +1237,14 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 routed_sum: floats(&mut gpu, b * hp.latent_size)?,
                 routed_normed: floats(&mut gpu, b * hp.latent_size)?,
                 routed_up: floats(&mut gpu, b * w)?,
-                moe_ar_part: floats(&mut gpu, w + hp.latent_size)?,
-                moe_ar_sum: floats(&mut gpu, w + hp.latent_size)?,
+                moe_ar_part: floats(&mut gpu, b * (w + hp.latent_size))?,
+                moe_ar_sum: floats(&mut gpu, b * (w + hp.latent_size))?,
                 moe_product: floats(&mut gpu, moe_routes_cap * expert_ff_share)?,
-                moe_tables: gpu.buffer((hp.experts * 16).max(4096) as u64)?,
-                moe_gtok: floats(&mut gpu, moe_routes_cap)?,
+                moe_tables: gpu.buffer((hp.experts * 24 + (moe_routes_cap / 64 + 2) * 8 + 64).max(4096) as u64)?,
+                moe_gtok: floats(&mut gpu, moe_routes_cap * 2)?,
                 moe_gw: floats(&mut gpu, moe_routes_cap)?,
-                head_in: floats(&mut gpu, w)?,
-                logits: floats(&mut gpu, vocab_rows.max(1))?,
+                head_in: floats(&mut gpu, b * w)?,
+                logits: floats(&mut gpu, DECODE_ROWS * vocab_rows.max(1))?,
                 topk_scratch: gpu.buffer(((1024 + 64) * 8) as u64)?,
                 topk_out: gpu.buffer(((64 * 2 + 1) * 4) as u64)?,
                 scratch: gpu.buffer(settings.scratch_bytes)?,
@@ -1168,7 +1257,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     DeviceExperts::resident(&mut gpu, layout, reader.clone(), hp.experts)?
                 } else {
                     let (used, total_budget) = gpu.memory()?;
-                    let avail = total_budget.saturating_sub(used).saturating_sub(256 << 20);
+                    let avail = total_budget
+                        .saturating_sub(used)
+                        .saturating_sub(256 << 20)
+                        .saturating_sub(settings.mtp_reserve_bytes);
                     let max_fit = (avail / layout.slot_bytes().max(1)) as usize;
                     let slots = if settings.expert_slots > 0 {
                         settings.expert_slots.min(max_fit)
@@ -1229,6 +1321,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 output_norm,
                 output,
                 gdp: gdp_map,
+                gdp_backup: BTreeMap::new(),
                 mqa: mqa_map,
                 experts: experts_store,
                 resident_experts: settings.resident_experts,
@@ -1239,9 +1332,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
         progress("weights", total_layers, total_layers);
 
-        // Link two TP shards for zero-host-event P2P all-reduce on decode (enables graph capture!).
+        // Link two TP shards for zero-host-event P2P all-reduce on decode/verify (enables graph capture!).
         let linked = if let [first, second] = &mut shards[..] {
-            Backend::link_sums(&mut first.gpu, &mut second.gpu, (DECODE_ROWS * hp.width) as u64).is_ok()
+            Backend::link_sums(&mut first.gpu, &mut second.gpu, (DECODE_ROWS * (hp.width + hp.latent_size)) as u64).is_ok()
         } else {
             false
         };
@@ -1255,9 +1348,18 @@ impl<'a, T: Tensors> Engine<'a, T> {
             graph_dense_warm: false,
             graph_sparse_warm: false,
             graph_sparse_bucket: None,
+            verify_dense_warm: [false; DECODE_ROWS + 1],
+            verify_sparse_warm: [false; DECODE_ROWS + 1],
+            verify_sparse_bucket: [None; DECODE_ROWS + 1],
             lineage: NEXT_LINEAGE.fetch_add(1, Ordering::Relaxed),
             position: 0,
             history: Vec::new(),
+            mtp: None,
+            last_verify_base: None,
+            last_verify_tokens: Vec::new(),
+            draft_calls: 0,
+            draft_accepted: Vec::new(),
+            draft_seconds: 0.0,
         })
     }
 
@@ -1289,6 +1391,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.lineage = NEXT_LINEAGE.fetch_add(1, Ordering::Relaxed);
         self.position = 0;
         self.history.clear();
+        self.last_verify_base = None;
+        self.last_verify_tokens.clear();
         for shard in &mut self.shards {
             for gdp in shard.gdp.values() {
                 let _ = shard.gpu.zero(&gdp.state);
@@ -1300,6 +1404,299 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 let _ = mqa.idx_k_cache.zero(&mut shard.gpu);
             }
         }
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.reset(&mut self.shards);
+        }
+    }
+
+    /// Attach a companion NemoChonk MTP GGUF drafter onto these GPU(s). Returns `(max_drafts, host_experts)`.
+    pub fn attach_mtp(&mut self, path: &Path, mtp_host_kv: bool, host_experts: bool) -> Result<(usize, bool)> {
+        if self.shards[0].output.is_none() {
+            return Err("NemoChonk MTP requires the trunk engine to hold the output head".into());
+        }
+        let drafter = MtpDrafter::load(
+            path,
+            &self.hp,
+            &mut self.shards,
+            self.settings.context,
+            self.settings.batch,
+            mtp_host_kv,
+            host_experts,
+        )?;
+        let max_drafts = drafter.max_drafts;
+        let verify_cap = (max_drafts + 1).max(4).min(DECODE_ROWS);
+        let backup_slots = verify_cap - 1;
+        // Allocate the `verify_cap - 1` intermediate GDP verify backup slots needed by MTP + prompt lookup
+        // (the final verified row is already in live `gdp.state`/`conv_history`).
+        for shard in &mut self.shards {
+            if shard.gdp_backup.is_empty() {
+                let mut backups = BTreeMap::new();
+                for (&l, gdp) in &shard.gdp {
+                    let mut slots = Vec::with_capacity(backup_slots);
+                    for _ in 0..backup_slots {
+                        let st = shard.gpu.buffer(gdp.state.bytes)?;
+                        let cv = shard.gpu.buffer(gdp.conv_history.bytes)?;
+                        slots.push((st, cv));
+                    }
+                    backups.insert(l, slots);
+                }
+                shard.gdp_backup = backups;
+            }
+        }
+        self.draft_accepted = vec![0; verify_cap];
+        self.mtp = Some(drafter);
+        Ok((max_drafts, host_experts))
+    }
+
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    pub fn verify_rows(&self) -> usize {
+        self.mtp.as_ref().map_or(1, |m| (m.max_drafts + 1).max(4).min(DECODE_ROWS))
+    }
+
+    pub fn take_draft_stats(&mut self) -> Option<(usize, Vec<usize>, f64)> {
+        self.mtp.as_ref()?;
+        let rows = self.verify_rows();
+        let calls = std::mem::take(&mut self.draft_calls);
+        let accepted = std::mem::replace(&mut self.draft_accepted, vec![0; rows]);
+        let seconds = std::mem::take(&mut self.draft_seconds);
+        Some((calls, accepted, seconds * 1e3))
+    }
+
+    fn decode_embeddings(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let embed = self.tensors.tensor("token_embd.weight")?;
+        let w = self.hp.width;
+        let rb = row_bytes(embed.kind, w)?;
+        let mut decoded = vec![0.0f32; tokens.len() * w];
+        for (i, &tok) in tokens.iter().enumerate() {
+            let start = tok as usize * rb;
+            let row_data = embed
+                .data
+                .get(start..start + rb)
+                .ok_or_else(|| format!("token id {tok} out of vocabulary range"))?;
+            formats::decode_slice(embed.kind, row_data, &mut decoded[i * w..(i + 1) * w])?;
+        }
+        Ok(decoded)
+    }
+
+    /// Propose up to `max` speculative tokens after `anchor` using the companion MTP layer.
+    pub fn draft(&mut self, anchor: u32, max: usize, draw: Option<Draw>) -> Result<Option<Proposal>> {
+        if self.mtp.is_none() {
+            return Ok(None);
+        }
+        let t0 = Instant::now();
+        let tensors = self.tensors;
+        let hp = &self.hp;
+        let embed = tensors.tensor("token_embd.weight")?;
+        let w = hp.width;
+        let rb = row_bytes(embed.kind, w)?;
+        let decode_one = |tok: u32| -> Result<Vec<f32>> {
+            let start = tok as usize * rb;
+            let row_data = embed
+                .data
+                .get(start..start + rb)
+                .ok_or_else(|| format!("token id {tok} out of vocabulary range"))?;
+            let mut out = vec![0.0f32; w];
+            formats::decode_slice(embed.kind, row_data, &mut out)?;
+            Ok(out)
+        };
+        let mtp = self.mtp.as_mut().unwrap();
+        let proposal = mtp.draft(
+            &mut self.shards,
+            self.linked,
+            hp,
+            self.settings.context,
+            anchor,
+            max,
+            draw,
+            self.settings.half_gemm,
+            decode_one,
+        )?;
+        self.draft_calls += 1;
+        self.draft_seconds += t0.elapsed().as_secs_f64();
+        Ok(Some(proposal))
+    }
+
+    pub fn drawn_row(&self, slot: usize, into: &mut Vec<f32>) -> Result<()> {
+        let mtp = self.mtp.as_ref().ok_or("no NemoChonk MTP drafter attached")?;
+        mtp.drawn_row(slot, into)
+    }
+
+    /// Speculative verification forward pass (`1..=DECODE_ROWS`) returning flat `[n, vocab]` logits
+    /// and saving per-row GDP state backups so `rewind_verify(keep)` restores the exact state in O(1).
+    pub fn forward_verify_flat(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let n = tokens.len();
+        if n == 0 || n > DECODE_ROWS {
+            return Err(format!("NemoChonk verify expects 1..={DECODE_ROWS} tokens, got {n}"));
+        }
+        if self.position + n > self.settings.context {
+            return Err(format!(
+                "NemoChonk verify sequence length {} exceeds context {}",
+                self.position + n,
+                self.settings.context
+            ));
+        }
+        if self.shards[0].output.is_none() {
+            return Err("NemoChonk verify requires the trunk engine to hold the output head".into());
+        }
+
+        let pos0 = self.position;
+        let positions: Vec<i32> = (0..n).map(|i| (pos0 + i) as i32).collect();
+        let visible: Vec<i32> = (0..n).map(|i| (pos0 + i + 1) as i32).collect();
+        let decoded = self.decode_embeddings(tokens)?;
+        for shard in &mut self.shards {
+            shard.gpu.write_buffer(&shard.work.embed_in, 0, &decoded)?;
+            shard.gpu.write_buffer(&shard.work.positions, 0, &positions)?;
+            shard.gpu.write_buffer(&shard.work.visible, 0, &visible)?;
+        }
+
+        let can_graph = self.shards[0].resident_experts && (self.shards.len() == 1 || self.linked);
+        if can_graph {
+            let n_kv = pos0 + n;
+            let use_indexer = n_kv > self.hp.index_top_k;
+            let (key, idx_groups, warm, force_recapture) = if !use_indexer {
+                (10u64 + n as u64, n_kv, self.verify_dense_warm[n], false)
+            } else {
+                let bucket = n_kv.div_ceil(2048);
+                let groups = (bucket * 2048).min(self.settings.context);
+                let stale = self.verify_sparse_bucket[n] != Some(bucket);
+                (20u64 + n as u64, groups, self.verify_sparse_warm[n], stale)
+            };
+
+            if !warm {
+                self.run_verify_body(n, pos0, idx_groups)?;
+                if use_indexer {
+                    self.verify_sparse_warm[n] = true;
+                } else {
+                    self.verify_dense_warm[n] = true;
+                }
+            } else {
+                let mut replayed = false;
+                if !force_recapture {
+                    let mut gpus: Vec<&mut Backend> = self.shards.iter_mut().map(|s| &mut s.gpu).collect();
+                    replayed = Backend::graph_run_all(&mut gpus, key)?;
+                }
+                if !replayed {
+                    for shard in &mut self.shards {
+                        shard.gpu.graph_begin()?;
+                    }
+                    let recorded = self.run_verify_body(n, pos0, idx_groups);
+                    let keep = recorded.is_ok();
+                    for shard in &mut self.shards {
+                        shard.gpu.graph_end(key, keep)?;
+                    }
+                    recorded?;
+                    if use_indexer {
+                        self.verify_sparse_bucket[n] = Some(n_kv.div_ceil(2048));
+                    }
+                    let mut gpus: Vec<&mut Backend> = self.shards.iter_mut().map(|s| &mut s.gpu).collect();
+                    if !Backend::graph_run_all(&mut gpus, key)? {
+                        return Err("recorded NemoChonk verify graph went missing".into());
+                    }
+                }
+            }
+        } else {
+            self.run_verify_body(n, pos0, pos0 + n)?;
+        }
+
+        self.position += n;
+        self.history.extend_from_slice(tokens);
+        self.last_verify_base = Some(pos0);
+        self.last_verify_tokens.clear();
+        self.last_verify_tokens.extend_from_slice(tokens);
+
+        let vocab = self.hp.vocabulary;
+        let mut flat = vec![0.0f32; n * vocab];
+        if self.shards.len() == 1 {
+            let s = &mut self.shards[0];
+            s.gpu.read_buffer(&s.work.logits, 0, &mut flat)?;
+        } else {
+            // Overlap PCIe D2H transfers across all TP shards simultaneously via async read_start/read_finish.
+            for shard in &mut self.shards {
+                let bytes = (n * shard.vocab_rows * 4) as u64;
+                shard.gpu.read_start(&shard.work.logits, 0, bytes)?;
+            }
+            let mut buf = Vec::new();
+            for shard in &mut self.shards {
+                buf.resize(n * shard.vocab_rows, 0.0f32);
+                shard.gpu.read_finish(&mut buf)?;
+                for r in 0..n {
+                    let src = &buf[r * shard.vocab_rows..(r + 1) * shard.vocab_rows];
+                    let dst_off = r * vocab + shard.vocab_first;
+                    flat[dst_off..dst_off + shard.vocab_rows].copy_from_slice(src);
+                }
+            }
+        }
+        Ok(flat)
+    }
+
+    /// Speculative verification forward pass (`1..=DECODE_ROWS`) returning per-row logits.
+    pub fn forward_verify(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
+        let vocab = self.hp.vocabulary;
+        let flat = self.forward_verify_flat(tokens)?;
+        Ok(flat.chunks_exact(vocab).map(<[f32]>::to_vec).collect())
+    }
+
+    /// Full `n`-row verify body (repeat_rows + all layers with GDP backup + all-row head) — 100% graph-capturable.
+    fn run_verify_body(&mut self, n: usize, pos0: usize, idx_groups: usize) -> Result<()> {
+        let w = self.hp.width as u64;
+        for shard in &mut self.shards {
+            shard.gpu.repeat_rows(shard.work.embed_in.base(), n as u64, 3, w, shard.work.streams.base())?;
+        }
+        let layer_range = self.settings.layers.clone();
+        let last_layer = layer_range.end;
+        for l in layer_range.clone() {
+            let skip_pre = l > layer_range.start;
+            let next_l = (l + 1 < last_layer).then_some(l + 1);
+            self.run_layer(l, n, pos0, idx_groups, skip_pre, next_l, true)?;
+        }
+        self.run_head(n, true)
+    }
+
+    /// Rewind after `forward_verify`, keeping the first `keep` tokens (`1..=verified.len()`)
+    /// and syncing both GDP states (on-GPU D2D copy) and MTP layer 40 state.
+    pub fn rewind_verify(&mut self, keep: usize) -> Result<()> {
+        let base = self.last_verify_base.take().ok_or("no NemoChonk verify to rewind")?;
+        if keep == 0 || keep > self.last_verify_tokens.len() {
+            return Err(format!(
+                "NemoChonk rewind keep {keep} out of 1..={}",
+                self.last_verify_tokens.len()
+            ));
+        }
+        if keep < self.last_verify_tokens.len() {
+            for shard in &mut self.shards {
+                for (&l, gdp) in &shard.gdp {
+                    let (b_st, b_cv) = &shard.gdp_backup[&l][keep - 1];
+                    shard.gpu.copy(b_st.base(), gdp.state.base(), gdp.state.bytes)?;
+                    shard.gpu.copy(b_cv.base(), gdp.conv_history.base(), gdp.conv_history.bytes)?;
+                }
+            }
+        }
+        self.position = base + keep;
+        self.history.truncate(self.position);
+        let accepted = keep - 1;
+        if let Some(slot) = self.draft_accepted.get_mut(accepted) {
+            *slot += 1;
+        }
+
+        if self.mtp.is_some() {
+            let kept_tokens = self.last_verify_tokens[..keep].to_vec();
+            let kept_embds = self.decode_embeddings(&kept_tokens)?;
+            let mtp = self.mtp.as_mut().unwrap();
+            mtp.ingest_verified(
+                &mut self.shards,
+                self.linked,
+                &self.hp,
+                self.settings.context,
+                base,
+                &kept_tokens,
+                &kept_embds,
+                self.settings.half_gemm,
+            )?;
+        }
+        Ok(())
     }
 
     /// Run a forward pass over `tokens` (at most `settings.batch`), advancing the held sequence,
@@ -1456,6 +1853,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let visible: Vec<i32> = (0..n).map(|i| (pos0 + i + 1) as i32).collect();
 
         // Stage embeddings or incoming 3-stream tensor onto every TP shard.
+        let mut decoded_embds: Option<Vec<f32>> = None;
         if let Some(streams) = incoming_streams {
             if streams.len() != n * 3 * w {
                 return Err("NemoChonk incoming streams size mismatch".into());
@@ -1466,26 +1864,18 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 shard.gpu.write_buffer(&shard.work.visible, 0, &visible)?;
             }
         } else {
-            let embed = self.tensors.tensor("token_embd.weight")?;
-            let rb = row_bytes(embed.kind, w)?;
-            let mut decoded = vec![0.0f32; n * w];
-            for (i, &tok) in tokens.iter().enumerate() {
-                let start = tok as usize * rb;
-                let row_data = embed
-                    .data
-                    .get(start..start + rb)
-                    .ok_or_else(|| format!("token id {tok} out of vocabulary range"))?;
-                formats::decode_slice(embed.kind, row_data, &mut decoded[i * w..(i + 1) * w])?;
-            }
+            let decoded = self.decode_embeddings(tokens)?;
             for shard in &mut self.shards {
                 shard.gpu.write_buffer(&shard.work.embed_in, 0, &decoded)?;
                 shard.gpu.write_buffer(&shard.work.positions, 0, &positions)?;
                 shard.gpu.write_buffer(&shard.work.visible, 0, &visible)?;
             }
+            decoded_embds = Some(decoded);
         }
 
         let can_graph = incoming_streams.is_none()
             && n == 1
+            && self.mtp.is_none()
             && self.shards[0].resident_experts
             && self.shards[0].output.is_some()
             && (self.shards.len() == 1 || self.linked);
@@ -1548,9 +1938,12 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
 
         let layer_range = self.settings.layers.clone();
+        let last_layer = layer_range.end;
         let idx_groups = pos0 + n;
-        for l in layer_range {
-            self.run_layer(l, n, pos0, idx_groups)?;
+        for l in layer_range.clone() {
+            let skip_pre = l > layer_range.start;
+            let next_l = (l + 1 < last_layer).then_some(l + 1);
+            self.run_layer(l, n, pos0, idx_groups, skip_pre, next_l, false)?;
         }
 
         self.position += n;
@@ -1560,7 +1953,19 @@ impl<'a, T: Tensors> Engine<'a, T> {
         if self.shards[0].output.is_none() {
             return Ok(false);
         }
-        self.run_head(n)?;
+        self.run_head(n, false)?;
+        if let (Some(mtp), Some(embds)) = (self.mtp.as_mut(), decoded_embds.as_deref()) {
+            mtp.ingest_trunk_pass(
+                &mut self.shards,
+                self.linked,
+                &self.hp,
+                self.settings.context,
+                pos0,
+                n,
+                embds,
+                self.settings.half_gemm,
+            )?;
+        }
         Ok(true)
     }
 
@@ -1571,42 +1976,74 @@ impl<'a, T: Tensors> Engine<'a, T> {
             shard.gpu.repeat_rows(shard.work.embed_in.base(), 1, 3, w, shard.work.streams.base())?;
         }
         let layer_range = self.settings.layers.clone();
-        for l in layer_range {
-            self.run_layer(l, 1, pos0, idx_groups)?;
+        let last_layer = layer_range.end;
+        for l in layer_range.clone() {
+            let skip_pre = l > layer_range.start;
+            let next_l = (l + 1 < last_layer).then_some(l + 1);
+            self.run_layer(l, 1, pos0, idx_groups, skip_pre, next_l, false)?;
         }
-        self.run_head(1)
+        self.run_head(1, false)
     }
 
-    fn run_head(&mut self, n: usize) -> Result<()> {
+    fn run_head(&mut self, n: usize, all_logits: bool) -> Result<()> {
         let w = self.hp.width;
+        let half = self.settings.half_gemm;
+        let need_all_h = all_logits || self.mtp.is_some();
         for shard in &mut self.shards {
             let hr = shard.hc_head_read.as_ref().unwrap();
             let on = shard.output_norm.as_ref().unwrap();
             let head = shard.output.as_ref().unwrap();
-            let last_stream = shard.work.streams.at((n - 1) * 3 * w);
-            shard.gpu.nemo_hc_read(
-                last_stream,
-                1,
-                w as u64,
-                hr.base(),
-                on.base(),
-                shard.work.head_in.base(),
-                None,
-                self.hp.rms_eps,
-            )?;
-            shard.gpu.linear(
-                &head.buffer,
-                head.kind,
-                head.rows,
-                head.cols,
-                0,
-                shard.work.head_in.base(),
-                w as u64,
-                1,
-                shard.work.logits.base(),
-                head.rows,
-                &shard.work.scratch,
-            )?;
+            if need_all_h {
+                shard.gpu.nemo_hc_read(
+                    shard.work.streams.base(),
+                    n as u64,
+                    w as u64,
+                    hr.base(),
+                    on.base(),
+                    shard.work.head_in.base(),
+                    None,
+                    self.hp.rms_eps,
+                )?;
+                let (h_ptr, out_rows) = if all_logits {
+                    (shard.work.head_in.base() as P, n as u64)
+                } else {
+                    (shard.work.head_in.at((n - 1) * w) as P, 1u64)
+                };
+                linear_opt(
+                    &mut shard.gpu,
+                    head,
+                    h_ptr,
+                    w as u64,
+                    out_rows,
+                    shard.work.logits.base(),
+                    head.rows,
+                    &shard.work.scratch,
+                    half,
+                )?;
+            } else {
+                let last_stream = shard.work.streams.at((n - 1) * 3 * w);
+                shard.gpu.nemo_hc_read(
+                    last_stream,
+                    1,
+                    w as u64,
+                    hr.base(),
+                    on.base(),
+                    shard.work.head_in.base(),
+                    None,
+                    self.hp.rms_eps,
+                )?;
+                linear_opt(
+                    &mut shard.gpu,
+                    head,
+                    shard.work.head_in.base(),
+                    w as u64,
+                    1,
+                    shard.work.logits.base(),
+                    head.rows,
+                    &shard.work.scratch,
+                    half,
+                )?;
+            }
         }
         Ok(())
     }
@@ -1619,7 +2056,71 @@ impl<'a, T: Tensors> Engine<'a, T> {
         Ok(out)
     }
 
-    fn run_layer(&mut self, l: usize, n: usize, pos0: usize, idx_groups: usize) -> Result<()> {
+    /// Final HC write of a layer, fused with the next layer's pre-attention (+ optional shortcut MoE) HC read!
+    fn finish_layer_hc_write(
+        &mut self,
+        l: usize,
+        next_l: Option<usize>,
+        n: usize,
+        from_attn: bool,
+        update_fn: impl Fn(&Shard) -> P,
+    ) -> Result<()> {
+        let w = self.hp.width as u64;
+        let rms_eps = self.hp.rms_eps;
+        let next_is_moe = next_l.is_some_and(|nl| matches!(self.hp.layers[nl].ffn, FfnKind::Moe { .. }));
+        for shard in &mut self.shards {
+            let lw = &shard.layers[&l];
+            let (mix, ww) = if from_attn {
+                (lw.hc_attn_mix.base(), lw.hc_attn_write.base())
+            } else {
+                (
+                    lw.hc_ffn_mix.as_ref().unwrap().base(),
+                    lw.hc_ffn_write.as_ref().unwrap().base(),
+                )
+            };
+            let upd = update_fn(shard);
+            if let Some(nl) = next_l {
+                let nlw = &shard.layers[&nl];
+                let second = if next_is_moe {
+                    Some((
+                        nlw.hc_moe_read.as_ref().unwrap().base() as P,
+                        nlw.ffn_pre_exp_norm.as_ref().unwrap().base() as P,
+                        shard.work.shortcut.base(),
+                    ))
+                } else {
+                    None
+                };
+                shard.gpu.nemo_hc_write_read(
+                    shard.work.streams.base(),
+                    n as u64,
+                    w,
+                    mix,
+                    ww,
+                    upd,
+                    nlw.hc_attn_read.base(),
+                    nlw.attn_norm.base(),
+                    shard.work.attn_in.base(),
+                    second,
+                    rms_eps,
+                )?;
+            } else {
+                shard.gpu.nemo_hc_write(shard.work.streams.base(), n as u64, w, mix, ww, upd)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_layer(
+        &mut self,
+        l: usize,
+        n: usize,
+        pos0: usize,
+        idx_groups: usize,
+        skip_pre_attn_read: bool,
+        next_l: Option<usize>,
+        save_gdp_backup: bool,
+    ) -> Result<()> {
         let hp = &self.hp;
         let w = hp.width as u64;
         let half = self.settings.half_gemm;
@@ -1627,28 +2128,31 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let is_decode = n <= DECODE_ROWS;
         let streaming_decode = is_moe && is_decode && !self.shards[0].resident_experts;
 
-        // 1. Pre-attention HC read (+ Shortcut MoE HC read in the same launch!).
-        for shard in &mut self.shards {
-            let lw = &shard.layers[&l];
-            let second = if is_moe {
-                Some((
-                    lw.hc_moe_read.as_ref().unwrap().base() as P,
-                    lw.ffn_pre_exp_norm.as_ref().unwrap().base() as P,
-                    shard.work.shortcut.base(),
-                ))
-            } else {
-                None
-            };
-            shard.gpu.nemo_hc_read(
-                shard.work.streams.base(),
-                n as u64,
-                w,
-                lw.hc_attn_read.base(),
-                lw.attn_norm.base(),
-                shard.work.attn_in.base(),
-                second,
-                hp.rms_eps,
-            )?;
+        // 1. Pre-attention HC read (+ Shortcut MoE HC read in the same launch!) — skipped when
+        //    already fused into the previous layer's final HC write.
+        if !skip_pre_attn_read {
+            for shard in &mut self.shards {
+                let lw = &shard.layers[&l];
+                let second = if is_moe {
+                    Some((
+                        lw.hc_moe_read.as_ref().unwrap().base() as P,
+                        lw.ffn_pre_exp_norm.as_ref().unwrap().base() as P,
+                        shard.work.shortcut.base(),
+                    ))
+                } else {
+                    None
+                };
+                shard.gpu.nemo_hc_read(
+                    shard.work.streams.base(),
+                    n as u64,
+                    w,
+                    lw.hc_attn_read.base(),
+                    lw.attn_norm.base(),
+                    shard.work.attn_in.base(),
+                    second,
+                    hp.rms_eps,
+                )?;
+            }
         }
 
         // 2. Shortcut MoE router + latent_down BEFORE attention/GDP!
@@ -1715,6 +2219,26 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         shard.work.route_weights.base(),
                         &shard.work.scratch,
                     )?;
+                } else if half && n > 64 {
+                    // Batch router + latent_down in ONE linears() call so `shortcut` converts to FP16 only once!
+                    let items = [
+                        as_linear(gate_inp, shard.work.shortcut.base(), shard.work.router_logits.base()),
+                        as_linear(lat_dn, shard.work.shortcut.base(), shard.work.latent.base()),
+                    ];
+                    shard.gpu.linears(&items, n as u64, w, 0, &shard.work.scratch)?;
+                    shard.gpu.route(
+                        shard.work.router_logits.base(),
+                        Some(bias.base()),
+                        n as u64,
+                        hp.experts as u64,
+                        hp.experts_used as u64,
+                        1,
+                        hp.route_normalize,
+                        hp.route_scale,
+                        shard.work.route_ids.base(),
+                        shard.work.route_weights.base(),
+                    )?;
+                    continue;
                 } else {
                     shard.gpu.linear_route(
                         &gate_inp.buffer,
@@ -1771,6 +2295,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let fused_out_sum = n == 1 && multi && linked && hp.width <= 8192;
         match hp.layers[l].attention {
             AttentionKind::Gdp => {
+                // Split projections and GDP recurrence into two loops across shards so GPU 1 starts
+                // immediately instead of waiting behind GPU 0's full 23-kernel host queuing sequence.
                 for shard in &mut self.shards {
                     let lw = &shard.layers[&l];
                     let ch = shard.channels_share as u64;
@@ -1780,6 +2306,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     let alpha = lw.ssm_alpha.as_ref().unwrap();
                     let beta = lw.ssm_beta.as_ref().unwrap();
                     if n == 1 {
+                        // Split by quantization kind so mixed BF16 (alpha/beta) + quantized (q/k/v/gate)
+                        // launches keep each matrix on its exact same Q8/F32 kernel as n >= 2 (greedy parity).
                         let items = [
                             as_linear(&lw.attn_q, shard.work.attn_in.base(), shard.work.gdp_qkv.at(0)),
                             as_linear(&lw.attn_k, shard.work.attn_in.base(), shard.work.gdp_qkv.at(q_cols as usize)),
@@ -1788,37 +2316,95 @@ impl<'a, T: Tensors> Engine<'a, T> {
                             as_linear(alpha, shard.work.attn_in.base(), shard.work.gdp_alpha.base()),
                             as_linear(beta, shard.work.attn_in.base(), shard.work.gdp_beta.base()),
                         ];
-                        shard.gpu.linears(&items, 1, w, 0, &shard.work.scratch)?;
+                        linears_by_kind(&mut shard.gpu, &items, 1, w, 0, &shard.work.scratch)?;
+                    } else if half && n > 64 {
+                        // Batch shared-input projections so attn_in is converted to FP16 only twice (not 6x).
+                        let qkv_items = [
+                            as_linear(&lw.attn_q, shard.work.attn_in.base(), shard.work.gdp_qkv.at(0)),
+                            as_linear(&lw.attn_k, shard.work.attn_in.base(), shard.work.gdp_qkv.at(q_cols as usize)),
+                            as_linear(&lw.attn_v, shard.work.attn_in.base(), shard.work.gdp_qkv.at((q_cols + k_cols) as usize)),
+                        ];
+                        shard.gpu.linears(&qkv_items, n as u64, w, ch, &shard.work.scratch)?;
+                        let gab_items = [
+                            as_linear(gate, shard.work.attn_in.base(), shard.work.gdp_gate.base()),
+                            as_linear(alpha, shard.work.attn_in.base(), shard.work.gdp_alpha.base()),
+                            as_linear(beta, shard.work.attn_in.base(), shard.work.gdp_beta.base()),
+                        ];
+                        shard.gpu.linears(&gab_items, n as u64, w, 0, &shard.work.scratch)?;
                     } else {
                         // Write Q, K, V directly into their contiguous column slices of gdp_qkv!
-                        linear_opt(&mut shard.gpu, &lw.attn_q, shard.work.attn_in.base(), w, n as u64, shard.work.gdp_qkv.at(0), ch, &shard.work.scratch, half)?;
-                        linear_opt(&mut shard.gpu, &lw.attn_k, shard.work.attn_in.base(), w, n as u64, shard.work.gdp_qkv.at(q_cols as usize), ch, &shard.work.scratch, half)?;
-                        linear_opt(&mut shard.gpu, &lw.attn_v, shard.work.attn_in.base(), w, n as u64, shard.work.gdp_qkv.at((q_cols + k_cols) as usize), ch, &shard.work.scratch, half)?;
+                        // On verify (n <= DECODE_ROWS), batch uniform-kind Q/K/V into one GEMV launch.
+                        if n <= DECODE_ROWS {
+                            let qkv_items = [
+                                as_linear(&lw.attn_q, shard.work.attn_in.base(), shard.work.gdp_qkv.at(0)),
+                                as_linear(&lw.attn_k, shard.work.attn_in.base(), shard.work.gdp_qkv.at(q_cols as usize)),
+                                as_linear(&lw.attn_v, shard.work.attn_in.base(), shard.work.gdp_qkv.at((q_cols + k_cols) as usize)),
+                            ];
+                            linears_by_kind(&mut shard.gpu, &qkv_items, n as u64, w, ch, &shard.work.scratch)?;
+                        } else {
+                            linear_opt(&mut shard.gpu, &lw.attn_q, shard.work.attn_in.base(), w, n as u64, shard.work.gdp_qkv.at(0), ch, &shard.work.scratch, half)?;
+                            linear_opt(&mut shard.gpu, &lw.attn_k, shard.work.attn_in.base(), w, n as u64, shard.work.gdp_qkv.at(q_cols as usize), ch, &shard.work.scratch, half)?;
+                            linear_opt(&mut shard.gpu, &lw.attn_v, shard.work.attn_in.base(), w, n as u64, shard.work.gdp_qkv.at((q_cols + k_cols) as usize), ch, &shard.work.scratch, half)?;
+                        }
                         linear_opt(&mut shard.gpu, gate, shard.work.attn_in.base(), w, n as u64, shard.work.gdp_gate.base(), gate.rows, &shard.work.scratch, half)?;
                         linear_opt(&mut shard.gpu, alpha, shard.work.attn_in.base(), w, n as u64, shard.work.gdp_alpha.base(), alpha.rows, &shard.work.scratch, half)?;
                         linear_opt(&mut shard.gpu, beta, shard.work.attn_in.base(), w, n as u64, shard.work.gdp_beta.base(), beta.rows, &shard.work.scratch, half)?;
                     }
+                }
+                for shard in &mut self.shards {
+                    let lw = &shard.layers[&l];
                     let gdp = &shard.gdp[&l];
-                    let scratch = (n > 8).then_some(&shard.work.gdp_scratch);
-                    shard.gpu.nemo_gdp(
-                        shard.work.gdp_qkv.base(),
-                        gdp.conv_history.base(),
-                        lw.ssm_conv1d.as_ref().unwrap().base(),
-                        shard.work.gdp_gate.base(),
-                        shard.work.gdp_alpha.base(),
-                        shard.work.gdp_beta.base(),
-                        lw.ssm_dt_bias.as_ref().unwrap().base(),
-                        lw.ssm_a.as_ref().unwrap().base(),
-                        lw.ssm_norm.as_ref().unwrap().base(),
-                        gdp.state.base(),
-                        shard.h_share as u64,
-                        n as u64,
-                        hp.ssm_decay_min,
-                        hp.norm_eps,
-                        hp.rms_eps,
-                        scratch,
-                        shard.work.gdp_out.base(),
-                    )?;
+                    if save_gdp_backup && n > 1 {
+                        let backups = &shard.gdp_backup[&l];
+                        let mut b_states = [std::ptr::null_mut(); DECODE_ROWS];
+                        let mut b_convs = [std::ptr::null_mut(); DECODE_ROWS];
+                        let b_count = n - 1;
+                        for r in 0..b_count {
+                            b_states[r] = backups[r].0.base();
+                            b_convs[r] = backups[r].1.base();
+                        }
+                        shard.gpu.nemo_gdp_backup(
+                            shard.work.gdp_qkv.base(),
+                            gdp.conv_history.base(),
+                            lw.ssm_conv1d.as_ref().unwrap().base(),
+                            shard.work.gdp_gate.base(),
+                            shard.work.gdp_alpha.base(),
+                            shard.work.gdp_beta.base(),
+                            lw.ssm_dt_bias.as_ref().unwrap().base(),
+                            lw.ssm_a.as_ref().unwrap().base(),
+                            lw.ssm_norm.as_ref().unwrap().base(),
+                            gdp.state.base(),
+                            shard.h_share as u64,
+                            n as u64,
+                            hp.ssm_decay_min,
+                            hp.norm_eps,
+                            hp.rms_eps,
+                            &b_states[..b_count],
+                            &b_convs[..b_count],
+                            shard.work.gdp_out.base(),
+                        )?;
+                    } else {
+                        let scratch = (n > 8).then_some(&shard.work.gdp_scratch);
+                        shard.gpu.nemo_gdp(
+                            shard.work.gdp_qkv.base(),
+                            gdp.conv_history.base(),
+                            lw.ssm_conv1d.as_ref().unwrap().base(),
+                            shard.work.gdp_gate.base(),
+                            shard.work.gdp_alpha.base(),
+                            shard.work.gdp_beta.base(),
+                            lw.ssm_dt_bias.as_ref().unwrap().base(),
+                            lw.ssm_a.as_ref().unwrap().base(),
+                            lw.ssm_norm.as_ref().unwrap().base(),
+                            gdp.state.base(),
+                            shard.h_share as u64,
+                            n as u64,
+                            hp.ssm_decay_min,
+                            hp.norm_eps,
+                            hp.rms_eps,
+                            scratch,
+                            shard.work.gdp_out.base(),
+                        )?;
+                    }
                     if fused_out_sum {
                         shard.gpu.linear_link_sum_set(
                             &lw.attn_output.buffer,
@@ -1841,10 +2427,26 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 let idx_scale = 1.0f32 / ((hp.index_heads * hp.index_dim) as f32).sqrt();
                 let attn_scale = 1.0f32 / (hp.head_dim as f32).sqrt();
 
-                for shard in &mut self.shards {
+                let tp_split_idx = use_indexer && self.shards.len() == 2 && n >= 128 && idx_groups >= 16384;
+                let mid = n / 2;
+                for (s_idx, shard) in self.shards.iter_mut().enumerate() {
                     let lw = &shard.layers[&l];
                     let ik = lw.idx_attn_k.as_ref().unwrap();
                     if n == 1 {
+                        // Keep uniform-kind groups and run idx_proj separately so n == 1 takes the exact
+                        // same GEMV kernels as multi-row MTP verification (n >= 2) on both RDNA4 and CUDA.
+                        let items = [
+                            as_linear(&lw.attn_q, shard.work.attn_in.base(), shard.work.mqa_q.base()),
+                            as_linear(&lw.attn_k, shard.work.attn_in.base(), shard.work.mqa_k.base()),
+                            as_linear(&lw.attn_v, shard.work.attn_in.base(), shard.work.mqa_v.base()),
+                            as_linear(ik, shard.work.attn_in.base(), shard.work.idx_k.base()),
+                        ];
+                        linears_by_kind(&mut shard.gpu, &items, 1, w, 0, &shard.work.scratch)?;
+                        if use_indexer {
+                            let ip = lw.idx_proj.as_ref().unwrap();
+                            linear_opt(&mut shard.gpu, ip, shard.work.attn_in.base(), w, 1, shard.work.idx_w.base(), ip.rows, &shard.work.scratch, half)?;
+                        }
+                    } else if half && n > 64 {
                         if use_indexer {
                             let ip = lw.idx_proj.as_ref().unwrap();
                             let items = [
@@ -1854,7 +2456,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                 as_linear(ik, shard.work.attn_in.base(), shard.work.idx_k.base()),
                                 as_linear(ip, shard.work.attn_in.base(), shard.work.idx_w.base()),
                             ];
-                            shard.gpu.linears(&items, 1, w, 0, &shard.work.scratch)?;
+                            shard.gpu.linears(&items, n as u64, w, 0, &shard.work.scratch)?;
                         } else {
                             let items = [
                                 as_linear(&lw.attn_q, shard.work.attn_in.base(), shard.work.mqa_q.base()),
@@ -1862,7 +2464,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                 as_linear(&lw.attn_v, shard.work.attn_in.base(), shard.work.mqa_v.base()),
                                 as_linear(ik, shard.work.attn_in.base(), shard.work.idx_k.base()),
                             ];
-                            shard.gpu.linears(&items, 1, w, 0, &shard.work.scratch)?;
+                            shard.gpu.linears(&items, n as u64, w, 0, &shard.work.scratch)?;
                         }
                     } else {
                         linear_opt(&mut shard.gpu, &lw.attn_q, shard.work.attn_in.base(), w, n as u64, shard.work.mqa_q.base(), lw.attn_q.rows, &shard.work.scratch, half)?;
@@ -1894,27 +2496,44 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         self.settings.context as u64,
                     )?;
 
-                    let selected = if use_indexer {
+                    if use_indexer {
+                        let (r_begin, r_end) = if tp_split_idx {
+                            if s_idx == 0 { (0, mid) } else { (mid, n) }
+                        } else {
+                            (0, n)
+                        };
+                        let r_len = r_end - r_begin;
                         shard.gpu.nemo_layernorm(
-                            shard.work.attn_in.base(),
+                            shard.work.attn_in.at(r_begin * w as usize),
                             Some(lw.idx_q_norm.as_ref().unwrap().base()),
                             Some(lw.idx_q_norm_b.as_ref().unwrap().base()),
-                            n as u64,
+                            r_len as u64,
                             w,
                             hp.norm_eps,
-                            shard.work.idx_q_in.base(),
+                            shard.work.idx_q_in.at(r_begin * w as usize),
                         )?;
                         let iqb = lw.idx_attn_q_b.as_ref().unwrap();
                         let ip = lw.idx_proj.as_ref().unwrap();
-                        linear_opt(&mut shard.gpu, iqb, shard.work.idx_q_in.base(), w, n as u64, shard.work.idx_q.base(), iqb.rows, &shard.work.scratch, half)?;
-                        if n > 1 {
+                        linear_opt(
+                            &mut shard.gpu,
+                            iqb,
+                            shard.work.idx_q_in.at(r_begin * w as usize),
+                            w,
+                            r_len as u64,
+                            shard.work.idx_q.at(r_begin * hp.index_heads * hp.index_dim),
+                            iqb.rows,
+                            &shard.work.scratch,
+                            half,
+                        )?;
+                        if n > 1 && !(half && n > 64) {
                             linear_opt(&mut shard.gpu, ip, shard.work.attn_in.base(), w, n as u64, shard.work.idx_w.base(), ip.rows, &shard.work.scratch, half)?;
                         }
                         // BF16-tagged pointer (bit 0 set) matches sd_op_index_select's state_bf16 reader.
                         let tagged_ik = (mqa.idx_k_cache.base() as usize | 1) as P;
-                        let step_rows = shard.idx_score_rows;
-                        for r0 in (0..n).step_by(step_rows) {
-                            let rc = (n - r0).min(step_rows);
+                        let score_cap = shard.idx_score_rows * self.settings.context;
+                        let step_rows = (score_cap / idx_groups.max(1)).clamp(1, r_len);
+                        for r0 in (r_begin..r_end).step_by(step_rows) {
+                            let rc = (r_end - r0).min(step_rows);
                             shard.gpu.index_select(
                                 shard.work.idx_q.at(r0 * hp.index_heads * hp.index_dim),
                                 tagged_ik,
@@ -1932,11 +2551,25 @@ impl<'a, T: Tensors> Engine<'a, T> {
                                 None,
                             )?;
                         }
-                        Some((shard.work.idx_selected.base() as P, hp.index_top_k as u64))
-                    } else {
-                        None
-                    };
-
+                    }
+                }
+                if tp_split_idx {
+                    // Simultaneous bidirectional P2P exchange of the two halves of idx_selected (~160 us vs 1,092 us serial!).
+                    let b0 = (mid * hp.index_top_k * 4) as u64;
+                    let b1 = ((n - mid) * hp.index_top_k * 4) as u64;
+                    ops::nemo_exchange_halves(
+                        &self.shards[0].gpu,
+                        &self.shards[1].gpu,
+                        self.shards[0].work.idx_selected.base(),
+                        self.shards[1].work.idx_selected.base(),
+                        b0,
+                        b1,
+                    )?;
+                }
+                for shard in &mut self.shards {
+                    let lw = &shard.layers[&l];
+                    let mqa = &shard.mqa[&l];
+                    let selected = use_indexer.then_some((shard.work.idx_selected.base() as P, hp.index_top_k as u64));
                     let scratch = (n <= DECODE_ROWS).then_some(&shard.work.mqa_scratch);
                     shard.gpu.nemo_mqa_attention(
                         shard.work.mqa_q.base(),
@@ -1970,34 +2603,125 @@ impl<'a, T: Tensors> Engine<'a, T> {
             }
         }
 
-        let link_cap = DECODE_ROWS * hp.width;
+        // Selective SDMA overlap for resident TP=2 MoE prefill:
+        //   1) attn_out (12.6 MiB) transfers asynchronously on SDMA behind routed_experts (~1,200 us >> ~850 us)
+        //      while routed_experts writes routed_part directly to moe_ar_part[n*w..] (bytes 24..30 MiB, disjoint
+        //      from half_self at bytes 0..12 MiB!).
+        //   2) shared_shexp writes shared_out into moe_ar_part[0..n*w], then ONE single sum_devices_half_kernel
+        //      (full 25.5 GB/s direct P2P kernel!) reduces [shared_out, routed_part] with zero SDMA idle stall!
+        if is_moe && !is_decode && self.shards.len() == 2 && half && self.shards[0].resident_experts {
+            let attn_count = n as u64 * w;
+            let total_w = w as usize + hp.latent_size;
+            let link_cap = DECODE_ROWS * (hp.width + hp.latent_size);
+            // 4a. Launch async P2P copy of attn_out (`sub_part`) on SDMA copy engine.
+            {
+                let devs: Vec<&Backend> = self.shards.iter().map(|s| &s.gpu).collect();
+                let parts: Vec<P> = self.shards.iter().map(|s| s.work.sub_part.base() as P).collect();
+                let half_self: Vec<M> = self.shards.iter().map(|s| s.work.moe_ar_part.base()).collect();
+                let half_inbox: Vec<M> = self.shards.iter().map(|s| s.work.moe_ar_sum.base()).collect();
+                ops::muse_sum_half_start(&devs, &parts, &half_self, &half_inbox, attn_count)?;
+            }
+            // 4b. Compute routed_experts in parallel while attn_out transfers over PCIe!
+            //     Writes routed_part directly into moe_ar_part[n*w..] (offset 24 MiB >= 12 MiB half_self).
+            for shard in &mut self.shards {
+                let lw = &shard.layers[&l];
+                let tbl = lw.resident_table.as_ref().unwrap();
+                shard.gpu.nemo_experts_grouped_device(
+                    tbl.base(),
+                    hp.experts as u64,
+                    lw.expert_slot_bytes,
+                    lw.expert_offsets,
+                    lw.expert_kinds,
+                    hp.latent_size as u64,
+                    shard.expert_ff_share as u64,
+                    n as u64,
+                    hp.experts_used as u64,
+                    shard.work.route_ids.base(),
+                    Some(shard.work.route_weights.base()),
+                    shard.work.latent.base(),
+                    hp.latent_size as u64,
+                    hp.relu_clamp,
+                    shard.work.moe_product.base(),
+                    shard.work.moe_ar_part.at(n * w as usize),
+                    hp.latent_size as u64,
+                    &shard.work.moe_tables,
+                    shard.work.moe_gtok.base(),
+                    shard.work.moe_gw.base(),
+                )?;
+            }
+            // 4c. Finish attn_out AllReduce (already arrived!) and run fused post-attn HC write + pre-FFN HC read.
+            {
+                let devs: Vec<&Backend> = self.shards.iter().map(|s| &s.gpu).collect();
+                let outs: Vec<M> = self.shards.iter().map(|s| s.work.sub_out.base()).collect();
+                let half_self: Vec<P> = self.shards.iter().map(|s| s.work.moe_ar_part.base() as P).collect();
+                let half_inbox: Vec<P> = self.shards.iter().map(|s| s.work.moe_ar_sum.base() as P).collect();
+                ops::muse_sum_half_finish(&devs, &outs, &half_self, &half_inbox, attn_count)?;
+            }
+            for shard in &mut self.shards {
+                let lw = &shard.layers[&l];
+                shard.gpu.nemo_hc_write_read(
+                    shard.work.streams.base(),
+                    n as u64,
+                    w,
+                    lw.hc_attn_mix.base(),
+                    lw.hc_attn_write.base(),
+                    shard.work.sub_out.base(),
+                    lw.hc_ffn_read.as_ref().unwrap().base(),
+                    lw.ffn_norm.as_ref().unwrap().base(),
+                    shard.work.ffn_in.base(),
+                    None,
+                    hp.rms_eps,
+                )?;
+                let up_sh = lw.ffn_up_shexp.as_ref().unwrap();
+                let dn_sh = lw.ffn_down_shexp.as_ref().unwrap();
+                linear_opt(&mut shard.gpu, up_sh, shard.work.ffn_in.base(), w, n as u64, shard.work.ffn_hidden.base(), up_sh.rows, &shard.work.scratch, half)?;
+                shard.gpu.nemo_clamped_relu2(
+                    shard.work.ffn_hidden.base(),
+                    n as u64 * up_sh.rows,
+                    hp.relu_clamp,
+                    shard.work.ffn_hidden.base(),
+                )?;
+                linear_opt(&mut shard.gpu, dn_sh, shard.work.ffn_hidden.base(), dn_sh.cols, n as u64, shard.work.moe_ar_part.base(), w, &shard.work.scratch, half)?;
+            }
+            // 5b. Single combined direct-P2P AllReduce for [shared_out (n*w), routed_part (n*768)]!
+            sum_shards(&mut self.shards, linked, link_cap, n, total_w, half, |s| {
+                (s.work.moe_ar_part.base() as P, s.work.moe_ar_sum.base())
+            })?;
+            for shard in &mut self.shards {
+                let lw = &shard.layers[&l];
+                shard.gpu.rms_norm(
+                    shard.work.moe_ar_sum.at(n * w as usize) as P,
+                    lw.ffn_routed_norm.as_ref().unwrap(),
+                    n as u64,
+                    hp.latent_size as u64,
+                    hp.rms_eps,
+                    shard.work.routed_normed.base(),
+                )?;
+                let lat_up = lw.ffn_latent_up.as_ref().unwrap();
+                linear_opt(&mut shard.gpu, lat_up, shard.work.routed_normed.base(), hp.latent_size as u64, n as u64, shard.work.routed_up.base(), w, &shard.work.scratch, half)?;
+                shard.gpu.add(shard.work.routed_up.base(), attn_count, shard.work.moe_ar_sum.base())?;
+            }
+            return self.finish_layer_hc_write(l, next_l, n, false, |s| s.work.moe_ar_sum.base() as P);
+        }
+
+        let link_cap = DECODE_ROWS * (hp.width + hp.latent_size);
         if multi && !fused_out_sum {
             sum_shards(&mut self.shards, linked, link_cap, n, w as usize, half, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
         }
 
-        // 4. Post-attention HC 3x3 mix + write.
-        for shard in &mut self.shards {
-            let lw = &shard.layers[&l];
-            shard.gpu.nemo_hc_write(
-                shard.work.streams.base(),
-                n as u64,
-                w,
-                lw.hc_attn_mix.base(),
-                lw.hc_attn_write.base(),
-                shard.work.sub_out.base(),
-            )?;
-        }
-
-        // 5. FFN sublayer (None / Dense / Shortcut Latent MoE).
+        // 4 & 5. Post-attention HC write fused with next HC read + FFN sublayer (None / Dense / Shortcut Latent MoE).
         match hp.layers[l].ffn {
-            FfnKind::None => Ok(()),
+            FfnKind::None => self.finish_layer_hc_write(l, next_l, n, true, |s| s.work.sub_out.base() as P),
             FfnKind::Dense { .. } => {
                 for shard in &mut self.shards {
                     let lw = &shard.layers[&l];
-                    shard.gpu.nemo_hc_read(
+                    shard.gpu.nemo_hc_write_read(
                         shard.work.streams.base(),
                         n as u64,
                         w,
+                        lw.hc_attn_mix.base(),
+                        lw.hc_attn_write.base(),
+                        shard.work.sub_out.base(),
                         lw.hc_ffn_read.as_ref().unwrap().base(),
                         lw.ffn_norm.as_ref().unwrap().base(),
                         shard.work.ffn_in.base(),
@@ -2031,32 +2755,29 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 if multi && !fused_out_sum {
                     sum_shards(&mut self.shards, linked, link_cap, n, w as usize, half, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
                 }
-                for shard in &mut self.shards {
-                    let lw = &shard.layers[&l];
-                    shard.gpu.nemo_hc_write(
-                        shard.work.streams.base(),
-                        n as u64,
-                        w,
-                        lw.hc_ffn_mix.as_ref().unwrap().base(),
-                        lw.hc_ffn_write.as_ref().unwrap().base(),
-                        shard.work.sub_out.base(),
-                    )?;
-                }
-                Ok(())
+                self.finish_layer_hc_write(l, next_l, n, false, |s| s.work.sub_out.base() as P)
             }
             FfnKind::Moe { .. } => {
-                // On 1-token multi-GPU decode, pack [shared_out (width), routed_part (768)] into
-                // one contiguous buffer so both reduce in ONE single PCIe AllReduce instead of two,
-                // then both shards compute routed_norm -> latent_up + shared_sum in parallel.
-                let combined_ar = multi && n == 1 && is_decode && (w as usize + hp.latent_size) <= link_cap;
+                // Pack [shared_out (n*width), routed_part (n*768)] into one contiguous buffer so
+                // both reduce in ONE single PCIe AllReduce instead of two, then both shards compute
+                // routed_norm -> latent_up + shared_sum in parallel.
+                let ar_elems = n * (w as usize + hp.latent_size);
+                let combined_ar = multi && if is_decode {
+                    linked && ar_elems <= link_cap
+                } else {
+                    half && self.shards.iter().all(|s| s.work.scratch.bytes >= (ar_elems * 2) as u64)
+                };
 
-                // 5a. Pre-FFN HC read + Shared expert (`up_shexp` -> clamped_relu2 -> `down_shexp`).
+                // 5a. Fused post-attention HC write + pre-FFN HC read + Shared expert.
                 for shard in &mut self.shards {
                     let lw = &shard.layers[&l];
-                    shard.gpu.nemo_hc_read(
+                    shard.gpu.nemo_hc_write_read(
                         shard.work.streams.base(),
                         n as u64,
                         w,
+                        lw.hc_attn_mix.base(),
+                        lw.hc_attn_write.base(),
+                        shard.work.sub_out.base(),
                         lw.hc_ffn_read.as_ref().unwrap().base(),
                         lw.ffn_norm.as_ref().unwrap().base(),
                         shard.work.ffn_in.base(),
@@ -2083,7 +2804,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         let lw = &shard.layers[&l];
                         let tbl = lw.resident_table.as_ref().unwrap();
                         let dst = if combined_ar {
-                            shard.work.moe_ar_part.at(w as usize)
+                            shard.work.moe_ar_part.at(n * w as usize)
                         } else if multi {
                             shard.work.routed_part.base()
                         } else {
@@ -2151,8 +2872,44 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         None,
                     )?;
                     store.release(&mut shard.gpu)?;
+                } else if self.shards[0].resident_experts {
+                    // Resident prefill: 100% GPU-side route grouping + WMMA + deterministic reduction
+                    // (ZERO host readback, ZERO CPU grouping, ZERO H2D metadata upload!).
+                    for shard in &mut self.shards {
+                        let lw = &shard.layers[&l];
+                        let tbl = lw.resident_table.as_ref().unwrap();
+                        let dst = if combined_ar {
+                            shard.work.moe_ar_part.at(n * w as usize)
+                        } else if multi {
+                            shard.work.routed_part.base()
+                        } else {
+                            shard.work.routed_sum.base()
+                        };
+                        shard.gpu.nemo_experts_grouped_device(
+                            tbl.base(),
+                            hp.experts as u64,
+                            lw.expert_slot_bytes,
+                            lw.expert_offsets,
+                            lw.expert_kinds,
+                            hp.latent_size as u64,
+                            shard.expert_ff_share as u64,
+                            n as u64,
+                            hp.experts_used as u64,
+                            shard.work.route_ids.base(),
+                            Some(shard.work.route_weights.base()),
+                            shard.work.latent.base(),
+                            hp.latent_size as u64,
+                            hp.relu_clamp,
+                            shard.work.moe_product.base(),
+                            dst,
+                            hp.latent_size as u64,
+                            &shard.work.moe_tables,
+                            shard.work.moe_gtok.base(),
+                            shard.work.moe_gw.base(),
+                        )?;
+                    }
                 } else {
-                    // Prefill (n > DECODE_ROWS): grouped execution (resident or wave-streamed).
+                    // Streaming prefill (n > DECODE_ROWS): host-grouped wave-streamed execution.
                     let mut route_ids = vec![0i32; n * hp.experts_used];
                     let mut route_w = vec![0.0f32; n * hp.experts_used];
                     {
@@ -2266,35 +3023,27 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 }
 
                 if combined_ar {
-                    // Single combined PCIe AllReduce for [shared_out (width), routed_part (768)]!
+                    // Single combined PCIe AllReduce for [shared_out (n*width), routed_part (n*768)]!
                     let total_w = w as usize + hp.latent_size;
-                    sum_shards(&mut self.shards, linked, link_cap, 1, total_w, half, |s| {
+                    sum_shards(&mut self.shards, linked, link_cap, n, total_w, half, |s| {
                         (s.work.moe_ar_part.base() as P, s.work.moe_ar_sum.base())
                     })?;
                     // Both shards run routed_norm -> latent_up + shared_sum -> HC write in parallel.
                     for shard in &mut self.shards {
                         let lw = &shard.layers[&l];
                         shard.gpu.rms_norm(
-                            shard.work.moe_ar_sum.at(w as usize) as P,
+                            shard.work.moe_ar_sum.at(n * w as usize) as P,
                             lw.ffn_routed_norm.as_ref().unwrap(),
-                            1,
+                            n as u64,
                             hp.latent_size as u64,
                             hp.rms_eps,
                             shard.work.routed_normed.base(),
                         )?;
                         let lat_up = lw.ffn_latent_up.as_ref().unwrap();
-                        linear_opt(&mut shard.gpu, lat_up, shard.work.routed_normed.base(), hp.latent_size as u64, 1, shard.work.routed_up.base(), w, &shard.work.scratch, half)?;
-                        shard.gpu.add(shard.work.routed_up.base(), w, shard.work.moe_ar_sum.base())?;
-                        shard.gpu.nemo_hc_write(
-                            shard.work.streams.base(),
-                            1,
-                            w,
-                            lw.hc_ffn_mix.as_ref().unwrap().base(),
-                            lw.hc_ffn_write.as_ref().unwrap().base(),
-                            shard.work.moe_ar_sum.base(),
-                        )?;
+                        linear_opt(&mut shard.gpu, lat_up, shard.work.routed_normed.base(), hp.latent_size as u64, n as u64, shard.work.routed_up.base(), w, &shard.work.scratch, half)?;
+                        shard.gpu.add(shard.work.routed_up.base(), n as u64 * w, shard.work.moe_ar_sum.base())?;
                     }
-                    return Ok(());
+                    return self.finish_layer_hc_write(l, next_l, n, false, |s| s.work.moe_ar_sum.base() as P);
                 }
 
                 // 5c. All-reduce routed [n, 768] across TP shards (only 3 KiB on decode!).
@@ -2324,19 +3073,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 if multi {
                     sum_shards(&mut self.shards, linked, link_cap, n, w as usize, half, |s| (s.work.shared_out.base() as P, s.work.sub_out.base()))?;
                 }
-                for shard in &mut self.shards {
-                    let lw = &shard.layers[&l];
-                    let ffn_out = if multi { shard.work.sub_out.base() } else { shard.work.shared_out.base() };
-                    shard.gpu.nemo_hc_write(
-                        shard.work.streams.base(),
-                        n as u64,
-                        w,
-                        lw.hc_ffn_mix.as_ref().unwrap().base(),
-                        lw.hc_ffn_write.as_ref().unwrap().base(),
-                        ffn_out,
-                    )?;
-                }
-                Ok(())
+                self.finish_layer_hc_write(l, next_l, n, false, |s| {
+                    if multi { s.work.sub_out.base() as P } else { s.work.shared_out.base() as P }
+                })
             }
         }
     }
@@ -2384,12 +3123,18 @@ impl<'a, T: Tensors> Engine<'a, T> {
             mqa.push((kb, vb, ikb));
         }
 
+        let mtp = match self.mtp.as_ref() {
+            Some(m) => Some(m.snapshot(&mut self.shards, &self.hp)?),
+            None => None,
+        };
+
         Ok(Snapshot {
             lineage: self.lineage,
             position: pos,
             history: self.history.clone(),
             gdp,
             mqa,
+            mtp,
         })
     }
 
@@ -2435,6 +3180,14 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
         self.position = snap.position;
         self.history = snap.history.clone();
+        self.last_verify_base = None;
+        self.last_verify_tokens.clear();
+        if let Some(mtp) = self.mtp.as_mut() {
+            match &snap.mtp {
+                Some(ms) => mtp.restore(&mut self.shards, ms)?,
+                None => mtp.reset(&mut self.shards),
+            }
+        }
         Ok(())
     }
 
@@ -2543,6 +3296,7 @@ mod tests {
                 MqaBuf::from_flat(v_data.clone(), rows, kv_rb),
                 MqaBuf::from_flat(ik_data.clone(), rows, ik_rb),
             )],
+            mtp: None,
         };
         assert_eq!(snap.mqa[0].0.pages.len(), 1);
         assert_eq!(snap.mqa[0].0.tail.len(), 37 * kv_rb);

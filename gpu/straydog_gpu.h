@@ -1178,6 +1178,10 @@ int sd_op_nemo_hc_read(void* handle, const float* streams, uint64_t rows, uint64
                        const float* w1, const float* norm1, float* out1, float eps);
 int sd_op_nemo_hc_write(void* handle, float* streams, uint64_t rows, uint64_t width,
                         const float* mix, const float* w, const float* update);
+int sd_op_nemo_hc_write_read(void* handle, float* streams, uint64_t rows, uint64_t width,
+                             const float* mix, const float* w_write, const float* update,
+                             const float* r0, const float* norm0, float* out0,
+                             const float* r1, const float* norm1, float* out1, float eps);
 int sd_op_nemo_layernorm(void* handle, const float* input, const float* weight, const float* bias,
                          uint64_t rows, uint64_t width, float eps, float* output);
 int sd_op_nemo_clamped_relu2(void* handle, const float* input, uint64_t count, float clamp, float* output);
@@ -1188,6 +1192,13 @@ int sd_op_nemo_gdp(void* handle, float* qkv, float* conv_history, const float* c
                    float* state, uint64_t heads, uint64_t steps,
                    float decay_min, float l2_eps, float rms_eps,
                    float* scratch, uint64_t scratch_bytes, float* output);
+int sd_op_nemo_gdp_backup(void* handle, float* qkv, float* conv_history, const float* conv_taps,
+                          const float* gate, const float* alpha, const float* beta,
+                          const float* dt_bias, const float* ssm_a, const float* ssm_norm,
+                          float* state, uint64_t heads, uint64_t steps,
+                          float decay_min, float l2_eps, float rms_eps,
+                          float* const* backup_states, float* const* backup_convs, uint64_t backup_count,
+                          float* output);
 int sd_op_nemo_kv_append(void* handle, const float* k, const float* v, const float* idx_k,
                          const int32_t* positions, uint64_t rows, uint64_t kv_dim, uint64_t idx_dim,
                          void* k_cache, void* v_cache, void* idx_k_cache, uint64_t cache_rows);
@@ -1214,6 +1225,16 @@ int sd_op_nemo_experts_grouped(void* handle, const uint64_t* bases, const uint32
                                float* product, float* out, uint64_t out_stride,
                                void* tables, uint64_t table_bytes,
                                const sd_nemo_moe_split* split);
+int sd_op_nemo_experts_grouped_device(void* handle, const uint64_t* expert_table, uint64_t num_experts,
+                                      uint64_t slot_bytes, const uint64_t* offsets, const int* kinds,
+                                      uint64_t hidden, uint64_t ffn, uint64_t rows, uint64_t top_k,
+                                      const int32_t* route_ids, const float* route_weights,
+                                      const float* input, uint64_t input_stride, float clamp,
+                                      float* product, float* out, uint64_t out_stride,
+                                      void* tables, uint64_t table_bytes,
+                                      int32_t* g_tok_slot, float* g_weights);
+int sd_op_nemo_exchange_halves(void* h0, void* h1, void* buf0, void* buf1,
+                               uint64_t first_bytes, uint64_t second_bytes);
 
 /* Muse-Glimmer architecture & companion DFlash2 ops (gpu/muse_glimmer.cu). */
 int sd_op_muse_kv_append(void* handle, const float* k, const float* v, const int32_t* positions,

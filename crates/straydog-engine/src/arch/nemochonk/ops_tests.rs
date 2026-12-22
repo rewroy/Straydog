@@ -189,6 +189,44 @@ fn nemo_hc_layernorm_and_relu2_match_cpu() {
     let got_streams = read_f32(&mut gpu, &d_streams, rows * 3 * width);
     assert!(max_abs_diff(&got_streams, &ref_streams) < 1e-5);
 
+    // Fused hc_write_read must match separate hc_write + hc_read (both streams and dual outputs)!
+    let d_streams_f = upload_f32(&mut gpu, &streams);
+    let d_out0_ref = gpu.buffer((rows * width * 4) as u64).unwrap();
+    let d_out1_ref = gpu.buffer((rows * width * 4) as u64).unwrap();
+    gpu.nemo_hc_read(
+        d_streams.base(),
+        rows as u64,
+        width as u64,
+        d_w0.base(),
+        d_norm0.base(),
+        d_out0_ref.base(),
+        Some((d_w1.base(), d_norm1.base(), d_out1_ref.base())),
+        eps,
+    )
+    .unwrap();
+    let ref_post0 = read_f32(&mut gpu, &d_out0_ref, rows * width);
+    let ref_post1 = read_f32(&mut gpu, &d_out1_ref, rows * width);
+    gpu.nemo_hc_write_read(
+        d_streams_f.base(),
+        rows as u64,
+        width as u64,
+        d_mix.base(),
+        d_ww.base(),
+        d_upd.base(),
+        d_w0.base(),
+        d_norm0.base(),
+        d_out0.base(),
+        Some((d_w1.base(), d_norm1.base(), d_out1.base())),
+        eps,
+    )
+    .unwrap();
+    let fused_streams = read_f32(&mut gpu, &d_streams_f, rows * 3 * width);
+    let fused_o0 = read_f32(&mut gpu, &d_out0, rows * width);
+    let fused_o1 = read_f32(&mut gpu, &d_out1, rows * width);
+    assert!(max_abs_diff(&fused_streams, &got_streams) < 1e-6, "hc_write_read streams err");
+    assert!(max_abs_diff(&fused_o0, &ref_post0) < 1e-6, "hc_write_read out0 err");
+    assert!(max_abs_diff(&fused_o1, &ref_post1) < 1e-6, "hc_write_read out1 err");
+
     // LayerNorm with mean + weight + bias (eps = 1e-6)
     let ln_w = det_vec(5, width, 1.0);
     let ln_b = det_vec(6, width, 0.5);
@@ -406,6 +444,55 @@ fn nemo_gdp_decode_and_chunked_prefill_match_cpu() {
     assert!(max_abs_diff(&got_out_d, &cpu_out) < 1e-4, "decode gdp out err={}", max_abs_diff(&got_out_d, &cpu_out));
     assert!(max_abs_diff(&got_state_d, &cpu_state) < 1e-4, "decode gdp state err={}", max_abs_diff(&got_state_d, &cpu_state));
     assert!(max_abs_diff(&got_hist_d, &cpu_hist) < 1e-6);
+
+    // Path C: multi-tile conv_prefill_2d + chunked WMMA scan (`steps = 150 > 2 * 64` halo tiles) vs decode
+    let steps_long = 150usize;
+    let qkv_l = det_vec(110, steps_long * channels, 0.35);
+    let gate_l = det_vec(113, steps_long * heads * v, 0.7);
+    let alpha_l = det_vec(114, steps_long * heads, 0.5);
+    let beta_l = det_vec(115, steps_long * r * heads, 0.6);
+    let d_qkv_l = upload_f32(&mut gpu, &qkv_l);
+    let d_hist_l = upload_f32(&mut gpu, &init_hist);
+    let d_gate_l = upload_f32(&mut gpu, &gate_l);
+    let d_alpha_l = upload_f32(&mut gpu, &alpha_l);
+    let d_beta_l = upload_f32(&mut gpu, &beta_l);
+    let d_state_l = upload_f32(&mut gpu, &init_state);
+    let d_out_l = gpu.buffer((steps_long * heads * v * 4) as u64).unwrap();
+    let d_scratch_l = gpu.buffer(Backend::nemo_gdp_scratch_bytes(heads as u64, steps_long as u64)).unwrap();
+    gpu.nemo_gdp(
+        d_qkv_l.base(), d_hist_l.base(), d_taps.base(),
+        d_gate_l.base(), d_alpha_l.base(), d_beta_l.base(),
+        d_dt.base(), d_a.base(), d_norm.base(), d_state_l.base(),
+        heads as u64, steps_long as u64, decay_min, l2_eps, rms_eps,
+        Some(&d_scratch_l), d_out_l.base(),
+    ).unwrap();
+    let got_out_l = read_f32(&mut gpu, &d_out_l, steps_long * heads * v);
+    let got_state_l = read_f32(&mut gpu, &d_state_l, heads * d * v);
+    let got_hist_l = read_f32(&mut gpu, &d_hist_l, 3 * channels);
+
+    let d_hist_ld = upload_f32(&mut gpu, &init_hist);
+    let d_state_ld = upload_f32(&mut gpu, &init_state);
+    let mut ref_out_l = Vec::with_capacity(steps_long * heads * v);
+    for chunk in 0..(steps_long / 5) {
+        let s0 = chunk * 5;
+        let dq = upload_f32(&mut gpu, &qkv_l[s0 * channels..(s0 + 5) * channels]);
+        let dg = upload_f32(&mut gpu, &gate_l[s0 * heads * v..(s0 + 5) * heads * v]);
+        let da = upload_f32(&mut gpu, &alpha_l[s0 * heads..(s0 + 5) * heads]);
+        let db = upload_f32(&mut gpu, &beta_l[s0 * r * heads..(s0 + 5) * r * heads]);
+        let dout = gpu.buffer((5 * heads * v * 4) as u64).unwrap();
+        gpu.nemo_gdp(
+            dq.base(), d_hist_ld.base(), d_taps.base(),
+            dg.base(), da.base(), db.base(),
+            d_dt.base(), d_a.base(), d_norm.base(), d_state_ld.base(),
+            heads as u64, 5, decay_min, l2_eps, rms_eps, None, dout.base(),
+        ).unwrap();
+        ref_out_l.extend(read_f32(&mut gpu, &dout, 5 * heads * v));
+    }
+    let ref_state_l = read_f32(&mut gpu, &d_state_ld, heads * d * v);
+    let ref_hist_l = read_f32(&mut gpu, &d_hist_ld, 3 * channels);
+    assert!(max_abs_diff(&got_out_l, &ref_out_l) < 1e-4, "long gdp out err={}", max_abs_diff(&got_out_l, &ref_out_l));
+    assert!(max_abs_diff(&got_state_l, &ref_state_l) < 1e-4, "long gdp state err={}", max_abs_diff(&got_state_l, &ref_state_l));
+    assert!(max_abs_diff(&got_hist_l, &ref_hist_l) < 1e-6, "long gdp hist err={}", max_abs_diff(&got_hist_l, &ref_hist_l));
 }
 
 #[test]
@@ -635,6 +722,69 @@ fn nemo_mqa_dense_and_sparse_match_cpu() {
         "host-KV sparse MQA mismatch vs VRAM: {}",
         max_abs_diff(&got_o3, &got_o2)
     );
+
+    // Test 4: Multi-row (prefill) 4-head Lightning Indexer (exercises RDNA4 WMMA h4 path on HIP).
+    gpu.configure_gemm(2, true).unwrap();
+    let p_rows = 73usize; // crosses 64-row block boundary & non-multiple-of-16 tail
+    let p_iq = det_vec(26, p_rows * idx_heads * idx_dim, 0.5);
+    let p_iw = det_vec(27, p_rows * idx_heads, 0.5);
+    let p_vis: Vec<i32> = (0..p_rows).map(|r| (seq - p_rows + r + 1) as i32).collect();
+    let d_p_iq = upload_f32(&mut gpu, &p_iq);
+    let d_p_iw = upload_f32(&mut gpu, &p_iw);
+    let d_p_vis = upload_i32(&mut gpu, &p_vis);
+    let d_p_scores = gpu.buffer((p_rows * seq * 4) as u64).unwrap();
+    let d_p_sel = gpu.buffer((p_rows * top_k * 4) as u64).unwrap();
+    gpu.index_select(
+        d_p_iq.base(),
+        tagged_ik,
+        d_p_iw.base(),
+        d_p_vis.base(),
+        p_rows as u64,
+        seq as u64,
+        idx_heads as u64,
+        idx_dim as u64,
+        idx_scale,
+        (0, &d_p_vis, &d_dummy),
+        d_p_scores.base(),
+        top_k as u64,
+        d_p_sel.base(),
+        None,
+    )
+    .unwrap();
+    let got_scores = read_f32(&mut gpu, &d_p_scores, p_rows * seq);
+    let mut got_sel = vec![0i32; p_rows * top_k];
+    gpu.read_buffer(&d_p_sel, 0, &mut got_sel).unwrap();
+    // Compare against CPU reference (rounded to BF16 keys as stored in d_ik_cache)
+    let to_bf16 = |x: f32| -> f32 {
+        let mut u = x.to_bits();
+        u = u.wrapping_add(0x7fff + ((u >> 16) & 1));
+        f32::from_bits(u & 0xffff_0000)
+    };
+    let bf_ik: Vec<f32> = all_ik.iter().copied().map(to_bf16).collect();
+    let mut max_score_err = 0.0f32;
+    for r in 0..p_rows {
+        let vis = p_vis[r] as usize;
+        for g in 0..seq {
+            let got = got_scores[r * seq + g];
+            if g >= vis {
+                assert!(got.is_infinite() && got.is_sign_negative(), "row {r} g {g} expected -inf got {got}");
+                continue;
+            }
+            let mut sum = 0.0f32;
+            for h in 0..idx_heads {
+                let mut dot = 0.0f32;
+                for d in 0..idx_dim {
+                    dot += p_iq[(r * idx_heads + h) * idx_dim + d] * bf_ik[g * idx_dim + d];
+                }
+                sum += dot.max(0.0) * p_iw[r * idx_heads + h];
+            }
+            max_score_err = max_score_err.max((got - sum * idx_scale).abs());
+        }
+        for &idx in &got_sel[r * top_k..(r + 1) * top_k] {
+            assert!(idx >= 0 && (idx as usize) < vis, "row {r} selected out-of-range idx {idx} >= {vis}");
+        }
+    }
+    assert!(max_score_err < 5e-3, "multi-row h4 indexer score err={max_score_err}");
 }
 
 #[test]
@@ -819,5 +969,279 @@ fn nemo_experts_2role_and_grouped_mxfp4_match_cpu() {
         assert!(l2_rel(&got_c, &cpu_out) < 3e-3, "grouped wmma l2_err={}", l2_rel(&got_c, &cpu_out));
     } else {
         assert!(max_rel_diff(&got_c, &got_a) < 1e-4, "grouped vs decode rel_err={}", max_rel_diff(&got_c, &got_a));
+    }
+
+    // Path D: device-grouped resident prefill at real TP=2 geometry (hidden=768, ffn=2048, TM=64, BN=256,
+    // FP16 product + zero-atomicAdd deterministic reduction): verifies accuracy AND bitwise determinism!
+    let d_ffn = 2048usize;
+    let d_experts = 16usize;
+    let d_top_k = 10usize;
+    let d_rows = 96usize; // avg 60 routes/expert -> crosses TM=64 boundary on some experts
+    let d_up_bytes = d_ffn * (hidden / 32) * 17;
+    let d_dn_bytes = hidden * (d_ffn / 32) * 17;
+    let d_slot_bytes = ((d_up_bytes + d_dn_bytes + 255) & !255) as u64;
+    let mut d_slot_bufs = Vec::with_capacity(d_experts);
+    let mut d_up_dec = Vec::with_capacity(d_experts);
+    let mut d_dn_dec = Vec::with_capacity(d_experts);
+    for e in 0..d_experts {
+        let (u_raw, u_f) = make_mxfp4_matrix(300 + e as u64, d_ffn, hidden);
+        let (dn_raw, dn_f) = make_mxfp4_matrix(400 + e as u64, hidden, d_ffn);
+        let mut slot = vec![0u8; d_slot_bytes as usize];
+        slot[..d_up_bytes].copy_from_slice(&u_raw);
+        slot[d_up_bytes..d_up_bytes + d_dn_bytes].copy_from_slice(&dn_raw);
+        d_slot_bufs.push(gpu.upload_bytes(&slot).unwrap());
+        d_up_dec.push(u_f);
+        d_dn_dec.push(dn_f);
+    }
+    let d_in_vec = det_vec(32, d_rows * hidden, 0.04);
+    let mut d_rids = Vec::with_capacity(d_rows * d_top_k);
+    for r in 0..d_rows {
+        for k in 0..d_top_k {
+            d_rids.push(((r * 5 + k * 3) % d_experts) as i32);
+        }
+    }
+    let d_rw = det_vec(33, d_rows * d_top_k, 0.6);
+    // CPU reference on 4 sample rows (0, 31, 64, 95)
+    let sample_rows = [0usize, 31, 64, 95];
+    let mut ref_samples = vec![0.0f32; sample_rows.len() * hidden];
+    for (si, &t) in sample_rows.iter().enumerate() {
+        for k in 0..d_top_k {
+            let e = d_rids[t * d_top_k + k] as usize;
+            let w = d_rw[t * d_top_k + k];
+            let mut h = vec![0.0f32; d_ffn];
+            for row in 0..d_ffn {
+                let mut dot = 0.0f32;
+                for c in 0..hidden {
+                    dot += d_up_dec[e][row * hidden + c] * d_in_vec[t * hidden + c];
+                }
+                h[row] = clamped_relu2(dot, clamp);
+            }
+            for row in 0..hidden {
+                let mut dot = 0.0f32;
+                for c in 0..d_ffn {
+                    dot += d_dn_dec[e][row * d_ffn + c] * h[c];
+                }
+                ref_samples[si * hidden + row] += dot * w;
+            }
+        }
+    }
+    let d_tbl_host: Vec<u64> = d_slot_bufs.iter().map(|b| b.base() as u64).collect();
+    let d_tbl = gpu.buffer((d_experts * 8) as u64).unwrap();
+    gpu.write_buffer(&d_tbl, 0, &d_tbl_host).unwrap();
+    let d_rids_buf = upload_i32(&mut gpu, &d_rids);
+    let d_rw_buf = upload_f32(&mut gpu, &d_rw);
+    let d_in_buf = upload_f32(&mut gpu, &d_in_vec);
+    let d_prod_buf = gpu.buffer((d_rows * d_top_k * d_ffn * 4) as u64).unwrap();
+    let d_out1 = gpu.buffer((d_rows * hidden * 4) as u64).unwrap();
+    let d_out2 = gpu.buffer((d_rows * hidden * 4) as u64).unwrap();
+    let d_meta = gpu.buffer((d_experts * 16).max(4096) as u64).unwrap();
+    let d_gtok_slot = gpu.buffer((d_rows * d_top_k * 2 * 4) as u64).unwrap();
+    let d_gw_buf = gpu.buffer((d_rows * d_top_k * 4) as u64).unwrap();
+    for out_buf in [&d_out1, &d_out2] {
+        gpu.nemo_experts_grouped_device(
+            d_tbl.base(), d_experts as u64, d_slot_bytes,
+            [0, d_up_bytes as u64], [39, 39],
+            hidden as u64, d_ffn as u64, d_rows as u64, d_top_k as u64,
+            d_rids_buf.base(), Some(d_rw_buf.base()),
+            d_in_buf.base(), hidden as u64, clamp,
+            d_prod_buf.base(), out_buf.base(), hidden as u64,
+            &d_meta, d_gtok_slot.base(), d_gw_buf.base(),
+        ).unwrap();
+    }
+    let got_d1 = read_f32(&mut gpu, &d_out1, d_rows * hidden);
+    let got_d2 = read_f32(&mut gpu, &d_out2, d_rows * hidden);
+    if cfg!(feature = "hip") {
+        assert_eq!(got_d1, got_d2, "device-grouped deterministic reduction must be bit-identical across runs");
+    }
+    let mut got_samples = Vec::with_capacity(sample_rows.len() * hidden);
+    for &t in &sample_rows {
+        got_samples.extend_from_slice(&got_d1[t * hidden..(t + 1) * hidden]);
+    }
+    assert!(l2_rel(&got_samples, &ref_samples) < 1.5e-2, "device-grouped l2_err={}", l2_rel(&got_samples, &ref_samples));
+    if cfg!(feature = "hip") {
+        assert!(l2_rel(&got_samples, &ref_samples) < 3e-3, "device-grouped wmma l2_err={}", l2_rel(&got_samples, &ref_samples));
+    }
+}
+
+#[test]
+fn wide_q8_gemv_multi_row_matches_single_row_bitwise() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    let rows = 64usize;
+    let cols = 12_288usize;
+    let steps = 4usize;
+    let x = det_vec(701, steps * cols, 0.5);
+    let d_x = upload_f32(&mut gpu, &x);
+    let d_scratch = gpu.buffer(16 << 20).unwrap();
+
+    for (kind, block_elems, block_bytes) in [(12u32, 256usize, 144usize), (8u32, 32usize, 34usize)] {
+        let rb = (cols / block_elems) * block_bytes;
+        let mut raw = vec![0u8; rows * rb];
+        let mut s = 0x1234_5678_9abc_def0u64 ^ u64::from(kind);
+        for blk in raw.chunks_exact_mut(block_bytes) {
+            blk[0] = 0x00;
+            blk[1] = 0x2c;
+            if kind == 12 {
+                blk[2] = 0x00;
+                blk[3] = 0x28;
+            }
+            let start = if kind == 12 { 4 } else { 2 };
+            for b in &mut blk[start..] {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *b = (s >> 56) as u8;
+            }
+        }
+        let d_w = gpu.upload_bytes(&raw).unwrap();
+        let d_out4 = gpu.buffer((steps * rows * 4) as u64).unwrap();
+        let d_out1 = gpu.buffer((rows * 4) as u64).unwrap();
+
+        gpu.linear(&d_w, kind, rows as u64, cols as u64, 0, d_x.base(), cols as u64, steps as u64, d_out4.base(), rows as u64, &d_scratch)
+            .unwrap();
+        let got4 = read_f32(&mut gpu, &d_out4, steps * rows);
+
+        for t in 0..steps {
+            gpu.linear(&d_w, kind, rows as u64, cols as u64, 0, d_x.at(t * cols), cols as u64, 1, d_out1.base(), rows as u64, &d_scratch)
+                .unwrap();
+            let got1 = read_f32(&mut gpu, &d_out1, rows);
+            let row4 = &got4[t * rows..(t + 1) * rows];
+            assert_eq!(
+                row4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                got1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "kind {kind} row {t} diverged between V=4 and V=1 (max_abs={})",
+                max_abs_diff(row4, &got1)
+            );
+        }
+    }
+}
+
+#[test]
+fn nemo_gdp_backup_matches_step_by_step_bitwise() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    let heads = 4usize;
+    let steps = 4usize;
+    let channels = heads * (128 + 3 * (128 + 64));
+    let state_len = heads * 128 * 64;
+    let conv_len = 3 * channels;
+
+    let qkv = det_vec(401, steps * channels, 0.3);
+    let conv0 = det_vec(402, conv_len, 0.2);
+    let taps = det_vec(403, channels * 4, 0.25);
+    let gate = det_vec(404, steps * heads * 64, 0.4);
+    let alpha = det_vec(405, steps * heads, 0.3);
+    let beta = det_vec(406, steps * 3 * heads, 0.3);
+    let dt_bias = det_vec(407, heads, 0.1);
+    let ssm_a = vec![-0.5f32; heads];
+    let ssm_norm = det_vec(408, heads * 64, 0.5);
+    let state0 = det_vec(409, state_len, 0.15);
+
+    let d_qkv = upload_f32(&mut gpu, &qkv);
+    let d_taps = upload_f32(&mut gpu, &taps);
+    let d_gate = upload_f32(&mut gpu, &gate);
+    let d_alpha = upload_f32(&mut gpu, &alpha);
+    let d_beta = upload_f32(&mut gpu, &beta);
+    let d_dt = upload_f32(&mut gpu, &dt_bias);
+    let d_a = upload_f32(&mut gpu, &ssm_a);
+    let d_norm = upload_f32(&mut gpu, &ssm_norm);
+
+    let d_ref_state = upload_f32(&mut gpu, &state0);
+    let d_ref_conv = upload_f32(&mut gpu, &conv0);
+    let d_ref_out = gpu.buffer((steps * heads * 64 * 4) as u64).unwrap();
+    let mut ref_b_states = Vec::with_capacity(steps - 1);
+    let mut ref_b_convs = Vec::with_capacity(steps - 1);
+    for r in 0..steps {
+        gpu.nemo_gdp(
+            d_qkv.at(r * channels),
+            d_ref_conv.base(),
+            d_taps.base(),
+            d_gate.at(r * heads * 64),
+            d_alpha.at(r * heads),
+            d_beta.at(r * 3 * heads),
+            d_dt.base(),
+            d_a.base(),
+            d_norm.base(),
+            d_ref_state.base(),
+            heads as u64,
+            1,
+            -8.0,
+            1e-6,
+            1e-6,
+            None,
+            d_ref_out.at(r * heads * 64),
+        )
+        .unwrap();
+        if r + 1 < steps {
+            ref_b_states.push(read_f32(&mut gpu, &d_ref_state, state_len));
+            ref_b_convs.push(read_f32(&mut gpu, &d_ref_conv, conv_len));
+        }
+    }
+    let ref_out = read_f32(&mut gpu, &d_ref_out, steps * heads * 64);
+    let ref_final_state = read_f32(&mut gpu, &d_ref_state, state_len);
+    let ref_final_conv = read_f32(&mut gpu, &d_ref_conv, conv_len);
+
+    let d_fus_state = upload_f32(&mut gpu, &state0);
+    let d_fus_conv = upload_f32(&mut gpu, &conv0);
+    let d_fus_out = gpu.buffer((steps * heads * 64 * 4) as u64).unwrap();
+    let mut b_state_bufs = Vec::with_capacity(steps - 1);
+    let mut b_conv_bufs = Vec::with_capacity(steps - 1);
+    for _ in 0..(steps - 1) {
+        b_state_bufs.push(gpu.buffer((state_len * 4) as u64).unwrap());
+        b_conv_bufs.push(gpu.buffer((conv_len * 4) as u64).unwrap());
+    }
+    let b_state_ptrs: Vec<_> = b_state_bufs.iter().map(|b| b.base()).collect();
+    let b_conv_ptrs: Vec<_> = b_conv_bufs.iter().map(|b| b.base()).collect();
+
+    gpu.nemo_gdp_backup(
+        d_qkv.base(),
+        d_fus_conv.base(),
+        d_taps.base(),
+        d_gate.base(),
+        d_alpha.base(),
+        d_beta.base(),
+        d_dt.base(),
+        d_a.base(),
+        d_norm.base(),
+        d_fus_state.base(),
+        heads as u64,
+        steps as u64,
+        -8.0,
+        1e-6,
+        1e-6,
+        &b_state_ptrs,
+        &b_conv_ptrs,
+        d_fus_out.base(),
+    )
+    .unwrap();
+
+    let fus_out = read_f32(&mut gpu, &d_fus_out, steps * heads * 64);
+    let fus_final_state = read_f32(&mut gpu, &d_fus_state, state_len);
+    let fus_final_conv = read_f32(&mut gpu, &d_fus_conv, conv_len);
+
+    assert_eq!(
+        fus_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        ref_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "fused GDP output diverged from step-by-step"
+    );
+    assert_eq!(
+        fus_final_state.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        ref_final_state.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "fused GDP final state diverged from step-by-step"
+    );
+    assert_eq!(
+        fus_final_conv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        ref_final_conv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "fused GDP final conv diverged from step-by-step"
+    );
+    for r in 0..(steps - 1) {
+        let got_st = read_f32(&mut gpu, &b_state_bufs[r], state_len);
+        let got_cv = read_f32(&mut gpu, &b_conv_bufs[r], conv_len);
+        assert_eq!(
+            got_st.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ref_b_states[r].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "fused GDP backup state[{r}] diverged from step-by-step"
+        );
+        assert_eq!(
+            got_cv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ref_b_convs[r].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "fused GDP backup conv[{r}] diverged from step-by-step"
+        );
     }
 }

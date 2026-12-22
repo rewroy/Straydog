@@ -10,8 +10,9 @@ use super::engine::{
     expert_layout, fixed_vram_bytes, snapshot_bytes_at, Engine, Settings as EngineSettings, Snapshot,
     DEFAULT_SCRATCH_BYTES,
 };
+use super::mtp::{estimate_mtp_vram_bytes, find_mtp_gguf};
 use super::{FfnKind, Hparams, EOS, INST_OPEN};
-use crate::arch::served::{self, Placed, Session, Settings, RESERVE};
+use crate::arch::served::{self, Draw, Placed, Proposal, Session, Settings, RESERVE};
 use crate::bundle;
 use crate::experts::{Contents, Counts, Reader};
 use crate::gpu::Backend;
@@ -34,7 +35,11 @@ fn checkpoint_slots() -> usize {
         .unwrap_or(CHECKPOINTS)
 }
 
-fn checkpoint_budget(hp: &Hparams, context: usize, host_memory_bytes: u64) -> u64 {
+fn mtp_snapshot_bytes_at(hp: &Hparams, tokens: usize) -> u64 {
+    tokens as u64 * (2 * hp.head_dim + hp.index_dim) as u64 * 2 + (hp.width as u64 * 4)
+}
+
+fn checkpoint_budget(hp: &Hparams, context: usize, has_mtp: bool, host_memory_bytes: u64) -> u64 {
     if let Some(gib) = std::env::var("STRAYDOG_CHECKPOINT_GIB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -42,7 +47,8 @@ fn checkpoint_budget(hp: &Hparams, context: usize, host_memory_bytes: u64) -> u6
     {
         return gib << 30;
     }
-    let full = snapshot_bytes_at(hp, 0..hp.layers.len(), context);
+    let full = snapshot_bytes_at(hp, 0..hp.layers.len(), context)
+        + if has_mtp { mtp_snapshot_bytes_at(hp, context) } else { 0 };
     let cap = if host_memory_bytes > 0 {
         (host_memory_bytes / 4).max(512 << 20)
     } else {
@@ -127,6 +133,52 @@ impl served::Engines for Engines {
         for engine in &mut self.engines {
             engine.reset();
         }
+    }
+
+    fn verify_rows(&self) -> usize {
+        if self.engines.len() == 1 {
+            self.engines[0].verify_rows()
+        } else {
+            1
+        }
+    }
+
+    fn take_draft_stats(&mut self) -> Option<(usize, Vec<usize>, f64)> {
+        if self.engines.len() == 1 {
+            self.engines[0].take_draft_stats()
+        } else {
+            None
+        }
+    }
+
+    fn draft(&mut self, anchor: u32, max: usize, draw: Option<Draw>) -> Result<Option<Proposal>, String> {
+        if self.engines.len() == 1 {
+            self.engines[0].draft(anchor, max, draw)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn drawn_row(&mut self, slot: usize, into: &mut Vec<f32>) -> Result<(), String> {
+        if self.engines.len() == 1 {
+            self.engines[0].drawn_row(slot, into)
+        } else {
+            Err("layer-split NemoChonk has no MTP drafter".into())
+        }
+    }
+
+    fn verify(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        if self.engines.len() != 1 {
+            return Err("layer-split NemoChonk cannot verify speculative drafts".into());
+        }
+        self.engines[0].forward_verify_flat(tokens)
+    }
+
+    fn rewind(&mut self, keep: usize) -> Result<(), String> {
+        if self.engines.len() != 1 {
+            return Err("layer-split NemoChonk cannot rewind speculative drafts".into());
+        }
+        self.engines[0].rewind_verify(keep)
     }
 
     fn counts(&self) -> (u64, u64, u64) {
@@ -218,7 +270,13 @@ impl served::Engines for Engines {
     }
 
     fn state_bytes(&self, tokens: usize) -> u64 {
-        snapshot_bytes_at(&self.hp, 0..self.hp.layers.len(), tokens)
+        let base = snapshot_bytes_at(&self.hp, 0..self.hp.layers.len(), tokens);
+        let mtp = if self.engines.first().is_some_and(Engine::has_mtp) {
+            mtp_snapshot_bytes_at(&self.hp, tokens)
+        } else {
+            0
+        };
+        base + mtp
     }
 
     fn checkpoint_bytes(&self, slot: usize) -> u64 {
@@ -245,7 +303,7 @@ impl served::Engines for Engines {
         let prev_slot = self.saved[slot].take();
         self.order.retain(|&h| h != slot);
         let pos = self.engines[0].position();
-        let required = snapshot_bytes_at(&self.hp, 0..self.hp.layers.len(), pos);
+        let required = self.state_bytes(pos);
         let kept = self.kept.filter(|&k| k != slot);
         let held: Vec<(usize, u64)> = self
             .order
@@ -342,7 +400,7 @@ impl served::Engines for Engines {
 
 fn pick_batch(settings: &Settings, min_budget: u64, context: usize) -> usize {
     let default_for_vram = if min_budget >= (28 << 30) {
-        2048
+        3072
     } else if min_budget >= (24 << 30) {
         1024
     } else if min_budget >= (12 << 30) {
@@ -426,15 +484,26 @@ pub fn place(
         host_kv: false,
         scratch_bytes: scratch_bytes_for(&hp, parts, batch),
         half_gemm: settings.half_gemm,
+        mtp_reserve_bytes: 0,
     };
 
-    let (tp_resident_kv_mode, slot_bytes_single) = {
+    // Discover companion MTP drafter beside the model unless --no-drafts is set.
+    let mtp_path = if settings.drafts { find_mtp_gguf(root, &hp) } else { None };
+
+    // `(trunk_host_kv, attach_mtp, mtp_host_kv, mtp_host_experts)` for TP-resident mode.
+    // Never spill the trunk's K/V cache to host memory solely to attach MTP.
+    // Keep MTP's 512 routed experts in VRAM (which also enables MTP draft graph capture!) even if
+    // layer 40's single K/V cache needs pinned host memory before ever falling back to host experts.
+    let (tp_resident_plan, slot_bytes_single) = {
         let (lay1, _) = expert_layout(&hp, &files, 0..layers, 0, 1, false)?;
         let sb1 = lay1.slot_bytes().max(1);
-        let mode = if tp_divisible {
+        let plan = if tp_divisible {
             let (lay_tp, _) = expert_layout(&hp, &files, 0..layers, 0, parts, true)?;
-            let res_exp_bytes = lay_tp.slot_bytes() * (hp.moe_layers() * hp.experts + 32) as u64;
-            let try_fit = |b: usize, kv_in_vram: bool| -> bool {
+            let res_exp_bytes = lay_tp.slot_bytes() * (hp.moe_layers() * hp.experts) as u64;
+            // All TP-resident allocations are static (zero dynamic expert slot growth), so 512 MiB
+            // on top of the driver headroom already subtracted from `vram_bytes` is ample for MTP fit.
+            const TP_RESIDENT_RESERVE: u64 = 512 << 20;
+            let try_fit = |b: usize, kv_in_vram: bool, extra: u64, reserve: u64| -> bool {
                 let mut ps = probe_settings.clone();
                 ps.batch = b;
                 ps.scratch_bytes = scratch_bytes_for(&hp, parts, b);
@@ -442,39 +511,96 @@ pub fn place(
                 settings
                     .vram_bytes
                     .iter()
-                    .all(|&v| v.saturating_sub(RESERVE) >= fixed.saturating_add(res_exp_bytes))
+                    .all(|&v| v.saturating_sub(reserve) >= fixed.saturating_add(res_exp_bytes).saturating_add(extra))
             };
-            // If an explicit large `--batch-size` (> 1024) overflows resident VRAM, step down before spilling KV.
-            let mut picked_mode = None;
-            if try_fit(batch, true) {
-                picked_mode = Some(false);
-            } else if batch > 1024 {
+            let mtp_extra = |b: usize, host_kv: bool, host_exp: bool| -> u64 {
+                match &mtp_path {
+                    Some(p) => estimate_mtp_vram_bytes(p, &hp, settings.context, b, parts, host_kv, host_exp).unwrap_or(0),
+                    None => 0,
+                }
+            };
+            let mut candidates = vec![batch];
+            if batch > 1024 {
                 for smaller in [2048usize, 1024] {
-                    if batch > smaller && try_fit(smaller, true) {
-                        batch = smaller;
-                        picked_mode = Some(false);
+                    if batch > smaller {
+                        candidates.push(smaller);
+                    }
+                }
+            }
+            let mut picked = None;
+            // Priority 1: Trunk VRAM KV + MTP VRAM KV + MTP VRAM experts
+            if mtp_path.is_some() {
+                for &b in &candidates {
+                    if try_fit(b, true, mtp_extra(b, false, false), TP_RESIDENT_RESERVE) {
+                        batch = b;
+                        picked = Some((false, true, false, false));
                         break;
                     }
                 }
             }
-            if picked_mode.is_none() {
-                if try_fit(batch, false) {
-                    picked_mode = Some(true);
-                } else if batch > 1024 {
-                    for smaller in [2048usize, 1024] {
-                        if batch > smaller && try_fit(smaller, false) {
-                            batch = smaller;
-                            picked_mode = Some(true);
-                            break;
-                        }
+            // Priority 2: Trunk VRAM KV + MTP host KV + MTP VRAM experts (preserves MTP draft graphs!)
+            if picked.is_none() && mtp_path.is_some() {
+                for &b in &candidates {
+                    if try_fit(b, true, mtp_extra(b, true, false), TP_RESIDENT_RESERVE) {
+                        batch = b;
+                        picked = Some((false, true, true, false));
+                        break;
                     }
                 }
             }
-            picked_mode
+            // Priority 3: Trunk VRAM KV + MTP host KV + MTP host experts
+            if picked.is_none() && mtp_path.is_some() {
+                for &b in &candidates {
+                    if try_fit(b, true, mtp_extra(b, true, true), RESERVE) {
+                        batch = b;
+                        picked = Some((false, true, true, true));
+                        break;
+                    }
+                }
+            }
+            // Priority 4: Trunk VRAM KV without MTP
+            if picked.is_none() {
+                for &b in &candidates {
+                    if try_fit(b, true, 0, RESERVE) {
+                        batch = b;
+                        picked = Some((false, false, false, false));
+                        break;
+                    }
+                }
+            }
+            // Priority 5: Trunk Host KV + MTP (VRAM experts -> host experts -> none)
+            if picked.is_none() && mtp_path.is_some() {
+                for &b in &candidates {
+                    if try_fit(b, false, mtp_extra(b, true, false), TP_RESIDENT_RESERVE) {
+                        batch = b;
+                        picked = Some((true, true, true, false));
+                        break;
+                    }
+                }
+            }
+            if picked.is_none() && mtp_path.is_some() {
+                for &b in &candidates {
+                    if try_fit(b, false, mtp_extra(b, true, true), RESERVE) {
+                        batch = b;
+                        picked = Some((true, true, true, true));
+                        break;
+                    }
+                }
+            }
+            if picked.is_none() {
+                for &b in &candidates {
+                    if try_fit(b, false, 0, RESERVE) {
+                        batch = b;
+                        picked = Some((true, false, false, false));
+                        break;
+                    }
+                }
+            }
+            picked
         } else {
             None
         };
-        (mode, sb1)
+        (plan, sb1)
     };
     probe_settings.batch = batch;
     probe_settings.scratch_bytes = scratch_bytes_for(&hp, parts, batch);
@@ -488,79 +614,92 @@ pub fn place(
     let reader = Arc::new(Reader::new(8));
     let load_started = Instant::now();
 
-    let (engines, devices_per_expert, mode_label, is_resident, uses_host_kv) = if let Some(host_kv) = tp_resident_kv_mode
-        .filter(|_| parts == 1 || settings.split_mode == SplitMode::Experts)
-    {
-        let devs: Vec<(usize, u64)> = settings
-            .devices
-            .iter()
-            .zip(&settings.vram_bytes)
-            .map(|(&d, &b)| (d, b))
-            .collect();
-        let mut res_settings = probe_settings;
-        res_settings.host_kv = host_kv;
-        let eng = Engine::new(hp.clone(), files, &devs, res_settings, reader, progress)?;
-        let label = match (parts > 1, host_kv) {
-            (true, false) => "tp-resident",
-            (true, true) => "tp-resident-host-kv",
-            (false, false) => "single-resident",
-            (false, true) => "single-resident-host-kv",
-        };
-        (vec![eng], parts, label, true, host_kv)
-    } else if parts == 1 {
-        let raw_budget = settings.vram_bytes[0];
-        let usable = raw_budget.saturating_sub(RESERVE);
-        let min_slots_bytes = slot_bytes_single * 64;
-        // If an explicit large `--batch-size` leaves too little room for expert slots, step down.
-        let mut single_probe = probe_settings.clone();
-        single_probe.scratch_bytes = scratch_bytes_for(&hp, 1, single_probe.batch);
-        let mut fixed_host_kv = fixed_vram_bytes(&hp, files, &single_probe, 1, false);
-        if fixed_host_kv.saturating_add(min_slots_bytes) > usable {
-            for smaller in [2048usize, 1024, 512, 256] {
-                if single_probe.batch <= smaller {
-                    continue;
+    let (mut engines, devices_per_expert, mode_label, is_resident, uses_host_kv, want_mtp) =
+        if let Some((host_kv, use_mtp, mtp_host_kv, mtp_host_exp)) = tp_resident_plan
+            .filter(|_| parts == 1 || settings.split_mode == SplitMode::Experts)
+        {
+            let devs: Vec<(usize, u64)> = settings
+                .devices
+                .iter()
+                .zip(&settings.vram_bytes)
+                .map(|(&d, &b)| (d, b))
+                .collect();
+            let mut res_settings = probe_settings;
+            res_settings.host_kv = host_kv;
+            let eng = Engine::new(hp.clone(), files, &devs, res_settings, reader, progress)?;
+            let label = match (parts > 1, host_kv) {
+                (true, false) => "tp-resident",
+                (true, true) => "tp-resident-host-kv",
+                (false, false) => "single-resident",
+                (false, true) => "single-resident-host-kv",
+            };
+            (vec![eng], parts, label, true, host_kv, use_mtp.then_some((mtp_host_kv, mtp_host_exp)))
+        } else if parts == 1 {
+            let raw_budget = settings.vram_bytes[0];
+            let usable = raw_budget.saturating_sub(RESERVE);
+            let min_slots_bytes = slot_bytes_single * 64;
+            // If an explicit large `--batch-size` leaves too little room for expert slots, step down.
+            let mut single_probe = probe_settings.clone();
+            single_probe.scratch_bytes = scratch_bytes_for(&hp, 1, single_probe.batch);
+            let mut fixed_host_kv = fixed_vram_bytes(&hp, files, &single_probe, 1, false);
+            if fixed_host_kv.saturating_add(min_slots_bytes) > usable {
+                for smaller in [2048usize, 1024, 512, 256] {
+                    if single_probe.batch <= smaller {
+                        continue;
+                    }
+                    single_probe.batch = smaller;
+                    single_probe.scratch_bytes = scratch_bytes_for(&hp, 1, smaller);
+                    fixed_host_kv = fixed_vram_bytes(&hp, files, &single_probe, 1, false);
+                    if fixed_host_kv.saturating_add(min_slots_bytes) <= usable {
+                        break;
+                    }
                 }
-                single_probe.batch = smaller;
-                single_probe.scratch_bytes = scratch_bytes_for(&hp, 1, smaller);
-                fixed_host_kv = fixed_vram_bytes(&hp, files, &single_probe, 1, false);
-                if fixed_host_kv.saturating_add(min_slots_bytes) <= usable {
-                    break;
+                batch = single_probe.batch;
+                if settings.batch > 0 && batch != requested_batch {
+                    eprintln!(
+                        "WARN Straydog NemoChonk: clamped requested --batch-size {requested_batch} to {batch} to fit streaming VRAM"
+                    );
                 }
             }
-            batch = single_probe.batch;
-            if settings.batch > 0 && batch != requested_batch {
-                eprintln!(
-                    "WARN Straydog NemoChonk: clamped requested --batch-size {requested_batch} to {batch} to fit streaming VRAM"
-                );
-            }
-        }
-        let fixed_vram_kv = fixed_vram_bytes(&hp, files, &single_probe, 1, true);
-        let host_kv = fixed_vram_kv.saturating_add(min_slots_bytes) > usable;
-        let fixed = if host_kv { fixed_host_kv } else { fixed_vram_kv };
-        let free_for_experts = usable.saturating_sub(fixed);
-        let expert_slots = (free_for_experts / slot_bytes_single) as usize;
-        let total_experts = hp.moe_layers() * hp.experts;
-        let beyond_vram = total_experts.saturating_sub(expert_slots) as u64 * slot_bytes_single;
-        let host_kv_bytes = if host_kv {
-            hp.kv_bytes_per_token() * settings.context as u64
+            let mtp_single_reserve = match &mtp_path {
+                Some(p) => estimate_mtp_vram_bytes(p, &hp, settings.context, batch, 1, true, true).unwrap_or(0),
+                None => 0,
+            };
+            let fixed_vram_kv = fixed_vram_bytes(&hp, files, &single_probe, 1, true);
+            let host_kv = fixed_vram_kv.saturating_add(min_slots_bytes).saturating_add(mtp_single_reserve) > usable;
+            let fixed = if host_kv { fixed_host_kv } else { fixed_vram_kv };
+            let can_mtp_single = mtp_path.is_some()
+                && fixed.saturating_add(min_slots_bytes).saturating_add(mtp_single_reserve) <= usable;
+            let free_for_experts = usable
+                .saturating_sub(fixed)
+                .saturating_sub(if can_mtp_single { mtp_single_reserve } else { 0 });
+            let expert_slots = (free_for_experts / slot_bytes_single) as usize;
+            let total_experts = hp.moe_layers() * hp.experts;
+            let beyond_vram = total_experts.saturating_sub(expert_slots) as u64 * slot_bytes_single;
+            let host_kv_bytes = if host_kv {
+                hp.kv_bytes_per_token() * settings.context as u64
+            } else {
+                0
+            };
+            let mtp_host_ram = if can_mtp_single { 2u64 << 30 } else { 0 };
+            let host_expert_bytes = served::host_tier(settings, beyond_vram)
+                .saturating_sub(host_kv_bytes)
+                .saturating_sub(mtp_host_ram);
+            let eng_settings = EngineSettings {
+                context: settings.context,
+                batch,
+                layers: 0..layers,
+                resident_experts: false,
+                expert_slots: 0, // let Engine::new fill exact remaining VRAM after dense weights + work
+                host_expert_bytes,
+                host_kv,
+                scratch_bytes: single_probe.scratch_bytes,
+                half_gemm: settings.half_gemm,
+                mtp_reserve_bytes: if can_mtp_single { mtp_single_reserve } else { 0 },
+            };
+            let eng = Engine::new(hp.clone(), files, &[(settings.devices[0], raw_budget)], eng_settings, reader, progress)?;
+            (vec![eng], 1, if host_kv { "single-streaming-host-kv" } else { "single-streaming" }, false, host_kv, can_mtp_single.then_some((true, true)))
         } else {
-            0
-        };
-        let host_expert_bytes = served::host_tier(settings, beyond_vram).saturating_sub(host_kv_bytes);
-        let eng_settings = EngineSettings {
-            context: settings.context,
-            batch,
-            layers: 0..layers,
-            resident_experts: false,
-            expert_slots: 0, // let Engine::new fill exact remaining VRAM after dense weights + work
-            host_expert_bytes,
-            host_kv,
-            scratch_bytes: single_probe.scratch_bytes,
-            half_gemm: settings.half_gemm,
-        };
-        let eng = Engine::new(hp.clone(), files, &[(settings.devices[0], raw_budget)], eng_settings, reader, progress)?;
-        (vec![eng], 1, if host_kv { "single-streaming-host-kv" } else { "single-streaming" }, false, host_kv)
-    } else {
         // Multi-GPU layer split (when experts exceed VRAM or SplitMode::Layer is requested).
         let cuts: Vec<usize> = (1..layers).collect();
         let load = |range: std::ops::Range<usize>| {
@@ -597,6 +736,7 @@ pub fn place(
                         host_kv: true,
                         scratch_bytes: sb,
                         half_gemm: settings.half_gemm,
+                        mtp_reserve_bytes: 0,
                     };
                     fixed_vram_bytes(&hp, files, &sub_probe, 1, false).saturating_add(min_exp) <= usable
                 })
@@ -641,6 +781,7 @@ pub fn place(
                 host_kv: false,
                 scratch_bytes: split_scratch,
                 half_gemm: settings.half_gemm,
+                mtp_reserve_bytes: 0,
             };
             let res_bytes = (sub_moe * hp.experts + 32) as u64 * slot_bytes_single;
             let fixed_vram_kv = fixed_vram_bytes(&hp, files, &sub_probe, 1, true);
@@ -665,6 +806,7 @@ pub fn place(
                 host_kv,
                 scratch_bytes: split_scratch,
                 half_gemm: settings.half_gemm,
+                mtp_reserve_bytes: 0,
             };
             let eng = Engine::new(
                 hp.clone(),
@@ -676,16 +818,43 @@ pub fn place(
             )?;
             list.push(eng);
         }
-        (list, 1, "layer-split", all_resident, any_host_kv)
+        (list, 1, "layer-split", all_resident, any_host_kv, None)
+    };
+
+    let mtp_info = if let (Some(path), Some((mtp_host_kv, host_exp))) = (&mtp_path, want_mtp) {
+        if engines.len() == 1 {
+            match engines[0].attach_mtp(path, mtp_host_kv, host_exp) {
+                Ok((max_drafts, host_experts)) => {
+                    eprintln!(
+                        "Straydog NemoChonk: MTP drafter attached from {} (max {} draft tokens, K/V in {}, experts in {})",
+                        path.file_name().and_then(|n| n.to_str()).unwrap_or("mtp.gguf"),
+                        max_drafts,
+                        if mtp_host_kv { "host memory" } else { "VRAM" },
+                        if host_experts { "host memory" } else { "VRAM" }
+                    );
+                    Some((max_drafts, host_experts))
+                }
+                Err(e) => {
+                    eprintln!("WARN Straydog NemoChonk: skipping MTP drafter ({e})");
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
     };
 
     let load_seconds = load_started.elapsed().as_secs_f64();
     let slots = checkpoint_slots();
-    let ckpt_budget = checkpoint_budget(&hp, settings.context, settings.host_memory_bytes);
-    let state_bytes = snapshot_bytes_at(&hp, 0..layers, settings.context);
+    let has_mtp = mtp_info.is_some();
+    let ckpt_budget = checkpoint_budget(&hp, settings.context, has_mtp, settings.host_memory_bytes);
+    let state_bytes = snapshot_bytes_at(&hp, 0..layers, settings.context)
+        + if has_mtp { mtp_snapshot_bytes_at(&hp, settings.context) } else { 0 };
     let card = served::card(&files.header)?;
 
-    let placement = json!({
+    let mut placement = json!({
         "architecture": super::ARCHITECTURE,
         "mode": mode_label,
         "resident": is_resident,
@@ -701,6 +870,9 @@ pub fn place(
         "experts": hp.experts,
         "experts_used": hp.experts_used,
     });
+    if let Some((drafts, host_experts)) = mtp_info {
+        placement["mtp"] = json!({"drafts": drafts, "host_experts": host_experts});
+    }
 
     let placed = Placed {
         engines: Engines {

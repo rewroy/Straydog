@@ -130,8 +130,17 @@ pub fn register_local(root: &std::path::Path) -> Result<Id, String> {
     ];
     // (an adapter, `general.type = adapter`, names its model's architecture and is not a model: a LoRA beside the shards is not one)
     let adapter = |header: &straydog_gguf::ModelHeader| header.metadata.get("general.type").and_then(|value| value.text()) == Some("adapter");
+    let mtp_sidecar = |header: &straydog_gguf::ModelHeader| {
+        !header.tensors.iter().any(|t| t.name.starts_with("blk.0."))
+            && header.tensors.iter().any(|t| t.name.starts_with("mtp.") || t.name.contains(".nextn."))
+    };
     let firsts: Vec<usize> = (0..headers.len())
-        .filter(|&at| COMPUTED.contains(&headers[at].1.architecture.as_str()) && headers[at].1.shard_index == 0 && !adapter(&headers[at].1))
+        .filter(|&at| {
+            COMPUTED.contains(&headers[at].1.architecture.as_str())
+                && headers[at].1.shard_index == 0
+                && !adapter(&headers[at].1)
+                && !mtp_sidecar(&headers[at].1)
+        })
         .collect();
     let first = match firsts[..] {
         [at] => at,

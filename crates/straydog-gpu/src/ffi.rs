@@ -3869,6 +3869,24 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_op_nemo_hc_write_read(
+        handle: *mut ::std::os::raw::c_void,
+        streams: *mut f32,
+        rows: u64,
+        width: u64,
+        mix: *const f32,
+        w_write: *const f32,
+        update: *const f32,
+        r0: *const f32,
+        norm0: *const f32,
+        out0: *mut f32,
+        r1: *const f32,
+        norm1: *const f32,
+        out1: *mut f32,
+        eps: f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_op_nemo_layernorm(
         handle: *mut ::std::os::raw::c_void,
         input: *const f32,
@@ -3912,6 +3930,30 @@ unsafe extern "C" {
         rms_eps: f32,
         scratch: *mut f32,
         scratch_bytes: u64,
+        output: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_nemo_gdp_backup(
+        handle: *mut ::std::os::raw::c_void,
+        qkv: *mut f32,
+        conv_history: *mut f32,
+        conv_taps: *const f32,
+        gate: *const f32,
+        alpha: *const f32,
+        beta: *const f32,
+        dt_bias: *const f32,
+        ssm_a: *const f32,
+        ssm_norm: *const f32,
+        state: *mut f32,
+        heads: u64,
+        steps: u64,
+        decay_min: f32,
+        l2_eps: f32,
+        rms_eps: f32,
+        backup_states: *const *mut f32,
+        backup_convs: *const *mut f32,
+        backup_count: u64,
         output: *mut f32,
     ) -> ::std::os::raw::c_int;
 }
@@ -4008,6 +4050,42 @@ unsafe extern "C" {
         tables: *mut ::std::os::raw::c_void,
         table_bytes: u64,
         split: *const sd_nemo_moe_split,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_nemo_experts_grouped_device(
+        handle: *mut ::std::os::raw::c_void,
+        expert_table: *const u64,
+        num_experts: u64,
+        slot_bytes: u64,
+        offsets: *const u64,
+        kinds: *const ::std::os::raw::c_int,
+        hidden: u64,
+        ffn: u64,
+        rows: u64,
+        top_k: u64,
+        route_ids: *const i32,
+        route_weights: *const f32,
+        input: *const f32,
+        input_stride: u64,
+        clamp: f32,
+        product: *mut f32,
+        out: *mut f32,
+        out_stride: u64,
+        tables: *mut ::std::os::raw::c_void,
+        table_bytes: u64,
+        g_tok_slot: *mut i32,
+        g_weights: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_nemo_exchange_halves(
+        h0: *mut ::std::os::raw::c_void,
+        h1: *mut ::std::os::raw::c_void,
+        buf0: *mut ::std::os::raw::c_void,
+        buf1: *mut ::std::os::raw::c_void,
+        first_bytes: u64,
+        second_bytes: u64,
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
