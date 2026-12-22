@@ -571,8 +571,9 @@ Drafters:
 - **Inkling-2-Mini's DSpark** (§13). Three layers over target taps on GPU 0 when fully resident,
   verified in passes of up to 8 rows (`inkling2/dspark.rs`).
 - **NemoChonk's MTP** (§7a). Companion single-layer MTP GGUF auto-discovered beside the model,
-  running VRAM-resident with captured draft graphs (`STRAYDOG_NEMO_MTP_DRAFTS`, default 1;
-  `--draft-max 0` disables it).
+  running VRAM-resident with captured draft graphs, Q4_0 SoA shadow draft `lm_head`, and
+  confidence-gated adaptive 1–3 drafting (`STRAYDOG_NEMO_MTP_DRAFTS` default 3,
+  `STRAYDOG_NEMO_MTP_ADAPTIVE=0` disables gating; `--draft-max 0` disables it).
 - **An n-gram lookup of the sequence's own text** (`drafts.rs`), for DeepSeek-V4.1, the Qwen
   models, and NemoChonk (up to 4 verify rows). A match of eight
   tokens or more (an edit repeating its source, a tool's output quoted back) is verified as it is,
