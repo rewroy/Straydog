@@ -108,5 +108,6 @@ void expand_device(const Device& d, const Matrix& item, float* output, hipStream
 
 bool q8_can_repack_soa(const Device& d, const uint8_t* ptr, size_t rows, size_t cols);
 bool q8_maybe_repack_soa(Device& d, const uint8_t* ptr, size_t rows, size_t cols);
+bool q8_maybe_repack_soa_min(Device& d, const uint8_t* ptr, size_t rows, size_t cols, size_t min_rows);
 
 } // namespace sdgpu

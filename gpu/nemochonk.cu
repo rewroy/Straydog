@@ -4,11 +4,14 @@
 // append, dense/sparse NoPE MQA attention, and 2-role (up + down) routed MoE (fast MXFP4
 // and generic GGML decoders).
 #include "core.hpp"
+#include "straydog_gpu.h"
 #include <mutex>
 #include <set>
 #include <unordered_map>
 
 namespace sdgpu {
+
+#include "link_tail_common.hpp"
 
 void op_span(Device& d, const void* pointer, size_t bytes, const char* what);
 
@@ -502,6 +505,282 @@ __global__ void __launch_bounds__(256) nemo_hc_write_kernel(
     *s2 = m20 * x0 + m21 * x1 + m22 * x2 + w2 * u;
 }
 
+// PartLink-fused HC write + 1 or 2 HC reads + RMSNorm: waits on peer's inbox, adds
+// `u = sub_part + peer + (extra_add ? extra_add : 0)` directly in registers, releases
+// the peer slot immediately after reading, and computes HC mix + write + next reads.
+__global__ void __launch_bounds__(256) nemo_hc_write_read_part_kernel(
+    float* __restrict__ streams, size_t rows, size_t width,
+    const float* __restrict__ mix, const float* __restrict__ w_write,
+    const float* __restrict__ sub_part, PartRead link, const float* __restrict__ extra_add,
+    const float* __restrict__ r0, const float* __restrict__ norm0, float* __restrict__ out0,
+    const float* __restrict__ r1, const float* __restrict__ norm1, float* __restrict__ out1, float eps) {
+    SD_KERNEL_ACQUIRE;
+    const size_t row = blockIdx.x;
+    if (row >= rows) return;
+
+    __shared__ uint32_t s_sum_n;
+    __shared__ float reduce0[8], reduce1[8];
+    if (threadIdx.x == 0) s_sum_n = part_wait(link);
+    __syncthreads();
+    const uint32_t sum_n = s_sum_n;
+    const float* peer_r = link.inbox + size_t(sum_n & 1) * link.capacity + row * width;
+
+    float* s0 = streams + (row * 3 + 0) * width;
+    float* s1 = streams + (row * 3 + 1) * width;
+    float* s2 = streams + (row * 3 + 2) * width;
+    const float m00 = mix[0], m01 = mix[1], m02 = mix[2];
+    const float m10 = mix[3], m11 = mix[4], m12 = mix[5];
+    const float m20 = mix[6], m21 = mix[7], m22 = mix[8];
+    const float ww0 = w_write[0], ww1 = w_write[1], ww2 = w_write[2];
+    const float a0 = r0[0], a1 = r0[1], a2 = r0[2];
+    const bool dual = (r1 != nullptr);
+    const float b0 = dual ? r1[0] : 0.0f, b1 = dual ? r1[1] : 0.0f, b2 = dual ? r1[2] : 0.0f;
+
+    float sum0 = 0.0f, sum1 = 0.0f;
+    if (width == 3072u) {
+        float4* s0_4 = reinterpret_cast<float4*>(s0);
+        float4* s1_4 = reinterpret_cast<float4*>(s1);
+        float4* s2_4 = reinterpret_cast<float4*>(s2);
+        const float4* sub4 = reinterpret_cast<const float4*>(sub_part + row * 3072u);
+        const float4* ext4 = extra_add ? reinterpret_cast<const float4*>(extra_add + row * 3072u) : nullptr;
+        const bool peer_aligned8 = (uintptr_t(peer_r) & 7u) == 0u;
+        const size_t c0 = threadIdx.x, c1 = threadIdx.x + 256u, c2 = threadIdx.x + 512u;
+        auto wr_step = [&](size_t c, float4& u0_out, float4& u1_out) {
+            const float4 x0 = s0_4[c], x1 = s1_4[c], x2 = s2_4[c], m = sub4[c];
+            float4 t;
+            if (peer_aligned8) {
+                const uint64_t p0_bits = link_load64(peer_r + 4 * c);
+                const uint64_t p1_bits = link_load64(peer_r + 4 * c + 2);
+                float2 p0, p1;
+                std::memcpy(&p0, &p0_bits, 8);
+                std::memcpy(&p1, &p1_bits, 8);
+                t = make_float4(p0.x, p0.y, p1.x, p1.y);
+            } else {
+                t = make_float4(link_load(peer_r + 4 * c), link_load(peer_r + 4 * c + 1),
+                                link_load(peer_r + 4 * c + 2), link_load(peer_r + 4 * c + 3));
+            }
+            float4 u = make_float4(m.x + t.x, m.y + t.y, m.z + t.z, m.w + t.w);
+            if (ext4) {
+                const float4 e = ext4[c];
+                u = make_float4(u.x + e.x, u.y + e.y, u.z + e.z, u.w + e.w);
+            }
+            const float4 y0 = {
+                m00 * x0.x + m01 * x1.x + m02 * x2.x + ww0 * u.x,
+                m00 * x0.y + m01 * x1.y + m02 * x2.y + ww0 * u.y,
+                m00 * x0.z + m01 * x1.z + m02 * x2.z + ww0 * u.z,
+                m00 * x0.w + m01 * x1.w + m02 * x2.w + ww0 * u.w,
+            };
+            const float4 y1 = {
+                m10 * x0.x + m11 * x1.x + m12 * x2.x + ww1 * u.x,
+                m10 * x0.y + m11 * x1.y + m12 * x2.y + ww1 * u.y,
+                m10 * x0.z + m11 * x1.z + m12 * x2.z + ww1 * u.z,
+                m10 * x0.w + m11 * x1.w + m12 * x2.w + ww1 * u.w,
+            };
+            const float4 y2 = {
+                m20 * x0.x + m21 * x1.x + m22 * x2.x + ww2 * u.x,
+                m20 * x0.y + m21 * x1.y + m22 * x2.y + ww2 * u.y,
+                m20 * x0.z + m21 * x1.z + m22 * x2.z + ww2 * u.z,
+                m20 * x0.w + m21 * x1.w + m22 * x2.w + ww2 * u.w,
+            };
+            s0_4[c] = y0;
+            s1_4[c] = y1;
+            s2_4[c] = y2;
+            u0_out = {
+                a0 * y0.x + a1 * y1.x + a2 * y2.x,
+                a0 * y0.y + a1 * y1.y + a2 * y2.y,
+                a0 * y0.z + a1 * y1.z + a2 * y2.z,
+                a0 * y0.w + a1 * y1.w + a2 * y2.w,
+            };
+            sum0 = fmaf(u0_out.x, u0_out.x, fmaf(u0_out.y, u0_out.y, fmaf(u0_out.z, u0_out.z, fmaf(u0_out.w, u0_out.w, sum0))));
+            if (dual) {
+                u1_out = {
+                    b0 * y0.x + b1 * y1.x + b2 * y2.x,
+                    b0 * y0.y + b1 * y1.y + b2 * y2.y,
+                    b0 * y0.z + b1 * y1.z + b2 * y2.z,
+                    b0 * y0.w + b1 * y1.w + b2 * y2.w,
+                };
+                sum1 = fmaf(u1_out.x, u1_out.x, fmaf(u1_out.y, u1_out.y, fmaf(u1_out.z, u1_out.z, fmaf(u1_out.w, u1_out.w, sum1))));
+            }
+        };
+        float4 u0_0, u0_1, u0_2, u1_0 = {}, u1_1 = {}, u1_2 = {};
+        wr_step(c0, u0_0, u1_0);
+        wr_step(c1, u0_1, u1_1);
+        wr_step(c2, u0_2, u1_2);
+        __syncthreads();
+        if (threadIdx.x == 0) part_read_done(link, sum_n);
+        const float inv0 = rsqrtf(nemo_block_sum_256(sum0, reduce0) * (1.0f / 3072.0f) + eps);
+        const float inv1 = dual ? rsqrtf(nemo_block_sum_256(sum1, reduce1) * (1.0f / 3072.0f) + eps) : 0.0f;
+        const float4* n0_4 = reinterpret_cast<const float4*>(norm0);
+        float4* o0_4 = reinterpret_cast<float4*>(out0 + row * 3072u);
+        auto scale4 = [](float4 u, float4 nw, float inv) -> float4 {
+            return {u.x * inv * nw.x, u.y * inv * nw.y, u.z * inv * nw.z, u.w * inv * nw.w};
+        };
+        o0_4[c0] = scale4(u0_0, n0_4[c0], inv0);
+        o0_4[c1] = scale4(u0_1, n0_4[c1], inv0);
+        o0_4[c2] = scale4(u0_2, n0_4[c2], inv0);
+        if (dual) {
+            const float4* n1_4 = reinterpret_cast<const float4*>(norm1);
+            float4* o1_4 = reinterpret_cast<float4*>(out1 + row * 3072u);
+            o1_4[c0] = scale4(u1_0, n1_4[c0], inv1);
+            o1_4[c1] = scale4(u1_1, n1_4[c1], inv1);
+            o1_4[c2] = scale4(u1_2, n1_4[c2], inv1);
+        }
+        return;
+    }
+    for (size_t c = threadIdx.x; c < width; c += blockDim.x) {
+        const float x0 = s0[c], x1 = s1[c], x2 = s2[c];
+        float u = sub_part[row * width + c] + link_load(peer_r + c);
+        if (extra_add) u += extra_add[row * width + c];
+        const float y0 = m00 * x0 + m01 * x1 + m02 * x2 + ww0 * u;
+        const float y1 = m10 * x0 + m11 * x1 + m12 * x2 + ww1 * u;
+        const float y2 = m20 * x0 + m21 * x1 + m22 * x2 + ww2 * u;
+        s0[c] = y0; s1[c] = y1; s2[c] = y2;
+        const float u0 = a0 * y0 + a1 * y1 + a2 * y2;
+        out0[row * width + c] = u0;
+        sum0 = fmaf(u0, u0, sum0);
+        if (dual) {
+            const float u1 = b0 * y0 + b1 * y1 + b2 * y2;
+            out1[row * width + c] = u1;
+            sum1 = fmaf(u1, u1, sum1);
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) part_read_done(link, sum_n);
+    const float inv0 = rsqrtf(nemo_block_sum_256(sum0, reduce0) / float(width) + eps);
+    const float inv1 = dual ? rsqrtf(nemo_block_sum_256(sum1, reduce1) / float(width) + eps) : 0.0f;
+    for (size_t c = threadIdx.x; c < width; c += blockDim.x) {
+        out0[row * width + c] *= inv0 * norm0[c];
+        if (dual) out1[row * width + c] *= inv1 * norm1[c];
+    }
+}
+
+// PartLink-fused HC 3x3 mix + write (final layer / standalone write): 1 block per row.
+__global__ void __launch_bounds__(256) nemo_hc_write_part_kernel(
+    float* __restrict__ streams, size_t rows, size_t width,
+    const float* __restrict__ mix, const float* __restrict__ w,
+    const float* __restrict__ sub_part, PartRead link, const float* __restrict__ extra_add) {
+    SD_KERNEL_ACQUIRE;
+    const size_t row = blockIdx.x;
+    if (row >= rows) return;
+
+    __shared__ uint32_t s_sum_n;
+    if (threadIdx.x == 0) s_sum_n = part_wait(link);
+    __syncthreads();
+    const uint32_t sum_n = s_sum_n;
+    const float* peer_r = link.inbox + size_t(sum_n & 1) * link.capacity + row * width;
+
+    const float m00 = mix[0], m01 = mix[1], m02 = mix[2];
+    const float m10 = mix[3], m11 = mix[4], m12 = mix[5];
+    const float m20 = mix[6], m21 = mix[7], m22 = mix[8];
+    const float w0 = w[0], w1 = w[1], w2 = w[2];
+    float* s0 = streams + (row * 3 + 0) * width;
+    float* s1 = streams + (row * 3 + 1) * width;
+    float* s2 = streams + (row * 3 + 2) * width;
+
+    if ((width & 3u) == 0u) {
+        const size_t w4 = width >> 2;
+        float4* s0_4 = reinterpret_cast<float4*>(s0);
+        float4* s1_4 = reinterpret_cast<float4*>(s1);
+        float4* s2_4 = reinterpret_cast<float4*>(s2);
+        const float4* sub4 = reinterpret_cast<const float4*>(sub_part + row * width);
+        const float4* ext4 = extra_add ? reinterpret_cast<const float4*>(extra_add + row * width) : nullptr;
+        const bool peer_aligned8 = (uintptr_t(peer_r) & 7u) == 0u;
+        for (size_t c = threadIdx.x; c < w4; c += blockDim.x) {
+            const float4 x0 = s0_4[c], x1 = s1_4[c], x2 = s2_4[c], m = sub4[c];
+            float4 t;
+            if (peer_aligned8) {
+                const uint64_t p0_bits = link_load64(peer_r + 4 * c);
+                const uint64_t p1_bits = link_load64(peer_r + 4 * c + 2);
+                float2 p0, p1;
+                std::memcpy(&p0, &p0_bits, 8);
+                std::memcpy(&p1, &p1_bits, 8);
+                t = make_float4(p0.x, p0.y, p1.x, p1.y);
+            } else {
+                t = make_float4(link_load(peer_r + 4 * c), link_load(peer_r + 4 * c + 1),
+                                link_load(peer_r + 4 * c + 2), link_load(peer_r + 4 * c + 3));
+            }
+            float4 u = make_float4(m.x + t.x, m.y + t.y, m.z + t.z, m.w + t.w);
+            if (ext4) {
+                const float4 e = ext4[c];
+                u = make_float4(u.x + e.x, u.y + e.y, u.z + e.z, u.w + e.w);
+            }
+            s0_4[c] = {
+                m00 * x0.x + m01 * x1.x + m02 * x2.x + w0 * u.x,
+                m00 * x0.y + m01 * x1.y + m02 * x2.y + w0 * u.y,
+                m00 * x0.z + m01 * x1.z + m02 * x2.z + w0 * u.z,
+                m00 * x0.w + m01 * x1.w + m02 * x2.w + w0 * u.w,
+            };
+            s1_4[c] = {
+                m10 * x0.x + m11 * x1.x + m12 * x2.x + w1 * u.x,
+                m10 * x0.y + m11 * x1.y + m12 * x2.y + w1 * u.y,
+                m10 * x0.z + m11 * x1.z + m12 * x2.z + w1 * u.z,
+                m10 * x0.w + m11 * x1.w + m12 * x2.w + w1 * u.w,
+            };
+            s2_4[c] = {
+                m20 * x0.x + m21 * x1.x + m22 * x2.x + w2 * u.x,
+                m20 * x0.y + m21 * x1.y + m22 * x2.y + w2 * u.y,
+                m20 * x0.z + m21 * x1.z + m22 * x2.z + w2 * u.z,
+                m20 * x0.w + m21 * x1.w + m22 * x2.w + w2 * u.w,
+            };
+        }
+    } else {
+        for (size_t c = threadIdx.x; c < width; c += blockDim.x) {
+            const float x0 = s0[c], x1 = s1[c], x2 = s2[c];
+            float u = sub_part[row * width + c] + link_load(peer_r + c);
+            if (extra_add) u += extra_add[row * width + c];
+            s0[c] = m00 * x0 + m01 * x1 + m02 * x2 + w0 * u;
+            s1[c] = m10 * x0 + m11 * x1 + m12 * x2 + w1 * u;
+            s2[c] = m20 * x0 + m21 * x1 + m22 * x2 + w2 * u;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) part_read_done(link, sum_n);
+}
+
+// PartLink-fused RMSNorm: consumes peer inbox directly (`u = part + peer`), releases slot, and outputs RMSNorm(u) * weight.
+__global__ void __launch_bounds__(256) nemo_rms_norm_part_kernel(
+    const float* __restrict__ part, PartRead link, const float* __restrict__ weight,
+    size_t rows, size_t width, float eps, float* __restrict__ out) {
+    SD_KERNEL_ACQUIRE;
+    const size_t row = blockIdx.x;
+    if (row >= rows) return;
+    __shared__ uint32_t s_sum_n;
+    __shared__ float reduce[8];
+    if (threadIdx.x == 0) s_sum_n = part_wait(link);
+    __syncthreads();
+    const uint32_t sum_n = s_sum_n;
+    const float* peer_r = link.inbox + size_t(sum_n & 1) * link.capacity + row * width;
+    const float* part_r = part + row * width;
+    float* out_r = out + row * width;
+
+    float sum = 0.0f;
+    if (width == 768u) {
+        const size_t c0 = threadIdx.x, c1 = threadIdx.x + 256u, c2 = threadIdx.x + 512u;
+        const float u0 = part_r[c0] + link_load(peer_r + c0);
+        const float u1 = part_r[c1] + link_load(peer_r + c1);
+        const float u2 = part_r[c2] + link_load(peer_r + c2);
+        __syncthreads();
+        if (threadIdx.x == 0) part_read_done(link, sum_n);
+        sum = fmaf(u0, u0, fmaf(u1, u1, u2 * u2));
+        const float inv = rsqrtf(nemo_block_sum_256(sum, reduce) * (1.0f / 768.0f) + eps);
+        out_r[c0] = u0 * inv * weight[c0];
+        out_r[c1] = u1 * inv * weight[c1];
+        out_r[c2] = u2 * inv * weight[c2];
+        return;
+    }
+    for (size_t c = threadIdx.x; c < width; c += blockDim.x) {
+        const float u = part_r[c] + link_load(peer_r + c);
+        out_r[c] = u;
+        sum = fmaf(u, u, sum);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) part_read_done(link, sum_n);
+    const float inv = rsqrtf(nemo_block_sum_256(sum, reduce) / float(width) + eps);
+    for (size_t c = threadIdx.x; c < width; c += blockDim.x) {
+        out_r[c] *= inv * weight[c];
+    }
+}
+
 // ============================================================================
 // 2. LayerNorm with mean subtraction, weight, and bias
 // ============================================================================
@@ -552,12 +831,9 @@ constexpr unsigned nemo_gdp_ct = 16;
 constexpr unsigned nemo_gdp_q_max = 6; // max u % 3 == 2 output rows in a 16-step chunk
 
 // Fused single/few-token decode kernel (steps <= 8):
-// Grid = (heads), Block = 128 threads.
-// Each thread t = 0..127 owns:
-//   - half = t / 64 (0 => keys 0..63, 1 => keys 64..127), col = t % 64
-//   - register-resident state[head, half*64 .. half*64+63, col] (64 floats/thread)
-// Performs causal conv1d(4) + SiLU, L2 norm of q & 3 k's, 3 Householder delta steps,
-// state read on r=2, out * silu(gate), and per-head RMSNorm(64, rms_eps) * ssm_norm[h*64+col].
+// Grid = (heads), Block = 256 threads (4 K-slices x 64 value cols -> 32 state floats/thread).
+// Wave-shuffle L2 and RMSNorm reductions cut barriers from 52/step down to 10/step and halve VGPRs.
+// When `beta == nullptr`, `alpha` holds packed [step, 4, heads] = [alpha, beta0, beta1, beta2].
 struct NemoGdpBackups {
     float* state[8];
     float* conv[8];
@@ -565,7 +841,7 @@ struct NemoGdpBackups {
 };
 
 template<bool HAS_BACKUP>
-__global__ void __launch_bounds__(128) nemo_gdp_decode_kernel(
+__global__ void __launch_bounds__(256) nemo_gdp_decode_kernel(
     const float* qkv, float* conv_history, const float* conv_taps,
     const float* gate, const float* alpha, const float* beta,
     const float* dt_bias, const float* ssm_a, const float* ssm_norm,
@@ -574,30 +850,32 @@ __global__ void __launch_bounds__(128) nemo_gdp_decode_kernel(
     SD_KERNEL_ACQUIRE;
     const size_t h = blockIdx.x;
     const unsigned tid = threadIdx.x;
-    const unsigned half = tid / 64;
-    const unsigned col = tid % 64;
-    const unsigned key_base = half * 64;
+    const unsigned ks = tid >> 6;      // 0..3 (4 K-slices of 32 keys each)
+    const unsigned col = tid & 63u;    // 0..63
+    const unsigned wave = tid >> 5;    // 0..7
+    const unsigned lane = tid & 31u;   // 0..31
+    const unsigned key_base = ks * 32u;
     const size_t channels = heads * (nemo_gdp_d + nemo_gdp_r * (nemo_gdp_d + nemo_gdp_v));
     const size_t q_base = h * nemo_gdp_d;
     const size_t k_off = heads * nemo_gdp_d;
     const size_t v_off = heads * nemo_gdp_d * (1 + nemo_gdp_r);
 
-    // Load 64 state floats per thread into registers.
-    float mem[64];
+    // Load 32 state floats per thread into registers (half the VGPR pressure of 128-thread version).
+    float mem[32];
     float* h_state = state + h * nemo_gdp_d * nemo_gdp_v;
     #pragma unroll
-    for (unsigned i = 0; i < 64; ++i) {
+    for (unsigned i = 0; i < 32; ++i) {
         mem[i] = h_state[(key_base + i) * nemo_gdp_v + col];
     }
 
-    // Load conv1d windows (3 previous inputs) and taps (4 floats) for this head's disjoint channels:
+    // Disjoint channel ownership:
     //   - tid = 0..127 owns q[h, tid] and k[r=0..2, h, tid]
-    //   - half == 0 (tid = 0..63) also owns v[r=0..2, h, col]
-    const size_t ch_q = q_base + tid;
+    //   - tid = 0..63 (ks == 0) also owns v[r=0..2, h, col]
+    const size_t ch_q = q_base + (tid & 127u);
     const size_t ch_k[3] = {
-        k_off + (0 * heads + h) * nemo_gdp_d + tid,
-        k_off + (1 * heads + h) * nemo_gdp_d + tid,
-        k_off + (2 * heads + h) * nemo_gdp_d + tid,
+        k_off + (0 * heads + h) * nemo_gdp_d + (tid & 127u),
+        k_off + (1 * heads + h) * nemo_gdp_d + (tid & 127u),
+        k_off + (2 * heads + h) * nemo_gdp_d + (tid & 127u),
     };
     const size_t ch_v[3] = {
         v_off + (0 * heads + h) * nemo_gdp_v + col,
@@ -608,18 +886,20 @@ __global__ void __launch_bounds__(128) nemo_gdp_decode_kernel(
     float wq[3], tq[4];
     float wk[3][3], tk[3][4];
     float wv[3][3], tv[3][4];
-    #pragma unroll
-    for (int j = 0; j < 3; ++j) wq[j] = conv_history[j * channels + ch_q];
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) tq[j] = conv_taps[ch_q * 4 + j];
-    #pragma unroll
-    for (int r = 0; r < 3; ++r) {
+    if (tid < 128u) {
         #pragma unroll
-        for (int j = 0; j < 3; ++j) wk[r][j] = conv_history[j * channels + ch_k[r]];
+        for (int j = 0; j < 3; ++j) wq[j] = conv_history[j * channels + ch_q];
         #pragma unroll
-        for (int j = 0; j < 4; ++j) tk[r][j] = conv_taps[ch_k[r] * 4 + j];
+        for (int j = 0; j < 4; ++j) tq[j] = conv_taps[ch_q * 4 + j];
+        #pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            #pragma unroll
+            for (int j = 0; j < 3; ++j) wk[r][j] = conv_history[j * channels + ch_k[r]];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) tk[r][j] = conv_taps[ch_k[r] * 4 + j];
+        }
     }
-    if (half == 0) {
+    if (ks == 0u) {
         #pragma unroll
         for (int r = 0; r < 3; ++r) {
             #pragma unroll
@@ -631,31 +911,46 @@ __global__ void __launch_bounds__(128) nemo_gdp_decode_kernel(
 
     const float head_dt = dt_bias[h];
     const float head_a = ssm_a[h];
-    const float head_norm = (half == 0) ? ssm_norm[h * nemo_gdp_v + col] : 0.0f;
+    const float head_norm = (ks == 0u) ? ssm_norm[h * nemo_gdp_v + col] : 0.0f;
 
     __shared__ float sq[128], sk[3][128], sv[3][64];
-    __shared__ float red[128], partial_col[64];
+    __shared__ float partial_col[4][64], corr_col[64];
+    __shared__ float l2_w[4][4], rms_w[2];
     __shared__ float s_decay, s_beta[3];
 
     for (size_t step = 0; step < steps; ++step) {
         const float* row = qkv + step * channels;
 
-        // Conv1d + SiLU for q
-        const float xq = row[ch_q];
-        const float cq = nemo_silu(wq[0] * tq[0] + wq[1] * tq[1] + wq[2] * tq[2] + xq * tq[3]);
-        wq[0] = wq[1]; wq[1] = wq[2]; wq[2] = xq;
-
-        // Conv1d + SiLU for k[0..2]
-        float ck[3];
-        #pragma unroll
-        for (int r = 0; r < 3; ++r) {
-            const float xk = row[ch_k[r]];
-            ck[r] = nemo_silu(wk[r][0] * tk[r][0] + wk[r][1] * tk[r][1] + wk[r][2] * tk[r][2] + xk * tk[r][3]);
-            wk[r][0] = wk[r][1]; wk[r][1] = wk[r][2]; wk[r][2] = xk;
+        float cq = 0.0f;
+        float ck[3] = {0.0f, 0.0f, 0.0f};
+        if (tid < 128u) {
+            const float xq = row[ch_q];
+            cq = nemo_silu(wq[0] * tq[0] + wq[1] * tq[1] + wq[2] * tq[2] + xq * tq[3]);
+            wq[0] = wq[1]; wq[1] = wq[2]; wq[2] = xq;
+            #pragma unroll
+            for (int r = 0; r < 3; ++r) {
+                const float xk = row[ch_k[r]];
+                ck[r] = nemo_silu(wk[r][0] * tk[r][0] + wk[r][1] * tk[r][1] + wk[r][2] * tk[r][2] + xk * tk[r][3]);
+                wk[r][0] = wk[r][1]; wk[r][1] = wk[r][2]; wk[r][2] = xk;
+            }
+            // Wave-shuffle L2 sums for q and k[0..2] across waves 0..3 simultaneously (1 barrier total!).
+            float sq_w = cq * cq;
+            float sk0_w = ck[0] * ck[0], sk1_w = ck[1] * ck[1], sk2_w = ck[2] * ck[2];
+            #pragma unroll
+            for (unsigned off = 16; off; off >>= 1) {
+                sq_w += __shfl_xor(sq_w, off, 32);
+                sk0_w += __shfl_xor(sk0_w, off, 32);
+                sk1_w += __shfl_xor(sk1_w, off, 32);
+                sk2_w += __shfl_xor(sk2_w, off, 32);
+            }
+            if (lane == 0u) {
+                l2_w[0][wave] = sq_w;
+                l2_w[1][wave] = sk0_w;
+                l2_w[2][wave] = sk1_w;
+                l2_w[3][wave] = sk2_w;
+            }
         }
-
-        // Conv1d + SiLU for v[0..2]
-        if (half == 0) {
+        if (ks == 0u) {
             #pragma unroll
             for (int r = 0; r < 3; ++r) {
                 const float xv = row[ch_v[r]];
@@ -663,34 +958,27 @@ __global__ void __launch_bounds__(128) nemo_gdp_decode_kernel(
                 wv[r][0] = wv[r][1]; wv[r][1] = wv[r][2]; wv[r][2] = xv;
             }
         }
-
-        // Decay (applied on r=0 only) and 3 betas
-        if (tid == 0) {
-            float g = nemo_softplus(alpha[step * heads + h] + head_dt) * head_a;
+        if (tid == 0u) {
+            const float a_raw = beta ? alpha[step * heads + h] : alpha[(step * 4 + 0) * heads + h];
+            float g = nemo_softplus(a_raw + head_dt) * head_a;
             if (decay_min < 0.0f) g = fminf(fmaxf(g, decay_min), 0.0f);
             s_decay = expf(g);
             #pragma unroll
-            for (int r = 0; r < 3; ++r) s_beta[r] = nemo_sigmoid(beta[(step * 3 + r) * heads + h]);
-        }
-
-        // L2 norm for q (with 1/sqrt(128)) and k[0..2]
-        auto l2_reduce = [&](float val) -> float {
-            red[tid] = val * val;
-            __syncthreads();
-            for (unsigned stride = 64; stride; stride /= 2) {
-                if (tid < stride) red[tid] += red[tid + stride];
-                __syncthreads();
+            for (int r = 0; r < 3; ++r) {
+                const float b_raw = beta ? beta[(step * 3 + r) * heads + h] : alpha[(step * 4 + 1 + r) * heads + h];
+                s_beta[r] = nemo_sigmoid(b_raw);
             }
-            const float out = red[0];
-            __syncthreads();
-            return out;
-        };
-        const float q_inv = rsqrtf(l2_reduce(cq) + l2_eps) * (1.0f / sqrtf(float(nemo_gdp_d)));
-        sq[tid] = cq * q_inv;
-        #pragma unroll
-        for (int r = 0; r < 3; ++r) {
-            const float k_inv = rsqrtf(l2_reduce(ck[r]) + l2_eps);
-            sk[r][tid] = ck[r] * k_inv;
+        }
+        __syncthreads();
+
+        if (tid < 128u) {
+            const float q_ss = (l2_w[0][0] + l2_w[0][1]) + (l2_w[0][2] + l2_w[0][3]);
+            sq[tid] = cq * (rsqrtf(q_ss + l2_eps) * (1.0f / sqrtf(float(nemo_gdp_d))));
+            #pragma unroll
+            for (int r = 0; r < 3; ++r) {
+                const float k_ss = (l2_w[r + 1][0] + l2_w[r + 1][1]) + (l2_w[r + 1][2] + l2_w[r + 1][3]);
+                sk[r][tid] = ck[r] * rsqrtf(k_ss + l2_eps);
+            }
         }
         __syncthreads();
 
@@ -700,68 +988,70 @@ __global__ void __launch_bounds__(128) nemo_gdp_decode_kernel(
             const float decay_r = (r == 0) ? s_decay : 1.0f;
             float pred = 0.0f;
             #pragma unroll
-            for (unsigned i = 0; i < 64; ++i) {
+            for (unsigned i = 0; i < 32; ++i) {
                 mem[i] *= decay_r;
                 pred = fmaf(mem[i], sk[r][key_base + i], pred);
             }
-            if (half == 1) partial_col[col] = pred;
+            partial_col[ks][col] = pred;
             __syncthreads();
-            if (half == 0) {
-                const float total_pred = pred + partial_col[col];
-                partial_col[col] = (sv[r][col] - total_pred) * s_beta[r];
+            if (ks == 0u) {
+                const float total_pred = (partial_col[0][col] + partial_col[1][col]) +
+                                         (partial_col[2][col] + partial_col[3][col]);
+                corr_col[col] = (sv[r][col] - total_pred) * s_beta[r];
             }
             __syncthreads();
-            const float corr = partial_col[col];
+            const float corr = corr_col[col];
             #pragma unroll
-            for (unsigned i = 0; i < 64; ++i) {
+            for (unsigned i = 0; i < 32; ++i) {
                 mem[i] = fmaf(sk[r][key_base + i], corr, mem[i]);
             }
-            __syncthreads();
         }
 
         // State read on r = 2
         float out_part = 0.0f;
         #pragma unroll
-        for (unsigned i = 0; i < 64; ++i) {
+        for (unsigned i = 0; i < 32; ++i) {
             out_part = fmaf(mem[i], sq[key_base + i], out_part);
         }
-        if (half == 1) partial_col[col] = out_part;
+        partial_col[ks][col] = out_part;
         __syncthreads();
 
         // Output gate * silu(gate) BEFORE per-head RMSNorm(64, rms_eps) * ssm_norm[h*64+col]
-        if (half == 0) {
-            const float raw_out = out_part + partial_col[col];
+        float gated = 0.0f;
+        if (ks == 0u) {
+            const float raw_out = (partial_col[0][col] + partial_col[1][col]) +
+                                  (partial_col[2][col] + partial_col[3][col]);
             const size_t out_idx = (step * heads + h) * nemo_gdp_v + col;
-            const float gated = raw_out * nemo_silu(gate[out_idx]);
-            red[col] = gated * gated;
-            partial_col[col] = gated;
+            gated = raw_out * nemo_silu(gate[out_idx]);
+            float ss = gated * gated;
+            #pragma unroll
+            for (unsigned off = 16; off; off >>= 1) ss += __shfl_xor(ss, off, 32);
+            if (lane == 0u) rms_w[wave] = ss;
         }
         __syncthreads();
-        for (unsigned stride = 32; stride; stride /= 2) {
-            if (half == 0 && col < stride) red[col] += red[col + stride];
-            __syncthreads();
-        }
-        if (half == 0) {
-            const float inv = rsqrtf(red[0] / float(nemo_gdp_v) + rms_eps);
+        if (ks == 0u) {
+            const float inv = rsqrtf((rms_w[0] + rms_w[1]) * (1.0f / float(nemo_gdp_v)) + rms_eps);
             const size_t out_idx = (step * heads + h) * nemo_gdp_v + col;
-            output[out_idx] = partial_col[col] * inv * head_norm;
+            output[out_idx] = gated * inv * head_norm;
         }
         if constexpr (HAS_BACKUP) {
             if (step < size_t(backups.count)) {
                 float* b_state = backups.state[step] + h * nemo_gdp_d * nemo_gdp_v;
                 #pragma unroll
-                for (unsigned i = 0; i < 64; ++i) {
+                for (unsigned i = 0; i < 32; ++i) {
                     b_state[(key_base + i) * nemo_gdp_v + col] = mem[i];
                 }
                 float* b_conv = backups.conv[step];
-                #pragma unroll
-                for (int j = 0; j < 3; ++j) b_conv[j * channels + ch_q] = wq[j];
-                #pragma unroll
-                for (int r = 0; r < 3; ++r) {
+                if (tid < 128u) {
                     #pragma unroll
-                    for (int j = 0; j < 3; ++j) b_conv[j * channels + ch_k[r]] = wk[r][j];
+                    for (int j = 0; j < 3; ++j) b_conv[j * channels + ch_q] = wq[j];
+                    #pragma unroll
+                    for (int r = 0; r < 3; ++r) {
+                        #pragma unroll
+                        for (int j = 0; j < 3; ++j) b_conv[j * channels + ch_k[r]] = wk[r][j];
+                    }
                 }
-                if (half == 0) {
+                if (ks == 0u) {
                     #pragma unroll
                     for (int r = 0; r < 3; ++r) {
                         #pragma unroll
@@ -775,23 +1065,340 @@ __global__ void __launch_bounds__(128) nemo_gdp_decode_kernel(
 
     // Write back updated state and conv_history.
     #pragma unroll
-    for (unsigned i = 0; i < 64; ++i) {
+    for (unsigned i = 0; i < 32; ++i) {
         h_state[(key_base + i) * nemo_gdp_v + col] = mem[i];
     }
-    #pragma unroll
-    for (int j = 0; j < 3; ++j) conv_history[j * channels + ch_q] = wq[j];
-    #pragma unroll
-    for (int r = 0; r < 3; ++r) {
+    if (tid < 128u) {
         #pragma unroll
-        for (int j = 0; j < 3; ++j) conv_history[j * channels + ch_k[r]] = wk[r][j];
+        for (int j = 0; j < 3; ++j) conv_history[j * channels + ch_q] = wq[j];
+        #pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            #pragma unroll
+            for (int j = 0; j < 3; ++j) conv_history[j * channels + ch_k[r]] = wk[r][j];
+        }
     }
-    if (half == 0) {
+    if (ks == 0u) {
         #pragma unroll
         for (int r = 0; r < 3; ++r) {
             #pragma unroll
             for (int j = 0; j < 3; ++j) conv_history[j * channels + ch_v[r]] = wv[r][j];
         }
     }
+}
+
+// Single-launch batched restore of all GDP layer states + conv histories from a verify backup slot.
+// `table` holds `layers * 4` device pointers: [dst_state, src_state, dst_conv, src_conv] per layer.
+__global__ void __launch_bounds__(256) nemo_gdp_restore_all_kernel(
+    const uint64_t* __restrict__ table, size_t layers, size_t state_float4s, size_t conv_float4s) {
+    SD_KERNEL_ACQUIRE;
+    const size_t blocks_per_layer = gridDim.x / layers;
+    const size_t layer = blockIdx.x / blocks_per_layer;
+    const size_t sub = blockIdx.x % blocks_per_layer;
+    if (layer >= layers) return;
+    const uint64_t* ent = table + layer * 4;
+    float4* dst_st = reinterpret_cast<float4*>(ent[0]);
+    const float4* src_st = reinterpret_cast<const float4*>(ent[1]);
+    const size_t stride = blocks_per_layer * blockDim.x;
+    for (size_t i = sub * blockDim.x + threadIdx.x; i < state_float4s; i += stride) {
+        dst_st[i] = src_st[i];
+    }
+    float4* dst_cv = reinterpret_cast<float4*>(ent[2]);
+    const float4* src_cv = reinterpret_cast<const float4*>(ent[3]);
+    for (size_t i = sub * blockDim.x + threadIdx.x; i < conv_float4s; i += stride) {
+        dst_cv[i] = src_cv[i];
+    }
+}
+
+// ============================================================================
+// 4b. TP-Sharded F32 Router (PartLink send + overlapped top-k route) & Q4 SoA Draft Head
+// ============================================================================
+
+// High-occupancy 2-row/block (4 waves/row = 16 waves/CU on 64 CUs) F32 router shard GEMV + PartLink send.
+template<int V>
+__global__ void __launch_bounds__(256) nemo_router_shard_send_kernel(
+    const float* __restrict__ weights, size_t rows, size_t cols,
+    const float* __restrict__ input, float* __restrict__ out_part, LinkTail tail) {
+    SD_KERNEL_ACQUIRE;
+    const unsigned wave = threadIdx.x >> 5;   // 0..7
+    const unsigned lane = threadIdx.x & 31u;  // 0..31
+    const unsigned r_sub = wave >> 2;         // 0 or 1 (2 rows per block)
+    const unsigned k_wave = wave & 3u;        // 0..3 (4 waves split K per row)
+    const unsigned k_tid = k_wave * 32u + lane; // 0..127
+    const size_t row = size_t(blockIdx.x) * 2u + size_t(r_sub);
+    const size_t units = cols >> 2;
+    __shared__ float s_w[V][2][4];
+
+    if (row < rows) {
+        const float4* w4 = reinterpret_cast<const float4*>(weights + row * cols);
+        float acc[V];
+        #pragma unroll
+        for (int v = 0; v < V; ++v) acc[v] = 0.0f;
+        for (size_t u = size_t(k_tid); u < units; u += 128u) {
+            const float4 w0 = w4[u];
+            #pragma unroll
+            for (int v = 0; v < V; ++v) {
+                const float4 a0 = reinterpret_cast<const float4*>(input + size_t(v) * cols)[u];
+                acc[v] = fmaf(w0.x, a0.x, fmaf(w0.y, a0.y, fmaf(w0.z, a0.z, fmaf(w0.w, a0.w, acc[v]))));
+            }
+        }
+        #pragma unroll
+        for (int v = 0; v < V; ++v) {
+            float sum = acc[v];
+            #pragma unroll
+            for (unsigned off = 16; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
+            if (lane == 0u) s_w[v][r_sub][k_wave] = sum;
+        }
+    } else if (lane == 0u) {
+        #pragma unroll
+        for (int v = 0; v < V; ++v) s_w[v][r_sub][k_wave] = 0.0f;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        const size_t base_row = size_t(blockIdx.x) * 2u;
+        const bool has1 = (base_row + 1u < rows);
+        float* peer_base = link_tail_slot(tail);
+        #pragma unroll
+        for (int v = 0; v < V; ++v) {
+            const float y0 = (s_w[v][0][0] + s_w[v][0][1]) + (s_w[v][0][2] + s_w[v][0][3]);
+            const float y1 = (s_w[v][1][0] + s_w[v][1][1]) + (s_w[v][1][2] + s_w[v][1][3]);
+            out_part[size_t(v) * rows + base_row] = y0;
+            if (has1) out_part[size_t(v) * rows + base_row + 1u] = y1;
+            float* peer_slot = peer_base + size_t(v) * rows + base_row;
+            if (has1 && (uintptr_t(peer_slot) & 7u) == 0u) {
+                const uint64_t packed = uint64_t(__float_as_uint(y0)) | (uint64_t(__float_as_uint(y1)) << 32);
+                link_send64(peer_slot, packed);
+            } else {
+                link_send(peer_slot, y0);
+                if (has1) link_send(peer_slot + 1, y1);
+            }
+        }
+    }
+    link_tail(tail);
+}
+
+__device__ __forceinline__ void nemo_route_take(float& value, int32_t& index, float cand_val, int32_t cand_idx) {
+    if (cand_val > value || (cand_val == value && cand_idx < index)) {
+        value = cand_val;
+        index = cand_idx;
+    }
+}
+
+__global__ void __launch_bounds__(256) nemo_route_part_kernel(
+    const float* __restrict__ my_part, PartRead link, int part_idx,
+    const float* __restrict__ bias, size_t rows, size_t share, size_t k,
+    int gating, int normalize, float scale,
+    int32_t* __restrict__ ids, float* __restrict__ weights) {
+    SD_KERNEL_ACQUIRE;
+    const size_t row = blockIdx.x;
+    if (row >= rows) return;
+    const size_t experts = share * 2u;
+
+    __shared__ uint32_t s_sum_n;
+    __shared__ float scores[512], biased[512];
+    __shared__ int32_t picked[64];
+    __shared__ float picked_s[64];
+    if (threadIdx.x == 0u) s_sum_n = part_wait(link);
+    __syncthreads();
+    const uint32_t sum_n = s_sum_n;
+    const float* peer_r = link.inbox + size_t(sum_n & 1) * link.capacity + row * share;
+    const float* my_r = my_part + row * share;
+    const size_t my_off = part_idx ? share : 0u;
+    const size_t peer_off = part_idx ? 0u : share;
+
+    for (size_t e = threadIdx.x; e < share; e += blockDim.x) {
+        const float x_m = my_r[e];
+        const float x_p = link_load(peer_r + e);
+        const float sm = (gating == 1) ? (1.0f / (1.0f + expf(-x_m))) : (gating == 2 ? sqrtf(x_m > 20.0f ? x_m : log1pf(expf(x_m))) : x_m);
+        const float sp = (gating == 1) ? (1.0f / (1.0f + expf(-x_p))) : (gating == 2 ? sqrtf(x_p > 20.0f ? x_p : log1pf(expf(x_p))) : x_p);
+        scores[my_off + e] = sm;
+        scores[peer_off + e] = sp;
+        biased[my_off + e] = sm + (bias ? bias[my_off + e] : 0.0f);
+        biased[peer_off + e] = sp + (bias ? bias[peer_off + e] : 0.0f);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0u) part_read_done(link, sum_n);
+
+    const unsigned wave = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
+    if (wave != 0u) return;
+
+    constexpr int WAVE_PICKS = 16;
+    float b[WAVE_PICKS];
+    #pragma unroll
+    for (int m = 0; m < WAVE_PICKS; ++m) {
+        const size_t e = size_t(lane) + 32u * size_t(m);
+        b[m] = e < experts ? biased[e] : -INFINITY;
+    }
+    for (size_t slot = 0; slot < k; ++slot) {
+        float value = -INFINITY;
+        int32_t index = -1;
+        #pragma unroll
+        for (int m = 0; m < WAVE_PICKS; ++m) {
+            const int32_t cand = int32_t(lane + 32 * m);
+            if (b[m] > value || (b[m] == value && cand < index)) {
+                value = b[m];
+                index = cand;
+            }
+        }
+        #pragma unroll
+        for (unsigned off = 16; off; off >>= 1) {
+            const float ov = __shfl_xor(value, off, 32);
+            const int32_t oi = __shfl_xor(index, off, 32);
+            nemo_route_take(value, index, ov, oi);
+        }
+        #pragma unroll
+        for (int m = 0; m < WAVE_PICKS; ++m) {
+            if (index == int32_t(lane + 32 * m)) b[m] = -INFINITY;
+        }
+        if (lane == 0u) {
+            picked[slot] = index;
+            picked_s[slot] = scores[index];
+        }
+    }
+    float sum = 0.0f;
+    if (lane == 0u) {
+        for (size_t slot = 0; slot < k; ++slot) sum += picked_s[slot];
+    }
+    sum = __shfl(sum, 0, 32);
+    const float inv = (normalize && k > 1) ? (scale / (sum + 1e-20f)) : scale;
+    int32_t* out_ids = ids + row * k;
+    float* out_w = weights + row * k;
+    for (size_t slot = lane; slot < k; slot += 32u) {
+        out_ids[slot] = picked[slot];
+        out_w[slot] = picked_s[slot] * inv;
+    }
+}
+
+// 16-row SoA Q4_0 shadow matrix (576 B per 16x64 unit: 64 B FP16 scale pairs + 512 B biased-8 nibbles).
+// Used exclusively for MTP speculative drafting (`lm_head`), verified losslessly by the full Q8_0 trunk.
+constexpr size_t NEMO_Q4_SOA_UNIT_BYTES = 576u;
+constexpr size_t NEMO_Q8_SOA_UNIT_BYTES = 1088u;
+
+__global__ void __launch_bounds__(32) nemo_q8_soa_to_q4_soa_kernel(
+    const uint8_t* __restrict__ q8_soa, uint8_t* __restrict__ q4_soa, size_t total_units) {
+    const size_t unit_idx = size_t(blockIdx.x);
+    if (unit_idx >= total_units) return;
+    const unsigned lane = threadIdx.x;
+    const unsigned r = lane & 15u;
+    const unsigned half = lane >> 4;
+
+    const uint8_t* src = q8_soa + unit_idx * NEMO_Q8_SOA_UNIT_BYTES;
+    uint8_t* dst = q4_soa + unit_idx * NEMO_Q4_SOA_UNIT_BYTES;
+
+    const uint32_t dp = *reinterpret_cast<const uint32_t*>(src + size_t(r) * 4);
+    const uint16_t d8_bits = uint16_t(half ? (dp >> 16) : (dp & 0xffffu));
+    const float d8 = __half2float(__ushort_as_half(d8_bits));
+
+    const uint4 q0 = *reinterpret_cast<const uint4*>(src + 64 + size_t(lane) * 16);
+    const uint4 q1 = *reinterpret_cast<const uint4*>(src + 576 + size_t(lane) * 16);
+    uint8_t w0[16], w1[16];
+    std::memcpy(w0, &q0, 16);
+    std::memcpy(w1, &q1, 16);
+
+    int amax = 0;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int a0 = abs(int(int8_t(w0[i])));
+        const int a1 = abs(int(int8_t(w1[i])));
+        amax = max(amax, max(a0, a1));
+    }
+    const float d4 = d8 * (float(amax) * (1.0f / 7.0f));
+    const float inv = (amax > 0) ? (7.0f / float(amax)) : 0.0f;
+
+    uint8_t packed[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        int lo = int(rintf(float(int8_t(w0[i])) * inv));
+        int hi = int(rintf(float(int8_t(w1[i])) * inv));
+        lo = max(-8, min(7, lo)) + 8;
+        hi = max(-8, min(7, hi)) + 8;
+        packed[i] = uint8_t((lo & 0xF) | ((hi & 0xF) << 4));
+    }
+    uint4 out_nib;
+    std::memcpy(&out_nib, packed, 16);
+    *reinterpret_cast<uint4*>(dst + 64 + size_t(lane) * 16) = out_nib;
+
+    const uint32_t d4_this = uint32_t(__half_as_ushort(__float2half(d4)));
+    const uint32_t d4_other = __shfl_xor(d4_this, 16, 32);
+    if (half == 0u) {
+        reinterpret_cast<uint32_t*>(dst)[r] = d4_this | (d4_other << 16);
+    }
+}
+
+__global__ void __launch_bounds__(128) nemo_q4_soa_gemv1_kernel(
+    const uint8_t* __restrict__ q4_soa, uint32_t total_tiles, size_t units,
+    const float* __restrict__ input, float* __restrict__ output) {
+    SD_KERNEL_ACQUIRE;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const size_t groups = units * 2u;
+    extern __shared__ __align__(16) uint32_t lds[];
+    uint32_t* s_xq = lds;
+    float* s_xd = reinterpret_cast<float*>(s_xq + groups * 8u);
+    int32_t* s_xsum = reinterpret_cast<int32_t*>(s_xd + groups);
+
+    for (size_t g = threadIdx.x; g < groups; g += blockDim.x) {
+        const float* src = input + g * 32u;
+        float4 v[8];
+        float amax = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            v[i] = *reinterpret_cast<const float4*>(src + 4 * i);
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v[i].x), fabsf(v[i].y)), fmaxf(fabsf(v[i].z), fabsf(v[i].w))));
+        }
+        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        uint32_t words[8];
+        int32_t gsum = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int b0 = int(rintf(v[i].x * inv));
+            const int b1 = int(rintf(v[i].y * inv));
+            const int b2 = int(rintf(v[i].z * inv));
+            const int b3 = int(rintf(v[i].w * inv));
+            gsum += b0 + b1 + b2 + b3;
+            words[i] = uint32_t(b0 & 255) | (uint32_t(b1 & 255) << 8) | (uint32_t(b2 & 255) << 16) | (uint32_t(b3 & 255) << 24);
+        }
+        uint4* dst = reinterpret_cast<uint4*>(s_xq + g * 8u);
+        dst[0] = make_uint4(words[0], words[1], words[2], words[3]);
+        dst[1] = make_uint4(words[4], words[5], words[6], words[7]);
+        s_xd[g] = amax * (1.0f / 127.0f);
+        s_xsum[g] = gsum;
+    }
+    __syncthreads();
+
+    const unsigned wave = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
+    const uint32_t tile = blockIdx.x * 4u + wave;
+    if (tile >= total_tiles) return;
+
+    const unsigned r = lane & 15u;
+    const unsigned half = lane >> 4;
+    const size_t row = size_t(tile) * 16u + size_t(r);
+    const uint8_t* tb = q4_soa + (size_t(tile) * units) * NEMO_Q4_SOA_UNIT_BYTES;
+    float acc = 0.0f;
+    for (size_t u = 0; u < units; ++u) {
+        const uint8_t* utb = tb + u * NEMO_Q4_SOA_UNIT_BYTES;
+        const uint32_t dp = *reinterpret_cast<const uint32_t*>(utb + size_t(r) * 4u);
+        const uint4 nib = *reinterpret_cast<const uint4*>(utb + 64u + size_t(lane) * 16u);
+        const float dw = __half2float(__ushort_as_half(uint16_t(half ? (dp >> 16) : (dp & 0xffffu))));
+        const size_t g = 2u * u + size_t(half);
+        const uint4* xp = reinterpret_cast<const uint4*>(s_xq + g * 8u);
+        const uint4 x0 = xp[0];
+        const uint4 x1 = xp[1];
+        int dot = __builtin_amdgcn_sudot4(false, int(nib.x & 0x0F0F0F0Fu), true, int(x0.x), 0, false);
+        dot = __builtin_amdgcn_sudot4(false, int(nib.y & 0x0F0F0F0Fu), true, int(x0.y), dot, false);
+        dot = __builtin_amdgcn_sudot4(false, int(nib.z & 0x0F0F0F0Fu), true, int(x0.z), dot, false);
+        dot = __builtin_amdgcn_sudot4(false, int(nib.w & 0x0F0F0F0Fu), true, int(x0.w), dot, false);
+        dot = __builtin_amdgcn_sudot4(false, int((nib.x >> 4) & 0x0F0F0F0Fu), true, int(x1.x), dot, false);
+        dot = __builtin_amdgcn_sudot4(false, int((nib.y >> 4) & 0x0F0F0F0Fu), true, int(x1.y), dot, false);
+        dot = __builtin_amdgcn_sudot4(false, int((nib.z >> 4) & 0x0F0F0F0Fu), true, int(x1.z), dot, false);
+        dot = __builtin_amdgcn_sudot4(false, int((nib.w >> 4) & 0x0F0F0F0Fu), true, int(x1.w), dot, false);
+        acc = fmaf(dw * s_xd[g], float(dot - 8 * s_xsum[g]), acc);
+    }
+    const float total = acc + __shfl_xor(acc, 16, 32);
+    if (half == 0u) output[row] = total;
+#else
+    (void)q4_soa; (void)total_tiles; (void)units; (void)input; (void)output;
+#endif
 }
 
 // Prefill conv1d(kernel=4) + SiLU in place over channels (16,896).
@@ -1765,6 +2372,115 @@ __global__ void __launch_bounds__(256) nemo_mqa_shared_kv_kernel(
     }
 }
 
+// Zero-barrier 1-wave-per-head-group MQA decode kernel for dim == 256:
+// Each lane owns 8 contiguous dims (1x 128-bit uint4 load for K and 1x uint4 for V -> 100% coalesced + L1-shared
+// across all waves of the CU). Intra-wave __shfl_xor dot product eliminates all __syncthreads() in the KV loop!
+template<int HPW>
+__global__ void __launch_bounds__(256) nemo_mqa_shared_kv_fast_kernel(
+    const float* __restrict__ q, const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
+    const int32_t* __restrict__ positions, const int32_t* __restrict__ selected, size_t top_k,
+    size_t heads, float scale, size_t splits,
+    float* __restrict__ partial_out, float* __restrict__ partial_ml, float* __restrict__ out) {
+    SD_KERNEL_ACQUIRE;
+    const size_t split = blockIdx.x;
+    const size_t row = blockIdx.y;
+    const unsigned wave = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned d0 = lane * 8u;
+    const int32_t pos = positions[row];
+    const size_t total = selected ? top_k : size_t(pos + 1);
+    const size_t per_split = (total + splits - 1) / splits;
+    const size_t begin = split * per_split;
+    const size_t end = min(total, begin + per_split);
+
+    float qv[HPW][8], acc[HPW][8];
+    float m[HPW], l[HPW];
+    #pragma unroll
+    for (int hi = 0; hi < HPW; ++hi) {
+        const size_t h = size_t(wave) * size_t(HPW) + size_t(hi);
+        if (h < heads) {
+            const float* qp = q + (row * heads + h) * 256u + d0;
+            const float4 q0 = *reinterpret_cast<const float4*>(qp);
+            const float4 q1 = *reinterpret_cast<const float4*>(qp + 4);
+            qv[hi][0] = q0.x * scale; qv[hi][1] = q0.y * scale; qv[hi][2] = q0.z * scale; qv[hi][3] = q0.w * scale;
+            qv[hi][4] = q1.x * scale; qv[hi][5] = q1.y * scale; qv[hi][6] = q1.z * scale; qv[hi][7] = q1.w * scale;
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) qv[hi][j] = 0.0f;
+        }
+        m[hi] = -INFINITY;
+        l[hi] = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc[hi][j] = 0.0f;
+    }
+
+    const int32_t* row_sel = selected ? (selected + row * top_k) : nullptr;
+    for (size_t idx = begin; idx < end; ++idx) {
+        const int32_t kpos = row_sel ? row_sel[idx] : int32_t(idx);
+        if (kpos < 0 || kpos > pos) continue;
+        const uint4 kr = *reinterpret_cast<const uint4*>(k_cache + size_t(kpos) * 256u + d0);
+        const uint4 vr = *reinterpret_cast<const uint4*>(v_cache + size_t(kpos) * 256u + d0);
+        const __half2 kh0 = *reinterpret_cast<const __half2*>(&kr.x);
+        const __half2 kh1 = *reinterpret_cast<const __half2*>(&kr.y);
+        const __half2 kh2 = *reinterpret_cast<const __half2*>(&kr.z);
+        const __half2 kh3 = *reinterpret_cast<const __half2*>(&kr.w);
+        const float2 kf0 = __half22float2(kh0), kf1 = __half22float2(kh1), kf2 = __half22float2(kh2), kf3 = __half22float2(kh3);
+        const __half2 vh0 = *reinterpret_cast<const __half2*>(&vr.x);
+        const __half2 vh1 = *reinterpret_cast<const __half2*>(&vr.y);
+        const __half2 vh2 = *reinterpret_cast<const __half2*>(&vr.z);
+        const __half2 vh3 = *reinterpret_cast<const __half2*>(&vr.w);
+        const float2 vf0 = __half22float2(vh0), vf1 = __half22float2(vh1), vf2 = __half22float2(vh2), vf3 = __half22float2(vh3);
+
+        #pragma unroll
+        for (int hi = 0; hi < HPW; ++hi) {
+            const size_t h = size_t(wave) * size_t(HPW) + size_t(hi);
+            if (h < heads) {
+                float dot = fmaf(qv[hi][0], kf0.x, fmaf(qv[hi][1], kf0.y,
+                            fmaf(qv[hi][2], kf1.x, fmaf(qv[hi][3], kf1.y,
+                            fmaf(qv[hi][4], kf2.x, fmaf(qv[hi][5], kf2.y,
+                            fmaf(qv[hi][6], kf3.x, qv[hi][7] * kf3.y)))))));
+                #pragma unroll
+                for (unsigned off = 16; off; off >>= 1) dot += __shfl_xor(dot, off, 32);
+                const float new_m = fmaxf(m[hi], dot);
+                const float alpha = (m[hi] == -INFINITY) ? 0.0f : expf(m[hi] - new_m);
+                const float p = expf(dot - new_m);
+                l[hi] = l[hi] * alpha + p;
+                acc[hi][0] = fmaf(p, vf0.x, acc[hi][0] * alpha);
+                acc[hi][1] = fmaf(p, vf0.y, acc[hi][1] * alpha);
+                acc[hi][2] = fmaf(p, vf1.x, acc[hi][2] * alpha);
+                acc[hi][3] = fmaf(p, vf1.y, acc[hi][3] * alpha);
+                acc[hi][4] = fmaf(p, vf2.x, acc[hi][4] * alpha);
+                acc[hi][5] = fmaf(p, vf2.y, acc[hi][5] * alpha);
+                acc[hi][6] = fmaf(p, vf3.x, acc[hi][6] * alpha);
+                acc[hi][7] = fmaf(p, vf3.y, acc[hi][7] * alpha);
+                m[hi] = new_m;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int hi = 0; hi < HPW; ++hi) {
+        const size_t h = size_t(wave) * size_t(HPW) + size_t(hi);
+        if (h < heads) {
+            if (splits == 1) {
+                const float inv = (l[hi] > 0.0f) ? (1.0f / l[hi]) : 0.0f;
+                float* dst = out + (row * heads + h) * 256u + d0;
+                *reinterpret_cast<float4*>(dst) = make_float4(acc[hi][0] * inv, acc[hi][1] * inv, acc[hi][2] * inv, acc[hi][3] * inv);
+                *reinterpret_cast<float4*>(dst + 4) = make_float4(acc[hi][4] * inv, acc[hi][5] * inv, acc[hi][6] * inv, acc[hi][7] * inv);
+            } else {
+                const size_t slot = (row * heads + h) * splits + split;
+                float* dst = partial_out + slot * 256u + d0;
+                *reinterpret_cast<float4*>(dst) = make_float4(acc[hi][0], acc[hi][1], acc[hi][2], acc[hi][3]);
+                *reinterpret_cast<float4*>(dst + 4) = make_float4(acc[hi][4], acc[hi][5], acc[hi][6], acc[hi][7]);
+                if (lane == 0u) {
+                    partial_ml[slot * 2 + 0] = m[hi];
+                    partial_ml[slot * 2 + 1] = l[hi];
+                }
+            }
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256) nemo_mqa_combine_kernel(
     const float* partial_out, const float* partial_ml,
     size_t heads, size_t dim, size_t splits, float* out) {
@@ -2448,43 +3164,65 @@ __global__ void __launch_bounds__(256) nemo_moe_up_q8_fused_kernel(
 
 // Zero-LDS, zero-barrier Stage 2 (MXFP4 kind 39): reads pre-quantized Q8_1 product directly from L2 stage.
 // Identical 32-lane reduction tree and Q8_1 quantization to nemo_moe_down_q8_kernel (0-ULP bit-exact).
+template <bool LINKED>
 __global__ void __launch_bounds__(128) nemo_moe_down_q8_l2_kernel(
     NemoInlineBases inl, const uint64_t* table, uint64_t table_count, const int32_t* ids,
     uint64_t down_offset, size_t down_row_bytes,
     size_t hidden_first, size_t hidden_rows, size_t ffn,
     size_t top_k, const uint32_t* __restrict__ prod_stage, const float* weights,
-    int accumulate, float* out, size_t out_stride) {
+    int accumulate, float* out, size_t out_stride, LinkTail tail) {
     SD_KERNEL_ACQUIRE;
     const size_t token = blockIdx.y;
     const unsigned lane = threadIdx.x & 31u;
     const unsigned wave = threadIdx.x >> 5;
     const size_t local_row = size_t(blockIdx.x) * 4 + size_t(wave);
-    if (local_row >= hidden_rows) return;
 
-    const size_t groups = ffn / 32;
-    const size_t vec_words = groups * 9;
-    float total = 0.0f;
-    for (size_t k = 0; k < top_k; ++k) {
-        const size_t route_idx = token * top_k + k;
-        const uint64_t base = nemo_route_base(inl, table, table_count, ids, route_idx);
-        if (!base) continue;
-        const uint32_t* xq = prod_stage + route_idx * vec_words;
-        const float* xd = reinterpret_cast<const float*>(xq + groups * 8);
-        const uint8_t* row_ptr = reinterpret_cast<const uint8_t*>(base) + down_offset + local_row * down_row_bytes;
-        float acc = 0.0f;
-        for (size_t blk = lane; blk < groups; blk += 32) {
-            acc += nemo_mxfp4_q8_block_dot(row_ptr + blk * 17, xq + blk * 8, xd[blk]);
+    __shared__ float s_out[4];
+    if (local_row < hidden_rows) {
+        const size_t groups = ffn / 32;
+        const size_t vec_words = groups * 9;
+        float total = 0.0f;
+        for (size_t k = 0; k < top_k; ++k) {
+            const size_t route_idx = token * top_k + k;
+            const uint64_t base = nemo_route_base(inl, table, table_count, ids, route_idx);
+            if (!base) continue;
+            const uint32_t* xq = prod_stage + route_idx * vec_words;
+            const float* xd = reinterpret_cast<const float*>(xq + groups * 8);
+            const uint8_t* row_ptr = reinterpret_cast<const uint8_t*>(base) + down_offset + local_row * down_row_bytes;
+            float acc = 0.0f;
+            for (size_t blk = lane; blk < groups; blk += 32) {
+                acc += nemo_mxfp4_q8_block_dot(row_ptr + blk * 17, xq + blk * 8, xd[blk]);
+            }
+            for (unsigned off = 16; off; off >>= 1) acc += __shfl_xor(acc, off, 32);
+            if (lane == 0u) {
+                const float w = weights ? weights[route_idx] : 1.0f;
+                total = fmaf(acc, w, total);
+            }
         }
-        for (unsigned off = 16; off; off >>= 1) acc += __shfl_xor(acc, off, 32);
         if (lane == 0u) {
-            const float w = weights ? weights[route_idx] : 1.0f;
-            total = fmaf(acc, w, total);
+            float* dst = out + token * out_stride + hidden_first + local_row;
+            const float val = accumulate ? (*dst + total) : total;
+            *dst = val;
+            if constexpr (LINKED) s_out[wave] = val;
         }
     }
-    if (lane == 0u) {
-        float* dst = out + token * out_stride + hidden_first + local_row;
-        if (accumulate) *dst += total;
-        else *dst = total;
+    if constexpr (LINKED) {
+        __syncthreads();
+        if (threadIdx.x == 0u) {
+            const size_t base_row = size_t(blockIdx.x) * 4;
+            float* peer_slot = link_tail_slot(tail) + token * hidden_rows + base_row;
+            if (base_row + 4 <= hidden_rows && (uintptr_t(peer_slot) & 7u) == 0u) {
+                const uint64_t p0 = uint64_t(__float_as_uint(s_out[0])) | (uint64_t(__float_as_uint(s_out[1])) << 32);
+                const uint64_t p1 = uint64_t(__float_as_uint(s_out[2])) | (uint64_t(__float_as_uint(s_out[3])) << 32);
+                link_send64(peer_slot, p0);
+                link_send64(peer_slot + 2, p1);
+            } else {
+                for (unsigned w = 0; w < 4 && base_row + w < hidden_rows; ++w) {
+                    link_send(peer_slot + w, s_out[w]);
+                }
+            }
+        }
+        link_tail(tail);
     }
 }
 
@@ -3153,6 +3891,73 @@ int sd_op_nemo_hc_write_read(void* handle, float* streams, uint64_t rows, uint64
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
 
+int sd_op_nemo_hc_write_part(void* handle, int channel, float* streams, uint64_t rows, uint64_t width,
+                             const float* mix, const float* w, const float* sub_part, const float* extra_add) {
+    try {
+        auto& d = device(handle);
+        if (!rows || !width) return 0;
+        const PartRead link = part_read(d, channel);
+        if (rows * width > link.capacity) throw std::runtime_error("nemo_hc_write_part: exceeds part link capacity");
+        op_span(d, streams, checked_floats({rows, 3, width}), "nemo_hc_write_part streams");
+        op_span(d, mix, 36, "nemo_hc_write_part mix");
+        op_span(d, w, 12, "nemo_hc_write_part w");
+        op_span(d, sub_part, checked_floats({rows, width}), "nemo_hc_write_part sub_part");
+        if (extra_add) op_span(d, extra_add, checked_floats({rows, width}), "nemo_hc_write_part extra_add");
+        nemo_hc_write_part_kernel<<<checked_dim(rows, INT32_MAX), 256, 0, d.stream>>>(
+            streams, size_t(rows), size_t(width), mix, w, sub_part, link, extra_add);
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_nemo_hc_write_read_part(void* handle, int channel, float* streams, uint64_t rows, uint64_t width,
+                                  const float* mix, const float* w_write, const float* sub_part, const float* extra_add,
+                                  const float* r0, const float* norm0, float* out0,
+                                  const float* r1, const float* norm1, float* out1, float eps) {
+    try {
+        auto& d = device(handle);
+        if (!rows || !width) return 0;
+        const PartRead link = part_read(d, channel);
+        if (rows * width > link.capacity) throw std::runtime_error("nemo_hc_write_read_part: exceeds part link capacity");
+        op_span(d, streams, checked_floats({rows, 3, width}), "nemo_hc_write_read_part streams");
+        op_span(d, mix, 36, "nemo_hc_write_read_part mix");
+        op_span(d, w_write, 12, "nemo_hc_write_read_part w_write");
+        op_span(d, sub_part, checked_floats({rows, width}), "nemo_hc_write_read_part sub_part");
+        if (extra_add) op_span(d, extra_add, checked_floats({rows, width}), "nemo_hc_write_read_part extra_add");
+        op_span(d, r0, 12, "nemo_hc_write_read_part r0");
+        op_span(d, norm0, checked_floats({width}), "nemo_hc_write_read_part norm0");
+        op_span(d, out0, checked_floats({rows, width}), "nemo_hc_write_read_part out0");
+        if (r1 || norm1 || out1) {
+            if (!r1 || !norm1 || !out1) throw std::runtime_error("nemo_hc_write_read_part: partial second branch");
+            op_span(d, r1, 12, "nemo_hc_write_read_part r1");
+            op_span(d, norm1, checked_floats({width}), "nemo_hc_write_read_part norm1");
+            op_span(d, out1, checked_floats({rows, width}), "nemo_hc_write_read_part out1");
+        }
+        nemo_hc_write_read_part_kernel<<<checked_dim(rows, INT32_MAX), 256, 0, d.stream>>>(
+            streams, size_t(rows), size_t(width), mix, w_write, sub_part, link, extra_add,
+            r0, norm0, out0, r1, norm1, out1, eps);
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_nemo_rms_norm_part(void* handle, int channel, const float* part, const float* weight,
+                             uint64_t rows, uint64_t width, float eps, float* out) {
+    try {
+        auto& d = device(handle);
+        if (!rows || !width) return 0;
+        const PartRead link = part_read(d, channel);
+        if (rows * width > link.capacity) throw std::runtime_error("nemo_rms_norm_part: exceeds part link capacity");
+        op_span(d, part, checked_floats({rows, width}), "nemo_rms_norm_part part");
+        op_span(d, weight, checked_floats({width}), "nemo_rms_norm_part weight");
+        op_span(d, out, checked_floats({rows, width}), "nemo_rms_norm_part out");
+        nemo_rms_norm_part_kernel<<<checked_dim(rows, INT32_MAX), 256, 0, d.stream>>>(
+            part, link, weight, size_t(rows), size_t(width), eps, out);
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
 int sd_op_nemo_layernorm(void* handle, const float* input, const float* weight, const float* bias,
                          uint64_t rows, uint64_t width, float eps, float* output) {
     try {
@@ -3203,8 +4008,13 @@ int sd_op_nemo_gdp(void* handle, float* qkv, float* conv_history, const float* c
         op_span(d, conv_history, checked_floats({3, channels}), "nemo_gdp conv_history");
         op_span(d, conv_taps, checked_floats({channels, 4}), "nemo_gdp conv_taps");
         op_span(d, gate, checked_floats({steps, heads, nemo_gdp_v}), "nemo_gdp gate");
-        op_span(d, alpha, checked_floats({steps, heads}), "nemo_gdp alpha");
-        op_span(d, beta, checked_floats({steps, nemo_gdp_r, heads}), "nemo_gdp beta");
+        if (beta) {
+            op_span(d, alpha, checked_floats({steps, heads}), "nemo_gdp alpha");
+            op_span(d, beta, checked_floats({steps, nemo_gdp_r, heads}), "nemo_gdp beta");
+        } else {
+            if (steps > 8) throw std::runtime_error("nemo_gdp: packed alpha/beta only supported for steps <= 8");
+            op_span(d, alpha, checked_floats({steps, 1 + nemo_gdp_r, heads}), "nemo_gdp packed ab");
+        }
         op_span(d, dt_bias, checked_floats({heads}), "nemo_gdp dt_bias");
         op_span(d, ssm_a, checked_floats({heads}), "nemo_gdp ssm_a");
         op_span(d, ssm_norm, checked_floats({heads, nemo_gdp_v}), "nemo_gdp ssm_norm");
@@ -3213,7 +4023,7 @@ int sd_op_nemo_gdp(void* handle, float* qkv, float* conv_history, const float* c
 
         if (steps <= 8) {
             const NemoGdpBackups empty{};
-            nemo_gdp_decode_kernel<false><<<checked_dim(heads), 128, 0, d.stream>>>(
+            nemo_gdp_decode_kernel<false><<<checked_dim(heads), 256, 0, d.stream>>>(
                 qkv, conv_history, conv_taps, gate, alpha, beta, dt_bias, ssm_a, ssm_norm,
                 state, size_t(heads), size_t(steps), decay_min, l2_eps, rms_eps, empty, output);
             check(hipGetLastError());
@@ -3290,8 +4100,12 @@ int sd_op_nemo_gdp_backup(void* handle, float* qkv, float* conv_history, const f
         op_span(d, conv_history, conv_bytes, "nemo_gdp_backup conv_history");
         op_span(d, conv_taps, checked_floats({channels, 4}), "nemo_gdp_backup conv_taps");
         op_span(d, gate, checked_floats({steps, heads, nemo_gdp_v}), "nemo_gdp_backup gate");
-        op_span(d, alpha, checked_floats({steps, heads}), "nemo_gdp_backup alpha");
-        op_span(d, beta, checked_floats({steps, nemo_gdp_r, heads}), "nemo_gdp_backup beta");
+        if (beta) {
+            op_span(d, alpha, checked_floats({steps, heads}), "nemo_gdp_backup alpha");
+            op_span(d, beta, checked_floats({steps, nemo_gdp_r, heads}), "nemo_gdp_backup beta");
+        } else {
+            op_span(d, alpha, checked_floats({steps, 1 + nemo_gdp_r, heads}), "nemo_gdp_backup packed ab");
+        }
         op_span(d, dt_bias, checked_floats({heads}), "nemo_gdp_backup dt_bias");
         op_span(d, ssm_a, checked_floats({heads}), "nemo_gdp_backup ssm_a");
         op_span(d, ssm_norm, checked_floats({heads, nemo_gdp_v}), "nemo_gdp_backup ssm_norm");
@@ -3311,11 +4125,11 @@ int sd_op_nemo_gdp_backup(void* handle, float* qkv, float* conv_history, const f
         }
 
         if (backup_count > 0) {
-            nemo_gdp_decode_kernel<true><<<checked_dim(heads), 128, 0, d.stream>>>(
+            nemo_gdp_decode_kernel<true><<<checked_dim(heads), 256, 0, d.stream>>>(
                 qkv, conv_history, conv_taps, gate, alpha, beta, dt_bias, ssm_a, ssm_norm,
                 state, size_t(heads), size_t(steps), decay_min, l2_eps, rms_eps, backups, output);
         } else {
-            nemo_gdp_decode_kernel<false><<<checked_dim(heads), 128, 0, d.stream>>>(
+            nemo_gdp_decode_kernel<false><<<checked_dim(heads), 256, 0, d.stream>>>(
                 qkv, conv_history, conv_taps, gate, alpha, beta, dt_bias, ssm_a, ssm_norm,
                 state, size_t(heads), size_t(steps), decay_min, l2_eps, rms_eps, backups, output);
         }
@@ -3374,10 +4188,10 @@ int sd_op_nemo_mqa_attention(void* handle, const float* q, const void* k_cache, 
         }
 #endif
 
-        // Use split-K (16 splits) for decode/small batches when scratch holds it.
+        // Use split-K (8 splits for short dense KV <= 2048, 16 splits for sparse top-k) when scratch holds it.
         size_t splits = 1;
         if (rows <= 8 && scratch) {
-            const size_t cand = 16;
+            const size_t cand = selected ? 16 : 8;
             const size_t need = checked_floats({rows, heads, uint64_t(cand), dim + 2});
             if (scratch_bytes >= need) splits = cand;
         }
@@ -3385,7 +4199,21 @@ int sd_op_nemo_mqa_attention(void* handle, const float* q, const void* k_cache, 
         float* partial_ml = splits > 1 ? (scratch + rows * heads * splits * dim) : nullptr;
         if (splits > 1) op_span(d, scratch, checked_floats({rows, heads, uint64_t(splits), dim + 2}), "nemo_mqa_attention scratch");
 
-        if (heads <= 8 && dim <= 256) {
+        if (dim == 256 && heads <= 8 && (reinterpret_cast<uintptr_t>(q) % 16 == 0)
+            && (reinterpret_cast<uintptr_t>(k_cache) % 16 == 0) && (reinterpret_cast<uintptr_t>(v_cache) % 16 == 0)) {
+            const dim3 grid(checked_dim(splits), checked_dim(rows));
+            nemo_mqa_shared_kv_fast_kernel<1><<<grid, unsigned(heads * 32), 0, d.stream>>>(
+                q, static_cast<const __half*>(k_cache), static_cast<const __half*>(v_cache),
+                positions, selected, size_t(top_k), size_t(heads), scale, splits,
+                partial_out, partial_ml, out);
+        } else if (dim == 256 && heads <= 16 && (reinterpret_cast<uintptr_t>(q) % 16 == 0)
+            && (reinterpret_cast<uintptr_t>(k_cache) % 16 == 0) && (reinterpret_cast<uintptr_t>(v_cache) % 16 == 0)) {
+            const dim3 grid(checked_dim(splits), checked_dim(rows));
+            nemo_mqa_shared_kv_fast_kernel<2><<<grid, 256, 0, d.stream>>>(
+                q, static_cast<const __half*>(k_cache), static_cast<const __half*>(v_cache),
+                positions, selected, size_t(top_k), size_t(heads), scale, splits,
+                partial_out, partial_ml, out);
+        } else if (heads <= 8 && dim <= 256) {
             const dim3 grid(checked_dim(splits), checked_dim(rows));
             nemo_mqa_shared_kv_kernel<8><<<grid, 256, 0, d.stream>>>(
                 q, static_cast<const __half*>(k_cache), static_cast<const __half*>(v_cache),
@@ -3432,8 +4260,17 @@ int sd_op_nemo_experts_2role(void* handle, const uint64_t* bases, const uint64_t
         const uint64_t hidden_first = split ? split->hidden_first : 0;
         const uint64_t hidden_rows = split ? split->hidden_rows : hidden;
         const int stages = split ? split->stages : 3;
+        const int send = split ? split->send : 0;
         const uint64_t in_stride = input_stride ? input_stride : hidden;
         const uint64_t o_stride = out_stride ? out_stride : hidden;
+        LinkTail send_tail{};
+        if (send > 0) {
+            if (!(stages & 2)) throw std::runtime_error("nemo_experts_2role: send requires stage 2");
+            send_tail = part_send_tail(d, send - 1);
+            if (rows * hidden_rows > send_tail.capacity) {
+                throw std::runtime_error("nemo_experts_2role: exceeds part link capacity");
+            }
+        }
 
         if (iq_kind(kinds[0]) || iq_kind(kinds[1])) nemo_ensure_iq_grids(d);
 
@@ -3488,11 +4325,19 @@ int sd_op_nemo_experts_2role(void* handle, const uint64_t* bases, const uint64_t
             check(hipGetLastError());
 
             const dim3 dn_grid{checked_dim((hidden_rows + 3) / 4, INT32_MAX), checked_dim(rows)};
-            nemo_moe_down_q8_l2_kernel<<<dn_grid, 128, 0, d.stream>>>(
-                inl, table, table_count, ids,
-                offsets[1], down_rb,
-                size_t(hidden_first), size_t(hidden_rows), size_t(ffn),
-                size_t(top_k), prod_stage, weights, accumulate, out, size_t(o_stride));
+            if (send > 0) {
+                nemo_moe_down_q8_l2_kernel<true><<<dn_grid, 128, 0, d.stream>>>(
+                    inl, table, table_count, ids,
+                    offsets[1], down_rb,
+                    size_t(hidden_first), size_t(hidden_rows), size_t(ffn),
+                    size_t(top_k), prod_stage, weights, accumulate, out, size_t(o_stride), send_tail);
+            } else {
+                nemo_moe_down_q8_l2_kernel<false><<<dn_grid, 128, 0, d.stream>>>(
+                    inl, table, table_count, ids,
+                    offsets[1], down_rb,
+                    size_t(hidden_first), size_t(hidden_rows), size_t(ffn),
+                    size_t(top_k), prod_stage, weights, accumulate, out, size_t(o_stride), LinkTail{});
+            }
             check(hipGetLastError());
             (void)slot_bytes;
             return 0;
@@ -3547,6 +4392,11 @@ int sd_op_nemo_experts_2role(void* handle, const uint64_t* bases, const uint64_t
                     size_t(top_k), product, weights, accumulate, out, size_t(o_stride));
             }
             check(hipGetLastError());
+            if (send > 0) {
+                if (sd_op_part_send(handle, send - 1, out, rows, o_stride, hidden_first, hidden_rows) != 0) {
+                    return -1;
+                }
+            }
         }
         (void)slot_bytes;
         return 0;
@@ -3923,6 +4773,115 @@ int sd_op_nemo_exchange_halves(void* h0, void* h1, void* buf0, void* buf1,
         check(hipStreamWaitEvent(d0.stream, d1.handoff, 0));
         check(hipSetDevice(d1.ordinal));
         check(hipStreamWaitEvent(d1.stream, d0.handoff, 0));
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_nemo_gdp_restore_all(void* handle, const uint64_t* table, uint64_t layers,
+                               uint64_t state_bytes, uint64_t conv_bytes) {
+    try {
+        auto& d = device(handle);
+        if (!layers) return 0;
+        if ((state_bytes & 15u) != 0u || (conv_bytes & 15u) != 0u) {
+            throw std::runtime_error("nemo_gdp_restore_all: byte sizes must be 16-byte aligned");
+        }
+        op_span(d, table, checked_product({layers, 4 * sizeof(uint64_t)}), "nemo_gdp_restore_all table");
+        const size_t blocks = size_t(layers) * 16u;
+        nemo_gdp_restore_all_kernel<<<checked_dim(blocks, INT32_MAX), 256, 0, d.stream>>>(
+            table, size_t(layers), size_t(state_bytes >> 4), size_t(conv_bytes >> 4));
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_nemo_router_shard_send(void* handle, int channel, const float* weights,
+                                 uint64_t rows, uint64_t cols, const float* input,
+                                 uint64_t steps, float* out_part) {
+    try {
+        auto& d = device(handle);
+        if (!rows || !cols || !steps || steps > 6 || (cols & 3u) != 0u) {
+            throw std::runtime_error("nemo_router_shard_send: invalid shape");
+        }
+        const LinkTail tail = part_send_tail(d, channel);
+        if (steps * rows > tail.capacity) throw std::runtime_error("nemo_router_shard_send: exceeds part link capacity");
+        op_span(d, weights, checked_floats({rows, cols}), "nemo_router_shard_send weights");
+        op_span(d, input, checked_floats({steps, cols}), "nemo_router_shard_send input");
+        op_span(d, out_part, checked_floats({steps, rows}), "nemo_router_shard_send out_part");
+        const unsigned blocks = unsigned((rows + 1u) / 2u);
+        #define SD_NEMO_RTR(NV) nemo_router_shard_send_kernel<NV><<<blocks, 256, 0, d.stream>>>(weights, size_t(rows), size_t(cols), input, out_part, tail)
+        switch (steps) {
+            case 1: SD_NEMO_RTR(1); break;
+            case 2: SD_NEMO_RTR(2); break;
+            case 3: SD_NEMO_RTR(3); break;
+            case 4: SD_NEMO_RTR(4); break;
+            case 5: SD_NEMO_RTR(5); break;
+            default: SD_NEMO_RTR(6); break;
+        }
+        #undef SD_NEMO_RTR
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_nemo_route_part(void* handle, int channel, int part_idx, const float* my_part,
+                          const float* bias, uint64_t rows, uint64_t share, uint64_t k,
+                          int gating, int normalize, float scale,
+                          int32_t* ids, float* route_weights) {
+    try {
+        auto& d = device(handle);
+        if (!rows || !share || !k || share * 2 > 512 || k > 64) {
+            throw std::runtime_error("nemo_route_part: invalid shape");
+        }
+        const PartRead link = part_read(d, channel);
+        if (rows * share > link.capacity) throw std::runtime_error("nemo_route_part: exceeds part link capacity");
+        op_span(d, my_part, checked_floats({rows, share}), "nemo_route_part my_part");
+        if (bias) op_span(d, bias, checked_floats({share * 2}), "nemo_route_part bias");
+        op_span(d, ids, checked_floats({rows, k}), "nemo_route_part ids");
+        op_span(d, route_weights, checked_floats({rows, k}), "nemo_route_part weights");
+        nemo_route_part_kernel<<<checked_dim(rows, INT32_MAX), 256, 0, d.stream>>>(
+            my_part, link, part_idx ? 1 : 0, bias, size_t(rows), size_t(share), size_t(k),
+            gating, normalize, scale, ids, route_weights);
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_nemo_q8_soa_to_q4_soa(void* handle, const void* q8_soa, void* q4_soa,
+                                uint64_t rows, uint64_t cols) {
+    try {
+        auto& d = device(handle);
+        if (!d.rdna4 || !rows || !cols || (rows % 16) != 0 || (cols % 64) != 0) {
+            throw std::runtime_error("nemo_q8_soa_to_q4_soa: requires RDNA4 and 16x64-aligned shape");
+        }
+        const size_t total_units = (size_t(rows) / 16u) * (size_t(cols) / 64u);
+        op_span(d, q8_soa, total_units * NEMO_Q8_SOA_UNIT_BYTES, "nemo_q8_soa_to_q4_soa src");
+        op_span(d, q4_soa, total_units * NEMO_Q4_SOA_UNIT_BYTES, "nemo_q8_soa_to_q4_soa dst");
+        nemo_q8_soa_to_q4_soa_kernel<<<checked_dim(total_units, INT32_MAX), 32, 0, d.stream>>>(
+            static_cast<const uint8_t*>(q8_soa), static_cast<uint8_t*>(q4_soa), total_units);
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_nemo_q4_soa_gemv1(void* handle, const void* q4_soa, uint64_t rows, uint64_t cols,
+                            const float* input, float* output) {
+    try {
+        auto& d = device(handle);
+        if (!d.rdna4 || !rows || !cols || (rows % 16) != 0 || (cols % 64) != 0) {
+            throw std::runtime_error("nemo_q4_soa_gemv1: requires RDNA4 and 16x64-aligned shape");
+        }
+        const size_t tiles = size_t(rows) / 16u;
+        const size_t units = size_t(cols) / 64u;
+        const size_t groups = units * 2u;
+        const size_t lds = groups * (8u * sizeof(uint32_t) + sizeof(float) + sizeof(int32_t));
+        if (lds > 32768u) throw std::runtime_error("nemo_q4_soa_gemv1: cols too large for LDS");
+        op_span(d, q4_soa, tiles * units * NEMO_Q4_SOA_UNIT_BYTES, "nemo_q4_soa_gemv1 weights");
+        op_span(d, input, checked_floats({cols}), "nemo_q4_soa_gemv1 input");
+        op_span(d, output, checked_floats({rows}), "nemo_q4_soa_gemv1 output");
+        const unsigned blocks = unsigned((tiles + 3u) / 4u);
+        nemo_q4_soa_gemv1_kernel<<<blocks, 128, lds, d.stream>>>(
+            static_cast<const uint8_t*>(q4_soa), uint32_t(tiles), units, input, output);
+        check(hipGetLastError());
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }

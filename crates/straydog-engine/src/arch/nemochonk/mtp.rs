@@ -19,6 +19,7 @@ use crate::arch::Tensor;
 use crate::gpu::{Backend, Result};
 use crate::model::Rng;
 use crate::ops::Buffer;
+use straydog_gpu::ffi::sd_nemo_moe_split;
 
 use super::engine::{
     as_linear, dims_2d, linear_opt, linears_by_kind, row_bytes, sum_shards, upload_dense_cols,
@@ -29,10 +30,9 @@ use super::{AttentionKind, FfnKind, Hparams, ARCHITECTURE};
 
 type P = *const c_void;
 
-/// Default speculative drafts per pass for NemoChonk MTP (1 anchor + 1 draft = 2 verify rows).
-/// Tuned on 512-expert sparse MoE where 1 MTP draft maximizes throughput across short and long contexts
-/// (prompt lookup still verifies up to 4 rows at zero draft cost).
-pub const DEFAULT_MTP_DRAFTS: usize = 1;
+/// Default maximum speculative drafts per pass for NemoChonk MTP (confidence-gated adaptive 1..3 drafts:
+/// stops after 1 draft on uncertain tokens and extends to 2-3 drafts on high-confidence continuations).
+pub const DEFAULT_MTP_DRAFTS: usize = 3;
 
 /// Maximum rows held in MTP work buffers (chunked during prefill ingest to save ~144 MiB/GPU VRAM).
 const MTP_MAX_CHUNK: usize = 512;
@@ -212,6 +212,10 @@ pub(super) struct MtpShard {
     mqa: MqaState,
     // Cached last trunk post-output_norm hidden state H[trunk_pos - 1]
     pending_h: Buffer,
+    /// Staged trunk hidden states for deferred fused ingest+draft (`[DECODE_ROWS, width]`).
+    pending_h_buf: Buffer,
+    /// Optional compact Q4_0 SoA shadow copy of trunk `output.weight` for 2x faster MTP drafting.
+    q4_head: Option<Buffer>,
     // Work buffers (reused across ingest and draft; sized for cap)
     e_in: Buffer,
     h_in: Buffer,
@@ -235,12 +239,15 @@ pub(super) struct MtpDrafter {
     pub drafted_anchor: Option<(usize, u32)>,
     /// Saved draft logits rows for exact `Proposal::drawn` / `drawn_row` rejection sampling.
     pub last_draft_logits: Vec<Vec<f32>>,
+    /// Deferred verified tokens to fuse into the next `draft()` Layer 40 pass (eliminates double pass on accept).
+    pending_ingest_base: usize,
+    pending_ingest_tokens: Vec<u32>,
     /// Reusable per-step logits buffer to avoid 1 MiB heap allocations on every draft step.
     scratch_logits: Vec<f32>,
     cap_n: usize,
-    graph_dense_warm: bool,
-    graph_sparse_warm: bool,
-    graph_sparse_bucket: Option<usize>,
+    draft_dense_warm: [bool; DECODE_ROWS + 1],
+    draft_sparse_warm: [bool; DECODE_ROWS + 1],
+    draft_sparse_bucket: [Option<usize>; DECODE_ROWS + 1],
     ingest_dense_warm: [bool; DECODE_ROWS + 1],
     ingest_sparse_warm: [bool; DECODE_ROWS + 1],
     ingest_sparse_bucket: [Option<usize>; DECODE_ROWS + 1],
@@ -463,7 +470,13 @@ impl MtpDrafter {
             } else {
                 None
             };
-            let ffn_gate_inp = upload_dense_whole(gpu, &get(&format!("{pfx}.ffn_gate_inp.weight"))?, "ffn_gate_inp")?;
+            let gate_inp_t = get(&format!("{pfx}.ffn_gate_inp.weight"))?;
+            let ffn_gate_inp = if parts == 2 && hp.experts % 2 == 0 && gate_inp_t.kind == 0 && !hp.router_bias_on_logits {
+                let share = hp.experts / 2;
+                upload_dense_rows(gpu, &gate_inp_t, "ffn_gate_inp", part * share, share)?
+            } else {
+                upload_dense_whole(gpu, &gate_inp_t, "ffn_gate_inp")?
+            };
             let exp_probs_b = upload_f32_tensor(gpu, &get(&format!("{pfx}.exp_probs_b.bias"))?, "exp_probs_b")?;
             let ffn_latent_down = upload_dense_whole(gpu, &get(&format!("{pfx}.ffn_latent_down.weight"))?, "ffn_latent_down")?;
             let ffn_routed_norm = upload_f32_tensor(gpu, &get(&format!("{pfx}.ffn_routed_norm.weight"))?, "ffn_routed_norm")?;
@@ -486,6 +499,35 @@ impl MtpDrafter {
             };
 
             let pending_h = floats(gpu, w)?;
+            let pending_h_buf = floats(gpu, DECODE_ROWS * w)?;
+            let q4_head = if cfg!(feature = "hip") {
+                if let Some(head) = shard.output.as_ref() {
+                    if head.kind == 8 && head.rows % 16 == 0 && head.cols % 64 == 0 {
+                        let q4_bytes = (head.rows / 16) * (head.cols / 64) * 576;
+                        let (used, budget) = gpu.memory().unwrap_or((0, 0));
+                        if budget.saturating_sub(used) >= q4_bytes + (48 << 20) {
+                            match gpu.buffer(q4_bytes) {
+                                Ok(buf) => {
+                                    if gpu.nemo_q8_soa_to_q4_soa(&head.buffer, &buf, head.rows, head.cols).is_ok() {
+                                        Some(buf)
+                                    } else {
+                                        None
+                                    }
+                                }
+                                Err(_) => None,
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let cap_n = cap.min(MTP_MAX_CHUNK).max(DECODE_ROWS);
             mtp_shards.push(MtpShard {
                 enorm,
@@ -522,6 +564,8 @@ impl MtpDrafter {
                 expert_ptrs,
                 mqa,
                 pending_h,
+                pending_h_buf,
+                q4_head,
                 e_in: floats(gpu, cap_n * w)?,
                 h_in: floats(gpu, cap_n * w)?,
                 e_norm: floats(gpu, cap_n * w)?,
@@ -546,11 +590,13 @@ impl MtpDrafter {
             has_pending_h: false,
             drafted_anchor: None,
             last_draft_logits: Vec::new(),
+            pending_ingest_base: 0,
+            pending_ingest_tokens: Vec::new(),
             scratch_logits: vec![0.0f32; hp.vocabulary],
             cap_n: cap.min(MTP_MAX_CHUNK).max(DECODE_ROWS),
-            graph_dense_warm: false,
-            graph_sparse_warm: false,
-            graph_sparse_bucket: None,
+            draft_dense_warm: [false; DECODE_ROWS + 1],
+            draft_sparse_warm: [false; DECODE_ROWS + 1],
+            draft_sparse_bucket: [None; DECODE_ROWS + 1],
             ingest_dense_warm: [false; DECODE_ROWS + 1],
             ingest_sparse_warm: [false; DECODE_ROWS + 1],
             ingest_sparse_bucket: [None; DECODE_ROWS + 1],
@@ -562,11 +608,45 @@ impl MtpDrafter {
         self.has_pending_h = false;
         self.drafted_anchor = None;
         self.last_draft_logits.clear();
+        self.pending_ingest_tokens.clear();
         for (shard, ms) in shards.iter_mut().zip(&self.shards) {
             let _ = ms.mqa.k_cache.zero(&mut shard.gpu);
             let _ = ms.mqa.v_cache.zero(&mut shard.gpu);
             let _ = ms.mqa.idx_k_cache.zero(&mut shard.gpu);
         }
+    }
+
+    pub fn has_pending_ingest(&self) -> bool {
+        !self.pending_ingest_tokens.is_empty()
+    }
+
+    pub fn pending_ingest_tokens_clone(&self) -> Vec<u32> {
+        self.pending_ingest_tokens.clone()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn flush_pending_ingest(
+        &mut self,
+        shards: &mut [Shard],
+        linked: bool,
+        part_linked: bool,
+        hp: &Hparams,
+        context: usize,
+        pending_embds: &[f32],
+        half: bool,
+    ) -> Result<()> {
+        let count = self.pending_ingest_tokens.len();
+        if count == 0 {
+            return Ok(());
+        }
+        let base = self.pending_ingest_base;
+        let row_bytes_w = (hp.width * 4) as u64;
+        for (shard, ms) in shards.iter_mut().zip(&self.shards) {
+            shard.gpu.write_buffer(&ms.e_in, 0, pending_embds)?;
+            shard.gpu.copy(ms.pending_h_buf.base(), ms.h_in.base(), count as u64 * row_bytes_w)?;
+        }
+        self.pending_ingest_tokens.clear();
+        self.step_layer_graphed(shards, linked, part_linked, hp, context, base, count, half)
     }
 
     pub fn snapshot(&self, shards: &mut [Shard], hp: &Hparams) -> Result<MtpSnapshot> {
@@ -596,6 +676,7 @@ impl MtpDrafter {
         self.has_pending_h = snap.has_pending_h;
         self.drafted_anchor = None;
         self.last_draft_logits.clear();
+        self.pending_ingest_tokens.clear();
         for (shard, ms) in shards.iter_mut().zip(&self.shards) {
             if snap.has_pending_h && !snap.pending_h.is_empty() {
                 shard.gpu.write_buffer(&ms.pending_h, 0, &snap.pending_h)?;
@@ -625,6 +706,7 @@ impl MtpDrafter {
         &mut self,
         shards: &mut [Shard],
         linked: bool,
+        part_linked: bool,
         hp: &Hparams,
         context: usize,
         pos0: usize,
@@ -635,7 +717,7 @@ impl MtpDrafter {
             return Ok(());
         }
         self.stage_positions(shards, pos0, n)?;
-        self.step_layer_staged(shards, linked, hp, context, pos0 + n, pos0 + n, n, half)
+        self.step_layer_staged(shards, linked, part_linked, hp, context, pos0 + n, pos0 + n, n, half)
     }
 
     /// Graph-capturable core of layer 40 (`build_mtp`) assuming `positions`/`visible`/`e_in`/`h_in`
@@ -645,6 +727,7 @@ impl MtpDrafter {
         &mut self,
         shards: &mut [Shard],
         linked: bool,
+        part_linked: bool,
         hp: &Hparams,
         context: usize,
         n_kv: usize,
@@ -658,7 +741,7 @@ impl MtpDrafter {
         let use_indexer = n_kv > hp.index_top_k;
         let attn_scale = 1.0f32 / (hp.head_dim as f32).sqrt();
         let idx_scale = 1.0f32 / ((hp.index_heads * hp.index_dim) as f32).sqrt();
-        let fused_out_sum = n == 1 && multi && linked && hp.width <= 8192;
+        let use_part = multi && part_linked && n <= DECODE_ROWS;
 
         // 1. e = RMSNorm(e_in) * enorm; h = RMSNorm(h_in) * hnorm; x = eh_proj_e*e + eh_proj_h*h
         //    attn_in = RMSNorm(x) * attn_norm; shortcut = RMSNorm(x) * ffn_pre_exp_norm (before attention!)
@@ -675,15 +758,15 @@ impl MtpDrafter {
                 shard.gpu.rms_norm(ms.x.base(), pre, n as u64, w, hp.rms_eps, shard.work.shortcut.base())?;
             }
 
-            // MQA Q, K, V + Indexer K (batched by kind on single-token draft to save launches).
-            if n == 1 {
+            // MQA Q, K, V + Indexer K (batched by kind across decode/verify rows to save launches).
+            if n <= DECODE_ROWS {
                 let items = [
                     as_linear(&ms.attn_q, shard.work.attn_in.base(), shard.work.mqa_q.base()),
                     as_linear(&ms.attn_k, shard.work.attn_in.base(), shard.work.mqa_k.base()),
                     as_linear(&ms.attn_v, shard.work.attn_in.base(), shard.work.mqa_v.base()),
                     as_linear(&ms.idx_attn_k, shard.work.attn_in.base(), shard.work.idx_k.base()),
                 ];
-                linears_by_kind(&mut shard.gpu, &items, 1, w, 0, &shard.work.scratch)?;
+                linears_by_kind(&mut shard.gpu, &items, n as u64, w, 0, &shard.work.scratch)?;
             } else {
                 linear_opt(&mut shard.gpu, &ms.attn_q, shard.work.attn_in.base(), w, n as u64, shard.work.mqa_q.base(), ms.attn_q.rows, &shard.work.scratch, half)?;
                 linear_opt(&mut shard.gpu, &ms.attn_k, shard.work.attn_in.base(), w, n as u64, shard.work.mqa_k.base(), ms.attn_k.rows, &shard.work.scratch, half)?;
@@ -767,15 +850,16 @@ impl MtpDrafter {
                 scratch,
                 shard.work.mqa_out.base(),
             )?;
-            if fused_out_sum {
-                shard.gpu.linear_link_sum_set(
+            if use_part {
+                shard.gpu.linear_send(
+                    0,
                     &ms.attn_output.buffer,
                     ms.attn_output.kind,
                     ms.attn_output.rows,
                     ms.attn_output.cols,
                     shard.work.mqa_out.base(),
+                    n as u64,
                     shard.work.sub_part.base(),
-                    shard.work.sub_out.base(),
                 )?;
             } else {
                 let dst = if multi { shard.work.sub_part.base() } else { shard.work.sub_out.base() };
@@ -783,14 +867,19 @@ impl MtpDrafter {
             }
         }
 
-        if multi && !fused_out_sum {
+        if use_part {
+            for shard in shards.iter_mut() {
+                shard.gpu.part_receive(0, shard.work.sub_part.base(), n as u64 * w, shard.work.sub_out.base())?;
+            }
+        } else if multi {
             sum_shards(shards, linked, link_cap, n, hp.width, half, |s| (s.work.sub_part.base() as P, s.work.sub_out.base()))?;
         }
 
         // 2. residual = x + sub_out; ffn_in = RMSNorm(residual) * ffn_norm;
         //    shared expert + router + latent_down.
         let ar_elems = n * (hp.width + hp.latent_size);
-        let combined_ar = multi && n <= DECODE_ROWS && linked && ar_elems <= link_cap;
+        let combined_ar = multi && !use_part && n <= DECODE_ROWS && linked && ar_elems <= link_cap;
+        let sharded_router = shards.len() == 2 && self.shards[0].ffn_gate_inp.rows < hp.experts as u64;
         for (shard, ms) in shards.iter_mut().zip(&self.shards) {
             shard.gpu.copy(ms.x.base(), ms.residual.base(), n as u64 * w * 4)?;
             shard.gpu.add(shard.work.sub_out.base(), n as u64 * w, ms.residual.base())?;
@@ -799,54 +888,188 @@ impl MtpDrafter {
             if ms.ffn_pre_exp_norm.is_none() {
                 shard.gpu.copy(shard.work.ffn_in.base(), shard.work.shortcut.base(), n as u64 * w * 4)?;
             }
-
-            // Router + latent_down on shortcut
-            if hp.router_bias_on_logits {
-                linear_opt(&mut shard.gpu, &ms.ffn_gate_inp, shard.work.shortcut.base(), w, n as u64, shard.work.router_logits.base(), hp.experts as u64, &shard.work.scratch, half)?;
-                for r in 0..n {
-                    shard.gpu.add(ms.exp_probs_b.base(), hp.experts as u64, shard.work.router_logits.at(r * hp.experts))?;
+        }
+        let mut deferred_route_part: Option<u64> = None;
+        if sharded_router {
+            let share = self.shards[0].ffn_gate_inp.rows;
+            if use_part {
+                for (shard, ms) in shards.iter_mut().zip(&self.shards) {
+                    shard.gpu.nemo_router_shard_send(
+                        2,
+                        &ms.ffn_gate_inp.buffer,
+                        share,
+                        w,
+                        shard.work.shortcut.base(),
+                        n as u64,
+                        shard.work.router_logits.base(),
+                    )?;
+                    linear_opt(&mut shard.gpu, &ms.ffn_latent_down, shard.work.shortcut.base(), w, n as u64, shard.work.latent.base(), hp.latent_size as u64, &shard.work.scratch, half)?;
                 }
-                shard.gpu.route(
-                    shard.work.router_logits.base(),
-                    None,
+                deferred_route_part = Some(share);
+            } else {
+                for (idx, (shard, ms)) in shards.iter_mut().zip(&self.shards).enumerate() {
+                    linear_opt(
+                        &mut shard.gpu,
+                        &ms.ffn_gate_inp,
+                        shard.work.shortcut.base(),
+                        w,
+                        n as u64,
+                        shard.work.moe_ar_part.at(idx * share as usize),
+                        hp.experts as u64,
+                        &shard.work.scratch,
+                        half,
+                    )?;
+                    linear_opt(&mut shard.gpu, &ms.ffn_latent_down, shard.work.shortcut.base(), w, n as u64, shard.work.latent.base(), hp.latent_size as u64, &shard.work.scratch, half)?;
+                }
+                let devs: Vec<&Backend> = shards.iter().map(|s| &s.gpu).collect();
+                let outs: Vec<*mut c_void> = shards.iter().map(|s| s.work.router_logits.base()).collect();
+                let parts_p: Vec<P> = shards.iter().map(|s| s.work.moe_ar_part.base() as P).collect();
+                crate::ops::gather_owned(&devs, &outs, &parts_p, &[0, share], n as u64, share, hp.experts as u64)?;
+                for (shard, ms) in shards.iter_mut().zip(&self.shards) {
+                    shard.gpu.route(
+                        shard.work.router_logits.base(),
+                        Some(ms.exp_probs_b.base()),
+                        n as u64,
+                        hp.experts as u64,
+                        hp.experts_used as u64,
+                        1,
+                        hp.route_normalize,
+                        hp.route_scale,
+                        shard.work.route_ids.base(),
+                        shard.work.route_weights.base(),
+                    )?;
+                }
+            }
+        } else {
+            for (shard, ms) in shards.iter_mut().zip(&self.shards) {
+                // Router + latent_down on shortcut
+                if hp.router_bias_on_logits {
+                    linear_opt(&mut shard.gpu, &ms.ffn_gate_inp, shard.work.shortcut.base(), w, n as u64, shard.work.router_logits.base(), hp.experts as u64, &shard.work.scratch, half)?;
+                    for r in 0..n {
+                        shard.gpu.add(ms.exp_probs_b.base(), hp.experts as u64, shard.work.router_logits.at(r * hp.experts))?;
+                    }
+                    shard.gpu.route(
+                        shard.work.router_logits.base(),
+                        None,
+                        n as u64,
+                        hp.experts as u64,
+                        hp.experts_used as u64,
+                        1,
+                        hp.route_normalize,
+                        hp.route_scale,
+                        shard.work.route_ids.base(),
+                        shard.work.route_weights.base(),
+                    )?;
+                } else {
+                    shard.gpu.linear_route(
+                        &ms.ffn_gate_inp.buffer,
+                        ms.ffn_gate_inp.kind,
+                        hp.experts as u64,
+                        w,
+                        shard.work.shortcut.base(),
+                        n as u64,
+                        shard.work.router_logits.base(),
+                        Some(ms.exp_probs_b.base()),
+                        hp.experts_used as u64,
+                        1,
+                        hp.route_normalize,
+                        hp.route_scale,
+                        shard.work.route_ids.base(),
+                        shard.work.route_weights.base(),
+                        &shard.work.scratch,
+                    )?;
+                }
+                linear_opt(&mut shard.gpu, &ms.ffn_latent_down, shard.work.shortcut.base(), w, n as u64, shard.work.latent.base(), hp.latent_size as u64, &shard.work.scratch, half)?;
+            }
+        }
+        for (shard, ms) in shards.iter_mut().zip(&self.shards) {
+            // Shared expert on ffn_in (overlaps behind Channel 2 router transfer!)
+            super::engine::linear_opt_relu2(&mut shard.gpu, &ms.ffn_up_shexp, shard.work.ffn_in.base(), w, n as u64, shard.work.ffn_hidden.base(), ms.ffn_up_shexp.rows, hp.relu_clamp, &shard.work.scratch, half)?;
+            if use_part {
+                shard.gpu.linear_send(
+                    0,
+                    &ms.ffn_down_shexp.buffer,
+                    ms.ffn_down_shexp.kind,
+                    ms.ffn_down_shexp.rows,
+                    ms.ffn_down_shexp.cols,
+                    shard.work.ffn_hidden.base(),
                     n as u64,
-                    hp.experts as u64,
-                    hp.experts_used as u64,
-                    1,
-                    hp.route_normalize,
-                    hp.route_scale,
-                    shard.work.route_ids.base(),
-                    shard.work.route_weights.base(),
+                    shard.work.shared_out.base(),
                 )?;
             } else {
-                shard.gpu.linear_route(
-                    &ms.ffn_gate_inp.buffer,
-                    ms.ffn_gate_inp.kind,
-                    hp.experts as u64,
-                    w,
-                    shard.work.shortcut.base(),
-                    n as u64,
+                let shared_dst = if combined_ar { shard.work.moe_ar_part.base() } else { shard.work.shared_out.base() };
+                linear_opt(&mut shard.gpu, &ms.ffn_down_shexp, shard.work.ffn_hidden.base(), ms.ffn_down_shexp.cols, n as u64, shared_dst, w, &shard.work.scratch, half)?;
+            }
+        }
+        if let Some(share) = deferred_route_part.take() {
+            for (idx, (shard, ms)) in shards.iter_mut().zip(&self.shards).enumerate() {
+                shard.gpu.nemo_route_part(
+                    2,
+                    idx as u32,
                     shard.work.router_logits.base(),
                     Some(ms.exp_probs_b.base()),
+                    n as u64,
+                    share,
                     hp.experts_used as u64,
                     1,
                     hp.route_normalize,
                     hp.route_scale,
                     shard.work.route_ids.base(),
                     shard.work.route_weights.base(),
-                    &shard.work.scratch,
                 )?;
             }
-            linear_opt(&mut shard.gpu, &ms.ffn_latent_down, shard.work.shortcut.base(), w, n as u64, shard.work.latent.base(), hp.latent_size as u64, &shard.work.scratch, half)?;
-
-            // Shared expert on ffn_in
-            linear_opt(&mut shard.gpu, &ms.ffn_up_shexp, shard.work.ffn_in.base(), w, n as u64, shard.work.ffn_hidden.base(), ms.ffn_up_shexp.rows, &shard.work.scratch, half)?;
-            shard.gpu.nemo_clamped_relu2(shard.work.ffn_hidden.base(), n as u64 * ms.ffn_up_shexp.rows, hp.relu_clamp, shard.work.ffn_hidden.base())?;
-            let shared_dst = if combined_ar { shard.work.moe_ar_part.base() } else { shard.work.shared_out.base() };
-            linear_opt(&mut shard.gpu, &ms.ffn_down_shexp, shard.work.ffn_hidden.base(), ms.ffn_down_shexp.cols, n as u64, shared_dst, w, &shard.work.scratch, half)?;
         }
 
         // 3. Routed experts in 768-dim latent space.
+        if use_part {
+            for (shard, ms) in shards.iter_mut().zip(&self.shards) {
+                let send_split = sd_nemo_moe_split {
+                    ffn_first: 0,
+                    ffn_rows: shard.expert_ff_share as u64,
+                    hidden_first: 0,
+                    hidden_rows: hp.latent_size as u64,
+                    stages: 3,
+                    send: 2, // channel 1
+                };
+                shard.gpu.nemo_experts_2role(
+                    None,
+                    Some((ms.expert_table.base(), hp.experts as u64, shard.work.route_ids.base())),
+                    ms.expert_slot_bytes,
+                    ms.expert_offsets,
+                    ms.expert_kinds,
+                    hp.latent_size as u64,
+                    shard.expert_ff_share as u64,
+                    n as u64,
+                    hp.experts_used as u64,
+                    shard.work.latent.base(),
+                    hp.latent_size as u64,
+                    Some(shard.work.route_weights.base()),
+                    hp.relu_clamp,
+                    false,
+                    shard.work.moe_product.base(),
+                    shard.work.routed_part.base(),
+                    hp.latent_size as u64,
+                    Some(send_split),
+                )?;
+            }
+            for (shard, ms) in shards.iter_mut().zip(&self.shards) {
+                shard.gpu.nemo_rms_norm_part(
+                    1,
+                    shard.work.routed_part.base(),
+                    &ms.ffn_routed_norm,
+                    n as u64,
+                    hp.latent_size as u64,
+                    hp.rms_eps,
+                    shard.work.routed_normed.base(),
+                )?;
+                linear_opt(&mut shard.gpu, &ms.ffn_latent_up, shard.work.routed_normed.base(), hp.latent_size as u64, n as u64, shard.work.routed_up.base(), w, &shard.work.scratch, half)?;
+                shard.gpu.part_receive(0, shard.work.shared_out.base(), n as u64 * w, shard.work.sub_out.base())?;
+                shard.gpu.add(shard.work.routed_up.base(), n as u64 * w, shard.work.sub_out.base())?;
+                shard.gpu.add(shard.work.sub_out.base(), n as u64 * w, ms.residual.base())?;
+                shard.gpu.rms_norm(ms.residual.base(), &ms.shared_head_norm, n as u64, w, hp.rms_eps, ms.h_out.base())?;
+            }
+            return Ok(());
+        }
         if n <= DECODE_ROWS {
             for (shard, ms) in shards.iter_mut().zip(&self.shards) {
                 let dst = if combined_ar {
@@ -965,6 +1188,7 @@ impl MtpDrafter {
         &mut self,
         shards: &mut [Shard],
         linked: bool,
+        part_linked: bool,
         hp: &Hparams,
         context: usize,
         pos0: usize,
@@ -986,7 +1210,7 @@ impl MtpDrafter {
                     shard.gpu.write_buffer(&ms.e_in, 0, e_slice)?;
                     shard.gpu.copy(shard.work.head_in.at(off * w), ms.h_in.base(), c as u64 * row_bytes_w)?;
                 }
-                self.step_layer(shards, linked, hp, context, off, c, half)?;
+                self.step_layer(shards, linked, part_linked, hp, context, off, c, half)?;
                 off += c;
             }
             self.mtp_pos = count;
@@ -1023,7 +1247,7 @@ impl MtpDrafter {
                         )?;
                     }
                 }
-                self.step_layer(shards, linked, hp, context, mtp_start + off, c, half)?;
+                self.step_layer(shards, linked, part_linked, hp, context, mtp_start + off, c, half)?;
                 off += c;
             }
             self.mtp_pos = mtp_start + count;
@@ -1044,6 +1268,7 @@ impl MtpDrafter {
         &mut self,
         shards: &mut [Shard],
         linked: bool,
+        part_linked: bool,
         hp: &Hparams,
         context: usize,
         pos0: usize,
@@ -1055,9 +1280,9 @@ impl MtpDrafter {
         }
         self.stage_positions(shards, pos0, n)?;
         let n_kv = pos0 + n;
-        let can_graph = !self.host_experts && n <= DECODE_ROWS && (shards.len() == 1 || linked);
+        let can_graph = !self.host_experts && n <= DECODE_ROWS && (shards.len() == 1 || linked || part_linked);
         if !can_graph {
-            return self.step_layer_staged(shards, linked, hp, context, n_kv, n_kv, n, half);
+            return self.step_layer_staged(shards, linked, part_linked, hp, context, n_kv, n_kv, n, half);
         }
         let use_indexer = n_kv > hp.index_top_k;
         let (key, idx_groups, warm, force_recapture) = if !use_indexer {
@@ -1069,7 +1294,7 @@ impl MtpDrafter {
             (50u64 + n as u64, groups, self.ingest_sparse_warm[n], stale)
         };
         if !warm {
-            self.step_layer_staged(shards, linked, hp, context, n_kv, idx_groups, n, half)?;
+            self.step_layer_staged(shards, linked, part_linked, hp, context, n_kv, idx_groups, n, half)?;
             if use_indexer {
                 self.ingest_sparse_warm[n] = true;
             } else {
@@ -1086,7 +1311,7 @@ impl MtpDrafter {
             for shard in shards.iter_mut() {
                 shard.gpu.graph_begin()?;
             }
-            let recorded = self.step_layer_staged(shards, linked, hp, context, n_kv, idx_groups, n, half);
+            let recorded = self.step_layer_staged(shards, linked, part_linked, hp, context, n_kv, idx_groups, n, half);
             let keep = recorded.is_ok();
             for shard in shards.iter_mut() {
                 shard.gpu.graph_end(key, keep)?;
@@ -1109,6 +1334,7 @@ impl MtpDrafter {
         &mut self,
         shards: &mut [Shard],
         linked: bool,
+        part_linked: bool,
         hp: &Hparams,
         context: usize,
         base: usize,
@@ -1123,17 +1349,35 @@ impl MtpDrafter {
 
         let anchor_already_exact = self.drafted_anchor == Some((base - 1, kept_tokens[0]));
         if anchor_already_exact {
-            if keep > 1 {
+            if keep > 1 && keep <= DECODE_ROWS {
+                // Defer the `keep - 1` MTP ingest rows and fuse them with the next `draft()` step
+                // into a single Layer 40 pass (saves a full Layer 40 weight read + host sync on every accept!).
+                for (shard, ms) in shards.iter_mut().zip(&self.shards) {
+                    shard.gpu.copy(shard.work.head_in.base(), ms.pending_h_buf.base(), keep as u64 * row_bytes_w)?;
+                    shard.gpu.copy(shard.work.head_in.at((keep - 1) * w), ms.pending_h.base(), row_bytes_w)?;
+                }
+                self.pending_ingest_base = base;
+                self.pending_ingest_tokens.clear();
+                self.pending_ingest_tokens.extend_from_slice(&kept_tokens[1..keep]);
+                self.mtp_pos = base + keep - 1;
+                self.drafted_anchor = None;
+                self.has_pending_h = true;
+                return Ok(());
+            } else if keep > 1 {
                 let count = keep - 1;
                 let e_slice = &kept_embds[w..keep * w];
                 for (shard, ms) in shards.iter_mut().zip(&self.shards) {
                     shard.gpu.write_buffer(&ms.e_in, 0, e_slice)?;
                     shard.gpu.copy(shard.work.head_in.base(), ms.h_in.base(), count as u64 * row_bytes_w)?;
                 }
-                self.step_layer_graphed(shards, linked, hp, context, base, count, half)?;
+                self.step_layer_graphed(shards, linked, part_linked, hp, context, base, count, half)?;
             }
         } else {
-            // Prompt lookup (or non-MTP verify) ran: ingest anchor + accepted drafts cleanly.
+            // Prompt lookup (or non-MTP verify) ran: flush any deferred ingest first, then ingest anchor + accepted drafts.
+            if !self.pending_ingest_tokens.is_empty() {
+                // Pending ingest corresponds to prior step before `base - 1`; should already be flushed by prior draft.
+                self.pending_ingest_tokens.clear();
+            }
             let mtp_start = base - 1;
             for (shard, ms) in shards.iter_mut().zip(&self.shards) {
                 shard.gpu.write_buffer(&ms.e_in, 0, kept_embds)?;
@@ -1146,7 +1390,7 @@ impl MtpDrafter {
                     )?;
                 }
             }
-            self.step_layer_graphed(shards, linked, hp, context, mtp_start, keep, half)?;
+            self.step_layer_graphed(shards, linked, part_linked, hp, context, mtp_start, keep, half)?;
         }
 
         self.mtp_pos = base + keep - 1;
@@ -1164,6 +1408,7 @@ impl MtpDrafter {
         &mut self,
         shards: &mut [Shard],
         linked: bool,
+        part_linked: bool,
         hp: &Hparams,
         context: usize,
         anchor: u32,
@@ -1197,42 +1442,64 @@ impl MtpDrafter {
         let mut probabilities = Vec::with_capacity(if draw.is_some() { count } else { 0 });
         let mut cur_tok = anchor;
 
-        let can_graph = !self.host_experts && (shards.len() == 1 || linked);
+        let can_graph = !self.host_experts && (shards.len() == 1 || linked || part_linked);
+        let check_part = shards.len() >= 2 && part_linked;
+        let adaptive = std::env::var("STRAYDOG_NEMO_MTP_ADAPTIVE").map_or(true, |v| v != "0");
+        const MARGIN_D2: f32 = 3.5;
+        const MARGIN_D3: f32 = 5.2;
+        let mut prev_res_row = 0usize;
 
         for step in 0..count {
-            let embd = decode_one(cur_tok)?;
-            for (shard, ms) in shards.iter_mut().zip(&self.shards) {
-                shard.gpu.write_buffer(&ms.e_in, 0, &embd)?;
-                if step == 0 {
-                    shard.gpu.copy(ms.pending_h.base(), ms.h_in.base(), row_bytes_w)?;
-                } else {
-                    // Chain MTP's own pre-shared_head_norm residual hidden state into the next draft step
-                    // (avoids double-norming shared_head_norm followed by hnorm).
-                    shard.gpu.copy(ms.residual.base(), ms.h_in.base(), row_bytes_w)?;
+            let (step_pos, step_n) = if step == 0 && !self.pending_ingest_tokens.is_empty() {
+                let p_cnt = self.pending_ingest_tokens.len();
+                let total_n = p_cnt + 1;
+                let mut combined = Vec::with_capacity(total_n * w);
+                for &ptok in &self.pending_ingest_tokens {
+                    combined.extend_from_slice(&decode_one(ptok)?);
                 }
-            }
+                combined.extend_from_slice(&decode_one(cur_tok)?);
+                for (shard, ms) in shards.iter_mut().zip(&self.shards) {
+                    shard.gpu.write_buffer(&ms.e_in, 0, &combined)?;
+                    shard.gpu.copy(ms.pending_h_buf.base(), ms.h_in.base(), total_n as u64 * row_bytes_w)?;
+                }
+                let p_base = self.pending_ingest_base;
+                self.pending_ingest_tokens.clear();
+                (p_base, total_n)
+            } else {
+                let embd = decode_one(cur_tok)?;
+                for (shard, ms) in shards.iter_mut().zip(&self.shards) {
+                    shard.gpu.write_buffer(&ms.e_in, 0, &embd)?;
+                    if step == 0 {
+                        shard.gpu.copy(ms.pending_h.base(), ms.h_in.base(), row_bytes_w)?;
+                    } else {
+                        // Chain MTP's own pre-shared_head_norm residual hidden state into the next draft step.
+                        shard.gpu.copy(ms.residual.at(prev_res_row * w), ms.h_in.base(), row_bytes_w)?;
+                    }
+                }
+                (base_pos + step, 1)
+            };
+            prev_res_row = step_n - 1;
 
-            let step_pos = base_pos + step;
-            let n_kv = step_pos + 1;
-            self.stage_positions(shards, step_pos, 1)?;
+            let n_kv = step_pos + step_n;
+            self.stage_positions(shards, step_pos, step_n)?;
 
             if can_graph {
                 let use_indexer = n_kv > hp.index_top_k;
                 let (key, idx_groups, warm, force_recapture) = if !use_indexer {
-                    (31u64, n_kv, self.graph_dense_warm, false)
+                    (60u64 + step_n as u64, n_kv, self.draft_dense_warm[step_n], false)
                 } else {
                     let bucket = n_kv.div_ceil(2048);
                     let groups = (bucket * 2048).min(context);
-                    let stale = self.graph_sparse_bucket != Some(bucket);
-                    (32u64, groups, self.graph_sparse_warm, stale)
+                    let stale = self.draft_sparse_bucket[step_n] != Some(bucket);
+                    (70u64 + step_n as u64, groups, self.draft_sparse_warm[step_n], stale)
                 };
 
                 if !warm {
-                    self.run_draft_step_and_head(shards, linked, hp, context, n_kv, idx_groups, half)?;
+                    self.run_draft_step_and_head(shards, linked, part_linked, hp, context, n_kv, idx_groups, step_n, half)?;
                     if use_indexer {
-                        self.graph_sparse_warm = true;
+                        self.draft_sparse_warm[step_n] = true;
                     } else {
-                        self.graph_dense_warm = true;
+                        self.draft_dense_warm[step_n] = true;
                     }
                 } else {
                     let mut replayed = false;
@@ -1244,14 +1511,14 @@ impl MtpDrafter {
                         for shard in shards.iter_mut() {
                             shard.gpu.graph_begin()?;
                         }
-                        let recorded = self.run_draft_step_and_head(shards, linked, hp, context, n_kv, idx_groups, half);
+                        let recorded = self.run_draft_step_and_head(shards, linked, part_linked, hp, context, n_kv, idx_groups, step_n, half);
                         let keep = recorded.is_ok();
                         for shard in shards.iter_mut() {
                             shard.gpu.graph_end(key, keep)?;
                         }
                         recorded?;
                         if use_indexer {
-                            self.graph_sparse_bucket = Some(n_kv.div_ceil(2048));
+                            self.draft_sparse_bucket[step_n] = Some(n_kv.div_ceil(2048));
                         }
                         let mut gpus: Vec<&mut Backend> = shards.iter_mut().map(|s| &mut s.gpu).collect();
                         if !Backend::graph_run_all(&mut gpus, key)? {
@@ -1260,27 +1527,46 @@ impl MtpDrafter {
                     }
                 }
             } else {
-                self.run_draft_step_and_head(shards, linked, hp, context, n_kv, n_kv, half)?;
+                self.run_draft_step_and_head(shards, linked, part_linked, hp, context, n_kv, n_kv, step_n, half)?;
             }
 
-            let (tok, prob) = if draw.is_none() {
-                // Fast GPU-side argmax (already computed inside the draft graph!): read 8 bytes per shard!
+            let (tok, prob, margin) = if draw.is_none() {
+                // Fast GPU-side top-2 (already computed inside the draft graph!): read 16-20 bytes per shard
+                // so we get both exact argmax token and top1-top2 logit margin for confidence-gated drafting!
+                let read_words = if check_part { 5 } else { 4 };
                 for shard in shards.iter_mut() {
-                    shard.gpu.read_start(&shard.work.topk_out, 0, 8)?;
+                    shard.gpu.read_start(&shard.work.topk_out, 0, (read_words * 4) as u64)?;
                 }
-                let mut best_val = f32::NEG_INFINITY;
-                let mut best_id = 0u32;
+                let mut best1_val = f32::NEG_INFINITY;
+                let mut best1_id = 0u32;
+                let mut best2_val = f32::NEG_INFINITY;
+                let mut part_failed = false;
                 for shard in shards.iter_mut() {
-                    let pack = &mut shard.topk_host[..2];
+                    let pack = &mut shard.topk_host[..read_words];
                     shard.gpu.read_finish(pack)?;
-                    let val = f32::from_bits(pack[0]);
-                    let id = pack[1];
-                    if id != u32::MAX && (val > best_val || (val == best_val && id < best_id)) {
-                        best_val = val;
-                        best_id = id;
+                    if check_part && pack[4] != 0 {
+                        part_failed = true;
+                    }
+                    for j in 0..2 {
+                        let val = f32::from_bits(pack[j]);
+                        let id = pack[2 + j];
+                        if id == u32::MAX {
+                            continue;
+                        }
+                        if val > best1_val || (val == best1_val && id < best1_id) {
+                            best2_val = best1_val;
+                            best1_val = val;
+                            best1_id = id;
+                        } else if val > best2_val {
+                            best2_val = val;
+                        }
                     }
                 }
-                (best_id, None)
+                if part_failed {
+                    return Err("NemoChonk MTP two-GPU part link timed out".into());
+                }
+                let m = if best2_val.is_finite() { best1_val - best2_val } else { f32::INFINITY };
+                (best1_id, None, m)
             } else {
                 if self.scratch_logits.len() != hp.vocabulary {
                     self.scratch_logits.resize(hp.vocabulary, 0.0f32);
@@ -1293,8 +1579,12 @@ impl MtpDrafter {
                     let slice = &mut self.scratch_logits[shard.vocab_first..shard.vocab_first + shard.vocab_rows];
                     shard.gpu.read_finish(slice)?;
                 }
+                if check_part && shards[0].gpu.part_failed()? {
+                    return Err("NemoChonk MTP two-GPU part link timed out".into());
+                }
                 let draw_pair = inv_temp.zip(rng.as_mut());
-                sample_draft(&self.scratch_logits, draw_pair)
+                let (t, p) = sample_draft(&self.scratch_logits, draw_pair);
+                (t, p, f32::INFINITY)
             };
             tokens.push(tok);
             if let Some(p) = prob {
@@ -1302,6 +1592,17 @@ impl MtpDrafter {
                 self.last_draft_logits.push(self.scratch_logits.clone());
             }
             cur_tok = tok;
+
+            if adaptive && step + 1 < count {
+                let stop = if let Some(p) = prob {
+                    (step == 0 && p < 0.65) || (step >= 1 && p < 0.80)
+                } else {
+                    (step == 0 && margin < MARGIN_D2) || (step >= 1 && margin < MARGIN_D3)
+                };
+                if stop {
+                    break;
+                }
+            }
         }
 
         // Step 0 wrote the exact KV/indexer slot `base_pos` for `(anchor, pending_h)`.
@@ -1314,38 +1615,50 @@ impl MtpDrafter {
         &mut self,
         shards: &mut [Shard],
         linked: bool,
+        part_linked: bool,
         hp: &Hparams,
         context: usize,
         n_kv: usize,
         idx_groups: usize,
+        n: usize,
         half: bool,
     ) -> Result<()> {
-        self.step_layer_staged(shards, linked, hp, context, n_kv, idx_groups, 1, half)?;
-        let w = hp.width as u64;
+        self.step_layer_staged(shards, linked, part_linked, hp, context, n_kv, idx_groups, n, half)?;
+        let w = hp.width;
+        let check_part = shards.len() >= 2 && part_linked;
         for (shard, ms) in shards.iter_mut().zip(&self.shards) {
             let head = shard.output.as_ref().ok_or("NemoChonk MTP requires trunk output head")?;
-            linear_opt(
-                &mut shard.gpu,
-                head,
-                ms.h_out.base(),
-                w,
-                1,
-                shard.work.logits.base(),
-                head.rows,
-                &shard.work.scratch,
-                half,
-            )?;
-            // Fuse GPU top-1 argmax inside the draft graph so greedy drafting reads 8 bytes instead of 1 MiB.
+            let h_ptr = ms.h_out.at((n - 1) * w) as P;
+            if let Some(q4) = ms.q4_head.as_ref() {
+                shard.gpu.nemo_q4_soa_gemv1(q4, head.rows, head.cols, h_ptr, shard.work.logits.base())?;
+            } else {
+                linear_opt(
+                    &mut shard.gpu,
+                    head,
+                    h_ptr,
+                    w as u64,
+                    1,
+                    shard.work.logits.base(),
+                    head.rows,
+                    &shard.work.scratch,
+                    half,
+                )?;
+            }
+            // Fuse GPU top-2 (+ PartLink status word) inside the draft graph so greedy drafting reads 16-20 bytes
+            // and gets both exact argmax token and top1-top2 logit margin for confidence-gated drafting.
             shard.gpu.muse_topk_rows(
                 shard.work.logits.base(),
                 1,
                 shard.vocab_rows as u64,
-                1,
+                2,
                 shard.vocab_first as u32,
                 &shard.work.topk_scratch,
                 shard.work.topk_out.base(),
-                shard.work.topk_out.at(1),
+                shard.work.topk_out.at(2),
             )?;
+            if check_part {
+                shard.gpu.part_status(shard.work.topk_out.at(4))?;
+            }
         }
         Ok(())
     }

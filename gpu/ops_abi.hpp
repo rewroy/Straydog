@@ -225,6 +225,44 @@ int sd_op_linear_gemm(void* handle, const void* weights, int kind, uint64_t rows
                              scratch, scratch_bytes, half_precision);
 }
 
+int sd_repack_q8_soa(void* handle, const void* weights, uint64_t rows, uint64_t cols) {
+    try {
+        auto& value = device(handle);
+        if (!weights || !rows || !cols) return 0;
+        const size_t row_bytes = matrix_row_bytes(8, cols);
+        op_span(value, weights, checked_product({rows, row_bytes}), "a Q8_0 weight matrix");
+        return q8_maybe_repack_soa_min(value, static_cast<const uint8_t*>(weights), size_t(rows), size_t(cols), 16) ? 1 : 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+// Fused Q8_0 SoA linear + clamped ReLU^2 activation for decode/verify rows (returns 0 if handled, 1 if fallback needed).
+int sd_op_linear_relu2(void* handle, const void* weights, int kind, uint64_t rows, uint64_t cols,
+                       const float* input, uint64_t input_stride, uint64_t steps,
+                       float* output, uint64_t output_stride, float clamp) {
+    try {
+        auto& value = device(handle);
+        if (kind != 8 || !rows || !cols || !steps || steps > 16 || clamp <= 0.0f) return 1;
+        const size_t in_stride = input_stride ? size_t(input_stride) : size_t(cols);
+        const size_t out_stride = output_stride ? size_t(output_stride) : size_t(rows);
+        if (in_stride < size_t(cols) || out_stride < size_t(rows)) {
+            throw std::runtime_error("invalid Straydog linear_relu2 stride");
+        }
+        const size_t row_bytes = matrix_row_bytes(kind, cols);
+        op_span(value, weights, checked_product({rows, row_bytes}), "a linear_relu2 weight matrix");
+        op_span(value, input, checked_floats({steps, uint64_t(in_stride)}), "a linear_relu2 input");
+        op_span(value, output, checked_floats({steps, uint64_t(out_stride)}), "a linear_relu2 output");
+        FixedGemv list{};
+        list.count = 1;
+        list.input_stride = uint32_t(in_stride);
+        list.output_stride = uint32_t(out_stride);
+        list.items[0].matrix = Matrix{static_cast<const uint8_t*>(weights), row_bytes, size_t(rows), size_t(cols), 0, 0, 0, kind, 0};
+        if (q8_gemv_soa_try(value, list, input, size_t(steps), output, nullptr, clamp)) {
+            return 0;
+        }
+        return 1;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
 // ---- Graphs of ops (kept in Device::graphs under "op" and the caller's key) ----
 
 extern "C++" {

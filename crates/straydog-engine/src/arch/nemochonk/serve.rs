@@ -137,6 +137,25 @@ impl served::Engines for Engines {
         }
     }
 
+    fn verify_top(&mut self, tokens: &[u32], top_k: usize) -> Result<Option<Vec<Vec<(f32, u32)>>>, String> {
+        if self.engines.len() != 1 || top_k == 0 || top_k > 64 {
+            return Ok(None);
+        }
+        self.engines[0].forward_verify_top(tokens, top_k).map(Some)
+    }
+
+    fn verify_top_p(
+        &mut self,
+        tokens: &[u32],
+        top_k: usize,
+        temperature: f64,
+    ) -> Result<Option<(Vec<Vec<(f32, u32)>>, Vec<f64>)>, String> {
+        if self.engines.len() != 1 || top_k == 0 || top_k > 64 || !(temperature.is_finite() && temperature > 0.0) {
+            return Ok(None);
+        }
+        self.engines[0].forward_verify_top_z(tokens, top_k, temperature).map(Some)
+    }
+
     fn verify(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
         if self.engines.len() != 1 {
             return Err("layer-split NemoChonk cannot verify speculative drafts".into());
