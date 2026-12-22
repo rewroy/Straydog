@@ -154,8 +154,9 @@ For **NemoChonk-Nano-95B-A7B-Preview**, reasoning (`[THINK]`) and tool calls com
 reasoning and tool calls, `reasoning_effort` takes `low`, `high` (the default) or `max`, and
 `--ctx-size` goes up to 1,048,576 (K/V in host memory where VRAM cannot hold it). When a companion
 MTP drafter GGUF sits beside the model, it is loaded automatically into VRAM for speculative
-decoding (default 1 draft per pass via `STRAYDOG_NEMO_MTP_DRAFTS`, `--draft-max 0` to disable, with
-up to 4-row prompt-lookup verification).
+decoding (confidence-gated adaptive 1–3 drafts per pass by default via `STRAYDOG_NEMO_MTP_DRAFTS`
+and `STRAYDOG_NEMO_MTP_ADAPTIVE`, `--draft-max 0` to disable, with up to 4-row prompt-lookup
+verification).
 
 Retired models — **DeepSeek-V4.1-Flash-1017** (Unsloth `UD-IQ1_M` and `UD-IQ2_XXS`, ISTA-DASLab
 `IQ2_XXS` and `IQ2_XS`) and **Inkling-2-Mini** (Unsloth `UD-Q4_K_XL` 17.6 GB and `UD-Q8_K_XL`
@@ -198,7 +199,8 @@ that they are unchanged while served.
 - **DeepSeek-V4.1 DSpark**: 8.0 GB three-stage block drafter downloaded into `dspark/` by `setup`
   and `fetch` and picked up automatically (`DS41_DSPARK=0` disables it).
 - **NemoChonk MTP**: Companion single-layer MTP GGUF picked up automatically when placed beside the
-  model (`STRAYDOG_NEMO_MTP_DRAFTS` sets the draft count, default `1`; `--draft-max 0` disables it).
+  model (`STRAYDOG_NEMO_MTP_DRAFTS` sets the max draft count, default `3` with confidence-gated
+  adaptive 1–3 drafting; `STRAYDOG_NEMO_MTP_ADAPTIVE=0` disables gating; `--draft-max 0` disables it).
 - **Vision**: `fetch` / `setup` builds DeepSeek-V4.1's vision encoder from the official checkpoint
   tensors and downloads Qwen3.8's `mmproj-Qwen3.8-Flash-Next-BF16.gguf` and Qwen4's
   `mmproj-BF16.gguf` into the shared model directory (also selectable via `--mmproj`).
@@ -358,7 +360,7 @@ Full KL-divergence and accuracy measurements for each row are recorded in
 | NemoChonk K/V & Lightning Indexer cache | FP16 MQA K/V, BF16 Lightning Indexer keys | none |
 | Partially resident CPU expert pruning (`--expert-floor W`) | Off (`0`, every route computed) | Opt-in (`--expert-floor` / `STRAYDOG_EXPERT_FLOOR` drops CPU-routed experts below router weight `W`; `0` or unset restores exact routing) |
 | DeepSeek-V4.1-Flash-1214 expert pruning (`--expert-keep N`) | Off (`all` / `384`, exact routing) | Opt-in (`--expert-keep 320` keeps 320 experts a layer resident and lowers the other 64's router bias by 0.5, `STRAYDOG_EXPERT_KEEP_PENALTY=hard` excludes them; `--expert-keep all` or unset restores exact routing) |
-| Speculative drafters (Qwen MTP Q2_0, DFlash2 Q8_0 / Q4_K_M, DSpark expert cap, NemoChonk MTP) | Proposals only — affects acceptance rate, never target weights | Run without `-md` / `--draft-max 0` / `DS41_DSPARK=0` / `DS41_DSPARK_RESIDENT=all` |
+| Speculative drafters (Qwen MTP Q2_0, DFlash2 Q8_0 / Q4_K_M, DSpark expert cap, NemoChonk MTP + Q4_0 SoA shadow draft head) | Proposals only — affects acceptance rate, never target weights | Run without `-md` / `--draft-max 0` / `DS41_DSPARK=0` / `DS41_DSPARK_RESIDENT=all` |
 
 Numerical verification: full-residency Qwen3.8 GPU tests (`model_gpu`) pin greedy tokens, logits,
 and final hidden states bit-for-bit per placement; partially resident Qwen3.8 (`drafts_gpu`) and
