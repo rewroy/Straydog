@@ -773,7 +773,7 @@ pub fn place(
         batch,
         end: vec![EOS, EOT],
         turn_start: Some(START),
-        root_end: None,
+        root_end: muse_root_end(&files.header),
         card,
         placement,
         state_bytes,
@@ -783,6 +783,23 @@ pub fn place(
         ],
     };
     Ok(Session::new(placed))
+}
+
+/// Token sequence that opens the first user message in Muse-Glimmer's chat template
+/// (`<|start|>user<|message|>`), marking the end of the system/developer/tools prefix.
+fn muse_root_end(header: &straydog_gguf::ModelHeader) -> Vec<u32> {
+    let token_id = |text: &str| {
+        header
+            .metadata
+            .get("tokenizer.ggml.tokens")
+            .and_then(|tokens| tokens.array())
+            .and_then(|tokens| tokens.iter().position(|token| token.text() == Some(text)))
+            .map(|id| id as u32)
+    };
+    match (token_id("<|start|>"), token_id("user"), token_id("<|message|>")) {
+        (Some(start), Some(user), Some(message)) => vec![start, user, message],
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -822,5 +839,39 @@ mod tests {
         // 32 GiB keeps full single-tile GEMM budget unchanged.
         let s32 = scratch_bytes_for(&hp, 2, 4096, 32 << 30);
         assert!(s32 >= 176 << 20);
+    }
+
+    #[test]
+    fn muse_root_end_resolves_user_opening_sequence_from_vocab() {
+        use std::collections::BTreeMap;
+        use straydog_gguf::{Metadata, ModelHeader};
+
+        let mut metadata = BTreeMap::new();
+        metadata.insert(
+            "tokenizer.ggml.tokens".into(),
+            Metadata::Array(vec![
+                Metadata::Text("<|bos|>".into()),
+                Metadata::Text("user".into()),
+                Metadata::Text("<|start|>".into()),
+                Metadata::Text("<|message|>".into()),
+            ]),
+        );
+        let header = ModelHeader {
+            architecture: "muse-glimmer".into(),
+            declared_context: None,
+            alignment: 32,
+            data_offset: 0,
+            file_bytes: 0,
+            shard_index: 0,
+            shard_count: 1,
+            tensors: Vec::new(),
+            integer_arrays: BTreeMap::new(),
+            metadata,
+        };
+        assert_eq!(muse_root_end(&header), vec![2, 1, 3]);
+
+        // Missing token cleanly disables root checkpointing instead of guessing IDs.
+        let empty = ModelHeader { metadata: BTreeMap::new(), ..header };
+        assert!(muse_root_end(&empty).is_empty());
     }
 }

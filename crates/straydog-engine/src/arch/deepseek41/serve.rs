@@ -1285,7 +1285,7 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
     let special = |text: &str| files.header.metadata.get("tokenizer.ggml.tokens").and_then(|tokens| tokens.array())
         .and_then(|tokens| tokens.iter().position(|token| token.text() == Some(text)))
         .map(|id| id as u32);
-    let (turn_start, root_end) = (special("<｜Assistant｜>"), special("<｜User｜>"));
+    let (turn_start, root_end) = (special("<｜Assistant｜>"), special("<｜User｜>").into_iter().collect());
     let drafts = std::env::var_os("DS41_DRAFTS").is_none_or(|value| value != "0");
     let verify_rows = if drafts { engines.iter().map(Engine::verify_rows).min().unwrap_or(1) } else { 1 };
     Ok(Session::new(Placed {

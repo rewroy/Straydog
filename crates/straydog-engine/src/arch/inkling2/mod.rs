@@ -1408,7 +1408,7 @@ pub fn place_with_vision_reserve(
         batch,
         end: vec![END_SAMPLING],
         turn_start: Some(END_MESSAGE),
-        root_end: Some(MESSAGE_USER),
+        root_end: vec![MESSAGE_USER],
         card: served::card(&header)?,
         placement,
         state_bytes,

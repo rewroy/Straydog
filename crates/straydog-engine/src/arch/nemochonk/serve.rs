@@ -720,7 +720,7 @@ pub fn place(
         batch,
         end: vec![EOS],
         turn_start: Some(INST_OPEN),
-        root_end: None,
+        root_end: vec![INST_OPEN],
         card,
         placement,
         state_bytes,
