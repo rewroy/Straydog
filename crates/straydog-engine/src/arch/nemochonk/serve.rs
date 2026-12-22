@@ -12,6 +12,8 @@ use super::engine::{
 };
 use super::mtp::{estimate_mtp_vram_bytes, find_mtp_gguf};
 use super::{FfnKind, Hparams, EOS, INST_OPEN};
+use crate::arch::checkpoints::{checkpoint_gib_env, checkpoint_slots, CheckpointSlots};
+pub use crate::arch::checkpoints::{CHECKPOINTS, CHECKPOINT_BYTES};
 use crate::arch::served::{self, Draw, Placed, Proposal, Session, Settings, RESERVE};
 use crate::bundle;
 use crate::experts::{Contents, Counts, Reader};
@@ -22,30 +24,13 @@ use crate::pinned::Pinned;
 /// Served NemoChonk session.
 pub type Model = Session<Engines>;
 
-/// Default checkpoint slots kept in host memory.
-pub const CHECKPOINTS: usize = 4;
-/// Default host-memory budget across kept checkpoints (2 GiB; grows if context needs more).
-pub const CHECKPOINT_BYTES: u64 = 2 << 30;
-
-fn checkpoint_slots() -> usize {
-    std::env::var("STRAYDOG_CHECKPOINTS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|s| (2..=32).contains(s))
-        .unwrap_or(CHECKPOINTS)
-}
-
 fn mtp_snapshot_bytes_at(hp: &Hparams, tokens: usize) -> u64 {
     tokens as u64 * (2 * hp.head_dim + hp.index_dim) as u64 * 2 + (hp.width as u64 * 4)
 }
 
 fn checkpoint_budget(hp: &Hparams, context: usize, has_mtp: bool, host_memory_bytes: u64) -> u64 {
-    if let Some(gib) = std::env::var("STRAYDOG_CHECKPOINT_GIB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|g| (1..=64).contains(g))
-    {
-        return gib << 30;
+    if let Some(bytes) = checkpoint_gib_env() {
+        return bytes;
     }
     let full = snapshot_bytes_at(hp, 0..hp.layers.len(), context)
         + if has_mtp { mtp_snapshot_bytes_at(hp, context) } else { 0 };
@@ -57,20 +42,8 @@ fn checkpoint_budget(hp: &Hparams, context: usize, has_mtp: bool, host_memory_by
     CHECKPOINT_BYTES.max(full).min(cap)
 }
 
-fn evictions(held: &[(usize, u64)], required: u64, cap: u64) -> Option<Vec<usize>> {
-    if required > cap {
-        return None;
-    }
-    let mut total = required + held.iter().map(|(_, b)| *b).sum::<u64>();
-    let mut out = Vec::new();
-    for &(slot, bytes) in held {
-        if total <= cap {
-            break;
-        }
-        total -= bytes;
-        out.push(slot);
-    }
-    Some(out)
+fn snapshots_bytes(snaps: &Vec<Snapshot>) -> u64 {
+    snaps.iter().map(Snapshot::bytes).sum()
 }
 
 /// One (TP or single-GPU) or several (layer-split PP) NemoChonk engines.
@@ -78,10 +51,7 @@ pub struct Engines {
     engines: Vec<Engine<'static, Pinned>>,
     hp: Hparams,
     devices_per_expert: usize,
-    saved: Vec<Option<Vec<Snapshot>>>,
-    order: Vec<usize>,
-    kept: Option<usize>,
-    budget: u64,
+    checkpoints: CheckpointSlots<Vec<Snapshot>>,
 }
 
 impl served::Engines for Engines {
@@ -254,7 +224,7 @@ impl served::Engines for Engines {
     }
 
     fn checkpoints(&self) -> usize {
-        self.saved.len()
+        self.checkpoints.len()
     }
 
     fn whole_checkpoints(&self) -> bool {
@@ -262,11 +232,11 @@ impl served::Engines for Engines {
     }
 
     fn keep_checkpoint(&mut self, slot: Option<usize>) {
-        self.kept = slot;
+        self.checkpoints.set_kept(slot);
     }
 
     fn holds(&self, slot: usize) -> bool {
-        self.saved.get(slot).is_some_and(Option::is_some)
+        self.checkpoints.holds(slot)
     }
 
     fn state_bytes(&self, tokens: usize) -> u64 {
@@ -280,39 +250,24 @@ impl served::Engines for Engines {
     }
 
     fn checkpoint_bytes(&self, slot: usize) -> u64 {
-        self.saved
-            .get(slot)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(Snapshot::bytes)
-            .sum()
+        self.checkpoints.bytes_at(slot, snapshots_bytes)
     }
 
     fn checkpoint(&mut self, slot: usize, save: bool) -> Result<(), String> {
-        if slot >= self.saved.len() {
+        if slot >= self.checkpoints.len() {
             return Err("no such Straydog checkpoint".into());
         }
         if !save {
-            let snaps = self.saved[slot].as_ref().ok_or("the Straydog checkpoint was given up")?;
+            let snaps = self.checkpoints.get(slot).ok_or("the Straydog checkpoint was given up")?;
             for (engine, snap) in self.engines.iter_mut().zip(snaps) {
                 engine.restore(snap)?;
             }
             return Ok(());
         }
-        let prev_slot = self.saved[slot].take();
-        self.order.retain(|&h| h != slot);
+        let prev_slot = self.checkpoints.take(slot);
         let pos = self.engines[0].position();
         let required = self.state_bytes(pos);
-        let kept = self.kept.filter(|&k| k != slot);
-        let held: Vec<(usize, u64)> = self
-            .order
-            .iter()
-            .filter(|&&h| h != slot && Some(h) != kept)
-            .chain(kept.iter().filter(|k| self.order.contains(k)))
-            .map(|&h| (h, self.checkpoint_bytes(h)))
-            .collect();
-        let Some(given_up) = evictions(&held, required, self.budget) else {
+        let Some(given_up) = self.checkpoints.plan_evictions(slot, required, snapshots_bytes) else {
             return Ok(());
         };
         let mut snaps = Vec::with_capacity(self.engines.len());
@@ -320,9 +275,8 @@ impl served::Engines for Engines {
             let lin = engine.lineage();
             let hist = engine.history();
             let base = self
-                .saved
+                .checkpoints
                 .iter()
-                .flatten()
                 .chain(prev_slot.iter())
                 .filter_map(|v| v.get(ei))
                 .filter(|s| s.lineage() == lin && s.position() <= pos && hist.starts_with(s.history()))
@@ -330,17 +284,13 @@ impl served::Engines for Engines {
             snaps.push(engine.snapshot_with_base(base)?);
         }
         drop(prev_slot);
-        for old in given_up {
-            self.saved[old] = None;
-            self.order.retain(|&h| h != old);
-        }
-        self.saved[slot] = Some(snaps);
-        self.order.push(slot);
+        self.checkpoints.evict(&given_up);
+        self.checkpoints.insert(slot, snaps);
         Ok(())
     }
 
     fn export_checkpoint(&mut self, slot: usize) -> Result<Vec<u8>, String> {
-        let snaps = self.saved.get(slot).and_then(Option::as_ref).ok_or("the Straydog checkpoint was given up")?;
+        let snaps = self.checkpoints.get(slot).ok_or("the Straydog checkpoint was given up")?;
         let mut out = (snaps.len() as u64).to_le_bytes().to_vec();
         for snap in snaps {
             let bytes = snap.to_bytes()?;
@@ -351,7 +301,7 @@ impl served::Engines for Engines {
     }
 
     fn import_checkpoint(&mut self, slot: usize, bytes: &[u8], tokens: &[u32]) -> Result<usize, String> {
-        if slot >= self.saved.len() {
+        if slot >= self.checkpoints.len() {
             return Err("no such Straydog checkpoint".into());
         }
         let cut = || "a kept conversation cut short".to_string();
@@ -375,25 +325,12 @@ impl served::Engines for Engines {
         if snaps.iter().any(|s| s.position() != pos || s.history() != tokens) {
             return Err("a kept conversation whose state does not match its tokens".into());
         }
-        let required: u64 = snaps.iter().map(Snapshot::bytes).sum();
-        let kept = self.kept.filter(|&k| k != slot);
-        let held: Vec<(usize, u64)> = self
-            .order
-            .iter()
-            .filter(|&&h| h != slot && Some(h) != kept)
-            .chain(kept.iter().filter(|k| self.order.contains(k)))
-            .map(|&h| (h, self.checkpoint_bytes(h)))
-            .collect();
-        let given_up = evictions(&held, required, self.budget)
+        let required = snapshots_bytes(&snaps);
+        let given_up = self.checkpoints.plan_evictions(slot, required, snapshots_bytes)
             .ok_or("a kept conversation larger than the checkpoints' budget")?;
-        self.saved[slot] = None;
-        self.order.retain(|&h| h != slot);
-        for old in given_up {
-            self.saved[old] = None;
-            self.order.retain(|&h| h != old);
-        }
-        self.saved[slot] = Some(snaps);
-        self.order.push(slot);
+        self.checkpoints.take(slot);
+        self.checkpoints.evict(&given_up);
+        self.checkpoints.insert(slot, snaps);
         Ok(pos)
     }
 }
@@ -879,10 +816,7 @@ pub fn place(
             engines,
             hp: hp.clone(),
             devices_per_expert,
-            saved: (0..slots).map(|_| None).collect(),
-            order: Vec::new(),
-            kept: None,
-            budget: ckpt_budget,
+            checkpoints: CheckpointSlots::new(slots, ckpt_budget),
         },
         files,
         vocabulary: hp.vocabulary,

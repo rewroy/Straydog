@@ -1,6 +1,7 @@
 //! Model architectures (docs/DESIGN.md §10): each reads its hyperparameters and layer plan
 //! from the GGUF metadata, so nothing about a model's shape is a constant of the engine.
 
+pub mod checkpoints;
 pub mod deepseek41;
 pub mod inkling2;
 pub mod muse_glimmer;

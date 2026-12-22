@@ -13,6 +13,8 @@ use super::engine::{
     DEFAULT_SCRATCH_BYTES, KV_Q8_HEAD_BYTES, MAX_VERIFY_ROWS,
 };
 use super::{Hparams, EOS, EOT, START};
+use crate::arch::checkpoints::{checkpoint_gib_env, checkpoint_slots, CheckpointSlots};
+pub use crate::arch::checkpoints::{CHECKPOINTS, CHECKPOINT_BYTES};
 use crate::arch::served::{self, DraftTree, Draw, Placed, Proposal, Session, Settings, RESERVE};
 use crate::bundle;
 use crate::experts::{Contents, Counts};
@@ -23,17 +25,6 @@ use crate::pinned::Pinned;
 /// Served Muse-Glimmer session.
 pub type Model = Session<Engines>;
 
-pub const CHECKPOINTS: usize = 4;
-pub const CHECKPOINT_BYTES: u64 = 2 << 30;
-
-fn checkpoint_slots() -> usize {
-    std::env::var("STRAYDOG_CHECKPOINTS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|s| (2..=32).contains(s))
-        .unwrap_or(CHECKPOINTS)
-}
-
 fn snapshot_bytes_at(hp: &Hparams, _batch: usize, pos: usize, kv_q8: bool) -> u64 {
     let swa_active = pos.min(hp.sliding_window) as u64;
     let swa = hp.swa_layers() as u64 * 2 * swa_active * hp.kv_heads as u64 * hp.head_dim as u64 * 2;
@@ -43,12 +34,8 @@ fn snapshot_bytes_at(hp: &Hparams, _batch: usize, pos: usize, kv_q8: bool) -> u6
 }
 
 fn checkpoint_budget(hp: &Hparams, batch: usize, context: usize, host_memory_bytes: u64, kv_q8: bool) -> u64 {
-    if let Some(gib) = std::env::var("STRAYDOG_CHECKPOINT_GIB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|g| (1..=64).contains(g))
-    {
-        return gib << 30;
+    if let Some(bytes) = checkpoint_gib_env() {
+        return bytes;
     }
     let full = snapshot_bytes_at(hp, batch, context, kv_q8);
     let cap = if host_memory_bytes > 0 {
@@ -59,33 +46,45 @@ fn checkpoint_budget(hp: &Hparams, batch: usize, context: usize, host_memory_byt
     CHECKPOINT_BYTES.max(full).min(cap)
 }
 
-fn evictions(held: &[(usize, u64)], required: u64, cap: u64) -> Option<Vec<usize>> {
-    if required > cap {
-        return None;
-    }
-    let mut total = required + held.iter().map(|(_, b)| *b).sum::<u64>();
-    let mut out = Vec::new();
-    for &(slot, bytes) in held {
-        if total <= cap {
-            break;
-        }
-        total -= bytes;
-        out.push(slot);
-    }
-    Some(out)
-}
-
 pub struct Engines {
     engine: Engine<'static, Pinned>,
     vision: Option<muse_vision::Encoder>,
     hp: Hparams,
     batch: usize,
     kv_q8: bool,
-    saved: Vec<Option<Snapshot>>,
-    order: Vec<usize>,
-    kept: Option<usize>,
+    checkpoints: CheckpointSlots<Snapshot>,
     captured_pos: Option<usize>,
-    budget: u64,
+}
+
+impl Engines {
+    /// Save a checkpoint at `pos` into `slot`, reusing pages from existing snapshots (including
+    /// the previous occupant of `slot` and any slots scheduled for eviction) before evicting.
+    fn save_at(&mut self, slot: usize, pos: usize) -> Result<(), String> {
+        if slot >= self.checkpoints.len() {
+            return Err("no such Straydog checkpoint".into());
+        }
+        // Take the existing slot snapshot (instead of dropping immediately) so an in-place
+        // conversation extension can incrementally reuse its Arc pages & SWA window rows.
+        let prev_slot = self.checkpoints.take(slot);
+        let required = snapshot_bytes_at(&self.hp, self.batch, pos, self.kv_q8);
+        let Some(given_up) = self.checkpoints.plan_evictions(slot, required, Snapshot::bytes) else {
+            return Ok(());
+        };
+        let lineage = self.engine.lineage();
+        let target = self.engine.history().get(..pos);
+        let base_snap = target.and_then(|hist| {
+            self.checkpoints
+                .iter()
+                .chain(prev_slot.iter())
+                .filter(|s| s.lineage() == lineage && s.position() <= pos && hist.starts_with(s.history()))
+                .max_by_key(|s| s.position())
+        });
+        let snap = self.engine.snapshot_at_with_base(pos, base_snap)?;
+        drop(prev_slot);
+        self.checkpoints.evict(&given_up);
+        self.checkpoints.insert(slot, snap);
+        Ok(())
+    }
 }
 
 impl served::Engines for Engines {
@@ -276,7 +275,7 @@ impl served::Engines for Engines {
     }
 
     fn checkpoints(&self) -> usize {
-        self.saved.len()
+        self.checkpoints.len()
     }
 
     fn whole_checkpoints(&self) -> bool {
@@ -284,11 +283,11 @@ impl served::Engines for Engines {
     }
 
     fn keep_checkpoint(&mut self, slot: Option<usize>) {
-        self.kept = slot;
+        self.checkpoints.set_kept(slot);
     }
 
     fn holds(&self, slot: usize) -> bool {
-        self.saved.get(slot).is_some_and(Option::is_some)
+        self.checkpoints.holds(slot)
     }
 
     fn state_bytes(&self, tokens: usize) -> u64 {
@@ -296,10 +295,7 @@ impl served::Engines for Engines {
     }
 
     fn checkpoint_bytes(&self, slot: usize) -> u64 {
-        self.saved
-            .get(slot)
-            .and_then(Option::as_ref)
-            .map_or(0, Snapshot::bytes)
+        self.checkpoints.bytes_at(slot, Snapshot::bytes)
     }
 
     fn capture_at(&mut self, position: Option<usize>) -> bool {
@@ -311,97 +307,28 @@ impl served::Engines for Engines {
 
     fn checkpoint_captured(&mut self, slot: usize) -> Result<(), String> {
         let pos = self.captured_pos.take().ok_or("no captured Muse-Glimmer checkpoint position")?;
-        if slot >= self.saved.len() {
-            return Err("no such Straydog checkpoint".into());
-        }
-        // Take the existing slot snapshot (instead of dropping immediately) so an in-place
-        // conversation extension can incrementally reuse its Arc pages & SWA window rows.
-        let prev_slot = self.saved[slot].take();
-        self.order.retain(|&h| h != slot);
-        let required = snapshot_bytes_at(&self.hp, self.batch, pos, self.kv_q8);
-        let kept = self.kept.filter(|&k| k != slot);
-        let held: Vec<(usize, u64)> = self
-            .order
-            .iter()
-            .filter(|&&h| h != slot && Some(h) != kept)
-            .chain(kept.iter().filter(|k| self.order.contains(k)))
-            .map(|&h| (h, self.checkpoint_bytes(h)))
-            .collect();
-        let Some(given_up) = evictions(&held, required, self.budget) else {
-            return Ok(());
-        };
-        let lineage = self.engine.lineage();
-        let target = self.engine.history().get(..pos);
-        let base_snap = target.and_then(|hist| {
-            self.saved
-                .iter()
-                .flatten()
-                .chain(prev_slot.iter())
-                .filter(|s| s.lineage() == lineage && s.position() <= pos && hist.starts_with(s.history()))
-                .max_by_key(|s| s.position())
-        });
-        let snap = self.engine.snapshot_at_with_base(pos, base_snap)?;
-        drop(prev_slot);
-        for old in given_up {
-            self.saved[old] = None;
-            self.order.retain(|&h| h != old);
-        }
-        self.saved[slot] = Some(snap);
-        self.order.push(slot);
-        Ok(())
+        self.save_at(slot, pos)
     }
 
     fn checkpoint(&mut self, slot: usize, save: bool) -> Result<(), String> {
-        if slot >= self.saved.len() {
-            return Err("no such Straydog checkpoint".into());
-        }
         if !save {
-            let snap = self.saved[slot].as_ref().ok_or("the Straydog checkpoint was given up")?;
+            if slot >= self.checkpoints.len() {
+                return Err("no such Straydog checkpoint".into());
+            }
+            let snap = self.checkpoints.get(slot).ok_or("the Straydog checkpoint was given up")?;
             return self.engine.restore(snap);
         }
         let pos = self.engine.position();
-        let prev_slot = self.saved[slot].take();
-        self.order.retain(|&h| h != slot);
-        let required = snapshot_bytes_at(&self.hp, self.batch, pos, self.kv_q8);
-        let kept = self.kept.filter(|&k| k != slot);
-        let held: Vec<(usize, u64)> = self
-            .order
-            .iter()
-            .filter(|&&h| h != slot && Some(h) != kept)
-            .chain(kept.iter().filter(|k| self.order.contains(k)))
-            .map(|&h| (h, self.checkpoint_bytes(h)))
-            .collect();
-        let Some(given_up) = evictions(&held, required, self.budget) else {
-            return Ok(());
-        };
-        let lineage = self.engine.lineage();
-        let target = self.engine.history().get(..pos);
-        let base_snap = target.and_then(|hist| {
-            self.saved
-                .iter()
-                .flatten()
-                .chain(prev_slot.iter())
-                .filter(|s| s.lineage() == lineage && s.position() <= pos && hist.starts_with(s.history()))
-                .max_by_key(|s| s.position())
-        });
-        let snap = self.engine.snapshot_at_with_base(pos, base_snap)?;
-        drop(prev_slot);
-        for old in given_up {
-            self.saved[old] = None;
-            self.order.retain(|&h| h != old);
-        }
-        self.saved[slot] = Some(snap);
-        self.order.push(slot);
-        Ok(())
+        self.save_at(slot, pos)
     }
 
     fn export_checkpoint(&mut self, slot: usize) -> Result<Vec<u8>, String> {
-        let snap = self.saved.get(slot).and_then(Option::as_ref).ok_or("the Straydog checkpoint was given up")?;
+        let snap = self.checkpoints.get(slot).ok_or("the Straydog checkpoint was given up")?;
         snap.to_bytes()
     }
 
     fn import_checkpoint(&mut self, slot: usize, bytes: &[u8], tokens: &[u32]) -> Result<usize, String> {
-        if slot >= self.saved.len() {
+        if slot >= self.checkpoints.len() {
             return Err("no such Straydog checkpoint".into());
         }
         let snap = Snapshot::from_bytes(bytes)?;
@@ -410,24 +337,11 @@ impl served::Engines for Engines {
             return Err("a kept conversation whose state does not match its tokens".into());
         }
         let required = snap.bytes();
-        let kept = self.kept.filter(|&k| k != slot);
-        let held: Vec<(usize, u64)> = self
-            .order
-            .iter()
-            .filter(|&&h| h != slot && Some(h) != kept)
-            .chain(kept.iter().filter(|k| self.order.contains(k)))
-            .map(|&h| (h, self.checkpoint_bytes(h)))
-            .collect();
-        let given_up = evictions(&held, required, self.budget)
+        let given_up = self.checkpoints.plan_evictions(slot, required, Snapshot::bytes)
             .ok_or("a kept conversation larger than the checkpoints' budget")?;
-        self.saved[slot] = None;
-        self.order.retain(|&h| h != slot);
-        for old in given_up {
-            self.saved[old] = None;
-            self.order.retain(|&h| h != old);
-        }
-        self.saved[slot] = Some(snap);
-        self.order.push(slot);
+        self.checkpoints.take(slot);
+        self.checkpoints.evict(&given_up);
+        self.checkpoints.insert(slot, snap);
         Ok(pos)
     }
 }
@@ -759,11 +673,8 @@ pub fn place(
             hp: hp.clone(),
             batch,
             kv_q8,
-            saved: (0..slots).map(|_| None).collect(),
-            order: Vec::new(),
-            kept: None,
+            checkpoints: CheckpointSlots::new(slots, ckpt_budget),
             captured_pos: None,
-            budget: ckpt_budget,
         },
         files,
         vocabulary: hp.vocabulary,
