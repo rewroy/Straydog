@@ -88,7 +88,8 @@ pub fn local(id: Id) -> Option<Local> {
 }
 
 /// Register the GGUF files of `root` that no release pins as a bundle of their own ([`LOCAL`]), and name it: the model the header
-/// declares (Qwen3.8 or Qwen4, by [`crate::shape::Shape::of`], or DeepSeek-V4.1), provider `local`, and the directory's name as its
+/// declares (any of the five supported architectures: `qwen4exp` for Qwen3.8/Qwen4 via [`crate::shape::Shape::of`], `deepseek41`,
+/// `inkling2_loop`, `nemochonk`, or `muse-glimmer`), provider `local`, and the directory's name as its
 /// quantization. The files of the model's architecture are its shards (one file, or the parts of a split one, in their order); a
 /// DeepSeek-V4.1 bundle's Engram files there are its sidecars; other GGUFs there (a projector, a drafter) are not its files. A Qwen
 /// model's resources the engine reads beside it (tokenizer.json, chat_template.jinja, config.json) must be there too, read as they are.

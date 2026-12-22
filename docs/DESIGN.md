@@ -2,19 +2,20 @@
 
 Straydog is a local inference engine and a server with an OpenAI-compatible API, shipped as one
 executable per GPU backend (HIP on Linux, CUDA on Windows and on Linux). It serves pinned GGUF
-bundles of four models, and other GGUFs of their architectures as they are (§2):
+bundles of six models across five architectures, and other GGUFs of their architectures as they are (§2):
 
 - **DeepSeek-V4.1-Flash** (748B total, 16B active), the main one;
 - **Qwen3.8-Flash-Next**, with its MTP or DFlash2 drafter, also the model for a small GPU (5-6 GB
   of VRAM) and 32 GB of RAM;
 - **Qwen4-35B-A3B**, the same architecture at smaller sizes, its MTP layer in its own GGUF (§8.2);
-- **Inkling-2-Mini**, whole in VRAM on one GPU or as tensor-parallel halves on two (§13);
-- **Muse-Glimmer-1.5-30B**, dense 52-layer multimodal model with a DFlash2 block-diffusion drafter (§14).
+- **Inkling-2-Mini** (retired in `setup`), whole in VRAM on one GPU, tensor-parallel halves on two, or partial residency with CPU experts (§13);
+- **Muse-Glimmer-1.5-30B**, dense 52-layer multimodal model with a DFlash2 block-diffusion drafter (§14);
+- **NemoChonk-Nano-95B-A7B-Preview**, hybrid Gated DeltaProduct + sparse MQA + latent MoE model with optional companion MTP drafter (§7a).
 
 This document describes what the code does now. It does not keep the project's history; git
 does. The roundings are listed in the README's Numerics, which this document does not repeat.
 
-Updated: 2026-12-10. The four models run on Linux with ROCm (two R9700). Qwen3.8, Qwen4-35B-A3B,
+Updated: 2026-12-23. These models run on Linux with ROCm (two R9700). Qwen3.8, Qwen4-35B-A3B,
 Inkling-2-Mini and `straydog setup` have run on Windows with CUDA (RTX 4060, RTX 5070 Ti). Linux
 with CUDA has run under WSL2, isolated by bubblewrap, and not yet on native Linux.
 
@@ -37,11 +38,15 @@ with CUDA has run under WSL2, isolated by bubblewrap, and not yet on native Linu
   Client integrations, client-shaped benchmarks and a client's secrets belong to the client.
 - **Exactness.**
   - Weights are decoded exactly as ggml defines each GGUF type, and products accumulate in F32.
-  - Every routed expert a token selects is computed.
+  - Every routed expert a token selects is computed by default (opt-in `--expert-floor` and
+    `--expert-keep` are listed in the README's Numerics).
   - Every rounding that buys speed is named in the README's Numerics, with its switch where it
     has one.
-  - A speculative verification pass is bitwise identical to token-by-token decode in the same
-    placement, so drafts never change an answer.
+  - Speculative verification is tested bit-for-bit identical to token-by-token decode on fully
+    resident Qwen3.8 (`tests/model_gpu.rs`). On partially resident Qwen3.8 (`tests/drafts_gpu.rs`)
+    and DeepSeek-V4.1 (`tests/deepseek41_dspark_served.rs`), tests require parity over the first
+    24 tokens because multi-row verification accumulates in a different order than single-row
+    decode and can diverge on near-ties.
   - An unsupported tensor type is an error, never a silent conversion.
 - **Isolation.**
   - The engine runs in a worker process without network access: bubblewrap on Linux, an
@@ -60,11 +65,11 @@ with CUDA has run under WSL2, isolated by bubblewrap, and not yet on native Linu
     whenever they are opened.
   - The drive is read-only to the engine: no swap, weight or K/V files.
     - The worker never writes.
-    - On Windows the runtime writes two things derived from conversations: the state of the system
-      block (its tools included), sealed for the user (DPAPI and AES-256-GCM), at most once per
-      run and two per bundle (section 6.4); and, only when the person turns on
-      `keep_conversation`, the state of the conversation held last, sealed the same way, once, at a
-      stop on purpose, one file a bundle (section 6.5).
+    - On Windows and Linux the runtime writes two things derived from conversations: the state of
+      the system block (its tools included), sealed for the user (DPAPI on Windows, the kernel
+      keyring on Linux, and AES-256-GCM), at most once per run and two per bundle (section 6.4);
+      and, only when the person turns on `keep_conversation`, the state of the conversation held
+      last, sealed the same way, once, at a stop on purpose, up to four files a bundle (section 6.5).
   - Straydog's own secret, its API key, never reaches the worker.
 - **Measurement.**
   - A performance change is judged by alternating A/B runs (base, new, new, base) on the same
@@ -77,7 +82,7 @@ with CUDA has run under WSL2, isolated by bubblewrap, and not yet on native Linu
 
 ```
 straydog ──HTTP──▶ clients
-   │  runtime: one worker, a bounded queue (4), cancellation
+   │  runtime: one worker, a bounded queue (64), cancellation
    │  stdio, JSON lines (one frame per event; ~8 µs per token)
    ▼
 straydog worker   (same executable, isolated; never opens a socket)
@@ -131,7 +136,8 @@ The engine is built in layers:
    - hyper-connections (n streams, Sinkhorn);
    - embedding tables: token embeddings, and per-layer n-gram tables gathered by row;
    - output heads.
-4. **Architectures** (`arch/deepseek41`, `arch/inkling2`, and the `qwen4exp` engine of Qwen3.8 and Qwen4). An architecture
+4. **Architectures** (`arch/deepseek41`, `arch/inkling2`, `arch/nemochonk`, `arch/muse_glimmer`, and
+   the `qwen4exp` engine of Qwen3.8 and Qwen4). An architecture
    reads its hyperparameters and tensor names, gives every tensor a role (dense per layer,
    routed experts, a gathered table, the head, a drafter) and composes its layers from the ops.
    `arch/served.rs` holds what every served model shares: continuing the held sequence,
@@ -366,14 +372,17 @@ There is no `-ngl`. Placement measures what fits, in this order:
 3. **Partial residency.** Dense weights and sequence state in VRAM; routed experts in an expert
    store of VRAM slots over a page-locked host tier over the files.
 
-Inkling-2-Mini takes the first step only: the whole model in VRAM, its context what the budgets leave (§13).
+Inkling-2-Mini runs whole in VRAM where it fits, its context what the budgets leave, or switches to
+partial residency on one GPU with remaining routed experts computed on the CPU (§13).
 
-Each GPU's budget is its free memory less max(512 MiB, 3%) (`--vram auto`), or what `--vram`
-gives. Two GPUs of similar budgets split every layer between them (§7.1, §8); GPUs whose
+Each GPU's budget is its free memory less a safety margin (`--vram auto`), or what `--vram` gives:
+on Linux the margin is max(512 MiB, 3%); on Windows it is roughly one eighth of total VRAM plus
+256 MiB clamped to 512 MiB–2 GiB, with a 3% floor (`worker.rs::margin_on`). Two GPUs of similar
+budgets split every layer between them (§7.1, §8); GPUs whose
 budgets differ by more than a tenth split by layers, each taking layers in proportion to its
 budget.
 
-The expert store (`experts.rs`) has three tiers:
+The expert store (`experts/mod.rs`) has three tiers:
 
 - **VRAM slots per device.** Slots are grouped by size class (a model's layers may use several
   expert types). The VRAM left after everything else is counted in units of the largest
@@ -526,9 +535,11 @@ target, and each row's logits equal what token-by-token decode would compute, bi
       other paths build (point proposals, cuts, penalties) are in double precision, by an exp
       that matches libm's to a rounding and vectorizes (256- or 512-bit registers where the CPU
       has them).
-- **Greedy decoding:** the text with drafts is the text without.
+- **Greedy decoding:** full-residency Qwen3.8 is tested bit-for-bit identical with and without
+  drafts (`tests/model_gpu.rs`); partially resident Qwen3.8 and DeepSeek-V4.1 tests verify
+  first-24-token parity because multi-row verification can differ in accumulation order on close ties.
 
-Four drafters:
+Drafters:
 
 - **Qwen3.8's DFlash2 drafter** (`-md`, `--draft-max`, default 7, up to 7 in full residency and up to 3 in partial residency where `width.rs` chooses the width). Built by `straydog fetch-dflash` from the official `incoai/Qwen3.8-Flash-Next-DFlash2` checkpoint (`Q8_0` for its five dense Qwen3 layers, `F32` for RMSNorm and dynamic-conv base kernels, `BF16` for the two rank-256 selector codebooks kept in host RAM so they consume 0 MB of VRAM). Target-layer taps capture the 4-stream hidden average after target layers `[5, 15, 25, 35, 45]` with zero kernel launch when disabled; committed target features enter a 2048-position FP16 sliding KV ring (`sliding_window = 2048`), while one block-diffusion pass (`[anchor, MASK * gamma]`) denoises all `gamma` drafts in parallel, projects the trailing `gamma` normalized 2560-dim rows directly through the shared target `lm_head` (top-16, skipping the target HyperConnection), and runs the bilinear `CandidateSelector` on the host (~0.024 ms/pass once kept in host RAM) to feed greedy or lossless top-K rejection sampling (`sampling::accept_top_drawn`).
 - **Qwen3.8's MTP drafter** (`-md`, `--draft-max`, default 3). It drafts while the product of
@@ -554,8 +565,16 @@ Four drafters:
   choice and at each change, and the request line the drafts in force.
 - **DeepSeek-V4.1's DSpark** (§7.4). It needs no option: it is used when its file sits beside the
   bundle.
-- **An n-gram lookup of the sequence's own text** (`drafts.rs`), for DeepSeek-V4.1 and the Qwen models (Inkling-2-Mini's engines
-  verify no drafts yet). A match of eight
+- **Muse-Glimmer's DFlash2** (§14). A 5-layer block-diffusion drafter (`dflash-*.gguf` beside the
+  bundle) sharing the target GPUs and `lm_head`, tapping 5 target layers into a 2,048-token FP16
+  K/V ring (11 drafts by default via `--draft-max`, up to 15, tree verification supported).
+- **Inkling-2-Mini's DSpark** (§13). Three layers over target taps on GPU 0 when fully resident,
+  verified in passes of up to 8 rows (`inkling2/dspark.rs`).
+- **NemoChonk's MTP** (§7a). Companion single-layer MTP GGUF auto-discovered beside the model,
+  running VRAM-resident with captured draft graphs (`STRAYDOG_NEMO_MTP_DRAFTS`, default 1;
+  `--draft-max 0` disables it).
+- **An n-gram lookup of the sequence's own text** (`drafts.rs`), for DeepSeek-V4.1, the Qwen
+  models, and NemoChonk (up to 4 verify rows). A match of eight
   tokens or more (an edit repeating its source, a tool's output quoted back) is verified as it is,
   without asking a drafter. A resident Qwen3.8 verifies up to eight rows a pass for such copies
   (three for its MTP drafts): a long match is checked seven tokens at a time.
@@ -664,7 +683,7 @@ read. The state was saved in 0.3 s after the reply, and the file is 323 MB.
   `bytes`, then exactly that many raw bytes (at most 4 GiB; a count over that is refused before a
   byte is read, a short body ends the worker). `prefix_state` (worker to server, asked for) and
   `prefix` (server to worker, after `ready`) are such frames. The worker never opens a file for them.
-- **Saving** (server, Windows). After the reply of a request whose prompt made a new root (the done
+- **Saving** (server, Windows and Linux). After the reply of a request whose prompt made a new root (the done
   event's `root_checkpoint` and `root_digest`), at most once per run, and only if no file has that
   key: the server asks the worker for the state and seals and writes it on a thread of its own. The
   files are in `<data dir>/prefix`, `<bundle>.<build>.<prefix>.<key>.sdprefix`. A bundle keeps two:
@@ -717,7 +736,7 @@ read. The state was saved in 0.3 s after the reply, and the file is 323 MB.
   2.75 s, the block's tokens reused.
 - **Off.** `prefix_cache = false` in the config file, or `--no-prefix-cache`.
 
-### 6.5 The conversation's state across starts (Windows, an option, off by default)
+### 6.5 The conversation's state across starts (Windows and Linux, an option, off by default)
 
 The system block's state (6.4) spares a start the few thousand tokens that open every conversation.
 A long conversation is the larger cost: after an engine restart (an app update, a change of
@@ -740,12 +759,12 @@ the request that goes on from it.
   sequence's copies), and installs the state as the parked sequence, marked as a kept conversation.
   The request that begins with its tokens takes it back as a parked sequence is taken back
   (`resumed_from` is `kept`), and the place its reply began is a checkpoint again.
-- **Saving** (server, Windows). When the server stops on purpose, after the queue has ended and
+- **Saving** (server, Windows and Linux). When the server stops on purpose, after the queue has ended and
   before the worker is told to shut down, the server asks the worker for the state, with the most
   bytes it has room for: the drive's free space of the data directory less 2 GiB, and the commit left
   less 1 GiB. A state over that is not given, and one line in the log says so. The server seals it and
   writes the file on a thread of its own, and the stop waits for it. A stop is: Ctrl+C, SIGTERM
-  (Linux, where nothing is kept), the console closing, Windows ending the session (the console
+  (Linux), the console closing, Windows ending the session (the console
   events `CTRL_CLOSE`, `CTRL_LOGOFF` and `CTRL_SHUTDOWN`, which tokio holds off the process's end
   for), or a line `stop` on standard input with `--stop-on-stdin`. A program that starts the server
   with no console has nothing else to send: that pipe is held by the program alone, which is why it
@@ -776,7 +795,7 @@ the request that goes on from it.
   opens only beside its tokens, and a byte changed anywhere refuses the file.
 - **The key** is made as the system block's is, from the same facts (the bundle, the engine's
   version and build, what the worker placed, the numeric settings: `prefix::description`), under a
-  domain of its own, and without the tokens: one file a bundle.
+  domain of its own, and without the tokens: up to four files a bundle.
 - **Restoring.**
   - After `ready` the server opens the file's header and the tokens' part, which are a few hundred
     kilobytes, and sends the worker the tokens (`conversation_tokens`). The state stays on the
@@ -808,8 +827,9 @@ the request that goes on from it.
     `STRAYDOG_PROMPT_CPU=0`). They are not the logits of a model that read the whole request in one
     go: any request that goes on from a checkpoint reads its tokens in other batches, which moves
     this quantization's logits by a few percent (4.7% of the logits' norm at 8K), restart or none.
-- **Off.** Without `keep_conversation` nothing of a conversation reaches the drive. Elsewhere than
-  Windows the option is accepted and keeps nothing: a state sealed for the user needs DPAPI.
+- **Off.** Without `keep_conversation` nothing of a conversation reaches the drive. On Linux the
+  per-user wrapping key lives in the kernel keyring and lasts the boot, so files from before a reboot
+  do not unwrap and are deleted.
 
 ## 7. DeepSeek-V4.1-Flash
 
@@ -824,8 +844,8 @@ Its definitions follow the reference implementation, checked layer by layer agai
 
 ### 7.1 Bundles and layout
 
-Pinned bundles (a bundle is named by its model, provider and quantization: two providers name their quantizations alike):
-- **ISTA-DASLab IQ2_XXS** (GSQ-RCO, the default). Its experts are IQ1_M in 20 layers, IQ2_XXS in 14 and
+Pinned bundles (a bundle is named by its model, provider and quantization: two providers name their quantizations alike; `setup` offers DeepSeek-V4.1-Flash-1214 with Unsloth `UD-IQ1_M` as its first candidate, while the 1017 bundles below remain pinned as retired):
+- **ISTA-DASLab IQ2_XXS** (GSQ-RCO, retired 1017). Its experts are IQ1_M in 20 layers, IQ2_XXS in 14 and
   IQ2_XS in 6.
 - **ISTA-DASLab IQ2_XS** (GSQ-RCO).
 - **Unsloth UD-IQ1_M**, the size of ISTA-DASLab's IQ2_XXS: four shards, its Engram tables the same
@@ -1179,13 +1199,21 @@ The `nemochonk` architecture, served from its GGUF as an on-demand bundle:
 - Tokenizer: byte-level BPE with the `tekken-num3` pre-tokenizer (numbers in right-aligned groups of
   three) and whole-word lookup; the reply's `[THINK]`, `[/THINK]`, `[TOOL_CALLS]`, `[ARGS]` and
   `[CALL_ID]` are split by their control-token ids, so the same text written as ordinary tokens stays text.
-- Placement: whole in VRAM where it fits, its layers split across two GPUs; above what VRAM holds for
-  K/V (`--ctx-size 1048576` on 2x 32 GiB) the K/V goes to mapped host memory and the indexer keys stay
-  in VRAM.
-- Measured on 2x R9700 (`UD-Q4_K_XL`, 2026-12-19): at context 262,144, 29.0 GiB of VRAM a GPU, decode
-  108 tok/s with the default sampling, prefill of 2K / 16K / 64K-token prompts 1,007 / 1,336 / 1,178
-  tok/s and decode after them 88 / 84 / 73 tok/s; at 1,048,576, 28.5 GiB a GPU, 2K / 16K prompts read at
-  921 / 1,273 tok/s and decoded at 82 / 78 tok/s.
+- Placement: tensor-parallel across all selected GPUs (1, 2, or 4) when all routed experts fit in
+  VRAM; falls back to layer-split across GPUs when experts do not fit in VRAM or `--split-mode layer`
+  is set, and to single-GPU 3-tier streaming (VRAM slots + pinned RAM + SSD) when one GPU cannot hold
+  all experts. Above what VRAM holds for K/V (`--ctx-size 1048576` on 2x 32 GiB) the K/V goes to
+  mapped host memory and the indexer keys stay in VRAM.
+- Prefill and speculative decoding: prefill uses fused FP16 WMMA GDP chunk scans and 100% GPU-side
+  grouped MXFP4 MoE WMMA with deterministic reduction (no `atomicAdd`). When a companion MTP drafter
+  GGUF sits beside the model, it loads VRAM-resident with captured draft graphs (default 1 draft per
+  pass via `STRAYDOG_NEMO_MTP_DRAFTS`, `--draft-max 0` to disable; prompt-lookup verifies up to 4
+  rows per pass).
+- Measured on 2x R9700 (`UD-Q4_K_XL`, 2026-12-22, context 262,144, auto batch 3,072): without MTP
+  (57.6/61.0 GiB), prefill of 2K / 16K / 64K / 128K prompts 6,226 / 6,119 / 5,931 / 5,657 tok/s and
+  raw decode 126 tok/s (short) / 96.6 tok/s (after 2K); with VRAM-resident MTP (60.2/61.0 GiB,
+  1 draft default, greedy parity verified), short-context decode 148–151 tok/s, 2.9K–23K decode
+  119 tok/s, and prefill 5,870 / 5,758 / 5,430 / 5,033 tok/s (2.9K / 23.7K / 95K / 191K).
 
 ## 8. Qwen3.8-Flash-Next
 
@@ -2029,9 +2057,11 @@ named as llama-server names it where it has the same setting.
 | `--model-name NAME`, `--provider NAME`, `--quant NAME` | the bundle's three labels, where the directory alone does not say | detected from the pinned files |
 | `-md, --model-draft DIR` | Qwen3.8's MTP or DFlash2 drafter (directory or GGUF) | none |
 | `--mmproj FILE` | Qwen3.8's vision encoder and projector (§8.1) | a `mmproj-*.gguf` in the model's directory or the one above it |
-| `--draft-max N` | most drafts per pass (0 turns speculation off; up to 7 with DFlash2, 3 with MTP) | 7 with DFlash2, 3 with MTP |
-| `-c, --ctx-size N` | context in tokens, at most the model's own: Qwen3.8 and Qwen4 262144, DeepSeek-V4.1 and Inkling-2-Mini 1048576 (Inkling: at most what its GPUs' VRAM holds, §13) | 262144 |
-| `-b, --batch-size N` | prefill batch, 1-4096; DeepSeek-V4.1: up to 32768 | from the GPU budgets in all: 256 under 8 GiB, 1024, 4096 from 48 GiB; Qwen4-35B-A3B alone on one RDNA4 GPU 2048; DeepSeek-V4.1: from its GPUs' budgets (§7.2); Inkling-2-Mini: its own, 8192 or 2048 (§13) |
+| `--draft-max N` | most drafts per pass (0 turns speculation off; up to 15 with Muse-Glimmer DFlash2, 7 with Qwen DFlash2, 3 with Qwen MTP) | 11 with Muse-Glimmer DFlash2, 7 with Qwen DFlash2, 3 with Qwen MTP (NemoChonk MTP defaults to 1 via `STRAYDOG_NEMO_MTP_DRAFTS`) |
+| `-c, --ctx-size N` | context in tokens, at most the model's own: Qwen3.8 and Qwen4 262144, DeepSeek-V4.1, Inkling-2-Mini, Muse-Glimmer and NemoChonk 1048576 (Inkling: at most what its GPUs' VRAM holds, §13) | 262144 |
+| `-b, --batch-size N` | prefill batch, 1-4096; DeepSeek-V4.1: up to 32768 | from the GPU budgets in all: 256 under 8 GiB, 1024, 4096 from 48 GiB; Qwen4-35B-A3B alone on one RDNA4 GPU 2048; DeepSeek-V4.1 (§7.2), Muse-Glimmer (§14) and NemoChonk (§7a) choose their own from GPU memory; Inkling-2-Mini: 8192 or 2048 (§13) |
+| `--expert-floor W` | partially resident speed-first switch: skip CPU-routed experts with router weight below `W` (`0..=1`) | `0` (every route computed) |
+| `--expert-keep N` | DeepSeek-V4.1-Flash-1214 opt-in routed-expert cap (`256..=384` or `all`) | `all` (`384`) |
 | `-gpu, --gpu LIST` | GPU ordinals (`-dev`, `--device` also accepted) | `0` |
 | `-sm, --split-mode MODE` | `experts`: every layer split across the GPUs; `layer`: ranges of layers | `experts` |
 | `--vram GIB[,GIB...]\|auto` | VRAM budget for every GPU, or one per GPU (`30,10`) | `auto` (§5) |
@@ -2039,25 +2069,28 @@ named as llama-server names it where it has the same setting.
 | `--row-cache MIB` | row cache of the PLE and Engram tables; 0 reads them through the page cache | 256; Qwen3.8's PLE table: as the host memory allows (§4.2) |
 | `--expert-ram GIB` | host tier for experts outside VRAM | 85% of host memory less Straydog's other host memory |
 | `--data-dir DIR` | verity trees and warm-up state | `.straydog` in the model directory |
-| `--no-prefix-cache`, `prefix_cache = false` | Windows: keep no state of the first request's system block on the drive (§6.4) | the state is kept |
-| `--keep-conversation`, `keep_conversation = true` | Windows: when the server stops on purpose, keep the state of the conversation held last, sealed for the user, for the next start (§6.5) | off |
+| `--no-prefix-cache`, `prefix_cache = false` | keep no state of the first request's system block on the drive (Windows and Linux, §6.4) | the state is kept |
+| `--keep-conversation`, `keep_conversation = true` | when the server stops on purpose, keep the state of the conversation held last, sealed for the user, for the next start (Windows and Linux, §6.5) | off |
 | `--stop-on-stdin` | stop on a line `stop` on standard input, as Ctrl+C stops (§6.5) | off |
 | `--gemm fp32\|fp16`, `--gemm-min-batch N` | precision of large products, smallest batch that uses GEMM | fp16, 2 |
 | `--host`, `--port` | listen address | 127.0.0.1, 8080 |
 | `--api-key KEY`, `--api-key-file FILE` | a Bearer key the server then requires | none |
 | `--alias NAME` | model id in `/v1/models` and answers | `<model>-<quant>` |
 | `--temp`, `--top-k`, `--top-p`, `--min-p`, `--presence-penalty`, `--seed` | sampling when a request gives none | the model card's for the request's mode |
-| `--reasoning-effort E` | none, low, medium, high | high |
+| `--reasoning-effort E` | none, low, medium, high, max | high |
 | `--startup-timeout S`, `--log-file FILE`, `-v` | operations | 180 s, stderr |
 | `--config FILE`, `--print-config` | settings from a TOML file; show the settings in effect and where each came from | |
 
 **Precedence.** Options, then `STRAYDOG_*` environment variables, then the config file, then
-defaults. One `clap` definition gives the options and the variables, and the file uses the same
-names.
+defaults. One `clap` definition gives most options and variables, and the file uses the same
+names (exceptions: `--lora`, `--lora-scaled`, `--no-prefix-cache`, `--keep-conversation`, and
+`--stop-on-stdin` have no environment variable; TOML uses `prefix_cache` instead of
+`--no-prefix-cache` and omits `--stop-on-stdin`).
 
-The `DS41_*` variables are development controls for DeepSeek-V4.1 (`DS41_DSPARK`,
-`DS41_DRAFTS`, `DS41_DSPARK_RESIDENT`, `DS41_PROFILE`). They pass into the worker; nothing else
-in the environment does. `DS41_PROFILE` also makes Qwen3.8's request report its decode in phases
+The worker receives the allowlisted engine variables in `straydog_isolation::ENGINE_VARIABLES`
+(79 variables; §3), including the `DS41_*` development controls for DeepSeek-V4.1 (`DS41_DSPARK`,
+`DS41_DRAFTS`, `DS41_DSPARK_RESIDENT`, `DS41_PROFILE`, `DS41_Q8`) and `STRAYDOG_*` runtime/kernel
+switches. `DS41_PROFILE` also makes Qwen3.8's request report its decode in phases
 (milliseconds a token, and a pass's by its rows: drafting, the first layer, the PLE rows, each
 device's layers, the head, the commit). Partially resident, it also gives a token's routes by where
 they ran and its swaps, the slots, and what of the layers' time the host waited for routes and spent
@@ -2088,8 +2121,10 @@ starts. When the data directory cannot be written, the start fails, naming `--da
      writes `ctx_size` when that is less than the default.
    - The first model, in the order DeepSeek-V4.1, Qwen3.8, with a bundle that VRAM and
      RAM hold alone is recommended, with its best bundle in that class. Failing that, the bundle
-     that reads least from the drive is. Qwen4-35B-A3B and Inkling-2-Mini are offered after them
-     and recommended only where no other model runs (Inkling-2-Mini runs whole in VRAM).
+     that reads least from the drive is. Qwen4-35B-A3B, Muse-Glimmer-1.5-30B, and
+     NemoChonk-Nano-95B-A7B-Preview are offered after them and recommended only where no earlier
+     model runs. Retired models (DeepSeek-V4.1-Flash-1017 and Inkling-2-Mini) are not offered by
+     `setup` unless named explicitly.
 3. It asks where the models go. The default is the platform's data folder:
    `$XDG_DATA_HOME/straydog/models` or `%LOCALAPPDATA%\Straydog\models`. The bundle goes in
    `<dir>/<model>/<quant>`.
@@ -2170,8 +2205,9 @@ with a model of its own reads no file it was not given.
   - The server listens on 127.0.0.1 by default.
   - An API key is optional, and required once given.
   - One engine serializes generation behind a bounded queue, and a request whose client
-    disconnects is cancelled. The worker ends it when its current pass ends. Only a worker that
-    has not ended it after 10 minutes counts as hung, which ends the server.
+    disconnects is cancelled. The worker ends it when its current pass ends. A worker that has not
+    ended a cancelled generation after 10 minutes counts as hung and is restarted; the server exits
+    only if worker failures exceed 3 restarts within 10 minutes.
   - Every client that holds the key shares the engine and its cache, so whether a prompt prefix
     was seen before is observable. Users who must not see each other's prompts need separate
     servers.
@@ -2240,7 +2276,7 @@ expert-cache state and page-locked layer count when comparing startup with a war
   being checked against the compiled-in digests.
 - **The settings file `setup` writes is read only when nothing names a model.** A process manager, or any
   script that names its model, is unaffected.
-- **DeepSeek-V4.1's misses are uploaded, not computed on the CPU,** and the store is LRU (§5).
+- **DeepSeek-V4.1's misses are uploaded, not computed on the CPU,** and the store uses LRFU (§5).
   Both were measured against the alternatives.
 - **DeepSeek-V4.1's template is Straydog's own** (§7.1): a template that misrenders tool calls
   costs every turn a full prompt.
@@ -2248,7 +2284,7 @@ expert-cache state and page-locked layer count when comparing startup with a war
 ## 13. Inkling-2-Mini
 
 Thinking Machines' Inkling-2-Mini (GGUF architecture `inkling2_loop`, Unsloth's UD-Q4_K_XL and UD-Q8_K_XL pinned) runs whole in VRAM
-from its one GGUF, read on demand as DeepSeek-V4.1's bundles are (`crates/straydog-engine/src/arch/inkling2`, `gpu/inkling2.hpp`).
+where it fits — or with partial residency (CPU experts) on smaller GPUs — from its one GGUF, read on demand as DeepSeek-V4.1's bundles are (`crates/straydog-engine/src/arch/inkling2`, `gpu/inkling2.hpp`).
 
 - **Shape.** 24 layers whose middle twelve run three times: 48 layer slots, each with its own K/V and convolution state. Attention
   without rotary positions: a relative-position bias (a 16-wide projection of each query against a 1,024-row table), a sink logit
@@ -2312,19 +2348,20 @@ in 1.61 s.
 
 ## 14. Muse-Glimmer-1.5-30B
 
-Muse-Glimmer-1.5-30B (GGUF architecture `muse-glimmer`, served unpinned from its `UD-Q4_K_XL` or `Q8_0` GGUF as a `local`
-bundle) runs in VRAM on two GPUs (tensor-parallel halves) or on a single GPU with automatic host-staged FFN spillover when VRAM
+Muse-Glimmer-1.5-30B (GGUF architecture `muse-glimmer`, Unsloth `UD-Q4_K_XL` and `Q8_0` pinned; other
+quantizations served as `local` bundles) runs in VRAM on two GPUs (tensor-parallel halves) or on a
+single GPU with automatic host-staged FFN spillover when VRAM
 is smaller than the model (`crates/straydog-engine/src/arch/muse_glimmer`, `gpu/muse_glimmer.cu`, `gpu/muse_prefill_q8_wmma.hpp`).
 
-- **Shape.** 52 dense layers (`width = 2,048`, `ffn = 24,576`, `head_dim = 128`, 16 query heads, 4 K/V heads), alternating
-  sliding-window attention (44 layers, window 1,024 with split-half RoPE) and global NoPE full attention (8 layers, no RoPE).
+- **Shape.** 52 dense layers (`width = 6,656`, `ffn = 19,968`, `head_dim = 128`, 32 query heads, 2 K/V heads), alternating
+  sliding-window attention (39 layers, window 2,048 with split-half RoPE) and global NoPE full attention (13 layers, no RoPE).
   Each layer applies unweighted embedding RMSNorm once at input, gated attention (`sigmoid(attn_gate)`), SwiGLU FFN, and
   post-sublayer RMSNorm (`eps = 1e-8`) fused with the residual add and the next sublayer's pre-norm (`eps = 1e-5`). The output
   head applies `logit_scale` and `tanh` softcap before top-k / softmax sampling.
-- **State and 1M context.** The 44 SWA layers keep FP16 K/V in a fixed ring of `sliding_window + batch` slots independent of
+- **State and 1M context.** The 39 SWA layers keep FP16 K/V in a fixed ring of `sliding_window + batch` slots independent of
   context length; checkpoints store and export only the active chronological sliding window via paged `Arc` sharing, and full-attention
-  checkpoints page prefixes for incremental multi-turn reuse and zero-copy same-lineage rewinds. The 8 global full-attention layers
-  store K/V in Q8_0 (or FP16 when requested), fitting up to 1,048,576 tokens of K/V in VRAM on two R9700 GPUs. On smaller single GPUs,
+  checkpoints page prefixes for incremental multi-turn reuse and zero-copy same-lineage rewinds. The 13 global full-attention layers
+  store K/V in Q8_0 (always enabled, 144 B/head), fitting up to 1,048,576 tokens of K/V in VRAM on two R9700 GPUs. On smaller single GPUs,
   full-layer K/V can spill to page-locked host memory and trailing FFN layers stream asynchronously over PCIe via double-buffered VRAM
   staging slots overlapped with attention and earlier FFN layers, with graph capture over the resident prefix.
 - **Prompts and decode.** Prefill uses FlashAttention-2 tiles (with transposed V in LDS), Q8/FP16 matrix-core GEMMs, and a default
@@ -2340,8 +2377,8 @@ is smaller than the model (`crates/straydog-engine/src/arch/muse_glimmer`, `gpu/
   and the fused `muse_post_add_pre_norm_part` kernel reads the peer inbox directly into registers without an intermediate sum launch.
   Part-link health (`part_status`) is piggybacked onto the single async top-k / logits readback DMA per pass.
 - **DFlash2 drafter.** When `dflash-*.gguf` sits beside the model, the 5-layer block-diffusion drafter shares the target's GPUs
-  and `lm_head`, tapping 16 target layers into a 1,024-token FP16 K/V ring (`ingest` graph-captured for decode/verify) and running
-  a captured block-diffusion pass (11 drafts by default via `--draft-max`, up to 15; tree verification supported) with Split-K
+  and `lm_head`, tapping 5 target layers (2, 14, 26, 38, 50) into a 2,048-token FP16 K/V ring (`ingest` graph-captured for decode/verify) and running
+  a captured block-diffusion pass (`block_size = 16`, 11 drafts by default via `--draft-max`, up to 15; tree verification supported) with Split-K
   matrix-core attention and fused dynamic-convolution residual blocks. Candidate selection runs on CPU over the packed GPU top-k
   and `h_proj` readback.
 - **Images.** When `mmproj-*.gguf` sits beside the model, the vision projector encodes images on GPU 0 and splices visual

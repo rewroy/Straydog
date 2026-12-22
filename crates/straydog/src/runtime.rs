@@ -33,8 +33,9 @@ const RECENT: usize = 120;
 /// A client that takes none of its generation's events for this long has gone: the generation
 /// is cancelled (its events channel holds 64, so a reader that keeps up never waits this long).
 const SEND_PATIENCE: Duration = Duration::from_secs(30);
-/// How long the worker has to end a cancelled generation before it counts as hung, which ends the
-/// server. It ends one when the pass it is in ends, and a fresh prefill's pass of 8192 rows takes
+/// How long the worker has to end a cancelled generation before it counts as hung and is
+/// restarted (exceeding 3 worker failures within 10 minutes ends the server). It ends one when the
+/// pass it is in ends, and a fresh prefill's pass of 8192 rows takes
 /// ~14 s on an NVMe drive (longer on a slower drive or with a larger model): a client that leaves
 /// during one must not cost the loaded model.
 const CANCEL_PATIENCE: Duration = Duration::from_secs(600);

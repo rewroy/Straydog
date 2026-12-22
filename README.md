@@ -20,16 +20,18 @@ Supported platforms:
 
 Core principles:
 - **Every rounding named.** Weights run in their original GGUF quantization decoded exactly, and
-  every routed expert a token selects is computed. Every precision shortcut taken for speed is
-  listed under [Numerics](#numerics) along with its opt-out switch. Speculative decoding never
-  changes the output.
+  every routed expert a token selects is computed by default. Every precision shortcut taken for
+  speed — and every opt-in expert-skipping switch (`--expert-floor`, `--expert-keep`) — is listed
+  under [Numerics](#numerics). Speculative verification matches token-by-token decode within each
+  engine's tested exactness scope (see [Numerics](#numerics)).
 - **Isolated.** The engine runs in a worker process with no network access (`bubblewrap` on Linux,
   a dedicated `AppContainer` on Windows). Every model, vision, and drafter file a release lists is
   pinned by SHA-256 and authenticated on download (files it does not list run as they are:
   [Models](#models)).
 - **Fast on one or several GPUs.** Uses full GPU residency when a model fits; otherwise overflows
   experts to host RAM (computed on CPU for Qwen3.8, streamed on demand into VRAM for
-  DeepSeek-V4.1). Multi-GPU setups split layers across cards automatically.
+  DeepSeek-V4.1). Single GPU (`0`) is the default; pass multiple GPUs with `-gpu 0,1` to split
+  every layer across cards (or `-sm layer` to split by layer ranges).
 
 Architecture and detailed measurements: [docs/DESIGN.md](docs/DESIGN.md).
 
@@ -105,9 +107,12 @@ in Straydog's data folder (`~/.local/share/straydog`, `%LOCALAPPDATA%\Straydog`)
 
 Like `llama-server`, running `straydog` with no subcommand starts the HTTP server on
 `http://127.0.0.1:8080`. `-m` accepts a bundle directory or its first shard, and `-md` accepts a
-drafter directory or its GGUF file (DFlash2 vs. MTP is detected automatically). Every CLI flag has
+drafter directory or its GGUF file (DFlash2 vs. MTP is detected automatically). Most CLI flags have
 a corresponding `STRAYDOG_*` environment variable (e.g. `STRAYDOG_CTX_SIZE`) and TOML key via
-`--config FILE` (defaulting to the file written by `straydog setup`). Precedence is:
+`--config FILE` (defaulting to the file written by `straydog setup`). Exceptions: `--lora`,
+`--lora-scaled`, `--no-prefix-cache`, `--keep-conversation`, and `--stop-on-stdin` have no
+environment variable; in TOML, use `prefix_cache = false` instead of `--no-prefix-cache`, and
+`--stop-on-stdin` is CLI-only. Precedence is:
 **CLI flags > environment variables > config file**. Run `straydog --print-config` to inspect the
 effective settings and their sources.
 
@@ -131,7 +136,7 @@ recommended ahead of ISTA-DASLab bundles by `straydog setup`.
 | | ISTA-DASLab | `IQ3_XXS` | 75.8 GB | |
 | | ISTA-DASLab | `IQ2_XS` | 68.0 GB | |
 | | ISTA-DASLab | `Q2_0` | 66.4 GB | fastest |
-| Qwen4-35B-A3B | Unsloth | `UD-Q4_K_XL` | 37.2 GB | Apache-2.0; MTP layer in the model's GGUF |
+| Qwen4-35B-A3B | Unsloth | `UD-Q4_K_XL` | 36.2 GB | Apache-2.0; MTP layer in the model's GGUF (+0.9 GB vision projector) |
 | Muse-Glimmer-1.5-30B | Unsloth | `UD-Q4_K_XL` | 15.7 GB | Apache-2.0; DFlash2 (11 drafts default) + Vision + LoRA |
 | | Unsloth | `Q8_0` | 29.6 GB | Apache-2.0; DFlash2 (`Q8_0`) + Vision + LoRA |
 | NemoChonk-Nano-95B-A7B-Preview | Unsloth | `UD-Q4_K_XL` | 53.4 GB | 2 shards; reasoning (`[THINK]`) + tool calls; up to 1M ctx |
@@ -147,7 +152,10 @@ prompts and kept conversations of a start with adapters are kept apart from thos
 
 For **NemoChonk-Nano-95B-A7B-Preview**, reasoning (`[THINK]`) and tool calls come back as OpenAI
 reasoning and tool calls, `reasoning_effort` takes `low`, `high` (the default) or `max`, and
-`--ctx-size` goes up to 1,048,576 (K/V in host memory where VRAM cannot hold it).
+`--ctx-size` goes up to 1,048,576 (K/V in host memory where VRAM cannot hold it). When a companion
+MTP drafter GGUF sits beside the model, it is loaded automatically into VRAM for speculative
+decoding (default 1 draft per pass via `STRAYDOG_NEMO_MTP_DRAFTS`, `--draft-max 0` to disable, with
+up to 4-row prompt-lookup verification).
 
 Retired models — **DeepSeek-V4.1-Flash-1017** (Unsloth `UD-IQ1_M` and `UD-IQ2_XXS`, ISTA-DASLab
 `IQ2_XXS` and `IQ2_XS`) and **Inkling-2-Mini** (Unsloth `UD-Q4_K_XL` 17.6 GB and `UD-Q8_K_XL`
@@ -189,6 +197,8 @@ that they are unchanged while served.
   `straydog setup` and `straydog fetch`.
 - **DeepSeek-V4.1 DSpark**: 8.0 GB three-stage block drafter downloaded into `dspark/` by `setup`
   and `fetch` and picked up automatically (`DS41_DSPARK=0` disables it).
+- **NemoChonk MTP**: Companion single-layer MTP GGUF picked up automatically when placed beside the
+  model (`STRAYDOG_NEMO_MTP_DRAFTS` sets the draft count, default `1`; `--draft-max 0` disables it).
 - **Vision**: `fetch` / `setup` builds DeepSeek-V4.1's vision encoder from the official checkpoint
   tensors and downloads Qwen3.8's `mmproj-Qwen3.8-Flash-Next-BF16.gguf` and Qwen4's
   `mmproj-BF16.gguf` into the shared model directory (also selectable via `--mmproj`).
@@ -219,7 +229,7 @@ eighth of a small card + 256 MiB, or 2 GiB on 16 GB+ cards, on Windows). Overrid
   experts in VRAM slots, remaining experts computed on CPU). The startup `ready` line reports the
   chosen placement and, when falling back, how much additional VRAM the next tier would need.
 - **Prefill & decode tuning switches** (all auto-configured by default):
-  - `STRAYDOG_PREFILL_WIDE=off` — disable wider-than-4096 prefill batches on long reads (16K+ new
+  - `STRAYDOG_PREFILL_WIDE=off` — disable wider-than-4096 prefill batches on long reads (8K+ new
     tokens) when spare VRAM allows.
   - `STRAYDOG_PRESTAGE=0` — disable expert pre-staging over PCIe on partially resident dual-GPU
     NVIDIA setups.
@@ -227,8 +237,9 @@ eighth of a small card + 256 MiB, or 2 GiB on 16 GB+ cards, on Windows). Overrid
     single-GPU verification.
   - `STRAYDOG_HOST_TIER=0|1` — control page-locked hot-expert host tier vs. whole-layer locking
     when host lock budgets are tight.
-  - `STRAYDOG_CHECKPOINTS` / `STRAYDOG_CHECKPOINT_GIB` — increase DeepSeek-V4.1's in-memory
-    conversation checkpoint pool (default: 4 conversations in 2 GiB).
+  - `STRAYDOG_CHECKPOINTS` / `STRAYDOG_CHECKPOINT_GIB` — adjust the in-memory conversation
+    checkpoint pool for on-demand engines (DeepSeek-V4.1, Inkling-2-Mini, Muse-Glimmer, NemoChonk;
+    default: 4 conversations in 2 GiB).
   - `STRAYDOG_LOOP_GUARD=0` — disable the automatic repetition loop guard (enabled by default across
     all workers; holds repeating runs before streaming, rewinds with the loop-opening token banned,
     and exempts tool-call bodies).
@@ -305,9 +316,11 @@ silent quantization.
 What Straydog **never** does:
 - Silently re-quantize target model weights (each GGUF tensor is decoded to exact `ggml` semantics
   and accumulated in F32; the only weight-format changes are listed below).
-- Skip routed experts, approximate attention replay, or replace the model's output head.
-- Let speculative decoding alter outputs (verification passes are bitwise identical to
-  token-by-token decode in the same placement).
+- Skip routed experts by default (opt-in `--expert-floor` and `--expert-keep` are listed below),
+  approximate attention replay, or replace the model's output head.
+- Let speculative decoding diverge from greedy token-by-token decode within its tested exactness
+  scope (bit-for-bit identical on fully resident Qwen3.8; see verification note below for multi-row
+  floating-point accumulation-order differences on partially resident and DeepSeek runs).
 - Silently convert unsupported tensor types (unsupported types return an error).
 
 ### Where Rounding Occurs and How to Turn It Off
@@ -318,7 +331,7 @@ Full KL-divergence and accuracy measurements for each row are recorded in
 | Path | Default | Exact / Opt-out |
 | --- | --- | --- |
 | Qwen3.8 prompt GEMM (2+ rows) | FP16 operands, F32 accumulation (`--gemm fp16`) | `--gemm fp32` |
-| Qwen3.8 wide prompt batches (>4096 rows on 16K+ new tokens) | Same FP16/F32 math with wider tiling | `STRAYDOG_PREFILL_WIDE=off` |
+| Qwen3.8 wide prompt batches (>4096 rows on 8K+ new tokens) | Same FP16/F32 math with wider tiling | `STRAYDOG_PREFILL_WIDE=off` |
 | Qwen3.8 prompt attention (RDNA4 / CUDA `sm_80+`) | FP16 tensor/matrix-core products, F32 softmax & sums | `--gemm fp32` (RDNA4) / `STRAYDOG_QSA_MMA=0` (CUDA) |
 | Qwen3.8 prompt routed experts (CUDA `sm_80+`, IQ2/IQ3/IQ4/type-42) | Per-32 INT8 activations with F32 scale, INT32 dots, F32 accumulation | `STRAYDOG_PROMPT_Q8=0` |
 | Qwen3.8 long-prompt DeltaNet scan (16K+ new tokens) | 16-token chunked scan, FP16 operands on the matrix cores with F32 sums (RDNA4, CUDA `sm_80+`) | `STRAYDOG_GDN_SCAN=fp32` (RDNA4: BF16-split, about F32's bits) |
@@ -331,19 +344,28 @@ Full KL-divergence and accuracy measurements for each row are recorded in
 | Qwen3.8 K/V cache | Q8_0 (int8 per 32 values + FP16 scale), dequantized into F32 sums | `STRAYDOG_KV=f16` |
 | Qwen3.8 partial residency (CPU experts) | INT8 activations on AVX-512 VBMI / AVX2 (F32 elsewhere); slot residency depends on timing | Full residency |
 | DeepSeek-V4.1 prompt GEMM (≥8 rows) & decode attention/indexer | FP16 operands, F32 sums and outputs | `--gemm fp32` |
-| DeepSeek-V4.1 decode/verify (`Q8_0`/`Q5_K`, `IQ2`/`IQ3_XXS` gate/up, `IQ2_S`/`IQ3_XXS`/`Q8_0` down) | Per-32 INT8 inputs, exact INT32 dots, F32 scale | `DS41_Q8=0` (examples only) |
+| DeepSeek-V4.1 decode/verify (`Q8_0`/`Q5_K`, `IQ2`/`IQ3_XXS` gate/up, `IQ2_S`/`IQ3_XXS`/`Q8_0` down) | Per-32 INT8 inputs, exact INT32 dots, F32 scale | `DS41_Q8=0` |
 | DeepSeek-V4.1 compressed K/V, index keys, device HC weights | BF16 on device (window rows stay F32) | none |
 | Inkling-2-Mini prompt products (dense, router, loop controllers, attention) | FP16 operands on the matrix cores (Q8_0 matrices expanded, F32 router and controllers cast), F32 sums | none |
 | Inkling-2-Mini prompt experts | FP16 activations; NVFP4 weights exact in FP16 times their scale; F32 sums | none |
 | Inkling-2-Mini decode activations | Q8_0 (int8 per 32 values + F32 scale) into exact INT32 dots with the NVFP4 experts and Q8_0 projections, F32 sums | none |
 | Inkling-2-Mini K/V cache | FP16 | none |
+| Muse-Glimmer prompt GEMM & attention (RDNA4 / CUDA `sm_80+`) | FP16 / W4A8 INT8 matrix-core products (Q4_K/Q8_0/F16), F32 softmax & sums | `--gemm fp32` (disables half/WMMA GEMM) |
+| Muse-Glimmer decode/verify projections (`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/`Q8_0`) | Per-32 INT8 inputs with F32 scale, exact INT32 dots (plus RDNA4 fused WMMA on 2..=12 rows) | `--gemm fp32` (disables half/WMMA path) |
+| Muse-Glimmer K/V cache | Full-attention layers in Q8_0 (144 B/head, per-32 INT8 + FP16 scale, always on); SWA ring layers in FP16 | none |
+| NemoChonk prompt dense GEMM, attention, GDP chunk scan & grouped MXFP4 MoE (RDNA4 / CUDA `sm_80+`) | FP16 matrix-core / WMMA products with F32 deterministic accumulation | `--gemm fp32` (disables half/WMMA path) |
+| NemoChonk decode/verify projections & MXFP4 experts | Per-32 INT8 (`Q8_1`) inputs with exact INT32 / DP4A dots, F32 sums | `--gemm fp32` (disables half-WMMA path; Q8 decode GEMV has no switch) |
+| NemoChonk K/V & Lightning Indexer cache | FP16 MQA K/V, BF16 Lightning Indexer keys | none |
+| Partially resident CPU expert pruning (`--expert-floor W`) | Off (`0`, every route computed) | Opt-in (`--expert-floor` / `STRAYDOG_EXPERT_FLOOR` drops CPU-routed experts below router weight `W`; `0` or unset restores exact routing) |
 | DeepSeek-V4.1-Flash-1214 expert pruning (`--expert-keep N`) | Off (`all` / `384`, exact routing) | Opt-in (`--expert-keep 320` keeps 320 experts a layer resident and lowers the other 64's router bias by 0.5, `STRAYDOG_EXPERT_KEEP_PENALTY=hard` excludes them; `--expert-keep all` or unset restores exact routing) |
-| Speculative drafters (MTP Q2_0, DFlash2 Q8_0, DSpark expert cap) | Proposals only — affects acceptance rate, never model output | Run without `-md` / `DS41_DSPARK=0` / `DS41_DSPARK_RESIDENT=all` |
+| Speculative drafters (Qwen MTP Q2_0, DFlash2 Q8_0 / Q4_K_M, DSpark expert cap, NemoChonk MTP) | Proposals only — affects acceptance rate, never target weights | Run without `-md` / `--draft-max 0` / `DS41_DSPARK=0` / `DS41_DSPARK_RESIDENT=all` |
 
-Numerical verification: Qwen3.8 GPU tests pin greedy tokens, logits, and final hidden states
-bit-for-bit per placement; DeepSeek-V4.1 served tests verify draft/no-draft parity; deliberate
-precision changes are validated by KL divergence and top-1 agreement against F32 (and
-`examples/ds41_quality` / `examples/ds41_reference` for DeepSeek-V4.1).
+Numerical verification: full-residency Qwen3.8 GPU tests (`model_gpu`) pin greedy tokens, logits,
+and final hidden states bit-for-bit per placement; partially resident Qwen3.8 (`drafts_gpu`) and
+DeepSeek-V4.1 served tests (`deepseek41_dspark_served`) verify first-24-token draft/no-draft parity
+(multi-row verification accumulates in a different order than single-row decode and can diverge on
+close ties); deliberate precision changes are validated by KL divergence and top-1 agreement against
+F32 (and `examples/ds41_quality` / `examples/ds41_reference` for DeepSeek-V4.1).
 
 ---
 

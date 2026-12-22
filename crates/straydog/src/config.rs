@@ -99,7 +99,7 @@ pub struct Options {
     /// Model bundle: its directory (the pinned GGUF shards and tokenizer files of one quantization) or one of its shards
     #[arg(short = 'm', long, env = "STRAYDOG_MODEL", value_name = "PATH")]
     pub model: Option<PathBuf>,
-    /// The bundle's model: Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash-1214, Qwen4-35B-A3B or Inkling-2-Mini, or DeepSeek-V4.1-Flash-1017 where it is installed (setup offers it no more) [default: detected from its files]
+    /// The bundle's model: DeepSeek-V4.1-Flash-1214, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Muse-Glimmer-1.5-30B, or NemoChonk-Nano-95B-A7B-Preview (or retired Inkling-2-Mini / DeepSeek-V4.1-Flash-1017 where installed) [default: detected from its files]
     #[arg(long = "model-name", env = "STRAYDOG_MODEL_NAME", value_name = "NAME")]
     pub model_name: Option<String>,
     /// The bundle's provider, who quantized the model: ISTA-DASLab or Unsloth [default: detected from its files]
@@ -133,7 +133,7 @@ pub struct Options {
     /// Speculative drafts per pass, 0 turns speculation off (DeepSeek-V4.1's and Inkling-2-Mini's DSpark drafter too) [default: 7 with DFlash2, 11 with Muse-Glimmer DFlash2, 3 with MTP]
     #[arg(long, env = "STRAYDOG_DRAFT_MAX", value_name = "N", value_parser = clap::value_parser!(u8).range(0..=15))]
     pub draft_max: Option<u8>,
-    /// Context in tokens, at most the model's own: Qwen3.8-Flash-Next's and Qwen4-35B-A3B's 262144, DeepSeek-V4.1-Flash's and Inkling-2-Mini's 1048576 [default: 262144]
+    /// Context in tokens, at most the model's own: Qwen3.8-Flash-Next's and Qwen4-35B-A3B's 262144, DeepSeek-V4.1-Flash's, Inkling-2-Mini's, Muse-Glimmer-1.5-30B's, and NemoChonk-Nano-95B-A7B-Preview's 1048576 [default: 262144]
     #[arg(short = 'c', long, env = "STRAYDOG_CTX_SIZE", value_name = "N")]
     pub ctx_size: Option<u32>,
     /// Prefill batch [default: 1024, 4096 with 48 GiB or more of GPU budget, Qwen4-35B-A3B alone on one RDNA4 GPU of 24 GiB or more 2048; DeepSeek-V4.1: the largest whose pass buffers take at most an eighth of a GPU's budget, 8192 down to 256, or on a card of 24 GiB or more a third of it, 32768 or 16384]
@@ -214,7 +214,7 @@ pub struct Options {
     /// Host memory for routed experts outside VRAM, in GiB, for a bundle read on demand [default: what Straydog's other host memory leaves of 85% of the host memory]
     #[arg(long, env = "STRAYDOG_EXPERT_RAM", value_name = "GIB")]
     pub expert_ram: Option<f64>,
-    /// Windows: keep the state of the first request's system block (the system prompt with its tools), sealed for the user, in the data directory, and take the next start's first request from it [default: true; `prefix_cache = false` in the config file, or --no-prefix-cache]
+    /// Windows and Linux: keep the state of the first request's system block (the system prompt with its tools), sealed for the user, in the data directory, and take the next start's first request from it [default: true; `prefix_cache = false` in the config file, or --no-prefix-cache]
     #[arg(skip)]
     pub prefix_cache: Option<bool>,
     /// Keep no state of the system block on the drive (see `prefix_cache`)
