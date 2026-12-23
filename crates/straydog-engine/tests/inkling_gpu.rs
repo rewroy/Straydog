@@ -12,7 +12,7 @@ mod common;
 use std::path::PathBuf;
 
 use straydog_engine::arch::inkling2::place;
-use straydog_engine::arch::served::Settings;
+use straydog_engine::arch::served::{self, Settings};
 use straydog_engine::bundle::{Id, INKLING, UNSLOTH};
 use straydog_engine::group::SplitMode;
 use straydog_engine::sampling::Sampling;
@@ -404,7 +404,7 @@ fn vision_encoder_runs_single_and_multi_max_images_within_budget() {
     let shot = prepare(make_rgb(1280, 800, 17)).unwrap();
     assert_eq!(shot.tokens(), 640);
     let t0 = std::time::Instant::now();
-    let encoded_shot = session.engines.encode_prepared(&[&shot]).unwrap();
+    let encoded_shot = session.engines.encode_vision(&[served::VisionInput::Inkling(&shot)]).unwrap();
     let shot_s = t0.elapsed().as_secs_f64();
     assert_eq!(encoded_shot.len(), 1);
     assert_eq!(encoded_shot[0].len(), 640 * ROW);
@@ -430,7 +430,10 @@ fn vision_encoder_runs_single_and_multi_max_images_within_budget() {
     let big_b = prepare(make_rgb(2560, 2560, 97)).unwrap();
     assert_eq!((big_a.tokens(), big_b.tokens()), (4096, 4096));
     let t1 = std::time::Instant::now();
-    let encoded_pair = session.engines.encode_prepared(&[&big_a, &big_b]).unwrap();
+    let encoded_pair = session
+        .engines
+        .encode_vision(&[served::VisionInput::Inkling(&big_a), served::VisionInput::Inkling(&big_b)])
+        .unwrap();
     let pair_s = t1.elapsed().as_secs_f64();
     assert_eq!(encoded_pair.len(), 2);
     assert_eq!(encoded_pair[0].len(), 4096 * ROW);

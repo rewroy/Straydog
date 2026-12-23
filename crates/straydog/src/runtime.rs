@@ -344,84 +344,60 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
         let sidecars = pins.sidecars.iter().map(|sidecar| &sidecar.asset);
         let mut files: Vec<PathBuf> =
             pins.shards.iter().chain(&pins.resources).chain(sidecars).map(|asset| settings.model.join(&asset.name)).collect();
-        // (the vision encoder and DSpark's drafter when they are there: their trees are among the trees then)
-        files.extend(bundle::vision_source(settings.bundle)?.map(|vision| settings.model.join(&vision.asset.name)).filter(|path| path.is_file()));
-        files.extend(bundle::dspark_in(&settings.model, settings.bundle)?.map(|(_, path)| path));
         let mut directories: Vec<PathBuf> = [settings.model.clone()].into_iter().chain(tree_directory).collect();
-        if let Some((_, path)) = bundle::mmproj_in(&settings.model, settings.bundle)? {
+        let add_exposed = |files: &mut Vec<PathBuf>, directories: &mut Vec<PathBuf>, path: PathBuf| {
             if let Some(parent) = path.parent() {
                 if !directories.iter().any(|dir| dir == parent) {
                     directories.push(parent.to_path_buf());
                 }
             }
-            files.push(path);
+            if !files.iter().any(|existing| existing == &path) {
+                files.push(path);
+            }
+        };
+        // (the built vision encoder and every pinned prebuilt GGUF sidecar present: their verity trees are among `trees`)
+        if let Some(vision) = bundle::vision_source(settings.bundle)?
+            .map(|vision| settings.model.join(&vision.asset.name))
+            .filter(|path| path.is_file())
+        {
+            add_exposed(&mut files, &mut directories, vision);
+        }
+        for (sidecar, path) in bundle::all_sidecars_in(&settings.model, settings.bundle)? {
+            if sidecar.kind.is_drafter() && settings.no_drafts && sidecar.kind != bundle::SidecarKind::Dspark {
+                continue;
+            }
+            add_exposed(&mut files, &mut directories, path);
         }
         if let Some(vision) = settings.model_vision.as_deref() {
-            if let Some(parent) = vision.parent() {
-                if !directories.iter().any(|dir| dir == parent) {
-                    directories.push(parent.to_path_buf());
-                }
-            }
-            files.push(vision.to_path_buf());
+            add_exposed(&mut files, &mut directories, vision.to_path_buf());
         }
-        if bundle::architecture_of(settings.bundle).ok().as_deref()
-            == Some(straydog_engine::arch::muse_glimmer::ARCHITECTURE)
-        {
-            if !settings.no_drafts {
-                let found = match settings.model_draft.as_deref() {
+        let arch = bundle::architecture_of(settings.bundle).ok();
+        if !settings.no_drafts {
+            let extra_drafter = match arch.as_deref() {
+                Some(straydog_engine::arch::muse_glimmer::ARCHITECTURE) => match settings.model_draft.as_deref() {
                     Some(explicit) => straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(explicit, None),
-                    None => bundle::dflash_gguf_in(&settings.model, settings.bundle)?
-                        .map(|(_, path)| path)
-                        .or_else(|| {
-                            settings
-                                .bundle
-                                .is_local()
-                                .then(|| straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(&settings.model, None))
-                                .flatten()
-                        }),
-                };
-                if let Some(path) = found {
-                    if let Some(parent) = path.parent() {
-                        if !directories.iter().any(|dir| dir == parent) {
-                            directories.push(parent.to_path_buf());
-                        }
+                    None if settings.bundle.is_local() => {
+                        straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(&settings.model, None)
                     }
-                    files.push(path);
-                }
+                    None => None,
+                },
+                Some(straydog_engine::arch::nemochonk::ARCHITECTURE) => match settings.model_draft.as_deref() {
+                    Some(explicit) => straydog_engine::arch::nemochonk::mtp::find_mtp_gguf_in(explicit, None),
+                    None if settings.bundle.is_local() => {
+                        straydog_engine::arch::nemochonk::mtp::find_mtp_gguf_in(&settings.model, None)
+                    }
+                    None => None,
+                },
+                _ => None,
+            };
+            if let Some(path) = extra_drafter {
+                add_exposed(&mut files, &mut directories, path);
             }
+        }
+        if arch.as_deref() == Some(straydog_engine::arch::muse_glimmer::ARCHITECTURE) {
             // (the LoRA adapters, read whole by the worker)
             for (adapter, _) in &settings.lora {
-                if let Some(parent) = adapter.parent() {
-                    if !directories.iter().any(|dir| dir == parent) {
-                        directories.push(parent.to_path_buf());
-                    }
-                }
-                files.push(adapter.clone());
-            }
-        }
-        if !settings.no_drafts
-            && bundle::architecture_of(settings.bundle).ok().as_deref()
-                == Some(straydog_engine::arch::nemochonk::ARCHITECTURE)
-        {
-            let found = match settings.model_draft.as_deref() {
-                Some(explicit) => straydog_engine::arch::nemochonk::mtp::find_mtp_gguf_in(explicit, None),
-                None => bundle::mtp_gguf_in(&settings.model, settings.bundle)?
-                    .map(|(_, path)| path)
-                    .or_else(|| {
-                        settings
-                            .bundle
-                            .is_local()
-                            .then(|| straydog_engine::arch::nemochonk::mtp::find_mtp_gguf_in(&settings.model, None))
-                            .flatten()
-                    }),
-            };
-            if let Some(path) = found {
-                if let Some(parent) = path.parent() {
-                    if !directories.iter().any(|dir| dir == parent) {
-                        directories.push(parent.to_path_buf());
-                    }
-                }
-                files.push(path);
+                add_exposed(&mut files, &mut directories, adapter.clone());
             }
         }
         files.extend(trees);

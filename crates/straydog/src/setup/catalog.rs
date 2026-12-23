@@ -136,25 +136,24 @@ impl Entry {
             .map(|asset| File { tree: if trees.contains(&asset.name) { tree(asset.bytes) } else { 0 }, name: asset.name, bytes: asset.bytes })
             .collect();
         let mut sidecars = Vec::new();
-        if let Some(source) = bundle::dspark_source(id)? {
+        for source in bundle::all_sidecars(id)? {
             let bytes = source.asset.bytes;
-            sidecars.push(Sidecar { kind: Extra::Dspark, label: "DSpark drafter", purpose: "faster replies", file: source.asset.name,
-                                    download: bytes, kept: bytes, tree: tree(bytes), scratch: 0 });
-        }
-        if let Some(source) = bundle::dflash_gguf_source(id)? {
-            let bytes = source.asset.bytes;
-            sidecars.push(Sidecar { kind: Extra::Dflash, label: "DFlash2 drafter", purpose: "faster replies", file: source.asset.name,
-                                    download: bytes, kept: bytes, tree: tree(bytes), scratch: 0 });
-        }
-        if let Some(source) = bundle::mtp_gguf_source(id)? {
-            let bytes = source.asset.bytes;
-            sidecars.push(Sidecar { kind: Extra::Mtp, label: "MTP drafter", purpose: "faster replies", file: source.asset.name,
-                                    download: bytes, kept: bytes, tree: tree(bytes), scratch: 0 });
-        }
-        if let Some(source) = bundle::mmproj_source(id)? {
-            let bytes = source.asset.bytes;
-            sidecars.push(Sidecar { kind: Extra::Vision, label: "vision encoder", purpose: "image input", file: source.asset.name,
-                                    download: bytes, kept: bytes, tree: tree(bytes), scratch: 0 });
+            let (kind, label, purpose) = match source.kind {
+                bundle::SidecarKind::Dspark => (Extra::Dspark, "DSpark drafter", "faster replies"),
+                bundle::SidecarKind::Dflash => (Extra::Dflash, "DFlash2 drafter", "faster replies"),
+                bundle::SidecarKind::Mtp => (Extra::Mtp, "MTP drafter", "faster replies"),
+                bundle::SidecarKind::Mmproj => (Extra::Vision, "vision encoder", "image input"),
+            };
+            sidecars.push(Sidecar {
+                kind,
+                label,
+                purpose,
+                file: source.asset.name,
+                download: bytes,
+                kept: bytes,
+                tree: tree(bytes),
+                scratch: 0,
+            });
         }
         if let Some(source) = bundle::vision_source(id)? {
             let tensors = source.tensors.iter().map(|tensor| tensor.bytes).sum();
@@ -281,13 +280,16 @@ impl Entry {
         let mut present: u64 = self.files.iter().map(|file| on_disk(&path(&file.name), file.bytes) + if file.tree > 0 { tree_of(&file.name, file.bytes) } else { 0 }).sum();
         for sidecar in self.chosen(chosen) {
             let places = match sidecar.kind {
-                Extra::Dspark => bundle::dspark_directories(&place.bundle),
-                // (Qwen3.8's serves every quantization, from the folder above theirs)
-                // (Inkling-2-Mini's / Muse-Glimmer's projector: in the bundle's mmproj folder or beside it)
-                Extra::Vision => [Some(place.bundle.clone()), place.bundle.parent().map(Path::to_path_buf)].into_iter().flatten()
-                    .chain(bundle::mmproj_directories(&place.bundle)).collect(),
-                Extra::Dflash if self.id.is_on_demand() => bundle::dflash_gguf_directories(&place.bundle),
-                Extra::Mtp if self.id.is_on_demand() => bundle::mtp_gguf_directories(&place.bundle),
+                Extra::Dspark => bundle::SidecarKind::Dspark.directories(&place.bundle),
+                // (Qwen3.8's serves every quantization, from the folder above theirs;
+                //  on-demand projectors live in mmproj/ or beside the bundle)
+                Extra::Vision => [Some(place.bundle.clone()), place.bundle.parent().map(Path::to_path_buf)]
+                    .into_iter()
+                    .flatten()
+                    .chain(bundle::SidecarKind::Mmproj.directories(&place.bundle))
+                    .collect(),
+                Extra::Dflash if self.id.is_on_demand() => bundle::SidecarKind::Dflash.directories(&place.bundle),
+                Extra::Mtp if self.id.is_on_demand() => bundle::SidecarKind::Mtp.directories(&place.bundle),
                 Extra::Mtp | Extra::Dflash => vec![place.drafter.clone()],
             };
             present += places.iter().map(|directory| on_disk(&directory.join(&sidecar.file), sidecar.kept)).max().unwrap_or(0);

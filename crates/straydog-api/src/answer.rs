@@ -15,7 +15,7 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use futures::stream::{self, StreamExt};
 use serde_json::{json, Map, Value};
-use straydog_engine::reply::{dsml_calls_at_end, InklingSplitter, Markup, MuseControl, MuseGlimmerSplitter, NemoChonkSplitter, NemoControl, ReasoningSplitter, StopMatcher, ToolCall, ToolCallSplitter, ToolPiece};
+use straydog_engine::reply::{MuseControl, NemoControl, ReplySplitter, SplitOutput, StopMatcher, ToolCall, ToolPiece};
 
 use crate::request::Shape;
 use crate::{ApiError, Generation};
@@ -32,27 +32,8 @@ const QUIET: Duration = Duration::from_secs(5);
 pub(crate) async fn respond(generation: Generation, shape: Shape, model: &str) -> Result<Response, ApiError> {
     let reply = Reply {
         stop: StopMatcher::new(&shape.stops),
-        // (DeepSeek-V4.1's, Qwen4's, and Qwen3.8's workers mark reasoning's end at the template's own `</think>` added token)
-        reasoning: match shape.markup {
-            Markup::Dsml | Markup::Qwen4 | Markup::Qwen => ReasoningSplitter::with_markup(shape.thinking, shape.markup).ending_by_token(),
-            // (Inkling-2-Mini's, NemoChonk's, and Muse-Glimmer's segments are split by their own splitters)
-            Markup::Inkling | Markup::NemoChonk | Markup::MuseGlimmer => ReasoningSplitter::with_markup(false, Markup::Qwen),
-        },
-        inkling: (shape.markup == Markup::Inkling).then(InklingSplitter::new),
-        nemochonk: (shape.markup == Markup::NemoChonk).then(|| {
-            let splitter = NemoChonkSplitter::new();
-            if shape.tool_writing { splitter.writing() } else { splitter }
-        }),
-        muse: (shape.markup == Markup::MuseGlimmer).then(|| {
-            let splitter = MuseGlimmerSplitter::new(shape.tools.as_ref());
-            if shape.tool_writing { splitter.writing() } else { splitter }
-        }),
-        tools: {
-            let tools = ToolCallSplitter::with_markup(shape.tools.as_ref(), shape.markup);
-            if shape.tool_writing { tools.writing() } else { tools }
-        },
+        splitter: ReplySplitter::new(shape.markup, shape.thinking, shape.tools.as_ref(), shape.tool_writing),
         calls: Vec::new(),
-        open_thought: (shape.markup == Markup::Dsml && shape.thinking && shape.tools.is_some()).then(String::new),
     };
     let mut completion = Completion { generation, reply, said: tokio::time::Instant::now() };
     let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
@@ -89,19 +70,21 @@ enum Delta {
 /// Raw template text in, message deltas out.
 struct Reply {
     stop: StopMatcher,
-    reasoning: ReasoningSplitter,
-    tools: ToolCallSplitter,
+    splitter: ReplySplitter,
     /// The tool calls, once the text has ended.
     calls: Vec<ToolCall>,
-    /// Inkling-2-Mini's reply, split by its own segment tokens in place of `reasoning` and `tools`.
-    inkling: Option<InklingSplitter>,
-    /// NemoChonk's reply, split by `[THINK]`/`[/THINK]`/`[TOOL_CALLS]`/`[ARGS]` in place of `reasoning` and `tools`.
-    nemochonk: Option<NemoChonkSplitter>,
-    /// Muse-Glimmer's reply, split by `<|start|>`/`<|message|>`/`<|eom|>`/`<|eot|>` and ATEM XML.
-    muse: Option<MuseGlimmerSplitter>,
-    /// A DSML reply's reasoning while it has not ended, where tools were offered: if the reply ends there on a whole block of tool calls
-    /// (the model wrote its calls in its thinking and no `</think>` before them), those calls are taken as the reply's ([`dsml_calls_at_end`]).
-    open_thought: Option<String>,
+}
+
+fn push_split_deltas(deltas: &mut Vec<Delta>, out: SplitOutput) {
+    if !out.thought.is_empty() {
+        deltas.push(Delta::Reasoning(out.thought));
+    }
+    if !out.content.is_empty() {
+        deltas.push(Delta::Content(out.content));
+    }
+    if !out.writing.is_empty() {
+        deltas.push(Delta::Writing(out.writing));
+    }
 }
 
 impl Reply {
@@ -111,215 +94,49 @@ impl Reply {
     }
 
     fn split(&mut self, text: &str) -> Vec<Delta> {
-        if let Some(inkling) = self.inkling.as_mut() {
-            let (content, thought) = inkling.feed(text);
-            let mut deltas = Vec::new();
-            if !thought.is_empty() {
-                deltas.push(Delta::Reasoning(thought));
-            }
-            if !content.is_empty() {
-                deltas.push(Delta::Content(content));
-            }
-            return deltas;
-        }
-        if let Some(nemo) = self.nemochonk.as_mut() {
-            let (content, thought) = nemo.feed_text(text);
-            let mut deltas = Vec::new();
-            if !thought.is_empty() {
-                deltas.push(Delta::Reasoning(thought));
-            }
-            if !content.is_empty() {
-                deltas.push(Delta::Content(content));
-            }
-            let writing = nemo.take_pieces();
-            if !writing.is_empty() {
-                deltas.push(Delta::Writing(writing));
-            }
-            return deltas;
-        }
-        if let Some(muse) = self.muse.as_mut() {
-            let (content, thought) = muse.feed_text(text);
-            let mut deltas = Vec::new();
-            if !thought.is_empty() {
-                deltas.push(Delta::Reasoning(thought));
-            }
-            if !content.is_empty() {
-                deltas.push(Delta::Content(content));
-            }
-            let writing = muse.take_pieces();
-            if !writing.is_empty() {
-                deltas.push(Delta::Writing(writing));
-            }
-            return deltas;
-        }
-        let (content, thought) = self.reasoning.feed(text);
-        let content = self.tools.feed(&content);
         let mut deltas = Vec::new();
-        if !thought.is_empty() {
-            if let Some(open) = self.open_thought.as_mut() {
-                open.push_str(&thought);
-            }
-            deltas.push(Delta::Reasoning(thought));
-        }
-        if !content.is_empty() {
-            deltas.push(Delta::Content(content));
-        }
-        let writing = self.tools.take_pieces();
-        if !writing.is_empty() {
-            deltas.push(Delta::Writing(writing));
-        }
+        push_split_deltas(&mut deltas, self.splitter.feed(text));
         deltas
     }
 
     /// The reasoning's end the worker saw: the text the stop strings held, then the reasoning's,
     /// as reasoning.
     fn end_reasoning(&mut self) -> Vec<Delta> {
-        self.open_thought = None;
         let held = self.stop.finish();
         let mut deltas = self.split(&held);
-        let thought = self.reasoning.end();
-        if !thought.is_empty() {
-            deltas.push(Delta::Reasoning(thought));
-        }
+        push_split_deltas(&mut deltas, self.splitter.end_reasoning());
         deltas
     }
 
     fn nemo_control(&mut self, ctrl: NemoControl) -> Vec<Delta> {
         let held = self.stop.finish();
         let mut deltas = self.split(&held);
-        if let Some(nemo) = self.nemochonk.as_mut() {
-            let (content, thought) = nemo.control(ctrl);
-            if !thought.is_empty() {
-                deltas.push(Delta::Reasoning(thought));
-            }
-            if !content.is_empty() {
-                deltas.push(Delta::Content(content));
-            }
-            let writing = nemo.take_pieces();
-            if !writing.is_empty() {
-                deltas.push(Delta::Writing(writing));
-            }
-        }
+        push_split_deltas(&mut deltas, self.splitter.nemo_control(ctrl));
         deltas
     }
 
     fn muse_control(&mut self, ctrl: MuseControl) -> Vec<Delta> {
         let held = self.stop.finish();
         let mut deltas = self.split(&held);
-        if let Some(muse) = self.muse.as_mut() {
-            let (content, thought) = muse.control(ctrl);
-            if !thought.is_empty() {
-                deltas.push(Delta::Reasoning(thought));
-            }
-            if !content.is_empty() {
-                deltas.push(Delta::Content(content));
-            }
-            let writing = muse.take_pieces();
-            if !writing.is_empty() {
-                deltas.push(Delta::Writing(writing));
-            }
-        }
+        push_split_deltas(&mut deltas, self.splitter.muse_control(ctrl));
         deltas
     }
 
     /// Everything still held back once the text has ended (`cut`: by a token limit, not the model).
     fn finish(&mut self, cut: bool) -> Vec<Delta> {
-        self.tools.cut = cut || self.stop.stopped;
         let held = self.stop.finish();
         let mut deltas = self.split(&held);
-        if let Some(inkling) = self.inkling.as_mut() {
-            let (content, thought, calls) = inkling.finish();
-            if inkling.dropped > 0 {
-                eprintln!("WARN Straydog released {} tool call(s) of a reply as text: their JSON did not parse", inkling.dropped);
-            }
-            if !thought.is_empty() {
-                deltas.push(Delta::Reasoning(thought));
-            }
-            if !content.is_empty() {
-                deltas.push(Delta::Content(content));
-            }
-            if !calls.is_empty() {
-                self.calls = calls.clone();
-                deltas.push(Delta::Calls(calls));
-            }
-            return deltas;
+        let fin = self.splitter.finish(cut || self.stop.stopped);
+        for warning in fin.warnings {
+            eprintln!("WARN {warning}");
         }
-        if let Some(nemo) = self.nemochonk.as_mut() {
-            let (content, thought, calls) = nemo.finish();
-            if nemo.dropped > 0 {
-                eprintln!("WARN Straydog released {} tool call(s) of a reply as text: their JSON did not parse", nemo.dropped);
-            }
-            if !thought.is_empty() {
-                deltas.push(Delta::Reasoning(thought));
-            }
-            if !content.is_empty() {
-                deltas.push(Delta::Content(content));
-            }
-            if !calls.is_empty() {
-                self.calls = calls.clone();
-                deltas.push(Delta::Calls(calls));
-            }
-            return deltas;
-        }
-        if let Some(muse) = self.muse.as_mut() {
-            let (content, thought, calls) = muse.finish();
-            if muse.dropped > 0 {
-                eprintln!("WARN Straydog released {} tool call(s) of a reply as text: their ATEM XML did not parse", muse.dropped);
-            }
-            if !thought.is_empty() {
-                deltas.push(Delta::Reasoning(thought));
-            }
-            if !content.is_empty() {
-                deltas.push(Delta::Content(content));
-            }
-            if !calls.is_empty() {
-                self.calls = calls.clone();
-                deltas.push(Delta::Calls(calls));
-            }
-            return deltas;
-        }
-        let thought = self.reasoning.finish();
-        if !thought.is_empty() {
-            if let Some(open) = self.open_thought.as_mut() {
-                open.push_str(&thought);
-            }
-            deltas.push(Delta::Reasoning(thought));
-        }
-        // (a reply that ended in its thinking on a whole block of calls: the block goes to the calls, as if after `</think>`; its text was
-        // sent as reasoning, and stays so; if the block does not parse into calls, never re-emit it as duplicate content)
-        let mut rescued_open_thought = false;
-        let mut rescued_bytes = 0usize;
-        if let Some(open) = self.open_thought.take().filter(|_| !cut && !self.stop.stopped) {
-            if let Some(start) = dsml_calls_at_end(&open) {
-                let block = &open[start..];
-                let block = if block.starts_with("\n\n") { block.to_string() } else { format!("\n\n{block}") };
-                let _ = self.tools.feed(&block);
-                rescued_open_thought = true;
-                rescued_bytes = block.len();
-            }
-        }
-        let (late, calls) = self.tools.finish();
-        if rescued_open_thought && !calls.is_empty() {
-            eprintln!("WARN Straydog took the tool calls a reply wrote in its unclosed reasoning ({rescued_bytes} bytes of markup)");
-        }
-        if self.tools.dropped > 0 {
-            eprintln!("WARN Straydog dropped {} malformed tool call(s) of a reply and kept {}", self.tools.dropped, calls.len());
-        }
-        if self.tools.repaired {
-            eprintln!("WARN Straydog repaired the tool-call markup of a reply: {} call(s)", calls.len());
-        }
-        if self.tools.unread && !rescued_open_thought {
-            eprintln!("WARN Straydog read no tool call in a reply's tool-call markup and released it as text");
-        }
-        if self.tools.left_out > 0 {
-            eprintln!("WARN Straydog left out a tool call the reply was cut in ({} bytes of markup): neither run nor sent as text", self.tools.left_out);
-        }
-        if !late.is_empty() && !rescued_open_thought {
-            deltas.push(Delta::Content(late));
-        }
-        if !calls.is_empty() {
-            self.calls = calls.clone();
-            deltas.push(Delta::Calls(calls));
+        push_split_deltas(
+            &mut deltas,
+            SplitOutput { content: fin.content, thought: fin.thought, writing: fin.writing },
+        );
+        if !fin.calls.is_empty() {
+            self.calls = fin.calls.clone();
+            deltas.push(Delta::Calls(fin.calls));
         }
         deltas
     }

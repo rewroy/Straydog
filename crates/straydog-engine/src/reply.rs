@@ -2960,6 +2960,219 @@ impl MuseGlimmerSplitter {
     }
 }
 
+/// Incremental output of [`ReplySplitter::feed`] or a control event.
+#[derive(Debug, Default)]
+pub struct SplitOutput {
+    pub content: String,
+    pub thought: String,
+    pub writing: Vec<ToolPiece>,
+}
+
+/// Final flushed output of [`ReplySplitter::finish`].
+#[derive(Debug, Default)]
+pub struct FinishOutput {
+    pub content: String,
+    pub thought: String,
+    pub writing: Vec<ToolPiece>,
+    pub calls: Vec<ToolCall>,
+    /// Human-readable warnings (dropped/repaired/rescued tool calls) for stderr logging.
+    pub warnings: Vec<String>,
+}
+
+/// Unified reply splitter over every supported [`Markup`] family.
+pub enum ReplySplitter {
+    Standard {
+        reasoning: ReasoningSplitter,
+        tools: ToolCallSplitter,
+        /// DSML unclosed reasoning buffer for rescuing end-of-reply tool calls.
+        open_thought: Option<String>,
+    },
+    Inkling(InklingSplitter),
+    NemoChonk(NemoChonkSplitter),
+    MuseGlimmer(MuseGlimmerSplitter),
+}
+
+impl ReplySplitter {
+    pub fn new(markup: Markup, thinking: bool, tools: Option<&Value>, tool_writing: bool) -> Self {
+        match markup {
+            Markup::Inkling => Self::Inkling(InklingSplitter::new()),
+            Markup::NemoChonk => {
+                let splitter = NemoChonkSplitter::new();
+                Self::NemoChonk(if tool_writing { splitter.writing() } else { splitter })
+            }
+            Markup::MuseGlimmer => {
+                let splitter = MuseGlimmerSplitter::new(tools);
+                Self::MuseGlimmer(if tool_writing { splitter.writing() } else { splitter })
+            }
+            Markup::Dsml | Markup::Qwen4 | Markup::Qwen => {
+                let reasoning = ReasoningSplitter::with_markup(thinking, markup).ending_by_token();
+                let tc = ToolCallSplitter::with_markup(tools, markup);
+                let tc = if tool_writing { tc.writing() } else { tc };
+                let open_thought = (markup == Markup::Dsml && thinking && tools.is_some()).then(String::new);
+                Self::Standard { reasoning, tools: tc, open_thought }
+            }
+        }
+    }
+
+    pub fn feed(&mut self, text: &str) -> SplitOutput {
+        match self {
+            Self::Inkling(s) => {
+                let (content, thought) = s.feed(text);
+                SplitOutput { content, thought, writing: Vec::new() }
+            }
+            Self::NemoChonk(s) => {
+                let (content, thought) = s.feed_text(text);
+                SplitOutput { content, thought, writing: s.take_pieces() }
+            }
+            Self::MuseGlimmer(s) => {
+                let (content, thought) = s.feed_text(text);
+                SplitOutput { content, thought, writing: s.take_pieces() }
+            }
+            Self::Standard { reasoning, tools, open_thought } => {
+                let (content, thought) = reasoning.feed(text);
+                let content = tools.feed(&content);
+                if !thought.is_empty() {
+                    if let Some(open) = open_thought.as_mut() {
+                        open.push_str(&thought);
+                    }
+                }
+                SplitOutput { content, thought, writing: tools.take_pieces() }
+            }
+        }
+    }
+
+    pub fn end_reasoning(&mut self) -> SplitOutput {
+        match self {
+            Self::Standard { reasoning, open_thought, .. } => {
+                *open_thought = None;
+                SplitOutput { content: String::new(), thought: reasoning.end(), writing: Vec::new() }
+            }
+            _ => SplitOutput::default(),
+        }
+    }
+
+    pub fn nemo_control(&mut self, ctrl: NemoControl) -> SplitOutput {
+        match self {
+            Self::NemoChonk(s) => {
+                let (content, thought) = s.control(ctrl);
+                SplitOutput { content, thought, writing: s.take_pieces() }
+            }
+            _ => SplitOutput::default(),
+        }
+    }
+
+    pub fn muse_control(&mut self, ctrl: MuseControl) -> SplitOutput {
+        match self {
+            Self::MuseGlimmer(s) => {
+                let (content, thought) = s.control(ctrl);
+                SplitOutput { content, thought, writing: s.take_pieces() }
+            }
+            _ => SplitOutput::default(),
+        }
+    }
+
+    pub fn finish(&mut self, cut: bool) -> FinishOutput {
+        let mut out = FinishOutput::default();
+        match self {
+            Self::Inkling(s) => {
+                let (content, thought, calls) = s.finish();
+                if s.dropped > 0 {
+                    out.warnings.push(format!(
+                        "Straydog released {} tool call(s) of a reply as text: their JSON did not parse",
+                        s.dropped
+                    ));
+                }
+                out.content = content;
+                out.thought = thought;
+                out.calls = calls;
+            }
+            Self::NemoChonk(s) => {
+                let (content, thought, calls) = s.finish();
+                if s.dropped > 0 {
+                    out.warnings.push(format!(
+                        "Straydog released {} tool call(s) of a reply as text: their JSON did not parse",
+                        s.dropped
+                    ));
+                }
+                out.content = content;
+                out.thought = thought;
+                out.writing = s.take_pieces();
+                out.calls = calls;
+            }
+            Self::MuseGlimmer(s) => {
+                let (content, thought, calls) = s.finish();
+                if s.dropped > 0 {
+                    out.warnings.push(format!(
+                        "Straydog released {} tool call(s) of a reply as text: their ATEM XML did not parse",
+                        s.dropped
+                    ));
+                }
+                out.content = content;
+                out.thought = thought;
+                out.writing = s.take_pieces();
+                out.calls = calls;
+            }
+            Self::Standard { reasoning, tools, open_thought } => {
+                tools.cut = cut;
+                let thought = reasoning.finish();
+                if !thought.is_empty() {
+                    if let Some(open) = open_thought.as_mut() {
+                        open.push_str(&thought);
+                    }
+                    out.thought = thought;
+                }
+                let mut rescued_open_thought = false;
+                let mut rescued_bytes = 0usize;
+                if let Some(open) = open_thought.take().filter(|_| !cut) {
+                    if let Some(start) = dsml_calls_at_end(&open) {
+                        let block = &open[start..];
+                        let block = if block.starts_with("\n\n") { block.to_string() } else { format!("\n\n{block}") };
+                        let _ = tools.feed(&block);
+                        rescued_open_thought = true;
+                        rescued_bytes = block.len();
+                    }
+                }
+                let (late, calls) = tools.finish();
+                if rescued_open_thought && !calls.is_empty() {
+                    out.warnings.push(format!(
+                        "Straydog took the tool calls a reply wrote in its unclosed reasoning ({rescued_bytes} bytes of markup)"
+                    ));
+                }
+                if tools.dropped > 0 {
+                    out.warnings.push(format!(
+                        "Straydog dropped {} malformed tool call(s) of a reply and kept {}",
+                        tools.dropped,
+                        calls.len()
+                    ));
+                }
+                if tools.repaired {
+                    out.warnings.push(format!(
+                        "Straydog repaired the tool-call markup of a reply: {} call(s)",
+                        calls.len()
+                    ));
+                }
+                if tools.unread && !rescued_open_thought {
+                    out.warnings.push(
+                        "Straydog read no tool call in a reply's tool-call markup and released it as text".into(),
+                    );
+                }
+                if tools.left_out > 0 {
+                    out.warnings.push(format!(
+                        "Straydog left out a tool call the reply was cut in ({} bytes of markup): neither run nor sent as text",
+                        tools.left_out
+                    ));
+                }
+                if !late.is_empty() && !rescued_open_thought {
+                    out.content = late;
+                }
+                out.writing = tools.take_pieces();
+                out.calls = calls;
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod muse_glimmer_tests {
     use super::*;

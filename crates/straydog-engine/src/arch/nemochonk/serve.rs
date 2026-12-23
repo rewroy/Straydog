@@ -256,13 +256,27 @@ impl served::Engines for Engines {
         self.vision.is_some()
     }
 
-    fn encode_nemo(&mut self, images: &[&nemo_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
+    fn encode_vision(&mut self, images: &[served::VisionInput<'_>]) -> Result<Vec<Vec<f32>>, String> {
         let encoder = self
             .vision
             .as_ref()
             .ok_or("NemoChonk vision encoder (mmproj) is not loaded")?;
+        let prepared: Vec<&nemo_vision::Prepared> = images
+            .iter()
+            .map(|img| match img {
+                served::VisionInput::Nemo(p) => Ok(*p),
+                _ => Err("NemoChonk vision encoder received incompatible image input".into()),
+            })
+            .collect::<Result<_, String>>()?;
         let (gpu, scratch) = self.engines[0].gpu0_and_vision_scratch();
-        encoder.encode_all_on(gpu, scratch, images, self.half_gemm)
+        encoder.encode_all_on(gpu, scratch, &prepared, self.half_gemm)
+    }
+
+    fn prefix_layout(&self, placement: &serde_json::Value) -> String {
+        format!(
+            "nemochonk checkpoint 2 mode {} devices {} mtp {}",
+            placement["mode"], placement["devices"], placement["mtp"]["drafts"]
+        )
     }
 
     fn set_images(&mut self, spans: Vec<(usize, Arc<Vec<f32>>)>) {

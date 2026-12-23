@@ -292,8 +292,15 @@ impl served::Engines for Engines {
         self.engines[0].vision()
     }
 
-    fn encode_images(&mut self, images: &[crate::vision::Patches]) -> Result<Vec<Vec<f32>>, String> {
-        self.engines[0].encode_images(images)
+    fn encode_vision(&mut self, images: &[served::VisionInput<'_>]) -> Result<Vec<Vec<f32>>, String> {
+        let patches: Vec<crate::vision::Patches> = images
+            .iter()
+            .map(|img| match img {
+                served::VisionInput::DeepSeek(p) => Ok((*p).clone()),
+                _ => Err("DeepSeek-V4.1 vision encoder received incompatible image input".into()),
+            })
+            .collect::<Result<_, String>>()?;
+        self.engines[0].encode_images(&patches)
     }
 
     fn set_images(&mut self, spans: Vec<(usize, std::sync::Arc<Vec<f32>>)>) {

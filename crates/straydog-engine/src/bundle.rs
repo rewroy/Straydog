@@ -1,6 +1,31 @@
 //! The pinned model bundles: every shard, resource and the drafter by size and SHA-256.
 
+use std::sync::OnceLock;
+
 use serde_json::Value;
+
+/// Parse and cache an embedded JSON manifest once per process.
+fn cached_json(cell: &'static OnceLock<Value>, raw: &'static str) -> Result<&'static Value, String> {
+    if let Some(value) = cell.get() {
+        return Ok(value);
+    }
+    let parsed: Value = serde_json::from_str(raw).map_err(|exc| exc.to_string())?;
+    let _ = cell.set(parsed);
+    Ok(cell.get().expect("initialized OnceLock"))
+}
+
+/// Parse and cache a slice of embedded JSON manifests once per process.
+fn cached_json_list(cell: &'static OnceLock<Vec<Value>>, raws: &'static [&'static str]) -> Result<&'static [Value], String> {
+    if let Some(values) = cell.get() {
+        return Ok(values.as_slice());
+    }
+    let parsed: Vec<Value> = raws
+        .iter()
+        .map(|raw| serde_json::from_str(raw).map_err(|exc| exc.to_string()))
+        .collect::<Result<_, _>>()?;
+    let _ = cell.set(parsed);
+    Ok(cell.get().expect("initialized OnceLock").as_slice())
+}
 
 /// Qwen3.8-Flash-Next's manifest, compiled in: a binary authenticates exactly the bundles it was tested with.
 pub const MANIFEST: &str = include_str!("assets.json");
@@ -432,13 +457,14 @@ pub struct Bundle {
 }
 
 /// The manifest pinning a model's bundles that are loaded whole (the `qwen4exp` models'), parsed and checked.
-fn whole_manifest(id: Id) -> Result<Value, String> {
-    let text = match id.model {
-        MODEL => MANIFEST,
-        QWEN4 => QWEN4_MANIFEST,
+fn whole_manifest(id: Id) -> Result<&'static Value, String> {
+    static QWEN38_CACHE: OnceLock<Value> = OnceLock::new();
+    static QWEN4_CACHE: OnceLock<Value> = OnceLock::new();
+    let manifest = match id.model {
+        MODEL => cached_json(&QWEN38_CACHE, MANIFEST)?,
+        QWEN4 => cached_json(&QWEN4_CACHE, QWEN4_MANIFEST)?,
         _ => return Err(format!("{id} is not a bundle loaded whole")),
     };
-    let manifest: Value = serde_json::from_str(text).map_err(|exc| exc.to_string())?;
     if manifest["schema"] != 1 || manifest["model"] != id.model {
         return Err("unsupported Straydog model manifest".into());
     }
@@ -513,7 +539,8 @@ pub fn footprint(id: Id) -> Result<Footprint, String> {
     if id.is_local() {
         return local(id).map(|local| local.footprint).ok_or_else(|| format!("{id} is not registered"));
     }
-    let table: Value = serde_json::from_str(FOOTPRINTS).map_err(|exc| exc.to_string())?;
+    static FOOTPRINTS_CACHE: OnceLock<Value> = OnceLock::new();
+    let table = cached_json(&FOOTPRINTS_CACHE, FOOTPRINTS)?;
     let entry = table["bundles"].get(id.model).and_then(|providers| providers.get(id.provider)).and_then(|bundles| bundles.get(id.quant))
         .ok_or_else(|| format!("no footprint pinned for {id}"))?;
     let bytes = |key: &str| entry[key].as_u64().ok_or_else(|| format!("footprint of {id} without {key}"));
@@ -531,7 +558,8 @@ pub fn footprint(id: Id) -> Result<Footprint, String> {
 
 /// The pinned chunk digests of the file whose whole SHA-256 is `sha256`, if any.
 pub fn chunk_digests(sha256: &str) -> Result<Option<Vec<String>>, String> {
-    let chunks: Value = serde_json::from_str(CHUNKS).map_err(|exc| exc.to_string())?;
+    static CHUNKS_CACHE: OnceLock<Value> = OnceLock::new();
+    let chunks = cached_json(&CHUNKS_CACHE, CHUNKS)?;
     if chunks["chunk_bytes"].as_u64() != Some(crate::digest::CHUNK_BYTES) {
         return Err("unsupported Straydog chunk digests".into());
     }
@@ -545,7 +573,8 @@ pub fn chunk_digests(sha256: &str) -> Result<Option<Vec<String>>, String> {
 
 /// The pinned fs-verity digest (hex) of the file whose whole SHA-256 is `sha256`, if any.
 pub fn verity_digest(sha256: &str) -> Result<Option<String>, String> {
-    let table: Value = serde_json::from_str(VERITY).map_err(|exc| exc.to_string())?;
+    static VERITY_CACHE: OnceLock<Value> = OnceLock::new();
+    let table = cached_json(&VERITY_CACHE, VERITY)?;
     if table["block_bytes"].as_u64() != Some(crate::verity::BLOCK as u64) {
         return Err("unsupported Straydog verity digests".into());
     }
@@ -774,17 +803,8 @@ pub fn verity_files_in(root: &std::path::Path, id: Id) -> Result<Vec<(std::path:
     if let Some(vision) = vision_source(id)?.filter(|vision| root.join(&vision.asset.name).is_file()) {
         files.push((root.join(&vision.asset.name), vision.asset, vision.verity));
     }
-    if let Some((dspark, path)) = dspark_in(root, id)? {
-        files.push((path, dspark.asset, dspark.verity));
-    }
-    if let Some((dflash, path)) = dflash_gguf_in(root, id)? {
-        files.push((path, dflash.asset, dflash.verity));
-    }
-    if let Some((mtp, path)) = mtp_gguf_in(root, id)? {
-        files.push((path, mtp.asset, mtp.verity));
-    }
-    if let Some((mmproj, path)) = mmproj_in(root, id)? {
-        files.push((path, mmproj.asset, mmproj.verity));
+    for (sidecar, path) in all_sidecars_in(root, id)? {
+        files.push((path, sidecar.asset, sidecar.verity));
     }
     Ok(files)
 }
@@ -819,9 +839,9 @@ pub fn vision_source(id: Id) -> Result<Option<VisionSource>, String> {
     if !id.is_on_demand() || id.is_local() {
         return Ok(None);
     }
+    static VISION_CACHE: OnceLock<Vec<Value>> = OnceLock::new();
     let pins = on_demand(id)?;
-    for raw in VISION_MANIFESTS {
-        let manifest: Value = serde_json::from_str(raw).map_err(|exc| exc.to_string())?;
+    for manifest in cached_json_list(&VISION_CACHE, VISION_MANIFESTS)? {
         if manifest["model"] != pins.model.as_str() || manifest["architecture"] != pins.architecture.as_str() {
             continue;
         }
@@ -854,256 +874,90 @@ pub fn vision_source(id: Id) -> Result<Option<VisionSource>, String> {
 
 /// The GGUF `general.architecture` of DeepSeek-V4.1's DSpark drafter file.
 pub const DSPARK_ARCHITECTURE: &str = "dflash";
-
 /// The directory beside (or inside) a model's directory that holds its DSpark drafter.
 pub const DSPARK_DIRECTORY: &str = "dspark";
-
-/// The pins of DeepSeek-V4.1's DSpark drafter: Unsloth's Q8_0 GGUF of the three-stage block drafter
-/// (`mtp.0..2`) of the official checkpoint, pinned by size, SHA-256 (the repository's LFS oid) and
-/// fs-verity digest. A file of its own with tensor names of its own, so it opens apart from the
-/// shards ([`DsparkSource::pins`]). Optional: a model without the file drafts from its own text.
-#[derive(Debug, Clone)]
-pub struct DsparkSource {
-    pub model: String,
-    pub asset: Asset,
-    pub verity: String,
-    pub repository: String,
-    pub revision: String,
-    /// The file's path in the repository.
-    pub path: String,
-}
-
-const DSPARK_MANIFESTS: &[&str] = &[
-    include_str!("assets_deepseek41_1214_dspark.json"),
-    include_str!("assets_deepseek41_dspark.json"),
-    include_str!("assets_inkling2_dspark.json"),
-];
-
-impl DsparkSource {
-    /// The drafter as a bundle of one shard, to open ([`crate::pinned::Pinned::open`]) from the
-    /// directory it lies in.
-    pub fn pins(&self) -> OnDemand {
-        OnDemand {
-            model: self.model.clone(), architecture: DSPARK_ARCHITECTURE.into(), quantization: "DSpark".into(),
-            shards: vec![self.asset.clone()], verity: vec![self.verity.clone()], resources: Vec::new(), sidecars: Vec::new(),
-        }
-    }
-}
-
-/// The DSpark drafter pinned for an on-demand bundle, if it has one.
-pub fn dspark_source(id: Id) -> Result<Option<DsparkSource>, String> {
-    if !id.is_on_demand() || id.is_local() {
-        return Ok(None);
-    }
-    let pins = on_demand(id)?;
-    for raw in DSPARK_MANIFESTS {
-        let manifest: Value = serde_json::from_str(raw).map_err(|exc| exc.to_string())?;
-        // (the model's drafter, whatever the bundle's provider and quantization: it only proposes, and every draft is verified)
-        if manifest["model"] != pins.model.as_str() || manifest["architecture"] != pins.architecture.as_str() {
-            continue;
-        }
-        let dspark = &manifest["dspark"];
-        let incomplete = "manifest DSpark source incomplete";
-        if manifest["schema"] != 1 || dspark["kind"] != "dspark" || dspark["architecture"] != DSPARK_ARCHITECTURE {
-            return Err("unsupported Straydog DSpark manifest".into());
-        }
-        let text = |value: &Value| value.as_str().map(str::to_string).ok_or(incomplete);
-        return Ok(Some(DsparkSource {
-            model: text(&manifest["model"])?,
-            asset: asset(dspark)?,
-            verity: verity_of(dspark)?,
-            repository: text(&dspark["repository"])?,
-            revision: text(&dspark["revision"])?,
-            path: text(&dspark["source_path"])?,
-        }));
-    }
-    Ok(None)
-}
-
-/// Where a model in `root` keeps its DSpark drafter file: in `root/dspark`, else in a `dspark`
-/// directory beside `root` (a drafter belongs to the model, not to a quantization, so the
-/// directories of one model's quantizations share one).
-pub fn dspark_directories(root: &std::path::Path) -> Vec<std::path::PathBuf> {
-    [Some(root.join(DSPARK_DIRECTORY)), root.parent().map(|parent| parent.join(DSPARK_DIRECTORY))].into_iter().flatten().collect()
-}
-
-/// The DSpark drafter of the model in `root` and the file's path, when one is pinned for the
-/// bundle and there.
-pub fn dspark_in(root: &std::path::Path, id: Id) -> Result<Option<(DsparkSource, std::path::PathBuf)>, String> {
-    let Some(source) = dspark_source(id)? else { return Ok(None) };
-    let found = dspark_directories(root).into_iter().map(|directory| directory.join(&source.asset.name)).find(|path| path.is_file());
-    Ok(found.map(|path| (source, path)))
-}
-
-/// The GGUF `general.architecture` of a vision projector fetched as it is (Inkling-2-Mini's mmproj).
+/// The GGUF `general.architecture` of a vision projector fetched as it is (mmproj).
 pub const MMPROJ_ARCHITECTURE: &str = "clip";
-
-/// The directory beside (or inside) a model's directory that holds its vision projector, as [`DSPARK_DIRECTORY`] its drafter.
+/// The directory beside (or inside) a model's directory that holds its vision projector.
 pub const MMPROJ_DIRECTORY: &str = "mmproj";
-
-/// The pins of a model's vision projector file, fetched as it is from its repository: Inkling-2-Mini's is Unsloth's mmproj-F16.gguf (the
-/// checkpoint's vision tower and merger, its BF16 values as F16). Optional: a model without the file reads no images.
-#[derive(Debug, Clone)]
-pub struct MmprojSource {
-    pub model: String,
-    pub asset: Asset,
-    pub verity: String,
-    pub repository: String,
-    pub revision: String,
-    /// The file's path in the repository.
-    pub path: String,
-}
-
-const MMPROJ_MANIFESTS: &[&str] = &[
-    include_str!("assets_inkling2_mmproj.json"),
-    include_str!("assets_muse_glimmer_mmproj.json"),
-    include_str!("assets_nemochonk_mmproj.json"),
-];
-
-impl MmprojSource {
-    /// The projector as a bundle of one shard, to open ([`crate::pinned::Pinned::open`]) from the directory it lies in.
-    pub fn pins(&self) -> OnDemand {
-        OnDemand {
-            model: self.model.clone(), architecture: MMPROJ_ARCHITECTURE.into(), quantization: "mmproj".into(),
-            shards: vec![self.asset.clone()], verity: vec![self.verity.clone()], resources: Vec::new(), sidecars: Vec::new(),
-        }
-    }
-}
-
-/// The vision projector pinned for an on-demand bundle's model, if it has one (whatever the bundle's quantization).
-pub fn mmproj_source(id: Id) -> Result<Option<MmprojSource>, String> {
-    if !id.is_on_demand() || id.is_local() {
-        return Ok(None);
-    }
-    let pins = on_demand(id)?;
-    for raw in MMPROJ_MANIFESTS {
-        let manifest: Value = serde_json::from_str(raw).map_err(|exc| exc.to_string())?;
-        if manifest["architecture"] != pins.architecture.as_str() {
-            continue;
-        }
-        let mmproj = &manifest["mmproj"];
-        let incomplete = "manifest vision projector source incomplete";
-        if manifest["schema"] != 1 || mmproj["kind"] != "mmproj" || mmproj["architecture"] != MMPROJ_ARCHITECTURE {
-            return Err("unsupported Straydog vision projector manifest".into());
-        }
-        let text = |value: &Value| value.as_str().map(str::to_string).ok_or(incomplete);
-        return Ok(Some(MmprojSource {
-            model: text(&manifest["model"])?,
-            asset: asset(mmproj)?,
-            verity: verity_of(mmproj)?,
-            repository: text(&mmproj["repository"])?,
-            revision: text(&mmproj["revision"])?,
-            path: text(&mmproj["source_path"])?,
-        }));
-    }
-    Ok(None)
-}
-
-/// Where a model in `root` keeps its vision projector: in `root/mmproj` (where a fetch puts it), in an `mmproj` directory beside `root`
-/// (one projector for all of a model's quantizations), or beside the model's GGUF in `root` or the directory above it, where one
-/// downloaded by hand lies (each pinned all the same). The same places as setup's and the app's.
-pub fn mmproj_directories(root: &std::path::Path) -> Vec<std::path::PathBuf> {
-    [Some(root.join(MMPROJ_DIRECTORY)), root.parent().map(|parent| parent.join(MMPROJ_DIRECTORY)), Some(root.to_path_buf()),
-     root.parent().map(std::path::Path::to_path_buf)].into_iter().flatten().collect()
-}
-
-/// The vision projector of the model in `root` and the file's path, when one is pinned for the bundle and there.
-pub fn mmproj_in(root: &std::path::Path, id: Id) -> Result<Option<(MmprojSource, std::path::PathBuf)>, String> {
-    let Some(source) = mmproj_source(id)? else { return Ok(None) };
-    let found = mmproj_directories(root).into_iter().map(|directory| directory.join(&source.asset.name)).find(|path| path.is_file());
-    Ok(found.map(|path| (source, path)))
-}
-
 /// The directory beside (or inside) a model's directory that holds its prebuilt DFlash2 GGUF drafter.
 pub const DFLASH_DIRECTORY: &str = "dflash";
-
-/// The pins of a prebuilt DFlash2 drafter GGUF fetched as it is from its repository (Muse-Glimmer-1.5-30B's).
-#[derive(Debug, Clone)]
-pub struct DflashGgufSource {
-    pub model: String,
-    pub asset: Asset,
-    pub verity: String,
-    pub repository: String,
-    pub revision: String,
-    /// The file's path in the repository.
-    pub path: String,
-}
-
-const DFLASH_GGUF_MANIFESTS: &[&str] = &[include_str!("assets_muse_glimmer_dflash.json")];
-
-impl DflashGgufSource {
-    /// The drafter as a bundle of one shard, to open ([`crate::pinned::Pinned::open`]) from the
-    /// directory it lies in.
-    pub fn pins(&self) -> OnDemand {
-        OnDemand {
-            model: self.model.clone(),
-            architecture: DSPARK_ARCHITECTURE.into(),
-            quantization: "DFlash2".into(),
-            shards: vec![self.asset.clone()],
-            verity: vec![self.verity.clone()],
-            resources: Vec::new(),
-            sidecars: Vec::new(),
-        }
-    }
-}
-
-/// The prebuilt DFlash2 GGUF drafter pinned for an on-demand bundle, if it has one.
-pub fn dflash_gguf_source(id: Id) -> Result<Option<DflashGgufSource>, String> {
-    if !id.is_on_demand() || id.is_local() {
-        return Ok(None);
-    }
-    let pins = on_demand(id)?;
-    for raw in DFLASH_GGUF_MANIFESTS {
-        let manifest: Value = serde_json::from_str(raw).map_err(|exc| exc.to_string())?;
-        if manifest["model"] != pins.model.as_str() || manifest["architecture"] != pins.architecture.as_str() {
-            continue;
-        }
-        let item = &manifest["bundles"][id.quant];
-        if !item.is_object() {
-            continue;
-        }
-        let incomplete = "manifest DFlash2 GGUF source incomplete";
-        if manifest["schema"] != 1 || item["kind"] != "dflash" || item["architecture"] != DSPARK_ARCHITECTURE {
-            return Err("unsupported Straydog DFlash2 GGUF manifest".into());
-        }
-        let text = |value: &Value| value.as_str().map(str::to_string).ok_or(incomplete);
-        let repository = if item["repository"].is_string() { text(&item["repository"])? } else { text(&manifest["repository"])? };
-        let revision = if item["revision"].is_string() { text(&item["revision"])? } else { text(&manifest["revision"])? };
-        return Ok(Some(DflashGgufSource {
-            model: text(&manifest["model"])?,
-            asset: asset(item)?,
-            verity: verity_of(item)?,
-            repository,
-            revision,
-            path: text(&item["source_path"])?,
-        }));
-    }
-    Ok(None)
-}
-
-/// Where a model in `root` keeps its prebuilt DFlash2 GGUF drafter: `root/dflash`, beside `root`, or in `root` itself.
-pub fn dflash_gguf_directories(root: &std::path::Path) -> Vec<std::path::PathBuf> {
-    [Some(root.join(DFLASH_DIRECTORY)), root.parent().map(|parent| parent.join(DFLASH_DIRECTORY)), Some(root.to_path_buf()),
-     root.parent().map(std::path::Path::to_path_buf)].into_iter().flatten().collect()
-}
-
-/// The prebuilt DFlash2 GGUF drafter of the model in `root` and the file's path, when one is pinned and present.
-pub fn dflash_gguf_in(root: &std::path::Path, id: Id) -> Result<Option<(DflashGgufSource, std::path::PathBuf)>, String> {
-    let Some(source) = dflash_gguf_source(id)? else { return Ok(None) };
-    let found = dflash_gguf_directories(root).into_iter().map(|directory| directory.join(&source.asset.name)).find(|path| path.is_file());
-    Ok(found.map(|path| (source, path)))
-}
-
 /// The directory beside (or inside) a model's directory that holds its prebuilt MTP GGUF drafter.
 pub const MTP_DIRECTORY: &str = "mtp";
-
 /// Quantization label of a pinned prebuilt MTP drafter opened via [`crate::pinned::Pinned::open`].
 pub const MTP_QUANTIZATION: &str = "MTP";
 
-/// The pins of a prebuilt MTP drafter GGUF fetched as it is from its repository (NemoChonk's).
-/// Authenticated by size, SHA-256 and fs-verity digest before any tensor reaches the GPU.
+/// Prebuilt GGUF sidecars fetched as-is and authenticated by size, SHA-256 and fs-verity digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SidecarKind {
+    Dspark,
+    Dflash,
+    Mtp,
+    Mmproj,
+}
+
+impl SidecarKind {
+    /// Every prebuilt GGUF sidecar kind, in setup / catalog display order.
+    pub const ALL: [SidecarKind; 4] = [
+        SidecarKind::Dspark,
+        SidecarKind::Dflash,
+        SidecarKind::Mtp,
+        SidecarKind::Mmproj,
+    ];
+
+    /// The dedicated subdirectory name under (or beside) a bundle directory.
+    pub fn directory(self) -> &'static str {
+        match self {
+            SidecarKind::Dspark => DSPARK_DIRECTORY,
+            SidecarKind::Dflash => DFLASH_DIRECTORY,
+            SidecarKind::Mtp => MTP_DIRECTORY,
+            SidecarKind::Mmproj => MMPROJ_DIRECTORY,
+        }
+    }
+
+    /// Quantization label used when opening the sidecar via [`crate::pinned::Pinned::open`].
+    pub fn quantization_label(self) -> &'static str {
+        match self {
+            SidecarKind::Dspark => "DSpark",
+            SidecarKind::Dflash => "DFlash2",
+            SidecarKind::Mtp => MTP_QUANTIZATION,
+            SidecarKind::Mmproj => "mmproj",
+        }
+    }
+
+    /// Whether this sidecar is a speculative drafter (as opposed to a vision projector).
+    pub fn is_drafter(self) -> bool {
+        !matches!(self, SidecarKind::Mmproj)
+    }
+
+    /// Directories searched for this sidecar relative to a bundle's `root`.
+    pub fn directories(self, root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let dir = self.directory();
+        match self {
+            // DSpark lives strictly in `root/dspark` or `../dspark`.
+            SidecarKind::Dspark => [Some(root.join(dir)), root.parent().map(|parent| parent.join(dir))]
+                .into_iter()
+                .flatten()
+                .collect(),
+            // Prebuilt mmproj / DFlash2 / MTP GGUFs may also sit beside the model GGUF in `root` or `root/..`.
+            SidecarKind::Dflash | SidecarKind::Mtp | SidecarKind::Mmproj => [
+                Some(root.join(dir)),
+                root.parent().map(|parent| parent.join(dir)),
+                Some(root.to_path_buf()),
+                root.parent().map(std::path::Path::to_path_buf),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        }
+    }
+}
+
+/// Unified pins of a prebuilt GGUF sidecar (DSpark, DFlash2 GGUF, MTP GGUF, or vision mmproj),
+/// authenticated by size, SHA-256 and fs-verity digest before any tensor reaches the GPU.
 #[derive(Debug, Clone)]
-pub struct MtpGgufSource {
+pub struct SidecarSource {
+    pub kind: SidecarKind,
     pub model: String,
     pub architecture: String,
     pub asset: Asset,
@@ -1114,65 +968,204 @@ pub struct MtpGgufSource {
     pub path: String,
 }
 
-const MTP_GGUF_MANIFESTS: &[&str] = &[include_str!("assets_nemochonk_mtp.json")];
-
-impl MtpGgufSource {
-    /// The drafter as a bundle of one shard, to open ([`crate::pinned::Pinned::open`]) from the
-    /// directory it lies in.
+impl SidecarSource {
+    /// The sidecar as a bundle of one shard, to open ([`crate::pinned::Pinned::open`]) from the directory it lies in.
     pub fn pins(&self) -> OnDemand {
         OnDemand {
             model: self.model.clone(),
             architecture: self.architecture.clone(),
-            quantization: MTP_QUANTIZATION.into(),
+            quantization: self.kind.quantization_label().into(),
             shards: vec![self.asset.clone()],
             verity: vec![self.verity.clone()],
             resources: Vec::new(),
             sidecars: Vec::new(),
         }
     }
+
+    pub fn directory(&self) -> &'static str {
+        self.kind.directory()
+    }
+
+    pub fn directories(&self, root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        self.kind.directories(root)
+    }
 }
 
-/// The prebuilt MTP GGUF drafter pinned for an on-demand bundle's model, if it has one.
-pub fn mtp_gguf_source(id: Id) -> Result<Option<MtpGgufSource>, String> {
+pub type DsparkSource = SidecarSource;
+pub type MmprojSource = SidecarSource;
+pub type DflashGgufSource = SidecarSource;
+pub type MtpGgufSource = SidecarSource;
+
+const DSPARK_MANIFESTS: &[&str] = &[
+    include_str!("assets_deepseek41_1214_dspark.json"),
+    include_str!("assets_deepseek41_dspark.json"),
+    include_str!("assets_inkling2_dspark.json"),
+];
+const MMPROJ_MANIFESTS: &[&str] = &[
+    include_str!("assets_inkling2_mmproj.json"),
+    include_str!("assets_muse_glimmer_mmproj.json"),
+    include_str!("assets_nemochonk_mmproj.json"),
+];
+const DFLASH_GGUF_MANIFESTS: &[&str] = &[include_str!("assets_muse_glimmer_dflash.json")];
+const MTP_GGUF_MANIFESTS: &[&str] = &[include_str!("assets_nemochonk_mtp.json")];
+
+/// The prebuilt GGUF sidecar of `kind` pinned for an on-demand bundle, if it has one.
+pub fn sidecar_source(id: Id, kind: SidecarKind) -> Result<Option<SidecarSource>, String> {
     if !id.is_on_demand() || id.is_local() {
         return Ok(None);
     }
+    static DSPARK_CACHE: OnceLock<Vec<Value>> = OnceLock::new();
+    static MMPROJ_CACHE: OnceLock<Vec<Value>> = OnceLock::new();
+    static DFLASH_CACHE: OnceLock<Vec<Value>> = OnceLock::new();
+    static MTP_CACHE: OnceLock<Vec<Value>> = OnceLock::new();
     let pins = on_demand(id)?;
-    for raw in MTP_GGUF_MANIFESTS {
-        let manifest: Value = serde_json::from_str(raw).map_err(|exc| exc.to_string())?;
-        if manifest["model"] != pins.model.as_str() || manifest["architecture"] != pins.architecture.as_str() {
+    let (manifests, key, expected_kind, expected_arch, incomplete, unsupported, match_model) = match kind {
+        SidecarKind::Dspark => (
+            cached_json_list(&DSPARK_CACHE, DSPARK_MANIFESTS)?,
+            "dspark",
+            "dspark",
+            Some(DSPARK_ARCHITECTURE),
+            "manifest DSpark source incomplete",
+            "unsupported Straydog DSpark manifest",
+            true,
+        ),
+        SidecarKind::Mmproj => (
+            cached_json_list(&MMPROJ_CACHE, MMPROJ_MANIFESTS)?,
+            "mmproj",
+            "mmproj",
+            Some(MMPROJ_ARCHITECTURE),
+            "manifest vision projector source incomplete",
+            "unsupported Straydog vision projector manifest",
+            false,
+        ),
+        SidecarKind::Dflash => (
+            cached_json_list(&DFLASH_CACHE, DFLASH_GGUF_MANIFESTS)?,
+            "bundles",
+            "dflash",
+            Some(DSPARK_ARCHITECTURE),
+            "manifest DFlash2 GGUF source incomplete",
+            "unsupported Straydog DFlash2 GGUF manifest",
+            true,
+        ),
+        SidecarKind::Mtp => (
+            cached_json_list(&MTP_CACHE, MTP_GGUF_MANIFESTS)?,
+            "mtp",
+            "mtp",
+            None,
+            "manifest MTP GGUF source incomplete",
+            "unsupported Straydog MTP GGUF manifest",
+            true,
+        ),
+    };
+    let text = |value: &Value| value.as_str().map(str::to_string).ok_or(incomplete);
+    for manifest in manifests {
+        if manifest["architecture"] != pins.architecture.as_str() {
             continue;
         }
-        let mtp = &manifest["mtp"];
-        let incomplete = "manifest MTP GGUF source incomplete";
-        if manifest["schema"] != 1 || mtp["kind"] != "mtp" {
-            return Err("unsupported Straydog MTP GGUF manifest".into());
+        if match_model && manifest["model"] != pins.model.as_str() {
+            continue;
         }
-        let text = |value: &Value| value.as_str().map(str::to_string).ok_or(incomplete);
-        return Ok(Some(MtpGgufSource {
+        let item = if kind == SidecarKind::Dflash {
+            let entry = &manifest[key][id.quant];
+            if !entry.is_object() {
+                continue;
+            }
+            entry
+        } else {
+            &manifest[key]
+        };
+        if manifest["schema"] != 1 || item["kind"] != expected_kind {
+            return Err(unsupported.into());
+        }
+        if let Some(arch) = expected_arch {
+            if item["architecture"] != arch {
+                return Err(unsupported.into());
+            }
+        }
+        let architecture = match expected_arch {
+            Some(arch) => arch.to_string(),
+            None => text(&item["architecture"])?,
+        };
+        let repository = if item["repository"].is_string() { text(&item["repository"])? } else { text(&manifest["repository"])? };
+        let revision = if item["revision"].is_string() { text(&item["revision"])? } else { text(&manifest["revision"])? };
+        return Ok(Some(SidecarSource {
+            kind,
             model: text(&manifest["model"])?,
-            architecture: text(&mtp["architecture"])?,
-            asset: asset(mtp)?,
-            verity: verity_of(mtp)?,
-            repository: text(&mtp["repository"])?,
-            revision: text(&mtp["revision"])?,
-            path: text(&mtp["source_path"])?,
+            architecture,
+            asset: asset(item)?,
+            verity: verity_of(item)?,
+            repository,
+            revision,
+            path: text(&item["source_path"])?,
         }));
     }
     Ok(None)
 }
 
-/// Where a model in `root` keeps its prebuilt MTP GGUF drafter: `root/mtp`, beside `root`, or in `root` / `root/..`.
-pub fn mtp_gguf_directories(root: &std::path::Path) -> Vec<std::path::PathBuf> {
-    [Some(root.join(MTP_DIRECTORY)), root.parent().map(|parent| parent.join(MTP_DIRECTORY)), Some(root.to_path_buf()),
-     root.parent().map(std::path::Path::to_path_buf)].into_iter().flatten().collect()
+/// The prebuilt GGUF sidecar of `kind` in `root` and its file path, when pinned and present.
+pub fn sidecar_in(root: &std::path::Path, id: Id, kind: SidecarKind) -> Result<Option<(SidecarSource, std::path::PathBuf)>, String> {
+    let Some(source) = sidecar_source(id, kind)? else { return Ok(None) };
+    let found = source.directories(root).into_iter().map(|directory| directory.join(&source.asset.name)).find(|path| path.is_file());
+    Ok(found.map(|path| (source, path)))
 }
 
-/// The prebuilt MTP GGUF drafter of the model in `root` and the file's path, when one is pinned and present.
+/// Every prebuilt GGUF sidecar pinned for `id`.
+pub fn all_sidecars(id: Id) -> Result<Vec<SidecarSource>, String> {
+    let mut out = Vec::new();
+    for kind in SidecarKind::ALL {
+        if let Some(source) = sidecar_source(id, kind)? {
+            out.push(source);
+        }
+    }
+    Ok(out)
+}
+
+/// Every prebuilt GGUF sidecar pinned for `id` that is present under `root`.
+pub fn all_sidecars_in(root: &std::path::Path, id: Id) -> Result<Vec<(SidecarSource, std::path::PathBuf)>, String> {
+    let mut out = Vec::new();
+    for kind in SidecarKind::ALL {
+        if let Some(found) = sidecar_in(root, id, kind)? {
+            out.push(found);
+        }
+    }
+    Ok(out)
+}
+
+pub fn dspark_source(id: Id) -> Result<Option<DsparkSource>, String> {
+    sidecar_source(id, SidecarKind::Dspark)
+}
+pub fn dspark_directories(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    SidecarKind::Dspark.directories(root)
+}
+pub fn dspark_in(root: &std::path::Path, id: Id) -> Result<Option<(DsparkSource, std::path::PathBuf)>, String> {
+    sidecar_in(root, id, SidecarKind::Dspark)
+}
+pub fn mmproj_source(id: Id) -> Result<Option<MmprojSource>, String> {
+    sidecar_source(id, SidecarKind::Mmproj)
+}
+pub fn mmproj_directories(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    SidecarKind::Mmproj.directories(root)
+}
+pub fn mmproj_in(root: &std::path::Path, id: Id) -> Result<Option<(MmprojSource, std::path::PathBuf)>, String> {
+    sidecar_in(root, id, SidecarKind::Mmproj)
+}
+pub fn dflash_gguf_source(id: Id) -> Result<Option<DflashGgufSource>, String> {
+    sidecar_source(id, SidecarKind::Dflash)
+}
+pub fn dflash_gguf_directories(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    SidecarKind::Dflash.directories(root)
+}
+pub fn dflash_gguf_in(root: &std::path::Path, id: Id) -> Result<Option<(DflashGgufSource, std::path::PathBuf)>, String> {
+    sidecar_in(root, id, SidecarKind::Dflash)
+}
+pub fn mtp_gguf_source(id: Id) -> Result<Option<MtpGgufSource>, String> {
+    sidecar_source(id, SidecarKind::Mtp)
+}
+pub fn mtp_gguf_directories(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    SidecarKind::Mtp.directories(root)
+}
 pub fn mtp_gguf_in(root: &std::path::Path, id: Id) -> Result<Option<(MtpGgufSource, std::path::PathBuf)>, String> {
-    let Some(source) = mtp_gguf_source(id)? else { return Ok(None) };
-    let found = mtp_gguf_directories(root).into_iter().map(|directory| directory.join(&source.asset.name)).find(|path| path.is_file());
-    Ok(found.map(|path| (source, path)))
+    sidecar_in(root, id, SidecarKind::Mtp)
 }
 
 /// The repository Qwen3.8's resources (tokenizer, template, config) come from, at the manifest's tokenizer revision: the
@@ -1361,11 +1354,29 @@ fn verity_of(item: &Value) -> Result<String, String> {
 }
 
 /// The manifest pinning an on-demand bundle.
-fn on_demand_manifest(id: Id) -> Result<Value, String> {
+fn on_demand_manifest(id: Id) -> Result<&'static Value, String> {
+    static DS1214_CACHE: OnceLock<Value> = OnceLock::new();
+    static DS_UNSLOTH_CACHE: OnceLock<Value> = OnceLock::new();
+    static DS_ISTA_CACHE: OnceLock<Value> = OnceLock::new();
+    static INKLING_CACHE: OnceLock<Value> = OnceLock::new();
+    static MUSE_CACHE: OnceLock<Value> = OnceLock::new();
+    static NEMO_CACHE: OnceLock<Value> = OnceLock::new();
     let quantization = id.quant;
-    let text = on_demand_manifest_text(id.model, id.provider).filter(|_| id.is_on_demand() && BUNDLES.contains(&id))
+    if !id.is_on_demand() || !BUNDLES.contains(&id) {
+        return Err(format!("{id} is not a bundle read on demand"));
+    }
+    let text = on_demand_manifest_text(id.model, id.provider)
         .ok_or_else(|| format!("{id} is not a bundle read on demand"))?;
-    let manifest: Value = serde_json::from_str(text).map_err(|exc| exc.to_string())?;
+    let cell = match (id.model, id.provider) {
+        (DEEPSEEK_1214, UNSLOTH) => &DS1214_CACHE,
+        (DEEPSEEK, UNSLOTH) => &DS_UNSLOTH_CACHE,
+        (DEEPSEEK, ISTA) => &DS_ISTA_CACHE,
+        (INKLING, UNSLOTH) => &INKLING_CACHE,
+        (MUSE_GLIMMER, UNSLOTH) => &MUSE_CACHE,
+        (NEMOCHONK, UNSLOTH) => &NEMO_CACHE,
+        _ => return Err(format!("{id} is not a bundle read on demand")),
+    };
+    let manifest = cached_json(cell, text)?;
     if manifest["schema"] != 1 || manifest["model"] != id.model || manifest["provider"] != id.provider || !manifest["architecture"].is_string()
         || !manifest["bundles"][quantization].is_object() {
         return Err("unsupported Straydog on-demand manifest".into());

@@ -78,6 +78,14 @@ impl<E: Engines> sampling::Proposals for Drawn<'_, E> {
     }
 }
 
+/// Architecture-specific prepared image payload passed to [`Engines::encode_vision`].
+pub enum VisionInput<'a> {
+    DeepSeek(&'a crate::vision::Patches),
+    Inkling(&'a crate::inkling_vision::Prepared),
+    Muse(&'a crate::muse_vision::Prepared),
+    Nemo(&'a crate::nemo_vision::Prepared),
+}
+
 /// An architecture's placed engines, as a session drives them.
 pub trait Engines {
     /// One pass over `tokens` (at most a batch) continuing the held sequence: the logits after
@@ -170,21 +178,14 @@ pub trait Engines {
     fn vision(&self) -> bool {
         false
     }
-    /// Each image's span rows ([`crate::vision::span`]), the model's width a position.
-    fn encode_images(&mut self, _images: &[crate::vision::Patches]) -> Result<Vec<Vec<f32>>, String> {
+    /// Encode prepared image payloads into the model's embedding space (one `Vec<f32>` per image).
+    fn encode_vision(&mut self, _images: &[VisionInput<'_>]) -> Result<Vec<Vec<f32>>, String> {
         Err("this model reads no images".into())
     }
-    /// Each Inkling-2-Mini image's rows ([`crate::inkling_vision::ROW`] values a token, in reading order).
-    fn encode_prepared(&mut self, _images: &[&crate::inkling_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
-        Err("this model reads no images".into())
-    }
-    /// Each Muse-Glimmer image's rows ([`crate::muse_vision::ROW`] values a token, in reading order).
-    fn encode_muse(&mut self, _images: &[&crate::muse_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
-        Err("this model reads no images".into())
-    }
-    /// Each NemoChonk image's rows ([`crate::nemo_vision::ROW`] values a token, with `[IMG_BREAK]` between rows).
-    fn encode_nemo(&mut self, _images: &[&crate::nemo_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
-        Err("this model reads no images".into())
+    /// Checkpoint / conversation wire-format layout key for the ready frame (`prefix.layout`).
+    /// Must change whenever the architecture's checkpoint serialization or active weights layout changes.
+    fn prefix_layout(&self, placement: &Value) -> String {
+        format!("deepseek41 checkpoint 1 layers {}", placement["layers"])
     }
     /// The rows the next passes embed at image positions: each span's first position and its rows.
     fn set_images(&mut self, _spans: Vec<(usize, std::sync::Arc<Vec<f32>>)>) {}

@@ -546,9 +546,23 @@ impl served::Engines for Engines {
         self.vision.is_some()
     }
 
-    fn encode_prepared(&mut self, images: &[&crate::inkling_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
+    fn encode_vision(&mut self, images: &[served::VisionInput<'_>]) -> Result<Vec<Vec<f32>>, String> {
         let encoder = self.vision.as_ref().ok_or("this model reads no images: its vision projector file is not beside it")?;
-        encoder.encode_all_on(&mut self.gpus[0], images)
+        let prepared: Vec<&crate::inkling_vision::Prepared> = images
+            .iter()
+            .map(|img| match img {
+                served::VisionInput::Inkling(p) => Ok(*p),
+                _ => Err("Inkling-2-Mini vision encoder received incompatible image input".into()),
+            })
+            .collect::<Result<_, String>>()?;
+        encoder.encode_all_on(&mut self.gpus[0], &prepared)
+    }
+
+    fn prefix_layout(&self, placement: &serde_json::Value) -> String {
+        format!(
+            "inkling2_loop checkpoint 1 devices {} tp {} dspark {}",
+            placement["devices"], placement["tensor parallel"], placement["dspark"]
+        )
     }
 
     fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {

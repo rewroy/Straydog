@@ -9,7 +9,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::{json, Value};
-use straydog_engine::arch::served::{Engines, Session, Settings, Warmed};
+use straydog_engine::arch::served::{Engines, Session, Settings, VisionInput, Warmed};
 use straydog_engine::arch::deepseek41;
 use straydog_engine::bundle;
 use straydog_engine::chat::{self, ChatTemplate};
@@ -23,19 +23,204 @@ use crate::images;
 use crate::loop_guard::{self, LoopGuard, Seen};
 use crate::worker::{engine_failed, gpu_info_or_null, loop_guarding, refused, serve, Failure, Output, Plan, Served, WorkerArgs, LOOPS_ENDING};
 
+/// Architecture profile for on-demand models: centralizes every architecture-specific hook so
+/// adding a new model causes the compiler to point out every required branch exhaustively.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnDemandArch {
+    DeepSeek,
+    Inkling,
+    NemoChonk,
+    MuseGlimmer,
+}
+
+impl OnDemandArch {
+    fn from_name(architecture: &str) -> Result<Self, String> {
+        match architecture {
+            "deepseek41" => Ok(Self::DeepSeek),
+            straydog_engine::arch::inkling2::ARCHITECTURE => Ok(Self::Inkling),
+            straydog_engine::arch::nemochonk::ARCHITECTURE => Ok(Self::NemoChonk),
+            straydog_engine::arch::muse_glimmer::ARCHITECTURE => Ok(Self::MuseGlimmer),
+            other => Err(format!("no engine for the {other} architecture")),
+        }
+    }
+
+    fn uses_auto_batch(self) -> bool {
+        !matches!(self, Self::Inkling)
+    }
+
+    fn needs_vision_warmup(self) -> bool {
+        matches!(self, Self::Inkling)
+    }
+
+    fn warm_prompt(self) -> &'static [u32] {
+        match self {
+            // Warm 16 tokens so BLAS GEMM and BLAS-Flash-GQA kernels compile at startup even with --draft-max 0.
+            Self::MuseGlimmer => &[0, 1000, 2000, 3000, 0, 1000, 2000, 3000, 0, 1000, 2000, 3000, 0, 1000, 2000, 3000],
+            Self::DeepSeek | Self::Inkling | Self::NemoChonk => &[0, 1000, 2000, 3000],
+        }
+    }
+
+    fn media_marker_parts(self) -> bool {
+        matches!(self, Self::NemoChonk)
+    }
+
+    /// Inkling never retries a void pass, so its live held prefix is safe to skip; other engines
+    /// skip only images covered by a checkpoint.
+    fn uses_held_prefix_for_images(self) -> bool {
+        matches!(self, Self::Inkling)
+    }
+
+    fn push_template_variables(self, body: &pyjson::Value, variables: &mut Vec<(&'static str, pyjson::Value)>) -> Result<(), String> {
+        use pyjson::Value as Py;
+        match self {
+            Self::DeepSeek => {
+                // As a budget in 1..100 (low 50, medium 62, high 75, max 100), which every DeepSeek-V4.1
+                // template takes (the GSQ-RCO bundle's knows no "medium"); it refuses others.
+                let effort = match body.get("reasoning_effort") {
+                    None | Some(Py::Null) => Py::Int(75),
+                    Some(Py::Str(level)) => match level.as_str() {
+                        "low" => Py::Int(50),
+                        "medium" => Py::Int(62),
+                        "high" => Py::Int(75),
+                        "max" => Py::Int(100),
+                        _ => Py::Str(level.clone()),
+                    },
+                    Some(effort @ Py::Int(_)) => effort.clone(),
+                    Some(_) => return Err("invalid Straydog reasoning effort".into()),
+                };
+                variables.push(("reasoning_effort", effort));
+            }
+            Self::NemoChonk => {
+                // NemoChonk's chat template expects bos_token, eos_token, and reasoning_effort in ["low", "high", "max"].
+                variables.push(("bos_token", Py::Str("<s>".into())));
+                variables.push(("eos_token", Py::Str("</s>".into())));
+                let effort = match body.get("reasoning_effort") {
+                    None | Some(Py::Null) => "high",
+                    Some(Py::Str(level)) => match level.as_str() {
+                        "none" | "off" | "minimal" | "low" => "low",
+                        "medium" | "high" => "high",
+                        "max" | "xhigh" => "max",
+                        _ => return Err("invalid Straydog reasoning effort".into()),
+                    },
+                    Some(_) => return Err("invalid Straydog reasoning effort".into()),
+                };
+                variables.push(("reasoning_effort", Py::Str(effort.into())));
+            }
+            Self::MuseGlimmer => {
+                // Muse-Glimmer's chat template expects bos_token and reasoning_effort in ["low", "medium", "high", "xhigh"].
+                variables.push(("bos_token", Py::Str("<|begin_of_text|>".into())));
+                let effort = match body.get("reasoning_effort") {
+                    None | Some(Py::Null) => "xhigh",
+                    Some(Py::Str(level)) => match level.as_str() {
+                        "none" | "off" | "minimal" | "low" => "low",
+                        "medium" => "medium",
+                        "high" => "high",
+                        "max" | "xhigh" => "xhigh",
+                        _ => return Err("invalid Straydog reasoning effort".into()),
+                    },
+                    Some(_) => return Err("invalid Straydog reasoning effort".into()),
+                };
+                variables.push(("reasoning_effort", Py::Str(effort.into())));
+            }
+            Self::Inkling => {
+                // Inkling-2-Mini's template takes the level by its own name (none, minimal, low, medium, high, xhigh).
+                match body.get("reasoning_effort") {
+                    None | Some(Py::Null) => {}
+                    Some(level @ Py::Str(_)) => variables.push(("reasoning_effort", level.clone())),
+                    Some(_) => return Err("invalid Straydog reasoning effort".into()),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn rewrite_image_prompt(self, prompt: String) -> Result<String, String> {
+        match self {
+            Self::Inkling => images::inkling_prompt(&prompt),
+            Self::MuseGlimmer => Ok(images::muse_prompt(&prompt)),
+            Self::NemoChonk => Ok(images::nemo_prompt(&prompt)),
+            Self::DeepSeek => Ok(prompt),
+        }
+    }
+
+    fn prepare_image(self, bytes: &[u8]) -> Result<images::Image, String> {
+        match self {
+            Self::Inkling => images::prepare_inkling(bytes),
+            Self::MuseGlimmer => images::prepare_muse(bytes),
+            Self::NemoChonk => images::prepare_nemo(bytes),
+            Self::DeepSeek => images::prepare(bytes),
+        }
+    }
+
+    fn close_tag(self) -> &'static str {
+        match self {
+            Self::NemoChonk => "[/THINK]",
+            Self::DeepSeek | Self::Inkling | Self::MuseGlimmer => THINK_CLOSE,
+        }
+    }
+
+    /// Control tokens forwarded as dedicated worker events (`(event_name, [(token_id, tag, kind)])`).
+    fn control_tokens(self, text: &Text, any_close: Option<u32>) -> Option<(&'static str, Vec<(Option<u32>, &'static str, &'static str)>)> {
+        match self {
+            Self::NemoChonk => Some((
+                "nemo_control",
+                vec![
+                    (text.added_token("[THINK]"), "[THINK]", "think_open"),
+                    (any_close, "[/THINK]", "think_close"),
+                    (text.added_token("[TOOL_CALLS]"), "[TOOL_CALLS]", "tool_calls"),
+                    (text.added_token("[CALL_ID]"), "[CALL_ID]", "call_id"),
+                    (text.added_token("[ARGS]"), "[ARGS]", "args"),
+                ],
+            )),
+            Self::MuseGlimmer => Some((
+                "muse_control",
+                vec![
+                    (text.added_token("<|start|>"), "<|start|>", "start"),
+                    (text.added_token("<|message|>"), "<|message|>", "message"),
+                    (text.added_token("<|eom|>"), "<|eom|>", "eom"),
+                    (text.added_token("<|eot|>"), "<|eot|>", "eot"),
+                ],
+            )),
+            Self::DeepSeek | Self::Inkling => None,
+        }
+    }
+
+    fn places_kind(self, text: &Text, think_close: Option<u32>, any_close: Option<u32>) -> PlacesKind {
+        match self {
+            Self::Inkling => PlacesKind::Inkling {
+                think_open: text.added_token(INKLING_THINK_OPEN),
+                tool_open: text.added_token(INKLING_TOOL_OPEN),
+                text_open: text.added_token(INKLING_TEXT_OPEN),
+                end_message: text.added_token(INKLING_END_MESSAGE),
+            },
+            Self::NemoChonk => PlacesKind::NemoChonk {
+                think_open: text.added_token("[THINK]"),
+                think_close: any_close,
+                tool_open: text.added_token("[TOOL_CALLS]"),
+                eos: text.added_token("</s>"),
+            },
+            Self::MuseGlimmer => PlacesKind::MuseGlimmer {
+                start: text.added_token("<|start|>"),
+                message: text.added_token("<|message|>"),
+                eom: text.added_token("<|eom|>"),
+                eot: text.added_token("<|eot|>"),
+            },
+            Self::DeepSeek => PlacesKind::DeepSeek { reasoning_close: think_close },
+        }
+    }
+
+    /// Whether a second reasoning-close token ends a thinking reply in `generate_guarded`.
+    fn ends_on_second_close(self) -> bool {
+        matches!(self, Self::DeepSeek | Self::NemoChonk)
+    }
+}
+
 /// The model and its template, on the thread that made them: the engines hold device state that
 /// stays on one thread.
 struct Loaded<E: Engines> {
     model: Session<E>,
     template: ChatTemplate,
-    /// Whether the template takes a reasoning effort of its own (DeepSeek-V4.1's levels).
-    efforts: bool,
-    /// Whether the model is Inkling-2-Mini, whose images are its own tower's ([`images::prepare_inkling`]).
-    inkling: bool,
-    /// Whether the model is NemoChonk (Mistral Tekken v15 `[THINK]`/`[/THINK]`/`[TOOL_CALLS]` markup).
-    nemochonk: bool,
-    /// Whether the model is Muse-Glimmer (`<|start|>assistant to=...<|message|>...<|eom|>/<|eot|>` markup).
-    muse: bool,
+    arch: OnDemandArch,
     /// The span rows of the images encoded last (by their bytes' digest), newest last, with each one's shape: a
     /// conversation sends its images again with every turn.
     encoded: Vec<([u8; 32], Arc<Vec<f32>>, images::Shape)>,
@@ -151,24 +336,23 @@ impl Served for Handle {
 
 pub(crate) fn main(args: &WorkerArgs, plan: &Plan, output: Output, report: &(dyn Fn(&str, u64, u64) + Sync)) -> Result<(), String> {
     let architecture = bundle::architecture_of(args.bundle()?)?;
+    let arch = OnDemandArch::from_name(&architecture)?;
     // (an adapter is never left out unsaid: only Muse-Glimmer's engine applies them, every other refuses one)
     if args.lora.len() != args.lora_strength.len() {
         return Err("each LoRA adapter takes one strength".into());
     }
-    if !args.lora.is_empty() && architecture != straydog_engine::arch::muse_glimmer::ARCHITECTURE {
+    if !args.lora.is_empty() && arch != OnDemandArch::MuseGlimmer {
         return Err(format!("the {architecture} engine applies no LoRA adapter"));
     }
-    match architecture.as_str() {
-        "deepseek41" => run::<deepseek41::serve::Engines>(args, plan, output, report, deepseek41::serve::place),
-        straydog_engine::arch::inkling2::ARCHITECTURE => run::<straydog_engine::arch::inkling2::Engines>(args, plan, output, report,
-                                                                                                       straydog_engine::arch::inkling2::place),
-        straydog_engine::arch::nemochonk::ARCHITECTURE => run::<straydog_engine::arch::nemochonk::serve::Engines>(
+    match arch {
+        OnDemandArch::DeepSeek => run::<deepseek41::serve::Engines>(args, plan, output, report, deepseek41::serve::place),
+        OnDemandArch::Inkling => run::<straydog_engine::arch::inkling2::Engines>(args, plan, output, report, straydog_engine::arch::inkling2::place),
+        OnDemandArch::NemoChonk => run::<straydog_engine::arch::nemochonk::serve::Engines>(
             args, plan, output, report, straydog_engine::arch::nemochonk::serve::place,
         ),
-        straydog_engine::arch::muse_glimmer::ARCHITECTURE => run::<straydog_engine::arch::muse_glimmer::serve::Engines>(
+        OnDemandArch::MuseGlimmer => run::<straydog_engine::arch::muse_glimmer::serve::Engines>(
             args, plan, output, report, straydog_engine::arch::muse_glimmer::serve::place,
         ),
-        other => Err(format!("no engine for the {other} architecture")),
     }
 }
 
@@ -176,14 +360,14 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                              place: Place<E>) -> Result<(), String> {
     let data_dir = args.data_dir.as_deref().ok_or("a bundle read on demand needs its data directory (the verity trees)")?;
     let host_memory_bytes = if args.host_memory_bytes > 0 { args.host_memory_bytes } else { straydog_engine::host::host_memory_bytes() };
-    let arch = bundle::architecture_of(args.bundle()?)?;
+    let arch = OnDemandArch::from_name(&bundle::architecture_of(args.bundle()?)?)?;
     let settings = Settings {
         devices: args.devices.clone(),
         split_mode: plan.split,
         vram_bytes: plan.budgets.clone(),
         context: args.context,
         // (0: the architecture's own choice, from the memory it has)
-        batch: if args.prefill_batch_size == "auto" && matches!(arch.as_str(), "deepseek41" | "nemochonk" | "muse-glimmer") {
+        batch: if args.prefill_batch_size == "auto" && arch.uses_auto_batch() {
             0
         } else {
             plan.batch
@@ -229,7 +413,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
             // (Inkling-2-Mini's vision tower once, at the first moment no job waits: a device's first encode loads its products' kernels,
             //  0.44 s of a 1280x800 screenshot's on an RTX 5070 Ti after a restart and 3.83 s with the driver's cache cold, 0.16 s after.
             //  An 80x80 image's encode loads the same ones; run between jobs, it keeps no text request or restore waiting)
-            let mut vision_cold = served.inkling && served.model.engines.vision();
+            let mut vision_cold = served.arch.needs_vision_warmup() && served.model.engines.vision();
             // Between requests, the stores make room for the next prefill a few write-backs at a
             // time (and copy the checkpoints a request took); an earlier run's experts come back a
             // few reads at a time, then the free slots fill, in the time that leaves.
@@ -250,7 +434,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                                 let started = Instant::now();
                                 let gray = straydog_engine::vision::Rgb { width: 80, height: 80, pixels: vec![128; 80 * 80 * 3] };
                                 match straydog_engine::inkling_vision::prepare(gray)
-                                    .and_then(|image| served.model.engines.encode_prepared(&[&image])) {
+                                    .and_then(|image| served.model.engines.encode_vision(&[VisionInput::Inkling(&image)])) {
                                     Ok(_) => eprintln!("Straydog vision: warmed in {:.2} s", started.elapsed().as_secs_f64()),
                                     Err(message) => eprintln!("Straydog vision: not warmed ({message})"),
                                 }
@@ -397,17 +581,11 @@ fn load<E: Engines>(args: &WorkerArgs, data_dir: &Path, settings: &Settings, rep
     let reminders = source.contains("latest_reminder");
     let template = ChatTemplate::new(&source).map_err(|exc| exc.0)?;
     let system_after_first = template.takes_system_after_first();
-    let efforts = architecture == "deepseek41";
+    let arch = OnDemandArch::from_name(&architecture)?;
     report("warm", 0, 0);
     let warming = Instant::now();
     // One short prompt and a token, so no request pays for the first passes' setup.
-    // For Muse-Glimmer, warm 16 tokens so BLAS GEMM and BLAS-Flash-GQA kernels compile at startup even with --draft-max 0.
-    let warm_prompt: &[u32] = if architecture == straydog_engine::arch::muse_glimmer::ARCHITECTURE {
-        &[0, 1000, 2000, 3000, 0, 1000, 2000, 3000, 0, 1000, 2000, 3000, 0, 1000, 2000, 3000]
-    } else {
-        &[0, 1000, 2000, 3000]
-    };
-    model.generate(warm_prompt, 2, &Sampling::GREEDY, 0, &|| false, &mut |_, _| {}, &mut |_| {})?;
+    model.generate(arch.warm_prompt(), 2, &Sampling::GREEDY, 0, &|| false, &mut |_, _| {}, &mut |_| {})?;
     model.reset();
     // (the runtime has what it keeps beside the counted buffers now: the VRAM left over is slots)
     model.lend_spare()?;
@@ -417,40 +595,7 @@ fn load<E: Engines>(args: &WorkerArgs, data_dir: &Path, settings: &Settings, rep
     }
     seconds.insert("warm".into(), warming.elapsed().as_secs_f64().into());
     let card = model.card.clone();
-    let prefix_layout = if architecture == straydog_engine::arch::inkling2::ARCHITECTURE {
-        format!(
-            "inkling2_loop checkpoint 1 devices {} tp {} dspark {}",
-            model.placement["devices"], model.placement["tensor parallel"], model.placement["dspark"]
-        )
-    } else if architecture == straydog_engine::arch::nemochonk::ARCHITECTURE {
-        format!(
-            "nemochonk checkpoint 2 mode {} devices {} mtp {}",
-            model.placement["mode"], model.placement["devices"], model.placement["mtp"]["drafts"]
-        )
-    } else if architecture == straydog_engine::arch::muse_glimmer::ARCHITECTURE {
-        let lora_key = model.placement["lora"]
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .map(|item| {
-                        format!(
-                            "{}@{}",
-                            item["sha256"].as_str().unwrap_or(""),
-                            item["strength"].as_f64().map(|s| s.to_bits()).unwrap_or(0)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",")
-            })
-            .unwrap_or_default();
-        format!(
-            "muse-glimmer checkpoint 2 mode {} devices {} kv_q8 {} lora [{}]",
-            model.placement["mode"], model.placement["devices"], model.placement["kv_q8"], lora_key
-        )
-    } else {
-        format!("{KEPT_LAYOUT} layers {}", model.placement["layers"])
-    };
+    let prefix_layout = model.engines.prefix_layout(&model.placement);
     let frame = json!({
         "event": "ready", "protocol": 1, "engine": "Straydog",
         "model": id.model, "provider": id.provider, "architecture": architecture,
@@ -470,10 +615,7 @@ fn load<E: Engines>(args: &WorkerArgs, data_dir: &Path, settings: &Settings, rep
         // (what the kept conversation's file is keyed on beside the bundle and the build: Session::export_conversation's layout)
         "prefix": {"version": straydog_engine::prefix::VERSION, "layout": prefix_layout},
     });
-    let inkling = architecture == straydog_engine::arch::inkling2::ARCHITECTURE;
-    let nemochonk = architecture == straydog_engine::arch::nemochonk::ARCHITECTURE;
-    let muse = architecture == straydog_engine::arch::muse_glimmer::ARCHITECTURE;
-    Ok((Loaded { model, template, efforts, inkling, nemochonk, muse, encoded: Vec::new() }, frame, Arc::new(text)))
+    Ok((Loaded { model, template, arch, encoded: Vec::new() }, frame, Arc::new(text)))
 }
 
 /// The speculation a served model runs, as its ready frame says: DSpark when it is placed (the most
@@ -494,9 +636,6 @@ fn speculation(placement: &Value) -> Value {
     kinds.push(json!({"kind": "lookup"}));
     Value::Array(kinds)
 }
-
-/// The layout of a kept conversation's state ([`Session::export_conversation`]: its tokens, then each engine's snapshot).
-const KEPT_LAYOUT: &str = "deepseek41 checkpoint 1";
 
 impl<E: Engines> crate::worker::KeepsConversation for Session<E> {
     fn held_prefix(&self, prompt: &[u32]) -> usize {
@@ -527,7 +666,7 @@ impl<E: Engines> Loaded<E> {
         use pyjson::Value as Py;
         let messages = body.get("messages").ok_or_else(|| refused("'messages'"))?;
         // (each image part a marker of its own until the prompt is rendered; NemoChonk uses media_marker parts)
-        let (messages, images) = images::take_for(messages, self.nemochonk).map_err(refused)?;
+        let (messages, images) = images::take_for(messages, self.arch.media_marker_parts()).map_err(refused)?;
         if !images.is_empty() && !self.model.engines.vision() {
             return Err(refused("this model reads no images: its vision encoder file is not beside it (`straydog setup --vision-only` fetches it)"));
         }
@@ -535,61 +674,7 @@ impl<E: Engines> Loaded<E> {
         let tools = body.get("tools").cloned().unwrap_or(Py::Null);
         let thinking = body.get("thinking").is_some_and(Py::truthy);
         let mut variables = vec![("enable_thinking", Py::Bool(thinking))];
-        if self.efforts {
-            // As a budget in 1..100 (low 50, medium 62, high 75, max 100), which every DeepSeek-V4.1
-            // template takes (the GSQ-RCO bundle's knows no "medium"); it refuses others.
-            let effort = match body.get("reasoning_effort") {
-                None | Some(Py::Null) => Py::Int(75),
-                Some(Py::Str(level)) => match level.as_str() {
-                    "low" => Py::Int(50),
-                    "medium" => Py::Int(62),
-                    "high" => Py::Int(75),
-                    "max" => Py::Int(100),
-                    _ => Py::Str(level.clone()),
-                },
-                Some(effort @ Py::Int(_)) => effort.clone(),
-                Some(_) => return Err(refused("invalid Straydog reasoning effort")),
-            };
-            variables.push(("reasoning_effort", effort));
-        } else if self.nemochonk {
-            // NemoChonk's chat template expects bos_token, eos_token, and reasoning_effort in ["low", "high", "max"].
-            variables.push(("bos_token", Py::Str("<s>".into())));
-            variables.push(("eos_token", Py::Str("</s>".into())));
-            let effort = match body.get("reasoning_effort") {
-                None | Some(Py::Null) => "high",
-                Some(Py::Str(level)) => match level.as_str() {
-                    "none" | "off" | "minimal" | "low" => "low",
-                    "medium" | "high" => "high",
-                    "max" | "xhigh" => "max",
-                    _ => return Err(refused("invalid Straydog reasoning effort")),
-                },
-                Some(_) => return Err(refused("invalid Straydog reasoning effort")),
-            };
-            variables.push(("reasoning_effort", Py::Str(effort.into())));
-        } else if self.muse {
-            // Muse-Glimmer's chat template expects bos_token and reasoning_effort in ["low", "medium", "high", "xhigh"].
-            variables.push(("bos_token", Py::Str("<|begin_of_text|>".into())));
-            let effort = match body.get("reasoning_effort") {
-                None | Some(Py::Null) => "xhigh",
-                Some(Py::Str(level)) => match level.as_str() {
-                    "none" | "off" | "minimal" | "low" => "low",
-                    "medium" => "medium",
-                    "high" => "high",
-                    "max" | "xhigh" => "xhigh",
-                    _ => return Err(refused("invalid Straydog reasoning effort")),
-                },
-                Some(_) => return Err(refused("invalid Straydog reasoning effort")),
-            };
-            variables.push(("reasoning_effort", Py::Str(effort.into())));
-        } else {
-            // Inkling-2-Mini's template takes the level by its own name (none, minimal, low, medium, high, xhigh) and writes it as the
-            // thinking effort the model is told; the API has checked the name. Without one, the template's own default (0.9, high).
-            match body.get("reasoning_effort") {
-                None | Some(Py::Null) => {}
-                Some(level @ Py::Str(_)) => variables.push(("reasoning_effort", level.clone())),
-                Some(_) => return Err(refused("invalid Straydog reasoning effort")),
-            }
-        }
+        self.arch.push_template_variables(body, &mut variables).map_err(refused)?;
         // (a message's own text never writes the template's tokens: see Text::defuse)
         let defuse = |own: &str, assistant: bool| text.defuse_own(own, assistant).into_owned();
         let (messages, tools) = (&chat::defuse_messages(messages, &defuse), chat::defuse_tools(&tools, &defuse));
@@ -600,16 +685,10 @@ impl<E: Engines> Loaded<E> {
         let unreasoned = thinking && matches!(body.get("reasoning"), Some(Py::Bool(false)));
         let prompt = if unreasoned && prompt.ends_with(THINK_OPEN) { prompt + THINK_CLOSE } else { prompt };
         let thinking = thinking && !unreasoned;
-        // (Inkling-2-Mini opens image parts; Muse-Glimmer wraps markers in <|image_start|>...<|image_end|>;
-        //  NemoChonk appends [IMG_END] after each image's visual + [IMG_BREAK] span)
-        let prompt = if self.inkling && !images.is_empty() {
-            images::inkling_prompt(&prompt).map_err(refused)?
-        } else if self.muse && !images.is_empty() {
-            images::muse_prompt(&prompt)
-        } else if self.nemochonk && !images.is_empty() {
-            images::nemo_prompt(&prompt)
-        } else {
+        let prompt = if images.is_empty() {
             prompt
+        } else {
+            self.arch.rewrite_image_prompt(prompt).map_err(refused)?
         };
         let pieces = images::pieces(&prompt, images.len()).map_err(refused)?;
         // (one whose rows are kept is not decoded again: its plan says how long its span is)
@@ -630,10 +709,7 @@ impl<E: Engines> Loaded<E> {
                     let digest = images::digest(bytes);
                     match kept_plan(&digest) {
                         Some(plan) => Ok(images::known(digest, plan)),
-                        None if self.inkling => images::prepare_inkling(bytes),
-                        None if self.muse => images::prepare_muse(bytes),
-                        None if self.nemochonk => images::prepare_nemo(bytes),
-                        None => images::prepare(bytes),
+                        None => self.arch.prepare_image(bytes),
                     }
                 }
             })
@@ -682,7 +758,11 @@ impl<E: Engines> Loaded<E> {
         let image_started = Instant::now();
         // (an image covered by a checkpoint needs no rows, as even a VOID_PASS retry from checkpoints skips past it;
         //  for Inkling, which never retries a void pass, the live held prefix is also safe to skip)
-        let held = if self.inkling { self.model.held_prefix(&ids) } else { self.model.checkpointed_prefix(&ids) };
+        let held = if self.arch.uses_held_prefix_for_images() {
+            self.model.held_prefix(&ids)
+        } else {
+            self.model.checkpointed_prefix(&ids)
+        };
         let rows = self.image_rows(&images, &spans, held)?;
         self.model.engines.set_images(spans.iter().map(|&(index, start)| (start, rows[index].clone().unwrap_or_default())).collect());
         let image_seconds = image_started.elapsed().as_secs_f64();
@@ -734,7 +814,7 @@ impl<E: Engines> Loaded<E> {
         let token_bytes = text.token_bytes();
         let end_tokens = self.model.end_tokens().to_vec();
         let build_constraint = || -> Result<Option<Constraint>, String> {
-            let constraint = if self.muse {
+            let constraint = if self.arch == OnDemandArch::MuseGlimmer {
                 let held = Constraint::from_request(
                     body.get("constraint").unwrap_or(&Py::Null),
                     Arc::clone(&token_bytes),
@@ -764,54 +844,11 @@ impl<E: Engines> Loaded<E> {
         // A reply that reasons ends it with the template's `</think>`, its one added token: the deltas
         // go without it and a reasoning_end event marks the place. The same text otherwise written (the
         // reasoning quoting a tag) stays the reasoning's.
-        let close_tag = if self.nemochonk { "[/THINK]" } else { THINK_CLOSE };
+        let close_tag = self.arch.close_tag();
         let mut think_close = if thinking { text.added_token(close_tag) } else { None };
         let any_close = text.added_token(close_tag);
-        let nemo_controls: [(Option<u32>, &str, &str); 5] = if self.nemochonk {
-            [
-                (text.added_token("[THINK]"), "[THINK]", "think_open"),
-                (any_close, "[/THINK]", "think_close"),
-                (text.added_token("[TOOL_CALLS]"), "[TOOL_CALLS]", "tool_calls"),
-                (text.added_token("[CALL_ID]"), "[CALL_ID]", "call_id"),
-                (text.added_token("[ARGS]"), "[ARGS]", "args"),
-            ]
-        } else {
-            [(None, "", ""); 5]
-        };
-        let muse_controls: [(Option<u32>, &str, &str); 4] = if self.muse {
-            [
-                (text.added_token("<|start|>"), "<|start|>", "start"),
-                (text.added_token("<|message|>"), "<|message|>", "message"),
-                (text.added_token("<|eom|>"), "<|eom|>", "eom"),
-                (text.added_token("<|eot|>"), "<|eot|>", "eot"),
-            ]
-        } else {
-            [(None, "", ""); 4]
-        };
-        let places_kind = if self.inkling {
-            PlacesKind::Inkling {
-                think_open: text.added_token(INKLING_THINK_OPEN),
-                tool_open: text.added_token(INKLING_TOOL_OPEN),
-                text_open: text.added_token(INKLING_TEXT_OPEN),
-                end_message: text.added_token(INKLING_END_MESSAGE),
-            }
-        } else if self.nemochonk {
-            PlacesKind::NemoChonk {
-                think_open: text.added_token("[THINK]"),
-                think_close: any_close,
-                tool_open: text.added_token("[TOOL_CALLS]"),
-                eos: text.added_token("</s>"),
-            }
-        } else if self.muse {
-            PlacesKind::MuseGlimmer {
-                start: text.added_token("<|start|>"),
-                message: text.added_token("<|message|>"),
-                eom: text.added_token("<|eom|>"),
-                eot: text.added_token("<|eot|>"),
-            }
-        } else {
-            PlacesKind::DeepSeek { reasoning_close: think_close }
-        };
+        let control_tokens = self.arch.control_tokens(text, any_close);
+        let places_kind = self.arch.places_kind(text, think_close, any_close);
         let mut first_metrics: Option<serde_json::Map<String, Value>> = None;
         let mut total_decode_seconds = 0.0f64;
         let mut total_decode_forward = 0u64;
@@ -829,7 +866,7 @@ impl<E: Engines> Loaded<E> {
             &token_bytes,
             places_kind,
             // (a reply that reasons ends at a second `</think>`; Inkling's and Muse-Glimmer's templates have none of it)
-            if thinking && !self.inkling && !self.muse { any_close } else { None },
+            if thinking && self.arch.ends_on_second_close() { any_close } else { None },
             &cancelled,
             initial_constraint,
             build_constraint,
@@ -870,8 +907,8 @@ impl<E: Engines> Loaded<E> {
                 generated += 1;
                 match stream.push(token) {
                     Ok(delta) => {
-                        if self.nemochonk {
-                            if let Some(&(_, tag, kind)) = nemo_controls.iter().find(|&&(id, _, _)| id == Some(token)) {
+                        if let Some((event_name, controls)) = &control_tokens {
+                            if let Some(&(_, tag, kind)) = controls.iter().find(|&&(tok, _, _)| tok == Some(token)) {
                                 let before = delta.strip_suffix(tag).unwrap_or(&delta);
                                 if !before.is_empty() {
                                     first_text.get_or_insert_with(|| started.elapsed().as_secs_f64());
@@ -880,19 +917,7 @@ impl<E: Engines> Loaded<E> {
                                 if kind == "think_close" {
                                     think_close = None;
                                 }
-                                output.send(&json!({"id": id, "event": "nemo_control", "kind": kind, "tokens": generated}));
-                            } else if !delta.is_empty() {
-                                first_text.get_or_insert_with(|| started.elapsed().as_secs_f64());
-                                output.send(&json!({"id": id, "event": "delta", "content": delta, "tokens": generated}));
-                            }
-                        } else if self.muse {
-                            if let Some(&(_, tag, kind)) = muse_controls.iter().find(|&&(id, _, _)| id == Some(token)) {
-                                let before = delta.strip_suffix(tag).unwrap_or(&delta);
-                                if !before.is_empty() {
-                                    first_text.get_or_insert_with(|| started.elapsed().as_secs_f64());
-                                    output.send(&json!({"id": id, "event": "delta", "content": before, "tokens": generated}));
-                                }
-                                output.send(&json!({"id": id, "event": "muse_control", "kind": kind, "tokens": generated}));
+                                output.send(&json!({"id": id, "event": event_name, "kind": kind, "tokens": generated}));
                             } else if !delta.is_empty() {
                                 first_text.get_or_insert_with(|| started.elapsed().as_secs_f64());
                                 output.send(&json!({"id": id, "event": "delta", "content": delta, "tokens": generated}));
@@ -998,31 +1023,11 @@ impl<E: Engines> Loaded<E> {
         let gone = || refused("an image's kept rows went before they were read".to_string());
         // (a refusal: a device that failed fails the reset after it)
         let failed = |message: String| refused(format!("the vision encoder: {message}"));
-        let encoded = if self.inkling {
-            let prepared: Vec<_> = missing.iter().map(|&index| match &images[index].input {
-                Some(images::Input::Inkling(prepared)) => Ok(prepared),
-                _ => Err(gone()),
-            }).collect::<Result<_, _>>()?;
-            self.model.engines.encode_prepared(&prepared).map_err(failed)?
-        } else if self.muse {
-            let prepared: Vec<_> = missing.iter().map(|&index| match &images[index].input {
-                Some(images::Input::Muse(prepared)) => Ok(prepared),
-                _ => Err(gone()),
-            }).collect::<Result<_, _>>()?;
-            self.model.engines.encode_muse(&prepared).map_err(failed)?
-        } else if self.nemochonk {
-            let prepared: Vec<_> = missing.iter().map(|&index| match &images[index].input {
-                Some(images::Input::Nemo(prepared)) => Ok(prepared),
-                _ => Err(gone()),
-            }).collect::<Result<_, _>>()?;
-            self.model.engines.encode_nemo(&prepared).map_err(failed)?
-        } else {
-            let patches: Vec<_> = missing.iter().map(|&index| match &images[index].input {
-                Some(images::Input::DeepSeek(patches)) => Ok(patches.clone()),
-                _ => Err(gone()),
-            }).collect::<Result<_, _>>()?;
-            self.model.engines.encode_images(&patches).map_err(failed)?
-        };
+        let inputs: Vec<VisionInput<'_>> = missing
+            .iter()
+            .map(|&index| images[index].input.as_ref().map(images::Input::as_vision_input).ok_or_else(gone))
+            .collect::<Result<_, _>>()?;
+        let encoded = self.model.engines.encode_vision(&inputs).map_err(failed)?;
         for (index, values) in missing.into_iter().zip(encoded) {
             let values = Arc::new(values);
             rows[index] = Some(values.clone());

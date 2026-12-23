@@ -98,6 +98,15 @@ pub struct Extras {
 
 impl Extras {
     pub const ALL: Extras = Extras { dspark: true, dflash: true, mtp: true, vision: true, table: None };
+
+    fn includes(&self, kind: bundle::SidecarKind) -> bool {
+        match kind {
+            bundle::SidecarKind::Dspark => self.dspark,
+            bundle::SidecarKind::Dflash => self.dflash,
+            bundle::SidecarKind::Mtp => self.mtp,
+            bundle::SidecarKind::Mmproj => self.vision,
+        }
+    }
 }
 
 /// The engram table of `precision` a bundle may read instead of its own; none for its own table's precision.
@@ -136,10 +145,9 @@ pub fn fetch_extras(root: &Path, id: bundle::Id, offline: bool, data_dir: Option
         // The trees authenticate the files present: they are not hashed twice.
         assets::fetch_with(&agent, root, &entries, offline, false, progress).map_err(|error| error.to_string())?;
         build_vision(root, id, offline || !extras.vision, progress).map_err(|error| error.to_string())?;
-        fetch_dspark(root, id, offline || !extras.dspark, progress).map_err(|error| error.to_string())?;
-        fetch_dflash_gguf(root, id, offline || !extras.dflash, progress).map_err(|error| error.to_string())?;
-        fetch_mtp_gguf(root, id, offline || !extras.mtp, progress).map_err(|error| error.to_string())?;
-        fetch_mmproj(root, id, offline || !extras.vision, progress).map_err(|error| error.to_string())?;
+        for kind in bundle::SidecarKind::ALL {
+            fetch_sidecar(root, id, kind, offline || !extras.includes(kind), progress).map_err(|error| error.to_string())?;
+        }
         return print_trees(root, id, &data_dir, false, progress);
     }
     match extras.table.as_deref().map(|precision| chosen_table(id, precision)).transpose()?.flatten() {
@@ -162,7 +170,7 @@ pub fn fetch_extras(root: &Path, id: bundle::Id, offline: bool, data_dir: Option
 pub fn fetch_on_demand_vision(root: &Path, id: bundle::Id, offline: bool, data_dir: Option<&Path>, progress: Progress) -> Result<(), String> {
     let data_dir = data_dir.map_or_else(|| bundle::default_data_dir(root), Path::to_path_buf);
     build_vision(root, id, offline, progress).map_err(|error| error.to_string())?;
-    fetch_mmproj(root, id, offline, progress).map_err(|error| error.to_string())?;
+    fetch_sidecar(root, id, bundle::SidecarKind::Mmproj, offline, progress).map_err(|error| error.to_string())?;
     print_trees(root, id, &data_dir, false, progress)
 }
 
@@ -386,58 +394,22 @@ fn build_vision(root: &Path, id: bundle::Id, offline: bool, progress: Progress) 
     fs::remove_file(&source).map_err(at(&source))
 }
 
-/// Where DSpark's drafter is downloaded from, with its pin.
-fn dspark_entry(source: &bundle::DsparkSource) -> (bundle::Asset, String) {
+/// Where a prebuilt GGUF sidecar is downloaded from, with its pin.
+fn sidecar_entry(source: &bundle::SidecarSource) -> (bundle::Asset, String) {
     (source.asset.clone(), hf_url(&source.repository, &source.revision, &source.path))
 }
 
-/// Download DSpark's drafter into `root/dspark` when the quantization's model has one pinned and it
-/// is in neither of its directories ([`bundle::dspark_in`]) yet; with `offline`, leave it missing
-/// (the model then drafts from its own text only). Authenticated by its SHA-256 before it is
-/// published; its verity tree then authenticates it for good.
-fn fetch_dspark(root: &Path, id: bundle::Id, offline: bool, progress: Progress) -> io::Result<()> {
-    let Some(source) = bundle::dspark_source(id).map_err(invalid)? else { return Ok(()) };
-    if offline || bundle::dspark_in(root, id).map_err(invalid)?.is_some() {
+/// Download a prebuilt GGUF sidecar (DSpark, DFlash2 GGUF, MTP GGUF, or vision mmproj) into
+/// `root/<kind.directory()>` when pinned for `id` and not yet present in any of its search
+/// directories; with `offline`, leave it missing. Authenticated by SHA-256 before publishing;
+/// its verity tree then authenticates it on every subsequent start.
+fn fetch_sidecar(root: &Path, id: bundle::Id, kind: bundle::SidecarKind, offline: bool, progress: Progress) -> io::Result<()> {
+    let Some(source) = bundle::sidecar_source(id, kind).map_err(invalid)? else { return Ok(()) };
+    if offline || bundle::sidecar_in(root, id, kind).map_err(invalid)?.is_some() {
         return Ok(());
     }
     let agent = http::agent(assets::TIMEOUT);
-    assets::fetch_with(&agent, &root.join(bundle::DSPARK_DIRECTORY), &[dspark_entry(&source)], false, false, progress)
-}
-
-/// Download a prebuilt DFlash2 GGUF drafter (Muse-Glimmer's) into `root/dflash` when pinned and not yet present.
-fn fetch_dflash_gguf(root: &Path, id: bundle::Id, offline: bool, progress: Progress) -> io::Result<()> {
-    let Some(source) = bundle::dflash_gguf_source(id).map_err(invalid)? else { return Ok(()) };
-    if offline || bundle::dflash_gguf_in(root, id).map_err(invalid)?.is_some() {
-        return Ok(());
-    }
-    let agent = http::agent(assets::TIMEOUT);
-    let entry = (source.asset.clone(), hf_url(&source.repository, &source.revision, &source.path));
-    assets::fetch_with(&agent, &root.join(bundle::DFLASH_DIRECTORY), &[entry], false, false, progress)
-}
-
-/// Download a prebuilt MTP GGUF drafter (NemoChonk's) into `root/mtp` when pinned and not yet present.
-/// Authenticated by its SHA-256 before it is published; its verity tree then authenticates it for good.
-fn fetch_mtp_gguf(root: &Path, id: bundle::Id, offline: bool, progress: Progress) -> io::Result<()> {
-    let Some(source) = bundle::mtp_gguf_source(id).map_err(invalid)? else { return Ok(()) };
-    if offline || bundle::mtp_gguf_in(root, id).map_err(invalid)?.is_some() {
-        return Ok(());
-    }
-    let agent = http::agent(assets::TIMEOUT);
-    let entry = (source.asset.clone(), hf_url(&source.repository, &source.revision, &source.path));
-    assets::fetch_with(&agent, &root.join(bundle::MTP_DIRECTORY), &[entry], false, false, progress)
-}
-
-/// Download a model's vision projector (Inkling-2-Mini's or Muse-Glimmer's mmproj) into `root/mmproj` when the bundle's model has one pinned and it is in
-/// neither of its directories ([`bundle::mmproj_in`]) yet; with `offline`, leave it missing (the model then reads no images).
-/// Authenticated by its SHA-256 before it is published; its verity tree then authenticates it for good.
-fn fetch_mmproj(root: &Path, id: bundle::Id, offline: bool, progress: Progress) -> io::Result<()> {
-    let Some(source) = bundle::mmproj_source(id).map_err(invalid)? else { return Ok(()) };
-    if offline || bundle::mmproj_in(root, id).map_err(invalid)?.is_some() {
-        return Ok(());
-    }
-    let agent = http::agent(assets::TIMEOUT);
-    let entry = (source.asset.clone(), hf_url(&source.repository, &source.revision, &source.path));
-    assets::fetch_with(&agent, &root.join(bundle::MMPROJ_DIRECTORY), &[entry], false, false, progress)
+    assets::fetch_with(&agent, &root.join(source.directory()), &[sidecar_entry(&source)], false, false, progress)
 }
 
 /// A file or an answer that is not what it must be (the reference's ValueError), as opposed
@@ -471,7 +443,7 @@ mod tests {
     #[test]
     fn the_dspark_drafter_is_fetched_from_its_pinned_revision_and_only_when_missing() {
         let source = bundle::dspark_source(bundle::Id::find(Some(bundle::DEEPSEEK), None, "IQ2_XS").unwrap()).unwrap().expect("a pinned DSpark");
-        let (asset, url) = dspark_entry(&source);
+        let (asset, url) = sidecar_entry(&source);
         assert_eq!(asset, source.asset);
         assert_eq!(url, "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/resolve/60ad3651641b5c97679c807e064ab1d7a3ca1455/\
                          dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf");
@@ -479,13 +451,13 @@ mod tests {
         let root = scratch.path().join("GSQ-RCO-IQ2_XS");
         fs::create_dir_all(&root).unwrap();
         // (no request is made in any of these)
-        fetch_dspark(&root, bundle::Id::find(Some(bundle::DEEPSEEK), None, "IQ2_XS").unwrap(), true, &quiet).unwrap();
+        fetch_sidecar(&root, bundle::Id::find(Some(bundle::DEEPSEEK), None, "IQ2_XS").unwrap(), bundle::SidecarKind::Dspark, true, &quiet).unwrap();
         // (Qwen3.8 has no DSpark drafter pinned; every DeepSeek-V4.1 bundle has, Unsloth's UD-IQ2_XXS too)
-        fetch_dspark(&root, bundle::Id::find(Some(bundle::MODEL), None, "UD-IQ1_S").unwrap(), false, &quiet).unwrap();
+        fetch_sidecar(&root, bundle::Id::find(Some(bundle::MODEL), None, "UD-IQ1_S").unwrap(), bundle::SidecarKind::Dspark, false, &quiet).unwrap();
         assert!(!root.join("dspark").exists() && !scratch.path().join("dspark").exists());
         fs::create_dir_all(scratch.path().join("dspark")).unwrap();
         fs::write(scratch.path().join("dspark").join(&asset.name), b"").unwrap();
-        fetch_dspark(&root, bundle::Id::find(Some(bundle::DEEPSEEK), None, "IQ2_XS").unwrap(), false, &quiet).unwrap();
+        fetch_sidecar(&root, bundle::Id::find(Some(bundle::DEEPSEEK), None, "IQ2_XS").unwrap(), bundle::SidecarKind::Dspark, false, &quiet).unwrap();
         assert!(!root.join("dspark").exists());
     }
 
@@ -503,12 +475,12 @@ mod tests {
         let root = scratch.path().join("UD-Q4_K_XL");
         fs::create_dir_all(&root).unwrap();
         // Offline leaves it missing without making any HTTP request.
-        fetch_mtp_gguf(&root, id, true, &quiet).unwrap();
+        fetch_sidecar(&root, id, bundle::SidecarKind::Mtp, true, &quiet).unwrap();
         assert!(!root.join("mtp").exists());
-        // Already present beside the bundle in `../mtp` makes fetch_mtp_gguf a no-op.
+        // Already present beside the bundle in `../mtp` makes fetch_sidecar a no-op.
         fs::create_dir_all(scratch.path().join("mtp")).unwrap();
         fs::write(scratch.path().join("mtp").join(&source.asset.name), b"").unwrap();
-        fetch_mtp_gguf(&root, id, false, &quiet).unwrap();
+        fetch_sidecar(&root, id, bundle::SidecarKind::Mtp, false, &quiet).unwrap();
         assert!(!root.join("mtp").exists());
     }
 }

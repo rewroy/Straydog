@@ -268,9 +268,39 @@ impl served::Engines for Engines {
         self.vision.is_some()
     }
 
-    fn encode_muse(&mut self, images: &[&muse_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
+    fn encode_vision(&mut self, images: &[served::VisionInput<'_>]) -> Result<Vec<Vec<f32>>, String> {
         let encoder = self.vision.as_ref().ok_or("Muse-Glimmer vision encoder (mmproj) is not loaded")?;
-        encoder.encode_all_on(self.engine.gpu0_mut(), images, self.half_gemm)
+        let prepared: Vec<&muse_vision::Prepared> = images
+            .iter()
+            .map(|img| match img {
+                served::VisionInput::Muse(p) => Ok(*p),
+                _ => Err("Muse-Glimmer vision encoder received incompatible image input".into()),
+            })
+            .collect::<Result<_, String>>()?;
+        encoder.encode_all_on(self.engine.gpu0_mut(), &prepared, self.half_gemm)
+    }
+
+    fn prefix_layout(&self, placement: &serde_json::Value) -> String {
+        let lora_key = placement["lora"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        format!(
+                            "{}@{}",
+                            item["sha256"].as_str().unwrap_or(""),
+                            item["strength"].as_f64().map(|s| s.to_bits()).unwrap_or(0)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        format!(
+            "muse-glimmer checkpoint 2 mode {} devices {} kv_q8 {} lora [{}]",
+            placement["mode"], placement["devices"], placement["kv_q8"], lora_key
+        )
     }
 
     fn set_images(&mut self, spans: Vec<(usize, Arc<Vec<f32>>)>) {
