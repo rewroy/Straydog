@@ -2008,7 +2008,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             }
             if part_failed {
                 self.part_dirty = true;
-                return Err("Muse-Glimmer two-GPU part link timed out".into());
+                return Err(format!("Muse-Glimmer two-GPU {}", crate::arch::served::PART_LINK_VOID_SUFFIX));
             }
             self.check_links(false, self.last_used_link)?;
         } else {

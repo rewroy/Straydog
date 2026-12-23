@@ -6051,7 +6051,7 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
         // memory (`host_kv`), BLAS-Flash-GQA's BQ=512 gathers KV once per 512 rows over PCIe.
         const bool kv_in_vram = d.host_states.find(const_cast<void*>(k_cache)) == d.host_states.end() &&
                                 d.host_states.find(const_cast<void*>(v_cache)) == d.host_states.end();
-        const bool use_prefill_fa2 = rows > 16 && q_per_kv == 16 && kv_in_vram &&
+        const bool use_prefill_fa2 = d.half_gemm && rows > 16 && q_per_kv == 16 && kv_in_vram &&
 #if defined(__HIPCC__)
             d.rdna4;
 #else

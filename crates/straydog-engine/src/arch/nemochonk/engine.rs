@@ -1758,9 +1758,6 @@ impl<'a, T: Tensors> Engine<'a, T> {
         Ok(flat)
     }
 
-    /// Fast speculative verify returning sorted top-`top_k` `(logit, token_id)` per row computed
-    /// on GPU (reading bytes instead of 1-3 MiB of full logits). Full logits remain in VRAM for
-    /// [`last_verify_logits`](Self::last_verify_logits) if sampling proof falls back.
     fn read_topk_rows(&mut self, n: usize, top_k: usize) -> Result<Vec<Vec<(f32, u32)>>> {
         let check_part = self.shards.len() >= 2 && self.last_used_part;
         let mut views: Vec<crate::arch::common::TopkShard<'_>> = self
@@ -1808,6 +1805,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
         Ok((rows, totals))
     }
 
+    /// Fast speculative verify returning sorted top-`top_k` `(logit, token_id)` per row computed
+    /// on GPU (reading bytes instead of 1-3 MiB of full logits). Full logits remain in VRAM for
+    /// [`last_verify_logits`](Self::last_verify_logits) if sampling proof falls back.
     pub fn forward_verify_top(&mut self, tokens: &[u32], top_k: usize) -> Result<Vec<Vec<(f32, u32)>>> {
         if top_k == 0 || top_k > 64 {
             return Err(format!("NemoChonk verify_top expects 1..=64, got {top_k}"));

@@ -615,7 +615,11 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     let draft_max = options.draft_max.unwrap_or(if muse {
         straydog_engine::arch::muse_glimmer::dflash::DEFAULT_MUSE_DRAFTS as u8
     } else if nemochonk {
-        3
+        std::env::var("STRAYDOG_NEMO_MTP_DRAFTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .filter(|&n| n >= 1 && n <= max_drafts)
+            .unwrap_or(straydog_engine::arch::nemochonk::mtp::DEFAULT_MTP_DRAFTS as u8)
     } else if model_draft.is_some() {
         max_drafts
     } else {

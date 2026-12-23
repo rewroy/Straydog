@@ -269,6 +269,7 @@ fn nemo_hc_layernorm_and_relu2_match_cpu() {
 #[test]
 fn nemo_gdp_decode_and_chunked_prefill_match_cpu() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let heads = 6usize;
     let steps = 25usize; // 75 virtual substeps = 5 chunks of 16!
     let d = 128usize;
@@ -498,6 +499,7 @@ fn nemo_gdp_decode_and_chunked_prefill_match_cpu() {
 #[test]
 fn nemo_mqa_dense_and_sparse_match_cpu() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let heads = 16usize;
     let dim = 256usize;
     let idx_dim = 128usize;

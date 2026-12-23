@@ -503,20 +503,28 @@ pub fn place(
     };
     let (need_full, _) = estimate_vram_bytes(&hp, &files, &eng_settings, parts);
     if need_full > usable_min {
-        // 1b. If a large prefill batch pushed a resident model over VRAM, step down the
-        //     prefill batch before spilling KV/FFN weights to host memory.
+        // 1b. If a large prefill batch pushed a resident model over VRAM, try stepping down the
+        //     prefill batch to preserve full-VRAM residency. If full-VRAM still does not fit,
+        //     restore the original batch before spilling KV/FFN to host so host-staged prefill
+        //     does not pay 4x-16x extra PCIe passes at batch 256.
+        let mut trial = eng_settings.clone();
+        let mut fitted = false;
         for smaller in [8192usize, 4096, 2048, 1024, 512, 256] {
-            if eng_settings.batch <= smaller {
+            if trial.batch <= smaller {
                 continue;
             }
-            eng_settings.batch = smaller;
-            eng_settings.scratch_bytes = scratch_bytes_for(&hp, parts, smaller, min_vram, settings.half_gemm);
-            usable_min = usable_for(smaller);
-            if estimate_vram_bytes(&hp, &files, &eng_settings, parts).0 <= usable_min {
+            trial.batch = smaller;
+            trial.scratch_bytes = scratch_bytes_for(&hp, parts, smaller, min_vram, settings.half_gemm);
+            let trial_usable = usable_for(smaller);
+            if estimate_vram_bytes(&hp, &files, &trial, parts).0 <= trial_usable {
+                eng_settings = trial;
+                usable_min = trial_usable;
+                batch = smaller;
+                fitted = true;
                 break;
             }
         }
-        batch = eng_settings.batch;
+        let _ = fitted;
     }
     let (need_full, _) = estimate_vram_bytes(&hp, &files, &eng_settings, parts);
     if need_full > usable_min {

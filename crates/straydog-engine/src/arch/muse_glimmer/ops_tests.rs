@@ -50,6 +50,7 @@ fn sigmoid(x: f32) -> f32 {
 #[test]
 fn muse_gqa_full_and_swa_ring_with_gate_match_cpu() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let heads = 32usize;
     let kv_heads = 2usize;
     let q_per_kv = heads / kv_heads;
@@ -675,6 +676,7 @@ fn muse_dma_staging_roundtrip_matches_resident() {
 #[test]
 fn muse_gqa_blas_prefill_and_verify_parity_match_cpu() {
     let mut gpu = Backend::new(0, 512 << 20).expect("open GPU 0 for Muse-Glimmer BLAS-Flash-GQA test");
+    gpu.configure_gemm(2, true).unwrap();
     let heads = 16usize;
     let kv_heads = 2usize;
     let q_per_kv = heads / kv_heads;
@@ -1451,6 +1453,7 @@ fn muse_gemv_q8_wmma_bitwise_parity_all_formats() {
 #[test]
 fn muse_gqa_long_context_dynamic_splitk_matches_cpu_and_parity() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let heads = 16usize;
     let kv_heads = 1usize; // q_per_kv = 16 (G_PER_WARP = 2, matching real Muse-Glimmer 32Q/2KV and 16Q/1KV!)
     let q_per_kv = heads / kv_heads;
@@ -1603,6 +1606,7 @@ fn muse_swiglu_half_matches_cpu_f16() {
 #[test]
 fn muse_lora_add_matches_cpu() {
     let mut gpu = Backend::new(0, 64 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     for (rows, cols, rank, width, half) in [
         (1usize, 2048usize, 1usize, 6656usize, false),
         (16, 9984, 1, 6656, false),
@@ -2016,6 +2020,7 @@ fn muse_gqa_prefill_wmma_matches_cpu_and_batch_invariant() {
 #[test]
 fn muse_gqa_q8_kv_accuracy_and_tile16_parity() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let heads = 16usize;
     let kv_heads = 1usize;
     let dim = 128usize;
@@ -2113,6 +2118,7 @@ fn muse_gqa_q8_kv_accuracy_and_tile16_parity() {
 #[test]
 fn muse_gqa_tree_attention_and_kv_compact_match_sequential() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let heads = 16usize;
     let kv_heads = 1usize;
     let dim = 128usize;
@@ -2833,6 +2839,7 @@ fn muse_swiglu_q8_linear_matches_separate_ops() {
 #[test]
 fn muse_gqa_long_context_incremental_prefill_splitk_matches_no_split() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let pos0 = 2048usize;
     let rows = 48usize;
     let total_kv = pos0 + rows;
