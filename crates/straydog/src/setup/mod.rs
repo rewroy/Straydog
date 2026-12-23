@@ -121,12 +121,15 @@ impl Provision for Pinned {
         let wanted = Extras {
             dspark: extras.contains(&Extra::Dspark),
             dflash: extras.contains(&Extra::Dflash),
+            mtp: extras.contains(&Extra::Mtp),
             vision: extras.contains(&Extra::Vision),
             table: entry.table.clone(),
         };
         straydog_provision::fetch_extras(&place.bundle, entry.id, offline, Some(&place.data), wanted, progress)?;
-        // (the drafter is built from tensors fetched for it: offline, only one already built is authenticated)
-        if entry.sidecar(Extra::Mtp).is_some_and(|mtp| extras.contains(&Extra::Mtp) && (!offline || place.drafter.join(&mtp.file).is_file())) {
+        // (Qwen3.8's drafter is built from tensors fetched for it: offline, only one already built is authenticated)
+        if !entry.id.is_on_demand()
+            && entry.sidecar(Extra::Mtp).is_some_and(|mtp| extras.contains(&Extra::Mtp) && (!offline || place.drafter.join(&mtp.file).is_file()))
+        {
             let path = straydog_provision::fetch_drafter(&place.drafter, false, progress)?;
             println!("verified {}", path.display());
         }

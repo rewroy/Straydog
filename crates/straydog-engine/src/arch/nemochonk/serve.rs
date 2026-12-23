@@ -10,7 +10,7 @@ use super::engine::{
     expert_layout, fixed_vram_bytes, snapshot_bytes_at, Engine, Settings as EngineSettings, Snapshot,
     DEFAULT_SCRATCH_BYTES,
 };
-use super::mtp::{estimate_mtp_vram_bytes, find_mtp_gguf};
+use super::mtp::{estimate_mtp_vram_bytes, estimate_mtp_vram_bytes_from_header, find_mtp_gguf, mtp_header_compatible};
 use super::{FfnKind, Hparams, EOS, INST_OPEN};
 use crate::arch::checkpoints::{checkpoint_gib_env, checkpoint_slots, CheckpointSlots};
 pub use crate::arch::checkpoints::{CHECKPOINTS, CHECKPOINT_BYTES};
@@ -465,7 +465,41 @@ pub fn place(
     };
 
     // Discover companion MTP drafter beside the model unless --no-drafts is set.
-    let mtp_path = if settings.drafts { find_mtp_gguf(root, &hp) } else { None };
+    // Pinned bundles open only the pinned MTP file via `Pinned::open` (size + fs-verity Merkle tree
+    // + block-level tensor authentication); unpinned local bundles fall back to header discovery.
+    enum MtpOpened {
+        Pinned { pinned: Pinned, name: String },
+        Local(std::path::PathBuf),
+    }
+    let mtp_opened = if !settings.drafts {
+        None
+    } else if !id.is_local() {
+        match bundle::mtp_gguf_in(root, id)? {
+            Some((source, path)) => {
+                let dir = path.parent().ok_or("NemoChonk MTP drafter has no directory")?;
+                let pinned = Pinned::open(dir, data_dir, &source.pins())
+                    .map_err(|e| format!("NemoChonk MTP drafter: {e}"))?;
+                if !mtp_header_compatible(&pinned.header, &hp) {
+                    return Err(format!("NemoChonk MTP drafter {} does not match trunk dimensions", source.asset.name));
+                }
+                Some(MtpOpened::Pinned { pinned, name: source.asset.name })
+            }
+            None => None,
+        }
+    } else {
+        find_mtp_gguf(root, &hp).map(MtpOpened::Local)
+    };
+    let estimate_mtp = |b: usize, n_parts: usize, host_kv: bool, host_exp: bool| -> u64 {
+        match &mtp_opened {
+            Some(MtpOpened::Pinned { pinned, .. }) => {
+                estimate_mtp_vram_bytes_from_header(&pinned.header, &hp, settings.context, b, n_parts, host_kv, host_exp).unwrap_or(0)
+            }
+            Some(MtpOpened::Local(p)) => {
+                estimate_mtp_vram_bytes(p, &hp, settings.context, b, n_parts, host_kv, host_exp).unwrap_or(0)
+            }
+            None => 0,
+        }
+    };
 
     // `(trunk_host_kv, attach_mtp, mtp_host_kv, mtp_host_experts)` for TP-resident mode.
     // Never spill the trunk's K/V cache to host memory solely to attach MTP.
@@ -491,10 +525,7 @@ pub fn place(
                     .all(|&v| v.saturating_sub(reserve) >= fixed.saturating_add(res_exp_bytes).saturating_add(extra))
             };
             let mtp_extra = |b: usize, host_kv: bool, host_exp: bool| -> u64 {
-                match &mtp_path {
-                    Some(p) => estimate_mtp_vram_bytes(p, &hp, settings.context, b, parts, host_kv, host_exp).unwrap_or(0),
-                    None => 0,
-                }
+                estimate_mtp(b, parts, host_kv, host_exp)
             };
             let mut candidates = vec![batch];
             if batch > 1024 {
@@ -506,7 +537,7 @@ pub fn place(
             }
             let mut picked = None;
             // Priority 1: Trunk VRAM KV + MTP VRAM KV + MTP VRAM experts
-            if mtp_path.is_some() {
+            if mtp_opened.is_some() {
                 for &b in &candidates {
                     if try_fit(b, true, mtp_extra(b, false, false), TP_RESIDENT_RESERVE) {
                         batch = b;
@@ -516,7 +547,7 @@ pub fn place(
                 }
             }
             // Priority 2: Trunk VRAM KV + MTP host KV + MTP VRAM experts (preserves MTP draft graphs!)
-            if picked.is_none() && mtp_path.is_some() {
+            if picked.is_none() && mtp_opened.is_some() {
                 for &b in &candidates {
                     if try_fit(b, true, mtp_extra(b, true, false), TP_RESIDENT_RESERVE) {
                         batch = b;
@@ -526,7 +557,7 @@ pub fn place(
                 }
             }
             // Priority 3: Trunk VRAM KV + MTP host KV + MTP host experts
-            if picked.is_none() && mtp_path.is_some() {
+            if picked.is_none() && mtp_opened.is_some() {
                 for &b in &candidates {
                     if try_fit(b, true, mtp_extra(b, true, true), RESERVE) {
                         batch = b;
@@ -546,7 +577,7 @@ pub fn place(
                 }
             }
             // Priority 5: Trunk Host KV + MTP (VRAM experts -> host experts -> none)
-            if picked.is_none() && mtp_path.is_some() {
+            if picked.is_none() && mtp_opened.is_some() {
                 for &b in &candidates {
                     if try_fit(b, false, mtp_extra(b, true, false), TP_RESIDENT_RESERVE) {
                         batch = b;
@@ -555,7 +586,7 @@ pub fn place(
                     }
                 }
             }
-            if picked.is_none() && mtp_path.is_some() {
+            if picked.is_none() && mtp_opened.is_some() {
                 for &b in &candidates {
                     if try_fit(b, false, mtp_extra(b, true, true), RESERVE) {
                         batch = b;
@@ -638,14 +669,11 @@ pub fn place(
                     );
                 }
             }
-            let mtp_single_reserve = match &mtp_path {
-                Some(p) => estimate_mtp_vram_bytes(p, &hp, settings.context, batch, 1, true, true).unwrap_or(0),
-                None => 0,
-            };
+            let mtp_single_reserve = estimate_mtp(batch, 1, true, true);
             let fixed_vram_kv = fixed_vram_bytes(&hp, files, &single_probe, 1, true);
             let host_kv = fixed_vram_kv.saturating_add(min_slots_bytes).saturating_add(mtp_single_reserve) > usable;
             let fixed = if host_kv { fixed_host_kv } else { fixed_vram_kv };
-            let can_mtp_single = mtp_path.is_some()
+            let can_mtp_single = mtp_opened.is_some()
                 && fixed.saturating_add(min_slots_bytes).saturating_add(mtp_single_reserve) <= usable;
             let free_for_experts = usable
                 .saturating_sub(fixed)
@@ -799,13 +827,23 @@ pub fn place(
     };
 
     let draft_override = (settings.draft_max > 0).then_some(settings.draft_max);
-    let mtp_info = if let (Some(path), Some((mtp_host_kv, host_exp))) = (&mtp_path, want_mtp) {
+    let mtp_info = if let (Some(opened), Some((mtp_host_kv, host_exp))) = (&mtp_opened, want_mtp) {
         if engines.len() == 1 {
-            match engines[0].attach_mtp(path, mtp_host_kv, host_exp, draft_override) {
+            let (label, attach_res) = match opened {
+                MtpOpened::Pinned { pinned, name } => (
+                    name.as_str(),
+                    engines[0].attach_mtp_pinned(pinned, mtp_host_kv, host_exp, draft_override),
+                ),
+                MtpOpened::Local(path) => (
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or("mtp.gguf"),
+                    engines[0].attach_mtp(path, mtp_host_kv, host_exp, draft_override),
+                ),
+            };
+            match attach_res {
                 Ok((max_drafts, host_experts)) => {
                     eprintln!(
                         "Straydog NemoChonk: MTP drafter attached from {} (max {} draft tokens, K/V in {}, experts in {})",
-                        path.file_name().and_then(|n| n.to_str()).unwrap_or("mtp.gguf"),
+                        label,
                         max_drafts,
                         if mtp_host_kv { "host memory" } else { "VRAM" },
                         if host_experts { "host memory" } else { "VRAM" }
@@ -813,6 +851,9 @@ pub fn place(
                     Some((max_drafts, host_experts))
                 }
                 Err(e) => {
+                    if matches!(opened, MtpOpened::Pinned { .. }) {
+                        return Err(format!("NemoChonk MTP drafter: {e}"));
+                    }
                     eprintln!("WARN Straydog NemoChonk: skipping MTP drafter ({e})");
                     None
                 }

@@ -172,7 +172,7 @@ impl Pinned {
             files, maps, signatures, verifiers, tensors, rows: HashMap::new(),
             checked: Mutex::new(HashSet::new()),
             verified: AtomicU64::new(0),
-            eager: pins.architecture == EAGER,
+            eager: pins.architecture == EAGER || pins.quantization == bundle::MTP_QUANTIZATION,
         })
     }
 

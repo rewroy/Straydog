@@ -15,10 +15,11 @@ use memmap2::Mmap;
 use straydog_gguf::{ModelHeader, TensorInfo};
 
 use crate::arch::served::{Draw, Proposal};
-use crate::arch::Tensor;
+use crate::arch::{Tensor, Tensors};
 use crate::gpu::{Backend, Result};
 use crate::model::Rng;
 use crate::ops::Buffer;
+use crate::pinned::Pinned;
 use straydog_gpu::ffi::sd_nemo_moe_split;
 
 use super::engine::{
@@ -84,25 +85,31 @@ pub fn find_mtp_gguf_in(root: &Path, expected_width: Option<usize>) -> Option<Pa
     None
 }
 
+/// Check that an already-parsed MTP GGUF header matches `target`.
+pub fn mtp_header_compatible(header: &ModelHeader, target: &Hparams) -> bool {
+    if mtp_layer_index(header).is_none() {
+        return false;
+    }
+    let keys = crate::arch::Keys::new(header);
+    let Ok(width) = keys.count("embedding_length") else { return false };
+    let Ok(experts) = keys.count("expert_count") else { return false };
+    let Ok(latent) = keys.count("moe_latent_size") else { return false };
+    let Ok(heads) = keys.count("attention.head_count") else { return false };
+    width == target.width && experts == target.experts && latent == target.latent_size && heads == target.heads
+}
+
 /// Search beside `root` for a NemoChonk MTP GGUF compatible with `target`.
 pub fn find_mtp_gguf(root: &Path, target: &Hparams) -> Option<PathBuf> {
     let path = find_mtp_gguf_in(root, Some(target.width))?;
     let mut f = File::open(&path).ok()?;
     let header = straydog_gguf::inspect(&mut f).ok()?;
-    let keys = crate::arch::Keys::new(&header);
-    let experts = keys.count("expert_count").ok()?;
-    let latent = keys.count("moe_latent_size").ok()?;
-    let heads = keys.count("attention.head_count").ok()?;
-    if experts == target.experts && latent == target.latent_size && heads == target.heads {
-        Some(path)
-    } else {
-        None
-    }
+    mtp_header_compatible(&header, target).then_some(path)
 }
 
-/// Estimate per-GPU VRAM bytes required by the NemoChonk MTP layer plus GDP verify backup slots.
-pub fn estimate_mtp_vram_bytes(
-    path: &Path,
+/// Estimate per-GPU VRAM bytes required by the NemoChonk MTP layer plus GDP verify backup slots
+/// from an already-parsed (and for pinned bundles, authenticated) GGUF header.
+pub fn estimate_mtp_vram_bytes_from_header(
+    header: &ModelHeader,
     target: &Hparams,
     context: usize,
     batch: usize,
@@ -110,9 +117,7 @@ pub fn estimate_mtp_vram_bytes(
     host_kv: bool,
     host_experts: bool,
 ) -> Result<u64> {
-    let mut f = File::open(path).map_err(|e| format!("open NemoChonk MTP GGUF {}: {e}", path.display()))?;
-    let header = straydog_gguf::inspect(&mut f).map_err(|e| format!("inspect NemoChonk MTP GGUF: {e}"))?;
-    let layer = mtp_layer_index(&header).ok_or("not a NemoChonk MTP GGUF (missing nextn layer)")?;
+    let layer = mtp_layer_index(header).ok_or("not a NemoChonk MTP GGUF (missing nextn layer)")?;
     let prefix = format!("blk.{layer}.");
     let p = parts.max(1) as u64;
 
@@ -152,6 +157,21 @@ pub fn estimate_mtp_vram_bytes(
     let cap = batch.min(MTP_MAX_CHUNK).max(DECODE_ROWS) as u64;
     let work = cap * (target.width as u64 * 8 + 2) * 4 + (16 << 20);
     Ok(weights + kv_bytes + gdp_backup + work)
+}
+
+/// Estimate per-GPU VRAM bytes required by an unpinned local NemoChonk MTP GGUF on disk.
+pub fn estimate_mtp_vram_bytes(
+    path: &Path,
+    target: &Hparams,
+    context: usize,
+    batch: usize,
+    parts: usize,
+    host_kv: bool,
+    host_experts: bool,
+) -> Result<u64> {
+    let mut f = File::open(path).map_err(|e| format!("open NemoChonk MTP GGUF {}: {e}", path.display()))?;
+    let header = straydog_gguf::inspect(&mut f).map_err(|e| format!("inspect NemoChonk MTP GGUF: {e}"))?;
+    estimate_mtp_vram_bytes_from_header(&header, target, context, batch, parts, host_kv, host_experts)
 }
 
 /// Optional serialized MTP sequence state stored inside a NemoChonk [`Snapshot`].
@@ -383,6 +403,35 @@ fn sample_draft(logits: &[f32], draw: Option<(f32, &mut Rng)>) -> (u32, Option<f
 }
 
 impl MtpDrafter {
+    /// Load an authenticated pinned MTP drafter, verifying every tensor block-by-block against its
+    /// fs-verity Merkle tree before uploading to the GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_pinned(
+        pinned: &Pinned,
+        hp: &Hparams,
+        shards: &mut [Shard],
+        context: usize,
+        cap: usize,
+        host_kv: bool,
+        host_experts: bool,
+        draft_max_override: Option<usize>,
+    ) -> Result<Self> {
+        let drafter = Self::load_with(
+            &pinned.header,
+            &|name| pinned.tensor(name),
+            &|name| pinned.tensor_shape(name).is_ok(),
+            hp,
+            shards,
+            context,
+            cap,
+            host_kv,
+            host_experts,
+            draft_max_override,
+        )?;
+        pinned.check_unchanged()?;
+        Ok(drafter)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn load(
         path: &Path,
@@ -396,8 +445,6 @@ impl MtpDrafter {
     ) -> Result<Self> {
         let mut file = File::open(path).map_err(|e| format!("open NemoChonk MTP {}: {e}", path.display()))?;
         let header = straydog_gguf::inspect(&mut file).map_err(|e| format!("inspect NemoChonk MTP: {e}"))?;
-        let mtp_layer = mtp_layer_index(&header).ok_or("missing NemoChonk MTP layer in GGUF")?;
-
         let mmap = unsafe { Mmap::map(&file).map_err(|e| format!("mmap NemoChonk MTP: {e}"))? };
         let by_name: HashMap<&str, &TensorInfo> = header.tensors.iter().map(|t| (t.name.as_str(), t)).collect();
         let get = |name: &str| -> Result<Tensor<'_>> {
@@ -415,6 +462,34 @@ impl MtpDrafter {
                 data,
             })
         };
+        Self::load_with(
+            &header,
+            &get,
+            &|name| by_name.contains_key(name),
+            hp,
+            shards,
+            context,
+            cap,
+            host_kv,
+            host_experts,
+            draft_max_override,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_with<'a>(
+        header: &ModelHeader,
+        get: &dyn Fn(&str) -> Result<Tensor<'a>>,
+        has: &dyn Fn(&str) -> bool,
+        hp: &Hparams,
+        shards: &mut [Shard],
+        context: usize,
+        cap: usize,
+        host_kv: bool,
+        host_experts: bool,
+        draft_max_override: Option<usize>,
+    ) -> Result<Self> {
+        let mtp_layer = mtp_layer_index(header).ok_or("missing NemoChonk MTP layer in GGUF")?;
 
         let parts = shards.len();
         let w = hp.width;
@@ -467,7 +542,7 @@ impl MtpDrafter {
 
             let ffn_norm = upload_f32_tensor(gpu, &get(&format!("{pfx}.ffn_norm.weight"))?, "ffn_norm")?;
             let pre_name = format!("{pfx}.ffn_pre_exp_norm.weight");
-            let ffn_pre_exp_norm = if by_name.contains_key(pre_name.as_str()) {
+            let ffn_pre_exp_norm = if has(&pre_name) {
                 Some(upload_f32_tensor(gpu, &get(&pre_name)?, "ffn_pre_exp_norm")?)
             } else {
                 None
@@ -580,9 +655,6 @@ impl MtpDrafter {
                 visible: floats(gpu, cap_n)?,
             });
         }
-
-        // All MTP weights have been uploaded to device/pinned buffers; `_mmap` drops here cleanly.
-        drop(mmap);
 
         let max_drafts = draft_max_override
             .map(|n| n.clamp(1, DECODE_ROWS - 1))

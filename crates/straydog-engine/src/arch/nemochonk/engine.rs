@@ -1521,14 +1521,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
     }
 
-    /// Attach a companion NemoChonk MTP GGUF drafter onto these GPU(s). Returns `(max_drafts, host_experts)`.
-    pub fn attach_mtp(
-        &mut self,
-        path: &Path,
-        mtp_host_kv: bool,
-        host_experts: bool,
-        draft_max_override: Option<usize>,
-    ) -> Result<(usize, bool)> {
+    fn ensure_mtp_backups(&mut self) -> Result<()> {
         if self.shards[0].output.is_none() {
             return Err("NemoChonk MTP requires the trunk engine to hold the output head".into());
         }
@@ -1564,6 +1557,48 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 shard.gdp_restore_tables = restore_tables;
             }
         }
+        Ok(())
+    }
+
+    fn install_mtp(&mut self, drafter: MtpDrafter, host_experts: bool) -> (usize, bool) {
+        let max_drafts = drafter.max_drafts;
+        let verify_cap = (max_drafts + 1).max(4).min(DECODE_ROWS);
+        self.draft_accepted = vec![0; verify_cap];
+        self.mtp = Some(drafter);
+        (max_drafts, host_experts)
+    }
+
+    /// Attach an authenticated pinned NemoChonk MTP GGUF drafter onto these GPU(s). Returns `(max_drafts, host_experts)`.
+    pub fn attach_mtp_pinned(
+        &mut self,
+        pinned: &crate::pinned::Pinned,
+        mtp_host_kv: bool,
+        host_experts: bool,
+        draft_max_override: Option<usize>,
+    ) -> Result<(usize, bool)> {
+        self.ensure_mtp_backups()?;
+        let drafter = MtpDrafter::load_pinned(
+            pinned,
+            &self.hp,
+            &mut self.shards,
+            self.settings.context,
+            self.settings.batch,
+            mtp_host_kv,
+            host_experts,
+            draft_max_override,
+        )?;
+        Ok(self.install_mtp(drafter, host_experts))
+    }
+
+    /// Attach a companion unpinned local NemoChonk MTP GGUF drafter onto these GPU(s). Returns `(max_drafts, host_experts)`.
+    pub fn attach_mtp(
+        &mut self,
+        path: &Path,
+        mtp_host_kv: bool,
+        host_experts: bool,
+        draft_max_override: Option<usize>,
+    ) -> Result<(usize, bool)> {
+        self.ensure_mtp_backups()?;
         let drafter = MtpDrafter::load(
             path,
             &self.hp,
@@ -1574,11 +1609,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             host_experts,
             draft_max_override,
         )?;
-        let max_drafts = drafter.max_drafts;
-        let verify_cap = (max_drafts + 1).max(4).min(DECODE_ROWS);
-        self.draft_accepted = vec![0; verify_cap];
-        self.mtp = Some(drafter);
-        Ok((max_drafts, host_experts))
+        Ok(self.install_mtp(drafter, host_experts))
     }
 
     pub fn has_mtp(&self) -> bool {

@@ -407,7 +407,16 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
             && bundle::architecture_of(settings.bundle).ok().as_deref()
                 == Some(straydog_engine::arch::nemochonk::ARCHITECTURE)
         {
-            if let Some(path) = straydog_engine::arch::nemochonk::mtp::find_mtp_gguf_in(&settings.model, None) {
+            let found = bundle::mtp_gguf_in(&settings.model, settings.bundle)?
+                .map(|(_, path)| path)
+                .or_else(|| {
+                    settings
+                        .bundle
+                        .is_local()
+                        .then(|| straydog_engine::arch::nemochonk::mtp::find_mtp_gguf_in(&settings.model, None))
+                        .flatten()
+                });
+            if let Some(path) = found {
                 if let Some(parent) = path.parent() {
                     if !directories.iter().any(|dir| dir == parent) {
                         directories.push(parent.to_path_buf());

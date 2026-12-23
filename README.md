@@ -139,7 +139,7 @@ recommended ahead of ISTA-DASLab bundles by `straydog setup`.
 | Qwen4-35B-A3B | Unsloth | `UD-Q4_K_XL` | 36.2 GB | Apache-2.0; MTP layer in the model's GGUF (+0.9 GB vision projector) |
 | Muse-Glimmer-1.5-30B | Unsloth | `UD-Q4_K_XL` | 15.7 GB | Apache-2.0; DFlash2 (11 drafts default) + Vision + LoRA |
 | | Unsloth | `Q8_0` | 29.6 GB | Apache-2.0; DFlash2 (`Q8_0`) + Vision + LoRA |
-| NemoChonk-Nano-95B-A7B-Preview | Unsloth | `UD-Q4_K_XL` | 53.4 GB | 2 shards; reasoning (`[THINK]`) + tool calls + Vision (`mmproj-F16.gguf`); up to 1M ctx |
+| NemoChonk-Nano-95B-A7B-Preview | Unsloth | `UD-Q4_K_XL` | 53.4 GB | 2 shards; reasoning (`[THINK]`) + tool calls + MTP (`Q8_0`) + Vision (`mmproj-F16.gguf`); up to 1M ctx |
 
 For **Muse-Glimmer-1.5-30B**, `straydog setup` and `straydog fetch` fetch the pinned companion
 DFlash2 drafter (`dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` or `Q8_0.gguf`, up to 11 drafts a pass by
@@ -150,15 +150,17 @@ at another strength; either can be repeated. Its terms on `attn_output`, `ffn_do
 weights' outputs, and the model's own files are left as they are; an adapter that changes any other weight is refused. Saved
 prompts and kept conversations of a start with adapters are kept apart from those without.
 
-For **NemoChonk-Nano-95B-A7B-Preview**, `straydog setup` and `straydog fetch` fetch the pinned
-vision projector (`mmproj-F16.gguf`, 3.3 GB; `--no-vision` to skip, or `--vision-only` to add
-later) alongside the model, streamed layer-by-layer on GPU 0 with 0 permanent VRAM. Reasoning
-(`[THINK]`) and tool calls come back as OpenAI reasoning and tool calls, `reasoning_effort` takes
-`low`, `high` (the default) or `max`, and `--ctx-size` goes up to 1,048,576 (K/V in host memory
-where VRAM cannot hold it). When a companion MTP drafter GGUF sits beside the model, it is loaded
-automatically into VRAM for speculative decoding (confidence-gated adaptive 1–3 drafts per pass by
-default via `--draft-max` / `STRAYDOG_NEMO_MTP_DRAFTS` and `STRAYDOG_NEMO_MTP_ADAPTIVE`,
-`--draft-max 0` to disable, with up to 4-row prompt-lookup verification).
+For **NemoChonk-Nano-95B-A7B-Preview**, `straydog setup` and `straydog fetch` fetch both the pinned
+MTP drafter (`mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`, 3.53 GB into `mtp/`, SHA-256 and
+fs-verity authenticated before any tensor reaches the GPU; `--no-mtp` to skip) and the pinned
+vision projector (`mmproj-F16.gguf`, 3.34 GB into `mmproj/`; `--no-vision` to skip, or
+`--vision-only` to add later) alongside the model. The vision encoder streams layer-by-layer on
+GPU 0 with 0 permanent VRAM. Reasoning (`[THINK]`) and tool calls come back as OpenAI reasoning and
+tool calls, `reasoning_effort` takes `low`, `high` (the default) or `max`, and `--ctx-size` goes up
+to 1,048,576 (K/V in host memory where VRAM cannot hold it). MTP runs speculative decoding with
+confidence-gated adaptive 1–3 drafts per pass by default via `--draft-max` /
+`STRAYDOG_NEMO_MTP_DRAFTS` and `STRAYDOG_NEMO_MTP_ADAPTIVE` (`--draft-max 0` to disable, with up to
+4-row prompt-lookup verification).
 
 Retired models — **DeepSeek-V4.1-Flash-1017** (Unsloth `UD-IQ1_M` and `UD-IQ2_XXS`, ISTA-DASLab
 `IQ2_XXS` and `IQ2_XS`) and **Inkling-2-Mini** (Unsloth `UD-Q4_K_XL` 17.6 GB and `UD-Q8_K_XL`
@@ -200,9 +202,12 @@ that they are unchanged while served.
   `straydog setup` and `straydog fetch`.
 - **DeepSeek-V4.1 DSpark**: 8.0 GB three-stage block drafter downloaded into `dspark/` by `setup`
   and `fetch` and picked up automatically (`DS41_DSPARK=0` disables it).
-- **NemoChonk MTP**: Companion single-layer MTP GGUF picked up automatically when placed beside the
-  model (`STRAYDOG_NEMO_MTP_DRAFTS` sets the max draft count, default `3` with confidence-gated
-  adaptive 1–3 drafting; `STRAYDOG_NEMO_MTP_ADAPTIVE=0` disables gating; `--draft-max 0` disables it).
+- **NemoChonk MTP (`mtp/`)**: Pinned companion single-layer MTP GGUF
+  (`mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`, 3.53 GB), fetched automatically by
+  `straydog setup` and `straydog fetch` and authenticated via `Pinned::open` (SHA-256 and fs-verity)
+  for pinned bundles (`--no-mtp` skips in setup; `--draft-max` / `STRAYDOG_NEMO_MTP_DRAFTS` sets the
+  max draft count, default `3` with confidence-gated adaptive 1–3 drafting;
+  `STRAYDOG_NEMO_MTP_ADAPTIVE=0` disables gating; `--draft-max 0` disables it).
 - **Vision**: `fetch` / `setup` builds DeepSeek-V4.1's vision encoder from the official checkpoint
   tensors and downloads Qwen3.8's `mmproj-Qwen3.8-Flash-Next-BF16.gguf` and Qwen4's
   `mmproj-BF16.gguf` into the shared model directory (also selectable via `--mmproj`).
