@@ -251,14 +251,35 @@ impl Pinned {
     /// the check run on `THREADS` threads, as the load's checks do.
     pub fn tensor_copy(&self, name: &str) -> Result<Vec<u8>, String> {
         let (file, info) = self.tensors.get(name).ok_or_else(|| format!("tensor {name} is missing"))?;
-        let map = &self.maps[*file];
-        let verifier = &self.verifiers[*file];
-        if !verifier.checks() {
-            return Ok(map[info.offset as usize..(info.offset + info.bytes) as usize].to_vec());
+        self.copy_verified_range(*file, info.offset, info.bytes, name)
+    }
+
+    /// Length in bytes of the first shard's memory mapping.
+    pub fn shard0_len(&self) -> usize {
+        self.maps.first().map_or(0, |m| m.len())
+    }
+
+    /// Copy and authenticate `offset .. offset + bytes` from shard 0 against its fs-verity Merkle tree.
+    pub fn read_verified_range(&self, offset: usize, bytes: usize) -> Result<Vec<u8>, String> {
+        if self.maps.is_empty() {
+            return Err("Pinned has no shard".into());
         }
-        // (the whole blocks around the tensor, copied in pieces, then the copy's own bytes checked)
-        let (start, end) = crate::verity::covering_blocks(map.len() as u64, info.offset, info.bytes)
-            .ok_or_else(|| format!("tensor {name} reaches past its file"))?;
+        self.copy_verified_range(0, offset as u64, bytes as u64, "range")
+    }
+
+    fn copy_verified_range(&self, file: usize, offset: u64, bytes: u64, label: &str) -> Result<Vec<u8>, String> {
+        let map = &self.maps[file];
+        let verifier = &self.verifiers[file];
+        let end_u64 = offset.checked_add(bytes).ok_or_else(|| format!("{label} range overflow"))?;
+        if end_u64 > map.len() as u64 {
+            return Err(format!("{label} reaches past its file"));
+        }
+        if !verifier.checks() {
+            return Ok(map[offset as usize..end_u64 as usize].to_vec());
+        }
+        // (the whole blocks around the range, copied in pieces, then the copy's own bytes checked)
+        let (start, end) = crate::verity::covering_blocks(map.len() as u64, offset, bytes)
+            .ok_or_else(|| format!("{label} reaches past its file"))?;
         let mut blocks = vec![0u8; (end - start) as usize];
         let piece = blocks.len().div_ceil(THREADS).next_multiple_of(BLOCK).max(BLOCK);
         let source = &map[start as usize..end as usize];
@@ -267,11 +288,11 @@ impl Pinned {
                 scope.spawn(move || to.copy_from_slice(from));
             }
         });
-        crate::verity::verify_copy_at(&blocks, start, verifier, info.offset, info.bytes, THREADS, crate::host::Priority::Normal)
-            .map_err(|error| format!("{name}: Straydog model bytes do not verify: {error}"))?;
-        let from = (info.offset - start) as usize;
+        crate::verity::verify_copy_at(&blocks, start, verifier, offset, bytes, THREADS, crate::host::Priority::Normal)
+            .map_err(|error| format!("{label}: Straydog model bytes do not verify: {error}"))?;
+        let from = (offset - start) as usize;
         blocks.drain(..from);
-        blocks.truncate(info.bytes as usize);
+        blocks.truncate(bytes as usize);
         Ok(blocks)
     }
 

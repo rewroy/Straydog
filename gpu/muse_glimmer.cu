@@ -348,7 +348,9 @@ __global__ void __launch_bounds__(256) muse_post_add_pre_norm_kernel(
     // Vectorized float4 fast path (width % 4 == 0 && width <= 8192, e.g. Muse-Glimmer width=6656):
     // Compile-time unrolled 8-slot register cache keeps sub_out and updated x 100% in registers
     // (0 stack/scratch spills, single read of sub_out, zero re-read of x for pre-norm).
-    if ((width & 3u) == 0 && width <= 8192) {
+    if ((width & 3u) == 0 && width <= 8192
+        && (uintptr_t(sub_r) & 15u) == 0 && (uintptr_t(post_w) & 15u) == 0 && (uintptr_t(x_r) & 15u) == 0
+        && (!pre_w || (uintptr_t(pre_w) & 15u) == 0) && (!out_normed || (uintptr_t(out_normed) & 15u) == 0)) {
         const size_t w4 = width >> 2;
         const float4* sub4 = reinterpret_cast<const float4*>(sub_r);
         const float4* post4 = reinterpret_cast<const float4*>(post_w);
@@ -523,7 +525,9 @@ __global__ void __launch_bounds__(256) muse_post_add_pre_norm_part_kernel(
     const float* sub_r = sub_part + row * width;
     float* x_r = x + row * width;
 
-    if ((width & 3u) == 0 && width <= 8192) {
+    if ((width & 3u) == 0 && width <= 8192
+        && (uintptr_t(sub_r) & 15u) == 0 && (uintptr_t(post_w) & 15u) == 0 && (uintptr_t(x_r) & 15u) == 0
+        && (!pre_w || (uintptr_t(pre_w) & 15u) == 0) && (!out_normed || (uintptr_t(out_normed) & 15u) == 0)) {
         const size_t w4 = width >> 2;
         const float4* sub4 = reinterpret_cast<const float4*>(sub_r);
         const float4* post4 = reinterpret_cast<const float4*>(post_w);
@@ -7267,10 +7271,12 @@ int sd_op_muse_vision_attn(void* handle, const void* q, const void* k, const voi
         const size_t head_stride = size_t(rows) * size_t(head_dim);
         const float alpha = 1.0f, beta = 0.0f;
 
+        if (!win_offsets || !win_lens) throw std::runtime_error("muse_vision_attn null window arrays");
+        if (size_t(scratch_bytes) <= 256) throw std::runtime_error("muse_vision_attn scratch too small");
         for (uint64_t w = 0; w < n_windows; ++w) {
             const size_t off = size_t(win_offsets[w]);
             const size_t len = size_t(win_lens[w]);
-            if (len == 0 || off + len > size_t(rows)) throw std::runtime_error("muse_vision_attn invalid window");
+            if (len == 0 || off > size_t(rows) || len > size_t(rows) - off) throw std::runtime_error("muse_vision_attn invalid window");
             const size_t per_q_scores = size_t(heads) * std::max(len, size_t(head_dim)) * 4;
             const size_t per_q_probs = size_t(heads) * len * 2;
             const size_t q_chunk = std::min(len, (size_t(scratch_bytes) - 256) / (per_q_scores + per_q_probs));
@@ -7367,6 +7373,7 @@ int sd_op_muse_kv_transfer_batch(void* handle, const void* const* dev_ptrs, void
                                  const uint64_t* bytes, uint64_t count, int to_host, int sync) {
     try {
         auto& d = device(handle);
+        if (count > 0 && !bytes) throw std::runtime_error("muse_kv_transfer_batch: null bytes");
         for (uint64_t i = 0; i < count; ++i) {
             const size_t nbytes = size_t(bytes[i]);
             if (nbytes == 0) continue;
@@ -7619,7 +7626,9 @@ __global__ void __launch_bounds__(256) muse_swiglu_half_kernel(
     const size_t base = i4 * 4;
     if (base >= count) return;
     const auto silu = [](float g) { return g / (1.0f + expf(-g)); };
-    if (base + 4 <= count) {
+    if (base + 4 <= count
+        && (uintptr_t(gate + base) & 15u) == 0 && (uintptr_t(up + base) & 15u) == 0
+        && (uintptr_t(out + base) & 7u) == 0) {
         const float4 gv = *reinterpret_cast<const float4*>(gate + base);
         const float4 uv = *reinterpret_cast<const float4*>(up + base);
         const __half2 h0 = floats_to_half2_rn_sat(silu(gv.x) * uv.x, silu(gv.y) * uv.y);
@@ -7629,7 +7638,7 @@ __global__ void __launch_bounds__(256) muse_swiglu_half_kernel(
         std::memcpy(&packed.y, &h1, 4);
         *reinterpret_cast<uint2*>(out + base) = packed;
     } else {
-        for (size_t j = base; j < count; ++j) {
+        for (size_t j = base; j < count && j < base + 4; ++j) {
             out[j] = float_to_half_rn_sat(silu(gate[j]) * up[j]);
         }
     }
@@ -7643,17 +7652,18 @@ __global__ void __launch_bounds__(256) muse_f32_to_half_kernel(
     const size_t i4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t base = i4 * 4;
     if (base >= count) return;
-    if (base + 4 <= count) {
+    if (base + 4 <= count
+        && (uintptr_t(src + base) & 15u) == 0 && (uintptr_t(dst + base) & 7u) == 0) {
         const float4 v = *reinterpret_cast<const float4*>(src + base);
-        const __half2 h0 = __floats2half2_rn(v.x, v.y);
-        const __half2 h1 = __floats2half2_rn(v.z, v.w);
+        const __half2 h0 = floats_to_half2_rn_sat(v.x, v.y);
+        const __half2 h1 = floats_to_half2_rn_sat(v.z, v.w);
         uint2 packed;
         std::memcpy(&packed.x, &h0, 4);
         std::memcpy(&packed.y, &h1, 4);
         *reinterpret_cast<uint2*>(dst + base) = packed;
     } else {
-        for (size_t j = base; j < count; ++j) {
-            dst[j] = __float2half_rn(src[j]);
+        for (size_t j = base; j < count && j < base + 4; ++j) {
+            dst[j] = float_to_half_rn_sat(src[j]);
         }
     }
 }
@@ -7667,7 +7677,9 @@ __global__ void __launch_bounds__(256) muse_sum_two_halves_kernel(
     const size_t i4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t base = i4 * 4;
     if (base >= count) return;
-    if (base + 4 <= count) {
+    if (base + 4 <= count
+        && (uintptr_t(a + base) & 7u) == 0 && (uintptr_t(b + base) & 7u) == 0
+        && (uintptr_t(out + base) & 15u) == 0) {
         const uint2 pa = *reinterpret_cast<const uint2*>(a + base);
         const uint2 pb = *reinterpret_cast<const uint2*>(b + base);
         __half2 ha0, ha1, hb0, hb1;
@@ -7680,7 +7692,7 @@ __global__ void __launch_bounds__(256) muse_sum_two_halves_kernel(
         *reinterpret_cast<float4*>(out + base) = make_float4(
             fa0.x + fb0.x, fa0.y + fb0.y, fa1.x + fb1.x, fa1.y + fb1.y);
     } else {
-        for (size_t j = base; j < count; ++j) {
+        for (size_t j = base; j < count && j < base + 4; ++j) {
             out[j] = __half2float(a[j]) + __half2float(b[j]);
         }
     }

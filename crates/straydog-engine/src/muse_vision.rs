@@ -15,6 +15,7 @@
 //! Weights stay memory-mapped on host (0 permanent VRAM) and stream one ViT layer at a time onto
 //! GPU 0 inside temporary buffers released immediately after encoding.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::File;
@@ -27,6 +28,7 @@ use straydog_gguf::{ModelHeader, TensorInfo};
 use crate::formats;
 use crate::gpu::Backend;
 use crate::ops::Buffer;
+use crate::pinned::Pinned;
 use crate::vision::Rgb;
 
 pub const PATCH: usize = 14;
@@ -356,11 +358,43 @@ struct ResidentWeights {
     mm2: Buffer,
 }
 
-/// Muse-Glimmer vision encoder backed by a memory-mapped `mmproj-*.gguf` file.
+enum VisionBacking {
+    Mmap(Mmap),
+    Pinned(Pinned),
+}
+
+impl VisionBacking {
+    fn len(&self) -> usize {
+        match self {
+            VisionBacking::Mmap(m) => m.len(),
+            VisionBacking::Pinned(p) => p.shard0_len(),
+        }
+    }
+
+    fn read_range(&self, offset: usize, bytes: usize) -> Result<Cow<'_, [u8]>, String> {
+        match self {
+            VisionBacking::Mmap(m) => {
+                let end = offset.checked_add(bytes).ok_or("vision tensor offset overflow")?;
+                let slice = m.get(offset..end).ok_or("vision tensor out of file bounds")?;
+                Ok(Cow::Borrowed(slice))
+            }
+            VisionBacking::Pinned(p) => Ok(Cow::Owned(p.read_verified_range(offset, bytes)?)),
+        }
+    }
+
+    fn check_unchanged(&self) -> Result<(), String> {
+        match self {
+            VisionBacking::Mmap(_) => Ok(()),
+            VisionBacking::Pinned(p) => p.check_unchanged(),
+        }
+    }
+}
+
+/// Muse-Glimmer vision encoder backed by a `mmproj-*.gguf` file (either verified [`Pinned`] or local `Mmap`).
 /// Optionally preloaded into VRAM via [`preload_on`](Self::preload_on) when free VRAM permits,
 /// falling back seamlessly to 0-permanent-VRAM layer streaming otherwise.
 pub struct Encoder {
-    mmap: Mmap,
+    backing: VisionBacking,
     pgrid: usize,
     swap_pos_wh: bool,
     /// Summed `v.patch_embd.weight + v.patch_embd.weight.1` transposed to `[WIDTH][PATCH*PATCH*3]` F32.
@@ -436,12 +470,12 @@ pub fn find_mmproj(root: &Path) -> Option<PathBuf> {
     None
 }
 
-fn decode_f32_tensor(mmap: &Mmap, info: &TensorInfo, name: &str) -> Result<Vec<f32>, String> {
-    let start = info.offset as usize;
-    let end = start.checked_add(info.bytes as usize).ok_or_else(|| format!("{name}: offset overflow"))?;
-    let raw = mmap.get(start..end).ok_or_else(|| format!("{name}: out of file bounds"))?;
+fn decode_f32_tensor(backing: &VisionBacking, info: &TensorInfo, name: &str) -> Result<Vec<f32>, String> {
+    let raw = backing
+        .read_range(info.offset as usize, info.bytes as usize)
+        .map_err(|e| format!("{name}: {e}"))?;
     let mut out = Vec::new();
-    formats::decode_into(info.quant_type, raw, &mut out).map_err(|e| format!("{name}: {e}"))?;
+    formats::decode_into(info.quant_type, &raw, &mut out).map_err(|e| format!("{name}: {e}"))?;
     Ok(out)
 }
 
@@ -449,6 +483,18 @@ impl Encoder {
     pub fn open(path: &Path) -> Result<Self, String> {
         let mut file = File::open(path).map_err(|e| format!("open Muse-Glimmer mmproj {}: {e}", path.display()))?;
         let header: ModelHeader = straydog_gguf::inspect(&mut file).map_err(|e| format!("inspect Muse-Glimmer mmproj: {e}"))?;
+        // SAFETY: read-only mmap held alive for the lifetime of Encoder.
+        let mmap = unsafe { Mmap::map(&file).map_err(|e| format!("mmap Muse-Glimmer mmproj: {e}"))? };
+        Self::open_from(&header, VisionBacking::Mmap(mmap))
+    }
+
+    /// Open a verified pinned Muse-Glimmer vision projector opened via [`Pinned::open`].
+    pub fn open_pinned(pinned: Pinned) -> Result<Self, String> {
+        let header = pinned.header.clone();
+        Self::open_from(&header, VisionBacking::Pinned(pinned))
+    }
+
+    fn open_from(header: &ModelHeader, backing: VisionBacking) -> Result<Self, String> {
         let text = |k: &str| header.metadata.get(k).and_then(|v| v.text());
         let num = |k: &str| header.metadata.get(k).and_then(|v| v.integer());
         let proj_type = text("clip.vision.projector_type").unwrap_or("");
@@ -469,8 +515,7 @@ impl Encoder {
                 return Err(format!("Muse-Glimmer mmproj {k} != {expected} (got {:?})", num(k)));
             }
         }
-        // SAFETY: read-only mmap held alive for the lifetime of Encoder.
-        let mmap = unsafe { Mmap::map(&file).map_err(|e| format!("mmap Muse-Glimmer mmproj: {e}"))? };
+        let file_len = backing.len();
         let tmap: HashMap<&str, &TensorInfo> = header.tensors.iter().map(|t| (t.name.as_str(), t)).collect();
         let get = |name: &str| -> Result<&TensorInfo, String> {
             tmap.get(name).copied().ok_or_else(|| format!("Muse-Glimmer mmproj missing tensor '{name}'"))
@@ -482,7 +527,7 @@ impl Encoder {
             }
             let start = t.offset as usize;
             let end = start.checked_add(t.bytes as usize).ok_or_else(|| format!("{name}: overflow"))?;
-            if end > mmap.len() {
+            if end > file_len {
                 return Err(format!("{name}: out of bounds"));
             }
             Ok(TensorSlice { offset: start, bytes: t.bytes as usize, kind: t.quant_type, cols, rows })
@@ -495,7 +540,12 @@ impl Encoder {
             if t.quant_type != 0 {
                 return Err(format!("Muse-Glimmer mmproj '{name}' expected F32, got kind {}", t.quant_type));
             }
-            Ok(TensorSlice { offset: t.offset as usize, bytes: t.bytes as usize, kind: 0, cols: len, rows: 1 })
+            let start = t.offset as usize;
+            let end = start.checked_add(t.bytes as usize).ok_or_else(|| format!("{name}: overflow"))?;
+            if end > file_len {
+                return Err(format!("{name}: out of bounds"));
+            }
+            Ok(TensorSlice { offset: start, bytes: t.bytes as usize, kind: 0, cols: len, rows: 1 })
         };
 
         // Patch embedding: sum v.patch_embd.weight + optional v.patch_embd.weight.1 and transpose
@@ -504,9 +554,9 @@ impl Encoder {
         if p0_info.dimensions != [PATCH as u64, PATCH as u64, 3, WIDTH as u64] {
             return Err(format!("unexpected v.patch_embd.weight shape {:?}", p0_info.dimensions));
         }
-        let mut p0 = decode_f32_tensor(&mmap, p0_info, "v.patch_embd.weight")?;
+        let mut p0 = decode_f32_tensor(&backing, p0_info, "v.patch_embd.weight")?;
         if let Some(&p1_info) = tmap.get("v.patch_embd.weight.1") {
-            let p1 = decode_f32_tensor(&mmap, p1_info, "v.patch_embd.weight.1")?;
+            let p1 = decode_f32_tensor(&backing, p1_info, "v.patch_embd.weight.1")?;
             if p1.len() != p0.len() {
                 return Err("v.patch_embd.weight.1 length mismatch".into());
             }
@@ -535,12 +585,12 @@ impl Encoder {
         if pgrid * pgrid != pos_count {
             return Err(format!("v.position_embd.weight count {pos_count} is not a square"));
         }
-        let pos_embd = decode_f32_tensor(&mmap, pos_info, "v.position_embd.weight")?;
+        let pos_embd = decode_f32_tensor(&backing, pos_info, "v.position_embd.weight")?;
 
-        let pre_ln_w = decode_f32_tensor(&mmap, get("v.pre_ln.weight")?, "v.pre_ln.weight")?;
-        let pre_ln_b = decode_f32_tensor(&mmap, get("v.pre_ln.bias")?, "v.pre_ln.bias")?;
-        let post_ln_w = decode_f32_tensor(&mmap, get("v.post_ln.weight")?, "v.post_ln.weight")?;
-        let post_ln_b = decode_f32_tensor(&mmap, get("v.post_ln.bias")?, "v.post_ln.bias")?;
+        let pre_ln_w = decode_f32_tensor(&backing, get("v.pre_ln.weight")?, "v.pre_ln.weight")?;
+        let pre_ln_b = decode_f32_tensor(&backing, get("v.pre_ln.bias")?, "v.pre_ln.bias")?;
+        let post_ln_w = decode_f32_tensor(&backing, get("v.post_ln.weight")?, "v.post_ln.weight")?;
+        let post_ln_b = decode_f32_tensor(&backing, get("v.post_ln.bias")?, "v.post_ln.bias")?;
 
         let mut blocks = Vec::with_capacity(DEPTH);
         for l in 0..DEPTH {
@@ -569,7 +619,7 @@ impl Encoder {
         let mm2 = slice_2d("mm.2.weight", ADAPTER, ROW)?;
 
         Ok(Self {
-            mmap,
+            backing,
             pgrid,
             swap_pos_wh,
             patch_weight,
@@ -631,27 +681,27 @@ impl Encoder {
             let mut blocks = Vec::with_capacity(self.blocks.len());
             for blk in &self.blocks {
                 blocks.push(ResidentBlock {
-                    ln1_w: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.ln1_w))?,
-                    ln1_b: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.ln1_b))?,
-                    ln2_w: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.ln2_w))?,
-                    ln2_b: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.ln2_b))?,
-                    q_w: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.q_w))?,
-                    q_b: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.q_b))?,
-                    k_w: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.k_w))?,
-                    k_b: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.k_b))?,
-                    v_w: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.v_w))?,
-                    v_b: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.v_b))?,
-                    out_w: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.out_w))?,
-                    out_b: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.out_b))?,
-                    up_w: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.up_w))?,
-                    up_b: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.up_b))?,
-                    down_w: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.down_w))?,
-                    down_b: up_bytes(gpu, &mut allocated, self.slice_bytes(blk.down_b))?,
+                    ln1_w: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.ln1_w)?)?,
+                    ln1_b: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.ln1_b)?)?,
+                    ln2_w: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.ln2_w)?)?,
+                    ln2_b: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.ln2_b)?)?,
+                    q_w: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.q_w)?)?,
+                    q_b: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.q_b)?)?,
+                    k_w: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.k_w)?)?,
+                    k_b: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.k_b)?)?,
+                    v_w: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.v_w)?)?,
+                    v_b: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.v_b)?)?,
+                    out_w: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.out_w)?)?,
+                    out_b: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.out_b)?)?,
+                    up_w: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.up_w)?)?,
+                    up_b: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.up_b)?)?,
+                    down_w: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.down_w)?)?,
+                    down_b: up_bytes(gpu, &mut allocated, &self.slice_bytes(blk.down_b)?)?,
                 });
             }
-            let mm0 = up_bytes(gpu, &mut allocated, self.slice_bytes(self.mm0))?;
-            let mm1 = up_bytes(gpu, &mut allocated, self.slice_bytes(self.mm1))?;
-            let mm2 = up_bytes(gpu, &mut allocated, self.slice_bytes(self.mm2))?;
+            let mm0 = up_bytes(gpu, &mut allocated, &self.slice_bytes(self.mm0)?)?;
+            let mm1 = up_bytes(gpu, &mut allocated, &self.slice_bytes(self.mm1)?)?;
+            let mm2 = up_bytes(gpu, &mut allocated, &self.slice_bytes(self.mm2)?)?;
             Ok(ResidentWeights {
                 patch_weight,
                 pre_ln_w,
@@ -678,8 +728,8 @@ impl Encoder {
         }
     }
 
-    fn slice_bytes(&self, s: TensorSlice) -> &[u8] {
-        &self.mmap[s.offset..s.offset + s.bytes]
+    fn slice_bytes(&self, s: TensorSlice) -> Result<Cow<'_, [u8]>, String> {
+        self.backing.read_range(s.offset, s.bytes)
     }
 
     /// Build `[n_tok, PATCH_VALUES]` normalized pixels and `[n_tok, WIDTH]` interpolated position
@@ -737,6 +787,7 @@ impl Encoder {
         if images.is_empty() {
             return Ok(Vec::new());
         }
+        self.backing.check_unchanged()?;
         let started = Instant::now();
         let mut results = Vec::with_capacity(images.len());
         let mut total_tokens = 0usize;
@@ -779,27 +830,31 @@ impl Encoder {
         let mid_elems = (chunk * FFN).max(n_tok * WIDTH).max(n_out * MERGED).max(n_out * ROW);
 
         let mut bufs: Vec<Buffer> = Vec::new();
+        let alloc = |gpu: &mut Backend, bufs: &mut Vec<Buffer>, bytes: u64| -> Result<Buffer, String> {
+            let b = gpu.buffer(bytes)?;
+            bufs.push(b);
+            Ok(b)
+        };
         let run_res = (|| -> Result<Vec<f32>, String> {
-            let b_x = gpu.buffer((n_tok * WIDTH * 4) as u64)?;
-            let b_norm = gpu.buffer((n_tok * WIDTH * 4) as u64)?;
-            let b_q = gpu.buffer((n_tok * WIDTH * 4) as u64)?;
-            let b_k = gpu.buffer((n_tok * WIDTH * 4) as u64)?;
-            let b_v = gpu.buffer((n_tok * WIDTH * 4) as u64)?;
-            let b_qh = gpu.buffer((n_tok * WIDTH * 2) as u64)?;
-            let b_kh = gpu.buffer((n_tok * WIDTH * 2) as u64)?;
-            let b_vh = gpu.buffer((n_tok * WIDTH * 2) as u64)?;
-            let b_mid = gpu.buffer((mid_elems * 4) as u64)?;
-            let b_pos_w = gpu.buffer((n_tok * 4) as u64)?;
-            let b_pos_h = gpu.buffer((n_tok * 4) as u64)?;
-            let b_w = gpu.buffer(max_w_bytes.max(256))?;
-            let b_w2 = gpu.buffer(max_w_bytes.max(256))?;
-            let b_vec0 = gpu.buffer((FFN * 4) as u64)?;
-            let b_vec1 = gpu.buffer((FFN * 4) as u64)?;
-            let b_vec2 = gpu.buffer((WIDTH * 4) as u64)?;
-            let b_scratch = gpu.buffer(SCRATCH_BYTES)?;
-            let b_pixels = gpu.buffer((n_tok * PATCH_VALUES * 4) as u64)?;
+            let b_x = alloc(gpu, &mut bufs, (n_tok * WIDTH * 4) as u64)?;
+            let b_norm = alloc(gpu, &mut bufs, (n_tok * WIDTH * 4) as u64)?;
+            let b_q = alloc(gpu, &mut bufs, (n_tok * WIDTH * 4) as u64)?;
+            let b_k = alloc(gpu, &mut bufs, (n_tok * WIDTH * 4) as u64)?;
+            let b_v = alloc(gpu, &mut bufs, (n_tok * WIDTH * 4) as u64)?;
+            let b_qh = alloc(gpu, &mut bufs, (n_tok * WIDTH * 2) as u64)?;
+            let b_kh = alloc(gpu, &mut bufs, (n_tok * WIDTH * 2) as u64)?;
+            let b_vh = alloc(gpu, &mut bufs, (n_tok * WIDTH * 2) as u64)?;
+            let b_mid = alloc(gpu, &mut bufs, (mid_elems * 4) as u64)?;
+            let b_pos_w = alloc(gpu, &mut bufs, (n_tok * 4) as u64)?;
+            let b_pos_h = alloc(gpu, &mut bufs, (n_tok * 4) as u64)?;
+            let b_w = alloc(gpu, &mut bufs, max_w_bytes.max(256))?;
+            let b_w2 = alloc(gpu, &mut bufs, max_w_bytes.max(256))?;
+            let b_vec0 = alloc(gpu, &mut bufs, (FFN * 4) as u64)?;
+            let b_vec1 = alloc(gpu, &mut bufs, (FFN * 4) as u64)?;
+            let b_vec2 = alloc(gpu, &mut bufs, (WIDTH * 4) as u64)?;
+            let b_scratch = alloc(gpu, &mut bufs, SCRATCH_BYTES)?;
+            let b_pixels = alloc(gpu, &mut bufs, (n_tok * PATCH_VALUES * 4) as u64)?;
 
-            // Keep references for cleanup on exit.
             let res = (|| -> Result<Vec<f32>, String> {
                 gpu.write_buffer(&b_pos_w, 0, &layout.pos_w)?;
                 gpu.write_buffer(&b_pos_h, 0, &layout.pos_h)?;
@@ -842,8 +897,8 @@ impl Encoder {
                 let global_len = [n_tok as u64];
                 for (l, blk) in self.blocks.iter().enumerate() {
                     // ln1(x) -> b_norm
-                    gpu.write_buffer(&b_vec0, 0, self.slice_bytes(blk.ln1_w))?;
-                    gpu.write_buffer(&b_vec1, 0, self.slice_bytes(blk.ln1_b))?;
+                    gpu.write_buffer(&b_vec0, 0, &*self.slice_bytes(blk.ln1_w)?)?;
+                    gpu.write_buffer(&b_vec1, 0, &*self.slice_bytes(blk.ln1_b)?)?;
                     gpu.muse_vision_layer_norm(
                         b_x.base() as P,
                         b_vec0.base() as P,
@@ -856,7 +911,7 @@ impl Encoder {
 
                     // Q, K, V projections
                     for (ts, dst) in [(blk.q_w, b_q.base()), (blk.k_w, b_k.base()), (blk.v_w, b_v.base())] {
-                        gpu.write_buffer(&b_w, 0, self.slice_bytes(ts))?;
+                        gpu.write_buffer(&b_w, 0, &*self.slice_bytes(ts)?)?;
                         gpu.linear_gemm(
                             &b_w,
                             ts.kind,
@@ -872,9 +927,9 @@ impl Encoder {
                             true,
                         )?;
                     }
-                    gpu.write_buffer(&b_vec0, 0, self.slice_bytes(blk.q_b))?;
-                    gpu.write_buffer(&b_vec1, 0, self.slice_bytes(blk.k_b))?;
-                    gpu.write_buffer(&b_vec2, 0, self.slice_bytes(blk.v_b))?;
+                    gpu.write_buffer(&b_vec0, 0, &*self.slice_bytes(blk.q_b)?)?;
+                    gpu.write_buffer(&b_vec1, 0, &*self.slice_bytes(blk.k_b)?)?;
+                    gpu.write_buffer(&b_vec2, 0, &*self.slice_bytes(blk.v_b)?)?;
                     gpu.muse_vision_bias_rope_qkv(
                         b_q.base() as P,
                         b_k.base() as P,
@@ -914,7 +969,7 @@ impl Encoder {
                     )?;
 
                     // attn_out + residual
-                    gpu.write_buffer(&b_w, 0, self.slice_bytes(blk.out_w))?;
+                    gpu.write_buffer(&b_w, 0, &*self.slice_bytes(blk.out_w)?)?;
                     gpu.linear_gemm(
                         &b_w,
                         blk.out_w.kind,
@@ -929,7 +984,7 @@ impl Encoder {
                         &b_scratch,
                         true,
                     )?;
-                    gpu.write_buffer(&b_vec0, 0, self.slice_bytes(blk.out_b))?;
+                    gpu.write_buffer(&b_vec0, 0, &*self.slice_bytes(blk.out_b)?)?;
                     gpu.muse_vision_res_add_bias(
                         b_x.base(),
                         b_q.base() as P,
@@ -939,8 +994,8 @@ impl Encoder {
                     )?;
 
                     // ln2(x) -> b_norm
-                    gpu.write_buffer(&b_vec0, 0, self.slice_bytes(blk.ln2_w))?;
-                    gpu.write_buffer(&b_vec1, 0, self.slice_bytes(blk.ln2_b))?;
+                    gpu.write_buffer(&b_vec0, 0, &*self.slice_bytes(blk.ln2_w)?)?;
+                    gpu.write_buffer(&b_vec1, 0, &*self.slice_bytes(blk.ln2_b)?)?;
                     gpu.muse_vision_layer_norm(
                         b_x.base() as P,
                         b_vec0.base() as P,
@@ -952,10 +1007,10 @@ impl Encoder {
                     )?;
 
                     // FFN in chunks of FFN_CHUNK rows to cap temporary VRAM: up -> bias+gelu -> down -> res+bias
-                    gpu.write_buffer(&b_w, 0, self.slice_bytes(blk.up_w))?;
-                    gpu.write_buffer(&b_w2, 0, self.slice_bytes(blk.down_w))?;
-                    gpu.write_buffer(&b_vec0, 0, self.slice_bytes(blk.up_b))?;
-                    gpu.write_buffer(&b_vec1, 0, self.slice_bytes(blk.down_b))?;
+                    gpu.write_buffer(&b_w, 0, &*self.slice_bytes(blk.up_w)?)?;
+                    gpu.write_buffer(&b_w2, 0, &*self.slice_bytes(blk.down_w)?)?;
+                    gpu.write_buffer(&b_vec0, 0, &*self.slice_bytes(blk.up_b)?)?;
+                    gpu.write_buffer(&b_vec1, 0, &*self.slice_bytes(blk.down_b)?)?;
                     for off in (0..n_tok).step_by(FFN_CHUNK) {
                         let c = (n_tok - off).min(FFN_CHUNK);
                         gpu.linear_gemm(
@@ -1028,7 +1083,7 @@ impl Encoder {
 
                 // 6. 3-layer Adapter + LLM projection: mm.0 (6144->4096) -> GELU -> mm.1 (4096->4096) -> GELU -> mm.2 (4096->6656)
                 // b_q has capacity n_tok * 1536 = 4 * n_out * 1536 = n_out * 6144 >= n_out * 4096!
-                gpu.write_buffer(&b_w, 0, self.slice_bytes(self.mm0))?;
+                gpu.write_buffer(&b_w, 0, &*self.slice_bytes(self.mm0)?)?;
                 gpu.linear_gemm(
                     &b_w,
                     self.mm0.kind,
@@ -1045,7 +1100,7 @@ impl Encoder {
                 )?;
                 gpu.muse_vision_bias_gelu(b_q.base() as P, None, n_out as u64, ADAPTER as u64, b_q.base())?;
 
-                gpu.write_buffer(&b_w, 0, self.slice_bytes(self.mm1))?;
+                gpu.write_buffer(&b_w, 0, &*self.slice_bytes(self.mm1)?)?;
                 gpu.linear_gemm(
                     &b_w,
                     self.mm1.kind,
@@ -1062,7 +1117,7 @@ impl Encoder {
                 )?;
                 gpu.muse_vision_bias_gelu(b_k.base() as P, None, n_out as u64, ADAPTER as u64, b_k.base())?;
 
-                gpu.write_buffer(&b_w, 0, self.slice_bytes(self.mm2))?;
+                gpu.write_buffer(&b_w, 0, &*self.slice_bytes(self.mm2)?)?;
                 gpu.linear_gemm(
                     &b_w,
                     self.mm2.kind,
@@ -1083,10 +1138,6 @@ impl Encoder {
                 Ok(out)
             })();
 
-            bufs.extend([
-                b_x, b_norm, b_q, b_k, b_v, b_qh, b_kh, b_vh, b_mid, b_pos_w, b_pos_h, b_w, b_w2,
-                b_vec0, b_vec1, b_vec2, b_scratch, b_pixels,
-            ]);
             res
         })();
 
@@ -1110,20 +1161,25 @@ impl Encoder {
         let mid_elems = (chunk * FFN).max(n_tok * WIDTH).max(n_out * MERGED).max(n_out * ROW);
 
         let mut bufs: Vec<Buffer> = Vec::new();
+        let alloc = |gpu: &mut Backend, bufs: &mut Vec<Buffer>, bytes: u64| -> Result<Buffer, String> {
+            let b = gpu.buffer(bytes)?;
+            bufs.push(b);
+            Ok(b)
+        };
         let run_res = (|| -> Result<Vec<f32>, String> {
-            let b_x = gpu.buffer((n_tok * WIDTH * 4) as u64)?;
-            let b_norm = gpu.buffer((n_tok * WIDTH * 4) as u64)?;
-            let b_q = gpu.buffer((n_tok * WIDTH * 4) as u64)?;
-            let b_k = gpu.buffer((n_tok * WIDTH * 4) as u64)?;
-            let b_v = gpu.buffer((n_tok * WIDTH * 4) as u64)?;
-            let b_qh = gpu.buffer((n_tok * WIDTH * 2) as u64)?;
-            let b_kh = gpu.buffer((n_tok * WIDTH * 2) as u64)?;
-            let b_vh = gpu.buffer((n_tok * WIDTH * 2) as u64)?;
-            let b_mid = gpu.buffer((mid_elems * 4) as u64)?;
-            let b_pos_w = gpu.buffer((n_tok * 4) as u64)?;
-            let b_pos_h = gpu.buffer((n_tok * 4) as u64)?;
-            let b_scratch = gpu.buffer(SCRATCH_BYTES)?;
-            let b_pixels = gpu.buffer((n_tok * PATCH_VALUES * 4) as u64)?;
+            let b_x = alloc(gpu, &mut bufs, (n_tok * WIDTH * 4) as u64)?;
+            let b_norm = alloc(gpu, &mut bufs, (n_tok * WIDTH * 4) as u64)?;
+            let b_q = alloc(gpu, &mut bufs, (n_tok * WIDTH * 4) as u64)?;
+            let b_k = alloc(gpu, &mut bufs, (n_tok * WIDTH * 4) as u64)?;
+            let b_v = alloc(gpu, &mut bufs, (n_tok * WIDTH * 4) as u64)?;
+            let b_qh = alloc(gpu, &mut bufs, (n_tok * WIDTH * 2) as u64)?;
+            let b_kh = alloc(gpu, &mut bufs, (n_tok * WIDTH * 2) as u64)?;
+            let b_vh = alloc(gpu, &mut bufs, (n_tok * WIDTH * 2) as u64)?;
+            let b_mid = alloc(gpu, &mut bufs, (mid_elems * 4) as u64)?;
+            let b_pos_w = alloc(gpu, &mut bufs, (n_tok * 4) as u64)?;
+            let b_pos_h = alloc(gpu, &mut bufs, (n_tok * 4) as u64)?;
+            let b_scratch = alloc(gpu, &mut bufs, SCRATCH_BYTES)?;
+            let b_pixels = alloc(gpu, &mut bufs, (n_tok * PATCH_VALUES * 4) as u64)?;
 
             let out = (|| -> Result<Vec<f32>, String> {
                 gpu.write_buffer(&b_pos_w, 0, &layout.pos_w)?;
@@ -1353,10 +1409,6 @@ impl Encoder {
                 Ok(out)
             })();
 
-            bufs.extend([
-                b_x, b_norm, b_q, b_k, b_v, b_qh, b_kh, b_vh, b_mid, b_pos_w, b_pos_h, b_scratch,
-                b_pixels,
-            ]);
             out
         })();
 

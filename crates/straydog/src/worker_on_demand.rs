@@ -428,9 +428,25 @@ fn load<E: Engines>(args: &WorkerArgs, data_dir: &Path, settings: &Settings, rep
             model.placement["mode"], model.placement["devices"], model.placement["mtp"]["drafts"]
         )
     } else if architecture == straydog_engine::arch::muse_glimmer::ARCHITECTURE {
+        let lora_key = model.placement["lora"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        format!(
+                            "{}@{}",
+                            item["sha256"].as_str().unwrap_or(""),
+                            item["strength"].as_f64().map(|s| s.to_bits()).unwrap_or(0)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
         format!(
-            "muse-glimmer checkpoint 1 mode {} devices {}",
-            model.placement["mode"], model.placement["devices"]
+            "muse-glimmer checkpoint 2 mode {} devices {} kv_q8 {} lora [{}]",
+            model.placement["mode"], model.placement["devices"], model.placement["kv_q8"], lora_key
         )
     } else {
         format!("{KEPT_LAYOUT} layers {}", model.placement["layers"])
@@ -666,7 +682,7 @@ impl<E: Engines> Loaded<E> {
         let image_started = Instant::now();
         // (an image covered by a checkpoint needs no rows, as even a VOID_PASS retry from checkpoints skips past it;
         //  for Inkling, which never retries a void pass, the live held prefix is also safe to skip)
-        let held = if self.inkling || self.muse { self.model.held_prefix(&ids) } else { self.model.checkpointed_prefix(&ids) };
+        let held = if self.inkling { self.model.held_prefix(&ids) } else { self.model.checkpointed_prefix(&ids) };
         let rows = self.image_rows(&images, &spans, held)?;
         self.model.engines.set_images(spans.iter().map(|&(index, start)| (start, rows[index].clone().unwrap_or_default())).collect());
         let image_seconds = image_started.elapsed().as_secs_f64();

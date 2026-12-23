@@ -1362,6 +1362,14 @@ struct Device {
         if (link.counters) cleanup(hipFree(link.counters));
         if (qsa_hist) cleanup(hipFree(qsa_hist));
         if (link.peer) link.peer->link.peer=nullptr;
+        if (sums.peer) {
+            sums.peer->sums.peer = nullptr;
+            sums.peer->sums.peer_inbox = nullptr;
+            sums.peer->sums.peer_flag = nullptr;
+        }
+        if (part_peer) {
+            part_peer->part_peer = nullptr;
+        }
         for (auto event : io_halves) if (event) cleanup(hipEventDestroy(event));
         if (stream) cleanup(hipStreamDestroy(stream));
         if (helper_stream) cleanup(hipStreamDestroy(helper_stream));

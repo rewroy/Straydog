@@ -4622,7 +4622,7 @@ int sd_op_nemo_experts_grouped_device(void* handle, const uint64_t* expert_table
                     expert_table, d_firsts, d_counts, d_tile_meta, d_total_tiles, offsets[1], down_rb,
                     0, size_t(hidden), size_t(ffn),
                     g_toks, g_slots, g_weights, product, route_out, size_t(hidden));
-                const dim3 red_grid(checked_blocks(size_t(hidden)), checked_dim(rows, INT32_MAX));
+                const dim3 red_grid(checked_blocks(size_t(hidden)), checked_dim(rows));
                 nemo_moe_reduce_routes_kernel<<<red_grid, 256, 0, d.stream>>>(
                     route_out, size_t(rows), size_t(top_k), size_t(hidden), out, size_t(o_stride));
             } else {
@@ -4750,7 +4750,8 @@ int sd_op_nemo_exchange_halves(void* h0, void* h1, void* buf0, void* buf1,
                 const size_t n4 = bytes >> 4;
                 nemo_p2p_copy_u4_kernel<<<checked_blocks(n4), 256, 0, dst_d.stream>>>(
                     reinterpret_cast<uint4*>(dst), reinterpret_cast<const uint4*>(src), n4);
-            } else if (peer_ok && (bytes & 3u) == 0u) {
+            } else if (peer_ok && (bytes & 3u) == 0u && (reinterpret_cast<uintptr_t>(dst) & 3u) == 0u
+                && (reinterpret_cast<uintptr_t>(src) & 3u) == 0u) {
                 const size_t n1 = bytes >> 2;
                 nemo_p2p_copy_u32_kernel<<<checked_blocks(n1), 256, 0, dst_d.stream>>>(
                     reinterpret_cast<uint32_t*>(dst), reinterpret_cast<const uint32_t*>(src), n1);
@@ -5047,6 +5048,9 @@ int sd_op_nemo_vision_attn_slice(void* handle, const void* q, const void* k, con
 
         const size_t per_q_scores = size_t(heads) * std::max(len, size_t(head_dim)) * 4;
         const size_t per_q_probs = size_t(heads) * len * 2;
+        if (size_t(scratch_bytes) <= 256 || size_t(q_offset) > len || size_t(q_rows) > len - size_t(q_offset)) {
+            throw std::runtime_error("nemo_vision_attn_slice invalid slice or scratch too small");
+        }
         const size_t q_chunk = std::min(size_t(q_rows), (size_t(scratch_bytes) - 256) / (per_q_scores + per_q_probs));
         if (q_chunk == 0) throw std::runtime_error("nemo_vision_attn_slice scratch too small");
         const size_t scores_bytes = ((size_t(heads) * q_chunk * std::max(len, size_t(head_dim)) * 4 + 255) / 256) * 256;

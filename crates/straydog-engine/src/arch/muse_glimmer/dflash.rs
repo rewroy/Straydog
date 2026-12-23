@@ -15,10 +15,11 @@ use memmap2::Mmap;
 use straydog_gguf::{ModelHeader, TensorInfo};
 
 use crate::arch::served::DraftTree;
-use crate::arch::Tensor;
+use crate::arch::{Tensor, Tensors};
 use crate::dflash2::CandidateSelector;
 use crate::gpu::{Backend, Result};
 use crate::ops::Buffer;
+use crate::pinned::Pinned;
 
 use super::engine::{
     as_linear, linear_opt, upload_dense_cols, upload_dense_rows, upload_f32_tensor,
@@ -103,14 +104,34 @@ fn configured_emit_drafts(block_size: usize, emit_override: Option<usize>) -> us
         .min(cap)
 }
 
+enum CodebookBacking {
+    Mmap {
+        mmap: Mmap,
+        pred_range: (usize, usize),
+        succ_range: (usize, usize),
+    },
+    Owned {
+        pred: Vec<u8>,
+        succ: Vec<u8>,
+    },
+}
+
+impl CodebookBacking {
+    fn slices(&self) -> (&[u8], &[u8]) {
+        match self {
+            CodebookBacking::Mmap { mmap, pred_range, succ_range } => {
+                (&mmap[pred_range.0..pred_range.1], &mmap[succ_range.0..succ_range.1])
+            }
+            CodebookBacking::Owned { pred, succ } => (pred.as_slice(), succ.as_slice()),
+        }
+    }
+}
+
 pub(super) struct DFlashDrafter {
     pub hp: DFlashHparams,
     pub emit_drafts: usize,
-    _mmap: Mmap,
-    /// Raw byte ranges and GGML tensor kinds inside `_mmap` for host-side `CandidateSelector`.
-    pred_range: (usize, usize),
+    codebooks: CodebookBacking,
     pred_kind: u32,
-    succ_range: (usize, usize),
     succ_kind: u32,
     pub shards: Vec<DFlashShard>,
     fc_split: bool,
@@ -129,9 +150,19 @@ fn promote_dense_f16(gpu: &mut Backend, m: Dense) -> Result<Dense> {
     if m.kind == 1 {
         return Ok(m);
     }
-    let f16_buf = gpu.buffer(m.rows * m.cols * 2)?;
-    gpu.test_expand(&m.buffer, m.kind, m.rows, m.cols, &f16_buf, false)?;
-    gpu.release_buffer(m.buffer)?;
+    let f16_buf = match gpu.buffer(m.rows * m.cols * 2) {
+        Ok(b) => b,
+        Err(err) => {
+            let _ = gpu.release_buffer(m.buffer);
+            return Err(err);
+        }
+    };
+    if let Err(err) = gpu.test_expand(&m.buffer, m.kind, m.rows, m.cols, &f16_buf, false) {
+        let _ = gpu.release_buffer(f16_buf);
+        let _ = gpu.release_buffer(m.buffer);
+        return Err(err);
+    }
+    let _ = gpu.release_buffer(m.buffer);
     Ok(Dense { buffer: f16_buf, kind: 1, rows: m.rows, cols: m.cols })
 }
 
@@ -227,11 +258,9 @@ pub fn find_dflash_gguf(root: &Path, target: &Hparams) -> Option<PathBuf> {
     find_dflash_gguf_in(root, Some(target.width))
 }
 
-/// Estimate per-GPU VRAM bytes required to host the companion DFlash2 drafter on `parts` GPUs.
-pub fn estimate_dflash_vram_bytes(path: &Path, parts: usize, tap_cap: usize) -> Result<u64> {
-    let mut f = File::open(path).map_err(|e| format!("open DFlash GGUF {}: {e}", path.display()))?;
-    let header = straydog_gguf::inspect(&mut f).map_err(|e| format!("inspect DFlash GGUF: {e}"))?;
-    let df = DFlashHparams::from_header(&header)?;
+/// Estimate per-GPU VRAM bytes required to host the companion DFlash2 drafter from an already-parsed header.
+pub fn estimate_dflash_vram_bytes_from_header(header: &ModelHeader, parts: usize, tap_cap: usize) -> Result<u64> {
+    let df = DFlashHparams::from_header(header)?;
     let p = parts.max(1) as u64;
     let n_taps = df.target_layers.len();
     let fc_split = parts > 1 && n_taps >= parts && df.width % 256 == 0;
@@ -259,6 +288,13 @@ pub fn estimate_dflash_vram_bytes(path: &Path, parts: usize, tap_cap: usize) -> 
     let tap = tap_cap as u64 * max_tap_share as u64 * df.width as u64 * 4;
     let work = (64 << 20) as u64;
     Ok(weights + rings + tap + work)
+}
+
+/// Estimate per-GPU VRAM bytes required to host the companion DFlash2 drafter on `parts` GPUs.
+pub fn estimate_dflash_vram_bytes(path: &Path, parts: usize, tap_cap: usize) -> Result<u64> {
+    let mut f = File::open(path).map_err(|e| format!("open DFlash GGUF {}: {e}", path.display()))?;
+    let header = straydog_gguf::inspect(&mut f).map_err(|e| format!("inspect DFlash GGUF: {e}"))?;
+    estimate_dflash_vram_bytes_from_header(&header, parts, tap_cap)
 }
 
 fn tensor_from_mmap<'a>(mmap: &'a Mmap, map: &HashMap<&str, &TensorInfo>, name: &str) -> Result<Tensor<'a>> {
@@ -290,7 +326,112 @@ impl DFlashDrafter {
     ) -> Result<Self> {
         let mut file = File::open(path).map_err(|e| format!("open DFlash GGUF {}: {e}", path.display()))?;
         let header: ModelHeader = straydog_gguf::inspect(&mut file).map_err(|e| format!("inspect DFlash GGUF: {e}"))?;
-        let hp = DFlashHparams::from_header(&header)?;
+        // SAFETY: read-only mapping of the DFlash GGUF file kept alive inside DFlashDrafter.
+        let mmap = unsafe { Mmap::map(&file).map_err(|e| format!("mmap DFlash GGUF: {e}"))? };
+        let tmap: HashMap<&str, &TensorInfo> = header.tensors.iter().map(|t| (t.name.as_str(), t)).collect();
+        let pred_info = tmap.get("selector_predecessor.weight").ok_or("DFlash missing selector_predecessor.weight")?;
+        let succ_info = tmap.get("selector_successor.weight").ok_or("DFlash missing selector_successor.weight")?;
+        let pred_end = (pred_info.offset as usize).checked_add(pred_info.bytes as usize).ok_or("DFlash predecessor range overflow")?;
+        let succ_end = (succ_info.offset as usize).checked_add(succ_info.bytes as usize).ok_or("DFlash successor range overflow")?;
+        if pred_end > mmap.len() || succ_end > mmap.len() {
+            return Err("DFlash selector codebook out of bounds".into());
+        }
+        let pred_range = (pred_info.offset as usize, pred_end);
+        let succ_range = (succ_info.offset as usize, succ_end);
+        let pred_kind = pred_info.quant_type;
+        let succ_kind = succ_info.quant_type;
+        let (hp, fc_split, df_shards) = Self::load_weights(
+            &header,
+            target,
+            shards,
+            tap_cap,
+            &mmap[pred_range.0..pred_range.1],
+            pred_kind,
+            &mmap[succ_range.0..succ_range.1],
+            succ_kind,
+            |name| tensor_from_mmap(&mmap, &tmap, name),
+            decode_token,
+        )?;
+        let draft_meta_host = vec![0u32; DRAFT_POS_WORDS + hp.block_size];
+        let emit_drafts = configured_emit_drafts(hp.block_size, emit_override);
+        Ok(Self {
+            hp,
+            emit_drafts,
+            codebooks: CodebookBacking::Mmap { mmap, pred_range, succ_range },
+            pred_kind,
+            succ_kind,
+            shards: df_shards,
+            fc_split,
+            ring_begin: 0,
+            ring_end: 0,
+            tap_cap,
+            pending_tap: None,
+            draft_meta_host,
+            graph_warm: [false; MAX_VERIFY_ROWS + 1],
+            ingest_graph_warm: [false; MAX_VERIFY_ROWS + 1],
+        })
+    }
+
+    /// Load a verified pinned DFlash2 GGUF opened via [`Pinned::open`]. Every weight tensor and both
+    /// host-resident selector codebooks are authenticated block-by-block against their fs-verity tree.
+    pub fn load_pinned(
+        pinned: &Pinned,
+        target: &Hparams,
+        shards: &mut [Shard],
+        tap_cap: usize,
+        emit_override: Option<usize>,
+        decode_token: impl Fn(u32) -> Result<Vec<f32>>,
+    ) -> Result<Self> {
+        let (pred_kind, _) = pinned.tensor_shape("selector_predecessor.weight")?;
+        let (succ_kind, _) = pinned.tensor_shape("selector_successor.weight")?;
+        let pred = pinned.tensor_copy("selector_predecessor.weight")?;
+        let succ = pinned.tensor_copy("selector_successor.weight")?;
+        let (hp, fc_split, df_shards) = Self::load_weights(
+            &pinned.header,
+            target,
+            shards,
+            tap_cap,
+            &pred,
+            pred_kind,
+            &succ,
+            succ_kind,
+            |name| pinned.tensor(name),
+            decode_token,
+        )?;
+        let draft_meta_host = vec![0u32; DRAFT_POS_WORDS + hp.block_size];
+        let emit_drafts = configured_emit_drafts(hp.block_size, emit_override);
+        Ok(Self {
+            hp,
+            emit_drafts,
+            codebooks: CodebookBacking::Owned { pred, succ },
+            pred_kind,
+            succ_kind,
+            shards: df_shards,
+            fc_split,
+            ring_begin: 0,
+            ring_end: 0,
+            tap_cap,
+            pending_tap: None,
+            draft_meta_host,
+            graph_warm: [false; MAX_VERIFY_ROWS + 1],
+            ingest_graph_warm: [false; MAX_VERIFY_ROWS + 1],
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_weights<'a>(
+        header: &ModelHeader,
+        target: &Hparams,
+        shards: &mut [Shard],
+        tap_cap: usize,
+        pred_bytes: &[u8],
+        pred_kind: u32,
+        succ_bytes: &[u8],
+        succ_kind: u32,
+        get: impl Fn(&str) -> Result<Tensor<'a>>,
+        decode_token: impl Fn(u32) -> Result<Vec<f32>>,
+    ) -> Result<(DFlashHparams, bool, Vec<DFlashShard>)> {
+        let hp = DFlashHparams::from_header(header)?;
         if hp.width != target.width {
             return Err(format!("DFlash width {} != target width {}", hp.width, target.width));
         }
@@ -304,21 +445,11 @@ impl DFlashDrafter {
                 hp.heads, hp.kv_heads, hp.ffn
             ));
         }
-        // SAFETY: read-only mapping of the DFlash GGUF file kept alive inside DFlashDrafter.
-        let mmap = unsafe { Mmap::map(&file).map_err(|e| format!("mmap DFlash GGUF: {e}"))? };
-        let tmap: HashMap<&str, &TensorInfo> = header.tensors.iter().map(|t| (t.name.as_str(), t)).collect();
-
-        let pred_info = tmap.get("selector_predecessor.weight").ok_or("DFlash missing selector_predecessor.weight")?;
-        let succ_info = tmap.get("selector_successor.weight").ok_or("DFlash missing selector_successor.weight")?;
-        let pred_range = (pred_info.offset as usize, (pred_info.offset + pred_info.bytes) as usize);
-        let pred_kind = pred_info.quant_type;
-        let succ_range = (succ_info.offset as usize, (succ_info.offset + succ_info.bytes) as usize);
-        let succ_kind = succ_info.quant_type;
         // Validate codebook dimensions and formats (BF16, Q8_0, etc.) against target vocabulary upfront.
         let _ = CandidateSelector::with_kinds(
-            mmap.get(pred_range.0..pred_range.1).ok_or("DFlash predecessor codebook out of bounds")?,
+            pred_bytes,
             pred_kind,
-            mmap.get(succ_range.0..succ_range.1).ok_or("DFlash successor codebook out of bounds")?,
+            succ_bytes,
             succ_kind,
             target.vocabulary,
             hp.selector_rank,
@@ -348,165 +479,177 @@ impl DFlashDrafter {
         // (e.g. 5 target layers -> 3 + 2 on TP=2, both exact multiples of 256 cols at width=6656).
         let fc_split = parts > 1 && n_taps >= parts && hp.width % 256 == 0;
         let mut df_shards = Vec::with_capacity(parts);
+        let mut allocated: Vec<Vec<Buffer>> = vec![Vec::new(); parts];
 
-        for (part, shard) in shards.iter_mut().enumerate() {
-            let gpu = &mut shard.gpu;
-            let q_first = part * q_share;
-            let kv_first = part * kv_share;
-            let ffn_first = part * ffn_share;
-            let (tap_first, tap_share) = if fc_split {
-                let base = n_taps / parts;
-                let extra = n_taps % parts;
-                (part * base + part.min(extra), base + usize::from(part < extra))
-            } else {
-                (0, n_taps)
-            };
-            let fc_col_first = tap_first * hp.width;
-            let fc_col_share = tap_share * hp.width;
-
-            // Keep quantized weights (Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS) compact in VRAM so direct quantized
-            // WMMA (dense_q_wmma on RDNA4 & CUDA sm_80+) reads 2-3.5x fewer bytes than F16 without
-            // bloating VRAM. Only promote BF16 (kind 30, e.g. conv_proj and selector_hidden) -> F16
-            // once at load time (0 extra bytes of VRAM, eliminating per-pass BF16 expand + BLAS launches).
-            let maybe_bf16_to_f16 = |gpu: &mut Backend, m: Dense| -> Result<Dense> {
-                if m.kind == 30 { promote_dense_f16(gpu, m) } else { Ok(m) }
-            };
-
-            let get = |name: &str| tensor_from_mmap(&mmap, &tmap, name);
-            let fc = if fc_split {
-                upload_dense_cols(gpu, &get("fc.weight")?, "fc.weight", fc_col_first, fc_col_share, false)?
-            } else {
-                upload_dense_rows(gpu, &get("fc.weight")?, "fc.weight", 0, hp.width, false)?
-            };
-            let enc_norm = upload_f32_tensor(gpu, &get("enc.output_norm.weight")?, "enc.output_norm.weight")?;
-            let output_norm = upload_f32_tensor(gpu, &get("output_norm.weight")?, "output_norm.weight")?;
-            let selector_hidden = upload_dense_rows(
-                gpu,
-                &get("selector_hidden.weight")?,
-                "selector_hidden.weight",
-                0,
-                hp.selector_rank,
-                false,
-            )?;
-            let selector_hidden = maybe_bf16_to_f16(gpu, selector_hidden)?;
-            let rope_freqs = gpu.upload_bytes(freqs_bytes)?;
-
-            let mut layers = Vec::with_capacity(hp.layers);
-            for l in 0..hp.layers {
-                let pfx = |s: &str| format!("blk.{l}.{s}");
-                let load_f32 = |gpu: &mut Backend, s: &str| -> Result<Buffer> {
-                    let n = pfx(s);
-                    upload_f32_tensor(gpu, &get(&n)?, &n)
+        let build_res = (|| -> Result<()> {
+            for (part, shard) in shards.iter_mut().enumerate() {
+                let gpu = &mut shard.gpu;
+                let tracked = &mut allocated[part];
+                let q_first = part * q_share;
+                let kv_first = part * kv_share;
+                let ffn_first = part * ffn_share;
+                let (tap_first, tap_share) = if fc_split {
+                    let base = n_taps / parts;
+                    let extra = n_taps % parts;
+                    (part * base + part.min(extra), base + usize::from(part < extra))
+                } else {
+                    (0, n_taps)
                 };
-                let attn_norm = load_f32(gpu, "attn_norm.weight")?;
-                let attn_conv_base = load_f32(gpu, "attn_conv_base")?;
-                let attn_conv_proj = upload_dense_rows(gpu, &get(&pfx("attn_conv_proj.weight"))?, &pfx("attn_conv_proj.weight"), 0, hp.conv_proj_dim(), false)?;
-                let attn_conv_proj = maybe_bf16_to_f16(gpu, attn_conv_proj)?;
-                let attn_q = upload_dense_rows(gpu, &get(&pfx("attn_q.weight"))?, &pfx("attn_q.weight"), q_first * hp.head_dim, q_share * hp.head_dim, false)?;
-                let attn_k = upload_dense_rows(gpu, &get(&pfx("attn_k.weight"))?, &pfx("attn_k.weight"), kv_first * hp.head_dim, kv_share * hp.head_dim, false)?;
-                let attn_v = upload_dense_rows(gpu, &get(&pfx("attn_v.weight"))?, &pfx("attn_v.weight"), kv_first * hp.head_dim, kv_share * hp.head_dim, false)?;
-                let attn_q_norm = load_f32(gpu, "attn_q_norm.weight")?;
-                let attn_k_norm = load_f32(gpu, "attn_k_norm.weight")?;
-                let attn_output = upload_dense_cols(gpu, &get(&pfx("attn_output.weight"))?, &pfx("attn_output.weight"), q_first * hp.head_dim, q_share * hp.head_dim, false)?;
-                let ffn_norm = load_f32(gpu, "ffn_norm.weight")?;
-                let ffn_conv_base = load_f32(gpu, "ffn_conv_base")?;
-                let ffn_conv_proj = upload_dense_rows(gpu, &get(&pfx("ffn_conv_proj.weight"))?, &pfx("ffn_conv_proj.weight"), 0, hp.conv_proj_dim(), false)?;
-                let ffn_conv_proj = maybe_bf16_to_f16(gpu, ffn_conv_proj)?;
-                let ffn_gate = upload_dense_rows(gpu, &get(&pfx("ffn_gate.weight"))?, &pfx("ffn_gate.weight"), ffn_first, ffn_share, false)?;
-                let ffn_up = upload_dense_rows(gpu, &get(&pfx("ffn_up.weight"))?, &pfx("ffn_up.weight"), ffn_first, ffn_share, false)?;
-                let ffn_down = upload_dense_cols(gpu, &get(&pfx("ffn_down.weight"))?, &pfx("ffn_down.weight"), ffn_first, ffn_share, false)?;
+                let fc_col_first = tap_first * hp.width;
+                let fc_col_share = tap_share * hp.width;
 
-                let ring_bytes = (hp.sliding_window * kv_share * hp.head_dim * 2) as u64;
-                let k_ring = gpu.buffer(ring_bytes)?;
-                let v_ring = gpu.buffer(ring_bytes)?;
+                let track_buf = |tracked: &mut Vec<Buffer>, b: Buffer| -> Buffer {
+                    tracked.push(b);
+                    b
+                };
+                let track_dense = |tracked: &mut Vec<Buffer>, d: Dense| -> Dense {
+                    tracked.push(d.buffer);
+                    d
+                };
+                // Keep quantized weights (Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS) compact in VRAM so direct quantized
+                // WMMA (dense_q_wmma on RDNA4 & CUDA sm_80+) reads 2-3.5x fewer bytes than F16 without
+                // bloating VRAM. Only promote BF16 (kind 30, e.g. conv_proj and selector_hidden) -> F16
+                // once at load time (0 extra bytes of VRAM, eliminating per-pass BF16 expand + BLAS launches).
+                let maybe_bf16_to_f16 = |gpu: &mut Backend, m: Dense| -> Result<Dense> {
+                    if m.kind == 30 { promote_dense_f16(gpu, m) } else { Ok(m) }
+                };
 
-                layers.push(DFlashLayer {
-                    attn_norm,
-                    attn_conv_base,
-                    attn_conv_proj,
-                    attn_q,
-                    attn_k,
-                    attn_v,
-                    attn_q_norm,
-                    attn_k_norm,
-                    attn_output,
-                    ffn_norm,
-                    ffn_conv_base,
-                    ffn_conv_proj,
-                    ffn_gate,
-                    ffn_up,
-                    ffn_down,
-                    k_ring,
-                    v_ring,
+                let fc = track_dense(
+                    tracked,
+                    if fc_split {
+                        upload_dense_cols(gpu, &get("fc.weight")?, "fc.weight", fc_col_first, fc_col_share, false)?
+                    } else {
+                        upload_dense_rows(gpu, &get("fc.weight")?, "fc.weight", 0, hp.width, false)?
+                    },
+                );
+                let enc_norm = track_buf(tracked, upload_f32_tensor(gpu, &get("enc.output_norm.weight")?, "enc.output_norm.weight")?);
+                let output_norm = track_buf(tracked, upload_f32_tensor(gpu, &get("output_norm.weight")?, "output_norm.weight")?);
+                let selector_hidden = upload_dense_rows(
+                    gpu,
+                    &get("selector_hidden.weight")?,
+                    "selector_hidden.weight",
+                    0,
+                    hp.selector_rank,
+                    false,
+                )?;
+                let selector_hidden = track_dense(tracked, maybe_bf16_to_f16(gpu, selector_hidden)?);
+                let rope_freqs = track_buf(tracked, gpu.upload_bytes(freqs_bytes)?);
+
+                let mut layers = Vec::with_capacity(hp.layers);
+                for l in 0..hp.layers {
+                    let pfx = |s: &str| format!("blk.{l}.{s}");
+                    let load_f32 = |gpu: &mut Backend, tracked: &mut Vec<Buffer>, s: &str| -> Result<Buffer> {
+                        let n = pfx(s);
+                        let b = upload_f32_tensor(gpu, &get(&n)?, &n)?;
+                        tracked.push(b);
+                        Ok(b)
+                    };
+                    let attn_norm = load_f32(gpu, tracked, "attn_norm.weight")?;
+                    let attn_conv_base = load_f32(gpu, tracked, "attn_conv_base")?;
+                    let attn_conv_proj = upload_dense_rows(gpu, &get(&pfx("attn_conv_proj.weight"))?, &pfx("attn_conv_proj.weight"), 0, hp.conv_proj_dim(), false)?;
+                    let attn_conv_proj = track_dense(tracked, maybe_bf16_to_f16(gpu, attn_conv_proj)?);
+                    let attn_q = track_dense(tracked, upload_dense_rows(gpu, &get(&pfx("attn_q.weight"))?, &pfx("attn_q.weight"), q_first * hp.head_dim, q_share * hp.head_dim, false)?);
+                    let attn_k = track_dense(tracked, upload_dense_rows(gpu, &get(&pfx("attn_k.weight"))?, &pfx("attn_k.weight"), kv_first * hp.head_dim, kv_share * hp.head_dim, false)?);
+                    let attn_v = track_dense(tracked, upload_dense_rows(gpu, &get(&pfx("attn_v.weight"))?, &pfx("attn_v.weight"), kv_first * hp.head_dim, kv_share * hp.head_dim, false)?);
+                    let attn_q_norm = load_f32(gpu, tracked, "attn_q_norm.weight")?;
+                    let attn_k_norm = load_f32(gpu, tracked, "attn_k_norm.weight")?;
+                    let attn_output = track_dense(tracked, upload_dense_cols(gpu, &get(&pfx("attn_output.weight"))?, &pfx("attn_output.weight"), q_first * hp.head_dim, q_share * hp.head_dim, false)?);
+                    let ffn_norm = load_f32(gpu, tracked, "ffn_norm.weight")?;
+                    let ffn_conv_base = load_f32(gpu, tracked, "ffn_conv_base")?;
+                    let ffn_conv_proj = upload_dense_rows(gpu, &get(&pfx("ffn_conv_proj.weight"))?, &pfx("ffn_conv_proj.weight"), 0, hp.conv_proj_dim(), false)?;
+                    let ffn_conv_proj = track_dense(tracked, maybe_bf16_to_f16(gpu, ffn_conv_proj)?);
+                    let ffn_gate = track_dense(tracked, upload_dense_rows(gpu, &get(&pfx("ffn_gate.weight"))?, &pfx("ffn_gate.weight"), ffn_first, ffn_share, false)?);
+                    let ffn_up = track_dense(tracked, upload_dense_rows(gpu, &get(&pfx("ffn_up.weight"))?, &pfx("ffn_up.weight"), ffn_first, ffn_share, false)?);
+                    let ffn_down = track_dense(tracked, upload_dense_cols(gpu, &get(&pfx("ffn_down.weight"))?, &pfx("ffn_down.weight"), ffn_first, ffn_share, false)?);
+
+                    let ring_bytes = (hp.sliding_window * kv_share * hp.head_dim * 2) as u64;
+                    let k_ring = track_buf(tracked, gpu.buffer(ring_bytes)?);
+                    let v_ring = track_buf(tracked, gpu.buffer(ring_bytes)?);
+
+                    layers.push(DFlashLayer {
+                        attn_norm,
+                        attn_conv_base,
+                        attn_conv_proj,
+                        attn_q,
+                        attn_k,
+                        attn_v,
+                        attn_q_norm,
+                        attn_k_norm,
+                        attn_output,
+                        ffn_norm,
+                        ffn_conv_base,
+                        ffn_conv_proj,
+                        ffn_gate,
+                        ffn_up,
+                        ffn_down,
+                        k_ring,
+                        v_ring,
+                    });
+                }
+
+                let alloc_bytes = |gpu: &mut Backend, tracked: &mut Vec<Buffer>, bytes: u64| -> Result<Buffer> {
+                    let b = gpu.buffer(bytes)?;
+                    tracked.push(b);
+                    Ok(b)
+                };
+                let floats = |gpu: &mut Backend, tracked: &mut Vec<Buffer>, n: usize| alloc_bytes(gpu, tracked, (n * 4) as u64);
+                let bs = hp.block_size;
+                let w = hp.width;
+                let h_template = floats(gpu, tracked, (bs - 1) * w)?;
+                gpu.write_buffer(&h_template, 0, &mask_template)?;
+                let top_k = hp.selector_top_k.max(1);
+                let pack_words = bs * (2 * top_k + hp.selector_rank);
+                df_shards.push(DFlashShard {
+                    q_share,
+                    kv_share,
+                    ffn_share,
+                    tap_first,
+                    tap_share,
+                    fc,
+                    enc_norm,
+                    output_norm,
+                    selector_hidden,
+                    rope_freqs,
+                    layers,
+                    tap: floats(gpu, tracked, tap_cap * tap_share * w)?,
+                    ctx: floats(gpu, tracked, ingest_cap * w)?,
+                    ctx_part: if fc_split { Some(floats(gpu, tracked, 256 * w)?) } else { None },
+                    ctx_k: floats(gpu, tracked, ingest_cap * kv_share * hp.head_dim)?,
+                    ctx_v: floats(gpu, tracked, ingest_cap * kv_share * hp.head_dim)?,
+                    ingest_pos: floats(gpu, tracked, ingest_cap)?,
+                    h_template,
+                    h: floats(gpu, tracked, bs * w)?,
+                    draft_meta: floats(gpu, tracked, DRAFT_POS_WORDS + bs)?,
+                    normed: floats(gpu, tracked, bs * w)?,
+                    dyn_w: floats(gpu, tracked, bs * hp.conv_proj_dim())?,
+                    conv_in: floats(gpu, tracked, bs * w)?,
+                    q: floats(gpu, tracked, bs * q_share * hp.head_dim)?,
+                    k: floats(gpu, tracked, bs * kv_share * hp.head_dim)?,
+                    v: floats(gpu, tracked, bs * kv_share * hp.head_dim)?,
+                    attn_out: floats(gpu, tracked, bs * q_share * hp.head_dim)?,
+                    sub_part: floats(gpu, tracked, bs * w)?,
+                    sub_out: floats(gpu, tracked, bs * w)?,
+                    ffn_gate: floats(gpu, tracked, bs * ffn_share)?,
+                    ffn_up: floats(gpu, tracked, bs * ffn_share)?,
+                    ffn_hidden: floats(gpu, tracked, bs * ffn_share)?,
+                    out_pack: alloc_bytes(gpu, tracked, (pack_words * 4) as u64)?,
+                    out_pack_host: vec![0u32; pack_words],
+                    topk_scratch: alloc_bytes(gpu, tracked, (bs * 32 * top_k * 8) as u64)?,
                 });
             }
+            Ok(())
+        })();
 
-            let floats = |gpu: &mut Backend, n: usize| gpu.buffer((n * 4) as u64);
-            let bs = hp.block_size;
-            let w = hp.width;
-            let h_template = floats(gpu, (bs - 1) * w)?;
-            gpu.write_buffer(&h_template, 0, &mask_template)?;
-            let top_k = hp.selector_top_k.max(1);
-            let pack_words = bs * (2 * top_k + hp.selector_rank);
-            df_shards.push(DFlashShard {
-                q_share,
-                kv_share,
-                ffn_share,
-                tap_first,
-                tap_share,
-                fc,
-                enc_norm,
-                output_norm,
-                selector_hidden,
-                rope_freqs,
-                layers,
-                tap: floats(gpu, tap_cap * tap_share * w)?,
-                ctx: floats(gpu, ingest_cap * w)?,
-                ctx_part: if fc_split { Some(floats(gpu, 256 * w)?) } else { None },
-                ctx_k: floats(gpu, ingest_cap * kv_share * hp.head_dim)?,
-                ctx_v: floats(gpu, ingest_cap * kv_share * hp.head_dim)?,
-                ingest_pos: floats(gpu, ingest_cap)?,
-                h_template,
-                h: floats(gpu, bs * w)?,
-                draft_meta: floats(gpu, DRAFT_POS_WORDS + bs)?,
-                normed: floats(gpu, bs * w)?,
-                dyn_w: floats(gpu, bs * hp.conv_proj_dim())?,
-                conv_in: floats(gpu, bs * w)?,
-                q: floats(gpu, bs * q_share * hp.head_dim)?,
-                k: floats(gpu, bs * kv_share * hp.head_dim)?,
-                v: floats(gpu, bs * kv_share * hp.head_dim)?,
-                attn_out: floats(gpu, bs * q_share * hp.head_dim)?,
-                sub_part: floats(gpu, bs * w)?,
-                sub_out: floats(gpu, bs * w)?,
-                ffn_gate: floats(gpu, bs * ffn_share)?,
-                ffn_up: floats(gpu, bs * ffn_share)?,
-                ffn_hidden: floats(gpu, bs * ffn_share)?,
-                out_pack: gpu.buffer((pack_words * 4) as u64)?,
-                out_pack_host: vec![0u32; pack_words],
-                topk_scratch: gpu.buffer((bs * 32 * top_k * 8) as u64)?,
-            });
+        if let Err(err) = build_res {
+            for (shard, bufs) in shards.iter_mut().zip(allocated) {
+                for buf in bufs {
+                    let _ = shard.gpu.release_buffer(buf);
+                }
+            }
+            return Err(err);
         }
 
-        let draft_meta_host = vec![0u32; DRAFT_POS_WORDS + hp.block_size];
-        let emit_drafts = configured_emit_drafts(hp.block_size, emit_override);
-        Ok(Self {
-            hp,
-            emit_drafts,
-            _mmap: mmap,
-            pred_range,
-            pred_kind,
-            succ_range,
-            succ_kind,
-            shards: df_shards,
-            fc_split,
-            ring_begin: 0,
-            ring_end: 0,
-            tap_cap,
-            pending_tap: None,
-            draft_meta_host,
-            graph_warm: [false; MAX_VERIFY_ROWS + 1],
-            ingest_graph_warm: [false; MAX_VERIFY_ROWS + 1],
-        })
+        Ok((hp, fc_split, df_shards))
     }
 
     pub fn reset(&mut self, floor_pos: usize) {
@@ -954,10 +1097,11 @@ impl DFlashDrafter {
         let (per_row_top, h_proj) =
             self.run_draft_readback(shards, linked, part_linked, embeddings, block_size, gamma, start_pos, half)?;
 
+        let (pred_bytes, succ_bytes) = self.codebooks.slices();
         let selector = CandidateSelector::with_kinds(
-            &self._mmap[self.pred_range.0..self.pred_range.1],
+            pred_bytes,
             self.pred_kind,
-            &self._mmap[self.succ_range.0..self.succ_range.1],
+            succ_bytes,
             self.succ_kind,
             target_hp.vocabulary,
             self.hp.selector_rank,
@@ -1026,10 +1170,11 @@ impl DFlashDrafter {
         let (per_row_top, h_proj) =
             self.run_draft_readback(shards, linked, part_linked, embeddings, block_size, gamma, start_pos, half)?;
 
+        let (pred_bytes, succ_bytes) = self.codebooks.slices();
         let selector = CandidateSelector::with_kinds(
-            &self._mmap[self.pred_range.0..self.pred_range.1],
+            pred_bytes,
             self.pred_kind,
-            &self._mmap[self.succ_range.0..self.succ_range.1],
+            succ_bytes,
             self.succ_kind,
             target_hp.vocabulary,
             self.hp.selector_rank,

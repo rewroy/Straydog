@@ -865,24 +865,43 @@ pub fn place(
         None
     };
 
-    let mmproj_path = settings.mmproj.clone().or_else(|| nemo_vision::find_mmproj(root));
-    let vision = match mmproj_path {
-        Some(ref path) => match nemo_vision::Encoder::open(path) {
-            Ok(enc) => {
-                eprintln!(
-                    "Straydog NemoChonk: vision encoder ready from {} (0 permanent VRAM, streamed on GPU 0)",
-                    path.file_name().and_then(|n| n.to_str()).unwrap_or("mmproj.gguf"),
-                );
-                Some(enc)
+    let vision_res: Option<(String, Result<nemo_vision::Encoder, String>, bool)> = if let Some(explicit) = settings.mmproj.as_deref() {
+        let path = nemo_vision::find_mmproj_in(explicit).ok_or_else(|| {
+            format!("no compatible NemoChonk vision projector (mmproj) found at {}", explicit.display())
+        })?;
+        let label = path.file_name().and_then(|n| n.to_str()).unwrap_or("mmproj.gguf").to_string();
+        Some((label, nemo_vision::Encoder::open(&path), true))
+    } else if !id.is_local() {
+        match bundle::mmproj_in(root, id)? {
+            Some((source, path)) => {
+                let dir = path.parent().ok_or("NemoChonk vision projector has no directory")?;
+                let pinned = Pinned::open(dir, data_dir, &source.pins())
+                    .map_err(|e| format!("NemoChonk vision projector: {e}"))?;
+                Some((source.asset.name, nemo_vision::Encoder::open_pinned(pinned), true))
             }
-            Err(e) => {
-                if settings.mmproj.is_some() {
-                    return Err(e);
-                }
-                eprintln!("WARN Straydog NemoChonk: skipping vision projector ({e})");
-                None
+            None => None,
+        }
+    } else {
+        nemo_vision::find_mmproj(root).map(|path| {
+            let label = path.file_name().and_then(|n| n.to_str()).unwrap_or("mmproj.gguf").to_string();
+            (label, nemo_vision::Encoder::open(&path), false)
+        })
+    };
+    let vision = match vision_res {
+        Some((label, Ok(enc), _)) => {
+            eprintln!(
+                "Straydog NemoChonk: vision encoder ready from {} (0 permanent VRAM, streamed on GPU 0)",
+                label,
+            );
+            Some(enc)
+        }
+        Some((_, Err(e), strict)) => {
+            if strict {
+                return Err(e);
             }
-        },
+            eprintln!("WARN Straydog NemoChonk: skipping vision projector ({e})");
+            None
+        }
         None => None,
     };
 

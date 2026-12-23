@@ -6,7 +6,9 @@ use std::time::Instant;
 
 use serde_json::json;
 
-use super::dflash::{estimate_dflash_vram_bytes, find_dflash_gguf, find_dflash_gguf_in};
+use super::dflash::{
+    estimate_dflash_vram_bytes, estimate_dflash_vram_bytes_from_header, find_dflash_gguf, find_dflash_gguf_in,
+};
 use super::lora;
 use super::engine::{
     estimate_vram_bytes, kv_int8_enabled, tree_enabled, Engine, Settings as EngineSettings, Snapshot,
@@ -410,17 +412,29 @@ pub fn place(
     let requested_batch = pick_batch(settings, min_vram, settings.context);
     let mut batch = requested_batch;
     let parts = settings.devices.len();
-    let dflash_path = if settings.drafts {
-        if let Some(explicit) = settings.drafter.as_deref() {
-            let found = find_dflash_gguf_in(explicit, Some(hp.width)).ok_or_else(|| {
-                format!("no compatible Muse-Glimmer DFlash2 GGUF found at {}", explicit.display())
-            })?;
-            Some(found)
-        } else {
-            find_dflash_gguf(root, &hp)
+    enum DflashOpened {
+        Pinned { pinned: Pinned, name: String },
+        Local(std::path::PathBuf),
+    }
+    let dflash_opened = if !settings.drafts {
+        None
+    } else if let Some(explicit) = settings.drafter.as_deref() {
+        let found = find_dflash_gguf_in(explicit, Some(hp.width)).ok_or_else(|| {
+            format!("no compatible Muse-Glimmer DFlash2 GGUF found at {}", explicit.display())
+        })?;
+        Some(DflashOpened::Local(found))
+    } else if !id.is_local() {
+        match bundle::dflash_gguf_in(root, id)? {
+            Some((source, path)) => {
+                let dir = path.parent().ok_or("Muse-Glimmer DFlash2 drafter has no directory")?;
+                let pinned = Pinned::open(dir, data_dir, &source.pins())
+                    .map_err(|e| format!("Muse-Glimmer DFlash2 drafter: {e}"))?;
+                Some(DflashOpened::Pinned { pinned, name: source.asset.name })
+            }
+            None => None,
         }
     } else {
-        None
+        find_dflash_gguf(root, &hp).map(DflashOpened::Local)
     };
     // (LoRA adapters are read whole here, once: the bytes their SHA-256 is of are the bytes attached)
     let adapters = settings
@@ -430,8 +444,12 @@ pub fn place(
         .collect::<Result<Vec<_>, String>>()?;
     let lora_vram: u64 = adapters.iter().map(|adapter| lora::device_bytes(adapter, parts)).sum();
     let usable_for = |b: usize| -> u64 {
-        let dflash_vram = match &dflash_path {
-            Some(p) => estimate_dflash_vram_bytes(p, parts, b.min(1024).max(MAX_VERIFY_ROWS)).unwrap_or(0),
+        let tap_cap = b.min(1024).max(MAX_VERIFY_ROWS);
+        let dflash_vram = match &dflash_opened {
+            Some(DflashOpened::Pinned { pinned, .. }) => {
+                estimate_dflash_vram_bytes_from_header(&pinned.header, parts, tap_cap).unwrap_or(0)
+            }
+            Some(DflashOpened::Local(p)) => estimate_dflash_vram_bytes(p, parts, tap_cap).unwrap_or(0),
             None => 0,
         };
         min_vram.saturating_sub(RESERVE).saturating_sub(dflash_vram).saturating_sub(lora_vram)
@@ -528,20 +546,28 @@ pub fn place(
         }));
     }
     let emit_override = (settings.draft_max > 0).then_some(settings.draft_max);
-    let dflash_info = if let Some(path) = &dflash_path {
-        match engine.attach_dflash_with(path, emit_override) {
+    let dflash_info = if let Some(opened) = &dflash_opened {
+        let (label, attach_res) = match opened {
+            DflashOpened::Pinned { pinned, name } => (
+                name.as_str(),
+                engine.attach_dflash_pinned_with(pinned, emit_override),
+            ),
+            DflashOpened::Local(path) => (
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("dflash.gguf"),
+                engine.attach_dflash_with(path, emit_override),
+            ),
+        };
+        match attach_res {
             Ok((bs, max_drafts)) => {
                 eprintln!(
                     "Straydog Muse-Glimmer: DFlash2 drafter attached from {} (block {}, max {} draft tokens)",
-                    path.file_name().and_then(|n| n.to_str()).unwrap_or("dflash.gguf"),
-                    bs,
-                    max_drafts
+                    label, bs, max_drafts
                 );
                 Some((bs, max_drafts))
             }
             Err(e) => {
-                if settings.drafter.is_some() {
-                    return Err(format!("failed to attach explicit DFlash2 drafter: {e}"));
+                if settings.drafter.is_some() || matches!(opened, DflashOpened::Pinned { .. }) {
+                    return Err(format!("failed to attach DFlash2 drafter: {e}"));
                 }
                 eprintln!("WARN Straydog Muse-Glimmer: skipping DFlash2 drafter ({e})");
                 None
@@ -552,42 +578,56 @@ pub fn place(
     };
     let load_seconds = load_started.elapsed().as_secs_f64();
 
-    let mmproj_path = match settings.mmproj.as_deref() {
-        Some(explicit) => Some(muse_vision::find_mmproj_in(explicit).ok_or_else(|| {
+    let vision_res: Option<(String, Result<muse_vision::Encoder, String>, bool)> = if let Some(explicit) = settings.mmproj.as_deref() {
+        let path = muse_vision::find_mmproj_in(explicit).ok_or_else(|| {
             format!("no compatible Muse-Glimmer vision projector (mmproj) found at {}", explicit.display())
-        })?),
-        None => muse_vision::find_mmproj(root),
+        })?;
+        let label = path.file_name().and_then(|n| n.to_str()).unwrap_or("mmproj.gguf").to_string();
+        Some((label, muse_vision::Encoder::open(&path), true))
+    } else if !id.is_local() {
+        match bundle::mmproj_in(root, id)? {
+            Some((source, path)) => {
+                let dir = path.parent().ok_or("Muse-Glimmer vision projector has no directory")?;
+                let pinned = Pinned::open(dir, data_dir, &source.pins())
+                    .map_err(|e| format!("Muse-Glimmer vision projector: {e}"))?;
+                Some((source.asset.name, muse_vision::Encoder::open_pinned(pinned), true))
+            }
+            None => None,
+        }
+    } else {
+        muse_vision::find_mmproj(root).map(|path| {
+            let label = path.file_name().and_then(|n| n.to_str()).unwrap_or("mmproj.gguf").to_string();
+            (label, muse_vision::Encoder::open(&path), false)
+        })
     };
-    let vision = match &mmproj_path {
-        Some(path) => match muse_vision::Encoder::open(path) {
-            Ok(mut enc) => {
-                let free0 = engine
-                    .gpu0_mut()
-                    .memory()
-                    .map(|(used, budget)| budget.saturating_sub(used))
-                    .unwrap_or(0);
-                let wbytes = enc.weight_bytes();
-                let resident_ok = free0 >= wbytes.saturating_add(4 << 30)
-                    && enc.preload_on(engine.gpu0_mut()).is_ok();
-                eprintln!(
-                    "Straydog Muse-Glimmer: vision projector attached from {} ({})",
-                    path.file_name().and_then(|n| n.to_str()).unwrap_or("mmproj.gguf"),
-                    if resident_ok {
-                        format!("{:.2} GiB VRAM resident", wbytes as f64 / (1u64 << 30) as f64)
-                    } else {
-                        "0 permanent VRAM, layer-streamed".to_string()
-                    }
-                );
-                Some(enc)
-            }
-            Err(e) => {
-                if settings.mmproj.is_some() {
-                    return Err(e);
+    let vision = match vision_res {
+        Some((label, Ok(mut enc), _)) => {
+            let free0 = engine
+                .gpu0_mut()
+                .memory()
+                .map(|(used, budget)| budget.saturating_sub(used))
+                .unwrap_or(0);
+            let wbytes = enc.weight_bytes();
+            let resident_ok = free0 >= wbytes.saturating_add(4 << 30)
+                && enc.preload_on(engine.gpu0_mut()).is_ok();
+            eprintln!(
+                "Straydog Muse-Glimmer: vision projector attached from {} ({})",
+                label,
+                if resident_ok {
+                    format!("{:.2} GiB VRAM resident", wbytes as f64 / (1u64 << 30) as f64)
+                } else {
+                    "0 permanent VRAM, layer-streamed".to_string()
                 }
-                eprintln!("WARN Straydog Muse-Glimmer: skipping vision projector ({e})");
-                None
+            );
+            Some(enc)
+        }
+        Some((_, Err(e), strict)) => {
+            if strict {
+                return Err(e);
             }
-        },
+            eprintln!("WARN Straydog Muse-Glimmer: skipping vision projector ({e})");
+            None
+        }
         None => None,
     };
 

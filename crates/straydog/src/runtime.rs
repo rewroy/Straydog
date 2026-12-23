@@ -202,17 +202,13 @@ pub fn worker_args(settings: &Settings) -> Vec<OsString> {
         if let Some(drafter) = &settings.model_draft {
             push("drafter", drafter.display().to_string());
         } else if !settings.no_drafts
+            && settings.bundle.is_local()
             && straydog_engine::bundle::architecture_of(settings.bundle).ok().as_deref()
                 == Some(straydog_engine::arch::muse_glimmer::ARCHITECTURE)
         {
-            // Resolve companion DFlash2 path outside the worker sandbox so sibling `dflash*`
+            // Resolve local companion DFlash2 path outside the worker sandbox so sibling `dflash*`
             // folders (e.g. `../dflash-Q8_0`) remain accessible when the worker cannot list `..`.
-            let found = straydog_engine::bundle::dflash_gguf_in(&settings.model, settings.bundle)
-                .ok()
-                .flatten()
-                .map(|(_, path)| path)
-                .or_else(|| straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(&settings.model, None));
-            if let Some(path) = found {
+            if let Some(path) = straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(&settings.model, None) {
                 push("drafter", path.display().to_string());
             }
         }
@@ -222,12 +218,6 @@ pub fn worker_args(settings: &Settings) -> Vec<OsString> {
     }
     if let Some(vision) = &settings.model_vision {
         push("mmproj", vision.display().to_string());
-    } else if straydog_engine::bundle::architecture_of(settings.bundle).ok().as_deref()
-        == Some(straydog_engine::arch::muse_glimmer::ARCHITECTURE)
-    {
-        if let Ok(Some((_, path))) = straydog_engine::bundle::mmproj_in(&settings.model, settings.bundle) {
-            push("mmproj", path.display().to_string());
-        }
     }
     for (path, strength) in &settings.lora {
         push("lora", path.display().to_string());
@@ -366,6 +356,14 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
             }
             files.push(path);
         }
+        if let Some(vision) = settings.model_vision.as_deref() {
+            if let Some(parent) = vision.parent() {
+                if !directories.iter().any(|dir| dir == parent) {
+                    directories.push(parent.to_path_buf());
+                }
+            }
+            files.push(vision.to_path_buf());
+        }
         if bundle::architecture_of(settings.bundle).ok().as_deref()
             == Some(straydog_engine::arch::muse_glimmer::ARCHITECTURE)
         {
@@ -374,7 +372,13 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
                     Some(explicit) => straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(explicit, None),
                     None => bundle::dflash_gguf_in(&settings.model, settings.bundle)?
                         .map(|(_, path)| path)
-                        .or_else(|| straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(&settings.model, None)),
+                        .or_else(|| {
+                            settings
+                                .bundle
+                                .is_local()
+                                .then(|| straydog_engine::arch::muse_glimmer::dflash::find_dflash_gguf_in(&settings.model, None))
+                                .flatten()
+                        }),
                 };
                 if let Some(path) = found {
                     if let Some(parent) = path.parent() {
@@ -384,14 +388,6 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
                     }
                     files.push(path);
                 }
-            }
-            if let Some(vision) = settings.model_vision.as_deref() {
-                if let Some(parent) = vision.parent() {
-                    if !directories.iter().any(|dir| dir == parent) {
-                        directories.push(parent.to_path_buf());
-                    }
-                }
-                files.push(vision.to_path_buf());
             }
             // (the LoRA adapters, read whole by the worker)
             for (adapter, _) in &settings.lora {

@@ -2108,6 +2108,7 @@ pub(crate) fn engine_failed(message: impl Into<String>, site: &str) -> Failure {
     // K/V that found no memory (host or VRAM) to grow into: only sequences that long are refused. Nor does a copy of the conversation's state that found none.
     // Nor does a prompt found too long before anything ran.
     let fatal = !message.ends_with(straydog_engine::arch::deepseek41::engine::VOID_PASS)
+        && !message.ends_with(straydog_engine::arch::served::PART_LINK_VOID_SUFFIX)
         && !message.ends_with(straydog_engine::model::KV_NO_MEMORY)
         && !message.ends_with(straydog_engine::model::KV_NO_VRAM)
         && !message.ends_with(straydog_engine::model::VRAM_NO_MEMORY)
@@ -3107,6 +3108,8 @@ mod tests {
         assert_eq!(failed.message, format!("site: {void}"));
         assert!(engine_failed("an illegal memory access was encountered", "site").fatal);
         // (a K/V that found no memory to grow into, and a copy of the conversation that found none: the devices are sound)
+        assert!(!engine_failed(format!("Muse-Glimmer two-GPU {}", straydog_engine::arch::served::PART_LINK_VOID_SUFFIX), "site").fatal);
+        assert!(!engine_failed(format!("NemoChonk two-GPU {}", straydog_engine::arch::served::PART_LINK_VOID_SUFFIX), "site").fatal);
         assert!(!engine_failed(format!("site: {}", straydog_engine::model::KV_NO_MEMORY), "site").fatal);
         assert!(!engine_failed(format!("site: {}", straydog_engine::model::KV_NO_VRAM), "site").fatal);
         assert!(!engine_failed(format!("GPU 0 could not reduce its budget; {}", straydog_engine::model::VRAM_NO_MEMORY), "site").fatal);

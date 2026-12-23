@@ -1315,16 +1315,16 @@ struct DeviceHalfParts { const __half* parts[sum_devices_max]; };
 __global__ void sum_to_half_kernel(const float* __restrict__ src, __half* __restrict__ dst, size_t count) {
     const size_t i4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t base = i4 * 4;
-    if (base + 4 <= count) {
+    if (base + 4 <= count && (uintptr_t(src + base) & 15u) == 0 && (uintptr_t(dst + base) & 7u) == 0) {
         const float4 v = *reinterpret_cast<const float4*>(src + base);
         uint2 packed;
-        const __half2 h0 = __floats2half2_rn(v.x, v.y);
-        const __half2 h1 = __floats2half2_rn(v.z, v.w);
+        const __half2 h0 = floats_to_half2_rn_sat(v.x, v.y);
+        const __half2 h1 = floats_to_half2_rn_sat(v.z, v.w);
         std::memcpy(&packed.x, &h0, 4);
         std::memcpy(&packed.y, &h1, 4);
         *reinterpret_cast<uint2*>(dst + base) = packed;
     } else {
-        for (size_t j = base; j < count; ++j) dst[j] = __float2half_rn(src[j]);
+        for (size_t j = base; j < count && j < base + 4; ++j) dst[j] = float_to_half_rn_sat(src[j]);
     }
 }
 
@@ -1332,24 +1332,33 @@ __global__ void sum_devices_half_kernel(DeviceHalfParts list, unsigned devices, 
     const size_t i4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t base = i4 * 4;
     if (base >= count) return;
-    if (base + 4 <= count) {
-        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    if (base + 4 <= count && (uintptr_t(out + base) & 15u) == 0) {
+        bool parts_aligned = true;
         #pragma unroll
         for (unsigned d = 0; d < sum_devices_max; ++d) {
-            if (d < devices) {
-                const uint64_t raw = link_load64(list.parts[d] + base);
-                uint32_t lo = uint32_t(raw), hi = uint32_t(raw >> 32);
-                __half2 h0, h1;
-                std::memcpy(&h0, &lo, 4);
-                std::memcpy(&h1, &hi, 4);
-                const float2 f0 = __half22float2(h0);
-                const float2 f1 = __half22float2(h1);
-                s0 += f0.x; s1 += f0.y; s2 += f1.x; s3 += f1.y;
-            }
+            if (d < devices && (uintptr_t(list.parts[d] + base) & 7u) != 0) parts_aligned = false;
         }
-        *reinterpret_cast<float4*>(out + base) = make_float4(s0, s1, s2, s3);
-    } else {
-        for (size_t j = base; j < count; ++j) {
+        if (parts_aligned) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            #pragma unroll
+            for (unsigned d = 0; d < sum_devices_max; ++d) {
+                if (d < devices) {
+                    const uint64_t raw = link_load64(list.parts[d] + base);
+                    uint32_t lo = uint32_t(raw), hi = uint32_t(raw >> 32);
+                    __half2 h0, h1;
+                    std::memcpy(&h0, &lo, 4);
+                    std::memcpy(&h1, &hi, 4);
+                    const float2 f0 = __half22float2(h0);
+                    const float2 f1 = __half22float2(h1);
+                    s0 += f0.x; s1 += f0.y; s2 += f1.x; s3 += f1.y;
+                }
+            }
+            *reinterpret_cast<float4*>(out + base) = make_float4(s0, s1, s2, s3);
+            return;
+        }
+    }
+    {
+        for (size_t j = base; j < count && j < base + 4; ++j) {
             float sum = 0.0f;
             for (unsigned d = 0; d < devices; ++d) {
                 const uint16_t bits = *reinterpret_cast<const volatile uint16_t*>(list.parts[d] + j);

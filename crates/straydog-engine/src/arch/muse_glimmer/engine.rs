@@ -166,12 +166,24 @@ fn merge_lora_site(
             return Err(format!("combined LoRA rank {total_rank} exceeds limit 4096"));
         }
         let mut a = vec![0.0f32; prev.rank as usize * cols];
-        gpu.read_buffer(&prev.a, 0, &mut a)?;
+        if let Err(err) = gpu.read_buffer(&prev.a, 0, &mut a) {
+            *slot = Some(prev);
+            return Err(err);
+        }
         a.extend_from_slice(new_a);
         let mut b = vec![0.0f32; prev.rank as usize * width];
-        gpu.read_buffer(&prev.b, 0, &mut b)?;
+        if let Err(err) = gpu.read_buffer(&prev.b, 0, &mut b) {
+            *slot = Some(prev);
+            return Err(err);
+        }
         b.extend_from_slice(new_b_t);
-        let a_buf = upload_f32s(gpu, &a)?;
+        let a_buf = match upload_f32s(gpu, &a) {
+            Ok(buf) => buf,
+            Err(err) => {
+                *slot = Some(prev);
+                return Err(err);
+            }
+        };
         let b_buf = match upload_f32s(gpu, &b) {
             Ok(buf) => buf,
             Err(err) => {
@@ -445,35 +457,40 @@ impl Snapshot {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         let mut at = 0usize;
         let cut = || "muse-glimmer snapshot truncated".to_string();
-        let take_u64 = |at: &mut usize| -> Result<u64> {
-            let s = data.get(*at..*at + 8).ok_or_else(cut)?;
-            *at += 8;
-            Ok(u64::from_le_bytes(s.try_into().unwrap()))
-        };
-        let take_bytes = |at: &mut usize, n: usize| -> Result<Vec<u8>> {
+        let take = |at: &mut usize, n: usize| -> Result<&[u8]> {
             let end = at.checked_add(n).ok_or_else(cut)?;
             let s = data.get(*at..end).ok_or_else(cut)?;
             *at = end;
-            Ok(s.to_vec())
+            Ok(s)
         };
-        let position = take_u64(&mut at)? as usize;
-        let hist_len = take_u64(&mut at)? as usize;
+        let take_u64 = |at: &mut usize| -> Result<u64> {
+            Ok(u64::from_le_bytes(take(at, 8)?.try_into().unwrap()))
+        };
+        let take_count = |at: &mut usize, elem_min_bytes: usize| -> Result<usize> {
+            let raw = take_u64(at)?;
+            let n = usize::try_from(raw).map_err(|_| cut())?;
+            let rem = data.len().saturating_sub(*at);
+            if n.checked_mul(elem_min_bytes).is_none_or(|need| need > rem) {
+                return Err(cut());
+            }
+            Ok(n)
+        };
+        let position = usize::try_from(take_u64(&mut at)?).map_err(|_| cut())?;
+        let hist_len = take_count(&mut at, 4)?;
         let mut history = Vec::with_capacity(hist_len);
         for _ in 0..hist_len {
-            let s = data.get(at..at + 4).ok_or_else(cut)?;
-            at += 4;
-            history.push(u32::from_le_bytes(s.try_into().unwrap()));
+            history.push(u32::from_le_bytes(take(&mut at, 4)?.try_into().unwrap()));
         }
-        let shard_count = take_u64(&mut at)? as usize;
+        let shard_count = take_count(&mut at, 8)?;
         let mut kv = Vec::with_capacity(shard_count);
         for _ in 0..shard_count {
-            let layer_count = take_u64(&mut at)? as usize;
+            let layer_count = take_count(&mut at, 16)?;
             let mut layers = Vec::with_capacity(layer_count);
             for _ in 0..layer_count {
-                let kl = take_u64(&mut at)? as usize;
-                let k = take_bytes(&mut at, kl)?;
-                let vl = take_u64(&mut at)? as usize;
-                let v = take_bytes(&mut at, vl)?;
+                let kl = usize::try_from(take_u64(&mut at)?).map_err(|_| cut())?;
+                let k = take(&mut at, kl)?.to_vec();
+                let vl = usize::try_from(take_u64(&mut at)?).map_err(|_| cut())?;
+                let v = take(&mut at, vl)?.to_vec();
                 layers.push((LayerKv::Raw(k), LayerKv::Raw(v)));
             }
             kv.push(layers);
@@ -1299,7 +1316,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             for shard in &mut self.shards {
                 if shard.gpu.part_failed()? {
                     self.part_dirty = true;
-                    return Err("Muse-Glimmer two-GPU part link timed out".into());
+                    return Err(format!("Muse-Glimmer two-GPU {}", crate::arch::served::PART_LINK_VOID_SUFFIX));
                 }
             }
         }
@@ -1307,7 +1324,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             for shard in &mut self.shards {
                 if shard.gpu.link_failed()? {
                     self.link_dirty = true;
-                    return Err("Muse-Glimmer two-GPU sum link timed out".into());
+                    return Err(format!("Muse-Glimmer two-GPU sum {}", crate::arch::served::PART_LINK_VOID_SUFFIX));
                 }
             }
         }
@@ -1320,13 +1337,37 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let tensors = self.tensors;
         let width = self.hp.width;
         let lora_embedding = &self.lora_embedding;
-        let mut drafter = DFlashDrafter::load(path, &self.hp, &mut self.shards, tap_cap, emit_override, |tok| {
+        let drafter = DFlashDrafter::load(path, &self.hp, &mut self.shards, tap_cap, emit_override, |tok| {
             let mut row = decode_embeddings_from(tensors, width, &[tok])?;
             for emb in lora_embedding {
                 emb.add_row(tok, &mut row);
             }
             Ok(row)
         })?;
+        self.finish_attach_dflash(drafter)
+    }
+
+    /// Attach a verified pinned companion DFlash2 GGUF drafter opened via [`crate::pinned::Pinned::open`].
+    pub fn attach_dflash_pinned_with(
+        &mut self,
+        pinned: &crate::pinned::Pinned,
+        emit_override: Option<usize>,
+    ) -> Result<(usize, usize)> {
+        let tap_cap = self.settings.batch.min(1024).max(MAX_VERIFY_ROWS);
+        let tensors = self.tensors;
+        let width = self.hp.width;
+        let lora_embedding = &self.lora_embedding;
+        let drafter = DFlashDrafter::load_pinned(pinned, &self.hp, &mut self.shards, tap_cap, emit_override, |tok| {
+            let mut row = decode_embeddings_from(tensors, width, &[tok])?;
+            for emb in lora_embedding {
+                emb.add_row(tok, &mut row);
+            }
+            Ok(row)
+        })?;
+        self.finish_attach_dflash(drafter)
+    }
+
+    fn finish_attach_dflash(&mut self, mut drafter: DFlashDrafter) -> Result<(usize, usize)> {
         // Non-Q8-wide target models (e.g. Q3_K/IQ3) only keep bitwise greedy parity up to 6 verify rows (5 drafts).
         if !self.all_q8_wide_projections() && drafter.emit_drafts > 5 {
             drafter.emit_drafts = 5;
@@ -1544,7 +1585,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
             *slot += 1;
         }
         if let Some(df) = self.dflash.as_mut() {
-            df.ingest(&mut self.shards, self.linked, self.part_linked, base, keep, self.settings.half_gemm)?;
+            if let Err(err) = df.ingest(&mut self.shards, self.linked, self.part_linked, base, keep, self.settings.half_gemm) {
+                self.part_dirty = true;
+                self.link_dirty = true;
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -1590,7 +1635,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
             *slot += 1;
         }
         if let Some(df) = self.dflash.as_mut() {
-            df.ingest(&mut self.shards, self.linked, self.part_linked, base, keep, self.settings.half_gemm)?;
+            if let Err(err) = df.ingest(&mut self.shards, self.linked, self.part_linked, base, keep, self.settings.half_gemm) {
+                self.part_dirty = true;
+                self.link_dirty = true;
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -1850,7 +1899,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
         if part_failed {
             self.part_dirty = true;
-            return Err("Muse-Glimmer two-GPU part link timed out".into());
+            return Err(format!("Muse-Glimmer two-GPU {}", crate::arch::served::PART_LINK_VOID_SUFFIX));
         }
         self.check_links(false, self.last_used_link)?;
         let scale = self.hp.logit_scale;
@@ -1958,7 +2007,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
         if part_failed {
             self.part_dirty = true;
-            return Err("Muse-Glimmer two-GPU part link timed out".into());
+            return Err(format!("Muse-Glimmer two-GPU {}", crate::arch::served::PART_LINK_VOID_SUFFIX));
         }
         self.check_links(false, self.last_used_link)?;
         let mut totals = vec![0.0f64; n];
@@ -4132,5 +4181,19 @@ mod tests {
             assert_eq!(fk, &full_flat_k);
             assert_eq!(fv, &full_flat_v);
         }
+    }
+
+    #[test]
+    fn snapshot_from_bytes_rejects_oversized_counts_without_allocating() {
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&1u64.to_le_bytes()); // position
+        bad.extend_from_slice(&u64::MAX.to_le_bytes()); // forged huge hist_len
+        assert!(Snapshot::from_bytes(&bad).is_err());
+
+        let mut bad_shards = Vec::new();
+        bad_shards.extend_from_slice(&0u64.to_le_bytes());
+        bad_shards.extend_from_slice(&0u64.to_le_bytes());
+        bad_shards.extend_from_slice(&(1u64 << 40).to_le_bytes()); // forged huge shard_count
+        assert!(Snapshot::from_bytes(&bad_shards).is_err());
     }
 }

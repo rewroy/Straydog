@@ -756,6 +756,9 @@ pub fn verity_pins_in(root: &std::path::Path, id: Id) -> Result<Vec<(Asset, Stri
 /// [`verity_pins_in`] with where each file lies: the shards, sidecars and vision encoder in `root`,
 /// the DSpark drafter where [`dspark_in`] finds it.
 pub fn verity_files_in(root: &std::path::Path, id: Id) -> Result<Vec<(std::path::PathBuf, Asset, String)>, String> {
+    if id.is_local() {
+        return Ok(Vec::new());
+    }
     // (each shard as the version there: an earlier one a provider has since re-published, [`installed_pins`])
     let shards = installed_pins(id, verity_pins(id)?, |name, offset| {
         std::fs::File::open(root.join(name)).ok().and_then(|file| probe_block(&file, offset))
@@ -813,7 +816,7 @@ const VISION_MANIFESTS: &[&str] = &[
 
 /// The vision encoder pinned for an on-demand bundle's model, if it has one.
 pub fn vision_source(id: Id) -> Result<Option<VisionSource>, String> {
-    if !id.is_on_demand() {
+    if !id.is_on_demand() || id.is_local() {
         return Ok(None);
     }
     let pins = on_demand(id)?;
@@ -889,7 +892,7 @@ impl DsparkSource {
 
 /// The DSpark drafter pinned for an on-demand bundle, if it has one.
 pub fn dspark_source(id: Id) -> Result<Option<DsparkSource>, String> {
-    if !id.is_on_demand() {
+    if !id.is_on_demand() || id.is_local() {
         return Ok(None);
     }
     let pins = on_demand(id)?;
@@ -969,7 +972,7 @@ impl MmprojSource {
 
 /// The vision projector pinned for an on-demand bundle's model, if it has one (whatever the bundle's quantization).
 pub fn mmproj_source(id: Id) -> Result<Option<MmprojSource>, String> {
-    if !id.is_on_demand() {
+    if !id.is_on_demand() || id.is_local() {
         return Ok(None);
     }
     let pins = on_demand(id)?;
@@ -1028,9 +1031,25 @@ pub struct DflashGgufSource {
 
 const DFLASH_GGUF_MANIFESTS: &[&str] = &[include_str!("assets_muse_glimmer_dflash.json")];
 
+impl DflashGgufSource {
+    /// The drafter as a bundle of one shard, to open ([`crate::pinned::Pinned::open`]) from the
+    /// directory it lies in.
+    pub fn pins(&self) -> OnDemand {
+        OnDemand {
+            model: self.model.clone(),
+            architecture: DSPARK_ARCHITECTURE.into(),
+            quantization: "DFlash2".into(),
+            shards: vec![self.asset.clone()],
+            verity: vec![self.verity.clone()],
+            resources: Vec::new(),
+            sidecars: Vec::new(),
+        }
+    }
+}
+
 /// The prebuilt DFlash2 GGUF drafter pinned for an on-demand bundle, if it has one.
 pub fn dflash_gguf_source(id: Id) -> Result<Option<DflashGgufSource>, String> {
-    if !id.is_on_demand() {
+    if !id.is_on_demand() || id.is_local() {
         return Ok(None);
     }
     let pins = on_demand(id)?;
@@ -1115,7 +1134,7 @@ impl MtpGgufSource {
 
 /// The prebuilt MTP GGUF drafter pinned for an on-demand bundle's model, if it has one.
 pub fn mtp_gguf_source(id: Id) -> Result<Option<MtpGgufSource>, String> {
-    if !id.is_on_demand() {
+    if !id.is_on_demand() || id.is_local() {
         return Ok(None);
     }
     let pins = on_demand(id)?;
@@ -1967,8 +1986,19 @@ mod tests {
         assert_eq!(nemo_mtp.asset.bytes, 3_530_492_736);
         assert_eq!(nemo_mtp.repository, "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF");
         assert_eq!(nemo_mtp.pins().quantization, MTP_QUANTIZATION);
+        assert_eq!(df_q4.pins().architecture, DSPARK_ARCHITECTURE);
         assert!(mtp_gguf_source(muse_q4).unwrap().is_none());
         assert!(RETIRED.contains(&INKLING));
         assert!(RETIRED.contains(&DEEPSEEK));
+
+        // Local bundles must never inherit pinned sidecars or verity files.
+        let local_muse = Id { model: MUSE_GLIMMER, provider: LOCAL, quant: "local" };
+        let local_nemo = Id { model: NEMOCHONK, provider: LOCAL, quant: "local" };
+        assert!(dflash_gguf_source(local_muse).unwrap().is_none());
+        assert!(mmproj_source(local_muse).unwrap().is_none());
+        assert!(mtp_gguf_source(local_nemo).unwrap().is_none());
+        assert!(mmproj_source(local_nemo).unwrap().is_none());
+        assert!(verity_files_in(std::path::Path::new("."), local_muse).unwrap().is_empty());
+        assert!(verity_files_in(std::path::Path::new("."), local_nemo).unwrap().is_empty());
     }
 }

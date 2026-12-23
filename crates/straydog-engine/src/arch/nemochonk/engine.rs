@@ -456,41 +456,57 @@ impl Snapshot {
         let take_u64 = |at: &mut usize| -> Result<u64> {
             Ok(u64::from_le_bytes(take(at, 8)?.try_into().unwrap()))
         };
+        let take_count = |at: &mut usize, elem_min_bytes: usize| -> Result<usize> {
+            let raw = take_u64(at)?;
+            let n = usize::try_from(raw).map_err(|_| "nemochonk snapshot truncated")?;
+            let rem = data.len().saturating_sub(*at);
+            if n.checked_mul(elem_min_bytes).is_none_or(|need| need > rem) {
+                return Err("nemochonk snapshot truncated".into());
+            }
+            Ok(n)
+        };
         let magic = take(&mut at, 8)?;
         let has_mtp = match magic {
             b"NEMO1\0\0\0" => false,
             b"NEMO2\0\0\0" => true,
             _ => return Err("invalid nemochonk snapshot header".into()),
         };
-        let position = take_u64(&mut at)? as usize;
-        let hlen = take_u64(&mut at)? as usize;
+        let position = usize::try_from(take_u64(&mut at)?).map_err(|_| "nemochonk snapshot truncated")?;
+        let hlen = take_count(&mut at, 4)?;
         let mut history = Vec::with_capacity(hlen);
         for _ in 0..hlen {
             history.push(u32::from_le_bytes(take(&mut at, 4)?.try_into().unwrap()));
         }
-        let gdp_layers = take_u64(&mut at)? as usize;
+        let gdp_layers = take_count(&mut at, 8)?;
         let mut gdp = Vec::with_capacity(gdp_layers);
         for _ in 0..gdp_layers {
-            let n_shards = take_u64(&mut at)? as usize;
+            let n_shards = take_count(&mut at, 16)?;
             let mut shards = Vec::with_capacity(n_shards);
             for _ in 0..n_shards {
-                let st_len = take_u64(&mut at)? as usize;
+                let st_len = usize::try_from(take_u64(&mut at)?).map_err(|_| "nemochonk snapshot truncated")?;
                 let st = take(&mut at, st_len)?.to_vec();
-                let cv_len = take_u64(&mut at)? as usize;
+                let cv_len = usize::try_from(take_u64(&mut at)?).map_err(|_| "nemochonk snapshot truncated")?;
                 let cv = take(&mut at, cv_len)?.to_vec();
                 shards.push((st, cv));
             }
             gdp.push(shards);
         }
-        let mqa_layers = take_u64(&mut at)? as usize;
+        let mqa_layers = take_count(&mut at, 24)?;
         let mut mqa = Vec::with_capacity(mqa_layers);
         for _ in 0..mqa_layers {
-            let kl = take_u64(&mut at)? as usize;
+            let kl = usize::try_from(take_u64(&mut at)?).map_err(|_| "nemochonk snapshot truncated")?;
             let k_raw = take(&mut at, kl)?.to_vec();
-            let vl = take_u64(&mut at)? as usize;
+            let vl = usize::try_from(take_u64(&mut at)?).map_err(|_| "nemochonk snapshot truncated")?;
             let v_raw = take(&mut at, vl)?.to_vec();
-            let ikl = take_u64(&mut at)? as usize;
+            let ikl = usize::try_from(take_u64(&mut at)?).map_err(|_| "nemochonk snapshot truncated")?;
             let ik_raw = take(&mut at, ikl)?.to_vec();
+            if position == 0 {
+                if kl != 0 || vl != 0 || ikl != 0 {
+                    return Err("nemochonk snapshot non-empty MQA KV at position 0".into());
+                }
+            } else if kl % position != 0 || vl % position != 0 || ikl % position != 0 {
+                return Err("nemochonk snapshot MQA KV length not divisible by position".into());
+            }
             let k_rb = if position > 0 { kl / position } else { 0 };
             let v_rb = if position > 0 { vl / position } else { 0 };
             let ik_rb = if position > 0 { ikl / position } else { 0 };
@@ -501,15 +517,15 @@ impl Snapshot {
             ));
         }
         let mtp = if has_mtp {
-            let mtp_pos = take_u64(&mut at)? as usize;
+            let mtp_pos = usize::try_from(take_u64(&mut at)?).map_err(|_| "nemochonk snapshot truncated")?;
             let has_pending_h = take_u64(&mut at)? != 0;
-            let pl = take_u64(&mut at)? as usize;
+            let pl = usize::try_from(take_u64(&mut at)?).map_err(|_| "nemochonk snapshot truncated")?;
             let pending_h = take(&mut at, pl)?.to_vec();
-            let kl = take_u64(&mut at)? as usize;
+            let kl = usize::try_from(take_u64(&mut at)?).map_err(|_| "nemochonk snapshot truncated")?;
             let k_bytes = take(&mut at, kl)?.to_vec();
-            let vl = take_u64(&mut at)? as usize;
+            let vl = usize::try_from(take_u64(&mut at)?).map_err(|_| "nemochonk snapshot truncated")?;
             let v_bytes = take(&mut at, vl)?.to_vec();
-            let ikl = take_u64(&mut at)? as usize;
+            let ikl = usize::try_from(take_u64(&mut at)?).map_err(|_| "nemochonk snapshot truncated")?;
             let idx_k_bytes = take(&mut at, ikl)?.to_vec();
             Some(MtpSnapshot { mtp_pos, has_pending_h, pending_h, k_bytes, v_bytes, idx_k_bytes })
         } else {
@@ -4163,5 +4179,27 @@ mod tests {
         let mut flat_ik = Vec::new();
         back.mqa[0].2.extend_into(&mut flat_ik);
         assert_eq!(flat_ik, ik_data);
+    }
+
+    #[test]
+    fn snapshot_from_bytes_rejects_forged_counts_and_indivisible_mqa() {
+        let mut bad = Vec::new();
+        bad.extend_from_slice(b"NEMO1\0\0\0");
+        bad.extend_from_slice(&1u64.to_le_bytes());
+        bad.extend_from_slice(&u64::MAX.to_le_bytes()); // forged huge hlen
+        assert!(Snapshot::from_bytes(&bad).is_err());
+
+        // Valid header + 1 MQA layer whose k length (5 bytes) is not divisible by position (3).
+        let mut indiv = Vec::new();
+        indiv.extend_from_slice(b"NEMO1\0\0\0");
+        indiv.extend_from_slice(&3u64.to_le_bytes()); // position = 3
+        indiv.extend_from_slice(&0u64.to_le_bytes()); // hlen = 0
+        indiv.extend_from_slice(&0u64.to_le_bytes()); // gdp_layers = 0
+        indiv.extend_from_slice(&1u64.to_le_bytes()); // mqa_layers = 1
+        indiv.extend_from_slice(&5u64.to_le_bytes()); // kl = 5 (5 % 3 != 0)
+        indiv.extend_from_slice(&[0u8; 5]);
+        indiv.extend_from_slice(&0u64.to_le_bytes());
+        indiv.extend_from_slice(&0u64.to_le_bytes());
+        assert!(Snapshot::from_bytes(&indiv).is_err());
     }
 }

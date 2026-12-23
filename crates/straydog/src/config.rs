@@ -656,8 +656,8 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
         .collect::<Result<Vec<_>, String>>()?;
     let model_vision = match options.model_vision {
         Some(path) => Some(path.canonicalize().map_err(|exc| format!("vision encoder {}: {exc}", path.display()))?),
-        None if muse => straydog_engine::muse_vision::find_mmproj(&model),
-        None if nemochonk => straydog_engine::nemo_vision::find_mmproj(&model),
+        None if muse && id.is_local() => straydog_engine::muse_vision::find_mmproj(&model),
+        None if nemochonk && id.is_local() => straydog_engine::nemo_vision::find_mmproj(&model),
         None if on_demand => None,
         None => bundle::qwen_vision_in(&model, id.model),
     };

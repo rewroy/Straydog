@@ -755,11 +755,7 @@ int sd_release(void* handle, void* pointer) {
         auto found = value.allocations.find(pointer);
         if (found == value.allocations.end()) throw std::runtime_error("unknown Straydog allocation");
         if (pointer == value.layer_prefill_storage) throw std::runtime_error("cannot release an active layer prefill bank");
-        written(value, pointer);
-        if (value.kv_prefetching && (pointer == value.kv_stage || pointer == value.kv_stage_owner)) {
-            check(hipStreamSynchronize(value.kv_stream));
-            value.kv_prefetching = false;
-        }
+        if (pointer == value.expansions) throw std::runtime_error("cannot release active Straydog expansions");
         for (const auto& entry : value.resident) {
             const auto& plan=*entry.second;
             if (plan.table==pointer || plan.workspace==pointer ||
@@ -770,6 +766,11 @@ int sd_release(void* handle, void* pointer) {
             const auto& dependencies=entry.second.dependencies;
             if (std::find(dependencies.begin(),dependencies.end(),pointer)!=dependencies.end())
                 throw std::runtime_error("cannot release a Straydog decoder dependency");
+        }
+        written(value, pointer);
+        if (value.kv_prefetching && (pointer == value.kv_stage || pointer == value.kv_stage_owner)) {
+            check(hipStreamSynchronize(value.kv_stream));
+            value.kv_prefetching = false;
         }
         for (auto graph=value.graphs.begin();graph!=value.graphs.end();) {
             const auto& dependencies=graph->second.dependencies;
@@ -799,7 +800,9 @@ int sd_release(void* handle, void* pointer) {
         value.f16_soa.erase(static_cast<const uint8_t*>(pointer));
         value.f16_promoted.erase(static_cast<const uint8_t*>(pointer));
         value.q8_no_repack.erase(static_cast<const uint8_t*>(pointer));
-        if (value.q4k_prepacked_input == static_cast<const float*>(pointer)) {
+        const uintptr_t base_addr = reinterpret_cast<uintptr_t>(pointer);
+        const uintptr_t prepacked_addr = reinterpret_cast<uintptr_t>(value.q4k_prepacked_input);
+        if (value.q4k_prepacked_input && prepacked_addr >= base_addr && prepacked_addr - base_addr < found->second) {
             value.q4k_prepacked_input = nullptr;
             value.q4k_prepacked_cols = 0;
         }

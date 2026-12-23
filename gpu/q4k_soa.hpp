@@ -1252,6 +1252,8 @@ inline bool f16_maybe_repack_soa(Device& d, const uint8_t* ptr, size_t rows, siz
     }
     d.f16_soa.emplace(ptr, Device::Q4kSoaMeta{rows, cols});
     soa_invalidate_graphs(d);
+    d.q4k_prepacked_input = nullptr;
+    d.q4k_prepacked_cols = 0;
     return true;
 }
 

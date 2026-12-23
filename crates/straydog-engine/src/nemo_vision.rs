@@ -19,6 +19,7 @@
 //! reusing the engine's idle prefill workspace buffers so even max-resolution 1540x1540 images fit
 //! comfortably within tight multi-GPU VRAM budgets.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::File;
@@ -27,6 +28,8 @@ use std::time::Instant;
 
 use memmap2::Mmap;
 use straydog_gguf::{ModelHeader, TensorInfo};
+
+use crate::pinned::Pinned;
 
 use crate::formats;
 use crate::gpu::Backend;
@@ -272,10 +275,42 @@ struct BlockSlices {
     down_w: TensorSlice,
 }
 
-/// NemoChonk Pixtral-style vision encoder backed by a memory-mapped `mmproj-*.gguf` file.
+enum VisionBacking {
+    Mmap(Mmap),
+    Pinned(Pinned),
+}
+
+impl VisionBacking {
+    fn len(&self) -> usize {
+        match self {
+            VisionBacking::Mmap(m) => m.len(),
+            VisionBacking::Pinned(p) => p.shard0_len(),
+        }
+    }
+
+    fn read_range(&self, offset: usize, bytes: usize) -> Result<Cow<'_, [u8]>, String> {
+        match self {
+            VisionBacking::Mmap(m) => {
+                let end = offset.checked_add(bytes).ok_or("vision tensor offset overflow")?;
+                let slice = m.get(offset..end).ok_or("vision tensor out of file bounds")?;
+                Ok(Cow::Borrowed(slice))
+            }
+            VisionBacking::Pinned(p) => Ok(Cow::Owned(p.read_verified_range(offset, bytes)?)),
+        }
+    }
+
+    fn check_unchanged(&self) -> Result<(), String> {
+        match self {
+            VisionBacking::Mmap(_) => Ok(()),
+            VisionBacking::Pinned(p) => p.check_unchanged(),
+        }
+    }
+}
+
+/// NemoChonk Pixtral-style vision encoder backed by a `mmproj-*.gguf` file (either verified [`Pinned`] or local `Mmap`).
 /// Uses 0 permanent VRAM by streaming weights layer-by-layer onto GPU 0 during image encoding.
 pub struct Encoder {
-    mmap: Mmap,
+    backing: VisionBacking,
     patch_embd: TensorSlice,
     pre_ln_w: Vec<f32>,
     blocks: Vec<BlockSlices>,
@@ -359,14 +394,12 @@ pub fn find_mmproj(root: &Path) -> Option<PathBuf> {
     None
 }
 
-fn decode_f32_tensor(mmap: &Mmap, info: &TensorInfo, name: &str) -> Result<Vec<f32>, String> {
-    let start = info.offset as usize;
-    let end = start
-        .checked_add(info.bytes as usize)
-        .ok_or_else(|| format!("{name}: offset overflow"))?;
-    let raw = mmap.get(start..end).ok_or_else(|| format!("{name}: out of file bounds"))?;
+fn decode_f32_tensor(backing: &VisionBacking, info: &TensorInfo, name: &str) -> Result<Vec<f32>, String> {
+    let raw = backing
+        .read_range(info.offset as usize, info.bytes as usize)
+        .map_err(|e| format!("{name}: {e}"))?;
     let mut out = Vec::new();
-    formats::decode_into(info.quant_type, raw, &mut out).map_err(|e| format!("{name}: {e}"))?;
+    formats::decode_into(info.quant_type, &raw, &mut out).map_err(|e| format!("{name}: {e}"))?;
     Ok(out)
 }
 
@@ -375,6 +408,18 @@ impl Encoder {
         let mut file = File::open(path).map_err(|e| format!("open NemoChonk mmproj {}: {e}", path.display()))?;
         let header: ModelHeader =
             straydog_gguf::inspect(&mut file).map_err(|e| format!("inspect NemoChonk mmproj: {e}"))?;
+        // SAFETY: read-only memory map held alive for the lifetime of Encoder.
+        let mmap = unsafe { Mmap::map(&file).map_err(|e| format!("mmap NemoChonk mmproj: {e}"))? };
+        Self::open_from(&header, VisionBacking::Mmap(mmap))
+    }
+
+    /// Open a verified pinned NemoChonk vision projector opened via [`Pinned::open`].
+    pub fn open_pinned(pinned: Pinned) -> Result<Self, String> {
+        let header = pinned.header.clone();
+        Self::open_from(&header, VisionBacking::Pinned(pinned))
+    }
+
+    fn open_from(header: &ModelHeader, backing: VisionBacking) -> Result<Self, String> {
         let text = |k: &str| header.metadata.get(k).and_then(|v| v.text());
         let num = |k: &str| header.metadata.get(k).and_then(|v| v.integer());
         let proj_type = text("clip.projector_type")
@@ -399,8 +444,7 @@ impl Encoder {
                 return Err(format!("NemoChonk mmproj {k} != {expected} (got {:?})", num(k)));
             }
         }
-        // SAFETY: read-only memory map held alive for the lifetime of Encoder.
-        let mmap = unsafe { Mmap::map(&file).map_err(|e| format!("mmap NemoChonk mmproj: {e}"))? };
+        let file_len = backing.len();
         let tmap: HashMap<&str, &TensorInfo> = header.tensors.iter().map(|t| (t.name.as_str(), t)).collect();
         let get = |name: &str| -> Result<&TensorInfo, String> {
             tmap.get(name)
@@ -418,7 +462,7 @@ impl Encoder {
             let end = (t.offset as usize)
                 .checked_add(t.bytes as usize)
                 .ok_or_else(|| format!("{name}: offset overflow"))?;
-            if end > mmap.len() {
+            if end > file_len {
                 return Err(format!("NemoChonk mmproj '{name}' exceeds file size"));
             }
             Ok(TensorSlice {
@@ -440,7 +484,7 @@ impl Encoder {
             let end = (t.offset as usize)
                 .checked_add(t.bytes as usize)
                 .ok_or_else(|| format!("{name}: offset overflow"))?;
-            if end > mmap.len() {
+            if end > file_len {
                 return Err(format!("NemoChonk mmproj '{name}' exceeds file size"));
             }
             Ok(TensorSlice {
@@ -460,6 +504,12 @@ impl Encoder {
                 pe.dimensions
             ));
         }
+        let pe_end = (pe.offset as usize)
+            .checked_add(pe.bytes as usize)
+            .ok_or("v.patch_embd.weight: offset overflow")?;
+        if pe_end > file_len {
+            return Err("NemoChonk mmproj v.patch_embd.weight exceeds file size".into());
+        }
         let patch_embd = TensorSlice {
             offset: pe.offset as usize,
             bytes: pe.bytes as usize,
@@ -468,9 +518,9 @@ impl Encoder {
             cols: PATCH_VALUES,
         };
 
-        let pre_ln_w = decode_f32_tensor(&mmap, get("v.pre_ln.weight")?, "v.pre_ln.weight")?;
-        let mm_input_norm_w = decode_f32_tensor(&mmap, get("mm.input_norm.weight")?, "mm.input_norm.weight")?;
-        let img_break = decode_f32_tensor(&mmap, get("v.token_embd.img_break")?, "v.token_embd.img_break")?;
+        let pre_ln_w = decode_f32_tensor(&backing, get("v.pre_ln.weight")?, "v.pre_ln.weight")?;
+        let mm_input_norm_w = decode_f32_tensor(&backing, get("mm.input_norm.weight")?, "mm.input_norm.weight")?;
+        let img_break = decode_f32_tensor(&backing, get("v.token_embd.img_break")?, "v.token_embd.img_break")?;
         if pre_ln_w.len() != WIDTH || mm_input_norm_w.len() != WIDTH || img_break.len() != ROW {
             return Err("NemoChonk mmproj norm/img_break length mismatch".into());
         }
@@ -496,7 +546,7 @@ impl Encoder {
         let mm2 = slice_2d("mm.2.weight", ROW, ROW)?;
 
         Ok(Encoder {
-            mmap,
+            backing,
             patch_embd,
             pre_ln_w,
             blocks,
@@ -509,8 +559,8 @@ impl Encoder {
     }
 
     #[inline]
-    fn slice_bytes(&self, ts: TensorSlice) -> &[u8] {
-        &self.mmap[ts.offset..ts.offset + ts.bytes]
+    fn slice_bytes(&self, ts: TensorSlice) -> Result<Cow<'_, [u8]>, String> {
+        self.backing.read_range(ts.offset, ts.bytes)
     }
 
     /// Encode a batch of prepared images sequentially on `gpu`, reusing idle `lent` workspace buffers.
@@ -520,6 +570,10 @@ impl Encoder {
         lent: VisionScratch,
         images: &[&Prepared],
     ) -> Result<Vec<Vec<f32>>, String> {
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.backing.check_unchanged()?;
         let started = Instant::now();
         let mut results = Vec::with_capacity(images.len());
         let mut total_tokens = 0usize;
@@ -609,7 +663,7 @@ impl Encoder {
             owned.push(b_gather);
 
             // 1. Patch embedding (chunked): pixels[off..off+c, 588] @ patch_embd^T -> b_x[off..off+c, 2048]
-            gpu.write_buffer(&b_w, 0, self.slice_bytes(self.patch_embd))?;
+            gpu.write_buffer(&b_w, 0, &*self.slice_bytes(self.patch_embd)?)?;
             for off in (0..n_tok).step_by(qkv_chunk) {
                 let c = (n_tok - off).min(qkv_chunk);
                 let pix_slice = &img.pixels[off * PATCH_VALUES..(off + c) * PATCH_VALUES];
@@ -641,10 +695,10 @@ impl Encoder {
             // 3. 30 Pixtral ViT blocks (stream weights once per layer, chunked activations)
             for blk in &self.blocks {
                 // Upload ln1 + Q/K/V weights once per layer (b_w = Q, b_w2 = K, b_w3 = V)
-                gpu.write_buffer(&b_vec, 0, self.slice_bytes(blk.ln1_w))?;
-                gpu.write_buffer(&b_w, 0, self.slice_bytes(blk.q_w))?;
-                gpu.write_buffer(&b_w2, 0, self.slice_bytes(blk.k_w))?;
-                gpu.write_buffer(&b_w3, 0, self.slice_bytes(blk.v_w))?;
+                gpu.write_buffer(&b_vec, 0, &*self.slice_bytes(blk.ln1_w)?)?;
+                gpu.write_buffer(&b_w, 0, &*self.slice_bytes(blk.q_w)?)?;
+                gpu.write_buffer(&b_w2, 0, &*self.slice_bytes(blk.k_w)?)?;
+                gpu.write_buffer(&b_w3, 0, &*self.slice_bytes(blk.v_w)?)?;
 
                 for off in (0..n_tok).step_by(qkv_chunk) {
                     let c = (n_tok - off).min(qkv_chunk);
@@ -691,7 +745,7 @@ impl Encoder {
                 }
 
                 // Chunked full bidirectional attention + attn_out projection + residual add
-                gpu.write_buffer(&b_w, 0, self.slice_bytes(blk.out_w))?;
+                gpu.write_buffer(&b_w, 0, &*self.slice_bytes(blk.out_w)?)?;
                 for off in (0..n_tok).step_by(qkv_chunk) {
                     let c = (n_tok - off).min(qkv_chunk);
                     gpu.nemo_vision_attn_slice(
@@ -730,10 +784,10 @@ impl Encoder {
                 }
 
                 // SwiGLU FFN: ln2 -> gate & up -> silu(gate) * up -> down -> residual
-                gpu.write_buffer(&b_vec, 0, self.slice_bytes(blk.ln2_w))?;
-                gpu.write_buffer(&b_w, 0, self.slice_bytes(blk.gate_w))?;
-                gpu.write_buffer(&b_w2, 0, self.slice_bytes(blk.up_w))?;
-                gpu.write_buffer(&b_w3, 0, self.slice_bytes(blk.down_w))?;
+                gpu.write_buffer(&b_vec, 0, &*self.slice_bytes(blk.ln2_w)?)?;
+                gpu.write_buffer(&b_w, 0, &*self.slice_bytes(blk.gate_w)?)?;
+                gpu.write_buffer(&b_w2, 0, &*self.slice_bytes(blk.up_w)?)?;
+                gpu.write_buffer(&b_w3, 0, &*self.slice_bytes(blk.down_w)?)?;
                 for off in (0..n_tok).step_by(ffn_chunk) {
                     let c = (n_tok - off).min(ffn_chunk);
                     gpu.rms_norm(
@@ -809,9 +863,9 @@ impl Encoder {
             }
 
             // 5. PatchMerger (2x2 channel-outer im2col -> mm.patch_merger -> mm.1 -> GELU -> mm.2) in chunks.
-            gpu.write_buffer(&b_w, 0, self.slice_bytes(self.mm_patch_merger))?;
-            gpu.write_buffer(&b_w2, 0, self.slice_bytes(self.mm1))?;
-            gpu.write_buffer(&b_w3, 0, self.slice_bytes(self.mm2))?;
+            gpu.write_buffer(&b_w, 0, &*self.slice_bytes(self.mm_patch_merger)?)?;
+            gpu.write_buffer(&b_w2, 0, &*self.slice_bytes(self.mm1)?)?;
+            gpu.write_buffer(&b_w3, 0, &*self.slice_bytes(self.mm2)?)?;
 
             let mut merged_out = vec![0.0f32; n_merged * ROW];
             let mut gather_host = Vec::with_capacity(proj_chunk * 4);
