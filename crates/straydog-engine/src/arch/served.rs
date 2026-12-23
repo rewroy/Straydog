@@ -19,6 +19,9 @@ use crate::sampling::{self, Generated, Sampling};
 
 pub use super::warm::{Warm, Warmed};
 
+/// Suffix of any recoverable two-GPU PartLink timeout error (matches both DeepSeek and NemoChonk void passes).
+pub const PART_LINK_VOID_SUFFIX: &str = "part link's wait gave up: the pass is void";
+
 /// How a drafter chooses its tokens for a request that samples plainly ([`Sampling::plain`]): it draws each from the
 /// softmax of its own logits times `inverse_temperature` (the request's), the draw seeded by `seed`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1334,7 +1337,7 @@ impl<E: Engines> Session<E> {
         let first = self.generate_once(tokens, max_new, sampling, seed, cancelled, &mut *progress,
                                        &mut |token| { sent.push(token); emit(token) }, constraint.as_deref_mut());
         match first {
-            Err(message) if message.ends_with(crate::arch::deepseek41::engine::VOID_PASS) && !cancelled() => {
+            Err(message) if message.ends_with(PART_LINK_VOID_SUFFIX) && !cancelled() => {
                 eprintln!("Straydog: a pass was void ({message}); the reply goes on from its {} tokens sent", sent.len());
                 // (the engines' state is the void pass's: the held sequence is left, the checkpoints kept)
                 self.reset();

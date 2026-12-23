@@ -1245,3 +1245,102 @@ fn nemo_gdp_backup_matches_step_by_step_bitwise() {
         );
     }
 }
+
+/// Encode F32 matrix `[rows, cols]` (`cols % 32 == 0`) as raw GGML Q8_0 (34 B/block).
+fn encode_q8_0(src: &[f32], rows: usize, cols: usize) -> Vec<u8> {
+    assert_eq!(src.len(), rows * cols);
+    assert_eq!(cols % 32, 0);
+    let blocks = cols / 32;
+    let mut out = Vec::with_capacity(rows * blocks * 34);
+    for r in 0..rows {
+        for b in 0..blocks {
+            let slice = &src[r * cols + b * 32..r * cols + (b + 1) * 32];
+            let amax = slice.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+            let d = amax / 127.0f32;
+            let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+            let d_bits = crate::formats::f32_to_f16(d);
+            out.extend_from_slice(&d_bits.to_le_bytes());
+            for &x in slice {
+                let q = (x * inv).round().clamp(-127.0, 127.0) as i8;
+                out.push(q as u8);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn q8_soa_linear_relu2_matches_unfused() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.wide_q8_decode().unwrap();
+    let scratch = gpu.buffer(16 << 20).unwrap();
+    let clamp = 16.0f32;
+    // Exercise both kwave8 (rows=512 -> 32 tiles <= 256) and mtile (rows=4608 -> 288 tiles > 256)
+    // across single-token (steps=1) and multi-row verify (steps=3), with zero-mean inputs spanning
+    // negative (ReLU-zeroed), mid-range (soft tanh != hard clamp), and large pre-activations.
+    for &(rows, cols) in &[(512usize, 512usize), (4608usize, 512usize)] {
+        let w_f32: Vec<f32> = det_vec(71 + rows as u64, rows * cols, 2.0)
+            .into_iter()
+            .map(|v| v + 1.0)
+            .collect();
+        let w_q8 = encode_q8_0(&w_f32, rows, cols);
+        let w_buf = gpu.upload_bytes(&w_q8).unwrap();
+        let repacked = gpu.repack_q8_soa(&w_buf, rows as u64, cols as u64).unwrap();
+
+        for &steps in &[1usize, 3usize] {
+            let x: Vec<f32> = det_vec(93 + steps as u64, steps * cols, 3.0)
+                .into_iter()
+                .map(|v| v + 1.5)
+                .collect();
+            let d_x = upload_f32(&mut gpu, &x);
+            let d_ref = gpu.buffer((steps * rows * 4) as u64).unwrap();
+            let d_fus = gpu.buffer((steps * rows * 4) as u64).unwrap();
+
+            gpu.linear(
+                &w_buf,
+                8,
+                rows as u64,
+                cols as u64,
+                0,
+                d_x.base(),
+                cols as u64,
+                steps as u64,
+                d_ref.base(),
+                rows as u64,
+                &scratch,
+            )
+            .unwrap();
+            gpu.nemo_clamped_relu2(d_ref.base(), (steps * rows) as u64, clamp, d_ref.base())
+                .unwrap();
+
+            let handled = gpu
+                .linear_relu2(
+                    &w_buf,
+                    8,
+                    rows as u64,
+                    cols as u64,
+                    d_x.base(),
+                    cols as u64,
+                    steps as u64,
+                    d_fus.base(),
+                    rows as u64,
+                    clamp,
+                )
+                .unwrap();
+            if repacked {
+                assert!(handled, "expected repacked Q8_0 SoA matrix to run fused linear_relu2");
+                let got_ref = read_f32(&mut gpu, &d_ref, steps * rows);
+                let got_fus = read_f32(&mut gpu, &d_fus, steps * rows);
+                assert!(
+                    got_ref.iter().any(|&v| v > 100.0 && v < 250.0),
+                    "expected large pre-activations in soft-tanh regime for ({rows}x{cols}, steps={steps})"
+                );
+                let diff = max_abs_diff(&got_fus, &got_ref);
+                assert!(
+                    diff < 1e-4,
+                    "fused linear_relu2 diverged from linear + nemo_clamped_relu2 for ({rows}x{cols}, steps={steps}): max_abs_diff={diff}"
+                );
+            }
+        }
+    }
+}

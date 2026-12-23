@@ -383,6 +383,7 @@ fn sample_draft(logits: &[f32], draw: Option<(f32, &mut Rng)>) -> (u32, Option<f
 }
 
 impl MtpDrafter {
+    #[allow(clippy::too_many_arguments)]
     pub fn load(
         path: &Path,
         hp: &Hparams,
@@ -391,6 +392,7 @@ impl MtpDrafter {
         cap: usize,
         host_kv: bool,
         host_experts: bool,
+        draft_max_override: Option<usize>,
     ) -> Result<Self> {
         let mut file = File::open(path).map_err(|e| format!("open NemoChonk MTP {}: {e}", path.display()))?;
         let header = straydog_gguf::inspect(&mut file).map_err(|e| format!("inspect NemoChonk MTP: {e}"))?;
@@ -582,8 +584,11 @@ impl MtpDrafter {
         // All MTP weights have been uploaded to device/pinned buffers; `_mmap` drops here cleanly.
         drop(mmap);
 
+        let max_drafts = draft_max_override
+            .map(|n| n.clamp(1, DECODE_ROWS - 1))
+            .unwrap_or_else(configured_max_drafts);
         Ok(MtpDrafter {
-            max_drafts: configured_max_drafts(),
+            max_drafts,
             host_experts,
             shards: mtp_shards,
             mtp_pos: 0,
@@ -614,6 +619,10 @@ impl MtpDrafter {
             let _ = ms.mqa.v_cache.zero(&mut shard.gpu);
             let _ = ms.mqa.idx_k_cache.zero(&mut shard.gpu);
         }
+    }
+
+    pub fn drafted_anchor_matches(&self, pos: usize, tok: u32) -> bool {
+        self.drafted_anchor == Some((pos, tok))
     }
 
     pub fn has_pending_ingest(&self) -> bool {
@@ -1373,10 +1382,9 @@ impl MtpDrafter {
                 self.step_layer_graphed(shards, linked, part_linked, hp, context, base, count, half)?;
             }
         } else {
-            // Prompt lookup (or non-MTP verify) ran: flush any deferred ingest first, then ingest anchor + accepted drafts.
+            // Caller (`rewind_verify`) must flush any deferred ingest before a non-MTP verify pass.
             if !self.pending_ingest_tokens.is_empty() {
-                // Pending ingest corresponds to prior step before `base - 1`; should already be flushed by prior draft.
-                self.pending_ingest_tokens.clear();
+                return Err("NemoChonk MTP deferred ingest was not flushed before non-MTP verify".into());
             }
             let mtp_start = base - 1;
             for (shard, ms) in shards.iter_mut().zip(&self.shards) {
@@ -1563,7 +1571,7 @@ impl MtpDrafter {
                     }
                 }
                 if part_failed {
-                    return Err("NemoChonk MTP two-GPU part link timed out".into());
+                    return Err(super::engine::NEMO_VOID_PASS.into());
                 }
                 let m = if best2_val.is_finite() { best1_val - best2_val } else { f32::INFINITY };
                 (best1_id, None, m)
@@ -1579,8 +1587,16 @@ impl MtpDrafter {
                     let slice = &mut self.scratch_logits[shard.vocab_first..shard.vocab_first + shard.vocab_rows];
                     shard.gpu.read_finish(slice)?;
                 }
-                if check_part && shards[0].gpu.part_failed()? {
-                    return Err("NemoChonk MTP two-GPU part link timed out".into());
+                if check_part {
+                    let mut failed = false;
+                    for shard in shards.iter_mut() {
+                        if shard.gpu.part_failed()? {
+                            failed = true;
+                        }
+                    }
+                    if failed {
+                        return Err(super::engine::NEMO_VOID_PASS.into());
+                    }
                 }
                 let draw_pair = inv_temp.zip(rng.as_mut());
                 let (t, p) = sample_draft(&self.scratch_logits, draw_pair);

@@ -1213,14 +1213,16 @@ The `nemochonk` architecture, served from its GGUF as an on-demand bundle:
   MQA decode. When a companion MTP drafter GGUF sits beside the model, it loads VRAM-resident with
   captured draft graphs, deferred fused ingest, an in-VRAM Q4_0 SoA shadow draft `lm_head` (used only
   for proposals; verified losslessly by the unmodified Q8_0 trunk), and confidence-gated adaptive
-  1–3 drafting (`STRAYDOG_NEMO_MTP_DRAFTS` default `3`, `STRAYDOG_NEMO_MTP_ADAPTIVE=0` for fixed
-  width, `--draft-max 0` to disable; prompt-lookup verifies up to 4 rows per pass).
+  1–3 drafting (`--draft-max N` or `STRAYDOG_NEMO_MTP_DRAFTS` default `3`,
+  `STRAYDOG_NEMO_MTP_ADAPTIVE=0` for fixed width, `--draft-max 0` to disable; prompt-lookup
+  verifies up to 4 rows per pass).
 - Measured on 2x R9700 (`UD-Q4_K_XL`, 2026-12-23, context 262,144, auto batch 3,072): without MTP
-  (57.6/61.0 GiB), 16K prefill 6,150 tok/s (2K / 64K / 128K: 6,226 / 5,931 / 5,657 tok/s) and raw
-  decode 143.7–147.0 tok/s (7-prompt average 144.3 tok/s); with VRAM-resident adaptive MTP
-  (60.6/61.0 GiB including Q4_0 shadow draft head, 6/6 exact greedy parity verified), decode
-  184.8–234.3 tok/s across code/JSON/prose/multi-turn prompts (7-prompt average 199.6 tok/s) and 16K
-  prefill 5,860 tok/s.
+  (57.6/61.0 GiB), 16K prefill 6,027 tok/s (2K / 64K / 128K: 6,226 / 5,931 / 5,657 tok/s) and raw
+  decode 143.9–145.9 tok/s (6-prompt greedy average 145.2 tok/s; `top_p=0.95` sampling 138.6 tok/s);
+  with VRAM-resident adaptive MTP (60.6/61.0 GiB including Q4_0 shadow draft head, 7/7 exact greedy
+  parity verified), decode 192.4–237.2 tok/s across code/JSON/prose/multi-turn prompts (6-prompt
+  greedy average 206.1 tok/s; 7-prompt average with `top_p=0.95` sampling 202.0 tok/s; prompt-repeat
+  lookup 272.4 tok/s) and 16K prefill 5,709 tok/s.
 
 ## 8. Qwen3.8-Flash-Next
 
@@ -2064,7 +2066,7 @@ named as llama-server names it where it has the same setting.
 | `--model-name NAME`, `--provider NAME`, `--quant NAME` | the bundle's three labels, where the directory alone does not say | detected from the pinned files |
 | `-md, --model-draft DIR` | Qwen3.8's MTP or DFlash2 drafter (directory or GGUF) | none |
 | `--mmproj FILE` | Qwen3.8's vision encoder and projector (§8.1) | a `mmproj-*.gguf` in the model's directory or the one above it |
-| `--draft-max N` | most drafts per pass (0 turns speculation off; up to 15 with Muse-Glimmer DFlash2, 7 with Qwen DFlash2, 3 with Qwen MTP) | 11 with Muse-Glimmer DFlash2, 7 with Qwen DFlash2, 3 with Qwen MTP (NemoChonk MTP defaults to adaptive 1–3 via `STRAYDOG_NEMO_MTP_DRAFTS` / `STRAYDOG_NEMO_MTP_ADAPTIVE`) |
+| `--draft-max N` | most drafts per pass (0 turns speculation off; up to 15 with Muse-Glimmer DFlash2, 7 with Qwen DFlash2, 3 with Qwen MTP, 1–5 with NemoChonk MTP) | 11 with Muse-Glimmer DFlash2, 7 with Qwen DFlash2, 3 with Qwen MTP, adaptive 1–3 with NemoChonk MTP (`--draft-max` caps it; `STRAYDOG_NEMO_MTP_DRAFTS` / `STRAYDOG_NEMO_MTP_ADAPTIVE` also apply) |
 | `-c, --ctx-size N` | context in tokens, at most the model's own: Qwen3.8 and Qwen4 262144, DeepSeek-V4.1, Inkling-2-Mini, Muse-Glimmer and NemoChonk 1048576 (Inkling: at most what its GPUs' VRAM holds, §13) | 262144 |
 | `-b, --batch-size N` | prefill batch, 1-4096; DeepSeek-V4.1: up to 32768 | from the GPU budgets in all: 256 under 8 GiB, 1024, 4096 from 48 GiB; Qwen4-35B-A3B alone on one RDNA4 GPU 2048; DeepSeek-V4.1 (§7.2), Muse-Glimmer (§14) and NemoChonk (§7a) choose their own from GPU memory; Inkling-2-Mini: 8192 or 2048 (§13) |
 | `--expert-floor W` | partially resident speed-first switch: skip CPU-routed experts with router weight below `W` (`0..=1`) | `0` (every route computed) |

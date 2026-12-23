@@ -777,9 +777,10 @@ pub fn place(
         (list, 1, "layer-split", all_resident, any_host_kv, None)
     };
 
+    let draft_override = (settings.draft_max > 0).then_some(settings.draft_max);
     let mtp_info = if let (Some(path), Some((mtp_host_kv, host_exp))) = (&mtp_path, want_mtp) {
         if engines.len() == 1 {
-            match engines[0].attach_mtp(path, mtp_host_kv, host_exp) {
+            match engines[0].attach_mtp(path, mtp_host_kv, host_exp, draft_override) {
                 Ok((max_drafts, host_experts)) => {
                     eprintln!(
                         "Straydog NemoChonk: MTP drafter attached from {} (max {} draft tokens, K/V in {}, experts in {})",

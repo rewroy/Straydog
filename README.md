@@ -154,9 +154,9 @@ For **NemoChonk-Nano-95B-A7B-Preview**, reasoning (`[THINK]`) and tool calls com
 reasoning and tool calls, `reasoning_effort` takes `low`, `high` (the default) or `max`, and
 `--ctx-size` goes up to 1,048,576 (K/V in host memory where VRAM cannot hold it). When a companion
 MTP drafter GGUF sits beside the model, it is loaded automatically into VRAM for speculative
-decoding (confidence-gated adaptive 1–3 drafts per pass by default via `STRAYDOG_NEMO_MTP_DRAFTS`
-and `STRAYDOG_NEMO_MTP_ADAPTIVE`, `--draft-max 0` to disable, with up to 4-row prompt-lookup
-verification).
+decoding (confidence-gated adaptive 1–3 drafts per pass by default via `--draft-max` /
+`STRAYDOG_NEMO_MTP_DRAFTS` and `STRAYDOG_NEMO_MTP_ADAPTIVE`, `--draft-max 0` to disable, with up to
+4-row prompt-lookup verification).
 
 Retired models — **DeepSeek-V4.1-Flash-1017** (Unsloth `UD-IQ1_M` and `UD-IQ2_XXS`, ISTA-DASLab
 `IQ2_XXS` and `IQ2_XS`) and **Inkling-2-Mini** (Unsloth `UD-Q4_K_XL` 17.6 GB and `UD-Q8_K_XL`
@@ -355,8 +355,9 @@ Full KL-divergence and accuracy measurements for each row are recorded in
 | Muse-Glimmer prompt GEMM & attention (RDNA4 / CUDA `sm_80+`) | FP16 / W4A8 INT8 matrix-core products (Q4_K/Q8_0/F16), F32 softmax & sums | `--gemm fp32` (disables half/WMMA GEMM) |
 | Muse-Glimmer decode/verify projections (`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/`Q8_0`) | Per-32 INT8 inputs with F32 scale, exact INT32 dots (plus RDNA4 fused WMMA on 2..=12 rows) | `--gemm fp32` (disables half/WMMA path) |
 | Muse-Glimmer K/V cache | Full-attention layers in Q8_0 (144 B/head, per-32 INT8 + FP16 scale, always on); SWA ring layers in FP16 | none |
-| NemoChonk prompt dense GEMM, attention, GDP chunk scan & grouped MXFP4 MoE (RDNA4 / CUDA `sm_80+`) | FP16 matrix-core / WMMA products with F32 deterministic accumulation | `--gemm fp32` (disables half/WMMA path) |
-| NemoChonk decode/verify projections & MXFP4 experts | Per-32 INT8 (`Q8_1`) inputs with exact INT32 / DP4A dots, F32 sums | `--gemm fp32` (disables half-WMMA path; Q8 decode GEMV has no switch) |
+| NemoChonk prompt dense GEMM (RDNA4 / CUDA `sm_80+`) | FP16 operands, F32 accumulation (`--gemm fp16`) | `--gemm fp32` |
+| NemoChonk prompt GDP chunk scan, MQA attention & grouped MXFP4 MoE (RDNA4 HIP) | FP16 WMMA with F32 deterministic accumulation | none |
+| NemoChonk decode/verify projections & MXFP4 experts | Per-32 INT8 (`Q8_1`) inputs with exact INT32 / DP4A dots, F32 sums | none (Q8 decode GEMV has no switch) |
 | NemoChonk K/V & Lightning Indexer cache | FP16 MQA K/V, BF16 Lightning Indexer keys | none |
 | Partially resident CPU expert pruning (`--expert-floor W`) | Off (`0`, every route computed) | Opt-in (`--expert-floor` / `STRAYDOG_EXPERT_FLOOR` drops CPU-routed experts below router weight `W`; `0` or unset restores exact routing) |
 | DeepSeek-V4.1-Flash-1214 expert pruning (`--expert-keep N`) | Off (`all` / `384`, exact routing) | Opt-in (`--expert-keep 320` keeps 320 experts a layer resident and lowers the other 64's router bias by 0.5, `STRAYDOG_EXPERT_KEEP_PENALTY=hard` excludes them; `--expert-keep all` or unset restores exact routing) |

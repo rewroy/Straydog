@@ -134,8 +134,12 @@ __device__ __forceinline__ void q8_soa_store_vec(
     if (!residual.hidden) {
         float value = residual.gate ? total * (1.0f / (1.0f + expf(-residual.gate[v]))) : total;
         if (relu_clamp > 0.0f) {
-            const float c = fminf(fmaxf(value, 0.0f), relu_clamp);
-            value = c * c;
+            if (value <= 0.0f) {
+                value = 0.0f;
+            } else {
+                const float c = relu_clamp * tanhf(value / relu_clamp);
+                value = c * c;
+            }
         }
         const size_t stride = output_stride ? size_t(output_stride) : size_t(it.rows);
         const size_t idx = size_t(it.output_offset) + row + size_t(v) * stride;

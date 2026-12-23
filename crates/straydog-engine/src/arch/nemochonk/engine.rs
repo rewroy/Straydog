@@ -43,6 +43,10 @@ pub const DECODE_ROWS: usize = 6;
 /// Default GEMM scratch per device (64 MiB — holds large FP16 expansions and GDP prefill scratch).
 pub const DEFAULT_SCRATCH_BYTES: u64 = 64 << 20;
 
+/// Error string recognized by `served::Session` as a recoverable inter-GPU part-link timeout
+/// (triggers checkpoint reset and resume instead of aborting the request as fatal).
+pub(super) const NEMO_VOID_PASS: &str = "a NemoChonk part link's wait gave up: the pass is void";
+
 /// Settings for creating one NemoChonk [`Engine`].
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -1493,7 +1497,13 @@ impl<'a, T: Tensors> Engine<'a, T> {
     }
 
     /// Attach a companion NemoChonk MTP GGUF drafter onto these GPU(s). Returns `(max_drafts, host_experts)`.
-    pub fn attach_mtp(&mut self, path: &Path, mtp_host_kv: bool, host_experts: bool) -> Result<(usize, bool)> {
+    pub fn attach_mtp(
+        &mut self,
+        path: &Path,
+        mtp_host_kv: bool,
+        host_experts: bool,
+        draft_max_override: Option<usize>,
+    ) -> Result<(usize, bool)> {
         if self.shards[0].output.is_none() {
             return Err("NemoChonk MTP requires the trunk engine to hold the output head".into());
         }
@@ -1537,6 +1547,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             self.settings.batch,
             mtp_host_kv,
             host_experts,
+            draft_max_override,
         )?;
         let max_drafts = drafter.max_drafts;
         let verify_cap = (max_drafts + 1).max(4).min(DECODE_ROWS);
@@ -1588,9 +1599,15 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
     fn check_part_failed(&mut self) -> Result<()> {
         if self.shards.len() >= 2 && self.last_used_part {
-            if self.shards[0].gpu.part_failed()? {
+            let mut failed = false;
+            for shard in &mut self.shards {
+                if shard.gpu.part_failed()? {
+                    failed = true;
+                }
+            }
+            if failed {
                 self.part_dirty = true;
-                return Err("NemoChonk two-GPU part link timed out".into());
+                return Err(NEMO_VOID_PASS.into());
             }
         }
         Ok(())
@@ -1819,7 +1836,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
         if part_failed {
             self.part_dirty = true;
-            return Err("NemoChonk two-GPU part link timed out".into());
+            return Err(NEMO_VOID_PASS.into());
         }
         for row in &mut rows {
             row.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -1896,7 +1913,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
         if part_failed {
             self.part_dirty = true;
-            return Err("NemoChonk two-GPU part link timed out".into());
+            return Err(NEMO_VOID_PASS.into());
         }
         let mut totals = vec![0.0f64; n];
         for r in 0..n {
@@ -1979,6 +1996,31 @@ impl<'a, T: Tensors> Engine<'a, T> {
         if self.mtp.is_some() {
             self.ensure_part_clean()?;
             let kept_tokens = self.last_verify_tokens[..keep].to_vec();
+            let need_flush = {
+                let m = self.mtp.as_ref().unwrap();
+                let anchor_ok = base
+                    .checked_sub(1)
+                    .is_some_and(|p| m.drafted_anchor_matches(p, kept_tokens[0]));
+                !anchor_ok && m.has_pending_ingest()
+            };
+            if need_flush {
+                let pend_toks = self.mtp.as_ref().unwrap().pending_ingest_tokens_clone();
+                let pend_embds = self.decode_embeddings(&pend_toks)?;
+                let mtp = self.mtp.as_mut().unwrap();
+                let fres = mtp.flush_pending_ingest(
+                    &mut self.shards,
+                    self.linked,
+                    self.part_linked,
+                    &self.hp,
+                    self.settings.context,
+                    &pend_embds,
+                    self.settings.half_gemm,
+                );
+                if fres.is_err() && self.part_linked && self.shards.len() >= 2 {
+                    self.part_dirty = true;
+                }
+                fres?;
+            }
             let kept_embds = self.decode_embeddings(&kept_tokens)?;
             let mtp = self.mtp.as_mut().unwrap();
             let res = mtp.ingest_verified(
@@ -2058,7 +2100,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
         if part_failed {
             self.part_dirty = true;
-            return Err("NemoChonk two-GPU part link timed out".into());
+            return Err(NEMO_VOID_PASS.into());
         }
         out.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         out.truncate(top_k);
@@ -2126,7 +2168,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
         if part_failed {
             self.part_dirty = true;
-            return Err("NemoChonk two-GPU part link timed out".into());
+            return Err(NEMO_VOID_PASS.into());
         }
         out.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         out.truncate(top_k);
