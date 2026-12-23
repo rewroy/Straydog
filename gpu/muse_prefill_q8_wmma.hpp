@@ -752,7 +752,7 @@ inline bool muse_prefill_q8_wmma_try(
     (void)d; (void)items; (void)count; (void)steps; (void)input_stride; (void)output_stride; (void)scratch; (void)scratch_bytes;
     return false;
 #else
-    if (steps <= 16 || !count || count > 4 || !scratch || !d.mma_f16) return false;
+    if (!d.half_gemm || steps <= 16 || !count || count > 4 || !scratch || !d.mma_f16) return false;
     const float* shared_in = items[0].input;
     const uint64_t cols = items[0].cols;
     const uint64_t in_stride = input_stride ? input_stride : cols;
@@ -850,7 +850,7 @@ inline bool muse_prefill_swiglu_q8_wmma_try(
     (void)steps; (void)output; (void)output_stride; (void)scratch; (void)scratch_bytes;
     return false;
 #else
-    if (steps <= 16 || !rows || !cols || (cols % 256) != 0 || !scratch || !d.mma_f16 ||
+    if (!d.half_gemm || steps <= 16 || !rows || !cols || (cols % 256) != 0 || !scratch || !d.mma_f16 ||
         !muse_prefill_q8_supported_kind(kind) ||
         (reinterpret_cast<uintptr_t>(gate) % 16) != 0 ||
         (reinterpret_cast<uintptr_t>(up) % 16) != 0 ||

@@ -47,7 +47,7 @@ __global__ void __launch_bounds__(256) dflash2_tap_mean_fp16_kernel(
     const size_t row = blockIdx.y;
     const float* h = hidden + row * 4 * width;
     const float avg = 0.25f * ((h[c] + h[width + c]) + (h[2 * width + c] + h[3 * width + c]));
-    dst[row * dst_stride + c] = __float2half_rn(avg);
+    dst[row * dst_stride + c] = float_to_half_rn_sat(avg);
 }
 
 __global__ void __launch_bounds__(256) dflash2_tap_copy_f32_kernel(const float* src, size_t src_stride, float* dst, size_t dst_stride) { SD_KERNEL_ACQUIRE;
@@ -59,7 +59,7 @@ __global__ void __launch_bounds__(256) dflash2_tap_copy_f32_kernel(const float* 
 __global__ void __launch_bounds__(256) dflash2_tap_copy_fp16_kernel(const float* src, size_t src_stride, __half* dst, size_t dst_stride) { SD_KERNEL_ACQUIRE;
     const size_t c = size_t(blockIdx.x) * 256 + threadIdx.x;
     const size_t row = blockIdx.y;
-    dst[row * dst_stride + c] = __float2half_rn(src[row * src_stride + c]);
+    dst[row * dst_stride + c] = float_to_half_rn_sat(src[row * src_stride + c]);
 }
 
 // A drafter fed the next layer's attention input (DFlash2Shape::next_input): `layer`'s mixed rows (`stride` floats apart), taken at the start
@@ -440,8 +440,8 @@ __global__ void __launch_bounds__(32) dflash2_expand_q8_soa_kernel(
             const float f1 = float(int8_t((w >> 8) & 255u)) * scale;
             const float f2 = float(int8_t((w >> 16) & 255u)) * scale;
             const float f3 = float(int8_t((w >> 24) & 255u)) * scale;
-            out[i * 2 + 0] = __floats2half2_rn(f0, f1);
-            out[i * 2 + 1] = __floats2half2_rn(f2, f3);
+            out[i * 2 + 0] = floats_to_half2_rn_sat(f0, f1);
+            out[i * 2 + 1] = floats_to_half2_rn_sat(f2, f3);
         }
     } else {
         float4* out = reinterpret_cast<float4*>(static_cast<float*>(dst) + dst_off);
@@ -856,8 +856,8 @@ __global__ void __launch_bounds__(128) dflash2_kv_ring_write_kernel(
     dflash2_rope_sincos(pos, j, cs, sn, rope);
     const float k_rot = t < 64u ? fmaf(normed[j], cs, -normed[j + 64u] * sn)
                                 : fmaf(normed[j + 64u], cs, normed[j] * sn);
-    k_ring[slot * kv_dim + head * dflash2_head_dim + t] = __float2half_rn(k_rot);
-    v_ring[slot * kv_dim + head * dflash2_head_dim + t] = __float2half_rn(kv_v[t]);
+    k_ring[slot * kv_dim + head * dflash2_head_dim + t] = float_to_half_rn_sat(k_rot);
+    v_ring[slot * kv_dim + head * dflash2_head_dim + t] = float_to_half_rn_sat(kv_v[t]);
 }
 
 __device__ __forceinline__ void dflash2_attn_accum(

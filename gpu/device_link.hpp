@@ -15,6 +15,7 @@
 // Included in the GPU TU after peer.hpp (peer_load, peer_store, peer_clock).
 
 __global__ void link_copy_kernel(const float* part, size_t count, float* peer_inbox, const uint32_t* state, size_t capacity) {
+    SD_KERNEL_ACQUIRE;
     const size_t slot = size_t((state[0] + 1) & 1) * capacity;
     for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += size_t(gridDim.x) * blockDim.x)
         peer_inbox[slot + i] = part[i];
@@ -39,6 +40,7 @@ __global__ void link_signal_kernel(uint32_t* state, uint32_t* peer_flag, uint64_
 }
 __global__ void link_add_grid_kernel(const float* part, size_t count, const uint32_t* state, const float* inbox, size_t capacity,
                                      int accumulate, float* out) {
+    SD_KERNEL_ACQUIRE;
     const size_t slot = size_t(state[0] & 1) * capacity;
     for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += size_t(gridDim.x) * blockDim.x) {
         const float theirs = link_load(inbox + slot + i);
@@ -55,6 +57,7 @@ constexpr size_t link_single_floats = 8192;
 #if defined(__HIPCC__)
 __global__ void link_sum_kernel(const float* part, size_t count, uint32_t* state, uint32_t* peer_flag, float* peer_inbox,
                                 const float* inbox, size_t capacity, uint64_t timeout, int accumulate, float* out) {
+    SD_KERNEL_ACQUIRE;
     __shared__ uint32_t sent;
     const uint32_t next = state[0] + 1;
     const size_t slot = size_t(next & 1) * capacity;
@@ -89,6 +92,7 @@ constexpr size_t link_grid_blocks = 32;
 constexpr size_t link_grid_floats = 128 * 1024;
 __global__ void link_sum_grid_kernel(const float* part, size_t count, uint32_t* state, uint32_t* peer_flag, float* peer_inbox,
                                      const float* inbox, size_t capacity, uint64_t timeout, int accumulate, float* out) {
+    SD_KERNEL_ACQUIRE;
     __shared__ uint32_t sent;
     // (read before any block counts in: the last one moves the count on)
     if (!threadIdx.x) sent = state[0] + 1;

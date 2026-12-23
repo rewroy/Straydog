@@ -772,9 +772,14 @@ int sd_release(void* handle, void* pointer) {
             check(hipStreamSynchronize(value.kv_stream));
             value.kv_prefetching = false;
         }
+        bool synced_for_graph = false;
         for (auto graph=value.graphs.begin();graph!=value.graphs.end();) {
             const auto& dependencies=graph->second.dependencies;
             if (std::find(dependencies.begin(),dependencies.end(),pointer)!=dependencies.end()) {
+                if (!synced_for_graph) {
+                    check(hipStreamSynchronize(value.stream));
+                    synced_for_graph = true;
+                }
                 check(hipGraphExecDestroy(graph->second.executable));
                 check(hipGraphDestroy(graph->second.graph));
                 graph=value.graphs.erase(graph);

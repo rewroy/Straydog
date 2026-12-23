@@ -140,8 +140,8 @@ int sd_buffer_copy_peer(void* to, void* target, void* from, const void* source, 
         });
         on_device(a.ordinal, [&]() { check(hipStreamWaitEvent(a.stream, b.handoff, 0)); });
 #if !defined(__HIPCC__)
-        on_device(a.ordinal, [&]() { flush_launches(a); });
-        on_device(b.ordinal, [&]() { flush_launches(b); });
+        on_device(a.ordinal, [&]() { flush_if_not_capturing(a); });
+        on_device(b.ordinal, [&]() { flush_if_not_capturing(b); });
 #endif
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -1279,7 +1279,7 @@ int sd_op_sum_devices(void* const* handles, float* const* outs, const float* con
                 });
             // Either link sum may wait for the other device's flag.
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
             return 0;
         }
@@ -1292,7 +1292,7 @@ int sd_op_sum_devices(void* const* handles, float* const* outs, const float* con
             });
         // A consumer's stream waits for each peer's parts_ready event below.
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         for (size_t i = 0; i < devices; ++i)
             on_device(list[i]->ordinal, [&]() {
@@ -1305,7 +1305,7 @@ int sd_op_sum_devices(void* const* handles, float* const* outs, const float* con
                 check(hipEventRecord(list[i]->parts_read, list[i]->stream));
             });
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -1398,7 +1398,7 @@ int sd_op_sum_devices_half(void* const* handles, float* const* outs, const float
             });
         }
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         for (size_t i = 0; i < devices; ++i) {
             on_device(list[i]->ordinal, [&]() {
@@ -1419,7 +1419,7 @@ int sd_op_sum_devices_half(void* const* handles, float* const* outs, const float
             });
         }
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -1452,7 +1452,7 @@ int sd_op_sum_devices_start(void* const* handles, const float* const* parts, flo
                 check(hipEventRecord(d->sum_queued, d->stream));
             });
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         for (size_t i = 0; i < 2; ++i)
             on_device(list[i]->ordinal, [&]() {
@@ -1496,7 +1496,7 @@ int sd_op_sum_devices_finish(void* const* handles, float* const* outs, const flo
                 check(hipGetLastError());
             });
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -1515,7 +1515,7 @@ int sd_devices_settle(void* const* handles, uint64_t devices) {
                     if (other != d && other->parts_read) check(hipStreamWaitEvent(d->stream, other->parts_read, 0));
             });
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -1613,7 +1613,7 @@ int sd_op_gather_columns(void* const* handles, void* const* outs, const void* co
                 check(hipEventRecord(d->parts_ready, d->stream));
             });
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         for (size_t i = 0; i < devices; ++i)
             on_device(list[i]->ordinal, [&]() {
@@ -1634,7 +1634,7 @@ int sd_op_gather_columns(void* const* handles, void* const* outs, const void* co
                 check(hipEventRecord(list[i]->parts_read, list[i]->stream));
             });
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -1728,7 +1728,7 @@ int sd_op_gather_owned(void* const* handles, float* const* outs, const float* co
                 check(hipEventRecord(d->parts_ready, d->stream));
             });
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         for (size_t i = 0; i < devices; ++i)
             on_device(list[i]->ordinal, [&]() {
@@ -1749,7 +1749,7 @@ int sd_op_gather_owned(void* const* handles, float* const* outs, const float* co
                 check(hipEventRecord(list[i]->parts_read, list[i]->stream));
             });
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { flush_launches(*d); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }

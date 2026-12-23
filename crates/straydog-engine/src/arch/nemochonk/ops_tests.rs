@@ -790,6 +790,7 @@ fn nemo_mqa_dense_and_sparse_match_cpu() {
 #[test]
 fn nemo_experts_2role_and_grouped_mxfp4_match_cpu() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let hidden = 768usize;
     let ffn = 512usize;
     let n_experts = 6usize;

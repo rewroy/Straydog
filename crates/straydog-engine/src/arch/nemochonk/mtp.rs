@@ -116,6 +116,7 @@ pub fn estimate_mtp_vram_bytes_from_header(
     parts: usize,
     host_kv: bool,
     host_experts: bool,
+    draft_override: Option<usize>,
 ) -> Result<u64> {
     let layer = mtp_layer_index(header).ok_or("not a NemoChonk MTP GGUF (missing nextn layer)")?;
     let prefix = format!("blk.{layer}.");
@@ -150,13 +151,41 @@ pub fn estimate_mtp_vram_bytes_from_header(
         .count() as u64;
     let h_share = (target.ssm_groups / parts.max(1)) as u64;
     let ch_share = (target.gdp_channels() / parts.max(1)) as u64;
+    let drafts = draft_override
+        .unwrap_or_else(configured_max_drafts)
+        .clamp(1, DECODE_ROWS - 1) as u64;
     let gdp_backup = gdp_layers
-        * configured_max_drafts().max(3) as u64
+        * drafts
         * (h_share * target.ssm_state_size as u64 * target.ssm_value_dim as u64 * 4 + 3 * ch_share * 4);
 
     let cap = batch.min(MTP_MAX_CHUNK).max(DECODE_ROWS) as u64;
     let work = cap * (target.width as u64 * 8 + 2) * 4 + (16 << 20);
     Ok(weights + kv_bytes + gdp_backup + work)
+}
+
+/// Estimate pinned host RAM bytes required by NemoChonk MTP when its K/V and/or experts live in host memory.
+pub fn estimate_mtp_host_bytes_from_header(
+    header: &ModelHeader,
+    target: &Hparams,
+    context: usize,
+    host_kv: bool,
+    host_experts: bool,
+) -> Result<u64> {
+    let layer = mtp_layer_index(header).ok_or("not a NemoChonk MTP GGUF (missing nextn layer)")?;
+    let prefix = format!("blk.{layer}.");
+    let mut host = 0u64;
+    if host_experts {
+        for t in &header.tensors {
+            let Some(rest) = t.name.strip_prefix(&prefix) else { continue };
+            if rest == "ffn_up_exps.weight" || rest == "ffn_down_exps.weight" {
+                host = host.saturating_add(t.bytes);
+            }
+        }
+    }
+    if host_kv {
+        host = host.saturating_add(context as u64 * (2 * target.head_dim) as u64 * 2);
+    }
+    Ok(host)
 }
 
 /// Estimate per-GPU VRAM bytes required by an unpinned local NemoChonk MTP GGUF on disk.
@@ -168,10 +197,24 @@ pub fn estimate_mtp_vram_bytes(
     parts: usize,
     host_kv: bool,
     host_experts: bool,
+    draft_override: Option<usize>,
 ) -> Result<u64> {
     let mut f = File::open(path).map_err(|e| format!("open NemoChonk MTP GGUF {}: {e}", path.display()))?;
     let header = straydog_gguf::inspect(&mut f).map_err(|e| format!("inspect NemoChonk MTP GGUF: {e}"))?;
-    estimate_mtp_vram_bytes_from_header(&header, target, context, batch, parts, host_kv, host_experts)
+    estimate_mtp_vram_bytes_from_header(&header, target, context, batch, parts, host_kv, host_experts, draft_override)
+}
+
+/// Estimate pinned host RAM bytes required by an unpinned local NemoChonk MTP GGUF on disk.
+pub fn estimate_mtp_host_bytes(
+    path: &Path,
+    target: &Hparams,
+    context: usize,
+    host_kv: bool,
+    host_experts: bool,
+) -> Result<u64> {
+    let mut f = File::open(path).map_err(|e| format!("open NemoChonk MTP GGUF {}: {e}", path.display()))?;
+    let header = straydog_gguf::inspect(&mut f).map_err(|e| format!("inspect NemoChonk MTP GGUF: {e}"))?;
+    estimate_mtp_host_bytes_from_header(&header, target, context, host_kv, host_experts)
 }
 
 /// Optional serialized MTP sequence state stored inside a NemoChonk [`Snapshot`].

@@ -144,7 +144,7 @@ __device__ inline void link_tail_blocks(const LinkTail& tail, uint32_t expected_
 
 // Every thread of every block, after its stores of the part and their link_send.
 __device__ inline void link_tail(const LinkTail& tail) {
-    link_tail_blocks(tail, gridDim.x * gridDim.y);
+    link_tail_blocks(tail, gridDim.x * gridDim.y * gridDim.z);
 }
 
 // ---- Parts sent as they form (a part link: device_link.hpp, sd_link_parts) ----
@@ -180,7 +180,7 @@ __device__ inline uint32_t part_wait(const PartRead& link) {
 }
 
 __device__ inline void part_read_done(const PartRead& link, uint32_t n) {
-    if (atomicAdd(link.state + 5, 1u) != gridDim.x * gridDim.y - 1) return;
+    if (atomicAdd(link.state + 5, 1u) != gridDim.x * gridDim.y * gridDim.z - 1) return;
     link.state[5] = 0;
     peer_store(link.peer_reads, n);
 }

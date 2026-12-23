@@ -119,8 +119,8 @@ fn speculation(timings: &Value) -> (u64, u64, Value) {
     let (drafted, accepted) = if timings["draft_tokens"].is_u64() {
         let (drafted, accepted) = (count("draft_tokens"), count("accepted_drafts"));
         let (engine, kept) = (count("engine_draft_tokens").min(drafted), count("accepted_engine_drafts").min(accepted));
-        let engine_kind = if timings["engine_drafter"].as_str() == Some("DFlash2") { "dflash2" } else { "dspark" };
-        add(engine_kind, engine, kept);
+        let engine_kind = timings["engine_drafter"].as_str().unwrap_or("DSpark").to_ascii_lowercase();
+        add(&engine_kind, engine, kept);
         add("lookup", drafted - engine, accepted - kept);
         (drafted, accepted)
     } else {
@@ -403,15 +403,18 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
             && bundle::architecture_of(settings.bundle).ok().as_deref()
                 == Some(straydog_engine::arch::nemochonk::ARCHITECTURE)
         {
-            let found = bundle::mtp_gguf_in(&settings.model, settings.bundle)?
-                .map(|(_, path)| path)
-                .or_else(|| {
-                    settings
-                        .bundle
-                        .is_local()
-                        .then(|| straydog_engine::arch::nemochonk::mtp::find_mtp_gguf_in(&settings.model, None))
-                        .flatten()
-                });
+            let found = match settings.model_draft.as_deref() {
+                Some(explicit) => straydog_engine::arch::nemochonk::mtp::find_mtp_gguf_in(explicit, None),
+                None => bundle::mtp_gguf_in(&settings.model, settings.bundle)?
+                    .map(|(_, path)| path)
+                    .or_else(|| {
+                        settings
+                            .bundle
+                            .is_local()
+                            .then(|| straydog_engine::arch::nemochonk::mtp::find_mtp_gguf_in(&settings.model, None))
+                            .flatten()
+                    }),
+            };
             if let Some(path) = found {
                 if let Some(parent) = path.parent() {
                     if !directories.iter().any(|dir| dir == parent) {
@@ -2885,6 +2888,9 @@ mod tests {
         // no drafts, and DSpark alone
         activity.record(&json!({"usage": {}, "timings": {"draft_tokens": 0, "accepted_drafts": 0, "engine_draft_tokens": 0}}));
         activity.record(&json!({"usage": {}, "timings": {"draft_tokens": 10, "accepted_drafts": 9, "engine_draft_tokens": 10, "accepted_engine_drafts": 9}}));
+        // NemoChonk MTP and Muse-Glimmer DFlash2 report engine_drafter
+        activity.record(&json!({"usage": {}, "timings": {"draft_tokens": 20, "accepted_drafts": 14, "engine_draft_tokens": 18, "accepted_engine_drafts": 13, "engine_drafter": "MTP"}}));
+        activity.record(&json!({"usage": {}, "timings": {"draft_tokens": 12, "accepted_drafts": 8, "engine_draft_tokens": 12, "accepted_engine_drafts": 8, "engine_drafter": "DFlash2"}}));
         let seen: Vec<(Value, Value, Value)> = activity.recent.iter()
             .map(|entry| (entry["drafted_tokens"].clone(), entry["accepted_tokens"].clone(), entry["drafters"].clone())).collect();
         assert_eq!(seen[0], (json!(40), json!(31), json!([{"kind": "dspark", "drafted": 25, "accepted": 18},
@@ -2892,6 +2898,9 @@ mod tests {
         assert_eq!(seen[1], (json!(30), json!(21), json!([{"kind": "mtp", "drafted": 30, "accepted": 21}])));
         assert_eq!(seen[2], (json!(0), json!(0), json!([])));
         assert_eq!(seen[3], (json!(10), json!(9), json!([{"kind": "dspark", "drafted": 10, "accepted": 9}])));
+        assert_eq!(seen[4], (json!(20), json!(14), json!([{"kind": "mtp", "drafted": 18, "accepted": 13},
+                                                          {"kind": "lookup", "drafted": 2, "accepted": 1}])));
+        assert_eq!(seen[5], (json!(12), json!(8), json!([{"kind": "dflash2", "drafted": 12, "accepted": 8}])));
     }
 
     /// A frame split across writes survives a read dropped between its halves (as when a

@@ -54,6 +54,7 @@ pub struct Engines {
     hp: Hparams,
     batch: usize,
     kv_q8: bool,
+    half_gemm: bool,
     checkpoints: CheckpointSlots<Snapshot>,
     captured_pos: Option<usize>,
 }
@@ -269,7 +270,7 @@ impl served::Engines for Engines {
 
     fn encode_muse(&mut self, images: &[&muse_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
         let encoder = self.vision.as_ref().ok_or("Muse-Glimmer vision encoder (mmproj) is not loaded")?;
-        encoder.encode_all_on(self.engine.gpu0_mut(), images)
+        encoder.encode_all_on(self.engine.gpu0_mut(), images, self.half_gemm)
     }
 
     fn set_images(&mut self, spans: Vec<(usize, Arc<Vec<f32>>)>) {
@@ -364,22 +365,23 @@ fn pick_batch(settings: &Settings, min_budget: u64, context: usize) -> usize {
     }
 }
 
-fn scratch_bytes_for(hp: &Hparams, parts: usize, batch: usize, min_vram: u64) -> u64 {
+fn scratch_bytes_for(hp: &Hparams, parts: usize, batch: usize, min_vram: u64, half_gemm: bool) -> u64 {
     let ffn_share = (hp.ffn / parts.max(1)) as u64;
     let max_cols = ffn_share
         .max(hp.width as u64)
         .max(((hp.heads / parts.max(1)) * hp.head_dim) as u64);
-    let in_fp16 = batch as u64 * max_cols * 2;
+    let elem_bytes = if half_gemm { 2u64 } else { 4u64 };
+    let in_bytes = batch as u64 * max_cols * elem_bytes;
     if min_vram < (24 << 30) {
-        // Ensure staged FP16 input + GEMM weight tiles always fit even with an explicit `--batch-size`.
-        let min_need = in_fp16.saturating_add(16 << 20);
+        // Ensure staged input + GEMM weight tiles always fit even with an explicit `--batch-size`.
+        let min_need = in_bytes.saturating_add(16 << 20);
         let aligned = (min_need + (16 << 20) - 1) & !((16u64 << 20) - 1);
         return aligned.max(DEFAULT_SCRATCH_BYTES);
     }
-    // Keep the largest FFN matrix (`width x ffn_share` FP16) + staged FP16 input (`batch x ffn_share`)
+    // Keep the largest FFN matrix (`width x ffn_share`) + staged input (`batch x ffn_share`)
     // fitting in ONE single aligned BLAS GEMM tile without splitting.
-    let mat_fp16 = hp.width as u64 * ffn_share * 2;
-    let need = mat_fp16.saturating_add(in_fp16).saturating_add(16 << 20);
+    let mat_bytes = hp.width as u64 * ffn_share * elem_bytes;
+    let need = mat_bytes.saturating_add(in_bytes).saturating_add(16 << 20);
     let aligned = (need + (16 << 20) - 1) & !((16u64 << 20) - 1);
     aligned.max(176 << 20)
 }
@@ -457,7 +459,7 @@ pub fn place(
     let mut usable_min = usable_for(batch);
 
     // 1. Check full-VRAM residency first.
-    let scratch_bytes = scratch_bytes_for(&hp, parts, batch, min_vram);
+    let scratch_bytes = scratch_bytes_for(&hp, parts, batch, min_vram, settings.half_gemm);
     let kv_q8 = kv_int8_enabled();
     let mut eng_settings = EngineSettings {
         context: settings.context,
@@ -471,22 +473,20 @@ pub fn place(
     };
     let (need_full, _) = estimate_vram_bytes(&hp, &files, &eng_settings, parts);
     if need_full > usable_min {
-        // 1b. If an explicit large `--batch-size` pushed a resident model over VRAM, step down the
+        // 1b. If a large prefill batch pushed a resident model over VRAM, step down the
         //     prefill batch before spilling KV/FFN weights to host memory.
-        if eng_settings.batch > 2048 {
-            for smaller in [8192usize, 4096, 2048] {
-                if eng_settings.batch <= smaller {
-                    continue;
-                }
-                eng_settings.batch = smaller;
-                eng_settings.scratch_bytes = scratch_bytes_for(&hp, parts, smaller, min_vram);
-                usable_min = usable_for(smaller);
-                if estimate_vram_bytes(&hp, &files, &eng_settings, parts).0 <= usable_min {
-                    break;
-                }
+        for smaller in [8192usize, 4096, 2048, 1024, 512, 256] {
+            if eng_settings.batch <= smaller {
+                continue;
             }
-            batch = eng_settings.batch;
+            eng_settings.batch = smaller;
+            eng_settings.scratch_bytes = scratch_bytes_for(&hp, parts, smaller, min_vram, settings.half_gemm);
+            usable_min = usable_for(smaller);
+            if estimate_vram_bytes(&hp, &files, &eng_settings, parts).0 <= usable_min {
+                break;
+            }
         }
+        batch = eng_settings.batch;
     }
     let (need_full, _) = estimate_vram_bytes(&hp, &files, &eng_settings, parts);
     if need_full > usable_min {
@@ -509,7 +509,7 @@ pub fn place(
                 break;
             }
             eng_settings.batch = smaller;
-            eng_settings.scratch_bytes = scratch_bytes_for(&hp, parts, smaller, min_vram);
+            eng_settings.scratch_bytes = scratch_bytes_for(&hp, parts, smaller, min_vram, settings.half_gemm);
             usable_min = usable_for(smaller);
         }
         batch = eng_settings.batch;
@@ -713,6 +713,7 @@ pub fn place(
             hp: hp.clone(),
             batch,
             kv_q8,
+            half_gemm: settings.half_gemm,
             checkpoints: CheckpointSlots::new(slots, ckpt_budget),
             captured_pos: None,
         },
@@ -781,14 +782,17 @@ mod tests {
     fn scratch_bytes_scales_with_explicit_batch_on_small_vram() {
         let hp = sample_hp();
         // Default 1024 on 16 GiB keeps DEFAULT_SCRATCH_BYTES (64 MiB).
-        assert_eq!(scratch_bytes_for(&hp, 1, 1024, 16 << 30), DEFAULT_SCRATCH_BYTES);
+        assert_eq!(scratch_bytes_for(&hp, 1, 1024, 16 << 30, true), DEFAULT_SCRATCH_BYTES);
         // Explicit 2048 or 4096 on 16 GiB must hold staged FP16 input (`batch * ffn * 2`) + GEMM tiles.
-        let s2048 = scratch_bytes_for(&hp, 1, 2048, 16 << 30);
+        let s2048 = scratch_bytes_for(&hp, 1, 2048, 16 << 30, true);
         assert!(s2048 >= 2048u64 * hp.ffn as u64 * 2 + (16 << 20), "s2048={s2048}");
-        let s4096 = scratch_bytes_for(&hp, 1, 4096, 16 << 30);
+        let s4096 = scratch_bytes_for(&hp, 1, 4096, 16 << 30, true);
         assert!(s4096 >= 4096u64 * hp.ffn as u64 * 2 + (16 << 20), "s4096={s4096}");
+        // FP32 GEMM scales input bytes to 4 B/elem.
+        let s2048_f32 = scratch_bytes_for(&hp, 1, 2048, 16 << 30, false);
+        assert!(s2048_f32 >= 2048u64 * hp.ffn as u64 * 4 + (16 << 20), "s2048_f32={s2048_f32}");
         // 32 GiB keeps full single-tile GEMM budget unchanged.
-        let s32 = scratch_bytes_for(&hp, 2, 4096, 32 << 30);
+        let s32 = scratch_bytes_for(&hp, 2, 4096, 32 << 30, true);
         assert!(s32 >= 176 << 20);
     }
 

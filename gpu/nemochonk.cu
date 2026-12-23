@@ -148,22 +148,10 @@ __device__ __forceinline__ float nemo_mxfp4_q8_block_dot(const uint8_t* b, const
     return (d * xd) * float(sum);
 }
 
-// Per-device async pinned ring buffer for grouped MoE metadata (eliminates synchronous hipMemcpy stalls).
-struct NemoMetaRing {
-    static constexpr size_t SLOTS = 32;
-    static constexpr size_t SLOT_BYTES = 16384; // up to 1024 experts * 16 B
-    uint8_t* host = nullptr;
-    hipEvent_t events[SLOTS] = {};
-    bool armed[SLOTS] = {};
-    size_t cursor = 0;
-};
-std::mutex nemo_ring_mutex;
-std::unordered_map<int, NemoMetaRing> nemo_rings;
-
 void nemo_upload_grouped_meta(Device& d, void* dst, const uint64_t* bases, const uint32_t* firsts,
                               const uint32_t* counts, size_t num_experts) {
     const size_t meta_bytes = num_experts * (sizeof(uint64_t) + 2 * sizeof(uint32_t));
-    if (meta_bytes > NemoMetaRing::SLOT_BYTES) {
+    if (meta_bytes > Device::NemoMetaRing::SLOT_BYTES) {
         std::vector<uint8_t> host_meta(meta_bytes);
         auto* hb = reinterpret_cast<uint64_t*>(host_meta.data());
         auto* hf = reinterpret_cast<uint32_t*>(hb + num_experts);
@@ -174,10 +162,9 @@ void nemo_upload_grouped_meta(Device& d, void* dst, const uint64_t* bases, const
         check(hipMemcpy(dst, host_meta.data(), meta_bytes, hipMemcpyHostToDevice));
         return;
     }
-    std::lock_guard<std::mutex> lock(nemo_ring_mutex);
-    auto& ring = nemo_rings[d.ordinal];
+    auto& ring = d.nemo_meta_ring;
     if (!ring.host) {
-        if (hipHostMalloc(reinterpret_cast<void**>(&ring.host), NemoMetaRing::SLOTS * NemoMetaRing::SLOT_BYTES, 0) != hipSuccess) {
+        if (hipHostMalloc(reinterpret_cast<void**>(&ring.host), Device::NemoMetaRing::SLOTS * Device::NemoMetaRing::SLOT_BYTES, 0) != hipSuccess) {
             ring.host = nullptr;
             std::vector<uint8_t> host_meta(meta_bytes);
             auto* hb = reinterpret_cast<uint64_t*>(host_meta.data());
@@ -189,16 +176,16 @@ void nemo_upload_grouped_meta(Device& d, void* dst, const uint64_t* bases, const
             check(hipMemcpy(dst, host_meta.data(), meta_bytes, hipMemcpyHostToDevice));
             return;
         }
-        for (size_t i = 0; i < NemoMetaRing::SLOTS; ++i) {
+        for (size_t i = 0; i < Device::NemoMetaRing::SLOTS; ++i) {
             check(hipEventCreateWithFlags(&ring.events[i], hipEventDisableTiming));
         }
     }
     const size_t slot = ring.cursor;
-    ring.cursor = (ring.cursor + 1) % NemoMetaRing::SLOTS;
+    ring.cursor = (ring.cursor + 1) % Device::NemoMetaRing::SLOTS;
     if (ring.armed[slot]) {
         check(hipEventSynchronize(ring.events[slot]));
     }
-    uint8_t* ptr = ring.host + slot * NemoMetaRing::SLOT_BYTES;
+    uint8_t* ptr = ring.host + slot * Device::NemoMetaRing::SLOT_BYTES;
     auto* hb = reinterpret_cast<uint64_t*>(ptr);
     auto* hf = reinterpret_cast<uint32_t*>(hb + num_experts);
     auto* hc = hf + num_experts;
@@ -1318,7 +1305,7 @@ __global__ void __launch_bounds__(32) nemo_q8_soa_to_q4_soa_kernel(
     std::memcpy(&out_nib, packed, 16);
     *reinterpret_cast<uint4*>(dst + 64 + size_t(lane) * 16) = out_nib;
 
-    const uint32_t d4_this = uint32_t(__half_as_ushort(__float2half(d4)));
+    const uint32_t d4_this = uint32_t(__half_as_ushort(float_to_half_sat(d4)));
     const uint32_t d4_other = __shfl_xor(d4_this, 16, 32);
     if (half == 0u) {
         reinterpret_cast<uint32_t*>(dst)[r] = d4_this | (d4_other << 16);
@@ -2545,7 +2532,7 @@ __global__ void __launch_bounds__(128) nemo_mqa_prefill_wmma_rdna4_kernel(
             const unsigned c4 = i & 63u;
             const float4 x = (h < heads) ? src[i] : float4{0.0f, 0.0f, 0.0f, 0.0f};
             *reinterpret_cast<half4*>(sq + h * Q_STRIDE + c4 * 4) =
-                half4{_Float16(x.x), _Float16(x.y), _Float16(x.z), _Float16(x.w)};
+                half4{float_to_f16_sat(x.x), float_to_f16_sat(x.y), float_to_f16_sat(x.z), float_to_f16_sat(x.w)};
         }
     }
     __syncthreads();
@@ -3611,7 +3598,7 @@ __global__ void __launch_bounds__(512) nemo_moe_grouped_up_wmma_rdna4_kernel(
                 const unsigned c4 = i & 15u;
                 const float4 x = *reinterpret_cast<const float4*>(input + size_t(s_tok[m]) * input_stride + k_base + c4 * 4);
                 *reinterpret_cast<half4*>(&sx[m][c4 * 4]) =
-                    half4{_Float16(x.x), _Float16(x.y), _Float16(x.z), _Float16(x.w)};
+                    half4{float_to_f16_sat(x.x), float_to_f16_sat(x.y), float_to_f16_sat(x.z), float_to_f16_sat(x.w)};
             }
             __syncthreads();
 
@@ -3652,7 +3639,7 @@ __global__ void __launch_bounds__(512) nemo_moe_grouped_up_wmma_rdna4_kernel(
                     if (m < tile) {
                         const float v = nemo_clamped_relu2_val(vals[i], clamp);
                         const size_t dst_idx = size_t(first + offset + m) * ffn + ffn_first + local_row;
-                        if (OUT_FP16) static_cast<_Float16*>(product)[dst_idx] = _Float16(v);
+                        if (OUT_FP16) static_cast<_Float16*>(product)[dst_idx] = float_to_f16_sat(v);
                         else static_cast<float*>(product)[dst_idx] = v;
                     }
                 }
@@ -3745,7 +3732,7 @@ __global__ void __launch_bounds__(512) nemo_moe_grouped_down_wmma_rdna4_kernel(
                 } else {
                     const float4 x = *reinterpret_cast<const float4*>(static_cast<const float*>(product) + src_off);
                     *reinterpret_cast<half4*>(&sp[m][c4 * 4]) =
-                        half4{_Float16(x.x), _Float16(x.y), _Float16(x.z), _Float16(x.w)};
+                        half4{float_to_f16_sat(x.x), float_to_f16_sat(x.y), float_to_f16_sat(x.z), float_to_f16_sat(x.w)};
                 }
             }
             __syncthreads();
@@ -4179,7 +4166,7 @@ int sd_op_nemo_mqa_attention(void* handle, const float* q, const void* k_cache, 
         op_span(d, out, checked_floats({rows, heads, dim}), "nemo_mqa_attention out");
 
 #if defined(__HIPCC__)
-        if (d.rdna4 && !scratch && rows > 1 && heads <= 16 && dim == 256) {
+        if (d.rdna4 && d.half_gemm && !scratch && rows > 1 && heads <= 16 && dim == 256) {
             nemo_mqa_prefill_wmma_rdna4_kernel<<<checked_dim(rows, INT32_MAX), 128, 0, d.stream>>>(
                 q, static_cast<const __half*>(k_cache), static_cast<const __half*>(v_cache),
                 positions, selected, size_t(top_k), size_t(heads), scale, out);
@@ -4443,9 +4430,9 @@ int sd_op_nemo_experts_grouped(void* handle, const uint64_t* bases, const uint32
         op_span(d, product, checked_floats({total_routes, ffn}), "nemo_experts_grouped product");
 
 #if defined(__HIPCC__)
-        const bool use_wmma_up = d.rdna4 && kinds[0] == 39 && (hidden % 64 == 0)
+        const bool use_wmma_up = d.rdna4 && d.half_gemm && kinds[0] == 39 && (hidden % 64 == 0)
             && (in_stride % 4 == 0) && (reinterpret_cast<uintptr_t>(input) % 16 == 0);
-        const bool use_wmma_down = d.rdna4 && kinds[1] == 39 && (ffn % 64 == 0)
+        const bool use_wmma_down = d.rdna4 && d.half_gemm && kinds[1] == 39 && (ffn % 64 == 0)
             && (reinterpret_cast<uintptr_t>(product) % 16 == 0);
         const bool fp16_prod = (stages == 3) && use_wmma_up && use_wmma_down && ffn_first == 0 && ffn_rows == ffn;
 #endif
@@ -4598,9 +4585,9 @@ int sd_op_nemo_experts_grouped_device(void* handle, const uint64_t* expert_table
         const size_t up_rb = matrix_row_bytes(kinds[0], size_t(hidden));
         const size_t down_rb = matrix_row_bytes(kinds[1], size_t(ffn));
 #if defined(__HIPCC__)
-        const bool use_wmma_up = d.rdna4 && kinds[0] == 39 && (hidden % 64 == 0)
+        const bool use_wmma_up = d.rdna4 && d.half_gemm && kinds[0] == 39 && (hidden % 64 == 0)
             && (in_stride % 4 == 0) && (reinterpret_cast<uintptr_t>(input) % 16 == 0);
-        const bool use_wmma_down = d.rdna4 && kinds[1] == 39 && (ffn % 64 == 0)
+        const bool use_wmma_down = d.rdna4 && d.half_gemm && kinds[1] == 39 && (ffn % 64 == 0)
             && (reinterpret_cast<uintptr_t>(product) % 16 == 0);
         if (use_wmma_up && use_wmma_down) {
             const size_t prod_bytes = checked_product({uint64_t(total_routes), ffn, sizeof(float)});
@@ -4737,28 +4724,27 @@ int sd_op_nemo_exchange_halves(void* h0, void* h1, void* buf0, void* buf1,
                 }
             }
         }
-        check(hipSetDevice(d0.ordinal));
-        check(hipEventRecord(d0.handoff, d0.stream));
-        check(hipSetDevice(d1.ordinal));
-        check(hipEventRecord(d1.handoff, d1.stream));
+        on_device(d0.ordinal, [&]() { check(hipEventRecord(d0.handoff, d0.stream)); });
+        on_device(d1.ordinal, [&]() { check(hipEventRecord(d1.handoff, d1.stream)); });
         auto launch_copy = [&](Device& dst_d, Device& src_d, uint8_t* dst, const uint8_t* src, size_t bytes) {
             if (!bytes) return;
-            check(hipSetDevice(dst_d.ordinal));
-            check(hipStreamWaitEvent(dst_d.stream, src_d.handoff, 0));
-            if (peer_ok && (bytes & 15u) == 0u && (reinterpret_cast<uintptr_t>(dst) & 15u) == 0u
-                && (reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
-                const size_t n4 = bytes >> 4;
-                nemo_p2p_copy_u4_kernel<<<checked_blocks(n4), 256, 0, dst_d.stream>>>(
-                    reinterpret_cast<uint4*>(dst), reinterpret_cast<const uint4*>(src), n4);
-            } else if (peer_ok && (bytes & 3u) == 0u && (reinterpret_cast<uintptr_t>(dst) & 3u) == 0u
-                && (reinterpret_cast<uintptr_t>(src) & 3u) == 0u) {
-                const size_t n1 = bytes >> 2;
-                nemo_p2p_copy_u32_kernel<<<checked_blocks(n1), 256, 0, dst_d.stream>>>(
-                    reinterpret_cast<uint32_t*>(dst), reinterpret_cast<const uint32_t*>(src), n1);
-            } else {
-                check(hipMemcpyPeerAsync(dst, dst_d.ordinal, src, src_d.ordinal, bytes, dst_d.stream));
-            }
-            check(hipGetLastError());
+            on_device(dst_d.ordinal, [&]() {
+                check(hipStreamWaitEvent(dst_d.stream, src_d.handoff, 0));
+                if (peer_ok && (bytes & 15u) == 0u && (reinterpret_cast<uintptr_t>(dst) & 15u) == 0u
+                    && (reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
+                    const size_t n4 = bytes >> 4;
+                    nemo_p2p_copy_u4_kernel<<<checked_blocks(n4), 256, 0, dst_d.stream>>>(
+                        reinterpret_cast<uint4*>(dst), reinterpret_cast<const uint4*>(src), n4);
+                } else if (peer_ok && (bytes & 3u) == 0u && (reinterpret_cast<uintptr_t>(dst) & 3u) == 0u
+                    && (reinterpret_cast<uintptr_t>(src) & 3u) == 0u) {
+                    const size_t n1 = bytes >> 2;
+                    nemo_p2p_copy_u32_kernel<<<checked_blocks(n1), 256, 0, dst_d.stream>>>(
+                        reinterpret_cast<uint32_t*>(dst), reinterpret_cast<const uint32_t*>(src), n1);
+                } else {
+                    check(hipMemcpyPeerAsync(dst, dst_d.ordinal, src, src_d.ordinal, bytes, dst_d.stream));
+                }
+                check(hipGetLastError());
+            });
         };
         auto* b0 = static_cast<uint8_t*>(buf0);
         auto* b1 = static_cast<uint8_t*>(buf1);
@@ -4766,14 +4752,10 @@ int sd_op_nemo_exchange_halves(void* h0, void* h1, void* buf0, void* buf1,
         launch_copy(d0, d1, b0 + first_bytes, b1 + first_bytes, size_t(second_bytes));
         launch_copy(d1, d0, b1, b0, size_t(first_bytes));
         // Ensure neither device overwrites its source half before its peer's read completes.
-        check(hipSetDevice(d0.ordinal));
-        check(hipEventRecord(d0.handoff, d0.stream));
-        check(hipSetDevice(d1.ordinal));
-        check(hipEventRecord(d1.handoff, d1.stream));
-        check(hipSetDevice(d0.ordinal));
-        check(hipStreamWaitEvent(d0.stream, d1.handoff, 0));
-        check(hipSetDevice(d1.ordinal));
-        check(hipStreamWaitEvent(d1.stream, d0.handoff, 0));
+        on_device(d0.ordinal, [&]() { check(hipEventRecord(d0.handoff, d0.stream)); });
+        on_device(d1.ordinal, [&]() { check(hipEventRecord(d1.handoff, d1.stream)); });
+        on_device(d0.ordinal, [&]() { check(hipStreamWaitEvent(d0.stream, d1.handoff, 0)); });
+        on_device(d1.ordinal, [&]() { check(hipStreamWaitEvent(d1.stream, d0.handoff, 0)); });
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }

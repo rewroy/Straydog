@@ -46,8 +46,8 @@ __global__ void __launch_bounds__(256) muse_kv_append_kernel(
     if (slot >= cache_rows) return;
     const size_t src = row * kv_dim + col;
     const size_t dst = slot * kv_dim + col;
-    k_cache[dst] = __float2half_rn(k[src]);
-    v_cache[dst] = __float2half_rn(v[src]);
+    k_cache[dst] = float_to_half_rn_sat(k[src]);
+    v_cache[dst] = float_to_half_rn_sat(v[src]);
 }
 
 // -----------------------------------------------------------------------------
@@ -62,8 +62,8 @@ __device__ __forceinline__ uint2 muse_q8_unpack4_bits(uint32_t w, float sc) {
     const float f1 = float(int8_t((w >> 8) & 0xFFu)) * sc;
     const float f2 = float(int8_t((w >> 16) & 0xFFu)) * sc;
     const float f3 = float(int8_t(w >> 24)) * sc;
-    const __half2 h01 = __floats2half2_rn(f0, f1);
-    const __half2 h23 = __floats2half2_rn(f2, f3);
+    const __half2 h01 = floats_to_half2_rn_sat(f0, f1);
+    const __half2 h23 = floats_to_half2_rn_sat(f2, f3);
     uint2 out;
     std::memcpy(&out.x, &h01, 4);
     std::memcpy(&out.y, &h23, 4);
@@ -202,8 +202,8 @@ __global__ void __launch_bounds__(128) muse_qk_norm_rope_kv_kernel(
                         k_top = fmaxf(k_top, __shfl_xor(k_top, off, 32));
                         v_top = fmaxf(v_top, __shfl_xor(v_top, off, 32));
                     }
-                    const __half k_h = __float2half_rn(k_top * (1.0f / 127.0f));
-                    const __half v_h = __float2half_rn(v_top * (1.0f / 127.0f));
+                    const __half k_h = float_to_half_rn_sat(k_top * (1.0f / 127.0f));
+                    const __half v_h = float_to_half_rn_sat(v_top * (1.0f / 127.0f));
                     const float k_sc = __half2float(k_h);
                     const float v_sc = __half2float(v_h);
                     const float k_inv = (k_sc > 0.0f) ? (1.0f / k_sc) : 0.0f;
@@ -224,8 +224,8 @@ __global__ void __launch_bounds__(128) muse_qk_norm_rope_kv_kernel(
                     }
                 } else {
                     const size_t dst = (slot * kv_heads + kvh) * 128 + tid;
-                    static_cast<__half*>(k_cache)[dst] = __float2half_rn(val);
-                    static_cast<__half*>(v_cache)[dst] = __float2half_rn(v[kv_off]);
+                    static_cast<__half*>(k_cache)[dst] = float_to_half_rn_sat(val);
+                    static_cast<__half*>(v_cache)[dst] = float_to_half_rn_sat(v[kv_off]);
                 }
             }
         }
@@ -306,8 +306,8 @@ __global__ void __launch_bounds__(128) muse_dflash_qk_norm_rope_kv_kernel(
             const size_t slot = size_t(pos) % window;
             const size_t kvh = blk - q_heads;
             const size_t dst = (slot * kv_heads + kvh) * 128 + tid;
-            k_ring[dst] = __float2half_rn(rot);
-            v_ring[dst] = __float2half_rn(v[kv_off]);
+            k_ring[dst] = float_to_half_rn_sat(rot);
+            v_ring[dst] = float_to_half_rn_sat(v[kv_off]);
         }
     } else {
         k[kv_off] = rot;
@@ -424,8 +424,8 @@ __global__ void __launch_bounds__(256) muse_post_add_pre_norm_kernel(
                     nx.w * inv_pre * pw.w);
                 out4[c] = ov;
                 if (xh_out) {
-                    const __half h0 = __float2half(ov.x), h1 = __float2half(ov.y);
-                    const __half h2 = __float2half(ov.z), h3 = __float2half(ov.w);
+                    const __half h0 = float_to_half_sat(ov.x), h1 = float_to_half_sat(ov.y);
+                    const __half h2 = float_to_half_sat(ov.z), h3 = float_to_half_sat(ov.w);
                     const uint32_t p0 = uint32_t(__half_as_ushort(h0)) | (uint32_t(__half_as_ushort(h1)) << 16);
                     const uint32_t p1 = uint32_t(__half_as_ushort(h2)) | (uint32_t(__half_as_ushort(h3)) << 16);
                     reinterpret_cast<uint2*>(xh_out)[c] = make_uint2(p0, p1);
@@ -618,8 +618,8 @@ __global__ void __launch_bounds__(256) muse_post_add_pre_norm_part_kernel(
                     nx.w * inv_pre * pw.w);
                 out4[c] = ov;
                 if (xh_out) {
-                    const __half h0 = __float2half(ov.x), h1 = __float2half(ov.y);
-                    const __half h2 = __float2half(ov.z), h3 = __float2half(ov.w);
+                    const __half h0 = float_to_half_sat(ov.x), h1 = float_to_half_sat(ov.y);
+                    const __half h2 = float_to_half_sat(ov.z), h3 = float_to_half_sat(ov.w);
                     const uint32_t p0 = uint32_t(__half_as_ushort(h0)) | (uint32_t(__half_as_ushort(h1)) << 16);
                     const uint32_t p1 = uint32_t(__half_as_ushort(h2)) | (uint32_t(__half_as_ushort(h3)) << 16);
                     reinterpret_cast<uint2*>(xh_out)[c] = make_uint2(p0, p1);
@@ -1697,10 +1697,10 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
         for (unsigned step = 0; step < 8u; ++step) {
             const float4 f0 = *reinterpret_cast<const float4*>(q_ptr + step * 16);
             const float4 f1 = *reinterpret_cast<const float4*>(q_ptr + step * 16 + 4);
-            const __half2 h01 = __floats2half2_rn(f0.x * scale, f0.y * scale);
-            const __half2 h23 = __floats2half2_rn(f0.z * scale, f0.w * scale);
-            const __half2 h45 = __floats2half2_rn(f1.x * scale, f1.y * scale);
-            const __half2 h67 = __floats2half2_rn(f1.z * scale, f1.w * scale);
+            const __half2 h01 = floats_to_half2_rn_sat(f0.x * scale, f0.y * scale);
+            const __half2 h23 = floats_to_half2_rn_sat(f0.z * scale, f0.w * scale);
+            const __half2 h45 = floats_to_half2_rn_sat(f1.x * scale, f1.y * scale);
+            const __half2 h67 = floats_to_half2_rn_sat(f1.z * scale, f1.w * scale);
             __half raw[8];
             std::memcpy(&raw[0], &h01, 4);
             std::memcpy(&raw[2], &h23, 4);
@@ -2605,8 +2605,8 @@ __global__ void __launch_bounds__(256) muse_gqa_prefill_wmma_kernel(
 // partial_out with coalesced 128-bit float4 bursts while keeping exact split accumulation order.
 __device__ __forceinline__ void q4k_store_prepack_f4(
     float4 ov, size_t c4, unsigned lane, uint32_t* __restrict__ xh_out, float* __restrict__ xsum_out) {
-    const __half h0 = __float2half(ov.x), h1 = __float2half(ov.y);
-    const __half h2 = __float2half(ov.z), h3 = __float2half(ov.w);
+    const __half h0 = float_to_half_sat(ov.x), h1 = float_to_half_sat(ov.y);
+    const __half h2 = float_to_half_sat(ov.z), h3 = float_to_half_sat(ov.w);
     const uint32_t p0 = uint32_t(__half_as_ushort(h0)) | (uint32_t(__half_as_ushort(h1)) << 16);
     const uint32_t p1 = uint32_t(__half_as_ushort(h2)) | (uint32_t(__half_as_ushort(h3)) << 16);
     reinterpret_cast<uint2*>(xh_out)[c4] = make_uint2(p0, p1);
@@ -2826,7 +2826,7 @@ __global__ void __launch_bounds__(128) muse_flash_pack_q_init_kernel(
     const size_t g = m % q_per_kv;
     const size_t src = ((row_base + qi) * heads + kvh * q_per_kv + g) * 128 + tid;
     const size_t dst = (kvh * mq + m) * 128 + tid;
-    q_h[dst] = __float2half_rn(q[src] * scale);
+    q_h[dst] = float_to_half_rn_sat(q[src] * scale);
     o_acc[dst] = 0.0f;
     if (tid == 0) {
         const size_t idx = (kvh * mq + m) * 2;
@@ -3695,10 +3695,10 @@ __global__ void __launch_bounds__(128) muse_dflash_attn_wmma_kernel(
         for (unsigned step = 0; step < 4u; ++step) {
             const float4 f0 = *reinterpret_cast<const float4*>(q_ptr + step * 16u);
             const float4 f1 = *reinterpret_cast<const float4*>(q_ptr + step * 16u + 4u);
-            const __half2 h01 = __floats2half2_rn(f0.x * scale, f0.y * scale);
-            const __half2 h23 = __floats2half2_rn(f0.z * scale, f0.w * scale);
-            const __half2 h45 = __floats2half2_rn(f1.x * scale, f1.y * scale);
-            const __half2 h67 = __floats2half2_rn(f1.z * scale, f1.w * scale);
+            const __half2 h01 = floats_to_half2_rn_sat(f0.x * scale, f0.y * scale);
+            const __half2 h23 = floats_to_half2_rn_sat(f0.z * scale, f0.w * scale);
+            const __half2 h45 = floats_to_half2_rn_sat(f1.x * scale, f1.y * scale);
+            const __half2 h67 = floats_to_half2_rn_sat(f1.z * scale, f1.w * scale);
             __half raw[8];
             std::memcpy(&raw[0], &h01, 4);
             std::memcpy(&raw[2], &h23, 4);
@@ -3715,8 +3715,8 @@ __global__ void __launch_bounds__(128) muse_dflash_attn_wmma_kernel(
         uint2 packed = make_uint2(0u, 0u);
         if (r < rows) {
             const float4 q4 = *reinterpret_cast<const float4*>(q + (size_t(r) * heads + h) * 128 + d4);
-            const __half2 h01 = __floats2half2_rn(q4.x * scale, q4.y * scale);
-            const __half2 h23 = __floats2half2_rn(q4.z * scale, q4.w * scale);
+            const __half2 h01 = floats_to_half2_rn_sat(q4.x * scale, q4.y * scale);
+            const __half2 h23 = floats_to_half2_rn_sat(q4.z * scale, q4.w * scale);
             std::memcpy(&packed.x, &h01, 4);
             std::memcpy(&packed.y, &h23, 4);
         }
@@ -3732,10 +3732,10 @@ __global__ void __launch_bounds__(128) muse_dflash_attn_wmma_kernel(
     auto pack_f32_8 = [](const float* src) -> uint4 {
         const float4 f0 = *reinterpret_cast<const float4*>(src);
         const float4 f1 = *reinterpret_cast<const float4*>(src + 4);
-        const __half2 h0 = __floats2half2_rn(f0.x, f0.y);
-        const __half2 h1 = __floats2half2_rn(f0.z, f0.w);
-        const __half2 h2 = __floats2half2_rn(f1.x, f1.y);
-        const __half2 h3 = __floats2half2_rn(f1.z, f1.w);
+        const __half2 h0 = floats_to_half2_rn_sat(f0.x, f0.y);
+        const __half2 h1 = floats_to_half2_rn_sat(f0.z, f0.w);
+        const __half2 h2 = floats_to_half2_rn_sat(f1.x, f1.y);
+        const __half2 h3 = floats_to_half2_rn_sat(f1.z, f1.w);
         uint4 out4;
         std::memcpy(&out4.x, &h0, 4);
         std::memcpy(&out4.y, &h1, 4);
@@ -5216,7 +5216,7 @@ constexpr int DW_CUDA_K = 64;
 constexpr int DW_CUDA_LDS_K = DW_CUDA_K + 8;
 
 __device__ __forceinline__ uint32_t dw_cuda_pack(float a, float b) {
-    const __half2 h = __floats2half2_rn(a, b);
+    const __half2 h = floats_to_half2_rn_sat(a, b);
     uint32_t bits;
     std::memcpy(&bits, &h, 4);
     return bits;
@@ -5552,6 +5552,7 @@ __global__ void __launch_bounds__(128) dense_q_wmma_cuda_kernel(
 bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in, size_t cols,
                                const float* input, size_t input_stride, size_t steps,
                                const LinkTail* tail, LoraEpilogue lora = LoraEpilogue{}) {
+    if (!d.half_gemm) return false;
 #if defined(__HIPCC__)
     if (!d.rdna4) return false;
 #else
@@ -6262,7 +6263,7 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
 
         // Share K/V loads across TILE_Q query rows while maintaining 100% bitwise parity with rows=1
         // via fixed global 32-key striped tiles (`tile_idx % splits == split`).
-        const bool use_gqa_wmma = q_per_kv == 16 &&
+        const bool use_gqa_wmma = d.half_gemm && q_per_kv == 16 &&
 #if defined(__HIPCC__)
             d.rdna4;
 #else
@@ -6829,7 +6830,7 @@ int sd_op_muse_wmma_linears(void* handle, const sd_linear* items, uint64_t count
         auto& d = device(handle);
         if (!count || !steps) return 0;
         if (!items) throw std::runtime_error("muse_wmma_linears null items");
-        if (steps > 16 &&
+        if (d.half_gemm && steps > 16 &&
             muse_prefill_q8_wmma_try(d, items, count, steps, input_stride, output_stride, scratch, scratch_bytes)) {
             return 0;
         }
@@ -6838,13 +6839,13 @@ int sd_op_muse_wmma_linears(void* handle, const sd_linear* items, uint64_t count
         // reads 1.1..2.3 B/param instead of 4.6 B/param for FP16 expansion + BLAS (while keeping
         // already-cached FP16 expansions on BLAS for steps > 32).
 #if defined(__HIPCC__)
-        const bool chunked_small_prefill = d.rdna4 && steps > 16 && steps <= 64;
-        bool can_wmma = (steps <= 16 || chunked_small_prefill) && count <= 4 &&
+        const bool chunked_small_prefill = d.rdna4 && d.half_gemm && steps > 16 && steps <= 64;
+        bool can_wmma = d.half_gemm && (steps <= 16 || chunked_small_prefill) && count <= 4 &&
                         (steps == 1 || (input_stride && (input_stride % 4) == 0)) &&
                         (reinterpret_cast<uintptr_t>(items[0].input) % 16) == 0 && d.rdna4;
 #else
         constexpr bool chunked_small_prefill = false;
-        bool can_wmma = steps <= 16 && count <= 4 &&
+        bool can_wmma = d.half_gemm && steps <= 16 && count <= 4 &&
                         (steps == 1 || (input_stride && (input_stride % 4) == 0)) &&
                         (reinterpret_cast<uintptr_t>(items[0].input) % 16) == 0 && d.mma_f16;
 #endif
@@ -6933,7 +6934,7 @@ int sd_op_muse_wmma_linear_send(void* handle, int channel, const void* weights, 
     try {
         auto& d = device(handle);
         if (!rows || !cols || !steps) return 0;
-        bool can_wmma = steps <= 16 && dense_q_wmma_supported_kind(kind) &&
+        bool can_wmma = d.half_gemm && steps <= 16 && dense_q_wmma_supported_kind(kind) &&
                         (cols % dense_q_wmma_col_align(kind)) == 0 && (cols % 4) == 0 &&
                         (reinterpret_cast<uintptr_t>(input) % 16) == 0;
 #if defined(__HIPCC__)
@@ -7091,16 +7092,16 @@ __global__ void __launch_bounds__(256) muse_vision_bias_rope_qkv_kernel(
 
     const float qa = q[in_at] + bq[in_col];
     const float qb = q[in_at + 1] + bq[in_col + 1];
-    q_out[out_at]     = __float2half((qa * c - qb * s) * q_scale);
-    q_out[out_at + 1] = __float2half((qb * c + qa * s) * q_scale);
+    q_out[out_at]     = float_to_half_sat((qa * c - qb * s) * q_scale);
+    q_out[out_at + 1] = float_to_half_sat((qb * c + qa * s) * q_scale);
 
     const float ka = k[in_at] + bk[in_col];
     const float kb = k[in_at + 1] + bk[in_col + 1];
-    k_out[out_at]     = __float2half(ka * c - kb * s);
-    k_out[out_at + 1] = __float2half(kb * c + ka * s);
+    k_out[out_at]     = float_to_half_sat(ka * c - kb * s);
+    k_out[out_at + 1] = float_to_half_sat(kb * c + ka * s);
 
-    v_out[out_at]     = __float2half(v[in_at] + bv[in_col]);
-    v_out[out_at + 1] = __float2half(v[in_at + 1] + bv[in_col + 1]);
+    v_out[out_at]     = float_to_half_sat(v[in_at] + bv[in_col]);
+    v_out[out_at + 1] = float_to_half_sat(v[in_at + 1] + bv[in_col + 1]);
 }
 
 __global__ void __launch_bounds__(256) muse_vision_softmax_half_kernel(
@@ -7840,7 +7841,7 @@ int sd_op_muse_wmma_linear_lora(void* handle, const void* weights, int kind, uin
         if (!lora_rank || lora_rank > 4096) throw std::runtime_error("invalid muse_wmma_linear_lora rank");
         op_span(d, lora_b, size_t(checked_product({lora_rank, rows})) * 4, "muse_wmma_linear_lora lora_b");
         op_span(d, lora_t, size_t(checked_product({steps, lora_rank})) * 4, "muse_wmma_linear_lora lora_t");
-        bool can_wmma = steps <= 16 && dense_q_wmma_supported_kind(kind) &&
+        bool can_wmma = d.half_gemm && steps <= 16 && dense_q_wmma_supported_kind(kind) &&
                         (cols % dense_q_wmma_col_align(kind)) == 0 && (cols % 4) == 0 &&
                         (reinterpret_cast<uintptr_t>(input) % 16) == 0;
 #if defined(__HIPCC__)
@@ -7882,7 +7883,7 @@ int sd_op_muse_wmma_linear_send_lora(void* handle, int channel, const void* weig
         if (rows > tail.capacity / steps) throw std::runtime_error("muse_wmma_linear_send_lora exceeds part link capacity");
         op_span(d, lora_b, size_t(checked_product({lora_rank, rows})) * 4, "muse_wmma_linear_send_lora lora_b");
         op_span(d, lora_t, size_t(checked_product({steps, lora_rank})) * 4, "muse_wmma_linear_send_lora lora_t");
-        bool can_wmma = steps <= 16 && dense_q_wmma_supported_kind(kind) &&
+        bool can_wmma = d.half_gemm && steps <= 16 && dense_q_wmma_supported_kind(kind) &&
                         (cols % dense_q_wmma_col_align(kind)) == 0 && (cols % 4) == 0 &&
                         (reinterpret_cast<uintptr_t>(input) % 16) == 0;
 #if defined(__HIPCC__)
@@ -8054,7 +8055,7 @@ int sd_op_muse_sum_half_start(void* const* handles, const float* const* parts,
             });
         }
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { (void)hipStreamQuery(d->stream); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         for (size_t i = 0; i < 2; ++i) {
             on_device(list[i]->ordinal, [&]() {
@@ -8068,7 +8069,12 @@ int sd_op_muse_sum_half_start(void* const* handles, const float* const* parts,
             });
         }
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { (void)hipStreamQuery(d->sum_stream); });
+        for (Device* d : list) on_device(d->ordinal, [&]() {
+            cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(d->sum_stream, &capture) == cudaSuccess && capture == cudaStreamCaptureStatusNone) {
+                (void)hipStreamQuery(d->sum_stream);
+            }
+        });
 #endif
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -8101,7 +8107,7 @@ int sd_op_muse_sum_half_finish(void* const* handles, float* const* outs,
             });
         }
 #if !defined(__HIPCC__)
-        for (Device* d : list) on_device(d->ordinal, [&]() { (void)hipStreamQuery(d->stream); });
+        for (Device* d : list) on_device(d->ordinal, [&]() { flush_if_not_capturing(*d); });
 #endif
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }

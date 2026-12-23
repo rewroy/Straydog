@@ -190,8 +190,8 @@ __device__ inline float4 qwen_inbox_float4(const float* at) {
 // 8 floats rounded to FP16: their halves as 16 bytes, and the halves back as floats into `back` unless it is null.
 __device__ inline uint4 qwen_round8(const float* from, float* back) {
     const float4 a = reinterpret_cast<const float4*>(from)[0], b = reinterpret_cast<const float4*>(from)[1];
-    const __half2 h0 = __floats2half2_rn(a.x, a.y), h1 = __floats2half2_rn(a.z, a.w), h2 = __floats2half2_rn(b.x, b.y),
-                  h3 = __floats2half2_rn(b.z, b.w);
+    const __half2 h0 = floats_to_half2_rn_sat(a.x, a.y), h1 = floats_to_half2_rn_sat(a.z, a.w), h2 = floats_to_half2_rn_sat(b.x, b.y),
+                  h3 = floats_to_half2_rn_sat(b.z, b.w);
     if (back) {
         reinterpret_cast<float4*>(back)[0] = make_float4(__low2float(h0), __high2float(h0), __low2float(h1), __high2float(h1));
         reinterpret_cast<float4*>(back)[1] = make_float4(__low2float(h2), __high2float(h2), __low2float(h3), __high2float(h3));
@@ -218,8 +218,8 @@ __global__ void qwen_scatter_residual(const float* part, size_t steps, size_t fi
     const size_t column = (g % (H / 4)) * 4;
     const float4 mine = *reinterpret_cast<const float4*>(part + row * H + column);
     const float4 theirs = qwen_inbox_half4(inbox + size_t(state[0] & 1) * capacity + local * qwen_inbox_row + column);
-    const float4 total = make_float4(__half2float(__float2half_rn(mine.x)) + theirs.x, __half2float(__float2half_rn(mine.y)) + theirs.y,
-                                     __half2float(__float2half_rn(mine.z)) + theirs.z, __half2float(__float2half_rn(mine.w)) + theirs.w);
+    const float4 total = make_float4(__half2float(float_to_half_rn_sat(mine.x)) + theirs.x, __half2float(float_to_half_rn_sat(mine.y)) + theirs.y,
+                                     __half2float(float_to_half_rn_sat(mine.z)) + theirs.z, __half2float(float_to_half_rn_sat(mine.w)) + theirs.w);
     const float* mixes = mixed + steps * H + row * 4;
     for (size_t stream = 0; stream < 4; ++stream) {
         float4* at = reinterpret_cast<float4*>(hidden + row * 4 * H + stream * H + column);
@@ -259,7 +259,7 @@ __global__ void __launch_bounds__(256) qwen_scatter_residual_normalize(const flo
     float values[4][per_thread], totals[4] = {0, 0, 0, 0};
     for (size_t k = 0; k < per_thread; ++k) {
         const size_t column = t + 256 * k;
-        const float total = __half2float(__float2half_rn(part[row * H + column])) + qwen_inbox_half(theirs + column);
+        const float total = __half2float(float_to_half_rn_sat(part[row * H + column])) + qwen_inbox_half(theirs + column);
         for (size_t stream = 0; stream < 4; ++stream) {
             // (explicit FMAs: the residual's as qwen_scatter_residual's compile to, the squares' as hc_normalize_half's)
             const float value = fmaf(mix[stream], total, streams[stream * H + column]);
@@ -282,7 +282,7 @@ __global__ void __launch_bounds__(256) qwen_scatter_residual_normalize(const flo
         for (size_t k = 0; k < per_thread; ++k) {
             const size_t column = t + 256 * k;
             next.half[local * 4 * H + stream * H + column] =
-                __float2half(hc_f32(values[stream][k] / denominator * next.norm[stream * H + column]));
+                float_to_half_sat(hc_f32(values[stream][k] / denominator * next.norm[stream * H + column]));
         }
     }
 }
@@ -590,7 +590,7 @@ __global__ void __launch_bounds__(256) qwen_rows_residual(const float* sums, siz
         for (size_t k = 0; k < per_thread; ++k) {
             const size_t column = t + 256 * k;
             next.half[local * 4 * H + stream * H + column] =
-                __float2half(hc_f32(values[stream][k] / denominator * next.norm[stream * H + column]));
+                float_to_half_sat(hc_f32(values[stream][k] / denominator * next.norm[stream * H + column]));
         }
     }
 }

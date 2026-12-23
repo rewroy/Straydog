@@ -43,11 +43,11 @@ constexpr size_t ink_nvfp4_block = 36;   // 4 scale bytes, 32 bytes of codes
 // FP16 (the K/V rings, and the inputs of a batch's matrix-core kernels): HIP's _Float16, CUDA's __half
 #if defined(__HIPCC__)
 using ink_half = _Float16;
-__device__ __forceinline__ ink_half ink_to_half(float x) { return _Float16(x); }
+__device__ __forceinline__ ink_half ink_to_half(float x) { return float_to_f16_sat(x); }
 __device__ __forceinline__ float ink_from_half(ink_half x) { return float(x); }
 #else
 using ink_half = __half;
-__device__ __forceinline__ ink_half ink_to_half(float x) { return __float2half(x); }
+__device__ __forceinline__ ink_half ink_to_half(float x) { return float_to_half_sat(x); }
 __device__ __forceinline__ float ink_from_half(ink_half x) { return __half2float(x); }
 #endif
 // Eight FP16 values from 16 aligned bytes, as floats
@@ -1727,7 +1727,7 @@ __global__ void __launch_bounds__(128) ink_attention_wmma(const float* q, const 
 #if !defined(__HIPCC__)
 // ---- a batch's attention on the matrix cores (CUDA, sm_80+) ----
 __device__ __forceinline__ uint32_t ink_half2_bits(float lo, float hi) {
-    const __half2 h = __floats2half2_rn(lo, hi);
+    const __half2 h = floats_to_half2_rn_sat(lo, hi);
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 // c += a . b: mma.sync m16n8k16, FP16 operands, F32 sums (a: rows g and g + 8, columns 2t, 2t + 1 and 8 on; b and c: column g, 2t)

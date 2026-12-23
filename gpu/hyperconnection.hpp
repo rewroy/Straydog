@@ -77,7 +77,7 @@ __global__ void hc_normalize_half(const float* input, const float* norm, __half*
     const float denominator = sqrtf(sum[0] / float(H) + 1e-6f);
     if (threadIdx.x == 0) denominators[blockIdx.x] = denominator;
     for (size_t col = threadIdx.x; col < H; col += 256)
-        output[base + col] = __float2half(hc_f32(input[base + col] / denominator * norm[(base + col) % (4 * H)]));
+        output[base + col] = float_to_half_sat(hc_f32(input[base + col] / denominator * norm[(base + col) % (4 * H)]));
 }
 // decoder_batch_residual's update of one token's one stream (a block of 256 threads, the stream's hidden values) and hc_normalize_half of the updated
 // values, in one kernel (CUDA, FP16 projections): the same expressions in the same order, so the stored hidden values, the denominators and the
@@ -112,7 +112,7 @@ __global__ void hc_residual_normalize_half(float* hidden, const float* mixed, co
     #pragma unroll
     for (unsigned j = 0; j < per_thread; ++j) {
         const size_t col = threadIdx.x + 256 * j;
-        output[base + col] = __float2half(hc_f32(values[j] / denominator * norm[(base + col) % (4 * H)]));
+        output[base + col] = float_to_half_sat(hc_f32(values[j] / denominator * norm[(base + col) % (4 * H)]));
     }
 }
 template<class M>

@@ -783,7 +783,7 @@ impl Encoder {
     }
 
     /// Encode one or more prepared images on GPU 0 using temporary buffers (0 permanent VRAM).
-    pub fn encode_all_on(&self, gpu: &mut Backend, images: &[&Prepared]) -> Result<Vec<Vec<f32>>, String> {
+    pub fn encode_all_on(&self, gpu: &mut Backend, images: &[&Prepared], half_gemm: bool) -> Result<Vec<Vec<f32>>, String> {
         if images.is_empty() {
             return Ok(Vec::new());
         }
@@ -793,7 +793,7 @@ impl Encoder {
         let mut total_tokens = 0usize;
         for &img in images {
             total_tokens += img.tokens();
-            results.push(self.encode_one(gpu, img)?);
+            results.push(self.encode_one(gpu, img, half_gemm)?);
         }
         if results.iter().any(|r| !r.iter().all(|v| v.is_finite())) {
             return Err("Muse-Glimmer vision encoder produced non-finite values".into());
@@ -807,14 +807,14 @@ impl Encoder {
         Ok(results)
     }
 
-    fn encode_one(&self, gpu: &mut Backend, img: &Prepared) -> Result<Vec<f32>, String> {
+    fn encode_one(&self, gpu: &mut Backend, img: &Prepared, half_gemm: bool) -> Result<Vec<f32>, String> {
         let layout = build_layout(img.patch_h(), img.patch_w(), self.pgrid);
         let n_tok = layout.n_tok;
         let n_out = layout.n_out;
         let (pixels, pos_emb) = self.build_inputs(img, &layout);
 
         if let Some(res) = &self.resident {
-            return self.encode_one_resident(gpu, res, &layout, &pixels, &pos_emb);
+            return self.encode_one_resident(gpu, res, &layout, &pixels, &pos_emb, half_gemm);
         }
 
         // Allocate temporary device buffers (released before returning so permanent VRAM stays 0).
@@ -875,7 +875,7 @@ impl Encoder {
                     b_norm.base(),
                     WIDTH as u64,
                     &b_scratch,
-                    true,
+                    half_gemm,
                 )?;
                 gpu.muse_vision_res_add_bias(b_x.base(), b_norm.base() as P, None, n_tok as u64, WIDTH as u64)?;
 
@@ -924,7 +924,7 @@ impl Encoder {
                             dst,
                             WIDTH as u64,
                             &b_scratch,
-                            true,
+                            half_gemm,
                         )?;
                     }
                     gpu.write_buffer(&b_vec0, 0, &*self.slice_bytes(blk.q_b)?)?;
@@ -982,7 +982,7 @@ impl Encoder {
                         b_q.base(),
                         WIDTH as u64,
                         &b_scratch,
-                        true,
+                        half_gemm,
                     )?;
                     gpu.write_buffer(&b_vec0, 0, &*self.slice_bytes(blk.out_b)?)?;
                     gpu.muse_vision_res_add_bias(
@@ -1025,7 +1025,7 @@ impl Encoder {
                             b_mid.base(),
                             FFN as u64,
                             &b_scratch,
-                            true,
+                            half_gemm,
                         )?;
                         gpu.muse_vision_bias_gelu(
                             b_mid.base() as P,
@@ -1046,7 +1046,7 @@ impl Encoder {
                             b_q.at(off * WIDTH),
                             WIDTH as u64,
                             &b_scratch,
-                            true,
+                            half_gemm,
                         )?;
                     }
                     gpu.muse_vision_res_add_bias(
@@ -1096,7 +1096,7 @@ impl Encoder {
                     b_q.base(),
                     ADAPTER as u64,
                     &b_scratch,
-                    true,
+                    half_gemm,
                 )?;
                 gpu.muse_vision_bias_gelu(b_q.base() as P, None, n_out as u64, ADAPTER as u64, b_q.base())?;
 
@@ -1113,7 +1113,7 @@ impl Encoder {
                     b_k.base(),
                     ADAPTER as u64,
                     &b_scratch,
-                    true,
+                    half_gemm,
                 )?;
                 gpu.muse_vision_bias_gelu(b_k.base() as P, None, n_out as u64, ADAPTER as u64, b_k.base())?;
 
@@ -1130,7 +1130,7 @@ impl Encoder {
                     b_mid.base(),
                     ROW as u64,
                     &b_scratch,
-                    true,
+                    half_gemm,
                 )?;
 
                 let mut out = vec![0.0f32; n_out * ROW];
@@ -1154,6 +1154,7 @@ impl Encoder {
         layout: &ImageLayout,
         pixels: &[f32],
         pos_emb: &[f32],
+        half_gemm: bool,
     ) -> Result<Vec<f32>, String> {
         let n_tok = layout.n_tok;
         let n_out = layout.n_out;
@@ -1199,7 +1200,7 @@ impl Encoder {
                     b_norm.base(),
                     WIDTH as u64,
                     &b_scratch,
-                    true,
+                    half_gemm,
                 )?;
                 gpu.muse_vision_res_add_bias(b_x.base(), b_norm.base() as P, None, n_tok as u64, WIDTH as u64)?;
                 gpu.muse_vision_layer_norm(
@@ -1277,7 +1278,7 @@ impl Encoder {
                         b_q.base(),
                         WIDTH as u64,
                         &b_scratch,
-                        true,
+                        half_gemm,
                     )?;
                     gpu.muse_vision_res_add_bias(
                         b_x.base(),
@@ -1309,7 +1310,7 @@ impl Encoder {
                             b_mid.base(),
                             FFN as u64,
                             &b_scratch,
-                            true,
+                            half_gemm,
                         )?;
                         gpu.muse_vision_bias_gelu(
                             b_mid.base() as P,
@@ -1330,7 +1331,7 @@ impl Encoder {
                             b_q.at(off * WIDTH),
                             WIDTH as u64,
                             &b_scratch,
-                            true,
+                            half_gemm,
                         )?;
                     }
                     gpu.muse_vision_res_add_bias(
@@ -1371,7 +1372,7 @@ impl Encoder {
                     b_q.base(),
                     ADAPTER as u64,
                     &b_scratch,
-                    true,
+                    half_gemm,
                 )?;
                 gpu.muse_vision_bias_gelu(b_q.base() as P, None, n_out as u64, ADAPTER as u64, b_q.base())?;
                 gpu.linear_gemm(
@@ -1386,7 +1387,7 @@ impl Encoder {
                     b_k.base(),
                     ADAPTER as u64,
                     &b_scratch,
-                    true,
+                    half_gemm,
                 )?;
                 gpu.muse_vision_bias_gelu(b_k.base() as P, None, n_out as u64, ADAPTER as u64, b_k.base())?;
                 gpu.linear_gemm(
@@ -1401,7 +1402,7 @@ impl Encoder {
                     b_mid.base(),
                     ROW as u64,
                     &b_scratch,
-                    true,
+                    half_gemm,
                 )?;
 
                 let mut out = vec![0.0f32; n_out * ROW];

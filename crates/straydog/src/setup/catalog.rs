@@ -352,11 +352,12 @@ impl Fit {
         let gib = |bytes: &u64| format!("{:.0} GiB", *bytes as f64 / GIB as f64);
         match self {
             Fit::Vram => "all of it fits in VRAM".to_string(),
-            Fit::Ram(bytes) if entry.architecture == "deepseek41" => format!("{} of its experts wait in RAM and move to the GPU as tokens need them", gib(bytes)),
+            Fit::Ram(bytes) if matches!(entry.architecture.as_str(), "deepseek41" | "nemochonk") => format!("{} of its experts wait in RAM and move to the GPU as tokens need them", gib(bytes)),
+            Fit::Ram(bytes) if entry.architecture == "muse-glimmer" => format!("{} of its layer weights wait in RAM and stream to the GPU during each pass", gib(bytes)),
             Fit::Ram(bytes) => format!("{} of its experts wait in RAM and the CPU computes them: slower", gib(bytes)),
             // Qwen3.8's K/V grows from 32768 positions into the memory the banks had; what the working set cannot keep is a page's read away.
             Fit::Drive(0) => "its experts wait in RAM and the CPU computes them: slower, and more so once a long conversation's K/V takes their room".to_string(),
-            Fit::Drive(bytes) if entry.architecture != "deepseek41" => format!("{} of its experts do not stay in RAM: the CPU computes them from the drive's copy, slower at first and on a change of topic", if *bytes < GIB { "under 1 GiB".to_string() } else { gib(bytes) }),
+            Fit::Drive(bytes) if !matches!(entry.architecture.as_str(), "deepseek41" | "nemochonk") => format!("{} of its experts do not stay in RAM: the CPU computes them from the drive's copy, slower at first and on a change of topic", if *bytes < GIB { "under 1 GiB".to_string() } else { gib(bytes) }),
             // (a twentieth of the experts is read once and then stays in the page cache)
             Fit::Drive(bytes) if *bytes < entry.footprint.experts / 20 => format!("{} of its experts are read from the drive: a little slower", if *bytes < GIB { "under 1 GiB".to_string() } else { gib(bytes) }),
             Fit::Drive(bytes) => format!("{} of its experts are read from the drive as tokens need them: slow", gib(bytes)),
@@ -1337,13 +1338,17 @@ pub(crate) mod tests {
 
         // Muse-Glimmer UD-Q4_K_XL: fits whole in VRAM on one 24 GiB GPU, spills to RAM on 12 GiB, refuses 4 GiB.
         assert_eq!(fit_on(false, &muse_q4, &machine(1, 24 * GIB, 64 * GIB), 262_144), Fit::Vram);
-        assert!(matches!(fit_on(true, &muse_q4, &machine(1, 12 * GIB, 64 * GIB), 32_768), Fit::Ram(_)));
+        let muse_ram = fit_on(true, &muse_q4, &machine(1, 12 * GIB, 64 * GIB), 32_768);
+        assert!(matches!(muse_ram, Fit::Ram(_)));
+        assert!(muse_ram.note(&muse_q4).contains("stream to the GPU") && !muse_ram.note(&muse_q4).contains("CPU computes"), "{}", muse_ram.note(&muse_q4));
         assert!(matches!(fit_on(true, &muse_q4, &machine(1, 4 * GIB, 64 * GIB), 16_384), Fit::TooLittleVram { .. }));
         // Muse-Glimmer Q8_0: fits whole in VRAM on two 32 GiB GPUs.
         assert_eq!(fit_on(false, &muse_q8, &machine(2, 32 * GIB, 128 * GIB), 262_144), Fit::Vram);
 
         // NemoChonk UD-Q4_K_XL: fits whole in VRAM on two 32 GiB GPUs, streams from RAM on one 16 GiB GPU with 64 GiB RAM.
         assert_eq!(fit_on(false, &nemo_q4, &machine(2, 32 * GIB, 128 * GIB), 262_144), Fit::Vram);
-        assert!(matches!(fit_on(false, &nemo_q4, &machine(1, 16 * GIB, 64 * GIB), 32_768), Fit::Ram(_)));
+        let nemo_ram = fit_on(false, &nemo_q4, &machine(1, 16 * GIB, 64 * GIB), 32_768);
+        assert!(matches!(nemo_ram, Fit::Ram(_)));
+        assert!(nemo_ram.note(&nemo_q4).contains("move to the GPU") && !nemo_ram.note(&nemo_q4).contains("CPU computes"), "{}", nemo_ram.note(&nemo_q4));
     }
 }

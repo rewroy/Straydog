@@ -569,6 +569,7 @@ impl Encoder {
         gpu: &mut Backend,
         lent: VisionScratch,
         images: &[&Prepared],
+        half_gemm: bool,
     ) -> Result<Vec<Vec<f32>>, String> {
         if images.is_empty() {
             return Ok(Vec::new());
@@ -578,7 +579,7 @@ impl Encoder {
         let mut results = Vec::with_capacity(images.len());
         let mut total_tokens = 0usize;
         for img in images {
-            let rows = self.encode_one(gpu, lent, img)?;
+            let rows = self.encode_one(gpu, lent, img, half_gemm)?;
             total_tokens += rows.len() / ROW;
             results.push(rows);
         }
@@ -591,7 +592,7 @@ impl Encoder {
         Ok(results)
     }
 
-    fn encode_one(&self, gpu: &mut Backend, lent: VisionScratch, img: &Prepared) -> Result<Vec<f32>, String> {
+    fn encode_one(&self, gpu: &mut Backend, lent: VisionScratch, img: &Prepared, half_gemm: bool) -> Result<Vec<f32>, String> {
         let patch_h = img.patch_h();
         let patch_w = img.patch_w();
         let n_tok = patch_h * patch_w;
@@ -680,7 +681,7 @@ impl Encoder {
                     b_x.at(off * WIDTH),
                     WIDTH as u64,
                     &b_scratch,
-                    true,
+                    half_gemm,
                 )?;
             }
 
@@ -727,7 +728,7 @@ impl Encoder {
                             b_tmp.base(),
                             WIDTH as u64,
                             &b_scratch,
-                            true,
+                            half_gemm,
                         )?;
                         gpu.nemo_vision_rope_pack(
                             b_tmp.base() as P,
@@ -772,7 +773,7 @@ impl Encoder {
                         b_tmp.base(),
                         WIDTH as u64,
                         &b_scratch,
-                        true,
+                        half_gemm,
                     )?;
                     gpu.muse_vision_res_add_bias(
                         b_x.at(off * WIDTH),
@@ -810,7 +811,7 @@ impl Encoder {
                         b_mid1.base(),
                         FFN as u64,
                         &b_scratch,
-                        true,
+                        half_gemm,
                     )?;
                     gpu.linear_gemm(
                         &b_w2,
@@ -824,7 +825,7 @@ impl Encoder {
                         b_mid2.base(),
                         FFN as u64,
                         &b_scratch,
-                        true,
+                        half_gemm,
                     )?;
                     gpu.swiglu(b_mid1.base() as P, b_mid2.base() as P, c as u64, FFN as u64, 0.0, None, b_mid1.base())?;
                     // Unbounded SwiGLU products (silu(gate) * up) in late ViT blocks can exceed

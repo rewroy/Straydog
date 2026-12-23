@@ -35,6 +35,7 @@ struct WmmaGemvList {
 template<int kind>
 __global__ void __launch_bounds__(256) gemv_q8_quantize_wmma(
     const float* input, size_t input_offset, size_t input_stride, size_t cols, size_t vectors, uint32_t* stage) {
+    SD_KERNEL_ACQUIRE;
     const size_t groups = cols / 32;
     const size_t at = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (at >= size_t(16) * groups) return;

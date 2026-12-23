@@ -945,6 +945,16 @@ struct Device {
     std::vector<hipEvent_t> deferred_events;
     std::deque<DeferredObservation> deferred;
     size_t deferred_next = 0;
+    // Per-device async pinned ring buffer for grouped MoE metadata (freed in ~Device).
+    struct NemoMetaRing {
+        static constexpr size_t SLOTS = 32;
+        static constexpr size_t SLOT_BYTES = 16384; // up to 1024 experts * 16 B
+        uint8_t* host = nullptr;
+        hipEvent_t events[SLOTS] = {};
+        bool armed[SLOTS] = {};
+        size_t cursor = 0;
+    };
+    NemoMetaRing nemo_meta_ring;
 #if defined(STRAYDOG_PREFILL_OBSERVER)
     sd_prefill_observer prefill_observer = nullptr;
     void* prefill_observer_context = nullptr;
@@ -1369,6 +1379,12 @@ struct Device {
         }
         if (part_peer) {
             part_peer->part_peer = nullptr;
+        }
+        if (nemo_meta_ring.host) {
+            cleanup(hipHostFree(nemo_meta_ring.host));
+            for (size_t i = 0; i < NemoMetaRing::SLOTS; ++i) {
+                if (nemo_meta_ring.events[i]) cleanup(hipEventDestroy(nemo_meta_ring.events[i]));
+            }
         }
         for (auto event : io_halves) if (event) cleanup(hipEventDestroy(event));
         if (stream) cleanup(hipStreamDestroy(stream));

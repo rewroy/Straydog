@@ -326,7 +326,7 @@ void expand_device(const Device& d, const Matrix& item, float* output, hipStream
 
 __global__ void cast_half(const float* input, __half* output, size_t count) {
     const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (index < count) output[index] = __float2half(input[index]);
+    if (index < count) output[index] = float_to_half_sat(input[index]);
 }
 
 // A K/V row's values as they are read: FP16, or Q8_0's int8 times its block's scale. `kv_row`: the row's bytes, its format.
@@ -344,7 +344,7 @@ __device__ __forceinline__ uint2 kv_half4(const kv_t* row, size_t column, unsign
     const float scale = kv_scale(row, column);
     uint32_t halves[4];
     #pragma unroll
-    for (unsigned b = 0; b < 4; ++b) halves[b] = __half_as_ushort(__float2half_rn(float(int8_t(word >> (8 * b))) * scale));
+    for (unsigned b = 0; b < 4; ++b) halves[b] = __half_as_ushort(float_to_half_rn_sat(float(int8_t(word >> (8 * b))) * scale));
     return uint2{halves[0] | halves[1] << 16, halves[2] | halves[3] << 16};
 }
 // A value to store. Q8_0 takes its block's scale from the largest magnitude of the block's 32 values, which the 32 lanes of a warp
@@ -356,14 +356,14 @@ __device__ __forceinline__ KvValue kv_encode(float value, unsigned kv_row) {
     if (kv_row != kv_row_q8) return out;
     float top = fabsf(value);
     for (unsigned offset = 16; offset; offset /= 2) top = fmaxf(top, __shfl_xor(top, offset, 32));
-    out.scale = __float2half_rn(top / 127.0f);
+    out.scale = float_to_half_rn_sat(top / 127.0f);
     const float scale = __half2float(out.scale);
     const int q = scale > 0.0f ? __float2int_rn(value / scale) : 0;
     out.q = q > 127 ? 127 : q < -127 ? -127 : q;
     return out;
 }
 __device__ __forceinline__ void kv_put(kv_t* row, size_t column, const KvValue& value, unsigned kv_row) {
-    if (kv_row != kv_row_q8) { reinterpret_cast<__half*>(row)[column] = __float2half_rn(value.value); return; }
+    if (kv_row != kv_row_q8) { reinterpret_cast<__half*>(row)[column] = float_to_half_rn_sat(value.value); return; }
     reinterpret_cast<int8_t*>(row)[column] = int8_t(value.q);
     if (column % 32 == 0) reinterpret_cast<__half*>(row + 256)[column / 32] = value.scale;
 }

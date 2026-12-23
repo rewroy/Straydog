@@ -107,7 +107,7 @@ __global__ void __launch_bounds__(128) q4k_pack_fp16_g32_kernel(
     const size_t g = size_t(blockIdx.x) * 4 + size_t(threadIdx.x >> 5);
     if (g >= groups) return;
     const unsigned lane = threadIdx.x & 31u;
-    const __half hv = __float2half(input[g * 32 + size_t(lane)]);
+    const __half hv = float_to_half_sat(input[g * 32 + size_t(lane)]);
     reinterpret_cast<__half*>(xh_out)[g * 32 + size_t(lane)] = hv;
     float s = __half2float(hv);
     #pragma unroll
@@ -466,7 +466,7 @@ __global__ void __launch_bounds__(64) q4k_soa_fused_gate_up_swiglu_vec1_kernel(
     if (half == 0u) {
         h = (gv / (1.0f + expf(-gv))) * uv;
         hidden_out[row] = h;
-        const __half hh = __float2half(h);
+        const __half hh = float_to_half_sat(h);
         reinterpret_cast<__half*>(xh_next)[row] = hh;
         hf = __half2float(hh);
     }

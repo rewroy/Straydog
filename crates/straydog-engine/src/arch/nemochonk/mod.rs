@@ -345,9 +345,9 @@ mod tests {
 
         // Verify companion MTP discovery and VRAM estimation when mtp-*.gguf sits beside the model.
         if let Some(mtp_path) = mtp::find_mtp_gguf(dir, &hp) {
-            let tp2_vram = mtp::estimate_mtp_vram_bytes(&mtp_path, &hp, DEFAULT_CONTEXT, 1024, 2, false, false).unwrap();
-            let tp2_host_kv = mtp::estimate_mtp_vram_bytes(&mtp_path, &hp, DEFAULT_CONTEXT, 1024, 2, true, false).unwrap();
-            let s1_host_exp = mtp::estimate_mtp_vram_bytes(&mtp_path, &hp, DEFAULT_CONTEXT, 256, 1, true, true).unwrap();
+            let tp2_vram = mtp::estimate_mtp_vram_bytes(&mtp_path, &hp, DEFAULT_CONTEXT, 1024, 2, false, false, None).unwrap();
+            let tp2_host_kv = mtp::estimate_mtp_vram_bytes(&mtp_path, &hp, DEFAULT_CONTEXT, 1024, 2, true, false, None).unwrap();
+            let s1_host_exp = mtp::estimate_mtp_vram_bytes(&mtp_path, &hp, DEFAULT_CONTEXT, 256, 1, true, true, None).unwrap();
             assert!(tp2_vram > (1u64 << 30) && tp2_vram < (2u64 << 30), "tp2_vram={tp2_vram}");
             assert!(tp2_host_kv < tp2_vram, "tp2_host_kv={tp2_host_kv} >= tp2_vram={tp2_vram}");
             assert!(s1_host_exp < (512u64 << 20), "s1_host_exp={s1_host_exp}");

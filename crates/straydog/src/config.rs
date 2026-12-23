@@ -577,7 +577,7 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     let deepseek = arch == "deepseek41";
     let nemochonk = arch == "nemochonk";
     let muse = arch == "muse-glimmer";
-    if on_demand && !muse && options.model_draft.is_some() {
+    if on_demand && !muse && !nemochonk && options.model_draft.is_some() {
         return Err(format!("the {id} bundle has no MTP drafter"));
     }
     if options.expert_ram.is_some_and(|gib| !(0.0..=4096.0).contains(&gib)) {
@@ -586,7 +586,7 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     let model_draft = match options.model_draft {
         Some(path) => {
             let path = path.canonicalize().map_err(|exc| format!("drafter {}: {exc}", path.display()))?;
-            if muse {
+            if muse || nemochonk {
                 Some(path)
             } else {
                 Some(if path.is_file() { drafter_directory(&path)? } else { path })
@@ -605,6 +605,8 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     });
     let max_drafts = if muse {
         (straydog_engine::arch::muse_glimmer::engine::MAX_VERIFY_ROWS - 1) as u8
+    } else if nemochonk {
+        (straydog_engine::arch::nemochonk::engine::DECODE_ROWS - 1) as u8
     } else if is_dflash2 {
         straydog_engine::dflash2::MAX_DRAFTS as u8
     } else {
@@ -612,6 +614,8 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     };
     let draft_max = options.draft_max.unwrap_or(if muse {
         straydog_engine::arch::muse_glimmer::dflash::DEFAULT_MUSE_DRAFTS as u8
+    } else if nemochonk {
+        3
     } else if model_draft.is_some() {
         max_drafts
     } else {
@@ -620,7 +624,7 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     if draft_max > max_drafts {
         return Err(format!(
             "--draft-max must be at most {max_drafts}{}",
-            if is_dflash2 { "" } else { " (up to 7 with a DFlash2 drafter)" }
+            if is_dflash2 || nemochonk { "" } else { " (up to 7 with a DFlash2 drafter)" }
         ));
     }
     if on_demand && !muse && !nemochonk && options.model_vision.is_some() {

@@ -95,6 +95,8 @@ inline bool q8_is_soa_range(const Device& d, const uint8_t* ptr, size_t rows, si
 
 inline void soa_invalidate_graphs(Device& d) {
     if (d.graphs.empty()) return;
+    // Synchronize the stream first so direct-replayed or in-flight graph executables are never destroyed while active.
+    check(hipStreamSynchronize(d.stream));
     for (auto& entry : d.graphs) {
         if (entry.second.executable) check(hipGraphExecDestroy(entry.second.executable));
         if (entry.second.graph) check(hipGraphDestroy(entry.second.graph));

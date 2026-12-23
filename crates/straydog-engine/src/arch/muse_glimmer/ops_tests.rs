@@ -1047,6 +1047,7 @@ fn muse_vision_kernels_match_cpu() {
 #[test]
 fn muse_dense_q_wmma_all_formats_match_f32() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let rows = 96usize;
     let cols = 512usize;
     let scratch = gpu.buffer(16 << 20).unwrap();
@@ -1756,6 +1757,7 @@ fn muse_lora_add_matches_cpu() {
 #[test]
 fn muse_prefill_q8_wmma_all_formats_match_f32() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let rows = 131usize; // non-multiple of 64 to exercise N-tail masking
     let cols = 512usize;
     let steps = 73usize; // non-multiple of 64 to exercise M-tail masking (> 16 -> prefill path)
@@ -1905,6 +1907,7 @@ fn muse_prefill_q8_wmma_all_formats_match_f32() {
 #[test]
 fn muse_gqa_prefill_wmma_matches_cpu_and_batch_invariant() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let heads = 16usize;
     let kv_heads = 1usize; // q_per_kv = 16 -> exercises muse_gqa_prefill_wmma_kernel
     let dim = 128usize;
@@ -2493,6 +2496,7 @@ fn muse_dflash_qk_norm_rope_kv_matches_separate_ops() {
 #[test]
 fn muse_dense_q_wmma_single_row_matches_multi_row_bitwise() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let cols = 512usize;
     let scratch = gpu.buffer(16 << 20).unwrap();
     let make_weights = |kind: u32, nrows: usize| -> Vec<u8> {
@@ -2722,6 +2726,7 @@ fn muse_dflash_conv_norm_matches_separate_ops() {
 #[test]
 fn muse_swiglu_q8_linear_matches_separate_ops() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let rows = 48usize;
     let cols = 512usize;
     let out_rows = 96usize;
@@ -2943,6 +2948,7 @@ fn muse_gqa_long_context_incremental_prefill_splitk_matches_no_split() {
 #[test]
 fn muse_q4k_soa_vec1_and_fused_swiglu_match_reference() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     gpu.muse_fast_vec1(true).unwrap();
     let scratch = gpu.buffer(64 << 20).unwrap();
 
@@ -3126,6 +3132,7 @@ fn muse_q4k_soa_vec1_and_fused_swiglu_match_reference() {
 #[test]
 fn q8_0_soa_gemv_and_muse_fusion_match_reference() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     gpu.wide_q8_wmma_decode().unwrap();
     gpu.muse_fast_vec1(true).unwrap();
     let scratch = gpu.buffer(64 << 20).unwrap();
@@ -3315,6 +3322,7 @@ fn q8_0_soa_gemv_and_muse_fusion_match_reference() {
 #[test]
 fn muse_multirow_fused_gate_up_swiglu_and_gqa_lora_match_reference() {
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     gpu.muse_fast_vec1(false).unwrap(); // sets muse_q8_soa = true, keeps WMMA parity
     let scratch = gpu.buffer(32 << 20).unwrap();
 
@@ -3536,6 +3544,7 @@ fn non_muse_q4k_wmma_preserves_row_major_and_captured_graph() {
     // calling `muse_wmma_linears` on an uploaded Q4_K weight matrix must NOT repack the buffer
     // into 16-row SoA, so row-major GEMV and any captured decode graph remain bitwise intact.
     let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    gpu.configure_gemm(2, true).unwrap();
     let rows = 128usize;
     let cols = 512usize;
     let units = cols / 256;
