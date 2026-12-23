@@ -1189,7 +1189,7 @@ typedef _Float16 gqa_wmma_half8 __attribute__((ext_vector_type(8)));
 typedef float gqa_wmma_float8 __attribute__((ext_vector_type(8)));
 #else
 __device__ __forceinline__ uint32_t gqa_pack_f16(float a, float b) {
-    const __half2 h = __floats2half2_rn(a, b);
+    const __half2 h = floats_to_half2_rn_sat(a, b);
     uint32_t bits;
     std::memcpy(&bits, &h, 4);
     return bits;
@@ -1307,8 +1307,8 @@ __global__ void __launch_bounds__(128) muse_gqa_wmma_kernel(
             uint2 packed = make_uint2(0u, 0u);
             if (r < rows) {
                 const float4 q4 = *reinterpret_cast<const float4*>(q + (r * heads + h0 + qh) * 128 + d4);
-                const __half2 h01 = __floats2half2_rn(q4.x * scale, q4.y * scale);
-                const __half2 h23 = __floats2half2_rn(q4.z * scale, q4.w * scale);
+                const __half2 h01 = floats_to_half2_rn_sat(q4.x * scale, q4.y * scale);
+                const __half2 h23 = floats_to_half2_rn_sat(q4.z * scale, q4.w * scale);
                 std::memcpy(&packed.x, &h01, 4);
                 std::memcpy(&packed.y, &h23, 4);
             }
@@ -2169,9 +2169,9 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
     }
 
     if (r < rows) {
-        auto store_elem = [&](unsigned qh, unsigned d_col, float val, float inv_l) {
+        auto store_elem = [&](unsigned qh, unsigned d_col, float val, float lv) {
             if (splits == 1) {
-                float ov = val * inv_l;
+                float ov = (lv > 0.0f) ? (val / lv) : 0.0f;
                 const size_t out_idx = (r * heads + h0 + qh) * 128 + d_col;
                 if (gate) {
                     const float gv = gate[out_idx];
@@ -2186,10 +2186,9 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
 #if defined(__HIPCC__)
         #pragma unroll
         for (unsigned i = 0; i < 8u; ++i) {
-            const float inv_l = (l_run[i] > 0.0f) ? (1.0f / l_run[i]) : 0.0f;
             #pragma unroll
             for (unsigned dt = 0; dt < 8u; ++dt) {
-                store_elem(hg * 8u + i, dt * 16u + c, o_acc[dt][i], inv_l);
+                store_elem(hg * 8u + i, dt * 16u + c, o_acc[dt][i], l_run[i]);
             }
             if (splits > 1 && c == 0u) {
                 const size_t p_idx = ((r * heads + h0 + hg * 8u + i) * splits + split);
@@ -2198,15 +2197,13 @@ __global__ void __launch_bounds__(32 * TILE_Q) muse_gqa_wmma_verify_kernel(
             }
         }
 #else
-        const float inv_lo = (l_lo > 0.0f) ? (1.0f / l_lo) : 0.0f;
-        const float inv_hi = (l_hi > 0.0f) ? (1.0f / l_hi) : 0.0f;
         #pragma unroll
         for (unsigned dt = 0; dt < 16u; ++dt) {
             const unsigned d_base = dt * 8u;
-            store_elem(g,     d_base + 2u * t4,      o_acc[dt][0], inv_lo);
-            store_elem(g,     d_base + 2u * t4 + 1u, o_acc[dt][1], inv_lo);
-            store_elem(g + 8, d_base + 2u * t4,      o_acc[dt][2], inv_hi);
-            store_elem(g + 8, d_base + 2u * t4 + 1u, o_acc[dt][3], inv_hi);
+            store_elem(g,     d_base + 2u * t4,      o_acc[dt][0], l_lo);
+            store_elem(g,     d_base + 2u * t4 + 1u, o_acc[dt][1], l_lo);
+            store_elem(g + 8, d_base + 2u * t4,      o_acc[dt][2], l_hi);
+            store_elem(g + 8, d_base + 2u * t4 + 1u, o_acc[dt][3], l_hi);
         }
         if (splits > 1 && t4 == 0u) {
             const size_t p0 = ((r * heads + h0 + g) * splits + split);
