@@ -515,7 +515,7 @@ __global__ void __launch_bounds__(256, 2) moe_gate_up_q8(const MoeGroup* groups,
             __half* out_h = reinterpret_cast<__half*>(product) + (first + row) * Q::ffn + col0;
             #pragma unroll
             for (int n = 0; n < 4; ++n)
-                *reinterpret_cast<__half2*>(out_h + 8 * n + 2 * t4) = __floats2half2_rn(v[r][2 * n], v[r][2 * n + 1]);
+                *reinterpret_cast<__half2*>(out_h + 8 * n + 2 * t4) = floats_to_half2_rn_sat(v[r][2 * n], v[r][2 * n + 1]);
         } else {
             float m = 0.0f, sv = 0.0f;
             #pragma unroll

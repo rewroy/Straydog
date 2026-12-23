@@ -1560,6 +1560,41 @@ fn muse_swiglu_half_matches_cpu_f16() {
         }
         assert!(max_err <= 2e-3, "rows={rows} width={width} max_err={max_err}");
     }
+
+    // Regression: shared FP16 activation casts (`half_rows` scalar + vec4 and `muse_swiglu_half`)
+    // saturate out-of-range finite values to +/-65,504 instead of +/-Inf while preserving NaN.
+    for (rows, cols) in [(2usize, 6usize), (4usize, 16usize)] {
+        let mut x = vec![1.5f32; rows * cols];
+        x[0] = 100_000.0;
+        x[1] = -90_000.0;
+        x[2] = f32::NAN;
+        x[3] = 65_504.0;
+        let d_x = upload_f32(&mut gpu, &x);
+        let d_h = gpu.buffer((x.len() * 2) as u64).unwrap();
+        gpu.half_rows(d_x.base(), cols as u64, cols as u64, rows as u64, d_h.base()).unwrap();
+        let mut got_h = vec![0u16; x.len()];
+        gpu.read_buffer(&d_h, 0, &mut got_h).unwrap();
+        assert_eq!(crate::formats::f16_to_f32(got_h[0]), 65_504.0, "half_rows +overflow");
+        assert_eq!(crate::formats::f16_to_f32(got_h[1]), -65_504.0, "half_rows -overflow");
+        assert!(crate::formats::f16_to_f32(got_h[2]).is_nan(), "half_rows must preserve NaN");
+        assert_eq!(crate::formats::f16_to_f32(got_h[3]), 65_504.0, "half_rows exact max");
+        assert_eq!(crate::formats::f16_to_f32(got_h[4]), 1.5, "half_rows in-range");
+    }
+    {
+        let gate = vec![400.0f32, 400.0, f32::NAN, 1.0, 400.0];
+        let up = vec![250.0f32, -250.0, 1.0, 2.0, 250.0];
+        let d_g = upload_f32(&mut gpu, &gate);
+        let d_u = upload_f32(&mut gpu, &up);
+        let d_h = gpu.buffer((gate.len() * 2) as u64).unwrap();
+        gpu.muse_swiglu_half(d_g.base(), d_u.base(), 1, gate.len() as u64, d_h.base()).unwrap();
+        let mut got_h = vec![0u16; gate.len()];
+        gpu.read_buffer(&d_h, 0, &mut got_h).unwrap();
+        assert_eq!(crate::formats::f16_to_f32(got_h[0]), 65_504.0, "muse_swiglu_half +overflow");
+        assert_eq!(crate::formats::f16_to_f32(got_h[1]), -65_504.0, "muse_swiglu_half -overflow");
+        assert!(crate::formats::f16_to_f32(got_h[2]).is_nan(), "muse_swiglu_half must preserve NaN");
+        assert!(crate::formats::f16_to_f32(got_h[3]).is_finite());
+        assert_eq!(crate::formats::f16_to_f32(got_h[4]), 65_504.0, "muse_swiglu_half tail +overflow");
+    }
 }
 
 /// LoRA adapter kernels (`muse_lora_add`, `muse_swiglu_lora_a`, and fused `muse_wmma_linear_lora`) against F64 host references:

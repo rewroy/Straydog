@@ -16,8 +16,8 @@ __global__ void moe_input_half(size_t values, const float* input, __half* output
     const size_t index = (size_t(blockIdx.x) * 256 + threadIdx.x) * 4;
     if (index >= values) return;   // values = steps * hidden, always divisible by four
     const float4 v = reinterpret_cast<const float4*>(input)[index / 4];
-    reinterpret_cast<__half2*>(output)[index / 2] = __floats2half2_rn(v.x, v.y);
-    reinterpret_cast<__half2*>(output)[index / 2 + 1] = __floats2half2_rn(v.z, v.w);
+    reinterpret_cast<__half2*>(output)[index / 2] = floats_to_half2_rn_sat(v.x, v.y);
+    reinterpret_cast<__half2*>(output)[index / 2 + 1] = floats_to_half2_rn_sat(v.z, v.w);
 }
 
 // Each lane transfers eight aligned half values. On Ampere+ this can proceed
@@ -652,7 +652,7 @@ __global__ void __launch_bounds__(256) moe_gate_up_mma(const MoeGroup* groups, c
     __syncthreads();
     for (int index = t; index < M * 64; index += 256) {
         const size_t row = tile.first + index / 64;
-        if (row < count) product[(first + row) * Q::ffn + j0 + index % 64] = __float2half(lds.out[(index / 64) * 68 + index % 64]);
+        if (row < count) product[(first + row) * Q::ffn + j0 + index % 64] = float_to_half_sat(lds.out[(index / 64) * 68 + index % 64]);
     }
 }
 
@@ -821,7 +821,7 @@ __global__ void __launch_bounds__(256) moe_gate_up_pipe(const MoeGroup* groups, 
     __syncthreads();
     for (int index = t; index < M * 64; index += 256) {
         const size_t row = tile.first + index / 64;
-        if (row < count) product[(first + row) * Q::ffn + j0 + index % 64] = __float2half(lds.out[(index / 64) * 68 + index % 64]);
+        if (row < count) product[(first + row) * Q::ffn + j0 + index % 64] = float_to_half_sat(lds.out[(index / 64) * 68 + index % 64]);
     }
 #endif
 }

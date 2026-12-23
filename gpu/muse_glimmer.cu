@@ -7622,15 +7622,15 @@ __global__ void __launch_bounds__(256) muse_swiglu_half_kernel(
     if (base + 4 <= count) {
         const float4 gv = *reinterpret_cast<const float4*>(gate + base);
         const float4 uv = *reinterpret_cast<const float4*>(up + base);
-        const __half2 h0 = __floats2half2_rn(silu(gv.x) * uv.x, silu(gv.y) * uv.y);
-        const __half2 h1 = __floats2half2_rn(silu(gv.z) * uv.z, silu(gv.w) * uv.w);
+        const __half2 h0 = floats_to_half2_rn_sat(silu(gv.x) * uv.x, silu(gv.y) * uv.y);
+        const __half2 h1 = floats_to_half2_rn_sat(silu(gv.z) * uv.z, silu(gv.w) * uv.w);
         uint2 packed;
         std::memcpy(&packed.x, &h0, 4);
         std::memcpy(&packed.y, &h1, 4);
         *reinterpret_cast<uint2*>(out + base) = packed;
     } else {
         for (size_t j = base; j < count; ++j) {
-            out[j] = __float2half_rn(silu(gate[j]) * up[j]);
+            out[j] = float_to_half_rn_sat(silu(gate[j]) * up[j]);
         }
     }
 }

@@ -2219,8 +2219,8 @@ __global__ void __launch_bounds__(256) nemo_kv_append_kernel(
     const int32_t pos = positions[row];
     if (pos < 0 || size_t(pos) >= cache_rows) return;
     if (col < kv_dim) {
-        k_cache[size_t(pos) * kv_dim + col] = __float2half_rn(k[row * kv_dim + col]);
-        v_cache[size_t(pos) * kv_dim + col] = __float2half_rn(v[row * kv_dim + col]);
+        k_cache[size_t(pos) * kv_dim + col] = float_to_half_rn_sat(k[row * kv_dim + col]);
+        v_cache[size_t(pos) * kv_dim + col] = float_to_half_rn_sat(v[row * kv_dim + col]);
     }
     if (idx_k && idx_k_cache && col < idx_dim) {
         idx_k_cache[size_t(pos) * idx_dim + col] = nemo_float_to_bf16(idx_k[row * idx_dim + col]);
@@ -4867,10 +4867,6 @@ int sd_op_nemo_q8_soa_to_q4_soa(void* handle, const void* q8_soa, void* q4_soa,
 // 11. Pixtral-style 2D Interleaved-Frequency RoPE + FP16 Head-Major Pack (Vision)
 // ============================================================================
 
-__device__ __forceinline__ __half nemo_float_to_half_sat(float v) {
-    return __float2half(fminf(fmaxf(v, -65504.0f), 65504.0f));
-}
-
 __global__ void __launch_bounds__(256) nemo_vision_rope_pack_kernel(
     const float* __restrict__ src,
     size_t chunk_rows,
@@ -4897,8 +4893,8 @@ __global__ void __launch_bounds__(256) nemo_vision_rope_pack_kernel(
     const float a = src[in_at];
     const float b = src[in_at + 1];
     if (mode == 2) {
-        dst[out_at] = nemo_float_to_half_sat(a);
-        dst[out_at + 1] = nemo_float_to_half_sat(b);
+        dst[out_at] = float_to_half_sat(a);
+        dst[out_at + 1] = float_to_half_sat(b);
         return;
     }
 
@@ -4912,8 +4908,8 @@ __global__ void __launch_bounds__(256) nemo_vision_rope_pack_kernel(
     sincos(angle, &ds, &dc);
     const float s = float(ds), c = float(dc);
     const float scale = (mode == 0) ? rsqrtf(float(head_dim)) : 1.0f;
-    dst[out_at] = nemo_float_to_half_sat((a * c - b * s) * scale);
-    dst[out_at + 1] = nemo_float_to_half_sat((b * c + a * s) * scale);
+    dst[out_at] = float_to_half_sat((a * c - b * s) * scale);
+    dst[out_at + 1] = float_to_half_sat((b * c + a * s) * scale);
 }
 
 __global__ void __launch_bounds__(256) nemo_vision_softmax_half_kernel(

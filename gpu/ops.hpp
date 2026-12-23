@@ -128,18 +128,18 @@ __global__ void op_repeat_rows_kernel(const float* input, size_t rows, size_t co
     for (size_t copy = 0; copy < copies; ++copy) out[(row * copies + copy) * width + column] = value;
 }
 
-// steps rows of cols values (stride apart) rounded to FP16, packed.
+// steps rows of cols values (stride apart) rounded to FP16 (saturated to finite range), packed.
 __global__ void op_half_rows(const float* input, size_t stride, size_t cols, size_t steps, __half* out) {
     const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (index < steps * cols) out[index] = __float2half(input[(index / cols) * stride + index % cols]);
+    if (index < steps * cols) out[index] = float_to_half_sat(input[(index / cols) * stride + index % cols]);
 }
 __global__ void op_half_rows_vec4(const float* input, size_t stride, size_t cols, __half* out) {
     const size_t col4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (col4 * 4 >= cols) return;
     const size_t row = blockIdx.y;
     const float4 v = reinterpret_cast<const float4*>(input + row * stride)[col4];
-    const __half2 h0 = __halves2half2(__float2half(v.x), __float2half(v.y));
-    const __half2 h1 = __halves2half2(__float2half(v.z), __float2half(v.w));
+    const __half2 h0 = __halves2half2(float_to_half_sat(v.x), float_to_half_sat(v.y));
+    const __half2 h1 = __halves2half2(float_to_half_sat(v.z), float_to_half_sat(v.w));
     uint32_t u0, u1;
     memcpy(&u0, &h0, 4); memcpy(&u1, &h1, 4);
     reinterpret_cast<uint2*>(out + row * cols)[col4] = uint2{u0, u1};
@@ -166,7 +166,7 @@ __global__ void op_half_input_checks(const float* input, size_t stride, size_t c
         const float after = __half2float(half[index]);
         if (!isfinite(before)) atomicAdd(reinterpret_cast<unsigned long long*>(counters), 1ull);
         if (!isfinite(after)) atomicAdd(reinterpret_cast<unsigned long long*>(counters + 1), 1ull);
-        if (isfinite(before) && isinf(after)) atomicAdd(reinterpret_cast<unsigned long long*>(counters + 2), 1ull);
+        if (isfinite(before) && (isinf(after) || fabsf(before) > half_finite_max)) atomicAdd(reinterpret_cast<unsigned long long*>(counters + 2), 1ull);
         if (isfinite(before) && before != 0 && after == 0) atomicAdd(reinterpret_cast<unsigned long long*>(counters + 3), 1ull);
         if (isfinite(before)) bits = __float_as_uint(fabsf(before));
     }
