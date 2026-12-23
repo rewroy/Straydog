@@ -773,6 +773,9 @@ impl Encoder {
                         true,
                     )?;
                     gpu.swiglu(b_mid1.base() as P, b_mid2.base() as P, c as u64, FFN as u64, 0.0, None, b_mid1.base())?;
+                    // Unbounded SwiGLU products (silu(gate) * up) in late ViT blocks can exceed
+                    // the FP16 finite maximum (65,504) on high-contrast images; run ffn_down in
+                    // full F32 precision so activations never overflow to Inf/NaN.
                     gpu.linear_gemm(
                         &b_w3,
                         blk.down_w.kind,
@@ -785,7 +788,7 @@ impl Encoder {
                         b_tmp.base(),
                         WIDTH as u64,
                         &b_scratch,
-                        true,
+                        false,
                     )?;
                     gpu.muse_vision_res_add_bias(
                         b_x.at(off * WIDTH),
@@ -828,6 +831,8 @@ impl Encoder {
                 gpu.write_buffer(&b_gather, 0, &gather_host)?;
                 gpu.muse_vision_pixel_shuffle(b_x.base() as P, b_gather.base() as P, c as u64, WIDTH as u64, b_mid1.base())?;
 
+                // Run the lightweight multimodal projector in F32 to preserve full dynamic range
+                // and embedding accuracy across un-normalized intermediate projections.
                 gpu.linear_gemm(
                     &b_w,
                     self.mm_patch_merger.kind,
@@ -840,7 +845,7 @@ impl Encoder {
                     b_tmp.base(),
                     WIDTH as u64,
                     &b_scratch,
-                    true,
+                    false,
                 )?;
                 gpu.linear_gemm(
                     &b_w2,
@@ -854,7 +859,7 @@ impl Encoder {
                     b_mid2.base(),
                     ROW as u64,
                     &b_scratch,
-                    true,
+                    false,
                 )?;
                 gpu.nemo_vision_gelu(b_mid2.base() as P, (c * ROW) as u64, b_mid2.base())?;
                 gpu.linear_gemm(
@@ -869,7 +874,7 @@ impl Encoder {
                     b_mid1.base(),
                     ROW as u64,
                     &b_scratch,
-                    true,
+                    false,
                 )?;
                 gpu.read_buffer(&b_mid1, 0, &mut merged_out[off * ROW..(off + c) * ROW])?;
             }

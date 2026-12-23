@@ -1489,4 +1489,91 @@ fn nemo_vision_rope_pack_attn_and_gelu_match_cpu() {
         .collect();
     let g_diff = max_abs_diff(&got_g, &ref_g);
     assert!(g_diff < 1e-5, "nemo_vision_gelu diverged: max_abs_diff={g_diff}");
+
+    // Regression: F32 linear_gemm with SwiGLU-scale inputs exceeding FP16 max (65,504)
+    // must remain exact and finite (FP16 GEMM overflows these to Inf/NaN).
+    {
+        let rows = 64usize;
+        let cols = 128usize;
+        let steps = 32usize;
+        let mut w_f16 = Vec::with_capacity(rows * cols * 2);
+        let mut w_f32 = Vec::with_capacity(rows * cols);
+        for (i, v) in det_vec(211, rows * cols, 0.25).into_iter().enumerate() {
+            let val = if i % 17 == 0 { 0.0 } else { v };
+            let h = crate::formats::f32_to_f16(val);
+            w_f16.extend_from_slice(&h.to_le_bytes());
+            w_f32.push(crate::formats::f16_to_f32(h));
+        }
+        let mut x = det_vec(223, steps * cols, 2.0);
+        // Inject >65,504 spikes matching late-block Pixtral SwiGLU activations.
+        x[0] = 100_000.0;
+        x[cols + 7] = -85_000.0;
+        let d_w = gpu.upload_bytes(&w_f16).unwrap();
+        let d_x = upload_f32(&mut gpu, &x);
+        let d_out = gpu.buffer((steps * rows * 4) as u64).unwrap();
+        gpu.linear_gemm(&d_w, 1, rows as u64, cols as u64, 0, d_x.base(), cols as u64, steps as u64, d_out.base(), rows as u64, &scratch, false)
+            .unwrap();
+        let got = read_f32(&mut gpu, &d_out, steps * rows);
+        assert!(got.iter().all(|v| v.is_finite()), "F32 linear_gemm produced non-finite output on >65504 inputs");
+        let mut max_rel = 0.0f32;
+        for s in 0..steps {
+            for r in 0..rows {
+                let mut acc = 0.0f64;
+                for c in 0..cols {
+                    acc += f64::from(w_f32[r * cols + c]) * f64::from(x[s * cols + c]);
+                }
+                let expected = acc as f32;
+                let err = (got[s * rows + r] - expected).abs();
+                let denom = expected.abs().max(1.0);
+                max_rel = max_rel.max(err / denom);
+            }
+        }
+        assert!(max_rel < 1e-4, "F32 linear_gemm accuracy regressed on large inputs: max_rel={max_rel}");
+    }
+
+    // Regression: nemo_vision_rope_pack saturates extreme inputs to finite FP16 so
+    // attention softmax never encounters Inf - Inf = NaN.
+    {
+        let mut q_ext = q_src.clone();
+        q_ext[0] = 200_000.0;
+        let mut v_ext = v_src.clone();
+        v_ext[0] = -200_000.0;
+        for off in (0..total_rows).step_by(chunk) {
+            let c = (total_rows - off).min(chunk);
+            for (src, mode, dst) in [(&q_ext, 0, &d_qh), (&k_src, 1, &d_kh), (&v_ext, 2, &d_vh)] {
+                gpu.write_buffer(&d_tmp, 0, &src[off * width..(off + c) * width]).unwrap();
+                gpu.nemo_vision_rope_pack(
+                    d_tmp.base() as *const c_void,
+                    c as u64,
+                    off as u64,
+                    total_rows as u64,
+                    patch_w as u64,
+                    heads as u64,
+                    head_dim as u64,
+                    theta,
+                    mode,
+                    dst.base(),
+                )
+                .unwrap();
+            }
+        }
+        for off in (0..total_rows).step_by(chunk) {
+            let c = (total_rows - off).min(chunk);
+            gpu.nemo_vision_attn_slice(
+                d_qh.base() as *const c_void,
+                d_kh.base() as *const c_void,
+                d_vh.base() as *const c_void,
+                off as u64,
+                c as u64,
+                total_rows as u64,
+                heads as u64,
+                head_dim as u64,
+                &scratch,
+                d_tmp.base(),
+            )
+            .unwrap();
+            let got = read_f32(&mut gpu, &d_tmp, c * width);
+            assert!(got.iter().all(|v| v.is_finite()), "nemo_vision_attn_slice produced NaN/Inf on saturated Q/V");
+        }
+    }
 }
