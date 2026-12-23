@@ -412,6 +412,13 @@ pub fn load(matches: &ArgMatches, config: Option<&Path>) -> Result<(Options, Sou
     Ok((options, sources))
 }
 
+fn nemochonk_default_draft_max(env_val: Option<&str>, max_drafts: u8) -> u8 {
+    env_val
+        .and_then(|v| v.trim().parse::<u8>().ok())
+        .filter(|&n| n >= 1 && n <= max_drafts)
+        .unwrap_or(straydog_engine::arch::nemochonk::mtp::DEFAULT_MTP_DRAFTS as u8)
+}
+
 fn deserialize_expert_keep<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -615,11 +622,7 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     let draft_max = options.draft_max.unwrap_or(if muse {
         straydog_engine::arch::muse_glimmer::dflash::DEFAULT_MUSE_DRAFTS as u8
     } else if nemochonk {
-        std::env::var("STRAYDOG_NEMO_MTP_DRAFTS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u8>().ok())
-            .filter(|&n| n >= 1 && n <= max_drafts)
-            .unwrap_or(straydog_engine::arch::nemochonk::mtp::DEFAULT_MTP_DRAFTS as u8)
+        nemochonk_default_draft_max(std::env::var("STRAYDOG_NEMO_MTP_DRAFTS").ok().as_deref(), max_drafts)
     } else if model_draft.is_some() {
         max_drafts
     } else {
@@ -1471,5 +1474,16 @@ stop_on_stdin = true
         let (options, sources) = load(&matches, None).unwrap();
         assert_eq!(options.lora_scaled.as_deref(), Some(&["adapter.gguf".to_string(), "-0.5".to_string()][..]));
         assert!(sources.iter().any(|(key, src)| *key == "lora_scaled" && src == "option --lora-scaled"));
+    }
+
+    #[test]
+    fn nemochonk_default_draft_max_respects_env_within_bounds() {
+        let max_d = (straydog_engine::arch::nemochonk::engine::DECODE_ROWS - 1) as u8;
+        assert_eq!(nemochonk_default_draft_max(None, max_d), 3);
+        assert_eq!(nemochonk_default_draft_max(Some("1"), max_d), 1);
+        assert_eq!(nemochonk_default_draft_max(Some(" 5 "), max_d), 5);
+        assert_eq!(nemochonk_default_draft_max(Some("0"), max_d), 3);
+        assert_eq!(nemochonk_default_draft_max(Some("6"), max_d), 3);
+        assert_eq!(nemochonk_default_draft_max(Some("bad"), max_d), 3);
     }
 }

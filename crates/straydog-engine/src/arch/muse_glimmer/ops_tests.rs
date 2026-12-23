@@ -782,6 +782,17 @@ fn muse_gqa_blas_prefill_and_verify_parity_match_cpu() {
     assert_eq!(read_f32(&mut gpu, &d_out_full_p, rows * heads * dim), got_full, "prefill pos0 full differed");
     assert_eq!(read_f32(&mut gpu, &d_out_swa_p, rows * heads * dim), got_swa, "prefill pos0 SWA differed");
 
+    // 1c. --gemm fp32 (half_gemm = false) must route rows > 16 through FP32 Q/softmax attention
+    //     rather than FP16 WMMA or FP16 BLAS-Flash-GQA, matching CPU reference to FP32 precision.
+    gpu.configure_gemm(2, false).unwrap();
+    gpu.muse_gqa_attention_prefill(d_q.base(), d_k_full.base(), d_v_full.base(), ctx_len as u64, d_qp.base(), row0 as u64, 0, Some(d_g.base()), rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, false, Some(&d_scratch), d_out_full_p.base()).unwrap();
+    gpu.muse_gqa_attention_prefill(d_q.base(), d_k_swa.base(), d_v_swa.base(), ring_rows as u64, d_qp.base(), row0 as u64, window as u64, Some(d_g.base()), rows as u64, heads as u64, kv_heads as u64, dim as u64, scale, false, Some(&d_scratch), d_out_swa_p.base()).unwrap();
+    let fp32_full = read_f32(&mut gpu, &d_out_full_p, rows * heads * dim);
+    let fp32_swa = read_f32(&mut gpu, &d_out_swa_p, rows * heads * dim);
+    assert!(max_abs_diff(&fp32_full, &ref_full) < 1e-4, "FP32 prefill full diff {}", max_abs_diff(&fp32_full, &ref_full));
+    assert!(max_abs_diff(&fp32_swa, &ref_swa) < 1e-4, "FP32 prefill SWA diff {}", max_abs_diff(&fp32_swa, &ref_swa));
+    gpu.configure_gemm(2, true).unwrap();
+
     // 2. Bitwise parity between rows=6 and rows=16 (d15) split-K verify vs rows=1 split-K decode
     let d_v16 = gpu.buffer((16 * heads * dim * 4) as u64).unwrap();
     let d_v1 = gpu.buffer((heads * dim * 4) as u64).unwrap();

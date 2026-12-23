@@ -6121,7 +6121,7 @@ static int muse_gqa_attention_impl(void* handle, const float* q, const void* k_c
         // Prefill fallback path (rows > 16, outside graph capture): tiled online-softmax Flash-GQA
         // using FP16xFP16->FP32 hipblasGemmStridedBatchedEx (RDNA4 WMMA / CUDA Tensor Cores).
         // Keep rows <= 16 (decode & DFlash2 verify up to d15) on split-K TILE_Q=1 for exact greedy parity!
-        if (!d.op_recording && d.blas && rows > 16 && scratch) {
+        if (d.half_gemm && !d.op_recording && d.blas && rows > 16 && scratch) {
             auto a256 = [](size_t v) { return (v + 255) & ~size_t(255); };
             size_t bq_chosen = 0, tk_chosen = 0;
             size_t off_kt = 0, off_vt = 0, off_s = 0, off_p = 0, off_o = 0, off_ml = 0, total_need = 0;

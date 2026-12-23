@@ -505,10 +505,9 @@ pub fn place(
     if need_full > usable_min {
         // 1b. If a large prefill batch pushed a resident model over VRAM, try stepping down the
         //     prefill batch to preserve full-VRAM residency. If full-VRAM still does not fit,
-        //     restore the original batch before spilling KV/FFN to host so host-staged prefill
-        //     does not pay 4x-16x extra PCIe passes at batch 256.
+        //     keep the original batch (capped at 2048 below before spilling) so host-staged
+        //     prefill neither wastes VRAM at 4096+ nor pays 4x extra PCIe passes at 256.
         let mut trial = eng_settings.clone();
-        let mut fitted = false;
         for smaller in [8192usize, 4096, 2048, 1024, 512, 256] {
             if trial.batch <= smaller {
                 continue;
@@ -520,14 +519,20 @@ pub fn place(
                 eng_settings = trial;
                 usable_min = trial_usable;
                 batch = smaller;
-                fitted = true;
                 break;
             }
         }
-        let _ = fitted;
     }
     let (need_full, _) = estimate_vram_bytes(&hp, &files, &eng_settings, parts);
     if need_full > usable_min {
+        // 1c. Before spilling KV/FFN layers to host memory, cap batches above 2048 to 2048 so
+        //     28+ GiB GPUs do not trade ~1 GiB of extra scratch/ring VRAM for extra host-staged
+        //     FFN layers streamed on every decode step.
+        if eng_settings.batch > 2048 {
+            eng_settings.batch = 2048;
+            eng_settings.scratch_bytes = scratch_bytes_for(&hp, parts, 2048, min_vram, settings.half_gemm);
+            usable_min = usable_for(2048);
+        }
         // 2. Spill Full-attention KV cache to mapped pinned host memory first.
         eng_settings.host_kv = true;
         // 3. Spill trailing layers' dense FFN matrices into contiguous pinned host packs streamed via
