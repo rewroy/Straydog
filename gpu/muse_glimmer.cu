@@ -5563,7 +5563,7 @@ bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in
     const LinkTail lt = tail ? *tail : LinkTail{};
 #if defined(__HIPCC__)
     bool all_q4k_soa = (kind == 12 && d.muse_q8_soa);
-    bool all_q8_soa = (kind == 8 && d.muse_q8_soa);
+    bool all_q8_soa = (kind == 8);
     bool all_f16_soa = (kind == 1 && d.muse_q8_soa);
     if (kind == 12 && d.muse_q8_soa) {
         bool can_all = true;
@@ -5595,15 +5595,15 @@ bool launch_dense_q_wmma_group(Device& d, int kind, const DenseWmmaList& list_in
         if (all_q4k_soa && steps == 1 && d.q4k_fast_vec1 && launch_q4k_soa_fp16_vec1(d, list, cols, input, tail, lora)) {
             return true;
         }
-    } else if (kind == 8 && d.muse_q8_soa) {
+    } else if (kind == 8) {
         bool can_all = true;
         bool any_existing_soa = false;
         for (int i = 0; i < list.count; ++i) {
             const bool already = q8_is_soa_range(d, list.items[i].data, list.items[i].rows, cols);
             any_existing_soa |= already;
-            can_all &= already || q8_can_repack_soa(d, list.items[i].data, list.items[i].rows, cols);
+            can_all &= already || (d.muse_q8_soa && q8_can_repack_soa(d, list.items[i].data, list.items[i].rows, cols));
         }
-        if (can_all) {
+        if (can_all && (any_existing_soa || d.muse_q8_soa)) {
             for (int i = 0; i < list.count; ++i) {
                 if (!q8_is_soa_range(d, list.items[i].data, list.items[i].rows, cols)) {
                     all_q8_soa &= q8_maybe_repack_soa(d, list.items[i].data, list.items[i].rows, cols);
@@ -7622,15 +7622,15 @@ __global__ void __launch_bounds__(256) muse_swiglu_half_kernel(
     if (base + 4 <= count) {
         const float4 gv = *reinterpret_cast<const float4*>(gate + base);
         const float4 uv = *reinterpret_cast<const float4*>(up + base);
-        const __half2 h0 = __floats2half2_rn(silu(gv.x) * uv.x, silu(gv.y) * uv.y);
-        const __half2 h1 = __floats2half2_rn(silu(gv.z) * uv.z, silu(gv.w) * uv.w);
+        const __half2 h0 = floats_to_half2_rn_sat(silu(gv.x) * uv.x, silu(gv.y) * uv.y);
+        const __half2 h1 = floats_to_half2_rn_sat(silu(gv.z) * uv.z, silu(gv.w) * uv.w);
         uint2 packed;
         std::memcpy(&packed.x, &h0, 4);
         std::memcpy(&packed.y, &h1, 4);
         *reinterpret_cast<uint2*>(out + base) = packed;
     } else {
         for (size_t j = base; j < count; ++j) {
-            out[j] = __float2half_rn(silu(gate[j]) * up[j]);
+            out[j] = float_to_half_rn_sat(silu(gate[j]) * up[j]);
         }
     }
 }

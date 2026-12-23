@@ -1789,7 +1789,26 @@ template<class M> void dflash2_tap_verify(Device& d, size_t layer, const float* 
 template<class M> void dflash2_tap_prefill(Device& d, size_t layer, const float* hidden, size_t position, size_t first_row, size_t rows) {
     if constexpr (std::is_same_v<M, Qwen38> || std::is_same_v<M, Qwen4>) dflash2_tap_prefill(d, layer, hidden, position, first_row, rows);
 }
+// Largest finite IEEE 754 binary16 magnitude. Saturating out-of-range finite F32 activations before
+// FP16 casts preserves every in-range value bit-for-bit and preserves NaN (never masking upstream bugs),
+// while preventing +/-Inf from poisoning GEMMs, KV caches, or softmax rows with NaN.
+constexpr float half_finite_max = 65504.0f;
+__device__ __forceinline__ float clamp_half_finite(float v) {
+    return isnan(v) ? v : fminf(fmaxf(v, -half_finite_max), half_finite_max);
+}
+__device__ __forceinline__ __half float_to_half_sat(float v) {
+    return __float2half(clamp_half_finite(v));
+}
+__device__ __forceinline__ __half float_to_half_rn_sat(float v) {
+    return __float2half_rn(clamp_half_finite(v));
+}
+__device__ __forceinline__ __half2 floats_to_half2_rn_sat(float a, float b) {
+    return __floats2half2_rn(clamp_half_finite(a), clamp_half_finite(b));
+}
 #if defined(__HIPCC__)
+__device__ __forceinline__ _Float16 float_to_f16_sat(float v) {
+    return _Float16(clamp_half_finite(v));
+}
 // RDNA4 vector types of the expert GEMM (moe_gemm.hpp, compiled in moe.cu) that the attention kernels (sparse_attention_compute.hpp,
 // qsa_prompt_attention.hpp, compiled in kernels.cpp) use as well.
 typedef _Float16 moe_half2 __attribute__((ext_vector_type(2)));

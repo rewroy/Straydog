@@ -146,6 +146,11 @@ impl Entry {
             sidecars.push(Sidecar { kind: Extra::Dflash, label: "DFlash2 drafter", purpose: "faster replies", file: source.asset.name,
                                     download: bytes, kept: bytes, tree: tree(bytes), scratch: 0 });
         }
+        if let Some(source) = bundle::mtp_gguf_source(id)? {
+            let bytes = source.asset.bytes;
+            sidecars.push(Sidecar { kind: Extra::Mtp, label: "MTP drafter", purpose: "faster replies", file: source.asset.name,
+                                    download: bytes, kept: bytes, tree: tree(bytes), scratch: 0 });
+        }
         if let Some(source) = bundle::mmproj_source(id)? {
             let bytes = source.asset.bytes;
             sidecars.push(Sidecar { kind: Extra::Vision, label: "vision encoder", purpose: "image input", file: source.asset.name,
@@ -282,6 +287,7 @@ impl Entry {
                 Extra::Vision => [Some(place.bundle.clone()), place.bundle.parent().map(Path::to_path_buf)].into_iter().flatten()
                     .chain(bundle::mmproj_directories(&place.bundle)).collect(),
                 Extra::Dflash if self.id.is_on_demand() => bundle::dflash_gguf_directories(&place.bundle),
+                Extra::Mtp if self.id.is_on_demand() => bundle::mtp_gguf_directories(&place.bundle),
                 Extra::Mtp | Extra::Dflash => vec![place.drafter.clone()],
             };
             present += places.iter().map(|directory| on_disk(&directory.join(&sidecar.file), sidecar.kept)).max().unwrap_or(0);
@@ -1327,7 +1333,7 @@ pub(crate) mod tests {
 
         assert_eq!(muse_q4.default_extras(), [Extra::Dflash, Extra::Vision]);
         assert_eq!(muse_q8.default_extras(), [Extra::Dflash, Extra::Vision]);
-        assert!(nemo_q4.default_extras().is_empty());
+        assert_eq!(nemo_q4.default_extras(), [Extra::Mtp, Extra::Vision]);
 
         // Muse-Glimmer UD-Q4_K_XL: fits whole in VRAM on one 24 GiB GPU, spills to RAM on 12 GiB, refuses 4 GiB.
         assert_eq!(fit_on(false, &muse_q4, &machine(1, 24 * GIB, 64 * GIB), 262_144), Fit::Vram);

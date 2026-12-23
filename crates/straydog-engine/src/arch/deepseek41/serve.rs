@@ -17,6 +17,8 @@ use super::dspark::Dspark;
 use super::engine::{divided, forward_split, full_snapshot_bytes, pass_row_bytes, score_bytes, verify_split, work_fixed_bytes, Engine, Settings as EngineSettings, Snapshot,
                     ATTENTION_ROWS, EXPANSIONS, OWN_ROWS, TAP_LAYERS, TAP_ROWS};
 use super::Hparams;
+use crate::arch::checkpoints::{checkpoint_gib_env, CheckpointSlots};
+pub use crate::arch::checkpoints::{checkpoint_slots, CHECKPOINTS, CHECKPOINT_BYTES};
 use crate::arch::served::{self, Draw, Placed, Proposal, Session, Settings};
 use crate::bundle;
 use crate::experts::Contents;
@@ -30,26 +32,6 @@ use served::{RESERVE, SCRATCH};
 /// DeepSeek-V4.1 served: its placed engines in a session.
 pub type Model = Session<Engines>;
 
-/// Checkpoints kept, each the whole sequence state where a reply's generation prompt began (a
-/// conversation switched away from comes back from there), one where the last long system prompt
-/// ended (a new conversation with it starts from there).
-pub const CHECKPOINTS: usize = 4;
-
-/// The checkpoints a server keeps ([`CHECKPOINTS`]), or `STRAYDOG_CHECKPOINTS` (2 to 32) for a measurement: a client that runs helpers side
-/// by side (three or more conversations of 50K-130K tokens at once) pushed the others' checkpoints out at four and 2 GiB, and each came
-/// back to the root and read its conversation again (11-26: 44 requests read 1,690,269 new tokens).
-pub fn checkpoint_slots() -> usize {
-    std::env::var("STRAYDOG_CHECKPOINTS").ok().and_then(|value| value.trim().parse::<usize>().ok()).filter(|slots| (2..=32).contains(slots))
-        .unwrap_or(CHECKPOINTS)
-}
-/// Host memory the checkpoints take at most, together and at any moment, up to a context of 262144
-/// tokens (a 20K-token conversation's ~140 MB): the oldest give theirs up before a new one is taken,
-/// and one alone over it is not taken. Enough for one at the full 262144-token context (~0.85 GB: the
-/// compressed rows and index keys are BF16): at 1 GiB a conversation past ~160K tokens kept none, and
-/// each new turn there (the template drops the last reply's reasoning) read the conversation again from
-/// an older checkpoint, 43K tokens in 48 s. A longer context takes more: [`checkpoint_budget`].
-pub const CHECKPOINT_BYTES: u64 = 2 << 30;
-
 /// Host memory the checkpoints of a server with `context` tokens take at most: [`CHECKPOINT_BYTES`], or
 /// when more, room for two at the full context, so that the checkpoint a conversation comes back to is
 /// still held while its next turn's is taken (the oldest give theirs up before a new one is taken). A
@@ -59,8 +41,11 @@ pub const CHECKPOINT_BYTES: u64 = 2 << 30;
 /// what this takes.
 pub fn checkpoint_budget(hp: &Hparams, context: usize) -> u64 {
     // (STRAYDOG_CHECKPOINT_GIB: a larger budget for a measurement, taken from the expert host tier as the default is)
-    let asked = std::env::var("STRAYDOG_CHECKPOINT_GIB").ok().and_then(|value| value.trim().parse::<u64>().ok()).filter(|gib| (1..=64).contains(gib));
-    asked.map_or(CHECKPOINT_BYTES, |gib| gib << 30).max(2 * full_snapshot_bytes(hp, context))
+    checkpoint_gib_env().unwrap_or(CHECKPOINT_BYTES).max(2 * full_snapshot_bytes(hp, context))
+}
+
+fn snapshots_bytes(snapshots: &Vec<Snapshot>) -> u64 {
+    snapshots.iter().map(Snapshot::bytes).sum()
 }
 
 /// VRAM left free on each card, as the runtime reports it, when the spare is lent to the expert
@@ -95,14 +80,8 @@ pub struct Engines {
     devices_per_expert: usize,
     /// The most tokens a verify pass takes (DS41_DRAFTS=0: 1, no drafts).
     verify_rows: usize,
-    /// Per checkpoint slot: each engine's snapshot, if held.
-    saved: Vec<Option<Vec<Snapshot>>>,
-    /// The slots holding one, oldest first.
-    order: Vec<usize>,
-    /// The slot given up last ([`served::Engines::keep_checkpoint`]).
-    kept: Option<usize>,
-    /// Host bytes they may take ([`checkpoint_budget`]).
-    budget: u64,
+    /// Per checkpoint slot: each engine's snapshot, eviction order, kept root slot, and budget ([`checkpoint_budget`]).
+    checkpoints: CheckpointSlots<Vec<Snapshot>>,
     /// The marks of the reply being written ([`served::Engines::mark`]), oldest first, each every engine's: beside the budget,
     /// which they are far below (the window's rows and the tails).
     marked: Vec<Vec<Snapshot>>,
@@ -457,29 +436,29 @@ impl served::Engines for Engines {
     }
 
     fn checkpoints(&self) -> usize {
-        self.saved.len()
+        self.checkpoints.len()
     }
 
     /// A snapshot of every engine's state into host memory, or every engine's back from it.
     fn checkpoint(&mut self, slot: usize, save: bool) -> Result<(), String> {
-        if slot >= self.saved.len() {
+        if slot >= self.checkpoints.len() {
             return Err("no such Straydog checkpoint".into());
         }
         if !save {
-            let snapshots = self.saved[slot].as_ref().ok_or("the Straydog checkpoint was given up")?;
+            let snapshots = self.checkpoints.get(slot).ok_or("the Straydog checkpoint was given up")?;
             let held = self.engines.iter().zip(snapshots).all(|(engine, snapshot)| engine.extends(snapshot));
             let position = snapshots.first().map_or(0, Snapshot::position);
             if held {
                 // Where the held sequence still is: back to it in place (Engine::rewind_to). The copies of the checkpoints
                 // above it are made first (the sequence goes below them); its own and those below may go on later.
                 self.finish_checkpoints_above(position)?;
-                let snapshots = self.saved[slot].as_ref().ok_or("the Straydog checkpoint was given up")?;
+                let snapshots = self.checkpoints.get(slot).ok_or("the Straydog checkpoint was given up")?;
                 self.engines.iter_mut().zip(snapshots).try_for_each(|(engine, snapshot)| engine.rewind_to(snapshot))?;
             } else {
                 // (the restore takes the devices' buffers from under the copies still to be made)
                 self.finish_checkpoints(usize::MAX)?;
                 self.hold_pending();
-                let snapshots = self.saved[slot].as_ref().ok_or("the Straydog checkpoint was given up")?;
+                let snapshots = self.checkpoints.get(slot).ok_or("the Straydog checkpoint was given up")?;
                 self.engines.iter_mut().zip(snapshots).try_for_each(|(engine, snapshot)| engine.restore(snapshot))?;
             }
             // (the history of the sequence restored, else none: it refills as the sequence goes on)
@@ -500,14 +479,14 @@ impl served::Engines for Engines {
     }
 
     fn checkpoint_captured(&mut self, slot: usize) -> Result<(), String> {
-        if slot >= self.saved.len() {
+        if slot >= self.checkpoints.len() {
             return Err("no such Straydog checkpoint".into());
         }
         self.save_snapshots(slot, true)
     }
 
     fn keep_checkpoint(&mut self, slot: Option<usize>) {
-        self.kept = slot;
+        self.checkpoints.set_kept(slot);
     }
 
     /// A mark of every engine's state ([`Engine::mark_into`]) in the place of the oldest of [`served::MARKS`], or every
@@ -546,7 +525,7 @@ impl served::Engines for Engines {
     }
 
     fn holds(&self, slot: usize) -> bool {
-        self.saved.get(slot).is_some_and(Option::is_some)
+        self.checkpoints.holds(slot)
     }
 
     fn state_bytes(&self, tokens: usize) -> u64 {
@@ -554,7 +533,7 @@ impl served::Engines for Engines {
     }
 
     fn checkpoint_bytes(&self, slot: usize) -> u64 {
-        self.saved.get(slot).into_iter().flatten().flatten().map(Snapshot::bytes).sum()
+        self.checkpoints.bytes_at(slot, snapshots_bytes)
     }
 
     /// Every engine's snapshot in checkpoint `slot` (its copy finished first), as [the engines' count, then each one's bytes' length and bytes].
@@ -563,7 +542,7 @@ impl served::Engines for Engines {
             return Err("the Straydog checkpoint was given up".into());
         }
         self.finish_checkpoints(usize::MAX)?;
-        let snapshots = self.saved[slot].as_ref().ok_or("the Straydog checkpoint was given up")?;
+        let snapshots = self.checkpoints.get(slot).ok_or("the Straydog checkpoint was given up")?;
         let mut out = (snapshots.len() as u64).to_le_bytes().to_vec();
         for snapshot in snapshots {
             let bytes = snapshot.to_bytes()?;
@@ -576,7 +555,7 @@ impl served::Engines for Engines {
     /// Another start's [`export_checkpoint`](Self::export_checkpoint) into checkpoint `slot`: each engine's snapshot checked against it
     /// (Engine::check_snapshot), the budget making room as a save does. Without its drafter's rings: drafting starts cold.
     fn import_checkpoint(&mut self, slot: usize, bytes: &[u8], tokens: &[u32]) -> Result<usize, String> {
-        if slot >= self.saved.len() {
+        if slot >= self.checkpoints.len() {
             return Err("no such Straydog checkpoint".into());
         }
         let cut = || "a kept conversation cut short".to_string();
@@ -602,17 +581,11 @@ impl served::Engines for Engines {
         }
         // (room as a save makes it, the slot's own state given up with it: the oldest give theirs up, the kept slot last; nothing
         // changes until it is known to fit)
-        let required: u64 = snapshots.iter().map(Snapshot::bytes).sum();
-        let kept = self.kept.filter(|&kept| kept != slot);
-        let held: Vec<(usize, u64)> = self.order.iter().filter(|&&held| held != slot && Some(held) != kept)
-            .chain(kept.iter().filter(|kept| self.order.contains(kept)))
-            .map(|&held| (held, self.saved[held].iter().flatten().map(Snapshot::bytes).sum())).collect();
-        let given_up = evictions(&held, required, self.budget).ok_or("a kept conversation larger than the checkpoints' budget")?;
-        self.saved[slot] = None;
-        self.order.retain(|&held| held != slot);
-        for oldest in given_up {
-            self.saved[oldest] = None;
-            self.order.retain(|&held| held != oldest);
+        let required = snapshots_bytes(&snapshots);
+        let given_up = self.checkpoints.plan_evictions(slot, required, snapshots_bytes)
+            .ok_or("a kept conversation larger than the checkpoints' budget")?;
+        self.checkpoints.take(slot);
+        for (oldest, _) in self.checkpoints.evict(&given_up) {
             if let Some(drafting) = self.drafting.as_mut() {
                 drafting.rings[oldest] = None;
             }
@@ -620,28 +593,9 @@ impl served::Engines for Engines {
         if let Some(drafting) = self.drafting.as_mut() {
             drafting.rings[slot] = None;
         }
-        self.saved[slot] = Some(snapshots);
-        self.order.push(slot);
+        self.checkpoints.insert(slot, snapshots);
         Ok(position)
     }
-}
-
-/// The checkpoints (slots with their bytes, oldest first) that give theirs up so one of `required`
-/// bytes fits within `cap` with the rest; None when it alone does not (it is not kept).
-fn evictions(held: &[(usize, u64)], required: u64, cap: u64) -> Option<Vec<usize>> {
-    if required > cap {
-        return None;
-    }
-    let mut total = required + held.iter().map(|(_, bytes)| bytes).sum::<u64>();
-    let mut given_up = Vec::new();
-    for &(slot, bytes) in held {
-        if total <= cap {
-            break;
-        }
-        total -= bytes;
-        given_up.push(slot);
-    }
-    Some(given_up)
 }
 
 impl Engines {
@@ -727,15 +681,14 @@ impl Engines {
     /// whether none is left. One whose copy fails is given up (the error returned).
     fn finish_checkpoints(&mut self, most: usize) -> Result<bool, String> {
         let mut left = most;
-        for slot in 0..self.saved.len() {
-            let Some(snapshots) = self.saved[slot].as_mut() else { continue };
+        for slot in 0..self.checkpoints.len() {
+            let Some(snapshots) = self.checkpoints.get_mut(slot) else { continue };
             let copied = self.engines.iter_mut().zip(snapshots.iter_mut())
                 .try_fold(0, |copied, (engine, snapshot)| Ok::<_, String>(copied + engine.finish_snapshot(snapshot, left - copied)?));
             match copied {
                 Ok(copied) => left -= copied,
                 Err(error) => {
-                    self.saved[slot] = None;
-                    self.order.retain(|&held| held != slot);
+                    self.checkpoints.take(slot);
                     if let Some(drafting) = self.drafting.as_mut() {
                         drafting.rings[slot] = None;
                     }
@@ -746,7 +699,7 @@ impl Engines {
                 break;
             }
         }
-        Ok(!self.saved.iter().flatten().flatten().any(Snapshot::pending))
+        Ok(!self.checkpoints.iter().flatten().any(Snapshot::pending))
     }
 
     /// Save every engine's state, the held one's or ([`served::Engines::checkpoint_captured`]) the one the last pass kept at the
@@ -756,21 +709,14 @@ impl Engines {
         // Always clear the target slot (and its DSpark rings) even if the new snapshot exceeds the
         // budget so `Engines::holds(slot)` never reports a stale snapshot from an earlier conversation
         // under the new slot metadata, while leaving all other slots intact when returning early.
-        let mut reuse = self.saved[slot].take();
-        self.order.retain(|&held| held != slot);
+        let mut reuse = self.checkpoints.take(slot);
         if let Some(drafting) = self.drafting.as_mut() {
             drafting.rings[slot] = None;
         }
         let required: u64 = self.engines.iter().map(Engine::snapshot_bytes).sum();
-        let kept = self.kept.filter(|&kept| kept != slot);
-        let held: Vec<(usize, u64)> = self.order.iter().filter(|&&held| Some(held) != kept)
-            .chain(kept.iter().filter(|kept| self.order.contains(kept)))
-            .map(|&held| (held, self.saved[held].iter().flatten().map(Snapshot::bytes).sum())).collect();
-        let Some(given_up) = evictions(&held, required, self.budget) else { return Ok(()) };
-        for oldest in given_up {
-            let freed = self.saved[oldest].take();
-            reuse = reuse.or(freed);
-            self.order.retain(|&held| held != oldest);
+        let Some(given_up) = self.checkpoints.plan_evictions(slot, required, snapshots_bytes) else { return Ok(()) };
+        for (oldest, freed) in self.checkpoints.evict(&given_up) {
+            reuse = reuse.or(Some(freed));
             if let Some(drafting) = self.drafting.as_mut() {
                 drafting.rings[oldest] = None;
             }
@@ -793,8 +739,7 @@ impl Engines {
                 });
             }
         }
-        self.saved[slot] = Some(snapshots);
-        self.order.push(slot);
+        self.checkpoints.insert(slot, snapshots);
         Ok(())
     }
 
@@ -802,16 +747,15 @@ impl Engines {
     /// reaching that far writes over ([`Engine::finish_snapshot_below`]), as after a reset. One whose
     /// copy fails is given up.
     fn finish_checkpoints_below(&mut self, tokens: usize) -> Result<(), String> {
-        for slot in 0..self.saved.len() {
-            let Some(snapshots) = self.saved[slot].as_mut() else { continue };
+        for slot in 0..self.checkpoints.len() {
+            let Some(snapshots) = self.checkpoints.get_mut(slot) else { continue };
             if !snapshots.iter().any(Snapshot::pending) {
                 continue;
             }
             let copied = self.engines.iter_mut().zip(snapshots.iter_mut())
                 .try_for_each(|(engine, snapshot)| engine.finish_snapshot_below(snapshot, engine.position() + tokens));
             if let Err(error) = copied {
-                self.saved[slot] = None;
-                self.order.retain(|&held| held != slot);
+                self.checkpoints.take(slot);
                 if let Some(drafting) = self.drafting.as_mut() {
                     drafting.rings[slot] = None;
                 }
@@ -826,7 +770,7 @@ impl Engines {
     /// being copied reach ([`Engine::hold_state`]).
     fn hold_pending(&mut self) {
         for (index, engine) in self.engines.iter_mut().enumerate() {
-            let reach = self.saved.iter().flatten().filter_map(|snapshots| snapshots.get(index))
+            let reach = self.checkpoints.iter().filter_map(|snapshots| snapshots.get(index))
                 .filter(|snapshot| snapshot.pending()).map(Snapshot::position).max().unwrap_or(0);
             engine.hold_state(reach);
         }
@@ -835,16 +779,15 @@ impl Engines {
     /// [`Engines::finish_checkpoints`] of the checkpoints taken above `position` alone: those a sequence
     /// going back to it leaves (the others' rows stay on the devices). One whose copy fails is given up.
     fn finish_checkpoints_above(&mut self, position: usize) -> Result<(), String> {
-        for slot in 0..self.saved.len() {
-            let Some(snapshots) = self.saved[slot].as_mut() else { continue };
+        for slot in 0..self.checkpoints.len() {
+            let Some(snapshots) = self.checkpoints.get_mut(slot) else { continue };
             if snapshots.first().is_none_or(|snapshot| snapshot.position() <= position) {
                 continue;
             }
             let copied = self.engines.iter_mut().zip(snapshots.iter_mut())
                 .try_for_each(|(engine, snapshot)| engine.finish_snapshot(snapshot, usize::MAX).map(drop));
             if let Err(error) = copied {
-                self.saved[slot] = None;
-                self.order.retain(|&held| held != slot);
+                self.checkpoints.take(slot);
                 if let Some(drafting) = self.drafting.as_mut() {
                     drafting.rings[slot] = None;
                 }
@@ -871,7 +814,7 @@ impl Engines {
     /// Tests only: let the checkpoints take at most `bytes` (a budget too low for one).
     #[doc(hidden)]
     pub fn limit_checkpoints(&mut self, bytes: u64) {
-        self.budget = bytes;
+        self.checkpoints.set_budget(bytes);
     }
 
     /// Diagnostics: every engine's sequence state ([`Engine::state_on`]) on each of its devices,
@@ -1285,13 +1228,13 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
     let special = |text: &str| files.header.metadata.get("tokenizer.ggml.tokens").and_then(|tokens| tokens.array())
         .and_then(|tokens| tokens.iter().position(|token| token.text() == Some(text)))
         .map(|id| id as u32);
-    let (turn_start, root_end) = (special("<｜Assistant｜>"), special("<｜User｜>"));
+    let (turn_start, root_end) = (special("<｜Assistant｜>"), special("<｜User｜>").into_iter().collect());
     let drafts = std::env::var_os("DS41_DRAFTS").is_none_or(|value| value != "0");
     let verify_rows = if drafts { engines.iter().map(Engine::verify_rows).min().unwrap_or(1) } else { 1 };
     Ok(Session::new(Placed {
         engines: Engines { engines, devices_per_expert: groups[0].0.len(), verify_rows,
-                           saved: (0..checkpoint_slots()).map(|_| None).collect(), order: Vec::new(), kept: None,
-                           budget: checkpoints, marked: Vec::new(), step: CHECKPOINT_STEP, files, drafting, vision_read: false },
+                           checkpoints: CheckpointSlots::new(checkpoint_slots(), checkpoints),
+                           marked: Vec::new(), step: CHECKPOINT_STEP, files, drafting, vision_read: false },
         files, vocabulary: hp.vocabulary, layers, experts: hp.experts, context: settings.context, batch,
         end: vec![end], turn_start, root_end, card, placement, state_bytes,
         load_seconds: [("open".to_string(), open_seconds), ("read and place".to_string(), place_seconds)].into_iter().chain(startup).collect(),
@@ -1300,6 +1243,7 @@ pub fn place(root: &Path, id: bundle::Id, data_dir: &Path, settings: &Settings,
 
 #[cfg(test)]
 mod tests {
+    use crate::arch::checkpoints::evictions;
     use super::super::engine::snapshot_bytes;
     use super::super::{Compressed, Gating, Layer, Rope};
     use super::*;
@@ -1319,26 +1263,6 @@ mod tests {
             index_heads: 64, index_dim: 128, index_top_k: 512, candidates: None, hc: 1, sinkhorn_iterations: 1, hc_eps: 1e-6,
             compressed_rope: rope.clone(), rope, engram: None, layers,
         }
-    }
-
-    /// A checkpoint at the full 262144-token context (DeepSeek-V4.1's 40 layers, sources 2, 8, 14
-    /// at ratio 2 and 20 at ratio 1) fits the budget: the oldest give theirs up for it, no more.
-    /// One over the budget alone is not taken, and none given up for it.
-    #[test]
-    fn a_full_context_checkpoint_fits_and_one_over_the_budget_is_not_taken() {
-        let position = 262_144;
-        let groups = [position / 2, position / 2, position / 2, position];
-        let full = snapshot_bytes(position, 128, 40, 512, 128, &groups, position);
-        // (the compressed rows and index keys BF16: 0.85 GB)
-        assert!(full > 768 << 20 && full < 1 << 30, "{full}");
-        let held = [(0, 700 << 20), (1, 300 << 20), (2, 300 << 20)];
-        assert_eq!(evictions(&held, full, CHECKPOINT_BYTES), Some(vec![0]));
-        let small = snapshot_bytes(4096, 128, 40, 512, 128, &[2048, 2048, 2048, 4096], 4096);
-        assert!(small < 64 << 20, "{small}");
-        assert_eq!(evictions(&held, small, CHECKPOINT_BYTES), Some(vec![]));
-        assert_eq!(evictions(&held, 1400 << 20, CHECKPOINT_BYTES), Some(vec![0]));
-        assert_eq!(evictions(&held, CHECKPOINT_BYTES, CHECKPOINT_BYTES), Some(vec![0, 1, 2]));
-        assert_eq!(evictions(&held, CHECKPOINT_BYTES + 1, CHECKPOINT_BYTES), None);
     }
 
     /// The checkpoints' budget is 2 GiB up to a context of 262144 tokens, so that today's servers are as they were, and grows with the

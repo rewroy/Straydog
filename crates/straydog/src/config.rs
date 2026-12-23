@@ -99,7 +99,7 @@ pub struct Options {
     /// Model bundle: its directory (the pinned GGUF shards and tokenizer files of one quantization) or one of its shards
     #[arg(short = 'm', long, env = "STRAYDOG_MODEL", value_name = "PATH")]
     pub model: Option<PathBuf>,
-    /// The bundle's model: Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash-1214, Qwen4-35B-A3B or Inkling-2-Mini, or DeepSeek-V4.1-Flash-1017 where it is installed (setup offers it no more) [default: detected from its files]
+    /// The bundle's model: DeepSeek-V4.1-Flash-1214, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Muse-Glimmer-1.5-30B, or NemoChonk-Nano-95B-A7B-Preview (or retired Inkling-2-Mini / DeepSeek-V4.1-Flash-1017 where installed) [default: detected from its files]
     #[arg(long = "model-name", env = "STRAYDOG_MODEL_NAME", value_name = "NAME")]
     pub model_name: Option<String>,
     /// The bundle's provider, who quantized the model: ISTA-DASLab or Unsloth [default: detected from its files]
@@ -121,7 +121,7 @@ pub struct Options {
     /// Qwen3.8-Flash-Next's MTP or DFlash2 drafter: its directory or its GGUF file (also -md). Qwen4-35B-A3B drafts with the MTP layer its own GGUF holds, without this option (--draft-max 0 turns it off). DeepSeek-V4.1's DSpark drafter takes no option: it drafts when its files sit beside the bundle (`straydog setup` puts them there; DS41_DSPARK=0 leaves it out)
     #[arg(long = "model-draft", env = "STRAYDOG_MODEL_DRAFT", value_name = "PATH")]
     pub model_draft: Option<PathBuf>,
-    /// Qwen3.8-Flash-Next's vision encoder and projector, mmproj-Qwen3.8-Flash-Next-BF16.gguf: it reads images with it [default: a mmproj-*.gguf in the model's directory or the one above it]. DeepSeek-V4.1 keeps its own beside its shards
+    /// Vision encoder and projector GGUF (Qwen3.8/Qwen4, Muse-Glimmer, or NemoChonk): it reads images with it [default: auto-discovered mmproj*.gguf in the model's directory, mmproj/, or parent]. DeepSeek-V4.1 keeps its own beside its shards
     #[arg(long = "mmproj", env = "STRAYDOG_MODEL_VISION", value_name = "FILE")]
     pub model_vision: Option<PathBuf>,
     /// Muse-Glimmer: a LoRA adapter, a GGUF file of `general.type = adapter`, added at strength 1 (repeat for more than one). Its terms on attn_output, ffn_down and the token embedding are added to those weights' outputs, the weights left as they are; an adapter that changes any other weight is refused
@@ -133,7 +133,7 @@ pub struct Options {
     /// Speculative drafts per pass, 0 turns speculation off (DeepSeek-V4.1's and Inkling-2-Mini's DSpark drafter too) [default: 7 with DFlash2, 11 with Muse-Glimmer DFlash2, 3 with MTP]
     #[arg(long, env = "STRAYDOG_DRAFT_MAX", value_name = "N", value_parser = clap::value_parser!(u8).range(0..=15))]
     pub draft_max: Option<u8>,
-    /// Context in tokens, at most the model's own: Qwen3.8-Flash-Next's and Qwen4-35B-A3B's 262144, DeepSeek-V4.1-Flash's and Inkling-2-Mini's 1048576 [default: 262144]
+    /// Context in tokens, at most the model's own: Qwen3.8-Flash-Next's and Qwen4-35B-A3B's 262144, DeepSeek-V4.1-Flash's, Inkling-2-Mini's, Muse-Glimmer-1.5-30B's, and NemoChonk-Nano-95B-A7B-Preview's 1048576 [default: 262144]
     #[arg(short = 'c', long, env = "STRAYDOG_CTX_SIZE", value_name = "N")]
     pub ctx_size: Option<u32>,
     /// Prefill batch [default: 1024, 4096 with 48 GiB or more of GPU budget, Qwen4-35B-A3B alone on one RDNA4 GPU of 24 GiB or more 2048; DeepSeek-V4.1: the largest whose pass buffers take at most an eighth of a GPU's budget, 8192 down to 256, or on a card of 24 GiB or more a third of it, 32768 or 16384]
@@ -214,7 +214,7 @@ pub struct Options {
     /// Host memory for routed experts outside VRAM, in GiB, for a bundle read on demand [default: what Straydog's other host memory leaves of 85% of the host memory]
     #[arg(long, env = "STRAYDOG_EXPERT_RAM", value_name = "GIB")]
     pub expert_ram: Option<f64>,
-    /// Windows: keep the state of the first request's system block (the system prompt with its tools), sealed for the user, in the data directory, and take the next start's first request from it [default: true; `prefix_cache = false` in the config file, or --no-prefix-cache]
+    /// Windows and Linux: keep the state of the first request's system block (the system prompt with its tools), sealed for the user, in the data directory, and take the next start's first request from it [default: true; `prefix_cache = false` in the config file, or --no-prefix-cache]
     #[arg(skip)]
     pub prefix_cache: Option<bool>,
     /// Keep no state of the system block on the drive (see `prefix_cache`)
@@ -623,7 +623,7 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
             if is_dflash2 { "" } else { " (up to 7 with a DFlash2 drafter)" }
         ));
     }
-    if on_demand && !muse && options.model_vision.is_some() {
+    if on_demand && !muse && !nemochonk && options.model_vision.is_some() {
         return Err(format!("the {id} bundle keeps its own vision encoder beside its shards: it takes no --mmproj"));
     }
     let mut lora = Vec::new();
@@ -657,6 +657,7 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     let model_vision = match options.model_vision {
         Some(path) => Some(path.canonicalize().map_err(|exc| format!("vision encoder {}: {exc}", path.display()))?),
         None if muse => straydog_engine::muse_vision::find_mmproj(&model),
+        None if nemochonk => straydog_engine::nemo_vision::find_mmproj(&model),
         None if on_demand => None,
         None => bundle::qwen_vision_in(&model, id.model),
     };

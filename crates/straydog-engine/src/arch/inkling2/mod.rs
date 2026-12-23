@@ -32,52 +32,19 @@ pub const END_SAMPLING: u32 = 200006;
 pub const END_MESSAGE: u32 = 200010;
 /// Placeholder token (`<|unused_200054|>`) substituted for synthetic image-position ids (`>= IMAGE_TOKEN`) before embedding lookup.
 pub const IMAGE_PLACEHOLDER: u32 = 200054;
-/// Sequence-state checkpoints kept in host memory (root + recent turns), overrideable with `STRAYDOG_CHECKPOINTS` (2..=32).
-pub const CHECKPOINTS: usize = 4;
-/// Default host-memory budget shared by all kept checkpoints (2 GiB), overrideable with `STRAYDOG_CHECKPOINT_GIB` (1..=64).
-pub const CHECKPOINT_BYTES: u64 = 2 << 30;
-
-/// Number of checkpoint slots kept for Inkling-2-Mini.
-pub fn checkpoint_slots() -> usize {
-    std::env::var("STRAYDOG_CHECKPOINTS")
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .filter(|slots| (2..=32).contains(slots))
-        .unwrap_or(CHECKPOINTS)
-}
+use crate::arch::checkpoints::{checkpoint_gib_env, CheckpointSlots};
+pub use crate::arch::checkpoints::{checkpoint_slots, CHECKPOINTS, CHECKPOINT_BYTES};
 
 /// Host-memory budget for Inkling-2-Mini checkpoints: `STRAYDOG_CHECKPOINT_GIB` if set, else [`CHECKPOINT_BYTES`]
 /// capped to a quarter of host RAM (with a 512 MiB floor) so tight-RAM partial placements stay safe.
 pub fn checkpoint_budget(host_memory_bytes: u64) -> u64 {
-    if let Some(gib) = std::env::var("STRAYDOG_CHECKPOINT_GIB")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|gib| (1..=64).contains(gib))
-    {
-        return gib << 30;
+    if let Some(bytes) = checkpoint_gib_env() {
+        return bytes;
     }
     if host_memory_bytes == 0 {
         return CHECKPOINT_BYTES;
     }
     CHECKPOINT_BYTES.min((host_memory_bytes / 4).max(512 << 20))
-}
-
-/// Checkpoint slots (oldest first, with the kept root slot last) to evict so a new snapshot of `required` bytes fits within `cap`.
-/// Returns `None` if `required` alone exceeds `cap`.
-fn evictions(held: &[(usize, u64)], required: u64, cap: u64) -> Option<Vec<usize>> {
-    if required > cap {
-        return None;
-    }
-    let mut total = required + held.iter().map(|(_, bytes)| bytes).sum::<u64>();
-    let mut given_up = Vec::new();
-    for &(slot, bytes) in held {
-        if total <= cap {
-            break;
-        }
-        total -= bytes;
-        given_up.push(slot);
-    }
-    Some(given_up)
 }
 
 /// Serialized whole-sequence state for one checkpoint slot across all GPU parts (and optional DSpark drafter).
@@ -440,10 +407,7 @@ pub struct Engines {
     last_verify_pos: usize,
     last_verify_len: usize,
     verify_started: Option<Instant>,
-    saved: Vec<Option<InkSnapshot>>,
-    order: Vec<usize>,
-    kept: Option<usize>,
-    budget: u64,
+    checkpoints: CheckpointSlots<InkSnapshot>,
     hidden: usize,
     images: Vec<(usize, std::sync::Arc<Vec<f32>>)>,
 }
@@ -560,17 +524,6 @@ impl Engines {
             // SAFETY: live engine on its device; count=0 clears without dereferencing pointers.
             unsafe { ffi::sd_ink_set_image_rows(gpu.handle(), engine, std::ptr::null(), std::ptr::null(), 0) };
         }
-    }
-
-    /// Held checkpoints ordered oldest-first with the kept root slot last (excluding `exclude`).
-    fn eviction_order(&self, exclude: usize) -> Vec<(usize, u64)> {
-        let kept = self.kept.filter(|&k| k != exclude);
-        self.order
-            .iter()
-            .filter(|&&held| held != exclude && Some(held) != kept)
-            .chain(kept.iter().filter(|k| self.order.contains(k)))
-            .map(|&held| (held, self.saved[held].as_ref().map_or(0, InkSnapshot::bytes)))
-            .collect()
     }
 }
 
@@ -726,7 +679,7 @@ impl served::Engines for Engines {
     }
 
     fn checkpoints(&self) -> usize {
-        self.saved.len()
+        self.checkpoints.len()
     }
 
     fn whole_checkpoints(&self) -> bool {
@@ -734,15 +687,15 @@ impl served::Engines for Engines {
     }
 
     fn holds(&self, slot: usize) -> bool {
-        self.saved.get(slot).is_some_and(Option::is_some)
+        self.checkpoints.holds(slot)
     }
 
     fn keep_checkpoint(&mut self, slot: Option<usize>) {
-        self.kept = slot;
+        self.checkpoints.set_kept(slot);
     }
 
     fn checkpoint_bytes(&self, slot: usize) -> u64 {
-        self.saved.get(slot).and_then(Option::as_ref).map_or(0, InkSnapshot::bytes)
+        self.checkpoints.bytes_at(slot, InkSnapshot::bytes)
     }
 
     fn state_bytes(&self, tokens: usize) -> u64 {
@@ -750,11 +703,11 @@ impl served::Engines for Engines {
     }
 
     fn checkpoint(&mut self, slot: usize, save: bool) -> Result<(), String> {
-        if slot >= self.saved.len() {
+        if slot >= self.checkpoints.len() {
             return Err("no such Straydog checkpoint".into());
         }
         if !save {
-            let snap = self.saved[slot].as_ref().ok_or("the Straydog checkpoint was given up")?;
+            let snap = self.checkpoints.get(slot).ok_or("the Straydog checkpoint was given up")?;
             let pos = snap.position;
             if snap.parts.len() != self.engines.len() {
                 return Err("Inkling checkpoint engine count mismatch".into());
@@ -782,18 +735,13 @@ impl served::Engines for Engines {
             return Ok(());
         }
         // Save: free the target slot and any evicted older slots before allocating new host buffers.
-        self.saved[slot] = None;
-        self.order.retain(|&held| held != slot);
+        self.checkpoints.take(slot);
         let pos = self.position;
         let required = self.snapshot_bytes_at(pos)?;
-        let held = self.eviction_order(slot);
-        let Some(given_up) = evictions(&held, required, self.budget) else {
+        let Some(given_up) = self.checkpoints.plan_evictions(slot, required, InkSnapshot::bytes) else {
             return Ok(());
         };
-        for oldest in given_up {
-            self.saved[oldest] = None;
-            self.order.retain(|&held| held != oldest);
-        }
+        self.checkpoints.evict(&given_up);
         let mut parts = Vec::with_capacity(self.engines.len());
         for (gpu, &engine) in self.gpus.iter().zip(&self.engines) {
             let mut need = 0u64;
@@ -815,18 +763,17 @@ impl served::Engines for Engines {
             Some(drafter) => Some(drafter.snapshot_save(pos)?),
             None => None,
         };
-        self.saved[slot] = Some(InkSnapshot { position: pos, parts, dspark });
-        self.order.push(slot);
+        self.checkpoints.insert(slot, InkSnapshot { position: pos, parts, dspark });
         Ok(())
     }
 
     fn export_checkpoint(&mut self, slot: usize) -> Result<Vec<u8>, String> {
-        let snap = self.saved.get(slot).and_then(Option::as_ref).ok_or("the Straydog checkpoint was given up")?;
+        let snap = self.checkpoints.get(slot).ok_or("the Straydog checkpoint was given up")?;
         Ok(snap.encode())
     }
 
     fn import_checkpoint(&mut self, slot: usize, bytes: &[u8], tokens: &[u32]) -> Result<usize, String> {
-        if slot >= self.saved.len() {
+        if slot >= self.checkpoints.len() {
             return Err("no such Straydog checkpoint".into());
         }
         let (part_slices, ds_slice) = InkSnapshot::decode(bytes, self.engines.len(), self.drafter.is_some())?;
@@ -848,22 +795,16 @@ impl served::Engines for Engines {
         }
         let required: u64 = part_slices.iter().map(|p| p.len() as u64).sum::<u64>()
             + ds_slice.map_or(0, |d| d.len() as u64);
-        let held = self.eviction_order(slot);
-        let given_up = evictions(&held, required, self.budget)
+        let given_up = self.checkpoints.plan_evictions(slot, required, InkSnapshot::bytes)
             .ok_or("a kept conversation larger than the checkpoints' budget")?;
-        self.saved[slot] = None;
-        self.order.retain(|&held| held != slot);
-        for oldest in given_up {
-            self.saved[oldest] = None;
-            self.order.retain(|&held| held != oldest);
-        }
+        self.checkpoints.take(slot);
+        self.checkpoints.evict(&given_up);
         let snapshot = InkSnapshot {
             position: tokens.len(),
             parts: part_slices.into_iter().map(|s| s.to_vec()).collect(),
             dspark: ds_slice.map(|s| s.to_vec()),
         };
-        self.saved[slot] = Some(snapshot);
-        self.order.push(slot);
+        self.checkpoints.insert(slot, snapshot);
         Ok(tokens.len())
     }
 }
@@ -1291,10 +1232,7 @@ pub fn place_with_vision_reserve(
         last_verify_pos: 0,
         last_verify_len: 0,
         verify_started: None,
-        saved: (0..checkpoint_slots()).map(|_| None).collect(),
-        order: Vec::new(),
-        kept: None,
-        budget: checkpoint_budget(settings.host_memory_bytes),
+        checkpoints: CheckpointSlots::new(checkpoint_slots(), checkpoint_budget(settings.host_memory_bytes)),
         hidden,
         images: Vec::new(),
     };
@@ -1408,7 +1346,7 @@ pub fn place_with_vision_reserve(
         batch,
         end: vec![END_SAMPLING],
         turn_start: Some(END_MESSAGE),
-        root_end: Some(MESSAGE_USER),
+        root_end: vec![MESSAGE_USER],
         card: served::card(&header)?,
         placement,
         state_bytes,
@@ -1460,15 +1398,6 @@ mod tests {
         // UD-Q8_K_XL: dense ~3.01 GiB, max 1 layer ~1.90 GiB, 16K ctx
         let q8_min = partial_min_vram(3082 << 20, 1946 << 20, state_per_pos, 16_384);
         assert!(q8_min < 7 << 30, "q8 partial min {q8_min} should be < 7 GiB");
-    }
-
-    #[test]
-    fn checkpoint_eviction_keeps_root_last_and_rejects_oversized() {
-        // Older turns evicted before root (placed at end of `held`).
-        let held = vec![(1, 400 << 20), (2, 500 << 20), (0, 400 << 20)];
-        let drop = evictions(&held, 900 << 20, 1500 << 20).expect("fits after evicting oldest");
-        assert_eq!(drop, vec![1, 2], "evict older turns first, preserve kept root slot 0");
-        assert!(evictions(&held, 2000 << 20, 1500 << 20).is_none(), "single snapshot over cap rejected");
     }
 
     #[test]

@@ -38,7 +38,7 @@ __global__ void qwen_vision_layer_norm(const float* x, const float* weight, cons
     }
     const float scale = rsqrtf(partial[0] / float(width) + eps);
     for (size_t i = threadIdx.x; i < width; i += blockDim.x)
-        out[size_t(blockIdx.x) * width + i] = __float2half((row[i] - mean) * scale * weight[i] + bias[i]);
+        out[size_t(blockIdx.x) * width + i] = float_to_half_sat((row[i] - mean) * scale * weight[i] + bias[i]);
 }
 
 // q and k (F32) and v (FP16) of each head ([heads][patches][dim]) from the projection ([patches][3][heads][dim], F32) and its bias: q
@@ -63,8 +63,8 @@ __global__ void qwen_vision_rope_split(const float* qkv, const float* bias, cons
         target[out] = (a * c - b * s) * scale;
         target[out + rope] = (b * c + a * s) * scale;
     }
-    v[out] = __float2half(row[2 * width + at] + bias[2 * width + at]);
-    v[out + rope] = __float2half(row[2 * width + at + rope] + bias[2 * width + at + rope]);
+    v[out] = float_to_half_sat(row[2 * width + at] + bias[2 * width + at]);
+    v[out + rope] = float_to_half_sat(row[2 * width + at + rope] + bias[2 * width + at + rope]);
 }
 
 // gelu_pytorch_tanh of each value plus its column's bias, into FP16.
@@ -73,7 +73,7 @@ __global__ void qwen_vision_gelu_tanh(const float* x, const float* bias, size_t 
     if (i >= rows * width) return;
     const float value = x[i] + bias[i % width];
     const float inner = 0.7978845608f * (value + 0.044715f * value * value * value);
-    out[i] = __float2half(0.5f * value * (1.0f + tanhf(inner)));
+    out[i] = float_to_half_sat(0.5f * value * (1.0f + tanhf(inner)));
 }
 
 // Rows of a block's FFN a product takes at a time.

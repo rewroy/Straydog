@@ -196,6 +196,11 @@ impl Api {
         matches!(self.engine.state(), EngineState::Ready { placement, .. } if placement["latest_reminder"] == true)
     }
 
+    /// Whether this model's reply markup streams in-progress tool-call pieces (`straydog.tool_writing`).
+    fn tool_writing(&self) -> bool {
+        self.config.markup.supports_tool_writing()
+    }
+
     /// Whether the model's chat template takes a system message after the first, where the conversation has it: a client's own notes go so
     /// where it does, and as the user's where it does not (Qwen3.8's refuses one). None until the model is ready, or where the worker did not say.
     fn system_after_first(&self) -> Option<bool> {
@@ -378,7 +383,7 @@ async fn models(State(api): State<Arc<Api>>, headers: HeaderMap) -> Result<Json<
     api.authorize(&headers)?;
     let config = &api.config;
     let mut meta = json!({"n_ctx": config.context, "quantization": config.quantization, "ready": false, "vision": api.vision(),
-                          "suppress": [NOT_CP932_HAN], "tool_writing": true, "reasoning_off": true, "image_digests": true,
+                          "suppress": [NOT_CP932_HAN], "tool_writing": api.tool_writing(), "reasoning_off": true, "image_digests": true,
                           "latest_reminder": api.reminders(), "system_after_first": api.system_after_first()});
     if let EngineState::Ready { context, placement, .. } = api.engine.state() {
         meta["n_ctx"] = context.into();
@@ -399,7 +404,7 @@ async fn props(State(api): State<Arc<Api>>, headers: HeaderMap) -> Result<Json<s
         // (what a chat completion's `suppress` may name)
         "suppress": [NOT_CP932_HAN],
         // (a streamed chat completion with tools may ask for the calls as they are written: `straydog.tool_writing`)
-        "tool_writing": true,
+        "tool_writing": api.tool_writing(),
         // (one reply may be asked with no reasoning in a conversation that thinks, its prompt unchanged: `straydog.reasoning` false)
         "reasoning_off": true,
         // (an image sent before may be named by its digest, `sha256:`, and one the worker no longer keeps is refused as IMAGE_NOT_HELD)

@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "model": "NemoChonk-Nano-95B-A7B-Preview",
+  "architecture": "nemochonk",
+  "mmproj": {
+    "kind": "mmproj",
+    "name": "mmproj-F16.gguf",
+    "bytes": 3339516384,
+    "sha256": "35d858593cc3a0e5a235e830a02a1aa01956e7f9ffc515475902eef2ae8776c0",
+    "verity": "1ce1ada9cea430f98644a8143bac4d23265283e2acba1eb9b9b8372617f6f2e9",
+    "architecture": "clip",
+    "repository": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+    "revision": "230bd63684ec5070de38c6feecec8ce2767de429",
+    "source_path": "mmproj-F16.gguf"
+  }
+}

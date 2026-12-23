@@ -83,11 +83,13 @@ fn keep_pins_if_newer(bytes: &[u8], path: &Path, key: &[u8; 32]) -> Result<Optio
 }
 
 /// The optional files of a bundle read on demand that a fetch adds to its shards: DeepSeek-V4.1's
-/// DSpark drafter, Muse-Glimmer's DFlash2 GGUF drafter, and vision encoders (a model without one pinned has nothing to add).
+/// DSpark drafter, Muse-Glimmer's DFlash2 GGUF drafter, NemoChonk's MTP GGUF drafter, and vision
+/// encoders (a model without one pinned has nothing to add).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Extras {
     pub dspark: bool,
     pub dflash: bool,
+    pub mtp: bool,
     pub vision: bool,
     /// An engram table to fetch instead of the bundle's own (its precision: Unsloth's Qwen3.8), into the model's `engram`
     /// directory beside the bundle's, where the model's bundles share it; the bundle's own table shard is then not fetched.
@@ -95,7 +97,7 @@ pub struct Extras {
 }
 
 impl Extras {
-    pub const ALL: Extras = Extras { dspark: true, dflash: true, vision: true, table: None };
+    pub const ALL: Extras = Extras { dspark: true, dflash: true, mtp: true, vision: true, table: None };
 }
 
 /// The engram table of `precision` a bundle may read instead of its own; none for its own table's precision.
@@ -136,6 +138,7 @@ pub fn fetch_extras(root: &Path, id: bundle::Id, offline: bool, data_dir: Option
         build_vision(root, id, offline || !extras.vision, progress).map_err(|error| error.to_string())?;
         fetch_dspark(root, id, offline || !extras.dspark, progress).map_err(|error| error.to_string())?;
         fetch_dflash_gguf(root, id, offline || !extras.dflash, progress).map_err(|error| error.to_string())?;
+        fetch_mtp_gguf(root, id, offline || !extras.mtp, progress).map_err(|error| error.to_string())?;
         fetch_mmproj(root, id, offline || !extras.vision, progress).map_err(|error| error.to_string())?;
         return print_trees(root, id, &data_dir, false, progress);
     }
@@ -412,6 +415,18 @@ fn fetch_dflash_gguf(root: &Path, id: bundle::Id, offline: bool, progress: Progr
     assets::fetch_with(&agent, &root.join(bundle::DFLASH_DIRECTORY), &[entry], false, false, progress)
 }
 
+/// Download a prebuilt MTP GGUF drafter (NemoChonk's) into `root/mtp` when pinned and not yet present.
+/// Authenticated by its SHA-256 before it is published; its verity tree then authenticates it for good.
+fn fetch_mtp_gguf(root: &Path, id: bundle::Id, offline: bool, progress: Progress) -> io::Result<()> {
+    let Some(source) = bundle::mtp_gguf_source(id).map_err(invalid)? else { return Ok(()) };
+    if offline || bundle::mtp_gguf_in(root, id).map_err(invalid)?.is_some() {
+        return Ok(());
+    }
+    let agent = http::agent(assets::TIMEOUT);
+    let entry = (source.asset.clone(), hf_url(&source.repository, &source.revision, &source.path));
+    assets::fetch_with(&agent, &root.join(bundle::MTP_DIRECTORY), &[entry], false, false, progress)
+}
+
 /// Download a model's vision projector (Inkling-2-Mini's or Muse-Glimmer's mmproj) into `root/mmproj` when the bundle's model has one pinned and it is in
 /// neither of its directories ([`bundle::mmproj_in`]) yet; with `offline`, leave it missing (the model then reads no images).
 /// Authenticated by its SHA-256 before it is published; its verity tree then authenticates it for good.
@@ -472,6 +487,29 @@ mod tests {
         fs::write(scratch.path().join("dspark").join(&asset.name), b"").unwrap();
         fetch_dspark(&root, bundle::Id::find(Some(bundle::DEEPSEEK), None, "IQ2_XS").unwrap(), false, &quiet).unwrap();
         assert!(!root.join("dspark").exists());
+    }
+
+    #[test]
+    fn the_nemochonk_mtp_drafter_is_fetched_from_its_pinned_revision_and_only_when_missing() {
+        let id = bundle::Id { model: bundle::NEMOCHONK, provider: bundle::UNSLOTH, quant: "UD-Q4_K_XL" };
+        let source = bundle::mtp_gguf_source(id).unwrap().expect("pinned NemoChonk MTP");
+        assert_eq!(source.asset.name, "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf");
+        assert_eq!(
+            hf_url(&source.repository, &source.revision, &source.path),
+            "https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/230bd63684ec5070de38c6feecec8ce2767de429/\
+             mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
+        );
+        let scratch = Scratch::new("nemo-mtp");
+        let root = scratch.path().join("UD-Q4_K_XL");
+        fs::create_dir_all(&root).unwrap();
+        // Offline leaves it missing without making any HTTP request.
+        fetch_mtp_gguf(&root, id, true, &quiet).unwrap();
+        assert!(!root.join("mtp").exists());
+        // Already present beside the bundle in `../mtp` makes fetch_mtp_gguf a no-op.
+        fs::create_dir_all(scratch.path().join("mtp")).unwrap();
+        fs::write(scratch.path().join("mtp").join(&source.asset.name), b"").unwrap();
+        fetch_mtp_gguf(&root, id, false, &quiet).unwrap();
+        assert!(!root.join("mtp").exists());
     }
 }
 

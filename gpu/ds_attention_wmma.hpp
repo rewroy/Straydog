@@ -467,4 +467,99 @@ __global__ void __launch_bounds__(256) ds_index_scores_wmma_rows(const _Float16*
     }
 #endif
 }
+
+// 4-head prompt indexer on RDNA4 (NemoChonk: heads == 4, dim == 128): packs 4 rows x 4 heads = 16
+// query vectors per WMMA M-tile (16 rows = 4 M-tiles per pass, 64 rows per block), reusing each
+// 256-group key load across 64 query rows and skipping strictly-masked upper-triangle blocks.
+constexpr int ds_index_h4_rows = 64;
+template<int DIM>
+__global__ void __launch_bounds__(256) ds_index_scores_wmma_rows_h4(
+    const _Float16* queries, const float* keys, const float* weights,
+    const int32_t* visible, size_t rows, size_t groups, float scale, float* scores) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr int L = DIM + 8, KS = DIM / 16;
+    const size_t g0 = size_t(blockIdx.x) * ds_index_wide_groups;
+    const size_t r0 = size_t(blockIdx.y) * ds_index_h4_rows;
+    const size_t last = std::min(rows, r0 + ds_index_h4_rows);
+    const unsigned t = threadIdx.x, lane = t % 32, wave = t / 32, half = lane / 16, n_lane = lane % 16;
+
+    __shared__ int32_t s_vis[ds_index_h4_rows];
+    if (t < last - r0) s_vis[t] = max(visible[r0 + t], 0);
+    __syncthreads();
+    int32_t max_vis = 0;
+    for (size_t i = 0; i < last - r0; ++i) max_vis = max(max_vis, s_vis[i]);
+    if (size_t(max_vis) <= g0) {
+        const size_t g_count = std::min<size_t>(ds_index_wide_groups, groups - g0);
+        for (size_t row = r0; row < last; ++row) {
+            if (t < g_count) scores[row * groups + g0 + t] = -INFINITY;
+        }
+        return;
+    }
+
+    moe_half8 b[2][KS];
+    #pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        const size_t g = std::min(g0 + wave * 32 + n * 16 + n_lane, groups - 1);
+        const float* key = state_row(keys, g, DIM);
+        #pragma unroll
+        for (int s = 0; s < KS; ++s)
+            b[n][s] = ds_half8(state_float4(key, 16 * s + 8 * half), state_float4(key, 16 * s + 8 * half + 4));
+    }
+
+    __shared__ __attribute__((aligned(16))) _Float16 qs[64][L];
+    __shared__ float hw[64];
+    for (size_t rb = r0; rb < last; rb += 16) {
+        const size_t rc = std::min<size_t>(16, last - rb);
+        const unsigned vecs = unsigned(rc * 4);
+        __syncthreads();
+        if (t < 64) hw[t] = (t < vecs) ? weights[rb * 4 + t] : 0.0f;
+        const _Float16* base_q = queries + rb * 4 * DIM;
+        for (unsigned at = t; at < 64u * (DIM / 8); at += 256u) {
+            const unsigned v = at / (DIM / 8), c0 = (at % (DIM / 8)) * 8;
+            *reinterpret_cast<moe_half8*>(&qs[v][c0]) =
+                (v < vecs) ? *reinterpret_cast<const moe_half8*>(base_q + size_t(v) * DIM + c0) : moe_half8{};
+        }
+        __syncthreads();
+
+        moe_float8 acc[4][2] = {};
+        #pragma unroll
+        for (int s = 0; s < KS; ++s) {
+            #pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                #pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    const moe_half8 a = *reinterpret_cast<const moe_half8*>(&qs[m * 16 + n_lane][16 * s + 8 * half]);
+                    acc[m][n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b[n][s], acc[m][n]);
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const size_t g = g0 + wave * 32 + n * 16 + n_lane;
+            if (g >= groups) continue;
+            #pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const size_t rA = rb + size_t(m * 4 + half * 2);
+                const size_t rB = rA + 1;
+                const unsigned wbase = unsigned(m * 16 + half * 8);
+                if (rA < last) {
+                    const size_t limA = size_t(s_vis[rA - r0]);
+                    float sumA = 0.0f;
+                    #pragma unroll
+                    for (int h = 0; h < 4; ++h) sumA += fmaxf(acc[m][n][h], 0.0f) * hw[wbase + h];
+                    scores[rA * groups + g] = g < limA ? sumA * scale : -INFINITY;
+                }
+                if (rB < last) {
+                    const size_t limB = size_t(s_vis[rB - r0]);
+                    float sumB = 0.0f;
+                    #pragma unroll
+                    for (int h = 0; h < 4; ++h) sumB += fmaxf(acc[m][n][4 + h], 0.0f) * hw[wbase + 4 + h];
+                    scores[rB * groups + g] = g < limB ? sumB * scale : -INFINITY;
+                }
+            }
+        }
+    }
+#endif
+}
 #endif

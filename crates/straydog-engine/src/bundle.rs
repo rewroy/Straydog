@@ -88,7 +88,8 @@ pub fn local(id: Id) -> Option<Local> {
 }
 
 /// Register the GGUF files of `root` that no release pins as a bundle of their own ([`LOCAL`]), and name it: the model the header
-/// declares (Qwen3.8 or Qwen4, by [`crate::shape::Shape::of`], or DeepSeek-V4.1), provider `local`, and the directory's name as its
+/// declares (any of the five supported architectures: `qwen4exp` for Qwen3.8/Qwen4 via [`crate::shape::Shape::of`], `deepseek41`,
+/// `inkling2_loop`, `nemochonk`, or `muse-glimmer`), provider `local`, and the directory's name as its
 /// quantization. The files of the model's architecture are its shards (one file, or the parts of a split one, in their order); a
 /// DeepSeek-V4.1 bundle's Engram files there are its sidecars; other GGUFs there (a projector, a drafter) are not its files. A Qwen
 /// model's resources the engine reads beside it (tokenizer.json, chat_template.jinja, config.json) must be there too, read as they are.
@@ -130,8 +131,17 @@ pub fn register_local(root: &std::path::Path) -> Result<Id, String> {
     ];
     // (an adapter, `general.type = adapter`, names its model's architecture and is not a model: a LoRA beside the shards is not one)
     let adapter = |header: &straydog_gguf::ModelHeader| header.metadata.get("general.type").and_then(|value| value.text()) == Some("adapter");
+    let mtp_sidecar = |header: &straydog_gguf::ModelHeader| {
+        !header.tensors.iter().any(|t| t.name.starts_with("blk.0."))
+            && header.tensors.iter().any(|t| t.name.starts_with("mtp.") || t.name.contains(".nextn."))
+    };
     let firsts: Vec<usize> = (0..headers.len())
-        .filter(|&at| COMPUTED.contains(&headers[at].1.architecture.as_str()) && headers[at].1.shard_index == 0 && !adapter(&headers[at].1))
+        .filter(|&at| {
+            COMPUTED.contains(&headers[at].1.architecture.as_str())
+                && headers[at].1.shard_index == 0
+                && !adapter(&headers[at].1)
+                && !mtp_sidecar(&headers[at].1)
+        })
         .collect();
     let first = match firsts[..] {
         [at] => at,
@@ -767,6 +777,9 @@ pub fn verity_files_in(root: &std::path::Path, id: Id) -> Result<Vec<(std::path:
     if let Some((dflash, path)) = dflash_gguf_in(root, id)? {
         files.push((path, dflash.asset, dflash.verity));
     }
+    if let Some((mtp, path)) = mtp_gguf_in(root, id)? {
+        files.push((path, mtp.asset, mtp.verity));
+    }
     if let Some((mmproj, path)) = mmproj_in(root, id)? {
         files.push((path, mmproj.asset, mmproj.verity));
     }
@@ -941,6 +954,7 @@ pub struct MmprojSource {
 const MMPROJ_MANIFESTS: &[&str] = &[
     include_str!("assets_inkling2_mmproj.json"),
     include_str!("assets_muse_glimmer_mmproj.json"),
+    include_str!("assets_nemochonk_mmproj.json"),
 ];
 
 impl MmprojSource {
@@ -1058,6 +1072,87 @@ pub fn dflash_gguf_directories(root: &std::path::Path) -> Vec<std::path::PathBuf
 pub fn dflash_gguf_in(root: &std::path::Path, id: Id) -> Result<Option<(DflashGgufSource, std::path::PathBuf)>, String> {
     let Some(source) = dflash_gguf_source(id)? else { return Ok(None) };
     let found = dflash_gguf_directories(root).into_iter().map(|directory| directory.join(&source.asset.name)).find(|path| path.is_file());
+    Ok(found.map(|path| (source, path)))
+}
+
+/// The directory beside (or inside) a model's directory that holds its prebuilt MTP GGUF drafter.
+pub const MTP_DIRECTORY: &str = "mtp";
+
+/// Quantization label of a pinned prebuilt MTP drafter opened via [`crate::pinned::Pinned::open`].
+pub const MTP_QUANTIZATION: &str = "MTP";
+
+/// The pins of a prebuilt MTP drafter GGUF fetched as it is from its repository (NemoChonk's).
+/// Authenticated by size, SHA-256 and fs-verity digest before any tensor reaches the GPU.
+#[derive(Debug, Clone)]
+pub struct MtpGgufSource {
+    pub model: String,
+    pub architecture: String,
+    pub asset: Asset,
+    pub verity: String,
+    pub repository: String,
+    pub revision: String,
+    /// The file's path in the repository.
+    pub path: String,
+}
+
+const MTP_GGUF_MANIFESTS: &[&str] = &[include_str!("assets_nemochonk_mtp.json")];
+
+impl MtpGgufSource {
+    /// The drafter as a bundle of one shard, to open ([`crate::pinned::Pinned::open`]) from the
+    /// directory it lies in.
+    pub fn pins(&self) -> OnDemand {
+        OnDemand {
+            model: self.model.clone(),
+            architecture: self.architecture.clone(),
+            quantization: MTP_QUANTIZATION.into(),
+            shards: vec![self.asset.clone()],
+            verity: vec![self.verity.clone()],
+            resources: Vec::new(),
+            sidecars: Vec::new(),
+        }
+    }
+}
+
+/// The prebuilt MTP GGUF drafter pinned for an on-demand bundle's model, if it has one.
+pub fn mtp_gguf_source(id: Id) -> Result<Option<MtpGgufSource>, String> {
+    if !id.is_on_demand() {
+        return Ok(None);
+    }
+    let pins = on_demand(id)?;
+    for raw in MTP_GGUF_MANIFESTS {
+        let manifest: Value = serde_json::from_str(raw).map_err(|exc| exc.to_string())?;
+        if manifest["model"] != pins.model.as_str() || manifest["architecture"] != pins.architecture.as_str() {
+            continue;
+        }
+        let mtp = &manifest["mtp"];
+        let incomplete = "manifest MTP GGUF source incomplete";
+        if manifest["schema"] != 1 || mtp["kind"] != "mtp" {
+            return Err("unsupported Straydog MTP GGUF manifest".into());
+        }
+        let text = |value: &Value| value.as_str().map(str::to_string).ok_or(incomplete);
+        return Ok(Some(MtpGgufSource {
+            model: text(&manifest["model"])?,
+            architecture: text(&mtp["architecture"])?,
+            asset: asset(mtp)?,
+            verity: verity_of(mtp)?,
+            repository: text(&mtp["repository"])?,
+            revision: text(&mtp["revision"])?,
+            path: text(&mtp["source_path"])?,
+        }));
+    }
+    Ok(None)
+}
+
+/// Where a model in `root` keeps its prebuilt MTP GGUF drafter: `root/mtp`, beside `root`, or in `root` / `root/..`.
+pub fn mtp_gguf_directories(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    [Some(root.join(MTP_DIRECTORY)), root.parent().map(|parent| parent.join(MTP_DIRECTORY)), Some(root.to_path_buf()),
+     root.parent().map(std::path::Path::to_path_buf)].into_iter().flatten().collect()
+}
+
+/// The prebuilt MTP GGUF drafter of the model in `root` and the file's path, when one is pinned and present.
+pub fn mtp_gguf_in(root: &std::path::Path, id: Id) -> Result<Option<(MtpGgufSource, std::path::PathBuf)>, String> {
+    let Some(source) = mtp_gguf_source(id)? else { return Ok(None) };
+    let found = mtp_gguf_directories(root).into_iter().map(|directory| directory.join(&source.asset.name)).find(|path| path.is_file());
     Ok(found.map(|path| (source, path)))
 }
 
@@ -1863,6 +1958,16 @@ mod tests {
         let mm = mmproj_source(muse_q4).unwrap().expect("Muse mmproj");
         assert_eq!(mm.asset.name, "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf");
         assert_eq!(mmproj_source(muse_q8).unwrap().unwrap().asset, mm.asset);
+        let nemo_mm = mmproj_source(nemo_q4).unwrap().expect("NemoChonk mmproj");
+        assert_eq!(nemo_mm.asset.name, "mmproj-F16.gguf");
+        assert_eq!(nemo_mm.asset.bytes, 3_339_516_384);
+        assert_eq!(nemo_mm.repository, "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF");
+        let nemo_mtp = mtp_gguf_source(nemo_q4).unwrap().expect("NemoChonk MTP");
+        assert_eq!(nemo_mtp.asset.name, "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf");
+        assert_eq!(nemo_mtp.asset.bytes, 3_530_492_736);
+        assert_eq!(nemo_mtp.repository, "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF");
+        assert_eq!(nemo_mtp.pins().quantization, MTP_QUANTIZATION);
+        assert!(mtp_gguf_source(muse_q4).unwrap().is_none());
         assert!(RETIRED.contains(&INKLING));
         assert!(RETIRED.contains(&DEEPSEEK));
     }

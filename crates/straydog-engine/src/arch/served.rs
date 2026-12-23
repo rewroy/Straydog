@@ -19,6 +19,9 @@ use crate::sampling::{self, Generated, Sampling};
 
 pub use super::warm::{Warm, Warmed};
 
+/// Suffix of any recoverable two-GPU PartLink timeout error (matches both DeepSeek and NemoChonk void passes).
+pub const PART_LINK_VOID_SUFFIX: &str = "part link's wait gave up: the pass is void";
+
 /// How a drafter chooses its tokens for a request that samples plainly ([`Sampling::plain`]): it draws each from the
 /// softmax of its own logits times `inverse_temperature` (the request's), the draw seeded by `seed`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -177,6 +180,10 @@ pub trait Engines {
     }
     /// Each Muse-Glimmer image's rows ([`crate::muse_vision::ROW`] values a token, in reading order).
     fn encode_muse(&mut self, _images: &[&crate::muse_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
+        Err("this model reads no images".into())
+    }
+    /// Each NemoChonk image's rows ([`crate::nemo_vision::ROW`] values a token, with `[IMG_BREAK]` between rows).
+    fn encode_nemo(&mut self, _images: &[&crate::nemo_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
         Err("this model reads no images".into())
     }
     /// The rows the next passes embed at image positions: each span's first position and its rows.
@@ -551,6 +558,16 @@ fn turn_at(tokens: &[u32], reused: usize, start: u32) -> Option<usize> {
     if turn > reused { Some(turn) } else { (reused > 0).then_some(reused) }
 }
 
+/// Where a prompt's system prompt ends (its first user message begins): the index of the first
+/// occurrence of `end` in `tokens`, at least [`ROOT_MINIMUM`] tokens in and strictly past `reused`.
+fn root_at(tokens: &[u32], reused: usize, end: &[u32]) -> Option<usize> {
+    if end.is_empty() || tokens.len() < end.len() {
+        return None;
+    }
+    let root = tokens.windows(end.len()).position(|window| window == end)?;
+    (root >= ROOT_MINIMUM && reused < root).then_some(root)
+}
+
 /// How far before a prompt's end its reply's generation prompt may begin to be checkpointed.
 const TURN_REACH: usize = 64;
 /// How far before its reply's generation prompt a turn is checkpointed: the last tokens of the message before it are split otherwise
@@ -606,9 +623,11 @@ pub struct Session<E: Engines> {
     /// Whether that state is kept by the pass that reads past it, where the engines can ([`Engines::capture_at`]); else the
     /// tokens after it are a pass of their own (`STRAYDOG_CAPTURE=0`, as for Qwen3.8).
     pub capture_turns: bool,
-    /// The token a user message begins with (`<｜User｜>`): the state before a prompt's first is
-    /// its conversation's root (system prompt and tools), checkpointed for the next conversation.
-    root_end: Option<u32>,
+    /// The token sequence a user message begins with (e.g. `[<｜User｜>]`, `[INST]`, or
+    /// `[<|start|>, user, <|message|>]`): the state before a prompt's first is its conversation's
+    /// root (system prompt and tools), checkpointed for the next conversation. Empty disables root
+    /// checkpointing.
+    root_end: Vec<u32>,
     /// Saved states, oldest first: the last ("turn") where the last prompt's reply began, the
     /// earlier ones ("prior") where earlier prompts' did, and the last root ("root").
     checkpoints: Vec<Checkpoint>,
@@ -643,7 +662,7 @@ pub struct Placed<E: Engines> {
     pub batch: usize,
     pub end: Vec<u32>,
     pub turn_start: Option<u32>,
-    pub root_end: Option<u32>,
+    pub root_end: Vec<u32>,
     pub card: Sampling,
     pub placement: Value,
     pub state_bytes: u64,
@@ -1322,7 +1341,7 @@ impl<E: Engines> Session<E> {
         let first = self.generate_once(tokens, max_new, sampling, seed, cancelled, &mut *progress,
                                        &mut |token| { sent.push(token); emit(token) }, constraint.as_deref_mut());
         match first {
-            Err(message) if message.ends_with(crate::arch::deepseek41::engine::VOID_PASS) && !cancelled() => {
+            Err(message) if message.ends_with(PART_LINK_VOID_SUFFIX) && !cancelled() => {
                 eprintln!("Straydog: a pass was void ({message}); the reply goes on from its {} tokens sent", sent.len());
                 // (the engines' state is the void pass's: the held sequence is left, the checkpoints kept)
                 self.reset();
@@ -1610,9 +1629,10 @@ impl<E: Engines> Session<E> {
     /// as its conversation's root: past what is held, at least [`ROOT_MINIMUM`] tokens in, and only
     /// with a checkpoint left for the turns.
     fn root_mark(&self, tokens: &[u32], reused: usize) -> Option<usize> {
-        let end = self.root_end.filter(|_| self.engines.checkpoints() > 1)?;
-        let root = tokens.iter().position(|&token| token == end)?;
-        (root >= ROOT_MINIMUM && reused < root).then_some(root)
+        if self.engines.checkpoints() <= 1 {
+            return None;
+        }
+        root_at(tokens, reused, &self.root_end)
     }
 
     /// Save the held state as a checkpoint, the root (the last root becoming a turn's) or the last
@@ -2071,6 +2091,51 @@ mod tests {
         let prompt: Vec<u32> = std::iter::repeat_n(1, 5920).chain([3, 4, 5, 7, 8]).collect();
         assert_eq!(turn_at(&prompt, 5920, 7), Some(5920), "at the root, read or resumed from");
         assert_eq!(turn_at(&[1, 1, 1, 7, 8], 0, 7), None, "from nothing, short of the margin: no turn");
+    }
+
+    /// Decides: a conversation's root is found before the first single-token or multi-token user
+    /// opening past [`ROOT_MINIMUM`] and past what was reused; leading system/developer headers
+    /// sharing the same opening token or partial matches are skipped, and an empty marker disables it.
+    #[test]
+    fn root_checkpoint_matches_single_and_multi_token_user_openings() {
+        const START: u32 = 200_022;
+        const MESSAGE: u32 = 200_023;
+        const EOT: u32 = 200_008;
+        const SYSTEM: u32 = 15_651;
+        const DEV: u32 = 54_018;
+        const USER: u32 = 1_556;
+        const INST: u32 = 3;
+
+        // Multi-token Muse-Glimmer layout: leading system + developer blocks, then first user block.
+        let mut muse = vec![200_000, START, SYSTEM, MESSAGE];
+        muse.extend(std::iter::repeat_n(10u32, 900));
+        muse.extend([EOT, START, DEV, MESSAGE]);
+        // Partial `[START, USER]` without `MESSAGE` must not trigger a false match.
+        muse.extend([START, USER, 99]);
+        muse.extend(std::iter::repeat_n(11u32, 300));
+        muse.push(EOT);
+        let user_pos = muse.len();
+        muse.extend([START, USER, MESSAGE, 42, EOT, START, 140_680]);
+        let marker = [START, USER, MESSAGE];
+
+        assert_eq!(root_at(&muse, 0, &marker), Some(user_pos));
+        assert_eq!(root_at(&muse, user_pos - 1, &marker), Some(user_pos));
+        assert_eq!(root_at(&muse, user_pos, &marker), None, "already resumed from root");
+        assert_eq!(root_at(&muse, user_pos + 10, &marker), None, "resumed past root");
+        assert_eq!(root_at(&muse, 0, &[]), None, "empty marker disables root checkpointing");
+
+        // Short system prompt (< ROOT_MINIMUM) is not checkpointed as a root.
+        let short: Vec<u32> = [START, SYSTEM, MESSAGE, 1, 2, EOT, START, USER, MESSAGE, 3].to_vec();
+        assert_eq!(root_at(&short, 0, &marker), None);
+
+        // Single-token NemoChonk / DeepSeek / Inkling layout: first `[INST]` past ROOT_MINIMUM.
+        let mut nemo = vec![1u32, 17];
+        nemo.extend(std::iter::repeat_n(20u32, ROOT_MINIMUM + 50));
+        nemo.push(18);
+        let inst_pos = nemo.len();
+        nemo.extend([INST, 30, 4, INST, 31, 4]);
+        assert_eq!(root_at(&nemo, 0, &[INST]), Some(inst_pos));
+        assert_eq!(root_at(&nemo, inst_pos, &[INST]), None);
     }
 
     /// A cancel is seen before every pass, the first too: a prompt's next stretch (after a

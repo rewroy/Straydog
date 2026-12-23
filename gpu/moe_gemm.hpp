@@ -782,10 +782,10 @@ __global__ void __launch_bounds__(256) moe_gate_up_wmma(const MoeGroup* groups, 
                         float g = wave < 4 ? value : partner, up = wave < 4 ? partner : value;
                         if (clamp > 0.0f) { g = fminf(g, clamp); up = fminf(fmaxf(up, -clamp), clamp); }
                         const float scale = route_weights ? route_weights[first + row] : 1.0f;
-                        product[(first + row) * ffn + j0 + 16 * n] = _Float16(g * hc_sigmoid(g) * up * scale);
+                        product[(first + row) * ffn + j0 + 16 * n] = float_to_f16_sat(g * hc_sigmoid(g) * up * scale);
                     } else {
                         const float g = wave < 4 ? value : partner, up = wave < 4 ? partner : value;
-                        product[(first + row) * ffn + j0 + 16 * n] = _Float16(g * hc_sigmoid(g) * up);
+                        product[(first + row) * ffn + j0 + 16 * n] = float_to_f16_sat(g * hc_sigmoid(g) * up);
                     }
                 }
             }
@@ -886,7 +886,9 @@ __global__ void moe_input_half(size_t values, const float* input, _Float16* outp
     const size_t index = (size_t(blockIdx.x) * 256 + threadIdx.x) * 4;
     if (index >= values) return;   // values = steps * hidden, always divisible by four
     const float4 v = reinterpret_cast<const float4*>(input)[index / 4];
-    reinterpret_cast<uint2*>(output)[index / 4] = uint2{moe_pack(v.x, v.y), moe_pack(v.z, v.w)};
+    reinterpret_cast<uint2*>(output)[index / 4] = uint2{
+        moe_pack(clamp_half_finite(v.x), clamp_half_finite(v.y)),
+        moe_pack(clamp_half_finite(v.z), clamp_half_finite(v.w))};
 }
 
 // Formats with a unit of their own, used where the product's K is a multiple of the unit's span; mixes

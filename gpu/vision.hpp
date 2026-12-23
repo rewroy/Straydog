@@ -25,7 +25,7 @@ __global__ void vision_rms_norm(const float* x, const float* weight, size_t widt
     const float scale = rsqrtf(partial[0] / float(width) + eps);
     for (size_t i = threadIdx.x; i < width; i += blockDim.x) {
         const float value = weight[i] * (row[i] * scale);
-        if (half_out) half_out[size_t(blockIdx.x) * width + i] = __float2half(value);
+        if (half_out) half_out[size_t(blockIdx.x) * width + i] = float_to_half_sat(value);
         if (out) out[size_t(blockIdx.x) * width + i] = value;
     }
 }
@@ -58,11 +58,11 @@ __global__ void vision_rope_split(const float* qkv, const float* bias, size_t pa
         const float x2 = row[part * width + at + half] + bias[part * width + at + half];
         const float scale = part == 0 ? q_scale : 1.0f;
         __half* target = part == 0 ? q : k;
-        target[out] = __float2half((x1 * c - x2 * s) * scale);
-        target[out + half] = __float2half((x2 * c + x1 * s) * scale);
+        target[out] = float_to_half_sat((x1 * c - x2 * s) * scale);
+        target[out + half] = float_to_half_sat((x2 * c + x1 * s) * scale);
     }
-    v[out] = __float2half(row[2 * width + at] + bias[2 * width + at]);
-    v[out + half] = __float2half(row[2 * width + at + half] + bias[2 * width + at + half]);
+    v[out] = float_to_half_sat(row[2 * width + at] + bias[2 * width + at]);
+    v[out + half] = float_to_half_sat(row[2 * width + at + half] + bias[2 * width + at + half]);
 }
 
 // A softmax row's threads, in both kernels and their launch.
@@ -266,7 +266,7 @@ __global__ void vision_swiglu(const float* gate_up, size_t rows, size_t ffn, __h
     if (i >= rows * ffn) return;
     const size_t row = i / ffn, col = i % ffn;
     const float gate = gate_up[row * 2 * ffn + col], up = gate_up[row * 2 * ffn + ffn + col];
-    out[i] = __float2half(gate / (1.0f + expf(-gate)) * up);
+    out[i] = float_to_half_sat(gate / (1.0f + expf(-gate)) * up);
 }
 
 // F.unfold of the patch grid ([grid_h][grid_w][width], zero past its edge) by r x r with stride r:
@@ -279,7 +279,7 @@ __global__ void vision_unfold(const float* x, size_t grid_h, size_t grid_w, size
     const size_t row = i / values, value = i % values;
     const size_t channel = value / (r * r), ki = (value / r) % r, kj = value % r;
     const size_t y = (row / out_w) * r + ki, x_at = (row % out_w) * r + kj;
-    out[i] = __float2half(y < grid_h && x_at < grid_w ? x[(y * grid_w + x_at) * width + channel] : 0.0f);
+    out[i] = float_to_half_sat(y < grid_h && x_at < grid_w ? x[(y * grid_w + x_at) * width + channel] : 0.0f);
 }
 
 // GELU (erf) of each value plus its column's bias, into FP16.
@@ -287,7 +287,7 @@ __global__ void vision_gelu(const float* x, const float* bias, size_t rows, size
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= rows * width) return;
     const float value = x[i] + bias[i % width];
-    out[i] = __float2half(0.5f * value * (1.0f + erff(value * 0.70710678118654752f)));
+    out[i] = float_to_half_sat(0.5f * value * (1.0f + erff(value * 0.70710678118654752f)));
 }
 
 __global__ void vision_bf16_to_half(uint16_t* values, size_t count) {

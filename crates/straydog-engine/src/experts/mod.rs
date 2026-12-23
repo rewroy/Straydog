@@ -334,9 +334,9 @@ pub struct DeviceExperts {
     warm_origin: Option<u64>,
     /// The uses of passes of a few rows, replayed against an LRU and the best possible store ([`observe_reuse`](Self::observe_reuse)).
     reuse: Option<crate::reuse::Reuse>,
-    /// With STRAYDOG_EXPERT_LRFU=H, each class's VRAM order is by LRFU score instead of the last use ([`crate::reuse::lrfu_misses`]):
-    /// scores that halve every H times the class's slots of its uses, the experts' scores (log2, as crate::reuse::lrfu_raise keeps
-    /// them) kept after they go, and each class's uses counted once an expert a release.
+    /// LRFU replacement state (always enabled): each class's VRAM order is by LRFU score instead of last use ([`crate::reuse::lrfu_misses`]),
+    /// with scores halving every `times` times the class's slots of its uses, scores (log2, as `crate::reuse::lrfu_raise` keeps
+    /// them) retained after eviction, and each class's uses counted once per expert per release.
     lrfu: Option<Lrfu>,
     /// Optional keep-mask predicate for verifying pruned experts are never requested or prefetched.
     allowed: Option<Arc<dyn Fn(usize, usize) -> bool + Send + Sync>>,

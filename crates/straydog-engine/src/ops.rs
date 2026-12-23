@@ -212,6 +212,27 @@ pub fn muse_sum_half_finish(
     })
 }
 
+/// Bidirectional simultaneous P2P exchange of two disjoint halves between two peer GPUs.
+pub fn nemo_exchange_halves(
+    d0: &Backend,
+    d1: &Backend,
+    buf0: M,
+    buf1: M,
+    first_bytes: u64,
+    second_bytes: u64,
+) -> Result<()> {
+    check(unsafe {
+        ffi::sd_op_nemo_exchange_halves(
+            d0.handle(),
+            d1.handle(),
+            buf0.cast(),
+            buf1.cast(),
+            first_bytes,
+            second_bytes,
+        )
+    })
+}
+
 /// Submit each device's queued work after both sides of a peer wait have been queued.
 pub fn flush_devices(devices: &[&Backend]) -> Result<()> {
     let handles: Vec<*mut c_void> = devices.iter().map(|device| device.handle()).collect();
@@ -535,10 +556,18 @@ impl Backend {
                         loop {
                             let mut cur = worker_slot.req_gen.load(Ordering::Acquire);
                             if cur == seen {
-                                for _ in 0..4096 {
-                                    std::hint::spin_loop();
-                                    cur = worker_slot.req_gen.load(Ordering::Acquire);
-                                    if cur != seen {
+                                // Keep the worker hot across consecutive decode passes (4..15 ms apart) to avoid
+                                // 60-170 us OS futex wakeup skew between peer GPUs, then sleep at 0% CPU when idle.
+                                let spin_start = std::time::Instant::now();
+                                'spin: loop {
+                                    for _ in 0..1024 {
+                                        std::hint::spin_loop();
+                                        cur = worker_slot.req_gen.load(Ordering::Acquire);
+                                        if cur != seen {
+                                            break 'spin;
+                                        }
+                                    }
+                                    if spin_start.elapsed() >= std::time::Duration::from_millis(15) {
                                         break;
                                     }
                                 }
@@ -1513,6 +1542,256 @@ impl Backend {
         })
     }
 
+    /// Fused NemoChonk 3-stream HC mix + write followed immediately by 1 or 2 HC reads + RMSNorm.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemo_hc_write_read(
+        &mut self,
+        streams: M,
+        rows: u64,
+        width: u64,
+        mix: P,
+        w_write: P,
+        update: P,
+        r0: P,
+        norm0: P,
+        out0: M,
+        second: Option<(P, P, M)>,
+        eps: f32,
+    ) -> Result<()> {
+        let (r1, norm1, out1) = match second {
+            Some((r, n, o)) => (r.cast(), n.cast(), o.cast()),
+            None => (std::ptr::null(), std::ptr::null(), std::ptr::null_mut()),
+        };
+        check(unsafe {
+            ffi::sd_op_nemo_hc_write_read(
+                self.handle(),
+                streams.cast(),
+                rows,
+                width,
+                mix.cast(),
+                w_write.cast(),
+                update.cast(),
+                r0.cast(),
+                norm0.cast(),
+                out0.cast(),
+                r1,
+                norm1,
+                out1,
+                eps,
+            )
+        })
+    }
+
+    /// In-place 16-row SoA repack of an uploaded Q8_0 weight matrix on RDNA4 (no-op elsewhere).
+    pub fn repack_q8_soa(&mut self, weights: &Buffer, rows: u64, cols: u64) -> Result<bool> {
+        let rc = unsafe { ffi::sd_repack_q8_soa(self.handle(), weights.pointer.cast_const(), rows, cols) };
+        check(rc.min(0))?;
+        Ok(rc == 1)
+    }
+
+    /// PartLink-fused NemoChonk 3-stream HC mix + write (`u = sub_part + peer + extra_add`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemo_hc_write_part(
+        &mut self,
+        channel: u32,
+        streams: M,
+        rows: u64,
+        width: u64,
+        mix: P,
+        w: P,
+        sub_part: P,
+        extra_add: Option<P>,
+    ) -> Result<()> {
+        let ext = extra_add.map_or(std::ptr::null(), |p| p.cast());
+        check(unsafe {
+            ffi::sd_op_nemo_hc_write_part(
+                self.handle(),
+                channel as i32,
+                streams.cast(),
+                rows,
+                width,
+                mix.cast(),
+                w.cast(),
+                sub_part.cast(),
+                ext,
+            )
+        })
+    }
+
+    /// PartLink-fused NemoChonk 3-stream HC mix + write followed immediately by 1 or 2 HC reads + RMSNorm.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemo_hc_write_read_part(
+        &mut self,
+        channel: u32,
+        streams: M,
+        rows: u64,
+        width: u64,
+        mix: P,
+        w_write: P,
+        sub_part: P,
+        extra_add: Option<P>,
+        r0: P,
+        norm0: P,
+        out0: M,
+        second: Option<(P, P, M)>,
+        eps: f32,
+    ) -> Result<()> {
+        let ext = extra_add.map_or(std::ptr::null(), |p| p.cast());
+        let (r1, norm1, out1) = match second {
+            Some((r, n, o)) => (r.cast(), n.cast(), o.cast()),
+            None => (std::ptr::null(), std::ptr::null(), std::ptr::null_mut()),
+        };
+        check(unsafe {
+            ffi::sd_op_nemo_hc_write_read_part(
+                self.handle(),
+                channel as i32,
+                streams.cast(),
+                rows,
+                width,
+                mix.cast(),
+                w_write.cast(),
+                sub_part.cast(),
+                ext,
+                r0.cast(),
+                norm0.cast(),
+                out0.cast(),
+                r1,
+                norm1,
+                out1,
+                eps,
+            )
+        })
+    }
+
+    /// PartLink-fused NemoChonk RMSNorm consuming peer part directly (`out = RMSNorm(part + peer) * weight`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemo_rms_norm_part(
+        &mut self,
+        channel: u32,
+        part: P,
+        weight: &Buffer,
+        rows: u64,
+        width: u64,
+        eps: f32,
+        out: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_nemo_rms_norm_part(
+                self.handle(),
+                channel as i32,
+                part.cast(),
+                weight.pointer.cast_const().cast(),
+                rows,
+                width,
+                eps,
+                out.cast(),
+            )
+        })
+    }
+
+    /// Single-launch restore of all NemoChonk GDP states and conv histories from a verify backup table.
+    pub fn nemo_gdp_restore_all(&mut self, table: &Buffer, layers: u64, state_bytes: u64, conv_bytes: u64) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_nemo_gdp_restore_all(
+                self.handle(),
+                table.pointer.cast_const().cast(),
+                layers,
+                state_bytes,
+                conv_bytes,
+            )
+        })
+    }
+
+    /// TP-sharded F32 router projection + PartLink send (`rows` local experts per GPU).
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemo_router_shard_send(
+        &mut self,
+        channel: u32,
+        weights: &Buffer,
+        rows: u64,
+        cols: u64,
+        input: P,
+        steps: u64,
+        out_part: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_nemo_router_shard_send(
+                self.handle(),
+                channel as i32,
+                weights.pointer.cast_const().cast(),
+                rows,
+                cols,
+                input.cast(),
+                steps,
+                out_part.cast(),
+            )
+        })
+    }
+
+    /// PartLink-fused top-k routing consuming peer's half of the sharded router logits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemo_route_part(
+        &mut self,
+        channel: u32,
+        part_idx: u32,
+        my_part: P,
+        bias: Option<P>,
+        rows: u64,
+        share: u64,
+        k: u64,
+        gating: i32,
+        normalize: bool,
+        scale: f32,
+        ids: M,
+        route_weights: M,
+    ) -> Result<()> {
+        let b = bias.map_or(std::ptr::null(), |p| p.cast());
+        check(unsafe {
+            ffi::sd_op_nemo_route_part(
+                self.handle(),
+                channel as i32,
+                part_idx as i32,
+                my_part.cast(),
+                b,
+                rows,
+                share,
+                k,
+                gating,
+                i32::from(normalize),
+                scale,
+                ids.cast(),
+                route_weights.cast(),
+            )
+        })
+    }
+
+    /// Convert an uploaded Q8_0 SoA matrix into a compact Q4_0 SoA shadow matrix (RDNA4 draft head).
+    pub fn nemo_q8_soa_to_q4_soa(&mut self, q8_soa: &Buffer, q4_soa: &Buffer, rows: u64, cols: u64) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_nemo_q8_soa_to_q4_soa(
+                self.handle(),
+                q8_soa.pointer.cast_const(),
+                q4_soa.pointer,
+                rows,
+                cols,
+            )
+        })
+    }
+
+    /// Single-vector GEMV on a Q4_0 SoA shadow matrix (RDNA4 MTP draft head).
+    pub fn nemo_q4_soa_gemv1(&mut self, q4_soa: &Buffer, rows: u64, cols: u64, input: P, output: M) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_nemo_q4_soa_gemv1(
+                self.handle(),
+                q4_soa.pointer.cast_const(),
+                rows,
+                cols,
+                input.cast(),
+                output.cast(),
+            )
+        })
+    }
+
     /// NemoChonk LayerNorm with mean subtraction, optional weight, and optional bias.
     #[allow(clippy::too_many_arguments)]
     pub fn nemo_layernorm(
@@ -1542,6 +1821,77 @@ impl Backend {
     /// NemoChonk clamped squared-ReLU: `x > 0 ? (clamp * tanh(x / clamp))^2 : 0`.
     pub fn nemo_clamped_relu2(&mut self, input: P, count: u64, clamp: f32, output: M) -> Result<()> {
         check(unsafe { ffi::sd_op_nemo_clamped_relu2(self.handle(), input.cast(), count, clamp, output.cast()) })
+    }
+
+    /// NemoChonk vision 2D interleaved-frequency RoPE + FP16 head-major pack
+    /// (`mode`: 0 = Q with `rsqrt(head_dim)` scale, 1 = K, 2 = V cast/transpose only).
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemo_vision_rope_pack(
+        &mut self,
+        src: P,
+        chunk_rows: u64,
+        row_offset: u64,
+        total_rows: u64,
+        patch_w: u64,
+        heads: u64,
+        head_dim: u64,
+        theta: f32,
+        mode: i32,
+        dst_half: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_nemo_vision_rope_pack(
+                self.handle(),
+                src.cast(),
+                chunk_rows,
+                row_offset,
+                total_rows,
+                patch_w,
+                heads,
+                head_dim,
+                theta,
+                mode,
+                dst_half.cast(),
+            )
+        })
+    }
+
+    /// Chunked full-sequence bidirectional FP16 self-attention for NemoChonk vision.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemo_vision_attn_slice(
+        &mut self,
+        q: P,
+        k: P,
+        v: P,
+        q_offset: u64,
+        q_rows: u64,
+        total_rows: u64,
+        heads: u64,
+        head_dim: u64,
+        scratch: &Buffer,
+        out: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_nemo_vision_attn_slice(
+                self.handle(),
+                q,
+                k,
+                v,
+                q_offset,
+                q_rows,
+                total_rows,
+                heads,
+                head_dim,
+                scratch.base(),
+                scratch.bytes,
+                out.cast(),
+            )
+        })
+    }
+
+    /// Tanh-approximation GELU for NemoChonk multimodal projector.
+    pub fn nemo_vision_gelu(&mut self, x: P, count: u64, out: M) -> Result<()> {
+        check(unsafe { ffi::sd_op_nemo_vision_gelu(self.handle(), x.cast(), count, out.cast()) })
     }
 
     /// Scratch bytes needed by [`Backend::nemo_gdp`] for prefill (`steps > 8`).
@@ -1592,6 +1942,61 @@ impl Backend {
                 rms_eps,
                 scratch_ptr.cast(),
                 scratch_bytes,
+                output.cast(),
+            )
+        })
+    }
+
+    /// Fused multi-step NemoChonk GDP decode (`1..=8` steps) writing register-resident backup
+    /// snapshots directly to `backup_states[0..k]` and `backup_convs[0..k]` (`k <= steps`) in one launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemo_gdp_backup(
+        &mut self,
+        qkv: M,
+        conv_history: M,
+        conv_taps: P,
+        gate: P,
+        alpha: P,
+        beta: P,
+        dt_bias: P,
+        ssm_a: P,
+        ssm_norm: P,
+        state: M,
+        heads: u64,
+        steps: u64,
+        decay_min: f32,
+        l2_eps: f32,
+        rms_eps: f32,
+        backup_states: &[M],
+        backup_convs: &[M],
+        output: M,
+    ) -> Result<()> {
+        if backup_states.len() != backup_convs.len() {
+            return Err("nemo_gdp_backup: backup_states/backup_convs length mismatch".into());
+        }
+        let st_ptrs: Vec<*mut f32> = backup_states.iter().map(|&p| p.cast()).collect();
+        let cv_ptrs: Vec<*mut f32> = backup_convs.iter().map(|&p| p.cast()).collect();
+        check(unsafe {
+            ffi::sd_op_nemo_gdp_backup(
+                self.handle(),
+                qkv.cast(),
+                conv_history.cast(),
+                conv_taps.cast(),
+                gate.cast(),
+                alpha.cast(),
+                beta.cast(),
+                dt_bias.cast(),
+                ssm_a.cast(),
+                ssm_norm.cast(),
+                state.cast(),
+                heads,
+                steps,
+                decay_min,
+                l2_eps,
+                rms_eps,
+                st_ptrs.as_ptr(),
+                cv_ptrs.as_ptr(),
+                st_ptrs.len() as u64,
                 output.cast(),
             )
         })
@@ -1778,6 +2183,61 @@ impl Backend {
                 tables.pointer,
                 tables.bytes,
                 split.as_ref().map_or(std::ptr::null(), |s| s),
+            )
+        })
+    }
+
+    /// NemoChonk resident device-grouped prefill 2-role routed MoE: groups `route_ids` on GPU
+    /// (zero host sync / D2H / H2D) and writes deterministic weighted sums into `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemo_experts_grouped_device(
+        &mut self,
+        expert_table: P,
+        num_experts: u64,
+        slot_bytes: u64,
+        offsets: [u64; 2],
+        kinds: [u32; 2],
+        hidden: u64,
+        ffn: u64,
+        rows: u64,
+        top_k: u64,
+        route_ids: P,
+        route_weights: Option<P>,
+        input: P,
+        input_stride: u64,
+        clamp: f32,
+        product: M,
+        out: M,
+        out_stride: u64,
+        tables: &Buffer,
+        g_tok_slot: M,
+        g_weights: M,
+    ) -> Result<()> {
+        let kinds = [kinds[0] as c_int, kinds[1] as c_int];
+        check(unsafe {
+            ffi::sd_op_nemo_experts_grouped_device(
+                self.handle(),
+                expert_table.cast(),
+                num_experts,
+                slot_bytes,
+                offsets.as_ptr(),
+                kinds.as_ptr(),
+                hidden,
+                ffn,
+                rows,
+                top_k,
+                route_ids.cast(),
+                route_weights.map_or(std::ptr::null(), |p| p.cast()),
+                input.cast(),
+                input_stride,
+                clamp,
+                product.cast(),
+                out.cast(),
+                out_stride,
+                tables.pointer,
+                tables.bytes,
+                g_tok_slot.cast(),
+                g_weights.cast(),
             )
         })
     }
@@ -3233,6 +3693,46 @@ impl Backend {
                 lora_a,
                 lora_rank,
                 lora_t,
+            )
+        };
+        if rc == 0 {
+            Ok(true)
+        } else if rc == 1 {
+            Ok(false)
+        } else {
+            check(rc).map(|()| false)
+        }
+    }
+
+    /// Fused Q8_0 SoA linear + clamped ReLU^2 activation for decode/verify rows.
+    /// Returns `Ok(true)` if handled in one kernel, `Ok(false)` if caller should run `linear` + `nemo_clamped_relu2`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_relu2(
+        &mut self,
+        weights: &Buffer,
+        kind: u32,
+        rows: u64,
+        cols: u64,
+        input: P,
+        input_stride: u64,
+        steps: u64,
+        output: M,
+        output_stride: u64,
+        clamp: f32,
+    ) -> Result<bool> {
+        let rc = unsafe {
+            ffi::sd_op_linear_relu2(
+                self.handle(),
+                weights.pointer.cast(),
+                kind as c_int,
+                rows,
+                cols,
+                input.cast(),
+                input_stride,
+                steps,
+                output.cast(),
+                output_stride,
+                clamp,
             )
         };
         if rc == 0 {

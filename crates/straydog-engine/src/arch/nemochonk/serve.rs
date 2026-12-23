@@ -10,39 +10,31 @@ use super::engine::{
     expert_layout, fixed_vram_bytes, snapshot_bytes_at, Engine, Settings as EngineSettings, Snapshot,
     DEFAULT_SCRATCH_BYTES,
 };
+use super::mtp::{estimate_mtp_vram_bytes, estimate_mtp_vram_bytes_from_header, find_mtp_gguf, mtp_header_compatible};
 use super::{FfnKind, Hparams, EOS, INST_OPEN};
-use crate::arch::served::{self, Placed, Session, Settings, RESERVE};
+use crate::arch::checkpoints::{checkpoint_gib_env, checkpoint_slots, CheckpointSlots};
+pub use crate::arch::checkpoints::{CHECKPOINTS, CHECKPOINT_BYTES};
+use crate::arch::served::{self, Draw, Placed, Proposal, Session, Settings, RESERVE};
 use crate::bundle;
 use crate::experts::{Contents, Counts, Reader};
 use crate::gpu::Backend;
 use crate::group::SplitMode;
+use crate::nemo_vision;
 use crate::pinned::Pinned;
 
 /// Served NemoChonk session.
 pub type Model = Session<Engines>;
 
-/// Default checkpoint slots kept in host memory.
-pub const CHECKPOINTS: usize = 4;
-/// Default host-memory budget across kept checkpoints (2 GiB; grows if context needs more).
-pub const CHECKPOINT_BYTES: u64 = 2 << 30;
-
-fn checkpoint_slots() -> usize {
-    std::env::var("STRAYDOG_CHECKPOINTS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|s| (2..=32).contains(s))
-        .unwrap_or(CHECKPOINTS)
+fn mtp_snapshot_bytes_at(hp: &Hparams, tokens: usize) -> u64 {
+    tokens as u64 * (2 * hp.head_dim + hp.index_dim) as u64 * 2 + (hp.width as u64 * 4)
 }
 
-fn checkpoint_budget(hp: &Hparams, context: usize, host_memory_bytes: u64) -> u64 {
-    if let Some(gib) = std::env::var("STRAYDOG_CHECKPOINT_GIB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|g| (1..=64).contains(g))
-    {
-        return gib << 30;
+fn checkpoint_budget(hp: &Hparams, context: usize, has_mtp: bool, host_memory_bytes: u64) -> u64 {
+    if let Some(bytes) = checkpoint_gib_env() {
+        return bytes;
     }
-    let full = snapshot_bytes_at(hp, 0..hp.layers.len(), context);
+    let full = snapshot_bytes_at(hp, 0..hp.layers.len(), context)
+        + if has_mtp { mtp_snapshot_bytes_at(hp, context) } else { 0 };
     let cap = if host_memory_bytes > 0 {
         (host_memory_bytes / 4).max(512 << 20)
     } else {
@@ -51,31 +43,17 @@ fn checkpoint_budget(hp: &Hparams, context: usize, host_memory_bytes: u64) -> u6
     CHECKPOINT_BYTES.max(full).min(cap)
 }
 
-fn evictions(held: &[(usize, u64)], required: u64, cap: u64) -> Option<Vec<usize>> {
-    if required > cap {
-        return None;
-    }
-    let mut total = required + held.iter().map(|(_, b)| *b).sum::<u64>();
-    let mut out = Vec::new();
-    for &(slot, bytes) in held {
-        if total <= cap {
-            break;
-        }
-        total -= bytes;
-        out.push(slot);
-    }
-    Some(out)
+fn snapshots_bytes(snaps: &Vec<Snapshot>) -> u64 {
+    snaps.iter().map(Snapshot::bytes).sum()
 }
 
 /// One (TP or single-GPU) or several (layer-split PP) NemoChonk engines.
 pub struct Engines {
     engines: Vec<Engine<'static, Pinned>>,
+    vision: Option<nemo_vision::Encoder>,
     hp: Hparams,
     devices_per_expert: usize,
-    saved: Vec<Option<Vec<Snapshot>>>,
-    order: Vec<usize>,
-    kept: Option<usize>,
-    budget: u64,
+    checkpoints: CheckpointSlots<Vec<Snapshot>>,
 }
 
 impl served::Engines for Engines {
@@ -127,6 +105,71 @@ impl served::Engines for Engines {
         for engine in &mut self.engines {
             engine.reset();
         }
+    }
+
+    fn verify_rows(&self) -> usize {
+        if self.engines.len() == 1 {
+            self.engines[0].verify_rows()
+        } else {
+            1
+        }
+    }
+
+    fn take_draft_stats(&mut self) -> Option<(usize, Vec<usize>, f64)> {
+        if self.engines.len() == 1 {
+            self.engines[0].take_draft_stats()
+        } else {
+            None
+        }
+    }
+
+    fn draft(&mut self, anchor: u32, max: usize, draw: Option<Draw>) -> Result<Option<Proposal>, String> {
+        if self.engines.len() == 1 {
+            self.engines[0].draft(anchor, max, draw)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn drawn_row(&mut self, slot: usize, into: &mut Vec<f32>) -> Result<(), String> {
+        if self.engines.len() == 1 {
+            self.engines[0].drawn_row(slot, into)
+        } else {
+            Err("layer-split NemoChonk has no MTP drafter".into())
+        }
+    }
+
+    fn verify_top(&mut self, tokens: &[u32], top_k: usize) -> Result<Option<Vec<Vec<(f32, u32)>>>, String> {
+        if self.engines.len() != 1 || top_k == 0 || top_k > 64 {
+            return Ok(None);
+        }
+        self.engines[0].forward_verify_top(tokens, top_k).map(Some)
+    }
+
+    fn verify_top_p(
+        &mut self,
+        tokens: &[u32],
+        top_k: usize,
+        temperature: f64,
+    ) -> Result<Option<(Vec<Vec<(f32, u32)>>, Vec<f64>)>, String> {
+        if self.engines.len() != 1 || top_k == 0 || top_k > 64 || !(temperature.is_finite() && temperature > 0.0) {
+            return Ok(None);
+        }
+        self.engines[0].forward_verify_top_z(tokens, top_k, temperature).map(Some)
+    }
+
+    fn verify(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        if self.engines.len() != 1 {
+            return Err("layer-split NemoChonk cannot verify speculative drafts".into());
+        }
+        self.engines[0].forward_verify_flat(tokens)
+    }
+
+    fn rewind(&mut self, keep: usize) -> Result<(), String> {
+        if self.engines.len() != 1 {
+            return Err("layer-split NemoChonk cannot rewind speculative drafts".into());
+        }
+        self.engines[0].rewind_verify(keep)
     }
 
     fn counts(&self) -> (u64, u64, u64) {
@@ -201,8 +244,27 @@ impl served::Engines for Engines {
         Ok(())
     }
 
+    fn vision(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    fn encode_nemo(&mut self, images: &[&nemo_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
+        let encoder = self
+            .vision
+            .as_ref()
+            .ok_or("NemoChonk vision encoder (mmproj) is not loaded")?;
+        let (gpu, scratch) = self.engines[0].gpu0_and_vision_scratch();
+        encoder.encode_all_on(gpu, scratch, images)
+    }
+
+    fn set_images(&mut self, spans: Vec<(usize, Arc<Vec<f32>>)>) {
+        if let Some(first) = self.engines.first_mut() {
+            first.set_images(spans);
+        }
+    }
+
     fn checkpoints(&self) -> usize {
-        self.saved.len()
+        self.checkpoints.len()
     }
 
     fn whole_checkpoints(&self) -> bool {
@@ -210,51 +272,42 @@ impl served::Engines for Engines {
     }
 
     fn keep_checkpoint(&mut self, slot: Option<usize>) {
-        self.kept = slot;
+        self.checkpoints.set_kept(slot);
     }
 
     fn holds(&self, slot: usize) -> bool {
-        self.saved.get(slot).is_some_and(Option::is_some)
+        self.checkpoints.holds(slot)
     }
 
     fn state_bytes(&self, tokens: usize) -> u64 {
-        snapshot_bytes_at(&self.hp, 0..self.hp.layers.len(), tokens)
+        let base = snapshot_bytes_at(&self.hp, 0..self.hp.layers.len(), tokens);
+        let mtp = if self.engines.first().is_some_and(Engine::has_mtp) {
+            mtp_snapshot_bytes_at(&self.hp, tokens)
+        } else {
+            0
+        };
+        base + mtp
     }
 
     fn checkpoint_bytes(&self, slot: usize) -> u64 {
-        self.saved
-            .get(slot)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(Snapshot::bytes)
-            .sum()
+        self.checkpoints.bytes_at(slot, snapshots_bytes)
     }
 
     fn checkpoint(&mut self, slot: usize, save: bool) -> Result<(), String> {
-        if slot >= self.saved.len() {
+        if slot >= self.checkpoints.len() {
             return Err("no such Straydog checkpoint".into());
         }
         if !save {
-            let snaps = self.saved[slot].as_ref().ok_or("the Straydog checkpoint was given up")?;
+            let snaps = self.checkpoints.get(slot).ok_or("the Straydog checkpoint was given up")?;
             for (engine, snap) in self.engines.iter_mut().zip(snaps) {
                 engine.restore(snap)?;
             }
             return Ok(());
         }
-        let prev_slot = self.saved[slot].take();
-        self.order.retain(|&h| h != slot);
+        let prev_slot = self.checkpoints.take(slot);
         let pos = self.engines[0].position();
-        let required = snapshot_bytes_at(&self.hp, 0..self.hp.layers.len(), pos);
-        let kept = self.kept.filter(|&k| k != slot);
-        let held: Vec<(usize, u64)> = self
-            .order
-            .iter()
-            .filter(|&&h| h != slot && Some(h) != kept)
-            .chain(kept.iter().filter(|k| self.order.contains(k)))
-            .map(|&h| (h, self.checkpoint_bytes(h)))
-            .collect();
-        let Some(given_up) = evictions(&held, required, self.budget) else {
+        let required = self.state_bytes(pos);
+        let Some(given_up) = self.checkpoints.plan_evictions(slot, required, snapshots_bytes) else {
             return Ok(());
         };
         let mut snaps = Vec::with_capacity(self.engines.len());
@@ -262,9 +315,8 @@ impl served::Engines for Engines {
             let lin = engine.lineage();
             let hist = engine.history();
             let base = self
-                .saved
+                .checkpoints
                 .iter()
-                .flatten()
                 .chain(prev_slot.iter())
                 .filter_map(|v| v.get(ei))
                 .filter(|s| s.lineage() == lin && s.position() <= pos && hist.starts_with(s.history()))
@@ -272,17 +324,13 @@ impl served::Engines for Engines {
             snaps.push(engine.snapshot_with_base(base)?);
         }
         drop(prev_slot);
-        for old in given_up {
-            self.saved[old] = None;
-            self.order.retain(|&h| h != old);
-        }
-        self.saved[slot] = Some(snaps);
-        self.order.push(slot);
+        self.checkpoints.evict(&given_up);
+        self.checkpoints.insert(slot, snaps);
         Ok(())
     }
 
     fn export_checkpoint(&mut self, slot: usize) -> Result<Vec<u8>, String> {
-        let snaps = self.saved.get(slot).and_then(Option::as_ref).ok_or("the Straydog checkpoint was given up")?;
+        let snaps = self.checkpoints.get(slot).ok_or("the Straydog checkpoint was given up")?;
         let mut out = (snaps.len() as u64).to_le_bytes().to_vec();
         for snap in snaps {
             let bytes = snap.to_bytes()?;
@@ -293,7 +341,7 @@ impl served::Engines for Engines {
     }
 
     fn import_checkpoint(&mut self, slot: usize, bytes: &[u8], tokens: &[u32]) -> Result<usize, String> {
-        if slot >= self.saved.len() {
+        if slot >= self.checkpoints.len() {
             return Err("no such Straydog checkpoint".into());
         }
         let cut = || "a kept conversation cut short".to_string();
@@ -317,32 +365,19 @@ impl served::Engines for Engines {
         if snaps.iter().any(|s| s.position() != pos || s.history() != tokens) {
             return Err("a kept conversation whose state does not match its tokens".into());
         }
-        let required: u64 = snaps.iter().map(Snapshot::bytes).sum();
-        let kept = self.kept.filter(|&k| k != slot);
-        let held: Vec<(usize, u64)> = self
-            .order
-            .iter()
-            .filter(|&&h| h != slot && Some(h) != kept)
-            .chain(kept.iter().filter(|k| self.order.contains(k)))
-            .map(|&h| (h, self.checkpoint_bytes(h)))
-            .collect();
-        let given_up = evictions(&held, required, self.budget)
+        let required = snapshots_bytes(&snaps);
+        let given_up = self.checkpoints.plan_evictions(slot, required, snapshots_bytes)
             .ok_or("a kept conversation larger than the checkpoints' budget")?;
-        self.saved[slot] = None;
-        self.order.retain(|&h| h != slot);
-        for old in given_up {
-            self.saved[old] = None;
-            self.order.retain(|&h| h != old);
-        }
-        self.saved[slot] = Some(snaps);
-        self.order.push(slot);
+        self.checkpoints.take(slot);
+        self.checkpoints.evict(&given_up);
+        self.checkpoints.insert(slot, snaps);
         Ok(pos)
     }
 }
 
 fn pick_batch(settings: &Settings, min_budget: u64, context: usize) -> usize {
     let default_for_vram = if min_budget >= (28 << 30) {
-        2048
+        3072
     } else if min_budget >= (24 << 30) {
         1024
     } else if min_budget >= (12 << 30) {
@@ -426,15 +461,60 @@ pub fn place(
         host_kv: false,
         scratch_bytes: scratch_bytes_for(&hp, parts, batch),
         half_gemm: settings.half_gemm,
+        mtp_reserve_bytes: 0,
     };
 
-    let (tp_resident_kv_mode, slot_bytes_single) = {
+    // Discover companion MTP drafter beside the model unless --no-drafts is set.
+    // Pinned bundles open only the pinned MTP file via `Pinned::open` (size + fs-verity Merkle tree
+    // + block-level tensor authentication); unpinned local bundles fall back to header discovery.
+    enum MtpOpened {
+        Pinned { pinned: Pinned, name: String },
+        Local(std::path::PathBuf),
+    }
+    let mtp_opened = if !settings.drafts {
+        None
+    } else if !id.is_local() {
+        match bundle::mtp_gguf_in(root, id)? {
+            Some((source, path)) => {
+                let dir = path.parent().ok_or("NemoChonk MTP drafter has no directory")?;
+                let pinned = Pinned::open(dir, data_dir, &source.pins())
+                    .map_err(|e| format!("NemoChonk MTP drafter: {e}"))?;
+                if !mtp_header_compatible(&pinned.header, &hp) {
+                    return Err(format!("NemoChonk MTP drafter {} does not match trunk dimensions", source.asset.name));
+                }
+                Some(MtpOpened::Pinned { pinned, name: source.asset.name })
+            }
+            None => None,
+        }
+    } else {
+        find_mtp_gguf(root, &hp).map(MtpOpened::Local)
+    };
+    let estimate_mtp = |b: usize, n_parts: usize, host_kv: bool, host_exp: bool| -> u64 {
+        match &mtp_opened {
+            Some(MtpOpened::Pinned { pinned, .. }) => {
+                estimate_mtp_vram_bytes_from_header(&pinned.header, &hp, settings.context, b, n_parts, host_kv, host_exp).unwrap_or(0)
+            }
+            Some(MtpOpened::Local(p)) => {
+                estimate_mtp_vram_bytes(p, &hp, settings.context, b, n_parts, host_kv, host_exp).unwrap_or(0)
+            }
+            None => 0,
+        }
+    };
+
+    // `(trunk_host_kv, attach_mtp, mtp_host_kv, mtp_host_experts)` for TP-resident mode.
+    // Never spill the trunk's K/V cache to host memory solely to attach MTP.
+    // Keep MTP's 512 routed experts in VRAM (which also enables MTP draft graph capture!) even if
+    // layer 40's single K/V cache needs pinned host memory before ever falling back to host experts.
+    let (tp_resident_plan, slot_bytes_single) = {
         let (lay1, _) = expert_layout(&hp, &files, 0..layers, 0, 1, false)?;
         let sb1 = lay1.slot_bytes().max(1);
-        let mode = if tp_divisible {
+        let plan = if tp_divisible {
             let (lay_tp, _) = expert_layout(&hp, &files, 0..layers, 0, parts, true)?;
-            let res_exp_bytes = lay_tp.slot_bytes() * (hp.moe_layers() * hp.experts + 32) as u64;
-            let try_fit = |b: usize, kv_in_vram: bool| -> bool {
+            let res_exp_bytes = lay_tp.slot_bytes() * (hp.moe_layers() * hp.experts) as u64;
+            // All TP-resident allocations are static (zero dynamic expert slot growth), so 512 MiB
+            // on top of the driver headroom already subtracted from `vram_bytes` is ample for MTP fit.
+            const TP_RESIDENT_RESERVE: u64 = 512 << 20;
+            let try_fit = |b: usize, kv_in_vram: bool, extra: u64, reserve: u64| -> bool {
                 let mut ps = probe_settings.clone();
                 ps.batch = b;
                 ps.scratch_bytes = scratch_bytes_for(&hp, parts, b);
@@ -442,39 +522,93 @@ pub fn place(
                 settings
                     .vram_bytes
                     .iter()
-                    .all(|&v| v.saturating_sub(RESERVE) >= fixed.saturating_add(res_exp_bytes))
+                    .all(|&v| v.saturating_sub(reserve) >= fixed.saturating_add(res_exp_bytes).saturating_add(extra))
             };
-            // If an explicit large `--batch-size` (> 1024) overflows resident VRAM, step down before spilling KV.
-            let mut picked_mode = None;
-            if try_fit(batch, true) {
-                picked_mode = Some(false);
-            } else if batch > 1024 {
+            let mtp_extra = |b: usize, host_kv: bool, host_exp: bool| -> u64 {
+                estimate_mtp(b, parts, host_kv, host_exp)
+            };
+            let mut candidates = vec![batch];
+            if batch > 1024 {
                 for smaller in [2048usize, 1024] {
-                    if batch > smaller && try_fit(smaller, true) {
-                        batch = smaller;
-                        picked_mode = Some(false);
+                    if batch > smaller {
+                        candidates.push(smaller);
+                    }
+                }
+            }
+            let mut picked = None;
+            // Priority 1: Trunk VRAM KV + MTP VRAM KV + MTP VRAM experts
+            if mtp_opened.is_some() {
+                for &b in &candidates {
+                    if try_fit(b, true, mtp_extra(b, false, false), TP_RESIDENT_RESERVE) {
+                        batch = b;
+                        picked = Some((false, true, false, false));
                         break;
                     }
                 }
             }
-            if picked_mode.is_none() {
-                if try_fit(batch, false) {
-                    picked_mode = Some(true);
-                } else if batch > 1024 {
-                    for smaller in [2048usize, 1024] {
-                        if batch > smaller && try_fit(smaller, false) {
-                            batch = smaller;
-                            picked_mode = Some(true);
-                            break;
-                        }
+            // Priority 2: Trunk VRAM KV + MTP host KV + MTP VRAM experts (preserves MTP draft graphs!)
+            if picked.is_none() && mtp_opened.is_some() {
+                for &b in &candidates {
+                    if try_fit(b, true, mtp_extra(b, true, false), TP_RESIDENT_RESERVE) {
+                        batch = b;
+                        picked = Some((false, true, true, false));
+                        break;
                     }
                 }
             }
-            picked_mode
+            // Priority 3: Trunk VRAM KV + MTP host KV + MTP host experts
+            if picked.is_none() && mtp_opened.is_some() {
+                for &b in &candidates {
+                    if try_fit(b, true, mtp_extra(b, true, true), RESERVE) {
+                        batch = b;
+                        picked = Some((false, true, true, true));
+                        break;
+                    }
+                }
+            }
+            // Priority 4: Trunk VRAM KV without MTP
+            if picked.is_none() {
+                for &b in &candidates {
+                    if try_fit(b, true, 0, RESERVE) {
+                        batch = b;
+                        picked = Some((false, false, false, false));
+                        break;
+                    }
+                }
+            }
+            // Priority 5: Trunk Host KV + MTP (VRAM experts -> host experts -> none)
+            if picked.is_none() && mtp_opened.is_some() {
+                for &b in &candidates {
+                    if try_fit(b, false, mtp_extra(b, true, false), TP_RESIDENT_RESERVE) {
+                        batch = b;
+                        picked = Some((true, true, true, false));
+                        break;
+                    }
+                }
+            }
+            if picked.is_none() && mtp_opened.is_some() {
+                for &b in &candidates {
+                    if try_fit(b, false, mtp_extra(b, true, true), RESERVE) {
+                        batch = b;
+                        picked = Some((true, true, true, true));
+                        break;
+                    }
+                }
+            }
+            if picked.is_none() {
+                for &b in &candidates {
+                    if try_fit(b, false, 0, RESERVE) {
+                        batch = b;
+                        picked = Some((true, false, false, false));
+                        break;
+                    }
+                }
+            }
+            picked
         } else {
             None
         };
-        (mode, sb1)
+        (plan, sb1)
     };
     probe_settings.batch = batch;
     probe_settings.scratch_bytes = scratch_bytes_for(&hp, parts, batch);
@@ -488,79 +622,89 @@ pub fn place(
     let reader = Arc::new(Reader::new(8));
     let load_started = Instant::now();
 
-    let (engines, devices_per_expert, mode_label, is_resident, uses_host_kv) = if let Some(host_kv) = tp_resident_kv_mode
-        .filter(|_| parts == 1 || settings.split_mode == SplitMode::Experts)
-    {
-        let devs: Vec<(usize, u64)> = settings
-            .devices
-            .iter()
-            .zip(&settings.vram_bytes)
-            .map(|(&d, &b)| (d, b))
-            .collect();
-        let mut res_settings = probe_settings;
-        res_settings.host_kv = host_kv;
-        let eng = Engine::new(hp.clone(), files, &devs, res_settings, reader, progress)?;
-        let label = match (parts > 1, host_kv) {
-            (true, false) => "tp-resident",
-            (true, true) => "tp-resident-host-kv",
-            (false, false) => "single-resident",
-            (false, true) => "single-resident-host-kv",
-        };
-        (vec![eng], parts, label, true, host_kv)
-    } else if parts == 1 {
-        let raw_budget = settings.vram_bytes[0];
-        let usable = raw_budget.saturating_sub(RESERVE);
-        let min_slots_bytes = slot_bytes_single * 64;
-        // If an explicit large `--batch-size` leaves too little room for expert slots, step down.
-        let mut single_probe = probe_settings.clone();
-        single_probe.scratch_bytes = scratch_bytes_for(&hp, 1, single_probe.batch);
-        let mut fixed_host_kv = fixed_vram_bytes(&hp, files, &single_probe, 1, false);
-        if fixed_host_kv.saturating_add(min_slots_bytes) > usable {
-            for smaller in [2048usize, 1024, 512, 256] {
-                if single_probe.batch <= smaller {
-                    continue;
+    let (mut engines, devices_per_expert, mode_label, is_resident, uses_host_kv, want_mtp) =
+        if let Some((host_kv, use_mtp, mtp_host_kv, mtp_host_exp)) = tp_resident_plan
+            .filter(|_| parts == 1 || settings.split_mode == SplitMode::Experts)
+        {
+            let devs: Vec<(usize, u64)> = settings
+                .devices
+                .iter()
+                .zip(&settings.vram_bytes)
+                .map(|(&d, &b)| (d, b))
+                .collect();
+            let mut res_settings = probe_settings;
+            res_settings.host_kv = host_kv;
+            let eng = Engine::new(hp.clone(), files, &devs, res_settings, reader, progress)?;
+            let label = match (parts > 1, host_kv) {
+                (true, false) => "tp-resident",
+                (true, true) => "tp-resident-host-kv",
+                (false, false) => "single-resident",
+                (false, true) => "single-resident-host-kv",
+            };
+            (vec![eng], parts, label, true, host_kv, use_mtp.then_some((mtp_host_kv, mtp_host_exp)))
+        } else if parts == 1 {
+            let raw_budget = settings.vram_bytes[0];
+            let usable = raw_budget.saturating_sub(RESERVE);
+            let min_slots_bytes = slot_bytes_single * 64;
+            // If an explicit large `--batch-size` leaves too little room for expert slots, step down.
+            let mut single_probe = probe_settings.clone();
+            single_probe.scratch_bytes = scratch_bytes_for(&hp, 1, single_probe.batch);
+            let mut fixed_host_kv = fixed_vram_bytes(&hp, files, &single_probe, 1, false);
+            if fixed_host_kv.saturating_add(min_slots_bytes) > usable {
+                for smaller in [2048usize, 1024, 512, 256] {
+                    if single_probe.batch <= smaller {
+                        continue;
+                    }
+                    single_probe.batch = smaller;
+                    single_probe.scratch_bytes = scratch_bytes_for(&hp, 1, smaller);
+                    fixed_host_kv = fixed_vram_bytes(&hp, files, &single_probe, 1, false);
+                    if fixed_host_kv.saturating_add(min_slots_bytes) <= usable {
+                        break;
+                    }
                 }
-                single_probe.batch = smaller;
-                single_probe.scratch_bytes = scratch_bytes_for(&hp, 1, smaller);
-                fixed_host_kv = fixed_vram_bytes(&hp, files, &single_probe, 1, false);
-                if fixed_host_kv.saturating_add(min_slots_bytes) <= usable {
-                    break;
+                batch = single_probe.batch;
+                if settings.batch > 0 && batch != requested_batch {
+                    eprintln!(
+                        "WARN Straydog NemoChonk: clamped requested --batch-size {requested_batch} to {batch} to fit streaming VRAM"
+                    );
                 }
             }
-            batch = single_probe.batch;
-            if settings.batch > 0 && batch != requested_batch {
-                eprintln!(
-                    "WARN Straydog NemoChonk: clamped requested --batch-size {requested_batch} to {batch} to fit streaming VRAM"
-                );
-            }
-        }
-        let fixed_vram_kv = fixed_vram_bytes(&hp, files, &single_probe, 1, true);
-        let host_kv = fixed_vram_kv.saturating_add(min_slots_bytes) > usable;
-        let fixed = if host_kv { fixed_host_kv } else { fixed_vram_kv };
-        let free_for_experts = usable.saturating_sub(fixed);
-        let expert_slots = (free_for_experts / slot_bytes_single) as usize;
-        let total_experts = hp.moe_layers() * hp.experts;
-        let beyond_vram = total_experts.saturating_sub(expert_slots) as u64 * slot_bytes_single;
-        let host_kv_bytes = if host_kv {
-            hp.kv_bytes_per_token() * settings.context as u64
+            let mtp_single_reserve = estimate_mtp(batch, 1, true, true);
+            let fixed_vram_kv = fixed_vram_bytes(&hp, files, &single_probe, 1, true);
+            let host_kv = fixed_vram_kv.saturating_add(min_slots_bytes).saturating_add(mtp_single_reserve) > usable;
+            let fixed = if host_kv { fixed_host_kv } else { fixed_vram_kv };
+            let can_mtp_single = mtp_opened.is_some()
+                && fixed.saturating_add(min_slots_bytes).saturating_add(mtp_single_reserve) <= usable;
+            let free_for_experts = usable
+                .saturating_sub(fixed)
+                .saturating_sub(if can_mtp_single { mtp_single_reserve } else { 0 });
+            let expert_slots = (free_for_experts / slot_bytes_single) as usize;
+            let total_experts = hp.moe_layers() * hp.experts;
+            let beyond_vram = total_experts.saturating_sub(expert_slots) as u64 * slot_bytes_single;
+            let host_kv_bytes = if host_kv {
+                hp.kv_bytes_per_token() * settings.context as u64
+            } else {
+                0
+            };
+            let mtp_host_ram = if can_mtp_single { 2u64 << 30 } else { 0 };
+            let host_expert_bytes = served::host_tier(settings, beyond_vram)
+                .saturating_sub(host_kv_bytes)
+                .saturating_sub(mtp_host_ram);
+            let eng_settings = EngineSettings {
+                context: settings.context,
+                batch,
+                layers: 0..layers,
+                resident_experts: false,
+                expert_slots: 0, // let Engine::new fill exact remaining VRAM after dense weights + work
+                host_expert_bytes,
+                host_kv,
+                scratch_bytes: single_probe.scratch_bytes,
+                half_gemm: settings.half_gemm,
+                mtp_reserve_bytes: if can_mtp_single { mtp_single_reserve } else { 0 },
+            };
+            let eng = Engine::new(hp.clone(), files, &[(settings.devices[0], raw_budget)], eng_settings, reader, progress)?;
+            (vec![eng], 1, if host_kv { "single-streaming-host-kv" } else { "single-streaming" }, false, host_kv, can_mtp_single.then_some((true, true)))
         } else {
-            0
-        };
-        let host_expert_bytes = served::host_tier(settings, beyond_vram).saturating_sub(host_kv_bytes);
-        let eng_settings = EngineSettings {
-            context: settings.context,
-            batch,
-            layers: 0..layers,
-            resident_experts: false,
-            expert_slots: 0, // let Engine::new fill exact remaining VRAM after dense weights + work
-            host_expert_bytes,
-            host_kv,
-            scratch_bytes: single_probe.scratch_bytes,
-            half_gemm: settings.half_gemm,
-        };
-        let eng = Engine::new(hp.clone(), files, &[(settings.devices[0], raw_budget)], eng_settings, reader, progress)?;
-        (vec![eng], 1, if host_kv { "single-streaming-host-kv" } else { "single-streaming" }, false, host_kv)
-    } else {
         // Multi-GPU layer split (when experts exceed VRAM or SplitMode::Layer is requested).
         let cuts: Vec<usize> = (1..layers).collect();
         let load = |range: std::ops::Range<usize>| {
@@ -597,6 +741,7 @@ pub fn place(
                         host_kv: true,
                         scratch_bytes: sb,
                         half_gemm: settings.half_gemm,
+                        mtp_reserve_bytes: 0,
                     };
                     fixed_vram_bytes(&hp, files, &sub_probe, 1, false).saturating_add(min_exp) <= usable
                 })
@@ -641,6 +786,7 @@ pub fn place(
                 host_kv: false,
                 scratch_bytes: split_scratch,
                 half_gemm: settings.half_gemm,
+                mtp_reserve_bytes: 0,
             };
             let res_bytes = (sub_moe * hp.experts + 32) as u64 * slot_bytes_single;
             let fixed_vram_kv = fixed_vram_bytes(&hp, files, &sub_probe, 1, true);
@@ -665,6 +811,7 @@ pub fn place(
                 host_kv,
                 scratch_bytes: split_scratch,
                 half_gemm: settings.half_gemm,
+                mtp_reserve_bytes: 0,
             };
             let eng = Engine::new(
                 hp.clone(),
@@ -676,16 +823,78 @@ pub fn place(
             )?;
             list.push(eng);
         }
-        (list, 1, "layer-split", all_resident, any_host_kv)
+        (list, 1, "layer-split", all_resident, any_host_kv, None)
+    };
+
+    let draft_override = (settings.draft_max > 0).then_some(settings.draft_max);
+    let mtp_info = if let (Some(opened), Some((mtp_host_kv, host_exp))) = (&mtp_opened, want_mtp) {
+        if engines.len() == 1 {
+            let (label, attach_res) = match opened {
+                MtpOpened::Pinned { pinned, name } => (
+                    name.as_str(),
+                    engines[0].attach_mtp_pinned(pinned, mtp_host_kv, host_exp, draft_override),
+                ),
+                MtpOpened::Local(path) => (
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or("mtp.gguf"),
+                    engines[0].attach_mtp(path, mtp_host_kv, host_exp, draft_override),
+                ),
+            };
+            match attach_res {
+                Ok((max_drafts, host_experts)) => {
+                    eprintln!(
+                        "Straydog NemoChonk: MTP drafter attached from {} (max {} draft tokens, K/V in {}, experts in {})",
+                        label,
+                        max_drafts,
+                        if mtp_host_kv { "host memory" } else { "VRAM" },
+                        if host_experts { "host memory" } else { "VRAM" }
+                    );
+                    Some((max_drafts, host_experts))
+                }
+                Err(e) => {
+                    if matches!(opened, MtpOpened::Pinned { .. }) {
+                        return Err(format!("NemoChonk MTP drafter: {e}"));
+                    }
+                    eprintln!("WARN Straydog NemoChonk: skipping MTP drafter ({e})");
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mmproj_path = settings.mmproj.clone().or_else(|| nemo_vision::find_mmproj(root));
+    let vision = match mmproj_path {
+        Some(ref path) => match nemo_vision::Encoder::open(path) {
+            Ok(enc) => {
+                eprintln!(
+                    "Straydog NemoChonk: vision encoder ready from {} (0 permanent VRAM, streamed on GPU 0)",
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or("mmproj.gguf"),
+                );
+                Some(enc)
+            }
+            Err(e) => {
+                if settings.mmproj.is_some() {
+                    return Err(e);
+                }
+                eprintln!("WARN Straydog NemoChonk: skipping vision projector ({e})");
+                None
+            }
+        },
+        None => None,
     };
 
     let load_seconds = load_started.elapsed().as_secs_f64();
     let slots = checkpoint_slots();
-    let ckpt_budget = checkpoint_budget(&hp, settings.context, settings.host_memory_bytes);
-    let state_bytes = snapshot_bytes_at(&hp, 0..layers, settings.context);
+    let has_mtp = mtp_info.is_some();
+    let ckpt_budget = checkpoint_budget(&hp, settings.context, has_mtp, settings.host_memory_bytes);
+    let state_bytes = snapshot_bytes_at(&hp, 0..layers, settings.context)
+        + if has_mtp { mtp_snapshot_bytes_at(&hp, settings.context) } else { 0 };
     let card = served::card(&files.header)?;
 
-    let placement = json!({
+    let mut placement = json!({
         "architecture": super::ARCHITECTURE,
         "mode": mode_label,
         "resident": is_resident,
@@ -701,16 +910,20 @@ pub fn place(
         "experts": hp.experts,
         "experts_used": hp.experts_used,
     });
+    if let Some((drafts, host_experts)) = mtp_info {
+        placement["mtp"] = json!({"drafts": drafts, "host_experts": host_experts});
+    }
+    if vision.is_some() {
+        placement["vision"] = json!(true);
+    }
 
     let placed = Placed {
         engines: Engines {
             engines,
+            vision,
             hp: hp.clone(),
             devices_per_expert,
-            saved: (0..slots).map(|_| None).collect(),
-            order: Vec::new(),
-            kept: None,
-            budget: ckpt_budget,
+            checkpoints: CheckpointSlots::new(slots, ckpt_budget),
         },
         files,
         vocabulary: hp.vocabulary,
@@ -720,7 +933,7 @@ pub fn place(
         batch,
         end: vec![EOS],
         turn_start: Some(INST_OPEN),
-        root_end: None,
+        root_end: vec![INST_OPEN],
         card,
         placement,
         state_bytes,

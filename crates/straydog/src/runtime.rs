@@ -33,8 +33,9 @@ const RECENT: usize = 120;
 /// A client that takes none of its generation's events for this long has gone: the generation
 /// is cancelled (its events channel holds 64, so a reader that keeps up never waits this long).
 const SEND_PATIENCE: Duration = Duration::from_secs(30);
-/// How long the worker has to end a cancelled generation before it counts as hung, which ends the
-/// server. It ends one when the pass it is in ends, and a fresh prefill's pass of 8192 rows takes
+/// How long the worker has to end a cancelled generation before it counts as hung and is
+/// restarted (exceeding 3 worker failures within 10 minutes ends the server). It ends one when the
+/// pass it is in ends, and a fresh prefill's pass of 8192 rows takes
 /// ~14 s on an NVMe drive (longer on a slower drive or with a larger model): a client that leaves
 /// during one must not cost the loaded model.
 const CANCEL_PATIENCE: Duration = Duration::from_secs(600);
@@ -400,6 +401,28 @@ pub fn exposure(settings: &Settings) -> Result<straydog_isolation::Exposure, Str
                     }
                 }
                 files.push(adapter.clone());
+            }
+        }
+        if !settings.no_drafts
+            && bundle::architecture_of(settings.bundle).ok().as_deref()
+                == Some(straydog_engine::arch::nemochonk::ARCHITECTURE)
+        {
+            let found = bundle::mtp_gguf_in(&settings.model, settings.bundle)?
+                .map(|(_, path)| path)
+                .or_else(|| {
+                    settings
+                        .bundle
+                        .is_local()
+                        .then(|| straydog_engine::arch::nemochonk::mtp::find_mtp_gguf_in(&settings.model, None))
+                        .flatten()
+                });
+            if let Some(path) = found {
+                if let Some(parent) = path.parent() {
+                    if !directories.iter().any(|dir| dir == parent) {
+                        directories.push(parent.to_path_buf());
+                    }
+                }
+                files.push(path);
             }
         }
         files.extend(trees);

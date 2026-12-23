@@ -225,7 +225,8 @@ impl ChatTemplate {
         for message in items {
             let content = message.get("content");
             let text_parts = |list: &[Value]| list.iter().all(|part| {
-                part.get("type").and_then(Value::as_str) == Some("text") && matches!(part.get("text"), Some(Value::Str(_)))
+                matches!(part.get("type").and_then(Value::as_str), Some("text" | "media_marker"))
+                    && matches!(part.get("text"), Some(Value::Str(_)))
             });
             if !matches!(message, Value::Object(_))
                 || !(matches!(content, None | Some(Value::Null) | Some(Value::Str(_)))
