@@ -1823,6 +1823,77 @@ impl Backend {
         check(unsafe { ffi::sd_op_nemo_clamped_relu2(self.handle(), input.cast(), count, clamp, output.cast()) })
     }
 
+    /// NemoChonk vision 2D interleaved-frequency RoPE + FP16 head-major pack
+    /// (`mode`: 0 = Q with `rsqrt(head_dim)` scale, 1 = K, 2 = V cast/transpose only).
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemo_vision_rope_pack(
+        &mut self,
+        src: P,
+        chunk_rows: u64,
+        row_offset: u64,
+        total_rows: u64,
+        patch_w: u64,
+        heads: u64,
+        head_dim: u64,
+        theta: f32,
+        mode: i32,
+        dst_half: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_nemo_vision_rope_pack(
+                self.handle(),
+                src.cast(),
+                chunk_rows,
+                row_offset,
+                total_rows,
+                patch_w,
+                heads,
+                head_dim,
+                theta,
+                mode,
+                dst_half.cast(),
+            )
+        })
+    }
+
+    /// Chunked full-sequence bidirectional FP16 self-attention for NemoChonk vision.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nemo_vision_attn_slice(
+        &mut self,
+        q: P,
+        k: P,
+        v: P,
+        q_offset: u64,
+        q_rows: u64,
+        total_rows: u64,
+        heads: u64,
+        head_dim: u64,
+        scratch: &Buffer,
+        out: M,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::sd_op_nemo_vision_attn_slice(
+                self.handle(),
+                q,
+                k,
+                v,
+                q_offset,
+                q_rows,
+                total_rows,
+                heads,
+                head_dim,
+                scratch.base(),
+                scratch.bytes,
+                out.cast(),
+            )
+        })
+    }
+
+    /// Tanh-approximation GELU for NemoChonk multimodal projector.
+    pub fn nemo_vision_gelu(&mut self, x: P, count: u64, out: M) -> Result<()> {
+        check(unsafe { ffi::sd_op_nemo_vision_gelu(self.handle(), x.cast(), count, out.cast()) })
+    }
+
     /// Scratch bytes needed by [`Backend::nemo_gdp`] for prefill (`steps > 8`).
     pub fn nemo_gdp_scratch_bytes(heads: u64, steps: u64) -> u64 {
         unsafe { ffi::sd_nemo_gdp_scratch_bytes(heads, steps) }

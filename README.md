@@ -139,7 +139,7 @@ recommended ahead of ISTA-DASLab bundles by `straydog setup`.
 | Qwen4-35B-A3B | Unsloth | `UD-Q4_K_XL` | 36.2 GB | Apache-2.0; MTP layer in the model's GGUF (+0.9 GB vision projector) |
 | Muse-Glimmer-1.5-30B | Unsloth | `UD-Q4_K_XL` | 15.7 GB | Apache-2.0; DFlash2 (11 drafts default) + Vision + LoRA |
 | | Unsloth | `Q8_0` | 29.6 GB | Apache-2.0; DFlash2 (`Q8_0`) + Vision + LoRA |
-| NemoChonk-Nano-95B-A7B-Preview | Unsloth | `UD-Q4_K_XL` | 53.4 GB | 2 shards; reasoning (`[THINK]`) + tool calls; up to 1M ctx |
+| NemoChonk-Nano-95B-A7B-Preview | Unsloth | `UD-Q4_K_XL` | 53.4 GB | 2 shards; reasoning (`[THINK]`) + tool calls + Vision (`mmproj-F16.gguf`); up to 1M ctx |
 
 For **Muse-Glimmer-1.5-30B**, `straydog setup` and `straydog fetch` fetch the pinned companion
 DFlash2 drafter (`dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` or `Q8_0.gguf`, up to 11 drafts a pass by
@@ -150,13 +150,15 @@ at another strength; either can be repeated. Its terms on `attn_output`, `ffn_do
 weights' outputs, and the model's own files are left as they are; an adapter that changes any other weight is refused. Saved
 prompts and kept conversations of a start with adapters are kept apart from those without.
 
-For **NemoChonk-Nano-95B-A7B-Preview**, reasoning (`[THINK]`) and tool calls come back as OpenAI
-reasoning and tool calls, `reasoning_effort` takes `low`, `high` (the default) or `max`, and
-`--ctx-size` goes up to 1,048,576 (K/V in host memory where VRAM cannot hold it). When a companion
-MTP drafter GGUF sits beside the model, it is loaded automatically into VRAM for speculative
-decoding (confidence-gated adaptive 1–3 drafts per pass by default via `--draft-max` /
-`STRAYDOG_NEMO_MTP_DRAFTS` and `STRAYDOG_NEMO_MTP_ADAPTIVE`, `--draft-max 0` to disable, with up to
-4-row prompt-lookup verification).
+For **NemoChonk-Nano-95B-A7B-Preview**, `straydog setup` and `straydog fetch` fetch the pinned
+vision projector (`mmproj-F16.gguf`, 3.3 GB; `--no-vision` to skip, or `--vision-only` to add
+later) alongside the model, streamed layer-by-layer on GPU 0 with 0 permanent VRAM. Reasoning
+(`[THINK]`) and tool calls come back as OpenAI reasoning and tool calls, `reasoning_effort` takes
+`low`, `high` (the default) or `max`, and `--ctx-size` goes up to 1,048,576 (K/V in host memory
+where VRAM cannot hold it). When a companion MTP drafter GGUF sits beside the model, it is loaded
+automatically into VRAM for speculative decoding (confidence-gated adaptive 1–3 drafts per pass by
+default via `--draft-max` / `STRAYDOG_NEMO_MTP_DRAFTS` and `STRAYDOG_NEMO_MTP_ADAPTIVE`,
+`--draft-max 0` to disable, with up to 4-row prompt-lookup verification).
 
 Retired models — **DeepSeek-V4.1-Flash-1017** (Unsloth `UD-IQ1_M` and `UD-IQ2_XXS`, ISTA-DASLab
 `IQ2_XXS` and `IQ2_XS`) and **Inkling-2-Mini** (Unsloth `UD-Q4_K_XL` 17.6 GB and `UD-Q8_K_XL`

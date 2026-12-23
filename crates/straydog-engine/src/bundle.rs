@@ -951,6 +951,7 @@ pub struct MmprojSource {
 const MMPROJ_MANIFESTS: &[&str] = &[
     include_str!("assets_inkling2_mmproj.json"),
     include_str!("assets_muse_glimmer_mmproj.json"),
+    include_str!("assets_nemochonk_mmproj.json"),
 ];
 
 impl MmprojSource {
@@ -1873,6 +1874,10 @@ mod tests {
         let mm = mmproj_source(muse_q4).unwrap().expect("Muse mmproj");
         assert_eq!(mm.asset.name, "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf");
         assert_eq!(mmproj_source(muse_q8).unwrap().unwrap().asset, mm.asset);
+        let nemo_mm = mmproj_source(nemo_q4).unwrap().expect("NemoChonk mmproj");
+        assert_eq!(nemo_mm.asset.name, "mmproj-F16.gguf");
+        assert_eq!(nemo_mm.asset.bytes, 3_339_516_384);
+        assert_eq!(nemo_mm.repository, "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF");
         assert!(RETIRED.contains(&INKLING));
         assert!(RETIRED.contains(&DEEPSEEK));
     }

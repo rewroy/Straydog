@@ -543,6 +543,8 @@ pub struct Engine<'a, T: Tensors> {
     history: Vec<u32>,
     /// Optional companion single-layer MTP drafter (layer 40).
     mtp: Option<MtpDrafter>,
+    /// Encoded image spans `(start_pos, flat_rows)` spliced into embeddings during prefill.
+    images: Vec<(usize, Arc<Vec<f32>>)>,
     last_verify_base: Option<usize>,
     last_verify_tokens: Vec<u32>,
     draft_calls: usize,
@@ -1442,6 +1444,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             position: 0,
             history: Vec::new(),
             mtp: None,
+            images: Vec::new(),
             last_verify_base: None,
             last_verify_tokens: Vec::new(),
             draft_calls: 0,
@@ -1472,6 +1475,28 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
     pub fn gpus(&self) -> impl Iterator<Item = &Backend> {
         self.shards.iter().map(|s| &s.gpu)
+    }
+
+    /// Borrow GPU 0 together with its idle prefill workspace buffers for zero-permanent-VRAM vision encoding.
+    pub fn gpu0_and_vision_scratch(&mut self) -> (&mut Backend, crate::nemo_vision::VisionScratch) {
+        let s = &mut self.shards[0];
+        let scratch = crate::nemo_vision::VisionScratch {
+            scratch: Some(s.work.scratch),
+            streams: Some(s.work.streams),
+            embed_in: Some(s.work.embed_in),
+            attn_in: Some(s.work.attn_in),
+            shortcut: Some(s.work.shortcut),
+            ffn_in: Some(s.work.ffn_in),
+            sub_out: Some(s.work.sub_out),
+            sub_part: Some(s.work.sub_part),
+            mqa_q: Some(s.work.mqa_q),
+        };
+        (&mut s.gpu, scratch)
+    }
+
+    /// Set encoded image spans `(start_pos, flat_rows)` to splice into token embeddings during prefill.
+    pub fn set_images(&mut self, spans: Vec<(usize, Arc<Vec<f32>>)>) {
+        self.images = spans;
     }
 
     pub fn reset(&mut self) {
@@ -1587,6 +1612,43 @@ impl<'a, T: Tensors> Engine<'a, T> {
             formats::decode_slice(embed.kind, row_data, &mut decoded[i * w..(i + 1) * w])?;
         }
         Ok(decoded)
+    }
+
+    /// Decode embeddings for `tokens` starting at sequence position `pos0`, splicing encoded
+    /// image spans at matching positions without indexing `token_embd` by synthetic image IDs.
+    fn decode_embeddings_at(&self, tokens: &[u32], pos0: usize) -> Result<(Vec<f32>, bool)> {
+        if self.images.is_empty() {
+            return Ok((self.decode_embeddings(tokens)?, false));
+        }
+        let embed = self.tensors.tensor("token_embd.weight")?;
+        let w = self.hp.width;
+        let rb = row_bytes(embed.kind, w)?;
+        let mut decoded = vec![0.0f32; tokens.len() * w];
+        let mut used_image = false;
+        for (i, &tok) in tokens.iter().enumerate() {
+            let pos = pos0 + i;
+            let dst = &mut decoded[i * w..(i + 1) * w];
+            let mut spliced = false;
+            for (start, rows) in &self.images {
+                let count = rows.len() / w;
+                if pos >= *start && pos < start + count {
+                    let row_idx = pos - *start;
+                    dst.copy_from_slice(&rows[row_idx * w..(row_idx + 1) * w]);
+                    spliced = true;
+                    used_image = true;
+                    break;
+                }
+            }
+            if !spliced {
+                let start = tok as usize * rb;
+                let row_data = embed
+                    .data
+                    .get(start..start + rb)
+                    .ok_or_else(|| format!("token id {tok} out of vocabulary range"))?;
+                formats::decode_slice(embed.kind, row_data, dst)?;
+            }
+        }
+        Ok((decoded, used_image))
     }
 
     fn ensure_part_clean(&mut self) -> Result<()> {
@@ -2265,7 +2327,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 shard.gpu.write_buffer(&shard.work.visible, 0, &visible)?;
             }
         } else {
-            let decoded = self.decode_embeddings(tokens)?;
+            let (decoded, used_image) = self.decode_embeddings_at(tokens, pos0)?;
+            if used_image {
+                self.lineage = NEXT_LINEAGE.fetch_add(1, Ordering::Relaxed);
+            }
             for shard in &mut self.shards {
                 shard.gpu.write_buffer(&shard.work.embed_in, 0, &decoded)?;
                 shard.gpu.write_buffer(&shard.work.positions, 0, &positions)?;

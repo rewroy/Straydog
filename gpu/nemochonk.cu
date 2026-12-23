@@ -4863,6 +4863,119 @@ int sd_op_nemo_q8_soa_to_q4_soa(void* handle, const void* q8_soa, void* q4_soa,
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
 
+// ============================================================================
+// 11. Pixtral-style 2D Interleaved-Frequency RoPE + FP16 Head-Major Pack (Vision)
+// ============================================================================
+
+__global__ void __launch_bounds__(256) nemo_vision_rope_pack_kernel(
+    const float* __restrict__ src,
+    size_t chunk_rows,
+    size_t row_offset,
+    size_t total_rows,
+    size_t patch_w,
+    size_t heads,
+    size_t head_dim,
+    float theta,
+    int mode,
+    __half* __restrict__ dst) {
+    SD_KERNEL_ACQUIRE;
+    const size_t pairs = head_dim / 2;
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= chunk_rows * heads * pairs) return;
+    const size_t pair = idx % pairs;
+    const size_t head = (idx / pairs) % heads;
+    const size_t r = idx / (pairs * heads);
+    const size_t row = row_offset + r;
+    const size_t width = heads * head_dim;
+    const size_t in_at = r * width + head * head_dim + 2 * pair;
+    const size_t out_at = (head * total_rows + row) * head_dim + 2 * pair;
+
+    const float a = src[in_at];
+    const float b = src[in_at + 1];
+    if (mode == 2) {
+        dst[out_at] = __float2half(a);
+        dst[out_at + 1] = __float2half(b);
+        return;
+    }
+
+    const size_t half_pairs = pairs / 2;
+    const bool is_w = pair >= half_pairs;
+    const size_t p_idx = is_w ? (pair - half_pairs) : pair;
+    const size_t pos = is_w ? (row % patch_w) : (row / patch_w);
+    const double inv_freq = 1.0 / pow(double(theta), double(2 * (2 * p_idx + (is_w ? 1 : 0))) / double(head_dim));
+    const double angle = double(pos) * inv_freq;
+    double ds, dc;
+    sincos(angle, &ds, &dc);
+    const float s = float(ds), c = float(dc);
+    const float scale = (mode == 0) ? rsqrtf(float(head_dim)) : 1.0f;
+    dst[out_at] = __float2half((a * c - b * s) * scale);
+    dst[out_at + 1] = __float2half((b * c + a * s) * scale);
+}
+
+__global__ void __launch_bounds__(256) nemo_vision_softmax_half_kernel(
+    const float* __restrict__ scores,
+    size_t total_rows,
+    size_t cols,
+    __half* __restrict__ probs) {
+    SD_KERNEL_ACQUIRE;
+    const size_t row = blockIdx.x;
+    if (row >= total_rows) return;
+    const float* sr = scores + row * cols;
+    __half* pr = probs + row * cols;
+    __shared__ float smem[256];
+    float m = -INFINITY;
+    for (size_t c = threadIdx.x; c < cols; c += 256) m = fmaxf(m, sr[c]);
+    smem[threadIdx.x] = m;
+    __syncthreads();
+    for (unsigned s = 128; s > 0; s >>= 1) {
+        if (threadIdx.x < s) smem[threadIdx.x] = fmaxf(smem[threadIdx.x], smem[threadIdx.x + s]);
+        __syncthreads();
+    }
+    const float row_max = smem[0];
+    __syncthreads();
+    float sum = 0.0f;
+    for (size_t c = threadIdx.x; c < cols; c += 256) sum += expf(sr[c] - row_max);
+    smem[threadIdx.x] = sum;
+    __syncthreads();
+    for (unsigned s = 128; s > 0; s >>= 1) {
+        if (threadIdx.x < s) smem[threadIdx.x] += smem[threadIdx.x + s];
+        __syncthreads();
+    }
+    const float inv = 1.0f / smem[0];
+    for (size_t c = threadIdx.x; c < cols; c += 256) {
+        pr[c] = __float2half(expf(sr[c] - row_max) * inv);
+    }
+}
+
+__global__ void __launch_bounds__(256) nemo_vision_transpose_out_kernel(
+    const float* __restrict__ head_out,
+    size_t heads,
+    size_t m,
+    size_t head_dim,
+    size_t row_offset,
+    float* __restrict__ out) {
+    SD_KERNEL_ACQUIRE;
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= heads * m * head_dim) return;
+    const size_t d = idx % head_dim;
+    const size_t r = (idx / head_dim) % m;
+    const size_t h = idx / (m * head_dim);
+    out[((row_offset + r) * heads + h) * head_dim + d] = head_out[idx];
+}
+
+__global__ void __launch_bounds__(256) nemo_vision_gelu_kernel(
+    const float* __restrict__ x,
+    size_t count,
+    float* __restrict__ out) {
+    SD_KERNEL_ACQUIRE;
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const float v = x[i];
+    // Tanh-approximation GELU matching standard Pixtral/Mistral multimodal projector.
+    const float inner = 0.7978845608028654f * (v + 0.044715f * v * v * v);
+    out[i] = 0.5f * v * (1.0f + tanhf(inner));
+}
+
 int sd_op_nemo_q4_soa_gemv1(void* handle, const void* q4_soa, uint64_t rows, uint64_t cols,
                             const float* input, float* output) {
     try {
@@ -4881,6 +4994,106 @@ int sd_op_nemo_q4_soa_gemv1(void* handle, const void* q4_soa, uint64_t rows, uin
         const unsigned blocks = unsigned((tiles + 3u) / 4u);
         nemo_q4_soa_gemv1_kernel<<<blocks, 128, lds, d.stream>>>(
             static_cast<const uint8_t*>(q4_soa), uint32_t(tiles), units, input, output);
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_nemo_vision_rope_pack(void* handle, const float* src, uint64_t chunk_rows,
+                                uint64_t row_offset, uint64_t total_rows, uint64_t patch_w,
+                                uint64_t heads, uint64_t head_dim, float theta, int mode,
+                                void* dst_half) {
+    try {
+        auto& d = device(handle);
+        if (!chunk_rows || !total_rows || !patch_w || !heads || !head_dim) return 0;
+        if (head_dim % 4 != 0) throw std::runtime_error("nemo_vision_rope_pack: head_dim must be a multiple of 4");
+        if (row_offset + chunk_rows > total_rows) throw std::runtime_error("nemo_vision_rope_pack: chunk exceeds total_rows");
+        if (mode < 0 || mode > 2) throw std::runtime_error("nemo_vision_rope_pack: mode must be 0 (Q), 1 (K), or 2 (V)");
+        const uint64_t width = heads * head_dim;
+        op_span(d, src, checked_floats({chunk_rows, width}), "nemo_vision_rope_pack src");
+        op_span(d, dst_half, checked_product({total_rows, width, uint64_t(2)}), "nemo_vision_rope_pack dst");
+        const size_t total = size_t(chunk_rows) * size_t(heads) * size_t(head_dim / 2);
+        const unsigned grid = unsigned((total + 255) / 256);
+        nemo_vision_rope_pack_kernel<<<grid, 256, 0, d.stream>>>(
+            src, size_t(chunk_rows), size_t(row_offset), size_t(total_rows), size_t(patch_w),
+            size_t(heads), size_t(head_dim), theta, mode, static_cast<__half*>(dst_half));
+        check(hipGetLastError());
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_nemo_vision_attn_slice(void* handle, const void* q, const void* k, const void* v,
+                                 uint64_t q_offset, uint64_t q_rows, uint64_t total_rows,
+                                 uint64_t heads, uint64_t head_dim,
+                                 void* scratch, uint64_t scratch_bytes, float* out) {
+    try {
+        auto& d = device(handle);
+        if (!q_rows || !total_rows || !heads || !head_dim) return 0;
+        if (q_offset + q_rows > total_rows) throw std::runtime_error("nemo_vision_attn_slice: slice exceeds total_rows");
+        if (!d.blas) throw std::runtime_error("nemo_vision_attn_slice requires BLAS handle");
+        const size_t half_bytes = checked_product({total_rows, heads, head_dim, uint64_t(2)});
+        op_span(d, q, half_bytes, "nemo_vision_attn_slice q");
+        op_span(d, k, half_bytes, "nemo_vision_attn_slice k");
+        op_span(d, v, half_bytes, "nemo_vision_attn_slice v");
+        op_span(d, scratch, size_t(scratch_bytes), "nemo_vision_attn_slice scratch");
+        op_span(d, out, checked_floats({q_rows, heads, head_dim}), "nemo_vision_attn_slice out");
+
+        const auto* qh = reinterpret_cast<const __half*>(q);
+        const auto* kh = reinterpret_cast<const __half*>(k);
+        const auto* vh = reinterpret_cast<const __half*>(v);
+        const size_t len = size_t(total_rows);
+        const size_t head_stride = len * size_t(head_dim);
+        const float alpha = 1.0f, beta = 0.0f;
+
+        const size_t per_q_scores = size_t(heads) * std::max(len, size_t(head_dim)) * 4;
+        const size_t per_q_probs = size_t(heads) * len * 2;
+        const size_t q_chunk = std::min(size_t(q_rows), (size_t(scratch_bytes) - 256) / (per_q_scores + per_q_probs));
+        if (q_chunk == 0) throw std::runtime_error("nemo_vision_attn_slice scratch too small");
+        const size_t scores_bytes = ((size_t(heads) * q_chunk * std::max(len, size_t(head_dim)) * 4 + 255) / 256) * 256;
+        float* scores = reinterpret_cast<float*>(scratch);
+        __half* probs = reinterpret_cast<__half*>(reinterpret_cast<uint8_t*>(scratch) + scores_bytes);
+
+        for (size_t local_q = 0; local_q < size_t(q_rows); local_q += q_chunk) {
+            const size_t m = std::min(q_chunk, size_t(q_rows) - local_q);
+            const size_t global_q = size_t(q_offset) + local_q;
+            blas_check(hipblasGemmStridedBatchedEx(
+                d.blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                int(len), int(m), int(head_dim), &alpha,
+                kh, HIP_R_16F, int(head_dim), (long long)head_stride,
+                qh + global_q * size_t(head_dim), HIP_R_16F, int(head_dim), (long long)head_stride,
+                &beta, scores, HIP_R_32F, int(len), (long long)(m * len),
+                int(heads), HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+
+            nemo_vision_softmax_half_kernel<<<checked_dim(size_t(heads) * m), 256, 0, d.stream>>>(
+                scores, size_t(heads) * m, len, probs);
+            check(hipGetLastError());
+
+            blas_check(hipblasGemmStridedBatchedEx(
+                d.blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
+                int(head_dim), int(m), int(len), &alpha,
+                vh, HIP_R_16F, int(head_dim), (long long)head_stride,
+                probs, HIP_R_16F, int(len), (long long)(m * len),
+                &beta, scores, HIP_R_32F, int(head_dim), (long long)(m * size_t(head_dim)),
+                int(heads), HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+
+            const size_t total = size_t(heads) * m * size_t(head_dim);
+            nemo_vision_transpose_out_kernel<<<unsigned((total + 255) / 256), 256, 0, d.stream>>>(
+                scores, size_t(heads), m, size_t(head_dim), local_q, out);
+            check(hipGetLastError());
+        }
+        return 0;
+    } catch (const std::exception& e) { last_error = e.what(); return -1; }
+}
+
+int sd_op_nemo_vision_gelu(void* handle, const float* x, uint64_t count, float* out) {
+    try {
+        auto& d = device(handle);
+        if (!count) return 0;
+        const size_t bytes = checked_floats({count});
+        op_span(d, x, bytes, "nemo_vision_gelu x");
+        op_span(d, out, bytes, "nemo_vision_gelu out");
+        nemo_vision_gelu_kernel<<<unsigned((size_t(count) + 255) / 256), 256, 0, d.stream>>>(
+            x, size_t(count), out);
         check(hipGetLastError());
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }

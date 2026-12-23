@@ -182,6 +182,10 @@ pub trait Engines {
     fn encode_muse(&mut self, _images: &[&crate::muse_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
         Err("this model reads no images".into())
     }
+    /// Each NemoChonk image's rows ([`crate::nemo_vision::ROW`] values a token, with `[IMG_BREAK]` between rows).
+    fn encode_nemo(&mut self, _images: &[&crate::nemo_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
+        Err("this model reads no images".into())
+    }
     /// The rows the next passes embed at image positions: each span's first position and its rows.
     fn set_images(&mut self, _spans: Vec<(usize, std::sync::Arc<Vec<f32>>)>) {}
     /// Copies of the sequence state the engines keep ([`Engines::checkpoint`]); none: a session

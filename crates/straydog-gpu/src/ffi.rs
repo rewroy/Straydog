@@ -4200,6 +4200,45 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_op_nemo_vision_rope_pack(
+        handle: *mut ::std::os::raw::c_void,
+        src: *const f32,
+        chunk_rows: u64,
+        row_offset: u64,
+        total_rows: u64,
+        patch_w: u64,
+        heads: u64,
+        head_dim: u64,
+        theta: f32,
+        mode: ::std::os::raw::c_int,
+        dst_half: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_nemo_vision_attn_slice(
+        handle: *mut ::std::os::raw::c_void,
+        q: *const ::std::os::raw::c_void,
+        k: *const ::std::os::raw::c_void,
+        v: *const ::std::os::raw::c_void,
+        q_offset: u64,
+        q_rows: u64,
+        total_rows: u64,
+        heads: u64,
+        head_dim: u64,
+        scratch: *mut ::std::os::raw::c_void,
+        scratch_bytes: u64,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn sd_op_nemo_vision_gelu(
+        handle: *mut ::std::os::raw::c_void,
+        x: *const f32,
+        count: u64,
+        out: *mut f32,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_op_muse_kv_append(
         handle: *mut ::std::os::raw::c_void,
         k: *const f32,

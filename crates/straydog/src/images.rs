@@ -41,6 +41,8 @@ pub enum Shape {
     Inkling { rows: usize, columns: usize },
     /// Muse-Glimmer-1.5's merged token grid (28x28 pixels a token).
     Muse { rows: usize, columns: usize },
+    /// NemoChonk's merged token grid (28x28 pixels a token; emits `rows - 1` `[IMG_BREAK]` rows between rows).
+    Nemo { rows: usize, columns: usize },
 }
 
 impl Shape {
@@ -49,6 +51,7 @@ impl Shape {
         match self {
             Shape::DeepSeek(plan) => plan.tokens(),
             Shape::Inkling { rows, columns } | Shape::Muse { rows, columns } => rows * columns,
+            Shape::Nemo { rows, columns } => rows * columns + rows.saturating_sub(1),
         }
     }
 }
@@ -58,6 +61,7 @@ pub enum Input {
     DeepSeek(Patches),
     Inkling(straydog_engine::inkling_vision::Prepared),
     Muse(straydog_engine::muse_vision::Prepared),
+    Nemo(straydog_engine::nemo_vision::Prepared),
 }
 
 impl Image {
@@ -95,6 +99,12 @@ pub const NOT_HELD: &str = straydog_api::IMAGE_NOT_HELD;
 
 /// The messages with each image part replaced by its marker, and the images in marker order. Text holding a marker's prefix is refused.
 pub fn take(messages: &Value) -> Result<(Value, Vec<Taken>), String> {
+    take_for(messages, false)
+}
+
+/// Like [`take`]; when `media_marker` is true (NemoChonk), emits `{"type": "media_marker", "text": marker}`
+/// so the chat template preserves native image ordering and separator rules.
+pub fn take_for(messages: &Value, media_marker: bool) -> Result<(Value, Vec<Taken>), String> {
     let mut images = Vec::new();
     let Value::Array(list) = messages else { return Ok((messages.clone(), images)) };
     let mut out = Vec::with_capacity(list.len());
@@ -106,7 +116,9 @@ pub fn take(messages: &Value) -> Result<(Value, Vec<Taken>), String> {
         let mut kept = Vec::with_capacity(fields.len());
         for (key, value) in fields {
             let value = match (key.as_str(), value) {
-                ("content", Value::Array(parts)) => Value::Array(parts.iter().map(|part| part_of(part, &mut images)).collect::<Result<_, _>>()?),
+                ("content", Value::Array(parts)) => {
+                    Value::Array(parts.iter().map(|part| part_of(part, &mut images, media_marker)).collect::<Result<_, _>>()?)
+                }
                 ("content", Value::Str(text)) if text.contains(MARKER) => return Err("message text holds Straydog's image marker".into()),
                 _ => value.clone(),
             };
@@ -117,8 +129,9 @@ pub fn take(messages: &Value) -> Result<(Value, Vec<Taken>), String> {
     Ok((Value::Array(out), images))
 }
 
-fn part_of(part: &Value, images: &mut Vec<Taken>) -> Result<Value, String> {
-    let text_part = |text: String| Value::Object(vec![("type".into(), Value::Str("text".into())), ("text".into(), Value::Str(text))]);
+fn part_of(part: &Value, images: &mut Vec<Taken>, media_marker: bool) -> Result<Value, String> {
+    let kind = if media_marker { "media_marker" } else { "text" };
+    let marker_part = |text: String| Value::Object(vec![("type".into(), Value::Str(kind.into())), ("text".into(), Value::Str(text))]);
     let image = match part.get("type").and_then(Value::as_str) {
         Some("image_url") => {
             let url = match part.get("image_url") {
@@ -145,7 +158,7 @@ fn part_of(part: &Value, images: &mut Vec<Taken>) -> Result<Value, String> {
         _ => return Ok(part.clone()),
     };
     images.push(image);
-    Ok(text_part(marker(images.len() - 1)))
+    Ok(marker_part(marker(images.len() - 1)))
 }
 
 /// The digest `hex` spells: 64 lowercase hex digits, as [`hex_digest`] writes them.
@@ -269,6 +282,38 @@ pub fn prepare_muse(bytes: &[u8]) -> Result<Image, String> {
         shape: Shape::Muse { rows: prepared.rows, columns: prepared.columns },
         input: Some(Input::Muse(prepared)),
     })
+}
+
+/// A NemoChonk request's image: decoded upright and OpenCV-bicubic resized to a 28px cell grid (longest edge <= 1540px).
+pub fn prepare_nemo(bytes: &[u8]) -> Result<Image, String> {
+    let rgb = vision::decode_upright(bytes)?;
+    let prepared = straydog_engine::nemo_vision::prepare(&rgb)?;
+    Ok(Image {
+        digest: digest(bytes),
+        shape: Shape::Nemo { rows: prepared.rows, columns: prepared.columns },
+        input: Some(Input::Nemo(prepared)),
+    })
+}
+
+/// NemoChonk's rendered prompt with `[IMG_END]` appended immediately after each image marker.
+pub fn nemo_prompt(prompt: &str) -> String {
+    use straydog_engine::nemo_vision::IMG_END_STR;
+    let mut out = String::with_capacity(prompt.len() + 64);
+    let mut rest = prompt;
+    while let Some(at) = rest.find(MARKER) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + MARKER.len()..];
+        let Some(end) = after.find(MARK) else {
+            out.push_str(&rest[at..]);
+            return out;
+        };
+        let marker_end = at + MARKER.len() + end + MARK.len_utf8();
+        out.push_str(&rest[at..marker_end]);
+        out.push_str(IMG_END_STR);
+        rest = &rest[marker_end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Muse-Glimmer's rendered prompt with each image marker wrapped in `<|image_start|>` and `<|image_end|>`.

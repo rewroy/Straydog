@@ -19,6 +19,7 @@ use crate::bundle;
 use crate::experts::{Contents, Counts, Reader};
 use crate::gpu::Backend;
 use crate::group::SplitMode;
+use crate::nemo_vision;
 use crate::pinned::Pinned;
 
 /// Served NemoChonk session.
@@ -49,6 +50,7 @@ fn snapshots_bytes(snaps: &Vec<Snapshot>) -> u64 {
 /// One (TP or single-GPU) or several (layer-split PP) NemoChonk engines.
 pub struct Engines {
     engines: Vec<Engine<'static, Pinned>>,
+    vision: Option<nemo_vision::Encoder>,
     hp: Hparams,
     devices_per_expert: usize,
     checkpoints: CheckpointSlots<Vec<Snapshot>>,
@@ -240,6 +242,25 @@ impl served::Engines for Engines {
             engine.tend_memory()?;
         }
         Ok(())
+    }
+
+    fn vision(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    fn encode_nemo(&mut self, images: &[&nemo_vision::Prepared]) -> Result<Vec<Vec<f32>>, String> {
+        let encoder = self
+            .vision
+            .as_ref()
+            .ok_or("NemoChonk vision encoder (mmproj) is not loaded")?;
+        let (gpu, scratch) = self.engines[0].gpu0_and_vision_scratch();
+        encoder.encode_all_on(gpu, scratch, images)
+    }
+
+    fn set_images(&mut self, spans: Vec<(usize, Arc<Vec<f32>>)>) {
+        if let Some(first) = self.engines.first_mut() {
+            first.set_images(spans);
+        }
     }
 
     fn checkpoints(&self) -> usize {
@@ -803,6 +824,27 @@ pub fn place(
         None
     };
 
+    let mmproj_path = settings.mmproj.clone().or_else(|| nemo_vision::find_mmproj(root));
+    let vision = match mmproj_path {
+        Some(ref path) => match nemo_vision::Encoder::open(path) {
+            Ok(enc) => {
+                eprintln!(
+                    "Straydog NemoChonk: vision encoder ready from {} (0 permanent VRAM, streamed on GPU 0)",
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or("mmproj.gguf"),
+                );
+                Some(enc)
+            }
+            Err(e) => {
+                if settings.mmproj.is_some() {
+                    return Err(e);
+                }
+                eprintln!("WARN Straydog NemoChonk: skipping vision projector ({e})");
+                None
+            }
+        },
+        None => None,
+    };
+
     let load_seconds = load_started.elapsed().as_secs_f64();
     let slots = checkpoint_slots();
     let has_mtp = mtp_info.is_some();
@@ -830,10 +872,14 @@ pub fn place(
     if let Some((drafts, host_experts)) = mtp_info {
         placement["mtp"] = json!({"drafts": drafts, "host_experts": host_experts});
     }
+    if vision.is_some() {
+        placement["vision"] = json!(true);
+    }
 
     let placed = Placed {
         engines: Engines {
             engines,
+            vision,
             hp: hp.clone(),
             devices_per_expert,
             checkpoints: CheckpointSlots::new(slots, ckpt_budget),

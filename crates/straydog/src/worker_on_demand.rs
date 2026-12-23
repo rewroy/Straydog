@@ -510,8 +510,8 @@ impl<E: Engines> Loaded<E> {
            -> Result<Value, Failure> {
         use pyjson::Value as Py;
         let messages = body.get("messages").ok_or_else(|| refused("'messages'"))?;
-        // (each image part a marker of its own until the prompt is rendered)
-        let (messages, images) = images::take(messages).map_err(refused)?;
+        // (each image part a marker of its own until the prompt is rendered; NemoChonk uses media_marker parts)
+        let (messages, images) = images::take_for(messages, self.nemochonk).map_err(refused)?;
         if !images.is_empty() && !self.model.engines.vision() {
             return Err(refused("this model reads no images: its vision encoder file is not beside it (`straydog setup --vision-only` fetches it)"));
         }
@@ -584,11 +584,14 @@ impl<E: Engines> Loaded<E> {
         let unreasoned = thinking && matches!(body.get("reasoning"), Some(Py::Bool(false)));
         let prompt = if unreasoned && prompt.ends_with(THINK_OPEN) { prompt + THINK_CLOSE } else { prompt };
         let thinking = thinking && !unreasoned;
-        // (Inkling-2-Mini's image parts are opened as images; Muse-Glimmer wraps each image marker in <|image_start|>...<|image_end|>)
+        // (Inkling-2-Mini opens image parts; Muse-Glimmer wraps markers in <|image_start|>...<|image_end|>;
+        //  NemoChonk appends [IMG_END] after each image's visual + [IMG_BREAK] span)
         let prompt = if self.inkling && !images.is_empty() {
             images::inkling_prompt(&prompt).map_err(refused)?
         } else if self.muse && !images.is_empty() {
             images::muse_prompt(&prompt)
+        } else if self.nemochonk && !images.is_empty() {
+            images::nemo_prompt(&prompt)
         } else {
             prompt
         };
@@ -613,6 +616,7 @@ impl<E: Engines> Loaded<E> {
                         Some(plan) => Ok(images::known(digest, plan)),
                         None if self.inkling => images::prepare_inkling(bytes),
                         None if self.muse => images::prepare_muse(bytes),
+                        None if self.nemochonk => images::prepare_nemo(bytes),
                         None => images::prepare(bytes),
                     }
                 }
@@ -990,6 +994,12 @@ impl<E: Engines> Loaded<E> {
                 _ => Err(gone()),
             }).collect::<Result<_, _>>()?;
             self.model.engines.encode_muse(&prepared).map_err(failed)?
+        } else if self.nemochonk {
+            let prepared: Vec<_> = missing.iter().map(|&index| match &images[index].input {
+                Some(images::Input::Nemo(prepared)) => Ok(prepared),
+                _ => Err(gone()),
+            }).collect::<Result<_, _>>()?;
+            self.model.engines.encode_nemo(&prepared).map_err(failed)?
         } else {
             let patches: Vec<_> = missing.iter().map(|&index| match &images[index].input {
                 Some(images::Input::DeepSeek(patches)) => Ok(patches.clone()),

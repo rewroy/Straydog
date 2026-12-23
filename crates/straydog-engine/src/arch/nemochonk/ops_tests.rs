@@ -1344,3 +1344,149 @@ fn q8_soa_linear_relu2_matches_unfused() {
         }
     }
 }
+
+#[test]
+fn nemo_vision_rope_pack_attn_and_gelu_match_cpu() {
+    let mut gpu = Backend::new(0, 512 << 20).expect("GPU device 0 required");
+    let patch_h = 4usize;
+    let patch_w = 6usize;
+    let total_rows = patch_h * patch_w;
+    let heads = 4usize;
+    let head_dim = 128usize;
+    let width = heads * head_dim;
+    let theta = 10_000.0f32;
+
+    let q_src: Vec<f32> = det_vec(101, total_rows * width, 2.0).into_iter().map(|v| v + 1.0).collect();
+    let k_src: Vec<f32> = det_vec(103, total_rows * width, 2.0).into_iter().map(|v| v + 1.0).collect();
+    let v_src: Vec<f32> = det_vec(107, total_rows * width, 2.0).into_iter().map(|v| v + 1.0).collect();
+
+    // CPU reference: 2D interleaved-frequency RoPE + head-major FP16 pack.
+    let rope_cpu = |src: &[f32], mode: i32| -> Vec<f32> {
+        let pairs = head_dim / 2;
+        let half_pairs = pairs / 2;
+        let scale = if mode == 0 { (head_dim as f32).sqrt().recip() } else { 1.0 };
+        let mut out = vec![0.0f32; heads * total_rows * head_dim];
+        for row in 0..total_rows {
+            let ph = row / patch_w;
+            let pw = row % patch_w;
+            for h in 0..heads {
+                for pair in 0..pairs {
+                    let in_at = row * width + h * head_dim + 2 * pair;
+                    let out_at = (h * total_rows + row) * head_dim + 2 * pair;
+                    let a = src[in_at];
+                    let b = src[in_at + 1];
+                    let (ra, rb) = if mode == 2 {
+                        (a, b)
+                    } else {
+                        let is_w = pair >= half_pairs;
+                        let p_idx = if is_w { pair - half_pairs } else { pair };
+                        let pos = if is_w { pw } else { ph } as f64;
+                        let inv_freq = (theta as f64).powf(-(2.0 * (2 * p_idx + usize::from(is_w)) as f64) / head_dim as f64);
+                        let (s, c) = (pos * inv_freq).sin_cos();
+                        let (s, c) = (s as f32, c as f32);
+                        ((a * c - b * s) * scale, (b * c + a * s) * scale)
+                    };
+                    out[out_at] = crate::formats::f16_to_f32(crate::formats::f32_to_f16(ra));
+                    out[out_at + 1] = crate::formats::f16_to_f32(crate::formats::f32_to_f16(rb));
+                }
+            }
+        }
+        out
+    };
+
+    let q_ref = rope_cpu(&q_src, 0);
+    let k_ref = rope_cpu(&k_src, 1);
+    let v_ref = rope_cpu(&v_src, 2);
+
+    // Pack in two chunks to test non-zero row_offset slicing.
+    let d_qh = gpu.buffer((heads * total_rows * head_dim * 2) as u64).unwrap();
+    let d_kh = gpu.buffer((heads * total_rows * head_dim * 2) as u64).unwrap();
+    let d_vh = gpu.buffer((heads * total_rows * head_dim * 2) as u64).unwrap();
+    let chunk = 10usize;
+    let d_tmp = gpu.buffer((chunk * width * 4) as u64).unwrap();
+    for off in (0..total_rows).step_by(chunk) {
+        let c = (total_rows - off).min(chunk);
+        for (src, mode, dst) in [(&q_src, 0, &d_qh), (&k_src, 1, &d_kh), (&v_src, 2, &d_vh)] {
+            gpu.write_buffer(&d_tmp, 0, &src[off * width..(off + c) * width]).unwrap();
+            gpu.nemo_vision_rope_pack(
+                d_tmp.base() as *const c_void,
+                c as u64,
+                off as u64,
+                total_rows as u64,
+                patch_w as u64,
+                heads as u64,
+                head_dim as u64,
+                theta,
+                mode,
+                dst.base(),
+            )
+            .unwrap();
+        }
+    }
+
+    // Verify chunked bidirectional attention output against exact CPU reference.
+    let scratch = gpu.buffer(4 << 20).unwrap();
+    let mut got_attn = vec![0.0f32; total_rows * width];
+    for off in (0..total_rows).step_by(chunk) {
+        let c = (total_rows - off).min(chunk);
+        gpu.nemo_vision_attn_slice(
+            d_qh.base() as *const c_void,
+            d_kh.base() as *const c_void,
+            d_vh.base() as *const c_void,
+            off as u64,
+            c as u64,
+            total_rows as u64,
+            heads as u64,
+            head_dim as u64,
+            &scratch,
+            d_tmp.base(),
+        )
+        .unwrap();
+        gpu.read_buffer(&d_tmp, 0, &mut got_attn[off * width..(off + c) * width]).unwrap();
+    }
+
+    let mut ref_attn = vec![0.0f32; total_rows * width];
+    for h in 0..heads {
+        for q in 0..total_rows {
+            let mut scores = vec![0.0f32; total_rows];
+            let mut max_s = f32::NEG_INFINITY;
+            for k in 0..total_rows {
+                let mut dot = 0.0f32;
+                for d in 0..head_dim {
+                    dot += q_ref[(h * total_rows + q) * head_dim + d] * k_ref[(h * total_rows + k) * head_dim + d];
+                }
+                scores[k] = dot;
+                max_s = max_s.max(dot);
+            }
+            let mut sum = 0.0f32;
+            for s in &mut scores {
+                *s = (*s - max_s).exp();
+                sum += *s;
+            }
+            for s in &mut scores {
+                *s /= sum;
+            }
+            for d in 0..head_dim {
+                let mut acc = 0.0f32;
+                for k in 0..total_rows {
+                    acc += scores[k] * v_ref[(h * total_rows + k) * head_dim + d];
+                }
+                ref_attn[(q * heads + h) * head_dim + d] = acc;
+            }
+        }
+    }
+    let attn_diff = max_abs_diff(&got_attn, &ref_attn);
+    assert!(attn_diff < 5e-3, "nemo_vision_attn_slice diverged: max_abs_diff={attn_diff}");
+
+    // Verify tanh-approximation GELU matches CPU.
+    let g_in: Vec<f32> = det_vec(109, 2048, 8.0).into_iter().map(|v| v + 4.0).collect();
+    let d_g = upload_f32(&mut gpu, &g_in);
+    gpu.nemo_vision_gelu(d_g.base() as *const c_void, g_in.len() as u64, d_g.base()).unwrap();
+    let got_g = read_f32(&mut gpu, &d_g, g_in.len());
+    let ref_g: Vec<f32> = g_in
+        .iter()
+        .map(|&v| 0.5 * v * (1.0 + (0.7978845608028654f32 * (v + 0.044715 * v * v * v)).tanh()))
+        .collect();
+    let g_diff = max_abs_diff(&got_g, &ref_g);
+    assert!(g_diff < 1e-5, "nemo_vision_gelu diverged: max_abs_diff={g_diff}");
+}

@@ -121,7 +121,7 @@ pub struct Options {
     /// Qwen3.8-Flash-Next's MTP or DFlash2 drafter: its directory or its GGUF file (also -md). Qwen4-35B-A3B drafts with the MTP layer its own GGUF holds, without this option (--draft-max 0 turns it off). DeepSeek-V4.1's DSpark drafter takes no option: it drafts when its files sit beside the bundle (`straydog setup` puts them there; DS41_DSPARK=0 leaves it out)
     #[arg(long = "model-draft", env = "STRAYDOG_MODEL_DRAFT", value_name = "PATH")]
     pub model_draft: Option<PathBuf>,
-    /// Qwen3.8-Flash-Next's vision encoder and projector, mmproj-Qwen3.8-Flash-Next-BF16.gguf: it reads images with it [default: a mmproj-*.gguf in the model's directory or the one above it]. DeepSeek-V4.1 keeps its own beside its shards
+    /// Vision encoder and projector GGUF (Qwen3.8/Qwen4, Muse-Glimmer, or NemoChonk): it reads images with it [default: auto-discovered mmproj*.gguf in the model's directory, mmproj/, or parent]. DeepSeek-V4.1 keeps its own beside its shards
     #[arg(long = "mmproj", env = "STRAYDOG_MODEL_VISION", value_name = "FILE")]
     pub model_vision: Option<PathBuf>,
     /// Muse-Glimmer: a LoRA adapter, a GGUF file of `general.type = adapter`, added at strength 1 (repeat for more than one). Its terms on attn_output, ffn_down and the token embedding are added to those weights' outputs, the weights left as they are; an adapter that changes any other weight is refused
@@ -623,7 +623,7 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
             if is_dflash2 { "" } else { " (up to 7 with a DFlash2 drafter)" }
         ));
     }
-    if on_demand && !muse && options.model_vision.is_some() {
+    if on_demand && !muse && !nemochonk && options.model_vision.is_some() {
         return Err(format!("the {id} bundle keeps its own vision encoder beside its shards: it takes no --mmproj"));
     }
     let mut lora = Vec::new();
@@ -657,6 +657,7 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
     let model_vision = match options.model_vision {
         Some(path) => Some(path.canonicalize().map_err(|exc| format!("vision encoder {}: {exc}", path.display()))?),
         None if muse => straydog_engine::muse_vision::find_mmproj(&model),
+        None if nemochonk => straydog_engine::nemo_vision::find_mmproj(&model),
         None if on_demand => None,
         None => bundle::qwen_vision_in(&model, id.model),
     };

@@ -1259,6 +1259,15 @@ int sd_op_nemo_q8_soa_to_q4_soa(void* handle, const void* q8_soa, void* q4_soa,
                                 uint64_t rows, uint64_t cols);
 int sd_op_nemo_q4_soa_gemv1(void* handle, const void* q4_soa, uint64_t rows, uint64_t cols,
                             const float* input, float* output);
+int sd_op_nemo_vision_rope_pack(void* handle, const float* src, uint64_t chunk_rows,
+                                uint64_t row_offset, uint64_t total_rows, uint64_t patch_w,
+                                uint64_t heads, uint64_t head_dim, float theta, int mode,
+                                void* dst_half);
+int sd_op_nemo_vision_attn_slice(void* handle, const void* q, const void* k, const void* v,
+                                 uint64_t q_offset, uint64_t q_rows, uint64_t total_rows,
+                                 uint64_t heads, uint64_t head_dim,
+                                 void* scratch, uint64_t scratch_bytes, float* out);
+int sd_op_nemo_vision_gelu(void* handle, const float* x, uint64_t count, float* out);
 
 /* Muse-Glimmer architecture & companion DFlash2 ops (gpu/muse_glimmer.cu). */
 int sd_op_muse_kv_append(void* handle, const float* k, const float* v, const int32_t* positions,

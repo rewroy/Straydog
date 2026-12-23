@@ -1216,6 +1216,15 @@ The `nemochonk` architecture, served from its GGUF as an on-demand bundle:
   1–3 drafting (`--draft-max N` or `STRAYDOG_NEMO_MTP_DRAFTS` default `3`,
   `STRAYDOG_NEMO_MTP_ADAPTIVE=0` for fixed width, `--draft-max 0` to disable; prompt-lookup
   verifies up to 4 rows per pass).
+- Vision (`nemo_vision`): Pixtral-style 30-layer ViT (`mmproj-F16.gguf`, pinned and fetched by
+  `straydog setup` / `straydog fetch` into `mmproj/` or auto-discovered beside the shards;
+  `--mmproj` overrides), with 14px patches, 2×2 spatial `PatchMerger` (`28px` cells, longest edge
+  capped at 1,540px via float32 bicubic resampling), 2D interleaved-frequency RoPE (`pos_h` even /
+  `pos_w` odd theta exponents), SwiGLU FFN, 2-layer tanh-GELU projector, `[IMG_BREAK]` row breaks,
+  and trailing `[IMG_END]`. Weights remain memory-mapped on host (0 permanent VRAM) and stream
+  layer-by-layer onto GPU 0 reusing idle prefill workspace buffers so even max-resolution
+  1,540×1,540 images (12,100 patches, 3,079 visual tokens) run on 2× 32 GiB GPUs alongside
+  VRAM-resident MTP without OOM (~0.38 s for ~430-token photos, ~4.3 s at 1,540×1,540).
 - Measured on 2x R9700 (`UD-Q4_K_XL`, 2026-12-23, context 262,144, auto batch 3,072): without MTP
   (57.6/61.0 GiB), 16K prefill 6,027 tok/s (2K / 64K / 128K: 6,226 / 5,931 / 5,657 tok/s) and raw
   decode 143.9–145.9 tok/s (6-prompt greedy average 145.2 tok/s; `top_p=0.95` sampling 138.6 tok/s);

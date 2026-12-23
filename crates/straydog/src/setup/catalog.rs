@@ -1327,7 +1327,7 @@ pub(crate) mod tests {
 
         assert_eq!(muse_q4.default_extras(), [Extra::Dflash, Extra::Vision]);
         assert_eq!(muse_q8.default_extras(), [Extra::Dflash, Extra::Vision]);
-        assert!(nemo_q4.default_extras().is_empty());
+        assert_eq!(nemo_q4.default_extras(), [Extra::Vision]);
 
         // Muse-Glimmer UD-Q4_K_XL: fits whole in VRAM on one 24 GiB GPU, spills to RAM on 12 GiB, refuses 4 GiB.
         assert_eq!(fit_on(false, &muse_q4, &machine(1, 24 * GIB, 64 * GIB), 262_144), Fit::Vram);
