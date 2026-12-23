@@ -113,25 +113,7 @@ int sd_buffer_copy_peer(void* to, void* target, void* from, const void* source, 
             check(hipMemcpyAsync(target, source, size_t(bytes), hipMemcpyDeviceToDevice, b.stream));
             return 0;
         }
-        static std::mutex mutex;
-        static std::vector<std::pair<int, int>> linked;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            if (std::find(linked.begin(), linked.end(), std::make_pair(a.ordinal, b.ordinal)) == linked.end()) {
-                for (auto [x, y] : {std::make_pair(a.ordinal, b.ordinal), std::make_pair(b.ordinal, a.ordinal)}) {
-                    int can = 0;
-                    check(hipDeviceCanAccessPeer(&can, x, y));
-                    if (can)
-                        on_device(x, [&]() {
-                            const hipError_t state = hipDeviceEnablePeerAccess(y, 0);
-                            if (state == hipErrorPeerAccessAlreadyEnabled) (void)hipGetLastError();
-                            else check(state);
-                        });
-                }
-                linked.emplace_back(a.ordinal, b.ordinal);
-                linked.emplace_back(b.ordinal, a.ordinal);
-            }
-        }
+        (void)ensure_peer_pair(a.ordinal, b.ordinal, false);
         on_device(a.ordinal, [&]() { check(hipEventRecord(a.handoff, a.stream)); });
         on_device(b.ordinal, [&]() {
             check(hipStreamWaitEvent(b.stream, a.handoff, 0));
@@ -1234,21 +1216,10 @@ __global__ void sum_devices_kernel(DeviceParts list, unsigned devices, size_t co
 extern "C++" {
 // Peer access, once per pair (a device without it cannot take part).
 static void link_peers(const std::vector<Device*>& list) {
-    static std::mutex mutex;
-    static std::vector<std::pair<int, int>> linked;
-    std::lock_guard<std::mutex> lock(mutex);
     for (Device* a : list)
         for (Device* b : list) {
-            if (a == b || std::find(linked.begin(), linked.end(), std::make_pair(a->ordinal, b->ordinal)) != linked.end()) continue;
-            int can = 0;
-            check(hipDeviceCanAccessPeer(&can, a->ordinal, b->ordinal));
-            if (!can) throw std::runtime_error("Straydog devices without peer access cannot sum their parts");
-            on_device(a->ordinal, [&]() {
-                const hipError_t state = hipDeviceEnablePeerAccess(b->ordinal, 0);
-                if (state == hipErrorPeerAccessAlreadyEnabled) (void)hipGetLastError();
-                else check(state);
-            });
-            linked.emplace_back(a->ordinal, b->ordinal);
+            if (a == b) continue;
+            ensure_peer_access(a->ordinal, b->ordinal, true, "Straydog devices without peer access cannot sum their parts");
         }
 }
 } // extern "C++"

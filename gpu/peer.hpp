@@ -183,14 +183,7 @@ void attach_peer(Device& a, Device& b, size_t rows) {
     const bool direct = ab && ba && !(peer_direct && std::string(peer_direct) == "0");
     // Inputs, partial sums (each a row of peer_row_floats a row), then the owner's routes (rows x 21 words).
     const size_t inbox_bytes = rows * (peer_row_floats * 2 + 21) * 4;
-    auto enable = [](int from, int to) {
-        on_device(from, [&]() {
-            const hipError_t state = hipDeviceEnablePeerAccess(to, 0);
-            if (state == hipErrorPeerAccessAlreadyEnabled) (void)hipGetLastError();
-            else check(state);
-        });
-    };
-    if (direct) { enable(a.ordinal, b.ordinal); enable(b.ordinal, a.ordinal); }
+    if (direct) { ensure_peer_pair(a.ordinal, b.ordinal, true); }
     for (Device* side : {&a, &b}) {
         on_device(side->ordinal, [&]() {
             if (direct) {

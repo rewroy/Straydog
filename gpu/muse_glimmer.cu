@@ -7104,57 +7104,9 @@ __global__ void __launch_bounds__(256) muse_vision_bias_rope_qkv_kernel(
     v_out[out_at + 1] = float_to_half_sat(v[in_at + 1] + bv[in_col + 1]);
 }
 
-__global__ void __launch_bounds__(256) muse_vision_softmax_half_kernel(
-    const float* __restrict__ scores,
-    size_t total_rows,
-    size_t cols,
-    __half* __restrict__ probs) {
-    SD_KERNEL_ACQUIRE;
-    const size_t row = blockIdx.x;
-    if (row >= total_rows) return;
-    const float* sr = scores + row * cols;
-    __half* pr = probs + row * cols;
-    __shared__ float smem[256];
-    float m = -INFINITY;
-    for (size_t c = threadIdx.x; c < cols; c += 256) m = fmaxf(m, sr[c]);
-    smem[threadIdx.x] = m;
-    __syncthreads();
-    for (unsigned s = 128; s > 0; s >>= 1) {
-        if (threadIdx.x < s) smem[threadIdx.x] = fmaxf(smem[threadIdx.x], smem[threadIdx.x + s]);
-        __syncthreads();
-    }
-    const float row_max = smem[0];
-    __syncthreads();
-    float sum = 0.0f;
-    for (size_t c = threadIdx.x; c < cols; c += 256) sum += expf(sr[c] - row_max);
-    smem[threadIdx.x] = sum;
-    __syncthreads();
-    for (unsigned s = 128; s > 0; s >>= 1) {
-        if (threadIdx.x < s) smem[threadIdx.x] += smem[threadIdx.x + s];
-        __syncthreads();
-    }
-    const float inv = 1.0f / smem[0];
-    for (size_t c = threadIdx.x; c < cols; c += 256) {
-        pr[c] = __float2half(expf(sr[c] - row_max) * inv);
-    }
-}
-
-__global__ void __launch_bounds__(256) muse_vision_transpose_out_kernel(
-    const float* __restrict__ head_out,
-    size_t heads,
-    size_t m,
-    size_t head_dim,
-    size_t row_offset,
-    float* __restrict__ out) {
-    SD_KERNEL_ACQUIRE;
-    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t total = heads * m * head_dim;
-    if (idx >= total) return;
-    const size_t d = idx % head_dim;
-    const size_t r = (idx / head_dim) % m;
-    const size_t h = idx / (m * head_dim);
-    out[((row_offset + r) * heads + h) * head_dim + d] = head_out[idx];
-}
+namespace {
+#include "vision_common.hpp"
+} // namespace
 
 __global__ void __launch_bounds__(256) muse_vision_bias_gelu_kernel(
     const float* __restrict__ x,
@@ -7270,51 +7222,15 @@ int sd_op_muse_vision_attn(void* handle, const void* q, const void* k, const voi
         const auto* kh = reinterpret_cast<const __half*>(k);
         const auto* vh = reinterpret_cast<const __half*>(v);
         const size_t head_stride = size_t(rows) * size_t(head_dim);
-        const float alpha = 1.0f, beta = 0.0f;
 
         if (!win_offsets || !win_lens) throw std::runtime_error("muse_vision_attn null window arrays");
-        if (size_t(scratch_bytes) <= 256) throw std::runtime_error("muse_vision_attn scratch too small");
         for (uint64_t w = 0; w < n_windows; ++w) {
             const size_t off = size_t(win_offsets[w]);
             const size_t len = size_t(win_lens[w]);
             if (len == 0 || off > size_t(rows) || len > size_t(rows) - off) throw std::runtime_error("muse_vision_attn invalid window");
-            const size_t per_q_scores = size_t(heads) * std::max(len, size_t(head_dim)) * 4;
-            const size_t per_q_probs = size_t(heads) * len * 2;
-            const size_t q_chunk = std::min(len, (size_t(scratch_bytes) - 256) / (per_q_scores + per_q_probs));
-            if (q_chunk == 0) throw std::runtime_error("muse_vision_attn scratch too small");
-            const size_t scores_bytes = ((size_t(heads) * q_chunk * std::max(len, size_t(head_dim)) * 4 + 255) / 256) * 256;
-            float* scores = reinterpret_cast<float*>(scratch);
-            __half* probs = reinterpret_cast<__half*>(reinterpret_cast<uint8_t*>(scratch) + scores_bytes);
-
-            for (size_t q0 = 0; q0 < len; q0 += q_chunk) {
-                const size_t m = std::min(q_chunk, len - q0);
-                // S[h, m, len] = Q[h, off+q0..+m, d] @ K[h, off..+len, d]^T
-                blas_check(hipblasGemmStridedBatchedEx(
-                    d.blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
-                    int(len), int(m), int(head_dim), &alpha,
-                    kh + off * size_t(head_dim), HIP_R_16F, int(head_dim), (long long)head_stride,
-                    qh + (off + q0) * size_t(head_dim), HIP_R_16F, int(head_dim), (long long)head_stride,
-                    &beta, scores, HIP_R_32F, int(len), (long long)(m * len),
-                    int(heads), HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
-
-                muse_vision_softmax_half_kernel<<<checked_dim(size_t(heads) * m), 256, 0, d.stream>>>(
-                    scores, size_t(heads) * m, len, probs);
-                check(hipGetLastError());
-
-                // O_tmp[h, m, d] = P[h, m, len] @ V[h, off..+len, d] (reuse `scores` buffer!)
-                blas_check(hipblasGemmStridedBatchedEx(
-                    d.blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
-                    int(head_dim), int(m), int(len), &alpha,
-                    vh + off * size_t(head_dim), HIP_R_16F, int(head_dim), (long long)head_stride,
-                    probs, HIP_R_16F, int(len), (long long)(m * len),
-                    &beta, scores, HIP_R_32F, int(head_dim), (long long)(m * size_t(head_dim)),
-                    int(heads), HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
-
-                const size_t total = size_t(heads) * m * size_t(head_dim);
-                muse_vision_transpose_out_kernel<<<unsigned((total + 255) / 256), 256, 0, d.stream>>>(
-                    scores, size_t(heads), m, size_t(head_dim), off + q0, out);
-                check(hipGetLastError());
-            }
+            sd_vision_attn_window(
+                d, qh, kh, vh, head_stride, off, len, off, len, off,
+                size_t(heads), size_t(head_dim), scratch, size_t(scratch_bytes), out, "muse_vision_attn");
         }
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
@@ -7700,28 +7616,7 @@ __global__ void __launch_bounds__(256) muse_sum_two_halves_kernel(
 }
 
 void muse_enable_peer_pair(Device& a, Device& b) {
-    static std::mutex mu;
-    static std::vector<std::pair<int, int>> done;
-    std::lock_guard<std::mutex> lock(mu);
-    const std::pair<int, int> key{a.ordinal, b.ordinal};
-    if (std::find(done.begin(), done.end(), key) != done.end()) return;
-    auto try_enable = [](int from, int to) {
-        int can = 0;
-        if (hipDeviceCanAccessPeer(&can, from, to) == hipSuccess && can) {
-            on_device(from, [&]() {
-                const hipError_t st = hipDeviceEnablePeerAccess(to, 0);
-                if (st != hipSuccess && st != hipErrorPeerAccessAlreadyEnabled) {
-                    (void)hipGetLastError();
-                } else if (st == hipErrorPeerAccessAlreadyEnabled) {
-                    (void)hipGetLastError();
-                }
-            });
-        }
-    };
-    try_enable(a.ordinal, b.ordinal);
-    try_enable(b.ordinal, a.ordinal);
-    done.push_back(key);
-    done.push_back({b.ordinal, a.ordinal});
+    (void)ensure_peer_pair(a.ordinal, b.ordinal, false);
 }
 
 } // namespace

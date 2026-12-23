@@ -57,32 +57,19 @@ fn mtp_layer_index(header: &ModelHeader) -> Option<usize> {
     header.tensors.iter().any(|t| t.name == eh).then_some(layer)
 }
 
-/// Search `root`, `root/mtp`, `root/../mtp`, and `root/..` for a NemoChonk MTP GGUF.
+/// Resolve an explicit `-md` file or directory, or search `root`, `root/mtp*`, `root/../mtp*`, and `root/..`
+/// for a NemoChonk MTP GGUF.
 pub fn find_mtp_gguf_in(root: &Path, expected_width: Option<usize>) -> Option<PathBuf> {
-    let mut dirs = vec![root.to_path_buf(), root.join("mtp")];
-    if let Some(parent) = root.parent() {
-        dirs.push(parent.join("mtp"));
-        dirs.push(parent.to_path_buf());
-    }
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        let mut paths: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("gguf"))
-            .collect();
-        paths.sort();
-        for path in paths {
-            let Ok(mut f) = File::open(&path) else { continue };
-            let Ok(header) = straydog_gguf::inspect(&mut f) else { continue };
-            let Some(_layer) = mtp_layer_index(&header) else { continue };
-            let keys = crate::arch::Keys::new(&header);
-            let Ok(width) = keys.count("embedding_length") else { continue };
-            if expected_width.is_none_or(|w| width == w) {
-                return Some(path);
-            }
+    crate::arch::common::find_gguf_sidecar_in(root, "mtp", false, |path| {
+        let Ok(mut f) = File::open(path) else { return false };
+        let Ok(header) = straydog_gguf::inspect(&mut f) else { return false };
+        if mtp_layer_index(&header).is_none() {
+            return false;
         }
-    }
-    None
+        let keys = crate::arch::Keys::new(&header);
+        let Ok(width) = keys.count("embedding_length") else { return false };
+        expected_width.is_none_or(|w| width == w)
+    })
 }
 
 /// Check that an already-parsed MTP GGUF header matches `target`.

@@ -4693,37 +4693,7 @@ int sd_op_nemo_exchange_halves(void* h0, void* h1, void* buf0, void* buf1,
         op_span(d0, buf0, total, "nemo_exchange_halves buf0");
         op_span(d1, buf1, total, "nemo_exchange_halves buf1");
         // Ensure peer access both ways once per device pair (cached under mutex).
-        static std::mutex peer_mutex;
-        static std::set<std::pair<int, int>> peer_linked;
-        bool peer_ok = false;
-        {
-            std::lock_guard<std::mutex> lock(peer_mutex);
-            const auto key = std::make_pair(d0.ordinal, d1.ordinal);
-            if (peer_linked.count(key)) {
-                peer_ok = true;
-            } else {
-                const int pairs[2][2] = {{d0.ordinal, d1.ordinal}, {d1.ordinal, d0.ordinal}};
-                bool both = true;
-                for (int i = 0; i < 2; ++i) {
-                    const int x = pairs[i][0], y = pairs[i][1];
-                    int can = 0;
-                    check(hipDeviceCanAccessPeer(&can, x, y));
-                    if (can) {
-                        check(hipSetDevice(x));
-                        const hipError_t st = hipDeviceEnablePeerAccess(y, 0);
-                        if (st == hipErrorPeerAccessAlreadyEnabled) (void)hipGetLastError();
-                        else check(st);
-                    } else {
-                        both = false;
-                    }
-                }
-                if (both) {
-                    peer_linked.insert(key);
-                    peer_linked.insert(std::make_pair(d1.ordinal, d0.ordinal));
-                    peer_ok = true;
-                }
-            }
-        }
+        const bool peer_ok = ensure_peer_pair(d0.ordinal, d1.ordinal, false);
         on_device(d0.ordinal, [&]() { check(hipEventRecord(d0.handoff, d0.stream)); });
         on_device(d1.ordinal, [&]() { check(hipEventRecord(d1.handoff, d1.stream)); });
         auto launch_copy = [&](Device& dst_d, Device& src_d, uint8_t* dst, const uint8_t* src, size_t bytes) {
@@ -4846,6 +4816,11 @@ int sd_op_nemo_q8_soa_to_q4_soa(void* handle, const void* q8_soa, void* q4_soa,
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
 
+} // extern "C"
+
+namespace sdgpu {
+namespace {
+
 // ============================================================================
 // 11. Pixtral-style 2D Interleaved-Frequency RoPE + FP16 Head-Major Pack (Vision)
 // ============================================================================
@@ -4895,56 +4870,7 @@ __global__ void __launch_bounds__(256) nemo_vision_rope_pack_kernel(
     dst[out_at + 1] = float_to_half_sat((b * c + a * s) * scale);
 }
 
-__global__ void __launch_bounds__(256) nemo_vision_softmax_half_kernel(
-    const float* __restrict__ scores,
-    size_t total_rows,
-    size_t cols,
-    __half* __restrict__ probs) {
-    SD_KERNEL_ACQUIRE;
-    const size_t row = blockIdx.x;
-    if (row >= total_rows) return;
-    const float* sr = scores + row * cols;
-    __half* pr = probs + row * cols;
-    __shared__ float smem[256];
-    float m = -INFINITY;
-    for (size_t c = threadIdx.x; c < cols; c += 256) m = fmaxf(m, sr[c]);
-    smem[threadIdx.x] = m;
-    __syncthreads();
-    for (unsigned s = 128; s > 0; s >>= 1) {
-        if (threadIdx.x < s) smem[threadIdx.x] = fmaxf(smem[threadIdx.x], smem[threadIdx.x + s]);
-        __syncthreads();
-    }
-    const float row_max = smem[0];
-    __syncthreads();
-    float sum = 0.0f;
-    for (size_t c = threadIdx.x; c < cols; c += 256) sum += expf(sr[c] - row_max);
-    smem[threadIdx.x] = sum;
-    __syncthreads();
-    for (unsigned s = 128; s > 0; s >>= 1) {
-        if (threadIdx.x < s) smem[threadIdx.x] += smem[threadIdx.x + s];
-        __syncthreads();
-    }
-    const float inv = 1.0f / smem[0];
-    for (size_t c = threadIdx.x; c < cols; c += 256) {
-        pr[c] = __float2half(expf(sr[c] - row_max) * inv);
-    }
-}
-
-__global__ void __launch_bounds__(256) nemo_vision_transpose_out_kernel(
-    const float* __restrict__ head_out,
-    size_t heads,
-    size_t m,
-    size_t head_dim,
-    size_t row_offset,
-    float* __restrict__ out) {
-    SD_KERNEL_ACQUIRE;
-    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= heads * m * head_dim) return;
-    const size_t d = idx % head_dim;
-    const size_t r = (idx / head_dim) % m;
-    const size_t h = idx / (m * head_dim);
-    out[((row_offset + r) * heads + h) * head_dim + d] = head_out[idx];
-}
+#include "vision_common.hpp"
 
 __global__ void __launch_bounds__(256) nemo_vision_gelu_kernel(
     const float* __restrict__ x,
@@ -4958,6 +4884,13 @@ __global__ void __launch_bounds__(256) nemo_vision_gelu_kernel(
     const float inner = 0.7978845608028654f * (v + 0.044715f * v * v * v);
     out[i] = 0.5f * v * (1.0f + tanhf(inner));
 }
+
+} // namespace
+} // namespace sdgpu
+
+extern "C" {
+
+using namespace sdgpu;
 
 int sd_op_nemo_q4_soa_gemv1(void* handle, const void* q4_soa, uint64_t rows, uint64_t cols,
                             const float* input, float* output) {
@@ -5026,47 +4959,12 @@ int sd_op_nemo_vision_attn_slice(void* handle, const void* q, const void* k, con
         const auto* vh = reinterpret_cast<const __half*>(v);
         const size_t len = size_t(total_rows);
         const size_t head_stride = len * size_t(head_dim);
-        const float alpha = 1.0f, beta = 0.0f;
-
-        const size_t per_q_scores = size_t(heads) * std::max(len, size_t(head_dim)) * 4;
-        const size_t per_q_probs = size_t(heads) * len * 2;
-        if (size_t(scratch_bytes) <= 256 || size_t(q_offset) > len || size_t(q_rows) > len - size_t(q_offset)) {
-            throw std::runtime_error("nemo_vision_attn_slice invalid slice or scratch too small");
+        if (size_t(q_offset) > len || size_t(q_rows) > len - size_t(q_offset)) {
+            throw std::runtime_error("nemo_vision_attn_slice invalid slice");
         }
-        const size_t q_chunk = std::min(size_t(q_rows), (size_t(scratch_bytes) - 256) / (per_q_scores + per_q_probs));
-        if (q_chunk == 0) throw std::runtime_error("nemo_vision_attn_slice scratch too small");
-        const size_t scores_bytes = ((size_t(heads) * q_chunk * std::max(len, size_t(head_dim)) * 4 + 255) / 256) * 256;
-        float* scores = reinterpret_cast<float*>(scratch);
-        __half* probs = reinterpret_cast<__half*>(reinterpret_cast<uint8_t*>(scratch) + scores_bytes);
-
-        for (size_t local_q = 0; local_q < size_t(q_rows); local_q += q_chunk) {
-            const size_t m = std::min(q_chunk, size_t(q_rows) - local_q);
-            const size_t global_q = size_t(q_offset) + local_q;
-            blas_check(hipblasGemmStridedBatchedEx(
-                d.blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
-                int(len), int(m), int(head_dim), &alpha,
-                kh, HIP_R_16F, int(head_dim), (long long)head_stride,
-                qh + global_q * size_t(head_dim), HIP_R_16F, int(head_dim), (long long)head_stride,
-                &beta, scores, HIP_R_32F, int(len), (long long)(m * len),
-                int(heads), HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
-
-            nemo_vision_softmax_half_kernel<<<checked_dim(size_t(heads) * m), 256, 0, d.stream>>>(
-                scores, size_t(heads) * m, len, probs);
-            check(hipGetLastError());
-
-            blas_check(hipblasGemmStridedBatchedEx(
-                d.blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
-                int(head_dim), int(m), int(len), &alpha,
-                vh, HIP_R_16F, int(head_dim), (long long)head_stride,
-                probs, HIP_R_16F, int(len), (long long)(m * len),
-                &beta, scores, HIP_R_32F, int(head_dim), (long long)(m * size_t(head_dim)),
-                int(heads), HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
-
-            const size_t total = size_t(heads) * m * size_t(head_dim);
-            nemo_vision_transpose_out_kernel<<<unsigned((total + 255) / 256), 256, 0, d.stream>>>(
-                scores, size_t(heads), m, size_t(head_dim), local_q, out);
-            check(hipGetLastError());
-        }
+        sd_vision_attn_window(
+            d, qh, kh, vh, head_stride, 0, len, size_t(q_offset), size_t(q_rows), 0,
+            size_t(heads), size_t(head_dim), scratch, size_t(scratch_bytes), out, "nemo_vision_attn_slice");
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }

@@ -17,9 +17,8 @@ use std::time::Instant;
 
 use crate::arch::served::DraftTree;
 use crate::arch::{Tensor, Tensors};
-use crate::formats;
 use crate::gpu::{Backend, Result};
-use crate::ops::{self, Buffer, Linear};
+use crate::ops::{self, Buffer};
 
 use super::dflash::DFlashDrafter;
 use super::lora;
@@ -62,12 +61,10 @@ pub struct Settings {
     pub half_gemm: bool,
 }
 
-pub(super) struct Dense {
-    pub(super) buffer: Buffer,
-    pub(super) kind: u32,
-    pub(super) rows: u64,
-    pub(super) cols: u64,
-}
+pub(super) use crate::arch::common::{
+    as_linear, decode_embeddings, slice_dense_cols, slice_dense_rows, upload_dense_cols,
+    upload_dense_rows, upload_f32_tensor, Dense,
+};
 
 struct KvCache {
     k: Buffer,
@@ -455,49 +452,26 @@ impl Snapshot {
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
-        let mut at = 0usize;
-        let cut = || "muse-glimmer snapshot truncated".to_string();
-        let take = |at: &mut usize, n: usize| -> Result<&[u8]> {
-            let end = at.checked_add(n).ok_or_else(cut)?;
-            let s = data.get(*at..end).ok_or_else(cut)?;
-            *at = end;
-            Ok(s)
-        };
-        let take_u64 = |at: &mut usize| -> Result<u64> {
-            Ok(u64::from_le_bytes(take(at, 8)?.try_into().unwrap()))
-        };
-        let take_count = |at: &mut usize, elem_min_bytes: usize| -> Result<usize> {
-            let raw = take_u64(at)?;
-            let n = usize::try_from(raw).map_err(|_| cut())?;
-            let rem = data.len().saturating_sub(*at);
-            if n.checked_mul(elem_min_bytes).is_none_or(|need| need > rem) {
-                return Err(cut());
-            }
-            Ok(n)
-        };
-        let position = usize::try_from(take_u64(&mut at)?).map_err(|_| cut())?;
-        let hist_len = take_count(&mut at, 4)?;
+        let mut r = crate::arch::common::BinReader::new(data, "muse-glimmer snapshot");
+        let position = r.read_usize()?;
+        let hist_len = r.read_count(4)?;
         let mut history = Vec::with_capacity(hist_len);
         for _ in 0..hist_len {
-            history.push(u32::from_le_bytes(take(&mut at, 4)?.try_into().unwrap()));
+            history.push(r.read_u32()?);
         }
-        let shard_count = take_count(&mut at, 8)?;
+        let shard_count = r.read_count(8)?;
         let mut kv = Vec::with_capacity(shard_count);
         for _ in 0..shard_count {
-            let layer_count = take_count(&mut at, 16)?;
+            let layer_count = r.read_count(16)?;
             let mut layers = Vec::with_capacity(layer_count);
             for _ in 0..layer_count {
-                let kl = usize::try_from(take_u64(&mut at)?).map_err(|_| cut())?;
-                let k = take(&mut at, kl)?.to_vec();
-                let vl = usize::try_from(take_u64(&mut at)?).map_err(|_| cut())?;
-                let v = take(&mut at, vl)?.to_vec();
+                let k = r.read_len_prefixed()?;
+                let v = r.read_len_prefixed()?;
                 layers.push((LayerKv::Raw(k), LayerKv::Raw(v)));
             }
             kv.push(layers);
         }
-        if at != data.len() {
-            return Err("muse-glimmer snapshot has trailing bytes".into());
-        }
+        r.finish()?;
         Ok(Snapshot { lineage: 0, position, history, kv })
     }
 }
@@ -541,143 +515,8 @@ pub struct Engine<'a, T: Tensors> {
     logits_softcap_rows: usize,
 }
 
-fn row_bytes(kind: u32, cols: usize) -> Result<usize> {
-    formats::matrix_bytes(kind, 1, cols)
-        .ok_or_else(|| format!("unsupported GGML quant kind {kind} for cols {cols}"))
-}
-
-fn decode_embeddings_from<T: Tensors>(tensors: &T, width: usize, tokens: &[u32]) -> Result<Vec<f32>> {
-    let embed = tensors.tensor("token_embd.weight")?;
-    let rb = row_bytes(embed.kind, width)?;
-    let mut out = vec![0.0f32; tokens.len() * width];
-    for (i, &tok) in tokens.iter().enumerate() {
-        let start = tok as usize * rb;
-        let row_data = embed
-            .data
-            .get(start..start + rb)
-            .ok_or_else(|| format!("token id {tok} out of vocabulary range"))?;
-        formats::decode_slice(embed.kind, row_data, &mut out[i * width..(i + 1) * width])?;
-    }
-    Ok(out)
-}
-
-fn dims_2d(tensor: &Tensor<'_>, name: &str) -> Result<(usize, usize)> {
-    match tensor.dims[..] {
-        [cols, rows] | [cols, rows, 1, 1] => Ok((cols, rows)),
-        _ => Err(format!("{name}: expected 2D matrix, got {:?}", tensor.dims)),
-    }
-}
-
-fn upload_bytes_opt_host(gpu: &mut Backend, data: &[u8], host: bool) -> Result<Buffer> {
-    if host {
-        let buf = gpu.host_buffer(data.len() as u64)?;
-        gpu.write_buffer(&buf, 0, data)?;
-        Ok(buf)
-    } else {
-        gpu.upload_bytes(data)
-    }
-}
-
-pub(super) fn upload_f32_tensor(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str) -> Result<Buffer> {
-    if tensor.kind == 0 {
-        return gpu.upload_bytes(tensor.data);
-    }
-    let mut vals = Vec::new();
-    formats::decode_into(tensor.kind, tensor.data, &mut vals)
-        .map_err(|e| format!("{name}: {e}"))?;
-    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(vals.as_ptr().cast(), vals.len() * 4) };
-    gpu.upload_bytes(bytes)
-}
-
-pub(super) fn upload_dense_rows(
-    gpu: &mut Backend,
-    tensor: &Tensor<'_>,
-    name: &str,
-    row_first: usize,
-    row_count: usize,
-    host: bool,
-) -> Result<Dense> {
-    let (cols, total_rows) = dims_2d(tensor, name)?;
-    if row_first + row_count > total_rows {
-        return Err(format!("{name}: row slice {row_first}..+{row_count} exceeds {total_rows}"));
-    }
-    let rb = row_bytes(tensor.kind, cols)?;
-    let start = row_first * rb;
-    let end = (row_first + row_count) * rb;
-    let buffer = upload_bytes_opt_host(gpu, &tensor.data[start..end], host)?;
-    Ok(Dense { buffer, kind: tensor.kind, rows: row_count as u64, cols: cols as u64 })
-}
-
-pub(super) fn upload_dense_cols(
-    gpu: &mut Backend,
-    tensor: &Tensor<'_>,
-    name: &str,
-    col_first: usize,
-    col_count: usize,
-    host: bool,
-) -> Result<Dense> {
-    let (total_cols, rows) = dims_2d(tensor, name)?;
-    if col_first + col_count > total_cols {
-        return Err(format!("{name}: col slice {col_first}..+{col_count} exceeds {total_cols}"));
-    }
-    if col_first == 0 && col_count == total_cols {
-        let buffer = upload_bytes_opt_host(gpu, tensor.data, host)?;
-        return Ok(Dense { buffer, kind: tensor.kind, rows: rows as u64, cols: total_cols as u64 });
-    }
-    let full_rb = row_bytes(tensor.kind, total_cols)?;
-    let skip = row_bytes(tensor.kind, col_first)?;
-    let take = row_bytes(tensor.kind, col_count)?;
-    let mut packed = Vec::with_capacity(rows * take);
-    for r in 0..rows {
-        let base = r * full_rb + skip;
-        packed.extend_from_slice(&tensor.data[base..base + take]);
-    }
-    let buffer = upload_bytes_opt_host(gpu, &packed, host)?;
-    Ok(Dense { buffer, kind: tensor.kind, rows: rows as u64, cols: col_count as u64 })
-}
-
 fn align256(n: u64) -> u64 {
     (n + 255) & !255
-}
-
-fn slice_dense_rows<'a>(
-    tensor: &'a Tensor<'a>,
-    name: &str,
-    row_first: usize,
-    row_count: usize,
-) -> Result<(&'a [u8], u32, u64, u64)> {
-    let (cols, total_rows) = dims_2d(tensor, name)?;
-    if row_first + row_count > total_rows {
-        return Err(format!("{name}: row slice {row_first}..+{row_count} exceeds {total_rows}"));
-    }
-    let rb = row_bytes(tensor.kind, cols)?;
-    let start = row_first * rb;
-    let end = (row_first + row_count) * rb;
-    Ok((&tensor.data[start..end], tensor.kind, row_count as u64, cols as u64))
-}
-
-fn slice_dense_cols(
-    tensor: &Tensor<'_>,
-    name: &str,
-    col_first: usize,
-    col_count: usize,
-) -> Result<(Vec<u8>, u32, u64, u64)> {
-    let (total_cols, rows) = dims_2d(tensor, name)?;
-    if col_first + col_count > total_cols {
-        return Err(format!("{name}: col slice {col_first}..+{col_count} exceeds {total_cols}"));
-    }
-    if col_first == 0 && col_count == total_cols {
-        return Ok((tensor.data.to_vec(), tensor.kind, rows as u64, total_cols as u64));
-    }
-    let full_rb = row_bytes(tensor.kind, total_cols)?;
-    let skip = row_bytes(tensor.kind, col_first)?;
-    let take = row_bytes(tensor.kind, col_count)?;
-    let mut packed = Vec::with_capacity(rows * take);
-    for r in 0..rows {
-        let base = r * full_rb + skip;
-        packed.extend_from_slice(&tensor.data[base..base + take]);
-    }
-    Ok((packed, tensor.kind, rows as u64, col_count as u64))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -723,18 +562,6 @@ fn upload_host_ffn_pack(
         down_rows,
         down_cols,
     })
-}
-
-pub(super) fn as_linear(m: &Dense, input: P, output: M) -> Linear {
-    Linear {
-        weights: m.buffer,
-        kind: m.kind,
-        rows: m.rows,
-        cols: m.cols,
-        first_row: 0,
-        input,
-        output,
-    }
 }
 
 const fn prefill_q8_enabled() -> bool {
@@ -1338,7 +1165,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let width = self.hp.width;
         let lora_embedding = &self.lora_embedding;
         let drafter = DFlashDrafter::load(path, &self.hp, &mut self.shards, tap_cap, emit_override, |tok| {
-            let mut row = decode_embeddings_from(tensors, width, &[tok])?;
+            let mut row = decode_embeddings(tensors, width, &[tok])?;
             for emb in lora_embedding {
                 emb.add_row(tok, &mut row);
             }
@@ -1358,7 +1185,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let width = self.hp.width;
         let lora_embedding = &self.lora_embedding;
         let drafter = DFlashDrafter::load_pinned(pinned, &self.hp, &mut self.shards, tap_cap, emit_override, |tok| {
-            let mut row = decode_embeddings_from(tensors, width, &[tok])?;
+            let mut row = decode_embeddings(tensors, width, &[tok])?;
             for emb in lora_embedding {
                 emb.add_row(tok, &mut row);
             }
@@ -1665,7 +1492,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
     /// Decode token embeddings (`token_embd.weight`) on host and return `[tokens.len(), width]`.
     pub fn decode_embeddings(&self, tokens: &[u32]) -> Result<Vec<f32>> {
-        let mut out = decode_embeddings_from(self.tensors, self.hp.width, tokens)?;
+        let (mut out, _) = crate::arch::common::decode_embeddings_with_images(self.tensors, self.hp.width, &[], tokens, 0)?;
         if !self.lora_embedding.is_empty() {
             let w = self.hp.width;
             for (i, &tok) in tokens.iter().enumerate() {
@@ -1684,7 +1511,13 @@ impl<'a, T: Tensors> Engine<'a, T> {
         if self.images.is_empty() {
             return self.decode_embeddings(tokens);
         }
-        let mut out = self.decode_embeddings_spliced(tokens, pos0)?;
+        let (mut out, _) = crate::arch::common::decode_embeddings_with_images(
+            self.tensors,
+            self.hp.width,
+            &self.images,
+            tokens,
+            pos0,
+        )?;
         if !self.lora_embedding.is_empty() {
             let w = self.hp.width;
             for (i, &tok) in tokens.iter().enumerate() {
@@ -1696,39 +1529,6 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 for emb in &self.lora_embedding {
                     emb.add_row(tok, row);
                 }
-            }
-        }
-        Ok(out)
-    }
-
-    fn decode_embeddings_spliced(&self, tokens: &[u32], pos0: usize) -> Result<Vec<f32>> {
-        if self.images.is_empty() {
-            return decode_embeddings_from(self.tensors, self.hp.width, tokens);
-        }
-        let embed = self.tensors.tensor("token_embd.weight")?;
-        let w = self.hp.width;
-        let rb = row_bytes(embed.kind, w)?;
-        let mut out = vec![0.0f32; tokens.len() * w];
-        for (i, &tok) in tokens.iter().enumerate() {
-            let pos = pos0 + i;
-            let dst = &mut out[i * w..(i + 1) * w];
-            let mut spliced = false;
-            for (start, rows) in &self.images {
-                let count = rows.len() / w;
-                if pos >= *start && pos < start + count {
-                    let row_idx = pos - *start;
-                    dst.copy_from_slice(&rows[row_idx * w..(row_idx + 1) * w]);
-                    spliced = true;
-                    break;
-                }
-            }
-            if !spliced {
-                let start = tok as usize * rb;
-                let row_data = embed
-                    .data
-                    .get(start..start + rb)
-                    .ok_or_else(|| format!("token id {tok} out of vocabulary range"))?;
-                formats::decode_slice(embed.kind, row_data, dst)?;
             }
         }
         Ok(out)
@@ -1849,74 +1649,33 @@ impl<'a, T: Tensors> Engine<'a, T> {
     }
 
     fn read_verify_top(&mut self, n: usize, top_k: usize) -> Result<Vec<Vec<(f32, u32)>>> {
-        let apply_softcap = self.logits_need_softcap;
-        if apply_softcap && self.hp.logit_scale <= 0.0 {
+        if self.logits_need_softcap && self.hp.logit_scale <= 0.0 {
             self.ensure_logits_softcapped()?;
         }
         let check_part = self.shards.len() >= 2 && self.last_used_part;
-        for shard in &mut self.shards {
-            let k_shard = top_k.min(shard.vocab_rows);
-            let status_off = n * k_shard * 2;
-            shard.gpu.muse_topk_rows(
-                shard.work.logits.base(),
-                n as u64,
-                shard.vocab_rows as u64,
-                k_shard as u64,
-                shard.vocab_first as u32,
-                &shard.work.topk_scratch,
-                shard.work.topk_out.base(),
-                shard.work.topk_out.at(n * k_shard),
-            )?;
-            let read_words = if check_part {
-                shard.gpu.part_status(shard.work.topk_out.at(status_off))?;
-                status_off + 1
-            } else {
-                status_off
-            };
-            shard.gpu.read_start(&shard.work.topk_out, 0, (read_words * 4) as u64)?;
-        }
-
-        let mut rows: Vec<Vec<(f32, u32)>> = vec![Vec::with_capacity(top_k * self.shards.len()); n];
-        let mut part_failed = false;
-        for shard in &mut self.shards {
-            let k_shard = top_k.min(shard.vocab_rows);
-            let status_off = n * k_shard * 2;
-            let words = status_off + usize::from(check_part);
-            let pack = &mut shard.topk_host[..words];
-            shard.gpu.read_finish(pack)?;
-            if check_part && pack[status_off] != 0 {
-                part_failed = true;
-            }
-            let ids_off = n * k_shard;
-            for r in 0..n {
-                for j in 0..k_shard {
-                    let id = pack[ids_off + r * k_shard + j];
-                    if id != u32::MAX {
-                        rows[r].push((f32::from_bits(pack[r * k_shard + j]), id));
-                    }
-                }
-            }
-        }
+        let softcap = self.logits_need_softcap.then_some(crate::arch::common::LogitSoftcap {
+            scale: self.hp.logit_scale,
+            softcap: self.hp.final_logit_softcap,
+        });
+        let mut views: Vec<crate::arch::common::TopkShard<'_>> = self
+            .shards
+            .iter_mut()
+            .map(|s| crate::arch::common::TopkShard {
+                gpu: &mut s.gpu,
+                logits: &s.work.logits,
+                topk_scratch: &s.work.topk_scratch,
+                topk_out: &s.work.topk_out,
+                topk_host: &mut s.topk_host,
+                vocab_first: s.vocab_first,
+                vocab_rows: s.vocab_rows,
+            })
+            .collect();
+        let (rows, part_failed) = crate::arch::common::read_sharded_topk(&mut views, n, top_k, check_part, softcap)?;
         if part_failed {
             self.part_dirty = true;
             return Err(format!("Muse-Glimmer two-GPU {}", crate::arch::served::PART_LINK_VOID_SUFFIX));
         }
         self.check_links(false, self.last_used_link)?;
-        let scale = self.hp.logit_scale;
-        let softcap = self.hp.final_logit_softcap;
-        for row in &mut rows {
-            row.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            row.truncate(top_k);
-            if self.logits_need_softcap {
-                for (logit, _) in row.iter_mut() {
-                    let mut v = *logit * scale;
-                    if softcap > 0.0 {
-                        v = softcap * (v / softcap).tanh();
-                    }
-                    *logit = v;
-                }
-            }
-        }
         Ok(rows)
     }
 
@@ -1944,87 +1703,35 @@ impl<'a, T: Tensors> Engine<'a, T> {
     }
 
     fn read_verify_top_z(&mut self, n: usize, top_k: usize, temperature: f64) -> Result<(Vec<Vec<(f32, u32)>>, Vec<f64>)> {
-        let inv_temp = (1.0 / temperature) as f32;
         let check_part = self.shards.len() >= 2 && self.last_used_part;
-        let (logit_scale, softcap) = if self.logits_need_softcap {
-            (self.hp.logit_scale, self.hp.final_logit_softcap)
+        let softcap = Some(if self.logits_need_softcap {
+            crate::arch::common::LogitSoftcap {
+                scale: self.hp.logit_scale,
+                softcap: self.hp.final_logit_softcap,
+            }
         } else {
-            (1.0f32, 0.0f32)
-        };
-        for shard in &mut self.shards {
-            let k_shard = top_k.min(shard.vocab_rows);
-            let ids_off = n * k_shard;
-            let z_off = ids_off * 2;
-            let status_off = z_off + n;
-            shard.gpu.muse_topk_rows_z_softcap(
-                shard.work.logits.base(),
-                n as u64,
-                shard.vocab_rows as u64,
-                k_shard as u64,
-                shard.vocab_first as u32,
-                inv_temp,
-                logit_scale,
-                softcap,
-                &shard.work.topk_scratch,
-                shard.work.topk_out.base(),
-                shard.work.topk_out.at(ids_off),
-                shard.work.topk_out.at(z_off),
-            )?;
-            let read_words = if check_part {
-                shard.gpu.part_status(shard.work.topk_out.at(status_off))?;
-                status_off + 1
-            } else {
-                status_off
-            };
-            shard.gpu.read_start(&shard.work.topk_out, 0, (read_words * 4) as u64)?;
-        }
-
-        let mut rows: Vec<Vec<(f32, u32)>> = vec![Vec::with_capacity(top_k * self.shards.len()); n];
-        let mut shard_mz: Vec<Vec<(f32, f32)>> = vec![Vec::with_capacity(self.shards.len()); n];
-        let mut part_failed = false;
-        for shard in &mut self.shards {
-            let k_shard = top_k.min(shard.vocab_rows);
-            let ids_off = n * k_shard;
-            let z_off = ids_off * 2;
-            let status_off = z_off + n;
-            let words = status_off + usize::from(check_part);
-            let pack = &mut shard.topk_host[..words];
-            shard.gpu.read_finish(pack)?;
-            if check_part && pack[status_off] != 0 {
-                part_failed = true;
-            }
-            for r in 0..n {
-                let m_s = f32::from_bits(pack[r * k_shard]);
-                let z_s = f32::from_bits(pack[z_off + r]);
-                shard_mz[r].push((m_s, z_s));
-                for j in 0..k_shard {
-                    let id = pack[ids_off + r * k_shard + j];
-                    if id != u32::MAX {
-                        rows[r].push((f32::from_bits(pack[r * k_shard + j]), id));
-                    }
-                }
-            }
-        }
+            crate::arch::common::LogitSoftcap::NONE
+        });
+        let mut views: Vec<crate::arch::common::TopkShard<'_>> = self
+            .shards
+            .iter_mut()
+            .map(|s| crate::arch::common::TopkShard {
+                gpu: &mut s.gpu,
+                logits: &s.work.logits,
+                topk_scratch: &s.work.topk_scratch,
+                topk_out: &s.work.topk_out,
+                topk_host: &mut s.topk_host,
+                vocab_first: s.vocab_first,
+                vocab_rows: s.vocab_rows,
+            })
+            .collect();
+        let (rows, totals, part_failed) =
+            crate::arch::common::read_sharded_topk_z(&mut views, n, top_k, temperature, check_part, softcap)?;
         if part_failed {
             self.part_dirty = true;
             return Err(format!("Muse-Glimmer two-GPU {}", crate::arch::served::PART_LINK_VOID_SUFFIX));
         }
         self.check_links(false, self.last_used_link)?;
-        let mut totals = vec![0.0f64; n];
-        for (r, row) in rows.iter_mut().enumerate() {
-            row.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            row.truncate(top_k);
-            if let Some(&(global_max, _)) = row.first() {
-                let gm = f64::from(global_max);
-                let mut sum = 0.0f64;
-                for &(m_s, z_s) in &shard_mz[r] {
-                    if z_s > 0.0 && m_s.is_finite() {
-                        sum += f64::from(z_s) * ((f64::from(m_s) - gm) / temperature).exp();
-                    }
-                }
-                totals[r] = sum;
-            }
-        }
         Ok((rows, totals))
     }
 

@@ -1845,4 +1845,5 @@ typedef uint2 moe_word2_u __attribute__((aligned(2)));
 typedef moe_word4 moe_word4_u __attribute__((aligned(2)));
 typedef moe_word4 moe_word4_b __attribute__((aligned(1)));   // MXFP4: 17-byte blocks at any byte
 #endif
+#include "peer_common.hpp"
 } // namespace sdgpu

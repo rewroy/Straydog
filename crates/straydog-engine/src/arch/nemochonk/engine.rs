@@ -72,13 +72,7 @@ pub struct Settings {
     pub mtp_reserve_bytes: u64,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Dense {
-    pub(super) buffer: Buffer,
-    pub(super) kind: u32,
-    pub(super) rows: u64,
-    pub(super) cols: u64,
-}
+pub(super) use crate::arch::common::{as_linear, dims_2d, row_bytes, upload_f32_tensor, Dense};
 
 /// Mapped pinned host (`sd_host_state`) or VRAM-resident KV buffer for one MQA layer.
 pub(super) struct KvStorage(Buffer);
@@ -446,60 +440,38 @@ impl Snapshot {
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
-        let mut at = 0usize;
-        let take = |at: &mut usize, n: usize| -> Result<&[u8]> {
-            let end = at.checked_add(n).ok_or("nemochonk snapshot truncated")?;
-            let slice = data.get(*at..end).ok_or("nemochonk snapshot truncated")?;
-            *at = end;
-            Ok(slice)
-        };
-        let take_u64 = |at: &mut usize| -> Result<u64> {
-            Ok(u64::from_le_bytes(take(at, 8)?.try_into().unwrap()))
-        };
-        let take_count = |at: &mut usize, elem_min_bytes: usize| -> Result<usize> {
-            let raw = take_u64(at)?;
-            let n = usize::try_from(raw).map_err(|_| "nemochonk snapshot truncated")?;
-            let rem = data.len().saturating_sub(*at);
-            if n.checked_mul(elem_min_bytes).is_none_or(|need| need > rem) {
-                return Err("nemochonk snapshot truncated".into());
-            }
-            Ok(n)
-        };
-        let magic = take(&mut at, 8)?;
+        let mut r = crate::arch::common::BinReader::new(data, "nemochonk snapshot");
+        let magic = r.read_bytes(8)?;
         let has_mtp = match magic {
             b"NEMO1\0\0\0" => false,
             b"NEMO2\0\0\0" => true,
             _ => return Err("invalid nemochonk snapshot header".into()),
         };
-        let position = usize::try_from(take_u64(&mut at)?).map_err(|_| "nemochonk snapshot truncated")?;
-        let hlen = take_count(&mut at, 4)?;
+        let position = r.read_usize()?;
+        let hlen = r.read_count(4)?;
         let mut history = Vec::with_capacity(hlen);
         for _ in 0..hlen {
-            history.push(u32::from_le_bytes(take(&mut at, 4)?.try_into().unwrap()));
+            history.push(r.read_u32()?);
         }
-        let gdp_layers = take_count(&mut at, 8)?;
+        let gdp_layers = r.read_count(8)?;
         let mut gdp = Vec::with_capacity(gdp_layers);
         for _ in 0..gdp_layers {
-            let n_shards = take_count(&mut at, 16)?;
+            let n_shards = r.read_count(16)?;
             let mut shards = Vec::with_capacity(n_shards);
             for _ in 0..n_shards {
-                let st_len = usize::try_from(take_u64(&mut at)?).map_err(|_| "nemochonk snapshot truncated")?;
-                let st = take(&mut at, st_len)?.to_vec();
-                let cv_len = usize::try_from(take_u64(&mut at)?).map_err(|_| "nemochonk snapshot truncated")?;
-                let cv = take(&mut at, cv_len)?.to_vec();
+                let st = r.read_len_prefixed()?;
+                let cv = r.read_len_prefixed()?;
                 shards.push((st, cv));
             }
             gdp.push(shards);
         }
-        let mqa_layers = take_count(&mut at, 24)?;
+        let mqa_layers = r.read_count(24)?;
         let mut mqa = Vec::with_capacity(mqa_layers);
         for _ in 0..mqa_layers {
-            let kl = usize::try_from(take_u64(&mut at)?).map_err(|_| "nemochonk snapshot truncated")?;
-            let k_raw = take(&mut at, kl)?.to_vec();
-            let vl = usize::try_from(take_u64(&mut at)?).map_err(|_| "nemochonk snapshot truncated")?;
-            let v_raw = take(&mut at, vl)?.to_vec();
-            let ikl = usize::try_from(take_u64(&mut at)?).map_err(|_| "nemochonk snapshot truncated")?;
-            let ik_raw = take(&mut at, ikl)?.to_vec();
+            let k_raw = r.read_len_prefixed()?;
+            let v_raw = r.read_len_prefixed()?;
+            let ik_raw = r.read_len_prefixed()?;
+            let (kl, vl, ikl) = (k_raw.len(), v_raw.len(), ik_raw.len());
             if position == 0 {
                 if kl != 0 || vl != 0 || ikl != 0 {
                     return Err("nemochonk snapshot non-empty MQA KV at position 0".into());
@@ -517,23 +489,17 @@ impl Snapshot {
             ));
         }
         let mtp = if has_mtp {
-            let mtp_pos = usize::try_from(take_u64(&mut at)?).map_err(|_| "nemochonk snapshot truncated")?;
-            let has_pending_h = take_u64(&mut at)? != 0;
-            let pl = usize::try_from(take_u64(&mut at)?).map_err(|_| "nemochonk snapshot truncated")?;
-            let pending_h = take(&mut at, pl)?.to_vec();
-            let kl = usize::try_from(take_u64(&mut at)?).map_err(|_| "nemochonk snapshot truncated")?;
-            let k_bytes = take(&mut at, kl)?.to_vec();
-            let vl = usize::try_from(take_u64(&mut at)?).map_err(|_| "nemochonk snapshot truncated")?;
-            let v_bytes = take(&mut at, vl)?.to_vec();
-            let ikl = usize::try_from(take_u64(&mut at)?).map_err(|_| "nemochonk snapshot truncated")?;
-            let idx_k_bytes = take(&mut at, ikl)?.to_vec();
+            let mtp_pos = r.read_usize()?;
+            let has_pending_h = r.read_u64()? != 0;
+            let pending_h = r.read_len_prefixed()?;
+            let k_bytes = r.read_len_prefixed()?;
+            let v_bytes = r.read_len_prefixed()?;
+            let idx_k_bytes = r.read_len_prefixed()?;
             Some(MtpSnapshot { mtp_pos, has_pending_h, pending_h, k_bytes, v_bytes, idx_k_bytes })
         } else {
             None
         };
-        if at != data.len() {
-            return Err("nemochonk snapshot has trailing bytes".into());
-        }
+        r.finish()?;
         Ok(Snapshot { lineage: 0, position, history, gdp, mqa, mtp })
     }
 }
@@ -646,18 +612,6 @@ pub(super) fn linear_opt_relu2(
     gpu.nemo_clamped_relu2(output, steps * w.rows, clamp, output)
 }
 
-pub(super) fn as_linear(w: &Dense, input: P, output: M) -> Linear {
-    Linear {
-        weights: w.buffer,
-        kind: w.kind,
-        rows: w.rows,
-        cols: w.cols,
-        first_row: 0,
-        input,
-        output,
-    }
-}
-
 /// Dispatch a list of projections in uniform-kind batches so mixed BF16 + quantized lists
 /// stay on the exact same Q8/F32 kernels for `n == 1` as individual `linear_opt` calls do for `n >= 2`.
 pub(super) fn linears_by_kind(
@@ -688,22 +642,6 @@ pub(super) fn linears_by_kind(
     Ok(())
 }
 
-pub(super) fn row_bytes(kind: u32, cols: usize) -> Result<usize> {
-    formats::matrix_bytes(kind, 1, cols)
-        .ok_or_else(|| format!("unsupported GGUF format {kind} for width {cols}"))
-}
-
-pub(super) fn upload_f32_tensor(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str) -> Result<Buffer> {
-    if tensor.kind == 0 {
-        return gpu.upload_bytes(tensor.data);
-    }
-    let mut vals = Vec::new();
-    formats::decode_into(tensor.kind, tensor.data, &mut vals)
-        .map_err(|e| format!("{name}: {e}"))?;
-    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(vals.as_ptr().cast(), vals.len() * 4) };
-    gpu.upload_bytes(bytes)
-}
-
 fn upload_f32_slice(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str, first: usize, count: usize) -> Result<Buffer> {
     let mut vals = Vec::new();
     if tensor.kind == 0 {
@@ -717,13 +655,6 @@ fn upload_f32_slice(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str, first: u
     let slice = vals.get(first..first + count).ok_or_else(|| format!("{name} slice out of range"))?;
     let bytes: &[u8] = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast(), slice.len() * 4) };
     gpu.upload_bytes(bytes)
-}
-
-pub(super) fn dims_2d(tensor: &Tensor<'_>, name: &str) -> Result<(usize, usize)> {
-    match tensor.dims[..] {
-        [cols, rows] | [cols, rows, 1, 1] => Ok((cols, rows)),
-        _ => Err(format!("{name}: expected 2D matrix, got {:?}", tensor.dims)),
-    }
 }
 
 fn maybe_repack_q8(gpu: &mut Backend, buffer: &Buffer, kind: u32, rows: u64, cols: u64) -> Result<()> {
@@ -741,37 +672,15 @@ pub(super) fn upload_dense_whole(gpu: &mut Backend, tensor: &Tensor<'_>, name: &
 }
 
 pub(super) fn upload_dense_rows(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str, row_first: usize, row_count: usize) -> Result<Dense> {
-    let (cols, total_rows) = dims_2d(tensor, name)?;
-    if row_first + row_count > total_rows {
-        return Err(format!("{name}: row slice {row_first}..+{} exceeds {total_rows}", row_count));
-    }
-    let rb = row_bytes(tensor.kind, cols)?;
-    let start = row_first * rb;
-    let end = (row_first + row_count) * rb;
-    let buffer = gpu.upload_bytes(&tensor.data[start..end])?;
-    maybe_repack_q8(gpu, &buffer, tensor.kind, row_count as u64, cols as u64)?;
-    Ok(Dense { buffer, kind: tensor.kind, rows: row_count as u64, cols: cols as u64 })
+    let d = crate::arch::common::upload_dense_rows(gpu, tensor, name, row_first, row_count, false)?;
+    maybe_repack_q8(gpu, &d.buffer, d.kind, d.rows, d.cols)?;
+    Ok(d)
 }
 
 pub(super) fn upload_dense_cols(gpu: &mut Backend, tensor: &Tensor<'_>, name: &str, col_first: usize, col_count: usize) -> Result<Dense> {
-    let (total_cols, rows) = dims_2d(tensor, name)?;
-    if col_first + col_count > total_cols {
-        return Err(format!("{name}: col slice {col_first}..+{} exceeds {total_cols}", col_count));
-    }
-    if col_first == 0 && col_count == total_cols {
-        return upload_dense_whole(gpu, tensor, name);
-    }
-    let full_rb = row_bytes(tensor.kind, total_cols)?;
-    let skip = row_bytes(tensor.kind, col_first)?;
-    let take = row_bytes(tensor.kind, col_count)?;
-    let mut packed = Vec::with_capacity(rows * take);
-    for r in 0..rows {
-        let base = r * full_rb + skip;
-        packed.extend_from_slice(&tensor.data[base..base + take]);
-    }
-    let buffer = gpu.upload_bytes(&packed)?;
-    maybe_repack_q8(gpu, &buffer, tensor.kind, rows as u64, col_count as u64)?;
-    Ok(Dense { buffer, kind: tensor.kind, rows: rows as u64, cols: col_count as u64 })
+    let d = crate::arch::common::upload_dense_cols(gpu, tensor, name, col_first, col_count, false)?;
+    maybe_repack_q8(gpu, &d.buffer, d.kind, d.rows, d.cols)?;
+    Ok(d)
 }
 
 /// Gather rows for `r` substeps of heads `h_first..h_first+h_share` from a `[cols, width_per_head * total_h * r]` matrix.
@@ -1646,56 +1555,13 @@ impl<'a, T: Tensors> Engine<'a, T> {
     }
 
     fn decode_embeddings(&self, tokens: &[u32]) -> Result<Vec<f32>> {
-        let embed = self.tensors.tensor("token_embd.weight")?;
-        let w = self.hp.width;
-        let rb = row_bytes(embed.kind, w)?;
-        let mut decoded = vec![0.0f32; tokens.len() * w];
-        for (i, &tok) in tokens.iter().enumerate() {
-            let start = tok as usize * rb;
-            let row_data = embed
-                .data
-                .get(start..start + rb)
-                .ok_or_else(|| format!("token id {tok} out of vocabulary range"))?;
-            formats::decode_slice(embed.kind, row_data, &mut decoded[i * w..(i + 1) * w])?;
-        }
-        Ok(decoded)
+        crate::arch::common::decode_embeddings(self.tensors, self.hp.width, tokens)
     }
 
     /// Decode embeddings for `tokens` starting at sequence position `pos0`, splicing encoded
     /// image spans at matching positions without indexing `token_embd` by synthetic image IDs.
     fn decode_embeddings_at(&self, tokens: &[u32], pos0: usize) -> Result<(Vec<f32>, bool)> {
-        if self.images.is_empty() {
-            return Ok((self.decode_embeddings(tokens)?, false));
-        }
-        let embed = self.tensors.tensor("token_embd.weight")?;
-        let w = self.hp.width;
-        let rb = row_bytes(embed.kind, w)?;
-        let mut decoded = vec![0.0f32; tokens.len() * w];
-        let mut used_image = false;
-        for (i, &tok) in tokens.iter().enumerate() {
-            let pos = pos0 + i;
-            let dst = &mut decoded[i * w..(i + 1) * w];
-            let mut spliced = false;
-            for (start, rows) in &self.images {
-                let count = rows.len() / w;
-                if pos >= *start && pos < start + count {
-                    let row_idx = pos - *start;
-                    dst.copy_from_slice(&rows[row_idx * w..(row_idx + 1) * w]);
-                    spliced = true;
-                    used_image = true;
-                    break;
-                }
-            }
-            if !spliced {
-                let start = tok as usize * rb;
-                let row_data = embed
-                    .data
-                    .get(start..start + rb)
-                    .ok_or_else(|| format!("token id {tok} out of vocabulary range"))?;
-                formats::decode_slice(embed.kind, row_data, dst)?;
-            }
-        }
-        Ok((decoded, used_image))
+        crate::arch::common::decode_embeddings_with_images(self.tensors, self.hp.width, &self.images, tokens, pos0)
     }
 
     fn ensure_part_clean(&mut self) -> Result<()> {
@@ -1895,63 +1761,59 @@ impl<'a, T: Tensors> Engine<'a, T> {
     /// Fast speculative verify returning sorted top-`top_k` `(logit, token_id)` per row computed
     /// on GPU (reading bytes instead of 1-3 MiB of full logits). Full logits remain in VRAM for
     /// [`last_verify_logits`](Self::last_verify_logits) if sampling proof falls back.
+    fn read_topk_rows(&mut self, n: usize, top_k: usize) -> Result<Vec<Vec<(f32, u32)>>> {
+        let check_part = self.shards.len() >= 2 && self.last_used_part;
+        let mut views: Vec<crate::arch::common::TopkShard<'_>> = self
+            .shards
+            .iter_mut()
+            .map(|s| crate::arch::common::TopkShard {
+                gpu: &mut s.gpu,
+                logits: &s.work.logits,
+                topk_scratch: &s.work.topk_scratch,
+                topk_out: &s.work.topk_out,
+                topk_host: &mut s.topk_host,
+                vocab_first: s.vocab_first,
+                vocab_rows: s.vocab_rows,
+            })
+            .collect();
+        let (rows, part_failed) = crate::arch::common::read_sharded_topk(&mut views, n, top_k, check_part, None)?;
+        if part_failed {
+            self.part_dirty = true;
+            return Err(NEMO_VOID_PASS.into());
+        }
+        Ok(rows)
+    }
+
+    fn read_topk_rows_z(&mut self, n: usize, top_k: usize, temperature: f64) -> Result<(Vec<Vec<(f32, u32)>>, Vec<f64>)> {
+        let check_part = self.shards.len() >= 2 && self.last_used_part;
+        let mut views: Vec<crate::arch::common::TopkShard<'_>> = self
+            .shards
+            .iter_mut()
+            .map(|s| crate::arch::common::TopkShard {
+                gpu: &mut s.gpu,
+                logits: &s.work.logits,
+                topk_scratch: &s.work.topk_scratch,
+                topk_out: &s.work.topk_out,
+                topk_host: &mut s.topk_host,
+                vocab_first: s.vocab_first,
+                vocab_rows: s.vocab_rows,
+            })
+            .collect();
+        let (rows, totals, part_failed) =
+            crate::arch::common::read_sharded_topk_z(&mut views, n, top_k, temperature, check_part, None)?;
+        if part_failed {
+            self.part_dirty = true;
+            return Err(NEMO_VOID_PASS.into());
+        }
+        Ok((rows, totals))
+    }
+
     pub fn forward_verify_top(&mut self, tokens: &[u32], top_k: usize) -> Result<Vec<Vec<(f32, u32)>>> {
         if top_k == 0 || top_k > 64 {
             return Err(format!("NemoChonk verify_top expects 1..=64, got {top_k}"));
         }
         let n = self.run_verify_pass(tokens)?;
-        let check_part = self.shards.len() >= 2 && self.last_used_part;
-        for shard in &mut self.shards {
-            let k_shard = top_k.min(shard.vocab_rows);
-            let status_off = n * k_shard * 2;
-            shard.gpu.muse_topk_rows(
-                shard.work.logits.base(),
-                n as u64,
-                shard.vocab_rows as u64,
-                k_shard as u64,
-                shard.vocab_first as u32,
-                &shard.work.topk_scratch,
-                shard.work.topk_out.base(),
-                shard.work.topk_out.at(n * k_shard),
-            )?;
-            let read_words = if check_part {
-                shard.gpu.part_status(shard.work.topk_out.at(status_off))?;
-                status_off + 1
-            } else {
-                status_off
-            };
-            shard.gpu.read_start(&shard.work.topk_out, 0, (read_words * 4) as u64)?;
-        }
-        let mut rows: Vec<Vec<(f32, u32)>> = vec![Vec::with_capacity(top_k * self.shards.len()); n];
-        let mut part_failed = false;
-        for shard in &mut self.shards {
-            let k_shard = top_k.min(shard.vocab_rows);
-            let status_off = n * k_shard * 2;
-            let words = status_off + usize::from(check_part);
-            let pack = &mut shard.topk_host[..words];
-            shard.gpu.read_finish(pack)?;
-            if check_part && pack[status_off] != 0 {
-                part_failed = true;
-            }
-            let ids_off = n * k_shard;
-            for r in 0..n {
-                for j in 0..k_shard {
-                    let id = pack[ids_off + r * k_shard + j];
-                    if id != u32::MAX {
-                        rows[r].push((f32::from_bits(pack[r * k_shard + j]), id));
-                    }
-                }
-            }
-        }
-        if part_failed {
-            self.part_dirty = true;
-            return Err(NEMO_VOID_PASS.into());
-        }
-        for row in &mut rows {
-            row.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            row.truncate(top_k);
-        }
-        Ok(rows)
+        self.read_topk_rows(n, top_k)
     }
 
     /// Fast speculative verify returning sorted top-`top_k` `(logit, token_id)` and exact softmax
@@ -1969,77 +1831,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             return Err(format!("NemoChonk verify_top_z invalid temperature {temperature}"));
         }
         let n = self.run_verify_pass(tokens)?;
-        let inv_temp = (1.0 / temperature) as f32;
-        let check_part = self.shards.len() >= 2 && self.last_used_part;
-        for shard in &mut self.shards {
-            let k_shard = top_k.min(shard.vocab_rows);
-            let ids_off = n * k_shard;
-            let z_off = n * k_shard * 2;
-            let status_off = z_off + n;
-            shard.gpu.muse_topk_rows_z(
-                shard.work.logits.base(),
-                n as u64,
-                shard.vocab_rows as u64,
-                k_shard as u64,
-                shard.vocab_first as u32,
-                inv_temp,
-                &shard.work.topk_scratch,
-                shard.work.topk_out.base(),
-                shard.work.topk_out.at(ids_off),
-                shard.work.topk_out.at(z_off),
-            )?;
-            let read_words = if check_part {
-                shard.gpu.part_status(shard.work.topk_out.at(status_off))?;
-                status_off + 1
-            } else {
-                status_off
-            };
-            shard.gpu.read_start(&shard.work.topk_out, 0, (read_words * 4) as u64)?;
-        }
-        let mut rows: Vec<Vec<(f32, u32)>> = vec![Vec::with_capacity(top_k * self.shards.len()); n];
-        let mut shard_mz: Vec<Vec<(f32, f32)>> = vec![Vec::with_capacity(self.shards.len()); n];
-        let mut part_failed = false;
-        for shard in &mut self.shards {
-            let k_shard = top_k.min(shard.vocab_rows);
-            let ids_off = n * k_shard;
-            let z_off = n * k_shard * 2;
-            let status_off = z_off + n;
-            let words = status_off + usize::from(check_part);
-            let pack = &mut shard.topk_host[..words];
-            shard.gpu.read_finish(pack)?;
-            if check_part && pack[status_off] != 0 {
-                part_failed = true;
-            }
-            for r in 0..n {
-                shard_mz[r].push((f32::from_bits(pack[r * k_shard]), f32::from_bits(pack[z_off + r])));
-                for j in 0..k_shard {
-                    let id = pack[ids_off + r * k_shard + j];
-                    if id != u32::MAX {
-                        rows[r].push((f32::from_bits(pack[r * k_shard + j]), id));
-                    }
-                }
-            }
-        }
-        if part_failed {
-            self.part_dirty = true;
-            return Err(NEMO_VOID_PASS.into());
-        }
-        let mut totals = vec![0.0f64; n];
-        for r in 0..n {
-            rows[r].sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            rows[r].truncate(top_k);
-            if let Some(&(global_max, _)) = rows[r].first() {
-                let gm = f64::from(global_max);
-                let mut total_z = 0.0f64;
-                for &(m_s, z_s) in &shard_mz[r] {
-                    if z_s > 0.0 && m_s.is_finite() {
-                        total_z += f64::from(z_s) * ((f64::from(m_s) - gm) / temperature).exp();
-                    }
-                }
-                totals[r] = total_z;
-            }
-        }
-        Ok((rows, totals))
+        self.read_topk_rows_z(n, top_k, temperature)
     }
 
     /// Speculative verification forward pass (`1..=DECODE_ROWS`) returning per-row logits.
@@ -2167,53 +1959,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
         if !self.pass_run(tokens, None)? {
             return Err("this NemoChonk engine runs only a subrange of layers (no head)".into());
         }
-        let check_part = self.shards.len() >= 2 && self.last_used_part;
-        for shard in &mut self.shards {
-            let k_shard = top_k.min(shard.vocab_rows);
-            let status_off = k_shard * 2;
-            shard.gpu.muse_topk_rows(
-                shard.work.logits.base(),
-                1,
-                shard.vocab_rows as u64,
-                k_shard as u64,
-                shard.vocab_first as u32,
-                &shard.work.topk_scratch,
-                shard.work.topk_out.base(),
-                shard.work.topk_out.at(k_shard),
-            )?;
-            let read_words = if check_part {
-                shard.gpu.part_status(shard.work.topk_out.at(status_off))?;
-                status_off + 1
-            } else {
-                status_off
-            };
-            shard.gpu.read_start(&shard.work.topk_out, 0, (read_words * 4) as u64)?;
-        }
-        let mut out = Vec::with_capacity(top_k * self.shards.len());
-        let mut part_failed = false;
-        for shard in &mut self.shards {
-            let k_shard = top_k.min(shard.vocab_rows);
-            let status_off = k_shard * 2;
-            let words = status_off + usize::from(check_part);
-            let pack = &mut shard.topk_host[..words];
-            shard.gpu.read_finish(pack)?;
-            if check_part && pack[status_off] != 0 {
-                part_failed = true;
-            }
-            for j in 0..k_shard {
-                let id = pack[k_shard + j];
-                if id != u32::MAX {
-                    out.push((f32::from_bits(pack[j]), id));
-                }
-            }
-        }
-        if part_failed {
-            self.part_dirty = true;
-            return Err(NEMO_VOID_PASS.into());
-        }
-        out.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        out.truncate(top_k);
-        Ok(out)
+        let mut rows = self.read_topk_rows(1, top_k)?;
+        Ok(rows.pop().unwrap_or_default())
     }
 
     /// Single-step / prefill decode fast path returning sorted top-`top_k` `(logit, token_id)` and
@@ -2228,69 +1975,8 @@ impl<'a, T: Tensors> Engine<'a, T> {
         if !self.pass_run(tokens, None)? {
             return Err("this NemoChonk engine runs only a subrange of layers (no head)".into());
         }
-        let inv_temp = (1.0 / temperature) as f32;
-        let check_part = self.shards.len() >= 2 && self.last_used_part;
-        for shard in &mut self.shards {
-            let k_shard = top_k.min(shard.vocab_rows);
-            let z_off = k_shard * 2;
-            let status_off = z_off + 1;
-            shard.gpu.muse_topk_rows_z(
-                shard.work.logits.base(),
-                1,
-                shard.vocab_rows as u64,
-                k_shard as u64,
-                shard.vocab_first as u32,
-                inv_temp,
-                &shard.work.topk_scratch,
-                shard.work.topk_out.base(),
-                shard.work.topk_out.at(k_shard),
-                shard.work.topk_out.at(z_off),
-            )?;
-            let read_words = if check_part {
-                shard.gpu.part_status(shard.work.topk_out.at(status_off))?;
-                status_off + 1
-            } else {
-                status_off
-            };
-            shard.gpu.read_start(&shard.work.topk_out, 0, (read_words * 4) as u64)?;
-        }
-        let mut out = Vec::with_capacity(top_k * self.shards.len());
-        let mut shard_mz = Vec::with_capacity(self.shards.len());
-        let mut part_failed = false;
-        for shard in &mut self.shards {
-            let k_shard = top_k.min(shard.vocab_rows);
-            let z_off = k_shard * 2;
-            let status_off = z_off + 1;
-            let words = status_off + usize::from(check_part);
-            let pack = &mut shard.topk_host[..words];
-            shard.gpu.read_finish(pack)?;
-            if check_part && pack[status_off] != 0 {
-                part_failed = true;
-            }
-            shard_mz.push((f32::from_bits(pack[0]), f32::from_bits(pack[z_off])));
-            for j in 0..k_shard {
-                let id = pack[k_shard + j];
-                if id != u32::MAX {
-                    out.push((f32::from_bits(pack[j]), id));
-                }
-            }
-        }
-        if part_failed {
-            self.part_dirty = true;
-            return Err(NEMO_VOID_PASS.into());
-        }
-        out.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        out.truncate(top_k);
-        let mut total_z = 0.0f64;
-        if let Some(&(global_max, _)) = out.first() {
-            let gm = f64::from(global_max);
-            for &(m_s, z_s) in &shard_mz {
-                if z_s > 0.0 && m_s.is_finite() {
-                    total_z += f64::from(z_s) * ((f64::from(m_s) - gm) / temperature).exp();
-                }
-            }
-        }
-        Ok((out, total_z))
+        let (mut rows, mut totals) = self.read_topk_rows_z(1, top_k, temperature)?;
+        Ok((rows.pop().unwrap_or_default(), totals.pop().unwrap_or(0.0)))
     }
 
     /// Read back the full vocabulary logits produced by the immediately preceding `forward_top`,

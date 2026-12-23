@@ -185,72 +185,9 @@ fn validate_dflash_file(path: &Path, expected_width: Option<usize>) -> bool {
 }
 
 /// Resolve an explicit `-md` file or directory, or search `root`, `root/dflash*`, `root/../dflash*`, and `root/..`
-/// for a Muse-Glimmer DFlash2 GGUF.
+/// for a Muse-Glimmer DFlash2 GGUF (preferring larger/higher-precision files when multiple exist).
 pub fn find_dflash_gguf_in(root: &Path, expected_width: Option<usize>) -> Option<PathBuf> {
-    if root.is_file() {
-        return validate_dflash_file(root, expected_width).then(|| root.to_path_buf());
-    }
-    let mut dirs = vec![root.to_path_buf()];
-    if let Ok(entries) = std::fs::read_dir(root) {
-        let mut sub: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| {
-                p.is_dir()
-                    && p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.to_ascii_lowercase().starts_with("dflash"))
-            })
-            .collect();
-        sub.sort();
-        dirs.extend(sub);
-    }
-    if let Some(parent) = root.parent() {
-        let mut sib: Vec<PathBuf> = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(parent) {
-            sib.extend(
-                entries
-                    .filter_map(|e| e.ok().map(|e| e.path()))
-                    .filter(|p| {
-                        p.is_dir()
-                            && p.file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(|n| n.to_ascii_lowercase().starts_with("dflash"))
-                    }),
-            );
-        }
-        // Always probe `../dflash` directly so sandboxed workers (without read_dir on `parent`) still find it.
-        let direct = parent.join("dflash");
-        if direct.is_dir() && !sib.contains(&direct) {
-            sib.push(direct);
-        }
-        sib.sort();
-        dirs.extend(sib);
-        dirs.push(parent.to_path_buf());
-    }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for p in entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("gguf"))
-        {
-            if !candidates.contains(&p) {
-                candidates.push(p);
-            }
-        }
-    }
-    // Prefer larger (higher-precision, e.g. Q8_0 over Q4_K_M) drafter files when multiple exist.
-    candidates.sort_by(|a, b| {
-        let sa = std::fs::metadata(a).map(|m| m.len()).unwrap_or(0);
-        let sb = std::fs::metadata(b).map(|m| m.len()).unwrap_or(0);
-        sb.cmp(&sa).then_with(|| a.cmp(b))
-    });
-    for path in candidates {
-        if validate_dflash_file(&path, expected_width) {
-            return Some(path);
-        }
-    }
-    None
+    crate::arch::common::find_gguf_sidecar_in(root, "dflash", true, |p| validate_dflash_file(p, expected_width))
 }
 
 /// Search `root`, `root/dflash`, and `root/../dflash` for a compatible Muse-Glimmer DFlash2 GGUF.
@@ -1657,6 +1594,3 @@ impl DFlashDrafter {
         Ok(())
     }
 }
-
-#[allow(unused_imports)]
-use super::engine::Engine as _;

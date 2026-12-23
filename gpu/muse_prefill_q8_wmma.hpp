@@ -10,25 +10,21 @@
 // invariant K reduction order.
 // Included inside namespace sdgpu from muse_glimmer.cu.
 
-constexpr unsigned MUSE_PQ8_LD = 10; // 8 data words + 2 pad words -> 8-byte aligned, low-conflict LDS
-
 #if defined(__HIPCC__)
-typedef int muse_pq8_i32x2 __attribute__((ext_vector_type(2)));
-typedef int muse_pq8_i32x8 __attribute__((ext_vector_type(8)));
-typedef float muse_pq8_f32x8 __attribute__((ext_vector_type(8)));
-
-template<bool A_SIGN, bool B_SIGN>
-__device__ __forceinline__ muse_pq8_i32x8 muse_pq8_iu8(uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1, muse_pq8_i32x8 c) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
-    const muse_pq8_i32x2 va = {int(a0), int(a1)};
-    const muse_pq8_i32x2 vb = {int(b0), int(b1)};
-    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(A_SIGN, va, B_SIGN, vb, c, false);
-#else
-    (void)a0; (void)a1; (void)b0; (void)b1;
-    return c;
-#endif
+// RDNA4 FP16 BLAS + expand beats direct INT8 WMMA prefill; compile stubs only under HIP.
+inline bool muse_prefill_q8_wmma_try(
+    Device&, const sd_linear*, uint64_t, uint64_t, uint64_t, uint64_t, float*, uint64_t) {
+    return false;
+}
+inline bool muse_prefill_swiglu_q8_wmma_try(
+    Device&, const float*, const float*, const void*, int, uint64_t, uint64_t, uint64_t,
+    float*, uint64_t, float*, uint64_t) {
+    return false;
 }
 #else
+
+constexpr unsigned MUSE_PQ8_LD = 10; // 8 data words + 2 pad words -> 8-byte aligned, low-conflict LDS
+
 __device__ __forceinline__ void muse_pq8_mma32(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
 #if __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
@@ -46,7 +42,6 @@ __device__ __forceinline__ void muse_pq8_mma16(int (&c)[4], uint32_t a0, uint32_
     (void)c; (void)a0; (void)a1; (void)b0; __trap();
 #endif
 }
-#endif
 
 // Register-only IQ4_XS 16-entry signed LUT (zero stack / constant memory indexing).
 __device__ __forceinline__ uint32_t muse_pq8_iq4_lut(uint32_t nibble4) {
@@ -747,11 +742,6 @@ inline uintptr_t muse_prefill_q8_weight_align(int kind) {
 inline bool muse_prefill_q8_wmma_try(
     Device& d, const sd_linear* items, uint64_t count, uint64_t steps,
     uint64_t input_stride, uint64_t output_stride, float* scratch, uint64_t scratch_bytes) {
-#if defined(__HIPCC__)
-    // RDNA4 FP16 BLAS + expand beats direct INT8 WMMA prefill.
-    (void)d; (void)items; (void)count; (void)steps; (void)input_stride; (void)output_stride; (void)scratch; (void)scratch_bytes;
-    return false;
-#else
     if (!d.half_gemm || steps <= 16 || !count || count > 4 || !scratch || !d.mma_f16) return false;
     const float* shared_in = items[0].input;
     const uint64_t cols = items[0].cols;
@@ -836,7 +826,6 @@ inline bool muse_prefill_q8_wmma_try(
         check(hipGetLastError());
     }
     return true;
-#endif
 }
 
 // Launch fused SwiGLU + Q8_1 quantization + direct W4A8/W6A8 INT8 WMMA prefill for ffn_down (`steps > 16`).
@@ -845,11 +834,6 @@ inline bool muse_prefill_swiglu_q8_wmma_try(
     Device& d, const float* gate, const float* up, const void* weights, int kind,
     uint64_t rows, uint64_t cols, uint64_t steps, float* output, uint64_t output_stride,
     float* scratch, uint64_t scratch_bytes) {
-#if defined(__HIPCC__)
-    (void)d; (void)gate; (void)up; (void)weights; (void)kind; (void)rows; (void)cols;
-    (void)steps; (void)output; (void)output_stride; (void)scratch; (void)scratch_bytes;
-    return false;
-#else
     if (!d.half_gemm || steps <= 16 || !rows || !cols || (cols % 256) != 0 || !scratch || !d.mma_f16 ||
         !muse_prefill_q8_supported_kind(kind) ||
         (reinterpret_cast<uintptr_t>(gate) % 16) != 0 ||
@@ -916,5 +900,6 @@ inline bool muse_prefill_swiglu_q8_wmma_try(
     }
     check(hipGetLastError());
     return true;
-#endif
 }
+
+#endif

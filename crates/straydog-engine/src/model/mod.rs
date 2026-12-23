@@ -364,14 +364,17 @@ pub fn fail_layer_bank_after(loads: u64) {
 /// Whether this load is the one [`fail_layer_bank_after`] asked to fail.
 fn injected_bank_failure() -> bool {
     use std::sync::atomic::Ordering;
-    if BANK_LOADS_BEFORE_FAILURE.load(Ordering::Relaxed) == u64::MAX {
-        return false;
+    let mut left = BANK_LOADS_BEFORE_FAILURE.load(Ordering::Relaxed);
+    loop {
+        if left == u64::MAX {
+            return false;
+        }
+        let next = if left == 0 { u64::MAX } else { left - 1 };
+        match BANK_LOADS_BEFORE_FAILURE.compare_exchange_weak(left, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return left == 0,
+            Err(actual) => left = actual,
+        }
     }
-    BANK_LOADS_BEFORE_FAILURE.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| match left {
-        u64::MAX => None,
-        0 => Some(u64::MAX),
-        left => Some(left - 1),
-    }) == Ok(0)
 }
 
 /// The rows a layer-order batch needs to beat the ordinary path when the banks fit in RAM, on Windows.

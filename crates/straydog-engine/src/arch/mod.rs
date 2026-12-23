@@ -2,6 +2,7 @@
 //! from the GGUF metadata, so nothing about a model's shape is a constant of the engine.
 
 pub mod checkpoints;
+pub(crate) mod common;
 pub mod deepseek41;
 pub mod inkling2;
 pub mod muse_glimmer;

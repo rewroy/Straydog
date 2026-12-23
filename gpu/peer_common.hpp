@@ -85,6 +85,64 @@ void on_device(int ordinal, Function&& work) {
     if (current != ordinal) check(hipSetDevice(current));
 }
 
+// Enable directed P2P peer access `from -> to` once per process.
+// If `required` is true, throws `error_msg` (or a default error) when hardware P2P is unavailable
+// or enablement fails; otherwise returns false on unavailability while leaving device state clean.
+inline bool ensure_peer_access(int from, int to, bool required, const char* error_msg = nullptr) {
+    if (from == to) return true;
+    static std::mutex mu;
+    static std::vector<std::pair<int, int>> enabled;
+    static std::vector<std::pair<int, int>> unavailable;
+    std::lock_guard<std::mutex> lock(mu);
+    const std::pair<int, int> key{from, to};
+    if (std::find(enabled.begin(), enabled.end(), key) != enabled.end()) return true;
+    if (std::find(unavailable.begin(), unavailable.end(), key) != unavailable.end()) {
+        if (required) {
+            throw std::runtime_error(error_msg ? error_msg : "Straydog peer access between GPUs is unavailable");
+        }
+        return false;
+    }
+    int can = 0;
+    const hipError_t qst = hipDeviceCanAccessPeer(&can, from, to);
+    if (qst != hipSuccess) {
+        if (required) check(qst);
+        (void)hipGetLastError();
+        unavailable.push_back(key);
+        return false;
+    }
+    if (!can) {
+        unavailable.push_back(key);
+        if (required) {
+            throw std::runtime_error(error_msg ? error_msg : "Straydog peer access between GPUs is unavailable");
+        }
+        return false;
+    }
+    bool ok = false;
+    on_device(from, [&]() {
+        const hipError_t st = hipDeviceEnablePeerAccess(to, 0);
+        if (st == hipSuccess) {
+            ok = true;
+        } else if (st == hipErrorPeerAccessAlreadyEnabled) {
+            (void)hipGetLastError();
+            ok = true;
+        } else if (required) {
+            check(st);
+        } else {
+            (void)hipGetLastError();
+        }
+    });
+    if (ok) enabled.push_back(key);
+    else unavailable.push_back(key);
+    return ok;
+}
+
+// Enable bidirectional P2P peer access between devices `a` and `b` once per process.
+inline bool ensure_peer_pair(int a, int b, bool required, const char* error_msg = nullptr) {
+    const bool ab = ensure_peer_access(a, b, required, error_msg);
+    const bool ba = ensure_peer_access(b, a, required, error_msg);
+    return ab && ba;
+}
+
 // The peer link's transfers (peer.hpp): each queues a copy or a wait on the device's stream.
 void peer_send_rows(Device& d, const float* rows, size_t count, size_t width, size_t stride);
 void peer_signal_peer(Device& d, bool sums = false);

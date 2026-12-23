@@ -163,19 +163,7 @@ __global__ void link_sum_grid_kernel(const float* part, size_t count, uint32_t* 
 
 // Peer access both ways between two devices (once; an error without it).
 static void link_peers(Device& a, Device& b) {
-    int ab = 0, ba = 0;
-    check(hipDeviceCanAccessPeer(&ab, a.ordinal, b.ordinal));
-    check(hipDeviceCanAccessPeer(&ba, b.ordinal, a.ordinal));
-    if (!ab || !ba) throw std::runtime_error("Straydog tensor-parallel sums need peer access between the GPUs");
-    auto enable = [](int from, int to) {
-        on_device(from, [&]() {
-            const hipError_t state = hipDeviceEnablePeerAccess(to, 0);
-            if (state == hipErrorPeerAccessAlreadyEnabled) (void)hipGetLastError();
-            else check(state);
-        });
-    };
-    enable(a.ordinal, b.ordinal);
-    enable(b.ordinal, a.ordinal);
+    ensure_peer_pair(a.ordinal, b.ordinal, true, "Straydog tensor-parallel sums need peer access between the GPUs");
 }
 
 int sd_link_sums(void* first, void* second, uint64_t capacity) {

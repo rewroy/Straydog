@@ -1237,10 +1237,6 @@ __global__ void ink_gate(float* x, const float* g, size_t count, ink_half* out_h
         else x[i] = v;
     }
 }
-__global__ void ink_add(float* x, const float* y, size_t count) {
-    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < count) x[i] += y[i];
-}
 // taus[row] = 1 + alpha * log(max(1, (position + row + 1) / floor))
 __global__ void ink_taus(float* taus, size_t rows, size_t position, const uint64_t* at, double floor, float alpha) {
     if (at) position = size_t(*at);
@@ -5378,28 +5374,7 @@ int sd_ink_forward_pair(void* handle_first, void* first, void* handle_second, vo
         Device& db = device(handle_second);
         Device& da = device(handle_first);
         if (!first || !second || !tokens || &da == &db) throw std::runtime_error("invalid Inkling pass on two devices");
-        static bool peers = false;
-        if (!peers) {
-            int can = 0;
-            check(hipDeviceCanAccessPeer(&can, da.ordinal, db.ordinal));
-            if (can) {
-                const hipError_t ab = hipDeviceEnablePeerAccess(db.ordinal, 0);
-                if (ab != hipSuccess && ab != hipErrorPeerAccessAlreadyEnabled) check(ab);
-                check(hipSetDevice(db.ordinal));
-                const hipError_t ba = hipDeviceEnablePeerAccess(da.ordinal, 0);
-                if (ba != hipSuccess && ba != hipErrorPeerAccessAlreadyEnabled) check(ba);
-                check(hipSetDevice(da.ordinal));
-                (void)hipGetLastError();
-            }
-            peers = true;
-        }
-        static bool direct = false;
-        if (!direct) {
-            int can_ab = 0, can_ba = 0;
-            check(hipDeviceCanAccessPeer(&can_ab, da.ordinal, db.ordinal));
-            check(hipDeviceCanAccessPeer(&can_ba, db.ordinal, da.ordinal));
-            direct = can_ab && can_ba;
-        }
+        const bool direct = ensure_peer_pair(da.ordinal, db.ordinal, false);
         static_cast<InkEngine*>(first)->peer_direct = direct;
         ink_forward_pair(da, *static_cast<InkEngine*>(first), db, *static_cast<InkEngine*>(second), tokens, size_t(rows), size_t(position),
                          logits);

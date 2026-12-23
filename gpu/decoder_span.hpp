@@ -1,11 +1,5 @@
 // Decode spans keep the residual streams on device across contiguous layers.
 // PLE remains at its existing CPU/GPU boundary between layers zero and one.
-template<class M>
-__global__ void decoder_residual(float* hidden,const float* mixed,const float* branch) { SD_KERNEL_ACQUIRE;
-    constexpr size_t H=M::hidden;
-    const size_t index=size_t(blockIdx.x)*256+threadIdx.x;
-    if (index<4*H) hidden[index]+=mixed[H+index/H]*branch[index%H];
-}
 
 #if defined(STRAYDOG_PREFILL_OBSERVER)
 // A validation observer is absent from normal execution. Downloads deliberately settle the stream: these are not performance runs.
