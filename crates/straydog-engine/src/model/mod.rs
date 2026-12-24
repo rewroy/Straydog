@@ -2336,6 +2336,42 @@ impl Model {
         self.group.info()
     }
 
+    /// What the dashboard shows of the model beside its speed ([`crate::overview`]): what its memory holds and where its experts are now, and with
+    /// `built` how it is built, which does not change. A part that cannot be told is null; no request fails for it.
+    pub fn overview(&self, built: bool) -> Value {
+        let mut shown = json!({"memory": self.memory_overview().unwrap_or_default(), "experts": self.experts_overview().unwrap_or_default()});
+        if built {
+            shown["structure"] = self.weights.structure.clone();
+        }
+        shown
+    }
+
+    /// The host reads a partially resident model's routed experts from their banks, those VRAM holds a copy of too.
+    fn memory_overview(&self) -> Result<Value> {
+        Ok(crate::overview::memory(&self.group.held()?, &[(crate::gpu::ledger::EXPERTS, self.banks_bytes)]))
+    }
+
+    fn experts_overview(&self) -> Result<Value> {
+        let (layers, experts) = (self.weights.shape.layers, self.weights.shape.experts);
+        let mut shown: BTreeMap<usize, crate::overview::Layer> = BTreeMap::new();
+        if !self.partial {
+            let resident = crate::overview::Layer { places: "v".repeat(experts), ..Default::default() };
+            return Ok(crate::overview::experts(&(0..layers).map(|layer| (layer, resident.clone())).collect()));
+        }
+        for (layer, places) in self.group.expert_places()? {
+            // (Backend::expert_places' 0, 1 and 2)
+            shown.entry(layer).or_default().places = places.iter().map(|&place| ['h', 'v', 'l'][usize::from(place.min(2))]).collect();
+        }
+        for (layer, gpu, host) in self.group.route_counts(false)? {
+            let entry = shown.entry(layer).or_default();
+            entry.served = Some(gpu.iter().map(|&routes| u64::from(routes)).sum());
+            entry.uses = gpu.iter().zip(&host).map(|(gpu, host)| gpu.saturating_add(*host)).collect();
+        }
+        // (the drafter's layer is not the model's)
+        shown.retain(|&layer, _| layer < layers);
+        Ok(crate::overview::experts(&shown))
+    }
+
     // ---- operands ----
 
     fn projection(&self, name: &str) -> Result<Operand<'_>> {

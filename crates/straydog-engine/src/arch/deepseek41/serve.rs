@@ -22,7 +22,7 @@ pub use crate::arch::checkpoints::{checkpoint_slots, CHECKPOINTS, CHECKPOINT_BYT
 use crate::arch::served::{self, Draw, Placed, Proposal, Session, Settings};
 use crate::bundle;
 use crate::experts::Contents;
-use crate::gpu::Backend;
+use crate::gpu::{ledger, Backend};
 use crate::group::SplitMode;
 use crate::pinned::Pinned;
 
@@ -282,6 +282,10 @@ impl served::Engines for Engines {
             reading += engine.poll_experts()?;
         }
         Ok(reading)
+    }
+
+    fn host_held(&self) -> Vec<(&'static str, u64)> {
+        vec![(ledger::EXPERTS, self.engines.iter().map(|engine| engine.expert_host_memory().2).sum())]
     }
 
     fn devices_per_expert(&self) -> usize {
@@ -889,8 +893,10 @@ fn load_dspark(draft: &Pinned, plan: &DsparkPlan, engine: &mut Engine<'static, P
     };
     let started = Instant::now();
     let before = allocated(engine)?;
+    engine.charge(ledger::WORK);
     engine.enable_tap()?;
     let drafter = Drafter::load(&mut engine.beside()?, draft, target, vocabulary, plan.resident, drafter::ranking_for(&draft.header))?;
+    engine.charge(ledger::DRAFTER);
     let used: Vec<u64> = allocated(engine)?.iter().zip(&before).map(|(after, before)| after - before).collect();
     let planned: Vec<u64> = (0..used.len()).map(|index| drafter::footprint(index, used.len(), vocabulary, plan.resident)).collect();
     let mib = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;

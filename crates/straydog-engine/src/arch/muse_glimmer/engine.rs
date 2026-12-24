@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use crate::arch::served::DraftTree;
 use crate::arch::{Tensor, Tensors};
-use crate::gpu::{Backend, Result};
+use crate::gpu::{ledger, Backend, Result};
 use crate::ops::{self, Buffer};
 
 use super::dflash::DFlashDrafter;
@@ -744,6 +744,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             if settings.expansion_bytes > 0 {
                 gpu.keep_expansions(settings.expansion_bytes)?;
             }
+            gpu.charge(ledger::WORK);
 
             let q_first = part * q_share;
             let kv_first = part * kv_share;
@@ -822,6 +823,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                     lora_attn_output: None,
                     lora_ffn_down: None,
                 });
+                gpu.charge(ledger::WEIGHTS);
 
                 let is_swa = hp.swa[l];
                 let kv_q8 = !is_swa && settings.kv_q8;
@@ -832,10 +834,12 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 let k_buf = if use_host_kv { gpu.host_buffer(kv_bytes)? } else { gpu.buffer(kv_bytes)? };
                 let v_buf = if use_host_kv { gpu.host_buffer(kv_bytes)? } else { gpu.buffer(kv_bytes)? };
                 kv.push(KvCache { k: k_buf, v: v_buf, rows: cache_rows, is_ring: is_swa, kv_q8 });
+                gpu.charge(ledger::STATE);
             }
 
             let output_norm = upload_f32_tensor(&mut gpu, &tensors.tensor("output_norm.weight")?, "output_norm.weight")?;
             let output = upload_dense_rows(&mut gpu, &tensors.tensor("output.weight")?, "output.weight", vocab_first, vocab_rows, false)?;
+            gpu.charge(ledger::WEIGHTS);
             let ffn_stage = if max_host_ffn_bytes > 0 {
                 Some([gpu.buffer(max_host_ffn_bytes)?, gpu.buffer(max_host_ffn_bytes)?])
             } else {
@@ -918,6 +922,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
         } else {
             false
         };
+        shards.iter_mut().for_each(|shard| shard.gpu.charge(ledger::WORK));
 
         Ok(Engine {
             hp,
@@ -991,6 +996,22 @@ impl<'a, T: Tensors> Engine<'a, T> {
         }
         self.settings.expansion_bytes = bytes;
         Ok(())
+    }
+
+    /// Count what each device allocated since the last charge as `part`'s ([`Backend::charge`]).
+    pub fn charge(&mut self, part: &'static str) {
+        self.shards.iter_mut().for_each(|shard| shard.gpu.charge(part));
+    }
+
+    /// Each layer's K/V bytes, whether they lie in host memory, and whether its feed-forward weights do: every device's.
+    pub fn shown_layers(&self) -> serde_json::Value {
+        let layers = 0..self.hp.layers;
+        let bytes = |layer: usize| self.shards.iter().map(|shard| shard.kv[layer].k.bytes + shard.kv[layer].v.bytes).sum::<u64>();
+        serde_json::json!({
+            "kv_bytes": layers.clone().map(bytes).collect::<Vec<_>>(),
+            "kv_host": layers.clone().map(|layer| self.settings.host_kv && !self.hp.swa[layer]).collect::<Vec<_>>(),
+            "ffn_host": layers.map(|layer| matches!(self.shards[0].layers[layer].ffn, LayerFfn::HostStaged { .. })).collect::<Vec<_>>(),
+        })
     }
 
     /// Add a LoRA adapter (a GGUF adapter file) at `strength` (`--lora` is 1): its terms on `attn_output`, `ffn_down` and the
@@ -1195,6 +1216,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
     }
 
     fn finish_attach_dflash(&mut self, mut drafter: DFlashDrafter) -> Result<(usize, usize)> {
+        self.charge(ledger::DRAFTER);
         // Non-Q8-wide target models (e.g. Q3_K/IQ3) only keep bitwise greedy parity up to 6 verify rows (5 drafts).
         if !self.all_q8_wide_projections() && drafter.emit_drafts > 5 {
             drafter.emit_drafts = 5;

@@ -312,6 +312,7 @@ impl Backend {
         if pointer.is_null() {
             return Err(straydog_gpu::last_error().to_string());
         }
+        self.count_host(bytes);
         Ok(Buffer { pointer, bytes })
     }
 

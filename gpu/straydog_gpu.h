@@ -828,6 +828,8 @@ int sd_hybrid_prompt_cpu(void* handle, uint64_t* routes);
 int sd_hybrid_gpu_timing(void* handle, uint64_t* layer_ns, uint64_t* experts_ns);
 /* Warm start: a partially resident layer's decode and verification rows routed to each of its experts since the last clear, to the device (the expert held a slot) then to the host, into `out` (room for `room` values); the experts counted (0: a plan of another kind, -1: failure); `clear` zeroes them after. */
 int sd_hybrid_routes(void* handle, void* plan, uint32_t* out, uint64_t room, int clear);
+/* Where a partially resident layer's experts are: 1 in a slot, 2 on its way into one, 0 on the host alone, into `out` (room for `room` values); the experts written (0: a plan of another kind, -1: failure). Reads the host's table alone: the GPU is not waited for. */
+int sd_hybrid_places(void* handle, void* plan, uint8_t* out, uint64_t room);
 /* The layer's experts' scores set from `rates`, the routes a token to each of `experts`, as the moving average they come to at that rate. */
 int sd_hybrid_seed(void* handle, void* plan, const double* rates, uint64_t experts);
 /* One bounded refresh of the expert slots by those scores, never waiting for its copies: the swaps still on their way after it (0: none wanted), the pool's size and its occupation. */

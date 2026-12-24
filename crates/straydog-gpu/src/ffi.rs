@@ -2874,6 +2874,14 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn sd_hybrid_places(
+        handle: *mut ::std::os::raw::c_void,
+        plan: *mut ::std::os::raw::c_void,
+        out: *mut u8,
+        room: u64,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn sd_hybrid_seed(
         handle: *mut ::std::os::raw::c_void,
         plan: *mut ::std::os::raw::c_void,

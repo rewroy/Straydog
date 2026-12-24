@@ -11,9 +11,10 @@ use serde_json::{json, Map, Value};
 use crate::constraint::{pick, Constraint};
 use crate::drafts::{Ngrams, Policy, LONG_MATCH};
 use crate::experts::Contents;
-use crate::gpu::Backend;
+use crate::gpu::{ledger, Backend};
 use crate::group::SplitMode;
 use crate::model::Rng;
+use crate::overview;
 use crate::pinned::Pinned;
 use crate::sampling::{self, Generated, Sampling};
 
@@ -147,6 +148,24 @@ pub trait Engines {
     }
     /// Take the landed reads, without waiting; the reads still in flight.
     fn poll(&mut self) -> Result<usize, String>;
+    /// Where the routed experts are, for the dashboard: in VRAM, and in host memory alone. The stores' contents, unless the engines place
+    /// their experts without a store.
+    fn shown_experts(&self) -> Contents {
+        self.contents()
+    }
+    /// How often each expert was used, for the dashboard, as [`uses`](Self::uses) lists them.
+    fn shown_uses(&self) -> Vec<(usize, usize, u32)> {
+        self.uses()
+    }
+    /// Host memory the engines hold beside what their devices count ([`Backend::held`]), as (part, bytes).
+    fn host_held(&self) -> Vec<(&'static str, u64)> {
+        Vec::new()
+    }
+    /// Each layer's K/V bytes and whether that and its feed-forward weights lie in host memory (`kv_bytes`, `kv_host`, `ffn_host`), for the
+    /// dashboard, where the engines place layer by layer.
+    fn shown_layers(&self) -> Value {
+        Value::Null
+    }
     /// The devices that each read part of an expert.
     fn devices_per_expert(&self) -> usize;
     fn gpus(&self) -> Vec<&Backend>;
@@ -650,6 +669,8 @@ pub struct Session<E: Engines> {
     pub prompt_logits: Option<Vec<f32>>,
     /// The warm-up with an earlier run's experts (see [`Warm`]).
     warmth: Warm,
+    /// The layers that have routed experts, and how many each has.
+    routed: (Vec<usize>, usize),
 }
 
 /// What an architecture's placement gives a session.
@@ -1248,7 +1269,9 @@ fn mark<E: Engines>(engines: &mut E, history: &[u32], mark_at: &mut usize, done:
 
 impl<E: Engines> Session<E> {
     pub fn new(placed: Placed<E>) -> Session<E> {
+        let routed = (overview::routed_layers(placed.files.tensor_bytes().map(|(name, _)| name)), placed.experts);
         Session {
+            routed,
             engines: placed.engines, files: placed.files, vocabulary: placed.vocabulary,
             context: placed.context, batch: placed.batch, history: Vec::new(), end: placed.end, turn_start: placed.turn_start,
             capture_turns: true,
@@ -1315,6 +1338,25 @@ impl<E: Engines> Session<E> {
         info["experts"] = json!({"vram_hits": hits, "host_hits": host, "drive_reads": drive});
         info["devices"] = devices.into();
         Ok(info)
+    }
+
+    /// What the dashboard shows of the model beside its speed ([`crate::overview`]): what its memory holds and where its experts are now, and
+    /// with `built` how it is built, which does not change. A part that cannot be told is null; no request fails for it.
+    pub fn overview(&self, built: bool) -> Value {
+        let mut host = self.engines.host_held();
+        host.push((ledger::STATE, (0..self.engines.checkpoints()).filter(|&slot| self.engines.holds(slot))
+            .map(|slot| self.engines.checkpoint_bytes(slot)).sum()));
+        let held: Result<Vec<_>, String> = self.engines.gpus().into_iter().map(Backend::held).collect();
+        let (layers, experts) = &self.routed;
+        let placed = if layers.is_empty() || *experts == 0 { Default::default() } else {
+            overview::stored(layers, *experts, &self.engines.shown_experts(), &self.engines.shown_uses())
+        };
+        let mut shown = json!({"memory": held.map_or(Value::Null, |held| overview::memory(&held, &host)), "experts": overview::experts(&placed)});
+        if built {
+            shown["structure"] = self.files.structure();
+            shown["layers"] = self.engines.shown_layers();
+        }
+        shown
     }
 
     /// [`feed`] the held sequence.

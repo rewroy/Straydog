@@ -20,7 +20,7 @@ pub use crate::arch::checkpoints::{CHECKPOINTS, CHECKPOINT_BYTES};
 use crate::arch::served::{self, DraftTree, Draw, Placed, Proposal, Session, Settings, RESERVE};
 use crate::bundle;
 use crate::experts::{Contents, Counts};
-use crate::gpu::Backend;
+use crate::gpu::{ledger, Backend};
 use crate::muse_vision;
 use crate::pinned::Pinned;
 
@@ -266,6 +266,10 @@ impl served::Engines for Engines {
 
     fn vision(&self) -> bool {
         self.vision.is_some()
+    }
+
+    fn shown_layers(&self) -> serde_json::Value {
+        self.engine.shown_layers()
     }
 
     fn encode_vision(&mut self, images: &[served::VisionInput<'_>]) -> Result<Vec<Vec<f32>>, String> {
@@ -588,6 +592,7 @@ pub fn place(
             "weights": attached.sites,
         }));
     }
+    engine.charge(ledger::WEIGHTS);
     let emit_override = (settings.draft_max > 0).then_some(settings.draft_max);
     let dflash_info = if let Some(opened) = &dflash_opened {
         let (label, attach_res) = match opened {
@@ -653,6 +658,7 @@ pub fn place(
             let wbytes = enc.weight_bytes();
             let resident_ok = free0 >= wbytes.saturating_add(4 << 30)
                 && enc.preload_on(engine.gpu0_mut()).is_ok();
+            engine.charge(ledger::WEIGHTS);
             eprintln!(
                 "Straydog Muse-Glimmer: vision projector attached from {} ({})",
                 label,

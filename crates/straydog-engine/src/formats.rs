@@ -36,6 +36,39 @@ pub fn block(kind: u32) -> Option<(usize, usize)> {
     })
 }
 
+/// A tensor type's name, as the quantizations are named.
+pub fn kind_name(kind: u32) -> &'static str {
+    match kind {
+        0 => "F32",
+        1 => "F16",
+        2 => "Q4_0",
+        6 => "Q5_0",
+        7 => "Q5_1",
+        8 => "Q8_0",
+        10 => "Q2_K",
+        11 => "Q3_K",
+        12 => "Q4_K",
+        13 => "Q5_K",
+        14 => "Q6_K",
+        16 => "IQ2_XXS",
+        17 => "IQ2_XS",
+        18 => "IQ3_XXS",
+        19 => "IQ1_S",
+        20 => "IQ4_NL",
+        21 => "IQ3_S",
+        22 => "IQ2_S",
+        23 => "IQ4_XS",
+        26 => "I32",
+        27 => "I64",
+        29 => "IQ1_M",
+        30 => "BF16",
+        39 => "MXFP4",
+        40 => "NVFP4",
+        42 => "Q2_0",
+        _ => "?",
+    }
+}
+
 /// Formats the CPU expert engine evaluates (routed experts of a partially resident model).
 pub const CPU_EXPERT_KINDS: [u32; 18] = [6, 8, 10, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 39, 40, 42];
 

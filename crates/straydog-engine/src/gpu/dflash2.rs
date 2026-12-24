@@ -142,12 +142,15 @@ impl Backend {
             hidden_proj_kind: kinds[3],
             layers,
         };
+        let before = self.memory()?.0;
         // SAFETY: all pointers are pinned on `self` and validated by native code.
         if parts == 1 {
             check(unsafe { ffi::sd_dflash2_create(self.handle, &weights) })?;
         } else {
             check(unsafe { ffi::sd_dflash2_create_part(self.handle, &weights, parts as u64, part as u64) })?;
         }
+        // (its K/V ring and work buffers; its weights are in the table of tensors)
+        self.charge_bytes(super::ledger::DRAFTER, self.memory()?.0.saturating_sub(before));
         self.dflash2_dims = Some(dims);
         Ok(())
     }

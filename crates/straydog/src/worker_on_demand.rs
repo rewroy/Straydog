@@ -241,6 +241,8 @@ enum Job {
           reply: mpsc::Sender<Result<Value, Failure>> },
     Reset(mpsc::Sender<Result<(), String>>),
     WarmState(mpsc::Sender<Value>),
+    /// What the dashboard shows of the model beside its speed (`Session::overview`).
+    Overview(mpsc::Sender<Value>),
     Warm(Value),
     /// The kept conversation's state at a stop (`--keep-conversation`), within so many bytes.
     ConversationState(u64, mpsc::Sender<Result<Option<(Value, Vec<u8>)>, String>>),
@@ -306,6 +308,11 @@ impl Served for Handle {
         let (reply, result) = mpsc::channel();
         self.0.send(Job::WarmState(reply)).map_err(|_| "the Straydog model thread has stopped".to_string())?;
         result.recv().map_err(|_| "the Straydog model thread has stopped".to_string())
+    }
+
+    fn overview(&mut self) -> Value {
+        let (reply, result) = mpsc::channel();
+        self.0.send(Job::Overview(reply)).ok().and_then(|()| result.recv().ok()).unwrap_or_default()
     }
 
     fn warm(&mut self, state: &Value) -> Result<(), String> {
@@ -514,6 +521,9 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                     Job::WarmState(reply) => {
                         let _ = reply.send(served.model.warm_state());
                     }
+                    Job::Overview(reply) => {
+                        let _ = reply.send(served.model.overview(false));
+                    }
                     Job::ConversationState(limit, reply) => {
                         let _ = reply.send(served.conversation_state(limit));
                     }
@@ -609,6 +619,8 @@ fn load<E: Engines>(args: &WorkerArgs, data_dir: &Path, settings: &Settings, rep
                      "presence_penalty": card.presence_penalty},
         "load_seconds": seconds,
         "gpu": model.info()?,
+        // (for the dashboard alone, as beside a request's "gpu" and the warm-up state: the server takes it off the frame)
+        "overview": model.overview(true),
         "vision": model.engines.vision(),
         "latest_reminder": reminders,
         "system_after_first": system_after_first,
@@ -990,6 +1002,7 @@ impl<E: Engines> Loaded<E> {
             "usage": {"prompt_tokens": ids.len(), "completion_tokens": generated, "total_tokens": ids.len() + generated,
                       "cached_tokens": cached},
             "gpu": gpu_info_or_null(self.model.info(), concat!(file!(), ":", line!(), " model.info")),
+            "overview": self.model.overview(false),
             "timings": timings,
         }))
     }

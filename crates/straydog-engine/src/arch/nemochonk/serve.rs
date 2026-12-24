@@ -20,7 +20,7 @@ pub use crate::arch::checkpoints::{CHECKPOINTS, CHECKPOINT_BYTES};
 use crate::arch::served::{self, Draw, Placed, Proposal, Session, Settings, RESERVE};
 use crate::bundle;
 use crate::experts::{Contents, Counts, Reader};
-use crate::gpu::Backend;
+use crate::gpu::{ledger, Backend};
 use crate::group::SplitMode;
 use crate::nemo_vision;
 use crate::pinned::Pinned;
@@ -189,6 +189,14 @@ impl served::Engines for Engines {
 
     fn store_counts(&self) -> Option<Counts> {
         self.engines.iter().filter_map(Engine::store_counts).reduce(|a, b| a + b)
+    }
+
+    fn shown_uses(&self) -> Vec<(usize, usize, u32)> {
+        self.engines.iter().flat_map(Engine::expert_uses).collect()
+    }
+
+    fn host_held(&self) -> Vec<(&'static str, u64)> {
+        vec![(ledger::EXPERTS, self.engines.iter().map(Engine::expert_host_bytes).sum())]
     }
 
     fn contents(&self) -> Contents {

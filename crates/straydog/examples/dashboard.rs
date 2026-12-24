@@ -2,11 +2,13 @@
 //! or a model: `cargo run -p straydog --features hip --example dashboard [-- PORT]`, then
 //! open http://127.0.0.1:18090/dashboard. The worker is this program again; it speaks the
 //! worker protocol with made-up text and timings (no inference happens). It plays Qwen3.8 with
-//! its MTP drafter; with `DASHBOARD_MODEL=deepseek` it plays DeepSeek-V4.1 (DSpark and prompt lookup).
+//! its MTP drafter, partially resident (the CPU computes the experts VRAM lacks); with
+//! `DASHBOARD_MODEL=deepseek` it plays DeepSeek-V4.1 (DSpark and prompt lookup, experts in VRAM, in
+//! host memory and on the drive), with `DASHBOARD_MODEL=muse` Muse-Glimmer (no experts).
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,10 +22,18 @@ use tracing_subscriber::prelude::*;
 
 const GIB: u64 = 1 << 30;
 
-/// Whether to play DeepSeek-V4.1 rather than Qwen3.8: asked for by the variable, and told to the
+/// Whether to play this model rather than Qwen3.8: asked for by the variable, and told to the
 /// worker (which the server starts with an environment of its own) as its argument.
+fn plays(name: &str) -> bool {
+    std::env::var("DASHBOARD_MODEL").is_ok_and(|model| model == name) || std::env::args().skip(2).any(|arg| arg == name)
+}
+
 fn deepseek() -> bool {
-    std::env::var("DASHBOARD_MODEL").is_ok_and(|model| model == "deepseek") || std::env::args().any(|arg| arg == "deepseek")
+    plays("deepseek")
+}
+
+fn muse() -> bool {
+    plays("muse")
 }
 
 fn main() {
@@ -40,11 +50,16 @@ fn main() {
         .with(fmt::layer().with_target(false).with_writer(std::io::stderr))
         .with(fmt::layer().with_target(false).with_ansi(false).with_writer(move || LogSink(sink.clone())))
         .init();
-    let (quant, model_draft, draft_max) =
-        if deepseek() { ("IQ2_XXS", None, 0) } else { ("IQ3_S", Some(PathBuf::from("/simulated/Qwen3.8-Flash-Next-MTP")), 3) };
+    let (model, quant, model_draft, draft_max) = if deepseek() {
+        (straydog_engine::bundle::DEEPSEEK, "IQ2_XXS", None, 0)
+    } else if muse() {
+        (straydog_engine::bundle::MUSE_GLIMMER, "UD-Q4_K_XL", None, 0)
+    } else {
+        (straydog_engine::bundle::MODEL, "IQ3_S", Some(PathBuf::from("/simulated/Qwen3.8-Flash-Next-MTP")), 3)
+    };
     let settings = Settings {
         model: PathBuf::from("/simulated").join(quant),
-        bundle: straydog_engine::bundle::Id::find(Some(if deepseek() { straydog_engine::bundle::DEEPSEEK } else { straydog_engine::bundle::MODEL }), None, quant).unwrap(),
+        bundle: straydog_engine::bundle::Id::find(Some(model), None, quant).unwrap(),
         engram: None,
         expert_floor: None,
         expert_keep: None,
@@ -85,9 +100,7 @@ fn main() {
         stop_on_stdin: false,
     };
     let mut worker_args = vec!["simulate-worker".into()];
-    if deepseek() {
-        worker_args.push("deepseek".into());
-    }
+    worker_args.extend(["deepseek", "muse"].into_iter().filter(|name| plays(name)).map(Into::into));
     let command = (std::env::current_exe().unwrap(), worker_args);
     tokio::runtime::Runtime::new().unwrap().block_on(async move {
         let engine = Arc::new(Runtime::start(&settings, command));
@@ -135,15 +148,23 @@ fn simulate() {
             "speculation": [{"kind": "dspark", "resident": [87, 50, 29]}, {"kind": "lookup"}],
             "placement": {"expert_slots": [2916, 2916], "layers": [[0, 40]], "devices": [[0, 1]], "host_expert_bytes": 100 * GIB,
                           "prefill_batch_size": 4096, "dspark": {"engine": 0, "resident": [87, 50, 29]}},
-            "gpu": gpu,
+            "gpu": gpu, "overview": overview(0),
+        }));
+    } else if muse() {
+        send(json!({
+            "event": "ready", "protocol": 1, "engine": "Straydog", "model": "Muse-Glimmer-1.5-30B", "provider": "Unsloth", "quantization": "UD-Q4_K_XL",
+            "context": 131_072, "state_bytes": 2 * GIB, "speculative_drafts": 11, "vision": true,
+            "speculation": [{"kind": "dflash2", "drafts": 11}],
+            "placement": {"host_kv": true, "kv_q8": true, "host_ffn_layers": 10, "prefill_batch_size": 1024},
+            "gpu": gpu, "overview": overview(0),
         }));
     } else {
         send(json!({
             "event": "ready", "protocol": 1, "engine": "Straydog", "model": "Qwen3.8-Flash-Next", "provider": "ISTA-DASLab", "quantization": "IQ3_S",
             "context": 262_144, "state_bytes": 7 * GIB, "speculative_drafts": 3,
             "speculation": [{"kind": "mtp", "drafts": 3}],
-            "placement": {"resident": true, "partial": false, "host_kv": true, "prefill_batch_size": 4096},
-            "gpu": gpu,
+            "placement": {"resident": false, "partial": true, "host_kv": true, "prefill_batch_size": 4096},
+            "gpu": gpu, "overview": overview(0),
         }));
     }
     let cancel = Arc::new(AtomicBool::new(false));
@@ -161,6 +182,7 @@ fn simulate() {
                 generation = Some(std::thread::spawn(move || answer(&frame, &send, &cancel)));
             }
             Some("cancel") => cancel.store(true, Ordering::SeqCst),
+            Some("warm_state") => send(json!({"id": frame["id"], "event": "warm_state", "state": null, "overview": overview(ANSWERED.load(Ordering::SeqCst))})),
             Some("shutdown") => break,
             _ => {}
         }
@@ -189,6 +211,64 @@ fn gpu_info() -> Value {
                                        "free_bytes": 3 * GIB, "total_bytes": 32 * GIB, "allocated_bytes": 28 * GIB, "budget_bytes": 30 * GIB});
     json!({"name": "Simulated GPU + Simulated GPU", "device": 0, "free_bytes": 6 * GIB, "total_bytes": 64 * GIB,
            "allocated_bytes": 56 * GIB, "budget_bytes": 60 * GIB, "devices": [device(0), device(1)]})
+}
+
+/// The requests answered so far.
+static ANSWERED: AtomicU64 = AtomicU64::new(0);
+
+/// A repeatable number below `range` for these places.
+fn made_up(layer: usize, expert: usize, range: u64) -> u64 {
+    let seed = (layer as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (expert as u64 + 1).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    (seed ^ (seed >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9) % range
+}
+
+/// What the played model's memory holds and where its experts are after so many requests; before the first, how it is built too.
+fn overview(requests: u64) -> Value {
+    let (layers, experts) = if deepseek() { (40, 384) } else if muse() { (52, 0) } else { (48, 256) };
+    let part = |mib: u64| mib << 20;
+    let mut shown = if deepseek() {
+        let parts = json!({"weights": part(6200), "experts": part(16_900), "drafter": part(1700), "kv": part(1500), "work": part(2300)});
+        json!({"memory": {"devices": [{"used": part(28_600), "budget": 30 * GIB, "parts": parts}, {"used": part(28_600), "budget": 30 * GIB, "parts": parts}],
+                          "host": {"experts": part(98_000), "kv": part(1100)}}})
+    } else if muse() {
+        let parts = json!({"weights": part(11_700), "drafter": part(1790), "kv": part(120), "work": part(980)});
+        json!({"memory": {"devices": [{"used": part(14_590), "budget": 15 * GIB, "parts": parts}], "host": {"weights": part(2140), "kv": part(1870)}}})
+    } else {
+        let parts = json!({"weights": part(3900), "experts": part(20_100), "drafter": part(870), "kv": part(410), "work": part(2100)});
+        json!({"memory": {"devices": [{"used": part(27_380), "budget": 30 * GIB, "parts": parts}, {"used": part(27_380), "budget": 30 * GIB, "parts": parts}],
+                          "host": {"experts": part(73_000), "kv": part(7100)}}})
+    };
+    if experts > 0 {
+        // (a few experts of a layer take most of its uses)
+        let uses = |layer: usize| (0..experts).map(|expert| (requests + 1) * 40_000 / (made_up(layer, expert, experts as u64 * 4) + 12)).collect::<Vec<_>>();
+        let place = |uses: u64| match uses / (requests + 1) {
+            140.. => 'v',
+            34.. => 'h',
+            _ if deepseek() => 'd',
+            _ => 'h',
+        };
+        let all: Vec<Vec<u64>> = (0..layers).map(uses).collect();
+        let places: Vec<String> = all.iter().map(|uses| uses.iter().map(|&uses| place(uses)).collect()).collect();
+        let served: Vec<Option<u64>> = all.iter()
+            .map(|uses| (!deepseek()).then(|| uses.iter().filter(|&&uses| place(uses) == 'v').sum::<u64>() * 9 / 10)).collect();
+        shown["experts"] = json!({"layer": (0..layers).collect::<Vec<_>>(), "places": places, "uses": all, "served": served});
+    }
+    if requests == 0 {
+        let each = |bytes: u64| vec![bytes; layers];
+        shown["structure"] = json!({
+            "architecture": "simulated", "layers": layers, "width": 2048, "heads": 32, "kv_heads": 4, "ffn": 8192, "window": if muse() { json!(2048) } else { Value::Null },
+            "experts": (experts > 0).then_some(experts), "experts_used": (experts > 0).then_some(8), "vocabulary": 151_936, "context": 1_048_576,
+            "tensors": 1200, "bytes": 84_500_000_000u64, "types": [["Q3_K", 61_000_000_000u64], ["Q4_K", 19_000_000_000u64], ["Q8_0", 4_300_000_000u64], ["F32", 200_000_000]],
+            "layer": (0..layers).collect::<Vec<_>>(), "attention_bytes": each(part(31)), "ffn_bytes": each(if muse() { part(214) } else { part(3) }),
+            "expert_bytes": each(if experts > 0 { part(1540) } else { 0 }),
+        });
+        if muse() {
+            let full = |layer: usize| layer % 4 == 3;
+            shown["layers"] = json!({"kv_bytes": (0..layers).map(|layer| part(if full(layer) { 144 } else { 3 })).collect::<Vec<_>>(),
+                                     "kv_host": (0..layers).map(full).collect::<Vec<_>>(), "ffn_host": (0..layers).map(|layer| layer >= 42).collect::<Vec<_>>()});
+        }
+    }
+    shown
 }
 
 const REASONING: &str = "The user asked something; this simulated engine thinks out loud for a moment, \
@@ -236,6 +316,8 @@ fn answer(frame: &Value, send: &(impl Fn(Value) + ?Sized), cancel: &AtomicBool) 
     }
     let decode_seconds = decode_started.elapsed().as_secs_f64();
     let drafted = tokens * 3 / 4;
+    let requests = ANSWERED.fetch_add(1, Ordering::SeqCst) + 1;
+    let varied = |least: f64, most: f64| least + (most - least) * made_up(requests as usize, least as usize, 1000) as f64 / 1000.0;
     let mut timings = json!({"cached_tokens": cached, "resumed_from": if cached > 0 { "live" } else { "none" },
                              "prefill_tokens": fresh, "prefill_seconds": prefill_seconds,
                              "prefill_tokens_per_second": fresh as f64 / prefill_seconds, "ttft_seconds": ttft,
@@ -248,14 +330,28 @@ fn answer(frame: &Value, send: &(impl Fn(Value) + ?Sized), cancel: &AtomicBool) 
         timings["accepted_drafts"] = (dspark * 3 / 4 + (drafted - dspark) * 19 / 20).into();
         timings["engine_draft_tokens"] = dspark.into();
         timings["accepted_engine_drafts"] = (dspark * 3 / 4).into();
+        timings["decode_passes"] = (tokens / 3).max(1).into();
+        timings["experts_per_token"] = json!({"vram": varied(220.0, 240.0), "host": varied(18.0, 30.0), "drive": varied(1.0, 3.0), "cpu": 0.0});
+        timings["prefill_experts"] = json!({"vram": 9120, "host": 4180 * requests, "drive": 315 * requests});
+    } else if muse() {
+        timings["draft_tokens"] = (drafted * 2).into();
+        timings["accepted_drafts"] = drafted.into();
+        timings["engine_draft_tokens"] = (drafted * 2).into();
+        timings["accepted_engine_drafts"] = drafted.into();
+        timings["engine_drafter"] = "DFlash2".into();
+        timings["decode_passes"] = (tokens / 3).max(1).into();
     } else {
         timings["drafted_tokens"] = drafted.into();
         timings["accepted_tokens"] = (drafted * 7 / 10).into();
+        timings["partial_detail"] = json!({"wait_ms": varied(4.0, 5.0), "cpu_ms": varied(3.0, 4.0), "gpu_routes": varied(290.0, 330.0),
+                                           "assisted_routes": varied(18.0, 24.0), "cpu_routes": varied(40.0, 60.0), "swaps": varied(2.0, 6.0),
+                                           "passes": [tokens / 4, tokens / 4]});
     }
     send(json!({
         "id": id, "event": "done", "finish_reason": finish,
         "usage": {"prompt_tokens": prompt, "completion_tokens": tokens, "total_tokens": prompt + tokens, "cached_tokens": cached},
         "gpu": gpu_info(),
+        "overview": overview(requests),
         "timings": timings,
     }));
 }

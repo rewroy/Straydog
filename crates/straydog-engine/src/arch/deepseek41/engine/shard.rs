@@ -58,6 +58,7 @@ impl Shard {
         let ring = hp.window + b;
         let floats = |gpu: &mut Backend, count: usize| gpu.buffer((count.max(1) * 4) as u64);
         let halves = |gpu: &mut Backend, count: usize| gpu.buffer((count.max(1) * 2) as u64);
+        gpu.charge(ledger::WORK);
         let rings = range.clone().map(|layer| Ok((layer, floats(&mut gpu, ring * hp.head_dim)?))).collect::<Result<BTreeMap<_, _>>>()?;
         let mut sources = BTreeMap::new();
         for (layer, plan) in hp.layers.iter().enumerate().filter(|(layer, _)| range.contains(layer)) {
@@ -75,6 +76,7 @@ impl Shard {
                 });
             }
         }
+        gpu.charge(ledger::STATE);
         // A batch's new compressed rows and index keys in F32 before they are rounded into the state
         let staging = if sources.is_empty() { None } else { Some(floats(&mut gpu, (b + 2) * (hp.head_dim + hp.index_dim))?) };
         let identity: Vec<f32> = (0..r).flat_map(|_| (0..hc).map(|j| f32::from(u8::from(j == 0)))).collect();
@@ -167,9 +169,11 @@ impl Shard {
         gpu.write_buffer(&compressed_buffer, 0, &compressed)?;
         let building = std::time::Instant::now();
         let buffers = (building - started).as_secs_f64() - initialized - gemm_warm.iter().sum::<f64>();
+        gpu.charge(ledger::WORK);
         let mut experts = DeviceExperts::new(&mut gpu, layout, Reader::shared(), settings.expert_slots * parts,
                                              settings.host_expert_bytes)?;
         let store = building.elapsed().as_secs_f64();
+        gpu.charge(ledger::EXPERTS);
         let shape = RowShape {
             hc, w, k, ff, top_k: hp.index_top_k, chosen: work.chosen.keys().copied().collect(), blocks, split: parts > 1, capacity: r,
         };

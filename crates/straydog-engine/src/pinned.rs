@@ -234,6 +234,11 @@ impl Pinned {
         self.tensors.iter().map(|(name, (_, info))| (name.as_str(), info.bytes))
     }
 
+    /// How the model is built, for the dashboard ([`crate::overview::structure`]).
+    pub fn structure(&self) -> serde_json::Value {
+        crate::overview::structure(&self.header, self.tensors.iter().map(|(name, (_, info))| (name.as_str(), info.quant_type, info.bytes)))
+    }
+
     /// Every tensor's bytes in the mappings, as (address, length): for giving their pages back once nothing reads them
     /// ([`crate::host::leave_working_set`]).
     pub fn tensor_ranges(&self) -> Vec<(usize, usize)> {

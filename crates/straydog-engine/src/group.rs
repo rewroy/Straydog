@@ -1751,6 +1751,20 @@ impl Group {
         Ok(counted)
     }
 
+    /// Where each partially resident layer's experts are now ([`Backend::expert_places`]), on whichever device has the layer.
+    pub fn expert_places(&self) -> Result<Vec<(usize, Vec<u8>)>> {
+        let mut placed = Vec::new();
+        for backend in &self.backends {
+            placed.extend(backend.expert_places()?);
+        }
+        Ok(placed)
+    }
+
+    /// Every device's memory by part ([`Backend::held`]).
+    pub fn held(&self) -> Result<Vec<crate::gpu::Held>> {
+        self.backends.iter().map(Backend::held).collect()
+    }
+
     /// Set a layer's experts' scores from the routes a token each takes ([`Backend::seed_scores`]), on the device that has the layer.
     pub fn seed_scores(&mut self, layer: usize, rates: &[f64]) -> Result<()> {
         self.backends.iter_mut().try_for_each(|backend| backend.seed_scores(layer, rates).map(drop))

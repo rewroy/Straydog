@@ -25,6 +25,7 @@ pub mod moe;
 pub mod muse_vision;
 pub mod nemo_vision;
 pub mod ops;
+pub mod overview;
 pub mod pinned;
 pub mod pins;
 pub mod prefix;

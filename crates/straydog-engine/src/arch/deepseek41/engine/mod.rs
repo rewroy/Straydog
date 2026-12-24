@@ -48,7 +48,7 @@ use super::{Gating, Hparams, Rope};
 use crate::arch::{Tensor, Tensors};
 use crate::experts::{select, taken_up_to, Counts, DeviceExperts, Layout, Role};
 use crate::formats;
-use crate::gpu::{Backend, Result};
+use crate::gpu::{ledger, Backend, Result};
 use crate::ops::{self, Buffer, Linear};
 use crate::transfer::Stream;
 
@@ -883,7 +883,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
             let khz = gpu.debug_clock_khz()? as f64;
             engine.stamps = Some(Stamps { buffer, khz, last_end: None, experts: [0; 3] });
         }
+        engine.charge(ledger::WORK);
         let (reading, uploading) = engine.upload_dense()?;
+        engine.charge(ledger::WEIGHTS);
         engine.startup.extend([("dense read".to_string(), reading), ("dense upload after".to_string(), uploading)]);
         let staging = std::time::Instant::now();
         for shard in &mut engine.shards {
@@ -1198,6 +1200,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.shards.iter().map(|shard| &shard.gpu)
     }
 
+    /// Count what each device allocated since the last charge as `part`'s ([`Backend::charge`]).
+    pub fn charge(&mut self, part: &'static str) {
+        self.shards.iter_mut().for_each(|shard| shard.gpu.charge(part));
+    }
+
     /// How many experts the devices hold in VRAM and can keep in the host tier (each device its
     /// rows of the same experts).
     pub fn expert_capacity(&self) -> (usize, usize) {
@@ -1219,7 +1226,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
         if bytes == 0 || bytes == u64::MAX {
             return Ok((0, 0));
         }
+        self.charge(ledger::WORK);
         let regions = self.shards.iter_mut().map(|shard| shard.gpu.buffer(bytes)).collect::<Result<Vec<_>>>()?;
+        self.charge(ledger::EXPERTS);
         let mut made = None;
         for (shard, region) in self.shards.iter_mut().zip(regions) {
             let (_, slots) = shard.experts.lend_region(region)?;

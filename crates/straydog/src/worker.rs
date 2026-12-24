@@ -231,6 +231,11 @@ pub(crate) trait Served: Send {
         Ok(Value::Null)
     }
 
+    /// What the dashboard shows of the model beside its speed, as it is now ([`straydog_engine::overview`]), or null.
+    fn overview(&mut self) -> Value {
+        Value::Null
+    }
+
     /// Warm up with an earlier run's state, in the background, never ahead of a request.
     fn warm(&mut self, _state: &Value) -> Result<(), String> {
         Ok(())
@@ -311,6 +316,10 @@ impl Served for Engine {
             Err(error) => eprintln!("WARN Straydog K/V: not grown ahead: {error}"),
         }
         self.lock_more();
+    }
+
+    fn overview(&mut self) -> Value {
+        self.model.overview(false)
     }
 
     /// A partially resident model's route counts: the earlier runs' aged by what this one adds, and its own; and the draft widths by placement: the
@@ -1601,6 +1610,8 @@ pub fn main(args: WorkerArgs) -> Result<(), String> {
                       "note": model.placement_note},
         "load_seconds": seconds,
         "gpu": model.info()?,
+        // (for the dashboard alone, as beside a request's "gpu" and the warm-up state: the server takes it off the frame)
+        "overview": model.overview(true),
         "verified": read_through.iter().map(|(name, stamp)| json!({"name": name, "stamp": stamp})).collect::<Vec<_>>(),
     });
     let gpus: Vec<(usize, String)> = args.devices.iter()
@@ -1905,8 +1916,9 @@ pub(crate) fn serve<S: Served + 'static>(engine: Arc<Mutex<S>>, text: Arc<Text>,
                     output.send(&json!({"id": id, "event": "error", "message": "Straydog is busy", "fatal": false}));
                     continue;
                 }
-                match engine.lock().unwrap().warm_state() {
-                    Ok(state) => output.send(&json!({"id": id, "event": "warm_state", "state": state})),
+                let mut engine = engine.lock().unwrap();
+                match engine.warm_state() {
+                    Ok(state) => output.send(&json!({"id": id, "event": "warm_state", "state": state, "overview": engine.overview()})),
                     Err(message) => output.send(&json!({"id": id, "event": "error", "message": message, "fatal": false})),
                 }
             }
@@ -2558,6 +2570,7 @@ fn run(engine: &mut Engine, text: &Text, output: &Output, id: &str, body: &pyjso
         "usage": {"prompt_tokens": ids.len(), "completion_tokens": generated, "total_tokens": ids.len() + generated,
                   "cached_tokens": cached},
         "gpu": gpu_info_or_null(engine.model.info(), concat!(file!(), ":", line!(), " model.info")),
+        "overview": engine.model.overview(false),
         "timings": timings,
     }))
 }

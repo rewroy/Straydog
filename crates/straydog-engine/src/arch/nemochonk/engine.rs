@@ -30,7 +30,7 @@ use crate::arch::served::{Draw, Proposal};
 use crate::arch::{Tensor, Tensors};
 use crate::experts::{Columns, Contents, Counts, DeviceExperts, Layout, Reader, Role};
 use crate::formats;
-use crate::gpu::{Backend, Result};
+use crate::gpu::{ledger, Backend, Result};
 use crate::ops::{self, Buffer, Linear};
 use straydog_gpu::ffi::sd_nemo_moe_split;
 
@@ -981,6 +981,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
             let mut gpu = Backend::new(ordinal, budget)?;
             gpu.wide_q8_wmma_decode_half(settings.half_gemm)?;
             gpu.configure_gemm(2, settings.half_gemm)?;
+            gpu.charge(ledger::WORK);
 
             let h_share = hp.ssm_groups / parts;
             let q_share = hp.heads / parts;
@@ -1073,9 +1074,11 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         let sn = upload_f32_slice(&mut gpu, &tensors.tensor(&pfx("ssm_norm.weight"))?, &pfx("ssm_norm.weight"),
                             h_first * hp.ssm_value_dim, h_share * hp.ssm_value_dim)?;
 
+                        gpu.charge(ledger::WEIGHTS);
                         let st_buf = gpu.buffer((h_share * hp.ssm_state_size * hp.ssm_value_dim * 4) as u64)?;
                         let cv_buf = gpu.buffer((3 * channels_share * 4) as u64)?;
                         gdp_map.insert(l, GdpState { state: st_buf, conv_history: cv_buf });
+                        gpu.charge(ledger::STATE);
                         (q, k, v, out, Some(gate), Some(conv), Some(alpha), Some(beta), ab, Some(s_a), Some(dt), Some(sn),
                          None, None, None, None, None, None, None)
                     }
@@ -1096,6 +1099,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         let ik = upload_dense_whole(&mut gpu, &tensors.tensor(&pfx("indexer.attn_k.weight"))?, &pfx("indexer.attn_k.weight"))?;
                         let ip = upload_dense_whole(&mut gpu, &tensors.tensor(&pfx("indexer.proj.weight"))?, &pfx("indexer.proj.weight"))?;
 
+                        gpu.charge(ledger::WEIGHTS);
                         let kv_bytes = (settings.context * hp.head_dim * 2) as u64;
                         let ik_bytes = (settings.context * hp.index_dim * 2) as u64;
                         let k_cache = KvStorage::alloc(&mut gpu, ordinal, kv_bytes, settings.host_kv)?;
@@ -1104,6 +1108,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                         // allocations and scans at full VRAM bandwidth even in host-KV mode.
                         let idx_k_cache = KvStorage::alloc(&mut gpu, ordinal, ik_bytes, false)?;
                         mqa_map.insert(l, MqaState { k_cache, v_cache, idx_k_cache });
+                        gpu.charge(ledger::STATE);
                         (q, k, v, out, None, None, None, None, None, None, None, None,
                          Some(qn), Some(qnb), Some(kn), Some(knb), Some(iqb), Some(ik), Some(ip))
                     }
@@ -1196,6 +1201,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 (None, None, None)
             };
 
+            gpu.charge(ledger::WEIGHTS);
             let b = settings.batch;
             let w = hp.width;
             let idx_score_rows = idx_score_rows_for(settings.context, b);
@@ -1255,6 +1261,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
             // Allocate expert store AFTER all dense weights, states, head, and work buffers so
             // streaming slots use the exact remaining VRAM headroom without risking mid-load OOM.
+            gpu.charge(ledger::WORK);
             let mut experts_store = if let Some(layout) = exp_layout {
                 let store = if settings.resident_experts {
                     DeviceExperts::resident(&mut gpu, layout, reader.clone(), hp.experts)?
@@ -1311,6 +1318,7 @@ impl<'a, T: Tensors> Engine<'a, T> {
                 }
             }
 
+            gpu.charge(ledger::EXPERTS);
             shards.push(Shard {
                 gpu,
                 h_share,
@@ -1485,7 +1493,13 @@ impl<'a, T: Tensors> Engine<'a, T> {
         Ok(())
     }
 
+    /// Count what each device allocated since the last charge as `part`'s ([`Backend::charge`]).
+    fn charge(&mut self, part: &'static str) {
+        self.shards.iter_mut().for_each(|shard| shard.gpu.charge(part));
+    }
+
     fn install_mtp(&mut self, drafter: MtpDrafter, host_experts: bool) -> (usize, bool) {
+        self.charge(ledger::DRAFTER);
         let max_drafts = drafter.max_drafts;
         let verify_cap = (max_drafts + 1).max(4).min(DECODE_ROWS);
         self.draft_accepted = vec![0; verify_cap];
@@ -1501,7 +1515,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
         host_experts: bool,
         draft_max_override: Option<usize>,
     ) -> Result<(usize, bool)> {
+        self.charge(ledger::WORK);
         self.ensure_mtp_backups()?;
+        self.charge(ledger::STATE);
         let drafter = MtpDrafter::load_pinned(
             pinned,
             &self.hp,
@@ -1523,7 +1539,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
         host_experts: bool,
         draft_max_override: Option<usize>,
     ) -> Result<(usize, bool)> {
+        self.charge(ledger::WORK);
         self.ensure_mtp_backups()?;
+        self.charge(ledger::STATE);
         let drafter = MtpDrafter::load(
             path,
             &self.hp,
@@ -3760,6 +3778,16 @@ impl<'a, T: Tensors> Engine<'a, T> {
             .and_then(|s| s.experts.as_ref())
             .map(DeviceExperts::contents)
             .unwrap_or_default()
+    }
+
+    /// How many passes used each expert since the start, as the store counts them.
+    pub fn expert_uses(&self) -> Vec<(usize, usize, u32)> {
+        self.shards.first().and_then(|shard| shard.experts.as_ref()).map(DeviceExperts::uses).unwrap_or_default()
+    }
+
+    /// The page-locked host bytes of the devices' expert stores.
+    pub fn expert_host_bytes(&self) -> u64 {
+        self.shards.iter().filter_map(|shard| shard.experts.as_ref()).map(|experts| experts.host_memory().2).sum()
     }
 
     pub fn warm(&mut self, vram: &[(usize, usize)], host: &[(usize, usize)]) -> Result<(usize, usize, usize)> {

@@ -226,6 +226,7 @@ pub fn router(dashboard: Arc<Dashboard>) -> Router {
         .route("/dashboard/app.css", get(|| async { asset(STYLE, "text/css; charset=utf-8") }))
         .route("/dashboard/icon.svg", get(|| async { asset(ICON, "image/svg+xml") }))
         .route("/dashboard/status", get(status))
+        .route("/dashboard/model", get(model))
         .route("/dashboard/logs", get(logs))
         .with_state(dashboard)
 }
@@ -271,6 +272,15 @@ async fn status(State(dashboard): State<Arc<Dashboard>>, headers: HeaderMap, Que
         .collect();
     data(json!({"now": unix_now(), "server": dashboard.server, "engine": dashboard.runtime.snapshot(), "host": host,
                 "samples": samples}))
+}
+
+/// How the model is built and where its experts are: some hundred kilobytes for a large one, which the page asks for only where it shows
+/// them, when the status says their version changed.
+async fn model(State(dashboard): State<Arc<Dashboard>>, headers: HeaderMap) -> Response {
+    if !straydog_api::authorized(dashboard.api_key.as_deref(), &headers) {
+        return straydog_api::unauthorized();
+    }
+    data(dashboard.runtime.overview())
 }
 
 #[derive(Deserialize)]

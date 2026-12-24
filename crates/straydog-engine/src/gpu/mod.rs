@@ -20,6 +20,7 @@ mod dflash2;
 mod exec;
 mod host_rows;
 mod hybrid;
+pub mod ledger;
 mod prefill;
 mod state;
 #[cfg(test)]
@@ -51,6 +52,8 @@ pub use host_rows::{
 };
 #[allow(unused_imports)]
 use host_rows::*;
+
+pub use ledger::{Held, Parts};
 
 /// What a drafter's head says of its row: its most likely token and that token's probability, or, asked for its `top`, those
 /// logits and tokens, most likely first (the probability then 1: the host draws the draft from them).
@@ -376,6 +379,8 @@ pub struct Backend {
     deferred: Option<Vec<Pending>>,
     /// The sizes of the Qwen model this device runs ([`Backend::set_shape`]).
     shape: Shape,
+    /// What the load attributed the device's memory to ([`Backend::charge`]).
+    ledger: ledger::Ledger,
 }
 
 /// Move prompt rows a span left on `from` (layer `from_layer`'s workspace) to `to`'s
@@ -440,7 +445,7 @@ impl Backend {
         if budget >= 2 << 30 {
             output_capacity *= 2;
         }
-        let backend = Backend {
+        let mut backend = Backend {
             handle,
             ordinal,
             cache: HashMap::new(),
@@ -481,9 +486,12 @@ impl Backend {
             pending_host: Vec::new(),
             deferred: None,
             shape: shape::QWEN38,
+            ledger: ledger::Ledger::default(),
         };
         // SAFETY: a live handle, before any state or layer.
         check(unsafe { ffi::sd_kv_format(backend.handle, KvFormat::selected().row_bytes() as u32) })?;
+        // (the workspaces a device is made with are no model's weights)
+        backend.charge(ledger::WORK);
         Ok(backend)
     }
 
@@ -531,6 +539,7 @@ impl Backend {
             pending_host: Vec::new(),
             deferred: None,
             shape: shape::QWEN38,
+            ledger: ledger::Ledger::default(),
         }
     }
 

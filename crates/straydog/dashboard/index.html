@@ -10,118 +10,112 @@
   <script type="module" src="/dashboard/app.js"></script>
 </head>
 <body>
-  <div class="backdrop" aria-hidden="true"><i></i><i></i><i></i></div>
+  <header class="topbar">
+    <div class="brand" role="img" aria-label="Straydog">
+      <svg class="brand-dog" viewBox="229 0 742 723"><path d="M586.9 359C560.9 359.9 570.2 387.4 573.7 402.4C575.6 410.7 576.7 422.1 582.3 428.9C586.2 433.7 591 435.5 597.1 435.4C622.3 434.9 614.5 404.5 610.8 389.6C608.8 381.6 606.9 370.9 601.1 364.6C597.5 360.8 592.1 358.8 586.9 359ZM755.9 211C768.3 223.8 773.7 228.9 785.6 211.6C789 212.8 792.9 214.6 796.6 213.2C802.1 211.2 812.3 194.7 812.9 188.9C813.3 185.9 811.8 184.4 810.8 181.9C799 175.6 796.2 183 790.6 192.5C787.3 191.2 784.2 190.4 780.4 190.3C775.6 193.2 773.6 196.6 770.6 201.3C762.3 193.4 761.1 190.5 749.6 193.6C751.8 186.1 755.1 180.9 751.9 173.3C748 171.2 744.5 169.1 740.1 172.1C729.6 179.5 716.6 226.4 742.4 218.9C747.3 217.5 751.7 213.7 755.9 211ZM639.1 241.4C626.6 242.1 613.8 241.1 601.1 242.2C547.6 246.7 513.8 272.2 486.4 317.4C474.2 337.5 462.1 355.6 440.6 366.9C411.9 382 378.5 379.7 347.6 374.5C322.7 370.3 298.4 363.9 274.1 374.4C235.3 391.3 231.7 459.4 229.4 496.1C227.4 527.3 229 565.6 248.5 591.6C253.6 598.4 260.5 603.8 266.8 609.1C257.3 623.4 229.2 659.6 255.1 672.7C284.7 687.6 289.9 635 310.9 629C315.9 627.6 335.7 632.2 342.4 632.6C362.6 633.9 383 633.6 403.4 633.6C412.1 633.6 421.1 632.7 429.5 633.7C427.1 640.5 423.3 647.5 422.1 655.1C420.9 662.2 421.9 670.1 425.8 676.1C442.1 701.5 487.6 680.4 510.6 677.8C519.8 709.3 535.1 702.3 560.8 697.6C564.8 709 568.2 722.1 582.9 723.2C614.7 725.4 608.4 663 584.6 656.1C574.3 653.1 563.7 659 554 661C563.9 617.5 508.3 642.1 487.4 645C490.3 641.7 495.5 637.6 497.9 633.1C504.1 621.3 493.5 610.8 481.6 611.4C474.5 611.7 467.5 614.9 460.9 616.7C460.8 607.7 459.1 599.5 449.9 595C439.1 589.7 423 593 411.4 593.4C376.3 594.5 306.9 597.9 283 568.1C274.4 557.3 272 542.4 270.6 529.1C268.4 509 267.9 486 273.2 466.5C279.5 467.6 286.3 469.9 293.1 469.4C323.8 467.2 341.8 436.6 355.9 413.4C368.5 414.3 381.1 416 393.9 415.6C437.9 414.2 480.4 395.8 505.8 358.6C519.1 339.2 528.8 318.1 546.9 302.3C560.8 290 578.2 282.2 596.6 279.6C607.7 278 619 277.8 630.1 278.1C638.8 278.4 648.5 279.9 657.1 278C662.6 276.8 667 273.2 670.1 268.6C676.2 259.6 678.5 247.2 682.4 237.1C688 222.6 694.1 208.2 700.7 194.1C712.9 168.2 797.7 21 826.9 40.9C835.8 47.1 839.4 59.2 842.1 69.1C848.1 91.6 846.9 117 842.2 139.6C839.3 153.5 835.4 167.3 830.4 180.6C826.2 191.9 819.6 204.2 817.8 216.1C817.2 220 817.8 224.2 819.6 227.6C825.6 239.2 853.5 247.6 864.8 256.4C859.9 262.6 853.3 268.5 848.6 275.1C833.4 296.2 850.2 309.5 868.1 319.3C873.7 322.3 882.1 325.4 886.1 330.4C888.9 334 896.5 357.6 900.4 364.9C905.9 375 914 383.6 919.9 393.1C912.7 396.7 905.1 396.2 897.6 398.9C893.1 400.6 889.7 403.6 887.5 407.9C880.6 421.5 893.7 434.1 901.1 443.9C887.9 455.1 886 462.9 889.9 479.4C882.7 482.8 874.7 485.8 871.2 493.9C861.4 516.3 886.7 648.3 903.3 667.4C915.7 681.7 940 674 940.9 654.6C941.3 645 935.5 634.1 932.3 625.1C921.3 594 910.4 551 912.3 518.1C935.3 509.2 938.2 499 932.2 476.4C955.6 462.6 954.9 451.3 940.3 430.9C953.1 425 969.4 418.8 970.9 402.4C972.7 382.9 947.4 366.8 937.7 351.6C928.8 337.6 926.6 315 915.9 304.1C908.8 297 898.1 293.3 890.2 287.6C896 280.6 904.1 274.5 908.3 265.9C922.9 236.1 882.1 219 863.6 206.4C867 195.4 871.5 184.5 874.8 173.4C888.9 126.2 894.6 70 866.7 26.4C858.7 13.8 848.2 6.6 834.4 1.7C816.8-4.4 796.3 4.9 782.1 15.5C742.9 45.1 692.6 124.3 669.7 168.9C662.3 183.2 655.5 197.8 649.6 212.9C646 222.3 643.4 232.5 639.1 241.4Z"/></svg>
+      <svg class="brand-name" viewBox="0 700 1200 296"><path d="M307.1 771.2C298.8 772.2 291.1 777.5 287.9 785.4C284.5 793.6 284.6 909.4 287.9 917.9C293.9 933.2 314.2 937.4 327.1 928.3C338.9 920 338.1 907.7 338.1 894.9C338.1 881.6 335.1 843.4 341.3 833.4C353.9 812.9 383.1 835.1 392.2 806.6C394.1 800.5 394.1 793.7 392.1 787.6C389.7 780.8 384.4 775.8 377.6 773.3C373.8 771.9 369.7 771.4 365.6 771.6C357.1 772 348.8 775.4 342.1 780.8C340.5 782.1 336.3 788.2 334.4 788.3C333.7 788.4 333.5 788.2 333.2 787.6C326.5 775.8 322.7 769.4 307.1 771.2ZM508.9 786.5C491.9 773.6 474 767.9 452.6 770.9C373.3 782.3 360.5 908 438.4 932C464.8 940.1 485.5 931.7 505.1 914.1C510.1 924.5 516.2 933.7 529.4 933.6C539.3 933.5 548.1 928.1 552 918.9C553.2 916.2 553.9 913.3 554.1 910.4C555.2 896.5 555.4 787.2 552.5 780.9C546.6 768 527.3 766.3 517.1 775C513.5 778.1 511.2 782.8 508.9 786.5ZM467.4 815C514.5 810.8 519.8 882.2 474.4 887.9C428.5 893.6 421.2 819.1 467.4 815ZM1153.9 784.8C1133.9 770.5 1113.5 765.6 1089.6 774.3C1023.2 798.6 1024.8 910.6 1097.9 924.3C1109 926.4 1121.1 926.1 1131.9 922.4C1139 919.9 1145.7 915 1151.6 911.5C1152.6 921 1148.4 930.4 1141.5 937.3C1104.7 974.1 1075.5 907.4 1047.9 934.6C1042.2 940.2 1040.1 948.6 1040.9 956.4C1043.2 980.4 1081.4 993.1 1101.6 995.9C1111.5 997.2 1121.6 995.1 1131.1 993.2C1168.9 985.6 1193.2 960.8 1199.8 922.9C1201.1 915.4 1199.9 906.5 1199.9 898.9C1199.9 879.7 1199.9 860.5 1199.9 841.4C1199.9 826.3 1203.2 792.2 1196.5 780.1C1190.3 768.9 1174 766 1163.6 773.2C1159.3 776.2 1156.5 780.7 1153.9 784.8ZM1117.6 813C1162.6 811.8 1164.9 879.9 1121.4 882.6C1077 885.4 1074.8 814.2 1117.6 813ZM693.1 768.7C685.2 769.4 678.1 773.1 673.1 779.4C667.5 786.5 664.9 796.6 661.5 804.9C654.8 821.5 649.2 839.4 641 855.4C640.8 855.7 640.6 856.5 640.1 856.6C639.2 856.8 638.9 856.3 638.4 855.6C635 850.5 633.6 842.9 631.4 837.1C627 825.6 622.7 814.1 618.2 802.6C612.9 789.4 609.2 773.4 593.1 770.1C586 768.6 577.2 769.8 571.1 774.1C564 779.1 559.6 786.5 559.8 795.4C559.9 807.7 571.5 828.8 576.4 840.9C585.2 862.7 594.2 884.5 603 906.4C604.8 911 609.4 917.9 609.6 922.9C609.7 927.2 605.3 934 602.9 937.4C588.8 957.6 558.8 931.9 552 963.1C547.2 984.9 572.8 995.9 590.4 995.9C608.2 995.9 626 986.9 637.7 973.6C649.3 960.5 655.3 942.9 662.4 927.1C672.1 905.8 681.5 884.5 690.9 863.1C700 842.8 712.4 820.6 719.2 799.6C720.3 796.1 720.7 792.3 720.4 788.6C719.1 775.1 705.7 767.6 693.1 768.7ZM958.9 768.5C852.1 775.2 856.8 937.5 960.9 935.6C1041.6 934.2 1068.7 815.6 999.9 778.1C987.5 771.4 973 767.6 958.9 768.5ZM956.4 815C1002 810.5 1007.8 882 964.1 887.8C918.9 893.9 911.6 819.4 956.4 815ZM187.6 772.3C180.9 773.1 174 772.9 168.1 777.3C154.4 787.6 156 811.8 171.4 819.7C176.3 822.2 182.7 822.1 187.8 822.9C191.8 857.2 176 907 213.1 927.8C224.5 934.2 237.8 936.5 250.6 935.1C264.9 933.6 277.7 925.3 279.8 910.1C284.7 875.2 252.7 887.6 244.8 877.6C239.9 871.4 241.3 831.7 242.5 822.7C250.2 821.8 259.5 823.5 266.9 819.9C284 811.8 284.6 784.6 267.9 775.7C260.1 771.6 250.9 773.3 242.7 772.3C240.8 761.3 244.3 748.1 240.1 737.4C232 716.9 200 717.8 190.9 736.9C185.9 747.6 189.4 761.1 187.6 772.3ZM821.3 780.4C796.4 768.8 776.5 766 750.9 779.6C690.7 811.2 699.1 918.5 767.9 933.5C783.3 936.9 800.2 934.6 813.9 926.3C818.7 923.4 823.1 919.1 827.3 915.9C832.2 925.3 838.1 933.2 849.9 933.4C860.8 933.5 870.6 927.3 874.4 916.9C878.2 906.3 875.6 892.5 875.6 881.4C875.6 861.5 876.2 841.7 875.6 821.9C875 800.6 875 778.6 875.6 757.4C875.9 747.7 876.7 737.6 875.9 727.9C875.7 725.3 875.1 722.8 874.2 720.4C865.3 696.9 827.9 700.9 822.5 724.6C821.3 729.9 822 735.3 822.1 740.6C822.4 753.6 822.8 767.8 821.3 780.4ZM791.6 815C838.6 814.2 838.2 888.1 792.9 888.1C745.7 888.1 746.3 815.8 791.6 815ZM81.9 700.7C46.9 703.2 12.3 723 6.7 760.1C4.8 772.4 5.5 786.1 10.7 797.6C17.7 813.4 30.7 824.5 45.9 832.3C59.8 839.5 92.5 846.1 101.9 855.4C104.8 858.3 106.6 862.2 106.1 866.4C105.5 872 101.1 876.4 96.1 878.7C63 893.9 42.5 847.8 15.6 860.5C10.6 862.9 6.9 866.5 4.3 871.4C-10.6 899.1 23 921.8 46.1 929.6C59 933.9 72.8 935.9 86.4 935C136.5 931.9 186.4 890.9 165.1 836.6C146.2 788.5 65.5 792.8 63.1 769.1C62.5 763.2 65.8 758.5 70.6 755.3C82.9 747.2 102.7 751 115.1 756.8C120.7 759.4 125.7 763.2 131.6 765.1C143.1 768.8 155.9 763.7 161.3 752.9C181 713.6 107.2 698.9 81.9 700.7Z"/></svg>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button type="button" role="tab" data-tab="overview" data-i18n="overview"></button>
+      <button type="button" role="tab" data-tab="model" data-i18n="model"></button>
+      <button type="button" role="tab" data-tab="requests" data-i18n="requests"></button>
+      <button type="button" role="tab" data-tab="environment" data-i18n="environment"></button>
+      <button type="button" role="tab" data-tab="logs" data-i18n="logsTab"></button>
+    </nav>
+    <div class="topbar-end">
+      <span class="model-line"><span id="model-name">—</span> <small id="model-quant"></small></span>
+      <span class="status" id="status" data-state="connecting"><i></i><span id="status-text"></span></span>
+      <button class="button" id="chat-open" type="button" aria-controls="chat" data-i18n="chat"></button>
+      <button class="ghost" id="lang-button" type="button" data-i18n-title="language"></button>
+      <button class="ghost icon-button" id="key-button" type="button" data-i18n-title="apiKey">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 14a4 4 0 1 1 3.87-5H21v3h-2v3h-3v-3h-5.13A4 4 0 0 1 7 14Zm0-2a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z"/></svg>
+      </button>
+    </div>
+    <div class="status-progress"><span id="status-bar"></span></div>
+  </header>
 
-  <div class="app">
-    <header class="topbar glass">
-      <div class="brand">
-        <img src="/dashboard/icon.svg" alt="" width="34" height="34">
-        <div>
-          <strong>Straydog</strong>
-          <small id="model-line">—</small>
+  <main>
+    <div class="panel" id="tab-overview" role="tabpanel">
+      <div class="split">
+        <section class="wide speed">
+          <div class="headline">
+            <div><h2 data-i18n="decodeSpeed"></h2><p class="hero"><b id="decode-now">—</b><small>tok/s</small></p></div>
+            <div class="figures" id="decode-figures"></div>
+          </div>
+          <div class="speed-chart" id="speed-chart">
+            <div class="plot"><canvas id="decode-canvas"></canvas></div>
+            <div class="plot low"><canvas id="prefill-canvas"></canvas></div>
+            <div class="time-axis"><span data-i18n="twoMinutesAgo"></span><span data-i18n="oneMinuteAgo"></span><span data-i18n="now"></span></div>
+            <div class="tooltip" id="speed-tooltip" hidden></div>
+          </div>
+        </section>
+        <section class="narrow" id="current"></section>
+      </div>
+      <div class="split">
+        <section class="wide" id="memory"></section>
+        <section class="narrow broad"><div class="section-head"><h2 data-i18n="hardware"></h2><small data-i18n="lastTwoMinutes"></small></div><div class="sensors" id="sensors"></div></section>
+      </div>
+      <section class="full">
+        <div class="section-head"><h2 data-i18n="recentRequests"></h2><a href="#requests" id="all-requests"></a></div>
+        <div class="scroll"><table id="recent-table"></table></div>
+      </section>
+    </div>
+
+    <div class="panel sheet" id="tab-model" role="tabpanel" hidden>
+      <aside id="model-facts"></aside>
+      <div class="sheet-main">
+        <div class="tiles" id="model-tiles"></div>
+        <section id="layers"></section>
+        <div class="columns" id="model-columns"></div>
+        <section id="performance"></section>
+      </div>
+    </div>
+
+    <div class="panel analysis" id="tab-requests" role="tabpanel" hidden>
+      <div class="tiles ruled" id="request-tiles"></div>
+      <div class="columns cards">
+        <section id="scatter"></section>
+        <section id="request-detail"></section>
+      </div>
+      <section>
+        <div class="section-head"><h2 data-i18n="requests"></h2><div class="filters" id="request-filters"></div></div>
+        <div class="scroll"><table id="request-table"></table></div>
+      </section>
+    </div>
+
+    <div class="panel environment" id="tab-environment" role="tabpanel" hidden>
+      <section><div class="section-head"><h2 data-i18n="host"></h2><small id="host-chip"></small></div><dl class="facts" id="host-facts"></dl></section>
+      <section><div class="section-head"><h2 data-i18n="gpus"></h2><small id="gpu-summary"></small></div><div id="gpu-facts"></div></section>
+      <section><div class="section-head"><h2 data-i18n="settings"></h2><small id="version-chip"></small></div><dl class="facts" id="settings-facts"></dl></section>
+    </div>
+
+    <div class="panel logs" id="tab-logs" role="tabpanel" hidden>
+      <section>
+        <div class="section-head">
+          <h2 data-i18n="logs"></h2>
+          <div class="log-controls">
+            <input id="log-filter" type="search" data-i18n-placeholder="filter">
+            <label class="toggle"><input id="log-warnings" type="checkbox"><span data-i18n="warningsOnly"></span></label>
+            <label class="toggle"><input id="log-follow" type="checkbox" checked><span data-i18n="follow"></span></label>
+          </div>
         </div>
-      </div>
-      <div class="status" id="status" data-state="connecting">
-        <span class="dot"></span>
-        <span id="status-text"></span>
-        <span class="status-progress"><span id="status-bar"></span></span>
-      </div>
-      <nav class="tabs" role="tablist">
-        <button type="button" role="tab" data-tab="overview" data-i18n="overview"></button>
-        <button type="button" role="tab" data-tab="environment" data-i18n="environment"></button>
-        <button type="button" role="tab" data-tab="logs" data-i18n="logsTab"></button>
-      </nav>
-      <div class="topbar-meta">
-        <span><small data-i18n="uptime"></small> <b id="uptime">—</b></span>
-        <button class="ghost lang-button" id="lang-button" type="button" data-i18n-title="language"></button>
-        <button class="ghost icon-button" id="key-button" type="button" data-i18n-title="apiKey">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 14a4 4 0 1 1 3.87-5H21v3h-2v3h-3v-3h-5.13A4 4 0 0 1 7 14Zm0-2a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z"/></svg>
-        </button>
-      </div>
-    </header>
-
-    <main>
-      <section class="panel overview" id="tab-overview" role="tabpanel">
-        <div class="hardware" id="hardware"></div>
-
-        <div class="speed-row">
-          <article class="card glass speed">
-            <header class="card-head">
-              <h2 data-i18n="throughput"></h2>
-              <span class="live" id="live" data-phase="idle"><span class="pulse"></span><b id="live-phase"></b><span id="live-detail"></span></span>
-              <span class="legend"><i class="decode"></i><span data-i18n="decode"></span><i class="prefill"></i><span data-i18n="prefill"></span></span>
-            </header>
-            <div class="stats">
-              <div class="stat" data-series="decode"><small data-i18n="decode"></small><p><b id="decode-value">—</b><span>tok/s</span></p><em id="decode-note"></em></div>
-              <div class="stat" data-series="prefill"><small data-i18n="prefill"></small><p><b id="prefill-value">—</b><span>ms</span></p><em id="prefill-note"></em></div>
-              <div class="stat" data-series="ttft"><small data-i18n="firstToken"></small><p><b id="ttft-value">—</b><span>s</span></p><em id="ttft-note"></em></div>
-              <div class="stat" data-series="speculative"><small data-i18n="speculative"></small><p><b id="speculative-value">—</b><span>%</span></p><em id="speculative-note"></em></div>
-            </div>
-            <div class="timechart" id="speed-chart">
-              <canvas></canvas>
-              <span class="axis left" id="speed-axis-left"></span>
-              <span class="axis right" id="speed-axis-right"></span>
-            </div>
-            <div class="live-bar"><span id="live-bar"></span></div>
-          </article>
-
-          <article class="card glass requests">
-            <header class="card-head"><h2 data-i18n="requests"></h2><span class="chip" id="request-count"></span></header>
-            <div class="chart" id="decode-chart">
-              <div class="chart-label"><span data-i18n="decodePerRequest"></span><b id="decode-axis"></b></div>
-              <svg viewBox="0 0 600 120" preserveAspectRatio="none" aria-hidden="true"></svg>
-            </div>
-            <div class="chart" id="prefill-chart">
-              <div class="chart-label"><span data-i18n="prefillPerRequest"></span><b id="prefill-axis"></b></div>
-              <svg viewBox="0 0 600 120" preserveAspectRatio="none" aria-hidden="true"></svg>
-            </div>
-            <div class="tooltip" id="tooltip" hidden></div>
-            <p class="empty" id="chart-empty" data-i18n="noRequests"></p>
-          </article>
-        </div>
-
-        <div class="engine-strip glass" id="engine-strip"></div>
+        <ol class="log" id="log"></ol>
       </section>
+    </div>
+  </main>
 
-      <section class="panel environment" id="tab-environment" role="tabpanel" hidden>
-        <article class="card glass">
-          <header class="card-head"><h2 data-i18n="host"></h2><span class="chip" id="host-chip"></span></header>
-          <dl class="facts" id="host-facts"></dl>
-        </article>
-        <article class="card glass">
-          <header class="card-head"><h2 data-i18n="gpus"></h2><span class="chip" id="gpu-summary"></span></header>
-          <div id="gpu-facts" class="gpu-facts"></div>
-        </article>
-        <article class="card glass">
-          <header class="card-head"><h2 data-i18n="settings"></h2><span class="chip" id="version-chip"></span></header>
-          <dl class="facts" id="settings-facts"></dl>
-        </article>
-      </section>
-
-      <section class="panel logs" id="tab-logs" role="tabpanel" hidden>
-        <article class="card glass">
-          <header class="card-head">
-            <h2 data-i18n="logs"></h2>
-            <div class="log-controls">
-              <input id="log-filter" type="search" data-i18n-placeholder="filter">
-              <label class="toggle"><input id="log-warnings" type="checkbox"><span data-i18n="warningsOnly"></span></label>
-              <label class="toggle"><input id="log-follow" type="checkbox" checked><span data-i18n="follow"></span></label>
-            </div>
-          </header>
-          <ol class="log" id="log"></ol>
-        </article>
-      </section>
-    </main>
-  </div>
-
-  <button class="chat-fab" id="chat-open" type="button" aria-controls="chat">
-    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-5 4v-4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm3 6a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Zm5 0a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Zm5 0a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Z"/></svg>
-    <span data-i18n="chat"></span>
-  </button>
-
-  <aside class="chat-panel glass" id="chat" aria-hidden="true">
+  <aside class="chat-panel" id="chat" aria-hidden="true" inert>
     <header class="chat-head">
       <h2 data-i18n="chat"></h2>
+      <div class="chat-actions">
+        <button class="ghost" id="clear" type="button" data-i18n="clear"></button>
+        <button class="ghost icon-button" id="chat-expand" type="button" data-i18n-title="expand">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h6v2H7.4l4.3 4.3-1.4 1.4L6 7.4V10H4V4Zm16 16h-6v-2h2.6l-4.3-4.3 1.4-1.4 4.3 4.3V14h2v6Z"/></svg>
+        </button>
+        <button class="ghost icon-button" id="chat-close" type="button" data-i18n-title="close">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.4 5 12 10.6 17.6 5 19 6.4 13.4 12l5.6 5.6-1.4 1.4-5.6-5.6L6.4 19 5 17.6l5.6-5.6L5 6.4 6.4 5Z"/></svg>
+        </button>
+      </div>
       <div class="chat-controls">
         <label><span data-i18n="effort"></span>
           <select id="effort">
@@ -134,33 +128,21 @@
         <label><span data-i18n="temperature"></span><input id="temperature" type="number" min="0" max="2" step="0.1" inputmode="decimal"></label>
         <label><span data-i18n="maxTokens"></span><input id="max-tokens" type="number" min="1" step="1" inputmode="numeric"></label>
       </div>
-      <div class="chat-actions">
-        <button class="ghost" id="clear" type="button" data-i18n="clear"></button>
-        <button class="ghost icon-button" id="chat-expand" type="button" data-i18n-title="expand">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h6v2H7.4l4.3 4.3-1.4 1.4L6 7.4V10H4V4Zm16 16h-6v-2h2.6l-4.3-4.3 1.4-1.4 4.3 4.3V14h2v6Z"/></svg>
-        </button>
-        <button class="ghost icon-button" id="chat-close" type="button" data-i18n-title="close">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.4 5 12 10.6 17.6 5 19 6.4 13.4 12l5.6 5.6-1.4 1.4-5.6-5.6L6.4 19 5 17.6l5.6-5.6L5 6.4 6.4 5Z"/></svg>
-        </button>
-      </div>
     </header>
-    <div class="messages" id="messages" aria-live="polite">
-      <p class="empty" id="chat-empty" data-i18n="chatEmpty"></p>
-    </div>
+    <div class="messages" id="messages" aria-live="polite"></div>
     <form class="composer" id="composer">
       <textarea id="prompt" rows="2" data-i18n-placeholder="promptPlaceholder"></textarea>
-      <button class="primary" id="send" type="submit" data-i18n="send"></button>
+      <button class="button" id="send" type="submit" data-i18n="send"></button>
     </form>
   </aside>
 
-  <dialog class="glass key-dialog" id="key-dialog">
+  <dialog class="key-dialog" id="key-dialog">
     <form id="key-form">
       <h2 data-i18n="apiKey"></h2>
-      <p data-i18n="apiKeyHelp"></p>
-      <input id="key-input" type="password" autocomplete="off" spellcheck="false">
+      <input id="key-input" type="password" autocomplete="off" spellcheck="false" data-i18n-title="apiKey">
       <div class="dialog-actions">
         <button class="ghost" id="key-cancel" type="button" data-i18n="cancel"></button>
-        <button class="primary" type="submit" data-i18n="save"></button>
+        <button class="button" type="submit" data-i18n="save"></button>
       </div>
     </form>
   </dialog>

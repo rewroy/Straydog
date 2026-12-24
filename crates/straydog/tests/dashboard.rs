@@ -85,7 +85,7 @@ async fn the_page_is_public_and_the_data_needs_the_key() {
         assert!(headers["content-type"].to_str().unwrap().starts_with(kind), "{path}");
         assert!(headers["content-security-policy"].to_str().unwrap().contains("script-src 'self'"), "{path}");
     }
-    for path in ["/dashboard/status", "/dashboard/logs"] {
+    for path in ["/dashboard/status", "/dashboard/model", "/dashboard/logs"] {
         assert_eq!(get(&router, path, None).await.0, StatusCode::UNAUTHORIZED, "{path}");
         assert_eq!(get(&router, path, Some("sk-wrong")).await.0, StatusCode::UNAUTHORIZED, "{path}");
     }
@@ -101,6 +101,8 @@ async fn the_page_is_public_and_the_data_needs_the_key() {
     assert_eq!(status["server"]["quantization"], "IQ3_S");
     assert_eq!(status["engine"]["state"], "failed");
     assert_eq!(status["engine"]["activity"]["requests"], 0);
+    // (no worker said anything of its model yet: nothing to ask for)
+    assert_eq!((&status["engine"]["overview"], &status["engine"]["memory"]), (&Value::from(0), &Value::Null));
     assert!(status["host"]["memory_total"].as_u64().unwrap() > 0);
     assert!(status["host"].get("disk_read_bytes_per_second").is_some());
     assert!(status["host"].get("server_read_io_bytes_per_second").is_some());
@@ -120,6 +122,11 @@ async fn the_page_is_public_and_the_data_needs_the_key() {
     for sample in &newer {
         assert_eq!(sample["decode"], 0.0);
     }
+
+    let (status, headers, body) = get(&router, "/dashboard/model", Some("sk-dashboard")).await;
+    assert_eq!((status, &headers["cache-control"]), (StatusCode::OK, &axum::http::HeaderValue::from_static("no-store")));
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(),
+               serde_json::json!({"version": 0, "structure": null, "layers": null, "experts": null}));
 
     let (_, _, body) = get(&router, "/dashboard/logs?after=0", Some("sk-dashboard")).await;
     let logs: Value = serde_json::from_slice(&body).unwrap();

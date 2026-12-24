@@ -189,6 +189,23 @@ impl Backend {
         Ok(counted)
     }
 
+    /// Where each partially resident layer's experts are now: (layer, 1 for an expert in a slot, 2 for one on its way into one, 0 for one on the
+    /// host alone). The GPU is not waited for.
+    pub fn expert_places(&self) -> Result<Vec<(usize, Vec<u8>)>> {
+        let mut placed = Vec::new();
+        for (prefix, &plan) in &self.plans {
+            let Some(layer) = Self::routed_layer(prefix) else { continue };
+            let mut out = vec![0u8; 512];
+            // SAFETY: a live handle and plan, and room for the places of 512 experts (a plan has no more).
+            let experts = check(unsafe { ffi::sd_hybrid_places(self.handle, plan, out.as_mut_ptr(), out.len() as u64) })? as usize;
+            if experts > 0 {
+                out.truncate(experts);
+                placed.push((layer, out));
+            }
+        }
+        Ok(placed)
+    }
+
     /// Set the scores a partially resident layer's experts are ranked by from `rates`, the routes a token to each (the moving average they come to
     /// at that rate); whether this device has the layer.
     pub fn seed_scores(&mut self, layer: usize, rates: &[f64]) -> Result<bool> {

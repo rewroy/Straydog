@@ -17,7 +17,7 @@ use crate::arch::served::{self, Draw, Placed, Proposal, Session, Settings};
 use crate::arch::Tensors;
 use crate::bundle;
 use crate::experts::Contents;
-use crate::gpu::Backend;
+use crate::gpu::{ledger, Backend};
 use crate::ops::Buffer;
 use crate::pinned::Pinned;
 
@@ -400,6 +400,8 @@ pub struct Engines {
     /// A partial placement's host experts and scales, which the engines read (checked copies).
     _host_experts: Vec<Vec<u8>>,
     _host_scales: Vec<Vec<f32>>,
+    /// Where the load placed each routed expert, for good: in VRAM, and on the host.
+    placed: Contents,
     position: usize,
     vocabulary: usize,
     batch: usize,
@@ -666,6 +668,14 @@ impl served::Engines for Engines {
 
     fn contents(&self) -> Contents {
         (Vec::new(), Vec::new())
+    }
+
+    fn shown_experts(&self) -> Contents {
+        self.placed.clone()
+    }
+
+    fn host_held(&self) -> Vec<(&'static str, u64)> {
+        vec![(ledger::EXPERTS, self._host_experts.iter().map(|copy| copy.len() as u64).sum())]
     }
 
     fn warm(&mut self, _vram: &[(usize, usize)], _host: &[(usize, usize)]) -> Result<(usize, usize, usize), String> {
@@ -977,6 +987,9 @@ pub fn place_with_vision_reserve(
     let mut host_copied: HashMap<String, Vec<u8>> = HashMap::new();
     let mut placed_expert_bytes = routed_bytes;
     let mut partial_full_layers = meta_layers;
+    // (each layer's experts in VRAM: all of them, unless the budget holds a part)
+    let mut resident_experts: Vec<Vec<usize>> = layer_routed_bytes.iter()
+        .map(|&bytes| if bytes > 0 { (0..meta_experts).collect() } else { Vec::new() }).collect();
 
     if partial_mode {
         let device = devices[0];
@@ -984,6 +997,7 @@ pub fn place_with_vision_reserve(
         let mut gpu = Backend::new(device, budget)?;
         gpu.configure_gemm(16, false)?;
         gpu.wide_q8_decode()?;
+        gpu.charge(ledger::WORK);
 
         // 1) Upload all dense (non-routed) tensors first and measure exact remaining VRAM.
         let (mut buffers, mut tensors) = (Vec::new(), HashMap::new());
@@ -1015,6 +1029,7 @@ pub fn place_with_vision_reserve(
             progress("load", done.min(est_upload_total), est_upload_total);
         }
 
+        gpu.charge(ledger::WEIGHTS);
         let (used_dense, total_budget) = gpu.memory()?;
         // Reserve requested context K/V (up to PARTIAL_CONTEXT_CAP) and vision encoder budget before placing routed experts;
         // only shrink context below the target after VRAM experts are reduced to zero.
@@ -1093,6 +1108,7 @@ pub fn place_with_vision_reserve(
             progress("load", done.min(upload_total), upload_total.max(1));
         }
 
+        gpu.charge(ledger::EXPERTS);
         let (mut model, mut layers) = describe(&header, &tensors)?;
         for il in 0..meta_layers {
             if chosen[il].len() == meta_experts {
@@ -1141,6 +1157,7 @@ pub fn place_with_vision_reserve(
             layer.down_scale_host = scales(t("ffn_down_exps.scale"))?;
         }
         model.layer = layers.as_ptr();
+        resident_experts = chosen;
         gpus.push(gpu);
         weights.push(buffers);
         described.push((model, layers));
@@ -1151,10 +1168,12 @@ pub fn place_with_vision_reserve(
             // (a batch's dense projections as GEMMs, and decode projections on the wide Q8/DP4A kernels)
             gpu.configure_gemm(16, false)?;
             gpu.wide_q8_decode()?;
+            gpu.charge(ledger::WORK);
             let (mut buffers, mut tensors) = (Vec::new(), HashMap::new());
             for tensor in &header.tensors {
                 let data = files.tensor(&tensor.name)?;
                 let buffer = gpu.upload_bytes(data.data)?;
+                gpu.charge(if is_routed_expert_weight(&tensor.name) { ledger::EXPERTS } else { ledger::WEIGHTS });
                 tensors.insert(tensor.name.clone(), DeviceTensor { pointer: buffer.base() as *const c_void, kind: data.kind, dims: data.dims.iter().map(|&d| d as u64).collect() });
                 buffers.push(buffer);
                 done += tensor.bytes;
@@ -1204,6 +1223,7 @@ pub fn place_with_vision_reserve(
         made.push(engine);
     }
     drop(partial_tables);
+    gpus.iter_mut().for_each(|gpu| gpu.charge(ledger::WORK));
     let vocabulary = model.vocab_unpadded as usize;
     let hidden = model.hidden as usize;
     let (layer_count, expert_count) = (model.layers as usize, model.experts as usize);
@@ -1230,6 +1250,13 @@ pub fn place_with_vision_reserve(
         }
         None => None,
     };
+    gpus[0].charge(ledger::DRAFTER);
+    let mut placed: Contents = Default::default();
+    for (layer, resident) in resident_experts.iter().enumerate().filter(|&(layer, _)| layer_routed_bytes[layer] > 0) {
+        for expert in 0..meta_experts {
+            (if resident.contains(&expert) { &mut placed.0 } else { &mut placed.1 }).push((layer, expert));
+        }
+    }
     let mut engines = Engines {
         drafter,
         vision,
@@ -1239,6 +1266,7 @@ pub fn place_with_vision_reserve(
         _layers: described.into_iter().map(|(_, layers)| layers).collect(),
         _host_experts: host_experts,
         _host_scales: host_scales,
+        placed,
         position: 0,
         vocabulary,
         batch,
@@ -1256,6 +1284,7 @@ pub fn place_with_vision_reserve(
             return Err(fail(format!("Inkling-2-Mini's two parts could not be linked: {}", straydog_gpu::last_error())));
         }
     }
+    engines.gpus.iter_mut().for_each(|gpu| gpu.charge(ledger::WORK));
     // The context the budgets have room for: each device's, as its engine counts it (accounting for DSpark layer 1 K/V on GPU 0),
     // the least of them, at most what was asked.
     let target_per_pos = (state_per_position / parts).max(1);
@@ -1287,9 +1316,11 @@ pub fn place_with_vision_reserve(
             return Err(fail(format!("Inkling-2-Mini's K/V rows for context {context}: {}", straydog_gpu::last_error())));
         }
     }
+    engines.gpus.iter_mut().for_each(|gpu| gpu.charge(ledger::STATE));
     if let Some(ds) = engines.drafter.as_mut() {
         ds.set_context(context).map_err(|e| fail(format!("Inkling-2-Mini DSpark context {context}: {e}")))?;
     }
+    engines.gpus[0].charge(ledger::DRAFTER);
     if partial_mode {
         let part_layers = layer_count - partial_full_layers;
         eprintln!(

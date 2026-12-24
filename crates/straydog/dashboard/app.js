@@ -1,100 +1,114 @@
-// The Straydog dashboard: polls /dashboard/status and /dashboard/logs, draws the hardware and
-// the speed as scrolling charts, and chats through /v1/chat/completions. Text from the server
-// and the model goes into DOM text nodes, never into HTML.
+// The Straydog dashboard: polls /dashboard/status and /dashboard/logs, asks /dashboard/model when the
+// model's page is open and its version changed, and chats through /v1/chat/completions. Text from the
+// server and the model goes into DOM text nodes, never into HTML; styles are set property by property
+// (the page's policy allows no inline style).
 
 const $ = (id) => document.getElementById(id);
 const SVG = "http://www.w3.org/2000/svg";
 
 // ---- language ----
 
+// Labels alone: what a number is, in as few words as it takes. No sentence explains a chart.
 const STRINGS = {
   en: {
-    connecting: "Connecting…", ready: "Ready", generating: "Generating", loading: "Loading", failed: "Failed",
+    connecting: "Connecting", ready: "Ready", generating: "Generating", loading: "Loading", failed: "Failed",
     offline: "Server unreachable", unauthorized: "API key required", uptime: "Uptime", apiKey: "API key", language: "Language",
-    apiKeyHelp: "This server requires its API key. It is kept in this tab only.", save: "Save", cancel: "Cancel",
-    overview: "Overview", environment: "Environment", logsTab: "Log",
-    decode: "Decode", prefill: "Prefill", firstToken: "First token", speculative: "Speculative acceptance", live: "live",
-    lastRequest: "last request", cached: "from cache", off: "off", throughput: "Speed", idle: "Idle",
-    prefilling: "Prefilling", decoding: "Generating", preparing: "Starting", queued: "{0} waiting",
-    lastAt: "last request at {0}", requests: "Requests", decodePerRequest: "Decode tok/s",
-    prefillPerRequest: "Prefill tok/s (256+ new tokens)", newTokens: "{0} new tokens", peak: "peak {0}", noRequests: "No requests yet. Open the chat and ask something.",
+    save: "Save", cancel: "Cancel",
+    overview: "Overview", model: "Model", requests: "Requests", environment: "Environment", logsTab: "Log",
+    decodeSpeed: "Decode speed", decode: "Decode", prefill: "Prefill", restore: "Restore", firstToken: "First token",
+    tokensPerPass: "Output per pass", passes: "Passes", perSecond: "/s", tokensUnit: "tokens", speculative: "Speculative acceptance",
+    lastCount: "Last {0}", twoMinutesAgo: "2 min ago", oneMinuteAgo: "1 min ago", now: "Now", lastTwoMinutes: "Last 2 min",
+    running: "Running request", lastRequest: "Last request", queued: "{0} waiting", noRequests: "No requests",
+    newTokens: "{0} new", tokens: "{0} tokens", context: "Context", cacheReuse: "Cache reuse",
+    resumeLive: "Conversation", resumeCheckpoint: "Checkpoint", resumeRoot: "System prompt", resumeKept: "Saved conversation", none: "None",
+    kv: "K/V cache", drafter: "Drafter", prefillBatch: "Prefill batch", gemm: "GEMM precision", vram: "VRAM", hostMemory: "Host memory",
+    drive: "Drive", memoryPlacement: "Memory", weights: "Weights", experts: "Experts", drafterPart: "Drafter", kvPart: "K/V",
+    workPart: "Buffers", total: "Total", hardware: "GPU and host", gpu: "GPU", gpuBusy: "GPU usage", gpuTemperature: "GPU temperature",
+    gpuPower: "GPU power", cpu: "CPU", memory: "Memory", disk: "Disk read", recentRequests: "Recent requests", showAll: "All {0}",
+    time: "Time", prompt: "Prompt", completion: "Generated", reused: "Reused", fresh: "New", prefillRate: "Prefill tok/s",
+    decodeRate: "Decode tok/s", acceptance: "Accepted", result: "Result", duration: "Duration", resumedFrom: "Resumed from",
+    finishStop: "Done", finishLength: "Limit", finishTools: "Tool call", finishCancelled: "Cancelled",
+    structure: "Structure", runtime: "Runtime", provider: "Provider", files: "Files", tensors: "Tensors", quantization: "Quantization",
+    imageInput: "Image input", yes: "Yes", no: "No", architecture: "Architecture", layers: "Layers", layer: "Layer {0}", width: "Width",
+    heads: "Heads", window: "Sliding window", expertsPerLayer: "Experts per layer", expertsUsed: "Experts used", vocabulary: "Vocabulary",
+    contextLimit: "Context limit", ffn: "FFN", attention: "Attention", ffnHost: "FFN (host)", kvHost: "K/V (host)",
+    layerPlacement: "Layer placement", layerExperts: "Experts by layer", placement: "Placement", uses: "Uses",
+    byUse: "By use", rank: "#{0}", ffnInVram: "FFN in VRAM", layersUnit: "/ {0} layers", transfer: "Transfer", perPass: "GiB / pass",
+    expertsInVram: "Experts in VRAM", gpuCompute: "GPU compute", cpuCompute: "CPU compute", perToken: "/ token", msPerToken: "ms / token",
+    vramHits: "VRAM hits", driveReads: "Drive reads", loadingExperts: "Loading", itemGib: "GiB", tokenTime: "Time per token",
+    gpuWait: "GPU wait", cpuExperts: "CPU experts", other: "Other", share: "Share", computedOn: "Experts computed on",
+    gpuTransferred: "GPU (transferred)", swaps: "Swaps", foundInDecode: "Experts found in, decode", foundInPrefill: "Experts found in, prefill",
+    countUnit: "Count", weightFormats: "Weight formats", performance: "Performance", medianOf: "Median of {0}", logScale: "log",
+    freshFrom: "{0}+ new", decodeMedian: "Decode, median", firstTokenMedian: "First token, median", prefillMedian: "Prefill, median",
+    contextAndSpeed: "Context and decode speed", contextTokens: "Context (tokens)", ofMedian: "Of median", all: "All", noReuse: "No reuse",
+    slowFirst: "First token 1 s+", speculation: "Speculation", dspark: "DSpark", lookup: "Lookup", mtpName: "MTP", drafts: "up to {0}", off: "Off",
+    devices: "GPUs", splitMode: "Split", expertSlots: "Expert slots", hostBudget: "Host tier", sequenceState: "Sequence state",
+    loadedIn: "Loaded in", vramBudget: "VRAM per GPU", residency: "Experts", fullyResident: "VRAM", partiallyResident: "VRAM + CPU",
     chat: "Chat", effort: "Reasoning", effortNone: "none", effortLow: "low", effortMedium: "medium", effortHigh: "high",
-    temperature: "Temp", maxTokens: "Max", auto: "auto", clear: "Clear", send: "Send", stop: "Stop",
-    expand: "Expand", close: "Close",
-    chatEmpty: "Messages go to this server's model. Reasoning appears folded above each answer.",
-    promptPlaceholder: "Message Straydog (Enter to send, Shift+Enter for a new line)", reasoning: "Reasoning",
-    thinking: "Thinking…", stopped: "stopped", length: "cut at the token limit",
-    gpus: "GPUs", host: "Host", settings: "Settings", logs: "Service log", filter: "Filter",
-    warningsOnly: "Warnings only", follow: "Follow", busy: "busy", power: "power", vram: "VRAM", usage: "usage",
-    load: "load", memory: "Memory", used: "used", straydog: "Straydog", swap: "Swap", available: "available",
-    disk: "Disk", diskRead: "disk read", serverReadIo: "Straydog read I/O", allVolumes: "all volumes",
-    diskScope: "physical reads · all apps", ioScope: "I/O may include cached reads", ioScopeLinux: "storage reads by process",
-    ioScopeUnknown: "process I/O", serverResident: "Straydog RSS total",
-    rssScope: "Sum of process RSS, not a limit; shared pages may count more than once.",
-    cpu: "CPU", gpu: "GPU", state: "State", placement: "Placement", fullyResident: "fully resident",
-    partiallyResident: "GPU + CPU experts", kv: "K/V cache", vramKv: "VRAM", hostMemory: "host memory",
-    layers: "Layers", layersValue: "{0}–{1} on GPU {2}", expertSlots: "Experts in VRAM", expertSlotsValue: "{0} slots", expertHost: "Host expert tier budget", expertTotal: "Expert weights (model total)",
-    context: "Context", tokens: "{0} tokens", prefillBatch: "Prefill batch", drafts: "{0} drafts",
-    sequenceState: "Sequence state", loadedIn: "Loaded in", queue: "Queue", requestsDone: "Requests",
-    failedCount: "{0} failed", promptTokens: "Prompt tokens", reused: "Reused", generated: "Generated",
-    hostName: "Host name", os: "OS", kernel: "Kernel", architecture: "Architecture", cores: "Cores",
-    coresValue: "{0} cores / {1} threads", loadAverage: "Load average", hostUptime: "Host uptime",
-    cpuTemperature: "CPU temperature", serverProcesses: "Straydog processes", serverMemory: "Straydog process RSS total",
-    serverCpu: "Straydog CPU", model: "Model", quantization: "Quantization", drafter: "MTP drafter", none: "none",
-    draftMax: "MTP drafts", devices: "GPUs", vramBudget: "VRAM per GPU", splitMode: "Split",
-    stateRam: "Host memory for state", gemm: "GEMM precision", gemmMin: "GEMM from batch", address: "Address",
-    required: "required", notRequired: "not required", defaultTemp: "Default temperature", defaultSeed: "Default seed",
-    defaultEffort: "Default reasoning", startupTimeout: "Startup timeout", topK: "Top-k", topP: "Top-p",
-    minP: "Min-p", presencePenalty: "Presence penalty", modelCard: "model card", freshSeed: "fresh per request", pci: "PCI", fan: "Fan", clock: "Clock",
-    powerCap: "Power limit", deviceMemory: "Device memory", allocated: "Straydog allocation",
-    budgetOf: "{0} / {1} GiB budget", noSensors: "No sensors for this GPU.", waiting: "Waiting for the engine…",
-    time: "Time", prompt: "Prompt", completion: "Completion", ttft: "First token", finish: "Finish",
-    acceptance: "Speculative accepted", speculation: "Speculation", dspark: "DSpark", lookup: "lookup", mtpName: "MTP", stageAuthenticate: "authenticating the model", stageDrafter: "authenticating the drafter",
-    stagePrepare: "placing the model on the GPUs", stageWarm: "warming up the GPU code", error: "Error",
+    temperature: "Temp", maxTokens: "Max", auto: "auto", clear: "Clear", send: "Send", stop: "Stop", expand: "Expand", close: "Close",
+    promptPlaceholder: "Message", reasoning: "Reasoning", thinking: "Thinking", stopped: "stopped", length: "token limit", error: "Error",
+    prefilling: "Prefill", gpus: "GPUs", host: "Host", settings: "Settings", logs: "Service log", filter: "Filter",
+    warningsOnly: "Warnings only", follow: "Follow", busy: "Usage", power: "Power", swap: "Swap",
+    diskRead: "Disk read", serverReadIo: "Straydog read I/O", os: "OS", kernel: "Kernel", cores: "Cores",
+    coresValue: "{0} cores / {1} threads", loadAverage: "Load average", hostUptime: "Host uptime", cpuTemperature: "CPU temperature",
+    serverProcesses: "Straydog processes", serverMemory: "Straydog process RSS total", serverCpu: "Straydog CPU", startedModel: "Model path",
+    draftMax: "Drafts", stateRam: "Host memory for state", gemmMin: "GEMM from batch", address: "Address", required: "required",
+    notRequired: "not required", defaultTemp: "Default temperature", defaultSeed: "Default seed", defaultEffort: "Default reasoning",
+    startupTimeout: "Startup timeout", topK: "Top-k", topP: "Top-p", minP: "Min-p", presencePenalty: "Presence penalty",
+    modelCard: "model card", freshSeed: "per request", pci: "PCI", fan: "Fan", clock: "Clock", powerCap: "Power limit",
+    deviceMemory: "Device memory", allocated: "Straydog allocation", sensors: "Sensors",
+    stageAuthenticate: "authenticating the model", stageDrafter: "authenticating the drafter", stagePrepare: "placing the model",
+    stageWarm: "warming up",
   },
   ja: {
-    connecting: "接続中…", ready: "待機中", generating: "生成中", loading: "読み込み中", failed: "停止",
+    connecting: "接続中", ready: "待機中", generating: "生成中", loading: "ロード中", failed: "停止",
     offline: "サーバーに接続できません", unauthorized: "API キーが必要です", uptime: "稼働時間", apiKey: "API キー", language: "言語",
-    apiKeyHelp: "このサーバーには API キーが必要です。キーはこのタブの中だけに保存します。", save: "保存", cancel: "キャンセル",
-    overview: "概要", environment: "環境", logsTab: "ログ",
-    decode: "デコード", prefill: "プレフィル", firstToken: "最初のトークン", speculative: "投機採択率", live: "ライブ",
-    lastRequest: "直近のリクエスト", cached: "キャッシュ", off: "オフ", throughput: "処理速度", idle: "待機中",
-    prefilling: "プレフィル中", decoding: "生成中", preparing: "開始中", queued: "{0} 件待ち",
-    lastAt: "直近 {0}", requests: "リクエスト", decodePerRequest: "デコード tok/s",
-    prefillPerRequest: "プレフィル tok/s（新256トークン以上）", newTokens: "新 {0} トークン", peak: "最大 {0}", noRequests: "まだリクエストがありません。チャットを開いて話しかけてみてください。",
+    save: "保存", cancel: "キャンセル",
+    overview: "概要", model: "モデル", requests: "リクエスト", environment: "環境", logsTab: "ログ",
+    decodeSpeed: "デコード速度", decode: "デコード", prefill: "プレフィル", restore: "復元", firstToken: "最初のトークン",
+    tokensPerPass: "1 パスの出力", passes: "パス", perSecond: "回/秒", tokensUnit: "トークン", speculative: "投機採択",
+    lastCount: "直近 {0} 件", twoMinutesAgo: "2 分前", oneMinuteAgo: "1 分前", now: "現在", lastTwoMinutes: "直近 2 分",
+    running: "実行中のリクエスト", lastRequest: "最後のリクエスト", queued: "待ち {0} 件", noRequests: "リクエストなし",
+    newTokens: "新規 {0}", tokens: "{0} トークン", context: "コンテキスト", cacheReuse: "キャッシュの再利用",
+    resumeLive: "会話の続き", resumeCheckpoint: "チェックポイント", resumeRoot: "システムプロンプト", resumeKept: "保存した会話", none: "なし",
+    kv: "K/V キャッシュ", drafter: "ドラフター", prefillBatch: "プレフィルバッチ", gemm: "GEMM 精度", vram: "VRAM", hostMemory: "ホストメモリ",
+    drive: "ドライブ", memoryPlacement: "メモリの配置", weights: "重み", experts: "expert", drafterPart: "ドラフター", kvPart: "K/V",
+    workPart: "作業領域", total: "合計", hardware: "GPU とホスト", gpu: "GPU", gpuBusy: "GPU 使用率", gpuTemperature: "GPU 温度",
+    gpuPower: "GPU 電力", cpu: "CPU", memory: "メモリ", disk: "ディスク", recentRequests: "直近のリクエスト", showAll: "{0} 件をすべて表示",
+    time: "時刻", prompt: "プロンプト", completion: "生成", reused: "再利用", fresh: "新規", prefillRate: "プレフィル tok/s",
+    decodeRate: "デコード tok/s", acceptance: "投機採択", result: "結果", duration: "所要時間", resumedFrom: "再開元",
+    finishStop: "完了", finishLength: "上限", finishTools: "ツール呼び出し", finishCancelled: "中断",
+    structure: "構造", runtime: "実行時の設定", provider: "提供元", files: "ファイル", tensors: "テンソル", quantization: "量子化",
+    imageInput: "画像入力", yes: "対応", no: "非対応", architecture: "アーキテクチャ", layers: "層", layer: "層 {0}", width: "幅",
+    heads: "ヘッド", window: "SWA の範囲", expertsPerLayer: "1 層の expert", expertsUsed: "使う expert", vocabulary: "語彙",
+    contextLimit: "コンテキスト上限", ffn: "FFN", attention: "Attention", ffnHost: "FFN（ホスト）", kvHost: "K/V（ホスト）",
+    layerPlacement: "層の配置", layerExperts: "層ごとの expert", placement: "配置", uses: "使用回数",
+    byUse: "使用頻度順", rank: "{0} 位", ffnInVram: "FFN（VRAM）", layersUnit: "/ {0} 層", transfer: "転送", perPass: "GiB / パス",
+    expertsInVram: "expert（VRAM）", gpuCompute: "GPU 計算", cpuCompute: "CPU 計算", perToken: "回 / トークン", msPerToken: "ms / トークン",
+    vramHits: "VRAM ヒット", driveReads: "ドライブ", loadingExperts: "ロード中", itemGib: "項目（GiB）", tokenTime: "1 トークンの時間",
+    gpuWait: "GPU 待ち", cpuExperts: "CPU expert", other: "その他", share: "割合", computedOn: "expert の計算場所",
+    gpuTransferred: "GPU（転送）", swaps: "入れ替え", foundInDecode: "expert の取得元（デコード）", foundInPrefill: "expert の取得元（プレフィル）",
+    countUnit: "回", weightFormats: "重みの形式", performance: "性能", medianOf: "直近 {0} 件の中央値", logScale: "対数目盛",
+    freshFrom: "新規 {0} 以上", decodeMedian: "デコード（中央値）", firstTokenMedian: "最初のトークン（中央値）", prefillMedian: "プレフィル（中央値）",
+    contextAndSpeed: "コンテキスト長とデコード速度", contextTokens: "コンテキスト（トークン）", ofMedian: "中央値比", all: "すべて", noReuse: "再利用なし",
+    slowFirst: "最初のトークン 1 秒以上", speculation: "投機的デコード", dspark: "DSpark", lookup: "Lookup", mtpName: "MTP", drafts: "最大 {0}", off: "オフ",
+    devices: "GPU", splitMode: "分割", expertSlots: "expert スロット", hostBudget: "ホスト領域", sequenceState: "系列状態",
+    loadedIn: "ロード時間", vramBudget: "GPU ごとの VRAM", residency: "expert の計算", fullyResident: "GPU", partiallyResident: "GPU + CPU",
     chat: "チャット", effort: "思考", effortNone: "なし", effortLow: "低", effortMedium: "中", effortHigh: "高",
-    temperature: "温度", maxTokens: "上限", auto: "自動", clear: "消去", send: "送信", stop: "停止",
-    expand: "広げる", close: "閉じる",
-    chatEmpty: "このサーバーのモデルと会話します。思考内容は各回答の上に折りたたんで表示します。",
-    promptPlaceholder: "メッセージを入力（Enter で送信、Shift+Enter で改行）", reasoning: "思考",
-    thinking: "考えています…", stopped: "停止しました", length: "トークン上限で終了",
-    gpus: "GPU", host: "ホスト", settings: "設定", logs: "サービスログ", filter: "絞り込み",
-    warningsOnly: "警告のみ", follow: "追従", busy: "使用率", power: "電力", vram: "VRAM", usage: "使用率",
-    load: "負荷", memory: "メモリ", used: "使用", straydog: "Straydog", swap: "スワップ", available: "空き",
-    disk: "ディスク", diskRead: "ディスク読み取り", serverReadIo: "Straydog 読取 I/O", allVolumes: "全ボリューム",
-    diskScope: "実ディスク読取・全アプリ", ioScope: "I/O はキャッシュ読取も含む", ioScopeLinux: "プロセスによる実ストレージ読取",
-    ioScopeUnknown: "プロセス I/O", serverResident: "Straydog RSS 合計",
-    rssScope: "各プロセス RSS の合計です。確保上限ではなく、共有ページは重複計上される場合があります。",
-    cpu: "CPU", gpu: "GPU", state: "状態", placement: "配置", fullyResident: "全常駐",
-    partiallyResident: "GPU + CPU エキスパート", kv: "K/V キャッシュ", vramKv: "VRAM", hostMemory: "ホストメモリ",
-    layers: "層", layersValue: "{0}–{1}（GPU {2}）", expertSlots: "VRAM のエキスパート", expertSlotsValue: "{0} スロット", expertHost: "ホスト expert 領域の予算", expertTotal: "エキスパート重み総量（モデル）",
-    context: "コンテキスト", tokens: "{0} トークン", prefillBatch: "プレフィルバッチ", drafts: "{0} ドラフト",
-    sequenceState: "系列状態", loadedIn: "読み込み", queue: "待ち行列", requestsDone: "リクエスト",
-    failedCount: "失敗 {0}", promptTokens: "プロンプト", reused: "再利用", generated: "生成",
-    hostName: "ホスト名", os: "OS", kernel: "カーネル", architecture: "アーキテクチャ", cores: "コア",
-    coresValue: "{0} コア / {1} スレッド", loadAverage: "ロードアベレージ", hostUptime: "ホスト稼働時間",
-    cpuTemperature: "CPU 温度", serverProcesses: "Straydog のプロセス", serverMemory: "Straydog のプロセス RSS 合計",
-    serverCpu: "Straydog の CPU", model: "モデル", quantization: "量子化", drafter: "MTP drafter", none: "なし",
-    draftMax: "MTP ドラフト", devices: "GPU", vramBudget: "GPU ごとの VRAM", splitMode: "分割",
-    stateRam: "系列状態のホストメモリ", gemm: "GEMM 精度", gemmMin: "GEMM 開始バッチ", address: "アドレス",
-    required: "必要", notRequired: "不要", defaultTemp: "既定の温度", defaultSeed: "既定のシード",
-    defaultEffort: "既定の思考", startupTimeout: "起動タイムアウト", topK: "Top-k", topP: "Top-p",
-    minP: "Min-p", presencePenalty: "Presence penalty", modelCard: "モデルカード準拠", freshSeed: "リクエストごとに新規", pci: "PCI", fan: "ファン", clock: "クロック",
-    powerCap: "電力上限", deviceMemory: "デバイスメモリ", allocated: "Straydog の確保",
-    budgetOf: "予算 {1} GiB 中 {0}", noSensors: "この GPU のセンサーは読めません。", waiting: "エンジンを待っています…",
-    time: "時刻", prompt: "プロンプト", completion: "生成", ttft: "最初のトークン", finish: "終了理由",
-    acceptance: "投機採択", speculation: "投機的デコード", dspark: "DSpark", lookup: "照合", mtpName: "MTP", stageAuthenticate: "モデルを検証中", stageDrafter: "drafter を検証中",
-    stagePrepare: "モデルを GPU に配置中", stageWarm: "GPU のコードを準備中", error: "エラー",
+    temperature: "温度", maxTokens: "上限", auto: "自動", clear: "消去", send: "送信", stop: "停止", expand: "拡大", close: "閉じる",
+    promptPlaceholder: "メッセージ", reasoning: "思考", thinking: "思考中", stopped: "停止しました", length: "トークン上限", error: "エラー",
+    prefilling: "プレフィル", gpus: "GPU", host: "ホスト", settings: "設定", logs: "サービスログ", filter: "フィルター",
+    warningsOnly: "警告のみ", follow: "追従", busy: "使用率", power: "電力", swap: "スワップ",
+    diskRead: "ディスク Read", serverReadIo: "Straydog Read I/O", os: "OS", kernel: "カーネル", cores: "コア",
+    coresValue: "{0} コア / {1} スレッド", loadAverage: "ロードアベレージ", hostUptime: "ホスト稼働時間", cpuTemperature: "CPU 温度",
+    serverProcesses: "Straydog のプロセス", serverMemory: "Straydog のプロセス RSS 合計", serverCpu: "Straydog の CPU", startedModel: "モデルのパス",
+    draftMax: "ドラフト数", stateRam: "系列状態のホストメモリ", gemmMin: "GEMM 開始バッチ", address: "アドレス", required: "必要",
+    notRequired: "不要", defaultTemp: "既定の温度", defaultSeed: "既定のシード", defaultEffort: "既定の思考",
+    startupTimeout: "起動タイムアウト", topK: "Top-k", topP: "Top-p", minP: "Min-p", presencePenalty: "Presence penalty",
+    modelCard: "モデルカード準拠", freshSeed: "リクエストごと", pci: "PCI", fan: "ファン", clock: "クロック", powerCap: "電力上限",
+    deviceMemory: "デバイスメモリ", allocated: "Straydog の確保", sensors: "センサー",
+    stageAuthenticate: "モデルを検証中", stageDrafter: "ドラフターを検証中", stagePrepare: "モデルを配置中",
+    stageWarm: "ウォームアップ中",
   },
 };
 // English unless the viewer chose Japanese with the top bar's switch (kept in this browser). A link may
@@ -119,8 +133,7 @@ function t(key, ...args) {
 function translatePage() {
   document.documentElement.lang = LANG;
   // (the switch names the language it switches to, in that language)
-  const switcher = document.getElementById("lang-button");
-  if (switcher) switcher.textContent = LANG === "en" ? "日本語" : "English";
+  $("lang-button").textContent = LANG === "en" ? "日本語" : "English";
   for (const element of document.querySelectorAll("[data-i18n]")) element.textContent = t(element.dataset.i18n);
   for (const element of document.querySelectorAll("[data-i18n-placeholder]")) element.placeholder = t(element.dataset.i18nPlaceholder);
   for (const element of document.querySelectorAll("[data-i18n-title]")) {
@@ -139,16 +152,29 @@ function number(value, digits = 0) {
   }
   return numberFormats.get(digits).format(value);
 }
-const gib = (bytes) => number(bytes / 2 ** 30, 1);
+const gib = (bytes, digits = 1) => number(bytes / 2 ** 30, digits);
 const sizeGiB = (bytes) => Number.isFinite(bytes) ? `${gib(bytes)} GiB` : "—";
 const mibRate = (bytes) => (Number.isFinite(bytes) ? bytes / 2 ** 20 : null);
 const percent = (part, whole) => (whole > 0 && Number.isFinite(part) ? (100 * part) / whole : null);
 const clock = (seconds) => new Date(seconds * 1000).toLocaleTimeString(LANG, { hour12: false });
 const celsius = (value) => (Number.isFinite(value) ? `${number(value)}°C` : "");
+const seconds = (value) => (Number.isFinite(value) ? `${number(value, value < 10 ? 2 : 1)} s` : "—");
+// (a small share keeps a digit: 0.4 %, 38 %)
+const share = (value) => (Number.isFinite(value) ? `${number(value, value > 0 && value < 9.95 ? 1 : 0)}%` : "—");
+const sum = (values) => values.reduce((total, value) => total + (value || 0), 0);
 
-function duration(seconds) {
-  if (!Number.isFinite(seconds)) return "—";
-  const s = Math.max(0, Math.floor(seconds));
+function quantile(values, q) {
+  const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
+  if (!sorted.length) return null;
+  const at = (sorted.length - 1) * q;
+  const low = Math.floor(at);
+  return sorted[low] + (sorted[Math.min(low + 1, sorted.length - 1)] - sorted[low]) * (at - low);
+}
+const median = (values) => quantile(values, 0.5);
+
+function duration(value) {
+  if (!Number.isFinite(value)) return "—";
+  const s = Math.max(0, Math.floor(value));
   const [d, h, m] = [Math.floor(s / 86400), Math.floor((s % 86400) / 3600), Math.floor((s % 3600) / 60)];
   if (d) return `${d}d ${h}h`;
   if (h) return `${h}h ${m}m`;
@@ -156,176 +182,223 @@ function duration(seconds) {
   return `${s}s`;
 }
 
-function element(tag, className, text) {
+// ---- elements ----
+
+/// An element with its class and its children: nodes, or text; null, undefined and false are left out.
+function element(tag, className, ...children) {
   const node = document.createElement(tag);
   if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
+  node.append(...children.flat().filter((child) => child !== null && child !== undefined && child !== false));
   return node;
 }
 
-function svg(tag, attributes = {}) {
+function styled(node, properties) {
+  for (const [name, value] of Object.entries(properties)) node.style.setProperty(name, value);
+  return node;
+}
+
+function svg(tag, attributes = {}, ...children) {
   const node = document.createElementNS(SVG, tag);
   for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
+  node.append(...children);
   return node;
 }
 
+const color = (name) => `var(--${name})`;
+const swatch = (name) => styled(element("i", "swatch"), { background: color(name) });
+const unit = (value, text) => [value, element("small", "", ` ${text}`)];
+
 function facts(list, rows) {
-  list.replaceChildren(...rows.filter(Boolean).flatMap(([label, value, kind]) => {
-    const detail = element("dd", kind || "", value ?? "—");
-    return [element("dt", "", label), detail];
+  list.replaceChildren(...rows.filter(Boolean).flatMap(([label, value, kind]) =>
+    [element("dt", "", label), element("dd", kind || "", value ?? "—")]));
+  return list;
+}
+
+/// A section's title, with what stands at its end.
+const head = (title, ...end) => element("div", "section-head", element("h2", "", title), end.some(Boolean) && element("small", "", ...end));
+
+/// A stacked bar of [value, colour, label]s; the rest up to `total` stays empty.
+function stack(parts, total = sum(parts.map(([value]) => value))) {
+  return element("div", "stack", parts.filter(([value]) => value > 0).map(([value, name, label]) => {
+    const part = styled(element("span"), { width: `${percent(value, total)}%`, background: color(name) });
+    if (label) part.title = label;
+    return part;
   }));
 }
 
-// ---- colours from the stylesheet ----
+/// Swatches with their names and, where given, their values.
+const legend = (items) => element("div", "legend", items.map(([name, label, value]) =>
+  element("span", "", swatch(name), label, value !== undefined && element("b", "", value))));
 
-let colors = {};
+const tile = (label, value, after, note) => element("div", "tile", element("span", "", label), element("p", "", element("b", "", value), after && element("small", "", ` ${after}`)),
+  note && element("small", "", note));
+
+/// A table of `columns` ([title, kind]) and `rows` of cells; the first cell names its row. A cell is text, nodes, or null for none.
+function table(node, columns, rows, foot) {
+  const line = (cells, tag) => element("tr", "", cells.map((cell, index) => {
+    const item = element(index || tag === "th" ? tag : "th", columns[index][1] || "", cell ?? "—");
+    if (tag === "th") item.scope = "col";
+    else if (!index) item.scope = "row";
+    return item;
+  }));
+  node.replaceChildren(element("thead", "", line(columns.map(([title]) => title), "th")), element("tbody", "", rows.map((cells) => {
+    const row = line(cells, "td");
+    if (cells.current) row.className = "current";
+    return row;
+  })), ...(foot ? [element("tfoot", "", line(foot, "td"))] : []));
+  return node;
+}
+
+// What a part of the page showed last: one whose data did not change is left as it is (its hover, focus and scroll with it).
+const shown = new Map();
+function redraw(id, key, build) {
+  const text = JSON.stringify([LANG, key]);
+  if (shown.get(id) === text) return;
+  shown.set(id, text);
+  $(id).replaceChildren(...build().flat().filter(Boolean));
+}
+
+// ---- the speed chart ----
+
+const WINDOW = 120;
+const AXIS = 64;
+// The server's samples (one a second), and how far the server's clock is ahead of this one.
+const samples = [];
+let lastSample = 0;
+let clockOffset = 0;
+const serverNow = () => Date.now() / 1000 + clockOffset;
+
+let palette = {};
 function readColors() {
   const style = getComputedStyle(document.documentElement);
-  for (const name of ["decode", "prefill", "heat", "power", "grid", "muted", "text"]) {
-    colors[name] = style.getPropertyValue(`--${name}`).trim();
-  }
+  for (const name of ["decode", "prefill", "line", "muted", "strong"]) palette[name] = style.getPropertyValue(`--${name}`).trim();
+  palette.font = getComputedStyle(document.body).fontFamily;
 }
 matchMedia("(prefers-color-scheme: light)").addEventListener("change", readColors);
 
-function withAlpha(color, alpha) {
-  const hex = /^#([\da-f]{6})$/i.exec(color);
-  if (!hex) return color;
-  const value = parseInt(hex[1], 16);
-  return `rgba(${value >> 16}, ${(value >> 8) & 255}, ${value & 255}, ${alpha})`;
+/// A round step that divides `top` into at most `count` parts.
+function niceStep(top, count) {
+  const rough = top / count;
+  const power = 10 ** Math.floor(Math.log10(rough));
+  return power * [1, 2, 5, 10].find((factor) => factor * power >= rough);
 }
 
-// ---- scrolling time charts ----
-
-const WINDOW = 120;
-const charts = new Set();
-
-/// A canvas chart of the last two minutes; `series` name a colour, an axis and a style.
+/// The last two minutes of one of the samples' values, moving with the clock: a line over its area, or bars.
 class TimeChart {
-  constructor(container, series, axes) {
-    this.container = container;
-    this.canvas = container.querySelector("canvas");
-    this.series = series;
-    this.axes = axes;
-    this.data = new Map(series.map((item) => [item.key, []]));
-    this.onAxes = null;
-    new ResizeObserver(() => this.resize()).observe(container);
-    charts.add(this);
+  constructor(canvas, key, { bars = false, floor, ticks }) {
+    Object.assign(this, { canvas, key, bars, floor, ticks });
+    new ResizeObserver(() => this.resize()).observe(canvas);
   }
 
   resize() {
-    const ratio = window.devicePixelRatio || 1;
-    this.canvas.width = Math.max(1, Math.round(this.container.clientWidth * ratio));
-    this.canvas.height = Math.max(1, Math.round(this.container.clientHeight * ratio));
+    this.ratio = window.devicePixelRatio || 1;
+    this.canvas.width = Math.max(1, Math.round(this.canvas.clientWidth * this.ratio));
+    this.canvas.height = Math.max(1, Math.round(this.canvas.clientHeight * this.ratio));
   }
 
-  push(key, time, value) {
-    const points = this.data.get(key);
-    // Samples arrive in order; one seen before is skipped.
-    if (points.length && points.at(-1)[0] >= time) return;
-    points.push([time, Number.isFinite(value) ? value : null]);
-    while (points.length && points[0][0] < time - WINDOW - 4) points.shift();
-  }
-
-  visible() {
-    return this.container.offsetParent !== null && this.canvas.width > 1;
-  }
-
-  scale(axis, start) {
-    const config = this.axes[axis];
-    if (config.max !== "auto") return config.max;
-    let top = 0;
-    for (const item of this.series) {
-      if (item.axis !== axis) continue;
-      for (const [time, value] of this.data.get(item.key)) if (time >= start && value > top) top = value;
-    }
-    return Math.max(top * 1.2, config.floor || 1);
-  }
-
-  draw(now) {
-    const context = this.canvas.getContext("2d");
-    const [width, height] = [this.canvas.width, this.canvas.height];
-    const ratio = window.devicePixelRatio || 1;
-    const pad = 4 * ratio;
-    context.clearRect(0, 0, width, height);
+  draw(now, hover) {
+    const { canvas, ratio, key } = this;
+    if (!canvas.offsetParent || !ratio) return;
+    const context = canvas.getContext("2d");
+    const [width, height] = [canvas.width - AXIS * ratio, canvas.height];
+    const start = now - WINDOW;
+    const seen = samples.filter((sample) => sample.time > start - 2);
+    const top = Math.max(this.floor, ...seen.map((sample) => sample[key] || 0)) * 1.12;
+    const x = (time) => ((time - start) / WINDOW) * width;
+    const y = (value) => height - (value / top) * height;
+    context.clearRect(0, 0, canvas.width, height);
     context.lineWidth = ratio;
-    context.strokeStyle = colors.grid;
-    for (const level of [0.25, 0.5, 0.75]) {
-      const y = Math.round(pad + (height - 2 * pad) * level) + 0.5;
+    context.font = `${11 * ratio}px ${palette.font}`;
+    context.textBaseline = "middle";
+    const step = niceStep(top, this.ticks);
+    for (let value = step; value < top; value += step) {
+      const level = Math.round(y(value)) + 0.5;
+      context.strokeStyle = palette.line;
       context.beginPath();
-      context.moveTo(0, y);
-      context.lineTo(width, y);
+      context.moveTo(0, level);
+      context.lineTo(width, level);
+      context.stroke();
+      context.fillStyle = palette.muted;
+      context.fillText(value + step < top ? number(value) : `${number(value)} tok/s`, width + 8 * ratio, Math.max(level, 7 * ratio));
+    }
+    context.save();
+    context.beginPath();
+    context.rect(0, 0, width, height);
+    context.clip();
+    context.fillStyle = context.strokeStyle = palette[key];
+    if (this.bars) {
+      const wide = Math.max(width / WINDOW - ratio, 2 * ratio);
+      for (const sample of seen) if (sample[key] > 0) context.fillRect(x(sample.time) - wide, y(sample[key]), wide, height - y(sample[key]));
+    } else {
+      // (a second without a token ends the line: no zero is drawn between two replies)
+      let run = [];
+      const flush = () => {
+        if (run.length > 1) {
+          context.beginPath();
+          run.forEach(([px, py]) => context.lineTo(px, py));
+          context.lineWidth = 2 * ratio;
+          context.lineJoin = "round";
+          context.stroke();
+          context.lineTo(run.at(-1)[0], height);
+          context.lineTo(run[0][0], height);
+          context.globalAlpha = 0.14;
+          context.fill();
+          context.globalAlpha = 1;
+        }
+        run = [];
+      };
+      for (const sample of seen) sample[key] > 0 ? run.push([x(sample.time), y(sample[key])]) : flush();
+      flush();
+    }
+    if (hover) {
+      context.lineWidth = ratio;
+      context.strokeStyle = palette.muted;
+      context.beginPath();
+      context.moveTo(x(hover.time), 0);
+      context.lineTo(x(hover.time), height);
       context.stroke();
     }
-    const start = now - WINDOW;
-    const maxima = { left: this.scale("left", start), right: this.axes.right ? this.scale("right", start) : null };
-    const x = (time) => ((time - start) / WINDOW) * width;
-    for (const item of this.series) {
-      const top = maxima[item.axis];
-      const y = (value) => height - pad - (Math.min(value, top) / top) * (height - 2 * pad);
-      const color = colors[item.color];
-      const runs = [];
-      let run = [];
-      for (const [time, value] of this.data.get(item.key)) {
-        if (value === null) { if (run.length) runs.push(run); run = []; continue; }
-        if (time >= start - 2) run.push([x(time), y(value)]);
-      }
-      if (run.length) runs.push(run);
-      for (const points of runs) {
-        if (points.length < 2) continue;
-        const trace = () => {
-          context.beginPath();
-          context.moveTo(points[0][0], points[0][1]);
-          for (let index = 1; index < points.length; index += 1) {
-            const [px, py] = points[index - 1];
-            const [cx, cy] = points[index];
-            context.quadraticCurveTo(px, py, (px + cx) / 2, (py + cy) / 2);
-          }
-          context.lineTo(points.at(-1)[0], points.at(-1)[1]);
-        };
-        if (item.fill) {
-          trace();
-          context.lineTo(points.at(-1)[0], height);
-          context.lineTo(points[0][0], height);
-          context.closePath();
-          const gradient = context.createLinearGradient(0, 0, 0, height);
-          gradient.addColorStop(0, withAlpha(color, 0.38));
-          gradient.addColorStop(1, withAlpha(color, 0));
-          context.fillStyle = gradient;
-          context.fill();
-        }
-        trace();
-        context.setLineDash(item.dash ? [4 * ratio, 4 * ratio] : []);
-        context.lineWidth = (item.width || 1.8) * ratio;
-        context.strokeStyle = color;
-        context.shadowColor = item.glow ? color : "transparent";
-        context.shadowBlur = item.glow ? 10 * ratio : 0;
-        context.stroke();
-        context.shadowBlur = 0;
-        context.setLineDash([]);
-      }
-      const last = runs.at(-1)?.at(-1);
-      if (last && item.glow) {
-        context.fillStyle = color;
-        context.shadowColor = color;
-        context.shadowBlur = 12 * ratio;
-        context.beginPath();
-        context.arc(last[0], last[1], 3 * ratio, 0, Math.PI * 2);
-        context.fill();
-        context.shadowBlur = 0;
-      }
-    }
-    this.onAxes?.(maxima);
+    context.restore();
   }
+}
+
+const speedCharts = [
+  new TimeChart($("decode-canvas"), "decode", { floor: 10, ticks: 4 }),
+  new TimeChart($("prefill-canvas"), "prefill", { bars: true, floor: 100, ticks: 1 }),
+];
+let pointer = null;
+$("speed-chart").addEventListener("pointermove", (event) => { pointer = event.clientX; });
+$("speed-chart").addEventListener("pointerleave", () => { pointer = null; });
+
+/// The sample under the pointer, and its values beside it.
+function hoveredSample(now) {
+  const tooltip = $("speed-tooltip");
+  const box = $("speed-chart").getBoundingClientRect();
+  const width = box.width - AXIS;
+  const at = pointer === null ? null : (pointer - box.left) / width;
+  const sample = at === null || at < 0 || at > 1 ? null : samples.reduce((best, item) => {
+    const time = now - WINDOW + at * WINDOW;
+    return !best || Math.abs(item.time - time) < Math.abs(best.time - time) ? item : best;
+  }, null);
+  tooltip.hidden = !sample;
+  if (!sample) return null;
+  tooltip.replaceChildren(element("b", "", clock(sample.time)),
+    element("span", "", swatch("decode"), `${number(sample.decode || null, 1)} tok/s`),
+    element("span", "", swatch("prefill"), `${number(sample.prefill || null)} tok/s`));
+  const left = ((sample.time - now + WINDOW) / WINDOW) * width;
+  styled(tooltip, { left: `${Math.max(0, Math.min(left + 10, width - tooltip.offsetWidth))}px` });
+  return sample;
 }
 
 let lastFrame = 0;
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 function animate(time) {
   requestAnimationFrame(animate);
-  if (document.hidden || time - lastFrame < (reducedMotion.matches ? 1000 : 33)) return;
+  if (document.hidden || $("tab-overview").hidden || time - lastFrame < (reducedMotion.matches ? 1000 : 50)) return;
   lastFrame = time;
-  const now = Date.now() / 1000 + clockOffset;
-  for (const chart of charts) if (chart.visible()) chart.draw(now);
+  const now = serverNow();
+  const hover = hoveredSample(now);
+  for (const chart of speedCharts) chart.draw(now, hover);
 }
 
 // ---- the API key ----
@@ -359,7 +432,7 @@ $("key-form").addEventListener("submit", (event) => {
 
 // ---- tabs ----
 
-const TABS = ["overview", "environment", "logs"];
+const TABS = ["overview", "model", "requests", "environment", "logs"];
 function showTab(name) {
   const tab = TABS.includes(name) ? name : "overview";
   for (const button of document.querySelectorAll(".tabs button")) {
@@ -367,6 +440,7 @@ function showTab(name) {
   }
   for (const item of TABS) $(`tab-${item}`).hidden = item !== tab;
   if (tab === "logs" && $("log-follow").checked) $("log").scrollTop = $("log").scrollHeight;
+  renderTab();
 }
 for (const button of document.querySelectorAll(".tabs button")) {
   button.addEventListener("click", () => { history.replaceState(null, "", `#${button.dataset.tab}`); showTab(button.dataset.tab); });
@@ -376,15 +450,12 @@ window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
 // ---- status ----
 
 let pollTimer = 0;
-// The server's samples (one a second), and how far the server's clock is ahead of this one.
-const samples = [];
-let lastSample = 0;
-let clockOffset = 0;
+let latest = null;
 
 function setState(state, text, progress = null) {
   $("status").dataset.state = state;
   $("status-text").textContent = text;
-  $("status-bar").style.setProperty("width", progress === null ? "0" : `${progress}%`);
+  styled($("status-bar"), { width: progress === null ? "0" : `${progress}%` });
 }
 
 async function poll() {
@@ -419,488 +490,647 @@ function stageText(progress) {
     || progress.stage || "";
 }
 
-function render({ now, server, engine, host, samples: fresh = [] }) {
-  const ready = engine.ready || {};
-  const activity = engine.activity;
+function render(status) {
+  const { now, server, engine, samples: fresh = [] } = status;
+  const live = engine.activity.live;
   clockOffset = now - Date.now() / 1000;
-  const added = fresh.filter((sample) => sample.time > lastSample);
-  for (const sample of added) {
+  for (const sample of fresh) {
+    if (sample.time <= lastSample) continue;
     samples.push(sample);
     lastSample = sample.time;
   }
   while (samples.length > WINDOW + 30) samples.shift();
-  $("model-line").textContent = [server.alias, `${server.backend} · v${server.version}${server.commit ? ` (${server.commit})` : ""}`].join(" · ");
-  $("uptime").textContent = duration(now - server.started);
+  latest = status;
+  $("model-name").textContent = server.model_name || server.alias;
+  $("model-quant").textContent = server.quantization || "";
   if (engine.state === "loading") {
     const progress = engine.progress || {};
-    const share = progress.total ? percent(progress.done, progress.total) : null;
-    setState("loading", [t("loading"), stageText(progress), share === null ? "" : `${number(share)}%`].filter(Boolean).join(" · "), share);
+    const done = progress.total ? percent(progress.done, progress.total) : null;
+    setState("loading", [t("loading"), stageText(progress), done === null ? "" : `${number(done)}%`].filter(Boolean).join(" · "), done);
   } else if (engine.state === "failed") {
     setState("failed", `${t("failed")} · ${engine.error}`);
-  } else if (activity.live) {
-    setState("busy", engine.queued ? `${t("generating")} · ${t("queued", engine.queued)}` : t("generating"));
+  } else if (live) {
+    const rate = decodeNow();
+    setState("busy", rate === null ? t("generating") : `${t("generating")} ${number(rate, 1)} tok/s`);
   } else {
     setState("ready", t("ready"));
   }
-  const rebuilt = renderHardware(engine, host);
-  for (const sample of rebuilt ? samples : added) feed(sample);
-  renderSpeed(activity, ready, engine.queued, samples.at(-1));
-  renderRequests(activity.recent);
-  renderEngine(engine, ready, activity);
-  renderEnvironment(engine, host, server);
   if (!effortChosen) $("effort").value = server.reasoning_effort;
   $("temperature").placeholder = server.temperature == null ? t("auto") : number(server.temperature, 1);
   $("chat-open").classList.toggle("busy", Boolean(controller));
+  renderTab();
 }
 
-// ---- hardware ----
+/// Draw the open tab from the latest status.
+function renderTab() {
+  if (!latest) return;
+  if (!$("tab-overview").hidden) renderOverview(latest);
+  if (!$("tab-model").hidden) { askModel(latest.engine.overview); renderModel(latest); }
+  if (!$("tab-requests").hidden) renderRequests(latest.engine);
+  if (!$("tab-environment").hidden) renderEnvironment(latest);
+}
 
-/// The GPUs Straydog uses, with their sensors; before the engine reports its devices, every
-/// GPU with sensors.
+/// The GPUs Straydog uses, with their sensors; before the engine reports its devices, every GPU with sensors.
 function gpuList(engine, host) {
   const sensors = host?.gpus || [];
   const devices = engine.ready?.gpu?.devices || [];
   const matched = devices.map((device) => ({ device, sensor: sensors.find((sensor) => sensor.pci === device.pci) }));
-  if (matched.length && matched.some((item) => item.sensor)) return matched;
-  if (matched.length && !sensors.length) return matched;
+  if (matched.length && (!sensors.length || matched.some((item) => item.sensor))) return matched;
   return sensors.map((sensor, index) => ({ device: devices[index] || null, sensor }));
 }
 
-let hardwareKey = "";
-const hardware = { gpus: [], cpu: null, memory: null, disk: null };
+// ---- what a request's numbers mean ----
 
-function metric(className, label, unit) {
-  const node = element("div", `metric ${className}`);
-  const value = element("b", "", "—");
-  node.append(value, element("span", "", unit), element("small", "", label));
-  return { node, value, unit: node.querySelector("span") };
+/// The rate of the running reply, as the server's last sample has it.
+function decodeNow() {
+  const rate = samples.at(-1)?.decode;
+  return latest?.engine.activity.live?.tokens > 0 && rate > 0 ? rate : null;
 }
-
-function deviceCard(kind, legend) {
-  const card = element("article", "card glass device");
-  const head = element("div", "device-head");
-  const kindLabel = element("span", "kind", kind);
-  const name = element("span", "name");
-  const temp = element("span", "temp");
-  head.append(kindLabel, name, temp);
-  const metrics = element("div", "metrics");
-  const chart = element("div", "timechart");
-  chart.append(element("canvas"));
-  const legendRow = element("div", "series-legend");
-  for (const [color, label] of legend) {
-    const item = element("span");
-    const swatch = element("i");
-    swatch.style.setProperty("background", `var(--${color})`);
-    item.append(swatch, label);
-    legendRow.append(item);
-  }
-  const foot = element("div", "device-foot");
-  const footLeft = element("span");
-  const footRight = element("span");
-  foot.append(footLeft, footRight);
-  card.append(head, metrics, chart, legendRow);
-  return { card, kindLabel, name, temp, metrics, chart, foot, footLeft, footRight };
-}
-
-function heat(value) {
-  return value >= 80 ? "hot" : value >= 60 ? "warm" : "cool";
-}
-
-function buildHardware(gpus) {
-  charts.clear();
-  const container = $("hardware");
-  container.replaceChildren();
-  hardware.gpus = gpus.map(({ device, sensor }) => {
-    const view = deviceCard(t("gpu"), [["decode", t("busy")], ["heat", "°C"], ["power", t("power")]]);
-    view.pci = sensor?.pci || device?.pci;
-    view.busy = metric("primary", t("busy"), "%");
-    view.power = metric("power", t("power"), "W");
-    view.vram = metric("memory", t("vram"), "GiB");
-    view.metrics.append(view.busy.node, view.power.node, view.vram.node);
-    view.bar = element("div", "bar");
-    view.used = element("span", "used");
-    view.other = element("span", "other");
-    view.mark = element("span", "mark");
-    view.bar.append(view.used, view.other, view.mark);
-    view.card.append(view.bar, view.foot);
-    view.timechart = new TimeChart(view.chart, [
-      { key: "busy", color: "decode", axis: "left", fill: true, glow: true },
-      { key: "temp", color: "heat", axis: "left", width: 1.6 },
-      { key: "power", color: "power", axis: "left", width: 1.4, dash: true },
-    ], { left: { max: 100 } });
-    container.append(view.card);
-    return view;
-  });
-
-  const cpu = deviceCard(t("cpu"), [["decode", t("usage")], ["heat", "°C"]]);
-  cpu.usage = metric("primary", t("usage"), "%");
-  cpu.load = metric("", t("load"), "");
-  cpu.server = metric("power", t("straydog"), "%");
-  cpu.metrics.append(cpu.usage.node, cpu.load.node, cpu.server.node);
-  cpu.cores = element("div", "cores");
-  cpu.card.append(cpu.cores, cpu.foot);
-  cpu.timechart = new TimeChart(cpu.chart, [
-    { key: "usage", color: "decode", axis: "left", fill: true, glow: true },
-    { key: "temp", color: "heat", axis: "left", width: 1.6 },
-  ], { left: { max: 100 } });
-  container.append(cpu.card);
-  hardware.cpu = cpu;
-
-  const memory = deviceCard(t("memory"), [["prefill", t("used")], ["decode", t("serverResident")]]);
-  memory.card.classList.add("memory-card");
-  memory.used = metric("memory", t("used"), "%");
-  memory.amount = metric("", t("used"), "GiB");
-  memory.server = metric("primary", t("serverResident"), "GiB");
-  memory.metrics.append(memory.used.node, memory.amount.node, memory.server.node);
-  memory.bar = element("div", "bar");
-  memory.usedBar = element("span", "used");
-  memory.bar.append(memory.usedBar);
-  memory.scope = element("div", "memory-scope", t("rssScope"));
-  memory.card.append(memory.bar, memory.scope, memory.foot);
-  memory.timechart = new TimeChart(memory.chart, [
-    { key: "used", color: "prefill", axis: "left", fill: true, glow: true },
-    { key: "server", color: "decode", axis: "left", width: 1.6 },
-  ], { left: { max: 100 } });
-  container.append(memory.card);
-  hardware.memory = memory;
-
-  const disk = deviceCard(t("disk"), [["decode", t("diskRead")], ["prefill", t("serverReadIo")]]);
-  disk.card.classList.add("disk");
-  disk.name.textContent = t("allVolumes");
-  disk.read = metric("primary", t("diskRead"), "MiB/s");
-  disk.server = metric("memory", t("serverReadIo"), "MiB/s");
-  disk.metrics.append(disk.read.node, disk.server.node);
-  disk.timechart = new TimeChart(disk.chart, [
-    { key: "read", color: "decode", axis: "left", fill: true, glow: true },
-    { key: "server", color: "prefill", axis: "left", width: 1.6 },
-  ], { left: { max: "auto", floor: 1 } });
-  disk.footLeft.textContent = t("diskScope");
-  disk.footRight.textContent = t("ioScope");
-  disk.card.append(disk.foot);
-  container.append(disk.card);
-  hardware.disk = disk;
-
-  container.style.setProperty("--cards", String(gpus.length + 3));
-  charts.add(speedChart);
-}
-
-/// Charts get their points from the samples: every one after a rebuild, new ones otherwise.
-function feed(sample) {
-  for (const view of hardware.gpus) {
-    const gpu = sample.gpus.find((item) => item.pci === view.pci);
-    view.timechart.push("busy", sample.time, gpu?.busy);
-    view.timechart.push("temp", sample.time, gpu?.temperature);
-    view.timechart.push("power", sample.time, gpu?.power);
-  }
-  hardware.cpu?.timechart.push("usage", sample.time, sample.cpu);
-  hardware.cpu?.timechart.push("temp", sample.time, sample.cpu_temperature);
-  hardware.memory?.timechart.push("used", sample.time, sample.memory);
-  hardware.memory?.timechart.push("server", sample.time, sample.server_memory);
-  hardware.disk?.timechart.push("read", sample.time, sample.disk_read);
-  hardware.disk?.timechart.push("server", sample.time, sample.server_read_io);
-  speedChart.push("decode", sample.time, sample.decode);
-  speedChart.push("prefill", sample.time, sample.prefill);
-}
-
-/// The hardware cards; true when they were built anew.
-function renderHardware(engine, host) {
-  if (!host || !host.server) return false;
-  const gpus = gpuList(engine, host);
-  const key = gpus.map((item) => item.sensor?.pci || item.device?.pci || item.device?.device).join("|");
-  const rebuilt = key !== hardwareKey || !hardware.cpu;
-  if (rebuilt) {
-    hardwareKey = key;
-    buildHardware(gpus);
-  }
-  gpus.forEach(({ device, sensor }, index) => {
-    const view = hardware.gpus[index];
-    view.kindLabel.textContent = device ? `${t("gpu")} ${device.device}` : t("gpu");
-    view.name.textContent = device?.name || sensor?.pci || "";
-    const temps = (sensor?.temperatures || []).map((item) => item.celsius).filter(Number.isFinite);
-    const hottest = temps.length ? Math.max(...temps) : null;
-    view.temp.textContent = celsius(hottest);
-    view.temp.dataset.heat = heat(hottest);
-    view.busy.value.textContent = number(sensor?.busy_percent);
-    view.power.value.textContent = number(sensor?.power_watts);
-    const total = sensor?.vram_total ?? device?.total_bytes;
-    const used = sensor?.vram_used ?? (device ? device.total_bytes - device.free_bytes : null);
-    view.vram.value.textContent = gib(used);
-    view.vram.unit.textContent = `/ ${gib(total)} GiB`;
-    const allocated = device?.allocated_bytes ?? 0;
-    view.used.style.setProperty("width", `${percent(allocated, total) ?? 0}%`);
-    view.other.style.setProperty("left", `${percent(allocated, total) ?? 0}%`);
-    view.other.style.setProperty("width", `${percent(Math.max(0, used - allocated), total) ?? 0}%`);
-    view.mark.hidden = !device?.budget_bytes;
-    view.mark.style.setProperty("left", `${Math.min(99.5, percent(device?.budget_bytes, total) ?? 0)}%`);
-    view.footLeft.textContent = (sensor?.temperatures || []).map((item) => `${item.label} ${number(item.celsius)}°`).join(" · ")
-      || (sensor ? "" : t("noSensors"));
-    view.footRight.textContent = [sensor?.fan_rpm != null ? `${number(sensor.fan_rpm)} rpm` : null,
-      sensor?.fan_percent != null ? `${t("fan")} ${number(sensor.fan_percent)}%` : null,
-      sensor?.clock_mhz != null ? `${number(sensor.clock_mhz)} MHz` : null].filter(Boolean).join(" · ");
-  });
-
-  const cpu = hardware.cpu;
-  cpu.name.textContent = (host.cpu || "").replace(/\(R\)|\(TM\)|\s+\d+-Core Processor|\s+Processor/gi, "");
-  cpu.temp.textContent = celsius(host.cpu_temperature);
-  cpu.temp.dataset.heat = heat(host.cpu_temperature);
-  cpu.usage.value.textContent = number(host.cpu_usage);
-  cpu.load.value.textContent = host.load_average ? number(host.load_average[0], 2) : "—";
-  const serverShare = host.server.cpu_usage / Math.max(host.logical_cores, 1);
-  cpu.server.value.textContent = number(serverShare, 1);
-  const cores = host.cpu_cores || [];
-  if (cpu.cores.childElementCount !== cores.length) cpu.cores.replaceChildren(...cores.map(() => element("i")));
-  cores.forEach((usage, index) => cpu.cores.children[index].style.setProperty("--level", `${Math.min(100, usage)}%`));
-  cpu.footLeft.textContent = t("coresValue", host.physical_cores ?? "—", host.logical_cores);
-  cpu.footRight.textContent = host.load_average ? host.load_average.map((value) => number(value, 2)).join(" / ") : "";
-
-  const memory = hardware.memory;
-  const used = host.memory_total - host.memory_available;
-  memory.name.textContent = `${gib(host.memory_total)} GiB`;
-  memory.used.value.textContent = number(percent(used, host.memory_total));
-  memory.amount.value.textContent = gib(used);
-  memory.server.value.textContent = Number.isFinite(host.server.memory) ? gib(host.server.memory) : "—";
-  memory.server.unit.textContent = Number.isFinite(host.server.memory) ? "GiB" : "";
-  memory.usedBar.style.setProperty("width", `${Math.min(100, Math.max(0, percent(used, host.memory_total) ?? 0))}%`);
-  memory.footLeft.textContent = `${t("available")} ${gib(host.memory_available)} GiB`;
-  memory.footRight.textContent = `${t("swap")} ${gib(host.swap_used)} / ${gib(host.swap_total)} GiB`;
-  hardware.disk.read.value.textContent = number(mibRate(host.disk_read_bytes_per_second), 1);
-  hardware.disk.server.value.textContent = number(mibRate(host.server_read_io_bytes_per_second), 1);
-  hardware.disk.footRight.textContent = t(host.server_read_io_source === "proc_read_bytes" ? "ioScopeLinux"
-    : host.server_read_io_source === "io_counters" ? "ioScope" : "ioScopeUnknown");
-  return rebuilt;
-}
-
-// ---- speed ----
-
-const speedChart = new TimeChart($("speed-chart"), [
-  { key: "prefill", color: "prefill", axis: "right", width: 1.6 },
-  { key: "decode", color: "decode", axis: "left", fill: true, glow: true, width: 2.2 },
-], { left: { max: "auto", floor: 20 }, right: { max: "auto", floor: 200 } });
-speedChart.onAxes = (maxima) => {
-  $("speed-axis-left").textContent = `${number(maxima.left / 1.2)} tok/s`;
-  $("speed-axis-right").textContent = `${number(maxima.right / 1.2)} tok/s`;
-};
-
 // A request that generated at most one token has no decode rate.
 const decodeRate = (entry) => (entry.completion_tokens > 1 ? entry.decode_tokens_per_second : null);
 // A prompt's new tokens and their time; their rate only from 256 on (a few tokens' time is the request's fixed cost).
 const PREFILL_RATE_TOKENS = 256;
 const prefillFresh = (entry) => entry.prefill_tokens ?? Math.max(0, entry.prompt_tokens - entry.cached_tokens);
-const prefillMs = (entry) => (Number.isFinite(entry.prefill_seconds) ? entry.prefill_seconds * 1000 : null);
 const prefillRate = (entry) => {
   const fresh = prefillFresh(entry);
   if (fresh < PREFILL_RATE_TOKENS) return null;
   return entry.prefill_seconds > 0 ? fresh / entry.prefill_seconds : entry.prefill_tokens_per_second ?? null;
 };
-// "新 29 トークン · 108 ms" (with the rate from 256 tokens on), or "cached".
-const prefillText = (entry) => {
-  const fresh = prefillFresh(entry);
-  if (!fresh) return t("cached");
-  const ms = prefillMs(entry), rate = prefillRate(entry);
-  return [t("newTokens", number(fresh)), ms === null ? null : `${number(ms)} ms`, rate === null ? null : `${number(rate)} tok/s`]
-    .filter(Boolean).join(" · ");
-};
+const contextOf = (entry) => entry.prompt_tokens + entry.completion_tokens;
 // Speculative acceptance: the drafts kept of the drafts verified, whichever drafters made them.
 const acceptance = (entry) => (entry.drafted_tokens > 0 ? percent(entry.accepted_tokens, entry.drafted_tokens) : null);
 const drafterName = (kind) => ({ dspark: t("dspark"), lookup: t("lookup"), mtp: t("mtpName"), dflash2: "DFlash2" })[kind] || kind;
-// "DSpark 78% · lookup 97%": each drafter's share of its own drafts kept in a request.
+// "DSpark 78% · Lookup 97%": each drafter's share of its own drafts kept in a request.
 const drafterShares = (entry) => (entry.drafters || [])
   .map((drafter) => `${drafterName(drafter.kind)} ${number(percent(drafter.accepted, drafter.drafted))}%`).join(" · ");
+// (the reply's time as its rate has it, where a worker does not give it)
+const decodeSeconds = (entry) => entry.decode_seconds ?? (decodeRate(entry) > 0 ? entry.completion_tokens / decodeRate(entry) : 0);
+const parts = (entry) => ({ restore: entry.resume_seconds || 0, prefill: entry.prefill_seconds || 0, decode: decodeSeconds(entry) || 0 });
+const totalSeconds = (entry) => entry.request_seconds ?? sum(Object.values(parts(entry)));
+const resumeName = (kind) => ({ live: t("resumeLive"), prefix: t("resumeRoot"), root: t("resumeRoot"), kept: t("resumeKept"), none: t("none") })[kind]
+  || (kind ? t("resumeCheckpoint") : "—");
+const finishName = (reason) => ({ stop: t("finishStop"), length: t("finishLength"), tool_calls: t("finishTools"), cancelled: t("finishCancelled") })[reason]
+  || reason || "—";
+/// What changes with every finished request.
+const requestsKey = (activity) => [activity.requests, activity.failed, activity.recent.at(-1)?.time];
 
 // What the engine runs, as its ready frame says ("" before it is ready).
-function speculationLabel(ready, detail = false) {
+function speculationLabel(ready) {
   if (!ready || (ready.speculation === undefined && ready.speculative_drafts === undefined)) return "";
   const kinds = Array.isArray(ready.speculation) ? ready.speculation
     : ready.speculative_drafts ? [{ kind: "mtp", drafts: ready.speculative_drafts }] : [];
   if (!kinds.length) return t("off");
-  return kinds.map((kind) => {
-    if (kind.kind === "mtp" || kind.kind === "dflash2") return `${drafterName(kind.kind)} ${t("drafts", kind.drafts)}`;
-    return detail && kind.resident ? `${drafterName(kind.kind)} ${kind.resident.join("/")}` : drafterName(kind.kind);
-  }).join(" · ");
+  return kinds.map((kind) => (kind.drafts ? `${drafterName(kind.kind)} ${t("drafts", kind.drafts)}` : drafterName(kind.kind))).join(" · ");
+}
+const kvLabel = (placement) => [placement.host_kv ? t("hostMemory") : t("vram"), placement.kv_q8 ? "Q8_0" : ""].filter(Boolean).join(" · ");
+
+/// A request's time as a bar of its parts.
+const timeBar = (times, total) => stack(["restore", "prefill", "decode"].map((part) => [times[part], part, `${t(part)} ${seconds(times[part])}`]), total);
+
+// ---- the overview ----
+
+const meter = (label, value, note, filled, name) => element("div", "meter", element("div", "", element("span", "", label), element("span", "", element("b", "", value), note)),
+  stack([[Math.min(filled ?? 0, 100), name]], 100));
+
+function renderOverview({ now, server, engine, host }) {
+  const { activity } = engine;
+  const ready = engine.ready || {};
+  const last = activity.recent.at(-1);
+  const live = activity.live;
+  const rate = decodeNow();
+  $("decode-now").textContent = number(rate ?? (last ? decodeRate(last) : null), 1);
+  $("decode-now").parentElement.dataset.live = String(rate !== null);
+  const measured = activity.recent.slice(-20);
+  const rates = measured.map(decodeRate).filter(Number.isFinite);
+  const passes = last?.decode_passes > 0 && last.decode_seconds > 0 ? last.decode_passes : null;
+  redraw("decode-figures", requestsKey(activity), () => [
+    [t("tokensPerPass"), ...unit(number(passes && last.completion_tokens / passes, 1), t("tokensUnit"))],
+    [t("passes"), ...unit(number(passes && passes / last.decode_seconds, 1), t("perSecond"))],
+    [t("speculative"), ...unit(number(last ? acceptance(last) : null), "%")],
+    [t("lastCount", rates.length), ...unit(rates.length ? `${number(Math.min(...rates), 1)}–${number(Math.max(...rates), 1)}` : "—", "tok/s")],
+  ].map(([label, ...value]) => element("div", "", element("span", "", label), element("p", "", ...value))));
+  renderCurrent(engine, ready, server, live, last);
+  renderMemory(engine, host);
+  renderSensors(now, engine, host);
+  $("all-requests").textContent = activity.recent.length ? t("showAll", number(activity.recent.length)) : "";
+  redraw("recent-table", requestsKey(activity), () => {
+    const rows = activity.recent.slice(-5).reverse().map((entry) => [clock(entry.time), number(entry.prompt_tokens),
+      share(percent(entry.cached_tokens, entry.prompt_tokens)), seconds(entry.ttft_seconds), number(prefillRate(entry)), number(decodeRate(entry), 1),
+      share(acceptance(entry)), number(entry.completion_tokens), finishName(entry.finish_reason)]);
+    table($("recent-table"), [[t("time")], [t("prompt"), "n"], [t("reused"), "n"], [t("firstToken"), "n"], [t("prefillRate"), "n"], [t("decodeRate"), "n"],
+      [t("acceptance"), "n"], [t("completion"), "n"], [t("result"), "n"]], rows);
+    return [...$("recent-table").childNodes];
+  });
 }
 
-function renderSpeed(activity, ready, queued, sample) {
-  const live = activity.live;
-  const decodeNow = live && live.tokens > 0 && sample?.decode > 0 ? sample.decode : null;
-  const box = $("live");
-  const waiting = queued ? ` · ${t("queued", queued)}` : "";
-  let barWidth = "0";
-  if (live && live.tokens > 0) {
-    box.dataset.phase = "decode";
-    $("live-phase").textContent = t("decoding");
-    $("live-detail").textContent = `${t("tokens", number(live.tokens))} · ${number(decodeNow, 1)} tok/s${waiting}`;
-    barWidth = "100%";
-  } else if (live && live.prefill_total > 0) {
-    const share = percent(live.prefill_done, live.prefill_total);
-    box.dataset.phase = "prefill";
-    $("live-phase").textContent = t("prefilling");
-    $("live-detail").textContent = `${number(live.prefill_done)} / ${number(live.prefill_total)} · ${number(share)}%${waiting}`;
-    barWidth = `${share}%`;
-  } else if (live) {
-    box.dataset.phase = "prefill";
-    $("live-phase").textContent = t("preparing");
-    $("live-detail").textContent = `${number(live.seconds, 1)} s${waiting}`;
-  } else {
-    box.dataset.phase = "idle";
-    $("live-phase").textContent = t("idle");
-    const last = activity.recent.at(-1);
-    $("live-detail").textContent = last ? t("lastAt", clock(last.time)) : "";
-  }
-  $("live-bar").style.setProperty("width", barWidth);
+function renderCurrent(engine, ready, server, live, last) {
+  const key = live ? [live, engine.queued] : [last?.time, engine.queued, engine.state];
+  redraw("current", key, () => {
+    const title = head(live ? t("running") : t("lastRequest"), engine.queued > 0 && t("queued", number(engine.queued)));
+    if (!live && !last) return [title, element("p", "empty", t("noRequests"))];
+    // (the running one's times: what came before its first token, and since)
+    const times = live ? { restore: 0, prefill: live.seconds - live.decode_seconds, decode: live.decode_seconds } : parts(last);
+    const reading = live && live.prefill_total > 0 && !live.tokens;
+    const notes = live
+      ? { prefill: reading ? `${number(live.prefill_done)} / ${number(live.prefill_total)}` : "", decode: live.tokens ? t("tokens", number(live.tokens)) : "" }
+      : { restore: resumeName(last.resumed_from), prefill: t("newTokens", number(prefillFresh(last))), decode: t("tokens", number(last.completion_tokens)) };
+    const context = live ? live.prefill_total + live.tokens : contextOf(last);
+    const limit = ready.context ?? server.context;
+    const placement = ready.placement || {};
+    const reused = live ? null : percent(last.cached_tokens, last.prompt_tokens);
+    return [title, timeBar(times),
+      element("div", "steps", ["restore", "prefill", "decode"].filter((part) => !live || part !== "restore").map((part) =>
+        element("div", "", swatch(part), element("span", "", t(part), element("small", "", notes[part])), element("b", "", seconds(times[part]))))),
+      meter(t("context"), number(context), ` / ${number(limit)}`, percent(context, limit), "strong"),
+      reused === null ? null : meter(t("cacheReuse"), share(reused), ` ${number(last.cached_tokens)} / ${number(last.prompt_tokens)}`, reused, "strong"),
+      facts(element("dl", "facts"), [
+        [t("kv"), ready.placement ? kvLabel(placement) : null],
+        [t("speculation"), speculationLabel(ready) || null],
+        [t("prefillBatch"), number(placement.prefill_batch_size ?? server.batch_size)],
+        [t("gemm"), server.gemm.toUpperCase()],
+      ])];
+  });
+}
 
-  const last = activity.recent.at(-1);
-  $("decode-value").textContent = number(decodeNow ?? (last ? decodeRate(last) : null), 1);
-  $("decode-note").textContent = decodeNow !== null ? t("live") : last ? t("lastRequest") : "";
-  $("prefill-value").textContent = number(last && prefillFresh(last) ? prefillMs(last) : null);
-  $("prefill-note").textContent = last ? prefillText(last) : "";
-  $("ttft-value").textContent = number(last?.ttft_seconds, 2);
-  $("ttft-note").textContent = last ? t("lastRequest") : "";
-  $("speculative-value").textContent = number(last ? acceptance(last) : null);
-  $("speculative-note").textContent = (last && drafterShares(last)) || speculationLabel(ready);
+const MEMORY_PARTS = ["weights", "experts", "drafter", "kv", "work"];
+const partName = (part) => ({ weights: t("weights"), experts: t("experts"), drafter: t("drafterPart"), kv: t("kvPart"), work: t("workPart") })[part];
+const partColor = (part) => `part-${part}`;
+
+function renderMemory(engine, host) {
+  const devices = engine.memory?.devices || [];
+  const names = engine.ready?.gpu?.devices || [];
+  const beside = engine.memory?.host || {};
+  redraw("memory", [engine.memory, names.map((device) => device.name), host?.memory_total], () => {
+    const row = (label, used, of, held, room) => {
+      const items = MEMORY_PARTS.filter((part) => held[part] > 0);
+      return element("div", "memory-row",
+        element("div", "", element("span", "", label), element("span", "", element("b", "", gib(used, 2)), ` / ${of}`)),
+        stack(items.map((part) => [held[part], partColor(part), `${partName(part)} ${gib(held[part], 2)} GiB`]), room),
+        legend(items.map((part) => [partColor(part), partName(part), gib(held[part], 2)])));
+    };
+    const rows = devices.map((device, index) => row(`${t("vram")}${devices.length > 1 ? ` · ${t("gpu")} ${names[index]?.device ?? index}` : ""}`,
+      device.used, `${gib(device.budget, 2)} GiB`, device.parts, Math.max(device.budget, device.used)));
+    const held = sum(Object.values(beside));
+    if (held) rows.push(row(t("hostMemory"), held, `${gib(host?.memory_total)} GiB`, beside, Math.max(host?.memory_total || 0, held)));
+    return [head(t("memoryPlacement")), ...(rows.length ? rows : [element("p", "empty", "—")])];
+  });
+}
+
+function sparkline(now, value, top, name) {
+  const points = samples.map((sample) => [sample.time, value(sample)]).filter(([time]) => time > now - WINDOW);
+  const peak = top ?? Math.max(1, ...points.map(([, item]) => item || 0)) * 1.1;
+  let line = "";
+  let open = false;
+  for (const [time, item] of points) {
+    if (!Number.isFinite(item)) { open = false; continue; }
+    line += `${open ? "L" : "M"}${(((time - now + WINDOW) / WINDOW) * 200).toFixed(1)} ${(27 - (Math.min(item, peak) / peak) * 25).toFixed(1)}`;
+    open = true;
+  }
+  const path = svg("path", { d: line || "M0 27" });
+  styled(path, { stroke: color(name) });
+  return svg("svg", { viewBox: "0 0 200 28", preserveAspectRatio: "none", "aria-hidden": "true" }, path);
+}
+
+function renderSensors(now, engine, host) {
+  if (!host?.server) return;
+  const gpus = gpuList(engine, host);
+  const rows = gpus.flatMap(({ device, sensor }, index) => {
+    const label = (text) => (gpus.length > 1 ? `${text} ${device?.device ?? index}` : text);
+    const of = (key) => (sample) => sample.gpus.find((item) => item.pci === (sensor?.pci || device?.pci))?.[key];
+    const hottest = Math.max(...(sensor?.temperatures || []).map((item) => item.celsius).filter(Number.isFinite));
+    return [
+      [label(t("gpuBusy")), number(sensor?.busy_percent), "%", sparkline(now, of("busy"), 100, "decode")],
+      [label(t("gpuTemperature")), number(hottest), "°C", sparkline(now, of("temperature"), 100, "text")],
+      [label(t("gpuPower")), number(sensor?.power_watts), sensor?.power_cap_watts ? `/ ${number(sensor.power_cap_watts)} W` : "W", sparkline(now, of("power"), 100, "text")],
+    ];
+  });
+  rows.push(
+    [t("cpu"), number(host.cpu_usage), "%", sparkline(now, (sample) => sample.cpu, 100, "muted")],
+    [t("memory"), gib(host.memory_total - host.memory_available), `/ ${gib(host.memory_total)} GiB`, sparkline(now, (sample) => sample.memory, 100, "muted")],
+    [t("disk"), number(mibRate(host.disk_read_bytes_per_second), 1), "MiB/s", sparkline(now, (sample) => sample.disk_read, null, "muted")],
+  );
+  $("sensors").replaceChildren(...rows.map(([label, value, after, line]) =>
+    element("div", "", element("span", "", label), line, element("p", "", element("b", "", value), element("small", "", ` ${after}`)))));
+}
+
+// ---- the model ----
+
+// How the model is built and where its experts are (/dashboard/model), of the version the status gave.
+let model = null;
+let asking = false;
+let selectedLayer = null;
+
+async function askModel(version) {
+  if (asking || !version || model?.version === version) return;
+  asking = true;
+  try {
+    const response = await fetch("/dashboard/model", { headers: authorized(), cache: "no-store" });
+    if (response.ok) model = await response.json();
+  } catch { /* the status poll reports an unreachable server */ }
+  asking = false;
+  if (model && latest && !$("tab-model").hidden) renderModel(latest);
+}
+
+const PLACES = { v: "vram", l: "vram", h: "host", d: "drive" };
+const placeName = (place) => ({ vram: t("vram"), host: t("hostMemory"), drive: t("drive") })[place];
+const placeColor = (place) => `place-${place}`;
+
+/// Each layer's experts: how many are at each place, and how its uses fall on them. A partially resident model counts the uses its VRAM
+/// served; a store's are those of the experts there now.
+function expertLayers(experts) {
+  return (experts?.layer || []).map((layer, index) => {
+    const places = [...experts.places[index]];
+    const uses = experts.uses[index];
+    const count = { vram: 0, host: 0, drive: 0 };
+    const used = { vram: 0, host: 0, drive: 0 };
+    places.forEach((letter, expert) => { count[PLACES[letter]] += 1; used[PLACES[letter]] += uses[expert] || 0; });
+    const total = sum(uses);
+    const served = experts.served[index];
+    if (Number.isFinite(served)) { used.vram = served; used.host = total - served; used.drive = 0; }
+    return { layer, places, uses, count, used, total, loading: places.filter((letter) => letter === "l").length };
+  });
+}
+
+function renderModel({ server, engine }) {
+  const ready = engine.ready || {};
+  const recent = engine.activity.recent.slice(-40);
+  const layers = expertLayers(model?.experts);
+  const structure = model?.structure || {};
+  const memory = engine.memory;
+  const base = [model?.version, engine.state, requestsKey(engine.activity)];
+  redraw("model-facts", base, () => modelFacts(server, ready, structure));
+  redraw("model-tiles", base, () => modelTiles(ready, structure, layers, memory, recent));
+  redraw("layers", [...base, selectedLayer], () => (layers.length ? expertChart(layers) : layerChart(structure, model?.layers)));
+  redraw("model-columns", base, () => modelColumns(structure, layers, memory, recent));
+  redraw("performance", base, () => performanceStrips(recent, layers));
+}
+
+function modelFacts(server, ready, structure) {
+  const placement = ready.placement || {};
+  const slots = Array.isArray(placement.expert_slots) ? placement.expert_slots : null;
+  const group = (title, rows) => [element("h2", "", title), facts(element("dl", "facts"), rows)];
+  const has = (value) => value !== null && value !== undefined;
+  return [
+    element("h1", "", server.model_name || server.alias), element("p", "quant", server.quantization || ""),
+    ...group(t("model"), [
+      [t("provider"), server.provider],
+      has(structure.bytes) && [t("files"), `${number(structure.bytes / 1e9, 1)} GB`],
+      has(structure.tensors) && [t("tensors"), number(structure.tensors)],
+      has(ready.vision) && [t("imageInput"), ready.vision ? t("yes") : t("no")],
+      Array.isArray(placement.lora) && placement.lora.length > 0 && ["LoRA", number(placement.lora.length)],
+    ]),
+    ...group(t("structure"), [
+      [t("architecture"), structure.architecture || ready.architecture],
+      [t("layers"), number(structure.layers)],
+      has(structure.width) && [t("width"), number(structure.width)],
+      has(structure.ffn) && [t("ffn"), number(structure.ffn)],
+      has(structure.heads) && [t("heads"), has(structure.kv_heads) ? `${number(structure.heads)} Q · ${number(structure.kv_heads)} K/V` : number(structure.heads)],
+      has(structure.window) && [t("window"), t("tokens", number(structure.window))],
+      has(structure.experts) && [t("expertsPerLayer"), number(structure.experts)],
+      has(structure.experts_used) && [t("expertsUsed"), number(structure.experts_used)],
+      has(structure.vocabulary) && [t("vocabulary"), number(structure.vocabulary)],
+      has(structure.context) && [t("contextLimit"), number(structure.context)],
+    ]),
+    ...group(t("runtime"), [
+      [t("devices"), (ready.gpu?.devices || []).map((device) => device.name).join(" + ") || server.devices.join(", ")],
+      (ready.gpu?.devices || []).length > 1 && [t("splitMode"), server.split_mode],
+      [t("context"), number(ready.context ?? server.context)],
+      has(structure.experts) && !slots && has(placement.resident) && [t("residency"), placement.resident ? t("fullyResident") : t("partiallyResident")],
+      slots && [t("expertSlots"), slots.map((count) => number(count)).join(" + ")],
+      has(placement.host_expert_bytes) && [t("hostBudget"), sizeGiB(placement.host_expert_bytes)],
+      ready.placement && [t("kv"), kvLabel(placement)],
+      [t("prefillBatch"), number(placement.prefill_batch_size ?? server.batch_size)],
+      [t("gemm"), server.gemm.toUpperCase()],
+      [t("speculation"), speculationLabel(ready) || null],
+      has(ready.state_bytes) && [t("sequenceState"), sizeGiB(ready.state_bytes)],
+      has(ready.loaded_seconds) && [t("loadedIn"), seconds(ready.loaded_seconds)],
+    ]),
+  ];
+}
+
+// Of a generated token's experts, those the GPU computed: held in VRAM, or read from host memory.
+const gpuComputed = (entry) => percent((entry.experts?.vram || 0) + (entry.experts?.assist || 0),
+  (entry.experts?.vram || 0) + (entry.experts?.assist || 0) + (entry.experts?.cpu || 0));
+const vramFound = (entry) => percent(entry.experts?.vram, sum(["vram", "host", "drive", "cpu"].map((place) => entry.experts?.[place])));
+/// Whether requests ran on a partially resident model, whose CPU computes what VRAM does not hold.
+const isShared = (recent) => recent.some((entry) => entry.experts && "assist" in entry.experts);
+
+function modelTiles(ready, structure, layers, memory, recent) {
+  const devices = memory?.devices || [];
+  const vram = devices.length === 0 ? tile(t("vram"), "—", "GiB")
+    : tile(t("vram"), gib(sum(devices.map((device) => device.used)), 2), `/ ${gib(sum(devices.map((device) => device.budget)), 2)} GiB`);
+  const withExperts = recent.filter((entry) => entry.experts);
+  const last = (read, digits) => number(median(withExperts.map(read)), digits);
+  if (layers.length) {
+    const held = sum(layers.map((layer) => layer.count.vram));
+    const all = sum(layers.map((layer) => layer.places.length));
+    const placed = tile(t("expertsInVram"), number(percent(held, all)), `%  ${number(held)} / ${number(all)}`);
+    if (isShared(recent)) {
+      return [placed, tile(t("gpuCompute"), last(gpuComputed), "%"), tile(t("cpuCompute"), last((entry) => entry.experts.cpu_ms, 1), t("msPerToken")), vram];
+    }
+    if (withExperts.length) {
+      return [placed, tile(t("vramHits"), last(vramFound), "%"), tile(t("driveReads"), last((entry) => entry.experts.drive, 1), t("perToken")), vram];
+    }
+    return [placed, tile(t("layers"), number(structure.layers)), tile(t("experts"), sizeOf(memory, "experts"), "GiB"), vram];
+  }
+  const placement = model?.layers;
+  if (placement) {
+    const host = placement.ffn_host.filter(Boolean).length;
+    const moved = sum(placement.ffn_host.map((there, layer) => (there ? structure.ffn_bytes[layer] : 0)));
+    return [tile(t("ffnInVram"), number(placement.ffn_host.length - host), t("layersUnit", number(placement.ffn_host.length))),
+      tile(t("transfer"), gib(moved, 2), t("perPass")), tile(t("kvPart"), gib(sum(placement.kv_bytes), 2), "GiB"), vram];
+  }
+  return [tile(t("layers"), number(structure.layers)), tile(t("weights"), sizeOf(memory, "weights"), "GiB"), tile(t("kvPart"), sizeOf(memory, "kv"), "GiB"), vram];
+}
+
+/// A part's GiB over every device and the host.
+const sizeOf = (memory, part) => (memory ? gib(sum(memory.devices.map((device) => device.parts[part])) + (memory.host[part] || 0), 2) : "—");
+
+/// A row of columns, one a layer, to choose one from. `columns` give each its title and its segments, bottom first: [share of the
+/// height, colour]; several strips stand one under the other.
+function layerColumns(columns, strips) {
+  const chosen = columns.findIndex(({ layer }) => layer === selectedLayer);
+  const at = chosen < 0 ? 0 : chosen;
+  const buttons = columns.map(({ layer, title, segments }, index) => {
+    const button = element("button", "", segments.map((segment) => element("span", "", segment.map(([part, name]) =>
+      styled(element("i"), { height: `${part * 100}%`, background: color(name) })))));
+    button.type = "button";
+    button.title = title;
+    button.setAttribute("aria-label", title);
+    button.setAttribute("aria-pressed", String(index === at));
+    button.tabIndex = index === at ? 0 : -1;
+    button.addEventListener("click", () => chooseLayer(layer));
+    return button;
+  });
+  const row = element("div", `layer-columns strips-${strips.length}`, buttons);
+  // (one stop for the keyboard, whose arrows go from layer to layer)
+  row.addEventListener("keydown", (event) => {
+    const next = at + ({ ArrowRight: 1, ArrowLeft: -1 }[event.key] || 0);
+    if (next === at || !columns[next]) return;
+    event.preventDefault();
+    chooseLayer(columns[next].layer);
+  });
+  const names = strips.length > 1 && element("div", `strip-names strips-${strips.length}`, strips.map((name) => element("span", "", name)));
+  return [at, element("div", "scroll", element("div", "layer-chart", names, element("div", "", row,
+    element("div", "time-axis", element("span", "", t("layer", columns[0].layer)), element("span", "", t("layer", columns.at(-1).layer))))))];
+}
+
+function chooseLayer(layer) {
+  selectedLayer = layer;
+  renderTab();
+  document.querySelector(".layer-columns [aria-pressed=true]")?.focus();
+}
+
+const mib = (bytes) => number(bytes / 2 ** 20, 1);
+
+/// A model without routed experts: each layer's bytes, and which lie in host memory where the engine tells.
+function layerChart(structure, placement) {
+  if (!structure.layer?.length) return [];
+  const rows = structure.layer.map((layer, index) => ({
+    layer, ffn: structure.ffn_bytes[index], attention: structure.attention_bytes[index], kv: placement?.kv_bytes?.[layer] || 0,
+    ffnHost: Boolean(placement?.ffn_host?.[layer]), kvHost: Boolean(placement?.kv_host?.[layer]),
+  }));
+  const peak = Math.max(...rows.map((row) => row.ffn + row.attention + row.kv));
+  const [at, chart] = layerColumns(rows.map((row) => ({
+    layer: row.layer, title: t("layer", row.layer),
+    segments: [[[row.ffn / peak, row.ffnHost ? "place-host" : "place-vram"], [row.attention / peak, "layer-attention"], [row.kv / peak, row.kvHost ? "layer-kv-host" : "layer-kv"]]],
+  })), [""]);
+  const row = rows[at];
+  const where = (host) => (host ? t("host") : t("vram"));
+  const items = [["place-vram", t("ffn")], ["layer-attention", t("attention")], placement && ["layer-kv", t("kvPart")],
+    rows.some((item) => item.ffnHost) && ["place-host", t("ffnHost")], rows.some((item) => item.kvHost) && ["layer-kv-host", t("kvHost")]].filter(Boolean);
+  const value = (label, bytes, host) => element("span", "", element("small", "", label), element("b", "", mib(bytes)), element("small", "", `MiB${placement ? ` · ${where(host)}` : ""}`));
+  return [element("div", "section-head", element("h2", "", t("layerPlacement")), legend(items)), chart,
+    element("div", "chosen", element("div", "chosen-line", element("strong", "", t("layer", row.layer)), value(t("attention"), row.attention, false),
+      placement && value(t("kvPart"), row.kv, row.kvHost), value(t("ffn"), row.ffn, row.ffnHost)))];
+}
+
+/// A mixture of experts: where each layer's experts are and how its uses fall on them; the chosen layer's, expert by expert.
+function expertChart(layers) {
+  const places = ["vram", "host", "drive"].filter((place) => layers.some((layer) => layer.count[place]));
+  const used = layers.some((layer) => layer.total > 0);
+  const [at, chart] = layerColumns(layers.map((layer) => ({
+    layer: layer.layer, title: `${t("layer", layer.layer)} · ${places.map((place) => `${placeName(place)} ${number(layer.count[place])}`).join(" · ")}`,
+    segments: [places.map((place) => [layer.count[place] / layer.places.length, placeColor(place)]),
+      ...(used ? [places.map((place) => [layer.total ? layer.used[place] / layer.total : 0, placeColor(place)])] : [])],
+  })), used ? [t("placement"), t("uses")] : [t("placement")]);
+  const layer = layers[at];
+  const value = (label, text) => element("span", "", element("small", "", label), element("b", "", text));
+  const order = layer.places.map((letter, expert) => [layer.uses[expert] || 0, PLACES[letter]]).sort((a, b) => b[0] - a[0]);
+  const width = order.length * 3;
+  const top = Math.max(1, order[0][0]);
+  const paths = places.map((place) => svg("path", { d: order.map(([, there], index) => (there === place ? `M${index * 3} 88h3v24h-3z` : "")).join("") || "M0 0", class: placeColor(place) }));
+  const bars = svg("path", { d: order.map(([uses], index) => (uses ? `M${index * 3} 82V${(82 - Math.max(1, (uses / top) * 80)).toFixed(1)}h2.4V82z` : "")).join("") || "M0 0", class: "uses" });
+  const detail = layer.total > 0 && element("div", "expert-order",
+    element("div", "strip-names", element("span", "", t("uses")), element("span", "", t("placement"))),
+    element("div", "", svg("svg", { viewBox: `0 0 ${width} 112`, preserveAspectRatio: "none", role: "img", "aria-label": t("byUse") }, bars, ...paths),
+      element("div", "time-axis", element("span", "", t("rank", 1)), element("span", "", t("byUse")), element("span", "", t("rank", number(order.length))))));
+  return [element("div", "section-head", element("h2", "", t("layerExperts")), legend(places.map((place) => [placeColor(place), placeName(place)]))), chart,
+    element("div", "chosen", element("div", "chosen-line", element("strong", "", t("layer", layer.layer)), ...places.map((place) => value(placeName(place), number(layer.count[place]))),
+      layer.loading > 0 && value(t("loadingExperts"), number(layer.loading)),
+      layer.total > 0 && value(t("vramHits"), share(percent(layer.used.vram, layer.total)))), detail)];
+}
+
+/// Rows of [label, value, share, colour] as a table with their share.
+const shareTable = (title, valueTitle, rows) => table(element("table"), [[title], [valueTitle, "n"], [t("share"), "n"]],
+  rows.map(([label, value, part, name]) => [name ? [swatch(name), label] : label, value, part === null ? "" : share(part)]));
+
+function modelColumns(structure, layers, memory, recent) {
+  const columns = [];
+  if (memory) {
+    const bytes = { vram: {}, host: { ...memory.host }, drive: {} };
+    for (const device of memory.devices) for (const [part, held] of Object.entries(device.parts)) bytes.vram[part] = (bytes.vram[part] || 0) + held;
+    // (what only the drive holds: those layers' experts at their size)
+    const drive = sum(layers.map((layer) => {
+      const index = structure.layer?.indexOf(layer.layer) ?? -1;
+      return index < 0 ? 0 : (structure.expert_bytes[index] / layer.places.length) * layer.count.drive;
+    }));
+    if (drive) bytes.drive.experts = drive;
+    const places = ["vram", "host", "drive"].filter((place) => place !== "drive" || drive);
+    const peak = Math.max(...places.flatMap((place) => Object.values(bytes[place])));
+    const cell = (held, place) => (held ? [styled(element("span", "bar"), { width: `${(held / peak) * 45}%`, background: color(placeColor(place)) }), gib(held, 2)] : null);
+    columns.push(element("section", "", head(t("memory")), table(element("table", "bars"), [[t("itemGib")], ...places.map((place) => [placeName(place), "n"])],
+      MEMORY_PARTS.filter((part) => places.some((place) => bytes[place][part])).map((part) => [partName(part), ...places.map((place) => cell(bytes[place][part], place))]),
+      [t("total"), ...places.map((place) => gib(sum(Object.values(bytes[place])), 2))])));
+  }
+  const measured = recent.filter((entry) => entry.experts);
+  const middle = (read) => median(measured.map(read)) || 0;
+  const right = [];
+  if (isShared(recent)) {
+    const wait = middle((entry) => entry.experts.wait_ms);
+    const cpu = middle((entry) => entry.experts.cpu_ms);
+    const total = Math.max(middle((entry) => 1000 / decodeRate(entry)), wait + cpu);
+    const time = [[t("gpuWait"), wait, "place-vram"], [t("cpuExperts"), cpu, "place-host"], [t("other"), total - wait - cpu, "part-work"]];
+    right.push(head(t("tokenTime"), `${number(total, 1)} ms`), stack(time.map(([label, value, name]) => [value, name, label])),
+      shareTable("", "ms", time.map(([label, value, name]) => [label, number(value, 1), percent(value, total), name])));
+    const done = [[t("gpu"), "vram", "place-vram"], [t("gpuTransferred"), "assist", "place-assist"], [t("cpu"), "cpu", "place-host"]].map(([label, key, name]) => [label, middle((entry) => entry.experts[key]), name]);
+    const all = sum(done.map(([, value]) => value));
+    right.push(shareTable(t("computedOn"), t("perToken"), [...done.map(([label, value, name]) => [label, number(value), percent(value, all), name]),
+      [t("swaps"), number(middle((entry) => entry.experts.swaps), 1), null]]));
+  } else if (measured.length) {
+    const places = ["vram", "host", "drive", "cpu"];
+    const label = (place) => (place === "cpu" ? t("cpu") : placeName(place));
+    const name = (place) => (place === "cpu" ? "place-assist" : placeColor(place));
+    const found = places.map((place) => [place, middle((entry) => entry.experts[place])]).filter(([place, value]) => place !== "cpu" || value);
+    const all = sum(found.map(([, value]) => value));
+    right.push(head(t("foundInDecode")), stack(found.map(([place, value]) => [value, name(place), label(place)])),
+      shareTable("", t("perToken"), found.map(([place, value]) => [label(place), number(value, value < 10 ? 1 : 0), percent(value, all), name(place)])));
+    const read = places.slice(0, 3).map((place) => [place, sum(recent.map((entry) => entry.prefill_experts?.[place]))]);
+    const count = sum(read.map(([, value]) => value));
+    if (count) right.push(shareTable(t("foundInPrefill"), t("countUnit"), read.map(([place, value]) => [label(place), number(value), percent(value, count), name(place)])));
+  }
+  if (structure.types?.length && right.length < 5) {
+    const all = structure.bytes;
+    const types = structure.types.slice(0, 6);
+    right.push(shareTable(t("weightFormats"), "GB", types.map(([kind, size]) => [kind, number(size / 1e9, 2), percent(size, all)])));
+  }
+  if (right.length) columns.push(element("section", "", right));
+  return columns;
+}
+
+/// The latest requests as dots on a line, with their median.
+function strip(label, values, after, digits, { log = false, note } = {}) {
+  const found = values.filter(Number.isFinite).filter((value) => !log || value > 0);
+  if (!found.length) return null;
+  const scale = log ? Math.log : (value) => value;
+  const [low, high] = [Math.min(...found.map(scale)), Math.max(...found.map(scale))];
+  const pad = (high - low) * 0.06 || Math.abs(high) * 0.05 || 1;
+  const at = (value) => ((scale(value) - low + pad) / (high - low + 2 * pad)) * 100;
+  const back = log ? Math.exp : (value) => value;
+  const middle = median(found);
+  const dots = found.map((value) => {
+    const dot = styled(element("i"), { left: `${at(value)}%` });
+    dot.title = `${number(value, digits)} ${after}`;
+    return dot;
+  });
+  return element("div", "strip", element("div", "", element("span", "", label), element("p", "", element("b", "", number(middle, digits)), element("small", "", ` ${after}`))),
+    element("div", "dots", dots, styled(element("span", "middle"), { left: `${at(middle)}%` })),
+    element("div", "time-axis", element("span", "", number(back(low), digits)), note && element("span", "", note), element("span", "", number(back(high), digits))));
+}
+
+function performanceStrips(recent, layers) {
+  const strips = [
+    strip(t("decode"), recent.map(decodeRate), "tok/s", 1),
+    strip(t("prefill"), recent.map(prefillRate), "tok/s", 0, { note: t("freshFrom", PREFILL_RATE_TOKENS) }),
+    strip(t("firstToken"), recent.map((entry) => entry.ttft_seconds), "s", 2, { log: true, note: t("logScale") }),
+    strip(t("speculative"), recent.map(acceptance), "%", 0),
+    layers.length > 0 && (isShared(recent) ? strip(t("gpuCompute"), recent.filter((entry) => entry.experts).map(gpuComputed), "%", 0)
+      : strip(t("vramHits"), recent.filter((entry) => entry.experts).map(vramFound), "%", 0)),
+  ].filter(Boolean);
+  return strips.length ? [head(t("performance"), t("medianOf", number(recent.length))), element("div", "strips", strips)] : [];
 }
 
 // ---- requests ----
 
-let chartEntries = [];
-let hovered = null;
+const FILTERS = {
+  all: ["all", () => true],
+  none: ["noReuse", (entry) => !entry.cached_tokens],
+  slow: ["slowFirst", (entry) => entry.ttft_seconds >= 1],
+};
+let requestFilter = "all";
+let selectedRequest = null;
 
-function prepareChart(id) {
-  const node = $(id).querySelector("svg");
-  node.replaceChildren();
-  if (id === "decode-chart") {
-    const gradient = svg("linearGradient", { id: "decode-fill", x1: 0, y1: 0, x2: 0, y2: 1 });
-    gradient.append(svg("stop", { offset: 0, class: "stop-a" }), svg("stop", { offset: 1, class: "stop-b" }));
-    const defs = svg("defs");
-    defs.append(gradient);
-    node.append(defs);
-  }
-  for (const level of [0.25, 0.5, 0.75, 1]) {
-    node.append(svg("line", { x1: 0, x2: 600, y1: 120 - level * 110, y2: 120 - level * 110, class: "grid" }));
-  }
-  return node;
+function chooseRequest(entry) {
+  selectedRequest = entry.time;
+  renderTab();
 }
 
-function renderRequests(recent) {
-  chartEntries = recent.slice(-40);
-  $("chart-empty").hidden = chartEntries.length > 0;
-  $("request-count").textContent = recent.length ? `${number(recent.length)}` : "";
-  const slot = 600 / Math.max(chartEntries.length, 1);
-  const x = (index) => slot * index + slot / 2;
-
-  const decode = prepareChart("decode-chart");
-  const decodes = chartEntries.map(decodeRate);
-  const decodeTop = Math.max(...decodes.filter(Number.isFinite), 0) * 1.1 || 1;
-  $("decode-axis").textContent = chartEntries.length ? t("peak", number(decodeTop / 1.1, 1)) : "";
-  const points = decodes.map((value, index) => [index, value]).filter(([, value]) => Number.isFinite(value));
-  const y = (value) => 120 - (value / decodeTop) * 110;
-  if (points.length) {
-    const line = points.map(([index, value], at) => `${at ? "L" : "M"}${x(index).toFixed(1)},${y(value).toFixed(1)}`).join("");
-    if (points.length > 1) {
-      decode.append(svg("path", { d: `${line}L${x(points.at(-1)[0]).toFixed(1)},120L${x(points[0][0]).toFixed(1)},120Z`, class: "area" }));
-    }
-    decode.append(svg("path", { d: line, class: "line" }));
-    for (const [index, value] of points) {
-      decode.append(svg("circle", { cx: x(index), cy: y(value), r: 2.6, class: "dot", "data-index": index }));
-    }
-  }
-
-  const prefill = prepareChart("prefill-chart");
-  const prefills = chartEntries.map(prefillRate);
-  const prefillTop = Math.max(...prefills.filter(Number.isFinite), 0) * 1.1 || 1;
-  $("prefill-axis").textContent = chartEntries.length ? t("peak", number(prefillTop / 1.1)) : "";
-  prefills.forEach((value, index) => {
-    if (!Number.isFinite(value)) return;
-    const height = Math.max((value / prefillTop) * 110, 1);
-    const width = Math.min(slot * 0.64, 24);
-    prefill.append(svg("rect", { x: x(index) - width / 2, width, y: 120 - height, height, rx: 2, class: "bar-rect", "data-index": index }));
+function renderRequests({ activity }) {
+  const { recent } = activity;
+  const key = requestsKey(activity);
+  const chosen = recent.find((entry) => entry.time === selectedRequest) || recent.at(-1);
+  const rates = recent.map(decodeRate);
+  redraw("request-tiles", key, () => {
+    const first = recent.map((entry) => entry.ttft_seconds);
+    const [reused, read] = [sum(recent.map((entry) => entry.cached_tokens)), sum(recent.map((entry) => entry.prompt_tokens))];
+    return [
+      tile(t("decodeMedian"), number(median(rates), 1), "tok/s", `p5 ${number(quantile(rates, 0.05), 1)}`),
+      tile(t("firstTokenMedian"), number(median(first), 2), "s", `p95 ${number(quantile(first, 0.95), 1)} s`),
+      tile(t("prefillMedian"), number(median(recent.map(prefillRate))), "tok/s", t("freshFrom", PREFILL_RATE_TOKENS)),
+      tile(t("cacheReuse"), number(percent(reused, read)), "%", `${number(reused)} / ${number(read)}`),
+    ];
   });
-  if (hovered !== null) highlight(hovered);
-}
-
-function highlight(index) {
-  for (const node of document.querySelectorAll(".requests [data-index]")) {
-    node.classList.toggle("active", Number(node.dataset.index) === index);
-  }
-}
-
-function showTooltip(event) {
-  if (!chartEntries.length) return;
-  const card = document.querySelector(".requests");
-  const area = event.currentTarget.querySelector("svg").getBoundingClientRect();
-  const index = Math.min(chartEntries.length - 1, Math.max(0, Math.floor(((event.clientX - area.left) / area.width) * chartEntries.length)));
-  const entry = chartEntries[index];
-  hovered = index;
-  highlight(index);
-  const tooltip = $("tooltip");
-  const list = element("dl");
-  const accepted = acceptance(entry);
-  facts(list, [
-    [t("prompt"), `${number(entry.prompt_tokens)} (${t("cached")} ${number(entry.cached_tokens)})`],
-    [t("completion"), number(entry.completion_tokens)],
-    [t("prefill"), prefillText(entry)],
-    [t("decode"), decodeRate(entry) === null ? "—" : `${number(decodeRate(entry), 1)} tok/s`],
-    [t("ttft"), `${number(entry.ttft_seconds, 2)} s`],
-    accepted === null ? null : [t("acceptance"), `${number(accepted)}% (${drafterShares(entry)})`],
-    [t("finish"), entry.finish_reason],
-  ]);
-  tooltip.replaceChildren(element("b", "", clock(entry.time)), list);
-  tooltip.hidden = false;
-  const box = card.getBoundingClientRect();
-  const left = Math.min(event.clientX - box.left + 14, box.width - tooltip.offsetWidth - 8);
-  tooltip.style.setProperty("left", `${Math.max(8, left)}px`);
-  // Inside the card: a later card would cover it.
-  const below = event.clientY - box.top + 14;
-  const top = below + tooltip.offsetHeight > box.height - 8 ? event.clientY - box.top - tooltip.offsetHeight - 14 : below;
-  tooltip.style.setProperty("top", `${Math.max(8, top)}px`);
-}
-
-for (const chart of document.querySelectorAll(".requests .chart")) {
-  chart.addEventListener("pointermove", showTooltip);
-  chart.addEventListener("pointerleave", () => { hovered = null; highlight(-1); $("tooltip").hidden = true; });
-}
-
-// ---- engine, environment ----
-
-function renderEngine(engine, ready, activity) {
-  const placement = ready.placement || {};
-  const stateLabel = { ready: activity.live ? t("generating") : t("ready"), loading: t("loading"), failed: t("failed") }[engine.state];
-  const reuse = percent(activity.cached_tokens, activity.prompt_tokens);
-  const isReady = engine.state === "ready";
-  // A model read on demand: engines over the GPUs (each over one or several, splitting its layers),
-  // routed experts in VRAM slots and a host tier.
-  const tiered = Array.isArray(placement.expert_slots);
-  const items = [
-    [t("state"), engine.state === "failed" ? `${stateLabel} · ${engine.error}` : stateLabel, "state"],
-    isReady && !tiered && [t("placement"), placement.resident ? t("fullyResident") : t("partiallyResident")],
-    isReady && !tiered && [t("kv"), placement.host_kv ? t("hostMemory") : t("vramKv")],
-    isReady && tiered && [t("layers"), (placement.layers || [])
-      .map(([first, end], index) => t("layersValue", first, end - 1, ((placement.devices || [])[index] || []).join("+") || "-")).join(" · ")],
-    isReady && tiered && [t("expertSlots"), t("expertSlotsValue", placement.expert_slots.map((slots) => number(slots)).join(" + "))],
-    isReady && tiered && [t("expertHost"), sizeGiB(placement.host_expert_bytes)],
-    isReady && Number.isFinite(placement.expert_bytes) && [t("expertTotal"), sizeGiB(placement.expert_bytes)],
-    isReady && [t("context"), number(ready.context)],
-    isReady && Array.isArray(placement.vram_budgets) && [t("vramBudget"), `${placement.vram_budgets.map((bytes) => gib(bytes)).join(" + ")} GiB`],
-    isReady && [t("prefillBatch"), number(placement.prefill_batch_size)],
-    isReady && [t("speculation"), speculationLabel(ready, true)],
-    isReady && [t("sequenceState"), `${gib(ready.state_bytes)} GiB`],
-    isReady && [t("loadedIn"), `${number(ready.loaded_seconds)} s`],
-    [t("queue"), number(engine.queued)],
-    [t("requestsDone"), activity.failed ? `${number(activity.requests)} · ${t("failedCount", number(activity.failed))}` : number(activity.requests)],
-    [t("promptTokens"), number(activity.prompt_tokens)],
-    [t("reused"), reuse === null ? "—" : `${number(reuse)}%`],
-    [t("generated"), number(activity.completion_tokens)],
-  ].filter(Boolean);
-  $("engine-strip").replaceChildren(...items.map(([label, value, kind]) => {
-    const item = element("div", kind || "");
-    if (kind === "state") item.dataset.state = engine.state;
-    item.append(element("small", "", label), element("b", "", value));
-    return item;
+  redraw("scatter", [key, chosen?.time], () => scatter(recent, chosen));
+  redraw("request-detail", [key, chosen?.time], () => (chosen ? requestDetail(chosen, median(rates)) : [element("p", "empty", t("noRequests"))]));
+  redraw("request-filters", [key, requestFilter], () => Object.entries(FILTERS).map(([name, [label, test]]) => {
+    const button = element("button", "", t(label), element("small", "", ` ${number(recent.filter(test).length)}`));
+    button.type = "button";
+    button.setAttribute("aria-pressed", String(name === requestFilter));
+    button.addEventListener("click", () => { requestFilter = name; renderTab(); });
+    return button;
   }));
+  redraw("request-table", [key, requestFilter, chosen?.time], () => {
+    const rows = recent.filter(FILTERS[requestFilter][1]).reverse();
+    const longest = Math.max(...rows.map(totalSeconds), 0.001);
+    table($("request-table"), [[t("time")], [t("resumedFrom")], [t("prompt"), "n"], [t("fresh"), "n"], [t("duration"), "times"], [t("firstToken"), "n"],
+      [t("decodeRate"), "n"], [t("acceptance"), "n"], [t("completion"), "n"], [t("result"), "n"]], rows.map((entry) => {
+      const pick = element("button", "link", clock(entry.time));
+      pick.type = "button";
+      pick.addEventListener("click", () => chooseRequest(entry));
+      const total = totalSeconds(entry);
+      const bar = styled(element("div", "", timeBar(parts(entry), total)), { width: `${(total / longest) * 82}%` });
+      return Object.assign([pick, resumeName(entry.resumed_from), number(entry.prompt_tokens), number(prefillFresh(entry)), element("div", "time-cell", bar, seconds(total)),
+        seconds(entry.ttft_seconds), number(decodeRate(entry), 1), share(acceptance(entry)), number(entry.completion_tokens), finishName(entry.finish_reason)],
+      { current: entry === chosen });
+    }));
+    return [...$("request-table").childNodes];
+  });
 }
 
-let settingsShown = "";
+/// Each request's decode speed by the context it ended with.
+function scatter(recent, chosen) {
+  const points = recent.filter((entry) => Number.isFinite(decodeRate(entry)));
+  const title = head(t("contextAndSpeed"), "tok/s");
+  if (!points.length) return [title, element("p", "empty", t("noRequests"))];
+  const rates = points.map(decodeRate);
+  const spread = Math.max(...rates) - Math.min(...rates) || Math.max(...rates) * 0.2 || 1;
+  const step = niceStep(spread * 1.3, 4);
+  const bottom = Math.max(0, Math.floor((Math.min(...rates) - spread * 0.1) / step) * step);
+  const top = Math.ceil((Math.max(...rates) + spread * 0.1) / step) * step;
+  const wide = niceStep(Math.max(...points.map(contextOf)) * 1.05, 4);
+  const right = Math.ceil((Math.max(...points.map(contextOf)) * 1.02) / wide) * wide;
+  const plot = element("div", "scatter-plot");
+  const digits = step < 1 ? 1 : 0;
+  for (let value = bottom; value <= top + step / 2; value += step) {
+    plot.append(styled(element("span", "level", element("small", "", number(value, digits))), { bottom: `${((value - bottom) / (top - bottom)) * 100}%` }));
+  }
+  for (const entry of points) {
+    const dot = styled(element("button", entry === chosen ? "current" : ""), {
+      left: `${(contextOf(entry) / right) * 100}%`, bottom: `${((decodeRate(entry) - bottom) / (top - bottom)) * 100}%`,
+    });
+    dot.type = "button";
+    dot.title = `${clock(entry.time)} · ${t("tokens", number(contextOf(entry)))} · ${number(decodeRate(entry), 1)} tok/s`;
+    dot.setAttribute("aria-label", dot.title);
+    dot.addEventListener("click", () => chooseRequest(entry));
+    plot.append(dot);
+  }
+  return [title, plot, element("div", "time-axis scatter-axis", element("span", "", "0"), element("span", "", t("contextTokens")), element("span", "", number(right)))];
+}
 
-function renderEnvironment(engine, host, server) {
+function requestDetail(entry, middle) {
+  const times = parts(entry);
+  const rate = decodeRate(entry);
+  const read = prefillRate(entry);
+  const of = rate && middle ? Math.round(100 * (rate / middle - 1)) : null;
+  return [
+    element("div", "section-head", element("h2", "", clock(entry.time)), element("p", "", element("b", "", seconds(totalSeconds(entry))))),
+    timeBar(times), legend(["restore", "prefill", "decode"].map((part) => [part, t(part), seconds(times[part])])),
+    facts(element("dl", "facts two"), [
+      [t("prompt"), number(entry.prompt_tokens)], [t("completion"), number(entry.completion_tokens)],
+      [t("reused"), number(entry.cached_tokens)], [t("fresh"), number(prefillFresh(entry))],
+      [t("prefill"), read === null ? "—" : `${number(read)} tok/s`], [t("firstToken"), seconds(entry.ttft_seconds)],
+      [t("decode"), rate === null ? "—" : `${number(rate, 1)} tok/s`], [t("ofMedian"), of === null ? "—" : `${of < 0 ? "−" : "+"}${number(Math.abs(of))}%`],
+      [t("speculative"), drafterShares(entry) || "—"], [t("tokensPerPass"), entry.decode_passes ? number(entry.completion_tokens / entry.decode_passes, 1) : "—"],
+      [t("resumedFrom"), resumeName(entry.resumed_from)], [t("result"), finishName(entry.finish_reason)],
+      entry.experts && ("assist" in entry.experts ? [t("gpuCompute"), share(gpuComputed(entry))] : [t("vramHits"), share(vramFound(entry))]),
+      entry.experts && (entry.experts.drive !== undefined ? [t("driveReads"), `${number(entry.experts.drive, 1)} ${t("perToken")}`] : [t("cpuCompute"), `${number(entry.experts.cpu_ms, 1)} ${t("msPerToken")}`]),
+    ]),
+  ];
+}
+
+// ---- environment ----
+
+function renderEnvironment({ now, engine, host, server }) {
   if (host) {
     $("host-chip").textContent = host.host_name || "";
     facts($("host-facts"), [
@@ -914,24 +1144,18 @@ function renderEnvironment(engine, host, server) {
       [t("memory"), `${gib(host.memory_total - host.memory_available)} / ${gib(host.memory_total)} GiB`],
       [t("swap"), `${gib(host.swap_used)} / ${gib(host.swap_total)} GiB`],
       [t("hostUptime"), duration(host.uptime_seconds)],
+      [t("uptime"), duration(now - server.started)],
       [t("serverProcesses"), `${number(host.server.processes)} (PID ${host.server.pid})`],
       [t("serverMemory"), sizeGiB(host.server.memory)],
-      engine.state === "ready" && Array.isArray(engine.ready?.placement?.expert_slots)
-        && [t("expertHost"), sizeGiB(engine.ready.placement.host_expert_bytes)],
-      engine.state === "ready" && Number.isFinite(engine.ready?.placement?.expert_bytes)
-        && [t("expertTotal"), sizeGiB(engine.ready.placement.expert_bytes)],
+      [t("serverCpu"), `${number(host.server.cpu_usage)}%`],
       [t("diskRead"), `${number(mibRate(host.disk_read_bytes_per_second), 1)} MiB/s`],
       [t("serverReadIo"), `${number(mibRate(host.server_read_io_bytes_per_second), 1)} MiB/s`],
-      [t("serverCpu"), `${number(host.server.cpu_usage)}%`],
     ]);
     const gpus = gpuList(engine, host);
     const names = gpus.map((item) => item.device?.name).filter(Boolean);
     $("gpu-summary").textContent = names.length > 1 && names.every((name) => name === names[0]) ? `${names.length}× ${names[0]}` : "";
-    $("gpu-facts").replaceChildren(...gpus.map(({ device, sensor }) => {
-      const section = element("section");
-      section.append(element("h3", "", device ? `${t("gpu")} ${device.device} · ${device.name}` : sensor?.pci || t("gpu")));
-      const list = element("dl", "facts");
-      facts(list, [
+    $("gpu-facts").replaceChildren(...gpus.map(({ device, sensor }) => element("div", "", element("h3", "", device ? `${t("gpu")} ${device.device} · ${device.name}` : sensor?.pci || t("gpu")),
+      facts(element("dl", "facts"), [
         [t("pci"), device?.pci || sensor?.pci],
         ...(sensor?.temperatures || []).map((item) => [item.label, `${number(item.celsius)}°C${item.critical ? ` / ${number(item.critical)}°C` : ""}`]),
         sensor && [t("busy"), `${number(sensor.busy_percent)}%`],
@@ -941,20 +1165,14 @@ function renderEnvironment(engine, host, server) {
         sensor?.fan_percent != null && [t("fan"), `${number(sensor.fan_percent)}%`],
         sensor?.clock_mhz != null && [t("clock"), `${number(sensor.clock_mhz)} MHz`],
         sensor?.vram_total != null && [t("deviceMemory"), `${gib(sensor.vram_used)} / ${gib(sensor.vram_total)} GiB`],
-        device && [t("allocated"), t("budgetOf", gib(device.allocated_bytes), gib(device.budget_bytes))],
-        !sensor && [t("noSensors"), ""],
-      ]);
-      section.append(list);
-      return section;
-    }));
+        device && [t("allocated"), `${gib(device.allocated_bytes)} / ${gib(device.budget_bytes)} GiB`],
+        !sensor && [t("sensors"), t("none")],
+      ]))));
   }
-  const speculation = speculationLabel(engine.ready, true);
-  const key = JSON.stringify([server, speculation]);
-  if (key === settingsShown) return;
-  settingsShown = key;
+  const speculation = speculationLabel(engine.ready);
   $("version-chip").textContent = `v${server.version}${server.commit ? ` (${server.commit})` : ""} · ${server.backend}`;
-  facts($("settings-facts"), [
-    [t("model"), server.model, "path"],
+  redraw("settings-facts", [server, speculation], () => [...facts(element("dl"), [
+    [t("startedModel"), server.model, "path"],
     [t("quantization"), server.quantization],
     // (the MTP drafter is the Qwen3.8 bundles'; DeepSeek-V4.1's DSpark is a file beside its model)
     server.mtp && [t("drafter"), server.model_draft || t("none"), server.model_draft ? "path" : ""],
@@ -978,7 +1196,7 @@ function renderEnvironment(engine, host, server) {
     [t("defaultSeed"), server.seed == null ? t("freshSeed") : String(server.seed)],
     [t("defaultEffort"), server.reasoning_effort],
     [t("startupTimeout"), `${number(server.startup_timeout)} s`],
-  ]);
+  ]).childNodes]);
 }
 
 // ---- the service log ----
@@ -1054,6 +1272,7 @@ $("effort").addEventListener("change", () => { effortChosen = true; });
 function setChatOpen(open) {
   document.body.classList.toggle("chat-open", open);
   $("chat").setAttribute("aria-hidden", String(!open));
+  $("chat").inert = !open;
   if (open) $("prompt").focus();
 }
 $("chat-open").addEventListener("click", () => setChatOpen(true));
@@ -1074,7 +1293,6 @@ function renderText(node, text) {
 }
 
 function messageElement(role) {
-  $("chat-empty").hidden = true;
   const node = element("div", `message ${role}`);
   $("messages").append(node);
   return node;
@@ -1125,6 +1343,7 @@ async function send() {
       reasoningBox.hidden = false;
       reasoningText.textContent = answer.reasoning;
       if (!answer.content && !reasoningBox.dataset.touched) reasoningBox.open = true;
+      if (!answer.content) content.textContent = "";
     }
     if (answer.content) {
       if (!reasoningBox.dataset.touched) reasoningBox.open = false;
@@ -1210,10 +1429,10 @@ async function send() {
   if (usage) {
     notes.push(t("tokens", number(usage.completion_tokens)));
     const cached = usage.prompt_tokens_details?.cached_tokens;
-    if (cached) notes.push(`${t("cached")} ${number(cached)} / ${number(usage.prompt_tokens)}`);
+    if (cached) notes.push(`${t("reused")} ${number(cached)} / ${number(usage.prompt_tokens)}`);
   }
   if (timings?.decode_tokens_per_second && usage?.completion_tokens > 1) notes.push(`${number(timings.decode_tokens_per_second, 1)} tok/s`);
-  if (timings?.ttft_seconds) notes.push(`${t("ttft")} ${number(timings.ttft_seconds, 2)} s`);
+  if (timings?.ttft_seconds) notes.push(`${t("firstToken")} ${number(timings.ttft_seconds, 2)} s`);
   if (finish === "length") notes.push(t("length"));
   if (failure) {
     notes.push(failure);
@@ -1227,8 +1446,8 @@ async function send() {
 
 function resizePrompt() {
   const prompt = $("prompt");
-  prompt.style.setProperty("height", "auto");
-  prompt.style.setProperty("height", `${Math.min(prompt.scrollHeight + 2, 200)}px`);
+  styled(prompt, { height: "auto" });
+  styled(prompt, { height: `${Math.min(prompt.scrollHeight + 2, 200)}px` });
 }
 
 $("composer").addEventListener("submit", (event) => { event.preventDefault(); send(); });
@@ -1243,16 +1462,14 @@ $("prompt").addEventListener("keydown", (event) => {
 $("clear").addEventListener("click", () => {
   controller?.abort();
   conversation.length = 0;
-  $("messages").replaceChildren($("chat-empty"));
-  $("chat-empty").hidden = false;
+  $("messages").replaceChildren();
 });
 
-document.getElementById("lang-button").addEventListener("click", () => {
+$("lang-button").addEventListener("click", () => {
   LANG = LANG === "en" ? "ja" : "en";
   try { localStorage.setItem(LANG_STORAGE, LANG); } catch { /* storage unavailable */ }
   numberFormats.clear();
   translatePage();
-  hardwareKey = "";
   poll();
 });
 

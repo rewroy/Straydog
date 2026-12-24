@@ -802,6 +802,21 @@ int sd_hybrid_routes(void* handle,void* plan,uint32_t* out,uint64_t room,int cle
         return int(moe.experts);
     } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }
+// Where a partially resident layer's experts are now, for the dashboard: 1 for one in a slot, 2 for one on its way into one, 0 for one on the host
+// alone, into `out` (room for `room` values). The experts written; 0 for a plan of another kind. The host's table is read, never the GPU
+// (sd_expert_slots_residency waits for the device and reads every slot).
+int sd_hybrid_places(void* handle,void* plan,uint8_t* out,uint64_t room) {
+    try {
+        auto& d=device(handle);
+        const auto found=d.resident.find(plan);
+        if (found==d.resident.end()) throw std::runtime_error("invalid hybrid plan");
+        const ResidentMoe& moe=*found->second;
+        if (!moe.hybrid) return 0;
+        if (!out || room<moe.experts || moe.slot_of.size()<moe.experts) throw std::runtime_error("invalid hybrid places");
+        for (size_t expert=0;expert<moe.experts;++expert) out[expert]=moe.slot_of[expert]>=0 ? 1 : moe.slot_of[expert]==-2 ? 2 : 0;
+        return int(moe.experts);
+    } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
 // The scores a partially resident layer's experts are ranked by (hybrid_rebalance), set from `rates`, the routes a token to each expert: what the moving
 // average of the routes (hybrid_observe_token) comes to when they keep that rate. A warm start sets them before the first request, so that the slots fill
 // with the experts an earlier run used most rather than with what the start-up's own passes left.

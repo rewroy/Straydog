@@ -187,6 +187,8 @@ pub struct Weights {
     pub quantization: String,
     /// Measured outside isolation by the runtime (cgroup limits included).
     pub host_memory_bytes: u64,
+    /// How the model is built, without its drafter, for the dashboard ([`crate::overview::structure`]).
+    pub structure: serde_json::Value,
     pub integer_arrays: BTreeMap<String, Vec<i64>>,
     pub resources: HashMap<String, Vec<u8>>,
     /// Whether the MTP drafter is authenticated and in use: Qwen3.8's pinned file, or the MTP layer the model's own GGUF holds.
@@ -434,6 +436,9 @@ impl Weights {
             threads.into_iter().map(|thread| thread.join().unwrap()).collect()
         });
         let shape = Shape::of(headers[0].as_ref().map_err(Clone::clone)?)?;
+        let structure = crate::overview::structure(headers[0].as_ref().map_err(Clone::clone)?,
+            headers.iter().take(files.len()).flatten().flat_map(|header| &header.tensors)
+                .map(|tensor| (tensor.name.as_str(), tensor.quant_type, tensor.bytes)));
         if shape.model != id.model {
             return Err(format!("Straydog bundle {id} holds {}", shape.model));
         }
@@ -444,6 +449,7 @@ impl Weights {
             table: table.as_ref().map(|(table, _)| table.clone()),
             quantization: id.quant.to_string(),
             host_memory_bytes: if host_memory_bytes > 0 { host_memory_bytes } else { crate::host::host_memory_bytes() },
+            structure,
             integer_arrays: BTreeMap::new(),
             resources,
             drafter: false,

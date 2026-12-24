@@ -89,6 +89,31 @@ struct Shared {
     cancelled: Mutex<HashSet<String>>,
     stderr_tail: Mutex<Vec<u8>>,
     activity: Mutex<Activity>,
+    overview: Mutex<Overview>,
+}
+
+/// What the worker says of the model for the dashboard alone ([`straydog_engine::overview`]): how it is built, what its memory holds and
+/// where its experts are. Kept apart from the ready frame, which other clients see a part of, and off the status the page asks for twice
+/// a second: the page asks for it when its version changes.
+#[derive(Default)]
+struct Overview {
+    version: u64,
+    latest: Value,
+}
+
+impl Overview {
+    /// Take the overview off a worker's frame: a ready frame's (`whole`) replaces what a worker before it said, the others' add to it.
+    fn take(&mut self, frame: &mut Value, whole: bool) {
+        let Some(Value::Object(said)) = frame.as_object_mut().and_then(|frame| frame.remove("overview")) else { return };
+        if whole || !self.latest.is_object() {
+            self.latest = json!({});
+        }
+        // (a part the worker could not tell this time stays as it was)
+        for (part, value) in said.into_iter().filter(|(_, value)| !value.is_null()) {
+            self.latest[part] = value;
+        }
+        self.version += 1;
+    }
 }
 
 /// What the dashboard shows of the generations: the one running and the latest finished.
@@ -131,6 +156,31 @@ fn speculation(timings: &Value) -> (u64, u64, Value) {
     (drafted, accepted, Value::Array(drafters))
 }
 
+/// The passes a reply's decode took: counted by the worker of a model read on demand, by rows by that of a partially resident one;
+/// null from a worker that says neither.
+fn decode_passes(timings: &Value) -> Value {
+    if timings["decode_passes"].is_u64() {
+        return timings["decode_passes"].clone();
+    }
+    timings["partial_detail"]["passes"].as_array()
+        .map_or(Value::Null, |passes| passes.iter().filter_map(Value::as_u64).sum::<u64>().into())
+}
+
+/// Where a generated token's experts were computed or found, whichever worker ran it, and what of its time went to them. A partially
+/// resident model's: those in VRAM, those the GPU computed from host memory (`assist`) and those the CPU did, the experts swapped and
+/// the milliseconds waited for the GPU and computed by the CPU. A model's read on demand: those VRAM held, those the host tier did,
+/// those read from the drive and those the CPU computed. Null for a model without either.
+fn token_experts(timings: &Value) -> Value {
+    let detail = &timings["partial_detail"];
+    if detail.is_object() {
+        return json!({"vram": detail["gpu_routes"], "assist": detail["assisted_routes"], "cpu": detail["cpu_routes"],
+                      "swaps": detail["swaps"], "wait_ms": detail["wait_ms"], "cpu_ms": detail["cpu_ms"]});
+    }
+    let found = &timings["experts_per_token"];
+    let any = ["vram", "host", "drive", "cpu"].iter().any(|&place| found[place].as_f64().is_some_and(|experts| experts > 0.0));
+    if any { found.clone() } else { Value::Null }
+}
+
 /// The generation running now.
 struct Live {
     started: Instant,
@@ -152,9 +202,11 @@ impl Activity {
         let mut entry = json!({"time": time, "finish_reason": event["finish_reason"], "prompt_tokens": usage["prompt_tokens"],
                                "cached_tokens": usage["cached_tokens"], "completion_tokens": usage["completion_tokens"]});
         for key in ["prefill_tokens", "prefill_seconds", "prefill_tokens_per_second", "decode_tokens_per_second", "ttft_seconds",
-                    "request_seconds", "resumed_from"] {
+                    "request_seconds", "resumed_from", "resume_seconds", "decode_seconds", "prefill_experts", "prefill_drive_bytes"] {
             entry[key] = timings[key].clone();
         }
+        entry["decode_passes"] = decode_passes(timings);
+        entry["experts"] = token_experts(timings);
         let (drafted, accepted, drafters) = speculation(timings);
         entry["drafted_tokens"] = drafted.into();
         entry["accepted_tokens"] = accepted.into();
@@ -1252,6 +1304,7 @@ impl Runtime {
             cancelled: Mutex::new(HashSet::new()),
             stderr_tail: Mutex::new(Vec::new()),
             activity: Mutex::new(Activity::default()),
+            overview: Mutex::new(Overview::default()),
         });
         let (queue, jobs) = mpsc::unbounded_channel();
         let (control, controls) = mpsc::unbounded_channel();
@@ -1295,7 +1348,17 @@ impl Runtime {
         let running = usize::from(activity.live.is_some());
         snapshot["queued"] = self.shared.jobs.load(Ordering::SeqCst).saturating_sub(running).into();
         snapshot["activity"] = activity.snapshot();
+        let overview = self.shared.overview.lock().unwrap();
+        snapshot["memory"] = overview.latest["memory"].clone();
+        snapshot["overview"] = overview.version.into();
         snapshot
+    }
+
+    /// What the worker said last of how the model is built and where its experts are, and its version, which [`Runtime::snapshot`] gives.
+    pub fn overview(&self) -> Value {
+        let overview = self.shared.overview.lock().unwrap();
+        json!({"version": overview.version, "structure": overview.latest["structure"], "layers": overview.latest["layers"],
+               "experts": overview.latest["experts"]})
     }
 
     /// The running generation as [`Runtime::snapshot`] shows it, or null.
@@ -1929,7 +1992,10 @@ impl Driver {
         }
         .await;
         let state = match reply {
-            Ok(reply) if reply["id"] == "warm-state" && reply["event"] == "warm_state" => reply["state"].clone(),
+            Ok(mut reply) if reply["id"] == "warm-state" && reply["event"] == "warm_state" => {
+                self.shared.overview.lock().unwrap().take(&mut reply, false);
+                reply["state"].take()
+            }
             Ok(reply) => {
                 tracing::warn!("Straydog's worker gave no warm-up state ({})", reply["message"].as_str().unwrap_or("unexpected reply"));
                 return;
@@ -2084,6 +2150,7 @@ impl Driver {
                     tracing::info!("Straydog load steps: {}", steps.join(", "));
                 }
                 ready["loaded_seconds"] = started.elapsed().as_secs_f64().into();
+                self.shared.overview.lock().unwrap().take(&mut ready, true);
                 // (the files the worker read through and checked against their pins: marked beside their trees, where each is still as it found it)
                 let verified: Vec<(String, String)> = ready["verified"].as_array().into_iter().flatten()
                     .filter_map(|entry| Some((entry["name"].as_str()?.to_string(), entry["stamp"].as_str()?.to_string())))
@@ -2175,6 +2242,7 @@ impl Driver {
                             ready["gpu"] = gpu.clone();
                         }
                     }
+                    self.shared.overview.lock().unwrap().take(&mut event, false);
                     let kind = event["event"].as_str().unwrap_or("").to_string();
                     if kind == "conversation_wanted" {
                         // (the request waits for it: the kept conversation is read from the drive and sent, and the events go on)
@@ -2877,6 +2945,43 @@ mod tests {
         assert_eq!(seen[4], (json!(20), json!(14), json!([{"kind": "mtp", "drafted": 18, "accepted": 13},
                                                           {"kind": "lookup", "drafted": 2, "accepted": 1}])));
         assert_eq!(seen[5], (json!(12), json!(8), json!([{"kind": "dflash2", "drafted": 12, "accepted": 8}])));
+    }
+
+    /// Where a token's experts came from and how many passes a reply took are said the same way of both workers.
+    #[test]
+    fn a_requests_experts_and_passes_are_kept_for_every_worker() {
+        let mut activity = Activity::default();
+        activity.record(&json!({"usage": {}, "timings": {"decode_seconds": 2.5, "resume_seconds": 0.2,
+            "partial_detail": {"gpu_routes": 300.0, "assisted_routes": 20.0, "cpu_routes": 40.0, "swaps": 3.0, "wait_ms": 8.0, "cpu_ms": 6.0, "passes": [10, 4]}}}));
+        activity.record(&json!({"usage": {}, "timings": {"decode_passes": 9, "experts_per_token": {"vram": 230.0, "host": 12.0, "drive": 1.5, "cpu": 0.0},
+                                                         "prefill_experts": {"vram": 5, "host": 4, "drive": 3}}}));
+        // (a model without experts counts none, and a cancelled request may say nothing)
+        activity.record(&json!({"usage": {}, "timings": {"decode_passes": 9, "experts_per_token": {"vram": 0.0, "host": 0.0, "drive": 0.0, "cpu": 0.0}}}));
+        activity.record(&json!({"usage": {}, "timings": {}}));
+        let seen = |entry: usize, key: &str| activity.recent[entry][key].clone();
+        assert_eq!(seen(0, "experts"), json!({"vram": 300.0, "assist": 20.0, "cpu": 40.0, "swaps": 3.0, "wait_ms": 8.0, "cpu_ms": 6.0}));
+        assert_eq!((seen(0, "decode_passes"), seen(0, "decode_seconds"), seen(0, "resume_seconds")), (json!(14), json!(2.5), json!(0.2)));
+        assert_eq!(seen(1, "experts"), json!({"vram": 230.0, "host": 12.0, "drive": 1.5, "cpu": 0.0}));
+        assert_eq!((seen(1, "decode_passes"), seen(1, "prefill_experts")), (json!(9), json!({"vram": 5, "host": 4, "drive": 3})));
+        assert_eq!((seen(2, "experts"), seen(3, "experts"), seen(3, "decode_passes")), (Value::Null, Value::Null, Value::Null));
+    }
+
+    /// A worker's overview is taken off its frames: a ready frame's replaces an earlier worker's, a request's adds to it.
+    #[test]
+    fn an_overview_is_taken_off_the_frames() {
+        let mut overview = Overview::default();
+        let mut frame = json!({"event": "delta"});
+        overview.take(&mut frame, false);
+        assert_eq!(overview.version, 0);
+        let mut ready = json!({"event": "ready", "overview": {"structure": {"layers": 2}, "experts": {"layer": [0]}, "memory": {"host": {}}}});
+        overview.take(&mut ready, true);
+        assert_eq!((ready, overview.version), (json!({"event": "ready"}), 1));
+        let mut done = json!({"event": "done", "overview": {"experts": {"layer": [1]}, "memory": null}});
+        overview.take(&mut done, false);
+        assert_eq!((done, overview.version), (json!({"event": "done"}), 2));
+        assert_eq!(overview.latest, json!({"structure": {"layers": 2}, "experts": {"layer": [1]}, "memory": {"host": {}}}));
+        overview.take(&mut json!({"overview": {"memory": {"host": {"kv": 1}}}}), true);
+        assert_eq!(overview.latest, json!({"memory": {"host": {"kv": 1}}}));
     }
 
     /// A frame split across writes survives a read dropped between its halves (as when a

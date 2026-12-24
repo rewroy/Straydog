@@ -2236,8 +2236,16 @@ with a model of its own reads no file it was not given.
   local storage), and `?lang=ja` or `?lang=en` on the page's URL chooses it, as an app that knows its
   user's language opens it.
   - It reads `GET /dashboard/status?since=T`: settings, engine state and placement, the running
-    and the latest 120 generations with their speeds and speculative acceptance, and host,
-    process and GPU sensors.
+    and the latest 120 generations with their speeds and speculative acceptance, what the engine's
+    memory holds, and host, process and GPU sensors.
+  - It reads `GET /dashboard/model` while its Model tab is open and the status names another
+    `engine.overview` version than the page has: the model's structure (from the GGUF headers), each
+    layer's placement, and each layer's experts with their place and use counts. This is too much for
+    the status, which is read up to twice a second.
+  - Both come from an `overview` the worker adds to its `ready`, `done` and `warm_state` frames, and the
+    server takes off again: no request is answered with it. It is taken between generations only and waits
+    for no GPU work, so it is as of the latest request's end. Memory is counted by part (weights, experts,
+    drafter, K/V) where the engine allocates it; "work" is what else its budget has in use.
   - It reads `GET /dashboard/logs?after=N`, and chats through `/v1/chat/completions`.
   - Sensors are read only while a dashboard is open: amdgpu's sysfs, or NVML in CUDA builds.
 
