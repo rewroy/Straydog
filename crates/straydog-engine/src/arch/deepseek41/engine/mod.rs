@@ -1205,6 +1205,15 @@ impl<'a, T: Tensors> Engine<'a, T> {
         self.shards.iter_mut().for_each(|shard| shard.gpu.charge(part));
     }
 
+    /// Each device's work and K/V bytes that its expert store has as slots now. (The spare VRAM lent for good is the experts' already.)
+    pub fn lent(&self) -> impl Iterator<Item = Vec<(&'static str, u64)>> + '_ {
+        self.shards.iter().map(|shard| {
+            let work = shard.arena_region.into_iter().chain(shard.expansion_region).chain(shard.row_regions.iter().map(|rows| rows.region));
+            vec![(ledger::WORK, work.map(|region| shard.experts.lent_bytes(region)).sum()),
+                 (ledger::STATE, shard.state_regions.iter().map(|state| shard.experts.lent_bytes(state.region)).sum())]
+        })
+    }
+
     /// How many experts the devices hold in VRAM and can keep in the host tier (each device its
     /// rows of the same experts).
     pub fn expert_capacity(&self) -> (usize, usize) {

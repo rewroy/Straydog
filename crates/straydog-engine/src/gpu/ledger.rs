@@ -7,7 +7,7 @@ use super::*;
 
 /// The model's dense weights.
 pub const WEIGHTS: &str = "weights";
-/// Routed experts, in the slots made for them or resident.
+/// Routed experts, resident or in slots: those made for them, and those of buffers lent to the expert store meanwhile ([`Held::lend`]).
 pub const EXPERTS: &str = "experts";
 /// The drafter: its weights, its K/V and its work buffers.
 pub const DRAFTER: &str = "drafter";
@@ -38,6 +38,17 @@ pub struct Held {
     pub budget: u64,
     pub device: Parts,
     pub host: Parts,
+}
+
+impl Held {
+    /// Count `bytes` of the device's `part` as its experts': the expert store has them as slots now.
+    pub fn lend(&mut self, part: &'static str, bytes: u64) {
+        let Some(held) = self.device.get_mut(part) else { return };
+        let lent = bytes.min(*held);
+        *held -= lent;
+        *self.device.entry(EXPERTS).or_default() += lent;
+        self.device.retain(|_, bytes| *bytes > 0);
+    }
 }
 
 /// The part a tensor or a state of the resident models' table is of, by its key ("blk.3.attn_qkv.weight:None", "@norm:blk.3.hc_attn",
@@ -108,6 +119,16 @@ impl Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lent_buffer_counts_as_experts() {
+        let mut held = Held { used: 100, budget: 120, device: Parts::from([(EXPERTS, 20), (STATE, 5), (WORK, 60), (WEIGHTS, 15)]), host: Parts::new() };
+        held.lend(WORK, 40);
+        held.lend(STATE, 9);      // (no more than the part has)
+        held.lend(DRAFTER, 7);    // (nothing of it is here)
+        assert_eq!(held.device, Parts::from([(EXPERTS, 65), (WORK, 20), (WEIGHTS, 15)]));
+        assert_eq!(held.device.values().sum::<u64>(), held.used);
+    }
 
     #[test]
     fn a_key_names_its_part() {

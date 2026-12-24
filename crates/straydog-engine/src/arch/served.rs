@@ -161,6 +161,11 @@ pub trait Engines {
     fn host_held(&self) -> Vec<(&'static str, u64)> {
         Vec::new()
     }
+    /// Each device's bytes of other parts that its expert store has as slots now, as (part, bytes), in the order of [`gpus`](Self::gpus);
+    /// empty where nothing is lent.
+    fn lent(&self) -> Vec<Vec<(&'static str, u64)>> {
+        Vec::new()
+    }
     /// Each layer's K/V bytes and whether that and its feed-forward weights lie in host memory (`kv_bytes`, `kv_host`, `ffn_host`), for the
     /// dashboard, where the engines place layer by layer.
     fn shown_layers(&self) -> Value {
@@ -1346,7 +1351,10 @@ impl<E: Engines> Session<E> {
         let mut host = self.engines.host_held();
         host.push((ledger::STATE, (0..self.engines.checkpoints()).filter(|&slot| self.engines.holds(slot))
             .map(|slot| self.engines.checkpoint_bytes(slot)).sum()));
-        let held: Result<Vec<_>, String> = self.engines.gpus().into_iter().map(Backend::held).collect();
+        let mut held: Result<Vec<_>, String> = self.engines.gpus().into_iter().map(Backend::held).collect();
+        for (held, lent) in held.iter_mut().flatten().zip(self.engines.lent()) {
+            lent.into_iter().for_each(|(part, bytes)| held.lend(part, bytes));
+        }
         let (layers, experts) = &self.routed;
         let placed = if layers.is_empty() || *experts == 0 { Default::default() } else {
             overview::stored(layers, *experts, &self.engines.shown_experts(), &self.engines.shown_uses())

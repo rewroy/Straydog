@@ -288,6 +288,10 @@ impl served::Engines for Engines {
         vec![(ledger::EXPERTS, self.engines.iter().map(|engine| engine.expert_host_memory().2).sum())]
     }
 
+    fn lent(&self) -> Vec<Vec<(&'static str, u64)>> {
+        self.engines.iter().flat_map(Engine::lent).collect()
+    }
+
     fn devices_per_expert(&self) -> usize {
         self.devices_per_expert
     }

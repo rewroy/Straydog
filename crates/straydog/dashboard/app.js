@@ -35,7 +35,7 @@ const STRINGS = {
     layerPlacement: "Layer placement", layerExperts: "Experts by layer", placement: "Placement", uses: "Uses",
     byUse: "By use", rank: "#{0}", ffnInVram: "FFN in VRAM", layersUnit: "/ {0} layers", transfer: "Transfer", perPass: "GiB / pass",
     expertsInVram: "Experts in VRAM", gpuCompute: "GPU compute", cpuCompute: "CPU compute", perToken: "/ token", msPerToken: "ms / token",
-    vramHits: "VRAM hits", driveReads: "Drive reads", loadingExperts: "Loading", itemGib: "GiB", tokenTime: "Time per token",
+    vramHits: "VRAM hits", driveReads: "Drive reads", itemGib: "GiB", tokenTime: "Time per token",
     gpuWait: "GPU wait", cpuExperts: "CPU experts", other: "Other", share: "Share", computedOn: "Experts computed on",
     gpuTransferred: "GPU (transferred)", swaps: "Swaps", foundInDecode: "Experts found in, decode", foundInPrefill: "Experts found in, prefill",
     countUnit: "Count", weightFormats: "Weight formats", performance: "Performance", medianOf: "Median of {0}", logScale: "log",
@@ -85,7 +85,7 @@ const STRINGS = {
     layerPlacement: "層の配置", layerExperts: "層ごとの expert", placement: "配置", uses: "使用回数",
     byUse: "使用頻度順", rank: "{0} 位", ffnInVram: "FFN（VRAM）", layersUnit: "/ {0} 層", transfer: "転送", perPass: "GiB / パス",
     expertsInVram: "expert（VRAM）", gpuCompute: "GPU 計算", cpuCompute: "CPU 計算", perToken: "回 / トークン", msPerToken: "ms / トークン",
-    vramHits: "VRAM ヒット", driveReads: "ドライブ", loadingExperts: "ロード中", itemGib: "項目（GiB）", tokenTime: "1 トークンの時間",
+    vramHits: "VRAM ヒット", driveReads: "ドライブ", itemGib: "項目（GiB）", tokenTime: "1 トークンの時間",
     gpuWait: "GPU 待ち", cpuExperts: "CPU expert", other: "その他", share: "割合", computedOn: "expert の計算場所",
     gpuTransferred: "GPU（転送）", swaps: "入れ替え", foundInDecode: "expert の取得元（デコード）", foundInPrefill: "expert の取得元（プレフィル）",
     countUnit: "回", weightFormats: "重みの形式", performance: "性能", medianOf: "直近 {0} 件の中央値", logScale: "対数目盛",
@@ -333,7 +333,11 @@ class TimeChart {
       // (a second without a token ends the line: no zero is drawn between two replies)
       let run = [];
       const flush = () => {
-        if (run.length > 1) {
+        if (run.length === 1) {   // (a reply within one second)
+          context.beginPath();
+          context.arc(...run[0], 2.5 * ratio, 0, 2 * Math.PI);
+          context.fill();
+        } else if (run.length > 1) {
           context.beginPath();
           run.forEach(([px, py]) => context.lineTo(px, py));
           context.lineWidth = 2 * ratio;
@@ -747,7 +751,7 @@ function expertLayers(experts) {
     const total = sum(uses);
     const served = experts.served[index];
     if (Number.isFinite(served)) { used.vram = served; used.host = total - served; used.drive = 0; }
-    return { layer, places, uses, count, used, total, loading: places.filter((letter) => letter === "l").length };
+    return { layer, places, uses, count, used, total };
   });
 }
 
@@ -927,7 +931,6 @@ function expertChart(layers) {
       element("div", "time-axis", element("span", "", t("rank", 1)), element("span", "", t("byUse")), element("span", "", t("rank", number(order.length))))));
   return [element("div", "section-head", element("h2", "", t("layerExperts")), legend(places.map((place) => [placeColor(place), placeName(place)]))), chart,
     element("div", "chosen", element("div", "chosen-line", element("strong", "", t("layer", layer.layer)), ...places.map((place) => value(placeName(place), number(layer.count[place]))),
-      layer.loading > 0 && value(t("loadingExperts"), number(layer.loading)),
       layer.total > 0 && value(t("vramHits"), share(percent(layer.used.vram, layer.total)))), detail)];
 }
 

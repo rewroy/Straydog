@@ -2245,7 +2245,8 @@ with a model of its own reads no file it was not given.
   - Both come from an `overview` the worker adds to its `ready`, `done` and `warm_state` frames, and the
     server takes off again: no request is answered with it. It is taken between generations only and waits
     for no GPU work, so it is as of the latest request's end. Memory is counted by part (weights, experts,
-    drafter, K/V) where the engine allocates it; "work" is what else its budget has in use.
+    drafter, K/V) where the engine allocates it; "work" is what else its budget has in use. DeepSeek's work
+    and K/V buffers count as experts while they are lent to its expert slots.
   - It reads `GET /dashboard/logs?after=N`, and chats through `/v1/chat/completions`.
   - Sensors are read only while a dashboard is open: amdgpu's sysfs, or NVML in CUDA builds.
 

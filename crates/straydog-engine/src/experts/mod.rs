@@ -1209,6 +1209,12 @@ impl DeviceExperts {
         (self.lent.iter().filter(|lent| !lent.out).count(), self.lent.len())
     }
 
+    /// The bytes of the slots the store has (not taken back) in the lent region `region`.
+    pub fn lent_bytes(&self, region: usize) -> u64 {
+        self.lent.iter().filter(|lent| !lent.out && lent.region == region)
+            .map(|lent| self.classes[self.slots[lent.slot].class].vram_bytes).sum()
+    }
+
 }
 
 impl Drop for DeviceExperts {

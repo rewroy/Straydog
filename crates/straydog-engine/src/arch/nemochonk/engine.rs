@@ -3780,9 +3780,10 @@ impl<'a, T: Tensors> Engine<'a, T> {
             .unwrap_or_default()
     }
 
-    /// How many passes used each expert since the start, as the store counts them.
+    /// How many passes used each expert since the start, as the store counts them. None where every expert is resident: the passes take them
+    /// without the store, which then counted their load alone.
     pub fn expert_uses(&self) -> Vec<(usize, usize, u32)> {
-        self.shards.first().and_then(|shard| shard.experts.as_ref()).map(DeviceExperts::uses).unwrap_or_default()
+        self.shards.first().filter(|shard| !shard.resident_experts).and_then(|shard| shard.experts.as_ref()).map(DeviceExperts::uses).unwrap_or_default()
     }
 
     /// The page-locked host bytes of the devices' expert stores.
