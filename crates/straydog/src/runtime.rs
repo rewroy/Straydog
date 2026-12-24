@@ -2242,7 +2242,9 @@ impl Driver {
                             ready["gpu"] = gpu.clone();
                         }
                     }
-                    self.shared.overview.lock().unwrap().take(&mut event, false);
+                    if event.get("overview").is_some() {
+                        self.shared.overview.lock().unwrap().take(&mut event, false);
+                    }
                     let kind = event["event"].as_str().unwrap_or("").to_string();
                     if kind == "conversation_wanted" {
                         // (the request waits for it: the kept conversation is read from the drive and sent, and the events go on)
