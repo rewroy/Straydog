@@ -301,17 +301,28 @@ class TimeChart {
     if (!canvas.offsetParent || !ratio) return;
     const context = canvas.getContext("2d");
     const [width, height] = [canvas.width - AXIS * ratio, canvas.height];
+    const base = height - 0.5;
+    const padTop = 8 * ratio;
+    const span = Math.max(1, base - padTop);
     const start = now - WINDOW;
     const seen = samples.filter((sample) => sample.time > start - 2);
-    const top = Math.max(this.floor, ...seen.map((sample) => sample[key] || 0)) * 1.12;
+    const peak = Math.max(this.floor, ...seen.map((sample) => sample[key] || 0));
+    const top = peak * 1.12;
     const x = (time) => ((time - start) / WINDOW) * width;
-    const y = (value) => height - (value / top) * height;
+    const y = (value) => base - (Math.max(0, value) / top) * span;
     context.clearRect(0, 0, canvas.width, height);
     context.lineWidth = ratio;
     context.font = `${11 * ratio}px ${palette.font}`;
     context.textBaseline = "middle";
+
+    // Horizontal grid lines and right-side axis labels (including baseline 0).
     const step = niceStep(top, this.ticks);
-    for (let value = step; value < top; value += step) {
+    const levels = [];
+    for (let value = step; value < top; value += step) levels.push(value);
+    if (!levels.length) levels.push(Math.max(this.floor, Math.round(peak)));
+    if (this.bars && levels.length > 1) levels.splice(0, levels.length - 1);
+    for (let i = 0; i < levels.length; i += 1) {
+      const value = levels[i];
       const level = Math.round(y(value)) + 0.5;
       context.strokeStyle = palette.line;
       context.beginPath();
@@ -319,47 +330,107 @@ class TimeChart {
       context.lineTo(width, level);
       context.stroke();
       context.fillStyle = palette.muted;
-      context.fillText(value + step < top ? number(value) : `${number(value)} tok/s`, width + 8 * ratio, Math.max(level, 7 * ratio));
+      context.fillText(i + 1 < levels.length ? number(value) : `${number(value)} tok/s`, width + 8 * ratio, Math.max(level, 7 * ratio));
     }
+    // Subtle vertical mid-minute guide (1 min ago).
+    const midX = Math.round(width / 2) + 0.5;
+    context.strokeStyle = palette.line;
+    context.globalAlpha = 0.5;
+    context.beginPath();
+    context.moveTo(midX, 0);
+    context.lineTo(midX, base);
+    context.stroke();
+    context.globalAlpha = 1;
+    // Clear baseline at 0 so waveforms and bars sit grounded rather than floating.
+    context.strokeStyle = palette.strong;
+    context.globalAlpha = 0.55;
+    context.beginPath();
+    context.moveTo(0, base);
+    context.lineTo(width, base);
+    context.stroke();
+    context.globalAlpha = 1;
+    context.fillStyle = palette.muted;
+    context.fillText("0", width + 8 * ratio, base - 5 * ratio);
+
     context.save();
     context.beginPath();
     context.rect(0, 0, width, height);
     context.clip();
     context.fillStyle = context.strokeStyle = palette[key];
     if (this.bars) {
-      const wide = Math.max(width / WINDOW - ratio, 2 * ratio);
-      for (const sample of seen) if (sample[key] > 0) context.fillRect(x(sample.time) - wide, y(sample[key]), wide, height - y(sample[key]));
-    } else {
-      // (a second without a token ends the line: no zero is drawn between two replies)
-      let run = [];
-      const flush = () => {
-        if (run.length === 1) {   // (a reply within one second)
-          context.beginPath();
-          context.arc(...run[0], 2.5 * ratio, 0, 2 * Math.PI);
-          context.fill();
-        } else if (run.length > 1) {
-          context.beginPath();
-          run.forEach(([px, py]) => context.lineTo(px, py));
-          context.lineWidth = 2 * ratio;
-          context.lineJoin = "round";
-          context.stroke();
-          context.lineTo(run.at(-1)[0], height);
-          context.lineTo(run[0][0], height);
-          context.globalAlpha = 0.14;
-          context.fill();
-          context.globalAlpha = 1;
+      const wide = Math.max(width / WINDOW - ratio, 2.5 * ratio);
+      for (const sample of seen) {
+        const value = sample[key] || 0;
+        if (value <= 0) continue;
+        const barTop = Math.min(y(value), base - 2 * ratio);
+        context.globalAlpha = 0.85;
+        context.fillRect(x(sample.time) - wide, barTop, wide, base - barTop);
+      }
+      context.globalAlpha = 1;
+    } else if (seen.length) {
+      // Continuous grounded series: every active pulse rises cleanly from and returns to 0.
+      const points = [];
+      for (let i = 0; i < seen.length; i += 1) {
+        const sample = seen[i];
+        const value = sample[key] || 0;
+        const prev = i > 0 ? seen[i - 1] : null;
+        if (prev && sample.time - prev.time > 2.5) {
+          if ((prev[key] || 0) > 0) points.push([x(prev.time + 0.6), base]);
+          if (value > 0) points.push([x(sample.time - 0.6), base]);
+        } else if (!prev && value > 0) {
+          points.push([x(sample.time - 0.6), base]);
         }
-        run = [];
-      };
-      for (const sample of seen) sample[key] > 0 ? run.push([x(sample.time), y(sample[key])]) : flush();
-      flush();
+        points.push([x(sample.time), value > 0 ? y(value) : base]);
+      }
+      const lastSample = seen.at(-1);
+      if ((lastSample[key] || 0) > 0 && now - lastSample.time > 1.5) {
+        points.push([x(lastSample.time + 0.6), base]);
+      }
+      if (points.length > 1) {
+        const grad = context.createLinearGradient(0, padTop, 0, base);
+        grad.addColorStop(0, palette[key]);
+        grad.addColorStop(1, "transparent");
+        context.beginPath();
+        context.moveTo(points[0][0], base);
+        for (const [px, py] of points) context.lineTo(px, py);
+        context.lineTo(points.at(-1)[0], base);
+        context.closePath();
+        context.fillStyle = grad;
+        context.globalAlpha = 0.24;
+        context.fill();
+        context.globalAlpha = 1;
+
+        // Draw crisp stroke only along segments above zero so idle baseline stays clean.
+        context.strokeStyle = palette[key];
+        context.lineWidth = 2 * ratio;
+        context.lineJoin = "round";
+        context.lineCap = "round";
+        let drawing = false;
+        for (let i = 1; i < points.length; i += 1) {
+          const [x0, y0] = points[i - 1];
+          const [x1, y1] = points[i];
+          const active = y0 < base - 0.5 || y1 < base - 0.5;
+          if (active) {
+            if (!drawing) {
+              context.beginPath();
+              context.moveTo(x0, y0);
+              drawing = true;
+            }
+            context.lineTo(x1, y1);
+          } else if (drawing) {
+            context.stroke();
+            drawing = false;
+          }
+        }
+        if (drawing) context.stroke();
+      }
     }
     if (hover) {
       context.lineWidth = ratio;
       context.strokeStyle = palette.muted;
       context.beginPath();
       context.moveTo(x(hover.time), 0);
-      context.lineTo(x(hover.time), height);
+      context.lineTo(x(hover.time), base);
       context.stroke();
     }
     context.restore();
@@ -367,8 +438,8 @@ class TimeChart {
 }
 
 const speedCharts = [
-  new TimeChart($("decode-canvas"), "decode", { floor: 10, ticks: 4 }),
-  new TimeChart($("prefill-canvas"), "prefill", { bars: true, floor: 100, ticks: 1 }),
+  new TimeChart($("decode-canvas"), "decode", { floor: 10, ticks: 3 }),
+  new TimeChart($("prefill-canvas"), "prefill", { bars: true, floor: 500, ticks: 2 }),
 ];
 let pointer = null;
 $("speed-chart").addEventListener("pointermove", (event) => { pointer = event.clientX; });
@@ -600,17 +671,19 @@ function renderOverview({ now, server, engine, host }) {
   const { activity } = engine;
   const ready = engine.ready || {};
   const last = activity.recent.at(-1);
+  const lastDecoded = [...activity.recent].reverse().find((entry) => decodeRate(entry) !== null);
   const live = activity.live;
   const rate = decodeNow();
-  $("decode-now").textContent = number(rate ?? (last ? decodeRate(last) : null), 1);
+  $("decode-now").textContent = number(rate ?? (lastDecoded ? decodeRate(lastDecoded) : null), 1);
   $("decode-now").parentElement.dataset.live = String(rate !== null);
   const measured = activity.recent.slice(-20);
   const rates = measured.map(decodeRate).filter(Number.isFinite);
-  const passes = last?.decode_passes > 0 && last.decode_seconds > 0 ? last.decode_passes : null;
+  const shown = lastDecoded || last;
+  const passes = shown?.decode_passes > 0 && shown.decode_seconds > 0 ? shown.decode_passes : null;
   redraw("decode-figures", requestsKey(activity), () => [
-    [t("tokensPerPass"), ...unit(number(passes && last.completion_tokens / passes, 1), t("tokensUnit"))],
-    [t("passes"), ...unit(number(passes && passes / last.decode_seconds, 1), t("perSecond"))],
-    [t("speculative"), ...unit(number(last ? acceptance(last) : null), "%")],
+    [t("tokensPerPass"), ...unit(number(passes && shown.completion_tokens / passes, 1), t("tokensUnit"))],
+    [t("passes"), ...unit(number(passes && passes / shown.decode_seconds, 1), t("perSecond"))],
+    [t("speculative"), ...unit(number(shown ? acceptance(shown) : null), "%")],
     [t("lastCount", rates.length), ...unit(rates.length ? `${number(Math.min(...rates), 1)}–${number(Math.max(...rates), 1)}` : "—", "tok/s")],
   ].map(([label, ...value]) => element("div", "", element("span", "", label), element("p", "", ...value))));
   renderCurrent(engine, ready, server, live, last);
