@@ -154,6 +154,19 @@ pub(crate) struct Locking {
     take_failed: bool,
 }
 
+/// Active + pending request count seen by the worker (`active_sessions + pending_queue`).
+/// Background maintenance (`lock_behind`) treats the engine as busy whenever this is non-zero,
+/// deferring up to [`YIELDING::at_most`] (20 s) so queued or concurrent work is never disrupted.
+static ACTIVE_LOAD: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn set_active_load(count: usize) {
+    ACTIVE_LOAD.store(count, Ordering::SeqCst);
+}
+
+pub(crate) fn is_idle() -> bool {
+    ACTIVE_LOAD.load(Ordering::SeqCst) == 0
+}
+
 /// Whether a request has the engine.
 enum Held {
     Free,
@@ -162,9 +175,12 @@ enum Held {
     Gone,
 }
 
-/// Look at the engine's lock without keeping it (nor a strong reference to the engine, so that it can end while the locking waits).
+/// Look at the engine's lock and active/queued request count without keeping a strong reference.
 fn held<S>(engine: &Weak<Mutex<S>>) -> Held {
     let Some(alive) = engine.upgrade() else { return Held::Gone };
+    if !is_idle() {
+        return Held::Busy;
+    }
     let state = match alive.try_lock() {
         Ok(_) => Held::Free,
         Err(TryLockError::WouldBlock) => Held::Busy,
@@ -1179,5 +1195,16 @@ mod tests {
             true
         }, || u64::MAX, |_| Ok(()));
         assert_eq!((done.asked, done.stopped), (200, Some(AheadStop::Engine)));
+    }
+
+    /// Active/pending request load marks the engine busy even when the mutex is unlocked, deferring
+    /// background locking until idle or the guard timer fires.
+    #[test]
+    fn active_load_defers_background_locking_until_idle_or_guard() {
+        let engine = Arc::new(Mutex::new(Model::default()));
+        set_active_load(1);
+        assert!(matches!(held(&Arc::downgrade(&engine)), Held::Busy));
+        set_active_load(0);
+        assert!(matches!(held(&Arc::downgrade(&engine)), Held::Free));
     }
 }

@@ -3836,11 +3836,13 @@ impl<'a, T: Tensors> Engine<'a, T> {
     }
 
     pub fn tend_memory(&mut self) -> Result<()> {
-        let avail = crate::host::available_bytes();
-        if avail >= (3 << 30) {
+        let Some(avail) = crate::host::effective_available_bytes() else {
+            return Ok(());
+        };
+        if avail >= crate::host::TEND_FLOOR_BYTES {
             return Ok(());
         }
-        let need = (4u64 << 30).saturating_sub(avail);
+        let need = crate::host::TEND_TARGET_BYTES.saturating_sub(avail);
         for shard in &mut self.shards {
             if let Some(store) = shard.experts.as_mut() {
                 if !shard.resident_experts {

@@ -2124,7 +2124,8 @@ impl JobTracker {
     pub(crate) fn register(&self, id: &str) -> Arc<AtomicBool> {
         let flag = Arc::new(AtomicBool::new(false));
         self.cancels.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_string(), Arc::clone(&flag));
-        self.active.fetch_add(1, Ordering::SeqCst);
+        let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        behind::set_active_load(now);
         straydog_engine::progress::touch();
         flag
     }
@@ -2143,7 +2144,8 @@ impl JobTracker {
 
     pub(crate) fn finish(&self, id: &str) {
         if self.cancels.lock().unwrap_or_else(|p| p.into_inner()).remove(id).is_some() {
-            self.active.fetch_sub(1, Ordering::SeqCst);
+            let prev = self.active.fetch_sub(1, Ordering::SeqCst);
+            behind::set_active_load(prev.saturating_sub(1));
         }
     }
 

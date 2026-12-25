@@ -197,6 +197,13 @@ pub trait Engines {
     fn tend_memory(&mut self) -> Result<(), String> {
         Ok(())
     }
+    /// Perform idle-only vision weight warmup (decoupled from `tend_memory` so active generation
+    /// Quantum boundaries never stall on initial vision encoder reads).
+    fn warm_vision_idle(&mut self) {}
+    /// Whether the engine's `SessionStore` is currently under RAM pressure (< 4 GiB available).
+    fn is_ram_pressured(&self) -> bool {
+        false
+    }
     /// Start reading what passes over `tokens` (continuing the held sequence) will read from the
     /// drive (DeepSeek-V4.1's Engram rows), behind the pass before them; a pass reads them itself
     /// otherwise.
@@ -241,6 +248,9 @@ pub trait Engines {
     }
     /// The checkpoint slot a budget gives up last (the conversation root's), if any.
     fn keep_checkpoint(&mut self, _slot: Option<usize>) {}
+    /// The most recent conversation turn's checkpoint slot (evicted second-to-last under RAM
+    /// pressure, just before the kept root, to protect single-user resumption).
+    fn recent_turn_checkpoint(&mut self, _slot: Option<usize>) {}
     /// Whether a checkpoint holds the whole sequence state, positional too: restored after any
     /// other sequence (a conversation come back to after another), not only below a common prefix.
     fn whole_checkpoints(&self) -> bool {
@@ -2242,9 +2252,11 @@ impl<E: Engines> Session<E> {
             }
             self.checkpoints.push(Checkpoint { slot, tokens, root });
         }
-        // (the root a budget gives up last: the latest conversation's)
+        // (the root a budget gives up last: the latest conversation's; and the latest turn right before it)
         let kept = self.checkpoints.iter().rev().find(|checkpoint| checkpoint.root).map(|checkpoint| checkpoint.slot);
         self.engines.keep_checkpoint(kept);
+        let recent_turn = self.checkpoints.iter().rev().find(|checkpoint| !checkpoint.root).map(|checkpoint| checkpoint.slot);
+        self.engines.recent_turn_checkpoint(recent_turn);
         Ok(())
     }
 
@@ -2435,6 +2447,16 @@ impl<E: Engines> Session<E> {
     /// Between requests: the host tier given back where the machine's memory runs short ([`Engines::tend_memory`]).
     pub fn tend_memory(&mut self) -> Result<(), String> {
         self.engines.tend_memory()
+    }
+
+    /// Idle-only vision encoder read-ahead, decoupled from [`Session::tend_memory`].
+    pub fn warm_vision_idle(&mut self) {
+        self.engines.warm_vision_idle();
+    }
+
+    /// Whether the session's host checkpoint store is under RAM pressure.
+    pub fn is_ram_pressured(&self) -> bool {
+        self.engines.is_ram_pressured()
     }
 
     /// After the first passes: lend the expert stores the VRAM the cards still have spare

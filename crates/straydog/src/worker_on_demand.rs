@@ -292,6 +292,10 @@ const WARM_STEP: usize = 64;
 const WARM_IN_FLIGHT: usize = 64;
 /// How often the machine's available memory is looked at while no request comes (the served model's `tend_memory`).
 const MEMORY_LOOK: std::time::Duration = std::time::Duration::from_secs(10);
+/// Maximum deferral for background warm-up steps under sustained load (Design §6.3).
+const WARM_MAX_DEFER: std::time::Duration = std::time::Duration::from_secs(30);
+/// Maximum wall time spent per `make_room` boundary burst under sustained load (Design §6.3).
+const MAKE_ROOM_BUDGET: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Where a span of a warm-up (`elapsed`, from the readers' totals `at` to now) spent its time: the readers' bytes and their rate, the drive's
 /// reads in flight on average (of the sixteen the shared readers admit) and the checks', and the time it stood `paused` for requests and for
@@ -496,11 +500,75 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
             let mut listed: Option<Instant> = None;
             let mut rooming = false;
             let mut waiting_kept: Vec<WaitingKept> = Vec::new();
+            let mut last_tend_memory = Instant::now();
+            let mut last_warm_step = Instant::now();
             // (where a warm-up's time went: the readers' totals at its start and at its last line, and the time it stood paused for requests
             // and for making room, which it does not run beside)
             let mut reads_at = straydog_engine::experts::reader_totals();
             let mut paused = std::time::Duration::ZERO;
             loop {
+                // Starvation-prevention maintenance at safe request/quantum boundaries (Design §6.3):
+                // - `tend_memory`: max deferral 10 s (never runs initial vision read).
+                // - `warm_step`: max deferral 30 s while warming is active.
+                if last_tend_memory.elapsed() >= MEMORY_LOOK {
+                    last_tend_memory = Instant::now();
+                    if let Err(error) = served.model.tend_memory() {
+                        eprintln!("Straydog could not give host memory back: {error}");
+                    }
+                }
+                if let Some(since) = warming {
+                    if last_warm_step.elapsed() >= WARM_MAX_DEFER {
+                        last_warm_step = Instant::now();
+                        match served.model.warm_step(WARM_STEP, WARM_IN_FLIGHT) {
+                            Ok(Warmed::Going) => {}
+                            Ok(Warmed::Listed) => {
+                                eprintln!(
+                                    "Straydog warmed up in {:.1} s; {}; {}; memory {}",
+                                    since.elapsed().as_secs_f64(),
+                                    reads_note(reads_at, since.elapsed(), paused),
+                                    waits_note(served.model.warm_waits()),
+                                    straydog_engine::host::machine_memory_note(Some(memory_at_start))
+                                );
+                                listed = Some(Instant::now());
+                                reads_at = straydog_engine::experts::reader_totals();
+                                paused = std::time::Duration::ZERO;
+                            }
+                            Ok(Warmed::Done) => {
+                                let (vram, host, bytes) = served.model.filled();
+                                eprintln!(
+                                    "Straydog filled its free slots with {vram} experts for VRAM, {host} for the host tier \
+                                     ({:.1} GiB from the drive) in {:.1} s; {}; {}",
+                                    bytes as f64 / (1u64 << 30) as f64,
+                                    listed.map_or(0.0, |listed| listed.elapsed().as_secs_f64()),
+                                    reads_note(reads_at, listed.map_or(std::time::Duration::ZERO, |listed| listed.elapsed()), paused),
+                                    waits_note(served.model.warm_waits())
+                                );
+                                warming = None;
+                                rooming = true;
+                            }
+                            Err(error) => {
+                                eprintln!("Straydog stopped warming up: {error}");
+                                warming = None;
+                            }
+                        }
+                    }
+                }
+                if rooming && model_tracker.active_count() > 0 {
+                    // Bounded 20 ms make_room burst at boundary so sustained load never starves expert room.
+                    let began = Instant::now();
+                    while rooming && began.elapsed() < MAKE_ROOM_BUDGET {
+                        match served.model.make_room() {
+                            Ok(done) => rooming = !done,
+                            Err(error) => {
+                                eprintln!("Straydog stopped making room for the next prefill: {error}");
+                                rooming = false;
+                            }
+                        }
+                    }
+                    if warming.is_some() {
+                        paused += began.elapsed();
+                    }
+                }
                 if !waiting_kept.is_empty() {
                     let mut ready_now = Vec::new();
                     let mut idx = 0;
@@ -581,6 +649,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                                     }
                                 }
                             } else if let Some(since) = warming {
+                                last_warm_step = Instant::now();
                                 match served.model.warm_step(WARM_STEP, WARM_IN_FLIGHT) {
                                     Ok(Warmed::Going) => {}
                                     Ok(Warmed::Listed) => {
@@ -618,10 +687,15 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 } else {
-                    // (while no request comes, the machine's memory is looked at every few seconds: what grows beside the host tier)
+                    // (while no request comes, the machine's memory is looked at every few seconds: what grows beside the host tier;
+                    //  DS41's idle vision encoder read-ahead also runs here, never inside active request boundaries)
                     match queue.recv_timeout(MEMORY_LOOK) {
                         Ok(job) => job,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if model_tracker.active_count() == 0 {
+                                served.model.warm_vision_idle();
+                            }
+                            last_tend_memory = Instant::now();
                             if let Err(error) = served.model.tend_memory() {
                                 eprintln!("Straydog could not give host memory back: {error}");
                             }

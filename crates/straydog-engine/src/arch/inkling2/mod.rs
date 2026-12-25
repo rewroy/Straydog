@@ -702,6 +702,16 @@ impl served::Engines for Engines {
         Ok(())
     }
 
+    fn is_ram_pressured(&self) -> bool {
+        self.checkpoints.in_ram_pressure()
+    }
+
+    fn tend_memory(&mut self) -> Result<(), String> {
+        let avail = crate::host::effective_available_bytes();
+        let _ = self.checkpoints.evict_under_ram_pressure(avail, InkSnapshot::bytes);
+        Ok(())
+    }
+
     fn set_images(&mut self, spans: Vec<(usize, std::sync::Arc<Vec<f32>>)>) {
         self.images = spans;
     }
@@ -720,6 +730,10 @@ impl served::Engines for Engines {
 
     fn keep_checkpoint(&mut self, slot: Option<usize>) {
         self.checkpoints.set_kept(slot);
+    }
+
+    fn recent_turn_checkpoint(&mut self, slot: Option<usize>) {
+        self.checkpoints.set_recent_turn(slot);
     }
 
     fn checkpoint_bytes(&self, slot: usize) -> u64 {

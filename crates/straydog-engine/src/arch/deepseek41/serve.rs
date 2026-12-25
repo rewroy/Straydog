@@ -62,12 +62,9 @@ const ROOM_STEP: usize = 4;
 /// Floats of the checkpoints' compressed rows and index keys a step between requests copies
 /// ([`Engines::make_room`]): 32 MB, ~6 ms (~0.15 s when the host has to find the pages).
 const CHECKPOINT_STEP: usize = 8 << 20;
-/// The machine's available memory below which the expert stores give host tier arenas back between requests, and the margin above it
-/// they give back to ([`Engines::tend_memory`]): the tier is sized from the whole memory (served::HOST_SHARE), and what the other
-/// programs then take beyond the rest is the page cache's, then the swap's (a served machine, 2026-11-23: 143 MB available, the box's own pages
-/// read again and again, and a request's first token 393-469 s away).
-const HOST_FLOOR: u64 = 3 << 30;
-const HOST_MARGIN: u64 = 4 << 30;
+/// The machine's available memory thresholds (aligned with `crate::host::{TEND_FLOOR_BYTES, TEND_TARGET_BYTES}`).
+const HOST_FLOOR: u64 = crate::host::TEND_FLOOR_BYTES;
+const HOST_TARGET: u64 = crate::host::TEND_TARGET_BYTES;
 
 fn host_floor() -> u64 {
     HOST_FLOOR
@@ -301,6 +298,7 @@ impl served::Engines for Engines {
     }
 
     fn encode_vision(&mut self, images: &[served::VisionInput<'_>]) -> Result<Vec<Vec<f32>>, String> {
+        read_vision_once(&mut self.vision_read, &self.engines[0]);
         let patches: Vec<crate::vision::Patches> = images
             .iter()
             .map(|img| match img {
@@ -362,15 +360,46 @@ impl served::Engines for Engines {
         Ok(done)
     }
 
-    fn tend_memory(&mut self) -> Result<(), String> {
-        // On a cold start with no saved warm-up JSON, `warm()` is never called; read vision weights on the first idle tick.
+    fn warm_vision_idle(&mut self) {
         read_vision_once(&mut self.vision_read, &self.engines[0]);
-        let available = crate::host::available_bytes();
+    }
+
+    fn is_ram_pressured(&self) -> bool {
+        self.checkpoints.in_ram_pressure()
+    }
+
+    fn tend_memory(&mut self) -> Result<(), String> {
+        let Some(available) = crate::host::effective_available_bytes() else {
+            return Ok(());
+        };
+        // Priority 1: evict inactive SessionStore checkpoints below 4 GiB (protecting recent turn & kept root last)
+        // before ever shrinking the expert host tier.
+        let evicted = self.checkpoints.evict_under_ram_pressure(Some(available), snapshots_bytes);
+        if !evicted.is_empty() {
+            let mut freed_ckpts = 0u64;
+            for (slot, snaps) in evicted {
+                freed_ckpts = freed_ckpts.saturating_add(snapshots_bytes(&snaps));
+                if let Some(drafting) = self.drafting.as_mut() {
+                    drafting.rings[slot] = None;
+                }
+            }
+            if freed_ckpts > 0 {
+                eprintln!(
+                    "Straydog checkpoints: released {:.1} GiB under RAM pressure ({:.1} GiB available)",
+                    freed_ckpts as f64 / (1u64 << 30) as f64,
+                    available as f64 / (1u64 << 30) as f64
+                );
+            }
+        }
+        // Priority 2: only if available RAM is still below 3 GiB, give back host tier up to 7 GiB.
+        let Some(available) = crate::host::effective_available_bytes() else {
+            return Ok(());
+        };
         let floor = host_floor();
-        if available == 0 || available >= floor {
+        if available >= floor {
             return Ok(());
         }
-        let want = (floor + HOST_MARGIN - available).div_ceil(self.engines.len().max(1) as u64);
+        let want = HOST_TARGET.saturating_sub(available).div_ceil(self.engines.len().max(1) as u64);
         let (mut freed, mut left) = (0, 0);
         for engine in &mut self.engines {
             let (given, kept) = engine.give_back_host(want)?;
@@ -506,6 +535,10 @@ impl served::Engines for Engines {
 
     fn keep_checkpoint(&mut self, slot: Option<usize>) {
         self.checkpoints.set_kept(slot);
+    }
+
+    fn recent_turn_checkpoint(&mut self, slot: Option<usize>) {
+        self.checkpoints.set_recent_turn(slot);
     }
 
     /// A mark of every engine's state ([`Engine::mark_into`]) in the place of the oldest of [`served::MARKS`], or every

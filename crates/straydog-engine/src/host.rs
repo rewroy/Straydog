@@ -270,6 +270,31 @@ pub fn prefetch_available_bytes() -> u64 {
     physical
 }
 
+/// Unified RAM pressure thresholds (`3 < 4 < 6 < 7 GiB`, aligned with `served::HOST_KEEP_FREE`):
+/// - Below `S2_PRESSURE_BYTES` (4 GiB): pause new S2 offloads & evict inactive `SessionStore` entries first.
+/// - At or above `S2_RECOVER_BYTES` (6 GiB): resume S2 offloads.
+/// - Below `TEND_FLOOR_BYTES` (3 GiB): `tend_memory` gives host-tier memory back up to `TEND_TARGET_BYTES` (7 GiB).
+pub const TEND_FLOOR_BYTES: u64 = 3 << 30;
+pub const S2_PRESSURE_BYTES: u64 = 4 << 30;
+pub const S2_RECOVER_BYTES: u64 = 6 << 30;
+pub const TEND_TARGET_BYTES: u64 = 7 << 30;
+
+/// Effective available RAM for `SessionStore` and `tend_memory` pressure checks:
+/// - Returns `None` ONLY when `available_bytes() == 0` (measurement unavailable; never fires pressure).
+/// - When `available_bytes() > 0`, returns `Some(prefetch_available_bytes())`, where `Some(0)` means
+///   zero headroom (cgroup/container limit exhausted = maximum pressure), NOT unknown.
+pub fn effective_available_bytes() -> Option<u64> {
+    effective_available_of(available_bytes(), prefetch_available_bytes())
+}
+
+pub(crate) fn effective_available_of(physical: u64, prefetch: u64) -> Option<u64> {
+    if physical == 0 {
+        None
+    } else {
+        Some(prefetch)
+    }
+}
+
 /// The memory a pass's read-ahead copies of the layers' banks may take now: what is available ([`prefetch_available_bytes`]), and where the
 /// system charges an allocation to the commit as it is made (Windows) no more than the commit left less [`READ_AHEAD_COMMIT_KEPT`] (what the
 /// pass goes on taking after its copies, and the rest of the system), the buffers' own margin then kept besides. On an RTX 5070 Ti PC with 64 GB
@@ -1495,6 +1520,17 @@ mod fault_read_tests {
 
     /// Decides: a request's pages read back are the counter's difference: Windows's count of every process's is 32 bits and wraps, and
     /// a wrap between a request's two readings is no huge read; Linux's is the process's own and never wraps.
+    #[test]
+    fn effective_available_distinguishes_unknown_from_zero_headroom_and_orders_thresholds() {
+        assert_eq!(super::effective_available_of(0, 0), None, "physical == 0 means unknown");
+        assert_eq!(super::effective_available_of(0, 10 << 30), None, "physical == 0 always means unknown");
+        assert_eq!(super::effective_available_of(16 << 30, 0), Some(0), "cgroup exhausted is max pressure, not unknown");
+        assert_eq!(super::effective_available_of(16 << 30, 5 << 30), Some(5 << 30));
+        assert!(super::TEND_FLOOR_BYTES < super::S2_PRESSURE_BYTES);
+        assert!(super::S2_PRESSURE_BYTES < super::S2_RECOVER_BYTES);
+        assert!(super::S2_RECOVER_BYTES < super::TEND_TARGET_BYTES);
+    }
+
     #[test]
     fn the_pages_read_back_are_the_counters_difference_across_a_wrap() {
         let system = |count: u64| FaultReads { count, system: true };
