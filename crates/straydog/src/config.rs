@@ -229,6 +229,23 @@ pub struct Options {
     #[arg(long)]
     #[serde(skip)]
     pub stop_on_stdin: bool,
+    /// Concurrent request slots: `1` (strict single-request serial), `auto` (dynamic hardware fit, never splits context), or explicit integer `N` (2..=16) [default: 1]
+    #[arg(long, env = "STRAYDOG_PARALLEL", value_name = "MODE")]
+    #[serde(default, deserialize_with = "deserialize_parallel")]
+    pub parallel: Option<String>,
+}
+
+fn deserialize_parallel<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Num(usize),
+        Text(String),
+    }
+    Ok(Option::<Raw>::deserialize(deserializer)?.map(|raw| match raw {
+        Raw::Num(n) => n.to_string(),
+        Raw::Text(s) => s,
+    }))
 }
 
 /// The settings in effect, every derived value filled in.
@@ -294,6 +311,8 @@ pub struct Settings {
     pub keep_conversation: bool,
     /// A line `stop` on standard input stops the server (`--stop-on-stdin`).
     pub stop_on_stdin: bool,
+    /// Concurrent execution mode (`1`, `auto`, or explicit `N`).
+    pub parallel: straydog_engine::arch::served::ParallelMode,
 }
 
 /// llama.cpp's multi-letter short options, as their long forms (clap's short options are one letter).
@@ -803,6 +822,10 @@ pub fn resolve(options: Options) -> Result<Settings, String> {
         prefix_cache: !options.no_prefix_cache && options.prefix_cache.unwrap_or(true),
         keep_conversation: options.keep_conversation,
         stop_on_stdin: options.stop_on_stdin,
+        parallel: match options.parallel.as_deref() {
+            Some(text) => straydog_engine::arch::served::ParallelMode::parse(text)?,
+            None => straydog_engine::arch::served::ParallelMode::Single,
+        },
     })
 }
 
@@ -853,6 +876,7 @@ pub fn describe(settings: &Settings, sources: &Sources) -> Vec<String> {
         ("prefix_cache", settings.prefix_cache.to_string()),
         ("keep_conversation", settings.keep_conversation.to_string()),
         ("stop_on_stdin", settings.stop_on_stdin.to_string()),
+        ("parallel", settings.parallel.as_arg()),
     ];
     values
         .into_iter()

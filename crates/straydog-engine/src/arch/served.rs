@@ -23,6 +23,98 @@ pub use super::warm::{Warm, Warmed};
 /// Suffix of any recoverable two-GPU PartLink timeout error (matches both DeepSeek and NemoChonk void passes).
 pub const PART_LINK_VOID_SUFFIX: &str = "part link's wait gave up: the pass is void";
 
+/// Initial automatic parallelism ceiling (Design §3.2).
+pub const MAX_AUTO_PARALLEL: usize = 2;
+
+/// Minimum per-slot context when explicitly requesting `--parallel N` `FixedSplit` (Design §3.2).
+pub const MIN_SPLIT_CTX: usize = 32_768;
+
+/// Default decode timeslice quantum in emitted tokens when multiple S1 sessions run concurrently.
+pub const DEFAULT_DECODE_QUANTUM: usize = 48;
+
+/// Number of target passes after an S1 slot switch excluded from engine timing calibration (Design §2.4).
+pub const WARMUP_PASSES_AFTER_SWITCH: usize = 2;
+
+/// Requested concurrency policy (`--parallel <1|N|auto>`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ParallelMode {
+    /// Strict single-request serial execution (`N = 1`, byte-for-byte identical placement).
+    #[default]
+    Single,
+    /// Dynamic hardware fitting: selects `IndependentFull` (H1) or `PerSlotLent` (H2-DS41) up to
+    /// [`MAX_AUTO_PARALLEL`] only when all zero-regression conditions hold; never chooses `FixedSplit`.
+    Auto,
+    /// Explicit user-requested parallel slot ceiling (`N >= 2`; allows `FixedSplit` when H1 doesn't fit).
+    Fixed(usize),
+}
+
+impl ParallelMode {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let trimmed = text.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        let n: usize = trimmed
+            .parse()
+            .map_err(|_| format!("invalid --parallel value {text:?}: expected 1, an integer >= 2, or auto"))?;
+        match n {
+            0 => Err("invalid --parallel value 0: expected >= 1 or auto".into()),
+            1 => Ok(Self::Single),
+            n if n <= 16 => Ok(Self::Fixed(n)),
+            _ => Err(format!("invalid --parallel value {n}: at most 16 slots are supported")),
+        }
+    }
+
+    pub fn as_arg(self) -> String {
+        match self {
+            Self::Single => "1".into(),
+            Self::Auto => "auto".into(),
+            Self::Fixed(n) => n.to_string(),
+        }
+    }
+}
+
+/// Physical KV/state slot layout chosen by placement (Design §3.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SlotLayout {
+    #[default]
+    Single,
+    IndependentFull,
+    PerSlotLent,
+    FixedSplit,
+}
+
+impl SlotLayout {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::IndependentFull => "independent_full",
+            Self::PerSlotLent => "per_slot_lent",
+            Self::FixedSplit => "fixed_split",
+        }
+    }
+}
+
+/// Runtime admission & pressure report returned by [`Engines::admission_check`] (Design §3.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdmissionState {
+    /// Currently admitted concurrent active slots (`1..=total_slots`).
+    pub effective_parallel: usize,
+    /// Pressure label reported in `/props` and `/slots` (`"none"`, `"ram"`, or `"vram_experts"`).
+    pub pressure: &'static str,
+    /// Optional unprotected `Kept` slot that should be released (`release_slot`) to satisfy VRAM /
+    /// 2% `auto` expert-slot caps.
+    pub evict_kept_slot: Option<usize>,
+}
+
+/// Lifecycle state of an S1 VRAM slot managed by [`Session`] (Design §3.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotStatus {
+    Free,
+    Active,
+    Kept,
+}
+
 /// How a drafter chooses its tokens for a request that samples plainly ([`Sampling::plain`]): it draws each from the
 /// softmax of its own logits times `inverse_temperature` (the request's), the draw seeded by `seed`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -414,6 +506,63 @@ pub trait Engines {
     fn rewind_tree(&mut self, _path: &[usize]) -> Result<(), String> {
         Err("these engines verify no draft trees".into())
     }
+    /// Number of S1 VRAM state slots placed on this engine (`1` for serial/single-slot mode).
+    fn total_slots(&self) -> usize {
+        1
+    }
+    /// Physical KV/state slot layout placed on this engine.
+    fn slot_layout(&self) -> SlotLayout {
+        SlotLayout::Single
+    }
+    /// Maximum context length usable by a single S1 slot (`0` means full `Session::context`).
+    fn slot_context(&self) -> usize {
+        0
+    }
+    /// Activate S1 VRAM slot `slot`, flushing any deferred drafter state on the previous slot
+    /// before switching. No-op when `total_slots() == 1`.
+    fn select_slot(&mut self, _slot: usize) -> Result<(), String> {
+        Ok(())
+    }
+    /// Reset only S1 slot `slot` without disturbing any other live or kept slot.
+    fn reset_slot(&mut self, slot: usize) {
+        if slot == 0 {
+            self.reset();
+        }
+    }
+    /// Release S1 slot `slot` back to `Free`: completes any pending checkpoint copies reading
+    /// from `slot` and restores its lent KV regions to the expert store.
+    fn release_slot(&mut self, slot: usize) -> Result<(), String> {
+        self.reset_slot(slot);
+        Ok(())
+    }
+    /// Notify engine timing calibration (e.g. DSpark `Policy`) that an S1 slot switch occurred so
+    /// the next [`WARMUP_PASSES_AFTER_SWITCH`] passes are excluded from timing updates.
+    fn note_slot_switch(&mut self) {}
+    /// Toggle combined single-request full-context mode on `FixedSplit` layouts (called only when
+    /// all slots have been reset and no concurrent session is active).
+    fn set_combined_single(&mut self, _combined: bool) -> Result<(), String> {
+        Ok(())
+    }
+    /// Warm all placed S1 slots and verify widths before [`Engines::lend_spare`] runs so later
+    /// slots do not OOM during first Graph capture (Design §3.2).
+    fn warm_all_slots(&mut self, _prompt: &[u32]) -> Result<(), String> {
+        Ok(())
+    }
+    /// Evaluate dynamic admission control (`vram_experts` pressure, post-pin `residency_ratio`
+    /// clamping, 10 s wall-clock recovery, and `auto` 2% `Kept` cap excluding `protected_kept`).
+    fn admission_check(
+        &mut self,
+        _active_slots: &[usize],
+        _kept_slots: &[usize],
+        _protected_kept: Option<usize>,
+        _expected_new_tokens: usize,
+    ) -> AdmissionState {
+        AdmissionState {
+            effective_parallel: self.total_slots().max(1),
+            pressure: if self.is_ram_pressured() { "ram" } else { "none" },
+            evict_kept_slot: None,
+        }
+    }
 }
 
 /// Per GPU: VRAM kept beside what a placement counts (dense weights, sequence state, a pass's rows,
@@ -530,6 +679,8 @@ pub struct Settings {
     pub mmproj: Option<std::path::PathBuf>,
     /// LoRA adapters (`--lora`, `--lora-scaled`) and their strengths, in order; an architecture that applies none refuses any.
     pub lora: Vec<(std::path::PathBuf, f32)>,
+    /// Requested concurrent execution policy (`--parallel <1|N|auto>`).
+    pub parallel: ParallelMode,
 }
 
 /// The sequence state saved where a prompt's reply began (or, the root, where its system prompt
@@ -654,14 +805,23 @@ const MARK_EVERY: usize = 512;
 /// at most [`MARK_EVERY`] tokens further back.
 pub const MARKS: usize = 2;
 
-/// A placed model serving requests one at a time.
+/// Per-S1-slot metadata tracked by [`Session`].
+struct SlotMeta {
+    history: Vec<u32>,
+    marks: Vec<usize>,
+    status: SlotStatus,
+    last_used: Instant,
+}
+
+/// A placed model serving one or more concurrent requests across S1 VRAM slots.
 pub struct Session<E: Engines> {
     pub engines: E,
     files: &'static Pinned,
     vocabulary: usize,
     pub context: usize,
     pub batch: usize,
-    /// The tokens the engines hold, in order.
+    /// The tokens held by `active_slot`, in order (swapped with `slots[s].history` on switch so
+    /// the `N == 1` fast path pays zero indirection).
     history: Vec<u32>,
     /// Tokens that end a reply (unsent).
     end: Vec<u32>,
@@ -679,9 +839,16 @@ pub struct Session<E: Engines> {
     /// Saved states, oldest first: the last ("turn") where the last prompt's reply began, the
     /// earlier ones ("prior") where earlier prompts' did, and the last root ("root").
     checkpoints: Vec<Checkpoint>,
-    /// The held sequence's lengths where the engines' marks of it were taken ([`Engines::mark`]), oldest first, while it still
-    /// extends them.
+    /// The held sequence's lengths where `active_slot`'s marks were taken ([`Engines::mark`]), oldest first.
     marks: Vec<usize>,
+    /// Per-S1-slot tracking (`slots.len() == engines.total_slots().max(1)`).
+    slots: Vec<SlotMeta>,
+    /// Currently selected S1 slot whose `history`/`marks` live in `self.history`/`self.marks`.
+    active_slot: usize,
+    /// Most recently completed `Kept` slot (protected from DS41 `auto` 2% cap eviction, matching `--parallel 1`'s live conversation).
+    last_kept_slot: Option<usize>,
+    /// True while a `FixedSplit` layout is temporarily running a long prompt in combined single-slot mode.
+    combined_single: bool,
     /// The last request's prompt tokens that agreed with what was held or checkpointed (more than
     /// it reused when it changed what came before).
     agreed: usize,
@@ -960,8 +1127,7 @@ impl PrefillState {
             match output {
                 Ok(logits) => self.last_logits = Some(logits),
                 Err(error) => {
-                    session.history.clear();
-                    session.engines.reset();
+                    session.reset_active_slot();
                     return Err(error);
                 }
             }
@@ -1563,15 +1729,254 @@ fn mark<E: Engines>(engines: &mut E, history: &[u32], mark_at: &mut usize, done:
 impl<E: Engines> Session<E> {
     pub fn new(placed: Placed<E>) -> Session<E> {
         let routed = (overview::routed_layers(placed.files.tensor_bytes().map(|(name, _)| name)), placed.experts);
+        let total_slots = placed.engines.total_slots().max(1);
+        let now = Instant::now();
+        let slots = (0..total_slots)
+            .map(|_| SlotMeta {
+                history: Vec::new(),
+                marks: Vec::new(),
+                status: SlotStatus::Free,
+                last_used: now,
+            })
+            .collect();
         Session {
             routed,
             engines: placed.engines, files: placed.files, vocabulary: placed.vocabulary,
             context: placed.context, batch: placed.batch, history: Vec::new(), end: placed.end, turn_start: placed.turn_start,
             capture_turns: true,
-            root_end: placed.root_end, checkpoints: Vec::new(), marks: Vec::new(), agreed: 0, card: placed.card,
+            root_end: placed.root_end, checkpoints: Vec::new(), marks: Vec::new(),
+            slots, active_slot: 0, last_kept_slot: None, combined_single: false,
+            agreed: 0, card: placed.card,
             placement: placed.placement, state_bytes: placed.state_bytes, load_seconds: placed.load_seconds,
             last_metrics: Map::new(), prompt_logits: None, warmth: Warm::new(placed.layers, placed.experts),
         }
+    }
+
+    pub fn total_slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn slot_layout(&self) -> SlotLayout {
+        self.engines.slot_layout()
+    }
+
+    /// Maximum usable context length for one S1 slot (`self.context` unless `FixedSplit`).
+    pub fn slot_context(&self) -> usize {
+        let sc = self.engines.slot_context();
+        if sc > 0 && !self.combined_single { sc.min(self.context) } else { self.context }
+    }
+
+    pub fn active_slot(&self) -> usize {
+        self.active_slot
+    }
+
+    pub fn is_combined_single(&self) -> bool {
+        self.combined_single
+    }
+
+    /// Tokens held by S1 slot `slot` without switching engines.
+    pub fn held_slot(&self, slot: usize) -> &[u32] {
+        if slot == self.active_slot {
+            &self.history
+        } else {
+            self.slots.get(slot).map_or(&[], |s| s.history.as_slice())
+        }
+    }
+
+    /// Switch the active S1 slot to `target`. Strictly no-op when `target == self.active_slot`
+    /// (`N == 1` fast path pays zero overhead).
+    pub fn switch_slot(&mut self, target: usize) -> Result<(), String> {
+        if target >= self.slots.len() {
+            return Err(format!("invalid S1 slot {target} (total {})", self.slots.len()));
+        }
+        if target == self.active_slot {
+            return Ok(());
+        }
+        let prev = self.active_slot;
+        std::mem::swap(&mut self.history, &mut self.slots[prev].history);
+        std::mem::swap(&mut self.marks, &mut self.slots[prev].marks);
+        if let Err(err) = self.engines.select_slot(target) {
+            // Restore previous mapping before propagating error.
+            std::mem::swap(&mut self.history, &mut self.slots[prev].history);
+            std::mem::swap(&mut self.marks, &mut self.slots[prev].marks);
+            return Err(err);
+        }
+        self.engines.note_slot_switch();
+        self.active_slot = target;
+        std::mem::swap(&mut self.history, &mut self.slots[target].history);
+        std::mem::swap(&mut self.marks, &mut self.slots[target].marks);
+        Ok(())
+    }
+
+    /// Reset only the currently active S1 slot without touching any other slot.
+    pub fn reset_active_slot(&mut self) {
+        self.history.clear();
+        self.marks.clear();
+        self.engines.reset_slot(self.active_slot);
+    }
+
+    /// Reset S1 slot `slot` and mark it `Free` without affecting other slots.
+    pub fn reset_slot(&mut self, slot: usize) {
+        if slot >= self.slots.len() {
+            return;
+        }
+        if slot == self.active_slot {
+            self.history.clear();
+            self.marks.clear();
+        } else {
+            self.slots[slot].history.clear();
+            self.slots[slot].marks.clear();
+        }
+        self.slots[slot].status = SlotStatus::Free;
+        if self.last_kept_slot == Some(slot) {
+            self.last_kept_slot = None;
+        }
+        self.engines.reset_slot(slot);
+    }
+
+    /// Release S1 slot `slot` to `Free`, completing pending checkpoints and returning lent KV regions.
+    pub fn release_slot(&mut self, slot: usize) -> Result<(), String> {
+        if slot >= self.slots.len() {
+            return Ok(());
+        }
+        if slot == self.active_slot {
+            self.history.clear();
+            self.marks.clear();
+        } else {
+            self.slots[slot].history.clear();
+            self.slots[slot].marks.clear();
+        }
+        self.slots[slot].status = SlotStatus::Free;
+        if self.last_kept_slot == Some(slot) {
+            self.last_kept_slot = None;
+        }
+        self.engines.release_slot(slot)
+    }
+
+    /// Non-destructively pick the best available S1 slot for a prompt of `prompt` tokens (Phase B):
+    /// 1. `Kept` slot with longest matching prefix (> 0),
+    /// 2. First `Free` slot,
+    /// 3. Least-recently-used `Kept` slot (preferring non-`last_kept_slot`),
+    /// 4. Fallback `None` when all slots are currently `Active`.
+    pub fn peek_slot_for_prompt(&self, prompt: &[u32]) -> Option<usize> {
+        let mut best_kept: Option<(usize, usize)> = None;
+        for (idx, meta) in self.slots.iter().enumerate() {
+            if meta.status != SlotStatus::Kept {
+                continue;
+            }
+            let held = self.held_slot(idx);
+            let common = held.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+            if common > 0 && best_kept.is_none_or(|(_, best)| common > best) {
+                best_kept = Some((idx, common));
+            }
+        }
+        if let Some((idx, _)) = best_kept {
+            return Some(idx);
+        }
+        if let Some(free) = self.slots.iter().position(|m| m.status == SlotStatus::Free) {
+            return Some(free);
+        }
+        // Evict oldest Kept slot (preferring unprotected slots over last_kept_slot).
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.status == SlotStatus::Kept)
+            .min_by_key(|(idx, m)| (self.last_kept_slot == Some(*idx), m.last_used))
+            .map(|(idx, _)| idx)
+    }
+
+    /// Acquire an S1 slot for execution (`Free` / `Kept` -> `Active`), returning `Ok(None)` if
+    /// all slots are currently `Active`.
+    pub fn acquire_slot(&mut self, prompt: &[u32]) -> Result<Option<usize>, String> {
+        let Some(slot) = self.peek_slot_for_prompt(prompt) else {
+            return Ok(None);
+        };
+        if self.slots[slot].status == SlotStatus::Kept {
+            let held = self.held_slot(slot);
+            let common = held.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+            if common == 0 {
+                // Reclaiming a Kept slot for an unrelated conversation: release lent KV cleanly.
+                self.release_slot(slot)?;
+            }
+        }
+        self.slots[slot].status = SlotStatus::Active;
+        self.slots[slot].last_used = Instant::now();
+        Ok(Some(slot))
+    }
+
+    /// Transition an `Active` S1 slot upon task completion (`keep = true` -> `Kept`, `false` -> `Free`).
+    pub fn finish_slot(&mut self, slot: usize, keep: bool) -> Result<(), String> {
+        if slot >= self.slots.len() {
+            return Ok(());
+        }
+        if keep {
+            self.slots[slot].status = SlotStatus::Kept;
+            self.slots[slot].last_used = Instant::now();
+            self.last_kept_slot = Some(slot);
+            Ok(())
+        } else {
+            self.release_slot(slot)
+        }
+    }
+
+    /// Enter temporary combined single-request mode for a `FixedSplit` prompt longer than `slot_context`
+    /// (Design §3.3 (B): evicts/resets all slots before switching so `lineage`/`prefix_intact` stay sound).
+    pub fn enter_combined_single(&mut self) -> Result<(), String> {
+        if self.combined_single {
+            return Ok(());
+        }
+        for s in 0..self.slots.len() {
+            self.release_slot(s)?;
+        }
+        self.switch_slot(0)?;
+        self.engines.set_combined_single(true)?;
+        self.combined_single = true;
+        Ok(())
+    }
+
+    /// Exit temporary combined single-request mode and return to `FixedSplit`.
+    pub fn exit_combined_single(&mut self) -> Result<(), String> {
+        if !self.combined_single {
+            return Ok(());
+        }
+        for s in 0..self.slots.len() {
+            self.release_slot(s)?;
+        }
+        self.engines.set_combined_single(false)?;
+        self.combined_single = false;
+        Ok(())
+    }
+
+    /// Run architecture admission control (`vram_experts`, post-pin `residency_ratio`, and `auto` 2%
+    /// `Kept` cap excluding `last_kept_slot`), releasing any flagged unprotected `Kept` slot.
+    pub fn enforce_admission(&mut self, expected_new_tokens: usize) -> AdmissionState {
+        let active: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.status == SlotStatus::Active)
+            .map(|(i, _)| i)
+            .collect();
+        let kept: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.status == SlotStatus::Kept)
+            .map(|(i, _)| i)
+            .collect();
+        let protected = self
+            .last_kept_slot
+            .filter(|&s| self.slots.get(s).is_some_and(|m| m.status == SlotStatus::Kept));
+        let mut state = self
+            .engines
+            .admission_check(&active, &kept, protected, expected_new_tokens);
+        if let Some(evict) = state.evict_kept_slot {
+            if self.slots.get(evict).is_some_and(|m| m.status == SlotStatus::Kept) {
+                let _ = self.release_slot(evict);
+                state.evict_kept_slot = None;
+            }
+        }
+        state
     }
 
     pub fn vocabulary(&self) -> usize {
@@ -1612,10 +2017,16 @@ impl<E: Engines> Session<E> {
         self.files
     }
 
-    /// Forget the sequence (warm experts stay).
+    /// Forget every S1 slot's sequence (warm experts stay).
     pub fn reset(&mut self) {
         self.history.clear();
         self.marks.clear();
+        for slot in &mut self.slots {
+            slot.history.clear();
+            slot.marks.clear();
+            slot.status = SlotStatus::Free;
+        }
+        self.last_kept_slot = None;
         self.engines.reset();
     }
 
@@ -1761,16 +2172,28 @@ enum TaskStage {
 
 /// Resumable single-attempt generation state machine driving [`Session`] across safe pass boundaries.
 pub struct SessionTask {
+    slot: usize,
     started: Instant,
     max_new: usize,
     sampling: Sampling,
     seed: u64,
     prefill: Option<PrefillSummary>,
     decode: DecodeAccum,
+    metrics: Option<Map<String, Value>>,
     stage: TaskStage,
 }
 
 impl SessionTask {
+    /// S1 VRAM slot bound to this task.
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    /// Take the completed request's per-session metrics map (isolated from other concurrent tasks).
+    pub fn take_metrics(&mut self) -> Map<String, Value> {
+        self.metrics.take().unwrap_or_default()
+    }
+
     /// Current execution phase (`None` once finished).
     pub fn phase(&self) -> Option<StepPhase> {
         match self.stage {
@@ -1791,6 +2214,7 @@ impl SessionTask {
         emit: &mut dyn FnMut(u32),
         mut constraint: Option<&mut Constraint>,
     ) -> Result<StepOutcome, String> {
+        session.switch_slot(self.slot)?;
         let mut passes_used = 0usize;
         let mut tokens_emitted = 0usize;
         let pass_limit = match budget {
@@ -1889,7 +2313,7 @@ impl SessionTask {
                     match state {
                         Ok(state) => self.stage = TaskStage::Decode(state),
                         Err(error) => {
-                            session.reset();
+                            session.reset_active_slot();
                             self.stage = TaskStage::Done;
                             return Err(error);
                         }
@@ -1928,7 +2352,7 @@ impl SessionTask {
                                 break;
                             }
                             Err(error) => {
-                                session.reset();
+                                session.reset_active_slot();
                                 self.stage = TaskStage::Done;
                                 return Err(error);
                             }
@@ -1997,6 +2421,7 @@ impl SessionTask {
                             session.last_metrics.insert("engine_draft_widths".into(), json!(widths));
                             session.last_metrics.insert("engine_draft_ms".into(), json!(draft_ms));
                         }
+                        self.metrics = Some(session.last_metrics.clone());
                     }
                     self.stage = TaskStage::Done;
                     return Ok(StepOutcome::Done);
@@ -2008,8 +2433,7 @@ impl SessionTask {
 }
 
 impl<E: Engines> Session<E> {
-    /// Prepare a resumable [`SessionTask`] for `tokens` (validates bounds, resumes from the best
-    /// held/checkpointed prefix, and plans prefill checkpoint segments without executing any pass yet).
+    /// Prepare a resumable [`SessionTask`] on the currently active slot.
     pub fn start_task(
         &mut self,
         tokens: &[u32],
@@ -2018,9 +2442,27 @@ impl<E: Engines> Session<E> {
         seed: u64,
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<SessionTask, String> {
+        let slot = self.active_slot;
+        self.start_task_on_slot(slot, tokens, max_new, sampling, seed, progress)
+    }
+
+    /// Prepare a resumable [`SessionTask`] bound to S1 VRAM slot `slot` (validates bounds against
+    /// `slot_context`, resumes from the best held/checkpointed prefix on `slot`, and plans prefill
+    /// checkpoint segments without executing any pass yet).
+    pub fn start_task_on_slot(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        max_new: usize,
+        sampling: &Sampling,
+        seed: u64,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<SessionTask, String> {
+        self.switch_slot(slot)?;
         let started = Instant::now();
         self.last_metrics = Map::new();
-        if tokens.is_empty() || max_new == 0 || tokens.len() + max_new > self.context {
+        let limit = self.slot_context();
+        if tokens.is_empty() || max_new == 0 || tokens.len() + max_new > limit {
             return Err("Straydog prompt plus output exceeds the allocated context".into());
         }
         // (an image position's id is past the vocabulary: engines that read images take its rows)
@@ -2099,12 +2541,14 @@ impl<E: Engines> Session<E> {
             track_tail: fed > reused,
         });
         Ok(SessionTask {
+            slot,
             started,
             max_new,
             sampling: sampling.clone(),
             seed,
             prefill: None,
             decode: DecodeAccum::default(),
+            metrics: None,
             stage: TaskStage::Prefill(PrefillState {
                 tokens: tokens.to_vec(),
                 segments,
@@ -2176,13 +2620,13 @@ impl<E: Engines> Session<E> {
                 }
                 Ok(false) => self.marks.retain(|&kept| kept != mark),
                 Err(error) => {
-                    self.reset();
+                    self.reset_active_slot();
                     return Err(error);
                 }
             }
         }
         let Some(index) = best else {
-            self.reset();
+            self.reset_active_slot();
             return Ok((0, "none"));
         };
         let index = refreshed(&mut self.checkpoints, index);
@@ -2196,7 +2640,7 @@ impl<E: Engines> Session<E> {
         };
         let (slot, saved) = (checkpoint.slot, checkpoint.tokens.clone());
         if let Err(error) = self.engines.checkpoint(slot, false) {
-            self.reset();
+            self.reset_active_slot();
             return Err(error);
         }
         // (the marks were above where the sequence now is, or of another sequence)
@@ -3204,6 +3648,7 @@ mod tests {
             draft_max: 0,
             drafter: None,
             mmproj: None, lora: Vec::new(),
+            parallel: ParallelMode::Single,
         };
         let by_total = ((gib(125) as f64 * HOST_SHARE) as u64) - (gib(1) + HOST_OTHER);
         // Dedicated 125 GiB host with ~122 GiB available: unchanged from HOST_SHARE.
@@ -3391,5 +3836,139 @@ mod tests {
         accum.add_draft_stats(Some((2, vec![1, 1], 4.0)));
         accum.add_draft_stats(Some((3, vec![0, 2, 1], 6.5)));
         assert_eq!(accum.draft_stats, Some((5, vec![1, 3, 1], 10.5)));
+    }
+
+    #[test]
+    fn parallel_mode_parses_single_auto_and_fixed() {
+        assert_eq!(ParallelMode::parse("1").unwrap(), ParallelMode::Single);
+        assert_eq!(ParallelMode::parse("auto").unwrap(), ParallelMode::Auto);
+        assert_eq!(ParallelMode::parse("AUTO").unwrap(), ParallelMode::Auto);
+        assert_eq!(ParallelMode::parse("2").unwrap(), ParallelMode::Fixed(2));
+        assert_eq!(ParallelMode::parse("4").unwrap(), ParallelMode::Fixed(4));
+        assert!(ParallelMode::parse("0").is_err());
+        assert!(ParallelMode::parse("99").is_err());
+        assert!(ParallelMode::parse("bad").is_err());
+    }
+
+    #[test]
+    fn multi_slot_timeslice_interleaves_two_tasks_and_isolates_slot_reset() {
+        struct MultiSlotToy {
+            slots: Vec<Toy>,
+            active: usize,
+            switches: usize,
+            fail_slot: Option<usize>,
+        }
+        impl MultiSlotToy {
+            fn new(n: usize) -> Self {
+                Self {
+                    slots: (0..n).map(|_| Toy { vocabulary: 8, rows: 4, keeps_marks: true, ..Toy::default() }).collect(),
+                    active: 0,
+                    switches: 0,
+                    fail_slot: None,
+                }
+            }
+        }
+        impl Engines for MultiSlotToy {
+            fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+                if self.fail_slot == Some(self.active) {
+                    return Err("simulated slot fault".into());
+                }
+                self.slots[self.active].forward(tokens)
+            }
+            fn reset(&mut self) {
+                for s in &mut self.slots {
+                    s.reset();
+                }
+            }
+            fn counts(&self) -> (u64, u64, u64) { (0, 0, 0) }
+            fn contents(&self) -> Contents { (Vec::new(), Vec::new()) }
+            fn warm(&mut self, _: &[(usize, usize)], _: &[(usize, usize)]) -> Result<(usize, usize, usize), String> { Ok((0, 0, 0)) }
+            fn poll(&mut self) -> Result<usize, String> { Ok(0) }
+            fn devices_per_expert(&self) -> usize { 1 }
+            fn gpus(&self) -> Vec<&Backend> { Vec::new() }
+            fn settle(&mut self) -> Result<(), String> { Ok(()) }
+            fn verify_rows(&self) -> usize { self.slots[self.active].verify_rows() }
+            fn verify(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> { self.slots[self.active].verify(tokens) }
+            fn rewind(&mut self, keep: usize) -> Result<(), String> { self.slots[self.active].rewind(keep) }
+            fn total_slots(&self) -> usize { self.slots.len() }
+            fn slot_layout(&self) -> SlotLayout {
+                if self.slots.len() > 1 { SlotLayout::PerSlotLent } else { SlotLayout::Single }
+            }
+            fn select_slot(&mut self, slot: usize) -> Result<(), String> {
+                self.active = slot;
+                Ok(())
+            }
+            fn reset_slot(&mut self, slot: usize) {
+                self.slots[slot].reset();
+            }
+            fn note_slot_switch(&mut self) {
+                self.switches += 1;
+            }
+        }
+
+        // Compare two concurrent interleaved tasks against standalone baselines.
+        let prompt_a = [1u32, 2, 3, 4, 1, 2];
+        let prompt_b = [5u32, 6, 7, 1, 5, 6];
+        let run_solo = |prompt: &[u32]| {
+            let mut eng = MultiSlotToy::new(1);
+            let mut hist = prompt.to_vec();
+            let logits = eng.forward(prompt).unwrap();
+            let mut out = Vec::new();
+            let _ = decode(&mut eng, &mut hist, logits, 8, &[], 24, &Sampling::GREEDY, 42, &|| false, &mut |t| out.push(t), None).unwrap();
+            assert_eq!(eng.switches, 0, "N=1 must perform zero slot switches");
+            (out, hist)
+        };
+        let (expected_a, expected_hist_a) = run_solo(&prompt_a);
+        let (expected_b, expected_hist_b) = run_solo(&prompt_b);
+
+        let mut eng = MultiSlotToy::new(2);
+        let (mut hist_a, mut hist_b) = (prompt_a.to_vec(), prompt_b.to_vec());
+        eng.select_slot(0).unwrap();
+        let logits_a = eng.forward(&prompt_a).unwrap();
+        let mut state_a = DecodeState::new(&eng, &hist_a, &logits_a, 8, &[], 24, &Sampling::GREEDY, 42, None).unwrap();
+
+        eng.select_slot(1).unwrap();
+        eng.note_slot_switch();
+        let logits_b = eng.forward(&prompt_b).unwrap();
+        let mut state_b = DecodeState::new(&eng, &hist_b, &logits_b, 8, &[], 24, &Sampling::GREEDY, 42, None).unwrap();
+
+        let (mut out_a, mut out_b) = (Vec::new(), Vec::new());
+        let (mut done_a, mut done_b) = (false, false);
+        while !done_a || !done_b {
+            if !done_a {
+                eng.select_slot(0).unwrap();
+                eng.note_slot_switch();
+                for _ in 0..2 {
+                    if !state_a.step_round(&mut eng, &mut hist_a, &|| false, &mut |t| out_a.push(t), None).unwrap() {
+                        done_a = true;
+                        break;
+                    }
+                }
+            }
+            if !done_b {
+                eng.select_slot(1).unwrap();
+                eng.note_slot_switch();
+                for _ in 0..2 {
+                    if !state_b.step_round(&mut eng, &mut hist_b, &|| false, &mut |t| out_b.push(t), None).unwrap() {
+                        done_b = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(out_a, expected_a);
+        assert_eq!(out_b, expected_b);
+        assert_eq!(hist_a, expected_hist_a);
+        assert_eq!(hist_b, expected_hist_b);
+        assert!(eng.switches > 0);
+
+        // Fault + reset_slot on slot 1 must keep slot 0's held sequence intact.
+        let held_a_before = eng.slots[0].held.clone();
+        eng.fail_slot = Some(1);
+        eng.select_slot(1).unwrap();
+        assert!(eng.forward(&[3, 4]).is_err());
+        eng.reset_slot(1);
+        assert_eq!(eng.slots[0].held, held_a_before, "slot 0 must remain untouched when slot 1 fails");
+        assert!(eng.slots[1].held.is_empty(), "failing slot 1 must be reset");
     }
 }

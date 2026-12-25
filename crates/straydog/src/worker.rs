@@ -127,6 +127,9 @@ pub struct WorkerArgs {
     /// The routed experts' host tier of a bundle read on demand [default: planned from host memory].
     #[arg(long)]
     pub host_expert_bytes: Option<u64>,
+    /// Concurrent request execution mode: `1`, `auto`, or explicit `N` (2..=16).
+    #[arg(long, default_value = "1")]
+    pub parallel: String,
 }
 
 struct BulkTransfer {
@@ -2129,14 +2132,16 @@ fn vision_on_device() -> bool {
     std::env::var("STRAYDOG_VISION_GPU").map_or(true, |value| value != "0")
 }
 
-/// Shared lock-free cancellation, active-job counter, and pressure telemetry shared between
-/// the stdin reader, the heartbeat thread, and the dedicated model thread.
+/// Shared lock-free cancellation, active-job counter, and pressure/admission telemetry shared
+/// between the stdin reader, the heartbeat thread, and the dedicated model thread.
 #[derive(Default)]
 pub(crate) struct JobTracker {
     cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     active: AtomicUsize,
     /// 0 = "none", 1 = "ram", 2 = "vram_experts".
     pressure: AtomicU8,
+    /// Currently admitted concurrent slots (0 means unset / default 1).
+    effective_parallel: AtomicUsize,
 }
 
 impl JobTracker {
@@ -2197,12 +2202,30 @@ impl JobTracker {
         self.pressure.store(u8::from(pressured), Ordering::SeqCst);
     }
 
+    pub(crate) fn set_pressure_str(&self, pressure: &str) {
+        let code = match pressure {
+            "ram" => 1,
+            "vram_experts" => 2,
+            _ => 0,
+        };
+        self.pressure.store(code, Ordering::SeqCst);
+    }
+
     pub(crate) fn pressure_str(&self) -> &'static str {
         match self.pressure.load(Ordering::SeqCst) {
             1 => "ram",
             2 => "vram_experts",
             _ => "none",
         }
+    }
+
+    pub(crate) fn set_effective_parallel(&self, n: usize) {
+        self.effective_parallel.store(n.max(1), Ordering::SeqCst);
+    }
+
+    pub(crate) fn effective_parallel(&self) -> Option<usize> {
+        let n = self.effective_parallel.load(Ordering::SeqCst);
+        (n > 0).then_some(n)
     }
 }
 
@@ -2307,11 +2330,15 @@ fn serve_sink_reader<W: WorkerSink, R: BufRead>(
                     let seq = straydog_engine::progress::seq();
                     if seq != last_seq || (seq > 0 && straydog_engine::progress::idle_ms() < WORKER_PROGRESS_FRESH_MS) {
                         last_seq = seq;
-                        output.send(&json!({
+                        let mut hb = json!({
                             "event": "heartbeat",
                             "active": active,
                             "pressure": tracker.pressure_str(),
-                        }));
+                        });
+                        if let Some(eff) = tracker.effective_parallel() {
+                            hb["effective_parallel"] = eff.into();
+                        }
+                        output.send(&hb);
                     }
                 }
             })

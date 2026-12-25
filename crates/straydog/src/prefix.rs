@@ -414,6 +414,7 @@ mod tests {
             prefix_cache: true,
             keep_conversation: false,
             stop_on_stdin: false,
+            parallel: straydog_engine::arch::served::ParallelMode::Single,
         };
         let ready_at = |arch: &str, ctx: u64, layout: &str| json!({
             "architecture": arch,
@@ -476,6 +477,7 @@ mod tests {
             prefix_cache: true,
             keep_conversation: false,
             stop_on_stdin: false,
+            parallel: straydog_engine::arch::served::ParallelMode::Single,
         };
         let ready = json!({
             "architecture": "deepseek41",

@@ -325,6 +325,7 @@ pub fn worker_args(settings: &Settings) -> Vec<OsString> {
     if let Some(gib) = settings.expert_ram {
         push("host-expert-bytes", ((gib * (1u64 << 30) as f64) as u64).to_string());
     }
+    push("parallel", settings.parallel.as_arg());
     // (draft_max = 0 given: the worker leaves DSpark out as well)
     if settings.no_drafts {
         args.push("--no-drafts".into());
@@ -2110,6 +2111,10 @@ impl Driver {
             .ready_frame()
             .and_then(|r| r["parallel"].as_u64())
             .map_or(1, |n| (n as usize).max(1));
+        let mut effective_parallel = self
+            .ready_frame()
+            .and_then(|r| r["effective_parallel"].as_u64())
+            .map_or(max_parallel, |n| (n as usize).clamp(1, max_parallel));
 
         let mut changed = warming;
         let mut warm_dirty_since: Option<Instant> = if warming { Some(Instant::now()) } else { None };
@@ -2145,7 +2150,7 @@ impl Driver {
             // Never dispatch a `chat` ahead of an in-flight startup `prefix` state transfer (P0-1)
             // so the first request always hits the restored prefix checkpoint; pending jobs remain
             // in `pending_jobs` and stay immediately cancellable while `prefix` streams.
-            while active_jobs.len() < max_parallel && prefix_sending.is_none() && !pending_jobs.is_empty() {
+            while active_jobs.len() < effective_parallel && prefix_sending.is_none() && !pending_jobs.is_empty() {
                 if let Some(pending) = restoring.take() {
                     match tokio::time::timeout(PREFIX_WAIT, pending).await {
                         Ok(Ok(Some(restored))) => {
@@ -2350,6 +2355,12 @@ impl Driver {
                             if kind == "heartbeat" {
                                 last_progress = Instant::now();
                                 last_warned = None;
+                                if let Some(eff) = header.get("effective_parallel").and_then(Value::as_u64) {
+                                    effective_parallel = (eff as usize).clamp(1, max_parallel);
+                                    if let Phase::Ready(ready) = &mut *self.shared.phase.lock().unwrap() {
+                                        ready["effective_parallel"] = (effective_parallel as u64).into();
+                                    }
+                                }
                                 if let Some(pressure) = header.get("pressure").and_then(Value::as_str) {
                                     if let Phase::Ready(ready) = &mut *self.shared.phase.lock().unwrap() {
                                         ready["pressure"] = pressure.into();
@@ -2394,6 +2405,12 @@ impl Driver {
                             if let Some(gpu) = header.get("gpu").filter(|gpu| gpu.is_object()) {
                                 if let Phase::Ready(ready) = &mut *self.shared.phase.lock().unwrap() {
                                     ready["gpu"] = gpu.clone();
+                                }
+                            }
+                            if let Some(eff) = header.get("effective_parallel").and_then(Value::as_u64) {
+                                effective_parallel = (eff as usize).clamp(1, max_parallel);
+                                if let Phase::Ready(ready) = &mut *self.shared.phase.lock().unwrap() {
+                                    ready["effective_parallel"] = (effective_parallel as u64).into();
                                 }
                             }
                             if let Some(pressure) = header.get("pressure").and_then(Value::as_str) {

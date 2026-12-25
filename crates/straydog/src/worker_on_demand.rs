@@ -10,7 +10,10 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use straydog_engine::arch::served::{Engines, Session, Settings, VisionInput, Warmed};
+use straydog_engine::arch::served::{
+    Engines, ParallelMode, Session, SessionTask, Settings, SlotLayout, StepBudget, StepOutcome,
+    VisionInput, Warmed, DEFAULT_DECODE_QUANTUM, PART_LINK_VOID_SUFFIX,
+};
 use straydog_engine::arch::deepseek41;
 use straydog_engine::bundle;
 use straydog_engine::chat::{self, ChatTemplate};
@@ -270,10 +273,76 @@ struct PreparedRun {
     sampling: Sampling,
     seed: u64,
     initial_constraint: Option<Constraint>,
-    /// Snapshot of `Session::held()` at prepare time so `WaitingKept` can detect if another
-    /// request mutated `held()` while parked and re-align `ids`/`spans` cleanly before execution.
+    /// Snapshot of `Session::held_slot(slot)` at prepare time so `WaitingKept` can detect if
+    /// another request mutated `held` while parked and re-align `ids`/`spans` cleanly before execution.
     held_len: usize,
     held_digest: String,
+    /// True when a `FixedSplit` layout received a prompt+output exceeding `slot_context` but within
+    /// full `context` (must wait until all active slots finish, then run in combined single mode).
+    needs_combined: bool,
+}
+
+/// Request queued on the model thread waiting for an S1 slot (when `effective_parallel` shrunk
+/// or while waiting for `FixedSplit` combined single-request mode).
+struct QueuedRun {
+    id: String,
+    body: pyjson::Value,
+    prepared: PreparedRun,
+    cancel: Arc<AtomicBool>,
+    started: Instant,
+    kept_seconds: Option<f64>,
+}
+
+/// Active concurrent S1 session driven across `StepBudget::Tokens(quantum)` timeslices.
+struct ActiveTask<'t> {
+    id: String,
+    slot: usize,
+    combined_single: bool,
+    body: pyjson::Value,
+    cancel: Arc<AtomicBool>,
+    started: Instant,
+    encode_seconds: f64,
+    image_seconds: f64,
+    kept_seconds: Option<f64>,
+    prompt_len: usize,
+    image_count: usize,
+    images_spans: Vec<(usize, Arc<Vec<f32>>)>,
+    sampling: Sampling,
+    seed: u64,
+    thinking: bool,
+    think_close: Option<u32>,
+    any_close: Option<u32>,
+    control_tokens: Option<(&'static str, Vec<(Option<u32>, &'static str, &'static str)>)>,
+    stream: Option<straydog_engine::text::Detokenizer<'t>>,
+    generated: usize,
+    first_text: Option<f64>,
+    decode_error: Option<Failure>,
+    guarded: GuardedState,
+    places: ReplyPlaces,
+    answered: usize,
+    found_loop: Option<(usize, usize)>,
+    closed_again: bool,
+    void_retried: bool,
+    session_task: SessionTask,
+    first_metrics: Option<serde_json::Map<String, Value>>,
+    total_decode_seconds: f64,
+    total_decode_forward: u64,
+    total_decode_passes: u64,
+    total_draft: u64,
+    total_accepted: u64,
+    total_engine_draft: u64,
+    total_engine_accepted: u64,
+    total_marks: u64,
+    total_mark_seconds: f64,
+}
+
+/// Decode timeslice quantum in emitted tokens when multiple S1 sessions run concurrently
+/// (`STRAYDOG_DECODE_QUANTUM`, default 48 tokens ≈ 0.7-1.0 s on DS41).
+fn decode_quantum() -> usize {
+    std::env::var("STRAYDOG_DECODE_QUANTUM")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(DEFAULT_DECODE_QUANTUM, |n| n.clamp(1, 1024))
 }
 
 /// Request parked in `WaitingState` while the runtime reads and streams a kept conversation file,
@@ -467,6 +536,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
         drafter: args.drafter.clone(),
         mmproj: args.mmproj.clone(),
         lora: args.lora.iter().cloned().zip(args.lora_strength.iter().copied()).collect(),
+        parallel: ParallelMode::parse(&args.parallel)?,
     };
     let (jobs, queue) = mpsc::channel::<Job>();
     let (loaded, ready) = mpsc::channel::<Result<(Value, Arc<Text>), String>>();
@@ -512,6 +582,12 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
             let mut rooming = false;
             let mut waiting_kept: Vec<WaitingKept> = Vec::new();
             let mut deferred_jobs: VecDeque<Job> = VecDeque::new();
+            let mut active_tasks: Vec<ActiveTask> = Vec::new();
+            let mut queued_runs: VecDeque<QueuedRun> = VecDeque::new();
+            let mut rr_cursor: usize = 0;
+            let quantum = decode_quantum();
+            let multi_slot = served.model.total_slots() > 1;
+            model_tracker.set_effective_parallel(served.model.total_slots());
             let mut last_tend_memory = Instant::now();
             let mut last_warm_step = Instant::now();
             let mut last_make_room = Instant::now();
@@ -528,7 +604,9 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                     if let Err(error) = served.model.tend_memory() {
                         eprintln!("Straydog could not give host memory back: {error}");
                     }
-                    model_tracker.set_ram_pressure(served.model.is_ram_pressured());
+                    let adm = served.model.enforce_admission(0);
+                    model_tracker.set_pressure_str(adm.pressure);
+                    model_tracker.set_effective_parallel(adm.effective_parallel);
                 }
                 if let Some(since) = warming {
                     if last_warm_step.elapsed() >= WARM_MAX_DEFER {
@@ -662,7 +740,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                         let cur_held = served.model.held();
                         let cur_digest = straydog_engine::prefix::tokens_digest(cur_held);
                         if cur_held.len() != prepared.held_len || cur_digest != prepared.held_digest {
-                            match served.prepare_run(&text, &w.body, w.started) {
+                            match served.prepare_run(&text, &w.body, w.started, None) {
                                 Ok(fresh) => prepared = fresh,
                                 Err(failure) => {
                                     model_tracker.finish(&w.id);
@@ -671,28 +749,216 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                                 }
                             }
                         }
+                        if multi_slot {
+                            queued_runs.push_back(QueuedRun {
+                                id: w.id,
+                                body: w.body,
+                                prepared,
+                                cancel: w.cancel,
+                                started: w.started,
+                                kept_seconds,
+                            });
+                        } else {
+                            let running = Instant::now();
+                            execute_and_finish(
+                                &mut served,
+                                &text,
+                                &model_output,
+                                &model_tracker,
+                                &w.id,
+                                &w.body,
+                                prepared,
+                                &w.cancel,
+                                w.started,
+                                kept_seconds,
+                            );
+                            if warming.is_some() {
+                                paused += running.elapsed();
+                            }
+                            if let Err(error) = served.model.tend_memory() {
+                                eprintln!("Straydog could not give host memory back: {error}");
+                            }
+                            model_tracker.set_ram_pressure(served.model.is_ram_pressured());
+                            last_tend_memory = Instant::now();
+                            rooming = true;
+                        }
+                    }
+                }
+                // Multi-slot SessionPool: admit queued runs into free/kept S1 slots up to
+                // `effective_parallel` (honoring `FixedSplit` exclusive combined-single mode).
+                if multi_slot && !queued_runs.is_empty() {
+                    let adm = served.model.enforce_admission(0);
+                    model_tracker.set_pressure_str(adm.pressure);
+                    model_tracker.set_effective_parallel(adm.effective_parallel);
+                    while let Some(front) = queued_runs.front() {
+                        if front.cancel.load(Ordering::SeqCst) {
+                            let q = queued_runs.pop_front().unwrap();
+                            let done = cancelled_done(&q.id, q.prepared.ids.len(), q.prepared.encode_seconds);
+                            model_tracker.finish(&q.id);
+                            model_output.send(&done);
+                            continue;
+                        }
+                        if front.prepared.needs_combined {
+                            if !active_tasks.is_empty() {
+                                break;
+                            }
+                            let q = queued_runs.pop_front().unwrap();
+                            match start_active_task(&mut served, &text, q, true) {
+                                Ok(task) => active_tasks.push(task),
+                                Err((id, failure)) => {
+                                    model_tracker.finish(&id);
+                                    model_output.send(&failure_event(&id, failure));
+                                }
+                            }
+                            break;
+                        }
+                        if active_tasks.iter().any(|t| t.combined_single) {
+                            break;
+                        }
+                        if active_tasks.len() >= adm.effective_parallel {
+                            break;
+                        }
+                        let q = queued_runs.pop_front().unwrap();
+                        match start_active_task(&mut served, &text, q, false) {
+                            Ok(task) => active_tasks.push(task),
+                            Err((id, failure)) => {
+                                model_tracker.finish(&id);
+                                model_output.send(&failure_event(&id, failure));
+                            }
+                        }
+                    }
+                }
+                // Multi-slot SessionPool: drain any immediately available incoming commands
+                // (so a newly-arriving 2nd request joins within 1 Quantum without blocking), then
+                // execute one decode timeslice quantum on the next active task in round-robin order.
+                if multi_slot && !active_tasks.is_empty() {
+                    while let Ok(pending) = queue.try_recv() {
+                        deferred_jobs.push_back(pending);
+                    }
+                    if let Some(job) = deferred_jobs.pop_front() {
+                        // Fall through to handle the incoming job immediately (fast admission/control).
+                        match job {
+                            Job::Run { id, body, cancel, started } => {
+                                if cancel.load(Ordering::SeqCst) {
+                                    let done = cancelled_done(&id, 0, started.elapsed().as_secs_f64());
+                                    model_tracker.finish(&id);
+                                    model_output.send(&done);
+                                } else {
+                                    match served.prepare_run(&text, &body, started, None) {
+                                        Ok(prepared) => {
+                                            if let Some((slot, wanted)) = check_kept_needed(&served.model, &prepared.ids) {
+                                                let now = Instant::now();
+                                                model_output.send(&json!({"id": id, "event": "conversation_wanted", "tokens": wanted, "slot": slot}));
+                                                waiting_kept.push(WaitingKept {
+                                                    id,
+                                                    body,
+                                                    prepared,
+                                                    cancel,
+                                                    started,
+                                                    slot,
+                                                    requested_at: now,
+                                                    first_chunk_seen: false,
+                                                    last_chunk_at: now,
+                                                });
+                                            } else {
+                                                queued_runs.push_back(QueuedRun {
+                                                    id,
+                                                    body,
+                                                    prepared,
+                                                    cancel,
+                                                    started,
+                                                    kept_seconds: None,
+                                                });
+                                            }
+                                        }
+                                        Err(failure) => {
+                                            model_tracker.finish(&id);
+                                            model_output.send(&failure_event(&id, failure));
+                                        }
+                                    }
+                                }
+                            }
+                            other => deferred_jobs.push_front(other),
+                        }
+                    }
+                    // If a non-Run control job is at front of deferred_jobs, handle it at this safe boundary
+                    // (avoiding stalling WarmState/PrefixState/ConversationState behind long concurrent runs).
+                    if deferred_jobs.front().is_some_and(|j| !matches!(j, Job::Run { .. })) {
+                        // Let the normal match below process it right now.
+                    } else {
                         let running = Instant::now();
-                        execute_and_finish(
+                        let _running_guard = straydog_engine::banks::RequestRunning::begin();
+                        rr_cursor %= active_tasks.len();
+                        let idx = rr_cursor;
+                        let outcome = step_active_task(
                             &mut served,
                             &text,
                             &model_output,
-                            &model_tracker,
-                            &w.id,
-                            &w.body,
-                            prepared,
-                            &w.cancel,
-                            w.started,
-                            kept_seconds,
+                            &mut active_tasks[idx],
+                            StepBudget::Tokens(quantum),
                         );
                         if warming.is_some() {
                             paused += running.elapsed();
                         }
-                        if let Err(error) = served.model.tend_memory() {
-                            eprintln!("Straydog could not give host memory back: {error}");
+                        match outcome {
+                            Ok(true) => {
+                                rr_cursor = (idx + 1) % active_tasks.len();
+                            }
+                            Ok(false) => {
+                                let finished = active_tasks.remove(idx);
+                                let keep = !finished.cancel.load(Ordering::SeqCst);
+                                let was_combined = finished.combined_single;
+                                let slot = finished.slot;
+                                let id = finished.id.clone();
+                                let mut done = build_active_done(&served, finished);
+                                if was_combined {
+                                    let _ = served.model.exit_combined_single();
+                                } else {
+                                    let _ = served.model.finish_slot(slot, keep);
+                                }
+                                let adm = served.model.enforce_admission(0);
+                                model_tracker.set_pressure_str(adm.pressure);
+                                model_tracker.set_effective_parallel(adm.effective_parallel);
+                                done["pressure"] = adm.pressure.into();
+                                done["effective_parallel"] = adm.effective_parallel.into();
+                                model_tracker.finish(&id);
+                                model_output.send(&done);
+                                if !active_tasks.is_empty() {
+                                    rr_cursor = idx % active_tasks.len();
+                                }
+                                rooming = true;
+                            }
+                            Err(failure) => {
+                                let failed = active_tasks.remove(idx);
+                                let was_combined = failed.combined_single;
+                                let slot = failed.slot;
+                                let id = failed.id;
+                                if was_combined {
+                                    let _ = served.model.exit_combined_single();
+                                } else if failure.class != ErrorClass::Rejected {
+                                    let _ = served.model.finish_slot(slot, false);
+                                }
+                                let adm = served.model.enforce_admission(0);
+                                model_tracker.set_pressure_str(adm.pressure);
+                                model_tracker.set_effective_parallel(adm.effective_parallel);
+                                model_tracker.finish(&id);
+                                model_output.send(&failure_event(&id, failure));
+                                if !active_tasks.is_empty() {
+                                    rr_cursor = idx % active_tasks.len();
+                                }
+                                rooming = true;
+                            }
                         }
-                        model_tracker.set_ram_pressure(served.model.is_ram_pressured());
-                        last_tend_memory = Instant::now();
-                        rooming = true;
+                        if active_tasks.is_empty() {
+                            if let Err(error) = served.model.tend_memory() {
+                                eprintln!("Straydog could not give host memory back: {error}");
+                            }
+                            let adm = served.model.enforce_admission(0);
+                            model_tracker.set_pressure_str(adm.pressure);
+                            model_tracker.set_effective_parallel(adm.effective_parallel);
+                            last_tend_memory = Instant::now();
+                        }
+                        continue;
                     }
                 }
                 let job = if let Some(job) = deferred_jobs.pop_front() {
@@ -789,7 +1055,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                             model_output.send(&done);
                             continue;
                         }
-                        let prepared = match served.prepare_run(&text, &body, started) {
+                        let prepared = match served.prepare_run(&text, &body, started, None) {
                             Ok(prepared) => prepared,
                             Err(failure) => {
                                 model_tracker.finish(&id);
@@ -810,6 +1076,17 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                                 requested_at: now,
                                 first_chunk_seen: false,
                                 last_chunk_at: now,
+                            });
+                            continue;
+                        }
+                        if multi_slot {
+                            queued_runs.push_back(QueuedRun {
+                                id,
+                                body,
+                                prepared,
+                                cancel,
+                                started,
+                                kept_seconds: None,
                             });
                             continue;
                         }
@@ -868,7 +1145,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                             let cur_held = served.model.held();
                             let cur_digest = straydog_engine::prefix::tokens_digest(cur_held);
                             if cur_held.len() != prepared.held_len || cur_digest != prepared.held_digest {
-                                match served.prepare_run(&text, &w.body, w.started) {
+                                match served.prepare_run(&text, &w.body, w.started, None) {
                                     Ok(fresh) => prepared = fresh,
                                     Err(failure) => {
                                         model_tracker.finish(&w.id);
@@ -876,6 +1153,17 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                                         continue;
                                     }
                                 }
+                            }
+                            if multi_slot {
+                                queued_runs.push_back(QueuedRun {
+                                    id: w.id,
+                                    body: w.body,
+                                    prepared,
+                                    cancel: w.cancel,
+                                    started: w.started,
+                                    kept_seconds,
+                                });
+                                continue;
                             }
                             let running = Instant::now();
                             execute_and_finish(
@@ -1013,6 +1301,9 @@ fn load<E: Engines>(args: &WorkerArgs, data_dir: &Path, settings: &Settings, rep
     // One short prompt and a token, so no request pays for the first passes' setup.
     model.generate(arch.warm_prompt(), 2, &Sampling::GREEDY, 0, &|| false, &mut |_, _| {}, &mut |_| {})?;
     model.reset();
+    // Warm every additional S1 slot and verify width BEFORE `lend_spare` claims spare VRAM (Design §3.2).
+    model.engines.warm_all_slots(arch.warm_prompt())?;
+    model.reset();
     // (the runtime has what it keeps beside the counted buffers now: the VRAM left over is slots)
     model.lend_spare()?;
     let mut seconds = serde_json::Map::new();
@@ -1022,10 +1313,20 @@ fn load<E: Engines>(args: &WorkerArgs, data_dir: &Path, settings: &Settings, rep
     seconds.insert("warm".into(), warming.elapsed().as_secs_f64().into());
     let card = model.card.clone();
     let prefix_layout = model.engines.prefix_layout(&model.placement);
+    let total_slots = model.total_slots();
+    let slot_layout = model.slot_layout();
+    let slot_context = model.slot_context();
+    let concurrency_mode = if total_slots > 1 { "timeslice" } else { "serial" };
     let frame = json!({
         "event": "ready", "protocol": 1, "engine": "Straydog",
         "model": id.model, "provider": id.provider, "architecture": architecture,
         "quantization": id.quant, "context": model.context, "state_bytes": model.state_bytes,
+        "parallel": total_slots,
+        "effective_parallel": total_slots,
+        "slot_context": slot_context,
+        "slot_layout": slot_layout.as_str(),
+        "concurrency_mode": concurrency_mode,
+        "pressure": "none",
         "speculative_drafts": model.placement["dflash2"]["max_drafts"].as_u64()
             .or_else(|| model.placement["mtp"]["drafts"].as_u64())
             .unwrap_or(0),
@@ -1121,7 +1422,7 @@ impl<E: Engines> Loaded<E> {
         Ok(if thinking { constraint } else { Constraint::closing_once(constraint, Arc::clone(&token_bytes), false) })
     }
 
-    fn prepare_run(&self, text: &Text, body: &pyjson::Value, started: Instant) -> Result<PreparedRun, Failure> {
+    fn prepare_run(&self, text: &Text, body: &pyjson::Value, started: Instant, target_slot: Option<usize>) -> Result<PreparedRun, Failure> {
         use pyjson::Value as Py;
         let messages = body.get("messages").ok_or_else(|| refused("'messages'"))?;
         let (messages, images) = images::take_for(messages, self.arch.media_marker_parts()).map_err(refused)?;
@@ -1181,7 +1482,10 @@ impl<E: Engines> Loaded<E> {
         };
         let reach = |held: &[u32], part: &str| text.reach(held, part);
         let encoded = |part: &str| text.encode(part).map_err(Failure::from);
-        let held = self.model.held();
+        let chosen_slot = target_slot
+            .or_else(|| self.model.peek_slot_for_prompt(&ids))
+            .unwrap_or_else(|| self.model.active_slot());
+        let held = self.model.held_slot(chosen_slot);
         let held_len = held.len();
         let held_digest = straydog_engine::prefix::tokens_digest(held);
         let (kept, starts) = written(held, &parts, reach, encoded)?;
@@ -1201,9 +1505,17 @@ impl<E: Engines> Loaded<E> {
         }
         let encode_seconds = started.elapsed().as_secs_f64();
         let context = self.model.context;
-        let max_new = match body.get("max_tokens") {
+        let slot_context = self.model.slot_context();
+        let is_fixed_split = self.model.slot_layout() == SlotLayout::FixedSplit && slot_context < context;
+        let max_new_raw = match body.get("max_tokens") {
             None => 512,
-            Some(Py::Null) => context as i128 - ids.len() as i128,
+            Some(Py::Null) => {
+                if is_fixed_split && ids.len() < slot_context {
+                    slot_context as i128 - ids.len() as i128
+                } else {
+                    context as i128 - ids.len() as i128
+                }
+            }
             Some(Py::Int(value)) => *value,
             Some(_) => return Err(refused("Straydog max_tokens must be an integer")),
         };
@@ -1231,8 +1543,10 @@ impl<E: Engines> Loaded<E> {
             Some(Py::Int(value)) if *value >= 0 => *value as u64,
             Some(_) => return Err(refused("invalid Straydog seed")),
         };
-        let max_new = crate::worker::fitted_max_new(ids.len(), max_new, context);
-        if ids.is_empty() || max_new < 1 || max_new > context as i128 || ids.len() as i128 + max_new > context as i128 {
+        let needs_combined = is_fixed_split && ids.len() >= slot_context;
+        let effective_limit = if needs_combined { context } else { slot_context };
+        let max_new = crate::worker::fitted_max_new(ids.len(), max_new_raw, effective_limit);
+        if ids.is_empty() || max_new < 1 || max_new > effective_limit as i128 || ids.len() as i128 + max_new > effective_limit as i128 {
             return Err(refused("Straydog prompt plus output exceeds the allocated context"));
         }
         sampling.check().map_err(refused)?;
@@ -1251,6 +1565,7 @@ impl<E: Engines> Loaded<E> {
             initial_constraint,
             held_len,
             held_digest,
+            needs_combined,
         })
     }
 
@@ -1452,6 +1767,462 @@ impl<E: Engines> Loaded<E> {
             "timings": timings,
         }))
     }
+}
+
+/// Acquire an S1 slot and initialize a resumable [`ActiveTask`] for multi-slot timeslice execution.
+fn start_active_task<'t, E: Engines>(
+    served: &mut Loaded<E>,
+    text: &'t Text,
+    q: QueuedRun,
+    combined_single: bool,
+) -> Result<ActiveTask<'t>, (String, Failure)> {
+    let QueuedRun { id, body, prepared, cancel, started, kept_seconds } = q;
+    let slot = if combined_single {
+        if let Err(err) = served.model.enter_combined_single() {
+            return Err((id, engine_failed(err, "enter_combined_single")));
+        }
+        0
+    } else {
+        match served.model.acquire_slot(&prepared.ids) {
+            Ok(Some(slot)) => slot,
+            Ok(None) => return Err((id, refused("no free S1 slot available"))),
+            Err(err) => return Err((id, engine_failed(err, "acquire_slot"))),
+        }
+    };
+    // Re-align `ids`/`spans` if the actually acquired slot has a different held prefix.
+    let prepared = {
+        let cur_held = served.model.held_slot(slot);
+        let cur_digest = straydog_engine::prefix::tokens_digest(cur_held);
+        if cur_held.len() != prepared.held_len || cur_digest != prepared.held_digest {
+            match served.prepare_run(text, &body, started, Some(slot)) {
+                Ok(fresh) => fresh,
+                Err(failure) => {
+                    if combined_single {
+                        let _ = served.model.exit_combined_single();
+                    } else {
+                        let _ = served.model.finish_slot(slot, false);
+                    }
+                    return Err((id, failure));
+                }
+            }
+        } else {
+            prepared
+        }
+    };
+    let PreparedRun {
+        ids,
+        spans,
+        images,
+        encode_seconds,
+        thinking,
+        max_new,
+        sampling,
+        seed,
+        initial_constraint,
+        ..
+    } = prepared;
+    let image_started = Instant::now();
+    let held_prefix = if served.arch.uses_held_prefix_for_images() {
+        let h = served.model.held_slot(slot);
+        h.iter().zip(&ids).take_while(|(a, b)| a == b).count()
+    } else {
+        served.model.checkpointed_prefix(&ids)
+    };
+    let rows = match served.image_rows(&images, &spans, held_prefix) {
+        Ok(rows) => rows,
+        Err(failure) => {
+            if combined_single {
+                let _ = served.model.exit_combined_single();
+            } else {
+                let _ = served.model.finish_slot(slot, false);
+            }
+            return Err((id, failure));
+        }
+    };
+    let image_seconds = image_started.elapsed().as_secs_f64();
+    let images_spans: Vec<(usize, Arc<Vec<f32>>)> = spans
+        .iter()
+        .map(|&(index, start)| (start, rows[index].clone().unwrap_or_default()))
+        .collect();
+    let image_count = spans.len();
+    let token_bytes = text.token_bytes();
+    let close_tag = served.arch.close_tag();
+    let think_close = if thinking { text.added_token(close_tag) } else { None };
+    let any_close = text.added_token(close_tag);
+    let control_tokens = served.arch.control_tokens(text, any_close);
+    let places_kind = served.arch.places_kind(text, think_close, any_close);
+    let close_ends = if thinking && served.arch.ends_on_second_close() { any_close } else { None };
+    let guarded = GuardedState::new(
+        &ids,
+        max_new,
+        loop_guarding(),
+        &token_bytes,
+        places_kind,
+        close_ends,
+        initial_constraint,
+    );
+    let places = ReplyPlaces::new(places_kind);
+    let session_task = match served.model.start_task_on_slot(slot, &ids, max_new, &sampling, seed, &mut |_, _| {}) {
+        Ok(task) => task,
+        Err(err) => {
+            if combined_single {
+                let _ = served.model.exit_combined_single();
+            } else {
+                let _ = served.model.finish_slot(slot, false);
+            }
+            return Err((id, engine_failed(err, "start_task_on_slot")));
+        }
+    };
+    Ok(ActiveTask {
+        id,
+        slot,
+        combined_single,
+        body,
+        cancel,
+        started,
+        encode_seconds,
+        image_seconds,
+        kept_seconds,
+        prompt_len: ids.len(),
+        image_count,
+        images_spans,
+        sampling,
+        seed,
+        thinking,
+        think_close,
+        any_close,
+        control_tokens,
+        stream: Some(text.stream()),
+        generated: 0,
+        first_text: None,
+        decode_error: None,
+        guarded,
+        places,
+        answered: 0,
+        found_loop: None,
+        closed_again: false,
+        void_retried: false,
+        session_task,
+        first_metrics: None,
+        total_decode_seconds: 0.0,
+        total_decode_forward: 0,
+        total_decode_passes: 0,
+        total_draft: 0,
+        total_accepted: 0,
+        total_engine_draft: 0,
+        total_engine_accepted: 0,
+        total_marks: 0,
+        total_mark_seconds: 0.0,
+    })
+}
+
+fn emit_active_token(task: &mut ActiveTask, output: &Output, token: u32) {
+    task.generated += 1;
+    let Some(stream) = task.stream.as_mut() else { return };
+    match stream.push(token) {
+        Ok(delta) => {
+            if let Some((event_name, controls)) = &task.control_tokens {
+                if let Some(&(_, tag, kind)) = controls.iter().find(|&&(tok, _, _)| tok == Some(token)) {
+                    let before = delta.strip_suffix(tag).unwrap_or(&delta);
+                    if !before.is_empty() {
+                        task.first_text.get_or_insert_with(|| task.started.elapsed().as_secs_f64());
+                        output.send(&json!({"id": task.id, "event": "delta", "content": before, "tokens": task.generated}));
+                    }
+                    if kind == "think_close" {
+                        task.think_close = None;
+                    }
+                    output.send(&json!({"id": task.id, "event": event_name, "kind": kind, "tokens": task.generated}));
+                } else if !delta.is_empty() {
+                    task.first_text.get_or_insert_with(|| task.started.elapsed().as_secs_f64());
+                    output.send(&json!({"id": task.id, "event": "delta", "content": delta, "tokens": task.generated}));
+                }
+            } else {
+                let ended = task.think_close == Some(token);
+                let delta = crate::worker::reply_text(delta, token, task.any_close);
+                if !delta.is_empty() {
+                    task.first_text.get_or_insert_with(|| task.started.elapsed().as_secs_f64());
+                    output.send(&json!({"id": task.id, "event": "delta", "content": delta, "tokens": task.generated}));
+                }
+                if ended {
+                    task.think_close = None;
+                    output.send(&json!({"id": task.id, "event": "reasoning_end", "tokens": task.generated}));
+                }
+            }
+        }
+        Err(exc) => {
+            task.decode_error.get_or_insert_with(|| session_lost(exc.to_string()));
+        }
+    }
+}
+
+/// Advance one [`ActiveTask`] by at most `budget`. Returns `Ok(true)` if the task yielded and
+/// should continue on a future quantum, `Ok(false)` when complete (ready for `build_active_done`),
+/// or `Err(Failure)` on error.
+fn step_active_task<E: Engines>(
+    served: &mut Loaded<E>,
+    text: &Text,
+    output: &Output,
+    task: &mut ActiveTask,
+    budget: StepBudget,
+) -> Result<bool, Failure> {
+    if task.cancel.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
+    served.model.engines.set_images(task.images_spans.clone());
+    let looped_flag = AtomicBool::new(task.found_loop.is_some());
+    let closed_flag = AtomicBool::new(task.closed_again);
+    let stop = || {
+        task.cancel.load(Ordering::SeqCst)
+            || looped_flag.load(Ordering::SeqCst)
+            || closed_flag.load(Ordering::SeqCst)
+    };
+    let going_on = task.guarded.going_on;
+    let id_for_progress = task.id.clone();
+    let mut emitted_raw: Vec<u32> = Vec::new();
+    let step_res = {
+        let mut constraint = task.guarded.constraint.as_mut();
+        task.session_task.step(
+            &mut served.model,
+            budget,
+            &stop,
+            &mut |done, total| {
+                if !going_on {
+                    output.send(&json!({"id": id_for_progress, "event": "progress", "done": done, "total": total}));
+                }
+            },
+            &mut |tok| {
+                if looped_flag.load(Ordering::SeqCst) || closed_flag.load(Ordering::SeqCst) {
+                    return;
+                }
+                emitted_raw.push(tok);
+            },
+            constraint.as_deref_mut(),
+        )
+    };
+
+    // Process emitted raw tokens through loop guard & detokenizer stream.
+    let mut to_stream = Vec::new();
+    for token in emitted_raw {
+        if task.found_loop.is_some() || task.closed_again {
+            break;
+        }
+        if task.guarded.close_ends == Some(token) && !task.places.reasoning {
+            if task.answered > 0 && !task.places.in_tool {
+                task.closed_again = true;
+            }
+            continue;
+        }
+        let worded = !task.guarded.token_bytes.bytes_of(token).iter().all(u8::is_ascii_whitespace);
+        if !task.places.reasoning && worded {
+            task.answered += 1;
+        }
+        task.guarded.reply.push(token);
+        let bounds = if task.places.reasoning { loop_guard::REASONING } else { loop_guard::ANSWER };
+        let seen = task.guarded.guard.push(
+            token,
+            bounds,
+            loop_guard::word(task.guarded.token_bytes.bytes_of(token)),
+        );
+        task.places.push(token, &task.guarded.token_bytes);
+        match seen {
+            Seen::Loop { keep, period } if task.guarded.guarding && !task.places.in_tool => {
+                task.found_loop = Some((keep, period));
+            }
+            Seen::Repeating if task.guarded.guarding && !task.places.in_tool => {
+                task.guarded.waiting.push(token);
+            }
+            _ => {
+                for held in task.guarded.waiting.drain(..) {
+                    task.guarded.sent += 1;
+                    to_stream.push(held);
+                }
+                task.guarded.sent += 1;
+                to_stream.push(token);
+            }
+        }
+    }
+    for tok in to_stream {
+        emit_active_token(task, output, tok);
+    }
+
+    if let Some(failure) = task.decode_error.take() {
+        return Err(failure);
+    }
+
+    match step_res {
+        Ok(StepOutcome::Yield { .. }) => {
+            if let Some((keep, period)) = task.found_loop.take() {
+                return handle_active_loop_retry(served, text, output, task, keep, period);
+            }
+            if task.closed_again || task.cancel.load(Ordering::SeqCst) {
+                return finish_active_stream(task, output);
+            }
+            Ok(true)
+        }
+        Ok(StepOutcome::Done) => {
+            let metrics = task.session_task.take_metrics();
+            accumulate_task_metrics(task, metrics);
+            if let Some((keep, period)) = task.found_loop.take() {
+                return handle_active_loop_retry(served, text, output, task, keep, period);
+            }
+            // Flush any tokens held by loop guard when reply ends cleanly.
+            let flush: Vec<u32> = task.guarded.waiting.drain(..).collect();
+            for tok in flush {
+                task.guarded.sent += 1;
+                emit_active_token(task, output, tok);
+            }
+            finish_active_stream(task, output)
+        }
+        Err(message) if message.ends_with(PART_LINK_VOID_SUFFIX) && !task.void_retried && !task.cancel.load(Ordering::SeqCst) => {
+            // PartLink void pass recovery scoped strictly to this slot (Design §5.2).
+            task.void_retried = true;
+            eprintln!(
+                "Straydog: a pass was void on slot {} ({message}); the reply goes on from its {} tokens sent",
+                task.slot, task.guarded.sent
+            );
+            served.model.reset_slot(task.slot);
+            if task.guarded.reply.len() >= task.guarded.max_new {
+                return finish_active_stream(task, output);
+            }
+            let resume_prompt: Vec<u32> = task
+                .guarded
+                .prompt_ids
+                .iter()
+                .chain(&task.guarded.reply)
+                .copied()
+                .collect();
+            let remaining = task.guarded.max_new.saturating_sub(task.guarded.reply.len());
+            let attempt_seed = task.seed.wrapping_add(task.guarded.reply.len() as u64);
+            task.session_task = served
+                .model
+                .start_task_on_slot(task.slot, &resume_prompt, remaining, &task.sampling, attempt_seed, &mut |_, _| {})
+                .map_err(|e| engine_failed(e, "void_pass_retry"))?;
+            Ok(true)
+        }
+        Err(message) => Err(engine_failed(message, concat!(file!(), ":", line!(), " model.step"))),
+    }
+}
+
+fn accumulate_task_metrics(task: &mut ActiveTask, metrics: serde_json::Map<String, Value>) {
+    task.total_decode_seconds += metrics.get("decode_seconds").and_then(Value::as_f64).unwrap_or(0.0);
+    task.total_decode_forward += metrics.get("decode_forward_tokens").and_then(Value::as_u64).unwrap_or(0);
+    task.total_decode_passes += metrics.get("decode_passes").and_then(Value::as_u64).unwrap_or(0);
+    task.total_draft += metrics.get("draft_tokens").and_then(Value::as_u64).unwrap_or(0);
+    task.total_accepted += metrics.get("accepted_drafts").and_then(Value::as_u64).unwrap_or(0);
+    task.total_engine_draft += metrics.get("engine_draft_tokens").and_then(Value::as_u64).unwrap_or(0);
+    task.total_engine_accepted += metrics.get("accepted_engine_drafts").and_then(Value::as_u64).unwrap_or(0);
+    task.total_marks += metrics.get("marks").and_then(Value::as_u64).unwrap_or(0);
+    task.total_mark_seconds += metrics.get("mark_seconds").and_then(Value::as_f64).unwrap_or(0.0);
+    if task.first_metrics.is_none() && !metrics.is_empty() {
+        task.first_metrics = Some(metrics);
+    }
+}
+
+fn handle_active_loop_retry<E: Engines>(
+    served: &mut Loaded<E>,
+    text: &Text,
+    output: &Output,
+    task: &mut ActiveTask,
+    keep: usize,
+    period: usize,
+) -> Result<bool, Failure> {
+    let end_tokens = served.model.end_tokens().to_vec();
+    let arch = served.arch;
+    let body = &task.body;
+    let thinking = task.thinking;
+    let mut build_constraint = || Loaded::<E>::build_constraint_for(arch, text, &end_tokens, body, thinking);
+    let cancelled = || task.cancel.load(Ordering::SeqCst);
+    let resume = task
+        .guarded
+        .transition_decode_to_prefill(keep, period, &cancelled, &mut build_constraint)
+        .map_err(refused)?;
+    if !resume {
+        return finish_active_stream(task, output);
+    }
+    task.places = ReplyPlaces::from_reply(task.guarded.places_kind, &task.guarded.reply, &task.guarded.token_bytes);
+    let worded = |tok: u32| !task.guarded.token_bytes.bytes_of(tok).iter().all(u8::is_ascii_whitespace);
+    task.answered = task
+        .guarded
+        .close_ends
+        .and_then(|close| task.guarded.reply.iter().position(|&t| t == close))
+        .map_or(0, |at| task.guarded.reply[at + 1..].iter().filter(|&&t| worded(t)).count());
+    let remaining = task.guarded.max_new.saturating_sub(task.guarded.reply.len());
+    let attempt_seed = task.seed.wrapping_add((task.guarded.prompt.len() - task.prompt_len) as u64);
+    task.session_task = served
+        .model
+        .start_task_on_slot(task.slot, &task.guarded.prompt, remaining, &task.sampling, attempt_seed, &mut |_, _| {})
+        .map_err(|e| engine_failed(e, "loop_retry"))?;
+    Ok(true)
+}
+
+fn finish_active_stream(task: &mut ActiveTask, output: &Output) -> Result<bool, Failure> {
+    if let Some(stream) = task.stream.take() {
+        let rest = stream.finish().map_err(|exc| session_lost(exc.to_string()))?;
+        if !rest.is_empty() {
+            output.send(&json!({"id": task.id, "event": "delta", "content": rest, "tokens": task.generated}));
+        }
+    }
+    Ok(false)
+}
+
+fn build_active_done<E: Engines>(served: &Loaded<E>, task: ActiveTask) -> Value {
+    let finish_reason = if task.cancel.load(Ordering::SeqCst) {
+        "cancelled"
+    } else if task.generated == task.guarded.max_new {
+        "length"
+    } else {
+        "stop"
+    };
+    let mut timings = task.first_metrics.unwrap_or_default();
+    if task.guarded.loops > 0 {
+        let steps = task.generated.saturating_sub(1);
+        timings.insert("generated_tokens".into(), json!(task.generated));
+        timings.insert("decode_seconds".into(), json!(task.total_decode_seconds));
+        timings.insert("decode_forward_tokens".into(), json!(task.total_decode_forward));
+        timings.insert("decode_passes".into(), json!(task.total_decode_passes));
+        timings.insert("draft_tokens".into(), json!(task.total_draft));
+        timings.insert("accepted_drafts".into(), json!(task.total_accepted));
+        timings.insert("engine_draft_tokens".into(), json!(task.total_engine_draft));
+        timings.insert("accepted_engine_drafts".into(), json!(task.total_engine_accepted));
+        timings.insert("marks".into(), json!(task.total_marks));
+        timings.insert("mark_seconds".into(), json!(task.total_mark_seconds));
+        timings.insert(
+            "decode_tokens_per_second".into(),
+            if steps > 0 && task.total_decode_seconds > 0.0 {
+                json!(steps as f64 / task.total_decode_seconds)
+            } else {
+                Value::Null
+            },
+        );
+        timings.insert("loops".into(), json!(task.guarded.loops));
+        timings.insert("loop_dropped_tokens".into(), json!(task.guarded.loop_dropped));
+    }
+    if task.void_retried {
+        timings.insert("void_pass_retried".into(), json!(true));
+    }
+    timings.insert("encode_seconds".into(), json!(task.encode_seconds));
+    if task.image_count > 0 {
+        timings.insert("images".into(), json!(task.image_count));
+        timings.insert("image_seconds".into(), json!(task.image_seconds));
+    }
+    timings.insert("first_text_seconds".into(), json!(task.first_text));
+    if let Some(seconds) = task.kept_seconds {
+        timings.insert("kept_seconds".into(), json!(seconds));
+    }
+    timings.insert("request_seconds".into(), json!(task.started.elapsed().as_secs_f64()));
+    let cached = timings.get("cached_tokens").and_then(Value::as_u64).unwrap_or(0);
+    json!({
+        "id": task.id, "event": "done", "finish_reason": finish_reason,
+        "usage": {
+            "prompt_tokens": task.prompt_len,
+            "completion_tokens": task.generated,
+            "total_tokens": task.prompt_len + task.generated,
+            "cached_tokens": cached,
+        },
+        "gpu": gpu_info_or_null(served.model.info(), concat!(file!(), ":", line!(), " model.info")),
+        "overview": served.model.overview(false),
+        "timings": timings,
+    })
 }
 
 impl<E: Engines> Loaded<E> {
