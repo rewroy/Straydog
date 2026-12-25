@@ -3,6 +3,7 @@
 //! tokenizer and chat template come from the model's pinned resources (else the GGUF's own
 //! metadata), and the request loop of [`crate::worker`] runs over it.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -252,7 +253,7 @@ enum Job {
     /// to read it, and when its frame came.
     Prefix(Vec<u8>, f64, Instant),
     /// A chunk arrived for an in-flight kept conversation transfer (resets timeout to inter-chunk 30 s).
-    ConversationChunk { for_id: Option<String> },
+    ConversationChunk { for_id: Option<String>, arrived_at: Instant },
     /// Kept conversation transfer completed or failed; resumes any matching [`WaitingKept`] request.
     ConversationReady { for_id: Option<String>, result: Result<(Vec<u8>, f64), String> },
 }
@@ -269,6 +270,10 @@ struct PreparedRun {
     sampling: Sampling,
     seed: u64,
     initial_constraint: Option<Constraint>,
+    /// Snapshot of `Session::held()` at prepare time so `WaitingKept` can detect if another
+    /// request mutated `held()` while parked and re-align `ids`/`spans` cleanly before execution.
+    held_len: usize,
+    held_digest: String,
 }
 
 /// Request parked in `WaitingState` while the runtime reads and streams a kept conversation file,
@@ -294,6 +299,8 @@ const WARM_IN_FLIGHT: usize = 64;
 const MEMORY_LOOK: std::time::Duration = std::time::Duration::from_secs(10);
 /// Maximum deferral for background warm-up steps under sustained load (Design §6.3).
 const WARM_MAX_DEFER: std::time::Duration = std::time::Duration::from_secs(30);
+/// Maximum deferral before running a bounded `make_room` burst under sustained load (Design §6.3).
+const MAKE_ROOM_MAX_DEFER: std::time::Duration = std::time::Duration::from_secs(30);
 /// Maximum wall time spent per `make_room` boundary burst under sustained load (Design §6.3).
 const MAKE_ROOM_BUDGET: std::time::Duration = std::time::Duration::from_millis(20);
 
@@ -343,8 +350,8 @@ impl WorkerSink for OnDemandSink {
         }
         Ok(())
     }
-    fn conversation_chunk(&self, for_id: Option<String>) {
-        let _ = self.0.send(Job::ConversationChunk { for_id });
+    fn conversation_chunk(&self, for_id: Option<String>, arrived_at: Instant) {
+        let _ = self.0.send(Job::ConversationChunk { for_id, arrived_at });
     }
     fn conversation_ready(&self, for_id: Option<String>, result: Result<(Vec<u8>, f64), String>) {
         let _ = self.0.send(Job::ConversationReady { for_id, result });
@@ -395,7 +402,7 @@ fn execute_and_finish<E: Engines>(
 ) -> bool {
     let _running = straydog_engine::banks::RequestRunning::begin();
     let outcome = served.execute_run(text, output, id, body, prepared, cancel, started, kept_seconds);
-    let terminal = match outcome {
+    let mut terminal = match outcome {
         Ok(done) => done,
         Err(failure) => {
             if failure.class != ErrorClass::Rejected {
@@ -405,6 +412,9 @@ fn execute_and_finish<E: Engines>(
         }
     };
     let ok = terminal["event"] == "done";
+    if ok {
+        terminal["pressure"] = tracker.pressure_str().into();
+    }
     tracker.finish(id);
     output.send(&terminal);
     ok
@@ -465,6 +475,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
     let model_tracker = Arc::clone(&tracker);
     let result = std::thread::scope(|scope| {
         scope.spawn(move || {
+            let _panic_guard = crate::worker::ModelThreadGuard::new(Arc::clone(&model_tracker), model_output.clone());
             // (the kernel's reclaiming from here to the warm-up's end; the memory as the start found it is the worker's first line)
             let memory_at_start = straydog_engine::host::reclaim_counts();
             let initialized = load(args, data_dir, &settings, report, place).and_then(|(served, frame, text)| {
@@ -500,8 +511,10 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
             let mut listed: Option<Instant> = None;
             let mut rooming = false;
             let mut waiting_kept: Vec<WaitingKept> = Vec::new();
+            let mut deferred_jobs: VecDeque<Job> = VecDeque::new();
             let mut last_tend_memory = Instant::now();
             let mut last_warm_step = Instant::now();
+            let mut last_make_room = Instant::now();
             // (where a warm-up's time went: the readers' totals at its start and at its last line, and the time it stood paused for requests
             // and for making room, which it does not run beside)
             let mut reads_at = straydog_engine::experts::reader_totals();
@@ -515,6 +528,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                     if let Err(error) = served.model.tend_memory() {
                         eprintln!("Straydog could not give host memory back: {error}");
                     }
+                    model_tracker.set_ram_pressure(served.model.is_ram_pressured());
                 }
                 if let Some(since) = warming {
                     if last_warm_step.elapsed() >= WARM_MAX_DEFER {
@@ -553,8 +567,9 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                         }
                     }
                 }
-                if rooming && model_tracker.active_count() > 0 {
-                    // Bounded 20 ms make_room burst at boundary so sustained load never starves expert room.
+                if rooming && model_tracker.active_count() > 0 && last_make_room.elapsed() >= MAKE_ROOM_MAX_DEFER {
+                    // Bounded 20 ms make_room burst only under sustained load (>= 30 s since last
+                    // make_room) so single-request N=1 latency is never delayed at normal boundaries.
                     let began = Instant::now();
                     while rooming && began.elapsed() < MAKE_ROOM_BUDGET {
                         match served.model.make_room() {
@@ -565,12 +580,44 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                             }
                         }
                     }
+                    last_make_room = Instant::now();
                     if warming.is_some() {
                         paused += began.elapsed();
                     }
                 }
+                // Drain queued ConversationChunk/ConversationReady frames BEFORE checking WaitingKept
+                // deadlines (P1-9), so chunks that arrived while another request occupied the model
+                // thread are accounted for with their true stdin arrival timestamps.
                 if !waiting_kept.is_empty() {
-                    let mut ready_now = Vec::new();
+                    let mut ready_now: Vec<(WaitingKept, Option<Result<(Vec<u8>, f64), String>>)> = Vec::new();
+                    while let Ok(pending) = queue.try_recv() {
+                        match pending {
+                            Job::ConversationChunk { for_id, arrived_at } => {
+                                let entry = match for_id.as_deref() {
+                                    Some(id) => waiting_kept.iter_mut().find(|w| w.id == id),
+                                    None if waiting_kept.len() == 1 => waiting_kept.first_mut(),
+                                    None => None,
+                                };
+                                if let Some(w) = entry {
+                                    w.first_chunk_seen = true;
+                                    if arrived_at > w.last_chunk_at {
+                                        w.last_chunk_at = arrived_at;
+                                    }
+                                }
+                            }
+                            Job::ConversationReady { for_id, result } => {
+                                let pos = match for_id.as_deref() {
+                                    Some(id) => waiting_kept.iter().position(|w| w.id == id),
+                                    None if waiting_kept.len() == 1 => Some(0),
+                                    None => None,
+                                };
+                                if let Some(idx) = pos {
+                                    ready_now.push((waiting_kept.remove(idx), Some(result)));
+                                }
+                            }
+                            other => deferred_jobs.push_back(other),
+                        }
+                    }
                     let mut idx = 0;
                     while idx < waiting_kept.len() {
                         let w = &waiting_kept[idx];
@@ -586,7 +633,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                                 "Straydog conversation: not loaded (the server sent nothing in {} s)",
                                 KEPT_PATIENCE.as_secs()
                             );
-                            ready_now.push(waiting_kept.remove(idx));
+                            ready_now.push((waiting_kept.remove(idx), None));
                             continue;
                         }
                         if w.first_chunk_seen && w.last_chunk_at.elapsed() > KEPT_INTER_CHUNK_PATIENCE {
@@ -594,12 +641,36 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                                 "Straydog conversation: not loaded (chunk transfer stalled for {} s)",
                                 KEPT_INTER_CHUNK_PATIENCE.as_secs()
                             );
-                            ready_now.push(waiting_kept.remove(idx));
+                            ready_now.push((waiting_kept.remove(idx), None));
                             continue;
                         }
                         idx += 1;
                     }
-                    for w in ready_now {
+                    for (w, kept_result) in ready_now {
+                        if w.cancel.load(Ordering::SeqCst) {
+                            let done = cancelled_done(&w.id, w.prepared.ids.len(), w.prepared.encode_seconds);
+                            model_tracker.finish(&w.id);
+                            model_output.send(&done);
+                            continue;
+                        }
+                        let mut prepared = w.prepared;
+                        let kept_seconds = kept_result.and_then(|res| {
+                            apply_kept_result(&mut served.model, w.slot, &prepared.ids, res, w.requested_at)
+                        });
+                        // If another request mutated `held()` while parked (or kept import updated
+                        // it), re-align `ids`/`spans` against the current held prefix before running.
+                        let cur_held = served.model.held();
+                        let cur_digest = straydog_engine::prefix::tokens_digest(cur_held);
+                        if cur_held.len() != prepared.held_len || cur_digest != prepared.held_digest {
+                            match served.prepare_run(&text, &w.body, w.started) {
+                                Ok(fresh) => prepared = fresh,
+                                Err(failure) => {
+                                    model_tracker.finish(&w.id);
+                                    model_output.send(&failure_event(&w.id, failure));
+                                    continue;
+                                }
+                            }
+                        }
                         let running = Instant::now();
                         execute_and_finish(
                             &mut served,
@@ -608,10 +679,10 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                             &model_tracker,
                             &w.id,
                             &w.body,
-                            w.prepared,
+                            prepared,
                             &w.cancel,
                             w.started,
-                            None,
+                            kept_seconds,
                         );
                         if warming.is_some() {
                             paused += running.elapsed();
@@ -619,10 +690,14 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                         if let Err(error) = served.model.tend_memory() {
                             eprintln!("Straydog could not give host memory back: {error}");
                         }
+                        model_tracker.set_ram_pressure(served.model.is_ram_pressured());
+                        last_tend_memory = Instant::now();
                         rooming = true;
                     }
                 }
-                let job = if warming.is_some() || rooming || vision_cold {
+                let job = if let Some(job) = deferred_jobs.pop_front() {
+                    job
+                } else if warming.is_some() || rooming || vision_cold {
                     match recv_within(&queue, std::time::Duration::from_millis(1)) {
                         Ok(job) => job,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -638,6 +713,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                             } else if rooming {
                                 let rooming_began = Instant::now();
                                 let made = served.model.make_room();
+                                last_make_room = Instant::now();
                                 if warming.is_some() {
                                     paused += rooming_began.elapsed();
                                 }
@@ -699,6 +775,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                             if let Err(error) = served.model.tend_memory() {
                                 eprintln!("Straydog could not give host memory back: {error}");
                             }
+                            model_tracker.set_ram_pressure(served.model.is_ram_pressured());
                             continue;
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -755,9 +832,11 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                         if let Err(error) = served.model.tend_memory() {
                             eprintln!("Straydog could not give host memory back: {error}");
                         }
+                        model_tracker.set_ram_pressure(served.model.is_ram_pressured());
+                        last_tend_memory = Instant::now();
                         rooming = true;
                     }
-                    Job::ConversationChunk { for_id } => {
+                    Job::ConversationChunk { for_id, arrived_at } => {
                         let entry = match for_id.as_deref() {
                             Some(id) => waiting_kept.iter_mut().find(|w| w.id == id),
                             None if waiting_kept.len() == 1 => waiting_kept.first_mut(),
@@ -765,7 +844,9 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                         };
                         if let Some(w) = entry {
                             w.first_chunk_seen = true;
-                            w.last_chunk_at = Instant::now();
+                            if arrived_at > w.last_chunk_at {
+                                w.last_chunk_at = arrived_at;
+                            }
                         }
                     }
                     Job::ConversationReady { for_id, result } => {
@@ -782,7 +863,20 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                                 model_output.send(&done);
                                 continue;
                             }
-                            let kept_seconds = apply_kept_result(&mut served.model, w.slot, &w.prepared.ids, result, w.requested_at);
+                            let mut prepared = w.prepared;
+                            let kept_seconds = apply_kept_result(&mut served.model, w.slot, &prepared.ids, result, w.requested_at);
+                            let cur_held = served.model.held();
+                            let cur_digest = straydog_engine::prefix::tokens_digest(cur_held);
+                            if cur_held.len() != prepared.held_len || cur_digest != prepared.held_digest {
+                                match served.prepare_run(&text, &w.body, w.started) {
+                                    Ok(fresh) => prepared = fresh,
+                                    Err(failure) => {
+                                        model_tracker.finish(&w.id);
+                                        model_output.send(&failure_event(&w.id, failure));
+                                        continue;
+                                    }
+                                }
+                            }
                             let running = Instant::now();
                             execute_and_finish(
                                 &mut served,
@@ -791,7 +885,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                                 &model_tracker,
                                 &w.id,
                                 &w.body,
-                                w.prepared,
+                                prepared,
                                 &w.cancel,
                                 w.started,
                                 kept_seconds,
@@ -802,6 +896,8 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                             if let Err(error) = served.model.tend_memory() {
                                 eprintln!("Straydog could not give host memory back: {error}");
                             }
+                            model_tracker.set_ram_pressure(served.model.is_ram_pressured());
+                            last_tend_memory = Instant::now();
                             rooming = true;
                         }
                     }
@@ -815,7 +911,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                             Ok(Some((mut header, bytes))) => {
                                 header["id"] = id.into();
                                 header["event"] = "conversation_state".into();
-                                model_output.send_with_body(&header, &bytes);
+                                model_output.send_with_body(&header, bytes);
                             }
                             Ok(None) => model_output.send(&json!({
                                 "id": id,
@@ -844,7 +940,7 @@ fn run<E: Engines + 'static>(args: &WorkerArgs, plan: &Plan, output: Output, rep
                             Ok(Some((mut header, bytes))) => {
                                 header["id"] = id.into();
                                 header["event"] = "prefix_state".into();
-                                model_output.send_with_body(&header, &bytes);
+                                model_output.send_with_body(&header, bytes);
                             }
                             Ok(None) => model_output.send(&json!({"id": id, "event": "prefix_state", "bytes": 0})),
                             Err(message) => model_output.send(&json!({"id": id, "event": "error", "message": message, "fatal": false})),
@@ -1086,6 +1182,8 @@ impl<E: Engines> Loaded<E> {
         let reach = |held: &[u32], part: &str| text.reach(held, part);
         let encoded = |part: &str| text.encode(part).map_err(Failure::from);
         let held = self.model.held();
+        let held_len = held.len();
+        let held_digest = straydog_engine::prefix::tokens_digest(held);
         let (kept, starts) = written(held, &parts, reach, encoded)?;
         let agreed = |ids: &[u32]| ids.iter().zip(held).take_while(|(new, old)| new == old).count();
         let (mut ids, mut spans) = if agreed(&kept) > agreed(&ids) {
@@ -1151,6 +1249,8 @@ impl<E: Engines> Loaded<E> {
             sampling,
             seed,
             initial_constraint,
+            held_len,
+            held_digest,
         })
     }
 
@@ -1176,6 +1276,7 @@ impl<E: Engines> Loaded<E> {
             sampling,
             seed,
             initial_constraint,
+            ..
         } = prepared;
         let token_bytes = text.token_bytes();
         let end_tokens = self.model.end_tokens().to_vec();

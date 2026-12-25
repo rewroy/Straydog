@@ -1872,6 +1872,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let layer_range = self.settings.layers.clone();
         let last_layer = layer_range.end;
         for l in layer_range.clone() {
+            if n >= 64 {
+                crate::progress::touch();
+            }
             let skip_pre = l > layer_range.start;
             let next_l = (l + 1 < last_layer).then_some(l + 1);
             self.run_layer(l, n, pos0, idx_groups, skip_pre, next_l, true)?;
@@ -2165,6 +2168,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
         let last_layer = layer_range.end;
         let idx_groups = pos0 + n;
         for l in layer_range.clone() {
+            if n >= 64 {
+                crate::progress::touch();
+            }
             let skip_pre = l > layer_range.start;
             let next_l = (l + 1 < last_layer).then_some(l + 1);
             self.run_layer(l, n, pos0, idx_groups, skip_pre, next_l, false)?;
@@ -3842,7 +3848,15 @@ impl<'a, T: Tensors> Engine<'a, T> {
         if avail >= crate::host::TEND_FLOOR_BYTES {
             return Ok(());
         }
-        let need = crate::host::TEND_TARGET_BYTES.saturating_sub(avail);
+        let streaming_shards = self
+            .shards
+            .iter()
+            .filter(|s| s.experts.is_some() && !s.resident_experts)
+            .count()
+            .max(1) as u64;
+        let need = crate::host::TEND_TARGET_BYTES
+            .saturating_sub(avail)
+            .div_ceil(streaming_shards);
         for shard in &mut self.shards {
             if let Some(store) = shard.experts.as_mut() {
                 if !shard.resident_experts {

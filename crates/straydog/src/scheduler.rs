@@ -13,8 +13,13 @@ use straydog_engine::pyjson;
 /// Maximum number of times the front queued request may be overtaken by a better prefix match.
 pub const MAX_OVERTAKES: u8 = 3;
 
+/// Minimum extra shared prefix bytes required for a partial-message overlap to overtake the front
+/// queued entry (prevents incidental JSON framing like `{"role":"user","content":"` from causing
+/// spurious overtakes between unrelated requests).
+pub const MIN_OVERTAKE_GAIN_BYTES: usize = 4096;
+
 /// Maximum leading bytes retained per message for intra-message prefix overlap scoring.
-const MESSAGE_HEAD_BYTES: usize = 4096;
+const MESSAGE_HEAD_BYTES: usize = 8192;
 
 /// Compact prefix fingerprint extracted from a request body (`tools`, `thinking`, `reasoning_effort`,
 /// and each message in `messages`) without touching the worker tokenizer.
@@ -69,15 +74,17 @@ impl PrefixKey {
         Self { header_hash, messages }
     }
 
-    /// Approximate shared prefix length (in bytes) with `other`.
-    /// Returns 0 if template-level headers differ (changing the rendered system block).
-    pub fn shared_bytes(&self, other: &Self) -> usize {
+    /// Shared prefix score with `other`: `(exact_matching_messages, shared_bytes)`.
+    /// Returns `(0, 0)` if template-level headers differ (changing the rendered system block).
+    pub fn shared_score(&self, other: &Self) -> (usize, usize) {
         if self.header_hash != other.header_hash {
-            return 0;
+            return (0, 0);
         }
+        let mut exact_messages = 0usize;
         let mut matched = 0usize;
         for (a, b) in self.messages.iter().zip(other.messages.iter()) {
             if a.0 == b.0 && a.1 == b.1 {
+                exact_messages += 1;
                 matched = matched.saturating_add(a.1);
             } else {
                 let common = a.2.iter().zip(b.2.iter()).take_while(|(x, y)| x == y).count();
@@ -85,13 +92,19 @@ impl PrefixKey {
                 break;
             }
         }
-        matched
+        (exact_messages, matched)
+    }
+
+    /// Approximate shared prefix length (in bytes) with `other`.
+    /// Returns 0 if template-level headers differ (changing the rendered system block).
+    pub fn shared_bytes(&self, other: &Self) -> usize {
+        self.shared_score(other).1
     }
 }
 
 struct Queued<T> {
     id: String,
-    prefix: PrefixKey,
+    prefix: Option<PrefixKey>,
     overtakes: u8,
     item: T,
 }
@@ -121,7 +134,14 @@ impl<T> PendingQueue<T> {
     }
 
     pub fn push(&mut self, id: String, prefix: PrefixKey, item: T) {
-        self.entries.push_back(Queued { id, prefix, overtakes: 0, item });
+        self.entries.push_back(Queued { id, prefix: Some(prefix), overtakes: 0, item });
+    }
+
+    /// Enqueue without eagerly computing a [`PrefixKey`]; the key is computed lazily only if the
+    /// queue actually experiences contention (`len > 1` with warm prefixes available), keeping
+    /// single-request (`N=1`) dispatch overhead strictly zero.
+    pub fn push_lazy(&mut self, id: String, item: T) {
+        self.entries.push_back(Queued { id, prefix: None, overtakes: 0, item });
     }
 
     /// Immediately cancel and remove a queued item by `id`.
@@ -130,27 +150,49 @@ impl<T> PendingQueue<T> {
         self.entries.remove(pos).map(|entry| entry.item)
     }
 
-    /// Pop the next item to dispatch given the currently warm/recent conversation prefixes.
+    /// Pop the next item to dispatch given the currently warm/recent conversation prefixes,
+    /// computing missing [`PrefixKey`]s lazily via `key_of` only when contention occurs.
     ///
     /// - If the oldest waiting request has already been overtaken `>= MAX_OVERTAKES` times, it is
     ///   selected unconditionally (anti-starvation).
-    /// - Otherwise, the earliest request achieving the strictly highest prefix match score above
-    ///   the front entry is chosen, incrementing `overtakes` on every skipped entry ahead of it.
-    pub fn pop_next(&mut self, warm_prefixes: &[PrefixKey]) -> Option<(String, PrefixKey, T)> {
+    /// - Otherwise, a later entry overtakes the front only if it matches strictly more complete
+    ///   messages OR exceeds the front entry's shared prefix by at least [`MIN_OVERTAKE_GAIN_BYTES`],
+    ///   preventing incidental JSON boilerplate overlap from reordering unrelated requests.
+    pub fn pop_next_with(
+        &mut self,
+        warm_prefixes: &[PrefixKey],
+        mut key_of: impl FnMut(&T) -> PrefixKey,
+    ) -> Option<(String, Option<PrefixKey>, T)> {
         if self.entries.is_empty() {
             return None;
         }
-        let chosen = if self.entries[0].overtakes >= MAX_OVERTAKES || warm_prefixes.is_empty() {
+        let chosen = if self.entries.len() == 1
+            || self.entries[0].overtakes >= MAX_OVERTAKES
+            || warm_prefixes.is_empty()
+        {
             0
         } else {
-            let score = |entry: &Queued<T>| -> usize {
-                warm_prefixes.iter().map(|warm| entry.prefix.shared_bytes(warm)).max().unwrap_or(0)
+            for entry in &mut self.entries {
+                if entry.prefix.is_none() {
+                    entry.prefix = Some(key_of(&entry.item));
+                }
+            }
+            let score = |entry: &Queued<T>| -> (usize, usize) {
+                let key = entry.prefix.as_ref().expect("prefix computed");
+                warm_prefixes
+                    .iter()
+                    .map(|warm| key.shared_score(warm))
+                    .max()
+                    .unwrap_or((0, 0))
             };
+            let front_score = score(&self.entries[0]);
             let mut best_idx = 0usize;
-            let mut best_score = score(&self.entries[0]);
+            let mut best_score = front_score;
             for (idx, entry) in self.entries.iter().enumerate().skip(1) {
                 let s = score(entry);
-                if s > best_score {
+                let qualifies = s.0 > front_score.0
+                    || s.1 >= front_score.1.saturating_add(MIN_OVERTAKE_GAIN_BYTES);
+                if qualifies && s > best_score {
                     best_score = s;
                     best_idx = idx;
                 }
@@ -163,6 +205,13 @@ impl<T> PendingQueue<T> {
         self.entries
             .remove(chosen)
             .map(|entry| (entry.id, entry.prefix, entry.item))
+    }
+
+    /// Pop the next item when every entry was pushed with a precomputed [`PrefixKey`].
+    #[cfg(test)]
+    pub fn pop_next(&mut self, warm_prefixes: &[PrefixKey]) -> Option<(String, PrefixKey, T)> {
+        self.pop_next_with(warm_prefixes, |_| PrefixKey::default())
+            .map(|(id, key, item)| (id, key.unwrap_or_default(), item))
     }
 
     /// Drain all remaining items in FIFO order (e.g. when failing queued jobs on shutdown).
@@ -217,6 +266,39 @@ mod tests {
         q.push("deep".into(), PrefixKey::from_texts(&["sys-shared", "u1", "a1", "u2", "a2"]), "DEEP");
         assert_eq!(q.pop_next(&warm).map(|x| x.2), Some("DEEP"));
         assert_eq!(q.pop_next(&warm).map(|x| x.2), Some("SHORT"));
+    }
+
+    #[test]
+    fn small_json_boilerplate_overlap_does_not_overtake_unrelated_front() {
+        let mut q = PendingQueue::new();
+        let warm = [PrefixKey::from_texts(&[r#"{"role":"user","content":"alpha question"}"#])];
+        // Front shares `{"role":"user","content":"` (26 bytes); second shares 1 extra byte (`a`).
+        q.push("first".into(), PrefixKey::from_texts(&[r#"{"role":"user","content":"beta question"}"#]), "FIRST");
+        q.push("second".into(), PrefixKey::from_texts(&[r#"{"role":"user","content":"another unrelated"}"#]), "SECOND");
+        assert_eq!(q.pop_next(&warm).map(|x| x.2), Some("FIRST"));
+        assert_eq!(q.pop_next(&warm).map(|x| x.2), Some("SECOND"));
+
+        // A large >= 4096-byte shared partial prefix DOES qualify to overtake.
+        let big = "x".repeat(MIN_OVERTAKE_GAIN_BYTES + 128);
+        let warm_big = [PrefixKey::from_texts(&[&format!("{big}-end-warm")])];
+        q.push("unrelated".into(), PrefixKey::from_texts(&["short-other"]), "UNRELATED");
+        q.push("bigmatch".into(), PrefixKey::from_texts(&[&format!("{big}-end-new")]), "BIGMATCH");
+        assert_eq!(q.pop_next(&warm_big).map(|x| x.2), Some("BIGMATCH"));
+        assert_eq!(q.pop_next(&warm_big).map(|x| x.2), Some("UNRELATED"));
+    }
+
+    #[test]
+    fn lazy_queue_avoids_hashing_when_uncontended() {
+        let mut q = PendingQueue::new();
+        q.push_lazy("solo".into(), "SOLO");
+        let warm = [PrefixKey::from_texts(&["sys"])];
+        let mut hashed = 0usize;
+        let out = q.pop_next_with(&warm, |_| {
+            hashed += 1;
+            PrefixKey::from_texts(&["sys"])
+        });
+        assert_eq!(out.map(|x| x.2), Some("SOLO"));
+        assert_eq!(hashed, 0, "uncontended N=1 pop must not hash messages");
     }
 
     #[test]

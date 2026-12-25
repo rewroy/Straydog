@@ -2115,6 +2115,9 @@ impl<'a, T: Tensors> Engine<'a, T> {
 
         // 1. Layers `start_layer..end_layer`.
         for l in start_layer..end_layer {
+            if n >= 64 {
+                crate::progress::touch();
+            }
             let attn_lora = self.shards[0].layers[l].lora_attn_output.is_some();
             let down_lora = self.shards[0].layers[l].lora_ffn_down.is_some();
             // Optional DFlash2 target-layer input tap (`inpL` before layer `l`) in 1 fused kernel launch.

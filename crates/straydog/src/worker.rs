@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -131,7 +131,7 @@ pub struct WorkerArgs {
 
 struct BulkTransfer {
     header: Value,
-    body: Vec<u8>,
+    body: Arc<Vec<u8>>,
     offset: usize,
     seq: u64,
 }
@@ -178,9 +178,11 @@ impl Output {
                             }
                             if let Some(front) = q.bulk.front_mut() {
                                 let seq = front.seq;
-                                let end = (front.offset + crate::frames::CHUNK_BYTES).min(front.body.len());
-                                let chunk = front.body[front.offset..end].to_vec();
+                                let offset = front.offset;
+                                let end = (offset + crate::frames::CHUNK_BYTES).min(front.body.len());
                                 let eof = end >= front.body.len();
+                                let body = Arc::clone(&front.body);
+                                let total_bytes = if seq == 0 { Some(body.len() as u64) } else { None };
                                 let header = front.header.clone();
                                 if eof {
                                     q.bulk.pop_front();
@@ -188,7 +190,7 @@ impl Output {
                                     front.offset = end;
                                     front.seq += 1;
                                 }
-                                break Some(Err((header, seq, eof, chunk)));
+                                break Some(Err((header, seq, eof, body, offset, end, total_bytes)));
                             }
                             if q.closed {
                                 break None;
@@ -201,8 +203,15 @@ impl Output {
                             // A closed pipe means the server is gone; stdin EOF ends the worker.
                             let _ = out.write_all(&line).and_then(|()| out.flush());
                         }
-                        Some(Err((header, seq, eof, chunk))) => {
-                            let _ = crate::frames::write_chunk(&mut out, &header, seq, eof, &chunk);
+                        Some(Err((header, seq, eof, body, offset, end, total_bytes))) => {
+                            let _ = crate::frames::write_chunk_with_total(
+                                &mut out,
+                                &header,
+                                seq,
+                                eof,
+                                &body[offset..end],
+                                total_bytes,
+                            );
                         }
                         None => break,
                     }
@@ -232,9 +241,11 @@ impl Output {
                         }
                         if let Some(front) = q.bulk.front_mut() {
                             let seq = front.seq;
-                            let end = (front.offset + crate::frames::CHUNK_BYTES).min(front.body.len());
-                            let chunk = front.body[front.offset..end].to_vec();
+                            let offset = front.offset;
+                            let end = (offset + crate::frames::CHUNK_BYTES).min(front.body.len());
                             let eof = end >= front.body.len();
+                            let body = Arc::clone(&front.body);
+                            let total_bytes = if seq == 0 { Some(body.len() as u64) } else { None };
                             let header = front.header.clone();
                             if eof {
                                 q.bulk.pop_front();
@@ -242,7 +253,7 @@ impl Output {
                                 front.offset = end;
                                 front.seq += 1;
                             }
-                            break Some(Err((header, seq, eof, chunk)));
+                            break Some(Err((header, seq, eof, body, offset, end, total_bytes)));
                         }
                         if q.closed {
                             break None;
@@ -254,9 +265,16 @@ impl Output {
                     Some(Ok(line)) => {
                         let _ = sink.lock().unwrap().write_all(&line);
                     }
-                    Some(Err((header, seq, eof, chunk))) => {
+                    Some(Err((header, seq, eof, body, offset, end, total_bytes))) => {
                         let mut buf = sink.lock().unwrap();
-                        let _ = crate::frames::write_chunk(&mut *buf, &header, seq, eof, &chunk);
+                        let _ = crate::frames::write_chunk_with_total(
+                            &mut *buf,
+                            &header,
+                            seq,
+                            eof,
+                            &body[offset..end],
+                            total_bytes,
+                        );
                     }
                     None => break,
                 }
@@ -279,16 +297,18 @@ impl Output {
         self.0.cv.notify_one();
     }
 
-    /// A frame that carries bytes ([`crate::frames`]): queued for 4 MiB chunked delivery so urgent
-    /// control/delta frames interleave between chunks.
-    pub(crate) fn send_with_body(&self, frame: &Value, body: &[u8]) {
-        let mut q = self.0.queue.lock().unwrap_or_else(|p| p.into_inner());
-        q.bulk.push_back(BulkTransfer {
+    /// A frame that carries bytes ([`crate::frames`]): takes ownership of `body` (zero-copy) and
+    /// streams it in 4 MiB chunks outside the queue lock so urgent control/delta frames interleave
+    /// between chunks without blocking on large allocations or copies.
+    pub(crate) fn send_with_body(&self, frame: &Value, body: Vec<u8>) {
+        let transfer = BulkTransfer {
             header: frame.clone(),
-            body: body.to_vec(),
+            body: Arc::new(body),
             offset: 0,
             seq: 0,
-        });
+        };
+        let mut q = self.0.queue.lock().unwrap_or_else(|p| p.into_inner());
+        q.bulk.push_back(transfer);
         self.0.cv.notify_one();
     }
 
@@ -2084,6 +2104,7 @@ impl Engine {
                     let one = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encoder.encode(image, &cancelled)))
                         .unwrap_or_else(|_| Err("it failed on this image".to_string()))
                         .map_err(|message| rejected(format!("the vision encoder: {message}")))?;
+                    straydog_engine::progress::touch();
                     let Some(one) = one else { return Ok(None) };
                     all.push(one);
                 }
@@ -2108,12 +2129,14 @@ fn vision_on_device() -> bool {
     std::env::var("STRAYDOG_VISION_GPU").map_or(true, |value| value != "0")
 }
 
-/// Shared lock-free cancellation & active-job counter shared between the stdin reader,
-/// the heartbeat thread, and the dedicated model thread.
+/// Shared lock-free cancellation, active-job counter, and pressure telemetry shared between
+/// the stdin reader, the heartbeat thread, and the dedicated model thread.
 #[derive(Default)]
 pub(crate) struct JobTracker {
     cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     active: AtomicUsize,
+    /// 0 = "none", 1 = "ram", 2 = "vram_experts".
+    pressure: AtomicU8,
 }
 
 impl JobTracker {
@@ -2124,8 +2147,8 @@ impl JobTracker {
     pub(crate) fn register(&self, id: &str) -> Arc<AtomicBool> {
         let flag = Arc::new(AtomicBool::new(false));
         self.cancels.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_string(), Arc::clone(&flag));
-        let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-        behind::set_active_load(now);
+        self.active.fetch_add(1, Ordering::SeqCst);
+        behind::inc_active_load();
         straydog_engine::progress::touch();
         flag
     }
@@ -2144,13 +2167,81 @@ impl JobTracker {
 
     pub(crate) fn finish(&self, id: &str) {
         if self.cancels.lock().unwrap_or_else(|p| p.into_inner()).remove(id).is_some() {
-            let prev = self.active.fetch_sub(1, Ordering::SeqCst);
-            behind::set_active_load(prev.saturating_sub(1));
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            behind::dec_active_load();
         }
+    }
+
+    /// Remove and return every currently tracked job ID (used when the model thread panics so
+    /// every in-flight client receives an immediate `fatal: true` error instead of hanging).
+    pub(crate) fn drain_all_ids(&self) -> Vec<String> {
+        let ids: Vec<String> = self
+            .cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain()
+            .map(|(id, _)| id)
+            .collect();
+        for _ in 0..ids.len() {
+            let _ = self.active.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_sub(1)));
+            behind::dec_active_load();
+        }
+        ids
     }
 
     pub(crate) fn active_count(&self) -> usize {
         self.active.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_ram_pressure(&self, pressured: bool) {
+        self.pressure.store(u8::from(pressured), Ordering::SeqCst);
+    }
+
+    pub(crate) fn pressure_str(&self) -> &'static str {
+        match self.pressure.load(Ordering::SeqCst) {
+            1 => "ram",
+            2 => "vram_experts",
+            _ => "none",
+        }
+    }
+}
+
+/// Drop guard installed on every dedicated model thread so a panic (whether during a request or
+/// during idle maintenance) immediately emits `fatal: true` (`EngineLost`) to every active job
+/// and signals the runtime to restart the worker instead of hanging until `HEARTBEAT_HANG`.
+pub(crate) struct ModelThreadGuard {
+    tracker: Arc<JobTracker>,
+    output: Output,
+}
+
+impl ModelThreadGuard {
+    pub(crate) fn new(tracker: Arc<JobTracker>, output: Output) -> Self {
+        Self { tracker, output }
+    }
+}
+
+impl Drop for ModelThreadGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let ids = self.tracker.drain_all_ids();
+            if ids.is_empty() {
+                self.output.send(&json!({
+                    "id": "",
+                    "event": "error",
+                    "message": "Straydog model thread panicked",
+                    "fatal": true,
+                }));
+            } else {
+                for id in ids {
+                    self.output.send(&json!({
+                        "id": id,
+                        "event": "error",
+                        "message": "Straydog model thread panicked",
+                        "fatal": true,
+                    }));
+                }
+            }
+        }
     }
 }
 
@@ -2162,7 +2253,7 @@ pub(crate) trait WorkerSink {
     fn prefix_state(&self, id: String, digest: Option<String>) -> Result<(), String>;
     fn conversation_state(&self, id: String, limit: u64) -> Result<(), String>;
     fn prefix(&self, state: Vec<u8>, read_seconds: f64, arrived: Instant) -> Result<(), String>;
-    fn conversation_chunk(&self, for_id: Option<String>);
+    fn conversation_chunk(&self, for_id: Option<String>, arrived_at: Instant);
     fn conversation_ready(&self, for_id: Option<String>, result: Result<(Vec<u8>, f64), String>);
 }
 
@@ -2177,6 +2268,18 @@ pub(crate) fn serve_sink<W: WorkerSink>(
     text: Arc<Text>,
     output: Output,
     tracker: Arc<JobTracker>,
+) -> Result<(), String> {
+    let stdin = std::io::stdin();
+    let reader = stdin.lock();
+    serve_sink_reader(sink, text, output, tracker, reader)
+}
+
+fn serve_sink_reader<W: WorkerSink, R: BufRead>(
+    sink: W,
+    text: Arc<Text>,
+    output: Output,
+    tracker: Arc<JobTracker>,
+    mut reader: R,
 ) -> Result<(), String> {
     let hb_stop = Arc::new(AtomicBool::new(false));
     let hb_thread = {
@@ -2204,7 +2307,11 @@ pub(crate) fn serve_sink<W: WorkerSink>(
                     let seq = straydog_engine::progress::seq();
                     if seq != last_seq || (seq > 0 && straydog_engine::progress::idle_ms() < WORKER_PROGRESS_FRESH_MS) {
                         last_seq = seq;
-                        output.send(&json!({"event": "heartbeat", "active": active}));
+                        output.send(&json!({
+                            "event": "heartbeat",
+                            "active": active,
+                            "pressure": tracker.pressure_str(),
+                        }));
                     }
                 }
             })
@@ -2212,10 +2319,14 @@ pub(crate) fn serve_sink<W: WorkerSink>(
     };
 
     let mut chunks = crate::frames::ChunkAssembler::new();
-    let stdin = std::io::stdin();
-    let mut reader = stdin.lock();
     let mut line = Vec::new();
     let result = loop {
+        for stale_key in chunks.expire_stale(Instant::now(), KEPT_INTER_CHUNK_PATIENCE) {
+            if let Some(rest) = stale_key.strip_prefix("conversation:") {
+                let for_id = if rest.is_empty() { None } else { Some(rest.to_string()) };
+                sink.conversation_ready(for_id, Err("chunk transfer stalled".into()));
+            }
+        }
         line.clear();
         let read = (&mut reader).take(FRAME_BYTES as u64 + 1).read_until(b'\n', &mut line);
         match read {
@@ -2313,6 +2424,7 @@ pub(crate) fn serve_sink<W: WorkerSink>(
                     Ok(body) => body,
                     Err(message) => break Err(message),
                 };
+                let arrived_at = Instant::now();
                 let reason = request
                     .get("reason")
                     .and_then(pyjson::Value::as_str)
@@ -2325,9 +2437,9 @@ pub(crate) fn serve_sink<W: WorkerSink>(
                 let for_id = request.get("for_id").and_then(pyjson::Value::as_str).map(str::to_string);
                 let transfer_key = format!("conversation:{}", for_id.as_deref().unwrap_or(&id));
                 if !ch.abort {
-                    sink.conversation_chunk(for_id.clone());
+                    sink.conversation_chunk(for_id.clone(), arrived_at);
                 }
-                match chunks.push(&transfer_key, ch, body, Some(reason.clone()), Instant::now()) {
+                match chunks.push(&transfer_key, ch, body, Some(reason.clone()), arrived_at) {
                     Ok(Some(crate::frames::Assembled::Complete { data, .. })) => {
                         let outcome = if !data.is_empty() { Ok((data, read_seconds)) } else { Err(reason) };
                         sink.conversation_ready(for_id, outcome);
@@ -2373,7 +2485,8 @@ pub(crate) fn serve_sink<W: WorkerSink>(
                 let body = request.get("body").unwrap().clone();
                 if let Err(message) = sink.chat(id.clone(), body, cancel, started) {
                     tracker.finish(&id);
-                    output.send(&json!({"id": id, "event": "error", "message": message, "fatal": false}));
+                    output.send(&json!({"id": id, "event": "error", "message": message, "fatal": true}));
+                    break Err(message);
                 }
             }
             _ => break Err("unsupported Straydog command".into()),
@@ -2391,6 +2504,7 @@ pub(crate) fn serve_sink<W: WorkerSink>(
 enum ServedCmd {
     Chat { id: String, body: pyjson::Value, cancel: Arc<AtomicBool>, started: Instant },
     WarmState { id: String },
+    Warm(Value),
     PrefixState { id: String, digest: Option<String> },
     ConversationState { id: String, limit: u64 },
 }
@@ -2408,7 +2522,7 @@ impl<S: Served + 'static> WorkerSink for ServedSink<S> {
         self.tx.send(ServedCmd::WarmState { id }).map_err(|_| "the Straydog model thread has stopped".into())
     }
     fn warm(&self, state: Value) -> Result<(), String> {
-        S::warm_in_background(&self.engine, &state)
+        self.tx.send(ServedCmd::Warm(state)).map_err(|_| "the Straydog model thread has stopped".into())
     }
     fn prefix_state(&self, id: String, digest: Option<String>) -> Result<(), String> {
         self.tx.send(ServedCmd::PrefixState { id, digest }).map_err(|_| "the Straydog model thread has stopped".into())
@@ -2420,7 +2534,7 @@ impl<S: Served + 'static> WorkerSink for ServedSink<S> {
         S::prefix_in_background(&self.engine, state, read_seconds, arrived);
         Ok(())
     }
-    fn conversation_chunk(&self, for_id: Option<String>) {
+    fn conversation_chunk(&self, for_id: Option<String>, _arrived_at: Instant) {
         notify_kept_chunk(for_id.as_deref());
     }
     fn conversation_ready(&self, for_id: Option<String>, result: Result<(Vec<u8>, f64), String>) {
@@ -2440,6 +2554,7 @@ pub(crate) fn serve<S: Served + 'static>(engine: Arc<Mutex<S>>, text: Arc<Text>,
         std::thread::Builder::new()
             .name("straydog-model".into())
             .spawn(move || {
+                let _panic_guard = ModelThreadGuard::new(Arc::clone(&tracker), output.clone());
                 for cmd in rx {
                     match cmd {
                         ServedCmd::Chat { id, body, cancel, started } => {
@@ -2459,6 +2574,11 @@ pub(crate) fn serve<S: Served + 'static>(engine: Arc<Mutex<S>>, text: Arc<Text>,
                                 Err(message) => output.send(&json!({"id": id, "event": "error", "message": message, "fatal": false})),
                             }
                         }
+                        ServedCmd::Warm(state) => {
+                            if let Err(message) = S::warm_in_background(&engine, &state) {
+                                eprintln!("Straydog cannot warm up: {message}");
+                            }
+                        }
                         ServedCmd::PrefixState { id, digest } => {
                             let state = engine.lock().unwrap().prefix_state(digest.as_deref());
                             match state {
@@ -2468,7 +2588,7 @@ pub(crate) fn serve<S: Served + 'static>(engine: Arc<Mutex<S>>, text: Arc<Text>,
                                 Ok(Some((mut header, bytes))) => {
                                     header["id"] = id.clone().into();
                                     header["event"] = "prefix_state".into();
-                                    output.send_with_body(&header, &bytes);
+                                    output.send_with_body(&header, bytes);
                                 }
                                 Ok(None) => output.send(&json!({"id": id, "event": "prefix_state", "bytes": 0})),
                                 Err(message) => output.send(&json!({"id": id, "event": "error", "message": message, "fatal": false})),
@@ -2480,7 +2600,7 @@ pub(crate) fn serve<S: Served + 'static>(engine: Arc<Mutex<S>>, text: Arc<Text>,
                                 Ok(Some((mut header, bytes))) => {
                                     header["id"] = id.clone().into();
                                     header["event"] = "conversation_state".into();
-                                    output.send_with_body(&header, &bytes);
+                                    output.send_with_body(&header, bytes);
                                 }
                                 Ok(None) => output.send(&json!({"id": id, "event": "conversation_state", "bytes": 0, "reason": "the model holds no conversation to keep"})),
                                 Err(message) => output.send(&json!({"id": id, "event": "conversation_state", "bytes": 0, "reason": message})),
@@ -3650,5 +3770,64 @@ mod tests {
         assert_eq!(engine.lock().unwrap().resets, 0);
         let info = json!({"free_bytes": 0});
         assert_eq!(gpu_info_or_null(Ok(info.clone()), "test"), info);
+    }
+
+    /// Regression test (P0-2): when the dedicated model thread panics, `ModelThreadGuard` immediately
+    /// emits `fatal: true` (`EngineLost`) for all active jobs, and any subsequent `chat` on a dead
+    /// sink also returns `fatal: true` and terminates `serve_sink` with `Err`.
+    #[test]
+    fn model_thread_panic_emits_fatal_error_and_exits_reader() {
+        let sink_buf = Arc::new(Mutex::new(Vec::new()));
+        let output = Output::for_test_sink(Arc::clone(&sink_buf));
+        let tracker = JobTracker::new();
+        let _flag = tracker.register("active-job");
+
+        let panic_tracker = Arc::clone(&tracker);
+        let panic_output = output.clone();
+        let handle = std::thread::spawn(move || {
+            let _guard = ModelThreadGuard::new(panic_tracker, panic_output);
+            panic!("simulated model thread panic");
+        });
+        assert!(handle.join().is_err());
+
+        // Subsequent chat into a disconnected channel must emit fatal: true and exit with Err.
+        struct DeadSink;
+        impl WorkerSink for DeadSink {
+            fn chat(&self, _: String, _: pyjson::Value, _: Arc<AtomicBool>, _: Instant) -> Result<(), String> {
+                Err("the Straydog model thread has stopped".into())
+            }
+            fn warm_state(&self, _: String) -> Result<(), String> { Err("stopped".into()) }
+            fn warm(&self, _: Value) -> Result<(), String> { Err("stopped".into()) }
+            fn prefix_state(&self, _: String, _: Option<String>) -> Result<(), String> { Err("stopped".into()) }
+            fn conversation_state(&self, _: String, _: u64) -> Result<(), String> { Err("stopped".into()) }
+            fn prefix(&self, _: Vec<u8>, _: f64, _: Instant) -> Result<(), String> { Err("stopped".into()) }
+            fn conversation_chunk(&self, _: Option<String>, _: Instant) {}
+            fn conversation_ready(&self, _: Option<String>, _: Result<(Vec<u8>, f64), String>) {}
+        }
+        let input = b"{\"id\":\"after-panic\",\"command\":\"chat\",\"body\":{\"messages\":[]}}\n";
+        let res = serve_sink_reader(
+            DeadSink,
+            tokenizer(),
+            output.clone(),
+            Arc::clone(&tracker),
+            std::io::Cursor::new(&input[..]),
+        );
+        assert!(res.is_err(), "serve_sink must return Err when model thread is dead");
+        output.finish();
+
+        let text_out = String::from_utf8(sink_buf.lock().unwrap().clone()).unwrap();
+        let events: Vec<Value> = text_out
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            events.iter().any(|e| e["id"] == "active-job" && e["event"] == "error" && e["fatal"] == true),
+            "active job must receive fatal: true on model panic: {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| e["id"] == "after-panic" && e["event"] == "error" && e["fatal"] == true),
+            "subsequent chat must receive fatal: true when model thread is dead: {events:?}"
+        );
+        assert_eq!(tracker.active_count(), 0);
     }
 }

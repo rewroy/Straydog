@@ -571,6 +571,7 @@ impl served::Engines for Engines {
         let mut logits = vec![0f32; self.vocabulary];
         let chunks = tokens.len().div_ceil(self.batch);
         for (index, chunk) in tokens.chunks(self.batch).enumerate() {
+            crate::progress::touch();
             // (the last batch's logits only: the earlier ones go on without waiting for the device)
             let out = if index + 1 == chunks { logits.as_mut_ptr() } else { std::ptr::null_mut() };
             let chunk_pos = self.position;
@@ -734,6 +735,18 @@ impl served::Engines for Engines {
 
     fn recent_turn_checkpoint(&mut self, slot: Option<usize>) {
         self.checkpoints.set_recent_turn(slot);
+    }
+
+    fn pin_checkpoint(&mut self, slot: usize, pinned: bool) {
+        if pinned {
+            self.checkpoints.pin(slot);
+        } else {
+            self.checkpoints.unpin(slot);
+        }
+    }
+
+    fn can_accept_s2(&mut self, required: u64) -> bool {
+        self.checkpoints.can_accept_s2(required, crate::host::effective_available_bytes())
     }
 
     fn checkpoint_bytes(&self, slot: usize) -> u64 {

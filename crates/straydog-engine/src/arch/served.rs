@@ -251,6 +251,14 @@ pub trait Engines {
     /// The most recent conversation turn's checkpoint slot (evicted second-to-last under RAM
     /// pressure, just before the kept root, to protect single-user resumption).
     fn recent_turn_checkpoint(&mut self, _slot: Option<usize>) {}
+    /// Pin/unpin a checkpoint slot against budget and RAM-pressure eviction (e.g. a newly created
+    /// root awaiting deferred `prefix_state` export).
+    fn pin_checkpoint(&mut self, _slot: usize, _pinned: bool) {}
+    /// Pre-allocation guard for S2 checkpoint offloads and temporary export buffers (refuses when
+    /// available RAM is under 4 GiB or would drop below 4 GiB).
+    fn can_accept_s2(&mut self, _required: u64) -> bool {
+        true
+    }
     /// Whether a checkpoint holds the whole sequence state, positional too: restored after any
     /// other sequence (a conversation come back to after another), not only below a common prefix.
     fn whole_checkpoints(&self) -> bool {
@@ -2255,6 +2263,13 @@ impl<E: Engines> Session<E> {
         // (the root a budget gives up last: the latest conversation's; and the latest turn right before it)
         let kept = self.checkpoints.iter().rev().find(|checkpoint| checkpoint.root).map(|checkpoint| checkpoint.slot);
         self.engines.keep_checkpoint(kept);
+        // Pin the newly-created root checkpoint so a `tend_memory` tick between `done` and
+        // `prefix_state` export cannot evict it before the runtime saves it.
+        if root {
+            if let Some(slot) = kept {
+                self.engines.pin_checkpoint(slot, true);
+            }
+        }
         let recent_turn = self.checkpoints.iter().rev().find(|checkpoint| !checkpoint.root).map(|checkpoint| checkpoint.slot);
         self.engines.recent_turn_checkpoint(recent_turn);
         Ok(())
@@ -2281,6 +2296,10 @@ impl<E: Engines> Session<E> {
             return Ok(None);
         };
         let (slot, tokens) = (checkpoint.slot, checkpoint.tokens.clone());
+        let est = self.engines.checkpoint_bytes(slot);
+        if !self.engines.can_accept_s2(est) {
+            return Err("host RAM is under pressure (< 4 GiB available); skipping conversation export".into());
+        }
         let state = self.engines.export_checkpoint(slot)?;
         let mut bytes = crate::prefix::header(tokens.len(), 0, &[(KEPT_TOKENS, 4 * tokens.len() as u64), (KEPT_CHECKPOINT, state.len() as u64)]);
         bytes.extend_from_slice(&crate::prefix::token_bytes(&tokens));
@@ -2321,7 +2340,15 @@ impl<E: Engines> Session<E> {
             return Ok(None);
         };
         let (slot, tokens) = (checkpoint.slot, checkpoint.tokens.clone());
-        let state = self.engines.export_checkpoint(slot)?;
+        let est = self.engines.checkpoint_bytes(slot);
+        if !self.engines.can_accept_s2(est) {
+            self.engines.pin_checkpoint(slot, false);
+            return Ok(None);
+        }
+        let state = self.engines.export_checkpoint(slot);
+        // Export finished (or failed): release the temporary export pin so normal eviction applies.
+        self.engines.pin_checkpoint(slot, false);
+        let state = state?;
         let mut bytes = crate::prefix::header(tokens.len(), 0, &[(KEPT_TOKENS, 4 * tokens.len() as u64), (KEPT_CHECKPOINT, state.len() as u64)]);
         bytes.extend_from_slice(&crate::prefix::token_bytes(&tokens));
         bytes.extend_from_slice(&state);

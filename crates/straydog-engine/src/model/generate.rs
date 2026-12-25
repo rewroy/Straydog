@@ -63,6 +63,7 @@ impl Model {
     pub(super) fn prefill_verified(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         let mut rows = Vec::with_capacity(tokens.len() * self.weights.shape.hc_width());
         for chunk in tokens.chunks(if self.partial { PROMPT_ROWS } else { VERIFY_ROWS }) {
+            crate::progress::touch();
             let (first, embeddings, hidden, _) = self.verify_rows(chunk, false)?;
             let hidden = hidden.ok_or("Straydog verification has no rows")?;
             self.commit(chunk, chunk.len(), &first, &embeddings)?;
@@ -109,6 +110,7 @@ impl Model {
                 Ok(rows)
             });
             for start in (0..tokens.len()).step_by(PROMPT_ROWS) {
+                crate::progress::touch();
                 let end = (start + PROMPT_ROWS).min(tokens.len());
                 let pass = (|| -> Result<Vec<f32>> {
                     let ids: Vec<i64> = tokens[start..end].iter().map(|token| i64::from(*token)).collect();
@@ -151,6 +153,7 @@ impl Model {
     /// where the last span left them. The PLE rows' embeddings come back (a partial acceptance replays them).
     pub(super) fn verify_chained(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         let mut clock = Instant::now();
+        crate::progress::touch();
         self.protect(self.history.len(), self.history.len() + tokens.len())?;
         let position = self.history.len() as u64;
         self.prefetch_ple(&self.history, tokens)?;
@@ -181,6 +184,7 @@ impl Model {
     pub(super) fn verify_rows(&mut self, tokens: &[u32], keep: bool) -> Result<(Vec<f32>, Vec<f32>, Option<Vec<f32>>, Option<f64>)> {
         // (every row verified is written, kept or not)
         let mut clock = Instant::now();
+        crate::progress::touch();
         self.ensure_kv(self.history.len() + tokens.len())?;
         self.protect(self.history.len(), self.history.len() + tokens.len())?;
         let position = self.history.len() as u64;
@@ -1140,6 +1144,7 @@ impl Model {
     fn decode_step_chained(&mut self, token: u32, sampling: &Sampling, generated: &mut Generated,
                            rng: &mut Rng) -> Result<(u32, Option<f64>)> {
         let mut assist_layers = None;
+        crate::progress::touch();
         let start = self.history.len();
         if start + 1 > self.context || token as usize >= VOCABULARY {
             return Err("Straydog token or context is out of range".into());

@@ -541,6 +541,18 @@ impl served::Engines for Engines {
         self.checkpoints.set_recent_turn(slot);
     }
 
+    fn pin_checkpoint(&mut self, slot: usize, pinned: bool) {
+        if pinned {
+            self.checkpoints.pin(slot);
+        } else {
+            self.checkpoints.unpin(slot);
+        }
+    }
+
+    fn can_accept_s2(&mut self, required: u64) -> bool {
+        self.checkpoints.can_accept_s2(required, crate::host::effective_available_bytes())
+    }
+
     /// A mark of every engine's state ([`Engine::mark_into`]) in the place of the oldest of [`served::MARKS`], or every
     /// engine back to the mark taken at `back_to` tokens where the held sequence still extends it. Marks it has left are dropped.
     fn mark(&mut self, back_to: Option<usize>) -> Result<bool, String> {

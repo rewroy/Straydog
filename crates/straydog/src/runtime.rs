@@ -1239,7 +1239,7 @@ impl Process {
     /// interleaving) and reader (continuous JSON + chunked body reassembly) tasks.
     fn split_io(self) -> (ChildProcess, WriterHandle, mpsc::UnboundedReceiver<Incoming>) {
         let Process { child, tree, stdin, stdout, holders } = self;
-        let (urgent_tx, urgent_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (urgent_tx, urgent_rx) = mpsc::unbounded_channel::<UrgentWrite>();
         let (bulk_tx, bulk_rx) = mpsc::unbounded_channel::<BulkWrite>();
         let writer_task = tokio::spawn(run_stdin_writer(stdin, urgent_rx, bulk_rx));
         let (in_tx, in_rx) = mpsc::unbounded_channel::<Incoming>();
@@ -1288,15 +1288,22 @@ impl ChildProcess {
     }
 }
 
+enum UrgentWrite {
+    Line(Vec<u8>),
+    AbortBulk { tag: String, reason: String },
+}
+
 struct BulkWrite {
     header: pyjson::Value,
     body: Vec<u8>,
+    tag: Option<String>,
+    done: Option<oneshot::Sender<()>>,
 }
 
 /// Cloneable handle to the worker's dedicated stdin writer task.
 #[derive(Clone)]
 struct WriterHandle {
-    urgent: mpsc::UnboundedSender<Vec<u8>>,
+    urgent: mpsc::UnboundedSender<UrgentWrite>,
     bulk: mpsc::UnboundedSender<BulkWrite>,
 }
 
@@ -1311,48 +1318,148 @@ impl WriterHandle {
 
     fn send_line(&self, mut line: Vec<u8>) -> Result<(), String> {
         line.push(b'\n');
-        self.urgent.send(line).map_err(|_| "Straydog worker stdin writer closed".to_string())
+        self.urgent
+            .send(UrgentWrite::Line(line))
+            .map_err(|_| "Straydog worker stdin writer closed".to_string())
     }
 
     /// Queue a binary body transfer that streams in 4 MiB chunks, interleaving urgent control
-    /// frames (`cancel`, `chat`, etc.) between chunks.
-    fn send_with_body(&self, header: &pyjson::Value, body: Vec<u8>) -> Result<(), String> {
+    /// frames (`cancel`, `chat`, etc.) between chunks, and return a receiver that fires once the
+    /// final chunk (or abort) has been flushed to the pipe.
+    fn send_with_body_tracked(
+        &self,
+        header: &pyjson::Value,
+        body: Vec<u8>,
+        tag: Option<String>,
+    ) -> Result<oneshot::Receiver<()>, String> {
+        let (tx, rx) = oneshot::channel();
         self.bulk
-            .send(BulkWrite { header: header.clone(), body })
+            .send(BulkWrite {
+                header: header.clone(),
+                body,
+                tag,
+                done: Some(tx),
+            })
+            .map_err(|_| "Straydog worker stdin writer closed".to_string())?;
+        Ok(rx)
+    }
+
+    /// Queue a binary body transfer without waiting for completion.
+    fn send_with_body(&self, header: &pyjson::Value, body: Vec<u8>, tag: Option<String>) -> Result<(), String> {
+        self.bulk
+            .send(BulkWrite {
+                header: header.clone(),
+                body,
+                tag,
+                done: None,
+            })
             .map_err(|_| "Straydog worker stdin writer closed".to_string())
+    }
+
+    /// Cancel any queued or in-flight bulk transfer tagged with `tag`, emitting a protocol `abort`
+    /// frame if at least one chunk was already written so the worker releases its assembly buffer.
+    fn abort_bulk(&self, tag: &str, reason: &str) {
+        let _ = self.urgent.send(UrgentWrite::AbortBulk {
+            tag: tag.to_string(),
+            reason: reason.to_string(),
+        });
     }
 }
 
-async fn run_stdin_writer(
-    mut stdin: ChildStdin,
-    mut urgent_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+struct ActiveBulk {
+    header: pyjson::Value,
+    body: Vec<u8>,
+    offset: usize,
+    seq: u64,
+    tag: Option<String>,
+    done: Option<oneshot::Sender<()>>,
+}
+
+async fn apply_urgent<W: tokio::io::AsyncWrite + Unpin>(
+    stdin: &mut W,
+    active_bulk: &mut VecDeque<ActiveBulk>,
+    msg: UrgentWrite,
+) -> Result<(), ()> {
+    match msg {
+        UrgentWrite::Line(line) => {
+            if stdin.write_all(&line).await.is_err() || stdin.flush().await.is_err() {
+                return Err(());
+            }
+        }
+        UrgentWrite::AbortBulk { tag, reason } => {
+            let mut idx = 0;
+            while idx < active_bulk.len() {
+                if active_bulk[idx].tag.as_deref() == Some(tag.as_str()) {
+                    let removed = active_bulk.remove(idx).expect("index in bounds");
+                    if removed.seq > 0 {
+                        if crate::frames::write_abort_async(stdin, &removed.header, &reason).await.is_err() {
+                            return Err(());
+                        }
+                    }
+                    if let Some(tx) = removed.done {
+                        let _ = tx.send(());
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_stdin_writer<W: tokio::io::AsyncWrite + Unpin>(
+    mut stdin: W,
+    mut urgent_rx: mpsc::UnboundedReceiver<UrgentWrite>,
     mut bulk_rx: mpsc::UnboundedReceiver<BulkWrite>,
 ) {
-    let mut active_bulk: VecDeque<(pyjson::Value, Vec<u8>, usize, u64)> = VecDeque::new();
+    let mut active_bulk: VecDeque<ActiveBulk> = VecDeque::new();
     let mut urgent_closed = false;
     let mut bulk_closed = false;
     loop {
-        // Always drain all urgent JSON lines before sending another 4 MiB bulk chunk.
-        while let Ok(line) = urgent_rx.try_recv() {
-            if stdin.write_all(&line).await.is_err() || stdin.flush().await.is_err() {
+        while let Ok(item) = bulk_rx.try_recv() {
+            active_bulk.push_back(ActiveBulk {
+                header: item.header,
+                body: item.body,
+                offset: 0,
+                seq: 0,
+                tag: item.tag,
+                done: item.done,
+            });
+        }
+        // Always drain all urgent JSON lines / bulk aborts before sending another 4 MiB bulk chunk.
+        while let Ok(msg) = urgent_rx.try_recv() {
+            if apply_urgent(&mut stdin, &mut active_bulk, msg).await.is_err() {
                 return;
             }
         }
-        while let Ok(item) = bulk_rx.try_recv() {
-            active_bulk.push_back((item.header, item.body, 0, 0));
-        }
-        if let Some((header, body, offset, seq)) = active_bulk.front_mut() {
-            let end = (*offset + crate::frames::CHUNK_BYTES).min(body.len());
-            let eof = end >= body.len();
-            let chunk = &body[*offset..end];
-            if crate::frames::write_chunk_async(&mut stdin, header, *seq, eof, chunk).await.is_err() {
+        if let Some(front) = active_bulk.front_mut() {
+            let end = (front.offset + crate::frames::CHUNK_BYTES).min(front.body.len());
+            let eof = end >= front.body.len();
+            let total_bytes = if front.seq == 0 { Some(front.body.len() as u64) } else { None };
+            let chunk = &front.body[front.offset..end];
+            if crate::frames::write_chunk_with_total_async(
+                &mut stdin,
+                &front.header,
+                front.seq,
+                eof,
+                chunk,
+                total_bytes,
+            )
+            .await
+            .is_err()
+            {
                 return;
             }
             if eof {
-                active_bulk.pop_front();
+                if let Some(finished) = active_bulk.pop_front() {
+                    if let Some(tx) = finished.done {
+                        let _ = tx.send(());
+                    }
+                }
             } else {
-                *offset = end;
-                *seq += 1;
+                front.offset = end;
+                front.seq += 1;
             }
             continue;
         }
@@ -1362,15 +1469,22 @@ async fn run_stdin_writer(
         tokio::select! {
             biased;
             msg = urgent_rx.recv(), if !urgent_closed => match msg {
-                Some(line) => {
-                    if stdin.write_all(&line).await.is_err() || stdin.flush().await.is_err() {
+                Some(msg) => {
+                    if apply_urgent(&mut stdin, &mut active_bulk, msg).await.is_err() {
                         return;
                     }
                 }
                 None => urgent_closed = true,
             },
             msg = bulk_rx.recv(), if !bulk_closed => match msg {
-                Some(item) => active_bulk.push_back((item.header, item.body, 0, 0)),
+                Some(item) => active_bulk.push_back(ActiveBulk {
+                    header: item.header,
+                    body: item.body,
+                    offset: 0,
+                    seq: 0,
+                    tag: item.tag,
+                    done: item.done,
+                }),
                 None => bulk_closed = true,
             },
         }
@@ -1984,11 +2098,13 @@ impl Driver {
     ) -> Served {
         struct ActiveJob {
             body: pyjson::Value,
-            prefix: crate::scheduler::PrefixKey,
+            prefix: Option<crate::scheduler::PrefixKey>,
             delivery: mpsc::UnboundedSender<Value>,
             forwarding: bool,
             cancel_deadline: Option<Instant>,
         }
+
+        const WARM_SAVE_MAX_DEFER: Duration = Duration::from_secs(15 * 60);
 
         let max_parallel = self
             .ready_frame()
@@ -1996,6 +2112,10 @@ impl Driver {
             .map_or(1, |n| (n as usize).max(1));
 
         let mut changed = warming;
+        let mut warm_dirty_since: Option<Instant> = if warming { Some(Instant::now()) } else { None };
+        let mut warm_save_in_flight = false;
+        let (warm_saved_tx, mut warm_saved_rx) = mpsc::unbounded_channel::<bool>();
+        let mut prefix_sending: Option<oneshot::Receiver<()>> = None;
         let mut closing = false;
         let mut active_jobs: HashMap<String, ActiveJob> = HashMap::new();
         let mut recent_prefixes: VecDeque<crate::scheduler::PrefixKey> = VecDeque::new();
@@ -2022,26 +2142,38 @@ impl Driver {
 
         loop {
             // Dispatch ready jobs up to `max_parallel` using Prefix-aware FIFO (max 3 overtakes).
-            while active_jobs.len() < max_parallel {
-                let warm: Vec<crate::scheduler::PrefixKey> = active_jobs
-                    .values()
-                    .map(|j| j.prefix.clone())
-                    .chain(recent_prefixes.iter().cloned())
-                    .collect();
-                let Some((job_id, prefix, job)) = pending_jobs.pop_next(&warm) else { break };
-                if self.shared.cancelled.lock().unwrap().remove(&job_id) {
-                    self.shared.jobs.fetch_sub(1, Ordering::SeqCst);
-                    continue;
-                }
+            // Never dispatch a `chat` ahead of an in-flight startup `prefix` state transfer (P0-1)
+            // so the first request always hits the restored prefix checkpoint; pending jobs remain
+            // in `pending_jobs` and stay immediately cancellable while `prefix` streams.
+            while active_jobs.len() < max_parallel && prefix_sending.is_none() && !pending_jobs.is_empty() {
                 if let Some(pending) = restoring.take() {
                     match tokio::time::timeout(PREFIX_WAIT, pending).await {
-                        Ok(Ok(Some(restored))) => self.hand_prefix(writer, restored),
+                        Ok(Ok(Some(restored))) => {
+                            prefix_sending = self.hand_prefix(writer, restored);
+                            if prefix_sending.is_some() {
+                                break;
+                            }
+                        }
                         Ok(_) => {}
                         Err(_) => tracing::info!(
                             "Straydog prefix: not handed to the first request (still being read after {} s)",
                             PREFIX_WAIT.as_secs()
                         ),
                     }
+                }
+                let warm: Vec<crate::scheduler::PrefixKey> = active_jobs
+                    .values()
+                    .filter_map(|j| j.prefix.clone())
+                    .chain(recent_prefixes.iter().cloned())
+                    .collect();
+                let Some((job_id, prefix, job)) =
+                    pending_jobs.pop_next_with(&warm, |j| crate::scheduler::PrefixKey::from_body(&j.body))
+                else {
+                    break;
+                };
+                if self.shared.cancelled.lock().unwrap().remove(&job_id) {
+                    self.shared.jobs.fetch_sub(1, Ordering::SeqCst);
+                    continue;
                 }
                 let chat = pyjson::dumps(&frame(vec![
                     ("id", pyjson::Value::Str(job.id.clone())),
@@ -2074,6 +2206,7 @@ impl Driver {
                     last_warned = None;
                 }
                 changed = true;
+                warm_dirty_since.get_or_insert_with(Instant::now);
                 self.shared.activity.lock().unwrap().live.push(Live {
                     id: job.id.clone(),
                     started: Instant::now(),
@@ -2095,6 +2228,29 @@ impl Driver {
             }
 
             if closing && active_jobs.is_empty() && pending_jobs.is_empty() {
+                // Drain in-flight control waiters (e.g. `prefix-state-*`, periodic `warm-state-*`)
+                // with a bounded timeout before closing so saved prefix/warm states are never dropped (P1-1).
+                let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                while !control_waiters.is_empty() {
+                    let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(remaining, incoming.recv()).await {
+                        Ok(Some(Incoming::Frame { header, body })) => {
+                            let id = header["id"].as_str().unwrap_or("");
+                            if let Some(waiter) = control_waiters.remove(id) {
+                                let _ = waiter.send((header, body));
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                while let Ok(saved) = warm_saved_rx.try_recv() {
+                    if saved {
+                        changed = false;
+                    }
+                }
                 if changed {
                     self.save_warm_state_pipe(writer, incoming, &mut control_waiters, &mut control_seq).await;
                 }
@@ -2127,6 +2283,8 @@ impl Driver {
                             }
                         }
                         Control::Cancel(id) => {
+                            // Abort any queued or in-flight bulk transfer for this job immediately (P1-5).
+                            writer.abort_bulk(&id, "cancelled");
                             if let Some(active) = active_jobs.get_mut(&id) {
                                 if active.forwarding {
                                     active.forwarding = false;
@@ -2144,10 +2302,21 @@ impl Driver {
                             } else if pending_jobs.remove(&id).is_some() {
                                 // Waiting job cancelled immediately (< 100 ms) without touching worker.
                                 self.shared.jobs.fetch_sub(1, Ordering::SeqCst);
-                            } else {
+                            } else if self.shared.jobs.load(Ordering::SeqCst) > active_jobs.len() + pending_jobs.len() {
+                                // Only record pre-cancellation if there are jobs still in flight inside `jobs` channel.
                                 self.shared.cancelled.lock().unwrap().insert(id);
                             }
                         }
+                    }
+                }
+                _ = async { let _ = prefix_sending.as_mut().unwrap().await; }, if prefix_sending.is_some() => {
+                    prefix_sending = None;
+                }
+                Some(saved) = warm_saved_rx.recv() => {
+                    warm_save_in_flight = false;
+                    if saved {
+                        changed = false;
+                        warm_dirty_since = None;
                     }
                 }
                 msg = incoming.recv() => {
@@ -2181,6 +2350,11 @@ impl Driver {
                             if kind == "heartbeat" {
                                 last_progress = Instant::now();
                                 last_warned = None;
+                                if let Some(pressure) = header.get("pressure").and_then(Value::as_str) {
+                                    if let Phase::Ready(ready) = &mut *self.shared.phase.lock().unwrap() {
+                                        ready["pressure"] = pressure.into();
+                                    }
+                                }
                                 continue;
                             }
                             let id = header["id"].as_str().unwrap_or("").to_string();
@@ -2196,6 +2370,21 @@ impl Driver {
                                 continue;
                             }
                             if !active_jobs.contains_key(&id) {
+                                if kind == "error" && header["fatal"] == true {
+                                    let why: String = header["message"]
+                                        .as_str()
+                                        .unwrap_or("Straydog model thread failed")
+                                        .chars()
+                                        .take(500)
+                                        .flat_map(char::escape_debug)
+                                        .collect();
+                                    let msg = fail_worker(
+                                        &mut active_jobs,
+                                        format!("Straydog reported a fatal inference error: {why}"),
+                                    );
+                                    child.end(Duration::from_secs(5)).await;
+                                    return Served::Failed(msg);
+                                }
                                 let msg = fail_worker(&mut active_jobs, "Straydog generation request id mismatch".into());
                                 child.end(Duration::from_secs(5)).await;
                                 return Served::Failed(msg);
@@ -2205,6 +2394,11 @@ impl Driver {
                             if let Some(gpu) = header.get("gpu").filter(|gpu| gpu.is_object()) {
                                 if let Phase::Ready(ready) = &mut *self.shared.phase.lock().unwrap() {
                                     ready["gpu"] = gpu.clone();
+                                }
+                            }
+                            if let Some(pressure) = header.get("pressure").and_then(Value::as_str) {
+                                if let Phase::Ready(ready) = &mut *self.shared.phase.lock().unwrap() {
+                                    ready["pressure"] = pressure.into();
                                 }
                             }
                             if header.get("overview").is_some() {
@@ -2222,6 +2416,7 @@ impl Driver {
                             }
                             self.observe(&id, &kind, &header);
                             let fatal = kind == "error" && header["fatal"] == true;
+                            let finish_cancelled = kind == "done" && header["finish_reason"].as_str() == Some("cancelled");
                             let why: String = header["message"]
                                 .as_str()
                                 .unwrap_or("no message")
@@ -2248,8 +2443,14 @@ impl Driver {
                             }
                             if terminal {
                                 if let Some(done_job) = active_jobs.remove(&id) {
-                                    if kind == "done" {
-                                        recent_prefixes.push_front(done_job.prefix);
+                                    if kind == "done"
+                                        && !finish_cancelled
+                                        && (max_parallel > 1 || !pending_jobs.is_empty())
+                                    {
+                                        let key = done_job
+                                            .prefix
+                                            .unwrap_or_else(|| crate::scheduler::PrefixKey::from_body(&done_job.body));
+                                        recent_prefixes.push_front(key);
                                         recent_prefixes.truncate(4);
                                     }
                                 }
@@ -2313,8 +2514,7 @@ impl Driver {
                 }
                 job = jobs.recv(), if !closing => match job {
                     Some(job) => {
-                        let prefix = crate::scheduler::PrefixKey::from_body(&job.body);
-                        pending_jobs.push(job.id.clone(), prefix, job);
+                        pending_jobs.push_lazy(job.id.clone(), job);
                     }
                     None => closing = true,
                 },
@@ -2349,7 +2549,7 @@ impl Driver {
                         last_warned = Some(Instant::now());
                     }
                 }
-                _ = save.tick(), if changed && active_jobs.is_empty() => {
+                _ = save.tick(), if changed && !warm_save_in_flight && (active_jobs.is_empty() || warm_dirty_since.is_some_and(|t| t.elapsed() >= WARM_SAVE_MAX_DEFER)) => {
                     control_seq += 1;
                     let req_id = format!("warm-state-{control_seq}");
                     if let Some(path) = self.ready_frame().and_then(|_| self.warm_path()) {
@@ -2358,25 +2558,31 @@ impl Driver {
                             ("command", pyjson::Value::Str("warm_state".into())),
                         ]);
                         if writer.send(&request).is_ok() {
+                            warm_save_in_flight = true;
                             let (tx, rx) = oneshot::channel();
                             control_waiters.insert(req_id, tx);
                             let shared = self.shared.clone();
+                            let done_tx = warm_saved_tx.clone();
                             tokio::spawn(async move {
-                                if let Ok(Ok((mut reply, _))) = tokio::time::timeout(Duration::from_secs(30), rx).await {
-                                    if reply["event"] == "warm_state" {
+                                let saved = match tokio::time::timeout(Duration::from_secs(30), rx).await {
+                                    Ok(Ok((mut reply, _))) if reply["event"] == "warm_state" => {
                                         shared.overview.lock().unwrap().take(&mut reply, false);
-                                        write_warm_state_file(&path, reply["state"].take());
+                                        write_warm_state_file(&path, reply["state"].take())
                                     }
-                                }
+                                    _ => false,
+                                };
+                                let _ = done_tx.send(saved);
                             });
                         }
+                    } else {
+                        changed = false;
+                        warm_dirty_since = None;
                     }
-                    changed = false;
                 }
                 restored = async { restoring.as_mut().unwrap().await }, if restoring.is_some() => {
                     restoring = None;
                     if let Ok(Some(restored)) = restored {
-                        self.hand_prefix(writer, restored);
+                        prefix_sending = self.hand_prefix(writer, restored);
                     }
                 }
             }
@@ -2384,9 +2590,11 @@ impl Driver {
     }
 
     /// Hand the worker the state of a system block an earlier run saved, streamed in 4 MiB chunks.
-    fn hand_prefix(&self, writer: &WriterHandle, restored: Restored) {
+    /// Returns a completion receiver so `Driver::serve` never dispatches `chat` ahead of the final
+    /// `prefix` chunk (P0-1).
+    fn hand_prefix(&self, writer: &WriterHandle, restored: Restored) -> Option<oneshot::Receiver<()>> {
         if restored.state().len() as u64 > crate::frames::BODY_LIMIT {
-            return;
+            return None;
         }
         tracing::debug!("Straydog prefix: handing its worker {} MB, opened in {:.2} s", restored.state().len() >> 20, restored.seconds);
         let header = frame(vec![
@@ -2394,30 +2602,47 @@ impl Driver {
             ("command", pyjson::Value::Str("prefix".into())),
             ("read_seconds", pyjson::Value::Float(restored.seconds)),
         ]);
-        if let Err(message) = writer.send_with_body(&header, restored.state().to_vec()) {
-            tracing::warn!("Straydog could not hand its worker the system block's state: {message}");
+        match writer.send_with_body_tracked(&header, restored.state().to_vec(), Some("prefix".into())) {
+            Ok(done) => Some(done),
+            Err(message) => {
+                tracing::warn!("Straydog could not hand its worker the system block's state: {message}");
+                None
+            }
         }
     }
 
-    /// Tell the worker which conversation the last run kept, if one is there.
+    /// Tell the worker which conversation the last run kept, if one is there, awaiting final chunk
+    /// completion so queued `chat` requests cannot overtake `conversation_tokens` (P0-1).
     async fn tell_kept_tokens(&self, writer: &WriterHandle) {
         let Some(opening) = self.ready_frame().and_then(|ready| self.keeper.restore(&ready)) else { return };
         let Ok(kept) = opening.await else { return };
+        let mut completions = Vec::new();
         for one in &kept {
             let header = frame(vec![
                 ("id", pyjson::Value::Str("kept-tokens".into())),
                 ("command", pyjson::Value::Str("conversation_tokens".into())),
                 ("slot", pyjson::Value::Int(one.slot as i128)),
             ]);
-            if let Err(message) = writer.send_with_body(&header, straydog_engine::prefix::token_bytes(&one.tokens)) {
-                tracing::warn!("Straydog could not tell its worker a conversation an earlier run kept: {message}");
+            match writer.send_with_body_tracked(
+                &header,
+                straydog_engine::prefix::token_bytes(&one.tokens),
+                None,
+            ) {
+                Ok(done) => completions.push(done),
+                Err(message) => {
+                    tracing::warn!("Straydog could not tell its worker a conversation an earlier run kept: {message}");
+                }
             }
+        }
+        for done in completions {
+            let _ = done.await;
         }
         *self.kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = kept;
     }
 
     /// Spawn an async task to read a kept conversation from disk and stream it to the worker in
-    /// 4 MiB chunks tagged with `for_id` so the event loop is never blocked.
+    /// 4 MiB chunks tagged with `for_id` so the event loop is never blocked and `Cancel` can abort
+    /// the transfer mid-flight.
     fn spawn_hand_conversation(&self, writer: WriterHandle, slot: usize, for_id: String) {
         for one in self.kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter_mut().filter(|one| one.slot == slot) {
             one.at = std::time::SystemTime::now();
@@ -2441,16 +2666,17 @@ impl Driver {
                     ("reason", pyjson::Value::Str(reason.into())),
                 ])
             };
+            let tag = Some(for_id.clone());
             match state {
                 Ok((state, seconds)) if (state.len() as u64) <= crate::frames::BODY_LIMIT => {
                     tracing::debug!("Straydog conversation: handing its worker {} MB, opened in {seconds:.2} s", state.len() >> 20);
-                    let _ = writer.send_with_body(&header(seconds, ""), state);
+                    let _ = writer.send_with_body(&header(seconds, ""), state, tag);
                 }
                 Ok(_) => {
-                    let _ = writer.send_with_body(&header(0.0, "the state is larger than a frame"), Vec::new());
+                    let _ = writer.send_with_body(&header(0.0, "the state is larger than a frame"), Vec::new(), tag);
                 }
                 Err(reason) => {
-                    let _ = writer.send_with_body(&header(0.0, &reason), Vec::new());
+                    let _ = writer.send_with_body(&header(0.0, &reason), Vec::new(), tag);
                 }
             }
         });
@@ -2845,9 +3071,9 @@ impl Driver {
     }
 }
 
-fn write_warm_state_file(path: &Path, state: Value) {
+fn write_warm_state_file(path: &Path, state: Value) -> bool {
     if state.is_null() {
-        return;
+        return false;
     }
     let saved = json!({"state": state, "saved": SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |time| time.as_secs())});
     let partial = path.with_extension("json.part");
@@ -2855,8 +3081,14 @@ fn write_warm_state_file(path: &Path, state: Value) {
         .and_then(|()| std::fs::write(&partial, serde_json::to_vec(&saved).unwrap_or_default()))
         .and_then(|()| std::fs::rename(&partial, path));
     match written {
-        Ok(()) => tracing::debug!("Straydog saved its warm-up state to {}", path.display()),
-        Err(error) => tracing::warn!("Straydog could not save its warm-up state to {}: {error}", path.display()),
+        Ok(()) => {
+            tracing::debug!("Straydog saved its warm-up state to {}", path.display());
+            true
+        }
+        Err(error) => {
+            tracing::warn!("Straydog could not save its warm-up state to {}: {error}", path.display());
+            false
+        }
     }
 }
 
@@ -3642,5 +3874,94 @@ mod tests {
         fwd2.send(json!({"event": "delta", "content": big})).unwrap();
         let cancelled = tokio::time::timeout(Duration::from_secs(1), ctrl_rx2.recv()).await.unwrap();
         assert!(matches!(cancelled, Some(Control::Cancel(id)) if id == "j2"));
+    }
+
+    /// Regression test (P0-1 & P1-5): awaiting `send_with_body_tracked` guarantees every chunk of
+    /// a multi-chunk (> 4 MiB) `prefix` state reaches the worker BEFORE the first `chat` frame,
+    /// and `abort_bulk` emits an `abort: true` frame mid-transfer when a bulk transfer is cancelled.
+    #[tokio::test]
+    async fn multi_chunk_prefix_completes_before_chat_and_abort_bulk_stops_transfer() {
+        let (writer_end, reader_end) = tokio::io::duplex(64 * 1024);
+        let (urgent_tx, urgent_rx) = mpsc::unbounded_channel::<UrgentWrite>();
+        let (bulk_tx, bulk_rx) = mpsc::unbounded_channel::<BulkWrite>();
+        let writer_task = tokio::spawn(run_stdin_writer(writer_end, urgent_rx, bulk_rx));
+        let handle = WriterHandle { urgent: urgent_tx, bulk: bulk_tx };
+
+        let payload = vec![0xABu8; crate::frames::CHUNK_BYTES * 2 + 512];
+        let prefix_header = frame(vec![
+            ("id", pyjson::Value::Str("prefix".into())),
+            ("command", pyjson::Value::Str("prefix".into())),
+        ]);
+        let prefix_done = handle
+            .send_with_body_tracked(&prefix_header, payload.clone(), Some("prefix".into()))
+            .unwrap();
+
+        // Spawn reader concurrently so duplex buffer never fills.
+        let reader_task = tokio::spawn(async move {
+            let mut frames = Frames::new(BufReader::new(reader_end));
+            let mut seen = Vec::new();
+            let mut assembler = crate::frames::ChunkAssembler::new();
+            let mut prefix_assembled = None;
+            loop {
+                let Ok(header) = frames.read().await else { break };
+                let cmd = header["command"].as_str().unwrap_or("").to_string();
+                if cmd == "prefix" || cmd == "conversation" {
+                    let ch = crate::frames::ChunkHeader::from_json(&header).unwrap();
+                    let bytes = if ch.bytes > 0 {
+                        crate::frames::read_body_async(&mut frames.reader, ch.bytes).await.unwrap()
+                    } else {
+                        Vec::new()
+                    };
+                    seen.push((cmd.clone(), ch.seq, ch.eof, ch.abort, ch.total_bytes));
+                    let key = header["id"].as_str().unwrap_or("").to_string();
+                    if let Some(done) = assembler.push(&key, ch, bytes, None, Instant::now()).unwrap() {
+                        if cmd == "prefix" {
+                            prefix_assembled = Some(done);
+                        }
+                    }
+                } else {
+                    seen.push((cmd, 0, true, false, None));
+                }
+            }
+            (seen, prefix_assembled)
+        });
+
+        // Wait for tracked prefix completion before sending chat (exact P0-1 ordering contract).
+        prefix_done.await.unwrap();
+        let chat_frame = frame(vec![
+            ("id", pyjson::Value::Str("chat-1".into())),
+            ("command", pyjson::Value::Str("chat".into())),
+        ]);
+        handle.send(&chat_frame).unwrap();
+
+        // Also verify abort_bulk removes a queued bulk transfer before completion.
+        let conv_header = frame(vec![
+            ("id", pyjson::Value::Str("kept-state".into())),
+            ("command", pyjson::Value::Str("conversation".into())),
+        ]);
+        let conv_done = handle
+            .send_with_body_tracked(&conv_header, vec![1u8; crate::frames::CHUNK_BYTES * 3], Some("job-x".into()))
+            .unwrap();
+        handle.abort_bulk("job-x", "cancelled");
+        conv_done.await.unwrap();
+
+        drop(handle);
+        writer_task.await.unwrap();
+        let (seen, prefix_assembled) = reader_task.await.unwrap();
+
+        let chat_pos = seen.iter().position(|(c, ..)| c == "chat").expect("chat delivered");
+        let prefix_eof_pos = seen
+            .iter()
+            .position(|(c, _, eof, ..)| c == "prefix" && *eof)
+            .expect("prefix eof delivered");
+        assert!(prefix_eof_pos < chat_pos, "all prefix chunks must precede chat: {seen:?}");
+        assert_eq!(seen[0].4, Some(payload.len() as u64), "chunk 0 must advertise total_bytes");
+        match prefix_assembled {
+            Some(crate::frames::Assembled::Complete { data, .. }) => assert_eq!(data, payload),
+            other => panic!("expected complete prefix payload, got {other:?}"),
+        }
+        // Conversation transfer was either dropped before chunk 0 or terminated with abort: true (never full 3 chunks).
+        let conv_eof_non_abort = seen.iter().any(|(c, _, eof, abort, _)| c == "conversation" && *eof && !*abort);
+        assert!(!conv_eof_non_abort, "aborted conversation transfer must not complete normally: {seen:?}");
     }
 }

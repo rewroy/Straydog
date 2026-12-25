@@ -47,14 +47,26 @@ pub struct ChunkHeader {
     pub eof: bool,
     pub abort: bool,
     pub bytes: u64,
+    pub total_bytes: Option<u64>,
 }
 
 impl ChunkHeader {
     /// Parse from a `serde_json::Value` header. If `seq`/`eof`/`abort` are omitted, treats the
     /// frame as a legacy single-shot body (`seq = 0, eof = true, abort = false`).
     pub fn from_json(header: &serde_json::Value) -> Result<Self, String> {
-        let bytes = header.get("bytes").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let bytes = match header.get("bytes") {
+            None => 0,
+            Some(v) => v.as_u64().ok_or_else(|| "Straydog frame has invalid byte count".to_string())?,
+        };
         let _ = body_length(bytes)?;
+        let total_bytes = match header.get("total_bytes") {
+            None => None,
+            Some(v) => {
+                let n = v.as_u64().ok_or_else(|| "Straydog frame has invalid total_bytes".to_string())?;
+                let _ = body_length(n)?;
+                Some(n)
+            }
+        };
         let abort = header.get("abort").and_then(serde_json::Value::as_bool).unwrap_or(false);
         let has_seq = header.get("seq").is_some();
         let seq = match header.get("seq") {
@@ -65,7 +77,7 @@ impl ChunkHeader {
             None => !has_seq || abort,
             Some(v) => v.as_bool().ok_or_else(|| "invalid Straydog chunk eof".to_string())?,
         };
-        Ok(Self { seq, eof, abort, bytes })
+        Ok(Self { seq, eof, abort, bytes, total_bytes })
     }
 
     /// Parse from a `pyjson::Value` header (worker stdin side).
@@ -76,6 +88,15 @@ impl ChunkHeader {
             _ => return Err("Straydog frame has invalid byte count".into()),
         };
         let _ = body_length(bytes)?;
+        let total_bytes = match header.get("total_bytes") {
+            None => None,
+            Some(pyjson::Value::Int(n)) if *n >= 0 => {
+                let n = *n as u64;
+                let _ = body_length(n)?;
+                Some(n)
+            }
+            _ => return Err("Straydog frame has invalid total_bytes".into()),
+        };
         let abort = matches!(header.get("abort"), Some(pyjson::Value::Bool(true)));
         let has_seq = header.get("seq").is_some();
         let seq = match header.get("seq") {
@@ -88,7 +109,7 @@ impl ChunkHeader {
             Some(pyjson::Value::Bool(b)) => *b,
             _ => return Err("invalid Straydog chunk eof".into()),
         };
-        Ok(Self { seq, eof, abort, bytes })
+        Ok(Self { seq, eof, abort, bytes, total_bytes })
     }
 }
 
@@ -139,20 +160,38 @@ impl ChunkAssembler {
             return Ok(Some(Assembled::Aborted { reason }));
         }
         if chunk.seq == 0 && chunk.eof {
+            if self.transfers.contains_key(key) {
+                self.transfers.remove(key);
+                return Err(format!("duplicate Straydog chunk seq 0 while transfer {key} is active"));
+            }
             // Fast path: single-chunk or empty payload needs no intermediate map allocation.
-            self.transfers.remove(key);
             if body.len() as u64 > BODY_LIMIT {
                 return Err(format!("Straydog frame body of {} bytes exceeds its limit of {BODY_LIMIT}", body.len()));
             }
             return Ok(Some(Assembled::Complete { data: body, started: now }));
         }
         if chunk.seq == 0 {
+            if self.transfers.contains_key(key) {
+                self.transfers.remove(key);
+                return Err(format!("duplicate Straydog chunk seq 0 while transfer {key} is active"));
+            }
             if body.len() as u64 > BODY_LIMIT {
                 return Err(format!("Straydog frame body of {} bytes exceeds its limit of {BODY_LIMIT}", body.len()));
             }
+            let mut data = body;
+            if let Some(total) = chunk.total_bytes {
+                let total = body_length(total)?;
+                if total < data.len() {
+                    return Err(format!("Straydog chunk total_bytes {total} smaller than initial chunk {}", data.len()));
+                }
+                let additional = total - data.len();
+                if additional > 0 && data.try_reserve_exact(additional).is_err() {
+                    return Err(format!("no memory for a chunked frame body of {} MB", total >> 20));
+                }
+            }
             self.transfers.insert(
                 key.to_string(),
-                InFlight { next_seq: 1, data: body, started: now, last_chunk: now },
+                InFlight { next_seq: 1, data, started: now, last_chunk: now },
             );
             return Ok(None);
         }
@@ -257,18 +296,22 @@ pub fn write_with_body(out: &mut impl Write, header: &serde_json::Value, body: &
     out.flush()
 }
 
-/// Write a single chunk frame (`seq`, `eof`, `bytes`) followed by raw `chunk` bytes.
-pub fn write_chunk(
+/// Write a single chunk frame (`seq`, `eof`, `bytes`, optional `total_bytes`) followed by raw `chunk` bytes.
+pub fn write_chunk_with_total(
     out: &mut impl Write,
     header: &serde_json::Value,
     seq: u64,
     eof: bool,
     chunk: &[u8],
+    total_bytes: Option<u64>,
 ) -> std::io::Result<()> {
     let mut header = header.clone();
     header["seq"] = seq.into();
     header["eof"] = eof.into();
     header["bytes"] = chunk.len().into();
+    if let Some(total) = total_bytes {
+        header["total_bytes"] = total.into();
+    }
     let mut line = serde_json::to_vec(&header).expect("frames serialize");
     line.push(b'\n');
     out.write_all(&line)?;
@@ -278,15 +321,28 @@ pub fn write_chunk(
     out.flush()
 }
 
+/// Write a single chunk frame (`seq`, `eof`, `bytes`) followed by raw `chunk` bytes.
+pub fn write_chunk(
+    out: &mut impl Write,
+    header: &serde_json::Value,
+    seq: u64,
+    eof: bool,
+    chunk: &[u8],
+) -> std::io::Result<()> {
+    write_chunk_with_total(out, header, seq, eof, chunk, None)
+}
+
 /// Write a full payload as one or more [`CHUNK_BYTES`] chunks.
 pub fn write_chunked(out: &mut impl Write, header: &serde_json::Value, body: &[u8]) -> std::io::Result<()> {
     if body.is_empty() {
-        return write_chunk(out, header, 0, true, &[]);
+        return write_chunk_with_total(out, header, 0, true, &[], Some(0));
     }
+    let total = body.len() as u64;
     let total_chunks = body.len().div_ceil(CHUNK_BYTES);
     for (seq, chunk) in body.chunks(CHUNK_BYTES).enumerate() {
         let eof = seq + 1 == total_chunks;
-        write_chunk(out, header, seq as u64, eof, chunk)?;
+        let hint = if seq == 0 { Some(total) } else { None };
+        write_chunk_with_total(out, header, seq as u64, eof, chunk, hint)?;
     }
     Ok(())
 }
@@ -306,20 +362,25 @@ pub fn write_abort(out: &mut impl Write, header: &serde_json::Value, reason: &st
     out.flush()
 }
 
-/// Async helper to write one chunk frame with a `pyjson::Value` header (runtime -> worker).
-pub async fn write_chunk_async(
+/// Async helper to write one chunk frame with a `pyjson::Value` header (runtime -> worker),
+/// optionally carrying `total_bytes` on chunk 0 so the receiver can `try_reserve_exact`.
+pub async fn write_chunk_with_total_async(
     out: &mut (impl AsyncWrite + Unpin),
     header: &pyjson::Value,
     seq: u64,
     eof: bool,
     chunk: &[u8],
+    total_bytes: Option<u64>,
 ) -> Result<(), String> {
     let mut header = header.clone();
     if let pyjson::Value::Object(entries) = &mut header {
-        entries.retain(|(key, _)| !matches!(key.as_str(), "bytes" | "seq" | "eof" | "abort"));
+        entries.retain(|(key, _)| !matches!(key.as_str(), "bytes" | "seq" | "eof" | "abort" | "total_bytes"));
         entries.push(("seq".to_string(), pyjson::Value::Int(i128::from(seq))));
         entries.push(("eof".to_string(), pyjson::Value::Bool(eof)));
         entries.push(("bytes".to_string(), pyjson::Value::Int(chunk.len() as i128)));
+        if let Some(total) = total_bytes {
+            entries.push(("total_bytes".to_string(), pyjson::Value::Int(i128::from(total))));
+        }
     }
     let mut line = pyjson::dumps(&header).into_bytes();
     line.push(b'\n');
@@ -328,6 +389,17 @@ pub async fn write_chunk_async(
         out.write_all(chunk).await.map_err(|exc| exc.to_string())?;
     }
     out.flush().await.map_err(|exc| exc.to_string())
+}
+
+/// Async helper to write one chunk frame with a `pyjson::Value` header (runtime -> worker).
+pub async fn write_chunk_async(
+    out: &mut (impl AsyncWrite + Unpin),
+    header: &pyjson::Value,
+    seq: u64,
+    eof: bool,
+    chunk: &[u8],
+) -> Result<(), String> {
+    write_chunk_with_total_async(out, header, seq, eof, chunk, None).await
 }
 
 /// Async helper to write an abort frame with a `pyjson::Value` header (runtime -> worker).
@@ -493,24 +565,35 @@ mod tests {
         let t0 = Instant::now();
         // Start transfer, then abort -> frees immediately.
         assert_eq!(
-            assembler.push("k1", ChunkHeader { seq: 0, eof: false, abort: false, bytes: 4 }, vec![1, 2, 3, 4], None, t0).unwrap(),
+            assembler.push("k1", ChunkHeader { seq: 0, eof: false, abort: false, bytes: 4, total_bytes: Some(8) }, vec![1, 2, 3, 4], None, t0).unwrap(),
             None
         );
         assert!(assembler.is_active("k1"));
         assert_eq!(
-            assembler.push("k1", ChunkHeader { seq: 1, eof: true, abort: true, bytes: 0 }, Vec::new(), Some("cancelled".into()), t0).unwrap(),
+            assembler.push("k1", ChunkHeader { seq: 1, eof: true, abort: true, bytes: 0, total_bytes: None }, Vec::new(), Some("cancelled".into()), t0).unwrap(),
             Some(Assembled::Aborted { reason: Some("cancelled".into()) })
         );
         assert!(!assembler.is_active("k1"));
 
         // Out-of-order sequence errors and drops buffer.
-        assembler.push("k2", ChunkHeader { seq: 0, eof: false, abort: false, bytes: 2 }, vec![9, 8], None, t0).unwrap();
-        let err = assembler.push("k2", ChunkHeader { seq: 2, eof: true, abort: false, bytes: 2 }, vec![7, 6], None, t0).unwrap_err();
+        assembler.push("k2", ChunkHeader { seq: 0, eof: false, abort: false, bytes: 2, total_bytes: None }, vec![9, 8], None, t0).unwrap();
+        let err = assembler.push("k2", ChunkHeader { seq: 2, eof: true, abort: false, bytes: 2, total_bytes: None }, vec![7, 6], None, t0).unwrap_err();
         assert!(err.contains("out-of-order"), "{err}");
         assert!(!assembler.is_active("k2"));
 
+        // Duplicate seq 0 on active transfer errors and drops buffer.
+        assembler.push("kdup", ChunkHeader { seq: 0, eof: false, abort: false, bytes: 2, total_bytes: None }, vec![1, 2], None, t0).unwrap();
+        let dup_err = assembler.push("kdup", ChunkHeader { seq: 0, eof: false, abort: false, bytes: 2, total_bytes: None }, vec![3, 4], None, t0).unwrap_err();
+        assert!(dup_err.contains("duplicate"), "{dup_err}");
+        assert!(!assembler.is_active("kdup"));
+
+        // Invalid bytes field in JSON header is rejected.
+        assert!(ChunkHeader::from_json(&json!({"bytes": -5})).is_err());
+        assert!(ChunkHeader::from_json(&json!({"bytes": "bad"})).is_err());
+        assert!(ChunkHeader::from_json(&json!({"total_bytes": -1})).is_err());
+
         // Inter-chunk timeout expires stale transfers.
-        assembler.push("k3", ChunkHeader { seq: 0, eof: false, abort: false, bytes: 2 }, vec![1, 2], None, t0).unwrap();
+        assembler.push("k3", ChunkHeader { seq: 0, eof: false, abort: false, bytes: 2, total_bytes: None }, vec![1, 2], None, t0).unwrap();
         assert!(assembler.expire_stale(t0 + Duration::from_secs(29), Duration::from_secs(30)).is_empty());
         assert_eq!(assembler.expire_stale(t0 + Duration::from_secs(31), Duration::from_secs(30)), vec!["k3".to_string()]);
         assert!(!assembler.is_active("k3"));
