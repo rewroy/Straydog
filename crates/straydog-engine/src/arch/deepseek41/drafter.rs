@@ -91,6 +91,10 @@ pub const RESIDENT: [usize; 3] = [48, 28, 16];
 /// reading 0-5% slower (32K +0.8 s, 93K +0.6 s).
 pub const RESIDENT_ROOMY: [usize; 3] = [87, 50, 29];
 
+/// Roomy-VRAM DSpark residency for DeepSeek-V4.1-Flash-1214 (98.0% route coverage per stage on
+/// [`RANKING_1214`], matching [`RESIDENT_ROOMY`]'s 98% coverage on 1017).
+pub const RESIDENT_ROOMY_1214: [usize; 3] = [93, 60, 39];
+
 /// The VRAM of an engine (its devices' budgets together) from which DSpark keeps [`RESIDENT_ROOMY`].
 pub const ROOMY_BYTES: u64 = 40 << 30;
 
@@ -102,8 +106,19 @@ pub fn resident_counts(engine_vram: u64) -> Result<[usize; 3]> {
     parse_counts(setting.as_deref().map(|value| value.to_string_lossy()).as_deref(), engine_vram)
 }
 
+/// [`resident_counts`] tuned to `header` (`1214` takes [`RESIDENT_ROOMY_1214`] for 98% coverage per stage).
+pub fn resident_counts_for(engine_vram: u64, header: &straydog_gguf::ModelHeader) -> Result<[usize; 3]> {
+    let setting = std::env::var_os("DS41_DSPARK_RESIDENT");
+    let roomy = if std::ptr::eq(ranking_for(header), &RANKING_1214) { RESIDENT_ROOMY_1214 } else { RESIDENT_ROOMY };
+    parse_counts_with(setting.as_deref().map(|value| value.to_string_lossy()).as_deref(), engine_vram, roomy)
+}
+
 fn parse_counts(setting: Option<&str>, engine_vram: u64) -> Result<[usize; 3]> {
-    let Some(setting) = setting else { return Ok(if engine_vram >= ROOMY_BYTES { RESIDENT_ROOMY } else { RESIDENT }) };
+    parse_counts_with(setting, engine_vram, RESIDENT_ROOMY)
+}
+
+fn parse_counts_with(setting: Option<&str>, engine_vram: u64, roomy: [usize; 3]) -> Result<[usize; 3]> {
+    let Some(setting) = setting else { return Ok(if engine_vram >= ROOMY_BYTES { roomy } else { RESIDENT }) };
     if setting.trim() == "all" {
         return Ok([EXPERTS; 3]);
     }
@@ -207,6 +222,8 @@ struct Part {
     positions: Buffer,
     inject_positions: Buffer,
     encoded: Buffer,
+    anchor_embed: Buffer,
+    noise_embed: Buffer,
     scratch: Buffer,
 }
 
@@ -243,10 +260,8 @@ pub struct Drafter {
     ran: HashSet<u64>,
     /// The target's token embedding rows, decoded on the host.
     embed_kind: u32,
-    /// The embedding of the noise token every slot after the anchor's starts from (decoded once), and
-    /// the block's rows as the last draft laid them out (kept for the allocation).
-    noise: Vec<f32>,
-    stream_rows: Vec<f32>,
+    /// Scratch buffer for decoding one anchor embedding row on the host.
+    anchor_row: Vec<f32>,
 }
 
 /// A draft: its tokens and DSpark's confidence in each; for tokens the head drew, each one's probability under the
@@ -386,12 +401,16 @@ impl Part {
             let out_a = t("attn_output_a.weight", 8, &[HEADS / GROUPS * HEAD_DIM, GROUPS * OUT_RANK])?;
             let out_b = t("attn_output_b.weight", 8, &[GROUPS * OUT_RANK, WIDTH])?;
             let sinks = t("attn_sinks.weight", 0, &[HEADS])?;
+            let q_b_buf = gpu.upload_bytes(rows(&q_b, index * heads * HEAD_DIM, heads * HEAD_DIM)?)?;
+            let _ = gpu.repack_q8_soa(&q_b_buf, (heads * HEAD_DIM) as u64, Q_RANK as u64);
+            let out_b_buf = gpu.upload_bytes(&columns(8, WIDTH, GROUPS * OUT_RANK, out_b.data, index * groups * OUT_RANK, groups * OUT_RANK)?)?;
+            let _ = gpu.repack_q8_soa(&out_b_buf, WIDTH as u64, (groups * OUT_RANK) as u64);
             stages.push(Stage {
                 q_a: whole(gpu, "attn_q_a.weight", 8, &[WIDTH, Q_RANK])?,
-                q_b: gpu.upload_bytes(rows(&q_b, index * heads * HEAD_DIM, heads * HEAD_DIM)?)?,
+                q_b: q_b_buf,
                 kv: whole(gpu, "attn_kv.weight", 8, &[WIDTH, HEAD_DIM])?,
                 out_a: gpu.upload_bytes(rows(&out_a, index * groups * OUT_RANK, groups * OUT_RANK)?)?,
-                out_b: gpu.upload_bytes(&columns(8, WIDTH, GROUPS * OUT_RANK, out_b.data, index * groups * OUT_RANK, groups * OUT_RANK)?)?,
+                out_b: out_b_buf,
                 attn_norm: whole(gpu, "attn_norm.weight", 0, &[WIDTH])?,
                 ffn_norm: whole(gpu, "ffn_norm.weight", 0, &[WIDTH])?,
                 q_a_norm: whole(gpu, "attn_q_a_norm.weight", 0, &[Q_RANK])?,
@@ -456,6 +475,8 @@ impl Part {
             positions: floats(gpu, s)?,
             inject_positions: floats(gpu, RING)?,
             encoded: floats(gpu, RING * WIDTH)?,
+            anchor_embed: floats(gpu, WIDTH)?,
+            noise_embed: floats(gpu, WIDTH)?,
             scratch: gpu.buffer(64 << 20)?,
         };
         let first: Vec<f32> = (0..s * HC).map(|at| if at % HC == 0 { 1.0 } else { 0.0 }).collect();
@@ -490,14 +511,17 @@ impl Part {
         gpu.hc_step(expansion, stream.base(), Some((s.hc_attn[0].base().cast_const(), s.hc_attn[1].base().cast_const(),
                     s.hc_attn[2].base().cast_const(), pre_a.base(), post_a.base(), comb_a.base())), SINKHORN, HC_EPS, NORM_EPS,
                     pre.base().cast_const(), s.attn_norm.base().cast_const(), rows, hc, w, &self.hc_workspace, self.x.base(), None)?;
-        // q (no per-head norm) and the block's kv, rotated at the block's positions
+        // q (no per-head norm) and the block's kv, rotated at the block's positions; q_a and kv share self.x
         let positions = self.positions.slice(0, rows * 4);
         let q_width = self.heads * HEAD_DIM;
-        self.linear(gpu, &s.q_a, 8, Q_RANK, WIDTH, self.x.base(), self.q_a.base(), block)?;
+        let q_a_kv = [
+            Linear { weights: s.q_a, kind: 8, rows: Q_RANK as u64, cols: WIDTH as u64, first_row: 0, input: self.x.base() as *const c_void, output: self.q_a.base() },
+            Linear { weights: s.kv, kind: 8, rows: HEAD_DIM as u64, cols: WIDTH as u64, first_row: 0, input: self.x.base() as *const c_void, output: self.kv.base() },
+        ];
+        gpu.linears(&q_a_kv, rows, 0, 0, &self.scratch)?;
         gpu.rms_norm(self.q_a.base(), &s.q_a_norm, rows, Q_RANK as u64, NORM_EPS, self.q_a.base())?;
         self.linear(gpu, &s.q_b, 8, q_width, Q_RANK, self.q_a.base(), self.q.base(), block)?;
         gpu.rope(self.q.base(), rows, self.heads as u64, HEAD_DIM as u64, ROPE as u64, &positions, &self.frequencies, false)?;
-        self.linear(gpu, &s.kv, 8, HEAD_DIM, WIDTH, self.x.base(), self.kv.base(), block)?;
         gpu.rms_norm(self.kv.base(), &s.kv_norm, rows, HEAD_DIM as u64, NORM_EPS, self.kv.base())?;
         gpu.rope(self.kv.base(), rows, 1, HEAD_DIM as u64, ROPE as u64, &positions, &self.frequencies, false)?;
         // (the anchor's position read from the block's positions, as a replayed graph needs it)
@@ -579,7 +603,7 @@ pub fn footprint(index: usize, devices: usize, vocabulary: usize, resident: [usi
     let coefficients = 3 * floats(2 * s * HC + s * HC * HC);
     total += bytes(8, WIDTH, FEATURES) + floats(2 * WIDTH + ROPE / 2) + coefficients + floats(s * HC);
     total += floats(2 * s * HC * WIDTH + 5 * s * WIDTH + s * Q_RANK + 2 * s * heads * HEAD_DIM + s * HEAD_DIM + s * groups * OUT_RANK);
-    total += floats(s * HC_STEP_VALUES + s * EXPERTS + 4 * s * USED + s * USED * ffn + s * head_rows + s + RING + RING * WIDTH) + (64 << 20);
+    total += floats(s * HC_STEP_VALUES + s * EXPERTS + 4 * s * USED + s * USED * ffn + s * head_rows + s + RING + RING * WIDTH + 2 * WIDTH) + (64 << 20);
     if index == 0 {
         total += 2 * bytes(30, MARKOV, vocabulary) + floats(WIDTH + MARKOV + 2 * s * vocabulary + 2 * s + 2);
         total += floats(s * (vocabulary - head_rows).max(1));
@@ -606,17 +630,26 @@ impl Drafter {
         if first_row != vocabulary {
             return Err(format!("the target's head has {first_row} rows, not {vocabulary}"));
         }
+        let table = target.tensor("token_embd.weight")?;
+        let embed_kind = table.kind;
+        let embed_row_bytes = table.data.len() / vocabulary;
+        let mut noise = Vec::with_capacity(WIDTH);
+        formats::decode_into(embed_kind, &table.data[NOISE as usize * embed_row_bytes..(NOISE as usize + 1) * embed_row_bytes], &mut noise)?;
         let mut parts = Vec::new();
         for (index, device) in devices.iter_mut().enumerate() {
-            parts.push(Part::load(device.gpu, draft, index, count, device.head_rows, counts, ranking)?);
+            let part = Part::load(device.gpu, draft, index, count, device.head_rows, counts, ranking)?;
+            device.gpu.write_buffer(&part.noise_embed, 0, &noise)?;
+            parts.push(part);
         }
         let gpu = &mut *devices[0].gpu;
         let head_rows = devices[0].head_rows;
         let floats = |gpu: &mut Backend, count: usize| gpu.buffer((count * 4) as u64);
+        let markov_w1 = upload_q8(gpu, draft, "markov_w1.weight", &[MARKOV, vocabulary])?;
+        let markov_w2 = upload_q8(gpu, draft, "markov_w2.weight", &[MARKOV, vocabulary])?;
+        let _ = gpu.repack_q8_soa(&markov_w2, vocabulary as u64, MARKOV as u64);
         Ok(Drafter {
             parts,
-            markov: [upload_q8(gpu, draft, "markov_w1.weight", &[MARKOV, vocabulary])?,
-                     upload_q8(gpu, draft, "markov_w2.weight", &[MARKOV, vocabulary])?],
+            markov: [markov_w1, markov_w2],
             confidence: upload(gpu, draft, "conf_proj.weight", 0, &[WIDTH + MARKOV, 1])?,
             logits: floats(gpu, MAX_SLOTS * vocabulary)?,
             tail: floats(gpu, MAX_SLOTS * (vocabulary - head_rows).max(1))?,
@@ -627,9 +660,8 @@ impl Drafter {
             vocabulary,
             held: History::new(),
             ran: HashSet::new(),
-            embed_kind: target.tensor("token_embd.weight")?.kind,
-            noise: Vec::new(),
-            stream_rows: Vec::new(),
+            embed_kind,
+            anchor_row: Vec::with_capacity(WIDTH),
         })
     }
 
@@ -787,75 +819,101 @@ impl Drafter {
             return Err(format!("DSpark's history lacks position {at} (a draft at {position})"));
         }
         let block = Block { rows: slots as u64, position, history };
-        // the block's embeddings, repeated into the hc copies
+        // Upload only the single anchor embedding row (20 KB instead of slots*4*20 KB) and expand
+        // [anchor x HC, noise x (slots-1)*HC] on the GPU via repeat_rows (inside the body graph).
         let table = embed.tensor("token_embd.weight")?;
         let bytes = table.data.len() / self.vocabulary;
-        let decode = |token: usize, row: &mut Vec<f32>| {
-            row.clear();
-            formats::decode_into(self.embed_kind, &table.data[token * bytes..(token + 1) * bytes], row)
-        };
-        if self.noise.is_empty() {
-            decode(NOISE as usize, &mut self.noise)?;
-        }
-        let (mut stream, mut row) = (std::mem::take(&mut self.stream_rows), Vec::with_capacity(WIDTH));
-        stream.clear();
-        decode(anchor as usize, &mut row)?;
-        for _ in 0..HC {
-            stream.extend_from_slice(&row);
-        }
-        for _ in 1..slots {
-            for _ in 0..HC {
-                stream.extend_from_slice(&self.noise);
-            }
-        }
+        let mut anchor_row = std::mem::take(&mut self.anchor_row);
+        anchor_row.clear();
+        formats::decode_into(self.embed_kind, &table.data[anchor as usize * bytes..(anchor as usize + 1) * bytes], &mut anchor_row)?;
         let positions: Vec<i32> = (position..position + slots).map(|at| at as i32).collect();
         for (part, device) in self.parts.iter().zip(devices.iter_mut()) {
-            device.gpu.write_buffer(&part.stream[0], 0, &stream)?;
+            device.gpu.write_buffer(&part.anchor_embed, 0, &anchor_row)?;
             device.gpu.write_buffer(&part.positions, 0, &positions)?;
         }
-        self.stream_rows = stream;
-        // A block after a full history repeats its shape: each part between the devices' sums (and a
-        // stage's routes apart from its experts) replays from a graph (recorded the second time it
-        // runs), reading the anchor's position and token from the devices.
+        self.anchor_row = anchor_row;
         let full = history == RING;
         let key = |segment: u64| full.then_some(GRAPHS | segment << 8 | slots as u64);
-        // (the attention's pre-mix: copy 0 for the first stage, the previous stage's FFN pre after)
-        let mut previous: Option<usize> = None;
-        for stage in 0..self.parts[0].stages.len() {
-            let ffn = 1 + stage % 2;
-            let (attention, routes, experts) = (key(3 * stage as u64), key(3 * stage as u64 + 1), key(3 * stage as u64 + 2));
-            let ran = self.ran(attention);
-            for (part, device) in self.parts.iter().zip(devices.iter_mut()) {
-                replay(device.gpu, attention, ran, |gpu| part.attention(gpu, stage, previous, &block))?;
-            }
-            self.sum(devices, 0, &block)?;
-            // (the routes and the experts apart: a seam where experts that are not resident would be
-            // fetched)
-            let ran = self.ran(routes);
-            for (part, device) in self.parts.iter().zip(devices.iter_mut()) {
-                replay(device.gpu, routes, ran, |gpu| part.route(gpu, stage, ffn, &block))?;
-            }
-            let ran = self.ran(experts);
-            for (part, device) in self.parts.iter().zip(devices.iter_mut()) {
-                replay(device.gpu, experts, ran, |gpu| part.experts(gpu, stage, &block))?;
-            }
-            self.sum(devices, 1, &block)?;
-            previous = Some(ffn);
-        }
-        // the last FFN's pre-mix collapses the block (the confidence head reads it un-normed); each
-        // device's rows of the logits, gathered on the first
-        let last = previous.ok_or("DSpark has no stages")?;
         let (vocabulary, rows) = (self.vocabulary, block.rows);
-        let (head, ran) = (key(9), self.ran(key(9)));
-        for (index, (part, device)) in self.parts.iter().zip(devices.iter_mut()).enumerate() {
-            let (weights, kind, head_rows, head_first) = (device.head, device.head_kind, device.head_rows, device.head_first);
-            let (output, stride) = if index == 0 { (self.logits.at(head_first), vocabulary) } else { (part.head_out.base(), 0) };
-            replay(device.gpu, head, ran, |gpu| {
-                part.expand(gpu, last, &block)?;
-                gpu.hc_collapse(part.stream[0].base(), part.coefficients[last][0].base(), rows, HC as u64, WIDTH as u64, part.collapsed.base())?;
-                gpu.rms_norm(part.collapsed.base(), &part.output_norm, rows, WIDTH as u64, NORM_EPS, part.x.base())?;
-                gpu.linear(&weights, kind, head_rows as u64, WIDTH as u64, 0, part.x.base(), 0, rows, output, stride as u64, &part.scratch)
-            })?;
+        let stages_count = self.parts[0].stages.len();
+        let can_merge = full && (devices.len() == 1 || (devices.len() == 2 && devices[0].gpu.has_link_sums() && devices[1].gpu.has_link_sums()));
+        if can_merge {
+            // All three stages, device-linked sums, and the head projection in one graph per GPU.
+            let body_key = key(12);
+            let ran = self.ran(body_key);
+            let linked = devices.len() == 2;
+            for (index, (part, device)) in self.parts.iter().zip(devices.iter_mut()).enumerate() {
+                let (weights, kind, head_rows, head_first) = (device.head, device.head_kind, device.head_rows, device.head_first);
+                let (output, stride) = if index == 0 { (self.logits.at(head_first), vocabulary) } else { (part.head_out.base(), 0) };
+                replay(device.gpu, body_key, ran, |gpu| {
+                    gpu.repeat_rows(part.anchor_embed.base() as *const c_void, 1, HC as u64, WIDTH as u64, part.stream[0].base())?;
+                    if slots > 1 {
+                        gpu.repeat_rows(part.noise_embed.base() as *const c_void, 1, ((slots - 1) * HC) as u64, WIDTH as u64, part.stream[0].at(HC * WIDTH))?;
+                    }
+                    let mut previous: Option<usize> = None;
+                    for stage in 0..stages_count {
+                        let ffn = 1 + stage % 2;
+                        part.attention(gpu, stage, previous, &block)?;
+                        if linked {
+                            gpu.link_sum(part.parts[0].base() as *const c_void, rows * WIDTH as u64, part.out.base(), false)?;
+                        }
+                        part.route(gpu, stage, ffn, &block)?;
+                        part.experts(gpu, stage, &block)?;
+                        if linked {
+                            gpu.link_sum(part.parts[1].base() as *const c_void, rows * WIDTH as u64, part.out.base(), false)?;
+                        }
+                        previous = Some(ffn);
+                    }
+                    let last = previous.ok_or("DSpark has no stages")?;
+                    part.expand(gpu, last, &block)?;
+                    gpu.hc_collapse(part.stream[0].base(), part.coefficients[last][0].base(), rows, HC as u64, WIDTH as u64, part.collapsed.base())?;
+                    gpu.rms_norm(part.collapsed.base(), &part.output_norm, rows, WIDTH as u64, NORM_EPS, part.x.base())?;
+                    gpu.linear(&weights, kind, head_rows as u64, WIDTH as u64, 0, part.x.base(), 0, rows, output, stride as u64, &part.scratch)
+                })?;
+            }
+            if linked {
+                let gpus: Vec<&Backend> = devices.iter().map(|device| &*device.gpu).collect();
+                ops::flush_devices(&gpus)?;
+            }
+        } else {
+            for (part, device) in self.parts.iter().zip(devices.iter_mut()) {
+                device.gpu.repeat_rows(part.anchor_embed.base() as *const c_void, 1, HC as u64, WIDTH as u64, part.stream[0].base())?;
+                if slots > 1 {
+                    device.gpu.repeat_rows(part.noise_embed.base() as *const c_void, 1, ((slots - 1) * HC) as u64, WIDTH as u64, part.stream[0].at(HC * WIDTH))?;
+                }
+            }
+            let mut previous: Option<usize> = None;
+            for stage in 0..stages_count {
+                let ffn = 1 + stage % 2;
+                let (attention, routes, experts) = (key(3 * stage as u64), key(3 * stage as u64 + 1), key(3 * stage as u64 + 2));
+                let ran = self.ran(attention);
+                for (part, device) in self.parts.iter().zip(devices.iter_mut()) {
+                    replay(device.gpu, attention, ran, |gpu| part.attention(gpu, stage, previous, &block))?;
+                }
+                self.sum(devices, 0, &block)?;
+                let ran = self.ran(routes);
+                for (part, device) in self.parts.iter().zip(devices.iter_mut()) {
+                    replay(device.gpu, routes, ran, |gpu| part.route(gpu, stage, ffn, &block))?;
+                }
+                let ran = self.ran(experts);
+                for (part, device) in self.parts.iter().zip(devices.iter_mut()) {
+                    replay(device.gpu, experts, ran, |gpu| part.experts(gpu, stage, &block))?;
+                }
+                self.sum(devices, 1, &block)?;
+                previous = Some(ffn);
+            }
+            let last = previous.ok_or("DSpark has no stages")?;
+            let (head, ran) = (key(9), self.ran(key(9)));
+            for (index, (part, device)) in self.parts.iter().zip(devices.iter_mut()).enumerate() {
+                let (weights, kind, head_rows, head_first) = (device.head, device.head_kind, device.head_rows, device.head_first);
+                let (output, stride) = if index == 0 { (self.logits.at(head_first), vocabulary) } else { (part.head_out.base(), 0) };
+                replay(device.gpu, head, ran, |gpu| {
+                    part.expand(gpu, last, &block)?;
+                    gpu.hc_collapse(part.stream[0].base(), part.coefficients[last][0].base(), rows, HC as u64, WIDTH as u64, part.collapsed.base())?;
+                    gpu.rms_norm(part.collapsed.base(), &part.output_norm, rows, WIDTH as u64, NORM_EPS, part.x.base())?;
+                    gpu.linear(&weights, kind, head_rows as u64, WIDTH as u64, 0, part.x.base(), 0, rows, output, stride as u64, &part.scratch)
+                })?;
+            }
         }
         // The others' columns come over whole, into a buffer of their own that the Markov head reads
         // beside the first device's (one copy for the second device alone: its rows are the columns
@@ -1081,7 +1139,10 @@ impl Policy {
             let seen = (accepted as f64 / expected).min(1.5);
             self.skill += (seen - self.skill) * (0.1 * expected).min(0.25);
         }
-        self.save((1 + accepted) as f64 * self.unit_ms - self.pass_ms - self.draft_ms);
+        // Clamp a single cold drive-read stall (matching Policy::passed's 2x clamp) so one slow
+        // pass does not falsely trigger PAUSE_ROUNDS while drafts are matching.
+        let pass_ms = self.pass_ms.min(2.0 * self.unit_ms * self.cost(width + 1));
+        self.save((1 + accepted) as f64 * self.unit_ms - pass_ms - self.draft_ms);
     }
 
     fn save(&mut self, milliseconds: f64) {

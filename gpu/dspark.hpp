@@ -16,11 +16,97 @@ __global__ void dspark_features(const float* hidden, const void* w1, bool w1_q8,
         } else features[col] = __uint_as_float(uint32_t(static_cast<const uint16_t*>(w1)[size_t(previous) * rank + at]) << 16);
     }
 }
-// out += the body's logits, which lie in two parts: the columns below `split` in `body`, the others in `tail`
-// (rows of count - split): the devices that computed the logits' columns apart each have their own rows.
-__global__ void dspark_add_kernel(const float* body, const float* tail, size_t split, size_t count, float* out) { SD_KERNEL_ACQUIRE;
-    const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (index < count) out[index] += index < split ? body[index] : tail[index - split];
+// Fused body-logit addition + chunked argmax (replaces dspark_add_kernel + row_argmax_chunks, saving a full-vocab pass).
+__global__ void dspark_add_argmax_chunks(const float* body, const float* tail, size_t split, size_t count, float* out,
+                                         float* best_values, uint32_t* best_indices) { SD_KERNEL_ACQUIRE;
+    const size_t per = (count + argmax_chunks - 1) / argmax_chunks, first = blockIdx.x * per, last = std::min(count, first + per);
+    float best = -INFINITY; uint32_t index = UINT32_MAX;
+    for (size_t i = first + threadIdx.x; i < last; i += blockDim.x) {
+        const float val = out[i] + (i < split ? body[i] : tail[i - split]);
+        out[i] = val;
+        if (val > best || (val == best && uint32_t(i) < index)) { best = val; index = uint32_t(i); }
+    }
+    __shared__ float shared_values[256]; __shared__ uint32_t shared_indices[256];
+    argmax_reduce(best, index, shared_values, shared_indices);
+    if (threadIdx.x == 0) { best_values[blockIdx.x] = best; best_indices[blockIdx.x] = index; }
+}
+// Fused body-logit addition + chunked Gumbel-max sampling (with optional online softmax max/sum for draw probability).
+__global__ void dspark_add_sample_chunks(const float* body, const float* tail, size_t split, size_t count, float* out,
+                                         const uint32_t* sample_at, uint32_t salt, float* best_values, uint32_t* best_indices,
+                                         float* chunk_max, float* chunk_sum) { SD_KERNEL_ACQUIRE;
+    const float inv_t = __uint_as_float(sample_at[0]);
+    const uint64_t seed = uint64_t(sample_at[1]) | uint64_t(sample_at[2]) << 32;
+    const size_t per = (count + argmax_chunks - 1) / argmax_chunks, first = blockIdx.x * per, last = std::min(count, first + per);
+    float best = -INFINITY; uint32_t index = UINT32_MAX;
+    float lmax = -INFINITY, lsum = 0.0f;
+    for (size_t i = first + threadIdx.x; i < last; i += blockDim.x) {
+        const float val = out[i] + (i < split ? body[i] : tail[i - split]);
+        out[i] = val;
+        const float scaled = val * inv_t;
+        const float g = inv_t != 0.0f ? scaled + gumbel_noise(seed, salt, i) : val;
+        if (g > best || (g == best && uint32_t(i) < index)) { best = g; index = uint32_t(i); }
+        if (chunk_max) {
+            if (scaled > lmax) { lsum = lsum * expf(lmax - scaled) + 1.0f; lmax = scaled; }
+            else if (isfinite(scaled)) { lsum += expf(scaled - lmax); }
+        }
+    }
+    __shared__ float shared_values[256]; __shared__ uint32_t shared_indices[256];
+    argmax_reduce(best, index, shared_values, shared_indices);
+    if (threadIdx.x == 0) { best_values[blockIdx.x] = best; best_indices[blockIdx.x] = index; }
+    if (!chunk_max) return;
+    __syncthreads();
+    shared_values[threadIdx.x] = lmax;
+    __syncthreads();
+    for (unsigned offset = 128; offset; offset /= 2) {
+        if (threadIdx.x < offset) shared_values[threadIdx.x] = fmaxf(shared_values[threadIdx.x], shared_values[threadIdx.x + offset]);
+        __syncthreads();
+    }
+    const float bmax = shared_values[0];
+    __syncthreads();
+    shared_values[threadIdx.x] = (lmax == -INFINITY || !isfinite(bmax)) ? 0.0f : lsum * expf(lmax - bmax);
+    __syncthreads();
+    for (unsigned offset = 128; offset; offset /= 2) {
+        if (threadIdx.x < offset) shared_values[threadIdx.x] += shared_values[threadIdx.x + offset];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) { chunk_max[blockIdx.x] = bmax; chunk_sum[blockIdx.x] = shared_values[0]; }
+}
+__global__ void dspark_sample_prob_finish(const float* out, size_t count, const uint32_t* sample_at,
+                                          const float* best_values, const uint32_t* best_indices,
+                                          const float* chunk_max, const float* chunk_sum,
+                                          int32_t* token_out, float* prob_out) { SD_KERNEL_ACQUIRE;
+    float best = -INFINITY; uint32_t index = UINT32_MAX;
+    float cmax = -INFINITY, csum = 0.0f;
+    if (threadIdx.x < argmax_chunks) {
+        best = best_values[threadIdx.x]; index = best_indices[threadIdx.x];
+        cmax = chunk_max[threadIdx.x]; csum = chunk_sum[threadIdx.x];
+    }
+    __shared__ float shared_values[256]; __shared__ uint32_t shared_indices[256];
+    argmax_reduce(best, index, shared_values, shared_indices);
+    const int32_t chosen = int32_t(index);
+    __syncthreads();
+    shared_values[threadIdx.x] = cmax;
+    __syncthreads();
+    for (unsigned offset = 128; offset; offset /= 2) {
+        if (threadIdx.x < offset) shared_values[threadIdx.x] = fmaxf(shared_values[threadIdx.x], shared_values[threadIdx.x + offset]);
+        __syncthreads();
+    }
+    const float gmax = shared_values[0];
+    __syncthreads();
+    shared_values[threadIdx.x] = (cmax == -INFINITY || !isfinite(gmax)) ? 0.0f : csum * expf(cmax - gmax);
+    __syncthreads();
+    for (unsigned offset = 128; offset; offset /= 2) {
+        if (threadIdx.x < offset) shared_values[threadIdx.x] += shared_values[threadIdx.x + offset];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        token_out[0] = chosen;
+        const float gsum = shared_values[0];
+        const float inv_t = __uint_as_float(sample_at[0]);
+        const float p = (chosen >= 0 && size_t(chosen) < count && isfinite(gsum) && gsum > 0.0f)
+            ? expf(out[chosen] * inv_t - gmax) / gsum : 0.0f;
+        prob_out[0] = isfinite(p) ? p : 0.0f;
+    }
 }
 __global__ void dspark_finish(const int32_t* tokens, float* confidences, size_t slots, size_t vocabulary,
                               float threshold, size_t minimum, uint32_t* count) { SD_KERNEL_ACQUIRE;
@@ -53,7 +139,6 @@ int sd_op_dspark_head(void* handle, const float* body, const float* body_tail, u
     const size_t needed = checked_sum({partial_offset, 2 * argmax_chunks * 4});
     if (scratch_bytes < needed) throw std::runtime_error("DSpark head scratch is too small");
     const unsigned feature_blocks = checked_blocks(features);
-    const unsigned logit_blocks = checked_blocks(size_t(vocabulary));
     op_span(value, body, checked_floats({slots, vocabulary}), "DSpark body logits");
     if (body_tail) op_span(value, body_tail, checked_floats({slots, vocabulary - tail_first}), "DSpark body logits' tail");
     op_span(value, hidden, checked_floats({slots, width}), "DSpark collapsed hidden");
@@ -78,18 +163,35 @@ int sd_op_dspark_head(void* handle, const float* body, const float* body_tail, u
     if (sample_at) op_span(value, sample_at, 16, "DSpark sampling parameters");
     if (probabilities) op_span(value, probabilities, checked_floats({slots}), "DSpark draw probabilities");
     auto* partial = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(scratch) + partial_offset);
+    auto* partial_indices = reinterpret_cast<uint32_t*>(partial + argmax_chunks);
+    const bool fused_prob = probabilities && scratch_bytes >= checked_sum({partial_offset, 4 * argmax_chunks * 4});
+    float* chunk_max = fused_prob ? partial + 2 * argmax_chunks : nullptr;
+    float* chunk_sum = fused_prob ? partial + 3 * argmax_chunks : nullptr;
     const size_t tail_split = body_tail ? size_t(tail_first) : size_t(vocabulary);
     for (size_t slot = 0; slot < slots; ++slot) {
         float* feature = scratch + slot * features;
+        float* slot_logits = logits + slot * vocabulary;
+        const float* slot_body = body + slot * vocabulary;
+        const float* slot_tail = body_tail ? body_tail + slot * (vocabulary - tail_first) : nullptr;
         dspark_features<<<feature_blocks, 256, 0, value.stream>>>(hidden, w1, w1_q8, tokens,
             slot, size_t(vocabulary), size_t(rank), size_t(width), anchor, anchor_at, feature);
         op_linear(value, static_cast<const uint8_t*>(w2), w2_q8 ? 8 : 30, size_t(vocabulary), size_t(rank), 0,
-                  feature + width, 0, 1, logits + slot * vocabulary, 0, nullptr, 0);
-        dspark_add_kernel<<<logit_blocks, 256, 0, value.stream>>>(body + slot * vocabulary,
-            body_tail ? body_tail + slot * (vocabulary - tail_first) : nullptr, tail_split, size_t(vocabulary), logits + slot * vocabulary);
-        if (sample_at) row_sample(value, logits + slot * vocabulary, 1, size_t(vocabulary), 0, sample_at, uint32_t(slot), partial, tokens + slot);
-        else row_argmax(value, logits + slot * vocabulary, 1, size_t(vocabulary), 0, partial, tokens + slot);
-        if (probabilities) row_draw_probability(value, logits + slot * vocabulary, size_t(vocabulary), tokens + slot, sample_at, partial, probabilities + slot);
+                  feature + width, 0, 1, slot_logits, 0, nullptr, 0);
+        if (sample_at) {
+            dspark_add_sample_chunks<<<argmax_chunks, 256, 0, value.stream>>>(slot_body, slot_tail, tail_split,
+                size_t(vocabulary), slot_logits, sample_at, uint32_t(slot), partial, partial_indices, chunk_max, chunk_sum);
+            if (fused_prob) {
+                dspark_sample_prob_finish<<<1, 256, 0, value.stream>>>(slot_logits, size_t(vocabulary), sample_at,
+                    partial, partial_indices, chunk_max, chunk_sum, tokens + slot, probabilities + slot);
+            } else {
+                row_argmax_finish<<<1, 256, 0, value.stream>>>(partial, partial_indices, tokens + slot);
+                if (probabilities) row_draw_probability(value, slot_logits, size_t(vocabulary), tokens + slot, sample_at, partial, probabilities + slot);
+            }
+        } else {
+            dspark_add_argmax_chunks<<<argmax_chunks, 256, 0, value.stream>>>(slot_body, slot_tail, tail_split,
+                size_t(vocabulary), slot_logits, partial, partial_indices);
+            row_argmax_finish<<<1, 256, 0, value.stream>>>(partial, partial_indices, tokens + slot);
+        }
     }
     for (size_t first = 0; first < slots; first += size_t(gemv_max_vectors)) {
         const size_t steps = std::min(slots - first, size_t(gemv_max_vectors));

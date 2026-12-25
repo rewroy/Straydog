@@ -884,7 +884,7 @@ fn open_dspark(root: &Path, id: bundle::Id, data_dir: &Path, target: &Pinned, gr
     let directory = path.parent().ok_or("the DSpark drafter has no directory")?;
     let files = Pinned::open(directory, data_dir, &source.pins()).map_err(|error| format!("DSpark drafter: {error}"))?;
     Dspark::from_headers(&files.header, &target.header).map_err(|error| format!("DSpark drafter: {error}"))?;
-    let resident = drafter::resident_counts(groups[engine].0.iter().map(|&device| vram(device)).sum())?;
+    let resident = drafter::resident_counts_for(groups[engine].0.iter().map(|&device| vram(device)).sum(), &files.header)?;
     Ok(Some((files, DsparkPlan { engine, resident })))
 }
 
