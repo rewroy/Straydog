@@ -1261,6 +1261,101 @@ struct GuardedOutcome {
     closed_again: bool,
 }
 
+/// Explicit session-owned state for loop-guarded generation, modeling the `Decode -> Prefill`
+/// retry transition cleanly when a repeating block is detected.
+struct GuardedState {
+    prompt_ids: Vec<u32>,
+    max_new: usize,
+    guarding: bool,
+    token_bytes: Arc<TokenBytes>,
+    places_kind: PlacesKind,
+    close_ends: Option<u32>,
+    guard: LoopGuard,
+    reply: Vec<u32>,
+    waiting: Vec<u32>,
+    sent: usize,
+    prompt: Vec<u32>,
+    going_on: bool,
+    loops: usize,
+    loop_dropped: usize,
+    constraint: Option<Constraint>,
+}
+
+impl GuardedState {
+    fn new(
+        prompt_ids: &[u32],
+        max_new: usize,
+        guarding: bool,
+        token_bytes: &Arc<TokenBytes>,
+        places_kind: PlacesKind,
+        close_ends: Option<u32>,
+        constraint: Option<Constraint>,
+    ) -> Self {
+        Self {
+            prompt_ids: prompt_ids.to_vec(),
+            max_new,
+            guarding,
+            token_bytes: Arc::clone(token_bytes),
+            places_kind,
+            close_ends,
+            guard: LoopGuard::new(),
+            reply: Vec::new(),
+            waiting: Vec::new(),
+            sent: 0,
+            prompt: prompt_ids.to_vec(),
+            going_on: false,
+            loops: 0,
+            loop_dropped: 0,
+            constraint,
+        }
+    }
+
+    /// Transition from `Decode` back to `Prefill` after a repeating block `(keep, period)` is
+    /// detected: drops unsent copies, truncates reply/guard state, rebuilds and advances the
+    /// constraint with a temporary ban on the loop-opening token. Returns `Ok(true)` to resume
+    /// from the updated `self.prompt`, or `Ok(false)` to terminate the reply.
+    fn transition_decode_to_prefill(
+        &mut self,
+        keep: usize,
+        period: usize,
+        cancelled: &dyn Fn() -> bool,
+        build_constraint: &mut impl FnMut() -> Result<Option<Constraint>, String>,
+    ) -> Result<bool, String> {
+        let cut = keep.max(self.sent);
+        let refused = self.reply.get(cut).copied();
+        self.loops += 1;
+        self.loop_dropped += self.reply.len() - cut;
+        eprintln!(
+            "Straydog loop guard: a loop of {period}-token blocks from token {} of the reply; {} tokens let go{}",
+            keep - period,
+            self.reply.len() - cut,
+            if self.loops == LOOPS_ENDING { ", the reply ends" } else { "" }
+        );
+        self.reply.truncate(cut);
+        self.waiting.clear();
+        self.guard.truncate(cut);
+        if self.loops == LOOPS_ENDING || cut >= self.max_new || cancelled() {
+            return Ok(false);
+        }
+        self.constraint = build_constraint()?;
+        if let Some(held) = self.constraint.as_mut() {
+            for &token in &self.reply {
+                held.advance(token);
+            }
+        }
+        if let Some(refused) = refused {
+            let steps = (2 * period).max(32) as u32;
+            match self.constraint.as_mut() {
+                Some(held) => held.ban(refused, steps),
+                None => self.constraint = Some(Constraint::banning(Arc::clone(&self.token_bytes), refused, steps)),
+            }
+        }
+        self.prompt = self.prompt_ids.iter().chain(&self.reply).copied().collect();
+        self.going_on = true;
+        Ok(true)
+    }
+}
+
 /// Drive generation under [`LoopGuard`]: tokens of a repeating run wait here so that a loop's extra copies never reach the
 /// client. Once a loop is seen, generation stops, the unsent copies are dropped, the constraint is rebuilt and replayed over
 /// the kept prefix (preserving `Constraint::closing_once` and request constraints), the loop-opening token is banned, and
@@ -1279,37 +1374,35 @@ fn generate_guarded(
     places_kind: PlacesKind,
     close_ends: Option<u32>,
     cancelled: &dyn Fn() -> bool,
-    mut constraint: Option<Constraint>,
+    constraint: Option<Constraint>,
     mut build_constraint: impl FnMut() -> Result<Option<Constraint>, String>,
     mut generate_attempt: impl FnMut(&[u32], usize, bool, &dyn Fn() -> bool, &mut dyn FnMut(u32), Option<&mut Constraint>) -> Result<(), String>,
     mut emit_token: impl FnMut(u32),
 ) -> Result<GuardedOutcome, String> {
-    let mut guard = LoopGuard::new();
-    let (mut reply, mut waiting, mut sent): (Vec<u32>, Vec<u32>, usize) = (Vec::new(), Vec::new(), 0);
-    let (mut prompt, mut going_on) = (prompt_ids.to_vec(), false);
+    let mut state = GuardedState::new(prompt_ids, max_new, guarding, token_bytes, places_kind, close_ends, constraint);
     let looped = AtomicBool::new(false);
     let closed_again = AtomicBool::new(false);
-    let (mut loops, mut loop_dropped) = (0usize, 0usize);
     loop {
         let stop = || cancelled() || looped.load(Ordering::SeqCst) || closed_again.load(Ordering::SeqCst);
-        let mut places = ReplyPlaces::from_reply(places_kind, &reply, token_bytes);
+        let mut places = ReplyPlaces::from_reply(state.places_kind, &state.reply, &state.token_bytes);
         // (the answer's tokens so far that are not whitespace alone: those after the reply's first `close_ends`; the line breaks
         //  before a tool call's opening are none)
-        let worded = |token: u32| !token_bytes.bytes_of(token).iter().all(u8::is_ascii_whitespace);
-        let mut answered = close_ends.and_then(|close| reply.iter().position(|&token| token == close))
-            .map_or(0, |at| reply[at + 1..].iter().filter(|&&token| worded(token)).count());
+        let worded = |token: u32| !state.token_bytes.bytes_of(token).iter().all(u8::is_ascii_whitespace);
+        let mut answered = state.close_ends.and_then(|close| state.reply.iter().position(|&token| token == close))
+            .map_or(0, |at| state.reply[at + 1..].iter().filter(|&&token| worded(token)).count());
         let mut found: Option<(usize, usize)> = None;
+        let remaining = state.max_new - state.reply.len();
         let attempt = generate_attempt(
-            &prompt,
-            max_new - reply.len(),
-            going_on,
+            &state.prompt,
+            remaining,
+            state.going_on,
             &stop,
             &mut |token| {
                 // (a pass's tokens after a loop's last, or after the reply's end: let go with it)
                 if found.is_some() || closed_again.load(Ordering::SeqCst) {
                     return;
                 }
-                if close_ends == Some(token) && !places.reasoning {
+                if state.close_ends == Some(token) && !places.reasoning {
                     // (it ends an answer the reply has written, outside a tool call; before the answer's first word (line breaks
                     //  before a tool call's opening are none), or inside a call, it is let go unsent and the reply goes on, as the
                     //  worker would drop it from the text anyway)
@@ -1321,72 +1414,43 @@ fn generate_guarded(
                 if !places.reasoning && worded(token) {
                     answered += 1;
                 }
-                reply.push(token);
+                state.reply.push(token);
                 let bounds = if places.reasoning { loop_guard::REASONING } else { loop_guard::ANSWER };
-                let seen = guard.push(token, bounds, loop_guard::word(token_bytes.bytes_of(token)));
-                places.push(token, token_bytes);
+                let seen = state.guard.push(token, bounds, loop_guard::word(state.token_bytes.bytes_of(token)));
+                places.push(token, &state.token_bytes);
                 match seen {
-                    Seen::Loop { keep, period } if guarding && !places.in_tool => {
+                    Seen::Loop { keep, period } if state.guarding && !places.in_tool => {
                         found = Some((keep, period));
                         looped.store(true, Ordering::SeqCst);
                     }
-                    Seen::Repeating if guarding && !places.in_tool => waiting.push(token),
+                    Seen::Repeating if state.guarding && !places.in_tool => state.waiting.push(token),
                     _ => {
-                        for waited in waiting.drain(..).chain([token]) {
+                        for waited in state.waiting.drain(..).chain([token]) {
                             emit_token(waited);
-                            sent += 1;
+                            state.sent += 1;
                         }
                     }
                 }
             },
-            constraint.as_mut(),
+            state.constraint.as_mut(),
         );
         let Some((keep, period)) = found.filter(|_| attempt.is_ok()) else {
             if attempt.is_ok() {
-                for waited in waiting.drain(..) {
+                for waited in state.waiting.drain(..) {
                     emit_token(waited);
                 }
             }
             attempt?;
             let closed_again = closed_again.load(Ordering::SeqCst);
             if closed_again {
-                eprintln!("Straydog reply ended at a second </think> after {} tokens", reply.len());
+                eprintln!("Straydog reply ended at a second </think> after {} tokens", state.reply.len());
             }
-            return Ok(GuardedOutcome { loops, loop_dropped, closed_again });
+            return Ok(GuardedOutcome { loops: state.loops, loop_dropped: state.loop_dropped, closed_again });
         };
-        // The copies the reader has not had go; the reply goes on after what it has, the token they began with refused.
-        let cut = keep.max(sent);
-        let refused = reply.get(cut).copied();
-        loops += 1;
-        loop_dropped += reply.len() - cut;
-        eprintln!(
-            "Straydog loop guard: a loop of {period}-token blocks from token {} of the reply; {} tokens let go{}",
-            keep - period,
-            reply.len() - cut,
-            if loops == LOOPS_ENDING { ", the reply ends" } else { "" }
-        );
-        reply.truncate(cut);
-        waiting.clear();
-        guard.truncate(cut);
         looped.store(false, Ordering::SeqCst);
-        if loops == LOOPS_ENDING || cut >= max_new || cancelled() {
-            return Ok(GuardedOutcome { loops, loop_dropped, closed_again: false });
+        if !state.transition_decode_to_prefill(keep, period, cancelled, &mut build_constraint)? {
+            return Ok(GuardedOutcome { loops: state.loops, loop_dropped: state.loop_dropped, closed_again: false });
         }
-        constraint = build_constraint()?;
-        if let Some(held) = constraint.as_mut() {
-            for &token in &reply {
-                held.advance(token);
-            }
-        }
-        if let Some(refused) = refused {
-            let steps = (2 * period).max(32) as u32;
-            match constraint.as_mut() {
-                Some(held) => held.ban(refused, steps),
-                None => constraint = Some(Constraint::banning(Arc::clone(token_bytes), refused, steps)),
-            }
-        }
-        prompt = prompt_ids.iter().chain(&reply).copied().collect();
-        going_on = true;
     }
 }
 

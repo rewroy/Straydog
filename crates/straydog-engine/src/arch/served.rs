@@ -783,6 +783,7 @@ fn draw_for(sampling: &Sampling, seeds: &mut Rng) -> Option<Draw> {
 ///
 /// When `capture_at` is `Some(pos)`, [`Engines::capture_at`] is armed immediately before the final
 /// pass only (never across earlier passes) and cleared immediately after that pass finishes.
+#[cfg(test)]
 fn feed_capturing<E: Engines>(engines: &mut E, history: &mut Vec<u32>, batch: usize, tokens: &[u32],
                               capture_at: Option<usize>, cancelled: &dyn Fn() -> bool,
                               progress: &mut dyn FnMut(usize)) -> Result<Option<Vec<f32>>, String> {
@@ -816,76 +817,297 @@ fn feed_capturing<E: Engines>(engines: &mut E, history: &mut Vec<u32>, batch: us
     Ok(logits)
 }
 
+#[cfg(test)]
 fn feed<E: Engines>(engines: &mut E, history: &mut Vec<u32>, batch: usize, tokens: &[u32], cancelled: &dyn Fn() -> bool,
                     progress: &mut dyn FnMut(usize)) -> Result<Option<Vec<f32>>, String> {
     feed_capturing(engines, history, batch, tokens, None, cancelled, progress)
 }
 
-/// Sample from `logits` (after the held sequence, `history`) and continue it: up to `max_new`
-/// tokens, each to `emit`; an end token ends the reply unsent. With engines that verify drafts,
-/// each token is fed with engine drafts, else prompt-lookup drafts (drafts::Ngrams), in one pass;
-/// the drafts the target distribution accepts (sampling::accept: exact for any sampling) are
-/// emitted after it and kept, the rest rewound. A `constraint` keeps them where it takes any token
-/// ([`Constraint::takes_drafts`]: one that only suppresses, a reasoning, a forced call past its
-/// opening), masking the rows they are accepted on; elsewhere it chooses every token itself.
-#[allow(clippy::too_many_arguments)]
-fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>, vocabulary: usize, end: &[u32], max_new: usize,
-                      sampling: &Sampling, seed: u64, cancelled: &dyn Fn() -> bool, emit: &mut dyn FnMut(u32),
-                      mut constraint: Option<&mut Constraint>) -> Result<Decoded, String> {
-    let mut rng = Rng::new(seed);
-    let mut row = Vec::new();
-    let mut verify_buf = Vec::new();
-    // (the seeds of a drafter's draws come from a generator of their own, so that the choices of this one are those of a
-    // drafter that draws nothing)
-    let mut draws = Rng::new(seed ^ 0x6472_6177_5eed_d5a2);
-    let mut sparse_seeds = Rng::new(seed ^ 0x7370_6172_7365_d5a2);
-    let mut generated = Generated::new(vocabulary);
-    let rows = engines.verify_rows();
-    let mut ngrams = Ngrams::new();
-    if rows > 1 {
-        ngrams.extend(history);
-    }
-    let mut policy = Policy::new(rows);
-    let mut done = Decoded::default();
-    let mut probe: Option<Probe> = None;
-    let mut mark_at = history.len() + MARK_EVERY;
-    let mut next = pick(&logits, sampling, &generated, &mut rng, &mut constraint)?;
-    loop {
-        if cancelled() || end.contains(&next) {
-            break;
+/// Phase currently executing inside a resumable [`SessionTask`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepPhase {
+    Prefill,
+    Decode,
+}
+
+/// Quantum budget passed to a single [`SessionTask::step`] invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepBudget {
+    /// Run to completion without yielding between passes (`N == 1` fast path).
+    Unlimited,
+    /// Yield after executing at most `passes` forward/verify passes (always at a safe pass boundary).
+    Passes(usize),
+    /// Yield after emitting at least `tokens` decode tokens (always at a safe pass boundary).
+    Tokens(usize),
+}
+
+/// Outcome of one [`SessionTask::step`] invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepOutcome {
+    /// Paused cleanly at a safe pass boundary (`rewind` complete; `next` unchecked, unemitted, unfed).
+    Yield { emitted_tokens: usize, phase: StepPhase },
+    /// Generation completed normally (or was cancelled cleanly).
+    Done,
+}
+
+/// One contiguous segment of a prompt prefill plan, with an optional post-segment checkpoint action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SegmentFinish {
+    None,
+    SaveCheckpoint { root: bool },
+    SaveCaptured { position: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PrefillSegment {
+    start: usize,
+    end: usize,
+    capture_at: Option<usize>,
+    finish: SegmentFinish,
+    track_tail: bool,
+}
+
+/// Resumable pass-by-pass prefill state machine. Each [`PrefillState::step_pass`] executes at most
+/// one `forward` pass (arming `capture_at` immediately before the final pass only) so callers can
+/// yield cleanly at every pass boundary.
+struct PrefillState {
+    tokens: Vec<u32>,
+    segments: Vec<PrefillSegment>,
+    seg_index: usize,
+    seg_offset: usize,
+    reused: usize,
+    resumed_from: &'static str,
+    agreed: usize,
+    resume_seconds: f64,
+    checkpoint_seconds: f64,
+    made_root: Option<usize>,
+    hits0: u64,
+    host0: u64,
+    drive0: u64,
+    drive_bytes0: u64,
+    store0: Option<crate::experts::Counts>,
+    tail_started: Option<(usize, Instant, (u64, u64, u64))>,
+    last_logits: Option<Vec<f32>>,
+}
+
+impl PrefillState {
+    fn step_pass<E: Engines>(
+        &mut self,
+        session: &mut Session<E>,
+        cancelled: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<Option<Option<Vec<f32>>>, String> {
+        let total = self.tokens.len();
+        while self.seg_index < self.segments.len() {
+            let seg = &self.segments[self.seg_index];
+            let seg_len = seg.end - seg.start;
+            if seg_len == 0 {
+                match seg.finish {
+                    SegmentFinish::SaveCheckpoint { root } => {
+                        let saving = Instant::now();
+                        session.save_checkpoint(root)?;
+                        self.checkpoint_seconds += saving.elapsed().as_secs_f64();
+                    }
+                    SegmentFinish::SaveCaptured { .. } | SegmentFinish::None => {}
+                }
+                self.seg_index += 1;
+                self.seg_offset = 0;
+                continue;
+            }
+            if cancelled() {
+                return Ok(Some(None));
+            }
+            if self.seg_offset == 0 && seg.track_tail {
+                self.tail_started = Some((seg_len, Instant::now(), session.engines.counts()));
+            }
+            let slice = &self.tokens[seg.start..seg.end];
+            let piece_len = (seg_len - self.seg_offset).min(session.batch);
+            let piece = &slice[self.seg_offset..self.seg_offset + piece_len];
+            let ahead = (self.seg_offset + 2 * session.batch).min(seg_len);
+            let is_last_in_seg = self.seg_offset + piece_len == seg_len;
+            let armed = is_last_in_seg && seg.capture_at.is_some();
+            if armed {
+                session.engines.capture_at(seg.capture_at);
+            }
+            let output = if ahead > self.seg_offset + piece_len {
+                session.engines.prefetch_ahead(&slice[self.seg_offset..ahead], piece_len)
+            } else {
+                Ok(())
+            }
+            .and_then(|()| session.engines.forward(piece));
+            if armed {
+                session.engines.capture_at(None);
+            }
+            match output {
+                Ok(logits) => self.last_logits = Some(logits),
+                Err(error) => {
+                    session.history.clear();
+                    session.engines.reset();
+                    return Err(error);
+                }
+            }
+            session.history.extend_from_slice(piece);
+            progress(session.history.len(), total);
+            self.seg_offset += piece_len;
+            if is_last_in_seg {
+                match seg.finish {
+                    SegmentFinish::SaveCheckpoint { root } => {
+                        let saving = Instant::now();
+                        session.save_checkpoint(root)?;
+                        self.checkpoint_seconds += saving.elapsed().as_secs_f64();
+                    }
+                    SegmentFinish::SaveCaptured { position } => {
+                        let saving = Instant::now();
+                        if let Err(error) = session.save_checkpoint_of(false, Some(position)) {
+                            eprintln!("WARN Straydog kept no checkpoint at the turn {position} tokens in: {error}");
+                        }
+                        self.checkpoint_seconds += saving.elapsed().as_secs_f64();
+                    }
+                    SegmentFinish::None => {}
+                }
+                self.seg_index += 1;
+                self.seg_offset = 0;
+            }
+            return if self.seg_index >= self.segments.len() {
+                Ok(Some(self.last_logits.take()))
+            } else {
+                Ok(None)
+            };
         }
-        generated.insert(next);
-        emit(next);
-        done.emitted += 1;
-        if done.emitted == max_new || cancelled() {
-            break;
+        Ok(Some(self.last_logits.take()))
+    }
+}
+
+/// Resumable per-session decode state machine holding all session-owned local state from the
+/// monolithic `decode()` loop so execution can yield cleanly after any pass boundary.
+///
+/// Yield invariant (design §4.1):
+/// - Between [`DecodeState::step_round`] calls, any previous `verify` pass has been rewound and
+///   `next` is an **unchecked, unemitted, unfed** token.
+/// - Resuming always runs in exact order: `cancelled / end` check -> `generated.insert` -> `emit`
+///   -> `max_new / cancelled` check -> next draft & forward/verify pass.
+struct DecodeState {
+    vocabulary: usize,
+    end: Vec<u32>,
+    max_new: usize,
+    sampling: Sampling,
+    rng: Rng,
+    draws: Rng,
+    sparse_seeds: Rng,
+    generated: Generated,
+    rows: usize,
+    ngrams: Ngrams,
+    policy: Policy,
+    done: Decoded,
+    probe: Option<Probe>,
+    mark_at: usize,
+    /// Unchecked, unemitted, unfed next token selected at the end of the previous pass (or prefill).
+    next: u32,
+    /// Scratch row buffer for drawn draft rejection reads.
+    row: Vec<f32>,
+    /// Scratch logits buffer for multi-row verify passes.
+    verify_buf: Vec<f32>,
+}
+
+impl DecodeState {
+    #[allow(clippy::too_many_arguments)]
+    fn new<E: Engines>(
+        engines: &E,
+        history: &[u32],
+        logits: &[f32],
+        vocabulary: usize,
+        end: &[u32],
+        max_new: usize,
+        sampling: &Sampling,
+        seed: u64,
+        constraint: Option<&mut Constraint>,
+    ) -> Result<Self, String> {
+        let mut rng = Rng::new(seed);
+        // (the seeds of a drafter's draws come from a generator of their own, so that the choices of this one are those of a
+        // drafter that draws nothing)
+        let draws = Rng::new(seed ^ 0x6472_6177_5eed_d5a2);
+        let sparse_seeds = Rng::new(seed ^ 0x7370_6172_7365_d5a2);
+        let generated = Generated::new(vocabulary);
+        let rows = engines.verify_rows();
+        let mut ngrams = Ngrams::new();
+        if rows > 1 {
+            ngrams.extend(history);
+        }
+        let policy = Policy::new(rows);
+        let mark_at = history.len() + MARK_EVERY;
+        let mut constraint = constraint;
+        let next = pick(logits, sampling, &generated, &mut rng, &mut constraint)?;
+        Ok(Self {
+            vocabulary,
+            end: end.to_vec(),
+            max_new,
+            sampling: sampling.clone(),
+            rng,
+            draws,
+            sparse_seeds,
+            generated,
+            rows,
+            ngrams,
+            policy,
+            done: Decoded::default(),
+            probe: None,
+            mark_at,
+            next,
+            row: Vec::new(),
+            verify_buf: Vec::new(),
+        })
+    }
+
+    /// Execute one decode round (check `cancelled / end`, emit `self.next`, then run at most one
+    /// forward/verify pass and rewind). Returns `Ok(true)` when paused at a safe yield boundary
+    /// with the next unchecked/unemitted/unfed token in `self.next`, or `Ok(false)` when finished.
+    fn step_round<E: Engines>(
+        &mut self,
+        engines: &mut E,
+        history: &mut Vec<u32>,
+        cancelled: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(u32),
+        mut constraint: Option<&mut Constraint>,
+    ) -> Result<bool, String> {
+        let vocabulary = self.vocabulary;
+        let sampling = &self.sampling;
+        let max_new = self.max_new;
+        let rows = self.rows;
+        if cancelled() || self.end.contains(&self.next) {
+            return Ok(false);
+        }
+        self.generated.insert(self.next);
+        emit(self.next);
+        self.done.emitted += 1;
+        if self.done.emitted == max_new || cancelled() {
+            return Ok(false);
         }
         let mut probabilities = Vec::new();
         let mut sparse_proposals: Vec<Vec<(u32, f64)>> = Vec::new();
         if rows > 1 {
-            ngrams.push(next);
+            self.ngrams.push(self.next);
             // Start reading the anchor token's row-table entries (e.g. DeepSeek-V4.1's Engram rows)
             // before drafting runs so they overlap with the drafter's ~2.5 ms GPU pass.
-            engines.prefetch_ahead(&[next], 1)?;
+            engines.prefetch_ahead(&[self.next], 1)?;
         }
         let (mut drafts, engine_draft) = if rows > 1 && constraint.as_deref().is_none_or(Constraint::takes_drafts) {
             // A long match is verified as it is: those drafts are accepted nearly always (an edit
             // repeats its source), and an engine's draft costs milliseconds to be no better.
-            let (proposal, matched) = ngrams.propose(rows - 1);
+            let (proposal, matched) = self.ngrams.propose(rows - 1);
             let mut lookup = None;
             if matched >= LONG_MATCH {
-                lookup = Some(policy.width(matched).min(proposal.len()));
-                if probe.is_none() {
-                    let (drafts, _) = ngrams.propose(WIDE_PROBE);
-                    probe = (!drafts.is_empty()).then_some(Probe { drafts, after: Vec::new(), passes: 0 });
+                lookup = Some(self.policy.width(matched).min(proposal.len()));
+                if self.probe.is_none() {
+                    let (drafts, _) = self.ngrams.propose(WIDE_PROBE);
+                    self.probe = (!drafts.is_empty()).then_some(Probe { drafts, after: Vec::new(), passes: 0 });
                 }
             }
             match lookup.filter(|&width| width > 0) {
-                Some(width) => (proposal[..width.min(max_new - done.emitted)].to_vec(), false),
+                Some(width) => (proposal[..width.min(max_new - self.done.emitted)].to_vec(), false),
                 None => {
                     if constraint.is_none() {
-                        let max_depth = (rows - 1).min(max_new - done.emitted);
-                        if let Some(tree) = engines.draft_tree(next, rows, max_depth, sampling)? {
+                        let max_depth = (rows - 1).min(max_new - self.done.emitted);
+                        if let Some(tree) = engines.draft_tree(self.next, rows, max_depth, sampling)? {
                             if tree.tokens.len() >= 2 {
                                 if tree.tokens.iter().any(|&tok| tok as usize >= vocabulary) {
                                     return Err("Straydog engine drafted a tree token out of range".into());
@@ -903,94 +1125,94 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                                 };
                                 let (path, accepted_tokens, token) = if let Some(read_k) = fast_top_k {
                                     if let Some(top) = engines.verify_tree_top(&tree, read_k)? {
-                                        (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + tree.tokens.len(), done.drafted + tree_drafts);
-                                        done.engine_drafted += tree_drafts;
-                                        if let Some(res) = sampling::try_accept_tree_top(&tree.tokens, &tree.children, &top, vocabulary, sampling, &mut generated, &mut rng) {
+                                        (self.done.passes, self.done.fed, self.done.drafted) = (self.done.passes + 1, self.done.fed + tree.tokens.len(), self.done.drafted + tree_drafts);
+                                        self.done.engine_drafted += tree_drafts;
+                                        if let Some(res) = sampling::try_accept_tree_top(&tree.tokens, &tree.children, &top, vocabulary, sampling, &mut self.generated, &mut self.rng) {
                                             res
                                         } else {
                                             let rows_logits = engines.last_verify_logits()?;
                                             if rows_logits.len() != tree.tokens.len() * vocabulary {
                                                 return Err("Straydog engines verified the wrong number of tree logits".into());
                                             }
-                                            sampling::accept_tree(&tree.tokens, &tree.children, &rows_logits, vocabulary, sampling, &mut generated, &mut rng)
+                                            sampling::accept_tree(&tree.tokens, &tree.children, &rows_logits, vocabulary, sampling, &mut self.generated, &mut self.rng)
                                         }
                                     } else {
-                                        engines.verify_tree_into(&tree, &mut verify_buf)?;
-                                        if verify_buf.len() != tree.tokens.len() * vocabulary {
+                                        engines.verify_tree_into(&tree, &mut self.verify_buf)?;
+                                        if self.verify_buf.len() != tree.tokens.len() * vocabulary {
                                             return Err("Straydog engines verified the wrong number of tree logits".into());
                                         }
-                                        (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + tree.tokens.len(), done.drafted + tree_drafts);
-                                        done.engine_drafted += tree_drafts;
-                                        sampling::accept_tree(&tree.tokens, &tree.children, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+                                        (self.done.passes, self.done.fed, self.done.drafted) = (self.done.passes + 1, self.done.fed + tree.tokens.len(), self.done.drafted + tree_drafts);
+                                        self.done.engine_drafted += tree_drafts;
+                                        sampling::accept_tree(&tree.tokens, &tree.children, &self.verify_buf, vocabulary, sampling, &mut self.generated, &mut self.rng)
                                     }
                                 } else if let Some(read_k) = fast_top_p_k {
                                     if let Some((top, totals)) = engines.verify_tree_top_p(&tree, read_k, sampling.temperature)? {
-                                        (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + tree.tokens.len(), done.drafted + tree_drafts);
-                                        done.engine_drafted += tree_drafts;
-                                        if let Some(res) = sampling::try_accept_tree_top_p(&tree.tokens, &tree.children, &top, &totals, vocabulary, sampling, &mut generated, &mut rng) {
+                                        (self.done.passes, self.done.fed, self.done.drafted) = (self.done.passes + 1, self.done.fed + tree.tokens.len(), self.done.drafted + tree_drafts);
+                                        self.done.engine_drafted += tree_drafts;
+                                        if let Some(res) = sampling::try_accept_tree_top_p(&tree.tokens, &tree.children, &top, &totals, vocabulary, sampling, &mut self.generated, &mut self.rng) {
                                             res
                                         } else {
                                             let rows_logits = engines.last_verify_logits()?;
                                             if rows_logits.len() != tree.tokens.len() * vocabulary {
                                                 return Err("Straydog engines verified the wrong number of tree logits".into());
                                             }
-                                            sampling::accept_tree(&tree.tokens, &tree.children, &rows_logits, vocabulary, sampling, &mut generated, &mut rng)
+                                            sampling::accept_tree(&tree.tokens, &tree.children, &rows_logits, vocabulary, sampling, &mut self.generated, &mut self.rng)
                                         }
                                     } else {
-                                        engines.verify_tree_into(&tree, &mut verify_buf)?;
-                                        if verify_buf.len() != tree.tokens.len() * vocabulary {
+                                        engines.verify_tree_into(&tree, &mut self.verify_buf)?;
+                                        if self.verify_buf.len() != tree.tokens.len() * vocabulary {
                                             return Err("Straydog engines verified the wrong number of tree logits".into());
                                         }
-                                        (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + tree.tokens.len(), done.drafted + tree_drafts);
-                                        done.engine_drafted += tree_drafts;
-                                        sampling::accept_tree(&tree.tokens, &tree.children, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+                                        (self.done.passes, self.done.fed, self.done.drafted) = (self.done.passes + 1, self.done.fed + tree.tokens.len(), self.done.drafted + tree_drafts);
+                                        self.done.engine_drafted += tree_drafts;
+                                        sampling::accept_tree(&tree.tokens, &tree.children, &self.verify_buf, vocabulary, sampling, &mut self.generated, &mut self.rng)
                                     }
                                 } else {
-                                    engines.verify_tree_into(&tree, &mut verify_buf)?;
-                                    if verify_buf.len() != tree.tokens.len() * vocabulary {
+                                    engines.verify_tree_into(&tree, &mut self.verify_buf)?;
+                                    if self.verify_buf.len() != tree.tokens.len() * vocabulary {
                                         return Err("Straydog engines verified the wrong number of tree logits".into());
                                     }
-                                    (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + tree.tokens.len(), done.drafted + tree_drafts);
-                                    done.engine_drafted += tree_drafts;
-                                    sampling::accept_tree(&tree.tokens, &tree.children, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+                                    (self.done.passes, self.done.fed, self.done.drafted) = (self.done.passes + 1, self.done.fed + tree.tokens.len(), self.done.drafted + tree_drafts);
+                                    self.done.engine_drafted += tree_drafts;
+                                    sampling::accept_tree(&tree.tokens, &tree.children, &self.verify_buf, vocabulary, sampling, &mut self.generated, &mut self.rng)
                                 };
                                 let (mut kept, mut stop) = (accepted_tokens.len(), false);
                                 for (index, &draft) in accepted_tokens.iter().enumerate() {
-                                    if end.contains(&draft) {
+                                    if self.end.contains(&draft) {
                                         (kept, stop) = (index, true);
                                         break;
                                     }
                                     emit(draft);
-                                    done.emitted += 1;
-                                    if done.emitted == max_new || cancelled() {
+                                    self.done.emitted += 1;
+                                    if self.done.emitted == max_new || cancelled() {
                                         (kept, stop) = (index, true);
                                         break;
                                     }
                                 }
                                 engines.rewind_tree(&path[..1 + kept])?;
-                                done.accepted += kept;
-                                done.engine_accepted += kept;
-                                history.push(next);
+                                self.done.accepted += kept;
+                                self.done.engine_accepted += kept;
+                                history.push(self.next);
                                 history.extend_from_slice(&accepted_tokens[..kept]);
-                                ngrams.extend(&accepted_tokens[..kept]);
-                                Probe::passed(&mut probe, &accepted_tokens[..kept].iter().copied().chain([token]).collect::<Vec<_>>(), &mut done);
+                                self.ngrams.extend(&accepted_tokens[..kept]);
+                                Probe::passed(&mut self.probe, &accepted_tokens[..kept].iter().copied().chain([token]).collect::<Vec<_>>(), &mut self.done);
                                 if stop {
-                                    break;
+                                    return Ok(false);
                                 }
-                                mark(engines, history, &mut mark_at, &mut done)?;
-                                next = token;
-                                continue;
+                                mark(engines, history, &mut self.mark_at, &mut self.done)?;
+                                self.next = token;
+                                return Ok(true);
                             }
                         }
                     }
                     let sparse = if sampling.temperature > 0.0 && constraint.is_none() {
-                        let round_seed = (sparse_seeds.random() * (1u64 << 53) as f64) as u64;
-                        engines.draft_sparse(next, rows - 1, sampling, round_seed)?
+                        let round_seed = (self.sparse_seeds.random() * (1u64 << 53) as f64) as u64;
+                        engines.draft_sparse(self.next, rows - 1, sampling, round_seed)?
                     } else {
                         None
                     };
                     if let Some((mut tokens, mut dists)) = sparse {
-                        let most = (rows - 1).min(max_new - done.emitted);
+                        let most = (rows - 1).min(max_new - self.done.emitted);
                         tokens.truncate(most);
                         dists.truncate(most);
                         if tokens.iter().any(|&token| token as usize >= vocabulary) {
@@ -1001,9 +1223,9 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                         }
                         (tokens, true)
                     } else {
-                        match engines.draft(next, rows - 1, draw_for(sampling, &mut draws))? {
+                        match engines.draft(self.next, rows - 1, draw_for(sampling, &mut self.draws))? {
                             Some(mut proposal) => {
-                                let most = (rows - 1).min(max_new - done.emitted);
+                                let most = (rows - 1).min(max_new - self.done.emitted);
                                 proposal.tokens.truncate(most);
                                 proposal.probabilities.truncate(most);
                                 if proposal.tokens.iter().any(|&token| token as usize >= vocabulary) {
@@ -1013,7 +1235,7 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                                 (proposal.tokens, true)
                             }
                             None => {
-                                let width = lookup.unwrap_or_else(|| policy.width(matched)).min(proposal.len()).min(max_new - done.emitted);
+                                let width = lookup.unwrap_or_else(|| self.policy.width(matched)).min(proposal.len()).min(max_new - self.done.emitted);
                                 (proposal[..width].to_vec(), false)
                             }
                         }
@@ -1034,39 +1256,39 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
         if drafts.is_empty() {
             let picked = if constraint.is_none() {
                 if !sampling.needs_logits() {
-                    if let Some(top) = engines.forward_top(&[next], 1)? {
+                    if let Some(top) = engines.forward_top(&[self.next], 1)? {
                         if let Some(&(logit, tok)) = top.first() {
                             if logit.is_finite() && (tok as usize) < vocabulary {
                                 Some(tok)
                             } else {
                                 let logits = engines.last_verify_logits()?;
-                                Some(pick(&logits, sampling, &generated, &mut rng, &mut constraint)?)
+                                Some(pick(&logits, sampling, &self.generated, &mut self.rng, &mut constraint)?)
                             }
                         } else {
                             let logits = engines.last_verify_logits()?;
-                            Some(pick(&logits, sampling, &generated, &mut rng, &mut constraint)?)
+                            Some(pick(&logits, sampling, &self.generated, &mut self.rng, &mut constraint)?)
                         }
                     } else {
                         None
                     }
                 } else if let Some(read_k) = sampling.target_read_top() {
-                    if let Some(top) = engines.forward_top(&[next], read_k)? {
-                        if let Some((_, tok)) = sampling::try_accept_top(&[], &[top], vocabulary, sampling, &mut generated, &mut rng) {
+                    if let Some(top) = engines.forward_top(&[self.next], read_k)? {
+                        if let Some((_, tok)) = sampling::try_accept_top(&[], &[top], vocabulary, sampling, &mut self.generated, &mut self.rng) {
                             Some(tok)
                         } else {
                             let logits = engines.last_verify_logits()?;
-                            Some(pick(&logits, sampling, &generated, &mut rng, &mut constraint)?)
+                            Some(pick(&logits, sampling, &self.generated, &mut self.rng, &mut constraint)?)
                         }
                     } else {
                         None
                     }
                 } else if let Some(read_k) = sampling.target_read_top_p() {
-                    if let Some((top, total)) = engines.forward_top_p(&[next], read_k, sampling.temperature)? {
-                        if let Some((_, tok)) = sampling::try_accept_top_p(&[], &[top], &[total], vocabulary, sampling, &mut generated, &mut rng) {
+                    if let Some((top, total)) = engines.forward_top_p(&[self.next], read_k, sampling.temperature)? {
+                        if let Some((_, tok)) = sampling::try_accept_top_p(&[], &[top], &[total], vocabulary, sampling, &mut self.generated, &mut self.rng) {
                             Some(tok)
                         } else {
                             let logits = engines.last_verify_logits()?;
-                            Some(pick(&logits, sampling, &generated, &mut rng, &mut constraint)?)
+                            Some(pick(&logits, sampling, &self.generated, &mut self.rng, &mut constraint)?)
                         }
                     } else {
                         None
@@ -1079,24 +1301,24 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
             };
             let chosen = match picked {
                 Some(tok) => {
-                    history.push(next);
-                    (done.passes, done.fed) = (done.passes + 1, done.fed + 1);
-                    mark(engines, history, &mut mark_at, &mut done)?;
+                    history.push(self.next);
+                    (self.done.passes, self.done.fed) = (self.done.passes + 1, self.done.fed + 1);
+                    mark(engines, history, &mut self.mark_at, &mut self.done)?;
                     tok
                 }
                 None => {
-                    let logits = engines.forward(&[next])?;
-                    history.push(next);
-                    (done.passes, done.fed) = (done.passes + 1, done.fed + 1);
-                    mark(engines, history, &mut mark_at, &mut done)?;
-                    pick(&logits, sampling, &generated, &mut rng, &mut constraint)?
+                    let logits = engines.forward(&[self.next])?;
+                    history.push(self.next);
+                    (self.done.passes, self.done.fed) = (self.done.passes + 1, self.done.fed + 1);
+                    mark(engines, history, &mut self.mark_at, &mut self.done)?;
+                    pick(&logits, sampling, &self.generated, &mut self.rng, &mut constraint)?
                 }
             };
-            next = chosen;
-            Probe::passed(&mut probe, &[next], &mut done);
-            continue;
+            self.next = chosen;
+            Probe::passed(&mut self.probe, &[self.next], &mut self.done);
+            return Ok(true);
         }
-        let fed: Vec<u32> = std::iter::once(next).chain(drafts.iter().copied()).collect();
+        let fed: Vec<u32> = std::iter::once(self.next).chain(drafts.iter().copied()).collect();
         let fast_top_k = if probabilities.is_empty() && constraint.is_none() {
             if !sampling.needs_logits() {
                 Some(1usize)
@@ -1113,8 +1335,8 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
         };
         let (accepted, token) = if let Some(read_k) = fast_top_k {
             if let Some(top) = engines.verify_top(&fed, read_k)? {
-                (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
-                if engine_draft { done.engine_drafted += drafts.len(); }
+                (self.done.passes, self.done.fed, self.done.drafted) = (self.done.passes + 1, self.done.fed + fed.len(), self.done.drafted + drafts.len());
+                if engine_draft { self.done.engine_drafted += drafts.len(); }
                 let resolved = if !sampling.needs_logits() {
                     if top.len() == fed.len()
                         && top.iter().all(|r| !r.is_empty() && r[0].0.is_finite() && (r[0].1 as usize) < vocabulary)
@@ -1127,16 +1349,16 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                                 tok = top[index][0].1;
                                 break;
                             }
-                            generated.insert(*draft);
+                            self.generated.insert(*draft);
                         }
                         Some((acc, tok))
                     } else {
                         None
                     }
                 } else if !sparse_proposals.is_empty() {
-                    sampling::try_accept_top_sparse(&drafts, &sparse_proposals, &top, vocabulary, sampling, &mut generated, &mut rng)
+                    sampling::try_accept_top_sparse(&drafts, &sparse_proposals, &top, vocabulary, sampling, &mut self.generated, &mut self.rng)
                 } else {
-                    sampling::try_accept_top(&drafts, &top, vocabulary, sampling, &mut generated, &mut rng)
+                    sampling::try_accept_top(&drafts, &top, vocabulary, sampling, &mut self.generated, &mut self.rng)
                 };
                 if let Some(pair) = resolved {
                     pair
@@ -1146,10 +1368,10 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                         return Err("Straydog engines verified the wrong number of logits".into());
                     }
                     if !sparse_proposals.is_empty() {
-                        sampling::accept_sparse(&drafts, &sparse_proposals, &rows_logits, vocabulary, sampling, &mut generated, &mut rng)
+                        sampling::accept_sparse(&drafts, &sparse_proposals, &rows_logits, vocabulary, sampling, &mut self.generated, &mut self.rng)
                     } else {
-                        let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
-                        let pair = sampling::accept_drawn(&drafts, &mut drawn, &rows_logits, vocabulary, sampling, &mut generated, &mut rng);
+                        let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut self.row, failure: None };
+                        let pair = sampling::accept_drawn(&drafts, &mut drawn, &rows_logits, vocabulary, sampling, &mut self.generated, &mut self.rng);
                         if let Some(error) = drawn.failure {
                             return Err(error);
                         }
@@ -1157,17 +1379,17 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                     }
                 }
             } else {
-                engines.verify_into(&fed, &mut verify_buf)?;
-                if verify_buf.len() != fed.len() * vocabulary {
+                engines.verify_into(&fed, &mut self.verify_buf)?;
+                if self.verify_buf.len() != fed.len() * vocabulary {
                     return Err("Straydog engines verified the wrong number of logits".into());
                 }
-                (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
-                if engine_draft { done.engine_drafted += drafts.len(); }
+                (self.done.passes, self.done.fed, self.done.drafted) = (self.done.passes + 1, self.done.fed + fed.len(), self.done.drafted + drafts.len());
+                if engine_draft { self.done.engine_drafted += drafts.len(); }
                 if !sparse_proposals.is_empty() {
-                    sampling::accept_sparse(&drafts, &sparse_proposals, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+                    sampling::accept_sparse(&drafts, &sparse_proposals, &self.verify_buf, vocabulary, sampling, &mut self.generated, &mut self.rng)
                 } else {
-                    let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
-                    let pair = sampling::accept_drawn(&drafts, &mut drawn, &verify_buf, vocabulary, sampling, &mut generated, &mut rng);
+                    let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut self.row, failure: None };
+                    let pair = sampling::accept_drawn(&drafts, &mut drawn, &self.verify_buf, vocabulary, sampling, &mut self.generated, &mut self.rng);
                     if let Some(error) = drawn.failure {
                         return Err(error);
                     }
@@ -1176,12 +1398,12 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
             }
         } else if let Some(read_k) = fast_top_p_k {
             if let Some((top, totals)) = engines.verify_top_p(&fed, read_k, sampling.temperature)? {
-                (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
-                if engine_draft { done.engine_drafted += drafts.len(); }
+                (self.done.passes, self.done.fed, self.done.drafted) = (self.done.passes + 1, self.done.fed + fed.len(), self.done.drafted + drafts.len());
+                if engine_draft { self.done.engine_drafted += drafts.len(); }
                 let resolved = if !sparse_proposals.is_empty() {
-                    sampling::try_accept_top_p_sparse(&drafts, &sparse_proposals, &top, &totals, vocabulary, sampling, &mut generated, &mut rng)
+                    sampling::try_accept_top_p_sparse(&drafts, &sparse_proposals, &top, &totals, vocabulary, sampling, &mut self.generated, &mut self.rng)
                 } else {
-                    sampling::try_accept_top_p(&drafts, &top, &totals, vocabulary, sampling, &mut generated, &mut rng)
+                    sampling::try_accept_top_p(&drafts, &top, &totals, vocabulary, sampling, &mut self.generated, &mut self.rng)
                 };
                 if let Some(pair) = resolved {
                     pair
@@ -1191,10 +1413,10 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                         return Err("Straydog engines verified the wrong number of logits".into());
                     }
                     if !sparse_proposals.is_empty() {
-                        sampling::accept_sparse(&drafts, &sparse_proposals, &rows_logits, vocabulary, sampling, &mut generated, &mut rng)
+                        sampling::accept_sparse(&drafts, &sparse_proposals, &rows_logits, vocabulary, sampling, &mut self.generated, &mut self.rng)
                     } else {
-                        let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
-                        let pair = sampling::accept_drawn(&drafts, &mut drawn, &rows_logits, vocabulary, sampling, &mut generated, &mut rng);
+                        let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut self.row, failure: None };
+                        let pair = sampling::accept_drawn(&drafts, &mut drawn, &rows_logits, vocabulary, sampling, &mut self.generated, &mut self.rng);
                         if let Some(error) = drawn.failure {
                             return Err(error);
                         }
@@ -1202,17 +1424,17 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                     }
                 }
             } else {
-                engines.verify_into(&fed, &mut verify_buf)?;
-                if verify_buf.len() != fed.len() * vocabulary {
+                engines.verify_into(&fed, &mut self.verify_buf)?;
+                if self.verify_buf.len() != fed.len() * vocabulary {
                     return Err("Straydog engines verified the wrong number of logits".into());
                 }
-                (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
-                if engine_draft { done.engine_drafted += drafts.len(); }
+                (self.done.passes, self.done.fed, self.done.drafted) = (self.done.passes + 1, self.done.fed + fed.len(), self.done.drafted + drafts.len());
+                if engine_draft { self.done.engine_drafted += drafts.len(); }
                 if !sparse_proposals.is_empty() {
-                    sampling::accept_sparse(&drafts, &sparse_proposals, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+                    sampling::accept_sparse(&drafts, &sparse_proposals, &self.verify_buf, vocabulary, sampling, &mut self.generated, &mut self.rng)
                 } else {
-                    let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
-                    let pair = sampling::accept_drawn(&drafts, &mut drawn, &verify_buf, vocabulary, sampling, &mut generated, &mut rng);
+                    let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut self.row, failure: None };
+                    let pair = sampling::accept_drawn(&drafts, &mut drawn, &self.verify_buf, vocabulary, sampling, &mut self.generated, &mut self.rng);
                     if let Some(error) = drawn.failure {
                         return Err(error);
                     }
@@ -1220,61 +1442,82 @@ fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>,
                 }
             }
         } else {
-            engines.verify_into(&fed, &mut verify_buf)?;
-            if verify_buf.len() != fed.len() * vocabulary {
+            engines.verify_into(&fed, &mut self.verify_buf)?;
+            if self.verify_buf.len() != fed.len() * vocabulary {
                 return Err("Straydog engines verified the wrong number of logits".into());
             }
-            (done.passes, done.fed, done.drafted) = (done.passes + 1, done.fed + fed.len(), done.drafted + drafts.len());
-            if engine_draft { done.engine_drafted += drafts.len(); }
+            (self.done.passes, self.done.fed, self.done.drafted) = (self.done.passes + 1, self.done.fed + fed.len(), self.done.drafted + drafts.len());
+            if engine_draft { self.done.engine_drafted += drafts.len(); }
             if let Some(held) = constraint.as_deref() {
-                held.mask_rows(&mut verify_buf, vocabulary, &drafts);
+                held.mask_rows(&mut self.verify_buf, vocabulary, &drafts);
             }
             let (accepted, token) = if !sparse_proposals.is_empty() {
-                sampling::accept_sparse(&drafts, &sparse_proposals, &verify_buf, vocabulary, sampling, &mut generated, &mut rng)
+                sampling::accept_sparse(&drafts, &sparse_proposals, &self.verify_buf, vocabulary, sampling, &mut self.generated, &mut self.rng)
             } else {
-                let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut row, failure: None };
-                let pair = sampling::accept_drawn(&drafts, &mut drawn, &verify_buf, vocabulary, sampling, &mut generated, &mut rng);
+                let mut drawn = Drawn { engines: &mut *engines, probabilities: &probabilities, row: &mut self.row, failure: None };
+                let pair = sampling::accept_drawn(&drafts, &mut drawn, &self.verify_buf, vocabulary, sampling, &mut self.generated, &mut self.rng);
                 if let Some(error) = drawn.failure {
                     return Err(error);
                 }
                 pair
             };
             let token = match constraint.as_deref_mut() {
-                Some(held) => held.settle(&drafts[..accepted], token, &verify_buf[accepted * vocabulary..(accepted + 1) * vocabulary], sampling, &generated, &mut rng)?,
+                Some(held) => held.settle(&drafts[..accepted], token, &self.verify_buf[accepted * vocabulary..(accepted + 1) * vocabulary], sampling, &self.generated, &mut self.rng)?,
                 None => token,
             };
             (accepted, token)
         };
-        if !engine_draft { policy.record(drafts.len(), accepted); }
+        if !engine_draft { self.policy.record(drafts.len(), accepted); }
         // The accepted drafts go out in order: an end token among them ends the reply unsent, the
         // last token allowed ends it sent; either is left out of the state, as without drafts.
         let (mut kept, mut stop) = (accepted, false);
         for (index, &draft) in drafts[..accepted].iter().enumerate() {
-            if end.contains(&draft) {
+            if self.end.contains(&draft) {
                 (kept, stop) = (index, true);
                 break;
             }
             emit(draft);
-            done.emitted += 1;
-            if done.emitted == max_new || cancelled() {
+            self.done.emitted += 1;
+            if self.done.emitted == max_new || cancelled() {
                 (kept, stop) = (index, true);
                 break;
             }
         }
         engines.rewind(1 + kept)?;
-        done.accepted += kept;
-        if engine_draft { done.engine_accepted += kept; }
-        history.push(next);
+        self.done.accepted += kept;
+        if engine_draft { self.done.engine_accepted += kept; }
+        history.push(self.next);
         history.extend_from_slice(&drafts[..kept]);
-        ngrams.extend(&drafts[..kept]);
-        Probe::passed(&mut probe, &drafts[..kept].iter().copied().chain([token]).collect::<Vec<_>>(), &mut done);
+        self.ngrams.extend(&drafts[..kept]);
+        Probe::passed(&mut self.probe, &drafts[..kept].iter().copied().chain([token]).collect::<Vec<_>>(), &mut self.done);
         if stop {
-            break;
+            return Ok(false);
         }
-        mark(engines, history, &mut mark_at, &mut done)?;
-        next = token;
+        mark(engines, history, &mut self.mark_at, &mut self.done)?;
+        self.next = token;
+        Ok(true)
     }
-    Ok(done)
+
+    fn into_decoded(self) -> Decoded {
+        self.done
+    }
+}
+
+/// Sample from `logits` (after the held sequence, `history`) and continue it: up to `max_new`
+/// tokens, each to `emit`; an end token ends the reply unsent. With engines that verify drafts,
+/// each token is fed with engine drafts, else prompt-lookup drafts (drafts::Ngrams), in one pass;
+/// the drafts the target distribution accepts (sampling::accept: exact for any sampling) are
+/// emitted after it and kept, the rest rewound. A `constraint` keeps them where it takes any token
+/// ([`Constraint::takes_drafts`]: one that only suppresses, a reasoning, a forced call past its
+/// opening), masking the rows they are accepted on; elsewhere it chooses every token itself.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn decode<E: Engines>(engines: &mut E, history: &mut Vec<u32>, logits: Vec<f32>, vocabulary: usize, end: &[u32], max_new: usize,
+                      sampling: &Sampling, seed: u64, cancelled: &dyn Fn() -> bool, emit: &mut dyn FnMut(u32),
+                      mut constraint: Option<&mut Constraint>) -> Result<Decoded, String> {
+    let mut state = DecodeState::new(engines, history, &logits, vocabulary, end, max_new, sampling, seed, constraint.as_deref_mut())?;
+    while state.step_round(engines, history, cancelled, emit, constraint.as_deref_mut())? {}
+    Ok(state.into_decoded())
 }
 
 /// Between two passes of a reply: a mark of the sequence where it has grown [`MARK_EVERY`] tokens past the last (or past the
@@ -1391,17 +1634,6 @@ impl<E: Engines> Session<E> {
         shown
     }
 
-    /// [`feed`] the held sequence.
-    fn feed(&mut self, tokens: &[u32], cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(usize)) -> Result<Option<Vec<f32>>, String> {
-        feed(&mut self.engines, &mut self.history, self.batch, tokens, cancelled, progress)
-    }
-
-    /// [`feed_capturing`] the held sequence, arming `capture_at` immediately before the final pass.
-    fn feed_capturing(&mut self, tokens: &[u32], capture_at: Option<usize>, cancelled: &dyn Fn() -> bool,
-                      progress: &mut dyn FnMut(usize)) -> Result<Option<Vec<f32>>, String> {
-        feed_capturing(&mut self.engines, &mut self.history, self.batch, tokens, capture_at, cancelled, progress)
-    }
-
     /// Continue the held sequence over `tokens` (or start anew when they do not extend it) and
     /// sample up to `max_new` tokens, each passed to `emit`; an end token ends it unsent.
     #[allow(clippy::too_many_arguments)]
@@ -1438,11 +1670,333 @@ impl<E: Engines> Session<E> {
             other => other,
         }
     }
+}
 
+/// Completed prefill telemetry captured once prefill finishes and retained across decode yields.
+struct PrefillSummary {
+    total: usize,
+    reused: usize,
+    resumed_from: &'static str,
+    agreed: usize,
+    resume_seconds: f64,
+    checkpoint_seconds: f64,
+    made_root: Option<usize>,
+    root_digest: Option<String>,
+    prefill_seconds: f64,
+    prefill_vram: u64,
+    prefill_host: u64,
+    prefill_drive: u64,
+    prefill_drive_bytes: u64,
+    prefill_tail: Value,
+    prefill_profile: Map<String, Value>,
+    prefill_store: Value,
+}
+
+/// Per-session decode telemetry accumulated across [`SessionTask::step`] quanta so engine-wide
+/// destructive counters (`take_draft_stats`, `take_profile`, `counts`) never mix across sessions.
+#[derive(Default)]
+struct DecodeAccum {
+    decode_seconds: f64,
+    ttft: Option<f64>,
+    vram_hits: u64,
+    host_hits: u64,
+    drive_reads: u64,
+    cpu_routes: u64,
+    decode_profile: std::collections::BTreeMap<String, f64>,
+    draft_stats: Option<(usize, Vec<usize>, f64)>,
+}
+
+impl DecodeAccum {
+    fn add_profile(&mut self, phases: Vec<(&'static str, f64)>) {
+        for (phase, seconds) in phases {
+            *self.decode_profile.entry(phase.to_string()).or_insert(0.0) += seconds;
+        }
+    }
+
+    fn add_draft_stats(&mut self, stats: Option<(usize, Vec<usize>, f64)>) {
+        let Some((runs, widths, draft_ms)) = stats else { return };
+        match &mut self.draft_stats {
+            Some((total_runs, total_widths, total_ms)) => {
+                *total_runs += runs;
+                if total_widths.len() < widths.len() {
+                    total_widths.resize(widths.len(), 0);
+                }
+                for (dst, src) in total_widths.iter_mut().zip(widths) {
+                    *dst += src;
+                }
+                *total_ms += draft_ms;
+            }
+            None => self.draft_stats = Some((runs, widths, draft_ms)),
+        }
+    }
+}
+
+enum TaskStage {
+    Prefill(PrefillState),
+    DecodeInit(Vec<f32>),
+    Decode(DecodeState),
+    Done,
+}
+
+/// Resumable single-attempt generation state machine driving [`Session`] across safe pass boundaries.
+pub struct SessionTask {
+    started: Instant,
+    max_new: usize,
+    sampling: Sampling,
+    seed: u64,
+    prefill: Option<PrefillSummary>,
+    decode: DecodeAccum,
+    stage: TaskStage,
+}
+
+impl SessionTask {
+    /// Current execution phase (`None` once finished).
+    pub fn phase(&self) -> Option<StepPhase> {
+        match self.stage {
+            TaskStage::Prefill(_) => Some(StepPhase::Prefill),
+            TaskStage::DecodeInit(_) | TaskStage::Decode(_) => Some(StepPhase::Decode),
+            TaskStage::Done => None,
+        }
+    }
+
+    /// Advance this task by at most `budget`, always returning at a safe pass boundary.
     #[allow(clippy::too_many_arguments)]
-    fn generate_once(&mut self, tokens: &[u32], max_new: usize, sampling: &Sampling, seed: u64, cancelled: &dyn Fn() -> bool,
-                     progress: &mut dyn FnMut(usize, usize), emit: &mut dyn FnMut(u32), constraint: Option<&mut Constraint>)
-                     -> Result<(), String> {
+    pub fn step<E: Engines>(
+        &mut self,
+        session: &mut Session<E>,
+        budget: StepBudget,
+        cancelled: &dyn Fn() -> bool,
+        progress: &mut dyn FnMut(usize, usize),
+        emit: &mut dyn FnMut(u32),
+        mut constraint: Option<&mut Constraint>,
+    ) -> Result<StepOutcome, String> {
+        let mut passes_used = 0usize;
+        let mut tokens_emitted = 0usize;
+        let pass_limit = match budget {
+            StepBudget::Passes(limit) => Some(limit.max(1)),
+            _ => None,
+        };
+        let token_limit = match budget {
+            StepBudget::Tokens(limit) => Some(limit.max(1)),
+            _ => None,
+        };
+
+        loop {
+            match std::mem::replace(&mut self.stage, TaskStage::Done) {
+                TaskStage::Prefill(mut prefill) => {
+                    let step = prefill.step_pass(session, cancelled, progress)?;
+                    passes_used += 1;
+                    match step {
+                        None => {
+                            self.stage = TaskStage::Prefill(prefill);
+                            if pass_limit.is_some_and(|limit| passes_used >= limit) {
+                                return Ok(StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Prefill });
+                            }
+                        }
+                        Some(None) => {
+                            self.stage = TaskStage::Done;
+                            return Ok(StepOutcome::Done);
+                        }
+                        Some(Some(logits)) => {
+                            if let Some(kept) = session.prompt_logits.as_mut() {
+                                kept.clone_from(&logits);
+                            }
+                            let prefill_seconds = self.started.elapsed().as_secs_f64();
+                            let (hits, host, drive) = session.engines.counts();
+                            let prefill_tail = match prefill.tail_started {
+                                Some((rows, began, (hits1, host1, drive1))) => json!({
+                                    "tokens": rows, "seconds": began.elapsed().as_secs_f64(),
+                                    "vram": hits - hits1, "host": host - host1, "drive": drive - drive1,
+                                }),
+                                None => Value::Null,
+                            };
+                            let prefill_drive_bytes = session.engines.drive_bytes() - prefill.drive_bytes0;
+                            let prefill_store = match (prefill.store0, session.engines.store_counts()) {
+                                (Some(before), Some(after)) => json!({
+                                    "writebacks": after.writebacks - before.writebacks,
+                                    "host_drops": after.host_drops - before.host_drops,
+                                    "host_drops_short": after.host_drops_short - before.host_drops_short,
+                                    "prefetched": after.prefetched - before.prefetched,
+                                    "prefetch_unused": after.prefetch_unused - before.prefetch_unused,
+                                    "wait_seconds": after.wait_seconds - before.wait_seconds,
+                                    "slot_wait_seconds": after.slot_wait_seconds - before.slot_wait_seconds,
+                                    "pin_seconds": after.pin_seconds - before.pin_seconds,
+                                }),
+                                _ => Value::Null,
+                            };
+                            let prefill_profile: Map<String, Value> = session.engines.take_profile().into_iter()
+                                .map(|(phase, seconds)| (phase.to_string(), json!(seconds))).collect();
+                            drop(session.engines.take_draft_stats());
+                            let root_digest = prefill.made_root.map(|root| crate::prefix::tokens_digest(&prefill.tokens[..root]));
+                            self.prefill = Some(PrefillSummary {
+                                total: prefill.tokens.len(),
+                                reused: prefill.reused,
+                                resumed_from: prefill.resumed_from,
+                                agreed: prefill.agreed,
+                                resume_seconds: prefill.resume_seconds,
+                                checkpoint_seconds: prefill.checkpoint_seconds,
+                                made_root: prefill.made_root,
+                                root_digest,
+                                prefill_seconds,
+                                prefill_vram: hits - prefill.hits0,
+                                prefill_host: host - prefill.host0,
+                                prefill_drive: drive - prefill.drive0,
+                                prefill_drive_bytes,
+                                prefill_tail,
+                                prefill_profile,
+                                prefill_store,
+                            });
+                            self.stage = TaskStage::DecodeInit(logits);
+                            if pass_limit.is_some_and(|limit| passes_used >= limit) {
+                                return Ok(StepOutcome::Yield { emitted_tokens: 0, phase: StepPhase::Prefill });
+                            }
+                        }
+                    }
+                }
+                TaskStage::DecodeInit(logits) => {
+                    let state = DecodeState::new(
+                        &session.engines,
+                        &session.history,
+                        &logits,
+                        session.vocabulary,
+                        &session.end,
+                        self.max_new,
+                        &self.sampling,
+                        self.seed,
+                        constraint.as_deref_mut(),
+                    );
+                    match state {
+                        Ok(state) => self.stage = TaskStage::Decode(state),
+                        Err(error) => {
+                            session.reset();
+                            self.stage = TaskStage::Done;
+                            return Err(error);
+                        }
+                    }
+                }
+                TaskStage::Decode(mut state) => {
+                    let (hits_before, host_before, drive_before) = session.engines.counts();
+                    let cpu_before = session.engines.cpu_routes();
+                    let decoding = Instant::now();
+                    let mut finished = false;
+                    loop {
+                        let emitted_before = state.done.emitted;
+                        let passes_before = state.done.passes;
+                        let step = state.step_round(
+                            &mut session.engines,
+                            &mut session.history,
+                            cancelled,
+                            &mut |token| {
+                                self.decode.ttft.get_or_insert_with(|| self.started.elapsed().as_secs_f64());
+                                emit(token);
+                            },
+                            constraint.as_deref_mut(),
+                        );
+                        match step {
+                            Ok(true) => {
+                                tokens_emitted += state.done.emitted - emitted_before;
+                                passes_used += state.done.passes - passes_before;
+                                if pass_limit.is_some_and(|limit| passes_used >= limit)
+                                    || token_limit.is_some_and(|limit| tokens_emitted >= limit)
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(false) => {
+                                finished = true;
+                                break;
+                            }
+                            Err(error) => {
+                                session.reset();
+                                self.stage = TaskStage::Done;
+                                return Err(error);
+                            }
+                        }
+                    }
+                    self.decode.decode_seconds += decoding.elapsed().as_secs_f64();
+                    let (hits_after, host_after, drive_after) = session.engines.counts();
+                    let cpu_after = session.engines.cpu_routes();
+                    self.decode.vram_hits += hits_after.saturating_sub(hits_before);
+                    self.decode.host_hits += host_after.saturating_sub(host_before);
+                    self.decode.drive_reads += drive_after.saturating_sub(drive_before);
+                    self.decode.cpu_routes += cpu_after.saturating_sub(cpu_before);
+                    self.decode.add_profile(session.engines.take_profile());
+                    self.decode.add_draft_stats(session.engines.take_draft_stats());
+                    if !finished {
+                        self.stage = TaskStage::Decode(state);
+                        return Ok(StepOutcome::Yield { emitted_tokens: tokens_emitted, phase: StepPhase::Decode });
+                    }
+                    let decoded = state.into_decoded();
+                    // (the engines keep the last marks taken, this reply's after an earlier one's)
+                    session.marks.extend(&decoded.marked);
+                    let surplus = session.marks.len().saturating_sub(MARKS);
+                    session.marks.drain(..surplus);
+                    if let Some(prefill) = self.prefill.take() {
+                        let emitted = decoded.emitted;
+                        let steps = emitted.saturating_sub(1);
+                        let decode_profile: Map<String, Value> = self.decode.decode_profile.iter()
+                            .map(|(phase, &seconds)| (phase.clone(), json!(1e3 * seconds / steps.max(1) as f64))).collect();
+                        let per = |value: u64| if steps > 0 { json!(value as f64 / steps as f64) } else { Value::Null };
+                        let decode_seconds = self.decode.decode_seconds;
+                        session.last_metrics = json!({
+                            "cached_tokens": prefill.reused, "resumed_from": prefill.resumed_from, "agreed_tokens": prefill.agreed,
+                            "prefill_tokens": prefill.total - prefill.reused, "prefill_seconds": prefill.prefill_seconds,
+                            "prefill_tokens_per_second": (prefill.total - prefill.reused) as f64 / prefill.prefill_seconds.max(1e-9),
+                            "resume_seconds": prefill.resume_seconds,
+                            "checkpoint_seconds": prefill.checkpoint_seconds,
+                            // (store events of every device's share, a prefetched expert counted again when used;
+                            // the drive bytes are what the wait for the first token read)
+                            "prefill_experts": {"vram": prefill.prefill_vram, "host": prefill.prefill_host, "drive": prefill.prefill_drive},
+                            "prefill_drive_bytes": prefill.prefill_drive_bytes,
+                            "prefill_tail": prefill.prefill_tail,
+                            "prefill_profile": prefill.prefill_profile,
+                            "prefill_store": prefill.prefill_store,
+                            "ttft_seconds": self.decode.ttft, "generated_tokens": emitted, "decode_forward_tokens": decoded.fed, "decode_passes": decoded.passes,
+                            "draft_tokens": decoded.drafted, "accepted_drafts": decoded.accepted, "decode_seconds": decode_seconds,
+                            "engine_drafter": session.engines.drafter_name(),
+                            "engine_draft_tokens": decoded.engine_drafted, "accepted_engine_drafts": decoded.engine_accepted,
+                            "wide_lookup": [decoded.wide.0, decoded.wide.1, decoded.wide.2],
+                            "wide_lookup_runs": decoded.wide_runs,
+                            "decode_tokens_per_second": if steps > 0 { json!(steps as f64 / decode_seconds) } else { Value::Null },
+                            "experts_per_token": {"vram": per(self.decode.vram_hits), "host": per(self.decode.host_hits), "drive": per(self.decode.drive_reads), "cpu": per(self.decode.cpu_routes)},
+                            "decode_profile": decode_profile,
+                            "marks": decoded.marks, "mark_seconds": decoded.mark_seconds, "marked_tokens": decoded.marked,
+                        })
+                        .as_object()
+                        .unwrap()
+                        .clone();
+                        if let Some(root) = prefill.made_root {
+                            session.last_metrics.insert("root_checkpoint".into(), json!(root));
+                            if let Some(digest) = prefill.root_digest {
+                                session.last_metrics.insert("root_digest".into(), json!(digest));
+                            }
+                        }
+                        if let Some((runs, widths, draft_ms)) = self.decode.draft_stats.take() {
+                            session.last_metrics.insert("engine_draft_runs".into(), json!(runs));
+                            session.last_metrics.insert("engine_draft_widths".into(), json!(widths));
+                            session.last_metrics.insert("engine_draft_ms".into(), json!(draft_ms));
+                        }
+                    }
+                    self.stage = TaskStage::Done;
+                    return Ok(StepOutcome::Done);
+                }
+                TaskStage::Done => return Ok(StepOutcome::Done),
+            }
+        }
+    }
+}
+
+impl<E: Engines> Session<E> {
+    /// Prepare a resumable [`SessionTask`] for `tokens` (validates bounds, resumes from the best
+    /// held/checkpointed prefix, and plans prefill checkpoint segments without executing any pass yet).
+    pub fn start_task(
+        &mut self,
+        tokens: &[u32],
+        max_new: usize,
+        sampling: &Sampling,
+        seed: u64,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<SessionTask, String> {
         let started = Instant::now();
         self.last_metrics = Map::new();
         if tokens.is_empty() || max_new == 0 || tokens.len() + max_new > self.context {
@@ -1471,32 +2025,27 @@ impl<E: Engines> Session<E> {
         drop(self.engines.take_profile());
         let drive_bytes0 = self.engines.drive_bytes();
         let store0 = self.engines.store_counts();
-        // The state where this reply's generation prompt begins is saved on the way: the next
-        // turn's prompt keeps what precedes it even where the template renders this reply
-        // otherwise than it was generated (a past turn's thinking dropped).
-        // So is the state where its system prompt ends: the next conversation keeps that.
         let mut fed = reused;
-        // (the seconds the checkpoints took: copies of the whole state, made before the first token)
-        let mut checkpoint_seconds = 0.0;
-        // (the root this request made: the server keeps its state for the next start, [`export_root`](Self::export_root))
         let mut made_root = None;
+        let mut segments = Vec::new();
         if let Some(root) = self.root_mark(tokens, reused) {
-            // (the beginning this system prompt shares with one read before, where it ends otherwise: a root of its own)
             if let Some(stem) = stem(agreed, fed, root) {
-                if self.feed(&tokens[fed..stem], cancelled, &mut |done| progress(done, total))?.is_none() {
-                    return Ok(());
-                }
-                let saving = Instant::now();
-                self.save_checkpoint(true)?;
-                checkpoint_seconds += saving.elapsed().as_secs_f64();
+                segments.push(PrefillSegment {
+                    start: fed,
+                    end: stem,
+                    capture_at: None,
+                    finish: SegmentFinish::SaveCheckpoint { root: true },
+                    track_tail: false,
+                });
                 fed = stem;
             }
-            if self.feed(&tokens[fed..root], cancelled, &mut |done| progress(done, total))?.is_none() {
-                return Ok(());
-            }
-            let saving = Instant::now();
-            self.save_checkpoint(true)?;
-            checkpoint_seconds += saving.elapsed().as_secs_f64();
+            segments.push(PrefillSegment {
+                start: fed,
+                end: root,
+                capture_at: None,
+                finish: SegmentFinish::SaveCheckpoint { root: true },
+                track_tail: false,
+            });
             fed = root;
             made_root = Some(root);
         }
@@ -1508,129 +2057,67 @@ impl<E: Engines> Session<E> {
             if self.capture_turns && start > last_pass && start < total && self.engines.capture_at(None) {
                 captured = Some(start);
             } else {
-                // (a turn where the request resumed, or at the root just saved, takes the state as it is: nothing is read)
-                if start > fed && self.feed(&tokens[fed..start], cancelled, &mut |done| progress(done, total))?.is_none() {
-                    return Ok(());
-                }
-                let saving = Instant::now();
-                self.save_checkpoint(false)?;
-                checkpoint_seconds += saving.elapsed().as_secs_f64();
+                segments.push(PrefillSegment {
+                    start: fed,
+                    end: start,
+                    capture_at: None,
+                    finish: SegmentFinish::SaveCheckpoint { root: false },
+                    track_tail: false,
+                });
                 fed = start;
             }
         }
-        // (the tokens after a checkpoint saved on the way are a pass of their own, whose experts the pass before had read and
-        // given up again: what that pass costs, apart, is what a checkpoint taken inside one pass would save)
-        let tail = (fed > reused).then(|| (total - fed, Instant::now(), self.engines.counts()));
-        let read = self.feed_capturing(&tokens[fed..], captured, cancelled, &mut |done| progress(done, total));
-        let Some(logits) = read? else {
-            return Ok(());
-        };
-        if let Some(start) = captured {
-            let saving = Instant::now();
-            // (without it the next turn reads more of its prompt again, nothing else)
-            if let Err(error) = self.save_checkpoint_of(false, Some(start)) {
-                eprintln!("WARN Straydog kept no checkpoint at the turn {start} tokens in: {error}");
-            }
-            checkpoint_seconds += saving.elapsed().as_secs_f64();
-        }
-        if let Some(kept) = self.prompt_logits.as_mut() {
-            kept.clone_from(&logits);
-        }
-        let prefill_seconds = started.elapsed().as_secs_f64();
-        let (hits, host, drive) = self.engines.counts();
-        let prefill_tail = match tail {
-            Some((rows, began, (hits1, host1, drive1))) => json!({
-                "tokens": rows, "seconds": began.elapsed().as_secs_f64(),
-                "vram": hits - hits1, "host": host - host1, "drive": drive - drive1,
+        segments.push(PrefillSegment {
+            start: fed,
+            end: total,
+            capture_at: captured,
+            finish: match captured {
+                Some(position) => SegmentFinish::SaveCaptured { position },
+                None => SegmentFinish::None,
+            },
+            track_tail: fed > reused,
+        });
+        Ok(SessionTask {
+            started,
+            max_new,
+            sampling: sampling.clone(),
+            seed,
+            prefill: None,
+            decode: DecodeAccum::default(),
+            stage: TaskStage::Prefill(PrefillState {
+                tokens: tokens.to_vec(),
+                segments,
+                seg_index: 0,
+                seg_offset: 0,
+                reused,
+                resumed_from,
+                agreed,
+                resume_seconds,
+                checkpoint_seconds: 0.0,
+                made_root,
+                hits0,
+                host0,
+                drive0,
+                drive_bytes0,
+                store0,
+                tail_started: None,
+                last_logits: None,
             }),
-            None => Value::Null,
-        };
-        let prefill_drive_bytes = self.engines.drive_bytes() - drive_bytes0;
-        // (what else the prefill's experts cost: write-backs to the host tier, prefetches it did not
-        // use, and the seconds the stores waited for reads, for free slots and for pinning)
-        let prefill_store = match (store0, self.engines.store_counts()) {
-            (Some(before), Some(after)) => json!({
-                "writebacks": after.writebacks - before.writebacks,
-                "host_drops": after.host_drops - before.host_drops,
-                "host_drops_short": after.host_drops_short - before.host_drops_short,
-                "prefetched": after.prefetched - before.prefetched,
-                "prefetch_unused": after.prefetch_unused - before.prefetch_unused,
-                "wait_seconds": after.wait_seconds - before.wait_seconds,
-                "slot_wait_seconds": after.slot_wait_seconds - before.slot_wait_seconds,
-                "pin_seconds": after.pin_seconds - before.pin_seconds,
-            }),
-            _ => Value::Null,
-        };
-        let prefill_profile: Map<String, Value> = self.engines.take_profile().into_iter()
-            .map(|(phase, seconds)| (phase.to_string(), json!(seconds))).collect();
-        let cpu = self.engines.cpu_routes();
-        drop(self.engines.take_draft_stats());
-        let mut ttft = None;
-        let decoding = Instant::now();
-        let decoded = decode(&mut self.engines, &mut self.history, logits, self.vocabulary, &self.end, max_new, sampling, seed, cancelled,
-                             &mut |token| {
-                                 ttft.get_or_insert_with(|| started.elapsed().as_secs_f64());
-                                 emit(token);
-                             }, constraint);
-        let decoded = match decoded {
-            Ok(decoded) => decoded,
-            Err(error) => {
-                self.reset();
-                return Err(error);
-            }
-        };
-        let decode_seconds = decoding.elapsed().as_secs_f64();
-        // (the engines keep the last marks taken, this reply's after an earlier one's)
-        self.marks.extend(&decoded.marked);
-        let surplus = self.marks.len().saturating_sub(MARKS);
-        self.marks.drain(..surplus);
-        let emitted = decoded.emitted;
-        let steps = emitted.saturating_sub(1);
-        // (with DS41_PROFILE: the decode's phases, in milliseconds a token)
-        let decode_profile: Map<String, Value> = self.engines.take_profile().into_iter()
-            .map(|(phase, seconds)| (phase.to_string(), json!(1e3 * seconds / steps.max(1) as f64))).collect();
-        let (hits2, host2, drive2) = self.engines.counts();
-        let cpu2 = self.engines.cpu_routes();
-        let per = |value: u64| if steps > 0 { json!(value as f64 / steps as f64) } else { Value::Null };
-        let draft_stats = self.engines.take_draft_stats();
-        self.last_metrics = json!({
-            "cached_tokens": reused, "resumed_from": resumed_from, "agreed_tokens": agreed,
-            "prefill_tokens": total - reused, "prefill_seconds": prefill_seconds,
-            "prefill_tokens_per_second": (total - reused) as f64 / prefill_seconds.max(1e-9),
-            "resume_seconds": resume_seconds,
-            "checkpoint_seconds": checkpoint_seconds,
-            // (store events of every device's share, a prefetched expert counted again when used;
-            // the drive bytes are what the wait for the first token read)
-            "prefill_experts": {"vram": hits - hits0, "host": host - host0, "drive": drive - drive0},
-            "prefill_drive_bytes": prefill_drive_bytes,
-            "prefill_tail": prefill_tail,
-            "prefill_profile": prefill_profile,
-            "prefill_store": prefill_store,
-            "ttft_seconds": ttft, "generated_tokens": emitted, "decode_forward_tokens": decoded.fed, "decode_passes": decoded.passes,
-            "draft_tokens": decoded.drafted, "accepted_drafts": decoded.accepted, "decode_seconds": decode_seconds,
-            "engine_drafter": self.engines.drafter_name(),
-            "engine_draft_tokens": decoded.engine_drafted, "accepted_engine_drafts": decoded.engine_accepted,
-            "wide_lookup": [decoded.wide.0, decoded.wide.1, decoded.wide.2],
-            "wide_lookup_runs": decoded.wide_runs,
-            "decode_tokens_per_second": if steps > 0 { json!(steps as f64 / decode_seconds) } else { Value::Null },
-            "experts_per_token": {"vram": per(hits2 - hits), "host": per(host2 - host), "drive": per(drive2 - drive), "cpu": per(cpu2 - cpu)},
-            "decode_profile": decode_profile,
-            "marks": decoded.marks, "mark_seconds": decoded.mark_seconds, "marked_tokens": decoded.marked,
         })
-        .as_object()
-        .unwrap()
-        .clone();
-        if let Some(root) = made_root {
-            self.last_metrics.insert("root_checkpoint".into(), json!(root));
-            self.last_metrics.insert("root_digest".into(), json!(crate::prefix::tokens_digest(&tokens[..root])));
-        }
-        if let Some((runs, widths, draft_ms)) = draft_stats {
-            self.last_metrics.insert("engine_draft_runs".into(), json!(runs));
-            self.last_metrics.insert("engine_draft_widths".into(), json!(widths));
-            self.last_metrics.insert("engine_draft_ms".into(), json!(draft_ms));
-        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_once(&mut self, tokens: &[u32], max_new: usize, sampling: &Sampling, seed: u64, cancelled: &dyn Fn() -> bool,
+                     progress: &mut dyn FnMut(usize, usize), emit: &mut dyn FnMut(u32), constraint: Option<&mut Constraint>)
+                     -> Result<(), String> {
+        let mut task = self.start_task(tokens, max_new, sampling, seed, &mut *progress)?;
+        let outcome = task.step(self, StepBudget::Unlimited, cancelled, progress, emit, constraint)?;
+        debug_assert_eq!(outcome, StepOutcome::Done);
         Ok(())
     }
+}
+
+impl<E: Engines> Session<E> {
 
     /// The prompt tokens already held, after restoring the state they need: the held sequence when
     /// the prompt extends it ("live"), else the longest checkpoint the prompt extends that the
@@ -2744,5 +3231,88 @@ mod tests {
         assert!(recovered.is_some());
         assert_eq!(history, tokens);
         assert_eq!(toy.inner.held, tokens);
+    }
+
+    #[test]
+    fn decode_state_step_yields_match_monolithic_decode_and_never_leak_end_token() {
+        for rows in [1, 4] {
+            for (end, max_new) in [(&[0u32][..], 80usize), (&[][..], 45usize)] {
+                let mut baseline_toy = Toy { vocabulary: 8, rows, keeps_marks: true, ..Toy::default() };
+                let mut baseline_history = PROMPT.to_vec();
+                let logits = baseline_toy.forward(&PROMPT).unwrap();
+                let mut baseline_out = Vec::new();
+                let baseline_done = decode(
+                    &mut baseline_toy,
+                    &mut baseline_history,
+                    logits.clone(),
+                    8,
+                    end,
+                    max_new,
+                    &Sampling::GREEDY,
+                    7,
+                    &|| false,
+                    &mut |token| baseline_out.push(token),
+                    None,
+                )
+                .unwrap();
+
+                // Step round-by-round (yielding after every single pass boundary).
+                let mut stepped_toy = Toy { vocabulary: 8, rows, keeps_marks: true, ..Toy::default() };
+                let mut stepped_history = PROMPT.to_vec();
+                let stepped_logits = stepped_toy.forward(&PROMPT).unwrap();
+                let mut state = DecodeState::new(
+                    &stepped_toy,
+                    &stepped_history,
+                    &stepped_logits,
+                    8,
+                    end,
+                    max_new,
+                    &Sampling::GREEDY,
+                    7,
+                    None,
+                )
+                .unwrap();
+                let mut stepped_out = Vec::new();
+                let mut yields = 0usize;
+                while state
+                    .step_round(&mut stepped_toy, &mut stepped_history, &|| false, &mut |token| stepped_out.push(token), None)
+                    .unwrap()
+                {
+                    yields += 1;
+                    // At every yield boundary, no verify pass is left unrewound.
+                    assert!(stepped_toy.verified_from.is_none());
+                }
+                let stepped_done = state.into_decoded();
+                assert_eq!(stepped_out, baseline_out, "rows={rows} end={end:?}");
+                assert_eq!(stepped_history, baseline_history, "rows={rows} end={end:?}");
+                assert_eq!(stepped_toy.held, baseline_toy.held, "rows={rows} end={end:?}");
+                assert_eq!(stepped_done.emitted, baseline_done.emitted);
+                assert_eq!(stepped_done.passes, baseline_done.passes);
+                assert_eq!(stepped_done.fed, baseline_done.fed);
+                assert_eq!(stepped_done.drafted, baseline_done.drafted);
+                assert_eq!(stepped_done.accepted, baseline_done.accepted);
+                assert_eq!(stepped_done.marked, baseline_done.marked);
+                for &e in end {
+                    assert!(!stepped_out.contains(&e), "end token {e} must never be emitted");
+                }
+                if baseline_done.passes > 1 {
+                    assert!(yields >= 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_accum_merges_profile_and_draft_stats_across_yields() {
+        let mut accum = DecodeAccum::default();
+        accum.add_profile(vec![("attn", 0.2), ("moe", 0.5)]);
+        accum.add_profile(vec![("attn", 0.3), ("head", 0.1)]);
+        assert!((accum.decode_profile["attn"] - 0.5).abs() < 1e-12);
+        assert!((accum.decode_profile["moe"] - 0.5).abs() < 1e-12);
+        assert!((accum.decode_profile["head"] - 0.1).abs() < 1e-12);
+
+        accum.add_draft_stats(Some((2, vec![1, 1], 4.0)));
+        accum.add_draft_stats(Some((3, vec![0, 2, 1], 6.5)));
+        assert_eq!(accum.draft_stats, Some((5, vec![1, 3, 1], 10.5)));
     }
 }
